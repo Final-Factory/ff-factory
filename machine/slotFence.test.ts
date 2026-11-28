@@ -38,6 +38,7 @@ test('slotFenceMode: on runs as warn until the enforcing fence lands; Windows ru
 
 test("slotWriteSet: the slot's sandbox, editor temp, cache clones, game data and its sessions' temps, nothing shared", () => {
   const root = '/w';
+  // The set is resolved paths: D:\w\sandboxes\slot2 on Windows (w6835).
   assert.deepEqual(slotWriteSet({ root, sandbox: 'slot2', sessions: ['2e0b7acb', 'abc'] }), [
     '/w/sandboxes/slot2',
     '/w/tmp/editor-slot2',
@@ -45,9 +46,12 @@ test("slotWriteSet: the slot's sandbox, editor temp, cache clones, game data and
     '/w/gamedata/sandboxes/slot2',
     '/w/tmp/ffa-2e0b7acb',
     '/w/tmp/ffa-abc',
-  ]);
+  ].map((p) => path.resolve(p)));
   // Folders elsewhere than the root's defaults follow the config.
-  assert.deepEqual(slotWriteSet({ root, sandbox: 's1', sandboxRoot: '/d/sb', tempDir: '/d/t', gameDataBase: '/g' }), ['/d/sb/s1', '/w/tmp/editor-s1', '/w/cache/slots/s1', '/g/sandboxes/s1']);
+  assert.deepEqual(
+    slotWriteSet({ root, sandbox: 's1', sandboxRoot: '/d/sb', tempDir: '/d/t', gameDataBase: '/g' }),
+    ['/d/sb/s1', '/w/tmp/editor-s1', '/w/cache/slots/s1', '/g/sandboxes/s1'].map((p) => path.resolve(p)),
+  );
   for (const p of slotWriteSet({ root, sandbox: 'slot2', sessions: ['x'] })) assert.ok(p.includes('slot2') || p.endsWith('ffa-x'), p);
 });
 
@@ -62,7 +66,8 @@ test('slotFenceWatched: every open root folder but the sandboxes and those locke
   for (const shut of ['repo', 'players', 'seed', 'tools']) assert.ok(!locked.includes(shut), shut);
   assert.ok(locked.includes('cache'), 'cache stays: only its locked children are skipped');
   // A sandboxes folder elsewhere in the root is skipped by its own name.
-  assert.ok(!slotFenceWatched({ root, sandboxRoot: '/w/scratch' }).includes('/w/scratch'));
+  const scratch = slotFenceWatched({ root, sandboxRoot: '/w/scratch' });
+  assert.ok(scratch.includes(path.resolve('/w/tmp')) && !scratch.includes(path.resolve('/w/scratch')));
 });
 
 test("slotOwnedTop: a slot's or a session's own entry in a shared folder is skipped, a shared one is not", () => {
@@ -103,6 +108,19 @@ test('the warn watch logs at most TOP_NAMES_PER_HOUR new names at a folder top a
   now += 3600_001;
   on(top, top, 'later');
   assert.match(lines.at(-1)!, /later changed/);
+});
+
+test("a folder at a watched folder's top and a file in it make one line, in either order, as Windows reports both (w6835)", () => {
+  const lines: string[] = [];
+  const top = path.join(os.tmpdir(), `slotfence-pair-${process.pid}`); // never made: every name reads as a delete
+  const on = sharedEventHandler((l) => lines.push(l), { now: () => 1_000_000_000_000, perFolder: true, line: slotFenceWarnLine });
+  on(top, top, 'sessions');
+  on(path.join(top, 'sessions'), top, 'a.json');
+  on(path.join(top, 'logs'), top, 'b.log');
+  on(top, top, 'logs');
+  assert.equal(lines.length, 2, lines.join('\n'));
+  on(top, top, 'other.json');
+  assert.equal(lines.length, 3, 'a file at the top is its own line');
 });
 
 test('repeats of one name do not count toward the cap at a folder top (w6854)', () => {
@@ -155,7 +173,8 @@ test("watchSlotFence: logs a change in a shared folder once an hour per folder, 
   assert.ok(await until(() => lines.some((l) => l.includes('bench.queue'))));
   await wait(200);
   assert.equal(lines.filter((l) => l.includes(path.join('claude', 'sessions'))).length, 1, lines.join('\n'));
-  assert.match(lines[0], /^slot fence \(warn\): .*sessions.a\.json changed; it is in no sandbox's own folders, so with slot_fence on a sandbox worker's write there is refused\. The watch cannot tell who wrote it: .*\(w5616\)$/);
+  // Windows reports the folder as well as the file (w6835): either may come first, and they make one line.
+  assert.match(lines[0], /^slot fence \(warn\): .*sessions(.a\.json)? changed; it is in no sandbox's own folders, so with slot_fence on a sandbox worker's write there is refused\. The watch cannot tell who wrote it: .*\(w5616\)$/);
 });
 
 const landlock = path.join(path.dirname(fileURLToPath(import.meta.url)), 'ff-landlock.py');

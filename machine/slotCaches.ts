@@ -855,7 +855,9 @@ export function sharedEventHandler(
       }
     }
     const grouped = RANDOM_TMP.test(n);
-    const key = grouped ? `${dir}/.tmp*` : o.perFolder && dir !== top ? dir : `${top}/${n}`;
+    // perFolder: a top entry keys as its own path, the key its contents log under, so a folder and a file in it are one
+    // line (Windows reports the folder too when a file in it is written, w5616).
+    const key = grouped ? `${dir}/.tmp*` : o.perFolder ? (dir === top ? file : dir) : `${top}/${n}`;
     if ((said.get(key) ?? -Infinity) > t - 3600_000) return;
     if (o.topCap && dir === top && !grouped) {
       const c = topNames.get(top);
