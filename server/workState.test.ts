@@ -52,6 +52,10 @@ test('workState: working while a worker it serves is mid-turn (running, starting
   assert.equal(one(w, [session('a', { status: 'running' })])?.state, 'working');
   assert.match(one(w, [session('a', { status: 'running', activeTool: { id: 't', name: 'Bash', since: ago(0.5) } })])!.why, /in Bash since 30 min ago/);
   assert.equal(one(w, [session('a', { status: 'starting' })])?.state, 'working');
+  // w61: its daemon still fetching the message's attachments says so, not Stopped or Stalled.
+  const fetching = one(w, [session('a', { status: 'starting', turns: 0, statusDetail: 'fetching 2 attachments (359 MB) before its first turn' })]);
+  assert.equal(fetching?.state, 'working');
+  assert.match(fetching!.why, /^a starting \(fetching 2 attachments \(359 MB\) before its first turn\)/);
   assert.equal(one(item('w2', { ffbox: { requestId: 'r', state: 'accepted', class: 'fenced', sentAt: ago(1), conversation: '812' } }))?.why, 'on FFBox (conversation 812)');
   assert.equal(one(item('w3', { status: 'stalled', stalled: { at: ago(1), kind: 'idle', reason: 'quiet 24 h' }, sessionIds: ['a'] }), [session('a', { status: 'running' })])?.state, 'working', 'a stalled request a worker picked up again is working');
   assert.equal(one(item('w4', { status: 'done', sessionIds: ['a'] }), [session('a', { status: 'running' })]), undefined, 'closed: no live state');
