@@ -114,6 +114,13 @@ async function rig(page: Page): Promise<Sent[]> {
     });
     ws.onMessage((m) => server.send(m));
   });
+  // A busy machine's page fetches /api/state before its socket opens; the socket then sends only what changed since, so
+  // the fetched copy is rigged too, or the server's own waits stay on the page.
+  await page.route(/\/api\/state(\?|$)/, async (route) => {
+    const res = await route.fetch();
+    if (!res.ok()) return route.fulfill({ response: res });
+    await route.fulfill({ response: res, json: onTester((await res.json()) as AppState) });
+  });
   const sent: Sent[] = [];
   const keep = (body: string) => async (route: Parameters<Parameters<Page["route"]>[1]>[0]) => {
     sent.push({ path: new URL(route.request().url()).pathname, body: route.request().postDataJSON() });
