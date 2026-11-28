@@ -5,7 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { slotFenceLine, slotFenceMode, slotFenceSetting, slotFenceWatched, slotOwnedTop, slotWriteSet, watchSlotFence } from './slotFence.ts';
+import { sharedEventHandler } from './slotCaches.ts';
+import { slotFenceCapLine, slotFenceLine, slotFenceMode, slotFenceSetting, slotFenceWarnLine, slotFenceWatched, slotOwnedTop, slotWriteSet, TOP_NAMES_PER_HOUR, watchSlotFence } from './slotFence.ts';
 
 const tmp = (t: TestContext) => {
   const d = fs.mkdtempSync(path.join(os.tmpdir(), 'slotfence-'));
@@ -37,6 +38,7 @@ test('slotFenceMode: on runs as warn until the enforcing fence lands; Windows ru
 
 test("slotWriteSet: the slot's sandbox, editor temp, cache clones, game data and its sessions' temps, nothing shared", () => {
   const root = '/w';
+  // The set is resolved paths: D:\w\sandboxes\slot2 on Windows (w6835).
   assert.deepEqual(slotWriteSet({ root, sandbox: 'slot2', sessions: ['2e0b7acb', 'abc'] }), [
     '/w/sandboxes/slot2',
     '/w/tmp/editor-slot2',
@@ -44,9 +46,12 @@ test("slotWriteSet: the slot's sandbox, editor temp, cache clones, game data and
     '/w/gamedata/sandboxes/slot2',
     '/w/tmp/ffa-2e0b7acb',
     '/w/tmp/ffa-abc',
-  ]);
+  ].map((p) => path.resolve(p)));
   // Folders elsewhere than the root's defaults follow the config.
-  assert.deepEqual(slotWriteSet({ root, sandbox: 's1', sandboxRoot: '/d/sb', tempDir: '/d/t', gameDataBase: '/g' }), ['/d/sb/s1', '/w/tmp/editor-s1', '/w/cache/slots/s1', '/g/sandboxes/s1']);
+  assert.deepEqual(
+    slotWriteSet({ root, sandbox: 's1', sandboxRoot: '/d/sb', tempDir: '/d/t', gameDataBase: '/g' }),
+    ['/d/sb/s1', '/w/tmp/editor-s1', '/w/cache/slots/s1', '/g/sandboxes/s1'].map((p) => path.resolve(p)),
+  );
   for (const p of slotWriteSet({ root, sandbox: 'slot2', sessions: ['x'] })) assert.ok(p.includes('slot2') || p.endsWith('ffa-x'), p);
 });
 
@@ -61,7 +66,8 @@ test('slotFenceWatched: every open root folder but the sandboxes and those locke
   for (const shut of ['repo', 'players', 'seed', 'tools']) assert.ok(!locked.includes(shut), shut);
   assert.ok(locked.includes('cache'), 'cache stays: only its locked children are skipped');
   // A sandboxes folder elsewhere in the root is skipped by its own name.
-  assert.ok(!slotFenceWatched({ root, sandboxRoot: '/w/scratch' }).includes('/w/scratch'));
+  const scratch = slotFenceWatched({ root, sandboxRoot: '/w/scratch' });
+  assert.ok(scratch.includes(path.resolve('/w/tmp')) && !scratch.includes(path.resolve('/w/scratch')));
 });
 
 test("slotOwnedTop: a slot's or a session's own entry in a shared folder is skipped, a shared one is not", () => {
@@ -79,6 +85,71 @@ test("slotOwnedTop: a slot's or a session's own entry in a shared folder is skip
   assert.ok(!own('/w/claude', '.claude.json'));
   assert.ok(!own('/w/home', 'ffa-x'), 'only in the temp root');
   assert.ok(!slotOwnedTop({ root: '/w' })('/w/cache', 'uv'), 'shared lock off: the caches close with the per-slot fence');
+});
+
+test("slotOwnedTop: with tempDir moved, editor temps in <root>/tmp are still a slot's own (w6851)", () => {
+  const own = slotOwnedTop({ root: '/w', tempDir: '/t' });
+  assert.ok(own('/w/tmp', 'editor-slot1'));
+  assert.ok(!own('/w/tmp', 'bench.queue'));
+  assert.ok(own('/t', 'ffa-abc'));
+  assert.ok(!own('/t', 'editor-slot1'), 'editor temps are never in a moved temp root');
+});
+
+test('the warn watch logs at most TOP_NAMES_PER_HOUR new names at a folder top an hour, then one line, and starts again after the hour (w6851)', () => {
+  let now = 1_000_000_000_000;
+  const lines: string[] = [];
+  const top = path.join(os.tmpdir(), `slotfence-cap-${process.pid}`); // never made: every name reads as a delete
+  const on = sharedEventHandler((l) => lines.push(l), { now: () => now, perFolder: true, line: slotFenceWarnLine, topCap: { names: TOP_NAMES_PER_HOUR, line: slotFenceCapLine } });
+  for (let k = 0; k < TOP_NAMES_PER_HOUR + 5; k++) on(top, top, `name-${k}`);
+  assert.equal(lines.length, TOP_NAMES_PER_HOUR + 1);
+  assert.equal(lines.at(-1), slotFenceCapLine(top));
+  on(path.join(top, 'sub'), top, 'x'); // below the top: its own folder's line, not capped
+  assert.equal(lines.length, TOP_NAMES_PER_HOUR + 2);
+  now += 3600_001;
+  on(top, top, 'later');
+  assert.match(lines.at(-1)!, /later changed/);
+});
+
+test("a folder at a watched folder's top and a file in it make one line, in either order, as Windows reports both (w6835)", () => {
+  const lines: string[] = [];
+  const top = path.join(os.tmpdir(), `slotfence-pair-${process.pid}`); // never made: every name reads as a delete
+  const on = sharedEventHandler((l) => lines.push(l), { now: () => 1_000_000_000_000, perFolder: true, line: slotFenceWarnLine });
+  on(top, top, 'sessions');
+  on(path.join(top, 'sessions'), top, 'a.json');
+  on(path.join(top, 'logs'), top, 'b.log');
+  on(top, top, 'logs');
+  assert.equal(lines.length, 2, lines.join('\n'));
+  on(top, top, 'other.json');
+  assert.equal(lines.length, 3, 'a file at the top is its own line');
+});
+
+test('repeats of one name do not count toward the cap at a folder top (w6854)', () => {
+  const lines: string[] = [];
+  const top = path.join(os.tmpdir(), `slotfence-rep-${process.pid}`);
+  const on = sharedEventHandler((l) => lines.push(l), { now: () => 1_000_000_000_000, perFolder: true, line: slotFenceWarnLine, topCap: { names: 3, line: slotFenceCapLine } });
+  for (let k = 0; k < 50; k++) on(top, top, 'same');
+  on(top, top, 'b');
+  on(top, top, 'c');
+  assert.equal(lines.length, 3, lines.join('\n'));
+  on(top, top, 'd');
+  assert.equal(lines.at(-1), slotFenceCapLine(top));
+});
+
+test('pruning the dedup record keeps the keys still inside their hour (w6854)', () => {
+  let now = 1_000_000_000_000;
+  const lines: string[] = [];
+  const top = path.join(os.tmpdir(), `slotfence-prune-${process.pid}`);
+  const on = sharedEventHandler((l) => lines.push(l), { now: () => now, perFolder: true, line: slotFenceWarnLine });
+  for (let k = 0; k < 1500; k++) on(top, top, `old-${k}`);
+  now += 1800_000;
+  for (let k = 0; k < 600; k++) on(top, top, `new-${k}`);
+  now += 1800_001; // the old keys' hour is over, the new keys' is not
+  on(top, top, 'trigger'); // past 2000 keys: this insert prunes
+  const before = lines.length;
+  for (let k = 0; k < 600; k++) on(top, top, `new-${k}`);
+  assert.equal(lines.length, before, 'a key inside its hour still holds its repeats back');
+  on(top, top, 'old-0');
+  assert.equal(lines.length, before + 1, 'an expired key logs again');
 });
 
 test("watchSlotFence: logs a change in a shared folder once an hour per folder, never a slot's own or the daemon's", async (t) => {
@@ -102,7 +173,8 @@ test("watchSlotFence: logs a change in a shared folder once an hour per folder, 
   assert.ok(await until(() => lines.some((l) => l.includes('bench.queue'))));
   await wait(200);
   assert.equal(lines.filter((l) => l.includes(path.join('claude', 'sessions'))).length, 1, lines.join('\n'));
-  assert.match(lines[0], /^slot fence \(warn\): .*sessions.a\.json changed; it is in no sandbox's own folders, so with slot_fence on a sandbox worker's write there is refused\. The watch cannot tell who wrote it: .*\(w5616\)$/);
+  // Windows reports the folder as well as the file (w6835): either may come first, and they make one line.
+  assert.match(lines[0], /^slot fence \(warn\): .*sessions(.a\.json)? changed; it is in no sandbox's own folders, so with slot_fence on a sandbox worker's write there is refused\. The watch cannot tell who wrote it: .*\(w5616\)$/);
 });
 
 const landlock = path.join(path.dirname(fileURLToPath(import.meta.url)), 'ff-landlock.py');
