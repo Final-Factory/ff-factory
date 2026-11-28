@@ -183,9 +183,12 @@ export function junctionRmMessage(found: LinkFound[]): string {
  * The line a 'junctionRm' signal carries (arg { line }), or undefined when it is not one: it crossed a machine link, so it is
  * checked, kept to one line and capped.
  */
+const SIGNAL_LINE_PREFIXES = ['junction rm warn (w6266, warn): ', 'w6815 remote branch delete allowed: '];
+
 export function junctionRmSignalLine(arg: unknown): string | undefined {
   const line = arg && typeof arg === 'object' ? (arg as { line?: unknown }).line : undefined;
-  if (typeof line !== 'string' || !line.startsWith('junction rm warn (w6266, warn): ')) return undefined;
+  // w6815: the guard's remote branch delete audit line rides the same signal (sandboxGuard's one log), so it is kept too.
+  if (typeof line !== 'string' || !SIGNAL_LINE_PREFIXES.some((p) => line.startsWith(p))) return undefined;
   return line.replace(/[\r\n]+/g, ' ').slice(0, 4000);
 }
 
