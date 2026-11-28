@@ -26,12 +26,18 @@ fs.writeFileSync(count, String(n));
 const what = fs.readFileSync(path.join(dir, 'plan.txt'), 'utf8').trim().split(',')[n - 1] || 'yield';
 fs.appendFileSync(path.join(dir, 'pids.txt'), process.pid + ' ' + what + '\\n');
 console.log('run ' + n + ': ' + what);
+// The heartbeat is written as machine/selfReboot.ts writeAlive writes it, to a temp file renamed over it, so the supervisor
+// never reads it half written (w6834: an in-place write read as torn under load dropped the portal hold, and it rebooted).
+const alive = (o) => {
+  const file = path.join(dir, 'logs', '${DAEMON_ALIVE}');
+  try { fs.writeFileSync(file + '.' + process.pid + '.tmp', JSON.stringify(o)); fs.renameSync(file + '.' + process.pid + '.tmp', file); } catch { }
+};
 if (what === 'yield') process.exit(75);
 if (what === 'stuck') fs.writeFileSync(path.join(dir, 'logs', '${DAEMON_ENDING_MARKER}'), JSON.stringify({ pid: process.pid, at: new Date().toISOString(), why: 'test: stuck' }));
 // w6792: \`linked\` says it works as a real daemon does (machine/selfReboot.ts writeAlive); stop.txt ends any run with 75.
 // \`linkedstuck\` said it works once, then 1 s later writes its ending marker and never exits: its heartbeat is still fresh.
 if (what === 'linkedstuck') {
-  fs.writeFileSync(path.join(dir, 'logs', '${DAEMON_ALIVE}'), JSON.stringify({ pid: process.pid, at: new Date().toISOString(), linked: true }));
+  alive({ pid: process.pid, at: new Date().toISOString(), linked: true });
   setTimeout(() => fs.writeFileSync(path.join(dir, 'logs', '${DAEMON_ENDING_MARKER}'), JSON.stringify({ pid: process.pid, at: new Date().toISOString(), why: 'test: stuck' })), 1000);
 }
 // \`unreachable\` works but cannot reach the portal: its last failed try is now while portal-down.txt is there, and stays at
@@ -40,10 +46,10 @@ if (what === 'unreachable') {
   let at = new Date().toISOString();
   setInterval(() => {
     if (fs.existsSync(path.join(dir, 'portal-down.txt'))) at = new Date().toISOString();
-    fs.writeFileSync(path.join(dir, 'logs', '${DAEMON_ALIVE}'), JSON.stringify({ pid: process.pid, at: new Date().toISOString(), linked: false, portalUnreachable: { at, why: 'no link: test: ECONNREFUSED' } }));
+    alive({ pid: process.pid, at: new Date().toISOString(), linked: false, portalUnreachable: { at, why: 'no link: test: ECONNREFUSED' } });
   }, 100);
 }
-if (what === 'linked') setInterval(() => fs.writeFileSync(path.join(dir, 'logs', '${DAEMON_ALIVE}'), JSON.stringify({ pid: process.pid, at: new Date().toISOString(), linked: true })), 100);
+if (what === 'linked') setInterval(() => alive({ pid: process.pid, at: new Date().toISOString(), linked: true }), 100);
 setInterval(() => {
   if (fs.existsSync(path.join(dir, 'stop.txt'))) process.exit(75);
 }, 100);
@@ -165,7 +171,8 @@ function rig(t: { after: (fn: () => void) => void }, plan: string, opts: RigOpts
         // 'exit', not execFile's close: a daemon left behind inherits the supervisor's output handles on Windows and keeps
         // them open, so a wait for the pipes to close lasted until the timeout (66 s on CI).
         const c = spawn(powershell!, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script], { stdio: 'ignore' });
-        const timer = setTimeout(() => c.kill(), 60_000);
+        // A supervisor that hangs is ended; 180 s outlasts a machine-wide stall (w6834, below).
+        const timer = setTimeout(() => c.kill(), 180_000);
         c.on('exit', (code) => {
           clearTimeout(timer);
           resolve({ code, took: Date.now() - t0 });
@@ -175,7 +182,11 @@ function rig(t: { after: (fn: () => void) => void }, plan: string, opts: RigOpts
   };
 }
 
-const until = async (what: string, ok: () => boolean, ms = 30_000) => {
+// w6834: each wait outlasts a machine-wide stall. On BEAST on 2026-11-28 the test processes' heartbeats ran up to 35 s late
+// and the w6809 review's test timed out at 30 s waiting for "portal held", which a later run on the same code passed. What
+// each test waits for is a line the supervisor writes once its own steps run, so a longer deadline holds every assertion and
+// only a real failure reaches it; it is looked at every 100 ms, so a pass takes no longer.
+const until = async (what: string, ok: () => boolean, ms = 120_000) => {
   for (const t0 = Date.now(); Date.now() - t0 < ms; await new Promise((r) => setTimeout(r, 100))) if (ok()) return;
   throw new Error(`timed out waiting for ${what}`);
 };
@@ -328,6 +339,11 @@ test('windows (real PowerShell): an asked restart starts at once but keeps the b
 // and a fresh `live` one never says it works, so the episode goes on; stop.txt then ends the run.
 const REBOOT_AFTER_S = 3;
 const rebootState = (dir: string) => readState(path.join(dir, 'logs', SELF_REBOOT_STATE));
+// w6834: the supervisor logs a held reboot before it writes its state (Say, then Write-RebootState), so a test that reads the
+// state waits for it rather than reading it the moment the line shows: under a machine-wide stall that gap grew past the read.
+const skipWhy = (dir: string) => {
+  try { return String(rebootState(dir)?.skip?.why ?? ''); } catch { return ''; }
+};
 const stopRun = async (r: Rig, done: Promise<{ code: number | null }>) => {
   fs.writeFileSync(path.join(r.dir, 'stop.txt'), '');
   const { code } = await done;
@@ -361,11 +377,16 @@ test('windows (real PowerShell): a stuck episode with no working daemon 15 minut
 });
 
 test('windows (real PowerShell): a fresh daemon that says it works ends the stuck episode: no reboot (w6792)', { skip }, async (t) => {
-  const r = rig(t, 'stuck,linked', { rebootAfterS: REBOOT_AFTER_S });
+  // w6834: the fresh daemon must say it works inside the window, so this test's window outlasts a machine-wide stall: with
+  // 3 s it lost to one on BEAST (the fresh daemon linked at 3.0 s and "would reboot now" came first). The wait after the
+  // episode ends still runs past the window counted from the episode's start, so a timer left running would still show.
+  const LINKED_AFTER_S = 40;
+  const r = rig(t, 'stuck,linked', { rebootAfterS: LINKED_AFTER_S });
   fs.writeFileSync(path.join(r.dir, 'elig.ps1'), ELIGIBLE_PS);
   const done = r.run({ noKill: true });
   await until('the episode over', () => r.log().includes('the episode is over'));
-  await new Promise((res) => setTimeout(res, (REBOOT_AFTER_S + 1.5) * 1000));
+  const began = Date.parse(/a stuck episode began at (\S+?\.\d{3})\d*Z/.exec(r.log())![1] + 'Z');
+  await new Promise((res) => setTimeout(res, Math.max(0, began + (LINKED_AFTER_S + 1.5) * 1000 - Date.now())));
   await stopRun(r, done);
   const [, fresh] = r.pids();
   assert.match(r.log(), new RegExp(`self-reboot: the daemon, pid ${fresh.pid}, works \\(linked to the portal\\) \\d+ min after the stuck state began: the episode is over, no reboot \\(w6792\\)`));
@@ -408,7 +429,7 @@ test('windows (real PowerShell): another session at the console, or keyboard or 
   await until('console held', () => r.log().includes('no reboot: test: the console is session 2'));
   fs.rmSync(path.join(r.dir, 'console.txt'));
   await until('input held', () => r.log().includes('no reboot: the console had keyboard or mouse input 2 min ago; it waits for 30 min with none'));
-  assert.match(rebootState(r.dir).skip.why, /keyboard or mouse input 2 min ago/);
+  await until('input held in the state', () => /keyboard or mouse input 2 min ago/.test(skipWhy(r.dir)));
   assert.doesNotMatch(r.log(), /would reboot now/);
   fs.writeFileSync(path.join(r.dir, 'idle.txt'), String(win.SUPERVISOR_REBOOT_IDLE_S + 1));
   await until('would reboot', () => r.log().includes('would reboot now'));
@@ -523,14 +544,17 @@ test('windows (real PowerShell): live, still up after shutdown.exe said yes rebo
 });
 
 test('windows (real PowerShell): a daemon that works but cannot reach the portal holds the reboot until its last failed try is 2 minutes old (w6809 review)', { skip }, async (t) => {
-  const r = rig(t, 'stuck,unreachable', { rebootAfterS: REBOOT_AFTER_S, live: true, portalHoldS: 2 });
+  // w6834: both windows outlast a machine-wide stall. With a 3 s stuck window and a 2 s hold the supervisor's one check came
+  // just as the fresh daemon started (about 3 s into the episode), or read a last failed try a stall had aged past 2 s, and
+  // rebooted instead of holding (BEAST, 2026-11-28: "timed out waiting for portal held" after 120 s).
+  const r = rig(t, 'stuck,unreachable', { rebootAfterS: 40, live: true, portalHoldS: 40 });
   fs.writeFileSync(path.join(r.dir, 'elig.ps1'), ELIGIBLE_PS);
   fs.writeFileSync(path.join(r.dir, 'portal-down.txt'), '');
   const done = r.run({ noKill: true });
   await until('portal held', () => r.log().includes('no reboot: the daemon works but cannot reach the portal (no link: test: ECONNREFUSED); a reboot would not bring the portal back'));
   await new Promise((res) => setTimeout(res, 1500));
   assert.ok(!fs.existsSync(path.join(r.dir, 'shutdown.txt')), 'held while the portal is down');
-  assert.match(rebootState(r.dir).skip.why, /cannot reach the portal/);
+  await until('portal held in the state', () => /cannot reach the portal/.test(skipWhy(r.dir)));
   // The portal answers again but this daemon never links: its last failed try ages out, and the reboot goes ahead.
   fs.rmSync(path.join(r.dir, 'portal-down.txt'));
   await until('the reboot', () => r.log().includes('shutdown.exe started the reboot'));
@@ -556,7 +580,7 @@ test('windows (real PowerShell): an eligibility check that hangs is stopped and 
   // A .NET wait a pipeline stop cannot cut short, as a hung registry or schtasks call would be: the stop takes 4 s.
   fs.writeFileSync(path.join(r.dir, 'elig.ps1'), "param($taskName) [Threading.Thread]::Sleep(4000); [pscustomobject]@{ eligible = $true; why = 'test: late'; task = $true }");
   const done = r.run();
-  await until('let go', () => r.log().includes('the eligibility check that hung has stopped (Stopped) and is let go'), 20_000);
+  await until('let go', () => r.log().includes('the eligibility check that hung has stopped (Stopped) and is let go'));
   await stopRun(r, done);
   const log = r.log();
   assert.match(log, /self-reboot: its eligibility check has not answered in 1 s; stopped, and tried again in 0 min \(w6792\)/);

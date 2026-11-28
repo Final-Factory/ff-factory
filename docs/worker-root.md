@@ -1668,6 +1668,14 @@ tools, Mac/Linux per-slot fences". This is stage 2. One daemon.json setting, `sh
 - **Measured (m5, 2026-11-26)**: `uv run --with pillow` warm on the shared cache 0.042-0.044 s (first run 0.145 s); an APFS
   clone of `cache/uv` (331 MB) 1.62 s; from the clone 0.067 s first, then 0.042-0.044 s.
 
+### 4.5 Per-slot write fence (w5616, stage 3 of w5544)
+
+daemon.json `slotFence` (`machine_update slot_fence off|warn|on`; off when unset; macOS and Linux). Each sandbox worker
+writes only its own slot's folders: its sandbox, `tmp/editor-<slot>`, `cache/slots/<slot>`, `gamedata/sandboxes/<slot>`,
+its sessions' `tmp/ffa-<id>` and its transcripts. `warn` (now) logs changes in the folders that would close and refuses
+nothing; `on` comes in a later change. The setting, what the watch can see and the measurements:
+docs/worker-fence.md, "Per-slot fence".
+
 ## 5. Migration
 
 ### 5.1 Per machine

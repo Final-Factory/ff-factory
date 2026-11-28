@@ -1,0 +1,137 @@
+/**
+ * w5616 (stage 3 of w5544, approved by lothsahn): the per-slot write fence on macOS and Linux. Today a sandbox worker
+ * may write every folder of the worker root that workers write (lowIntegrity.ts openChildren), so one sandbox can write
+ * another's checkout, temp and caches. With the per-slot fence a worker writes only its own slot's folders
+ * (slotWriteSet), the transcript rules of the transcript lock, the devices and the named exceptions outside the root.
+ *
+ * daemon.json `slotFence` (`ops_worker machine_update slot_fence`): "off" (unset, and the recovery) does nothing; "warn"
+ * watches the root folders the per-slot fence would close to every worker (slotFenceWatched) and logs each change there,
+ * refusing nothing (lothsahn's lockout rule: warn-only first); "on" is the enforcing fence, a later change: until it lands
+ * this build runs "on" as "warn" and says so. Windows is stage 4 (w5544): the setting does nothing there yet.
+ *
+ * What the warn watch can and cannot tell: Linux gives an unprivileged reader no writer for a file event (inotify names
+ * no process; fanotify's pid needs CAP_SYS_ADMIN), so a line means "this changed", whoever wrote it: a worker, an editor
+ * (Linux editors start unfenced: docs/worker-root.md, `editorFence`) or the daemon outside the folders whose writes it
+ * marks as its own (slotCaches.ts DaemonWrites). It does not watch the slots' own folders, so a write into a peer slot
+ * is not seen; the enforcing fence refuses that (measured: w5600 on m5, w5601 on biscuit).
+ */
+import path from 'node:path';
+import { sessionTempDir } from '../server/cleanup.ts';
+import { sandboxGameDataDir } from './gameData.ts';
+import { openChildren } from './lowIntegrity.ts';
+import { sharedLockParents } from './sharedLockPaths.ts';
+import { sharedLockedFolders, slotCacheDir, SLOTS_CHILD, watchShared, type SharedWatchOptions } from './slotCaches.ts';
+import { STORE_CHILD } from './storeLock.ts';
+import { LOCKED_CHILDREN } from './writeLock.ts';
+
+export type SlotFenceSetting = 'off' | 'warn' | 'on';
+
+/** daemon.json `slotFence` as a setting: anything but "warn" or "on" is "off". */
+export function slotFenceSetting(v: unknown): SlotFenceSetting {
+  return v === 'warn' || v === 'on' ? v : 'off';
+}
+
+/** What this build runs for the asked setting: "on" is not built yet and runs as "warn"; Windows runs nothing (stage 4). */
+export function slotFenceMode(asked: SlotFenceSetting, platform: NodeJS.Platform = process.platform): 'off' | 'warn' {
+  if (asked === 'off' || platform === 'win32') return 'off';
+  return 'warn';
+}
+
+/** The daemon's start line for the setting; undefined when off. */
+export function slotFenceLine(asked: SlotFenceSetting, platform: NodeJS.Platform = process.platform): string | undefined {
+  if (asked === 'off') return undefined;
+  if (platform === 'win32') return `slot fence: ${asked} asked, but the per-slot fence is macOS and Linux only (Windows is stage 4 of w5544); nothing is watched`;
+  const held = asked === 'on' ? 'on asked, but the enforcing fence is not built yet (a later change of w5616), so it runs as warn: ' : 'warn only (w5616): ';
+  return `slot fence: ${held}nothing is refused; each change in the root folders the per-slot fence would close to every sandbox worker (all but each slot's sandbox, temp, cache clones, game data and transcripts) is logged once an hour per folder. The watch cannot tell who wrote it (a worker, an unfenced editor or the daemon). Undo: slot_fence off and a daemon restart`;
+}
+
+export interface SlotWriteSetInput {
+  root: string;
+  sandbox: string;
+  /** The sandboxes folder (daemon.json `sandboxRoot`); `<root>/sandboxes` when unset. */
+  sandboxRoot?: string;
+  /** The agents' temp root (daemon.json `tempDir`); `<root>/tmp` when unset. */
+  tempDir?: string;
+  /** The game data base (FF_GAME_DATA_DIR of the daemon); `<root>/gamedata` when unset. */
+  gameDataBase?: string;
+  /** The sessions running in the slot: each has its own temp folder (`ffa-<id>`). */
+  sessions?: string[];
+}
+
+/**
+ * One slot's own write set (w5616): its sandbox, its editor's temp (`tmp/editor-<slot>`, sharedCaches.ts
+ * editorTmpdirEnv), its cache clones (`cache/slots/<slot>`, w5615), its game data (`gamedata/sandboxes/<slot>`,
+ * gameData.ts) and each of its sessions' temp folders. Its own transcripts are the transcript lock's rules
+ * (transcriptLock.ts), which the per-slot fence keeps as they are.
+ */
+export function slotWriteSet(i: SlotWriteSetInput): string[] {
+  const root = path.resolve(i.root);
+  const tmp = path.resolve(i.tempDir ?? path.join(root, 'tmp'));
+  return [
+    path.join(path.resolve(i.sandboxRoot ?? path.join(root, 'sandboxes')), i.sandbox),
+    path.join(root, 'tmp', `editor-${i.sandbox}`),
+    slotCacheDir(root, i.sandbox),
+    sandboxGameDataDir(path.resolve(i.gameDataBase ?? path.join(root, 'gamedata')), i.sandbox),
+    ...(i.sessions ?? []).map((s) => sessionTempDir(tmp, s)),
+  ];
+}
+
+export interface SlotFenceWatchInput {
+  root: string;
+  /** The agents' temp root and the sandboxes folder (the daemon's workFolders for openChildren). */
+  tempDir?: string;
+  sandboxRoot?: string;
+  /** The daemon's folder, when it sits in the root. */
+  appDir?: string;
+  /** The store lock holds: `repo` is read-only to workers already. */
+  lockStore?: boolean;
+  /** The shared lock is warn or on: its folders are watched (or locked) by stage 2 already. */
+  sharedLock?: boolean;
+}
+
+/**
+ * The root folders the per-slot fence closes that workers may write today, to watch in "warn": every open root child
+ * (openChildren) but the sandboxes folder, the ones locked already (the daemon's, secrets, the store with the store
+ * lock, the shared lock's with it on or warn).
+ */
+export function slotFenceWatched(i: SlotFenceWatchInput): string[] {
+  const root = path.resolve(i.root);
+  const shut = new Set<string>(LOCKED_CHILDREN);
+  if (i.appDir && path.dirname(path.resolve(i.appDir)) === root) shut.add(path.basename(i.appDir));
+  if (i.lockStore) shut.add(STORE_CHILD);
+  const sandboxes = path.resolve(i.sandboxRoot ?? path.join(root, 'sandboxes'));
+  const locked = i.sharedLock ? new Set(sharedLockedFolders(root).map((f) => path.resolve(f))) : new Set<string>();
+  return openChildren(root, [i.tempDir, i.sandboxRoot], shut)
+    .map((c) => path.join(root, c))
+    .filter((d) => d !== sandboxes && !sandboxes.startsWith(d + path.sep) && !locked.has(d));
+}
+
+/**
+ * A first-level entry of a watched folder that belongs to one slot or session, or to the shared lock: neither logged nor
+ * watched. `tmp`: session temps `ffa-*` and editor temps `editor-*`; `cache`: `slots` (the clones) and, with the shared
+ * lock, its locked children; `gamedata`: `sandboxes`; `claude`: `projects` (the transcripts, the transcript lock's).
+ */
+export function slotOwnedTop(i: SlotFenceWatchInput): (top: string, name: string) => boolean {
+  const root = path.resolve(i.root);
+  const tmp = path.resolve(i.tempDir ?? path.join(root, 'tmp'));
+  const cache = path.join(root, 'cache');
+  const lockedInCache = i.sharedLock ? (sharedLockParents().get('cache') ?? new Set<string>()) : new Set<string>();
+  return (top, name) => {
+    const t = path.resolve(top);
+    if (t === tmp) return name.startsWith('ffa-') || name.startsWith('editor-');
+    if (t === cache) return name === SLOTS_CHILD || lockedInCache.has(name);
+    if (t === path.join(root, 'gamedata')) return name === 'sandboxes';
+    if (t === path.join(root, 'claude')) return name === 'projects';
+    return false;
+  };
+}
+
+/** The warn line for one change (a key of slotCaches.ts sharedEventHandler: one an hour per top entry or folder). */
+export function slotFenceWarnLine(file: string, groupedIn?: string): string {
+  return `slot fence (warn): ${file} changed${groupedIn ? ` (random .tmp names in ${groupedIn} make one line an hour)` : ''}; it is in no sandbox's own folders, so with slot_fence on a sandbox worker's write there is refused. The watch cannot tell who wrote it: a worker, an unfenced editor or the daemon (w5616)`;
+}
+
+/** Start the "warn" watch (slotCaches.ts watchShared: each folder and its first level, one line an hour per folder). */
+export function watchSlotFence(i: SlotFenceWatchInput, log: (l: string) => void, o: SharedWatchOptions = {}): () => void {
+  return watchShared(slotFenceWatched(i), log, { ...o, skipTop: slotOwnedTop(i), line: slotFenceWarnLine, perFolder: true });
+}
