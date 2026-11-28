@@ -266,7 +266,10 @@ test('portal to machine: while its daemon fetches a large attachment, the worker
   const mm = new MachineManager(cfg, store, sessions);
   const files = new AttachmentStore(cfg.dataDir);
   mm.attachments = files;
-  mm.hooks = { specFor: () => ({ cwd: clone, settingSources: [], append: '', strictMcp: true, guard: { id: 'x', ownPath: clone, protectedPaths: [], gameRepos: [] } }) };
+  mm.hooks = {
+    specFor: () => ({ cwd: clone, settingSources: [], append: '', strictMcp: true, guard: { id: 'x', ownPath: clone, protectedPaths: [], gameRepos: [] } }),
+    handlersFor: () => ({}),
+  };
   // The download is held until the test lets it go: a slow link (cassidy-pc took about 5 minutes for 377 MB).
   let release!: () => void;
   const held = new Promise<void>((r) => (release = r));
