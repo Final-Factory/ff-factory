@@ -14,7 +14,7 @@ import http from 'node:http';
 import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { JoinCodes } from '../server/machineJoin.ts';
-import { machineJoinHttp, windowsInstaller } from '../server/machineJoinHttp.ts';
+import { machineJoinHttp, windowsInstaller, type JoinProject } from '../server/machineJoinHttp.ts';
 import { powershell } from '../server/testPowershell.ts';
 import { tmpDir } from '../server/testTmp.ts';
 
@@ -22,7 +22,7 @@ const ROOT = path.join(import.meta.dirname, '..');
 const isWin = process.platform === 'win32';
 
 /** A throwaway portal: the join routes for real, /api/health, and whoami and the ssh check for the credential it issued. */
-async function testPortal(o: { sshReachable?: boolean } = {}) {
+async function testPortal(o: { sshReachable?: boolean; project?: JoinProject; githubToken?: string } = {}) {
   const dir = tmpDir('ffjoin-e2e-');
   const codes = new JoinCodes(path.join(dir, 'machine-joins.json'));
   const issued: string[] = [];
@@ -41,6 +41,8 @@ async function testPortal(o: { sshReachable?: boolean } = {}) {
     },
     portalUrl: () => base,
     script: (kind) => fs.readFileSync(path.join(ROOT, 'scripts', 'worker', kind === 'windows' ? 'join.ps1' : 'join.sh'), 'utf8'),
+    ...(o.project ? { project: () => o.project! } : {}),
+    ...(o.githubToken ? { githubToken: () => o.githubToken } : {}),
   });
   const server = http.createServer((req, res) => {
     const url = new URL(req.url ?? '/', 'http://x');
@@ -146,6 +148,7 @@ test('join.ps1: a dry run changes nothing; the join hands the installer a privat
   assert.equal(rec.root, root);
   assert.equal(rec.portal, portal.base);
   assert.equal(rec.limits[2], 1);
+  assert.ok(!rec.args.includes('-RepoUrl') && !rec.args.includes('-NoUnity'), "w58: a portal that names no project leaves the repo and Unity to the installer's defaults");
   assert.ok(!fs.existsSync(rec.credentialFile), 'the credential file is deleted');
   assert.equal(fs.readdirSync(tmp).filter((n) => n.startsWith('ff-join-')).length, 0, "the run's private folder is gone");
   assert.ok(!r.out.includes(cred) && !r.out.includes(cred.slice(4, -4)), 'the credential never reaches the screen');
@@ -169,6 +172,80 @@ test('join.ps1: a dry run changes nothing; the join hands the installer a privat
   assert.equal(again.code, 2);
   assert.match(again.out, /The portal refused the code: that join code is wrong, used or expired/);
   assert.match(again.out, /It stopped \(exit 2\) at 'Tailscale and the portal': the reason is the line above\. Everything this run printed is in /);
+});
+
+const LENS: JoinProject = { name: 'Lens Scout', unity: false, repoUrl: 'https://github.com/bryding/lens-scout.git' };
+const FF: JoinProject = { name: 'Final Factory', unity: true, repoUrl: 'https://github.com/Final-Factory/FinalFactory.git' };
+
+test("join.ps1 (w57, w58): the installer clones the portal's own repo; a project with no Unity hears nothing of Unity and is asked no editor count; Final Factory's is as it was", { skip: !powershell && 'no PowerShell here (pwsh not on PATH)' }, async (t) => {
+  for (const [project, maxUnity] of [[LENS, 0], [FF, 2]] as const) {
+    // A fake vault token of the real shape, made at run time; the script must never print it.
+    const fakeToken = `github_pat_${'FAKE'.repeat(5)}${String(Date.now()).slice(-6)}`;
+    const portal = await testPortal({ project, githubToken: fakeToken });
+    t.after(portal.close);
+    const tmp = tmpDir('ffjoin-proj-');
+    const f = fakes(tmp, 'ps');
+    const { code } = portal.codes.create({ machineId: 'testpc', tailnetName: 'testpc', limits: { maxUnity }, by: 'Ben' });
+    const script = path.join(tmp, 'join.ps1');
+    fs.writeFileSync(script, await (await fetch(`${portal.base}/join/windows.ps1`)).text());
+    const env = { FF_JOIN_CODE: code, FF_JOIN_LOG: path.join(tmp, 'join.log'), TMPDIR: tmp, TEMP: tmp, PATH: `${path.dirname(powershell!)}${path.delimiter}${process.env.PATH}` };
+    const common = ['-Root', path.join(tmp, 'root'), '-Tailscale', f.tailscale, '-Installer', f.installer, '-SkipMachineSetup', '-Yes'];
+    const dry = await run(powershell!, psArgs(script, ...common, '-DryRun'), env);
+    assert.equal(dry.code, 0, dry.out);
+    const r = await run(powershell!, psArgs(script, ...common), env);
+    assert.equal(r.code, 0, r.out);
+    const rec = JSON.parse(fs.readFileSync(f.record, 'utf8'));
+    const repoAt = rec.args.indexOf('-RepoUrl');
+    assert.equal(rec.args[repoAt + 1], project.repoUrl, `${project.name}: the installer clones the portal's repo`);
+    assert.equal(rec.limits[2], maxUnity);
+    assert.ok(!r.out.includes(fakeToken), 'the token never reaches the screen');
+    if (project === LENS) {
+      assert.match(dry.out, /Limits: \d+ sandboxes, 2 agents per sandbox \(the owner's, with the code\)\./);
+      assert.ok(rec.args.includes('-NoUnity'), 'install.ps1 asks nothing about Unity editors');
+      assert.match(r.out, /The portal also sent a GitHub token for the Lens Scout repo's clone/);
+      assert.doesNotMatch(dry.out + r.out, /Unity|game repo/);
+    } else {
+      assert.match(dry.out, /Limits: \d+ sandboxes, 2 agents per sandbox, 2 Unity editors at once \(the owner's, with the code\)\./);
+      assert.ok(!rec.args.includes('-NoUnity'));
+      assert.match(r.out, /The portal also sent a GitHub token for the game repo's clone \(used by the installer only, not kept\)\./);
+    }
+    // Unity Hub and its editors: reported for a Unity project only (Show-Unity reads Program Files: Windows).
+    const probe = `$env:FF_JOIN_NO_MAIN = '1'; $env:FF_JOIN_LOG = '${path.join(tmp, 'probe.log').replace(/'/g, "''")}'; . '${script.replace(/'/g, "''")}'; Show-Unity; 'probe done'`;
+    if (isWin || project === LENS) {
+      const u = await run(powershell!, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', probe], {});
+      assert.match(u.out, /probe done/, u.out);
+      if (project === LENS) assert.doesNotMatch(u.out, /Unity/);
+      else assert.match(u.out, /Unity: Unity Hub is (not )?installed/);
+    }
+  }
+});
+
+test('install.ps1 (w57): -NoUnity asks nothing about Unity editors and installs with none; without it a 0 is still asked for, as before', { skip: !isWin && 'install.ps1 reads Program Files: Windows' }, async () => {
+  const tmp = tmpDir('ffinstall-nounity-');
+  // A stand-in for the installer's own checkout: its worker.ts records the command line it is given.
+  const src = path.join(tmp, 'src');
+  fs.mkdirSync(path.join(src, 'scripts', 'worker'), { recursive: true });
+  fs.mkdirSync(path.join(src, 'machine'));
+  fs.writeFileSync(path.join(src, 'machine', 'daemon.ts'), '');
+  const argv = path.join(tmp, 'argv.json');
+  fs.writeFileSync(path.join(src, 'scripts', 'worker', 'worker.ts'), `require('fs').writeFileSync(${JSON.stringify(argv)}, JSON.stringify(process.argv.slice(2)));
+`);
+  const cred = path.join(tmp, 'cred');
+  fs.writeFileSync(cred, `ffm_testpc_${'FAKE'.repeat(10)}
+`);
+  const common = ['-Root', path.join(tmp, 'root'), '-PortalUrl', 'https://p.example', '-MaxSandboxes', '1', '-MaxAgentsPerSandbox', '1', '-CredentialFile', cred, '-Source', src, '-NoSsh'];
+  const install = path.join(ROOT, 'scripts', 'worker', 'install.ps1');
+  const r = await run('powershell.exe', psArgs(install, ...common, '-MaxUnity', '0', '-NoUnity', '-RepoUrl', LENS.repoUrl), {});
+  assert.equal(r.code, 0, r.out);
+  const a: string[] = JSON.parse(fs.readFileSync(argv, 'utf8'));
+  assert.equal(a[a.indexOf('--max-unity') + 1], '0');
+  assert.equal(a[a.indexOf('--repo-url') + 1], LENS.repoUrl);
+  assert.ok(a.includes('--no-unity'));
+  fs.rmSync(argv);
+  // Final Factory's: a 0 is asked for (and a window with no console to answer in stops there), as before w57.
+  const ff = await run('powershell.exe', psArgs(install, ...common, '-MaxUnity', '0'), {});
+  assert.notEqual(ff.code, 0);
+  assert.ok(!fs.existsSync(argv), 'it stopped at the question');
 });
 
 test('join.ps1: a portal it cannot reach exits 3 (the one failure the Tailscale hint is for), names the step, and logs it (w1603)', { skip: !powershell && 'no PowerShell here (pwsh not on PATH)' }, async () => {
@@ -281,6 +358,30 @@ test('join.sh: a dry run changes nothing; the join hands install.sh a 0600 crede
   assert.equal(up.code, 0, up.out);
   assert.match(up.out, /Already installed at .*: updating it \(no join code needed\)/);
   assert.deepEqual(JSON.parse(fs.readFileSync(f.record, 'utf8')).args, ['--update', '--root', root]);
+});
+
+test("join.sh (w57, w58): install.sh clones the portal's own repo; a project with no Unity hears nothing of Unity editors", { skip: isWin && 'bash bootstrap: Mac and Linux' }, async (t) => {
+  for (const project of [LENS, FF]) {
+    const portal = await testPortal({ project });
+    t.after(portal.close);
+    const tmp = tmpDir('ffjoin-shproj-');
+    const f = fakes(tmp, 'sh');
+    const { code } = portal.codes.create({ machineId: 'testpc', tailnetName: 'testpc', limits: { maxUnity: project.unity ? 2 : 0 }, by: 'Ben' });
+    const script = path.join(tmp, 'join.sh');
+    fs.writeFileSync(script, await (await fetch(`${portal.base}/join/unix.sh`)).text());
+    const r = await run('bash', [script, '--root', path.join(tmp, 'root'), '--tailscale', f.tailscale, '--installer', f.installer, '--skip-machine-setup', '--yes'], { FF_JOIN_CODE: code, TMPDIR: tmp });
+    assert.equal(r.code, 0, r.out);
+    const args: string[] = JSON.parse(fs.readFileSync(f.record, 'utf8')).args;
+    assert.equal(args[args.indexOf('--repo-url') + 1], project.repoUrl, `${project.name}: install.sh clones the portal's repo`);
+    if (project === LENS) {
+      assert.ok(args.includes('--no-unity'));
+      assert.match(r.out, /Limits: \d+ sandboxes, 2 agents per sandbox \(.*\)\. Lens Scout uses no Unity editor\./);
+      assert.doesNotMatch(r.out, /Unity editors/);
+    } else {
+      assert.ok(!args.includes('--no-unity'));
+      assert.match(r.out, /Limits: \d+ sandboxes, 2 agents per sandbox, 2 Unity editors at once/);
+    }
+  }
 });
 
 test('join.cmd: double-clicked (cmd.exe), the download runs the portal\'s bootstrap in Windows PowerShell with its code; an unreachable portal says what to check', { skip: !isWin && 'cmd.exe: Windows' }, async (t) => {
