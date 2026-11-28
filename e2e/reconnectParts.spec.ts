@@ -84,6 +84,8 @@ test('w6336: a reconnect resends only what changed while the page was away, and 
   expect(again.partsKept?.length).toBeGreaterThan(0);
   // w6782: other tests share this server and change requests meanwhile, so the reconnect's size is not compared with the
   // first load's (it failed at 18211 against 10729 bytes); it resends fewer requests than a fresh load holds now.
+  // w6863: `kept` was resent too when the blocker watch's tick fell while the page was offline: the tick added the
+  // `undecided` mark to every request still new. A request is now saved with that mark when filed (server/store.ts putWork).
   const fresh = await appState(page.request);
   expect(again.work?.length ?? 0).toBeLessThan(fresh.work?.length ?? 0);
   await expect.poll(() => page.evaluate(() => (window as unknown as { __sent: string[] }).__sent.filter((d) => d.includes('"type":"ready"')).length)).toBe(2);
