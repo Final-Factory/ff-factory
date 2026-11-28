@@ -197,7 +197,7 @@ export interface RunnerEnvDeps {
   held(r: EnvRunner): boolean;
   /** An operations runner (ff-ops-runner): configured, never restarted. */
   opsRunner(root: string): boolean;
-  /** w6853: whether this instance owns the runner (machine/runnerOwner.ts); one it does not is neither configured nor restarted (a restart it made is still recovered). */
+  /** w6853: whether this instance owns the runner (machine/runnerOwner.ts; true for every runner while warn-only); one it does not is neither configured nor restarted (a restart it made is still recovered). */
   owns?(root: string): boolean;
   census(): Promise<RunnerCensus>;
   diag(root: string): string | undefined;

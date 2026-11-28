@@ -7,7 +7,8 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { BenchRunners, type BenchRunnersDeps, type RunnersState } from '../machine/benchRunners.ts';
 import type { RunnerCensus } from '../machine/benchRunners.ts';
-import { OWNER_LOOK_MS, RunnerOwnership, benchHookRoot, runnerOwner } from '../machine/runnerOwner.ts';
+import { OWNER_LOOK_MS, RunnerOwnership, benchHookRoot, installInstance, ownedUnits, runnerOwner } from '../machine/runnerOwner.ts';
+import { findRunnerUnits } from '../machine/runnerUnits.ts';
 import { RunnerEnv, envFileValues, runnerEnvOps, runnerEnvTempDir, type RunnerEnvDeps, type RunnerEnvState } from '../machine/runnerEnv.ts';
 import type { Proc } from '../machine/unity.ts';
 import { tmpDir } from './testTmp.ts';
@@ -55,7 +56,7 @@ test('RunnerOwnership: a runner not its own is said once per caller; a hook inst
   let now = 0;
   let hook: string | undefined;
   const lines: string[] = [];
-  const o = new RunnerOwnership({ workerRoot: '/h/ffw', platform: 'linux', hookRoot: () => hook }, (l) => lines.push(l), () => now);
+  const o = new RunnerOwnership({ workerRoot: '/h/ffw', platform: 'linux', hookRoot: () => hook }, (l) => lines.push(l), { now: () => now, enforce: true });
   for (let i = 0; i < 3; i++) assert.equal(o.mine('/h/ffu-runner', 'runner env'), false);
   assert.equal(o.mine('/h/ffu-runner', 'bench runners'), false);
   assert.equal(lines.length, 2, lines.join('\n'));
@@ -88,10 +89,10 @@ function machine() {
   return { top, ff, light, ffHome, ffBeast2, lt, census };
 }
 
-function instance(workerRoot: string, census: RunnerCensus) {
+function instance(workerRoot: string, census: RunnerCensus, enforce = true) {
   const lines: string[] = [];
   const restarted: string[] = [];
-  const owners = new RunnerOwnership({ workerRoot, platform: 'win32' }, (l) => lines.push(l));
+  const owners = new RunnerOwnership({ workerRoot, platform: 'win32' }, (l) => lines.push(l), { enforce });
   const ops = runnerEnvOps({ platform: 'win32', workerRoot, home: workerRoot, uid: 0, exec: async () => '' });
   let state: RunnerEnvState | undefined;
   const deps: RunnerEnvDeps = {
@@ -118,7 +119,7 @@ function instance(workerRoot: string, census: RunnerCensus) {
   return { env: new RunnerEnv(deps), deps, lines, restarted, state: () => state };
 }
 
-test('w6853: two instances on one machine: each writes only its own runners .env and restarts only its own listeners', async () => {
+test('w6853 (enforce): two instances on one machine: each writes only its own runners .env and restarts only its own listeners', async () => {
   const m = machine();
   try {
     const ff = instance(m.ff, m.census);
@@ -168,7 +169,7 @@ test('w6853: a runner this daemon restarted before the owner rule is still start
   }
 });
 
-test('w6853: a bench turn pauses only its own instance\'s idle listeners and ends only its own leftovers', async () => {
+test('w6853 (enforce): a bench turn pauses only its own instance\'s idle listeners and ends only its own leftovers', async () => {
   const H = '/home/b';
   const procs: Proc[] = [
     { pid: 501, ppid: 1, cmd: `${H}/ffu-runner/bin/Runner.Listener run` },
@@ -180,7 +181,7 @@ test('w6853: a bench turn pauses only its own instance\'s idle listeners and end
   const hooks: Record<string, string> = { [`${H}/ffu-runner`]: `${H}/ffw` };
   const turn = (workerRoot: string) => {
     const signals: string[] = [];
-    const owners = new RunnerOwnership({ workerRoot, platform: 'linux', hookRoot: (r) => hooks[r] }, () => {});
+    const owners = new RunnerOwnership({ workerRoot, platform: 'linux', hookRoot: (r) => hooks[r] }, () => {}, { enforce: true });
     const d: BenchRunnersDeps = {
       holder: () => ({ ticket: 't1' }),
       procs: async () => procs,
@@ -203,4 +204,78 @@ test('w6853: a bench turn pauses only its own instance\'s idle listeners and end
   await light.r.tick();
   assert.deepEqual(ff.signals, ['SIGSTOP 501', 'SIGSTOP 502', 'SIGTERM 701']);
   assert.deepEqual(light.signals, ['SIGSTOP 503', 'SIGTERM 703']);
+});
+
+test('runnerOwner: a runner with no bench hook outside every ffu-runners folder is the main install\'s, never a second instance\'s', () => {
+  const none = () => undefined;
+  const main = { workerRoot: '/home/b/ffw', platform: 'linux' as const, hookRoot: none, mainInstall: true };
+  const second = { workerRoot: '/home/b/ffw/light', platform: 'linux' as const, hookRoot: none, mainInstall: false };
+  assert.deepEqual(runnerOwner('/home/b/ffu-runner', main), { mine: true, why: 'no bench hook, in no ffu-runners folder, and this is the computer\'s main install' });
+  assert.equal(runnerOwner('/home/b/ffu-runner', second).mine, false);
+  // a hookless runner in a second instance's ffu-runners stays that instance's, though it lies under the main root
+  assert.equal(runnerOwner('/home/b/ffw/light/ffu-runners/lt-1', main).mine, false);
+  assert.equal(runnerOwner('/home/b/ffw/light/ffu-runners/lt-1', second).mine, true);
+  // a hook naming another root wins over the main-install rule
+  assert.equal(runnerOwner('/home/b/ffu-runner', { ...main, hookRoot: () => '/home/b/ffw/light' }).mine, false);
+});
+
+test('installInstance: root.json\'s instance (BOM too); none for a main install or a missing file', () => {
+  const dir = tmpDir('w6853-rootjson-');
+  try {
+    assert.equal(installInstance(dir), undefined);
+    fs.writeFileSync(path.join(dir, 'root.json'), JSON.stringify({ machineId: 'm' }));
+    assert.equal(installInstance(dir), undefined);
+    fs.writeFileSync(path.join(dir, 'root.json'), `﻿${JSON.stringify({ machineId: 'm', instance: 'light-tree' })}`);
+    assert.equal(installInstance(dir), 'light-tree');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('w6853 warn-only (as shipped): every runner is still managed as before; each not its own is said once as "would leave it alone"', async () => {
+  const m = machine();
+  try {
+    const light = instance(m.light, m.census, false);
+    await light.env.tick();
+    await light.env.tick();
+    assert.deepEqual(light.restarted.sort(), ['ffu-beast-2 101', 'ffu-lt-1 102', 'ffu-runner 100']);
+    const would = light.lines.filter((l) => /would leave it alone, still managed \(w6853, warn-only\)/.test(l));
+    assert.equal(would.length, 2, light.lines.join('\n'));
+    assert.ok(!light.lines.some((l) => /: left alone/.test(l)), light.lines.join('\n'));
+  } finally {
+    fs.rmSync(m.top, { recursive: true, force: true });
+  }
+});
+
+test('w6853 runner units: biscuit\'s ffu-runner.service (in ffw/ffu-runners) stays managed; another instance\'s unit is filtered only when enforced', () => {
+  const top = tmpDir('w6853-units-');
+  try {
+    const ff = path.join(top, 'ffw');
+    const units = path.join(top, 'units');
+    fs.mkdirSync(units);
+    const unit = (name: string, root: string) => {
+      fs.mkdirSync(root, { recursive: true });
+      fs.writeFileSync(path.join(root, '.runner'), '{}');
+      fs.writeFileSync(path.join(units, `${name}.service`), `[Service]\nWorkingDirectory=${root}\nExecStart=${root}/run.sh\n`);
+    };
+    // biscuit, measured 2026-11-28: ffu-runner.service runs ~/ffw/ffu-runners/ffu-biscuit/run.sh, which has no bench hook
+    unit('ffu-runner', path.join(ff, 'ffu-runners', 'ffu-biscuit'));
+    unit('ffu-runner-home', path.join(top, 'ffu-runner')); // by hand outside ffw, no hook
+    unit('ffu-runner-lt', path.join(ff, 'light', 'ffu-runners', 'lt-1'));
+    const found = findRunnerUnits(units);
+    assert.equal(found.length, 3);
+    const names = (enforce: boolean, workerRoot: string, mainInstall: boolean) => {
+      const lines: string[] = [];
+      const o = new RunnerOwnership({ workerRoot, platform: 'linux', mainInstall }, (l) => lines.push(l), { enforce });
+      return { units: ownedUnits(found, o).map((u) => u.unit).sort(), lines };
+    };
+    assert.deepEqual(names(true, ff, true).units, ['ffu-runner-home.service', 'ffu-runner.service']);
+    assert.deepEqual(names(true, path.join(ff, 'light'), false).units, ['ffu-runner-lt.service']);
+    const warn = names(false, ff, true);
+    assert.deepEqual(warn.units, ['ffu-runner-home.service', 'ffu-runner-lt.service', 'ffu-runner.service']);
+    assert.ok(warn.lines.some((l) => /^runner units: runner .*lt-1 is not this instance's .*would leave it alone/.test(l)), warn.lines.join('\n'));
+    assert.ok(warn.lines.some((l) => /^runner units: runner .*ffu-runner taken as this instance's \(no bench hook/.test(l)), warn.lines.join('\n'));
+  } finally {
+    fs.rmSync(top, { recursive: true, force: true });
+  }
 });
