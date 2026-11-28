@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { awaitsOnlyAway, awayLabelsOf, isAwayLeg, offlineByMachine, offlineLabels } from '../machine/awayRunners.ts';
+import { awaitsOnlyAway, awayLabels, awayLabelsOf, isAwayLeg, mergeRunners, nextRunnerPage, offlineByMachine, offlineLabels, RUNNER_PAGES } from '../machine/awayRunners.ts';
 import { settleAwayRuns, type WorkflowRun } from '../machine/prFlow.ts';
 import { checksState, ghChecks } from './blockerWatch.ts';
 
@@ -189,4 +189,125 @@ test('w3272: the rollup reading ends an ffu wait on a failed check while others 
   assert.notEqual(s.green, true);
   assert.match(s.text, /test \(ffu-windows\)/);
   assert.equal(checksState({ state: 'OPEN', statusCheckRollup: rollup }, 'Final-Factory/FinalFactory#1', []).done, false);
+});
+
+// w6828: w6824 moves the machines' ffu runners to the organization runner group ffu-machines. Read 2026-11-28 (gh api, read
+// only): the organization list held only ffbox's runners (ffghr-loth2400-*, labels ffgithubrunners or ffu-linux), the
+// repository's every machine runner, ffu-m3 among them. Once ffu-m3 moves, only the organization list shows it.
+const REPO_AFTER_MOVE = { total_count: 2, runners: [
+  { id: 1, name: 'ffu-biscuit', status: 'online', labels: [{ name: 'self-hosted' }, { name: 'ffu-linux' }] },
+  { id: 2, name: 'ffu-beast', status: 'online', labels: [{ name: 'self-hosted' }, { name: 'ffu-windows' }] },
+] };
+const orgList = (m3: 'online' | 'offline') => ({ total_count: 3, runners: [
+  { id: 30, name: 'ffghr-loth2400-ffu1-69d81031', status: 'online', labels: [{ name: 'Linux' }, { name: 'ffu-linux' }, { name: 'ffu-ffbox' }] },
+  { id: 31, name: 'ffu-m3', status: m3, labels: [{ name: 'self-hosted' }, { name: 'ffu-macos' }] },
+  { id: 32, name: 'ffu-m3-2', status: 'offline', labels: [{ name: 'self-hosted' }, { name: 'ffu-macos' }] },
+] });
+/** gh as the runner reads see it: the repository's list `own`, the organization's `org` (undefined: refused, HTTP 403). */
+const twoLists = (own: object | undefined, org: object | undefined, jobs: object[] = JOBS_ONLY_MAC) => {
+  const calls: string[] = [];
+  const answer = (a: string): { code: number; out: string; err: string } | undefined => {
+    calls.push(a);
+    let body: object | undefined;
+    if (a.includes('orgs/Final-Factory/actions/runners')) body = org;
+    else if (a.includes('repos/Final-Factory/ffu/actions/runners')) body = own;
+    else return undefined;
+    return body ? { code: 0, out: JSON.stringify(body), err: '' } : { code: 1, out: '', err: 'gh: Resource not accessible by personal access token (HTTP 403)' };
+  };
+  const sync = (cmd: string, args: string[]) => {
+    const a = args.join(' ');
+    const r = answer(a);
+    if (r) return r;
+    if (a.includes('/jobs')) return { code: 0, out: JSON.stringify({ jobs }), err: '' };
+    return { code: 1, out: '', err: `unexpected ${cmd} ${a}` };
+  };
+  const portal = async (_cmd: string, args: string[]) => {
+    const a = args.join(' ');
+    const r = answer(a);
+    if (r) return { code: r.code, stdout: r.out, stderr: r.err };
+    if (a.includes('statusCheckRollup')) return { code: 1, stdout: '', stderr: 'Resource not accessible by personal access token' };
+    if (a.includes('state,headRefOid')) return { code: 0, stdout: JSON.stringify({ state: 'OPEN', headRefOid: 'c'.repeat(40) }), stderr: '' };
+    if (a.includes('/jobs')) return { code: 0, stdout: JSON.stringify({ jobs }), stderr: '' };
+    if (a.includes('actions/runs?head_sha')) return { code: 0, stdout: JSON.stringify({ workflow_runs: [{ id: 7, name: 'ci', status: 'in_progress', conclusion: null }] }), stderr: '' };
+    return { code: 1, stdout: '', stderr: `unexpected ${a}` };
+  };
+  return { sync, portal, calls };
+};
+const ciRun = (): WorkflowRun[] => [{ databaseId: 42126190535, name: 'ci', workflowName: 'ci', status: 'in_progress' }];
+
+test('w6828: ffu-m3 only in the organization list, offline: ffu-macos is away for ff-pr and the portal; online: not', async () => {
+  assert.deepEqual(awayLabels(mergeRunners(REPO_AFTER_MOVE, orgList('offline')), ['ffu-macos']), ['ffu-macos']);
+  assert.deepEqual(awayLabels(mergeRunners(REPO_AFTER_MOVE, orgList('online')), ['ffu-macos']), []);
+  // Before w6828 only the repository's list was read: no runner with ffu-macos, so not away.
+  assert.deepEqual(offlineLabels(REPO_AFTER_MOVE, ['ffu-macos']), []);
+  const off = twoLists(REPO_AFTER_MOVE, orgList('offline'));
+  const runs = ciRun();
+  assert.equal(settleAwayRuns({ run: off.sync }, 'Final-Factory/ffu', runs), 2);
+  assert.equal(runs[0].conclusion, 'success');
+  assert.ok(off.calls.some((a) => a.includes('orgs/Final-Factory/actions/runners?per_page=100')), off.calls.join('\n'));
+  const on = ciRun();
+  assert.equal(settleAwayRuns({ run: twoLists(REPO_AFTER_MOVE, orgList('online')).sync }, 'Final-Factory/ffu', on), 0);
+  assert.equal(on[0].status, 'in_progress');
+  // The portal, with FF Factory's link to the m3 up: the runner lists decide, not the machine link.
+  const s = await ghChecks('Final-Factory/ffu#401', twoLists(REPO_AFTER_MOVE, orgList('offline')).portal as never, m3(true));
+  assert.equal(s.green, true);
+  assert.match(s.text, /2 ffu-macos legs/);
+  const s2 = await ghChecks('Final-Factory/ffu#401', twoLists(REPO_AFTER_MOVE, orgList('online')).portal as never, m3(true));
+  assert.notEqual(s2.done, true);
+});
+
+test('w6828: an organization list refused keeps the repository list alone (today), and is not asked again for a while', async () => {
+  const off = ciRun();
+  assert.equal(settleAwayRuns({ run: twoLists(RUNNERS_M3_OFF, undefined).sync }, 'Final-Factory/ffu', off), 2);
+  const on = ciRun();
+  assert.equal(settleAwayRuns({ run: twoLists(RUNNERS_M3_ON, undefined).sync }, 'Final-Factory/ffu', on), 0);
+  // The portal: the m3's link says offline, but the repository's list shows ffu-m3 online, so the list wins as before.
+  const reads = { refused: new Map<string, number>() };
+  const g = twoLists(RUNNERS_M3_ON, undefined);
+  const s = await ghChecks('Final-Factory/ffu#402', g.portal as never, m3(false), reads);
+  assert.notEqual(s.done, true);
+  assert.equal([...reads.refused.keys()].some((k) => k.includes('Final-Factory org runners')), true);
+  const before = g.calls.filter((a) => a.includes('orgs/')).length;
+  await ghChecks('Final-Factory/ffu#402', g.portal as never, m3(false), reads);
+  assert.equal(g.calls.filter((a) => a.includes('orgs/')).length, before, 'a refused organization list is remembered (w3758)');
+  const s3 = await ghChecks('Final-Factory/ffu#402', twoLists(RUNNERS_M3_OFF, undefined).portal as never, m3(true));
+  assert.equal(s3.green, true);
+  // Both lists refused: the machine link alone, as before.
+  assert.equal((await ghChecks('Final-Factory/ffu#402', twoLists(undefined, undefined).portal as never, m3(false))).green, true);
+  assert.notEqual((await ghChecks('Final-Factory/ffu#402', twoLists(undefined, undefined).portal as never, m3(true))).done, true);
+});
+
+test('w6828: no listed runner carries the label: the machine link answers instead of "not away"', async () => {
+  const none = { runners: REPO_AFTER_MOVE.runners };
+  assert.deepEqual(awayLabels(none, ['ffu-macos'], m3(false)), ['ffu-macos']);
+  assert.deepEqual(awayLabels(none, ['ffu-macos'], m3(true)), []);
+  assert.deepEqual(awayLabels(none, ['ffu-macos'], () => undefined), []);
+  assert.deepEqual(awayLabels(none, ['ffu-macos']), [], 'ff-pr has no machine link: not away');
+  // A label some runner carries goes by the runners, whatever the machine link says.
+  assert.deepEqual(awayLabels(RUNNERS_M3_ON, ['ffu-macos'], m3(false)), []);
+  const g = twoLists(none, { total_count: 0, runners: [] });
+  assert.equal((await ghChecks('Final-Factory/ffu#403', g.portal as never, m3(false))).green, true);
+  assert.notEqual((await ghChecks('Final-Factory/ffu#403', g.portal as never, m3(true))).done, true);
+});
+
+test('w6828: the two lists merge each runner once, and a list of more than 100 runners is read page by page', () => {
+  const both = mergeRunners({ runners: [{ id: 1, name: 'a' }, { name: 'b' }] }, { runners: [{ id: 1, name: 'a' }, { name: 'b' }, { id: 3, name: 'c' }] }, undefined);
+  assert.deepEqual(both.runners.map((r) => r.name), ['a', 'b', 'c']);
+  const full = { total_count: 150, runners: Array.from({ length: 100 }, (_, i) => ({ id: i })) };
+  assert.equal(nextRunnerPage(1, full, 100), 2);
+  assert.equal(nextRunnerPage(2, { total_count: 150, runners: full.runners.slice(0, 50) }, 150), undefined);
+  assert.equal(nextRunnerPage(1, { total_count: 100, runners: full.runners }, 100), undefined);
+  assert.equal(nextRunnerPage(RUNNER_PAGES, full, 500), undefined);
+  // ff-pr reads the second page of an organization list of 101 runners and finds ffu-m3 there.
+  const page2 = { total_count: 101, runners: [{ id: 999, name: 'ffu-m3', status: 'offline', labels: [{ name: 'ffu-macos' }] }] };
+  const page1 = { total_count: 101, runners: Array.from({ length: 100 }, (_, i) => ({ id: i, name: `r${i}`, status: 'online', labels: [{ name: 'ffu-linux' }] })) };
+  const run = (_cmd: string, args: string[]) => {
+    const a = args.join(' ');
+    if (a.includes('orgs/') && a.includes('page=2')) return { code: 0, out: JSON.stringify(page2), err: '' };
+    if (a.includes('orgs/')) return { code: 0, out: JSON.stringify(page1), err: '' };
+    if (a.includes('repos/Final-Factory/ffu/actions/runners')) return { code: 0, out: JSON.stringify(REPO_AFTER_MOVE), err: '' };
+    if (a.includes('/jobs')) return { code: 0, out: JSON.stringify({ jobs: JOBS_ONLY_MAC }), err: '' };
+    return { code: 1, out: '', err: `unexpected ${a}` };
+  };
+  assert.equal(settleAwayRuns({ run }, 'Final-Factory/ffu', ciRun()), 2);
 });
