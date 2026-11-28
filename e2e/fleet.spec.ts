@@ -305,7 +305,9 @@ test('fleet: a group folds away, and stays folded after a reload', async ({ page
 });
 
 test('fleet: the Overview board shows every computer as a card with its live agents', async ({ page }) => {
-  await fixedFleet(page, '#/overview');
+  // Nothing waits on the tester here: the shared server's requests from other tests are not this fleet's, only its own w900
+  // (the summary's "N waiting on you" would count them, w6825).
+  await fixedFleet(page, '#/overview', (s) => { const f = fleet(s); return { ...f, work: (f.work ?? []).filter((w) => w.id === 'w900') }; });
   const board = page.getByTestId('overview');
   await expect(board.locator('.page-title')).toHaveText('Overview');
   await expect(board.locator('.overview-sum')).toHaveText('3 agents live · 2 busy');
