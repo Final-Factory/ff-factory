@@ -719,7 +719,8 @@ What `worker.ts tools` does (`server/agentTools.ts` `publishAgentTools`):
    and does not change the exit code. After each swap (and when a busy swap keeps the old one) the node there is checked
    for the Low agents, since every gh and ff-pr shim runs it (w6865, `agentsCannotRun`): `icacls /T` must show no
    No-Read-Up or No-Execute-Up label (one is replaced by plain Medium, `(OI)(CI)(NW)`), then `node.exe --version` is
-   started with a worker's token (`LOWRUN`) and must print the pinned version. The line ends `Low agents run it`,
+   started by a cmd.exe running with a worker's token (`LOWRUN`; the image is opened with the caller's token, so a
+   Medium launcher starting node directly would get past the label) and must print the pinned version. The line ends `Low agents run it`,
    `Low agents could not read it (...), and now run it`, or `WARNING: Low agents (and the gh and ff-pr shims) cannot run
    it: ...`. Why: on BEAST on 2026-11-28 the daemon (3a9e6c9) started at 22:39:25Z and its tools job at 22:39:41Z; the
    start-up `relabelInside` walk of the daemon's folder (No-Read-Up added to 2 explicitly labelled paths at 22:40:31Z) met

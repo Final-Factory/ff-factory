@@ -280,9 +280,19 @@ export function readProblem(out: string): string | undefined {
 }
 
 /**
- * w6865: `node.exe --version` run with a worker's token (server/lowRunTest.ts LOWRUN: Low label, Administrators
- * deny-only, no privilege but SeChangeNotify), started in `tools` so the Low process needs nothing of the daemon's folder;
- * the launcher's files go in `work`. Answers why a Low agent could not run it, or nothing when it printed `want`.
+ * w6865: the command line a Low process runs to start `exe` itself, as a shim does. CreateProcessAsUser opens the image
+ * with the CALLER's token, so the launcher (Medium or elevated) starting node.exe directly gets past No-Read-Up (CI run
+ * 46201619998: it printed its version under `(I)(NW,NR)`); a Low cmd.exe starting it is refused, as BEAST's shims were.
+ */
+export function lowProbeCmd(exe: string): string {
+  const sys = process.env.SystemRoot || process.env.windir || 'C:\\Windows';
+  return `"${path.join(sys, 'System32', 'cmd.exe')}" /d /c ""${exe}" --version"`;
+}
+
+/**
+ * w6865: `node.exe --version` started by a Low cmd.exe that runs with a worker's token (server/lowRunTest.ts LOWRUN: Low
+ * label, Administrators deny-only, no privilege but SeChangeNotify), in `tools` so the Low process needs nothing of the
+ * daemon's folder; the launcher's files go in `work`. Answers why a Low agent could not run it, or nothing when it printed `want`.
  */
 async function lowRunProblem(exe: string, work: string, d: AgentNodeDeps, want: string): Promise<string | undefined> {
   if (d.lowRun) return d.lowRun(exe);
@@ -291,7 +301,7 @@ async function lowRunProblem(exe: string, work: string, d: AgentNodeDeps, want: 
   const cmd = path.join(work, 'cmd.txt');
   const out = path.join(work, 'out.txt');
   fs.writeFileSync(launcher, LOWRUN);
-  fs.writeFileSync(cmd, `"${exe}" --version`);
+  fs.writeFileSync(cmd, lowProbeCmd(exe));
   const r = await d.exec('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', launcher, cmd, out, path.dirname(path.dirname(exe))], { timeoutMs: 3 * 60_000 });
   const said = fs.existsSync(out) ? fs.readFileSync(out, 'utf8').trim() : '';
   if (r.code === 0 && said === want) return undefined;

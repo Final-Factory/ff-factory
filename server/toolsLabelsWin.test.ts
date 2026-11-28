@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { labelLow, lowTargets, NO_LABEL, type Exec } from '../machine/lowIntegrity.ts';
-import { agentNodeExe, agentNodePathDir, agentsCannotRun } from './agentNode.ts';
+import { agentNodeExe, agentNodePathDir, agentsCannotRun, lowProbeCmd } from './agentNode.ts';
 import { LOWRUN } from './lowRunTest.ts';
 
 /**
@@ -186,7 +186,7 @@ test("w6865: a node folder the daemon's walk left No-Read-Up on (BEAST's tools\\
     // Before: a worker's token cannot start it (BEAST: "CreateProcessAsUser failed: 5", measured from a Low sandbox).
     const launcher = path.join(root, 'lowrun.ps1');
     fs.writeFileSync(launcher, LOWRUN);
-    fs.writeFileSync(path.join(root, 'cmd.txt'), `"${path.join(dir, 'node.exe')}" --version`);
+    fs.writeFileSync(path.join(root, 'cmd.txt'), lowProbeCmd(path.join(dir, 'node.exe')));
     spawnSync('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', launcher, path.join(root, 'cmd.txt'), path.join(root, 'out.txt'), root], { encoding: 'utf8', windowsHide: true, timeout: 180_000 });
     const before = fs.existsSync(path.join(root, 'out.txt')) ? fs.readFileSync(path.join(root, 'out.txt'), 'utf8').trim() : '';
     assert.notEqual(before, process.version, 'a No-Read-Up node does not run at Low');
