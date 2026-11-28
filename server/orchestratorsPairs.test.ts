@@ -387,10 +387,15 @@ test('w4596: request_pair legs 1 files a pair run of 1 leg that no Mac takes, an
 test('w4618: request_pair without legs files one leg on the default lab, and two when it names a reason to need computers at once (cross_os, steam, timed, split, a pair lab, pair_relay); a count passed outright stands', async (t) => {
   const env = await twoComputers(t);
   const { store } = env;
+  // w6852: the ledger's status question, 3 s after each worker's first turn ends without its request's status, is a turn of
+  // that worker's in pc/alpha: a stall on a loaded BEAST let w4571's land as w4707's worker started there, refused as the
+  // sandbox was busy (as w5915 in orchestratorsGates.test.ts). This test is about request_pair, not the question.
+  env.agents.orchestrators.statusAskDelayMs = 3_600_000;
   const ids = ['w4571', 'w4701', 'w4702', 'w4703', 'w4704', 'w4705', 'w4706', 'w4707', 'w4708'];
   putRequests(store, ids.map((id) => ({ id, by: BEN, status: 'active' as const })));
   const file = async (id: string, extra: Record<string, unknown>) => {
-    const a = await startedFor(env, id);
+    // w6852: its first turn given a minute (5 s by default): a stall on a loaded BEAST outran 5 s; the turn is what it waits for.
+    const a = await startedFor(env, id, {}, 60_000);
     const out = String(await a.h.request_pair!({ what: `MP scenarios for ${id}`, brief: 'Play MP-station-drive-join host + client with ffnightly.py run on the default lab; pass: 0 diverged.', ...extra }));
     const p = /^Filed (w\d+)/.exec(out);
     assert.ok(p, out);

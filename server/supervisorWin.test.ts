@@ -334,6 +334,46 @@ test('windows (real PowerShell): an asked restart starts at once but keeps the b
   assert.ok(waits.at(-1)! >= 2, `the exit after an asked restart waits its back-off, not 0: ${waits.join(', ')}\n${log}`);
 });
 
+// w6862: Stop-FFDaemon's stop request, run as a job below the supervisor's integrity runs it: it asks and waits, and kills
+// nothing itself (a Medium job can neither read nor end a High supervisor on a UAC-off runner, w6662).
+const askStop = (r: Rig, why: string) =>
+  new Promise<string>((resolve, reject) => {
+    const f = path.join(r.dir, 'stop.ps1');
+    fs.writeFileSync(f, `${win.stopScript(false, r.dir).replace(/'stopped=' \+ \(Stop-FFDaemon\)\n?$/, '')}$at = Request-FFSupervisorStop '${why}'\nWait-FFSupervisorStop $at\n'waited=' + [int]([DateTime]::UtcNow - $at).TotalSeconds\n`);
+    execFile(powershell!, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', f], { timeout: 90_000, env: { ...process.env, USERPROFILE: process.env.USERPROFILE ?? r.dir } }, (e, out, err) => (e ? reject(new Error(`${e.message}\n${out}\n${err}`)) : resolve(out)));
+  });
+
+test('windows (real PowerShell): a stop it cannot kill ends the supervisor and its daemon, and one started after an earlier stop runs on (w6862)', { skip }, async (t) => {
+  const r = rig(t, 'live,live');
+  // An earlier stop's file: this supervisor started after it, so it is not for this one.
+  fs.mkdirSync(path.join(r.dir, 'logs'), { recursive: true });
+  fs.writeFileSync(path.join(r.dir, 'logs', win.SUPERVISOR_STOP), JSON.stringify({ id: 'earlier', why: 'an earlier stop', at: new Date().toISOString() }));
+  const done = r.run();
+  await until("the daemon's first run", () => r.pids().length === 1);
+  await new Promise((res) => setTimeout(res, 1000));
+  assert.doesNotMatch(r.log(), /a stop was asked/, 'the earlier stop is not taken');
+  const live = r.pids()[0].pid;
+  const out = await askStop(r, 'test stop');
+  assert.match(out, /waited=\d+/, out);
+  assert.equal((await done).code, 0, r.log());
+  assert.match(r.log(), new RegExp(`a stop was asked \\(test stop\\): ending the daemon, pid ${live}, and this supervisor \\(w6862\\)`), r.log());
+  assert.throws(() => process.kill(live, 0), 'the daemon was ended by its supervisor');
+  assert.equal(r.pids().length, 1, 'no daemon was started again');
+});
+
+test('windows (real PowerShell): a stop during the back-off ends the supervisor before it starts the daemon again (w6862, Worker update CI run 46196699062)', { skip }, async (t) => {
+  // A 10 s back-off after the kill: the unload's Stop-FFDaemon ended the daemon, and the supervisor it could not end waited.
+  const r = rig(t, 'live,live', { delay: 5 });
+  const done = r.run();
+  await until("the daemon's first run", () => r.pids().length === 1);
+  process.kill(r.pids()[0].pid, 'SIGKILL');
+  await until('the back-off', () => /starting it again in [1-9]\d* s/.test(r.log()));
+  await askStop(r, 'test unload');
+  assert.equal((await done).code, 0, r.log());
+  assert.match(r.log(), /a stop was asked \(test unload\): this supervisor ends and starts no daemon \(w6862\)/, r.log());
+  assert.equal(r.pids().length, 1, 'no daemon was started again');
+});
+
 // w6792: the self-reboot, warn only (lothsahn's lockout rule: stage 1 logs "would reboot now, reason X" and tells the portal).
 // Each test runs the whole supervisor with a 3 s stuck window for the 900 s one: a daemon stuck mid-exit is left behind (w6784)
 // and a fresh `live` one never says it works, so the episode goes on; stop.txt then ends the run.

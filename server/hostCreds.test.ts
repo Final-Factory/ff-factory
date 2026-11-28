@@ -13,7 +13,9 @@ import { HostedSession, credsOf, hostFiles, type HostDeps, type HostStart } from
 import type { SessionInfo } from '../shared/types.ts';
 import { tmpDir } from './testTmp.ts';
 
-const until = async (what: string, cond: () => boolean, ms = 15_000) => {
+// w6852: 60 s, not 15: each wait is for a step the daemon takes by itself (a poll, a host's teardown), which a machine-wide
+// stall (BEAST's run 35-50 s late) holds past 15 s; a passing test takes no longer.
+const until = async (what: string, cond: () => boolean, ms = 60_000) => {
   const end = Date.now() + ms;
   while (!cond()) {
     if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
@@ -56,7 +58,7 @@ function rig(id: string, t: { after: (fn: () => void) => void }) {
   return { root, s, f, launched, commands, commandsNow, hostSays, setToken: (t: string) => (env = { ...env, CLAUDE_CODE_OAUTH_TOKEN: t }) };
 }
 
-test('w1745: a message for another token while the host is closing starts a new host on that token, never the agent again in the old one', { timeout: 30_000 }, async (t) => {
+test('w1745: a message for another token while the host is closing starts a new host on that token, never the agent again in the old one', { timeout: 120_000 }, async (t) => {
   const r = rig('m1', t);
   r.s.send('first turn', 'system');
   assert.equal(r.launched.length, 1);
@@ -83,7 +85,7 @@ test('w1745: a message for another token while the host is closing starts a new 
   assert.equal(fs.readFileSync(r.f.creds, 'utf8'), credsOf({ CLAUDE_CODE_OAUTH_TOKEN: TOKEN_ROOM, GH_TOKEN: 'fake-gh-token' }));
 });
 
-test('w1745: the same token keeps today\'s path: a message while the host closes goes to it (its close hands any it did not carry out to a new host)', { timeout: 30_000 }, async (t) => {
+test('w1745: the same token keeps today\'s path: a message while the host closes goes to it (its close hands any it did not carry out to a new host)', { timeout: 120_000 }, async (t) => {
   const r = rig('m2', t);
   r.s.send('first turn', 'system');
   r.hostSays({ op: 'state', info: { ...info('m2'), status: 'idle' }, live: false, lastFrom: 'system' });
@@ -93,7 +95,7 @@ test('w1745: the same token keeps today\'s path: a message while the host closes
   assert.equal(r.launched.length, 1);
 });
 
-test('w1745: a host an older daemon started (no creds.sha), taken back across the update, gets no message once its agent ended: a new host on the new token carries it', { timeout: 30_000 }, async (t) => {
+test('w1745: a host an older daemon started (no creds.sha), taken back across the update, gets no message once its agent ended: a new host on the new token carries it', { timeout: 120_000 }, async (t) => {
   // Worker 9888f324 on Biscuit, 2026-10-22: its host predated the daemon fix, so its credentials were unknown, and at
   // 19:10:37Z the resume went into it and ran on vault-ben-1 again. A process stands in for the old host (alive, its own pid).
   const r = rig('m4', t);
@@ -111,12 +113,16 @@ test('w1745: a host an older daemon started (no creds.sha), taken back across th
   assert.deepEqual((await r.commands()).map((c) => c.op), ['attach', 'stop'], 'the old host gets a stop, not the message');
   assert.equal(r.launched.length, 0);
   r.hostSays({ op: 'closed', consumed: (await r.commands()).length });
+  // w6852: and exits, as a real host does within about 3.2 s of its 'closed' (agentHost.ts close()). Left running, the
+  // daemon waited its full EXIT_WAIT_MS (10 s) and then ended its tree (identity look, taskkill): 12.5 s on an idle
+  // BEAST, past this wait's old 15 s under load (w6834 runs 4 and 7).
+  old.kill();
   await until('a new host started', () => r.launched.length === 1);
   assert.equal(r.launched[0].spec.env?.CLAUDE_CODE_OAUTH_TOKEN, TOKEN_ROOM);
   assert.deepEqual((await r.commands()).filter((c) => c.op === 'send').map((c) => c.text), ['resumed on a token with room']);
 });
 
-test('w1745: a message the old host did not carry out goes to the new host ahead of one sent after the stop',{ timeout: 30_000 }, async (t) => {
+test('w1745: a message the old host did not carry out goes to the new host ahead of one sent after the stop',{ timeout: 120_000 }, async (t) => {
   const r = rig('m3', t);
   r.s.send('first turn', 'system');
   // A message reached the old host while its agent ran; then its agent ended and the run moved to another token.

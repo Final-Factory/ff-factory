@@ -51,6 +51,11 @@ const worker = (base: SessionInfo, id: string, title: string, status: SessionInf
   backgroundTasks: undefined,
   backgroundJobs: undefined,
   heldSince: undefined,
+  // w6863: nor its last reply. The fake orchestrator echoes other tests' messages, and one ending in "?" made a copy's
+  // request read as waiting on its requester (shared/workState.ts asksAPerson), so it sorted above sb1's permission (w1521).
+  lastResult: undefined,
+  lastResultAt: undefined,
+  waitingOn: undefined,
   id,
   kind: 'worker',
   title,
