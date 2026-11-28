@@ -1,0 +1,146 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { test, type TestContext } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { slotFenceLine, slotFenceMode, slotFenceSetting, slotFenceWatched, slotOwnedTop, slotWriteSet, watchSlotFence } from './slotFence.ts';
+
+const tmp = (t: TestContext) => {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'slotfence-'));
+  t.after(() => fs.rmSync(d, { recursive: true, force: true }));
+  return d;
+};
+const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const until = async (ok: () => boolean, ms = 2_000) => {
+  for (let t = 0; t < ms && !ok(); t += 25) await wait(25);
+  return ok();
+};
+
+test('slotFenceSetting: only warn and on are kept; anything else is off', () => {
+  assert.equal(slotFenceSetting('warn'), 'warn');
+  assert.equal(slotFenceSetting('on'), 'on');
+  for (const v of [undefined, 'off', 'enforce', true, 1, 'WARN']) assert.equal(slotFenceSetting(v), 'off');
+});
+
+test('slotFenceMode: on runs as warn until the enforcing fence lands; Windows runs nothing (stage 4)', () => {
+  assert.equal(slotFenceMode('off', 'linux'), 'off');
+  assert.equal(slotFenceMode('warn', 'linux'), 'warn');
+  assert.equal(slotFenceMode('on', 'darwin'), 'warn');
+  assert.equal(slotFenceMode('warn', 'win32'), 'off');
+  assert.equal(slotFenceLine('off', 'linux'), undefined);
+  assert.match(slotFenceLine('warn', 'linux')!, /^slot fence: warn only \(w5616\): nothing is refused; .*Undo: slot_fence off and a daemon restart$/);
+  assert.match(slotFenceLine('on', 'darwin')!, /on asked, but the enforcing fence is not built yet .* runs as warn/);
+  assert.match(slotFenceLine('warn', 'win32')!, /macOS and Linux only .*nothing is watched$/);
+});
+
+test("slotWriteSet: the slot's sandbox, editor temp, cache clones, game data and its sessions' temps, nothing shared", () => {
+  const root = '/w';
+  assert.deepEqual(slotWriteSet({ root, sandbox: 'slot2', sessions: ['2e0b7acb', 'abc'] }), [
+    '/w/sandboxes/slot2',
+    '/w/tmp/editor-slot2',
+    '/w/cache/slots/slot2',
+    '/w/gamedata/sandboxes/slot2',
+    '/w/tmp/ffa-2e0b7acb',
+    '/w/tmp/ffa-abc',
+  ]);
+  // Folders elsewhere than the root's defaults follow the config.
+  assert.deepEqual(slotWriteSet({ root, sandbox: 's1', sandboxRoot: '/d/sb', tempDir: '/d/t', gameDataBase: '/g' }), ['/d/sb/s1', '/w/tmp/editor-s1', '/w/cache/slots/s1', '/g/sandboxes/s1']);
+  for (const p of slotWriteSet({ root, sandbox: 'slot2', sessions: ['x'] })) assert.ok(p.includes('slot2') || p.endsWith('ffa-x'), p);
+});
+
+test('slotFenceWatched: every open root folder but the sandboxes and those locked already', () => {
+  const root = '/w';
+  const all = slotFenceWatched({ root, appDir: '/w/daemon' }).map((d) => path.basename(d));
+  assert.ok(!all.includes('sandboxes'), 'the slots themselves are not watched');
+  for (const shut of ['daemon', 'secrets', 'transcripts']) assert.ok(!all.includes(shut), shut);
+  for (const open of ['claude', 'tmp', 'cache', 'gamedata', 'repo', 'unity-slots', 'ffu-sandboxes', 'player-cache', 'players', 'seed', 'tools']) assert.ok(all.includes(open), open);
+  // The store lock and the shared lock have closed theirs already (and stage 2 watches its own in warn).
+  const locked = slotFenceWatched({ root, lockStore: true, sharedLock: true }).map((d) => path.basename(d));
+  for (const shut of ['repo', 'players', 'seed', 'tools']) assert.ok(!locked.includes(shut), shut);
+  assert.ok(locked.includes('cache'), 'cache stays: only its locked children are skipped');
+  // A sandboxes folder elsewhere in the root is skipped by its own name.
+  assert.ok(!slotFenceWatched({ root, sandboxRoot: '/w/scratch' }).includes('/w/scratch'));
+});
+
+test("slotOwnedTop: a slot's or a session's own entry in a shared folder is skipped, a shared one is not", () => {
+  const own = slotOwnedTop({ root: '/w', sharedLock: true });
+  assert.ok(own('/w/tmp', 'ffa-2e0b7acb'));
+  assert.ok(own('/w/tmp', 'editor-slot1'));
+  assert.ok(!own('/w/tmp', 'bench.queue'));
+  assert.ok(!own('/w/tmp', 'claude-code'));
+  assert.ok(own('/w/cache', 'slots'));
+  assert.ok(own('/w/cache', 'uv'), 'locked by the shared lock: its watch, not this one');
+  assert.ok(!own('/w/cache', 'xdg'));
+  assert.ok(own('/w/gamedata', 'sandboxes'));
+  assert.ok(!own('/w/gamedata', 'UserData'));
+  assert.ok(own('/w/claude', 'projects'));
+  assert.ok(!own('/w/claude', '.claude.json'));
+  assert.ok(!own('/w/home', 'ffa-x'), 'only in the temp root');
+  assert.ok(!slotOwnedTop({ root: '/w' })('/w/cache', 'uv'), 'shared lock off: the caches close with the per-slot fence');
+});
+
+test("watchSlotFence: logs a change in a shared folder once an hour per folder, never a slot's own or the daemon's", async (t) => {
+  const root = tmp(t);
+  for (const d of ['tmp/ffa-s1', 'claude/sessions', 'cache/slots/slot1', 'gamedata/sandboxes/slot1', 'sandboxes/slot1', 'home']) fs.mkdirSync(path.join(root, d), { recursive: true });
+  await wait(300); // macOS reports the folders' own creation to a watch started right after it
+  const lines: string[] = [];
+  const daemon = path.join(root, 'home', 'daemon-wrote');
+  const stop = watchSlotFence({ root, appDir: path.join(root, 'daemon') }, (l) => lines.push(l), { daemonOwns: (f) => f === daemon });
+  t.after(stop);
+  fs.writeFileSync(path.join(root, 'tmp', 'ffa-s1', 'own.txt'), 'x');
+  fs.writeFileSync(path.join(root, 'cache', 'slots', 'slot1', 'own.txt'), 'x');
+  fs.writeFileSync(path.join(root, 'sandboxes', 'slot1', 'own.txt'), 'x');
+  fs.writeFileSync(daemon, 'x');
+  await wait(400);
+  assert.equal(lines.length, 0, lines.join('\n'));
+  fs.writeFileSync(path.join(root, 'claude', 'sessions', 'a.json'), 'x');
+  assert.ok(await until(() => lines.length > 0), 'a line within 2 s');
+  fs.writeFileSync(path.join(root, 'claude', 'sessions', 'b.json'), 'x');
+  fs.writeFileSync(path.join(root, 'tmp', 'bench.queue'), 'x');
+  assert.ok(await until(() => lines.some((l) => l.includes('bench.queue'))));
+  await wait(200);
+  assert.equal(lines.filter((l) => l.includes(path.join('claude', 'sessions'))).length, 1, lines.join('\n'));
+  assert.match(lines[0], /^slot fence \(warn\): .*sessions.a\.json changed; it is in no sandbox's own folders, so with slot_fence on a sandbox worker's write there is refused\. The watch cannot tell who wrote it: .*\(w5616\)$/);
+});
+
+const landlock = path.join(path.dirname(fileURLToPath(import.meta.url)), 'ff-landlock.py');
+
+// The client connects to the abstract socket argv[1] and prints ok or the errno; the server holds argv[1] open while it
+// runs the client under ff-landlock with and without the option.
+const CLIENT = `import socket, sys
+s = socket.socket(socket.AF_UNIX)
+try:
+    s.connect('\\0' + sys.argv[1]); print('ok')
+except OSError as e:
+    print('errno', e.errno)
+`;
+const SERVER = `import socket, subprocess, sys
+landlock, client, name = sys.argv[1:4]
+s = socket.socket(socket.AF_UNIX); s.bind('\\0' + name); s.listen(1)  # an abstract UNIX socket path, no port (w1742)
+for flag in ([], ['--scope-abstract-unix']):
+    r = subprocess.run(['python3', landlock, '--rw', '/dev', *flag, '--', 'python3', client, name], capture_output=True, text=True)
+    print(' '.join(flag) or '-', r.stdout.strip())
+`;
+const INNER = `import socket, subprocess, sys
+client, name = sys.argv[1:3]
+s = socket.socket(socket.AF_UNIX); s.bind('\\0' + name); s.listen(1)  # an abstract UNIX socket path, no port (w1742)
+print(subprocess.run(['python3', client, name], capture_output=True, text=True).stdout.strip())
+`;
+
+test('ff-landlock --scope-abstract-unix: a socket made outside the domain is refused, one made inside it is not (Linux, ABI 6+)', (t) => {
+  if (process.platform !== 'linux') return t.skip('Linux only');
+  const abi = spawnSync('python3', [landlock, '--rw', '/dev', '--', 'sh', '-c', 'echo $FF_LANDLOCK_ABI'], { encoding: 'utf8' });
+  if (abi.status !== 0 || !(Number(abi.stdout.trim()) >= 6)) return t.skip(`no Landlock ABI 6 here (${abi.stdout.trim() || abi.stderr.trim()})`);
+  const d = tmp(t);
+  const file = (n: string, body: string) => (fs.writeFileSync(path.join(d, n), body), path.join(d, n));
+  const client = file('client.py', CLIENT);
+  const name = `ff-w5616-${process.pid}`;
+  const out = spawnSync('python3', [file('server.py', SERVER), landlock, client, name], { encoding: 'utf8' });
+  assert.equal(out.status, 0, out.stderr);
+  assert.match(out.stdout, /^- ok$/m, 'without the option the socket made outside is reachable');
+  assert.match(out.stdout, /^--scope-abstract-unix errno 1$/m, 'with it, EPERM');
+  const inner = spawnSync('python3', [landlock, '--rw', '/dev', '--scope-abstract-unix', '--', 'python3', file('inner.py', INNER), client, `${name}-in`], { encoding: 'utf8' });
+  assert.equal(inner.stdout.trim(), 'ok', inner.stderr);
+});

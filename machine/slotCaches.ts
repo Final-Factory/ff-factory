@@ -802,6 +802,12 @@ export interface SharedWatchOptions {
   daemonOwns?: (file: string, t: number) => boolean;
   graceMs?: number;
   now?: () => number;
+  /** w5616: a first-level entry of a watched folder that is neither logged nor watched (a slot's own folder there). */
+  skipTop?: (top: string, name: string) => boolean;
+  /** w5616: the line for a change, in place of the shared lock's (`dir` given when random .tmp names were grouped). */
+  line?: (file: string, groupedIn?: string) => string;
+  /** w5616: one line an hour per folder below a watched one, not per name (session files make a new name each run). */
+  perFolder?: boolean;
 }
 
 /**
@@ -828,6 +834,7 @@ export function sharedEventHandler(
       n === "pool.lock"
     )
       return;
+    if (dir === top && o.skipTop?.(top, n)) return;
     const file = path.join(dir, n);
     if (o.daemonOwns?.(file, t)) return;
     if (n) {
@@ -839,9 +846,10 @@ export function sharedEventHandler(
       }
     }
     const grouped = RANDOM_TMP.test(n);
-    const key = grouped ? `${dir}/.tmp*` : `${top}/${n}`;
+    const key = grouped ? `${dir}/.tmp*` : o.perFolder && dir !== top ? dir : `${top}/${n}`;
     if ((said.get(key) ?? -Infinity) > t - 3600_000) return;
     said.set(key, t);
+    if (o.line) return log(o.line(file, grouped ? dir : undefined));
     log(
       `shared lock (warn): ${file} changed and the daemon did not write it${grouped ? ` (random .tmp names in ${dir} make one line an hour)` : ""}; a worker's write there is refused once shared_lock is on (w5615)`,
     );
@@ -879,7 +887,8 @@ export function watchShared(
         if (
           e.isDirectory() &&
           e.name !== SLOTS_CHILD &&
-          !e.name.startsWith(".ff-")
+          !e.name.startsWith(".ff-") &&
+          !o.skipTop?.(f, e.name)
         )
           watchOne(path.join(f, e.name), f);
     } catch {
