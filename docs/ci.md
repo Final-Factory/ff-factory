@@ -100,7 +100,7 @@ Known causes, so a future failure can be named at once:
   (`pointerdown`/`mousedown` on the button, `mouseup` on the block, `click` on `body`, no chooser, and Playwright says
   "click action done"), and a local stress of both files lost a click on Send the same way once in 80. The file's owner-tab
   tests run on a login of their own (`attacher`, e2e/server.ts).
-- **Two traps of a new e2e test** (w1831, PR #550):
+- **Traps of a new e2e test** (w1831, PR #550; w6863, PR #1595):
   - `page.goto('/#/x')` on a page already at `/` only changes the hash: no load, so a speech fake or any other
     `addInitScript` added since never runs (w1831: the mic found no fake voice). `page.reload()` after it.
   - Files run in parallel against one server, so a new file that messages the `tester` login from `teammate` sees the
