@@ -302,6 +302,8 @@ test('join.ps1: run again on an installed PC, it updates the install with no cod
   const installed = path.join(tmp, 'installed');
   fs.mkdirSync(installed);
   fs.writeFileSync(path.join(installed, 'root.json'), JSON.stringify({ machine: 'testpc' }));
+  fs.mkdirSync(path.join(installed, 'daemon'));
+  fs.writeFileSync(path.join(installed, 'daemon', 'daemon.json'), '{}');
   const up = await run(powershell!, psArgs(script, '-PortalUrl', portal.base, '-Root', installed, '-Tailscale', f.tailscale, '-Installer', f.installer, '-SkipMachineSetup', '-Yes', '-MaxUnity', '3'), env);
   assert.equal(up.code, 0, up.out);
   assert.match(up.out, /Already installed as testpc at .*: updating it \(no join code needed\)/);
@@ -319,6 +321,23 @@ test('join.ps1: run again on an installed PC, it updates the install with no cod
   assert.equal(r.code, 0, r.out);
   assert.equal(JSON.parse(fs.readFileSync(f.record, 'utf8')).noSsh, true);
   assert.doesNotMatch(r.out, /tag:fff-worker|Edit ACL tags|port 22|OpenSSH/, 'no tailnet step: the portal does not need ssh to this PC');
+
+  // w58 (cassidy-pc): an install that stopped before its daemon was set up (root.json, moved.json, no daemon.json) is joined
+  // afresh with a code, not updated into "this root's daemon was never installed".
+  fs.rmSync(f.record);
+  const half = path.join(tmp, 'half');
+  fs.mkdirSync(path.join(half, 'daemon'), { recursive: true });
+  fs.writeFileSync(path.join(half, 'moved.json'), JSON.stringify({ root: 'V:\ffw' }));
+  fs.writeFileSync(path.join(half, 'devdrive.json'), '{}');
+  const again = portal.codes.create({ machineId: 'testpc', tailnetName: 'testpc', limits: {}, by: 'Ben' });
+  const h = await run(powershell!, psArgs(script, '-PortalUrl', portal.base, '-Root', half, '-Tailscale', f.tailscale, '-Installer', f.installer, '-SkipMachineSetup', '-Yes'), { ...env, FF_JOIN_CODE: again.code });
+  assert.equal(h.code, 0, h.out);
+  assert.match(h.out, /holds an install that never finished/);
+  assert.doesNotMatch(h.out, /Already installed/);
+  const hr = JSON.parse(fs.readFileSync(f.record, 'utf8'));
+  assert.notEqual(hr.update, true, 'a new install, not an update');
+  assert.equal(hr.root, half);
+  assert.equal(portal.codes.find(again.code), undefined, 'the code is spent on the new join');
 });
 
 test('join.sh: a dry run changes nothing; the join hands install.sh a 0600 credential file, never shows it, deletes it; an installed computer is updated', { skip: isWin && 'bash bootstrap: Mac and Linux' }, async (t) => {
@@ -358,6 +377,8 @@ test('join.sh: a dry run changes nothing; the join hands install.sh a 0600 crede
   fs.rmSync(f.record);
   fs.mkdirSync(root);
   fs.writeFileSync(path.join(root, 'root.json'), '{}');
+  fs.mkdirSync(path.join(root, 'daemon'));
+  fs.writeFileSync(path.join(root, 'daemon', 'daemon.json'), '{}');
   const up = await run('bash', [script, '--root', root, '--tailscale', f.tailscale, '--installer', f.installer, '--skip-machine-setup', '--yes'], { TMPDIR: tmp });
   assert.equal(up.code, 0, up.out);
   assert.match(up.out, /Already installed at .*: updating it \(no join code needed\)/);
