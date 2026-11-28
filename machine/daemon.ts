@@ -133,6 +133,7 @@ import { BenchRunners, isOpsRunner, readListenerLog, readRunnersFile, runnerCens
 import { applyDaemonTmpdir, systemTempDir } from './daemonTemp.ts';
 import { DROPIN_NAME, RunnerUnits, findRunnerUnits, runnerTempDir } from './runnerUnits.ts';
 import { RunnerEnv, runnerEnvOps, sameRoot } from './runnerEnv.ts';
+import { RunnerOwnership, installInstance, ownedUnits } from './runnerOwner.ts';
 import { CI_FIRST, CiFirst, linuxReads, parseScopeList, parseScopeShow } from './ciFirst.ts';
 import { WIN_CI_FIRST, WinCiFirst, machineBusyMs, readLowered, writeLowered } from './ciFirstWin.ts';
 import { RunnerPriority, parseProcRows, parseTaskRows, processPriorityScript, runnerPriorityMode, runnerTaskScript } from './runnerPriority.ts';
@@ -343,6 +344,12 @@ export interface DaemonConfig {
    * everywhere else, BEAST always; "off" stops it. Read at the daemon's start.
    */
   runnerPriority?: 'off' | 'warn' | 'enforce';
+  /**
+   * w6853: CI runner folders this daemon owns besides those machine/runnerOwner.ts finds by itself (under <root>/ffu-runners,
+   * whose bench hook names this worker root, or hookless outside every ffu-runners folder on the main install). Warn-only for
+   * now: a runner not owned is still managed and said once as "would leave it alone". Read at the daemon's start.
+   */
+  ownRunners?: string[];
   /**
    * w5863, w5899: the path fence (machine/pathFence.ts, docs/worker-fence.md "The agents' PATH folders"): "on" (the default
    * when unset) puts the unity-slot shims on every agent's PATH in <root>/tools-medium/shims, which fenced workers cannot
@@ -1263,6 +1270,13 @@ export class Daemon {
       log: (line) => log(line),
       now: () => Date.now(),
     });
+    // w6853: several FF Factory instances can share a machine (BEAST): each daemon changes only its own runners
+    const owners = new RunnerOwnership(
+      { workerRoot: cfg.root, platform: process.platform, listed: Array.isArray(cfg.ownRunners) ? cfg.ownRunners.filter((x): x is string => typeof x === 'string') : [], mainInstall: !installInstance(cfg.root) },
+      (line) => log(line),
+      // warn-only (lothsahn's lockout rule): the enforce step is its own PR, once no machine's log names a Final Factory runner
+      { enforce: false },
+    );
     // w3112: no CI job beside a timed run (a person's game does not pause them: only a timing needs the machine quiet)
     this.benchRunners = new BenchRunners({
       holder: () => this.timedHolderHere(),
@@ -1271,6 +1285,7 @@ export class Daemon {
       signal: (pid, sig) => (!real ? 'not a real daemon' : process.platform === 'win32' && sig !== 'SIGTERM' ? winSuspend(pid, sig === 'SIGCONT') : sendSignal(pid, sig)),
       diag: (root) => (real ? readListenerLog(root) : undefined),
       opsRunner: (root) => real && isOpsRunner(root),
+      owns: (root) => !real || owners.mine(root, 'bench runners'),
       // w5916: a listener the load gate or a hold suspended stays the gate's: a turn's end never continues it
       othersPaused: () => new Set(this.loadGate.state().suspended.map((p) => p.pid)),
       read: () => (cfg.root ? readRunnersFile(cfg.root) : undefined),
@@ -1313,7 +1328,7 @@ export class Daemon {
     // worker died is restarted, and each unit outlives one job's OOM kill (machine/runnerUnits.ts)
     const userUnits = path.join(os.homedir(), '.config', 'systemd', 'user');
     this.runnerUnits = new RunnerUnits({
-      units: () => (real && process.platform === 'linux' ? findRunnerUnits(userUnits) : []),
+      units: () => (real && process.platform === 'linux' ? ownedUnits(findRunnerUnits(userUnits), owners) : []),
       readDropin: (unit, name = DROPIN_NAME) => {
         try {
           return fs.readFileSync(path.join(userUnits, `${unit}.d`, name), 'utf8');
@@ -1375,6 +1390,7 @@ export class Daemon {
           return !!st.hold || (st.startOnLift ?? []).some((x) => sameRoot(x, r.root, envPlatform));
         },
         opsRunner: (root) => isOpsRunner(root),
+        owns: (root) => owners.mine(root, 'runner env'),
         census: async () => runnerCensus(await pd.procs()),
         diag: (root) => readListenerLog(root),
         paused: () => new Set([...this.benchRunners.paused(), ...this.loadGate.state().suspended].map((p) => p.pid)),
