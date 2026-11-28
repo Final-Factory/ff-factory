@@ -727,6 +727,16 @@ export function movedText(q: Pick<QueuedSend, 'text' | 'attachments'>): string {
 /** A sandbox made ready for new work (w5278): the note and branch known now, and the slow part, if any, to run. */
 type SandboxPlan = { note: string; branch?: string; run?: () => Promise<{ note: string; branch?: string }> };
 
+/**
+ * A worker's bench priority (w1628, w6850): the top priority of the open requests its current turn serves (`served`,
+ * shared/workState.ts servedBy), else of all the open requests it holds. A request it set aside or finished in substance
+ * no longer lends its priority to the timed runs of the request it is on.
+ */
+export function benchTopPriority(open: readonly WorkItem[], served: ReadonlySet<string>): WorkPriority {
+  const now = open.filter((w) => served.has(w.id));
+  return (now.length ? now : open).reduce((a, w) => (priorityIndex(w.priority) > priorityIndex(a) ? w.priority : a), 'low' as WorkPriority);
+}
+
 export class Agents {
   private readonly cfg: Config;
   private readonly store: Store;
@@ -6350,7 +6360,11 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       // w4620 (lothsahn: "not have special handling for releases... Let it go through the priority process being built"): a
       // release builder's tickets go at its request's priority (frantic, above urgent), like anyone's; w1656's override is gone.
       if (!open.length) continue;
-      const top = open.reduce((a, w) => (priorityIndex(w.priority) > priorityIndex(a) ? w.priority : a), 'low' as WorkPriority);
+      // w6850: the priority of the request its current turn serves (servedBy: the one it was last sent), not the top of all
+      // it holds. On LothDesktop on 2026-11-27 worker 7755bd22 held w6814 (high) and w6778 (urgent, done in substance), so
+      // w6814's timed tickets ran as urgent and its exclusive turn stopped the urgent pair run w6535's build twice (20:23Z
+      // pid 53956, 21:18Z pid 58312). It falls back to the top of all it holds when none it serves is open here.
+      const top = benchTopPriority(open, servedBy(info.id, ledger));
       // w1832: the scheduled nightly's worker is never cut short by the turn limits (it still waits at its own priority).
       const exempt = open.some((w) => w.source?.kind === 'nightly-run') ? 'nightly' : undefined;
       // w1969: its timed_place verdict while it holds, for this machine's guard
@@ -6380,7 +6394,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       // w2411: a worker moved off the run's request serves it no more; the run keeps its request's priority
       const mine = info ? this.openWorkOf(info, bySession) : [];
       const open = mine.length ? mine : r.requests.map((id) => this.store.work.get(id)).filter((w): w is WorkItem => !!w && isOpen(w));
-      const top = open.length ? open.reduce((a, w) => (priorityIndex(w.priority) > priorityIndex(a) ? w.priority : a), 'low' as WorkPriority) : 'low';
+      const top = open.length ? benchTopPriority(open, info ? servedBy(info.id, ledger) : new Set()) : 'low';
       // w4620: a run with no open request counts as low, like every ticket filed without a request priority
       out[r.session] = { ...benchRank(top), requests: open.length ? open.map((w) => w.id) : r.requests, timed: here };
       grantOf(r.session, open);

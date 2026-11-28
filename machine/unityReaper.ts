@@ -304,12 +304,22 @@ export class UnityReaper {
    */
   private ownedBy(asker: Asker | undefined, u: UnityProcess, place: ReaperPlace, procs: Proc[], runs: { pid: number; session?: string }[]): boolean {
     if (!asker) return false;
+    const session = this.runSession(u, procs, runs);
+    return session ? session === asker.session : place.id === asker.sandbox;
+  }
+
+  /**
+   * The session the `unity-slot run` above the build `u` recorded in its run file (w1874), or undefined when none did (an
+   * older wrapper, no wrapper). w6850: the bench turn ranks a build by it, so a detached job or a build whose worker moved
+   * is ranked by the request of the worker that started it.
+   */
+  runSession(u: Pick<UnityProcess, 'ppid'>, procs: Proc[], runs: { pid: number; session?: string }[] = this.d.runs?.() ?? []): string | undefined {
     const byPid = new Map(procs.map((p) => [p.pid, p]));
     for (let pid = u.ppid, i = 0; pid > 1 && i < 8; pid = byPid.get(pid)?.ppid ?? 0, i++) {
       const r = runs.find((x) => x.pid === pid);
-      if (r?.session) return r.session === asker.session;
+      if (r?.session) return r.session;
     }
-    return place.id === asker.sandbox;
+    return undefined;
   }
 
   private async run(asker?: Asker): Promise<Reaped[]> {
