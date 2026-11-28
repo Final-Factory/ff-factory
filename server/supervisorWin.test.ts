@@ -533,7 +533,10 @@ test('windows (real PowerShell): live, still up after shutdown.exe said yes rebo
 });
 
 test('windows (real PowerShell): a daemon that works but cannot reach the portal holds the reboot until its last failed try is 2 minutes old (w6809 review)', { skip }, async (t) => {
-  const r = rig(t, 'stuck,unreachable', { rebootAfterS: REBOOT_AFTER_S, live: true, portalHoldS: 2 });
+  // w6834: both windows outlast a machine-wide stall. With a 3 s stuck window and a 2 s hold the supervisor's one check came
+  // just as the fresh daemon started (about 3 s into the episode), or read a last failed try a stall had aged past 2 s, and
+  // rebooted instead of holding (BEAST, 2026-11-28: "timed out waiting for portal held" after 120 s).
+  const r = rig(t, 'stuck,unreachable', { rebootAfterS: 40, live: true, portalHoldS: 40 });
   fs.writeFileSync(path.join(r.dir, 'elig.ps1'), ELIGIBLE_PS);
   fs.writeFileSync(path.join(r.dir, 'portal-down.txt'), '');
   const done = r.run({ noKill: true });

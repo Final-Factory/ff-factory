@@ -568,6 +568,10 @@ test('w6834: a refused call reads as git’s fatal error with its reason, and st
     const fence = gitFenceSync(a, { cwd: wt });
     assert.match(fence.refused ?? '', /^refused by FF Factory \(w5573\)/);
     assert.deepEqual(fence.args, [`--${fence.refused!.replace(/\s+/g, '-')}`]);
+    // A call that skips the scan names its refusal too (w6843's review: unscanned() dropped it).
+    const skipped = gitFenceSync(['-c', 'submodule.recurse=true', 'config', 'x'], { cwd: wt });
+    assert.match(skipped.refused ?? '', /^refused by FF Factory/);
+    assert.deepEqual(skipped.args, [`--${skipped.refused!.replace(/\s+/g, '-')}`]);
     const thrown = (() => {
       try {
         gitExecFileSync(a, { cwd: wt, encoding: 'utf8' });

@@ -676,7 +676,7 @@ export function needsScan(args: string[]): boolean {
 /** A call that skips the scan: fixed keys, and no lazy fetch of a missing object (git 2.45.1 on). */
 function unscanned(args: string[], env: Env): Fenced {
   const f = fenced(args, env, '', false);
-  return { args: f.args, env: { ...f.env, GIT_NO_LAZY_FETCH: '1' } };
+  return { ...f, env: { ...f.env, GIT_NO_LAZY_FETCH: '1' } };
 }
 
 /** What the fence's scan reads: SCANNED_KEYS, and every alias (aliasRefusal), which no override covers. */
