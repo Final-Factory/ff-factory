@@ -165,7 +165,8 @@ function rig(t: { after: (fn: () => void) => void }, plan: string, opts: RigOpts
         // 'exit', not execFile's close: a daemon left behind inherits the supervisor's output handles on Windows and keeps
         // them open, so a wait for the pipes to close lasted until the timeout (66 s on CI).
         const c = spawn(powershell!, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script], { stdio: 'ignore' });
-        const timer = setTimeout(() => c.kill(), 60_000);
+        // A supervisor that hangs is ended; 180 s outlasts a machine-wide stall (w6834, below).
+        const timer = setTimeout(() => c.kill(), 180_000);
         c.on('exit', (code) => {
           clearTimeout(timer);
           resolve({ code, took: Date.now() - t0 });
@@ -175,7 +176,11 @@ function rig(t: { after: (fn: () => void) => void }, plan: string, opts: RigOpts
   };
 }
 
-const until = async (what: string, ok: () => boolean, ms = 30_000) => {
+// w6834: each wait outlasts a machine-wide stall. On BEAST on 2026-11-28 the test processes' heartbeats ran up to 35 s late
+// and the w6809 review's test timed out at 30 s waiting for "portal held", which a later run on the same code passed. What
+// each test waits for is a line the supervisor writes once its own steps run, so a longer deadline holds every assertion and
+// only a real failure reaches it; it is looked at every 100 ms, so a pass takes no longer.
+const until = async (what: string, ok: () => boolean, ms = 120_000) => {
   for (const t0 = Date.now(); Date.now() - t0 < ms; await new Promise((r) => setTimeout(r, 100))) if (ok()) return;
   throw new Error(`timed out waiting for ${what}`);
 };
@@ -556,7 +561,7 @@ test('windows (real PowerShell): an eligibility check that hangs is stopped and 
   // A .NET wait a pipeline stop cannot cut short, as a hung registry or schtasks call would be: the stop takes 4 s.
   fs.writeFileSync(path.join(r.dir, 'elig.ps1'), "param($taskName) [Threading.Thread]::Sleep(4000); [pscustomobject]@{ eligible = $true; why = 'test: late'; task = $true }");
   const done = r.run();
-  await until('let go', () => r.log().includes('the eligibility check that hung has stopped (Stopped) and is let go'), 20_000);
+  await until('let go', () => r.log().includes('the eligibility check that hung has stopped (Stopped) and is let go'));
   await stopRun(r, done);
   const log = r.log();
   assert.match(log, /self-reboot: its eligibility check has not answered in 1 s; stopped, and tried again in 0 min \(w6792\)/);
