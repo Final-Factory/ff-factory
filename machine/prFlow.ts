@@ -18,7 +18,7 @@ import path from 'node:path';
 import { ghEnvFor, readGhAppTokens, remotesOf } from './ghApp.ts';
 import { gitFenceSync, isGit } from '../server/safeGit.ts';
 import { slotWriteRefusal } from './ffuSlots.ts';
-import { awayLabelsOf, awayNote, failedNote, offlineLabels, settleJobs, type Leg } from './awayRunners.ts';
+import { awayLabels, awayLabelsOf, awayNote, failedNote, mergeRunners, nextRunnerPage, runnerListPaths, settleJobs, type Leg, type Runner as GhRunner } from './awayRunners.ts';
 import { noPrCi } from './ciPaths.ts';
 import { fontAtlasNoise, mayBeDynamicFont } from '../server/editorNoise.ts';
 import { STALE_EVIDENCE, evidenceArgs, evidenceGated, evidencePython, evidenceRefusal, evidenceVerdict, findLocalPrEvidence, noScriptRefusal, updateLocalPlugin } from './evidenceGate.ts';
@@ -231,13 +231,28 @@ function headRuns(d: PrDeps, sha: string, repo?: string): WorkflowRun[] | string
 export function settleAwayRuns(d: Pick<PrDeps, 'run'>, repo: string, runs: WorkflowRun[]): number {
   const labels = awayLabelsOf(repo);
   if (!labels.length || runs.every((w) => w.status === 'completed')) return 0;
-  const rr = d.run('gh', ['api', `repos/${repo}/actions/runners?per_page=100`]);
-  let away: string[] = [];
-  try {
-    if (rr.code === 0) away = offlineLabels(JSON.parse(rr.out) as Parameters<typeof offlineLabels>[0], labels);
-  } catch {
-    away = [];
-  }
+  // w6828: the repository's runner list and the organization's, merged (w6824 moved the machines' ffu runners to an
+  // organization runner group); either refused, the other stands alone. ff-pr has no link to FF Factory's machines, so a
+  // label no listed runner carries is not away here (the portal's CI wait asks the machine link for it).
+  // A list cut short (a later page failed) is unreadable, not whole: a runner on the unread page may be online (w6830).
+  const list = (path: string): { runners?: GhRunner[] } | undefined => {
+    const runners: GhRunner[] = [];
+    for (let page: number | undefined = 1; page !== undefined; ) {
+      const rr = d.run('gh', ['api', `${path}?per_page=100${page > 1 ? `&page=${page}` : ''}`]);
+      if (rr.code !== 0) return undefined;
+      let body: { runners?: GhRunner[]; total_count?: number };
+      try {
+        body = JSON.parse(rr.out) as typeof body;
+      } catch {
+        return undefined;
+      }
+      runners.push(...(body.runners ?? []));
+      page = nextRunnerPage(page, body, runners.length);
+    }
+    return { runners };
+  };
+  const paths = runnerListPaths(repo);
+  const away = awayLabels(mergeRunners(list(paths.repo), list(paths.org)), labels);
   let legs = 0;
   for (const w of runs) {
     if (w.status === 'completed') continue;
