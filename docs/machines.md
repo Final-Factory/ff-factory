@@ -109,7 +109,9 @@ so starting nothing, about 15 WMI and perf-counter PowerShells hung beside it, a
   instance), and with no daemon connected it adds that its supervisor or daemon is stuck.
 - Stop-FFDaemon (stop, restart, deploy, unload) also asks every supervisor to end itself (w6862): it writes a fresh id into
   `logs\supervisor-stop.json`, and each supervisor ends, with its daemon, at its next 5 s step once the id is not the one it
-  read at its own start (a supervisor started later runs on). It then waits up to 25 s for them. On a PC or runner with UAC
+  read at its own start (a supervisor started later runs on). It then waits up to 25 s for them. It asks only after the kill
+  loop, once every step that can hang in WMI (w6784) has returned: a hang before that leaves the old daemon and its
+  supervisor up, so a stuck stop never leaves a link-only machine with no supervisor (review w6866). On a PC or runner with UAC
   off the supervisor runs High and an update or unload job runs at Medium (w6662), which can neither read the supervisor's
   command line nor end it: the kill left it running, and it started the daemon again after its back-off (Worker update CI run
   46196699062: three supervisors outlived an unload over the link, and two started daemons 40 s later).

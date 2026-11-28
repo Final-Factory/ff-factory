@@ -252,7 +252,6 @@ function Wait-FFSupervisorStop([DateTime]$Since) {
   }
 }
 function Stop-FFDaemon([switch]$Agents) {
-  $stopAt = Request-FFSupervisorStop 'a stop, update or unload of the daemon (Stop-FFDaemon)'
   $task = Get-ScheduledTask -TaskName '${task}' -ErrorAction SilentlyContinue
   if ($task) { $null = $task | Disable-ScheduledTask -ErrorAction SilentlyContinue; $task | Stop-ScheduledTask -ErrorAction SilentlyContinue }
   $marks = @(); $hosts = @()
@@ -267,6 +266,8 @@ function Stop-FFDaemon([switch]$Agents) {
     if ($i -eq 10) { foreach ($id in $kill) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue } }
     Start-Sleep -Milliseconds 500
   }
+  # Asked only after every step that can hang in WMI (w6784) has returned: a hang before it leaves the old daemon up (w6866).
+  $stopAt = Request-FFSupervisorStop 'a stop, update or unload of the daemon (Stop-FFDaemon)'
   Wait-FFSupervisorStop $stopAt
   if ($task) { $null = $task | Enable-ScheduledTask -ErrorAction SilentlyContinue }
   # A survivor would answer beside the daemon started next (w1918: three daemons on LothLaptop): fail, naming it, instead.
