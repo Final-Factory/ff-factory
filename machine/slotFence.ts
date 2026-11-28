@@ -42,7 +42,7 @@ export function slotFenceLine(asked: SlotFenceSetting, platform: NodeJS.Platform
   if (asked === 'off') return undefined;
   if (platform === 'win32') return `slot fence: ${asked} asked, but the per-slot fence is macOS and Linux only (Windows is stage 4 of w5544); nothing is watched`;
   const held = asked === 'on' ? 'on asked, but the enforcing fence is not built yet (a later change of w5616), so it runs as warn: ' : 'warn only (w5616): ';
-  return `slot fence: ${held}nothing is refused; each change in the root folders the per-slot fence would close to every sandbox worker (all but each slot's sandbox, temp, cache clones, game data and transcripts) is logged once an hour per folder. The watch cannot tell who wrote it (a worker, an unfenced editor or the daemon). Undo: slot_fence off and a daemon restart`;
+  return `slot fence: ${held}nothing is refused; each change in the root folders the per-slot fence would close to every sandbox worker (all but each slot's sandbox, temp, cache clones, game data and transcripts) is logged once an hour per folder (at a watched folder's top, once an hour per name, at most ${TOP_NAMES_PER_HOUR} names an hour). The watch cannot tell who wrote it (a worker, an unfenced editor or the daemon). Undo: slot_fence off and a daemon restart`;
 }
 
 export interface SlotWriteSetInput {
@@ -118,12 +118,23 @@ export function slotOwnedTop(i: SlotFenceWatchInput): (top: string, name: string
   const lockedInCache = i.sharedLock ? (sharedLockParents().get('cache') ?? new Set<string>()) : new Set<string>();
   return (top, name) => {
     const t = path.resolve(top);
-    if (t === tmp) return name.startsWith('ffa-') || name.startsWith('editor-');
+    // Session temps are in the temp root; editor temps are always in <root>/tmp (slotWriteSet), wherever tempDir is.
+    if (t === tmp && name.startsWith('ffa-')) return true;
+    if (t === path.join(root, 'tmp') && name.startsWith('editor-')) return true;
+    if (t === tmp) return false;
     if (t === cache) return name === SLOTS_CHILD || lockedInCache.has(name);
     if (t === path.join(root, 'gamedata')) return name === 'sandboxes';
     if (t === path.join(root, 'claude')) return name === 'projects';
     return false;
   };
+}
+
+/** At most this many top-level names of one watched folder are logged an hour (w6851's review); then one line. */
+export const TOP_NAMES_PER_HOUR = 20;
+
+/** The line once a watched folder passes TOP_NAMES_PER_HOUR new names in an hour. */
+export function slotFenceCapLine(top: string): string {
+  return `slot fence (warn): more than ${TOP_NAMES_PER_HOUR} names changed at the top of ${top} this hour; the rest are not logged until the hour is over (w5616)`;
 }
 
 /** The warn line for one change (a key of slotCaches.ts sharedEventHandler: one an hour per top entry or folder). */
@@ -133,5 +144,5 @@ export function slotFenceWarnLine(file: string, groupedIn?: string): string {
 
 /** Start the "warn" watch (slotCaches.ts watchShared: each folder and its first level, one line an hour per folder). */
 export function watchSlotFence(i: SlotFenceWatchInput, log: (l: string) => void, o: SharedWatchOptions = {}): () => void {
-  return watchShared(slotFenceWatched(i), log, { ...o, skipTop: slotOwnedTop(i), line: slotFenceWarnLine, perFolder: true });
+  return watchShared(slotFenceWatched(i), log, { ...o, skipTop: slotOwnedTop(i), line: slotFenceWarnLine, perFolder: true, topCap: { names: TOP_NAMES_PER_HOUR, line: slotFenceCapLine } });
 }

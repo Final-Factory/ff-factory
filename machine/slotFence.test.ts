@@ -5,7 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { slotFenceLine, slotFenceMode, slotFenceSetting, slotFenceWatched, slotOwnedTop, slotWriteSet, watchSlotFence } from './slotFence.ts';
+import { sharedEventHandler } from './slotCaches.ts';
+import { slotFenceCapLine, slotFenceLine, slotFenceMode, slotFenceSetting, slotFenceWarnLine, slotFenceWatched, slotOwnedTop, slotWriteSet, TOP_NAMES_PER_HOUR, watchSlotFence } from './slotFence.ts';
 
 const tmp = (t: TestContext) => {
   const d = fs.mkdtempSync(path.join(os.tmpdir(), 'slotfence-'));
@@ -79,6 +80,29 @@ test("slotOwnedTop: a slot's or a session's own entry in a shared folder is skip
   assert.ok(!own('/w/claude', '.claude.json'));
   assert.ok(!own('/w/home', 'ffa-x'), 'only in the temp root');
   assert.ok(!slotOwnedTop({ root: '/w' })('/w/cache', 'uv'), 'shared lock off: the caches close with the per-slot fence');
+});
+
+test("slotOwnedTop: with tempDir moved, editor temps in <root>/tmp are still a slot's own (w6851)", () => {
+  const own = slotOwnedTop({ root: '/w', tempDir: '/t' });
+  assert.ok(own('/w/tmp', 'editor-slot1'));
+  assert.ok(!own('/w/tmp', 'bench.queue'));
+  assert.ok(own('/t', 'ffa-abc'));
+  assert.ok(!own('/t', 'editor-slot1'), 'editor temps are never in a moved temp root');
+});
+
+test('the warn watch logs at most TOP_NAMES_PER_HOUR new names at a folder top an hour, then one line, and starts again after the hour (w6851)', () => {
+  let now = 1_000_000_000_000;
+  const lines: string[] = [];
+  const top = path.join(os.tmpdir(), `slotfence-cap-${process.pid}`); // never made: every name reads as a delete
+  const on = sharedEventHandler((l) => lines.push(l), { now: () => now, perFolder: true, line: slotFenceWarnLine, topCap: { names: TOP_NAMES_PER_HOUR, line: slotFenceCapLine } });
+  for (let k = 0; k < TOP_NAMES_PER_HOUR + 5; k++) on(top, top, `name-${k}`);
+  assert.equal(lines.length, TOP_NAMES_PER_HOUR + 1);
+  assert.equal(lines.at(-1), slotFenceCapLine(top));
+  on(path.join(top, 'sub'), top, 'x'); // below the top: its own folder's line, not capped
+  assert.equal(lines.length, TOP_NAMES_PER_HOUR + 2);
+  now += 3600_001;
+  on(top, top, 'later');
+  assert.match(lines.at(-1)!, /later changed/);
 });
 
 test("watchSlotFence: logs a change in a shared folder once an hour per folder, never a slot's own or the daemon's", async (t) => {
