@@ -157,7 +157,25 @@ jobs:
             mapfile -t files < <(grep -vE '^\s*(#|$)' .github/windows-tests.txt | cut -d'|' -f1 | tr -d ' ')
           fi
           echo "${#files[@]} test files ${shard[*]}"
+          # w6835: the tests' temp folder is a fresh one, so the next step can count what the suite leaves behind in it. It
+          # sits inside the runner's own TEMP, whose permissions it inherits: under $RUNNER_TEMP (D:\a\_temp) the w5717
+          # test's Low probe was refused the rename it must show (server/toolsLabelsWin.test.ts:103, run 46193757772).
+          d="$(cygpath -u "$TEMP")/ff-tests-tmp"
+          mkdir -p "$d"
+          echo "FF_TESTS_TMP=$d" >> "$GITHUB_ENV"
+          t="$(cygpath -w "$d")"
+          export TEMP="$t" TMP="$t" TMPDIR="$t"
           node scripts/test-watchdog.ts --minutes $([ "$ALL" = true ] && echo 15 || echo 9) -- node --import ./scripts/testEnv.ts --test --test-timeout=300000 "${shard[@]}" --test-reporter=spec --test-reporter-destination=stdout --test-reporter=./scripts/test-inflight-reporter.ts --test-reporter-destination=stdout --test-reporter=./scripts/test-file-times.ts --test-reporter-destination=stdout "${files[@]}"
+      - name: Nothing left in the tests' temp folder
+        # w6835: a full Windows run with a fresh TEMP leaves 0 entries (w6476 made it so, PR #1498; freezeWatch and the
+        # ffbox tests slipped back). Each entry is a test's folder or file that no teardown removed: use server/testTmp.ts.
+        if: always()
+        shell: bash
+        run: |
+          left="$(ls -A "$FF_TESTS_TMP" 2>/dev/null)"
+          n=$(printf '%s' "$left" | grep -c . || true)
+          echo "$n entries left in the tests' temp folder"
+          [ "$n" = 0 ] || { echo "$left" | head -50; echo "::error::$n entries left in the tests' temp folder (w6835)"; exit 1; }
       - name: Test files' time (the slowest, and a file whose process outlives its tests)
         if: always() && (github.event_name == 'schedule' || inputs.all)
         shell: bash

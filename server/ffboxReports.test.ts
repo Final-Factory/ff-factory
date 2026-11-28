@@ -2,8 +2,6 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { ProviderManager } from './providers.ts';
@@ -13,28 +11,33 @@ import { FROM_CONNECTOR_TYPES, PROVIDER_QUERIES, REPORT_LIMITS, mintProviderToke
 import { CATALOG } from './launch.ts';
 import { MockConnector } from '../e2e/mockConnector.ts';
 import type { Config } from './config.ts';
+import { tmpDir } from './testTmp.ts';
 
 const RID = '20261003T101500Z-crash-3a9f01c2d4';
 const sha = (b: Buffer) => createHash('sha256').update(b).digest('hex');
 
 async function setup(t: { after: (fn: () => Promise<void> | void) => void }) {
-  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ffbox-reports-'));
+  const dataDir = tmpDir('ffbox-reports-');
+  // w6835: the links close before anything can fail (a hello that timed out under load skipped this). The folder goes when
+  // this file's process exits (tmpDir, as in providers.test.ts): a link's close event arms a save after pm.close().
+  let c: MockConnector | undefined;
+  let pm: ProviderManager | undefined;
+  let server: http.Server | undefined;
+  t.after(() => {
+    c?.close();
+    pm?.close();
+    server?.close();
+  });
   const token = mintProviderToken();
   const cfg = { dataDir, providers: { ffbox: { enabled: true, tokenSha256: tokenSha256(token) } } } as unknown as Config;
-  const pm = new ProviderManager(cfg);
+  pm = new ProviderManager(cfg);
   pm.statusPollMs = 0;
   const store = new AttachmentStore(dataDir);
-  const server = http.createServer();
-  server.on('upgrade', (req, socket, head) => pm.upgrade(req, socket, head, '127.0.0.1'));
-  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
-  const c = new MockConnector(`http://127.0.0.1:${(server.address() as AddressInfo).port}`, token);
+  server = http.createServer();
+  server.on('upgrade', (req, socket, head) => pm!.upgrade(req, socket, head, '127.0.0.1'));
+  await new Promise<void>((r) => server!.listen(0, '127.0.0.1', r));
+  c = new MockConnector(`http://127.0.0.1:${(server.address() as AddressInfo).port}`, token);
   await c.hello({ protocol: 2 });
-  t.after(() => {
-    c.close();
-    pm.close();
-    server.close();
-    fs.rmSync(dataDir, { recursive: true, force: true });
-  });
   return { pm, store, c, dataDir };
 }
 
