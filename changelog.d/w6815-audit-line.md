@@ -1,0 +1,1 @@
+- **The remote branch delete audit line now reaches daemon.log and the portal journal** (w6815). The guard sends it on the junction-rm signal, whose filter kept only junction rm lines, so the live check found no audit line for a real delete. `junctionRmSignalLine` now keeps lines that start with `w6815 remote branch delete allowed: ` too.
