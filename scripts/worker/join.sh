@@ -25,6 +25,14 @@ if [[ $PORTAL_COMMIT =~ ^[0-9a-f]{40}$ ]]; then
   INSTALL_URL="https://raw.githubusercontent.com/Final-Factory/ff-factory/$PORTAL_COMMIT/scripts/worker/install.sh"
   REF_ARGS=(--ref "$PORTAL_COMMIT")
 fi
+# The portal writes its project here (w57, w58): its name, whether it is a Unity game, and its repo, which the installer
+# clones (unset, it clones Final Factory's: Lens Scout's PCs did). Unset (run from a clone): Final Factory's, with Unity.
+PROJECT_NAME='__FF_PROJECT_NAME__'
+PROJECT_UNITY='__FF_PROJECT_UNITY__'
+PROJECT_REPO='__FF_PROJECT_REPO__'
+PROJECT_ARGS=()
+[[ $PROJECT_REPO == https://* ]] && PROJECT_ARGS+=(--repo-url "$PROJECT_REPO")
+[ "$PROJECT_UNITY" = false ] && PROJECT_ARGS+=(--no-unity)
 ROOT='' MAX_SANDBOXES='' MAX_AGENTS='' MAX_UNITY='' DRY_RUN=0 YES=0 TAILSCALE='' INSTALLER='' SKIP_SETUP=0
 
 while [ $# -gt 0 ]; do
@@ -175,7 +183,11 @@ LS=${MAX_SANDBOXES:-$(json "$WORK/check.json" limits.maxSandboxes)}
 LA=${MAX_AGENTS:-$(json "$WORK/check.json" limits.maxAgentsPerSandbox)}
 LU=${MAX_UNITY:-$(json "$WORK/check.json" limits.maxUnity)}
 say "The code is good: this computer joins as '$ID' (code valid until $(json "$WORK/check.json" expiresAt))."
-say "Limits: $LS sandboxes, $LA agents per sandbox, $LU Unity editors at once ($(json "$WORK/check.json" defaultsWhy))."
+if [ "$PROJECT_UNITY" = false ]; then
+  say "Limits: $LS sandboxes, $LA agents per sandbox ($(json "$WORK/check.json" defaultsWhy)). $PROJECT_NAME uses no Unity editor."
+else
+  say "Limits: $LS sandboxes, $LA agents per sandbox, $LU Unity editors at once ($(json "$WORK/check.json" defaultsWhy))."
+fi
 ROOT=${ROOT:-$(tty_read 'Root folder (an empty or new folder with 200+ GB free)' "$ROOT_GUESS")}
 say "Root: $ROOT."
 if [ "$DRY_RUN" = 1 ]; then say 'Dry run: nothing was changed, and the code is still unused. Run it again without --dry-run to join.'; exit 0; fi
@@ -191,7 +203,7 @@ node -e 'const fs=require("fs");const j=JSON.parse(fs.readFileSync(process.argv[
 say "The portal made the record for '$ID' and issued its credential (...$(json "$WORK/join.json" last4)), written to a private file for the installer."
 
 step 'Installing (install.sh)'
-args=(--root "$ROOT" --portal-url "$PORTAL" --max-sandboxes "$LS" --max-agents-per-sandbox "$LA" --max-unity "$LU" --credential-file "$CRED" --no-ssh ${REF_ARGS[@]+"${REF_ARGS[@]}"})
+args=(--root "$ROOT" --portal-url "$PORTAL" --max-sandboxes "$LS" --max-agents-per-sandbox "$LA" --max-unity "$LU" --credential-file "$CRED" --no-ssh ${REF_ARGS[@]+"${REF_ARGS[@]}"} ${PROJECT_ARGS[@]+"${PROJECT_ARGS[@]}"})
 rc=0
 if [ -n "$INSTALLER" ]; then bash "$INSTALLER" "${args[@]}" || rc=$?; else bash -c "$(curl -fsSL "$INSTALL_URL")" -- "${args[@]}" || rc=$?; fi
 rm -f "$CRED"

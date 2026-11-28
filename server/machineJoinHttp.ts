@@ -39,6 +39,11 @@ export interface MachineJoinDeps {
   script(kind: JoinScript): string | undefined;
   /** This portal's own full commit (server/version.ts portalCommit): the join scripts install exactly it (w5516). */
   commit?(): string | undefined;
+  /**
+   * This portal's project (config.json project and repo.url): the join scripts clone its repo and talk about Unity only
+   * when it is a Unity game (w57, w58). Undefined: the scripts' own defaults, Final Factory's repo and Unity.
+   */
+  project?(): JoinProject;
   /** Why it acts on nothing (a dry-run portal), or undefined. */
   refused?(): string | undefined;
   /** A line for the owners' [machines] report. */
@@ -56,6 +61,26 @@ export const PORTAL_URL_MARK = '__FF_PORTAL_URL__';
 export const PORTAL_COMMIT_MARK = '__FF_PORTAL_COMMIT__';
 /** The placeholder join.cmd carries for the join code ('' in the download any PC may take: the bootstrap asks). */
 export const JOIN_CODE_MARK = '__FF_JOIN_CODE__';
+export const PROJECT_NAME_MARK = '__FF_PROJECT_NAME__';
+export const PROJECT_UNITY_MARK = '__FF_PROJECT_UNITY__';
+export const PROJECT_REPO_MARK = '__FF_PROJECT_REPO__';
+
+export interface JoinProject {
+  name: string;
+  unity: boolean;
+  repoUrl: string;
+}
+
+/**
+ * The project's marks written into join.ps1 and join.sh, each safe inside a quoted string of either shell: a name of
+ * plain characters (else "the project"), "true" or "false", and an https repo URL or nothing (the installer's default).
+ * w58: before these, a join for Lens Scout's portal cloned Final Factory's repo, the installer's default.
+ */
+export function withProject(text: string, p: JoinProject | undefined): string {
+  const name = (p?.name ?? '').replace(/[^A-Za-z0-9 ._-]/g, '').trim() || 'the project';
+  const repo = p && /^https:\/\/[A-Za-z0-9.-]+\/[A-Za-z0-9._\/-]+$/.test(p.repoUrl) ? p.repoUrl : '';
+  return text.split(PROJECT_NAME_MARK).join(name).split(PROJECT_UNITY_MARK).join(p?.unity === false ? 'false' : 'true').split(PROJECT_REPO_MARK).join(repo);
+}
 export type JoinScript = 'windows' | 'unix' | 'cmd';
 /** The download's file name. */
 export const WINDOWS_INSTALLER_NAME = 'ff-factory-join.cmd';
@@ -146,7 +171,7 @@ export function machineJoinHttp(d: MachineJoinDeps) {
         return;
       }
       const commit = d.commit?.();
-      const out = text.split(PORTAL_URL_MARK).join(d.portalUrl(req)).split(PORTAL_COMMIT_MARK).join(commit && /^[0-9a-f]{40}$/.test(commit) ? commit : '');
+      const out = withProject(text.split(PORTAL_URL_MARK).join(d.portalUrl(req)).split(PORTAL_COMMIT_MARK).join(commit && /^[0-9a-f]{40}$/.test(commit) ? commit : ''), d.project?.());
       res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' }).end(out);
       return;
     }

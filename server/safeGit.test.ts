@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { FIXED_GIT_CONFIG, HOOKS, SUBMODULE_GIT_CONFIG, submoduleRecursion, submoduleRefusal, aliasRefusal, gitlinkListArgs, gitlinkIn, gitlinkCovered, gitFence, wholeIndexCall, fenceArgs, firstWinsArgs, firstWinsRefusal, gitExecFileSync, gitFenceSync, gitOffThread, gitSpawnSync, isGit, lazyFetchOff, needsScan, parseScan, refusal, scanCut, scannedOverrides, splitGlobal, withConfigFirst } from './safeGit.ts';
+import { FIXED_GIT_CONFIG, HOOKS, SUBMODULE_GIT_CONFIG, submoduleRecursion, submoduleRefusal, aliasRefusal, gitlinkListArgs, gitlinkIn, gitlinkCovered, gitFence, wholeIndexCall, fenceArgs, firstWinsArgs, firstWinsRefusal, gitExecFile, gitExecFileSync, gitFenceSync, gitOffThread, gitSpawn, gitSpawnSync, isGit, REFUSED_EXIT, SCAN_TIMEOUT_MS, lazyFetchOff, needsScan, parseScan, refusal, scanCut, scannedOverrides, splitGlobal, withConfigFirst } from './safeGit.ts';
 import { readGitStatus } from './gitStatus.ts';
 import { run } from './proc.ts';
 
@@ -116,10 +116,22 @@ export function gitSpawnProblems(files: { rel: string; text: string }[]): string
   const problems: string[] = [];
   for (const { rel, text } of files) {
     if (rel === 'server/safeGit.ts') continue;
-    // A shell that runs git (`bash -c "git ... | tar ..."`): its environment must come from gitFence, on the same line.
+    // A shell that runs git (`bash -c "git ... | tar ..."`, `cd "$1" && git ...`): its environment must come from gitFenceEnv,
+    // on the same line, which throws a refusal (w6848).
     text.split('\n').forEach((l, i) => {
-      if (/['"]-c['"],\s*['"`]git\s/.test(l) && !/\bgitFence(Sync)?\(/.test(l)) problems.push(`${rel}:${i + 1}: a shell runs git without server/safeGit.ts (give it gitFence's env)`);
+      if (/['"]-c['"],\s*(?:`[^`]*|'[^']*|"[^"]*)\bgit\s/.test(l) && !/\bgitFenceEnv\(/.test(l)) problems.push(`${rel}:${i + 1}: a shell runs git without server/safeGit.ts (give it gitFenceEnv's env)`);
     });
+    // Every gitFence/gitFenceSync call must have its refusal read (w6848: worker.ts took only `.env`, so a refused call still
+    // ran). Per file, not per line, so no way of writing the call slips past (await or not, destructured, kept in a variable,
+    // over several lines): the file needs at least as many readers of `refused` (each name it is read from as `x.refused`, or each
+    // `{ refused }` taken apart) as calls, comments aside. gitFenceEnv reads it for you.
+    const code = text.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|\s)\/\/.*$/gm, '$1');
+    const calls = [...code.matchAll(/\bgitFence(?:Sync)?\(/g)].length;
+    // Readers, not reads (review of w6848): `if (f.refused !== undefined) return refusedStderr(f.refused)` reads one call's
+    // refusal twice, so each name it is read from counts once, as does each `{ refused } =` and each `(...).refused`.
+    const readers = new Set([...code.matchAll(/\b(\w+)\.refused\b/g)].map((m) => m[1]));
+    const reads = readers.size + [...code.matchAll(/\)\.refused\b|\{[^}=]*\brefused\b(?!\?|\s*:\s*(?:string|undefined)\b)[^}=]*\}\s*=/g)].length;
+    if (calls > reads) problems.push(`${rel}: ${calls} gitFence call(s) but ${reads} reader(s) of refused, so a call the fence refuses still runs (read .refused, or use gitFenceEnv, which throws the refusal)`);
     const { names, spaces } = childProcessNames(text);
     // execFileOffThread starts what it is given (server/spawnThread.ts, w6077): each caller is checked as if it were execFile.
     for (const m of text.matchAll(/import\s*\{([^}]*)\}\s*from\s*['"][^'"]*spawnThread(?:\.ts)?['"]/g)) {
@@ -157,17 +169,46 @@ test('w5541: the lint catches a raw git spawn, an aliased one and a new generic 
     { rel: 'machine/c.ts', text: "import cp from 'node:child_process';\ncp.spawn('git.exe', []);\n" },
     { rel: 'machine/d.ts', text: "import { spawn } from 'node:child_process';\nexport const go = (bin: string) => spawn(bin, []);\n" },
     { rel: 'machine/e.ts', text: "import { spawn } from 'node:child_process';\nimport { run } from './proc.ts';\nspawn('node', []);\nrun('git', []);\nd.spawn('git', []);\n" },
-    { rel: 'scripts/f.ts', text: "await must('copy', 'bash', ['-c', `git -C \"$1\" archive HEAD | tar -x`, 'x', src]);\nawait must('copy', 'bash', ['-c', `git archive HEAD`], { env: (await gitFence([])).env });\n" },
+    { rel: 'scripts/f.ts', text: "await must('copy', 'bash', ['-c', `git -C \"$1\" archive HEAD | tar -x`, 'x', src]);\nawait must('copy', 'bash', ['-c', `git archive HEAD`], { env: (await gitFence([])).env });\nawait must('copy', 'bash', ['-c', `git archive HEAD`], { env: await gitFenceEnv([], 'copy') });\n" },
     { rel: 'machine/g.ts', text: "import { execFileOffThread as eft } from '../server/spawnThread.ts';\neft('git', [], {}, cb);\neft(bin, [], {}, cb);\neft('powershell.exe', [], {}, cb);\n" },
   ]);
-  assert.equal(p.length, 7, p.join('\n'));
+  assert.equal(p.length, 9, p.join('\n'));
   assert.match(p[0], /^machine\/a\.ts:2: execFile\('git'/);
   assert.match(p[1], /^machine\/b\.ts:2: ss\('git'/);
   assert.match(p[2], /^machine\/c\.ts:2: cp\.spawn\('git\.exe'/);
   assert.match(p[3], /^machine\/d\.ts:2: spawn\(bin, \.\.\.\) runs a program a variable names/);
   assert.match(p[4], /^scripts\/f\.ts:1: a shell runs git without server\/safeGit\.ts/);
-  assert.match(p[5], /^machine\/g\.ts:2: eft\('git'/);
-  assert.match(p[6], /^machine\/g\.ts:3: eft\(bin, \.\.\.\) runs a program a variable names/);
+  assert.match(p[5], /^scripts\/f\.ts:2: a shell runs git without server\/safeGit\.ts/);
+  assert.match(p[6], /^scripts\/f\.ts: 1 gitFence call\(s\) but 0 reader\(s\) of refused/);
+  assert.match(p[7], /^machine\/g\.ts:2: eft\('git'/);
+  assert.match(p[8], /^machine\/g\.ts:3: eft\(bin, \.\.\.\) runs a program a variable names/);
+});
+
+test('w6848: the lint catches every way of dropping gitFence\'s refusal, and passes a call that reads it', () => {
+  const bad: Record<string, string> = {
+    nested: "const env = (await gitFence(['-C', path.join(a, b), 'archive'])).env;\n",
+    noAwait: "const env = gitFenceSync(['status']).env;\n",
+    destructured: "const { env } = await gitFence(['status']);\n",
+    destructuredSync: "const { args, env } = gitFenceSync(['status']);\n",
+    multiLine: "const env = (await gitFence(\n  ['status'],\n  { cwd },\n)).env;\n",
+    kept: "const f = await gitFence(a);\nawait run(f.args, f.env);\n",
+    typed: "const f: { args: string[]; env: Env; refused?: string } = await gitFence(a);\nawait run(f.args, f.env);\n",
+    inComment: "const f = await gitFence(a); // f.refused is checked elsewhere\n/* if (f.refused) */ await run(f.args, f.env);\n",
+    twoReads: "const f = await gitFence(a);\nif (f.refused !== undefined) return { code: 128, stderr: refusedStderr(f.refused) };\nconst g = await gitFence(b);\nspawn('git', g.args, { env: g.env });\n",
+    second: "const f = await gitFence(a);\nif (f.refused) throw new Error('refused');\nconst g = gitFenceSync(b);\nrun(g.args, g.env);\n",
+    shellCd: "await must('copy', 'bash', ['-c', `cd \"$1\" && git archive HEAD | tar -x`, 'x', src]);\n",
+  };
+  for (const [name, text] of Object.entries(bad)) {
+    const p = gitSpawnProblems([{ rel: `scripts/${name}.ts`, text }]);
+    assert.equal(p.length, 1, `${name}: ${p.join('\n')}`);
+    assert.match(p[0], name === 'shellCd' ? /a shell runs git without server\/safeGit\.ts/ : /gitFence call\(s\) but \d reader\(s\) of refused/, name);
+  }
+  const good: Record<string, string> = {
+    read: "const f = await gitFence(a);\nif (f.refused !== undefined) return refusedResult(f.refused);\nawait run(f.args, f.env);\n",
+    destructured: "const { args, env, refused } = gitFenceSync(a);\nif (refused) throw new Error(refused);\n",
+    fenceEnv: "await must('copy', 'bash', ['-c', `git archive HEAD`], { env: await gitFenceEnv([], 'copy') });\n",
+  };
+  for (const [name, text] of Object.entries(good)) assert.deepEqual(gitSpawnProblems([{ rel: `scripts/${name}.ts`, text }]), [], name);
 });
 
 // ---------------------------------------------------------------- the pieces
@@ -538,7 +579,8 @@ test('w5573: a repository-set url.insteadOf refuses the daemon’s push and fetc
     git(f.root, '--git-dir', theirs, 'update-ref', '-d', 'refs/heads/sandbox/x');
     const push = await run('git', ['-C', wt, 'push', 'origin', 'sandbox/x']);
     assert.notEqual(push.code, 0);
-    assert.match(push.stderr, /refused-by-FF-Factory/);
+    assert.equal(push.code, REFUSED_EXIT);
+    assert.match(push.stderr, /^fatal: refused by FF Factory \(w5573\): /, 'git’s own form for a fatal error, the reason its whole message (w6834)');
     assert.equal(spawnSync('git', ['--git-dir', theirs, 'rev-parse', '--verify', '--quiet', 'refs/heads/sandbox/x']).status, 1, 'nothing reached the planted remote');
     assert.notEqual((await run('git', ['-C', wt, 'fetch', 'origin'])).code, 0);
     assert.equal((await run('git', ['-C', wt, 'status', '--porcelain'])).code, 0, 'a call that reaches no remote still runs');
@@ -549,6 +591,62 @@ test('w5573: a repository-set url.insteadOf refuses the daemon’s push and fetc
   } finally {
     fs.rmSync(f.root, { recursive: true, force: true });
   }
+});
+
+test('w6834: a refused call reads as git’s fatal error with its reason, and starts no git where the runner can answer', { skip }, async () => {
+  const f = fixture();
+  try {
+    const { main, wt } = worktree(f);
+    const origin = path.join(f.root, 'origin.git');
+    const theirs = path.join(f.root, 'theirs.git');
+    git(f.root, 'init', '-q', '--bare', origin);
+    git(f.root, 'init', '-q', '--bare', theirs);
+    git(main, 'remote', 'add', 'origin', slash(origin));
+    git(main, 'config', `url.${slash(theirs)}.insteadOf`, slash(origin));
+    const a = ['push', 'origin', 'sandbox/x'];
+    const why = /^fatal: refused by FF Factory \(w5573\): [^\n]+\n$/;
+    // The fence names the refusal; its arguments are still an option git rejects, for a runner that must start git.
+    const fence = gitFenceSync(a, { cwd: wt });
+    assert.match(fence.refused ?? '', /^refused by FF Factory \(w5573\)/);
+    assert.deepEqual(fence.args, [`--${fence.refused!.replace(/\s+/g, '-')}`]);
+    // A call that skips the scan names its refusal too (w6843's review: unscanned() dropped it).
+    const skipped = gitFenceSync(['-c', 'submodule.recurse=true', 'config', 'x'], { cwd: wt });
+    assert.match(skipped.refused ?? '', /^refused by FF Factory/);
+    assert.deepEqual(skipped.args, [`--${skipped.refused!.replace(/\s+/g, '-')}`]);
+    const thrown = (() => {
+      try {
+        gitExecFileSync(a, { cwd: wt, encoding: 'utf8' });
+      } catch (e) {
+        return e as { status: number; stderr: string; message: string };
+      }
+    })();
+    assert.equal(thrown?.status, REFUSED_EXIT);
+    assert.match(thrown!.stderr, why);
+    assert.match(thrown!.message, /^Command failed: git push origin sandbox\/x\nfatal: refused by FF Factory \(w5573\)/);
+    const buf = gitSpawnSync(a, { cwd: wt });
+    assert.equal(buf.status, REFUSED_EXIT);
+    assert.ok(Buffer.isBuffer(buf.stderr), 'no encoding: Buffers, as spawnSync gives');
+    assert.match(String(buf.stderr), why);
+    const cb = await new Promise<{ e: (Error & { code?: unknown }) | null; err: string }>((res) => gitExecFile(a, { cwd: wt }, (e, _out, err) => res({ e, err })));
+    assert.equal(cb.e?.code, REFUSED_EXIT);
+    assert.match(cb.err, why);
+    // gitSpawn hands back a live child, so it starts git with the rejected option: exit 129, the reason in git's stderr.
+    const child = gitSpawn(a, { cwd: wt });
+    let err = '';
+    child.stderr!.on('data', (b: Buffer) => (err += b.toString()));
+    const code = await new Promise((res) => child.on('close', res));
+    assert.equal(code, 129);
+    assert.match(err, /^unknown option: --refused-by-FF-Factory-\(w5573\)/);
+    assert.equal(spawnSync('git', ['--git-dir', theirs, 'rev-parse', '--verify', '--quiet', 'refs/heads/sandbox/x']).status, 1, 'nothing reached the planted remote');
+  } finally {
+    fs.rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+test('w6834: the scan’s deadline outlasts a machine-wide stall of 35 s (BEAST, 2026-11-28), and a timed-out scan still refuses', () => {
+  assert.ok(SCAN_TIMEOUT_MS >= 60_000, `${SCAN_TIMEOUT_MS} ms`);
+  assert.equal(scanCut(null, 'ETIMEDOUT', 'local\0x\ny\0'), 'ETIMEDOUT');
+  assert.equal(scanCut(null, 'timed out', ''), 'timed out');
 });
 
 test('w6650: remote add with its fetch is refused in every checkout, in any spelling; a plain remote add passes', () => {
@@ -611,15 +709,15 @@ test('w6632: a scanned key past the scan’s output limit runs on plain git, nev
     const proc = await run('git', ['-C', wt, 'push', 'origin', 'sandbox/x']);
     const off = await gitOffThread(['push', 'origin', 'sandbox/x'], { cwd: wt, timeoutMs: 60_000 });
     for (const [name, code, err] of [['gitSpawnSync', sync.status, sync.stderr], ['run', proc.code, proc.stderr], ['gitOffThread', off.code, off.stderr]] as const) {
-      assert.notEqual(code, 0, name);
-      assert.match(String(err), /refused-by-FF-Factory-\(w6632\)/, `${name}: ${err}`);
+      assert.equal(code, REFUSED_EXIT, name);
+      assert.match(String(err), /^fatal: refused by FF Factory \(w6632\): the fence's scan of this repository's config was cut short \(/, `${name}: ${err}`);
     }
     assert.equal(spawnSync('git', ['--git-dir', theirs, 'rev-parse', '--verify', '--quiet', 'refs/heads/sandbox/x']).status, 1, 'nothing reached the planted remote');
     assert.match(String(gitSpawnSync(['status'], { cwd: wt, encoding: 'utf8', timeout: 60_000 }).stderr), /w6632/, 'every scanned call fails closed');
     // Without the padding the same push is refused by w5573, which the cut scan hid.
     fs.writeFileSync(cfg, fs.readFileSync(cfg, 'utf8').replace(/\[remotes\]\n\tpad = x+\n/, ''));
     const plain = gitSpawnSync(['push', 'origin', 'sandbox/x'], { cwd: wt, encoding: 'utf8', timeout: 60_000 });
-    assert.match(String(plain.stderr), /refused-by-FF-Factory-\(w5573\)/);
+    assert.match(String(plain.stderr), /^fatal: refused by FF Factory \(w5573\)/);
   } finally {
     fs.rmSync(f.root, { recursive: true, force: true });
   }
@@ -741,8 +839,8 @@ test('w6650: an uploadpack that an includeIf switches on only after remote add w
       const proc = await run('git', ['-C', main, ...a]);
       const off = await gitOffThread(a, { cwd: main, timeoutMs: 30_000 });
       for (const [name, code, err] of [['gitSpawnSync', sync.status, sync.stderr], ['run', proc.code, proc.stderr], ['gitOffThread', off.code, off.stderr]] as const) {
-        assert.notEqual(code, 0, `${name} ${o}`);
-        assert.match(String(err), /refused-by-FF-Factory-\(w6650\)/, `${name} ${o}: ${err}`);
+        assert.equal(code, REFUSED_EXIT, `${name} ${o}`);
+        assert.match(String(err), /^fatal: refused by FF Factory \(w6650\)/, `${name} ${o}: ${err}`);
       }
       assert.ok(gitFenceSync(a, { cwd: main }).args.some((x) => /refused-by-FF-Factory-\(w6650\)/.test(x)), `gitFenceSync ${o}`);
     }

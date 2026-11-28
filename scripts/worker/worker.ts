@@ -39,7 +39,7 @@ import { REINSTALL_KEEPS, driveRootOf, isHostFile, moveMap, readMoved, rebaseJso
 import { readJsonDurable as readJsonFile } from '../../server/durable.ts';
 import { publishAgentTools } from '../../server/agentTools.ts';
 import { agentGitDir, ensureAgentGit } from '../../server/agentGit.ts';
-import { gitFence, isGit } from '../../server/safeGit.ts';
+import { gitFence, gitFenceEnv, isGit, REFUSED_EXIT, refusedStderr } from '../../server/safeGit.ts';
 import { daemonNodePinLine } from '../../shared/machineBaseline.ts';
 import { NODE_GROUP, agentNodeDir, agentNodeExe, ensureAgentNode, ensureDaemonNode, firewallCheckScript, parseFirewallCheck } from '../../server/agentNode.ts';
 import { ADMIN_PROBE_PS, aclArgs, adminFromProbe, authorizeIn, authorizedKeysFile, fetchPortalKey, hostnameFallback, keyBlob, parseKeyscan, registerSsh, revokeIn, tailnetNameOf, tailscaleCandidates } from './portalSsh.ts';
@@ -135,6 +135,8 @@ export interface Manifest {
   devDrive?: DevDriveRecord;
   /** A play-only computer (w1946, w2004): no game repo clone and no Dev Drive, now and at every update; the tray app stays. */
   playOnly?: boolean;
+  /** Its portal's project is no Unity game (install --no-unity, w57): it may run no Unity editor, now and at every update. */
+  noUnity?: boolean;
 }
 
 export function readManifest(root: string): Manifest | undefined {
@@ -196,6 +198,8 @@ export interface InstallOptions {
    * sandboxes and no Dev Drive; the daemon, its tray app, the player-slot pair and their firewall rules as on any computer.
    */
   playOnly?: boolean;
+  /** The portal's project is no Unity game (w57, join.ps1 and join.sh pass it): maxUnity may be 0, and root.json keeps it. */
+  noUnity?: boolean;
   maxSandboxes: number;
   maxAgentsPerSandbox: number;
   maxUnity: number;
@@ -359,7 +363,8 @@ interface Ran {
 /** Run a program, its output captured; `live` streams its stderr (git's own progress) instead. */
 export async function exec(cmd: string, args: string[], o: { cwd?: string; env?: NodeJS.ProcessEnv; input?: string; live?: boolean; timeoutMs?: number; onLine?: (line: string) => void } = {}): Promise<Ran> {
   // w5541: git runs no program the checkout's own config names (server/safeGit.ts).
-  const f = isGit(cmd) ? await gitFence(args, { cwd: o.cwd, env: o.env }) : { args, env: o.env ?? process.env };
+  const f: { args: string[]; env: NodeJS.ProcessEnv; refused?: string } = isGit(cmd) ? await gitFence(args, { cwd: o.cwd, env: o.env }) : { args, env: o.env ?? process.env };
+  if (f.refused !== undefined) return { code: REFUSED_EXIT, stdout: '', stderr: refusedStderr(f.refused) };
   return new Promise((resolve) => {
     const child = spawn(cmd, f.args, { cwd: o.cwd, env: f.env, windowsHide: true, stdio: ['pipe', 'pipe', o.live ? 'inherit' : 'pipe'] });
     let stdout = '';
@@ -403,6 +408,16 @@ async function must(what: string, cmd: string, args: string[], o: Parameters<typ
   const r = await exec(cmd, args, o);
   if (r.code !== 0) throw new Error(`${what} failed (${r.code}): ${(r.stderr || r.stdout).trim().slice(-600)}`);
   return r.stdout;
+}
+
+/**
+ * The daemon's code from `src`'s HEAD, unpacked into `dir`: `git archive` piped to tar under the fence's environment. git runs
+ * inside bash here, past exec's own refusal check, so gitFenceEnv fails this step with the fence's reason, starting
+ * neither bash nor git, (w6848; git archive runs a repository's filter smudge command, measured on git 2.56.1).
+ */
+export async function copyDaemonCode(src: string, dir: string): Promise<void> {
+  const what = 'copying the daemon code';
+  await must(what, 'bash', ['-c', `git -C "$1" archive --format=tar HEAD server shared machine scripts/unity-windows.ps1 package.json package-lock.json | tar -xf - -C "$2"`, 'x', src, dir], { env: await gitFenceEnv(['-C', src, 'archive'], what) });
 }
 
 async function ps(what: string, script: string, timeoutMs = 5 * 60_000): Promise<string> {
@@ -488,7 +503,7 @@ export interface Facts {
 }
 
 /** Every reason the install cannot go ahead, from facts gathered without changing anything. Exported for tests. */
-export function preflightProblems(f: Facts, o: Pick<InstallOptions, 'root' | 'portalUrl' | 'maxSandboxes' | 'maxAgentsPerSandbox' | 'maxUnity'> & { instance?: string; owner?: string; devDrive?: 'on' | 'off'; devDriveMaxGB?: number; moveToDevDrive?: boolean }): string[] {
+export function preflightProblems(f: Facts, o: Pick<InstallOptions, 'root' | 'portalUrl' | 'maxSandboxes' | 'maxAgentsPerSandbox' | 'maxUnity'> & { instance?: string; noUnity?: boolean; owner?: string; devDrive?: 'on' | 'off'; devDriveMaxGB?: number; moveToDevDrive?: boolean }): string[] {
   const p: string[] = [];
   // The Dev Drive (w900): its flags must make sense, and a move starts only when nothing works in the sandboxes.
   if (o.devDrive === 'on' && f.platform !== 'win32') p.push('--dev-drive: a Dev Drive is a Windows feature (this is not Windows)');
@@ -530,8 +545,9 @@ export function preflightProblems(f: Facts, o: Pick<InstallOptions, 'root' | 'po
   for (const [k, v, lo, hi] of [
     ['max-sandboxes', o.maxSandboxes, 1, 20],
     ['max-agents-per-sandbox', o.maxAgentsPerSandbox, 1, 6],
-    // An instance may run no Unity editor at all (w14: a second portal's daemon beside the main one's editors).
-    ['max-unity', o.maxUnity, o.instance ? 0 : 1, 8],
+    // An instance may run no Unity editor at all (w14: a second portal's daemon beside the main one's editors), nor may
+    // the PC of a portal whose project is no Unity game (w57: Lens Scout's join codes give 0).
+    ['max-unity', o.maxUnity, o.instance || o.noUnity ? 0 : 1, 8],
   ] as const) {
     if (!Number.isInteger(v) || v < lo || v > hi) p.push(`--${k} must be a whole number from ${lo} to ${hi} (got ${v})`);
   }
@@ -847,7 +863,7 @@ async function installDaemonMac(o: InstallOptions, l: Layout, id: string, probe:
   const newDir = path.join(l.daemon, 'app.new');
   fs.rmSync(newDir, { recursive: true, force: true });
   fs.mkdirSync(newDir, { recursive: true });
-  await must('copying the daemon code', 'bash', ['-c', `git -C "$1" archive --format=tar HEAD server shared machine scripts/unity-windows.ps1 package.json package-lock.json | tar -xf - -C "$2"`, 'x', l.src, newDir], { env: (await gitFence(['-C', l.src, 'archive'])).env });
+  await copyDaemonCode(l.src, newDir);
   const version = (await must('git rev-parse', 'git', ['-C', l.src, 'rev-parse', '--short', 'HEAD'])).trim();
   fs.writeFileSync(path.join(newDir, 'machine', 'VERSION'), version + '\n');
   say('npm ci for the daemon...');
@@ -880,7 +896,7 @@ async function installDaemonLinux(o: InstallOptions, l: Layout, id: string, prob
   const support = nodeSupport((await must('node --version', probe.node!, ['-p', 'process.versions.node'])).trim());
   // w6434: the code goes to code/app.new and is swapped in inside code/ (scripts/worker/linuxCode.ts).
   const newDir = newLinuxCode(l.daemon);
-  await must('copying the daemon code', 'bash', ['-c', `git -C "$1" archive --format=tar HEAD server shared machine scripts/unity-windows.ps1 package.json package-lock.json | tar -xf - -C "$2"`, 'x', l.src, newDir], { env: (await gitFence(['-C', l.src, 'archive'])).env });
+  await copyDaemonCode(l.src, newDir);
   const version = (await must('git rev-parse', 'git', ['-C', l.src, 'rev-parse', '--short', 'HEAD'])).trim();
   fs.writeFileSync(path.join(newDir, 'machine', 'VERSION'), version + '\n');
   say('npm ci for the daemon...');
@@ -1723,7 +1739,7 @@ async function registerPortalSsh(o: InstallOptions) {
  * The root.json an install or update writes: what is new from the options, and what the root already had (its id, creation time,
  * the list of things outside it, its Dev Drive: w1038). Exported for tests.
  */
-export function manifestFor(prev: Manifest | undefined, o: Pick<InstallOptions, 'portalUrl' | 'service' | 'maxSandboxes' | 'repoUrl' | 'firewallSuffix' | 'playOnly' | 'instance'>, machineId: string, root: string, now: string, platform: NodeJS.Platform = process.platform): Manifest {
+export function manifestFor(prev: Manifest | undefined, o: Pick<InstallOptions, 'portalUrl' | 'service' | 'maxSandboxes' | 'repoUrl' | 'firewallSuffix' | 'playOnly' | 'noUnity' | 'instance'>, machineId: string, root: string, now: string, platform: NodeJS.Platform = process.platform): Manifest {
   const drive = carryDevDrive(prev, root);
   return {
     installId: prev?.installId ?? crypto.randomUUID(),
@@ -1742,6 +1758,7 @@ export function manifestFor(prev: Manifest | undefined, o: Pick<InstallOptions, 
     // The Dev Drive stays on the record: without it the next update takes no drive and resets daemon.json's root and seed.
     ...(drive ? { devDrive: drive } : {}),
     ...(o.playOnly || prev?.playOnly ? { playOnly: true } : {}),
+    ...(o.noUnity || prev?.noUnity ? { noUnity: true } : {}),
   };
 }
 
@@ -1785,6 +1802,8 @@ export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'pre
   say(`FF Factory worker install into ${l.root}`);
   // Play-only (w2004): asked for now, or recorded by the install an update updates. No clone and no Dev Drive; the tray stays.
   if (readManifest(l.root)?.playOnly) o.playOnly = true;
+  // No Unity (w57): asked for now (the portal's project is no Unity game), or recorded by the install an update updates.
+  if (readManifest(l.root)?.noUnity) o.noUnity = true;
   if (o.playOnly) {
     o.devDrive = 'off';
     say('Play-only: this computer plays the timed runs other computers build. No game repo clone, no sandboxes, no Dev Drive; the daemon, its tray app (it pauses on your mouse and keyboard and on its schedule) and one player-slot pair, as on any computer.');
@@ -2063,6 +2082,8 @@ export interface UpdateFlags {
   readLog?: 'off' | 'warn';
   /** w6412: daemon.json editorGitPackages: how a sandbox editor gets a git package its Packages/manifest.json names that Library/PackageCache lacks (machine/gitPackages.ts). warn (the default) only names the missing packages in the start note, unity status and the Package Manager dialog notice; on also fetches each into a mirror under <root>/cache-medium/git-packages with the daemon's own git and credential, and gives a Windows Low-integrity editor the workers' Git on PATH and a url.insteadOf to that mirror, so its Package Manager fetches without a credential; off looks at nothing (the way back). Takes effect at the editor's next start. Unset carries daemon.json's. */
   editorGitPackages?: 'off' | 'warn' | 'on';
+  /** w5616 (stage 3 of w5544): daemon.json slotFence: warn logs each change in the root folders the per-slot fence would close to every sandbox worker, whoever made it, refusing nothing; on is the enforcing fence (not built yet: the daemon runs it as warn); off (the default) stops the watch. macOS and Linux take effect, any OS writes it (docs/worker-fence.md "Per-slot fence"). */
+  slotFence?: 'off' | 'warn' | 'on';
   /** The Dev Drive (w900): "on" makes one if the install has none; unset keeps the one it has (an update never makes one on its own). */
   devDrive?: 'on' | 'off';
   devDriveMaxGB?: number;
@@ -2281,6 +2302,18 @@ export function applyReadLog(config: Record<string, unknown>, setting: 'off' | '
   return setting ? { ...config, readLog: setting } : config;
 }
 
+/** `--slot-fence off|warn|on` (w5616): anything else is refused, never guessed at. Exported for tests. */
+export function slotFenceFlag(v: string | undefined): 'off' | 'warn' | 'on' | undefined {
+  if (v === undefined) return undefined;
+  if (v !== 'off' && v !== 'warn' && v !== 'on') throw new Error(`--slot-fence is off, warn or on, not "${v}"`);
+  return v;
+}
+
+/** daemon.json with slotFence set (w5616); every platform. Exported for tests. */
+export function applySlotFence(config: Record<string, unknown>, setting: 'off' | 'warn' | 'on' | undefined): Record<string, unknown> {
+  return setting ? { ...config, slotFence: setting } : config;
+}
+
 /** `--runner-priority off|warn|enforce` (w6163): anything else is refused, never guessed at. Exported for tests. */
 export function runnerPriorityFlag(v: string | undefined): 'off' | 'warn' | 'enforce' | undefined {
   if (v === undefined) return undefined;
@@ -2333,6 +2366,7 @@ export function planUpdate(root: string, m: Manifest, config: Record<string, unk
     ssh: f.ssh ?? m.outside.some((x) => x.kind === 'authorized-key'),
     ...(m.firewallSuffix ? { firewallSuffix: m.firewallSuffix } : {}),
     ...(m.instance ? { instance: m.instance } : {}),
+    ...(m.noUnity ? { noUnity: true } : {}),
     ...(typeof config.unitySlotsDir === 'string' ? { unitySlotsDir: config.unitySlotsDir } : {}),
     ...(f.absoluteWorktrees ? { absoluteWorktrees: true } : {}),
     ...(f.owner ? { owner: f.owner } : {}),
@@ -2341,7 +2375,7 @@ export function planUpdate(root: string, m: Manifest, config: Record<string, unk
     ...(f.devDriveMaxGB !== undefined ? { devDriveMaxGB: f.devDriveMaxGB } : {}),
     ...(f.devDriveSkip ? { devDriveSkip: f.devDriveSkip } : {}),
     ...(f.moveToDevDrive ? { moveToDevDrive: true, devDrive: 'on' as const } : {}),
-    carry: { ...applyReadLog(applyEditorGitPackages(applyLiveRunGuard(applyLongRuns(applyHostRestage(applySharedLock(applyRunnerPriority(applyWinCiFirst(applyToolsDiskLock(applyDaemonTmpdirSetting(applyMediumAgentFolders(applyPathFence(applyEditorTmpdir(applyStoreLock(applyTranscriptLock(applyWorkerCaps(applyWorkerFence(config, f.workerFence, platform), f.workerCaps), f.transcriptLock, platform), f.storeLock), f.editorTmpdir, platform), f.pathFence, platform), f.mediumAgentFolders), f.daemonTmpdir), f.toolsDiskLock, platform), f.winCiFirst, platform), f.runnerPriority, platform), f.sharedLock), f.hostRestage), f.longRuns), f.liveRunGuard), f.editorGitPackages), f.readLog), sandboxes: { ...pool, maxSandboxes, maxAgentsPerSandbox, maxUnity } },
+    carry: { ...applySlotFence(applyReadLog(applyEditorGitPackages(applyLiveRunGuard(applyLongRuns(applyHostRestage(applySharedLock(applyRunnerPriority(applyWinCiFirst(applyToolsDiskLock(applyDaemonTmpdirSetting(applyMediumAgentFolders(applyPathFence(applyEditorTmpdir(applyStoreLock(applyTranscriptLock(applyWorkerCaps(applyWorkerFence(config, f.workerFence, platform), f.workerCaps), f.transcriptLock, platform), f.storeLock), f.editorTmpdir, platform), f.pathFence, platform), f.mediumAgentFolders), f.daemonTmpdir), f.toolsDiskLock, platform), f.winCiFirst, platform), f.runnerPriority, platform), f.sharedLock), f.hostRestage), f.longRuns), f.liveRunGuard), f.editorGitPackages), f.readLog), f.slotFence), sandboxes: { ...pool, maxSandboxes, maxAgentsPerSandbox, maxUnity } },
     // A test install stays one through its updates (w1596): daemon.json says so (daemonJson, --no-cleanup).
     ...(config.leftovers === false ? { noCleanup: true } : {}),
     update: true,
@@ -2591,6 +2625,7 @@ export async function update(root: string, f: UpdateFlags): Promise<boolean> {
   if (f.liveRunGuard) say(`live-run guard: ${f.liveRunGuard}`);
   if (f.readLog) say(`read log: ${f.readLog}`);
   if (f.editorGitPackages) say(`editor git packages: ${f.editorGitPackages}`);
+  if (f.slotFence) say(`slot fence: ${f.slotFence}`);
   // Every prerequisite first (w629), before anything is fetched, stopped or restarted: m5's update over ssh found no
   // git-lfs, and its refused run still restarted the daemon and then reported the old one as current.
   say('Checking prerequisites (nothing changes until they all pass)...');
@@ -3171,6 +3206,7 @@ const USAGE = `node scripts/worker/worker.ts <install|update|reinstall|uninstall
             [--no-ssh] [--ssh-host <name the portal reaches it by>] [--ssh-user <user>] (the portal's ssh, w568)
             [--no-dev-drive] [--dev-drive-max-gb N] [--dev-drive-skip U,T] (Windows: a new install makes a Dev Drive in the root, w900)
             [--play-only] (w2004: no game repo clone, no sandboxes, no Dev Drive; the tray stays)
+            [--no-unity] (w57: the portal's project is no Unity game; --max-unity may be 0)
   update    [--max-sandboxes N] [--max-agents-per-sandbox N] [--max-unity N] (only to change them)
             [--ref portal|main|<commit> (the daemon code; default: the commit the portal runs)] [--source <checkout>]
             [--owner <user> (Windows, elevated: default the user the daemon's task runs as)] [--no-firewall] [--no-ssh]
@@ -3220,6 +3256,10 @@ const USAGE = `node scripts/worker/worker.ts <install|update|reinstall|uninstall
              git and credential, and gives a Windows Low-integrity editor the workers' Git on PATH and a url.insteadOf to that mirror; off looks at
              nothing, the way back; takes effect at the editor's next start; daemon.json editorGitPackages;
              default: as daemon.json has it, warn if it has none)
+            [--slot-fence off|warn|on] (w5616, written on every OS, in effect on macOS and Linux: warn logs each change in the root folders
+             the per-slot fence would close to every sandbox worker, whoever made it, and refuses nothing; on is the enforcing fence, not built yet, so the daemon runs it as warn; off,
+             the default and the way back, stops the watch; daemon.json slotFence; send on only with a person's go;
+             default: as daemon.json has it, off if it has none)
             [--runner-priority off|warn|enforce] (w6163, Windows: enforce sets the ffu CI runners' scheduled tasks to priority 4 and raises
              their listeners to Normal, warn only logs what it reads, the recovery, off stops it; daemon.json runnerPriority;
              default: as daemon.json has it, the daemon's own default if it has none)
@@ -3312,6 +3352,7 @@ export async function main(argv = process.argv.slice(2)) {
       ...(opts['voice-whisper'] !== undefined ? { voiceWhisper: opts['voice-whisper'] } : {}),
       ...devDriveFlags(opts, flags),
       ...(flags.has('play-only') ? { playOnly: true } : {}),
+      ...(flags.has('no-unity') ? { noUnity: true } : {}),
       ...(opts.instance ? instanceOptions(opts.instance, path.resolve(opts.root), opts) : {}),
     });
   } else if (cmd === 'update') {
@@ -3335,6 +3376,7 @@ export async function main(argv = process.argv.slice(2)) {
     const liveRunGuard = flags.has('live-run-guard') ? liveRunGuardFlag('') : liveRunGuardFlag(opts['live-run-guard']);
     const readLog = flags.has('read-log') ? readLogFlag('') : readLogFlag(opts['read-log']);
     const editorGitPackages = flags.has('editor-git-packages') ? editorGitPackagesFlag('') : editorGitPackagesFlag(opts['editor-git-packages']);
+    const slotFence = flags.has('slot-fence') ? slotFenceFlag('') : slotFenceFlag(opts['slot-fence']);
     await update(opts.root, {
       maxSandboxes: opt('max-sandboxes'),
       maxAgentsPerSandbox: opt('max-agents-per-sandbox'),
@@ -3362,6 +3404,7 @@ export async function main(argv = process.argv.slice(2)) {
       ...(liveRunGuard ? { liveRunGuard } : {}),
       ...(readLog ? { readLog } : {}),
       ...(editorGitPackages ? { editorGitPackages } : {}),
+      ...(slotFence ? { slotFence } : {}),
       ...devDriveFlags(opts, flags),
     });
   } else if (cmd === 'reinstall') {
