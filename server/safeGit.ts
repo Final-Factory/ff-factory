@@ -674,9 +674,9 @@ export function needsScan(args: string[]): boolean {
 }
 
 /** A call that skips the scan: fixed keys, and no lazy fetch of a missing object (git 2.45.1 on). */
-function unscanned(args: string[], env: Env): { args: string[]; env: Env } {
+function unscanned(args: string[], env: Env): Fenced {
   const f = fenced(args, env, '', false);
-  return { args: f.args, env: { ...f.env, GIT_NO_LAZY_FETCH: '1' } };
+  return { ...f, env: { ...f.env, GIT_NO_LAZY_FETCH: '1' } };
 }
 
 /** What the fence's scan reads: SCANNED_KEYS, and every alias (aliasRefusal), which no override covers. */
@@ -702,10 +702,37 @@ export function scanCut(exit: number | null, why: string, out: string): string |
 export const SCAN_MAX_BUFFER = 4 * 1024 * 1024;
 
 /**
+ * How long the scan may take before it is cut short and refused (w6632). w6834: 15 s was cut on BEAST while the whole
+ * machine stalled (test processes' heartbeats ran up to 35 s late, and the scan timed out with ETIMEDOUT); the daemon's own
+ * loop there was held up to 49 s in one git start (w6554). The deadline only stops a config read that hangs, so a longer
+ * one costs nothing when none does; a timeout still refuses. The same 60 s as the gitlink list.
+ */
+export const SCAN_TIMEOUT_MS = 60_000;
+
+/**
+ * w6834: the exit code and stderr of a refused call that is never started: git's own form for a fatal error (exit 128,
+ * `fatal: <why>`), so the reason is the whole message. The rejected option a refused call still runs with (fenced) made git
+ * print `unknown option: --refused-by-...` and six lines of usage after it, and `must()` keeps only the last six lines.
+ */
+export const REFUSED_EXIT = 128;
+export const refusedStderr = (why: string) => `fatal: ${why}\n`;
+
+/**
  * `scanned` is false for a call that skips the scan (it starts no program, so it gets no SUBMODULE_GIT_CONFIG: a `git config`
  * read would see it); `cut` says why the scan was cut short, `linked` is the add or rm call's gitlink refusal (gitlinkCovered).
  */
-function fenced(args: string[], env: Env, scanOut: string, scanned: boolean, cut?: string, linked?: string): { args: string[]; env: Env } {
+/**
+ * A fenced call: the arguments and environment to run git with. `refused` is set when the fence refused it: a runner that
+ * can answer without starting git does (REFUSED_EXIT, refusedStderr); any other still runs git with `args`, an option git
+ * rejects (exit 129), so it fails closed all the same.
+ */
+export interface Fenced {
+  args: string[];
+  env: Env;
+  refused?: string;
+}
+
+function fenced(args: string[], env: Env, scanOut: string, scanned: boolean, cut?: string, linked?: string): Fenced {
   const rows = parseScan(scanOut);
   const no = cut
     ? `refused by FF Factory (w6632): the fence's scan of this repository's config was cut short (${cut}), so a key after the cut would run unchecked; look at \`git config --show-scope --includes --get-regexp .\` in that repository for an oversized or hanging entry and remove it`
@@ -716,6 +743,7 @@ function fenced(args: string[], env: Env, scanOut: string, scanned: boolean, cut
     return {
       args: [`--${no.replace(/\s+/g, '-')}`],
       env: withConfigFirst(env, FIXED_GIT_CONFIG),
+      refused: no,
     };
   const out = withConfigFirst(env, [...fixedFor(args), ...(scanned ? SUBMODULE_GIT_CONFIG : []), ...scannedOverrides(rows)]);
   return {
@@ -739,7 +767,7 @@ export function fixedFor(args: string[]): [string, string][] {
 const scanEnv = (env: Env) => withConfigFirst({ ...env, GIT_TERMINAL_PROMPT: '0' }, FIXED_GIT_CONFIG);
 
 /** The arguments and environment for a git call in a checkout a worker may have written (sync). */
-export function gitFenceSync(args: string[], opts: { cwd?: string; env?: Env } = {}): { args: string[]; env: Env } {
+export function gitFenceSync(args: string[], opts: { cwd?: string; env?: Env } = {}): Fenced {
   const env = opts.env ?? process.env;
   if (!needsScan(args)) return unscanned(args, env);
   let out = '';
@@ -748,7 +776,7 @@ export function gitFenceSync(args: string[], opts: { cwd?: string; env?: Env } =
       cwd: opts.cwd,
       env: scanEnv(env),
       encoding: 'utf8',
-      timeout: 15_000,
+      timeout: SCAN_TIMEOUT_MS,
       stdio: ['ignore', 'pipe', 'ignore'],
       windowsHide: true,
       maxBuffer: SCAN_MAX_BUFFER,
@@ -775,7 +803,7 @@ export function gitFenceSync(args: string[], opts: { cwd?: string; env?: Env } =
 }
 
 /** The arguments and environment for a git call in a checkout a worker may have written. */
-export function gitFence(args: string[], opts: { cwd?: string; env?: Env } = {}): Promise<{ args: string[]; env: Env }> {
+export function gitFence(args: string[], opts: { cwd?: string; env?: Env } = {}): Promise<Fenced> {
   const env = opts.env ?? process.env;
   if (!needsScan(args)) return Promise.resolve(unscanned(args, env));
   return new Promise((resolve) => {
@@ -787,7 +815,7 @@ export function gitFence(args: string[], opts: { cwd?: string; env?: Env } = {})
         cwd: opts.cwd,
         env: scanEnv(env),
         encoding: 'utf8',
-        timeout: 15_000,
+        timeout: SCAN_TIMEOUT_MS,
         windowsHide: true,
         maxBuffer: SCAN_MAX_BUFFER,
       },
@@ -812,10 +840,10 @@ export function gitFence(args: string[], opts: { cwd?: string; env?: Env } = {})
  */
 export async function gitOffThread(args: string[], opts: { cwd?: string; env?: Env; timeoutMs?: number; bin?: string; pre?: string[] } = {}): Promise<RunResult> {
   const env = opts.env ?? process.env;
-  let f: { args: string[]; env: Env };
+  let f: Fenced;
   if (!needsScan(args)) f = unscanned(args, env);
   else {
-    const scan = await runOffThread('git', scanArgs(splitGlobal(args).location), 15_000, { cwd: opts.cwd, env: scanEnv(env), maxBuffer: SCAN_MAX_BUFFER });
+    const scan = await runOffThread('git', scanArgs(splitGlobal(args).location), SCAN_TIMEOUT_MS, { cwd: opts.cwd, env: scanEnv(env), maxBuffer: SCAN_MAX_BUFFER });
     // The probe thread answers -1 for anything but an exit (its stderr then holds execFile's message: maxBuffer, ENOENT, ...).
     const why = scan.code >= 0 ? '' : scan.timedOut ? 'timed out' : /ENOENT/.test(scan.stderr) ? 'ENOENT' : scan.stderr.split('\n')[0] || 'no exit';
     const cut = scanCut(scan.code >= 0 ? scan.code : null, why, scan.stdout);
@@ -827,7 +855,14 @@ export async function gitOffThread(args: string[], opts: { cwd?: string; env?: E
     }
     f = fenced(args, env, scan.stdout, true, cut, linked);
   }
+  if (f.refused !== undefined) return { code: REFUSED_EXIT, stdout: '', stderr: refusedStderr(f.refused) };
   return runOffThread(opts.bin ?? 'git', [...(opts.pre ?? []), ...f.args], opts.timeoutMs ?? 15_000, { cwd: opts.cwd, env: f.env });
+}
+
+/** The error execFile and execFileSync give for a git that exited REFUSED_EXIT, for a refused call that never started. */
+function refusedError(args: string[], why: string): Error {
+  const stderr = refusedStderr(why);
+  return Object.assign(new Error(`Command failed: git ${args.join(' ')}\n${stderr}`), { status: REFUSED_EXIT, code: REFUSED_EXIT, signal: null, stdout: '', stderr });
 }
 
 const cwdOf = (o?: { cwd?: string | URL }) => (o?.cwd === undefined ? undefined : String(o.cwd instanceof URL ? fileURLToPath(o.cwd) : o.cwd));
@@ -838,6 +873,7 @@ export function gitExecFileSync(args: string[], opts: ExecFileSyncOptions & { en
 export function gitExecFileSync(args: string[], opts?: ExecFileSyncOptions): string | Buffer;
 export function gitExecFileSync(args: string[], opts: ExecFileSyncOptions = {}): string | Buffer {
   const f = gitFenceSync(args, { cwd: cwdOf(opts), env: opts.env });
+  if (f.refused !== undefined) throw refusedError(args, f.refused);
   return execFileSync('git', f.args, { ...opts, env: f.env });
 }
 
@@ -845,6 +881,11 @@ export function gitSpawnSync(args: string[], opts: SpawnSyncOptionsWithStringEnc
 export function gitSpawnSync(args: string[], opts?: SpawnSyncOptions): SpawnSyncReturns<string | Buffer>;
 export function gitSpawnSync(args: string[], opts: SpawnSyncOptions = {}): SpawnSyncReturns<string | Buffer> {
   const f = gitFenceSync(args, { cwd: cwdOf(opts), env: opts.env });
+  if (f.refused !== undefined) {
+    const err = refusedStderr(f.refused);
+    const as = (x: string) => (opts.encoding && opts.encoding !== 'buffer' ? x : Buffer.from(x));
+    return { pid: 0, output: [null, as(''), as(err)], stdout: as(''), stderr: as(err), status: REFUSED_EXIT, signal: null };
+  }
   return spawnSync('git', f.args, { ...opts, env: f.env });
 }
 
@@ -863,6 +904,8 @@ export function gitSpawn(args: string[], opts: SpawnOptions = {}): ChildProcess 
  */
 export function gitExecFile(args: string[], opts: Omit<ThreadExecOptions, 'encoding'> & { encoding?: BufferEncoding }, cb: (err: Error | null, stdout: string, stderr: string) => void): void {
   gitFence(args, { cwd: opts.cwd, env: opts.env }).then((f) =>
-    execFileOffThread('git', f.args, { ...opts, encoding: 'utf8', env: f.env }, (e, out, err) => cb(e, String(out ?? ''), String(err ?? ''))),
+    f.refused !== undefined
+      ? cb(refusedError(args, f.refused), '', refusedStderr(f.refused))
+      : execFileOffThread('git', f.args, { ...opts, encoding: 'utf8', env: f.env }, (e, out, err) => cb(e, String(out ?? ''), String(err ?? ''))),
   );
 }
