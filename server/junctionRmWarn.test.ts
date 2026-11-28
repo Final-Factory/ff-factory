@@ -111,6 +111,9 @@ test('w6266: the warning line crosses as a junctionRm signal only when it is one
   assert.equal(junctionRmSignalLine({ line: `${line}\nforged` }), `${line} forged`);
   assert.equal(junctionRmSignalLine({ line: `${line}${'x'.repeat(5000)}` })!.length, 4000);
   for (const bad of [undefined, null, 'x', { line: 7 }, { line: 'something else' }]) assert.equal(junctionRmSignalLine(bad), undefined);
+  // w6815: the remote branch delete audit line goes the same way (it was dropped here before, so it reached no log).
+  const audit = 'w6815 remote branch delete allowed: session=s1 sandbox=sb1 route=git-push repo=o/r branch=w1-a sha=' + 'a'.repeat(40);
+  assert.equal(junctionRmSignalLine({ line: audit }), audit);
 });
 
 test('w6266: the daemon keeps a junctionRm signal in daemon.log and forwards it to the portal', async (t) => {
