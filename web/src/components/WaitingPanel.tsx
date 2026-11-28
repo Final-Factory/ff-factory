@@ -201,10 +201,12 @@ export function WaitingPanel({ app, page }: { app: AppState; page?: boolean }) {
                     pending
                     who={promptFrom(s, app)}
                     aside={<span className="dim small wp-aside">waiting {waitedFor(p.createdAt, now)}</span>}
+                    links={
+                      <button className="link-btn wp-open-agent" onClick={() => navigate(sessionRoute(s, app))}>
+                        Open the agent <Icon name="chevron" size={11} />
+                      </button>
+                    }
                   />
-                  <button className="link-btn small wp-open-agent" onClick={() => navigate(sessionRoute(s, app))}>
-                    Open the agent <Icon name="chevron" size={11} />
-                  </button>
                 </div>
               );
             })}

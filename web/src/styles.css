@@ -8370,11 +8370,18 @@ a.wc-pr:hover {
   font-weight: 400;
 }
 
+/* w6825: "Show the details" and "Open the agent" on one row inside the prompt's card. */
+.perm-links {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s-1) var(--s-4);
+}
+
 .wp-open-agent {
   display: inline-flex;
   align-items: center;
   gap: 2px;
-  margin: var(--s-2) 0 0 var(--s-1);
 }
 
 .wp-row {

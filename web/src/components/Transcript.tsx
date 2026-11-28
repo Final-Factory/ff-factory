@@ -1058,6 +1058,7 @@ export function PermissionCard({
   decidedBy,
   who,
   aside,
+  links,
 }: {
   sessionId: string;
   requestId: string;
@@ -1071,6 +1072,8 @@ export function PermissionCard({
   who?: string;
   /** w6825: beside the title on the right (how long it has waited). */
   aside?: ReactNode;
+  /** w6825: links that sit on the card's own "Show the details" row (the Waiting on you list's "Open the agent"). */
+  links?: ReactNode;
 }) {
   const [busy, setBusy] = useState(false);
   // An open "deny and say why" form and its note outlast a reload for a new version (web/src/keep.ts).
@@ -1115,9 +1118,18 @@ export function PermissionCard({
       </div>
       {summary && <div className="perm-summary">{summary}</div>}
       {reason && <div className="perm-reason">{reason}</div>}
-      <button className="link-btn" onClick={() => setShowInput(!showInput)}>
-        {showInput ? 'Hide the details' : 'Show the details'}
-      </button>
+      {links ? (
+        <div className="perm-links">
+          <button className="link-btn" onClick={() => setShowInput(!showInput)}>
+            {showInput ? 'Hide the details' : 'Show the details'}
+          </button>
+          {links}
+        </div>
+      ) : (
+        <button className="link-btn" onClick={() => setShowInput(!showInput)}>
+          {showInput ? 'Hide the details' : 'Show the details'}
+        </button>
+      )}
       {showInput && <ToolInput name={toolName} input={input} />}
       {!denyOpen && (
         <div className="perm-actions">
