@@ -168,6 +168,8 @@ export interface BenchRunnersDeps {
   diag(root: string): string | undefined;
   /** Whether a runner root is an operations runner (isOpsRunner, w3424): never paused. */
   opsRunner?(root: string): boolean;
+  /** w6853: whether this instance owns the runner (machine/runnerOwner.ts): another instance's is neither paused nor its leftovers ended. */
+  owns?(root: string): boolean;
   /** Listener pids the load gate or a person's hold suspended (machine/loadRunners.ts, w5916): left to it, never continued here. */
   othersPaused?(): Set<number>;
   read(): RunnersState | undefined;
@@ -261,7 +263,7 @@ export class BenchRunners {
     const now = new Date(this.d.now()).toISOString();
     const stopped: (RunnerCensus['listeners'][number] & { log: ListenerLog })[] = [];
     for (const l of c.listeners) {
-      if (pausedPids.has(l.pid) || l.busy || this.d.othersPaused?.().has(l.pid)) continue;
+      if (pausedPids.has(l.pid) || l.busy || this.d.othersPaused?.().has(l.pid) || !(this.d.owns?.(l.root) ?? true)) continue;
       if (this.d.opsRunner?.(l.root)) {
         const why = `an operations runner (${OPS_RUNNER_MARK}, w3424): its jobs time nothing, so it takes them during the turn`;
         if (this.heldSaid.get(l.pid) !== why) this.d.log(`bench runners: runner ${l.root} (listener pid ${l.pid}) not paused: ${why}`);
@@ -306,7 +308,7 @@ export class BenchRunners {
     }
     const busy = new Set(c.workers.map((w) => w.root));
     for (const x of this.d.platform === 'win32' ? [] : c.leftovers) {
-      if (busy.has(x.root) || this.st.ended.some((e) => e.pid === x.pid)) continue;
+      if (busy.has(x.root) || this.st.ended.some((e) => e.pid === x.pid) || !(this.d.owns?.(x.root) ?? true)) continue;
       const err = await this.d.signal(x.pid, 'SIGTERM');
       this.d.log(`bench runners: CI leftover pid ${x.pid} of ${x.root} (${x.cmd.slice(0, 120)}): ${err ? `could not be ended: ${err}` : 'sent SIGTERM'}`);
       if (!err) {

@@ -309,6 +309,22 @@ up to 24 hours, then said and dropped. One seen back 6 minutes after its restart
 for that temp folder, across daemon restarts too. Every action is a `runner env:` line in the daemon log; nothing here
 ever stops an agent from starting. Tests: `server/w5999RunnerEnv.test.ts`.
 
+### Each daemon changes only its own instance's runners (w6853)
+
+A machine can run several FF Factory instances, each with its own daemon and worker root (BEAST: Final Factory at
+`F:\ffw`, light-tree at `F:\ffw\ben-factory\worker`, left-to-solve at `F:\ffw\math-factory\worker`). Every daemon
+used to take every `Runner.Listener` in the process census as its own, so on 2026-11-28 the light-tree and left-to-solve
+daemons rewrote TEMP/TMP/TMPDIR in Final Factory's runners' `.env` every minute. Now the runner temp folders above, the
+bench pause and its CI-leftover ends, and the Linux runner units each ask `machine/runnerOwner.ts` first. A daemon owns a
+runner that is under its own `<root>/ffu-runners`, whose bench hook names its worker root
+(`<runner>/bench-hook/worker-root`, written by the game repo's `scripts/bench/install_ci_runner_hook.sh`), or that is listed
+in its `daemon.json` `ownRunners`. Any other runner is left alone, said once per caller as `<caller>: runner <folder> is
+not this instance's (<why>): left alone (w6853)`. The answer is looked at again every 10 minutes, so a hook installed
+later is seen. A future hook refresh (w6847) uses the same check (`RunnerOwnership.mine`). Not covered: a person's hold
+and the load gate (`machine/loadRunners.ts`) still drain every runner on the machine, the runner priority
+(`machine/runnerPriority.ts`) only raises ffu runners to Normal, and the Dev Drive grow restart (`machine/hostGuard.ts`)
+starts the runners a grow of its own drive ended. Tests: `server/w6853RunnerOwner.test.ts`.
+
 ### CI jobs go first on biscuit (w5322)
 
 lothsahn, 2026-11-23: "Also make check runs urgent priority on biscuit by the framework so they go first." biscuit's ffu

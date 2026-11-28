@@ -1,0 +1,206 @@
+// w6853: a daemon manages only its own instance's CI runners (machine/runnerOwner.ts). On BEAST on 2026-11-28 the
+// light-tree (F:\ffw\ben-factory\worker) and left-to-solve (F:\ffw\math-factory\worker) daemons rewrote TEMP/TMP/TMPDIR in
+// Final Factory's runners' .env (C:\Users\rydin\ffu-runner, F:\ffw\ffu-runners\ffu-beast-2) every minute.
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { test } from 'node:test';
+import { BenchRunners, type BenchRunnersDeps, type RunnersState } from '../machine/benchRunners.ts';
+import type { RunnerCensus } from '../machine/benchRunners.ts';
+import { OWNER_LOOK_MS, RunnerOwnership, benchHookRoot, runnerOwner } from '../machine/runnerOwner.ts';
+import { RunnerEnv, envFileValues, runnerEnvOps, runnerEnvTempDir, type RunnerEnvDeps, type RunnerEnvState } from '../machine/runnerEnv.ts';
+import type { Proc } from '../machine/unity.ts';
+import { tmpDir } from './testTmp.ts';
+
+const FF = 'F:\\ffw';
+const LIGHT = 'F:\\ffw\\ben-factory\\worker';
+const HOOKS: Record<string, string> = { 'c:/users/rydin/ffu-runner': 'F:\\ffw', 'f:/ffw/ffu-runners/ffu-beast-2': 'F:\\ffw' };
+const hookRoot = (r: string) => HOOKS[r.replace(/\\/g, '/').toLowerCase()];
+
+test('runnerOwner: BEAST: Final Factory owns ffu-runner (its hook) and ffu-beast-2 (its ffu-runners); light-tree owns neither', () => {
+  const ff = { workerRoot: FF, platform: 'win32' as const, hookRoot };
+  const light = { workerRoot: LIGHT, platform: 'win32' as const, hookRoot };
+  assert.deepEqual(runnerOwner('C:\\Users\\rydin\\ffu-runner', ff), { mine: true, why: 'its bench hook names F:\\ffw' });
+  assert.equal(runnerOwner('F:/ffw/ffu-runners/ffu-beast-2', ff).mine, true);
+  assert.match(runnerOwner('C:\\Users\\rydin\\ffu-runner', light).why, /bench hook names worker root F:\\ffw, not/);
+  assert.equal(runnerOwner('F:\\ffw\\ffu-runners\\ffu-beast-2', light).mine, false);
+  // light-tree's own runner is not Final Factory's, though it lies inside F:\ffw
+  assert.equal(runnerOwner('F:\\ffw\\ben-factory\\worker\\ffu-runners\\ffu-lt-1', light).mine, true);
+  assert.equal(runnerOwner('F:\\ffw\\ben-factory\\worker\\ffu-runners\\ffu-lt-1', ff).mine, false);
+  // Windows compares without case; a sibling whose name starts with the root's is not under it
+  assert.equal(runnerOwner('f:/FFW/FFU-RUNNERS/x', ff).mine, true);
+  assert.equal(runnerOwner('F:\\ffw2\\ffu-runners\\x', ff).mine, false);
+  // listed in ownRunners; no worker root owns nothing
+  assert.equal(runnerOwner('C:\\actions-runner', { ...light, listed: ['c:/Actions-Runner/'] }).mine, true);
+  assert.equal(runnerOwner('F:\\ffw\\ffu-runners\\x', { workerRoot: undefined, platform: 'win32' }).mine, false);
+  // macOS and Linux paths are compared with case
+  assert.equal(runnerOwner('/Users/b/ffw/ffu-runners/ffu-m3-2', { workerRoot: '/Users/b/ffw', platform: 'darwin' }).mine, true);
+  assert.equal(runnerOwner('/Users/b/FFW/ffu-runners/ffu-m3-2', { workerRoot: '/Users/b/ffw', platform: 'darwin' }).mine, false);
+  assert.equal(runnerOwner('/Users/b/ffu-runner', { workerRoot: '/Users/b/ffw', platform: 'darwin', hookRoot: () => '/Users/b/ffw/' }).mine, true);
+});
+
+test('benchHookRoot: the first line of <runner>/bench-hook/worker-root (CRLF too), undefined with none', () => {
+  const dir = tmpDir('w6853-hook-');
+  try {
+    assert.equal(benchHookRoot(dir), undefined);
+    fs.mkdirSync(path.join(dir, 'bench-hook'));
+    fs.writeFileSync(path.join(dir, 'bench-hook', 'worker-root'), 'F:\\ffw\r\n');
+    assert.equal(benchHookRoot(dir), 'F:\\ffw');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('RunnerOwnership: a runner not its own is said once per caller; a hook installed later is seen after OWNER_LOOK_MS', () => {
+  let now = 0;
+  let hook: string | undefined;
+  const lines: string[] = [];
+  const o = new RunnerOwnership({ workerRoot: '/h/ffw', platform: 'linux', hookRoot: () => hook }, (l) => lines.push(l), () => now);
+  for (let i = 0; i < 3; i++) assert.equal(o.mine('/h/ffu-runner', 'runner env'), false);
+  assert.equal(o.mine('/h/ffu-runner', 'bench runners'), false);
+  assert.equal(lines.length, 2, lines.join('\n'));
+  assert.match(lines[0], /^runner env: runner \/h\/ffu-runner is not this instance's .*: left alone \(w6853\)$/);
+  hook = '/h/ffw';
+  assert.equal(o.mine('/h/ffu-runner'), false, 'cached');
+  now += OWNER_LOOK_MS;
+  assert.equal(o.mine('/h/ffu-runner'), true);
+});
+
+/** One machine, two instances (Final Factory's root and light-tree's root inside it), three runners and their listeners. */
+function machine() {
+  const top = tmpDir('w6853-');
+  const ff = path.join(top, 'ffw');
+  const light = path.join(ff, 'ben-factory', 'worker');
+  const runner = (root: string, hook?: string) => {
+    fs.mkdirSync(root, { recursive: true });
+    fs.writeFileSync(path.join(root, '.runner'), '{}');
+    fs.writeFileSync(path.join(root, '.env'), 'PATH=a\n');
+    if (hook) {
+      fs.mkdirSync(path.join(root, 'bench-hook'));
+      fs.writeFileSync(path.join(root, 'bench-hook', 'worker-root'), `${hook}\n`);
+    }
+    return root;
+  };
+  const ffHome = runner(path.join(top, 'home', 'ffu-runner'), ff); // outside every root, its hook names Final Factory's
+  const ffBeast2 = runner(path.join(ff, 'ffu-runners', 'ffu-beast-2'), ff);
+  const lt = runner(path.join(light, 'ffu-runners', 'ffu-lt-1'));
+  const census: RunnerCensus = { listeners: [ffHome, ffBeast2, lt].map((root, i) => ({ pid: 100 + i, root, busy: false })), workers: [], leftovers: [] };
+  return { top, ff, light, ffHome, ffBeast2, lt, census };
+}
+
+function instance(workerRoot: string, census: RunnerCensus) {
+  const lines: string[] = [];
+  const restarted: string[] = [];
+  const owners = new RunnerOwnership({ workerRoot, platform: 'win32' }, (l) => lines.push(l));
+  const ops = runnerEnvOps({ platform: 'win32', workerRoot, home: workerRoot, uid: 0, exec: async () => '' });
+  let state: RunnerEnvState | undefined;
+  const deps: RunnerEnvDeps = {
+    platform: 'win32',
+    ...ops,
+    // runnerEnvTempDir's Windows path resolves only on Windows: not made here
+    tempDir: (r) => runnerEnvTempDir(r.root, workerRoot, 'win32'),
+    current: async () => false,
+    unrestartable: async () => undefined,
+    restart: async (r, pid) => {
+      restarted.push(`${path.basename(r.root)} ${pid}`);
+    },
+    held: () => false,
+    opsRunner: () => false,
+    owns: (root) => owners.mine(root, 'runner env'),
+    census: async () => census,
+    diag: () => undefined,
+    paused: () => new Set(),
+    readState: () => state,
+    writeState: (s) => (state = JSON.parse(JSON.stringify(s))),
+    log: (l) => lines.push(l),
+    now: () => 1_000_000,
+  };
+  return { env: new RunnerEnv(deps), deps, lines, restarted, state: () => state };
+}
+
+test('w6853: two instances on one machine: each writes only its own runners .env and restarts only its own listeners', async () => {
+  const m = machine();
+  try {
+    const ff = instance(m.ff, m.census);
+    const light = instance(m.light, m.census);
+    for (let i = 0; i < 2; i++) {
+      await light.env.tick();
+      await ff.env.tick();
+    }
+    const temp = (root: string) => envFileValues(fs.readFileSync(path.join(root, '.env'), 'utf8')).get('TEMP');
+    assert.equal(temp(m.ffHome), runnerEnvTempDir(m.ffHome, m.ff, 'win32'));
+    assert.match(temp(m.ffHome)!, /runner-tmp/);
+    assert.ok(!temp(m.ffHome)!.includes('ben-factory'), 'light-tree did not write Final Factory\'s runner outside ffw');
+    assert.equal(temp(m.ffBeast2), runnerEnvTempDir(m.ffBeast2, m.ff, 'win32'));
+    assert.equal(temp(m.lt), runnerEnvTempDir(m.lt, m.light, 'win32'));
+    assert.deepEqual(ff.restarted.sort(), ['ffu-beast-2 101', 'ffu-runner 100']);
+    assert.deepEqual(light.restarted, ['ffu-lt-1 102']);
+    assert.ok(!ff.lines.some((l) => /wrote/.test(l) && l.includes('ffu-lt-1')), ff.lines.join('\n'));
+    assert.ok(!light.lines.some((l) => /wrote/.test(l) && !l.includes('ffu-lt-1')), light.lines.join('\n'));
+    // each runner it leaves alone is said once, not every pass
+    assert.equal(light.lines.filter((l) => /not this instance's/.test(l)).length, 2, light.lines.join('\n'));
+    assert.equal(ff.lines.filter((l) => /not this instance's/.test(l)).length, 1, ff.lines.join('\n'));
+  } finally {
+    fs.rmSync(m.top, { recursive: true, force: true });
+  }
+});
+
+test('w6853: a runner this daemon restarted before the owner rule is still started again by it if gone (it stopped it)', async () => {
+  const m = machine();
+  try {
+    const light = instance(m.light, { listeners: [], workers: [], leftovers: [] });
+    const started: string[] = [];
+    // a state from before: light-tree restarted Final Factory's ffu-beast-2, which is gone now
+    const env = new RunnerEnv({
+      ...light.deps,
+      readState: () => ({ restarting: [{ name: 'ffu-beast-2', root: m.ffBeast2, at: 0, pid: 101 }], done: {} }),
+      writeState: (s) => started.push(`state ${s.restarting.length}`),
+      start: async (r) => {
+        started.push(`start ${r.name}`);
+        return 'started';
+      },
+    });
+    await env.tick(); // gone on two looks
+    await env.tick();
+    assert.deepEqual(started, ['start ffu-beast-2', 'state 1']);
+  } finally {
+    fs.rmSync(m.top, { recursive: true, force: true });
+  }
+});
+
+test('w6853: a bench turn pauses only its own instance\'s idle listeners and ends only its own leftovers', async () => {
+  const H = '/home/b';
+  const procs: Proc[] = [
+    { pid: 501, ppid: 1, cmd: `${H}/ffu-runner/bin/Runner.Listener run` },
+    { pid: 502, ppid: 1, cmd: `${H}/ffw/ffu-runners/ffu-b-2/bin/Runner.Listener run` },
+    { pid: 503, ppid: 1, cmd: `${H}/ffw/light/ffu-runners/ffu-lt-1/bin/Runner.Listener run` },
+    { pid: 701, ppid: 1, cmd: `${H}/ffu-runner/_work/x/target/debug/ffu-server` },
+    { pid: 703, ppid: 1, cmd: `${H}/ffw/light/ffu-runners/ffu-lt-1/_work/x/target/debug/ffu-server` },
+  ];
+  const hooks: Record<string, string> = { [`${H}/ffu-runner`]: `${H}/ffw` };
+  const turn = (workerRoot: string) => {
+    const signals: string[] = [];
+    const owners = new RunnerOwnership({ workerRoot, platform: 'linux', hookRoot: (r) => hooks[r] }, () => {});
+    const d: BenchRunnersDeps = {
+      holder: () => ({ ticket: 't1' }),
+      procs: async () => procs,
+      signal: (pid, sig) => {
+        signals.push(`${sig} ${pid}`);
+      },
+      diag: () => '[2026-11-04 14:00:00Z INFO Terminal] WRITE LINE: 2026-11-04 14:00:00Z: Job check completed with result: Succeeded\n',
+      owns: (root) => owners.mine(root),
+      read: () => undefined as RunnersState | undefined,
+      write: () => {},
+      log: () => {},
+      now: () => Date.parse('2026-11-04T15:35:00Z'),
+      platform: 'linux',
+    };
+    return { r: new BenchRunners(d), signals };
+  };
+  const ff = turn(`${H}/ffw`);
+  const light = turn(`${H}/ffw/light`);
+  await ff.r.tick();
+  await light.r.tick();
+  assert.deepEqual(ff.signals, ['SIGSTOP 501', 'SIGSTOP 502', 'SIGTERM 701']);
+  assert.deepEqual(light.signals, ['SIGSTOP 503', 'SIGTERM 703']);
+});
