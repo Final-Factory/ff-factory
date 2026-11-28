@@ -21,7 +21,7 @@ import { FenceGate, fenceKindFor, fenceWanted } from './fenceGate.ts';
 import { installShellGroups, readShellGroups, shellGroupEnv, shellGroupsDir } from './shellGroups.ts';
 import { liveSessionIds, lockTranscripts, probeTranscriptLockAsync, unlockTranscripts } from '../server/transcriptLabels.ts';
 import { deleteGenericCreds, ghConfigDirFor, isLabelledMedium, labelLow, labelNoReadUp, unlabelNoReadUp, noReadUpTargets, onSystemDrive, openNoReadUp, relabelInside, NO_READ_UP, type Exec, LowCopies, lowCopiesWanted, ownerGameDataLock, lowDiskImages, toolsDiskPlan, type ToolsDiskLockMode, pickEnv, PROBE_ENV_KEYS, removeEntry, toolsShimsDir, windowsShims, windowsShimsDir, dropOldToolsShims, lowToolsDir, quarantineStrayShims, lowEnv, lowRunners, lowTargets, lowUnityDir, lowUnityJunctions, strayLowServers } from './lowIntegrity.ts';
-import { compilerServersAsync, isStrayLowServer, strayPlan, unityProcessesAsync } from './compilerServer.ts';
+import { compilerServersAsync, compilerServersLookAsync, isStrayLowServer, newStrayLines, strayPlan, unityProcessesAsync } from './compilerServer.ts';
 import { agentGitBash, agentGitPathDir } from '../server/agentGit.ts';
 import { createRequire } from 'node:module';
 import { CATALOG, buildOptions, githubCredentialEnv, type CatalogTool, type LaunchSpec, type ToolHandler } from '../server/launch.ts';
@@ -4582,11 +4582,6 @@ export class Daemon {
   }
 
   /**
-   * Sets up the Windows worker fence when daemon.json says `workerIntegrity: "low"` (w5377): labels the root's folders
-   * Low, makes the Low claude copy and the Unity junctions, and runs the copy once (`--version`). Sandbox workers wait
-   * until it is done and are held, with the reason in the log and the portal, if any step fails (w5555). Never throws.
-   */
-  /**
    * w6857: with Low off, a Low compiler server on an install's own path is a leftover of a past Low trial (or a Low run
    * started by hand), and takes every Medium compile of that install (w5347). Warn-only for now (lothsahn's rule for a
    * daemon that ends processes in a new case: log what it would do first): it logs each stray server once, with whether it
@@ -4600,20 +4595,21 @@ export class Daemon {
       if (looking) return;
       looking = true;
       try {
-        const servers = await compilerServersAsync();
+        // a failed look (PowerShell error or timeout) is not "no servers": it would forget what was logged and log it again
+        const servers = await compilerServersLookAsync();
+        if (!servers) return;
         const candidates = servers.filter((s) => isStrayLowServer(s, root));
-        for (const pid of [...said.keys()]) if (!servers.some((s) => s.pid === pid)) said.delete(pid);
-        if (!candidates.length) return;
+        const running = servers.map((s) => s.pid);
+        if (!candidates.length) {
+          newStrayLines(said, running, []);
+          return;
+        }
         const plan = strayPlan(candidates, await unityProcessesAsync(), root);
         const lines = [
           ...plan.end.map((s) => [s.pid, `would end Low compiler server ${s.pid} (started ${s.started}, ${s.dll}), which runs from the install's own path`] as const),
           ...plan.spare.map(({ server: s, by }) => [s.pid, `would spare Low compiler server ${s.pid} (started ${s.started}, ${s.dll}): ${by ? `Unity ${by} of its install runs at Low or unread integrity, so it may serve a live build` : 'the Unity processes could not be read'}`] as const),
         ];
-        for (const [pid, line] of lines) {
-          if (said.get(pid) === line) continue;
-          said.set(pid, line);
-          log(`worker integrity (Low off, warn-only, w6857): ${line}; ends nothing yet`);
-        }
+        for (const line of newStrayLines(said, running, lines)) log(`worker integrity (Low off, warn-only, w6857): ${line}; ends nothing yet`);
       } catch {
         /* the next look */
       } finally {
@@ -4622,6 +4618,11 @@ export class Daemon {
     }), 60_000));
   }
 
+  /**
+   * Sets up the Windows worker fence when daemon.json says `workerIntegrity: "low"` (w5377): labels the root's folders
+   * Low, makes the Low claude copy and the Unity junctions, and runs the copy once (`--version`). Sandbox workers wait
+   * until it is done and are held, with the reason in the log and the portal, if any step fails (w5555). Never throws.
+   */
   private async lowSetup(): Promise<void> {
     if (this.lowStarted) return;
     this.lowStarted = true;

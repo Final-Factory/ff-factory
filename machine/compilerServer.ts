@@ -106,12 +106,17 @@ export function compilerServers(platform: NodeJS.Platform = process.platform): C
  * thread, and from beast's Low switch-on (2026-11-24 11:30 UTC) its LoopWatch logged a blocked loop 90-230 times an hour
  * (about 5 before), up to 72 s, until its link heartbeat and the update download's stall check fired late (w5938).
  */
-export function compilerServersAsync(platform: NodeJS.Platform = process.platform): Promise<CompilerServer[]> {
+export async function compilerServersAsync(platform: NodeJS.Platform = process.platform): Promise<CompilerServer[]> {
+  return (await compilerServersLookAsync(platform)) ?? [];
+}
+
+/** The same, but undefined when the look failed (a PowerShell error or its 30 s timeout), so a caller can tell it from none (w6857). */
+export function compilerServersLookAsync(platform: NodeJS.Platform = process.platform): Promise<CompilerServer[] | undefined> {
   if (platform !== 'win32') return Promise.resolve([]);
   return new Promise((resolve) =>
     // w6077: started from the daemon's spawn thread: the PowerShell start itself held BEAST's loop up to 35.5 s.
     execFileOffThread('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(LIST_SERVERS, 'utf16le').toString('base64')], { encoding: 'utf8', timeout: 30_000, windowsHide: true }, (err, stdout) =>
-      resolve(err ? [] : parseCompilerServers(stdout)),
+      resolve(err ? undefined : parseCompilerServers(stdout)),
     ),
   );
 }
@@ -163,7 +168,7 @@ export const lowUnityDir = (root: string) => path.join(root, 'tools', 'unity-low
 export function isStrayLowServer(s: { rid: number; dll: string }, root?: string): boolean {
   if (!LOW(s) || !s.dll) return false;
   if (!root) return !/[\\/]tools[\\/]unity-low[\\/]/i.test(s.dll);
-  return !path.resolve(s.dll).toLowerCase().startsWith(lowUnityDir(root).toLowerCase());
+  return !path.resolve(s.dll).toLowerCase().startsWith((lowUnityDir(root) + path.sep).toLowerCase());
 }
 
 /** The pids of the stray Low servers (isStrayLowServer). */
@@ -173,7 +178,7 @@ export function strayLowServers(servers: { pid: number; rid: number; dll: string
 
 /** The Editor folder of a server's `...\Editor\Data\DotNetSdkRoslyn\VBCSCompiler.dll` (up 3) or a `...\Editor\Unity.exe` (up 1). */
 function editorFolder(p: string, up: number): string {
-  let d = p.replace(/[\\/]+$/, '');
+  let d = path.resolve(p).replace(/[\\/]+$/, '');
   for (let i = 0; i < up; i++) d = d.replace(/[\\/][^\\/]*$/, '');
   return d.toLowerCase();
 }
@@ -197,6 +202,22 @@ export function strayPlan(servers: CompilerServer[], unity: UnityProcess[] | und
     else end.push(s);
   }
   return { end, spare };
+}
+
+/**
+ * w6857: the warn-only sweep's log lines that are new. `said` holds each server's last logged line by pid; pids no longer
+ * running (not in `running`) are dropped, and a line already logged for its pid is not logged again. Call it only after a
+ * look that worked: a failed look reads as no servers and would make every line new again.
+ */
+export function newStrayLines(said: Map<number, string>, running: number[], lines: (readonly [number, string])[]): string[] {
+  for (const pid of [...said.keys()]) if (!running.includes(pid)) said.delete(pid);
+  const out: string[] = [];
+  for (const [pid, line] of lines) {
+    if (said.get(pid) === line) continue;
+    said.set(pid, line);
+    out.push(line);
+  }
+  return out;
 }
 
 /**

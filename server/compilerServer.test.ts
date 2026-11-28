@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { beeAccessDenied, compilerServerAdvice, compilerServers, compilerServersAsync, isStrayLowServer, logFileArg, logTail, lowUnityDir, parseCompilerServers, parseUnityProcesses, strayLowServers, strayPlan } from '../machine/compilerServer.ts';
+import { beeAccessDenied, compilerServerAdvice, compilerServers, compilerServersAsync, isStrayLowServer, logFileArg, logTail, lowUnityDir, newStrayLines, parseCompilerServers, parseUnityProcesses, strayLowServers, strayPlan } from '../machine/compilerServer.ts';
 import { strayLowServers as strayLowServersLow } from '../machine/lowIntegrity.ts';
 
 // w5347: the exact line slot1's player builds printed while a Low-integrity VBCSCompiler held the pipe (lothdesktop, 2026-11-23).
@@ -131,4 +131,26 @@ test('w6857: parseUnityProcesses takes one object, an array; junk is no list', (
   assert.equal(parseUnityProcesses(String.raw`[{"pid":5,"rid":4096,"exe":""},{"pid":6}]`)?.length, 2);
   assert.deepEqual(parseUnityProcesses(''), []);
   assert.equal(parseUnityProcesses('not json'), undefined);
+});
+
+test('w6857 review: the sweep logs each line once, drops gone pids, and a failed look forgets nothing', () => {
+  const said = new Map<number, string>();
+  assert.deepEqual(newStrayLines(said, [1, 2], [[1, 'end 1'], [2, 'spare 2']]), ['end 1', 'spare 2']);
+  assert.deepEqual(newStrayLines(said, [1, 2], [[1, 'end 1'], [2, 'spare 2']]), [], 'the same lines again are not logged');
+  assert.deepEqual(newStrayLines(said, [1, 2], [[1, 'end 1'], [2, 'end 2']]), ['end 2'], 'a changed line is logged');
+  newStrayLines(said, [1], [[1, 'end 1']]);
+  assert.deepEqual([...said.keys()], [1], 'a pid no longer running is dropped');
+  assert.deepEqual(newStrayLines(said, [1, 2], [[2, 'end 2']]), ['end 2'], 'a pid seen again after it went is new');
+  // the daemon returns before this bookkeeping when the look failed, so a PowerShell timeout does not log every server again
+  const daemon = fs.readFileSync(path.join(import.meta.dirname, '..', 'machine', 'daemon.ts'), 'utf8');
+  const watch = daemon.slice(daemon.indexOf('private strayServerWatch('), daemon.indexOf('private async lowSetup('));
+  assert.match(watch, /await compilerServersLookAsync\(\);\s*if \(!servers\) return;/);
+});
+
+test('w6857 review: a sibling of the junction folder is not the junction, and paths are compared resolved', () => {
+  const sibling = { ...strayLow, dll: path.join(ROOT, 'tools', 'unity-low-old', '6000.3.19f1', 'Data', 'DotNetSdkRoslyn', 'VBCSCompiler.dll') };
+  assert.equal(isStrayLowServer(sibling, ROOT), true);
+  // a Low editor written with a .. segment is still of the server's install, so the server is spared
+  const lowEditor = { pid: 5, rid: 0x1000, exe: path.join(INSTALL, '..', 'Editor', 'Unity.exe') };
+  assert.deepEqual(strayPlan([strayLow], [lowEditor], ROOT).spare.map((x) => x.by), [5]);
 });
