@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import os from 'node:os';
 import fs from 'node:fs';
 import path from 'node:path';
-import { gitFence, isGit } from './safeGit.ts';
+import { gitFence, isGit, REFUSED_EXIT, refusedStderr } from './safeGit.ts';
 import { execFileOffThread } from './spawnThread.ts';
 import { hasTrickName, presentAt } from './fsLink.ts';
 
@@ -31,7 +31,9 @@ export interface RunOptions {
 
 export async function run(cmd: string, args: string[], opts: RunOptions = {}): Promise<RunResult> {
   // w5541: git runs no program the checkout's own config names (server/safeGit.ts).
-  const f = isGit(cmd) ? await gitFence(args, { cwd: opts.cwd, env: opts.env }) : { args, env: opts.env ?? process.env };
+  const f: { args: string[]; env: NodeJS.ProcessEnv; refused?: string } = isGit(cmd) ? await gitFence(args, { cwd: opts.cwd, env: opts.env }) : { args, env: opts.env ?? process.env };
+  // w6834: a refused call is answered as git's fatal error, the reason its whole stderr, and git never starts.
+  if (f.refused !== undefined) return { code: REFUSED_EXIT, stdout: '', stderr: refusedStderr(f.refused) };
   return new Promise((resolve) => {
     // w6077: the daemon starts programs from its spawn thread (server/spawnThread.ts); elsewhere this is execFile itself.
     execFileOffThread(

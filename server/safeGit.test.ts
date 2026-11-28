@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { FIXED_GIT_CONFIG, HOOKS, SUBMODULE_GIT_CONFIG, submoduleRecursion, submoduleRefusal, aliasRefusal, gitlinkListArgs, gitlinkIn, gitlinkCovered, gitFence, wholeIndexCall, fenceArgs, firstWinsArgs, firstWinsRefusal, gitExecFileSync, gitFenceSync, gitOffThread, gitSpawnSync, isGit, lazyFetchOff, needsScan, parseScan, refusal, scanCut, scannedOverrides, splitGlobal, withConfigFirst } from './safeGit.ts';
+import { FIXED_GIT_CONFIG, HOOKS, SUBMODULE_GIT_CONFIG, submoduleRecursion, submoduleRefusal, aliasRefusal, gitlinkListArgs, gitlinkIn, gitlinkCovered, gitFence, wholeIndexCall, fenceArgs, firstWinsArgs, firstWinsRefusal, gitExecFile, gitExecFileSync, gitFenceSync, gitOffThread, gitSpawn, gitSpawnSync, isGit, REFUSED_EXIT, SCAN_TIMEOUT_MS, lazyFetchOff, needsScan, parseScan, refusal, scanCut, scannedOverrides, splitGlobal, withConfigFirst } from './safeGit.ts';
 import { readGitStatus } from './gitStatus.ts';
 import { run } from './proc.ts';
 
@@ -538,7 +538,8 @@ test('w5573: a repository-set url.insteadOf refuses the daemon’s push and fetc
     git(f.root, '--git-dir', theirs, 'update-ref', '-d', 'refs/heads/sandbox/x');
     const push = await run('git', ['-C', wt, 'push', 'origin', 'sandbox/x']);
     assert.notEqual(push.code, 0);
-    assert.match(push.stderr, /refused-by-FF-Factory/);
+    assert.equal(push.code, REFUSED_EXIT);
+    assert.match(push.stderr, /^fatal: refused by FF Factory \(w5573\): /, 'git’s own form for a fatal error, the reason its whole message (w6834)');
     assert.equal(spawnSync('git', ['--git-dir', theirs, 'rev-parse', '--verify', '--quiet', 'refs/heads/sandbox/x']).status, 1, 'nothing reached the planted remote');
     assert.notEqual((await run('git', ['-C', wt, 'fetch', 'origin'])).code, 0);
     assert.equal((await run('git', ['-C', wt, 'status', '--porcelain'])).code, 0, 'a call that reaches no remote still runs');
@@ -549,6 +550,62 @@ test('w5573: a repository-set url.insteadOf refuses the daemon’s push and fetc
   } finally {
     fs.rmSync(f.root, { recursive: true, force: true });
   }
+});
+
+test('w6834: a refused call reads as git’s fatal error with its reason, and starts no git where the runner can answer', { skip }, async () => {
+  const f = fixture();
+  try {
+    const { main, wt } = worktree(f);
+    const origin = path.join(f.root, 'origin.git');
+    const theirs = path.join(f.root, 'theirs.git');
+    git(f.root, 'init', '-q', '--bare', origin);
+    git(f.root, 'init', '-q', '--bare', theirs);
+    git(main, 'remote', 'add', 'origin', slash(origin));
+    git(main, 'config', `url.${slash(theirs)}.insteadOf`, slash(origin));
+    const a = ['push', 'origin', 'sandbox/x'];
+    const why = /^fatal: refused by FF Factory \(w5573\): [^\n]+\n$/;
+    // The fence names the refusal; its arguments are still an option git rejects, for a runner that must start git.
+    const fence = gitFenceSync(a, { cwd: wt });
+    assert.match(fence.refused ?? '', /^refused by FF Factory \(w5573\)/);
+    assert.deepEqual(fence.args, [`--${fence.refused!.replace(/\s+/g, '-')}`]);
+    // A call that skips the scan names its refusal too (w6843's review: unscanned() dropped it).
+    const skipped = gitFenceSync(['-c', 'submodule.recurse=true', 'config', 'x'], { cwd: wt });
+    assert.match(skipped.refused ?? '', /^refused by FF Factory/);
+    assert.deepEqual(skipped.args, [`--${skipped.refused!.replace(/\s+/g, '-')}`]);
+    const thrown = (() => {
+      try {
+        gitExecFileSync(a, { cwd: wt, encoding: 'utf8' });
+      } catch (e) {
+        return e as { status: number; stderr: string; message: string };
+      }
+    })();
+    assert.equal(thrown?.status, REFUSED_EXIT);
+    assert.match(thrown!.stderr, why);
+    assert.match(thrown!.message, /^Command failed: git push origin sandbox\/x\nfatal: refused by FF Factory \(w5573\)/);
+    const buf = gitSpawnSync(a, { cwd: wt });
+    assert.equal(buf.status, REFUSED_EXIT);
+    assert.ok(Buffer.isBuffer(buf.stderr), 'no encoding: Buffers, as spawnSync gives');
+    assert.match(String(buf.stderr), why);
+    const cb = await new Promise<{ e: (Error & { code?: unknown }) | null; err: string }>((res) => gitExecFile(a, { cwd: wt }, (e, _out, err) => res({ e, err })));
+    assert.equal(cb.e?.code, REFUSED_EXIT);
+    assert.match(cb.err, why);
+    // gitSpawn hands back a live child, so it starts git with the rejected option: exit 129, the reason in git's stderr.
+    const child = gitSpawn(a, { cwd: wt });
+    let err = '';
+    child.stderr!.on('data', (b: Buffer) => (err += b.toString()));
+    const code = await new Promise((res) => child.on('close', res));
+    assert.equal(code, 129);
+    assert.match(err, /^unknown option: --refused-by-FF-Factory-\(w5573\)/);
+    assert.equal(spawnSync('git', ['--git-dir', theirs, 'rev-parse', '--verify', '--quiet', 'refs/heads/sandbox/x']).status, 1, 'nothing reached the planted remote');
+  } finally {
+    fs.rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+test('w6834: the scan’s deadline outlasts a machine-wide stall of 35 s (BEAST, 2026-11-28), and a timed-out scan still refuses', () => {
+  assert.ok(SCAN_TIMEOUT_MS >= 60_000, `${SCAN_TIMEOUT_MS} ms`);
+  assert.equal(scanCut(null, 'ETIMEDOUT', 'local\0x\ny\0'), 'ETIMEDOUT');
+  assert.equal(scanCut(null, 'timed out', ''), 'timed out');
 });
 
 test('w6650: remote add with its fetch is refused in every checkout, in any spelling; a plain remote add passes', () => {
@@ -611,15 +668,15 @@ test('w6632: a scanned key past the scan’s output limit runs on plain git, nev
     const proc = await run('git', ['-C', wt, 'push', 'origin', 'sandbox/x']);
     const off = await gitOffThread(['push', 'origin', 'sandbox/x'], { cwd: wt, timeoutMs: 60_000 });
     for (const [name, code, err] of [['gitSpawnSync', sync.status, sync.stderr], ['run', proc.code, proc.stderr], ['gitOffThread', off.code, off.stderr]] as const) {
-      assert.notEqual(code, 0, name);
-      assert.match(String(err), /refused-by-FF-Factory-\(w6632\)/, `${name}: ${err}`);
+      assert.equal(code, REFUSED_EXIT, name);
+      assert.match(String(err), /^fatal: refused by FF Factory \(w6632\): the fence's scan of this repository's config was cut short \(/, `${name}: ${err}`);
     }
     assert.equal(spawnSync('git', ['--git-dir', theirs, 'rev-parse', '--verify', '--quiet', 'refs/heads/sandbox/x']).status, 1, 'nothing reached the planted remote');
     assert.match(String(gitSpawnSync(['status'], { cwd: wt, encoding: 'utf8', timeout: 60_000 }).stderr), /w6632/, 'every scanned call fails closed');
     // Without the padding the same push is refused by w5573, which the cut scan hid.
     fs.writeFileSync(cfg, fs.readFileSync(cfg, 'utf8').replace(/\[remotes\]\n\tpad = x+\n/, ''));
     const plain = gitSpawnSync(['push', 'origin', 'sandbox/x'], { cwd: wt, encoding: 'utf8', timeout: 60_000 });
-    assert.match(String(plain.stderr), /refused-by-FF-Factory-\(w5573\)/);
+    assert.match(String(plain.stderr), /^fatal: refused by FF Factory \(w5573\)/);
   } finally {
     fs.rmSync(f.root, { recursive: true, force: true });
   }
@@ -741,8 +798,8 @@ test('w6650: an uploadpack that an includeIf switches on only after remote add w
       const proc = await run('git', ['-C', main, ...a]);
       const off = await gitOffThread(a, { cwd: main, timeoutMs: 30_000 });
       for (const [name, code, err] of [['gitSpawnSync', sync.status, sync.stderr], ['run', proc.code, proc.stderr], ['gitOffThread', off.code, off.stderr]] as const) {
-        assert.notEqual(code, 0, `${name} ${o}`);
-        assert.match(String(err), /refused-by-FF-Factory-\(w6650\)/, `${name} ${o}: ${err}`);
+        assert.equal(code, REFUSED_EXIT, `${name} ${o}`);
+        assert.match(String(err), /^fatal: refused by FF Factory \(w6650\)/, `${name} ${o}: ${err}`);
       }
       assert.ok(gitFenceSync(a, { cwd: main }).args.some((x) => /refused-by-FF-Factory-\(w6650\)/.test(x)), `gitFenceSync ${o}`);
     }
