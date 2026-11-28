@@ -58,6 +58,8 @@ export const GITHUB_REQUIRED_PERMISSIONS: readonly GithubPermission[] = [
   { id: 'metadata', label: 'Metadata', scope: 'repository', access: 'read', probe: 'GET /repos/{repo}' },
   { id: 'pull-requests', label: 'Pull requests', scope: 'repository', access: 'write', probe: 'GET /repos/{repo}/pulls' },
   { id: 'workflows', label: 'Workflows', scope: 'repository', access: 'write' },
+  // w6828: the away-runner rule (machine/awayRunners.ts) reads the organization's runner list beside ffu's own, since w6824
+  // moved the machines' ffu runners to the organization runner group ffu-machines; refused, ffu's own list stands alone.
   { id: 'self-hosted-runners', label: 'Self-hosted runners', scope: 'organization', access: 'read', probe: 'GET /orgs/{org}/actions/runners' },
 ];
 

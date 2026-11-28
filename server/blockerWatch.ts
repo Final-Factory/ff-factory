@@ -32,7 +32,7 @@ import { diskWaitIn, handUpWaitRef, lastOpenLine, personWaitOn, portalWaitIn, re
 import type { SessionInfo, WorkBlocker, WorkItem } from '../shared/types.ts';
 import type { RoomNow } from './placement.ts';
 import { steamShortIn } from '../shared/capacity.ts';
-import { awayLabelsOf, awayNote, failedNote, isAwayLeg, settleJobs, offlineByMachine, offlineLabels, type Leg } from '../machine/awayRunners.ts';
+import { awayLabels, awayLabelsOf, awayNote, failedNote, isAwayLeg, mergeRunners, nextRunnerPage, runnerListPaths, settleJobs, offlineByMachine, type Leg, type Runner as AwayRunner } from '../machine/awayRunners.ts';
 import { mergeTimeProblem } from './mergeOwner.ts';
 
 const EVERY_MS = 60_000;
@@ -1420,24 +1420,42 @@ export function queuedRunsState(runs: (GhRun & { id?: number })[], ref: string):
   return { done: false, text: `${open.length} of ${runs.length} workflow runs on ${ref} waiting to start, no jobs picked up yet: ${which}` };
 }
 
-/** w3147: the away labels (machine/awayRunners.ts) of `repo` whose runners are all offline now; when the runner list is unreadable, those whose FF Factory machine is offline. */
+/**
+ * w3147: the away labels (machine/awayRunners.ts) of `repo` whose runners are all offline now; when no runner list is
+ * readable, those whose FF Factory machine is offline. w6828: the repository's list and the organization's (w6824 moved the
+ * machines' ffu runners to an organization runner group) are read and merged; a label no listed runner carries goes by
+ * the machine link too (awayLabels). Either list refused or unreadable, the other stands alone.
+ */
 async function awayNow(repo: string, run: Runner, opts: RunOptions, online?: (machineId: string) => boolean | undefined, reads?: CheckReads): Promise<readonly string[]> {
   const labels = awayLabelsOf(repo);
   if (!labels.length) return [];
+  const paths = runnerListPaths(repo);
   // w3758: a runner list this credential was refused is not asked for again until REFUSED_FOR_MS has passed (one REST call a read).
-  const key = `${repo} runners`;
-  if (refusedNow(reads, key)) return offlineByMachine(labels, online);
-  const r = await ghGet(run, `repos/${repo}/actions/runners?per_page=100`, opts, reads?.who);
-  // The runner list needs Administration: read, which the portal's tokens lack: then FF Factory's own link to the machine.
-  if (r.code !== 0) {
-    if (permissionRefusal(r)) noteRefused(reads, key);
-    return offlineByMachine(labels, online);
-  }
-  try {
-    return offlineLabels(JSON.parse(r.stdout) as Parameters<typeof offlineLabels>[0], labels);
-  } catch {
-    return offlineByMachine(labels, online);
-  }
+  // A list cut short (a later page failed) is unreadable, not whole: a runner on the unread page may be online (w6830).
+  const list = async (path: string, key: string): Promise<{ runners?: AwayRunner[] } | undefined> => {
+    if (refusedNow(reads, key)) return undefined;
+    const runners: AwayRunner[] = [];
+    for (let page: number | undefined = 1; page !== undefined; ) {
+      const r = await ghGet(run, `${path}?per_page=100${page > 1 ? `&page=${page}` : ''}`, opts, reads?.who);
+      // The repository's list needs Administration: read, the organization's Self-hosted runners: read (organization).
+      if (r.code !== 0) {
+        if (permissionRefusal(r)) noteRefused(reads, key);
+        return undefined;
+      }
+      let body: { runners?: AwayRunner[]; total_count?: number };
+      try {
+        body = JSON.parse(r.stdout) as typeof body;
+      } catch {
+        return undefined;
+      }
+      runners.push(...(body.runners ?? []));
+      page = nextRunnerPage(page, body, runners.length);
+    }
+    return { runners };
+  };
+  const [own, org] = [await list(paths.repo, `${repo} runners`), await list(paths.org, `${repo.split('/')[0]} org runners`)];
+  if (!own && !org) return offlineByMachine(labels, online);
+  return awayLabels(mergeRunners(own, org), labels, online);
 }
 
 /**
