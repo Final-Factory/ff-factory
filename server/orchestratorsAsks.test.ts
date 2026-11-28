@@ -1260,6 +1260,9 @@ test('w4306: a pair run or timed leg of other nobody\'s work keeps its kind (int
 
 test('w5577: unfiled handed-up follow-ups are sent again at 2 h, become one card for their person at 12 h and are never filed by FF Factory; File files them once, Drop drops them', async (t) => {
   const { store, machines, sessions, dispatcher, chat, call, heard, o } = await setupOnMachine(t, {}, { sandboxes: ['alpha', 'beta'] });
+  // w6852: the ledger's status question, 3 s after the worker's first turn ends without its request's status, is a turn of
+  // its own as well: landing at File or Drop it keeps the request open, as the refusal's turn did (below). Not what this tests.
+  o.statusAskDelayMs = 3_600_000;
   const ben = chat(BEN).info;
   const clock = o as unknown as { now: () => Date };
   const m = store.machines.get('pc')!;
@@ -1271,7 +1274,9 @@ test('w5577: unfiled handed-up follow-ups are sent again at 2 h, become one card
     assert.equal(s.isError, false, s.text);
     const wid = /Started agent (\w+)/.exec(s.text)![1];
     const info = store.sessions.get(wid)!;
-    await until('its first turn', () => info.status === 'idle');
+    // w6852: its turnEnd too, not only its idle status (firstTurn), so that turn's end is not taken for the refusal's below.
+    // Each wait here is for a step the test proves, given a minute: a stall on a loaded BEAST outran 5 s.
+    await until('its first turn', () => info.status === 'idle' && turnEnded.has(wid), 60_000);
     const told = heard(ben.id, '[follow-ups to file]').length;
     await machines.hooks!.handlersFor(info, m).hand_up_requests!({
       items: [
@@ -1279,9 +1284,20 @@ test('w5577: unfiled handed-up follow-ups are sent again at 2 h, become one card
         { title: `Record the ${name} roar set`, brief: `Record and mix twelve roar variations for the ${name}.` },
       ],
     });
-    await until('Ben’s orchestrator hears the briefs', () => heard(ben.id, '[follow-ups to file]').length === told + 1);
+    await until('Ben’s orchestrator hears the briefs', () => heard(ben.id, '[follow-ups to file]').length === told + 1, 60_000);
     sessions.events.emit('turnEnd', sessions.get(wid), `Design done, PR merged.\n\nDONE: ${id}\nLearned: nothing new`);
-    await new Promise((r) => setTimeout(r, 200));
+    // w6852: the DONE is kept but refused while its follow-ups are unfiled, and the worker is told so, which is a turn of its
+    // own. File or Drop while that turn runs finds the worker busy (Orchestrators.recheckDone), and the request stays open
+    // until the ledger sweep (ledgerSweep.ts), which this test does not run: a stall on a loaded BEAST kept that turn running
+    // past the click. So the clicks come once that turn has ended (its turnEnd, counted from here on, and its idle status).
+    let answered = 0;
+    const count = (x: SessionHandle) => void (x.info.id === wid && answered++);
+    sessions.events.on('turnEnd', count);
+    try {
+      await until('the worker’s turn on its refused DONE to end', () => heard(wid, '[ledger] Your DONE was not accepted').length === 1 && answered > 0 && info.status === 'idle', 60_000);
+    } finally {
+      sessions.events.off('turnEnd', count);
+    }
     assert.notEqual(store.work.get(id)!.status, 'done');
     return id;
   };
@@ -1294,7 +1310,7 @@ test('w5577: unfiled handed-up follow-ups are sent again at 2 h, become one card
   assert.equal(o.handUpStep(w()), undefined);
   clock.now = () => new Date(at + 3 * 3_600_000);
   assert.equal(o.handUpStep(w()), 'resent');
-  await until('sent again', () => heard(ben.id, '[follow-ups to file]').length === 2);
+  await until('sent again', () => heard(ben.id, '[follow-ups to file]').length === 2, 60_000);
   const again = heard(ben.id, '[follow-ups to file]')[1].text;
   assert.match(again, /Sent again: 2 of them are still not filed, 3 h after the hand-up\. .*become a card for Ben .*FF Factory never files them by itself/s);
   assert.equal(o.handUpStep(w()), undefined, 'sent again once');
@@ -1333,7 +1349,7 @@ test('w5577: unfiled handed-up follow-ups are sent again at 2 h, become one card
   }
   assert.equal(handUpsPending(w()), 0);
   assert.equal(handUpLive(w(), clock.now().getTime()), undefined, 'the card is gone');
-  await until('the request closes on its kept DONE', () => w().status === 'done');
+  await until('the request closes on its kept DONE', () => w().status === 'done', 60_000);
   assert.throws(() => o.fileHandUps(id, BEN), /no handed-up follow-ups waiting/, 'File again files nothing');
   assert.equal([...store.work.values()].filter((x) => !before.has(x.id)).length, 2, 'filed once');
 
@@ -1348,7 +1364,7 @@ test('w5577: unfiled handed-up follow-ups are sent again at 2 h, become one card
   assert.equal(handUpsPending(w2()), 0);
   assert.deepEqual(w2().handedUp!.dropped && { by: w2().handedUp!.dropped!.by, note: w2().handedUp!.dropped!.note }, { by: 'Ben', note: 'not wanted after all' });
   assert.deepEqual([...store.work.keys()].filter((k) => !before2.has(k)), [], 'Drop files nothing');
-  await until('the dropped request closes on its kept DONE', () => w2().status === 'done');
+  await until('the dropped request closes on its kept DONE', () => w2().status === 'done', 60_000);
   assert.equal(o.handUpStep(w2()), undefined);
 });
 
