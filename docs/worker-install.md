@@ -198,6 +198,18 @@ restarts onto the daemon link; drop the SSH need", so the bootstrap no longer se
    It asks for the code (the dashboard's download has it already), shows the machine id and the limits it will use, and
    asks once before it changes anything; after that yes it installs the tools without another question (Windows itself
    asks for administrator rights for the Dev Drive).
+
+   **The portal's own project (w57, w58).** The portal serves `join/windows.ps1` and `join/unix.sh` with its project
+   written in (`withProject`, server/machineJoinHttp.ts): `config.json` `repo.url`, `project.name` and `project.unity`.
+   The installer clones that repo (`install.ps1 -RepoUrl`, `install.sh --repo-url`); before w58 the join passed none, so
+   every PC cloned the installer's default, Final Factory's repo, even one joining Lens Scout's portal. A portal whose
+   `project.unity` is `false` gets a join that says nothing about Unity Hub or Unity editors, asks no editor count, and
+   installs with `-NoUnity` / `--no-unity` (the code's `maxUnity` may be 0; root.json keeps `noUnity` for every update).
+   Left unset, `project` is Final Factory's (`PROJECT_DEFAULTS`, server/config.ts: Unity on), and a `repo.url` that is
+   not an https URL is not written in, so the installer's own default repo is cloned. A script run from a checkout
+   rather than served keeps those defaults too. Nothing in the scripts names a particular project: a new project's
+   portal needs only its own `config.json`. Every join installs the portal's own commit of ff-factory (w5516), so the
+   change reaches a portal's joins when that portal runs it.
    Options: `-Root D:\ffw`, `-MaxSandboxes N`, `-MaxAgentsPerSandbox N`, `-MaxUnity N`, `-DryRun` (checks everything, changes
    nothing, leaves the code unused), `-Yes` (asks nothing but the code). To pass them:
    `& ([scriptblock]::Create((irm https://<the portal>/join/windows.ps1))) -DryRun`.
