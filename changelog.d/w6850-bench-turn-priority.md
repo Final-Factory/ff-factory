@@ -1,0 +1,1 @@
+- An exclusive bench turn never stops higher-priority work (w6850): a worker's bench priority is the top of the requests its current turn serves, not of every request it holds, and the turn leaves a build whose starting session, an editor or a player outranks it.
