@@ -311,3 +311,33 @@ test('w6828: the two lists merge each runner once, and a list of more than 100 r
   };
   assert.equal(settleAwayRuns({ run }, 'Final-Factory/ffu', ciRun()), 2);
 });
+
+test('w6830: a runner list whose later page fails is unreadable, not whole (an online runner may sit on the unread page)', async () => {
+  const page1 = { total_count: 101, runners: [
+    { id: 31, name: 'ffu-m3', status: 'offline', labels: [{ name: 'ffu-macos' }] },
+    ...Array.from({ length: 99 }, (_, i) => ({ id: 100 + i, name: `r${i}`, status: 'online', labels: [{ name: 'ffu-linux' }] })),
+  ] };
+  const answer = (a: string) => {
+    if (a.includes('orgs/') && a.includes('page=2')) return { code: 1, out: '', err: 'gh: Server Error (HTTP 502)' };
+    if (a.includes('orgs/')) return { code: 0, out: JSON.stringify(page1), err: '' };
+    if (a.includes('repos/Final-Factory/ffu/actions/runners')) return { code: 0, out: JSON.stringify(REPO_AFTER_MOVE), err: '' };
+    if (a.includes('/jobs')) return { code: 0, out: JSON.stringify({ jobs: JOBS_ONLY_MAC }), err: '' };
+    return undefined;
+  };
+  const sync = (_cmd: string, args: string[]) => answer(args.join(' ')) ?? { code: 1, out: '', err: 'unexpected' };
+  const runs = ciRun();
+  assert.equal(settleAwayRuns({ run: sync }, 'Final-Factory/ffu', runs), 0, 'ff-pr: the cut-short org list is dropped, no runner carries ffu-macos');
+  assert.equal(runs[0].status, 'in_progress');
+  const portal = async (_cmd: string, args: string[]) => {
+    const a = args.join(' ');
+    const r = a.includes('/actions/runners') ? answer(a) : undefined;
+    if (r) return { code: r.code, stdout: r.out, stderr: r.err };
+    if (a.includes('statusCheckRollup')) return { code: 1, stdout: '', stderr: 'Resource not accessible by personal access token' };
+    if (a.includes('state,headRefOid')) return { code: 0, stdout: JSON.stringify({ state: 'OPEN', headRefOid: 'd'.repeat(40) }), stderr: '' };
+    if (a.includes('/jobs')) return { code: 0, stdout: JSON.stringify({ jobs: JOBS_ONLY_MAC }), stderr: '' };
+    if (a.includes('actions/runs?head_sha')) return { code: 0, stdout: JSON.stringify({ workflow_runs: [{ id: 7, name: 'ci', status: 'in_progress', conclusion: null }] }), stderr: '' };
+    return { code: 1, stdout: '', stderr: `unexpected ${a}` };
+  };
+  // The portal: the org list is dropped, the repository's carries no ffu-macos, so the machine link (up) answers: not away.
+  assert.notEqual((await ghChecks('Final-Factory/ffu#404', portal as never, m3(true))).done, true);
+});

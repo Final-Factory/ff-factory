@@ -234,16 +234,17 @@ export function settleAwayRuns(d: Pick<PrDeps, 'run'>, repo: string, runs: Workf
   // w6828: the repository's runner list and the organization's, merged (w6824 moved the machines' ffu runners to an
   // organization runner group); either refused, the other stands alone. ff-pr has no link to FF Factory's machines, so a
   // label no listed runner carries is not away here (the portal's CI wait asks the machine link for it).
+  // A list cut short (a later page failed) is unreadable, not whole: a runner on the unread page may be online (w6830).
   const list = (path: string): { runners?: GhRunner[] } | undefined => {
     const runners: GhRunner[] = [];
     for (let page: number | undefined = 1; page !== undefined; ) {
       const rr = d.run('gh', ['api', `${path}?per_page=100${page > 1 ? `&page=${page}` : ''}`]);
-      if (rr.code !== 0) return page > 1 ? { runners } : undefined;
+      if (rr.code !== 0) return undefined;
       let body: { runners?: GhRunner[]; total_count?: number };
       try {
         body = JSON.parse(rr.out) as typeof body;
       } catch {
-        return page > 1 ? { runners } : undefined;
+        return undefined;
       }
       runners.push(...(body.runners ?? []));
       page = nextRunnerPage(page, body, runners.length);

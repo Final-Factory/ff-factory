@@ -1431,6 +1431,7 @@ async function awayNow(repo: string, run: Runner, opts: RunOptions, online?: (ma
   if (!labels.length) return [];
   const paths = runnerListPaths(repo);
   // w3758: a runner list this credential was refused is not asked for again until REFUSED_FOR_MS has passed (one REST call a read).
+  // A list cut short (a later page failed) is unreadable, not whole: a runner on the unread page may be online (w6830).
   const list = async (path: string, key: string): Promise<{ runners?: AwayRunner[] } | undefined> => {
     if (refusedNow(reads, key)) return undefined;
     const runners: AwayRunner[] = [];
@@ -1439,13 +1440,13 @@ async function awayNow(repo: string, run: Runner, opts: RunOptions, online?: (ma
       // The repository's list needs Administration: read, the organization's Self-hosted runners: read (organization).
       if (r.code !== 0) {
         if (permissionRefusal(r)) noteRefused(reads, key);
-        return page > 1 ? { runners } : undefined;
+        return undefined;
       }
       let body: { runners?: AwayRunner[]; total_count?: number };
       try {
         body = JSON.parse(r.stdout) as typeof body;
       } catch {
-        return page > 1 ? { runners } : undefined;
+        return undefined;
       }
       runners.push(...(body.runners ?? []));
       page = nextRunnerPage(page, body, runners.length);
