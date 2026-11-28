@@ -1,0 +1,124 @@
+// w6853: a daemon manages only its own instance's CI runners. BEAST runs several FF Factory instances, each with its own
+// daemon and portal (Final Factory at F:\ffw, light-tree at F:\ffw\ben-factory\worker, left-to-solve at
+// F:\ffw\math-factory\worker), and every daemon took every Runner.Listener in the machine's process census as its own:
+// light-tree's and left-to-solve's daemons rewrote TEMP/TMP/TMPDIR in Final Factory's runners' .env every minute, each with
+// its own runner-tmp folder (their daemon.log, 2026-11-28 21:41Z: "runner env: ffu-runner (C:\Users\rydin\ffu-runner): wrote
+// TEMP=F:\ffw\ben-factory\worker\runner-tmp\..."), and the same census drives the bench pause and the once-per-temp-folder
+// restart. So each of those asks this first. A daemon owns a runner when:
+// - it is under its own <worker root>/ffu-runners (each instance's runners are installed there), or
+// - its bench hook names this worker root (<runner>/bench-hook/worker-root, written by the game repo's
+//   scripts/bench/install_ci_runner_hook.sh from FF_WORKER_ROOT: m3's ~/actions-runner and ~/ffu-runner and BEAST's
+//   C:\Users\rydin\ffu-runner sit outside ffw and are owned this way), or
+// - it is listed in its daemon.json `ownRunners`, or
+// - it has no bench hook, lies in no instance's ffu-runners folder, and this daemon is the computer's main install (its
+//   <root>/root.json names no `instance`): a runner set up by hand outside ffw stays the main install's with nobody at the
+//   machine, and a second instance (worker.ts install --instance) never takes it.
+// Anything that changes a runner (its environment, a pause, a restart, a hook refresh such as w6847's) asks this, so several
+// daemons on one machine never fight over one runner.
+// Warn-only first (lothsahn's lockout rule; w6855's review): until a later PR turns `enforce` on, a runner that is not this
+// daemon's is still managed as before and only said once ("would leave ... alone"), so every machine's log shows what the
+// enforce step would skip before it skips anything.
+import fs from 'node:fs';
+import path from 'node:path';
+
+export interface RunnerOwnerRule {
+  /** This daemon's worker root; without one it owns no runner. */
+  workerRoot: string | undefined;
+  /** Windows paths are compared without case. */
+  platform: NodeJS.Platform;
+  /** daemon.json `ownRunners`: runner folders this daemon owns whatever their place or hook. */
+  listed?: string[];
+  /** The worker root a runner's bench hook names (<runner>/bench-hook/worker-root), undefined with none. */
+  hookRoot?(runnerRoot: string): string | undefined;
+  /** This daemon is the computer's main install (root.json names no `instance`): it owns hookless runners in no ffu-runners folder. */
+  mainInstall?: boolean;
+}
+
+const flat = (p: string) => p.replace(/\\/g, '/').replace(/\/+/g, '/').replace(/\/$/, '');
+const key = (p: string, platform: NodeJS.Platform) => (platform === 'win32' ? flat(p).toLowerCase() : flat(p));
+
+/** The worker root a runner's installed bench hook records: the first line of <runner>/bench-hook/worker-root. */
+export function benchHookRoot(runnerRoot: string): string | undefined {
+  try {
+    const line = fs.readFileSync(path.join(runnerRoot, 'bench-hook', 'worker-root'), 'utf8').split(/\r?\n/)[0].trim();
+    return line || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The `instance` a worker root's root.json names (a second instance's install, w14), undefined for the main install or none. */
+export function installInstance(workerRoot: string | undefined): string | undefined {
+  if (!workerRoot) return undefined;
+  try {
+    const j = JSON.parse(fs.readFileSync(path.join(workerRoot, 'root.json'), 'utf8').replace(/^\uFEFF/, '')) as { instance?: unknown };
+    return typeof j.instance === 'string' && j.instance ? j.instance : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Whether this daemon owns the runner at `runnerRoot`, and why (or why not), by the rule above. */
+export function runnerOwner(runnerRoot: string, o: RunnerOwnerRule): { mine: boolean; why: string } {
+  if (!o.workerRoot) return { mine: false, why: 'this daemon has no worker root' };
+  const p = o.platform;
+  const r = key(runnerRoot, p);
+  const own = key(o.workerRoot, p);
+  if ((o.listed ?? []).some((x) => key(x, p) === r)) return { mine: true, why: 'listed in its ownRunners' };
+  if (r.startsWith(`${own}/ffu-runners/`)) return { mine: true, why: `under ${o.workerRoot}/ffu-runners` };
+  const hook = o.hookRoot?.(runnerRoot);
+  if (hook && key(hook, p) === own) return { mine: true, why: `its bench hook names ${o.workerRoot}` };
+  if (hook) return { mine: false, why: `its bench hook names worker root ${hook}, not ${o.workerRoot}` };
+  if (r.includes('/ffu-runners/')) return { mine: false, why: `in another instance's ffu-runners folder, no bench hook` };
+  if (o.mainInstall) return { mine: true, why: 'no bench hook, in no ffu-runners folder, and this is the computer\'s main install' };
+  return { mine: false, why: `not under ${o.workerRoot}/ffu-runners, no bench hook, not in ownRunners, and this is a second instance` };
+}
+
+/** A runner's owner is looked at again after this: a hook installed or reinstalled since is seen. */
+export const OWNER_LOOK_MS = 10 * 60_000;
+
+/**
+ * The owner check for one daemon: answers cached per runner folder for OWNER_LOOK_MS; each runner not its own is said once
+ * per caller. Warn-only unless `enforce`: such a runner is still answered as owned (managed as before) and said as "would
+ * leave ... alone"; a runner owned only by the main-install rule is said once too, so the logs show every guess.
+ */
+export class RunnerOwnership {
+  private readonly o: RunnerOwnerRule;
+  private readonly enforce: boolean;
+  private readonly log: (line: string) => void;
+  private readonly now: () => number;
+  private seen = new Map<string, { mine: boolean; why: string; at: number }>();
+  private said = new Map<string, string>();
+
+  constructor(o: RunnerOwnerRule, log: (line: string) => void, opts: { now?: () => number; enforce?: boolean } = {}) {
+    this.o = { hookRoot: benchHookRoot, ...o };
+    this.enforce = opts.enforce ?? false;
+    const now = opts.now ?? Date.now;
+    this.log = log;
+    this.now = now;
+  }
+
+  /** Whether this daemon owns the runner; `who` names the caller in the one line said when it is not. */
+  mine(runnerRoot: string, who = 'runners'): boolean {
+    const k = key(runnerRoot, this.o.platform);
+    let s = this.seen.get(k);
+    if (!s || this.now() - s.at >= OWNER_LOOK_MS) {
+      s = { ...runnerOwner(runnerRoot, this.o), at: this.now() };
+      this.seen.set(k, s);
+    }
+    const sayKey = `${who} ${k}`;
+    const guess = s.mine && s.why.startsWith('no bench hook');
+    if ((!s.mine || guess) && this.said.get(sayKey) !== s.why) {
+      this.said.set(sayKey, s.why);
+      if (guess) this.log(`${who}: runner ${runnerRoot} taken as this instance's (${s.why}) (w6853)`);
+      else if (this.enforce) this.log(`${who}: runner ${runnerRoot} is not this instance's (${s.why}): left alone (w6853)`);
+      else this.log(`${who}: runner ${runnerRoot} is not this instance's (${s.why}): would leave it alone, still managed (w6853, warn-only)`);
+    } else if (s.mine && !guess) this.said.delete(sayKey);
+    return s.mine || !this.enforce;
+  }
+}
+
+/** The runner units (machine/runnerUnits.ts) this daemon manages: those `owners` answers for (all of them while warn-only). */
+export function ownedUnits<T extends { root: string }>(units: T[], owners: Pick<RunnerOwnership, 'mine'>): T[] {
+  return units.filter((u) => owners.mine(u.root, 'runner units'));
+}

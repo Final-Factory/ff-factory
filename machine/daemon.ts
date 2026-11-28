@@ -21,7 +21,7 @@ import { FenceGate, fenceKindFor, fenceWanted } from './fenceGate.ts';
 import { installShellGroups, readShellGroups, shellGroupEnv, shellGroupsDir } from './shellGroups.ts';
 import { liveSessionIds, lockTranscripts, probeTranscriptLockAsync, unlockTranscripts } from '../server/transcriptLabels.ts';
 import { deleteGenericCreds, ghConfigDirFor, isLabelledMedium, labelLow, labelNoReadUp, unlabelNoReadUp, noReadUpTargets, onSystemDrive, openNoReadUp, relabelInside, NO_READ_UP, type Exec, LowCopies, lowCopiesWanted, ownerGameDataLock, lowDiskImages, toolsDiskPlan, type ToolsDiskLockMode, pickEnv, PROBE_ENV_KEYS, removeEntry, toolsShimsDir, windowsShims, windowsShimsDir, dropOldToolsShims, lowToolsDir, quarantineStrayShims, lowEnv, lowRunners, lowTargets, lowUnityDir, lowUnityJunctions, strayLowServers } from './lowIntegrity.ts';
-import { compilerServersAsync } from './compilerServer.ts';
+import { compilerServersAsync, compilerServersLookAsync, isStrayLowServer, newStrayLines, strayPlan, unityProcessesAsync } from './compilerServer.ts';
 import { agentGitBash, agentGitPathDir } from '../server/agentGit.ts';
 import { createRequire } from 'node:module';
 import { CATALOG, buildOptions, githubCredentialEnv, type CatalogTool, type LaunchSpec, type ToolHandler } from '../server/launch.ts';
@@ -133,11 +133,12 @@ import { BenchRunners, isOpsRunner, readListenerLog, readRunnersFile, runnerCens
 import { applyDaemonTmpdir, systemTempDir } from './daemonTemp.ts';
 import { DROPIN_NAME, RunnerUnits, findRunnerUnits, runnerTempDir } from './runnerUnits.ts';
 import { RunnerEnv, runnerEnvOps, sameRoot } from './runnerEnv.ts';
+import { RunnerOwnership, installInstance, ownedUnits } from './runnerOwner.ts';
 import { CI_FIRST, CiFirst, linuxReads, parseScopeList, parseScopeShow } from './ciFirst.ts';
 import { WIN_CI_FIRST, WinCiFirst, machineBusyMs, readLowered, writeLowered } from './ciFirstWin.ts';
 import { RunnerPriority, parseProcRows, parseTaskRows, processPriorityScript, runnerPriorityMode, runnerTaskScript } from './runnerPriority.ts';
 import { cpuSampler, LOAD_GATES, LoadGate, readLoadGateFile, winSuspendScript, writeLoadGateFile } from './loadRunners.ts';
-import { askPlayerToQuit, BenchTurn, closedDetail, holderSandboxes, writeClosedFile, type Holder } from './benchTurn.ts';
+import { askPlayerToQuit, BenchTurn, benchBuildExempt, benchOutranks, closedDetail, holderSandboxes, writeClosedFile, type Holder } from './benchTurn.ts';
 import { GRACE_MIN, PersonPlay, personEnds, personHolderText, personHoldText, personTicket, priorityOf, setPriorityOf, treeOf, type PersonPlaySettings } from './personPlay.ts';
 import { benchTicketFor, pythonExe, queueTickets, refreshTrustedBenchAsync, type QueueTicket } from './benchQueue.ts';
 import { runSteamJob } from './steamUpload.ts';
@@ -343,6 +344,12 @@ export interface DaemonConfig {
    * everywhere else, BEAST always; "off" stops it. Read at the daemon's start.
    */
   runnerPriority?: 'off' | 'warn' | 'enforce';
+  /**
+   * w6853: CI runner folders this daemon owns besides those machine/runnerOwner.ts finds by itself (under <root>/ffu-runners,
+   * whose bench hook names this worker root, or hookless outside every ffu-runners folder on the main install). Warn-only for
+   * now: a runner not owned is still managed and said once as "would leave it alone". Read at the daemon's start.
+   */
+  ownRunners?: string[];
   /**
    * w5863, w5899: the path fence (machine/pathFence.ts, docs/worker-fence.md "The agents' PATH folders"): "on" (the default
    * when unset) puts the unity-slot shims on every agent's PATH in <root>/tools-medium/shims, which fenced workers cannot
@@ -789,6 +796,10 @@ export class Daemon {
   private personLookAt?: string;
   /** w1860: the portal's bench marks per session (its last bench_priorities): an exempt worker's builds are never stopped. */
   private benchMarks: Record<string, BenchPriority> = {};
+  /** The worker sessions placed in sandbox `id` now (w6850: the bench turn ranks what runs there by them). */
+  private placedIn(id: string): string[] {
+    return [...this.entries].filter(([, e]) => e.spec?.sandbox === id).map(([sid]) => sid);
+  }
   /** w1962: the portal's last bench_priorities (its marks as sent), the passed shared tickets, and what was written last. */
   private benchSent?: { singleWorker?: boolean; noTimedRuns?: NoTimedRuns; timedAsk?: TimedAskMark };
   private benchPassed?: Record<string, PassedMark>;
@@ -1240,11 +1251,16 @@ export class Daemon {
       closePlayer: (pid) => askPlayerToQuit(pid, platform),
       notePlayer: (session, text) => this.benchPlayerNotes.set(session, text),
       // w1860: the other sandboxes' builds, test runs and batch compiles stop too (the reaper's way of ending one)
-      builds: (procs) => this.reaper.batches(procs).map((c) => ({ pid: c.u.pid, sandbox: c.place.id })),
-      exemptSandbox: (id, holder) => {
-        const rank = (s: string | undefined) => priorityRank((s && (this.benchMarks[s]?.level ?? this.benchMarks[s]?.priority)) || 'low');
-        return [...this.entries].some(([sid, e]) => e.spec?.sandbox === id && (this.benchMarks[sid]?.exempt === 'nightly' || rank(sid) > rank(holder)));
+      // w6850: each build carries the session of the unity-slot run that started it, so exemptSandbox ranks its own request
+      builds: (procs) => {
+        const runs = runsIn(this.slots.dir);
+        return this.reaper.batches(procs).map((c) => {
+          const session = this.reaper.runSession(c.u, procs, runs);
+          return { pid: c.u.pid, sandbox: c.place.id, ...(session ? { session } : {}) };
+        });
       },
+      exemptSandbox: (id, holder, buildSession) => benchBuildExempt(this.benchMarks, this.placedIn(id), holder, buildSession),
+      outranksHolder: (sandbox, holder, session) => benchOutranks(this.benchMarks, [...(sandbox ? this.placedIn(sandbox) : []), session], holder),
       stopBuild: (pid, _sandbox, why) => this.reaper.endBatch(pid, why),
       lowerBuild: (pid, procs) => {
         const tree = treeOf(pid, procs);
@@ -1263,6 +1279,13 @@ export class Daemon {
       log: (line) => log(line),
       now: () => Date.now(),
     });
+    // w6853: several FF Factory instances can share a machine (BEAST): each daemon changes only its own runners
+    const owners = new RunnerOwnership(
+      { workerRoot: cfg.root, platform: process.platform, listed: Array.isArray(cfg.ownRunners) ? cfg.ownRunners.filter((x): x is string => typeof x === 'string') : [], mainInstall: !installInstance(cfg.root) },
+      (line) => log(line),
+      // warn-only (lothsahn's lockout rule): the enforce step is its own PR, once no machine's log names a Final Factory runner
+      { enforce: false },
+    );
     // w3112: no CI job beside a timed run (a person's game does not pause them: only a timing needs the machine quiet)
     this.benchRunners = new BenchRunners({
       holder: () => this.timedHolderHere(),
@@ -1271,6 +1294,7 @@ export class Daemon {
       signal: (pid, sig) => (!real ? 'not a real daemon' : process.platform === 'win32' && sig !== 'SIGTERM' ? winSuspend(pid, sig === 'SIGCONT') : sendSignal(pid, sig)),
       diag: (root) => (real ? readListenerLog(root) : undefined),
       opsRunner: (root) => real && isOpsRunner(root),
+      owns: (root) => !real || owners.mine(root, 'bench runners'),
       // w5916: a listener the load gate or a hold suspended stays the gate's: a turn's end never continues it
       othersPaused: () => new Set(this.loadGate.state().suspended.map((p) => p.pid)),
       read: () => (cfg.root ? readRunnersFile(cfg.root) : undefined),
@@ -1313,7 +1337,7 @@ export class Daemon {
     // worker died is restarted, and each unit outlives one job's OOM kill (machine/runnerUnits.ts)
     const userUnits = path.join(os.homedir(), '.config', 'systemd', 'user');
     this.runnerUnits = new RunnerUnits({
-      units: () => (real && process.platform === 'linux' ? findRunnerUnits(userUnits) : []),
+      units: () => (real && process.platform === 'linux' ? ownedUnits(findRunnerUnits(userUnits), owners) : []),
       readDropin: (unit, name = DROPIN_NAME) => {
         try {
           return fs.readFileSync(path.join(userUnits, `${unit}.d`, name), 'utf8');
@@ -1375,6 +1399,7 @@ export class Daemon {
           return !!st.hold || (st.startOnLift ?? []).some((x) => sameRoot(x, r.root, envPlatform));
         },
         opsRunner: (root) => isOpsRunner(root),
+        owns: (root) => owners.mine(root, 'runner env'),
         census: async () => runnerCensus(await pd.procs()),
         diag: (root) => readListenerLog(root),
         paused: () => new Set([...this.benchRunners.paused(), ...this.loadGate.state().suspended].map((p) => p.pid)),
@@ -4582,6 +4607,43 @@ export class Daemon {
   }
 
   /**
+   * w6857: with Low off, a Low compiler server on an install's own path is a leftover of a past Low trial (or a Low run
+   * started by hand), and takes every Medium compile of that install (w5347). Warn-only for now (lothsahn's rule for a
+   * daemon that ends processes in a new case: log what it would do first): it logs each stray server once, with whether it
+   * would end it or spare it for a live Low Unity of its install (compilerServer.ts strayPlan), and ends nothing. Reads the
+   * process list only; a failed look is the next look's. Once a minute: an idle server lives 10 minutes.
+   */
+  private strayServerWatch(root: string | undefined): void {
+    const said = new Map<number, string>();
+    let looking = false;
+    this.timers.push(setInterval(loopLabel('timer strayServerWatch', async () => {
+      if (looking) return;
+      looking = true;
+      try {
+        // a failed look (PowerShell error or timeout) is not "no servers": it would forget what was logged and log it again
+        const servers = await compilerServersLookAsync();
+        if (!servers) return;
+        const candidates = servers.filter((s) => isStrayLowServer(s, root));
+        const running = servers.map((s) => s.pid);
+        if (!candidates.length) {
+          newStrayLines(said, running, []);
+          return;
+        }
+        const plan = strayPlan(candidates, await unityProcessesAsync(), root);
+        const lines = [
+          ...plan.end.map((s) => [s.pid, `would end Low compiler server ${s.pid} (started ${s.started}, ${s.dll}), which runs from the install's own path`] as const),
+          ...plan.spare.map(({ server: s, by }) => [s.pid, `would spare Low compiler server ${s.pid} (started ${s.started}, ${s.dll}): ${by ? `Unity ${by} of its install runs at Low or unread integrity, so it may serve a live build` : 'the Unity processes could not be read'}`] as const),
+        ];
+        for (const line of newStrayLines(said, running, lines)) log(`worker integrity (Low off, warn-only, w6857): ${line}; ends nothing yet`);
+      } catch {
+        /* the next look */
+      } finally {
+        looking = false;
+      }
+    }), 60_000));
+  }
+
+  /**
    * Sets up the Windows worker fence when daemon.json says `workerIntegrity: "low"` (w5377): labels the root's folders
    * Low, makes the Low claude copy and the Unity junctions, and runs the copy once (`--version`). Sandbox workers wait
    * until it is done and are held, with the reason in the log and the portal, if any step fails (w5555). Never throws.
@@ -4590,7 +4652,10 @@ export class Daemon {
     if (this.lowStarted) return;
     this.lowStarted = true;
     const root = this.cfg.root;
-    if (this.cfg.workerIntegrity !== 'low') return;
+    if (this.cfg.workerIntegrity !== 'low') {
+      if (process.platform === 'win32') this.strayServerWatch(root);
+      return;
+    }
     if (process.platform !== 'win32' || !root) {
       return this.lowFail('workerIntegrity is set but applies on Windows with a worker root only');
     }

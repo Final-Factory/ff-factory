@@ -1444,6 +1444,17 @@ portal (`unity` and `switch_branch` with a machine alone are refused, and the da
     waits for it.
   A busy holder is still pre-empted by the queue's own turn limit when an equal or higher-priority waiter waits (w1832),
   and keeps the lock while only lower-priority work waits (w1860).
+  **An exclusive ticket never pre-empts higher-priority work** (w6850, lothsahn): it waits for a running build, Unity slot
+  run or player of a higher priority to end instead of stopping it, and an urgent job queued behind a lower-priority
+  exclusive ticket goes first (priority first, then arrival); equal or lower priority keeps the rules above. Each ticket's
+  priority is its worker's in `priorities.json` (`Agents.benchPriorities`): since w6850 the top of the open requests its
+  current turn serves (`servedBy`, shared/workState.ts: the request it was last sent, and any linked after), not of every
+  request it holds; with none of those open, the top of all it holds. On LothDesktop on 2026-11-27 worker 7755bd22 held
+  w6814 (high) and w6778 (urgent, done in substance), so w6814's timed tickets ran as urgent and its exclusive turn
+  stopped the urgent pair run w6535's build twice (20:23Z, 21:18Z). The daemon's turn ranks a build by the session that
+  started it as well as by the workers placed in its sandbox (docs/unity-lifecycle.md, "The exclusive turn"). Only a
+  worker's turn is ranked so: a person's turn (w1894) and a turn with no worker session (a person's own timed run) still
+  close every worker's editor and ask their players to quit, whatever their priority (w6856's review).
 
   **A person stops a worker's bench ticket** (w3730, lothsahn, 2026-11-08: "Make sure that this situation can never happen
   again… get it fixed"). Two ways in, one path (`server/benchStop.ts` `BenchStops.stop`):

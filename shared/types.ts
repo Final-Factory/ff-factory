@@ -797,8 +797,9 @@ export interface PersonPlayReport {
  */
 /**
  * A worker's place in its machine's bench queue by priority (w1628). lothsahn, 2026-10-20: "Yes, the queue should first
- * sort by priority, using the logic the worker is working on within each priority group": the highest priority of its
- * open requests, and those requests.
+ * sort by priority, using the logic the worker is working on within each priority group": the highest priority of the
+ * open requests its current turn serves (w6850, servedBy: a request it holds but no longer serves lends no priority), else
+ * of all its open requests; and those requests.
  */
 export interface BenchPriority {
   priority: WorkPriority;

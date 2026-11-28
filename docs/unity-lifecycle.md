@@ -491,6 +491,13 @@ w1832), the daemon:
   touched. Looked for at the grant, then every 30 s (`BUILD_LOOK_MS`: the process listing costs CPU the run measures).
   Left: the holder's sandbox and its owner's tree, an exempt worker's sandbox (the urgent release builder, the nightly:
   `BenchPriority.exempt`), and a Unity whose project is no sandbox (the main clone, a person's own).
+  **Never a higher-priority build** (w4620; w6850, lothsahn: an exclusive ticket never stops running work of a higher
+  priority than its own, it waits for it): a build is left when a worker placed in its sandbox, or the session whose
+  `unity-slot run` started it (its `req-*.json` in the slots mailbox, `UnityReaper.runSession`: a detached job, a worker
+  that moved on), outranks the holder (`benchBuildExempt` in `machine/benchTurn.ts`; no mark counts low). One of equal or
+  lower priority is stopped as above. The bench queue already keeps such a build's ticket: a lower-priority waiter sets no
+  turn limit on it (game repo `bench_queue.py` `_enforce_limits`), and an urgent ticket is granted ahead of a high
+  exclusive one that waited first.
 - **pauses this machine's idle CI runners and ends CI leftovers** (w3112; on m3 on 2026-11-04 GitHub Actions jobs ran
   from 15:35 to 16:09 beside exclusive ticket t00001116, the 1-minute load average up to 24.1, about 2 idle, and debug
   `ffu-server` processes the jobs left ran on afterwards): `machine/benchRunners.ts` `BenchRunners`, every 5 s. A

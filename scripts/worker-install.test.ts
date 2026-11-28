@@ -1043,6 +1043,22 @@ test('worker install: play-only stays on the record, so an update clones nothing
   assert.equal(manifestFor(undefined, o, 'beast', 'F:\\ffw', '2026-10-24T00:00:00Z', 'win32').playOnly, undefined);
 });
 
+test('worker install: a portal whose project is no Unity game installs with no Unity editor, and its updates keep that (w57)', () => {
+  // Lens Scout's join codes give maxUnity 0; without --no-unity the preflight still asks for at least one editor.
+  assert.match(preflightProblems(GOOD, { ...OPTS, maxUnity: 0 }).join('\n'), /--max-unity must be a whole number from 1 to 8 \(got 0\)/);
+  assert.deepEqual(preflightProblems(GOOD, { ...OPTS, maxUnity: 0, noUnity: true }), []);
+  assert.match(preflightProblems(GOOD, { ...OPTS, maxUnity: 9, noUnity: true }).join('\n'), /from 0 to 8/);
+  const o = { portalUrl: 'https://p', service: 's', maxSandboxes: 1, repoUrl: 'https://github.com/bryding/lens-scout.git' };
+  const m = manifestFor(undefined, { ...o, noUnity: true }, 'cassidy-pc', 'V:\ffw', '2026-11-28T00:00:00Z', 'win32');
+  assert.equal(m.noUnity, true);
+  assert.equal(m.repoUrl, 'https://github.com/bryding/lens-scout.git');
+  assert.equal(manifestFor(m, o, 'cassidy-pc', 'V:\ffw', '2026-11-29T00:00:00Z', 'win32').noUnity, true, 'kept by an update that does not say it');
+  assert.equal(manifestFor(undefined, o, 'beast', 'F:\ffw', '2026-11-28T00:00:00Z', 'win32').noUnity, undefined, "Final Factory's installs: unchanged");
+  const root = path.join(os.tmpdir(), `ffw-nounity-${process.pid}`);
+  assert.equal(planUpdate(root, { ...BEAST_ROOT, noUnity: true }, BEAST_CONFIG, BEAST_TOKEN, {}).noUnity, true);
+  assert.equal(planUpdate(root, BEAST_ROOT, BEAST_CONFIG, BEAST_TOKEN, {}).noUnity, undefined);
+});
+
 test("an update drops an older install's home mailbox note from root.json, keeping one inside the root or one the install names (w5402)", () => {
   const root = path.resolve('/ffw');
   const home = path.resolve('/home/u/.ff-factory/unity-slots');
