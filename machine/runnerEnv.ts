@@ -175,7 +175,7 @@ export function launchctlEnv(print: string | undefined): Map<string, string> | u
 
 export interface RunnerEnvDeps {
   platform: EnvPlatform;
-  /** The runners: macOS from ~/Library/LaunchAgents; Windows from the census and <root>/ffu-runners. */
+  /** The runners: macOS from ~/Library/LaunchAgents; Windows from the census and <root>/ffu-runners (owns picks this instance's). */
   runners(census: RunnerCensus): Promise<EnvRunner[]>;
   /** The runner's temp folder (runnerEnvTempDir), made; undefined with no worker root. */
   tempDir(r: EnvRunner): string | undefined;
@@ -197,6 +197,8 @@ export interface RunnerEnvDeps {
   held(r: EnvRunner): boolean;
   /** An operations runner (ff-ops-runner): configured, never restarted. */
   opsRunner(root: string): boolean;
+  /** w6853: whether this instance owns the runner (machine/runnerOwner.ts; true for every runner while warn-only); one it does not is neither configured nor restarted (a restart it made is still recovered). */
+  owns?(root: string): boolean;
   census(): Promise<RunnerCensus>;
   diag(root: string): string | undefined;
   paused(): Set<number>;
@@ -257,6 +259,7 @@ export class RunnerEnv {
     const now = this.d.now();
     for (const e of [...s.restarting]) {
       const r: EnvRunner = { name: e.name, root: e.root, ...(e.plist ? { plist: e.plist } : {}) };
+      // w6853: a runner this daemon restarted is brought back by it even if it is not its own: it is the one that stopped it
       let alive = false;
       try {
         alive = await this.d.alive(r, census);
@@ -309,7 +312,7 @@ export class RunnerEnv {
     const census = await this.d.census();
     const s = this.state();
     let changed = await this.recover(s, census);
-    const runners = await this.d.runners(census);
+    const runners = (await this.d.runners(census)).filter((r) => this.d.owns?.(r.root) ?? true);
     for (const r of runners) {
       const tmp = (() => {
         try {
