@@ -1799,7 +1799,7 @@ export async function main(argv: string[], env: NodeJS.ProcessEnv = process.env)
         ticket?.release();
         // w5347: a failed run on Windows names a Low-integrity compiler server, the known cause of CS2012 under Library/Bee.
         if (code !== 0 && !revoked && process.platform === 'win32') {
-          const advice = compilerServerAdvice(beeAccessDenied(logTail(logFile ?? logFileArg(o.rest))), compilerServers());
+          const advice = compilerServerAdvice(beeAccessDenied(logTail(logFile ?? logFileArg(o.rest))), compilerServers(), env.FF_WORKER_ROOT || undefined);
           if (advice) d.say(advice);
         }
         resolve(ended(revoked ? EXIT_REVOKED : (code ?? (sig ? 128 : 1))));
