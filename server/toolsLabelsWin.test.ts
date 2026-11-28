@@ -5,7 +5,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { labelLow, lowTargets, type Exec } from '../machine/lowIntegrity.ts';
+import { labelLow, lowTargets, NO_LABEL, type Exec } from '../machine/lowIntegrity.ts';
 import { agentNodeExe, agentNodePathDir, agentsCannotRun } from './agentNode.ts';
 import { LOWRUN } from './lowRunTest.ts';
 
@@ -177,6 +177,12 @@ test("w6865: a node folder the daemon's walk left No-Read-Up on (BEAST's tools\\
       return;
     }
     assert.match((await run('icacls', [dir])).stdout, /Medium Mandatory Level:\(OI\)\(CI\)\(NW,NR\)/);
+    // An elevated runner's copy carries its own explicit High label, which beats the folder's inherited one (run
+    // 46200609695: it ran at Low); on BEAST the Medium daemon's node.exe inherited it. Take it off (NO_LABEL, w5749).
+    const exe = path.join(dir, 'node.exe');
+    const off = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', setter, exe, NO_LABEL]);
+    assert.equal(off.code, 0, `node.exe's own label taken off: ${off.stderr}${off.stdout}`);
+    assert.match((await run('icacls', [exe])).stdout, /Medium Mandatory Level:\(I\)\(NW,NR\)/, 'node.exe inherits the No-Read-Up');
     // Before: a worker's token cannot start it (BEAST: "CreateProcessAsUser failed: 5", measured from a Low sandbox).
     const launcher = path.join(root, 'lowrun.ps1');
     fs.writeFileSync(launcher, LOWRUN);
