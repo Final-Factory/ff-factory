@@ -17,7 +17,7 @@ import { cloneRepo, credentialId, daemonJson, mergePath, planUpdate, plistPathOf
 import { slotsPointer } from '../machine/unitySlots.ts';
 import { tmpDir } from '../server/testTmp.ts';
 import { adminFromProbe, authorizeIn, authorizedKeysFile, fetchPortalKey, inAdministrators, keyBlob, parseKeyscan, registerSsh, revokeIn, tailnetNameOf, withAuthorizedKey, withoutAuthorizedKey } from './worker/portalSsh.ts';
-import { applyDaemonTmpdirSetting, daemonTmpdirFlag, applyToolsDiskLock, toolsDiskLockFlag, applyWinCiFirst, winCiFirstFlag, applyRunnerPriority, runnerPriorityFlag, applyHostRestage, hostRestageFlag, applyLongRuns, longRunsFlag, applyLiveRunGuard, liveRunGuardFlag, applyReadLog, applySlotFence, readLogFlag, slotFenceFlag, applyEditorGitPackages, editorGitPackagesFlag, applyEditorTmpdir, applyMediumAgentFolders, applyPathFence, applyStoreLock, applySharedLock, applyTranscriptLock, applyWorkerCaps, applyWorkerFence, dropStaleSlotsNote, cloneEnv, devDriveFailure, editorTmpdirFlag, exec, main, manifestFor, mediumAgentFoldersFlag, pathFenceFlag, runElevatedSteps, storeLockFlag, sharedLockFlag, transcriptLockFlag, workerCapsFlag, workerFenceFlag, workerFenceLine } from './worker/worker.ts';
+import { applyDaemonTmpdirSetting, daemonTmpdirFlag, applyToolsDiskLock, toolsDiskLockFlag, applyWinCiFirst, winCiFirstFlag, applyRunnerPriority, runnerPriorityFlag, applyHostRestage, hostRestageFlag, applyLongRuns, longRunsFlag, applyLiveRunGuard, liveRunGuardFlag, applyReadLog, applySlotFence, readLogFlag, slotFenceFlag, applyEditorGitPackages, editorGitPackagesFlag, applyEditorTmpdir, applyMediumAgentFolders, applyPathFence, applyStoreLock, applySharedLock, applyTranscriptLock, applyWorkerCaps, applyWorkerFence, dropStaleSlotsNote, cloneEnv, keepRepoAuth, repoIsPrivate, rootState, devDriveFailure, editorTmpdirFlag, exec, main, manifestFor, mediumAgentFoldersFlag, pathFenceFlag, runElevatedSteps, storeLockFlag, sharedLockFlag, transcriptLockFlag, workerCapsFlag, workerFenceFlag, workerFenceLine } from './worker/worker.ts';
 
 const TOKEN = `ffm_lothdesktop_${'A'.repeat(43)}`;
 const OPTS = { root: 'D:\\work\\ffw', portalUrl: 'https://portal.example', maxSandboxes: 3, maxAgentsPerSandbox: 2, maxUnity: 2 };
@@ -1033,6 +1033,55 @@ test('worker install: the clone uses the token the join brought, through a helpe
   assert.equal(e.GIT_CONFIG_VALUE_1, '', 'other helpers are reset first');
   assert.match(e.GIT_CONFIG_VALUE_2!, /password=\$GH_TOKEN/);
   assert.ok(!Object.entries(e).some(([k, v]) => k !== 'GH_TOKEN' && k !== 'FF_INSTALL_GH_TOKEN' && String(v).includes('ghp_FAKE')), 'the token is in GH_TOKEN only, not in a config value');
+});
+
+test("worker install (w58): a private repo's clone keeps the join's token for the daemon's and the sandboxes' fetches; a public one keeps none", async () => {
+  const tmp = tmpDir('ffw-repoauth-');
+  const l = { repo: path.join(tmp, 'repo'), secrets: path.join(tmp, 'secrets') };
+  fs.mkdirSync(l.secrets);
+  execFileSync('git', ['init', '--bare', '--quiet', l.repo]);
+  const helpers = () => { try { return execFileSync('git', ['-C', l.repo, 'config', '--local', '--get-all', 'credential.https://github.com.helper'], { encoding: 'utf8' }).split('\n').filter((x, i, a) => i < a.length - 1); } catch { return []; } };
+  // What git fetch asks its helpers for github.com (git-credential(1)), in the clone, with no prompt, as the daemon's git runs
+  // (no session token: a worker running this test may carry one in GIT_CONFIG_* and GH_TOKEN).
+  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(GIT_CONFIG_|GH_TOKEN$)/.test(k)));
+  const fill = () => execFileSync('git', ['-C', l.repo, 'credential', 'fill'], { input: 'protocol=https\nhost=github.com\n\n', encoding: 'utf8', env: { ...env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' } });
+
+  assert.equal(await keepRepoAuth(l, undefined, true), undefined, 'no token (an update): nothing changes');
+  assert.deepEqual(helpers(), []);
+  assert.equal(await keepRepoAuth(l, ' github_pat_FAKE ', true), true);
+  assert.equal(fs.readFileSync(path.join(l.secrets, 'github-token'), 'utf8'), 'github_pat_FAKE\n');
+  const h = helpers();
+  assert.equal(h.length, 2);
+  assert.equal(h[0], '', "the computer's other helpers are dropped first");
+  assert.ok(!h.join('\n').includes('github_pat_FAKE'), 'the token is in the secrets file, not in the config');
+  const got = fill();
+  assert.match(got, /^username=x-access-token$/m);
+  assert.match(got, /^password=github_pat_FAKE$/m, 'git gets the token for github.com');
+  assert.equal(await keepRepoAuth(l, 'github_pat_FAKE2', true), true, 'again: the helper is replaced, not added twice');
+  assert.equal(helpers().length, 2);
+  assert.match(fill(), /^password=github_pat_FAKE2$/m);
+
+  assert.equal(await keepRepoAuth(l, 'github_pat_FAKE', false), false, "a public repo (Final Factory's) keeps none");
+  assert.deepEqual(helpers(), []);
+  assert.ok(!fs.existsSync(path.join(l.secrets, 'github-token')));
+
+  assert.equal(await repoIsPrivate(l.repo), false, 'a repo git reads with no login');
+  assert.equal(await repoIsPrivate(path.join(tmp, 'nothing-here')), true, 'one it cannot read');
+});
+
+test('worker install (w58): a folder holding only what a Dev Drive install keeps in its host, from an install that never set up its daemon, takes a new install', () => {
+  const tmp = tmpDir('ffw-hostonly-');
+  const host = path.join(tmp, 'ffw');
+  fs.mkdirSync(path.join(host, 'daemon'), { recursive: true });
+  for (const f of ['devdrive.vhdx', 'devdrive.json']) fs.writeFileSync(path.join(host, f), '');
+  fs.writeFileSync(path.join(host, 'moved.json'), JSON.stringify({ root: 'V:\ffw' }));
+  assert.equal(rootState(host, 'cassidy-pc'), 'empty', "cassidy-pc's E:\ffw after its first install stopped");
+  assert.deepEqual(preflightProblems({ ...GOOD, rootState: rootState(host, 'cassidy-pc') }, OPTS), []);
+  fs.writeFileSync(path.join(host, 'daemon', 'daemon.json'), '{}');
+  assert.equal(rootState(host, 'cassidy-pc'), 'other', 'the host of a working install (its daemon is there) is not taken');
+  fs.rmSync(path.join(host, 'daemon', 'daemon.json'));
+  fs.writeFileSync(path.join(host, 'notes.txt'), 'mine');
+  assert.equal(rootState(host, 'cassidy-pc'), 'other', "a person's own file keeps it refused");
 });
 
 test('worker install: play-only stays on the record, so an update clones nothing either (w2004)', () => {
