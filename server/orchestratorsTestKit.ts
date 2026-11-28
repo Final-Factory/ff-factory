@@ -91,8 +91,8 @@ export const T0 = '2026-09-28T09:00:00.000Z';
 export const turnEnded = new Set<string>();
 
 /** Waits until the session's turn has fully ended: its idle status and its turnEnd signal both handled (turnEnded above). */
-export async function firstTurn(info: { id: string; status: string }, what = 'its first turn to end') {
-  await until(what, () => info.status === 'idle' && turnEnded.has(info.id));
+export async function firstTurn(info: { id: string; status: string }, what = 'its first turn to end', ms?: number) {
+  await until(what, () => info.status === 'idle' && turnEnded.has(info.id), ms);
 }
 
 export async function until(what: string, cond: () => boolean, ms = 5000) {
@@ -283,8 +283,8 @@ export function putRequests(store: Store, rows: (Partial<WorkItem> & { id: strin
 
 // ---------------------------------------------------------------- w890: waiting on a deploy or a person frees the sandbox
 
-/** A worker started for request `wid` in pc/alpha, past its first turn. */
-export async function startedFor(env: Awaited<ReturnType<typeof setupOnMachine>>, wid: string, extra: Record<string, unknown> = {}) {
+/** A worker started for request `wid` in pc/alpha, past its first turn (waited for up to `ms`: until's default if not given, w6852). */
+export async function startedFor(env: Awaited<ReturnType<typeof setupOnMachine>>, wid: string, extra: Record<string, unknown> = {}, ms?: number) {
   const { store, machines, dispatcher, call } = env;
   const before = new Set(store.work.get(wid)?.sessionIds ?? []);
   const started = await call(dispatcher().info, 'start_agent', { sandbox: 'pc/alpha', prompt: 'Fix it', title: `${wid}: fix`, work_id: wid, extra_agent: true, ...extra });
@@ -298,7 +298,7 @@ export async function startedFor(env: Awaited<ReturnType<typeof setupOnMachine>>
   }
   const id = /Started agent (\w+)/.exec(started.text)?.[1] ?? fresh()!;
   const info = store.sessions.get(id)!;
-  await firstTurn(info);
+  await firstTurn(info, undefined, ms);
   return { id, info, h: machines.hooks!.handlersFor(info, store.machines.get('pc')!) };
 }
 
