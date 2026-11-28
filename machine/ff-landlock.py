@@ -31,6 +31,13 @@ systemd user bus and manager sockets, through which `systemd-run --user` starts 
 anywhere else stays free, granted per sibling as --except does, so a socket an outside server makes later directly in
 one of PATH's parent folders is refused too; sockets this command's own processes make stay reachable. On an older
 kernel the option is a no-op and says so on stderr.
+
+--scope-abstract-unix (w5616, ABI 6+): the command and its children may connect to abstract UNIX sockets (the ones
+named `@...`, no file) only when a process of their own Landlock domain (or one nested in it) made them, so a worker
+cannot reach another worker's, an editor's or the desktop session's abstract sockets (X11's `@/tmp/.X11-unix/X0`, D-Bus
+on some systems). libxcb does not fall back to the path socket when the abstract one is refused, so a run with this
+option needs DISPLAY in the path form (`unix:/tmp/.X11-unix/X0`; w5601, biscuit, 2026-11-25). On an older kernel the
+option is a no-op and says so on stderr.
 """
 import ctypes, os, stat, struct, sys
 
@@ -40,7 +47,7 @@ WRITE_FILE, REMOVE_DIR, REMOVE_FILE, MAKE_CHAR, MAKE_DIR, MAKE_REG, MAKE_SOCK, M
     1 << 1, 1 << 4, 1 << 5, 1 << 6, 1 << 7, 1 << 8, 1 << 9, 1 << 10, 1 << 11, 1 << 12)
 EXECUTE, READ_FILE, READ_DIR = 1 << 0, 1 << 2, 1 << 3
 REFER, TRUNCATE, RESOLVE_UNIX = 1 << 13, 1 << 14, 1 << 16
-SCOPE_SIGNAL = 1 << 1
+SCOPE_ABSTRACT_UNIX, SCOPE_SIGNAL = 1 << 0, 1 << 1
 FILE_ONLY = WRITE_FILE | TRUNCATE
 
 libc = ctypes.CDLL(None, use_errno=True)
@@ -127,12 +134,13 @@ def die(msg):
 
 def main(argv):
     if '--' not in argv:
-        die('usage: ff-landlock.py [--rw PATH]... [--rw-nofollow PATH]... [--rw-children DIR [--except NAME]...]... [--sock DIR]... [--create DIR]... -- CMD [ARGS]')
+        die('usage: ff-landlock.py [--rw PATH]... [--rw-nofollow PATH]... [--rw-children DIR [--except NAME]...]... [--sock DIR]... [--create DIR]... [--scope-abstract-unix] -- CMD [ARGS]')
     i = argv.index('--')
     opts, cmd = argv[:i], argv[i + 1:]
     if not cmd:
         die('no command')
     rw, socks, creates, children, cur, log, deny_unix, no_read, back, nofollow_rw = [], [], [], [], None, False, [], [], [], []
+    scope_abstract = False
     it = iter(opts)
     for a in it:
         if a == '--rw':
@@ -154,6 +162,8 @@ def main(argv):
             back.append(next(it))
         elif a == '--deny-unix':
             deny_unix.append(next(it))
+        elif a == '--scope-abstract-unix':
+            scope_abstract = True
         elif a == '--log':
             log = True  # audit-log refused writes of every program it starts (ABI 7+): journalctl -k | grep landlock
         elif a == '--except' and cur:
@@ -237,7 +247,10 @@ def main(argv):
     if no_read:
         handled |= READ_FILE | READ_DIR | EXECUTE
         grants = read_grants(no_read, back)
-    attr = RulesetAttrV6(handled, 0, SCOPE_SIGNAL) if abi >= 6 else RulesetAttr(handled)
+    if scope_abstract and abi < 6:
+        sys.stderr.write(f'ff-landlock: --scope-abstract-unix needs Landlock ABI 6 (Linux 6.12); this kernel has ABI {abi}, so abstract UNIX sockets stay reachable\n')
+    scoped = SCOPE_SIGNAL | (SCOPE_ABSTRACT_UNIX if scope_abstract else 0)
+    attr = RulesetAttrV6(handled, 0, scoped) if abi >= 6 else RulesetAttr(handled)
     rfd = libc.syscall(SYS_CREATE, ctypes.byref(attr), ctypes.sizeof(attr), 0)
     if rfd < 0:
         die(f'create_ruleset failed (errno {ctypes.get_errno()})')

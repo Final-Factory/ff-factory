@@ -39,6 +39,7 @@ import { ensureDaemonOnlyDirs, ensureReadBackDirs, judgeReadProbe, READ_PROBE_SC
 import { FENCE_READ_ALLOW, fenceRootReadBack } from '../server/daemonReads.ts';
 import { TRANSCRIPTS, linkTranscripts, transcriptsLinked } from './transcriptLock.ts';
 import { decideStoreLock, storeLockLine, watchStore, type StoreLockDecision } from './storeLock.ts';
+import { slotFenceLine, slotFenceMode, slotFenceSetting, watchSlotFence } from './slotFence.ts';
 import { DaemonWrites, SlotCaches, asDaemonWrite, idleForRefresh, inFolder, within, sharedLockBlockers, sharedLockedFolders, sharedLockLine, sharedLockSetting, slotCacheDir, slotCacheEnv, watchShared, type SharedLockSetting } from './slotCaches.ts';
 import { makeSharedLockDirs } from './sharedLockPaths.ts';
 import { lockIn } from './lockIn.ts';
@@ -374,6 +375,13 @@ export interface DaemonConfig {
    * FF_PLAYER_BROKER): "warn" (default) logs it; "on" ends its agent between turns so its next message starts a new host.
    */
   hostRestage?: 'warn' | 'on';
+  /**
+   * w5616 (stage 3 of w5544): the per-slot write fence on macOS and Linux (machine/slotFence.ts, docs/worker-fence.md
+   * "Per-slot fence"): "warn" watches the root folders it would close to every sandbox worker and logs each change there,
+   * refusing nothing; "on" is the enforcing fence, not built yet, and runs as "warn". Off when unset; decided once per
+   * daemon process; set remotely by `ops_worker machine_update slot_fence`.
+   */
+  slotFence?: 'off' | 'warn' | 'on';
   /**
    * w6378: a trim, release or delete of a sandbox where a run of its worker still lives (a night, a unity-slot run, a
    * batchmode Unity): "warn" (default) logs a WARNING and goes ahead; "off" looks at nothing (machine/liveRunGuard.ts).
@@ -2192,6 +2200,7 @@ export class Daemon {
       log(`agent hosts: could not look for them: ${(e as Error).message}`);
     }
     this.startGuard();
+    this.startSlotFence();
     // w3731: a revoke whose grace timer the daemon before this one held still ends its helper if the helper ignored it.
     if (this.cfg.root) {
       try {
@@ -4209,6 +4218,23 @@ export class Daemon {
     return this.sharedLockMemo;
   }
   private stopSharedWatch?: () => void;
+  private stopSlotFenceWatch?: () => void;
+  /**
+   * w5616: daemon.json `slotFence` at the daemon's start (machine/slotFence.ts). "warn", and "on" until the enforcing fence
+   * is built, start the watch of the root folders the per-slot fence would close; nothing is refused. Windows: stage 4.
+   */
+  private startSlotFence(): void {
+    const asked = slotFenceSetting(this.cfg.slotFence);
+    const line = slotFenceLine(asked);
+    if (line) log(line);
+    if (slotFenceMode(asked) === 'off' || !this.cfg.root || this.stopSlotFenceWatch) return;
+    try {
+      const watch = { root: this.cfg.root, tempDir: this.cfg.tempDir, sandboxRoot: this.sandboxRoot(), appDir: appDirOfConfig(this.cfg), lockStore: this.storeLock.locked, sharedLock: sharedLockSetting(this.cfg.sharedLock) !== 'off' };
+      this.stopSlotFenceWatch = watchSlotFence(watch, (l) => log(l), { daemonOwns: (file, t) => this.sharedWrites.owns(file, t) });
+    } catch (e) {
+      log(`slot fence: could not start the watch: ${(e as Error).message}`);
+    }
+  }
   /**
    * Writes the daemon itself makes in the locked folders (a merge-back, a player install, a prune), per folder: the watch
    * skips changes inside the folders a write names while it runs and for DAEMON_GRACE_MS after (macOS reports them late,

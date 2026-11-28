@@ -796,6 +796,71 @@ deletion up and an orchestrator had to find a machine with a working gh login (w
 Code: `checkShell` and `ghApiBranchDelete` in `server/guard.ts`, the list in `server/protectedBranches.ts`. Tests:
 `server/branchDelete.test.ts`.
 
+## Per-slot fence (w5616, stage 3 of w5544, macOS and Linux)
+
+Today the fence keeps a sandbox worker inside the worker root, but inside it the worker may write every folder workers
+write (`openChildren` in `machine/lowIntegrity.ts`): one sandbox can write another's checkout, temp and cache clones,
+and the shared folders. The per-slot fence narrows that to the slot's own folders. It goes out in two changes, warn
+first (lothsahn's lockout rule: log the denials and block nothing, test a recovery route that needs nobody at the
+machine, then enforce in a later change once the warn logs are clean).
+
+**Setting.** daemon.json `slotFence`, sent with `ops_worker machine_update slot_fence off|warn|on` (installer:
+`--slot-fence`, `-SlotFence`). Every OS writes it; macOS and Linux act on it, and Windows is stage 4.
+
+- `off`: unset, and the recovery. Nothing runs.
+- `warn` (this change): nothing is refused, and the daemon watches. See below.
+- `on`: the enforcing fence, a later change of w5616. Until it lands the daemon runs `on` as `warn` and its start line
+  says so.
+
+**The way back** is `machine_update slot_fence off`. The update restarts the daemon, and the next start runs no watch
+and no fence. It needs nobody at the machine. Before `on` ships, that route is tried on a machine that has `on`.
+
+**One slot's write set** (`slotWriteSet` in `machine/slotFence.ts`):
+
+- its sandbox
+- its editor's temp, `tmp/editor-<slot>`
+- its cache clones, `cache/slots/<slot>` (w5615)
+- its game data, `gamedata/sandboxes/<slot>`
+- each of its sessions' temp folders, `tmp/ffa-<id>`
+- its transcripts, under the transcript lock's rules
+- the devices and the named exceptions outside the root, as today
+
+On Linux, TMPDIR stays in the session's own temp folder and `/dev` stays writable.
+
+**What `warn` logs** (`watchSlotFence`). The daemon watches every root folder the per-slot fence would close to every
+sandbox worker that workers may write today. That is `slotFenceWatched`:
+
+- It takes every `openChildren` folder.
+- It skips the sandboxes folder, the folders locked already (the daemon's, secrets, transcripts, `repo` under the store
+  lock), and, with `shared_lock` warn or on, the shared lock's folders (stage 2 watches those itself).
+- Inside a folder it skips a first-level entry that belongs to one slot or session (`slotOwnedTop`): `tmp/ffa-*`,
+  `tmp/editor-*`, `cache/slots`, `gamedata/sandboxes`, `claude/projects`.
+- Each changed folder gives one line an hour: `slot fence (warn): <file> changed; ...`.
+- Writes the daemon marks as its own (`sharedWrites`) are left out.
+
+Linux names no writer for a file event to an unprivileged reader: inotify gives no pid, and fanotify needs
+CAP_SYS_ADMIN. So a line means only that a file changed. A worker, an editor (Linux editors start unfenced:
+`editorFence`) or the daemon may have written it. Writes into a peer slot's own folders are not watched. The enforcing
+fence refuses those, and that is measured: w5600 on m5, w5601 on biscuit. macOS has the same limit in this change.
+Whether a `(with report)` allow rule can name the writer on macOS is being tested on m5 (w6844, "w5616 m5 leg").
+
+Measured on biscuit (Ubuntu, Linux 7.0.0-38, Landlock ABI 8), 2026-11-28: the warn watch ran read-only on the live
+root for 10 minutes, across 19 folders. It logged one line: `tmp/bench.queue/timed.*.json` (the bench queue). Before
+`on`, the bench queue, the unity-slot arbiter's folder, `claude/` (Claude Code's home: `.claude.json`, sessions,
+shell snapshots, plugins) and `gamedata-home` each need a route that is not a shared write.
+
+**Signals and abstract sockets on Linux.** Every Landlock run is scoped for signals at ABI 6+ (`SCOPE_SIGNAL`), and
+each worker is its own domain. So a worker's signal to the daemon or to a peer slot's processes is already refused:
+`kill -0` of the daemon from a worker gave "Operation not permitted" (biscuit, 2026-11-28). `ff-landlock.py
+--scope-abstract-unix` adds `LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET`. This change does not pass the option yet. Measured on
+biscuit:
+
+- Without it, an abstract socket made outside the domain is reachable, and so is `@/tmp/.X11-unix/X0` (the X server).
+- With it, both are refused (errno 1).
+- A socket made inside the same domain still connects (`machine/slotFence.test.ts`).
+- A run under the option reaches X only through its path socket, so its DISPLAY must be in path form,
+  `unix:/tmp/.X11-unix/X0`. libxcb does not fall back from the abstract name.
+
 ## Known limits
 
 - **Linux is warn-only until its kernel has Landlock ABI 9 (Linux 7.1)** (w5748, w6443). Below it a fenced run reaches
