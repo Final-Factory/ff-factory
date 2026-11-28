@@ -301,6 +301,8 @@ export interface OnYouInput {
   delegations?: readonly { id: string; status: string; createdAt: string }[];
   /** The open requests. */
   work: readonly WorkItem[];
+  /** Every request the page has, closed ones too: an orchestrator's question about a request closed since still names it. */
+  allWork?: readonly WorkItem[];
   live: ReadonlyMap<string, WorkLive>;
   me: WaitingViewer & { role?: string };
   /** The viewer's own orchestrator (AppState.orchestratorId). */
@@ -329,6 +331,17 @@ export interface OnYou {
  * queue asks is that request, counted once and on the viewer, w6436 and w6813). A request whose only wait is a worker's
  * permission prompt already on top is not listed again.
  */
+/**
+ * w6825: a request's receipt (an answer given on this page), if it answered the wait the request shows now. A wait that
+ * began after the answer (the same request asks something new) is a new question: its card shows its buttons, not "Sent".
+ */
+export function receiptFor<R extends { at: number }>(answered: Readonly<Record<string, R>>, cardId: string, since: string): R | undefined {
+  const r = answered[cardId];
+  if (!r) return undefined;
+  const began = Date.parse(since);
+  return Number.isFinite(began) && began > r.at ? undefined : r;
+}
+
 export function onYou(input: OnYouInput): OnYou {
   const { sessions, work, live, me } = input;
   const items: OnYouItem[] = [];
@@ -341,7 +354,7 @@ export function onYou(input: OnYouInput): OnYou {
   }
   for (const d of input.delegations ?? []) if (d.status === 'pending') items.push({ kind: 'delegation', key: `d:${d.id}`, at: d.createdAt, holds: true, delegationId: d.id });
   const queue = waitingItems(work, live, me);
-  const asks = orchestratorAsks(sessions, work, me, new Set(queue.map((i) => i.w.id)));
+  const asks = orchestratorAsks(sessions, input.allWork ?? work, me, new Set(queue.map((i) => i.w.id)));
   // An ask hidden because its request's card asks it makes that request the viewer's (waitingTotals).
   const askedOf = new Set<string>();
   const queued = new Map(queue.map((i) => [i.w.id, i.w]));
@@ -359,7 +372,9 @@ export function onYou(input: OnYouInput): OnYou {
     const workers = sessions.filter((s) => s.kind === 'worker' && onRequest(i.w, s.id));
     // Its worker's permission prompt is on top already: one wait, one row.
     if (i.ask === 'check' && workers.some((s) => prompted.has(s.id)) && !(i.w.needsYou && !i.w.needsYou.answered)) continue;
-    cards.push({ kind: 'wait', key: `w:${i.w.id}`, at: i.since, holds: holdsWorker(i.w, sessions), item: i.mine ? i : { ...i, mine: true } });
+    // A request its card asks the viewer's orchestrator's question about (w6813) counts as theirs, but keeps its own `mine`:
+    // its card answers as the Waiting on input tab always did (for its owner, or not at all).
+    cards.push({ kind: 'wait', key: `w:${i.w.id}`, at: i.since, holds: holdsWorker(i.w, sessions), item: i });
   }
   for (const a of asks) cards.push({ kind: 'ask', key: `a:${a.sessionId}:${a.a.seq}`, at: a.a.at, holds: holdsWorker(a.w, sessions), item: a });
   const perms = items.filter((i) => i.kind === 'permission').sort((x, y) => x.at.localeCompare(y.at));

@@ -5,7 +5,7 @@
 // it sends there.
 import { useEffect, useMemo, useRef } from 'react';
 import type { AppState } from '../../../shared/types';
-import type { OnYouItem, WaitingItem } from '../../../shared/waiting';
+import { ownerAnswersFor, receiptFor, type OnYouItem, type WaitingItem } from '../../../shared/waiting';
 import { waitedFor } from '../../../shared/waitSummary';
 import { promptFrom, sessionRoute, useOnYou } from '../attention';
 import { focusWait, openWait, useStore, type AnsweredCard } from '../store';
@@ -24,8 +24,8 @@ type Answered = Record<string, AnsweredCard>;
 export function answeredOf(it: Card, answered: Answered): AnsweredCard | undefined {
   switch (it.kind) {
     case 'wait': {
-      const id = it.item.w.id;
-      return answered[`wait.${id}`] ?? answered[`approve.${id}`] ?? answered[`handup.${id}`];
+      const { w, since } = it.item;
+      return receiptFor(answered, `wait.${w.id}`, since) ?? receiptFor(answered, `approve.${w.id}`, since) ?? receiptFor(answered, `handup.${w.id}`, since);
     }
     case 'ask':
       return answered[`ask.${it.item.sessionId}.${it.item.a.seq}`];
@@ -86,8 +86,11 @@ function rowWords(app: AppState, it: Card): { question: string; chips: string[];
 /** One item's card in full: the same component and the same click as the Waiting on input tab's. */
 export function OnYouCard({ app, it, now }: { app: AppState; it: Card; now: number }) {
   switch (it.kind) {
-    case 'wait':
-      return <WaitCard app={app} item={it.item} now={now} holds={it.holds} />;
+    case 'wait': {
+      // Its worker's permission prompts are on top of the list already (onYou): the card does not show them again.
+      const forOwner = it.item.mine ? undefined : ownerAnswersFor(it.item.w, it.item.live, app.me, app.owners);
+      return <WaitCard app={app} item={it.item} now={now} holds={it.holds} promptsOnTop {...(forOwner ? { forOwner } : {})} />;
+    }
     case 'ask':
       return <AskWaitCard app={app} item={it.item} now={now} holds={it.holds} />;
     case 'delegation': {
@@ -131,7 +134,7 @@ export function WaitingPanel({ app, page }: { app: AppState; page?: boolean }) {
   const answered = useStore((s) => s.answered);
   const wanted = useStore((s) => s.waitOpen);
   const prompts = list.items.filter((i): i is Extract<OnYouItem, { kind: 'permission' }> => i.kind === 'permission');
-  const cards = list.items.filter((i): i is Card => i.kind !== 'permission');
+  const cards = useMemo(() => list.items.filter((i): i is Card => i.kind !== 'permission'), [list]);
   const open = openKey(cards, answered, wanted);
   // Receipts of cards answered here whose items have since left the list, newest first.
   const gone = useMemo(() => {

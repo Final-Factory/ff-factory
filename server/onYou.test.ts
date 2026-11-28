@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { WorkItem } from '../shared/types.ts';
-import { onYou, type OnYouInput } from '../shared/waiting.ts';
+import { onYou, receiptFor, type OnYouInput } from '../shared/waiting.ts';
 import type { WorkLive } from '../shared/workState.ts';
 
 const BEN = { userId: 'ben', displayName: 'Ben' };
@@ -56,6 +56,23 @@ test('one question, one row: an ask its request\'s card asks is that request, on
   // w4's card asks what ask 1 asks: listed once, as w4, and on Ben; ask 2 about w5 is its own row, and w5 still waits on Lothsahn.
   assert.deepEqual(r.items.map((i) => i.key), ['w:w4', 'a:orch:2']);
   assert.deepEqual(r.others.map((i) => i.w.id), ['w5']);
+  // Listed on Ben, but its card answers as the tab always did: as an answer for Lothsahn (w4238), so `mine` stays false.
+  const w4 = r.items[0];
+  assert.ok(w4.kind === 'wait' && !w4.item.mine);
+});
+
+test('a question about a request closed since still names it, when the page passes every request (allWork)', () => {
+  const closed = item('w7', { status: 'done' as never });
+  const r = onYou({ sessions: [orch([ask(1, 2, 'Anything else on w7?', 'w7')])], work: [], allWork: [closed], live: new Map(), me: ME, orchestratorId: 'orch' });
+  const a = r.items[0];
+  assert.ok(a.kind === 'ask' && a.item.w?.id === 'w7');
+});
+
+test('a receipt counts only for the wait it answered: a later question on the same request is not "Sent" (receiptFor)', () => {
+  const answered = { 'wait.w8': { question: 'Keep it?', text: 'Yes', at: Date.parse(ago(1)) } };
+  assert.equal(receiptFor(answered, 'wait.w8', ago(2))?.text, 'Yes');
+  assert.equal(receiptFor(answered, 'wait.w8', ago(0.5)), undefined);
+  assert.equal(receiptFor(answered, 'wait.w9', ago(2)), undefined);
 });
 
 test('a request whose only wait is its worker\'s permission prompt is the prompt\'s row, not a second one', () => {

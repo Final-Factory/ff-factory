@@ -2,7 +2,7 @@ import { useEffect, useRef, type ReactNode } from 'react';
 import type { Ask } from '../../../shared/ask';
 import { answerMessage, answersText, cardMedia, ownerAnswerMessage, cardQuestions, legacySteps, namesForPaths, plainQuestion } from '../../../shared/questionCard';
 import { FLAG_LABEL, type AppState, type WorkDigest, type WorkItem } from '../../../shared/types';
-import { holdsWorker, intakeRecommendation, ownerAnswersFor, waitAge, waitOrder, type AskItem, type WaitingItem } from '../../../shared/waiting';
+import { holdsWorker, intakeRecommendation, ownerAnswersFor, receiptFor, waitAge, waitOrder, type AskItem, type WaitingItem } from '../../../shared/waiting';
 import { APPROVE_LABEL, DECLINE_LABEL, FILE_HANDUPS_LABEL, approveAsk, handUpAsk, waitSummary, waitedFor, whatOf, type WaitSummary } from '../../../shared/waitSummary';
 import { digestCaption, digestHeading, digestMissing, digestRows } from '../../../shared/intakeDigest';
 import { namesReporter, sourceLabel, untrustedLabel } from '../../../shared/workLabels';
@@ -375,10 +375,11 @@ function HandUpCard({ w, mine, details, testId, summary }: { w: WorkItem; mine: 
   );
 }
 
-export function WaitCard({ app, item, now, holds, forOwner }: { app: AppState; item: WaitingItem; now: number; holds?: boolean; forOwner?: string[] }) {
+export function WaitCard({ app, item, now, holds, forOwner, promptsOnTop }: { app: AppState; item: WaitingItem; now: number; holds?: boolean; forOwner?: string[]; promptsOnTop?: boolean }) {
   const { w, ask, mine } = item;
-  // w6825: kept in the store, so the panel's card keeps its "Sent" line when the panel gives way to another page and comes back.
-  const sent = useStore((s) => !!s.answered[`wait.${w.id}`]);
+  // w6825: kept in the store, so the panel's card keeps its "Sent" line when the panel gives way to another page and comes
+  // back; only for the wait it answered (receiptFor), so a later question on the same request gets its buttons.
+  const sent = useStore((s) => !!receiptFor(s.answered, `wait.${w.id}`, item.since));
   const workers = sessionsByIds(app.sessions, w.sessionIds);
   // A worker of it streams its Live view (w1430): the wait is often "drag the knobs", so the card opens it in one click.
   const live = app.config.live?.enabled ? app.live?.find((v) => v.state !== 'stopped' && w.sessionIds.includes(v.sessionId)) : undefined;
@@ -413,6 +414,7 @@ export function WaitCard({ app, item, now, holds, forOwner }: { app: AppState; i
   };
   const permissions =
     ask === 'check' &&
+    !promptsOnTop &&
     workers.flatMap((x) =>
       x.pendingPermissions.map((p) => (
         <div key={p.requestId}>

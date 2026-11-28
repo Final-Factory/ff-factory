@@ -122,12 +122,13 @@ function Computed({ app, children }: { app: AppState; children: ReactNode }) {
       sessions: app.sessions,
       delegations: app.delegations,
       work: open,
+      allWork: work ?? [],
       live,
       me: { userId: me.userId, displayName: me.displayName, reviewer, role: me.role },
       orchestratorId: app.orchestratorId,
     });
     return { list, rows: attentionRows(app, list) };
-  }, [app, open, live]);
+  }, [app, open, work, live]);
   return <OnYouContext.Provider value={value}>{children}</OnYouContext.Provider>;
 }
 
