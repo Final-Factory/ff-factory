@@ -105,6 +105,35 @@ test('the warn watch logs at most TOP_NAMES_PER_HOUR new names at a folder top a
   assert.match(lines.at(-1)!, /later changed/);
 });
 
+test('repeats of one name do not count toward the cap at a folder top (w6854)', () => {
+  const lines: string[] = [];
+  const top = path.join(os.tmpdir(), `slotfence-rep-${process.pid}`);
+  const on = sharedEventHandler((l) => lines.push(l), { now: () => 1_000_000_000_000, perFolder: true, line: slotFenceWarnLine, topCap: { names: 3, line: slotFenceCapLine } });
+  for (let k = 0; k < 50; k++) on(top, top, 'same');
+  on(top, top, 'b');
+  on(top, top, 'c');
+  assert.equal(lines.length, 3, lines.join('\n'));
+  on(top, top, 'd');
+  assert.equal(lines.at(-1), slotFenceCapLine(top));
+});
+
+test('pruning the dedup record keeps the keys still inside their hour (w6854)', () => {
+  let now = 1_000_000_000_000;
+  const lines: string[] = [];
+  const top = path.join(os.tmpdir(), `slotfence-prune-${process.pid}`);
+  const on = sharedEventHandler((l) => lines.push(l), { now: () => now, perFolder: true, line: slotFenceWarnLine });
+  for (let k = 0; k < 1500; k++) on(top, top, `old-${k}`);
+  now += 1800_000;
+  for (let k = 0; k < 600; k++) on(top, top, `new-${k}`);
+  now += 1800_001; // the old keys' hour is over, the new keys' is not
+  on(top, top, 'trigger'); // past 2000 keys: this insert prunes
+  const before = lines.length;
+  for (let k = 0; k < 600; k++) on(top, top, `new-${k}`);
+  assert.equal(lines.length, before, 'a key inside its hour still holds its repeats back');
+  on(top, top, 'old-0');
+  assert.equal(lines.length, before + 1, 'an expired key logs again');
+});
+
 test("watchSlotFence: logs a change in a shared folder once an hour per folder, never a slot's own or the daemon's", async (t) => {
   const root = tmp(t);
   for (const d of ['tmp/ffa-s1', 'claude/sessions', 'cache/slots/slot1', 'gamedata/sandboxes/slot1', 'sandboxes/slot1', 'home']) fs.mkdirSync(path.join(root, d), { recursive: true });
