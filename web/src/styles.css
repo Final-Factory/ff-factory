@@ -8072,6 +8072,20 @@ a.wc-pr:hover {
   cursor: zoom-in;
 }
 
+/* w6825: a still with its file's name under it. */
+.qc-still-fig {
+  margin: 0;
+  display: grid;
+  gap: 2px;
+  width: 130px;
+}
+
+.qc-cap {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .qc-thumb:hover {
   border-color: var(--text-3);
 }

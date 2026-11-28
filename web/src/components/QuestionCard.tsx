@@ -44,9 +44,13 @@ export function Previews({ media, session }: { media: CardMedia[]; session?: str
         </figure>
       ))}
       {stills.map(({ m, it }, i) => (
-        <button key={m.url} type="button" className="qc-thumb" data-testid="qc-still" title={`${it.name}: open full size`} aria-label={`Open ${it.name} full size`} onClick={() => openLightbox(stills.map((x) => x.it), i)}>
-          <img ref={watchStill('card')} src={it.src} alt={it.name} loading="eager" onError={(e) => (reportStill(e.currentTarget, 'card', 'error'), lost(m.url))} />
-        </button>
+        // w6825: the file's name under the still, as under a clip, so a still that is still loading is not a blank frame.
+        <figure key={m.url} className="qc-still-fig">
+          <button type="button" className="qc-thumb" data-testid="qc-still" title={`${it.name}: open full size`} aria-label={`Open ${it.name} full size`} onClick={() => openLightbox(stills.map((x) => x.it), i)}>
+            <img ref={watchStill('card')} src={it.src} alt={it.name} loading="eager" onError={(e) => (reportStill(e.currentTarget, 'card', 'error'), lost(m.url))} />
+          </button>
+          <figcaption className="small dim qc-cap">{m.url.split(/[\\/]/).pop()}</figcaption>
+        </figure>
       ))}
     </div>
   );
