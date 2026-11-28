@@ -2074,6 +2074,8 @@ export interface UpdateFlags {
   readLog?: 'off' | 'warn';
   /** w6412: daemon.json editorGitPackages: how a sandbox editor gets a git package its Packages/manifest.json names that Library/PackageCache lacks (machine/gitPackages.ts). warn (the default) only names the missing packages in the start note, unity status and the Package Manager dialog notice; on also fetches each into a mirror under <root>/cache-medium/git-packages with the daemon's own git and credential, and gives a Windows Low-integrity editor the workers' Git on PATH and a url.insteadOf to that mirror, so its Package Manager fetches without a credential; off looks at nothing (the way back). Takes effect at the editor's next start. Unset carries daemon.json's. */
   editorGitPackages?: 'off' | 'warn' | 'on';
+  /** w5616 (stage 3 of w5544): daemon.json slotFence: warn logs each change in the root folders the per-slot fence would close to every sandbox worker, whoever made it, refusing nothing; on is the enforcing fence (not built yet: the daemon runs it as warn); off (the default) stops the watch. macOS and Linux take effect, any OS writes it (docs/worker-fence.md "Per-slot fence"). */
+  slotFence?: 'off' | 'warn' | 'on';
   /** The Dev Drive (w900): "on" makes one if the install has none; unset keeps the one it has (an update never makes one on its own). */
   devDrive?: 'on' | 'off';
   devDriveMaxGB?: number;
@@ -2292,6 +2294,18 @@ export function applyReadLog(config: Record<string, unknown>, setting: 'off' | '
   return setting ? { ...config, readLog: setting } : config;
 }
 
+/** `--slot-fence off|warn|on` (w5616): anything else is refused, never guessed at. Exported for tests. */
+export function slotFenceFlag(v: string | undefined): 'off' | 'warn' | 'on' | undefined {
+  if (v === undefined) return undefined;
+  if (v !== 'off' && v !== 'warn' && v !== 'on') throw new Error(`--slot-fence is off, warn or on, not "${v}"`);
+  return v;
+}
+
+/** daemon.json with slotFence set (w5616); every platform. Exported for tests. */
+export function applySlotFence(config: Record<string, unknown>, setting: 'off' | 'warn' | 'on' | undefined): Record<string, unknown> {
+  return setting ? { ...config, slotFence: setting } : config;
+}
+
 /** `--runner-priority off|warn|enforce` (w6163): anything else is refused, never guessed at. Exported for tests. */
 export function runnerPriorityFlag(v: string | undefined): 'off' | 'warn' | 'enforce' | undefined {
   if (v === undefined) return undefined;
@@ -2352,7 +2366,7 @@ export function planUpdate(root: string, m: Manifest, config: Record<string, unk
     ...(f.devDriveMaxGB !== undefined ? { devDriveMaxGB: f.devDriveMaxGB } : {}),
     ...(f.devDriveSkip ? { devDriveSkip: f.devDriveSkip } : {}),
     ...(f.moveToDevDrive ? { moveToDevDrive: true, devDrive: 'on' as const } : {}),
-    carry: { ...applyReadLog(applyEditorGitPackages(applyLiveRunGuard(applyLongRuns(applyHostRestage(applySharedLock(applyRunnerPriority(applyWinCiFirst(applyToolsDiskLock(applyDaemonTmpdirSetting(applyMediumAgentFolders(applyPathFence(applyEditorTmpdir(applyStoreLock(applyTranscriptLock(applyWorkerCaps(applyWorkerFence(config, f.workerFence, platform), f.workerCaps), f.transcriptLock, platform), f.storeLock), f.editorTmpdir, platform), f.pathFence, platform), f.mediumAgentFolders), f.daemonTmpdir), f.toolsDiskLock, platform), f.winCiFirst, platform), f.runnerPriority, platform), f.sharedLock), f.hostRestage), f.longRuns), f.liveRunGuard), f.editorGitPackages), f.readLog), sandboxes: { ...pool, maxSandboxes, maxAgentsPerSandbox, maxUnity } },
+    carry: { ...applySlotFence(applyReadLog(applyEditorGitPackages(applyLiveRunGuard(applyLongRuns(applyHostRestage(applySharedLock(applyRunnerPriority(applyWinCiFirst(applyToolsDiskLock(applyDaemonTmpdirSetting(applyMediumAgentFolders(applyPathFence(applyEditorTmpdir(applyStoreLock(applyTranscriptLock(applyWorkerCaps(applyWorkerFence(config, f.workerFence, platform), f.workerCaps), f.transcriptLock, platform), f.storeLock), f.editorTmpdir, platform), f.pathFence, platform), f.mediumAgentFolders), f.daemonTmpdir), f.toolsDiskLock, platform), f.winCiFirst, platform), f.runnerPriority, platform), f.sharedLock), f.hostRestage), f.longRuns), f.liveRunGuard), f.editorGitPackages), f.readLog), f.slotFence), sandboxes: { ...pool, maxSandboxes, maxAgentsPerSandbox, maxUnity } },
     // A test install stays one through its updates (w1596): daemon.json says so (daemonJson, --no-cleanup).
     ...(config.leftovers === false ? { noCleanup: true } : {}),
     update: true,
@@ -2602,6 +2616,7 @@ export async function update(root: string, f: UpdateFlags): Promise<boolean> {
   if (f.liveRunGuard) say(`live-run guard: ${f.liveRunGuard}`);
   if (f.readLog) say(`read log: ${f.readLog}`);
   if (f.editorGitPackages) say(`editor git packages: ${f.editorGitPackages}`);
+  if (f.slotFence) say(`slot fence: ${f.slotFence}`);
   // Every prerequisite first (w629), before anything is fetched, stopped or restarted: m5's update over ssh found no
   // git-lfs, and its refused run still restarted the daemon and then reported the old one as current.
   say('Checking prerequisites (nothing changes until they all pass)...');
@@ -3231,6 +3246,10 @@ const USAGE = `node scripts/worker/worker.ts <install|update|reinstall|uninstall
              git and credential, and gives a Windows Low-integrity editor the workers' Git on PATH and a url.insteadOf to that mirror; off looks at
              nothing, the way back; takes effect at the editor's next start; daemon.json editorGitPackages;
              default: as daemon.json has it, warn if it has none)
+            [--slot-fence off|warn|on] (w5616, written on every OS, in effect on macOS and Linux: warn logs each change in the root folders
+             the per-slot fence would close to every sandbox worker, whoever made it, and refuses nothing; on is the enforcing fence, not built yet, so the daemon runs it as warn; off,
+             the default and the way back, stops the watch; daemon.json slotFence; send on only with a person's go;
+             default: as daemon.json has it, off if it has none)
             [--runner-priority off|warn|enforce] (w6163, Windows: enforce sets the ffu CI runners' scheduled tasks to priority 4 and raises
              their listeners to Normal, warn only logs what it reads, the recovery, off stops it; daemon.json runnerPriority;
              default: as daemon.json has it, the daemon's own default if it has none)
@@ -3346,6 +3365,7 @@ export async function main(argv = process.argv.slice(2)) {
     const liveRunGuard = flags.has('live-run-guard') ? liveRunGuardFlag('') : liveRunGuardFlag(opts['live-run-guard']);
     const readLog = flags.has('read-log') ? readLogFlag('') : readLogFlag(opts['read-log']);
     const editorGitPackages = flags.has('editor-git-packages') ? editorGitPackagesFlag('') : editorGitPackagesFlag(opts['editor-git-packages']);
+    const slotFence = flags.has('slot-fence') ? slotFenceFlag('') : slotFenceFlag(opts['slot-fence']);
     await update(opts.root, {
       maxSandboxes: opt('max-sandboxes'),
       maxAgentsPerSandbox: opt('max-agents-per-sandbox'),
@@ -3373,6 +3393,7 @@ export async function main(argv = process.argv.slice(2)) {
       ...(liveRunGuard ? { liveRunGuard } : {}),
       ...(readLog ? { readLog } : {}),
       ...(editorGitPackages ? { editorGitPackages } : {}),
+      ...(slotFence ? { slotFence } : {}),
       ...devDriveFlags(opts, flags),
     });
   } else if (cmd === 'reinstall') {

@@ -137,6 +137,9 @@ test('w5554: the worker caps mode goes through to the installer update as named;
   // w6412: editor git packages, off, warn or on from the wire; anything else is dropped.
   for (const m of ['off', 'warn', 'on'] as const) assert.deepEqual(updateFlagsOf('/src', { editorGitPackages: m }), { source: '/src', editorGitPackages: m });
   assert.deepEqual(updateFlagsOf('/src', { editorGitPackages: 'enforce' as never }), { source: '/src' });
+  // w5616: slot fence, off, warn or on from the wire; anything else is dropped.
+  for (const m of ['off', 'warn', 'on'] as const) assert.deepEqual(updateFlagsOf('/src', { slotFence: m }), { source: '/src', slotFence: m });
+  assert.deepEqual(updateFlagsOf('/src', { slotFence: 'enforce' as never }), { source: '/src' });
   assert.deepEqual(updateFlagsOf('/src', { workerCaps: 'on' as never }), { source: '/src' });
 });
 
