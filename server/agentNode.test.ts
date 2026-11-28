@@ -6,7 +6,7 @@ import { tmpDir } from './testTmp.ts';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { parseHolders, holdersScript, type Holder } from './agentNodeHolders.ts';
-import { AGENT_NODE, agentNodeDir, agentNodeExe, agentNodeHome, agentNodePathDir, agentNodeStamp, daemonNodeDir, daemonNodeExe, ensureAgentNode, ensureDaemonNode, labelProblem, treeDiff, treeDigest, firewallCheckScript, parseFirewallCheck, type AgentNodeDeps } from './agentNode.ts';
+import { AGENT_NODE, agentNodeDir, agentNodeExe, agentNodeHome, agentNodePathDir, agentNodeStamp, daemonNodeDir, daemonNodeExe, ensureAgentNode, ensureDaemonNode, labelProblem, readProblem, agentsCannotRun, treeDiff, treeDigest, firewallCheckScript, parseFirewallCheck, type AgentNodeDeps } from './agentNode.ts';
 
 /**
  * w1742: the agents' node lives at one fixed path per Windows worker root, so no worker unpacks its own into a session temp
@@ -45,7 +45,7 @@ function icaclsTree(dir: string, own: Record<string, string> = {}): string {
   return `${out.join('\r\n')}\r\nSuccessfully processed ${out.filter((l) => l === '').length} files; Failed processing 0 files\r\n`;
 }
 
-function fake(zipBytes: Buffer, o: { tarFails?: boolean; version?: string; pinVersion?: string; icaclsFails?: boolean; own?: Record<string, string>; homeOwn?: Record<string, string>; readOut?: string; held?: (Holder[] | Error)[] } = {}) {
+function fake(zipBytes: Buffer, o: { tarFails?: boolean; version?: string; pinVersion?: string; icaclsFails?: boolean; own?: Record<string, string>; homeOwn?: Record<string, string>; readOut?: string; nr?: number; lowFails?: string; held?: (Holder[] | Error)[] } = {}) {
   const said: string[] = [];
   const reads: string[][] = [];
   // Per read: whether only write access counted (the check before trust) or any handle (a refused swap).
@@ -68,6 +68,8 @@ function fake(zipBytes: Buffer, o: { tarFails?: boolean; version?: string; pinVe
       if (next instanceof Error) throw next;
       return next ?? [];
     },
+    // w6865: the node run with a Low token: what failed, or nothing when it printed its version.
+    lowRun: async (exe) => o.lowFails ?? (fs.existsSync(exe) ? undefined : 'no node.exe'),
     exec: async (cmd, args) => {
       ran.push(cmd);
       if (cmd === 'icacls' && args.includes('/T')) {
@@ -75,7 +77,13 @@ function fake(zipBytes: Buffer, o: { tarFails?: boolean; version?: string; pinVe
         const key = path.basename(args[0]) === 'node' ? 'own' : 'homeOwn';
         const own = o[key];
         o[key] = undefined;
-        return { code: 0, stdout: key === 'own' && o.readOut !== undefined ? o.readOut : icaclsTree(args[0], own), stderr: '' };
+        let out = key === 'own' && o.readOut !== undefined ? o.readOut : icaclsTree(args[0], own);
+        // w6865: the next `nr` reads of the node find the No-Read-Up the daemon's walk left on BEAST's tools\node.
+        if (key === 'own' && o.nr) {
+          o.nr--;
+          out = out.replace('(OI)(CI)(NW)', '(OI)(CI)(NW,NR)');
+        }
+        return { code: 0, stdout: out, stderr: '' };
       }
       if (cmd === 'icacls') return o.icaclsFails && args[1] === '/setintegritylevel' ? { code: 5, stdout: '', stderr: 'Access is denied.' } : { code: 0, stdout: '', stderr: '' };
       if (cmd === 'tar') {
@@ -255,7 +263,7 @@ test('w5839: a fresh folder that cannot be labelled Medium is not put in place, 
   await pinned(zip, async () => {
     const f = fake(zip, { icaclsFails: true });
     assert.equal(await ensureAgentNode(root, f.d), 'failed');
-    assert.match(f.said.at(-1)!, /^WARNING: Agent node: node not reinstalled .*could not label .* Medium.*the node there stays\.$/);
+    assert.match(f.said.at(-1)!, /^WARNING: Agent node: node not reinstalled .*could not label .* Medium.*the node there stays; Low agents run it.$/);
   });
   assert.equal(fs.readFileSync(agentNodeExe(root), 'utf8'), 'v22.0.0');
   assert.deepEqual(fs.readdirSync(path.join(root, 'tools')), ['node']);
@@ -306,7 +314,7 @@ test("w6068: a stage the account cannot be given Full on is not unpacked, and th
     f.d.account = 'BEAST\\rydin';
     f.d.exec = async (cmd, args, o) => (cmd === 'icacls' && args[1] === '/grant' ? { code: 5, stdout: '', stderr: 'Access is denied.' } : exec(cmd, args, o));
     assert.equal(await ensureAgentNode(root, f.d), 'failed');
-    assert.match(f.said.at(-1)!, /^WARNING: Agent node: node not reinstalled .*could not give BEAST\\rydin Full on .*\.part, which labelling it Medium needs: Access is denied\.; the node there stays\.$/);
+    assert.match(f.said.at(-1)!, /^WARNING: Agent node: node not reinstalled .*could not give BEAST\\rydin Full on .*\.part, which labelling it Medium needs: Access is denied\.; the node there stays; Low agents run it.$/);
     assert.deepEqual(f.tarInto, []);
   });
   assert.equal(fs.readFileSync(agentNodeExe(root), 'utf8'), 'v22.0.0');
@@ -319,7 +327,7 @@ test('a download with the wrong SHA-256, a failed unpack or a wrong node.exe lea
   fs.writeFileSync(agentNodeExe(root), 'v22.0.0');
   const bad = fake(Buffer.from('not the pinned zip'));
   assert.equal(await ensureAgentNode(root, bad.d), 'failed');
-  assert.match(bad.said.at(-1)!, /^WARNING: Agent node: node not reinstalled \(no record of its install .*SHA-256.*the node there stays\.$/);
+  assert.match(bad.said.at(-1)!, /^WARNING: Agent node: node not reinstalled \(no record of its install .*SHA-256.*the node there stays; Low agents run it.$/);
   const zip = Buffer.from('a zip');
   await pinned(zip, async () => {
     assert.equal(await ensureAgentNode(root, fake(zip, { tarFails: true }).d), 'failed');
@@ -559,7 +567,7 @@ test("w5839: a planted node a Low process holds open is named once the rename is
       assert.equal(await ensureAgentNode(root, f.d), 'busy');
       assert.deepEqual(f.modes, [true, false], 'any handle counts once the swap was refused, read once');
       assert.match(f.said.at(-2)!, /^WARNING: Agent node: processes below Medium integrity hold the node's folder open, so the swap cannot pass: .*claude \(777\).*; they are not ended\.$/);
-      assert.match(f.said.at(-1)!, /^WARNING: Agent node: node not reinstalled \(no record of its install.*is still in use \((EBUSY|EPERM).*Low processes held it open: claude \(777\)\); nothing is ended, and the node there stays until the next rollout\.$/);
+      assert.match(f.said.at(-1)!, /^WARNING: Agent node: node not reinstalled \(no record of its install.*is still in use \((EBUSY|EPERM).*Low processes held it open: claude \(777\)\); nothing is ended, and the node there stays until the next rollout; Low agents run it.$/);
       assert.equal(fs.readFileSync(agentNodeExe(root), 'utf8'), 'planted');
     } finally {
       fs.closeSync(fd);
@@ -892,4 +900,41 @@ test("w6603 (w6655's review): the daemon's node gets its own plain Medium label 
     assert.match(refused.said.at(-1)!, /^WARNING: Daemon node: .*could not label .* readable to Low workers: Access is denied\..*the daemon keeps the node it had/);
     assert.deepEqual(fs.readdirSync(path.join(other, 'daemon')).filter((n) => n.startsWith('node-')), [], 'nothing unlabelled is left in place');
   });
+});
+
+test("w6865: a node the daemon's walk left No-Read-Up on (BEAST, 2026-11-28) is labelled plain Medium again after the swap, and the line says Low agents now run it", async () => {
+  const root = tmp();
+  const zip = Buffer.from('a zip');
+  await pinned(zip, async () => {
+    const f = fake(zip, { nr: 1 });
+    assert.equal(await ensureAgentNode(root, f.d), 'installed');
+    assert.match(f.said.at(-1)!, /^Agent node: node reinstalled .*; Low agents could not read it \(a label keeps Low agents from reading or running it: .*\(NW,NR\)\; labelled plain Medium again\), and now run it/);
+    const healthy = fake(zip);
+    assert.equal(await ensureAgentNode(root, healthy.d), 'installed');
+    assert.match(healthy.said.at(-1)!, /; Low agents run it/);
+    assert.doesNotMatch(healthy.said.at(-1)!, /WARNING/);
+  });
+});
+
+test('w6865: a No-Read-Up label that will not clear, or a node a Low token cannot run, is a WARNING naming the shims', async () => {
+  const zip = Buffer.from('a zip');
+  await pinned(zip, async () => {
+    const stuck = fake(zip, { nr: 99 });
+    await ensureAgentNode(tmp(), stuck.d);
+    assert.match(stuck.said.at(-1)!, /; WARNING: Low agents \(and the gh and ff-pr shims\) cannot run it: .*\(NW,NR\).*labelling it plain Medium did not clear it/);
+    const refused = fake(zip, { lowFails: 'run at Low it answered 0: CreateProcessAsUser failed: 5' });
+    await ensureAgentNode(tmp(), refused.d);
+    assert.match(refused.said.at(-1)!, /; WARNING: Low agents \(and the gh and ff-pr shims\) cannot run it: run at Low it answered 0: CreateProcessAsUser failed: 5/);
+  });
+});
+
+test("w6865: readProblem finds No-Read-Up or No-Execute-Up in any of icacls's label layouts, and an unread entry", () => {
+  const line = (dir: string, label: string, failed = 0) => `${dir} BEAST\\rydin:(OI)(CI)(F)\r\n${' '.repeat(dir.length + 1)}Mandatory Label\\Medium Mandatory Level:${label}\r\n\r\nSuccessfully processed 1 files; Failed processing ${failed} files\r\n`;
+  assert.equal(readProblem(line('F:\\ffw\\tools\\node', '(OI)(CI)(NW)')), undefined);
+  assert.equal(readProblem(line('F:\\ffw\\tools\\node', '(I)(NW)')), undefined);
+  assert.match(readProblem(line('F:\\ffw\\tools\\node', '(OI)(CI)(NW,NR)'))!, /a label keeps Low agents from reading or running it: .*\(NW,NR\)/);
+  assert.match(readProblem(line('F:\\ffw\\tools\\node\\node.exe', '(I)(NW,NR)'))!, /\(I\)\(NW,NR\)/);
+  assert.match(readProblem(line('F:\\ffw\\tools\\node', '(OI)(CI)(NW,NX)'))!, /NX/);
+  assert.match(readProblem(line('F:\\ffw\\tools\\node', '(OI)(CI)(NR)'))!, /\(NR\)/);
+  assert.ok(readProblem(line('F:\\ffw\\tools\\node', '(OI)(CI)(NW)', 1)));
 });

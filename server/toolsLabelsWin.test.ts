@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { labelLow, lowTargets, type Exec } from '../machine/lowIntegrity.ts';
-import { agentNodeExe, agentNodePathDir } from './agentNode.ts';
+import { agentNodeExe, agentNodePathDir, agentsCannotRun } from './agentNode.ts';
 import { LOWRUN } from './lowRunTest.ts';
 
 /**
@@ -139,6 +139,59 @@ test('w5717: a Low worker can no longer rename or replace tools\\node, still wri
     assert.match(await label(path.join(tools, 'node')), /^Medium/);
     const back = lowTry('cargo', 'git');
     assert.deepEqual([back.cargo, back.git], ['ok', 'ok']);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+/** w6865: sets the SDDL label `$Sddl` on `$Path`, inherited by what is in it; icacls cannot set No-Read-Up. */
+const SET_LABEL = `param([string]$Path, [string]$Sddl)
+Add-Type -TypeDefinition @"
+using System; using System.Runtime.InteropServices;
+public static class SetLabel {
+  [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool ConvertStringSecurityDescriptorToSecurityDescriptorW(string s, uint rev, out IntPtr sd, IntPtr size);
+  [DllImport("advapi32.dll", SetLastError = true)] static extern bool GetSecurityDescriptorSacl(IntPtr sd, out bool present, out IntPtr sacl, out bool def);
+  [DllImport("advapi32.dll", CharSet = CharSet.Unicode)] static extern uint SetNamedSecurityInfoW(string path, int type, uint info, IntPtr owner, IntPtr group, IntPtr dacl, IntPtr sacl);
+  public static uint Set(string path, string sddl) {
+    IntPtr sd; if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, out sd, IntPtr.Zero)) return (uint)Marshal.GetLastWin32Error();
+    bool p, d; IntPtr sacl; GetSecurityDescriptorSacl(sd, out p, out sacl, out d);
+    return SetNamedSecurityInfoW(path, 1, 0x10, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, sacl);
+  }
+}
+"@
+exit [SetLabel]::Set($Path, $Sddl)
+`;
+
+test("w6865: a node folder the daemon's walk left No-Read-Up on (BEAST's tools\\node, 2026-11-28) is found, labelled plain Medium again, and then runs with a worker's token", { skip: process.platform !== 'win32' && 'Windows only' }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'w6865-'));
+  try {
+    const dir = path.join(root, 'tools', 'node');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.copyFileSync(process.execPath, path.join(dir, 'node.exe'));
+    const setter = path.join(root, 'setlabel.ps1');
+    fs.writeFileSync(setter, SET_LABEL);
+    // BEAST's tools\node after relabelInside: Medium, No-Write-Up and No-Read-Up, inherited by node.exe.
+    const set = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', setter, dir, 'S:(ML;OICI;NWNR;;;ME)']);
+    if (set.code !== 0) {
+      t.skip(`this process cannot set a Medium label: ${set.code} ${(set.stderr || set.stdout).trim().slice(-120)}`);
+      return;
+    }
+    assert.match((await run('icacls', [dir])).stdout, /Medium Mandatory Level:\(OI\)\(CI\)\(NW,NR\)/);
+    // Before: a worker's token cannot start it (BEAST: "CreateProcessAsUser failed: 5", measured from a Low sandbox).
+    const launcher = path.join(root, 'lowrun.ps1');
+    fs.writeFileSync(launcher, LOWRUN);
+    fs.writeFileSync(path.join(root, 'cmd.txt'), `"${path.join(dir, 'node.exe')}" --version`);
+    spawnSync('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', launcher, path.join(root, 'cmd.txt'), path.join(root, 'out.txt'), root], { encoding: 'utf8', windowsHide: true, timeout: 180_000 });
+    const before = fs.existsSync(path.join(root, 'out.txt')) ? fs.readFileSync(path.join(root, 'out.txt'), 'utf8').trim() : '';
+    assert.notEqual(before, process.version, 'a No-Read-Up node does not run at Low');
+
+    const said: string[] = [];
+    const r = await agentsCannotRun(dir, path.join(root, 'probe'), { exec: (c, a) => run(c, a), say: (l) => void said.push(l), platform: 'win32' }, process.version);
+    assert.equal(r.problem, undefined, JSON.stringify(r));
+    assert.match(r.repaired ?? '', /\(NW,NR\).*labelled plain Medium again/);
+    assert.doesNotMatch((await run('icacls', [path.join(dir, 'node.exe')])).stdout, /N[RX]/);
+    // A second check finds nothing to repair.
+    assert.deepEqual(await agentsCannotRun(dir, path.join(root, 'probe2'), { exec: (c, a) => run(c, a), say: () => {}, platform: 'win32' }, process.version), { repaired: undefined });
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

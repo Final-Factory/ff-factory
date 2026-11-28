@@ -704,7 +704,16 @@ What `worker.ts tools` does (`server/agentTools.ts` `publishAgentTools`):
    Firewall asked about each one (lothdesktop kept rules for three `V:\ffw\tmp\ffa-*\` node.exe paths, 2026-10-12..20). A
    new version replaces the folder's contents, never its path, so the install's rule for it keeps fitting; a node still
    running from the old folder leaves it for the next rollout (`... is in use`). A failure prints `WARNING: Agent node:`
-   and does not change the exit code.
+   and does not change the exit code. After each swap (and when a busy swap keeps the old one) the node there is checked
+   for the Low agents, since every gh and ff-pr shim runs it (w6865, `agentsCannotRun`): `icacls /T` must show no
+   No-Read-Up or No-Execute-Up label (one is replaced by plain Medium, `(OI)(CI)(NW)`), then `node.exe --version` is
+   started with a worker's token (`LOWRUN`) and must print the pinned version. The line ends `Low agents run it`,
+   `Low agents could not read it (...), and now run it`, or `WARNING: Low agents (and the gh and ff-pr shims) cannot run
+   it: ...`. Why: on BEAST on 2026-11-28 the daemon (3a9e6c9) started at 22:39:25Z and its tools job at 22:39:41Z; the
+   start-up `relabelInside` walk of the daemon's folder (No-Read-Up added to 2 explicitly labelled paths at 22:40:31Z) met
+   the freshly labelled node still staged in `daemon\agent-node\*.part`, and the rename to `tools\node` kept that label,
+   so Low agents got "Access is denied" (PowerShell) and "node.exe: Is a directory" (Git Bash) until the next rollout.
+   Test: `server/toolsLabelsWin.test.ts` plants that label and checks the repair with a real Low token.
 9. Windows, when the install made firewall rules: reads, without admin rights, whether each player slot, the agents'
    node and ffu-server in each ffu slot (w5442) has an enabled inbound allow rule for its exact path, whether an enabled
    inbound allow rule lets the node in from any address rather than the tailnet only (`wide`, w5581), and whether rules
