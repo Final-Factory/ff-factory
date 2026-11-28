@@ -366,11 +366,16 @@ test('windows (real PowerShell): a stuck episode with no working daemon 15 minut
 });
 
 test('windows (real PowerShell): a fresh daemon that says it works ends the stuck episode: no reboot (w6792)', { skip }, async (t) => {
-  const r = rig(t, 'stuck,linked', { rebootAfterS: REBOOT_AFTER_S });
+  // w6834: the fresh daemon must say it works inside the window, so this test's window outlasts a machine-wide stall: with
+  // 3 s it lost to one on BEAST (the fresh daemon linked at 3.0 s and "would reboot now" came first). The wait after the
+  // episode ends still runs past the window counted from the episode's start, so a timer left running would still show.
+  const LINKED_AFTER_S = 40;
+  const r = rig(t, 'stuck,linked', { rebootAfterS: LINKED_AFTER_S });
   fs.writeFileSync(path.join(r.dir, 'elig.ps1'), ELIGIBLE_PS);
   const done = r.run({ noKill: true });
   await until('the episode over', () => r.log().includes('the episode is over'));
-  await new Promise((res) => setTimeout(res, (REBOOT_AFTER_S + 1.5) * 1000));
+  const began = Date.parse(/a stuck episode began at (\S+?\.\d{3})\d*Z/.exec(r.log())![1] + 'Z');
+  await new Promise((res) => setTimeout(res, Math.max(0, began + (LINKED_AFTER_S + 1.5) * 1000 - Date.now())));
   await stopRun(r, done);
   const [, fresh] = r.pids();
   assert.match(r.log(), new RegExp(`self-reboot: the daemon, pid ${fresh.pid}, works \\(linked to the portal\\) \\d+ min after the stuck state began: the episode is over, no reboot \\(w6792\\)`));
