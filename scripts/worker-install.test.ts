@@ -17,7 +17,7 @@ import { cloneRepo, credentialId, daemonJson, mergePath, planUpdate, plistPathOf
 import { slotsPointer } from '../machine/unitySlots.ts';
 import { tmpDir } from '../server/testTmp.ts';
 import { adminFromProbe, authorizeIn, authorizedKeysFile, fetchPortalKey, inAdministrators, keyBlob, parseKeyscan, registerSsh, revokeIn, tailnetNameOf, withAuthorizedKey, withoutAuthorizedKey } from './worker/portalSsh.ts';
-import { applyDaemonTmpdirSetting, daemonTmpdirFlag, applyToolsDiskLock, toolsDiskLockFlag, applyWinCiFirst, winCiFirstFlag, applyRunnerPriority, runnerPriorityFlag, applyHostRestage, hostRestageFlag, applyLongRuns, longRunsFlag, applyLiveRunGuard, liveRunGuardFlag, applyReadLog, readLogFlag, applyEditorGitPackages, editorGitPackagesFlag, applyEditorTmpdir, applyMediumAgentFolders, applyPathFence, applyStoreLock, applySharedLock, applyTranscriptLock, applyWorkerCaps, applyWorkerFence, dropStaleSlotsNote, cloneEnv, devDriveFailure, editorTmpdirFlag, exec, main, manifestFor, mediumAgentFoldersFlag, pathFenceFlag, runElevatedSteps, storeLockFlag, sharedLockFlag, transcriptLockFlag, workerCapsFlag, workerFenceFlag, workerFenceLine } from './worker/worker.ts';
+import { applyDaemonTmpdirSetting, daemonTmpdirFlag, applyToolsDiskLock, toolsDiskLockFlag, applyWinCiFirst, winCiFirstFlag, applyRunnerPriority, runnerPriorityFlag, applyHostRestage, hostRestageFlag, applyLongRuns, longRunsFlag, applyLiveRunGuard, liveRunGuardFlag, applyReadLog, applySlotFence, readLogFlag, slotFenceFlag, applyEditorGitPackages, editorGitPackagesFlag, applyEditorTmpdir, applyMediumAgentFolders, applyPathFence, applyStoreLock, applySharedLock, applyTranscriptLock, applyWorkerCaps, applyWorkerFence, dropStaleSlotsNote, cloneEnv, devDriveFailure, editorTmpdirFlag, exec, main, manifestFor, mediumAgentFoldersFlag, pathFenceFlag, runElevatedSteps, storeLockFlag, sharedLockFlag, transcriptLockFlag, workerCapsFlag, workerFenceFlag, workerFenceLine } from './worker/worker.ts';
 
 const TOKEN = `ffm_lothdesktop_${'A'.repeat(43)}`;
 const OPTS = { root: 'D:\\work\\ffw', portalUrl: 'https://portal.example', maxSandboxes: 3, maxAgentsPerSandbox: 2, maxUnity: 2 };
@@ -1192,6 +1192,23 @@ test('w6412: worker update --editor-git-packages writes editorGitPackages to dae
   assert.equal(editorGitPackagesFlag(undefined), undefined);
   for (const m of ['off', 'warn', 'on']) assert.equal(editorGitPackagesFlag(m), m);
   for (const bad of ['yes', 'OFF', 'enforce', '']) assert.throws(() => editorGitPackagesFlag(bad), /--editor-git-packages is off, warn or on/);
+});
+
+test('w5616: worker update --slot-fence writes slotFence to daemon.json on every OS; unset carries it; anything but off, warn or on is refused', () => {
+  const root = path.join(os.tmpdir(), `ffw-update-sf-${process.pid}`);
+  const l = layoutOf(root);
+  const written = (config: Record<string, unknown>, f: { slotFence?: 'off' | 'warn' | 'on' }, platform: NodeJS.Platform = 'win32') => daemonJson(planUpdate(root, BEAST_ROOT, config, BEAST_TOKEN, f, platform), l, 'beast', undefined);
+  assert.equal('slotFence' in written(BEAST_CONFIG, {}), false, 'no key unless asked (absent: off)');
+  for (const p of ['win32', 'linux', 'darwin'] as const) for (const m of ['off', 'warn', 'on'] as const) assert.equal(written(BEAST_CONFIG, { slotFence: m }, p).slotFence, m, `${p} ${m}`);
+  const had = { ...BEAST_CONFIG, slotFence: 'warn' };
+  assert.equal(written(had, {}).slotFence, 'warn', 'unset carries it');
+  assert.equal(written(had, { slotFence: 'off' }).slotFence, 'off', 'the way back replaces it');
+  const cfg = { a: 1 };
+  assert.equal(applySlotFence(cfg, undefined), cfg, 'unset: the very config');
+  assert.deepEqual(applySlotFence(cfg, 'warn'), { a: 1, slotFence: 'warn' });
+  assert.equal(slotFenceFlag(undefined), undefined);
+  for (const m of ['off', 'warn', 'on']) assert.equal(slotFenceFlag(m), m);
+  for (const bad of ['yes', 'WARN', 'enforce', '']) assert.throws(() => slotFenceFlag(bad), /--slot-fence is off, warn or on/);
 });
 
 test('w6000: worker update --daemon-tmpdir writes daemonTmpdir to daemon.json on every OS; unset carries it; anything but on or off is refused', () => {

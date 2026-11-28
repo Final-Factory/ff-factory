@@ -82,6 +82,11 @@
   gives a Windows Low-integrity editor the workers' Git on PATH and a url.insteadOf to that mirror, so its Package Manager
   fetches without a credential; off looks at nothing (the way back). Takes effect at the editor's next start. Left out: the
   install keeps what it has.
+.PARAMETER SlotFence
+  With -Update (w5616): set daemon.json's slotFence, as ops_worker machine_update slot_fence does: the per-slot write and
+  signal fence on macOS and Linux (docs/worker-fence.md "Per-slot fence"); any OS writes it. warn logs each change in the root
+  folders the per-slot fence would close to every sandbox worker, whoever made it, and refuses nothing; on is the enforcing fence, not built yet (the daemon runs it as
+  warn); off (the default) stops the watch. Takes effect at the daemon's next start. Left out: the install keeps what it has.
 .PARAMETER DaemonTmpdir
   With -Update (w6000, docs/worker-root.md): set the daemon's own temp folder in daemon.json (daemonTmpdir), as ops_worker
   machine_update daemon_tmpdir does: on (the default) points the daemon's TEMP and TMP at <root>\tmp-daemon, off keeps the
@@ -167,6 +172,7 @@ param(
     [ValidateSet('off', 'warn')][string]$LiveRunGuard,
     [ValidateSet('off', 'warn')][string]$ReadLog,
     [ValidateSet('off', 'warn', 'on')][string]$EditorGitPackages,
+    [ValidateSet('off', 'warn', 'on')][string]$SlotFence,
     [ValidateSet('warn', 'on')][string]$MediumAgentFolders,
     [ValidateSet('on', 'off')][string]$DaemonTmpdir,
     [ValidateSet('warn', 'on')][string]$ToolsDiskLock,
@@ -345,6 +351,7 @@ if ($Update) {
     if ($LiveRunGuard) { $argv += @('--live-run-guard', $LiveRunGuard) }
     if ($ReadLog) { $argv += @('--read-log', $ReadLog) }
     if ($EditorGitPackages) { $argv += @('--editor-git-packages', $EditorGitPackages) }
+    if ($SlotFence) { $argv += @('--slot-fence', $SlotFence) }
     if ($MediumAgentFolders) { $argv += @('--medium-agent-folders', $MediumAgentFolders) }
     if ($DaemonTmpdir) { $argv += @('--daemon-tmpdir', $DaemonTmpdir) }
     if ($ToolsDiskLock) { $argv += @('--tools-disk-lock', $ToolsDiskLock) }

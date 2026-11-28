@@ -49,6 +49,7 @@ export const FEATURE_KEYS = [
   'hostRestage',
   'liveRunGuard',
   'readLog',
+  'slotFence',
   'editorGitPackages',
   'longRuns',
   'sandboxCacheTrim',
