@@ -64,7 +64,7 @@ export function Sidebar({
   const live = useWorkLive(app, app.work ?? [], now);
   const ledger = dispatcherGlance(dispatcher, (app.work ?? []).filter(isOpenWork), live, app.me?.userId);
   // Something waits on this person at the dispatcher (w1228): its row opens the page that clears it.
-  const waitsOnMe = attention.some((i) => i.kind === 'intake');
+  const waitsOnMe = attention.some((i) => i.kind === 'wait');
   const selection = selectionOf(route, sessionsById);
   const fleet = fleetFor(app);
 
@@ -336,9 +336,9 @@ function Section({ title, count, add, onAdd, children }: { title: string; count:
   );
 }
 
-const ATTN_ICON: Record<AttentionItem['kind'], IconName> = { permission: 'bell', unity: 'alert', delegation: 'inbox', intake: 'inbox' };
+const ATTN_ICON: Record<AttentionItem['kind'], IconName> = { permission: 'bell', delegation: 'inbox', wait: 'inbox', ask: 'chat' };
 
-/** Everything waiting on the user, oldest first; each opens where it is answered. */
+/** The Waiting on you list's first four rows, in its order (w6825), then "N more"; each opens its card in the list. */
 function AttentionList({ items, onPick }: { items: AttentionItem[]; onPick: () => void }) {
   const [all, setAll] = useState(false);
   const shown = all ? items : items.slice(0, 4);

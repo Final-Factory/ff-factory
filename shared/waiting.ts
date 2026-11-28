@@ -284,3 +284,85 @@ export function ownerAnswersFor(
   if (on.some((n) => same(n, meName) || same(n, me.userId))) return undefined;
   return asked.map((r) => r.displayName);
 }
+
+/**
+ * One thing that waits on the viewer, as the "Waiting on you" list shows it (w6825, layout B of r228): an agent's permission
+ * prompt, a standing agent's request for a worker, a request in the ledger whose move is the viewer's, or an open question of
+ * the viewer's own orchestrator. `at` is when it began to wait; `holds` that answering it lets an agent or a worker go on.
+ */
+export type OnYouItem =
+  | { kind: 'permission'; key: string; at: string; holds: true; sessionId: string; requestId: string }
+  | { kind: 'delegation'; key: string; at: string; holds: true; delegationId: string }
+  | { kind: 'wait'; key: string; at: string; holds: boolean; item: WaitingItem }
+  | { kind: 'ask'; key: string; at: string; holds: boolean; item: AskItem };
+
+export interface OnYouInput {
+  sessions: readonly Pick<SessionInfo, 'id' | 'kind' | 'status' | 'orchestratorRole' | 'requestedBy' | 'openAsks' | 'pendingPermissions' | 'waitingOn'>[];
+  delegations?: readonly { id: string; status: string; createdAt: string }[];
+  /** The open requests. */
+  work: readonly WorkItem[];
+  live: ReadonlyMap<string, WorkLive>;
+  me: WaitingViewer & { role?: string };
+  /** The viewer's own orchestrator (AppState.orchestratorId). */
+  orchestratorId?: string;
+}
+
+export interface OnYou {
+  /** What waits on the viewer, in the one order every place shows it. Its length is THE count. */
+  items: OnYouItem[];
+  /** Every request in Waiting on input (the Dispatcher tab's queue, whoever's move it is). */
+  queue: WaitingItem[];
+  /** The queue's requests that wait on someone else (the tab's other sections, the panel's "N more wait on someone else"). */
+  others: WaitingItem[];
+}
+
+/**
+ * The one list and order of what waits on the viewer (w6825, ben: "the intake more front and center in the experience"): the
+ * orchestrator page's right panel, the Dispatcher's Waiting on input tab ("Waiting on you"), the sidebar's Needs you block,
+ * the phone's bell and the browser title all show this list, its count and its order. The order: permission prompts first
+ * (an agent stands still on each), then what holds an agent or a worker (a standing agent's request, a question its worker
+ * waits on), then the rest; oldest first within each (waitOrder).
+ *
+ * What is in it: every permission prompt the viewer answers (their own orchestrator's and workers'; another person's
+ * orchestrator never, the dispatcher's only for an owner), every pending delegation, the queue's requests whose move is the
+ * viewer's (waitingItems' mine), and their orchestrator's open questions (orchestratorAsks; one its request's card in the
+ * queue asks is that request, counted once and on the viewer, w6436 and w6813). A request whose only wait is a worker's
+ * permission prompt already on top is not listed again.
+ */
+export function onYou(input: OnYouInput): OnYou {
+  const { sessions, work, live, me } = input;
+  const items: OnYouItem[] = [];
+  const prompted = new Set<string>();
+  for (const s of sessions) {
+    if (!s.pendingPermissions?.length) continue;
+    if (s.kind === 'orchestrator' && s.id !== input.orchestratorId && (s.orchestratorRole === 'personal' || me.role !== 'owner')) continue;
+    prompted.add(s.id);
+    for (const p of s.pendingPermissions) items.push({ kind: 'permission', key: `p:${p.requestId}`, at: p.createdAt, holds: true, sessionId: s.id, requestId: p.requestId });
+  }
+  for (const d of input.delegations ?? []) if (d.status === 'pending') items.push({ kind: 'delegation', key: `d:${d.id}`, at: d.createdAt, holds: true, delegationId: d.id });
+  const queue = waitingItems(work, live, me);
+  const asks = orchestratorAsks(sessions, work, me, new Set(queue.map((i) => i.w.id)));
+  // An ask hidden because its request's card asks it makes that request the viewer's (waitingTotals).
+  const askedOf = new Set<string>();
+  const queued = new Map(queue.map((i) => [i.w.id, i.w]));
+  for (const s of sessions) {
+    if (s.kind !== 'orchestrator' || s.orchestratorRole !== 'personal' || !same(s.requestedBy?.userId, me.userId)) continue;
+    for (const a of s.openAsks ?? []) {
+      const w = a.request ? queued.get(a.request) : undefined;
+      if (w && askedByItsCard(a, w)) askedOf.add(w.id);
+    }
+  }
+  const mine = queue.filter((i) => i.mine || askedOf.has(i.w.id));
+  const others = queue.filter((i) => !(i.mine || askedOf.has(i.w.id)));
+  const cards: Exclude<OnYouItem, { kind: 'permission' } | { kind: 'delegation' }>[] = [];
+  for (const i of mine) {
+    const workers = sessions.filter((s) => s.kind === 'worker' && onRequest(i.w, s.id));
+    // Its worker's permission prompt is on top already: one wait, one row.
+    if (i.ask === 'check' && workers.some((s) => prompted.has(s.id)) && !(i.w.needsYou && !i.w.needsYou.answered)) continue;
+    cards.push({ kind: 'wait', key: `w:${i.w.id}`, at: i.since, holds: holdsWorker(i.w, sessions), item: i.mine ? i : { ...i, mine: true } });
+  }
+  for (const a of asks) cards.push({ kind: 'ask', key: `a:${a.sessionId}:${a.a.seq}`, at: a.a.at, holds: holdsWorker(a.w, sessions), item: a });
+  const perms = items.filter((i) => i.kind === 'permission').sort((x, y) => x.at.localeCompare(y.at));
+  const dels = items.filter((i) => i.kind === 'delegation').sort((x, y) => x.at.localeCompare(y.at));
+  return { items: [...perms, ...dels, ...waitOrder(cards)], queue, others };
+}

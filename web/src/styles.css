@@ -599,7 +599,6 @@ select.input {
 
 .brand-stacked .brand-host {
   max-width: 100%;
-  white-space: nowrap;
 }
 
 .brand-name {
@@ -613,9 +612,10 @@ select.input {
   color: var(--text-3);
   letter-spacing: 0.06em;
   text-transform: uppercase;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  /* w6825: the factory's name wraps to a second line rather than being cut short. */
+  white-space: normal;
+  overflow-wrap: anywhere;
+  min-width: 0;
 }
 
 .side-scroll {
@@ -8056,6 +8056,8 @@ a.wc-pr:hover {
 .qc-media {
   display: flex;
   flex-wrap: wrap;
+  /* w6825: a still beside a clip keeps its own height instead of stretching to the clip's. */
+  align-items: flex-start;
   gap: var(--s-2);
 }
 
@@ -8245,4 +8247,307 @@ a.wc-pr:hover {
 .qc-details-body .wait-brief {
   max-height: none;
   font-size: var(--fs-sm);
+}
+
+/* ---------- Waiting on you (w6825, layout B of r228): the orchestrator page's right panel, or its own page ---------- */
+
+.show-mid {
+  display: none !important;
+}
+
+@media (min-width: 861px) and (max-width: 1279px) {
+  .show-mid {
+    display: inline-flex !important;
+  }
+}
+
+.wp {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+  height: 100%;
+  background: var(--bg-2);
+}
+
+.main-split > .wp-panel {
+  border-left: 1px solid var(--border);
+}
+
+.wp-head {
+  flex: none;
+  padding: var(--s-3) var(--s-4) var(--s-2);
+  border-bottom: 1px solid var(--border);
+}
+
+.wp-title {
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
+  color: var(--amber);
+}
+
+.wp-title h2 {
+  margin: 0;
+  font-size: var(--fs-lg);
+  font-weight: 680;
+  color: var(--text);
+}
+
+.wp-count {
+  min-width: 22px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 999px;
+  background: var(--amber);
+  color: #1d1300;
+  font-weight: 700;
+  font-size: var(--fs-sm);
+  display: inline-grid;
+  place-items: center;
+}
+
+.wp-count-none {
+  background: var(--panel-2);
+  color: var(--text-3);
+}
+
+.wp-sub {
+  margin: var(--s-1) 0 0;
+  line-height: 1.4;
+}
+
+.wp-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: var(--s-2) var(--s-3) var(--s-6);
+}
+
+.wp-sec + .wp-sec {
+  margin-top: var(--s-4);
+}
+
+.wp-h {
+  margin: var(--s-2) var(--s-1) var(--s-2);
+  font-size: var(--fs-xs);
+  font-weight: 650;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-3);
+}
+
+.wp-prompt {
+  margin-bottom: var(--s-3);
+}
+
+.wp-prompt .perm {
+  margin: 0;
+}
+
+.wp-prompt .perm-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.wp-aside {
+  flex: none;
+  font-weight: 400;
+}
+
+.wp-open-agent {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin: var(--s-2) 0 0 var(--s-1);
+}
+
+.wp-row {
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
+  width: 100%;
+  text-align: left;
+  padding: var(--s-2) var(--s-3);
+  margin-bottom: var(--s-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--panel);
+  color: var(--text-2);
+  cursor: pointer;
+  font: inherit;
+}
+
+.wp-row:hover,
+.wp-row:focus-visible {
+  background: var(--hover);
+  border-color: var(--border-2);
+  color: var(--text);
+}
+
+.wp-row > .icon {
+  flex: none;
+  color: var(--text-3);
+}
+
+.wp-row-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.wp-row-q {
+  color: var(--text);
+  font-size: var(--fs-md);
+  line-height: 1.35;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+
+.wp-row-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s-1) var(--s-2);
+  min-width: 0;
+}
+
+.wp-chip {
+  font-size: var(--fs-xs);
+}
+
+.wp-row-other .wp-row-q {
+  color: var(--text-2);
+}
+
+.wp-open {
+  margin: var(--s-2) 0 var(--s-3);
+  scroll-margin-top: var(--s-2);
+}
+
+/* The open card: an amber bar down its left edge. */
+.wp-open > * {
+  margin: 0;
+  border-left: 3px solid var(--amber) !important;
+}
+
+.wp-deleg {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-2);
+  padding: var(--s-3) var(--s-4);
+  border: 1px solid var(--border-2);
+  border-radius: var(--radius);
+  background: var(--panel);
+}
+
+.wp-deleg-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--s-2);
+  flex-wrap: wrap;
+}
+
+/* Who asks is the line above; what it asks for is the card's heading (critic, w6825). */
+.wp-deleg-head strong {
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  color: var(--text-2);
+}
+
+.wp-deleg-title {
+  font-size: var(--fs-lg);
+  font-weight: 600;
+  color: var(--text);
+}
+
+.wp-deleg-task {
+  color: var(--text-2);
+}
+
+.wp-deleg .deleg-actions {
+  flex-wrap: wrap;
+}
+
+.wp-receipt {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--s-2);
+  padding: var(--s-2) var(--s-3);
+  margin-bottom: var(--s-1);
+  border: 1px solid rgba(60, 207, 138, 0.25);
+  border-radius: var(--radius);
+  background: var(--green-soft);
+}
+
+.wp-receipt > .icon {
+  flex: none;
+  margin-top: 2px;
+  color: var(--green);
+}
+
+.wp-receipt-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.wp-receipt-line {
+  color: var(--text);
+  font-size: var(--fs-md);
+  overflow-wrap: anywhere;
+}
+
+.wp-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: var(--s-1);
+  padding: var(--s-8) var(--s-4) var(--s-6);
+}
+
+.wp-empty-icon {
+  width: 44px;
+  height: 44px;
+  border-radius: 999px;
+  display: grid;
+  place-items: center;
+  background: var(--green-soft);
+  color: var(--green);
+  margin-bottom: var(--s-2);
+}
+
+.wp-empty p {
+  margin: 0;
+  max-width: 40ch;
+}
+
+.wp-more {
+  margin: var(--s-1) var(--s-1) 0;
+}
+
+.wp-everyone {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin: var(--s-4) var(--s-1) 0;
+}
+
+@media (max-width: 860px) {
+  .wp-row,
+  .wp-everyone,
+  .wp-open-agent {
+    min-height: 44px;
+  }
+
+  .wp-scroll {
+    padding: var(--s-2) var(--s-4) var(--s-6);
+  }
 }

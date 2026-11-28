@@ -11,7 +11,7 @@ import { WORK_LIVE_LABEL, WORK_LIVE_STATES, liveCounts, type WorkLive, type Work
 import { gatesName, gatesOf } from '../../../shared/blockers';
 import { namesReporter, namesRequesters, sourceLabel, untrustedLabel } from '../../../shared/workLabels';
 import { FFBOX_LAN_LABEL, ffboxConversationHref, isFfboxConversationId } from '../../../shared/ffboxLinks';
-import { sessionRoute } from '../attention';
+import { sessionRoute, useOnYou } from '../attention';
 import { attempt, focusWait, reloadTranscript, sessionsByIds, toast } from '../store';
 import { CostChip, RequestSpendBlock, SpendTab, useSpendSummary } from './Spend';
 import { contextGlance, dispatcherGlance, useWorkLive, fmtCost, fmtRelative, href, isBusy, isOpenWork, lsGet, lsSet, navigate, useNow, workLabel, workTone, type Tone } from '../util';
@@ -22,7 +22,7 @@ import { accountOf } from './SystemMeters';
 import { Chip, Confirm, Dot, Icon, Menu, ModelChip, ToggleChip } from './ui';
 import { TimersButton } from './Timers';
 import { IntakeApproveCard, WaitingTab } from './WaitingTab';
-import { orchestratorAsks, ownerAnswersFor, waitingItems, waitingTotals } from '../../../shared/waiting';
+import { ownerAnswersFor } from '../../../shared/waiting';
 import { useKeepScroll } from '../scrollKeep';
 import { ReportPage, ReportsTab, WorkReports } from './Reports';
 
@@ -111,14 +111,10 @@ export function DispatcherPanel({ app, tab, onClose }: { app: AppState; tab?: st
   const owner = app.me?.role === 'owner';
   const live = useWorkLive(app, work, now);
   const glance = dispatcherGlance(session, open, live, app.me?.userId);
-  // Everything waiting on a person, in one queue (w1228): the tab, its count and the links to it count the same items.
-  const reviewer = !!app.me && !!app.intake?.reviewerIds.some((id) => id.toLowerCase() === app.me!.userId.toLowerCase());
-  const queue = app.me ? waitingItems(open, live, { userId: app.me.userId, displayName: app.me.displayName, reviewer }) : [];
-  // w1868: and the viewer's orchestrator's open questions, each a card of its own; one is left out only where its request's
-  // own card on this tab asks it (w6813).
-  const asks = app.me ? orchestratorAsks(app.sessions, work, app.me, new Set(queue.map((i) => i.w.id))) : [];
-  // w6436: one count of the queue and the cards together, for the tab, its badge, its tooltip and the banner.
-  const totals = waitingTotals(queue, asks);
+  // Everything waiting on a person, in one queue (w1228), counted by the one list every count reads (w6825, shared/waiting.ts
+  // onYou): the tab, its badge, its tooltip and the banner agree with the panel, the sidebar, the bell and the browser title.
+  const { list } = useOnYou();
+  const totals = { total: list.items.length + list.others.length, onMe: list.items.length, onOthers: list.others.length };
   const onMe = totals.onMe;
   const account = session ? accountOf(app, session.id) : undefined;
   // Its context and last compaction (w535).
@@ -215,7 +211,7 @@ export function DispatcherPanel({ app, tab, onClose }: { app: AppState; tab?: st
       </nav>
 
       {current === 'requests' && <Requests app={app} work={work} open={open} stalled={stalled} closed={closed} focus={focus} now={now} waiting={totals.total} onMe={onMe} />}
-      {current === 'waiting' && <WaitingTab app={app} items={queue} asks={asks} now={now} />}
+      {current === 'waiting' && <WaitingTab app={app} now={now} />}
       {current === 'intake' && app.intake && <IntakeTab app={app} intake={app.intake} work={work} now={now} />}
       {current === 'reports' && (reportId ? <ReportPage key={reportId} app={app} id={reportId} now={now} /> : <ReportsTab app={app} now={now} />)}
       {current === 'spend' && <SpendTab />}

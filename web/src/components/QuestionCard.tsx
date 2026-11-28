@@ -5,7 +5,7 @@ import { isVideoPath } from '../../../shared/imagePaths';
 import { holdReload } from '../freshness';
 import { reportStill, watchStill } from '../mediaTrouble';
 import { useKeptState } from '../keep';
-import { openLightbox, toast } from '../store';
+import { noteAnswered, openLightbox, toast } from '../store';
 import { clearPending } from '../upload';
 import { fmtBytes } from '../util';
 import { useTextareaDictation } from '../voice/useTextareaDictation';
@@ -200,6 +200,7 @@ export function QuestionCard(p: QuestionCardProps) {
     const ok = await p.onAnswer!(text, next, sentFiles.flatMap((f) => (f.ref ? [f.ref.id] : [])));
     setSending(false);
     if (ok) {
+      noteAnswered(p.id, p.asks[0]?.question || p.question || p.title, n > 1 ? next.join('; ') : text);
       clearPending(filesKey, sentFiles);
       setKept('[]');
       setTyped('');
@@ -214,6 +215,7 @@ export function QuestionCard(p: QuestionCardProps) {
     const ok = await p.onAnswer!(given[given.length - 1] ?? '', given, attachments.flatMap((f) => (f.ref ? [f.ref.id] : [])));
     setSending(false);
     if (ok) {
+      noteAnswered(p.id, p.asks[0]?.question || p.question || p.title, given.join('; '));
       clearPending(filesKey, attachments);
       setKept('[]');
       setTyped('');
