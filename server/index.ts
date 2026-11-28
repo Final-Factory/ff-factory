@@ -414,6 +414,7 @@ const joinHttp = machineJoinHttp({
   githubToken: (machineId, person) => githubTokens()?.forMachine(machineId, person, `${machineId}'s worker install (the game repo's clone)`),
   script: (kind) => joinHttpScript(kind),
   commit: () => portalCommit(),
+  project: () => ({ name: projectOf(cfg).name, unity: projectOf(cfg).unity, repoUrl: cfg.repo.url }),
   refused: () => (dryRun() ? DRY_RUN_WHY : undefined),
   report: (text) => machines.report?.(text),
 });
