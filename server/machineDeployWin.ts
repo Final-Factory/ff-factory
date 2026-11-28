@@ -210,10 +210,49 @@ function Get-FFKillSet($all, $marks, $hosts, [bool]$Agents) {
  * unless -Agents, the agent hosts and what they run (w605: the agents, their shells and players outlive a reinstall or
  * restart, and the next daemon takes them back; machine/agentHost.ts). -Agents (a stop, the uninstall) ends those too,
  * a previous daemon's included. The task is disabled meanwhile so its restart-on-failure does not bring it back.
+ *
+ * w6862: every supervisor is also asked to end itself (Request-FFSupervisorStop), and waited for. On a PC or runner with UAC
+ * off the supervisor runs High, and an update or unload job runs at Medium (w6662): it can neither read the supervisor's
+ * command line nor end it, so the kill left it running, and after its back-off it started the daemon again, beside the next
+ * one or after an unload (Worker update CI run 46196699062, 2026-11-28: three supervisors outlived an unload over the link and
+ * two of them started daemons 40 s later).
  */
 const stopFns = (task: string) => `
 ${KILL_SET}
+function Request-FFSupervisorStop([string]$Why) {
+  $id = [guid]::NewGuid().ToString('N')
+  $at = [DateTime]::UtcNow
+  foreach ($d in $FFDirs) {
+    $l = Join-Path $d 'logs'
+    if (-not (Test-Path -LiteralPath $l)) { continue }
+    $to = Join-Path $l '${SUPERVISOR_STOP}'
+    $tmp = "$to.$PID.tmp"
+    try {
+      [pscustomobject]@{ id = $id; why = $Why; at = $at.ToString('o') } | ConvertTo-Json -Compress | Set-Content -LiteralPath $tmp -Encoding utf8
+      # Swapped in, never deleted first: a supervisor that read no file at its start would take this id as already seen.
+      if ([IO.File]::Exists($to)) { [IO.File]::Replace($tmp, $to, [NullString]::Value) } else { [IO.File]::Move($tmp, $to) }
+    } catch { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+  }
+  $at
+}
+# Until each folder's live supervisor has gone: its state names a pid that no longer runs, or nobody rewrote the state for over
+# a step (a supervisor that took the stop writes it no more), or ${SUPERVISOR_STOP_WAIT_S} s passed (a supervisor from before w6862 never takes it).
+function Wait-FFSupervisorStop([DateTime]$Since) {
+  $until = $Since.AddSeconds(${SUPERVISOR_STOP_WAIT_S})
+  foreach ($d in $FFDirs) {
+    $sj = Join-Path (Join-Path $d 'logs') '${SUPERVISOR_STATE}'
+    while ([DateTime]::UtcNow -lt $until) {
+      if (-not [IO.File]::Exists($sj)) { break }
+      $w = $null; $s = $null
+      try { $w = [IO.File]::GetLastWriteTimeUtc($sj); $s = Get-Content -LiteralPath $sj -Raw -ErrorAction Stop | ConvertFrom-Json } catch { }
+      if ($w -and ([DateTime]::UtcNow - $w).TotalSeconds -gt 7) { break }
+      if ($s -and $s.pid -and -not (Get-Process -Id ([int]$s.pid) -ErrorAction SilentlyContinue)) { break }
+      Start-Sleep -Milliseconds 250
+    }
+  }
+}
 function Stop-FFDaemon([switch]$Agents) {
+  $stopAt = Request-FFSupervisorStop 'a stop, update or unload of the daemon (Stop-FFDaemon)'
   $task = Get-ScheduledTask -TaskName '${task}' -ErrorAction SilentlyContinue
   if ($task) { $null = $task | Disable-ScheduledTask -ErrorAction SilentlyContinue; $task | Stop-ScheduledTask -ErrorAction SilentlyContinue }
   $marks = @(); $hosts = @()
@@ -228,6 +267,7 @@ function Stop-FFDaemon([switch]$Agents) {
     if ($i -eq 10) { foreach ($id in $kill) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue } }
     Start-Sleep -Milliseconds 500
   }
+  Wait-FFSupervisorStop $stopAt
   if ($task) { $null = $task | Enable-ScheduledTask -ErrorAction SilentlyContinue }
   # A survivor would answer beside the daemon started next (w1918: three daemons on LothLaptop): fail, naming it, instead.
   # w6784: except one that took its TerminateProcess and is still there 15 s later: it is stuck mid-exit in the kernel and runs
@@ -469,6 +509,14 @@ export const SUPERVISOR_REQUEST = 'daemon-restart-request.json';
 export const SUPERVISOR_WARN_ONLY = 'supervisor-warn-only';
 /** w6784: a supervisor whose state file is older than this is not live (it rewrites it every 5 s step). */
 export const SUPERVISOR_FRESH_S = 30;
+/**
+ * w6862: a stop asked of every supervisor ({id, why, at}), in logs: Stop-FFDaemon writes a fresh id, and each supervisor ends,
+ * with its daemon, at its next step once the id is not the one it read at its own start. The file stays (a later supervisor
+ * reads its id at start and goes on).
+ */
+export const SUPERVISOR_STOP = 'supervisor-stop.json';
+/** w6862: how long Stop-FFDaemon waits for the supervisors it asked to end (one 5 s step and the 15 s end of a daemon). */
+export const SUPERVISOR_STOP_WAIT_S = 25;
 /** w6784: how long a start or restart waits for a live supervisor to start a fresh daemon (15 s to end the old one, then the start). */
 export const SUPERVISOR_ANSWER_S = 60;
 /** w6784: how long a start waits for the task's state before it goes on without it. */
@@ -662,6 +710,10 @@ $waitStepMs = 5000
 # (then it asks this one, by the request file, and needs neither the Task Scheduler nor WMI, both hung on BEAST).
 $state = Join-Path $logs '${SUPERVISOR_STATE}'
 $request = Join-Path $logs '${SUPERVISOR_REQUEST}'
+# w6862: a stop asked of every supervisor (Stop-FFDaemon's Request-FFSupervisorStop): this one ends, with its daemon, once the
+# file's id is not the one read here at its start. A job below this supervisor's integrity (an update or unload at Medium, this
+# at High with UAC off, w6662) cannot end it, and it started the daemon again after an unload.
+$stopFile = Join-Path $logs '${SUPERVISOR_STOP}'
 # w6784: this file in the daemon's folder keeps the stage-1 behaviour: a daemon stuck mid-exit is only logged, never left behind.
 $warnOnly = Join-Path $F '${SUPERVISOR_WARN_ONLY}'
 $abandoned = New-Object System.Collections.Generic.List[int]
@@ -722,6 +774,29 @@ function Take-Request {
   try { $why = [string](Get-Content -LiteralPath $request -Raw -ErrorAction Stop | ConvertFrom-Json).why } catch { }
   Remove-Item -LiteralPath $request -Force -ErrorAction SilentlyContinue
   $why
+}
+# The stop file as read now: $null when it is there but cannot be read (busy or mid-swap: the next step reads it), an empty id
+# when there is none.
+function Read-Stop {
+  if (-not [IO.File]::Exists($stopFile)) { return [pscustomobject]@{ id = ''; why = '' } }
+  try { $s = Get-Content -LiteralPath $stopFile -Raw -ErrorAction Stop | ConvertFrom-Json; [pscustomobject]@{ id = [string]$s.id; why = [string]$s.why } } catch { $null }
+}
+$stopSeen = $null
+for ($i = 0; $i -lt 20 -and $null -eq $stopSeen; $i++) { $s0 = Read-Stop; if ($s0) { $stopSeen = $s0.id } else { Start-Sleep -Milliseconds 50 } }
+# A stop's why once one with a new id is there, else nothing. Unread at the start, the first id read counts as seen.
+function Take-Stop {
+  $s = Read-Stop
+  if (-not $s) { return $null }
+  if ($null -eq $script:stopSeen) { $script:stopSeen = $s.id; return $null }
+  if ($s.id -and $s.id -ne $script:stopSeen) { if ($s.why) { $s.why } else { 'no reason given' } }
+}
+# Ends this supervisor for a stop, its daemon first (through its held handle, as a restart does), and never starts another.
+function End-ForStop($why, $p) {
+  if ($p) {
+    Say "a stop was asked ($why): ending the daemon, pid $($p.Id), and this supervisor (w6862)"
+    $null = End-Daemon $p
+  } else { Say "a stop was asked ($why): this supervisor ends and starts no daemon (w6862)" }
+  exit 0
 }
 # The daemon's output files: daemon.log, or daemon.held<N>.log while an abandoned daemon still holds the ones before (Windows
 # keeps a stuck process's handles). Each run's output is kept under the time it closed (w2038) as daemon.log.<stamp>, whichever
@@ -925,6 +1000,8 @@ function Watch-RebootStep($daemonPid) {
 }
 Check-Eligible
 while ($true) {
+  $stopWhy = Take-Stop
+  if ($stopWhy) { End-ForStop $stopWhy $null }
   $out = Rotate-Out 'daemon'
   $err = Rotate-Out 'daemon.err'
   if ($out -ne 'daemon.log') { Say "daemon.log is still held (abandoned daemon pid(s) $($abandoned -join ', ')); this daemon writes $out and $err (w6784)" }
@@ -941,6 +1018,8 @@ while ($true) {
     $stuckSaid = $false
     $left = $false
     while (-not $proc.WaitForExit($waitStepMs)) {
+      $stopWhy = Take-Stop
+      if ($stopWhy) { End-ForStop $stopWhy $proc }
       Beat $proc.Id
       Watch-Reboot $proc.Id
       $ask = Take-Request
@@ -997,6 +1076,8 @@ while ($true) {
   # The back-off is in steps too: the state stays fresh, and a restart asked meanwhile starts it at once.
   $until = (Get-Date).AddSeconds($wait)
   while ((Get-Date) -lt $until) {
+    $stopWhy = Take-Stop
+    if ($stopWhy) { End-ForStop $stopWhy $null }
     Beat $null
     Watch-Reboot $null
     $ask = Take-Request
