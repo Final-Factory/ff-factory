@@ -11,6 +11,7 @@
 # Options (each is asked for when missing): --root DIR --portal-url URL --max-sandboxes N --max-agents-per-sandbox N
 # --max-unity N --slots N --service LABEL --source CHECKOUT --ref BRANCH|COMMIT --credential-file FILE (unattended tests)
 # --ssh-host NAME (the name the portal reaches this machine by; default its tailnet name) --no-ssh (no portal ssh, w568)
+# --no-unity (w57: the portal's project is no Unity game; nothing is asked about Unity editors and --max-unity may be 0)
 # --voice-whisper MODEL|off (Whisper on this machine's GPU for the portal's mic, w615; a Mac has none: leave it off)
 #
 # Update an install that is there (w613, docs/worker-install.md "Updating"), also over ssh with no keychain:
@@ -38,7 +39,7 @@
 # changes nothing else (w1476, docs/worker-install.md "The agent tools"); the portal runs it after every verified deploy.
 set -euo pipefail
 
-ROOT="" PORTAL="" MAXSB="" MAXAG="" MAXU="" SLOTS=8 SERVICE="" INSTANCE="" SOURCE="" REF=main CREDFILE="" EXTRA="" REPO=https://github.com/Final-Factory/FinalFactory.git UPDATE=0 TOOLS=0 DREF=""
+ROOT="" PORTAL="" MAXSB="" MAXAG="" MAXU="" SLOTS=8 SERVICE="" INSTANCE="" SOURCE="" REF=main CREDFILE="" EXTRA="" REPO=https://github.com/Final-Factory/FinalFactory.git NOUNITY="" UPDATE=0 TOOLS=0 DREF=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --root) ROOT=$2; shift 2 ;;
@@ -58,6 +59,7 @@ while [ $# -gt 0 ]; do
     --absolute-worktrees) EXTRA="$EXTRA --absolute-worktrees"; shift ;;
     --no-cleanup) EXTRA="$EXTRA --no-cleanup"; shift ;;
     --no-ssh) EXTRA="$EXTRA --no-ssh"; shift ;;
+    --no-unity) EXTRA="$EXTRA --no-unity"; NOUNITY=1; shift ;;
     --ssh-host) EXTRA="$EXTRA --ssh-host $2"; shift 2 ;;
     --voice-whisper) EXTRA="$EXTRA --voice-whisper $2"; VOICE=$2; shift 2 ;;
     --worker-fence) case "${2:-}" in on|off) WFENCE=$2 ;; *) echo "--worker-fence is on or off, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
@@ -104,7 +106,9 @@ echo "FF Factory worker install. Everything this machine's worker uses goes in o
 [ -n "$PORTAL" ] || PORTAL=$(ask "Portal URL" "https://")
 [ -n "$MAXSB" ] || MAXSB=$(ask "Sandboxes at once" 3)
 [ -n "$MAXAG" ] || MAXAG=$(ask "Agents per sandbox" 2)
-[ -n "$MAXU" ] || MAXU=$(ask "Unity editors at once" 2)
+# --no-unity (w57, from join.sh): the portal's project is no Unity game, so nothing is asked about Unity editors.
+[ -n "$MAXU" ] || [ -n "$NOUNITY" ] || MAXU=$(ask "Unity editors at once" 2)
+[ -n "$MAXU" ] || MAXU=0
 if [ -n "$CREDFILE" ]; then CRED=$(head -n1 "$CREDFILE"); else read -r -s -p "Machine credential from the portal (ffm_..., hidden) " CRED </dev/tty; echo; fi
 [ -n "$ROOT" ] && [ -n "$PORTAL" ] && [ -n "$CRED" ] || { echo "The root, the portal URL and the credential are all needed." >&2; exit 2; }
 fi
