@@ -1446,7 +1446,9 @@ portal (`unity` and `switch_branch` with a machine alone are refused, and the da
   request it holds; with none of those open, the top of all it holds. On LothDesktop on 2026-11-27 worker 7755bd22 held
   w6814 (high) and w6778 (urgent, done in substance), so w6814's timed tickets ran as urgent and its exclusive turn
   stopped the urgent pair run w6535's build twice (20:23Z, 21:18Z). The daemon's turn ranks a build by the session that
-  started it as well as by the workers placed in its sandbox (docs/unity-lifecycle.md, "The exclusive turn").
+  started it as well as by the workers placed in its sandbox (docs/unity-lifecycle.md, "The exclusive turn"). Only a
+  worker's turn is ranked so: a person's turn (w1894) and a turn with no worker session (a person's own timed run) still
+  close every worker's editor and ask their players to quit, whatever their priority (w6856's review).
 
   **A person stops a worker's bench ticket** (w3730, lothsahn, 2026-11-08: "Make sure that this situation can never happen
   again… get it fixed"). Two ways in, one path (`server/benchStop.ts` `BenchStops.stop`):

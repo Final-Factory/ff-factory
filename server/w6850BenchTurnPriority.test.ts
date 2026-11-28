@@ -154,3 +154,42 @@ test('w6850: a worker on two requests takes the bench priority of the one it was
   assert.equal(benchTopPriority([w6778, w6814], new Set()), 'urgent');
   assert.equal(benchTopPriority([w6778, w6814], new Set(['w1'])), 'urgent');
 });
+
+test("w6850 review (w6856): a person's turn and a turn with no worker session still close higher-priority workers' editors, and a person's turn asks their players to quit", async () => {
+  const marks = { sNormal: mark('normal'), sUrgent: mark('urgent') };
+  const placed: Record<string, string[]> = { slot3: ['sNormal'] };
+  async function run(over: Partial<Holder>) {
+    const closed: string[] = [];
+    const asked: number[] = [];
+    let h: Holder | undefined;
+    const d: BenchTurnDeps = {
+      holder: () => h,
+      editors: () => [{ id: 'slot3', running: true, pid: 701 }],
+      closed: () => [],
+      players: () => [{ pid: 801, session: 'sUrgent', sandbox: 'slot3', slot: 'p1' }],
+      procs: async () => [701, 801].map((pid) => ({ pid, ppid: 1, cmd: '' })),
+      closeEditor: async (id) => {
+        closed.push(id);
+        return { closed: true, text: 'closed' };
+      },
+      reopenEditor: async () => 'started',
+      closePlayer: async (pid) => {
+        asked.push(pid);
+        return 'asked';
+      },
+      outranksHolder: (sandbox, holderSession, session) => benchOutranks(marks, [...(sandbox ? placed[sandbox] ?? [] : []), session], holderSession),
+      writeClosed: () => undefined,
+      log: () => undefined,
+      now: () => T0,
+    };
+    const turn = new BenchTurn(d);
+    h = holder({ sandbox: undefined, ...over });
+    await turn.tick();
+    await settle();
+    return { closed, asked };
+  }
+  // w1894: a person playing the game on this PC; no session
+  assert.deepEqual(await run({ session: undefined, person: { who: 'lothsahn', ends: 'when they quit' } }), { closed: ['slot3'], asked: [801] });
+  // a person's own timed run from the main clone: no session, no person; its players are left as before (no session to tell them apart)
+  assert.deepEqual(await run({ session: undefined }), { closed: ['slot3'], asked: [] });
+});

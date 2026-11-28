@@ -358,7 +358,10 @@ export class BenchTurn {
     // An editor already marked for this turn is closed or still quitting (its bridge's port file can outlive the quit):
     // it is not closed again, which would take a dead bridge for a skip and drop its mark.
     const marked = new Set(closed.filter((c) => c.ticket === h.ticket || !!h.person).map((c) => c.id));
-    const editors = this.d.editors().filter((e) => !holdsSandbox(h, e.id) && e.running && !marked.has(e.id) && !this.closing.has(e.id) && (this.retryAt.get(e.id) ?? 0) <= now && !this.d.outranksHolder?.(e.id, h.session));
+    // w6850: a worker's turn leaves the editors and players of higher-priority work. A person's turn (w1894) and a turn with no
+    // worker session (a person's own timed run) are a person's, ranked by nobody: they still get the quiet machine.
+    const outranks = (sandbox: string | undefined, session?: string) => !!h.session && !h.person && !!this.d.outranksHolder?.(sandbox, h.session, session);
+    const editors = this.d.editors().filter((e) => !holdsSandbox(h, e.id) && e.running && !marked.has(e.id) && !this.closing.has(e.id) && (this.retryAt.get(e.id) ?? 0) <= now && !outranks(e.id));
     // A holder with no worker session (a person's own timed run, from the main clone) cannot be told apart from the players
     // its script started with --detach (their parent is gone): no player is asked to quit then.
     const players =
@@ -366,7 +369,7 @@ export class BenchTurn {
         ? this.d.players().filter((p) => {
             if (!p.slot && !p.session) return false; // a person's own game
             if (holdsSandbox(h, p.sandbox) || (h.session && p.session === h.session)) return false;
-            if (this.d.outranksHolder?.(p.sandbox, h.session, p.session)) return false; // w6850: higher-priority work's player
+            if (outranks(p.sandbox, p.session)) return false; // w6850: higher-priority work's player
             const last = this.asked.get(p.pid);
             return last === undefined || now - last >= PLAYER_ASK_AGAIN_MS;
           })
