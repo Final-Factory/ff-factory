@@ -234,6 +234,10 @@ test('install.ps1 (w57): -NoUnity asks nothing about Unity editors and installs 
   fs.writeFileSync(cred, `ffm_testpc_${'FAKE'.repeat(10)}
 `);
   const common = ['-Root', path.join(tmp, 'root'), '-PortalUrl', 'https://p.example', '-MaxSandboxes', '1', '-MaxAgentsPerSandbox', '1', '-CredentialFile', cred, '-Source', src, '-NoSsh'];
+  // CI's Windows runner is elevated, where install.ps1 refuses to run unless it installs for a named person (-Owner).
+  const who = await run('powershell.exe', ['-NoProfile', '-Command', '$i = [Security.Principal.WindowsIdentity]::GetCurrent(); if ((New-Object Security.Principal.WindowsPrincipal($i)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { "owner=$($i.Name)" }'], {});
+  const owner = /owner=(.+)/.exec(who.out)?.[1]?.trim();
+  if (owner) common.push('-Owner', owner);
   const install = path.join(ROOT, 'scripts', 'worker', 'install.ps1');
   const r = await run('powershell.exe', psArgs(install, ...common, '-MaxUnity', '0', '-NoUnity', '-RepoUrl', LENS.repoUrl), {});
   assert.equal(r.code, 0, r.out);

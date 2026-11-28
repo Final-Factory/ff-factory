@@ -835,7 +835,9 @@ sandbox worker that workers may write today. That is `slotFenceWatched`:
   lock), and, with `shared_lock` warn or on, the shared lock's folders (stage 2 watches those itself).
 - Inside a folder it skips a first-level entry that belongs to one slot or session (`slotOwnedTop`): `tmp/ffa-*`,
   `tmp/editor-*`, `cache/slots`, `gamedata/sandboxes`, `claude/projects`.
-- Each changed folder gives one line an hour: `slot fence (warn): <file> changed; ...`.
+- A changed folder below a watched one gives one line an hour: `slot fence (warn): <file> changed; ...`. At a watched
+  folder's top each changed name gives one line an hour, at most 20 names an hour per folder; past that, one line says
+  the rest are not logged until the hour is over (w6851's review).
 - Writes the daemon marks as its own (`sharedWrites`) are left out.
 
 Linux names no writer for a file event to an unprivileged reader: inotify gives no pid, and fanotify needs

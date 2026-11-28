@@ -22,6 +22,7 @@ server/workerCaps.test.ts | machine/workerCaps.ts, machine/winJob.cs | the worke
 server/unityReaper.test.ts | machine/unityReaper.ts | the process list from CIM
 server/leftovers.test.ts | machine/leftovers.ts | another process's environment block read through Windows PowerShell 5.1 (Add-Type, the PEB): whose worker started it; the ff-leftovers shim under Git Bash, whose fork+exec breaks the Windows parent chain (w1222)
 server/sandboxes.test.ts | server/sandboxes.ts | a file held without delete sharing gives EPERM
+machine/slotFence.test.ts | machine/slotFence.ts, machine/slotCaches.ts | the per-slot fence's warn watch on fs.watch's Windows backend, which reports a folder as well as the file written in it, and its write set as Windows paths (w6835)
 server/firefox.test.ts | machine/firefox.ts | real windows closed one at a time by WM_CLOSE (one that refuses stops it), the process list from CIM, a process ending on its own (w1593)
 server/elevation.test.ts | server/elevation.ts | the real signed-in-desktop check through CIM
 server/opsWorker.test.ts | server/opsWorker.ts | named pipes, as on the Windows portal host
