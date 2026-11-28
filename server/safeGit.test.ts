@@ -116,9 +116,11 @@ export function gitSpawnProblems(files: { rel: string; text: string }[]): string
   const problems: string[] = [];
   for (const { rel, text } of files) {
     if (rel === 'server/safeGit.ts') continue;
-    // A shell that runs git (`bash -c "git ... | tar ..."`): its environment must come from gitFence, on the same line.
+    // A shell that runs git (`bash -c "git ... | tar ..."`): its environment must come from gitFenceEnv, on the same line, which
+    // throws a refusal (w6848). Taking only gitFence's `.env` anywhere drops the refusal, and the call runs anyway.
     text.split('\n').forEach((l, i) => {
-      if (/['"]-c['"],\s*['"`]git\s/.test(l) && !/\bgitFence(Sync)?\(/.test(l)) problems.push(`${rel}:${i + 1}: a shell runs git without server/safeGit.ts (give it gitFence's env)`);
+      if (/\bgitFence(Sync)?\([^)]*\)\)\.env\b/.test(l)) problems.push(`${rel}:${i + 1}: takes only gitFence's env, so a call the fence refuses still runs (use gitFenceEnv, which throws the refusal)`);
+      else if (/['"]-c['"],\s*['"`]git\s/.test(l) && !/\bgitFenceEnv\(/.test(l)) problems.push(`${rel}:${i + 1}: a shell runs git without server/safeGit.ts (give it gitFenceEnv's env)`);
     });
     const { names, spaces } = childProcessNames(text);
     // execFileOffThread starts what it is given (server/spawnThread.ts, w6077): each caller is checked as if it were execFile.
@@ -157,17 +159,18 @@ test('w5541: the lint catches a raw git spawn, an aliased one and a new generic 
     { rel: 'machine/c.ts', text: "import cp from 'node:child_process';\ncp.spawn('git.exe', []);\n" },
     { rel: 'machine/d.ts', text: "import { spawn } from 'node:child_process';\nexport const go = (bin: string) => spawn(bin, []);\n" },
     { rel: 'machine/e.ts', text: "import { spawn } from 'node:child_process';\nimport { run } from './proc.ts';\nspawn('node', []);\nrun('git', []);\nd.spawn('git', []);\n" },
-    { rel: 'scripts/f.ts', text: "await must('copy', 'bash', ['-c', `git -C \"$1\" archive HEAD | tar -x`, 'x', src]);\nawait must('copy', 'bash', ['-c', `git archive HEAD`], { env: (await gitFence([])).env });\n" },
+    { rel: 'scripts/f.ts', text: "await must('copy', 'bash', ['-c', `git -C \"$1\" archive HEAD | tar -x`, 'x', src]);\nawait must('copy', 'bash', ['-c', `git archive HEAD`], { env: (await gitFence([])).env });\nawait must('copy', 'bash', ['-c', `git archive HEAD`], { env: await gitFenceEnv([], 'copy') });\n" },
     { rel: 'machine/g.ts', text: "import { execFileOffThread as eft } from '../server/spawnThread.ts';\neft('git', [], {}, cb);\neft(bin, [], {}, cb);\neft('powershell.exe', [], {}, cb);\n" },
   ]);
-  assert.equal(p.length, 7, p.join('\n'));
+  assert.equal(p.length, 8, p.join('\n'));
   assert.match(p[0], /^machine\/a\.ts:2: execFile\('git'/);
   assert.match(p[1], /^machine\/b\.ts:2: ss\('git'/);
   assert.match(p[2], /^machine\/c\.ts:2: cp\.spawn\('git\.exe'/);
   assert.match(p[3], /^machine\/d\.ts:2: spawn\(bin, \.\.\.\) runs a program a variable names/);
   assert.match(p[4], /^scripts\/f\.ts:1: a shell runs git without server\/safeGit\.ts/);
-  assert.match(p[5], /^machine\/g\.ts:2: eft\('git'/);
-  assert.match(p[6], /^machine\/g\.ts:3: eft\(bin, \.\.\.\) runs a program a variable names/);
+  assert.match(p[5], /^scripts\/f\.ts:2: takes only gitFence's env, so a call the fence refuses still runs/);
+  assert.match(p[6], /^machine\/g\.ts:2: eft\('git'/);
+  assert.match(p[7], /^machine\/g\.ts:3: eft\(bin, \.\.\.\) runs a program a variable names/);
 });
 
 // ---------------------------------------------------------------- the pieces

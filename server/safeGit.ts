@@ -834,6 +834,17 @@ export function gitFence(args: string[], opts: { cwd?: string; env?: Env } = {})
 }
 
 /**
+ * The fence's environment for git that a shell runs (`bash -c "git ... | tar ..."`), where no runner of this file sees the
+ * call: a refused call throws `<what> failed (128): fatal: <reason>`, so neither the shell nor git starts (w6848: taking only
+ * gitFence's `.env` dropped the refusal and the call ran anyway; safeGit.test.ts's lint holds every shell-git line to this).
+ */
+export async function gitFenceEnv(args: string[], what: string, opts: { cwd?: string; env?: Env } = {}): Promise<Env> {
+  const f = await gitFence(args, opts);
+  if (f.refused !== undefined) throw Object.assign(new Error(`${what} failed (${REFUSED_EXIT}): ${refusedStderr(f.refused).trim()}`), { code: REFUSED_EXIT });
+  return f.env;
+}
+
+/**
  * w6237: a git call whose two spawns (the fence's scan and git itself) both run on the probe thread (server/hostProbe.ts),
  * never on the caller's event loop: the guard runs inside the portal on every shell command. `bin` is the git to run (the
  * guard's trusted git), `pre` the settings that go before the fenced arguments (TRUSTED_GIT).
