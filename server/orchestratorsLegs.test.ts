@@ -273,6 +273,26 @@ test('w2217: a request left undecided past the bound is offered to the dispatche
   assert.equal(store.work.get('w1')!.undecided, undefined);
 });
 
+
+test('w6863: a request is filed with its undecided mark, so the blocker watch tick changes no request nobody touched', async (t) => {
+  const { store, o, dispatcher, chat, call } = setup(t);
+  await call(chat(BEN).info, 'request_work', { title: 'Pair run for w2090', brief: 'Two legs on computers that are not Macs.' });
+  const w = store.work.get('w1')!;
+  assert.equal(w.undecided?.since, w.updatedAt, 'marked as it is saved, since it was filed');
+  // The tick inside the bound saves nothing: a page offline over it misses no event, so a reconnect resends nothing for it.
+  const saved: string[] = [];
+  const put = store.putWork.bind(store);
+  store.putWork = (x) => {
+    saved.push(x.id);
+    put(x);
+  };
+  assert.deepEqual(o.undecidedBound(), []);
+  assert.deepEqual(saved, []);
+  // Decided, the mark goes as it is saved.
+  const ok = await call(dispatcher().info, 'decide_work', { id: 'w1', action: 'reject', note: 'not needed' });
+  assert.equal(ok.isError, false, ok.text);
+  assert.equal(store.work.get('w1')!.undecided, undefined);
+});
 test('w5921: while the dispatcher is rate-limited an undecided request says so and is not offered again to the stuck process', async (t) => {
   const { store, o, dispatcher, chat, call, heard } = setup(t);
   await call(chat(BEN).info, 'request_work', { title: 'Page state per connect', brief: 'Send less.' });
