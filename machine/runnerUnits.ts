@@ -27,6 +27,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { RunnerCensus } from './benchRunners.ts';
+import { HEALS_PER_DAY, HEAL_WARN_TAIL, type HealMark, type RunnerHealMode, addMark, healKey, healVerdict } from './runnerHeal.ts';
 
 /** The drop-in every runner unit gets (c). */
 export const DROPIN_NAME = 'ff-runner-recovery.conf';
@@ -178,6 +179,10 @@ export interface RunnerUnitsDeps {
   tempDir?(u: RunnerUnit): string | undefined;
   /** A process's TMPDIR as it started (/proc/<pid>/environ); undefined when unreadable (d). */
   startedTmpdir?(pid: number): string | null | undefined;
+  /** w7013: DOTNET_EnableDiagnostics as the process started (/proc/<pid>/environ; null unset); undefined when unreadable. */
+  startedDiag?(pid: number): string | null | undefined;
+  /** w7013: daemon.json runnerEnvHeal (machine/runnerHeal.ts), read at every look; unset: "warn". */
+  healMode?(): RunnerHealMode;
   /** Runs `systemctl --user <args>`; answers its stdout, or throws. */
   systemctl(args: string[]): Promise<string>;
   /** Free bytes on the volume holding `p`, undefined when it cannot be read. */
@@ -216,8 +221,11 @@ export class RunnerUnits {
   private reloadOwed = false;
   /** Units whose unloaded TMPDIR owed one reload already (w5890 F2): an override that wins asks no reload each pass after. */
   private tmpReloadAsked = new Set<string>();
-  /** Units restarted once for their temp folder (w5834): never again while this daemon runs; a listener still without it is said once. */
-  private tmpRestarted = new Set<string>();
+  /**
+   * Units restarted for their environment (w5834, w7013), with what each restart was for (runnerHeal.ts healKey): the first
+   * is as before; a later one for something else seen is a heal, never twice for one key while this daemon runs.
+   */
+  private tmpRestarted = new Map<string, HealMark[]>();
 
   constructor(d: RunnerUnitsDeps) {
     this.d = d;
@@ -251,12 +259,35 @@ export class RunnerUnits {
     this.said.add(key);
   }
 
-  private async tmpRestartable(unit: string, root: string, want: string, pid: number): Promise<boolean> {
-    const sayOnce = (key: string, text: string) => this.sayOnce(`${unit}/${key}`, `${unit} (${root}): ${text}`);
-    if (this.tmpRestarted.has(unit)) {
-      sayOnce('tmp-again', `listener pid ${pid} still started without TMPDIR=${want} after its one restart: left running; check \`systemctl --user show -p Environment ${unit}\` for an override`);
+  /**
+   * w7013: whether a unit already restarted for its environment may be healed for what its listener has now (`seen`): not
+   * restarted for that before, under HEALS_PER_DAY, and daemon.json runnerEnvHeal "enforce" ("warn" says so once per key).
+   */
+  private healable(unit: string, root: string, want: string, pid: number, seen: string, key: string): boolean {
+    const v = healVerdict(this.tmpRestarted.get(unit), key, this.d.now());
+    const said = (k: string, text: string) => {
+      if (!this.said.has(k)) this.d.log(`runner units: ${unit} (${root}): ${text}`);
+      this.said.add(k);
+    };
+    if (v === 'again') {
+      said(`${unit}/tmp-again/${key}`, `listener pid ${pid} still started without TMPDIR=${want} after its one restart for ${seen}: left running; check \`systemctl --user show -p Environment ${unit}\` for an override (w5834, w7013)`);
       return false;
     }
+    if (v === 'capped') {
+      said(`${unit}/capped/${key}`, `listener pid ${pid} started with ${seen}, but it was restarted ${HEALS_PER_DAY} times in 24 h for its environment: left running (w7013)`);
+      return false;
+    }
+    const mode = this.d.healMode?.() ?? 'warn';
+    if (mode === 'off') return false;
+    if (mode === 'warn') {
+      said(`${unit}/warn/${key}`, `idle listener pid ${pid} started with ${seen}, not what this daemon wrote (TMPDIR=${want}, DOTNET_EnableDiagnostics=0): would restart it once (${HEAL_WARN_TAIL})`);
+      return false;
+    }
+    return true;
+  }
+
+  private async tmpRestartable(unit: string, root: string, want: string, pid: number): Promise<boolean> {
+    const sayOnce = (key: string, text: string) => this.sayOnce(`${unit}/${key}`, `${unit} (${root}): ${text}`);
     let loaded: string | undefined;
     try {
       loaded = await this.d.systemctl(['show', '-p', 'Environment', unit]);
@@ -354,12 +385,21 @@ export class RunnerUnits {
       const want = tmp.get(u.unit);
       if (want && idle && since === undefined) {
         const had = this.d.startedTmpdir?.(l.pid);
-        if (had !== undefined && had !== want && (await this.tmpRestartable(u.unit, u.root, want, l.pid))) {
-          this.tmpRestarted.add(u.unit);
-          await this.d.systemctl(['restart', u.unit]);
-          this.last.set(u.unit, this.d.now());
-          this.d.log(`runner units: ${u.unit} (${u.root}): idle listener pid ${l.pid} started with TMPDIR=${had ?? '(unset)'}: restarted for TMPDIR=${want} (w5834)`);
-          continue;
+        // w7013: DOTNET_EnableDiagnostics too, when it can be read (unreadable: TMPDIR alone decides, as before)
+        const diag = this.d.startedDiag?.(l.pid);
+        const diagOff = diag === undefined || diag === '0';
+        if (had !== undefined && (had !== want || !diagOff)) {
+          const seen = [had !== want ? `TMPDIR=${had ?? '(unset)'}` : '', diagOff ? '' : `DOTNET_EnableDiagnostics=${diag ?? '(unset)'}`].filter(Boolean).join(', ');
+          const key = healKey([['TMPDIR', want], ['DOTNET_EnableDiagnostics', '0']], seen);
+          const first = !this.tmpRestarted.has(u.unit);
+          if ((first || this.healable(u.unit, u.root, want, l.pid, seen, key)) && (await this.tmpRestartable(u.unit, u.root, want, l.pid))) {
+            this.tmpRestarted.set(u.unit, addMark(this.tmpRestarted.get(u.unit), key, this.d.now()));
+            await this.d.systemctl(['restart', u.unit]);
+            this.last.set(u.unit, this.d.now());
+            if (first) this.d.log(`runner units: ${u.unit} (${u.root}): idle listener pid ${l.pid} started with ${seen}: restarted for TMPDIR=${want} (w5834)`);
+            else this.d.log(`runner units: ${u.unit} (${u.root}): idle listener pid ${l.pid} started with ${seen}, not what this daemon wrote (TMPDIR=${want}, DOTNET_EnableDiagnostics=0): restarted once for it (w7013)`);
+            continue;
+          }
         }
       }
       if (!idle || since === undefined) {

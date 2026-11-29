@@ -309,6 +309,23 @@ up to 24 hours, then said and dropped. One seen back 6 minutes after its restart
 for that temp folder, across daemon restarts too. Every action is a `runner env:` line in the daemon log; nothing here
 ever stops an agent from starting. Tests: `server/w5999RunnerEnv.test.ts`.
 
+### A runner whose live environment drifted is healed (w7013)
+
+The one restart above, and Linux's (w5834), used to be the last word: a listener still without the values after it was
+left running for good. On m5 on 2026-11-29 (w7012) that kept the lens-scout runner on another install's temp folder: its
+plist held ffw's `TMPDIR`, but `launchctl print` showed the job loaded with ben-factory's, from a relaunch while the two
+installs were still rewriting the plist in turn. Now a later mismatch is a heal (`machine/runnerHeal.ts`), on every OS:
+the daemon reads what the running listener has (macOS: `launchctl print`'s loaded values of the keys that differ; Linux:
+`/proc/<pid>/environ`, `TMPDIR` and `DOTNET_EnableDiagnostics`; Windows: the `.env` changed after the listener started) and,
+while the listener is idle, restarts it once for that value. A value it was already restarted for is said once and left
+running; a different one earns one more restart; at most 3 heals per runner in 24 hours. The heals are kept in
+`<root>/tmp/runner-env.json` (macOS, Windows) or the daemon's memory (Linux), so a daemon restart never repeats one on
+macOS and Windows. Only the owning install heals (w6853), and never a busy, paused or operations runner.
+
+`daemon.json` `runnerEnvHeal` sets it, read at every look: `"warn"` (unset, unknown or an unreadable `daemon.json`: stage 1)
+only logs `would restart it once`, `"enforce"` restarts, `"off"` does neither. Every heal line starts `runner units:` in
+the daemon log. Tests: `server/w5999RunnerEnv.test.ts`, `server/w5263RunnerUnits.test.ts`.
+
 ### The runners' ci-park hook copies stay fresh (w6847)
 
 The game repo's job-started hook (`scripts/bench/install_ci_runner_hook.sh`) runs copies of `bench_queue.py` and

@@ -402,3 +402,72 @@ test('(d) a drop-in that cannot be written is said once and leaves the rest of t
   assert.equal(w.logs.filter((l) => l.includes(`could not write ${TMPDIR_DROPIN_NAME}`)).length, 2, 'once per unit');
   assert.deepEqual(acts(w), []);
 });
+
+/**
+ * w7013: m5's lens-scout runner (w7012) loaded another install's TMPDIR after its one restart was used, and kept it for good.
+ * A later mismatch is a heal now: daemon.json runnerEnvHeal "warn" only says it, "enforce" restarts once per value seen.
+ */
+test('(d, w7013) a listener seen with another value after its one restart: warn says it once, enforce restarts once for it, never twice', async () => {
+  const env: Record<number, string | null | undefined> = { 710511: null };
+  let mode: 'off' | 'warn' | 'enforce' = 'warn';
+  const { w, units } = tmpWorld({}, env, { healMode: () => mode });
+  await units.tick();
+  assert.deepEqual(acts(w), ['daemon-reload', 'restart ffu-biscuit-2.service'], 'the first restart is as before (w5834)');
+  w.calls = [];
+  env[710511] = '/home/ben-ryding/ben-factory/worker/runner-tmp/ffu-biscuit-2';
+  for (let i = 0; i < 3; i++) {
+    w.now += COOLDOWN_MS;
+    await units.tick();
+  }
+  assert.deepEqual(acts(w), [], 'warn restarts nothing');
+  assert.equal(w.logs.filter((l) => /runner units: .*would restart it once \(w7013, warn/.test(l)).length, 1, 'said once');
+  mode = 'enforce';
+  w.now += COOLDOWN_MS;
+  await units.tick();
+  assert.deepEqual(acts(w), ['restart ffu-biscuit-2.service']);
+  assert.match(w.logs.at(-1)!, /^runner units: ffu-biscuit-2\.service .* started with TMPDIR=\/home\/ben-ryding\/ben-factory\/worker\/runner-tmp\/ffu-biscuit-2, not what this daemon wrote .*restarted once for it \(w7013\)/);
+  for (let i = 0; i < 5; i++) {
+    w.now += COOLDOWN_MS;
+    await units.tick();
+  }
+  assert.deepEqual(acts(w), ['restart ffu-biscuit-2.service'], 'still the same value after its heal: left running');
+  assert.equal(w.logs.filter((l) => /still started without TMPDIR=.* after its one restart for TMPDIR=\/home\/ben-ryding\/ben-factory/.test(l)).length, 1);
+  // DOTNET_EnableDiagnostics counts too: a listener with the right TMPDIR but diagnostics on is a new value
+  env[710511] = `${R2}/_tmp`;
+  const diag: Record<number, string | null> = { 710511: '1' };
+  const u2 = tmpWorld({}, env, { healMode: () => 'enforce', startedDiag: (pid) => diag[pid] });
+  await u2.units.tick();
+  assert.deepEqual(acts(u2.w), ['daemon-reload', 'restart ffu-biscuit-2.service']);
+  assert.match(u2.w.logs.join('\n'), /started with DOTNET_EnableDiagnostics=1: restarted for TMPDIR=/);
+  u2.w.calls = [];
+  diag[710511] = '0';
+  u2.w.now += COOLDOWN_MS;
+  await u2.units.tick();
+  assert.deepEqual(acts(u2.w), [], 'healed: left alone');
+});
+
+test('(d, w7013) off heals nothing, a busy listener is never healed, and at most three heals a day', async () => {
+  const env: Record<number, string | null | undefined> = { 710511: null };
+  let mode: 'off' | 'warn' | 'enforce' = 'off';
+  const { w, units } = tmpWorld({}, env, { healMode: () => mode });
+  await units.tick();
+  w.calls = [];
+  env[710511] = '/x/0';
+  w.now += COOLDOWN_MS;
+  await units.tick();
+  assert.deepEqual(acts(w), []);
+  assert.ok(!w.logs.some((l) => /w7013/.test(l)), 'off says nothing');
+  mode = 'enforce';
+  w.census = { listeners: [{ pid: 710511, root: R2, busy: true }], workers: [], leftovers: [] };
+  w.now += COOLDOWN_MS;
+  await units.tick();
+  assert.ok(!acts(w).includes('restart ffu-biscuit-2.service'), 'busy: never mid-job');
+  w.census = { listeners: [{ pid: 710511, root: R2, busy: false }], workers: [], leftovers: [] };
+  for (let i = 1; i <= 5; i++) {
+    env[710511] = `/x/${i}`;
+    w.now += COOLDOWN_MS;
+    await units.tick();
+  }
+  assert.equal(acts(w).filter((c) => c === 'restart ffu-biscuit-2.service').length, 2, 'the first restart and two heals: three in the day');
+  assert.equal(w.logs.filter((l) => /restarted 3 times in 24 h/.test(l)).length, 3, 'each capped value said once');
+});
