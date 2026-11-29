@@ -183,7 +183,7 @@ reboots ("Build the live stage now; it gets its own independent review before it
 - Workers gain nothing: the supervisor runs at the user's own level from its logon task and reboots from one named step
   (`Reboot-Now`, called only by its own 15-minute check after the guards); no file, request or link message asks for it
   (w6784's restart request asks only for a restart of the daemon; a test checks both), and a worker's shutdown command
-  stays refused by the guard (`runsPowerOff`). Tests never reach the real reboot: `supervisorWin.test.ts` replaces both
+  stays refused by the guard (`runsPowerOff`). Tests never reach the real reboot: their rig (`supervisorWinRig.ts`) replaces both
   calls with fakes and refuses a script that still has either.
 
 **The offline backstop (w6784).** The offline redeploy above leaves two kinds of machine alone: a worker root install

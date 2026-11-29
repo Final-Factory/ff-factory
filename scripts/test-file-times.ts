@@ -9,7 +9,12 @@
  * server/procsBroker.test.ts 61 s (stopTree's 60 s SIGKILL timer).
  *
  *   node --test ... --test-reporter=./scripts/test-file-times.ts --test-reporter-destination=stdout <files>
- *   node scripts/test-file-times.ts --check <file-times.json> [--max-linger 45] [--top 15]
+ *   node scripts/test-file-times.ts --check <file-times.json> [--max-linger 45] [--max-wall <s>] [--top 15]
+ *
+ * w7031: `--max-wall` also fails on a file that takes longer than that in all. A file runs its tests one after another, and
+ * node sorts the files by path before it shards and runs them, so one long file late in that order sets its shard's time:
+ * server/supervisorWin.test.ts grew to 244 s in a day, started about 400 s into Linux shard 1, and the shard outran the
+ * watchdog's 10 min (run 46284224327). Split such a file so its parts run beside each other.
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -44,7 +49,7 @@ export function addEvent(files: Map<string, FileTime>, d: CompleteEvent, cwd = p
 export const lingerS = (f: FileTime) => Math.max(0, f.wallMs - f.testsMs) / 1000;
 
 /** The report and the files over the limit. */
-export function check(rows: FileTime[], maxLingerS: number, top: number): { text: string; over: FileTime[] } {
+export function check(rows: FileTime[], maxLingerS: number, top: number, maxWallS = Infinity): { text: string; over: FileTime[]; long: FileTime[] } {
   const s = (ms: number) => (ms / 1000).toFixed(1).padStart(6);
   const lines = [`Slowest test files (wall, its tests, after its tests), of ${rows.length}:`];
   for (const f of [...rows].sort((a, b) => b.wallMs - a.wallMs).slice(0, top)) {
@@ -57,7 +62,14 @@ export function check(rows: FileTime[], maxLingerS: number, top: number): { text
         'A test left a handle open (a timer, a socket, a server, a child process, a download retrying): close it in the test, or wait for what it started.',
     );
   }
-  return { text: lines.join('\n'), over };
+  const long = rows.filter((f) => f.wallMs / 1000 > maxWallS).sort((a, b) => b.wallMs - a.wallMs);
+  for (const f of long) {
+    lines.push(
+      `${f.file}: ${(f.wallMs / 1000).toFixed(0)} s in all (limit ${maxWallS} s). Its tests run one after another, and one long file sets its shard's time ` +
+        '(node starts the files in sorted order, so a long one late in it ends last): split it into files that run beside each other (w7031).',
+    );
+  }
+  return { text: lines.join('\n'), over, long };
 }
 
 export default async function* fileTimesReporter(source: AsyncIterable<{ type: string; data?: unknown }>): AsyncGenerator<string> {
@@ -71,7 +83,7 @@ export default async function* fileTimesReporter(source: AsyncIterable<{ type: s
 function main(argv: string[]): number {
   const at = argv.indexOf('--check');
   if (at < 0 || !argv[at + 1]) {
-    console.error('usage: node scripts/test-file-times.ts --check <file-times.json> [--max-linger 45] [--top 15]');
+    console.error('usage: node scripts/test-file-times.ts --check <file-times.json> [--max-linger 45] [--max-wall <s>] [--top 15]');
     return 2;
   }
   const opt = (name: string, d: number) => (argv.includes(name) ? Number(argv[argv.indexOf(name) + 1]) : d);
@@ -81,10 +93,11 @@ function main(argv: string[]): number {
     return 0;
   }
   const rows = JSON.parse(fs.readFileSync(argv[at + 1], 'utf8')) as FileTime[];
-  const { text, over } = check(rows, opt('--max-linger', 45), opt('--top', 15));
+  const { text, over, long } = check(rows, opt('--max-linger', 45), opt('--top', 15), opt('--max-wall', Infinity));
   console.log(text);
   for (const f of over) console.log(`::error file=${f.file}::its process lived ${lingerS(f).toFixed(0)} s past its tests: a handle left open (w5619)`);
-  return over.length ? 1 : 0;
+  for (const f of long) console.log(`::error file=${f.file}::${(f.wallMs / 1000).toFixed(0)} s in all: split it, one long file sets its shard's time (w7031)`);
+  return over.length || long.length ? 1 : 0;
 }
 
 if (path.resolve(process.argv[1] ?? '') === import.meta.filename) process.exitCode = main(process.argv.slice(2));
