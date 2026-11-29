@@ -1,0 +1,52 @@
+/**
+ * The Mac and Linux worker's pinned node (w6919, docs/worker-install.md "The tools"): scripts/worker/tools.sh puts
+ * nodejs.org's build of AGENT_NODE.version at <root>/daemon/node-<version> (DAEMON_NODE_FOLDER, the folder Windows uses),
+ * stamped with the tarball's SHA-256 in .ff-pinned. worker.ts runs the daemon on it when it is there and right, else on
+ * the computer's own node (with a WARNING), so a failed placement never leaves a daemon without a node.
+ */
+import fs from 'node:fs';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { AGENT_NODE, DAEMON_NODE_FOLDER } from '../../server/agentNodePin.ts';
+
+/** <root>/daemon/node-<version>. */
+export function pinnedNodeDir(root: string): string {
+  return path.join(root, 'daemon', DAEMON_NODE_FOLDER);
+}
+
+/** What tools.sh leaves in a root's daemon folder before any install: the pinned node, its tarball, a stage or an old copy. */
+const TOOLS_ENTRY = new RegExp(`^(${DAEMON_NODE_FOLDER.replace(/\./g, '\\.')}(\\.old-\\d+|-\\d+\\.part)?|node-package)$`);
+
+/**
+ * Whether the root holds only what tools.sh placed ahead of a first install (the pinned node in daemon/), so the install
+ * counts it as empty. Exported for tests.
+ */
+export function toolsOnlyRoot(root: string, entries: string[]): boolean {
+  if (entries.length !== 1 || entries[0] !== 'daemon') return false;
+  let inner: string[];
+  try {
+    inner = fs.readdirSync(path.join(root, 'daemon'));
+  } catch {
+    return false;
+  }
+  return inner.length > 0 && inner.every((e) => TOOLS_ENTRY.test(e));
+}
+
+/**
+ * The root's pinned node, when it is there, carries tools.sh's stamp and says the pinned version; else undefined with
+ * why. `run` is for tests.
+ */
+export function pinnedNode(root: string, run: (exe: string) => string | undefined = runVersion): { node?: string; why?: string } {
+  const dir = pinnedNodeDir(root);
+  const node = path.join(dir, 'bin', 'node');
+  if (!fs.existsSync(node)) return { why: `no pinned node at ${dir}` };
+  if (!fs.existsSync(path.join(dir, '.ff-pinned'))) return { why: `${dir} has no .ff-pinned stamp (not placed by the installer)` };
+  const v = run(node);
+  if (v !== AGENT_NODE.version) return { why: `${node} says ${v ?? 'nothing'}, not ${AGENT_NODE.version}` };
+  return { node };
+}
+
+function runVersion(exe: string): string | undefined {
+  const r = spawnSync(exe, ['-p', 'process.version'], { encoding: 'utf8', timeout: 30_000 });
+  return r.status === 0 ? r.stdout.trim() : undefined;
+}

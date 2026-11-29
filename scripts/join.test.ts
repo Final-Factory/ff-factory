@@ -465,3 +465,56 @@ test('join.cmd: double-clicked (cmd.exe), the download runs the portal\'s bootst
   assert.match(off.out, /Is this PC connected to Tailscale/, off.out);
   assert.match(fs.readFileSync(log, 'utf8'), /step 1 FAILED: curl exit \d+/);
 });
+
+test('join.sh (w6919): a re-run finds every install, instances and systemd units too; several take the main one with --yes; --reinstall goes to install.sh', { skip: isWin && 'bash bootstrap: Mac and Linux' }, async (t) => {
+  const portal = await testPortal();
+  t.after(portal.close);
+  const tmp = tmpDir('ffjoin-shfind-');
+  const f = fakes(tmp, 'sh');
+  const script = path.join(tmp, 'join.sh');
+  fs.writeFileSync(script, await (await fetch(`${portal.base}/join/unix.sh`)).text());
+  const home = path.join(tmp, 'home');
+  const agents = path.join(home, 'Library', 'LaunchAgents');
+  const units = path.join(home, '.config', 'systemd', 'user');
+  fs.mkdirSync(agents, { recursive: true });
+  fs.mkdirSync(units, { recursive: true });
+  const installAt = (name: string) => {
+    const r = path.join(tmp, name);
+    fs.mkdirSync(path.join(r, 'daemon'), { recursive: true });
+    fs.writeFileSync(path.join(r, 'root.json'), '{}');
+    fs.writeFileSync(path.join(r, 'daemon', 'daemon.json'), '{}');
+    return r;
+  };
+  const common = ['--tailscale', f.tailscale, '--installer', f.installer, '--skip-machine-setup', '--yes'];
+  const env = { TMPDIR: tmp, HOME: home };
+
+  // Only an instance's LaunchAgent (install --instance lab): found by its label, not only com.fffactory.daemon.
+  const lab = installAt('lab');
+  fs.writeFileSync(path.join(agents, 'com.fffactory.daemon.lab.plist'), `<plist><dict><key>ProgramArguments</key><array><string>${lab}/daemon/node-v24.22.1/bin/node</string><string>${lab}/daemon/app/machine/daemon.ts</string></array></dict></plist>`);
+  const one = await run('bash', [script, ...common], env);
+  assert.equal(one.code, 0, one.out);
+  assert.match(one.out, /Already installed at .*lab: updating it/);
+  assert.deepEqual(JSON.parse(fs.readFileSync(f.record, 'utf8')).args, ['--update', '--root', lab]);
+
+  // A Linux systemd unit too: two installs, and --yes (or no terminal) takes the main one, com.fffactory.daemon.
+  const main = installAt('main');
+  fs.writeFileSync(path.join(units, 'com.fffactory.daemon.service'), `[Service]\nExecStart=/usr/bin/node ${main}/daemon/code/app/machine/daemon.ts\n`);
+  fs.rmSync(f.record);
+  const two = await run('bash', [script, ...common], env);
+  assert.equal(two.code, 0, two.out);
+  assert.match(two.out, /This computer has 2 installs:/);
+  assert.match(two.out, /com\.fffactory\.daemon\.lab/);
+  assert.deepEqual(JSON.parse(fs.readFileSync(f.record, 'utf8')).args, ['--update', '--root', main]);
+
+  // --reinstall goes to install.sh as --reinstall; with no install there it changes nothing and says so.
+  fs.rmSync(f.record);
+  const re = await run('bash', [script, '--root', lab, '--reinstall', ...common], env);
+  assert.equal(re.code, 0, re.out);
+  assert.match(re.out, /making it again in place/);
+  assert.deepEqual(JSON.parse(fs.readFileSync(f.record, 'utf8')).args, ['--reinstall', '--root', lab]);
+  fs.rmSync(f.record);
+  const none = await run('bash', [script, '--root', path.join(tmp, 'nothing'), '--reinstall', ...common], env);
+  assert.equal(none.code, 2, none.out);
+  assert.match(none.out, /--reinstall: no install found here/);
+  assert.ok(!fs.existsSync(f.record));
+});
