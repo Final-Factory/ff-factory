@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { descendants, inflightLines, runsFile } from './test-watchdog.ts';
-import { track, type InflightTest } from './test-inflight-reporter.ts';
+import { failAnnotation, track, type InflightTest } from './test-inflight-reporter.ts';
 
 const WATCHDOG = path.join(import.meta.dirname, 'test-watchdog.ts');
 // A URL: node loads a reporter as a module, and on Windows an absolute path is not one.
@@ -23,6 +23,45 @@ test('in-flight reporter: a test is listed from its dequeue until it passes or f
   track(running, 'test:dequeue', a, 3000);
   track(running, 'test:fail', a, 4000);
   assert.equal(running.size, 0);
+});
+
+test('in-flight reporter (w7063): a failed test is an ::error annotation with its file, line and first error line', () => {
+  const cwd = path.resolve('/r');
+  const at = { file: path.join(cwd, 'server', 'a.test.ts'), line: 12, column: 1, nesting: 1 };
+  const cause = new Error('timed out waiting for the held message went\n    at until (x.ts:1:1)');
+  assert.equal(
+    failAnnotation({ ...at, name: 'held, sent', details: { error: { message: 'wrapped', failureType: 'testCodeFailure', cause } } }, cwd),
+    '::error file=server/a.test.ts,line=12,title=Test failed::held, sent: timed out waiting for the held message went\n',
+  );
+  assert.equal(failAnnotation({ ...at, name: 'parent', details: { error: { message: '1 subtest failed', failureType: 'subtestsFailed' } } }, cwd), undefined, 'a parent is named by its subtest');
+  assert.equal(
+    failAnnotation({ name: 'no file: 100%', nesting: 0, details: { error: { message: '\n\nExpected values:\n1 !== 2' } } }, cwd),
+    '::error title=Test failed::no file: 100%25: Expected values:\n',
+  );
+});
+
+test('in-flight reporter (w7063): on GitHub Actions a run prints one annotation per failing test, none elsewhere', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-annotate-'));
+  try {
+    const file = path.join(dir, 'fails.test.ts');
+    fs.writeFileSync(
+      file,
+      "import { test } from 'node:test';\nimport assert from 'node:assert/strict';\ntest('ok', () => {});\ntest('outer', async (t) => { await t.test('inner', () => assert.equal(1, 2)); });\ntest('throws', () => { throw new Error('boom'); });\n",
+    );
+    const env: NodeJS.ProcessEnv = { ...process.env, NODE_V8_COVERAGE: '', FF_TEST_INFLIGHT: '' };
+    delete env.NODE_TEST_CONTEXT;
+    const run = (gha: string) =>
+      spawnSync(process.execPath, ['--test', `--test-reporter=${REPORTER}`, '--test-reporter-destination=stdout', file], { encoding: 'utf8', cwd: dir, env: { ...env, GITHUB_ACTIONS: gha } });
+    const on = run('true');
+    assert.equal(on.status, 1);
+    assert.deepEqual(on.stdout.split('\n').filter((l) => l.startsWith('::error')), [
+      '::error file=fails.test.ts,line=4,title=Test failed::inner: Expected values to be strictly equal:',
+      '::error file=fails.test.ts,line=5,title=Test failed::throws: boom',
+    ]);
+    assert.doesNotMatch(run('').stdout, /::error/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('watchdog: the tests still running, by file; a file with none left is a process that does not exit', () => {

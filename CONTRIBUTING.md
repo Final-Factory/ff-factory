@@ -186,6 +186,12 @@ Two from hangs (w906):
   `scripts/test-inflight-reporter.ts` and `--test-timeout=300000`: a test that runs 5 min fails by name, and a run past
   its deadline prints the tests still running and the processes under it, then fails its step. Read that before
   re-running a job; a test file listed with no test under it is a process that does not exit (an open handle).
+- **A failed unit-test job names its failing tests** (w7063). The in-flight reporter prints an `::error` annotation for
+  each failing test (file, line, first error line) and the shard's step summary lists them; in the log they sit under
+  the coverage table, thousands of lines from the end. On 2026-11-29 a dozen failed Linux jobs were read as crashed
+  runners with no failing test; each had one (a flaky test, main red for an hour, a pull request's own lint failure).
+  The `Cannot retrieve id from coverage profile response` lines are node's coverage noise from `server/stallProfile.ts`'s
+  `console.profile` and appear in green runs too.
 - **One long test file sets its shard's time** (w7031). A file runs its tests one after another, and node sorts the files
   by path before it shards and starts them, so a long file late in that order ends last: `server/supervisorWin.test.ts`
   grew to 244 s of real-PowerShell waits in a day, started about 400 s into Linux shard 1, and the shard outran the
