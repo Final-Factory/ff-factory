@@ -105,7 +105,7 @@ import { INBOX_DIR, MAX_ATTACHMENTS, attachmentLine, fmtBytes, playerAttachmentO
 import { MACHINE_ACCOUNT, SECRET_KEYS, dispatcherOwnAccount, dispatcherPoolPerson, machineRunEnv, maskSecret, pinnedDispatcherEnv, poolRunEnv, redactSecrets } from './secrets.ts';
 import { Identity, forLine } from './identity.ts';
 import { crossOwnerLine, DECISION_WORDS_HOURS, DECISION_WORDS_MIN, INVESTIGATE_AT, loopGuards, moveBeforeOf, type MoveBefore, Orchestrators, personsResume, OWNER_LOOP_MESSAGES_PER_HOUR, PERSON_MESSAGE_CHARS, timerFilings, unpushedText } from './orchestrators.ts';
-import { beltFor, DESTRUCTIVE_TOOLS, type BeltRole } from './belts.ts';
+import { beltFor, DESTRUCTIVE_TOOLS, inputSchemaOf, type BeltRole } from './belts.ts';
 import { TurnModels } from './turnModel.ts';
 import { deferredToolsLine, sdkExtras, toolsOf } from './toolManifest.ts';
 import { DEFAULT_WAIT_SECONDS, MAX_SEND_CHARS, MAX_TOOL_FILE_BYTES, MAX_WAIT_SECONDS, RemoteChat, type Progress, type RemoteCaller } from './remoteChat.ts';
@@ -9978,7 +9978,7 @@ ${w.repo ?? ''}
    */
   orchestratorToolDefs(info: SessionInfo) {
     const role = this.orchestrators.ownerOf(info) ? 'personal' : 'dispatcher';
-    return this.orchestratorBelt(info).map((t) => sdkTool(t.name, t.description, t.schema, t.handler, sdkExtras(role, t.name)));
+    return this.orchestratorBelt(info).map((t) => sdkTool(t.name, t.description, inputSchemaOf(t), t.handler, sdkExtras(role, t.name)));
   }
 
   private orchestratorTools(info: SessionInfo) {
@@ -10960,7 +10960,7 @@ The rule for every agent: the ff-agents evidence-gate skill's lessons/whats-in-a
       allowedTools: ['Bash', 'Read', 'Glob', 'Grep', 'Write', 'Edit', 'mcp__portal'],
       disallowedTools: ['WebFetch', 'WebSearch', 'Task', 'Agent', 'Skill', 'NotebookEdit'],
       // No ToolSearch in its tools, so all of its few tools load in every call; the manifest marks them always (w1163).
-      mcpServers: { portal: createSdkMcpServer({ name: 'portal', version: '1.0.0', tools: belt.map((t) => sdkTool(t.name, branded(t.description, this.cfg), t.schema, t.handler, sdkExtras('ops', t.name))) }) },
+      mcpServers: { portal: createSdkMcpServer({ name: 'portal', version: '1.0.0', tools: belt.map((t) => sdkTool(t.name, branded(t.description, this.cfg), inputSchemaOf(t), t.handler, sdkExtras('ops', t.name))) }) },
       settings: { autoMemoryEnabled: false, disableClaudeAiConnectors: true },
       hooks: { PreToolUse: [{ hooks: [opsGuard(undefined, undefined, undefined, (target) => this.machines.sshTargetProblem(target))] }] },
       maxBudgetUsd: OPS_LIMITS.budgetUsd,
