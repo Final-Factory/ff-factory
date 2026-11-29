@@ -18,3 +18,5 @@ e2e/__screenshots__/**/*-darwin.png
 config.json.*
 # The secrets folder beside the app (w1078, server/configMigration.ts secretsDirOf): FFBox's connector hash, config backups
 /secrets/
+# Windows PowerShell's module cache, written under its working directory when LocalApplicationData is empty (w6864)
+/Microsoft/

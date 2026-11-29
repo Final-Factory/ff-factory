@@ -23,6 +23,13 @@ if (process.platform === 'win32') {
     // A temp folder that cannot be resolved stays as it is; the tests that need it fail and say where.
   }
 }
+// w6864: no Windows PowerShell a test starts writes its module analysis cache. PowerShell 5.1 keeps it in the known folder
+// LocalApplicationData, which Windows works out as %USERPROFILE%\AppData\Local; a test that points USERPROFILE at a
+// temp home without that folder (machineDeployWin's probe) left it empty, and PowerShell then wrote
+// Microsoft\Windows\PowerShell\ModuleAnalysisCache under its working directory, the repo (measured: ab9e9042 committed one).
+// 'nul' turns the cache off (Microsoft's about_Environment_Variables, PSModuleAnalysisCachePath); every program a test
+// starts inherits it. windows.yml's "The repo is as checked out" step fails a run that writes into the repo again.
+if (process.platform === 'win32') process.env.PSModuleAnalysisCachePath ??= 'nul';
 // Tests never scrub the real Claude Code transcripts (server/cliScrub.ts, w1688); a test that checks it turns it on.
 process.env.FF_CLI_SCRUB ??= 'off';
 // w6003: an in-process test daemon on Windows never runs whoami.exe to measure its agents' level (it would read the test
