@@ -469,3 +469,15 @@ test('w5895: an unset lift ask never opens the guard against a drain set after i
   assert.ok(lift.isError, lift.text);
   assert.ok(env.store.machines.get('pc')!.drain);
 });
+
+test('w6876: a new worker started for an excepted request gets its first prompt under a drain, before start_agent links it; one for another request is held', async (t) => {
+  const { env, hold, s } = await drained(t);
+  // startWorker sends the brief before linkWorker links the request: the worker is on no request yet, only startingFor names it.
+  const starting = (env.agents as unknown as { startingFor: Map<string, string> }).startingFor;
+  for (const id of ['new1', 'new2']) env.store.putSession({ id, kind: 'worker', machineId: 'pc', status: 'idle', title: id, createdAt: new Date().toISOString() } as SessionInfo);
+  starting.set('new1', 'w5586');
+  starting.set('new2', 'w5475');
+  assert.equal(hold(s('new1')), undefined, 'the excepted request\'s new worker gets its brief (01:11Z: w6342\'s was held)');
+  assert.match(hold(s('new2')) ?? '', /^pc is drained: Lothsahn's drain lets only the workers running at/, 'a request outside the list stays held');
+  assert.equal(env.store.machines.get('pc')!.drain!.except?.join(), 'w5586', 'the drain itself is unchanged');
+});
