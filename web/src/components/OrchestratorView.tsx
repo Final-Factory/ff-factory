@@ -7,7 +7,7 @@ import { IdLinksOn } from './IdLink';
 import { PeopleMessages } from './PeopleMessages';
 import { ModeSelect } from './SessionView';
 import { Transcript } from './Transcript';
-import { AttentionButton, DrawerButton } from './ShellButtons';
+import { AttentionButton, DrawerButton, WaitingButton } from './ShellButtons';
 import { Confirm, Icon, Menu, ModelChip, StateText } from './ui';
 import { chatOwner, contextGlance, fmtCost, fmtRelative, sessionLabel, sessionTone, useNow } from '../util';
 import { accountOf } from './SystemMeters';
@@ -136,6 +136,7 @@ export const OrchestratorView = memo(function OrchestratorView({ session, compac
         <ModelChip session={session} />
         {ctxChip}
         <TimersButton sessionId={session.id} />
+        {!compact && <WaitingButton />}
         {!compact && <AttentionButton />}
         <Menu label="Conversation options" className="orch-menu">
           {(close) => (

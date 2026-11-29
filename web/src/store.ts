@@ -52,6 +52,21 @@ export interface StoreState {
    * fetched, `none` when the server has no such session. A fetched one joins app.sessions.
    */
   sessionLookups: Record<string, 'loading' | 'none'>;
+  /**
+   * w6825: the question cards this page answered, by card id (QuestionCard's id: `wait.w12`, `ask.<session>.<seq>`, ...): what
+   * was asked and what the person answered. Kept here, not in the card, so the Waiting on you panel's receipt ("You answered:
+   * ...") and a card's "Sent" line survive the panel giving way to another page and coming back.
+   */
+  answered: Record<string, AnsweredCard>;
+  /** w6825: the Waiting on you list's open card (an OnYouItem key); null opens the first one not yet answered. */
+  waitOpen: string | null;
+}
+
+export interface AnsweredCard {
+  question: string;
+  text: string;
+  /** When it was answered (ms). */
+  at: number;
 }
 
 /** A message being replied to: its seq (the server quotes it from the transcript), and how the page labels it. */
@@ -95,6 +110,8 @@ let state: StoreState = {
   showLatest: {},
   clearing: {},
   sessionLookups: {},
+  answered: {},
+  waitOpen: null,
 };
 
 const listeners = new Set<() => void>();
@@ -618,6 +635,16 @@ export function focusPermission(requestId: string | null) {
 /** The request whose card the "Waiting on input" tab scrolls to when it shows (null: done). */
 export function focusWait(id: string | null) {
   set({ focusWaitId: id });
+}
+
+/** w6825: a question card's answer went through: its receipt and its "Sent" line read this. */
+export function noteAnswered(cardId: string, question: string, text: string) {
+  set((s) => ({ answered: { ...s.answered, [cardId]: { question, text, at: Date.now() } } }));
+}
+
+/** w6825: open this item's card in the Waiting on you list (null: the first one not answered). */
+export function openWait(key: string | null) {
+  set({ waitOpen: key });
 }
 
 /** Open the details of this sandbox or machine when its page shows (null: done). */

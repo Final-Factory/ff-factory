@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { Store } from './store.ts';
-import { promptText, reportClip, SessionManager, setQueryForTesting, type SessionHandle } from './sessions.ts';
+import { promptText, reportClip, SessionManager, setQueryForTesting, snapshotOf, type SessionHandle } from './sessions.ts';
 import { MachineManager, STANDING_CAP_NO_POOL, agentCap, type RemoteSession } from './machines.ts';
 import { Agents } from './agents.ts';
 import { SpendStore } from './spend.ts';
@@ -110,6 +110,7 @@ import {
   heldLegFor,
   putReport,
   w2371Setup,
+  untilTurns,
   timedLegRow,
   crossOwnerQuestion,
   toldPeople,
@@ -1009,7 +1010,10 @@ test("w2495: a report that waits on a person (w2443: \"waiting on lothsahn to cl
   const real = { kind: 'request' as const, ref: 'w2', what: 'w2 finishing', at: new Date(clock).toISOString(), by: 'dispatcher' };
   putRequests(store, [{ id: 'w2', status: 'active' }]);
   Object.assign(w, { status: 'blocked', blocked: inferred, alsoBlocked: [real], waitRecorded: key });
-  await until('Lothsahn’s turn ends', () => chat(LOTH).info.status === 'idle');
+  // w6885: every message to Lothsahn answered, not one idle status, and counted in loop turns (untilTurns): in w6869's run7
+  // on a loaded BEAST an 8.5 s block used up the 5 s while their queued fake turns still ran.
+  const lothDone = () => chat(LOTH).info.status === 'idle' && snapshotOf(chat(LOTH)).unanswered.length === 0;
+  await untilTurns('Lothsahn’s turns end', lothDone);
   chat(LOTH).lastFrom = 'human';
   const r = await call(loth, 'update_work', { id: 'w1', note: 'Paused. Go ahead.' });
   assert.match(r.text, new RegExp(`answers the \\[needs you\\] question: sent to its worker ${id}, which resumes with it .*; the wait on a portal deploy the ledger read from that worker's report is cleared by the answer \\(w2495\\), and it stays blocked on w2`));
@@ -1024,7 +1028,7 @@ test("w2495: a report that waits on a person (w2443: \"waiting on lothsahn to cl
   // 3. With only the inferred gate, the answer leaves it Working.
   Object.assign(w, { status: 'blocked', blocked: { ...inferred }, alsoBlocked: undefined, needsYou: { ...w.needsYou!, answered: undefined } });
   agents.waker.cancel(id);
-  await until('Lothsahn’s turn ends', () => chat(LOTH).info.status === 'idle');
+  await untilTurns('Lothsahn’s turns end', lothDone);
   chat(LOTH).lastFrom = 'human';
   await call(loth, 'update_work', { id: 'w1', note: 'Unpaused now.' });
   assert.deepEqual([w.status, w.blocked], ['active', undefined]);

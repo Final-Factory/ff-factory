@@ -1370,6 +1370,9 @@ test('w5577: unfiled handed-up follow-ups are sent again at 2 h, become one card
 
 test('w6581: the person’s orchestrator drops handed-up follow-ups with file_follow_ups drop and a reason: one item, then the rest, or all at once after the card', async (t) => {
   const { store, machines, sessions, dispatcher, chat, call, heard, o } = await setupOnMachine(t, {}, { sandboxes: ['alpha', 'beta'] });
+  // w6885: as in w5577 (w6852), the ledger's status question is a turn of its own; landing at the last drop or file, it
+  // keeps the request open. Not what this tests.
+  o.statusAskDelayMs = 3_600_000;
   const ben = chat(BEN).info;
   const clock = o as unknown as { now: () => Date };
   const m = store.machines.get('pc')!;
@@ -1380,7 +1383,8 @@ test('w6581: the person’s orchestrator drops handed-up follow-ups with file_fo
     assert.equal(s.isError, false, s.text);
     const wid = /Started agent (\w+)/.exec(s.text)![1];
     const info = store.sessions.get(wid)!;
-    await until('its first turn', () => info.status === 'idle');
+    // w6885: its turnEnd too, so that turn's end is not taken for the refusal's below.
+    await until('its first turn', () => info.status === 'idle' && turnEnded.has(wid), 60_000);
     const told = heard(ben.id, '[follow-ups to file]').length;
     await machines.hooks!.handlersFor(info, m).hand_up_requests!({
       items: [
@@ -1388,9 +1392,20 @@ test('w6581: the person’s orchestrator drops handed-up follow-ups with file_fo
         { title: `Record the ${name} roar set`, brief: `Record and mix twelve roar variations for the ${name}.` },
       ],
     });
-    await until('Ben’s orchestrator hears the briefs', () => heard(ben.id, '[follow-ups to file]').length === told + 1);
+    await until('Ben’s orchestrator hears the briefs', () => heard(ben.id, '[follow-ups to file]').length === told + 1, 60_000);
     sessions.events.emit('turnEnd', sessions.get(wid), `Design done, PR merged.\n\nDONE: ${id}\nLearned: nothing new`);
-    await new Promise((r) => setTimeout(r, 200));
+    // w6885: the refused DONE is told to the worker, a turn of its own. A drop or file while it runs finds the worker busy
+    // (Orchestrators.recheckDone), and nothing here tries again (the ledger sweep does not run): in w6869's run7 on a loaded
+    // BEAST that worker answered after the first drop, and the request never closed. So the drops come once that turn has
+    // ended (its turnEnd, counted from here on, and its idle status), as in w5577.
+    let answered = 0;
+    const count = (x: SessionHandle) => void (x.info.id === wid && answered++);
+    sessions.events.on('turnEnd', count);
+    try {
+      await until('the worker’s turn on its refused DONE to end', () => heard(wid, '[ledger] Your DONE was not accepted').length === 1 && answered > 0 && info.status === 'idle', 60_000);
+    } finally {
+      sessions.events.off('turnEnd', count);
+    }
     assert.notEqual(store.work.get(id)!.status, 'done');
     return id;
   };

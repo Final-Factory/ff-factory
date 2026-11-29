@@ -21,7 +21,24 @@ import type { Machine } from '../shared/types.ts';
 
 const GB = 1024 ** 3;
 const tmp = (name: string) => fs.mkdtempSync(path.join(os.tmpdir(), `w1070-${name}-`));
-const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+// w6869: git for Windows writes each new object to a tmp_obj file and renames it, and that rename opens the file for DELETE
+// once, with no retry (compat/mingw.c mingw_rename in v2.56.1.windows.1; its other refused renames are tried again after 0,
+// 1, 10, 20 and 40 ms). If another process has the new file open without FILE_SHARE_DELETE at that moment, the sharing
+// violation comes back as EACCES: "unable to write file .git/objects/7f/...: Permission denied" (BEAST, w6852's run4).
+// Nothing the test runs holds it (no indexer covers F:\ffw), so that one refusal is tried again here, the way git tries its
+// others. Any other failure, and this one past the last delay, still fails the test.
+const OBJECT_RENAME_REFUSED = /unable to write file \S*objects[\\/]\S+: Permission denied/;
+const git = (cwd: string, ...args: string[]) => {
+  for (const delay of [10, 100, 1000]) {
+    try {
+      return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+    } catch (e) {
+      if (!OBJECT_RENAME_REFUSED.test(String((e as { stderr?: string }).stderr))) throw e;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delay);
+    }
+  }
+  return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+};
 
 // ---------------------------------------------------------------- the stored paths
 

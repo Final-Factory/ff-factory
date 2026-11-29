@@ -158,10 +158,38 @@ export interface RunnersState {
   ended: { pid: number; root: string; args: string; at: string }[];
 }
 
+/**
+ * w6837: the game repo's ci-park job-started hook (scripts/bench/install_ci_runner_hook.sh) runs a SNAPSHOT of
+ * bench_queue.py copied into <runner>/bench-hook/ when it was installed, and nothing refreshes it. A copy from before
+ * w5545 (game repo f64dd40a91, 2026-11-25) looks for tickets in <root>/tmp/bench.lock, while the daemon keeps them in
+ * <root>/daemon/bench.queue: it finds none and parks no job. Measured on BEAST 2026-11-28 (w6841): both runners' copies
+ * were from 11-08 and read F:\ffw\tmp\bench.lock, which does not exist. A copy that knows the moved queue names it.
+ */
+export const HOOK_COPY = path.join('bench-hook', 'bench_queue.py');
+export function readHookCopy(root: string): string | undefined {
+  try {
+    return fs.readFileSync(path.join(root, HOOK_COPY), 'utf8');
+  } catch {
+    return undefined;
+  }
+}
+export function staleHook(text: string | undefined): boolean {
+  if (text === undefined) return false; // no hook installed: nothing to warn about here
+  return !/["']daemon["']\s*,\s*["']bench\.queue["']/.test(text) && !/["']benchLock["']/.test(text);
+}
+
 export interface BenchRunnersDeps {
   /** The timed run holding this machine's lock (its ticket and owner pid), or undefined. */
   holder(): { ticket: string; ownerPid?: number } | undefined;
   procs(): Promise<Proc[]>;
+  /**
+   * w6837: an uncached process listing for the check right after a pause. procs() is the daemon's listing cached up to
+   * 5 s (machine/sandboxes.ts), so the recheck it feeds can miss a job taken in that instant; warn-only for now: a
+   * disagreement is logged, nothing more.
+   */
+  freshProcs?(): Promise<Proc[]>;
+  /** w6837: the runner's ci-park hook copy of bench_queue.py (<root>/bench-hook/bench_queue.py), undefined when absent. */
+  hook?(root: string): string | undefined;
   /** Send a signal (on Windows SIGSTOP and SIGCONT suspend and resume); answers why it could not be sent, nothing when sent. */
   signal(pid: number, sig: 'SIGSTOP' | 'SIGCONT' | 'SIGTERM'): string | void | Promise<string | void>;
   /** The tail of a runner's listener log (readListenerLog), undefined when it cannot be read. */
@@ -197,6 +225,8 @@ export class BenchRunners {
   private freeLooks = 0;
   /** Listeners already said to be held this turn, and why (one line per reason, not one every 5 s). */
   private heldSaid = new Map<number, string>();
+  /** w6837: runner roots whose stale hook copy was warned about this ticket. */
+  private hookSaid = new Set<string>();
 
   constructor(d: BenchRunnersDeps) {
     this.d = d;
@@ -251,10 +281,30 @@ export class BenchRunners {
     if (this.st.ticket !== h.ticket) {
       this.d.log(`bench runners: ${h.ticket} granted: pausing this machine's idle CI runners and ending CI leftovers until it ends (w3112)`);
       this.st = { ticket: h.ticket, paused: this.st.paused, ended: [] };
+      this.hookSaid.clear();
       changed = true;
     }
     let procs = await this.d.procs();
     let c = runnerCensus(procs, h.ownerPid);
+    if (this.d.hook) {
+      for (const l of c.listeners) {
+        if (this.hookSaid.has(l.root) || this.d.opsRunner?.(l.root)) continue;
+        this.hookSaid.add(l.root);
+        let text: string | undefined;
+        try {
+          text = this.d.hook(l.root);
+        } catch {
+          continue;
+        }
+        if (text === undefined) {
+          // w6840 (LothDesktop, 2026-11-29): a runner busy when the ticket opened is never paused; with no hook it took
+          // the next queued job 1 s after its own ended, inside the hold. Only the hook parks a job that starts then.
+          this.d.log(`bench runners: warn: runner ${l.root} has no ci-park hook (${HOOK_COPY}): a job it takes during ${h.ticket} (one starting as a busy runner's job ends) is not parked: install it with the game repo's scripts/bench/install_ci_runner_hook.sh (w6837)`);
+        } else if (staleHook(text)) {
+          this.d.log(`bench runners: warn: runner ${l.root}'s ci-park hook copy (${HOOK_COPY}) predates the moved bench queue (w5545) and parks no job during ${h.ticket}: reinstall it with the game repo's scripts/bench/install_ci_runner_hook.sh (w6837)`);
+        }
+      }
+    }
     const live = new Set(c.listeners.map((l) => l.pid));
     const kept = this.st.paused.filter((p) => live.has(p.pid));
     if (kept.length !== this.st.paused.length) changed = true;
@@ -290,6 +340,7 @@ export class BenchRunners {
       // A listener that took a job in the instant it was paused would hold that job's lock unrenewed: continue it.
       procs = await this.d.procs();
       c = runnerCensus(procs, h.ownerPid);
+      const left: typeof stopped = [];
       for (const l of stopped) {
         // a stopped listener writes no more: a job line its log gained since the look was written before the pause. w3698:
         // only a line written since the look counts; a job line older than STALE_JOB_MS that holdsJob let through is the
@@ -304,6 +355,22 @@ export class BenchRunners {
         this.st.paused.push({ pid: l.pid, root: l.root, at: now });
         this.d.log(`bench runners: runner ${l.root} (listener pid ${l.pid}) paused for ${h.ticket}: it takes no CI job until the turn ends`);
         changed = true;
+        left.push(l);
+      }
+      // w6837 warn-only: procs() is cached up to 5 s, so the check above can miss a job taken as the pause landed. An
+      // uncached listing is read only now, after every continue above (w6845: awaiting it first kept a listener that took
+      // a job suspended for the listing, up to 60 s on a slow WMI), and a miss is logged; the enforce step continues it.
+      if (left.length && this.d.freshProcs) {
+        try {
+          const fresh = runnerCensus(await this.d.freshProcs(), h.ownerPid);
+          for (const l of left) {
+            if (fresh.listeners.find((x) => x.pid === l.pid)?.busy) {
+              this.d.log(`bench runners: warn: runner ${l.root} (listener pid ${l.pid}) runs a job a fresh listing shows and the cached one missed (w6837): left paused (warn-only)`);
+            }
+          }
+        } catch (e) {
+          this.d.log(`bench runners: warn: the fresh listing for the check after a pause failed (w6837): ${(e as Error).message ?? e}`);
+        }
       }
     }
     const busy = new Set(c.workers.map((w) => w.root));
