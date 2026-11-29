@@ -1,6 +1,8 @@
 /**
- * A worker's token for live Windows tests (toolsLabelsWin.test.ts w5717, sharedLock.test.ts w5615): LOWRUN, a PowerShell
- * launcher, and lowRunner, which runs one cmd.exe line through it. Not a test file: imported by them.
+ * A worker's token for live Windows tests (toolsLabelsWin.test.ts w5717, sharedLock.test.ts w5615) and the rollout's check that
+ * Low agents can run the agent node (agentNode.ts, w6865): LOWRUN, a PowerShell
+ * launcher (its third argument, optional, the folder the command starts in), and lowRunner, which runs one cmd.exe line
+ * through it. Not a test file: imported by them.
  */
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -13,7 +15,7 @@ import path from 'node:path';
  * (run 45641049172: the runner's Low copy of node renamed tools\node under a Medium tools); no worker holds them
  * (LothDesktop, measured: Administrators deny-only, SeChangeNotify the only privilege). Stdout and stderr go to one file.
  */
-export const LOWRUN = `param([string]$CmdFile, [string]$OutFile)
+export const LOWRUN = `param([string]$CmdFile, [string]$OutFile, [string]$Dir = '')
 Add-Type -TypeDefinition @"
 using System; using System.IO; using System.Text; using System.Runtime.InteropServices;
 public static class LowRun {
@@ -35,7 +37,7 @@ public static class LowRun {
   static void Ok(bool b, string what) { if (!b) throw new Exception(what + " failed: " + Marshal.GetLastWin32Error()); }
   // A worker's token: this one's with every privilege but SeChangeNotify removed, Administrators deny-only (as in a
   // signed-in person's filtered token) and the Low label. Its stdout and stderr go to one file opened here.
-  public static int Run(string cmdline, string outFile) {
+  public static int Run(string cmdline, string outFile, string dir) {
     IntPtr tok, rtok, admins, low;
     Ok(OpenProcessToken(GetCurrentProcess(), 0x2 | 0x8 | 0x1 | 0x80, out tok), "OpenProcessToken");
     Ok(ConvertStringSidToSidW("S-1-5-32-544", out admins), "ConvertStringSidToSid");
@@ -49,7 +51,7 @@ public static class LowRun {
       Ok(SetHandleInformation(h, 1, 1), "SetHandleInformation");
       SI si = new SI(); si.cb = Marshal.SizeOf(typeof(SI)); si.flags = 0x100; si.hout = h; si.herr = h;
       PI pi;
-      Ok(CreateProcessAsUserW(rtok, null, new StringBuilder(cmdline), IntPtr.Zero, IntPtr.Zero, true, 0x08000000, IntPtr.Zero, null, ref si, out pi), "CreateProcessAsUser");
+      Ok(CreateProcessAsUserW(rtok, null, new StringBuilder(cmdline), IntPtr.Zero, IntPtr.Zero, true, 0x08000000, IntPtr.Zero, string.IsNullOrEmpty(dir) ? null : dir, ref si, out pi), "CreateProcessAsUser");
       WaitForSingleObject(pi.hp, 120000);
       int code; GetExitCodeProcess(pi.hp, out code);
       CloseHandle(pi.hp); CloseHandle(pi.ht);
@@ -58,7 +60,7 @@ public static class LowRun {
   }
 }
 "@
-exit [LowRun]::Run([IO.File]::ReadAllText($CmdFile), $OutFile)
+exit [LowRun]::Run([IO.File]::ReadAllText($CmdFile), $OutFile, $Dir)
 `;
 
 /**

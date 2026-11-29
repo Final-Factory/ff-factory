@@ -26,10 +26,18 @@ const PROBES: Probes = {
   usage: async () => ({ account: {}, reply: { rate_limits_available: false } }),
 };
 
-const until = async (what: string, cond: () => boolean, ms = 20_000) => {
+// w6852: 60 s, not 20: each wait is for a step the daemon takes by itself, and BEAST's machine-wide stalls run 25-50 s
+// (w6834 run 5: "the heartbeat ran 25 s late" while this file waited for 'online'). A stall past the deadline also wakes
+// this poll's timer before the link's messages that came meanwhile are read (node runs timers before I/O), so they are
+// read (setImmediate runs after the I/O phase) and the condition looked at once more before it gives up.
+const until = async (what: string, cond: () => boolean, ms = 60_000) => {
   const end = Date.now() + ms;
   while (!cond()) {
-    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
+    if (Date.now() > end) {
+      await new Promise((r) => setImmediate(r));
+      if (cond()) return;
+      throw new Error(`timed out waiting for ${what}`);
+    }
     await new Promise((r) => setTimeout(r, 25));
   }
 };
@@ -328,7 +336,8 @@ test('w1596: a restart over the link answers, then the daemon exits for its supe
   const s = await setup(t);
   await until('online', () => s.mm.canLink('mx'));
   await s.mm.linkControl('mx', 'restart');
-  await until('the daemon exits', () => s.exits.length === 1, 3000);
+  // w6852: the file's deadline, not 3 s: the exit is a 300 ms timer after the answer (selfUpdate.ts), which a stall holds.
+  await until('the daemon exits', () => s.exits.length === 1);
 
   s.d.selfUpdate.deps.launch = async (spec) => {
     s.launched.push(spec);

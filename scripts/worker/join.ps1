@@ -182,7 +182,7 @@ function Get-MachineFacts([string]$root) {
 function Find-ExistingInstall([string]$root) {
     $marks = @('root.json', 'moved.json', 'root-move.json')
     if ($root) {
-        foreach ($m in $marks) { if (Test-Path -LiteralPath (Join-Path $root $m)) { return $root } }
+        foreach ($m in $marks) { if (Test-Path -LiteralPath (Join-Path $root $m)) { return (Get-InstalledRoot $root) } }
         return $null
     }
     if (-not $script:OnWindows) { return $null }
@@ -190,7 +190,21 @@ function Find-ExistingInstall([string]$root) {
     if (-not $t) { return $null }
     $found = Get-RootFromTaskArguments ([string]$t.Actions[0].Arguments)
     if (-not $found) { return $null }
-    foreach ($m in $marks) { if (Test-Path -LiteralPath (Join-Path $found $m)) { return $found } }
+    foreach ($m in $marks) { if (Test-Path -LiteralPath (Join-Path $found $m)) { return (Get-InstalledRoot $found) } }
+    return $null
+}
+
+# A root whose install stopped before its daemon was set up (w58, cassidy-pc: the clone failed) has no daemon.json, so an
+# update of it can only fail ("this root's daemon was never installed"): a new join installs over it instead. The daemon is
+# in the root, or in the host folder that keeps it beside a Dev Drive (root.json's devDrive.host). A move under way
+# (root-move.json) stays an install.
+function Get-InstalledRoot([string]$root) {
+    if (Test-Path -LiteralPath (Join-Path $root 'root-move.json')) { return $root }
+    if (Test-Path -LiteralPath (Join-Path $root 'daemon\daemon.json')) { return $root }
+    $hostDir = ''
+    try { $hostDir = [string]((Get-Content -Raw -LiteralPath (Join-Path $root 'root.json') | ConvertFrom-Json).devDrive.host) } catch { }
+    if ($hostDir -and (Test-Path -LiteralPath (Join-Path $hostDir 'daemon\daemon.json'))) { return $root }
+    Say "$root holds an install that never finished (no daemon set up there): joining afresh, which installs over it."
     return $null
 }
 
