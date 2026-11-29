@@ -17,7 +17,7 @@ import { cloneRepo, credentialId, daemonJson, mergePath, planUpdate, plistPathOf
 import { slotsPointer } from '../machine/unitySlots.ts';
 import { tmpDir } from '../server/testTmp.ts';
 import { adminFromProbe, authorizeIn, authorizedKeysFile, fetchPortalKey, inAdministrators, keyBlob, parseKeyscan, registerSsh, revokeIn, tailnetNameOf, withAuthorizedKey, withoutAuthorizedKey } from './worker/portalSsh.ts';
-import { applyDaemonTmpdirSetting, daemonTmpdirFlag, applyToolsDiskLock, toolsDiskLockFlag, applyWinCiFirst, winCiFirstFlag, applyRunnerPriority, runnerPriorityFlag, applyHostRestage, hostRestageFlag, applyLongRuns, longRunsFlag, applyLiveRunGuard, liveRunGuardFlag, applyReadLog, applySlotFence, readLogFlag, slotFenceFlag, applyEditorGitPackages, editorGitPackagesFlag, applyEditorTmpdir, applyMediumAgentFolders, applyPathFence, applyStoreLock, applySharedLock, applyTranscriptLock, applyWorkerCaps, applyWorkerFence, dropStaleSlotsNote, cloneEnv, keepRepoAuth, repoIsPrivate, rootState, devDriveFailure, editorTmpdirFlag, exec, main, manifestFor, mediumAgentFoldersFlag, pathFenceFlag, runElevatedSteps, storeLockFlag, sharedLockFlag, transcriptLockFlag, workerCapsFlag, workerFenceFlag, workerFenceLine } from './worker/worker.ts';
+import { applyDaemonTmpdirSetting, daemonTmpdirFlag, applyToolsDiskLock, toolsDiskLockFlag, applyWinCiFirst, winCiFirstFlag, applyRunnerPriority, runnerPriorityFlag, applyHostRestage, hostRestageFlag, applyLongRuns, longRunsFlag, applyLiveRunGuard, liveRunGuardFlag, applyReadLog, applySlotFence, readLogFlag, slotFenceFlag, applyEditorGitPackages, editorGitPackagesFlag, applyEditorTmpdir, applyMediumAgentFolders, applyPathFence, applyStoreLock, applySharedLock, applyTranscriptLock, applyWorkerCaps, applyWorkerFence, dropStaleSlotsNote, cloneEnv, keepRepoAuth, repoIsPrivate, rootState, devDriveFailure, editorTmpdirFlag, exec, main, manifestFor, mediumAgentFoldersFlag, pathFenceFlag, runElevatedSteps, storeLockFlag, sharedLockFlag, transcriptLockFlag, workerCapsFlag, workerFenceFlag, workerFenceLine, ELEVATE_STRICT_PS } from './worker/worker.ts';
 
 const TOKEN = `ffm_lothdesktop_${'A'.repeat(43)}`;
 const OPTS = { root: 'D:\\work\\ffw', portalUrl: 'https://portal.example', maxSandboxes: 3, maxAgentsPerSandbox: 2, maxUnity: 2 };
@@ -1301,4 +1301,14 @@ test('w6000: worker update --daemon-tmpdir writes daemonTmpdir to daemon.json on
   assert.equal(daemonTmpdirFlag('off'), 'off');
   assert.throws(() => daemonTmpdirFlag('yes'), /--daemon-tmpdir is on or off/);
   assert.throws(() => daemonTmpdirFlag(''), /--daemon-tmpdir is on or off/);
+});
+
+test('w6665: the strict RunAs launch of an install_helpers update never exits 0 when Start-Process fails (the old one did)', { skip: process.platform !== 'win32' && 'Windows only' }, async () => {
+  // A missing exe fails Start-Process the way a declined prompt does (a terminating error at the -ErrorAction Stop launch),
+  // and needs nobody to click: the old form's `exit $p.ExitCode` with $p null exited 0 and the update called it done.
+  const env = { ...process.env, FFW_NODE: path.join(os.tmpdir(), 'ffw-w6665-no-such.exe'), FFW_ARGS: 'x' };
+  const strict = await exec('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ELEVATE_STRICT_PS], { env, timeoutMs: 60_000 });
+  assert.equal(strict.code, 1223, `${strict.stdout}${strict.stderr}`);
+  const old = await exec('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', '$p = Start-Process $env:FFW_NODE -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList $env:FFW_ARGS; exit $p.ExitCode'], { env, timeoutMs: 60_000 });
+  assert.equal(old.code, 0, 'the default form is unchanged (and is why strict exists)');
 });

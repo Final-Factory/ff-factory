@@ -1688,7 +1688,10 @@ function firewallArgs(action: 'add' | 'remove', l: Layout, slots: number, editor
 export type ElevatedStep = { kind: 'firewall'; args: string[] } | { kind: 'authorize-key'; file: string; line: string } | { kind: 'revoke-key'; file: string; blob: string } | { kind: 'dev-drive'; args: string[] };
 
 /** Run the steps in this process when it is elevated, else in an elevated copy of this script (one prompt). Returns its log. */
-async function elevatedSteps(steps: ElevatedStep[], timeoutMs?: number): Promise<string> {
+/** w6665: the RunAs launch for an install_helpers update: a failed or declined Start-Process exits 1223 (ERROR_CANCELLED), never 0. */
+export const ELEVATE_STRICT_PS = 'try { $p = Start-Process $env:FFW_NODE -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList $env:FFW_ARGS -ErrorAction Stop } catch { exit 1223 }; if (-not $p) { exit 1223 }; exit $p.ExitCode';
+
+async function elevatedSteps(steps: ElevatedStep[], timeoutMs?: number, strict = false): Promise<string> {
   if (!steps.length) return '';
   const tag = `${process.pid}-${crypto.randomUUID().slice(0, 8)}`;
   const log = path.join(os.tmpdir(), `ff-worker-elevated-${tag}.log`);
@@ -1702,12 +1705,17 @@ async function elevatedSteps(steps: ElevatedStep[], timeoutMs?: number): Promise
       // Start-Process -Verb RunAs takes one argument string; it reaches PowerShell through the environment, unquoted by no shell.
       const args = [...process.execArgv, path.join(SRC, 'scripts', 'worker', 'worker.ts'), 'elevated', '--steps', file, '--log', log];
       const line = args.map((a) => (/[\s;]/.test(a) ? `"${a}"` : a)).join(' ');
-      const r = await exec('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', '$p = Start-Process $env:FFW_NODE -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList $env:FFW_ARGS; exit $p.ExitCode'], { env: { ...process.env, FFW_NODE: process.execPath, FFW_ARGS: line }, ...(timeoutMs ? { timeoutMs } : {}) });
+      // w6665: strict (an install_helpers update) counts a declined prompt as declined: without -ErrorAction Stop a failed
+      // Start-Process leaves $p null and `exit $p.ExitCode` exits 0 (measured, a missing exe: exit 0), so it looked done.
+      const launch = strict ? ELEVATE_STRICT_PS : '$p = Start-Process $env:FFW_NODE -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList $env:FFW_ARGS; exit $p.ExitCode';
+      const r = await exec('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', launch], { env: { ...process.env, FFW_NODE: process.execPath, FFW_ARGS: line }, ...(timeoutMs ? { timeoutMs } : {}) });
       code = r.code ?? 1;
       out = `${r.stderr}${r.stdout}`;
     }
     const text = fs.existsSync(log) ? fs.readFileSync(log, 'utf8') : '';
     if (code !== 0) throw new Error(`the administrator step failed or was declined (${code}): ${(text || out).trim().slice(-600)}`);
+    // w6665: every step writes its log; an empty one under strict means the elevated half never ran.
+    if (strict && !text.trim()) throw new Error(`the administrator step did not run (no log): ${out.trim().slice(-600)}`);
     return text.trim();
   } finally {
     fs.rmSync(file, { force: true });
@@ -2012,7 +2020,10 @@ export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'pre
 
   // 5. The portal's key (w568): fetched with this machine's credential; on Windows an admin account's goes in the shared
   //    administrators_authorized_keys, in the one administrator step below, any other account's in its own file now.
-  const key = await portalKeyPlan(o, f.probe.home);
+  // w6665: an install_helpers update never fails on the key: a failed probe is a warning and no key.
+  const key = o.installHelpers
+    ? await portalKeyPlan(o, f.probe.home).catch((e: Error) => ({ skip: `WARNING: install helpers (w6665): ${e.message}` }))
+    : await portalKeyPlan(o, f.probe.home);
   const steps: ElevatedStep[] = [];
   let keyExisted: boolean | undefined;
   if ('skip' in key) say(`The portal's ssh key: not added (${key.skip}).`);
@@ -2062,7 +2073,7 @@ export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'pre
     let text = '';
     if (o.installHelpers) {
       try {
-        text = await elevatedSteps(steps, 5 * 60_000);
+        text = await elevatedSteps(steps, 5 * 60_000, true);
       } catch (e) {
         say(`WARNING: install helpers (w6665): not added (${(e as Error).message}); the update carries on, and root.json lists them as before.`);
         putBack();
@@ -3467,6 +3478,8 @@ export async function main(argv = process.argv.slice(2)) {
     const readLog = flags.has('read-log') ? readLogFlag('') : readLogFlag(opts['read-log']);
     const editorGitPackages = flags.has('editor-git-packages') ? editorGitPackagesFlag('') : editorGitPackagesFlag(opts['editor-git-packages']);
     const slotFence = flags.has('slot-fence') ? slotFenceFlag('') : slotFenceFlag(opts['slot-fence']);
+    // w6665: the helpers it adds are Windows' (firewall groups, player-slot file, administrators_authorized_keys).
+    if (flags.has('install-helpers') && process.platform !== 'win32') throw new Error('--install-helpers: Windows only');
     await update(opts.root, {
       maxSandboxes: opt('max-sandboxes'),
       maxAgentsPerSandbox: opt('max-agents-per-sandbox'),
