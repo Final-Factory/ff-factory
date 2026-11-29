@@ -29,6 +29,8 @@ on:
       - 'scripts/updatePath.test.ts'
       - 'server/agentTools.test.ts'
       - 'scripts/worker/join.cmd'
+      - 'scripts/worker/elevate.test.ts'
+      - 'scripts/worker/elevate.ts'
       - 'server/cleanup.test.ts'
       - 'server/cleanup.ts'
       - 'server/agentTools.ts'

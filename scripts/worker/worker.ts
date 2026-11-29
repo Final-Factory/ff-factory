@@ -44,6 +44,7 @@ import { daemonNodePinLine } from '../../shared/machineBaseline.ts';
 import { NODE_GROUP, agentNodeDir, agentNodeExe, ensureAgentNode, ensureDaemonNode, firewallCheckScript, parseFirewallCheck } from '../../server/agentNode.ts';
 import { ADMIN_PROBE_PS, aclArgs, adminFromProbe, authorizeIn, authorizedKeysFile, fetchPortalKey, hostnameFallback, keyBlob, parseKeyscan, registerSsh, revokeIn, tailnetNameOf, tailscaleCandidates } from './portalSsh.ts';
 import { isLink, removeLink } from '../../server/fsLink.ts';
+import { ELEVATE_PS, ELEVATE_STRICT_PS } from './elevate.ts';
 
 export const LAYOUT_VERSION = 1;
 export const DEFAULT_REPO = 'https://github.com/Final-Factory/FinalFactory.git';
@@ -1688,9 +1689,6 @@ function firewallArgs(action: 'add' | 'remove', l: Layout, slots: number, editor
 export type ElevatedStep = { kind: 'firewall'; args: string[] } | { kind: 'authorize-key'; file: string; line: string } | { kind: 'revoke-key'; file: string; blob: string } | { kind: 'dev-drive'; args: string[] };
 
 /** Run the steps in this process when it is elevated, else in an elevated copy of this script (one prompt). Returns its log. */
-/** w6665: the RunAs launch for an install_helpers update: a failed or declined Start-Process exits 1223 (ERROR_CANCELLED), never 0. */
-export const ELEVATE_STRICT_PS = 'try { $p = Start-Process $env:FFW_NODE -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList $env:FFW_ARGS -ErrorAction Stop } catch { exit 1223 }; if (-not $p) { exit 1223 }; exit $p.ExitCode';
-
 async function elevatedSteps(steps: ElevatedStep[], timeoutMs?: number, strict = false): Promise<string> {
   if (!steps.length) return '';
   const tag = `${process.pid}-${crypto.randomUUID().slice(0, 8)}`;
@@ -1707,7 +1705,7 @@ async function elevatedSteps(steps: ElevatedStep[], timeoutMs?: number, strict =
       const line = args.map((a) => (/[\s;]/.test(a) ? `"${a}"` : a)).join(' ');
       // w6665: strict (an install_helpers update) counts a declined prompt as declined: without -ErrorAction Stop a failed
       // Start-Process leaves $p null and `exit $p.ExitCode` exits 0 (measured, a missing exe: exit 0), so it looked done.
-      const launch = strict ? ELEVATE_STRICT_PS : '$p = Start-Process $env:FFW_NODE -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList $env:FFW_ARGS; exit $p.ExitCode';
+      const launch = strict ? ELEVATE_STRICT_PS : ELEVATE_PS;
       const r = await exec('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', launch], { env: { ...process.env, FFW_NODE: process.execPath, FFW_ARGS: line }, ...(timeoutMs ? { timeoutMs } : {}) });
       code = r.code ?? 1;
       out = `${r.stderr}${r.stdout}`;
