@@ -168,6 +168,7 @@ static class FfReadLog
     {
         if (args.Length < 1) { Say("{\"event\":\"error\",\"why\":\"usage: ffreadlog <session name> [stop] | --selftest\"}"); return 1; }
         if (args[0] == "--selftest") return SelfTest();
+        if (args[0] == "--serve") return Serve(args);
         string name = args[0];
         if (args.Length > 1 && args[1] == "stop") { Stop(name); return 0; }
         if (IntPtr.Size != 8) { Say("{\"event\":\"error\",\"why\":\"64-bit only\"}"); return 1; }
@@ -1105,6 +1106,179 @@ static class FfReadLog
             else b.Append(c);
         }
         return b.ToString();
+    }
+
+    // w6599 (lothsahn, 2026-11-29: "Run only the read-log helper elevated, as its own task, from a folder only admins can
+    // write"): `--serve <session> <daemon's SID>` runs as SYSTEM from the FFFactoryReadLog task, the exe in the installer's
+    // admin-only folder. It serves one client at a time on \\.\pipe\<session>, which only that SID (and SYSTEM) may open, at
+    // Medium or above (the label's No-Write-Up: a Low worker cannot write it), local clients only. Each connection gets a fresh
+    // `ffreadlog <session>` child (SYSTEM too, so it may enable the kernel providers), and the pipe carries its stdin and stdout
+    // byte for byte after one hello line, so the daemon speaks the lines it speaks to its own child. The client gone, the child's
+    // stdin closes and it stops its session; the child gone, the client is let go. Nothing it reads from the client is run:
+    // the child takes only its allow, exact, work and roots lines.
+    public const int PROTOCOL = 1;
+    const uint PIPE_ACCESS_DUPLEX = 3, FILE_FLAG_OVERLAPPED = 0x40000000, FILE_FLAG_FIRST_PIPE_INSTANCE = 0x00080000, PIPE_REJECT_REMOTE_CLIENTS = 8;
+    const int ERROR_IO_PENDING = 997, ERROR_PIPE_CONNECTED = 535;
+    [StructLayout(LayoutKind.Sequential)] struct SecurityAttributes { public int nLength; public IntPtr lpSecurityDescriptor; public int bInheritHandle; }
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr CreateNamedPipeW(string name, uint openMode, uint pipeMode, uint maxInstances, uint outSize, uint inSize, uint timeout, ref SecurityAttributes sa);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool ConnectNamedPipe(IntPtr pipe, IntPtr overlapped);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool ReadFile(IntPtr h, IntPtr buf, uint len, IntPtr read, IntPtr overlapped);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool WriteFile(IntPtr h, IntPtr buf, uint len, IntPtr written, IntPtr overlapped);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool GetOverlappedResult(IntPtr h, IntPtr overlapped, out uint n, bool wait);
+    [DllImport("kernel32.dll")] static extern bool CancelIoEx(IntPtr h, IntPtr overlapped);
+    [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr mem);
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool ConvertStringSecurityDescriptorToSecurityDescriptorW(string sddl, uint revision, out IntPtr sd, IntPtr size);
+
+    /** The pipe's security: SYSTEM all, the daemon's SID read and write, nobody else; a Medium label with No-Write-Up. */
+    public static string PipeSddl(string sid)
+    {
+        return "D:P(A;;GA;;;SY)(A;;GRGW;;;" + sid + ")S:(ML;;NW;;;ME)";
+    }
+
+    static int Serve(string[] args)
+    {
+        if (args.Length < 3 || !System.Text.RegularExpressions.Regex.IsMatch(args[2], "^S-1-[0-9]+(-[0-9]+)+$") || !System.Text.RegularExpressions.Regex.IsMatch(args[1], "^[A-Za-z0-9._-]+$"))
+        {
+            Console.Error.WriteLine("usage: ffreadlog --serve <session name> <the daemon account's SID>");
+            return 1;
+        }
+        string name = args[1], sid = args[2];
+        string self = System.Diagnostics.Process.GetCurrentProcess().MainModule.FileName;
+        for (;;)
+        {
+            IntPtr sd;
+            if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(PipeSddl(sid), 1, out sd, IntPtr.Zero)) { Console.Error.WriteLine("bad security descriptor: " + Marshal.GetLastWin32Error()); return 2; }
+            SecurityAttributes sa = new SecurityAttributes();
+            sa.nLength = Marshal.SizeOf(typeof(SecurityAttributes));
+            sa.lpSecurityDescriptor = sd;
+            IntPtr h = CreateNamedPipeW("\\\\.\\pipe\\" + name, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_REJECT_REMOTE_CLIENTS, 1, 65536, 65536, 0, ref sa);
+            LocalFree(sd);
+            // taken (another server, or a squatter, which the daemon's version check then refuses): tried again
+            if (h == new IntPtr(-1)) { Thread.Sleep(5000); continue; }
+            try
+            {
+                if (WaitClient(h)) Relay(h, self, name);
+            }
+            catch
+            {
+                // one client's trouble never ends the server
+            }
+            finally
+            {
+                CloseHandle(h);
+            }
+        }
+    }
+
+    static IntPtr NewOverlapped(ManualResetEvent ev)
+    {
+        IntPtr ov = Marshal.AllocHGlobal(32);
+        for (int i = 0; i < 32; i += 8) Marshal.WriteInt64(ov, i, 0);
+        Marshal.WriteIntPtr(ov, 24, ev.SafeWaitHandle.DangerousGetHandle());
+        return ov;
+    }
+
+    static bool WaitClient(IntPtr h)
+    {
+        using (ManualResetEvent ev = new ManualResetEvent(false))
+        {
+            IntPtr ov = NewOverlapped(ev);
+            try
+            {
+                if (ConnectNamedPipe(h, ov)) return true;
+                int e = Marshal.GetLastWin32Error();
+                if (e == ERROR_PIPE_CONNECTED) return true;
+                if (e != ERROR_IO_PENDING) return false;
+                uint n;
+                return GetOverlappedResult(h, ov, out n, true);
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(ov);
+            }
+        }
+    }
+
+    /** One read or write on the overlapped pipe, each with its own OVERLAPPED, so a read and a write may wait at once. -1: gone. */
+    static int PipeIo(IntPtr h, byte[] buf, int len, bool write)
+    {
+        using (ManualResetEvent ev = new ManualResetEvent(false))
+        {
+            IntPtr ov = NewOverlapped(ev);
+            GCHandle pin = GCHandle.Alloc(buf, GCHandleType.Pinned);
+            try
+            {
+                bool ok = write ? WriteFile(h, pin.AddrOfPinnedObject(), (uint)len, IntPtr.Zero, ov) : ReadFile(h, pin.AddrOfPinnedObject(), (uint)len, IntPtr.Zero, ov);
+                if (!ok && Marshal.GetLastWin32Error() != ERROR_IO_PENDING) return -1;
+                uint n;
+                if (!GetOverlappedResult(h, ov, out n, true)) return -1;
+                return (int)n;
+            }
+            finally
+            {
+                pin.Free();
+                Marshal.FreeHGlobal(ov);
+            }
+        }
+    }
+
+    static bool PipeWrite(IntPtr h, byte[] buf, int len)
+    {
+        byte[] rest = buf;
+        while (len > 0)
+        {
+            int n = PipeIo(h, rest, len, true);
+            if (n <= 0) return false;
+            len -= n;
+            if (len > 0) { byte[] next = new byte[len]; Buffer.BlockCopy(rest, n, next, 0, len); rest = next; }
+        }
+        return true;
+    }
+
+    static void Relay(IntPtr h, string self, string name)
+    {
+        byte[] hello = new UTF8Encoding(false).GetBytes("{\"event\":\"hello\",\"protocol\":" + PROTOCOL + "}\n");
+        if (!PipeWrite(h, hello, hello.Length)) return;
+        System.Diagnostics.ProcessStartInfo si = new System.Diagnostics.ProcessStartInfo(self, "\"" + name + "\"");
+        si.UseShellExecute = false;
+        si.RedirectStandardInput = true;
+        si.RedirectStandardOutput = true;
+        si.CreateNoWindow = true;
+        si.EnvironmentVariables.Remove("FFREADLOG_TRACE");
+        using (System.Diagnostics.Process child = System.Diagnostics.Process.Start(si))
+        {
+            System.IO.Stream childOut = child.StandardOutput.BaseStream, childIn = child.StandardInput.BaseStream;
+            Thread up = new Thread(() =>
+            {
+                byte[] b = new byte[16384];
+                try
+                {
+                    int n;
+                    while ((n = childOut.Read(b, 0, b.Length)) > 0) if (!PipeWrite(h, b, n)) break;
+                }
+                catch
+                {
+                    // the child's stdout broke: as its end
+                }
+                // the child is gone (or the client): the read below is woken, and the client let go
+                CancelIoEx(h, IntPtr.Zero);
+            });
+            up.IsBackground = true;
+            up.Start();
+            byte[] buf = new byte[16384];
+            try
+            {
+                int n;
+                while ((n = PipeIo(h, buf, buf.Length, false)) > 0) { childIn.Write(buf, 0, n); childIn.Flush(); }
+            }
+            catch
+            {
+                // the child's stdin broke: it is going
+            }
+            try { childIn.Close(); } catch { }
+            if (!child.WaitForExit(30000)) try { child.Kill(); } catch { }
+            up.Join(5000);
+        }
     }
 
     static void Say(string json)

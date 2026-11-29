@@ -52,6 +52,9 @@ import { ADMIN_PROBE_PS, aclArgs, adminFromProbe, authorizeIn, authorizedKeysFil
 import { isLink, removeLink } from '../../server/fsLink.ts';
 import { ELEVATE_PS, ELEVATE_STRICT_PS } from './elevate.ts';
 import { clearHelperAsk, helperAskDecision, noteHelperDeclined, readHelperAsks } from './helperAsks.ts';
+import { installReadLogTask, readLogTaskDir, removeReadLogTask } from './readLogTask.ts';
+import { READ_LOG_TASK } from '../../machine/readLog.ts';
+import { csHelper } from '../../machine/workerCaps.ts';
 
 export const LAYOUT_VERSION = 1;
 export const DEFAULT_REPO = 'https://github.com/Final-Factory/FinalFactory.git';
@@ -112,7 +115,7 @@ export const anchorOf = (m: Pick<Manifest, 'devDrive'> | undefined) => (m?.devDr
 
 /** What the uninstall removes besides the root, recorded as the install makes it. */
 export interface OutsideItem {
-  kind: 'task' | 'launchagent' | 'systemd-unit' | 'firewall-group' | 'file' | 'authorized-key' | 'dev-drive';
+  kind: 'task' | 'launchagent' | 'systemd-unit' | 'firewall-group' | 'file' | 'authorized-key' | 'dev-drive' | 'read-log-task';
   name: string;
   /** authorized-key: the key's base64 (the lines the uninstall removes). */
   note?: string;
@@ -1745,7 +1748,14 @@ function firewallArgs(action: 'add' | 'remove', l: Layout, slots: number, editor
  * portal's key in C:\ProgramData\ssh\administrators_authorized_keys for an admin account (w568), which a non-elevated
  * admin cannot even read.
  */
-export type ElevatedStep = { kind: 'firewall'; args: string[] } | { kind: 'authorize-key'; file: string; line: string } | { kind: 'revoke-key'; file: string; blob: string } | { kind: 'dev-drive'; args: string[] };
+export type ElevatedStep = { kind: 'firewall'; args: string[] } | { kind: 'authorize-key'; file: string; line: string } | { kind: 'revoke-key'; file: string; blob: string } | { kind: 'dev-drive'; args: string[] } | { kind: 'read-log-task'; action: 'add' | 'remove'; source?: string; sid?: string };
+
+/** What an administrator step does, in the install's words (w6599 added the read log's task). */
+function stepWhat(s: ElevatedStep, doing = false): string {
+  if (s.kind === 'firewall') return doing ? 'Windows Firewall: adding the rules' : 'the firewall rules';
+  if (s.kind === 'read-log-task') return "the read log's elevated helper (the FFFactoryReadLog task)";
+  return doing ? "the portal's ssh key into administrators_authorized_keys" : "the portal's ssh key in administrators_authorized_keys";
+}
 
 /** Run the steps in this process when it is elevated, else in an elevated copy of this script (one prompt). Returns its log. */
 async function elevatedSteps(steps: ElevatedStep[], timeoutMs?: number, strict = false): Promise<string> {
@@ -1799,6 +1809,14 @@ export async function runElevatedSteps(steps: ElevatedStep[], log: string): Prom
         const r = await exec('powershell.exe', s.args, { timeoutMs: 30 * 60_000 });
         note((r.stdout || '').trim());
         if (r.code !== 0) throw new Error(`devdrive.ps1 exited ${r.code}: ${((r.stdout.split('\n').find((x) => x.startsWith('FAILED:')) ?? r.stderr) || r.stdout).trim().slice(-500)}`);
+      } else if (s.kind === 'read-log-task') {
+        // w6599: the read log's helper, run as SYSTEM from an admin-only folder (scripts/worker/readLogTask.ts).
+        const run = (cmd: string, args: string[]) => exec(cmd, args);
+        const lines =
+          s.action === 'add'
+            ? await installReadLogTask({ source: s.source!, sid: s.sid!, run, tmp: os.tmpdir(), build: (dir, source) => csHelper(dir, source, 'ffreadlog', "the read log's elevated helper", note) })
+            : await removeReadLogTask({ run });
+        for (const x of lines) note(x);
       } else {
         note(`The portal's ssh key: removed ${revokeIn(s.file, s.blob)} line(s) from ${s.file}.`);
       }
@@ -2133,6 +2151,15 @@ export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'pre
     const nodeWide = o.update && !o.installHelpers && fs.existsSync(node) ? await agentNodeRuleWide(l, node) : false;
     steps.unshift({ kind: 'firewall', args: firewallArgs('add', l, o.maxSandboxes, editors, o.firewallSuffix, nodeWide) });
   } else if (isWin) say('Skipped the firewall rules (--no-firewall): players will prompt on first start.');
+  // w6599: the read log's elevated helper (lothsahn: "Run only the read-log helper elevated, as its own task, from a folder
+  // only admins can write"), in the same one prompt, on every Windows PC: an install adds it, an update re-makes it where
+  // root.json lists it (a new helper beside the old one, nothing deleted), and an install_helpers update adds it where it lacks.
+  // One per PC: its pipe and task names are fixed, so a second instance (a firewall suffix) leaves it to the main one.
+  if (isWin && !o.firewallSuffix && f.probe.sid && (!o.update || o.installHelpers || m.outside.some((x) => x.kind === 'read-log-task'))) {
+    noteOutside(m, { kind: 'read-log-task', name: READ_LOG_TASK, note: `the read log's helper (w6599, warn only): a SYSTEM task running ${readLogTaskDir()}\\bin\\ffreadlog-*.exe for this account's daemon; that folder only administrators can write` });
+    writeManifest(l.root, m);
+    steps.push({ kind: 'read-log-task', action: 'add', source: path.join(SRC, 'machine', 'winReadLog.cs'), sid: f.probe.sid });
+  }
   const unattended = steps.length > 0 && o.update === true && !elevated() && !process.stdin.isTTY;
   // w6665: an install_helpers update asks on this PC's desktop (an update over the daemon's link runs in the person's session).
   const askOnDesktop = unattended && !!o.installHelpers && isWin && (await hasDesktop());
@@ -2143,13 +2170,13 @@ export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'pre
   };
   if (unattended && !askOnDesktop) {
     // Nobody can answer an administrator prompt here (an ssh session that is not elevated): what the install put there stays.
-    say(`Skipped ${steps.map((s) => (s.kind === 'firewall' ? 'the firewall rules' : "the portal's ssh key in administrators_authorized_keys")).join(' and ')}: this session is not elevated and nobody can answer a prompt; the ones the install made stay (an elevated or interactive update refreshes them).`);
+    say(`Skipped ${steps.map((s) => stepWhat(s)).join(' and ')}: this session is not elevated and nobody can answer a prompt; the ones the install made stay (an elevated or interactive update refreshes them).`);
     if (o.installHelpers) {
       say('WARNING: install helpers (w6665): not added, since this session has no desktop for the administrator prompt; root.json lists them as before.');
       putBack();
     }
   } else if (steps.length) {
-    say(`${steps.map((s) => (s.kind === 'firewall' ? 'Windows Firewall: adding the rules' : "the portal's ssh key into administrators_authorized_keys")).join(', and ')} (one administrator prompt${askOnDesktop ? " on this PC's desktop, waited for 5 minutes" : ''})...`);
+    say(`${steps.map((s) => stepWhat(s, true)).join(', and ')} (one administrator prompt${askOnDesktop ? " on this PC's desktop, waited for 5 minutes" : ''})...`);
     let text = '';
     if (o.installHelpers) {
       try {
@@ -3342,6 +3369,7 @@ export async function uninstall(o: UninstallOptions): Promise<void> {
     for (const dir of [l.sandboxes, l.seed]) if (unlinkRootFolder(dir)) say(`Removed the junction ${dir}.`);
     steps.push({ kind: 'dev-drive', args: devDrivePsArgs(['-Action', 'remove', '-Root', hostDirOf(m.devDrive, l.root)]) });
   }
+  if (isWin && m.outside.some((x) => x.kind === 'read-log-task')) steps.push({ kind: 'read-log-task', action: 'remove' });
   if (steps.length) say(await elevatedSteps(steps));
   if (!isWin && slotConfigRoot(macSlotConfig())?.startsWith(l.root)) {
     fs.rmSync(macSlotConfig(), { force: true });

@@ -572,7 +572,8 @@ reinstalling beast and m5 on 2026-10-07, f3f19c0 → 9ea8476):
   **Adding the helpers to an install that lacks them** (w6665): a PC that joined with `-NoSsh` and had its prompt
   declined has none (LothLaptop did). `--install-helpers` (`install.ps1 -Update -InstallHelpers`, ops_worker
   `machine_update install_helpers`, which goes over the daemon's link) adds the firewall groups, the player-slot file
-  and the portal's ssh key as an install makes them. Its one administrator prompt goes to the PC's desktop even with no
+  the portal's ssh key and the read log's elevated helper (the SYSTEM task `FFFactoryReadLog`, w6599,
+  [worker-fence.md](worker-fence.md)) as an install makes them. Its one administrator prompt goes to the PC's desktop even with no
   console (the link's update runs in the person's session) and is waited for 5 minutes, so the PC's person approves it
   there. Declined, unanswered or with no desktop, the update carries on without them, prints a `WARNING: install
   helpers` line and leaves `root.json` as it was. The key step only writes `administrators_authorized_keys`; it does

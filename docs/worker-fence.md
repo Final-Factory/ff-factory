@@ -472,8 +472,27 @@ folder and flags it, refusing nothing. It logs paths and the reading program onl
 
 - `machine/winReadLog.cs`, built with Add-Type into `<appDir>/bin/ffreadlog-<hash>.exe` like the job helper, runs one
   real-time ETW session a machine, `ffw-readlog`, on Windows' own Kernel-Process (process start and stop) and Kernel-File
-  (event 12, Create) providers. The daemon (Medium) may start it as a member of Administrators or Performance Log Users; a
-  Low worker may not (measured on BEAST: "Access is denied").
+  (event 12, Create) providers. Only an elevated token may enable those two providers (w6989, below), so it runs as SYSTEM,
+  in a task the installer registers (next item); a daemon that is itself elevated may still run it as its own child. A Low
+  worker may do neither (measured on BEAST: "Access is denied").
+- The elevated helper (lothsahn, 2026-11-29: "Run only the read-log helper elevated, as its own task, from a folder only
+  admins can write"). The installer's one administrator prompt (`scripts/worker/readLogTask.ts`), the same on every Windows
+  PC, makes `%ProgramData%\FFFactoryReadLog` (owner Administrators, inheritance cut: SYSTEM and Administrators full control,
+  Users read and run only), builds the helper there as `bin\ffreadlog-<hash>.exe`, and registers the SYSTEM task
+  `FFFactoryReadLog` (at boot and hourly, one instance, restarted on failure). It runs `ffreadlog --serve ffw-readlog <the
+  daemon account's SID>`: a named pipe, `\\.\pipe\ffw-readlog`, that only SYSTEM and that account may open (no Low
+  process: its label refuses a write up; no remote client), which says `{"event":"hello","protocol":1}` and then relays a
+  SYSTEM `ffreadlog ffw-readlog` child, the same line protocol the daemon speaks to its own child. The daemon tries the pipe
+  first and falls back to its own child (`read log: running (the elevated helper, FFFactoryReadLog)` says which). Workers can
+  neither change nor start the task (a SYSTEM task, an admin-only folder), and the daemon only reads what it serves; nothing
+  is written outside the folder but the task. A folder already there that holds a link, or anything a non-administrator
+  owns (ProgramData lets any user make a folder, and could hold a planted helper of the very name the build reuses), is
+  refused, not trusted or deleted. An update re-makes the task where root.json's `outside` lists `read-log-task` (a new
+  helper beside the old one: an update deletes nothing), an `install_helpers` update adds it where it lacks, and an uninstall
+  removes the task and the folder. One a PC: a second instance (a firewall suffix) leaves it to the main one.
+  What stays open (warn only, so it refuses nothing either way): a Medium process of the daemon's account (a person's, or an
+  agent's tool not lowered) may open the pipe when the daemon has not, or serve it while the task is down, and so feed or
+  hide lines; a Low worker can do neither.
 - It follows every process below a live agent host (the daemon sends the hosts every 15 s; the host's own opens are not
   counted) and reports each file one of them opens outside the allowlist, `readAllowWin` in `machine/readLog.ts`. An open is
   what Kernel-File sees: a stat, a directory listing and an open for writing count as well as a read.
@@ -525,14 +544,16 @@ folder and flags it, refusing nothing. It logs paths and the reading program onl
   new entry comes by a harness PR with its reason (lothsahn: "Workers should have to justify allowlists for files or folders
   they can access--then have those added to the harness as needed"), never granted ad hoc.
 - daemon.json `readLog`: `warn` (unset: the default) or `off`, which starts no session and stops one an earlier daemon left
-  behind; the way back with nobody at the machine is `ops_worker machine_update read_log off`, or the installer's
+  behind (with the elevated helper, the daemon then never opens its pipe, and the helper starts no session without a client);
+  the way back with nobody at the machine is `ops_worker machine_update read_log off`, or the installer's
   `--read-log` / `-ReadLog`. A helper that cannot start (no rights, no compiler) logs `read log: off for now, <why>` and is
   tried again hourly.
 - Measured on LothDesktop (w6989, 2026-11-28 09:12Z to 11-29 14:55Z): it never ran there. Every try logged
   `EnableTraceEx2 failed: access denied (5)`: the session started (StartTrace passed), and enabling the kernel providers was
   refused, which is their own access list against the daemon's unelevated token (the logon task runs at `LeastPrivilege`),
-  not group membership as the old message said. The message now names the provider that refused. Fixing it needs an
-  admin-granted route, a decision for lothsahn (w6599).
+  not group membership as the old message said. The message now names the provider that refused. BEAST was the same (w6990:
+  43 of 44 tries denied; one `4201`, the instance gone before its providers were enabled, which a test sharing the live
+  session's name may have caused, a guess: tests now use their own). The elevated helper above is the fix.
 - macOS and Linux are later stages.
 
 ## Owner secrets: gh login, ~/.ssh, browsers, the Keychain (w5548, w5553, w5560)

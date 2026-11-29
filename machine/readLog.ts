@@ -3,9 +3,7 @@
  * logging only": no change to the fences and none to any system drive; the daemon records what workers read outside the work
  * folder and flags it, but blocks nothing; it logs only paths and the reading process, never file contents or credentials.
  *
- * Windows only for now. The daemon runs machine/winReadLog.cs (it needs a token the kernel providers' access lists let enable them:
- * the daemon's unelevated one did not on LothDesktop, w6989, so there the log says it is off), a
- * real-time ETW session on Windows' own Kernel-Process and Kernel-File providers. The helper follows every process below the
+ * Windows only for now. machine/winReadLog.cs runs a on Windows' own Kernel-Process and Kernel-File providers. The helper follows every process below the
  * live agent hosts and reports each file one of them opens (Kernel-File's Create, which a stat or a directory listing also
  * makes, so "read" here means "opened") outside READ_ALLOW_WIN. The daemon writes each to `<appDir>/logs/read-log-<UTC
  * date>.jsonl` and flags it once a day per worker and folder in daemon.log, `read log: ...`.
@@ -13,9 +11,18 @@
  * daemon.json `readLog`: "warn" (unset: the default) logs; "off" starts no session and stops one an earlier daemon left behind:
  * the way back with nobody at the machine (`ops_worker machine_update read_log off`, or the installer's --read-log / -ReadLog).
  * A helper that cannot start (no rights, no compiler) logs why, retries hourly and stops nothing else.
+ *
+ * Enabling the kernel providers takes an elevated token, which the daemon's (its logon task runs at LeastPrivilege) is not:
+ * refused on LothDesktop and BEAST for a day (w6989, w6990). lothsahn, 2026-11-29: "Run only the read-log helper elevated, as
+ * its own task, from a folder only admins can write". So the installer's admin step (scripts/worker/readLogTask.ts) puts the
+ * helper in an admin-only folder and registers the FFFactoryReadLog task, which runs it as SYSTEM with `--serve`: it serves
+ * \\.\pipe\ffw-readlog, which only this account may open, and the daemon speaks to it there the lines it would speak to its
+ * own child. Without that task (not installed yet) the daemon starts its own child, as before, which an elevated daemon can run.
  */
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
 import readline from 'node:readline';
 import { csHelper } from './workerCaps.ts';
@@ -110,6 +117,30 @@ export interface ReadLogDeps {
   /** The ETW session's name, for tests only: a test on the live name would stop a running daemon's session by name (its start
    * stops a session it finds), which may be BEAST's one 4201 (w6990). Default READ_LOG_SESSION. */
   session?: string;
+  /** Opens the elevated helper's pipe (tests); node's net.connect by default, and none when a test gives `start` alone. */
+  connect?: (pipe: string) => net.Socket;
+}
+
+/** The line protocol the elevated helper speaks after its hello, as winReadLog.cs's PROTOCOL; a helper of another one is not used. */
+export const READ_LOG_PROTOCOL = 1;
+/** The elevated helper's task (scripts/worker/readLogTask.ts registers it). */
+export const READ_LOG_TASK = 'FFFactoryReadLog';
+/** The pipe the elevated helper serves for a session name. */
+export const readLogPipe = (session: string) => `\\\\.\\pipe\\${session}`;
+
+/** The helper as the daemon speaks to it: its own child, or the elevated helper's pipe, whose socket is its stdin and stdout. */
+interface Helper {
+  stdin: NodeJS.WritableStream | null;
+  on(ev: 'exit', f: (code: number | null) => void): unknown;
+  on(ev: 'error', f: (e: Error) => void): unknown;
+}
+
+/** The pipe as a helper: its writes the socket, `exit` the socket's close. */
+function pipeHelper(sock: net.Socket): Helper {
+  const ev = new EventEmitter();
+  sock.on('close', () => ev.emit('exit', null));
+  sock.on('error', (e) => ev.emit('error', e));
+  return { stdin: sock, on: (n: string, f: (...a: any[]) => void) => ev.on(n, f) } as Helper;
 }
 
 /** A day's read-log file over this is not written further that day (the count still goes into the daily line). */
@@ -121,6 +152,7 @@ export const READ_LOG_LINES_A_DAY = 300;
 /** A host's name is kept this long after it was last live, for the reads of its orphaned tools (they stay followed). */
 const NAME_KEEP_MS = 24 * 60 * 60_000;
 const RETRY_MS = 60 * 60_000;
+const PIPE_RETRY_MS = 60_000;
 
 /** The folder a path's log line is grouped by: the path's first three parts (`C:\Users\rydin`), the file for a shorter one. */
 export function folderOf(p: string): string {
@@ -130,10 +162,16 @@ export function folderOf(p: string): string {
 }
 
 export class ReadLog {
-  private child?: ChildProcess;
+  private child?: Helper;
+  /** The elevated helper's pipe is being tried (so start does not try twice). */
+  private trying = false;
   private stopped = false;
   private retry?: NodeJS.Timeout;
   private rootsSent = '';
+  /** The helper now is the elevated one's pipe. */
+  private elevated = false;
+  /** Why the elevated helper was not used, the last time. */
+  private noPipe?: string;
   private firstStat = true;
   private day = '';
   private flagged = new Set<string>();
@@ -167,6 +205,8 @@ export class ReadLog {
         if (exe) spawnSync(exe, [this.d.session ?? READ_LOG_SESSION, 'stop'], { windowsHide: true, timeout: 30_000, stdio: 'ignore' });
         return;
       }
+      // the elevated helper first (w6599): only it may enable the kernel providers for an unelevated daemon
+      if (this.d.connect || !this.d.start) return this.tryPipe(exe);
       if (!exe) return this.later('the helper could not be built');
       this.launch(exe);
     } catch (e) {
@@ -174,17 +214,82 @@ export class ReadLog {
     }
   }
 
-  private later(why: string): void {
-    this.d.log(`read log: off for now, ${why}; tried again in an hour (warn only: nothing is refused either way)`);
+  private later(why: string, ms = RETRY_MS): void {
+    // w6599: an unelevated daemon's own child is refused the kernel providers; say what would make it run
+    const hint = !this.elevated && this.noPipe && /access denied/.test(why) ? ` (${this.noPipe}: an install, or machine_update install_helpers, adds it)` : '';
+    this.d.log(`read log: off for now, ${why}${hint}; tried again in ${ms === RETRY_MS ? 'an hour' : 'a minute'} (warn only: nothing is refused either way)`);
     if (this.stopped) return;
     clearTimeout(this.retry);
-    this.retry = setTimeout(() => this.start(), RETRY_MS);
+    this.retry = setTimeout(() => this.start(), ms);
     this.retry.unref?.();
+  }
+
+  /** The elevated helper's pipe; when there is none (the task not installed, or not running), the daemon's own child. */
+  private tryPipe(exe: string | undefined): void {
+    if (this.trying) return;
+    this.trying = true;
+    const name = this.d.session ?? READ_LOG_SESSION;
+    let sock: net.Socket;
+    try {
+      sock = (this.d.connect ?? ((p) => net.connect(p)))(readLogPipe(name));
+    } catch (e) {
+      this.trying = false;
+      return this.ownChild(exe, (e as Error).message);
+    }
+    let done = false;
+    const rl = readline.createInterface({ input: sock });
+    // readline re-emits its input's error on itself: unheard, a refused connect (ENOENT: no task) would throw in the daemon
+    rl.on('error', () => undefined);
+    const give = (why: string) => {
+      if (done) return;
+      done = true;
+      this.trying = false;
+      clearTimeout(timer);
+      rl.close();
+      sock.destroy();
+      this.ownChild(exe, why);
+    };
+    // a server that never says hello (a squatter, a stuck helper) is let go
+    const timer = setTimeout(() => give('the elevated helper did not answer in 10 s'), 10_000);
+    timer.unref?.();
+    sock.once('error', (e: NodeJS.ErrnoException) => give(e.code === 'ENOENT' ? `the elevated helper task (${READ_LOG_TASK}) is not installed or not running` : `its pipe: ${e.message}`));
+    sock.once('close', () => give('the elevated helper closed its pipe before its hello'));
+    rl.once('line', (line) => {
+      let m: { event?: string; protocol?: number } = {};
+      try {
+        m = JSON.parse(line);
+      } catch {
+        // not a hello
+      }
+      if (m.event !== 'hello' || m.protocol !== READ_LOG_PROTOCOL) return give(`the elevated helper speaks protocol ${m.protocol ?? '?'}, this daemon ${READ_LOG_PROTOCOL} (the next install or elevated update refreshes it)`);
+      if (done || this.stopped) return void sock.destroy();
+      done = true;
+      this.trying = false;
+      clearTimeout(timer);
+      sock.removeAllListeners('close');
+      sock.removeAllListeners('error');
+      this.elevated = true;
+      this.attach(pipeHelper(sock), rl);
+    });
+  }
+
+  /** The daemon's own child: what an elevated daemon (UAC off) can run, and an unelevated one is refused (w6989). */
+  private ownChild(exe: string | undefined, noPipe: string): void {
+    if (this.stopped) return;
+    this.noPipe = noPipe;
+    if (!exe) return this.later(`the helper could not be built, and ${noPipe}`);
+    this.launch(exe);
   }
 
   private launch(exe: string): void {
     const child = (this.d.start ?? ((e, a) => spawn(e, a, { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true, env: helperEnv(process.env, this.d.trace) })))(exe, [this.d.session ?? READ_LOG_SESSION]);
+    this.elevated = false;
+    this.attach(child, readline.createInterface({ input: child.stdout! }));
+  }
+
+  private attach(child: Helper, rl: readline.Interface): void {
     this.child = child;
+    rl.on('error', () => undefined);
     this.rootsSent = '';
     this.firstStat = true;
     let error: string | undefined;
@@ -194,7 +299,6 @@ export class ReadLog {
     // w6715: an orphaned Low process counts as a worker's only when it runs a program from here or carries FF_SESSION_ID
     child.stdin?.write(`work ${this.d.root}\n`);
     this.tick();
-    const rl = readline.createInterface({ input: child.stdout! });
     rl.on('line', (line) => {
       let m: Record<string, unknown>;
       try {
@@ -202,7 +306,7 @@ export class ReadLog {
       } catch {
         return;
       }
-      if (m.event === 'ready') this.d.log(`read log: running (warn only: it records what workers open outside ${this.d.root} and refuses nothing)`);
+      if (m.event === 'ready') this.d.log(`read log: running${this.elevated ? ` (the elevated helper, ${READ_LOG_TASK})` : ''} (warn only: it records what workers open outside ${this.d.root} and refuses nothing)`);
       else if (m.event === 'error') error = String(m.why);
       else if (m.event === 'read') this.onRead(m as unknown as ReadLine);
       else if (m.event === 'stat') this.onStat(m as unknown as ReadStat);
@@ -212,7 +316,8 @@ export class ReadLog {
     child.on('exit', (code) => {
       if (this.child === child) this.child = undefined;
       if (this.stopped) return;
-      this.later(error ?? `its helper ended (exit ${code})`);
+      // the elevated helper's pipe dropped (its task restarted, a new helper installed): tried again in a minute, not an hour
+      this.later(error ?? (this.elevated ? 'the elevated helper closed its pipe' : `its helper ended (exit ${code})`), this.elevated ? PIPE_RETRY_MS : RETRY_MS);
     });
   }
 
