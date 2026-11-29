@@ -150,6 +150,35 @@ test('w6949 (CI test install): a machine is reproduced from its config: a bare d
   }
 });
 
+test('w7038: a file already holding the same bytes is not rewritten, so its modified time says when a value changed', async () => {
+  const dir = tmp('same');
+  try {
+    const file = path.join(dir, 'machine.json');
+    const live = { ...fenced, sandboxIdleStopMinutes: 5 };
+    const first = convergeDaemonConfig({ daemon: live, id: 'm5', platform: 'linux', read: readMachineConfigFile(file) });
+    assert.match((await machineConfigWrite(file, first, live))[0], /written from daemon\.json as the update left it/);
+    const old = new Date('2026-01-01T00:00:00Z');
+    fs.utimesSync(file, old, old);
+    const again = convergeDaemonConfig({ daemon: live, id: 'm5', platform: 'linux', read: readMachineConfigFile(file) });
+    assert.match((await machineConfigWrite(file, again, live))[0], /already holds daemon\.json as the update left it; not rewritten/);
+    assert.equal(fs.statSync(file).mtimeMs, old.getTime(), 'left alone');
+    // A changed value is written.
+    const moved = { ...live, sandboxIdleStopMinutes: 7 };
+    assert.match((await machineConfigWrite(file, again, moved))[0], /written from daemon\.json/);
+    assert.notEqual(fs.statSync(file).mtimeMs, old.getTime());
+    assert.equal(writeMachineConfigFile(file, JSON.parse(fs.readFileSync(file, 'utf8'))), false);
+    // A seed (there was no file when the update read it) is written even over the same bytes: that file's owner was never
+    // checked (w7038 review F5).
+    fs.utimesSync(file, old, old);
+    const seed = convergeDaemonConfig({ daemon: moved, id: 'm5', platform: 'linux', read: { state: 'missing' } });
+    assert.equal(seed.seeded, true);
+    assert.match((await machineConfigWrite(file, seed, moved))[0], /written from daemon\.json/);
+    assert.notEqual(fs.statSync(file).mtimeMs, old.getTime());
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('w6949: machineConfigBefore takes the run\'s own --machine-config, and only reads the owner when it would act', async () => {
   const dir = tmp('before');
   try {

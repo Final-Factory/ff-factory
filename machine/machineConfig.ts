@@ -232,19 +232,30 @@ export function writeMachineConfigPortal(o: { configFile?: string; home: string;
   return undefined;
 }
 
-/** Writes the file whole (a temp file renamed over it), its folder made first; on macOS and Linux writable by its owner only. */
-export function writeMachineConfigFile(file: string, config: MachineConfig) {
+/**
+ * Writes the file whole (a temp file renamed over it), its folder made first; on macOS and Linux writable by its owner only.
+ * A file already holding these bytes is left alone (unless `always`: a seed, whose owner was never checked), so its
+ * modified time says when its bytes last changed (w7038). Returns whether it wrote. A refused replace (w7002 re-review)
+ * leaves no temp file behind.
+ */
+export function writeMachineConfigFile(file: string, config: MachineConfig, o: { always?: boolean } = {}): boolean {
+  const text = `${JSON.stringify(config, null, 2)}\n`;
+  try {
+    if (!o.always && fs.readFileSync(file, 'utf8') === text) return false;
+  } catch {
+    // missing or unreadable: written below
+  }
   const dir = path.dirname(file);
   fs.mkdirSync(dir, { recursive: true, mode: 0o755 });
   const tmp = path.join(dir, `.machine.json.${process.pid}.tmp`);
-  fs.writeFileSync(tmp, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o644 });
+  fs.writeFileSync(tmp, text, { mode: 0o644 });
   try {
     fs.renameSync(tmp, file);
   } catch (e) {
-    // A refused replace (w7002 re-review) leaves no temp file behind.
     fs.rmSync(tmp, { force: true });
     throw e;
   }
+  return true;
 }
 
 /**

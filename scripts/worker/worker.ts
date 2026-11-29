@@ -3342,12 +3342,13 @@ export async function machineConfigWrite(file: string, c: MachineConfigConverge,
     }
   }
   const { config, secretOnly } = machineConfigAfter(base, after);
+  let wrote: boolean;
   try {
-    writeMachineConfigFile(file, config);
+    wrote = writeMachineConfigFile(file, config, { always: c.seeded });
   } catch (e) {
     return [`WARNING: machine config (w6949, enforce): ${file} was not written (${(e as Error).message.split(/\r?\n/)[0]}); daemon.json stays as the update wrote it.`];
   }
-  const out = [`Machine config (w6949, enforce): ${file} written from daemon.json as the update left it.`];
+  const out = [wrote ? `Machine config (w6949, enforce): ${file} written from daemon.json as the update left it.` : `Machine config (w6949, enforce): ${file} already holds daemon.json as the update left it; not rewritten.`];
   // w7002 re-review P1-A: a file an elevated run writes is Administrators' and %ProgramData%'s Users have read and add-file
   // there, no delete-child (measured on BEAST), so the daemon could never replace it with a person's portal change: the
   // task's user gets it, and Modify on it, as giveTo does for the rest of what an elevated run makes.

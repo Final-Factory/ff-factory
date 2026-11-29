@@ -201,6 +201,7 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // only to a daemon whose hello offered moveRescue (canMoveRescue), so an older daemon never gets one (the move then goes on
 // with no rescue, journalled at "warn"), and an older portal never sends it. Its optional `branch` (the w7016 review, H1) came
 // before any daemon ran it.
+// w7038 (no change): the daemon sends w7002's 'machine_config' also when its report changed since the last one sent.
 // w7002 enforce (no bump): `machine_config_portal` { values } to the daemon (the portal's values for its machine config
 // file's portal section); an older daemon drops it (no default case): the portal still takes the file's values, and a person's
 // change stays in its record, shown as not yet in the file. The report's optional `writeError` is dropped by an older portal's sanitizer.
