@@ -57,6 +57,7 @@ import { elevatedFromFile, runElevatedSteps } from './elevatedRun.ts';
 import { elevatedPlan, readElevatedLogs, REFUSED_EXIT as ELEVATED_REFUSED, routeMode, sidFromWhoami } from './elevatedRoute.ts';
 import { clearHealRecord, clearHelperAsk, healNote, helperAskDecision, helperHealDecision, noteHealDeclined, noteHelperDeclined, readHelperAsks, warnHoldsFirewall } from './helperAsks.ts';
 import { READ_LOG_TASK } from '../../machine/readLog.ts';
+import { elevatedTools, readLogTaskReadPs, readLogTaskVerdict, stepEnv, systemDirectory } from './readLogTask.ts';
 
 export const LAYOUT_VERSION = 1;
 export const DEFAULT_REPO = 'https://github.com/Final-Factory/FinalFactory.git';
@@ -3301,10 +3302,17 @@ async function helperDriftNow(l: Layout, m: Manifest, keyPlaced = false, readLog
   }
 }
 
-/** w6599: whether the FFFactoryReadLog task is registered (schtasks /query, which its rights let any account read). */
+/**
+ * w6599: whether the installer's FFFactoryReadLog task is registered. w7091 (w7085 L3): not by its name alone, which any
+ * account may register a task of: it must run as SYSTEM from the admin-only folder (readLogTaskVerdict). Read unelevated
+ * by System32's PowerShell with stepEnv's environment; a read that fails counts as not there (the heal asks again).
+ */
 function readLogTaskThere(): boolean {
   if (!isWin) return false;
-  return spawnSync('schtasks.exe', ['/query', '/tn', READ_LOG_TASK], { windowsHide: true, timeout: 30_000, stdio: 'ignore' }).status === 0;
+  const sys = systemDirectory();
+  if (!sys) return false;
+  const r = spawnSync(elevatedTools(sys).powershell, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', readLogTaskReadPs(READ_LOG_TASK)], { encoding: 'utf8', windowsHide: true, timeout: 60_000, env: stepEnv(sys) });
+  return readLogTaskVerdict(r.stdout ?? '').ok;
 }
 
 /**
