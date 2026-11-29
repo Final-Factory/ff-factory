@@ -6,7 +6,8 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import readline from 'node:readline';
 import { AGENT_NODE, DAEMON_NODE_FOLDER } from '../../server/agentNodePin.ts';
 import { DAEMON_PYTHON_FOLDER } from '../../server/daemonPythonPin.ts';
 import { DAEMON_GIT_LFS_FOLDER } from '../../server/gitLfsPin.ts';
@@ -57,14 +58,70 @@ function runVersion(exe: string): string | undefined {
 /**
  * w6923: place every pinned tool in the root with the checkout's own tools.sh (ff_place_pinned), so an update over the
  * daemon's link (linkJob.ts runs worker.ts, not install.sh) places them too. It never fails the install: a tool that cannot
- * be placed is said, and the computer's own is used. `run` is for tests.
+ * be placed is said, and the computer's own is used.
+ *
+ * w6937 (review r402): it runs async and says each line as it comes, so the update's log grows through a slow download
+ * instead of staying silent for up to 20 minutes. bash leads its own process group, so the timeout ends it and its curl.
  */
-export function placePinnedTools(src: string, root: string, say: (s: string) => void, run: (cmd: string, args: string[]) => { status: number | null; stdout: string; stderr: string } = (_c, a) => spawnSync('bash', a, { encoding: 'utf8', timeout: 20 * 60_000 })): void {
+export function placePinnedTools(src: string, root: string, say: (s: string) => void, timeoutMs = 20 * 60_000): Promise<void> {
   const tools = path.join(src, 'scripts', 'worker', 'tools.sh');
-  if (!fs.existsSync(tools)) return;
-  const r = run('bash', ['-c', 'source "$1" && ff_place_pinned "$2"', 'ff-tools', tools, root]);
-  for (const l of `${r.stdout ?? ''}${r.stderr ?? ''}`.split('\n')) if (l.trim()) say(l);
-  if (r.status !== 0) say(`WARNING: the pinned tools step (tools.sh) exited ${r.status}; the computer's own tools are used, and the next update tries again.`);
+  if (!fs.existsSync(tools)) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    let done = false;
+    let timedOut = false;
+    let kill: NodeJS.Timeout | undefined;
+    const finish = (msg?: string) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      if (kill) clearTimeout(kill);
+      if (msg) say(msg);
+      resolve();
+    };
+    const p = spawn('bash', ['-c', 'source "$1" && ff_place_pinned "$2"', 'ff-tools', tools, root], { detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    const group = (sig: NodeJS.Signals) => {
+      try {
+        if (p.pid) process.kill(-p.pid, sig);
+      } catch {
+        // already gone
+      }
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      group('SIGTERM');
+      kill = setTimeout(() => group('SIGKILL'), 5_000);
+    }, timeoutMs);
+    let open = 2;
+    let code: number | null = null;
+    let signal: NodeJS.Signals | null = null;
+    let exited = false;
+    const end = () => {
+      if (!exited || open > 0) return;
+      if (timedOut) finish(`WARNING: the pinned tools step (tools.sh) took longer than ${Math.round(timeoutMs / 60_000)} minutes and was ended, with its downloads; the computer's own tools are used, and the next update tries again.`);
+      else finish(code === 0 ? undefined : `WARNING: the pinned tools step (tools.sh) exited ${code ?? signal}; the computer's own tools are used, and the next update tries again.`);
+    };
+    for (const s of [p.stdout, p.stderr]) {
+      readline.createInterface({ input: s, crlfDelay: Infinity }).on('line', (l) => {
+        if (l.trim()) say(l);
+      });
+      s.on('close', () => {
+        open--;
+        end();
+      });
+    }
+    p.on('error', (e) => finish(`WARNING: the pinned tools step (tools.sh) did not start (${e.message}); the computer's own tools are used, and the next update tries again.`));
+    p.on('exit', (c, sig) => {
+      code = c;
+      signal = sig;
+      exited = true;
+      // A child left holding the pipes (a curl the group kill missed) must not hold the install: end it shortly.
+      setTimeout(() => {
+        open = 0;
+        end();
+      }, 10_000).unref();
+      end();
+    });
+  });
 }
 
 /** w6924: the root's pinned git-lfs folder (tools.sh ff_lfs_dir), for the daemon's PATH when it is there and stamped. */
@@ -77,4 +134,20 @@ export function pinnedLfsDir(root: string): string | undefined {
 export function pathWithFirst(value: string, dir: string | undefined): string {
   if (!dir) return value;
   return [dir, ...value.split(':').filter((d) => d && d !== dir)].join(':');
+}
+
+/**
+ * w6937 (review r403): a PATH value without the pinned folders of the daemon folder that are gone (tools.sh removed a copy
+ * of another version after a re-pin), so the LaunchAgent or unit stops naming them. A folder still there stays, in its place.
+ */
+export function withoutGonePinned(value: string, daemonDir: string, exists: (p: string) => boolean = fs.existsSync): string {
+  const base = daemonDir.replace(/\/+$/, '') + '/';
+  return value
+    .split(':')
+    .filter((d) => {
+      if (!d.startsWith(base)) return true;
+      const top = d.slice(base.length).split('/')[0]!;
+      return !/^(node-v|python-|git-lfs-)[0-9]/.test(top) || exists(base + top);
+    })
+    .join(':');
 }

@@ -116,11 +116,74 @@ ff_best_system_node() { # -> the newest node 22.6+ that runs TypeScript on this 
 # did; 0 with the tool in <dir>, 1 when it is not there (the caller goes on with the computer's own).
 #   ff_place_pinned_tool <label> <dir> <pkg dir> <archive> <sha256> <url> <folder in the archive> <check function> <version>
 # The check function takes a folder, prints what the tool there says it is, and returns 0 when that is the pinned one.
+# w6937 (review r402): what a killed placement leaves beside a tool folder: its stage folders (<dir>-<stamp>.part), an old
+# copy set aside (<dir>.old-<stamp>), of this version or another, and a half-downloaded archive in the package folder. Only
+# those more than an hour old go (a live placement's download stops after 600 s); an old copy of this version that was set
+# aside with nothing put in its place comes back first.
+ff_pinned_tidy() { # label dir pkg version
+  local label=$1 dir=$2 pkg=$3 version=$4 parent base prefix now f n back=''
+  parent=$(dirname "$dir") base=$(basename "$dir")
+  prefix=${base%"$version"}
+  [ -d "$parent" ] || return 0
+  now=$(date +%s)
+  if [ ! -e "$dir" ] && [ ! -L "$dir" ]; then
+    for f in "$parent/$base".old-*; do
+      n=${f##*.old-}
+      case "$n" in '' | *[!0-9]*) continue ;; esac
+      [ $((now - n)) -gt 3600 ] && [ -d "$f" ] && back=$f
+    done
+    if [ -n "$back" ] && mv "$back" "$dir"; then ff_say "$label: put $back back at $dir (a placement had stopped halfway)."; fi
+  fi
+  for f in "$parent/$prefix"*.part "$parent/$prefix"*.old-*; do
+    [ -e "$f" ] || [ -L "$f" ] || continue
+    n=${f%.part}
+    n=${n##*[.-]}
+    n=${n#old-}
+    case "$n" in '' | *[!0-9]*) continue ;; esac
+    if [ $((now - n)) -gt 3600 ]; then rm -rf "$f" && ff_say "$label: removed $f (left by a placement that stopped)."; fi
+  done
+  if [ -d "$pkg" ]; then find "$pkg" -maxdepth 1 -type f -name '*.part' -mmin +60 -exec rm -f {} + 2>/dev/null || true; fi
+}
+
+# 0 when a running process names DIR in its command line (the running daemon's own node, an agent's Python): ps runs alone,
+# so its own grep is never counted. When ps cannot be read, DIR counts as in use.
+ff_dir_in_use() { # dir
+  local list
+  list=$(ps -A -ww -o command= 2>/dev/null) || return 0
+  [ -n "$list" ] || return 0
+  case "$list" in *"$1/"*) return 0 ;; esac
+  return 1
+}
+
+# w6937 (review r403): once the pinned copy is there and checked, the copies of other versions beside it go (a re-pin left
+# them on disk). Only a folder the installer placed (.ff-pinned) goes, and never one a running process uses: the running
+# daemon's own node stays until the next update after its reload.
+ff_pinned_prune() { # label dir version
+  local label=$1 dir=$2 version=$3 parent base prefix f
+  parent=$(dirname "$dir") base=$(basename "$dir")
+  prefix=${base%"$version"}
+  [ "$prefix" != "$base" ] || return 0
+  for f in "$parent/$prefix"*; do
+    [ -d "$f" ] && [ ! -L "$f" ] || continue
+    [ "$f" != "$dir" ] || continue
+    case "${f##*/}" in *.part | *.old-*) continue ;; esac
+    [ -f "$f/.ff-pinned" ] || continue
+    if ff_dir_in_use "$f"; then
+      ff_say "$label: $f (another version) is in use by a running process; the next update removes it."
+      continue
+    fi
+    rm -rf "$f" && ff_say "$label: removed $f (another version)."
+  done
+}
+
 ff_place_pinned_tool() {
   local label=$1 dir=$2 pkg=$3 archive=$4 sha=$5 url=$6 inner=$7 check=$8 version=$9
-  local stamp="$dir/.ff-pinned" now stage kept got f
+  local stamp="$dir/.ff-pinned" now stage kept got f places=1
+  if [ "${FF_TOOLS_DRY:-0}" = 1 ] || [ "${FF_TOOLS_NO_PLACE:-0}" = 1 ]; then places=0; fi
+  if [ "$places" = 1 ]; then ff_pinned_tidy "$label" "$dir" "$pkg" "$version"; fi
   if [ -e "$dir" ] && [ "$(cat "$stamp" 2>/dev/null)" = "$sha" ] && "$check" "$dir" >/dev/null 2>&1; then
     ff_say "$label: $version at $dir (kept)."
+    if [ "$places" = 1 ]; then ff_pinned_prune "$label" "$dir" "$version"; fi
     return 0
   fi
   if [ "${FF_TOOLS_DRY:-0}" = 1 ]; then ff_say "$label: would put $version at $dir."; return 1; fi
@@ -165,6 +228,7 @@ ff_place_pinned_tool() {
   rm -rf "$stage"
   if [ -n "$aside" ]; then rm -rf "$aside"; fi
   ff_say "$label: $version put at $dir."
+  ff_pinned_prune "$label" "$dir" "$version"
   return 0
 }
 

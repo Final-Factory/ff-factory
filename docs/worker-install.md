@@ -679,6 +679,21 @@ runs `worker.ts update` from the new checkout, not install.sh, so `worker.ts` it
 the install: a tool it cannot place is said with a WARNING, the computer's own is used, and the next update tries again.
 Linux's Landlock helper (`FF_LANDLOCK`) still runs the computer's own `python3`.
 
+**The step's lines reach the update's log as they come, and a killed placement tidies itself (w6937, reviews r402 and r403).**
+- `placePinnedTools` runs tools.sh async and says each line as tools.sh prints it, so a slow download shows in
+  `update-job.log` instead of up to 20 minutes of silence. bash leads its own process group: at the 20-minute limit the
+  whole group (bash and its curl) is ended, with a WARNING, and the install goes on with the computer's own tools.
+- At the start of each placement, tools.sh (`ff_pinned_tidy`) clears what a placement killed partway left beside the tool
+  folder, more than an hour old (a live download stops after 600 s): stage folders (`<dir>-<stamp>.part`), copies set aside
+  (`<dir>.old-<stamp>`), of any version, and a half download (`*.part`) in the package folder. A copy of this version set
+  aside with nothing put in its place comes back first, and is then checked as usual.
+- Once the pinned copy is there and checked (placed or kept), tools.sh (`ff_pinned_prune`) removes copies of other
+  versions beside it (`node-v*`, `python-*`, `git-lfs-*`): only folders it placed (`.ff-pinned`), never the package folder,
+  and never one a running process names in its command line (`ps`), so the running daemon's own node stays until the
+  first update after its reload. Where `ps` cannot be read, nothing is removed.
+- `worker.ts` then drops a pinned folder that is gone from the LaunchAgent's or unit's PATH (`unixTools.ts`
+  `withoutGonePinned`, after `mergePath`); folders still there keep their place.
+
 git itself stays the computer's own on Mac and Linux: there is no portable build to pin.
 
 **A re-run finds every install.** `join.sh` with no `--root` reads every `~/Library/LaunchAgents/com.fffactory.daemon*.plist`
