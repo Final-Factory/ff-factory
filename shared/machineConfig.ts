@@ -526,6 +526,11 @@ export interface MachineConfigReport {
    * retry left), so the portal knows which of its writes this report's file already shows.
    */
   portalSeq?: number;
+  /**
+   * w7076, warn stage, either mode: who but the file's owner, an administrator or SYSTEM (root) can write the file or
+   * replace it, as the daemon's last check found (machine/machineConfigWriters.ts). Reported only: its values are still taken.
+   */
+  writers?: string;
 }
 
 /** The report for one machine: its config file's text (undefined: no file) against its daemon.json. */
@@ -567,6 +572,7 @@ export function sanitizeMachineConfigReport(v: unknown): MachineConfigReport | u
     if (typeof v.writeError === 'string') out.writeError = v.writeError.slice(0, 300);
     if (typeof v.portalSeq === 'number' && Number.isFinite(v.portalSeq)) out.portalSeq = v.portalSeq;
   } else if (v.mode === 'warn') out.mode = 'warn';
+  if (typeof v.writers === 'string' && v.writers) out.writers = v.writers.slice(0, 600);
   return out;
 }
 
@@ -945,6 +951,7 @@ export function machineConfigLine(r: MachineConfigReport | undefined, portal: Re
     // An old error with nothing left to write is past (w7002 review P2-5): the daemon keeps it until its next write.
     if (r.writeError && (!synced || Object.keys(synced.write).length)) parts.push(`the daemon did not write the portal's values into the file: ${r.writeError}`);
   }
+  if (r.writers) parts.push(`others can write the file (w7076, warn only: its values are still taken): ${r.writers}`);
   if (r.unknown.length) parts.push(`daemon.json keys no config or install writes: ${r.unknown.join(', ')}`);
   if (outside.length) parts.push(`differs from its OS's machines outside the config: ${outside.join(', ')}`);
   return parts.length ? `machine config (${r.mode === 'enforce' ? 'w7002, enforce' : 'w6949, warn only'}): ${parts.join('; ')}` : undefined;
