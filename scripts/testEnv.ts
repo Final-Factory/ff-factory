@@ -59,6 +59,9 @@ process.env.FF_MEASURE_INTEGRITY ??= 'off';
 process.env.FF_COMMIT_CHECK ??= 'off';
 // w6476: no test daemon starts a keep-awake holder (machine/daemon.ts awake); server/machines.test.ts's w3337 test turns it on.
 process.env.FF_KEEP_AWAKE ??= 'off';
+// w7000: no test daemon is a real one (machine/daemon.ts real): one built with no session factory and no pool listed the
+// machine's processes, took BEAST's live workers for its own stopped sessions and ended them all; a test hands it deps.
+process.env.FF_REAL_PROCS ??= 'off';
 // w6476: npm, which some tests run for real, turns on node's compile cache, kept in <temp>/node-compile-cache: not in a test.
 process.env.NODE_DISABLE_COMPILE_CACHE ??= '1';
 // w5545: a test's unity-slot or bench ticket never asks the worker's real daemon (its token would file a real request).
@@ -77,6 +80,7 @@ export const KEPT_FF_ENV = new Set([
   'FF_MEASURE_INTEGRITY',
   'FF_COMMIT_CHECK',
   'FF_KEEP_AWAKE',
+  'FF_REAL_PROCS',
   'FF_TIMING_TESTS',
   'FF_NETWORK_TESTS',
   'FF_TEST_FILE_TIMES',

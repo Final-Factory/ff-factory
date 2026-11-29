@@ -40,8 +40,9 @@
   Whisper on this PC's GPU for the portal's mic (w615, docs/voice.md): a model name (large-v3-turbo) turns it on, off
   turns it off. Left out: a re-run keeps what the daemon has (a new install: off).
 .PARAMETER WorkerFence
-  With -Update (w5377): turn the worker write fence on or off, as ops_worker machine_update worker_fence does. On sets this
-  PC's daemon.json key (workerIntegrity: low, Low integrity level), off removes it. Left out: the install keeps what it has.
+  With -Update (w5377), or on a fresh install (w7001): turn the worker write fence on or off, as ops_worker machine_update
+  worker_fence does. On sets this PC's daemon.json key (workerIntegrity: low, Low integrity level), off removes it. Left
+  out: the install keeps what it has (a fresh install: off).
 .PARAMETER WorkerCaps
   With -Update (w5554, docs/worker-caps.md): set the per-worker memory, process and temp-disk caps' mode in daemon.json
   (workerCaps), as ops_worker machine_update worker_caps does: warn (the default when absent: measure and report only),
@@ -70,11 +71,6 @@
   With -Update (w6378): set daemon.json's liveRunGuard, as ops_worker machine_update live_run_guard does: warn (the
   default) logs a WARNING when a sandbox trim, release or delete would hit a sandbox where a run of its worker still
   lives; off looks at nothing (the way back). Left out: the install keeps what it has.
-.PARAMETER InstallHelpers
-  With -Update (w6665): add the administrator helpers the install lacks (the firewall groups, the player-slot file and
-  the portal's ssh key), as ops_worker machine_update install_helpers does. One administrator prompt, on this PC's
-  desktop when the update has no console, waited for 5 minutes; declined or unanswered, the update carries on without
-  them. -NoSsh still leaves the key out (-NoFirewall is not passed on with -Update).
 .PARAMETER ReadLog
   With -Update (w6599): set daemon.json's readLog, as ops_worker machine_update read_log does: warn (the default)
   records what workers open outside the work folder and not on its allowlist, refusing nothing; off runs no ETW
@@ -93,13 +89,16 @@
   folders the per-slot fence would close to every sandbox worker, whoever made it, and refuses nothing; on is the enforcing fence, not built yet (the daemon runs it as
   warn); off (the default) stops the watch. Takes effect at the daemon's next start. Left out: the install keeps what it has.
 .PARAMETER HelperHeal
-  With -Update (w6913): set daemon.json's helperHeal, as ops_worker machine_update helper_heal does. warn (the default)
-  makes every update and tools run report where this PC is off what the installer gives every Windows worker (firewall
-  rules, the player-slot config, the portal's key where an sshd runs) and changes nothing; on is the heal in one elevated
-  prompt, not built yet (runs as warn); off says nothing. Left out: the install keeps what it has.
+  With -Update (w6913): set daemon.json's helperHeal, as ops_worker machine_update helper_heal does. on (the default):
+  an update over the daemon's link that finds this PC off what the installer gives every Windows worker (firewall
+  rules with the agent node tailnet only, the player-slot config, the portal's key where an sshd runs) makes them again
+  in one administrator prompt on this PC's desktop, and asks again after a decline only when something new is missing;
+  warn reports and changes nothing; off says nothing. Left out: the install keeps what it has.
 .PARAMETER MachineConfig
-  With -Update (w6949, docs/machine-config.md): set daemon.json's machineConfig, as ops_worker machine_update
-  machine_config does. warn (the default) reports where daemon.json is off this machine's config file and changes nothing;
+  With -Update (w6949, docs/machine-config.md), or on a fresh install (w7001): set daemon.json's machineConfig, as
+  ops_worker machine_update machine_config does. A fresh install with enforce and -WorkerFence on writes this machine's
+  config file's chosen keys into the new daemon.json; if the daemon then does not connect, it puts daemon.json back
+  without them, with warn. warn (the default) reports where daemon.json is off this machine's config file and changes nothing;
   enforce has every update take the file's chosen keys and write the file back, only with the worker fence on and the file
   owned by an administrator, SYSTEM or the task's user. Left out: the install keeps what it has.
 .PARAMETER DaemonTmpdir
@@ -177,7 +176,6 @@ param(
     [string]$SshHost = '',
     [switch]$NoSsh,
     [switch]$Update,
-    [switch]$InstallHelpers,
     [switch]$Tools,
     [string]$DaemonRef = '',
     [string]$Owner = '',
@@ -373,7 +371,6 @@ if ($Update) {
     if ($LongRuns) { $argv += @('--long-runs', $LongRuns) }
     if ($LiveRunGuard) { $argv += @('--live-run-guard', $LiveRunGuard) }
     if ($ReadLog) { $argv += @('--read-log', $ReadLog) }
-    if ($InstallHelpers) { $argv += '--install-helpers' }
     if ($EditorGitPackages) { $argv += @('--editor-git-packages', $EditorGitPackages) }
     if ($SlotFence) { $argv += @('--slot-fence', $SlotFence) }
     if ($HelperHeal) { $argv += @('--helper-heal', $HelperHeal) }
@@ -388,6 +385,9 @@ if ($Update) {
     if ($MoveToDevDrive) { $argv += '--move-to-dev-drive' }
     if ($DevDriveMaxGB) { $argv += @('--dev-drive-max-gb', $DevDriveMaxGB) }
     if ($DevDriveSkip) { $argv += @('--dev-drive-skip', $DevDriveSkip) }
+    # w6913: an update is the install run again, so its opt-outs reach it too.
+    if ($NoFirewall) { $argv += '--no-firewall' }
+    if ($NoSsh) { $argv += '--no-ssh' }
     # A local checkout given with -Source is the daemon code too: no download at all.
     if ($Source -and -not $temp) { $argv += @('--source', $Source) }
     try {
@@ -408,6 +408,9 @@ if ($ClaudeConfigDir) { $argv += @('--claude-config-dir', $ClaudeConfigDir) }
 if ($FirewallSuffix) { $argv += @('--firewall-suffix', $FirewallSuffix) }
 if ($NoFirewall) { $argv += '--no-firewall' }
 if ($NoCleanup) { $argv += '--no-cleanup' }
+# w7001 (docs/machine-config.md): a fresh install's own fence and machine config switch.
+if ($WorkerFence) { $argv += @('--worker-fence', $WorkerFence) }
+if ($MachineConfig) { $argv += @('--machine-config', $MachineConfig) }
 if ($AbsoluteWorktrees) { $argv += '--absolute-worktrees' }
 if ($UnitySlotsDir) { $argv += @('--unity-slots-dir', $UnitySlotsDir) }
 if ($SshHost) { $argv += @('--ssh-host', $SshHost) }

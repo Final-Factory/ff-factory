@@ -23,7 +23,11 @@ export function jobTitle(workId: string, description: string, opts: { clip?: boo
   const t = head + d;
   if (t.length <= TITLE_MAX) return t;
   if (opts.clip) return `${head}${d.slice(0, TITLE_MAX - head.length - 1).trimEnd()}…`;
-  throw new Error(`title "${t}" is ${t.length} characters; keep "${workId}: <description>" to ${TITLE_MAX}`);
+  // w7018: refused, not cut, as a title written for the job should be (24 refusals in a week, 2026-11-22..29): say by how
+  // much, with a cut at a word to start from, so the next call is the last.
+  const room = TITLE_MAX - head.length - 1;
+  const at = d.lastIndexOf(' ', room);
+  throw new Error(`title "${t}" is ${t.length} characters; keep "${workId}: <description>" to ${TITLE_MAX} (cut ${t.length - TITLE_MAX} or more, e.g. "${d.slice(0, at > room / 2 ? at : room).trimEnd()}")`);
 }
 
 /** The description part of a title ("w513: LothDesktop install" -> "LothDesktop install"). */

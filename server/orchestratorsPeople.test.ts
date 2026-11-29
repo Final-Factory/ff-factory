@@ -193,6 +193,10 @@ test('filing and dedupe: the overlap is found at once, a repeat is the same requ
   // The dispatcher heard both, each attributed to its person.
   await until('both requests reach the dispatcher', () => heard(dispatcher().info.id, '[work request]').length === 2);
   assert.deepEqual(heard(dispatcher().info.id, '[work request]').map((e) => e.requestedBy?.userId).sort(), ['ben', 'lothsahn']);
+  // w7018: the notice of the repeat says up front what its start_agent needs; the first, with nothing in flight, does not.
+  const notices = heard(dispatcher().info.id, '[work request]');
+  assert.match(notices.find((e) => e.text.includes('w2 from'))!.text, /Strong overlap in flight with w1: start_agent with work_id "w2" is refused unless you pass override_duplicate/);
+  assert.doesNotMatch(notices.find((e) => e.text.includes('w1 from'))!.text, /Strong overlap in flight/);
 
   // Starting the repeat is refused until merged, or overridden with a reason.
   const start = await call(dispatcher().info, 'start_agent', { sandbox: 'pc/alpha', prompt: 'fix it', title: 'Belt fix', work_id: 'w2' });
@@ -209,6 +213,11 @@ test('filing and dedupe: the overlap is found at once, a repeat is the same requ
   assert.match(heard(loth.id, '[dispatch]')[0].text, /^\[dispatch\] w2 "Belt splitter desync on load": merged into w1 /);
   assert.equal(heard(ben.id, '[dispatch]').length, 0, 'Ben filed w1 and was not asked anything');
   assert.match(o.requireWork('w2').log.at(-1)!, /dispatcher: merged into w1/);
+  // w7018: a title over 120 characters is cut at a word and filed, and the reply says so (it was refused, and filed again).
+  const long = await call(ben, 'request_work', { title: `Make the conveyor tooltip show throughput ${'and more detail '.repeat(8)}end`, brief: 'Tooltip.' });
+  assert.equal(long.isError, false, long.text);
+  assert.match(long.text, /Its title was 173 characters, over 120: it was filed as "Make the conveyor tooltip show throughput and more detail .*…"/);
+  assert.ok([...store.work.values()].some((w) => w.title.length <= 120 && w.title.endsWith('more…')));
 });
 
 test('budgets and limits: a few filings per message of the person; a person’s next message restores them', async (t) => {
