@@ -97,6 +97,8 @@ import { designGoAsk } from './designGo.ts';
 import { failureLine, failureOf, failurePriority, kindOfKey, structuredFailure, wordFailure, type Failure } from './failurePriority.ts';
 import { openQuestionsOf } from './reports.ts';
 import { auditExclusions, exclusionMode, exclusionReason, markText, needsUnreasoned, warnLine, type ExclusionFacts, type ExclusionVerdict } from './exclusionAudit.ts';
+import { waitingItems } from '../shared/waiting.ts';
+import type { WorkLive } from '../shared/workState.ts';
 import { DISK_CLEANUP_FLOOR_GB, REPORT_KINDS, WORK_PRIORITIES, asWorkPriority, atLeast, questionFor, type ReportKind, type ReportSummary } from '../shared/types.ts';
 import { FOR_YOU_CHARS, FOR_YOU_KEPT, forYouId, splitForYou } from '../shared/forYou.ts';
 
@@ -107,6 +109,24 @@ export interface MoveBefore {
   handedBack?: WorkItem['handedBack'];
   gateResumes?: WorkItem['gateResumes'];
   link?: NonNullable<WorkItem['links']>[string];
+}
+
+/** At most this many closed requests go to the page (forPage): open and stalled ones always go. */
+export const PAGE_CLOSED_MAX = 100;
+
+/**
+ * What the page gets of the ledger: every open and stalled request, and those closed in the last 3 days, the newest
+ * PAGE_CLOSED_MAX of them; newest change first. w6872: the cap of 100 was on all of them, so once more than 100 requests had
+ * changed since, an open one that only waited (w6706's and w6708's [needs you], raised 06:13 and 07:00 UTC) left the page and
+ * its card left the Waiting tab, while list_work and the w6813 guard, reading the whole ledger, said it was there.
+ */
+export function workForPage(items: Iterable<WorkItem>, now: number): WorkItem[] {
+  const since = now - 3 * 86_400_000;
+  const all = [...items].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  const open = (w: WorkItem) => isOpen(w) || w.status === 'stalled';
+  const closed = all.filter((w) => !open(w) && Date.parse(w.updatedAt) >= since).slice(0, PAGE_CLOSED_MAX);
+  const keep = new Set(closed);
+  return all.filter((w) => open(w) || keep.has(w));
 }
 
 export function moveBeforeOf(w: WorkItem, sessionId: string): MoveBefore {
@@ -421,6 +441,8 @@ export interface OrchestratorsDeps {
    * publishedFilesOf). Every relay of a request's report to a worker waiting on it carries it outside the report's cut.
    */
   publishedFiles?: (w: WorkItem) => string;
+  /** w6872: every request's live state (Agents.workLive), for the Waiting tab's own check (onWaitingTab); absent: no card is taken as shown. */
+  workLive?: () => ReadonlyMap<string, WorkLive>;
   /** w2358: runs `fn` with the computers (Agents.places) computed once, until placesChanged (Agents.withPlacesOnce). */
   placesOnce?: <T>(fn: () => T) => T;
   placesChanged?: () => void;
@@ -1657,6 +1679,18 @@ It is for your part of the work, not an answer to another worker's question.`;
     return undefined;
   }
 
+  /**
+   * w6872: whether `w` is a card on `person`'s own Waiting tab ("Waiting on you"), by the page's own steps
+   * (web/src/components/DispatcherPanel.tsx): the request is among those the page gets (forPage), and waitingItems, over its
+   * live state, lists it as their move. The w6813 guard refuses an ask_person copy only then.
+   */
+  onWaitingTab(w: WorkItem, person: Pick<Requester, 'userId' | 'displayName'>): boolean {
+    if (!this.forPage().includes(w)) return false;
+    const live = this.d.workLive?.().get(w.id);
+    if (!live) return false;
+    return waitingItems([w], new Map([[w.id, live]]), { userId: person.userId, displayName: person.displayName, reviewer: false })[0]?.mine === true;
+  }
+
   /** Copies refused once by cardCopyRefusal (w6813), by chat, request and [needs you]: the same call again goes through. */
   private readonly cardCopies = new Set<string>();
 
@@ -1675,8 +1709,10 @@ It is for your part of the work, not an answer to another worker's question.`;
     const w = id ? this.store.work.get(id) : undefined;
     const r = w && isOpen(w) && w.needsYou && !w.needsYou.answered ? w.needsYou : undefined;
     // Only a card that shows with buttons: one with its answers listed, on a request not blocked (a blocked one's card leaves
-    // the tab, as w6781's did from 14:40 while the copy of its GPU-label question, #151470, was the only one).
+    // the tab, as w6781's did from 14:40 while the copy of its GPU-label question, #151470, was the only one), and that the
+    // tab really draws for them (w6872: w6706's and w6708's were refused as copies while their page lacked them).
     if (!w || !r?.asks?.length || w.status === 'blocked' || w.blocked || !r.who.some((n) => same(n, person.displayName) || same(n, person.userId))) return undefined;
+    if (!this.onWaitingTab(w, person)) return undefined;
     const key = `${asker}
 ${w.id}
 ${r.raisedAt ?? r.at}
@@ -2197,11 +2233,9 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     return w;
   }
 
-  /** What the page shows: every open item, and those closed in the last 3 days, at most 100. */
+  /** What the page shows (workForPage): every open and stalled item, and those closed in the last 3 days. */
   forPage(): WorkItem[] {
-    const since = this.now().getTime() - 3 * 86_400_000;
-    const keep = [...this.store.work.values()].filter((w) => isOpen(w) || w.status === 'stalled' || Date.parse(w.updatedAt) >= since);
-    return keep.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, 100);
+    return workForPage(this.store.work.values(), this.now().getTime());
   }
 
   /** A line in a request's log, saved (w5914: server/routeRequests.ts notes the route requests and the waiting workers). */
