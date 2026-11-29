@@ -420,6 +420,12 @@ export interface DaemonConfig {
    */
   helperHeal?: 'off' | 'warn' | 'on';
   /**
+   * w6949: this machine's config file (docs/machine-config.md): "warn" (unset) has every update say where daemon.json is
+   * off the file and change nothing; "enforce" has every update take the file's chosen keys and write the file back. Read
+   * by the updater, not the daemon; never in the file itself; set remotely by `ops_worker machine_update machine_config`.
+   */
+  machineConfig?: 'warn' | 'enforce';
+  /**
    * w6378: a trim, release or delete of a sandbox where a run of its worker still lives (a night, a unity-slot run, a
    * batchmode Unity): "warn" (default) logs a WARNING and goes ahead; "off" looks at nothing (machine/liveRunGuard.ts).
    */

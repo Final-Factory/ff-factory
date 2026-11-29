@@ -171,6 +171,8 @@ export interface LinkUpdateFlags {
   slotFence?: 'off' | 'warn' | 'on';
   /** w6913: daemon.json `helperHeal`, off, warn (the default) or on: whether every update and tools run reports where the Windows computer is off the installer's helper baseline (firewall rules, slot config, the portal's key); on is the heal, not built yet, run as warn; any OS writes it; unset: carried. */
   helperHeal?: 'off' | 'warn' | 'on';
+  /** w6949: daemon.json `machineConfig`, warn (the default) or enforce: whether every update takes this machine's config file's chosen keys over daemon.json (docs/machine-config.md); enforce only with a person's go; unset: carried. */
+  machineConfig?: 'warn' | 'enforce';
 }
 
 /**

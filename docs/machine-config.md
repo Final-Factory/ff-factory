@@ -13,12 +13,47 @@ and `machine/machineConfig.ts` (the daemon's read). Tests: `machine/machineConfi
 
 1. **Warn (built).** The daemon reads the file and compares it. Nothing writes the file, and nothing acts on a
    difference. Where nothing has written a file yet, the report says "no config file yet".
-2. **Enforce (not built; needs lothsahn's go).** The installer writes the file from today's values where there is none
-   (`seedMachineConfig`), so nothing changes at rollout. After that, every update rewrites daemon.json's chosen keys from
-   the file. `ops_worker machine_update` settings write the file through the daemon or the update job, and the portal
-   takes its record and the hard-coded sets from the file. It needs three things before it merges: a recovery that needs
-   nobody at the machine, tested; an independent review PASS; and lothsahn's own go. CI's install test
-   (`.github/workflows/worker-update.yml`) is to rebuild a machine from its config.
+2. **Enforce (built, off on every machine; merging it and turning it on each need lothsahn's go).** A per-machine
+   switch, daemon.json `machineConfig` (`warn`, the default, or `enforce`), set with `ops_worker machine_update
+   machine_config` (installer `--machine-config`, install.ps1 `-MachineConfig`). It is never in the file, so the file
+   cannot turn its own enforcement on or off (`SWITCH_DAEMON_KEYS`). With `enforce`, every update:
+   1. reads the file and checks it may act on it (below); if not, it is **held**: one WARNING line says why, and
+      daemon.json stays as it was, the update going on;
+   2. sets daemon.json's chosen keys (`CONFIG_DAEMON_KEYS`) to the file's, and unsets the ones the file leaves out,
+      before the update's own flags apply, so a flag in the same update still wins. Each change is printed as
+      `key: old -> new`. A value holding a secret-looking key (`voice`) is never taken from the file or written to it,
+      and stays in daemon.json only;
+   3. keeps the daemon.json it replaced as `daemon.json.machine-config-before` beside it (the recovery, below);
+   4. after it wrote daemon.json, writes the file from it (`machineConfigAfter`), so a flag lands in the file and the
+      next update keeps it. Where there was no file it seeds one from daemon.json as it is, so turning it on changes
+      nothing.
+
+   The portal's section (its record, NO_TIMED_RUNS/NO_PLAYERS) is still only reported: the portal does not take its
+   values from the file yet, and a fresh install does not read one yet. The install test in
+   `machine/machineConfigEnforce.test.ts` rebuilds a machine's daemon.json from its file: a bare daemon.json with only
+   what the installer derives converges to the file's every key, and a second update changes nothing.
+
+### When the file is held
+
+The update acts on the file only when all of these hold (shared/machineConfig.ts `convergeDaemonConfig`,
+machine/machineConfig.ts `machineConfigOwnerProblem`); anything else is held:
+
+- the worker fence is on (`workerFenceOf`): Windows `workerIntegrity: "low"`, macOS `workerFence: "seatbelt"`, Linux
+  `writeLock: true`. With it off, a worker could have written the file. The fence keys are config keys too, so a file
+  that turns the fence off holds every update after that one;
+- the file reads, parses, holds no secret-looking key, and names this machine's id;
+- its folder and the file are owned by a trusted account: on Windows this session's user, the task's user (an
+  elevated update), Administrators or SYSTEM, and neither carries a Low or Untrusted integrity label (a Low worker's
+  files are owned by the task's own user, so the label is what tells; icacls prints it and Get-Acl's Sddl does not,
+  measured on BEAST); on macOS and Linux this user or root, with no group or other write bit.
+
+### The recovery: nobody at the machine
+
+If the new daemon does not come back after an enforcing update, the link job's put-back (scripts/worker/linkJob.ts
+`putBack`) first puts `daemon.json.machine-config-before` back as daemon.json with `machineConfig: "warn"`, then the
+old code, so the old daemon starts on the settings it ran with and the next update only reports. A restore that fails
+is said, and the code still goes back. An update seen through drops the kept copy; every update drops a stale one
+before it starts. The other way back is `machine_update machine_config warn`. Tests: `machine/machineConfigEnforce.test.ts`.
 
 ## Where it lives
 
@@ -35,9 +70,10 @@ Only the installer, the updater and the daemon write the file; workers only read
 worker's fence is on (w6950 review F6): Windows' Low integrity no-write-up rule (`workerIntegrity`, a per-machine
 switch), the macOS Seatbelt fence (`workerFence`, off by default: docs/worker-fence.md) and Linux's landlock fence. On
 Windows any unfenced process or other local account can create a file in `%ProgramData%\FinalFactory` and own it. In
-the warn stage a planted file only changes a report. Before the enforce stage acts on the file it must put the path on
-the write guard's deny list, require every worker machine to be fenced, and have the installer check the file's owner
-(and refuse a file it did not write).
+the warn stage a planted file only changes a report. The enforce stage therefore acts on the file only with the fence
+on and a trusted owner ("When the file is held" above), and the agent tool guard protects the file's folder
+(server/agents.ts, `machineConfigFolder` of the path the daemon reports): a worker can neither write nor name it, and
+reads its drift through list_machines.
 
 **Secrets never go in it.** A key name anywhere in the file that looks like a secret (token, secret, password,
 credential, api key, private key, cookie) makes the whole file `refused`. The report names that key and never prints
@@ -95,6 +131,6 @@ own daemon.json (`daemonJson`) has no key outside them.
 
 ## How a person changes it (enforce stage)
 
-Through `ops_worker machine_update`, the same as today's settings: the update writes the file, then daemon.json from
-it. A hand edit on one machine is the difference the config exists to remove. Holds change only in code, approved by
+Through `ops_worker machine_update`, the same as today's settings: with `machine_config enforce` set, the update takes
+the file's keys, applies the flags, writes daemon.json and then the file from it. A hand edit on one machine is the difference the config exists to remove. Holds change only in code, approved by
 the person who set them.

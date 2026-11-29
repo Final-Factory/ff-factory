@@ -52,8 +52,14 @@ export const DAEMON_CHOICE_KEYS = [
   'unitySlotsDir',
 ] as const;
 
+/**
+ * daemon.json's switch for this file's stage (`machine_update machine_config`): a feature key the baseline compares, never
+ * in the file, so a file cannot turn its own enforcement on or off.
+ */
+export const SWITCH_DAEMON_KEYS: readonly string[] = ['machineConfig'];
+
 /** Every daemon.json key the config's daemon section holds: the feature switches and the choices above. */
-export const CONFIG_DAEMON_KEYS: readonly string[] = [...FEATURE_KEYS, ...DAEMON_CHOICE_KEYS];
+export const CONFIG_DAEMON_KEYS: readonly string[] = [...FEATURE_KEYS, ...DAEMON_CHOICE_KEYS].filter((k) => !SWITCH_DAEMON_KEYS.includes(k));
 
 /**
  * daemon.json keys the installer derives, never chosen per machine, so the config does not hold them, each for its
@@ -209,7 +215,97 @@ export function parseMachineConfig(text: string): { config: MachineConfig } | { 
  */
 export function seedMachineConfig(o: { id: string; daemon: Record<string, unknown>; portal: Record<string, unknown>; holds?: Record<string, string> }): MachineConfig {
   const pick = (from: Record<string, unknown>, keys: readonly string[]) => Object.fromEntries(keys.filter((k) => from[k] !== undefined).map((k) => [k, from[k]]));
-  return { version: MACHINE_CONFIG_VERSION, id: o.id, daemon: pick(o.daemon, CONFIG_DAEMON_KEYS), portal: pick(o.portal, PORTAL_CONFIG_KEYS), holds: { ...(o.holds ?? {}) } };
+  return { version: MACHINE_CONFIG_VERSION, id: o.id, daemon: Object.fromEntries(Object.entries(pick(o.daemon, CONFIG_DAEMON_KEYS)).filter(([, v]) => !secretKeyIn(v))), portal: pick(o.portal, PORTAL_CONFIG_KEYS), holds: { ...(o.holds ?? {}) } };
+}
+
+// ---------------------------------------------------------------- enforce stage (w6949, docs/machine-config.md)
+
+/** daemon.json `machineConfig`: warn (unset) reports only; enforce has every update converge daemon.json to the file. */
+export type MachineConfigMode = 'warn' | 'enforce';
+export function machineConfigMode(v: unknown): MachineConfigMode {
+  return v === 'enforce' ? 'enforce' : 'warn';
+}
+
+/**
+ * The worker fence that must be on before the file is acted on (w6950 review F6): with it off, a worker could have
+ * written the file. Windows' Low integrity cannot write up into ProgramData's Medium folder; Seatbelt and Landlock allow
+ * writes only to listed folders, and the config's folder is none of them.
+ */
+export function workerFenceOf(platform: NodeJS.Platform): { key: string; want: unknown } {
+  if (platform === 'win32') return { key: 'workerIntegrity', want: 'low' };
+  if (platform === 'darwin') return { key: 'workerFence', want: 'seatbelt' };
+  return { key: 'writeLock', want: true };
+}
+
+/** How the file was read for the converge step. */
+export type MachineConfigRead = { state: 'missing' } | { state: 'unreadable'; reason: string } | { state: 'read'; text: string };
+
+export interface MachineConfigConverge {
+  mode: MachineConfigMode;
+  /** daemon.json's settings to carry into the update: the file's chosen keys over the old ones (or the old ones, held). */
+  daemon: Record<string, unknown>;
+  /** What the file changed, one line each; a value with a secret-looking key is not shown. */
+  changed: string[];
+  /** Write the file after the update from this base, its daemon section from daemon.json as written (machineConfigAfter). */
+  base?: MachineConfig;
+  /** Why the file was not acted on: the update goes on with daemon.json as it was. */
+  held?: string;
+}
+
+/** A daemon.json value the file can never hold: one with a secret-looking key inside (an `env` with a token). */
+const secretHeld = (v: unknown) => !!secretKeyIn(v);
+
+/**
+ * The enforce stage's step before an update writes daemon.json. warn: nothing. enforce: the file's daemon section replaces
+ * daemon.json's chosen keys (a key left out is unset), except values holding a secret-looking key, which stay in daemon.json
+ * only. No file yet: the update seeds it from today's values, so nothing changes. A file it cannot trust (the fence off, not
+ * read, refused, another machine's, an owner that is not the daemon's account or an administrator) is held: nothing is
+ * changed from it and the update goes on, so a bad file never stops an update (the recovery: docs/machine-config.md).
+ */
+export function convergeDaemonConfig(o: { daemon: Record<string, unknown>; id: string; platform: NodeJS.Platform; read: MachineConfigRead; ownerProblem?: string }): MachineConfigConverge {
+  const mode = machineConfigMode(o.daemon.machineConfig);
+  const keep = (held?: string): MachineConfigConverge => ({ mode, daemon: o.daemon, changed: [], ...(held ? { held } : {}) });
+  if (mode === 'warn') return keep();
+  const fence = workerFenceOf(o.platform);
+  if (o.daemon[fence.key] !== fence.want) return keep(`the worker fence is off here (daemon.json ${fence.key} is not ${JSON.stringify(fence.want)}), so a worker could have written the file (w6950 review F6)`);
+  if (o.read.state === 'missing') return { mode, daemon: o.daemon, changed: [], base: seedMachineConfig({ id: o.id, daemon: o.daemon, portal: {}, holds: machineHoldsOf(o.id) }) };
+  if (o.read.state === 'unreadable') return keep(`the file could not be read (${o.read.reason})`);
+  if (o.ownerProblem) return keep(o.ownerProblem);
+  const p = parseMachineConfig(o.read.text);
+  if ('error' in p) return keep(`the file is ${p.refused ? 'refused' : 'not a config'}: ${p.error}`);
+  if (p.config.id.toLowerCase() !== o.id.toLowerCase()) return keep(`the file is for machine ${JSON.stringify(p.config.id)}, not ${o.id}`);
+  const next = { ...o.daemon };
+  const changed: string[] = [];
+  const shown = (v: unknown) => (v === undefined ? 'unset' : secretHeld(v) ? 'a value with a secret-looking key, not shown' : short(flagValue(v)));
+  for (const k of CONFIG_DAEMON_KEYS) {
+    if (secretHeld(o.daemon[k])) continue;
+    const want = p.config.daemon[k];
+    if (flagValue(want) === flagValue(o.daemon[k])) continue;
+    changed.push(`${k}: ${shown(o.daemon[k])} -> ${shown(want)}`);
+    if (want === undefined) delete next[k];
+    else next[k] = want;
+  }
+  return { mode, daemon: next, changed, base: p.config };
+}
+
+/**
+ * The file an enforcing update writes: its base with the daemon section from daemon.json as written, so a machine_update
+ * flag lands in the file too and the next update keeps it. Values holding a secret-looking key are left out (`secretOnly`).
+ */
+export function machineConfigAfter(base: MachineConfig, after: Record<string, unknown>): { config: MachineConfig; secretOnly: string[] } {
+  const secretOnly = CONFIG_DAEMON_KEYS.filter((k) => after[k] !== undefined && secretHeld(after[k]));
+  const daemon = Object.fromEntries(CONFIG_DAEMON_KEYS.filter((k) => after[k] !== undefined && !secretHeld(after[k])).map((k) => [k, after[k]]));
+  return { config: { ...base, daemon, holds: { ...machineHoldsOf(base.id), ...base.holds } }, secretOnly };
+}
+
+/**
+ * w6950 review F6: the folder of a machine's config file, from the path its daemon reported (either OS's separators, as the
+ * portal may run on another OS), for the agent tool guard's protected paths: a worker neither writes nor names it (it reads
+ * the file's drift through list_machines). Undefined for no path or a bare file name.
+ */
+export function machineConfigFolder(file: string | undefined): string | undefined {
+  const m = file ? /^(.*)[\\/][^\\/]+$/.exec(file) : null;
+  return m && m[1] ? m[1] : undefined;
 }
 
 /** The holds a machine has today (SYSTEM_SETTINGS_HOLDS), for its seed. */
