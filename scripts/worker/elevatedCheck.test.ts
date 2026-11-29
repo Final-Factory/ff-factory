@@ -309,3 +309,21 @@ test('w7035: a Unity editor path with forward slashes reaches the firewall step 
   // Only Windows drive paths are touched: a Mac editor path stays as it is.
   assert.equal(unityOf(['/Applications/Unity/Hub/Editor/6000.3.19f1/Unity.app']), '/Applications/Unity/Hub/Editor/6000.3.19f1/Unity.app');
 });
+
+test('w6599: a read log task step passes with add and a SID, or remove alone; anything else is refused', () => {
+  const sid = 'S-1-5-21-111-222-333-1001';
+  assert.deepEqual(checkSteps([{ kind: 'read-log-task', action: 'add', sid }, { kind: 'read-log-task', action: 'remove' }], WIN), []);
+  const bad = checkSteps([{ kind: 'read-log-task', action: 'run', sid }, { kind: 'read-log-task', action: 'add', sid: 'S-1-5-21-1 & calc' }, { kind: 'read-log-task', action: 'remove', sid }, { kind: 'read-log-task', action: 'add', sid, args: ['x'] }, { kind: 'read-log-task', action: 'add', sid, source: 'F:\\x.cs' }], WIN);
+  assert.equal(bad.length, 5, bad.join('\n'));
+  assert.match(bad[0], /step 1: .*not add or remove/);
+  assert.match(bad[1], /step 2: .*not a SID/);
+  assert.match(bad[2], /step 3: .*removal takes no account/);
+  assert.match(bad[3], /step 4: .*only action and sid/);
+  assert.match(bad[4], /step 5: unknown field\(s\) source/);
+});
+
+test('w7075 finding 4: action and sid belong to the read log task alone', () => {
+  const ctx = { platform: 'win32' as NodeJS.Platform, adminKeysFile: 'C:\\ProgramData\\ssh\\administrators_authorized_keys', firewallScript: 'x', devDriveScript: 'y' };
+  const p = checkSteps([{ kind: 'revoke-key', file: ctx.adminKeysFile, blob: 'AAAAC3NzaC1lZDI1NTE5AAAAIA', sid: 'S-1-5-18', action: 'add' } as never], ctx);
+  assert.ok(p.some((x) => /unknown field\(s\) sid, action|unknown field\(s\) action, sid/.test(x)), p.join('; '));
+});

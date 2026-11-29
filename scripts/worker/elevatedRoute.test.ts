@@ -130,12 +130,16 @@ test('w7036: whoami /user /fo csv /nh gives the SID', () => {
 
 test('w7036: the code list is what the elevated half needs: every file exists, and elevatedRun.ts imports only from it', () => {
   for (const r of ELEVATED_CODE) assert.ok(fs.existsSync(path.join(SRC, r)), r);
-  for (const f of ['elevatedRun.ts', 'elevatedCheck.ts', 'portalSsh.ts']) {
-    const text = fs.readFileSync(path.join(SRC, 'scripts', 'worker', f), 'utf8');
-    for (const m of text.matchAll(/^import .* from '([^']+)';$/gm)) {
-      const spec = m[1];
+  // Every module of the list reaches only node's own and the list (w7075 finding 5: static imports, re-exports, import()
+  // and require, in either quote).
+  for (const f of ELEVATED_CODE.filter((r) => r.endsWith('.ts'))) {
+    const text = fs.readFileSync(path.join(SRC, f), 'utf8');
+    const specs = [...text.matchAll(/(?:^|\n)\s*(?:import|export)\b[^;'"]*?\bfrom\s*(['"])([^'"]+)\1|\bimport\s*\(\s*(['"])([^'"]+)\3|\brequire\s*\(\s*(['"])([^'"]+)\5|^import\s*(['"])([^'"]+)\7/gm)].map((m) => m[2] ?? m[4] ?? m[6] ?? m[8]!);
+    assert.ok(specs.length > 0 || !/\bimport\b/.test(text), `${f}: no import read`);
+    for (const spec of specs) {
       if (spec.startsWith('node:')) continue;
-      assert.ok(ELEVATED_CODE.includes(path.posix.join('scripts/worker', spec)), `${f} imports ${spec}, which the protected copy would not have`);
+      const target = path.posix.normalize(path.posix.join(path.posix.dirname(f), spec));
+      assert.ok(ELEVATED_CODE.includes(target), `${f} imports ${spec}, which the protected copy would not have`);
     }
   }
   // The scripts the steps run reach only files in the list ($PSScriptRoot-relative).

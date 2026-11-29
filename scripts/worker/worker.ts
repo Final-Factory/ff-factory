@@ -56,6 +56,7 @@ import { ELEVATE_PS, ELEVATE_STRICT_PS } from './elevate.ts';
 import { elevatedFromFile, runElevatedSteps } from './elevatedRun.ts';
 import { elevatedPlan, readElevatedLogs, REFUSED_EXIT as ELEVATED_REFUSED, routeMode, sidFromWhoami } from './elevatedRoute.ts';
 import { clearHealRecord, clearHelperAsk, healNote, helperAskDecision, helperHealDecision, noteHealDeclined, noteHelperDeclined, readHelperAsks, warnHoldsFirewall } from './helperAsks.ts';
+import { READ_LOG_TASK } from '../../machine/readLog.ts';
 
 export const LAYOUT_VERSION = 1;
 export const DEFAULT_REPO = 'https://github.com/Final-Factory/FinalFactory.git';
@@ -116,7 +117,7 @@ export const anchorOf = (m: Pick<Manifest, 'devDrive'> | undefined) => (m?.devDr
 
 /** What the uninstall removes besides the root, recorded as the install makes it. */
 export interface OutsideItem {
-  kind: 'task' | 'launchagent' | 'systemd-unit' | 'firewall-group' | 'file' | 'authorized-key' | 'dev-drive';
+  kind: 'task' | 'launchagent' | 'systemd-unit' | 'firewall-group' | 'file' | 'authorized-key' | 'dev-drive' | 'read-log-task';
   name: string;
   /** authorized-key: the key's base64 (the lines the uninstall removes). */
   note?: string;
@@ -1785,6 +1786,13 @@ export function firewallArgs(action: 'add' | 'remove', l: Layout, slots: number,
  */
 export type { ElevatedStep } from './elevatedCheck.ts';
 
+/** What an administrator step does, in the install's words (w6599 added the read log's task). */
+function stepWhat(s: ElevatedStep, doing = false): string {
+  if (s.kind === 'firewall') return doing ? 'Windows Firewall: making the rules' : 'the firewall rules';
+  if (s.kind === 'read-log-task') return "the read log's elevated helper (the FFFactoryReadLog task)";
+  return doing ? "the portal's ssh key into administrators_authorized_keys" : "the portal's ssh key in administrators_authorized_keys";
+}
+
 /** Run the steps in this process when it is elevated, else in an elevated copy of this script (one prompt). Returns its log. */
 async function elevatedSteps(steps: ElevatedStep[], o: { root?: string; timeoutMs?: number; strict?: boolean } = {}): Promise<string> {
   if (!steps.length) return '';
@@ -2214,6 +2222,16 @@ export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'pre
   if (hold) say(`Skipped the firewall rules (w6913): ${hold}. machine_update helper_heal on makes them.`);
   else if (isWin && o.firewall) steps.unshift({ kind: 'firewall', args: firewallArgs('add', l, o.maxSandboxes, editors, o.firewallSuffix) });
   else if (isWin) say('Skipped the firewall rules (--no-firewall): players will prompt on first start.');
+  // w6599: the read log's elevated helper (lothsahn: "Run only the read-log helper elevated, as its own task, from a folder
+  // only admins can write"), in the same one prompt, on every Windows PC: every install and update makes it (a new helper
+  // beside the old one, nothing deleted), and an unattended update heals it when the task is missing. One per PC: its pipe
+  // and task names are fixed, so a second instance (a firewall suffix) leaves it to the main one. root.json lists it once made.
+  const readLog = isWin && !o.firewallSuffix && !!f.probe.sid;
+  if (readLog) steps.push({ kind: 'read-log-task', action: 'add', sid: f.probe.sid });
+  const recordReadLog = () => {
+    noteOutside(m, { kind: 'read-log-task', name: READ_LOG_TASK, note: "the read log's helper (w6599, warn only): a SYSTEM task running %ProgramData%\\FFFactoryReadLog\\bin\\ffreadlog-*.exe (the machine's ProgramData, never the environment's) for this account's daemon; that folder only administrators can write" });
+    writeManifest(l.root, m);
+  };
   if (steps.length) {
     // The heal (w6913): an unattended update (the daemon's link) asks only when the machine is off the helper baseline,
     // on this PC's desktop, once; a declined or failed prompt is not asked again until something new is missing.
@@ -2222,12 +2240,12 @@ export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'pre
     // Only what this run's steps can put right counts (w6913 review): the key only with a key step (the installer writes it
     // only where an sshd answers its keyscan, which a Running service on another port does not), the rules only with the
     // firewall step. Else an accepted prompt that fixes nothing would be asked again at every update.
-    const addressed = (d: string) => (/^portalSsh /.test(d) ? steps.some((s) => s.kind === 'authorize-key') : steps.some((s) => s.kind === 'firewall'));
-    const read = unattended ? await helperDriftNow(l, m, keyExisted !== undefined) : undefined;
+    const addressed = (d: string) => (/^portalSsh /.test(d) ? steps.some((s) => s.kind === 'authorize-key') : /^readLogTask /.test(d) ? readLog : steps.some((s) => s.kind === 'firewall'));
+    const read = unattended ? await helperDriftNow(l, m, keyExisted !== undefined, readLog) : undefined;
     const drift = read?.filter(addressed);
     const decision = helperHealDecision({ update: !!o.update, elevated: elevated(), console: !!process.stdin.isTTY, desktop: unattended && (await hasDesktop()), heal, drift, declined: readHealRecord(l.root) });
-    const what = steps.map((s) => (s.kind === 'firewall' ? 'Windows Firewall: making the rules' : "the portal's ssh key into administrators_authorized_keys")).join(', and ');
-    const skipped = steps.map((s) => (s.kind === 'firewall' ? 'the firewall rules' : "the portal's ssh key")).join(' and ');
+    const what = steps.map((s) => stepWhat(s, true)).join(', and ');
+    const skipped = steps.map((s) => stepWhat(s)).join(' and ');
     if (!decision.run) say(`Helper heal (w6913): skipped ${skipped}: ${decision.why}.`);
     else {
       say(`${what} (one administrator prompt${decision.onDesktop ? " on this PC's desktop, waited for 5 minutes" : ''}; ${decision.why})...`);
@@ -2243,7 +2261,8 @@ export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'pre
         // A read that fails or reads nothing for sure notes what was asked for, so it is not asked again blind; the
         // report at the update's end clears the note once a sure read finds nothing off.
         // Only what this run's steps addressed is noted (w6913 fifth review): a helper left out on purpose was never asked for.
-        const after = (await helperDriftNow(l, m, true))?.filter(addressed);
+        if (readLog && readLogTaskThere()) recordReadLog();
+        const after = (await helperDriftNow(l, m, true, readLog))?.filter(addressed);
         if (after && !after.length) clearHealRecord(l.root);
         else {
           const note = healNote(drift, after);
@@ -2254,7 +2273,8 @@ export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'pre
         say(text.replace(/^key-existed=.*\n?/m, '').trim());
       } catch (e) {
         const why = (e as Error).message;
-        const now = (await helperDriftNow(l, m, keyExisted !== undefined))?.filter(addressed);
+        if (readLog && readLogTaskThere()) recordReadLog();
+        const now = (await helperDriftNow(l, m, keyExisted !== undefined, readLog))?.filter(addressed);
         // w6913 review: firewall.ps1 runs first, so a later step's failure (the key), or a run stopped midway, can leave
         // rules made. The groups only it makes are read back (installOnlyGroups: never the slot group the lab script shares,
         // nor a rule an "allow access" prompt made, which is in no group): any rule there and root.json lists them all.
@@ -3279,15 +3299,24 @@ async function helperBaselineReport(l: Layout, m: Manifest, heal: HelperHealSett
  * undefined when the read itself threw. `keyPlaced`: the portal's key was just written to the account's own file, which
  * root.json lists only after the step. Never throws.
  */
-async function helperDriftNow(l: Layout, m: Manifest, keyPlaced = false): Promise<string[] | undefined> {
+async function helperDriftNow(l: Layout, m: Manifest, keyPlaced = false, readLog = false): Promise<string[] | undefined> {
   try {
     // A Mac or Linux PC: its slot config and the portal's key where an sshd runs (no firewall rules are made there).
     if (!isWin) return helperDrift(await readUnixHelpers({ root: l.root, pairs: m.slots, platform: process.platform }));
     const flags = await readHelperBaseline({ root: l.root, pairs: m.slots, key: keyPlaced || m.outside.some((x) => x.kind === 'authorized-key'), ps: (script) => ps('reading the helper baseline', script, 60_000), ...(m.firewallSuffix ? { suffix: m.firewallSuffix } : {}) });
-    return helperDrift(flags);
+    const drift = helperDrift(flags);
+    // w6599: the read log's task, readable unelevated (its rights give Authenticated Users read)
+    if (readLog && !readLogTaskThere()) drift.push('readLogTask missing');
+    return drift;
   } catch {
     return undefined;
   }
+}
+
+/** w6599: whether the FFFactoryReadLog task is registered (schtasks /query, which its rights let any account read). */
+function readLogTaskThere(): boolean {
+  if (!isWin) return false;
+  return spawnSync('schtasks.exe', ['/query', '/tn', READ_LOG_TASK], { windowsHide: true, timeout: 30_000, stdio: 'ignore' }).status === 0;
 }
 
 /**
@@ -3740,6 +3769,7 @@ export async function uninstall(o: UninstallOptions): Promise<void> {
     for (const dir of [l.sandboxes, l.seed]) if (unlinkRootFolder(dir)) say(`Removed the junction ${dir}.`);
     steps.push({ kind: 'dev-drive', args: devDrivePsArgs(['-Action', 'remove', '-Root', hostDirOf(m.devDrive, l.root)]) });
   }
+  if (isWin && m.outside.some((x) => x.kind === 'read-log-task')) steps.push({ kind: 'read-log-task', action: 'remove' });
   const stepsRun = await uninstallElevated(steps, l.root);
   if (stepsRun.text) say(stepsRun.text);
   if (!isWin && slotConfigRoot(macSlotConfig())?.startsWith(l.root)) {
