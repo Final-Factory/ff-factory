@@ -9,6 +9,36 @@ The nightly run plays from its sandbox's pair since w1099; the nightly lab's own
 `--max-sandboxes N` makes the sandboxes' count and these N pairs together. The design and the inventory it rests on: [worker-root.md](worker-root.md). lothsahn's
 decisions of 2026-10-06 override it where they differ (listed at the end).
 
+## One build for every worker and every OS (w6996)
+
+lothsahn, 2026-11-29: "Stop building architecture specific fixes unless you're blocked on capability somehow. Make sure
+every worker change applies to all architectures and except for a slow rollout for safety, should eventually be on for all
+workers. We need to have our workers look as similar as possible." And: "Make sure this is in your rules for how the workers
+and portal is updated. If we run into a problem on one worker and solve it, it should be solved for all workers."
+
+This binds every change to workers, machines, the daemon, the installers (`install.ps1`, `install.sh`, `join.sh`), the
+updater (the update over the daemon's link, `ops_worker machine_update`), CI scripts and runner tooling:
+
+- **Built for Windows, macOS and Linux together**, in one pull request or one planned series. An OS is left out only when it
+  truly lacks the capability, and the PR says which capability and shows the evidence (the OS's docs, a probe's output, the
+  exact error). Where the mechanism differs by OS (Seatbelt, Landlock, a Windows job object or ACL), each OS gets its own
+  mechanism; the behaviour is the same.
+- **A staged rollout for safety is fine** (warn first, one machine first), and its plan ends with the change on for every
+  worker on every OS. No OS is left off, and no machine-specific switch is left on at the end: a per-machine setting used for
+  the rollout is removed, or set the same everywhere, by the plan's last step.
+- **Machines differ only in their config files**: sizing, in `machine.json` ([machine-config.md](machine-config.md)) and the
+  values the installer writes from it. Paths, gates, fences, tools and behaviour are the same code on every worker.
+- **A fix found on one machine is built into the shared code, the installer or the updater**, so every worker gets it on its
+  next update and a new machine gets it at install. It is never left as a hand fix on that machine (a command over ssh, a
+  file edited in place, a registry key or service setting set by hand) or a setting only that machine has. When a hand fix
+  was needed to get a machine working now, the same PR or a handed-up follow-up builds it in.
+
+A PR for any of these carries a `## Platforms` section: one line per OS (built and tested; built, tested by CI only; or left
+out, with the missing capability and its evidence), the rollout's stages ending "on for every worker", and, for a fix found
+on one machine, the shared change that gives it to every worker. The same question is on the evidence gate's merge
+checklist (ff-agents `evidence-gate`, `checklists/merge.md`). Misses it would have caught: ffu #1207 and #1224 (memory
+gates for CI runners, Linux only) and w5616's per-slot Claude Code home (ff-factory #1653, macOS and Linux only).
+
 ## The layout
 
 ```text
@@ -52,7 +82,7 @@ MCP-for-Unity editor plugin), Unity's caches, logs and licence (`%LOCALAPPDATA%\
 | What | Windows | macOS |
 |---|---|---|
 | The service | scheduled task `FFFactoryDaemon` (at logon, the user's interactive session, not elevated) | LaunchAgent `com.fffactory.daemon` (`~/Library/LaunchAgents`); on Linux the systemd user unit `~/.config/systemd/user/com.fffactory.daemon.service` |
-| Firewall rules | group "Final Factory player slots" (one inbound rule per slot exe path, any protocol, every profile, any address), group "Final Factory Unity editors" (each Unity editor the Hub has: inbound and outbound, TCP and UDP, any address) and group "Final Factory agent node" (one inbound rule for `<root>\tools\node\node.exe`, the agents' node at its one fixed path, w1742, any protocol and port, from Tailscale only since w5581: [The agent node's firewall rule](#the-agent-nodes-firewall-rule-w5581)) and group "Final Factory ffu-server" (inbound TCP from Tailscale only for `ffu-server.exe` in each ffu slot's `target\debug`, `target\release` and `bin`, w5442; [ffu-sandboxes.md](ffu-sandboxes.md)); the step also deletes rules earlier prompts left for programs under `<root>\tmp` | none |
+| Firewall rules | group "Final Factory player slots" (one inbound rule per slot exe path, any protocol, every profile, from Tailscale and the home network (LocalSubnet) since w6948), group "Final Factory Unity editors" (each Unity editor the Hub has: inbound and outbound, TCP and UDP; inbound from Tailscale and the home network since w6948, outbound any address) and group "Final Factory agent node" (one inbound rule for `<root>\tools\node\node.exe`, the agents' node at its one fixed path, w1742, any protocol and port, from Tailscale only since w5581: [The agent node's firewall rule](#the-agent-nodes-firewall-rule-w5581)) and group "Final Factory ffu-server" (inbound TCP from Tailscale only for `ffu-server.exe` in each ffu slot's `target\debug`, `target\release` and `bin`, w5442; [ffu-sandboxes.md](ffu-sandboxes.md)); the step also deletes rules earlier prompts left for programs under `<root>\tmp` | none |
 | The slot config for scripts outside the daemon | `%ProgramData%\FinalFactory\player-slots.json` | `~/.config/finalfactory/player-slots.json` |
 | The Unity slots mailbox (`~/.ff-factory/unity-slots`, its standard place: no pointer is written, so the daemon, its agents and the nightly harness all use the same one, w469) | `%USERPROFILE%\.ff-factory\unity-slots` | `~/.ff-factory/unity-slots` |
 | The Dev Drive (w900, w1070) | the SYSTEM tasks `ffsb-helper-mount` (also at every boot), `-trim` and `-compact`, and their script in `%ProgramData%\ffsb-helpers`; the folder given at install, which keeps the drive's file and what starts before it (`devdrive.vhdx`, `devdrive.json`, `start-daemon.ps1`, `moved.json`) | none |
@@ -82,7 +112,7 @@ check fails**, listing every problem with its fix:
 
 - not elevated (Windows); node 22.6+; git 2.48+ (decision 12: it offers `winget install --id Git.Git -e` and installs only on an explicit "y"; on a Mac it names `brew upgrade git`); git-lfs; Claude Code;
 - the root: an absolute path whose parent exists, empty or new, or this machine's earlier install (a re-run);
-- at least 20 GB free there (the clone is about 11 GB; each sandbox 15 to 125 GB on BEAST, measured in w511);
+- at least 20 GB free there (the clone is about 11 GB; each sandbox 15 to 125 GB on BEAST, measured in w511). An update of a root that has its clone only warns below 20 GB (w6936): it keeps the clone, fetches nothing into it and replaces only the daemon's code, and puts the old daemon back by itself if the new one does not come up. It also warns below 2 GB where the daemon's code goes. Warn-only for now; any refusal comes in a separate change;
 - the portal answers and accepts the credential for this machine id (`GET /machine/whoami`);
 - no daemon already installed under the same service name from elsewhere (that is a migration);
 - someone is logged on (Windows: the daemon runs in the interactive session for the Claude login, the GPU and Unity).
@@ -495,6 +525,10 @@ turns off its key expiry, as for the machines added before.
 
 ### Updating
 
+**What an update carries is the same for every worker** (w6996, [the rule](#one-build-for-every-worker-and-every-os-w6996)):
+a problem solved on one machine is solved in the shared code, the installer or this update, so every worker gets it here; a
+setting only one machine has is sizing in its config file, or it is a rollout stage the plan ends.
+
 **A portal update does not need a worker update** (w605). The portal and the daemon are versioned by their protocol
 (`server/machineProtocol.ts`), not by commit: a daemon from another commit whose protocol the portal drives (7 and up
 today) shows "update available" and keeps taking, starting and resuming agents ([machines.md](machines.md),
@@ -861,7 +895,8 @@ makes the helpers" above):
 
 - the daemon's hello: the machine baseline's `install.*` flags (`install.nodeRule` `tailnet`, `any address`, `missing`
   or `unread`; `install.slotRules`, `install.ffuRules`, `install.unityRules` `ok`, `missing <n> of <m>` or
-  `unread <n> of <m>`, ffu also `any address <n> of <m>`; `install.slotFile` `ok`, `missing` or `stale`;
+  `unread <n> of <m>`, ffu also `any address <n> of <m>`, and the slots and editors `any address <n> of <m>` for a rule
+  that takes more than the tailnet and LocalSubnet (w6948; drift, which the heal's remake narrows); `install.slotFile` `ok`, `missing` or `stale`;
   `install.portalSsh` `ok (recorded in root.json)`, `ok (no sshd)` or `missing (sshd runs, no key)`). Only a positive read
   is ok: a program the read has no `ok` line for is `unread`, and the node and ffu-server are `tailnet` only when their
   rule's addresses were read and are all the tailnet (w5581). The hello waits at most 15 s for the read (as long as it
@@ -924,8 +959,9 @@ rule to the tailnet") it allowed every address, so on BEAST anything on its LAN 
   not seen running or the read failed). A rule whose addresses could not be read is not counted as wide. The rule is
   inbound only: the daemon's link to the portal is outbound and never filtered by it.
 - **Revert** (back to any address): a rule widened by hand is made tailnet only again by the next install, update or
-  repair (on a machine with `helper_heal warn` or `off`, no update or repair rebuilds the rules while the node's or
-  ffu-server's rule reads open or unread, so a widened rule stays until the setting is on), so a wider rule needs a code change in `firewall.ps1` (its `Add-Allow ... -Tailnet` for the node), merged and
+  repair (on a machine with `helper_heal warn` or `off`, no update or repair rebuilds the rules while the node's,
+  ffu-server's, a player slot's or an editor's rule reads open or unread, so a widened rule stays until the setting is
+  on), so a wider rule needs a code change in `firewall.ps1` (its `Add-Allow ... -Tailnet` for the node), merged and
   rolled out. A test install's group carries its suffix (`'Final Factory agent node <suffix>'`).
 
 ### The Dev Drive (w900)

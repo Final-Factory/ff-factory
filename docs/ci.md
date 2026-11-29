@@ -16,6 +16,11 @@ once its push runs and its pull request's runs have finished green. Still on `ma
 run and the daily whole Windows suite (schedules). The whole suite on `main` by hand: `gh workflow run ci.yml --ref
 main` (likewise `vm-scripts.yml`, `windows.yml -f all=true`, `worker-update.yml`, `dev-drive.yml`).
 
+**CI scripts and runner tooling run on every OS** (lothsahn, 2026-11-29, w6996): a change to a workflow's scripts, a
+runner's tooling or a gate on the runners is built for the Windows, macOS and Linux runners together, an OS left out only
+for a missing capability the PR shows, and a fix found on one runner goes into the shared scripts
+([worker-install.md](worker-install.md#one-build-for-every-worker-and-every-os-w6996)).
+
 ## What failed, 2026-09-26..10-10 (w922, measured)
 
 373 failed or timed-out jobs (concurrency cancels left out): 37% real bugs, 36% flaky tests, 6% runner or mirror hangs,

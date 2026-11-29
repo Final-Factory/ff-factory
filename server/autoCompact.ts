@@ -84,15 +84,33 @@ export const SETTLE_MS = 2_000;
  * orchestrator's summaries were 6-7k tokens and the dispatcher's 10-12k (portal coordinator_context, 2026-10-24, estimated).
  */
 export const LEAN_SUMMARY =
-  'Leave out what your brief, CLAUDE.md and memory already say (standing rules, how the tools work) and the full text of waiting cards and questions (list_work id has them): one line per open request, its question in a few words.';
+  'Leave out what your brief, CLAUDE.md and memory already say (standing rules, how the tools work) and the full text of waiting cards and questions (mcp__sandboxes__list_work id has them): one line per open request, its question in a few words.';
 
 /** What a person's orchestrator keeps across an automatic compaction: Claude Code's /compact focus. */
 export const PERSONAL_FOCUS =
-  `Automatic compaction by FF Factory. Keep, exactly: every request still open (its wNNN id, title, state, the worker session id, its sandbox or machine, PR numbers, and what it waits on); every question you asked your person that they have not answered, and every question of theirs you have not answered yet; decisions, approvals and holds, each with the person who gave it; timers, heartbeat and wake_me check-ins you set, and why; anything you promised to report or check. Keep every id with what it is. Finished work: one line each at most. Your memory folder is unchanged, and list_work has the ledger. ${LEAN_SUMMARY}`;
+  `Automatic compaction by FF Factory. Keep, exactly: every request still open (its wNNN id, title, state, the worker session id, its sandbox or machine, PR numbers, and what it waits on); every question you asked your person that they have not answered, and every question of theirs you have not answered yet; decisions, approvals and holds, each with the person who gave it; timers, heartbeat and wake_me check-ins you set, and why; anything you promised to report or check. Keep every id with what it is. Finished work: one line each at most. Your memory folder is unchanged, and mcp__sandboxes__list_work has the ledger. ${LEAN_SUMMARY}`;
 
 /** What a worker keeps across an automatic compaction (w1469). */
 export const WORKER_FOCUS =
-  "Automatic compaction by FF Factory. Keep, exactly: every request you are on (its wNNN id, title and person), its brief's goal, done-when and constraints, and every person's words quoted in it or since, word for word, with who said them; your branch, sandbox, commits pushed and PR numbers with their state; what is done and verified and how (the commands and their results), what is left, and what you wait on; the files and line numbers you are changing and why; corrections and decisions, each with who gave them; ids with what they are. Finished steps: one line each at most. The ledger (read_work) has the requests.";
+  "Automatic compaction by FF Factory. Keep, exactly: every request you are on (its wNNN id, title and person), its brief's goal, done-when and constraints, and every person's words quoted in it or since, word for word, with who said them; your branch, sandbox, commits pushed and PR numbers with their state; what is done and verified and how (the commands and their results), what is left, and what you wait on; the files and line numbers you are changing and why; corrections and decisions, each with who gave them; ids with what they are. Finished steps: one line each at most. The ledger (mcp__machine__read_work) has the requests.";
+
+/**
+ * w7018: the summary writes each tool by the name it is called by. Measured 2026-11-22..29: after compactions whose
+ * summaries listed tools bare ("list_work", "decide_work"), orchestrators and the dispatcher called those bare names and got
+ * "No such tool available", and the over-corrected "mcp__sandboxes__Read" too. The focuses above name tools in full for it.
+ */
+export function toolNamesLine(worker: boolean): string {
+  const [prefix, eg] = worker ? ['mcp__machine__', 'read_work'] : ['mcp__sandboxes__', 'list_work'];
+  return `Write every tool by the exact name you call it by, as your tool list has it: ${prefix}${eg}, never a bare ${eg}; built-in tools (Read, Grep, Glob, Bash, Edit, Write, ToolSearch) take no prefix.`;
+}
+
+/** A focus with toolNamesLine after it, when it still fits Claude Code's /compact focus (COMPACT_FOCUS_CHARS). */
+export function withToolNames(focus: string, worker: boolean): string {
+  const line = toolNamesLine(worker);
+  if (focus.includes(line)) return focus;
+  const out = `${focus.trim()} ${line}`;
+  return out.length <= COMPACT_FOCUS_CHARS ? out : focus;
+}
 
 /** The defaults of a worker's compaction (w1469): its context, its context before a long wait, and the pilot's share in percent. */
 export const WORKER_COMPACT_DEFAULTS = { atTokens: 200_000, beforeWaitTokens: 100_000, pilotPercent: 34 } as const;
@@ -198,7 +216,7 @@ export function workerCompactionDue(info: Pick<SessionInfo, 'contextTokens' | 'l
 
 /** What the dispatcher keeps across an automatic compaction. */
 export const DISPATCHER_FOCUS =
-  `Automatic compaction by FF Factory. Keep, exactly: every open or queued request (its wNNN id, title, who asked, its state, the worker session id and sandbox or machine, PR numbers, and what it waits on: a slot, a check, a person); decisions, approvals, holds and priorities, each with the person who gave it; deploy and release checks in flight; timers you set and why; capacity facts you still rely on (which machine or slot is out, and since when). Keep every id with what it is. Finished work: one line each at most. Your memory folder is unchanged, and list_work has the ledger. ${LEAN_SUMMARY}`;
+  `Automatic compaction by FF Factory. Keep, exactly: every open or queued request (its wNNN id, title, who asked, its state, the worker session id and sandbox or machine, PR numbers, and what it waits on: a slot, a check, a person); decisions, approvals, holds and priorities, each with the person who gave it; deploy and release checks in flight; timers you set and why; capacity facts you still rely on (which machine or slot is out, and since when). Keep every id with what it is. Finished work: one line each at most. Your memory folder is unchanged, and mcp__sandboxes__list_work has the ledger. ${LEAN_SUMMARY}`;
 
 export interface AutoCompactSettings {
   atTokens: number;
@@ -234,6 +252,19 @@ export function quietWaitMs(info: Pick<SessionInfo, 'contextTokens'>, s: AutoCom
 }
 
 const num = (n: number) => n.toLocaleString('en-US');
+
+/**
+ * The reason a token-triggered compaction names once it really starts: the limit that fired it, not the one crossed first.
+ * With a quiet wait in force (hard over the soft atTokens, idleSeconds set), a context at hardAtTokens or more compacts at
+ * the turn's end (the hard limit, while a person may be talking), else after the idle spell (the soft limit). Other
+ * triggers keep their reason.
+ */
+export function firedReason(due: AutoCompaction, ctx: number | undefined, s: AutoCompactSettings): string {
+  const hard = s.hardAtTokens ?? 0;
+  if (due.trigger !== 'tokens' || !ctx || (s.idleSeconds ?? 0) <= 0 || hard <= s.atTokens) return due.reason;
+  if (ctx >= hard) return `the context reached the hard limit of ${num(hard)} tokens (${num(ctx)} tokens now; it applies while the conversation is active, and the soft limit of ${num(s.atTokens)} was passed too)`;
+  return `the conversation was idle past ${s.idleSeconds} s with the context over the soft limit of ${num(s.atTokens)} tokens (${num(ctx)} tokens now; the hard limit is ${num(hard)})`;
+}
 
 /**
  * Whether this orchestrator's conversation is due for an automatic compaction now, by its measured context and its last
@@ -447,9 +478,10 @@ export class AutoCompactor {
         return `not yet: ${due.reason}; it compacts after ${s2.idleSeconds} s without a turn (${Math.ceil(wait / 1000)} s more), or at once from ${num(s2.hardAtTokens!)} tokens`;
       }
     }
+    if (!worker && due.trigger === 'tokens') due = { trigger: due.trigger, reason: firedReason(due, s.info.contextTokens, autoCompactSettings(this.cfg)) };
     const dispatcher = s.info.orchestratorRole === 'dispatcher' || (!s.info.orchestratorRole && !s.info.requestedBy);
     const own = asked || owed?.focus;
-    const focus = own || (worker ? WORKER_FOCUS : dispatcher ? DISPATCHER_FOCUS : PERSONAL_FOCUS);
+    const focus = withToolNames(own || (worker ? WORKER_FOCUS : dispatcher ? DISPATCHER_FOCUS : PERSONAL_FOCUS), !!worker);
     this.requested.delete(id);
     this.attempts.set(id, now);
     const n = (owed?.attempts ?? 0) + 1;

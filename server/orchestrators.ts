@@ -874,6 +874,8 @@ export class Orchestrators {
   onPersonMessage?: (from: Requester, to: Requester, text: string) => void;
   /** An intake request waits for a person's approval, or a worker raised a design question (index.ts notifies). */
   onIntakeAttention?: (w: WorkItem, what: 'pending' | 'design') => void;
+  /** w6966: a worker was linked to a request (linkWorker): Agents sends a nightly-run worker's daemon its marks at once. */
+  onWorkerLinked?: (w: WorkItem, session: string, machineId?: string) => void;
   /** A coordinator's turn was stopped for passing its budget (w2007): index.ts pushes `what` to these people (user ids). */
   onTurnBudget?: (session: SessionInfo, users: string[], what: string) => void;
   /** Notices gathered for the dispatcher, per person they are about. */
@@ -2800,7 +2802,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     this.store.putWork(w);
     this.store.dropWork(pruneIds(this.store.work.values(), undefined, this.now().getTime()));
     this.countFiledFollowUp(w, related);
-    this.gatherForDispatcher(owner, requestNotice(w));
+    this.gatherForDispatcher(owner, requestNotice(w, this.blockingOverlaps(w)));
     const overlap = w.overlaps.length ? ` Possible overlap: ${w.overlaps.slice(0, 3).map(overlapLine).join('; ')}. Tell ${owner.displayName}; the dispatcher decides.` : '';
     const urgent = failure && priority !== (input.priority ?? 'normal') ? ` Filed urgent: it is a ${failure.kind} (${failure.why}); desyncs, crashes and hangs are urgent (w4810). Lower it with update_work only if it is not one.` : '';
     const relayed = !human && (chat.turnFrom ?? chat.lastFrom) === 'human' ? ` Filed as not ${owner.displayName}'s own ask${mine.hint} (w5507): the tools that need their ask refuse it until update_work with their words.` : '';
@@ -2948,7 +2950,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     this.stamp(w, `filed by FF Factory for ${owner.displayName} (w1867): their orchestrator reached ${INVESTIGATE_AT} filings ${hit === 'turn' ? 'in one turn' : 'since they last wrote'}; counts against no limit; needs ${placed.needs === 'agent' ? 'an agent slot only' : 'a game sandbox'} (${placed.how})`);
     this.store.putWork(w);
     this.store.dropWork(pruneIds(this.store.work.values(), undefined, now.getTime()));
-    this.gatherForDispatcher(owner, requestNotice(w));
+    this.gatherForDispatcher(owner, requestNotice(w, this.blockingOverlaps(w)));
     return w;
   }
 
@@ -3013,7 +3015,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       // The dispatcher's: the owners; a personal orchestrator's: its person. The people the dispatcher's own errors go to (index.ts audience).
       const users = dispatcher ? this.d.identity.list().filter((u) => u.role === 'owner').map((u) => u.userId) : [owner.userId];
       this.onTurnBudget?.(info, users, `FF Factory stopped a turn of ${who}: it made ${hit.calls} model calls and read ${(hit.tokensRead / 1_000_000).toFixed(1)}M tokens, over the per-turn budget (${caps}). ${w.id} looks into why.`);
-      this.gatherForDispatcher(owner, requestNotice(w));
+      this.gatherForDispatcher(owner, requestNotice(w, this.blockingOverlaps(w)));
     } catch (e) {
       console.warn(`orchestrators: the budget request for ${s.info.id} was not filed: ${(e as Error).message}`);
     }
@@ -6041,7 +6043,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     leg.overlaps = findOverlaps({ keys: leg.keys, title: leg.title }, this.pool(leg.id)).filter((o) => o.ref !== w.id);
     this.stamp(leg, `filed by FF Factory for worker ${sessionId} on ${w.id} (w1969 timed_place) from ${x.from}: queued for ${x.needs.join(' > ')}, the computers of the timing order (w2055: idle first, then pre-emption, then by priority): ${x.why}`);
     this.store.putWork(leg);
-    this.gatherForDispatcher(w.requestedBy, requestNotice(leg));
+    this.gatherForDispatcher(w.requestedBy, requestNotice(leg, this.blockingOverlaps(leg)));
     return leg;
   }
 
@@ -6095,7 +6097,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       this.stamp(w, `ledger: undecided for ${mins} min: offered to the dispatcher again (w2217)`);
       this.store.putWork(w);
       console.log(`ledger: ${w.id} undecided for ${mins} min: offered to the dispatcher again (w2217)`);
-      this.gatherForDispatcher(w.requestedBy, `${requestNotice(w)}\n\nOffered again by FF Factory (w2217): it has sat undecided for ${mins} min since its first [work request]. Decide it now (start it, queue it for capacity, block it or ask); left undecided, it shows as Stalled.`);
+      this.gatherForDispatcher(w.requestedBy, `${requestNotice(w, this.blockingOverlaps(w))}\n\nOffered again by FF Factory (w2217): it has sat undecided for ${mins} min since its first [work request]. Decide it now (start it, queue it for capacity, block it or ask); left undecided, it shows as Stalled.`);
       offered.push(w.id);
     }
     return offered;
@@ -6335,7 +6337,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     p.overlaps = findOverlaps({ keys: p.keys, title: p.title }, this.pool(p.id)).filter((o) => o.ref !== w.id);
     this.stamp(p, `filed by FF Factory for worker ${sessionId} on ${w.id} (w1945 request_pair): ${pairText(pair)}; counts against no limit`);
     this.store.putWork(p);
-    this.gatherForDispatcher(w.requestedBy, requestNotice(p));
+    this.gatherForDispatcher(w.requestedBy, requestNotice(p, this.blockingOverlaps(p)));
     return p;
   }
 
@@ -7170,6 +7172,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     } else w.status = 'active';
     this.stamp(w, `dispatcher: ${what}${was}${others.length ? `; still blocked on ${gatesName(others)}, ${opts.moved ? 'the wait it moved with' : "another worker's wait"}` : ''}`);
     this.store.putWork(w);
+    this.onWorkerLinked?.(w, s.id, machine);
     if (opts.reply !== false || settled?.asked.length) this.toPeople(opts.reply !== false ? [...w.requesters, ...(settled?.asked ?? [])] : settled!.asked, dispatchNotice(w, what));
   }
 
@@ -8194,7 +8197,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     this.stamp(w, `filed for ${f.owner.displayName} from standing agent "${f.agentName}"'s delegation ${f.delegationId} (${how})`);
     this.store.putWork(w);
     this.store.dropWork(pruneIds(this.store.work.values(), undefined, this.now().getTime()));
-    this.gatherForDispatcher(w.requestedBy, requestNotice(w));
+    this.gatherForDispatcher(w.requestedBy, requestNotice(w, this.blockingOverlaps(w)));
     return { item: w, repeat: false };
   }
 
@@ -8677,10 +8680,10 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
   /** An approved intake request's notice for the dispatcher, with the crash requests that look like it (w1827). */
   private intakeNoticeOf(w: WorkItem): string {
     const peers = this.crashPeers(w);
-    if (!peers.length) return requestNotice(w);
+    if (!peers.length) return requestNotice(w, this.blockingOverlaps(w));
     this.stamp(w, `crash requests that look like it: ${peers.map((p) => `${p.id} (${crashKinship(this.crashFactsOf(w), this.crashFactsOf(p)).why})`).join('; ')}; the dispatcher compares FFBox's findings and decides whether one worker takes them`);
     this.store.putWork(w);
-    return `${requestNotice(w)}\n\n${this.crashPeersText(w, peers)}`;
+    return `${requestNotice(w, this.blockingOverlaps(w))}\n\n${this.crashPeersText(w, peers)}`;
   }
 
   private crashFactsOf(w: WorkItem) {
@@ -9274,7 +9277,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     }
     this.store.putWork(w);
     this.store.dropWork(pruneIds(this.store.work.values(), undefined, this.now().getTime()));
-    this.gatherForDispatcher(person, requestNotice(w));
+    this.gatherForDispatcher(person, requestNotice(w, this.blockingOverlaps(w)));
     const ids = candidates.map((x) => x.w.id);
     const text = ids.length ? `Filed as ${id}; it may repeat ${ids.join(', ')}.` : `Filed as ${id}.`;
     return {

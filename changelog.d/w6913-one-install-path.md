@@ -7,4 +7,5 @@
   `<root>/helper-heal.json`, shown on the machine's card and not asked again until something new is missing.
   `machine_update helper_heal warn|off` turns the heal off remotely (on is the default). `install_helpers` is removed.
   The agent node's firewall rule is made tailnet only by every install, update and repair (lothsahn: "Close it to
-  tailscale on all workers now"); `-AgentNodeAnyAddress` is gone.
+  tailscale on all workers now"); `-AgentNodeAnyAddress` is gone. With w6948's enforce stage, the same update also narrows
+  player-slot and editor rules still open to any address; on a `warn` or `off` machine an open one holds the rebuild.

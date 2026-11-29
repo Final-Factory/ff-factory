@@ -6,7 +6,7 @@ import { tmpDir } from './testTmp.ts';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { parseHolders, holdersScript, type Holder } from './agentNodeHolders.ts';
-import { AGENT_NODE, TAILNET_FORMS, agentNodeDir, agentNodeExe, agentNodeHome, agentNodePathDir, agentNodeStamp, daemonNodeDir, daemonNodeExe, ensureAgentNode, ensureDaemonNode, labelProblem, readProblem, agentsCannotRun, treeDiff, treeDigest, firewallCheckScript, parseFirewallCheck, type AgentNodeDeps } from './agentNode.ts';
+import { AGENT_NODE, HOME_FORMS, TAILNET_FORMS, agentNodeDir, agentNodeExe, agentNodeHome, agentNodePathDir, agentNodeStamp, daemonNodeDir, daemonNodeExe, ensureAgentNode, ensureDaemonNode, labelProblem, readProblem, agentsCannotRun, treeDiff, treeDigest, firewallCheckScript, parseFirewallCheck, type AgentNodeDeps } from './agentNode.ts';
 
 /**
  * w1742: the agents' node lives at one fixed path per Windows worker root, so no worker unpacks its own into a session temp
@@ -749,7 +749,7 @@ test('w5581: the firewall read lists the tailnet-only paths an allow rule does n
  * values BEAST's real ones gave (the ops worker's elevated read, 2026-11-25: RemoteAddress the string 'Any'). The earlier
  * tests only matched the script's text, and the check it held said "tailnet only" for BEAST's wide rule on every run.
  */
-function runCheck(node: string, remote: string[], opts: { inBulk?: boolean; peers?: string[]; running?: boolean; procsThrow?: boolean; reReadThrows?: boolean } = {}): string {
+function runCheck(node: string, remote: string[], opts: { inBulk?: boolean; peers?: string[]; running?: boolean; procsThrow?: boolean; reReadThrows?: boolean; home?: boolean } = {}): string {
   const rule = '{a7aa1dbe-357d-42e0-9480-e0ae525264e7}';
   const arr = (xs: string[]) => `@(${xs.map((x) => `'${x}'`).join(',')})`;
   const mocks = `
@@ -760,7 +760,7 @@ function Get-Process { param($ErrorAction) ${opts.procsThrow ? "throw 'Access is
 function Get-NetTCPConnection { param($State, $OwningProcess, $ErrorAction) if ($State -eq 'Listen') { [pscustomobject]@{ LocalPort = 8891 } } else { foreach ($p in ${arr(opts.peers ?? ['127.0.0.1', '100.86.157.116'])}) { [pscustomobject]@{ LocalPort = 8891; RemoteAddress = $p } }; [pscustomobject]@{ LocalPort = 50000; RemoteAddress = '8.8.8.8' } } }
 `;
   const file = path.join(tmpDir('fwcheck-'), 'check.ps1');
-  fs.writeFileSync(file, mocks + firewallCheckScript([node], 'F:\\ffw\\tmp', [node]));
+  fs.writeFileSync(file, mocks + (opts.home ? firewallCheckScript([node], 'F:\\ffw\\tmp', [], [node]) : firewallCheckScript([node], 'F:\\ffw\\tmp', [node])));
   const r = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', file], { encoding: 'utf8' });
   fs.rmSync(path.dirname(file), { recursive: true, force: true });
   assert.equal(r.status, 0, r.stderr);
@@ -787,6 +787,29 @@ test('w5581: the firewall read, run, finds BEAST\'s wide node rule and passes a 
   assert.deepEqual([noProcs?.wide, noProcs?.peersUnknown], [[node], [`unread ${node}`]]);
 });
 
+test('w6948: the firewall read, run, passes a slot rule from the tailnet and LocalSubnet and finds a wider one', { skip: process.platform !== 'win32' && 'needs Windows PowerShell' }, () => {
+  const slot = 'F:\\ffw\\players\\slot1-0\\player\\finalfactory.exe';
+  // As a hosted runner read the narrowed rule back (w6948 leg 1): LocalSubnet first, the tailnet's mask form.
+  const home = parseFirewallCheck(runCheck(slot, ['LocalSubnet', '100.64.0.0/255.192.0.0', 'fd7a:115c:a1e0::/48'], { home: true }));
+  assert.deepEqual([home?.missing, home?.wide, home?.from], [[], [], [`${slot} LocalSubnet,100.64.0.0/255.192.0.0,fd7a:115c:a1e0::/48`]]);
+  assert.deepEqual([home?.peers, home?.peersUnknown], [[], []], 'no peers read for the slots and editors');
+  assert.deepEqual(parseFirewallCheck(runCheck(slot, ['Any'], { home: true }))?.wide, [slot], 'every Windows worker today: from any address');
+  assert.deepEqual(parseFirewallCheck(runCheck(slot, ['192.168.1.0/255.255.255.0', '100.64.0.0/255.192.0.0'], { home: true }))?.wide, [slot], 'a LAN range is not LocalSubnet');
+  assert.deepEqual(parseFirewallCheck(runCheck(slot, ['Any'], { home: true, inBulk: false }))?.wide, [slot], 'a rule missing from the bulk read is read on its own');
+});
+
+test('w6948: firewall.ps1 makes the slot and editor rules inbound from the tailnet and the home network, the editors\' outbound from any address', () => {
+  const ps = fs.readFileSync(path.join(import.meta.dirname, '..', 'scripts', 'worker', 'firewall.ps1'), 'utf8');
+  assert.match(ps, /\$HomeNet = @\(\$Tailnet \+ 'LocalSubnet'\)/);
+  const forms = /\$Tailnet = @\(([^)]*)\)/.exec(ps)![1].split(',').map((x) => x.trim().replace(/'/g, ''));
+  assert.deepEqual([...forms, 'LocalSubnet'].every((f) => HOME_FORMS.includes(f)), true, "firewall.ps1's home network is what the check passes (agentNode.ts HOME_FORMS)");
+  assert.match(ps, /Add-Allow \(Join-Path \$Root "slot\$k-\$p\\player\\finalfactory\.exe"\) [^\n]* -One -HomeNet/, 'every slot');
+  assert.match(ps, /Add-Allow \$exe "Unity editor [^\n]* -HomeNet/, 'every editor');
+  assert.match(ps, /-RemoteAddress \$\(if \(\$HomeNet\) \{ \$script:HomeNet \} else \{ 'Any' \}\)/, "the slot's one inbound rule");
+  assert.match(ps, /-RemoteAddress \$\(if \(\$HomeNet -and \$dir -eq 'Inbound'\) \{ \$script:HomeNet \} else \{ 'Any' \}\)/, "the editor's inbound narrowed, its outbound any address");
+  assert.match(ps, /\(\(\$Tailnet -or \$HomeNet\) -and \$_\.Action -eq 'Allow' -and \[string\]\$_\.Direction -eq 'Inbound'\)/, "a prompt's inbound allow for those paths goes");
+});
+
 test('w5581, w6913: firewall.ps1 makes the agent node\'s rule from the tailnet only, any protocol, always, and firewallRepair makes a wide one again', () => {
   const ps = fs.readFileSync(path.join(import.meta.dirname, '..', 'scripts', 'worker', 'firewall.ps1'), 'utf8');
   assert.match(ps, /Add-Allow \$AgentNode 'Final Factory agent node' \$NodeGroup "[^"]*" -Tailnet -Protocol Any/, 'the node: tailnet only, any protocol');
@@ -794,7 +817,7 @@ test('w5581, w6913: firewall.ps1 makes the agent node\'s rule from the tailnet o
   // w6913 (lothsahn: "Close it to tailscale on all workers now. Do not wait"): no flag keeps it from any address any more,
   // so every install, update and repair makes it tailnet only, and nothing reads the old rule to keep it wide.
   assert.doesNotMatch(ps, /AgentNodeAnyAddress|Test-NodeRuleWide|nodeWasWide|AnyAddress/);
-  assert.doesNotMatch(ps, /Set-NetFirewallRule -RemoteAddress Any/, 'no revert the next update would undo is documented');
+  assert.doesNotMatch(ps, /'Final Factory agent node' \| Set-NetFirewallRule -RemoteAddress Any/, "no node revert the next update would undo is documented (w6948's slot and editor one says to revert the PR first)");
   const worker = fs.readFileSync(path.join(import.meta.dirname, '..', 'scripts', 'worker', 'worker.ts'), 'utf8');
   assert.doesNotMatch(worker, /agentNodeRuleWide|nodeAnyAddress|AgentNodeAnyAddress/);
   assert.match(worker, /firewallArgs\('add', l, o\.maxSandboxes, editors, o\.firewallSuffix\)/, 'install and update: the node rule tailnet only');

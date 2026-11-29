@@ -935,16 +935,65 @@ export const USAGE = `usage: ffu-slot take [--branch <b>] [--base <b>] [--wait <
     exit 5: refused to an agent outside the worker fences (w5870): build in a clone in your own temp folder, as the message says
     a second branch gets a second slot of its own (its own checkout and target), up to ${FFU_SLOTS_PER_WORKER} per worker; never two checkouts in one target
   where: the same lines for the slot you hold on --branch, else the one you used last (exit 1 if none)
-  release: give your slots back (or the one on --branch, or --slot) once your work is pushed (a stopped worker's pushed slot frees itself)
+  release: give back every slot you hold (or only the one on --branch, or --slot <id>) once your work is pushed; it names each one it gave back (a stopped worker's pushed slot frees itself)
   list: every slot, its holder, branch and whether it is free
   sweep: free every slot whose holder finished or left it unused past its limit, saving its work on a rescue branch first
+  --help or -h with any subcommand prints this and changes nothing; a flag a subcommand does not take changes nothing (exit 2)
 `;
 
-export function ffuSlotMain(argv: string[], d: FfuSlotDeps): number {
+/**
+ * The flags each subcommand takes (w6977): `true` takes a value, `false` stands alone. Any other word is refused before
+ * anything runs: `release --help` was once read as a plain `release` and gave back both of a worker's slots (BEAST, w6868).
+ */
+const SLOT_FLAGS: Record<string, Record<string, boolean>> = {
+  take: { '--branch': true, '--base': true, '--wait': true },
+  where: { '--branch': true },
+  release: { '--branch': true, '--slot': true },
+  list: { '--json': false },
+  sweep: {},
+};
+const HELP_WORDS = new Set(['--help', '-h', '-?', 'help']);
+
+/** What argv asks (w6977): help (exit 0), a refusal (exit 2, with why), or a subcommand and its flags. Reads nothing. */
+export function parseSlotArgs(argv: string[]): { help: true } | { bad: string } | { cmd: string; opts: Map<string, string | true> } {
+  if (argv.some((a) => HELP_WORDS.has(a))) return { help: true };
   const [cmd, ...rest] = argv;
+  if (cmd === undefined) return { bad: 'no subcommand' };
+  const flags = SLOT_FLAGS[cmd];
+  if (!flags) return { bad: `unknown subcommand: ${cmd}` };
+  const opts = new Map<string, string | true>();
+  for (let i = 0; i < rest.length; i++) {
+    const [k, inline] = rest[i].startsWith('--') && rest[i].includes('=') ? [rest[i].slice(0, rest[i].indexOf('=')), rest[i].slice(rest[i].indexOf('=') + 1)] : [rest[i], undefined];
+    if (!(k in flags)) return { bad: k.startsWith('-') ? `${cmd} takes no ${k}` : `${cmd} takes no word ${k}${cmd === 'release' ? ` (name a slot with --slot ${k})` : ''}` };
+    if (opts.has(k)) return { bad: `${k} given twice` };
+    if (!flags[k]) {
+      if (inline !== undefined) return { bad: `${k} takes no value` };
+      opts.set(k, true);
+      continue;
+    }
+    const v = inline ?? rest[++i];
+    if (v === undefined || v === '' || v.startsWith('-')) return { bad: `${k} needs a value` };
+    opts.set(k, v);
+  }
+  return { cmd, opts };
+}
+
+/** Help or a refusal of argv, said before any state is read (exit 0 or 2); undefined when argv runs (w6977). */
+export function slotArgsAnswer(argv: string[], say: (s: string) => void): number | undefined {
+  const a = parseSlotArgs(argv);
+  // To stderr, as every other word ffu-slot says: `eval "$(ffu-slot take --help)"` then runs nothing.
+  if ('help' in a) return say(USAGE), 0;
+  if ('bad' in a) return say(`ffu-slot: ${a.bad}; nothing was changed\n${USAGE}`), 2;
+  return undefined;
+}
+
+export function ffuSlotMain(argv: string[], d: FfuSlotDeps): number {
+  const answered = slotArgsAnswer(argv, d.say);
+  if (answered !== undefined) return answered;
+  const { cmd, opts } = parseSlotArgs(argv) as { cmd: string; opts: Map<string, string | true> };
   const opt = (k: string) => {
-    const i = rest.indexOf(k);
-    return i >= 0 ? rest[i + 1] : undefined;
+    const v = opts.get(k);
+    return typeof v === 'string' ? v : undefined;
   };
   // w6484: the daemon's sweep (runFfuSlotSweep) has no session: it holds no slot, so every holder is another's.
   if (!d.session && cmd !== 'list' && cmd !== 'sweep') {
@@ -989,11 +1038,14 @@ export function ffuSlotMain(argv: string[], d: FfuSlotDeps): number {
       return 0;
     }
     if (cmd === 'release') {
-      const ids = releaseSlot(d, { branch: opt('--branch'), slot: opt('--slot') });
-      d.say(ids.length ? `ffu-slot: released ${ids.join(', ')}; ${ids.length > 1 ? 'their targets stay' : 'its target stays'} warm for the next worker\n` : 'ffu-slot: you hold no slot\n');
+      const which = { branch: opt('--branch'), slot: opt('--slot') };
+      const ids = releaseSlot(d, which);
+      // w6977: a plain release gives back every slot you hold; it says so when that was more than one.
+      const all = !which.branch && !which.slot && ids.length > 1 ? ' (every slot you held; --slot <id> gives back one)' : '';
+      d.say(ids.length ? `ffu-slot: released ${ids.join(', ')}${all}; ${ids.length > 1 ? 'their targets stay' : 'its target stays'} warm for the next worker\n` : 'ffu-slot: you hold no slot\n');
       return 0;
     }
-    if (cmd === 'list' && rest.includes('--json')) {
+    if (cmd === 'list' && opts.has('--json')) {
       d.write(`${JSON.stringify(slotsReport(d))}\n`);
       return 0;
     }
@@ -1146,7 +1198,10 @@ export function runFfuSlotSweep(o: { root: string; factsFile: string; max: numbe
 // Run when started directly (the ffu-slot shim).
 if (isMainModule(import.meta.filename)) {
   try {
-    process.exit(ffuSlotMain(process.argv.slice(2), realFfuSlotDeps()));
+    // w6977: help and a refused flag answer before the deps, so they need no FF_WORKER_ROOT and read no state.
+    const argv = process.argv.slice(2);
+    const answered = slotArgsAnswer(argv, (s) => void process.stderr.write(s));
+    process.exit(answered ?? ffuSlotMain(argv, realFfuSlotDeps()));
   } catch (e) {
     process.stderr.write(`ffu-slot: ${(e as Error).message}\n`);
     process.exit(2);

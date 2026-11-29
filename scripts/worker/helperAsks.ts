@@ -143,15 +143,17 @@ export function healNote(before: string[] | undefined, after: string[] | undefin
 
 /**
  * Why an update under helper_heal warn or off makes no firewall rules this time, or undefined when it may (w6913 fourth
- * review). firewall.ps1 always makes the agent node's and ffu-server's rules tailnet only and removes other allow rules for
- * those programs, so with either read as open to any address, or not read, it would narrow a rule warn is to leave alone:
- * the update then rebuilds nothing, even an elevated one. On (the default), an install, and an update whose node and
- * ffu-server rules read tailnet only or missing make the rules as before.
+ * review). firewall.ps1 always makes the agent node's and ffu-server's rules tailnet only, and the slots' and editors'
+ * inbound rules from the tailnet and the home network (w6948), and removes other inbound allow rules for those programs,
+ * so with any of them read as open to any address, or not read, it would narrow a rule warn is to leave alone: the update
+ * and the tools run's repair then rebuild nothing, even elevated. On (the default), an install, and an update whose rules
+ * read narrowed or missing make the rules as before.
  */
 export function warnHoldsFirewall(update: boolean, heal: HelperHealSetting, drift: string[] | undefined): string | undefined {
   if (!update || heal === 'on') return undefined;
   if (!drift) return `helper_heal is ${heal} and the rules could not be read, so none is rebuilt (a rebuild would narrow an open one)`;
-  const open = drift.filter((d) => /^(nodeRule|ffuRules) (any address|unread)/.test(d));
+  // Every address-checked rule (w5581's node and ffu-server, w6948's slots and editors): a rebuild narrows each.
+  const open = drift.filter((d) => /^(nodeRule|ffuRules|slotRules|unityRules) (any address|unread)/.test(d));
   return open.length ? `helper_heal is ${heal} and ${open.join(', ')}, so none is rebuilt (a rebuild would narrow it)` : undefined;
 }
 

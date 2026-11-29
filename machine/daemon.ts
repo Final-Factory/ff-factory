@@ -71,7 +71,7 @@ import { liveRunGuardModeOf } from './liveRunGuard.ts';
 import { ReadLog, readLogModeOf } from './readLog.ts';
 import { gitPackagesModeOf } from './gitPackages.ts';
 import { UnitySlots, editorInstancePid, editorInstancePidAsync, gamePlayers, unityProcesses, writeShims, isAlive, runsIn, slotRpcHandlers, slotsDir, type Preempt } from './unitySlots.ts';
-import { McpScopes, mcpHomeStatusDir, mcpStatusDir, resolveUnityMcpServer, scopedUnityMcp, uvWarmRuns, mcpPlaces, workerEditorStatusDir, type StdioServer } from './unityMcp.ts';
+import { McpScopes, mcpHomeStatusDir, mcpStatusDir, resolveUnityMcpServer, scopedUnityMcp, uvPythonPin, uvWarmRuns, mcpPlaces, workerEditorStatusDir, type StdioServer } from './unityMcp.ts';
 import { readStatusFilesAsync, type StatusFile } from '../server/unityMcp.ts';
 import { addSecretEnv, addSecretValues, redactSecrets, redactValue, skippedSecrets } from '../server/secrets.ts';
 import { CliScrubber, type CliScrubReport } from '../server/cliScrub.ts';
@@ -117,7 +117,9 @@ import { movedRequestsOf, type SessionOwner } from '../server/resumable.ts';
 import { LeftoverReaper, answerProcsAsk, installLeftoversShim, readEnvs, readLeases, realInspect, type LeftoverDeps } from './leftovers.ts';
 import { POLL_MS as PROCS_POLL_MS, ProcsBroker, procsMailbox } from './procsBroker.ts';
 import { installPrShim } from './prFlow.ts';
-import { FFU_SLOTS_DEFAULT_MAX, installFfuSlotShim, readFfuSlotsReport, runFfuSlotSweep } from './ffuSlots.ts';
+import { FFU_SLOTS_DEFAULT_MAX, installFfuSlotShim, readFfuSlotsReport, readSlotState, runFfuSlotSweep, slotCheckout } from './ffuSlots.ts';
+import { clonesIn, RESCUE_SCRATCH, runMoveRescue, type RescueTarget } from './moveRescue.ts';
+import type { MoveRescueReport } from '../server/moveRescue.ts';
 import { FfuSlotAutoSweep } from './ffuSlotAutoSweep.ts';
 import { agentNodePathDir, shimNode } from '../server/agentNode.ts';
 import { hasOwnGithub, holdKeychainLeg, judgeToolLeg, KEYCHAIN_MACH_SERVICES, keychainHeld, keychainHoldFile, machineGhEnv, machineGhToken, ownerReadDenied, ownerRunWiring, ownerSocketDenyArgs, ownerSocketPaths, ownerSocketProbeTargets, ownerToolLegs, PROBE_KEYCHAIN_ITEM, sayOwnerRules, sayOwnerLabels, ownerLabelTargets, ownerLabelMode, ghLoginStorage, machineGhStatusEnv, ghLoginToFile, ghLoginToKeyring, realGhRun, OWNER_GH_MOVED_NOTE, workerGhConfigDir, type ToolLegVerdict } from './ownerSecrets.ts';
@@ -419,6 +421,12 @@ export interface DaemonConfig {
    * daemon; set remotely by `ops_worker machine_update helper_heal`.
    */
   helperHeal?: 'off' | 'warn' | 'on';
+  /**
+   * w6949: this machine's config file (docs/machine-config.md): "warn" (unset) has every update say where daemon.json is
+   * off the file and change nothing; "enforce" has every update take the file's chosen keys and write the file back. Read
+   * by the updater, not the daemon; never in the file itself; set remotely by `ops_worker machine_update machine_config`.
+   */
+  machineConfig?: 'warn' | 'enforce';
   /**
    * w6378: a trim, release or delete of a sandbox where a run of its worker still lives (a night, a unity-slot run, a
    * batchmode Unity): "warn" (default) logs a WARNING and goes ahead; "off" looks at nothing (machine/liveRunGuard.ts).
@@ -1172,15 +1180,19 @@ export class Daemon {
       afterKill: () => this.slots.tick(),
       runs: () => runsIn(this.slots.dir),
     };
+    // w7000: in a test no daemon is real, whatever deps a test leaves out: a test daemon with its machine's id and no root took
+    // every worker on BEAST for its own stopped sessions and ended them. npm test sets FF_REAL_PROCS=off (scripts/testEnv.ts);
+    // node --test sets NODE_TEST_CONTEXT in each test file's process, also where testEnv.ts is not loaded (CI, a bare run).
+    const testRun = process.env.FF_REAL_PROCS === 'off' || (!!process.env.NODE_TEST_CONTEXT && process.env.FF_REAL_PROCS !== 'on');
     this.reaper = new UnityReaper(
       reaperDeps ??
-        (poolDeps
+        (poolDeps || testRun
           ? { ...realReaperDeps(platform, realUnityDeps(platform), reaperHands), procs: async () => [], inspect: async () => [] }
           : realReaperDeps(platform, { ...realUnityDeps(platform), procs: () => pd.procs() }, reaperHands)),
     );
     // What stopped workers left running (w1196, w1197). Only a real daemon (no test session factory, no test pool) ever
     // sees the machine's processes; a test hands it deps.
-    const real = !makeSession && !poolDeps;
+    const real = !makeSession && !poolDeps && !testRun;
     const unityHands = realUnityDeps(platform);
     const slotRoots = () => playerSlotRoots({ platform: process.platform, home: HOME, workerRoot: cfg.root, env: process.env });
     try {
@@ -1982,6 +1994,72 @@ export class Daemon {
     return [agentTempRoot(this.cfg.tempDir), ...(m ? [m] : [])];
   }
 
+  /**
+   * w6998 (machine/moveRescue.ts): the move rescue of session `msg.session`, whose request moves off this computer: its ffu
+   * slots (held, or freed from it), its sandbox or light folder, the clones and files of its temp folder. With `save` the work
+   * not on origin goes to rescue branches and the temp folder's files into one published attachment; without, it only reads.
+   * Its checkouts are never changed (the commit is made beside them), so it runs whether or not that worker still runs.
+   */
+  private moveRescue(msg: Extract<ToDaemon, { type: 'move_rescue' }>): Promise<MoveRescueReport> {
+    // The w7016 review, L4: a second call for a session whose rescue still runs (the portal timed the first out) gets the
+    // first one's answer, never a second rescue of the same checkouts.
+    const running = this.moveRescues.get(msg.session);
+    if (running) return running;
+    const p = this.moveRescueNow(msg).finally(() => this.moveRescues.delete(msg.session));
+    this.moveRescues.set(msg.session, p);
+    return p;
+  }
+
+  /** w6998: the move rescues running now, by session (moveRescue). */
+  private readonly moveRescues = new Map<string, Promise<MoveRescueReport>>();
+
+  private async moveRescueNow(msg: Extract<ToDaemon, { type: 'move_rescue' }>): Promise<MoveRescueReport> {
+    const root = this.cfg.root;
+    const targets: RescueTarget[] = [];
+    const notes: string[] = [];
+    const state = root ? readSlotState(root) : { slots: [] };
+    if (root) for (const s of state.slots) if (s.holder === msg.session || s.freedFrom === msg.session) targets.push({ dir: slotCheckout(root, s.id), label: `ffu ${s.id}`, slot: s.id });
+    const sb = msg.sandbox ? this.pool.list().find((x) => x.id === msg.sandbox) : undefined;
+    // The w7016 review, H1: a sandbox another worker runs in now, or one on another branch than the moved worker's, is not
+    // this worker's to read: its files are that worker's. (The portal sends no sandbox another worker holds, running or not.)
+    const others = sb ? this.placedIn(sb.id).filter((s) => s !== msg.session) : [];
+    if (sb && others.length) notes.push(`sandbox ${sb.id} was not read: worker ${others.join(', ')} holds it now`);
+    else if (sb && msg.branch && sb.kind !== 'light' && sb.branch && sb.branch !== msg.branch) notes.push(`sandbox ${sb.id} was not read: it is on ${sb.branch} now, not ${msg.branch}`);
+    else if (sb?.path) for (const dir of await clonesIn(sb.path, 2)) targets.push({ dir, label: dir === sb.path ? `sandbox ${sb.id}` : `${sb.id}/${path.relative(sb.path, dir).split(path.sep).join('/')}` });
+    const temp = this.sessionTemps(msg.session).find((d) => fs.existsSync(d));
+    const scratch = path.join(temp ?? this.sessionTemp(msg.session), RESCUE_SCRATCH);
+    const report = await runMoveRescue({
+      session: msg.session,
+      request: msg.request,
+      save: msg.save,
+      targets,
+      ...(temp ? { tempDir: temp } : {}),
+      scratch,
+      // A read (READ_ONLY_GIT) gets a minute; a snapshot or a push its five (the w7016 review, M3).
+      git: (args, cwd, env) =>
+        new Promise((resolve) =>
+          gitExecFile(args, { cwd, env: { ...process.env, ...env }, timeout: env?.GIT_OPTIONAL_LOCKS === '0' ? 60_000 : 5 * 60_000, maxBuffer: 16 * 1024 * 1024, windowsHide: true }, (err, out, e) =>
+            resolve({ code: err ? (typeof (err as unknown as { code?: unknown }).code === 'number' ? ((err as unknown as { code: number }).code) : 1) : 0, out, err: e || (err ? err.message : '') }),
+          ),
+        ),
+      // Published as the old session's own file (the portal answers its publish_attachment while it is known there).
+      publish: async (file) => {
+        const text = await publishAttachmentFromMachine(this.cfg.portalUrl, this.cfg.token, path.dirname(file), [path.dirname(file)], { file }, (a) =>
+          this.calls.call({ type: 'rpc', id: randomUUID(), sessionId: msg.session, method: 'publish_attachment', args: a }, 120_000),
+        );
+        const id = /att_[a-z0-9]{12}/.exec(text)?.[0];
+        if (!id) throw new Error(`the publish answered no attachment id: ${text.slice(0, 120)}`);
+        return id;
+      },
+      ...(msg.githubToken ? { pushEnv: githubNetEnv(msg.githubToken) } : {}),
+    });
+    if (notes.length) report.notes = notes;
+    const earlier = (state.rescues ?? []).filter((r) => r.holder === msg.session || r.holder === msg.session.slice(0, 8));
+    if (earlier.length) report.slotRescues = earlier.map((r) => ({ branch: r.pushedAs ?? r.branch, pushed: r.pushed, slot: r.slot }));
+    log(`move rescue (w6998): ${msg.session} (${msg.request}), ${msg.save ? 'saved' : 'read only'}: ${report.checkouts.map((c) => `${c.label} ${c.dirty}/${c.unpushed}${c.rescue ? ` -> ${c.rescue.ref}${c.rescue.pushed ? ' pushed' : ''}` : ''}`).join(', ') || 'no checkouts'}; temp ${report.temp ? `${report.temp.files} file(s)${report.temp.attachment ? ` -> ${report.temp.attachment}` : ''}` : 'none'}`);
+    return report;
+  }
+
   /** The temp folder a session uses: a Medium one's in Medium agents' temp root once w5862's switch made it. */
   private sessionTemp(id: string): string {
     const m = this.mediumFolders().tempRoot;
@@ -2574,7 +2652,7 @@ export class Daemon {
       const root = this.cfg.root;
       void (async () => {
         for (const [dir, forWhom] of [[mediumUvCacheDir(root), 'Medium agents'], [workerUvCacheDir(root), 'sandbox agents']] as const) {
-          const m = await this.uvWarmAsDaemon(dir, () => warmUvCache(command, uvWarmRuns({ command, args }), dir, runQuietEnv, {}, forWhom, { root, appDir: appDirOfConfig(this.cfg) })).catch((e) => `unity mcp: filling the uv cache for ${forWhom} failed: ${(e as Error).message}`);
+          const m = await this.uvWarmAsDaemon(dir, () => warmUvCache(command, uvWarmRuns({ command, args }), dir, runQuietEnv, uvPythonPin(appDirOfConfig(this.cfg)), forWhom, { root, appDir: appDirOfConfig(this.cfg) })).catch((e) => `unity mcp: filling the uv cache for ${forWhom} failed: ${(e as Error).message}`);
           if (m) log(m);
         }
       })();
@@ -3183,6 +3261,8 @@ export class Daemon {
       ...(this.voice ? { voice: this.voice.status() } : {}),
       // It saves a sandbox's uncommitted work before the portal releases it (w656).
       saveWork: true,
+      // It reads, and at the "on" stage pushes and publishes, a worker's work before a move takes its request (w6998).
+      moveRescue: true,
       // It keeps GitHub App installation tokens for its runs (w1519, gh_app_tokens).
       ...(this.ghApp ? { ghApp: true } : {}),
       // It streams a sandbox's running game for a live view (w1398, docs/live-view.md), and says which views run (w1509).
@@ -4916,7 +4996,7 @@ export class Daemon {
       if (mcp.server) {
         const { APPDATA, LOCALAPPDATA } = lowEnv(root, undefined, 'PATH', undefined);
         const server = mcp.server;
-        void this.uvWarmAsDaemon(workerUvCacheDir(root), () => warmUvCache(server.command, uvWarmRuns(server), workerUvCacheDir(root), runQuietEnv, { APPDATA, LOCALAPPDATA }, 'Low agents', { root, appDir: appDirOfConfig(this.cfg) })).then((m) => m && log(m)).catch((e) => log(`unity mcp: filling the uv cache for Low agents failed: ${(e as Error).message}`));
+        void this.uvWarmAsDaemon(workerUvCacheDir(root), () => warmUvCache(server.command, uvWarmRuns(server), workerUvCacheDir(root), runQuietEnv, { APPDATA, LOCALAPPDATA, ...uvPythonPin(appDirOfConfig(this.cfg)) }, 'Low agents', { root, appDir: appDirOfConfig(this.cfg) })).then((m) => m && log(m)).catch((e) => log(`unity mcp: filling the uv cache for Low agents failed: ${(e as Error).message}`));
       }
       // w5347: a Low compiler server on an install's own path takes every Medium compile on the machine; end it at once.
       // w5938: off the event loop (compilerServersAsync), and one look at a time.
@@ -6123,6 +6203,12 @@ export class Daemon {
         );
         return;
       }
+      case 'move_rescue':
+        void this.moveRescue(msg).then(
+          (report) => this.send({ type: 'move_rescue_result', id: msg.id, ok: true, report }),
+          (err) => this.send({ type: 'move_rescue_result', id: msg.id, ok: false, error: (err as Error).message }),
+        );
+        return;
       case 'status_now':
         // An older portal's ask for the main clone's git status: none is sent (w536).
         return;

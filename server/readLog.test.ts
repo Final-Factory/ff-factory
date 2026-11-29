@@ -193,7 +193,7 @@ test('w6599: the real ETW helper reports a file a host\'s child opens outside th
   const host = spawn(process.execPath, ['-e', `process.stdin.once('data', () => { const r = require('child_process').spawnSync('cmd.exe', ['/d', '/c', 'type', ${JSON.stringify(outside)}, '&', 'type', ${JSON.stringify(inside)}], { stdio: 'ignore' }); process.exit(r.status ?? 1); });`], { stdio: ['pipe', 'ignore', 'ignore'] });
   // the helper's decisions about followed pids, shown if the read is not seen
   const lines: string[] = [];
-  const r = new ReadLog({ appDir, root, mode: 'warn', platform: 'win32', hosts: () => [{ session: 'test-session', pid: host.pid!, startedAt: hostAt }], log: (l) => (lines.push(l), t.diagnostic(l)), helper: () => exe, trace: 'outside-secret' });
+  const r = new ReadLog({ appDir, root, mode: 'warn', platform: 'win32', hosts: () => [{ session: 'test-session', pid: host.pid!, startedAt: hostAt }], log: (l) => (lines.push(l), t.diagnostic(l)), helper: () => exe, trace: 'outside-secret', session: 'ffw-readlog-test' });
   try {
     r.start();
     const until = async (ok: () => boolean, ms: number) => {

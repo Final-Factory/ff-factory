@@ -72,11 +72,12 @@ export function helperPrograms(root: string, pairs: number, unity: string[]): He
 /**
  * The PowerShell that reads the helper baseline with no administrator rights: "sshd <status>" or "sshd none" (whether an
  * OpenSSH Server is installed; the portal's key is placed only where one is), then firewallCheckScript's lines for every
- * program, with the agents' node and ffu-server checked for tailnet only (w5581).
+ * program, with the agents' node and ffu-server checked for tailnet only (w5581), and the player slots and the Unity
+ * editors for the tailnet and the home network (w6948).
  */
 export function helperBaselineScript(p: HelperPrograms, tmp: string): string {
   const sshd = `try { $s = Get-Service -Name sshd -ErrorAction Stop; "sshd $($s.Status)" } catch { 'sshd none' }\n`;
-  return sshd + firewallCheckScript([...p.slots, p.node, ...p.ffu, ...p.unity], tmp, [p.node, ...p.ffu]);
+  return sshd + firewallCheckScript([...p.slots, p.node, ...p.ffu, ...p.unity], tmp, [p.node, ...p.ffu], [...p.slots, ...p.unity]);
 }
 
 /** What helperBaselineScript read, or undefined when its output could not be read. */
@@ -86,7 +87,7 @@ export interface HelperRead {
   ok: string[];
   missing: string[];
   wide: string[];
-  /** The tailnet-only programs whose rule addresses were read ("from <path> <addresses>", not "from <path> unread: ..."). */
+  /** The address-checked programs (tailnet only, or tailnet and home network) whose rule addresses were read ("from <path> <addresses>", not "from <path> unread: ..."). */
   addressesRead: string[];
   /** The "from <path> unread: ..." lines: an address read that failed. */
   addressesFailed: string[];
@@ -130,21 +131,23 @@ export function slotFileState(file: string, root: string, pairs: number, read: (
  */
 export function helperFlags(p: HelperPrograms, read: HelperRead | undefined, key: boolean, slotFile: 'ok' | 'missing' | 'stale' | undefined): Record<string, string> {
   const has = (list: string[], e: string) => list.some((m) => m.toLowerCase() === e.toLowerCase());
-  // A tailnet-only program is narrow only when its rule's addresses were read and none is outside the tailnet (w5581).
+  // An address-checked program is narrow only when its rule's addresses were read and none is outside what it may take:
+  // the tailnet for the node and ffu-server (w5581), the tailnet and LocalSubnet for the slots and editors (w6948).
   const narrowRead = (e: string) => !!read && read.addressesRead.some((f) => f.toLowerCase().startsWith(`${e.toLowerCase()} `));
   // An address read that failed prints "wide" then "from <path> unread: ..." (firewallCheckScript's catch): unread, not open.
   const addrFailed = (e: string) => !!read && read.addressesFailed.some((f) => f.toLowerCase().startsWith(`${e.toLowerCase()} `));
-  const of = (list: string[], tailnet = false) => {
+  const of = (list: string[], narrow = false) => {
     if (!read) return 'unread';
-    // An open or unread tailnet-only rule is said before a missing one beside it (w6913 fifth review): helper_heal warn's
-    // hold reads these words, and a rebuild for the missing one would narrow the open one.
-    const wide = tailnet ? list.filter((e) => has(read.wide, e) && !addrFailed(e)).length : 0;
+    // An open or unread address-checked rule (the tailnet's, or the tailnet's and the home network's) is said before a
+    // missing one beside it (w6913 fifth review): helper_heal warn's hold reads these words, and a rebuild for the missing
+    // one would narrow the open one.
+    const wide = narrow ? list.filter((e) => has(read.wide, e) && !addrFailed(e)).length : 0;
     if (wide) return `any address ${wide} of ${list.length}`;
-    const failed = tailnet ? list.filter((e) => addrFailed(e)).length : 0;
+    const failed = narrow ? list.filter((e) => addrFailed(e)).length : 0;
     if (failed) return `unread ${failed} of ${list.length}`;
     const off = list.filter((e) => has(read.missing, e)).length;
     if (off) return `missing ${off} of ${list.length}`;
-    const unread = list.filter((e) => !has(read.ok, e) || (tailnet && !narrowRead(e))).length;
+    const unread = list.filter((e) => !has(read.ok, e) || (narrow && !narrowRead(e))).length;
     return unread ? `unread ${unread} of ${list.length}` : 'ok';
   };
   // The same order for the node: an allow rule from any address (an "allow access" prompt's) beside a Block reads wide
@@ -152,9 +155,9 @@ export function helperFlags(p: HelperPrograms, read: HelperRead | undefined, key
   const node = !read ? 'unread' : addrFailed(p.node) ? 'unread' : has(read.wide, p.node) ? 'any address' : has(read.missing, p.node) ? 'missing' : has(read.ok, p.node) && narrowRead(p.node) ? 'tailnet' : 'unread';
   return {
     'install.nodeRule': node,
-    'install.slotRules': of(p.slots),
+    'install.slotRules': of(p.slots, true),
     'install.ffuRules': of(p.ffu, true),
-    'install.unityRules': of(p.unity),
+    'install.unityRules': of(p.unity, true),
     ...(slotFile ? { 'install.slotFile': slotFile } : {}),
     // The administrators' key file is unreadable unelevated, so a placed key is root.json's record of it, said so.
     'install.portalSsh': key ? 'ok (recorded in root.json)' : read?.sshd === undefined ? 'unread' : read.sshd ? 'missing (sshd runs, no key)' : 'ok (no sshd)',
@@ -164,7 +167,11 @@ export function helperFlags(p: HelperPrograms, read: HelperRead | undefined, key
 /** The flags helperFlags writes (an older daemon's install.firewallGroups and yes/no portalSsh are not read as drift). */
 export const HELPER_KEYS = ['install.nodeRule', 'install.slotRules', 'install.ffuRules', 'install.unityRules', 'install.slotFile', 'install.portalSsh'];
 
-/** The install.* flags off the baseline: each "<flag> <value>" whose value is not ok (tailnet for the node rule). */
+/**
+ * The install.* flags off the baseline: each "<flag> <value>" whose value is not ok (tailnet for the node rule). A slot or
+ * editor rule wider than the tailnet and the home network is drift since w6948's enforce stage: firewall.ps1 makes them
+ * narrowed, so the heal's remake narrows them.
+ */
 export function helperDrift(flags: Record<string, string>): string[] {
   return Object.entries(flags)
     .filter(([k, v]) => HELPER_KEYS.includes(k) && !(v === 'ok' || v.startsWith('ok ') || (k === 'install.nodeRule' && v === 'tailnet')))

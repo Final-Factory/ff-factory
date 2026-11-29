@@ -2,6 +2,7 @@
 // (machine/daemon.ts). JSON messages, one per frame. Types only, plus the version constant.
 import type { RunnerHoldReport } from '../shared/runnerHold.ts';
 import type { AgentCensus } from './agentCensus.ts';
+import type { MoveRescueReport } from './moveRescue.ts';
 import type { OutsideWatchConfig } from '../machine/outsideWatch.ts';
 import type { PortalPinStatus } from '../machine/portalPin.ts';
 import type { CatalogTool, LaunchSpec } from './launch.ts';
@@ -169,6 +170,8 @@ export interface LinkUpdateFlags {
   slotFence?: 'off' | 'warn' | 'on';
   /** w6913: daemon.json `helperHeal`, off, warn or on (the default): on, every update takes the installer's helper steps and an unattended one that finds the Windows computer off the baseline (firewall rules, slot config, the portal's key) asks one administrator prompt on its desktop; warn reports only and updates keep to what root.json remembers; off also says nothing; any OS writes it; unset: carried. */
   helperHeal?: 'off' | 'warn' | 'on';
+  /** w6949: daemon.json `machineConfig`, warn (the default) or enforce: whether every update takes this machine's config file's chosen keys over daemon.json (docs/machine-config.md); enforce only with a person's go; unset: carried. */
+  machineConfig?: 'warn' | 'enforce';
 }
 
 /**
@@ -358,6 +361,12 @@ export type ToDaemon =
    */
   | { type: 'save_work'; id: string; sandbox: string; branch: string; message: string; githubToken?: string; holdPush?: string }
   /**
+   * w6998 (no bump): the move rescue of a worker whose request moves off this computer (machine/moveRescue.ts): read its
+   * checkouts and temp folder, and with `save` push what is not on origin to rescue branches and publish its temp folder's
+   * files. Answered by move_rescue_result. Sent only to a daemon whose hello offered `moveRescue`.
+   */
+  | { type: 'move_rescue'; id: string; session: string; request: string; sandbox?: string; branch?: string; save: boolean; githubToken?: string }
+  /**
    * The urgent release lane's Steam login check or upload (w5551, server/steamUpload.ts, docs/steam-upload.md), checked by
    * the portal first: the daemon copies `runs` (each inside the calling session's sandbox or temp folder) into `<root>/steam`,
    * checks them with ffbox ffrelease-check.py and runs ffbox ffsteam.py there, with `secrets` (FFSTEAM_PASSWORD and
@@ -440,6 +449,8 @@ export type FromDaemon =
       voice?: RemoteVoiceStatus;
       /** It saves a sandbox's uncommitted work on request (w656, `save_work`). An older portal ignores it. */
       saveWork?: boolean;
+      /** It runs the move rescue (w6998, `move_rescue`). An older portal ignores it. */
+      moveRescue?: boolean;
       /** It streams a sandbox's running game for a live view (w1398, `live`). An older portal ignores it. */
       liveView?: boolean;
       /** It closes a Live view's idle editor on request (w1746, `live` op idleClose) and reopens it at the next turn. An older portal ignores it. */
@@ -513,6 +524,8 @@ export type FromDaemon =
   | { type: 'switch_result'; id: string; ok: boolean; error?: string; from?: string; to?: string; notes?: string[] }
   /** The answer to save_work (w656): the commit made (none when there was nothing to save), or why not. */
   | { type: 'save_result'; id: string; ok: boolean; error?: string; sha?: string; files?: number; pushed?: boolean; notes?: string[] }
+  /** The answer to move_rescue (w6998): what it found and saved, or why it could not run. */
+  | { type: 'move_rescue_result'; id: string; ok: boolean; error?: string; report?: MoveRescueReport }
   /** The daemon took the new portal URL (kept in its daemon.json) and is about to dial it, or why not (protocol 8). */
   | { type: 'relocate_result'; id: string; ok: boolean; error?: string }
   | { type: 'fs_result'; id: string; ok: boolean; error?: string; mediaType?: string; data?: string; files?: ImageFile[] }

@@ -16,8 +16,9 @@
 // MAX_PER_MINUTE a minute), {"event":"root-refused","root":"R","why":"..."} (once an hour) and each minute {"event":"stat","fileEvents":N,"procEvents":N,"tracked":N,"reported":N,"dropped":N,
 // "overflow":N,"lost":N} (overflow: events dropped because one gone or pending process already held MAX_WAITING waiting).
 //
-// Starting a session needs Administrators or Performance Log Users (the daemon runs at Medium, as a member of one of them), never
-// a Low worker. 64-bit only.
+// Starting a session needs an elevated Administrators token or Performance Log Users, never a Low worker. Enabling the kernel
+// providers also passes each provider's own access list, which the daemon's unelevated token (its logon task runs at
+// LeastPrivilege) failed on LothDesktop (w6989: StartTrace succeeded, EnableTraceEx2 access denied). 64-bit only.
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
@@ -187,9 +188,13 @@ static class FfReadLog
         Guid kp = KernelProcess, kf = KernelFile;
         // Kernel-Process WINEVENT_KEYWORD_PROCESS (0x10): process start and stop. Kernel-File KERNEL_FILE_KEYWORD_CREATE (0x80):
         // event 12, Create, with the path opened. Both at level 4 (Informational), as the providers' manifests give them.
+        // The session started, so the account may control sessions; a refusal here is the provider's own access list
+        // (TRACELOG_GUID_ENABLE on its GUID), which an unelevated token does not pass for the kernel providers (w6989:
+        // LothDesktop, daemon at LeastPrivilege). Say which provider refused, not the group message StartTrace's refusal means.
+        string which = "Microsoft-Windows-Kernel-Process";
         rc = EnableTraceEx2(session, ref kp, EVENT_CONTROL_CODE_ENABLE_PROVIDER, 4, 0x10, 0, 0, IntPtr.Zero);
-        if (rc == 0) rc = EnableTraceEx2(session, ref kf, EVENT_CONTROL_CODE_ENABLE_PROVIDER, 4, 0x80, 0, 0, IntPtr.Zero);
-        if (rc != 0) { ControlTraceW(session, null, props, EVENT_TRACE_CONTROL_STOP); Say("{\"event\":\"error\",\"why\":\"EnableTraceEx2 failed: " + Why(rc) + "\"}"); return 1; }
+        if (rc == 0) { which = "Microsoft-Windows-Kernel-File"; rc = EnableTraceEx2(session, ref kf, EVENT_CONTROL_CODE_ENABLE_PROVIDER, 4, 0x80, 0, 0, IntPtr.Zero); }
+        if (rc != 0) { ControlTraceW(session, null, props, EVENT_TRACE_CONTROL_STOP); Say("{\"event\":\"error\",\"why\":\"EnableTraceEx2 failed for " + which + ": " + (rc == 5 ? "access denied (5): the session started, but this provider's access list refuses the daemon's token (unelevated)" : rc == 4201 ? "4201, ERROR_WMI_INSTANCE_NOT_FOUND: the session was gone before its providers were enabled (stopped by name meanwhile, as an exiting helper's stop does)" : rc.ToString()) + "\"}"); return 1; }
 
         // the session's lost events and buffers so far, for the minute's stat line
         IntPtr query = NewProperties(name);
@@ -283,7 +288,7 @@ static class FfReadLog
 
     static string Why(uint rc)
     {
-        return rc == 5 ? "access denied (5): the daemon's account is in neither Administrators nor Performance Log Users, or runs below Medium" : rc.ToString();
+        return rc == 5 ? "access denied (5): the daemon's token may not control trace sessions (neither elevated Administrators nor Performance Log Users)" : rc.ToString();
     }
 
     // EVENT_RECORD: EVENT_HEADER (80 bytes: ProcessId at 12, TimeStamp at 16, ProviderId at 24, EventDescriptor.Id at 40), then

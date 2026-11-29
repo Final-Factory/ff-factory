@@ -92,6 +92,11 @@ It covers a daemon update, a sandbox count on a worker-root install (add_machine
 says so), an agent or editor limit that the installer owns, and a reinstall. w847 (raising biscuit to 3 sandboxes) asked
 Ben to run it; it should have been this.
 
+**A hand fix is a stopgap, not the fix** (lothsahn, 2026-11-29, w6996: "If we run into a problem on one worker and solve
+it, it should be solved for all workers"): what the ops worker does by hand on one machine to get it working is reported, and
+the requester hands up the change that builds it into the shared code, installer or updater for every worker
+([worker-install.md](worker-install.md#one-build-for-every-worker-and-every-os-w6996)).
+
 The route has two halves. The dispatcher makes the settings it can (`add_machine` `max_unity`, `max_agents_per_sandbox`,
 `max_sandbox_agents`) and sends the requester's orchestrator the step in a `decide_work` note, naming the exact action.
 The orchestrator then calls `ops_worker` with action **`machine_update`**: `machine`, exactly one `work_ids` entry (the
@@ -324,6 +329,16 @@ Check that each install or change step worked before the next one, for example b
 back after registering it. On LothDesktop's forced test of the nightly dedup self-repair (w6597) an install failed
 unnoticed and the next step ran the repair in the wrong mode. It did no harm, but it could have. Report each check's
 result with the step.
+
+## C: on every machine: read always, never write (w7015)
+
+lothsahn, 2026-11-29: "Please change my never touch C to allow ops workers to always read. The C drive. Ops workers are special and should be able to see what's going on and not be blocked that way. This is just for reads." The never-touch-C: rule
+(w896, w1755, [self-recovery.md](self-recovery.md#windows-the-install-drive-only-w1755)) binds the sandbox workers. The ops
+worker may always read C: on every machine over ssh, LothDesktop included: listings, logs, config files, scheduled tasks.
+It never writes, modifies or deletes there (no delete, move, rename, copy into it, registry or task change); what the
+worker installer itself does there is unchanged. The dispatcher sends a C: read to the requesting person's orchestrator,
+who hands it to the ops worker (`ops_worker`); it does not decline one as "never touch C:" (it did, for w7011). Its brief
+says the same (`server/opsWorker.ts`).
 
 ## How it runs
 
