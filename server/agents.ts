@@ -357,12 +357,34 @@ const READ_WORK_TOOL = `Read the work ledger, read-only: the requests people and
 export interface AgentTranscriptArgs {
   session_id: string;
   last?: number;
+  /** w7018: aliases a worker's call used (search_transcripts names its count limit): session for session_id, limit for last. */
+  session?: string;
+  limit?: number;
   full_text?: boolean;
   since?: string;
   until?: string;
   timing?: boolean;
 }
 const TRANSCRIPT_WINDOW_MAX_MS = 24 * 3600_000;
+
+/** A request's title, at most this many characters (request_work). */
+export const WORK_TITLE_MAX = 120;
+
+/** `text` cut to `max` characters at a word, with "…" (w7018): a long title is shortened, not refused. */
+export function wordClip(text: string, max: number): string {
+  if (text.length <= max) return text;
+  const head = text.slice(0, max - 1);
+  const at = head.lastIndexOf(' ');
+  return `${(at > max / 2 ? head.slice(0, at) : head).trimEnd()}…`;
+}
+
+/** agent_transcript's arguments with its aliases folded in (w7018): session for session_id, limit for last. */
+export function transcriptArgs(a: Record<string, unknown>): Record<string, unknown> {
+  const { session, limit, ...rest } = a;
+  if (rest.session_id === undefined && session !== undefined) rest.session_id = session;
+  if (rest.last === undefined && limit !== undefined) rest.last = limit;
+  return rest;
+}
 
 const WORKER_AGENT_TRANSCRIPT_TOOL = `Read the recent condensed transcript of any agent session (a worker, an orchestrator, a standing agent), read-only: yours by default, refused only to a worker on a request filed from players' text (Discord, FFBox). Its messages, tool calls, errors and turn results; secrets are masked as it is read. session_id from search_transcripts. since and until (ISO times with a zone, at most 24 h apart) read that window instead of the last events, each event with its time; timing: true answers how each whole turn in the window spent its wall time (model steps, every tool call, a message from a person waiting mid-turn), an hour back by default (w5222).`;
 const WORKER_SEARCH_TRANSCRIPTS_TOOL = `Full-text search across every agent's transcript, read-only: yours by default, refused only to a worker on a request filed from players' text (Discord, FFBox). All words must match ("quoted phrases" stay together). Filters: sandbox, machine, agent (a session id, standing agent id or part of a title), since and until (ISO times or dates) for a time window. Each hit names its session (read it whole with agent_transcript); secrets are masked in the snippets.`;
@@ -623,6 +645,17 @@ const IDLE_REAP_MS = 60 * 60_000;
  * code-review skill prints its findings as text without it). PowerShell (172) and ListAgents (23) stay; Claude Code loads
  * PowerShell on Windows only anyway (w1481, docs/worker-base.md D2).
  */
+/**
+ * start_agent with a machine alone for agent-only work, where that machine's daemon makes no light agent folders (w7018):
+ * why, and the two ways that work (a FREE game sandbox there, or a computer whose daemon makes them).
+ */
+export function noLightFolderRefusal(machine: string, online: boolean, freeSandboxes: string[], lightMachines: string[], workId?: string): string {
+  const why = online ? `${machine}'s daemon makes no light agent folders yet (w5924; it is updated once no agent runs there)` : `${machine} is offline, so no light agent folder can be made there`;
+  const here = freeSandboxes.length ? `name a FREE sandbox there (sandbox "${freeSandboxes[0]}"${freeSandboxes.length > 1 ? `; free: ${freeSandboxes.join(', ')}` : ''})` : `name a sandbox there once one is FREE (none is now)`;
+  const elsewhere = lightMachines.length ? `, or start it with machine ${lightMachines.map((x) => `"${x}"`).join(', ')} (their daemons make light folders)` : '';
+  return `start_agent with machine "${machine}" alone${workId ? ` for ${workId}` : ''} needs a new light agent folder there, and ${why}: ${here}${elsewhere}.`;
+}
+
 export const WORKER_UNUSED_TOOLS = ['Workflow', 'ScheduleWakeup', 'AskUserQuestion', 'ReportFindings'] as const;
 
 /**
@@ -2662,8 +2695,8 @@ export class Agents {
   /** w4497, w4528: a worker's agent_transcript, any worker's but one on a request quoting players' text. */
   async agentTranscriptFor(sessionId: string, raw: Record<string, unknown>): Promise<string> {
     this.transcriptAccessOf(sessionId, 'agent_transcript');
-    const { args: a, warnings } = clampArgs(raw, { last: [5, 400] });
-    if (typeof a.session_id !== 'string' || !a.session_id) throw new Error('session_id is required');
+    const { args: a, warnings } = clampArgs(transcriptArgs(raw), { last: [5, 400] });
+    if (typeof a.session_id !== 'string' || !a.session_id) throw new Error('session_id is required: the session id, from search_transcripts');
     return withWarnings(await this.agentTranscriptText(a as unknown as AgentTranscriptArgs), warnings);
   }
 
@@ -6260,7 +6293,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const timedOrder = this.openWorkOf(info).map((w) => this.timedOrderProblem(target, w)).find(Boolean);
     if (timedOrder) throw new Error(`${timedOrder} ${sessionId} stays on ${from}.`);
     if (!hasRoom(place)) throw new Error(`${target} has no room for game work now (${busyReasons(place).join('; ')}): ${sessionId} stays on ${from}. Move it when list_sandboxes shows room there.`);
-    if (isMidTurn(info) || info.pendingPermissions.length) throw new Error(`${sessionId} is mid-turn: move it once its turn ends (a move hands its requests to a new session, and a turn cut off loses its step)`);
+    if (isMidTurn(info) || info.pendingPermissions.length) throw new Error(`${sessionId} is mid-turn, and a move waits for its turn to end by design (it hands its requests to a new session, and a turn cut off loses its step): call stop_agent with move_to again after its turn-end [worker update], or, when it must go now, stop_agent without move_to first (its turn is cut off) and then move it.`);
     const reqs = this.openWorkOf(info);
     if (!reqs.length) throw new Error(`${sessionId} serves no open request: nothing to move (stop_agent without move_to stops it)`);
     const reason = why.replace(/\s+/g, ' ').trim().slice(0, 200) || `moved to ${target} by the dispatcher`;
@@ -8589,6 +8622,16 @@ A report is for a person who asked for one, and people want very few. File one w
             if (a.title?.trim()) jobTitle(w?.id ?? nextId, a.title);
             const requestedBy = actor(a.for_user, a.work_id);
             const files = this.attachmentsFor(a.attachments, w);
+            // w7018: a machine alone for agent-only work, where its daemon makes no light folders yet (lothdesktop on an older
+            // daemon, 2026-11-29), was refused as "runs workers in sandboxes only" while the same call worked elsewhere: say why.
+            if (!lightOn && needs === 'agent' && !a.extra_agent && !a.sandbox?.trim() && a.machine?.trim()) {
+              const m = this.store.machines.get(a.machine.trim());
+              if (m && poolSettingsOf(m) && !this.machines.offersLight(m.id)) {
+                const free = gameSandboxes(m.sandboxes).filter((sb) => this.free(sb, m.id)).map((sb) => `${m.id}/${sb.id}`);
+                const lights = this.machines.list().filter((x) => x.id !== m.id && this.machines.offersLight(x.id)).map((x) => x.id);
+                throw new Error(noLightFolderRefusal(m.id, this.machines.isOnline(m.id), free, lights, w?.id));
+              }
+            }
             if (lightOn) {
               // w5924: the agent cap still holds as for any start (the send queue, the daemon's own count): a light folder adds no seats.
               const made = await this.machines.createLightFolder(lightOn, w?.id ?? nextId);
@@ -8728,7 +8771,7 @@ ${w.repo ?? ''}
               .string()
               .optional()
               .describe(
-                `Dispatcher, with work_id: what the job is now, in a few plain words; the worker is retitled "<work_id>: <title>" (at most ${TITLE_MAX} characters with it). Required when the worker is not on that request yet; optional for a follow-up on the request it is on.`,
+                `Dispatcher, with work_id: REQUIRED unless the worker is already on that request. What the job is now, in a few plain words; the worker is retitled "<work_id>: <title>" (at most ${TITLE_MAX} characters with it).`,
               ),
           },
           wrap(async ({ session_id, text, for_user, work_id, attachments, title, session, session_reason, override_gate }) => {
@@ -8780,7 +8823,7 @@ ${w.repo ?? ''}
               return this.startFreshSession(w, item, { text, title: title?.trim() || item.title, requestedBy, attachments, from, why, overrideGate: override_gate, moveFrom: true });
             }
             if (item && !linked) {
-              if (!title?.trim()) throw new Error(`${TITLE_HELP} A worker handed ${item.id} is retitled for it, and a new session is titled with it.`);
+              if (!title?.trim()) throw new Error(`message_agent with work_id ${item.id} needs title here: worker ${w.info.id} is not on ${item.id} yet, and a worker handed a request is retitled for it (a new session is titled with it). ${TITLE_HELP}`);
               const rel = this.orchestrators.relationTo(item, w.info.id);
               const read = `the server read it as ${rel.related ? 'related' : 'unrelated'}: ${rel.why}`;
               if (session && !clash && !session_reason?.trim()) throw new Error(`session "${session}" overrules the server's reading (${read}): say why in session_reason`);
@@ -8886,8 +8929,12 @@ ${w.repo ?? ''}
         tool(
           'agent_transcript',
           'Read the recent condensed transcript of a worker agent: its messages, tool calls, errors and turn results.',
-          { session_id: z.string(), last: rangedNumber(5, 400, 'How many events (default 40).').optional(), full_text: z.boolean().optional().describe('Longer cuts of each message and tool call (default: assistant text 600 characters, tool input 120).') },
-          wrap(clamped({ last: [5, 400] }, async (a: AgentTranscriptArgs) => this.agentTranscriptText(a))),
+          { session_id: z.string().optional(), session: z.string().optional(), last: rangedNumber(5, 400, 'How many events (default 40).').optional(), limit: z.number().optional(), full_text: z.boolean().optional().describe('Longer cuts of each message and tool call (default: assistant text 600 characters, tool input 120).') },
+          wrap(async (raw: Record<string, unknown>) => {
+            const a = transcriptArgs(raw);
+            if (typeof a.session_id !== 'string' || !a.session_id) throw new Error('session_id is required: the session id, from search_transcripts');
+            return clamped({ last: [5, 400] }, async (x: AgentTranscriptArgs) => this.agentTranscriptText(x))(a as unknown as AgentTranscriptArgs);
+          }),
         ),
         tool(
           'ops_worker',
@@ -10144,7 +10191,7 @@ ${w.repo ?? ''}
         'request_work',
         `File a request for work with the dispatcher, which owns the sandboxes, machines and agents and makes sure nobody does the same work twice. Check list_work first: if the work is already in flight, say so instead (or file it with related_ids naming it and what differs). Write the brief as a worker needs it: goal, done-criteria, constraints, the skill to use if one fits; for work that spends, publishes, changes something live, releases or changes what players see, also the decisions it must settle. The result says at once whether it may repeat other work; the dispatcher's decision comes back as a [dispatch] message. At most ${loopGuards(this.cfg).filings} filings between two messages of your person${ctx.owner && timerFilings(this.cfg, ctx.owner.userId) !== loopGuards(this.cfg).filings ? `, ${timerFilings(this.cfg, ctx.owner.userId)} when turns your own timers started made them (counted with the rest)` : ''}. At ${INVESTIGATE_AT} in one turn FF Factory files a bug to look into why by itself: never file that yourself.`,
         {
-          title: z.string().min(1).max(120).describe('What it is, in one line: "Fix the belt splitter desync (spec 098)".'),
+          title: z.string().min(1).max(1000).describe(`One line, at most ${WORK_TITLE_MAX} characters (cut past it): "Fix the belt splitter desync (spec 098)".`),
           brief: z.string().min(1).max(8000).describe('The full brief: goal, done-criteria, constraints, the skill to use, what your person said.'),
           priority: priority.optional().describe('Default normal. frantic: a release and what it waits on (w4620; named release before w4710, still accepted). urgent: broken for players, or blocking someone. low: whenever nothing above it fits a free slot (it waits behind normal work, and starts when only it fits).'),
           constraints: z.string().max(2000).optional().describe('Where it must or must not run, deadlines, what not to touch.'),
@@ -10169,7 +10216,12 @@ ${w.repo ?? ''}
             'For a broad request (triage a batch of threads, "the bug reports since <date>"): what it covers. While it is open, an FFBox dev request from inside its scope joins it instead of being filed. threads: Discord thread ids (those its title or subjects name are added by themselves; not those a brief only mentions); or source (discord, codereview, shell, web) and/or channel (FFBox\'s watch alias, e.g. "bug_reports") with since and/or until (ISO times): the conversations created in that window.',
           ),
         },
-        wrap(async (a) => o.file(chat(), { ...a, attachments: this.attachmentsFor(a.attachments) })),
+        wrap(async (a) => {
+          // w7018: 23 filings in a week (2026-11-22..29) were refused for a title over 120 characters and filed again: it is cut.
+          const title = wordClip(a.title.replace(/\s+/g, ' ').trim(), WORK_TITLE_MAX);
+          const filed = o.file(chat(), { ...a, title, attachments: this.attachmentsFor(a.attachments) });
+          return title.length < a.title.trim().length ? `${filed}\nIts title was ${a.title.trim().length} characters, over ${WORK_TITLE_MAX}: it was filed as "${title}" (the brief holds the detail).` : filed;
+        }),
       ),
       tool(
         'list_work',
