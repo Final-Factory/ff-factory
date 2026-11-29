@@ -528,6 +528,11 @@ folder and flags it, refusing nothing. It logs paths and the reading program onl
   behind; the way back with nobody at the machine is `ops_worker machine_update read_log off`, or the installer's
   `--read-log` / `-ReadLog`. A helper that cannot start (no rights, no compiler) logs `read log: off for now, <why>` and is
   tried again hourly.
+- Measured on LothDesktop (w6989, 2026-11-28 09:12Z to 11-29 14:55Z): it never ran there. Every try logged
+  `EnableTraceEx2 failed: access denied (5)`: the session started (StartTrace passed), and enabling the kernel providers was
+  refused, which is their own access list against the daemon's unelevated token (the logon task runs at `LeastPrivilege`),
+  not group membership as the old message said. The message now names the provider that refused. Fixing it needs an
+  admin-granted route, a decision for lothsahn (w6599).
 - macOS and Linux are later stages.
 
 ## Owner secrets: gh login, ~/.ssh, browsers, the Keychain (w5548, w5553, w5560)
