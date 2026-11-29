@@ -142,3 +142,25 @@ test('w6899: the real pin names python.org\'s 3.13.17 package, and the read fenc
   const worker = fs.readFileSync(path.join(import.meta.dirname, '..', 'scripts', 'worker', 'worker.ts'), 'utf8');
   assert.match(worker, /await ensureDaemonPython\(l\.daemon, \{ exec, say, platform: process\.platform \}\);/, 'the install and every update place it');
 });
+
+test('w6899 (review of #1619): a walk of the existing copy that throws (EACCES on m5) warns and returns nothing, never throws into the install', async (t) => {
+  const pin = testPin(t);
+  const daemon = tmpDir('pyd-', t);
+  const exe = (await ensureDaemonPython(daemon, fake(pin).d, pin))!;
+  const real = fs.readdirSync;
+  t.mock.method(fs, 'readdirSync', ((p: fs.PathLike, o?: unknown) => {
+    if (String(p).startsWith(path.dirname(exe))) throw Object.assign(new Error(`EACCES: permission denied, scandir '${String(p)}'`), { code: 'EACCES' });
+    return (real as (p: fs.PathLike, o?: unknown) => unknown)(p, o);
+  }) as typeof fs.readdirSync);
+  const f = fake(pin);
+  assert.equal(await ensureDaemonPython(daemon, f.d, pin), undefined);
+  assert.match(f.said.at(-1)!, /^WARNING: Daemon python: could not check or put 3\.13\.99 at .*python-3\.13\.99: EACCES EACCES: permission denied, scandir .*; the daemon finds its python as before/);
+  t.mock.restoreAll();
+  // A run that throws from its own exec (a spawn error) is the same: a WARNING, nothing thrown.
+  const g = fake(pin);
+  g.d.exec = async () => {
+    throw new Error('spawn icacls ENOENT');
+  };
+  assert.equal(await ensureDaemonPython(daemon, g.d, pin), undefined);
+  assert.match(g.said.at(-1)!, /^WARNING: Daemon python: .*spawn icacls ENOENT/);
+});

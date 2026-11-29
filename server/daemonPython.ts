@@ -138,6 +138,17 @@ function sweepDaemonPythons(daemonDir: string, keep: string, now: number): void 
  */
 export async function ensureDaemonPython(daemonDir: string, d: AgentNodeDeps, pin: PythonPin = DAEMON_PYTHON): Promise<string | undefined> {
   if (d.platform !== 'win32') return undefined;
+  // Nothing here may stop an install or update (installDaemonWin awaits it uncaught): review of #1619 measured an EACCES
+  // scandir of the existing copy on m5 that aborted the update before the daemon was registered again.
+  try {
+    return await placeDaemonPython(daemonDir, d, pin);
+  } catch (e) {
+    d.say(`WARNING: Daemon python: could not check or put ${pin.version} at ${path.join(daemonDir, `python-${pin.version}`)}: ${(e as NodeJS.ErrnoException).code ?? ''} ${(e as Error).message}; the daemon finds its python as before, and the next update tries again.`);
+    return undefined;
+  }
+}
+
+async function placeDaemonPython(daemonDir: string, d: AgentNodeDeps, pin: PythonPin): Promise<string | undefined> {
   const dir = path.join(daemonDir, `python-${pin.version}`);
   const exe = path.join(dir, 'python.exe');
   const now = (d.now ?? Date.now)();
