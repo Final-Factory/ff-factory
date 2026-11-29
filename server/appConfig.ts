@@ -2,7 +2,7 @@ import { moveRescueConfigError, type MoveRescueConfig } from './moveRescue.ts';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { DEFAULT_CLEANUP, DEFAULT_WORKER_EFFORT, HOST_GUARD_DEFAULTS, DEFAULT_USAGE_POLL_MINUTES, LOOP_GUARD_RANGE, ROOT, VAULT_ENTRY_NAME, VAULT_PINNED_PREFIX, VOICE_DEFAULTS, DISPATCHER_POOL_PREFIX, POOL_PERSON, dispatcherPoolOf, pinnedVaultEntry, type ClaudeAccount, type Config, type IntakeConfig } from './config.ts';
+import { DEFAULT_CLEANUP, DEFAULT_WORKER_EFFORT, HOST_GUARD_DEFAULTS, DEFAULT_USAGE_POLL_MINUTES, LOOP_GUARD_RANGE, ROOT, VAULT_ENTRY_NAME, VAULT_PINNED_PREFIX, VOICE_DEFAULTS, DISPATCHER_POOL_PREFIX, POOL_PERSON, dispatcherPoolOf, machineActivityPause, machineCleanupSettings, machinePersonPlay, pinnedVaultEntry, type ClaudeAccount, type Config, type IntakeConfig } from './config.ts';
 import { SECRET_KEYS, maskSecret } from './secrets.ts';
 import { FFBOX_HASH_FILE, ffboxTokenHash, secretsDirOf, writeFfboxTokenHash } from './configMigration.ts';
 import { vaultContext } from './vault.ts';
@@ -1135,6 +1135,20 @@ export function readBackSetting(cfg: Config, key: SettableKey, after: unknown): 
   const live = getPath(cfg, key);
   // Removed (undefined): the server falls back to its default, which the config object may hold.
   return { live, ok: after === undefined || JSON.stringify(live) === JSON.stringify(after) };
+}
+
+/**
+ * w7002: an enforcing machine's config file's personPlay, activityPause or cleanup, field by field (every machine's
+ * cleanup.staleOutput stays the portal's). Only the fields that differ become this machine's own: the rest still follow a
+ * change made for every machine (w7002 review 4). Out of server/index.ts so it is tested (w7080).
+ */
+export function setMachineAppConfigFields(file: string, cfg: Config, id: string, key: 'personPlay' | 'activityPause' | 'cleanup', value: Record<string, unknown>): void {
+  const was = (key === 'personPlay' ? machinePersonPlay(cfg, id) : key === 'activityPause' ? machineActivityPause(cfg, id) : machineCleanupSettings(cfg, id)) as unknown as Record<string, unknown>;
+  for (const [field, v] of Object.entries(value)) {
+    if (key === 'cleanup' && field === 'staleOutput') continue;
+    if (JSON.stringify(was[field]) === JSON.stringify(v)) continue;
+    setAppConfig(file, cfg, `machines.${key}.${field}` as SettableKey, v, { machine: id });
+  }
 }
 
 export function setAppConfig(file: string, cfg: Config, key: SettableKey, value: unknown, opts: { machine?: string; users?: readonly string[] } = {}): { before: unknown; after: unknown } {

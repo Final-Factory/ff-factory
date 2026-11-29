@@ -3358,7 +3358,7 @@ export class Daemon {
    */
   private machineConfigReport(recheck = true) {
     try {
-      const { unchecked, ...r } = readMachineConfigReport({ configFile: this.cfg.configFile, root: this.cfg.root, home: HOME, trust: this.mcTrust });
+      const { unchecked, ...r } = this.mcIo.report({ configFile: this.cfg.configFile, root: this.cfg.root, home: HOME, trust: this.mcTrust });
       // w7076: a file in either mode is checked for who else may write it; an enforcing one for its trust as well.
       if (recheck && unchecked) this.checkMachineConfigTrust();
       return { ...r, ...(this.mcWriteError ? { writeError: this.mcWriteError } : {}), ...(this.mcPortalSeq !== undefined ? { portalSeq: this.mcPortalSeq } : {}) };
@@ -3368,6 +3368,8 @@ export class Daemon {
     }
   }
 
+  /** w7080: the machine config file's read, trust check and portal write; a test replaces them (machine/w7080DaemonPortalSeq.test.ts). */
+  mcIo = { report: readMachineConfigReport, trust: machineConfigTrust, write: writeMachineConfigPortal };
   /** w7002: why the portal's last values were not written into the file (machine_config_portal), sent in the report. */
   private mcWriteError?: string;
   /** w7002 review 4: the seq of the last machine_config_portal this daemon is done with, sent in the report. */
@@ -3378,7 +3380,7 @@ export class Daemon {
    * again at once (its new stamp is this write's), which sends the report; one not written says why in the report.
    */
   private writePortalConfig(values: Record<string, unknown>, seq: number | undefined, retried = false) {
-    const why = writeMachineConfigPortal({ configFile: this.cfg.configFile, home: HOME, trust: this.mcTrust, values });
+    const why = this.mcIo.write({ configFile: this.cfg.configFile, home: HOME, trust: this.mcTrust, values });
     this.mcWriteError = why;
     // A file changed since its check (an update's own write lands after the daemon's hello check): written once more when
     // the check this starts trusts it, not ten minutes later at the portal's resend (w7002 re-review 3).
@@ -3423,7 +3425,7 @@ export class Daemon {
     if (this.mcTrustRunning || this.mcTrustTimer || this.stopped) return;
     this.mcTrustRunning = true;
     let again: number | undefined;
-    void machineConfigTrust({ configFile: this.cfg.configFile, id: this.cfg.id, home: HOME })
+    void this.mcIo.trust({ configFile: this.cfg.configFile, id: this.cfg.id, home: HOME })
       .then((t) => {
         this.mcTrust = t;
         const r = this.machineConfigReport(false);
