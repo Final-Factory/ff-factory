@@ -224,6 +224,12 @@ export const MAIN_CLONE_NO_AGENTS = "a machine's main clone takes no agents (w53
 
 export type ToDaemon =
   /**
+   * w7002, enforce: the portal's values for the machine config file's portal section (a person changed them on the portal,
+   * or the file leaves them out); null takes a key out. The daemon writes them only into a file its last trust check
+   * trusted (machine/machineConfig.ts writeMachineConfigPortal) and sends its report again. An older daemon ignores it.
+   */
+  | { type: 'machine_config_portal'; values: Record<string, unknown> }
+  /**
    * First message after connecting: the portal's sessions on this machine and where their transcripts end.
    * `maxSessions` (its name kept so an older daemon still reads it, w536): the machine's agent cap, which the daemon
    * applies to agents outside sandboxes (standing agents) with its sandboxes' mid-turn agents counted in.

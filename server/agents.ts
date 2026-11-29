@@ -9286,6 +9286,8 @@ ${w.repo ?? ''}
             }
             if (machine && !this.machines.list().some((m) => m.id === machine)) throw new Error(`no machine "${machine}"; the machines are ${this.machines.list().map((m) => m.id).join(', ') || '(none)'}`);
             const { before, after } = setAppConfig(configPath(), this.cfg, key, value, { machine, users: this.identity.list().map((u) => u.userId) });
+            // w7002: an enforcing machine's config file gets a person's change to its machines value.
+            if (/^machines\.(personPlay|activityPause|cleanup)\./.test(key)) this.machines.machineConfigChanged(machine);
             // w5895: read the live value back from the running server; a mismatch is the result, loud.
             const back = readBackSetting(this.cfg, key, after);
             if (!back.ok) {
@@ -9466,7 +9468,7 @@ ${w.repo ?? ''}
       helperBaselineLine(m.platform, m.info?.baseline?.flags),
       m.platform ? driftLine(m.id, drifts) : undefined,
       // w6949 (warn stage): where the daemon and the portal are off the machine's config, and drift the config does not hold.
-      machineConfigLine(m.info?.machineConfig, this.machines.configValuesOf(m), machineHoldsOf(m.id), driftOutsideConfig(m.id, drifts)),
+      machineConfigLine(m.info?.machineConfig, this.machines.configValuesOf(m), machineHoldsOf(m.id), driftOutsideConfig(m.id, drifts), this.machines.mcSyncs.get(m.id)),
     ].filter(Boolean);
     return parts.length ? parts.join('; ') : undefined;
   }

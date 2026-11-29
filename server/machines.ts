@@ -1,6 +1,6 @@
 import { noteBench, recentPlayers, type PlayerSeen } from './crashHolds.ts';
 import { sanitizeBaseline } from '../shared/machineBaseline.ts';
-import { SANDBOX_LIMIT_BOUNDS, sanitizeMachineConfigReport, storedMachineDir } from '../shared/machineConfig.ts';
+import { PORTAL_KEY_HOMES, portalConfigSync, SANDBOX_LIMIT_BOUNDS, sanitizeMachineConfigReport, storedMachineDir, type PortalConfigSync } from '../shared/machineConfig.ts';
 import { MACHINE_ID, dropStagedToken, enrolledMachines, issueMachineToken, machineTokensFile, promoteStagedToken, readMachineTokens, revokeMachineToken, stageMachineToken, stagedKey, tokenSha } from './machineTokens.ts';
 import { JoinCodes, checkJoinLimits, joinRefusal, machineJoinsFile, type JoinLimits } from './machineJoin.ts';
 import fs from 'node:fs';
@@ -717,6 +717,69 @@ export class MachineManager {
       cleanup: this.cleanupFor?.(m.id),
     };
     return Object.fromEntries(Object.entries(v).filter(([, x]) => x !== undefined));
+  }
+
+  /**
+   * w7002: sets machine `id`'s config.json machines value `key` (personPlay, activityPause, cleanup) to the file's (set by
+   * server/index.ts, through setAppConfig and its bounds); throws as setAppConfig does.
+   */
+  setMachineAppConfig?: (id: string, key: 'personPlay' | 'activityPause' | 'cleanup', value: Record<string, unknown>) => void;
+  /** w7002: each machine's last write sent to its file, so one its daemon did not make is sent again at most every 10 minutes. */
+  private mcWrites = new Map<string, { json: string; at: number }>();
+  /** w7002: each enforcing machine's last pass (portalConfigSync), for list_machines. */
+  readonly mcSyncs = new Map<string, PortalConfigSync>();
+
+  /**
+   * w7002, enforce: machine `m`'s portal values and its config file made one, when its daemon trusts the file
+   * (portalConfigSync): the portal takes what changed in the file, and its own values a person changed (or the file leaves
+   * out) go to the daemon, which writes them into the file (machine_config_portal). Any other machine is left as it is.
+   * Returns whether a record value the daemon's pool runs by changed (the caller sends it a welcome).
+   */
+  syncMachineConfig(m: Machine): boolean {
+    const r = m.info?.machineConfig;
+    if (!r || r.mode !== 'enforce' || r.trusted !== true || r.state !== 'ok' || !r.portal) return false;
+    // A root install's sandbox count is its installer's (adoptLayout, setRootSettings): it goes into the file, never back.
+    const s = portalConfigSync(r.portal, this.configValuesOf(m), m.machineConfigBase, { dropped: r.dropped, installOwned: m.root ? ['maxSandboxes'] : [] });
+    const rec = m as unknown as Record<string, unknown>;
+    let repool = false;
+    for (const t of s.plan.take) {
+      const home = PORTAL_KEY_HOMES[t.key as keyof typeof PORTAL_KEY_HOMES];
+      if (home === 'record') {
+        if (t.to === undefined) delete rec[t.key];
+        else rec[t.key] = t.to;
+        repool = true;
+      } else if (home === 'appConfig') {
+        try {
+          this.setMachineAppConfig?.(m.id, t.key as 'personPlay' | 'activityPause' | 'cleanup', t.to as Record<string, unknown>);
+        } catch (e) {
+          // Not taken: the agreement stays where it was, so the next report tries again.
+          console.log(`machine config (w7002): ${m.id}'s ${t.key} from its file was not set: ${(e as Error).message}`);
+          if (m.machineConfigBase && t.key in m.machineConfigBase) s.base[t.key] = m.machineConfigBase[t.key];
+          else delete s.base[t.key];
+        }
+      }
+    }
+    if (s.plan.take.length) console.log(`machine config (w7002): ${m.id} took ${s.plan.take.map((t) => t.key).join(', ')} from its file`);
+    m.machineConfigBase = s.base;
+    this.store.putMachine(m);
+    this.mcSyncs.set(m.id, s);
+    const json = JSON.stringify(s.write);
+    if (json === '{}') this.mcWrites.delete(m.id);
+    const last = this.mcWrites.get(m.id);
+    if (json !== '{}' && (last?.json !== json || Date.now() - last.at > 10 * 60_000) && this.links.has(m.id)) {
+      this.mcWrites.set(m.id, { json, at: Date.now() });
+      this.post(m.id, { type: 'machine_config_portal', values: s.write }, false);
+      console.log(`machine config (w7002): ${m.id}'s file gets the portal's ${Object.keys(s.write).join(', ')}`);
+    }
+    return repool;
+  }
+
+  /** w7002: after a person changed machine values on the portal (one machine, or every machine), their files get them. */
+  machineConfigChanged(id?: string) {
+    for (const m of this.list()) {
+      if (id !== undefined && m.id !== id) continue;
+      if (this.syncMachineConfig(m)) this.links.get(m.id)?.ws.send(JSON.stringify(this.welcomeOf(m) satisfies ToDaemon));
+    }
   }
 
   /** w1894: machine `id`'s config machines.personPlay, sent with its bench priorities (set by server/index.ts). */
@@ -2069,6 +2132,8 @@ export class MachineManager {
       ...(opts.playOnly !== undefined ? { playOnly: opts.playOnly } : {}),
     });
     this.store.putMachine(m);
+    // w7002: an enforcing machine's file gets what a person changed here.
+    this.syncMachineConfig(m);
     this.links.get(m.id)?.ws.send(JSON.stringify(this.welcomeOf(m) satisfies ToDaemon));
     return m;
   }
@@ -2845,7 +2910,9 @@ export class MachineManager {
         const machineConfig = sanitizeMachineConfigReport((msg.info as { machineConfig?: unknown } | undefined)?.machineConfig);
         Object.assign(m, { info: msg.info ? { ...msg.info, baseline, machineConfig } : msg.info, home: msg.home || m.home, platform, daemonStopped: undefined, relocatedTo: undefined, awaitingInstall: undefined });
         // A worker root install (w513): its folders; a pool folder that changed goes back to it at once.
-        const repool = msg.layout ? adoptLayout(m, msg.layout) : leaveRoot(m);
+        const relaid = msg.layout ? adoptLayout(m, msg.layout) : leaveRoot(m);
+        // w7002: an enforcing file the daemon already trusts (a reconnect) is taken now, after the install's own values.
+        const repool = this.syncMachineConfig(m) || relaid;
         this.store.putMachine(m);
         if (repool) this.links.get(id)?.ws.send(JSON.stringify(this.welcomeOf(m) satisfies ToDaemon));
         // Its owner's pause (w1532): a daemon before it sends none, and its machine is never paused.
@@ -3097,6 +3164,7 @@ export class MachineManager {
         if (!m.info || !machineConfig) return;
         m.info = { ...m.info, machineConfig };
         this.store.putMachine(m);
+        if (this.syncMachineConfig(m)) this.links.get(id)?.ws.send(JSON.stringify(this.welcomeOf(m) satisfies ToDaemon));
         return;
       }
       case 'self_update_offer': {

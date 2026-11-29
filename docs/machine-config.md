@@ -32,8 +32,8 @@ possible"): what is not sizing here is the same code on every worker, on every O
       next update keeps it. Where there was no file it seeds one from daemon.json as it is, so turning it on changes
       nothing.
 
-   The portal's section (its record, NO_TIMED_RUNS/NO_PLAYERS) is still only reported: the portal does not take its
-   values from the file yet (w7002, "The portal's values" below). The install test in `machine/machineConfigEnforce.test.ts` rebuilds a machine's daemon.json
+   The portal's section (its record, NO_TIMED_RUNS/NO_PLAYERS, config.json's machines values) is the portal's to take
+   and the daemon's to write (w7002, "The portal's values" below), never the update's. The install test in `machine/machineConfigEnforce.test.ts` rebuilds a machine's daemon.json
    from its file: a bare daemon.json with only what the installer derives converges to the file's every key, and a second
    update changes nothing.
 
@@ -113,11 +113,29 @@ into the file (never a worker). Stages, as above:
    overwritten. Two keys are only reported. `noSsh` belongs to the machine's install (its root.json). `cleanup.staleOutput`
    is every machine's rule (config `machines.cleanup.staleOutput`), not one machine's. The drift check compares the same
    way. Warn machines' lines are as before. Nothing is taken or written.
-2. **Enforce (next; lothsahn's go, prototyped on LothDesktop first).** The portal takes the plan into its record and
-   config.json's machines section, and sends its values the file lacks, and a person's change, to the daemon, which writes
-   them into the file. `adoptLayout` (server/machines.ts) writes the record on every hello from the daemon's install
-   (`maxSandboxes` from its pool, the sizing defaults, the Library seed and how it is copied, protected paths rebased to
-   the install, `noSsh`; `leaveRoot` drops `noSsh` and puts the Library seed back), so those keys need one rule first: the file wins, and an install reads its pool from it.
+2. **Enforce (built; on only where daemon.json says `machineConfig: enforce`, w7003 turns it on one machine at a time).**
+   Each time a trusted report comes in (`machine_config`, or a reconnect's hello), and each time a person changes one of
+   the machine's values on the portal (add_machine on a root install, set_app_config's machines.personPlay, activityPause
+   or cleanup, the machine panel's or tray's activity pause), `MachineManager.syncMachineConfig` makes the two one
+   (`portalConfigSync`). The record keeps `machineConfigBase`, the values the file and the portal last agreed on, so a
+   difference tells which side moved:
+   - only the file changed (or there is no agreement on the key yet): the portal takes the file's value, into its record or
+     config.json's machines section (through set_app_config's bounds);
+   - the portal changed since the agreement (a person's change, made while the machine was online or not), or both did:
+     the portal's value is sent to the daemon (`machine_config_portal`), and null for a value a person cleared;
+   - a key the file leaves out gets the portal's value the same way;
+   - a root install's `maxSandboxes` is its installer's (it makes the player folders, and `adoptLayout` takes it from the
+     pool on every hello), so the file gets the portal's, never the other way.
+
+   The daemon writes the values into the file's portal section and leaves the rest as it is
+   (machine/machineConfig.ts `writeMachineConfigPortal`), but only into a file its last trust check trusted, read at that
+   check's stamp: a file changed since may be another account's, and the daemon's write would make it the daemon's own.
+   Then it checks the file again at once and sends its report, which says why a write was not made (`writeError`). A write
+   the daemon did not make is sent again with the next report, at most every 10 minutes. The agreement moves only when a
+   report shows both sides the same, so a change waits, kept in the record, until the file has it. `adoptLayout` and
+   `leaveRoot` run on every hello before the pass, so the install's values are what the file is compared with, and a
+   value they changed goes into the file as a portal change. `noSsh` stays the install's: the portal reflects whether the
+   machine's install put its ssh key there.
 
 Where every key of the portal's machine record comes from is `MACHINE_RECORD_KEY_HOMES` (shared/machineConfig.ts: config,
 daemon, install, identity or state), typed over the record so a new field without a home fails tsc, and its test checks

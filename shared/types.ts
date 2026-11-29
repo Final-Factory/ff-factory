@@ -1376,6 +1376,11 @@ export interface Machine {
    * under its own exclusive bench ticket. Unset or "": an ordinary computer.
    */
   playOnly?: string;
+  /**
+   * w7002 (enforce): the portal values its machine config file and the portal last agreed on, by key, so the next report
+   * tells which side changed (shared/machineConfig.ts portalConfigSync). Kept by the portal, never a choice.
+   */
+  machineConfigBase?: Record<string, unknown>;
   /** Portal URL the daemon connects to. */
   portalUrl: string;
   sessionIds: string[];

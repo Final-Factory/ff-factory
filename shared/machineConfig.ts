@@ -208,6 +208,7 @@ export const MACHINE_RECORD_KEY_HOMES: Readonly<Record<keyof Machine, 'config' |
   noTimedRuns: 'config',
   noPlayers: 'config',
   playOnly: 'config',
+  machineConfigBase: 'state',
   portalUrl: 'install',
   sessionIds: 'state',
   info: 'state',
@@ -509,6 +510,8 @@ export interface MachineConfigReport {
   held?: string;
   /** w7002, enforce only: the daemon checked the file and may act on it. Neither this nor held: not checked yet. */
   trusted?: true;
+  /** w7002, enforce only: why the portal's last values were not written into the file (machine_config_portal). */
+  writeError?: string;
 }
 
 /** The report for one machine: its config file's text (undefined: no file) against its daemon.json. */
@@ -547,6 +550,7 @@ export function sanitizeMachineConfigReport(v: unknown): MachineConfigReport | u
     if (typeof v.held === 'string') out.held = v.held.slice(0, 300);
     else if (v.trusted === true) out.trusted = true;
     else out.held = 'not checked yet';
+    if (typeof v.writeError === 'string') out.writeError = v.writeError.slice(0, 300);
   } else if (v.mode === 'warn') out.mode = 'warn';
   return out;
 }
@@ -752,6 +756,83 @@ export function portalConfigPlan(file: Record<string, unknown>, portal: Record<s
   return plan;
 }
 
+/** w7002 enforce: the portal keys a portal writes into a machine's file (all but the ones its install decides). */
+export const PORTAL_WRITE_KEYS: readonly string[] = PORTAL_CONFIG_KEYS.filter((k) => PORTAL_KEY_HOMES[k] !== 'reported');
+
+/** What the portal does with an enforcing machine's file (portalConfigSync). */
+export interface PortalConfigSync {
+  /** portalConfigPlan's answer, with the keys a person changed on the portal left to the portal (they go to the file). */
+  plan: PortalConfigPlan;
+  /** What goes into the file's portal section: the portal's value, or null to take the key out. Empty: nothing to write. */
+  write: Record<string, unknown>;
+  /** The keys a person changed on the portal since the last agreement (they overwrite the file). */
+  changed: string[];
+  /** The values both sides agree on after this pass: the record's next machineConfigBase. */
+  base: Record<string, unknown>;
+}
+
+/**
+ * w7002, enforce: one machine's file against the portal's values, by `base`, the values the two last agreed on. lothsahn,
+ * 2026-11-29: "The worker setting files should be the system of record. The portal should reflect what the worker has, and
+ * if there is a discrepancy the portal should fix it by updating its value. If a user makes a setting change on the portal
+ * to be sent to the worker, it should overwrite whatever the worker currently has." So, per key where they differ:
+ * - the portal's value is still the agreed one (or there is no agreement yet): the file changed, and the portal takes it;
+ * - the file's value is still the agreed one: a person changed the portal (online or not), and the portal's value goes into
+ *   the file (null when they cleared it); also when both changed;
+ * - `installOwned` keys (a root install's sandbox count, which its installer makes the player folders for): the portal's.
+ * A key the file leaves out gets the portal's value (portalConfigPlan's toFile). Reported and dropped keys are never written.
+ */
+export function portalConfigSync(file: Record<string, unknown>, portal: Record<string, unknown>, base: Record<string, unknown> | undefined, o: { dropped?: readonly string[]; installOwned?: readonly string[] } = {}): PortalConfigSync {
+  const dropped = o.dropped ?? [];
+  const changed: string[] = [];
+  const write: Record<string, unknown> = {};
+  const view = { ...file };
+  for (const k of PORTAL_WRITE_KEYS) {
+    if (dropped.includes(k) || file[k] === undefined || samePortalValue(k, file[k], portal[k])) continue;
+    // No agreement on the key yet is the file's: it is the system of record.
+    const portalMoved = base !== undefined && k in base && !samePortalValue(k, portal[k], base[k]);
+    if (!o.installOwned?.includes(k) && !portalMoved) continue;
+    changed.push(k);
+    delete view[k];
+    if (portal[k] === undefined) write[k] = null;
+  }
+  const plan = portalConfigPlan(view, portal, dropped);
+  for (const t of plan.toFile) if (PORTAL_WRITE_KEYS.includes(t.key) && !portalValueProblem(t.key, t.value)) write[t.key] = t.value;
+  const next: Record<string, unknown> = { ...(base ?? {}) };
+  for (const k of PORTAL_WRITE_KEYS) {
+    const took = plan.take.find((t) => t.key === k);
+    if (took) next[k] = file[k];
+    else if (file[k] !== undefined && samePortalValue(k, file[k], portal[k])) next[k] = file[k];
+    else if (file[k] === undefined && portal[k] === undefined) delete next[k];
+  }
+  return { plan, write, changed, base: next };
+}
+
+/**
+ * The values a portal's machine_config_portal message may write, for the daemon: PORTAL_WRITE_KEYS only, each within the
+ * portal's bounds (portalValueProblem) and at most 1000 characters, or null to take it out; a secret-looking key drops it
+ * all. Undefined: nothing to write.
+ */
+export function sanitizePortalWrite(v: unknown): Record<string, unknown> | undefined {
+  if (!isObject(v) || secretKeyIn(v)) return undefined;
+  const out: Record<string, unknown> = {};
+  for (const [k, x] of Object.entries(v)) {
+    if (!PORTAL_WRITE_KEYS.includes(k)) continue;
+    if (x === null || ((JSON.stringify(x) ?? '').length <= 1000 && !portalValueProblem(k, x))) out[k] = x;
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
+/** The file's portal section with `write` over it: a null takes its key out. */
+export function portalSectionAfter(portal: Record<string, unknown>, write: Record<string, unknown>): Record<string, unknown> {
+  const out = { ...portal };
+  for (const [k, x] of Object.entries(write)) {
+    if (x === null) delete out[k];
+    else out[k] = x;
+  }
+  return out;
+}
+
 /** portalConfigPlan's lines for list_machines (the portal's own words, each value short). */
 export function portalConfigPlanParts(plan: PortalConfigPlan, taken: boolean): string[] {
   const v = (x: unknown) => (x === undefined ? 'unset' : short(flagValue(x)));
@@ -765,10 +846,11 @@ export function portalConfigPlanParts(plan: PortalConfigPlan, taken: boolean): s
 }
 
 /**
- * list_machines' line (warn stage), or undefined when the daemon sends no report (an older one). `portal` and `holds`:
- * the portal's own effective values for the machine; `outside`: driftOutsideConfig's keys.
+ * list_machines' line, or undefined when the daemon sends no report (an older one). `portal` and `holds`: the portal's own
+ * effective values for the machine; `outside`: driftOutsideConfig's keys; `sync`: the portal's last pass on an enforcing
+ * machine's trusted file (MachineManager.syncMachineConfig), which says what it took and what the file gets.
  */
-export function machineConfigLine(r: MachineConfigReport | undefined, portal: Record<string, unknown>, holds: Record<string, string>, outside: string[]): string | undefined {
+export function machineConfigLine(r: MachineConfigReport | undefined, portal: Record<string, unknown>, holds: Record<string, string>, outside: string[], sync?: PortalConfigSync): string | undefined {
   if (!r) return undefined;
   const parts: string[] = [];
   if (r.state === 'missing') parts.push(`no config file yet at ${r.path}`);
@@ -776,17 +858,20 @@ export function machineConfigLine(r: MachineConfigReport | undefined, portal: Re
   else {
     // w7002: an enforcing machine whose daemon trusts its file says what the portal would take from it; any other says the
     // drift, as the warn stage did.
-    const plan = r.mode === 'enforce' && r.trusted === true && r.portal ? portalConfigPlan(r.portal, portal, r.dropped) : undefined;
+    const synced = r.mode === 'enforce' && r.trusted === true && r.portal ? sync : undefined;
+    const plan = synced?.plan ?? (r.mode === 'enforce' && r.trusted === true && r.portal ? portalConfigPlan(r.portal, portal, r.dropped) : undefined);
     const fromPortal = r.portal ? portalConfigDrift({ version: MACHINE_CONFIG_VERSION, id: '', daemon: {}, portal: r.portal, holds: r.holds ?? {} }, portal, holds, r.dropped) : [];
     // With a plan, its parts say the portal keys' drift, so only the holds' stays here.
     const off = [...r.daemon, ...(plan ? fromPortal.filter((l) => l.startsWith('holds.')) : fromPortal)];
     if (off.length) parts.push(`off its config: ${off.slice(0, 8).join('; ')}${off.length > 8 ? `; and ${off.length - 8} more` : ''}`);
-    if (plan) parts.push(...portalConfigPlanParts(plan, false));
+    if (plan) parts.push(...portalConfigPlanParts(plan, !!synced));
     else if (r.mode === 'enforce' && r.held) parts.push(`the portal takes nothing from the file: ${r.held}`);
+    if (synced?.changed.length) parts.push(`changed on the portal, so the file gets the portal's: ${synced.changed.join(', ')}`);
+    if (r.writeError) parts.push(`the daemon did not write the portal's values into the file: ${r.writeError}`);
   }
   if (r.unknown.length) parts.push(`daemon.json keys no config or install writes: ${r.unknown.join(', ')}`);
   if (outside.length) parts.push(`differs from its OS's machines outside the config: ${outside.join(', ')}`);
-  return parts.length ? `machine config (${r.mode === 'enforce' ? 'w7002, enforce; the portal changes nothing yet' : 'w6949, warn only'}): ${parts.join('; ')}` : undefined;
+  return parts.length ? `machine config (${r.mode === 'enforce' ? 'w7002, enforce' : 'w6949, warn only'}): ${parts.join('; ')}` : undefined;
 }
 
 /** The update's and tools run's line (warn stage): what the daemon would report, and that nothing was changed. */

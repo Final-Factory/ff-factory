@@ -857,10 +857,10 @@ portal setting, never a hand edit on one machine.
 portal's record and per-machine settings, its holds) are to live in one `machine.json` at the OS's config place, outside
 the ffw root: docs/machine-config.md. list_machines adds `machine config (w6949, warn only): ...` where the daemon or the
 portal is off that file, and names the drift above that the file does not hold. A machine whose daemon.json says
-`machineConfig: enforce` shows `machine config (w7002, enforce; the portal changes nothing yet): ...` instead. Once its
-daemon has checked the file (the fence on, a trusted owner, its own id), that line says what the portal would take from
-the file (`the portal would take from the file: maxUnity 3 -> 2`), what it keeps as its own (out of its bounds) and what
-it would write into the file. Until the file is checked, or when it is held, the line shows the drift and `the portal
+`machineConfig: enforce` shows `machine config (w7002, enforce): ...` instead. Once its daemon has checked the file (the
+fence on, a trusted owner, its own id), the portal takes the file's values and sends the daemon a person's changes to
+write into the file, and that line says what it took (`the portal took from the file: maxUnity 3 -> 2`), what it keeps as
+its own (out of its bounds), what the file gets and why a write was not made. Until the file is checked, or when it is held, the line shows the drift and `the portal
 takes nothing from the file: <why>` (docs/machine-config.md, "The portal's values").
 
 **The daemon's node (w6603).** Each OS has one node its daemon runs on, `PINNED_DAEMON_NODE` in
