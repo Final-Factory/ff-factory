@@ -398,6 +398,13 @@ export interface DaemonConfig {
    */
   slotFence?: 'off' | 'warn' | 'on';
   /**
+   * w6913: the helper baseline report (machine/helperBaseline.ts): "warn" (unset) makes every Windows update and tools
+   * run say where the computer is off what the installer gives every Windows worker; "on" is the heal in one elevated
+   * prompt, not built yet, and runs as "warn"; "off" says nothing. Read by the updater (scripts/worker/worker.ts), not the
+   * daemon; set remotely by `ops_worker machine_update helper_heal`.
+   */
+  helperHeal?: 'off' | 'warn' | 'on';
+  /**
    * w6378: a trim, release or delete of a sandbox where a run of its worker still lives (a night, a unity-slot run, a
    * batchmode Unity): "warn" (default) logs a WARNING and goes ahead; "off" looks at nothing (machine/liveRunGuard.ts).
    */
@@ -3105,8 +3112,9 @@ export class Daemon {
           return undefined;
         }),
       ]);
-      // A failed probe (claude missing or timed out) is tried again on the next hello.
-      this.helloProbes = claude.code === 0 ? { at: Date.now(), osv, claude, baseline } : undefined;
+      // A failed probe (claude missing or timed out) is tried again on the next hello, and so is a helper read that had
+      // not finished (w6913: kept, the portal would go an hour without it).
+      this.helloProbes = claude.code === 0 && baseline?.flags['install.helpers'] !== 'pending' ? { at: Date.now(), osv, claude, baseline } : undefined;
       probed = { at: Date.now(), osv, claude, baseline };
     }
     const { osv, claude, baseline } = probed!;
