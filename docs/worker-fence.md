@@ -478,7 +478,10 @@ folder and flags it, refusing nothing. It logs paths and the reading program onl
 - The elevated helper (lothsahn, 2026-11-29: "Run only the read-log helper elevated, as its own task, from a folder only
   admins can write"). The installer's one administrator prompt (`scripts/worker/readLogTask.ts`), the same on every Windows
   PC, makes `%ProgramData%\FFFactoryReadLog` (owner Administrators, inheritance cut: SYSTEM and Administrators full control,
-  Users read and run only), builds the helper there as `bin\ffreadlog-<hash>.exe`, and registers the SYSTEM task
+  Users read and run only; ProgramData is the machine's, read from HKLM's ProfileList and the system directory's drive,
+  never the environment's, which `HKCU\Environment` could point at a folder the account owns: w7033 N3; every folder above
+  it must be SYSTEM's, Administrators' or TrustedInstaller's and no link, and the uninstall deletes that same folder only),
+  builds the helper there as `bin\ffreadlog-<hash>.exe`, and registers the SYSTEM task
   `FFFactoryReadLog` (at boot and hourly, one instance, restarted on failure). It runs `ffreadlog --serve ffw-readlog <the
   daemon account's SID>`: a named pipe, `\\.\pipe\ffw-readlog`, local clients only, that SYSTEM and that account alone may
   open, the account only to read and write it, never to make an instance of the name; its Medium label keeps every Low
@@ -486,7 +489,10 @@ folder and flags it, refusing nothing. It logs paths and the reading program onl
   free while it runs. It says `{"event":"hello","protocol":1}` and then relays a SYSTEM `ffreadlog ffw-readlog --owner
   <SID>` child, the same line protocol the daemon speaks to its own child; `--owner` makes that child follow only
   processes of the daemon's account: the roots it is sent, the children it follows below them, and the orphans it sweeps
-  at start (w7029: a process it cannot read the owner of is left out, and an orphan it cannot read is no worker). The daemon reaches it through `ffreadlog --client ffw-readlog`, which uses the pipe only
+  at start (w7029: a live process it cannot read the owner of is left out, at seed and in the sweep alike (w7033 L5); a child
+  seen only by its start event after it exited counts as its parent's account). A process may set its own token's rights
+  so that SYSTEM cannot read it and so leave itself out (w7033 I2): that hides it from a warn-only log, the residual class
+  below, and never lets SYSTEM watch another account. The daemon reaches it through `ffreadlog --client ffw-readlog`, which uses the pipe only
   when its owner is SYSTEM or Administrators (the pipe is made `O:BA`, so it is Administrators' whether SYSTEM or an
   elevated test makes it; anyone may make a pipe of a free name, but only they can own one so), with an
   identification-only token, and otherwise says `no-pipe` and why (a squatter by its pid and image); the daemon then runs

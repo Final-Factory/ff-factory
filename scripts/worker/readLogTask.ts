@@ -6,7 +6,7 @@
  *
  * So the installer's one administrator step (worker.ts elevatedSteps) does this, the same on every Windows PC:
  * - `%ProgramData%\FFFactoryReadLog`, its owner Administrators, inheritance cut, SYSTEM and Administrators full control,
- *   Users read and run only. Directly under ProgramData (owned by SYSTEM), not under a folder a user may own and so rename
+ *   Users read and run only. Directly under ProgramData (owned by SYSTEM; HKLM's, never the environment's, and every folder above it checked: w7033 N3), not under a folder a user may own and so rename
  *   (`ProgramData\FinalFactory` may be one, and the worker root is the person's own): the task's program stays the one the
  *   installer put there. A reparse point in its place is refused, never followed.
  * - the helper built there (machine/winReadLog.cs, Add-Type, `bin\ffreadlog-<source hash>.exe`): a new source is a new file,
@@ -24,9 +24,38 @@ import { READ_LOG_SESSION, READ_LOG_TASK } from '../../machine/readLog.ts';
 
 export type Run = (cmd: string, args: string[]) => Promise<{ code: number | null; stdout: string; stderr: string }>;
 
-/** The admin-only folder the task's program lives in. */
-export function readLogTaskDir(programData = process.env.ProgramData || 'C:\\ProgramData'): string {
+/** The admin-only folder the task's program lives in, under the ProgramData folder given (READ_LOG_RESOLVE_PS finds it). */
+export function readLogTaskDir(programData: string): string {
   return path.win32.join(programData, 'FFFactoryReadLog');
+}
+
+/** NT SERVICE\TrustedInstaller, which owns a drive's root on current Windows. */
+export const TRUSTED_INSTALLER = 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464';
+
+/**
+ * w7033 N3: the machine's ProgramData folder, never the environment's: `HKCU\Environment` may set ProgramData for a
+ * process of the account, an elevated one too (its block is built from HKCU's), and so point the SYSTEM task at a folder
+ * the account owns and may later rename away. HKLM's ProfileList keeps the machine's own (`%SystemDrive%\ProgramData`),
+ * expanded against the drive of GetSystemDirectory (not an environment variable either); anything else to expand is refused.
+ */
+export const READ_LOG_RESOLVE_PS = `$ErrorActionPreference = 'Stop'
+$k = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList')
+$raw = [string]$k.GetValue('ProgramData', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+if (-not $raw) { "FFW-REFUSED HKLM's ProfileList has no ProgramData"; exit 3 }
+$drive = [IO.Path]::GetPathRoot([Environment]::SystemDirectory).TrimEnd('\\')
+$p = $raw -ireplace '%SystemDrive%', $drive
+if ($p.Contains('%') -or -not [IO.Path]::IsPathRooted($p)) { "FFW-REFUSED HKLM's ProgramData is $raw, not a plain path"; exit 3 }
+"FFW-DIR $p"
+`;
+
+/** Runs elevated: the machine's ProgramData folder (READ_LOG_RESOLVE_PS), refused when HKLM's is not a plain path. */
+export async function machineProgramData(run: Run): Promise<string> {
+  const r = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', READ_LOG_RESOLVE_PS]);
+  const refused = /^FFW-REFUSED (.*)$/m.exec(r.stdout)?.[1];
+  if (refused) throw new Error(`the read log's folder: ${refused.trim()}; refused (nothing registered, nothing deleted)`);
+  const dir = /^FFW-DIR (.+)$/m.exec(r.stdout)?.[1]?.trim();
+  if (r.code !== 0 || !dir || !/^[A-Za-z]:\\/.test(dir)) throw new Error(`reading the machine's ProgramData folder exited ${r.code}: ${(r.stderr || r.stdout).trim().slice(-300)}`);
+  return dir;
 }
 
 const xml = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -108,6 +137,15 @@ export function readLogTaskPrepPs(dir: string): string {
 $d = '${q}'
 $ok = @('S-1-5-32-544', 'S-1-5-18')
 $sidType = [Security.Principal.SecurityIdentifier]
+# w7033 N3: every folder above it SYSTEM's, Administrators' or TrustedInstaller's and no link, so no user may rename it away
+$up = New-Object IO.DirectoryInfo $d
+while ($up.Parent) {
+  $up = $up.Parent
+  if (-not $up.Exists) { "FFW-REFUSED $($up.FullName), above it, does not exist"; exit 3 }
+  if ($up.Attributes -band [IO.FileAttributes]::ReparsePoint) { "FFW-REFUSED $($up.FullName), above it, is a link"; exit 3 }
+  $o = $up.GetAccessControl([Security.AccessControl.AccessControlSections]::Owner).GetOwner($sidType).Value
+  if (($ok + '${TRUSTED_INSTALLER}') -notcontains $o) { "FFW-REFUSED $($up.FullName), above it, is owned by $o, not SYSTEM, Administrators or TrustedInstaller"; exit 3 }
+}
 function Own([IO.FileSystemInfo]$i) {
   if ($i.Attributes -band [IO.FileAttributes]::ReparsePoint) { "FFW-REFUSED $($i.FullName) is a link"; exit 3 }
   $o = $i.GetAccessControl([Security.AccessControl.AccessControlSections]::Owner).GetOwner($sidType).Value
@@ -137,7 +175,7 @@ Own $t
 
 /** Runs elevated: the folder, the helper built in it, the task registered and (re)started. Returns its log lines. */
 export async function installReadLogTask(o: { source: string; sid: string; dir?: string; run: Run; build: (dir: string, source: string) => string | undefined }): Promise<string[]> {
-  const dir = o.dir ?? readLogTaskDir();
+  const dir = o.dir ?? readLogTaskDir(await machineProgramData(o.run));
   const out: string[] = [];
   const prep = async (when: string) => {
     const r = await o.run('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', readLogTaskPrepPs(dir)]);
@@ -189,7 +227,8 @@ export function shared(dir: string): void {
 
 /** Runs elevated, at an uninstall: the task ended and removed, its folder deleted. */
 export async function removeReadLogTask(o: { dir?: string; run: Run }): Promise<string[]> {
-  const dir = o.dir ?? readLogTaskDir();
+  // the same folder the install made (w7033 N3: never one the environment names, which the delete below would then take)
+  const dir = o.dir ?? readLogTaskDir(await machineProgramData(o.run));
   await o.run('schtasks.exe', ['/end', '/tn', READ_LOG_TASK]);
   const r = await o.run('schtasks.exe', ['/delete', '/tn', READ_LOG_TASK, '/f']);
   let st: fs.Stats | undefined;

@@ -622,7 +622,7 @@ static class FfReadLog
                     // Firefox whose updater exited), never this root's
                     long cs = StartOfFn(c);
                     if (cs == 0 || cs < pe.Start) continue;
-                    if (!Owned(c, true)) continue;
+                    if (!Owned(c, false)) continue;
                     string image = ImageOfFn(c);
                     if (GapFn != null) GapFn(c);
                     lock (Gate)
@@ -979,7 +979,7 @@ static class FfReadLog
         check(!Tracked.ContainsKey(502), "--owner: a Low orphan of another account is not swept in");
         check(Tracked.ContainsKey(503), "--owner: one of the daemon's account is");
         check(!Tracked.ContainsKey(136), "--owner: a root's child of another account is not followed");
-        check(Tracked.ContainsKey(137), "--owner: a root's child whose account cannot be read (gone) is");
+        check(!Tracked.ContainsKey(137), "--owner: a live root's child whose account cannot be read is not (w7033 L5)");
         run(138, 135, T + 6004);
         OwnerOfFn = p => p == 138 ? "S-1-5-21-1-2-3-1002" : OwnerSid;
         OnStart(138, 135, T + 6004, "C:\\apps\\x.exe", tick());
@@ -1092,7 +1092,9 @@ static class FfReadLog
 
     // --owner (w7029 N1): a process is followed only when it runs as the daemon's account. `unknown` is what to say of one
     // whose account cannot be read: a child seen by its start event after it already exited (the shortest tools) is followed,
-    // its parent being the daemon account's; a process the sweep finds alive and cannot read is not.
+    // its parent being the daemon account's; a process Seed or the sweep finds alive and cannot read is not (w7033 L5).
+    // Residual (w7033 I2): a process may set its own token's rights so that SYSTEM cannot query it, and is then left out
+    // the same way; that only hides it from a warn-only log, never lets SYSTEM watch another account.
     static bool Owned(uint pid, bool unknown)
     {
         if (OwnerSid == null) return true;

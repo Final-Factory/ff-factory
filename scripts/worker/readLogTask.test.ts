@@ -4,7 +4,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { READ_LOG_DIR_SDDL, READ_LOG_TASK_SDDL, installReadLogTask, shared, readLogTaskDir, readLogTaskPrepPs, readLogTaskXml } from './readLogTask.ts';
+import { spawnSync } from 'node:child_process';
+import { READ_LOG_DIR_SDDL, READ_LOG_RESOLVE_PS, READ_LOG_TASK_SDDL, TRUSTED_INSTALLER, installReadLogTask, machineProgramData, removeReadLogTask, shared, readLogTaskDir, readLogTaskPrepPs, readLogTaskXml } from './readLogTask.ts';
 
 const SID = 'S-1-5-21-111-222-333-1001';
 
@@ -89,4 +90,55 @@ test('w7029 I1: a file in the folder with a second name elsewhere (a hard link) 
   assert.ok(fs.existsSync(path.join(out, 'writable.exe')), 'nothing deleted');
   fs.rmSync(dir, { recursive: true, force: true });
   fs.rmSync(out, { recursive: true, force: true });
+});
+
+test('w7033 N3: the folder is under the machine\'s ProgramData from HKLM, never the environment\'s, and every folder above it is checked', async () => {
+  assert.match(READ_LOG_RESOLVE_PS, /Registry\]::LocalMachine\.OpenSubKey\('SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList'\)/);
+  assert.match(READ_LOG_RESOLVE_PS, /DoNotExpandEnvironmentNames/);
+  assert.match(READ_LOG_RESOLVE_PS, /\[Environment\]::SystemDirectory/);
+  assert.doesNotMatch(READ_LOG_RESOLVE_PS, /\$env:|ExpandEnvironmentVariables|GetEnvironmentVariable/i, 'nothing from the environment');
+  const prep = readLogTaskPrepPs('C:\\ProgramData\\FFFactoryReadLog');
+  assert.ok(prep.indexOf('while ($up.Parent)') > 0 && prep.indexOf('while ($up.Parent)') < prep.indexOf('CreateDirectory'), 'the folders above it are checked before anything is made');
+  assert.ok(prep.includes(TRUSTED_INSTALLER));
+  // the elevated step asks HKLM first, and the environment's ProgramData (HKCU\Environment may set it) changes nothing
+  const before = process.env.ProgramData;
+  process.env.ProgramData = 'F:\\ffw\\x';
+  try {
+    const seen: string[] = [];
+    const run = async (cmd: string, args: string[]) => {
+      const script = args.at(-1) ?? '';
+      seen.push(script === READ_LOG_RESOLVE_PS ? 'resolve' : /^\$d = '(.*)'$/m.exec(script)?.[1] ?? cmd);
+      if (script === READ_LOG_RESOLVE_PS) return { code: 0, stdout: 'FFW-DIR C:\\ProgramData\n', stderr: '' };
+      return { code: 3, stdout: 'FFW-REFUSED stop here\n', stderr: '' };
+    };
+    await assert.rejects(installReadLogTask({ source: 's.cs', sid: SID, run, build: () => 'x' }), /stop here/);
+    assert.deepEqual(seen, ['resolve', 'C:\\ProgramData\\FFFactoryReadLog']);
+    // a refused or odd HKLM value registers and deletes nothing, the uninstall's delete included
+    const odd = (stdout: string) => async () => ({ code: 0, stdout, stderr: '' });
+    await assert.rejects(machineProgramData(odd('FFW-REFUSED HKLM\'s ProgramData is %FOO%\\x, not a plain path\n')), /not a plain path; refused \(nothing registered, nothing deleted\)/);
+    await assert.rejects(machineProgramData(odd('FFW-DIR \\\\server\\share\n')), /reading the machine's ProgramData folder/);
+    await assert.rejects(removeReadLogTask({ run: async (cmd, args) => (cmd === 'powershell.exe' ? { code: 3, stdout: 'FFW-REFUSED no\n', stderr: '' } : (assert.fail(`ran ${cmd} ${args.join(' ')}`), { code: 0, stdout: '', stderr: '' })) }), /refused/);
+  } finally {
+    if (before === undefined) delete process.env.ProgramData;
+    else process.env.ProgramData = before;
+  }
+});
+
+const ps = (script: string, env: NodeJS.ProcessEnv = process.env) => spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script], { encoding: 'utf8', env, timeout: 60_000 });
+
+test('w7033 N3, on Windows: the resolve reads the real ProgramData with the environment\'s set elsewhere, and the prep refuses a folder under one a user owns', { skip: process.platform !== 'win32' }, () => {
+  const r = ps(READ_LOG_RESOLVE_PS, { ...process.env, ProgramData: 'F:\\ffw\\x', ALLUSERSPROFILE: 'F:\\ffw\\x', SystemDrive: 'F:' });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  const dir = /^FFW-DIR (.+)$/m.exec(r.stdout)?.[1]?.trim();
+  assert.ok(dir && /^[A-Z]:\\ProgramData$/i.test(dir), r.stdout);
+  assert.ok(!/ffw/i.test(dir!));
+  // a folder above it that is a link (a junction a user could re-point) is refused, and nothing is made
+  const mine = fs.mkdtempSync(path.join(os.tmpdir(), 'readlogn3-'));
+  fs.mkdirSync(path.join(mine, 'real'));
+  fs.symlinkSync(path.join(mine, 'real'), path.join(mine, 'j'), 'junction');
+  const d = path.join(mine, 'j', 'FFFactoryReadLog');
+  const p = ps(readLogTaskPrepPs(d));
+  assert.match(p.stdout, /FFW-REFUSED .*\\j, above it, is a link/, p.stdout + p.stderr);
+  assert.equal(fs.existsSync(path.join(mine, 'real', 'FFFactoryReadLog')), false, 'nothing made under it');
+  fs.rmSync(mine, { recursive: true, force: true });
 });
