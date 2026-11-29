@@ -842,7 +842,7 @@ thresholds) and its folders may differ. Each daemon reports, in its hello (probe
   unelevated (w6913, machine/helperBaseline.ts, docs/worker-install.md "The helper baseline"): `install.nodeRule`,
   `install.slotRules`, `install.ffuRules`, `install.unityRules`, `install.slotFile` and `install.portalSsh`, each `ok`
   (`tailnet` for the node rule) when the machine has what the installer gives every Windows worker; list_machines also
-  says `helpers off the baseline (w6913, warn only): ...` for a Windows machine off it. On macOS and Linux they come from
+  says `helpers off the baseline (w6913): ...` for a Windows machine off it, and when its heal prompt was declined. On macOS and Linux they come from
   root.json's outside list (`installHelpersOf`, machine/installSsh.ts): `install.firewallGroups` and `install.portalSsh`
   (`yes` when the portal's ssh key is authorized).
 

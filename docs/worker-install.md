@@ -283,8 +283,9 @@ What the Windows bootstrap (`scripts/worker/join.ps1`) does, in order:
    machine's credential and answers it once. The script writes it straight into `machine-credential` in a new folder
    under `%TEMP%` whose ACL is this account only, and shows its last four characters.
 5. **Installs**: this installer (`install.ps1` from ff-factory's main) with `-Root -PortalUrl -MaxSandboxes
-   -MaxAgentsPerSandbox -MaxUnity -CredentialFile -NoSsh`: the Dev Drive, the clone, the daemon's task, the firewall rules
-   for the player slots; no portal ssh key or host-key pin (w1596). Then it deletes the credential file, and the folder it
+   -MaxAgentsPerSandbox -MaxUnity -CredentialFile`: the same steps as any install (w6913): the Dev Drive, the clone, the
+   daemon's task, the firewall rules, and the portal's ssh key where an OpenSSH Server already runs. It never turns one
+   on (w1596). Then it deletes the credential file, and the folder it
    made for it, whether the installer succeeded or not. It deletes nothing else.
 6. **Shows what the portal sees**: `GET /machine/whoami` (online, the daemon's commit, the root).
 
@@ -616,17 +617,17 @@ reinstalling beast and m5 on 2026-10-07, f3f19c0 → 9ea8476):
   portal's ssh deploy does). It refuses when the task runs as another user than the session's. The install's guard
   against elevated runs stays: its purpose is that files an elevated shell makes belong to Administrators and the
   daemon's non-elevated git then refuses the clone. Giving them back to the task's user is what removes that risk.
-  An administrator prompt nobody can answer (a session that is not elevated and has no console) is skipped: the
-  firewall rules and the portal's key that the install made stay. The firewall rules and the portal's ssh are kept
-  as the install made them (`root.json` lists both); `--no-firewall` and `--no-ssh` leave them out.
-  **Adding the helpers to an install that lacks them** (w6665): a PC that joined with `-NoSsh` and had its prompt
-  declined has none (LothLaptop did). `--install-helpers` (`install.ps1 -Update -InstallHelpers`, ops_worker
-  `machine_update install_helpers`, which goes over the daemon's link) adds the firewall groups, the player-slot file
-  and the portal's ssh key as an install makes them. Its one administrator prompt goes to the PC's desktop even with no
-  console (the link's update runs in the person's session) and is waited for 5 minutes, so the PC's person approves it
-  there. Declined, unanswered or with no desktop, the update carries on without them, prints a `WARNING: install
-  helpers` line and leaves `root.json` as it was. The key step only writes `administrators_authorized_keys`; it does
-  not turn OpenSSH Server on. Windows only; `--no-firewall` or `--no-ssh` still leaves that one out.
+  **Every update makes the helpers an install makes (w6913).** There is one install path per OS and an update is that
+  installer run again: the firewall rules (the agent node's tailnet only), the player-slot file and the portal's key
+  (written only where an sshd already answers, never turning one on) are made by every update, whatever root.json
+  remembers, so a machine that joined without them gets them on its next normal update. `--no-firewall` and `--no-ssh`
+  (`install.ps1 -Update -NoFirewall`/`-NoSsh` too) still leave one out for that run, and a test install (daemon.json `leftovers` false) keeps only what it made. An update that is
+  elevated, or run at the PC, takes the step with no prompt or with the person's own. One the portal sends over the
+  daemon's link (no console, not elevated) reads the helpers first: when something is positively off (never on an
+  `unread` read alone) and `helperHeal` is on (the default), it asks for **one** administrator prompt on the PC's desktop,
+  waited for 5 minutes. Declined, failed or unanswered, it writes `<root>/helper-heal.json` (when and what was off) and
+  asks again only when something new is missing (lothsahn: "One admin prompt that fixes everything; if declined, don't
+  ask again until something new is missing"); the machine's card keeps saying so. `install_helpers` is gone.
 - **On a Mac, the PATH keeps its order.** The new LaunchAgent plist keeps the old plist's PATH entries first, in their
   order, and adds only folders that are new. m5's `~/.unity/bin` had moved to the end. On Windows the task carries no
   environment of its own (its XML has a user and an action only), so there is nothing there to keep. The task's user
@@ -880,7 +881,7 @@ What `worker.ts tools` does (`server/agentTools.ts` `publishAgentTools`):
    node and ffu-server in each ffu slot (w5442) has an enabled inbound allow rule for its exact path, whether an enabled
    inbound allow rule lets the node in from any address rather than the tailnet only (`wide`, w5581), and whether rules
    earlier prompts left under `<root>\tmp` remain (`firewallCheckScript`, three bulk reads; two took 4 s on lothdesktop's
-   696 rules). A wide node rule is only warned of while w5581 is in its warn stage (see "The agents' node" below). All there: one `Windows Firewall: ...
+   696 rules). A wide node or ffu-server rule counts as off and is made again tailnet only (w6913), unless the machine is on `helper_heal warn` or `off`: then it is only reported, as `WARNING: tailnet-only rule (w6913, ...)`, which the rollout's elevated rerun does not act on. All there: one `Windows Firewall: ...
    are there.` line. Something missing and the run elevated: runs `firewall.ps1` as the install does and records the node's
    group in root.json. Not elevated: `WARNING: Windows Firewall: ...`, and the exit code stays. A daemon update and a tools
    run over the daemon's link are never elevated, so the node's rule from #517 reached no machine (w1742); the rollout
@@ -905,7 +906,8 @@ whether an OpenSSH Server runs) is now read **from the machine itself**, uneleva
 itself is root.json's record: the administrators' key file is unreadable unelevated, so its flag says `recorded in root.json`):
 a join whose prompt was declined (it still exits 0, and root.json then lists groups that were never made), an update
 nobody could answer, a root move or a hand-made rule all leave root.json and the machine apart. machine/helperBaseline.ts
-reads it, and these say where a machine is off it, **warn only** (nothing is changed):
+reads it, and these say where a machine is off it (the heal, which makes them again, is the installer's: "Every update
+makes the helpers" above):
 
 - the daemon's hello: the machine baseline's `install.*` flags (`install.nodeRule` `tailnet`, `any address`, `missing`
   or `unread`; `install.slotRules`, `install.ffuRules`, `install.unityRules` `ok`, `missing <n> of <m>` or
@@ -917,28 +919,30 @@ reads it, and these say where a machine is off it, **warn only** (nothing is cha
   already waits for `claude --version`) and otherwise sends the last finished one, or `install.helpers pending`
   (list_machines: `helpers not read yet`, never silence that reads as ok) until the daemon next says hello (its link opens
   again or it restarts); it keeps no probe cache meanwhile, so that hello reads again;
-  and list_machines' line `helpers off the baseline (w6913, warn only): ...`; baselineDrift compares them across the
+  and list_machines' line `helpers off the baseline (w6913): ...` (with the date of a declined heal prompt); baselineDrift compares them across the
   Windows machines like every other flag (docs/machines.md, "Machine baseline");
-- every update, tools run, fresh install and join: `WARNING: helper baseline (w6913, warn only): ...`, or a line saying
+- every update, tools run, fresh install and join: `WARNING: helper baseline (w6913): ...`, or a line saying
   it is as the installer gives it. It is a report, never a verdict: a read that fails or throws is said and the update
   goes on as it would without it (a link update is never put back for it).
 
-The baseline is what the one installer is to give every Windows worker (w6913): an install made with `-NoSsh` (every
-join.ps1 so far) or `-NoFirewall` shows as off it on purpose, since the join is being brought onto the same steps; the
-heal's PR decides how a person's own opt-out is kept before anything is put back.
-
-daemon.json `helperHeal` (`ops_worker machine_update helper_heal off|warn|on`, `install.ps1 -Update -HelperHeal`, install.sh `--helper-heal`, which a Mac or Linux machine accepts and keeps without effect) sets
-the update's and tools run's line: `warn` (unset) reports, `off` says nothing, `on` is the heal (one elevated prompt that
-puts back what is off), **not built yet**: it runs as warn until its own PR, which needs lothsahn's go (the lockout rule).
-The daemon's flags are reported whatever the setting. Mac and Linux have no helpers outside the root to read: their
-slot config and supervisor are rewritten by every install.
+The baseline is what the one installer gives every Windows worker (w6913). daemon.json `helperHeal` (`ops_worker
+machine_update helper_heal off|warn|on`, `install.ps1 -Update -HelperHeal`, install.sh `--helper-heal`, which a Mac or
+Linux machine accepts and keeps without effect) sets what an update over the daemon's link does when the machine is off it:
+`on` (unset, the default) asks the one administrator prompt; `warn` only reports; `off` says nothing and asks nothing.
+Both are the way back with no person at the machine: with either, every update (elevated, at the PC or over the link)
+keeps to the helpers root.json remembers, as before w6913, and makes nothing new; and while the agent node's or
+ffu-server's rule reads open to any address or cannot be read, no update and no tools run rebuilds the rules at all
+(`Skipped the firewall rules (w6913): helper_heal is warn and ...`), since firewall.ps1 would narrow it. An install and a
+join make the helpers whatever the setting. The daemon's flags are reported whatever the setting. On a Mac or Linux PC
+the setting changes nothing: the slot config and the portal's key need no administrator, and every update writes them.
 
 After the helper baseline, every update, tools run and fresh install also prints the machine config's line
 (`Machine config (w6949...)`, warn only): where daemon.json is off the machine's `machine.json`, kept at the OS's config
 place outside the root. Nothing writes that file yet: docs/machine-config.md.
 
-Measured before this stage (registry read-backs, unelevated): BEAST (w6915), LothDesktop (w6916) and LothLaptop (w6912)
-all have the agent node's rule open to any address, so each reads `install.nodeRule any address`.
+Measured before the heal (registry read-backs, unelevated): BEAST (w6915), LothDesktop (w6916) and LothLaptop (w6912)
+all had the agent node's rule open to any address; lothsahn closed it to the tailnet on every worker on 2026-11-28
+("Close it to tailscale on all workers now.  Do not wait").
 
 ### The agent node's firewall rule (w5581)
 
@@ -959,26 +963,18 @@ rule to the tailnet") it allowed every address, so on BEAST anything on its LAN 
 - **How it reaches a machine.** The agent tools run (step 9 above) reads the rule without admin rights. A rule counts as
   tailnet only when its RemoteAddress is read and holds only the tailnet (`TAILNET_FORMS`); a rule missing from the bulk
   read is read again on its own. BEAST's rule allowed Any while the earlier check, which looked for `Any` in the bulk read,
-  said "tailnet only" on every run (w5581). **Warn stage (now):** a wide one gives `WARNING: tailnet-only rule (w5581, warn
-  only): ...` with the addresses read (`from`), the counts read, and each connection to the node's listening ports from
-  outside loopback and the tailnet (`peer`; "could not see" when the node was not seen running or the read failed). That
-  warning leaves out "Windows Firewall", so the rollout does not rerun the tools elevated for it, and a repair for a
-  missing or stale rule keeps the node's rule from any address (`firewall.ps1 -AgentNodeAnyAddress`), and so does an
-  elevated update, which reads the node's rule first (`agentNodeRuleWide`; an unread rule counts as wide, so it is never
-  narrowed blind). A fresh install (`firewall.ps1 -AgentNode` without it) still makes it tailnet only. **Never widened
-  (w6903):** `-AgentNodeAnyAddress` keeps a rule from any address only when the rule it replaces, read by firewall.ps1
-  itself, elevated, before the old rules go (`Test-NodeRuleWide`), let in an address outside the tailnet; a tailnet-only
-  rule, or none, is made tailnet only. Before, an unelevated read that failed counted as wide and re-made a narrow rule
-  from any address. **An install_helpers update** (`ops_worker machine_update install_helpers`, w6665) makes the helpers
-  as an install does, so the node's rule tailnet only, in its one administrator prompt on the PC's desktop, on any PC it is sent to (it
-  skips the warn stage's outside-connection check): the route for LothLaptop's (w6903, lothsahn: "narrow LothLaptop's agent-node rule to the tailnet, through the installer's
-  elevated path"), a PC with no sshd whose updates skipped firewall.ps1 because its root.json listed no firewall groups.
-  The rule is inbound only: the daemon's link to the portal is outbound and never filtered by it. **Enforce stage (a later PR):** once every machine's
-  warnings show no outside connection, the wide case triggers the elevated rewrite. No person at the machine.
-- **Revert** (back to any address), with no person at the machine: send no `install_helpers` update, revert the PR first (otherwise the next tools
-  rollout narrows it again), then over the portal's ssh, elevated (the ops worker):
-  `Get-NetFirewallRule -Group 'Final Factory agent node' | Set-NetFirewallRule -RemoteAddress Any`.
-  A test install's group carries its suffix (`'Final Factory agent node <suffix>'`).
+  said "tailnet only" on every run (w5581). **Always tailnet only (w6913, lothsahn: "Close it to tailscale on all
+  workers now. Do not wait"):** every install, update and repair makes it from the tailnet only; nothing keeps or makes
+  it wider (`-AgentNodeAnyAddress`, `Test-NodeRuleWide` and `agentNodeRuleWide` are gone). The tools run counts a wide
+  rule as off the baseline, like a missing one, and makes it again tailnet only, naming each connection to the node's
+  listening ports from outside loopback and the tailnet that this cuts off (`peer`; "could not see" when the node was
+  not seen running or the read failed). A rule whose addresses could not be read is not counted as wide. The rule is
+  inbound only: the daemon's link to the portal is outbound and never filtered by it.
+- **Revert** (back to any address): a rule widened by hand is made tailnet only again by the next install, update or
+  repair (on a machine with `helper_heal warn` or `off`, no update or repair rebuilds the rules while the node's,
+  ffu-server's, a player slot's or an editor's rule reads open or unread, so a widened rule stays until the setting is
+  on), so a wider rule needs a code change in `firewall.ps1` (its `Add-Allow ... -Tailnet` for the node), merged and
+  rolled out. A test install's group carries its suffix (`'Final Factory agent node <suffix>'`).
 
 ### The Dev Drive (w900)
 
@@ -1032,7 +1028,7 @@ update (`ensureHelperTask`, worker.ts): a UAC prompt for "Node.js JavaScript Run
 even in an update the portal asks for over the daemon's link. It asks with the strict launch (w6665) and checks the task after
 it; a declined or failed ask is written into `devdrive-asks.json` beside `devdrive.json`, and later updates over the link skip
 that task and say so in update-job.log (w6906: LothLaptop was asked in eight updates in a row for `ffsb-helper-dedup`). An
-update run at the PC, an elevated one, an install_helpers update or the installer asks once more; a task found installed
+update run at the PC, an elevated one or the installer asks once more; a task found installed
 clears its note.
 
 **The boot mount.** `scripts/install-privileged-helpers.ps1` (run by the installer, elevated) copies
@@ -1332,7 +1328,7 @@ data kept, CI's `dev-drive.yml`).
 
 The portal updates an installed machine by having its installer run again there. A daemon from w1596 on takes the update,
 a restart and the unload over its own link ([Updates over the daemon's link](#updates-over-the-daemons-link-w1596)), so a PC
-that joins with a code installs with `-NoSsh`. ssh stays for an older daemon, for `machine_daemon start` and `stop`
+that joins with a code needs no ssh; it still gets the portal's key where an sshd already runs (w6913). ssh stays for an older daemon, for `machine_daemon start` and `stop`
 (`start` is the only way back for a daemon that is not running), and for the ops worker's diagnosis (`server/machines.ts`
 `controlDaemon`, `removeMachine`). An install without `--no-ssh` sets that ssh up itself, and nothing is done by hand on the
 portal's host or in its VM:
