@@ -657,7 +657,7 @@ export function normalizeSetting(key: SettableKey, value: unknown, cfg?: Config,
     case 'lightSweepLeft': {
       if (value === undefined || value === null) return undefined;
       if (value === 'on' || value === 'warn' || value === 'off') return value;
-      throw new Error('lightSweepLeft is "warn" (a light agent folder held only by workers that left it is kept, and journalled once as one "on" would delete), "on" (such a folder is deleted; its daemon still refuses one with unpushed work) or "off" (kept, nothing journalled: the recovery switch); null puts back "warn" (w6993)');
+      throw new Error('lightSweepLeft is "on" (a light agent folder held only by workers that left it is deleted; its daemon still refuses one with unpushed work), "warn" (such a folder is kept, and journalled once as one "on" would delete: the way back) or "off" (kept, nothing journalled); null puts back "on" (w6993, w7077)');
     }
     case 'moveRescue': {
       if (value === undefined || value === null) return undefined;
