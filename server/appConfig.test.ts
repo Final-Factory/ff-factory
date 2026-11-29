@@ -3,13 +3,13 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { OWNER_ONLY_KEYS, SETTABLE_KEYS, checkReviewers, normalizeSetting, setAppConfig, toggleNightly } from './appConfig.ts';
+import { OWNER_ONLY_KEYS, SETTABLE_KEYS, checkReviewers, normalizeSetting, setAppConfig, setMachineAppConfigFields, toggleNightly } from './appConfig.ts';
 import { githubFromVault } from './githubTokens.ts';
 import { FFBOX_HASH_FILE, ffboxTokenHash } from './configMigration.ts';
 import { tokenSha256 } from './providerProtocol.ts';
 import { autoCompactSettings } from './autoCompact.ts';
 import { attachmentSettings } from './attachments.ts';
-import { machineActivityPause, privacyGuardsOn, type Config } from './config.ts';
+import { machineActivityPause, machineCleanupSettings, machinePersonPlay, privacyGuardsOn, type Config } from './config.ts';
 import { FILINGS_PER_MESSAGE, timerFilings } from './orchestrators.ts';
 import { checkMachineLink, machineLinkMode, resetMachineLinkWarnings } from './machineLinkGate.ts';
 
@@ -516,6 +516,32 @@ test('set_app_config: machines.activityPause is off for every machine unless set
   assert.equal(normalizeSetting('machines.activityPause.enabled', 'true'), true);
   assert.throws(() => setAppConfig(file, cfg, 'machines.activityPause.enabled', 'maybe', { machine: 'm5' }), /machines\.activityPause\.enabled is true/);
   assert.throws(() => setAppConfig(file, cfg, 'machines.activityPause.idleMinutes', 0, { machine: 'm5' }), /from 1 to 1440/);
+});
+
+// w7080 (w7002 review gap 6): an enforcing machine's config file sets only the fields that differ, so the rest still follow
+// a change made for every machine.
+test("setMachineAppConfigFields (w7002): a machine config file's values become that machine's own only where they differ", (t) => {
+  const { file, cfg } = setup(t);
+  const saved = () => JSON.parse(fs.readFileSync(file, 'utf8').replace(/^﻿/, '')).machines ?? {};
+  // The same as the portal's: nothing is written.
+  setMachineAppConfigFields(file, cfg, 'm5', 'activityPause', { ...machineActivityPause(cfg, 'm5') });
+  assert.deepEqual(saved(), {});
+  // One field differs: only it becomes m5's.
+  setMachineAppConfigFields(file, cfg, 'm5', 'activityPause', { enabled: true, idleMinutes: machineActivityPause(cfg, 'm5').idleMinutes });
+  assert.deepEqual(saved().activityPause, { enabled: { m5: true } });
+  // A later change for every machine still reaches m5's idle minutes.
+  setAppConfig(file, cfg, 'machines.activityPause.idleMinutes', 30);
+  assert.deepEqual(machineActivityPause(cfg, 'm5'), { enabled: true, idleMinutes: 30 });
+  // personPlay, the same way.
+  setMachineAppConfigFields(file, cfg, 'm5', 'personPlay', { ...machinePersonPlay(cfg, 'm5'), graceMinutes: 7 });
+  assert.deepEqual(Object.keys(saved().personPlay ?? {}), ['graceMinutes']);
+  assert.equal(machinePersonPlay(cfg, 'm5').graceMinutes, 7);
+  // cleanup: staleOutput stays the portal's, whatever the file says.
+  const c = machineCleanupSettings(cfg, 'm5');
+  setMachineAppConfigFields(file, cfg, 'm5', 'cleanup', { ...c, softFreeGB: c.softFreeGB + 5, staleOutput: { ...c.staleOutput, changed: true } });
+  assert.deepEqual(Object.keys(saved().cleanup ?? {}), ['softFreeGB']);
+  assert.equal(machineCleanupSettings(cfg, 'm5').softFreeGB, c.softFreeGB + 5);
+  assert.equal(machineCleanupSettings(cfg, 'beast').softFreeGB, c.softFreeGB, 'other machines keep theirs');
 });
 
 test('autoDeploy.enabled (w1634): settable by anyone, checked, written, applied live, null back to the default (on)', (t) => {

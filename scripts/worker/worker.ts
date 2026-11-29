@@ -46,7 +46,7 @@ import { daemonNodePinLine } from '../../shared/machineBaseline.ts';
 import { pathWithFirst, pinnedLfsDir, pinnedNode, placePinnedTools, toolsOnlyRoot, withoutGonePinned } from './unixTools.ts';
 import { leftoverAside, processesNaming, putOldInstallBack, setOldInstallAside } from './reinstallPosix.ts';
 import { helperDrift, helperDriftLine, helperHealSetting, readHealRecord, readHelperBaseline, readUnixHelpers, unityEditors, type HelperHealSetting } from '../../machine/helperBaseline.ts';
-import { dropDaemonJsonBefore, keepDaemonJsonBefore, machineConfigOwnerProblem, readMachineConfigFile, readMachineConfigReport, writeMachineConfigFile } from '../../machine/machineConfig.ts';
+import { dropDaemonJsonBefore, keepDaemonJsonBefore, MachineConfigRaced, machineConfigOwnerProblem, readMachineConfigFile, readMachineConfigReport, writeMachineConfigFile } from '../../machine/machineConfig.ts';
 import { convergeDaemonConfig, machineConfigAfter, machineConfigMode, parseMachineConfig, machineConfigPath, machineConfigUpdateLine, workerFenceOf, type MachineConfigConverge, type MachineConfigMode } from '../../shared/machineConfig.ts';
 import { NODE_GROUP, agentNodeDir, agentNodeExe, ensureAgentNode, ensureDaemonNode, firewallCheckScript, parseFirewallCheck } from '../../server/agentNode.ts';
 import { ensureDaemonPython } from '../../server/daemonPython.ts';
@@ -2303,7 +2303,7 @@ export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'pre
   }
   if (online) {
     // Only an install seen through writes the file (seeding one where there was none), as an update does.
-    if (mc) for (const line of await machineConfigWrite(mc.file, mc.converge, JSON.parse(fs.readFileSync(path.join(l.daemon, 'daemon.json'), 'utf8')), o.owner ? { owner: o.owner } : {})) say(line);
+    if (mc) for (const line of await machineConfigWrite(mc.file, mc.converge, JSON.parse(fs.readFileSync(path.join(l.daemon, 'daemon.json'), 'utf8')), o.owner ? { owner: o.owner, trustedSids: await ownerSids(o.owner) } : {})) say(line);
     await nightlyTaskCheck(l);
     summary(l, m);
     return true;
@@ -2830,6 +2830,20 @@ async function updateSource(l: Layout, f: UpdateFlags, portalUrl: string): Promi
 }
 
 /** Windows: the user the daemon's task runs as (its principal), as icacls takes it (a SID as *S-1-...), or undefined. */
+/**
+ * w7080: the SID of an --owner account (`*S-1-…`, a bare SID, or an account name translated on Windows), so the machine
+ * config's owner check trusts the file the run gives that account (w7002 re-review P1-A); [] when there is none or it
+ * does not translate (the check then names that owner, which is what it did before). Exported for tests.
+ */
+export async function ownerSids(owner: string | undefined, platform: NodeJS.Platform = process.platform): Promise<string[]> {
+  if (!owner) return [];
+  const bare = owner.replace(/^\*/, '');
+  if (/^S-1-[\d-]+$/.test(bare)) return [bare];
+  if (platform !== 'win32') return [];
+  const out = (await ps('reading the owner\'s SID', `(New-Object System.Security.Principal.NTAccount(${win.psq(owner)})).Translate([System.Security.Principal.SecurityIdentifier]).Value`).catch(() => '')).trim();
+  return /^S-1-[\d-]+$/.test(out) ? [out] : [];
+}
+
 async function taskUser(service: string): Promise<{ owner: string; sid?: string } | undefined> {
   const out = (await ps('reading the daemon task\'s user', `$t = Get-ScheduledTask -TaskName ${win.psq(win.taskName({ task: service }))} -ErrorAction SilentlyContinue\nif ($t) { [string]$t.Principal.UserId }\n`).catch(() => '')).trim();
   if (!out) return undefined;
@@ -3074,7 +3088,9 @@ export async function update(root: string, f: UpdateFlags): Promise<boolean> {
   // w6949's enforce stage: the machine config's chosen keys over daemon.json's before the flags (so a flag still wins), or
   // held with daemon.json as it was when the file cannot be trusted. A kept copy is only ever this update's.
   dropDaemonJsonBefore(configFile);
-  const mc = await machineConfigBefore(config, f, m.machineId, { trustedSids: taskSid ? [taskSid] : [] });
+  // w7080: an --owner account is trusted like the task's user it stands for.
+  const trusted = taskSid ? [taskSid] : await ownerSids(owner);
+  const mc = await machineConfigBefore(config, f, m.machineId, { trustedSids: trusted });
   for (const line of machineConfigBeforeLines(mc)) say(line);
   if (mc.converge.changed.length) keepDaemonJsonBefore(configFile);
   const o = planUpdate(l.root, m, mc.converge.daemon, token, { ...f, absoluteWorktrees: rel === 'false', ...(owner ? { owner } : {}) });
@@ -3147,7 +3163,7 @@ export async function update(root: string, f: UpdateFlags): Promise<boolean> {
   await helperBaselineReport(l, readManifest(l.root) ?? m, helperHealSetting(after.helperHeal));
   // Only an update seen through writes the file: one the put-back undoes leaves it as it was, with the daemon.json kept.
   if (ok) {
-    for (const line of await machineConfigWrite(mc.file, mc.converge, after, { trustedSids: taskSid ? [taskSid] : [], ...(owner ? { owner } : {}) })) say(line);
+    for (const line of await machineConfigWrite(mc.file, mc.converge, after, { trustedSids: trusted, ...(owner ? { owner } : {}) })) say(line);
     dropDaemonJsonBefore(configFile);
   }
   machineConfigSay(l);
@@ -3289,7 +3305,7 @@ export async function machineConfigBefore(config: Record<string, unknown>, f: { 
 export async function installMachineConfig(o: InstallOptions, id: string, x: { platform?: NodeJS.Platform; l: Layout }): Promise<{ file: string; converge: MachineConfigConverge; plain: Record<string, unknown>; plainUnitySlotsDir?: string }> {
   const platform = x.platform ?? process.platform;
   const plain = applyWorkerFence({ ...(o.carry ?? {}), ...(o.machineConfig ? { machineConfig: o.machineConfig } : {}) }, o.workerFence, platform);
-  const mc = await machineConfigBefore(plain, {}, id, { platform, ...(o.machineConfigFile ? { file: o.machineConfigFile } : {}) });
+  const mc = await machineConfigBefore(plain, {}, id, { platform, trustedSids: await ownerSids(o.owner, platform), ...(o.machineConfigFile ? { file: o.machineConfigFile } : {}) });
   for (const line of machineConfigBeforeLines(mc)) say(line.replace('the daemon.json before is kept until the update is seen through', 'the daemon.json without them comes back if the daemon does not connect'));
   // daemonJson reads voice from the daemon.json in place when the carry has none (existingVoice): the put-back's voice is
   // the one from before the file, so it is kept here, before the install writes daemon.json.
@@ -3343,9 +3359,19 @@ export function machineConfigBeforeLines(mc: { file: string; converge: MachineCo
  * daemon wrote meanwhile is kept, never the one read before the restart (w7002 review P1-1). A file changed since is
  * checked again first (another account may have written it); one that fails the check is not written. Exported for tests.
  */
-export async function machineConfigWrite(file: string, c: MachineConfigConverge, after: Record<string, unknown>, o: { platform?: NodeJS.Platform; trustedSids?: string[]; ownerCheck?: (file: string) => Promise<string | undefined>; owner?: string } = {}): Promise<string[]> {
+export async function machineConfigWrite(file: string, c: MachineConfigConverge, after: Record<string, unknown>, o: { platform?: NodeJS.Platform; trustedSids?: string[]; ownerCheck?: (file: string) => Promise<string | undefined>; owner?: string; beforeRename?: () => void } = {}): Promise<string[]> {
   if (c.mode !== 'enforce' || c.held || !c.base) return [];
-  let base = c.base;
+  // w7080: a portal write the daemon makes between this read and the rename is never lost: the write is refused then
+  // (writeMachineConfigFile `expect`) and made again from the file as it is, up to three times.
+  for (let attempt = 1; ; attempt++) {
+    const out = await machineConfigWriteOnce(file, c, after, o);
+    if (out !== 'raced') return out;
+    if (attempt >= 3) return [`WARNING: machine config (w6949, enforce): ${file} was not written: it kept changing while the update wrote it (3 tries); daemon.json stays as the update wrote it.`];
+  }
+}
+
+async function machineConfigWriteOnce(file: string, c: MachineConfigConverge, after: Record<string, unknown>, o: { platform?: NodeJS.Platform; trustedSids?: string[]; ownerCheck?: (file: string) => Promise<string | undefined>; owner?: string; beforeRename?: () => void }): Promise<string[] | 'raced'> {
+  let base = c.base!;
   const now = readMachineConfigFile(file);
   if (now.state === 'unreadable') return [`WARNING: machine config (w6949, enforce): ${file} was not written: it could not be read again before the write (${now.reason.split(/\r?\n/)[0]}).`];
   if (now.state === 'read') {
@@ -3360,8 +3386,10 @@ export async function machineConfigWrite(file: string, c: MachineConfigConverge,
   const { config, secretOnly } = machineConfigAfter(base, after);
   let wrote: boolean;
   try {
-    wrote = writeMachineConfigFile(file, config, { always: c.seeded });
+    o.beforeRename?.();
+    wrote = writeMachineConfigFile(file, config, { always: c.seeded, expect: now.state === 'read' ? now.text : null });
   } catch (e) {
+    if (e instanceof MachineConfigRaced) return 'raced';
     return [`WARNING: machine config (w6949, enforce): ${file} was not written (${(e as Error).message.split(/\r?\n/)[0]}); daemon.json stays as the update wrote it.`];
   }
   const out = [wrote ? `Machine config (w6949, enforce): ${file} written from daemon.json as the update left it.` : `Machine config (w6949, enforce): ${file} already holds daemon.json as the update left it; not rewritten.`];

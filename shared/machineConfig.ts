@@ -209,6 +209,7 @@ export const MACHINE_RECORD_KEY_HOMES: Readonly<Record<keyof Machine, 'config' |
   noPlayers: 'config',
   playOnly: 'config',
   machineConfigBase: 'state',
+  machineConfigSent: 'state',
   portalUrl: 'install',
   sessionIds: 'state',
   info: 'state',
