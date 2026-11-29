@@ -2041,13 +2041,16 @@ export class Daemon {
       // Published as the old session's own file (the portal answers its publish_attachment while it is known there).
       publish: async (file) => {
         const text = await publishAttachmentFromMachine(this.cfg.portalUrl, this.cfg.token, path.dirname(file), [path.dirname(file)], { file }, (a) =>
-          this.calls.call({ type: 'rpc', id: randomUUID(), sessionId: msg.session, method: 'publish_attachment', args: a }, 120_000),
+          // `rescue`: the move_rescue call it serves, which lets the portal answer it for a session that has stopped or moved
+          // (the w7016 review, M6).
+          this.calls.call({ type: 'rpc', id: randomUUID(), sessionId: msg.session, method: 'publish_attachment', args: a, rescue: msg.id }, 120_000),
         );
         const id = /att_[a-z0-9]{12}/.exec(text)?.[0];
         if (!id) throw new Error(`the publish answered no attachment id: ${text.slice(0, 120)}`);
         return id;
       },
       ...(msg.githubToken ? { pushEnv: githubNetEnv(msg.githubToken) } : {}),
+      ...(msg.maxBytes ? { maxBytes: msg.maxBytes } : {}),
     });
     if (notes.length) report.notes = notes;
     const earlier = (state.rescues ?? []).filter((r) => r.holder === msg.session || r.holder === msg.session.slice(0, 8));

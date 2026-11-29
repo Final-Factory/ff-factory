@@ -58,6 +58,11 @@ export interface MoveRescueDeps {
   identity?: { name: string; email: string };
   /** The push's environment (its GitHub token). */
   pushEnv?: NodeJS.ProcessEnv;
+  /**
+   * The largest attachment the portal takes (config attachments.maxMB, sent with move_rescue; the w7016 review, H2): the temp
+   * folder's archive is packed under it, and a bundle over it is not published. Unset: no cap but TEMP_LIMITS.
+   */
+  maxBytes?: number;
   now?: () => number;
 }
 
@@ -173,7 +178,7 @@ export async function tempFiles(tempDir: string, limits = TEMP_LIMITS, b = WALK_
 }
 
 /** A ustar header for `name` (split into prefix and name past 100 bytes; a longer path throws). */
-function tarHeader(name: string, size: number, mtime: number): Buffer {
+function tarHeader(name: string, size: number, mtime: number, mode = 0o644): Buffer {
   const h = Buffer.alloc(512, 0);
   let base = name;
   let prefix = '';
@@ -191,7 +196,7 @@ function tarHeader(name: string, size: number, mtime: number): Buffer {
   const put = (s: string, off: number, len: number) => h.write(s, off, len, 'utf8');
   const oct = (n: number, len: number) => n.toString(8).padStart(len - 1, '0') + '\0';
   put(base, 0, 100);
-  put(oct(0o644, 8), 100, 8);
+  put(oct(mode & 0o777, 8), 100, 8);
   put(oct(0, 8), 108, 8);
   put(oct(0, 8), 116, 8);
   put(oct(size, 12), 124, 12);
@@ -207,26 +212,32 @@ function tarHeader(name: string, size: number, mtime: number): Buffer {
   return h;
 }
 
-/** Pack `files` (relative to `dir`) into a gzipped ustar archive at `out`, which tar reads on Windows, macOS and Linux. */
-export async function packTar(dir: string, files: { rel: string }[], out: string): Promise<number> {
+/**
+ * Pack `files` (relative to `dir`) into a gzipped ustar archive at `out`, which tar reads on Windows, macOS and Linux. Answers
+ * what went in: a file it could not read, or whose path is too long for ustar, is left out (the w7016 review, L1).
+ */
+export async function packTar(dir: string, files: { rel: string }[], out: string): Promise<{ packed: number; bytes: number }> {
   let packed = 0;
+  let bytes = 0;
   async function* entries() {
     for (const f of files) {
       let data: Buffer;
-      let mtime: number;
+      let st: fs.Stats;
       try {
-        data = fs.readFileSync(path.join(dir, ...f.rel.split('/')));
-        mtime = fs.statSync(path.join(dir, ...f.rel.split('/'))).mtimeMs;
+        const p = path.join(dir, ...f.rel.split('/'));
+        st = await fs.promises.stat(p);
+        data = await fs.promises.readFile(p);
       } catch {
         continue;
       }
       let head: Buffer;
       try {
-        head = tarHeader(f.rel, data.length, mtime);
+        head = tarHeader(f.rel, data.length, st.mtimeMs, process.platform === 'win32' ? 0o644 : st.mode);
       } catch {
         continue;
       }
       packed++;
+      bytes += data.length;
       yield head;
       yield data;
       const pad = (512 - (data.length % 512)) % 512;
@@ -235,7 +246,7 @@ export async function packTar(dir: string, files: { rel: string }[], out: string
     yield Buffer.alloc(1024, 0);
   }
   await pipeline(Readable.from(entries()), zlib.createGzip(), fs.createWriteStream(out));
-  return packed;
+  return { packed, bytes };
 }
 
 /**
@@ -260,7 +271,9 @@ const safeName = (s: string) => s.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+
 
 /**
  * Commit the checkout's uncommitted files through a separate index (GIT_INDEX_FILE in `scratch`), so its working tree, index
- * and HEAD stay as they were: read-tree HEAD, add -A (which keeps .gitignore), write-tree, commit-tree on HEAD.
+ * and HEAD stay as they were: a copy of its index (else read-tree HEAD), add -A (which keeps .gitignore), write-tree,
+ * commit-tree on HEAD. The copy keeps the index's stat cache (the w7016 review, M4): from read-tree alone `add -A` hashes
+ * every tracked file again and runs the LFS filter on each, minutes in a game sandbox. It also keeps what was staged.
  */
 async function snapshotCommit(d: MoveRescueDeps, dir: string, label: string, branch: string | undefined): Promise<string> {
   const idx = path.join(d.scratch, `index-${safeName(d.session.slice(0, 8))}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
@@ -271,7 +284,17 @@ async function snapshotCommit(d: MoveRescueDeps, dir: string, label: string, bra
     return r.out.trim();
   };
   try {
-    await must(['read-tree', 'HEAD'], 'git read-tree');
+    const real = (await d.git(['rev-parse', '--git-path', 'index'], dir, READ_ONLY_GIT)).out.trim();
+    let seeded = false;
+    try {
+      if (real) {
+        fs.copyFileSync(path.resolve(dir, real), idx);
+        seeded = true;
+      }
+    } catch {
+      seeded = false;
+    }
+    if (!seeded) await must(['read-tree', 'HEAD'], 'git read-tree');
     await must(['add', '-A'], 'git add');
     const tree = await must(['write-tree'], 'git write-tree');
     const id = d.identity ?? RESCUE_GIT_IDENTITY;
@@ -281,6 +304,41 @@ async function snapshotCommit(d: MoveRescueDeps, dir: string, label: string, bra
     fs.rmSync(idx, { force: true });
     fs.rmSync(`${idx}.lock`, { force: true });
   }
+}
+
+/** Whether a checkout keeps files in Git LFS (a `filter=lfs` line in its .gitattributes). */
+async function usesLfs(dir: string): Promise<boolean> {
+  try {
+    return /filter=lfs/.test(await fs.promises.readFile(path.join(dir, '.gitattributes'), 'utf8'));
+  } catch {
+    return false;
+  }
+}
+
+/** Push the LFS files `ref` needs (what git-lfs's pre-push hook would have done); answers a note when that failed. */
+async function lfsPush(d: MoveRescueDeps, dir: string, ref: string, noHooks: string, env: NodeJS.ProcessEnv): Promise<string | undefined> {
+  const r = await d.git(['-c', `core.hooksPath=${noHooks}`, 'lfs', 'push', 'origin', ref], dir, env);
+  return r.code === 0 ? undefined : `its LFS files were not pushed (${short(r.err) || `git lfs push exit ${r.code}`}): fetch the rescue branch on this computer's network or ask for them`;
+}
+
+/**
+ * What a bundle of `ref` leaves out (the w7016 review, L3): the commits origin still has, as `git ls-remote origin` shows and
+ * this clone holds, so the heir's clone of origin has every prerequisite. Stale remote-tracking refs (a branch deleted on
+ * origin) are never used. With origin out of reach: its default branch (origin/HEAD), else nothing, a whole bundle.
+ */
+async function bundleBase(d: MoveRescueDeps, dir: string, ref: string, env: NodeJS.ProcessEnv): Promise<string[]> {
+  const ls = await d.git(['ls-remote', '--heads', 'origin'], dir, env);
+  const shas = ls.code === 0 ? [...new Set(ls.out.split('\n').map((l) => l.split('\t')[0]!.trim()).filter((s) => /^[0-9a-f]{40,64}$/.test(s)))] : [];
+  const have: string[] = [];
+  for (const s of shas) if ((await d.git(['cat-file', '-e', `${s}^{commit}`], dir, READ_ONLY_GIT)).code === 0) have.push(s);
+  if (!have.length) {
+    const head = await d.git(['rev-parse', '--verify', '--quiet', 'refs/remotes/origin/HEAD'], dir, READ_ONLY_GIT);
+    if (head.code === 0 && head.out.trim()) have.push(head.out.trim());
+  }
+  // A base that is the tip itself (nothing new) would make an empty bundle, which git refuses: then the whole history goes.
+  const tip = (await d.git(['rev-parse', ref], dir, READ_ONLY_GIT)).out.trim();
+  const base = have.filter((s) => s !== tip);
+  return base.length ? ['--not', ...base] : [];
 }
 
 /** Read one checkout and, with `save`, keep its work on a rescue branch (pushed, else as a published bundle). */
@@ -295,18 +353,29 @@ export async function rescueCheckout(d: MoveRescueDeps, t: RescueTarget): Promis
     const br = await d.git(['branch', '-f', ref, sha], t.dir);
     if (br.code !== 0) throw new Error(`git branch: ${short(br.err)}`);
     const out: MoveRescueCheckout = { ...base, rescue: { ref, sha, pushed: false } };
-    const push = await d.git(['push', '--quiet', 'origin', `refs/heads/${ref}:refs/heads/${ref}`], t.dir, { ...NO_PROMPT, ...d.pushEnv });
+    // The clone's own hooks never run (the w7016 review, M5: a prepush hook would run its tests inside the move): an empty
+    // hooks folder. That skips git-lfs's pre-push hook too, so a checkout that uses LFS pushes its LFS files first.
+    const noHooks = path.join(d.scratch, 'no-hooks');
+    fs.mkdirSync(noHooks, { recursive: true });
+    const env = { ...NO_PROMPT, ...d.pushEnv };
+    const lfsNote = (await usesLfs(t.dir)) ? await lfsPush(d, t.dir, ref, noHooks, env) : undefined;
+    const push = await d.git(['-c', `core.hooksPath=${noHooks}`, 'push', '--quiet', '--no-verify', 'origin', `refs/heads/${ref}:refs/heads/${ref}`], t.dir, env);
     if (push.code === 0) {
       out.rescue!.pushed = true;
+      if (lfsNote) out.rescue!.error = lfsNote;
       return out;
     }
-    out.rescue!.error = short(push.err) || `git push exit ${push.code}`;
-    // Not on origin: a bundle of what origin lacks (all of it when the clone has no remote branches) goes as an attachment.
+    out.rescue!.error = `${short(push.err) || `git push exit ${push.code}`}${lfsNote ? `; ${lfsNote}` : ''}`;
+    // Not on origin: a bundle of what origin lacks goes as an attachment.
     const file = path.join(d.scratch, `${safeName(ref)}.bundle`);
-    const hasRemotes = (await d.git(['for-each-ref', '--count=1', '--format=%(refname)', 'refs/remotes'], t.dir, READ_ONLY_GIT)).out.trim() !== '';
-    const bundle = await d.git(['bundle', 'create', file, ref, ...(hasRemotes ? ['--not', '--remotes'] : [])], t.dir);
+    const bundle = await d.git(['bundle', 'create', file, ref, ...(await bundleBase(d, t.dir, ref, env))], t.dir);
     if (bundle.code !== 0) {
       out.rescue!.error += `; the bundle failed too: ${short(bundle.err)}`;
+      return out;
+    }
+    const size = fs.statSync(file).size;
+    if (d.maxBytes && size > d.maxBytes) {
+      out.rescue!.error += `; its bundle (${Math.round(size / 1024 / 1024)} MB) is over the portal's attachment limit, so it is only on this computer, as local branch ${ref}`;
       return out;
     }
     try {
@@ -330,7 +399,30 @@ export async function rescueTemp(d: MoveRescueDeps): Promise<MoveRescueTemp | un
   const name = `move-rescue-${safeName(d.request)}-${safeName(d.session.slice(0, 8))}.tar.gz`;
   const out = path.join(d.scratch, name);
   try {
-    await packTar(d.tempDir, files, out);
+    // Under the portal's attachment cap (the w7016 review, H2), with room for the archive's own headers: files are picked to
+    // 90% of it, and an archive still over it is packed again without its oldest quarter, until it fits.
+    const cap = d.maxBytes ? Math.floor(d.maxBytes * 0.9) : Infinity;
+    let pick: typeof files = [];
+    let sum = 0;
+    for (const f of files) if (sum + f.bytes <= cap) (pick.push(f), (sum += f.bytes));
+    for (;;) {
+      const r = pick.length ? await packTar(d.tempDir, pick, out) : { packed: 0, bytes: 0 };
+      if (!r.packed) {
+        t.files = 0;
+        t.bytes = 0;
+        t.skipped = skipped + files.length;
+        t.error = `none of its ${files.length} file(s) fit in one attachment of the portal's limit`;
+        return t;
+      }
+      if (!d.maxBytes || fs.statSync(out).size <= d.maxBytes) {
+        t.files = r.packed;
+        t.bytes = r.bytes;
+        t.skipped = skipped + (files.length - r.packed);
+        t.sample = pick.slice(0, 8).map((f) => f.rel);
+        break;
+      }
+      pick = pick.slice(0, Math.floor((pick.length * 3) / 4));
+    }
     t.attachment = await d.publish(out, name);
   } catch (e) {
     t.error = short((e as Error).message);

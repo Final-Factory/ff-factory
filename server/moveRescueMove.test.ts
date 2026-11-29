@@ -108,9 +108,6 @@ const REPORT = { session: 'd5ab39da', request: 'w1903', saved: true, at: OLD, ch
 test('w6998: at "on" a move off an unreachable computer leaves its rescue pending, and it runs and tells the new worker when that computer is back', async (t) => {
   const { cfg, machines, hbs, store, agents, worker, request, queued, roomMove, settled } = await setup(t);
   (cfg as unknown as { moveRescue: unknown }).moveRescue = { default: 'on' };
-  // "on" is the enforce PR's (moveRescueGate); its code is tested here ahead of it.
-  moveRescueGate.onAllowed = true;
-  t.after(() => (moveRescueGate.onAllowed = false));
   const released = { at: OLD, sandbox: 'slot1', branch: 'w1903-x', why: 'it waits' };
   const d5 = worker('d5ab39da', { machineId: 'm3', machineSandbox: 'slot1', placeReleased: released });
   request(['d5ab39da']);
@@ -132,7 +129,7 @@ test('w6998: at "on" a move off an unreachable computer leaves its rescue pendin
   assert.equal(store.sessions.get('d5ab39da')?.rescuePending, undefined);
   assert.equal(sent.length, 1);
   assert.match(sent[0]![0], /^new1$/);
-  assert.match(sent[0]![1], /\[move rescue, w6998\] m3 is back.*rescue\/ffu-slot\/slot4-d5ab39da-01234567/);
+  assert.match(sent[0]![1], /\[move rescue, w6998\] w1903 moved off its worker d5ab39da on m3.*m3 is back, and the rescue that waited for it ran.*rescue\/ffu-slot\/slot4-d5ab39da-01234567/);
 });
 
 test('w6998: unset, a move off a computer other than LothDesktop runs no rescue', async (t) => {
@@ -166,8 +163,10 @@ test('w6998: at "warn" the daemon only reads, and what it found goes to the hand
   assert.match((hbs[0] as { saved?: string }).saved ?? '', /m3 ffu slot4 has 3 uncommitted file\(s\), not saved.*moveRescue "warn"/);
 });
 
-test('w6998: until the enforce PR, a move rescue set to "on" only reads', async (t) => {
+test('w6998: with its gate shut, a move rescue set to "on" only reads', async (t) => {
   const { cfg, machines, hbs, worker, request, queued, roomMove, settled } = await setup(t);
+  moveRescueGate.onAllowed = false;
+  t.after(() => (moveRescueGate.onAllowed = true));
   (cfg as unknown as { moveRescue: unknown }).moveRescue = { default: 'on' };
   const m = machines as unknown as { canMoveRescue: (id: string) => boolean; moveRescue: (id: string, a: { save: boolean }) => Promise<unknown> };
   const asked: boolean[] = [];
@@ -198,4 +197,73 @@ test('w6998, the w7016 review H1: the rescue never reads a sandbox that was rele
   assert.equal(asked[0]!.sandbox, undefined, 'another worker holds slot1: not sent');
   assert.equal(asked[0]!.ms, 60_000, 'a warn rescue waits a minute at most');
   assert.match((hbs[0] as { saved?: string }).saved ?? '', /m3 sandbox slot1 was not read: worker e7e7e7e7 holds it now/);
+});
+
+test('w6998, the w7016 review L5: a pending rescue whose requests closed is dropped; one past its age or its tries is given up, and the new worker told', async (t) => {
+  const { cfg, machines, store, agents, worker, request } = await setup(t);
+  (cfg as unknown as { moveRescue: unknown }).moveRescue = { default: 'on' };
+  const m = machines as unknown as { canMoveRescue: (id: string) => boolean; moveRescue: (id: string, a: { session: string }) => Promise<unknown> };
+  const asked: string[] = [];
+  let fail = false;
+  m.canMoveRescue = () => true;
+  m.moveRescue = async (_id, a) => {
+    asked.push(a.session);
+    if (fail) throw new Error('m3 dropped the call');
+    return REPORT;
+  };
+  const sent: [string, string][] = [];
+  (agents as unknown as { sendWithAttachments: (id: string, text: string) => Promise<string> }).sendWithAttachments = async (id, text) => (sent.push([id, text]), 'u');
+  const pending = (at = OLD, tries?: number) => ({ machine: 'm3', requests: ['w1903'], at, to: 'm5/slot3', branch: 'w1903-x', ...(tries ? { tries } : {}) });
+  worker('new1', { machineId: 'm5', machineSandbox: 'slot3' });
+  const w = request(['d5ab39da', 'new1']);
+  const wait = async () => {
+    for (let n = 0; n < 100 && store.sessions.get('d5ab39da')?.rescuePending; n++) await new Promise((r) => setTimeout(r, 10));
+  };
+
+  // Closed: nobody to tell, nothing run.
+  store.putWork({ ...w, status: 'done' });
+  worker('d5ab39da', { machineId: 'm3', machineSandbox: 'slot1', rescuePending: pending() });
+  agents.runPendingRescues('m3');
+  assert.equal(store.sessions.get('d5ab39da')?.rescuePending, undefined);
+  assert.deepEqual([asked, sent], [[], []]);
+
+  // Older than seven days: given up without reading the checkouts, and the new worker is told to start from what was pushed.
+  store.putWork({ ...w, status: 'active' });
+  worker('d5ab39da', { machineId: 'm3', machineSandbox: 'slot1', rescuePending: pending(new Date(Date.now() - 8 * 86_400_000).toISOString()) });
+  agents.runPendingRescues('m3');
+  assert.equal(store.sessions.get('d5ab39da')?.rescuePending, undefined);
+  assert.deepEqual(asked, []);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0]![0], 'new1');
+  assert.match(sent[0]![1], /\[move rescue, w6998\] w1903 moved off its worker d5ab39da on m3.*was given up \(more than 7 days old\)/);
+
+  // Its fifth failed try: given up, and told why.
+  fail = true;
+  worker('d5ab39da', { machineId: 'm3', machineSandbox: 'slot1', rescuePending: pending(OLD, 4) });
+  agents.runPendingRescues('m3');
+  await wait();
+  assert.equal(store.sessions.get('d5ab39da')?.rescuePending, undefined);
+  assert.deepEqual(asked, ['d5ab39da']);
+  assert.equal(sent.length, 2);
+  assert.match(sent[1]![1], /failed 5 times \(last: m3 dropped the call\) and was given up/);
+});
+
+test('w6998, the w7016 review M6: a rescue\'s publish is answered for a stopped worker only through its own open move_rescue call', async (t) => {
+  const { machines, store, worker } = await setup(t);
+  store.putMachine({ id: 'm3', name: 'm3' } as unknown as Machine);
+  worker('d5ab39da', { machineId: 'm3', machineSandbox: 'slot1' });
+  const x = machines as unknown as {
+    rescueCalls: Map<string, { machine: string; session: string }>;
+    hooks: { rescuePublish?: (info: SessionInfo, m: Machine, a: Record<string, unknown>) => Promise<string>; handlersFor: () => object };
+    reply: (id: string, msg: { type: 'rpc'; id: string; sessionId: string; method: string; args: Record<string, unknown>; rescue?: string }) => Promise<{ ok: boolean; text: string }>;
+  };
+  const got: string[] = [];
+  x.hooks = { ...x.hooks, handlersFor: () => ({}), rescuePublish: async (info, m, a) => (got.push(`${info.id}@${m.id}:${String(a.path)}`), 'att_000000000001') };
+  x.rescueCalls.set('mr1', { machine: 'm3', session: 'd5ab39da' });
+  const ask = (o: Partial<{ sessionId: string; rescue: string; method: string }>, on = 'm3') => x.reply(on, { type: 'rpc', id: 'r', sessionId: 'd5ab39da', method: 'publish_attachment', args: { path: 'a.bundle' }, rescue: 'mr1', ...o });
+  assert.deepEqual(await ask({}), { type: 'rpc_result', id: 'r', ok: true, text: 'att_000000000001' });
+  assert.deepEqual(got, ['d5ab39da@m3:a.bundle']);
+  // Another session, another machine, another call or another tool: refused as before (the session is not live).
+  for (const r of [await ask({ sessionId: 'other' }), await ask({}, 'm5'), await ask({ rescue: 'nope' }), await ask({ method: 'post_as_max' })]) assert.equal(r.ok, false);
+  assert.equal(got.length, 1);
 });

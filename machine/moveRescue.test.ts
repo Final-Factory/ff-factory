@@ -227,3 +227,116 @@ test('w6998, the w7016 review M2: the temp folder walk stops at its budget and s
   assert.equal(cut.files.length, 0, 'a folder past the cap is not listed');
   fs.rmSync(root, { recursive: true, force: true });
 });
+
+test('w6998, the w7016 review H2: the temp folder is packed under the attachment cap, its oldest files dropped and counted', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'w6998-cap-'));
+  const temp = path.join(root, 'ffa-abcdef12');
+  fs.mkdirSync(temp);
+  const { randomBytes } = await import('node:crypto');
+  for (const [i, n] of ['old', 'mid', 'new'].entries()) {
+    const f = path.join(temp, `${n}.bin`);
+    fs.writeFileSync(f, randomBytes(4000));
+    const t = new Date(Date.now() - (3 - i) * 3600_000);
+    fs.utimesSync(f, t, t);
+  }
+  const d = deps(root, { tempDir: temp, maxBytes: 9000 });
+  const r = await runMoveRescue(d);
+  assert.equal(r.temp?.attachment, 'att_000000000001');
+  assert.equal(r.temp?.files, 2);
+  assert.equal(r.temp?.skipped, 1);
+  assert.deepEqual(r.temp?.sample, ['new.bin', 'mid.bin']);
+  assert.ok(fs.statSync(d.published[0]!).size <= 9000);
+  // Nothing fits: nothing is published, and it says why.
+  const none = deps(root, { tempDir: temp, maxBytes: 1000 });
+  const n = await runMoveRescue(none);
+  assert.equal(n.temp?.attachment, undefined);
+  assert.equal(n.temp?.skipped, 3);
+  assert.match(n.temp?.error ?? '', /fit in one attachment/);
+  assert.deepEqual(none.published, []);
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('w6998, the w7016 review L1: a file the archive cannot hold is counted as skipped, and the exec bit is kept', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'w6998-l1-'));
+  const temp = path.join(root, 'ffa-abcdef12');
+  fs.mkdirSync(temp);
+  fs.writeFileSync(path.join(temp, 'run.sh'), '#!/bin/sh\n');
+  fs.chmodSync(path.join(temp, 'run.sh'), 0o755);
+  fs.writeFileSync(path.join(temp, 'secret.txt'), 'x');
+  fs.chmodSync(path.join(temp, 'secret.txt'), 0o000);
+  // One name part longer than a ustar name field holds (100), which no prefix split can carry.
+  fs.writeFileSync(path.join(temp, `${'n'.repeat(120)}.txt`), 'x');
+  const d = deps(root, { tempDir: temp });
+  const r = await runMoveRescue(d);
+  assert.equal(r.temp?.files, 1);
+  assert.equal(r.temp?.skipped, 2);
+  const { spawnSync } = await import('node:child_process');
+  const t = spawnSync('tar', ['-tvzf', d.published[0]!], { encoding: 'utf8' });
+  if (!t.error) assert.match(t.stdout, /^-rwxr-xr-x.*run\.sh$/m);
+  fs.chmodSync(path.join(temp, 'secret.txt'), 0o644);
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('w6998, the w7016 review L3: a bundle leaves out only what origin still has, never a stale remote-tracking branch', async () => {
+  const { root, origin, clone } = setup();
+  // A branch pushed, fetched, then deleted on origin: origin/old stays in the clone, its commit is gone from origin's refs.
+  git(clone, 'checkout', '-q', '-b', 'old');
+  fs.writeFileSync(path.join(clone, 'old.txt'), 'old\n');
+  git(clone, 'add', 'old.txt');
+  git(clone, 'commit', '-q', '-m', 'old');
+  git(clone, 'push', '-q', 'origin', 'old');
+  git(origin, 'update-ref', '-d', 'refs/heads/old');
+  fs.writeFileSync(path.join(clone, 'b.txt'), 'b\n');
+  git(clone, 'add', 'b.txt');
+  git(clone, 'commit', '-q', '-m', 'on top of old');
+  const head = git(clone, 'rev-parse', 'HEAD');
+  // origin refuses rescue branches, so the push fails while origin stays readable.
+  fs.writeFileSync(path.join(origin, 'hooks', 'pre-receive'), '#!/bin/sh\necho no >&2\nexit 1\n');
+  fs.chmodSync(path.join(origin, 'hooks', 'pre-receive'), 0o755);
+  const d = deps(root, { targets: [{ dir: clone, label: 'sandbox agent4' }] });
+  const r = await runMoveRescue(d);
+  const c = r.checkouts[0]!;
+  assert.equal(c.rescue?.pushed, false);
+  assert.equal(c.rescue?.bundle, 'att_000000000001');
+  const fresh = path.join(root, 'fresh');
+  git(root, 'clone', '-q', origin, fresh);
+  git(fresh, 'fetch', '-q', d.published[0]!, `${c.rescue!.ref}:got`);
+  assert.equal(git(fresh, 'rev-parse', 'got'), head);
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('w6998, the w7016 review M4: the snapshot keeps what was staged, and the real index is not written', async () => {
+  const { root, origin, clone } = setup();
+  // Staged then changed again: the snapshot holds the worktree's copy, and the index keeps its staged one.
+  fs.writeFileSync(path.join(clone, 'a.txt'), 'staged\n');
+  git(clone, 'add', 'a.txt');
+  fs.writeFileSync(path.join(clone, 'a.txt'), 'worktree\n');
+  fs.writeFileSync(path.join(clone, 'gone.txt'), 'x\n');
+  git(clone, 'add', 'gone.txt');
+  fs.rmSync(path.join(clone, 'gone.txt'));
+  const index = path.join(clone, '.git', 'index');
+  const bytes = fs.readFileSync(index);
+  const mtime = fs.statSync(index).mtimeMs;
+  const r = await runMoveRescue(deps(root, { targets: [{ dir: clone, label: 'sandbox slot2' }] }));
+  const sha = r.checkouts[0]!.rescue!.sha;
+  assert.equal(git(origin, 'show', `${sha}:a.txt`), 'worktree');
+  assert.notEqual(gitSpawnSync(['cat-file', '-e', `${sha}:gone.txt`], { cwd: origin }).status, 0);
+  assert.ok(fs.readFileSync(index).equals(bytes), 'the index is byte for byte the same');
+  assert.equal(fs.statSync(index).mtimeMs, mtime);
+  assert.equal(git(clone, 'show', ':a.txt'), 'staged');
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('w6998, the w7016 review M5: the clone\'s own pre-push hook does not run, and the push lands', { skip: process.platform === 'win32' }, async () => {
+  const { root, origin, clone } = setup();
+  const ran = path.join(root, 'hook-ran');
+  fs.writeFileSync(path.join(clone, '.git', 'hooks', 'pre-push'), `#!/bin/sh\ntouch '${ran}'\nexit 1\n`);
+  fs.chmodSync(path.join(clone, '.git', 'hooks', 'pre-push'), 0o755);
+  fs.writeFileSync(path.join(clone, 'a.txt'), 'two\n');
+  const r = await runMoveRescue(deps(root, { targets: [{ dir: clone, label: 'sandbox slot2' }] }));
+  const c = r.checkouts[0]!;
+  assert.ok(c.rescue?.pushed, JSON.stringify(c));
+  assert.equal(git(origin, 'rev-parse', `refs/heads/${c.rescue!.ref}`), c.rescue!.sha);
+  assert.ok(!fs.existsSync(ran), 'the hook did not run');
+  fs.rmSync(root, { recursive: true, force: true });
+});

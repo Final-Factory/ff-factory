@@ -11,10 +11,11 @@
  * - "off": nothing runs (the recovery switch: it needs nobody at any machine).
  * - "warn": the daemon only reads, and the handover and the journal say what the old worker left and where; nothing is
  *   committed, pushed or published.
- * - "on" (refused until the enforce PR sets moveRescueGate.onAllowed): it commits (beside the checkout, never in it), pushes and publishes; a machine that is offline at the move is
+ * - "on": it commits (beside the checkout, never in it), pushes and publishes; a machine that is offline at the move is
  *   rescued when its daemon says hello again, and the new worker is sent what it saved then.
- * Unset (DEFAULT_MOVE_RESCUE): "warn" on lothdesktop, "off" elsewhere (lothsahn, 2026-11-29: "Prototype worker changes in
- * LothDesktop for now"; LothDesktop goes first at every stage, then every other machine on every OS).
+ * Unset (DEFAULT_MOVE_RESCUE): "on" on lothdesktop, "off" elsewhere (lothsahn, 2026-11-29: "Prototype worker changes in
+ * LothDesktop for now"; LothDesktop goes first at every stage, then every other machine on every OS, by the owner's
+ * set_app_config moveRescue { default: "on" } once LothDesktop's moves show it works).
  *
  * Nothing here changes how a sandbox, a slot or a temp folder is reset or swept: an old worker's temp folder is already kept
  * while a request it was on is open (w4671, server/resumable.ts workersOf), and a slot taken again saves its holder's work on a
@@ -29,15 +30,15 @@ export interface MoveRescueConfig {
 }
 
 /** The modes unset config means: LothDesktop first (lothsahn, 2026-11-29). */
-export const DEFAULT_MOVE_RESCUE: Required<MoveRescueConfig> = { default: 'off', machines: { lothdesktop: 'warn' } };
+export const DEFAULT_MOVE_RESCUE: Required<MoveRescueConfig> = { default: 'off', machines: { lothdesktop: 'on' } };
 
 const isMode = (v: unknown): v is MoveRescueMode => v === 'off' || v === 'warn' || v === 'on';
 
 /**
- * Whether "on" may run (lothsahn's lockout rule: enforce lands in its own PR, merged only after lothsahn's go). Until that PR
- * sets it, "on" is refused by set_app_config and read as "warn", so this stage only ever reads. Tests set it to exercise "on".
+ * Whether "on" may run (lothsahn's lockout rule: enforce landed in its own PR, merged after an independent review and
+ * lothsahn's go). Shut, "on" is refused by set_app_config and read as "warn"; tests shut it to check that.
  */
-export const moveRescueGate = { onAllowed: false };
+export const moveRescueGate = { onAllowed: true };
 
 /** The mode of machine `machine` (the one a request moves off) under config `c`; a machine's own entry wins. */
 export function moveRescueMode(c: unknown, machine: string | undefined): MoveRescueMode {
@@ -123,7 +124,7 @@ export function rescueText(r: MoveRescueReport, machine: string): string {
     if (!c.dirty && !c.unpushed && !c.rescue) continue;
     const what = [c.dirty ? `${c.dirty} uncommitted file(s)` : '', c.unpushed ? `${c.unpushed} commit(s) on no remote branch` : ''].filter(Boolean).join(' and ');
     const on = `${machine} ${c.label}${c.branch ? ` (on ${c.branch})` : ''}`;
-    if (c.rescue?.pushed) parts.push(`${on} had ${what}: saved and pushed as branch ${c.rescue.ref} (${c.rescue.sha.slice(0, 10)}); \`git fetch origin ${c.rescue.ref}\` and check it out or cherry-pick it`);
+    if (c.rescue?.pushed) parts.push(`${on} had ${what}: saved and pushed as branch ${c.rescue.ref} (${c.rescue.sha.slice(0, 10)}); \`git fetch origin ${c.rescue.ref}\` and check it out or cherry-pick it${c.rescue.error ? ` (${c.rescue.error})` : ''}`);
     else if (c.rescue?.bundle) parts.push(`${on} had ${what}: its push failed (${c.rescue.error ?? 'no reason given'}), so it is in git bundle ${c.rescue.bundle} (fetch_attachment, then \`git fetch <file> ${c.rescue.ref}\`)`);
     else if (c.rescue) parts.push(`${on} had ${what}: kept as local branch ${c.rescue.ref} on ${machine} only (${c.rescue.error ?? 'not pushed'})`);
     else if (c.error) parts.push(`${on} had ${what}, and the rescue could not save it (${c.error})`);

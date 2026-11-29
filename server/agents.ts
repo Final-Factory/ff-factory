@@ -59,6 +59,8 @@ const RESCUE_AFTER_HELLO_MS = 20_000;
 const RESCUE_TRIES = 5;
 /** w6998, the w7016 review M3: how long a move waits for a "warn" rescue, which only reads (an "on" one has its five minutes). */
 const RESCUE_WARN_MS = 60_000;
+/** w6998, the w7016 review L5: a rescue still pending after this long is given up (its checkouts have long moved on). */
+const RESCUE_MAX_AGE_MS = 7 * 86_400_000;
 const LIVE_STATE = z.enum(WORK_LIVE_STATES as unknown as [WorkLiveState, ...WorkLiveState[]]);
 import { ROOT, branded, claudeAiConnectorsFor, configPath, privacyGuardsOn, projectBrief, projectOf, connectorEnv, ownerLine, pinnedVaultEntry, publicIdentityLine, publicIdentityOf, type Config, hostSoftFreeGB, type HostGuardConfig } from './config.ts';
 import { dryRun, refuseInDryRun } from './dryRun.ts';
@@ -1333,6 +1335,7 @@ export class Agents {
         if (info.machineSandbox) return this.machineSandboxSpec(info, m, machines.requireSandbox(m.id, info.machineSandbox));
         throw new Error('workers run in sandboxes only (w536)');
       },
+      rescuePublish: async (info, m, a) => this.attachmentUploadPlan(m.id, info, a),
       handlersFor: (info, m) => {
         if (info.kind === 'standing') return this.standing.handlers(info.standingId ?? '');
         const sb = info.machineSandbox;
@@ -4433,7 +4436,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       return pendingRescueText(m, info.id, branch);
     }
     try {
-      const r = await this.machines.moveRescue(m, { session: info.id, request: reqs[0]!.id, ...(held.sandbox ? { sandbox: held.sandbox } : {}), ...(branch ? { branch } : {}), save: mode === 'on', ...this.rescueToken(m, info.id) }, mode === 'on' ? undefined : RESCUE_WARN_MS);
+      const r = await this.machines.moveRescue(m, { session: info.id, request: reqs[0]!.id, ...(held.sandbox ? { sandbox: held.sandbox } : {}), ...(branch ? { branch } : {}), save: mode === 'on', ...this.rescueToken(m, info.id), ...this.rescueCap() }, mode === 'on' ? undefined : RESCUE_WARN_MS);
       if (held.note) r.notes = [...(r.notes ?? []), held.note];
       const text = rescueText(r, m);
       console.log(`move rescue (w6998, ${mode}): ${info.id} on ${m} (${ids}) moves to ${to}: ${text}`);
@@ -4456,6 +4459,12 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     return others.length ? { note: `sandbox ${sandbox} was not read: worker ${others.join(', ')} holds it now` } : { sandbox };
   }
 
+  /** w6998, the w7016 review H2: the attachment cap the daemon packs the temp folder under. */
+  private rescueCap(): { maxBytes?: number } {
+    const b = this.attachments?.settings.maxBytes;
+    return b ? { maxBytes: b } : {};
+  }
+
   private rescueToken(machineId: string, sessionId: string): { githubToken?: string } {
     const t = this.githubTokenFor(machineId, sessionId, `the move rescue of ${sessionId}'s work (w6998)`);
     return t ? { githubToken: t } : {};
@@ -4474,12 +4483,27 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     for (const info of this.store.sessions.values()) {
       const p = info.rescuePending;
       if (!p || p.machine.toLowerCase() !== id || this.rescuing.has(info.id)) continue;
+      // The w7016 review, L5: one whose requests have all closed has nobody to tell, and one older than RESCUE_MAX_AGE_MS
+      // would read checkouts that have long moved on: dropped, and the new workers of one given up are told.
+      if (!p.requests.some((rid) => { const w = this.store.work.get(rid.toLowerCase()); return !!w && isOpen(w); })) {
+        delete info.rescuePending;
+        this.store.putSession(info);
+        console.log(`move rescue (w6998): ${info.id}'s pending rescue on ${p.machine} dropped: ${p.requests.join(', ')} closed`);
+        continue;
+      }
+      if (Date.now() - Date.parse(p.at) > RESCUE_MAX_AGE_MS) {
+        delete info.rescuePending;
+        this.store.putSession(info);
+        console.log(`move rescue (w6998): ${info.id}'s pending rescue on ${p.machine} given up: older than ${RESCUE_MAX_AGE_MS / 86_400_000} days`);
+        this.tellRescueHeirs(info, p, `${p.machine} is back, but the rescue of ${info.id}'s work that waited for it since ${p.at} was given up (more than ${RESCUE_MAX_AGE_MS / 86_400_000} days old): start from what its worker pushed, and ask your orchestrator before you redo work it may have left there`);
+        continue;
+      }
       const mode = moveRescueMode(this.cfg.moveRescue, p.machine);
       if (mode === 'off' || !this.machines.canMoveRescue(p.machine)) continue;
       this.rescuing.add(info.id);
       const held = this.rescueSandbox(info, p.sandbox);
       void this.machines
-        .moveRescue(p.machine, { session: info.id, request: p.requests[0] ?? 'unknown', ...(held.sandbox ? { sandbox: held.sandbox } : {}), ...(p.branch ? { branch: p.branch } : {}), save: mode === 'on', ...this.rescueToken(p.machine, info.id) }, mode === 'on' ? undefined : RESCUE_WARN_MS)
+        .moveRescue(p.machine, { session: info.id, request: p.requests[0] ?? 'unknown', ...(held.sandbox ? { sandbox: held.sandbox } : {}), ...(p.branch ? { branch: p.branch } : {}), save: mode === 'on', ...this.rescueToken(p.machine, info.id), ...this.rescueCap() }, mode === 'on' ? undefined : RESCUE_WARN_MS)
         .then(
           (r) => {
             if (held.note) r.notes = [...(r.notes ?? []), held.note];
@@ -4487,25 +4511,34 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
             this.store.putSession(info);
             const text = rescueText(r, p.machine);
             console.log(`move rescue (w6998, ${mode}): ${info.id}'s pending rescue on ${p.machine} ran: ${text}`);
-            for (const rid of p.requests) {
-              const w = this.store.work.get(rid.toLowerCase());
-              if (!w || !isOpen(w)) continue;
-              // Its newest worker, live or stopped (a message resumes a stopped one with it).
-              const heir = [...w.sessionIds].reverse().find((x) => x !== info.id && onRequest(w, x) && this.store.sessions.get(x)?.kind === 'worker');
-              if (!heir) continue;
-              void this.sendWithAttachments(heir, `[move rescue, w6998] ${p.machine} is back. ${rid} moved off its worker ${info.id} there at ${p.at}, and the rescue that waited for ${p.machine} ran: ${text}.`, 'system').catch((e) =>
-                console.warn(`move rescue (w6998): telling ${heir} about ${info.id}'s rescue failed: ${(e as Error).message}`),
-              );
-            }
+            this.tellRescueHeirs(info, p, `${p.machine} is back, and the rescue that waited for it ran: ${text}`);
           },
           (e) => {
             p.tries = (p.tries ?? 0) + 1;
-            if (p.tries >= RESCUE_TRIES) delete info.rescuePending;
+            const why = (e as Error).message;
+            if (p.tries >= RESCUE_TRIES) {
+              delete info.rescuePending;
+              this.tellRescueHeirs(info, p, `${p.machine} is back, but the rescue of ${info.id}'s work that waited for it failed ${p.tries} times (last: ${why}) and was given up: start from what its worker pushed, and ask your orchestrator before you redo work it may have left there`);
+            }
             this.store.putSession(info);
-            console.warn(`move rescue (w6998): ${info.id}'s pending rescue on ${p.machine} failed (try ${p.tries} of ${RESCUE_TRIES}): ${(e as Error).message}`);
+            console.warn(`move rescue (w6998): ${info.id}'s pending rescue on ${p.machine} failed (try ${p.tries} of ${RESCUE_TRIES}): ${why}`);
           },
         )
         .finally(() => this.rescuing.delete(info.id));
+    }
+  }
+
+  /** w6998: tell the newest worker of each still-open request that moved off `info` what became of its pending rescue. */
+  private tellRescueHeirs(info: SessionInfo, p: NonNullable<SessionInfo['rescuePending']>, what: string): void {
+    for (const rid of p.requests) {
+      const w = this.store.work.get(rid.toLowerCase());
+      if (!w || !isOpen(w)) continue;
+      // Its newest worker, live or stopped (a message resumes a stopped one with it).
+      const heir = [...w.sessionIds].reverse().find((x) => x !== info.id && onRequest(w, x) && this.store.sessions.get(x)?.kind === 'worker');
+      if (!heir) continue;
+      void this.sendWithAttachments(heir, `[move rescue, w6998] ${rid} moved off its worker ${info.id} on ${p.machine} at ${p.at}. ${what}.`, 'system').catch((e) =>
+        console.warn(`move rescue (w6998): telling ${heir} about ${info.id}'s rescue failed: ${(e as Error).message}`),
+      );
     }
   }
 

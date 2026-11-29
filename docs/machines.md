@@ -3256,9 +3256,10 @@ LothDesktop and Beast, not just when BEAST is full").
         is pending, and `Agents.runPendingRescues` runs it 20 s after that computer's next hello and sends the result to
         each moved request's newest worker ("[move rescue, w6998] … is back"), tried at 5 hellos at most.
       - `"off"`: nothing (the recovery switch, needing nobody at any machine).
-      Unset: `"warn"` on lothdesktop, `"off"` elsewhere (lothsahn, 2026-11-29: "Prototype worker changes in LothDesktop for
-      now"). `"on"` is refused by set_app_config and read as `"warn"` until its own PR sets `moveRescueGate.onAllowed`,
-      merged after an independent review and lothsahn's go; then LothDesktop goes `"on"` first, then every computer. No sweep or reset changed: the old worker's temp folder is already kept while a request it was on is open
+      Unset: `"on"` on lothdesktop, `"off"` elsewhere (lothsahn, 2026-11-29: "Prototype worker changes in LothDesktop for
+      now"). `"warn"` came first (PR #1661); `"on"` was allowed (`moveRescueGate.onAllowed`) by its own PR, merged after an
+      independent review and lothsahn's go. Every other computer goes `"on"` with the owner's set_app_config
+      `moveRescue {"default":"on"}`, and `"off"` there or per machine undoes it with nobody at the machine. No sweep or reset changed: the old worker's temp folder is already kept while a request it was on is open
       (w4671, `resumable.ts workersOf`), and a slot taken again saves its holder's work first (w5885 `rescueWork`), which
       the rescue reports (`slotRescues`). After w7016's review (on PR #1661): a released sandbox, or one another worker is
       placed in now, is never read (`Agents.rescueSandbox`; the daemon also skips one a live worker runs in or on another
@@ -3266,9 +3267,14 @@ LothDesktop and Beast, not just when BEAST is full").
       a minute each, and at "warn" it writes nothing, not even its scratch folder; the temp folder walk is async and stops at
       50,000 entries or 20 s (`WALK_BUDGET`); a move waits a minute at most for a "warn" rescue, and the old worker's check-in
       is cancelled before it waits; a push never waits on a credential prompt; a second call for the same session gets the
-      first one's answer. Left for the enforce PR, before `"on"`: the archive and bundles under the portal's attachment cap
-      (H2), the snapshot's index seeded from the real one (M4), pushes without the clone's hooks (M5), a test of publishing
-      through a moved session (M6), and L1, L3 and L5.
+      first one's answer. Fixed in the enforce PR, before `"on"`: the archive is packed under the portal's attachment cap
+      (files picked to 90% of it, the oldest dropped until it fits, and counted as skipped) and a bundle over it stays a local
+      branch, named in the handover (H2); the snapshot's index is a copy of the real one, so what was staged is kept (M4);
+      pushes run with an empty hooks folder and `--no-verify`, after `git lfs push` in a checkout that uses LFS (M5); a
+      rescue's publish_attachment carries its `move_rescue` call id (`rpc.rescue`), and the portal answers it for that call's
+      own session even when it has stopped or moved (M6); a file the archive cannot hold is counted as skipped, and the exec
+      bit is kept (L1); a bundle leaves out only what `git ls-remote origin` still has (L3); and a pending rescue whose
+      requests all closed is dropped, while one older than 7 days or failed 5 times is given up and its new workers are told (L5).
 - **Urgent and frantic work keeps its sandbox between turns, and its resume never sits Queued** (w5260, lothsahn: "A
   worker blocked on CI keeps its sandbox, or at least gets it back first. While a frantic or urgent worker is between turns,
   its sandbox is not given to lower-priority work"). On 2026-11-23 w5186 (frantic, the Build 63 release waited on it) ended

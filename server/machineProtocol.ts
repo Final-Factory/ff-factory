@@ -367,7 +367,7 @@ export type ToDaemon =
    * checkouts and temp folder, and with `save` push what is not on origin to rescue branches and publish its temp folder's
    * files. Answered by move_rescue_result. Sent only to a daemon whose hello offered `moveRescue`.
    */
-  | { type: 'move_rescue'; id: string; session: string; request: string; sandbox?: string; branch?: string; save: boolean; githubToken?: string }
+  | { type: 'move_rescue'; id: string; session: string; request: string; sandbox?: string; branch?: string; save: boolean; githubToken?: string; maxBytes?: number }
   /**
    * The urgent release lane's Steam login check or upload (w5551, server/steamUpload.ts, docs/steam-upload.md), checked by
    * the portal first: the daemon copies `runs` (each inside the calling session's sandbox or temp folder) into `<root>/steam`,
@@ -519,7 +519,7 @@ export type FromDaemon =
   /** A send the daemon could not carry out (limit, bad spec). `host_start` (w691): no agent host could be started for it. */
   | { type: 'failed'; sessionId: string; error: string; reason?: 'host_start' }
   /** An MCP tool call to be answered by the portal. */
-  | { type: 'rpc'; id: string; sessionId: string; method: CatalogTool; args: Record<string, unknown> }
+  | { type: 'rpc'; id: string; sessionId: string; method: CatalogTool; args: Record<string, unknown>; rescue?: string }
   | { type: 'status'; git?: Machine['git'] }
   /** An image a session produced (a tool result), stored by the portal under this id before the event naming it. */
   | { type: 'image'; sessionId: string; id: string; mediaType: string; data: string }

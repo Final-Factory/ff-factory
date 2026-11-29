@@ -2,8 +2,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { moveRescueConfigError, moveRescueGate, moveRescueMode, pendingRescueText, rescueFoundWork, rescueText, type MoveRescueReport } from './moveRescue.ts';
 
-test('w6998: until the enforce PR, "on" is refused and read as "warn"', () => {
-  assert.equal(moveRescueGate.onAllowed, false);
+test('w6998: with its gate shut, "on" is refused and read as "warn"', (t) => {
+  assert.equal(moveRescueGate.onAllowed, true, 'the enforce PR opened it');
+  moveRescueGate.onAllowed = false;
+  t.after(() => (moveRescueGate.onAllowed = true));
   assert.equal(moveRescueMode({ default: 'on' }, 'beast'), 'warn');
   assert.equal(moveRescueMode({ machines: { lothdesktop: 'on' } }, 'lothdesktop'), 'warn');
   assert.match(moveRescueConfigError({ default: 'on' })!, /its own PR/);
@@ -11,11 +13,9 @@ test('w6998: until the enforce PR, "on" is refused and read as "warn"', () => {
   assert.equal(moveRescueConfigError({ default: 'warn', machines: { m5: 'off' } }), undefined);
 });
 
-test('w6998: unset, the move rescue warns on LothDesktop only; a machine entry wins over the default', (t) => {
-  moveRescueGate.onAllowed = true;
-  t.after(() => (moveRescueGate.onAllowed = false));
-  assert.equal(moveRescueMode(undefined, 'lothdesktop'), 'warn');
-  assert.equal(moveRescueMode(undefined, 'LothDesktop'), 'warn');
+test('w6998: unset, the move rescue is on for LothDesktop only; a machine entry wins over the default', () => {
+  assert.equal(moveRescueMode(undefined, 'lothdesktop'), 'on');
+  assert.equal(moveRescueMode(undefined, 'LothDesktop'), 'on');
   assert.equal(moveRescueMode(undefined, 'beast'), 'off');
   assert.equal(moveRescueMode(undefined, undefined), 'off');
   assert.equal(moveRescueMode({ default: 'warn' }, 'beast'), 'warn');
@@ -24,9 +24,7 @@ test('w6998: unset, the move rescue warns on LothDesktop only; a machine entry w
   assert.equal(moveRescueMode({ machines: { beast: 'bogus' } }, 'beast'), 'off');
 });
 
-test('w6998: moveRescue config is checked', (t) => {
-  moveRescueGate.onAllowed = true;
-  t.after(() => (moveRescueGate.onAllowed = false));
+test('w6998: moveRescue config is checked', () => {
   assert.equal(moveRescueConfigError({ default: 'warn', machines: { m5: 'on' } }), undefined);
   assert.equal(moveRescueConfigError({}), undefined);
   assert.match(moveRescueConfigError('on')!, /must be an object/);
