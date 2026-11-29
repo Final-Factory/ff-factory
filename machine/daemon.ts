@@ -1178,15 +1178,18 @@ export class Daemon {
       afterKill: () => this.slots.tick(),
       runs: () => runsIn(this.slots.dir),
     };
+    // w7000: under npm test (scripts/testEnv.ts sets FF_REAL_PROCS=off) no daemon is real, whatever deps a test leaves out: a
+    // test daemon with its machine's id and no root took every worker on BEAST for its own stopped sessions and ended them.
+    const testRun = process.env.FF_REAL_PROCS === 'off';
     this.reaper = new UnityReaper(
       reaperDeps ??
-        (poolDeps
+        (poolDeps || testRun
           ? { ...realReaperDeps(platform, realUnityDeps(platform), reaperHands), procs: async () => [], inspect: async () => [] }
           : realReaperDeps(platform, { ...realUnityDeps(platform), procs: () => pd.procs() }, reaperHands)),
     );
     // What stopped workers left running (w1196, w1197). Only a real daemon (no test session factory, no test pool) ever
     // sees the machine's processes; a test hands it deps.
-    const real = !makeSession && !poolDeps;
+    const real = !makeSession && !poolDeps && !testRun;
     const unityHands = realUnityDeps(platform);
     const slotRoots = () => playerSlotRoots({ platform: process.platform, home: HOME, workerRoot: cfg.root, env: process.env });
     try {
