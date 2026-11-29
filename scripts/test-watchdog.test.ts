@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { descendants, inflightLines } from './test-watchdog.ts';
+import { descendants, inflightLines, runsFile } from './test-watchdog.ts';
 import { track, type InflightTest } from './test-inflight-reporter.ts';
 
 const WATCHDOG = path.join(import.meta.dirname, 'test-watchdog.ts');
@@ -38,6 +38,35 @@ test('watchdog: the tests still running, by file; a file with none left is a pro
   assert.deepEqual(lines.slice(0, 2), ['/r/a.test.ts: running for 90 s', '  hangs: running for 60 s']);
   assert.match(lines[2], /^\/r\/b\.test\.ts: running for 80 s; its tests are done and its process has not exited/);
   assert.match(inflightLines([], now)[0], /no test is running/);
+});
+
+test('watchdog (w7031): a file named by its relative path is a file, and one whose process has ended is counted, not listed as running', () => {
+  const now = 600_000;
+  const tests: InflightTest[] = [
+    { file: '/w/machine/agentIntegrity.test.ts', name: 'machine/agentIntegrity.test.ts', nesting: 0, since: 0 },
+    { file: '/w/machine/agentIntegrity.test.ts', name: 'reads the hooks', nesting: 0, since: 1_000 },
+    { file: '/w/server/supervisorWin.test.ts', name: 'server/supervisorWin.test.ts', nesting: 0, since: 400_000 },
+    { file: '/w/server/supervisorWin.test.ts', name: 'a daemon stuck mid-exit', nesting: 0, since: 401_000 },
+    { file: 'D:\\w\\server\\x.test.ts', name: 'server\\x.test.ts', nesting: 0, since: 2_000 },
+  ];
+  const procs = [
+    { pid: 11, ppid: 10, cmd: '/usr/bin/node --test-coverage-lines=0 --test-isolation=process server/supervisorWin.test.ts' },
+    { pid: 12, ppid: 11, cmd: '/usr/bin/pwsh -File /tmp/ffsup-1/run-daemon.ps1' },
+  ];
+  const live = (f: InflightTest) => procs.some((p) => runsFile(p.cmd, f));
+  const lines = inflightLines(tests, now, live);
+  assert.deepEqual(lines, [
+    'server/supervisorWin.test.ts: running for 200 s (its process is running)',
+    '  a daemon stuck mid-exit: running for 199 s',
+    "2 more file(s) and 1 test(s) in them are listed as running but their processes have ended: node reports a file's results only after the files before it, so they wait behind the ones above (w7031)",
+  ]);
+  // Without a process list every file is listed, grouped under its file as before.
+  assert.deepEqual(inflightLines(tests, now).slice(0, 2), ['machine/agentIntegrity.test.ts: running for 600 s', '  reads the hooks: running for 599 s']);
+  assert.match(inflightLines(tests.slice(0, 1), now, () => false)[0], /^no test file has a process left/);
+  // A file's path as its own word, as given or absolute, quoted on Windows; not a longer name that ends the same.
+  assert.equal(runsFile('node "D:\\w\\server\\x.test.ts"', tests[4]), true);
+  assert.equal(runsFile('node /w/server/supervisorWin.test.ts', tests[2]), true);
+  assert.equal(runsFile('node server/xsupervisorWin.test.ts server/supervisorWinHold.test.ts', tests[2]), false);
 });
 
 test('watchdog: the processes below the run, not its siblings', () => {
@@ -76,7 +105,7 @@ test('watchdog: a hung run is ended at its deadline with exit 124, naming the te
     for (const minutes of [0.25, 0.75]) if (r.status === 124 && !reached(r.stderr)) r = run(minutes);
     assert.equal(r.status, 124, r.stderr);
     assert.match(r.stderr, /WATCHDOG: the run is still going/);
-    assert.match(r.stderr, /hang\.test\.ts: running for \d+ s\n\s+waits forever: running for \d+ s/);
+    assert.match(r.stderr, /hang\.test\.ts: running for \d+ s( \(its process is running\))?\n\s+waits forever: running for \d+ s/);
     assert.doesNotMatch(r.stderr, /quick: running/, 'a finished test is not listed');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });

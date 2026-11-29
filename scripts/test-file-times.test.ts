@@ -32,3 +32,16 @@ test('w5619: the check fails on a file whose process outlived its tests past the
   assert.doesNotMatch(text, /benchBuilds.*lived/);
   assert.deepEqual(check(rows, 300, 15).over, []);
 });
+
+test('w7031: with --max-wall the check fails on a file that takes longer in all, busy or not, and says to split it', () => {
+  // As measured on CI run 46279932486 (Linux shard 1, passed at 591 s of its 600): supervisorWin was one file of 244 s.
+  const rows: FileTime[] = [
+    { file: 'server/supervisorWin.test.ts', wallMs: 243_700, testsMs: 243_400 },
+    { file: 'scripts/fff-migrate-copy.test.ts', wallMs: 77_900, testsMs: 77_000 },
+  ];
+  const { text, over, long } = check(rows, 45, 15, 150);
+  assert.deepEqual(over, []);
+  assert.deepEqual(long.map((f) => f.file), ['server/supervisorWin.test.ts']);
+  assert.match(text, /server\/supervisorWin\.test\.ts: 244 s in all \(limit 150 s\)\..*split it/);
+  assert.deepEqual(check(rows, 45, 15).long, [], 'off unless asked: the Windows full run has a 185 s file');
+});
