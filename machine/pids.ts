@@ -59,8 +59,18 @@ export function initBootAnchor(file: string | undefined, now = Date.now(), uptim
 function save(uptimeS: number) {
   if (!anchor?.file) return;
   try {
+    // w7132 review: written to a temp file, flushed, then renamed over the old one, so a daemon killed mid-write leaves
+    // the last whole anchor (a torn file would start the anchor again at a boot a forward clock step has moved later).
     fs.mkdirSync(path.dirname(anchor.file), { recursive: true });
-    fs.writeFileSync(anchor.file, JSON.stringify({ boot: anchor.boot, uptime: uptimeS, at: new Date().toISOString() }));
+    const tmp = `${anchor.file}.${process.pid}.tmp`;
+    const fd = fs.openSync(tmp, 'w');
+    try {
+      fs.writeSync(fd, JSON.stringify({ boot: anchor.boot, uptime: uptimeS, at: new Date().toISOString() }));
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(tmp, anchor.file);
     anchor.savedUptime = uptimeS;
   } catch {
     // the anchor in memory still holds for this process

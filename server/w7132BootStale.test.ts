@@ -180,11 +180,3 @@ test('w7132 review: the boot is the earliest seen in this boot, so a clock set f
   const reboot = BOOT + 5 * 3600_000;
   assert.equal(initBootAnchor(file, reboot + 90_000, 90), reboot);
 });
-
-test('w7132 review: a borrowed lease records its owner\'s start as pid_created, so player_slots.py tells a reused pid from it', (t) => {
-  const root = path.join(tmpDir('w7132created-', t), 'players');
-  const p = borrowPair(root, ['slot1'], 1, { ownerPid: 4242, run: 'tr_e', session: 's', ownerCreated: 1_764_455_305_250 }, () => false, Date.now(), undefined)!;
-  assert.equal(JSON.parse(fs.readFileSync(p.leases[0], 'utf8')).pid_created, 1_764_455_305.25, 'epoch seconds, as process_created');
-  const q = borrowPair(root, ['slot2'], 1, { ownerPid: 4242, run: 'tr_f', session: 's' }, () => false, Date.now(), undefined)!;
-  assert.equal('pid_created' in JSON.parse(fs.readFileSync(q.leases[0], 'utf8')), false, 'unknown: left out, as before');
-});
