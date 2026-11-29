@@ -2,9 +2,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { agentPythonDir, agentPythonStamp, ensureAgentPython, pinnedAgentPython, pinnedAgentPythonReady, type AgentPythonDeps } from './agentPython.ts';
+import { agentPythonDir, agentPythonLookup, agentPythonStamp, ensureAgentPython, pinnedAgentPython, pinnedAgentPythonReady, type AgentPythonDeps } from './agentPython.ts';
 import { AGENT_PYTHON_FOLDER, DAEMON_PYTHON } from './daemonPythonPin.ts';
 import { tmpDir } from './testTmp.ts';
+import { installPythonShim, repointPythonShim } from '../machine/evidenceGate.ts';
 
 /**
  * w7004 step 6: the agents' python a Windows root keeps at <root>\tools\python, put there by the pinned uv. These hold its
@@ -183,4 +184,52 @@ test('w7004 step 6: the daemon puts the agents\' python on their PATH and the py
   assert.ok(AGENT_PYTHON_FOLDER === `agent-python-${V}`);
   const worker = fs.readFileSync(path.join(import.meta.dirname, '..', 'scripts', 'worker', 'worker.ts'), 'utf8');
   assert.ok(worker.indexOf('ensureAgentPython(l.root') > worker.indexOf('await ensureAgentUv(l.root'), 'Windows places it after the pinned uv');
+});
+
+test('w7004 step 6d: a miss is looked at again a minute later, a hit is kept, and a late hit rewrites the python shim to the pinned python', () => {
+  const tmp = tmpDir('agpylate-');
+  const bin = path.join(tmp, 'shims');
+  const pinned = `/ffw/daemon/${AGENT_PYTHON_FOLDER}/bin`; // POSIX, as on Mac and Linux (canRun is injected; a drive's colon would split PATH)
+  const system = '/usr/bin';
+  let placed = false;
+  let clock = 1_000;
+  let finds = 0;
+  const logs: string[] = [];
+  const canRun = (p: string) => p === path.posix.join(system, 'python3') || (placed && p === path.posix.join(pinned, 'python3'));
+  const shim = () => fs.readFileSync(path.join(bin, 'python'), 'utf8');
+  // As the daemon does: the lookup, and a shim written from what it says (linux, so the shim is written on any host).
+  const lookup = agentPythonLookup((why) => {
+    finds++;
+    if (placed) return pinned;
+    why('none there');
+    return undefined;
+  }, { now: () => clock, log: (l) => logs.push(l), lateHit: (dir) => repointPythonShim(bin, dir, 'linux', canRun) });
+  const write = () => installPythonShim(bin, [lookup(), system].filter(Boolean).join(':'), 'linux', canRun);
+  assert.equal(write(), 'written');
+  assert.match(shim(), /exec "\/usr\/bin\/python3"/, 'from the miss: the computer\'s python3');
+  assert.equal(finds, 1);
+  placed = true; // the update's tools step places it after the daemon started
+  clock += 59_999;
+  assert.equal(lookup(), undefined, 'under a minute: the miss stands');
+  assert.equal(finds, 1, 'and nothing is looked at');
+  assert.match(shim(), /\/usr\/bin\/python3/);
+  clock += 1;
+  assert.equal(lookup(), pinned, 'a minute later: the hit');
+  assert.equal(finds, 2);
+  assert.ok(shim().includes(`exec "${path.posix.join(pinned, 'python3')}"`), `the shim now runs the pinned python: ${shim()}`);
+  clock += 10 * 60_000;
+  placed = false;
+  assert.equal(lookup(), pinned, 'a hit is kept');
+  assert.equal(finds, 2);
+  assert.deepEqual(logs.map((l) => l.replace(/ \(.*/, '')), ["python: the agents' pinned python is not placed here yet", 'python: agents run the pinned python ' + V + ' in ' + pinned], 'the miss once, the hit once');
+  // A hit at the first look calls no rewrite; a lateHit that throws is logged and the hit stands.
+  let rewrites = 0;
+  const first = agentPythonLookup(() => 'X', { lateHit: () => rewrites++ });
+  assert.equal(first(), 'X');
+  assert.equal(rewrites, 0);
+  let n = 0;
+  const bad = agentPythonLookup(() => (n++ ? 'Y' : undefined), { recheckMs: 0, log: (l) => logs.push(l), lateHit: () => { throw new Error('boom'); } });
+  assert.equal(bad(), undefined);
+  assert.equal(bad(), 'Y');
+  assert.match(logs.at(-1) ?? '', /rewriting the python shim .* failed \(boom\)/);
 });
