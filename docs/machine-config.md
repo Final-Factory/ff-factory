@@ -24,7 +24,11 @@ possible"): what is not sizing here is the same code on every worker, on every O
    1. reads the file and checks it may act on it (below); if not, it is **held**: one WARNING line says why, and
       daemon.json stays as it was, the update going on;
    2. sets daemon.json's chosen keys (`CONFIG_DAEMON_KEYS`) to the file's, and unsets the ones the file leaves out,
-      before the update's own flags apply, so a flag in the same update still wins. Each change is printed as
+      before the update's own flags apply, so a flag in the same update still wins. The update that turns enforce on
+      (its `machine_config enforce` over a daemon.json on warn) takes nothing from the file: daemon.json is kept and the
+      file takes it, each value the file differed on printed as `key: the file old -> new` (w7003). A file left from an
+      earlier enforce goes stale while warn writes nothing to it, and LothDesktop lost a `runnerEnvHeal` flag set under
+      warn when enforce came back on. Edit the file once enforce is on; the next update takes it. Each change is printed as
       `key: old -> new`. A value holding a secret-looking key (`voice`) is never taken from the file or written to it,
       and stays in daemon.json only;
    3. keeps the daemon.json it replaced as `daemon.json.machine-config-before` beside it (the recovery, below);

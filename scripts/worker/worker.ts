@@ -3406,7 +3406,9 @@ export async function machineConfigBefore(config: Record<string, unknown>, f: { 
   const ownerProblem = acted ? await machineConfigOwnerProblem(file, { platform, trustedSids: o.trustedSids }) : undefined;
   // w7076, warn stage, either mode: who else may write the file is said and holds nothing.
   const writers = read.state === 'read' ? await machineConfigWriters(file, { platform, trustedSids: o.trustedSids }) : undefined;
-  return { file, converge: convergeDaemonConfig({ daemon, id, platform, read, ownerProblem }), ...(writers ? { writers } : {}) };
+  // w7003: the update that turns enforce on (its flag, over a daemon.json not on enforce) keeps daemon.json; the file takes it.
+  const turnedOn = f.machineConfig === 'enforce' && machineConfigMode(config.machineConfig) !== 'enforce';
+  return { file, converge: convergeDaemonConfig({ daemon, id, platform, read, ownerProblem, turnedOn }), ...(writers ? { writers } : {}) };
 }
 
 /**
@@ -3467,6 +3469,10 @@ export function machineConfigBeforeLines(mc: { file: string; converge: MachineCo
 function machineConfigActLines(mc: { file: string; converge: MachineConfigConverge }): string[] {
   const c = mc.converge;
   if (c.held) return [`WARNING: machine config (w6949, enforce): ${mc.file} not acted on: ${c.held}. daemon.json is kept as it was; fix or remove the file, or set machine_update machine_config warn.`];
+  if (c.adopted) {
+    if (!c.adopted.length) return [`Machine config (w6949, enforce): turned on; daemon.json already matches ${mc.file}.`];
+    return [`Machine config (w6949, enforce): turned on, so daemon.json is kept and ${mc.file} takes its ${c.adopted.length} value(s) the file differs on (w7003):`, ...c.adopted.map((x) => `  ${x}`)];
+  }
   const kept = (c.kept ?? []).map((x) => `Machine config (w6949, enforce): ${x}.`);
   if (!c.changed.length) return [`Machine config (w6949, enforce): daemon.json already matches ${mc.file}${kept.length ? ' but for its fence' : ''}.`, ...kept];
   return [`Machine config (w6949, enforce): daemon.json takes ${c.changed.length} value(s) from ${mc.file} (the daemon.json before is kept until the update is seen through):`, ...c.changed.map((x) => `  ${x}`), ...kept];
