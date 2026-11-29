@@ -161,6 +161,8 @@ export interface LinkUpdateFlags {
   hostRestage?: 'warn' | 'on';
   /** The long-run route (w6367, machine/longRuns.ts), off, warn or on, any OS: daemon.json `longRuns`; unset: carried. A daemon that predates it ignores it. */
   longRuns?: 'off' | 'warn' | 'on';
+  /** w7013: daemon.json `runnerEnvHeal` (machine/runnerHeal.ts), off, warn or enforce, any OS; unset: carried. A daemon that predates it ignores it. */
+  runnerEnvHeal?: 'off' | 'warn' | 'enforce';
   /** w6378: daemon.json `liveRunGuard`, off or warn (the default): whether a sandbox trim, release or delete logs a WARNING when a run of its worker still lives; any OS; unset: carried. A daemon that predates it ignores it. */
   liveRunGuard?: 'off' | 'warn';
   /** w6599: daemon.json `readLog`, off or warn (the default): the worker read log, which records what workers open outside the work folder and refuses nothing; Windows only; unset: carried. A daemon that predates it ignores it. */
@@ -225,6 +227,12 @@ export type SignalName = 'turnEnd' | 'permission' | 'result' | 'ended' | 'rateLi
 export const MAIN_CLONE_NO_AGENTS = "a machine's main clone takes no agents (w536): give a sandbox";
 
 export type ToDaemon =
+  /**
+   * w7002, enforce: the portal's values for the machine config file's portal section (a person changed them on the portal,
+   * or the file leaves them out); null takes a key out. The daemon writes them only into a file its last trust check
+   * trusted (machine/machineConfig.ts writeMachineConfigPortal) and sends its report again. An older daemon ignores it.
+   */
+  | { type: 'machine_config_portal'; values: Record<string, unknown>; seq?: number }
   /**
    * First message after connecting: the portal's sessions on this machine and where their transcripts end.
    * `maxSessions` (its name kept so an older daemon still reads it, w536): the machine's agent cap, which the daemon

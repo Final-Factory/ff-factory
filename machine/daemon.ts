@@ -81,8 +81,9 @@ import { FileTail, defaultEventsFile } from '../server/maxEvents.ts';
 import { OutsideWatch, outsideWatchFile, readOutsideWatch } from './outsideWatch.ts';
 import { copyTree, removeTree, run } from '../server/proc.ts';
 import { agentClaude, probeBaseline } from './baseline.ts';
-import { machineConfigRecheckDelay, machineConfigTrust, readMachineConfigReport } from './machineConfig.ts';
+import { machineConfigRecheckDelay, machineConfigTrust, readMachineConfigReport, writeMachineConfigPortal } from './machineConfig.ts';
 import type { MachineBaseline } from '../shared/machineBaseline.ts';
+import { sanitizePortalWrite } from '../shared/machineConfig.ts';
 import { workerCopier, type WorkerCopy } from './workerCopy.ts';
 import { probeReadFenceWin } from './readFenceWin.ts';
 import { ensureGitBashTmp, keepGitBashTmp } from '../server/gitBashTmp.ts';
@@ -123,7 +124,7 @@ import type { MoveRescueReport } from '../server/moveRescue.ts';
 import { FfuSlotAutoSweep } from './ffuSlotAutoSweep.ts';
 import { agentNodePathDir, shimNode } from '../server/agentNode.ts';
 import { hasOwnGithub, holdKeychainLeg, judgeToolLeg, KEYCHAIN_MACH_SERVICES, keychainHeld, keychainHoldFile, machineGhEnv, machineGhToken, ownerReadDenied, ownerRunWiring, ownerSocketDenyArgs, ownerSocketPaths, ownerSocketProbeTargets, ownerToolLegs, PROBE_KEYCHAIN_ITEM, sayOwnerRules, sayOwnerLabels, ownerLabelTargets, ownerLabelMode, ghLoginStorage, machineGhStatusEnv, ghLoginToFile, ghLoginToKeyring, realGhRun, OWNER_GH_MOVED_NOTE, workerGhConfigDir, type ToolLegVerdict } from './ownerSecrets.ts';
-import { installPythonShim, trustedGh } from './evidenceGate.ts';
+import { installPythonShim, trustedGh, useDaemonGh } from './evidenceGate.ts';
 import { ghAppPaths, ghAppRunEnv, ghAppSessionSetup, installGhAppShims, refreshSessionTokens, sessionTokensDir, writeGhAppTokens, type GhAppSetup } from './ghApp.ts';
 import { fetchAttachment, fetchAttachments, publishAttachmentFromMachine } from './attachments.ts';
 import { prepareInbox } from '../server/attachments.ts';
@@ -170,8 +171,8 @@ import { SteamStarter, realSteamStartDeps, steamStartMsgProblem, type SteamStart
 import { DaemonRpc, RpcRefused, legacyRpcInfoFile, loadRpcKey, makeToken, rpcInfoFile, rpcKeyFile, RPC_ENV, TOKEN_ENV, type RpcHandler } from './daemonRpc.ts';
 import { BenchProxy } from './benchProxy.ts';
 import { MEDIUM_AGENT_VAR, fixUserPath, planMediumCaches, planMediumFolders, type MediumCaches, type MediumCachesMode, type MediumFolders, type MediumFoldersMode } from './mediumFolders.ts';
-import { UvCachePruner, applyMediumUvToolDir, findUv, pinnedUv, mediumUvCacheDir, mediumUvCacheFor, runQuiet, runQuietEnv, sandboxUvEnv, seedCargoHome, warmUvCache, workerCargoHome, workerCargoHomeDir, workerDeterminismAuditDir, workerToolCacheEnv, workerUvCacheDir } from './sharedCaches.ts';
-import { PINNED_UV } from '../server/uvGhPin.ts';
+import { UvCachePruner, applyMediumUvToolDir, findUv, pinnedGh, pinnedUv, mediumUvCacheDir, mediumUvCacheFor, runQuiet, runQuietEnv, sandboxUvEnv, seedCargoHome, warmUvCache, workerCargoHome, workerCargoHomeDir, workerDeterminismAuditDir, workerToolCacheEnv, workerUvCacheDir } from './sharedCaches.ts';
+import { PINNED_GH, PINNED_UV } from '../server/uvGhPin.ts';
 import { DISK_CRITICAL_GB_DEFAULT, machinePlatformOf, priorityRank, type AttachmentRef, type BenchPriority, type FfuSlotsReport, type CompactionTrigger, type HostHealth, type HostStats, type NoTimedRuns, type TimedAskMark, type PersonPlayReport, type SandboxPoolSettings, type SessionInfo, type TranscriptEvent } from '../shared/types.ts';
 import { isMainModule } from './isMain.ts';
 
@@ -2519,8 +2520,11 @@ export class Daemon {
       this.timers.push(setInterval(loopLabel('timer trayState', () => this.trayState()), 30_000));
     } else this.pause.setTray(process.platform === 'win32' ? 'off (daemon.json tray)' : 'none (Windows only)');
     // The machine's gh login and its token's scopes (w1463): read now, every 30 minutes, and when gh's hosts file changes.
+    // w7004 step 4: decide the pinned gh now, so every gh the daemon runs from here on is the same one (trustedGh too).
+    const pinnedGhExe = this.pinnedGhDecision();
     if (this.probes.gh) {
-      this.ghLogin = new GhLoginWatch({ run: this.probes.gh, look: () => lookHostsFile(), now: () => new Date(), send: (gh) => this.send({ type: 'gh_login', gh }), log: (line) => log(line) });
+      const probe = this.probes.gh;
+      this.ghLogin = new GhLoginWatch({ run: (cmd, args, o) => probe(cmd === 'gh' && pinnedGhExe ? pinnedGhExe : cmd, args, o), look: () => lookHostsFile(), now: () => new Date(), send: (gh) => this.send({ type: 'gh_login', gh }), log: (line) => log(line) });
       this.timers.push(setInterval(loopLabel('timer ghLogin.tick', () => void this.ghLogin!.tick()), GH_LOOK_EVERY_MS));
       void this.ghLogin.tick();
     }
@@ -3288,12 +3292,46 @@ export class Daemon {
     try {
       const r = readMachineConfigReport({ configFile: this.cfg.configFile, root: this.cfg.root, home: HOME, trust: this.mcTrust });
       if (recheck && r.mode === 'enforce' && r.held === 'not checked yet') this.checkMachineConfigTrust();
-      return r;
+      return { ...r, ...(this.mcWriteError ? { writeError: this.mcWriteError } : {}), ...(this.mcPortalSeq !== undefined ? { portalSeq: this.mcPortalSeq } : {}) };
     } catch (e) {
       log(`machine config (w6949): ${(e as Error).message}`);
       return undefined;
     }
   }
+
+  /** w7002: why the portal's last values were not written into the file (machine_config_portal), sent in the report. */
+  private mcWriteError?: string;
+  /** w7002 review 4: the seq of the last machine_config_portal this daemon is done with, sent in the report. */
+  private mcPortalSeq?: number;
+
+  /**
+   * w7002, enforce: the portal's values into the file's portal section (writeMachineConfigPortal), then the file checked
+   * again at once (its new stamp is this write's), which sends the report; one not written says why in the report.
+   */
+  private writePortalConfig(values: Record<string, unknown>, seq: number | undefined, retried = false) {
+    const why = writeMachineConfigPortal({ configFile: this.cfg.configFile, home: HOME, trust: this.mcTrust, values });
+    this.mcWriteError = why;
+    // A file changed since its check (an update's own write lands after the daemon's hello check): written once more when
+    // the check this starts trusts it, not ten minutes later at the portal's resend (w7002 re-review 3).
+    this.mcPendingWrite = why && !retried && /changed since its check/.test(why) ? { values, seq, at: Date.now() } : undefined;
+    if (!this.mcPendingWrite && seq !== undefined) this.mcPortalSeq = seq;
+    log(why ? `machine config (w7002): the portal's ${Object.keys(values).join(', ')} not written into the file: ${why}` : `machine config (w7002): wrote the portal's ${Object.keys(values).join(', ')} into the file`);
+    clearTimeout(this.mcTrustTimer);
+    this.mcTrustTimer = undefined;
+    this.mcTrustFailures = 0;
+    // A check already running reads the new stamp as a changed file and checks again after 5 seconds.
+    if (!this.mcTrustRunning) this.checkMachineConfigTrust();
+    if (why) {
+      const r = this.machineConfigReport(false);
+      if (r) this.send({ type: 'machine_config', machineConfig: r });
+    }
+  }
+
+  /**
+   * The portal's values a stale stamp refused, written once more after the next trusted check (writePortalConfig), within
+   * 2 minutes only: a later one may be older than a person's next change, which the portal sends again itself (w7002 review 3).
+   */
+  private mcPendingWrite?: { values: Record<string, unknown>; seq: number | undefined; at: number };
 
   /** w7002: the last trust check of the machine config file (machineConfigTrust), and whether one runs. */
   private mcTrust?: { held?: string; stamp: string };
@@ -3320,6 +3358,18 @@ export class Daemon {
       .catch((e) => log(`machine config (w7002): the trust check failed: ${(e as Error).message}`))
       .finally(() => {
         this.mcTrustRunning = false;
+        const pending = this.mcPendingWrite;
+        if (pending && Date.now() - pending.at > 2 * 60_000) {
+          this.mcPendingWrite = undefined;
+          if (pending.seq !== undefined) this.mcPortalSeq = pending.seq;
+          this.mcWriteError = 'the file changed since its check and was not trusted again within 2 minutes';
+          const r = this.machineConfigReport(false);
+          if (r) this.send({ type: 'machine_config', machineConfig: r });
+        } else if (pending && again === undefined && this.mcTrust && !this.mcTrust.held && !this.stopped) {
+          this.mcPendingWrite = undefined;
+          this.writePortalConfig(pending.values, pending.seq, true);
+          return;
+        }
         if (again !== undefined && !this.stopped) {
           this.mcTrustTimer = setTimeout(() => {
             this.mcTrustTimer = undefined;
@@ -3632,7 +3682,10 @@ export class Daemon {
     // decision as the Unity MCP's uvx and the prune: agents' own `uv run` shares the cache that prune empties of other uv
     // versions' buckets. With none placed yet, the computer's uv on PATH, as before.
     const uvDir = this.pinnedUvDecision() && path.dirname(this.pinnedUvDecision()!.uv);
-    const first = [this.slotBin, agentNodePathDir(this.cfg.root), uvDir].filter((d): d is string => !!d);
+    // w7004 step 4: and the pinned gh's folder (tools\gh\bin, the daemon's gh-<version>/bin), the one the gh-app shim's
+    // findRealGh, ff-pr and agents' shells then find first. With none placed yet, the computer's gh on PATH, as before.
+    const ghExe = this.pinnedGhDecision();
+    const first = [this.slotBin, agentNodePathDir(this.cfg.root), uvDir, ghExe && path.dirname(ghExe)].filter((d): d is string => !!d);
     if (first.length) {
       // Windows keeps it as "Path": the same key, or the agent would get two.
       const key = Object.keys(process.env).find((k) => k.toUpperCase() === 'PATH') ?? 'PATH';
@@ -4636,6 +4689,21 @@ export class Daemon {
     });
   }
   private pinnedUvMemo?: { uv: string; uvx: string } | null;
+  private pinnedGhMemo?: string | null;
+  /**
+   * w7004 step 4: the gh this daemon process and its agents run, decided once (sharedCaches.ts pinnedGh) and logged: the
+   * pinned gh once it is placed, else the computer's, as before. It also becomes trustedGh's answer here (useDaemonGh).
+   */
+  private pinnedGhDecision(): string | undefined {
+    if (this.pinnedGhMemo === undefined) {
+      let why = 'not found';
+      const found = pinnedGh(this.cfg.root, appDirOfConfig(this.cfg), process.platform, { why: (w) => (why = w) });
+      this.pinnedGhMemo = found ?? null;
+      useDaemonGh(found);
+      log(found ? `gh: the pinned gh ${PINNED_GH.version} at ${found} (w7004)` : `gh: the pinned gh is not placed here yet (${why}); keeping the gh on PATH`);
+    }
+    return this.pinnedGhMemo ?? undefined;
+  }
   /**
    * w7004 step 3b: the pinned uv 0.13.10 (sharedCaches.ts pinnedUv) every use of uv here runs, or undefined for the computer's
    * own (findUv, the server's own uvx). Decided once, at the first use, and kept for the life of the process: the pinned copy
@@ -5259,8 +5327,10 @@ export class Daemon {
     const loud = (why: string) => log(`worker integrity: WARNING gh cannot authenticate for Low workers (${why}): ff-pr push, gh pr create and git push fail in every sandbox until it does (w5430). Log gh in as this machine's user (gh auth login), or set GH_CONFIG_DIR for the daemon.`);
     try {
       if (!gh) return loud(`no gh login here: no GH_CONFIG_DIR and no hosts.yml under ${process.env.APPDATA ?? '%APPDATA%'}\\GitHub CLI`);
-      const where = await exec('where.exe', ['gh'], { timeoutMs: 30_000 });
-      const exe = where.code === 0 ? where.stdout.split(/\r?\n/).map((l) => l.trim()).find((l) => /\.exe$/i.test(l)) : undefined;
+      // w7004 step 4: the pinned gh agents run, once it is placed; else the first gh.exe on the daemon's PATH.
+      const pinned = this.pinnedGhDecision();
+      const where = pinned ? undefined : await exec('where.exe', ['gh'], { timeoutMs: 30_000 });
+      const exe = pinned ?? (where?.code === 0 ? where.stdout.split(/\r?\n/).map((l) => l.trim()).find((l) => /\.exe$/i.test(l)) : undefined);
       if (!exe) return loud("gh is not on the daemon's PATH");
       const copy = await this.lowMakeAsync(exe);
       if (!copy) return loud('no Low copy of gh to test with');
@@ -6066,6 +6136,20 @@ export class Daemon {
 
   private onMessage(msg: ToDaemon) {
     switch (msg.type) {
+      case 'machine_config_portal': {
+        const values = sanitizePortalWrite(msg.values);
+        const seq = typeof msg.seq === 'number' && Number.isFinite(msg.seq) ? msg.seq : undefined;
+        if (values) this.writePortalConfig(values, seq);
+        else {
+          log('machine config (w7002): the portal\'s values were not written: none is a portal key within its bounds');
+          if (seq !== undefined) {
+            this.mcPortalSeq = seq;
+            const r = this.machineConfigReport(false);
+            if (r) this.send({ type: 'machine_config', machineConfig: r });
+          }
+        }
+        return;
+      }
       case 'outside_watch': {
         const file = outsideWatchFile(appDirOfConfig(this.cfg));
         try {

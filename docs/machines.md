@@ -860,10 +860,10 @@ portal setting, never a hand edit on one machine.
 portal's record and per-machine settings, its holds) are to live in one `machine.json` at the OS's config place, outside
 the ffw root: docs/machine-config.md. list_machines adds `machine config (w6949, warn only): ...` where the daemon or the
 portal is off that file, and names the drift above that the file does not hold. A machine whose daemon.json says
-`machineConfig: enforce` shows `machine config (w7002, enforce; the portal changes nothing yet): ...` instead. Once its
-daemon has checked the file (the fence on, a trusted owner, its own id), that line says what the portal would take from
-the file (`the portal would take from the file: maxUnity 3 -> 2`), what it keeps as its own (out of its bounds) and what
-it would write into the file. Until the file is checked, or when it is held, the line shows the drift and `the portal
+`machineConfig: enforce` shows `machine config (w7002, enforce): ...` instead. Once its daemon has checked the file (the
+fence on, a trusted owner, its own id), the portal takes the file's values and sends the daemon a person's changes to
+write into the file, and that line says what it took (`the portal took from the file: maxUnity 3 -> 2`), what it keeps as
+its own (out of its bounds), what the file gets and why a write was not made. Until the file is checked, or when it is held, the line shows the drift and `the portal
 takes nothing from the file: <why>` (docs/machine-config.md, "The portal's values").
 
 **The daemon's node (w6603).** Each OS has one node its daemon runs on, `PINNED_DAEMON_NODE` in
@@ -1835,14 +1835,20 @@ takes such work".
   so once and tries again after `LIGHT_RETRY_MS` (6 h). A game sandbox is never deleted or recreated by any of this.
 - **Workers that left a folder id (w6993).** A folder id is reused (the first free one), and the store keeps every worker
   it ever had under that id: lothdesktop/agent2's sweep line on 2026-11-29 named 19. A worker released from an earlier
-  folder of the id (`placeReleased`; a worker placed in a folder has it cleared) left it, but under today's rule its
-  reopened work still keeps the current folder from being deleted. `lightSweepLeft` (set_app_config, owner-only, read
-  live) decides:
-  - `"warn"` (unset) keeps today's rule. It journals, once per folder, `place again: would delete the light agent
-    folder <machine>/<id> (lightSweepLeft "warn", w6993): only workers that left it hold it: <ids>`.
-  - `"on"` deletes such a folder. The daemon's unpushed-work refusal still applies. A left worker that is live, not
-    stopped, asking, or has a check-in or queued message ahead still holds the folder (`leftLightFolder`).
-  - `"off"` is today's rule without the line: the recovery switch.
+  folder of the id (`placeReleased`; a worker placed in a folder has it cleared) left it. Its reopened work resumes in a
+  new folder (seat(), toLight), never in a folder being deleted or one made after it left (`madeAfter`). `lightSweepLeft`
+  (set_app_config, owner-only, read live) decides:
+  - `"on"` (unset, since w7077) deletes such a folder. The daemon's unpushed-work refusal still applies. A left worker
+    that is live, not stopped, asking, or has a check-in or queued message ahead still holds the folder
+    (`leftLightFolder`). The deletes are journalled as `deleting the light agent folder <machine>/<id>: ... or left it
+    earlier with work open elsewhere (<ids>; lightSweepLeft "on", w6993)`.
+  - `"warn"` keeps the folder and journals, once per folder, `place again: would delete the light agent folder
+    <machine>/<id> (lightSweepLeft "warn", w6993): only workers that left it hold it: <ids>`. It is the way back:
+    an owner sets it with set_app_config, nobody at the machine. A value the portal does not know reads as `"warn"`.
+  - `"off"` keeps the folder with no line.
+  - Warn mode ran from 19:05Z to the w7077 merge on 2026-11-29 and journalled no folder at all. In that hour the sweep
+    deleted over 20 folders by the rule above it (every worker stopped with its work over): a folder held only by
+    workers that left it is rare.
 
   A released worker resumes in its own folder (`seat`) only while it is the folder it left: never one the sweep is
   deleting (`dropping`), whose files would go with it, and never one made after the worker was released

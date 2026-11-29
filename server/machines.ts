@@ -1,6 +1,6 @@
 import { noteBench, recentPlayers, type PlayerSeen } from './crashHolds.ts';
 import { sanitizeBaseline } from '../shared/machineBaseline.ts';
-import { SANDBOX_LIMIT_BOUNDS, sanitizeMachineConfigReport, storedMachineDir } from '../shared/machineConfig.ts';
+import { PORTAL_KEY_HOMES, portalConfigSync, samePortalValue, SANDBOX_LIMIT_BOUNDS, sanitizeMachineConfigReport, storedMachineDir, type PortalConfigSync } from '../shared/machineConfig.ts';
 import { MACHINE_ID, dropStagedToken, enrolledMachines, issueMachineToken, machineTokensFile, promoteStagedToken, readMachineTokens, revokeMachineToken, stageMachineToken, stagedKey, tokenSha } from './machineTokens.ts';
 import { JoinCodes, checkJoinLimits, joinRefusal, machineJoinsFile, type JoinLimits } from './machineJoin.ts';
 import fs from 'node:fs';
@@ -719,6 +719,147 @@ export class MachineManager {
       cleanup: this.cleanupFor?.(m.id),
     };
     return Object.fromEntries(Object.entries(v).filter(([, x]) => x !== undefined));
+  }
+
+  /**
+   * w7002: sets machine `id`'s config.json machines value `key` (personPlay, activityPause, cleanup) to the file's (set by
+   * server/index.ts, through setAppConfig and its bounds); throws as setAppConfig does.
+   */
+  setMachineAppConfig?: (id: string, key: 'personPlay' | 'activityPause' | 'cleanup', value: Record<string, unknown>) => void;
+  /** w7002: each machine's last write sent to its file, so one its daemon did not make is sent again at most every 10 minutes. */
+  private mcWrites = new Map<string, { json: string; at: number }>();
+  /**
+   * w7002 review 3, 4: each machine's writes to its file its daemon is not done with yet (the report's portalSeq is below
+   * the last one's seq), for 15 minutes after the last at most. Until it is, those keys are the portal's: the file may show an
+   * older write of its own, which a person has changed since. Once it is, a key the file shows as sent is the agreement.
+   * A daemon that sends no portalSeq (an older one) is done with a key once its file shows the value.
+   */
+  private mcSent = new Map<string, { seq: number; at: number; values: Map<string, unknown[]> }>();
+  private mcSeq = 0;
+  /** w7002 review P2-1: a write not yet in the file is sent again after its 10 minutes while the machine stays connected. */
+  private mcRetry = new Map<string, NodeJS.Timeout>();
+  /** w7002: each enforcing machine's last pass (portalConfigSync), for list_machines. */
+  readonly mcSyncs = new Map<string, PortalConfigSync>();
+
+  /**
+   * w7002, enforce: machine `m`'s portal values and its config file made one, when its daemon trusts the file
+   * (portalConfigSync): the portal takes what changed in the file, and its own values a person changed (or the file leaves
+   * out) go to the daemon, which writes them into the file (machine_config_portal). Any other machine is left as it is.
+   * Returns whether a record value the daemon's pool runs by changed (the caller sends it a welcome).
+   */
+  syncMachineConfig(m: Machine, again = true): boolean {
+    const r = m.info?.machineConfig;
+    if (!r || r.mode !== 'enforce' || r.trusted !== true || r.state !== 'ok' || !r.portal) return false;
+    // The portal's own writes (mcSent): the ones the daemon is done with and its file shows are the agreement; the rest
+    // are still the portal's.
+    let base = m.machineConfigBase;
+    const sent = this.mcSent.get(m.id);
+    if (sent) {
+      // Any value the portal sent for a key since the last agreement may be the one the file shows: an earlier write can land
+      // and a later one fail (w7002 review 5).
+      const done = (r.portalSeq !== undefined && r.portalSeq >= sent.seq) || Date.now() - sent.at > 15 * 60_000;
+      for (const [k, vs] of sent.values) {
+        const fileOf = r.portal ?? {};
+        const i = vs.findIndex((v) => (v === null ? fileOf[k] === undefined : samePortalValue(k, fileOf[k], v)));
+        if (i < 0 && !done) continue;
+        if (i >= 0) {
+          base = { ...(base ?? {}) };
+          if (vs[i] === null) delete base[k];
+          else base[k] = r.portal[k];
+        }
+        // The values sent after the one shown are still on their way until the daemon is done (w7002 review 5, delta).
+        if (done || i === vs.length - 1) sent.values.delete(k);
+        else sent.values.set(k, vs.slice(i + 1));
+      }
+      if (!sent.values.size) this.mcSent.delete(m.id);
+    }
+    const pending = [...(this.mcSent.get(m.id)?.values.keys() ?? [])];
+    // A root install's sandbox count is its installer's (adoptLayout, setRootSettings): it goes into the file, never back.
+    const s = portalConfigSync(r.portal, this.configValuesOf(m), base, { dropped: r.dropped, installOwned: m.root ? ['maxSandboxes'] : [], pending });
+    const rec = m as unknown as Record<string, unknown>;
+    let repool = false;
+    for (const t of s.plan.take) {
+      const home = PORTAL_KEY_HOMES[t.key as keyof typeof PORTAL_KEY_HOMES];
+      if (home === 'record') {
+        if (t.to === undefined) delete rec[t.key];
+        else rec[t.key] = t.to;
+        repool = true;
+      } else if (home === 'appConfig') {
+        try {
+          this.setMachineAppConfig?.(m.id, t.key as 'personPlay' | 'activityPause' | 'cleanup', t.to as Record<string, unknown>);
+          // The daemon runs by them: sent now, as set_app_config sends them, not at its next connect (w7002 review P1-2).
+          // personPlay goes with its bench priorities every minute.
+          if (t.key === 'activityPause') this.pushActivityConfig(m.id);
+          if (t.key === 'cleanup') {
+            const c = this.cleanupFor?.(m.id);
+            if (c) this.post(m.id, { type: 'cleanup_config', config: c }, false);
+          }
+        } catch (e) {
+          // Not taken: the agreement stays where it was, so the next report tries again.
+          console.log(`machine config (w7002): ${m.id}'s ${t.key} from its file was not set: ${(e as Error).message}`);
+          if (m.machineConfigBase && t.key in m.machineConfigBase) s.base[t.key] = m.machineConfigBase[t.key];
+          else delete s.base[t.key];
+        }
+      }
+    }
+    // A take the portal could not hold as the file has it (personPlay's `who`, filled in by the config's defaults) keeps the
+    // file's value as the agreement, so a second pass at once writes what the portal holds into the file, and the two agree
+    // from then on (w7002 review 3; making the portal's value the agreement took it again on every report).
+    const now = this.configValuesOf(m);
+    const unheld = s.plan.take.some((t) => !samePortalValue(t.key, now[t.key], t.to));
+    if (s.plan.take.length) console.log(`machine config (w7002): ${m.id} took ${s.plan.take.map((t) => t.key).join(', ')} from its file`);
+    m.machineConfigBase = s.base;
+    this.store.putMachine(m);
+    this.mcSyncs.set(m.id, s);
+    const json = JSON.stringify(s.write);
+    if (json === '{}') this.mcWrites.delete(m.id);
+    const last = this.mcWrites.get(m.id);
+    const due = last && last.json === json ? last.at + 10 * 60_000 - Date.now() : 0;
+    if (json !== '{}' && due <= 0 && this.links.has(m.id)) {
+      this.mcWrites.set(m.id, { json, at: Date.now() });
+      // A seq from the clock: a restarted portal's next is still above any its daemon is done with.
+      const seq = (this.mcSeq = Math.max(Date.now(), this.mcSeq + 1));
+      // Its 15 minutes count from the last new value, not from a resend of the same ones.
+      const was = this.mcSent.get(m.id);
+      const out = was?.values ?? new Map<string, unknown[]>();
+      let fresh = !was;
+      for (const [k, v] of Object.entries(s.write)) {
+        // Every send in order, repeats included ([3, 4, 3]): a report matches its first, and what was sent after it still waits.
+        // A resend of the same last value adds nothing (w7002 review 5, delta 2).
+        const vs = out.get(k) ?? [];
+        if (!vs.length || JSON.stringify(vs[vs.length - 1]) !== JSON.stringify(v)) {
+          vs.push(v);
+          fresh = true;
+        }
+        out.set(k, vs.slice(-20));
+      }
+      this.mcSent.set(m.id, { seq, at: fresh || !was ? Date.now() : was.at, values: out });
+      this.post(m.id, { type: 'machine_config_portal', values: s.write, seq }, false);
+      console.log(`machine config (w7002): ${m.id}'s file gets the portal's ${Object.keys(s.write).join(', ')}`);
+    } else if (json !== '{}' && this.links.has(m.id) && !this.mcRetry.has(m.id)) {
+      const timer = setTimeout(() => {
+        this.mcRetry.delete(m.id);
+        this.machineConfigChanged(m.id);
+      }, due + 1000);
+      timer.unref?.();
+      this.mcRetry.set(m.id, timer);
+    }
+    if (unheld && again) {
+      const second = this.syncMachineConfig(m, false);
+      // list_machines still says what the first pass took.
+      const s2 = this.mcSyncs.get(m.id);
+      if (s2) s2.plan.take = [...s.plan.take, ...s2.plan.take];
+      return second || repool;
+    }
+    return repool;
+  }
+
+  /** w7002: after a person changed machine values on the portal (one machine, or every machine), their files get them. */
+  machineConfigChanged(id?: string) {
+    for (const m of this.list()) {
+      if (id !== undefined && m.id !== id) continue;
+      if (this.syncMachineConfig(m)) this.links.get(m.id)?.ws.send(JSON.stringify(this.welcomeOf(m) satisfies ToDaemon));
+    }
   }
 
   /** w1894: machine `id`'s config machines.personPlay, sent with its bench priorities (set by server/index.ts). */
@@ -2071,6 +2212,8 @@ export class MachineManager {
       ...(opts.playOnly !== undefined ? { playOnly: opts.playOnly } : {}),
     });
     this.store.putMachine(m);
+    // w7002: an enforcing machine's file gets what a person changed here.
+    this.syncMachineConfig(m);
     this.links.get(m.id)?.ws.send(JSON.stringify(this.welcomeOf(m) satisfies ToDaemon));
     return m;
   }
@@ -2641,6 +2784,8 @@ export class MachineManager {
 
   /** Wire a connected daemon (exported for tests: any WebSocket works). */
   attach(id: string, ws: WebSocket, hash?: string) {
+    // w7002: a write sent on a link this one replaces may be lost with it (its close skips detach); the hello sends it again.
+    this.mcWrites.delete(id);
     const old = this.links.get(id);
     if (old) old.ws.close(4000, 'replaced by a newer connection');
     const link: { ws: WebSocket; lastPong: number; since: number; hash?: string } = { ws, lastPong: Date.now(), since: Date.now(), ...(hash ? { hash } : {}) };
@@ -2719,6 +2864,10 @@ export class MachineManager {
 
   private detach(id: string) {
     this.links.delete(id);
+    // w7002: a write sent on this link may be lost with it; the next hello sends it again.
+    this.mcWrites.delete(id);
+    clearTimeout(this.mcRetry.get(id));
+    this.mcRetry.delete(id);
     this.census.forget(id);
     this.hellos.delete(id);
     this.voices.delete(id);
@@ -2847,7 +2996,9 @@ export class MachineManager {
         const machineConfig = sanitizeMachineConfigReport((msg.info as { machineConfig?: unknown } | undefined)?.machineConfig);
         Object.assign(m, { info: msg.info ? { ...msg.info, baseline, machineConfig } : msg.info, home: msg.home || m.home, platform, daemonStopped: undefined, relocatedTo: undefined, awaitingInstall: undefined });
         // A worker root install (w513): its folders; a pool folder that changed goes back to it at once.
-        const repool = msg.layout ? adoptLayout(m, msg.layout) : leaveRoot(m);
+        const relaid = msg.layout ? adoptLayout(m, msg.layout) : leaveRoot(m);
+        // w7002: an enforcing file the daemon already trusts (a reconnect) is taken now, after the install's own values.
+        const repool = this.syncMachineConfig(m) || relaid;
         this.store.putMachine(m);
         if (repool) this.links.get(id)?.ws.send(JSON.stringify(this.welcomeOf(m) satisfies ToDaemon));
         // Its owner's pause (w1532): a daemon before it sends none, and its machine is never paused.
@@ -3099,6 +3250,7 @@ export class MachineManager {
         if (!m.info || !machineConfig) return;
         m.info = { ...m.info, machineConfig };
         this.store.putMachine(m);
+        if (this.syncMachineConfig(m)) this.links.get(id)?.ws.send(JSON.stringify(this.welcomeOf(m) satisfies ToDaemon));
         return;
       }
       case 'self_update_offer': {

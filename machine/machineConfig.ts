@@ -1,5 +1,6 @@
 // The daemon's read of its machine config (w6949, warn stage; shared/machineConfig.ts, docs/machine-config.md): the file
-// at the OS's config place against daemon.json as written (not the daemon's derived defaults); the daemon only reads.
+// at the OS's config place against daemon.json as written (not the daemon's derived defaults). It writes only the file's
+// portal section, on the portal's word, into a file it trusts (w7002, writeMachineConfigPortal).
 // The enforce stage's half is the updater's (scripts/worker/worker.ts, scripts/worker/linkJob.ts): the file's read, its
 // owner check, its write, and the daemon.json kept for the put-back.
 
@@ -7,7 +8,7 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { convergeDaemonConfig, machineConfigMode, machineConfigPath, machineConfigReport, workerFenceOf, type MachineConfig, type MachineConfigRead, type MachineConfigReport } from '../shared/machineConfig.ts';
+import { convergeDaemonConfig, machineConfigMode, machineConfigPath, machineConfigReport, parseMachineConfig, portalSectionAfter, workerFenceOf, type MachineConfig, type MachineConfigRead, type MachineConfigReport } from '../shared/machineConfig.ts';
 
 const execFileP = promisify(execFile);
 
@@ -200,9 +201,42 @@ export function windowsOwnerProblem(out: string, trustedSids: string[] = []): st
 }
 
 /**
+ * w7002, enforce: the portal's values (sanitizePortalWrite's) written into the file's portal section, the rest of the file
+ * as it is. Only into a file the daemon's last trust check (`trust`) trusted, read at that check's stamp: a file changed
+ * since may be another account's, and the daemon's write would make it its own. Returns why it was not written, else
+ * undefined.
+ */
+export function writeMachineConfigPortal(o: { configFile?: string; home: string; trust?: { held?: string; stamp: string }; values: Record<string, unknown>; platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; file?: string }): string | undefined {
+  const platform = o.platform ?? process.platform;
+  const file = o.file ?? machineConfigPath(platform, o.env ?? process.env, o.home);
+  const daemon = rawDaemonJson(o.configFile);
+  if (machineConfigMode(daemon.machineConfig) !== 'enforce') return 'daemon.json machineConfig is not enforce';
+  if (!o.trust) return 'the file is not checked yet';
+  if (o.trust.held) return o.trust.held;
+  const changed = 'the file changed since its check (it is checked again first)';
+  if (trustStamp(file, daemon, platform) !== o.trust.stamp) return changed;
+  let text: string;
+  try {
+    text = fs.readFileSync(file, 'utf8');
+  } catch (e) {
+    return (e as Error).message.split(/\r?\n/)[0];
+  }
+  if (trustStamp(file, daemon, platform) !== o.trust.stamp) return changed;
+  const p = parseMachineConfig(text);
+  if ('error' in p) return p.error.slice(0, 160);
+  try {
+    writeMachineConfigFile(file, { ...p.config, portal: portalSectionAfter(p.config.portal ?? {}, o.values) });
+  } catch (e) {
+    return (e as Error).message.split(/\r?\n/)[0];
+  }
+  return undefined;
+}
+
+/**
  * Writes the file whole (a temp file renamed over it), its folder made first; on macOS and Linux writable by its owner only.
  * A file already holding these bytes is left alone (unless `always`: a seed, whose owner was never checked), so its
- * modified time says when its bytes last changed (w7038). Returns whether it wrote.
+ * modified time says when its bytes last changed (w7038). Returns whether it wrote. A refused replace (w7002 re-review)
+ * leaves no temp file behind.
  */
 export function writeMachineConfigFile(file: string, config: MachineConfig, o: { always?: boolean } = {}): boolean {
   const text = `${JSON.stringify(config, null, 2)}\n`;
@@ -214,8 +248,17 @@ export function writeMachineConfigFile(file: string, config: MachineConfig, o: {
   const dir = path.dirname(file);
   fs.mkdirSync(dir, { recursive: true, mode: 0o755 });
   const tmp = path.join(dir, `.machine.json.${process.pid}.tmp`);
-  fs.writeFileSync(tmp, text, { mode: 0o644 });
-  fs.renameSync(tmp, file);
+  try {
+    fs.writeFileSync(tmp, text, { mode: 0o644 });
+    fs.renameSync(tmp, file);
+  } catch (e) {
+    try {
+      fs.rmSync(tmp, { force: true });
+    } catch {
+      // the write's own error is the one to say
+    }
+    throw e;
+  }
   return true;
 }
 

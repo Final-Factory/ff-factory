@@ -2,9 +2,9 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { agentUvDir, pinnedUvReady } from '../server/agentUvGh.ts';
+import { agentGhDir, agentUvDir, pinnedGhReady, pinnedUvReady } from '../server/agentUvGh.ts';
 import { MEDIUM_CACHE_CHILD } from '../server/claudeHome.ts';
-import { DAEMON_UV_FOLDER, PINNED_UV } from '../server/uvGhPin.ts';
+import { DAEMON_GH_FOLDER, DAEMON_UV_FOLDER, PINNED_GH, PINNED_UV } from '../server/uvGhPin.ts';
 
 /**
  * The machine's shared caches inside the worker install folder (w5281). Before it, every `uv run --with pillow ...` the
@@ -326,6 +326,38 @@ export function pinnedUv(
   const uvx = path.join(appDir, DAEMON_UV_FOLDER, 'uvx');
   const missing = [uv, uvx].filter((p) => !isFile(p));
   return missing.length ? no(`no file at ${missing.join(' or ')}`) : { uv, uvx };
+}
+
+/**
+ * w7004 step 4: the pinned gh the daemon and agents run, as pinnedUv: Windows `<root>\tools\gh\bin\gh.exe` only when
+ * pinnedGhReady's whole-tree stamp checks, Mac and Linux `<daemon folder>/gh-<version>/bin/gh` (tools.sh ff_gh_dir) when it is
+ * a file; else undefined, and `why` says why. Never throws.
+ */
+export function pinnedGh(
+  root: string | undefined,
+  appDir: string,
+  platform: NodeJS.Platform = process.platform,
+  d: { ready?: (root: string) => { ok: boolean; why: string }; isFile?: (p: string) => boolean; why?: (why: string) => void } = {},
+): string | undefined {
+  const no = (why: string) => {
+    d.why?.(why);
+    return undefined;
+  };
+  if (platform === 'win32') {
+    if (!root) return no('no worker root');
+    const r = (d.ready ?? ((x: string) => pinnedGhReady(x)))(root);
+    return r.ok ? path.win32.join(agentGhDir(root), 'bin', 'gh.exe') : no(r.why);
+  }
+  if (platform !== 'darwin' && platform !== 'linux') return no(`no pinned gh ${PINNED_GH.version} for ${platform}`);
+  const isFile = d.isFile ?? ((p: string) => {
+    try {
+      return fs.statSync(p, { throwIfNoEntry: false })?.isFile() === true;
+    } catch {
+      return false;
+    }
+  });
+  const gh = path.join(appDir, DAEMON_GH_FOLDER, 'bin', 'gh');
+  return isFile(gh) ? gh : no(`no file at ${gh}`);
 }
 
 /** The bytes `uv cache prune` says it removed ("Removed 67 files (527.2KiB)"), 0 when it removed nothing. */

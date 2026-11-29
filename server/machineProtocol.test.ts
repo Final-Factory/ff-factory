@@ -205,7 +205,13 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // older daemon never sends it). The hello's optional `moveRescueSave` (the second review, M2): a daemon without it is read at
 // "warn", and an older portal ignores it.
 // w7038 (no change): the daemon sends w7002's 'machine_config' also when its report changed since the last one sent.
-const DECIDED = { protocol: 9, fingerprint: '246838e3e0108b91' };
+// w7002 enforce (no bump): `machine_config_portal` { values } to the daemon (the portal's values for its machine config
+// file's portal section); an older daemon drops it (no default case): the portal still takes the file's values, and a person's
+// change stays in its record, shown as not yet in the file. The report's optional `writeError` is dropped by an older portal's sanitizer.
+// w7002 review 4 (no bump): machine_config_portal's optional `seq` and the report's optional `portalSeq` (the last one the
+// daemon is done with); an older daemon sends none, and the portal then counts a write done once the file shows it.
+// w6998 merged with w7002's enforce stage (no bump): both sets of optional fields above, together.
+const DECIDED = { protocol: 9, fingerprint: 'e5e94fbc6dc25421' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {

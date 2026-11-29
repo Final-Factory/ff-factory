@@ -64,7 +64,7 @@ const RESCUE_MAX_AGE_MS = 7 * 86_400_000;
 const LIVE_STATE = z.enum(WORK_LIVE_STATES as unknown as [WorkLiveState, ...WorkLiveState[]]);
 import { ROOT, branded, claudeAiConnectorsFor, configPath, privacyGuardsOn, projectBrief, projectOf, connectorEnv, ownerLine, pinnedVaultEntry, publicIdentityLine, publicIdentityOf, type Config, hostSoftFreeGB, type HostGuardConfig } from './config.ts';
 import { dryRun, refuseInDryRun } from './dryRun.ts';
-import { MachineRollout, timedRunText } from './machineRollout.ts';
+import { MachineRollout, ROLLOUT_LIMITS, timedRunText } from './machineRollout.ts';
 import { OWNER_ONLY_KEYS, SETTABLE_KEYS, readBackSetting, setAppConfig } from './appConfig.ts';
 import { bus, type Store } from './store.ts';
 import { branchProblem, slugify, withBaseRepoLock } from './sandboxes.ts';
@@ -1306,6 +1306,8 @@ export class Agents {
       },
       // w1596: a machine whose daemon updates over its own link is updated by the portal itself, not over ssh.
       linkUpdate: (id, flags) => (machines.canLink(id) ? machines.linkUpdate(id, { flags }) : undefined),
+      // w5616: the agent tools publish after an update that turns slotClaudeHome to warn or on, with the rollout's wait.
+      linkTools: (id) => (machines.canLink(id) ? machines.linkUpdate(id, { form: 'tools', timeoutMs: ROLLOUT_LIMITS.toolsLinkMs }) : undefined),
       linkProblem: (id) => machines.sshProblem(id),
       setRecordLimits: (id, limits) => void machines.deployMachine({ id, ...limits }),
     });
@@ -9030,6 +9032,7 @@ ${w.repo ?? ''}
             win_ci_first: z.enum(['off', 'warn', 'enforce']).optional().describe("action machine_update: w6110, Windows only: CI jobs go first on a Windows CI-first machine (machine/ciFirstWin.ts): warn (the default, and the recovery) only logs what the agents' processes take beside a CI job; enforce lowers the processes agents' tools start to BelowNormal while a job runs and raises them back when it is off or warn again; off stops it. Written as daemon.json winCiFirst; takes effect at the daemon's next start. Unset leaves it as it is."),
             shared_lock: z.enum(['off', 'warn', 'on']).optional().describe("action machine_update: the shared-cache lock (w5615, docs/worker-root.md \"Per-slot caches and the players broker\"): each sandbox gets its own copy-on-write clone of the tool caches (uv, pip, npm, NuGet, UPM, .NET, Playwright) and players are installed and launched by the daemon; warn changes the env and logs worker writes to the shared caches, players, seed and tools; on makes those read-only to workers. Unset: as daemon.json has it."),
             host_restage: z.enum(['warn', 'on']).optional().describe("action machine_update: w6305: what the daemon does with an idle agent whose host was adopted across a sharedLock switch (w6287, docs/worker-root.md \"After a sharedLock switch\"): warn (the default, and the recovery) logs one line per such host; on ends that agent between turns, never mid-turn, so its next message starts a new host on the new mode's cache paths and FF_PLAYER_BROKER. Written as daemon.json hostRestage; takes effect at the daemon's next start, which this update makes. Send on only with a person's go, after the warn lines of a real switch were read (lothsahn's lockout rule; docs/worker-root.md 4.4); warn needs none."),
+            runner_env_heal: z.enum(['off', 'warn', 'enforce']).optional().describe("action machine_update: w7013: the runner environment heal (machine/runnerHeal.ts): enforce restarts an idle runner whose live temp environment (TMPDIR/TEMP/TMP, DOTNET_EnableDiagnostics) differs from what the daemon wrote, once per value, at most 3 a day, never mid-job or under a load-gate hold; warn (the default) only logs it and is the way back; off looks at nothing. Written as daemon.json runnerEnvHeal, read at every look. Send enforce only with a person's go (lothsahn's lockout rule; docs/self-recovery.md); warn and off need none."),
             long_runs: z.enum(['off', 'warn', 'on']).optional().describe("action machine_update: w6367: the long-run route (machine/longRuns.ts) that starts a sanctioned long run (the nightly) outside its worker's agent host; warn (the default) logs and refuses so the caller starts it as before, on starts it, off refuses; warn or off is the way back, though off does not end runs already live (they end at their 20 h limit or by runs/stop). Written as daemon.json longRuns; takes effect at the daemon's next start, which this update makes. Send on only with a person's go (lothsahn's lockout rule; docs/worker-fence.md 'Long runs'); warn and off need none."),
             read_log: z.enum(['off', 'warn']).optional().describe("action machine_update: w6599: the worker read log, Windows only: warn (the default) records what workers open outside the work folder and not on its allowlist, refusing nothing; off runs no ETW session (the way back)."),
             slot_fence: z.enum(['off', 'warn', 'on']).optional().describe("action machine_update: w5616 (stage 3 of w5544): the per-slot write and signal fence on macOS and Linux (docs/worker-fence.md \"Per-slot fence\"). warn logs each change in the worker-root folders the per-slot fence would close to every sandbox worker (all but each slot's sandbox, temp, cache clones, game data and transcripts), whoever made it, and refuses nothing; on is the enforcing fence, not built yet: until it lands the daemon runs it as warn and says so; off (the default, and the recovery) stops the watch. Written as daemon.json slotFence; takes effect at the daemon's next start, which this update makes. Send on only with a person's go, after the warn lines were read (lothsahn's lockout rule); warn and off need none. Unset: as daemon.json has it."),
@@ -9041,7 +9044,7 @@ ${w.repo ?? ''}
             runner_priority: z.enum(['off', 'warn', 'enforce']).optional().describe("action machine_update: w6163, Windows only: the ffu CI runners' scheduled tasks and listeners at Normal priority (machine/runnerPriority.ts): warn only logs what it reads (the default everywhere but the machines in RUNNER_PRIORITY_ENFORCE, and the recovery), enforce sets the tasks to priority 4 and raises the listeners to Normal, off stops it. Written as daemon.json runnerPriority; takes effect at the daemon's next start. Unset leaves it as it is."),
             medium_agent_folders: z.enum(['warn', 'on']).optional().describe("action machine_update: Medium agents' own temp root and cargo home (w5862, w5869; docs/worker-root.md \"Medium agents' temp folders and cargo home\"): on moves Medium agents (outside a sandbox) to <root>/tmp-medium and <root>/cache-medium/cargo; warn only logs the exposure. Written as daemon.json mediumAgentFolders; the daemon restarts with it"),
           },
-          wrap(async ({ action, text, fresh, follow_up, work_ids, machine, max_sandboxes, max_agents_per_sandbox, max_unity, dev_drive, move_to_dev_drive, dev_drive_max_gb, worker_fence, worker_caps, transcript_lock, store_lock, editor_tmpdir, path_fence, medium_agent_folders, daemon_tmpdir, tools_disk_lock, win_ci_first, shared_lock, runner_priority, host_restage, long_runs, live_run_guard, editor_git_packages, read_log, slot_fence, helper_heal, machine_config, slot_claude_home, words }) => {
+          wrap(async ({ action, text, fresh, follow_up, work_ids, machine, max_sandboxes, max_agents_per_sandbox, max_unity, dev_drive, move_to_dev_drive, dev_drive_max_gb, worker_fence, worker_caps, transcript_lock, store_lock, editor_tmpdir, path_fence, medium_agent_folders, daemon_tmpdir, tools_disk_lock, win_ci_first, shared_lock, runner_priority, host_restage, long_runs, live_run_guard, editor_git_packages, read_log, slot_fence, helper_heal, machine_config, slot_claude_home, runner_env_heal, words }) => {
             const caller = ctx.sessionId ? this.store.sessions.get(ctx.sessionId) : undefined;
             if (ctx.role !== 'personal' || !opsAllowedOrchestrator(caller)) throw new Error(OPS_REFUSED);
             if (action === 'send') return this.ops.send(caller, text ?? '', fresh === true, work_ids ?? [], false, follow_up === true, words);
@@ -9049,7 +9052,7 @@ ${w.repo ?? ''}
             if (action === 'restart') return this.ops.restart(caller, text ?? '', work_ids ?? [], words);
             if (action === 'machine_update') {
               if (!machine || (work_ids ?? []).length !== 1) throw new Error('machine_update takes machine and exactly one work_ids entry: the person\'s own open request that asks for the update');
-              return this.ops.machineInstall(caller, { machine, workId: work_ids![0], maxSandboxes: max_sandboxes, maxAgentsPerSandbox: max_agents_per_sandbox, maxUnity: max_unity, devDrive: dev_drive, moveToDevDrive: move_to_dev_drive, devDriveMaxGB: dev_drive_max_gb, workerFence: worker_fence, workerCaps: worker_caps, transcriptLock: transcript_lock, storeLock: store_lock, editorTmpdir: editor_tmpdir, pathFence: path_fence, mediumAgentFolders: medium_agent_folders, daemonTmpdir: daemon_tmpdir, toolsDiskLock: tools_disk_lock, winCiFirst: win_ci_first, sharedLock: shared_lock, runnerPriority: runner_priority, hostRestage: host_restage, longRuns: long_runs, liveRunGuard: live_run_guard, editorGitPackages: editor_git_packages, readLog: read_log, slotFence: slot_fence, helperHeal: helper_heal, machineConfig: machine_config, slotClaudeHome: slot_claude_home });
+              return this.ops.machineInstall(caller, { machine, workId: work_ids![0], maxSandboxes: max_sandboxes, maxAgentsPerSandbox: max_agents_per_sandbox, maxUnity: max_unity, devDrive: dev_drive, moveToDevDrive: move_to_dev_drive, devDriveMaxGB: dev_drive_max_gb, workerFence: worker_fence, workerCaps: worker_caps, transcriptLock: transcript_lock, storeLock: store_lock, editorTmpdir: editor_tmpdir, pathFence: path_fence, mediumAgentFolders: medium_agent_folders, daemonTmpdir: daemon_tmpdir, toolsDiskLock: tools_disk_lock, winCiFirst: win_ci_first, sharedLock: shared_lock, runnerPriority: runner_priority, hostRestage: host_restage, longRuns: long_runs, liveRunGuard: live_run_guard, editorGitPackages: editor_git_packages, readLog: read_log, slotFence: slot_fence, helperHeal: helper_heal, machineConfig: machine_config, slotClaudeHome: slot_claude_home, runnerEnvHeal: runner_env_heal });
             }
             if (action === 'steam_start') {
               // w6727: the daemon's one named Steam operation, answered by it directly (no ops worker job, no shell).
@@ -9353,6 +9356,8 @@ ${w.repo ?? ''}
             }
             if (machine && !this.machines.list().some((m) => m.id === machine)) throw new Error(`no machine "${machine}"; the machines are ${this.machines.list().map((m) => m.id).join(', ') || '(none)'}`);
             const { before, after } = setAppConfig(configPath(), this.cfg, key, value, { machine, users: this.identity.list().map((u) => u.userId) });
+            // w7002: an enforcing machine's config file gets a person's change to its machines value.
+            if (/^machines\.(personPlay|activityPause|cleanup)\./.test(key)) this.machines.machineConfigChanged(machine);
             // w5895: read the live value back from the running server; a mismatch is the result, loud.
             const back = readBackSetting(this.cfg, key, after);
             if (!back.ok) {
@@ -9533,7 +9538,7 @@ ${w.repo ?? ''}
       helperBaselineLine(m.platform, m.info?.baseline?.flags),
       m.platform ? driftLine(m.id, drifts) : undefined,
       // w6949 (warn stage): where the daemon and the portal are off the machine's config, and drift the config does not hold.
-      machineConfigLine(m.info?.machineConfig, this.machines.configValuesOf(m), machineHoldsOf(m.id), driftOutsideConfig(m.id, drifts)),
+      machineConfigLine(m.info?.machineConfig, this.machines.configValuesOf(m), machineHoldsOf(m.id), driftOutsideConfig(m.id, drifts), this.machines.mcSyncs.get(m.id)),
     ].filter(Boolean);
     return parts.length ? parts.join('; ') : undefined;
   }
