@@ -3,8 +3,8 @@
  * "Mac and Linux" and "The agent tools"), with no imports (gitLfsPin.ts says why a pin file stays import-free).
  *
  * Step 2 of w7004: placed on every install and update, hash-checked. Step 3b: the daemon runs the uv, for the Unity MCP's
- * uvx, the cache warm-up and the prune (machine/sharedCaches.ts pinnedUv), and the computer's until it is placed; the gh shim
- * still uses the computer's gh. Mac and Linux: scripts/worker/tools.sh places them at <root>/daemon/uv-<v>
+ * uvx, the cache warm-up and the prune (machine/sharedCaches.ts pinnedUv), and the computer's until it is placed; step 4: the
+ * daemon and agents run the gh the same way (pinnedGh). Mac and Linux: scripts/worker/tools.sh places them at <root>/daemon/uv-<v>
  * and <root>/daemon/gh-<v> (its pins are tied to these by scripts/worker/tools.test.ts); Windows: server/agentUvGh.ts, at
  * <root>\tools\uv and <root>\tools\gh.
  *
