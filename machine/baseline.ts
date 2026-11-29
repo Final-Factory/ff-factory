@@ -33,6 +33,37 @@ export function agentClaude(configured: string | undefined, platform: NodeJS.Pla
   }
 }
 
+/**
+ * w7004 step 5: the pinned claude, the Agent SDK's own binary for this OS (`@anthropic-ai/claude-agent-sdk-<os>-<arch>`),
+ * which package-lock.json fixes by version and hash and the installer's and updater's `npm ci` place (PINNED_TOOLS claude;
+ * a test keeps the pin equal to the SDK's claudeCodeVersion). The one when it is a file; else undefined, and `why` says
+ * why. Never throws.
+ */
+export function pinnedClaude(
+  platform: NodeJS.Platform = process.platform,
+  arch: string = process.arch,
+  d: { resolve?: (id: string) => string; isFile?: (p: string) => boolean; why?: (why: string) => void } = {},
+): string | undefined {
+  const id = `@anthropic-ai/claude-agent-sdk-${platform}-${arch}`;
+  let exe: string;
+  try {
+    exe = path.join(path.dirname((d.resolve ?? createRequire(import.meta.url).resolve)(`${id}/package.json`)), platform === 'win32' ? 'claude.exe' : 'claude');
+  } catch {
+    d.why?.(`no ${id} installed`);
+    return undefined;
+  }
+  const isFile = d.isFile ?? ((p: string) => {
+    try {
+      return fs.statSync(p, { throwIfNoEntry: false })?.isFile() === true;
+    } catch {
+      return false;
+    }
+  });
+  if (isFile(exe)) return exe;
+  d.why?.(`no file at ${exe}`);
+  return undefined;
+}
+
 /** The baseline's python when the daemon has no trusted one and only a Microsoft Store alias was found (w6899). */
 export const STORE_ALIAS_ONLY = 'missing (only the Microsoft Store alias)';
 

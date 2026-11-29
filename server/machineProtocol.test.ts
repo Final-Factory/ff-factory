@@ -210,8 +210,9 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // change stays in its record, shown as not yet in the file. The report's optional `writeError` is dropped by an older portal's sanitizer.
 // w7002 review 4 (no bump): machine_config_portal's optional `seq` and the report's optional `portalSeq` (the last one the
 // daemon is done with); an older daemon sends none, and the portal then counts a write done once the file shows it.
-// w6998 merged with w7002's enforce stage (no bump): both sets of optional fields above, together.
-const DECIDED = { protocol: 9, fingerprint: 'e5e94fbc6dc25421' };
+// w7026: hello's optional bootedAt (an older portal ignores it; an older daemon's hello without it is resent as before).
+// w6998 merged with w7002's enforce stage and w7026 (no bump): the optional fields above, together.
+const DECIDED = { protocol: 9, fingerprint: 'ac0ff2089f188a0d' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {

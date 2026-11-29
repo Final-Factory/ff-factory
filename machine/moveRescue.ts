@@ -408,8 +408,13 @@ async function snapshotCommit(d: MoveRescueDeps, dir: string, pin: Pinned, objec
     const real = path.join(pin.gitDir, 'index');
     let seeded = false;
     try {
-      if (!isLink(real) && fs.lstatSync(real).isFile()) {
+      const st = fs.lstatSync(real);
+      if (!isLink(real) && st.isFile()) {
         fs.copyFileSync(real, idx, fs.constants.COPYFILE_EXCL);
+        // git hashes again a file whose mtime is not older than the index's (racily clean). The copy is new, so a file written
+        // at the same size in the same tick as the last index write looked unchanged and the snapshot dropped it (measured:
+        // the oversized-bundle test, 1 in 4). The copy gets a second before the original's mtime: only more is hashed.
+        fs.utimesSync(idx, st.atime, new Date(st.mtimeMs - 1000));
         seeded = true;
       }
     } catch {

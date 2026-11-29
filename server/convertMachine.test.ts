@@ -161,7 +161,7 @@ test('convert_machine (live): BEAST becomes an ssh machine and back with its dae
   delete reg.local;
   delete reg.online;
   const { token } = mm.register(reg as Machine);
-  const d = new Daemon({ portalUrl: url, id: 'beast', token, repoPath: tmp, appDir: tmp, claude: 'no-such-claude', maxSessions: 3, maxEventsFile: null }, (i, s, o, e) => new LongAgent(i, s, o, e), PROBES);
+  const d = new Daemon({ portalUrl: url, id: 'beast', token, repoPath: tmp, appDir: tmp, claude: 'no-such-claude', pinnedClaude: 'off', maxSessions: 3, maxEventsFile: null }, (i, s, o, e) => new LongAgent(i, s, o, e), PROBES);
   t.after(async () => {
     d.shutdown();
     server.close();

@@ -76,6 +76,8 @@ on:
       - 'server/ownLeftovers.ts'
       - 'server/proc.ts'
       - 'server/readLog.test.ts'
+      - 'scripts/worker/readLogTask.test.ts'
+      - 'scripts/worker/readLogTask.ts'
       - 'server/remoteGuard.test.ts'
       - 'server/remoteGuard.ts'
       - 'server/republish.test.ts'

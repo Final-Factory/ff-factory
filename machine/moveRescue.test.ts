@@ -941,3 +941,25 @@ test('w6998, the seventh review of PR #1673, L-3: a status the fence refuses is 
   assert.equal(c.rescue, undefined);
   fs.rmSync(root, { recursive: true, force: true });
 });
+
+test('w6998, PR #1673: a file the index records as clean only because it is racily clean is still in the snapshot', async () => {
+  const { root, clone } = setup();
+  // Stat compares only mtime and size here, so a same-size rewrite with the old mtime matches the index's entry, and only
+  // git's racy-clean rule (a file not older than the index is hashed again) sees it changed.
+  git(clone, 'config', 'core.checkStat', 'minimal');
+  git(clone, 'config', 'core.trustctime', 'false');
+  const file = path.join(clone, 'a.txt');
+  // An old file and an index written since, so its entry is truly clean (git smudges one it wrote racily).
+  const old = new Date('2001-01-01T00:00:00Z');
+  fs.utimesSync(file, old, old);
+  git(clone, 'update-index', '--refresh');
+  fs.writeFileSync(file, 'two\n');
+  fs.utimesSync(file, old, old);
+  // As if the index had been written in the same tick as the file: racily clean.
+  fs.utimesSync(path.join(clone, '.git', 'index'), old, old);
+  const c = (await runMoveRescue(deps(root, { targets: [{ dir: clone, label: 'sandbox agent4' }] }))).checkouts[0]!;
+  assert.equal(c.dirty, 1);
+  assert.equal(c.rescue?.pushed, true, JSON.stringify(c));
+  assert.equal(git(path.join(root, 'origin.git'), 'show', `${c.rescue!.ref}:a.txt`), 'two');
+  fs.rmSync(root, { recursive: true, force: true });
+});

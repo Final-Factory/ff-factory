@@ -235,13 +235,32 @@ test("a worker's temp folder is its ffa- folder from its env", () => {
 
 // A stand-in host: on "claude <code>" it starts a child (its claude) running <code>, which starts the tools. Only after the
 // caps start, as in the real host (the job holds what is created after it).
+//
+// w7071: the tree is ended through the handles that started it, never by a pid read back later. When the host's stdin
+// closes it closes each claude's, and a claude whose stdin closes ends what it started (child_process.spawn is wrapped to
+// keep their handles; a handle's kill does nothing once node has seen that child exit) and exits. A pid kill of a process
+// that had already exited ends whatever has its number by then: Windows hands a freed pid out again within seconds, and
+// ending one node process there ends its whole tree (libuv puts each child in a kill-on-close job; measured on BEAST).
+const CLAUDE_PRELUDE = `const cp = require('child_process'); const spawn0 = cp.spawn; const kids = []; cp.spawn = (...a) => { const p = spawn0(...a); kids.push(p); return p; }; process.stdin.on('end', () => { for (const p of kids) p.kill('SIGKILL'); process.exit(0); }); process.stdin.resume(); `;
 const HOST = `
 const { spawn } = require('child_process');
+const claudes = [];
 require('readline').createInterface({ input: process.stdin }).on('line', (l) => {
   if (!l.startsWith('claude ')) return;
-  const c = spawn(process.execPath, ['-e', l.slice(7)], { stdio: ['ignore', 'pipe', 'ignore'] });
+  const c = spawn(process.execPath, ['-e', ${JSON.stringify(CLAUDE_PRELUDE)} + l.slice(7)], { stdio: ['pipe', 'pipe', 'ignore'] });
+  claudes.push(c);
   c.stdout.on('data', (d) => process.stdout.write(d));
   console.log('claude ' + c.pid);
+}).on('close', () => {
+  for (const c of claudes) c.stdin.end();
+  const left = () => claudes.filter((c) => c.exitCode === null && c.signalCode === null);
+  const t0 = Date.now();
+  const look = setInterval(() => {
+    if (left().length && Date.now() - t0 < 10000) return;
+    clearInterval(look);
+    for (const c of left()) c.kill('SIGKILL');
+    process.exit(0);
+  }, 50);
 });
 setInterval(() => undefined, 1000);
 `;
@@ -263,16 +282,11 @@ async function withHost(fn: (h: { proc: ChildProcess; lines: string[]; claude: (
   try {
     await fn({ proc, lines, claude: (code) => proc.stdin!.write(`claude ${code}\n`), until });
   } finally {
-    // the host's own tree, whatever is left of it
-    for (const l of lines) {
-      const pid = Number(/^(?:claude|tool) (\d+)$/.exec(l)?.[1]);
-      if (pid) {
-        try {
-          process.kill(pid, 'SIGKILL');
-        } catch {
-          // gone
-        }
-      }
+    // the host's own tree, through its handles (w7071: never a pid read back from its lines; see HOST)
+    if (proc.exitCode === null && proc.signalCode === null) {
+      const gone = new Promise((r) => proc.once('exit', r));
+      proc.stdin!.end();
+      await Promise.race([gone, new Promise((r) => setTimeout(r, 15_000))]);
     }
     proc.kill('SIGKILL');
   }
@@ -367,20 +381,16 @@ test('w5766: an enforce temp stop ends the tools but spares the Unity MCP server
         const hit = await capHit(hits, 120_000);
         assert.equal(hit.kind, 'temp');
         assert.ok(await until(() => !alive(pidOf('tool')), 10_000), `the plain tool was ended: ${JSON.stringify({ hit, logs })}`);
-        assert.equal(alive(pidOf('mcp')), true, `UnityMCP was spared: ${JSON.stringify(logs)}`);
-        assert.equal(alive(pidOf('person')), true, "the person's program was spared");
+        // w7071: whether the whole tree went (ended from outside: on Windows exit code 1 and no signal) or only the mcp
+        const tree = () => JSON.stringify({ logs, host: { exitCode: h.proc.exitCode, signal: h.proc.signalCode }, claude: alive(claude), person: alive(pidOf('person')) });
+        assert.equal(alive(pidOf('mcp')), true, `UnityMCP was spared: ${tree()}`);
+        assert.equal(alive(pidOf('person')), true, `the person's program was spared: ${tree()}`);
         assert.equal(alive(claude), true);
         assert.equal(alive(h.proc.pid!), true);
         assert.ok(logs.some((l) => /spared 2 process\(es\) of UnityMCP or ff-leftovers launch/.test(l)), JSON.stringify(logs));
       } finally {
+        // the mcp and the person's program end with their claude, by its handles (withHost; w7071)
         await stop();
-        for (const n of ['mcp', 'person']) {
-          try {
-            process.kill(pidOf(n), 'SIGKILL');
-          } catch {
-            // gone
-          }
-        }
       }
     });
   } finally {
