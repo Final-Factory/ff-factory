@@ -51,6 +51,8 @@ ff_node_asset() { # [os arch] -> "<tarball> <sha256>", or nothing on a computer 
   esac
 }
 FF_PYTHON_VERSION=3.13.17
+# How long an older agents' python stays after a re-pin (ff_pinned_prune GRACE): agents run it from their own PATH.
+FF_AGENT_PYTHON_GRACE=${FF_AGENT_PYTHON_GRACE:-604800}
 FF_PYTHON_BUILD=20261021
 # python-build-standalone's install_only builds of CPython 3.13.17 (the version the Windows install pins, server/
 # daemonPythonPin.ts DAEMON_PYTHON), release 20261021's SHA256SUMS, fetched 2026-11-28 (w6923); the darwin-arm64 tarball was
@@ -199,8 +201,11 @@ ff_dir_in_use() { # dir
 # w6937 (review r403): once the pinned copy is there and checked, the copies of other versions beside it go (a re-pin left
 # them on disk). Only a folder the installer placed (.ff-pinned) goes, and not one ff_dir_in_use counts as in use: the
 # running daemon's own node, and a folder on the daemon's PATH, stay until the next update after its reload.
-ff_pinned_prune() { # label dir version
-  local label=$1 dir=$2 version=$3 parent base prefix f
+# GRACE (seconds, optional): for a folder agents run from their own PATH, which ff_dir_in_use cannot see (the agents'
+# python, w7110 review): the first update that finds another version marks it .ff-retired, and only one GRACE after that
+# mark removes it, so an agent started before the re-pin keeps its python until it has long finished.
+ff_pinned_prune() { # label dir version [grace]
+  local label=$1 dir=$2 version=$3 grace=${4:-0} parent base prefix f since now
   parent=$(dirname "$dir") base=$(basename "$dir")
   prefix=${base%"$version"}
   [ "$prefix" != "$base" ] || return 0
@@ -212,6 +217,15 @@ ff_pinned_prune() { # label dir version
     if ff_dir_in_use "$f"; then
       ff_say "$label: $f (another version) is in use by a running process; the next update removes it."
       continue
+    fi
+    if [ "$grace" -gt 0 ]; then
+      now=$(date +%s)
+      since=$(cat "$f/.ff-retired" 2>/dev/null) || since=''
+      case "$since" in '' | *[!0-9]*)
+        printf '%s\n' "$now" >"$f/.ff-retired" && ff_say "$label: $f (another version) is retired; an update $((grace / 86400)) days on removes it."
+        continue ;;
+      esac
+      if [ $((now - since)) -lt "$grace" ]; then continue; fi
     fi
     rm -rf "$f" && ff_say "$label: removed $f (another version)."
   done
@@ -382,7 +396,7 @@ ff_place_agent_python() { # root
   if [ "$places" = 1 ]; then ff_pinned_tidy "$label" "$dir" "$root/daemon/agent-python-package" "$FF_PYTHON_VERSION"; fi
   if ff_check_agent_python "$dir" >/dev/null; then
     ff_say "$label: $FF_PYTHON_VERSION at $dir (kept)."
-    if [ "$places" = 1 ]; then ff_pinned_prune "$label" "$dir" "$FF_PYTHON_VERSION"; fi
+    if [ "$places" = 1 ]; then ff_pinned_prune "$label" "$dir" "$FF_PYTHON_VERSION" "$FF_AGENT_PYTHON_GRACE" || true; fi
     return 0
   fi
   if [ "${FF_TOOLS_DRY:-0}" = 1 ]; then ff_say "$label: would put $FF_PYTHON_VERSION at $dir."; return 1; fi
@@ -426,7 +440,8 @@ ff_place_agent_python() { # root
   rm -rf "$stage"
   if [ -n "$aside" ]; then rm -rf "$aside"; fi
   ff_say "$label: $FF_PYTHON_VERSION put at $dir."
-  ff_pinned_prune "$label" "$dir" "$FF_PYTHON_VERSION"
+  ff_pinned_prune "$label" "$dir" "$FF_PYTHON_VERSION" "$FF_AGENT_PYTHON_GRACE" || true
+  return 0
 }
 
 # Every pinned tool in ROOT, for worker.ts (an update over the daemon's link runs worker.ts, not this installer): never fails.
