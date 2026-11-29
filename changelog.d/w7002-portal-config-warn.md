@@ -1,0 +1,1 @@
+- Machines: an enforcing machine config (`machineConfig: enforce`) now reports whether its `machine.json` is trusted (worker fence on, a trusted owner, the right id), and `list_machines` shows the portal values the portal would take from the file, or why it takes none. Warn stage: the portal changes no value yet (w7002).
