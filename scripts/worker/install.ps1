@@ -97,6 +97,11 @@
   makes every update and tools run report where this PC is off what the installer gives every Windows worker (firewall
   rules, the player-slot config, the portal's key where an sshd runs) and changes nothing; on is the heal in one elevated
   prompt, not built yet (runs as warn); off says nothing. Left out: the install keeps what it has.
+.PARAMETER MachineConfig
+  With -Update (w6949, docs/machine-config.md): set daemon.json's machineConfig, as ops_worker machine_update
+  machine_config does. warn (the default) reports where daemon.json is off this machine's config file and changes nothing;
+  enforce has every update take the file's chosen keys and write the file back, only with the worker fence on and the file
+  owned by an administrator, SYSTEM or the task's user. Left out: the install keeps what it has.
 .PARAMETER DaemonTmpdir
   With -Update (w6000, docs/worker-root.md): set the daemon's own temp folder in daemon.json (daemonTmpdir), as ops_worker
   machine_update daemon_tmpdir does: on (the default) points the daemon's TEMP and TMP at <root>\tmp-daemon, off keeps the
@@ -188,6 +193,7 @@ param(
     [ValidateSet('off', 'warn', 'on')][string]$EditorGitPackages,
     [ValidateSet('off', 'warn', 'on')][string]$SlotFence,
     [ValidateSet('off', 'warn', 'on')][string]$HelperHeal,
+    [ValidateSet('warn', 'enforce')][string]$MachineConfig,
     [ValidateSet('warn', 'on')][string]$MediumAgentFolders,
     [ValidateSet('on', 'off')][string]$DaemonTmpdir,
     [ValidateSet('warn', 'on')][string]$ToolsDiskLock,
@@ -371,6 +377,7 @@ if ($Update) {
     if ($EditorGitPackages) { $argv += @('--editor-git-packages', $EditorGitPackages) }
     if ($SlotFence) { $argv += @('--slot-fence', $SlotFence) }
     if ($HelperHeal) { $argv += @('--helper-heal', $HelperHeal) }
+    if ($MachineConfig) { $argv += @('--machine-config', $MachineConfig) }
     if ($MediumAgentFolders) { $argv += @('--medium-agent-folders', $MediumAgentFolders) }
     if ($DaemonTmpdir) { $argv += @('--daemon-tmpdir', $DaemonTmpdir) }
     if ($ToolsDiskLock) { $argv += @('--tools-disk-lock', $ToolsDiskLock) }

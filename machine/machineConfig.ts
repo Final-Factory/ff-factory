@@ -1,9 +1,15 @@
 // The daemon's read of its machine config (w6949, warn stage; shared/machineConfig.ts, docs/machine-config.md): the file
-// at the OS's config place against daemon.json as written (not the daemon's derived defaults). Read only: nothing here
-// writes the config or acts on a difference.
+// at the OS's config place against daemon.json as written (not the daemon's derived defaults); the daemon only reads.
+// The enforce stage's half is the updater's (scripts/worker/worker.ts, scripts/worker/linkJob.ts): the file's read, its
+// owner check, its write, and the daemon.json kept for the put-back.
 
+import { execFile } from 'node:child_process';
 import fs from 'node:fs';
-import { machineConfigPath, machineConfigReport, type MachineConfigReport } from '../shared/machineConfig.ts';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import { machineConfigPath, machineConfigReport, type MachineConfig, type MachineConfigRead, type MachineConfigReport } from '../shared/machineConfig.ts';
+
+const execFileP = promisify(execFile);
 
 /** daemon.json as written, else {} (a daemon always has one; a test may not). */
 function rawDaemonJson(file: string | undefined): Record<string, unknown> {
@@ -40,4 +46,106 @@ export function readMachineConfigReport(o: {
     if ((e as NodeJS.ErrnoException).code !== 'ENOENT') readError = (e as Error).message;
   }
   return machineConfigReport(file, text, daemon, { root: o.root, home: o.home, readError });
+}
+
+// ---------------------------------------------------------------- enforce stage (w6949): the installer's and updater's IO
+
+/** The file as the converge step reads it: missing, unreadable (the error's message, never the contents) or its text. */
+export function readMachineConfigFile(file: string): MachineConfigRead {
+  try {
+    return { state: 'read', text: fs.readFileSync(file, 'utf8') };
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === 'ENOENT' ? { state: 'missing' } : { state: 'unreadable', reason: (e as Error).message };
+  }
+}
+
+/** Owners a file of the config may have on Windows besides the daemon's own account: Administrators and SYSTEM. */
+export const TRUSTED_OWNER_SIDS = ['S-1-5-32-544', 'S-1-5-18'] as const;
+
+const psQuote = (s: string) => `'${s.replace(/'/g, "''")}'`;
+
+/**
+ * Why the file and its folder cannot be trusted, else undefined (w6950 review F6): each must be owned by this account, an
+ * administrator or SYSTEM (Windows, `trustedSids` adds the daemon task's user for an elevated update), or by this user or
+ * root and writable by nobody else (macOS, Linux). A file another account planted is refused, never acted on.
+ */
+export async function machineConfigOwnerProblem(file: string, o: { platform?: NodeJS.Platform; trustedSids?: string[] } = {}): Promise<string | undefined> {
+  const dir = path.dirname(file);
+  if ((o.platform ?? process.platform) === 'win32') {
+    // A Low-integrity worker (workerIntegrity low) makes files owned by the task's own user, so the owner alone does not
+    // tell: the mandatory label does, and Get-Acl's Sddl leaves it out while icacls prints it (measured on BEAST, w6949).
+    const script = `$ErrorActionPreference='Stop'; foreach ($p in @(${psQuote(dir)},${psQuote(file)})) { (Get-Acl -LiteralPath $p).GetOwner([Security.Principal.SecurityIdentifier]).Value; if ((icacls.exe $p | Out-String) -match 'Mandatory Label\\\\(Low|Untrusted) Mandatory Level') { 'low' } else { 'ok' } }; [Security.Principal.WindowsIdentity]::GetCurrent().User.Value`;
+    let out: string;
+    try {
+      out = (await execFileP('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { timeout: 60_000, windowsHide: true })).stdout;
+    } catch (e) {
+      return `its owner could not be read (${(e as Error).message.split(/\r?\n/)[0]})`;
+    }
+    return windowsOwnerProblem(out, o.trustedSids);
+  }
+  const uid = process.getuid?.() ?? -1;
+  for (const [what, p] of [['its folder', dir], ['the file', file]] as const) {
+    const s = fs.statSync(p);
+    if (s.uid !== uid && s.uid !== 0) return `${what} is owned by uid ${s.uid}, not this user (${uid}) or root`;
+    if (s.mode & 0o022) return `${what} is writable by its group or others (mode ${(s.mode & 0o777).toString(8)})`;
+  }
+  return undefined;
+}
+
+/**
+ * The Windows check's verdict from its script's lines: the folder's owner and label, the file's, then this session's SID.
+ * Exported for tests.
+ */
+export function windowsOwnerProblem(out: string, trustedSids: string[] = []): string | undefined {
+  const [dirOwner, dirLabel, fileOwner, fileLabel, me] = out.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+  const trusted = new Set([...(me ? [me] : []), ...TRUSTED_OWNER_SIDS, ...trustedSids]);
+  for (const [what, sid, label] of [['its folder', dirOwner, dirLabel], ['the file', fileOwner, fileLabel]] as const) {
+    if (!sid || !trusted.has(sid)) return `${what} is owned by ${sid ?? 'nobody it could read'}, not this account, an administrator or SYSTEM`;
+    if (label !== 'ok') return `${what} has a ${label === 'low' ? 'Low or Untrusted' : 'unreadable'} integrity label, so a fenced worker could have written it`;
+  }
+  return undefined;
+}
+
+/** Writes the file whole (a temp file renamed over it), its folder made first; on macOS and Linux writable by its owner only. */
+export function writeMachineConfigFile(file: string, config: MachineConfig) {
+  const dir = path.dirname(file);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o755 });
+  const tmp = path.join(dir, `.machine.json.${process.pid}.tmp`);
+  fs.writeFileSync(tmp, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o644 });
+  fs.renameSync(tmp, file);
+}
+
+/**
+ * The daemon.json an enforcing update replaced, kept beside it until the update is seen through (w6949's recovery): the
+ * link job's put-back restores it with the old code (restoreDaemonJsonBefore), so a value from the file that keeps the
+ * new daemon from coming back never needs a person at the machine.
+ */
+export const DAEMON_JSON_BEFORE = 'daemon.json.machine-config-before';
+
+/** Keep daemon.json as it is before an enforcing update changes it. */
+export function keepDaemonJsonBefore(configFile: string) {
+  fs.copyFileSync(configFile, path.join(path.dirname(configFile), DAEMON_JSON_BEFORE));
+}
+
+/** Drop the kept copy: the update was seen through, or a new update starts (a copy is only ever the running update's). */
+export function dropDaemonJsonBefore(configFile: string) {
+  fs.rmSync(path.join(path.dirname(configFile), DAEMON_JSON_BEFORE), { force: true });
+}
+
+/**
+ * The put-back's half (scripts/worker/linkJob.ts putBack): the kept daemon.json goes back in place with `machineConfig`
+ * set to warn, so the next update does not apply the file again and only reports where daemon.json is off it. True when
+ * one was put back.
+ */
+export function restoreDaemonJsonBefore(daemonDir: string): boolean {
+  const kept = path.join(daemonDir, DAEMON_JSON_BEFORE);
+  if (!fs.existsSync(kept)) return false;
+  const text = fs.readFileSync(kept, 'utf8');
+  const j = JSON.parse(text.charCodeAt(0) === 0xfeff ? text.slice(1) : text) as Record<string, unknown>;
+  const file = path.join(daemonDir, 'daemon.json');
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, `${JSON.stringify({ ...j, machineConfig: 'warn' }, null, 2)}\n`);
+  fs.renameSync(tmp, file);
+  fs.rmSync(kept, { force: true });
+  return true;
 }
