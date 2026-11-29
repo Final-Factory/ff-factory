@@ -416,9 +416,9 @@ export interface DaemonConfig {
    */
   slotFence?: 'off' | 'warn' | 'on';
   /**
-   * w6913: the helper baseline report (machine/helperBaseline.ts): "warn" (unset) makes every Windows update and tools
-   * run say where the computer is off what the installer gives every Windows worker; "on" is the heal in one elevated
-   * prompt, not built yet, and runs as "warn"; "off" says nothing. Read by the updater (scripts/worker/worker.ts), not the
+   * w6913: the helper heal (machine/helperBaseline.ts): "on" (unset) makes an unattended Windows update that finds the
+   * computer off what the installer gives every Windows worker make it again in one administrator prompt, asked again
+   * after a decline only when something new is missing; "warn" only says where it is off; "off" says nothing. Read by the updater (scripts/worker/worker.ts), not the
    * daemon; set remotely by `ops_worker machine_update helper_heal`.
    */
   helperHeal?: 'off' | 'warn' | 'on';
@@ -1183,15 +1183,19 @@ export class Daemon {
       afterKill: () => this.slots.tick(),
       runs: () => runsIn(this.slots.dir),
     };
+    // w7000: in a test no daemon is real, whatever deps a test leaves out: a test daemon with its machine's id and no root took
+    // every worker on BEAST for its own stopped sessions and ended them. npm test sets FF_REAL_PROCS=off (scripts/testEnv.ts);
+    // node --test sets NODE_TEST_CONTEXT in each test file's process, also where testEnv.ts is not loaded (CI, a bare run).
+    const testRun = process.env.FF_REAL_PROCS === 'off' || (!!process.env.NODE_TEST_CONTEXT && process.env.FF_REAL_PROCS !== 'on');
     this.reaper = new UnityReaper(
       reaperDeps ??
-        (poolDeps
+        (poolDeps || testRun
           ? { ...realReaperDeps(platform, realUnityDeps(platform), reaperHands), procs: async () => [], inspect: async () => [] }
           : realReaperDeps(platform, { ...realUnityDeps(platform), procs: () => pd.procs() }, reaperHands)),
     );
     // What stopped workers left running (w1196, w1197). Only a real daemon (no test session factory, no test pool) ever
     // sees the machine's processes; a test hands it deps.
-    const real = !makeSession && !poolDeps;
+    const real = !makeSession && !poolDeps && !testRun;
     const unityHands = realUnityDeps(platform);
     const slotRoots = () => playerSlotRoots({ platform: process.platform, home: HOME, workerRoot: cfg.root, env: process.env });
     try {
