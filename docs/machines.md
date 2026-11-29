@@ -1830,6 +1830,18 @@ takes such work".
   reopen places them in a new folder. The daemon refuses the delete while a repository in the folder holds uncommitted or
   untracked files, commits on no remote branch, or a stash (`unsavedWork`), and nothing is deleted then; the portal says
   so once and tries again after `LIGHT_RETRY_MS` (6 h). A game sandbox is never deleted or recreated by any of this.
+- **Workers that left a folder id (w6993).** A folder id is reused (the first free one), and the store keeps every worker
+  it ever had under that id: lothdesktop/agent2's sweep line on 2026-11-29 named 19. A worker released from an earlier
+  folder of the id (`placeReleased`; a worker placed in a folder has it cleared) left it, but under today's rule its
+  reopened work still keeps the current folder from being deleted. `lightSweepLeft` (set_app_config, owner-only, read
+  live) decides:
+  - `"warn"` (unset) keeps today's rule. It journals, once per folder, `place again: would delete the light agent
+    folder <machine>/<id> (lightSweepLeft "warn", w6993): only workers that left it hold it: <ids>`.
+  - `"on"` deletes such a folder. The daemon's unpushed-work refusal still applies. A left worker that is live, not
+    stopped, asking, or has a check-in or queued message ahead still holds the folder (`leftLightFolder`).
+  - `"off"` is today's rule without the line: the recovery switch.
+
+  Tests: `server/lightFolders.test.ts` (w6993) and `server/appConfig.test.ts`.
 - Tests: `server/lightFolders.test.ts` (the store, the refusal, a real daemon and portal, counting, the Capacity line,
   the move on resume, the sweep).
 
