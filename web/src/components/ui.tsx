@@ -358,3 +358,61 @@ export function ModelChip({ session, className = '', who }: { session: Pick<Sess
     </span>
   );
 }
+
+/**
+ * A row of tabs that may be wider than its pane (w6907: the Dispatcher's, beside the chat on a 1440 px desktop and on a
+ * phone). It scrolls sideways; the end that has more fades out (as `.wc-chips` does) and shows an arrow that scrolls a
+ * pane's width that way, so no tab is cut off unseen. The selected tab is scrolled into view.
+ */
+export function TabRow({ children, selected }: { children: ReactNode; selected?: string }) {
+  const ref = useRef<HTMLElement>(null);
+  const [more, setMore] = useState({ start: false, end: false });
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    // By the tabs, not scrollWidth: a row whose only overflow is its own end padding hides no tab and gets no arrow.
+    const measure = () => {
+      const first = el.firstElementChild as HTMLElement | null;
+      const last = el.lastElementChild as HTMLElement | null;
+      const start = !!first && first.offsetLeft < el.scrollLeft - 1;
+      const end = !!last && last.offsetLeft + last.offsetWidth > el.scrollLeft + el.clientWidth + 1;
+      setMore((m) => (m.start === start && m.end === end ? m : { start, end }));
+    };
+    measure();
+    el.addEventListener('scroll', measure, { passive: true });
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    for (const c of Array.from(el.children)) ro.observe(c);
+    return () => {
+      el.removeEventListener('scroll', measure);
+      ro.disconnect();
+    };
+  }, [children]);
+  useEffect(() => {
+    const el = ref.current;
+    const tab = el?.querySelector<HTMLElement>('[aria-selected="true"]');
+    if (!el || !tab) return;
+    // The row is the tab's offset parent (.tab-row > .tabs is positioned): offsetLeft is in its scrolled content.
+    const left = tab.offsetLeft;
+    if (left < el.scrollLeft) el.scrollLeft = left - 24;
+    else if (left + tab.offsetWidth > el.scrollLeft + el.clientWidth) el.scrollLeft = left + tab.offsetWidth - el.clientWidth + 24;
+  }, [selected]);
+  const page = (dir: 1 | -1) => ref.current?.scrollBy({ left: dir * Math.max(120, ref.current.clientWidth * 0.7), behavior: 'smooth' });
+  return (
+    <div className="tab-row">
+      <nav ref={ref} className={`tabs${more.start ? ' more-start' : ''}${more.end ? ' more-end' : ''}`} role="tablist">
+        {children}
+      </nav>
+      {more.start && (
+        <button type="button" className="btn btn-ghost btn-icon tab-row-arrow tab-row-start" onClick={() => page(-1)} title="Earlier tabs" aria-label="Earlier tabs">
+          <Icon name="back" size={15} />
+        </button>
+      )}
+      {more.end && (
+        <button type="button" className="btn btn-ghost btn-icon tab-row-arrow tab-row-end" onClick={() => page(1)} title="More tabs" aria-label="More tabs">
+          <Icon name="chevron" size={15} />
+        </button>
+      )}
+    </div>
+  );
+}

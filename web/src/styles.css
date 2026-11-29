@@ -1461,7 +1461,8 @@ select.input {
 }
 
 .orch-name,
-.page-title {
+.page-title,
+.sb-head-top h2.pane-title {
   font-weight: 650;
   font-size: var(--fs-lg);
   white-space: nowrap;
@@ -3842,6 +3843,56 @@ button.react-chip:hover {
 
 .tab-new {
   color: var(--text-3);
+}
+
+/* A tab row that may be wider than its pane (TabRow, w6907: the Dispatcher's beside the chat, and on a phone). The end with
+   more to scroll to fades out, as .wc-chips does, and an arrow there scrolls that way. The rule under the row is the
+   wrapper's, so the fade leaves it whole. */
+.tab-row {
+  position: relative;
+  flex: none;
+  min-width: 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.tab-row > .tabs {
+  position: relative;
+  border-bottom: none;
+}
+
+.tab-row > .tabs.more-end {
+  mask-image: linear-gradient(to left, transparent 30px, #000 96px);
+}
+
+.tab-row > .tabs.more-start {
+  mask-image: linear-gradient(to right, transparent 30px, #000 96px);
+}
+
+.tab-row > .tabs.more-start.more-end {
+  mask-image: linear-gradient(to right, transparent 30px, #000 96px, #000 calc(100% - 96px), transparent calc(100% - 30px));
+}
+
+.tab-row-arrow {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  height: auto;
+  width: 32px;
+}
+
+.tab-row-start {
+  left: 2px;
+}
+
+.tab-row-end {
+  right: 2px;
+}
+
+@media (max-width: 860px) {
+  /* A thumb's width (44 px, as the other tap targets on a phone). */
+  .tab-row-arrow {
+    width: 44px;
+  }
 }
 
 /* The details: an inline collapsible panel on desktop… */
