@@ -81,7 +81,7 @@ import { FileTail, defaultEventsFile } from '../server/maxEvents.ts';
 import { OutsideWatch, outsideWatchFile, readOutsideWatch } from './outsideWatch.ts';
 import { copyTree, removeTree, run } from '../server/proc.ts';
 import { agentClaude, probeBaseline } from './baseline.ts';
-import { readMachineConfigReport } from './machineConfig.ts';
+import { machineConfigRecheckDelay, machineConfigTrust, readMachineConfigReport } from './machineConfig.ts';
 import type { MachineBaseline } from '../shared/machineBaseline.ts';
 import { workerCopier, type WorkerCopy } from './workerCopy.ts';
 import { probeReadFenceWin } from './readFenceWin.ts';
@@ -135,8 +135,9 @@ import { editorBenchSession, editorSessions, passedShared, raisedSessions, type 
 import { readBenchWarnings } from './benchWarnings.ts';
 import { BenchRunners, isOpsRunner, readHookCopy, readListenerLog, readRunnersFile, runnerCensus, sendSignal, writeRunnersFile } from './benchRunners.ts';
 import { applyDaemonTmpdir, systemTempDir } from './daemonTemp.ts';
-import { DROPIN_NAME, RunnerUnits, findRunnerUnits, runnerTempDir } from './runnerUnits.ts';
+import { DROPIN_NAME, RunnerUnits, findRunnerUnits, readUnitHeals, runnerTempDir, writeUnitHeals } from './runnerUnits.ts';
 import { RunnerEnv, runnerEnvOps, sameRoot } from './runnerEnv.ts';
+import { type HealMark, runnerHealMode } from './runnerHeal.ts';
 import { RunnerPlace, readRegistration } from './runnerPlace.ts';
 import { LOOK_EVERY_MS as LICENSE_LOOK_EVERY_MS, LicenseHeal, licenseHealMode, realLicenseHealDeps } from './licenseHeal.ts';
 import { HOOK_FILES, HookRefresh, gitBlobId, hookRefreshMode, rawLogBlobs, readText, writeTextAtomic, type HookSource } from './hookRefresh.ts';
@@ -365,6 +366,13 @@ export interface DaemonConfig {
    * before an editor start or a unity-slot grant), so the ops worker's edit over ssh takes effect with no restart.
    */
   licenseClientHeal?: 'off' | 'warn' | 'enforce';
+  /**
+   * w7013: a CI runner whose live environment differs from what this daemon wrote, after its one restart for its temp
+   * folder is used (machine/runnerHeal.ts): "enforce" restarts the idle runner once per value it is seen with (at most 3 a
+   * day), "warn" (unset, unknown or unreadable: stage 1) only logs "would restart it once", "off" does neither. Read at every
+   * look, so the ops worker's edit over ssh takes effect with no restart.
+   */
+  runnerEnvHeal?: 'off' | 'warn' | 'enforce';
   /**
    * w6853: CI runner folders this daemon owns besides those machine/runnerOwner.ts finds by itself (under <root>/ffu-runners,
    * whose bench hook names this worker root, or hookless outside every ffu-runners folder on the main install). Enforced since
@@ -1374,7 +1382,8 @@ export class Daemon {
       now: () => Date.now(),
       platform: process.platform,
     });
-    // w3305: a gated machine's CI runners (LOAD_GATES: LothDesktop's ffu runners) take jobs only while its CPU has room
+    // w3305: a gated machine's CI runners take jobs only while its CPU has room. LOAD_GATES is empty since w7010 (no machine
+    // is gated): this keeps a person's hold (w5916) and resumes what an old gate left suspended.
     this.loadGate = new LoadGate({
       settings: real ? LOAD_GATES[cfg.id.toLowerCase()] : undefined,
       procs: real ? () => pd.procs() : async () => [],
@@ -1426,14 +1435,12 @@ export class Daemon {
         if (t) fs.mkdirSync(t, { recursive: true });
         return t;
       },
-      startedTmpdir: (pid) => {
-        try {
-          const env = fs.readFileSync(`/proc/${pid}/environ`, 'utf8').split('\0');
-          return env.find((e) => e.startsWith('TMPDIR='))?.slice('TMPDIR='.length) ?? null;
-        } catch {
-          return undefined;
-        }
-      },
+      startedTmpdir: (pid) => procEnvValue(pid, 'TMPDIR'),
+      startedDiag: (pid) => procEnvValue(pid, 'DOTNET_EnableDiagnostics'),
+      opsRunner: (root) => real && isOpsRunner(root),
+      healMode: () => runnerEnvHealMode(cfg),
+      held: () => !!this.loadGate.state().hold,
+      ...(real && cfg.root ? { readHeals: () => readUnitHeals(cfg.root!), writeHeals: (h: Record<string, HealMark[]>) => writeUnitHeals(cfg.root!, h) } : {}),
       systemctl: (args) =>
         new Promise((resolve, reject) =>
           execFileOffThread('systemctl', ['--user', ...args], { timeout: 60_000 }, (err, stdout, stderr) => (err ? reject(new Error(`systemctl --user ${args.join(' ')}: ${(stderr || err.message).trim()}`)) : resolve(stdout))),
@@ -1472,6 +1479,7 @@ export class Daemon {
         },
         opsRunner: (root) => isOpsRunner(root),
         owns: (root) => owners.mine(root, 'runner env'),
+        healMode: () => runnerEnvHealMode(cfg),
         census: async () => runnerCensus(await pd.procs()),
         diag: (root) => readListenerLog(root),
         paused: () => new Set([...this.benchRunners.paused(), ...this.loadGate.state().suspended].map((p) => p.pid)),
@@ -2604,6 +2612,7 @@ export class Daemon {
     this.timers.push(setInterval(loopLabel('timer benchRunners.tick', () => void this.benchRunners.tick()), 5_000));
     this.timers.push(setInterval(loopLabel('timer loadGate.tick', () => void this.loadGate.tick().then(() => this.sendRunnerHold())), 5_000));
     this.timers.push(setInterval(loopLabel('timer runnerUnits.tick', () => void this.runnerUnits.tick()), 60_000));
+    this.timers.push(setInterval(loopLabel('timer machineConfig', () => this.sendMachineConfig()), 60_000));
     if (this.runnerEnv) this.timers.push(setInterval(loopLabel('timer runnerEnv.tick', () => void this.runnerEnv?.tick()), 60_000));
     // w7019: a first look two minutes after the start, then every 10 minutes (it says each runner once a daemon run)
     this.timers.push(setTimeout(loopLabel('timer runnerPlace.first', () => void this.runnerPlace.tick()), 120_000).unref());
@@ -2880,6 +2889,7 @@ export class Daemon {
     this.guard?.stop();
     this.cliScrub?.stop();
     clearTimeout(this.usageTimer);
+    clearTimeout(this.mcTrustTimer);
     for (const t of this.timers) clearInterval(t);
     this.readLog.stop();
     this.loopWatch?.stop();
@@ -3129,6 +3139,30 @@ export class Daemon {
     ws.ping();
   }
 
+  /** The machine config report last sent (w7038), so a resend goes only when it changes. */
+  private machineConfigKey?: string;
+
+  /** w7038: the report the hello carries, kept as the last one sent. */
+  private machineConfigSent<T>(report: T): T {
+    this.machineConfigKey = JSON.stringify(report ?? null);
+    return report;
+  }
+
+  /**
+   * w7038: the machine config report again when it changed since the last one sent. An enforcing update writes the file
+   * after this daemon is up (scripts/worker/worker.ts machineConfigWrite), so the hello's report is from before the write
+   * and list_machines said "no config file yet" until the next reconnect. A report that could not be read is not sent.
+   */
+  sendMachineConfig() {
+    if (this.ws?.readyState !== WebSocket.OPEN || !this.welcomed) return;
+    const report = this.machineConfigReport();
+    if (!report) return;
+    const key = JSON.stringify(report);
+    if (key === this.machineConfigKey) return;
+    this.machineConfigKey = key;
+    this.send({ type: 'machine_config', machineConfig: report });
+  }
+
   /** The last runner hold report sent on this link (w5916), so it goes only when it changes. */
   private runnerHoldKey?: string;
 
@@ -3221,14 +3255,55 @@ export class Daemon {
     while (this.outbox.length && this.ws?.readyState === WebSocket.OPEN) this.ws.send(this.outbox.shift()!);
   }
 
-  /** w6949: the machine config report for the hello (machine/machineConfig.ts); a failed read says why, never throws. */
-  private machineConfigReport() {
+  /**
+   * w6949: the machine config report for the hello (machine/machineConfig.ts); a failed read says why, never throws. w7002:
+   * an enforcing one whose file is not checked yet (since this start, or since the file changed) starts the check, which
+   * sends the report again once it is done.
+   */
+  private machineConfigReport(recheck = true) {
     try {
-      return readMachineConfigReport({ configFile: this.cfg.configFile, root: this.cfg.root, home: HOME });
+      const r = readMachineConfigReport({ configFile: this.cfg.configFile, root: this.cfg.root, home: HOME, trust: this.mcTrust });
+      if (recheck && r.mode === 'enforce' && r.held === 'not checked yet') this.checkMachineConfigTrust();
+      return r;
     } catch (e) {
       log(`machine config (w6949): ${(e as Error).message}`);
       return undefined;
     }
+  }
+
+  /** w7002: the last trust check of the machine config file (machineConfigTrust), and whether one runs. */
+  private mcTrust?: { held?: string; stamp: string };
+  private mcTrustRunning = false;
+  /** Checks in a row that gave no verdict to keep (w7002 review S5): machineConfigRecheckDelay backs off on them. */
+  private mcTrustFailures = 0;
+  /** The one pending re-check (review 2): while it waits, a hello starts no other. */
+  private mcTrustTimer?: NodeJS.Timeout;
+
+  private checkMachineConfigTrust() {
+    if (this.mcTrustRunning || this.mcTrustTimer || this.stopped) return;
+    this.mcTrustRunning = true;
+    let again: number | undefined;
+    void machineConfigTrust({ configFile: this.cfg.configFile, id: this.cfg.id, home: HOME })
+      .then((t) => {
+        this.mcTrust = t;
+        const r = this.machineConfigReport(false);
+        if (r) this.send({ type: 'machine_config', machineConfig: this.machineConfigSent(r) });
+        // A slow or failing owner check is not a verdict to keep; a file changed during the check is checked again.
+        const why = t.retry ? 'retry' : r?.held === 'not checked yet' ? 'changed' : undefined;
+        this.mcTrustFailures = why ? this.mcTrustFailures + 1 : 0;
+        again = machineConfigRecheckDelay(this.mcTrustFailures, why);
+      })
+      .catch((e) => log(`machine config (w7002): the trust check failed: ${(e as Error).message}`))
+      .finally(() => {
+        this.mcTrustRunning = false;
+        if (again !== undefined && !this.stopped) {
+          this.mcTrustTimer = setTimeout(() => {
+            this.mcTrustTimer = undefined;
+            this.checkMachineConfigTrust();
+          }, again);
+          this.mcTrustTimer.unref();
+        }
+      });
   }
 
   /** The OS and claude version probes of the last hello (w970): a reconnect within an hour reuses them. */
@@ -3352,7 +3427,7 @@ export class Daemon {
         // w6603: its tools' versions and feature keys, for the portal's per-OS drift check.
         ...(baseline ? { baseline } : {}),
         // w6949 (warn stage): where daemon.json is off its machine config, and the config's portal section to compare.
-        machineConfig: this.machineConfigReport(),
+        machineConfig: this.machineConfigSent(this.machineConfigReport()),
       },
     });
     this.flush();
@@ -6555,4 +6630,20 @@ async function runnerPowerShell(script: string): Promise<string> {
   const r = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { timeoutMs: 60_000 });
   if (r.code !== 0) throw new Error(`powershell exited ${r.code}: ${(r.stderr || r.stdout).trim().slice(0, 200)}`);
   return r.stdout;
+}
+
+/** w5834, w7013: one variable of a Linux process's environment as it started (null unset); undefined when unreadable. */
+function procEnvValue(pid: number, key: string): string | null | undefined {
+  try {
+    const env = fs.readFileSync(`/proc/${pid}/environ`, 'utf8').split('\0');
+    return env.find((e) => e.startsWith(`${key}=`))?.slice(key.length + 1) ?? null;
+  } catch {
+    return undefined;
+  }
+}
+
+/** w7013: daemon.json runnerEnvHeal read now; daemon.json unreadable or broken: warn, never an enforce it may since have dropped. */
+function runnerEnvHealMode(cfg: DaemonConfig): ReturnType<typeof runnerHealMode> {
+  const file = cfg.configFile ? readJsonFile<DaemonConfig>(cfg.configFile) : undefined;
+  return runnerHealMode(file ? file.runnerEnvHeal : cfg.configFile ? 'warn' : cfg.runnerEnvHeal);
 }

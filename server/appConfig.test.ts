@@ -624,3 +624,16 @@ test('app config (w6768): lostCheckIns is "on" or "warn", owner-only, live; null
   setAppConfig(file, cfg, 'lostCheckIns', null);
   assert.equal(cfg.lostCheckIns, undefined);
 });
+
+test('app config (w6993): lightSweepLeft is "off", "warn" or "on", owner-only, live; null puts back "warn"', (t) => {
+  const { file, cfg } = setup(t);
+  assert.ok(SETTABLE_KEYS.includes('lightSweepLeft'));
+  assert.ok(OWNER_ONLY_KEYS.has('lightSweepLeft'));
+  assert.throws(() => normalizeSetting('lightSweepLeft', 'yes'), /"warn"/);
+  setAppConfig(file, cfg, 'lightSweepLeft', 'on');
+  assert.equal(cfg.lightSweepLeft, 'on');
+  setAppConfig(file, cfg, 'lightSweepLeft', 'off');
+  assert.equal(cfg.lightSweepLeft, 'off');
+  setAppConfig(file, cfg, 'lightSweepLeft', null);
+  assert.equal(cfg.lightSweepLeft, undefined);
+});

@@ -1105,6 +1105,7 @@ export class Agents {
       light: (id) => machines.offersLight(id),
       makeLight: (id, why) => machines.createLightFolder(id, why),
       dropLight: (id, sb) => machines.deleteLightFolder(id, sb),
+      lightSweepLeft: () => this.cfg.lightSweepLeft,
       soon: () => void setTimeout(() => !this.closed && this.placeAgain.tick(), 5000).unref?.(),
       pass: (run) => {
         this.workByWorker = workByWorker(this.store.work.values());
@@ -7199,17 +7200,41 @@ A report is for a person who asked for one, and people want very few. File one w
     return { ...s, ...agentQueueFacts(s.id, agentQueueAll(this.machines.allStats())) };
   }
 
-  /** Live agents of a place (a process up or mid-turn), and how many earlier ones there were. */
-  private liveAgents(ids: string[]): { live: SessionInfo[]; earlier: number } {
+  /**
+   * Whether an agent of a place is still at work there (w6993): a process up, mid-turn, a permission open, or a check-in or
+   * queued message that resumes it (w509), and one that still holds its sandbox until the release pass releases it (w656).
+   * In a light agent folder (w5924) the release pass never runs, so a stopped worker's releaseDue and heldSince stay set for
+   * good (holdsSandbox): there it is one not released whose request is still open, its work still in the folder. The rest
+   * are finished: list_sandboxes counts them as "+N stopped earlier" and the page's overview never gets them.
+   */
+  agentAtWork(s: SessionInfo, light: boolean): boolean {
+    if (this.sessions.sessions.get(s.id)?.live || BUSY_STATUS.has(s.status) || s.pendingPermissions.length > 0 || holdsItsPlace(s)) return true;
+    if (!light) return holdsSandbox(s);
+    return !s.placeReleased && !this.workOver(s);
+  }
+
+  /**
+   * w6993 (lothsahn: "We should just display the folder and agents that are doing work or are somehow paused but still have
+   * work in the folder"): a sandbox's agent ids as the page gets them, those at work there only (agentAtWork). Its whole
+   * history is GET /api/machines/<id>/sandboxes/<sb>/sessions, for its own page's tabs.
+   */
+  agentIdsAtWork(sb: Pick<MachineSandbox, 'kind' | 'sessionIds'>): string[] {
+    const light = isLight(sb);
+    return sb.sessionIds.filter((id) => {
+      const s = this.store.sessions.get(id);
+      return !!s && this.agentAtWork(s, light);
+    });
+  }
+
+  /** Live agents of a place (agentAtWork), and how many earlier ones there were. */
+  private liveAgents(ids: string[], light = false): { live: SessionInfo[]; earlier: number } {
     const all = ids.map((id) => this.store.sessions.get(id)).filter((s): s is SessionInfo => !!s);
-    // A stopped agent its check-in or a queued message will resume (w509: Stopped) is listed with the live ones, and so
-    // is one that still holds its sandbox until the release pass releases it (w656).
-    const live = sortAgents(all.filter((s) => this.sessions.sessions.get(s.id)?.live || BUSY_STATUS.has(s.status) || s.pendingPermissions.length > 0 || holdsItsPlace(s) || holdsSandbox(s)));
+    const live = sortAgents(all.filter((s) => this.agentAtWork(s, light)));
     return { live, earlier: all.length - live.length };
   }
 
-  private agentsPart(ids: string[]) {
-    const { live, earlier } = this.liveAgents(ids);
+  private agentsPart(ids: string[], light = false) {
+    const { live, earlier } = this.liveAgents(ids, light);
     const more = earlier ? ` (+${earlier} stopped earlier)` : '';
     return live.length ? `  agents${more}:\n${live.map((s) => this.agentLine(s)).join('\n')}` : `  agents: none live${more}`;
   }
@@ -7874,11 +7899,13 @@ A report is for a person who asked for one, and people want very few. File one w
 
   /** Whether a light folder holds a worker (one that has not left it: released, or its work closed). */
   private lightBusy(sb: MachineSandbox): boolean {
-    return sb.status !== 'ready' || this.sessionsOf(sb.sessionIds).some((s) => occupies(s, !!this.sessions.sessions.get(s.id)?.live));
+    // w6993: at work there (agentAtWork), not occupies: a stopped worker's releaseDue never clears in a light folder, so every
+    // folder read "in use" (beast/agent4, its one worker w5018's stopped, on 2026-11-29).
+    return sb.status !== 'ready' || this.sessionsOf(sb.sessionIds).some((s) => this.agentAtWork(s, true));
   }
 
   private describeLightFolder(m: Machine, sb: MachineSandbox) {
-    return [`- ${m.id}/${sb.id} (light folder${this.lightBusy(sb) ? '' : ', empty: deleted once no open request holds it'}): ${sb.status}; ${sb.path}`, this.agentsPart(sb.sessionIds)].join('\n');
+    return [`- ${m.id}/${sb.id} (light folder${this.lightBusy(sb) ? '' : ', empty: deleted once no open request holds it'}): ${sb.status}; ${sb.path}`, this.agentsPart(sb.sessionIds, true)].join('\n');
   }
 
   /**

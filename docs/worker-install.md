@@ -560,16 +560,20 @@ over ssh (the orchestration worker's path, [ops-worker.md](ops-worker.md)). It i
 
 ```bash
 # a Mac, as the account the daemon runs as (locally, or over ssh with no keychain):
-bash -c "$(curl -fsSL https://raw.githubusercontent.com/Final-Factory/ff-factory/<commit>/scripts/worker/install.sh)" -- --update --ref <commit> --root /Users/Shared/ffw
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/Final-Factory/ff-factory/<commit>/scripts/worker/install.sh)" -- --update --ref <commit> --root /Users/Shared/ffw --machine-config warn
 # from a checkout of ff-factory instead:
-bash scripts/worker/install.sh --update --root /Users/Shared/ffw
+bash scripts/worker/install.sh --update --root /Users/Shared/ffw --machine-config warn
 ```
 
 ```powershell
 # Windows, as the account the daemon's task runs as: a normal PowerShell, or an ssh session (elevated or not):
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Final-Factory/ff-factory/<commit>/scripts/worker/install.ps1))) -Update -Ref <commit> -Root D:\ffw
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\worker\install.ps1 -Update -Root D:\ffw
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Final-Factory/ff-factory/<commit>/scripts/worker/install.ps1))) -Update -Ref <commit> -Root D:\ffw -MachineConfig warn
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\worker\install.ps1 -Update -Root D:\ffw -MachineConfig warn
 ```
+
+Every update typed by hand carries `--machine-config warn` / `-MachineConfig warn` (w7030): only an update over the
+daemon's link puts daemon.json back if it fails, so any other update only reports the machine config
+([machine-config.md](machine-config.md), "The recovery"). Enforce is set over the link, with ops_worker machine_update.
 
 **`<commit>` is the portal's own full commit** (w5516, the w5452 security audit's finding 11): the `commit` field of
 `curl -fsS <portal>/api/health` (`server/version.ts` `portalCommit`). The installer is fetched at that commit and told to
@@ -621,7 +625,7 @@ reinstalling beast and m5 on 2026-10-07, f3f19c0 → 9ea8476):
   installer run again: the firewall rules (the agent node's tailnet only), the player-slot file and the portal's key
   (written only where an sshd already answers, never turning one on) are made by every update, whatever root.json
   remembers, so a machine that joined without them gets them on its next normal update. `--no-firewall` and `--no-ssh`
-  (`install.ps1 -Update -NoFirewall`/`-NoSsh` too) still leave one out for that run, and a test install (daemon.json `leftovers` false) keeps only what it made. An update that is
+  (`install.ps1 -Update -NoFirewall`/`-NoSsh` too) still leave one out for that run, and a test install (daemon.json `leftovers` false, unless root.json's `testInstall` is false, w7042) keeps only what it made; dropping `leftovers` makes a test root an ordinary one. An update that is
   elevated, or run at the PC, takes the step with no prompt or with the person's own. One the portal sends over the
   daemon's link (no console, not elevated) reads the helpers first: when something is positively off (never on an
   `unread` read alone) and `helperHeal` is on (the default), it asks for **one** administrator prompt on the PC's desktop,
@@ -886,7 +890,7 @@ What `worker.ts tools` does (`server/agentTools.ts` `publishAgentTools`):
 8a. Windows: puts the pinned uv 0.13.10 (`uv.exe`, `uvx.exe`) at `<root>\tools\uv` and gh 2.106.0 at `<root>\tools\gh`
    (`bin\gh.exe`, as its zip lays it out) (w7004 step 2, `server/agentUvGh.ts`, pins in `server/uvGhPin.ts`), each from the
    publisher's release zip checked against its pinned SHA-256, unpacked with Windows' `tar.exe` into a stage of this run's
-   own, run once (`--version` must say the pinned version), labelled Low like `tools\git` and swapped in, with a stamp
+   own (`<name>-<version>.part-<time>`; stages and put-aside `.old-<time>` copies an hour old are removed), run once (`--version` must say the pinned version), labelled Low like `tools\git` and swapped in, with a stamp
    (`tools\uv.json`, `tools\gh.json`: version, archive digest, each program's SHA-256). A copy whose stamp matches is kept
    (`(current)`, nothing downloaded or run); one whose program changed is replaced. **Nothing uses them yet** (no PATH
    change): findUv, the Unity MCP's uvx and the gh shim still use the computer's own, and step 3 switches them. A failure
@@ -947,8 +951,12 @@ Both are the way back with no person at the machine: with either, every update (
 keeps to the helpers root.json remembers, as before w6913, and makes nothing new; and while the agent node's or
 ffu-server's rule reads open to any address or cannot be read, no update and no tools run rebuilds the rules at all
 (`Skipped the firewall rules (w6913): helper_heal is warn and ...`), since firewall.ps1 would narrow it. An install and a
-join make the helpers whatever the setting. The daemon's flags are reported whatever the setting. On a Mac or Linux PC
-the setting changes nothing: the slot config and the portal's key need no administrator, and every update writes them.
+join make the helpers whatever the setting. The daemon's flags are reported whatever the setting. **Mac and Linux run the
+same check** (w6913): the slot config (`~/.config/finalfactory/player-slots.json`) and the portal's key in
+`~/.ssh/authorized_keys` where an sshd answers (Remote Login on a Mac), read from the machine by the daemon's hello and
+after every update. Both are written again by every update with no administrator rights, so drift there needs no prompt:
+the next update puts it back, whatever the setting. Off the baseline shows on the card as on Windows; `helper_heal off`
+silences the line.
 
 After the helper baseline, every update, tools run and fresh install also prints the machine config's line
 (`Machine config (w6949...)`, warn only): where daemon.json is off the machine's `machine.json`, kept at the OS's config
@@ -1635,7 +1643,7 @@ untracked work.
 Test installs use their own service name (`-Service FFWorkerTest-…` / `--service com.fffactory.…`), their own Unity slots
 mailbox (`-UnitySlotsDir`), `-NoCleanup` (the test daemon must not clean a computer that holds other work: since w1596 it also
 runs no leftover reaper, which reads every process on the computer and the shared player slots, starts no tray, and on a Mac
-leaves the computer's player-slots pointer alone; daemon.json `leftovers: false`, carried by its updates) and, where the computer's own git is older than 2.48,
+leaves the computer's player-slots pointer alone; daemon.json `leftovers: false`, carried by its updates; root.json's `testInstall` records it, w7042) and, where the computer's own git is older than 2.48,
 `-AbsoluteWorktrees`. Once git makes a worktree with relative paths it marks the clone
 `extensions.relativeWorktrees`, and every older git refuses to open it (measured: git 2.45.1 says "unknown repository
 extension"). So on a real install every git the daemon and its tools use must be 2.48+, which is why the installer
