@@ -150,8 +150,9 @@ into the file (never a worker). Stages, as above:
    (`held`, or `trusted`): the same checks an enforcing update makes (the fence, the owner, the id;
    machine/machineConfig.ts `machineConfigTrust`). The owner check runs PowerShell on Windows, so the daemon runs it after
    it starts and sends the report again (`machine_config`). A verdict holds for one stamp: the file's size, times and
-   file id, and daemon.json's worker fence as written. A file or fence changed since is "not checked yet" until checked
-   again, after 5, 10, 20 ... seconds. An owner check that could not run (PowerShell slow, failing or printing too little)
+   file id, daemon.json's worker fence as written, and its machineConfig mode (a warn check looks only at the writers, so
+   a daemon.json switched to enforce under the same daemon checks again). A file, fence or mode changed since is "not
+   checked yet" until checked again, after 5, 10, 20 ... seconds. An owner check that could not run (PowerShell slow, failing or printing too little)
    is not kept, and is run again after 1, 2, 4 ... minutes. Both back-offs stop at 30 minutes, and the daemon keeps at
    most one re-check pending (`machineConfigRecheckDelay`). For an enforcing machine whose daemon trusts the file (`trusted: true`, never any other
    value), list_machines says what the portal would take (`portalConfigPlan`). Each value is compared whole and as the

@@ -87,7 +87,9 @@ export function machineConfigStamp(file: string): string {
  * turning the fence off or on makes the verdict "not checked yet" again (the machine id is the daemon's own, fixed).
  */
 function trustStamp(file: string, daemon: Record<string, unknown>, platform: NodeJS.Platform): string {
-  return `${machineConfigStamp(file)}|fence ${JSON.stringify(daemon[workerFenceOf(platform).key] ?? null)}`;
+  // w7076 review (w7084): the mode too, since a warn check checks only the writers: a daemon.json switched to enforce under
+  // the same daemon must check the file again before it is trusted.
+  return `${machineConfigStamp(file)}|fence ${JSON.stringify(daemon[workerFenceOf(platform).key] ?? null)}|mode ${machineConfigMode(daemon.machineConfig)}`;
 }
 
 /**
