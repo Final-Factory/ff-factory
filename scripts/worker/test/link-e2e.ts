@@ -128,7 +128,17 @@ const portalUrl = `http://127.0.0.1:${port}`;
 const driver = `http://127.0.0.1:${port + 1}`;
 const credential = fs.readFileSync(path.join(scratch, 'portal', 'credential.txt'), 'utf8').trim();
 const linkState = async () => (await (await fetch(`${driver}/link`)).json()) as { canLink: boolean; online: boolean; daemon: string | null };
-const link = async (action: string, flags?: Record<string, number>) => (await (await fetch(`${driver}/link`, { method: 'POST', body: JSON.stringify({ action, flags }) })).json()) as { ok: boolean; error?: string; report?: { ok: boolean; rollback?: string; note?: string; before?: string; after?: string; log: string } };
+// The driver answers a POST only when the job has ended. fetch gives up on an answer at undici's headers limit (300 s); w7111:
+// that throw named neither the leg nor how long it waited, and skipped the logs below. It now says both, and fails the run.
+const link = async (action: string, flags?: Record<string, number>) => {
+  const t0 = Date.now();
+  try {
+    return (await (await fetch(`${driver}/link`, { method: 'POST', body: JSON.stringify({ action, flags }) })).json()) as { ok: boolean; error?: string; report?: { ok: boolean; rollback?: string; note?: string; before?: string; after?: string; log: string } };
+  } catch (e) {
+    const cause = (e as { cause?: { code?: string } }).cause?.code ?? (e as Error).message;
+    throw new Error(`the driver did not answer "${action}" over the link within ${Math.round((Date.now() - t0) / 1000)} s (${cause}): the job ran past fetch's 300 s headers limit or the driver hung`);
+  }
+};
 const waitFor = async (what: string, cond: () => Promise<boolean>, ms = 120_000) => {
   const end = Date.now() + ms;
   while (Date.now() < end) {
@@ -240,6 +250,10 @@ try {
   check(await waitFor('its registration gone', async () => !daemonRegistered(), 60_000), `the daemon's ${registration} is gone`);
   check(fs.existsSync(path.join(l.daemon, 'app', 'machine', 'daemon.ts')) && fs.existsSync(l.token), 'its files are kept (the code, the credential)');
   check(await waitFor("the unload job's registration to go", async () => !jobRegistered(), 60_000), `the unload job removed its own ${registration}`);
+} catch (e) {
+  // w7111: a throw (a leg the driver never answered) is a failure too, so its evidence below is printed.
+  check(false, 'the test ran to its end', (e as Error).message);
+  throw e;
 } finally {
   // A failure's evidence, before the uninstall removes the root: the job's log and the daemon's.
   if (failed) {
