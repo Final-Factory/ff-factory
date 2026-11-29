@@ -164,21 +164,72 @@ export function baselineDrift(machines: BaselineMachine[]): Map<MachinePlatform,
 }
 
 /**
- * The node each OS's daemon is to run on (w6603; lothsahn, 2026-11-27: "every windows box should be the same ... We
- * shouldn't have different scripts, etc." and "Python being in the work folder, and any other tools, should be part of
- * the install process"): the agents' pinned node, `AGENT_NODE` in server/agentNode.ts (a test keeps the two equal). Only
- * Windows has a pinned node so far; a Mac or Linux daemon is compared with its peers only (`baselineDrift`).
+ * The version each OS's tools are pinned to in this repo, which the installer and every update place in the root (w7004;
+ * lothsahn, 2026-11-29: "Dependencies that the workers use like python and UV and such should be installed and updated
+ * by the installer"): the daemon's and the agents' node (`AGENT_NODE`, server/agentNode.ts; FF_NODE_VERSION in
+ * scripts/worker/tools.sh), the daemon's python (`DAEMON_PYTHON`, server/daemonPythonPin.ts; FF_PYTHON_VERSION), the
+ * agents' git on Windows (`AGENT_GIT`, server/agentGit.ts) and claude, the Agent SDK's own binary that package-lock.json
+ * fixes. Tests keep each equal to its source. A tool with no pin here (gh, uv; git and bash on a Mac or Linux) is
+ * compared with its peers only (`baselineDrift`).
  */
-export const PINNED_DAEMON_NODE: Partial<Record<MachinePlatform, string>> = { win32: '24.22.1' };
+const UNIX_PINS = { daemonNode: '24.22.1', agentNode: '24.22.1', python: '3.13.17', claude: '2.1.323' };
+export const PINNED_TOOLS: Record<MachinePlatform, Record<string, string>> = {
+  win32: { ...UNIX_PINS, git: '2.56.1.windows.1' },
+  darwin: UNIX_PINS,
+  linux: UNIX_PINS,
+};
+
+/**
+ * The tools each OS's agents and daemon are to run from the root (w7004), each reported with its `<tool>.from`
+ * (`toolSource`): every baseline tool, except git and bash on a Mac or Linux, which have no portable build and come from
+ * the system.
+ */
+export const ROOT_TOOLS: Record<MachinePlatform, readonly string[]> = {
+  win32: ['daemonNode', 'agentNode', 'claude', 'git', 'bash', 'gh', 'python', 'uv'],
+  darwin: ['daemonNode', 'agentNode', 'claude', 'gh', 'python', 'uv'],
+  linux: ['daemonNode', 'agentNode', 'claude', 'gh', 'python', 'uv'],
+};
+
+/** Where a tool's executable is (w7004): in the root or the daemon's folder, the user's profile, or elsewhere. */
+export type ToolSource = 'ffw' | 'profile' | 'system';
+
+/** The node each OS's daemon is to run on (w6603): its PINNED_TOOLS daemonNode. */
+export const PINNED_DAEMON_NODE: Record<MachinePlatform, string> = {
+  win32: PINNED_TOOLS.win32.daemonNode!,
+  darwin: PINNED_TOOLS.darwin.daemonNode!,
+  linux: PINNED_TOOLS.linux.daemonNode!,
+};
 
 /**
  * Warn only (w6603): "daemon node 22.17.0, not the pinned 24.22.1" when a daemon reports another node than its OS's pin,
- * else undefined. Nothing acts on it yet: the installer moves the daemon onto the pinned node in a later change.
+ * else undefined. Nothing acts on it: the installer moves the daemon onto the pinned node.
  */
 export function daemonNodePinLine(platform: MachinePlatform | undefined, baseline: MachineBaseline | undefined): string | undefined {
   const pin = platform ? PINNED_DAEMON_NODE[platform] : undefined;
   const own = baseline?.tools?.daemonNode;
   return pin && own && own !== pin ? `daemon node ${own}, not the pinned ${pin}` : undefined;
+}
+
+/**
+ * Warn only (w7004): each tool off its OS's pin or not run from the root, in a line ("off the pins: claude 2.1.312, not
+ * the pinned 2.1.323, from profile; uv from profile"), else undefined. A tool not reported, or reported missing with no
+ * pin, is left out; a daemon before w7004 reports no `.from` and is checked on versions only. Nothing acts on it.
+ */
+export function pinnedToolsLine(platform: MachinePlatform | undefined, baseline: MachineBaseline | undefined): string | undefined {
+  if (!platform || !baseline?.tools) return undefined;
+  const tools = baseline.tools;
+  const pins = PINNED_TOOLS[platform];
+  const names = [...new Set([...Object.keys(pins), ...ROOT_TOOLS[platform]])];
+  const parts = names.flatMap((k) => {
+    const v = tools[k];
+    if (!v) return [];
+    const off = pins[k] && v !== pins[k] ? `, not the pinned ${pins[k]}` : '';
+    const from = tools[`${k}.from`];
+    const away = from && from !== 'ffw' && ROOT_TOOLS[platform].includes(k) ? ` from ${from}` : '';
+    if (!off && !away) return [];
+    return [off ? `${k} ${v}${off}${away ? `,${away}` : ''}` : `${k}${away}`];
+  });
+  return parts.length ? `off the pins: ${parts.join('; ')}` : undefined;
 }
 
 /** One machine's drift in a line ("tool.python 3.10.11 (beast: 3.12.10 lothdesktop)"), or undefined when none. */

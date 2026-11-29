@@ -3,10 +3,12 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { agentClaude, probeBaseline, toolCommands } from './baseline.ts';
+import { agentClaude, probeBaseline, resolveTool, toolCommands, toolSource } from './baseline.ts';
 import { installHelpersOf } from './installSsh.ts';
 import { AGENT_NODE } from '../server/agentNode.ts';
-import { FEATURE_KEYS, NON_FEATURE_KEYS, PINNED_DAEMON_NODE, baselineDrift, daemonNodePinLine, driftLine, featureFlags, flagValue, portalSettings, sanitizeBaseline, versionOf } from '../shared/machineBaseline.ts';
+import { AGENT_GIT } from '../server/agentGit.ts';
+import { DAEMON_PYTHON } from '../server/daemonPythonPin.ts';
+import { FEATURE_KEYS, NON_FEATURE_KEYS, PINNED_DAEMON_NODE, PINNED_TOOLS, ROOT_TOOLS, baselineDrift, daemonNodePinLine, driftLine, pinnedToolsLine, featureFlags, flagValue, portalSettings, sanitizeBaseline, versionOf } from '../shared/machineBaseline.ts';
 
 test('w6603: versionOf reads the version from each tool line, past node warnings', () => {
   assert.equal(versionOf('git version 2.56.1.windows.1\n'), '2.56.1.windows.1');
@@ -108,12 +110,12 @@ test('w6603 (w6613 review): the sanitiser caps keys, and a key with three values
   assert.equal(driftLine('m0', d.get('linux')), 'tool.git 1 (2 on m1, m2; 3 on m3)');
 });
 
-test('w6603: a daemon off its OS pinned node is named, warn only; an OS with no pin and an unreported node are not', () => {
+test('w6603: a daemon off its OS pinned node is named, warn only; on every OS since w7004; an unreported node is not', () => {
   assert.equal(daemonNodePinLine('win32', { tools: { daemonNode: '22.17.0' }, flags: {} }), 'daemon node 22.17.0, not the pinned 24.22.1');
   assert.equal(daemonNodePinLine('win32', { tools: { daemonNode: '24.22.1' }, flags: {} }), undefined);
   assert.equal(daemonNodePinLine('win32', { tools: {}, flags: {} }), undefined);
   assert.equal(daemonNodePinLine('win32', undefined), undefined);
-  assert.equal(daemonNodePinLine('darwin', { tools: { daemonNode: '26.5.0' }, flags: {} }), undefined);
+  assert.equal(daemonNodePinLine('darwin', { tools: { daemonNode: '26.5.0' }, flags: {} }), 'daemon node 26.5.0, not the pinned 24.22.1');
   assert.equal(daemonNodePinLine(undefined, { tools: { daemonNode: '26.5.0' }, flags: {} }), undefined);
 });
 
@@ -157,4 +159,73 @@ test('w6899: with the daemon\'s folder, the baseline probes the python the daemo
   assert.equal((await probeBaseline({ ...o, env: { PATH: 'C:\\Python310' }, exists: (p) => p === 'C:\\Python310\\python.exe' })).tools.python, '3.10.11');
   assert.equal((await probeBaseline({ ...o, env: { PATH: 'C:\\Python310' }, exists: (p) => p === own || p === 'C:\\Python310\\python.exe' })).tools.python, '3.13.17');
   assert.deepEqual(toolCommands({ ...o, env: {}, exists: (p) => p === own }).python, [own, ['--version']]);
+});
+
+test("w7004: every pin is the version the repo places: node, python, git, and the Agent SDK's claude", () => {
+  const sh = fs.readFileSync(path.join(import.meta.dirname, '..', 'scripts', 'worker', 'tools.sh'), 'utf8');
+  const shVar = (k: string) => new RegExp(`^${k}=(\\S+)$`, 'm').exec(sh)?.[1];
+  const sdk = JSON.parse(fs.readFileSync(path.join(import.meta.dirname, '..', 'node_modules', '@anthropic-ai', 'claude-agent-sdk', 'package.json'), 'utf8')) as { claudeCodeVersion: string };
+  for (const os of ['win32', 'darwin', 'linux'] as const) {
+    const pins = PINNED_TOOLS[os];
+    assert.equal(`v${pins.daemonNode}`, AGENT_NODE.version, os);
+    assert.equal(`v${pins.agentNode}`, AGENT_NODE.version, os);
+    assert.equal(pins.python, DAEMON_PYTHON.version, os);
+    assert.equal(pins.claude, sdk.claudeCodeVersion, os);
+    assert.ok(ROOT_TOOLS[os].includes('uv') && ROOT_TOOLS[os].includes('gh'), os);
+  }
+  assert.equal(`v${PINNED_TOOLS.linux.daemonNode}`, shVar('FF_NODE_VERSION'));
+  assert.equal(PINNED_TOOLS.linux.python, shVar('FF_PYTHON_VERSION'));
+  assert.equal(`v${PINNED_TOOLS.win32.git}`, AGENT_GIT.tag);
+  assert.equal(PINNED_TOOLS.linux.git, undefined);
+});
+
+test('w7004: pinnedToolsLine names each tool off its pin or not run from the root, warn only', () => {
+  const b = (tools: Record<string, string>) => ({ tools, flags: {} });
+  assert.equal(
+    pinnedToolsLine('win32', b({ claude: '2.1.312', 'claude.from': 'profile', uv: '0.11.26', 'uv.from': 'profile', gh: '2.102.0', 'gh.from': 'system', python: '3.13.17', 'python.from': 'ffw' })),
+    'off the pins: claude 2.1.312, not the pinned 2.1.323, from profile; gh from system; uv from profile',
+  );
+  assert.equal(pinnedToolsLine('win32', b({ claude: '2.1.323', 'claude.from': 'ffw', git: '2.56.1.windows.1', 'git.from': 'ffw' })), undefined);
+  // git and bash from the system are expected on a Mac or Linux, and their version has no pin there.
+  assert.equal(pinnedToolsLine('linux', b({ git: '2.43.0', 'git.from': 'system', bash: '5.2', 'bash.from': 'system' })), undefined);
+  assert.equal(pinnedToolsLine('darwin', b({ daemonNode: '26.5.0' })), 'off the pins: daemonNode 26.5.0, not the pinned 24.22.1');
+  // A daemon before w7004 reports no .from: versions only.
+  assert.equal(pinnedToolsLine('win32', b({ uv: '0.12.3', python: '3.10.11' })), 'off the pins: python 3.10.11, not the pinned 3.13.17');
+  assert.equal(pinnedToolsLine('win32', b({ python: 'missing' })), 'off the pins: python missing, not the pinned 3.13.17');
+  assert.equal(pinnedToolsLine(undefined, b({ python: '1' })), undefined);
+  assert.equal(pinnedToolsLine('win32', undefined), undefined);
+});
+
+test('w7004: toolSource puts the root and the daemon folder before the home, on each OS', () => {
+  const w = (s: string) => s.replace(/\//g, '\\');
+  assert.equal(toolSource(w('F:/ffw/tools/node/node.exe'), { root: w('F:/ffw'), home: w('C:/Users/me'), platform: 'win32' }), 'ffw');
+  assert.equal(toolSource(w('f:/FFW/daemon/x.exe'), { root: w('F:/ffw'), platform: 'win32' }), 'ffw');
+  assert.equal(toolSource(w('C:/Users/me/.local/bin/claude.exe'), { root: w('F:/ffw'), home: w('C:/Users/me'), platform: 'win32' }), 'profile');
+  assert.equal(toolSource(w('C:/Program Files/GitHub CLI/gh.exe'), { root: w('F:/ffw'), home: w('C:/Users/me'), platform: 'win32' }), 'system');
+  assert.equal(toolSource(w('F:/ffwx/gh.exe'), { root: w('F:/ffw'), platform: 'win32' }), 'system');
+  assert.equal(toolSource('/Users/me/ffw/tools/uv/uv', { root: '/Users/me/ffw', home: '/Users/me', platform: 'darwin' }), 'ffw');
+  assert.equal(toolSource('/Users/me/.local/bin/uv', { root: '/Users/me/ffw', home: '/Users/me', platform: 'darwin' }), 'profile');
+  assert.equal(toolSource('/opt/homebrew/bin/gh', { root: '/Users/me/ffw', home: '/Users/me', platform: 'darwin' }), 'system');
+  assert.equal(toolSource('/usr/bin/git', { appDir: '/home/me/ffw/daemon', home: '/home/me', platform: 'linux' }), 'system');
+});
+
+test('w7004: resolveTool takes a path as it is, else the first PATH match (with PATHEXT on Windows)', () => {
+  const w = (s: string) => s.replace(/\//g, '\\');
+  const have = (...f: string[]) => (p: string) => f.includes(p);
+  assert.equal(resolveTool(w('C:/a/claude.exe'), {}, 'win32', have()), w('C:/a/claude.exe'));
+  assert.equal(resolveTool('uv', { Path: `${w('C:/x')};${w('C:/y')}` }, 'win32', have(w('C:/y/uv.exe'), w('C:/x/uv'))), w('C:/y/uv.exe'));
+  assert.equal(resolveTool('gh', { PATH: '/a:/b' }, 'linux', have('/b/gh')), '/b/gh');
+  assert.equal(resolveTool('gh', { PATH: '/a' }, 'linux', have()), undefined);
+  assert.equal(resolveTool('', { PATH: '/a' }, 'linux', have('/a/')), undefined);
+});
+
+test('w7004: probeBaseline reports where each tool that ran is', async () => {
+  const run = async () => ({ code: 0, stdout: 'tool 1.2.3', stderr: '' });
+  const exists = (p: string) => ['/r/tools/uv/uv', '/home/me/.local/bin/gh'].includes(p);
+  const b = await probeBaseline({ run, cfg: {}, root: '/r', home: '/home/me', claude: '/home/me/.local/bin/claude', platform: 'linux', env: { PATH: '/r/tools/uv:/home/me/.local/bin' }, exists, daemonExe: '/r/node/bin/node', helperWaitMs: 1 });
+  assert.equal(b.tools['uv.from'], 'ffw');
+  assert.equal(b.tools['gh.from'], 'profile');
+  assert.equal(b.tools['claude.from'], 'profile');
+  assert.equal(b.tools['daemonNode.from'], 'ffw');
+  assert.equal(b.tools['git.from'], undefined);
 });
