@@ -29,9 +29,23 @@ and `machine/machineConfig.ts` (the daemon's read). Tests: `machine/machineConfi
       nothing.
 
    The portal's section (its record, NO_TIMED_RUNS/NO_PLAYERS) is still only reported: the portal does not take its
-   values from the file yet, and a fresh install does not read one yet. The install test in
-   `machine/machineConfigEnforce.test.ts` rebuilds a machine's daemon.json from its file: a bare daemon.json with only
-   what the installer derives converges to the file's every key, and a second update changes nothing.
+   values from the file yet. The install test in `machine/machineConfigEnforce.test.ts` rebuilds a machine's daemon.json
+   from its file: a bare daemon.json with only what the installer derives converges to the file's every key, and a second
+   update changes nothing.
+
+   **A fresh install reads it too** (w7001). `worker.ts install` (install.ps1 `-MachineConfig enforce -WorkerFence on`,
+   install.sh `--machine-config enforce --worker-fence on`), and a reinstall, put the settings they write daemon.json
+   from through the same step and checks (`installMachineConfig` → `machineConfigBefore`): with enforce, the fence on and
+   a file for this machine id that passes the owner check, the new daemon.json takes the file's chosen keys, and once the
+   portal sees the daemon the file is written back from it (seeded where there was none). The fence comes only from the
+   install's own `--worker-fence` (or the daemon.json a reinstall carries), never from the file, so a fresh install
+   without it is held like an update. Warn (the default) writes what the install always wrote and reports the drift. If
+   the daemon does not connect within 90 s after taking the file's values, the install puts daemon.json back as it
+   would write it without them, with `machineConfig: "warn"`, restarts the daemon and waits again, and leaves the file
+   as it was (`installMachineConfigPutBack`); nobody needs to be at the machine. `--machine-config-file <path>` points a
+   test install at its own file. The CI test (`machine/machineConfigEnforce.test.ts`, "w7001 (CI test install)", on
+   Linux, Windows and macOS) installs into a folder holding only a machine config file and gets the daemon.json an
+   update converges to, and a second run changes nothing.
 
 ### When the file is held
 

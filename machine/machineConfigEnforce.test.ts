@@ -9,7 +9,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { CONFIG_DAEMON_KEYS, SWITCH_DAEMON_KEYS, convergeDaemonConfig, machineConfigAfter, machineConfigFolder, machineConfigMode, seedMachineConfig, workerFenceOf, type MachineConfig } from '../shared/machineConfig.ts';
 import { DAEMON_JSON_BEFORE, dropDaemonJsonBefore, keepDaemonJsonBefore, machineConfigOwnerProblem, readMachineConfigFile, restoreDaemonJsonBefore, windowsOwnerProblem, writeMachineConfigFile } from './machineConfig.ts';
-import { machineConfigBefore, machineConfigBeforeLines, machineConfigFlag, machineConfigWrite } from '../scripts/worker/worker.ts';
+import { daemonJson, installMachineConfig, installMachineConfigPutBack, layoutOf, machineConfigBefore, machineConfigBeforeLines, machineConfigFlag, machineConfigWrite, type InstallOptions } from '../scripts/worker/worker.ts';
 import { runJob, updateFlagsOf, type JobDeps } from '../scripts/worker/linkJob.ts';
 import { workerUpdateFlags } from '../server/opsWorker.ts';
 import type { UpdateJob } from './selfUpdate.ts';
@@ -305,4 +305,115 @@ test('w6949: a seed and an apply agree on which keys are the file\'s', () => {
   const d = { ...fenced, sandboxIdleStopMinutes: 3 };
   const s = seedMachineConfig({ id: 'm5', daemon: d, portal: {} });
   for (const k of Object.keys(s.daemon)) assert.ok(CONFIG_DAEMON_KEYS.includes(k), k);
+});
+
+// w7001: a fresh install (and a reinstall) reads the machine config file as an update does. These run on this OS's own
+// platform, owner check included, so CI's Windows, macOS and Linux jobs each prove their own.
+const P = process.platform;
+const FENCE = workerFenceOf(P);
+const installOpts = (dir: string, extra: Partial<InstallOptions> = {}) =>
+  ({ maxSandboxes: 3, maxAgentsPerSandbox: 2, maxUnity: 2, portalUrl: 'https://p', machineConfigFile: path.join(dir, 'cfg', 'machine.json'), ...extra }) as InstallOptions;
+// The file as an administrator or the installer writes it: owned by this user, writable by nobody else.
+const ownFile = (file: string, c: MachineConfig) => {
+  writeMachineConfigFile(file, c);
+  if (P !== 'win32') {
+    fs.chmodSync(path.dirname(file), 0o755);
+    fs.chmodSync(file, 0o644);
+  }
+};
+// A fenced worker's own temp folder on Windows carries the Low label the owner check refuses (measured on BEAST, w7001),
+// so there, and only outside CI, the tests that need the file acted on are skipped; CI's runners are not fenced.
+const lowHere = async (t: { skip: (m: string) => void }, file: string) => {
+  if (P !== 'win32' || process.env.CI) return false;
+  if (!/Low or Untrusted/.test((await machineConfigOwnerProblem(file, { platform: P })) ?? '')) return false;
+  t.skip('the temp folder of a fenced worker has a Low label here: CI runs it');
+  return true;
+};
+const machineDaemon = { sandboxIdleStopMinutes: 5, freezeWatch: 6, longRuns: 3, workerCaps: 'enforce', slotFence: 'warn', helperHeal: 'warn' };
+
+test('w7001 (CI test install): a fresh install into a folder holding only a machine config file writes the daemon.json an update converges to, and a second run changes nothing', async (t) => {
+  const dir = tmp('fresh');
+  try {
+    const o = installOpts(dir, { workerFence: 'on', machineConfig: 'enforce' });
+    // The file names its own fence opposite to the flag: the file never moves the fence.
+    ownFile(o.machineConfigFile!, { version: 1, id: 'm5', daemon: { ...machineDaemon, [FENCE.key]: 'not-the-fence' }, portal: {}, holds: {} });
+    if (await lowHere(t, o.machineConfigFile!)) return;
+    const l = layoutOf(path.join(dir, 'root'));
+    const mc = await installMachineConfig(o, 'm5');
+    assert.equal(mc.converge.held, undefined, mc.converge.held ?? '');
+    const fresh = daemonJson(o, l, 'm5', undefined);
+    for (const [k, v] of Object.entries(machineDaemon)) assert.deepEqual(fresh[k], v, `${k} is the file's`);
+    assert.deepEqual(fresh[FENCE.key], FENCE.want, 'the fence is the flag\'s, never the file\'s');
+    assert.equal(fresh.machineConfig, 'enforce');
+    assert.ok(!('voice' in fresh) && !('token' in fresh), 'no secret goes in');
+    // The install writes the file back from what it wrote, as an update does.
+    machineConfigWrite(mc.file, mc.converge, fresh);
+    // An update of that daemon.json converges to the very same daemon.json.
+    const upd = await machineConfigBefore(fresh, {}, 'm5', { file: mc.file });
+    assert.equal(upd.converge.held, undefined);
+    assert.deepEqual(upd.converge.changed, []);
+    assert.deepEqual(upd.converge.daemon, fresh);
+    // A second run (a reinstall carries the daemon.json the first wrote) changes nothing either.
+    const o2 = installOpts(dir, { workerFence: 'on', machineConfig: 'enforce', carry: fresh });
+    const mc2 = await installMachineConfig(o2, 'm5');
+    assert.deepEqual(mc2.converge.changed, []);
+    assert.deepEqual(daemonJson(o2, l, 'm5', undefined), fresh);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('w7001: a fresh install acts only with enforce and the fence on; warn, no fence or another machine\'s file write none of its keys', async () => {
+  const dir = tmp('fresh-held');
+  try {
+    const file = installOpts(dir).machineConfigFile!;
+    ownFile(file, config({ sandboxIdleStopMinutes: 7 }));
+    const l = layoutOf(path.join(dir, 'root'));
+    const run = async (extra: Partial<InstallOptions>, id = 'm5') => {
+      const o = installOpts(dir, extra);
+      const mc = await installMachineConfig(o, id);
+      return { mc, j: daemonJson(o, l, id, undefined) };
+    };
+    const warn = await run({ workerFence: 'on' });
+    assert.equal(warn.mc.converge.mode, 'warn');
+    assert.equal(warn.j.sandboxIdleStopMinutes, undefined, 'warn only reports');
+    const unfenced = await run({ machineConfig: 'enforce' });
+    assert.match(unfenced.mc.converge.held ?? '', /fence is off/);
+    assert.equal(unfenced.j.sandboxIdleStopMinutes, undefined);
+    assert.equal(unfenced.j[FENCE.key], undefined, 'no flag, no fence: the file does not set one');
+    const other = await run({ workerFence: 'on', machineConfig: 'enforce' }, 'beast');
+    assert.ok(other.mc.converge.held, 'another machine\'s file is held');
+    assert.equal(other.j.sandboxIdleStopMinutes, undefined);
+    const none = await run({ workerFence: 'on', machineConfig: 'enforce', machineConfigFile: path.join(dir, 'nofile', 'machine.json') });
+    assert.equal(none.mc.converge.held, undefined);
+    assert.deepEqual(none.mc.converge.changed, [], 'no file: the install writes what it always did, and seeds one after');
+    assert.ok(none.mc.converge.base);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('w7001 (recovery, nobody at the machine): a daemon that does not connect after the file\'s values gets daemon.json put back without them, with warn', async (t) => {
+  const dir = tmp('putback');
+  try {
+    const o = installOpts(dir, { workerFence: 'on', machineConfig: 'enforce' });
+    ownFile(o.machineConfigFile!, { version: 1, id: 'm5', daemon: machineDaemon, portal: {}, holds: {} });
+    if (await lowHere(t, o.machineConfigFile!)) return;
+    const before = fs.readFileSync(o.machineConfigFile!, 'utf8');
+    const l = layoutOf(path.join(dir, 'root'));
+    fs.mkdirSync(l.daemon, { recursive: true });
+    const mc = await installMachineConfig(o, 'm5');
+    assert.ok(mc.converge.changed.length);
+    fs.writeFileSync(path.join(l.daemon, 'daemon.json'), JSON.stringify(daemonJson(o, l, 'm5', undefined)));
+    const lines = installMachineConfigPutBack(o, l, 'm5', undefined, mc);
+    assert.match(lines.join('\n'), /put back/);
+    const back = JSON.parse(fs.readFileSync(path.join(l.daemon, 'daemon.json'), 'utf8')) as Record<string, unknown>;
+    for (const k of Object.keys(machineDaemon)) assert.equal(back[k], undefined, `${k} is gone`);
+    assert.equal(back.machineConfig, 'warn', 'the next update does not take the file again');
+    assert.deepEqual(back[FENCE.key], FENCE.want, 'the fence the person asked for stays');
+    assert.equal(back.id, 'm5');
+    assert.equal(fs.readFileSync(o.machineConfigFile!, 'utf8'), before, 'the file is left as it was');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

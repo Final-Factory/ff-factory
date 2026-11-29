@@ -240,6 +240,12 @@ export interface InstallOptions {
   seedFrom?: string;
   /** daemon.json settings the old daemon had (a migration: its host guard, protected paths, MCP server, limits). */
   carry?: Record<string, unknown>;
+  /** w7001, a fresh install's own --worker-fence (the update's is UpdateFlags.workerFence): "on" sets this platform's fence key. */
+  workerFence?: 'on' | 'off';
+  /** w7001, a fresh install's own --machine-config: written as daemon.json's `machineConfig`; enforce takes the machine config file's chosen keys. */
+  machineConfig?: MachineConfigMode;
+  /** w7001: the machine config file a test install reads and writes instead of the OS's (machineConfigPath); never a real worker's. */
+  machineConfigFile?: string;
   /** A migration replaces the old daemon's service on purpose (worker.ts migrate). */
   replacesService?: boolean;
   /**
@@ -2078,6 +2084,8 @@ export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'pre
     isWin ? { kind: 'task', name: o.service, note: 'runs the daemon at logon' } : isLinux ? { kind: 'systemd-unit', name: o.service, note: '~/.config/systemd/user' } : { kind: 'launchagent', name: o.service, note: '~/Library/LaunchAgents' },
   );
   writeManifest(l.root, m);
+  // w7001: a fresh install or a reinstall takes this machine's config file as an update does (an update converged it already).
+  const mc = o.update ? undefined : await installMachineConfig(o, id);
   const d = isWin ? await installDaemonWin(o, l, id, f.probe) : isLinux ? await installDaemonLinux(o, l, id, f.probe) : await installDaemonMac(o, l, id, f.probe);
   say(`Daemon ${d.version} installed as ${serviceNoun(o.service)}${d.started ? ' and started' : ' (it starts at the next logon)'}.`);
   if (isLinux && f.display === false) say("Note: no desktop session's display reaches the user's systemd manager yet, so Unity editors cannot open here. Log in to the desktop (the daemon also starts with each desktop login); turn on automatic login for an unattended PC.");
@@ -2189,19 +2197,25 @@ export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'pre
   if (!o.update) machineConfigSay(l);
 
   // 6. The portal sees it.
-  const p = new Progress();
-  for (let i = 0; i < 45; i++) {
-    const w = await whoami(o.portalUrl, o.token);
-    if (w.ok && w.me.online) {
-      p.done(`The portal sees ${id} online${w.me.root ? ` with root ${w.me.root}` : ''}.`);
-      await nightlyTaskCheck(l);
-      summary(l, m);
-      return true;
-    }
-    p.update(`waiting for the daemon to connect to ${o.portalUrl} (${i * 2}s)`);
-    await new Promise((r) => setTimeout(r, 2000));
+  let online = await portalSeesIt(o, id);
+  // w7001's recovery, with nobody at the machine: a daemon that does not connect with values it took from the file gets the
+  // daemon.json the install writes without them, with machineConfig warn, and starts again; the file is left as it was.
+  if (!online && d.started && mc && mc.converge.changed.length) {
+    for (const line of installMachineConfigPutBack(o, l, id, f.probe.claude, mc)) say(line);
+    if (isWin) await ps('restarting the daemon', win.controlScript('restart', l.daemon, { task: o.service, only: true }));
+    else if (isLinux) await bash('restarting the daemon', linuxControlScript('restart', o.service));
+    else await bash('restarting the daemon', macControlScript('restart', o.service));
+    mc.converge = { ...mc.converge, held: 'put back after the daemon did not connect' };
+    online = await portalSeesIt(o, id);
   }
-  p.done(`The daemon has not connected yet. Its log: ${path.join(l.logs, 'daemon.log')}`);
+  if (online) {
+    // Only an install seen through writes the file (seeding one where there was none), as an update does.
+    if (mc) for (const line of machineConfigWrite(mc.file, mc.converge, JSON.parse(fs.readFileSync(path.join(l.daemon, 'daemon.json'), 'utf8')))) say(line);
+    await nightlyTaskCheck(l);
+    summary(l, m);
+    return true;
+  }
+  say(`The daemon has not connected yet. Its log: ${path.join(l.logs, 'daemon.log')}`);
   process.exitCode = 1;
   await nightlyTaskCheck(l);
   summary(l, m);
@@ -3110,6 +3124,45 @@ export async function machineConfigBefore(config: Record<string, unknown>, f: { 
   return { file, converge: convergeDaemonConfig({ daemon, id, platform, read, ownerProblem }) };
 }
 
+/**
+ * w7001, a fresh install or a reinstall (docs/machine-config.md): the settings it writes daemon.json from (a reinstall's
+ * carried daemon.json, else none), with this run's --machine-config and --worker-fence, go through the same step and checks
+ * an update makes (machineConfigBefore). Enforce, the file acted on: the install writes its chosen keys. The fence comes only
+ * from the flag or the carried daemon.json, never the file; warn changes nothing (machineConfigSay reports the drift after).
+ * `plain` is what the install writes without the file, for the put-back. Exported for tests.
+ */
+export async function installMachineConfig(o: InstallOptions, id: string, x: { platform?: NodeJS.Platform } = {}): Promise<{ file: string; converge: MachineConfigConverge; plain: Record<string, unknown> }> {
+  const platform = x.platform ?? process.platform;
+  const plain = applyWorkerFence({ ...(o.carry ?? {}), ...(o.machineConfig ? { machineConfig: o.machineConfig } : {}) }, o.workerFence, platform);
+  const mc = await machineConfigBefore(plain, {}, id, { platform, ...(o.machineConfigFile ? { file: o.machineConfigFile } : {}) });
+  for (const line of machineConfigBeforeLines(mc)) say(line.replace('the daemon.json before is kept until the update is seen through', 'the daemon.json without them comes back if the daemon does not connect'));
+  o.carry = mc.converge.daemon;
+  return { ...mc, plain };
+}
+
+/** w7001's put-back: daemon.json as the install writes it without the file's values, with machineConfig warn. Exported for tests. */
+export function installMachineConfigPutBack(o: InstallOptions, l: Layout, id: string, claude: string | undefined, mc: { file: string; plain: Record<string, unknown> }): string[] {
+  const text = JSON.stringify(daemonJson({ ...o, carry: { ...mc.plain, machineConfig: 'warn' } }, l, id, claude), null, 2);
+  fs.writeFileSync(path.join(l.daemon, 'daemon.json'), text, { mode: 0o600 });
+  return [`WARNING: machine config (w7001, enforce): the daemon did not connect with the values it took from ${mc.file}, so daemon.json is put back as the install writes it without them, with machineConfig warn, and the daemon starts again. The file is left as it was: fix it, then set machine_update machine_config enforce again.`];
+}
+
+/** Waits up to 90 s for the portal to see this machine online, as the install's last step. */
+async function portalSeesIt(o: InstallOptions, id: string): Promise<boolean> {
+  const p = new Progress();
+  for (let i = 0; i < 45; i++) {
+    const w = await whoami(o.portalUrl, o.token);
+    if (w.ok && w.me.online) {
+      p.done(`The portal sees ${id} online${w.me.root ? ` with root ${w.me.root}` : ''}.`);
+      return true;
+    }
+    p.update(`waiting for the daemon to connect to ${o.portalUrl} (${i * 2}s)`);
+    await new Promise((r) => setTimeout(r, 2000));
+  }
+  p.done('The daemon has not connected yet.');
+  return false;
+}
+
 /** What the update says before it installs: what the file changed, or why it was held. Exported for tests. */
 export function machineConfigBeforeLines(mc: { file: string; converge: MachineConfigConverge }): string[] {
   const c = mc.converge;
@@ -3630,6 +3683,8 @@ const USAGE = `node scripts/worker/worker.ts <install|update|reinstall|uninstall
             [--no-dev-drive] [--dev-drive-max-gb N] [--dev-drive-skip U,T] (Windows: a new install makes a Dev Drive in the root, w900)
             [--play-only] (w2004: no game repo clone, no sandboxes, no Dev Drive; the tray stays)
             [--no-unity] (w57: the portal's project is no Unity game; --max-unity may be 0)
+            [--worker-fence on|off] [--machine-config warn|enforce] [--machine-config-file <test file>] (w7001, docs/machine-config.md:
+             enforce with the fence on takes this machine's config file's chosen keys into the new daemon.json)
   update    [--max-sandboxes N] [--max-agents-per-sandbox N] [--max-unity N] (only to change them)
             [--ref portal|main|<commit> (the daemon code; default: the commit the portal runs)] [--source <checkout>]
             [--owner <user> (Windows, elevated: default the user the daemon's task runs as)] [--no-firewall] [--no-ssh]
@@ -3766,6 +3821,9 @@ export async function main(argv = process.argv.slice(2)) {
   const num = (k: string, d: number) => (opts[k] === undefined ? d : Number(opts[k]));
   if (cmd === 'install') {
     if (!opts.root || !opts['portal-url'] || !flags.has('credential-stdin')) throw new Error(USAGE);
+    // w7001: a fresh install's own fence and machine config switch (a bare flag is refused, as on the update).
+    const workerFence = flags.has('worker-fence') ? workerFenceFlag('') : workerFenceFlag(opts['worker-fence']);
+    const machineConfig = flags.has('machine-config') ? machineConfigFlag('') : machineConfigFlag(opts['machine-config']);
     await install({
       root: opts.root,
       portalUrl: opts['portal-url'].replace(/\/+$/, ''),
@@ -3792,6 +3850,9 @@ export async function main(argv = process.argv.slice(2)) {
       ...(flags.has('play-only') ? { playOnly: true } : {}),
       ...(flags.has('no-unity') ? { noUnity: true } : {}),
       ...(opts.instance ? instanceOptions(opts.instance, path.resolve(opts.root), opts) : {}),
+      ...(workerFence ? { workerFence } : {}),
+      ...(machineConfig ? { machineConfig } : {}),
+      ...(opts['machine-config-file'] ? { machineConfigFile: path.resolve(opts['machine-config-file']) } : {}),
     });
   } else if (cmd === 'update') {
     if (!opts.root) throw new Error(USAGE);

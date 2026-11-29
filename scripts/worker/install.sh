@@ -19,6 +19,8 @@
 # It asks nothing: every setting, the credential and the PATH come from the install. --max-sandboxes N,
 # --max-agents-per-sandbox N, --max-unity N change those; --worker-fence on|off sets the worker write fence (w5377);
 # --worker-caps off|warn|enforce sets the worker memory, process and temp caps' mode (w5554);
+# --machine-config warn|enforce (w6949, w7001; docs/machine-config.md) sets daemon.json's machineConfig: enforce takes the
+# machine config file's chosen keys, on an update and on a fresh install, only with --worker-fence on;
 # --transcript-lock on|off (Linux, w5702) lets each locked worker write only its own conversation's transcript;
 # --store-lock off|warn|on (w5614) makes the main clone read-only to fenced workers once every sandbox is a slot repo;
 # --shared-lock off|warn|on (w5615) clones the tool caches per slot and has the daemon install and launch players; on makes the shared ones read-only to workers;
@@ -77,6 +79,8 @@ while [ $# -gt 0 ]; do
     --long-runs) case "${2:-}" in off|warn|on) LRUNS=$2 ;; *) echo "--long-runs is off, warn or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --live-run-guard) case "${2:-}" in off|warn) LRGUARD=$2 ;; *) echo "--live-run-guard is off or warn, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --editor-git-packages) case "${2:-}" in off|warn|on) EDGITPKG=$2 ;; *) echo "--editor-git-packages is off, warn or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
+    --machine-config) case "${2:-}" in warn|enforce) MCONFIG=$2 ;; *) echo "--machine-config is warn or enforce, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
+    --machine-config-file) MCFILE=$2; shift 2 ;;
     --slot-fence) case "${2:-}" in off|warn|on) SLOTFENCE=$2 ;; *) echo "--slot-fence is off, warn or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --helper-heal) case "${2:-}" in off|warn|on) HELPERHEAL=$2 ;; *) echo "--helper-heal is off, warn or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --editor-tmpdir) case "${2:-}" in on|off) ETMP=$2 ;; *) echo "--editor-tmpdir is on or off, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
@@ -233,6 +237,7 @@ if [ "$UPDATE" = 1 ]; then
   [ -z "${LRGUARD:-}" ] || UARGS+=(--live-run-guard "$LRGUARD")
   [ -z "${EDGITPKG:-}" ] || UARGS+=(--editor-git-packages "$EDGITPKG")
   [ -z "${SLOTFENCE:-}" ] || UARGS+=(--slot-fence "$SLOTFENCE")
+  [ -z "${MCONFIG:-}" ] || UARGS+=(--machine-config "$MCONFIG")
   [ -z "${HELPERHEAL:-}" ] || UARGS+=(--helper-heal "$HELPERHEAL")
   [ -z "${ETMP:-}" ] || UARGS+=(--editor-tmpdir "$ETMP")
   [ -z "${PFENCE:-}" ] || UARGS+=(--path-fence "$PFENCE")
@@ -246,5 +251,10 @@ fi
 # --instance (w14, docs/instances.md): a second instance's daemon names its own LaunchAgent unless --service does.
 SVC=()
 if [ -n "$SERVICE" ]; then SVC=(--service "$SERVICE"); elif [ -z "$INSTANCE" ]; then SVC=(--service com.fffactory.daemon); fi
+# w7001 (docs/machine-config.md): a fresh install takes its own fence and machine config switch; enforce writes the
+# machine config file's chosen keys into the new daemon.json, only with the fence on.
+[ -z "${WFENCE:-}" ] || SVC+=(--worker-fence "$WFENCE")
+[ -z "${MCONFIG:-}" ] || SVC+=(--machine-config "$MCONFIG")
+[ -z "${MCFILE:-}" ] || SVC+=(--machine-config-file "$MCFILE")
 printf '%s\n' "$CRED" | "$NODE" "${FLAGS[@]}" "$SOURCE/scripts/worker/worker.ts" install --root "$ROOT" --portal-url "$PORTAL" \
   --max-sandboxes "$MAXSB" --max-agents-per-sandbox "$MAXAG" --max-unity "$MAXU" --slots "$SLOTS" ${SVC[@]+"${SVC[@]}"} --repo-url "$REPO" --credential-stdin $EXTRA
