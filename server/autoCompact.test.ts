@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { SessionManager, setQueryForTesting, type AutoCompaction, type SessionHandle, type TurnEndMeta } from './sessions.ts';
-import { AUTO_COMPACT_DEFAULTS, AutoCompactor, COMPACT_HOLD, COST_TRIGGER_MIN_TOKENS, DISPATCHER_FOCUS, MAX_COMPACT_ATTEMPTS, MIN_TURNS_BETWEEN, PERSONAL_FOCUS, QUIET_COMPACT_DEFAULTS, RETRY_AFTER_MS, autoCompactSettings, compactBlocker, compactionDue, quietWaitMs } from './autoCompact.ts';
+import { AUTO_COMPACT_DEFAULTS, AutoCompactor, COMPACT_HOLD, COST_TRIGGER_MIN_TOKENS, DISPATCHER_FOCUS, MAX_COMPACT_ATTEMPTS, MIN_TURNS_BETWEEN, PERSONAL_FOCUS, QUIET_COMPACT_DEFAULTS, RETRY_AFTER_MS, autoCompactSettings, compactBlocker, compactionDue, firedReason, quietWaitMs } from './autoCompact.ts';
 import { Store } from './store.ts';
 import type { Config } from './config.ts';
 import type { Requester, SessionInfo } from '../shared/types.ts';
@@ -312,7 +312,8 @@ test('w1538: above the soft threshold, after the quiet wait with no message, it 
   assert.match(auto.check(o.info.id), /^not yet: the context passed 50,000 tokens; it compacts after 0.4 s without a turn/);
   await until(() => compacted(store, o.info.id).length === 1, 'the compaction after the quiet wait');
   assert.equal(compactions.length, 1);
-  assert.deepEqual(compactions[0].auto, { trigger: 'tokens', reason: 'the context passed 50,000 tokens' });
+  assert.equal(compactions[0].auto?.trigger, 'tokens');
+  assert.match(compactions[0].auto!.reason, /^the conversation was idle past .* soft limit of 50,000 tokens \(60,000 tokens now; the hard limit is 100,000\)/);
   assert.ok(compactedAt[0] - turnEnds[0] >= 390, `it waited the quiet spell (${compactedAt[0] - turnEnds[0]} ms)`);
 });
 
@@ -342,7 +343,8 @@ test('w1538: at the hard threshold it compacts at the turn end, however busy the
   say(o.info.id, 'bigger #ctx 120000');
   await until(() => compacted(store, o.info.id).length === 1, 'the compaction at the turn end');
   assert.equal(compactions.length, 1);
-  assert.deepEqual(compactions[0].auto, { trigger: 'tokens', reason: 'the context passed 50,000 tokens' });
+  assert.equal(compactions[0].auto?.trigger, 'tokens');
+  assert.match(compactions[0].auto!.reason, /^the context reached the hard limit of 100,000 tokens \(120,000 tokens now/);
   assert.ok(compactedAt[0] - turnEnds[1] < 2000, `at the turn end (${compactedAt[0] - turnEnds[1]} ms), not after a minute`);
 });
 
@@ -367,7 +369,7 @@ test('w1538: the quiet clock survives a portal restart: a new compactor reads th
   stopFirst(() => after.stop());
   assert.match(after.check(o.info.id, ended + 30_000), /^not yet: .*\(30 s more\)/, 'it knows nothing of the turn but its saved end');
   assert.equal(compactions.length, 0);
-  assert.match(after.check(o.info.id, ended + 60_000), /^compacting: the context passed 50,000 tokens/);
+  assert.match(after.check(o.info.id, ended + 60_000), /^compacting: the conversation was idle past .* soft limit of 50,000 tokens/);
 });
 
 test('w1538: a message that arrives while a quiet-wait compaction runs waits behind it and is answered after it', async (t) => {
@@ -528,4 +530,18 @@ test('w6191: a stopped compactor arms no retry when the sessions stop after it, 
   await sleep(RETRIES[0] * 5);
   assert.equal(o.info.status, 'stopped', 'no retry started it again');
   assert.equal(o.info.compactOwed?.attempts, 1);
+});
+
+test('firedReason: names the hard limit while active, the soft limit when idle, with the token count', () => {
+  const s = { atTokens: 80_000, atTurnUsd: 1, idleSeconds: 120, hardAtTokens: 150_000 };
+  const due = compactionDue(info({ contextTokens: 155_000 }), s)!;
+  assert.match(due.reason, /passed 80,000/);
+  const hard = firedReason(due, 155_000, s);
+  assert.match(hard, /hard limit of 150,000 tokens \(155,000 tokens now/);
+  assert.match(hard, /soft limit of 80,000 was passed too/);
+  const soft = firedReason(due, 95_000, s);
+  assert.match(soft, /idle past 120 s.*soft limit of 80,000 tokens \(95,000 tokens now.*hard limit is 150,000/);
+  assert.doesNotMatch(soft, /reached the hard/);
+  assert.equal(firedReason({ trigger: 'cost', reason: 'x' }, 155_000, s), 'x');
+  assert.equal(firedReason(due, 155_000, { ...s, idleSeconds: 0 }), due.reason, 'no quiet wait: unchanged');
 });
