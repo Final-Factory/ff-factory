@@ -1202,11 +1202,16 @@ test('w855: machine_update opens a job in a harness turn, for the person\'s own 
   await new Promise((r) => setTimeout(r, 300));
   const schWin = store.readTranscript(OPS_ID, 360).filter((e) => e.kind === 'user').at(-1) as { text: string };
   assert.ok(schWin.text.includes(`-SlotClaudeHome warn -MachineConfig warn"'`), schWin.text);
+  // w7070: warn or on is followed by the agent tools publish (the installer's tools form), so the homes the new daemon makes
+  // get their plugins now; off and every other setting run none.
+  assert.ok(schWin.text.includes(` -Tools -Ref `), schWin.text);
   for (const m of ['off', 'warn', 'on'] as const) {
     ops.machineInstall(ben, { machine: 'biscuit', workId: 'w847', slotClaudeHome: m });
     await new Promise((r) => setTimeout(r, 300));
     const schLin = store.readTranscript(OPS_ID, 360).filter((e) => e.kind === 'user').at(-1) as { text: string };
     assert.ok(schLin.text.includes(`--slot-claude-home ${m} --machine-config warn'`), schLin.text);
+    assert.equal(schLin.text.includes(`-- --tools --ref `), m !== 'off', `${m}: ${schLin.text}`);
+    if (m !== 'off') assert.match(schLin.text, /WARNING with its last lines: the update stands/);
   }
   assert.deepEqual(workerUpdateFlags('win32', {}, {}, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, 'off'), ['-SlotClaudeHome off']);
   assert.deepEqual(workerUpdateFlags('linux', {}, {}, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, 'warn'), ['--slot-claude-home warn']);
@@ -1216,6 +1221,7 @@ test('w855: machine_update opens a job in a harness turn, for the person\'s own 
   await new Promise((r) => setTimeout(r, 300));
   const hhWin = store.readTranscript(OPS_ID, 360).filter((e) => e.kind === 'user').at(-1) as { text: string };
   assert.ok(hhWin.text.includes(`-HelperHeal off -MachineConfig warn"'`), hhWin.text);
+  assert.ok(!hhWin.text.includes(' -Tools -Ref '), 'another setting runs no tools publish (w5616)');
   assert.deepEqual(workerUpdateFlags('win32', {}, {}, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, 'on'), ['-HelperHeal on']);
   assert.deepEqual(workerUpdateFlags('linux', {}, {}, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, 'warn'), ['--helper-heal warn'], 'every OS writes it');
   // ...so install.sh, which the ssh update of a Mac or Linux machine runs, takes it and passes it on (w6913 review: it said
@@ -1372,6 +1378,88 @@ test('w1596: machine_update of a machine whose daemon updates over its own link:
   assert.throws(() => ops2.machineInstall(ben, { machine: 'lothlaptop', workId: 'w847' }), /machine: lothlaptop's daemon is connected but did not offer updates over its link\. Nothing was run/);
   assert.equal(store.readTranscript(OPS_ID, 20).filter((e) => e.kind === 'user').length, 0, 'no ssh job for the ops worker');
   ops2.close();
+});
+
+test('w5616 (w7070): machine_update slot_claude_home warn or on over the link runs the agent tools publish after a good update, every OS; its failure is a WARNING', async () => {
+  setQueryForTesting(fakeQuery({ stepMs: 1 }) as never);
+  const dir = tmpDir('ffsb-ops-slothome-');
+  const store = new Store(dir);
+  const sessions = new SessionManager({} as Config, store);
+  const told: string[] = [];
+  const updates: { id: string; flags: unknown }[] = [];
+  const tooled: string[] = [];
+  const good: LinkUpdateReport = { id: 'j', form: 'update', commit: 'c'.repeat(40), ok: true, exit: 0, before: '1111111', after: '1111111', log: '  ~ slotClaudeHome: off -> warn\n', at: '' };
+  let update: () => Promise<LinkUpdateReport> = () => Promise.resolve(good);
+  let tools: () => Promise<LinkUpdateReport> | undefined = () => Promise.resolve({ id: 't', form: 'tools', commit: 'c'.repeat(40), ok: true, exit: 0, log: 'slot1: ff-agents 1.37.95\n', at: '' });
+  const ops = new OpsWorker({
+    sessions,
+    store,
+    options: () => ({}),
+    tellOrchestrator: (_p, text) => void told.push(text),
+    personTurn: () => false,
+    file: path.join(dir, 'ops-worker.json'),
+    workProblem: () => undefined,
+    machine: (id) => ({ id, root: id === 'lothdesktop' ? 'F:\\ffw' : '/home/p/ffw', platform: id === 'lothdesktop' ? 'win32' : id === 'm5' ? 'darwin' : 'linux', target: 'not an ssh target' }),
+    ownRequestProblem: () => undefined,
+    linkUpdate: (id, flags) => {
+      updates.push({ id, flags });
+      return update();
+    },
+    linkTools: (id) => {
+      tooled.push(id);
+      return tools();
+    },
+  });
+  const ben = orch('be', BEN);
+  const settle = () => new Promise((r) => setTimeout(r, 50));
+  // warn and on, on Windows, macOS and Linux alike: the update, then the tools run, each with its own message.
+  for (const [machine, mode] of [['lothdesktop', 'warn'], ['m5', 'warn'], ['biscuit', 'on']] as const) {
+    told.length = 0;
+    const said = ops.machineInstall(ben, { machine, workId: 'w5616', slotClaudeHome: mode });
+    assert.match(said, new RegExp(`runs ${machine}'s agent tools publish over the link too \\(w5616: slot_claude_home ${mode}`));
+    await settle();
+    assert.deepEqual(updates.at(-1), { id: machine, flags: { slotClaudeHome: mode } });
+    assert.equal(tooled.at(-1), machine, `${machine}: the tools run follows the update`);
+    assert.equal(told.length, 2, told.join('\n---\n'));
+    assert.match(told[0], new RegExp(`^\\[machine update for w5616\\] ${machine} updated over its daemon's link`));
+    assert.match(told[1], new RegExp(`^\\[machine update for w5616\\] ${machine}'s agent tools publish over its daemon's link ended`));
+    assert.doesNotMatch(told[1], /WARNING:/);
+  }
+  // off, and any other setting, runs no tools publish, and says none.
+  const before = tooled.length;
+  for (const o of [{ slotClaudeHome: 'off' as const }, { slotFence: 'warn' as const }, {}]) {
+    told.length = 0;
+    const said = ops.machineInstall(ben, { machine: 'lothdesktop', workId: 'w5616', ...o });
+    assert.doesNotMatch(said, /agent tools publish/);
+    await settle();
+    assert.equal(told.length, 1);
+  }
+  assert.equal(tooled.length, before, 'no tools run for off or another setting');
+  // A failed update (put back) runs no tools run either.
+  update = () => Promise.resolve({ ...good, ok: false, exit: 1, rollback: 'ok', note: 'the new daemon did not come back healthy' });
+  told.length = 0;
+  ops.machineInstall(ben, { machine: 'lothdesktop', workId: 'w5616', slotClaudeHome: 'warn' });
+  await settle();
+  assert.equal(tooled.length, before, 'a failed update runs no tools');
+  assert.equal(told.length, 1);
+  // The tools run failing, refused or not taken is a WARNING; the update stands.
+  update = () => Promise.resolve(good);
+  const cases: [() => Promise<LinkUpdateReport> | undefined, RegExp][] = [
+    [() => Promise.resolve({ id: 't', form: 'tools', commit: 'c'.repeat(40), ok: false, exit: 1, note: 'the agent tools run exited 1', log: '', at: '' }), /WARNING: lothdesktop's agent tools publish over its daemon's link FAILED: the agent tools run exited 1/],
+    [() => Promise.reject(new Error('lothdesktop refused it: an update job of this machine is still running')), /WARNING: lothdesktop's agent tools publish over its daemon's link did not run: lothdesktop refused it/],
+    [() => undefined, /WARNING: .*did not run: its daemon does not take a tools run over its link now/],
+  ];
+  for (const [t, want] of cases) {
+    tools = t;
+    told.length = 0;
+    ops.machineInstall(ben, { machine: 'lothdesktop', workId: 'w5616', slotClaudeHome: 'warn' });
+    await settle();
+    assert.equal(told.length, 2, told.join('\n---\n'));
+    assert.match(told[0], /lothdesktop updated over its daemon's link/);
+    assert.match(told[1], want);
+    assert.match(told[1], /The update itself stands/);
+  }
+  ops.close();
 });
 
 test('w1106: a background poll is refused, in the command or in a scratch script it runs; a backgrounded installer and a foreground loop pass', async () => {
