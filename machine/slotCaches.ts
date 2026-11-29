@@ -792,6 +792,12 @@ export const STALE_MS = 10_000;
  * the per-name hourly dedup, so they share one key per folder.
  */
 export const RANDOM_TMP = /^\.tmp[A-Za-z0-9_-]{4,}$/;
+/**
+ * An atomic write's temp beside the file it becomes (write-file-atomic's `.claude.json.tmp.2715575.90345f9b9dec`,
+ * `policy-limits.json.stamp.json.tmp.fd129fbb`): it keys and logs as that file, so its random suffix neither makes a
+ * line of its own nor takes a name under topCap (w5616: 128 of biscuit's first day's 342 warn lines were these).
+ */
+export const ATOMIC_TMP = /\.tmp\.[0-9A-Za-z]{4,}(?:\.[0-9A-Za-z]+)?$/;
 
 export interface SharedWatchOptions {
   /** A write now is the daemon's own (a merge-back, an install, a clone). */
@@ -844,17 +850,20 @@ export function sharedEventHandler(
     )
       return;
     if (dir === top && o.skipTop?.(top, n)) return;
-    const file = path.join(dir, n);
-    if (o.daemonOwns?.(file, t)) return;
+    const written = path.join(dir, n);
+    if (o.daemonOwns?.(written, t)) return;
     if (n) {
       try {
-        const st = fs.lstatSync(file);
+        const st = fs.lstatSync(written);
         if (Math.max(st.mtimeMs, st.ctimeMs) < t - STALE_MS) return;
       } catch {
         // gone: a delete counts
       }
     }
     const grouped = RANDOM_TMP.test(n);
+    const atomicOf = n.replace(ATOMIC_TMP, "");
+    if (!grouped && atomicOf) n = atomicOf;
+    const file = path.join(dir, n);
     // perFolder: a top entry keys as its own path, the key its contents log under, so a folder and a file in it are one
     // line (Windows reports the folder too when a file in it is written, w5616).
     const key = grouped ? `${dir}/.tmp*` : o.perFolder ? (dir === top ? file : dir) : `${top}/${n}`;

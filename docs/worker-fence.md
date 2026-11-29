@@ -182,8 +182,10 @@ worker:
 - **Only one route**, a sandbox worker's only, at most 2 live per sandbox: `nightly` runs the game repo's
   `scripts/nightly/nightly_run.sh` in the caller's own sandbox, as a plain file there (no link out; junctions included, through
   `fs.realpathSync.native`, since the JS realpath leaves a Windows junction unresolved, review w6379 finding 6). It is allowed only for
-  a session the portal marks exempt "nightly", meaning it works an open nightly-run request. Nothing else a worker names is
-  run. (A `probe` route open to any sandbox worker was dropped in review w6376; the proof on a machine belongs to the
+  a session the portal marks exempt "nightly", meaning it works an open nightly-run request. The mark reaches the daemon
+  with the bench priorities, which go each minute and, for a nightly-run request, also at once when its worker is linked
+  (w6966: on 2026-11-29 LothDesktop's night called runs/start 16 s after its worker started, before the minute's push, and
+  was refused). Nothing else a worker names is run. (A `probe` route open to any sandbox worker was dropped in review w6376; the proof on a machine belongs to the
   change that turns the route on.)
 - **The env file** carries the worker's daemon token, so it must be `long-run-env-<digits>.json` directly in the caller's
   own sandbox folder: a plain file with one link (no symbolic or hard link), opened and checked through its handle. Only
@@ -526,6 +528,11 @@ folder and flags it, refusing nothing. It logs paths and the reading program onl
   behind; the way back with nobody at the machine is `ops_worker machine_update read_log off`, or the installer's
   `--read-log` / `-ReadLog`. A helper that cannot start (no rights, no compiler) logs `read log: off for now, <why>` and is
   tried again hourly.
+- Measured on LothDesktop (w6989, 2026-11-28 09:12Z to 11-29 14:55Z): it never ran there. Every try logged
+  `EnableTraceEx2 failed: access denied (5)`: the session started (StartTrace passed), and enabling the kernel providers was
+  refused, which is their own access list against the daemon's unelevated token (the logon task runs at `LeastPrivilege`),
+  not group membership as the old message said. The message now names the provider that refused. Fixing it needs an
+  admin-granted route, a decision for lothsahn (w6599).
 - macOS and Linux are later stages.
 
 ## Owner secrets: gh login, ~/.ssh, browsers, the Keychain (w5548, w5553, w5560)
@@ -850,6 +857,22 @@ Measured on biscuit (Ubuntu, Linux 7.0.0-38, Landlock ABI 8), 2026-11-28: the wa
 root for 10 minutes, across 19 folders. It logged one line: `tmp/bench.queue/timed.*.json` (the bench queue). Before
 `on`, the bench queue, the unity-slot arbiter's folder, `claude/` (Claude Code's home: `.claude.json`, sessions,
 shell snapshots, plugins) and `gamedata-home` each need a route that is not a shared write.
+
+Biscuit's first warn day, 2026-11-29 00:08 to 12:09 UTC (`slot_fence warn` sent by lothsahn's orchestrator; the
+daemon started 13 more times after that and every start logged warn): 342 lines, 4 of them the 20-names cap.
+
+| Folder | Lines | What writes it | Route needed before `on` |
+|---|---|---|---|
+| `claude/` top: `.claude.json`, `policy-limits.json*`, `remote-settings.json*`, `.last-cleanup` | 87, plus 128 of their atomic temps | every Claude Code session | a Claude home per slot, or these files allowed |
+| `claude/` `sessions`, `shell-snapshots`, `backups`, `session-env`, `plugins` | 63 | every Claude Code session | as above |
+| `repo/config` | 14 | git in a worktree sandbox (biscuit's are worktrees of the clone: `git rev-parse --git-common-dir` is `<root>/repo`) | slot repos and `store_lock on` first; until then `repo` stays in the set |
+| `player-cache/` | 20 | player builds and their pins | the player slot pool's own route |
+| `test-history/`, `nightly-history/` | 19 | test and nightly runs | the daemon writes them, or a per-slot folder |
+| `tmp/bench.queue`, `unity-slots/jobs`, `tmp/lic-check.log` | 7 | the bench queue, `unity-slot run`, the licence check | the daemon's rpc (`bench/*`, `runs/*`) |
+
+The watch sees two levels, so a worktree's writes deeper in `repo` (objects, refs, `worktrees/<slot>`) are not
+counted. Atomic temps (`<name>.tmp.<random>`) used up `claude/`'s 20 names an hour four times that day. Since
+`ATOMIC_TMP` (`machine/slotCaches.ts`) they key and log as the file they become.
 
 **Signals and abstract sockets on Linux.** Every Landlock run is scoped for signals at ABI 6+ (`SCOPE_SIGNAL`), and
 each worker is its own domain. So a worker's signal to the daemon or to a peer slot's processes is already refused:

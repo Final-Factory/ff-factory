@@ -3,12 +3,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { run } from '../server/proc.ts';
-import { DEFAULT_HANG, bridgeInfo, bridgePing, editorVerdict, restartAllowed, type HangThresholds } from '../server/unityHang.ts';
+import { DEFAULT_HANG, bridgeInfo, bridgePing, bridgeUpSince, editorVerdict, restartAllowed, type HangThresholds } from '../server/unityHang.ts';
 import { closeWindow, decide, decideClose, describeDialog, findClosable, findDialogs, listWindows, mainWindow, parsePsJson, pressButton, sceneFilesUnchanged, type Dialog } from '../server/watchdog.ts';
 import { ensureBurstPrefOn, linuxPrefsPath, realBurstPrefDeps } from './burstPref.ts';
 import { scoped } from './linuxScope.ts';
 import { DOTNET_DIR, FF_LANDLOCK, makeDotnetShm } from './writeLock.ts';
-import { fencedEditorEnv, fencedEditorEnvWarning } from './editorEnv.ts';
+import { fencedEditorEnv, fencedEditorEnvLine, fencedEditorFallbackWarning, fencedEditorFullEnvLine, fullEnvFallback, type FencedEditorEnv } from './editorEnv.ts';
 import { editorTempEnv } from './sharedCaches.ts';
 import type { GitPackages } from './gitPackages.ts';
 import { SANDBOX_EXEC, seatbeltProfile, type WorkerFence } from '../server/workerFence.ts';
@@ -50,7 +50,16 @@ export interface UnityDeps {
    * (Windows; machine/lowIntegrity.ts), or under `sandbox-exec -p <fence.profile>` (macOS, w5630). Absent: fenced launches
    * are not possible here and the editor starts unfenced.
    */
-  launchFenced?(fence: EditorFence, bin: string, args: string[], cwd: string, env?: Record<string, string>): Promise<number>;
+  launchFenced?(fence: EditorFence, bin: string, args: string[], cwd: string, env?: Record<string, string>, opts?: FencedLaunchOpts): Promise<number>;
+  /**
+   * w5901: whether the project's own MCP bridge wrote its status at or after `since` (server/unityHang.ts bridgeUpSince,
+   * every status folder). Absent: a fenced Windows start is not checked for coming up (no full-env fallback).
+   */
+  bridgeUpSince?(project: string, since: number): boolean;
+  /** w5901: a file's mtime in ms (the editor's log, whether its boot still makes progress); undefined when it is not there. */
+  mtime?(file: string): number | undefined;
+  /** w5901: a line for the daemon log. */
+  log?(line: string): void;
   exists(p: string): boolean;
   remove(p: string): void;
   sleep(ms: number): Promise<void>;
@@ -77,6 +86,36 @@ export const macLicensingClientBin = (bin: string) =>
   path.posix.join(path.posix.dirname(path.posix.dirname(bin)), 'Helpers', 'UnityLicensingClient.app', 'Contents', 'MacOS', 'Unity.Licensing.Client');
 
 const norm = (p: string) => p.replace(/[\\/]+$/, '');
+
+/**
+ * w5901: how a fenced Windows editor gets its environment. Default: the minimal one (machine/editorEnv.ts fencedEditorEnv).
+ * `fullEnv`: the daemon's whole process.env, the fallback for a sandbox whose editor did not come up with the minimal one.
+ * `onEnv`: told what the minimal environment leaves out (names only), for the fallback's WARNING.
+ */
+export interface FencedLaunchOpts {
+  fullEnv?: boolean;
+  onEnv?: (r: FencedEditorEnv) => void;
+}
+
+/**
+ * w5901: a fenced editor started with the minimal environment "comes up" when its own MCP bridge writes its status. It did
+ * not when it exits first, or when no bridge status comes within the start timeout: STALL_MS with its log silent (an editor
+ * stuck on a dialog or a licence), or CAP_MS whatever its log does (a first import of a fresh Library logs all along and may
+ * take most of an hour). Looked at every POLL_MS.
+ */
+export const BOOT = { POLL_MS: 5_000, STALL_MS: 10 * 60_000, CAP_MS: 90 * 60_000 };
+
+/**
+ * w5901: the environment a fenced Windows launch runs with (the Low launcher and the editor it starts) and its log line:
+ * the minimal one, or with `opts.fullEnv` the daemon's whole `base` and the launch's variables on top. `opts.onEnv` is
+ * told what the minimal one leaves out either way.
+ */
+export function fencedLaunchEnv(base: NodeJS.ProcessEnv, project: string, opts: FencedLaunchOpts, ...extra: (Record<string, string> | undefined)[]): { env: Record<string, string | undefined>; line: string } {
+  const minimal = fencedEditorEnv(base, ...extra);
+  opts.onEnv?.(minimal);
+  if (!opts.fullEnv) return { env: minimal.env, line: fencedEditorEnvLine(project, minimal) };
+  return { env: Object.assign({}, base, ...extra), line: fencedEditorFullEnvLine(project, minimal) };
+}
 
 /**
  * w5540: how a sandbox editor starts inside the Windows worker fence (Low integrity), from the daemon's lowSetup:
@@ -537,11 +576,16 @@ export class MacUnity {
   /** w5540: the worker fence editors start in, while the daemon has one (Windows Low integrity); undefined: unfenced. */
   private readonly fence?: () => EditorFence | undefined;
   /** w5540: whether the last start() was fenced, and why not when it was not. */
-  fenced?: { on: boolean; why?: string; warn?: boolean };
+  fenced?: { on: boolean; why?: string; warn?: boolean; fullEnv?: boolean };
   /** w6412: git packages the manifest names that Library/PackageCache lacks (machine/gitPackages.ts); unset: not looked at. */
   readonly gitPackages?: GitPackages;
   /** w6412: what the last start() said about them, if anything. */
   gitPackagesNote?: string;
+
+  /** w5901: bumped by every start and stop, so a boot check of an editor stopped or started again since then ends. */
+  private launchGen = 0;
+  /** w5901: the running boot check of the last minimal-environment start, if any (tests await it). */
+  bootChecking?: Promise<'up' | 'fell-back' | 'ended'>;
 
   constructor(repo: string, deps?: UnityDeps, bin?: () => string, platform: UnityPlatform = 'darwin', where: UnityLocation = {}, opts: { logFile?: string; fence?: () => EditorFence | undefined; env?: Record<string, string> | (() => Record<string, string>); gitPackages?: GitPackages } = {}) {
     this.repo = norm(repo);
@@ -609,6 +653,7 @@ export class MacUnity {
    * for this project go too, and the lock file an editor killed this way leaves behind is removed.
    */
   async stop(opts: { force?: boolean; graceMs?: number } = {}): Promise<string> {
+    this.launchGen++;
     let procs = await this.d.procs();
     const eds = this.editors(procs);
     const notes: string[] = [];
@@ -655,6 +700,7 @@ export class MacUnity {
     const procs = await this.d.procs();
     const eds = this.editors(procs);
     if (eds.length) return `Already running (pid ${eds.map((e) => e.pid).join(', ')}).`;
+    const gen = ++this.launchGen;
     const lock = this.lock;
     if (this.d.exists(lock)) this.d.remove(lock); // no editor has the project open, so the lock is stale
     const aside = await this.setSceneBackupsAside();
@@ -710,8 +756,24 @@ export class MacUnity {
       // w6412: a git package the cache lacks would stop a Low editor on the Package Manager dialog; with editorGitPackages
       // on, the daemon mirrors it first and the editor fetches from the mirror with the workers' Git.
       const gp = await this.prepareGitPackages(fence.gitDir, { ...process.env, ...fence.env, ...env }, true);
-      pid = await this.d.launchFenced(fence, bin, [...args, '-licensingIpc', fence.licensingIpc], this.repo, { ...env, ...gp });
-      this.fenced = { on: true };
+      // w5901: the minimal environment (machine/editorEnv.ts), unless this sandbox's editor already failed to come up with
+      // it since the daemon started; then the daemon's whole one, as before w5901.
+      let fullEnv = fullEnvFallback.has(this.repo);
+      let minimal: FencedEditorEnv | undefined;
+      const launchedAt = this.d.now();
+      const launch = () => this.d.launchFenced!(fence, bin, [...args, '-licensingIpc', fence.licensingIpc], this.repo, { ...env, ...gp }, { fullEnv, onEnv: (r) => void (minimal = r) });
+      try {
+        pid = await launch();
+      } catch (e) {
+        if (fullEnv) throw e;
+        // The launcher itself failed with the minimal environment: the same fallback as an editor that exits early.
+        fullEnvFallback.add(this.repo);
+        (this.d.log ?? console.log)(fencedEditorFallbackWarning(this.repo, `its launch failed: ${(e as Error).message.slice(0, 200)}`, minimal));
+        fullEnv = true;
+        pid = await launch();
+      }
+      this.fenced = { on: true, ...(fullEnv ? { fullEnv: true } : {}) };
+      if (!fullEnv && this.d.bridgeUpSince) this.bootChecking = this.bootCheck(gen, launchedAt, minimal);
     } else {
       // A fence the editor cannot use (no junction for its version, a unity_path not shaped <version>\Editor\Unity.exe):
       // it starts unfenced, as agents do when their fence cannot be set up, and says so.
@@ -731,7 +793,9 @@ export class MacUnity {
         ? this.fenced?.warn
           ? " under the workers' Landlock write rules, warn-only (it refuses no write; the signal scope, no_new_privs and the /proc block still apply)"
           : " inside the workers' Landlock write rules (the worker fence)"
-        : ' at Low integrity (the worker fence)';
+        : this.fenced?.fullEnv
+          ? " at Low integrity (the worker fence), with the daemon's whole environment (w5901: this sandbox's editor did not come up with the minimal one; kept until the daemon restarts)"
+          : ' at Low integrity (the worker fence), with the minimal environment (w5864)';
     const fenceNote = this.fenced ? (this.fenced.on ? onNote : ` unfenced (${this.fenced.why})`) : '';
     return `${aside ? `${aside}. ` : ''}${this.burstNote ? `${this.burstNote}. ` : ''}${this.gitPackagesNote ? `${this.gitPackagesNote}. ` : ''}Started ${bin}${fenceNote} (pid ${pid}). The Unity MCP bridge comes up once the project has loaded (a minute or more); wait for it before Unity MCP calls.`;
   }
@@ -785,6 +849,46 @@ export class MacUnity {
     } catch (e) {
       this.gitPackagesNote = `could not look at the git packages: ${(e as Error).message}`;
       return {};
+    }
+  }
+
+  /**
+   * w5901: watches a fenced editor started with the minimal environment until it comes up (its own bridge writes its status).
+   * When it does not (it exits first, or no status within the start timeout, BOOT), this sandbox keeps the daemon's whole
+   * environment until the daemon restarts, a WARNING names what the minimal one left out (names only, never a value), and
+   * the editor starts again once with the whole one, which is not checked again. A stop or another start meanwhile (a
+   * person's, a tool's, the watch's restart) ends the check: that is not a failed start. Never throws.
+   */
+  private async bootCheck(gen: number, launchedAt: number, minimal: FencedEditorEnv | undefined): Promise<'up' | 'fell-back' | 'ended'> {
+    const log = (line: string) => (this.d.log ? this.d.log(line) : console.log(new Date().toISOString(), line));
+    const min = (ms: number) => `${Math.round(ms / 60_000)} min`;
+    try {
+      let seen = false;
+      for (;;) {
+        await this.d.sleep(BOOT.POLL_MS);
+        if (gen !== this.launchGen) return 'ended';
+        if (this.d.bridgeUpSince!(this.repo, launchedAt)) return 'up';
+        const alive = this.editors(await this.d.procs()).length > 0;
+        if (gen !== this.launchGen) return 'ended';
+        if (alive) seen = true;
+        const now = this.d.now();
+        const logAt = this.logFile ? this.d.mtime?.(this.logFile) : undefined;
+        const quiet = now - Math.max(launchedAt, logAt ?? launchedAt);
+        let why: string | undefined;
+        if (!alive && seen) why = 'it exited before its MCP bridge came up';
+        else if (!alive && now - launchedAt >= 60_000) why = 'its process never showed';
+        else if (now - launchedAt >= BOOT.CAP_MS) why = `no MCP bridge status within ${min(BOOT.CAP_MS)} of its start`;
+        else if (quiet >= BOOT.STALL_MS) why = `no MCP bridge status, and its log silent for ${min(quiet)}`;
+        if (!why) continue;
+        fullEnvFallback.add(this.repo);
+        log(fencedEditorFallbackWarning(this.repo, why, minimal));
+        if (alive) await this.stop({ force: true });
+        log(`editor env (w5901): ${this.repo}: ${await this.start()}`);
+        return 'fell-back';
+      }
+    } catch (e) {
+      log(`editor env (w5901): WARNING: the boot check of ${this.repo} failed: ${(e as Error).message}`);
+      return 'ended';
     }
   }
 
@@ -882,18 +986,29 @@ export function realDeps(platform: UnityPlatform = 'darwin', log: (line: string)
       if (r.code !== 0 || !Number.isFinite(pid) || pid <= 0) throw new Error(`could not start ${bin}: ${(r.stderr || r.stdout).trim().slice(0, 300)}`);
       return pid;
     },
-    launchFenced: async (fence, bin, args, cwd, env) => {
+    launchFenced: async (fence, bin, args, cwd, env, opts = {}) => {
       if (!isLowFence(fence)) throw new Error('only a Low fence applies on Windows');
       const temp = editorTempEnv(process.env, 'win32');
       if (temp.TEMP) fs.mkdirSync(temp.TEMP, { recursive: true });
       for (const k of ['APPDATA', 'LOCALAPPDATA', 'UNITY_MCP_STATUS_DIR']) if (fence.env[k]) fs.mkdirSync(fence.env[k], { recursive: true });
-      // w5864, warn-only: the editor still gets the daemon's whole environment; the log names what the minimal one would leave out.
-      log(fencedEditorEnvWarning(cwd, fencedEditorEnv(process.env, temp, fence.env, env)));
-      const r = await run(fence.launcher, ['-e', FENCED_LAUNCH_SCRIPT, bin, cwd, JSON.stringify(args)], { timeoutMs: 60_000, env: { ...process.env, ...temp, ...fence.env, ...env } });
+      // w5901 (enforce; w5864 logged it warn-only): the launcher and the editor get the minimal environment, unless this
+      // sandbox fell back to the daemon's whole one (MacUnity.bootCheck). The log names what is left out, never a value.
+      const l = fencedLaunchEnv(process.env, cwd, opts, temp, fence.env, env);
+      log(l.line);
+      const r = await run(fence.launcher, ['-e', FENCED_LAUNCH_SCRIPT, bin, cwd, JSON.stringify(args)], { timeoutMs: 60_000, env: l.env });
       const pid = Number(r.stdout.trim().split(/\s+/).pop());
       if (r.code !== 0 || !Number.isFinite(pid) || pid <= 0) throw new Error(`could not start ${bin} at Low integrity: ${(r.stderr || r.stdout).trim().slice(0, 300)}`);
       return pid;
     },
+    bridgeUpSince: (project, since) => bridgeUpSince(project, since),
+    mtime: (file) => {
+      try {
+        return fs.statSync(file).mtimeMs;
+      } catch {
+        return undefined;
+      }
+    },
+    log,
     noAppNap: undefined,
   };
 }

@@ -1083,6 +1083,18 @@ export class MachineManager {
     for (const { id, msg } of msgs) this.post(id, msg, false);
   }
 
+  /**
+   * w6966: send one connected machine its workers' request priorities now, not at the next minute. A nightly-run worker's
+   * exempt "nightly" mark reaches its daemon only with this message, and its runs/start gate (machine/longRuns.ts) reads
+   * that mark: on LothDesktop on 2026-11-29 worker 40b1fdd0 started at 08:01:37Z and called runs/start at 08:01:53Z, before
+   * the minute's push, so the night was refused and ran tied to its worker. Nothing is sent to a machine not connected.
+   */
+  pushBenchPrioritiesTo(id: string) {
+    if (!this.links.has(id)) return;
+    const sessions = this.benchPrioritiesFor?.(id);
+    if (sessions) this.post(id, this.benchPrioritiesMsg(id, sessions), false);
+  }
+
   /** The bench_priorities message for one machine: its workers' priorities, whether it hosts one worker, and its timed-run refusal (w1861). */
   benchPrioritiesMsg(id: string, sessions: Record<string, BenchPriority>): Extract<ToDaemon, { type: 'bench_priorities' }> {
     const no = this.noTimedRuns(id);

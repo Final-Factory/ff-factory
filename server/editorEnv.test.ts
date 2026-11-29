@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { FENCED_EDITOR_ENV_ALLOW, fencedEditorEnv, fencedEditorEnvWarning } from '../machine/editorEnv.ts';
+import { FENCED_EDITOR_ENV_ALLOW, fencedEditorEnv, fencedEditorEnvLine, fencedEditorFallbackWarning, fencedEditorFullEnvLine } from '../machine/editorEnv.ts';
 import { rootEnv } from '../machine/daemon.ts';
 import { DAEMON_ONLY_ENV } from './vault.ts';
 import { SECRET_ENV } from '../shared/secretShapes.ts';
@@ -73,10 +73,18 @@ test('w5864: one spelling per name, the launch overriding the daemon whatever th
   assert.deepEqual(r.env, { TEMP: 'F:\\new', Path: 'launch' });
 });
 
-test('w5864: the warn line names variables only, never a value', () => {
+test('w5901: the start, full-env and fallback lines name variables only, never a value', () => {
   const r = fencedEditorEnv(daemonEnv(), temp, fence, sandbox);
-  const line = fencedEditorEnvWarning('F:\\ffw\\sandboxes\\slot4', r);
-  assert.match(line, /warn-only/);
-  assert.match(line, /GH_TOKEN/);
-  assert.ok(!line.includes(FAKE) && !line.includes(TOKEN_SHAPED), 'a value reached the log');
+  for (const line of [fencedEditorEnvLine('F:/ffw/sandboxes/slot4', r), fencedEditorFullEnvLine('F:/ffw/sandboxes/slot4', r), fencedEditorFallbackWarning('F:/ffw/sandboxes/slot4', 'it exited before its MCP bridge came up', r)]) {
+    assert.match(line, /GH_TOKEN/);
+    assert.match(line, /like a credential: .*FF_DAEMON_TOKEN/);
+    assert.ok(!line.includes(FAKE) && !line.includes(TOKEN_SHAPED), 'a value reached the log');
+  }
+  assert.match(fencedEditorFallbackWarning('p', 'why', r), /WARNING/);
+});
+
+test("w5901: a name the launch sets itself (TEMP, USERPROFILE) is replaced, not reported left out", () => {
+  const r = fencedEditorEnv({ ...daemonEnv(), TMPDIR: 'F:/ffw/tmp-daemon' }, { ...temp, TMPDIR: 'F:/ffw/tmp/unity' }, fence, sandbox);
+  assert.ok(!r.stripped.includes('TMPDIR'));
+  assert.equal(r.env.TMPDIR, 'F:/ffw/tmp/unity');
 });
