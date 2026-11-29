@@ -1,7 +1,9 @@
 // w7076: who else may write the machine config file (docs/machine-config.md, "Who may write it"). The owner check
 // (machineConfig.ts machineConfigOwnerProblem) says whose the file and its folder are; this one reads their ACLs and modes
-// and names every other principal that can change the file or replace it. Warn stage: its answer is reported and acted on
-// nowhere.
+// and names every other principal that can change the file or replace it. Its answer is reported; under daemon.json
+// machineConfigWriters enforce (with machineConfig enforce) it holds the file, the updater repairing first.
+
+import { WRITERS_UNREAD } from '../shared/machineConfig.ts';
 
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
@@ -10,8 +12,8 @@ import { promisify } from 'node:util';
 
 const execFileP = promisify(execFile);
 
-/** How a writers check that could not run begins its answer. */
-export const WRITERS_UNREAD = 'who may write it could not be read';
+/** How a writers check that could not run begins its answer (shared, so the portal's words can tell it). */
+export { WRITERS_UNREAD };
 
 /** Administrators and SYSTEM (machineConfig.ts TRUSTED_OWNER_SIDS). */
 const TRUSTED_SIDS = ['S-1-5-32-544', 'S-1-5-18'];
