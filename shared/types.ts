@@ -1349,6 +1349,17 @@ export interface Machine {
   /** Its sandbox editors run at below-normal priority, so a game the user plays there wins every contest for the CPU. */
   unityBelowNormal?: boolean;
   /**
+   * w7026: a cap on the frame rate of every game player its daemon starts for a timed run's legs (30 to 1000; unset: none).
+   * LothLaptop hard-powered off 2 to 4 minutes into uncapped legs. The daemon appends `-ffFeelFps <cap>` after a variant's own arguments.
+   */
+  playerMaxFps?: number;
+  /**
+   * w7026: game launch flags this computer must never start a player with (up to 16, each "-" and at most 64 characters;
+   * unset: none). LothLaptop powered off hard three times, each on a timed leg started with `-force-device-index 1` (its
+   * Radeon iGPU). The portal refuses a timed run whose variant holds one and places no run there; the daemon refuses the leg.
+   */
+  playerRefusedArgs?: string[];
+  /**
    * New sandboxes are their own git repos that borrow the main clone's objects (objects/info/alternates), not worktrees of
    * it (w5614, docs/machines.md "Slot repos"): a commit there writes nothing into the clone. 'new': new sandboxes only;
    * 'all': also each free, idle worktree sandbox, one at a time. Unset or 'off': worktrees.
@@ -1494,6 +1505,10 @@ export interface SandboxPoolSettings {
   librarySeedGB?: number;
   /** Protocol 6: start sandbox editors at below-normal priority. */
   belowNormal?: boolean;
+  /** w7026: cap on a timed leg's player frame rate (Machine.playerMaxFps); an older daemon ignores it. */
+  playerMaxFps?: number;
+  /** w7026: launch flags no timed leg's player on this computer starts with (Machine.playerRefusedArgs); an older daemon ignores it. */
+  playerRefusedArgs?: string[];
   /** w5614: sandboxes are slot repos (Machine.slotRepos). An older daemon ignores it and makes worktrees. */
   slotRepos?: 'new' | 'all';
   /** Protocol 6: folders clean-up never deletes (a live game), besides the clone, the sandboxes and the daemon's folder. */

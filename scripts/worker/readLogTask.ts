@@ -112,6 +112,45 @@ export async function machineProgramData(run: Run): Promise<string> {
   return dir;
 }
 
+/**
+ * w7091 (w7085 L3): the task as Windows has it, read unelevated (its rights let signed-in users read it): the machine's
+ * ProgramData (READ_LOG_RESOLVE_PS, HKLM's, which any account may read) and the registered task's XML, base64 so no console
+ * code page bends it, or FFW-NOTASK. readLogTaskVerdict judges what it prints.
+ */
+export function readLogTaskReadPs(task = READ_LOG_TASK): string {
+  if (!/^[A-Za-z0-9._-]+$/.test(task)) throw new Error(`"${task}" is not a task name`);
+  return `${READ_LOG_RESOLVE_PS}$s = New-Object -ComObject Schedule.Service
+$s.Connect()
+try { $t = $s.GetFolder('\\').GetTask('${task}') } catch { 'FFW-NOTASK'; exit 0 }
+'FFW-TASK ' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([string]$t.Xml))
+`;
+}
+
+const SYSTEM_PRINCIPALS = new Set(['s-1-5-18', 'system', 'nt authority\\system']);
+/**
+ * w7091 (w7085 L3): whether the task registered as FFFactoryReadLog is the installer's: it runs as SYSTEM (which only an
+ * administrator may register, so an account's own task of that name fails here) and its one action is
+ * `<the machine's ProgramData>\FFFactoryReadLog\bin\ffreadlog-<12 hex>.exe`, the admin-only folder. Anything else, or a read
+ * that did not finish, is not the installer's task: the helper heal counts it as drift and asks for its prompt again.
+ */
+export function readLogTaskVerdict(stdout: string): { ok: boolean; why: string } {
+  const dir = /^FFW-DIR (.+)$/m.exec(stdout)?.[1]?.trim();
+  if (/^FFW-NOTASK\b/m.test(stdout)) return { ok: false, why: 'not registered' };
+  const b64 = /^FFW-TASK (\S*)$/m.exec(stdout)?.[1];
+  if (!dir || !/^[A-Za-z]:\\/.test(dir) || b64 === undefined) return { ok: false, why: 'could not be read' };
+  const x = Buffer.from(b64, 'base64').toString('utf8');
+  const users = [...x.matchAll(/<UserId>\s*([^<]*?)\s*<\/UserId>/g)].map((m) => m[1]!.toLowerCase());
+  if (!users.length || users.some((u) => !SYSTEM_PRINCIPALS.has(u))) return { ok: false, why: `runs as ${users.join(', ') || 'no named account'}, not SYSTEM` };
+  if (/<GroupId>/.test(x)) return { ok: false, why: 'runs as a group, not SYSTEM' };
+  const actions = /<Actions\b[^>]*>([\s\S]*)<\/Actions>/.exec(x)?.[1] ?? '';
+  const kinds = [...actions.matchAll(/<(Exec|ComHandler|SendEmail|ShowMessage)\b/g)].map((m) => m[1]);
+  const cmds = [...actions.matchAll(/<Command>\s*([^<]*?)\s*<\/Command>/g)].map((m) => m[1]!.replace(/&quot;/g, '"').replace(/^"(.*)"$/, '$1'));
+  const bin = `${readLogTaskDir(dir)}\\bin\\`.toLowerCase();
+  const ok = kinds.length === 1 && kinds[0] === 'Exec' && cmds.length === 1 && cmds[0]!.toLowerCase().startsWith(bin) && /^ffreadlog-[0-9a-f]{12}\.exe$/i.test(cmds[0]!.slice(bin.length));
+  if (!ok) return { ok: false, why: `its action is ${cmds.join(', ') || kinds.join(', ') || 'missing'}, not ${bin}ffreadlog-<hash>.exe` };
+  return { ok: true, why: 'the installer\'s' };
+}
+
 const xml = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
 /** The task: SYSTEM, at boot and every hour after (IgnoreNew: one server), restarted on failure, no time limit. */

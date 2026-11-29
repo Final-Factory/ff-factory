@@ -53,7 +53,10 @@ if (what === 'unreachable') {
 if (what === 'linked') setInterval(() => alive({ pid: process.pid, at: new Date().toISOString(), linked: true }), 100);
 setInterval(() => {
   if (fs.existsSync(path.join(dir, 'stop.txt'))) process.exit(75);
+  // w7071: the rig's end (end.txt), or ten minutes, ends any run, stuck ones too; it says so in ended.txt as it goes.
+  if (fs.existsSync(path.join(dir, 'end.txt')) || process.uptime() > 600) process.exit(0);
 }, 100);
+process.on('exit', () => fs.appendFileSync(path.join(dir, 'ended.txt'), process.pid + '\\n'));
 `;
 
 export interface Rig {
@@ -147,14 +150,24 @@ export function rig(t: { after: (fn: () => void) => void }, plan: string, opts: 
           .split(/\r?\n/)
           .map((l) => ({ pid: +l.split(' ')[0], what: l.split(' ')[1] }))
       : [];
+  // w7071: the fake daemons are asked to end (end.txt) and waited for, never killed by the pids they wrote: most have exited
+  // by now (stop.txt), and Windows hands a freed pid out again within seconds, so that kill ended another test's process
+  // (workerCaps.test.ts's stand-in host and, through libuv's kill-on-close jobs, its whole tree: run 46299930381). A run
+  // that never says it ended is let go once its pid has gone or after 15 s; it ends itself within ten minutes.
   function end() {
-    if (!dir) return;
-    for (const p of pids()) {
+    if (!dir || !fs.existsSync(dir)) return;
+    fs.writeFileSync(path.join(dir, 'end.txt'), '');
+    const alive = (pid: number) => {
       try {
-        process.kill(p.pid, 'SIGKILL');
+        process.kill(pid, 0);
+        return true;
       } catch {
-        // Gone already.
+        return false;
       }
+    };
+    for (const t0 = Date.now(); Date.now() - t0 < 15_000; Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100)) {
+      const ended = new Set(lines(path.join(dir, 'ended.txt')).map(Number));
+      if (pids().every((p) => ended.has(p.pid) || !alive(p.pid))) return;
     }
   }
   return {
