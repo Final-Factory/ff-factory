@@ -13,8 +13,8 @@
 # 0600 and the daemon uid's), says {"event":"hello","protocol":1} to a client and then speaks the line protocol below. It takes
 # a client only when its peer credentials (SO_PEERCRED) say the daemon's uid, its process has no no_new_privs (every fenced
 # worker has it: Landlock needs it, and it cannot be cleared) and its cgroup is the daemon's own unit (agent hosts and their
-# tools run in ffw-agent-*.scope). Anyone else is told {"event":"refused"} and closed. A new client the check passes replaces
-# the old one. Without a client no fanotify group exists, so `readLog off` (the daemon never connects) costs nothing.
+# tools run in ffw-agent-*.scope). Anyone else is told {"event":"refused"} and closed, and so is
+# every client while one is served (w7106 L1: none takes the socket from a running daemon). Without a client no fanotify group exists, so `readLog off` (the daemon never connects) costs nothing.
 #
 # The lines are winReadLog.cs's: in "allow <folder>", "exact <path>", "work <folder>", "roots <pid>:<started ms> ..." (the
 # whole set each time); out {"event":"ready"}, {"event":"error","why":...}, {"event":"read","root":R,"rootAt":MS,"pid":P,
@@ -30,6 +30,7 @@ import errno
 import json
 import os
 import select
+import signal
 import socket
 import struct
 import sys
@@ -55,6 +56,7 @@ FAN_MARK_FILESYSTEM = 0x100
 FAN_OPEN = 0x20
 FAN_OPEN_EXEC = 0x1000
 FAN_Q_OVERFLOW = 0x4000
+SO_PEERPIDFD = 77  # Linux 6.5+: a pidfd of the process that called connect()
 FAN_ONDIR = 0x40000000
 INFO_FID, INFO_DFID_NAME, INFO_DFID = 1, 2, 3
 O_PATH = 0o10000000
@@ -336,12 +338,13 @@ class Tracker:
             del self.tracked[pid]
 
     def sweep(self):
-        """Each minute: a followed pid whose process is gone or started at another time (its exit lost) is dropped."""
+        """Each minute: a followed pid whose process is gone, started at another time (its exit lost) or is no longer the
+        daemon's uid (a setuid exec whose uid event was lost, w7106 I1) is dropped."""
         for pid, e in list(self.tracked.items()):
             if e.gone:
                 continue
             st = self.proc.stat(pid)
-            if st is None or (e.start is not None and st[1] != e.start):
+            if st is None or (e.start is not None and st[1] != e.start) or self.proc.uid(pid) != self.uid:
                 e.gone = self.now()
 
     # -- fanotify
@@ -593,8 +596,9 @@ class Out:
 
 
 def run(infd, outfd, uid, srv=None, take=None):
-    """One client's run, until its input ends or take(srv) (serve) hands over another client the peer check passed.
-    Returns (why it ended, the next client or None)."""
+    """One client's run, until its input ends. Returns (why it ended, None). With srv (serve), each client that connects
+    meanwhile is refused (take(srv, busy=True)): one that passed the peer check never replaces the live one (w7106 L1), and a
+    daemon that restarts gets in once its old connection closes, which its exit does by itself."""
     out = Out(outfd)
     proc = Proc()
     tr = Tracker(uid, proc, out)
@@ -622,10 +626,8 @@ def run(infd, outfd, uid, srv=None, take=None):
         while not out.dead:
             r, _, _ = select.select([infd, fan.fd, pc.s] + ([srv] if srv else []), [], [], 1.0)
             if srv in r:
-                # each new client is checked at once, so none can fill the backlog and keep the daemon from coming back
-                nxt = take(srv)
-                if nxt is not None:
-                    return 'another client of the daemon took over', nxt
+                # each new client is answered at once, so none can fill the backlog and keep the daemon from coming back
+                take(srv, True)
             if infd in r:
                 try:
                     chunk = os.read(infd, 65536)
@@ -693,12 +695,31 @@ def run(infd, outfd, uid, srv=None, take=None):
 
 
 def peer_ok(conn, uid, unit, proc):
-    """Why a client is refused, or None: the daemon's uid, no no_new_privs (no fenced worker), the daemon's own cgroup."""
+    """Why a client is refused, or None: the daemon's uid, no no_new_privs (no fenced worker), the daemon's own cgroup.
+    w7106 L2: /proc/<pid> is read after accept, so where the kernel gives a pidfd of the connecting process (6.5+) it is
+    asked after the reads whether that process still lives: if it does, its pid was not given out again in between."""
     try:
         pid, puid, _gid = struct.unpack('=iII', conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
     except OSError as e:
         return f'no peer credentials: {e}'
-    return peer_why(pid, puid, uid, unit, proc)
+    pidfd = None
+    try:
+        pidfd = conn.getsockopt(socket.SOL_SOCKET, SO_PEERPIDFD)
+    except OSError:
+        pass
+    try:
+        why = peer_why(pid, puid, uid, unit, proc)
+        if why is None and pidfd is not None:
+            try:
+                signal.pidfd_send_signal(pidfd, 0)
+            except ProcessLookupError:
+                why = f'pid {pid} exited before its check ended (its pid may have been given out again)'
+            except (OSError, AttributeError):
+                pass
+        return why
+    finally:
+        if pidfd is not None:
+            os.close(pidfd)
 
 
 def peer_why(pid, puid, uid, unit, proc):
@@ -731,13 +752,22 @@ def serve(uid, unit, path=SOCKET):
     os.chown(path, uid, -1)
     srv.listen(16)
 
-    def take(srv):
-        """The next client, when the peer check passes; anyone else is told so and closed."""
+    def take(srv, busy=False):
+        """The next client, when the peer check passes and none is served; anyone else is told so and closed."""
         try:
             conn, _ = srv.accept()
         except OSError:
             return None
         why = peer_ok(conn, uid, unit, proc)
+        if busy and not why:
+            print('refused a client of the daemon\'s unit: another is being served', file=sys.stderr, flush=True)
+            try:
+                conn.settimeout(1)
+                conn.sendall(b'{"event":"refused","why":"busy"}\n')
+            except OSError:
+                pass
+            conn.close()
+            return None
         if why:
             print(f'refused a client: {why}', file=sys.stderr, flush=True)
             try:
@@ -757,7 +787,7 @@ def serve(uid, unit, path=SOCKET):
         while conn is None:
             conn = take(srv)
         say(Out(conn.fileno()), {'event': 'hello', 'protocol': PROTOCOL})
-        # one client at a time: a new one the check passes (a restarted daemon) replaces this one
+        # one client at a time: the next is taken once this one ends (a restarted daemon's old connection closes as it exits)
         try:
             ended, nxt = run(conn.fileno(), conn.fileno(), uid, srv, take)
         finally:
@@ -845,6 +875,14 @@ def selftest():
     clock[0] += GRACE_S + 1
     tr.expire()
     check(12 not in tr.tracked, "the sweep drops a pid whose process started at another time")
+    # w7106 I1: a setuid exec whose uid event was lost: the sweep drops it too
+    P.t[14] = [10, 540, 1000, '/usr/bin/sh']
+    tr.on_fork(10, 14)
+    P.t[14] = [10, 540, 0, '/usr/bin/sudo']
+    tr.sweep()
+    clock[0] += GRACE_S + 1
+    tr.expire()
+    check(14 not in tr.tracked, "the sweep drops a pid that is no longer the daemon's uid")
     # a reused pid's fork from an unfollowed parent drops what a lost exit left
     P.t[13] = [10, 530, 1000, '/usr/bin/ls']
     tr.on_fork(10, 13)

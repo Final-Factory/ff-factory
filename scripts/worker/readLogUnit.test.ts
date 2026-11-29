@@ -48,10 +48,8 @@ test('w7025: the step refuses bad arguments before it touches anything (run as t
 test('w7025: as root the step installs the unit, whose socket answers only the daemon\'s unit; refuses a folder it did not make clean; removes it all', { skip: process.platform !== 'linux' || process.env.FF_READLOG_ROOT_TEST !== '1' }, async (t) => {
   const sudo = (...a: string[]) => spawnSync('sudo', ['-n', ...a], { encoding: 'utf8' });
   const uid = process.getuid!();
-  const leaf = fs.readFileSync('/proc/self/cgroup', 'utf8').trim().split('\n').find((l) => l.startsWith('0::'))!.split('/').pop()!;
-  // this test's own unit when it runs in one (then the socket must say hello), else one it is not in (then it must refuse)
-  const mine = leaf.endsWith('.service');
-  const unit = mine ? leaf : 'ffw-readlog-test.service';
+  // the daemon's unit stands in as ffw-readlog-test.service: its clients run in it by systemd-run, as this uid
+  const unit = 'ffw-readlog-test.service';
   t.after(() => {
     sudo('find', LINUX_READ_LOG_HELPER_DIR, '-mindepth', '1', '-maxdepth', '1', '-type', 'l', '-delete');
     sudo('chown', '0:0', LINUX_READ_LOG_HELPER_DIR);
@@ -79,7 +77,34 @@ test('w7025: as root the step installs the unit, whose socket answers only the d
     });
     c.on('error', reject);
   });
-  assert.equal(first.event, mine ? 'hello' : 'refused', JSON.stringify(first));
+  assert.equal(first.event, 'refused', `this test runs in another cgroup: ${JSON.stringify(first)}`);
+
+  // clients in the daemon's unit (systemd-run --uid): the first is served; a second while it is open is refused (w7106 L1)
+  const client = `import socket,sys
+def first():
+    s = socket.socket(socket.AF_UNIX); s.connect(${JSON.stringify(LINUX_READ_LOG_SOCKET)}); return s, s.makefile().readline().strip()
+a, la = first()
+print(la)
+if len(sys.argv) > 1:
+    b, lb = first()
+    print(lb)
+`;
+  const inUnit = (props: string[], ...extra: string[]) => sudo('systemd-run', '--quiet', `--uid=${uid}`, '--pipe', '--wait', '--collect', '--unit=ffw-readlog-test', ...props.flatMap((p) => ['-p', p]), '/usr/bin/python3', '-I', '-c', client, ...extra);
+  const served = inUnit([], 'twice');
+  assert.equal(served.status, 0, served.stderr);
+  const [hello, again] = served.stdout.trim().split('\n').map((l) => JSON.parse(l));
+  assert.equal(hello.event, 'hello', served.stdout);
+  assert.deepEqual(again, { event: 'refused', why: 'busy' }, served.stdout);
+  // the same unit and uid with no_new_privs, as every fenced worker has it: refused
+  const nnp = inUnit(['NoNewPrivileges=yes']);
+  assert.equal(JSON.parse(nnp.stdout.trim()).event, 'refused', nnp.stdout + nnp.stderr);
+  // another uid cannot even connect (the socket is 0600, the daemon's)
+  const other = sudo('-u', 'nobody', '/usr/bin/python3', '-I', '-c', client);
+  assert.notEqual(other.status, 0);
+  assert.match(other.stderr, /PermissionError/);
+  const journal = sudo('journalctl', '-u', 'ffw-readlog.service', '-o', 'cat', '--no-pager').stdout;
+  assert.match(journal, /has no_new_privs \(a fenced worker\)/, journal);
+  assert.match(journal, /another is being served/, journal);
 
   // an add again refreshes it (a fresh copy, the same name); a link planted in the folder, or the folder given to the account,
   // is refused and left as it is

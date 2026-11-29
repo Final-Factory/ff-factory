@@ -77,6 +77,8 @@ delete process.env.FF_DAEMON_TOKEN;
 // stays: scripts/ownerAckEval.ts runs on this shell's Claude login.
 export const KEPT_FF_ENV = new Set([
   'FF_CLI_SCRUB',
+  // w7025: CI's root job runs the Linux read log's root tests (sudo -n); unset, they skip
+  'FF_READLOG_ROOT_TEST',
   'FF_MEASURE_INTEGRITY',
   'FF_COMMIT_CHECK',
   'FF_KEEP_AWAKE',

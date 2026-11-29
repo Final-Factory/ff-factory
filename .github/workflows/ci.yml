@@ -160,7 +160,14 @@ jobs:
       - name: The helper and the unit, as root
         env:
           FF_READLOG_ROOT_TEST: '1'
-        run: node --import ./scripts/testEnv.ts --test server/readLog.test.ts scripts/worker/readLogUnit.test.ts
+        shell: bash
+        run: |
+          set -o pipefail
+          node --import ./scripts/testEnv.ts --test --test-reporter=spec server/readLog.test.ts scripts/worker/readLogUnit.test.ts 2>&1 | tee root-tests.txt
+          # w7106 B1: green only when both root tests ran (a skipped one once passed this job unseen)
+          for t in 'w7025: the real Linux helper, as root' 'w7025: as root the step installs the unit'; do
+            grep -F "✔ $t" root-tests.txt >/dev/null || { echo "::error::did not pass (skipped or missing): $t"; exit 1; }
+          done
 
   coverage:
     # The shards' coverage added up (scripts/lcov-merge.ts): the table one run of the whole suite printed before w5679.

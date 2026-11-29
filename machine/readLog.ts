@@ -281,13 +281,13 @@ export class ReadLog {
       this.trying = true;
       const conn = (this.d.connect ?? ((p) => net.createConnection(p)))(sock);
       let done = false;
-      const fail = (why: string) => {
+      const fail = (why: string, ms?: number) => {
         if (done) return;
         done = true;
         this.trying = false;
         clearTimeout(timer);
         conn.destroy();
-        this.later(why);
+        this.later(why, ms);
       };
       const timer = setTimeout(() => fail(`${LINUX_READ_LOG_UNIT} did not answer in 10 s`), 10_000);
       timer.unref?.();
@@ -296,12 +296,15 @@ export class ReadLog {
       const rl = readline.createInterface({ input: conn });
       rl.on('error', () => undefined);
       rl.once('line', (line) => {
-        let m: { event?: string; protocol?: number } = {};
+        let m: { event?: string; protocol?: number; why?: string } = {};
         try {
           m = JSON.parse(line);
         } catch {
           // not a hello
         }
+        // w7106 L1: the helper serves one client and refuses the next while it runs; this daemon's own last connection may
+        // not have closed yet, so it is asked again in a minute, loudly: another process of this account may hold it
+        if (m.event === 'refused' && m.why === 'busy') return fail(`${LINUX_READ_LOG_UNIT} is serving another client of this account (WARNING: if this repeats, a process in this daemon's unit holds the read log; journalctl -u ${LINUX_READ_LOG_UNIT} names its pid)`, PIPE_RETRY_MS);
         if (m.event === 'refused') return fail(`${LINUX_READ_LOG_UNIT} refused this daemon (its uid, no_new_privs or unit did not match the installed one)`);
         if (m.event !== 'hello' || m.protocol !== READ_LOG_PROTOCOL) return fail(`${LINUX_READ_LOG_UNIT} speaks protocol ${m.protocol ?? '?'}, this daemon ${READ_LOG_PROTOCOL} (the next install or update at a terminal refreshes it)`);
         if (done) return;
@@ -444,6 +447,8 @@ export class ReadLog {
       // the elevated helper's pipe dropped (its task restarted, a new helper installed): tried again in a minute, not an hour,
       // unless it keeps dropping before it is ready (w7008 L4: a helper that fails at once is not retried every minute)
       if (this.readyAt && this.now().getTime() - this.readyAt >= PIPE_STEADY_MS) this.drops = 0;
+      // w7106 L1: on Linux the helper ends a client only when it stops or restarts (it never hands the socket to another)
+      if (this.platform === 'linux' && this.elevated && this.readyAt && !error) this.d.log(`read log: WARNING: ${LINUX_READ_LOG_UNIT} closed its socket while it ran (the unit stopped or restarted; journalctl -u ${LINUX_READ_LOG_UNIT} says why)`);
       this.readyAt = 0;
       const soon = this.elevated && ++this.drops < PIPE_DROPS;
       this.later(error ?? (this.elevated ? `${this.platform === 'linux' ? `${LINUX_READ_LOG_UNIT} closed its socket` : 'the elevated helper closed its pipe'}${soon ? '' : ` ${this.drops} times in a row within ten minutes of starting`}` : `its helper ended (exit ${code})`), soon ? PIPE_RETRY_MS : RETRY_MS);

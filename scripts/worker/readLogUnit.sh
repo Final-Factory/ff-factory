@@ -95,6 +95,10 @@ ProtectKernelModules=yes
 ProtectControlGroups=yes
 RestrictAddressFamilies=AF_UNIX AF_NETLINK
 RestrictRealtime=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+ProtectKernelLogs=yes
+ProtectHostname=yes
 LockPersonality=yes
 SystemCallArchitectures=native
 

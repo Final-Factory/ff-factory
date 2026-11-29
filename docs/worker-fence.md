@@ -618,9 +618,18 @@ Same records, caps, files and off switch as Windows above; only the helper diffe
 - **The socket** is `/run/ffw-readlog/readlog.sock`. Its folder is the unit's RuntimeDirectory, root's and 0755; the
   socket is bound under umask 077 and given to the daemon's uid. The helper checks each client's peer credentials
   (SO_PEERCRED) and serves only a process that has the daemon's uid, has `no_new_privs` off and runs in a cgroup whose
-  leaf is the daemon's unit (`com.fffactory.daemon.service`). Every fenced worker runs with `no_new_privs` (Landlock
-  needs it), so no worker can open the channel or switch logging off; one that tries gets `{"event":"refused"}` and is
-  closed. Where Landlock has ABI 9, the fence also denies a worker any connect under `/run/ffw-readlog`
+  leaf is the daemon's unit (`com.fffactory.daemon.service`). The cgroup leaf is no barrier on its own: the user's
+  systemd delegates its tree to the account, so any process of the account can move itself into the daemon's unit
+  (w7106 L1). The barrier is `no_new_privs`, which every fenced worker has (Landlock needs it). So while the write lock
+  is on (`writeLock`), no worker can open the channel or switch logging off; one that tries gets `{"event":"refused"}`
+  and is closed. With the fence off, a worker is an unfenced process of the account and can do this, as it can already
+  edit daemon.json or stop the daemon. The helper serves one client at a time and refuses every other while it runs
+  (`{"event":"refused","why":"busy"}`, and a journal line), so even a client that passes the check cannot push the
+  daemon off its socket. A daemon that restarts gets in because its old connection closes when it exits. The daemon
+  logs a `WARNING` when the helper closes its socket while it runs, and when it is refused as busy. The pid in the
+  peer credentials is read in `/proc` after accept. Where the kernel gives `SO_PEERPIDFD` (6.5+), the helper then
+  checks through the pidfd that the connecting process still lives, so its pid was not handed to another process in
+  between (w7106 L2). Where Landlock has ABI 9, the fence also denies a worker any connect under `/run/ffw-readlog`
   (`--deny-unix`; biscuit has ABI 8, so there the peer check alone holds). Node cannot read peer credentials, so the
   daemon trusts the socket only when the socket's folder and every folder above it are root's, written by nobody
   else, and not links (`socketDirProblem`). There is no own-child fallback, since fanotify needs root. Without the
@@ -640,14 +649,19 @@ Same records, caps, files and off switch as Windows above; only the helper diffe
   - **The unit file.** Its text is written with mktemp inside `/etc/systemd/system` and moved over, so no temp folder
     another account writes is involved (F2).
   - **The unit's limits.** Capabilities are bounded to SYS_ADMIN, DAC_READ_SEARCH, SYS_PTRACE, NET_ADMIN and CHOWN, with
-    `ProtectSystem=strict`, `NoNewPrivileges` and only AF_UNIX and AF_NETLINK sockets.
+    `ProtectSystem=strict`, `NoNewPrivileges`, `RestrictNamespaces`, `RestrictSUIDSGID`, `ProtectKernelLogs`,
+    `ProtectHostname` and only AF_UNIX and AF_NETLINK sockets. `PrivateTmp` and `ProtectHome` are left out on purpose:
+    both give the helper its own view of mounts, and it resolves the paths of opens through its view.
 
-  The uninstall removes the unit and the folder, under the same checks. Without a terminal it prints the two sudo
-  commands to run.
+  The uninstall removes the unit and the folder, under the same checks. Without a terminal it prints the sudo
+  commands to run, chained in one line.
 - **What is left (by design):** the installer's own process is the trust root at its sudo prompt, as on every OS. A
-  worker that escapes the fence to an unfenced process of the account (for example with `systemd-run --user`) is no
-  longer a worker as far as this check goes; it still cannot pass the cgroup check without running in the daemon's own
-  unit. pid reuse within the 90 s window is negligible (pid_max is 4194304 on biscuit).
+  process of the account without `no_new_privs` (a worker with the fence off, or one that escaped it, for example with
+  `systemd-run --user`) can pass the peer check, since it can move into the daemon's unit. It still cannot take the
+  socket from a running daemon (busy), only connect while no daemon does. That is the same reach as editing
+  daemon.json. pid reuse for the roots within the 90 s window is negligible (pid_max is 4194304 on biscuit). For the
+  peer check, the pidfd test above closes it on 6.5+ kernels. On older kernels a short race remains, and each try
+  leaves a journal line.
 - **The allowlist** is `readAllowLinux`, and each entry carries its reason in the code. On it: the work root, /usr,
   /bin, /sbin and the lib folders, /etc, /opt, /snap and its real path, the DNS stub's folder, the font cache, and `/`
   plus each folder above the work root as exact entries (the folder itself, not what is in it). Not on it: home

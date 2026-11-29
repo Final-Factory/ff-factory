@@ -1172,7 +1172,7 @@ test('w855: machine_update opens a job in a harness turn, for the person\'s own 
   const rlLinux = store.readTranscript(OPS_ID, 360).filter((e) => e.kind === 'user').at(-1) as { text: string };
   assert.ok(rlLinux.text.includes('--read-log off'), rlLinux.text);
   assert.deepEqual(workerUpdateFlags('linux', {}, {}, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, 'warn'), ['--read-log warn']);
-  assert.deepEqual(workerUpdateFlags('darwin', {}, {}, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, 'warn'), [], 'macOS has no read log yet (w7024)');
+  assert.deepEqual(workerUpdateFlags('darwin', {}, {}, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, 'warn'), ['--read-log warn'], 'install.sh takes it on every POSIX OS; the handler refuses read_log on a Mac until w7024');
   for (const m of ['off', 'warn'] as const) {
     ops.machineInstall(ben, { machine: 'beast', workId: 'w847', readLog: m });
     await new Promise((r) => setTimeout(r, 300));
