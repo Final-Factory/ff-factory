@@ -197,10 +197,11 @@ class Tracker:
         self.allow = []
         self.exact = set()
         self.work = None
+        self.marked = 0  # the file systems fanotify watches (run() sets it after each mark_all)
         self.seen = set()
         self.refused = set()
         self.minute = 0
-        self.counts = dict(fileEvents=0, procEvents=0, reported=0, dropped=0, overflow=0, lost=0)
+        self.counts = dict(fileEvents=0, procEvents=0, followedOpens=0, unresolved=0, reported=0, dropped=0, overflow=0, lost=0)
 
     # -- the daemon's lines
     def command(self, line):
@@ -217,6 +218,9 @@ class Tracker:
             self.work = norm(line[5:])
         elif line.startswith('roots'):
             self.set_roots(line[5:])
+        elif line == 'stat':
+            # the counts so far, without starting the minute again (the cap stays the minute's)
+            self.stat_line(reset=False)
 
     def refuse(self, root, why):
         if root in self.refused:
@@ -380,9 +384,12 @@ class Tracker:
         self.counts['reported'] += 1
         say(self.out, {'event': 'read', 'root': e.root, 'rootAt': e.root_at, 'pid': pid, 'image': e.image, 'path': p})
 
-    def stat_line(self):
+    def stat_line(self, reset=True):
         c = self.counts
-        say(self.out, {'event': 'stat', **c, 'tracked': sum(1 for e in self.tracked.values() if not e.gone)})
+        say(self.out, {'event': 'stat', **c, 'tracked': sum(1 for e in self.tracked.values() if not e.gone),
+                       'roots': len(self.roots), 'marked': self.marked})
+        if not reset:
+            return
         for k in c:
             c[k] = 0
         self.minute = 0
@@ -614,6 +621,7 @@ def run(infd, outfd, uid, srv=None, take=None):
         say(out, {'event': 'error', 'why': f'the proc connector: {e}'})
         return 'netlink', None
     fan.mark_all()
+    tr.marked = len(fan.mounts)
     for n in fan.notes:
         say(out, {'event': 'trace', 'msg': n})
     tr.walk(orphans=True)
@@ -673,7 +681,11 @@ def run(infd, outfd, uid, srv=None, take=None):
                 tr.counts['fileEvents'] += 1
                 if tr.follows(pid) is None:
                     continue
-                tr.on_open(pid, fan.resolve(fsid, handle, name))
+                tr.counts['followedOpens'] += 1
+                p = fan.resolve(fsid, handle, name)
+                if p is None:
+                    tr.counts['unresolved'] += 1
+                tr.on_open(pid, p)
             for pid in exits:
                 tr.on_exit(pid)
             tr.expire()
@@ -682,6 +694,7 @@ def run(infd, outfd, uid, srv=None, take=None):
                 next_min = t + 60
                 tr.sweep()
                 fan.mark_all()
+                tr.marked = len(fan.mounts)
                 tr.stat_line()
             if t >= next_hour:
                 next_hour = t + 3600

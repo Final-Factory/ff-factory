@@ -429,7 +429,7 @@ async function fakeUnit(t: { after: (f: () => void) => void }, first: object = {
     c.on('error', () => undefined);
     c.write(`${JSON.stringify(first)}\n`);
   });
-  await new Promise<void>((r) => server.listen(sock, r));
+  await new Promise<void>((r) => server.listen({ path: sock }, r));
   t.after(() => {
     for (const c of conns) c.destroy();
     server.close();
@@ -531,7 +531,14 @@ test('w7025: the real Linux helper, as root, reports a file a host\'s child open
   helper.stdin.write(`roots ${host.pid}:${startedAt}\n`);
   await new Promise((r) => setTimeout(r, 300));
   host.stdin!.write('go\n');
-  await until(() => got.some((m) => m.event === 'read' && m.path === `${outside}/secret.txt`), 'the outside read');
+  const sawRead = () => got.some((m) => m.event === 'read' && m.path === `${outside}/secret.txt`);
+  for (let i = 0; i < 100 && !sawRead(); i++) await new Promise((r) => setTimeout(r, 50));
+  if (!sawRead()) {
+    // where it stopped: the helper's counts so far (file opens seen, the followed ones, those with no path, roots, marks)
+    helper.stdin.write('stat\n');
+    await until(() => got.some((m) => m.event === 'stat'), 'the stat line');
+  }
+  assert.ok(sawRead(), `the outside read: ${JSON.stringify(got)}`);
   const read = got.find((m) => m.event === 'read' && m.path === `${outside}/secret.txt`)!;
   assert.equal(read.root, host.pid);
   assert.equal(read.rootAt, startedAt);
