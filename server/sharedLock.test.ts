@@ -134,8 +134,8 @@ test('Linux: "on" leaves players and seed out and opens only the other children 
   };
   assert.deepEqual(children('cache'), ['dotnet', 'ms-playwright', 'npm', 'nuget', 'pip', 'upm', 'uv']);
   assert.deepEqual(children('cache/nuget'), ['packages']);
-  // w7004: uv and gh are named though this root has neither (Mac and Linux keep theirs in the daemon's folder): ff-landlock.py only skips a name it is given.
-  assert.deepEqual(children('tools'), ['gh', 'low', 'node', 'unity-low', 'uv']);
+  // w7004: uv, gh and python are named though this root has none (Mac and Linux keep theirs in the daemon's folder): ff-landlock.py only skips a name it is given.
+  assert.deepEqual(children('tools'), ['gh', 'low', 'node', 'python', 'unity-low', 'uv']);
   assert.ok(!off.includes('--rw-children') || !off.includes(path.join(root, 'cache')));
 });
 

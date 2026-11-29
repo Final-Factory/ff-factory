@@ -81,6 +81,8 @@ import { FileTail, defaultEventsFile } from '../server/maxEvents.ts';
 import { OutsideWatch, outsideWatchFile, readOutsideWatch } from './outsideWatch.ts';
 import { copyTree, removeTree, run } from '../server/proc.ts';
 import { agentClaude, pinnedClaude, probeBaseline } from './baseline.ts';
+import { pinnedAgentPython } from '../server/agentPython.ts';
+import { DAEMON_PYTHON } from '../server/daemonPythonPin.ts';
 import { machineConfigRecheckDelay, machineConfigTrust, readMachineConfigReport, writeMachineConfigPortal } from './machineConfig.ts';
 import { PINNED_TOOLS, type MachineBaseline } from '../shared/machineBaseline.ts';
 import { sanitizePortalWrite } from '../shared/machineConfig.ts';
@@ -2543,7 +2545,8 @@ export class Daemon {
       // ff-pr (w1478): a worker's push, PR, landed check and merge on green, one command each.
       installPrShim(bin, node);
       // w5836: python where a macOS or Linux machine has only python3, for the documented `python "$FF_SKILLS/…"` commands.
-      installPythonShim(bin);
+      // w7004 step 6: it looks in the agents' python's folder first, the one their PATH has before the computer's.
+      installPythonShim(bin, [this.agentPythonDir(), process.env.PATH].filter(Boolean).join(path.delimiter));
       // ffu-slot (w3764): a worker's ffu checkout with a warm cargo target, leased from <install>/ffu-sandboxes.
       installFfuSlotShim(bin, cleanupFactsFile(appDirOfConfig(this.cfg)), FFU_SLOTS_DEFAULT_MAX, node);
       return bin;
@@ -3660,7 +3663,9 @@ export class Daemon {
     // w7004 step 4: and the pinned gh's folder (tools\gh\bin, the daemon's gh-<version>/bin), the one the gh-app shim's
     // findRealGh, ff-pr and agents' shells then find first. With none placed yet, the computer's gh on PATH, as before.
     const ghExe = this.pinnedGhDecision();
-    const first = [this.slotBin, agentNodePathDir(this.cfg.root), uvDir, ghExe && path.dirname(ghExe)].filter((d): d is string => !!d);
+    // w7004 step 6: and the agents' python's folder, so `python` (and on Mac and Linux `python3`) and uv's own interpreter
+    // search find it first. With none placed yet, the python on PATH, as before.
+    const first = [this.slotBin, agentNodePathDir(this.cfg.root), uvDir, ghExe && path.dirname(ghExe), this.agentPythonDir()].filter((d): d is string => !!d);
     if (first.length) {
       // Windows keeps it as "Path": the same key, or the agent would get two.
       const key = Object.keys(process.env).find((k) => k.toUpperCase() === 'PATH') ?? 'PATH';
@@ -4666,6 +4671,21 @@ export class Daemon {
   private pinnedUvMemo?: { uv: string; uvx: string } | null;
   private pinnedGhMemo?: string | null;
   private pinnedClaudeMemo?: string | null;
+  private pinnedPythonMemo?: string | null;
+  /**
+   * w7004 step 6: the folder of the agents' python (server/agentPython.ts pinnedAgentPython: Windows `<root>	ools\python`
+   * once its stamp checks, Mac and Linux `<daemon folder>/agent-python-<version>/bin`), decided once and logged; undefined
+   * keeps the python on PATH, as before. Never the daemon's own python (the trusted one the guard runs).
+   */
+  private agentPythonDir(): string | undefined {
+    if (this.pinnedPythonMemo === undefined) {
+      let why = 'not found';
+      const found = pinnedAgentPython(this.cfg.root, appDirOfConfig(this.cfg), process.platform, { why: (w) => (why = w) });
+      this.pinnedPythonMemo = found ?? null;
+      log(found ? `python: agents run the pinned python ${DAEMON_PYTHON.version} in ${found} (w7004)` : `python: the agents' pinned python is not placed here yet (${why}); keeping the python on PATH`);
+    }
+    return this.pinnedPythonMemo ?? undefined;
+  }
   /**
    * w7004 step 5: the claude this daemon's agents run (and its Low copy, its usage probe and its baseline's `claude`),
    * decided once and logged: the pinned one (baseline.ts pinnedClaude) unless daemon.json `pinnedClaude` is 'off', else

@@ -135,7 +135,7 @@ function stamped(s: Spec, dir: string, stampFile: string, archive: string): { ok
  * its stamp. Output that cannot be read, or an icacls that fails or throws, counts against the copy: it is put there again,
  * which needs nobody.
  */
-async function labelsProblem(dir: string, d: AgentUvGhDeps): Promise<string | undefined> {
+export async function labelsProblem(dir: string, d: Pick<AgentUvGhDeps, 'exec'>): Promise<string | undefined> {
   try {
     const r = await d.exec('icacls', [dir, '/T', '/C'], { timeoutMs: 5 * 60_000 });
     if (r.code !== 0) return `labels that could not be read (icacls ${r.code}: ${(r.stderr || r.stdout).trim().slice(-200)})`;
