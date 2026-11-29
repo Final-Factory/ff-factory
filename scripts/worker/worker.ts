@@ -148,7 +148,7 @@ export interface Manifest {
   /**
    * w7042: whether this root is a test install (install --no-cleanup), as the install and every update since wrote it. It is
    * the installer's own marker: daemon.json's `leftovers: false` may also come from the machine config file (w7001), so it
-   * no longer tells by itself. Absent on a root installed before w7042: isTestInstall falls back to daemon.json then.
+   * no longer tells by itself. False rules a root out (isTestInstall); absent on a root installed before w7042.
    */
   testInstall?: boolean;
   /**
@@ -2616,18 +2616,20 @@ export function applyMediumAgentFolders(config: Record<string, unknown>, setting
 }
 
 /**
+ * Whether a root is a test install (install --no-cleanup, w1596): daemon.json's `leftovers: false`, as daemonJson writes it
+ * for --no-cleanup, on a root whose root.json does not rule it out (w7042: `testInstall: false`, a root installed as an
+ * ordinary one, whose `leftovers: false` came from the machine config file). The marker only rules out: dropping
+ * `leftovers` from a test root's daemon.json still makes it an ordinary one (update-e2e step 7). Exported for tests.
+ */
+export function isTestInstall(m: Pick<Manifest, 'testInstall'> | undefined, config: { leftovers?: unknown }): boolean {
+  return m?.testInstall !== false && config.leftovers === false;
+}
+
+/**
  * The install options an update runs with (w613): the root's own root.json and daemon.json, every setting carried
  * (beast's agent total, protected paths, the Library seed, the editors' priority, the disk guard, cleanup, the Unity
  * paths), the limits from the flags only when given, and the machine's own credential. Exported for tests.
  */
-/**
- * Whether a root is a test install (install --no-cleanup, w1596): root.json's own marker (w7042), else, for a root installed
- * before it, daemon.json's `leftovers: false` as daemonJson writes it for --no-cleanup. Exported for tests.
- */
-export function isTestInstall(m: Pick<Manifest, 'testInstall'> | undefined, config: { leftovers?: unknown }): boolean {
-  return typeof m?.testInstall === 'boolean' ? m.testInstall : config.leftovers === false;
-}
-
 export function planUpdate(root: string, m: Manifest, config: Record<string, unknown>, token: string, f: UpdateFlags & { absoluteWorktrees?: boolean }, platform: NodeJS.Platform = process.platform): InstallOptions {
   const pool = (config.sandboxes && typeof config.sandboxes === 'object' ? config.sandboxes : {}) as Record<string, unknown>;
   const pick = (flag: number | undefined, key: string, fallback: number) => (flag !== undefined ? flag : typeof pool[key] === 'number' ? (pool[key] as number) : fallback);
@@ -3119,7 +3121,7 @@ export async function tools(root: string, ownerFlag?: string): Promise<number> {
   let claude: string | undefined;
   // No readable daemon.json: warn, and treated as a test install, so an unsuffixed root never makes or narrows rules blind.
   let heal: HelperHealSetting = 'warn';
-  let testInstall = m.testInstall ?? true;
+  let testInstall = true;
   // An instance's own Claude Code folder (daemon.json env, w14): its plugins go where its agents look.
   let env: NodeJS.ProcessEnv = process.env;
   try {

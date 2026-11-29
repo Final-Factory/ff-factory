@@ -605,7 +605,7 @@ reinstalling beast and m5 on 2026-10-07, f3f19c0 → 9ea8476):
   installer run again: the firewall rules (the agent node's tailnet only), the player-slot file and the portal's key
   (written only where an sshd already answers, never turning one on) are made by every update, whatever root.json
   remembers, so a machine that joined without them gets them on its next normal update. `--no-firewall` and `--no-ssh`
-  (`install.ps1 -Update -NoFirewall`/`-NoSsh` too) still leave one out for that run, and a test install (root.json's `testInstall`, else daemon.json `leftovers` false on a root from before w7042) keeps only what it made. An update that is
+  (`install.ps1 -Update -NoFirewall`/`-NoSsh` too) still leave one out for that run, and a test install (daemon.json `leftovers` false, unless root.json's `testInstall` is false, w7042) keeps only what it made; dropping `leftovers` makes a test root an ordinary one. An update that is
   elevated, or run at the PC, takes the step with no prompt or with the person's own. One the portal sends over the
   daemon's link (no console, not elevated) reads the helpers first: when something is positively off (never on an
   `unread` read alone) and `helperHeal` is on (the default), it asks for **one** administrator prompt on the PC's desktop,
@@ -1605,7 +1605,7 @@ untracked work.
 Test installs use their own service name (`-Service FFWorkerTest-…` / `--service com.fffactory.…`), their own Unity slots
 mailbox (`-UnitySlotsDir`), `-NoCleanup` (the test daemon must not clean a computer that holds other work: since w1596 it also
 runs no leftover reaper, which reads every process on the computer and the shared player slots, starts no tray, and on a Mac
-leaves the computer's player-slots pointer alone; daemon.json `leftovers: false`; root.json's `testInstall: true` keeps it one through its updates, w7042) and, where the computer's own git is older than 2.48,
+leaves the computer's player-slots pointer alone; daemon.json `leftovers: false`, carried by its updates; root.json's `testInstall` records it, w7042) and, where the computer's own git is older than 2.48,
 `-AbsoluteWorktrees`. Once git makes a worktree with relative paths it marks the clone
 `extensions.relativeWorktrees`, and every older git refuses to open it (measured: git 2.45.1 says "unknown repository
 extension"). So on a real install every git the daemon and its tools use must be 2.48+, which is why the installer

@@ -459,7 +459,7 @@ test('w7042 (CI test install): with leftovers false in the machine config, an up
   }
 });
 
-test('w7042: a --no-cleanup test install stays one through its updates by root.json\'s marker, and a root from before the marker by daemon.json', () => {
+test('w7042: a --no-cleanup test install stays one through its updates, the marker only rules a root out, and dropping leftovers still makes a test root ordinary', () => {
   const dir = tmp('w7042-test');
   try {
     const root = path.join(dir, 'root');
@@ -467,7 +467,7 @@ test('w7042: a --no-cleanup test install stays one through its updates by root.j
     const m = manifestFor(undefined, o, 'm5', root, '2026-11-29T00:00:00.000Z', P);
     assert.equal(m.testInstall, true);
     const j = daemonJson(o, layoutOf(root), 'm5', undefined);
-    assert.equal(planUpdate(root, m, j, 'ffm_x', {}, P).noCleanup, true, 'the marker keeps it a test install');
+    assert.equal(planUpdate(root, m, j, 'ffm_x', {}, P).noCleanup, true, 'a test install stays one');
     // An update writes the marker again from its own noCleanup, so it holds through every update.
     assert.equal(manifestFor(m, planUpdate(root, m, j, 'ffm_x', {}, P), 'm5', root, '2026-11-30T00:00:00.000Z', P).testInstall, true);
     // A root installed before w7042 has no marker: daemon.json's leftovers false still tells, as before.
@@ -476,9 +476,17 @@ test('w7042: a --no-cleanup test install stays one through its updates by root.j
     assert.equal(isTestInstall(old, j), true);
     assert.equal(planUpdate(root, old, j, 'ffm_x', {}, P).noCleanup, true);
     assert.equal(isTestInstall(old, { leftovers: true }), false);
-    // The marker wins over daemon.json both ways.
+    // The marker only rules out: an ordinary root stays one whatever leftovers says.
     assert.equal(isTestInstall({ testInstall: false }, { leftovers: false }), false);
-    assert.equal(isTestInstall({ testInstall: true }, {}), true);
+    // update-e2e step 7: dropping leftovers from a test root's daemon.json makes it an ordinary one, and with the heal
+    // on its update makes the firewall rules and the ssh key again and turns clean-up back on.
+    const { leftovers: __, ...plain } = j as Record<string, unknown>;
+    assert.equal(isTestInstall(m, plain), false);
+    const healed = planUpdate(root, m, { ...plain, helperHeal: 'on' }, 'ffm_x', {}, P);
+    assert.equal(healed.noCleanup, undefined);
+    assert.equal(healed.firewall, true);
+    assert.equal(healed.ssh, true);
+    assert.equal(manifestFor(m, healed, 'm5', root, '2026-12-01T00:00:00.000Z', P).testInstall, false, 'and its root.json says so from then on');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

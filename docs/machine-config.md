@@ -111,8 +111,9 @@ its value. The machine's credential stays in `<root>\secrets`, and the vault sta
   baseline already compares) and the per-machine choices `sandboxIdleStopMinutes`, `sessionSweep`, `cleanup`,
   `hostGuard`, `voice` and `ownRunners`. A key left out is unset in daemon.json.
   `leftovers: false` here is that machine's choice (no leftover reaper) and is carried as it is. It does not make the
-  install a test install: whether one is (`install --no-cleanup`) is root.json's own `testInstall` marker, which planUpdate
-  reads (`isTestInstall`, w7042). A root from before the marker falls back to daemon.json's `leftovers`.
+  install a test install: root.json's `testInstall: false`, which every install and update writes on a root not installed
+  with `--no-cleanup`, rules that out (`isTestInstall`, w7042). A root from before the marker goes by daemon.json's
+  `leftovers` alone.
 - `portal`: the portal's values for the machine (`PORTAL_CONFIG_KEYS`), each as its effective value
   (`MachineManager.configValuesOf`). They are:
   - the record's sizing and pool extras: maxSandboxes, maxAgentsPerSandbox, maxUnity, maxSandboxAgents, the disk
