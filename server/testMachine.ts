@@ -82,6 +82,23 @@ export function testRepos(prefix = 'ff-msb-', parent = os.tmpdir()): TestRepos {
 }
 
 /**
+ * w6885: a git call whose origin, a bare repo testRepos copied a moment before, git could not open although it is there:
+ * w6869's run7 on a loaded BEAST failed w6235's first fetch so ("does not appear to be a git repository"). It is what
+ * git says while another process holds a file of that repo unshared (measured with its HEAD held), so it is tried again
+ * after 10, 100 and 1000 ms, as driveRoot.test.ts tries git's refused object rename. Any other failure is git's answer.
+ */
+export async function gitTriedAgain(call: () => Promise<RunResult>): Promise<RunResult> {
+  let r = await call();
+  for (const ms of [10, 100, 1000]) {
+    const unopened = /fatal: '([^']+)' does not appear to be a git repository/.exec(r.stderr)?.[1];
+    if (r.code === 0 || !unopened || !path.isAbsolute(unopened) || !fs.existsSync(unopened)) return r;
+    await new Promise((res) => setTimeout(res, ms));
+    r = await call();
+  }
+  return r;
+}
+
+/**
  * Real git, copy and delete; a stand-in editor (no Unity), and free space the test sets. `close()` refuses new ones and
  * waits for those still running (w759): the daemon's pool reads a sandbox's git status on its tick, after a switch or a
  * save, and the daemon's own stop waits for none of it. That `git -C <worktree>` has the worktree as its current folder,
@@ -106,7 +123,7 @@ export function fakePoolDeps(repoPath: string, o: { free?: () => number | undefi
   };
   const stopped: RunResult = { code: 1, stdout: '', stderr: 'the test machine is stopping' };
   const d: PoolDeps = {
-    git: (args, opts = {}) => track(() => run('git', ['-C', repoPath, ...args], { timeoutMs: opts.timeoutMs ?? 120_000, signal: opts.signal, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } }), async () => stopped),
+    git: (args, opts = {}) => track(() => gitTriedAgain(() => run('git', ['-C', repoPath, ...args], { timeoutMs: opts.timeoutMs ?? 120_000, signal: opts.signal, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } })), async () => stopped),
     copyTree: (src, dst, signal) => track(() => copyTree(src, dst, { signal }), () => Promise.reject(new Error(stopped.stderr))),
     removeTree: (dir) => track(() => removeTree(dir), async () => stopped),
     freeBytes: async () => (o.free ? o.free() : 500 * GB),

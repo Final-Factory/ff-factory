@@ -103,6 +103,18 @@ export async function until(what: string, cond: () => boolean, ms = 5000) {
   }
 }
 
+/**
+ * `until` for work done inside this process (fake turns on timers), counted in loop turns rather than wall-clock time (w6885):
+ * a stall of the machine stops the work and the count alike, so only work that stops coming runs it out. In w6869's run7 on
+ * a loaded BEAST, an 8.5 s block of the loop used up `until`'s 5 s while Lothsahn's queued fake turns still had theirs to run.
+ */
+export async function untilTurns(what: string, cond: () => boolean, turns = 500) {
+  for (let i = 0; !cond(); i++) {
+    if (i >= turns) throw new Error(`timed out waiting for ${what} (${turns} loop turns)`);
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
 export function setup(t: { after: (fn: () => void | Promise<void>) => void }, opts: { legacy?: boolean; notify?: boolean; people?: UserInfo[]; hostAlpha?: boolean; gatherMs?: number } = {}) {
   useFakeVault();
   t.after(() => setVaultContext(undefined));

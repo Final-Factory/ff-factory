@@ -429,8 +429,16 @@ test('switch_branch on a machine sandbox: the calling worker alone switches, thr
   });
   daemon.start();
   await until('online with hello', () => mm.isOnline('pc') && !!store.machines.get('pc')?.info);
-  await mm.createSandbox('pc', { name: 'sb1' });
-  await until('sb1 ready', () => store.machines.get('pc')?.sandboxes?.find((s) => s.id === 'sb1')?.status === 'ready');
+  // w6885: no Library copy, which this test never uses (twoSandboxes makes none either): in w6869's run7 on a loaded BEAST
+  // this sandbox took 39 s to its LFS step (the next test's took 9 s), and the copy, its measure and a git call still lay
+  // between that and ready when the wait ran out. A sandbox that errors fails here at once with its detail: the old wait
+  // said "timed out" for an error and for slowness alike.
+  await mm.createSandbox('pc', { name: 'sb1', seedLibrary: false });
+  const sb1 = () => store.machines.get('pc')?.sandboxes?.find((s) => s.id === 'sb1');
+  await until('sb1 ready', () => {
+    assert.notEqual(sb1()?.status, 'error', `sb1 failed: ${sb1()?.statusDetail}`);
+    return sb1()?.status === 'ready';
+  });
 
   const worker = (title: string) => {
     const s = mm.createSession('pc', { kind: 'worker', title, permissionMode: 'default', sandbox: 'sb1' });
