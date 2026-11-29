@@ -113,16 +113,32 @@ const run = (args: string[], input?: string, env: NodeJS.ProcessEnv = {}) => {
 
 try {
   // No Dev Drive (w900, w1038): the new install would make one in the scratch root by default, and its sandbox root and seed would then be the drive's, not the tuned ones this test carries. The drive has its own end to end (devdrive-e2e.ts).
-  // 1. The install, as a person runs it the first time.
-  const installArgs = [...node, path.join(SRC, 'scripts', 'worker', 'worker.ts'), 'install', '--root', root, '--portal-url', portalUrl, '--credential-stdin', '--max-sandboxes', '2', '--max-agents-per-sandbox', '1', '--max-unity', '1', '--service', service, '--repo-url', game, '--no-firewall', '--no-cleanup', '--no-ssh', '--no-dev-drive', '--unity-slots-dir', path.join(scratch, 'slots'), ...(elevated ? ['--owner', os.userInfo().username] : [])];
+  // 1. The install, as a person runs it the first time. w7001: a machine config file for wupd waits in the scratch folder
+  // (a test file, never this runner's own), and the install with enforce and the fence on takes its chosen keys.
+  const mcFile = path.join(scratch, 'machine-config', 'machine.json');
+  fs.mkdirSync(path.dirname(mcFile), { recursive: true, mode: 0o755 });
+  fs.writeFileSync(mcFile, JSON.stringify({ version: 1, id: 'wupd', daemon: { sandboxIdleStopMinutes: 17, longRuns: 2 }, portal: {}, holds: {} }, null, 2), { mode: 0o644 });
+  const fence = isWin ? ['workerIntegrity', 'low'] : isLinux ? ['writeLock', true] : ['workerFence', 'seatbelt'];
+  const installArgs = [...node, path.join(SRC, 'scripts', 'worker', 'worker.ts'), 'install', '--root', root, '--portal-url', portalUrl, '--credential-stdin', '--max-sandboxes', '2', '--max-agents-per-sandbox', '1', '--max-unity', '1', '--service', service, '--repo-url', game, '--no-firewall', '--no-cleanup', '--no-ssh', '--no-dev-drive', '--unity-slots-dir', path.join(scratch, 'slots'), '--machine-config', 'enforce', '--worker-fence', 'on', '--machine-config-file', mcFile, ...(elevated ? ['--owner', os.userInfo().username] : [])];
   const inst = run(installArgs, credential + '\n');
   check(inst.code === 0, 'the test install', `exit ${inst.code}`);
   if (inst.code !== 0) throw new Error('the install failed; nothing to update');
+  {
+    const j = JSON.parse(fs.readFileSync(path.join(l.daemon, 'daemon.json'), 'utf8')) as Record<string, unknown>;
+    check(j.sandboxIdleStopMinutes === 17 && j.longRuns === 2, 'w7001: the fresh install took the machine config file\'s keys', `${j.sandboxIdleStopMinutes} ${j.longRuns}`);
+    check(j[fence[0] as string] === fence[1] && j.machineConfig === 'enforce', 'w7001: the fence is the flag\'s and the switch is enforce');
+    check(/takes 2 value\(s\) from/.test(inst.out) && !/put back out of daemon\.json/.test(inst.out), 'w7001: it says what it took, and kept it once the portal saw the daemon');
+    const back = JSON.parse(fs.readFileSync(mcFile, 'utf8')) as { daemon: Record<string, unknown> };
+    check(back.daemon.sandboxIdleStopMinutes === 17 && back.daemon.unitySlotsDir === path.join(scratch, 'slots'), 'w7001: the file is written back from daemon.json, the run\'s flag in it', JSON.stringify(back.daemon));
+    check(!fs.readFileSync(mcFile, 'utf8').includes(credential), 'w7001: the credential is not in the file');
+  }
 
   // 2. Tuned by hand, as BEAST's was: an agent total, protected paths, the editors' priority, the disk guard.
   const cfgFile = path.join(l.daemon, 'daemon.json');
   const cfg = JSON.parse(fs.readFileSync(cfgFile, 'utf8')) as Record<string, any>;
   cfg.protectedPaths = [path.join(scratch, 'live-checkout')];
+  // The update below reads this runner's own machine config path: warn, so it neither reads nor seeds one there.
+  cfg.machineConfig = 'warn';
   cfg.hostGuard = { warnFreeGB: 1, criticalFreeGB: 1 };
   cfg.sandboxes = { ...cfg.sandboxes, maxAgents: 3, editorPriority: 'BelowNormal', diskWarnGB: 2, diskCriticalGB: 1, librarySeed: path.join(scratch, 'seed', 'Library') };
   fs.writeFileSync(cfgFile, JSON.stringify(cfg, null, 2));
@@ -193,6 +209,34 @@ try {
   // 6. Safe to re-run.
   const again = run(wrapper);
   check(again.code === 0 && /Settings: none changed/.test(again.out), 'a second update changes no setting', `exit ${again.code}`);
+
+  // 7. (w6913) One install path: a Windows root installed without the helpers (as join.ps1 -NoSsh and a declined prompt
+  // left LothLaptop) gets them from a plain update, no flag. The test install's daemon.json says leftovers false, which
+  // keeps a test install to what it made; dropping it makes this root an ordinary one for the last update. Elevated here
+  // (GitHub's Windows runner is), so the step runs with no prompt, as the portal's elevated ssh update does.
+  // Only on CI's throwaway runner (w6913 review): the root has no group suffix, so on a person's PC it would replace the
+  // live groups and player-slots.json, and the uninstall below would then delete them. Never with a live group or slot
+  // file present, and --no-ssh so no key is written.
+  const slotCfg = path.join(process.env.ProgramData ?? 'C:\\ProgramData', 'FinalFactory', 'player-slots.json');
+  const ps = (script: string) => (spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { encoding: 'utf8', windowsHide: true }).stdout ?? '').trim();
+  const rules = (group: string) => ps(`@(Get-NetFirewallRule -Group '${group}' -ErrorAction SilentlyContinue).Count`);
+  const live = isWin && elevated && process.env.GITHUB_ACTIONS === 'true' ? ['Final Factory player slots', 'Final Factory Unity editors', 'Final Factory agent node', 'Final Factory ffu-server'].filter((g) => rules(g) !== '0') : [];
+  if (isWin && elevated && process.env.GITHUB_ACTIONS !== 'true') console.log('(step 7, the helpers from a plain update: CI only, skipped here)');
+  else if (live.length || (isWin && elevated && fs.existsSync(slotCfg))) check(false, 'step 7: no live Final Factory firewall group or player-slots.json on this runner, so the step changes nothing it does not own', [...live, ...(fs.existsSync(slotCfg) ? [slotCfg] : [])].join(', '));
+  else if (isWin && !elevated && process.env.GITHUB_ACTIONS === 'true') check(false, 'step 7: the helpers from a plain update need an elevated Windows runner (a GitHub-hosted one is), so this coverage is never lost silently', 'not elevated');
+  else if (isWin && elevated) {
+    const real = JSON.parse(fs.readFileSync(cfgFile, 'utf8')) as Record<string, any>;
+    delete real.leftovers;
+    fs.writeFileSync(cfgFile, JSON.stringify(real, null, 2));
+    const heal = run([...wrapper, '-NoSsh'], undefined, { PATH: sshPath });
+    check(heal.code === 0, 'the plain update of a root without the helpers', `exit ${heal.code}: ${heal.out.slice(-600)}`);
+    check(Number(rules('Final Factory player slots')) >= 4, 'after: the player-slot rules are made', rules('Final Factory player slots'));
+    const nodeRa = ps(`(@(Get-NetFirewallRule -Group 'Final Factory agent node' -ErrorAction SilentlyContinue | Get-NetFirewallAddressFilter | ForEach-Object { $_.RemoteAddress }) | Sort-Object -Unique) -join ','`);
+    check(nodeRa !== '' && nodeRa.split(',').every((a) => ['100.64.0.0/255.192.0.0', '100.64.0.0/10', 'fd7a:115c:a1e0::/48'].includes(a)), "after: the agent node's rule is tailnet only", nodeRa);
+    const rootJson = JSON.parse(fs.readFileSync(path.join(root, 'root.json'), 'utf8')) as { outside?: { kind: string }[] };
+    check(!!rootJson.outside?.some((x) => x.kind === 'firewall-group'), 'root.json lists the firewall groups, so the uninstall removes them');
+    check(fs.existsSync(slotCfg), 'after: the player-slot file is placed');
+  }
 } finally {
   git(l.repo, 'remote', 'set-url', 'origin', game);
   const un = run([...node, path.join(SRC, 'scripts', 'worker', 'worker.ts'), 'uninstall', '--root', root, '--yes', '--force']);

@@ -1,3 +1,4 @@
+import type { MoveRescueConfig } from './moveRescue.ts';
 import type { AttachmentConfig } from './attachments.ts';
 import type { ReviewConfig } from './review.ts';
 import type { DevRequestsConfig } from './devRequests.ts';
@@ -345,6 +346,13 @@ export interface Config {
    * when a started new worker holds each of its requests; "off" skips the check (the recovery switch). Read live.
    */
   movedAwayWorkers?: 'off' | 'warn' | 'on';
+  /**
+   * w6998 (server/moveRescue.ts): the move rescue of a worker whose request moves off its computer, by that computer:
+   * { default?, machines?: { <id>: mode } } of "off" (the recovery switch), "warn" (its daemon reads the worker's checkouts
+   * and temp folder, and the new worker's handover says what is there) or "on" (it also pushes what is not on origin to
+   * rescue branches and publishes the temp folder's files). Unset: lothdesktop "warn", the rest "off". Read live.
+   */
+  moveRescue?: MoveRescueConfig;
   /**
    * w6768 (Agents.resumeLost): a request whose worker's own check-in came due with nothing to deliver it (WorkItem.lostCheckIn).
    * "on" (unset) resumes it elsewhere with the check-in's note: a worker on a computer away past the grace moves as a stopped
