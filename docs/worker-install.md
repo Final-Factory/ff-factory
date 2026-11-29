@@ -569,6 +569,14 @@ reinstalling beast and m5 on 2026-10-07, f3f19c0 → 9ea8476):
   An administrator prompt nobody can answer (a session that is not elevated and has no console) is skipped: the
   firewall rules and the portal's key that the install made stay. The firewall rules and the portal's ssh are kept
   as the install made them (`root.json` lists both); `--no-firewall` and `--no-ssh` leave them out.
+  **Adding the helpers to an install that lacks them** (w6665): a PC that joined with `-NoSsh` and had its prompt
+  declined has none (LothLaptop did). `--install-helpers` (`install.ps1 -Update -InstallHelpers`, ops_worker
+  `machine_update install_helpers`, which goes over the daemon's link) adds the firewall groups, the player-slot file
+  and the portal's ssh key as an install makes them. Its one administrator prompt goes to the PC's desktop even with no
+  console (the link's update runs in the person's session) and is waited for 5 minutes, so the PC's person approves it
+  there. Declined, unanswered or with no desktop, the update carries on without them, prints a `WARNING: install
+  helpers` line and leaves `root.json` as it was. The key step only writes `administrators_authorized_keys`; it does
+  not turn OpenSSH Server on. Windows only; `--no-firewall` or `--no-ssh` still leaves that one out.
 - **On a Mac, the PATH keeps its order.** The new LaunchAgent plist keeps the old plist's PATH entries first, in their
   order, and adds only folders that are new. m5's `~/.unity/bin` had moved to the end. On Windows the task carries no
   environment of its own (its XML has a user and an action only), so there is nothing there to keep. The task's user
@@ -730,7 +738,13 @@ What `worker.ts tools` does (`server/agentTools.ts` `publishAgentTools`):
    start-up `relabelInside` walk of the daemon's folder (No-Read-Up added to 2 explicitly labelled paths at 22:40:31Z) met
    the freshly labelled node still staged in `daemon\agent-node\*.part`, and the rename to `tools\node` kept that label,
    so Low agents got "Access is denied" (PowerShell) and "node.exe: Is a directory" (Git Bash) until the next rollout.
-   Test: `server/toolsLabelsWin.test.ts` plants that label and checks the repair with a real Low token.
+   Test: `server/toolsLabelsWin.test.ts` plants that label and checks the repair with a real Low token. The daemon checks
+   the same thing from the agents' side after each start (so after every deploy), once its fence labelling is done: it
+   runs `unity-slot status` from `<root>\tools-medium\shims` in the agent Git bash, at Low as an agent does (w6883,
+   `lowSlotStatus` in `machine/agentIntegrity.ts`), and logs `worker integrity: unity-slot status at Low answers (...)` or
+   `WARNING: worker integrity: unity-slot status at Low fails (exit N: ...)`. Its environment is the daemon's bare one,
+   so on a machine whose agents reach the slots through the daemon's calls the answer can be "no slot arbiter ... missing
+   or stale": that still exits 0 and proves node runs.
 9. Windows, when the install made firewall rules: reads, without admin rights, whether each player slot, the agents'
    node and ffu-server in each ffu slot (w5442) has an enabled inbound allow rule for its exact path, whether an enabled
    inbound allow rule lets the node in from any address rather than the tailnet only (`wide`, w5581), and whether rules

@@ -15,7 +15,7 @@ import { AgentSession, isMidTurn, midTurnRefusal, othersMidTurn, type OptionsFac
 import { bus, type DistributiveOmit } from '../server/store.ts';
 import { SANDBOX_EXEC, fenceEnv, fenceFor, fencedArgv, type WorkerFence } from '../server/workerFence.ts';
 import { probeFence, probeFenceAsync } from './fenceProbe.ts';
-import { integrityArgv, measureAgentIntegrity } from './agentIntegrity.ts';
+import { integrityArgv, lowSlotStatus, measureAgentIntegrity, slotStatusArgv } from './agentIntegrity.ts';
 import { bareEnv, maxProbeArgv, probeMaxEvents } from './maxEventsFence.ts';
 import { FenceGate, fenceKindFor, fenceWanted } from './fenceGate.ts';
 import { installShellGroups, readShellGroups, shellGroupEnv, shellGroupsDir } from './shellGroups.ts';
@@ -32,6 +32,7 @@ import { StallProfiler } from '../server/stallProfile.ts';
 import { DAEMON_ENDING_MARKER, freezeWatchSettings, startFreezeWatch, type FreezeWatch } from './freezeWatch.ts';
 import { DAEMON_ALIVE_EVERY_MS, portalUnreachableBy, readSelfReboot, writeAlive, type PortalUnreachable } from './selfReboot.ts';
 import { execFileOffThread, useSpawnThread } from '../server/spawnThread.ts';
+import { gitExecFile } from '../server/safeGit.ts';
 import { useProbeGuard } from '../server/probeGuard.ts';
 import { warmScopeProbes } from './linuxScope.ts';
 import { FF_LANDLOCK, makeOpenRootChildren, readLockArgs, writeLockArgs } from './writeLock.ts';
@@ -133,6 +134,7 @@ import { BenchRunners, isOpsRunner, readHookCopy, readListenerLog, readRunnersFi
 import { applyDaemonTmpdir, systemTempDir } from './daemonTemp.ts';
 import { DROPIN_NAME, RunnerUnits, findRunnerUnits, runnerTempDir } from './runnerUnits.ts';
 import { RunnerEnv, runnerEnvOps, sameRoot } from './runnerEnv.ts';
+import { HOOK_FILES, HookRefresh, gitBlobId, hookRefreshMode, rawLogBlobs, readText, writeTextAtomic, type HookSource } from './hookRefresh.ts';
 import { RunnerOwnership, ownedUnits, readInstall } from './runnerOwner.ts';
 import { CI_FIRST, CiFirst, linuxReads, parseScopeList, parseScopeShow } from './ciFirst.ts';
 import { WIN_CI_FIRST, WinCiFirst, machineBusyMs, readLowered, writeLowered } from './ciFirstWin.ts';
@@ -344,6 +346,12 @@ export interface DaemonConfig {
    * everywhere else, BEAST always; "off" stops it. Read at the daemon's start.
    */
   runnerPriority?: 'off' | 'warn' | 'enforce';
+  /**
+   * w6847: each CI runner's installed ci-park hook copy (<runner>/bench-hook/bench_queue.py, ci_runner_hook.sh) is
+   * rewritten when it differs from the game repo's origin/master (machine/hookRefresh.ts), only inside the worker root and
+   * only over an earlier version. Unset or "warn" only logs, "enforce" refreshes, "off" stops it. Read at the daemon's start.
+   */
+  ciHookRefresh?: 'off' | 'warn' | 'enforce';
   /**
    * w6853: CI runner folders this daemon owns besides those machine/runnerOwner.ts finds by itself (under <root>/ffu-runners,
    * whose bench hook names this worker root, or hookless outside every ffu-runners folder on the main install). Warn-only for
@@ -781,6 +789,7 @@ export class Daemon {
   readonly runnerUnits: RunnerUnits;
   /** w5999: the macOS and Windows runners' temp folders inside the worker root (machine/runnerEnv.ts). */
   readonly runnerEnv?: RunnerEnv;
+  readonly hookRefresh: HookRefresh;
   readonly ciFirst: CiFirst;
   /** w6110: the same on a Windows CI-first machine (WIN_CI_FIRST: lothdesktop), by priority class; warn only so far: it logs. */
   readonly winCiFirst: WinCiFirst;
@@ -1413,6 +1422,32 @@ export class Daemon {
         now: () => Date.now(),
       });
     }
+    // w6847: the runners' ci-park hook copies kept as the game repo's origin/master has them (machine/hookRefresh.ts)
+    this.hookRefresh = new HookRefresh({
+      mode: hookRefreshMode(real, cfg.ciHookRefresh),
+      root: cfg.root,
+      source: async () => {
+        const git = (args: string[]) =>
+          new Promise<string>((resolve, reject) =>
+            gitExecFile(['-C', cfg.repoPath, ...args], { timeout: 60_000, windowsHide: true, maxBuffer: 8 << 20, env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' } }, (err, stdout, stderr) => (err ? reject(new Error(`git ${args.slice(0, 2).join(' ')}: ${(stderr || err.message).trim().slice(0, 300)}`)) : resolve(stdout))),
+          );
+        const out: Record<string, HookSource> = {};
+        for (const f of HOOK_FILES) {
+          const text = await git(['cat-file', 'blob', `origin/master:${f.repo}`]);
+          const earlier = rawLogBlobs(await git(['log', '--no-abbrev', '--raw', '--format=', 'origin/master', '--', f.repo]));
+          earlier.delete(gitBlobId(text));
+          out[f.name] = { text, earlier };
+        }
+        return out;
+      },
+      census: async () => runnerCensus(await pd.procs()),
+      opsRunner: (root) => isOpsRunner(root),
+      owns: (root) => owners.mine(root, 'ci hook refresh'),
+      read: (file) => readText(file),
+      write: (file, text, exec) => writeTextAtomic(file, text, exec),
+      log: (line) => log(line),
+      now: () => Date.now(),
+    });
     // w5322: on a CI-first machine (CI_FIRST: biscuit) FF Factory's own scopes run below its CI runners (machine/ciFirst.ts)
     const userctl = (args: string[]) =>
       new Promise<string>((resolve, reject) =>
@@ -2393,6 +2428,7 @@ export class Daemon {
     this.timers.push(setInterval(loopLabel('timer loadGate.tick', () => void this.loadGate.tick().then(() => this.sendRunnerHold())), 5_000));
     this.timers.push(setInterval(loopLabel('timer runnerUnits.tick', () => void this.runnerUnits.tick()), 60_000));
     if (this.runnerEnv) this.timers.push(setInterval(loopLabel('timer runnerEnv.tick', () => void this.runnerEnv?.tick()), 60_000));
+    this.timers.push(setInterval(loopLabel('timer hookRefresh.tick', () => void this.hookRefresh.tick()), 60_000));
     if (this.ciFirst.enabled) this.timers.push(setInterval(loopLabel('timer ciFirst.tick', () => void this.ciFirst.tick()), 60_000));
     if (this.runnerPriority.mode !== 'off') {
       let tickFailing = false; // said once, not every minute
@@ -4535,6 +4571,14 @@ export class Daemon {
       this.fence.measured(m);
       const how = lowBash ? 'whoami /groups in the agent Git bash' : 'whoami /groups from the daemon, whose token unfenced agents inherit';
       log('level' in m ? `worker integrity: sandbox agents measured at ${m.level} (${how}); a pre-w5297 pair run goes here only at medium or above (w6003)` : `worker integrity: sandbox agents' level could not be measured (${how}: ${m.why}); no pre-w5297 pair run goes here (w6003)`);
+      if (lowBash && root) {
+        const shim = path.join(windowsShimsDir(root), 'unity-slot');
+        if (fs.existsSync(shim)) {
+          const env = { ...bareEnv(), FF_UNITY_SLOTS: this.slotMailbox };
+          const r = await lowSlotStatus(slotStatusArgv(lowBash, shim), (cmd, args, o) => run(cmd, args, { timeoutMs: o?.timeoutMs ?? 60_000, env }));
+          log(r.ok ? `worker integrity: unity-slot status at Low answers (${r.line}): the gh, ff-pr and unity-slot shims run for sandbox agents (w6883)` : `WARNING: worker integrity: unity-slot status at Low fails (${r.why}): sandbox agents' gh, ff-pr and unity-slot shims cannot run their node, ${path.join(root, 'tools', 'node')} (w6865, w6883)`);
+        }
+      }
     } catch (e) {
       log(`worker integrity: measuring sandbox agents' level failed: ${(e as Error).message}`);
     }
