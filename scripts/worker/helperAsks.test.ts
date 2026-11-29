@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { readHealRecord } from '../../machine/helperBaseline.ts';
-import { clearHealRecord, clearHelperAsk, helperAskDecision, helperAsksFile, helperHealDecision, isNewlyMissing, noteHealDeclined, noteHelperDeclined, readHelperAsks, type HealInput } from './helperAsks.ts';
+import { clearHealRecord, clearHelperAsk, healNote, helperAskDecision, helperAsksFile, helperHealDecision, isNewlyMissing, noteHealDeclined, noteHelperDeclined, readHelperAsks, warnHoldsFirewall, type HealInput } from './helperAsks.ts';
 
 const tmpHost = () => fs.mkdtempSync(path.join(os.tmpdir(), 'ffw-w6906-'));
 
@@ -124,4 +124,28 @@ test('w6913: the declined record is kept in the root and cleared once the helper
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('w6913 (fourth review): the heal note keeps the read before the prompt wherever the read after it says unread', () => {
+  const before = ['nodeRule missing', 'slotRules missing 2 of 2', 'slotFile missing'];
+  assert.deepEqual(healNote(before, ['nodeRule unread', 'slotRules unread 2 of 2', 'slotFile missing']), before, 'a failed firewall read keeps the known entries');
+  assert.deepEqual(healNote(before, undefined), before, 'no read after: the read before');
+  assert.deepEqual(healNote(before, ['slotRules missing 1 of 2']), ['slotRules missing 1 of 2'], 'a sure read after wins');
+  assert.deepEqual(healNote(undefined, ['nodeRule unread']), ['nodeRule unread'], 'nothing known before: the unread entry stays');
+  assert.deepEqual(healNote(undefined, undefined), []);
+  // The probe's case: the next update reads the same machine for sure, and nothing is new, so nothing is asked.
+  const d = helperHealDecision({ update: true, elevated: false, console: false, desktop: true, heal: 'on', drift: before, declined: { at: '2026-11-28T00:00:00Z', why: 'x', items: healNote(before, ['nodeRule unread', 'slotRules unread 2 of 2', 'slotFile missing']) } });
+  assert.equal(d.run, false);
+});
+
+test('w6913 (fourth review): warn or off never rebuilds the rules beside an open or unread node or ffu-server rule, elevated or not', () => {
+  assert.equal(warnHoldsFirewall(true, 'on', ['nodeRule any address']), undefined, 'on: the rebuild narrows it (card 1)');
+  assert.equal(warnHoldsFirewall(false, 'warn', ['nodeRule any address']), undefined, 'an install always makes the rules');
+  assert.match(warnHoldsFirewall(true, 'warn', ['nodeRule any address'])!, /helper_heal is warn and nodeRule any address/);
+  assert.match(warnHoldsFirewall(true, 'off', ['ffuRules unread 1 of 3'])!, /ffuRules unread/);
+  assert.match(warnHoldsFirewall(true, 'warn', ['ffuRules any address 2 of 3'])!, /ffuRules any address/);
+  assert.match(warnHoldsFirewall(true, 'warn', undefined)!, /could not be read/);
+  assert.equal(warnHoldsFirewall(true, 'warn', ['nodeRule missing', 'slotRules missing 1 of 2']), undefined, 'a missing rule is made again tailnet only, as before');
+  assert.equal(warnHoldsFirewall(true, 'warn', []), undefined);
+  assert.doesNotMatch(warnHoldsFirewall(true, 'warn', ['nodeRule any address'])!, /Windows Firewall/, 'the rollout never reruns the tools elevated for it');
 });

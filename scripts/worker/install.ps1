@@ -375,6 +375,9 @@ if ($Update) {
     if ($MoveToDevDrive) { $argv += '--move-to-dev-drive' }
     if ($DevDriveMaxGB) { $argv += @('--dev-drive-max-gb', $DevDriveMaxGB) }
     if ($DevDriveSkip) { $argv += @('--dev-drive-skip', $DevDriveSkip) }
+    # w6913: an update is the install run again, so its opt-outs reach it too.
+    if ($NoFirewall) { $argv += '--no-firewall' }
+    if ($NoSsh) { $argv += '--no-ssh' }
     # A local checkout given with -Source is the daemon code too: no download at all.
     if ($Source -and -not $temp) { $argv += @('--source', $Source) }
     try {

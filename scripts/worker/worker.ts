@@ -49,7 +49,7 @@ import { ensureDaemonPython } from '../../server/daemonPython.ts';
 import { ADMIN_PROBE_PS, aclArgs, adminFromProbe, authorizeIn, authorizedKeysFile, fetchPortalKey, hostnameFallback, keyBlob, parseKeyscan, registerSsh, revokeIn, tailnetNameOf, tailscaleCandidates } from './portalSsh.ts';
 import { isLink, removeLink } from '../../server/fsLink.ts';
 import { ELEVATE_PS, ELEVATE_STRICT_PS } from './elevate.ts';
-import { clearHealRecord, clearHelperAsk, helperAskDecision, helperHealDecision, noteHealDeclined, noteHelperDeclined, readHelperAsks } from './helperAsks.ts';
+import { clearHealRecord, clearHelperAsk, healNote, helperAskDecision, helperHealDecision, noteHealDeclined, noteHelperDeclined, readHelperAsks, warnHoldsFirewall } from './helperAsks.ts';
 
 export const LAYOUT_VERSION = 1;
 export const DEFAULT_REPO = 'https://github.com/Final-Factory/FinalFactory.git';
@@ -2093,15 +2093,13 @@ export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'pre
   // groups only once the step has made them, so a declined prompt never leaves a record of rules that are not there.
   const editors = isWin && o.firewall ? unityEditors(f.probe.home) : [];
   const sfx = o.firewallSuffix ? ` ${o.firewallSuffix}` : '';
-  const recordFirewall = () => {
-    noteOutside(m, { kind: 'firewall-group', name: SLOT_GROUP + sfx, note: `${o.maxSandboxes} sandboxes' player folders (slot1-0..slot${o.maxSandboxes}-1) under ${l.players}` });
-    if (editors.length) noteOutside(m, { kind: 'firewall-group', name: UNITY_GROUP + sfx, note: editors.join('; ') });
-    noteOutside(m, { kind: 'firewall-group', name: NODE_GROUP + sfx, note: agentNodeExe(l.root) });
-    noteOutside(m, { kind: 'firewall-group', name: FFU_SERVER_GROUP + sfx, note: ffuNote(l.root) });
-    if (!o.firewallSuffix) noteOutside(m, { kind: 'file', name: path.join(process.env.ProgramData ?? 'C:\\ProgramData', 'FinalFactory', 'player-slots.json'), note: 'the slot root for scripts outside the daemon' });
-    writeManifest(l.root, m);
-  };
-  if (isWin && o.firewall) steps.unshift({ kind: 'firewall', args: firewallArgs('add', l, o.maxSandboxes, editors, o.firewallSuffix) });
+  const recordFirewall = () => recordFirewallGroups(l, m, o.maxSandboxes, editors, o.firewallSuffix);
+  // helper_heal warn or off (w6913 fourth review): an update, elevated or not, never rebuilds the rules while the node's
+  // or ffu-server's rule reads open or unread, since firewall.ps1 would narrow it.
+  const healSet = helperHealSetting(o.carry?.helperHeal);
+  const hold = isWin && o.firewall && o.update && healSet !== 'on' ? warnHoldsFirewall(true, healSet, await helperDriftNow(l, m)) : undefined;
+  if (hold) say(`Skipped the firewall rules (w6913): ${hold}. machine_update helper_heal on makes them.`);
+  else if (isWin && o.firewall) steps.unshift({ kind: 'firewall', args: firewallArgs('add', l, o.maxSandboxes, editors, o.firewallSuffix) });
   else if (isWin) say('Skipped the firewall rules (--no-firewall): players will prompt on first start.');
   if (steps.length) {
     // The heal (w6913): an unattended update (the daemon's link) asks only when the machine is off the helper baseline,
@@ -2116,7 +2114,8 @@ export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'pre
     const drift = read?.filter(addressed);
     const decision = helperHealDecision({ update: !!o.update, elevated: elevated(), console: !!process.stdin.isTTY, desktop: unattended && (await hasDesktop()), heal, drift, declined: readHealRecord(l.root) });
     const what = steps.map((s) => (s.kind === 'firewall' ? 'Windows Firewall: making the rules' : "the portal's ssh key into administrators_authorized_keys")).join(', and ');
-    if (!decision.run) say(`Helper heal (w6913): skipped ${what.replace('Windows Firewall: making', 'the firewall')}: ${decision.why}.`);
+    const skipped = steps.map((s) => (s.kind === 'firewall' ? 'the firewall rules' : "the portal's ssh key")).join(' and ');
+    if (!decision.run) say(`Helper heal (w6913): skipped ${skipped}: ${decision.why}.`);
     else {
       say(`${what} (one administrator prompt${decision.onDesktop ? " on this PC's desktop, waited for 5 minutes" : ''}; ${decision.why})...`);
       try {
@@ -2131,31 +2130,27 @@ export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'pre
         // A read that fails or reads nothing for sure notes what was asked for, so it is not asked again blind; the
         // report at the update's end clears the note once a sure read finds nothing off.
         const after = await helperDriftNow(l, m, true);
-        const left = after?.filter((d) => !/ unread/.test(d));
-        if (!after || (after.length && !left?.length)) noteHealDeclined(l.root, drift ?? [], 'the administrator step ran, and the machine could not be read after it');
-        else if (left?.length) noteHealDeclined(l.root, left, 'the administrator step ran, and these are still off after it');
-        else clearHealRecord(l.root);
+        if (after && !after.length) clearHealRecord(l.root);
+        else noteHealDeclined(l.root, healNote(drift, after), after ? 'the administrator step ran, and these are still off after it' : 'the administrator step ran, and the machine could not be read after it');
         const existed = /^key-existed=(true|false)$/m.exec(text)?.[1];
         if (existed) keyExisted = existed === 'true';
         say(text.replace(/^key-existed=.*\n?/m, '').trim());
       } catch (e) {
         const why = (e as Error).message;
         const now = await helperDriftNow(l, m, keyExisted !== undefined);
-        // w6913 review: firewall.ps1 runs first, so a later step's failure (the key) leaves its rules made; read back from
-        // the machine, they are recorded, so the uninstall still removes them.
-        // Any of our rules read present (the node's not missing, or some slot rule there) is recorded: firewall.ps1 may
-        // have stopped midway, and the uninstall removes only groups root.json lists (removing one not there is harmless).
-        const made = (d: string[]) => {
-          const node = d.find((x) => x.startsWith('nodeRule '));
-          const slots = /^slotRules missing (\d+) of (\d+)$/.exec(d.find((x) => x.startsWith('slotRules ')) ?? '');
-          return (!node || !/ (missing|unread)/.test(node)) || !d.some((x) => x.startsWith('slotRules ')) || (!!slots && Number(slots[1]) < Number(slots[2]));
-        };
-        if (steps.some((s) => s.kind === 'firewall') && now && made(now)) recordFirewall();
-        // lothsahn: "if declined, don't ask again until something new is missing": the drift it would have fixed is noted
-        // (as read before the prompt when the read after it fails, so an unread read never makes every later entry new).
-        const sure = (d?: string[]) => (d?.some((x) => !/ unread/.test(x)) ? d : undefined);
-        noteHealDeclined(l.root, sure(now) ?? drift ?? now ?? ['unread'], why);
-        say(`WARNING: helper heal (w6913): the administrator step was not done (${why}); the ${o.update ? 'update' : 'install'} carries on without it. Updates over the daemon's link ask again only when something new is missing; running the installer at the PC asks now. Silence: machine_update helper_heal off.`);
+        // w6913 review: firewall.ps1 runs first, so a later step's failure (the key), or a run stopped midway, can leave
+        // rules made. Our own groups are read back (a rule an "allow access" prompt made for the same program is in none,
+        // so it never counts): any of them there and root.json lists them, so the uninstall still removes them.
+        if (steps.some((s) => s.kind === 'firewall')) {
+          const groups = await firewallGroupsPresent(o.firewallSuffix);
+          if (groups === undefined) say("WARNING: helper heal (w6913): could not read whether the install's firewall groups were made, so root.json does not list them; the next update reads them again.");
+          else if (groups > 0) recordFirewall();
+        }
+        // lothsahn: "if declined, don't ask again until something new is missing": the drift it would have fixed is noted,
+        // the read before the prompt standing in wherever the read after it says unread.
+        const note = healNote(drift, now);
+        noteHealDeclined(l.root, note.length ? note : ['unread'], why);
+        say(`WARNING: helper heal (w6913): the administrator step was not done (${why}); the ${o.update ? 'update' : 'install'} carries on without it. Updates over the daemon's link ask again only when something new is missing; an update from an administrator PowerShell (install.ps1 -Update) or an elevated tools run makes them now. Silence: machine_update helper_heal off.`);
       }
     }
   }
@@ -3003,8 +2998,8 @@ export async function tools(root: string, ownerFlag?: string): Promise<number> {
   if (!m) throw new Error(`no worker install at ${moved ?? given} (no root.json): install it first (docs/worker-install.md, "Install")`);
   const l = layoutOf(moved ?? given, anchorOf(m));
   let claude: string | undefined;
-  let heal: HelperHealSetting = helperHealSetting(undefined);
-  // No readable daemon.json: treated as a test install, so an unsuffixed root never makes live groups blind.
+  // No readable daemon.json: warn, and treated as a test install, so an unsuffixed root never makes or narrows rules blind.
+  let heal: HelperHealSetting = 'warn';
   let testInstall = true;
   // An instance's own Claude Code folder (daemon.json env, w14): its plugins go where its agents look.
   let env: NodeJS.ProcessEnv = process.env;
@@ -3105,13 +3100,15 @@ export async function firewallRepair(l: Layout, m: Manifest, heal: HelperHealSet
   // "Windows Firewall", so the rollout's elevated rerun, machineRollout.publishTools, makes it). A rule whose addresses
   // could not be read is not counted as wide. The connections from outside the tailnet it cuts off are named.
   const wideRead = seen.wide.filter((w) => !seen.from.some((x) => x.toLowerCase().startsWith(`${w.toLowerCase()} unread`)));
+  // warn or off (w6913 fourth review): a rule whose addresses could not be read may be open, so it holds the rebuild too.
+  const wideOrUnread = seen.wide;
   // helper_heal warn or off (BEAST under Ben's hold): a wide rule is only reported, in words that do not say "Windows
   // Firewall", so the rollout's elevated rerun does not narrow it; on (the default) makes it again tailnet only.
   // A rebuild (firewall.ps1) always makes the node's rule tailnet only, so with a wide rule on such a machine nothing is
   // rebuilt, even for a missing or stale rule beside it (w6913 third review): the whole finding is reported, not acted on.
-  if (heal !== 'on' && wideRead.length) {
+  if (heal !== 'on' && wideOrUnread.length) {
     const rest = [...(seen.missing.length ? [`no allow rule for ${seen.missing.join(', ')}`] : []), ...(seen.stale ? [`${seen.stale} rule(s) earlier prompts left under ${l.tmp}`] : [])];
-    return say(`WARNING: tailnet-only rule (w6913, helper_heal ${heal}, nothing changed): ${wideRead.join(', ')} reachable from outside the tailnet${rest.length ? `; also ${rest.join('; ')}` : ''}. A rebuild would narrow it, so none is made while helper_heal is ${heal}.`);
+    return say(`WARNING: tailnet-only rule (w6913, helper_heal ${heal}, nothing changed): ${wideOrUnread.join(', ')} reachable from outside the tailnet or not read${rest.length ? `; also ${rest.join('; ')}` : ''}. A rebuild would narrow it, so none is made while helper_heal is ${heal}.`);
   }
   const wide = wideRead;
   if (!seen.missing.length && !seen.stale && !wide.length) return say(`Windows Firewall: the rules for the ${slots.length} player folders${exes.includes(node) ? ', the agent node (tailnet only)' : ''} and ffu-server in the ${ffu.length / 3} ffu slots are there.`);
@@ -3125,13 +3122,33 @@ export async function firewallRepair(l: Layout, m: Manifest, heal: HelperHealSet
   const sfx = m.firewallSuffix ? ` ${m.firewallSuffix}` : '';
   try {
     say(`Windows Firewall: ${what}; making the install's rules again.`);
-    say((await elevatedSteps([{ kind: 'firewall', args: firewallArgs('add', l, m.slots, unityEditors(), m.firewallSuffix) }], undefined, true)).trim());
-    if (exes.includes(node)) noteOutside(m, { kind: 'firewall-group', name: NODE_GROUP + sfx, note: node });
-    noteOutside(m, { kind: 'firewall-group', name: FFU_SERVER_GROUP + sfx, note: ffuNote(l.root) });
-    writeManifest(l.root, m);
+    const editors = unityEditors();
+    say((await elevatedSteps([{ kind: 'firewall', args: firewallArgs('add', l, m.slots, editors, m.firewallSuffix) }], undefined, true)).trim());
+    // Everything firewall.ps1 makes is listed, as the install lists it (w6913 fourth review), so the uninstall removes it all.
+    recordFirewallGroups(l, m, m.slots, editors, m.firewallSuffix);
   } catch (e) {
     say(`WARNING: Windows Firewall: ${what}, and making them failed: ${(e as Error).message}`);
   }
+}
+
+/** Lists in root.json the groups (and the slot config) firewall.ps1 add makes, as the install and the tools repair both make them. */
+function recordFirewallGroups(l: Layout, m: Manifest, slots: number, editors: string[], suffix: string | undefined) {
+  const sfx = suffix ? ` ${suffix}` : '';
+  noteOutside(m, { kind: 'firewall-group', name: SLOT_GROUP + sfx, note: `${slots} sandboxes' player folders (slot1-0..slot${slots}-1) under ${l.players}` });
+  if (editors.length) noteOutside(m, { kind: 'firewall-group', name: UNITY_GROUP + sfx, note: editors.join('; ') });
+  noteOutside(m, { kind: 'firewall-group', name: NODE_GROUP + sfx, note: agentNodeExe(l.root) });
+  noteOutside(m, { kind: 'firewall-group', name: FFU_SERVER_GROUP + sfx, note: ffuNote(l.root) });
+  if (!suffix) noteOutside(m, { kind: 'file', name: path.join(process.env.ProgramData ?? 'C:\\ProgramData', 'FinalFactory', 'player-slots.json'), note: 'the slot root for scripts outside the daemon' });
+  writeManifest(l.root, m);
+}
+
+/** How many rules the install's own firewall groups hold, read unelevated; undefined when the read fails. */
+async function firewallGroupsPresent(suffix: string | undefined): Promise<number | undefined> {
+  const sfx = suffix ? ` ${suffix}` : '';
+  const names = [SLOT_GROUP, UNITY_GROUP, NODE_GROUP, FFU_SERVER_GROUP].map((g) => `'${(g + sfx).replace(/'/g, "''")}'`).join(', ');
+  const out = await ps('reading the install\'s firewall groups', `$n = 0; foreach ($g in @(${names})) { $n += @(Get-NetFirewallRule -Group $g -ErrorAction SilentlyContinue).Count }; "groups=$n"`, 60_000).catch(() => '');
+  const n = /groups=(\d+)/.exec(out)?.[1];
+  return n === undefined ? undefined : Number(n);
 }
 
 /** root.json's note for the ffu-server group (w5442). */
