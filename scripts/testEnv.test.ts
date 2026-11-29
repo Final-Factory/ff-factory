@@ -127,3 +127,13 @@ test('w6273: a git a test starts asks no credential helper the machine names and
   assert.doesNotMatch(guarded.stdout, /password=/);
   assert.equal(fs.existsSync(marker), false, 'the planted helper never ran');
 });
+
+test('w6895: on Windows a test\'s PowerShell keeps its module cache in the real cache file, not in the repo and not off', { skip: process.platform !== 'win32' && 'Windows only' }, () => {
+  // 'nul' (w6864) made PowerShell 5.1 analyse every module again on each lookup: minutes per test on a GitHub runner.
+  const p = process.env.PSModuleAnalysisCachePath ?? '';
+  if (!process.env.LOCALAPPDATA) return;
+  assert.equal(path.resolve(p).toLowerCase(), path.join(process.env.LOCALAPPDATA, 'Microsoft', 'Windows', 'PowerShell', 'ModuleAnalysisCache').toLowerCase());
+  const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..').toLowerCase();
+  assert.ok(!path.resolve(p).toLowerCase().startsWith(repo + path.sep), `the cache is outside the repo: ${p}`);
+  assert.ok(!path.resolve(p).toLowerCase().startsWith(fs.realpathSync.native(os.tmpdir()).toLowerCase() + path.sep), `the cache is outside the tests' temp folder: ${p}`);
+});

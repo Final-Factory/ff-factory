@@ -6,6 +6,7 @@
 // A test that needs a token sets a fake one itself. scripts/testEnv.test.ts proves a planted token does not get through.
 import fs from 'node:fs';
 import os from 'node:os';
+import path from 'node:path';
 import { secretEnvNames } from '../shared/secretShapes.ts';
 
 for (const name of secretEnvNames(process.env)) delete process.env[name];
@@ -27,9 +28,25 @@ if (process.platform === 'win32') {
 // LocalApplicationData, which Windows works out as %USERPROFILE%\AppData\Local; a test that points USERPROFILE at a
 // temp home without that folder (machineDeployWin's probe) left it empty, and PowerShell then wrote
 // Microsoft\Windows\PowerShell\ModuleAnalysisCache under its working directory, the repo (measured: ab9e9042 committed one).
-// 'nul' turns the cache off (Microsoft's about_Environment_Variables, PSModuleAnalysisCachePath); every program a test
-// starts inherits it. windows.yml's "The repo is as checked out" step fails a run that writes into the repo again.
-if (process.platform === 'win32') process.env.PSModuleAnalysisCachePath ??= 'nul';
+// So the cache is pinned to the file PowerShell uses anyway, %LOCALAPPDATA%\Microsoft\Windows\PowerShell\
+// ModuleAnalysisCache (PSModuleAnalysisCachePath, Microsoft's about_Environment_Variables), read from the environment and
+// not from USERPROFILE: outside the repo and outside the tests' temp folder (windows.yml's "Nothing left" step), written
+// once and reused. Every program a test starts inherits it. Not 'nul' (w6895): with the cache off, PowerShell 5.1
+// analyses every module again on each lookup, and on a GitHub runner's large PSModulePath machineDeployWin's bootstrap
+// test went from 3.5 s to 146-260 s and the Windows job hit its watchdog. windows.yml's "The repo is as checked out"
+// step fails a run that writes into the repo again.
+if (process.platform === 'win32') {
+  const local = process.env.LOCALAPPDATA;
+  if (local) {
+    const dir = path.join(local, 'Microsoft', 'Windows', 'PowerShell');
+    try {
+      fs.mkdirSync(dir, { recursive: true });
+      process.env.PSModuleAnalysisCachePath ||= path.join(dir, 'ModuleAnalysisCache');
+    } catch {
+      process.env.PSModuleAnalysisCachePath ||= 'nul';
+    }
+  } else process.env.PSModuleAnalysisCachePath ||= 'nul';
+}
 // Tests never scrub the real Claude Code transcripts (server/cliScrub.ts, w1688); a test that checks it turns it on.
 process.env.FF_CLI_SCRUB ??= 'off';
 // w6003: an in-process test daemon on Windows never runs whoami.exe to measure its agents' level (it would read the test
