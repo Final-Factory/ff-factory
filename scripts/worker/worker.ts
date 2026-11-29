@@ -47,7 +47,7 @@ import { pathWithFirst, pinnedLfsDir, pinnedNode, placePinnedTools, toolsOnlyRoo
 import { leftoverAside, processesNaming, putOldInstallBack, setOldInstallAside } from './reinstallPosix.ts';
 import { helperDrift, helperDriftLine, helperHealSetting, readHealRecord, readHelperBaseline, readUnixHelpers, unityEditors, type HelperHealSetting } from '../../machine/helperBaseline.ts';
 import { dropDaemonJsonBefore, keepDaemonJsonBefore, machineConfigOwnerProblem, readMachineConfigFile, readMachineConfigReport, writeMachineConfigFile } from '../../machine/machineConfig.ts';
-import { convergeDaemonConfig, machineConfigAfter, machineConfigMode, machineConfigPath, machineConfigUpdateLine, workerFenceOf, type MachineConfigConverge, type MachineConfigMode } from '../../shared/machineConfig.ts';
+import { convergeDaemonConfig, machineConfigAfter, machineConfigMode, parseMachineConfig, machineConfigPath, machineConfigUpdateLine, workerFenceOf, type MachineConfigConverge, type MachineConfigMode } from '../../shared/machineConfig.ts';
 import { NODE_GROUP, agentNodeDir, agentNodeExe, ensureAgentNode, ensureDaemonNode, firewallCheckScript, parseFirewallCheck } from '../../server/agentNode.ts';
 import { ensureDaemonPython } from '../../server/daemonPython.ts';
 import { ADMIN_PROBE_PS, aclArgs, adminFromProbe, authorizeIn, authorizedKeysFile, fetchPortalKey, hostnameFallback, keyBlob, parseKeyscan, registerSsh, revokeIn, tailnetNameOf, tailscaleCandidates } from './portalSsh.ts';
@@ -56,6 +56,7 @@ import { ELEVATE_PS, ELEVATE_STRICT_PS } from './elevate.ts';
 import { elevatedFromFile, runElevatedSteps } from './elevatedRun.ts';
 import { elevatedPlan, readElevatedLogs, REFUSED_EXIT as ELEVATED_REFUSED, routeMode, sidFromWhoami } from './elevatedRoute.ts';
 import { clearHealRecord, clearHelperAsk, healNote, helperAskDecision, helperHealDecision, noteHealDeclined, noteHelperDeclined, readHelperAsks, warnHoldsFirewall } from './helperAsks.ts';
+import { READ_LOG_TASK } from '../../machine/readLog.ts';
 
 export const LAYOUT_VERSION = 1;
 export const DEFAULT_REPO = 'https://github.com/Final-Factory/FinalFactory.git';
@@ -116,7 +117,7 @@ export const anchorOf = (m: Pick<Manifest, 'devDrive'> | undefined) => (m?.devDr
 
 /** What the uninstall removes besides the root, recorded as the install makes it. */
 export interface OutsideItem {
-  kind: 'task' | 'launchagent' | 'systemd-unit' | 'firewall-group' | 'file' | 'authorized-key' | 'dev-drive';
+  kind: 'task' | 'launchagent' | 'systemd-unit' | 'firewall-group' | 'file' | 'authorized-key' | 'dev-drive' | 'read-log-task';
   name: string;
   /** authorized-key: the key's base64 (the lines the uninstall removes). */
   note?: string;
@@ -1780,6 +1781,13 @@ export function firewallArgs(action: 'add' | 'remove', l: Layout, slots: number,
  */
 export type { ElevatedStep } from './elevatedCheck.ts';
 
+/** What an administrator step does, in the install's words (w6599 added the read log's task). */
+function stepWhat(s: ElevatedStep, doing = false): string {
+  if (s.kind === 'firewall') return doing ? 'Windows Firewall: making the rules' : 'the firewall rules';
+  if (s.kind === 'read-log-task') return "the read log's elevated helper (the FFFactoryReadLog task)";
+  return doing ? "the portal's ssh key into administrators_authorized_keys" : "the portal's ssh key in administrators_authorized_keys";
+}
+
 /** Run the steps in this process when it is elevated, else in an elevated copy of this script (one prompt). Returns its log. */
 async function elevatedSteps(steps: ElevatedStep[], o: { root?: string; timeoutMs?: number; strict?: boolean } = {}): Promise<string> {
   if (!steps.length) return '';
@@ -2202,6 +2210,16 @@ export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'pre
   if (hold) say(`Skipped the firewall rules (w6913): ${hold}. machine_update helper_heal on makes them.`);
   else if (isWin && o.firewall) steps.unshift({ kind: 'firewall', args: firewallArgs('add', l, o.maxSandboxes, editors, o.firewallSuffix) });
   else if (isWin) say('Skipped the firewall rules (--no-firewall): players will prompt on first start.');
+  // w6599: the read log's elevated helper (lothsahn: "Run only the read-log helper elevated, as its own task, from a folder
+  // only admins can write"), in the same one prompt, on every Windows PC: every install and update makes it (a new helper
+  // beside the old one, nothing deleted), and an unattended update heals it when the task is missing. One per PC: its pipe
+  // and task names are fixed, so a second instance (a firewall suffix) leaves it to the main one. root.json lists it once made.
+  const readLog = isWin && !o.firewallSuffix && !!f.probe.sid;
+  if (readLog) steps.push({ kind: 'read-log-task', action: 'add', sid: f.probe.sid });
+  const recordReadLog = () => {
+    noteOutside(m, { kind: 'read-log-task', name: READ_LOG_TASK, note: "the read log's helper (w6599, warn only): a SYSTEM task running %ProgramData%\\FFFactoryReadLog\\bin\\ffreadlog-*.exe (the machine's ProgramData, never the environment's) for this account's daemon; that folder only administrators can write" });
+    writeManifest(l.root, m);
+  };
   if (steps.length) {
     // The heal (w6913): an unattended update (the daemon's link) asks only when the machine is off the helper baseline,
     // on this PC's desktop, once; a declined or failed prompt is not asked again until something new is missing.
@@ -2210,12 +2228,12 @@ export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'pre
     // Only what this run's steps can put right counts (w6913 review): the key only with a key step (the installer writes it
     // only where an sshd answers its keyscan, which a Running service on another port does not), the rules only with the
     // firewall step. Else an accepted prompt that fixes nothing would be asked again at every update.
-    const addressed = (d: string) => (/^portalSsh /.test(d) ? steps.some((s) => s.kind === 'authorize-key') : steps.some((s) => s.kind === 'firewall'));
-    const read = unattended ? await helperDriftNow(l, m, keyExisted !== undefined) : undefined;
+    const addressed = (d: string) => (/^portalSsh /.test(d) ? steps.some((s) => s.kind === 'authorize-key') : /^readLogTask /.test(d) ? readLog : steps.some((s) => s.kind === 'firewall'));
+    const read = unattended ? await helperDriftNow(l, m, keyExisted !== undefined, readLog) : undefined;
     const drift = read?.filter(addressed);
     const decision = helperHealDecision({ update: !!o.update, elevated: elevated(), console: !!process.stdin.isTTY, desktop: unattended && (await hasDesktop()), heal, drift, declined: readHealRecord(l.root) });
-    const what = steps.map((s) => (s.kind === 'firewall' ? 'Windows Firewall: making the rules' : "the portal's ssh key into administrators_authorized_keys")).join(', and ');
-    const skipped = steps.map((s) => (s.kind === 'firewall' ? 'the firewall rules' : "the portal's ssh key")).join(' and ');
+    const what = steps.map((s) => stepWhat(s, true)).join(', and ');
+    const skipped = steps.map((s) => stepWhat(s)).join(' and ');
     if (!decision.run) say(`Helper heal (w6913): skipped ${skipped}: ${decision.why}.`);
     else {
       say(`${what} (one administrator prompt${decision.onDesktop ? " on this PC's desktop, waited for 5 minutes" : ''}; ${decision.why})...`);
@@ -2231,7 +2249,8 @@ export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'pre
         // A read that fails or reads nothing for sure notes what was asked for, so it is not asked again blind; the
         // report at the update's end clears the note once a sure read finds nothing off.
         // Only what this run's steps addressed is noted (w6913 fifth review): a helper left out on purpose was never asked for.
-        const after = (await helperDriftNow(l, m, true))?.filter(addressed);
+        if (readLog && readLogTaskThere()) recordReadLog();
+        const after = (await helperDriftNow(l, m, true, readLog))?.filter(addressed);
         if (after && !after.length) clearHealRecord(l.root);
         else {
           const note = healNote(drift, after);
@@ -2242,7 +2261,8 @@ export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'pre
         say(text.replace(/^key-existed=.*\n?/m, '').trim());
       } catch (e) {
         const why = (e as Error).message;
-        const now = (await helperDriftNow(l, m, keyExisted !== undefined))?.filter(addressed);
+        if (readLog && readLogTaskThere()) recordReadLog();
+        const now = (await helperDriftNow(l, m, keyExisted !== undefined, readLog))?.filter(addressed);
         // w6913 review: firewall.ps1 runs first, so a later step's failure (the key), or a run stopped midway, can leave
         // rules made. The groups only it makes are read back (installOnlyGroups: never the slot group the lab script shares,
         // nor a rule an "allow access" prompt made, which is in no group): any rule there and root.json lists them all.
@@ -2303,7 +2323,7 @@ export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'pre
   }
   if (online) {
     // Only an install seen through writes the file (seeding one where there was none), as an update does.
-    if (mc) for (const line of machineConfigWrite(mc.file, mc.converge, JSON.parse(fs.readFileSync(path.join(l.daemon, 'daemon.json'), 'utf8')))) say(line);
+    if (mc) for (const line of await machineConfigWrite(mc.file, mc.converge, JSON.parse(fs.readFileSync(path.join(l.daemon, 'daemon.json'), 'utf8')), o.owner ? { owner: o.owner } : {})) say(line);
     await nightlyTaskCheck(l);
     summary(l, m);
     return true;
@@ -2364,6 +2384,8 @@ export interface UpdateFlags {
   hostRestage?: 'warn' | 'on';
   /** The long-run route (w6367, machine/longRuns.ts): starts a sanctioned long run (the nightly) outside its worker's agent host; warn (default) logs and refuses so the caller starts it as before, on starts it, off refuses; every OS: written as daemon.json's `longRuns`; unset carries daemon.json's (absent: warn). */
   longRuns?: 'off' | 'warn' | 'on';
+  /** w7013: daemon.json runnerEnvHeal (machine/runnerHeal.ts): restart an idle runner whose live temp environment differs from what the daemon wrote, once per value; warn (default) only logs it, off looks at nothing; every OS. Unset carries daemon.json's. */
+  runnerEnvHeal?: 'off' | 'warn' | 'enforce';
   /** w6378: daemon.json liveRunGuard: warn (the default) logs a WARNING when a sandbox trim, release or delete would hit a sandbox where a run of its worker still lives; off looks at nothing (the way back). Unset carries daemon.json's. */
   liveRunGuard?: 'off' | 'warn';
   /** w6599: daemon.json readLog: warn (the default) logs what workers open outside the work folder, Windows only; off stops it (machine/readLog.ts). */
@@ -2558,6 +2580,18 @@ export function longRunsFlag(v: string | undefined): 'off' | 'warn' | 'on' | und
   return v;
 }
 
+/** `--runner-env-heal off|warn|enforce` (w7013): anything else is refused, never guessed at. Exported for tests. */
+export function runnerEnvHealFlag(v: string | undefined): 'off' | 'warn' | 'enforce' | undefined {
+  if (v === undefined) return undefined;
+  if (v !== 'off' && v !== 'warn' && v !== 'enforce') throw new Error(`--runner-env-heal is off, warn or enforce, not "${v}"`);
+  return v;
+}
+
+/** daemon.json with runnerEnvHeal set (w7013); every platform. Exported for tests. */
+export function applyRunnerEnvHeal(config: Record<string, unknown>, setting: 'off' | 'warn' | 'enforce' | undefined): Record<string, unknown> {
+  return setting ? { ...config, runnerEnvHeal: setting } : config;
+}
+
 /** daemon.json with longRuns set (w6367); every platform. Exported for tests. */
 export function applyLongRuns(config: Record<string, unknown>, setting: 'off' | 'warn' | 'on' | undefined): Record<string, unknown> {
   return setting ? { ...config, longRuns: setting } : config;
@@ -2717,7 +2751,7 @@ export function planUpdate(root: string, m: Manifest, config: Record<string, unk
     ...(f.devDriveMaxGB !== undefined ? { devDriveMaxGB: f.devDriveMaxGB } : {}),
     ...(f.devDriveSkip ? { devDriveSkip: f.devDriveSkip } : {}),
     ...(f.moveToDevDrive ? { moveToDevDrive: true, devDrive: 'on' as const } : {}),
-    carry: { ...applyHelperHeal(applySlotClaudeHome(applySlotFence(applyReadLog(applyEditorGitPackages(applyLiveRunGuard(applyLongRuns(applyHostRestage(applySharedLock(applyRunnerPriority(applyWinCiFirst(applyToolsDiskLock(applyDaemonTmpdirSetting(applyMediumAgentFolders(applyPathFence(applyEditorTmpdir(applyStoreLock(applyTranscriptLock(applyWorkerCaps(applyWorkerFence(config, f.workerFence, platform), f.workerCaps), f.transcriptLock, platform), f.storeLock), f.editorTmpdir, platform), f.pathFence, platform), f.mediumAgentFolders), f.daemonTmpdir), f.toolsDiskLock, platform), f.winCiFirst, platform), f.runnerPriority, platform), f.sharedLock), f.hostRestage), f.longRuns), f.liveRunGuard), f.editorGitPackages), f.readLog), f.slotFence), f.slotClaudeHome), f.helperHeal), sandboxes: { ...pool, maxSandboxes, maxAgentsPerSandbox, maxUnity } },
+    carry: { ...applyRunnerEnvHeal(applyHelperHeal(applySlotClaudeHome(applySlotFence(applyReadLog(applyEditorGitPackages(applyLiveRunGuard(applyLongRuns(applyHostRestage(applySharedLock(applyRunnerPriority(applyWinCiFirst(applyToolsDiskLock(applyDaemonTmpdirSetting(applyMediumAgentFolders(applyPathFence(applyEditorTmpdir(applyStoreLock(applyTranscriptLock(applyWorkerCaps(applyWorkerFence(config, f.workerFence, platform), f.workerCaps), f.transcriptLock, platform), f.storeLock), f.editorTmpdir, platform), f.pathFence, platform), f.mediumAgentFolders), f.daemonTmpdir), f.toolsDiskLock, platform), f.winCiFirst, platform), f.runnerPriority, platform), f.sharedLock), f.hostRestage), f.longRuns), f.liveRunGuard), f.editorGitPackages), f.readLog), f.slotFence), f.slotClaudeHome), f.helperHeal), f.runnerEnvHeal), sandboxes: { ...pool, maxSandboxes, maxAgentsPerSandbox, maxUnity } },
     // A test install stays one through its updates (w1596), by root.json's marker (w7042): a `leftovers: false` the machine
     // config file put in daemon.json is that machine's choice, carried as it is, and turns no clean-up off.
     ...(testInstall ? { noCleanup: true } : {}),
@@ -3092,6 +3126,7 @@ export async function update(root: string, f: UpdateFlags): Promise<boolean> {
   if (f.runnerPriority) say(`runner priority: ${f.runnerPriority}`);
   if (f.hostRestage) say(`host restage: ${f.hostRestage}`);
   if (f.longRuns) say(`long runs: ${f.longRuns}`);
+  if (f.runnerEnvHeal) say(`runner env heal: ${f.runnerEnvHeal}`);
   if (f.liveRunGuard) say(`live-run guard: ${f.liveRunGuard}`);
   if (f.readLog) say(`read log: ${f.readLog}`);
   if (f.editorGitPackages) say(`editor git packages: ${f.editorGitPackages}`);
@@ -3147,7 +3182,7 @@ export async function update(root: string, f: UpdateFlags): Promise<boolean> {
   await helperBaselineReport(l, readManifest(l.root) ?? m, helperHealSetting(after.helperHeal));
   // Only an update seen through writes the file: one the put-back undoes leaves it as it was, with the daemon.json kept.
   if (ok) {
-    for (const line of machineConfigWrite(mc.file, mc.converge, after)) say(line);
+    for (const line of await machineConfigWrite(mc.file, mc.converge, after, { trustedSids: taskSid ? [taskSid] : [], ...(owner ? { owner } : {}) })) say(line);
     dropDaemonJsonBefore(configFile);
   }
   machineConfigSay(l);
@@ -3252,15 +3287,24 @@ async function helperBaselineReport(l: Layout, m: Manifest, heal: HelperHealSett
  * undefined when the read itself threw. `keyPlaced`: the portal's key was just written to the account's own file, which
  * root.json lists only after the step. Never throws.
  */
-async function helperDriftNow(l: Layout, m: Manifest, keyPlaced = false): Promise<string[] | undefined> {
+async function helperDriftNow(l: Layout, m: Manifest, keyPlaced = false, readLog = false): Promise<string[] | undefined> {
   try {
     // A Mac or Linux PC: its slot config and the portal's key where an sshd runs (no firewall rules are made there).
     if (!isWin) return helperDrift(await readUnixHelpers({ root: l.root, pairs: m.slots, platform: process.platform }));
     const flags = await readHelperBaseline({ root: l.root, pairs: m.slots, key: keyPlaced || m.outside.some((x) => x.kind === 'authorized-key'), ps: (script) => ps('reading the helper baseline', script, 60_000), ...(m.firewallSuffix ? { suffix: m.firewallSuffix } : {}) });
-    return helperDrift(flags);
+    const drift = helperDrift(flags);
+    // w6599: the read log's task, readable unelevated (its rights give Authenticated Users read)
+    if (readLog && !readLogTaskThere()) drift.push('readLogTask missing');
+    return drift;
   } catch {
     return undefined;
   }
+}
+
+/** w6599: whether the FFFactoryReadLog task is registered (schtasks /query, which its rights let any account read). */
+function readLogTaskThere(): boolean {
+  if (!isWin) return false;
+  return spawnSync('schtasks.exe', ['/query', '/tn', READ_LOG_TASK], { windowsHide: true, timeout: 30_000, stdio: 'ignore' }).status === 0;
 }
 
 /**
@@ -3338,11 +3382,26 @@ export function machineConfigBeforeLines(mc: { file: string; converge: MachineCo
 
 /**
  * After the update wrote daemon.json, an enforcing run writes the file from it (seeding one where there was none), so a
- * flag this run set is in the file and the next update keeps it. Held or warn: nothing is written. Exported for tests.
+ * flag this run set is in the file and the next update keeps it. Held or warn: nothing is written. The portal section is
+ * the daemon's to write (w7002 enforce): it is read again just before the write, so a person's portal change the restarted
+ * daemon wrote meanwhile is kept, never the one read before the restart (w7002 review P1-1). A file changed since is
+ * checked again first (another account may have written it); one that fails the check is not written. Exported for tests.
  */
-export function machineConfigWrite(file: string, c: MachineConfigConverge, after: Record<string, unknown>): string[] {
+export async function machineConfigWrite(file: string, c: MachineConfigConverge, after: Record<string, unknown>, o: { platform?: NodeJS.Platform; trustedSids?: string[]; ownerCheck?: (file: string) => Promise<string | undefined>; owner?: string } = {}): Promise<string[]> {
   if (c.mode !== 'enforce' || c.held || !c.base) return [];
-  const { config, secretOnly } = machineConfigAfter(c.base, after);
+  let base = c.base;
+  const now = readMachineConfigFile(file);
+  if (now.state === 'unreadable') return [`WARNING: machine config (w6949, enforce): ${file} was not written: it could not be read again before the write (${now.reason.split(/\r?\n/)[0]}).`];
+  if (now.state === 'read') {
+    const p = parseMachineConfig(now.text);
+    if (!('config' in p)) return [`WARNING: machine config (w6949, enforce): ${file} was not written: it changed during the update and does not read now (${p.error}).`];
+    if (JSON.stringify(p.config.portal ?? {}) !== JSON.stringify(base.portal ?? {})) {
+      const problem = await (o.ownerCheck ?? ((f: string) => machineConfigOwnerProblem(f, { platform: o.platform, trustedSids: o.trustedSids })))(file);
+      if (problem) return [`WARNING: machine config (w6949, enforce): ${file} was not written: it changed during the update and is not trusted now (${problem}).`];
+      base = { ...base, portal: p.config.portal };
+    }
+  }
+  const { config, secretOnly } = machineConfigAfter(base, after);
   let wrote: boolean;
   try {
     wrote = writeMachineConfigFile(file, config, { always: c.seeded });
@@ -3350,6 +3409,14 @@ export function machineConfigWrite(file: string, c: MachineConfigConverge, after
     return [`WARNING: machine config (w6949, enforce): ${file} was not written (${(e as Error).message.split(/\r?\n/)[0]}); daemon.json stays as the update wrote it.`];
   }
   const out = [wrote ? `Machine config (w6949, enforce): ${file} written from daemon.json as the update left it.` : `Machine config (w6949, enforce): ${file} already holds daemon.json as the update left it; not rewritten.`];
+  // w7002 re-review P1-A: a file an elevated run writes is Administrators' and %ProgramData%'s Users have read and add-file
+  // there, no delete-child (measured on BEAST), so the daemon could never replace it with a person's portal change: the
+  // task's user gets it, and Modify on it, as giveTo does for the rest of what an elevated run makes.
+  if (o.owner && (o.platform ?? process.platform) === 'win32') {
+    const r = await exec('icacls', [file, '/setowner', o.owner, '/C', '/Q']);
+    const g = r.code === 0 ? await exec('icacls', [file, '/grant', `${o.owner}:(M)`, '/C', '/Q']) : r;
+    if (g.code !== 0) out.push(`WARNING: machine config (w7002): ${file} could not be given to ${o.owner} (${(g.stderr || g.stdout).trim().split(/\r?\n/)[0]}), so its daemon cannot write the portal's values into it.`);
+  }
   if (secretOnly.length) out.push(`Machine config (w6949): ${secretOnly.join(', ')} hold(s) a secret-looking key, so they stay in daemon.json only (secrets never go in the file).`);
   return out;
 }
@@ -3674,6 +3741,7 @@ export async function uninstall(o: UninstallOptions): Promise<void> {
     for (const dir of [l.sandboxes, l.seed]) if (unlinkRootFolder(dir)) say(`Removed the junction ${dir}.`);
     steps.push({ kind: 'dev-drive', args: devDrivePsArgs(['-Action', 'remove', '-Root', hostDirOf(m.devDrive, l.root)]) });
   }
+  if (isWin && m.outside.some((x) => x.kind === 'read-log-task')) steps.push({ kind: 'read-log-task', action: 'remove' });
   if (steps.length) say(await elevatedSteps(steps, { root: l.root }));
   if (!isWin && slotConfigRoot(macSlotConfig())?.startsWith(l.root)) {
     fs.rmSync(macSlotConfig(), { force: true });
@@ -3935,6 +4003,9 @@ const USAGE = `node scripts/worker/worker.ts <install|update|reinstall|uninstall
             [--long-runs off|warn|on] (w6367, every OS: the long-run route, machine/longRuns.ts, that starts a sanctioned long run (the nightly) outside its
              worker's agent host; warn logs and refuses so the caller starts it as before, on starts it, off refuses; warn or off is the way back;
              daemon.json longRuns; default: as daemon.json has it, warn if it has none)
+            [--runner-env-heal off|warn|enforce] (w7013, every OS: enforce restarts an idle runner whose live temp environment differs
+             from what the daemon wrote, once per value, never mid-job; warn only logs it, the way back; off looks at nothing;
+             daemon.json runnerEnvHeal; default: as daemon.json has it, warn if it has none; docs/self-recovery.md)
             [--live-run-guard off|warn] (w6378, every OS: warn, the default, logs a WARNING when a sandbox trim, release or delete would hit
              a sandbox where a run of its worker still lives; off looks at nothing, the way back; daemon.json liveRunGuard;
              default: as daemon.json has it, warn if it has none)
@@ -4090,6 +4161,7 @@ export async function main(argv = process.argv.slice(2)) {
     const runnerPriority = flags.has('runner-priority') ? runnerPriorityFlag('') : runnerPriorityFlag(opts['runner-priority']);
     const hostRestage = flags.has('host-restage') ? hostRestageFlag('') : hostRestageFlag(opts['host-restage']);
     const longRuns = flags.has('long-runs') ? longRunsFlag('') : longRunsFlag(opts['long-runs']);
+    const runnerEnvHeal = flags.has('runner-env-heal') ? runnerEnvHealFlag('') : runnerEnvHealFlag(opts['runner-env-heal']);
     const liveRunGuard = flags.has('live-run-guard') ? liveRunGuardFlag('') : liveRunGuardFlag(opts['live-run-guard']);
     const readLog = flags.has('read-log') ? readLogFlag('') : readLogFlag(opts['read-log']);
     const editorGitPackages = flags.has('editor-git-packages') ? editorGitPackagesFlag('') : editorGitPackagesFlag(opts['editor-git-packages']);
@@ -4122,6 +4194,7 @@ export async function main(argv = process.argv.slice(2)) {
       ...(runnerPriority ? { runnerPriority } : {}),
       ...(hostRestage ? { hostRestage } : {}),
       ...(longRuns ? { longRuns } : {}),
+      ...(runnerEnvHeal ? { runnerEnvHeal } : {}),
       ...(liveRunGuard ? { liveRunGuard } : {}),
       ...(readLog ? { readLog } : {}),
       ...(editorGitPackages ? { editorGitPackages } : {}),

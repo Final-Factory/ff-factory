@@ -66,8 +66,12 @@ export const LIGHT_GRACE_MS = 15 * 60_000;
 /** w5924: a light folder whose delete was refused (unpushed work in it) is tried again after this. */
 export const LIGHT_RETRY_MS = 6 * 3_600_000;
 
-/** w6993: config lightSweepLeft as read (unset or unknown is "warn"). */
+/**
+ * w6993: config lightSweepLeft as read. Unset is "on" (w7077, lothsahn's go: "turn the light folder sweep on"); a value it
+ * does not know (a hand-edited config) is "warn", the side that deletes nothing.
+ */
 export function lightSweepLeftMode(v: unknown): 'off' | 'warn' | 'on' {
+  if (v === undefined || v === null) return 'on';
   return v === 'off' || v === 'on' ? v : 'warn';
 }
 
@@ -491,7 +495,7 @@ export interface PlaceAgainDeps {
   makeLight?: (machineId: string, why: string) => Promise<MachineSandbox>;
   /** w5924: delete an empty light folder (MachineManager.deleteLightFolder); its daemon refuses one that holds unpushed work. */
   dropLight?: (machineId: string, id: string) => Promise<unknown>;
-  /** w6993: config lightSweepLeft, read live (lightSweepLeftMode; unset is "warn"). */
+  /** w6993: config lightSweepLeft, read live (lightSweepLeftMode; unset is "on", w7077). */
   lightSweepLeft?: () => unknown;
   /** Run the release pass again soon (a worker was just stopped to release its sandbox: w890 frees it within a minute of its turn's end). */
   soon?: () => void;

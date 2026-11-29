@@ -14,7 +14,7 @@ import { PINNED_GH, PINNED_UV, type PinnedTarget, type PinnedTool } from './uvGh
  * given no label, so Low workers read and run it and write none. A copy a Low worker could write (every one placed before step
  * 3a was labelled Low) or a Low agent cannot read or run is not current: it is replaced from a fresh download (labelsProblem).
  * Step 3b: the daemon runs the uv (the Unity MCP's uvx, its cache warm-up and the prune) from `tools\uv` once a stamp check
- * passes (pinnedUvReady); gh is still used by nothing (no PATH change). A failure only says WARNING and returns undefined, so
+ * passes (pinnedUvReady); step 4: the daemon and agents run the gh from `tools\gh` the same way (pinnedGhReady). A failure only says WARNING and returns undefined, so
  * the install goes on as it was (lothsahn's lockout rule). It writes only under the root; on C: it only runs Windows' own tar.exe and icacls (to read labels).
  */
 
@@ -251,11 +251,16 @@ export const ensureAgentGh = (root: string, d: AgentUvGhDeps): Promise<AgentUvGh
  * just because the folder exists. Hashes every file of the copy (about the size of uv.exe and uvx.exe), so the daemon asks once
  * per start. Never throws.
  */
-export function pinnedUvReady(root: string, arch: string = process.arch): { ok: boolean; why: string } {
-  const asset = PINNED_UV.assets[`win32-${arch}` as PinnedTarget];
-  if (!asset) return { ok: false, why: `no pinned uv ${PINNED_UV.version} build for win32-${arch}` };
+export const pinnedUvReady = (root: string, arch: string = process.arch): { ok: boolean; why: string } => ready(UV, agentUvDir(root), agentUvStamp(root), arch);
+
+/** The same for the gh at `<root>\tools\gh` (w7004 step 4, machine/sharedCaches.ts pinnedGh). Never throws. */
+export const pinnedGhReady = (root: string, arch: string = process.arch): { ok: boolean; why: string } => ready(GH, agentGhDir(root), agentGhStamp(root), arch);
+
+function ready(spec: Spec, dir: string, stamp: string, arch: string): { ok: boolean; why: string } {
+  const asset = spec.pin.assets[`win32-${arch}` as PinnedTarget];
+  if (!asset) return { ok: false, why: `no pinned ${spec.name} ${spec.pin.version} build for win32-${arch}` };
   try {
-    return stamped(UV, agentUvDir(root), agentUvStamp(root), asset.sha256);
+    return stamped(spec, dir, stamp, asset.sha256);
   } catch (e) {
     return { ok: false, why: `its stamp could not be checked (${(e as Error).message})` };
   }

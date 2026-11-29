@@ -348,7 +348,7 @@ ff_check_gh() { # dir -> prints its version; 0 if it is the pinned one
   printf '%s' "$v"
   [ "$v" = "$FF_GH_VERSION" ]
 }
-# The pinned gh in ROOT (w7004 step 2): 0 with it at <dir>/bin/gh, 1 when it is not there. Not on PATH: nothing uses it yet.
+# The pinned gh in ROOT (w7004 step 2): 0 with it at <dir>/bin/gh, 1 when it is not there. The daemon puts <dir>/bin on agents' PATH and runs it itself (step 4, machine/sharedCaches.ts pinnedGh).
 ff_place_gh() { # root
   local root=${1%/} asset archive sha base inner
   asset=$(ff_gh_asset)
