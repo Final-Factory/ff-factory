@@ -763,36 +763,40 @@ test('w5987: a chunk read between late checks starts their count again, so more 
   const b = { sha256: createHash('sha256').update(body).digest('hex'), size: body.length };
   const dir = tmpDir('ffdl-', t);
   const part = path.join(dir, `${b.sha256.slice(0, 16)}.bundle.part`);
-  // The order is set by the part on disk, not by timers (w6057): 1000 bytes, then 4 times over the loop blocks 1.2 s
-  // outside a timer, so the 500 ms check comes late with nothing new read, and the next 1000 bytes come only after it (a
-  // timer due after the check's). Each wait for a chunk on disk follows its read, which re-armed the check.
+  // The order is set by the bytes downloadBundle has counted, not by timers (w6057) or the part's size on disk (w6967:
+  // the write lands on disk before its completion is handled and counted, so a check due in the block reported the count
+  // before): 1000 bytes, then 4 times over the loop blocks 1.2 s outside a timer, so the 500 ms check comes late with
+  // nothing new read, and the next 1000 bytes come only after it (a timer due after the check's). Each wait for a chunk
+  // counted follows its read, which re-armed the check.
   let ctl!: ReadableStreamDefaultController<Uint8Array>;
   const stream = new ReadableStream<Uint8Array>({ start: (c) => void (ctl = c) }, { highWaterMark: 0 });
   // As fetch does, an abort (the stall check's) errors the body; then the drive below stops.
   let aborted = false;
+  let wake = () => {};
   const doFetch = (async (_url: string, init: RequestInit) => {
-    init.signal?.addEventListener('abort', () => ((aborted = true), ctl.error(new Error('aborted'))));
+    init.signal?.addEventListener('abort', () => ((aborted = true), ctl.error(new Error('aborted')), wake()));
     return new Response(stream, { status: 200 });
   }) as unknown as typeof fetch;
-  const onDisk = (n: number) => new Promise<void>((r) => {
-    const look = () => (aborted || (fs.statSync(part, { throwIfNoEntry: false })?.size ?? 0) >= n ? r() : setImmediate(look));
+  let counted = 0;
+  const onCounted = (n: number) => new Promise<void>((r) => {
+    const look = () => (aborted || counted >= n ? r() : void (wake = look));
     look();
   });
   const drive = (async () => {
     ctl.enqueue(body.subarray(0, 1000));
     for (let i = 1; i < 5; i++) {
-      await onDisk(i * 1000);
+      await onCounted(i * 1000);
       await new Promise<void>((r) => setImmediate(() => {
         Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1200);
         setTimeout(() => (aborted || ctl.enqueue(body.subarray(i * 1000, (i + 1) * 1000)), r()), 1);
       }));
     }
-    await onDisk(5000);
+    await onCounted(5000);
     if (!aborted) ctl.close();
   })();
   const lines: string[] = [];
   // lateRow 2: without the count starting again on each chunk, the second late check would end it as a stall.
-  const file = await downloadBundle('http://portal.invalid', 'tok', b, dir, doFetch, { stallMs: 500, lateMs: 100, lateRow: 2, attempts: 1, log: (l) => lines.push(l) }).finally(() => drive);
+  const file = await downloadBundle('http://portal.invalid', 'tok', b, dir, doFetch, { stallMs: 500, lateMs: 100, lateRow: 2, attempts: 1, log: (l) => lines.push(l), counted: (n) => ((counted = n), wake()) }).finally(() => drive);
   assert.equal(createHash('sha256').update(fs.readFileSync(file)).digest('hex'), b.sha256);
   const late = lines.filter((l) => /stall check came \d+ s late .*not a stall/.test(l));
   assert.equal(late.length, 4, lines.join('\n'));
