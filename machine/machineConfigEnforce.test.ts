@@ -479,7 +479,7 @@ test('w7042: a --no-cleanup test install stays one through its updates, the mark
     // The marker only rules out: an ordinary root stays one whatever leftovers says.
     assert.equal(isTestInstall({ testInstall: false }, { leftovers: false }), false);
     // update-e2e step 7: dropping leftovers from a test root's daemon.json makes it an ordinary one, and with the heal
-    // on its update makes the firewall rules and the ssh key again and turns clean-up back on.
+    // on its update makes the firewall rules and the ssh key again and asks for no test install's clean-up settings.
     const { leftovers: __, ...plain } = j as Record<string, unknown>;
     assert.equal(isTestInstall(m, plain), false);
     const healed = planUpdate(root, m, { ...plain, helperHeal: 'on' }, 'ffm_x', {}, P);

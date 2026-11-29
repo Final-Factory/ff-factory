@@ -4,6 +4,6 @@
   false. The marker only rules out: dropping `leftovers` from a test root's daemon.json still makes it an ordinary one. A machine config file that carries `leftovers: false` is that
   machine's choice: an enforcing fresh install writes it, and its update no longer turns that into a test install that
   drops `cleanup`, sets `tray: false` and writes cleanup.json, so the update converges to the fresh install's daemon.json.
-  A root installed before this has no marker and is read from daemon.json as before. Under warn the one change is that an
-  ordinary root's update, from its first one on, no longer becomes a test install from a hand-set `leftovers: false`
-  (that key still turns the reaper off).
+  A root installed before this has no marker and is read from daemon.json as before. Under warn the one change is that a root
+  installed or migrated without `--no-cleanup` after this no longer becomes a test install from a hand-set
+  `leftovers: false` (that key still turns the reaper off).
