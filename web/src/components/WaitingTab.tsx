@@ -1,6 +1,6 @@
 import { useEffect, useRef, type ReactNode } from 'react';
 import type { Ask } from '../../../shared/ask';
-import { answerMessage, answersText, cardMedia, ownerAnswerMessage, cardQuestions, legacySteps, namesForPaths, plainQuestion } from '../../../shared/questionCard';
+import { answerMessage, answersText, cardMedia, cardParts, ownerAnswerMessage, cardQuestions, legacySteps, namesForPaths, partCardId, partTestId, plainQuestion, type CardPart } from '../../../shared/questionCard';
 import { FLAG_LABEL, type AppState, type WorkDigest, type WorkItem } from '../../../shared/types';
 import { holdsWorker, intakeRecommendation, ownerAnswersFor, receiptFor, waitAge, waitOrder, type AskItem, type WaitingItem } from '../../../shared/waiting';
 import { APPROVE_LABEL, DECLINE_LABEL, FILE_HANDUPS_LABEL, approveAsk, handUpAsk, waitSummary, waitedFor, whatOf, type WaitSummary } from '../../../shared/waitSummary';
@@ -375,11 +375,20 @@ function HandUpCard({ w, mine, details, testId, summary }: { w: WorkItem; mine: 
   );
 }
 
-export function WaitCard({ app, item, now, holds, forOwner, promptsOnTop }: { app: AppState; item: WaitingItem; now: number; holds?: boolean; forOwner?: string[]; promptsOnTop?: boolean }) {
+export function WaitCard(props: { app: AppState; item: WaitingItem; now: number; holds?: boolean; forOwner?: string[]; promptsOnTop?: boolean; part?: CardPart }) {
+  // w6925 (lothsahn: "Do one option per card, for all my cards please"): a wait of several questions is a card per question,
+  // each with its own buttons; one given its part (the Waiting on you list splits them itself, shared/waiting.ts onYou) is one.
+  const parts = props.part || props.item.ask === 'approve' || handUpCardOf(props.item.w) ? [] : cardParts(props.item.w);
+  if (parts.length) return <>{parts.map((part) => <OneWaitCard key={part.index} {...props} part={part} />)}</>;
+  return <OneWaitCard {...props} />;
+}
+
+function OneWaitCard({ app, item, now, holds, forOwner, promptsOnTop, part }: { app: AppState; item: WaitingItem; now: number; holds?: boolean; forOwner?: string[]; promptsOnTop?: boolean; part?: CardPart }) {
   const { w, ask, mine } = item;
+  const cardId = partCardId(w.id, part);
   // w6825: kept in the store, so the panel's card keeps its "Sent" line when the panel gives way to another page and comes
   // back; only for the wait it answered (receiptFor), so a later question on the same request gets its buttons.
-  const sent = useStore((s) => !!receiptFor(s.answered, `wait.${w.id}`, item.since));
+  const sent = useStore((s) => !!receiptFor(s.answered, cardId, item.since));
   const workers = sessionsByIds(app.sessions, w.sessionIds);
   // A worker of it streams its Live view (w1430): the wait is often "drag the knobs", so the card opens it in one click.
   const live = app.config.live?.enabled ? app.live?.find((v) => v.state !== 'stopped' && w.sessionIds.includes(v.sessionId)) : undefined;
@@ -395,8 +404,11 @@ export function WaitCard({ app, item, now, holds, forOwner, promptsOnTop }: { ap
   const cq = cardQuestions(w);
   // A wait with no question of its own (a worker's permission, a report that ends asking): the summary's question.
   const question = cq.asks.length ? '' : cq.text || sum.question || plainQuestion(item.text);
-  // A free-text list of decisions is asked one at a time, each answered in words.
-  const asks = cq.asks.length ? cq.asks : (legacySteps(question) ?? []);
+  // w6925: one question's own card asks that question alone. A free-text list of decisions is asked one at a time, each
+  // answered in words (its parts have no record to be answered one by one).
+  const own = part ? cq.asks[cq.index.indexOf(part.index)] : undefined;
+  const asks = own ? [own] : cq.asks.length ? cq.asks : (legacySteps(question) ?? []);
+  const first = !part || cq.index[0] === part.index;
   // w4238: or another owner's question, answered for them (shared/waiting.ts ownerAnswersFor gave `forOwner`).
   const answerable = (mine || !!forOwner?.length) && (ask === 'answer' || (ask === 'check' && !!r && !r.answered));
   const whom = forOwner?.join(' and ');
@@ -406,7 +418,7 @@ export function WaitCard({ app, item, now, holds, forOwner, promptsOnTop }: { ap
     if (!app.orchestratorId) return false;
     const words = answersText(asks, answers);
     const left = asks.length > 1 && answers.length < asks.length ? asks.map((_, i) => i + 1).slice(answers.length) : [];
-    const message = whom ? ownerAnswerMessage(w, words, forOwner!, left) : answerMessage(w, words);
+    const message = whom ? ownerAnswerMessage(w, words, forOwner!, left, own ? part : undefined) : answerMessage(w, words, own ? part : undefined);
     const ok = await attempt(api.sendMessage(app.orchestratorId, message, undefined, files));
     if (ok === undefined) return false;
     toast(whom ? `Sent to your orchestrator: it records your answer on ${w.id} for ${whom}, who is told.` : `Sent to your orchestrator: it records the answer on ${w.id}.`);
@@ -415,6 +427,7 @@ export function WaitCard({ app, item, now, holds, forOwner, promptsOnTop }: { ap
   const permissions =
     ask === 'check' &&
     !promptsOnTop &&
+    first &&
     workers.flatMap((x) =>
       x.pendingPermissions.map((p) => (
         <div key={p.requestId}>
@@ -429,7 +442,7 @@ export function WaitCard({ app, item, now, holds, forOwner, promptsOnTop }: { ap
     </button>
   );
   const done = sent ? (
-    <p className="small tone-green" data-testid={`wait-sent-${w.id}`}>
+    <p className="small tone-green" data-testid={`wait-sent-${w.id}${part && !first ? `-q${part.index + 1}` : ''}`}>
       {whom ? `Sent to your orchestrator as your answer for ${whom}. The card goes when it has recorded it.` : 'Sent to your orchestrator. The card goes when it has recorded the answer.'}
     </p>
   ) : r?.answered ? (
@@ -439,10 +452,11 @@ export function WaitCard({ app, item, now, holds, forOwner, promptsOnTop }: { ap
   ) : undefined;
   return (
     <QuestionCard
-      id={`wait.${w.id}`}
-      testId={`wait-${w.id}`}
+      id={cardId}
+      testId={partTestId(w.id, part, first)}
       title={w.title}
       asks={asks}
+      {...(own && part ? { part } : {})}
       question={question}
       previews={r && !r.answered ? r.previews : []}
       {...(r?.worker ? { mediaSession: r.worker } : {})}

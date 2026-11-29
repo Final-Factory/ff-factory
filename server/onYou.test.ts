@@ -92,3 +92,21 @@ test('the counts agree everywhere: the list is what is on you, the rest of the q
   const none = onYou({ sessions: [], work: [work[0]], live, me: ME });
   assert.deepEqual([none.items.length, none.others.length], [0, 1]);
 });
+
+test('w6925: a wait of several questions is a card per open question, each counted, the answered one gone; one question stays one card', () => {
+  const asks = [
+    { question: 'Frame look?', options: [{ label: 'Yes' }, { label: 'No' }] },
+    { question: 'Strip on top?', options: [{ label: 'Yes' }, { label: 'No' }] },
+    { question: 'Ship today?', options: [{ label: 'Yes' }, { label: 'No' }] },
+  ];
+  const r = (o = {}) => ({ key: 'k', kind: 'declared', question: 'Pick three', who: ['Ben'], to: ['ben'], at: ago(2), worker: 'wk', previews: [], asks, ...o }) as never;
+  const work = [item('w7', { sessionIds: ['wk'], needsYou: r() }), item('w8', { sessionIds: ['wk8'], needsYou: r({ answeredAsks: [0], worker: 'wk8' }) }), item('w9', { status: 'question', question: { text: 'Which?', at: ago(1), asks: [asks[0]] as never } })];
+  const live = new Map(work.map((w) => [w.id, waiting(['Ben'])]));
+  const out = onYou({ sessions: [], work, live, me: ME, orchestratorId: 'orch' });
+  assert.deepEqual(out.items.map((i) => i.key), ['w:w7:q1', 'w:w7:q2', 'w:w7:q3', 'w:w8:q2', 'w:w8:q3', 'w:w9']);
+  const parts = out.items.map((i) => (i.kind === 'wait' ? i.part : undefined));
+  assert.deepEqual(parts, [{ index: 0, of: 3 }, { index: 1, of: 3 }, { index: 2, of: 3 }, { index: 1, of: 3 }, { index: 2, of: 3 }, undefined]);
+  // The last open question is still "question 3 of 3", so its answer names its number.
+  const last = onYou({ sessions: [], work: [item('w8', { needsYou: r({ answeredAsks: [0, 1] }) })], live, me: ME, orchestratorId: 'orch' });
+  assert.deepEqual(last.items.map((i) => i.key), ['w:w8:q3']);
+});
