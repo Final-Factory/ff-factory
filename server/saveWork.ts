@@ -59,6 +59,25 @@ async function skipSpecs(dir: string): Promise<string[]> {
 const ENV = { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' };
 const SHARED = /^(master|main|develop)$/;
 
+/**
+ * w7017: who a save commits as when the sandbox's git names nobody. The daemon runs with the machine's own environment,
+ * and on a machine with no user.name/user.email in any gitconfig (biscuit) git refused the commit ("unable to
+ * auto-detect email address") or, where the host name has a domain, made one up from it. So a save with no configured
+ * identity commits as this fixed one, on every OS, like the ffu-slot and move rescues (RESCUE_GIT_IDENTITY, w6803): a
+ * users.noreply.github.com address, which GitHub's email-privacy rule never refuses. Nobody's gitconfig changes.
+ */
+export const SAVE_GIT_IDENTITY = { name: 'FF Factory save', email: 'ff-factory-save@users.noreply.github.com' } as const;
+
+/** `-c user.name=… -c user.email=…` for the save's commit when `dir`'s git configures no name or no email, else nothing. */
+export async function saveIdentityArgs(dir: string): Promise<string[]> {
+  const set = async (k: string) => {
+    const r = await git(dir, ['config', '--get', k]);
+    return r.code === 0 && r.stdout.trim() !== '';
+  };
+  if ((await set('user.name')) && (await set('user.email'))) return [];
+  return ['-c', `user.name=${SAVE_GIT_IDENTITY.name}`, '-c', `user.email=${SAVE_GIT_IDENTITY.email}`];
+}
+
 export interface SaveResult {
   /** The commit made, or undefined when there was nothing to save. */
   sha?: string;
@@ -206,7 +225,7 @@ export async function saveWork(opts: { dir: string; branch: string; message: str
   await must(dir, ['add', '-A', `--pathspec-from-file=${specFile}`, '--pathspec-file-nul'], 'git add');
   const files = (await must(dir, ['diff', '--cached', '--name-only', '-z'], 'listing what is saved')).split('\0').filter(Boolean).length;
   if (!files) return { files: 0, pushed: false, notes: [...noise, restored.length || left.length ? 'nothing else to save' : `nothing to save (build output in ${SAVE_SKIPS.join(' or ')} stays, uncommitted)`] };
-  await must(dir, ['commit', '-q', '--no-verify', '-m', opts.message], 'git commit');
+  await must(dir, [...(await saveIdentityArgs(dir)), 'commit', '-q', '--no-verify', '-m', opts.message], 'git commit');
   const sha = (await must(dir, ['rev-parse', '--short', 'HEAD'], 'reading the commit')).trim();
   const notes = [...noise, `committed ${files} file(s) on ${branch} as ${sha}`];
   if (no) {
