@@ -3,7 +3,8 @@
  * logging only": no change to the fences and none to any system drive; the daemon records what workers read outside the work
  * folder and flags it, but blocks nothing; it logs only paths and the reading process, never file contents or credentials.
  *
- * Windows only for now. The daemon (Medium, a member of Administrators or Performance Log Users) runs machine/winReadLog.cs, a
+ * Windows only for now. The daemon runs machine/winReadLog.cs (it needs a token the kernel providers' access lists let enable them:
+ * the daemon's unelevated one did not on LothDesktop, w6989, so there the log says it is off), a
  * real-time ETW session on Windows' own Kernel-Process and Kernel-File providers. The helper follows every process below the
  * live agent hosts and reports each file one of them opens (Kernel-File's Create, which a stat or a directory listing also
  * makes, so "read" here means "opened") outside READ_ALLOW_WIN. The daemon writes each to `<appDir>/logs/read-log-<UTC
@@ -106,6 +107,9 @@ export interface ReadLogDeps {
   /** Tests only: FFREADLOG_TRACE for the helper (its decisions, and opens by unfollowed pids of paths containing this). The
    *  daemon never sets it, and the helper is started without the variable whatever the daemon's own environment holds. */
   trace?: string;
+  /** The ETW session's name, for tests only: a test on the live name would stop a running daemon's session by name (its start
+   * stops a session it finds), which may be BEAST's one 4201 (w6990). Default READ_LOG_SESSION. */
+  session?: string;
 }
 
 /** A day's read-log file over this is not written further that day (the count still goes into the daily line). */
@@ -160,7 +164,7 @@ export class ReadLog {
       this.prune();
       const exe = (this.d.helper ?? (() => csHelper(this.d.appDir, path.join(import.meta.dirname, 'winReadLog.cs'), 'ffreadlog', 'read log: the helper', this.d.log)))();
       if (this.d.mode === 'off' || !this.d.root) {
-        if (exe) spawnSync(exe, [READ_LOG_SESSION, 'stop'], { windowsHide: true, timeout: 30_000, stdio: 'ignore' });
+        if (exe) spawnSync(exe, [this.d.session ?? READ_LOG_SESSION, 'stop'], { windowsHide: true, timeout: 30_000, stdio: 'ignore' });
         return;
       }
       if (!exe) return this.later('the helper could not be built');
@@ -179,7 +183,7 @@ export class ReadLog {
   }
 
   private launch(exe: string): void {
-    const child = (this.d.start ?? ((e, a) => spawn(e, a, { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true, env: helperEnv(process.env, this.d.trace) })))(exe, [READ_LOG_SESSION]);
+    const child = (this.d.start ?? ((e, a) => spawn(e, a, { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true, env: helperEnv(process.env, this.d.trace) })))(exe, [this.d.session ?? READ_LOG_SESSION]);
     this.child = child;
     this.rootsSent = '';
     this.firstStat = true;
