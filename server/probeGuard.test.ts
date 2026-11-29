@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { runOffThread } from './hostProbe.ts';
-import { lingeringProbes, MAX_LINGERING, probeBegin, probeLabel, resetProbeGuardForTest, RETRY_EVERY_MS, useProbeGuard } from './probeGuard.ts';
+import { LINGER_MS, lingeringProbes, MAX_LINGERING, PROBE_GUARD_DEFAULT, probeBegin, probeLabel, resetProbeGuardForTest, RETRY_EVERY_MS, useProbeGuard } from './probeGuard.ts';
 import { run } from './proc.ts';
 import { useSpawnThread } from './spawnThread.ts';
 
@@ -177,4 +177,12 @@ test('w6784 (w6785\'s review): a probe the host probe thread cannot take ends it
     resetProbeGuardForTest();
     useProbeGuard('warn');
   }
+});
+
+test('w6807: a probe lingers only 3 minutes past its timeout, and the guard stays warn-only by default', () => {
+  // BEAST under load (2026-11-28/29): 52 probes still there 10 s after their kill all exited by themselves, the slowest 81 s
+  // after its timeout. The bar stays over twice that so normal load is not taken for a pile-up.
+  assert.equal(LINGER_MS, 3 * 60_000);
+  assert.ok(LINGER_MS >= 2 * 81_000);
+  assert.equal(PROBE_GUARD_DEFAULT, 'warn');
 });
