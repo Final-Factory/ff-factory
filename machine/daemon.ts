@@ -3251,8 +3251,9 @@ export class Daemon {
    */
   private machineConfigReport(recheck = true) {
     try {
-      const r = readMachineConfigReport({ configFile: this.cfg.configFile, root: this.cfg.root, home: HOME, trust: this.mcTrust });
-      if (recheck && r.mode === 'enforce' && r.held === 'not checked yet') this.checkMachineConfigTrust();
+      const { unchecked, ...r } = readMachineConfigReport({ configFile: this.cfg.configFile, root: this.cfg.root, home: HOME, trust: this.mcTrust });
+      // w7076: a file in either mode is checked for who else may write it; an enforcing one for its trust as well.
+      if (recheck && unchecked) this.checkMachineConfigTrust();
       return { ...r, ...(this.mcWriteError ? { writeError: this.mcWriteError } : {}), ...(this.mcPortalSeq !== undefined ? { portalSeq: this.mcPortalSeq } : {}) };
     } catch (e) {
       log(`machine config (w6949): ${(e as Error).message}`);
@@ -3295,12 +3296,21 @@ export class Daemon {
   private mcPendingWrite?: { values: Record<string, unknown>; seq: number | undefined; at: number };
 
   /** w7002: the last trust check of the machine config file (machineConfigTrust), and whether one runs. */
-  private mcTrust?: { held?: string; stamp: string };
+  private mcTrust?: { held?: string; stamp: string; writers?: string };
   private mcTrustRunning = false;
   /** Checks in a row that gave no verdict to keep (w7002 review S5): machineConfigRecheckDelay backs off on them. */
   private mcTrustFailures = 0;
   /** The one pending re-check (review 2): while it waits, a hello starts no other. */
   private mcTrustTimer?: NodeJS.Timeout;
+
+  /** Whether the file changed since the last check (its verdict is of another stamp). */
+  private mcTrustStale(): boolean {
+    try {
+      return !!readMachineConfigReport({ configFile: this.cfg.configFile, root: this.cfg.root, home: HOME, trust: this.mcTrust }).unchecked;
+    } catch {
+      return false;
+    }
+  }
 
   private checkMachineConfigTrust() {
     if (this.mcTrustRunning || this.mcTrustTimer || this.stopped) return;
@@ -3312,7 +3322,7 @@ export class Daemon {
         const r = this.machineConfigReport(false);
         if (r) this.send({ type: 'machine_config', machineConfig: this.machineConfigSent(r) });
         // A slow or failing owner check is not a verdict to keep; a file changed during the check is checked again.
-        const why = t.retry ? 'retry' : r?.held === 'not checked yet' ? 'changed' : undefined;
+        const why = t.retry ? 'retry' : this.mcTrustStale() ? 'changed' : undefined;
         this.mcTrustFailures = why ? this.mcTrustFailures + 1 : 0;
         again = machineConfigRecheckDelay(this.mcTrustFailures, why);
       })

@@ -46,6 +46,7 @@ import { daemonNodePinLine } from '../../shared/machineBaseline.ts';
 import { pathWithFirst, pinnedLfsDir, pinnedNode, placePinnedTools, toolsOnlyRoot, withoutGonePinned } from './unixTools.ts';
 import { leftoverAside, processesNaming, putOldInstallBack, setOldInstallAside } from './reinstallPosix.ts';
 import { helperDrift, helperDriftLine, helperHealSetting, readHealRecord, readHelperBaseline, readUnixHelpers, unityEditors, type HelperHealSetting } from '../../machine/helperBaseline.ts';
+import { machineConfigWriters, repairMachineConfigWriters } from '../../machine/machineConfigWriters.ts';
 import { dropDaemonJsonBefore, keepDaemonJsonBefore, machineConfigOwnerProblem, readMachineConfigFile, readMachineConfigReport, writeMachineConfigFile } from '../../machine/machineConfig.ts';
 import { convergeDaemonConfig, machineConfigAfter, machineConfigMode, parseMachineConfig, machineConfigPath, machineConfigUpdateLine, workerFenceOf, type MachineConfigConverge, type MachineConfigMode } from '../../shared/machineConfig.ts';
 import { NODE_GROUP, agentNodeDir, agentNodeExe, ensureAgentNode, ensureDaemonNode, firewallCheckScript, parseFirewallCheck } from '../../server/agentNode.ts';
@@ -3268,7 +3269,7 @@ async function helperDriftNow(l: Layout, m: Manifest, keyPlaced = false): Promis
  * acted on) and the converge step (shared/machineConfig.ts convergeDaemonConfig). The run's own --machine-config counts.
  * Exported for tests.
  */
-export async function machineConfigBefore(config: Record<string, unknown>, f: { machineConfig?: MachineConfigMode }, id: string, o: { file?: string; platform?: NodeJS.Platform; trustedSids?: string[] } = {}): Promise<{ file: string; converge: MachineConfigConverge }> {
+export async function machineConfigBefore(config: Record<string, unknown>, f: { machineConfig?: MachineConfigMode }, id: string, o: { file?: string; platform?: NodeJS.Platform; trustedSids?: string[] } = {}): Promise<{ file: string; converge: MachineConfigConverge; writers?: string }> {
   const platform = o.platform ?? process.platform;
   const file = o.file ?? machineConfigPath(platform, process.env, os.homedir());
   const daemon = f.machineConfig ? { ...config, machineConfig: f.machineConfig } : config;
@@ -3276,7 +3277,9 @@ export async function machineConfigBefore(config: Record<string, unknown>, f: { 
   const fence = workerFenceOf(platform);
   const acted = machineConfigMode(daemon.machineConfig) === 'enforce' && read.state === 'read' && daemon[fence.key] === fence.want;
   const ownerProblem = acted ? await machineConfigOwnerProblem(file, { platform, trustedSids: o.trustedSids }) : undefined;
-  return { file, converge: convergeDaemonConfig({ daemon, id, platform, read, ownerProblem }) };
+  // w7076, warn stage, either mode: who else may write the file is said and holds nothing.
+  const writers = read.state === 'read' ? await machineConfigWriters(file, { platform, trustedSids: o.trustedSids }) : undefined;
+  return { file, converge: convergeDaemonConfig({ daemon, id, platform, read, ownerProblem }), ...(writers ? { writers } : {}) };
 }
 
 /**
@@ -3327,9 +3330,15 @@ async function portalSeesIt(o: InstallOptions, id: string): Promise<boolean> {
 }
 
 /** What the update says before it installs: what the file changed, or why it was held. Exported for tests. */
-export function machineConfigBeforeLines(mc: { file: string; converge: MachineConfigConverge }): string[] {
+export function machineConfigBeforeLines(mc: { file: string; converge: MachineConfigConverge; writers?: string }): string[] {
   const c = mc.converge;
-  if (c.mode !== 'enforce') return [];
+  const writers = mc.writers ? [`WARNING: machine config (w7076, warn only): others can write ${mc.file}: ${mc.writers}. Its values are taken as before; an enforcing update closes it to them when it writes the file.`] : [];
+  if (c.mode !== 'enforce') return writers;
+  return [...writers, ...machineConfigActLines(mc)];
+}
+
+function machineConfigActLines(mc: { file: string; converge: MachineConfigConverge }): string[] {
+  const c = mc.converge;
   if (c.held) return [`WARNING: machine config (w6949, enforce): ${mc.file} not acted on: ${c.held}. daemon.json is kept as it was; fix or remove the file, or set machine_update machine_config warn.`];
   const kept = (c.kept ?? []).map((x) => `Machine config (w6949, enforce): ${x}.`);
   if (!c.changed.length) return [`Machine config (w6949, enforce): daemon.json already matches ${mc.file}${kept.length ? ' but for its fence' : ''}.`, ...kept];
@@ -3343,7 +3352,7 @@ export function machineConfigBeforeLines(mc: { file: string; converge: MachineCo
  * daemon wrote meanwhile is kept, never the one read before the restart (w7002 review P1-1). A file changed since is
  * checked again first (another account may have written it); one that fails the check is not written. Exported for tests.
  */
-export async function machineConfigWrite(file: string, c: MachineConfigConverge, after: Record<string, unknown>, o: { platform?: NodeJS.Platform; trustedSids?: string[]; ownerCheck?: (file: string) => Promise<string | undefined>; owner?: string } = {}): Promise<string[]> {
+export async function machineConfigWrite(file: string, c: MachineConfigConverge, after: Record<string, unknown>, o: { platform?: NodeJS.Platform; trustedSids?: string[]; ownerCheck?: (file: string) => Promise<string | undefined>; owner?: string; repair?: (file: string) => Promise<string[]> } = {}): Promise<string[]> {
   if (c.mode !== 'enforce' || c.held || !c.base) return [];
   let base = c.base;
   const now = readMachineConfigFile(file);
@@ -3365,6 +3374,8 @@ export async function machineConfigWrite(file: string, c: MachineConfigConverge,
     return [`WARNING: machine config (w6949, enforce): ${file} was not written (${(e as Error).message.split(/\r?\n/)[0]}); daemon.json stays as the update wrote it.`];
   }
   const out = [wrote ? `Machine config (w6949, enforce): ${file} written from daemon.json as the update left it.` : `Machine config (w6949, enforce): ${file} already holds daemon.json as the update left it; not rewritten.`];
+  // w7076: nobody but its owner, administrators and SYSTEM (root) may write it or its folder; the give below comes after.
+  out.push(...(await (o.repair ?? ((f: string) => repairMachineConfigWriters(f, { platform: o.platform, trustedSids: o.trustedSids })))(file)));
   // w7002 re-review P1-A: a file an elevated run writes is Administrators' and %ProgramData%'s Users have read and add-file
   // there, no delete-child (measured on BEAST), so the daemon could never replace it with a person's portal change: the
   // task's user gets it, and Modify on it, as giveTo does for the rest of what an elevated run makes.

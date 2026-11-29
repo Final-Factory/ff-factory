@@ -188,14 +188,14 @@ test('w7002: the daemon checks the file once and a changed file is not checked y
     // Another machine's file is held whoever owns it (a fenced test run's own folder is held earlier, for its label).
     const other = await machineConfigTrust({ daemon, id: 'm5', home: dir, file: mj });
     assert.match(other.held ?? '', /for machine "beast", not m5|integrity label|owned by|writable by/);
-    assert.match((await machineConfigTrust({ daemon, id: 'm5', home: dir, file: mj, ownerCheck: async () => undefined })).held ?? '', /for machine "beast", not m5/);
+    assert.match((await machineConfigTrust({ daemon, id: 'm5', home: dir, file: mj, ownerCheck: async () => undefined, writersCheck: async () => undefined })).held ?? '', /for machine "beast", not m5/);
     const off = await machineConfigTrust({ daemon: { id: 'beast', machineConfig: 'enforce' }, id: 'beast', home: dir, file: mj });
     assert.match(off.held ?? '', /worker fence is off/);
-    assert.deepEqual(await machineConfigTrust({ daemon: { id: 'beast' }, id: 'beast', home: dir, file: mj }), { stamp: `${machineConfigStamp(mj)}|fence null` }, 'warn: nothing to check');
+    assert.deepEqual(await machineConfigTrust({ daemon: { id: 'beast' }, id: 'beast', home: dir, file: mj, writersCheck: async () => undefined }), { stamp: `${machineConfigStamp(mj)}|fence null` }, 'warn: nothing to check');
     const r = readMachineConfigReport({ daemon, home: dir, file: mj, trust: other });
     assert.equal(r.held, other.held);
     // The trusted path, with the owner check answered (it is the w6949 updater's, tested there): trusted, for this stamp.
-    const fine = await machineConfigTrust({ daemon, id: 'beast', home: dir, file: mj, ownerCheck: async () => undefined });
+    const fine = await machineConfigTrust({ daemon, id: 'beast', home: dir, file: mj, ownerCheck: async () => undefined, writersCheck: async () => undefined });
     assert.deepEqual(fine, { stamp: `${machineConfigStamp(mj)}|fence ${JSON.stringify(Object.values(fenceOn)[0])}` });
     const trusted = readMachineConfigReport({ daemon, home: dir, file: mj, trust: fine });
     assert.equal(trusted.trusted, true);
@@ -326,11 +326,11 @@ test('w7002 enforce: the daemon writes the portal section only into the file it 
     assert.equal(writeMachineConfigPortal({ ...o, values: { maxUnity: 2 } }), 'the file is not checked yet');
     const held = await machineConfigTrust({ daemon, id: 'beast', home: dir, file: mj, ownerCheck: async () => 'the file is owned by S-1-5-21-x, not this account' });
     assert.match(writeMachineConfigPortal({ ...o, trust: held, values: { maxUnity: 2 } }) ?? '', /owned by S-1-5-21-x/);
-    const fine = await machineConfigTrust({ daemon, id: 'beast', home: dir, file: mj, ownerCheck: async () => undefined });
+    const fine = await machineConfigTrust({ daemon, id: 'beast', home: dir, file: mj, ownerCheck: async () => undefined, writersCheck: async () => undefined });
     // A file changed since its check is not written: another account may have written it.
     fs.appendFileSync(mj, ' ');
     assert.match(writeMachineConfigPortal({ ...o, trust: fine, values: { maxUnity: 2 } }) ?? '', /changed since its check/);
-    const again = await machineConfigTrust({ daemon, id: 'beast', home: dir, file: mj, ownerCheck: async () => undefined });
+    const again = await machineConfigTrust({ daemon, id: 'beast', home: dir, file: mj, ownerCheck: async () => undefined, writersCheck: async () => undefined });
     assert.equal(writeMachineConfigPortal({ ...o, trust: again, values: { maxUnity: 2, noPlayers: null } }), undefined);
     const after = JSON.parse(fs.readFileSync(mj, 'utf8'));
     assert.deepEqual(after.portal, { maxUnity: 2 });

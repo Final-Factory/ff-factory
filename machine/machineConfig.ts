@@ -5,9 +5,11 @@
 // owner check, its write, and the daemon.json kept for the put-back.
 
 import { execFile } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { machineConfigWriters, WRITERS_UNREAD } from './machineConfigWriters.ts';
 import { convergeDaemonConfig, machineConfigMode, machineConfigPath, machineConfigReport, parseMachineConfig, portalSectionAfter, workerFenceOf, type MachineConfig, type MachineConfigRead, type MachineConfigReport } from '../shared/machineConfig.ts';
 
 const execFileP = promisify(execFile);
@@ -36,9 +38,9 @@ export function readMachineConfigReport(o: {
   platform?: NodeJS.Platform;
   env?: NodeJS.ProcessEnv;
   file?: string;
-  /** w7002: machineConfigTrust's answer, once the daemon has it (enforce only; absent, or of another file: not checked yet). */
-  trust?: { held?: string; stamp: string };
-}): MachineConfigReport {
+  /** w7002: machineConfigTrust's answer, once the daemon has it (absent, or of another file: not checked yet). */
+  trust?: { held?: string; stamp: string; writers?: string };
+}): MachineConfigReport & { unchecked?: true } {
   const file = o.file ?? machineConfigPath(o.platform ?? process.platform, o.env ?? process.env, o.home);
   const daemon = o.daemon ?? rawDaemonJson(o.configFile);
   const mode = machineConfigMode(daemon.machineConfig);
@@ -48,7 +50,10 @@ export function readMachineConfigReport(o: {
   const report = readReport(file, daemon, o);
   const checked = o.trust && o.trust.stamp === before && before === trustStamp(file, daemon, platform) ? o.trust : undefined;
   const trust = mode === 'warn' ? {} : checked ? (checked.held ? { held: checked.held } : { trusted: true as const }) : { held: 'not checked yet' };
-  return { ...report, mode, ...trust };
+  // w7076, either mode: who else may write the file, as the last check found; `unchecked` (never sent) asks for a check.
+  const writers = checked?.writers ? { writers: checked.writers } : {};
+  const unchecked = !checked && (mode === 'enforce' || report.state !== 'missing') ? { unchecked: true as const } : {};
+  return { ...report, mode, ...trust, ...writers, ...unchecked };
 }
 
 function readReport(file: string, daemon: Record<string, unknown>, o: { root?: string; home: string }): MachineConfigReport {
@@ -67,7 +72,11 @@ export function machineConfigStamp(file: string): string {
   try {
     // bigint: an NTFS file id is past a Number's exact integers (measured on BEAST's F:, w7002 review N3).
     const s = fs.statSync(file, { bigint: true });
-    return `${s.size}:${s.mtimeNs}:${s.ctimeNs}:${s.ino}`;
+    // w7076: and its bytes. Whoever can write the file can put its write and change times back after a same-size edit
+    // (SetFileInformationByHandle FileBasicInfo; measured on BEAST's ReFS F: and on CI's NTFS, docs/machine-config.md),
+    // so the times alone would keep a verdict for a file it was not made on. The file is a few hundred bytes.
+    const sum = s.size < 1_000_000n ? crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex').slice(0, 16) : 'big';
+    return `${s.size}:${s.mtimeNs}:${s.ctimeNs}:${s.ino}:${sum}`;
   } catch {
     return 'missing';
   }
@@ -107,14 +116,27 @@ export async function machineConfigTrust(o: {
   file?: string;
   /** Tests: the owner check (machineConfigOwnerProblem). */
   ownerCheck?: (file: string, platform: NodeJS.Platform) => Promise<string | undefined>;
-}): Promise<{ held?: string; stamp: string; retry?: true }> {
+  /** Tests: the writers check (machineConfigWriters). */
+  writersCheck?: (file: string, platform: NodeJS.Platform) => Promise<string | undefined>;
+}): Promise<{ held?: string; stamp: string; retry?: true; writers?: string }> {
   const platform = o.platform ?? process.platform;
   const file = o.file ?? machineConfigPath(platform, o.env ?? process.env, o.home);
   const daemon = o.daemon ?? rawDaemonJson(o.configFile);
   // Taken before the read, so a file changed during the check reads as another stamp and is checked again.
   const stamp = trustStamp(file, daemon, platform);
-  if (machineConfigMode(daemon.machineConfig) !== 'enforce') return { stamp };
   const read = readMachineConfigFile(file);
+  // w7076, warn stage, either mode: who else may write it is reported and holds nothing.
+  let writers: string | undefined;
+  if (read.state === 'read') {
+    try {
+      writers = await (o.writersCheck ?? ((f, p) => machineConfigWriters(f, { platform: p })))(file, platform);
+    } catch (e) {
+      writers = `${WRITERS_UNREAD} (${(e as Error).message.split(/\r?\n/)[0]})`;
+    }
+  }
+  const unread = writers?.startsWith(WRITERS_UNREAD) ? { retry: true as const } : {};
+  const w = writers ? { writers } : {};
+  if (machineConfigMode(daemon.machineConfig) !== 'enforce') return { stamp, ...w, ...unread };
   const fence = workerFenceOf(platform);
   let ownerProblem: string | undefined;
   if (read.state === 'read' && daemon[fence.key] === fence.want) {
@@ -125,9 +147,9 @@ export async function machineConfigTrust(o: {
     }
   }
   const held = convergeDaemonConfig({ daemon, id: o.id, platform, read, ownerProblem }).held;
-  if (!held) return { stamp };
+  if (!held) return { stamp, ...w, ...unread };
   // The owner check's own answer says it could not run (review 2: never a match inside another reason's text).
-  return ownerProblem?.startsWith(OWNER_UNREAD) ? { held, stamp, retry: true } : { held, stamp };
+  return ownerProblem?.startsWith(OWNER_UNREAD) ? { held, stamp, retry: true, ...w } : { held, stamp, ...w, ...unread };
 }
 
 // ---------------------------------------------------------------- enforce stage (w6949): the installer's and updater's IO
@@ -247,13 +269,17 @@ export function writeMachineConfigFile(file: string, config: MachineConfig, o: {
   }
   const dir = path.dirname(file);
   fs.mkdirSync(dir, { recursive: true, mode: 0o755 });
-  const tmp = path.join(dir, `.machine.json.${process.pid}.tmp`);
+  // w7076: a new name of its own, made only if nobody made it first ('wx'), so a file another account planted at a name
+  // it could guess is never written into and renamed over the config with that account's permissions.
+  const tmp = path.join(dir, `.machine.json.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`);
+  let made = false;
   try {
-    fs.writeFileSync(tmp, text, { mode: 0o644 });
+    fs.writeFileSync(tmp, text, { mode: 0o644, flag: 'wx' });
+    made = true;
     fs.renameSync(tmp, file);
   } catch (e) {
     try {
-      fs.rmSync(tmp, { force: true });
+      if (made) fs.rmSync(tmp, { force: true });
     } catch {
       // the write's own error is the one to say
     }
