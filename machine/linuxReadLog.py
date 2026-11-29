@@ -69,7 +69,10 @@ PROC_EVENT_FORK, PROC_EVENT_EXEC, PROC_EVENT_UID, PROC_EVENT_EXIT = 0x1, 0x2, 0x
 
 # Pseudo file systems hold no files a worker reads (their opens are of the kernel's own state) and are not marked.
 SKIP_FS = {'proc', 'sysfs', 'cgroup', 'cgroup2', 'devtmpfs', 'devpts', 'securityfs', 'debugfs', 'tracefs', 'bpf', 'pstore',
-           'efivarfs', 'mqueue', 'hugetlbfs', 'configfs', 'fusectl', 'autofs', 'binfmt_misc', 'nsfs', 'rpc_pipefs', 'ramfs'}
+           'efivarfs', 'mqueue', 'hugetlbfs', 'configfs', 'fusectl', 'autofs', 'binfmt_misc', 'nsfs', 'rpc_pipefs', 'ramfs',
+           # FUSE (and fuse.<name>, below): its server, which may be the account's own, answers root's open of its folder and
+           # could stall the helper on it; reads there are not logged (docs/worker-fence.md)
+           'fuse', 'fuseblk'}
 
 
 def say(out, obj):
@@ -428,7 +431,7 @@ class Fanotify:
         self.fd = libc.fanotify_init(flags, os.O_RDONLY | os.O_LARGEFILE)
         if self.fd < 0:
             raise OSError(_err('fanotify_init'))
-        self.mounts = {}  # fsid bytes -> an O_PATH fd on that file system, for open_by_handle_at
+        self.mounts = {}  # fsid bytes -> a read-only fd of that file system's folder, for open_by_handle_at
         self.marked = set()
         self.cache = {}
         self.notes = []
@@ -447,11 +450,13 @@ class Fanotify:
                 continue
             target = parts[4].replace('\\040', ' ').replace('\\011', '\t').replace('\\012', '\n').replace('\\134', '\\')
             fstype = rest[0]
-            if fstype in SKIP_FS or target in self.marked:
+            if fstype in SKIP_FS or fstype.startswith('fuse.') or target in self.marked:
                 continue
             self.marked.add(target)
             try:
-                mfd = os.open(target, O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
+                # a real (read-only) open of the folder, not O_PATH: open_by_handle_at refuses an O_PATH mount fd (EBADF; seen
+                # in CI's root job, w7025). Opening a folder reads nothing in it.
+                mfd = os.open(target, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
             except OSError:
                 continue
             fsid = self.fsid(mfd)

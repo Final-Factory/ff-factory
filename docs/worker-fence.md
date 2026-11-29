@@ -607,7 +607,11 @@ Same records, caps, files and off switch as Windows above; only the helper diffe
 
 - **The helper** is `machine/linuxReadLog.py` (Python's standard library only, run as `/usr/bin/python3 -I -S -B`). Root
   serves it as `ffw-readlog.service`. It puts a fanotify notification mark (`FAN_OPEN`, `FAN_OPEN_EXEC`, by file handle
-  and name) on each real file system, and skips proc, sysfs, cgroup and the other pseudo ones. It follows processes with
+  and name) on each real file system, and skips proc, sysfs, cgroup and the other pseudo ones. It also skips FUSE file
+  systems: their server, which may be the account's own, answers root's open of the mount's folder and could stall the
+  helper there, so reads on a FUSE mount are not logged. Each handle becomes a path by `open_by_handle_at` against a
+  read-only open of the mount's folder (the kernel refuses an `O_PATH` one with EBADF), and the path is read from that
+  `O_PATH` result's `/proc/self/fd` link: no file is read. It follows processes with
   the kernel's proc connector (fork, exec, uid change, exit). The daemon sends its agent hosts as `pid:start time`, and a
   host is taken only when it is the daemon's uid and started within 90 s before to 5 s after the time given. A child is
   followed only when it has the daemon's uid and did not start before its parent; children of children are followed the
