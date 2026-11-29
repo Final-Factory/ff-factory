@@ -396,7 +396,7 @@ every runner on the machine, the runner priority (`machine/runnerPriority.ts`) o
 Dev Drive grow restart (`machine/hostGuard.ts`) starts the runners a grow of its own drive ended. Tests:
 `server/w6853RunnerOwner.test.ts`.
 
-### Every ffu runner lives in `<root>/ffu-runners` (w7019, stage 1: warn only)
+### Every ffu runner lives in `<root>/ffu-runners` (w7019)
 
 lothsahn (2026-11-29, on BEAST's ffu runner in `C:\Users\rydin\ffu-runner`, run by the scheduled task `\ffu-runner`
 beside `F:\ffw\ffu-runners\ffu-beast-2`): "Yes move it and cleanup the c:". Every ffu CI runner on every machine and OS
@@ -412,9 +412,42 @@ left where it is and running (warn only); a re-place would re-make it in F:\ffw\
 
 A target that already exists is said (`... already exists: a re-place would need another name`). Ownership is the rule
 alone (`RunnerOwnership.owns`), so under daemon.json `runnerOwnership: "warn"` no instance judges another's runner. Nothing is written, stopped or started, so there is nothing to
-recover: a person can ignore the line. The re-place itself is a later stage, its own pull request, switched on only with
-lothsahn's go. Not covered here: a Windows runner outside `<root>\ffu-runners` whose listener is not running is not seen
+recover: a person can ignore the line. The re-place is stage 2, below. Not covered here: a Windows runner outside `<root>\ffu-runners` whose listener is not running is not seen
 (Windows finds runners by their listeners). Tests: `server/w7019RunnerPlace.test.ts`.
+
+#### Stage 2: the re-place, under `runnerPlace: "move"`
+
+lothsahn (2026-11-29, answering how BEAST's runner moves with no registration token available to FF Factory): "1. Yes
+move it. 2. Yes can delete one file 3. Go on BEAST". `daemon.json` `runnerPlace`, read at every look: `"warn"` (unset,
+unknown, or an unreadable `daemon.json`) is stage 1, `"move"` re-makes the runner, `"off"` neither looks nor says. Under
+`"move"`, one runner per look (`machine/runnerPlace.ts`, operations in `machine/runnerMove.ts`):
+
+1. Only while idle: a listener for the folder is running, is not busy, has no worker under it, is not suspended by a bench
+   turn or the load gate, and its log is not mid-job; no load-gate hold; never an operations runner or a Windows service.
+   A busy runner is said once (`busy: moved once it is idle, never mid-job`) and looked at again 10 minutes later.
+2. The folder is copied to `<root>/ffu-runners/<registered name>` (beside it in `<root>/tmp/runner-place/` first, then
+   renamed in), without `_work`, `_diag` and `_tmp`. The registration goes with it (`.runner`, `.credentials`, and on
+   Windows `.credentials_rsaparams`, which DPAPI protects for the user, not the folder), so no registration token is needed
+   and GitHub keeps one runner of that name. `.env` paths naming the old folder name the new one, and on Windows its
+   temp settings become the new folder's (`<new>\_tmp`).
+3. What starts it is pointed at the copy: Windows its scheduled task's action (`Set-ScheduledTask`; exactly one task may
+   start the folder), Linux its systemd user unit file (original kept in `<root>/tmp/runner-place/`) and
+   `daemon-reload`, macOS its LaunchAgent plist (XML only; original kept).
+4. A fresh look: a job that came meanwhile points the start back and removes the copy (moved at a later idle look).
+5. The old listener is ended: Windows `TerminateProcess` with exit code 0 (run-helper.cmd then stops, where 2 relaunches),
+   Linux `systemctl --user stop`, macOS `launchctl bootout`. Then the copy is started (the task, the unit, `bootstrap`).
+6. It counts as moved once it has listened for 6 minutes without a break (past a session conflict's 4 minutes) with the
+   old folder not running. Then, on Windows, the one `Startup\<task>.cmd` that still starts the old folder is deleted
+   (left, a logon would start a second listener on the same registration). Line: `runner units: <name> (<old>) is re-made
+   in <new> and has listened there for 6 min (...)`.
+
+The old folder is never written or deleted: its delete is a person's (BEAST's went to the ops worker with lothsahn's
+words). Recovery needs nobody: each step is kept in `<root>/tmp/runner-place.json` before it is taken. A copy that is
+not up within 12 minutes, a step that fails, or a daemon that died mid-move whose copy is not listening points the start
+back at the old folder, starts it there, moves the copy out to `<root>/tmp/runner-place/<name>.failed-<time>`, and that
+runner is not moved again by this (`failed before ...: not tried again by this`). The finish or put-back of a move under
+way runs whatever `runnerPlace` says now, so `"off"` is no way to strand one. Switched on only with lothsahn's go: BEAST
+first ("Go on BEAST"). Tests: `server/w7019RunnerMove.test.ts`.
 
 ### Unity's licensing client after a /tmp clean-up (w6902)
 

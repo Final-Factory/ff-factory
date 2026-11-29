@@ -463,8 +463,11 @@ export function seenText(have: Map<string, string>, want: [string, string][], pl
     .join(', ');
 }
 
-/** TerminateProcess(pid, 2) of one process of this user's, as a PowerShell script (exit code 2: run-helper.cmd relaunches). */
-export function winRelaunchScript(pid: number): string {
+/**
+ * TerminateProcess(pid, code) of one process of this user's, as a PowerShell script (exit code 2: run-helper.cmd relaunches;
+ * 0: it stops for good, w7019's move).
+ */
+export function winRelaunchScript(pid: number, code: 0 | 2 = 2): string {
   if (!Number.isInteger(pid) || pid <= 4) throw new Error(`pid ${pid} is not a listener to relaunch`);
   return [
     `Add-Type -TypeDefinition @'`,
@@ -476,7 +479,7 @@ export function winRelaunchScript(pid: number): string {
     `  public static string Run(int pid) {`,
     `    IntPtr h = OpenProcess(0x0001, false, pid);`,
     `    if (h == IntPtr.Zero) return "OpenProcess failed: error " + Marshal.GetLastWin32Error();`,
-    `    try { return TerminateProcess(h, 2) ? "" : "TerminateProcess failed: error " + Marshal.GetLastWin32Error(); }`,
+    `    try { return TerminateProcess(h, ${code}) ? "" : "TerminateProcess failed: error " + Marshal.GetLastWin32Error(); }`,
     `    finally { CloseHandle(h); }`,
     `  }`,
     `}`,
