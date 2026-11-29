@@ -558,7 +558,16 @@ machine (one exclusive ticket, then the waiting shared group, within a priority;
 Tests: `server/benchTurn.test.ts`, `server/benchBuilds.test.ts` (w1860), the w1829 cases in
 `server/machineSandboxes*.test.ts` and `server/macUnity.test.ts`.
 
-## CI runners on a loaded machine (w3305)
+## CI runners on a loaded machine (w3305, off since w7010)
+
+**Off on every machine since w7010** (lothsahn, 2026-11-29: "Get rid of that rule. They should only be paused when the
+exclusive lock is held."). `LOAD_GATES` is empty, so no runner is paused for CPU load: a runner is paused only by the
+exclusive bench turn above or a person's hold (w5916, docs/machines.md). Why (measured, 2026-11-29): the gate held
+LothDesktop's `ffu-lothdesktop-1` suspended about 9.2 h and `-2` about 6.7 h of the day's first 16.6 h (the daemon log's
+`ci load gate:` lines), GitHub listed both offline, and agents' builds kept the CPU at 100% so it stayed closed; meanwhile
+CI-first (`machine/ciFirstWin.ts`, w6110) gives a running job the CPU over agents' tools, which it could not while the
+gate kept every job off. The daemon's first look after the deploy resumes what the gate left suspended
+(`<root>/tmp/ci-load-gate.json`). The code below stays, for a machine a person gates again by name. What it did:
 
 LothDesktop's ffu runners (`V:/ffw/ffu-runners/ffu-lothdesktop-1` and `-2`, label `ffu-windows`) take jobs only while
 the machine has room (Ben, 2026-11-06: "Keep LothDesktop's runners, but have them take ffu jobs only while the machine is
@@ -570,9 +579,17 @@ SIGSTOP elsewhere), with the same checks as the exclusive turn's pause above (ne
 whose log is taking a job or has not listened for 10 s, resumed at once when its log took a job as the suspend landed).
 A suspended listener does not poll GitHub, so the job goes to another `ffu-windows` runner (BEAST's). The gate opens
 when the mean over two minutes is under 55%, and every suspended listener is resumed. Nothing is ended, and nothing on
-GitHub changes. The machines and thresholds are `LOAD_GATES` (only `lothdesktop`); state is in
+GitHub changes. The machines and thresholds are `LOAD_GATES` (none since w7010); state is in
 `<root>/tmp/ci-load-gate.json`, so a restarted daemon resumes what it suspended. The daemon's log says each close, open,
 suspend and resume (`ci load gate:`).
+
+**A resume that fails is tried again (w7060).** When a resume fails (on Windows the suspend script: PowerShell did not
+start, its 60 s ran out, or OpenProcess failed), the listener's entry stays in `ci-load-gate.json` and the resume is tried
+again after 30 s, then 1, 2, 4 and 8 minutes, then every 10 minutes (`RESUME_RETRY_MS`, `RESUME_RETRY_MAX_MS`), until it
+lands. The looks in between make no call. An entry whose pid is gone, or is no longer that runner's listener (a reused
+pid), is dropped without a call, so a retry only ever resumes the recorded listener and never suspends anything. A
+listener that took a job as it was suspended and could not be resumed is marked `mustResume` and retried whatever the gate
+says. The log line reads `could not be resumed: <why>; it stays on the list and is tried again in <n> s`.
 
 ## A person's game: the agents yield while a person plays (w1894)
 

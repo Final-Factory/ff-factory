@@ -361,17 +361,28 @@ test('machine: offline sessions show stopped and refuse messages; a reconnect re
   const o = mm.createSession('mx', { kind: 'standing', title: 'o', permissionMode: 'default' });
   assert.throws(() => sessions.send(o.info.id, 'hi'), /machine mx is offline/);
 
+  // The held message goes at the drain RESUME_DELAY_MS after the hello (MachineManager's 'hello').
+  RESUME_DELAY_MS.value = 50;
+  t.after(() => (RESUME_DELAY_MS.value = 3000));
   daemon();
   await until('online again', () => mm.isOnline('mx') && mm.protocolOf('mx') !== undefined);
-  // A count lasts only until FakeAgent's reply 20 ms later, and `until` checks every 20 ms: waiting for "=== 4" missed
-  // it on CI (runs 46291625119, 46292502831; it went 3 to 5). Wait for the reply itself.
-  const answered = (text: string) => () => store.readTranscript(s.info.id).some((e) => e.kind === 'assistant' && e.text === `echo ${text}`);
-  await until('the held message went', answered('two'), 10_000);
+  // w7056: wait for each reply, not for a transcript length: a user event and its reply can land between two polls, so a
+  // loaded CI runner went from 3 events to 5 and never saw 4 (CI run 46289291548).
+  const answered = (text: string) => s.info.status === 'idle' && store.readTranscript(s.info.id).some((e) => e.kind === 'assistant' && e.text === `echo ${text}`);
+  await until('the held message went', () => answered('two'));
   sessions.send(s.info.id, 'three');
-  await until('answered', answered('three'));
+  await until('answered', () => answered('three'));
   assert.deepEqual(
     store.readTranscript(s.info.id).map((e) => [e.seq, e.kind]),
-    [[1, 'user'], [2, 'assistant'], [3, 'system'], [4, 'user'], [5, 'assistant'], [6, 'user'], [7, 'assistant']],
+    [
+      [1, 'user'],
+      [2, 'assistant'],
+      [3, 'system'],
+      [4, 'user'],
+      [5, 'assistant'],
+      [6, 'user'],
+      [7, 'assistant'],
+    ],
   );
 });
 

@@ -12,6 +12,7 @@
 
 import path from 'node:path';
 import { FEATURE_KEYS, flagValue, type Drift } from './machineBaseline.ts';
+import type { Machine } from './types.ts';
 
 export const MACHINE_CONFIG_VERSION = 1;
 
@@ -122,6 +123,102 @@ export const PORTAL_CONFIG_KEYS = [
   'activityPause',
   'cleanup',
 ] as const;
+
+/**
+ * w7002: where the portal keeps each portal key. `record`: the machine's record (add_machine, machine_update, a root's
+ * install); `appConfig`: config.json's machines section, per machine; `reported`: what the machine's own install says in
+ * its hello (root.json's ssh), so the portal only reports a file that differs. Every PORTAL_CONFIG_KEYS key is in one.
+ */
+export const PORTAL_KEY_HOMES: Readonly<Record<(typeof PORTAL_CONFIG_KEYS)[number], 'record' | 'appConfig' | 'reported'>> = {
+  maxSandboxes: 'record',
+  maxAgentsPerSandbox: 'record',
+  maxUnity: 'record',
+  maxSandboxAgents: 'record',
+  diskWarnGB: 'record',
+  diskCriticalGB: 'record',
+  librarySeed: 'record',
+  librarySeedCopy: 'record',
+  librarySeedGB: 'record',
+  unityBelowNormal: 'record',
+  slotRepos: 'record',
+  commitCheck: 'record',
+  protectedPaths: 'record',
+  noTimedRuns: 'record',
+  noPlayers: 'record',
+  playOnly: 'record',
+  noSsh: 'reported',
+  personPlay: 'appConfig',
+  activityPause: 'appConfig',
+  cleanup: 'appConfig',
+};
+
+/**
+ * w7002 ("There shoudln't be differences outside there"): every key of the portal's machine record, by where its value
+ * comes from, so a new per-machine choice cannot be added outside the file without tsc saying so. `config`: the file's
+ * portal section (PORTAL_CONFIG_KEYS); `daemon`: daemon.json keys the file's daemon section holds; `install`: what the
+ * installer derives from the layout (DERIVED_DAEMON_KEYS' folders, root.json); `identity`: the machine's name and label;
+ * `state`: what its daemon last reported or the portal tracks while it runs, never a choice.
+ */
+export const MACHINE_RECORD_KEY_HOMES: Readonly<Record<keyof Machine, 'config' | 'daemon' | 'install' | 'identity' | 'state'>> = {
+  id: 'identity',
+  name: 'identity',
+  purpose: 'identity',
+  host: 'install',
+  ssh: 'install',
+  // The install decides it (root.json's ssh, adoptLayout): the file's noSsh is reported only (PORTAL_KEY_HOMES).
+  noSsh: 'install',
+  status: 'state',
+  statusDetail: 'state',
+  online: 'state',
+  lastSeen: 'state',
+  platform: 'install',
+  daemonStopped: 'state',
+  pause: 'state',
+  drain: 'state',
+  daemonExtras: 'daemon',
+  guard: 'state',
+  fence: 'state',
+  runnerHold: 'state',
+  relocatedTo: 'state',
+  repoPath: 'install',
+  home: 'install',
+  root: 'install',
+  awaitingInstall: 'state',
+  preRoot: 'install',
+  appDir: 'install',
+  unityEditorRoot: 'daemon',
+  unityPath: 'daemon',
+  tempDir: 'install',
+  sandboxRoot: 'install',
+  maxSandboxes: 'config',
+  maxAgentsPerSandbox: 'config',
+  maxUnity: 'config',
+  diskWarnGB: 'config',
+  diskCriticalGB: 'config',
+  sandboxes: 'state',
+  local: 'install',
+  maxSandboxAgents: 'config',
+  protectedPaths: 'config',
+  librarySeed: 'config',
+  librarySeedCopy: 'config',
+  librarySeedGB: 'config',
+  unityBelowNormal: 'config',
+  slotRepos: 'config',
+  commitCheck: 'config',
+  noTimedRuns: 'config',
+  noPlayers: 'config',
+  playOnly: 'config',
+  portalUrl: 'install',
+  sessionIds: 'state',
+  info: 'state',
+  gh: 'state',
+  steam: 'state',
+  selfReboot: 'state',
+  desktop: 'state',
+  git: 'state',
+  lastCleanup: 'state',
+  createdAt: 'state',
+};
 
 /** The holds a person put on one machine, which no machine_update may lift (`holds`). */
 export const HOLD_KEYS = ['systemSettings'] as const;
@@ -258,6 +355,8 @@ export interface MachineConfigConverge {
   base?: MachineConfig;
   /** Why the file was not acted on: the update goes on with daemon.json as it was. */
   held?: string;
+  /** There was no file: it is seeded, and written even if one with the same bytes appeared since (its owner was never checked, w7038 review F5). */
+  seeded?: boolean;
 }
 
 /** A daemon.json value the file can never hold: one with a secret-looking key inside (an `env` with a token). */
@@ -276,7 +375,7 @@ export function convergeDaemonConfig(o: { daemon: Record<string, unknown>; id: s
   if (mode === 'warn') return keep();
   const fence = workerFenceOf(o.platform);
   if (o.daemon[fence.key] !== fence.want) return keep(`the worker fence is off here (daemon.json ${fence.key} is not ${JSON.stringify(fence.want)}), so a worker could have written the file (w6950 review F6)`);
-  if (o.read.state === 'missing') return { mode, daemon: o.daemon, changed: [], base: seedMachineConfig({ id: o.id, daemon: o.daemon, portal: {}, holds: machineHoldsOf(o.id) }) };
+  if (o.read.state === 'missing') return { mode, daemon: o.daemon, changed: [], seeded: true, base: seedMachineConfig({ id: o.id, daemon: o.daemon, portal: {}, holds: machineHoldsOf(o.id) }) };
   if (o.read.state === 'unreadable') return keep(`the file could not be read (${o.read.reason})`);
   if (o.ownerProblem) return keep(o.ownerProblem);
   const p = parseMachineConfig(o.read.text);
@@ -356,12 +455,17 @@ export function daemonConfigDrift(c: MachineConfig, daemon: Record<string, unkno
 }
 
 /** Where the portal's effective values for the machine are off the config's portal section and holds. */
-export function portalConfigDrift(c: MachineConfig, portal: Record<string, unknown>, holds: Record<string, string>): string[] {
+export function portalConfigDrift(c: MachineConfig, portal: Record<string, unknown>, holds: Record<string, string>, dropped: readonly string[] = []): string[] {
   const out: string[] = [];
   for (const k of PORTAL_CONFIG_KEYS) {
-    const want = flagValue(c.portal[k]);
-    const have = flagValue(portal[k]);
-    if (want !== have) out.push(`${k}: config ${short(want)}, portal ${short(have)}`);
+    if (dropped.includes(k)) {
+      out.push(`${k}: config not compared (${DROPPED_WHY.split(',')[0]})`);
+      continue;
+    }
+    // Compared whole and as the portal stores it (w7002 review S1, S4); only the line is short.
+    if (!samePortalValue(k, c.portal[k], portal[k]) || (k === 'cleanup' && isObject(c.portal.cleanup) && isObject(portal.cleanup) && c.portal.cleanup.staleOutput !== undefined && fullValue(c.portal.cleanup.staleOutput) !== fullValue(portal.cleanup.staleOutput))) {
+      out.push(`${k}: config ${short(flagValue(c.portal[k]))}, portal ${short(flagValue(portal[k]))}`);
+    }
   }
   for (const k of HOLD_KEYS) if ((c.holds[k] ?? '') !== (holds[k] ?? '')) out.push(`holds.${k}: config ${c.holds[k] ? 'set' : 'unset'}, portal ${holds[k] ? 'set' : 'unset'}`);
   return out;
@@ -369,17 +473,18 @@ export function portalConfigDrift(c: MachineConfig, portal: Record<string, unkno
 
 /** daemon.json keys no list knows (hand-set, or left by an older install): a difference outside the config. */
 export function unknownDaemonKeys(daemon: Record<string, unknown>): string[] {
-  const known = new Set<string>([...CONFIG_DAEMON_KEYS, ...DERIVED_DAEMON_KEYS, ...SECRET_DAEMON_KEYS, 'sandboxes']);
+  const known = new Set<string>([...CONFIG_DAEMON_KEYS, ...DERIVED_DAEMON_KEYS, ...SECRET_DAEMON_KEYS, ...SWITCH_DAEMON_KEYS, 'sandboxes']);
   return Object.keys(daemon).filter((k) => !known.has(k)).sort();
 }
 
 /**
  * The keys on which this machine differs from the other machines of its OS (baselineDrift) that the config does not
  * hold: tool versions and the installer's helpers (install.*), which every machine of an OS must share, and any other key
- * not a config key. The rule says there are none (lothsahn: "There shoudln't be differences outside there").
+ * not a config key. The enforce switch (SWITCH_DAEMON_KEYS) is a per-machine choice set by machine_update, never in the file,
+ * so it is inside too (w7038). The rule says there are none (lothsahn: "There shoudln't be differences outside there").
  */
 export function driftOutsideConfig(id: string, drifts: Drift[] | undefined): string[] {
-  const inside = (key: string) => (key.startsWith('flag.') && CONFIG_DAEMON_KEYS.includes(key.slice(5))) || (key.startsWith('portal.') && ['librarySeed', 'belowNormal', 'slotRepos', 'commitCheck'].includes(key.slice(7)));
+  const inside = (key: string) => (key.startsWith('flag.') && [...CONFIG_DAEMON_KEYS, ...SWITCH_DAEMON_KEYS].includes(key.slice(5))) || (key.startsWith('portal.') && ['librarySeed', 'belowNormal', 'slotRepos', 'commitCheck'].includes(key.slice(7)));
   return (drifts ?? []).filter((d) => d.values.some((v) => v.machines.includes(id)) && !inside(d.key)).map((d) => d.key);
 }
 
@@ -396,6 +501,17 @@ export interface MachineConfigReport {
   /** The config's portal section and holds (state ok only), for the portal to compare with its own. */
   portal?: Record<string, unknown>;
   holds?: Record<string, string>;
+  /** w7002: portal keys the portal's sanitizer dropped from `portal` (each over 1000 characters of JSON); never the daemon's. */
+  dropped?: string[];
+  /** w7002: daemon.json `machineConfig` (absent from an older daemon: warn). */
+  mode?: MachineConfigMode;
+  /**
+   * w7002, enforce only: why the file may not be acted on (convergeDaemonConfig's held: the fence off, its owner, another
+   * machine's id), or "not checked yet" until the daemon's owner check is done.
+   */
+  held?: string;
+  /** w7002, enforce only: the daemon checked the file and may act on it. Neither this nor held: not checked yet. */
+  trusted?: true;
 }
 
 /** The report for one machine: its config file's text (undefined: no file) against its daemon.json. */
@@ -420,14 +536,235 @@ export function sanitizeMachineConfigReport(v: unknown): MachineConfigReport | u
   const out: MachineConfigReport = { path: v.path.slice(0, 300), state: v.state as MachineConfigReport['state'], daemon: strList(v.daemon), unknown: strList(v.unknown) };
   if (typeof v.why === 'string') out.why = v.why.slice(0, 160);
   if (out.state === 'ok' && isObject(v.portal) && !secretKeyIn(v.portal)) {
-    out.portal = Object.fromEntries(
-      Object.entries(v.portal)
-        .filter(([k]) => (PORTAL_CONFIG_KEYS as readonly string[]).includes(k))
-        .filter(([, x]) => (JSON.stringify(x) ?? '').length <= 1000),
-    );
+    const known = Object.entries(v.portal).filter(([k]) => (PORTAL_CONFIG_KEYS as readonly string[]).includes(k));
+    const long = ([, x]: [string, unknown]) => (JSON.stringify(x) ?? '').length > 1000;
+    out.portal = Object.fromEntries(known.filter((e) => !long(e)));
+    // w7002 review S2: named, so a dropped value is not read as one the file leaves out.
+    const dropped = known.filter(long).map(([k]) => k);
+    if (dropped.length) out.dropped = dropped;
   }
   if (out.state === 'ok' && isObject(v.holds)) out.holds = Object.fromEntries(Object.entries(v.holds).filter(([k, x]) => (HOLD_KEYS as readonly string[]).includes(k) && typeof x === 'string').map(([k, x]) => [k, (x as string).slice(0, 300)]));
+  if (v.mode === 'enforce') {
+    out.mode = 'enforce';
+    // Trusted only when it says so: an enforcing daemon that sends neither has not checked the file (or is too old to).
+    if (typeof v.held === 'string') out.held = v.held.slice(0, 300);
+    else if (v.trusted === true) out.trusted = true;
+    else out.held = 'not checked yet';
+  } else if (v.mode === 'warn') out.mode = 'warn';
   return out;
+}
+
+// ---------------------------------------------------------------- the portal's values from the file (w7002)
+
+const isInt = (v: unknown, min: number, max: number) => typeof v === 'number' && Number.isInteger(v) && v >= min && v <= max;
+const isNum = (v: unknown, min: number, max: number) => typeof v === 'number' && Number.isFinite(v) && v >= min && v <= max;
+const isText = (v: unknown, max = 300) => typeof v === 'string' && v.length <= max;
+
+/** add_machine's and machine_update's sizing bounds, whole numbers (server/machines.ts limitOptions checks with these). */
+export const SANDBOX_LIMIT_BOUNDS = {
+  maxSandboxes: [1, 8],
+  maxAgentsPerSandbox: [1, 8],
+  maxUnity: [0, 8],
+  diskWarnGB: [1, 10_000],
+  diskCriticalGB: [1, 10_000],
+  maxSandboxAgents: [1, 16],
+} as const satisfies Record<string, readonly [number, number]>;
+
+/**
+ * A folder as the portal stores it (add_machine's machine_dir, server/machines.ts machineDir): trimmed, without a trailing
+ * slash, a Windows one (C:\... or C:/...) with backslashes. Throws unless absolute; "" or blank: undefined.
+ */
+export function storedMachineDir(p: string | undefined, what: string): string | undefined {
+  const t = p?.trim();
+  if (!t) return undefined;
+  if (/^[a-zA-Z]:[\\/]/.test(t)) return t.replace(/\//g, '\\').replace(/(?<![:\\])\\+$/, '');
+  if (t.startsWith('/')) return t.replace(/(?<=.)\/+$/, '');
+  throw new Error(`${what} "${t}" must be an absolute path (/Users/... on a Mac, D:\\... on Windows)`);
+}
+
+const TEXT_KEYS: ReadonlySet<string> = new Set(['noTimedRuns', 'noPlayers', 'playOnly']);
+
+/**
+ * w7002 review (S4): portal key `k`'s value as the portal stores and reads it, so the file and the portal compare alike:
+ * a reason trimmed ("" or blank: none, as noTimedRunsOf reads it), a folder as machineDir stores it ("" clears a seed), a
+ * protected path list of none as none, and of cleanup only its per-machine part (staleOutput is every machine's, apart). A
+ * value that is not one (a relative folder) stays as it is, for portalValueProblem to refuse.
+ */
+export function portalStoredValue(k: string, v: unknown): unknown {
+  if (TEXT_KEYS.has(k) && typeof v === 'string') return v.trim() || undefined;
+  const dir = (p: unknown) => {
+    try {
+      return typeof p === 'string' ? storedMachineDir(p, k) : p;
+    } catch {
+      return p;
+    }
+  };
+  if (k === 'librarySeed') return dir(v);
+  if (k === 'protectedPaths' && Array.isArray(v)) {
+    // Blank entries dropped, as machine_update's protected_paths drops them (w7002 review 2).
+    const kept = v.filter((p) => typeof p !== 'string' || p.trim() !== '').map(dir);
+    return kept.length ? kept : undefined;
+  }
+  if (k === 'cleanup' && isObject(v)) {
+    const { staleOutput: _, ...own } = v;
+    return own;
+  }
+  return v;
+}
+
+/**
+ * The value a take writes into the portal's record. As portalStoredValue, except that a blank reason is written as "", not
+ * left out: the record's "" clears a built-in reason (NO_TIMED_RUNS, NO_PLAYERS), and leaving it out brings that back
+ * (w7002 review 2). The compare is on the effective value (configValuesOf reads noTimedRunsOf), so "" there is none.
+ */
+export function portalRecordValue(k: string, v: unknown): unknown {
+  return TEXT_KEYS.has(k) && typeof v === 'string' ? v.trim() : portalStoredValue(k, v);
+}
+
+/** Whole sorted JSON (never flagValue's short one, review S1): two values the same here are the same. */
+function fullValue(v: unknown): string {
+  const sort = (x: unknown): unknown => (Array.isArray(x) ? x.map(sort) : isObject(x) ? Object.fromEntries(Object.keys(x).sort().map((k) => [k, sort(x[k])])) : x);
+  return v === undefined ? 'unset' : (JSON.stringify(sort(v)) ?? 'unset');
+}
+
+/** Whether the file's and the portal's value for portal key `k` are the same as the portal stores them. */
+export function samePortalValue(k: string, file: unknown, portal: unknown): boolean {
+  return fullValue(portalStoredValue(k, file)) === fullValue(portalStoredValue(k, portal));
+}
+
+const STALE_OUTPUT_KEYS = ['mode', 'everyHours', 'untouchedHours', 'shaBuildDays', 'runRetentionDays', 'logRetentionDays', 'tempHours'];
+
+/**
+ * Why the file's value for portal key `k` is outside the portal's own bounds, else undefined. The bounds are the ones a
+ * person's change meets: add_machine's (SANDBOX_LIMIT_BOUNDS, storedMachineDir, reasons of up to 300 characters) and
+ * set_config's for config.json's machines keys (server/appConfig.ts normalizeSetting: personPlay's grace 1 to 240 minutes
+ * and a name of up to 40, activityPause's idle 1 to 1440, cleanup every 0 or 15 to 1440 minutes and 10 to 2000 GB;
+ * machine/machinePortalConfig.test.ts checks them against it). A value out of bounds is never taken: the portal keeps its own.
+ */
+export function portalValueProblem(k: string, v: unknown): string | undefined {
+  const absolute = (p: unknown) => {
+    try {
+      return typeof p === 'string' && p.length <= 300 && storedMachineDir(p, k) !== undefined;
+    } catch {
+      return false;
+    }
+  };
+  const ok = ((): boolean => {
+    switch (k) {
+      case 'maxSandboxes':
+      case 'maxAgentsPerSandbox':
+      case 'maxUnity':
+      case 'diskWarnGB':
+      case 'diskCriticalGB':
+      case 'maxSandboxAgents':
+        return isInt(v, SANDBOX_LIMIT_BOUNDS[k][0], SANDBOX_LIMIT_BOUNDS[k][1]);
+      case 'librarySeedGB':
+        return isNum(v, 0, 10_000);
+      case 'librarySeed':
+        // "" clears the seed, as add_machine's library_seed "" does.
+        return v === '' || absolute(v);
+      case 'librarySeedCopy':
+        return v === 'robocopy' || v === 'clone';
+      case 'unityBelowNormal':
+      case 'noSsh':
+        return typeof v === 'boolean';
+      case 'slotRepos':
+        return v === 'new' || v === 'all' || v === 'off';
+      case 'commitCheck':
+        return v === 'warn' || v === 'off';
+      case 'protectedPaths':
+        return Array.isArray(v) && v.length <= MAX_ITEMS && v.every((p) => (typeof p === 'string' && p.trim() === '') || absolute(p));
+      case 'noTimedRuns':
+      case 'noPlayers':
+      case 'playOnly':
+        return isText(v);
+      case 'personPlay':
+        return isObject(v) && typeof v.enabled === 'boolean' && isInt(v.graceMinutes, 1, 240) && (v.who === undefined || (typeof v.who === 'string' && /^[\w .'-]{1,40}$/.test(v.who.trim()))) && Object.keys(v).every((x) => ['enabled', 'graceMinutes', 'who'].includes(x));
+      case 'activityPause':
+        return isObject(v) && typeof v.enabled === 'boolean' && isInt(v.idleMinutes, 1, 1440) && Object.keys(v).every((x) => ['enabled', 'idleMinutes'].includes(x));
+      case 'cleanup':
+        // Its staleOutput is every machine's (config machines.cleanup.staleOutput), so the plan reports it apart.
+        return isObject(v) && (v.everyMinutes === 0 || isInt(v.everyMinutes, 15, 1440)) && isInt(v.softFreeGB, 10, 2000) && (v.staleOutput === undefined || (isObject(v.staleOutput) && Object.keys(v.staleOutput).every((x) => STALE_OUTPUT_KEYS.includes(x)))) && Object.keys(v).every((x) => ['everyMinutes', 'softFreeGB', 'staleOutput'].includes(x));
+      default:
+        return false;
+    }
+  })();
+  return ok ? undefined : `${short(flagValue(v))} is outside the portal's bounds for ${k}`;
+}
+
+/** What the portal does with one machine's file (portalConfigPlan). */
+export interface PortalConfigPlan {
+  /** Keys where the file's value differs and is within bounds: the portal takes it (enforce) or would (warn). */
+  take: { key: string; from: unknown; to: unknown }[];
+  /** Keys where the file's value is out of bounds (portalValueProblem): the portal keeps its own. */
+  refused: { key: string; why: string }[];
+  /** Keys the file leaves out where the portal has a value: the portal's value goes into the file (a seeded file's empty section). */
+  toFile: { key: string; value: unknown }[];
+  /**
+   * Where the file differs but the portal does not take it from one machine's file: a `reported` key (PORTAL_KEY_HOMES:
+   * its install decides it) and cleanup's staleOutput (every machine's rule).
+   */
+  reported: { key: string; why: string }[];
+}
+
+/** Why a value the portal's sanitizer dropped (over 1000 characters of JSON) is neither taken nor overwritten. */
+export const DROPPED_WHY = 'too long for the daemon report (over 1000 characters), so the portal leaves it and the file as they are';
+
+/**
+ * w7002 (lothsahn, 2026-11-29: "The worker setting files should be the system of record. The portal should reflect what
+ * the worker has, and if there is a discrepancy the portal should fix it by updating its value"): what the portal takes
+ * from machine `file`'s portal section against its own effective values (MachineManager.configValuesOf). A key the file
+ * leaves out is not unset: an enforcing update seeds a file with an empty portal section, so the portal's value is written
+ * into it instead (toFile).
+ */
+export function portalConfigPlan(file: Record<string, unknown>, portal: Record<string, unknown>, dropped: readonly string[] = []): PortalConfigPlan {
+  const plan: PortalConfigPlan = { take: [], refused: [], toFile: [], reported: [] };
+  for (const k of PORTAL_CONFIG_KEYS) {
+    // A value the sanitizer dropped is not "left out" (review S2): the portal must not write its own over it.
+    if (dropped.includes(k)) {
+      plan.refused.push({ key: k, why: `${k} is ${DROPPED_WHY}` });
+      continue;
+    }
+    const want = file[k];
+    if (want === undefined) {
+      if (portal[k] !== undefined) plan.toFile.push({ key: k, value: portal[k] });
+      continue;
+    }
+    if (k === 'cleanup' && isObject(want) && isObject(portal.cleanup) && want.staleOutput !== undefined && fullValue(want.staleOutput) !== fullValue(portal.cleanup.staleOutput)) {
+      plan.reported.push({ key: 'cleanup.staleOutput', why: "every machine's rule (config machines.cleanup.staleOutput), not one machine's" });
+    }
+    if (samePortalValue(k, want, portal[k])) continue;
+    if (PORTAL_KEY_HOMES[k] === 'reported') {
+      plan.reported.push({ key: k, why: "the machine's install decides it" });
+      continue;
+    }
+    const why = portalValueProblem(k, want);
+    if (why) plan.refused.push({ key: k, why });
+    else plan.take.push({ key: k, from: portal[k], to: portalRecordValue(k, want) });
+  }
+  // add_machine's rule across two keys: the critical level is not above the warn level, as the portal would hold them.
+  const after = (k: string) => (plan.take.find((t) => t.key === k)?.to ?? portal[k]) as number | undefined;
+  const warn = after('diskWarnGB');
+  const critical = after('diskCriticalGB');
+  if (warn !== undefined && critical !== undefined && critical > warn) {
+    for (const k of ['diskWarnGB', 'diskCriticalGB']) {
+      const i = plan.take.findIndex((t) => t.key === k);
+      if (i >= 0) plan.refused.push({ key: k, why: `diskCriticalGB ${critical} would be above diskWarnGB ${warn}` }), plan.take.splice(i, 1);
+    }
+  }
+  return plan;
+}
+
+/** portalConfigPlan's lines for list_machines (the portal's own words, each value short). */
+export function portalConfigPlanParts(plan: PortalConfigPlan, taken: boolean): string[] {
+  const v = (x: unknown) => (x === undefined ? 'unset' : short(flagValue(x)));
+  const parts: string[] = [];
+  const list = (xs: string[]) => `${xs.slice(0, 8).join('; ')}${xs.length > 8 ? `; and ${xs.length - 8} more` : ''}`;
+  if (plan.take.length) parts.push(`${taken ? 'the portal took from the file' : 'the portal would take from the file'}: ${list(plan.take.map((t) => `${t.key} ${v(t.from)} -> ${v(t.to)}`))}`);
+  if (plan.refused.length) parts.push(`the portal keeps its own: ${list(plan.refused.map((r) => r.why))}`);
+  if (plan.toFile.length) parts.push(`the file holds no ${plan.toFile.map((t) => t.key).join(', ')}: the portal's value${plan.toFile.length > 1 ? 's go' : ' goes'} into it`);
+  if (plan.reported.length) parts.push(`the file differs where one machine's file does not decide (reported only): ${list(plan.reported.map((r) => `${r.key}, ${r.why}`))}`);
+  return parts;
 }
 
 /**
@@ -440,13 +777,19 @@ export function machineConfigLine(r: MachineConfigReport | undefined, portal: Re
   if (r.state === 'missing') parts.push(`no config file yet at ${r.path}`);
   else if (r.state !== 'ok') parts.push(`config file ${r.state} at ${r.path}${r.why ? ` (${r.why})` : ''}`);
   else {
-    const fromPortal = r.portal ? portalConfigDrift({ version: MACHINE_CONFIG_VERSION, id: '', daemon: {}, portal: r.portal, holds: r.holds ?? {} }, portal, holds) : [];
-    const off = [...r.daemon, ...fromPortal];
+    // w7002: an enforcing machine whose daemon trusts its file says what the portal would take from it; any other says the
+    // drift, as the warn stage did.
+    const plan = r.mode === 'enforce' && r.trusted === true && r.portal ? portalConfigPlan(r.portal, portal, r.dropped) : undefined;
+    const fromPortal = r.portal ? portalConfigDrift({ version: MACHINE_CONFIG_VERSION, id: '', daemon: {}, portal: r.portal, holds: r.holds ?? {} }, portal, holds, r.dropped) : [];
+    // With a plan, its parts say the portal keys' drift, so only the holds' stays here.
+    const off = [...r.daemon, ...(plan ? fromPortal.filter((l) => l.startsWith('holds.')) : fromPortal)];
     if (off.length) parts.push(`off its config: ${off.slice(0, 8).join('; ')}${off.length > 8 ? `; and ${off.length - 8} more` : ''}`);
+    if (plan) parts.push(...portalConfigPlanParts(plan, false));
+    else if (r.mode === 'enforce' && r.held) parts.push(`the portal takes nothing from the file: ${r.held}`);
   }
   if (r.unknown.length) parts.push(`daemon.json keys no config or install writes: ${r.unknown.join(', ')}`);
   if (outside.length) parts.push(`differs from its OS's machines outside the config: ${outside.join(', ')}`);
-  return parts.length ? `machine config (w6949, warn only): ${parts.join('; ')}` : undefined;
+  return parts.length ? `machine config (${r.mode === 'enforce' ? 'w7002, enforce; the portal changes nothing yet' : 'w6949, warn only'}): ${parts.join('; ')}` : undefined;
 }
 
 /** The update's and tools run's line (warn stage): what the daemon would report, and that nothing was changed. */

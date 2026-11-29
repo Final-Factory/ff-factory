@@ -45,7 +45,7 @@ import { gitFence, gitFenceEnv, isGit, REFUSED_EXIT, refusedStderr } from '../..
 import { daemonNodePinLine } from '../../shared/machineBaseline.ts';
 import { pathWithFirst, pinnedLfsDir, pinnedNode, placePinnedTools, toolsOnlyRoot, withoutGonePinned } from './unixTools.ts';
 import { leftoverAside, processesNaming, putOldInstallBack, setOldInstallAside } from './reinstallPosix.ts';
-import { helperDrift, helperDriftLine, helperHealSetting, readHealRecord, readHelperBaseline, unityEditors, type HelperHealSetting } from '../../machine/helperBaseline.ts';
+import { helperDrift, helperDriftLine, helperHealSetting, readHealRecord, readHelperBaseline, readUnixHelpers, unityEditors, type HelperHealSetting } from '../../machine/helperBaseline.ts';
 import { dropDaemonJsonBefore, keepDaemonJsonBefore, machineConfigOwnerProblem, readMachineConfigFile, readMachineConfigReport, writeMachineConfigFile } from '../../machine/machineConfig.ts';
 import { convergeDaemonConfig, machineConfigAfter, machineConfigMode, machineConfigPath, machineConfigUpdateLine, workerFenceOf, type MachineConfigConverge, type MachineConfigMode } from '../../shared/machineConfig.ts';
 import { NODE_GROUP, agentNodeDir, agentNodeExe, ensureAgentNode, ensureDaemonNode, firewallCheckScript, parseFirewallCheck } from '../../server/agentNode.ts';
@@ -147,6 +147,12 @@ export interface Manifest {
   playOnly?: boolean;
   /** Its portal's project is no Unity game (install --no-unity, w57): it may run no Unity editor, now and at every update. */
   noUnity?: boolean;
+  /**
+   * w7042: whether this root is a test install (install --no-cleanup), as the install and every update since wrote it. It is
+   * the installer's own marker: daemon.json's `leftovers: false` may also come from the machine config file (w7001), so it
+   * no longer tells by itself. False rules a root out (isTestInstall); absent on a root installed before w7042.
+   */
+  testInstall?: boolean;
   /**
    * w6919: the portal's ssh key was wanted but could not be fetched (the portal down, a refused credential): the next install
    * or update tries again (planUpdate counts it as wanted), and the entry goes once the key is in or --no-ssh is given.
@@ -1929,7 +1935,7 @@ async function registerPortalSsh(o: InstallOptions) {
  * The root.json an install or update writes: what is new from the options, and what the root already had (its id, creation time,
  * the list of things outside it, its Dev Drive: w1038). Exported for tests.
  */
-export function manifestFor(prev: Manifest | undefined, o: Pick<InstallOptions, 'portalUrl' | 'service' | 'maxSandboxes' | 'repoUrl' | 'firewallSuffix' | 'playOnly' | 'noUnity' | 'instance'>, machineId: string, root: string, now: string, platform: NodeJS.Platform = process.platform): Manifest {
+export function manifestFor(prev: Manifest | undefined, o: Pick<InstallOptions, 'portalUrl' | 'service' | 'maxSandboxes' | 'repoUrl' | 'firewallSuffix' | 'playOnly' | 'noUnity' | 'instance' | 'noCleanup'>, machineId: string, root: string, now: string, platform: NodeJS.Platform = process.platform): Manifest {
   const drive = carryDevDrive(prev, root);
   return {
     installId: prev?.installId ?? crypto.randomUUID(),
@@ -1949,6 +1955,8 @@ export function manifestFor(prev: Manifest | undefined, o: Pick<InstallOptions, 
     ...(drive ? { devDrive: drive } : {}),
     ...(o.playOnly || prev?.playOnly ? { playOnly: true } : {}),
     ...(o.noUnity || prev?.noUnity ? { noUnity: true } : {}),
+    // w7042: false rules this root out as a test install whatever daemon.json's leftovers says (isTestInstall).
+    testInstall: !!o.noCleanup,
     ...(prev?.portalKeyPending ? { portalKeyPending: prev.portalKeyPending } : {}),
   };
 }
@@ -2688,6 +2696,16 @@ export function applyMediumAgentFolders(config: Record<string, unknown>, setting
 }
 
 /**
+ * Whether a root is a test install (install --no-cleanup, w1596): daemon.json's `leftovers: false`, as daemonJson writes it
+ * for --no-cleanup, on a root whose root.json does not rule it out (w7042: `testInstall: false`, a root installed as an
+ * ordinary one, whose `leftovers: false` came from the machine config file). The marker only rules out: dropping
+ * `leftovers` from a test root's daemon.json still makes it an ordinary one (update-e2e step 7). Exported for tests.
+ */
+export function isTestInstall(m: Pick<Manifest, 'testInstall'> | undefined, config: { leftovers?: unknown }): boolean {
+  return m?.testInstall !== false && config.leftovers === false;
+}
+
+/**
  * The install options an update runs with (w613): the root's own root.json and daemon.json, every setting carried
  * (beast's agent total, protected paths, the Library seed, the editors' priority, the disk guard, cleanup, the Unity
  * paths), the limits from the flags only when given, and the machine's own credential. Exported for tests.
@@ -2700,6 +2718,7 @@ export function planUpdate(root: string, m: Manifest, config: Record<string, unk
   const maxUnity = pick(f.maxUnity, 'maxUnity', 2);
   const anchor = anchorOf(m);
   const healOn = helperHealSetting(f.helperHeal ?? config.helperHeal) === 'on';
+  const testInstall = isTestInstall(m, config);
   return {
     root,
     ...(anchor ? { anchor } : {}),
@@ -2713,12 +2732,12 @@ export function planUpdate(root: string, m: Manifest, config: Record<string, unk
     // w6913 (lothsahn: "updating the worker should be as simple as running that installer"): an update takes every step
     // an install takes, the firewall rules and the portal's key (where an sshd runs) included, whatever root.json
     // remembers; a machine that joined without them gets them here (the heal, one prompt). An explicit --no-firewall or
-    // --no-ssh still wins, and a test install (daemon.json leftovers false) keeps only what it made. helper_heal warn or
+    // --no-ssh still wins, and a test install (isTestInstall, w7042) keeps only what it made. helper_heal warn or
     // off (this update's flag, else daemon.json) is the way back: an update then keeps to what root.json remembers, as
     // before w6913, so a machine on warn (BEAST under Ben's hold) gains nothing new from any update, elevated or not.
-    firewall: f.firewall ?? ((config.leftovers !== false && healOn) || m.outside.some((x) => x.kind === 'firewall-group')),
+    firewall: f.firewall ?? ((!testInstall && healOn) || m.outside.some((x) => x.kind === 'firewall-group')),
     // w6919: a key whose fetch failed (root.json portalKeyPending) is still wanted, so this update tries it again.
-    ssh: f.ssh ?? ((config.leftovers !== false && healOn) || m.outside.some((x) => x.kind === 'authorized-key') || !!m.portalKeyPending),
+    ssh: f.ssh ?? ((!testInstall && healOn) || m.outside.some((x) => x.kind === 'authorized-key') || !!m.portalKeyPending),
     ...(m.firewallSuffix ? { firewallSuffix: m.firewallSuffix } : {}),
     ...(m.instance ? { instance: m.instance } : {}),
     ...(m.noUnity ? { noUnity: true } : {}),
@@ -2731,8 +2750,9 @@ export function planUpdate(root: string, m: Manifest, config: Record<string, unk
     ...(f.devDriveSkip ? { devDriveSkip: f.devDriveSkip } : {}),
     ...(f.moveToDevDrive ? { moveToDevDrive: true, devDrive: 'on' as const } : {}),
     carry: { ...applyHelperHeal(applySlotClaudeHome(applySlotFence(applyReadLog(applyEditorGitPackages(applyLiveRunGuard(applyLongRuns(applyHostRestage(applySharedLock(applyRunnerPriority(applyWinCiFirst(applyToolsDiskLock(applyDaemonTmpdirSetting(applyMediumAgentFolders(applyPathFence(applyEditorTmpdir(applyStoreLock(applyTranscriptLock(applyWorkerCaps(applyWorkerFence(config, f.workerFence, platform), f.workerCaps), f.transcriptLock, platform), f.storeLock), f.editorTmpdir, platform), f.pathFence, platform), f.mediumAgentFolders), f.daemonTmpdir), f.toolsDiskLock, platform), f.winCiFirst, platform), f.runnerPriority, platform), f.sharedLock), f.hostRestage), f.longRuns), f.liveRunGuard), f.editorGitPackages), f.readLog), f.slotFence), f.slotClaudeHome), f.helperHeal), sandboxes: { ...pool, maxSandboxes, maxAgentsPerSandbox, maxUnity } },
-    // A test install stays one through its updates (w1596): daemon.json says so (daemonJson, --no-cleanup).
-    ...(config.leftovers === false ? { noCleanup: true } : {}),
+    // A test install stays one through its updates (w1596), by root.json's marker (w7042): a `leftovers: false` the machine
+    // config file put in daemon.json is that machine's choice, carried as it is, and turns no clean-up off.
+    ...(testInstall ? { noCleanup: true } : {}),
     update: true,
   };
 }
@@ -3191,7 +3211,7 @@ export async function tools(root: string, ownerFlag?: string): Promise<number> {
     if (typeof j.claude === 'string') claude = j.claude;
     slotHomes = slotHomeMode(j.slotClaudeHome);
     heal = helperHealSetting(j.helperHeal);
-    testInstall = j.leftovers === false;
+    testInstall = isTestInstall(m, j);
     if (j.env && typeof j.env === 'object') env = { ...process.env, ...(j.env as Record<string, string>) };
   } catch {
     // no daemon.json: Claude Code from PATH
@@ -3232,8 +3252,8 @@ export async function tools(root: string, ownerFlag?: string): Promise<number> {
   for (const placed of [await ensureAgentUv(l.root, { exec, say, platform: process.platform }), await ensureAgentGh(l.root, { exec, say, platform: process.platform })]) {
     if (placed?.status === 'installed' && owner) await giveTo(owner, [placed.dir]).catch((e) => say(`WARNING: could not give ${placed.dir} to ${owner}: ${(e as Error).message}`));
   }
-  // w6913: every Windows worker's rules are checked, whatever root.json remembers; a test install (daemon.json leftovers
-  // false, as planUpdate keeps it) only the groups it made, so a test root never makes a person's PC's live groups.
+  // w6913: every Windows worker's rules are checked, whatever root.json remembers; a test install (isTestInstall, as
+  // planUpdate keeps it) only the groups it made, so a test root never makes a person's PC's live groups.
   if (isWin && (m.outside.some((x) => x.kind === 'firewall-group') || (!m.firewallSuffix && !testInstall && heal === 'on'))) await firewallRepair(l, m, heal);
   await helperBaselineReport(l, readManifest(l.root) ?? m, heal);
   machineConfigSay(l);
@@ -3241,13 +3261,13 @@ export async function tools(root: string, ownerFlag?: string): Promise<number> {
 }
 
 /**
- * w6913, warn stage: where this Windows computer is off the helper baseline the installer gives every Windows worker
+ * w6913: where this computer is off the helper baseline the installer gives every worker of its OS
  * (machine/helperBaseline.ts), read from the machine itself, unelevated, whatever root.json remembers: a join whose
  * prompt was declined or skipped, or an update nobody could answer, leaves root.json and the machine apart. Changes
  * nothing; helperHeal off says nothing.
  */
 async function helperBaselineReport(l: Layout, m: Manifest, heal: HelperHealSetting) {
-  if (!isWin || heal === 'off') return;
+  if (heal === 'off') return;
   // A report, never a verdict: whatever it meets, the update, tools run or install goes on as it would without it (a
   // throw here would fail a link update and put the old daemon back, w6913 review).
   const drift = await helperDriftNow(l, m);
@@ -3256,17 +3276,18 @@ async function helperBaselineReport(l: Layout, m: Manifest, heal: HelperHealSett
   // Nothing off any more: a declined heal's record goes, so a later loss asks again.
   if (!drift.length && declined) clearHealRecord(l.root);
   const after = declined && drift.length ? `The heal's administrator prompt was declined or failed on ${declined.at.slice(0, 10)} (${declined.why.slice(0, 160)}); updates (over the daemon's link, or install.ps1 -Update not elevated) ask again only when something new is missing; one from an administrator PowerShell makes them now.` : undefined;
-  say(helperDriftLine(drift, heal, after) ?? 'Helper baseline (w6913): the firewall rules (the agent node tailnet only), the slot config and the portal key where an sshd runs are as the installer gives them.');
+  say(helperDriftLine(drift, heal, after) ?? `Helper baseline (w6913): ${isWin ? 'the firewall rules (the agent node tailnet only), ' : ''}the slot config and the portal key where an sshd runs are as the installer gives them.`);
 }
 
 /**
- * helperDrift of this Windows computer as it is now (machine/helperBaseline.ts), read unelevated: [] off Windows, and
+ * helperDrift of this computer as it is now (machine/helperBaseline.ts), read unelevated (a Mac or Linux PC: readUnixHelpers), and
  * undefined when the read itself threw. `keyPlaced`: the portal's key was just written to the account's own file, which
  * root.json lists only after the step. Never throws.
  */
 async function helperDriftNow(l: Layout, m: Manifest, keyPlaced = false): Promise<string[] | undefined> {
-  if (!isWin) return [];
   try {
+    // A Mac or Linux PC: its slot config and the portal's key where an sshd runs (no firewall rules are made there).
+    if (!isWin) return helperDrift(await readUnixHelpers({ root: l.root, pairs: m.slots, platform: process.platform }));
     const flags = await readHelperBaseline({ root: l.root, pairs: m.slots, key: keyPlaced || m.outside.some((x) => x.kind === 'authorized-key'), ps: (script) => ps('reading the helper baseline', script, 60_000), ...(m.firewallSuffix ? { suffix: m.firewallSuffix } : {}) });
     return helperDrift(flags);
   } catch {
@@ -3354,12 +3375,13 @@ export function machineConfigBeforeLines(mc: { file: string; converge: MachineCo
 export function machineConfigWrite(file: string, c: MachineConfigConverge, after: Record<string, unknown>): string[] {
   if (c.mode !== 'enforce' || c.held || !c.base) return [];
   const { config, secretOnly } = machineConfigAfter(c.base, after);
+  let wrote: boolean;
   try {
-    writeMachineConfigFile(file, config);
+    wrote = writeMachineConfigFile(file, config, { always: c.seeded });
   } catch (e) {
     return [`WARNING: machine config (w6949, enforce): ${file} was not written (${(e as Error).message.split(/\r?\n/)[0]}); daemon.json stays as the update wrote it.`];
   }
-  const out = [`Machine config (w6949, enforce): ${file} written from daemon.json as the update left it.`];
+  const out = [wrote ? `Machine config (w6949, enforce): ${file} written from daemon.json as the update left it.` : `Machine config (w6949, enforce): ${file} already holds daemon.json as the update left it; not rewritten.`];
   if (secretOnly.length) out.push(`Machine config (w6949): ${secretOnly.join(', ')} hold(s) a secret-looking key, so they stay in daemon.json only (secrets never go in the file).`);
   return out;
 }

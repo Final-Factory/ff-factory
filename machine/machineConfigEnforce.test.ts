@@ -9,7 +9,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { CONFIG_DAEMON_KEYS, SWITCH_DAEMON_KEYS, convergeDaemonConfig, machineConfigAfter, machineConfigFolder, machineConfigMode, seedMachineConfig, workerFenceOf, type MachineConfig } from '../shared/machineConfig.ts';
 import { DAEMON_JSON_BEFORE, dropDaemonJsonBefore, keepDaemonJsonBefore, machineConfigOwnerProblem, readMachineConfigFile, restoreDaemonJsonBefore, windowsOwnerProblem, writeMachineConfigFile } from './machineConfig.ts';
-import { daemonJson, installMachineConfig, installMachineConfigPutBack, layoutOf, machineConfigBefore, machineConfigBeforeLines, machineConfigFlag, machineConfigWrite, type InstallOptions } from '../scripts/worker/worker.ts';
+import { applyWorkerFence, daemonJson, installMachineConfig, isTestInstall, manifestFor, planUpdate, installMachineConfigPutBack, layoutOf, machineConfigBefore, machineConfigBeforeLines, machineConfigFlag, machineConfigWrite, type InstallOptions, type Manifest } from '../scripts/worker/worker.ts';
 import { runJob, updateFlagsOf, type JobDeps } from '../scripts/worker/linkJob.ts';
 import { workerUpdateFlags } from '../server/opsWorker.ts';
 import type { UpdateJob } from './selfUpdate.ts';
@@ -145,6 +145,35 @@ test('w6949 (CI test install): a machine is reproduced from its config: a bare d
     for (const k of CONFIG_DAEMON_KEYS) assert.deepEqual(again.daemon[k], (live as Record<string, unknown>)[k], `${k} is as the machine had it`);
     // Once there, a second update changes nothing.
     assert.deepEqual(convergeDaemonConfig({ daemon: again.daemon, id: 'm5', platform: 'linux', read: readMachineConfigFile(file) }).changed, []);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('w7038: a file already holding the same bytes is not rewritten, so its modified time says when a value changed', () => {
+  const dir = tmp('same');
+  try {
+    const file = path.join(dir, 'machine.json');
+    const live = { ...fenced, sandboxIdleStopMinutes: 5 };
+    const first = convergeDaemonConfig({ daemon: live, id: 'm5', platform: 'linux', read: readMachineConfigFile(file) });
+    assert.match(machineConfigWrite(file, first, live)[0], /written from daemon\.json as the update left it/);
+    const old = new Date('2026-01-01T00:00:00Z');
+    fs.utimesSync(file, old, old);
+    const again = convergeDaemonConfig({ daemon: live, id: 'm5', platform: 'linux', read: readMachineConfigFile(file) });
+    assert.match(machineConfigWrite(file, again, live)[0], /already holds daemon\.json as the update left it; not rewritten/);
+    assert.equal(fs.statSync(file).mtimeMs, old.getTime(), 'left alone');
+    // A changed value is written.
+    const moved = { ...live, sandboxIdleStopMinutes: 7 };
+    assert.match(machineConfigWrite(file, again, moved)[0], /written from daemon\.json/);
+    assert.notEqual(fs.statSync(file).mtimeMs, old.getTime());
+    assert.equal(writeMachineConfigFile(file, JSON.parse(fs.readFileSync(file, 'utf8'))), false);
+    // A seed (there was no file when the update read it) is written even over the same bytes: that file's owner was never
+    // checked (w7038 review F5).
+    fs.utimesSync(file, old, old);
+    const seed = convergeDaemonConfig({ daemon: moved, id: 'm5', platform: 'linux', read: { state: 'missing' } });
+    assert.equal(seed.seeded, true);
+    assert.match(machineConfigWrite(file, seed, moved)[0], /written from daemon\.json/);
+    assert.notEqual(fs.statSync(file).mtimeMs, old.getTime());
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -416,6 +445,77 @@ test('w7001 (recovery, nobody at the machine): a daemon that does not connect af
     assert.deepEqual(back[FENCE.key], FENCE.want, 'the fence the person asked for stays');
     assert.equal(back.id, 'm5');
     assert.equal(fs.readFileSync(o.machineConfigFile!, 'utf8'), before, 'the file is left as it was');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// w7042: a machine config's `leftovers: false` is that machine's choice. It used to make the first update read the root as
+// a --no-cleanup test install (planUpdate), which then wrote cleanup {0,0} and tray false into daemon.json and the file.
+// The update now goes by root.json's own marker (isTestInstall). Pure (no owner check), so it runs on every OS, here too.
+test('w7042 (CI test install): with leftovers false in the machine config, an update converges to the fresh install\'s daemon.json and turns no clean-up off', () => {
+  const dir = tmp('w7042');
+  try {
+    const root = path.join(dir, 'root');
+    const l = layoutOf(root);
+    const file: MachineConfig = { version: 1, id: 'm5', daemon: { ...machineDaemon, leftovers: false }, portal: {}, holds: {} };
+    // The fresh install: its own options and fence, then the file's keys (installMachineConfig's converge step).
+    const o = installOpts(dir, { workerFence: 'on', machineConfig: 'enforce', service: 'ffw-w7042', repoUrl: 'https://example.invalid/game.git', token: 'ffm_x' });
+    const plain = applyWorkerFence({ machineConfig: 'enforce' }, 'on', P);
+    const c = convergeDaemonConfig({ daemon: plain, id: 'm5', platform: P, read: read(file) });
+    assert.equal(c.held, undefined, c.held ?? '');
+    o.carry = c.daemon;
+    o.unitySlotsDir = c.daemon.unitySlotsDir as string;
+    const fresh = daemonJson(o, l, 'm5', undefined);
+    assert.equal(fresh.leftovers, false, 'the file\'s choice is in');
+    assert.equal(fresh.cleanup, undefined, 'no clean-up turned off by the install');
+    assert.equal(fresh.tray, undefined);
+    const m = manifestFor(undefined, o, 'm5', root, '2026-11-29T00:00:00.000Z', P);
+    assert.equal(m.testInstall, false, 'root.json says this is no test install');
+    // The update: converge the daemon.json in place to the file, then plan and write as worker.ts update does.
+    const u = convergeDaemonConfig({ daemon: fresh, id: 'm5', platform: P, read: read(file) });
+    assert.deepEqual(u.changed, []);
+    const uo = planUpdate(root, m, u.daemon, 'ffm_x', {}, P);
+    assert.equal(uo.noCleanup, undefined, 'the update does not read leftovers false as --no-cleanup');
+    assert.deepEqual(daemonJson(uo, l, 'm5', undefined), fresh, 'the update writes the fresh install\'s daemon.json');
+    // The file written back from it holds no clean-up or tray value the update made up.
+    const after = machineConfigAfter(file, daemonJson(uo, l, 'm5', undefined)).config;
+    assert.equal(after.daemon.cleanup, undefined);
+    assert.equal(after.daemon.tray, undefined);
+    assert.equal(after.daemon.leftovers, false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('w7042: a --no-cleanup test install stays one through its updates, the marker only rules a root out, and dropping leftovers still makes a test root ordinary', () => {
+  const dir = tmp('w7042-test');
+  try {
+    const root = path.join(dir, 'root');
+    const o = installOpts(dir, { service: 'ffw-w7042', repoUrl: 'https://example.invalid/game.git', noCleanup: true });
+    const m = manifestFor(undefined, o, 'm5', root, '2026-11-29T00:00:00.000Z', P);
+    assert.equal(m.testInstall, true);
+    const j = daemonJson(o, layoutOf(root), 'm5', undefined);
+    assert.equal(planUpdate(root, m, j, 'ffm_x', {}, P).noCleanup, true, 'a test install stays one');
+    // An update writes the marker again from its own noCleanup, so it holds through every update.
+    assert.equal(manifestFor(m, planUpdate(root, m, j, 'ffm_x', {}, P), 'm5', root, '2026-11-30T00:00:00.000Z', P).testInstall, true);
+    // A root installed before w7042 has no marker: daemon.json's leftovers false still tells, as before.
+    const { testInstall: _, ...rest } = m;
+    const old = rest as Manifest;
+    assert.equal(isTestInstall(old, j), true);
+    assert.equal(planUpdate(root, old, j, 'ffm_x', {}, P).noCleanup, true);
+    assert.equal(isTestInstall(old, { leftovers: true }), false);
+    // The marker only rules out: an ordinary root stays one whatever leftovers says.
+    assert.equal(isTestInstall({ testInstall: false }, { leftovers: false }), false);
+    // update-e2e step 7: dropping leftovers from a test root's daemon.json makes it an ordinary one, and with the heal
+    // on its update makes the firewall rules and the ssh key again and asks for no test install's clean-up settings.
+    const { leftovers: __, ...plain } = j as Record<string, unknown>;
+    assert.equal(isTestInstall(m, plain), false);
+    const healed = planUpdate(root, m, { ...plain, helperHeal: 'on' }, 'ffm_x', {}, P);
+    assert.equal(healed.noCleanup, undefined);
+    assert.equal(healed.firewall, true);
+    assert.equal(healed.ssh, true);
+    assert.equal(manifestFor(m, healed, 'm5', root, '2026-12-01T00:00:00.000Z', P).testInstall, false, 'and its root.json says so from then on');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

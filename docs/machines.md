@@ -842,9 +842,12 @@ thresholds) and its folders may differ. Each daemon reports, in its hello (probe
   unelevated (w6913, machine/helperBaseline.ts, docs/worker-install.md "The helper baseline"): `install.nodeRule`,
   `install.slotRules`, `install.ffuRules`, `install.unityRules`, `install.slotFile` and `install.portalSsh`, each `ok`
   (`tailnet` for the node rule) when the machine has what the installer gives every Windows worker; list_machines also
-  says `helpers off the baseline (w6913): ...` for a Windows machine off it, and when its heal prompt was declined. On macOS and Linux they come from
-  root.json's outside list (`installHelpersOf`, machine/installSsh.ts): `install.firewallGroups` and `install.portalSsh`
-  (`yes` when the portal's ssh key is authorized).
+  says `helpers off the baseline (w6913): ...` for a Windows machine off it, and when its heal prompt was declined. On macOS and Linux they are read
+  from the machine too (`readUnixHelpers`, the same check on every OS): `install.slotFile` (`~/.config/finalfactory/player-slots.json`
+  points at this root's players with its pair count; a test install, which writes none, is `ok (a test install makes none)`)
+  and `install.portalSsh` (`ok` when an sshd answers on 127.0.0.1:22 and `~/.ssh/authorized_keys` holds the portal's key,
+  `ok (no sshd)` when none answers: Remote Login and sshd are never turned on). There are no firewall rules there. A daemon
+  older than this reports root.json's `install.firewallGroups` and a yes/no `install.portalSsh`, which the card never judges.
 
 list_machines compares each machine with every other machine of its OS that has a report (an offline one by its last
 report), adding the portal's own sandbox
@@ -856,7 +859,12 @@ portal setting, never a hand edit on one machine.
 **The machine config (w6949, warn only).** Each worker's chosen values (daemon.json's feature keys and choices, the
 portal's record and per-machine settings, its holds) are to live in one `machine.json` at the OS's config place, outside
 the ffw root: docs/machine-config.md. list_machines adds `machine config (w6949, warn only): ...` where the daemon or the
-portal is off that file, and names the drift above that the file does not hold.
+portal is off that file, and names the drift above that the file does not hold. A machine whose daemon.json says
+`machineConfig: enforce` shows `machine config (w7002, enforce; the portal changes nothing yet): ...` instead. Once its
+daemon has checked the file (the fence on, a trusted owner, its own id), that line says what the portal would take from
+the file (`the portal would take from the file: maxUnity 3 -> 2`), what it keeps as its own (out of its bounds) and what
+it would write into the file. Until the file is checked, or when it is held, the line shows the drift and `the portal
+takes nothing from the file: <why>` (docs/machine-config.md, "The portal's values").
 
 **The daemon's node (w6603).** Each OS has one node its daemon runs on, `PINNED_DAEMON_NODE` in
 shared/machineBaseline.ts: the agents' pinned node (`AGENT_NODE` in server/agentNode.ts, v24.22.1, and FF_NODE_VERSION in
@@ -1442,8 +1450,15 @@ portal (`unity` and `switch_branch` with a machine alone are refused, and the da
   with its own work going or stopped but coming back to its sandbox (`holdsSandbox`); when it is the current worker of an
   open request (the latest of the request's workers that still holds it, `holdsOf`), whatever its process does; or when
   it waits on a person. A worker that waits on a person comes first. The rest (finished: idle with nothing pending and no
-  open request; stopped or failed on a closed request) fold behind "+N older", the newest first, which opens them in
-  place. The chat you have open is always listed. Nothing is deleted. The rule is `chatMatters` and `chatLedger` in
+  open request; stopped or failed on a closed request) are not listed at all: w6993 (lothsahn: "We should just display
+  the folder and agents that are doing work or are somehow paused but still have work in the folder") dropped the
+  "+N older" fold, and the portal no longer sends them in the page's state. A sandbox's `sessionIds` there are only the
+  agents at work in it (`Agents.agentIdsAtWork`: live, busy, asking, holding its place, or in a game sandbox
+  `holdsSandbox`; in a light agent folder, stopped but not released with its work not over). A light folder's
+  stopped workers keep `releaseDue` for good (the release pass skips light folders), so `holdsSandbox` alone would list
+  every worker the folder id ever had. The sandbox's own panel still reads its whole history
+  (`GET /api/machines/<id>/sandboxes/<sb>/sessions`), and `agent_transcript` and `search_transcripts` still read every
+  session. The chat you have open is always listed. Nothing is deleted. The rule is `chatMatters` and `chatLedger` in
   `shared/fleet.ts`. On the portal VM, `node scripts/sidebar-chats.ts data --as Ben` prints each sandbox's counts before
   and after it.
 - **"Live view: go" and "Needs you" under a slot** (w1430, Ben: "if there is work waiting for live view workflow, it
@@ -1818,6 +1833,22 @@ takes such work".
   reopen places them in a new folder. The daemon refuses the delete while a repository in the folder holds uncommitted or
   untracked files, commits on no remote branch, or a stash (`unsavedWork`), and nothing is deleted then; the portal says
   so once and tries again after `LIGHT_RETRY_MS` (6 h). A game sandbox is never deleted or recreated by any of this.
+- **Workers that left a folder id (w6993).** A folder id is reused (the first free one), and the store keeps every worker
+  it ever had under that id: lothdesktop/agent2's sweep line on 2026-11-29 named 19. A worker released from an earlier
+  folder of the id (`placeReleased`; a worker placed in a folder has it cleared) left it, but under today's rule its
+  reopened work still keeps the current folder from being deleted. `lightSweepLeft` (set_app_config, owner-only, read
+  live) decides:
+  - `"warn"` (unset) keeps today's rule. It journals, once per folder, `place again: would delete the light agent
+    folder <machine>/<id> (lightSweepLeft "warn", w6993): only workers that left it hold it: <ids>`.
+  - `"on"` deletes such a folder. The daemon's unpushed-work refusal still applies. A left worker that is live, not
+    stopped, asking, or has a check-in or queued message ahead still holds the folder (`leftLightFolder`).
+  - `"off"` is today's rule without the line: the recovery switch.
+
+  A released worker resumes in its own folder (`seat`) only while it is the folder it left: never one the sweep is
+  deleting (`dropping`), whose files would go with it, and never one made after the worker was released
+  (`madeAfter`: the same id reused for another worker). Either way it gets a new folder of its own.
+
+  Tests: `server/lightFolders.test.ts` (w6993) and `server/appConfig.test.ts`.
 - Tests: `server/lightFolders.test.ts` (the store, the refusal, a real daemon and portal, counting, the Capacity line,
   the move on resume, the sweep).
 
