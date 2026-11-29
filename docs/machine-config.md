@@ -83,7 +83,7 @@ therefore carries `machine_config warn` (w7030). By ssh the machine config is on
 and enforce is set again over the daemon's link. The other way back is `machine_update machine_config warn`. Tests:
 `machine/machineConfigEnforce.test.ts`, `server/w7030SshUpdateWarn.test.ts`.
 
-## Who else may write it (w7076, warn stage)
+## Who else may write it (w7076)
 
 The owner check above asks who owns the file. It never asks who else can write it, so a file an administrator owns
 but Users can write would pass. machine/machineConfigWriters.ts asks that, for the file and its folder, on every OS:
@@ -109,10 +109,12 @@ but Users can write would pass. machine/machineConfigWriters.ts asks that, for t
   write lets no named entry write. Where getfacl is installed, it names who can (`user 1001 can write the file (its ACL)`).
   Without it, the mode decides.
 
-**Warn (now, either machineConfig mode):** the daemon runs the check whenever the file reads and its stamp changed
+**Warn (the default, either machineConfig mode):** the daemon runs the check whenever the file reads and its stamp changed
 (`machineConfigTrust`; a check that could not run is tried again). Its report carries `writers`, list_machines adds
 `others can write the file (w7076, warn only: its values are still taken): ...`, and every update prints
-`WARNING: machine config (w7076, warn only): others can write <file>: ...`. Nothing is held for it.
+`WARNING: machine config (w7076, warn only): others can write <file>: ...`. Nothing is held for it. A check that could
+not run is said as such (`who else can write the file could not be read (w7076, warn only: ...) (<why>)`), never as
+others who can write it.
 
 **The installer and an enforcing update close it.** When they write the file (`machineConfigWrite`),
 `repairMachineConfigWriters` resets what they named before the task's user is given the file: on Windows
@@ -122,9 +124,33 @@ write off and the extended ACL removed (`chmod -N`, `setfacl -b`). A file still 
 What a parent folder passes down is not removed, so a file in a folder whose parent gives Users write is still named
 after the repair (BEAST's `F:\ffw` gives Authenticated Users Modify: a test file there stays flagged, measured).
 
-**Enforce (a later PR, off until lothsahn's go):** a daemon.json switch will make the writers problem hold the file
-like the owner check does, the repair running before the hold so it never blocks its own fix, with warn as the way back
-nobody needs to be at the machine for.
+**Enforce (built, off on every machine until lothsahn says go):** daemon.json `machineConfigWriters` is `warn` (unset)
+or `enforce`, set by `ops_worker machine_update machine_config_writers` (the installers' `--machine-config-writers` and
+`-MachineConfigWriters`, worker.ts `--machine-config-writers`). Like `machineConfig` it is a switch, never one of the
+file's keys (`SWITCH_DAEMON_KEYS`): a file that names it is refused as not a config, and nothing is taken from it. It
+acts only when `machineConfig` is enforce, the worker fence is on and the file reads; then:
+
+- **The daemon** (`machineConfigTrust`) passes the writers answer to `convergeDaemonConfig`, which holds the file right
+  after the owner check: `others can write the file (w7076): <who>`. The portal then takes nothing from the file and
+  never writes its portal section. An answer that could not be read holds too (it fails closed), as
+  `who else can write the file could not be read (w7076) (<why>)`, and is tried again like an owner check that could not
+  run. The verdict's stamp carries the writers mode, so a verdict made under writers warn is "not checked yet" under
+  writers enforce, and the portal's write is refused until the daemon checks again.
+- **An update or install** (`machineConfigBefore`, which `installMachineConfig` runs) repairs before it holds: when the
+  check names someone, `repairMachineConfigWriters` runs first and the check runs again, and only a file still open
+  after its repair is held (daemon.json kept as it was). Its lines say both: the repair's line, then
+  `... held for its writers, not acted on: ..., still after its repair`. A check that could not run is not repaired
+  (there is nothing to go on) and holds. With the fence off the file is not acted on, so nothing is repaired.
+- **The way back** needs nobody at the machine: `machine_update machine_config_writers warn` (over the link or by ssh)
+  lifts the hold in that same update, which takes the file's values as in warn and writes `machineConfigWriters: "warn"`
+  into daemon.json. `enforce` goes only over the daemon link, as `machine_config enforce` does: by ssh the portal refuses
+  it and runs nothing.
+
+list_machines and the update lines keep "warn only: its values are still taken" in warn. Under writers enforce a hold for
+the writers is the machine config line's `the portal takes nothing from the file: others can write the file (w7076): ...`;
+writers named while the file is held for something else are said as `others can write the file (w7076, enforce: they
+hold the file): ...`. Tests: `machine/machineConfigWriters.test.ts` ("w7076 enforce: ..."),
+`server/w7007MachineUpdateSwitches.test.ts` ("w7076: machine_config_writers goes by the daemon link and by ssh ...").
 
 **Probes (measured, 2026-11-29):** on BEAST a file in a fenced worker's temp folder on F: is named for its Low label and
 for Authenticated Users' Modify passed down from `F:\ffw`. After `icacls /grant *S-1-1-0:(W)` it also names
@@ -150,8 +176,9 @@ into the file (never a worker). Stages, as above:
    (`held`, or `trusted`): the same checks an enforcing update makes (the fence, the owner, the id;
    machine/machineConfig.ts `machineConfigTrust`). The owner check runs PowerShell on Windows, so the daemon runs it after
    it starts and sends the report again (`machine_config`). A verdict holds for one stamp: the file's size, times and
-   file id, daemon.json's worker fence as written, and its machineConfig mode (a warn check looks only at the writers, so
-   a daemon.json switched to enforce under the same daemon checks again). A file, fence or mode changed since is "not
+   file id, daemon.json's worker fence as written, its machineConfig mode (a warn check looks only at the writers, so
+   a daemon.json switched to enforce under the same daemon checks again) and its machineConfigWriters mode (w7076: a
+   verdict made under writers warn never held the file for its writers). A file, fence or mode changed since is "not
    checked yet" until checked again, after 5, 10, 20 ... seconds. An owner check that could not run (PowerShell slow, failing or printing too little)
    is not kept, and is run again after 1, 2, 4 ... minutes. Both back-offs stop at 30 minutes, and the daemon keeps at
    most one re-check pending (`machineConfigRecheckDelay`). For an enforcing machine whose daemon trusts the file (`trusted: true`, never any other

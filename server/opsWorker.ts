@@ -774,7 +774,7 @@ export function linkUpdateMessage(machine: string, workId: string, r: LinkUpdate
 }
 
 /** What ops_worker machine_update may change on a machine (w855 and every daemon.json switch since; docs/ops-worker.md). */
-export type MachineUpdateSettings = { maxSandboxes?: number; maxAgentsPerSandbox?: number; maxUnity?: number; devDrive?: boolean; moveToDevDrive?: boolean; devDriveMaxGB?: number; workerFence?: 'on' | 'off'; workerCaps?: 'off' | 'warn' | 'enforce'; transcriptLock?: 'on' | 'off'; storeLock?: 'off' | 'warn' | 'on'; editorTmpdir?: 'on' | 'off'; pathFence?: 'off' | 'warn' | 'on'; mediumAgentFolders?: 'warn' | 'on'; daemonTmpdir?: 'on' | 'off'; toolsDiskLock?: 'warn' | 'on'; winCiFirst?: 'off' | 'warn' | 'enforce'; sharedLock?: 'off' | 'warn' | 'on'; runnerPriority?: 'off' | 'warn' | 'enforce'; hostRestage?: 'warn' | 'on'; longRuns?: 'off' | 'warn' | 'on'; runnerEnvHeal?: 'off' | 'warn' | 'enforce'; liveRunGuard?: 'off' | 'warn'; editorGitPackages?: 'off' | 'warn' | 'on'; readLog?: 'off' | 'warn'; slotFence?: 'off' | 'warn' | 'on'; helperHeal?: 'off' | 'warn' | 'on'; machineConfig?: 'warn' | 'enforce'; slotClaudeHome?: 'off' | 'warn' | 'on' };
+export type MachineUpdateSettings = { maxSandboxes?: number; maxAgentsPerSandbox?: number; maxUnity?: number; devDrive?: boolean; moveToDevDrive?: boolean; devDriveMaxGB?: number; workerFence?: 'on' | 'off'; workerCaps?: 'off' | 'warn' | 'enforce'; transcriptLock?: 'on' | 'off'; storeLock?: 'off' | 'warn' | 'on'; editorTmpdir?: 'on' | 'off'; pathFence?: 'off' | 'warn' | 'on'; mediumAgentFolders?: 'warn' | 'on'; daemonTmpdir?: 'on' | 'off'; toolsDiskLock?: 'warn' | 'on'; winCiFirst?: 'off' | 'warn' | 'enforce'; sharedLock?: 'off' | 'warn' | 'on'; runnerPriority?: 'off' | 'warn' | 'enforce'; hostRestage?: 'warn' | 'on'; longRuns?: 'off' | 'warn' | 'on'; runnerEnvHeal?: 'off' | 'warn' | 'enforce'; liveRunGuard?: 'off' | 'warn'; editorGitPackages?: 'off' | 'warn' | 'on'; readLog?: 'off' | 'warn'; slotFence?: 'off' | 'warn' | 'on'; helperHeal?: 'off' | 'warn' | 'on'; machineConfig?: 'warn' | 'enforce'; machineConfigWriters?: 'warn' | 'enforce'; slotClaudeHome?: 'off' | 'warn' | 'on' };
 
 /**
  * w5616: an update that turns slotClaudeHome to warn or on runs the agent tools publish after it. The new daemon makes each
@@ -797,11 +797,11 @@ export function slotHomeToolsMessage(machine: string, workId: string, r: LinkUpd
 
 /** w7007: a machine update's settings as its daemon link's flags (w1596): the ones named, nothing unset or false. */
 export const machineUpdateLinkFlags = (o: MachineUpdateSettings): LinkUpdateFlags =>
-  Object.fromEntries(Object.entries({ maxSandboxes: o.maxSandboxes, maxAgentsPerSandbox: o.maxAgentsPerSandbox, maxUnity: o.maxUnity, devDrive: o.devDrive, moveToDevDrive: o.moveToDevDrive, devDriveMaxGB: o.devDriveMaxGB, workerFence: o.workerFence, workerCaps: o.workerCaps, transcriptLock: o.transcriptLock, storeLock: o.storeLock, editorTmpdir: o.editorTmpdir, pathFence: o.pathFence, mediumAgentFolders: o.mediumAgentFolders, daemonTmpdir: o.daemonTmpdir, toolsDiskLock: o.toolsDiskLock, winCiFirst: o.winCiFirst, sharedLock: o.sharedLock, runnerPriority: o.runnerPriority, hostRestage: o.hostRestage, longRuns: o.longRuns, runnerEnvHeal: o.runnerEnvHeal, liveRunGuard: o.liveRunGuard, editorGitPackages: o.editorGitPackages, readLog: o.readLog, slotFence: o.slotFence, helperHeal: o.helperHeal, machineConfig: o.machineConfig, slotClaudeHome: o.slotClaudeHome }).filter(([, v]) => v !== undefined && v !== false));
+  Object.fromEntries(Object.entries({ maxSandboxes: o.maxSandboxes, maxAgentsPerSandbox: o.maxAgentsPerSandbox, maxUnity: o.maxUnity, devDrive: o.devDrive, moveToDevDrive: o.moveToDevDrive, devDriveMaxGB: o.devDriveMaxGB, workerFence: o.workerFence, workerCaps: o.workerCaps, transcriptLock: o.transcriptLock, storeLock: o.storeLock, editorTmpdir: o.editorTmpdir, pathFence: o.pathFence, mediumAgentFolders: o.mediumAgentFolders, daemonTmpdir: o.daemonTmpdir, toolsDiskLock: o.toolsDiskLock, winCiFirst: o.winCiFirst, sharedLock: o.sharedLock, runnerPriority: o.runnerPriority, hostRestage: o.hostRestage, longRuns: o.longRuns, runnerEnvHeal: o.runnerEnvHeal, liveRunGuard: o.liveRunGuard, editorGitPackages: o.editorGitPackages, readLog: o.readLog, slotFence: o.slotFence, helperHeal: o.helperHeal, machineConfig: o.machineConfig, machineConfigWriters: o.machineConfigWriters, slotClaudeHome: o.slotClaudeHome }).filter(([, v]) => v !== undefined && v !== false));
 
 /** w7007: the same settings as the installer's own command-line flags, for the ssh route (install.ps1 -Update, install.sh --update). */
 export const machineUpdateSshFlags = (platform: string | undefined, o: MachineUpdateSettings): string[] =>
-  workerUpdateFlags(platform, { maxSandboxes: o.maxSandboxes, maxAgentsPerSandbox: o.maxAgentsPerSandbox, maxUnity: o.maxUnity }, { devDrive: o.devDrive, moveToDevDrive: o.moveToDevDrive, devDriveMaxGB: o.devDriveMaxGB }, o.workerFence, o.workerCaps, o.transcriptLock, o.storeLock, o.editorTmpdir, o.pathFence, o.mediumAgentFolders, o.daemonTmpdir, o.toolsDiskLock, o.winCiFirst, o.sharedLock, o.runnerPriority, o.hostRestage, o.longRuns, o.liveRunGuard, o.editorGitPackages, o.readLog, o.slotFence, o.helperHeal, o.machineConfig, o.slotClaudeHome, o.runnerEnvHeal);
+  workerUpdateFlags(platform, { maxSandboxes: o.maxSandboxes, maxAgentsPerSandbox: o.maxAgentsPerSandbox, maxUnity: o.maxUnity }, { devDrive: o.devDrive, moveToDevDrive: o.moveToDevDrive, devDriveMaxGB: o.devDriveMaxGB }, o.workerFence, o.workerCaps, o.transcriptLock, o.storeLock, o.editorTmpdir, o.pathFence, o.mediumAgentFolders, o.daemonTmpdir, o.toolsDiskLock, o.winCiFirst, o.sharedLock, o.runnerPriority, o.hostRestage, o.longRuns, o.liveRunGuard, o.editorGitPackages, o.readLog, o.slotFence, o.helperHeal, o.machineConfig, o.slotClaudeHome, o.runnerEnvHeal, o.machineConfigWriters);
 
 /** The settings an installer update may change (w855), as its command-line flags: only those named, whole numbers. */
 export function workerUpdateFlags(
@@ -830,6 +830,7 @@ export function workerUpdateFlags(
   machineConfig?: 'warn' | 'enforce',
   slotClaudeHome?: 'off' | 'warn' | 'on',
   runnerEnvHeal?: 'off' | 'warn' | 'enforce',
+  machineConfigWriters?: 'warn' | 'enforce',
 ): string[] {
   const win = platform === 'win32';
   return (
@@ -861,8 +862,9 @@ export function workerUpdateFlags(
           machineConfig && `-MachineConfig ${machineConfig}`,
           slotClaudeHome && `-SlotClaudeHome ${slotClaudeHome}`,
           runnerEnvHeal && `-RunnerEnvHeal ${runnerEnvHeal}`,
+          machineConfigWriters && `-MachineConfigWriters ${machineConfigWriters}`,
         ]
-      : [nums.maxSandboxes !== undefined && `--max-sandboxes ${nums.maxSandboxes}`, nums.maxAgentsPerSandbox !== undefined && `--max-agents-per-sandbox ${nums.maxAgentsPerSandbox}`, nums.maxUnity !== undefined && `--max-unity ${nums.maxUnity}`, workerFence && `--worker-fence ${workerFence}`, workerCaps && `--worker-caps ${workerCaps}`, transcriptLock && `--transcript-lock ${transcriptLock}`, storeLock && `--store-lock ${storeLock}`, editorTmpdir && `--editor-tmpdir ${editorTmpdir}`, pathFence && `--path-fence ${pathFence}`, mediumAgentFolders && `--medium-agent-folders ${mediumAgentFolders}`, daemonTmpdir && `--daemon-tmpdir ${daemonTmpdir}`, sharedLock && `--shared-lock ${sharedLock}`, hostRestage && `--host-restage ${hostRestage}`, longRuns && `--long-runs ${longRuns}`, liveRunGuard && `--live-run-guard ${liveRunGuard}`, editorGitPackages && `--editor-git-packages ${editorGitPackages}`, slotFence && `--slot-fence ${slotFence}`, helperHeal && `--helper-heal ${helperHeal}`, machineConfig && `--machine-config ${machineConfig}`, slotClaudeHome && `--slot-claude-home ${slotClaudeHome}`, runnerEnvHeal && `--runner-env-heal ${runnerEnvHeal}`]
+      : [nums.maxSandboxes !== undefined && `--max-sandboxes ${nums.maxSandboxes}`, nums.maxAgentsPerSandbox !== undefined && `--max-agents-per-sandbox ${nums.maxAgentsPerSandbox}`, nums.maxUnity !== undefined && `--max-unity ${nums.maxUnity}`, workerFence && `--worker-fence ${workerFence}`, workerCaps && `--worker-caps ${workerCaps}`, transcriptLock && `--transcript-lock ${transcriptLock}`, storeLock && `--store-lock ${storeLock}`, editorTmpdir && `--editor-tmpdir ${editorTmpdir}`, pathFence && `--path-fence ${pathFence}`, mediumAgentFolders && `--medium-agent-folders ${mediumAgentFolders}`, daemonTmpdir && `--daemon-tmpdir ${daemonTmpdir}`, sharedLock && `--shared-lock ${sharedLock}`, hostRestage && `--host-restage ${hostRestage}`, longRuns && `--long-runs ${longRuns}`, liveRunGuard && `--live-run-guard ${liveRunGuard}`, editorGitPackages && `--editor-git-packages ${editorGitPackages}`, slotFence && `--slot-fence ${slotFence}`, helperHeal && `--helper-heal ${helperHeal}`, machineConfig && `--machine-config ${machineConfig}`, slotClaudeHome && `--slot-claude-home ${slotClaudeHome}`, runnerEnvHeal && `--runner-env-heal ${runnerEnvHeal}`, machineConfigWriters && `--machine-config-writers ${machineConfigWriters}`]
   ).filter((f): f is string => !!f);
 }
 
@@ -887,7 +889,8 @@ export function workerUpdateRemote(m: { root: string; platform?: string }, commi
  */
 export function sshMachineConfig(platform: string | undefined, extra: string): string {
   if (/(^|\s)(-MachineConfig|--machine-config)\s+warn(\s|$)/.test(extra)) return extra;
-  if (/(-MachineConfig|--machine-config)\b/.test(extra)) throw new Error(`an update by ssh runs with machine_config warn only (w7030: nothing puts daemon.json back by ssh), not: ${extra}`);
+  // w7076: -MachineConfigWriters and --machine-config-writers are another switch, never this one.
+  if (/(-MachineConfig|--machine-config)(?![\w-])/.test(extra)) throw new Error(`an update by ssh runs with machine_config warn only (w7030: nothing puts daemon.json back by ssh), not: ${extra}`);
   const warn = platform === 'win32' ? '-MachineConfig warn' : '--machine-config warn';
   return extra ? `${extra} ${warn}` : warn;
 }
@@ -1199,6 +1202,8 @@ export class OpsWorker {
     if (o.helperHeal !== undefined && o.helperHeal !== 'off' && o.helperHeal !== 'warn' && o.helperHeal !== 'on') throw new Error('helper_heal: off, warn or on');
     // w6949: whether every update takes the machine's config file over daemon.json (daemon.json `machineConfig`), every OS.
     if (o.machineConfig !== undefined && o.machineConfig !== 'warn' && o.machineConfig !== 'enforce') throw new Error('machine_config: warn or enforce');
+    // w7076: whether others who can write the machine config file hold it (daemon.json `machineConfigWriters`), every OS.
+    if (o.machineConfigWriters !== undefined && o.machineConfigWriters !== 'warn' && o.machineConfigWriters !== 'enforce') throw new Error('machine_config_writers: warn or enforce');
     // w6412: how a sandbox editor gets a git package Library/PackageCache lacks (daemon.json `editorGitPackages`), every OS.
     if (o.editorGitPackages !== undefined && o.editorGitPackages !== 'off' && o.editorGitPackages !== 'warn' && o.editorGitPackages !== 'on') throw new Error('editor_git_packages: off, warn or on');
     // w6163: the ffu CI runners' scheduled tasks and listeners at Normal priority (daemon.json `runnerPriority`), Windows only: the priorities it sets are Windows'.
@@ -1250,6 +1255,8 @@ export class OpsWorker {
     // w7007 review: enforce only over the link, whose job puts daemon.json back if the new daemon does not come back
     // (scripts/worker/linkJob.ts putBack); the ssh route has no put-back, on any OS. warn, the way back, goes either way.
     // It refuses naming enforce only: a daemon.json already on enforce stays so through an ssh update with no flag.
+    // w7076: writers enforce the same way (the ssh update runs machine_config warn, so it would only lie in wait); warn goes either way.
+    if (o.machineConfigWriters === 'enforce') throw new Error(`machine_config_writers enforce: only over ${m.id}'s daemon link, as machine_config enforce is; this update would go by ssh, so nothing was run. Ask again once its daemon is connected (list_machines), or send machine_config_writers warn`);
     if (o.machineConfig === 'enforce') throw new Error(`machine_config enforce: only over ${m.id}'s daemon link, whose update job puts daemon.json back if the new daemon does not come back; this update would go by ssh, which has no such put-back, so nothing was run. Ask again once its daemon is connected (list_machines), or send machine_config warn`);
     if (!SAFE_TARGET.test(m.target) || !SAFE_ROOT.test(m.root) || /\s/.test(m.root)) throw new Error(`machine: ${m.id}'s ssh target or root folder has characters this job will not pass to a shell`);
     const extra = machineUpdateSshFlags(m.platform, o).join(' ');

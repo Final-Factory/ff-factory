@@ -451,6 +451,12 @@ export interface DaemonConfig {
    */
   machineConfig?: 'warn' | 'enforce';
   /**
+   * w7076: who else can write the machine config file. "warn" (unset) only says it; "enforce", with machineConfig enforce
+   * and the fence on, holds the file as the owner check does, an update repairing its permissions first. Never in the file
+   * itself; set remotely by `ops_worker machine_update machine_config_writers`; off on every machine until lothsahn's go.
+   */
+  machineConfigWriters?: 'warn' | 'enforce';
+  /**
    * w6378: a trim, release or delete of a sandbox where a run of its worker still lives (a night, a unity-slot run, a
    * batchmode Unity): "warn" (default) logs a WARNING and goes ahead; "off" looks at nothing (machine/liveRunGuard.ts).
    */

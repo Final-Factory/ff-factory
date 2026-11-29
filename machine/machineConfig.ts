@@ -10,7 +10,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { machineConfigWriters, WRITERS_UNREAD } from './machineConfigWriters.ts';
-import { convergeDaemonConfig, machineConfigMode, machineConfigPath, machineConfigReport, parseMachineConfig, portalSectionAfter, workerFenceOf, type MachineConfig, type MachineConfigRead, type MachineConfigReport } from '../shared/machineConfig.ts';
+import { convergeDaemonConfig, machineConfigMode, machineConfigWritersMode, machineConfigPath, machineConfigReport, parseMachineConfig, portalSectionAfter, workerFenceOf, type MachineConfig, type MachineConfigRead, type MachineConfigReport } from '../shared/machineConfig.ts';
 
 const execFileP = promisify(execFile);
 
@@ -53,7 +53,8 @@ export function readMachineConfigReport(o: {
   // w7076, either mode: who else may write the file, as the last check found; `unchecked` (never sent) asks for a check.
   const writers = checked?.writers ? { writers: checked.writers } : {};
   const unchecked = !checked && (mode === 'enforce' || report.state !== 'missing') ? { unchecked: true as const } : {};
-  return { ...report, mode, ...trust, ...writers, ...unchecked };
+  const writersMode = mode === 'enforce' && machineConfigWritersMode(daemon.machineConfigWriters) === 'enforce' ? { writersMode: 'enforce' as const } : {};
+  return { ...report, mode, ...trust, ...writers, ...writersMode, ...unchecked };
 }
 
 function readReport(file: string, daemon: Record<string, unknown>, o: { root?: string; home: string }): MachineConfigReport {
@@ -89,7 +90,8 @@ export function machineConfigStamp(file: string): string {
 function trustStamp(file: string, daemon: Record<string, unknown>, platform: NodeJS.Platform): string {
   // w7076 review (w7084): the mode too, since a warn check checks only the writers: a daemon.json switched to enforce under
   // the same daemon must check the file again before it is trusted.
-  return `${machineConfigStamp(file)}|fence ${JSON.stringify(daemon[workerFenceOf(platform).key] ?? null)}|mode ${machineConfigMode(daemon.machineConfig)}`;
+  // w7076: and the writers mode, since a verdict made under writers warn never held the file for its writers.
+  return `${machineConfigStamp(file)}|fence ${JSON.stringify(daemon[workerFenceOf(platform).key] ?? null)}|mode ${machineConfigMode(daemon.machineConfig)}|writers ${machineConfigWritersMode(daemon.machineConfigWriters)}`;
 }
 
 /**
@@ -127,7 +129,7 @@ export async function machineConfigTrust(o: {
   // Taken before the read, so a file changed during the check reads as another stamp and is checked again.
   const stamp = trustStamp(file, daemon, platform);
   const read = readMachineConfigFile(file);
-  // w7076, warn stage, either mode: who else may write it is reported and holds nothing.
+  // w7076, either mode: who else may write it is reported; it holds the file only under machineConfigWriters enforce.
   let writers: string | undefined;
   if (read.state === 'read') {
     try {
@@ -148,7 +150,7 @@ export async function machineConfigTrust(o: {
       ownerProblem = `${OWNER_UNREAD} (${(e as Error).message.split(/\r?\n/)[0]})`;
     }
   }
-  const held = convergeDaemonConfig({ daemon, id: o.id, platform, read, ownerProblem }).held;
+  const held = convergeDaemonConfig({ daemon, id: o.id, platform, read, ownerProblem, writersProblem: writers }).held;
   if (!held) return { stamp, ...w, ...unread };
   // The owner check's own answer says it could not run (review 2: never a match inside another reason's text).
   return ownerProblem?.startsWith(OWNER_UNREAD) ? { held, stamp, retry: true, ...w } : { held, stamp, ...w, ...unread };
