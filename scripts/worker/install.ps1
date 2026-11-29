@@ -70,6 +70,11 @@
   With -Update (w6378): set daemon.json's liveRunGuard, as ops_worker machine_update live_run_guard does: warn (the
   default) logs a WARNING when a sandbox trim, release or delete would hit a sandbox where a run of its worker still
   lives; off looks at nothing (the way back). Left out: the install keeps what it has.
+.PARAMETER InstallHelpers
+  With -Update (w6665): add the administrator helpers the install lacks (the firewall groups, the player-slot file and
+  the portal's ssh key), as ops_worker machine_update install_helpers does. One administrator prompt, on this PC's
+  desktop when the update has no console, waited for 5 minutes; declined or unanswered, the update carries on without
+  them. -NoFirewall or -NoSsh still leaves that one out.
 .PARAMETER ReadLog
   With -Update (w6599): set daemon.json's readLog, as ops_worker machine_update read_log does: warn (the default)
   records what workers open outside the work folder and not on its allowlist, refusing nothing; off runs no ETW
@@ -162,6 +167,7 @@ param(
     [string]$SshHost = '',
     [switch]$NoSsh,
     [switch]$Update,
+    [switch]$InstallHelpers,
     [switch]$Tools,
     [string]$DaemonRef = '',
     [string]$Owner = '',
@@ -355,6 +361,7 @@ if ($Update) {
     if ($LongRuns) { $argv += @('--long-runs', $LongRuns) }
     if ($LiveRunGuard) { $argv += @('--live-run-guard', $LiveRunGuard) }
     if ($ReadLog) { $argv += @('--read-log', $ReadLog) }
+    if ($InstallHelpers) { $argv += '--install-helpers' }
     if ($EditorGitPackages) { $argv += @('--editor-git-packages', $EditorGitPackages) }
     if ($SlotFence) { $argv += @('--slot-fence', $SlotFence) }
     if ($MediumAgentFolders) { $argv += @('--medium-agent-folders', $MediumAgentFolders) }
