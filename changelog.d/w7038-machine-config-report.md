@@ -1,0 +1,5 @@
+- **Machine config report fixes (w7038):**
+  - list_machines no longer names daemon.json's enforce switch (`machineConfig`) as a key no config or install writes, or as a difference outside the config.
+  - The daemon sends its machine config report again within a minute when it changes. After the first enforcing update, the portal stopped saying "no config file yet" only at the next reconnect.
+  - An enforcing update leaves an unchanged machine.json alone, so its modified time says when it last changed.
+  - [docs/machine-config.md](docs/machine-config.md).

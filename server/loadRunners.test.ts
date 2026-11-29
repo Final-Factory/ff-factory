@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { cpuSampler, LOAD_GATES, LOTHDESKTOP_GATE, LoadGate, winSuspendScript, type LoadGateDeps, type LoadGateState } from '../machine/loadRunners.ts';
+import { cpuSampler, LOAD_GATES, LOTHDESKTOP_GATE, LoadGate, RESUME_RETRY_MAX_MS, RESUME_RETRY_MS, winSuspendScript, type LoadGateDeps, type LoadGateState } from '../machine/loadRunners.ts';
 import type { Proc } from '../machine/unity.ts';
 
 /**
@@ -30,13 +30,17 @@ function harness(o: { state?: LoadGateState; settings?: LoadGateDeps['settings']
     diagAfter: undefined as { pid: number; root: string; log: string } | undefined,
     written: [] as LoadGateState[],
     log: [] as string[],
+    /** Calls that fail (`resume 4101`), with what winSuspend answers then (w7060). */
+    fail: new Set<string>(),
   };
   const d: LoadGateDeps = {
     settings: o.settings === null ? undefined : (o.settings ?? G),
     procs: async () => s.procs,
     cpu: () => s.cpu,
     suspend: async (pid, resume) => {
-      s.calls.push(`${resume ? 'resume' : 'suspend'} ${pid}`);
+      const c = `${resume ? 'resume' : 'suspend'} ${pid}`;
+      s.calls.push(c);
+      if (s.fail.has(c)) return 'OpenProcess failed: error 5';
     },
     diag: (root) => {
       const name = root.split('/').pop()!;
@@ -220,4 +224,71 @@ test('w3305: the Windows script suspends or resumes one pid and refuses a system
   assert.match(winSuspendScript(4101, true), /\$true/);
   assert.match(winSuspendScript(4101, false), /OpenProcess\(0x0800/);
   assert.throws(() => winSuspendScript(4, false));
+});
+
+test('w7060: a resume that fails keeps the entry and is tried again after a growing wait, until it lands', async () => {
+  const state: LoadGateState = { closed: true, suspended: [{ pid: 4101, root: `${R}/ffu-lothdesktop-1`, at: '2026-11-07T00:50:00Z' }, { pid: 4102, root: `${R}/ffu-lothdesktop-2`, at: '2026-11-07T00:50:00Z' }] };
+  const { s, g, run } = harness({ state, settings: null });
+  s.fail.add('resume 4101');
+  await run(0, 0);
+  assert.deepEqual(s.calls, ['resume 4101', 'resume 4102']);
+  assert.deepEqual(g.state().suspended.map((p) => p.pid), [4101], 'the failed one stays on record; the resumed one is dropped');
+  assert.deepEqual(s.written.at(-1)?.suspended.map((p) => p.pid), [4101], 'and stays in ci-load-gate.json');
+  assert.ok(s.log.some((l) => /pid 4101\) could not be resumed: OpenProcess failed.*tried again in 30 s/.test(l)));
+  // no hot loop: the 5 s looks inside the wait make no call and write nothing
+  const w = s.written.length;
+  await run(RESUME_RETRY_MS - 10_000, 0);
+  assert.deepEqual(s.calls, ['resume 4101', 'resume 4102']);
+  assert.equal(s.written.length, w);
+  await run(10_000, 0); // looks at +30..+40 s: the wait is up at +30, tried again, fails, waits 60 s
+  assert.deepEqual(s.calls.filter((c) => c === 'resume 4101').length, 2);
+  await run(2 * RESUME_RETRY_MS - 30_000, 0); // looks at +45..+75 s: inside the 60 s wait
+  assert.deepEqual(s.calls.filter((c) => c === 'resume 4101').length, 2);
+  s.fail.clear();
+  await run(10_000, 0);
+  assert.deepEqual(s.calls.filter((c) => c === 'resume 4101').length, 3);
+  assert.deepEqual(g.state().suspended, []);
+  assert.deepEqual(s.written.at(-1)?.suspended, []);
+  assert.ok(s.calls.every((c) => c.startsWith('resume')), 'nothing is suspended on a machine with no gate');
+});
+
+test('w7060: the retry wait stops growing at its cap, so a stuck listener is still tried every ten minutes', async () => {
+  const state: LoadGateState = { closed: false, suspended: [{ pid: 4101, root: `${R}/ffu-lothdesktop-1`, at: '2026-11-07T00:50:00Z' }] };
+  const { s, run } = harness({ state, settings: null });
+  s.fail.add('resume 4101');
+  await run(3 * 3_600_000, 0);
+  const n = s.calls.length;
+  // 30 s, 1, 2, 4, 8 min, then every 10 min: about 6 + (3 h - 15.5 min) / 10 min
+  assert.ok(n >= 20 && n <= 24, `${n} attempts in 3 h`);
+  assert.ok(s.log.some((l) => l.includes(`tried again in ${RESUME_RETRY_MAX_MS / 1000} s`)));
+});
+
+test('w7060: an entry whose resume failed is dropped without a call once its pid is gone or is another program', async () => {
+  const state: LoadGateState = { closed: true, suspended: [{ pid: 4101, root: `${R}/ffu-lothdesktop-1`, at: '2026-11-07T00:50:00Z' }, { pid: 4102, root: `${R}/ffu-lothdesktop-2`, at: '2026-11-07T00:50:00Z' }] };
+  const { s, g, run } = harness({ state, settings: null });
+  s.fail.add('resume 4101');
+  s.fail.add('resume 4102');
+  await run(0, 0);
+  assert.deepEqual(g.state().suspended.map((p) => p.pid), [4101, 4102]);
+  // 4101's listener ended (its service started a new one as 5101); 4102 is now another program's pid
+  s.procs = [L(5101, 'ffu-lothdesktop-1'), { pid: 4102, ppid: 1, cmd: 'C:/Windows/notepad.exe' }, GAME];
+  await run(RESUME_RETRY_MS, 0);
+  assert.deepEqual(s.calls, ['resume 4101', 'resume 4102']);
+  assert.deepEqual(g.state().suspended, []);
+  assert.deepEqual(s.written.at(-1)?.suspended, []);
+});
+
+test('w7060: a listener that took a job as it was suspended and could not be resumed is tried again while the gate stays closed', async () => {
+  const { s, g, run } = harness();
+  s.diagAfter = { pid: 4102, root: 'ffu-lothdesktop-2', log: `${IDLE_LOG}[2026-11-07 01:01:05Z INFO Runner] Acknowledging runner request 'b2'\n` };
+  s.procs = [L2, GAME];
+  s.fail.add('resume 4102');
+  await run(60_000, 90);
+  assert.deepEqual(s.calls, ['suspend 4102', 'resume 4102']);
+  assert.deepEqual(g.state().suspended.map((p) => [p.pid, p.mustResume]), [[4102, true]]);
+  s.fail.clear();
+  await run(RESUME_RETRY_MS, 90);
+  assert.deepEqual(s.calls, ['suspend 4102', 'resume 4102', 'resume 4102'], 'resumed though the CPU gate is still closed, and not suspended again in between');
+  assert.equal(g.state().closed, true);
+  assert.deepEqual(g.state().suspended.filter((p) => p.pid === 4102 && p.mustResume), []);
 });

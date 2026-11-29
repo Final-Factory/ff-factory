@@ -75,6 +75,13 @@ export function lightSweepLeftMode(v: unknown): 'off' | 'warn' | 'on' {
  * w6993: a worker recorded under a light folder's id that left it (released from an earlier folder of that id, or moved on)
  * and is not live, running, asking, or due a check-in or a queued message: its open work does not hold this folder.
  */
+/** w6993: the folder was made after `at` (a worker released then left an earlier folder of this id). Unknown times: no. */
+export function madeAfter(sb: MachineSandbox, at: string): boolean {
+  const made = Date.parse(sb.createdAt);
+  const left = Date.parse(at);
+  return Number.isFinite(made) && Number.isFinite(left) && made > left;
+}
+
 export function leftLightFolder(s: SessionInfo, live: boolean, now: number): boolean {
   if (!s.placeReleased || live || s.status !== 'stopped' || s.pendingPermissions.length > 0 || s.queuedSend) return false;
   return !(s.wakeAt && Date.parse(s.wakeAt) > now);
@@ -1382,7 +1389,9 @@ export class PlaceAgain {
     // w5924: where its daemon makes light folders, back in its own one, else into a new one of its own.
     if (this.d.light?.(m.id) && this.d.makeLight) {
       const own = m.sandboxes?.find((x) => x.id === info.machineSandbox);
-      if (isLight(own) && own!.status === 'ready') {
+      // w6993: not a folder the light sweep is deleting (its work would go with it), and not a folder made after it left:
+      // lightName reuses the first free id, so that one is another worker's, not the one it left.
+      if (isLight(own) && own!.status === 'ready' && !this.dropping.has(`${m.id}/${own!.id}`) && !madeAfter(own!, r.at)) {
         // Its own folder is still there: it resumes in it, as it left it.
         this.changes++;
         delete info.placeReleased;

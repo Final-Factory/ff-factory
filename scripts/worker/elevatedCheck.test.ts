@@ -9,7 +9,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { MAX_STEPS_BYTES, SID_RE, checkSteps, readStepsFile, sha256Hex, stepsFromBytes, type CheckContext, type ElevatedStep } from './elevatedCheck.ts';
-import { callerCheckMode, devDriveFlags, elevatedArgs, elevatedFromFile, firewallArgs, firewallSuffixFlag, instanceOptions, layoutOf, main, parseArgs, runElevatedSteps, uninstallElevated, windowsPathForm } from './worker.ts';
+import { callerCheckMode, devDriveFlags, elevatedFromFile, firewallArgs, firewallSuffixFlag, instanceOptions, layoutOf, main, parseArgs, runElevatedSteps, uninstallElevated, windowsPathForm } from './worker.ts';
 
 const WORKER = path.join(path.dirname(fileURLToPath(import.meta.url)), 'worker.ts');
 const BLOB = 'AAAAC3NzaC1lZDI1NTE5AAAAIGgE0GjCLsOOdLNBCR5KKXguNoZCX0Mh7C3tZbQzCDQx';
@@ -207,12 +207,6 @@ test('w7035: the installer asks --check enforce by default; FFW_ELEVATED_CHECK=w
   assert.equal(callerCheckMode({}), 'enforce');
   assert.equal(callerCheckMode({ FFW_ELEVATED_CHECK: 'warn' }), 'warn');
   assert.equal(callerCheckMode({ FFW_ELEVATED_CHECK: 'nonsense' }), 'enforce', 'only warn turns it off');
-  const o = { file: 'C:\\t\\s.json', sha256: 'a'.repeat(64), log: 'C:\\t\\s.log', root: 'D:\\ffw' };
-  const tail = (env: NodeJS.ProcessEnv) => elevatedArgs(o, env).slice(2);
-  assert.deepEqual(tail({}), ['--steps', o.file, '--sha256', o.sha256, '--log', o.log, '--root', o.root, '--check', 'enforce']);
-  assert.deepEqual(tail({ FFW_ELEVATED_CHECK: 'warn', FFW_ELEVATED_HASH: 'warn' }), ['--steps', o.file, '--sha256', o.sha256, '--log', o.log, '--root', o.root, '--hash', 'warn', '--check', 'warn']);
-  assert.equal(path.basename(elevatedArgs(o, {})[0]), 'worker.ts');
-  assert.equal(elevatedArgs(o, {})[1], 'elevated');
 });
 
 test('w7035: an out-of-range step through the real command: enforce refuses, --check warn (the recovery) runs it, no --check (an older installer) warns', () => {

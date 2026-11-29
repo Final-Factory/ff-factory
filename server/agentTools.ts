@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { TOOLS_MEDIUM_CHILD } from './claudeHome.ts';
+import { slotClaudeDir, slotHomeInPlace, TOOLS_MEDIUM_CHILD } from './claudeHome.ts';
 import { FIXED_GIT_CONFIG, HOOKS, SCANNED_KEYS, parseScan, scannedOverrides, withConfigFirst } from './safeGit.ts';
 
 /**
@@ -210,9 +210,10 @@ export function prependPath(env: NodeJS.ProcessEnv, dir: string, platform: NodeJ
  * Publish the latest agent tools on this machine. `root`: the worker root; `claude`: the daemon's Claude Code binary
  * (daemon.json `claude`), whose folder goes first on PATH; `medium`: the Medium agents' Claude Code folder (w5543,
  * server/claudeHome.ts), which gets the same plugins from the same checkout in the same run, so the two never drift: the
- * run fails when either is not on master's version. Returns the exit code (EXIT).
+ * run fails when either is not on master's version; `slots`: sandbox slots whose own Claude Code home (w5616) gets them
+ * too, after both, where a failure is a warning (that slot's agents stay in the shared home). Returns the exit code (EXIT).
  */
-export async function publishAgentTools(root: string, d: PublishDeps, o: { claude?: string; medium?: string } = {}): Promise<number> {
+export async function publishAgentTools(root: string, d: PublishDeps, o: { claude?: string; medium?: string; slots?: string[] } = {}): Promise<number> {
   const claudeDir = d.env.CLAUDE_CONFIG_DIR || path.join(d.home, '.claude');
   const installed = path.join(claudeDir, 'plugins', 'installed_plugins.json');
   const before = installedVersions(readJson(installed));
@@ -349,6 +350,22 @@ export async function publishAgentTools(root: string, d: PublishDeps, o: { claud
       if (code === EXIT.ok && m !== EXIT.ok) return m;
     }
     if (code !== EXIT.ok) return code;
+    // w5616: each sandbox slot's own Claude Code home (server/claudeHome.ts slotClaudeDir), from the same clone, after the
+    // shared one. A slot that fails is a warning, not a failed run: its plugins then differ from the shared home's, so
+    // slotHomeReady keeps its agents in the shared home until the next publish.
+    for (const slot of o.slots ?? []) {
+      const dir = slotClaudeDir(claudeDir, slot);
+      if (!dir || !fs.existsSync(dir)) continue;
+      // A home a worker swapped for a link would have this run (outside every fence) install where the link leads.
+      if (!slotHomeInPlace(claudeDir, slot)) {
+        d.say(`WARNING: slot ${slot}'s Claude Code home ${dir} is not a folder of its own (a link?); left as it is, and its agents start in the shared home (w5616).`);
+        continue;
+      }
+      const label = ` (slot ${slot}, ${dir})`;
+      d.say(`${LINE.before.replace(/:$/, label + ':')} ${formatVersions(installedVersions(readJson(path.join(dir, 'plugins', 'installed_plugins.json'))))}`);
+      const s = await registerInto(root, d, { ...x, env: { ...env, CLAUDE_CONFIG_DIR: dir }, claudeDir: dir, label });
+      if (s !== EXIT.ok) d.say(`WARNING: slot ${slot}'s Claude Code home was not brought to master's plugins (exit ${s}); its agents start in the shared home (${claudeDir}) until the next publish brings it level (w5616).`);
+    }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

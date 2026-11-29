@@ -9,7 +9,7 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { DAEMON_ONLY_CHILDREN, MEDIUM_ONLY_CHILDREN } from '../server/claudeHome.ts';
+import { DAEMON_ONLY_CHILDREN, MEDIUM_ONLY_CHILDREN, SLOT_HOMES_CHILD, slotProjectsLinked } from '../server/claudeHome.ts';
 import type { SpawnedProcess, SpawnOptions } from '@anthropic-ai/claude-agent-sdk';
 import { FENCE_READ_ALLOW, fenceRootReadBack } from '../server/daemonReads.ts';
 import { openChildren } from './lowIntegrity.ts';
@@ -191,10 +191,17 @@ export function writeLockSpawner(args: string[], o: { python?: string; script?: 
 function transcriptRules(t: string, s: SpawnOptions, log: (line: string) => void): { args: string[]; sid?: string } {
   const sid = sessionIdOf(s.args);
   const home = s.env.CLAUDE_CONFIG_DIR;
-  // Only the root's own Claude home (w5718's review): another home's `projects` would be hidden from its resumes.
-  if (!sid || !home || path.resolve(home) !== path.join(path.dirname(t), 'claude')) return { args: [] };
+  // Only the root's own Claude home (w5718's review): another home's `projects` would be hidden from its resumes. w5616: or a
+  // slot's own home in it (claudeHome.ts ensureSlotHome), whose `projects` leads through the root's own home's.
+  const shared = path.join(path.dirname(t), 'claude');
+  const slotHome = !!home && path.dirname(path.resolve(home)) === path.join(shared, SLOT_HOMES_CHILD);
+  if (!sid || !home || (path.resolve(home) !== shared && !slotHome)) return { args: [] };
+  if (slotHome && !slotProjectsLinked(home, shared)) {
+    log(`transcript lock: ${home}'s projects does not lead to ${path.join(shared, 'projects')}; ${sid} starts with no transcript rule and its transcript writes are refused`);
+    return { args: [], sid };
+  }
   try {
-    const did = linkTranscripts(path.dirname(t), home);
+    const did = linkTranscripts(path.dirname(t), shared);
     if (did) log(`transcript lock: ${did}`);
     return { args: ownTranscriptArgs(t, sid, s.cwd), sid };
   } catch (e) {

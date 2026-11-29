@@ -430,3 +430,38 @@ test('w6993: lightSweepLeft: a worker that left an earlier folder of the same id
   assert.ok(on.did.some((l) => /deleting the light agent folder pc\/agent2: .*or left it earlier with work open elsewhere \(gone; lightSweepLeft "on", w6993\)/.test(l)));
   assert.match(on.cur.placeReleased?.why ?? '', /light agent folder was deleted/);
 });
+
+test('w6993: a released worker resumes in its own light folder only while that folder is the one it left: not one being deleted, not a reused id made after it left', async () => {
+  // Being deleted: the sweep marks its worker released and starts the delete; a message before the delete ends places it
+  // in a new folder, not in the one going away.
+  const d = worker('d', { machineSandbox: 'agent1' });
+  let finish!: () => void;
+  const sbs = [light('agent1', { sessionIds: ['d'] })];
+  const k = kit([d], sbs, {
+    workOver: () => 'its request is closed (w1 done)',
+    dropLight: () => new Promise<void>((res) => (finish = res)),
+  });
+  assert.ok(k.p.tick().some((l) => /deleting the light agent folder pc\/agent1/.test(l)));
+  assert.match(d.placeReleased?.why ?? '', /light agent folder was deleted/);
+  assert.match(k.p.answer(d) ?? '', /being placed in a new light agent folder on pc/, 'not back in agent1 while it is deleted');
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(d.machineSandbox, 'agent2');
+  assert.equal(d.placeReleased, undefined);
+  finish();
+  await new Promise((r) => setTimeout(r, 10));
+  // A reused id: it left agent3 two hours ago; the agent3 there now was made an hour ago for another worker.
+  const r = worker('r', { machineSandbox: 'agent3', placeReleased: { at: iso(NOW - 120 * MIN), sandbox: 'agent3', branch: '', why: 'its work is over and its light agent folder was deleted (w5924)' } });
+  const other = worker('o', { machineSandbox: 'agent3', status: 'running' });
+  const sbs2 = [light('agent1'), light('agent2'), light('agent3', { createdAt: iso(NOW - 60 * MIN), sessionIds: ['r', 'o'] })];
+  const k2 = kit([r, other], sbs2);
+  assert.match(k2.p.answer(r) ?? '', /being placed in a new light agent folder on pc/, 'not into another worker\'s folder');
+  await new Promise((res) => setTimeout(res, 10));
+  assert.equal(r.machineSandbox, 'agent4');
+  assert.deepEqual(sbs2.find((s) => s.id === 'agent3')!.sessionIds, ['o'], 'its record left the reused folder');
+  // Its own folder, made before it left (a delete refused over unpushed work): it resumes there, as before.
+  const back = worker('b', { machineSandbox: 'agent1', placeReleased: { at: iso(NOW - 10 * MIN), sandbox: 'agent1', branch: '', why: 'its work is over and its light agent folder was deleted (w5924)' } });
+  const k3 = kit([back], [light('agent1', { sessionIds: ['b'] })]);
+  assert.equal(k3.p.answer(back), undefined);
+  assert.equal(back.machineSandbox, 'agent1');
+  assert.equal(k3.made.length, 0);
+});

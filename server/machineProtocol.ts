@@ -173,6 +173,8 @@ export interface LinkUpdateFlags {
   helperHeal?: 'off' | 'warn' | 'on';
   /** w6949: daemon.json `machineConfig`, warn (the default) or enforce: whether every update takes this machine's config file's chosen keys over daemon.json (docs/machine-config.md); enforce only with a person's go; unset: carried. */
   machineConfig?: 'warn' | 'enforce';
+  /** w5616: daemon.json `slotClaudeHome`, off (the default), warn or on: each sandbox slot's own Claude Code home, every OS; warn makes the homes and fills them, moving no agent; on starts each sandbox agent in its slot's home once it is ready; unset: carried. A daemon that predates it ignores it. */
+  slotClaudeHome?: 'off' | 'warn' | 'on';
 }
 
 /**
@@ -509,7 +511,7 @@ export type FromDaemon =
   | { type: 'runner_hold'; report: RunnerHoldReport | null }
   /** Its worker write fence's state, at welcome and when it changes (w5555): a failed one holds its sandbox workers. */
   | { type: 'worker_fence'; fence: WorkerFenceReport }
-  /** w7002: its machine config report again (as the hello's info.machineConfig), once its trust check is done. */
+  /** w7002: its machine config report again (as the hello's info.machineConfig), once its trust check is done; w7038: and when it changed since the last one sent. */
   | { type: 'machine_config'; machineConfig: MachineConfigReport }
   /** The session's current record (the daemon's AgentSession changed it). */
   | { type: 'session'; info: SessionInfo; live: boolean }

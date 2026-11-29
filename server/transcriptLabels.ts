@@ -22,7 +22,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { PassThrough, Writable } from 'node:stream';
 import type { SpawnOptions, SpawnedProcess } from '@anthropic-ai/claude-agent-sdk';
-import { findTranscript, projectSlug } from './claudeHome.ts';
+import { findTranscript, projectSlug, SLOT_HOMES_CHILD } from './claudeHome.ts';
 import { sessionIdOf } from './workerFence.ts';
 import { currentAccount, type Exec } from '../machine/lowIntegrity.ts';
 import { isLink, isTrickName, hasTrickName, TRICK_WHY } from './fsLink.ts';
@@ -240,7 +240,10 @@ export function ownFiles(o: { args: string[]; cwd?: string; env: Record<string, 
   const sid = sessionIdOf(o.args);
   const home = o.env.CLAUDE_CONFIG_DIR;
   if (!sid || !home || !path.isAbsolute(home) || !o.cwd) return undefined;
-  const projects = path.join(home, 'projects');
+  // w5616: a slot's own home (<workers' home>\ff-slots\<slot>) keeps its transcripts in the shared projects, through a
+  // junction its Low worker could swap: its files are found and labelled at the shared folder's own path, never through it.
+  const slotHome = path.basename(path.dirname(home)) === SLOT_HOMES_CHILD;
+  const projects = path.join(slotHome ? path.dirname(path.dirname(home)) : home, 'projects');
   const slug = projectSlug(o.cwd);
   const found = findTranscript(projects, slug, sid);
   const file = found ?? path.join(projects, slug, `${sid}.jsonl`);

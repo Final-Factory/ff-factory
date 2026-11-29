@@ -355,6 +355,8 @@ export interface MachineConfigConverge {
   base?: MachineConfig;
   /** Why the file was not acted on: the update goes on with daemon.json as it was. */
   held?: string;
+  /** There was no file: it is seeded, and written even if one with the same bytes appeared since (its owner was never checked, w7038 review F5). */
+  seeded?: boolean;
 }
 
 /** A daemon.json value the file can never hold: one with a secret-looking key inside (an `env` with a token). */
@@ -373,7 +375,7 @@ export function convergeDaemonConfig(o: { daemon: Record<string, unknown>; id: s
   if (mode === 'warn') return keep();
   const fence = workerFenceOf(o.platform);
   if (o.daemon[fence.key] !== fence.want) return keep(`the worker fence is off here (daemon.json ${fence.key} is not ${JSON.stringify(fence.want)}), so a worker could have written the file (w6950 review F6)`);
-  if (o.read.state === 'missing') return { mode, daemon: o.daemon, changed: [], base: seedMachineConfig({ id: o.id, daemon: o.daemon, portal: {}, holds: machineHoldsOf(o.id) }) };
+  if (o.read.state === 'missing') return { mode, daemon: o.daemon, changed: [], seeded: true, base: seedMachineConfig({ id: o.id, daemon: o.daemon, portal: {}, holds: machineHoldsOf(o.id) }) };
   if (o.read.state === 'unreadable') return keep(`the file could not be read (${o.read.reason})`);
   if (o.ownerProblem) return keep(o.ownerProblem);
   const p = parseMachineConfig(o.read.text);
@@ -471,17 +473,18 @@ export function portalConfigDrift(c: MachineConfig, portal: Record<string, unkno
 
 /** daemon.json keys no list knows (hand-set, or left by an older install): a difference outside the config. */
 export function unknownDaemonKeys(daemon: Record<string, unknown>): string[] {
-  const known = new Set<string>([...CONFIG_DAEMON_KEYS, ...DERIVED_DAEMON_KEYS, ...SECRET_DAEMON_KEYS, 'sandboxes']);
+  const known = new Set<string>([...CONFIG_DAEMON_KEYS, ...DERIVED_DAEMON_KEYS, ...SECRET_DAEMON_KEYS, ...SWITCH_DAEMON_KEYS, 'sandboxes']);
   return Object.keys(daemon).filter((k) => !known.has(k)).sort();
 }
 
 /**
  * The keys on which this machine differs from the other machines of its OS (baselineDrift) that the config does not
  * hold: tool versions and the installer's helpers (install.*), which every machine of an OS must share, and any other key
- * not a config key. The rule says there are none (lothsahn: "There shoudln't be differences outside there").
+ * not a config key. The enforce switch (SWITCH_DAEMON_KEYS) is a per-machine choice set by machine_update, never in the file,
+ * so it is inside too (w7038). The rule says there are none (lothsahn: "There shoudln't be differences outside there").
  */
 export function driftOutsideConfig(id: string, drifts: Drift[] | undefined): string[] {
-  const inside = (key: string) => (key.startsWith('flag.') && CONFIG_DAEMON_KEYS.includes(key.slice(5))) || (key.startsWith('portal.') && ['librarySeed', 'belowNormal', 'slotRepos', 'commitCheck'].includes(key.slice(7)));
+  const inside = (key: string) => (key.startsWith('flag.') && [...CONFIG_DAEMON_KEYS, ...SWITCH_DAEMON_KEYS].includes(key.slice(5))) || (key.startsWith('portal.') && ['librarySeed', 'belowNormal', 'slotRepos', 'commitCheck'].includes(key.slice(7)));
   return (drifts ?? []).filter((d) => d.values.some((v) => v.machines.includes(id)) && !inside(d.key)).map((d) => d.key);
 }
 

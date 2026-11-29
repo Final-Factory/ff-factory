@@ -1,4 +1,4 @@
-import { agentClaudeEnv, withoutLoginPaths } from './claudeHome.ts';
+import { LEGACY_VAR, SLOT_HOME_VAR, WORKER_VAR, agentClaudeEnv, ensureSlotHome, slotHomeMode, withoutLoginPaths } from './claudeHome.ts';
 import { createSdkMcpServer, tool, type Options } from '@anthropic-ai/claude-agent-sdk';
 import { POST_TARGETS } from '../shared/ffboxPost.ts';
 import { z } from 'zod';
@@ -653,7 +653,16 @@ export function standingGitEnv(prior: Record<string, string | undefined>, platfo
 export function buildOptions(spec: LaunchSpec, handlers: Partial<Record<CatalogTool, ToolHandler>>, processEnv: NodeJS.ProcessEnv = process.env, editorRunning?: () => boolean, junctionRmLog?: (line: string) => void): Options {
   // w5305: the worker root's own Claude Code folder once its plugins are in, else the legacy ~/.claude (server/claudeHome.ts).
   // w5543: a launch that is not a sandbox's runs at Medium, outside every worker fence: the Medium agents' folder instead.
-  const baseEnv = agentClaudeEnv(spec.login ? usageEnv(processEnv) : processEnv, spec.env, undefined, !spec.sandbox);
+  // w5616: a sandbox agent, with daemon.json slotClaudeHome on, starts in its slot's own home once that is ready; the home is
+  // made (or its projects link put back) here, outside every fence, and a failure leaves it on the shared home as before.
+  if (spec.sandbox && slotHomeMode(processEnv[SLOT_HOME_VAR]) !== 'off' && processEnv[WORKER_VAR]) {
+    try {
+      ensureSlotHome(processEnv[WORKER_VAR], spec.sandbox, processEnv[LEGACY_VAR]);
+    } catch {
+      // not ready, so agentClaudeEnv keeps the shared home
+    }
+  }
+  const baseEnv = agentClaudeEnv(spec.login ? usageEnv(processEnv) : processEnv, spec.env, undefined, !spec.sandbox, spec.sandbox);
   const g = spec.guard;
   // Git fails fast instead of waiting on a credential prompt nobody will answer.
   // w5559: no path to the machine's own Claude login (FF_CLAUDE_LEGACY_DIR) reaches the agent (claudeHome.ts withoutLoginPaths).
