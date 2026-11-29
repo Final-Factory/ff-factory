@@ -22,6 +22,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { restoreDaemonJsonBefore } from '../../machine/machineConfig.ts';
 import { jobName } from '../../machine/osJob.ts';
 import type { LinkUpdateFlags, LinkUpdateReport } from '../../server/machineProtocol.ts';
 import { linuxControlScript } from '../../server/machineDeployLinux.ts';
@@ -46,6 +47,11 @@ export interface JobDeps {
   /** app -> app.failed, app.old -> app, the daemon restarted (its agents run on). */
   swapBack: () => Promise<void>;
   restart: () => Promise<void>;
+  /**
+   * w6949: the daemon.json an enforcing update replaced (from the machine config file) goes back, with machineConfig warn so
+   * the next update only reports; true when there was one. Before the code goes back, so the old daemon starts on it.
+   */
+  restoreSettings?: () => boolean;
   /** What the portal sees of this machine now (GET /machine/whoami), or undefined when it does not answer. */
   view: () => Promise<Pick<WhoAmI, 'online' | 'daemon' | 'outdated'> | undefined>;
   save: (job: UpdateJob) => void;
@@ -114,6 +120,11 @@ async function seenOn(commit: string | undefined, d: JobDeps, restartOnce: boole
  * check the portal sees the old daemon again. Exported for tests.
  */
 export async function putBack(job: UpdateJob, d: JobDeps): Promise<Outcome> {
+  try {
+    if (d.restoreSettings?.()) d.say('\nPut the daemon.json from before this update back (it took values from the machine config file); machineConfig is warn now, so the next update only reports.');
+  } catch (e) {
+    d.say(`FAILED to put the daemon.json from before this update back: ${(e as Error).message.split(/\r?\n/)[0]}`);
+  }
   const now = d.version('app');
   const old = d.version('app.old');
   if (job.commit && sameCommit(now, job.commit) && job.before && sameCommit(old, job.before)) {
@@ -244,6 +255,7 @@ export function updateFlagsOf(source: string, f: LinkUpdateFlags): UpdateFlags {
     ...(f.slotFence === 'off' || f.slotFence === 'warn' || f.slotFence === 'on' ? { slotFence: f.slotFence } : {}),
     ...(f.slotClaudeHome === 'off' || f.slotClaudeHome === 'warn' || f.slotClaudeHome === 'on' ? { slotClaudeHome: f.slotClaudeHome } : {}),
     ...(f.helperHeal === 'off' || f.helperHeal === 'warn' || f.helperHeal === 'on' ? { helperHeal: f.helperHeal } : {}),
+    ...(f.machineConfig === 'warn' || f.machineConfig === 'enforce' ? { machineConfig: f.machineConfig } : {}),
   };
 }
 
@@ -286,6 +298,7 @@ function realDeps(job: UpdateJob, say: (l: string) => void): JobDeps {
       await restart();
     },
     restart,
+    restoreSettings: () => restoreDaemonJsonBefore(job.appDir),
     async view() {
       const w = await import('./worker.ts');
       const cfg = readJson<{ portalUrl?: string }>(path.join(job.appDir, 'daemon.json'));

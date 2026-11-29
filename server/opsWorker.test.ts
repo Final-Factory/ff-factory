@@ -1204,8 +1204,8 @@ test('w855: machine_update opens a job in a harness turn, for the person\'s own 
     const schLin = store.readTranscript(OPS_ID, 360).filter((e) => e.kind === 'user').at(-1) as { text: string };
     assert.ok(schLin.text.includes(`--slot-claude-home ${m}'`), schLin.text);
   }
-  assert.deepEqual(workerUpdateFlags('win32', {}, {}, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, 'off'), ['-SlotClaudeHome off']);
-  assert.deepEqual(workerUpdateFlags('linux', {}, {}, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, 'warn'), ['--slot-claude-home warn']);
+  assert.deepEqual(workerUpdateFlags('win32', {}, {}, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, 'off'), ['-SlotClaudeHome off']);
+  assert.deepEqual(workerUpdateFlags('linux', {}, {}, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, 'warn'), ['--slot-claude-home warn']);
   // w6913: the helper baseline report, off, warn or on and nothing else; the link and ssh routes both carry it.
   for (const bad of ['yes', 'enforce', '']) assert.throws(() => ops.machineInstall(ben, { machine: 'beast', workId: 'w847', helperHeal: bad as never }), /helper_heal: off, warn or on/);
   ops.machineInstall(ben, { machine: 'beast', workId: 'w847', helperHeal: 'off' });
