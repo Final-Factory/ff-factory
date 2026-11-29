@@ -44,6 +44,8 @@ import { daemonNodePinLine } from '../../shared/machineBaseline.ts';
 import { pathWithFirst, pinnedLfsDir, pinnedNode, placePinnedTools, toolsOnlyRoot, withoutGonePinned } from './unixTools.ts';
 import { leftoverAside, processesNaming, putOldInstallBack, setOldInstallAside } from './reinstallPosix.ts';
 import { helperDrift, helperDriftLine, helperHealSetting, readHelperBaseline, unityEditors, type HelperHealSetting } from '../../machine/helperBaseline.ts';
+import { readMachineConfigReport } from '../../machine/machineConfig.ts';
+import { machineConfigUpdateLine } from '../../shared/machineConfig.ts';
 import { NODE_GROUP, agentNodeDir, agentNodeExe, ensureAgentNode, ensureDaemonNode, firewallCheckScript, parseFirewallCheck } from '../../server/agentNode.ts';
 import { ensureDaemonPython } from '../../server/daemonPython.ts';
 import { ADMIN_PROBE_PS, aclArgs, adminFromProbe, authorizeIn, authorizedKeysFile, fetchPortalKey, hostnameFallback, keyBlob, parseKeyscan, registerSsh, revokeIn, tailnetNameOf, tailscaleCandidates } from './portalSsh.ts';
@@ -2157,6 +2159,7 @@ export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'pre
   // w6913: a fresh install or join says at once when its elevated step left the machine off the helper baseline (a
   // declined prompt still exits 0); an update says it at its end, after the restart.
   if (!o.update) await helperBaselineReport(l, m, 'warn');
+  if (!o.update) machineConfigSay(l);
 
   // 6. The portal sees it.
   const p = new Progress();
@@ -2961,6 +2964,7 @@ export async function update(root: string, f: UpdateFlags): Promise<boolean> {
   say(diff.length ? `Settings changed (daemon.json; everything else carried):\n${diff.map((d) => `  ${d}`).join('\n')}` : 'Settings: none changed (every setting carried).');
   say(`Credential: the machine's own (${path.basename(l.token)}), reused; nothing issued or printed.`);
   await helperBaselineReport(l, readManifest(l.root) ?? m, helperHealSetting(after.helperHeal));
+  machineConfigSay(l);
   say(`${v.line}${view?.agents.length ? `; ${view.agents.length} live agent(s)` : ''}.`);
   if (!ok) say(`Its log: ${path.join(l.logs, 'daemon.log')}`);
   process.exitCode = ok ? 0 : 1;
@@ -3017,6 +3021,7 @@ export async function tools(root: string, ownerFlag?: string): Promise<number> {
   }
   if (isWin && m.outside.some((x) => x.kind === 'firewall-group')) await firewallRepair(l, m);
   await helperBaselineReport(l, readManifest(l.root) ?? m, heal);
+  machineConfigSay(l);
   return code;
 }
 
@@ -3035,6 +3040,18 @@ async function helperBaselineReport(l: Layout, m: Manifest, heal: HelperHealSett
     say(helperDriftLine(helperDrift(flags), heal) ?? 'Helper baseline (w6913): the firewall rules (the agent node tailnet only), the slot config and the portal key where an sshd runs are as the installer gives them.');
   } catch (e) {
     say(`Helper baseline (w6913): not read (${(e as Error).message}); nothing was changed.`);
+  }
+}
+
+/**
+ * Where daemon.json is off this machine's config (w6949, warn stage; docs/machine-config.md): said after an install,
+ * update or tools run, and nothing is changed. A report, never a verdict: whatever it meets, the run goes on.
+ */
+function machineConfigSay(l: Layout) {
+  try {
+    say(machineConfigUpdateLine(readMachineConfigReport({ configFile: path.join(l.daemon, 'daemon.json'), root: l.root, home: os.homedir() })));
+  } catch (e) {
+    say(`Machine config (w6949): not read (${(e as Error).message}); nothing was changed.`);
   }
 }
 

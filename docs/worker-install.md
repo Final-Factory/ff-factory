@@ -882,6 +882,10 @@ puts back what is off), **not built yet**: it runs as warn until its own PR, whi
 The daemon's flags are reported whatever the setting. Mac and Linux have no helpers outside the root to read: their
 slot config and supervisor are rewritten by every install.
 
+After the helper baseline, every update, tools run and fresh install also prints the machine config's line
+(`Machine config (w6949...)`, warn only): where daemon.json is off the machine's `machine.json`, kept at the OS's config
+place outside the root. Nothing writes that file yet: docs/machine-config.md.
+
 Measured before this stage (registry read-backs, unelevated): BEAST (w6915), LothDesktop (w6916) and LothLaptop (w6912)
 all have the agent node's rule open to any address, so each reads `install.nodeRule any address`.
 

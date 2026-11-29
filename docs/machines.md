@@ -843,6 +843,11 @@ settings for it (Library seed set or not, editors below normal, slot repos, comm
 machine reports is no drift. It changes and refuses nothing: the fix for a difference is the installer/updater or the
 portal setting, never a hand edit on one machine.
 
+**The machine config (w6949, warn only).** Each worker's chosen values (daemon.json's feature keys and choices, the
+portal's record and per-machine settings, its holds) are to live in one `machine.json` at the OS's config place, outside
+the ffw root: docs/machine-config.md. list_machines adds `machine config (w6949, warn only): ...` where the daemon or the
+portal is off that file, and names the drift above that the file does not hold.
+
 **The daemon's node (w6603).** Each OS has one node its daemon runs on, `PINNED_DAEMON_NODE` in
 shared/machineBaseline.ts: on Windows the agents' pinned node (`AGENT_NODE` in server/agentNode.ts, v24.22.1; a test keeps
 the two equal). Mac and Linux have no pin yet and are compared with their peers only. A daemon on another node shows first
