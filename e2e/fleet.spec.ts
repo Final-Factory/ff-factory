@@ -215,6 +215,7 @@ async function fixedFleet(page: Page, hash = '#/', shape: (s: AppState) => AppSt
       if (['system', 'host', 'usage', 'accounts', 'machine_stats', 'machine', 'machine_removed', 'sandbox', 'sandbox_removed', 'standing', 'delegation', 'provider', 'live'].includes(e.type)) return;
       if ((e.type === 'session' && e.session.id !== orchId) || e.type === 'session_removed') return;
       if (own.work && e.type === 'work') return;
+      if (own.work && e.type === 'session') return ws.send(JSON.stringify({ type: 'session', session: { ...e.session, pendingPermissions: [], openAsks: undefined } } satisfies ServerEvent));
       ws.send(raw);
     });
     ws.onMessage((m) => server.send(m));
@@ -322,7 +323,12 @@ test('fleet: a group folds away, and stays folded after a reload', async ({ page
 test('fleet: the Overview board shows every computer as a card with its live agents', async ({ page }) => {
   // Nothing waits on the tester here: the shared server's requests from other tests are not this fleet's, only its own w900
   // (the summary's "N waiting on you" would count them, w6825).
-  await fixedFleet(page, '#/overview', (s) => { const f = fleet(s); return { ...f, work: (f.work ?? []).filter((w) => w.id === 'w900') }; }, { work: true });
+  // The server's own sessions it borrows (the orchestrator, gallery1) bring no prompts or asks either.
+  const quiet = (s: AppState): AppState => {
+    const f = fleet(s);
+    return { ...f, work: (f.work ?? []).filter((w) => w.id === 'w900'), sessions: f.sessions.map((x) => ({ ...x, pendingPermissions: [], openAsks: undefined })) };
+  };
+  await fixedFleet(page, '#/overview', quiet, { work: true });
   const board = page.getByTestId('overview');
   await expect(board.locator('.page-title')).toHaveText('Overview');
   await expect(board.locator('.overview-sum')).toHaveText('3 agents live · 2 busy');
