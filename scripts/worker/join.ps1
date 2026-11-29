@@ -489,7 +489,7 @@ function Invoke-NewJoin([string]$tsExe, $self, [string]$work) {
     Say "- Installer: $(if ($exit -eq 0) { 'finished' } else { "stopped (exit $exit); its report is above. Fix that and run this again: it updates what is there, or asks for a new code if nothing was installed" })."
     if ($who.Ok) { Say "- The portal sees it: $(if ($who.Body.online) { 'online' } else { 'not online yet' })$(if ($who.Body.daemon) { ", daemon $($who.Body.daemon)" })$(if ($who.Body.root) { ", root $($who.Body.root)" }). list_machines shows it." }
     else { Say "- The portal's view: $($who.Error)" }
-    Say "- Updates: the portal updates, restarts and unloads this PC over its daemon's own link; no ssh, firewall rule or tailnet tag is needed."
+    Say "- Updates: the portal updates, restarts and unloads this PC over its daemon's own link (outbound); the firewall rules and the portal's key the installer made are for the players and the portal's ssh, not for that link."
     Say '- No credential was shown or kept outside the install (its own secrets folder).'
     return $exit
 }

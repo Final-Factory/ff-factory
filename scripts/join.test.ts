@@ -156,7 +156,7 @@ test('join.ps1: a dry run changes nothing; the join hands the installer a privat
   assert.match(r.out, new RegExp(`credential \\(\\.\\.\\.${cred.slice(-4)}\\)`));
   assert.match(r.out, /The portal sees it: online, daemon abc1234/);
   assert.equal(rec.noSsh, false, 'w6913: a join takes the same steps as any install (the key only where an sshd already runs), so no -NoSsh');
-  assert.match(r.out, /no ssh, firewall rule or tailnet tag is needed/);
+  assert.match(r.out, /over its daemon's own link \(outbound\); the firewall rules and the portal's key the installer made are for the players/);
   assert.doesNotMatch(r.out, /OpenSSH|tag:fff-worker|port 22/);
   assert.equal(portal.codes.find(code), undefined, 'the code is spent');
   // w1603: the run's log, named on screen, holds what the screen showed and the installer's own lines, never a secret.

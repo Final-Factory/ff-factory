@@ -13,7 +13,7 @@ import { installScript, taskName, taskXml, uninstallScript } from '../server/mac
 import { adoptLayout, leaveRoot, poolSettingsOf } from '../server/machines.ts';
 import type { Machine } from '../shared/types.ts';
 import { carryExclude, claudeSlug, plan, rehome, sameVolume, stopOldScript, type OldLayout } from './worker/migrate.ts';
-import { cloneRepo, credentialId, daemonJson, mergePath, planUpdate, plistPathOf, settingsDiff, update, updateVerdict, withPlistPath, withStandardPaths, gitVersion, holdRedeploys, layoutOf, writeMacSlotConfig, nightlyTaskProblem, playerFolders, supervisorProblems, parseWinSupervisorFacts, supervisorSeen, winSupervisorScript, syncPlayerFolders, noteOutside, parseArgs, preflightProblems, removeSlotsPointer, writeSlotsPointer, type Facts, type InstallOptions, type Manifest } from './worker/worker.ts';
+import { cloneRepo, credentialId, daemonJson, mergePath, planUpdate, plistPathOf, settingsDiff, update, updateVerdict, withPlistPath, withStandardPaths, gitVersion, holdRedeploys, layoutOf, writeMacSlotConfig, nightlyTaskProblem, playerFolders, supervisorProblems, parseWinSupervisorFacts, supervisorSeen, winSupervisorScript, syncPlayerFolders, noteOutside, parseArgs, preflightProblems, removeSlotsPointer, writeSlotsPointer, installOnlyGroups, type Facts, type InstallOptions, type Manifest } from './worker/worker.ts';
 import { slotsPointer } from '../machine/unitySlots.ts';
 import { tmpDir } from '../server/testTmp.ts';
 import { adminFromProbe, authorizeIn, authorizedKeysFile, fetchPortalKey, inAdministrators, keyBlob, parseKeyscan, registerSsh, revokeIn, tailnetNameOf, withAuthorizedKey, withoutAuthorizedKey } from './worker/portalSsh.ts';
@@ -1355,4 +1355,10 @@ test('w6919: a Mac or Linux root holding only the pinned node tools.sh placed is
   assert.equal(rootState(root), 'empty');
   fs.writeFileSync(path.join(root, 'notes.txt'), '');
   assert.notEqual(rootState(root), 'empty');
+});
+
+test('w6913 (sixth review): only the node and ffu-server groups show the install made rules, never the slot group the lab script shares', () => {
+  assert.deepEqual(installOnlyGroups(undefined), ['Final Factory agent node', 'Final Factory ffu-server']);
+  assert.deepEqual(installOnlyGroups('t1'), ['Final Factory agent node t1', 'Final Factory ffu-server t1']);
+  assert.ok(!installOnlyGroups(undefined).some((g) => /player slot|Unity/i.test(g)));
 });

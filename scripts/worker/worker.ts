@@ -2103,7 +2103,7 @@ export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'pre
   const sfx = o.firewallSuffix ? ` ${o.firewallSuffix}` : '';
   const recordFirewall = () => recordFirewallGroups(l, m, o.maxSandboxes, editors, o.firewallSuffix);
   // Groups made but never listed (w6913 fifth review: a prompt accepted as its wait ran out, a read-back that failed) are
-  // read and listed here, before anything else, so the uninstall removes them: only the install's own groups count.
+  // read and listed here, before anything else, so the uninstall removes them: only rules in installOnlyGroups count.
   if (isWin && o.firewall && !m.outside.some((x) => x.kind === 'firewall-group') && ((await firewallGroupsPresent(o.firewallSuffix)) ?? 0) > 0) {
     recordFirewall();
     say("Windows Firewall: the install's groups were there but not listed in root.json; listed now, so the uninstall removes them.");
@@ -2154,8 +2154,8 @@ export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'pre
         const why = (e as Error).message;
         const now = (await helperDriftNow(l, m, keyExisted !== undefined))?.filter(addressed);
         // w6913 review: firewall.ps1 runs first, so a later step's failure (the key), or a run stopped midway, can leave
-        // rules made. Our own groups are read back (a rule an "allow access" prompt made for the same program is in none,
-        // so it never counts): any of them there and root.json lists them, so the uninstall still removes them.
+        // rules made. The groups only it makes are read back (installOnlyGroups: never the slot group the lab script shares,
+        // nor a rule an "allow access" prompt made, which is in no group): any rule there and root.json lists them all.
         if (steps.some((s) => s.kind === 'firewall')) {
           const groups = await firewallGroupsPresent(o.firewallSuffix);
           if (groups === undefined) say("WARNING: helper heal (w6913): could not read whether the install's firewall groups were made, so root.json does not list them yet; the next install or update reads them again and lists any it finds.");
@@ -3158,10 +3158,20 @@ function recordFirewallGroups(l: Layout, m: Manifest, slots: number, editors: st
   writeManifest(l.root, m);
 }
 
-/** How many rules the install's own firewall groups hold, read unelevated; undefined when the read fails. */
-async function firewallGroupsPresent(suffix: string | undefined): Promise<number | undefined> {
+/**
+ * The groups whose rules only firewall.ps1 makes (w6913 sixth review): the agent node's and ffu-server's. The slot and Unity
+ * groups share their names with the game repo's lab script (scripts/nightly/setup_player_slot_firewall.ps1), so their
+ * rules alone never show that this install made anything. firewall.ps1 empties all four groups first and makes the slot
+ * rules before the node's, so a rule in either of these means its run got that far and the others are its own. Exported for tests.
+ */
+export function installOnlyGroups(suffix: string | undefined): string[] {
   const sfx = suffix ? ` ${suffix}` : '';
-  const names = [SLOT_GROUP, UNITY_GROUP, NODE_GROUP, FFU_SERVER_GROUP].map((g) => `'${(g + sfx).replace(/'/g, "''")}'`).join(', ');
+  return [NODE_GROUP + sfx, FFU_SERVER_GROUP + sfx];
+}
+
+/** How many rules installOnlyGroups hold, read unelevated; undefined when the read fails. */
+async function firewallGroupsPresent(suffix: string | undefined): Promise<number | undefined> {
+  const names = installOnlyGroups(suffix).map((g) => `'${g.replace(/'/g, "''")}'`).join(', ');
   const out = await ps('reading the install\'s firewall groups', `$n = 0; foreach ($g in @(${names})) { $n += @(Get-NetFirewallRule -Group $g -ErrorAction SilentlyContinue).Count }; "groups=$n"`, 60_000).catch(() => '');
   const n = /groups=(\d+)/.exec(out)?.[1];
   return n === undefined ? undefined : Number(n);
