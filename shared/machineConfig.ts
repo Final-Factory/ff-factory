@@ -11,7 +11,7 @@
 // record is off it, and both say which differences between machines of one OS lie outside the config.
 
 import path from 'node:path';
-import { FEATURE_KEYS, NON_FEATURE_KEYS, flagValue, type Drift } from './machineBaseline.ts';
+import { FEATURE_KEYS, flagValue, type Drift } from './machineBaseline.ts';
 
 export const MACHINE_CONFIG_VERSION = 1;
 
@@ -33,20 +33,60 @@ export function machineConfigPath(platform: NodeJS.Platform, env: NodeJS.Process
 
 /**
  * The daemon.json keys outside FEATURE_KEYS that are a choice made for one machine, so the config holds them too:
- * timing, the sweeps, the portal host's guard, a GPU machine's voice and a machine's own CI runner folders. Sizing
- * (`sandboxes`) is the config's portal section (PORTAL_SIZING_KEYS), which daemon.json's copy must match.
+ * timing, the sweeps, the portal host's guard, a GPU machine's voice, a machine's own CI runner folders, and what the
+ * installer takes as options or a person set by hand (the daemon's extra environment, the Unity editor folder and
+ * executable, the Unity MCP server, the Unity slots mailbox; w6950 review F4). Sizing (`sandboxes`) is the config's
+ * portal section (PORTAL_SIZING_KEYS), which daemon.json's copy must match.
  */
-export const DAEMON_CHOICE_KEYS = ['sandboxIdleStopMinutes', 'sessionSweep', 'cleanup', 'hostGuard', 'voice', 'ownRunners'] as const;
+export const DAEMON_CHOICE_KEYS = [
+  'sandboxIdleStopMinutes',
+  'sessionSweep',
+  'cleanup',
+  'hostGuard',
+  'voice',
+  'ownRunners',
+  'env',
+  'unityEditorRoot',
+  'unityPath',
+  'unityMcpServer',
+  'unitySlotsDir',
+] as const;
 
 /** Every daemon.json key the config's daemon section holds: the feature switches and the choices above. */
 export const CONFIG_DAEMON_KEYS: readonly string[] = [...FEATURE_KEYS, ...DAEMON_CHOICE_KEYS];
 
 /**
- * daemon.json keys the installer derives from the layout, the portal or the daemon itself (folders, identity, the
- * credential's file, relocation), never chosen per machine: the config does not hold them. A test keeps CONFIG_DAEMON_KEYS,
- * DERIVED_DAEMON_KEYS and SECRET_DAEMON_KEYS covering DaemonConfig exactly.
+ * daemon.json keys the installer derives, never chosen per machine, so the config does not hold them, each for its
+ * reason. A literal list, not "the rest" (w6950 review F4): a new DaemonConfig key fails the test until someone puts it in
+ * exactly one of CONFIG_DAEMON_KEYS, DERIVED_DAEMON_KEYS and SECRET_DAEMON_KEYS.
  */
-export const DERIVED_DAEMON_KEYS: readonly string[] = NON_FEATURE_KEYS.filter((k) => !(DAEMON_CHOICE_KEYS as readonly string[]).includes(k) && k !== 'token');
+export const DERIVED_DAEMON_KEYS: readonly string[] = [
+  // The layout: the root's folders, written from the root (scripts/worker/worker.ts layoutOf, daemonJson).
+  'root',
+  'repoPath',
+  'appDir',
+  'tempDir',
+  'maxEventsFile',
+  'configFile',
+  'slotQueueDir',
+  // The installer finds it: the Dev Drive's or the root's other roots (daemonJson drops a carried one on the drive).
+  'extraRoots',
+  // The claude the install probed.
+  'claude',
+  // Identity and the portal: the config's own `id` is compared; the URL and a relocation are the portal's.
+  'id',
+  'portalUrl',
+  'previousPortalUrl',
+  'relocatedAt',
+  // The credential's file, inside <root>/secrets (the credential itself is SECRET_DAEMON_KEYS).
+  'tokenFile',
+  // Retired: the installer drops it (w536).
+  'maxSessions',
+  // Sizing: compared with the config's portal section (daemonConfigDrift).
+  'sandboxes',
+  // Tests only (updateOrigin, w5516's update e2e).
+  'updateOrigin',
+];
 
 /** daemon.json keys that hold a secret: never in the config, never printed. */
 export const SECRET_DAEMON_KEYS: readonly string[] = ['token'];
@@ -123,6 +163,14 @@ export function secretKeyIn(v: unknown, at = ''): string | undefined {
   return undefined;
 }
 
+/** Where a JSON parse failed, as "line L column C" (from the message's position only), else "a parse error": no text of the file. */
+export function jsonErrorAt(text: string, e: Error): string {
+  const m = /position (\d+)/.exec(e.message);
+  if (!m) return /end of (JSON )?input|Unexpected end/i.test(e.message) ? 'it ends early' : 'a parse error';
+  const before = text.slice(0, Number(m[1])).split(/\r?\n/);
+  return `at line ${before.length} column ${before[before.length - 1].length + 1}`;
+}
+
 const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
 
 /**
@@ -134,12 +182,13 @@ export function parseMachineConfig(text: string): { config: MachineConfig } | { 
   try {
     j = JSON.parse(text.replace(/^\uFEFF/, ''));
   } catch (e) {
-    return { error: `not JSON (${(e as Error).message.slice(0, 80)})` };
+    // Never the parser's message: V8 quotes the file's text in it, which can be a secret's value (w6950 review F1).
+    return { error: `not JSON (${jsonErrorAt(text, e as Error)})` };
   }
   if (!isObject(j)) return { error: 'not a JSON object' };
   const secret = secretKeyIn(j);
   if (secret) return { error: `it holds a secret-looking key, ${secret}: secrets stay in the secrets folder and the vault`, refused: true };
-  if (j.version !== MACHINE_CONFIG_VERSION) return { error: `version ${JSON.stringify(j.version)}, not ${MACHINE_CONFIG_VERSION}` };
+  if (j.version !== MACHINE_CONFIG_VERSION) return { error: `version ${typeof j.version === 'number' ? j.version : `of type ${typeof j.version}`}, not ${MACHINE_CONFIG_VERSION}` };
   if (typeof j.id !== 'string' || !j.id) return { error: 'no id' };
   const known: Record<string, readonly string[]> = { daemon: CONFIG_DAEMON_KEYS, portal: PORTAL_CONFIG_KEYS, holds: HOLD_KEYS };
   for (const k of Object.keys(j)) if (!['version', 'id', ...Object.keys(known)].includes(k)) return { error: `unknown key ${k}` };
@@ -181,9 +230,9 @@ export function daemonConfigDrift(c: MachineConfig, daemon: Record<string, unkno
   const out: string[] = [];
   if (typeof daemon.id === 'string' && daemon.id.toLowerCase() !== c.id.toLowerCase()) out.push(`id: config ${JSON.stringify(c.id)}, daemon.json ${JSON.stringify(daemon.id)}`);
   for (const k of CONFIG_DAEMON_KEYS) {
-    const want = flagValue(c.daemon[k], o);
-    const have = flagValue(daemon[k], o);
-    if (want !== have) out.push(`${k}: config ${short(want)}, daemon.json ${short(have)}`);
+    // A value with a secret-looking key (an `env` with a token) is compared but never printed (w6950 review F3).
+    const shown = (v: unknown) => (secretKeyIn(v) ? 'a value with a secret-looking key, not shown' : short(flagValue(v, o)));
+    if (flagValue(c.daemon[k], o) !== flagValue(daemon[k], o)) out.push(`${k}: config ${shown(c.daemon[k])}, daemon.json ${shown(daemon[k])}`);
   }
   const pool = isObject(daemon.sandboxes) ? daemon.sandboxes : undefined;
   if (pool) {

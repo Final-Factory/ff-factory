@@ -3097,7 +3097,6 @@ export class Daemon {
     while (this.outbox.length && this.ws?.readyState === WebSocket.OPEN) this.ws.send(this.outbox.shift()!);
   }
 
-  /** The OS and claude version probes of the last hello (w970): a reconnect within an hour reuses them. */
   /** w6949: the machine config report for the hello (machine/machineConfig.ts); a failed read says why, never throws. */
   private machineConfigReport() {
     try {
@@ -3108,6 +3107,7 @@ export class Daemon {
     }
   }
 
+  /** The OS and claude version probes of the last hello (w970): a reconnect within an hour reuses them. */
   private helloProbes?: { at: number; osv: { code: number; stdout: string }; claude: { code: number; stdout: string }; baseline?: MachineBaseline };
   /** Whether this computer offers the lab's fixtures, as last looked (w6486: offeredDir runs off the event loop). */
   private labFixturesOffered?: boolean;

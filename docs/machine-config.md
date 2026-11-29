@@ -31,9 +31,13 @@ Every location is on the system drive, outside the ffw root, at each OS's own pl
 | macOS | `~/Library/Application Support/FinalFactory/machine.json` | Application Support is Apple's place for an app's support files. The daemon is a user LaunchAgent, and `/Library/Application Support` is root-owned, so writing there would take sudo (sourced from Apple's File System Programming Guide, not measured). |
 | Linux | `$XDG_CONFIG_HOME/finalfactory/machine.json` (`~/.config` when that variable is unset or not absolute) | The XDG Base Directory spec says so. The daemon is a systemd `--user` unit, and `/etc` takes root. |
 
-Only the installer, the updater and the daemon write the file; workers only read it. Workers already cannot write
-outside ffw: Windows' Low integrity no-write-up rule (`workerIntegrity`), the path fence and the harness write guard,
-and Linux's landlock fence. The enforce stage also puts the path on the write guard's deny list.
+Only the installer, the updater and the daemon write the file; workers only read it. Today that holds only where a
+worker's fence is on (w6950 review F6): Windows' Low integrity no-write-up rule (`workerIntegrity`, a per-machine
+switch), the macOS Seatbelt fence (`workerFence`, off by default: docs/worker-fence.md) and Linux's landlock fence. On
+Windows any unfenced process or other local account can create a file in `%ProgramData%\FinalFactory` and own it. In
+the warn stage a planted file only changes a report. Before the enforce stage acts on the file it must put the path on
+the write guard's deny list, require every worker machine to be fenced, and have the installer check the file's owner
+(and refuse a file it did not write).
 
 **Secrets never go in it.** A key name anywhere in the file that looks like a secret (token, secret, password,
 credential, api key, private key, cookie) makes the whole file `refused`. The report names that key and never prints

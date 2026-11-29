@@ -84,7 +84,7 @@ test('w6603 (w6613 review): every DaemonConfig key is in exactly one of FEATURE_
   const src = fs.readFileSync(new URL('./daemon.ts', import.meta.url), 'utf8');
   const start = src.indexOf('interface DaemonConfig {');
   const body = src.slice(start, src.indexOf('\n}', start));
-  const keys = [...body.matchAll(/^ {2}(?:readonly )?([A-Za-z]+)\??:/gm)].map((m) => m[1]);
+  const keys = [...body.matchAll(/^ {2}(?:readonly )?([A-Za-z_$][\w$]*)\??:/gm)].map((m) => m[1]);
   assert.ok(keys.length > 40, `read ${keys.length} keys`);
   const lists = [...FEATURE_KEYS, ...NON_FEATURE_KEYS] as string[];
   for (const k of keys) assert.equal(lists.filter((x) => x === k).length, 1, `DaemonConfig.${k}: add it to FEATURE_KEYS or NON_FEATURE_KEYS`);

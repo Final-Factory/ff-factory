@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { FEATURE_KEYS, NON_FEATURE_KEYS } from '../shared/machineBaseline.ts';
 import {
   CONFIG_DAEMON_KEYS,
   DERIVED_DAEMON_KEYS,
@@ -39,11 +40,36 @@ test('w6949: every DaemonConfig key is in exactly one of the config, derived and
   const src = fs.readFileSync(new URL('./daemon.ts', import.meta.url), 'utf8');
   const start = src.indexOf('interface DaemonConfig {');
   const body = src.slice(start, src.indexOf('\n}', start));
-  const keys = [...body.matchAll(/^ {2}(?:readonly )?([A-Za-z]+)\??:/gm)].map((m) => m[1]);
+  const keys = [...body.matchAll(/^ {2}(?:readonly )?([A-Za-z_$][\w$]*)\??:/gm)].map((m) => m[1]);
   assert.ok(keys.length > 40, `read ${keys.length} keys`);
   const lists = [...CONFIG_DAEMON_KEYS, ...DERIVED_DAEMON_KEYS, ...SECRET_DAEMON_KEYS];
   for (const k of keys) assert.equal(lists.filter((x) => x === k).length, 1, `DaemonConfig.${k}: add it to the config, derived or secret keys`);
-  for (const k of lists) assert.ok(keys.includes(k), `${k} is no DaemonConfig key`);
+  for (const k of lists) assert.ok(keys.includes(k), `${k} is no DaemonConfig key`);  // The three lists partition the baseline's two exactly (w6950 review F4: no key is "derived" by default).
+  assert.deepEqual([...lists].sort(), [...FEATURE_KEYS, ...NON_FEATURE_KEYS].sort());
+});
+
+test('w6950 review F5: the key pattern reads a key with a digit or an underscore', () => {
+  const keys = [...'  ipv6Only?: boolean;\n  a_b: x;\n'.matchAll(/^ {2}(?:readonly )?([A-Za-z_$][\w$]*)\??:/gm)].map((m) => m[1]);
+  assert.deepEqual(keys, ['ipv6Only', 'a_b']);
+});
+
+test('w6950 review F1: a file that is not JSON is reported by line and column where Node names one, never by its text', () => {
+  const text = '{\n  "version": 1, "id": "m5",\n  "daemon": { "voice": { "apiKey": sk-LEAKME } }\n}';
+  const p = parseMachineConfig(text) as { error: string };
+  // Node names no position for an unexpected token, and its message quotes the text: only 'a parse error' is said.
+  assert.equal(p.error, 'not JSON (a parse error)');
+  assert.equal((parseMachineConfig('{\n "a": 1,\n}') as { error: string }).error, 'not JSON (at line 3 column 1)');
+  const r = machineConfigReport('/x/machine.json', text, {});
+  for (const s of [JSON.stringify(r), machineConfigUpdateLine(r), machineConfigLine(sanitizeMachineConfigReport(r), {}, {}, []) ?? '']) assert.ok(!s.includes('LEAKME'), s);
+  assert.equal((parseMachineConfig('{"version":') as { error: string }).error, 'not JSON (it ends early)');
+  // F2: the version is said by its type, never echoed.
+  assert.equal((parseMachineConfig('{"version":"sk-LEAKME","id":"a"}') as { error: string }).error, 'version of type string, not 1');
+});
+
+test('w6950 review F3: a daemon.json value with a secret-looking key is compared, never printed', () => {
+  const c = seedMachineConfig({ id: 'm5', daemon: {}, portal: {} });
+  const off = daemonConfigDrift(c, { env: { GH_TOKEN: 'ghp_LEAKME' } });
+  assert.deepEqual(off, ['env: config unset, daemon.json a value with a secret-looking key, not shown']);
 });
 
 const DAEMON = { id: 'beast', token: 'never', root: 'F:\\ffw', storeLock: 'on', workerFence: true, sandboxes: { root: 'F:\\ffw\\sandboxes', maxSandboxes: 6, maxAgentsPerSandbox: 6, maxUnity: 3, diskWarnGB: 100, diskCriticalGB: 50 } };
