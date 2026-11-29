@@ -3405,7 +3405,11 @@ LothDesktop and Beast, not just when BEAST is full").
       2.56.1 (this machine's 2.53 does not) writes a remote-tracking ref in the pushing repository for a push to a URL that
       is one of its remotes' (measured with both gits): `refs/remotes/origin/rescue/...` in the checkout, naming a commit
       only the scratch repository holds. So the rescue commit is pushed from the scratch repository, which has no remotes
-      and reads the checkout's objects through its alternates; `-c remote.origin.fetch=` does not stop the write.
+      and reads the checkout's objects through its alternates; `-c remote.origin.fetch=` does not stop the write. It gets a
+      copy of the checkout's `refs/remotes/origin/*` and is pushed by its own remote `origin`, set on the command line to the
+      checked URL: git-lfs's pre-push leaves out only what `--remotes=<the remote it was given>` names, and from a repository
+      with no remote refs it took every LFS object in the branch's history and refused the push for one origin already had
+      (measured on Windows CI, "(missing) a.bin").
 - **Urgent and frantic work keeps its sandbox between turns, and its resume never sits Queued** (w5260, lothsahn: "A
   worker blocked on CI keeps its sandbox, or at least gets it back first. While a frantic or urgent worker is between turns,
   its sandbox is not given to lower-priority work"). On 2026-11-23 w5186 (frantic, the Build 63 release waited on it) ended

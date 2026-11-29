@@ -625,8 +625,14 @@ test('w6998, the fourth review M-C: every call that reaches a remote names origi
     const g = a.slice(a.indexOf(REMOTE_GUARD[1]!) - 1);
     assert.deepEqual(a.slice(0, a.length - g.length), pinnedConfig(a.find((x) => x.startsWith('lfs.storage='))?.slice('lfs.storage='.length)), a.join(' '));
     assert.deepEqual(g.slice(0, REMOTE_GUARD.length), REMOTE_GUARD, a.join(' '));
-    assert.ok(a.includes(gh), `${a.join(' ')}: names the URL`);
-    assert.ok(!a.includes('origin'), `${a.join(' ')}: not the remote by name`);
+    if (a.includes('push')) {
+      // Pushed from the scratch repository by its own remote, which the command line sets to origin's URL (git-lfs scans
+      // against refs/remotes/origin/*): no remote of the checkout's config is used.
+      assert.deepEqual(g.slice(REMOTE_GUARD.length, REMOTE_GUARD.length + 5), ['-c', `remote.origin.url=${gh}`, 'push', '--quiet', 'origin'], a.join(' '));
+    } else {
+      assert.ok(a.includes(gh), `${a.join(' ')}: names the URL`);
+      assert.ok(!a.includes('origin'), `${a.join(' ')}: not the remote by name`);
+    }
   }
   fs.rmSync(root, { recursive: true, force: true });
 });
@@ -906,9 +912,14 @@ test('w6998, the seventh review of PR #1673, M-1: git-lfs writes nothing in the 
   assert.ok(warn.dirty >= 2, String(warn.dirty));
   assert.deepEqual(filesIn(outside), [], 'warn: nothing in the lfs.storage');
   assert.deepEqual(filesIn(own), before, 'warn: nothing in .git/lfs');
-  const c = (await runMoveRescue(deps(root, { targets: [{ dir: clone, label: 'sandbox agent4' }], git: async (args, cwd, env) => { const r = await runGit(args, cwd, args.includes('push') ? { ...env, GIT_TRACE: '1', GIT_TRACE_SETUP: '1' } : env); if (args.includes('push')) console.log('DIAG-M1', JSON.stringify({ args, cwd, code: r.code, out: r.out, err: r.err })); return r; } }))).checkouts[0]!;
+  const traces: string[] = [];
+  const c = (await runMoveRescue(deps(root, { targets: [{ dir: clone, label: 'sandbox agent4' }], git: async (args, cwd, env) => { const r = await runGit(args, cwd, args.includes('push') ? { ...env, GIT_TRACE: '1' } : env); if (args.includes('push')) traces.push(r.err); return r; } }))).checkouts[0]!;
   assert.equal(c.rescue?.pushed, true, JSON.stringify(c));
   assert.deepEqual(filesIn(outside), [], 'nothing in the lfs.storage');
+  // git-lfs's pre-push scans only what origin lacks (b.bin and c.bin), not a.bin, which origin has: the scratch repository
+  // carries the checkout's refs/remotes/origin/* (measured on Windows CI: without them it took a.bin too and refused the push).
+  const sent = [...traces.join('\n').matchAll(/tq: sending batch of size (\d+)/g)].reduce((n, m) => n + Number(m[1]), 0);
+  assert.equal(sent, 2, traces.join('\n').slice(-4000));
   assert.deepEqual(filesIn(own), before, 'nothing in .git/lfs');
   // git-lfs's pre-push refused a push whose LFS objects it could not find ("missing"); the seeded scratch folder has every
   // one. (Here origin is a path, and git-lfs's lfs-standalone-file adapter takes the command-scope lfs.storage for the

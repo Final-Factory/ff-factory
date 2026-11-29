@@ -636,24 +636,32 @@ export async function rescueCheckout(d: MoveRescueDeps, t: RescueTarget): Promis
     // refs/remotes/origin/rescue/..., naming a commit only the scratch repository holds, which breaks the worker's next
     // `rev-list --remotes`; git 2.53 writes none, and `-c remote.origin.fetch=` does not stop it).
     const env = { ...NO_PROMPT, ...d.pushEnv, ...objects };
+    // The scratch repository gets the checkout's refs/remotes/origin/* (read, never written there), so what origin has is
+    // left out of the push's LFS scan and of the bundle. Measured on Windows CI: pushed from a repository with no remote
+    // refs, git-lfs's pre-push (`rev-list --not --remotes=<its remote>`) took every LFS object in the branch's history and
+    // refused the push for one origin already had ("(missing) a.bin"); on the game repository that is its whole history.
+    const fe = await dp.git(['for-each-ref', '--format=%(objectname) %(refname:lstrip=2)', 'refs/remotes/origin'], t.dir, READ_ONLY_GIT);
+    const copied = (fe.code === 0 ? fe.out.split('\n') : [])
+      .map((l) => l.trim().split(' '))
+      .filter((p): p is [string, string] => p.length === 2 && /^[0-9a-f]{40,64}$/.test(p[0]!) && /^origin\/[^\s\0]+$/.test(p[1]!))
+      .map(([h, n]) => `${h} refs/remotes/${n}`);
+    fs.writeFileSync(path.join(repo, 'packed-refs'), copied.length ? copied.sort((a, b) => (a.slice(a.indexOf(' ')) < b.slice(b.indexOf(' ')) ? -1 : 1)).join('\n') + '\n' : '', { flag: 'wx' });
     const found = await remoteFor(dp, t.dir);
     const remote = 'url' in found ? await privateOnly(d, found) : found;
     if ('url' in remote) await seedLfs(d, dp.git, t.dir, sha, lfs, [path.join(pin.commonDir, 'lfs', 'objects'), ...(d.objectStores ?? []).map((o) => path.join(path.dirname(o), 'lfs', 'objects'))], objects);
-    const push = 'url' in remote ? await d.git([...pinnedConfig(lfs), ...remote.args, 'push', '--quiet', remote.url, `${sha}:refs/heads/${ref}`], repo, { ...env, GIT_DIR: repo }) : undefined;
+    // By the name `origin`, which git-lfs scans against (its refs/remotes/origin/*): the scratch repository's own remote, set on
+    // the command line to the URL just checked, with no config of the checkout's.
+    const push = 'url' in remote ? await d.git([...pinnedConfig(lfs), ...remote.args, '-c', `remote.origin.url=${remote.url}`, 'push', '--quiet', 'origin', `${sha}:refs/heads/${ref}`], repo, { ...env, GIT_DIR: repo }) : undefined;
     if (push?.code === 0) {
       out.rescue!.pushed = true;
       return out;
     }
     out.rescue!.error = push ? short(push.err) || `git push exit ${push.code}` : (remote as { error: string }).error;
     // Not on origin: a bundle of what origin lacks goes as an attachment, made in the scratch repository from the ref and
-    // the checkout's refs/remotes/origin/* copied there.
+    // the checkout's refs/remotes/origin/* copied there above.
     const baseArgs = await bundleBase(dp, t.dir, sha, env);
-    const fe = await dp.git(['for-each-ref', '--format=%(objectname) %(refname:lstrip=2)', 'refs/remotes/origin'], t.dir, READ_ONLY_GIT);
-    const copied = (fe.code === 0 ? fe.out.split('\n') : [])
-      .map((l) => l.trim().split(' '))
-      .filter((p): p is [string, string] => p.length === 2 && /^[0-9a-f]{40,64}$/.test(p[0]!) && /^origin\/[^\s\0]+$/.test(p[1]!))
-      .map(([h, n]) => `${h} refs/remotes/${n}`);
-    fs.writeFileSync(path.join(repo, 'packed-refs'), [...copied, `${sha} refs/heads/${ref}`].sort((a, b) => (a.slice(a.indexOf(' ')) < b.slice(b.indexOf(' ')) ? -1 : 1)).join('\n') + '\n', { flag: 'wx' });
+    const made = await d.git(['update-ref', `refs/heads/${ref}`, sha], repo, { GIT_DIR: repo });
+    if (made.code !== 0) throw new Error(`git update-ref: ${short(made.err) || `exit ${made.code}`}`);
     const file = path.join(d.scratch, `${safeName(ref)}.bundle`);
     const bundle = await d.git(['bundle', 'create', file, `refs/heads/${ref}`, ...baseArgs], repo, { GIT_DIR: repo });
     if (bundle.code !== 0) {
