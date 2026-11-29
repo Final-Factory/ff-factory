@@ -261,6 +261,10 @@ try {
   check(await waitFor('its registration gone', async () => !daemonRegistered(), 60_000), `the daemon's ${registration} is gone`);
   check(fs.existsSync(path.join(l.daemon, 'app', 'machine', 'daemon.ts')) && fs.existsSync(l.token), 'its files are kept (the code, the credential)');
   check(await waitFor("the unload job's registration to go", async () => !jobRegistered(), 60_000), `the unload job removed its own ${registration}`);
+} catch (e) {
+  // w7111: a throw (a leg the driver never answered) is a failure too, so its evidence below is printed.
+  check(false, 'the test ran to its end', (e as Error).message);
+  throw e;
 } finally {
   // A failure's evidence, before the uninstall removes the root: the job's log and the daemon's.
   if (failed) {
