@@ -134,6 +134,10 @@ test('w5554: the worker caps mode goes through to the installer update as named;
   // w6599: read log, off or warn from the wire; anything else is dropped.
   for (const m of ['off', 'warn'] as const) assert.deepEqual(updateFlagsOf('/src', { readLog: m }), { source: '/src', readLog: m });
   assert.deepEqual(updateFlagsOf('/src', { readLog: 'on' as never }), { source: '/src' });
+  // w6665: install helpers, true from the wire only; anything else is dropped.
+  assert.deepEqual(updateFlagsOf('/src', { installHelpers: true }), { source: '/src', installHelpers: true });
+  assert.deepEqual(updateFlagsOf('/src', { installHelpers: false }), { source: '/src' });
+  assert.deepEqual(updateFlagsOf('/src', { installHelpers: 'yes' as never }), { source: '/src' });
   // w6412: editor git packages, off, warn or on from the wire; anything else is dropped.
   for (const m of ['off', 'warn', 'on'] as const) assert.deepEqual(updateFlagsOf('/src', { editorGitPackages: m }), { source: '/src', editorGitPackages: m });
   assert.deepEqual(updateFlagsOf('/src', { editorGitPackages: 'enforce' as never }), { source: '/src' });

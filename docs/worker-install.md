@@ -569,6 +569,14 @@ reinstalling beast and m5 on 2026-10-07, f3f19c0 → 9ea8476):
   An administrator prompt nobody can answer (a session that is not elevated and has no console) is skipped: the
   firewall rules and the portal's key that the install made stay. The firewall rules and the portal's ssh are kept
   as the install made them (`root.json` lists both); `--no-firewall` and `--no-ssh` leave them out.
+  **Adding the helpers to an install that lacks them** (w6665): a PC that joined with `-NoSsh` and had its prompt
+  declined has none (LothLaptop did). `--install-helpers` (`install.ps1 -Update -InstallHelpers`, ops_worker
+  `machine_update install_helpers`, which goes over the daemon's link) adds the firewall groups, the player-slot file
+  and the portal's ssh key as an install makes them. Its one administrator prompt goes to the PC's desktop even with no
+  console (the link's update runs in the person's session) and is waited for 5 minutes, so the PC's person approves it
+  there. Declined, unanswered or with no desktop, the update carries on without them, prints a `WARNING: install
+  helpers` line and leaves `root.json` as it was. The key step only writes `administrators_authorized_keys`; it does
+  not turn OpenSSH Server on. Windows only; `--no-firewall` or `--no-ssh` still leaves that one out.
 - **On a Mac, the PATH keeps its order.** The new LaunchAgent plist keeps the old plist's PATH entries first, in their
   order, and adds only folders that are new. m5's `~/.unity/bin` had moved to the end. On Windows the task carries no
   environment of its own (its XML has a user and an action only), so there is nothing there to keep. The task's user
