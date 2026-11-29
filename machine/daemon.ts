@@ -376,7 +376,7 @@ export interface DaemonConfig {
   /**
    * w6547: what the low first step of a clean-up does with an idle FFU runner's settled job folders (server/installLeftovers.ts
    * runnerFirstMode): "on" (the default when unset) takes them, "warn" only lists them in the log, "off" leaves them to the
-   * full low pass. The switch back with nobody at the machine; read at each first step, said once at the daemon's start.
+   * full low pass. The switch back with nobody at the machine; read once at the daemon's start (a change takes effect at its next start or update) and said in its start line.
    */
   runnerFirstMode?: 'off' | 'warn' | 'on';
   /**
