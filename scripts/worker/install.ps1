@@ -40,8 +40,9 @@
   Whisper on this PC's GPU for the portal's mic (w615, docs/voice.md): a model name (large-v3-turbo) turns it on, off
   turns it off. Left out: a re-run keeps what the daemon has (a new install: off).
 .PARAMETER WorkerFence
-  With -Update (w5377): turn the worker write fence on or off, as ops_worker machine_update worker_fence does. On sets this
-  PC's daemon.json key (workerIntegrity: low, Low integrity level), off removes it. Left out: the install keeps what it has.
+  With -Update (w5377), or on a fresh install (w7001): turn the worker write fence on or off, as ops_worker machine_update
+  worker_fence does. On sets this PC's daemon.json key (workerIntegrity: low, Low integrity level), off removes it. Left
+  out: the install keeps what it has (a fresh install: off).
 .PARAMETER WorkerCaps
   With -Update (w5554, docs/worker-caps.md): set the per-worker memory, process and temp-disk caps' mode in daemon.json
   (workerCaps), as ops_worker machine_update worker_caps does: warn (the default when absent: measure and report only),
@@ -100,8 +101,10 @@
   in one administrator prompt on this PC's desktop, and asks again after a decline only when something new is missing;
   warn reports and changes nothing; off says nothing. Left out: the install keeps what it has.
 .PARAMETER MachineConfig
-  With -Update (w6949, docs/machine-config.md): set daemon.json's machineConfig, as ops_worker machine_update
-  machine_config does. warn (the default) reports where daemon.json is off this machine's config file and changes nothing;
+  With -Update (w6949, docs/machine-config.md), or on a fresh install (w7001): set daemon.json's machineConfig, as
+  ops_worker machine_update machine_config does. A fresh install with enforce and -WorkerFence on writes this machine's
+  config file's chosen keys into the new daemon.json; if the daemon then does not connect, it puts daemon.json back
+  without them, with warn. warn (the default) reports where daemon.json is off this machine's config file and changes nothing;
   enforce has every update take the file's chosen keys and write the file back, only with the worker fence on and the file
   owned by an administrator, SYSTEM or the task's user. Left out: the install keeps what it has.
 .PARAMETER DaemonTmpdir
@@ -413,6 +416,9 @@ if ($ClaudeConfigDir) { $argv += @('--claude-config-dir', $ClaudeConfigDir) }
 if ($FirewallSuffix) { $argv += @('--firewall-suffix', $FirewallSuffix) }
 if ($NoFirewall) { $argv += '--no-firewall' }
 if ($NoCleanup) { $argv += '--no-cleanup' }
+# w7001 (docs/machine-config.md): a fresh install's own fence and machine config switch.
+if ($WorkerFence) { $argv += @('--worker-fence', $WorkerFence) }
+if ($MachineConfig) { $argv += @('--machine-config', $MachineConfig) }
 if ($AbsoluteWorktrees) { $argv += '--absolute-worktrees' }
 if ($UnitySlotsDir) { $argv += @('--unity-slots-dir', $UnitySlotsDir) }
 if ($SshHost) { $argv += @('--ssh-host', $SshHost) }
