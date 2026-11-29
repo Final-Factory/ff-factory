@@ -538,7 +538,17 @@ test("tools.sh ff_place_agent_python: a dry or no-place run moves and removes no
     // Agents run it from their own PATH, which ps does not show (w7110 review): retired first, removed a grace later.
     assert.ok(fs.existsSync(other) && /^\d+$/.test(fs.readFileSync(path.join(other, '.ff-retired'), 'utf8').trim()), 'the other version is retired, not removed');
     assert.match(r.out, /is retired/);
-    fs.writeFileSync(path.join(other, '.ff-retired'), `${Math.floor(Date.now() / 1000) - 8 * 86400}\n`);
+    // w7119 review: a grace that is not a number still waits, a mark in the future counts as now, and the current
+    // folder's own mark (a pin rolled back to a retired version) is cleared.
+    const nowS = Math.floor(Date.now() / 1000);
+    fs.writeFileSync(path.join(other, '.ff-retired'), `${nowS + 30 * 86400}\n`);
+    fs.writeFileSync(path.join(dir, '.ff-retired'), `${nowS - 30 * 86400}\n`);
+    const odd = place(root, { TMPDIR: tmp, FF_AGENT_PYTHON_GRACE: '7d' }, 'ff_place_agent_python');
+    assert.equal(odd.rc, 0, odd.out);
+    assert.ok(fs.existsSync(other), 'a grace of 7d is not none: the other version stays');
+    assert.ok(Number(fs.readFileSync(path.join(other, '.ff-retired'), 'utf8').trim()) <= nowS + 60, 'a future mark becomes now');
+    assert.ok(!fs.existsSync(path.join(dir, '.ff-retired')), 'the current folder carries no mark');
+    fs.writeFileSync(path.join(other, '.ff-retired'), `${nowS - 8 * 86400}\n`);
     const later = place(root, { TMPDIR: tmp }, 'ff_place_agent_python');
     assert.equal(later.rc, 0, later.out);
     assert.ok(!fs.existsSync(other), 'removed once its grace is over');

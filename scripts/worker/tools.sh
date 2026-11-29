@@ -203,12 +203,16 @@ ff_dir_in_use() { # dir
 # running daemon's own node, and a folder on the daemon's PATH, stay until the next update after its reload.
 # GRACE (seconds, optional): for a folder agents run from their own PATH, which ff_dir_in_use cannot see (the agents'
 # python, w7110 review): the first update that finds another version marks it .ff-retired, and only one GRACE after that
-# mark removes it, so an agent started before the re-pin keeps its python until it has long finished.
+# mark removes it, so an agent started before the re-pin keeps its python until it has long finished. A GRACE that is not
+# a number counts as 7 days, never as none; the current folder's mark is cleared (a pin rolled back to a retired version
+# must not carry an old mark to the next re-pin), and a mark in the future counts as now (w7119 review).
 ff_pinned_prune() { # label dir version [grace]
   local label=$1 dir=$2 version=$3 grace=${4:-0} parent base prefix f since now
   parent=$(dirname "$dir") base=$(basename "$dir")
   prefix=${base%"$version"}
   [ "$prefix" != "$base" ] || return 0
+  case "$grace" in '' | *[!0-9]*) grace=604800 ;; esac
+  if [ "$grace" -gt 0 ] && [ -f "$dir/.ff-retired" ]; then rm -f "$dir/.ff-retired"; fi
   for f in "$parent/$prefix"*; do
     [ -d "$f" ] && [ ! -L "$f" ] || continue
     [ "$f" != "$dir" ] || continue
@@ -225,6 +229,7 @@ ff_pinned_prune() { # label dir version [grace]
         printf '%s\n' "$now" >"$f/.ff-retired" && ff_say "$label: $f (another version) is retired; an update $((grace / 86400)) days on removes it."
         continue ;;
       esac
+      if [ "$since" -gt "$now" ]; then printf '%s\n' "$now" >"$f/.ff-retired"; continue; fi
       if [ $((now - since)) -lt "$grace" ]; then continue; fi
     fi
     rm -rf "$f" && ff_say "$label: removed $f (another version)."
