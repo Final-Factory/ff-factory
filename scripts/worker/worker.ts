@@ -1811,12 +1811,23 @@ export async function runElevatedSteps(steps: ElevatedStep[], log: string): Prom
         if (r.code !== 0) throw new Error(`devdrive.ps1 exited ${r.code}: ${((r.stdout.split('\n').find((x) => x.startsWith('FAILED:')) ?? r.stderr) || r.stdout).trim().slice(-500)}`);
       } else if (s.kind === 'read-log-task') {
         // w6599: the read log's helper, run as SYSTEM from an admin-only folder (scripts/worker/readLogTask.ts).
-        const run = (cmd: string, args: string[]) => exec(cmd, args);
-        const lines =
-          s.action === 'add'
-            ? await installReadLogTask({ source: s.source!, sid: s.sid!, run, tmp: os.tmpdir(), build: (dir, source) => csHelper(dir, source, 'ffreadlog', "the read log's elevated helper", note) })
-            : await removeReadLogTask({ run });
-        for (const x of lines) note(x);
+        // Warn only, so never fatal: a step that fails says so and the install or update carries on (the daemon then runs
+        // its own child, and the next elevated update tries again). Windows PowerShell started from a pwsh 7 session takes
+        // pwsh's PSModulePath and cannot load its own modules (Add-Type, the ACLs: w6599's CI), so it goes without one.
+        const psPath = process.env.PSModulePath;
+        delete process.env.PSModulePath;
+        try {
+          const run = (cmd: string, args: string[]) => exec(cmd, args);
+          const lines =
+            s.action === 'add'
+              ? await installReadLogTask({ source: s.source!, sid: s.sid!, run, tmp: os.tmpdir(), build: (dir, source) => csHelper(dir, source, 'ffreadlog', "the read log's elevated helper", note) })
+              : await removeReadLogTask({ run });
+          for (const x of lines) note(x);
+        } catch (e) {
+          note(`WARNING: the read log's elevated helper (w6599) was not set up: ${(e as Error).message}. The read log stays warn only; the daemon tries its own helper, and the next install or elevated update tries this again.`);
+        } finally {
+          if (psPath !== undefined) process.env.PSModulePath = psPath;
+        }
       } else {
         note(`The portal's ssh key: removed ${revokeIn(s.file, s.blob)} line(s) from ${s.file}.`);
       }

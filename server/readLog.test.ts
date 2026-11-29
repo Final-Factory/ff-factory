@@ -299,7 +299,7 @@ test('w6599: the elevated helper\'s --serve relays the real helper over its pipe
   fs.writeFileSync(outside, 'x');
   const exe = csHelper(appDir, path.join(import.meta.dirname, '..', 'machine', 'winReadLog.cs'), 'ffreadlog', 'read log test', (l) => t.diagnostic(l));
   assert.ok(exe, 'the helper builds with Add-Type');
-  const sid = /S-1-\d+(-\d+)+/.exec(spawnSync('whoami.exe', ['/user', '/fo', 'csv', '/nh'], { encoding: 'utf8' }).stdout)?.[0];
+  const sid = /S-1-\d+(-\d+)+/.exec(spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', '[Security.Principal.WindowsIdentity]::GetCurrent().User.Value'], { encoding: 'utf8' }).stdout)?.[0];
   assert.ok(sid, 'whoami gives this account\'s SID');
   // the task's command line, run here as this account (an administrator on CI) instead of SYSTEM
   const session = 'ffw-readlog-test2';

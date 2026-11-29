@@ -95,21 +95,28 @@ export const READ_LOG_DIR_SDDL = 'O:BAG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(
  */
 export function readLogTaskPrepPs(dir: string): string {
   const q = dir.replace(/'/g, "''");
+  // .NET only, no cmdlet: Windows PowerShell started from a pwsh 7 session inherits its PSModulePath and cannot load
+  // Microsoft.PowerShell.Security or .Management (measured, w6599's Windows CI: "Set-Acl ... CouldNotAutoloadMatchingModule").
   return `$ErrorActionPreference = 'Stop'
 $d = '${q}'
 $ok = @('S-1-5-32-544', 'S-1-5-18')
-if (Test-Path -LiteralPath $d) {
-  $items = @(Get-Item -LiteralPath $d -Force) + @(Get-ChildItem -LiteralPath $d -Recurse -Force)
-  foreach ($i in $items) {
-    if ($i.Attributes -band [IO.FileAttributes]::ReparsePoint) { "FFW-REFUSED $($i.FullName) is a link"; exit 3 }
-    $o = (Get-Acl -LiteralPath $i.FullName).GetOwner([Security.Principal.SecurityIdentifier]).Value
-    if ($ok -notcontains $o) { "FFW-REFUSED $($i.FullName) is owned by $o, not Administrators or SYSTEM"; exit 3 }
-  }
-  if ($items.Count -gt 1) { & icacls.exe $d /reset /T /C /Q | Out-Null }
-} else { New-Item -ItemType Directory -Path $d | Out-Null }
+$sidType = [Security.Principal.SecurityIdentifier]
+function Check([IO.FileSystemInfo]$i) {
+  if ($i.Attributes -band [IO.FileAttributes]::ReparsePoint) { "FFW-REFUSED $($i.FullName) is a link"; exit 3 }
+  $o = $i.GetAccessControl([Security.AccessControl.AccessControlSections]::Owner).GetOwner($sidType).Value
+  if ($ok -notcontains $o) { "FFW-REFUSED $($i.FullName) is owned by $o, not Administrators or SYSTEM"; exit 3 }
+  if ($i -is [IO.DirectoryInfo]) { foreach ($c in $i.GetFileSystemInfos()) { Check $c } }
+}
+$di = New-Object IO.DirectoryInfo $d
+if ($di.Exists -or [IO.File]::Exists($d)) {
+  if (-not $di.Exists) { "FFW-REFUSED $d is a file"; exit 3 }
+  Check $di
+  if ($di.GetFileSystemInfos().Count -gt 0) { & icacls.exe $d /reset /T /C /Q | Out-Null }
+} else { [void][IO.Directory]::CreateDirectory($d) }
 $a = New-Object Security.AccessControl.DirectorySecurity
 $a.SetSecurityDescriptorSddlForm('${READ_LOG_DIR_SDDL}')
-Set-Acl -LiteralPath $d -AclObject $a
+$di = New-Object IO.DirectoryInfo $d
+$di.SetAccessControl($a)
 "FFW-READY $d"
 `;
 }
