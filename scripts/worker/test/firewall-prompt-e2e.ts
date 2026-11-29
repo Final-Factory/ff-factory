@@ -70,7 +70,7 @@ console.log(ps(`& ${q(firewall)} -Root ${q(players)} -Pairs 1 -UnityExe ${q(edit
 
 const rulesOf = (exe: string) =>
   ps(`@(Get-NetFirewallApplicationFilter -Program ${q(exe)} -ErrorAction SilentlyContinue | Get-NetFirewallRule -ErrorAction SilentlyContinue | ForEach-Object {
-  "$($_.Direction)|$($_.Action)|$((($_ | Get-NetFirewallAddressFilter).RemoteAddress | ForEach-Object { [string]$_ } | Sort-Object) -join ',')|$($_.Group)|$($_.DisplayName)" })`)
+  "$($_.Direction)|$($_.Action)|$((($_ | Get-NetFirewallAddressFilter).RemoteAddress | ForEach-Object { [string]$_ }) -join ',')|$($_.Group)|$($_.DisplayName)" })`)
     .split(/\r?\n/)
     .filter(Boolean);
 const HOME = ['100.64.0.0/255.192.0.0', 'LocalSubnet', 'fd7a:115c:a1e0::/48'].sort().join(',');
@@ -79,7 +79,7 @@ for (const e of [...slots, editor]) {
   const ours = before.get(e)!.filter((r) => r.split('|')[3].endsWith(SUFFIX));
   const inbound = ours.filter((r) => r.startsWith('Inbound|'));
   const outbound = ours.filter((r) => r.startsWith('Outbound|'));
-  check(inbound.length === (e === editor ? 2 : 1) && inbound.every((r) => r.split('|')[2] === HOME), `1. ${path.basename(path.dirname(path.dirname(e)))} inbound from the tailnet and LocalSubnet`, inbound.join(' ; '));
+  check(inbound.length === (e === editor ? 2 : 1) && inbound.every((r) => r.split('|')[2].split(',').sort().join(',') === HOME), `1. ${path.basename(path.dirname(path.dirname(e)))} inbound from the tailnet and LocalSubnet`, inbound.join(' ; '));
   if (e === editor) check(outbound.length === 2 && outbound.every((r) => r.split('|')[2] === 'Any'), '1. the editor\'s outbound from any address', outbound.join(' ; '));
 }
 check(!before.get(slots[1])!.some((r) => r.endsWith('|finalfactory')), "2. the prompt's any-address rule on slot1-1 is gone", before.get(slots[1])!.join(' ; '));
