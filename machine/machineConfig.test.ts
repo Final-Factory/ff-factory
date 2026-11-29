@@ -9,6 +9,7 @@ import {
   DERIVED_DAEMON_KEYS,
   PORTAL_CONFIG_KEYS,
   SECRET_DAEMON_KEYS,
+  SWITCH_DAEMON_KEYS,
   SYSTEM_SETTINGS_HOLDS,
   daemonConfigDrift,
   driftOutsideConfig,
@@ -36,14 +37,14 @@ test('w6949: the config lives at each OS\'s place for a program\'s config, outsi
   assert.equal(machineConfigPath('linux', { XDG_CONFIG_HOME: 'rel' }, '/home/x'), '/home/x/.config/finalfactory/machine.json');
 });
 
-test('w6949: every DaemonConfig key is in exactly one of the config, derived and secret lists', () => {
+test('w6949: every DaemonConfig key is in exactly one of the config, derived, secret and switch lists', () => {
   const src = fs.readFileSync(new URL('./daemon.ts', import.meta.url), 'utf8');
   const start = src.indexOf('interface DaemonConfig {');
   const body = src.slice(start, src.indexOf('\n}', start));
   const keys = [...body.matchAll(/^ {2}(?:readonly )?([A-Za-z_$][\w$]*)\??:/gm)].map((m) => m[1]);
   assert.ok(keys.length > 40, `read ${keys.length} keys`);
-  const lists = [...CONFIG_DAEMON_KEYS, ...DERIVED_DAEMON_KEYS, ...SECRET_DAEMON_KEYS];
-  for (const k of keys) assert.equal(lists.filter((x) => x === k).length, 1, `DaemonConfig.${k}: add it to the config, derived or secret keys`);
+  const lists = [...CONFIG_DAEMON_KEYS, ...DERIVED_DAEMON_KEYS, ...SECRET_DAEMON_KEYS, ...SWITCH_DAEMON_KEYS];
+  for (const k of keys) assert.equal(lists.filter((x) => x === k).length, 1, `DaemonConfig.${k}: add it to the config, derived, secret or switch keys`);
   for (const k of lists) assert.ok(keys.includes(k), `${k} is no DaemonConfig key`);  // The three lists partition the baseline's two exactly (w6950 review F4: no key is "derived" by default).
   assert.deepEqual([...lists].sort(), [...FEATURE_KEYS, ...NON_FEATURE_KEYS].sort());
 });
