@@ -173,7 +173,8 @@ test('w6998: the temp folder is packed without its clones and caches, as a .tar.
   const out = path.join(root, 'x');
   fs.mkdirSync(out);
   const { spawnSync } = await import('node:child_process');
-  const t = spawnSync('tar', ['-xzf', tgz, '-C', out], { encoding: 'utf8' });
+  // From the archive's folder with relative names: Git Bash's GNU tar reads C:\... as a remote host C (w6998, lothdesktop).
+  const t = spawnSync('tar', ['-xzf', path.relative(root, tgz), '-C', 'x'], { encoding: 'utf8', cwd: root });
   if (!t.error) {
     assert.equal(t.status, 0, t.stderr);
     assert.equal(fs.readFileSync(path.join(out, 'notes.md'), 'utf8'), 'n');
@@ -190,7 +191,7 @@ test('w6998: packTar writes long names a tar reads', async () => {
   const out = path.join(root, 'a.tar.gz');
   await packTar(path.join(root, 'src'), [{ rel }], out);
   const { spawnSync } = await import('node:child_process');
-  const t = spawnSync('tar', ['-tzf', out], { encoding: 'utf8' });
+  const t = spawnSync('tar', ['-tzf', 'a.tar.gz'], { encoding: 'utf8', cwd: root });
   if (!t.error) assert.equal(t.status, 0, t.stderr);
   if (!t.error) assert.ok(t.stdout.split(/\r?\n/).includes(rel), t.stdout);
   fs.rmSync(root, { recursive: true, force: true });
