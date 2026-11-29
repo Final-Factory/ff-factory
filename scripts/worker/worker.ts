@@ -3188,7 +3188,7 @@ export function machineConfigWrite(file: string, c: MachineConfigConverge, after
   const { config, secretOnly } = machineConfigAfter(c.base, after);
   let wrote: boolean;
   try {
-    wrote = writeMachineConfigFile(file, config);
+    wrote = writeMachineConfigFile(file, config, { always: c.seeded });
   } catch (e) {
     return [`WARNING: machine config (w6949, enforce): ${file} was not written (${(e as Error).message.split(/\r?\n/)[0]}); daemon.json stays as the update wrote it.`];
   }

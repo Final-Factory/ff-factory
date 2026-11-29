@@ -140,6 +140,9 @@ test('w6949: drift between machines of an OS that the config does not hold is na
   ];
   assert.deepEqual(driftOutsideConfig('beast', drifts), ['tool.python']);
   assert.deepEqual(driftOutsideConfig('m5', drifts), []);
+  // w7038: the enforce switch differs per machine on purpose (machine_update sets it, never the file).
+  const sw = [{ key: 'flag.machineConfig', values: [{ value: 'enforce', machines: ['lothdesktop'] }, { value: 'unset', machines: ['beast'] }] }] as never;
+  assert.deepEqual(driftOutsideConfig('lothdesktop', sw), []);
 });
 
 test('w6949: the report is kept within bounds and drops a portal section with a secret', () => {

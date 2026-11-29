@@ -1,7 +1,8 @@
 // w7038: an enforcing update writes the machine config file after the new daemon is up (scripts/worker/worker.ts
 // machineConfigWrite), so the hello's report was from before the write and list_machines said "no config file yet" on
 // LothDesktop until the next reconnect. The daemon sends the report again when it changes. A real daemon in this process
-// (server/testMachine.ts) linked to a MachineManager; its report read is replaced, so no real machine.json is read.
+// (server/testMachine.ts) linked to a MachineManager. Its hello reads this host's real machine.json (whatever it holds);
+// the read is replaced after the hello, and each wait names the test's own path, so a host's file cannot pass it.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -38,7 +39,7 @@ test('w7038: a changed machine config report reaches the portal without a reconn
     store.flush();
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
   });
-  // Before the daemon starts: its hello carries this report too.
+  // After the hello (the daemon is made in connect): its later reads are the test's.
   const patch = () => {
     const d = pc.daemon as unknown as { machineConfigReport(): MachineConfigReport | undefined; send(m: { type: string }): void };
     d.machineConfigReport = () => report;
@@ -57,7 +58,7 @@ test('w7038: a changed machine config report reaches the portal without a reconn
   // The first enforcing update wrote the file: the next look sends it.
   report = { path: file, state: 'ok', daemon: [], unknown: [] };
   d.sendMachineConfig();
-  await until('the new report on the portal', () => onPortal()?.state === 'ok');
+  await until('the new report on the portal', () => onPortal()?.path === file && onPortal()?.state === 'ok');
   assert.equal(onPortal()?.path, file);
   assert.deepEqual(sent, ['machine_config']);
   // Unchanged: nothing goes.
@@ -67,6 +68,10 @@ test('w7038: a changed machine config report reaches the portal without a reconn
   report = undefined;
   d.sendMachineConfig();
   assert.deepEqual(sent, ['machine_config']);
+  assert.equal(onPortal()?.state, 'ok');
+  // A malformed report from a daemon: the portal keeps the last.
+  (machines as unknown as { onMessage(id: string, m: unknown): void }).onMessage('pc', { type: 'machine_config', report: { state: 'nonsense' } });
+  assert.equal(onPortal()?.path, file);
   assert.equal(onPortal()?.state, 'ok');
   // A daemon.json key off the config later: sent again.
   report = { path: file, state: 'ok', daemon: ['sandboxIdleStopMinutes: config 4, daemon.json 6'], unknown: [] };

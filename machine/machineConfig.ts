@@ -108,13 +108,13 @@ export function windowsOwnerProblem(out: string, trustedSids: string[] = []): st
 
 /**
  * Writes the file whole (a temp file renamed over it), its folder made first; on macOS and Linux writable by its owner only.
- * A file already holding these bytes is left alone, so its modified time says when a value last changed (w7038). Returns
- * whether it wrote.
+ * A file already holding these bytes is left alone (unless `always`: a seed, whose owner was never checked), so its
+ * modified time says when its bytes last changed (w7038). Returns whether it wrote.
  */
-export function writeMachineConfigFile(file: string, config: MachineConfig): boolean {
+export function writeMachineConfigFile(file: string, config: MachineConfig, o: { always?: boolean } = {}): boolean {
   const text = `${JSON.stringify(config, null, 2)}\n`;
   try {
-    if (fs.readFileSync(file, 'utf8') === text) return false;
+    if (!o.always && fs.readFileSync(file, 'utf8') === text) return false;
   } catch {
     // missing or unreadable: written below
   }

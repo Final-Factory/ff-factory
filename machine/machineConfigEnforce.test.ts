@@ -167,6 +167,13 @@ test('w7038: a file already holding the same bytes is not rewritten, so its modi
     assert.match(machineConfigWrite(file, again, moved)[0], /written from daemon\.json/);
     assert.notEqual(fs.statSync(file).mtimeMs, old.getTime());
     assert.equal(writeMachineConfigFile(file, JSON.parse(fs.readFileSync(file, 'utf8'))), false);
+    // A seed (there was no file when the update read it) is written even over the same bytes: that file's owner was never
+    // checked (w7038 review F5).
+    fs.utimesSync(file, old, old);
+    const seed = convergeDaemonConfig({ daemon: moved, id: 'm5', platform: 'linux', read: { state: 'missing' } });
+    assert.equal(seed.seeded, true);
+    assert.match(machineConfigWrite(file, seed, moved)[0], /written from daemon\.json/);
+    assert.notEqual(fs.statSync(file).mtimeMs, old.getTime());
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
