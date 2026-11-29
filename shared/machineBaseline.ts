@@ -52,6 +52,7 @@ export const FEATURE_KEYS = [
   'liveRunGuard',
   'readLog',
   'slotFence',
+  'helperHeal',
   'editorGitPackages',
   'longRuns',
   'sandboxCacheTrim',

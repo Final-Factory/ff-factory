@@ -10,7 +10,10 @@ import { agentNodeExe, agentNodePathDir } from '../server/agentNode.ts';
 import { featureFlags, versionOf, type MachineBaseline } from '../shared/machineBaseline.ts';
 import { pythonExe } from './benchQueue.ts';
 import { trustedPython } from './evidenceGate.ts';
-import { installHelpersOf } from './installSsh.ts';
+import { readHelperBaseline } from './helperBaseline.ts';
+import { installHasSsh, installHelpersOf } from './installSsh.ts';
+import { readJson } from './selfUpdate.ts';
+import { LOCAL, failureDetail, psScript } from '../server/machineDeployWin.ts';
 
 export type ProbeRun = (cmd: string, args: string[], o: { timeoutMs: number }) => Promise<{ code: number; stdout: string; stderr: string }>;
 
@@ -60,9 +63,29 @@ function daemonPythonCommand(appDir: string, root: string | undefined, platform:
   return ['', [/Microsoft Store app execution alias/.test(t.error) ? STORE_ALIAS_ONLY : 'missing']];
 }
 
-/** Runs each tool's --version (in parallel, 15 s each) and reads the daemon's feature keys. */
-export async function probeBaseline(o: { run: ProbeRun; cfg: Record<string, unknown>; root?: string; appDir?: string; home?: string; claude?: string; platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; exists?: (p: string) => boolean }): Promise<MachineBaseline> {
+/** A local PowerShell script's output; throws when it fails (the helper baseline's read, 60 s). */
+async function localPs(script: string): Promise<string> {
+  const r = await psScript(LOCAL, script, { timeoutMs: 60_000 });
+  if (r.code !== 0) throw new Error(failureDetail(r));
+  return r.stdout;
+}
+
+/**
+ * The install.* flags (w6913): on Windows the helper baseline as the machine has it (machine/helperBaseline.ts: the
+ * firewall rules, the slot config, the portal's key where an sshd runs), read unelevated; elsewhere root.json's record
+ * (installHelpersOf). Empty without a readable root.json.
+ */
+export async function installFlags(root: string | undefined, platform: NodeJS.Platform, ps: (script: string) => Promise<string>, env?: NodeJS.ProcessEnv): Promise<Record<string, string>> {
+  if (platform !== 'win32' || !root) return installHelpersOf(root);
+  const m = readJson<{ slots?: unknown; firewallSuffix?: unknown }>(path.join(root, 'root.json'));
+  if (!m || typeof m.slots !== 'number') return {};
+  return readHelperBaseline({ root, pairs: m.slots, key: installHasSsh(root) === true, ps, platform, ...(typeof m.firewallSuffix === 'string' && m.firewallSuffix ? { suffix: m.firewallSuffix } : {}), ...(env ? { env } : {}) });
+}
+
+/** Runs each tool's --version (in parallel, 15 s each) and reads the daemon's feature keys and the install's helpers. */
+export async function probeBaseline(o: { run: ProbeRun; cfg: Record<string, unknown>; root?: string; appDir?: string; home?: string; claude?: string; platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; exists?: (p: string) => boolean; ps?: (script: string) => Promise<string> }): Promise<MachineBaseline> {
   const cmds = toolCommands(o);
+  const helpers = installFlags(o.root, o.platform ?? process.platform, o.ps ?? localPs, o.env).catch(() => ({}) as Record<string, string>);
   const entries = await Promise.all(
     Object.entries(cmds).map(async ([name, [cmd, args]]) => {
       // No command: the tool is known missing without running anything, and its one argument says how (daemonPythonCommand).
@@ -73,5 +96,5 @@ export async function probeBaseline(o: { run: ProbeRun; cfg: Record<string, unkn
       return [name, /ENOENT|not found|not recognized/i.test(why) || (r.code === -1 && !why) ? 'missing' : `failed (exit ${r.code})`] as const;
     }),
   );
-  return { tools: { daemonNode: versionOf(process.version), ...Object.fromEntries(entries) }, flags: { ...featureFlags(o.cfg, { root: o.root, home: o.home }), ...installHelpersOf(o.root) } };
+  return { tools: { daemonNode: versionOf(process.version), ...Object.fromEntries(entries) }, flags: { ...featureFlags(o.cfg, { root: o.root, home: o.home }), ...(await helpers) } };
 }

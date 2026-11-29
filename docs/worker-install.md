@@ -52,7 +52,7 @@ MCP-for-Unity editor plugin), Unity's caches, logs and licence (`%LOCALAPPDATA%\
 | What | Windows | macOS |
 |---|---|---|
 | The service | scheduled task `FFFactoryDaemon` (at logon, the user's interactive session, not elevated) | LaunchAgent `com.fffactory.daemon` (`~/Library/LaunchAgents`); on Linux the systemd user unit `~/.config/systemd/user/com.fffactory.daemon.service` |
-| Firewall rules | group "Final Factory player slots" (per slot exe path: in and out, TCP and UDP, every profile), group "Final Factory Unity editors" (each Unity editor the Hub has) and group "Final Factory agent node" (one inbound rule for `<root>\tools\node\node.exe`, the agents' node at its one fixed path, w1742, any protocol and port, from Tailscale only since w5581: [The agent node's firewall rule](#the-agent-nodes-firewall-rule-w5581)) and group "Final Factory ffu-server" (inbound TCP from Tailscale only for `ffu-server.exe` in each ffu slot's `target\debug`, `target\release` and `bin`, w5442; [ffu-sandboxes.md](ffu-sandboxes.md)); the step also deletes rules earlier prompts left for programs under `<root>\tmp` | none |
+| Firewall rules | group "Final Factory player slots" (one inbound rule per slot exe path, any protocol, every profile, any address), group "Final Factory Unity editors" (each Unity editor the Hub has: inbound and outbound, TCP and UDP, any address) and group "Final Factory agent node" (one inbound rule for `<root>\tools\node\node.exe`, the agents' node at its one fixed path, w1742, any protocol and port, from Tailscale only since w5581: [The agent node's firewall rule](#the-agent-nodes-firewall-rule-w5581)) and group "Final Factory ffu-server" (inbound TCP from Tailscale only for `ffu-server.exe` in each ffu slot's `target\debug`, `target\release` and `bin`, w5442; [ffu-sandboxes.md](ffu-sandboxes.md)); the step also deletes rules earlier prompts left for programs under `<root>\tmp` | none |
 | The slot config for scripts outside the daemon | `%ProgramData%\FinalFactory\player-slots.json` | `~/.config/finalfactory/player-slots.json` |
 | The Unity slots mailbox (`~/.ff-factory/unity-slots`, its standard place: no pointer is written, so the daemon, its agents and the nightly harness all use the same one, w469) | `%USERPROFILE%\.ff-factory\unity-slots` | `~/.ff-factory/unity-slots` |
 | The Dev Drive (w900, w1070) | the SYSTEM tasks `ffsb-helper-mount` (also at every boot), `-trim` and `-compact`, and their script in `%ProgramData%\ffsb-helpers`; the folder given at install, which keeps the drive's file and what starts before it (`devdrive.vhdx`, `devdrive.json`, `start-daemon.ps1`, `moved.json`) | none |
@@ -765,6 +765,32 @@ Tested: `server/agentTools.test.ts` (fake git and sh), and by hand on BEAST on 2
 kept a person's marker, a record set back to 1.29.19 was updated to 1.29.20, a stray file in the checkout gave
 `NOT PUBLISHED ... (1 path)` and exit 3, and `install.ps1 -Tools -Root <fake root>` ran the same (exit 0).
 
+
+### The helper baseline (w6913)
+
+lothsahn: "THere should be one installer that does all the things and it just works." What the installer's elevated step
+puts on a Windows worker outside its root (the firewall rules above, the slot config `%ProgramData%\FinalFactory\player-slots.json`,
+the portal's ssh key where an OpenSSH Server runs) is now read **from the machine itself**, unelevated, not from root.json:
+a join whose prompt was declined (it still exits 0, and root.json then lists groups that were never made), an update
+nobody could answer, a root move or a hand-made rule all leave root.json and the machine apart. machine/helperBaseline.ts
+reads it, and these say where a machine is off it, **warn only** (nothing is changed):
+
+- the daemon's hello: the machine baseline's `install.*` flags (`install.nodeRule` `tailnet`, `any address`, `missing`
+  or `unread`; `install.slotRules`, `install.ffuRules`, `install.unityRules` `ok` or `missing <n> of <m>`;
+  `install.slotFile` `ok`, `missing` or `stale`; `install.portalSsh` `ok`, `ok (no sshd)` or `missing (sshd runs, no key)`),
+  and list_machines' line `helpers off the baseline (w6913, warn only): ...`; baselineDrift compares them across the
+  Windows machines like every other flag (docs/machines.md, "Machine baseline");
+- every update, tools run, fresh install and join: `WARNING: helper baseline (w6913, warn only): ...`, or a line saying
+  it is as the installer gives it.
+
+daemon.json `helperHeal` (`ops_worker machine_update helper_heal off|warn|on`, `install.ps1 -Update -HelperHeal`) sets
+the update's and tools run's line: `warn` (unset) reports, `off` says nothing, `on` is the heal (one elevated prompt that
+puts back what is off), **not built yet**: it runs as warn until its own PR, which needs lothsahn's go (the lockout rule).
+The daemon's flags are reported whatever the setting. Mac and Linux have no helpers outside the root to read: their
+slot config and supervisor are rewritten by every install.
+
+Measured before this stage (registry read-backs, unelevated): BEAST (w6915), LothDesktop (w6916) and LothLaptop (w6912)
+all have the agent node's rule open to any address, so each reads `install.nodeRule any address`.
 
 ### The agent node's firewall rule (w5581)
 
