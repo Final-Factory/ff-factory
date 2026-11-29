@@ -353,15 +353,22 @@ test('machine: offline sessions show stopped and refuse messages; a reconnect re
   assert.equal(store.machines.get('mx')!.online, false);
   assert.equal(s.live, false);
   assert.ok(ended.includes(s.info.id), 'standing agents hear that the run ended');
-  assert.throws(() => sessions.send(s.info.id, 'two'), /machine mx is offline/);
+  // w7018: a stopped worker's message waits for its machine (message_agent refused so at least 16 times in a week).
+  sessions.send(s.info.id, 'two');
+  assert.deepEqual(sessions.queued().map((q) => [q.text, q.on]), [['two', 'machine']]);
+  assert.match(sessions.queued()[0].why, /machine mx is offline/);
+  // A standing agent's session is no worker: still refused at once.
+  const o = mm.createSession('mx', { kind: 'standing', title: 'o', permissionMode: 'default' });
+  assert.throws(() => sessions.send(o.info.id, 'hi'), /machine mx is offline/);
 
   daemon();
   await until('online again', () => mm.isOnline('mx') && mm.protocolOf('mx') !== undefined);
+  await until('the held message went', () => store.readTranscript(s.info.id).length === 4, 10_000);
   sessions.send(s.info.id, 'three');
-  await until('answered', () => store.readTranscript(s.info.id).length === 4);
+  await until('answered', () => store.readTranscript(s.info.id).length === 6);
   assert.deepEqual(
     store.readTranscript(s.info.id).map((e) => e.seq),
-    [1, 2, 3, 4],
+    [1, 2, 3, 4, 5, 6],
   );
 });
 
