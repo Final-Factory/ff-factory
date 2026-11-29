@@ -54,20 +54,52 @@ export function setOldInstallAside(root: string, kept: string[], stamp: string, 
   fs.mkdirSync(old, { recursive: true });
   const names = fs.readdirSync(root).filter((n) => n !== '.reinstall' && n !== 'root.json' && !kept.includes(n));
   const moved: string[] = [];
+  const code = (e: unknown) => (e as NodeJS.ErrnoException).code ?? (e as Error).message;
+  // Puts back every entry moved so far; one that will not move is named and the rest still go back (review r401 finding 3).
+  const undo = (why: string): never => {
+    const stuck: string[] = [];
+    for (const d of [...moved].reverse()) {
+      try {
+        rename(path.join(old, d), path.join(root, d));
+      } catch (e) {
+        stuck.push(`${d} (${code(e)})`);
+      }
+    }
+    if (stuck.length) throw new Error(`${why}; these did not come back and are in ${old}: ${stuck.join(', ')}`);
+    fs.rmSync(old, { recursive: true, force: true });
+    throw new Error(`${why} Nothing was changed; end it and run the reinstall again`);
+  };
   for (const n of names) {
     try {
       rename(path.join(root, n), path.join(old, n));
       moved.push(n);
     } catch (e) {
-      for (const d of moved.reverse()) rename(path.join(old, d), path.join(root, d));
-      fs.rmSync(old, { recursive: true, force: true });
-      throw new Error(`could not set ${path.join(root, n)} aside (${(e as NodeJS.ErrnoException).code ?? (e as Error).message}): a process holds a file in it? Nothing was changed; end it and run the reinstall again`);
+      undo(`could not set ${path.join(root, n)} aside (${code(e)}): a process holds a file in it?`);
     }
   }
   if (exists(path.join(root, 'root.json'))) fs.copyFileSync(path.join(root, 'root.json'), path.join(old, 'root.json'));
   if (moved.includes('daemon')) {
-    fs.mkdirSync(path.join(root, 'daemon'), { recursive: true });
-    for (const n of KEEP_IN_DAEMON) if (exists(path.join(old, 'daemon', n))) rename(path.join(old, 'daemon', n), path.join(root, 'daemon', n));
+    const back: string[] = [];
+    try {
+      fs.mkdirSync(path.join(root, 'daemon'), { recursive: true });
+      for (const n of KEEP_IN_DAEMON) {
+        if (!exists(path.join(old, 'daemon', n))) continue;
+        rename(path.join(old, 'daemon', n), path.join(root, 'daemon', n));
+        back.push(n);
+      }
+    } catch (e) {
+      // The pinned tools go back into the old daemon folder; the new folder goes only once empty (else undo names it).
+      let left = false;
+      for (const n of back) {
+        try {
+          rename(path.join(root, 'daemon', n), path.join(old, 'daemon', n));
+        } catch {
+          left = true;
+        }
+      }
+      if (!left) fs.rmSync(path.join(root, 'daemon'), { recursive: true, force: true });
+      undo(`could not move the pinned tools into the new daemon folder (${code(e)}).`);
+    }
   }
   return { root, keep, old, stamp, kept, moved };
 }

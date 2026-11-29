@@ -48,6 +48,33 @@ test('reinstall in place: the old install goes aside but the kept folders and th
   assert.deepEqual(leftoverAside(root), [], 'old-<stamp> is gone');
 });
 
+test('reinstall in place: a pinned tool that will not come back into the new daemon folder puts everything back (review r401 finding 3)', () => {
+  const root = oldInstall();
+  const before = fs.readdirSync(root).sort();
+  const flaky = (from: string, to: string) => {
+    if (from.endsWith(`${path.sep}daemon${path.sep}node-package`) && to.startsWith(path.join(root, 'daemon'))) throw Object.assign(new Error('busy'), { code: 'EBUSY' });
+    fs.renameSync(from, to);
+  };
+  assert.throws(() => setOldInstallAside(root, ['secrets', 'repo', 'tmp', '.reinstall'], 'S4', flaky), /pinned tools .*EBUSY.*Nothing was changed/);
+  assert.deepEqual(fs.readdirSync(root).filter((x) => x !== '.reinstall').sort(), before);
+  assert.equal(fs.readFileSync(path.join(root, 'daemon', 'daemon.json'), 'utf8'), '{"old":true}');
+  assert.ok(fs.existsSync(path.join(root, 'daemon', DAEMON_NODE_FOLDER, 'bin', 'node')), 'the pinned node is back in the old daemon folder');
+  assert.ok(fs.existsSync(path.join(root, 'daemon', 'node-package')));
+  assert.deepEqual(leftoverAside(root), []);
+});
+
+test('reinstall in place: an entry that will not come back while undoing is named, and the old install stays aside for a person', () => {
+  const root = oldInstall();
+  let n = 0;
+  const flaky = (from: string, to: string) => {
+    n++;
+    if (n === 2 || (from.includes('old-S5') && from.endsWith(`${path.sep}daemon`))) throw Object.assign(new Error('busy'), { code: 'EBUSY' });
+    fs.renameSync(from, to);
+  };
+  assert.throws(() => setOldInstallAside(root, ['secrets', 'repo', 'tmp', '.reinstall'], 'S5', flaky), /did not come back .*old-S5.*daemon \(EBUSY\)/);
+  assert.equal(leftoverAside(root).length, 1, 'old-<stamp> stays, holding what would not come back');
+});
+
 test('reinstall in place: an entry that will not move leaves nothing half done', () => {
   const root = oldInstall();
   const before = fs.readdirSync(root).sort();

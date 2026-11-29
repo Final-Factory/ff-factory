@@ -694,15 +694,19 @@ there). It is deleted once the key is placed; `--no-ssh` drops it.
 **`--reinstall` on Mac and Linux** (`worker.ts reinstall`, `scripts/worker/reinstallPosix.ts`; `join.sh --reinstall`,
 `install.sh --reinstall`). Windows' reinstall moves the root onto a Dev Drive (below); a Mac or Linux PC has none, so its
 reinstall makes the install again in place with the settings `daemon.json` holds (`planUpdate`, as an update reads them), its
-credential, `REINSTALL_KEEPS` (repo, secrets, nightly lab, temp and scratch folders) and the pinned node:
+credential, `REINSTALL_KEEPS` (repo, nightly lab, temp and scratch folders), `secrets` and the pinned node:
 
 1. It refuses, changing nothing, while an agent runs here (the portal is asked), a process other than the daemon names the
    root (Unity in a sandbox, a player, a shell), a sandbox holds unpushed or uncommitted work, it runs under the install's own
    daemon (an agent's shell; run it over ssh or from a terminal), or an earlier reinstall's `<root>/.reinstall/old-*` is still
    there. `--anchor` is Windows only.
-2. It holds the portal's redeploys, keeps the LaunchAgent's or unit's text and stops the daemon.
+2. It holds the portal's redeploys, keeps the LaunchAgent's or unit's text and stops the daemon. If the stop fails, nothing
+   has moved: the daemon is started again and it stops there.
 3. Every other entry of the root goes aside into `<root>/.reinstall/old-<stamp>` (renames on one volume; if one will not move,
-   the rest go back and it stops), and a fresh install runs.
+   or the pinned tools will not go into the new daemon folder, the rest go back and it stops; an entry that will not come back
+   is named and stays in `old-<stamp>`), and a fresh install runs.
+   From the stop to the end, a dropped ssh session (SIGHUP, then EPIPE on the output), Ctrl-C or SIGTERM does not end it
+   halfway: it says so and goes on, to finish or to put the old install back (review r401, w6922).
 4. Done: the old install is deleted. Failed: what the new one made goes, the old entries, root.json and the service file come
    back, the old daemon is started again, and it exits 2, so a machine nobody is at keeps working.
 

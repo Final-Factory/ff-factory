@@ -2770,59 +2770,82 @@ async function reinstallInPlace(l: Layout, m: Manifest, config: Record<string, u
     process.exitCode = 2;
     return false;
   }
-  const kept = [...REINSTALL_KEEPS, '.reinstall'];
-  say(`\nReinstalling ${l.root} in place (w6919). The old install goes aside in ${path.join(l.root, '.reinstall')} while the new one is made, and is deleted once it runs (it comes back if the new one fails): its daemon, its sandboxes (their work is on origin), its players' copies and caches. Kept: the settings in daemon.json, the credential, ${REINSTALL_KEEPS.join(', ')}, root.json and the pinned node.`);
+  // secrets stays too (review r401 finding 4): the credential and any token in it are not made again by every install.
+  const kept = [...REINSTALL_KEEPS, 'secrets', '.reinstall'];
+  say(`\nReinstalling ${l.root} in place (w6919). The old install goes aside in ${path.join(l.root, '.reinstall')} while the new one is made, and is deleted once it runs (it comes back if the new one fails): its daemon, its sandboxes (their work is on origin), its players' copies and caches. Kept: the settings in daemon.json, the credential, ${[...REINSTALL_KEEPS, 'secrets'].join(', ')}, root.json and the pinned node.`);
   const hold = await holdRedeploys(o.portalUrl, token);
   if (!hold.ok) say(`(${hold.error}; carrying on: no agent runs here)`);
   const home = os.homedir();
   const serviceFile = isLinux ? unitFile(home, service) : path.join(home, 'Library', 'LaunchAgents', `${service}.plist`);
   const serviceText = fs.existsSync(serviceFile) ? fs.readFileSync(serviceFile, 'utf8') : undefined;
   const start = () => bash('starting the old daemon again', `set -e\n${isLinux ? linuxReloadLines(service) : macReloadLines(`gui/${process.getuid?.()}`, service)}`, 2 * 60_000);
-  say('Stopping the old daemon...');
-  await bash(
-    'stopping the daemon',
-    isLinux ? linuxControlScript('stop', service, l.daemon) : `${macControlScript('stop', service, l.daemon)}i=0\nwhile launchctl print gui/$(id -u)/${service} >/dev/null 2>&1 && [ $i -lt 60 ]; do sleep 1; i=$((i+1)); done\n`,
-    2 * 60_000,
-  );
-  let aside: ReturnType<typeof setOldInstallAside>;
+  // Review r401 finding 1: from the stop to the end, a dropped ssh session (SIGHUP, then EPIPE on the next line said), a
+  // Ctrl-C or a TERM must not kill this process with the old install aside and the daemon stopped: the signals are only
+  // said, output errors are dropped, and the run goes on to finish or to put the old install back (a child it was running
+  // when the signal came fails, which puts it back).
+  const onSignal = (sig: NodeJS.Signals) => say(`(${sig}: a reinstall is not stopped halfway; it finishes, or puts the old install back and starts its daemon)`);
+  const signals: NodeJS.Signals[] = ['SIGHUP', 'SIGINT', 'SIGTERM'];
+  const dropped = () => {};
+  for (const sig of signals) process.on(sig, onSignal);
+  process.stdout.on('error', dropped);
+  process.stderr.on('error', dropped);
   try {
-    aside = setOldInstallAside(l.root, kept, new Date().toISOString().replace(/[:.]/g, '-'));
-  } catch (e) {
-    await start().catch((x: Error) => say(`WARNING: could not start the old daemon again: ${x.message}`));
-    throw e;
-  }
-  say(`The old install is aside in ${aside.old} (${aside.moved.join(', ')}).`);
-  let ok = false;
-  let err: unknown;
-  try {
-    ok = await install({ ...o, inPlaceReinstall: true });
-  } catch (e) {
-    err = e;
-  }
-  if (ok) {
-    say(`The new install runs: deleting the old one (${aside.old})...`);
-    fs.rmSync(aside.old, { recursive: true, force: true });
+    say('Stopping the old daemon...');
     try {
-      fs.rmdirSync(aside.keep);
-    } catch {
-      /* something else there: left */
+      await bash(
+        'stopping the daemon',
+        isLinux ? linuxControlScript('stop', service, l.daemon) : `${macControlScript('stop', service, l.daemon)}i=0\nwhile launchctl print gui/$(id -u)/${service} >/dev/null 2>&1 && [ $i -lt 60 ]; do sleep 1; i=$((i+1)); done\n`,
+        2 * 60_000,
+      );
+    } catch (e) {
+      // Review r401 finding 2: nothing has moved yet; the daemon is started again (it may be half stopped) and nothing changes.
+      await start().catch((x: Error) => say(`WARNING: could not start the old daemon again: ${x.message}`));
+      throw new Error(`the old daemon did not stop (${(e as Error).message}); nothing was moved, and the daemon was started again`);
     }
-    if (fs.existsSync(path.join(l.repo, 'HEAD'))) await exec('git', ['-C', l.repo, 'worktree', 'prune'], { timeoutMs: 5 * 60_000 });
-    return true;
+    let aside: ReturnType<typeof setOldInstallAside>;
+    try {
+      aside = setOldInstallAside(l.root, kept, new Date().toISOString().replace(/[:.]/g, '-'));
+    } catch (e) {
+      await start().catch((x: Error) => say(`WARNING: could not start the old daemon again: ${x.message}`));
+      throw e;
+    }
+    say(`The old install is aside in ${aside.old} (${aside.moved.join(', ')}).`);
+    let ok = false;
+    let err: unknown;
+    try {
+      ok = await install({ ...o, inPlaceReinstall: true });
+    } catch (e) {
+      err = e;
+    }
+    if (ok) {
+      say(`The new install runs: deleting the old one (${aside.old})...`);
+      fs.rmSync(aside.old, { recursive: true, force: true });
+      try {
+        fs.rmdirSync(aside.keep);
+      } catch {
+        /* something else there: left */
+      }
+      if (fs.existsSync(path.join(l.repo, 'HEAD'))) await exec('git', ['-C', l.repo, 'worktree', 'prune'], { timeoutMs: 5 * 60_000 });
+      return true;
+    }
+    say(`\nThe new install did not finish${err ? ` (${(err as Error).message})` : ''}: putting the old one back...`);
+    await bash('stopping the new daemon', isLinux ? linuxControlScript('stop', service, l.daemon) : macControlScript('stop', service, l.daemon), 2 * 60_000).catch(() => '');
+    const back = putOldInstallBack(aside);
+    if (serviceText !== undefined) fs.writeFileSync(serviceFile, serviceText);
+    if (back.errors.length) say(`WARNING: these would not move back (the rest did): ${back.errors.join('; ')}`);
+    else fs.rmSync(back.failed, { recursive: true, force: true });
+    await start().then(
+      () => say(`The old install is back in ${l.root} and its daemon started.`),
+      (x: Error) => say(`WARNING: the old install is back in ${l.root}, but its daemon did not start: ${x.message}`),
+    );
+    process.exitCode = 2;
+    if (err) throw err;
+    return false;
+  } finally {
+    for (const sig of signals) process.off(sig, onSignal);
+    process.stdout.off('error', dropped);
+    process.stderr.off('error', dropped);
   }
-  say(`\nThe new install did not finish${err ? ` (${(err as Error).message})` : ''}: putting the old one back...`);
-  await bash('stopping the new daemon', isLinux ? linuxControlScript('stop', service, l.daemon) : macControlScript('stop', service, l.daemon), 2 * 60_000).catch(() => '');
-  const back = putOldInstallBack(aside);
-  if (serviceText !== undefined) fs.writeFileSync(serviceFile, serviceText);
-  if (back.errors.length) say(`WARNING: these would not move back (the rest did): ${back.errors.join('; ')}`);
-  else fs.rmSync(back.failed, { recursive: true, force: true });
-  await start().then(
-    () => say(`The old install is back in ${l.root} and its daemon started.`),
-    (x: Error) => say(`WARNING: the old install is back in ${l.root}, but its daemon did not start: ${x.message}`),
-  );
-  process.exitCode = 2;
-  if (err) throw err;
-  return false;
 }
 
 /** Whether one of `pid`'s ancestors' command lines matches (this runs under the install's daemon). Exported for tests. */

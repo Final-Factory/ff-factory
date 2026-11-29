@@ -45,6 +45,7 @@ export const FEATURE_KEYS = [
   'runnerPriority',
   'runnerOwnership',
   'ciHookRefresh',
+  'licenseClientHeal',
   'pathFence',
   'storeLock',
   'sharedLock',
