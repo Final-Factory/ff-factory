@@ -38,6 +38,7 @@ import { MEDIUM_AGENT_VAR } from './mediumFolders.ts';
 import type { FfuSlotsReport, FfuSlotView } from '../shared/types.ts';
 import { workerCargoHome } from './sharedCaches.ts';
 import { guardRemoteSync } from '../server/remoteGuard.ts';
+import { checkoutPin, readPinEnv } from '../server/checkoutPin.ts';
 import { isMainModule } from './isMain.ts';
 
 export const FFU_REMOTE = 'https://github.com/Final-Factory/ffu.git';
@@ -136,7 +137,8 @@ export interface FfuSlotDeps {
   /** w6803: who a rescue commit is made as (rescueIdentity); absent: RESCUE_GIT_IDENTITY. */
   identity?: { name: string; email: string };
   now: () => number;
-  git: (args: string[], cwd?: string) => Ran;
+  /** `env` is added to the run's own (w7089: the pin of a slot's checkout to its own work tree and git folder). */
+  git: (args: string[], cwd?: string, env?: NodeJS.ProcessEnv) => Ran;
   freeGB: (dir: string) => number | undefined;
   write: (s: string) => void;
   say: (s: string) => void;
@@ -383,10 +385,12 @@ export function checkoutWork(d: FfuSlotDeps, id: string): string | undefined {
   const wt = slotCheckout(d.root, id);
   if (!fs.existsSync(wt)) return undefined;
   // --no-optional-locks: a plain status rewrites the index, which slotLastUsed reads as the holder's own use (w5885)
-  const st = d.git(['--no-optional-locks', 'status', '--porcelain', '--untracked-files=normal'], wt);
+  // w7089: in its own work tree and git folder, not one its config names (server/checkoutPin.ts).
+  const pin = readPinEnv({ dir: wt, commonDir: repoDir(d.root) });
+  const st = d.git(['--no-optional-locks', 'status', '--porcelain', '--untracked-files=normal'], wt, pin);
   if (st.code !== 0) return `its checkout cannot be read (git status: ${st.err.trim().slice(0, 160)})`;
   if (st.out.trim()) return `its checkout has ${st.out.trim().split('\n').length} uncommitted change(s)`;
-  const ahead = d.git(['log', '--oneline', '-n', '1', 'HEAD', '--not', '--remotes'], wt);
+  const ahead = d.git(['log', '--oneline', '-n', '1', 'HEAD', '--not', '--remotes'], wt, pin);
   if (ahead.code !== 0) return `its commits cannot be read (git log: ${ahead.err.trim().slice(0, 160)})`;
   if (ahead.out.trim()) return `its checkout has commits on no branch of origin (${ahead.out.trim()})`;
   return undefined;
@@ -505,18 +509,24 @@ export function rescueWork(d: FfuSlotDeps, s: FfuSlot): FfuRescue {
   const wt = slotCheckout(d.root, s.id);
   const repo = repoDir(d.root);
   const holder = s.holder ?? s.freedFrom ?? 'unknown';
-  const from = d.git(['symbolic-ref', '--quiet', '--short', 'HEAD'], wt).out.trim() || undefined;
-  if (d.git(['status', '--porcelain', '--untracked-files=normal'], wt).out.trim()) {
-    must(d.git(['add', '-A'], wt), 'git add');
-    must(d.git([...asRescuer(d), 'commit', '--quiet', '-m', `ffu-slot rescue: what ${holder} left uncommitted in ${s.id}${from ? ` on ${from}` : ''} (w5885)`], wt), 'git commit');
+  // w7089: every call in the checkout runs in its own work tree (and, on a normal layout, its own git folder), never in one its
+  // config or `.git` names (server/checkoutPin.ts). The warn stage: a layout it does not know is said, and the rescue goes on.
+  const pin = checkoutPin({ dir: wt, commonDir: repo });
+  if (pin.warning) d.say(`ffu-slot: ${s.id}: ${pin.warning}
+`);
+  const inWt = (args: string[]) => d.git(args, wt, pin.env);
+  const from = inWt(['symbolic-ref', '--quiet', '--short', 'HEAD']).out.trim() || undefined;
+  if (inWt(['status', '--porcelain', '--untracked-files=normal']).out.trim()) {
+    must(inWt(['add', '-A']), 'git add');
+    must(inWt([...asRescuer(d), 'commit', '--quiet', '-m', `ffu-slot rescue: what ${holder} left uncommitted in ${s.id}${from ? ` on ${from}` : ''} (w5885)`]), 'git commit');
   }
-  const sha = must(d.git(['rev-parse', 'HEAD'], wt), 'git rev-parse').trim();
+  const sha = must(inWt(['rev-parse', 'HEAD']), 'git rev-parse').trim();
   const branch = `rescue/ffu-slot/${s.id}-${holder.slice(0, 8)}-${sha.slice(0, 8)}`;
   must(d.git(['branch', '-f', branch, sha], repo), 'git branch');
   // The work now lives on the rescue branch only: the holder's own branch goes back to origin's (or away, if origin has
   // none), so the next worker on it starts from what was pushed, not from what another worker left.
   if (from) {
-    must(d.git(['checkout', '--quiet', '--detach'], wt), 'git checkout');
+    must(inWt(['checkout', '--quiet', '--detach']), 'git checkout');
     const onOrigin = d.git(['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${from}`], repo).code === 0;
     must(d.git(onOrigin ? ['branch', '-f', from, `refs/remotes/origin/${from}`] : ['branch', '-D', from], repo), 'git branch');
   }
@@ -710,11 +720,14 @@ function prepare(d: FfuSlotDeps, id: string, branch: string | undefined, base: s
     fs.rmSync(wt, { recursive: true, force: true });
     must(d.git(['worktree', 'add', '--detach', '--quiet', wt, `origin/${base}`], repo), 'git worktree add');
   } else {
-    must(d.git(['reset', '--hard', '--quiet'], wt), 'git reset');
-    must(d.git(['clean', '-fdq'], wt), 'git clean');
+    // w7089: a reset and a clean in a work tree the checkout's config names would overwrite and delete files there.
+    const old = readPinEnv({ dir: wt, commonDir: repo });
+    must(d.git(['reset', '--hard', '--quiet'], wt, old), 'git reset');
+    must(d.git(['clean', '-fdq'], wt, old), 'git clean');
   }
+  const pin = readPinEnv({ dir: wt, commonDir: repo });
   if (!branch) {
-    must(d.git(['checkout', '--quiet', '--detach', `origin/${base}`], wt), 'git checkout');
+    must(d.git(['checkout', '--quiet', '--detach', `origin/${base}`], wt, pin), 'git checkout');
     return;
   }
   const has = (ref: string) => d.git(['rev-parse', '--verify', '--quiet', ref], repo).code === 0;
@@ -729,12 +742,12 @@ function prepare(d: FfuSlotDeps, id: string, branch: string | undefined, base: s
     .some((b) => b.includes(`\nbranch refs/heads/${branch}`) && !path.resolve(b.split(/\r?\n/)[0].replace(/^worktree /, '')).startsWith(path.resolve(wt)));
   if (elsewhere) {
     const tip = localAhead || !remote ? `refs/heads/${branch}` : `refs/remotes/origin/${branch}`;
-    must(d.git(['checkout', '--quiet', '--detach', tip], wt), 'git checkout');
+    must(d.git(['checkout', '--quiet', '--detach', tip], wt, pin), 'git checkout');
     d.say(`ffu-slot: ${branch} is checked out in another slot: this one is detached at its tip (push with git push origin HEAD:${branch})\n`);
     return;
   }
   const args = localAhead || (local && !remote) ? ['checkout', '--quiet', branch] : ['checkout', '--quiet', '-B', branch, remote ? `origin/${branch}` : `origin/${base}`];
-  must(d.git(args, wt), 'git checkout');
+  must(d.git(args, wt, pin), 'git checkout');
   if (!remote) d.say(`ffu-slot: ${branch} is new: made from origin/${base}\n`);
 }
 
@@ -1109,8 +1122,8 @@ export function realFfuSlotDeps(env: NodeJS.ProcessEnv = process.env): FfuSlotDe
     identity: rescueIdentity(env),
     readFacts,
     now: () => Date.now(),
-    git: (args, cwd) => {
-      const r = gitSpawnSync(args, { cwd, env: slotGitEnv(args), encoding: 'utf8', windowsHide: true, maxBuffer: 32 * 1024 * 1024, timeout: 20 * 60_000 });
+    git: (args, cwd, extra) => {
+      const r = gitSpawnSync(args, { cwd, env: slotGitEnv(args, extra ? { ...process.env, ...extra } : process.env), encoding: 'utf8', windowsHide: true, maxBuffer: 32 * 1024 * 1024, timeout: 20 * 60_000 });
       return { code: r.status ?? (r.error ? 127 : 1), out: r.stdout ?? '', err: r.stderr ?? (r.error ? r.error.message : '') };
     },
     freeGB: (dir) => {
