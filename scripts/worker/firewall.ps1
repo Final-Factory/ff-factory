@@ -14,12 +14,13 @@
 
   -AgentNode names the agents' node (<root>\tools\node\node.exe, server/agentNode.ts, w1742): one inbound allow rule
   for that exact path, any protocol, every profile, from Tailscale only (100.64.0.0/10 and fd7a:115c:a1e0::/48;
-  loopback is never filtered), in the group "Final Factory agent node" (w5581; before it, from any address). Its own
+  loopback is never filtered), in the group "Final Factory agent node" (w5581; before it, from any address). Always
+  tailnet only (w6913, lothsahn: "Close it to tailscale on all workers now"): no install, update or repair makes it wider. Its own
   listeners bind 127.0.0.1 (ff-factory's server/listenLoopback.test.ts), which never prompts; the rule is for any other
   node listen, so it never prompts either: on BEAST the instance portals (docs/instances.md) run on this node and their
   daemons and people reach them over the tailnet. It names no port: a new instance takes a new one (scripts/instance/new.ts
-  --port). Back to any address (the revert, docs/worker-install.md "The agent node's firewall rule"):
-  Get-NetFirewallRule -Group 'Final Factory agent node' | Set-NetFirewallRule -RemoteAddress Any, elevated. -StaleUnder (the root's tmp folder) deletes the rules earlier prompts left for programs
+  --port). A rule widened by hand is made tailnet only again by the next install, update or repair, so a wider one
+  needs a code change here (docs/worker-install.md "The agent node's firewall rule"). -StaleUnder (the root's tmp folder) deletes the rules earlier prompts left for programs
   under it: a worker's own node copies, each in a session temp folder the harness has since removed.
 
   -FfuServer names ffu-server's paths in the ffu slots (machine/ffuSlots.ts ffuServerExes, w5442): one inbound TCP allow
@@ -39,11 +40,6 @@ param(
     [string]$StaleUnder = '',
     # ffu-server's paths, ';'-separated (w5442).
     [string]$FfuServer = '',
-    # w5581's warn stage: the agent node's rule from any address, as it was, when firewallRepair re-makes the rules for a
-    # missing or stale one while the node's rule is still wide (narrowing waits for the enforce stage). w6903: only when
-    # the rule it replaces, read here (elevated), allowed some address outside the tailnet; a tailnet-only rule, or none,
-    # is made tailnet only, so a repair or an update never widens it (an unelevated read that failed counts as wide).
-    [switch]$AgentNodeAnyAddress,
     [switch]$Remove,
     [string]$LogFile = '',
     # A test install beside a live one: its own rule groups ("<group> <suffix>") and no slot config (the live one's stays).
@@ -70,7 +66,7 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
     exit 1
 }
 
-function Add-Allow([string]$exe, [string]$name, [string]$group, [string]$why, [switch]$One, [switch]$Tailnet, [string]$Protocol = 'TCP', [switch]$AnyAddress) {
+function Add-Allow([string]$exe, [string]$name, [string]$group, [string]$why, [switch]$One, [switch]$Tailnet, [string]$Protocol = 'TCP') {
     # A Block rule an earlier, dismissed prompt left for this exact path (outside our groups) would win over ours.
     # Allow rules people made stay: an uninstall then leaves the path as it found it. Except for a tailnet-only path
     # (-Tailnet, w5581): there an inbound Allow from outside our groups (an "allow access" prompt's, any address) would
@@ -86,7 +82,7 @@ function Add-Allow([string]$exe, [string]$name, [string]$group, [string]$why, [s
         # ffu-server (w5442, TCP) and the agents' node (w5581, any protocol): inbound from the tailnet only, every
         # profile. Loopback is never filtered, so local callers still reach them.
         New-NetFirewallRule -DisplayName $name -Group $group -Direction Inbound -Program $exe -Protocol $Protocol `
-            -RemoteAddress $(if ($AnyAddress) { 'Any' } else { $script:Tailnet }) -Action Allow -Profile Any -Description $why | Out-Null
+            -RemoteAddress $script:Tailnet -Action Allow -Profile Any -Description $why | Out-Null
         return 1
     }
     if ($One) {
@@ -107,28 +103,8 @@ function Add-Allow([string]$exe, [string]$name, [string]$group, [string]$why, [s
     $n
 }
 
-# w6903: true when an enabled inbound allow rule among $rules lets the node in from outside the tailnet (Any, LocalSubnet,
-# a LAN range...), as agentNode.ts's unelevated check counts them. The tailnet's forms as Windows stores them: 100.64.0.0/10 reads back as 100.64.0.0/255.192.0.0.
-function Test-NodeRuleWide($rules) {
-    $tailnetForms = @('100.64.0.0/10', '100.64.0.0/255.192.0.0', 'fd7a:115c:a1e0::/48')
-    foreach ($r in $rules) {
-        if ([string]$r.Enabled -ne 'True' -or [string]$r.Direction -ne 'Inbound' -or [string]$r.Action -ne 'Allow') { continue }
-        # An address filter that cannot be read, or reads empty, counts as wide: kept as it was, never narrowed blind.
-        try { $addrs = @(($r | Get-NetFirewallAddressFilter -ErrorAction Stop).RemoteAddress) } catch { return $true }
-        if (-not $addrs.Count) { return $true }
-        foreach ($a in $addrs) {
-            if ($tailnetForms -notcontains [string]$a) { return $true }
-        }
-    }
-    $false
-}
-
 try {
     $old = @(Get-NetFirewallRule -Group $SlotGroup -ErrorAction SilentlyContinue) + @(Get-NetFirewallRule -Group $UnityGroup -ErrorAction SilentlyContinue) + @(Get-NetFirewallRule -Group $NodeGroup -ErrorAction SilentlyContinue) + @(Get-NetFirewallRule -Group $FfuGroup -ErrorAction SilentlyContinue)
-    # w6903: read before the old rules go, elevated, so -AgentNodeAnyAddress keeps only a rule that was wide.
-    $nodeWasWide = $false
-    # The group's rule and any other rule naming that exact path (an "allow access" prompt's, which Add-Allow -Tailnet removes).
-    if ($AgentNode -and $AgentNodeAnyAddress) { $nodeWasWide = Test-NodeRuleWide (@(Get-NetFirewallRule -Group $NodeGroup -ErrorAction SilentlyContinue) + @(Get-NetFirewallApplicationFilter -Program $AgentNode -ErrorAction SilentlyContinue | Get-NetFirewallRule -ErrorAction SilentlyContinue)) }
     if ($old.Count) { $old | Remove-NetFirewallRule }
     if ($Remove) {
         $removedConfig = $false
@@ -151,7 +127,7 @@ try {
         }
     }
     if ($AgentNode) {
-        $made += Add-Allow $AgentNode 'Final Factory agent node' $NodeGroup "The agents' node at its one fixed path, from Tailscale only (server/agentNode.ts, w1742, w5581)" -Tailnet -Protocol Any -AnyAddress:$nodeWasWide
+        $made += Add-Allow $AgentNode 'Final Factory agent node' $NodeGroup "The agents' node at its one fixed path, from Tailscale only (server/agentNode.ts, w1742, w5581)" -Tailnet -Protocol Any
     }
     $ffu = 0
     foreach ($exe in @($FfuServer -split ';' | Where-Object { $_ })) {

@@ -22,10 +22,10 @@ function answer(o: { sshd?: string; missing?: string[]; wide?: string[] } = {}):
   ].join('\r\n');
 }
 
-test('helperHealSetting: off and on are kept; anything else is warn (the default)', () => {
+test('helperHealSetting: off and warn are kept; anything else is on (the default since w6913)', () => {
   assert.equal(helperHealSetting('off'), 'off');
-  assert.equal(helperHealSetting('on'), 'on');
-  for (const v of [undefined, 'warn', 'enforce', true, 1, 'OFF']) assert.equal(helperHealSetting(v), 'warn');
+  assert.equal(helperHealSetting('warn'), 'warn');
+  for (const v of [undefined, 'on', 'enforce', true, 1, 'OFF']) assert.equal(helperHealSetting(v), 'on');
 });
 
 test('helperPrograms: both players of each pair, the agent node, ffu-server and the editors, as firewall.ps1 names them', () => {
@@ -56,7 +56,9 @@ test('helperFlags: BEAST, LothDesktop and LothLaptop as measured (w6912, w6915, 
   const flags = helperFlags(P, parseHelperBaseline(answer({ sshd: 'Running', wide: [P.node] })), true, 'ok');
   assert.equal(flags['install.nodeRule'], 'any address');
   assert.deepEqual(helperDrift(flags), ['nodeRule any address']);
-  assert.match(helperBaselineLine('win32', flags)!, /^helpers off the baseline \(w6913, warn only\): nodeRule any address$/);
+  assert.match(helperBaselineLine('win32', flags)!, /^helpers off the baseline \(w6913\): nodeRule any address$/);
+  // A declined heal stays on the card (lothsahn: "if declined, don't ask again until something new is missing").
+  assert.match(helperBaselineLine('win32', { ...flags, 'install.healDeclined': '2026-11-28' })!, /nodeRule any address; the heal's administrator prompt was declined or failed 2026-11-28, and it asks again only when something new is missing \(machine_update helper_heal off silences it\)$/);
 });
 
 test('helperFlags: a join whose prompt was declined: no rules, no slot config, an sshd without the key', () => {
@@ -121,9 +123,11 @@ test('slotFileState: ok for this root and pair count (any case, a BOM), stale fo
   assert.equal(winSlotConfig({ ProgramData: 'D:\\PD' }), 'D:\\PD\\FinalFactory\\player-slots.json');
 });
 
-test('helperDriftLine: warn says what is off and that nothing changed; on runs as warn; off says nothing', () => {
-  assert.match(helperDriftLine(['nodeRule any address'], 'warn')!, /^WARNING: helper baseline \(w6913, warn only\): .*nodeRule any address\. Nothing was changed;.*machine_update helper_heal off\.$/);
-  assert.match(helperDriftLine(['slotFile missing'], 'on')!, /helper_heal on asked, but the heal is not built yet, so this runs as warn/);
+test('helperDriftLine: warn says nothing changed; on says the next update heals it, or what the heal did; off says nothing', () => {
+  assert.match(helperDriftLine(['nodeRule any address'], 'warn')!, /^WARNING: helper baseline \(w6913\): this machine is off .*: nodeRule any address\. Nothing was changed \(helper_heal warn; .*\)\. Silence: machine_update helper_heal off\.$/);
+  assert.match(helperDriftLine(['slotFile missing'], 'on')!, /slotFile missing\. Nothing was changed here; the next update heals it\./);
+  assert.match(helperDriftLine(['slotFile missing'], 'on', 'Its prompt was declined.')!, /slotFile missing\. Its prompt was declined\. Silence/);
+  assert.match(helperDriftLine(['nodeRule unread'], 'on')!, /could not read what the installer gives/);
   assert.equal(helperDriftLine(['slotFile missing'], 'off'), undefined);
 });
 

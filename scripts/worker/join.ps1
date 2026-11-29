@@ -15,10 +15,11 @@
   2. checks node 22.6+, git 2.48+, git-lfs and Claude Code, and installs the missing ones with winget (or Claude Code's
      own installer) on your yes; reports Unity Hub and editors, and installs none (only for a Unity project);
   3. redeems the code: the portal makes the machine's record and answers its credential, which goes straight into a
-     file only you can read, never onto the screen; runs the worker installer (install.ps1 -NoSsh: the Dev Drive, the
-     clone of the portal's project repo, the daemon) with that file, and deletes the file;
+     file only you can read, never onto the screen; runs the worker installer (install.ps1, the same steps as any install, w6913: the firewall
+     rules, the Dev Drive, the clone of the portal's project repo, the daemon, the portal's key where an sshd already
+     runs) with that file, and deletes the file;
   4. shows what the portal sees.
-  No OpenSSH Server, firewall rule or tailnet tag (w1596): the portal updates, restarts and unloads this PC over its
+  It turns on no OpenSSH Server and adds no tailnet tag (w1596): the portal updates, restarts and unloads this PC over its
   daemon's own link to the portal (docs/worker-install.md, "Updates over the daemon's link").
   Run again on a PC that is already installed, it updates the install instead and needs no code; one that joined with
   ssh keeps it as it is.
@@ -464,7 +465,7 @@ function Invoke-NewJoin([string]$tsExe, $self, [string]$work) {
     if ($ghToken) { Say "The portal also sent a GitHub token for $($script:RepoWords)'s clone (used by the installer only, not kept)." }
 
     Step 'Installing (install.ps1)'
-    $a = @('-Root', $root, '-PortalUrl', $script:Portal, '-MaxSandboxes', $limits.maxSandboxes, '-MaxAgentsPerSandbox', $limits.maxAgentsPerSandbox, '-MaxUnity', $limits.maxUnity, '-CredentialFile', $credFile, '-NoSsh') + $script:RefArgs
+    $a = @('-Root', $root, '-PortalUrl', $script:Portal, '-MaxSandboxes', $limits.maxSandboxes, '-MaxAgentsPerSandbox', $limits.maxAgentsPerSandbox, '-MaxUnity', $limits.maxUnity, '-CredentialFile', $credFile) + $script:RefArgs
     if ($script:Owner) { $a += @('-Owner', $script:Owner) }
     if ($playOnly) { $a += @('-NoDevDrive', '-PlayOnly') }
     $a += $script:ProjectArgs

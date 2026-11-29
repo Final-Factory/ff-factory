@@ -155,7 +155,7 @@ test('join.ps1: a dry run changes nothing; the join hands the installer a privat
   assert.ok(!r.out.includes(code), 'nor does the code');
   assert.match(r.out, new RegExp(`credential \\(\\.\\.\\.${cred.slice(-4)}\\)`));
   assert.match(r.out, /The portal sees it: online, daemon abc1234/);
-  assert.equal(rec.noSsh, true, 'w1596: a new join installs with -NoSsh: the portal updates it over its daemon link');
+  assert.equal(rec.noSsh, false, 'w6913: a join takes the same steps as any install (the key only where an sshd already runs), so no -NoSsh');
   assert.match(r.out, /no ssh, firewall rule or tailnet tag is needed/);
   assert.doesNotMatch(r.out, /OpenSSH|tag:fff-worker|port 22/);
   assert.equal(portal.codes.find(code), undefined, 'the code is spent');
@@ -366,7 +366,7 @@ test('join.sh: a dry run changes nothing; the join hands install.sh a 0600 crede
   assert.equal(rec.credential, cred);
   assert.equal(rec.mode, '-rw-------', 'owner-only');
   assert.ok(rec.args.includes('--max-sandboxes') && rec.args.includes(root));
-  assert.ok(rec.args.includes('--no-ssh'), 'w1596: a new join installs with --no-ssh');
+  assert.ok(!rec.args.includes('--no-ssh'), 'w6913: a join takes the same steps as any install, so no --no-ssh');
   assert.doesNotMatch(r.out, /Remote Login is off|sshd: |No sshd|tag:fff-worker/);
   assert.ok(!fs.existsSync(rec.credentialFile), 'deleted');
   assert.equal(fs.readdirSync(tmp).filter((n) => n.startsWith('ff-join.')).length, 0, "the run's private folder is gone");

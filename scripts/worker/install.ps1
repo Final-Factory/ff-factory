@@ -70,11 +70,6 @@
   With -Update (w6378): set daemon.json's liveRunGuard, as ops_worker machine_update live_run_guard does: warn (the
   default) logs a WARNING when a sandbox trim, release or delete would hit a sandbox where a run of its worker still
   lives; off looks at nothing (the way back). Left out: the install keeps what it has.
-.PARAMETER InstallHelpers
-  With -Update (w6665): add the administrator helpers the install lacks (the firewall groups, the player-slot file and
-  the portal's ssh key), as ops_worker machine_update install_helpers does. One administrator prompt, on this PC's
-  desktop when the update has no console, waited for 5 minutes; declined or unanswered, the update carries on without
-  them. -NoSsh still leaves the key out (-NoFirewall is not passed on with -Update).
 .PARAMETER ReadLog
   With -Update (w6599): set daemon.json's readLog, as ops_worker machine_update read_log does: warn (the default)
   records what workers open outside the work folder and not on its allowlist, refusing nothing; off runs no ETW
@@ -93,10 +88,11 @@
   folders the per-slot fence would close to every sandbox worker, whoever made it, and refuses nothing; on is the enforcing fence, not built yet (the daemon runs it as
   warn); off (the default) stops the watch. Takes effect at the daemon's next start. Left out: the install keeps what it has.
 .PARAMETER HelperHeal
-  With -Update (w6913): set daemon.json's helperHeal, as ops_worker machine_update helper_heal does. warn (the default)
-  makes every update and tools run report where this PC is off what the installer gives every Windows worker (firewall
-  rules, the player-slot config, the portal's key where an sshd runs) and changes nothing; on is the heal in one elevated
-  prompt, not built yet (runs as warn); off says nothing. Left out: the install keeps what it has.
+  With -Update (w6913): set daemon.json's helperHeal, as ops_worker machine_update helper_heal does. on (the default):
+  an update over the daemon's link that finds this PC off what the installer gives every Windows worker (firewall
+  rules with the agent node tailnet only, the player-slot config, the portal's key where an sshd runs) makes them again
+  in one administrator prompt on this PC's desktop, and asks again after a decline only when something new is missing;
+  warn reports and changes nothing; off says nothing. Left out: the install keeps what it has.
 .PARAMETER DaemonTmpdir
   With -Update (w6000, docs/worker-root.md): set the daemon's own temp folder in daemon.json (daemonTmpdir), as ops_worker
   machine_update daemon_tmpdir does: on (the default) points the daemon's TEMP and TMP at <root>\tmp-daemon, off keeps the
@@ -172,7 +168,6 @@ param(
     [string]$SshHost = '',
     [switch]$NoSsh,
     [switch]$Update,
-    [switch]$InstallHelpers,
     [switch]$Tools,
     [string]$DaemonRef = '',
     [string]$Owner = '',
@@ -367,7 +362,6 @@ if ($Update) {
     if ($LongRuns) { $argv += @('--long-runs', $LongRuns) }
     if ($LiveRunGuard) { $argv += @('--live-run-guard', $LiveRunGuard) }
     if ($ReadLog) { $argv += @('--read-log', $ReadLog) }
-    if ($InstallHelpers) { $argv += '--install-helpers' }
     if ($EditorGitPackages) { $argv += @('--editor-git-packages', $EditorGitPackages) }
     if ($SlotFence) { $argv += @('--slot-fence', $SlotFence) }
     if ($HelperHeal) { $argv += @('--helper-heal', $HelperHeal) }

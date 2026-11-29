@@ -193,6 +193,27 @@ try {
   // 6. Safe to re-run.
   const again = run(wrapper);
   check(again.code === 0 && /Settings: none changed/.test(again.out), 'a second update changes no setting', `exit ${again.code}`);
+
+  // 7. (w6913) One install path: a Windows root installed without the helpers (as join.ps1 -NoSsh and a declined prompt
+  // left LothLaptop) gets them from a plain update, no flag. The test install's daemon.json says leftovers false, which
+  // keeps a test install to what it made; dropping it makes this root an ordinary one for the last update. Elevated here
+  // (GitHub's Windows runner is), so the step runs with no prompt, as the portal's elevated ssh update does.
+  if (isWin && elevated) {
+    const ps = (script: string) => (spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { encoding: 'utf8', windowsHide: true }).stdout ?? '').trim();
+    const rules = (group: string) => ps(`@(Get-NetFirewallRule -Group '${group}' -ErrorAction SilentlyContinue).Count`);
+    check(rules('Final Factory player slots') === '0', 'before: the test install made no firewall rules (--no-firewall)');
+    const real = JSON.parse(fs.readFileSync(cfgFile, 'utf8')) as Record<string, any>;
+    delete real.leftovers;
+    fs.writeFileSync(cfgFile, JSON.stringify(real, null, 2));
+    const heal = run(wrapper, undefined, { PATH: sshPath });
+    check(heal.code === 0, 'the plain update of a root without the helpers', `exit ${heal.code}: ${heal.out.slice(-600)}`);
+    check(Number(rules('Final Factory player slots')) >= 4, 'after: the player-slot rules are made', rules('Final Factory player slots'));
+    const nodeRa = ps(`(@(Get-NetFirewallRule -Group 'Final Factory agent node' -ErrorAction SilentlyContinue | Get-NetFirewallAddressFilter | ForEach-Object { $_.RemoteAddress }) | Sort-Object -Unique) -join ','`);
+    check(nodeRa !== '' && nodeRa.split(',').every((a) => ['100.64.0.0/255.192.0.0', '100.64.0.0/10', 'fd7a:115c:a1e0::/48'].includes(a)), "after: the agent node's rule is tailnet only", nodeRa);
+    const rootJson = JSON.parse(fs.readFileSync(path.join(root, 'root.json'), 'utf8')) as { outside?: { kind: string }[] };
+    check(!!rootJson.outside?.some((x) => x.kind === 'firewall-group'), 'root.json lists the firewall groups, so the uninstall removes them');
+    check(fs.existsSync(path.join(process.env.ProgramData ?? 'C:\\ProgramData', 'FinalFactory', 'player-slots.json')), 'after: the player-slot file is placed');
+  }
 } finally {
   git(l.repo, 'remote', 'set-url', 'origin', game);
   const un = run([...node, path.join(SRC, 'scripts', 'worker', 'worker.ts'), 'uninstall', '--root', root, '--yes', '--force']);

@@ -3,7 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { clearHelperAsk, helperAskDecision, helperAsksFile, noteHelperDeclined, readHelperAsks } from './helperAsks.ts';
+import { readHealRecord } from '../../machine/helperBaseline.ts';
+import { clearHealRecord, clearHelperAsk, helperAskDecision, helperAsksFile, helperHealDecision, isNewlyMissing, noteHealDeclined, noteHelperDeclined, readHelperAsks, type HealInput } from './helperAsks.ts';
 
 const tmpHost = () => fs.mkdtempSync(path.join(os.tmpdir(), 'ffw-w6906-'));
 
@@ -21,7 +22,7 @@ test('w6906: an unattended update asks for a missing helper task once, then not 
   }
 });
 
-test('w6906: an update a person runs (at the PC, elevated, install_helpers) asks again after a decline', () => {
+test('w6906: an update a person runs (at the PC, or elevated) asks again after a decline', () => {
   const host = tmpHost();
   try {
     noteHelperDeclined(host, 'ffsb-helper-grow', 'declined');
@@ -71,5 +72,56 @@ test('w6906: worker.ts asks for helper tasks with the strict launch and the pers
   assert.match(fn, /helperAskDecision\(readHelperAsks\(host\), task, personRan \|\| elevated\(\)\)/);
   assert.match(fn, /noteHelperDeclined\(host, task, why\)/);
   for (const t of ['ffsb-helper-grow', 'ffsb-helper-dedup', 'ffsb-helper-deduprepair']) assert.match(src, new RegExp(`ensureHelperTask\\('${t}', [^\\n]*, personRan\\);`), t);
-  assert.match(src, /const personRan = !o\.update \|\| !!process\.stdin\.isTTY \|\| !!o\.installHelpers;/);
+  assert.match(src, /const personRan = !o\.update \|\| !!process\.stdin\.isTTY;/, 'w6913: no install_helpers flavour');
+});
+
+// w6913 (lothsahn: "One admin prompt that fixes everything; if declined, don't ask again until something new is missing").
+const unattended: HealInput = { update: true, elevated: false, console: false, desktop: true, heal: 'on', drift: ['nodeRule any address'], declined: undefined };
+
+test('w6913: an install, an elevated update and one a person runs always take the helper step', () => {
+  assert.deepEqual(helperHealDecision({ ...unattended, update: false, heal: 'off', drift: undefined }), { run: true, onDesktop: false, why: 'an install or join makes the helpers' });
+  assert.equal(helperHealDecision({ ...unattended, elevated: true, heal: 'off', drift: [] }).run, true, 'elevated: no prompt, whatever the setting');
+  const c = helperHealDecision({ ...unattended, console: true, desktop: false, heal: 'warn' });
+  assert.deepEqual([c.run, c.run && c.onDesktop], [true, false], "at the PC: the person's own prompt");
+});
+
+test('w6913: an unattended update asks once on the desktop only for drift it read, with heal on (the default)', () => {
+  const d = helperHealDecision(unattended);
+  assert.deepEqual([d.run, d.run && d.onDesktop], [true, true]);
+  assert.match(d.why, /nodeRule any address/);
+  for (const heal of ['warn', 'off'] as const) assert.equal(helperHealDecision({ ...unattended, heal }).run, false, heal);
+  assert.match(helperHealDecision({ ...unattended, drift: undefined }).why, /no prompt is raised blind/);
+  assert.equal(helperHealDecision({ ...unattended, drift: [] }).run, false, 'nothing off: no prompt');
+  assert.match(helperHealDecision({ ...unattended, drift: ['nodeRule unread', 'slotRules unread'] }).why, /only unread entries/);
+  assert.match(helperHealDecision({ ...unattended, desktop: false }).why, /no desktop/, 'an ssh session has no desktop to ask on');
+});
+
+test('w6913: a declined heal is not asked again until something new is missing', () => {
+  const declined = { at: '2026-11-28T05:00:00.000Z', why: '1223', items: ['nodeRule any address', 'slotRules missing 2 of 6'] };
+  const same = helperHealDecision({ ...unattended, drift: ['slotRules missing 2 of 6', 'nodeRule any address'], declined });
+  assert.equal(same.run, false);
+  assert.match(same.why, /declined or failed on 2026-11-28/);
+  assert.equal(helperHealDecision({ ...unattended, drift: ['slotRules missing 1 of 6'], declined }).run, false, 'fewer missing is not new');
+  assert.equal(helperHealDecision({ ...unattended, drift: ['slotRules missing 3 of 6'], declined }).run, true, 'more missing is');
+  const fresh = helperHealDecision({ ...unattended, drift: ['nodeRule any address', 'slotFile missing'], declined });
+  assert.equal(fresh.run, true);
+  assert.match(fresh.why, /new since the prompt declined on 2026-11-28: slotFile missing/);
+  assert.equal(isNewlyMissing('nodeRule missing', ['nodeRule any address']), true, 'another fault of the same helper is new');
+});
+
+test('w6913: the declined record is kept in the root and cleared once the helpers are made', () => {
+  const root = tmpHost();
+  try {
+    assert.equal(readHealRecord(root), undefined);
+    noteHealDeclined(root, ['slotFile missing', 'nodeRule any address', 'slotFile missing'], 'x'.repeat(400), new Date('2026-11-28T05:00:00Z'));
+    const r = readHealRecord(root)!;
+    assert.deepEqual(r.items, ['nodeRule any address', 'slotFile missing']);
+    assert.equal(r.at, '2026-11-28T05:00:00.000Z');
+    assert.equal(r.why.length, 300);
+    clearHealRecord(root);
+    assert.equal(readHealRecord(root), undefined);
+    assert.doesNotThrow(() => noteHealDeclined(path.join(root, 'no', 'such'), ['a'], 'b'), 'an unwritable root asks again next time');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });

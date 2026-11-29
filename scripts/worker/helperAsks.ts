@@ -4,10 +4,11 @@
 // (ffsb-helper-dedup, -deduprepair, -grow) raised a UAC prompt for "Node.js JavaScript Runtime" on every update until one
 // was accepted: LothLaptop's update-job.log shows eight prompts for ffsb-helper-dedup in eight updates, 2026-11-19 to -22.
 // A declined or failed ask is written down beside devdrive.json; a later unattended update skips that task and says so, and
-// only an update a person runs (at the PC, elevated, or an install_helpers update) asks again. Code without this file
+// only an update a person runs (at the PC, or elevated) or the installer asks again. Code without this file
 // ignores it, so reverting the change needs nobody at the machine.
 import fs from 'node:fs';
 import path from 'node:path';
+import { healRecordFile, type HealRecord, type HelperHealSetting } from '../../machine/helperBaseline.ts';
 
 export type HelperAsk = { at: string; why: string };
 export type HelperAsks = Record<string, HelperAsk>;
@@ -58,11 +59,89 @@ export function clearHelperAsk(host: string, task: string) {
 
 /**
  * Whether this update may raise `task`'s administrator prompt. `personRan`: a person started this update (at the PC with a
- * console, already elevated, or an install_helpers update asked for its one prompt). An unattended update over the link asks
+ * console, or already elevated). An unattended update over the link asks
  * only when no earlier ask of `task` was declined or failed.
  */
 export function helperAskDecision(asks: HelperAsks, task: string, personRan: boolean): { ask: true } | { ask: false; declined: HelperAsk } {
   const declined = asks[task];
   if (!declined || personRan) return { ask: true };
   return { ask: false, declined };
+}
+
+// ---------------------------------------------------------------- the helper heal (w6913)
+//
+// lothsahn (w6913): "One admin prompt that fixes everything; if declined, don't ask again until something new is missing".
+// An update finds where the machine is off the helper baseline (machine/helperBaseline.ts helperDrift) and makes the
+// helpers again in its one administrator step. Unattended (the daemon's link), it asks on the PC's desktop, once: a declined
+// or failed prompt is written to <root>/helper-heal.json with the drift it asked about, and later updates ask again only
+// when the drift names something that record does not. Code without this ignores the file, so a revert needs nobody at
+// the machine, and machine_update helper_heal warn or off stops the asking from afar.
+
+/** Writes down that the heal's prompt for `items` was declined or failed. Never throws: the note is a courtesy. */
+export function noteHealDeclined(root: string, items: string[], why: string, now = new Date()) {
+  try {
+    const rec: HealRecord = { at: now.toISOString(), why: why.slice(0, 300), items: [...new Set(items)].sort() };
+    fs.writeFileSync(healRecordFile(root), JSON.stringify(rec, null, 2));
+  } catch {
+    /* an unwritable root asks again next time */
+  }
+}
+
+/** Forgets a declined heal (the helpers are made now, or nothing is off). */
+export function clearHealRecord(root: string) {
+  try {
+    fs.rmSync(healRecordFile(root), { force: true });
+  } catch {
+    /* nothing to do */
+  }
+}
+
+export interface HealInput {
+  /** An update (not an install or a join, which always take their one step). */
+  update: boolean;
+  /** This process is elevated already: the step runs with no prompt. */
+  elevated: boolean;
+  /** A person runs this at the PC (a console): its prompt is theirs to answer. */
+  console: boolean;
+  /** This session has a desktop to show a prompt on (an ssh session has none). */
+  desktop: boolean;
+  heal: HelperHealSetting;
+  /** helperDrift of the machine before this update; undefined when it could not be read. */
+  drift: string[] | undefined;
+  /** The heal's earlier declined prompt, if any. */
+  declined: HealRecord | undefined;
+}
+
+export type HealDecision = { run: true; onDesktop: boolean; why: string } | { run: false; why: string };
+
+/**
+ * Whether a drift entry ("slotRules missing 2 of 6", "nodeRule any address") is new since a declined prompt's entries: its
+ * helper was not off then, or more of it is missing now. The same entry, or fewer missing, is not new (lothsahn, w6913:
+ * "if declined, don't ask again until something new is missing").
+ */
+export function isNewlyMissing(entry: string, before: string[]): boolean {
+  const key = entry.split(' ')[0];
+  const old = before.find((b) => b.split(' ')[0] === key);
+  if (old === undefined) return true;
+  if (old === entry) return false;
+  const count = (s: string) => /^\S+ missing (\d+) of \d+$/.exec(s)?.[1];
+  const n = count(entry), o = count(old);
+  if (n !== undefined && o !== undefined) return Number(n) > Number(o);
+  return true;
+}
+
+/** Whether this run takes the elevated helper step (one prompt), and why. Exported for tests. */
+export function helperHealDecision(i: HealInput): HealDecision {
+  if (!i.update) return { run: true, onDesktop: false, why: 'an install or join makes the helpers' };
+  if (i.elevated) return { run: true, onDesktop: false, why: 'this update is elevated, so no prompt' };
+  if (i.console) return { run: true, onDesktop: false, why: 'a person runs this update at the PC' };
+  if (i.heal !== 'on') return { run: false, why: `helper_heal is ${i.heal}, so an unattended update makes nothing` };
+  if (!i.drift) return { run: false, why: 'the helpers could not be read, so no prompt is raised blind' };
+  // Only what was positively read as off is healed; an unread entry alone never raises a prompt.
+  const sure = i.drift.filter((d) => !/ unread/.test(d));
+  if (!sure.length) return { run: false, why: i.drift.length ? `only unread entries (${i.drift.join(', ')}), so no prompt` : 'nothing is off the baseline, so no prompt' };
+  if (!i.desktop) return { run: false, why: 'this session has no desktop for the administrator prompt (an elevated update, or one run at the PC, makes them)' };
+  const fresh = sure.filter((d) => isNewlyMissing(d, i.declined?.items ?? []));
+  if (i.declined && !fresh.length) return { run: false, why: `its prompt was declined or failed on ${i.declined.at.slice(0, 10)} for the same (${sure.join(', ')}); it asks again when something new is missing` };
+  return { run: true, onDesktop: true, why: `off the baseline: ${sure.join(', ')}${i.declined ? ` (new since the prompt declined on ${i.declined.at.slice(0, 10)}: ${fresh.join(', ')})` : ''}` };
 }
