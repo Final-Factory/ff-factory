@@ -3391,16 +3391,16 @@ function readLogTaskThere(): boolean {
   return readLogTaskVerdict(r.stdout ?? '').ok;
 }
 
-/**
- * w6949's enforce stage, before the update writes daemon.json: the file read, its owner checked (only when it would be
- * acted on) and the converge step (shared/machineConfig.ts convergeDaemonConfig). The run's own --machine-config counts.
- * Exported for tests.
- */
 /** w7003: the update turns enforce on (its flag, over a daemon.json not on enforce): daemon.json is kept and the file takes it. */
 export function machineConfigTurnsOn(config: Record<string, unknown>, f: { machineConfig?: MachineConfigMode }): boolean {
   return f.machineConfig === 'enforce' && machineConfigMode(config.machineConfig) !== 'enforce';
 }
 
+/**
+ * w6949's enforce stage, before the update writes daemon.json: the file read, its owner checked (only when it would be
+ * acted on) and the converge step (shared/machineConfig.ts convergeDaemonConfig). The run's own --machine-config counts.
+ * Exported for tests.
+ */
 export async function machineConfigBefore(config: Record<string, unknown>, f: { machineConfig?: MachineConfigMode }, id: string, o: { file?: string; platform?: NodeJS.Platform; trustedSids?: string[] } = {}): Promise<{ file: string; converge: MachineConfigConverge; writers?: string }> {
   const platform = o.platform ?? process.platform;
   const file = o.file ?? machineConfigPath(platform, process.env, os.homedir());
@@ -3462,7 +3462,6 @@ async function portalSeesIt(o: InstallOptions, id: string): Promise<boolean> {
   return false;
 }
 
-/** What the update says before it installs: what the file changed, or why it was held. Exported for tests. */
 /**
  * Whether the update keeps daemon.json.machine-config-before, the put-back of an update not seen through: when it took
  * values from the file, and when it turns enforce on (w7003 review P2: a failed turn-on goes back to warn, or the next
@@ -3472,6 +3471,7 @@ export function machineConfigKeepsBefore(c: MachineConfigConverge): boolean {
   return c.changed.length > 0 || c.adopted !== undefined;
 }
 
+/** What the update says before it installs: what the file changed, or why it was held. Exported for tests. */
 export function machineConfigBeforeLines(mc: { file: string; converge: MachineConfigConverge; writers?: string }): string[] {
   const c = mc.converge;
   const writers = mc.writers ? [`WARNING: machine config (w7076, warn only): others can write ${mc.file}: ${mc.writers}. Its values are taken as before; an enforcing update closes it to them when it writes the file.`] : [];

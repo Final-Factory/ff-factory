@@ -33,7 +33,7 @@ possible"): what is not sizing here is the same code on every worker, on every O
       once enforce is on; the next update takes it. A reinstall with `--machine-config enforce` still takes the file as
       it is (its job is rebuilding a machine from it);
    3. keeps the daemon.json it replaced as `daemon.json.machine-config-before` beside it (the recovery, below), when it
-      took values from the file or turned enforce on (a turn-on not seen through goes back to warn);
+      took values from the file or turned enforce on over a file it reads (a turn-on not seen through goes back to warn);
    4. after it wrote daemon.json, writes the file from it (`machineConfigAfter`), so a flag lands in the file and the
       next update keeps it. Where there was no file it seeds one from daemon.json as it is, so turning it on changes
       nothing. A file that already holds those bytes is left alone, so its modified time says when a value last changed
