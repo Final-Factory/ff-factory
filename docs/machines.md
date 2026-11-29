@@ -3302,7 +3302,18 @@ LothDesktop and Beast, not just when BEAST is full").
       packed only if it is still the one the walk saw: opened without following a link, its real path still under the temp
       folder, and the same device and inode, so a folder swapped for a link cannot pull outside files in (M1). The stale-ref
       excludes are also capped at 8,000 characters (L2), and `stillOurs` is asked again after the snapshot, just before the
-      push (L4). Each fix's test fails with that fix taken out (a script that removes each in turn: 19 of 19).
+      push (L4). Each fix's test fails with that fix taken out (a script that removes each in turn: 19 of 19). The fourth
+      fresh review (w7051, on PR #1673) failed that version too. A checkout's own `http.proxy` with `http.sslVerify=false`
+      sent the token to a listener of the worker's on the push and the ls-remote (H-A); the git fence
+      (`server/safeGit.ts isNetRedirect`, so saveWork and switch too) now refuses any call that reaches a remote while the
+      repository's own config sets a proxy, TLS-check, CA, TLS-backend or curl-resolve key under `http.*` or
+      `remote.<name>.proxy`, and turns lazy fetch and LFS downloads off for its other calls. A remote named by the URL itself
+      (`remote.https://github.com/....pushurl`) took the push by URL elsewhere (M-A): a checkout whose own config names a
+      remote by a URL is not pushed to. On Windows a junction passed every link check (Node's lstat does not call it a link,
+      and the JS realpath does not resolve it): each path is now also compared by `realpathSync.native` against its
+      parent's (`leadsElsewhere`, M-B), and the link tests run on Windows with junctions (the file is in
+      `.github/windows-tests.txt`). File ids are compared as bigints (an NTFS id is past 2^53), and a file with a second
+      hard link is not packed (L-A). Mutation check: 30 of 30 on Linux.
 - **Urgent and frantic work keeps its sandbox between turns, and its resume never sits Queued** (w5260, lothsahn: "A
   worker blocked on CI keeps its sandbox, or at least gets it back first. While a frantic or urgent worker is between turns,
   its sandbox is not given to lower-priority work"). On 2026-11-23 w5186 (frantic, the Build 63 release waited on it) ended

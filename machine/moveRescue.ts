@@ -192,9 +192,11 @@ export async function tempFiles(tempDir: string, limits = TEMP_LIMITS, b = WALK_
       }
       if (!n.isFile()) continue;
       try {
-        const st = await fs.promises.lstat(p);
-        if (!st.isFile() || st.size > limits.fileBytes) skipped++;
-        else all.push({ rel: r, bytes: st.size, mtime: st.mtimeMs, dev: st.dev, ino: st.ino });
+        // bigint: an NTFS file id is past 2^53, and a number loses its last digits (the fourth review, L-A). A file with a
+        // second hard link may be one from outside the folder, linked in (server/agentNode.ts treats those as a threat).
+        const st = await fs.promises.lstat(p, { bigint: true });
+        if (!st.isFile() || st.nlink > 1n || st.size > BigInt(limits.fileBytes)) skipped++;
+        else all.push({ rel: r, bytes: Number(st.size), mtime: Number(st.mtimeMs), dev: st.dev, ino: st.ino });
       } catch {
         skipped++;
       }
@@ -220,8 +222,8 @@ export interface TempFile {
   rel: string;
   bytes: number;
   mtime: number;
-  dev?: number;
-  ino?: number;
+  dev?: bigint;
+  ino?: bigint;
 }
 
 /**
@@ -237,8 +239,8 @@ async function openWalked(root: string, f: Pick<TempFile, 'rel' | 'dev' | 'ino'>
   if (!real.startsWith(realRoot + path.sep)) return undefined;
   const fh = await fs.promises.open(real, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
   try {
-    const st = await fh.stat();
-    const same = st.isFile() && (f.ino === undefined || !f.ino || (st.ino === f.ino && st.dev === f.dev));
+    const st = await fh.stat({ bigint: true });
+    const same = st.isFile() && st.nlink === 1n && (f.ino === undefined || !f.ino || (st.ino === f.ino && st.dev === f.dev));
     // Again after the open: a folder swapped back in between the realpath and the open leaves this path elsewhere.
     if (same && (await fs.promises.realpath(p)) === real) return fh;
   } catch {
@@ -403,6 +405,10 @@ export const REMOTE_GUARD = ['-c', 'protocol.file.allow=never', '-c', 'protocol.
  * Where the rescue pushes and lists: `origin`'s push URL, which must be https on github.com, given as the URL itself, so no
  * `remote.origin.*` setting (pushurl, receivepack, vcs) of the worker's applies to the push (the third review, H1). With
  * `localOrigin` (tests), `origin` as it is. Answers `{ error }` for any other origin, and the work then goes in a bundle.
+ *
+ * The fourth review, M-A: git reads `remote.<name>.*` for a remote whose name is the URL itself, so a checkout that sets
+ * `remote.https://github.com/....pushurl` sent the push elsewhere while `get-url` still named github.com. A checkout whose own
+ * config names any remote by a URL is not pushed to. (Its proxy and TLS keys are the fence's: server/safeGit.ts isNetRedirect.)
  */
 export async function remoteFor(d: MoveRescueDeps, dir: string): Promise<{ url: string; args: string[] } | { error: string }> {
   if (d.localOrigin) return { url: 'origin', args: [] };
@@ -410,6 +416,14 @@ export async function remoteFor(d: MoveRescueDeps, dir: string): Promise<{ url: 
   const url = r.out.trim();
   if (r.code !== 0 || !url) return { error: `not pushed: the checkout has no origin (${short(r.err) || `exit ${r.code}`})` };
   if (!/^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?(\.git)?\/?$/.test(url)) return { error: `not pushed: its origin is ${short(url).slice(0, 120)}, not GitHub over https` };
+  const named = await d.git(['config', '--show-scope', '-z', '--get-regexp', '^remote\\.'], dir, READ_ONLY_GIT);
+  if (named.code !== 0 && named.code !== 1) return { error: `not pushed: its remotes could not be read (${short(named.err) || `exit ${named.code}`})` };
+  const parts = named.out.split('\0');
+  for (let i = 0; i + 1 < parts.length; i += 2) {
+    const key = parts[i + 1]!.split('\n')[0]!;
+    const name = key.slice('remote.'.length, key.lastIndexOf('.'));
+    if (!['system', 'global', 'command'].includes(parts[i]!) && /[:/\\]/.test(name)) return { error: `not pushed: its config sets ${short(key).slice(0, 160)}, a remote named by a URL, which a push by URL would use` };
+  }
   return { url, args: REMOTE_GUARD };
 }
 
@@ -567,17 +581,19 @@ export async function runMoveRescue(d: MoveRescueDeps): Promise<MoveRescueReport
 
 /**
  * Make the scratch folder, and answer why it is unsafe to write in, or undefined (the third review, H2): neither it nor its
- * parent may be a symlink or a junction (Node's lstat calls a junction a symlink), and its real path must be where it is.
+ * parent may be a symlink or a junction, and its real path must be where it is. Node's lstat does not call a junction a
+ * symlink, and the JS realpath does not resolve one (the fourth review, M-B, measured on Node 24.22.1), so each is also
+ * compared by realpathSync.native against its parent's (leadsElsewhere).
  */
 export function scratchProblem(scratch: string): string | undefined {
   try {
     const parent = path.dirname(path.resolve(scratch));
     fs.mkdirSync(parent, { recursive: true });
-    if (fs.lstatSync(parent).isSymbolicLink()) return `its scratch folder's parent ${parent} is a link`;
+    if (isLink(parent)) return `its scratch folder's parent ${parent} is a link`;
     if (!fs.existsSync(scratch) && !isLink(scratch)) fs.mkdirSync(scratch);
     const st = fs.lstatSync(scratch);
     if (st.isSymbolicLink() || !st.isDirectory()) return `its scratch folder ${scratch} is a link or not a folder`;
-    if (fs.realpathSync(scratch) !== path.join(fs.realpathSync(parent), path.basename(scratch))) return `its scratch folder ${scratch} leads elsewhere`;
+    if (leadsElsewhere(scratch)) return `its scratch folder ${scratch} leads elsewhere`;
     return undefined;
   } catch (e) {
     return `its scratch folder ${scratch} could not be made: ${short((e as Error).message)}`;
@@ -586,8 +602,18 @@ export function scratchProblem(scratch: string): string | undefined {
 
 function isLink(p: string): boolean {
   try {
-    return fs.lstatSync(p).isSymbolicLink();
+    return fs.lstatSync(p).isSymbolicLink() || leadsElsewhere(p);
   } catch {
     return false;
   }
+}
+
+/** Whether `p`'s real path is not its parent's real path plus its name: a junction, or a symlink anywhere below the root. */
+export function leadsElsewhere(p: string): boolean {
+  const abs = path.resolve(p);
+  const parent = path.dirname(abs);
+  if (parent === abs) return false;
+  const want = path.join(fs.realpathSync.native(parent), path.basename(abs));
+  const got = fs.realpathSync.native(abs);
+  return process.platform === 'win32' ? got.toLowerCase() !== want.toLowerCase() : got !== want;
 }

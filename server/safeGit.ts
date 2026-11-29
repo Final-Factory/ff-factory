@@ -27,6 +27,9 @@
  * - FIRST-WINS: `remote.<name>.uploadpack`, `remote.<name>.receivepack` and `core.gitProxy` keep the first value git reads,
  *   so no override by value works (w6570). fetch, pull and ls-remote get `--upload-pack=`, push `--receive-pack=`
  *   (firstWinsArgs); the calls that option cannot cover are refused (firstWinsRefusal).
+ * - NET-REDIRECT: a repository's proxy, TLS-check, CA and curl-resolve keys (`http.*`, `remote.<name>.proxy`: isNetRedirect)
+ *   would send a call and its credentials through a host it names; command scope does not beat an `http.<url>.*` key, so a
+ *   call that reaches a remote is refused, and any other gets no lazy fetch and no LFS download (w6998).
  * - SUBMODULES: a call that recurses into submodules runs each submodule's own config, which the scan never reads (w6630,
  *   SUBMODULE_GIT_CONFIG); every scanned call runs with SUBMODULE_GIT_CONFIG forced, and the calls it cannot stop are
  *   refused: those that recurse by their own option or setting (submoduleRecursion), and `git add`/`git rm` whose pathspec
@@ -85,7 +88,7 @@ export const FIXED_GIT_CONFIG: [string, string][] = [
 
 /** Keys a repository may name a program in, read per call (canonical names: section and key lower case). */
 export const SCANNED_KEYS =
-  '^(filter\\..+\\.(clean|smudge|process)|merge\\..+\\.driver|diff\\..+\\.(command|textconv)|hook\\..+\\.command|remote\\..+\\.(uploadpack|receivepack|vcs)|submodule\\..+\\.update|lfs\\.customtransfer\\..+\\.path|lfs\\.extension\\..+\\.(clean|smudge)|lfs\\.standalonetransferagent|core\\.(sshcommand|askpass|gitproxy)|gpg\\.(.+\\.)?program|credential\\.(.+\\.)?helper|url\\..+\\.(insteadof|pushinsteadof)|protocol\\..+\\.allow|remotes\\..+|fetch\\.all)$';
+  '^(filter\\..+\\.(clean|smudge|process)|merge\\..+\\.driver|diff\\..+\\.(command|textconv)|hook\\..+\\.command|remote\\..+\\.(uploadpack|receivepack|vcs|proxy)|http\\.(.+\\.)?(proxy|sslverify|sslcainfo|sslcapath|proxysslcainfo|sslbackend|curloptresolve)|submodule\\..+\\.update|lfs\\.customtransfer\\..+\\.path|lfs\\.extension\\..+\\.(clean|smudge)|lfs\\.standalonetransferagent|core\\.(sshcommand|askpass|gitproxy)|gpg\\.(.+\\.)?program|credential\\.(.+\\.)?helper|url\\..+\\.(insteadof|pushinsteadof)|protocol\\..+\\.allow|remotes\\..+|fetch\\.all)$';
 
 /** Scopes no worker writes: the user's and system's config, the caller's own command line (`unknown` is Apple git's Xcode config). */
 const TRUSTED_SCOPES = new Set(['system', 'global', 'command', 'unknown']);
@@ -518,6 +521,14 @@ export function lazyFetchOff(rows: { scope: string; key: string }[]): boolean {
 
 const isCredential = (key: string) => /^credential\.(.+\.)?helper$/.test(key);
 const isUrlRewrite = (key: string) => /^url\..+\.(insteadof|pushinsteadof)$/.test(key);
+/**
+ * Keys that send an https call through a host the repository names, or stop git checking who answers (w6998, the fourth
+ * review of PR #1673, H-A: `http.proxy` with `http.sslVerify=false` in a checkout's own config gave a listener of the worker's
+ * the token on a push and an ls-remote). Command scope does not beat an `http.<url>.*` key, so a call that reaches a remote
+ * with one set is refused (refusal), and any other call gets no lazy fetch and no LFS download (fenced).
+ */
+export const isNetRedirect = (key: string) =>
+  /^http\.(.+\.)?(proxy|sslverify|sslcainfo|sslcapath|proxysslcainfo|sslbackend|curloptresolve)$/.test(key) || /^remote\..+\.proxy$/.test(key);
 
 /** Subcommands that reach a remote, where a repository's `url.<base>.insteadOf` could send the call (and a token) elsewhere. */
 const NETWORK = new Set(['fetch', 'pull', 'push', 'clone', 'ls-remote', 'remote', 'submodule', 'lfs', 'archive']);
@@ -537,8 +548,10 @@ export function refusal(args: string[], rows: { scope: string; key: string; valu
     return "refused by FF Factory (w6650): `git remote add` with --fetch fetches the new remote after writing its URL, past the fence's scan of the config (an includeIf on that URL switches on only then); run `git remote add` without -f, then `git fetch <name>`";
   const recursion = submoduleRefusal(args) ?? aliasRefusal(args, rows);
   if (recursion) return recursion;
-  const bad = rows.find((r) => !TRUSTED_SCOPES.has(r.scope) && isUrlRewrite(r.key));
+  const bad = rows.find((r) => !TRUSTED_SCOPES.has(r.scope) && (isUrlRewrite(r.key) || isNetRedirect(r.key)));
   if (!bad || !NETWORK.has(args[splitGlobal(args).sub] ?? '')) return firstWinsRefusal(args, rows);
+  if (isNetRedirect(bad.key))
+    return `refused by FF Factory (w6998): the repository's own config sets ${bad.key}, which could send this call, and its credentials, through a host it names or past the TLS check; ${unsetHint(bad)}`;
   return `refused by FF Factory (w5573): the repository's own config sets ${bad.key}, which could send this call to another remote; ${unsetHint(bad)}`;
 }
 
@@ -565,7 +578,7 @@ export function scannedOverrides(rows: { scope: string; key: string; value: stri
   const out: [string, string][] = [];
   const seen = new Set<string>();
   for (const r of repo) {
-    if (isAlias(r.key) || isCredential(r.key) || isUrlRewrite(r.key) || isFirstWins(r.key) || isReadOnly(r.key) || FIXED_KEYS.has(r.key) || seen.has(r.key)) continue;
+    if (isAlias(r.key) || isCredential(r.key) || isUrlRewrite(r.key) || isNetRedirect(r.key) || isFirstWins(r.key) || isReadOnly(r.key) || FIXED_KEYS.has(r.key) || seen.has(r.key)) continue;
     seen.add(r.key);
     const back = trusted.filter((t) => t.key === r.key).at(-1);
     out.push([r.key, back ? back.value : neutral(r.key)]);
@@ -748,7 +761,11 @@ function fenced(args: string[], env: Env, scanOut: string, scanned: boolean, cut
   const out = withConfigFirst(env, [...fixedFor(args), ...(scanned ? SUBMODULE_GIT_CONFIG : []), ...scannedOverrides(rows)]);
   return {
     args: fenceArgs(firstWinsArgs(args, rows)),
-    env: lazyFetchOff(rows) ? { ...out, GIT_NO_LAZY_FETCH: '1' } : out,
+    env: rows.some((r) => !TRUSTED_SCOPES.has(r.scope) && isNetRedirect(r.key))
+      ? { ...out, GIT_NO_LAZY_FETCH: '1', GIT_LFS_SKIP_SMUDGE: '1' }
+      : lazyFetchOff(rows)
+        ? { ...out, GIT_NO_LAZY_FETCH: '1' }
+        : out,
   };
 }
 

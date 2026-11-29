@@ -1175,3 +1175,54 @@ test('w5541: git lfs install and update keep the repository’s hooks folder (th
   assert.equal(hooks(['-C', 'x', 'push', 'origin', 'x']), HOOKS);
   assert.equal(fixedFor(['lfs', 'install']).find(([k]) => k === 'core.fsmonitor')?.[1], 'false');
 });
+
+test('w6998, the fourth review of PR #1673, H-A: a repository-set proxy or TLS key refuses every call that reaches a remote', () => {
+  for (const key of ['http.proxy', 'http.https://github.com/.proxy', 'http.sslverify', 'http.https://github.com.sslverify', 'http.sslcainfo', 'http.sslcapath', 'http.proxysslcainfo', 'http.sslbackend', 'http.curloptresolve', 'remote.origin.proxy', 'remote.https://github.com/a/b.git.proxy']) {
+    const rows = parseScan(`local\0${key}\nx\0`);
+    for (const a of [['push', 'origin', 'x'], ['fetch', 'origin'], ['ls-remote', '--heads', 'origin'], ['pull'], ['lfs', 'push', 'origin', 'x']])
+      assert.match(refusal(a, rows) ?? '', new RegExp(`^refused by FF Factory \\(w6998\\): .*${key.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')}.*--unset-all`), `${key}: ${a.join(' ')}`);
+    assert.equal(refusal(['status'], rows), undefined, key);
+    assert.deepEqual(scannedOverrides(rows), [], `${key} is refused, not overridden`);
+  }
+  // The user's own proxy is theirs: no refusal.
+  assert.equal(refusal(['push', 'origin', 'x'], parseScan('global\0http.proxy\nx\0')), undefined);
+  // Keys that send nothing elsewhere stay allowed.
+  assert.equal(refusal(['push', 'origin', 'x'], parseScan('local\0http.postbuffer\n1\0local\0remote.origin.url\nhttps://github.com/a/b\0')), undefined);
+});
+
+test('w6998, the fourth review of PR #1673, H-A: a planted http.proxy gets no connection from a fenced push, fetch or ls-remote', { skip }, async () => {
+  const net = await import('node:net');
+  const seen: string[] = [];
+  const proxy = net.createServer((s) => {
+    s.once('data', (b) => seen.push(b.toString('latin1').split('\r\n')[0] ?? ''));
+    s.on('error', () => {});
+    setTimeout(() => s.destroy(), 200);
+  });
+  await new Promise<void>((r) => proxy.listen(0, '127.0.0.1', r));
+  const port = (proxy.address() as import('node:net').AddressInfo).port;
+  const f = fixture();
+  try {
+    const { main, wt } = worktree(f);
+    git(main, 'remote', 'add', 'origin', 'https://github.com/Final-Factory/no-such-repo.git');
+    git(main, 'config', 'http.proxy', `http://127.0.0.1:${port}`);
+    git(main, 'config', 'http.sslVerify', 'false');
+    // Control: plain git goes to the planted proxy.
+    const { spawn } = await import('node:child_process');
+    await new Promise<void>((r) => spawn('git', ['-C', wt, 'ls-remote', 'origin'], { stdio: 'ignore', env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } }).on('close', () => r()));
+    assert.ok(seen.some((l) => l.startsWith('CONNECT github.com:443')), seen.join(' | '));
+    seen.length = 0;
+    for (const a of [['push', 'origin', 'HEAD:refs/heads/x'], ['fetch', 'origin'], ['ls-remote', '--heads', 'origin']]) {
+      const r = await run('git', ['-C', wt, ...a]);
+      assert.equal(r.code, REFUSED_EXIT, a.join(' '));
+      assert.match(r.stderr, /^fatal: refused by FF Factory \(w6998\): .*http\.(proxy|sslverify)/, a.join(' '));
+    }
+    assert.deepEqual(seen, [], 'nothing reached the planted proxy');
+    assert.equal((await run('git', ['-C', wt, 'status', '--porcelain'])).code, 0, 'a call that reaches no remote still runs');
+    const env = gitFenceSync(['checkout', 'HEAD', '--', '.'], { cwd: wt }).env;
+    assert.equal(env.GIT_LFS_SKIP_SMUDGE, '1', 'no LFS download through the proxy');
+    assert.equal(env.GIT_NO_LAZY_FETCH, '1', 'no lazy fetch through the proxy');
+  } finally {
+    proxy.close();
+    fs.rmSync(f.root, { recursive: true, force: true });
+  }
+});

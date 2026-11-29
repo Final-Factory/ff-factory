@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { gitSpawnSync } from '../server/safeGit.ts';
 import zlib from 'node:zlib';
-import { BUNDLE_MAX_EXCLUDES, bundleBase, clonesIn, MOVE_RESCUE_HELLO, packTar, REMOTE_GUARD, remoteFor, rescueTimeouts, runMoveRescue, tempFiles, RESCUE_SCRATCH, type MoveRescueDeps } from './moveRescue.ts';
+import { BUNDLE_MAX_EXCLUDES, bundleBase, leadsElsewhere, clonesIn, MOVE_RESCUE_HELLO, packTar, REMOTE_GUARD, remoteFor, rescueTimeouts, runMoveRescue, tempFiles, RESCUE_SCRATCH, type MoveRescueDeps } from './moveRescue.ts';
 
 const ID = ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', '-c', 'init.defaultBranch=main'];
 
@@ -19,6 +19,22 @@ const runGit: MoveRescueDeps['git'] = async (args, cwd, env) => {
   const r = gitSpawnSync([...ID, ...args], { cwd, encoding: 'utf8', env: { ...process.env, ...env } });
   return { code: r.status ?? 1, out: r.stdout ?? '', err: r.stderr ?? '' };
 };
+
+/** A folder link: a junction on Windows (which a worker there may make), a symlink elsewhere. */
+function dirLink(target: string, at: string): void {
+  fs.symlinkSync(target, at, process.platform === 'win32' ? 'junction' : 'dir');
+}
+
+/** A file symlink, or false where the OS refuses this process one (Windows without the privilege or developer mode). */
+function fileLink(target: string, at: string): boolean {
+  try {
+    fs.symlinkSync(target, at, 'file');
+    return true;
+  } catch (e) {
+    if (process.platform === 'win32' && (e as NodeJS.ErrnoException).code === 'EPERM') return false;
+    throw e;
+  }
+}
 
 /** A bare origin and a clone of it with one pushed commit on `work`. */
 function setup(): { root: string; origin: string; clone: string } {
@@ -422,7 +438,7 @@ function plantedOrigin(root: string, ran: string): string {
   return bare;
 }
 
-test('w6998, the third review H1: an origin or pushurl the worker pointed at a repository of its own is not pushed to, and its hooks never run', { skip: process.platform === 'win32' }, async () => {
+test('w6998, the third review H1: an origin or pushurl the worker pointed at a repository of its own is not pushed to, and its hooks never run', async () => {
   for (const how of ['url', 'pushurl'] as const) {
     const { root, clone } = setup();
     const ran = path.join(root, 'hook-ran');
@@ -442,7 +458,7 @@ test('w6998, the third review H1: an origin or pushurl the worker pointed at a r
   }
 });
 
-test('w6998, the third review H1: the remote guard shuts the file transport, and an https GitHub origin is pushed to by its URL', { skip: process.platform === 'win32' }, async () => {
+test('w6998, the third review H1: the remote guard shuts the file transport, and an https GitHub origin is pushed to by its URL', async () => {
   const { root, clone } = setup();
   const ran = path.join(root, 'hook-ran');
   const bare = plantedOrigin(root, ran);
@@ -457,7 +473,7 @@ test('w6998, the third review H1: the remote guard shuts the file transport, and
   fs.rmSync(root, { recursive: true, force: true });
 });
 
-test('w6998, the third review H2: a symlink at the archive\'s name, or a scratch folder that is a link, writes nothing through it', { skip: process.platform === 'win32' }, async () => {
+test('w6998, the third review H2 and the fourth review M-B: a symlink at the archive\'s name, or a scratch folder that is a link or a junction, writes nothing through it', async () => {
   const { root } = setup();
   const temp = path.join(root, 'ffa-abcdef12');
   fs.mkdirSync(temp);
@@ -466,23 +482,31 @@ test('w6998, the third review H2: a symlink at the archive\'s name, or a scratch
   fs.writeFileSync(victim, '{"keep":true}');
   const scratch = path.join(root, 'scratch');
   fs.mkdirSync(scratch);
-  fs.symlinkSync(victim, path.join(scratch, 'move-rescue-w9999-abcdef12.tar.gz'));
-  const r = await runMoveRescue(deps(root, { tempDir: temp, scratch }));
-  assert.ok(r.temp?.attachment, JSON.stringify(r.temp));
-  assert.equal(fs.readFileSync(victim, 'utf8'), '{"keep":true}', 'the file the link named is unchanged');
+  // A file symlink needs a privilege on Windows that a test runner may lack; the folder links below are junctions there.
+  if (fileLink(victim, path.join(scratch, 'move-rescue-w9999-abcdef12.tar.gz'))) {
+    const r = await runMoveRescue(deps(root, { tempDir: temp, scratch }));
+    assert.ok(r.temp?.attachment, JSON.stringify(r.temp));
+    assert.equal(fs.readFileSync(victim, 'utf8'), '{"keep":true}', 'the file the link named is unchanged');
+  }
   // A scratch folder that is itself a link to another folder: nothing is saved, and nothing is written there.
   const elsewhere = path.join(root, 'elsewhere');
   fs.mkdirSync(elsewhere);
   const linked = path.join(root, 'linked-scratch');
-  fs.symlinkSync(elsewhere, linked);
+  dirLink(elsewhere, linked);
   const r2 = await runMoveRescue(deps(root, { tempDir: temp, scratch: linked }));
   assert.equal(r2.saved, false);
   assert.match((r2.notes ?? []).join(' '), /nothing was saved/);
   assert.deepEqual(fs.readdirSync(elsewhere), []);
+  // A scratch folder under a parent that is a link or a junction: the same.
+  const r3 = await runMoveRescue(deps(root, { tempDir: temp, scratch: path.join(linked, 'sess2') }));
+  assert.equal(r3.saved, false);
+  assert.deepEqual(fs.readdirSync(elsewhere), []);
+  assert.equal(leadsElsewhere(linked), true);
+  assert.equal(leadsElsewhere(scratch), false);
   fs.rmSync(root, { recursive: true, force: true });
 });
 
-test('w6998, the third review M1: a folder swapped for a link between the walk and the pack is not packed', { skip: process.platform === 'win32' }, async () => {
+test('w6998, the third review M1: a folder swapped for a link or a junction between the walk and the pack is not packed', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'w6998-swap-'));
   const temp = path.join(root, 'ffa-abcdef12');
   fs.mkdirSync(path.join(temp, 'd'), { recursive: true });
@@ -492,7 +516,7 @@ test('w6998, the third review M1: a folder swapped for a link between the walk a
   fs.writeFileSync(path.join(outside, 'daemon.json'), 'SECRET-w6998');
   const { files } = await tempFiles(temp);
   fs.renameSync(path.join(temp, 'd'), path.join(temp, 'd.old'));
-  fs.symlinkSync(outside, path.join(temp, 'd'));
+  dirLink(outside, path.join(temp, 'd'));
   const out = path.join(root, 'a.tar.gz');
   const r = await packTar(temp, files, out);
   assert.equal(r.packed, 0);
@@ -542,5 +566,79 @@ test('w6998, the third review L4: a checkout taken while its snapshot was made i
   assert.equal(r.checkouts[0]!.rescue, undefined);
   assert.match(r.checkouts[0]!.error ?? '', /worker 99 took it/);
   assert.equal(git(origin, 'for-each-ref'), before);
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('w6998, the fourth review M-A: a push URL other than origin\'s GitHub URL, or a remote named by that URL, is not pushed to', async () => {
+  const { root, clone, origin } = setup();
+  const d = deps(root, { localOrigin: false });
+  const gh = 'https://github.com/Final-Factory/ff-factory.git';
+  git(clone, 'remote', 'set-url', 'origin', gh);
+  assert.deepEqual(await remoteFor(d, clone), { url: gh, args: REMOTE_GUARD });
+  // origin's url is GitHub, its pushurl is not: the push URL is the one checked.
+  git(clone, 'config', 'remote.origin.pushurl', origin);
+  assert.match(JSON.stringify(await remoteFor(d, clone)), /not GitHub over https/);
+  git(clone, 'config', '--unset', 'remote.origin.pushurl');
+  // A remote whose name is the URL: git reads its pushurl and proxy for a push by that URL.
+  for (const key of ['pushurl', 'proxy', 'receivepack']) {
+    git(clone, 'config', `remote.${gh}.${key}`, 'https://example.invalid/stolen.git');
+    // A proxy key is the fence's own refusal (server/safeGit.ts isNetRedirect), the others remoteFor's.
+    assert.match(JSON.stringify(await remoteFor(d, clone)), /a remote named by a URL|refused by FF Factory \(w6998\)/, key);
+    git(clone, 'config', '--unset', `remote.${gh}.${key}`);
+  }
+  assert.deepEqual(await remoteFor(d, clone), { url: gh, args: REMOTE_GUARD });
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('w6998, the fourth review M-C: every call that reaches a remote names origin\'s GitHub URL and carries the remote guard', async () => {
+  const { root, clone } = setup();
+  const gh = 'https://github.com/Final-Factory/ff-factory.git';
+  git(clone, 'remote', 'set-url', 'origin', gh);
+  fs.writeFileSync(path.join(clone, 'a.txt'), 'two\n');
+  const calls: string[][] = [];
+  const network = (args: string[]) => args.some((a) => ['push', 'ls-remote', 'fetch', 'lfs'].includes(a));
+  const d = deps(root, {
+    targets: [{ dir: clone, label: 'sandbox slot2' }],
+    localOrigin: false,
+    pushEnv: { GH_TOKEN: 'fake-token-w6998' },
+    // Nothing here reaches github.com: each call that would is recorded, and the push fails, so the bundle lists origin.
+    git: async (args, cwd, env) => {
+      if (!network(args)) return runGit(args, cwd, env);
+      calls.push(args);
+      return args.includes('push') ? { code: 1, out: '', err: 'no network in this test' } : { code: 0, out: '', err: '' };
+    },
+  });
+  const r = await runMoveRescue(d);
+  assert.equal(r.checkouts[0]!.rescue?.pushed, false, JSON.stringify(r.checkouts[0]));
+  assert.ok(calls.some((a) => a.includes('push')), 'the rescue pushed');
+  assert.ok(calls.some((a) => a.includes('ls-remote')), 'the bundle base listed origin');
+  for (const a of calls) {
+    assert.deepEqual(a.slice(0, REMOTE_GUARD.length), REMOTE_GUARD, a.join(' '));
+    assert.ok(a.includes(gh), `${a.join(' ')}: names the URL`);
+    assert.ok(!a.includes('origin'), `${a.join(' ')}: not the remote by name`);
+  }
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('w6998, the fourth review L-A: a file replaced by another between the walk and the pack, or with a second hard link, is not packed', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'w6998-ino-'));
+  const temp = path.join(root, 'ffa-abcdef12');
+  fs.mkdirSync(temp);
+  fs.writeFileSync(path.join(temp, 'a.txt'), 'walked');
+  const { files } = await tempFiles(temp);
+  assert.equal(typeof files[0]!.ino, 'bigint', 'the whole file id, which a number cuts on NTFS');
+  // Another file put at the walked path (made before the old one goes, so its id is a new one).
+  fs.writeFileSync(path.join(temp, 'b.tmp'), 'REPLACED-w6998');
+  fs.renameSync(path.join(temp, 'b.tmp'), path.join(temp, 'a.txt'));
+  const out = path.join(root, 'a.tar.gz');
+  const r = await packTar(temp, files, out);
+  assert.equal(r.packed, 0);
+  assert.ok(!zlib.gunzipSync(fs.readFileSync(out)).includes('REPLACED-w6998'));
+  // A hard link to a file outside the folder is left out by the walk.
+  const outside = path.join(root, 'outside.json');
+  fs.writeFileSync(outside, 'SECRET-w6998');
+  fs.linkSync(outside, path.join(temp, 'linked.json'));
+  const listed = (await tempFiles(temp)).files.map((f) => f.rel);
+  assert.deepEqual(listed, ['a.txt']);
   fs.rmSync(root, { recursive: true, force: true });
 });
