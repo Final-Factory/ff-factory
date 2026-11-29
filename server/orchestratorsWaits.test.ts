@@ -506,6 +506,7 @@ test('w2870: a worker waiting on its orchestrator for a step workers have no too
   const { store, sessions, dispatcher, chat, call, heard } = await setupOnMachine(t);
   const loth = chat(LOTH).info;
   await call(loth, 'request_work', { title: 'FFBox run-file view', brief: "Let orchestrators read a run's files." });
+  store.putWork({ ...store.work.get('w1')!, needs: 'game' }); // w6931: an agent-only request named to a free game sandbox is refused
   const started = await call(dispatcher().info, 'start_agent', { sandbox: 'pc/alpha', prompt: 'Do it', title: 'w1: FFBox run-file view', work_id: 'w1' });
   assert.equal(started.isError, false, started.text);
   const id = /Started agent (\w+)/.exec(started.text)![1];

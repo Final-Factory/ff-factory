@@ -58,7 +58,7 @@ import { readDiscordConfig } from './discordConfig.ts';
 import { LIMIT_END, doneIdsIn, doneProblem, legDoneIdsIn, learnedProblem, supersededIn, reportProblem, mergedMentionsIn, notDoneReason, pausedIn, reportVerdict, stillOpenIn, toolErrors, turnEvidence, turnTroubleOf, type TurnTrouble } from './ledgerRules.ts';
 import { findingTargets, recordFinding } from './findings.ts';
 import { aheadText, queuedNeeds, answerAfter, asksAPerson, dispatcherAskIn, HAND_UP_CARD_MS, HAND_UP_RESEND_MS, handUpPerson, handUpsPending, holdsOf, orchestratorAskIn, standingTargetOf, personWaitIn, questionShareKey, reportWaitKey, roomShares, servedBy, UNDECIDED_BOUND_MS, unfiledFollowUpsIn } from '../shared/workState.ts';
-import { capacityBlockProblem, capacityWaitIn, macRefusedScenario, MAC_REFUSES_SCENARIO, needsOf, needsTimed, pairComputersReason, pairRoom, pairText, PAIR_MAX_LEGS, LEGACY_READ, LEGACY_INTEGRITY_CHECK, mentionsLegacyPlayer, resolveNeeds, steamShortIn, warmText } from '../shared/capacity.ts';
+import { capacityBlockProblem, capacityWaitIn, noteAsksGame, macRefusedScenario, MAC_REFUSES_SCENARIO, needsOf, needsTimed, pairComputersReason, pairRoom, pairText, PAIR_MAX_LEGS, LEGACY_READ, LEGACY_INTEGRITY_CHECK, mentionsLegacyPlayer, resolveNeeds, steamShortIn, warmText } from '../shared/capacity.ts';
 import { mentionsSteam, saysNoSteam, STEAM_NONE, STEAM_READ } from '../shared/steam.ts';
 import { mentionsMenus, MENUS_NONE, MENUS_READ, needsWindow, saysNone } from '../shared/desktop.ts';
 import type { HandBack } from './machinePause.ts';
@@ -69,6 +69,7 @@ import { PLAYERS_IN_SANDBOX } from './cloneGuard.ts';
 import { TIMED_LEG_WAIT_MS, unavailableText, bigFallbackRules, type SmallState } from './timedAsk.ts';
 import type { LegStep, Occupant } from './timedLegPlace.ts';
 import { minPriorityText } from '../shared/capacity.ts';
+import { isLight } from '../shared/sandboxKind.ts';
 import { repoSlug } from './ciReadHealth.ts';
 import { BENCH_GRANT_DAYS, BENCH_TURN_MIN, grantLine, grantProblem } from './benchGrants.ts';
 import { actionName, CONDITIONAL_DAYS, CONDITIONAL_MAX_DAYS, CONDITIONAL_PER_REQUEST, conditionalLine, conditionName, CARDS_MARK, HELD_MARK, inPersonWords, NOTE_MARKS, parseCondition, type ConditionInput } from '../shared/conditional.ts';
@@ -261,7 +262,7 @@ interface HeldCall {
 }
 /** update_work's input (Agents' tool). */
 type HoldInput = { machine: string; action: 'hold' | 'lift'; except?: string[]; hours?: number; resumes?: 'running' | 'all' };
-type UpdateInput = { hold?: HoldInput; id: string; question_for?: string; already_asked?: boolean; note?: string; answers_question?: number; priority?: WorkPriority; close?: 'done' | 'cancelled'; reopen?: boolean; approve?: boolean; decline?: boolean; subjects?: string[]; ledger_read?: boolean; spend_read?: boolean; main_clone?: string | false; disk_cleanup?: string | false; when?: ConditionInput; words?: string; expires_days?: number; assign_to?: string; report?: ReportKind | false };
+type UpdateInput = { hold?: HoldInput; id: string; question_for?: string; already_asked?: boolean; note?: string; answers_question?: number; priority?: WorkPriority; close?: 'done' | 'cancelled'; reopen?: boolean; approve?: boolean; decline?: boolean; subjects?: string[]; ledger_read?: boolean; spend_read?: boolean; main_clone?: string | false; disk_cleanup?: string | false; when?: ConditionInput; words?: string; expires_days?: number; assign_to?: string; report?: ReportKind | false; needs?: 'game' | 'agent' };
 
 /** Held calls kept per chat at most, and for how long. */
 const HELD_MAX = 10;
@@ -3175,6 +3176,14 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       const cloneLine = this.setMainCloneAccess(chat, owner, w, input.main_clone, input.words);
       if (!input.note?.trim() && !input.priority && !input.close && !input.reopen && !input.subjects?.length && !input.approve && !input.decline) return cloneLine;
     }
+    // WHAT IT NEEDS OF A COMPUTER (w6931): said outright by its person; with nothing else asked, that is the whole update.
+    let needsLine = '';
+    if (input.needs !== undefined) {
+      if (!isFor(w, owner.userId) && !this.reviewers().some((r) => same(r.userId, owner.userId))) throw new Error(`${w.id} is not ${owner.displayName}'s request`);
+      needsLine = this.setNeeds(w, input.needs, owner.displayName, input.note ?? '');
+      this.gatherForDispatcher(owner, updateNotice(w, owner, needsLine));
+      if (!input.note?.trim() && !input.priority && !input.close && !input.reopen && !input.subjects?.length && !input.approve && !input.decline) return needsLine;
+    }
     // SUBJECTS ADDED LATER (w502): the threads and reports a request turned out to be the work for, open or closed.
     // Add-only; with nothing else asked, that is the whole update.
     let subjectLine = '';
@@ -3241,6 +3250,9 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     // in a turn a relayed message joined only with their words quoted (w5507).
     this.markAsked(w, this.turnOwnWords(chat, input.words));
     const what: string[] = [];
+    if (needsLine) what.push(needsLine);
+    // w6931: a note of its person's that says it needs a game sandbox ("re-mark it needs game", lothsahn on w5403) marks it so.
+    else if (note && needsOf(w) === 'agent' && noteAsksGame(note) && isFor(w, owner.userId)) what.push(this.setNeeds(w, 'game', owner.displayName, `their note: ${note}`));
     // w5895: a hold the person asked for is set now in their own turn, else recorded and handed to the dispatcher, loudly.
     if (input.hold) what.push(this.holdAsked(chat, owner, w, input.hold, input.words ?? input.note));
     let settledFor: { asked: Requester[]; line: string } | undefined;
@@ -4215,6 +4227,32 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
   }
 
   /**
+   * w6931: what `w` needs of a computer, said outright after it was filed (decide_work seat, update_work needs, or a
+   * requester's note saying "needs game"). Filing decides it once (w1098, resolveNeeds), and a guess from the words can be
+   * wrong: w5403 named ff-factory early in its brief, was guessed agent, and three starts in its game sandbox
+   * lothlaptop/slot1 each went to a new light agent folder, where its Unity checks could not run. Game work is never
+   * placed in a light folder after this (start_agent, message_agent refuse it), and agent work starts in one.
+   */
+  /** w6931: whether a session's sandbox is a light agent folder (w5924), as its daemon last reported it. */
+  private inLightFolder(sid: string): boolean {
+    const i = this.store.sessions.get(sid);
+    return isLight(i?.machineId && i.machineSandbox ? this.store.machines.get(i.machineId)?.sandboxes?.find((x) => x.id === i.machineSandbox) : undefined);
+  }
+
+  setNeeds(w: WorkItem, needs: 'game' | 'agent', by: string, note: string): string {
+    const was = needsOf(w);
+    if (w.needs === needs) return `${w.id} already needs ${needs === 'game' ? 'a game sandbox' : 'an agent slot only'}.`;
+    w.needs = needs;
+    this.roomFlags.delete(w.id);
+    this.stamp(w, `${by}: needs ${needs === 'game' ? 'a game sandbox (an editor, the slot player, the game tree)' : 'an agent slot only (a light agent folder, its own clone)'} now, said outright (w6931; it needed ${was === 'game' ? 'a game sandbox' : 'an agent slot only'})${note.trim() ? `: ${clip(note.trim(), 200)}` : ''}`);
+    this.store.putWork(w);
+    const light = needs === 'game' ? w.sessionIds.filter((sid) => onRequest(w, sid) && this.inLightFolder(sid)) : [];
+    return needs === 'game'
+      ? `${w.id} needs a game sandbox now (w6931): start_agent places its worker in the FREE game sandbox named, never in a light agent folder.${light.length ? ` ${light.join(', ')} ${light.length > 1 ? 'are' : 'is'} in a light folder and cannot open an editor there: start a new worker in a game sandbox (start_agent with work_id "${w.id}"), and stop_agent ${light.length > 1 ? 'those' : 'that one'} once it runs.` : ''}`
+      : `${w.id} needs an agent slot only now (w6931): its next worker starts in a new light agent folder on the computer named.`;
+  }
+
+  /**
    * Pin `w` to the one computer it needs (decide_work pin): its setup, repair, update or clean-up, or the only computer with
    * what it names (an OS, a GPU, a screen). Pinned work goes there or waits for it, Blocked while that computer is offline or
    * paused; nothing else waits on an unavailable computer. "none" lifts the pin.
@@ -4608,7 +4646,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
   }
 
   /** The dispatcher decides about a request (decide_work); the requesters' orchestrators get the reply. */
-  decide(input: { id: string; action?: Decision; note: string; into?: string; session_ids?: string[]; needs?: string[]; blocker?: Omit<WorkBlocker, 'at' | 'by' | 'sha'>; blockers?: Omit<WorkBlocker, 'at' | 'by' | 'sha'>[]; add_blocker?: boolean; drop_leg?: boolean; override_gate?: string; asks?: Ask[]; for?: string; pair_legs?: number; pair_menus?: string; pair_steam?: string; pair_split?: string; pair_allow?: string[]; report?: ReportKind | false; timed?: boolean; window?: boolean; pin?: string }): string {
+  decide(input: { id: string; action?: Decision; note: string; into?: string; session_ids?: string[]; needs?: string[]; blocker?: Omit<WorkBlocker, 'at' | 'by' | 'sha'>; blockers?: Omit<WorkBlocker, 'at' | 'by' | 'sha'>[]; add_blocker?: boolean; drop_leg?: boolean; override_gate?: string; asks?: Ask[]; for?: string; pair_legs?: number; pair_menus?: string; pair_steam?: string; pair_split?: string; pair_allow?: string[]; report?: ReportKind | false; timed?: boolean; window?: boolean; seat?: 'game' | 'agent'; pin?: string }): string {
     let keptBefore: WorkBlocker[] = [];
     const w = this.requireWork(input.id);
     if (w.approval?.state === 'pending') throw new Error(`${w.id} waits for a person to approve it (intake); it is not yours to decide yet`);
@@ -4628,6 +4666,12 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     if (input.window !== undefined) {
       const decided = this.decide({ ...input, window: undefined });
       return `${this.setWindowMark(this.requireWork(input.id), input.window, 'dispatcher', input.note)} ${decided}`.trim();
+    }
+    // w6931: what it needs of a computer, said outright: start_agent places it by this after.
+    if (input.seat !== undefined) {
+      // A refused decision leaves the mark as it was (w4634).
+      const decided = this.decide({ ...input, seat: undefined });
+      return `${this.setNeeds(this.requireWork(input.id), input.seat, 'dispatcher', input.note)} ${decided}`.trim();
     }
     // The one exception to "nothing on an unavailable computer": work that needs exactly that computer, said outright.
     if (input.pin !== undefined) {
