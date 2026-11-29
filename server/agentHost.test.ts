@@ -277,6 +277,42 @@ test("w6548: a daemon killed before its offset save landed: the next daemon read
   assert.deepEqual(turnEnds, ['Echo: hello', 'Echo: again'], 'a turn after it still ends as it should');
 });
 
+test("w7104: a daemon killed between forwarding a turn end and saving daemon.signalled: the next daemon reads that turn end again, and the portal takes it once", { timeout: 180_000 }, async (t) => {
+  const { sessions, mm, daemon, kill, hostDir, hostPid, cleanup, logs } = await setup();
+  t.after(cleanup);
+  const turnEnds: string[] = [];
+  sessions.events.on('turnEnd', (_s: SessionHandle, text: string) => turnEnds.push(text));
+  const d1 = daemon();
+  await until('online', () => mm.isOnline('mx') && mm.protocolOf('mx') !== undefined, 60_000, logs);
+  const s = mm.createSession('mx', { kind: 'worker', sandbox: 'sb', title: 'w', permissionMode: 'default' });
+  const id = s.info.id;
+  sessions.send(id, 'hello');
+  await until('its turn', () => turnEnds.includes('Echo: hello'), 60_000, logs);
+  await until('idle', () => s.info.status === 'idle');
+  const pid = hostPid(id);
+  await kill(d1);
+  // Linux CI run 46308319233 (the w2625 test): the daemon sends a signal, then saves daemon.signalled. The test killed it
+  // the moment the portal had the turn end, between the two. Its daemon.signalled was still at the turn's result signal,
+  // and daemon.offset (saved off the loop, w6486) was short of both.
+  const f = hostFiles(hostDir(id));
+  const out = fs.readFileSync(f.out);
+  const turnEndAt = out.indexOf('{"op":"signal","name":"turnEnd"');
+  assert.ok(turnEndAt > 0, 'its turn end is in out.jsonl');
+  fs.writeFileSync(f.signalled, offsetText(turnEndAt));
+  fs.writeFileSync(f.offset, offsetText(0));
+  fs.rmSync(f.offsetStop, { force: true });
+  daemon();
+  await until('back online', () => mm.isOnline('mx'), 60_000, logs);
+  await until('reported live again', () => s.live, 20_000, logs);
+  assert.equal(hostPid(id), pid, 'the same host, taken back');
+  const end = fs.statSync(f.out).size;
+  await until('read to the end', () => Number(fs.readFileSync(f.offset, 'utf8')) === end, 20_000, logs);
+  assert.deepEqual(turnEnds, ['Echo: hello'], 'one turn, one turn end');
+  sessions.send(id, 'again');
+  await until('its next turn', () => turnEnds.length === 2, 60_000, logs);
+  assert.deepEqual(turnEnds, ['Echo: hello', 'Echo: again'], 'a turn after it still ends as it should');
+});
+
 test('w6548: LineTail says where each line it hands on ends, in bytes, across reads and a half line', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ffsb-linetail-'));
   try {
