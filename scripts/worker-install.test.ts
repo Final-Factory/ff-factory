@@ -643,6 +643,15 @@ test('worker update (w613): every tuned setting is carried unless a flag changes
   const real = planUpdate(root, made, BEAST_CONFIG, BEAST_TOKEN, {});
   assert.deepEqual([real.firewall, real.ssh], [true, true], 'a real install keeps its rules and its key');
   assert.equal(planUpdate(root, made, BEAST_CONFIG, BEAST_TOKEN, { ssh: false }).ssh, false);
+  // w6665: --install-helpers adds both to an install that lacks them (a join with -NoSsh), and says so to install();
+  // an explicit --no-firewall or --no-ssh still wins, and an update without it changes nothing.
+  const bare = { ...BEAST_ROOT, outside: [{ kind: 'task', name: 'FFFactoryDaemon' }] } as Manifest;
+  const plainBare = planUpdate(root, bare, BEAST_CONFIG, BEAST_TOKEN, {});
+  assert.deepEqual([plainBare.firewall, plainBare.ssh, plainBare.installHelpers], [false, false, undefined], 'no helpers without the flag');
+  const helpers = planUpdate(root, bare, BEAST_CONFIG, BEAST_TOKEN, { installHelpers: true });
+  assert.deepEqual([helpers.firewall, helpers.ssh, helpers.installHelpers], [true, true, true]);
+  const noSsh = planUpdate(root, bare, BEAST_CONFIG, BEAST_TOKEN, { installHelpers: true, ssh: false });
+  assert.deepEqual([noSsh.firewall, noSsh.ssh], [true, false]);
   // Elevated on Windows: the task's user gets what it makes.
   assert.equal(planUpdate(root, BEAST_ROOT, BEAST_CONFIG, BEAST_TOKEN, { owner: '*S-1-5-21-1' }).owner, '*S-1-5-21-1');
   assert.deepEqual(

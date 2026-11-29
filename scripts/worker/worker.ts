@@ -250,6 +250,14 @@ export interface InstallOptions {
    */
   update?: boolean;
   /**
+   * w6665: an update asked to add the install's administrator helpers (Windows: the firewall groups, the player-slot file
+   * and the portal's ssh key; ops_worker machine_update install_helpers, --install-helpers) to a PC whose install lacks
+   * them, as a join with -NoSsh and a declined prompt leaves it. Its one administrator prompt goes to this PC's desktop
+   * even with no console (an update over the daemon's link), waited for 5 minutes; declined, unanswered or with no desktop,
+   * the update carries on without them and root.json does not list them.
+   */
+  installHelpers?: boolean;
+  /**
    * The GPU Whisper for the portal's mic (w615, docs/voice.md "Whisper on a worker's GPU"): a faster-whisper model name
    * turns it on (daemon.json `voice`), "off" turns it off; unset keeps what daemon.json has (off on a new install).
    */
@@ -2016,6 +2024,8 @@ export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'pre
     say(`The portal's ssh key: ${r.changed ? (r.existed ? 'updated in' : 'added to') : 'already in'} ${key.file}.`);
   }
 
+  // w6665: what root.json listed before an install_helpers update, put back when its prompt is not answered with yes.
+  const outsideBefore = o.installHelpers ? m.outside.map((x) => ({ ...x })) : undefined;
   // Windows Firewall: the fixed slot paths and the Unity editors, once; with the admin key, in the same prompt.
   if (isWin && o.firewall) {
     const editors = unityEditors(f.probe.home);
@@ -2032,12 +2042,32 @@ export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'pre
     const nodeWide = o.update && fs.existsSync(node) ? await agentNodeRuleWide(l, node) : false;
     steps.unshift({ kind: 'firewall', args: firewallArgs('add', l, o.maxSandboxes, editors, o.firewallSuffix, nodeWide) });
   } else if (isWin) say('Skipped the firewall rules (--no-firewall): players will prompt on first start.');
-  if (steps.length && o.update && !elevated() && !process.stdin.isTTY) {
+  const unattended = steps.length > 0 && o.update === true && !elevated() && !process.stdin.isTTY;
+  // w6665: an install_helpers update asks on this PC's desktop (an update over the daemon's link runs in the person's session).
+  const askOnDesktop = unattended && !!o.installHelpers && isWin && (await hasDesktop());
+  const putBack = () => {
+    if (!outsideBefore) return;
+    m.outside = outsideBefore;
+    writeManifest(l.root, m);
+  };
+  if (unattended && !askOnDesktop) {
     // Nobody can answer an administrator prompt here (an ssh session that is not elevated): what the install put there stays.
     say(`Skipped ${steps.map((s) => (s.kind === 'firewall' ? 'the firewall rules' : "the portal's ssh key in administrators_authorized_keys")).join(' and ')}: this session is not elevated and nobody can answer a prompt; the ones the install made stay (an elevated or interactive update refreshes them).`);
+    if (o.installHelpers) {
+      say('WARNING: install helpers (w6665): not added, since this session has no desktop for the administrator prompt; root.json lists them as before.');
+      putBack();
+    }
   } else if (steps.length) {
-    say(`${steps.map((s) => (s.kind === 'firewall' ? 'Windows Firewall: adding the rules' : "the portal's ssh key into administrators_authorized_keys")).join(', and ')} (one administrator prompt)...`);
-    const text = await elevatedSteps(steps);
+    say(`${steps.map((s) => (s.kind === 'firewall' ? 'Windows Firewall: adding the rules' : "the portal's ssh key into administrators_authorized_keys")).join(', and ')} (one administrator prompt${askOnDesktop ? " on this PC's desktop, waited for 5 minutes" : ''})...`);
+    let text = '';
+    if (o.installHelpers) {
+      try {
+        text = await elevatedSteps(steps, 5 * 60_000);
+      } catch (e) {
+        say(`WARNING: install helpers (w6665): not added (${(e as Error).message}); the update carries on, and root.json lists them as before.`);
+        putBack();
+      }
+    } else text = await elevatedSteps(steps);
     const existed = /^key-existed=(true|false)$/m.exec(text)?.[1];
     if (existed) keyExisted = existed === 'true';
     say(text.replace(/^key-existed=.*\n?/m, '').trim());
@@ -2100,6 +2130,8 @@ export interface UpdateFlags {
   /** Override what the install did: firewall rules (Windows) and the portal's ssh (--no-firewall, --no-ssh). */
   firewall?: boolean;
   ssh?: boolean;
+  /** w6665 (--install-helpers, machine_update install_helpers): add the firewall rules and the portal's ssh key the install lacks, with one prompt on the PC's desktop (InstallOptions.installHelpers). */
+  installHelpers?: boolean;
   /** The GPU Whisper for the portal's mic (w615): a model name turns it on, "off" turns it off; unset carries daemon.json's. */
   voiceWhisper?: string;
   /** The worker write fence (w5377): "on" sets this platform's daemon.json key, "off" removes it; unset carries daemon.json's. */
@@ -2416,8 +2448,10 @@ export function planUpdate(root: string, m: Manifest, config: Record<string, unk
     service: m.service,
     // As the install had them: firewall rules only if it made them, the portal's ssh only if it set it up (root.json's
     // outside list records both), unless a flag says otherwise.
-    firewall: f.firewall ?? m.outside.some((x) => x.kind === 'firewall-group'),
-    ssh: f.ssh ?? m.outside.some((x) => x.kind === 'authorized-key'),
+    // w6665: --install-helpers adds both where the install lacks them (an explicit --no-firewall or --no-ssh still wins).
+    firewall: f.firewall ?? (f.installHelpers || m.outside.some((x) => x.kind === 'firewall-group')),
+    ssh: f.ssh ?? (f.installHelpers || m.outside.some((x) => x.kind === 'authorized-key')),
+    ...(f.installHelpers ? { installHelpers: true } : {}),
     ...(m.firewallSuffix ? { firewallSuffix: m.firewallSuffix } : {}),
     ...(m.instance ? { instance: m.instance } : {}),
     ...(m.noUnity ? { noUnity: true } : {}),
@@ -3264,6 +3298,8 @@ const USAGE = `node scripts/worker/worker.ts <install|update|reinstall|uninstall
   update    [--max-sandboxes N] [--max-agents-per-sandbox N] [--max-unity N] (only to change them)
             [--ref portal|main|<commit> (the daemon code; default: the commit the portal runs)] [--source <checkout>]
             [--owner <user> (Windows, elevated: default the user the daemon's task runs as)] [--no-firewall] [--no-ssh]
+            [--install-helpers] (w6665, Windows: add the firewall rules and the portal's ssh key the install lacks; one
+             administrator prompt, on the PC's desktop when there is no console, waited for 5 minutes)
             (this machine's own install, in place: every setting, the credential and the PATH carried; no game-repo
              fetch; restarts the daemon and checks the portal sees it; docs/worker-install.md, "Updating")
             [--voice-whisper <model>|off] (the GPU Whisper for the portal's mic, w615; default: as daemon.json has it)
@@ -3440,6 +3476,7 @@ export async function main(argv = process.argv.slice(2)) {
       ...(opts.source ? { source: opts.source } : {}),
       ...(flags.has('no-firewall') ? { firewall: false } : {}),
       ...(flags.has('no-ssh') ? { ssh: false } : {}),
+      ...(flags.has('install-helpers') ? { installHelpers: true } : {}),
       ...(opts['voice-whisper'] !== undefined ? { voiceWhisper: opts['voice-whisper'] } : {}),
       ...(workerFence ? { workerFence } : {}),
       ...(workerCaps ? { workerCaps } : {}),
