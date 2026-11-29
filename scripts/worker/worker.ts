@@ -42,9 +42,11 @@ import { agentGitDir, ensureAgentGit } from '../../server/agentGit.ts';
 import { gitFence, gitFenceEnv, isGit, REFUSED_EXIT, refusedStderr } from '../../server/safeGit.ts';
 import { daemonNodePinLine } from '../../shared/machineBaseline.ts';
 import { NODE_GROUP, agentNodeDir, agentNodeExe, ensureAgentNode, ensureDaemonNode, firewallCheckScript, parseFirewallCheck } from '../../server/agentNode.ts';
+import { ensureDaemonPython } from '../../server/daemonPython.ts';
 import { ADMIN_PROBE_PS, aclArgs, adminFromProbe, authorizeIn, authorizedKeysFile, fetchPortalKey, hostnameFallback, keyBlob, parseKeyscan, registerSsh, revokeIn, tailnetNameOf, tailscaleCandidates } from './portalSsh.ts';
 import { isLink, removeLink } from '../../server/fsLink.ts';
 import { ELEVATE_PS, ELEVATE_STRICT_PS } from './elevate.ts';
+import { clearHelperAsk, helperAskDecision, noteHelperDeclined, readHelperAsks } from './helperAsks.ts';
 
 export const LAYOUT_VERSION = 1;
 export const DEFAULT_REPO = 'https://github.com/Final-Factory/FinalFactory.git';
@@ -896,6 +898,9 @@ async function installDaemonWin(o: InstallOptions, l: Layout, id: string, probe:
   const support = nodeSupport(nodeVersion);
   const pin = daemonNodePinLine('win32', { tools: { daemonNode: nodeVersion }, flags: {} });
   if (pin) say(`WARNING: Daemon node (w6603): ${node} is ${pin}; the next update tries again.`);
+  // w6899: the daemon's own pinned Python, which it runs bench_queue.py and pr_evidence.py with (evidenceGate.ts
+  // trustedPython). When it cannot be placed the line says so and the daemon finds a python on its PATH as before.
+  await ensureDaemonPython(l.daemon, { exec, say, platform: process.platform });
   const config = JSON.stringify(daemonJson(o, l, id, probe.claude), null, 2);
   const service = { task: o.service, only: true };
   const tgz = path.join(os.tmpdir(), `ff-worker-${process.pid}.tgz`);
@@ -1205,7 +1210,7 @@ async function devDriveStatus(host: string): Promise<{ exists: boolean; attached
 }
 
 /** Run devdrive.ps1 (-Action ensure by default): in this process when it is elevated, else in an elevated copy (one UAC prompt). `host`: the folder that holds the VHDX. */
-async function devDriveEnsure(host: string, args: string[], action = 'ensure', stateName = 'devdrive', promptTimeoutMs?: number): Promise<DevDriveState> {
+async function devDriveEnsure(host: string, args: string[], action = 'ensure', stateName = 'devdrive', promptTimeoutMs?: number, strict = false): Promise<DevDriveState> {
   const psArgs = devDrivePsArgs(['-Action', action, ...args]);
   let text: string;
   if (elevated()) {
@@ -1226,7 +1231,7 @@ async function devDriveEnsure(host: string, args: string[], action = 'ensure', s
     text = r.stdout;
     if (r.code !== 0) throw new Error(`the Dev Drive could not be set up: ${devDriveFailure(r)}`);
   } else {
-    text = await elevatedSteps([{ kind: 'dev-drive', args: psArgs }], promptTimeoutMs);
+    text = await elevatedSteps([{ kind: 'dev-drive', args: psArgs }], promptTimeoutMs, strict);
     for (const line of text.split('\n')) if (line.trim() && !line.startsWith('FFW-DEVDRIVE')) say(`  ${line.trim()}`);
   }
   const out = parseDevDriveOutput(text);
@@ -1267,19 +1272,31 @@ async function hasDesktop(): Promise<boolean> {
  * the PC's desktop, waited for 5 minutes; a session without a desktop (ssh) says so instead. An elevated update ran that step
  * already, so the task is there and this does nothing.
  */
-async function ensureHelperTask(task: string, what: string, host: string, ensureArgs: string[]) {
-  if ((await exec('schtasks', ['/query', '/tn', task], { timeoutMs: 30_000 })).code === 0) return;
+async function ensureHelperTask(task: string, what: string, host: string, ensureArgs: string[], personRan: boolean) {
+  const installed = async () => (await exec('schtasks', ['/query', '/tn', task], { timeoutMs: 30_000 })).code === 0;
+  if (await installed()) return void clearHelperAsk(host, task);
   if (!elevated() && !(await hasDesktop())) return void say(`Dev Drive: ${what} (${task}) is not installed, and this session has no desktop for the administrator prompt that installs it: it waits until an update from the PC, an administrator's ssh session or the installer installs it.`);
+  // w6906: an update over the daemon's link asked on every update while the task was missing (LothLaptop: eight prompts in eight
+  // updates); a declined or failed ask is written down, and only an update a person runs asks again.
+  const d = helperAskDecision(readHelperAsks(host), task, personRan || elevated());
+  if (!d.ask) return void say(`Dev Drive: ${what} (${task}) is not installed: its administrator prompt was declined or failed on ${d.declined.at.slice(0, 10)}, so an update over the daemon's link does not ask again (w6906). An install_helpers update, an update run at the PC or the installer asks once more.`);
   say(`Dev Drive: installing ${what} (${task}): one administrator prompt on this PC (waited for 5 minutes)...`);
+  let why = '';
   try {
-    await devDriveEnsure(host, ensureArgs, 'ensure', 'devdrive', 5 * 60_000);
+    // strict (w6665): a declined prompt counts as declined; the plain launch exits 0 on one (LothLaptop 2026-11-19..21: five
+    // prompts, each logged as nothing at all).
+    await devDriveEnsure(host, ensureArgs, 'ensure', 'devdrive', 5 * 60_000, true);
   } catch (e) {
-    say(`Dev Drive: ${what} was not installed (${(e as Error).message}).`);
+    why = (e as Error).message;
   }
+  if (await installed()) return void clearHelperAsk(host, task);
+  why ||= 'the administrator step ended and the task is still not registered';
+  noteHelperDeclined(host, task, why);
+  say(`Dev Drive: ${what} was not installed (${why}). Updates over the daemon's link will not ask for it again (w6906); an install_helpers update, an update run at the PC or the installer asks once more.`);
 }
 
-async function wantDevDriveGrow(host: string, wantGB: number, haveGB: number, ensureArgs: string[]) {
-  await ensureHelperTask('ffsb-helper-grow', 'the grow task', host, ensureArgs);
+async function wantDevDriveGrow(host: string, wantGB: number, haveGB: number, ensureArgs: string[], personRan: boolean) {
+  await ensureHelperTask('ffsb-helper-grow', 'the grow task', host, ensureArgs, personRan);
   const file = devDriveFile(host);
   const st = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '')) as Record<string, unknown>;
   // maxGB too: the update's own reading of the VHDX (haveGB), where the file could say more (LothLaptop's said 1024 for an 80 GB
@@ -1331,6 +1348,8 @@ async function setupDevDrive(o: InstallOptions, l: Layout, f: Facts & { probe: {
   say(`Dev Drive: ${dec.why}.`);
   const had = m.devDrive;
   const host = hostDirOf(had, l.root);
+  // w6906: a person started this update (not one the portal asked for over the daemon's link): it may ask for a declined helper again.
+  const personRan = !o.update || !!process.stdin.isTTY || !!o.installHelpers;
   const ensureArgs = (maxGB: number) => {
     const args = ['-Root', host, ...(host !== l.root ? ['-WorkerRoot', l.root, '-DaemonConfig', path.join(l.daemon, 'daemon.json')] : []), '-MaxGB', String(maxGB)];
     if (f.probe.user) args.push('-User', f.probe.user);
@@ -1365,12 +1384,12 @@ async function setupDevDrive(o: InstallOptions, l: Layout, f: Facts & { probe: {
     if (had && o.devDriveMaxGB !== undefined && o.devDriveMaxGB < had.maxGB) say(`Dev Drive: its maximum stays ${had.maxGB} GB: ReFS cannot shrink, so a smaller maximum (${o.devDriveMaxGB} GB) means making the drive again, which --move-to-dev-drive does while the root moves onto it (w1070).`);
     state = await devDriveEnsure(host, ensureArgs(maxGB));
   }
-  if (had && o.devDriveMaxGB !== undefined && o.devDriveMaxGB > state.maxGB) await wantDevDriveGrow(host, o.devDriveMaxGB, state.maxGB, ensureArgs(state.maxGB));
+  if (had && o.devDriveMaxGB !== undefined && o.devDriveMaxGB > state.maxGB) await wantDevDriveGrow(host, o.devDriveMaxGB, state.maxGB, ensureArgs(state.maxGB), personRan);
   else if (had && o.devDriveMaxGB !== undefined) cancelDevDriveGrow(host, o.devDriveMaxGB, state.maxGB);
   // The weekly full ReFS dedup pass (w4517): a drive made before it gets it here; on a volume without ReFS dedup it runs nothing.
-  if (had) await ensureHelperTask('ffsb-helper-dedup', 'the weekly full dedup task', host, ensureArgs(state.maxGB));
+  if (had) await ensureHelperTask('ffsb-helper-dedup', 'the weekly full dedup task', host, ensureArgs(state.maxGB), personRan);
   // The nightly dedup repair (w6597): ends a dedup service left not watching the drive after a remount, before the night's job.
-  if (had) await ensureHelperTask('ffsb-helper-deduprepair', 'the nightly dedup repair task', host, ensureArgs(state.maxGB));
+  if (had) await ensureHelperTask('ffsb-helper-deduprepair', 'the nightly dedup repair task', host, ensureArgs(state.maxGB), personRan);
   say(`Dev Drive: ${state.created ? 'created' : 'reused'} ${state.vhdx} as ${state.letter}: (${state.fileSystem || 'ReFS'}${state.devDrive ? ', Dev Drive' : ', not a Dev Drive format'}, block clone ${state.blockClone ? 'yes' : 'not reported'}, up to ${state.maxGB} GB).`);
   if (state.letterChangedFrom) say(`Dev Drive: its letter was ${state.letterChangedFrom}: and is taken, so it is ${state.letter}: now.`);
   const room = { vhdx: state.vhdx || path.join(host, 'devdrive.vhdx'), maxGB: state.maxGB || had?.maxGB || 0 };

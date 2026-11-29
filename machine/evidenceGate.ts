@@ -12,6 +12,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { gitOffThread } from '../server/safeGit.ts';
+import { DAEMON_PYTHON_FOLDER } from '../server/daemonPythonPin.ts';
 
 type PlatformPath = typeof path.posix;
 
@@ -211,18 +212,51 @@ export function trustedPathValue(value: string | undefined, root: string | undef
   return (value ?? '').split(delim).filter((e) => e && P.isAbsolute(e) && (!root || !within(e, root, P) || within(e, appDir, P))).join(delim);
 }
 
+/** A file's existence as resolveTrusted checks it: a plain file Node can stat (a Store alias cannot: EACCES, measured). */
+const isFileOnDisk = (p: string): boolean => {
+  try {
+    return fs.statSync(p).isFile();
+  } catch {
+    return false;
+  }
+};
+
+/** Whether `p` is there at all, a link included (a Microsoft Store app execution alias reads as a symlink to lstat). */
+const isThere = (p: string): boolean => {
+  try {
+    fs.lstatSync(p);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * w6899: a folder of Microsoft Store app execution aliases (`%LOCALAPPDATA%\Microsoft\WindowsApps`, any account's). Its
+ * python.exe is not a Python but a reparse point that opens the Store: Node's statSync gives EACCES on it, a Low process
+ * cannot start it, and at Medium it prints "Python was not found" unless the Store's Python is installed. LothLaptop's
+ * daemon had nothing else, and refused every `unity-slot run`.
+ */
+export const isStoreAliasDir = (dir: string): boolean => /(^|[\\/])Microsoft[\\/]WindowsApps[\\/]*$/i.test(dir);
+
 /**
  * The program a bare name runs from a trusted PATH, as an absolute path (w5542). On Windows libuv looks in the working
  * directory before PATH (src/win/process.c search_path), and the guard's working directory is the worker's sandbox, so
- * the gate never spawns a bare name there. Undefined when there is none.
+ * the gate never spawns a bare name there. Undefined when there is none. On Windows a folder of Store app execution
+ * aliases never answers (w6899): each alias found there is put in `skipped`, so the caller can say why there was none.
  */
-export function resolveTrusted(name: string, pathValue: string, P: PlatformPath = path, exists: (p: string) => boolean = (p) => { try { return fs.statSync(p).isFile(); } catch { return false; } }, pathext = '.COM;.EXE;.BAT;.CMD'): string | undefined {
+export function resolveTrusted(name: string, pathValue: string, P: PlatformPath = path, exists: (p: string) => boolean = isFileOnDisk, pathext = '.COM;.EXE;.BAT;.CMD', skipped?: string[], there: (p: string) => boolean = isThere): string | undefined {
   if (P.isAbsolute(name)) return exists(name) ? name : undefined;
   const win = P === path.win32;
   const exts = win && !/\.\w+$/.test(name) ? pathext.split(';').filter(Boolean) : [''];
   for (const dir of pathValue.split(win ? ';' : ':').filter(Boolean)) {
+    const alias = win && isStoreAliasDir(dir);
     for (const ext of exts) {
       const p = P.join(dir, name + ext.toLowerCase());
+      if (alias) {
+        if (skipped && (exists(p) || there(p)) && !skipped.includes(p)) skipped.push(p);
+        continue;
+      }
       if (exists(p)) return p;
     }
   }
@@ -233,10 +267,12 @@ export function resolveTrusted(name: string, pathValue: string, P: PlatformPath 
  * w5542/w5572: a python and an environment for a script the host runs at its own level: no PYTHON* setting but UTF8 and
  * IOENCODING (a PYTHONPATH or pycache prefix could name a worker's folder), a PATH with no worker-writable folder, and the
  * python resolved on it to an absolute path (FF_PYTHON refused inside the worker root). Run it with `-s`.
+ * w6899: on Windows, with no FF_PYTHON, the daemon's own pinned Python (`<daemon folder>\python-<version>`, put there by
+ * the installer and every update, server/daemonPython.ts) comes first; a machine without it yet goes on to the PATH.
  */
 export function trustedPython(o: {
   workerEnv: NodeJS.ProcessEnv; host?: NodeJS.ProcessEnv; root: string | undefined; appDir: string;
-  platform?: NodeJS.Platform; P?: PlatformPath; exists?: (p: string) => boolean;
+  platform?: NodeJS.Platform; P?: PlatformPath; exists?: (p: string) => boolean; there?: (p: string) => boolean;
 }): { python: string; env: NodeJS.ProcessEnv } | { error: string } {
   const platform = o.platform ?? process.platform;
   const P = o.P ?? (platform === 'win32' ? path.win32 : path.posix);
@@ -247,8 +283,18 @@ export function trustedPython(o: {
   env[pathKey] = trustedPathValue(env[pathKey] ?? host.PATH, o.root, o.appDir, P);
   const want = evidencePython(host, platform);
   if (P.isAbsolute(want) && o.root && within(want, o.root, P) && !within(want, o.appDir, P)) return { error: `FF_PYTHON ${want} is in a folder workers can write` };
-  const python = resolveTrusted(want, env[pathKey]!, P, o.exists, env.PATHEXT ?? host.PATHEXT);
-  if (!python) return { error: `no ${want} on a trusted PATH` };
+  const exists = o.exists ?? isFileOnDisk;
+  if (!host.FF_PYTHON && platform === 'win32') {
+    const own = P.join(o.appDir, DAEMON_PYTHON_FOLDER, 'python.exe');
+    if (exists(own)) return { python: own, env };
+  }
+  const skipped: string[] = [];
+  const python = resolveTrusted(want, env[pathKey]!, P, exists, env.PATHEXT ?? host.PATHEXT, skipped, o.there);
+  if (!python) {
+    const alias = skipped.length ? ` (skipped ${skipped.join(', ')}: a Microsoft Store app execution alias, not a Python)` : '';
+    const own = platform === 'win32' && !host.FF_PYTHON ? `; the daemon's own ${P.join(o.appDir, DAEMON_PYTHON_FOLDER, 'python.exe')} is not there yet, which the next machine update puts there` : '';
+    return { error: `no ${want} on a trusted PATH${alias}${own}` };
+  }
   return { python, env };
 }
 
