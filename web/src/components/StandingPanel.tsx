@@ -2,7 +2,7 @@ import { useState } from 'react';
 import type { AppState, DelegationRequest, StandingAgent, StandingRun } from '../../../shared/types';
 import { STANDING_TOOL_GROUPS } from '../../../shared/types';
 import { api } from '../api';
-import { attempt, toast } from '../store';
+import { attempt, noteAnswered, toast } from '../store';
 import {
   describeTrigger,
   displayName,
@@ -245,6 +245,42 @@ function Runs({ agent, last, now }: { agent: StandingAgent; last: StandingRun | 
   );
 }
 
+/**
+ * A pending delegation's three answers (Reject, Approve and start now, Approve: queue it), on the agent's Delegations tab and
+ * on the Waiting on you list's card (w6825): the same calls from both. An answer that went through is noted for the list's
+ * receipt.
+ */
+export function DelegationActions({ d }: { d: DelegationRequest }) {
+  const [busy, setBusy] = useState(false);
+  const decide = async (approve: boolean) => {
+    setBusy(true);
+    const r = await attempt(api.decideDelegation(d.id, approve));
+    setBusy(false);
+    if (r && approve && r.workId) toast(r.repeat ? `Already in the ledger as ${r.workId}` : `Queued as ${r.workId}`);
+    if (r) noteAnswered(`deleg.${d.id}`, d.title, approve ? 'Approve: queue it' : 'Reject');
+  };
+  const bump = async () => {
+    setBusy(true);
+    const r = await attempt(api.bumpDelegation(d.id));
+    setBusy(false);
+    if (r?.workId) toast(`${r.workId} is urgent: the dispatcher starts it as soon as a place fits`);
+    if (r) noteAnswered(`deleg.${d.id}`, d.title, 'Approve and start now');
+  };
+  return (
+    <div className="deleg-actions">
+      <button className="btn btn-sm btn-outline" disabled={busy} onClick={() => decide(false)}>
+        Reject
+      </button>
+      <button className="btn btn-sm btn-outline" disabled={busy} title="Approve, and ask the dispatcher to start it ahead of the queue" onClick={bump}>
+        Approve and start now
+      </button>
+      <button className="btn btn-sm btn-primary" disabled={busy} title="File it in the dispatcher's queue for this agent's owner" onClick={() => decide(true)}>
+        Approve: queue it
+      </button>
+    </div>
+  );
+}
+
 function Delegations({ list, now, app }: { list: DelegationRequest[]; now: number; app: AppState }) {
   const keep = useKeepScroll('agent:delegations');
   const where = (d: DelegationRequest) => {
@@ -263,12 +299,6 @@ function Delegations({ list, now, app }: { list: DelegationRequest[]; now: numbe
       </div>
     );
   }
-  const decide = async (d: DelegationRequest, approve: boolean) => {
-    setBusy(d.id);
-    const r = await attempt(api.decideDelegation(d.id, approve));
-    setBusy(null);
-    if (r && approve && r.workId) toast(r.repeat ? `Already in the ledger as ${r.workId}` : `Queued as ${r.workId}`);
-  };
   const bump = async (d: DelegationRequest) => {
     setBusy(d.id);
     const r = await attempt(api.bumpDelegation(d.id));
@@ -301,19 +331,7 @@ function Delegations({ list, now, app }: { list: DelegationRequest[]; now: numbe
             <span className="dim small">{fmtRelative(d.createdAt, now)}</span>
           </div>
           <Markdown text={d.task} />
-          {d.status === 'pending' && (
-            <div className="deleg-actions">
-              <button className="btn btn-sm btn-outline" disabled={busy === d.id} onClick={() => decide(d, false)}>
-                Reject
-              </button>
-              <button className="btn btn-sm btn-outline" disabled={busy === d.id} title="Approve, and ask the dispatcher to start it ahead of the queue" onClick={() => bump(d)}>
-                Approve and start now
-              </button>
-              <button className="btn btn-sm btn-primary" disabled={busy === d.id} title="File it in the dispatcher's queue for this agent's owner" onClick={() => decide(d, true)}>
-                Approve: queue it
-              </button>
-            </div>
-          )}
+          {d.status === 'pending' && <DelegationActions d={d} />}
           {d.status === 'approved' && d.workId && !d.repeat && OPEN.includes(workOf(d)?.status ?? '') && workOf(d)?.priority !== 'urgent' && workOf(d)?.priority !== 'frantic' && (
             <div className="deleg-actions">
               <button className="btn btn-sm btn-outline" disabled={busy === d.id} data-testid="deleg-bump" title="Make its request urgent and ask the dispatcher to start it now" onClick={() => bump(d)}>

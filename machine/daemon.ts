@@ -133,7 +133,7 @@ import { BenchRunners, isOpsRunner, readListenerLog, readRunnersFile, runnerCens
 import { applyDaemonTmpdir, systemTempDir } from './daemonTemp.ts';
 import { DROPIN_NAME, RunnerUnits, findRunnerUnits, runnerTempDir } from './runnerUnits.ts';
 import { RunnerEnv, runnerEnvOps, sameRoot } from './runnerEnv.ts';
-import { RunnerOwnership, installInstance, ownedUnits } from './runnerOwner.ts';
+import { RunnerOwnership, ownedUnits, readInstall } from './runnerOwner.ts';
 import { CI_FIRST, CiFirst, linuxReads, parseScopeList, parseScopeShow } from './ciFirst.ts';
 import { WIN_CI_FIRST, WinCiFirst, machineBusyMs, readLowered, writeLowered } from './ciFirstWin.ts';
 import { RunnerPriority, parseProcRows, parseTaskRows, processPriorityScript, runnerPriorityMode, runnerTaskScript } from './runnerPriority.ts';
@@ -150,7 +150,7 @@ import { GAME_DATA_VARIABLE, PLAYER_HOME_VARIABLE, legacyGameDataRoot, sandboxGa
 import { findFixtures, listFixtures, offeredDir, sendFixture } from './labFixtures.ts';
 import { timedRunFromMachine } from './timedRunPack.ts';
 import { readBenchState } from './benchState.ts';
-import { attachmentLine, playerAttachmentOf } from '../shared/attachments.ts';
+import { attachmentLine, fetchingDetail, playerAttachmentOf } from '../shared/attachments.ts';
 import { PauseKeeper, pauseFile } from './pause.ts';
 import { PauseStop } from './pauseStop.ts';
 import { trayView } from './pauseRules.ts';
@@ -1281,7 +1281,7 @@ export class Daemon {
     });
     // w6853: several FF Factory instances can share a machine (BEAST): each daemon changes only its own runners
     const owners = new RunnerOwnership(
-      { workerRoot: cfg.root, platform: process.platform, listed: Array.isArray(cfg.ownRunners) ? cfg.ownRunners.filter((x): x is string => typeof x === 'string') : [], mainInstall: !installInstance(cfg.root) },
+      { workerRoot: cfg.root, platform: process.platform, listed: Array.isArray(cfg.ownRunners) ? cfg.ownRunners.filter((x): x is string => typeof x === 'string') : [], mainInstall: () => readInstall(cfg.root) },
       (line) => log(line),
       // warn-only (lothsahn's lockout rule): the enforce step is its own PR, once no machine's log names a Final Factory runner
       { enforce: false },
@@ -5447,6 +5447,19 @@ export class Daemon {
     return s;
   }
 
+  /**
+   * w61: while this daemon fetches a message's attachments before delivering it, the portal shows the session starting,
+   * with what it fetches (fetchingDetail), instead of the Stopped, 0 turns it held from the session's creation (the ledger
+   * then called the request Stalled). A session already mid-turn keeps its own status: the message waits behind its turn.
+   * Its turn's own reports replace this one once the message is delivered; a refused start reports failed, as before.
+   */
+  private reportFetching(info: SessionInfo, files: AttachmentRef[]): void {
+    const e = this.entries.get(info.id);
+    const base = e?.s.info ?? info;
+    if (MID_TURN_STATUSES.has(base.status) || base.turnOpenSince) return;
+    this.out({ type: 'session', info: { ...base, status: 'starting', statusDetail: fetchingDetail(files, !base.turns) }, live: !!e?.s.live });
+  }
+
   private entry(info: SessionInfo, lastSeq: number): Entry {
     let e = this.entries.get(info.id);
     if (!e) {
@@ -5898,8 +5911,18 @@ export class Daemon {
           if (!files.length) return deliver();
           const why = refusal();
           if (why) return deliver();
-          fs.mkdirSync(msg.spec.cwd, { recursive: true });
-          deliver(await fetchAttachments(this.cfg.portalUrl, this.cfg.token, msg.spec.cwd, files));
+          let fetched: Awaited<ReturnType<typeof fetchAttachments>>;
+          try {
+            fs.mkdirSync(msg.spec.cwd, { recursive: true });
+            // w61: a large file takes minutes; the portal shows the agent starting meanwhile, not Stopped with 0 turns.
+            this.reportFetching(msg.info, files);
+            fetched = await fetchAttachments(this.cfg.portalUrl, this.cfg.token, msg.spec.cwd, files);
+          } catch (err) {
+            // Never left showing "fetching" with nothing coming: the portal records the failure, as a refused start's.
+            this.out({ type: 'failed', sessionId: id, error: `could not fetch its attachments: ${(err as Error).message}` });
+            return;
+          }
+          deliver(fetched);
         });
         this.sending.set(id, job);
         void job.finally(() => {

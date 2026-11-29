@@ -12,6 +12,8 @@ import { SessionManager, type SessionHandle, type SessionSink } from './sessions
 import { MachineManager } from './machines.ts';
 import { AttachmentStore, attachmentForMachine, machineAttachment, machineUploadHttp, publicRef, uploadForMachine } from './attachments.ts';
 import { parseRange } from './images.ts';
+import { fetchingDetail, isFetchingDetail } from '../shared/attachments.ts';
+import { agentState } from '../shared/agentState.ts';
 import { Daemon, type Probes } from '../machine/daemon.ts';
 import { fetchAttachment, fetchAttachments } from '../machine/attachments.ts';
 import type { Config } from './config.ts';
@@ -243,6 +245,90 @@ test('portal to machine: a message with attachments reaches the agent after its 
   // A daemon too old to fetch them gets no attachments at all: the send is refused, saying why.
   (mm as unknown as { hellos: Map<string, { protocol: number }> }).hellos.set('pc', { protocol: 6 });
   assert.throws(() => sessions.send(s.info.id, 'again', 'orchestrator', undefined, { attachments: [publicRef(a)] }), /speaks protocol 6 and cannot fetch attachments/);
+});
+
+test('fetchingDetail: how many files, how much, and which turn waits (w61)', () => {
+  assert.equal(fetchingDetail([{ size: 199_229_440 }, { size: 177_653_979 }], true), 'fetching 2 attachments (359 MB) before its first turn');
+  assert.equal(fetchingDetail([{ size: 150_000 }], false), 'fetching 1 attachment (146 KB) before its next turn');
+  assert.equal(isFetchingDetail(fetchingDetail([{ size: 1 }], true)), true);
+  assert.equal(isFetchingDetail('starting'), false);
+  assert.equal(isFetchingDetail(undefined), false);
+});
+
+test('portal to machine: while its daemon fetches a large attachment, the worker shows starting with what it fetches, not Stopped (w61)', async (t) => {
+  const root = tmp(t);
+  const clone = path.join(root, 'FinalFactory');
+  fs.mkdirSync(clone);
+  const cfg = { dataDir: path.join(root, 'data'), limits: { maxSessions: 6 }, repo: { url: 'x' }, worker: { effort: 'high' }, defaultBase: 'origin/develop' } as unknown as Config;
+  fs.mkdirSync(cfg.dataDir, { recursive: true });
+  const store = new Store(cfg.dataDir);
+  const sessions = new SessionManager(cfg, store);
+  const mm = new MachineManager(cfg, store, sessions);
+  const files = new AttachmentStore(cfg.dataDir);
+  mm.attachments = files;
+  mm.hooks = {
+    specFor: () => ({ cwd: clone, settingSources: [], append: '', strictMcp: true, guard: { id: 'x', ownPath: clone, protectedPaths: [], gameRepos: [] } }),
+    handlersFor: () => ({}),
+  };
+  // The download is held until the test lets it go: a slow link (cassidy-pc took about 5 minutes for 377 MB).
+  let release!: () => void;
+  const held = new Promise<void>((r) => (release = r));
+  let asked = 0;
+  const server = http.createServer((req, res) => {
+    const m = /^\/machine\/attachments\/(att_[a-z0-9]{12})$/.exec(req.url ?? '');
+    const id = mm.authenticate(req.headers.authorization);
+    const r = m ? machineAttachment(files, id && store.machines.has(id) ? id : undefined, m[1]) : { status: 404 as const, error: 'no' };
+    if ('error' in r) {
+      res.writeHead(r.status).end(r.error);
+      return;
+    }
+    asked++;
+    void held.then(() => {
+      res.writeHead(200, { 'content-length': String(r.record.size) });
+      fs.createReadStream(r.file).pipe(res);
+    });
+  });
+  server.on('upgrade', (req, socket, head) => mm.upgrade(req, socket, head, '127.0.0.1'));
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const main = path.join(root, 'main');
+  fs.mkdirSync(main);
+  const { token } = mm.register({ id: 'pc', host: 'pc', purpose: 'unused', status: 'ready', repoPath: main, home: root, portalUrl: url, sandboxes: [sandboxAt(clone)] });
+  const daemon = new Daemon({ portalUrl: url, id: 'pc', token, repoPath: main, appDir: path.join(root, 'app'), claude: 'no-such-claude', maxEventsFile: null }, (i, s, o, e) => new FakeAgent(i, s, o, e), PROBES);
+  t.after(async () => {
+    release();
+    daemon.shutdown();
+    server.close();
+    await new Promise((r) => setTimeout(r, 200));
+    store.flush();
+  });
+  daemon.start();
+  await until('online', () => mm.isOnline('pc') && mm.protocolOf('pc') !== undefined);
+
+  const data = randomBytes(150_000);
+  const { uploadId } = files.begin({ name: 'LensScout-demo.7z.001', size: data.length });
+  const a = (await files.append(uploadId, 0, Readable.from([data]))).attachment!;
+  const s = mm.createSession('pc', { kind: 'worker', title: 'w59', permissionMode: 'default', sandbox: 'sb' });
+  assert.equal(s.info.status, 'stopped');
+  FakeAgent.got.length = 0;
+  sessions.send(s.info.id, 'Install the demo.', 'orchestrator', undefined, { attachments: [publicRef(a)] });
+
+  // Mid-fetch: starting, saying what it fetches; the ledger's agent view counts it working, and no turn has run.
+  await until('the fetch is under way', () => asked > 0 && store.sessions.get(s.info.id)?.status === 'starting');
+  const mid = store.sessions.get(s.info.id)!;
+  assert.equal(mid.statusDetail, 'fetching 1 attachment (146 KB) before its first turn');
+  assert.equal(mid.turns, 0);
+  assert.equal(agentState(mid).state, 'working');
+  assert.equal(FakeAgent.got.length, 0);
+  // The portal still counts the turn it sent as starting (w3597): a refusal at the cap after the fetch goes back in the queue.
+  assert.equal((mm as unknown as { starting: Map<string, unknown> }).starting.has(s.info.id), true);
+
+  // Fetched: the message is delivered, and the agent's own report replaces the fetching one.
+  release();
+  await until('the agent got the message', () => FakeAgent.got.length === 1);
+  assert.equal(FakeAgent.got[0].attachments[0].error, undefined);
+  await until('its own status on the portal', () => store.sessions.get(s.info.id)?.status === 'idle');
+  assert.equal(store.sessions.get(s.info.id)!.statusDetail, undefined);
 });
 
 // ---------------------------------------------------------------- a worker hands a file to a worker on another machine

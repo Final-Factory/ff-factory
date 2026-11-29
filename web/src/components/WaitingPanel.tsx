@@ -1,0 +1,300 @@
+// The Waiting on you list (w6825, layout B of r228): the orchestrator page's right panel on a wide window, its own page on a
+// narrower one (the header's "N waiting on you" button, the phone's bell). Permission prompts on top, in full; every other
+// item a folded row, one card open in full; an answered card leaves a one-line receipt and the next one opens. The cards
+// are the Waiting on input tab's own (WaitCard, AskWaitCard, PermissionCard, DelegationActions): a click sends exactly what
+// it sends there.
+import { useEffect, useMemo, useRef } from 'react';
+import type { AppState } from '../../../shared/types';
+import { ownerAnswersFor, receiptFor, type OnYouItem, type WaitingItem } from '../../../shared/waiting';
+import { waitedFor } from '../../../shared/waitSummary';
+import { promptFrom, sessionRoute, useOnYou } from '../attention';
+import { focusWait, openWait, useStore, type AnsweredCard } from '../store';
+import { useKeepScroll } from '../scrollKeep';
+import { navigate, useNow } from '../util';
+import { Markdown } from './Markdown';
+import { DelegationActions } from './StandingPanel';
+import { PermissionCard } from './Transcript';
+import { AskWaitCard, WaitCard } from './WaitingTab';
+import { Icon } from './ui';
+
+type Card = Exclude<OnYouItem, { kind: 'permission' }>;
+type Answered = Record<string, AnsweredCard>;
+
+/** The receipt an item's card left when it was answered here, if it was. */
+export function answeredOf(it: Card, answered: Answered): AnsweredCard | undefined {
+  switch (it.kind) {
+    case 'wait': {
+      const { w, since } = it.item;
+      return receiptFor(answered, `wait.${w.id}`, since) ?? receiptFor(answered, `approve.${w.id}`, since) ?? receiptFor(answered, `handup.${w.id}`, since);
+    }
+    case 'ask':
+      return answered[`ask.${it.item.sessionId}.${it.item.a.seq}`];
+    case 'delegation':
+      return answered[`deleg.${it.delegationId}`];
+  }
+}
+
+/**
+ * The card open in the list: the one the person opened if it is not answered yet, else the next one not answered after it,
+ * else the first one not answered.
+ */
+export function openKey(cards: readonly Card[], answered: Answered, wanted: string | null): string | null {
+  const free = (c: Card) => !answeredOf(c, answered);
+  const at = wanted ? cards.findIndex((c) => c.key === wanted) : -1;
+  if (at >= 0) {
+    const next = cards.slice(at).find(free);
+    if (next) return next.key;
+  }
+  return cards.find(free)?.key ?? null;
+}
+
+const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
+const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
+
+/** "1 permission prompt, 1 agent's request, 3 requests and 10 questions from your orchestrator." */
+export function countLine(items: readonly OnYouItem[]): string {
+  const n = (k: OnYouItem['kind']) => items.filter((i) => i.kind === k).length;
+  const parts = [
+    n('permission') && plural(n('permission'), 'permission prompt', 'permission prompts'),
+    n('delegation') && plural(n('delegation'), "agent's request", "agents' requests"),
+    n('wait') && plural(n('wait'), 'request', 'requests'),
+    n('ask') && plural(n('ask'), 'question from your orchestrator', 'questions from your orchestrator'),
+  ].filter(Boolean) as string[];
+  return parts.length > 1 ? `${parts.slice(0, -1).join(', ')} and ${parts[parts.length - 1]}` : (parts[0] ?? '');
+}
+
+/** What a folded row says: the question, its chips, how long it has waited and what it is about. */
+function rowWords(app: AppState, it: Card): { question: string; chips: string[]; about: string } {
+  switch (it.kind) {
+    case 'delegation': {
+      const d = app.delegations.find((x) => x.id === it.delegationId);
+      return { question: d?.title ?? 'A standing agent wants a worker', chips: ['Wants a worker'], about: d?.agentName ?? 'a standing agent' };
+    }
+    case 'wait': {
+      const { w, ask } = it.item;
+      const q = w.needsYou && !w.needsYou.answered ? w.needsYou.question : w.question?.text ?? w.flag?.text ?? it.item.text;
+      const chips = [ask === 'approve' ? 'Approve or decline' : '', it.holds ? 'A worker waits' : ''].filter(Boolean);
+      return { question: ask === 'approve' ? `${w.title}` : q, chips, about: `${w.id} · ${clip(w.title, 60)}` };
+    }
+    case 'ask': {
+      const { a, w } = it.item;
+      return { question: a.ask.question, chips: it.holds ? ['A worker waits'] : [], about: w ? `${w.id} · ${clip(w.title, 60)}` : 'your orchestrator' };
+    }
+  }
+}
+
+/** One item's card in full: the same component and the same click as the Waiting on input tab's. */
+export function OnYouCard({ app, it, now }: { app: AppState; it: Card; now: number }) {
+  switch (it.kind) {
+    case 'wait': {
+      // Its worker's permission prompts are on top of the list already (onYou): the card does not show them again.
+      const forOwner = it.item.mine ? undefined : ownerAnswersFor(it.item.w, it.item.live, app.me, app.owners);
+      return <WaitCard app={app} item={it.item} now={now} holds={it.holds} promptsOnTop {...(forOwner ? { forOwner } : {})} />;
+    }
+    case 'ask':
+      return <AskWaitCard app={app} item={it.item} now={now} holds={it.holds} />;
+    case 'delegation': {
+      const d = app.delegations.find((x) => x.id === it.delegationId);
+      if (!d) return null;
+      return (
+        <div className="wp-deleg" data-testid={`wp-deleg-${d.id}`}>
+          <div className="wp-deleg-head">
+            <strong>{d.agentName} wants a worker</strong>
+            <span className="dim small">waiting {waitedFor(d.createdAt, now)}</span>
+          </div>
+          <div className="wp-deleg-title">{d.title}</div>
+          <div className="wp-deleg-task small">
+            <Markdown text={d.task} />
+          </div>
+          <DelegationActions d={d} />
+        </div>
+      );
+    }
+  }
+}
+
+function Receipt({ r, k }: { r: AnsweredCard; k: string }) {
+  return (
+    <div className="wp-receipt" data-testid={`wp-receipt-${k}`}>
+      <Icon name="check" size={14} />
+      <div className="wp-receipt-text">
+        <div className="wp-receipt-line">You answered: {clip(r.text, 140)}</div>
+        <div className="dim small ellipsis">{r.question}</div>
+      </div>
+    </div>
+  );
+}
+
+/** A receipt stays this long after its item has left the list (the server saw the answer). */
+const RECEIPT_MS = 15 * 60_000;
+
+export function WaitingPanel({ app, page }: { app: AppState; page?: boolean }) {
+  const now = useNow(30_000);
+  const { list } = useOnYou();
+  const answered = useStore((s) => s.answered);
+  const wanted = useStore((s) => s.waitOpen);
+  const prompts = list.items.filter((i): i is Extract<OnYouItem, { kind: 'permission' }> => i.kind === 'permission');
+  const cards = useMemo(() => list.items.filter((i): i is Card => i.kind !== 'permission'), [list]);
+  const open = openKey(cards, answered, wanted);
+  // Receipts of cards answered here whose items have since left the list, newest first.
+  const gone = useMemo(() => {
+    const listed = new Set<string>();
+    for (const c of cards) {
+      if (c.kind === 'wait') ['wait', 'approve', 'handup'].forEach((p) => listed.add(`${p}.${c.item.w.id}`));
+      else if (c.kind === 'ask') listed.add(`ask.${c.item.sessionId}.${c.item.a.seq}`);
+      else listed.add(`deleg.${c.delegationId}`);
+    }
+    return Object.entries(answered)
+      .filter(([id, r]) => !listed.has(id) && now - r.at < RECEIPT_MS)
+      .sort((a, b) => b[1].at - a[1].at)
+      .slice(0, 3);
+  }, [answered, cards, now]);
+  const scroll = useKeepScroll(page ? 'waiting-page' : 'waiting-panel');
+  const root = useRef<HTMLDivElement | null>(null);
+  // A row clicked elsewhere (the sidebar's Needs you) brings its card into view.
+  useEffect(() => {
+    if (!wanted) return;
+    root.current?.querySelector<HTMLElement>(`[data-key="${CSS.escape(wanted)}"]`)?.scrollIntoView({ block: 'nearest' });
+  }, [wanted]);
+  const byId = new Map(app.sessions.map((s) => [s.id, s]));
+  const total = list.items.length;
+  return (
+    <section className={`wp ${page ? 'wp-page' : 'wp-panel'}`} data-testid="waiting-panel" aria-label="Waiting on you">
+      <header className="wp-head">
+        <div className="wp-title">
+          {page && (
+            <button className="btn btn-ghost btn-icon" onClick={() => navigate({ view: 'home' })} title="Back" aria-label="Back">
+              <Icon name="back" />
+            </button>
+          )}
+          <Icon name="bell" size={16} />
+          <h2>Waiting on you</h2>
+          <span className={total ? 'wp-count' : 'wp-count wp-count-none'} data-testid="waiting-panel-count">
+            {total}
+          </span>
+        </div>
+        {total > 0 && (
+          <p className="dim small wp-sub">
+            {countLine(list.items)}. First what blocks an agent or a worker, then oldest first.
+          </p>
+        )}
+      </header>
+      <div
+        className="wp-scroll"
+        ref={(el) => {
+          root.current = el;
+          scroll(el);
+        }}
+      >
+        {prompts.length > 0 && (
+          <section className="wp-sec" data-testid="wp-prompts">
+            <h3 className="wp-h">Permission prompts · {prompts.length}</h3>
+            {prompts.map((it) => {
+              const s = byId.get(it.sessionId);
+              const p = s?.pendingPermissions.find((x) => x.requestId === it.requestId);
+              if (!s || !p) return null;
+              return (
+                <div key={it.key} className="wp-prompt" data-key={it.key}>
+                  <PermissionCard
+                    sessionId={s.id}
+                    requestId={p.requestId}
+                    toolName={p.toolName}
+                    input={p.input}
+                    {...(p.reason ? { reason: p.reason } : {})}
+                    pending
+                    who={promptFrom(s, app)}
+                    aside={<span className="dim small wp-aside">waiting {waitedFor(p.createdAt, now)}</span>}
+                    links={
+                      <button className="link-btn wp-open-agent" onClick={() => navigate(sessionRoute(s, app))}>
+                        Open the agent <Icon name="chevron" size={11} />
+                      </button>
+                    }
+                  />
+                </div>
+              );
+            })}
+          </section>
+        )}
+        {(cards.length > 0 || gone.length > 0) && (
+          <section className="wp-sec" data-testid="wp-cards">
+            <h3 className="wp-h">Questions and approvals · {cards.filter((c) => !answeredOf(c, answered)).length}</h3>
+            {gone.map(([id, r]) => (
+              <Receipt key={id} r={r} k={id} />
+            ))}
+            {cards.map((it) => {
+              const r = answeredOf(it, answered);
+              if (r) return <Receipt key={it.key} r={r} k={it.key} />;
+              if (it.key === open)
+                return (
+                  <div key={it.key} className="wp-open" data-key={it.key} data-testid={`wp-open-${it.key}`}>
+                    <OnYouCard app={app} it={it} now={now} />
+                  </div>
+                );
+              const words = rowWords(app, it);
+              return (
+                <button key={it.key} className="wp-row" data-key={it.key} data-testid={`wp-row-${it.key}`} onClick={() => openWait(it.key)}>
+                  <span className="wp-row-body">
+                    <span className="wp-row-q">{words.question}</span>
+                    <span className="wp-row-meta small">
+                      {words.chips.map((c) => (
+                        <span key={c} className="chip chip-amber wp-chip">
+                          {c}
+                        </span>
+                      ))}
+                      <span className="dim">
+                        waiting {waitedFor(it.at, now)} · {words.about}
+                      </span>
+                    </span>
+                  </span>
+                  <Icon name="chevron" size={14} />
+                </button>
+              );
+            })}
+          </section>
+        )}
+        {total === 0 && (
+          <div className="wp-empty" data-testid="wp-empty">
+            <div className="wp-empty-icon">
+              <Icon name="check" size={22} />
+            </div>
+            <strong>Nothing waits on you</strong>
+            <p className="dim small">Questions, approvals and permission prompts land here the moment an agent asks.</p>
+          </div>
+        )}
+        {list.others.length > 0 && (
+          <section className="wp-sec" data-testid="wp-others">
+            <h3 className="wp-h">Waiting on someone else · {list.others.length}</h3>
+            {(total === 0 ? list.others : list.others.slice(0, 3)).map((i) => (
+              <OtherRow key={i.w.id} i={i} now={now} />
+            ))}
+            {total > 0 && list.others.length > 3 && <p className="dim small wp-more">and {list.others.length - 3} more</p>}
+          </section>
+        )}
+        <button className="link-btn small wp-everyone" data-testid="wp-everyone" onClick={() => navigate({ view: 'dispatcher', tab: 'waiting' })}>
+          Everyone's waits, in the Dispatcher <Icon name="chevron" size={11} />
+        </button>
+      </div>
+    </section>
+  );
+}
+
+function OtherRow({ i, now }: { i: WaitingItem; now: number }) {
+  return (
+    <button
+      className="wp-row wp-row-other"
+      data-testid={`wp-other-${i.w.id}`}
+      onClick={() => {
+        focusWait(i.w.id);
+        navigate({ view: 'dispatcher', tab: 'waiting' });
+      }}
+    >
+      <span className="wp-row-body">
+        <span className="wp-row-q">{i.w.title}</span>
+        <span className="wp-row-meta small dim">
+          on {i.on.join(', ') || 'someone else'} · waiting {waitedFor(i.since, now)} · {i.w.id}
+        </span>
+      </span>
+      <Icon name="chevron" size={14} />
+    </button>
+  );
+}

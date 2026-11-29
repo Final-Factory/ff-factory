@@ -1056,6 +1056,9 @@ export function PermissionCard({
   pending,
   decision,
   decidedBy,
+  who,
+  aside,
+  links,
 }: {
   sessionId: string;
   requestId: string;
@@ -1065,6 +1068,12 @@ export function PermissionCard({
   pending: boolean;
   decision?: 'allow' | 'deny';
   decidedBy?: string;
+  /** w6825: who asks, on the Waiting on you list ("Honest co-op client (BEAST) wants to use Bash"). */
+  who?: string;
+  /** w6825: beside the title on the right (how long it has waited). */
+  aside?: ReactNode;
+  /** w6825: links that sit on the card's own "Show the details" row (the Waiting on you list's "Open the agent"). */
+  links?: ReactNode;
 }) {
   const [busy, setBusy] = useState(false);
   // An open "deny and say why" form and its note outlast a reload for a new version (web/src/keep.ts).
@@ -1104,13 +1113,23 @@ export function PermissionCard({
     <div className={`perm perm-${cls}`} data-request-id={requestId}>
       <div className="perm-head">
         <Icon name="bell" size={14} />
-        <span className="perm-title">Wants to use {toolLabel(toolName)}</span>
+        <span className="perm-title">{who ? `${who} wants to use ${toolLabel(toolName)}` : `Wants to use ${toolLabel(toolName)}`}</span>
+        {aside}
       </div>
       {summary && <div className="perm-summary">{summary}</div>}
       {reason && <div className="perm-reason">{reason}</div>}
-      <button className="link-btn" onClick={() => setShowInput(!showInput)}>
-        {showInput ? 'Hide the details' : 'Show the details'}
-      </button>
+      {links ? (
+        <div className="perm-links">
+          <button className="link-btn" onClick={() => setShowInput(!showInput)}>
+            {showInput ? 'Hide the details' : 'Show the details'}
+          </button>
+          {links}
+        </div>
+      ) : (
+        <button className="link-btn" onClick={() => setShowInput(!showInput)}>
+          {showInput ? 'Hide the details' : 'Show the details'}
+        </button>
+      )}
       {showInput && <ToolInput name={toolName} input={input} />}
       {!denyOpen && (
         <div className="perm-actions">
