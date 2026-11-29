@@ -18,15 +18,22 @@
  * helper in an admin-only folder and registers the FFFactoryReadLog task, which runs it as SYSTEM with `--serve`: it serves
  * \\.\pipe\ffw-readlog, which only this account may open, and the daemon speaks to it there the lines it would speak to its
  * own child. Without that task (not installed yet) the daemon starts its own child, as before, which an elevated daemon can run.
+ *
+ * macOS (w7024): machine/macReadLog.c, run as root by the LaunchDaemon com.finalfactory.readlog that the installer's one admin
+ * step registers (scripts/worker/readLogDaemon.ts), from /Library/Application Support/FFFactoryReadLog, which only root can
+ * write. It serves a Unix socket there to the daemon's uid only (never a sandboxed process, never one below an agent host), and
+ * runs /usr/bin/eslogger (Endpoint Security) on fork, exec, exit and open only while the daemon is connected: `readLog: off`
+ * (the daemon never connects) leaves no Endpoint Security client running. The lines it speaks are the Windows helper's.
  */
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
 import readline from 'node:readline';
 import { csHelper } from './csHelper.ts';
-import { READ_LOG_PROTOCOL, READ_LOG_SESSION, READ_LOG_TASK } from './readLogNames.ts';
+import { MAC_READ_LOG_DIR, MAC_READ_LOG_LABEL, MAC_READ_LOG_PLIST, MAC_READ_LOG_SOCKET, READ_LOG_PROTOCOL, READ_LOG_SESSION, READ_LOG_TASK } from './readLogNames.ts';
 
-export { READ_LOG_PROTOCOL, READ_LOG_SESSION, READ_LOG_TASK };
+export { MAC_READ_LOG_DIR, MAC_READ_LOG_LABEL, MAC_READ_LOG_PLIST, MAC_READ_LOG_SOCKET, READ_LOG_PROTOCOL, READ_LOG_SESSION, READ_LOG_TASK };
 
 export type ReadLogMode = 'off' | 'warn';
 
@@ -62,6 +69,40 @@ export function readAllowWin(env: NodeJS.ProcessEnv, root: string): AllowEntry[]
   for (const d of drives) add(d, 'a drive\'s root, opened by path resolution (the folder, not what is in it)', true);
   for (let p = path.win32.dirname(root); p.length > 3 && p !== path.win32.dirname(p); p = path.win32.dirname(p)) {
     add(p, 'a folder above the work folder, opened by path resolution (the folder, not what is in it)', true);
+  }
+  return out;
+}
+
+/**
+ * macOS's allowlist (w7024), by the real paths Endpoint Security reports (/etc is /private/etc). Every user's home but the work
+ * folder, /Users/Shared, /private/tmp and /private/var/folders (every account's temp folders) are not on it: a read there is
+ * what the log is for. /System is listed by its parts, never whole: /System/Volumes/Data is every user's files.
+ */
+export function readAllowMac(root: string): AllowEntry[] {
+  const out: AllowEntry[] = [{ path: root, why: 'the work folder: sandboxes, temp folders, tools, the workers\' own Claude and Codex homes' }];
+  const add = (p: string, why: string, exact?: true) => out.push({ path: p, why, ...(exact ? { exact } : {}) });
+  add('/System/Library', 'macOS itself: frameworks, fonts, locales, the dyld shared cache');
+  add('/System/Applications', 'the apps macOS ships (Terminal, Utilities) and their resources');
+  add('/System/Cryptexes', 'the shared cache and Safari\'s parts on the cryptex volumes, which every program maps');
+  add('/System/iOSSupport', 'Mac Catalyst frameworks some system tools load');
+  add('/System/DriverKit', 'driver frameworks the system loads');
+  add('/usr', 'the system\'s programs, libraries, headers and man pages (git, clang, python3, ssh)');
+  add('/bin', 'the shells and core programs');
+  add('/sbin', 'system programs workers run (ping, ifconfig, mount listings)');
+  add('/Library', 'machine-wide settings, fonts, frameworks and the developer tools: the Unity licence, the system keychain\'s certificates TLS uses, Command Line Tools');
+  add('/Applications', 'installed apps workers run: Unity, Xcode, Steam\'s tools');
+  add('/opt/homebrew', 'Homebrew\'s programs and libraries (node, gh, ffmpeg)');
+  add('/usr/local', 'programs installed outside Homebrew\'s prefix');
+  add('/dev', 'devices every program opens: /dev/null, /dev/tty, /dev/urandom');
+  add('/private/etc', 'system settings every program reads: hosts, resolv.conf, ssl certificates, the zsh and ssh defaults');
+  add('/private/var/db/timezone', 'the time zone data');
+  add('/private/var/select', 'which shell /bin/sh runs');
+  add('/private/var/run', 'resolv.conf and the system daemons\' sockets');
+  add('/Volumes', 'mounted volumes by their names, opened by path resolution of mounted disk images (Unity\'s, Xcode\'s)', true);
+  // the root, /private and the folders above the work folder, as paths only: resolving a path or listing its parent opens them
+  for (const p of ['/', '/private', '/private/var', '/System', '/System/Volumes', '/System/Volumes/Data', '/Users']) add(p, 'a folder opened by path resolution (the folder, not what is in it)', true);
+  for (let p = path.posix.dirname(root); p !== '/' && p !== path.posix.dirname(p); p = path.posix.dirname(p)) {
+    if (!out.some((e) => e.path === p)) add(p, 'a folder above the work folder, opened by path resolution (the folder, not what is in it)', true);
   }
   return out;
 }
@@ -118,6 +159,9 @@ export interface ReadLogDeps {
   /** Tries the elevated helper first (`exe --client`, through `start`): the daemon's way; off by default when a test gives
    *  `start`, so its fake child is the helper's own. */
   elevated?: boolean;
+  /** macOS, tests only: the root helper's socket (default MAC_READ_LOG_SOCKET) and the check that it is root's alone. */
+  macSocket?: string;
+  macTrust?: (sock: string) => string | undefined;
 }
 
 
@@ -146,6 +190,7 @@ const PIPE_STEADY_MS = 10 * 60_000;
 /** The folder a path's log line is grouped by: the path's first three parts (`C:\Users\rydin`), the file for a shorter one. */
 export function folderOf(p: string): string {
   const parts = p.split(/[\\/]+/).filter(Boolean);
+  if (p.startsWith('/')) return `/${parts.slice(0, 3).join('/')}`;
   if (p.startsWith('\\\\')) return `\\\\${parts.slice(0, 3).join('\\')}`;
   return parts.slice(0, 3).join('\\');
 }
@@ -184,11 +229,12 @@ export class ReadLog {
   }
 
   get enabled(): boolean {
-    return this.platform === 'win32' && this.d.mode !== 'off' && !!this.d.root;
+    return (this.platform === 'win32' || this.platform === 'darwin') && this.d.mode !== 'off' && !!this.d.root;
   }
 
   /** Starts the helper (warn), or stops a session an earlier daemon left behind (off). Never throws. */
   start(): void {
+    if (this.platform === 'darwin') return this.startMac();
     if (this.platform !== 'win32') return;
     try {
       this.prune();
@@ -202,6 +248,66 @@ export class ReadLog {
       if (this.d.elevated ?? !this.d.start) return this.tryPipe(exe);
       this.launch(exe);
     } catch (e) {
+      this.later(`it failed to start: ${(e as Error).message}`);
+    }
+  }
+
+  /**
+   * macOS: the root helper's socket, used only when it and every folder above it are root's alone (a socket any other account
+   * could have made would let that account feed the log or hear it). Off: nothing to stop, the helper runs eslogger only while
+   * a daemon is connected.
+   */
+  private startMac(): void {
+    if (this.trying || this.child) return;
+    try {
+      this.prune();
+      if (this.d.mode === 'off' || !this.d.root) return;
+      const sock = this.d.macSocket ?? MAC_READ_LOG_SOCKET;
+      const untrusted = (this.d.macTrust ?? macSocketTrust)(sock);
+      if (untrusted) return this.later(`the root helper is not installed (${untrusted}; an install or update adds it in its administrator prompt)`);
+      this.trying = true;
+      const conn = net.createConnection(sock);
+      let done = false;
+      const rl = readline.createInterface({ input: conn });
+      rl.on('error', () => undefined);
+      const give = (why: string) => {
+        if (done) return;
+        done = true;
+        this.trying = false;
+        clearTimeout(timer);
+        rl.close();
+        conn.destroy();
+        this.later(why);
+      };
+      const timer = setTimeout(() => give('the root helper did not answer in 10 s'), 10_000);
+      timer.unref?.();
+      conn.on('error', (e) => give(`the root helper's socket: ${e.message}`));
+      // a helper that refuses this client closes at once (it said why in its helper.log)
+      conn.on('close', () => give(`the root helper closed the socket before its hello (another client holds it, or it refused this daemon: ${MAC_READ_LOG_DIR}/helper.log says why)`));
+      rl.once('line', (line) => {
+        let m: { event?: string; protocol?: number } = {};
+        try {
+          m = JSON.parse(line);
+        } catch {
+          // not a hello
+        }
+        if (m.event !== 'hello' || m.protocol !== READ_LOG_PROTOCOL) return give(`the root helper speaks protocol ${m.protocol ?? '?'}, this daemon ${READ_LOG_PROTOCOL} (the next install or update refreshes it)`);
+        if (done) return;
+        done = true;
+        this.trying = false;
+        clearTimeout(timer);
+        conn.removeAllListeners('close');
+        conn.removeAllListeners('error');
+        if (this.stopped) return void conn.destroy();
+        this.elevated = true;
+        const helper: Helper = {
+          stdin: conn,
+          on: (ev: 'exit' | 'error', f: (x: never) => void) => (ev === 'exit' ? conn.on('close', () => (f as (c: number | null) => void)(null)) : conn.on('error', f as (e: Error) => void)),
+        };
+        this.attach(helper, rl);
+      });
+    } catch (e) {
+      this.trying = false;
       this.later(`it failed to start: ${(e as Error).message}`);
     }
   }
@@ -304,7 +410,8 @@ export class ReadLog {
     let error: string | undefined;
     child.stdin?.on('error', () => undefined);
     child.on('error', (e) => (error = e.message));
-    for (const a of readAllowWin(this.d.env ?? process.env, this.d.root!)) child.stdin?.write(`${a.exact ? 'exact' : 'allow'} ${a.path}\n`);
+    const allow = this.platform === 'darwin' ? readAllowMac(this.d.root!) : readAllowWin(this.d.env ?? process.env, this.d.root!);
+    for (const a of allow) child.stdin?.write(`${a.exact ? 'exact' : 'allow'} ${a.path}\n`);
     // w6715: an orphaned Low process counts as a worker's only when it runs a program from here or carries FF_SESSION_ID
     child.stdin?.write(`work ${this.d.root}\n`);
     this.tick();
@@ -317,7 +424,7 @@ export class ReadLog {
       }
       if (m.event === 'ready') this.readyAt = this.now().getTime();
       // w7029: a fallback says why, or a test (and a person) cannot tell what kept the elevated helper out
-      if (m.event === 'ready') this.d.log(`read log: running${this.elevated ? ` (the elevated helper, ${READ_LOG_TASK})` : this.noPipe ? ` (its own helper: ${this.noPipe})` : ''} (warn only: it records what workers open outside ${this.d.root} and refuses nothing)`);
+      if (m.event === 'ready') this.d.log(`read log: running${this.elevated ? (this.platform === 'darwin' ? ` (the root helper, ${MAC_READ_LOG_LABEL})` : ` (the elevated helper, ${READ_LOG_TASK})`) : this.noPipe ? ` (its own helper: ${this.noPipe})` : ''} (warn only: it records what workers open outside ${this.d.root} and refuses nothing)`);
       else if (m.event === 'error') error = String(m.why);
       else if (m.event === 'read') this.onRead(m as unknown as ReadLine);
       else if (m.event === 'stat') this.onStat(m as unknown as ReadStat);
@@ -400,17 +507,20 @@ export class ReadLog {
     this.flagged.add(key);
     this.lines++;
     // root 0: a Low process found at the helper's start with no living parent (a tool whose shell exited)
-    const name = who ? `${who.session}${who.sandbox ? ` (${who.sandbox})` : ''}` : r.root === 0 ? 'a Low worker process' : `agent host ${r.root}`;
-    this.d.log(`read log: ${name}: ${path.win32.basename(r.image) || `pid ${r.pid}`} read ${r.path}, outside the work folder and not on the allowlist (warn only: nothing was refused)`);
+    const orphan = this.platform === 'darwin' ? 'an orphaned worker process' : 'a Low worker process';
+    const name = who ? `${who.session}${who.sandbox ? ` (${who.sandbox})` : ''}` : r.root === 0 ? orphan : `agent host ${r.root}`;
+    this.d.log(`read log: ${name}: ${(this.platform === 'darwin' ? path.posix : path.win32).basename(r.image) || `pid ${r.pid}`} read ${r.path}, outside the work folder and not on the allowlist (warn only: nothing was refused)`);
   }
 
   private onStat(s: ReadStat): void {
     if (this.firstStat) {
       this.firstStat = false;
-      this.d.log(`read log: its first minute saw ${s.fileEvents} file opens on the machine and ${s.procEvents} process events, followed ${s.tracked} worker processes, reported ${s.reported}${s.fileEvents === 0 ? '. WARNING: no file opens at all: the session runs but Kernel-File gives it nothing' : ''}`);
+      const source = this.platform === 'darwin' ? 'eslogger' : 'Kernel-File';
+      this.d.log(`read log: its first minute saw ${s.fileEvents} file opens on the machine and ${s.procEvents} process events, followed ${s.tracked} worker processes, reported ${s.reported}${s.fileEvents === 0 ? `. WARNING: no file opens at all: the session runs but ${source} gives it nothing` : ''}`);
     }
     const overflow = s.overflow ?? 0;
-    if (s.dropped || s.lost || overflow) this.d.log(`read log: ${s.dropped} reads over the helper's cap, ${overflow} events over a process's waiting cap and ${s.lost} events ETW lost in the last minute (not in the file)`);
+    const lostBy = this.platform === 'darwin' ? 'Endpoint Security' : 'ETW';
+    if (s.dropped || s.lost || overflow) this.d.log(`read log: ${s.dropped} reads over the helper's cap, ${overflow} events over a process's waiting cap and ${s.lost} events ${lostBy} lost in the last minute (not in the file)`);
   }
 
   /** Read-log files older than READ_LOG_KEEP_DAYS go. */
@@ -427,5 +537,27 @@ export class ReadLog {
       const m = /^read-log-(\d{4}-\d{2}-\d{2})\.jsonl$/.exec(n);
       if (m && m[1]! < cutoff) fs.rmSync(path.join(dir, n), { force: true });
     }
+  }
+}
+
+/** Why the root helper's socket is not to be trusted, or undefined: it and every folder above it must be root's, no link, and
+ *  writable by nobody else, so no other account can have put it there. */
+export function macSocketTrust(sock: string): string | undefined {
+  let st: fs.Stats;
+  try {
+    st = fs.lstatSync(sock);
+  } catch {
+    return `no socket at ${sock}`;
+  }
+  if (!st.isSocket() || st.uid !== 0) return `${sock} is not root's socket`;
+  for (let p = path.posix.dirname(sock); ; p = path.posix.dirname(p)) {
+    let d: fs.Stats;
+    try {
+      d = fs.lstatSync(p);
+    } catch {
+      return `${p} is missing`;
+    }
+    if (!d.isDirectory() || d.isSymbolicLink() || d.uid !== 0 || d.mode & 0o022) return `${p} is not root's alone`;
+    if (p === '/') return undefined;
   }
 }

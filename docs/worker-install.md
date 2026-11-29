@@ -679,6 +679,10 @@ reinstalling beast and m5 on 2026-10-07, f3f19c0 → 9ea8476):
   The read log's elevated helper (the SYSTEM task `FFFactoryReadLog`, w6599, [worker-fence.md](worker-fence.md)) is one
   of these steps on every Windows PC but a second instance (a firewall suffix): every install and update re-makes it, and
   an unattended update counts `readLogTask missing` (read with `schtasks /query`) as drift to heal.
+  On a Mac the same administrator step (sudo) builds the read log's root helper, the LaunchDaemon
+  `com.finalfactory.readlog` (w7024, [worker-fence.md](worker-fence.md#the-read-log-on-macos-w7024)); an update with no
+  terminal says its command, `worker.ts read-log-helper --root <root>`, instead. The person also gives `/usr/bin/eslogger`
+  Full Disk Access once.
 - **On a Mac, the PATH keeps its order.** The new LaunchAgent plist keeps the old plist's PATH entries first, in their
   order, and adds only folders that are new. m5's `~/.unity/bin` had moved to the end. On Windows the task carries no
   environment of its own (its XML has a user and an action only), so there is nothing there to keep. The task's user
