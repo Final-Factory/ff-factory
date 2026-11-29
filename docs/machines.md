@@ -832,9 +832,12 @@ thresholds) and its folders may differ. Each daemon reports, in its hello (probe
   unelevated (w6913, machine/helperBaseline.ts, docs/worker-install.md "The helper baseline"): `install.nodeRule`,
   `install.slotRules`, `install.ffuRules`, `install.unityRules`, `install.slotFile` and `install.portalSsh`, each `ok`
   (`tailnet` for the node rule) when the machine has what the installer gives every Windows worker; list_machines also
-  says `helpers off the baseline (w6913): ...` for a Windows machine off it, and when its heal prompt was declined. On macOS and Linux they come from
-  root.json's outside list (`installHelpersOf`, machine/installSsh.ts): `install.firewallGroups` and `install.portalSsh`
-  (`yes` when the portal's ssh key is authorized).
+  says `helpers off the baseline (w6913): ...` for a Windows machine off it, and when its heal prompt was declined. On macOS and Linux they are read
+  from the machine too (`readUnixHelpers`, the same check on every OS): `install.slotFile` (`~/.config/finalfactory/player-slots.json`
+  points at this root's players with its pair count; a test install, which writes none, is `ok (a test install makes none)`)
+  and `install.portalSsh` (`ok` when an sshd answers on 127.0.0.1:22 and `~/.ssh/authorized_keys` holds the portal's key,
+  `ok (no sshd)` when none answers: Remote Login and sshd are never turned on). There are no firewall rules there. A daemon
+  older than this reports root.json's `install.firewallGroups` and a yes/no `install.portalSsh`, which the card never judges.
 
 list_machines compares each machine with every other machine of its OS that has a report (an offline one by its last
 report), adding the portal's own sandbox

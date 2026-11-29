@@ -879,8 +879,11 @@ machine_update helper_heal off|warn|on`, `install.ps1 -Update -HelperHeal`, inst
 Linux machine accepts and keeps without effect) sets what an update over the daemon's link does when the machine is off it:
 `on` (unset, the default) asks the one administrator prompt; `warn` only reports; `off` says nothing and asks nothing.
 Both are the way back with no person at the machine. An install, a join, an elevated update and one run at the PC make the
-helpers whatever the setting. The daemon's flags are reported whatever the setting. Mac and Linux have no helpers outside
-the root to read: their slot config and supervisor are rewritten by every install.
+helpers whatever the setting. The daemon's flags are reported whatever the setting. **Mac and Linux run the same check**
+(w6913): the slot config (`~/.config/finalfactory/player-slots.json`) and the portal's key in `~/.ssh/authorized_keys`
+where an sshd answers (Remote Login on a Mac), read from the machine by the daemon's hello and after every update. Both
+are written again by every update with no administrator rights, so drift there needs no prompt: the next update puts it
+back. Off the baseline shows on the card as on Windows; `helper_heal off` silences the line.
 
 Measured before the heal (registry read-backs, unelevated): BEAST (w6915), LothDesktop (w6916) and LothLaptop (w6912)
 all had the agent node's rule open to any address; lothsahn closed it to the tailnet on every worker on 2026-11-28

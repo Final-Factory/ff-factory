@@ -43,7 +43,7 @@ import { gitFence, gitFenceEnv, isGit, REFUSED_EXIT, refusedStderr } from '../..
 import { daemonNodePinLine } from '../../shared/machineBaseline.ts';
 import { pathWithFirst, pinnedLfsDir, pinnedNode, placePinnedTools, toolsOnlyRoot, withoutGonePinned } from './unixTools.ts';
 import { leftoverAside, processesNaming, putOldInstallBack, setOldInstallAside } from './reinstallPosix.ts';
-import { helperDrift, helperDriftLine, helperHealSetting, readHealRecord, readHelperBaseline, unityEditors, type HelperHealSetting } from '../../machine/helperBaseline.ts';
+import { helperDrift, helperDriftLine, helperHealSetting, readHealRecord, readHelperBaseline, readUnixHelpers, unityEditors, type HelperHealSetting } from '../../machine/helperBaseline.ts';
 import { NODE_GROUP, agentNodeDir, agentNodeExe, ensureAgentNode, ensureDaemonNode, firewallCheckScript, parseFirewallCheck } from '../../server/agentNode.ts';
 import { ensureDaemonPython } from '../../server/daemonPython.ts';
 import { ADMIN_PROBE_PS, aclArgs, adminFromProbe, authorizeIn, authorizedKeysFile, fetchPortalKey, hostnameFallback, keyBlob, parseKeyscan, registerSsh, revokeIn, tailnetNameOf, tailscaleCandidates } from './portalSsh.ts';
@@ -3024,7 +3024,7 @@ export async function tools(root: string, ownerFlag?: string): Promise<number> {
  * nothing; helperHeal off says nothing.
  */
 async function helperBaselineReport(l: Layout, m: Manifest, heal: HelperHealSetting) {
-  if (!isWin || heal === 'off') return;
+  if (heal === 'off') return;
   // A report, never a verdict: whatever it meets, the update, tools run or install goes on as it would without it (a
   // throw here would fail a link update and put the old daemon back, w6913 review).
   const drift = await helperDriftNow(l, m);
@@ -3033,7 +3033,7 @@ async function helperBaselineReport(l: Layout, m: Manifest, heal: HelperHealSett
   // Nothing off any more: a declined heal's record goes, so a later loss asks again.
   if (!drift.length && declined) clearHealRecord(l.root);
   const after = declined && drift.length ? `The heal's administrator prompt was declined or failed on ${declined.at.slice(0, 10)} (${declined.why.slice(0, 160)}); updates over the daemon's link ask again only when something new is missing, and the installer run at the PC asks now.` : undefined;
-  say(helperDriftLine(drift, heal, after) ?? 'Helper baseline (w6913): the firewall rules (the agent node tailnet only), the slot config and the portal key where an sshd runs are as the installer gives them.');
+  say(helperDriftLine(drift, heal, after) ?? `Helper baseline (w6913): ${isWin ? 'the firewall rules (the agent node tailnet only), ' : ''}the slot config and the portal key where an sshd runs are as the installer gives them.`);
 }
 
 /**
@@ -3042,8 +3042,9 @@ async function helperBaselineReport(l: Layout, m: Manifest, heal: HelperHealSett
  * root.json lists only after the step. Never throws.
  */
 async function helperDriftNow(l: Layout, m: Manifest, keyPlaced = false): Promise<string[] | undefined> {
-  if (!isWin) return [];
   try {
+    // A Mac or Linux PC: its slot config and the portal's key where an sshd runs (no firewall rules are made there).
+    if (!isWin) return helperDrift(await readUnixHelpers({ root: l.root, pairs: m.slots, platform: process.platform }));
     const flags = await readHelperBaseline({ root: l.root, pairs: m.slots, key: keyPlaced || m.outside.some((x) => x.kind === 'authorized-key'), ps: (script) => ps('reading the helper baseline', script, 60_000), ...(m.firewallSuffix ? { suffix: m.firewallSuffix } : {}) });
     return helperDrift(flags);
   } catch {

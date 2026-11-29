@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
-import { HELPER_KEYS, helperBaselineLine, helperBaselineScript, helperDrift, helperDriftLine, helperFlags, helperHealSetting, helperPrograms, parseHelperBaseline, readHelperBaseline, slotFileState, winSlotConfig } from './helperBaseline.ts';
+import { HELPER_KEYS, helperBaselineLine, helperBaselineScript, helperDrift, helperDriftLine, helperFlags, helperHealSetting, helperPrograms, parseHelperBaseline, readHelperBaseline, readUnixHelpers, slotFileState, unixSlotConfig, winSlotConfig } from './helperBaseline.ts';
 import { helperFlagsFor, installFlags, resetHelperFlags } from './baseline.ts';
 
 const ROOT = 'F:\\ffw';
@@ -150,7 +150,7 @@ test('readHelperBaseline: off Windows reads nothing; a failed read is unread; a 
   assert.equal(suffixed['install.nodeRule'], 'tailnet');
 });
 
-test("installFlags: Windows reads the machine with root.json's pairs and key; elsewhere root.json's record", async (t) => {
+test("installFlags: Windows reads the machine with root.json's pairs and key; a Mac or Linux PC reads its own (w6913)", async (t) => {
   const root = fs.mkdtempSync(path.join(process.env.TMPDIR ?? '/tmp', 'helper-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   fs.writeFileSync(path.join(root, 'root.json'), JSON.stringify({ slots: 3, outside: [{ kind: 'firewall-group', name: 'Final Factory player slots' }] }));
@@ -160,8 +160,48 @@ test("installFlags: Windows reads the machine with root.json's pairs and key; el
   assert.equal(win['install.portalSsh'], 'ok (no sshd)');
   assert.equal(win['install.slotRules'], 'unread 6 of 6', 'no ok line for a slot: unread, not ok');
   const mac = await installFlags(root, 'darwin', async () => assert.fail('no PowerShell off Windows'));
-  assert.deepEqual(mac, { 'install.firewallGroups': '1', 'install.portalSsh': 'no' });
+  // This root lists no slot config, as a test install's does not: not judged on it. The key's answer is this computer's.
+  assert.equal(mac['install.slotFile'], 'ok (a test install makes none)');
+  assert.match(mac['install.portalSsh'], /^(ok \(no sshd\)|missing \(sshd runs, no key\)|unread)$/);
+  assert.equal('install.firewallGroups' in mac, false);
+  assert.deepEqual(await installFlags(root, 'freebsd', async () => ''), { 'install.firewallGroups': '1', 'install.portalSsh': 'no' }, 'any other OS: root.json');
   assert.deepEqual(await installFlags(undefined, 'win32', async () => ''), {});
+});
+
+test('readUnixHelpers: a Mac or Linux install is read from the machine: the slot config and the key where an sshd runs (w6913)', async () => {
+  const home = '/Users/w';
+  const cfg = unixSlotConfig(home);
+  assert.equal(cfg, '/Users/w/.config/finalfactory/player-slots.json');
+  const keys = '/Users/w/.ssh/authorized_keys';
+  const files: Record<string, string> = {
+    '/r/root.json': JSON.stringify({ slots: 2, outside: [{ kind: 'file', name: cfg }, { kind: 'authorized-key', name: keys, note: 'AAAAblob' }] }),
+    [cfg]: JSON.stringify({ root: '/r/players', layout: 'sandbox-pairs', count: 2 }),
+    [keys]: 'ssh-ed25519 AAAAother x\nssh-ed25519 AAAAblob portal\n',
+  };
+  const read = (f: string) => {
+    if (f in files) return files[f];
+    throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+  };
+  const at = (over: Record<string, string>, sshd: boolean | 'throw') =>
+    readUnixHelpers({ root: '/r', pairs: 2, platform: 'darwin', home, read: (f) => (f in over ? over[f] : read(f)), sshd: async () => (sshd === 'throw' ? Promise.reject(new Error('x')) : sshd) });
+  assert.deepEqual(await at({}, true), { 'install.slotFile': 'ok', 'install.portalSsh': 'ok' });
+  assert.deepEqual(helperDrift(await at({}, true)), []);
+  // Remote Login off: never turned on, so no key is ok.
+  assert.equal((await at({ [keys]: '' }, false))['install.portalSsh'], 'ok (no sshd)');
+  // Remote Login on and the key gone (a person's edit): off the baseline; the next update writes it back, no prompt.
+  assert.equal((await at({ [keys]: 'ssh-ed25519 AAAAother x\n' }, true))['install.portalSsh'], 'missing (sshd runs, no key)');
+  assert.equal((await at({}, 'throw'))['install.portalSsh'], 'unread');
+  // The slot config pointing at another root or count: stale.
+  assert.equal((await at({ [cfg]: JSON.stringify({ root: '/other/players', count: 2 }) }, true))['install.slotFile'], 'stale');
+  assert.equal((await at({ [cfg]: JSON.stringify({ root: '/r/players', count: 3 }) }, true))['install.slotFile'], 'stale');
+  // Paths on a Mac compare with case.
+  assert.equal((await at({ [cfg]: JSON.stringify({ root: '/R/players', count: 2 }) }, true))['install.slotFile'], 'stale');
+  // No root.json: nothing to say.
+  assert.deepEqual(await readUnixHelpers({ root: '/none', pairs: 2, platform: 'linux', home, read, sshd: async () => false }), {});
+  // The card judges a Mac or Linux PC only once its daemon reads the machine (install.slotFile), never on an old daemon's yes/no.
+  assert.equal(helperBaselineLine('darwin', { 'install.firewallGroups': '0', 'install.portalSsh': 'no' }), undefined);
+  assert.equal(helperBaselineLine('linux', { 'install.slotFile': 'ok', 'install.portalSsh': 'ok (no sshd)' }), undefined);
+  assert.match(helperBaselineLine('darwin', { 'install.slotFile': 'missing', 'install.portalSsh': 'ok' })!, /helpers off the baseline \(w6913\): slotFile missing/);
 });
 
 test('helperFlagsFor: the hello waits only so long for the read, then answers the last one and lets this one finish (w6913 review)', async () => {
