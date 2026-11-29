@@ -451,6 +451,20 @@ test('w7002 enforce: an enforcing machine gets its portal values from its file, 
   assert.deepEqual(writes().at(-1), { type: 'machine_config_portal', values: { maxUnity: 3 } });
   done({ ...who, maxUnity: 3 });
   assert.equal(store.machines.get('pc')!.machineConfigBase?.maxUnity, 3);
+  // The first of two writes shows while the second is on its way, and the person changes back to the first: the second's
+  // report is still the portal's own, so the person's last value goes to the file (w7002 review 5, delta).
+  machines.deployMachine({ id: 'pc', maxUnity: 1 });
+  const one = seq();
+  machines.deployMachine({ id: 'pc', maxUnity: 4 });
+  send(report({ ...who, maxUnity: 1 }, { trusted: true, portalSeq: one }));
+  machines.deployMachine({ id: 'pc', maxUnity: 1 });
+  send(report({ ...who, maxUnity: 4 }, { trusted: true, portalSeq: one }));
+  assert.equal(store.machines.get('pc')!.maxUnity, 1, "the person's last value stays");
+  assert.deepEqual(writes().at(-1), { type: 'machine_config_portal', values: { maxUnity: 1 } });
+  done({ ...who, maxUnity: 1 });
+  assert.equal(store.machines.get('pc')!.machineConfigBase?.maxUnity, 1);
+  machines.deployMachine({ id: 'pc', maxUnity: 3 });
+  done({ ...who, maxUnity: 3 });
   // An older daemon (no portalSeq) whose file never shows the write: after 15 minutes from the last new value, resends
   // included, the write counts as done and a hand edit is the file's again.
   machines.deployMachine({ id: 'pc', maxUnity: 1 });

@@ -6058,8 +6058,14 @@ export class Daemon {
         const values = sanitizePortalWrite(msg.values);
         const seq = typeof msg.seq === 'number' && Number.isFinite(msg.seq) ? msg.seq : undefined;
         if (values) this.writePortalConfig(values, seq);
-        else if (seq !== undefined) this.mcPortalSeq = seq;
-        else log('machine config (w7002): the portal\'s values were not written: none is a portal key within its bounds');
+        else {
+          log('machine config (w7002): the portal\'s values were not written: none is a portal key within its bounds');
+          if (seq !== undefined) {
+            this.mcPortalSeq = seq;
+            const r = this.machineConfigReport(false);
+            if (r) this.send({ type: 'machine_config', machineConfig: r });
+          }
+        }
         return;
       }
       case 'outside_watch': {
