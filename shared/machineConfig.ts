@@ -787,8 +787,11 @@ export function portalConfigSync(file: Record<string, unknown>, portal: Record<s
   const changed: string[] = [];
   const write: Record<string, unknown> = {};
   const view = { ...file };
+  // A portal value outside the portal's own bounds is one it sets itself (a local machine's clean-up of none, server/index.ts
+  // cleanupFor): neither taken from the file nor written into it, only reported (w7002 re-review 1).
+  const own = PORTAL_WRITE_KEYS.filter((k) => portal[k] !== undefined && portalValueProblem(k, portal[k]));
   for (const k of PORTAL_WRITE_KEYS) {
-    if (dropped.includes(k) || file[k] === undefined || samePortalValue(k, file[k], portal[k])) continue;
+    if (dropped.includes(k) || own.includes(k) || file[k] === undefined || samePortalValue(k, file[k], portal[k])) continue;
     // No agreement on the key yet is the file's: it is the system of record.
     const portalMoved = base !== undefined && k in base && !samePortalValue(k, portal[k], base[k]);
     if (!o.installOwned?.includes(k) && !portalMoved) continue;
@@ -797,14 +800,21 @@ export function portalConfigSync(file: Record<string, unknown>, portal: Record<s
     if (portal[k] === undefined) write[k] = null;
   }
   const plan = portalConfigPlan(view, portal, dropped);
+  for (const t of plan.take.filter((x) => own.includes(x.key))) plan.reported.push({ key: t.key, why: "the portal sets this machine's own value, outside the file's bounds" });
+  plan.take = plan.take.filter((x) => !own.includes(x.key));
   // What the daemon would drop (sanitizePortalWrite) is never sent; cleanup's every-machine staleOutput stays out of the file
   // (w7002 review P2-2, P2-3).
   for (const t of plan.toFile) {
     const v = t.key === 'cleanup' ? portalStoredValue('cleanup', t.value) : t.value;
     if (PORTAL_WRITE_KEYS.includes(t.key) && v !== undefined && !portalValueProblem(t.key, v) && (JSON.stringify(v) ?? '').length <= 1000) write[t.key] = v;
   }
-  // A portal value that cannot be written (a local machine's clean-up of none) is reported as drift, not as a pending write.
+  // A portal value that cannot be written (a local machine's clean-up of none, a list over 1000 characters) is reported as
+  // drift, not as a pending write nor as going into the file (w7002 re-review 1, 4).
   const pending = changed.filter((k) => k in write);
+  for (const t of plan.toFile.filter((x) => !(x.key in write))) {
+    plan.reported.push({ key: t.key, why: "the portal's value cannot go into the file (out of its bounds or over 1000 characters)" });
+  }
+  plan.toFile = plan.toFile.filter((x) => x.key in write);
   const next: Record<string, unknown> = { ...(base ?? {}) };
   for (const k of PORTAL_WRITE_KEYS) {
     const took = plan.take.find((t) => t.key === k);

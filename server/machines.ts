@@ -1,6 +1,6 @@
 import { noteBench, recentPlayers, type PlayerSeen } from './crashHolds.ts';
 import { sanitizeBaseline } from '../shared/machineBaseline.ts';
-import { PORTAL_KEY_HOMES, portalConfigSync, SANDBOX_LIMIT_BOUNDS, sanitizeMachineConfigReport, storedMachineDir, type PortalConfigSync } from '../shared/machineConfig.ts';
+import { PORTAL_KEY_HOMES, portalConfigSync, samePortalValue, SANDBOX_LIMIT_BOUNDS, sanitizeMachineConfigReport, storedMachineDir, type PortalConfigSync } from '../shared/machineConfig.ts';
 import { MACHINE_ID, dropStagedToken, enrolledMachines, issueMachineToken, machineTokensFile, promoteStagedToken, readMachineTokens, revokeMachineToken, stageMachineToken, stagedKey, tokenSha } from './machineTokens.ts';
 import { JoinCodes, checkJoinLimits, joinRefusal, machineJoinsFile, type JoinLimits } from './machineJoin.ts';
 import fs from 'node:fs';
@@ -766,6 +766,16 @@ export class MachineManager {
           if (m.machineConfigBase && t.key in m.machineConfigBase) s.base[t.key] = m.machineConfigBase[t.key];
           else delete s.base[t.key];
         }
+      }
+    }
+    // A take the portal could not hold (a default filled in again, a local machine's clean-up of none) did not move it: the
+    // portal's value is the agreement then, so it is not mistaken next time for a person's change that overwrites the
+    // file (w7002 re-review 2). The key stays as drift.
+    const now = this.configValuesOf(m);
+    for (const t of s.plan.take) {
+      if (!samePortalValue(t.key, now[t.key], t.to)) {
+        if (now[t.key] === undefined) delete s.base[t.key];
+        else s.base[t.key] = now[t.key];
       }
     }
     if (s.plan.take.length) console.log(`machine config (w7002): ${m.id} took ${s.plan.take.map((t) => t.key).join(', ')} from its file`);
@@ -2721,6 +2731,8 @@ export class MachineManager {
 
   /** Wire a connected daemon (exported for tests: any WebSocket works). */
   attach(id: string, ws: WebSocket, hash?: string) {
+    // w7002: a write sent on a link this one replaces may be lost with it (its close skips detach); the hello sends it again.
+    this.mcWrites.delete(id);
     const old = this.links.get(id);
     if (old) old.ws.close(4000, 'replaced by a newer connection');
     const link: { ws: WebSocket; lastPong: number; since: number; hash?: string } = { ws, lastPong: Date.now(), since: Date.now(), ...(hash ? { hash } : {}) };

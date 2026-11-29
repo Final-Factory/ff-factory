@@ -135,7 +135,11 @@ into the file (never a worker). Stages, as above:
    (machine/machineConfig.ts `writeMachineConfigPortal`), but only into a file its last trust check trusted, read at that
    check's stamp: a file changed since may be another account's, and the daemon's write would make it the daemon's own.
    Then it checks the file again at once and sends its report, which says why a write was not made (`writeError`). A write
-   the daemon did not make is sent again at its next hello, or 10 minutes after the last send while it stays connected.
+   the daemon did not make is sent again at its next hello, or 10 minutes after the last send while it stays connected;
+   one refused because the file changed since its check (an update's own write) is written once more by the daemon as
+   soon as its new check trusts the file. On Windows `%ProgramData%\FinalFactory` gives Users read and add-file but no
+   delete-child (measured on BEAST, 2026-11-29), so a file an elevated update wrote could not be replaced by the daemon:
+   the update gives the file to the task's user, with Modify on it (`machineConfigWrite`, as `giveTo` does).
    Values taken into config.json (activityPause, cleanup) are sent to the daemon at once, as set_app_config sends them.
    cleanup's every-machine staleOutput never goes into a file, and a portal value the file cannot hold (out of bounds, or
    over 1000 characters) is reported as drift, not sent. A file value out of bounds with no agreement yet is refused, and

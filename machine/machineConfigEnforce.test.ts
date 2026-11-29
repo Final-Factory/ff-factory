@@ -232,6 +232,14 @@ test('w7002 review P1-1: the update keeps the portal section the restarted daemo
     const lines = await machineConfigWrite(file, c, { ...fenced, longRuns: 5 }, { ownerCheck: async () => 'owned by someone else' });
     assert.match(lines[0], /^WARNING: .*not trusted now \(owned by someone else\)/);
     assert.equal((JSON.parse(fs.readFileSync(file, 'utf8')) as MachineConfig).daemon.longRuns, 4);
+    // Re-review P1-A: an elevated run gives the file to the task's user (Windows only; elsewhere nothing to give).
+    const given = await machineConfigWrite(file, c, fenced, { ownerCheck: async () => undefined, owner: 'no-such-user-w7002', platform: 'linux' });
+    assert.equal(given.length, 1, 'not Windows: written, nothing given');
+    if (process.platform === 'win32') {
+      const refused = await machineConfigWrite(file, c, fenced, { ownerCheck: async () => undefined, owner: 'no-such-user-w7002' });
+      assert.match(refused.at(-1) ?? '', /could not be given to no-such-user-w7002 .*cannot write the portal's values/);
+      assert.ok(!fs.readdirSync(dir).some((f) => f.endsWith('.tmp')), 'no temp file left');
+    }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

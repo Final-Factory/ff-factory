@@ -287,11 +287,18 @@ test('w7002 enforce: the file wins where only it changed, a person\'s portal cha
   // Review P2-3: cleanup's every-machine staleOutput never goes into one machine's file.
   const stale = { everyMinutes: 60, softFreeGB: 50 };
   assert.deepEqual(portalConfigSync({}, { cleanup: { ...stale, staleOutput: { mode: 'warn' } } }, undefined).write, { cleanup: stale });
-  // P2-4: a portal value the file cannot hold (a local machine's clean-up of none) is no pending write.
-  const local = portalConfigSync({ cleanup: stale }, { cleanup: { everyMinutes: 0, softFreeGB: 0 } }, { cleanup: stale });
-  assert.deepEqual([local.changed, local.write], [[], {}]);
-  // P2-2: nothing the daemon would drop for its length is sent.
-  assert.deepEqual(portalConfigSync({}, { protectedPaths: Array.from({ length: 60 }, (_, i) => `C:/some/long/folder/name/${i}`) }, undefined).write, {});
+  // P2-4: a portal value the file cannot hold (a local machine's clean-up of none) is neither taken nor written: drift only.
+  for (const b of [{ cleanup: stale }, undefined]) {
+    const local = portalConfigSync({ cleanup: stale }, { cleanup: { everyMinutes: 0, softFreeGB: 0 } }, b);
+    assert.deepEqual([local.changed, local.write, local.plan.take, local.plan.toFile, local.plan.reported.map((r) => r.key)], [[], {}, [], [], ['cleanup']]);
+  }
+  assert.deepEqual(portalConfigSync({}, { cleanup: { everyMinutes: 0, softFreeGB: 0 } }, undefined).plan.toFile, []);
+  // P2-2: nothing the daemon would drop for its length is sent, and it is said as drift, not as going into the file.
+  const paths = Array.from({ length: 18 }, (_, i) => `C:/some/quite/long/folder/name/that/goes/on/and/on/number/${i}/x`);
+  assert.equal(portalValueProblem('protectedPaths', paths), undefined, 'within bounds');
+  assert.ok(JSON.stringify(paths).length > 1000);
+  const long = portalConfigSync({}, { protectedPaths: paths }, undefined);
+  assert.deepEqual([long.write, long.plan.toFile, long.plan.reported.map((r) => r.key)], [{}, [], ['protectedPaths']]);
   // P2-7: an out-of-bounds file value is refused, the portal's becomes the agreement, and a person's later change overwrites it.
   const refused = portalConfigSync({ maxSandboxes: 999 }, { maxSandboxes: 6 }, undefined);
   assert.deepEqual([refused.plan.refused.map((r) => r.key), refused.write, refused.base.maxSandboxes], [['maxSandboxes'], {}, 6]);
@@ -346,12 +353,13 @@ test('w7002 enforce: an enforcing machine gets its portal values from its file, 
   const sent: unknown[] = [];
   (machines as unknown as { links: Map<string, unknown> }).links.set('pc', { ws: { send: (s: string) => sent.push(JSON.parse(s)) } });
   const appConfig: unknown[] = [];
-  const app: Record<string, Record<string, unknown>> = { personPlay: { enabled: false, graceMinutes: 10 }, activityPause: { enabled: false, idleMinutes: 15 }, cleanup: { everyMinutes: 60, softFreeGB: 50, staleOutput: { mode: 'warn' } } };
+  // `who` is filled in by the config's defaults whatever the file says (re-review 2): a take that cannot remove it.
+  const app: Record<string, Record<string, unknown>> = { personPlay: { enabled: false, graceMinutes: 10, who: 'Ben' }, activityPause: { enabled: false, idleMinutes: 15 }, cleanup: { everyMinutes: 60, softFreeGB: 50, staleOutput: { mode: 'warn' } } };
   machines.setMachineAppConfig = (id, key, value) => {
     appConfig.push([id, key, value]);
     app[key] = { ...app[key], ...value };
   };
-  machines.personPlayFor = () => app.personPlay as { enabled: boolean; graceMinutes: number };
+  machines.personPlayFor = () => app.personPlay as { enabled: boolean; graceMinutes: number; who?: string };
   machines.activityFor = () => app.activityPause as { enabled: boolean; idleMinutes: number };
   machines.cleanupFor = () => app.cleanup as { everyMinutes: number; softFreeGB: number };
   const file = { maxSandboxes: 4, maxAgentsPerSandbox: 2, noTimedRuns: '', personPlay: { enabled: true, graceMinutes: 5 }, activityPause: { enabled: true, idleMinutes: 20 }, cleanup: { everyMinutes: 120, softFreeGB: 50 } };

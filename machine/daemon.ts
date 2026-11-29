@@ -3226,9 +3226,12 @@ export class Daemon {
    * w7002, enforce: the portal's values into the file's portal section (writeMachineConfigPortal), then the file checked
    * again at once (its new stamp is this write's), which sends the report; one not written says why in the report.
    */
-  private writePortalConfig(values: Record<string, unknown>) {
+  private writePortalConfig(values: Record<string, unknown>, retried = false) {
     const why = writeMachineConfigPortal({ configFile: this.cfg.configFile, home: HOME, trust: this.mcTrust, values });
     this.mcWriteError = why;
+    // A file changed since its check (an update's own write lands after the daemon's hello check): written once more when
+    // the check this starts trusts it, not ten minutes later at the portal's resend (w7002 re-review 3).
+    this.mcPendingWrite = why && !retried && /changed since its check/.test(why) ? values : undefined;
     log(why ? `machine config (w7002): the portal's ${Object.keys(values).join(', ')} not written into the file: ${why}` : `machine config (w7002): wrote the portal's ${Object.keys(values).join(', ')} into the file`);
     clearTimeout(this.mcTrustTimer);
     this.mcTrustTimer = undefined;
@@ -3240,6 +3243,9 @@ export class Daemon {
       if (r) this.send({ type: 'machine_config', machineConfig: r });
     }
   }
+
+  /** The portal's values a stale stamp refused, written once more after the next trusted check (writePortalConfig). */
+  private mcPendingWrite?: Record<string, unknown>;
 
   /** w7002: the last trust check of the machine config file (machineConfigTrust), and whether one runs. */
   private mcTrust?: { held?: string; stamp: string };
@@ -3266,6 +3272,12 @@ export class Daemon {
       .catch((e) => log(`machine config (w7002): the trust check failed: ${(e as Error).message}`))
       .finally(() => {
         this.mcTrustRunning = false;
+        const pending = this.mcPendingWrite;
+        if (pending && again === undefined && this.mcTrust && !this.mcTrust.held && !this.stopped) {
+          this.mcPendingWrite = undefined;
+          this.writePortalConfig(pending, true);
+          return;
+        }
         if (again !== undefined && !this.stopped) {
           this.mcTrustTimer = setTimeout(() => {
             this.mcTrustTimer = undefined;

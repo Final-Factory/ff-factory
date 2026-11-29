@@ -238,7 +238,13 @@ export function writeMachineConfigFile(file: string, config: MachineConfig) {
   fs.mkdirSync(dir, { recursive: true, mode: 0o755 });
   const tmp = path.join(dir, `.machine.json.${process.pid}.tmp`);
   fs.writeFileSync(tmp, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o644 });
-  fs.renameSync(tmp, file);
+  try {
+    fs.renameSync(tmp, file);
+  } catch (e) {
+    // A refused replace (w7002 re-review) leaves no temp file behind.
+    fs.rmSync(tmp, { force: true });
+    throw e;
+  }
 }
 
 /**
