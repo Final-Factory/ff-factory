@@ -1490,7 +1490,7 @@ portal (`unity` and `switch_branch` with a machine alone are refused, and the da
   for a shared ticket once it is granted (bench_queue.py `priority_of`: the higher of the mark now and `priority` recorded
   at take; a ticket still waiting ranks by the mark now, so it never ends a holder's turn the old rules kept; not for an
   exclusive ticket or an editor's or player's life ticket; a pair run's waiting leg records `pair.from` at take, frantic as
-  release; RULES_VERSION 9). And a pair leg that holds its side counts one level up against the turn, as the Unity slot
+  release; RULES_VERSION 10). And a pair leg that holds its side counts one level up against the turn, as the Unity slot
   gate counts it (`heldSideKept`, w5341), unless the turn's holder is an older pair's waiting leg. Neither counts in a
   person's turn or a turn with no worker session (`ranked` false, w6884): those still get the quiet machine.
 
