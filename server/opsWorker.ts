@@ -1141,9 +1141,8 @@ export class OpsWorker {
     if (o.installHelpers && m.platform !== 'win32') throw new Error(`install_helpers: Windows only, and ${m.id} is not a Windows PC`);
     // w5616: the per-slot write and signal fence (daemon.json `slotFence`), every OS can write it; its effect is macOS and Linux only.
     if (o.slotFence !== undefined && o.slotFence !== 'off' && o.slotFence !== 'warn' && o.slotFence !== 'on') throw new Error('slot_fence: off, warn or on');
-    // w5616: each sandbox slot's own Claude Code home (daemon.json `slotClaudeHome`), macOS and Linux only: the Windows daemon does not build one.
+    // w5616: each sandbox slot's own Claude Code home (daemon.json `slotClaudeHome`), every OS (lothsahn: workers look as similar as possible).
     if (o.slotClaudeHome !== undefined && o.slotClaudeHome !== 'off' && o.slotClaudeHome !== 'warn' && o.slotClaudeHome !== 'on') throw new Error('slot_claude_home: off, warn or on');
-    if (o.slotClaudeHome !== undefined && m.platform === 'win32') throw new Error(`slot_claude_home: macOS and Linux only (docs/worker-fence.md "Per-slot Claude Code home"), and ${m.id} is not a macOS or Linux PC`);
     // w6913: the helper baseline report (daemon.json `helperHeal`), every OS can write it; Windows reads it.
     if (o.helperHeal !== undefined && o.helperHeal !== 'off' && o.helperHeal !== 'warn' && o.helperHeal !== 'on') throw new Error('helper_heal: off, warn or on');
     // w6412: how a sandbox editor gets a git package Library/PackageCache lacks (daemon.json `editorGitPackages`), every OS.

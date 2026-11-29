@@ -258,7 +258,7 @@ test("w5563: ownTranscriptOf names the conversation in a Claude home inside the 
   assert.equal(ownTranscriptOf(f, { args: [], cwd, env }), undefined);
 });
 
-test("w5616: ownTranscriptOf in a slot's own Claude home names the shared projects folder its link leads to", { skip: process.platform === 'win32' && 'slot homes are macOS and Linux only' }, (t) => {
+test("w5616: ownTranscriptOf in a slot's own Claude home names the shared projects folder its link leads to", { skip: process.platform === 'win32' && 'the write lock is macOS and Linux; on Windows the transcript lock labels it (transcriptLabels.test.ts)' }, (t) => {
   const root = fs.realpathSync(tmpDir('fence-own-slot-', t));
   const f: WorkerFence = { ...F, root };
   const cwd = path.join(root, 'sandboxes', 's1');

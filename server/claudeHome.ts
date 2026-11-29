@@ -164,13 +164,21 @@ export function ensureSlotHome(workerDir: string, slot: string, legacy: string |
     } catch {
       st = undefined;
     }
-    if (st?.isDirectory() && fs.readdirSync(l).length === 0) fs.rmdirSync(l);
+    if (st?.isSymbolicLink()) {
+      // A link to elsewhere (a junction left on a root that moved, or one a worker swapped) holds nothing of its own:
+      // removed, never followed (unlinking a link or a junction leaves its target alone).
+      fs.unlinkSync(l);
+      did.push('removed a projects link that pointed elsewhere');
+    } else if (st?.isDirectory() && fs.readdirSync(l).length === 0) fs.rmdirSync(l);
     else if (st) {
       const aside = `${l}.replaced-${new Date(now).toISOString().replace(/[:.]/g, '-')}`;
       fs.renameSync(l, aside);
       did.push(`moved what stood at projects to ${path.basename(aside)}`);
     }
-    fs.symlinkSync(path.relative(dir, shared), l);
+    // A junction on Windows (no privilege needed; it takes an absolute target), a relative link elsewhere, so a root that
+    // moves keeps its links.
+    if (process.platform === 'win32') fs.symlinkSync(shared, l, 'junction');
+    else fs.symlinkSync(path.relative(dir, shared), l);
     did.push('projects linked to the shared transcripts');
   }
   return { dir, did };
@@ -217,13 +225,12 @@ export function slotHomesIn(workerDir: string): string[] {
 /**
  * The daemon's start (w5616), in place on `env` (its process.env, which its agent hosts inherit): SLOT_HOME_VAR set to the
  * mode, or removed for off, and with warn or on each of `slots` given its home (ensureSlotHome). Answers the line to log, or
- * undefined for off. macOS and Linux only: on Windows the homes would need their own Low labels (machine/lowIntegrity.ts),
- * so nothing moves there.
+ * undefined for off. Every OS: on Windows a home inherits the Low label of `claude` (machine/lowIntegrity.ts), as the shared
+ * home's files do, and its `projects` is a junction.
  */
-export function startSlotHomes(env: Env, mode: 'off' | 'warn' | 'on', slots: string[], platform: NodeJS.Platform = process.platform): string | undefined {
+export function startSlotHomes(env: Env, mode: 'off' | 'warn' | 'on', slots: string[]): string | undefined {
   delete env[SLOT_HOME_VAR];
   if (mode === 'off') return undefined;
-  if (platform === 'win32') return `slot Claude homes (${mode}): macOS and Linux only (docs/worker-fence.md "Per-slot Claude Code home"); every sandbox agent stays in the shared home`;
   const worker = env[WORKER_VAR];
   if (!worker || env.CLAUDE_CONFIG_DIR !== worker) return `slot Claude homes (${mode}): the agents' Claude Code folder is not the worker root's (FF_CLAUDE_HOME legacy, or an instance's own), so every sandbox agent stays where it is`;
   env[SLOT_HOME_VAR] = mode;

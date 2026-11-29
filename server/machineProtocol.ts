@@ -171,7 +171,7 @@ export interface LinkUpdateFlags {
   slotFence?: 'off' | 'warn' | 'on';
   /** w6913: daemon.json `helperHeal`, off, warn (the default) or on: whether every update and tools run reports where the Windows computer is off the installer's helper baseline (firewall rules, slot config, the portal's key); on is the heal, not built yet, run as warn; any OS writes it; unset: carried. */
   helperHeal?: 'off' | 'warn' | 'on';
-  /** w5616: daemon.json `slotClaudeHome`, off (the default), warn or on: each sandbox slot's own Claude Code home, macOS and Linux only in effect, any OS writes it; warn makes the homes and fills them, moving no agent; on starts each sandbox agent in its slot's home once it is ready; unset: carried. A daemon that predates it ignores it. */
+  /** w5616: daemon.json `slotClaudeHome`, off (the default), warn or on: each sandbox slot's own Claude Code home, every OS; warn makes the homes and fills them, moving no agent; on starts each sandbox agent in its slot's home once it is ready; unset: carried. A daemon that predates it ignores it. */
   slotClaudeHome?: 'off' | 'warn' | 'on';
 }
 

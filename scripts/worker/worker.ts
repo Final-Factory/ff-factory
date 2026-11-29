@@ -2267,7 +2267,7 @@ export interface UpdateFlags {
   editorGitPackages?: 'off' | 'warn' | 'on';
   /** w5616 (stage 3 of w5544): daemon.json slotFence: warn logs each change in the root folders the per-slot fence would close to every sandbox worker, whoever made it, refusing nothing; on is the enforcing fence (not built yet: the daemon runs it as warn); off (the default) stops the watch. macOS and Linux take effect, any OS writes it (docs/worker-fence.md "Per-slot fence"). */
   slotFence?: 'off' | 'warn' | 'on';
-  /** w5616 (stage 3 of w5544): daemon.json slotClaudeHome: warn makes each sandbox slot's own Claude Code home and has the tools publish fill it, moving no agent; on starts each sandbox agent in its slot's home once it is ready; off (the default) keeps every agent in the shared home. macOS and Linux take effect, any OS writes it (docs/worker-fence.md "Per-slot Claude Code home"). */
+  /** w5616 (stage 3 of w5544): daemon.json slotClaudeHome: warn makes each sandbox slot's own Claude Code home and has the tools publish fill it, moving no agent; on starts each sandbox agent in its slot's home once it is ready; off (the default) keeps every agent in the shared home. Every OS (docs/worker-fence.md "Per-slot Claude Code home"). */
   slotClaudeHome?: 'off' | 'warn' | 'on';
   /** w6913: daemon.json helperHeal: warn (unset) reports where the machine is off the installer's helper baseline (firewall rules, slot config, the portal's key) on every update and tools run; on is the heal in one elevated prompt (not built yet, runs as warn); off says nothing. */
   helperHeal?: 'off' | 'warn' | 'on';
@@ -3053,7 +3053,7 @@ export async function tools(root: string, ownerFlag?: string): Promise<number> {
     fs.mkdirSync(medium, { recursive: true });
     say(`Claude Code's folder for this install's Medium agents: ${medium} (settings.json from ~/.claude: ${carrySettings(path.join(os.homedir(), '.claude'), medium)}).`);
     // w5616: each sandbox slot's own home the daemon made at its start (daemon.json slotClaudeHome warn or on), filled too.
-    if (slotHomes !== 'off' && process.platform !== 'win32') {
+    if (slotHomes !== 'off') {
       slots = slotHomesIn(dir);
       say(`Sandbox slots' own Claude Code homes (slotClaudeHome ${slotHomes}): ${slots.length ? slots.join(', ') : 'none made yet (the daemon makes them at its start)'}.`);
     }
@@ -3642,7 +3642,7 @@ const USAGE = `node scripts/worker/worker.ts <install|update|reinstall|uninstall
              the per-slot fence would close to every sandbox worker, whoever made it, and refuses nothing; on is the enforcing fence, not built yet, so the daemon runs it as warn; off,
              the default and the way back, stops the watch; daemon.json slotFence; send on only with a person's go;
              default: as daemon.json has it, off if it has none)
-            [--slot-claude-home off|warn|on] (w5616, written on every OS, in effect on macOS and Linux: warn makes each sandbox slot's own Claude
+            [--slot-claude-home off|warn|on] (w5616, every OS: warn makes each sandbox slot's own Claude
              Code home (<root>/claude/ff-slots/<slot>, its projects a link to the shared transcripts) and has the agent tools publish install the
              plugins into it, moving no agent; on starts each sandbox agent in its slot's home once that home's plugins match the shared home's,
              else in the shared home as before; off, the default and the way back, starts every sandbox agent in the shared home; daemon.json

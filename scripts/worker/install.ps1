@@ -94,7 +94,7 @@
   warn); off (the default) stops the watch. Takes effect at the daemon's next start. Left out: the install keeps what it has.
 .PARAMETER SlotClaudeHome
   With -Update (w5616): set daemon.json's slotClaudeHome, as ops_worker machine_update slot_claude_home does: each sandbox
-  slot's own Claude Code home on macOS and Linux (docs/worker-fence.md "Per-slot Claude Code home"); any OS writes it. warn
+  slot's own Claude Code home, every OS (docs/worker-fence.md "Per-slot Claude Code home"). warn
   makes the homes under <root>/claude/ff-slots, which the tools publish fills with the plugins, and moves no agent; on starts
   each sandbox agent in its slot's home once that is ready; off (the default) keeps every agent in the shared home. Takes
   effect at the daemon's next start. Left out: the install keeps what it has.
