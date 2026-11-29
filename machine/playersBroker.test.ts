@@ -7,6 +7,7 @@ import { RpcRefused, type Caller } from "./daemonRpc.ts";
 import { brokerLauncher, brokerPlayerEnv } from "./playersLaunch.ts";
 import {
   AUTOMATION_CONFIG,
+  MAX_SHARED_PLAYERS,
   buildKey,
   bundleExe,
   logDirOf,
@@ -1209,6 +1210,42 @@ test("w6212 L1: a launch onto a slot whose player still runs is refused (409); o
   b.state.alive = false;
   await b.h["players/launch"](ME, {});
   assert.equal(b.launches.length, 2);
+});
+
+test("w7116: share: true starts a second player of the caller's own session in a running slot, at most MAX_SHARED_PLAYERS", async (t) => {
+  const b = broker(t);
+  await b.h["players/install"](ME, { player: macBuild(path.join(b.sandbox, "Build")) });
+  await b.h["players/launch"](ME, { args: ["-ffAutomationRole", "Client"] });
+  // without share, L1 refuses as before (an older lab.py sends none)
+  await refused(() => b.h["players/launch"](ME, {}), 409, /already runs a player \(pid \d+\); end it/);
+  await refused(() => b.h["players/launch"](ME, { share: "yes" }), 400, /share is true or false/);
+  const r = (await b.h["players/launch"](ME, { share: true, args: ["-ffAutomationRole", "Client"] })) as Record<string, unknown>;
+  assert.equal(b.launches.length, 2);
+  assert.equal(fs.readdirSync(path.join(b.slot(), "leases")).length, 2);
+  assert.ok(String(r.lease).startsWith(path.join(b.slot(), "leases")));
+  assert.ok(b.log.some((l) => /s1 shares slot3-0 with pid \d+ \(w7116\)/.test(l)), b.log.join("\n"));
+  await refused(() => b.h["players/launch"](ME, { share: true }), 409, new RegExp(`at most ${MAX_SHARED_PLAYERS} players`));
+  assert.equal(b.launches.length, 2);
+  // a share into a slot with nothing running is a plain launch
+  b.state.alive = false;
+  await b.h["players/launch"](ME, { share: true });
+  assert.equal(b.launches.length, 3);
+});
+
+test("w7116: a shared launch is refused beside another session's player, with a config, or beside a player started with one", async (t) => {
+  const b = broker(t);
+  await b.h["players/install"](ME, { player: macBuild(path.join(b.sandbox, "Build")) });
+  const other: Caller = { session: "s2", sandbox: "slot3" };
+  await b.h["players/launch"](other, {});
+  await refused(() => b.h["players/launch"](ME, { share: true }), 409, /cannot share it: only beside players this session started \(w7116\)/);
+  // that player ends (its lease goes), and one of ours starts with a config
+  for (const n of fs.readdirSync(path.join(b.slot(), "leases"))) fs.rmSync(path.join(b.slot(), "leases", n));
+  await b.h["players/launch"](ME, { config: '{"role":"host"}' });
+  await refused(() => b.h["players/launch"](ME, { share: true }), 409, /started with an automation config/);
+  await refused(() => b.h["players/launch"](ME, { share: true, config: "{}" }), 409, /a shared launch takes no config/);
+  assert.equal(b.launches.length, 2);
+  // the running player's config stays where it is
+  assert.ok(fs.existsSync(path.join(b.slot(), "player", "Game.app", AUTOMATION_CONFIG)));
 });
 
 test("w6212 B2: a slot that is a link and a players folder that is a link are refused", async (t) => {

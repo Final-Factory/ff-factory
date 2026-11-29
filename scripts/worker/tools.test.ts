@@ -538,7 +538,17 @@ test("tools.sh ff_place_agent_python: a dry or no-place run moves and removes no
     // Agents run it from their own PATH, which ps does not show (w7110 review): retired first, removed a grace later.
     assert.ok(fs.existsSync(other) && /^\d+$/.test(fs.readFileSync(path.join(other, '.ff-retired'), 'utf8').trim()), 'the other version is retired, not removed');
     assert.match(r.out, /is retired/);
-    fs.writeFileSync(path.join(other, '.ff-retired'), `${Math.floor(Date.now() / 1000) - 8 * 86400}\n`);
+    // w7119 review: a grace that is not a number still waits, a mark in the future counts as now, and the current
+    // folder's own mark (a pin rolled back to a retired version) is cleared.
+    const nowS = Math.floor(Date.now() / 1000);
+    fs.writeFileSync(path.join(other, '.ff-retired'), `${nowS + 30 * 86400}\n`);
+    fs.writeFileSync(path.join(dir, '.ff-retired'), `${nowS - 30 * 86400}\n`);
+    const odd = place(root, { TMPDIR: tmp, FF_AGENT_PYTHON_GRACE: '7d' }, 'ff_place_agent_python');
+    assert.equal(odd.rc, 0, odd.out);
+    assert.ok(fs.existsSync(other), 'a grace of 7d is not none: the other version stays');
+    assert.ok(Number(fs.readFileSync(path.join(other, '.ff-retired'), 'utf8').trim()) <= nowS + 60, 'a future mark becomes now');
+    assert.ok(!fs.existsSync(path.join(dir, '.ff-retired')), 'the current folder carries no mark');
+    fs.writeFileSync(path.join(other, '.ff-retired'), `${nowS - 8 * 86400}\n`);
     const later = place(root, { TMPDIR: tmp }, 'ff_place_agent_python');
     assert.equal(later.rc, 0, later.out);
     assert.ok(!fs.existsSync(other), 'removed once its grace is over');
@@ -547,4 +557,35 @@ test("tools.sh ff_place_agent_python: a dry or no-place run moves and removes no
   const kept = place(root, { TMPDIR: tmp }, 'ff_place_agent_python');
   assert.equal(kept.rc, 0, kept.out);
   assert.match(kept.out, /\(kept\)/);
+});
+
+test('tools.sh ff_pinned_prune: a grace or mark with a leading 0 or too many digits neither errors nor removes early (w7127 review)', { skip: isWin && 'bash: Mac and Linux' }, () => {
+  const tmp = tmpDir('ffprune-');
+  const dir = path.join(tmp, 'agent-python-3.13.17');
+  const other = path.join(tmp, 'agent-python-3.12.0');
+  const mark = path.join(other, '.ff-retired');
+  const nowS = () => Math.floor(Date.now() / 1000);
+  const prune = (grace: string, since: string | null) => {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.mkdirSync(other, { recursive: true });
+    fs.writeFileSync(path.join(other, '.ff-pinned'), '3.12.0\n');
+    if (since === null) fs.rmSync(mark, { force: true });
+    else fs.writeFileSync(mark, `${since}\n`);
+    // In-use check stubbed out: ps differs per computer, and this test is about the grace and the mark.
+    const r = spawnSync('bash', ['-c', 'set -e; source "$1"; ff_dir_in_use() { return 1; }; ff_pinned_prune T "$2" 3.13.17 "$3" || true; echo after', 'x', TOOLS, dir, grace], { encoding: 'utf8' });
+    const out = `${r.stdout}${r.stderr}`;
+    assert.match(out, /after/, `the installer goes on: ${out}`);
+    assert.doesNotMatch(out, /value too great|invalid number|integer expected|syntax error/, out);
+    return out;
+  };
+  prune('08', null);
+  assert.ok(fs.existsSync(other) && /^\d+$/.test(fs.readFileSync(mark, 'utf8').trim()), 'grace 08: retired, not removed');
+  prune('99999999999999999999', String(nowS() - 86400));
+  assert.ok(fs.existsSync(other), 'a grace past 64 bits counts as 7 days: a day-old mark stays');
+  prune('604800', '99999999999999999999');
+  assert.ok(fs.existsSync(other) && Number(fs.readFileSync(mark, 'utf8').trim()) <= nowS() + 60, 'a mark past 64 bits becomes now, not for ever');
+  prune('604800', '0' + String(nowS() - 86400));
+  assert.ok(fs.existsSync(other), 'a leading-0 mark a day old is read in base 10 and stays');
+  prune('09', '08');
+  assert.ok(!fs.existsSync(other), 'grace 09 s, mark 08 (1970): read in base 10, removed');
 });

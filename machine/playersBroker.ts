@@ -7,7 +7,7 @@
  * - `players/install` {player, sha?, peer?}: the daemon copies the build into the caller's own slot, a block clone where the
  *   disk has one and never a hard link (a hard link would share the file, and on Windows its label, with the worker's
  *   build), and writes slot.json as player_slots.py does. A slot already holding the same build is kept.
- * - `players/launch` {peer?, args, config?}: the daemon starts the slot's player, fenced as its timed runs are
+ * - `players/launch` {peer?, args, config?, share?}: the daemon starts the slot's player, fenced as its timed runs are
  *   (machine/playerFence.ts; on Windows through the Low node copy, so the player runs Low and the worker can end it), with
  *   no credential in its environment, and writes the lease with the caller's session. Answers the pid.
  * - `players/release` {lease}: the caller's own lease goes. `players/status`: the caller's slots.
@@ -40,6 +40,11 @@ const refuse = (status: number, message: string) =>
   new RpcRefused(message, status);
 const MAX_ARGS = 200;
 const MAX_ARG = 4096;
+/**
+ * w7116: players a slot may run at once when a launch asks to share it (body share: true). A nightly scenario has at most
+ * three peers (host, a, b): the host in slotK-0 and both clients in slotK-1, as lab.py ran them before the broker (w577).
+ */
+export const MAX_SHARED_PLAYERS = 2;
 /** Under the daemon RPC's 16 KB body (machine/daemonRpc.ts MAX_BODY). */
 const MAX_CONFIG = 12 * 1024;
 
@@ -570,7 +575,7 @@ export function playersRpcHandlers(
         )
           throw refuse(
             400,
-            `players/launch: args is a list of at most ${MAX_ARGS} strings`,
+            `players/launch: args is a list of at most ${MAX_ARGS} strings, each at most ${MAX_ARG} characters`,
           );
         const top = path.join(slot.dir, "player", m.entry);
         if (!fs.existsSync(top))
@@ -578,12 +583,19 @@ export function playersRpcHandlers(
             409,
             `players/launch: ${top} is gone; players/install again`,
           );
+        if (b.share !== undefined && typeof b.share !== "boolean")
+          throw refuse(400, "players/launch: share is true or false");
         // L1: one running player per slot (it shares the slot's automation config and status file).
         const running = await liveLeases(slot.dir);
-        if (running.length)
+        const pids = () => running.map((l) => l.pid).join(", ");
+        // w7116: opt-in, a second player of the caller's own run in the slot: a three-peer scenario's two clients both
+        // start from slotK-1 (its firewall rule is per exe path, so it needs no new rule). Only with no automation config
+        // (each such player reads its whole setup from its arguments), only beside the caller's own session's players,
+        // and at most MAX_SHARED_PLAYERS. Without share, or from an older lab.py, L1 refuses as before.
+        if (running.length && b.share !== true)
           throw refuse(
             409,
-            `players/launch: ${slot.name} already runs a player (pid ${running.map((l) => l.pid).join(", ")}); end it or use the other peer's slot`,
+            `players/launch: ${slot.name} already runs a player (pid ${pids()}); end it or use the other peer's slot`,
           );
         if (linkIn(path.join(slot.dir, "player")))
           throw refuse(409, `players/launch: ${slot.name}'s player holds a link now; players/install again (w6212)`);
@@ -593,6 +605,19 @@ export function playersRpcHandlers(
         const exe = m.entry.endsWith(".app") ? bundleExe(top) : top;
         // The game reads its automation config from the folder above its data folder: the exe's folder, or the .app.
         const projectRoot = m.entry.endsWith(".app") ? top : path.dirname(top);
+        if (running.length) {
+          const shareRefused = (why: string) =>
+            refuse(409, `players/launch: ${slot.name} already runs a player (pid ${pids()}) and cannot share it: ${why} (w7116)`);
+          if (running.length >= MAX_SHARED_PLAYERS)
+            throw shareRefused(`a slot runs at most ${MAX_SHARED_PLAYERS} players`);
+          if (running.some((l) => l.session !== c.session))
+            throw shareRefused("only beside players this session started");
+          if (b.config !== undefined)
+            throw shareRefused("a shared launch takes no config");
+          if (fs.existsSync(path.join(projectRoot, AUTOMATION_CONFIG)))
+            throw shareRefused("the running player was started with an automation config");
+          d.log(`players broker: ${c.session} shares ${slot.name} with pid ${pids()} (w7116)`);
+        }
         if (b.config !== undefined) {
           if (typeof b.config !== "string" || b.config.length > MAX_CONFIG)
             throw refuse(

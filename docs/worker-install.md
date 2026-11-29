@@ -177,23 +177,28 @@ path the account's environment names.
 - **The log:** `elevated.log` is the one file the account may read, and the caller reads it back with the old route's
   log. Everything else is deleted after the run, refused or not, and the folder after a day.
 
-**Warn only** (the lockout rule): if the folder cannot be made or checked, the route before w7036 runs, with a
-`WARNING: protected elevated launch` line. The same happens when a copy's hash differs. `FFW_ELEVATED_ROUTE=enforce`
-refuses both (exit 86); making that the default is a later PR, w7049, and needs lothsahn's go.
+**Enforce by default** (since w7049): if the folder cannot be made or checked, or a copy's hash differs, the launch is
+refused (exit 86, a `FAILED: protected elevated launch` line in the protected log) and no step runs. Before w7049 it
+was warn only: `FFW_ELEVATED_ROUTE=warn` still is, running the route before w7036 with a
+`WARNING: protected elevated launch` line instead.
 
-**Recovery** with nobody at the PC: set `FFW_ELEVATED_ROUTE=old` in the environment of the installer or update, over the
-portal's ssh. It runs the same node, script and arguments as before w7036, through the same `ELEVATE_PS`.
+**Recovery:** an update over the portal's ssh is already elevated: it runs the steps in-process, never takes the
+protected route, and so is never refused by it. That route stays open with nobody at the PC. Only a launch that is not
+elevated (one administrator prompt someone accepts) takes the protected route; for it, set `FFW_ELEVATED_ROUTE=old` in
+the environment of the installer or update (exact lowercase). It runs the same node, script and arguments as before
+w7036, through the same `ELEVATE_PS`.
+`FFW_ELEVATED_ROUTE=warn` is the milder one: it still tries the protected route and falls back only when it fails.
 
 **What it does not close:**
 - The elevated `powershell.exe` itself starts with an environment UAC builds from the account's `HKCU\Environment`, so a
   `COR_PROFILER` set there loads into it. CLR settings the account can write under `HKCU\Software\Microsoft\.NETFramework`
   may reach both elevated PowerShells the same way (a guess, not checked).
-- Under warn, any failure in the copy step falls back to the checkout's code, not only a folder that was already there.
+- Under `FFW_ELEVATED_ROUTE=warn`, any failure in the copy step falls back to the checkout's code, not only a folder that was already there.
   An account can force that: delete or lock a source file after the installer reads it, so the copy fails. The bootstrap
   writes the reason to the protected `elevated.log` before the checkout's code starts (w7058), and it does the same for a
   changed copy's hash. The installer joins that log into what it shows, so the account can make the downgrade happen but
   cannot hide it short of the code that then runs elevated: that code (the checkout's, or a copy whose hash changed)
-  could rewrite the log after the bootstrap's line. Only enforce (w7049) closes that; it refuses instead.
+  could rewrite the log after the bootstrap's line. Enforce, the default since w7049, closes that: it refuses instead.
 - The checkout is writable by the account at rest. The route closes the gap between the installer reading the code and
   the elevated half running it, not a change made before the installer starts.
 - A process that is already elevated (an administrator's ssh update) still runs the steps itself, from its own code.
@@ -687,6 +692,10 @@ reinstalling beast and m5 on 2026-10-07, f3f19c0 → 9ea8476):
   of these steps on every Windows PC but a second instance (a firewall suffix): every install and update re-makes it, and
   an unattended update counts `readLogTask missing` as drift to heal: read unelevated through the Task Scheduler, the task
   counts as there only when it runs as SYSTEM from `<ProgramData>\FFFactoryReadLog\bin` (w7091), not by its name alone.
+  On a Mac the same administrator step (sudo) builds the read log's root helper, the LaunchDaemon
+  `com.finalfactory.readlog` (w7024, [worker-fence.md](worker-fence.md#the-read-log-on-macos-w7024)); an update with no
+  terminal says its command, `worker.ts read-log-helper --root <root>`, instead. The person also gives `/usr/bin/eslogger`
+  Full Disk Access once.
 - **On a Mac, the PATH keeps its order.** The new LaunchAgent plist keeps the old plist's PATH entries first, in their
   order, and adds only folders that are new. m5's `~/.unity/bin` had moved to the end. On Windows the task carries no
   environment of its own (its XML has a user and an action only), so there is nothing there to keep. The task's user
@@ -774,7 +783,7 @@ same steps, so a re-run of either updates what is there.
 | git-lfs (w6924) | git-lfs's static release build of `GIT_LFS.version` (`server/gitLfsPin.ts`, 3.8.1 today), checked against the SHA-256 pinned in tools.sh for each of the four (a zip on a Mac, a tar.gz on Linux), unpacked at `<root>/daemon/git-lfs-<version>` (given back by the read fence, `daemonReads.ts` `FENCE_READ_ALLOW`), stamped the same way, its archive kept in `<root>/daemon/git-lfs-package`. That folder goes first on the installer's PATH and on the daemon's (the LaunchAgent's or unit's PATH, on a fresh install and on every update, `unixTools.ts` `pathWithFirst`), so the daemon and its agents run it when git asks for `git-lfs`. Without it, the computer's own, offered through Homebrew on a Mac, else named as missing. |
 | uv, with uvx (w7004) | astral-sh's release build of `PINNED_UV.version` (`server/uvGhPin.ts`, 0.13.10 today), checked against the SHA-256 pinned in tools.sh for each of the four (a tar.gz each), unpacked at `<root>/daemon/uv-<version>` (`uv` and `uvx`), given back to reads by the read fence (`daemonReads.ts` `FENCE_READ_ALLOW`, w7004 step 3a) so the agents can run it, stamped the same way, its archive kept in `<root>/daemon/uv-package`. **The daemon runs it, and its folder is first on agents' PATH after the node** (w7004 step 3b: the Unity MCP's uvx, the cache warm-up, the prune and the agents' own `uv`, once both programs are files; see step 8a). |
 | gh (w7004) | GitHub's release build of `PINNED_GH.version` (`server/uvGhPin.ts`, 2.106.0 today), checked the same way for each of the four (a zip on a Mac, a tar.gz on Linux), unpacked at `<root>/daemon/gh-<version>` (`bin/gh`), given back to reads the same way, kept in `<root>/daemon/gh-package`. **The daemon runs it, and its folder is on agents' PATH after the uv's** (w7004 step 4: the gh-app shim, `ff-pr`, agents' shells and the daemon's own gh, once `bin/gh` is a file; see step 8a). |
-| The agents' python (w7004 step 6) | A copy of its own of `DAEMON_PYTHON.version` (3.13.17 today), installed by the pinned uv (`uv python install <version> --no-bin`), which checks the build against the SHA-256 uv 0.13.10 carries for it (`HashMismatch` otherwise), in a stage of this run's own with uv's install, cache and temp folders inside it, `UV_NO_CONFIG=1`, `UV_PYTHON_DOWNLOADS=manual` and no other `UV_` or `PYTHON` setting of the computer; then `bin/python3 -I` must import ssl and sqlite3 and say that version, and the copy is marked `.ff-pinned` (after a re-pin the older copy is marked `.ff-retired` and removed by an update `FF_AGENT_PYTHON_GRACE`, 7 days, later, since agents run it from their own PATH, which `ps` does not show) and moved to `<root>/daemon/agent-python-<version>` (`AGENT_PYTHON_FOLDER`, given back to reads by the read fence). Apart from the daemon's own python above, so nothing an agent does to it reaches the daemon. **Its `bin` goes on agents' PATH after the gh's, and the python shim looks there first** (once `bin/python3` is a file). Warn-only: `WARNING: Agents' python:` and nothing changes. |
+| The agents' python (w7004 step 6) | A copy of its own of `DAEMON_PYTHON.version` (3.13.17 today), installed by the pinned uv (`uv python install <version> --no-bin`), which checks the build against the SHA-256 uv 0.13.10 carries for it (`HashMismatch` otherwise), in a stage of this run's own with uv's install, cache and temp folders inside it, `UV_NO_CONFIG=1`, `UV_PYTHON_DOWNLOADS=manual` and no other `UV_` or `PYTHON` setting of the computer; then `bin/python3 -I` must import ssl and sqlite3 and say that version, and the copy is marked `.ff-pinned` (after a re-pin the older copy is marked `.ff-retired` and removed by an update `FF_AGENT_PYTHON_GRACE`, 7 days, later, since agents run it from their own PATH, which `ps` does not show; a grace that is not a number counts as 7 days, a mark in the future as now, and the current copy's own mark is cleared, w7119 review) and moved to `<root>/daemon/agent-python-<version>` (`AGENT_PYTHON_FOLDER`, given back to reads by the read fence). Apart from the daemon's own python above, so nothing an agent does to it reaches the daemon. **Its `bin` goes on agents' PATH after the gh's, and the python shim looks there first** (once `bin/python3` is a file). Warn-only: `WARNING: Agents' python:` and nothing changes. |
 | Claude Code | **Agents run the Agent SDK's own claude** (w7004 step 5, every OS): `@anthropic-ai/claude-agent-sdk-<os>-<arch>`, which package-lock.json fixes by version and hash and the install's and every update's `npm ci` place in the daemon's code folder (`PINNED_TOOLS` claude, 2.1.323 today, kept equal to the SDK's `claudeCodeVersion` by a test). The daemon decides once per start and logs `claude: agents run the pinned claude <version> at <path> (w7004)`; the Low copy, the usage probe and the baseline's `claude` are the same one, and every agent gets `DISABLE_AUTOUPDATER=1`. The computer's own (`daemon.json` `claude`, probed at install; offered from `claude.ai/install.sh`, else named as missing) is used only when that binary is missing or `pinnedClaude` is `off`, and for the logins and the plugin install. |
 
 uv and gh are placed warn-only: a download that fails, a SHA that is not the pinned one or a program that says another version prints
