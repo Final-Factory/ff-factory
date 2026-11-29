@@ -8,8 +8,10 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { AGENT_NODE, DAEMON_NODE_FOLDER } from '../../server/agentNodePin.ts';
 import { DAEMON_PYTHON, DAEMON_PYTHON_FOLDER } from '../../server/daemonPythonPin.ts';
+import { DAEMON_GIT_LFS_FOLDER, GIT_LFS } from '../../server/gitLfsPin.ts';
+import { FENCE_READ_ALLOW } from '../../server/daemonReads.ts';
 import { tmpDir } from '../../server/testTmp.ts';
-import { pinnedNode, pinnedNodeDir, placePinnedTools, toolsOnlyRoot } from './unixTools.ts';
+import { pathWithFirst, pinnedLfsDir, pinnedNode, pinnedNodeDir, placePinnedTools, toolsOnlyRoot } from './unixTools.ts';
 
 const isWin = process.platform === 'win32';
 const TOOLS = path.join(import.meta.dirname, 'tools.sh');
@@ -187,4 +189,67 @@ test('placePinnedTools: worker.ts runs tools.sh ff_place_pinned from the checkou
   assert.deepEqual(calls, [['bash', '-c', 'source "$1" && ff_place_pinned "$2"', 'ff-tools', path.join(src, 'scripts', 'worker', 'tools.sh'), '/r']]);
   assert.equal(said[0], 'Pinned node: x (kept)');
   assert.match(said[1]!, /WARNING: the pinned tools step \(tools\.sh\) exited 3/);
+});
+
+// w6924: git-lfs, its static release build, placed the same way and put first on PATH.
+test('tools.sh pins git-lfs (GIT_LFS) by SHA-256 for each Mac and Linux build, in a folder the read fence gives back', () => {
+  const sh = fs.readFileSync(TOOLS, 'utf8');
+  assert.equal(/^FF_LFS_VERSION=(\S+)$/m.exec(sh)?.[1], GIT_LFS.version, 'tools.sh FF_LFS_VERSION follows server/gitLfsPin.ts');
+  assert.equal(DAEMON_GIT_LFS_FOLDER, `git-lfs-${GIT_LFS.version}`);
+  for (const a of ['darwin-arm64-$v.zip', 'darwin-amd64-$v.zip', 'linux-amd64-$v.tar.gz', 'linux-arm64-$v.tar.gz']) {
+    assert.match(sh, new RegExp(`git-lfs-${a.replace(/[$.]/g, '\\$&')} [0-9a-f]{64}`), `${a} is pinned by SHA-256`);
+  }
+  assert.ok(FENCE_READ_ALLOW.includes(DAEMON_GIT_LFS_FOLDER), 'workers can read and run it (daemonReads.ts)');
+});
+
+/** An archive like git-lfs's release: git-lfs-<version>/git-lfs, which says `git-lfs/<says> (...)` to `version`. */
+function fakeLfs(dir: string, says: string, zip: boolean): { name: string; sha: string; base: string } {
+  const src = path.join(dir, `lfssrc-${says}-${zip}`);
+  const inner = `git-lfs-${GIT_LFS.version}`;
+  fs.mkdirSync(path.join(src, inner), { recursive: true });
+  const exe = path.join(src, inner, 'git-lfs');
+  fs.writeFileSync(exe, `#!/bin/sh\n[ "$1" = version ] && echo "git-lfs/${says} (GitHub; fake)"\n`);
+  fs.chmodSync(exe, 0o755);
+  const base = path.join(dir, `lfsbase-${says}-${zip}`);
+  fs.mkdirSync(base, { recursive: true });
+  const name = `git-lfs-fake-v${says}.${zip ? 'zip' : 'tar.gz'}`;
+  if (zip) execFileSync('zip', ['-qr', path.join(base, name), inner], { cwd: src });
+  else execFileSync('tar', ['-czf', path.join(base, name), '-C', src, inner]);
+  return { name, base, sha: crypto.createHash('sha256').update(fs.readFileSync(path.join(base, name))).digest('hex') };
+}
+
+const hasZip = spawnSync('zip', ['-v']).status === 0 && spawnSync('unzip', ['-v']).status === 0;
+for (const zip of [true, false]) {
+  test(`tools.sh places the pinned git-lfs from a ${zip ? 'zip (Mac)' : 'tar.gz (Linux)'}, keeps a right one, keeps the old one when the new one is wrong`, { skip: (isWin && 'bash: Mac and Linux') || (zip && !hasZip && 'no zip here') }, () => {
+    const tmp = tmpDir('fftoolslfs-');
+    const good = fakeLfs(tmp, GIT_LFS.version, zip);
+    const env = { TMPDIR: tmp, FF_TOOLS_LFS_BASE: good.base, FF_TOOLS_LFS_ASSET: `${good.name} ${good.sha}` };
+    const root = path.join(tmp, 'root');
+    const dir = path.join(root, 'daemon', DAEMON_GIT_LFS_FOLDER);
+    assert.equal(pinnedLfsDir(root), undefined);
+    const first = place(root, env, 'ff_place_lfs');
+    assert.equal(first.rc, 0, first.out);
+    assert.match(first.out, new RegExp(`Pinned git-lfs: ${GIT_LFS.version} put at`));
+    assert.equal(pinnedLfsDir(root), dir, 'there and stamped: worker.ts puts it first on the PATH');
+    assert.deepEqual(fs.readdirSync(path.join(root, 'daemon')).sort(), [DAEMON_GIT_LFS_FOLDER, 'git-lfs-package'].sort());
+    assert.ok(toolsOnlyRoot(root, fs.readdirSync(root)), 'a root holding only the pinned git-lfs counts as empty for the first install');
+    assert.match(place(root, env, 'ff_place_lfs').out, /\(kept\)/);
+
+    fs.writeFileSync(path.join(dir, '.ff-pinned'), 'other\n');
+    fs.rmSync(path.join(root, 'daemon', 'git-lfs-package'), { recursive: true });
+    const bad = fakeLfs(tmp, '3.0.0', zip);
+    const wrongSha = place(root, { ...env, FF_TOOLS_LFS_BASE: bad.base, FF_TOOLS_LFS_ASSET: `${bad.name} ${good.sha}` }, 'ff_place_lfs');
+    assert.equal(wrongSha.rc, 1, wrongSha.out);
+    assert.match(wrongSha.out, /WARNING.*not the pinned/);
+    const wrongVersion = place(root, { ...env, FF_TOOLS_LFS_BASE: bad.base, FF_TOOLS_LFS_ASSET: `${bad.name} ${bad.sha}` }, 'ff_place_lfs');
+    assert.equal(wrongVersion.rc, 1, wrongVersion.out);
+    assert.match(wrongVersion.out, /says 3\.0\.0/);
+    assert.ok(fs.existsSync(path.join(dir, 'git-lfs')), 'the copy that was there stays');
+  });
+}
+
+test('pathWithFirst: the pinned git-lfs goes first and appears once; with none, the PATH is unchanged', () => {
+  assert.equal(pathWithFirst('/opt/homebrew/bin:/usr/bin', '/r/daemon/git-lfs-3.8.1'), '/r/daemon/git-lfs-3.8.1:/opt/homebrew/bin:/usr/bin');
+  assert.equal(pathWithFirst('/usr/bin:/r/daemon/git-lfs-3.8.1::/bin', '/r/daemon/git-lfs-3.8.1'), '/r/daemon/git-lfs-3.8.1:/usr/bin:/bin', 'an update moves it first');
+  assert.equal(pathWithFirst('/usr/bin:/bin', undefined), '/usr/bin:/bin');
 });

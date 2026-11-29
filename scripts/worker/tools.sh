@@ -4,7 +4,8 @@
 # function, so a join and an update place and check the same pinned set.
 #
 #   ff_tools ROOT    -> sets FF_NODE (the node to run the installer with: ROOT's pinned one, else the computer's own)
-#                       and places ROOT's pinned Python (the daemon finds it itself, machine/evidenceGate.ts)
+#                       and places ROOT's pinned Python (the daemon finds it itself, machine/evidenceGate.ts) and git-lfs
+#                       (put first on PATH)
 #   ff_place_pinned ROOT -> places every pinned tool and never fails (worker.ts runs it on every install and update, w6923)
 #
 # - node: nodejs.org's own build of the pinned version (the same version the Windows install pins, server/agentNodePin.ts
@@ -18,14 +19,17 @@
 #   at <root>/daemon/python-<version> (DAEMON_PYTHON_FOLDER), placed and kept the same way. The daemon runs its own scripts
 #   with it (machine/evidenceGate.ts trustedPython); without it, the computer's own python3, as before.
 # - git 2.48+: the computer's own (git fetched this installer, and neither macOS nor Linux has a portable git build to pin).
-# - git-lfs and Claude Code: checked; with a terminal, offered (Homebrew on a Mac, Claude Code's own installer).
+# - git-lfs (w6924): git-lfs's static release build of the pinned version (server/gitLfsPin.ts), at <root>/daemon/git-lfs-<version>,
+#   placed and kept the same way, and put first on PATH (this run's, and the daemon's by worker.ts); without it, the
+#   computer's own, offered through Homebrew on a Mac.
+# - Claude Code: checked; with a terminal, offered (Claude Code's own installer).
 #
 # Return: 0 all there; 1 node or git missing (nothing can go on); 3 only git-lfs or Claude Code missing (the worker
 # installer's own check decides). Environment: FF_TOOLS_DRY=1 changes nothing; FF_TOOLS_YES=1 answers yes to every offer;
 # FF_TOOLS_NO_PLACE=1 uses the root's pinned node when it is right but places none (install.sh --tools, or a fresh install
 # into a folder of other files, which worker.ts refuses). Tests: FF_TOOLS_NODE_BASE is a local folder holding the tarball
 # instead of https://nodejs.org/dist/<version>, and FF_TOOLS_NODE_ASSET="<tarball> <sha256>" replaces the pin;
-# FF_TOOLS_PYTHON_BASE and FF_TOOLS_PYTHON_ASSET the same for Python.
+# FF_TOOLS_PYTHON_BASE and FF_TOOLS_PYTHON_ASSET the same for Python, FF_TOOLS_LFS_BASE and FF_TOOLS_LFS_ASSET for git-lfs.
 
 FF_NODE_VERSION=v24.22.1
 # nodejs.org/dist/v24.22.1/SHASUMS256.txt, fetched 2026-11-28 (w6919); its win-x64.zip line is AGENT_NODE.sha256, as pinned.
@@ -55,6 +59,21 @@ ff_python_asset() { # [os arch] -> "<archive> <sha256>", or nothing on a compute
   esac
 }
 ff_python_dir() { printf '%s/daemon/python-%s' "${1%/}" "$FF_PYTHON_VERSION"; }
+FF_LFS_VERSION=3.8.1
+# git-lfs's static release archives of v3.8.1 (server/gitLfsPin.ts GIT_LFS), the release's sha256sums.asc, fetched 2026-11-28
+# (w6924); the darwin-arm64 zip and the linux-amd64 tarball were downloaded and matched then. Override:
+# FF_TOOLS_LFS_ASSET="<archive> <sha256>" (tests).
+ff_lfs_asset() { # [os arch] -> "<archive> <sha256>", or nothing on a computer with no pinned build
+  local os=${1:-$(uname -s)} arch=${2:-$(uname -m)} v="v$FF_LFS_VERSION"
+  if [ -n "${FF_TOOLS_LFS_ASSET:-}" ]; then echo "$FF_TOOLS_LFS_ASSET"; return 0; fi
+  case "$os/$arch" in
+    Darwin/arm64) echo "git-lfs-darwin-arm64-$v.zip 0ba10e897e0496412cd86eacaed4ed554c97ddc29bc5c709d28faa5eaaa2222c" ;;
+    Darwin/x86_64) echo "git-lfs-darwin-amd64-$v.zip 4292b3518e717e53c20a6c2c0696e2069a21e97500ad14b80b06bd52de8f3b72" ;;
+    Linux/x86_64) echo "git-lfs-linux-amd64-$v.tar.gz e72cf723a4a660438862282e8aecf3885fc8123e88bfcad534cf6b941a354b75" ;;
+    Linux/aarch64 | Linux/arm64) echo "git-lfs-linux-arm64-$v.tar.gz 67895dd77b63329796bc5efdd47b57f218e1f7b98717ebaf936a8238dbcaec0f" ;;
+  esac
+}
+ff_lfs_dir() { printf '%s/daemon/git-lfs-%s' "${1%/}" "$FF_LFS_VERSION"; }
 ff_node_dir() { printf '%s/daemon/node-%s' "${1%/}" "$FF_NODE_VERSION"; }
 
 ff_sha256() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi; }
@@ -185,10 +204,28 @@ ff_place_python() { # root
   ff_place_pinned_tool 'Pinned Python' "$(ff_python_dir "$root")" "$root/daemon/python-package" "$archive" "$sha" "$base/$name" python ff_check_python "$FF_PYTHON_VERSION"
 }
 
+ff_check_lfs() { # dir -> prints its version; 0 if it is the pinned one
+  local v
+  v=$("$1/git-lfs" version 2>/dev/null | sed -n 's|^git-lfs/\([0-9.]*\).*|\1|p') || v=''
+  printf '%s' "$v"
+  [ "$v" = "$FF_LFS_VERSION" ]
+}
+# The pinned git-lfs in ROOT (w6924): 0 with it at <dir>/git-lfs, 1 when it is not there. worker.ts puts <dir> first on the
+# daemon's PATH, so git (the computer's own) runs it for the daemon and its agents.
+ff_place_lfs() { # root
+  local root=${1%/} asset archive sha base
+  asset=$(ff_lfs_asset)
+  [ -n "$asset" ] || { ff_say "Pinned git-lfs: none for $(uname -s) $(uname -m); the computer's own git-lfs is used."; return 1; }
+  archive=${asset% *} sha=${asset#* }
+  base=${FF_TOOLS_LFS_BASE:-https://github.com/git-lfs/git-lfs/releases/download/v$FF_LFS_VERSION}
+  ff_place_pinned_tool 'Pinned git-lfs' "$(ff_lfs_dir "$root")" "$root/daemon/git-lfs-package" "$archive" "$sha" "$base/$archive" "git-lfs-$FF_LFS_VERSION" ff_check_lfs "$FF_LFS_VERSION"
+}
+
 # Every pinned tool in ROOT, for worker.ts (an update over the daemon's link runs worker.ts, not this installer): never fails.
 ff_place_pinned() { # root
   ff_place_node "$1" || true
   ff_place_python "$1" || true
+  ff_place_lfs "$1" || true
 }
 ff_git_ok() {
   local v
@@ -229,6 +266,10 @@ ff_tools() { # root
     fi
   fi
   local missing=()
+  # git-lfs (w6924): the root's pinned copy, first on this run's PATH (worker.ts puts it first on the daemon's), else the
+  # computer's own.
+  if ff_place_lfs "$root"; then PATH="$(ff_lfs_dir "$root"):$PATH"; export PATH; hash -r
+  elif [ "${FF_TOOLS_DRY:-0}" != 1 ] && [ "${FF_TOOLS_NO_PLACE:-0}" != 1 ]; then ff_say "WARNING: git-lfs: this computer's own ($(command -v git-lfs || echo 'none here')) is used until the pinned one is placed."; fi
   if ! git lfs version >/dev/null 2>&1; then
     if [ "${FF_TOOLS_DRY:-0}" != 1 ] && ff_brew_offer git-lfs git-lfs && git lfs version >/dev/null 2>&1; then ff_say 'git-lfs: installed now.'
     else missing+=("git-lfs ($([ "$linux" = 1 ] && echo 'sudo apt install git-lfs' || echo 'brew install git-lfs'))"); fi

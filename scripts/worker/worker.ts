@@ -41,7 +41,7 @@ import { publishAgentTools } from '../../server/agentTools.ts';
 import { agentGitDir, ensureAgentGit } from '../../server/agentGit.ts';
 import { gitFence, gitFenceEnv, isGit, REFUSED_EXIT, refusedStderr } from '../../server/safeGit.ts';
 import { daemonNodePinLine } from '../../shared/machineBaseline.ts';
-import { pinnedNode, placePinnedTools, toolsOnlyRoot } from './unixTools.ts';
+import { pathWithFirst, pinnedLfsDir, pinnedNode, placePinnedTools, toolsOnlyRoot } from './unixTools.ts';
 import { leftoverAside, processesNaming, putOldInstallBack, setOldInstallAside } from './reinstallPosix.ts';
 import { helperDrift, helperDriftLine, helperHealSetting, readHelperBaseline, unityEditors, type HelperHealSetting } from '../../machine/helperBaseline.ts';
 import { NODE_GROUP, agentNodeDir, agentNodeExe, ensureAgentNode, ensureDaemonNode, firewallCheckScript, parseFirewallCheck } from '../../server/agentNode.ts';
@@ -647,6 +647,8 @@ async function managerHasDisplay(): Promise<boolean | undefined> {
 }
 
 async function gatherFacts(o: InstallOptions): Promise<Facts & { probe: { node?: string; claude?: string; sid?: string; home: string; user?: string; uid?: string; path?: string } }> {
+  // w6924: the root's pinned git-lfs first on this run's PATH, so the check and the clone's `git lfs` find it.
+  if (!isWin) process.env.PATH = pathWithFirst(process.env.PATH ?? '', pinnedLfsDir(o.root));
   const git = gitVersion((await exec('git', ['--version'])).stdout);
   const lfs = (await exec('git', ['lfs', 'version'])).code === 0;
   let probe: { node?: string; claude?: string; claudeShim?: string; sid?: string; home: string; user?: string; uid?: string; path?: string; loggedOn?: boolean };
@@ -938,6 +940,8 @@ async function installDaemonMac(o: InstallOptions, l: Layout, id: string, probe:
   placePinnedTools(l.src, l.root, say);
   const pin = pinnedNode(l.root);
   if (pin.node) probe.node = pin.node;
+  const lfsDir = pinnedLfsDir(l.root);
+  if (lfsDir) process.env.PATH = pathWithFirst(process.env.PATH ?? '', lfsDir);
   const support = nodeSupport((await must('node --version', probe.node!, ['-p', 'process.versions.node'])).trim());
   const newDir = path.join(l.daemon, 'app.new');
   fs.rmSync(newDir, { recursive: true, force: true });
@@ -961,7 +965,9 @@ async function installDaemonMac(o: InstallOptions, l: Layout, id: string, probe:
   // An update keeps the PATH the daemon had, in its order (w613: m5's ~/.unity/bin moved to the end), and adds what is new.
   const oldPath = (o.update || o.inPlaceReinstall) && fs.existsSync(plistFile) ? plistPathOf(fs.readFileSync(plistFile, 'utf8')) : undefined;
   const text = plist(probe.home, probe.node!, support.flag, probe.path ?? '', l.daemon, o.service);
-  fs.writeFileSync(plistFile, oldPath ? withPlistPath(text, mergePath(oldPath, plistPathOf(text) ?? '')) : text);
+  // w6924: the pinned git-lfs first, on a fresh install and on every update, so the daemon and its agents run it.
+  const now = plistPathOf(text);
+  fs.writeFileSync(plistFile, now === undefined ? text : withPlistPath(text, pathWithFirst(oldPath ? mergePath(oldPath, now) : now, lfsDir)));
   await bash('loading the LaunchAgent', `set -e\n${macReloadLines(`gui/${probe.uid}`, o.service)}`, 2 * 60_000);
   return { version, started: true };
 }
@@ -977,6 +983,8 @@ async function installDaemonLinux(o: InstallOptions, l: Layout, id: string, prob
   placePinnedTools(l.src, l.root, say);
   const pin = pinnedNode(l.root);
   if (pin.node) probe.node = pin.node;
+  const lfsDir = pinnedLfsDir(l.root);
+  if (lfsDir) process.env.PATH = pathWithFirst(process.env.PATH ?? '', lfsDir);
   const support = nodeSupport((await must('node --version', probe.node!, ['-p', 'process.versions.node'])).trim());
   // w6434: the code goes to code/app.new and is swapped in inside code/ (scripts/worker/linuxCode.ts).
   const newDir = newLinuxCode(l.daemon);
@@ -994,7 +1002,9 @@ async function installDaemonLinux(o: InstallOptions, l: Layout, id: string, prob
   // An update keeps the PATH the daemon had, in its order (w613), and adds what is new.
   const oldPath = (o.update || o.inPlaceReinstall) && fs.existsSync(file) ? unitPathOf(fs.readFileSync(file, 'utf8')) : undefined;
   const text = systemdUnit({ home: probe.home, node: probe.node!, flag: support.flag, path: agentPath(probe.home, probe.node!, probe.path ?? ''), appDir: l.daemon, label: o.service });
-  fs.writeFileSync(file, oldPath ? withUnitPath(text, mergePath(oldPath, unitPathOf(text) ?? '')) : text);
+  // w6924: the pinned git-lfs first, on a fresh install and on every update, so the daemon and its agents run it.
+  const now = unitPathOf(text);
+  fs.writeFileSync(file, now === undefined ? text : withUnitPath(text, pathWithFirst(oldPath ? mergePath(oldPath, now) : now, lfsDir)));
   const linger = await exec('loginctl', ['enable-linger'], { timeoutMs: 30_000 });
   if (linger.code !== 0) say(`Lingering is off (loginctl enable-linger: ${(linger.stderr || linger.stdout).trim() || linger.code}): the daemon stops when you log out. Run \`sudo loginctl enable-linger ${os.userInfo().username}\` to keep it running.`);
   await bash('starting the systemd user service', `set -e\n${linuxReloadLines(o.service)}`, 2 * 60_000);
