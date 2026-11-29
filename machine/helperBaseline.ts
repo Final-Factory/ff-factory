@@ -53,16 +53,22 @@ export function helperBaselineScript(p: HelperPrograms, tmp: string): string {
 /** What helperBaselineScript read, or undefined when its output could not be read. */
 export interface HelperRead {
   sshd: boolean | undefined;
+  /** Programs read with an allow rule ("ok <path>"). A program on neither list was not read, and is never taken as ok. */
+  ok: string[];
   missing: string[];
   wide: string[];
+  /** The tailnet-only programs whose rule addresses were read ("from <path> <addresses>", not "from <path> unread: ..."). */
+  addressesRead: string[];
   stale: number;
 }
 
 export function parseHelperBaseline(out: string): HelperRead | undefined {
   const seen = parseFirewallCheck(out);
   if (!seen) return undefined;
-  const s = /^sshd (\S+)/m.exec(out.replace(/\r/g, ''));
-  return { sshd: s ? s[1] !== 'none' : undefined, missing: seen.missing, wide: seen.wide, stale: seen.stale };
+  const lines = out.replace(/\r/g, '').split('\n').map((l) => l.trim());
+  const s = /^sshd (\S+)/m.exec(lines.join('\n'));
+  const ok = lines.filter((l) => l.startsWith('ok ')).map((l) => l.slice(3));
+  return { sshd: s ? s[1] !== 'none' : undefined, ok, missing: seen.missing, wide: seen.wide, addressesRead: seen.from.filter((f) => !/ unread: /.test(f)), stale: seen.stale };
 }
 
 /** The slot config as the machine has it: ok when it points at this root's players folder with this many pairs. */
@@ -73,6 +79,7 @@ export function slotFileState(file: string, root: string, pairs: number, read: (
   } catch (e) {
     return (e as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing' : 'stale';
   }
+  if (!j || typeof j !== 'object') return 'stale';
   const want = path.win32.resolve(path.join(root, 'players')).toLowerCase();
   const have = typeof j.root === 'string' ? path.win32.resolve(j.root).toLowerCase() : '';
   return have === want && Number(j.count) === pairs ? 'ok' : 'stale';
@@ -86,20 +93,27 @@ export function slotFileState(file: string, root: string, pairs: number, read: (
  * write no slot config).
  */
 export function helperFlags(p: HelperPrograms, read: HelperRead | undefined, key: boolean, slotFile: 'ok' | 'missing' | 'stale' | undefined): Record<string, string> {
-  const of = (list: string[]) => {
+  const has = (list: string[], e: string) => list.some((m) => m.toLowerCase() === e.toLowerCase());
+  // A tailnet-only program is narrow only when its rule's addresses were read and none is outside the tailnet (w5581).
+  const narrowRead = (e: string) => !!read && read.addressesRead.some((f) => f.toLowerCase().startsWith(`${e.toLowerCase()} `));
+  const of = (list: string[], tailnet = false) => {
     if (!read) return 'unread';
-    const off = list.filter((e) => read.missing.some((m) => m.toLowerCase() === e.toLowerCase())).length;
-    return off ? `missing ${off} of ${list.length}` : 'ok';
+    const off = list.filter((e) => has(read.missing, e)).length;
+    if (off) return `missing ${off} of ${list.length}`;
+    const wide = tailnet ? list.filter((e) => has(read.wide, e)).length : 0;
+    if (wide) return `any address ${wide} of ${list.length}`;
+    const unread = list.filter((e) => !has(read.ok, e) || (tailnet && !narrowRead(e))).length;
+    return unread ? `unread ${unread} of ${list.length}` : 'ok';
   };
-  const node = !read ? 'unread' : read.missing.some((m) => m.toLowerCase() === p.node.toLowerCase()) ? 'missing' : read.wide.some((w) => w.toLowerCase() === p.node.toLowerCase()) ? 'any address' : 'tailnet';
-  const ffuWide = read ? p.ffu.filter((e) => read.wide.some((w) => w.toLowerCase() === e.toLowerCase())).length : 0;
+  const node = !read ? 'unread' : has(read.missing, p.node) ? 'missing' : has(read.wide, p.node) ? 'any address' : has(read.ok, p.node) && narrowRead(p.node) ? 'tailnet' : 'unread';
   return {
     'install.nodeRule': node,
     'install.slotRules': of(p.slots),
-    'install.ffuRules': ffuWide && of(p.ffu) === 'ok' ? `any address ${ffuWide} of ${p.ffu.length}` : of(p.ffu),
+    'install.ffuRules': of(p.ffu, true),
     'install.unityRules': of(p.unity),
     ...(slotFile ? { 'install.slotFile': slotFile } : {}),
-    'install.portalSsh': key ? 'ok' : read?.sshd === undefined ? 'unread' : read.sshd ? 'missing (sshd runs, no key)' : 'ok (no sshd)',
+    // The administrators' key file is unreadable unelevated, so a placed key is root.json's record of it, said so.
+    'install.portalSsh': key ? 'ok (recorded in root.json)' : read?.sshd === undefined ? 'unread' : read.sshd ? 'missing (sshd runs, no key)' : 'ok (no sshd)',
   };
 }
 
@@ -120,7 +134,8 @@ export function helperDrift(flags: Record<string, string>): string[] {
 export function helperDriftLine(drift: string[], heal: HelperHealSetting): string | undefined {
   if (heal === 'off' || !drift.length) return undefined;
   const on = heal === 'on' ? 'helper_heal on asked, but the heal is not built yet, so this runs as warn; ' : '';
-  return `WARNING: helper baseline (w6913, warn only): this machine is off what the installer gives every Windows worker: ${drift.join(', ')}. ${on}Nothing was changed; the heal (one elevated prompt) is a later stage. Silence: machine_update helper_heal off.`;
+  const what = drift.every((d) => / unread/.test(d)) ? 'could not read what the installer gives every Windows worker' : 'this machine is off what the installer gives every Windows worker';
+  return `WARNING: helper baseline (w6913, warn only): ${what}: ${drift.join(', ')}. ${on}Nothing was changed; the heal (one elevated prompt) is a later stage. Silence: machine_update helper_heal off.`;
 }
 
 /** The list_machines line (w6913): "helpers off the baseline: nodeRule any address, ..." for a Windows machine, else undefined. */

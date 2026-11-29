@@ -2847,8 +2847,14 @@ export async function tools(root: string, ownerFlag?: string): Promise<number> {
  */
 async function helperBaselineReport(l: Layout, m: Manifest, heal: HelperHealSetting) {
   if (!isWin || heal === 'off') return;
-  const flags = await readHelperBaseline({ root: l.root, pairs: m.slots, key: m.outside.some((x) => x.kind === 'authorized-key'), ps: (script) => ps('reading the helper baseline', script, 2 * 60_000), ...(m.firewallSuffix ? { suffix: m.firewallSuffix } : {}) });
-  say(helperDriftLine(helperDrift(flags), heal) ?? 'Helper baseline (w6913): the firewall rules (the agent node tailnet only), the slot config and the portal key where an sshd runs are as the installer gives them.');
+  // A report, never a verdict: whatever it meets, the update, tools run or install goes on as it would without it (a
+  // throw here would fail a link update and put the old daemon back, w6913 review).
+  try {
+    const flags = await readHelperBaseline({ root: l.root, pairs: m.slots, key: m.outside.some((x) => x.kind === 'authorized-key'), ps: (script) => ps('reading the helper baseline', script, 60_000), ...(m.firewallSuffix ? { suffix: m.firewallSuffix } : {}) });
+    say(helperDriftLine(helperDrift(flags), heal) ?? 'Helper baseline (w6913): the firewall rules (the agent node tailnet only), the slot config and the portal key where an sshd runs are as the installer gives them.');
+  } catch (e) {
+    say(`Helper baseline (w6913): not read (${(e as Error).message}); nothing was changed.`);
+  }
 }
 
 /** w5581: true when the agent node's rule lets it in from outside the tailnet, or cannot be read (an update then keeps it as it is). */

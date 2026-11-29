@@ -770,20 +770,30 @@ kept a person's marker, a record set back to 1.29.19 was updated to 1.29.20, a s
 
 lothsahn: "THere should be one installer that does all the things and it just works." What the installer's elevated step
 puts on a Windows worker outside its root (the firewall rules above, the slot config `%ProgramData%\FinalFactory\player-slots.json`,
-the portal's ssh key where an OpenSSH Server runs) is now read **from the machine itself**, unelevated, not from root.json:
+whether an OpenSSH Server runs) is now read **from the machine itself**, unelevated, not from root.json (the portal's key
+itself is root.json's record: the administrators' key file is unreadable unelevated, so its flag says `recorded in root.json`):
 a join whose prompt was declined (it still exits 0, and root.json then lists groups that were never made), an update
 nobody could answer, a root move or a hand-made rule all leave root.json and the machine apart. machine/helperBaseline.ts
 reads it, and these say where a machine is off it, **warn only** (nothing is changed):
 
 - the daemon's hello: the machine baseline's `install.*` flags (`install.nodeRule` `tailnet`, `any address`, `missing`
-  or `unread`; `install.slotRules`, `install.ffuRules`, `install.unityRules` `ok` or `missing <n> of <m>`;
-  `install.slotFile` `ok`, `missing` or `stale`; `install.portalSsh` `ok`, `ok (no sshd)` or `missing (sshd runs, no key)`),
+  or `unread`; `install.slotRules`, `install.ffuRules`, `install.unityRules` `ok`, `missing <n> of <m>` or
+  `unread <n> of <m>`, ffu also `any address <n> of <m>`; `install.slotFile` `ok`, `missing` or `stale`;
+  `install.portalSsh` `ok (recorded in root.json)`, `ok (no sshd)` or `missing (sshd runs, no key)`). Only a positive read
+  is ok: a program the read has no `ok` line for is `unread`, and the node and ffu-server are `tailnet` only when their
+  rule's addresses were read and are all the tailnet (w5581). The hello waits at most 5 s for the read (a cold firewall
+  read takes seconds) and otherwise sends the last finished one, the slow one landing in the next hello;
   and list_machines' line `helpers off the baseline (w6913, warn only): ...`; baselineDrift compares them across the
   Windows machines like every other flag (docs/machines.md, "Machine baseline");
 - every update, tools run, fresh install and join: `WARNING: helper baseline (w6913, warn only): ...`, or a line saying
-  it is as the installer gives it.
+  it is as the installer gives it. It is a report, never a verdict: a read that fails or throws is said and the update
+  goes on as it would without it (a link update is never put back for it).
 
-daemon.json `helperHeal` (`ops_worker machine_update helper_heal off|warn|on`, `install.ps1 -Update -HelperHeal`) sets
+The baseline is what the one installer is to give every Windows worker (w6913): an install made with `-NoSsh` (every
+join.ps1 so far) or `-NoFirewall` shows as off it on purpose, since the join is being brought onto the same steps; the
+heal's PR decides how a person's own opt-out is kept before anything is put back.
+
+daemon.json `helperHeal` (`ops_worker machine_update helper_heal off|warn|on`, `install.ps1 -Update -HelperHeal`, install.sh `--helper-heal`, which a Mac or Linux machine accepts and keeps without effect) sets
 the update's and tools run's line: `warn` (unset) reports, `off` says nothing, `on` is the heal (one elevated prompt that
 puts back what is off), **not built yet**: it runs as warn until its own PR, which needs lothsahn's go (the lockout rule).
 The daemon's flags are reported whatever the setting. Mac and Linux have no helpers outside the root to read: their

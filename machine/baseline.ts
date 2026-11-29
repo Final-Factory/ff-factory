@@ -82,10 +82,40 @@ export async function installFlags(root: string | undefined, platform: NodeJS.Pl
   return readHelperBaseline({ root, pairs: m.slots, key: installHasSsh(root) === true, ps, platform, ...(typeof m.firewallSuffix === 'string' && m.firewallSuffix ? { suffix: m.firewallSuffix } : {}), ...(env ? { env } : {}) });
 }
 
+/** The helper read in flight (one at a time) and the last one that finished, for a hello that could not wait for it. */
+let helperRead: Promise<Record<string, string>> | undefined;
+let lastHelpers: Record<string, string> | undefined;
+
+/**
+ * The install.* flags without holding up the hello (w6913 review): waits at most `waitMs` for the read (a cold
+ * Windows Firewall read can take seconds, up to its 60 s cap), else answers the last finished read (or nothing) and lets
+ * this one finish in the background for the next hello. Never throws.
+ */
+export async function helperFlagsFor(read: () => Promise<Record<string, string>>, waitMs: number): Promise<Record<string, string>> {
+  const run = (helperRead ??= read()
+    .catch(() => ({}) as Record<string, string>)
+    .then((r) => ((lastHelpers = r), r))
+    .finally(() => (helperRead = undefined)));
+  let cancel = () => {};
+  const late = new Promise<undefined>((res) => {
+    const t = setTimeout(() => res(undefined), waitMs);
+    cancel = () => clearTimeout(t);
+  });
+  const got = await Promise.race([run, late]);
+  cancel();
+  return got ?? lastHelpers ?? {};
+}
+
+/** For tests: forget the helper read in flight and the last one. */
+export function resetHelperFlags(): void {
+  helperRead = undefined;
+  lastHelpers = undefined;
+}
+
 /** Runs each tool's --version (in parallel, 15 s each) and reads the daemon's feature keys and the install's helpers. */
-export async function probeBaseline(o: { run: ProbeRun; cfg: Record<string, unknown>; root?: string; appDir?: string; home?: string; claude?: string; platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; exists?: (p: string) => boolean; ps?: (script: string) => Promise<string> }): Promise<MachineBaseline> {
+export async function probeBaseline(o: { run: ProbeRun; cfg: Record<string, unknown>; root?: string; appDir?: string; home?: string; claude?: string; platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; exists?: (p: string) => boolean; ps?: (script: string) => Promise<string>; helperWaitMs?: number }): Promise<MachineBaseline> {
   const cmds = toolCommands(o);
-  const helpers = installFlags(o.root, o.platform ?? process.platform, o.ps ?? localPs, o.env).catch(() => ({}) as Record<string, string>);
+  const helpers = helperFlagsFor(() => installFlags(o.root, o.platform ?? process.platform, o.ps ?? localPs, o.env), o.helperWaitMs ?? 5000);
   const entries = await Promise.all(
     Object.entries(cmds).map(async ([name, [cmd, args]]) => {
       // No command: the tool is known missing without running anything, and its one argument says how (daemonPythonCommand).

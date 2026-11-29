@@ -3,18 +3,20 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import { HELPER_KEYS, helperBaselineLine, helperBaselineScript, helperDrift, helperDriftLine, helperFlags, helperHealSetting, helperPrograms, parseHelperBaseline, readHelperBaseline, slotFileState, winSlotConfig } from './helperBaseline.ts';
-import { installFlags } from './baseline.ts';
+import { helperFlagsFor, installFlags, resetHelperFlags } from './baseline.ts';
 
 const ROOT = 'F:\\ffw';
 const P = helperPrograms(ROOT, 2, ['C:\\Program Files\\Unity\\Hub\\Editor\\6000.0.1f1\\Editor\\Unity.exe']);
 
-/** firewallCheckScript's answer for P: every program ok and narrow, unless named. */
+/** firewallCheckScript's answer for P: every program ok and narrow (its addresses read as the tailnet), unless named. */
 function answer(o: { sshd?: string; missing?: string[]; wide?: string[] } = {}): string {
   const all = [...P.slots, P.node, ...P.ffu, ...P.unity];
+  const has = (l: string[] | undefined, e: string) => (l ?? []).includes(e);
   return [
     o.sshd === undefined ? 'sshd none' : `sshd ${o.sshd}`,
     'read apps=10 addrs=10 inbound=10',
-    ...all.map((e) => ((o.missing ?? []).includes(e) ? `missing ${e}` : `ok ${e}`)),
+    ...all.map((e) => (has(o.missing, e) ? `missing ${e}` : `ok ${e}`)),
+    ...[P.node, ...P.ffu].filter((e) => !has(o.missing, e)).map((e) => `from ${e} ${has(o.wide, e) ? 'Any' : '100.64.0.0/10,fd7a:115c:a1e0::/48'}`),
     ...(o.wide ?? []).map((e) => `wide ${e}`),
     'stale=0',
   ].join('\r\n');
@@ -44,7 +46,7 @@ test('helperBaselineScript: asks for sshd, then checks every program with the no
 
 test('helperFlags: a machine as the installer leaves it is ok on every key', () => {
   const flags = helperFlags(P, parseHelperBaseline(answer({ sshd: 'Running' })), true, 'ok');
-  assert.deepEqual(flags, { 'install.nodeRule': 'tailnet', 'install.slotRules': 'ok', 'install.ffuRules': 'ok', 'install.unityRules': 'ok', 'install.slotFile': 'ok', 'install.portalSsh': 'ok' });
+  assert.deepEqual(flags, { 'install.nodeRule': 'tailnet', 'install.slotRules': 'ok', 'install.ffuRules': 'ok', 'install.unityRules': 'ok', 'install.slotFile': 'ok', 'install.portalSsh': 'ok (recorded in root.json)' });
   assert.deepEqual(helperDrift(flags), []);
   assert.equal(helperDriftLine(helperDrift(flags), 'warn'), undefined);
   assert.equal(helperBaselineLine('win32', flags), undefined);
@@ -85,6 +87,17 @@ test('helperFlags: an unreadable firewall is said so on every rule, never read a
   assert.deepEqual(helperDrift(flags), ['nodeRule unread', 'slotRules unread', 'ffuRules unread', 'unityRules unread']);
 });
 
+test('helperFlags: a program the read did not answer for is unread, never ok; a tailnet rule whose addresses were not read is unread (w6913 review)', () => {
+  const none = helperFlags(P, parseHelperBaseline('sshd none\nstale=0'), false, 'ok');
+  assert.equal(none['install.nodeRule'], 'unread');
+  assert.equal(none['install.slotRules'], 'unread 4 of 4');
+  assert.equal(none['install.ffuRules'], `unread ${P.ffu.length} of ${P.ffu.length}`);
+  assert.equal(helperDriftLine(helperDrift(none).filter((d) => d.includes('unread')), 'warn')!.includes('could not read what the installer gives'), true);
+  // The rules are there, but the node's addresses came back unreadable: not narrow, not wide, unread.
+  const noFrom = answer({ sshd: 'Running' }).replace(new RegExp(`^from ${P.node.replace(/\\/g, '\\\\')} .*$`, 'm'), `from ${P.node} unread: access denied`);
+  assert.equal(helperFlags(P, parseHelperBaseline(noFrom), true, 'ok')['install.nodeRule'], 'unread');
+});
+
 test('helperFlags: an ffu-server rule open to any address is drift', () => {
   const flags = helperFlags(P, parseHelperBaseline(answer({ wide: [P.ffu[0]] })), true, 'ok');
   assert.equal(flags['install.ffuRules'], `any address 1 of ${P.ffu.length}`);
@@ -96,6 +109,8 @@ test('slotFileState: ok for this root and pair count (any case, a BOM), stale fo
   assert.equal(slotFileState('x', ROOT, 3, file('{"root":"F:\\\\ffw\\\\players","count":2}')), 'stale');
   assert.equal(slotFileState('x', ROOT, 2, file('{"root":"V:\\\\ffw\\\\players","count":2}')), 'stale');
   assert.equal(slotFileState('x', ROOT, 2, file('not json')), 'stale');
+  assert.equal(slotFileState('x', ROOT, 2, file('null')), 'stale', 'a JSON null does not throw (w6913 review)');
+  assert.equal(slotFileState('x', ROOT, 2, file('7')), 'stale');
   const gone = () => {
     throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
   };
@@ -136,8 +151,26 @@ test("installFlags: Windows reads the machine with root.json's pairs and key; el
   const win = await installFlags(root, 'win32', async (s) => ((script = s), 'sshd none\nstale=0'));
   assert.ok(script.includes('slot3-1'), 'reads all three pairs');
   assert.equal(win['install.portalSsh'], 'ok (no sshd)');
-  assert.equal(win['install.slotRules'], 'ok');
+  assert.equal(win['install.slotRules'], 'unread 6 of 6', 'no ok line for a slot: unread, not ok');
   const mac = await installFlags(root, 'darwin', async () => assert.fail('no PowerShell off Windows'));
   assert.deepEqual(mac, { 'install.firewallGroups': '1', 'install.portalSsh': 'no' });
   assert.deepEqual(await installFlags(undefined, 'win32', async () => ''), {});
+});
+
+test('helperFlagsFor: the hello waits only so long for the read, then answers the last one and lets this one finish (w6913 review)', async () => {
+  resetHelperFlags();
+  let finish: (r: Record<string, string>) => void = () => {};
+  const slow = () => new Promise<Record<string, string>>((res) => (finish = res));
+  const t0 = Date.now();
+  assert.deepEqual(await helperFlagsFor(slow, 30), {}, 'nothing read yet: no flags rather than a held hello');
+  assert.ok(Date.now() - t0 < 1000);
+  finish({ 'install.nodeRule': 'tailnet' });
+  await new Promise((r) => setImmediate(r));
+  // A later hello whose read is slow answers the last finished read.
+  assert.deepEqual(await helperFlagsFor(() => new Promise(() => {}), 30), { 'install.nodeRule': 'tailnet' });
+  resetHelperFlags();
+  assert.deepEqual(await helperFlagsFor(async () => ({ 'install.nodeRule': 'missing' }), 1000), { 'install.nodeRule': 'missing' }, 'a quick read is answered at once');
+  resetHelperFlags();
+  assert.deepEqual(await helperFlagsFor(async () => Promise.reject(new Error('boom')), 1000), {}, 'a failed read never throws');
+  resetHelperFlags();
 });

@@ -1200,6 +1200,11 @@ test('w855: machine_update opens a job in a harness turn, for the person\'s own 
   assert.ok(hhWin.text.includes(`-HelperHeal off"'`), hhWin.text);
   assert.deepEqual(workerUpdateFlags('win32', {}, {}, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, 'on'), ['-HelperHeal on']);
   assert.deepEqual(workerUpdateFlags('linux', {}, {}, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, 'warn'), ['--helper-heal warn'], 'every OS writes it');
+  // ...so install.sh, which the ssh update of a Mac or Linux machine runs, takes it and passes it on (w6913 review: it said
+  // "unknown option" and exited 2).
+  const sh = fs.readFileSync(path.join(import.meta.dirname, '..', 'scripts', 'worker', 'install.sh'), 'utf8');
+  assert.match(sh, /^\s*--helper-heal\) case "\$\{2:-\}" in off\|warn\|on\)/m);
+  assert.match(sh, /UARGS\+=\(--helper-heal "\$HELPERHEAL"\)/);
   ops.close();
 });
 
