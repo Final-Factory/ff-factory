@@ -571,7 +571,7 @@ reinstalling beast and m5 on 2026-10-07, f3f19c0 → 9ea8476):
   installer run again: the firewall rules (the agent node's tailnet only), the player-slot file and the portal's key
   (written only where an sshd already answers, never turning one on) are made by every update, whatever root.json
   remembers, so a machine that joined without them gets them on its next normal update. `--no-firewall` and `--no-ssh`
-  still leave one out, and a test install (daemon.json `leftovers` false) keeps only what it made. An update that is
+  (`install.ps1 -Update -NoFirewall`/`-NoSsh` too) still leave one out for that run, and a test install (daemon.json `leftovers` false) keeps only what it made. An update that is
   elevated, or run at the PC, takes the step with no prompt or with the person's own. One the portal sends over the
   daemon's link (no console, not elevated) reads the helpers first: when something is positively off (never on an
   `unread` read alone) and `helperHeal` is on (the default), it asks for **one** administrator prompt on the PC's desktop,
@@ -878,12 +878,16 @@ The baseline is what the one installer gives every Windows worker (w6913). daemo
 machine_update helper_heal off|warn|on`, `install.ps1 -Update -HelperHeal`, install.sh `--helper-heal`, which a Mac or
 Linux machine accepts and keeps without effect) sets what an update over the daemon's link does when the machine is off it:
 `on` (unset, the default) asks the one administrator prompt; `warn` only reports; `off` says nothing and asks nothing.
-Both are the way back with no person at the machine. An install, a join, an elevated update and one run at the PC make the
-helpers whatever the setting. The daemon's flags are reported whatever the setting. **Mac and Linux run the same check**
-(w6913): the slot config (`~/.config/finalfactory/player-slots.json`) and the portal's key in `~/.ssh/authorized_keys`
-where an sshd answers (Remote Login on a Mac), read from the machine by the daemon's hello and after every update. Both
-are written again by every update with no administrator rights, so drift there needs no prompt: the next update puts it
-back. Off the baseline shows on the card as on Windows; `helper_heal off` silences the line.
+Both are the way back with no person at the machine: with either, every update (elevated, at the PC or over the link)
+keeps to the helpers root.json remembers, as before w6913, and makes nothing new; and while the agent node's or
+ffu-server's rule reads open to any address or cannot be read, no update and no tools run rebuilds the rules at all
+(`Skipped the firewall rules (w6913): helper_heal is warn and ...`), since firewall.ps1 would narrow it. An install and a
+join make the helpers whatever the setting. The daemon's flags are reported whatever the setting. **Mac and Linux run the
+same check** (w6913): the slot config (`~/.config/finalfactory/player-slots.json`) and the portal's key in
+`~/.ssh/authorized_keys` where an sshd answers (Remote Login on a Mac), read from the machine by the daemon's hello and
+after every update. Both are written again by every update with no administrator rights, so drift there needs no prompt:
+the next update puts it back, whatever the setting. Off the baseline shows on the card as on Windows; `helper_heal off`
+silences the line.
 
 Measured before the heal (registry read-backs, unelevated): BEAST (w6915), LothDesktop (w6916) and LothLaptop (w6912)
 all had the agent node's rule open to any address; lothsahn closed it to the tailnet on every worker on 2026-11-28

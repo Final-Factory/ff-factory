@@ -799,7 +799,7 @@ test('w5581, w6913: firewall.ps1 makes the agent node\'s rule from the tailnet o
   const worker = fs.readFileSync(path.join(import.meta.dirname, '..', 'scripts', 'worker', 'worker.ts'), 'utf8');
   assert.doesNotMatch(worker, /agentNodeRuleWide|nodeAnyAddress|AgentNodeAnyAddress/);
   assert.match(worker, /firewallArgs\('add', l, o\.maxSandboxes, editors, o\.firewallSuffix\)/, 'install and update: the node rule tailnet only');
-  assert.match(worker, /firewallArgs\('add', l, m\.slots, unityEditors\(\), m\.firewallSuffix\)/, 'the repair too');
+  assert.match(worker, /firewallArgs\('add', l, m\.slots, editors, m\.firewallSuffix\)/, 'the repair too');
   // The repair counts a wide node rule as drift to make again, and names the connections from outside the tailnet it cuts.
   assert.match(worker, /reachable from outside the tailnet \(connections from outside it now: /);
   assert.match(worker, /could not read the rules, so they were not checked \(\$\{raw\.trim\(\)/, 'a failed read says why (the error or its last lines)');

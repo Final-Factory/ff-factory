@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { NO_READ_UP, READ_BACK, currentAccount, ghConfigDirFor, hasLabel, isExplicitLow, isLabelledLow, isLabelledMedium, labelLow, ownerGameDataLock, lowDiskImageWarning, lowDiskImages, toolsDiskPlan, labelNoReadUp, LowCopies, LOW_COPY_NAME, lowUnityJunctions, MEDIUM_TOOLS, pickEnv, PROBE_ENV_KEYS, isReadOnlyCopy, junctionLeadsTo, lockCopyScript, deleteFilesScript, deleteBatches, readOnlyGrants, type ExecSync, lowEnv, lowRunners, lowTargets, lowUnityDir, noReadUpTargets, onSystemDrive, openNoReadUp, strayLowServers, unlabelNoReadUp, credDeleteScript, deleteGenericCreds, NO_LABEL, type Exec } from '../machine/lowIntegrity.ts';
+import { NO_READ_UP, READ_BACK, currentAccount, ghConfigDirFor, hasLabel, isExplicitLow, isLabelledLow, isLabelledMedium, labelLow, ownerGameDataLock, lowDiskImageWarning, lowDiskImages, toolsDiskPlan, labelNoReadUp, LowCopies, LOW_COPY_NAME, lowUnityJunctions, MEDIUM_TOOLS, pickEnv, PROBE_ENV_KEYS, isReadOnlyCopy, junctionLeadsTo, lockCopyScript, deleteFilesScript, deleteBatches, readOnlyGrants, type ExecSync, lowEnv, lowRunners, lowTargets, lowUnityDir, NOT_MADE_CHILDREN, WORKER_CHILDREN, noReadUpTargets, onSystemDrive, openNoReadUp, strayLowServers, unlabelNoReadUp, credDeleteScript, deleteGenericCreds, NO_LABEL, type Exec } from '../machine/lowIntegrity.ts';
 import { FENCE_READ_ALLOW } from './daemonReads.ts';
 import { ensureDaemonOnlyDirs } from '../machine/readFence.ts';
 import { probeFence, probeFenceAsync } from '../machine/fenceProbe.ts';
@@ -30,6 +30,11 @@ after(() => {
 
 const R = path.resolve('/ffw');
 const kids = (...n: string[]) => n.map((name) => ({ name, dir: true }));
+/** w6947: lowTargets' dirs less the worker children it makes because they are missing (and anything under one). */
+const notMade = (dirs: string[], ...have: string[]) => {
+  const fresh = WORKER_CHILDREN.filter((c) => !have.some((h) => h.toLowerCase() === c) && !NOT_MADE_CHILDREN.includes(c)).map((c) => path.join(R, c));
+  return dirs.filter((d) => !fresh.some((f) => d === f || d.startsWith(f + path.sep)));
+};
 
 test('labels the root children except daemon, secrets and the daemon folder; of repo only .git', () => {
   const t = lowTargets({
@@ -38,16 +43,16 @@ test('labels the root children except daemon, secrets and the daemon folder; of 
     children: [...kids('daemon', 'secrets', 'claude-medium', 'cache-medium', 'Sandboxes', 'repo', 'tmp', 'app', 'home'), { name: 'root.json', dir: false }],
     exists: () => true,
   });
-  assert.deepEqual(t.dirs, [path.join(R, 'Sandboxes'), path.join(R, 'repo', '.git'), path.join(R, 'tmp'), path.join(R, 'home')]);
+  assert.deepEqual(notMade(t.dirs, 'Sandboxes', 'repo', 'tmp', 'home'), [path.join(R, 'Sandboxes'), path.join(R, 'repo', '.git'), path.join(R, 'tmp'), path.join(R, 'home')]);
   assert.deepEqual(t.files, []);
 });
 
 test('a bare repo, the store every sandbox is a worktree of, is labelled whole; an empty repo folder is not', () => {
   const head = path.join(R, 'repo', 'HEAD');
   const t = lowTargets({ root: R, appDir: path.join(R, 'daemon'), children: kids('repo', 'home'), exists: (p) => p === head });
-  assert.deepEqual(t.dirs, [path.join(R, 'repo'), path.join(R, 'home')]);
+  assert.deepEqual(notMade(t.dirs, 'repo', 'home'), [path.join(R, 'repo'), path.join(R, 'home')]);
   const none = lowTargets({ root: R, appDir: path.join(R, 'daemon'), children: kids('repo', 'home'), exists: () => false });
-  assert.deepEqual(none.dirs, [path.join(R, 'home')]);
+  assert.deepEqual(notMade(none.dirs, 'repo', 'home'), [path.join(R, 'home')]);
 });
 
 test('adds home when missing, extras outside the root, and files not already under a Low folder', () => {
@@ -62,8 +67,40 @@ test('adds home when missing, extras outside the root, and files not already und
     allowInAppDir: [slots],
     exists: () => false,
   });
-  assert.deepEqual(t.dirs, [path.join(R, 'sandboxes'), path.join(R, 'home'), path.resolve('/other'), slots]);
+  assert.deepEqual(notMade(t.dirs, 'sandboxes'), [path.join(R, 'sandboxes'), path.resolve('/other'), slots]);
+  assert.ok(t.dirs.includes(path.join(R, 'home')), 'home is made');
   assert.deepEqual(t.files, [path.join(app, 'max-events.jsonl')]);
+});
+
+test("w6947: a root that started fenced gets every missing worker folder made and labelled Low (LothLaptop's V:\\ffw)", async () => {
+  // LothLaptop, 2026-11-29: these were missing, and V:\ffw itself is Medium, so a Low worker could make none of them
+  // (player_cache.py: WinError 5 on V:\ffw\player-cache; a slot player's every data write refused under gamedata).
+  const lacking = ['agents', 'ffu-sandboxes', 'gamedata', 'gamedata-home', 'logs', 'player-cache', 'release-records', 'steam-lobby-gate'];
+  const have = WORKER_CHILDREN.filter((c) => !lacking.includes(c) && !NOT_MADE_CHILDREN.includes(c));
+  const t = lowTargets({ root: R, appDir: path.join(R, 'daemon'), children: kids('daemon', 'secrets', ...have), exists: () => false });
+  for (const c of lacking) assert.ok(t.dirs.includes(path.join(R, c)), `${c} is made and labelled Low`);
+  for (const c of WORKER_CHILDREN.filter((w) => !NOT_MADE_CHILDREN.includes(w))) assert.ok(t.dirs.includes(path.join(R, c)), `${c} is labelled Low`);
+  // Never made: repo (the bare store), tools (the daemon's layout), sandboxes (its absence is a missing drive), the closed
+  // folders, the daemon's folder in the root, and a root child an extra names (a sandboxes folder elsewhere in the root).
+  const bare = lowTargets({ root: R, appDir: path.join(R, 'app'), children: [{ name: 'repo', dir: false }], extra: [path.join(R, 'sb')], exists: () => false });
+  for (const c of [...NOT_MADE_CHILDREN, 'daemon', 'secrets', 'app', 'sb']) assert.ok(!bare.dirs.some((d) => d.toLowerCase() === path.join(R, c).toLowerCase()), `${c} is not made`);
+  assert.deepEqual(NOT_MADE_CHILDREN, ['repo', 'sandboxes', 'tools']);
+  assert.ok(bare.dirs.includes(path.join(R, 'player-cache')) && bare.dirs.includes(path.join(R, 'gamedata')));
+  // labelLow makes each one on disk before it labels it.
+  const dir = tmpDir('low-made-');
+  const t2 = lowTargets({ root: dir, appDir: path.join(dir, 'daemon'), children: kids('home'), exists: (p) => fs.existsSync(p) });
+  const label = new Map<string, string>();
+  const exec: Exec = async (_c, args) => {
+    if (args.length === 1) return { code: 0, stdout: `${args[0]} ${label.get(args[0]) ?? ''}`, stderr: '' };
+    label.set(args[0], 'Mandatory Label\\Low Mandatory Level:(OI)(CI)(NW)');
+    return { code: 0, stdout: '', stderr: '' };
+  };
+  assert.equal(await labelLow({ dirs: t2.dirs, files: [] }, exec, () => {}), true);
+  for (const c of lacking) {
+    assert.ok(fs.statSync(path.join(dir, c)).isDirectory(), `${c} exists`);
+    assert.match(label.get(path.join(dir, c)) ?? '', /Low/, `${c} labelled Low`);
+  }
+  for (const c of NOT_MADE_CHILDREN) assert.ok(!fs.existsSync(path.join(dir, c)), `${c} not made`);
 });
 
 test("the agents' node stays Medium inside a Low tools folder, and only then (w5377)", () => {

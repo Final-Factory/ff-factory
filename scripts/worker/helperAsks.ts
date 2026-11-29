@@ -130,6 +130,31 @@ export function isNewlyMissing(entry: string, before: string[]): boolean {
   return true;
 }
 
+/**
+ * The heal's note after an administrator step (w6913 fourth review): the read after it, where it read for sure, and the
+ * read before it wherever the later one says unread, so a failed read never turns a known entry into "unread" (which
+ * would make that entry count as new at the next update and ask again). No read after: the read before.
+ */
+export function healNote(before: string[] | undefined, after: string[] | undefined): string[] {
+  if (!after) return before ?? [];
+  const keyOf = (d: string) => d.split(' ')[0];
+  return after.map((d) => (/ unread/.test(d) ? (before?.find((b) => keyOf(b) === keyOf(d) && !/ unread/.test(b)) ?? d) : d));
+}
+
+/**
+ * Why an update under helper_heal warn or off makes no firewall rules this time, or undefined when it may (w6913 fourth
+ * review). firewall.ps1 always makes the agent node's and ffu-server's rules tailnet only and removes other allow rules for
+ * those programs, so with either read as open to any address, or not read, it would narrow a rule warn is to leave alone:
+ * the update then rebuilds nothing, even an elevated one. On (the default), an install, and an update whose node and
+ * ffu-server rules read tailnet only or missing make the rules as before.
+ */
+export function warnHoldsFirewall(update: boolean, heal: HelperHealSetting, drift: string[] | undefined): string | undefined {
+  if (!update || heal === 'on') return undefined;
+  if (!drift) return `helper_heal is ${heal} and the rules could not be read, so none is rebuilt (a rebuild would narrow an open one)`;
+  const open = drift.filter((d) => /^(nodeRule|ffuRules) (any address|unread)/.test(d));
+  return open.length ? `helper_heal is ${heal} and ${open.join(', ')}, so none is rebuilt (a rebuild would narrow it)` : undefined;
+}
+
 /** Whether this run takes the elevated helper step (one prompt), and why. Exported for tests. */
 export function helperHealDecision(i: HealInput): HealDecision {
   if (!i.update) return { run: true, onDesktop: false, why: 'an install or join makes the helpers' };
