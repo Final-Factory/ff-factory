@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { judgePath } from './cleanupFolders.ts';
-import { UvCachePruner, applyMediumUvToolDir, findUv, mediumUvCacheDir, mediumUvCacheFor, mediumUvToolDir, mediumUvToolFor, workerUvToolBinDir, workerUvToolDir, prunedBytes, sandboxUvEnv, uvCandidates, workerDeterminismAuditDir, workerUvCacheDir } from '../machine/sharedCaches.ts';
+import { UvCachePruner, applyMediumUvToolDir, findUv, pinnedUv, mediumUvCacheDir, mediumUvCacheFor, mediumUvToolDir, mediumUvToolFor, workerUvToolBinDir, workerUvToolDir, prunedBytes, sandboxUvEnv, uvCandidates, workerDeterminismAuditDir, workerUvCacheDir } from '../machine/sharedCaches.ts';
 import { rootEnv } from '../machine/daemon.ts';
 import { MEDIUM_CHILDREN } from '../machine/lowIntegrity.ts';
 import { LOCKED_CHILDREN } from '../machine/writeLock.ts';
@@ -169,4 +169,34 @@ test("w5745: one rule gives a sandbox agent and its editor the workers' uv folde
   assert.deepEqual(Object.keys(fe).filter((k) => k.startsWith('UV_')), []);
   // (c) uv's managed Pythons are not moved: workers read the person's ones (docs/worker-root.md 2.8)
   assert.equal('UV_PYTHON_INSTALL_DIR' in sandboxUvEnv(daemon, r), false);
+});
+
+test('w7004 step 3b: pinnedUv is the Windows copy only when its stamp is ok, and the daemon-folder copy on Mac and Linux only when both programs are files', () => {
+  const ok = () => ({ ok: true, why: 'stamped' });
+  const whys: string[] = [];
+  const why = (w: string) => void whys.push(w);
+  assert.deepEqual(pinnedUv('V:\\ffw', 'V:\\ffw\\daemon', 'win32', { ready: ok }), { uv: 'V:\\ffw\\tools\\uv\\uv.exe', uvx: 'V:\\ffw\\tools\\uv\\uvx.exe' });
+  assert.equal(pinnedUv('V:\\ffw', 'V:\\ffw\\daemon', 'win32', { ready: () => ({ ok: false, why: 'none there' }), why }), undefined, 'a missing or bad stamp');
+  assert.equal(pinnedUv(undefined, 'V:\\ffw\\daemon', 'win32', { ready: ok, why }), undefined, 'no worker root');
+  assert.deepEqual(whys, ['none there', 'no worker root']);
+  const uvFile = path.join('/ffw/daemon', 'uv-0.13.10', 'uv');
+  const uvxFile = path.join('/ffw/daemon', 'uv-0.13.10', 'uvx');
+  for (const plat of ['darwin', 'linux'] as const) {
+    assert.deepEqual(pinnedUv('/ffw', '/ffw/daemon', plat, { isFile: (p) => p === uvFile || p === uvxFile }), { uv: uvFile, uvx: uvxFile }, plat);
+    assert.equal(pinnedUv('/ffw', '/ffw/daemon', plat, { isFile: (p) => p === uvFile, why }), undefined, `${plat}: no uvx`);
+  }
+  assert.match(whys.at(-1)!, /no file at .*uvx/);
+  assert.equal(pinnedUv('/ffw', '/ffw/daemon', 'freebsd', { isFile: () => true }), undefined);
+  // The real file system: a folder named uv is not the program.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pinned-uv-'));
+  try {
+    fs.mkdirSync(path.join(dir, 'uv-0.13.10', 'uv'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'uv-0.13.10', 'uvx'), 'x');
+    assert.equal(pinnedUv('/ffw', dir, 'linux'), undefined);
+    fs.rmSync(path.join(dir, 'uv-0.13.10', 'uv'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'uv-0.13.10', 'uv'), 'x');
+    assert.deepEqual(pinnedUv('/ffw', dir, 'linux'), { uv: path.join(dir, 'uv-0.13.10', 'uv'), uvx: path.join(dir, 'uv-0.13.10', 'uvx') });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
