@@ -15,7 +15,7 @@ import { AgentSession, isMidTurn, midTurnRefusal, othersMidTurn, type OptionsFac
 import { bus, type DistributiveOmit } from '../server/store.ts';
 import { SANDBOX_EXEC, fenceEnv, fenceFor, fencedArgv, type WorkerFence } from '../server/workerFence.ts';
 import { probeFence, probeFenceAsync } from './fenceProbe.ts';
-import { integrityArgv, measureAgentIntegrity } from './agentIntegrity.ts';
+import { integrityArgv, lowSlotStatus, measureAgentIntegrity, slotStatusArgv } from './agentIntegrity.ts';
 import { bareEnv, maxProbeArgv, probeMaxEvents } from './maxEventsFence.ts';
 import { FenceGate, fenceKindFor, fenceWanted } from './fenceGate.ts';
 import { installShellGroups, readShellGroups, shellGroupEnv, shellGroupsDir } from './shellGroups.ts';
@@ -4516,6 +4516,14 @@ export class Daemon {
       this.fence.measured(m);
       const how = lowBash ? 'whoami /groups in the agent Git bash' : 'whoami /groups from the daemon, whose token unfenced agents inherit';
       log('level' in m ? `worker integrity: sandbox agents measured at ${m.level} (${how}); a pre-w5297 pair run goes here only at medium or above (w6003)` : `worker integrity: sandbox agents' level could not be measured (${how}: ${m.why}); no pre-w5297 pair run goes here (w6003)`);
+      if (lowBash && root) {
+        const shim = path.join(windowsShimsDir(root), 'unity-slot');
+        if (fs.existsSync(shim)) {
+          const env = { ...bareEnv(), FF_UNITY_SLOTS: this.slotMailbox };
+          const r = await lowSlotStatus(slotStatusArgv(lowBash, shim), (cmd, args, o) => run(cmd, args, { timeoutMs: o?.timeoutMs ?? 60_000, env }));
+          log(r.ok ? `worker integrity: unity-slot status at Low answers (${r.line}): the gh, ff-pr and unity-slot shims run for sandbox agents (w6883)` : `WARNING: worker integrity: unity-slot status at Low fails (${r.why}): sandbox agents' gh, ff-pr and unity-slot shims cannot run their node, ${path.join(root, 'tools', 'node')} (w6865, w6883)`);
+        }
+      }
     } catch (e) {
       log(`worker integrity: measuring sandbox agents' level failed: ${(e as Error).message}`);
     }
