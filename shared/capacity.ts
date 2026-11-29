@@ -727,3 +727,13 @@ export const warmText = (warm: NonNullable<WorkPair['warm']>): string =>
 const refMachine = (ref: string): string => ref.split('/')[0];
 
 export const pairText = (p: WorkPair): string => `a pair run of ${p.legs} ${p.legs === 1 ? 'leg' : 'legs'}${p.crossOs ? `, cross-OS (${p.crossOs})` : `, ${PAIR_ANY_OS}`}${p.steam ? `, ${PAIR_STEAM} (${p.steam})` : ''}${p.menus && !p.steam ? `, only on computers whose screen is unlocked (it clicks the game's menus: ${p.menus})` : ''}${p.timed ? ', timed (exclusive tickets: not on a computer that takes no timed runs)' : ''}${p.split ? `, its peers spread (a Mac may host: ${p.split})` : ''}${p.legacyData ? `, ${PAIR_LEGACY} (${p.legacyData})` : ''}${p.avoid?.length ? `, not on ${p.avoid.join(' or ')}` : ''}`;
+
+/**
+ * w6931: a requester's note that says outright the work needs a game sandbox ("needs game", "re-mark it needs game",
+ * "it needs a game sandbox", "needs the game sandbox lothlaptop/slot1"). Only this direction is read from words: game is
+ * the stricter need, so a misread note costs a game sandbox, never an editor a worker cannot open. A plain "not" or "no"
+ * just before it ("does not need a game sandbox") reads as nothing.
+ */
+const NOTE_NEEDS_GAME = /\b(?:needs?|requires?)\s+(?:a\s+|the\s+)?game(?:\s+sandbox)?\b/i;
+const NOTE_NOT_GAME = /\b(?:not|no|never|doesn't|does\s+not|don't|do\s+not)\s+(?:\w+\s+)?(?:needs?|requires?)\s+(?:a\s+|the\s+)?game\b/i;
+export const noteAsksGame = (text: string | undefined): boolean => !!text && NOTE_NEEDS_GAME.test(text) && !NOTE_NOT_GAME.test(text);
