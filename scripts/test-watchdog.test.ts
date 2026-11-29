@@ -105,7 +105,7 @@ test('watchdog: a hung run is ended at its deadline with exit 124, naming the te
     for (const minutes of [0.25, 0.75]) if (r.status === 124 && !reached(r.stderr)) r = run(minutes);
     assert.equal(r.status, 124, r.stderr);
     assert.match(r.stderr, /WATCHDOG: the run is still going/);
-    assert.match(r.stderr, /hang\.test\.ts: running for \d+ s\n\s+waits forever: running for \d+ s/);
+    assert.match(r.stderr, /hang\.test\.ts: running for \d+ s( \(its process is running\))?\n\s+waits forever: running for \d+ s/);
     assert.doesNotMatch(r.stderr, /quick: running/, 'a finished test is not listed');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
