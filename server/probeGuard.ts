@@ -22,8 +22,13 @@
 
 export type ProbeGuardMode = 'off' | 'warn' | 'enforce';
 
-/** After its timeout, how long a probe may take to be gone before it counts as lingering (the kill, its exit, the pipes). */
-export const LINGER_MS = 10_000;
+/**
+ * After its timeout, how long a probe may take to be gone before it counts as lingering (the kill, its exit, the pipes).
+ * w6807: 10 s at first, but BEAST under load (2026-11-28 20:00Z to 11-29 15:50Z) logged 52 probes past it, and every one
+ * exited by itself, the slowest 81 s after its timeout (nvidia-smi, tasklist, perf-counter PowerShells in one 13:14Z stall);
+ * the WMI hang it is for lasted hours. 3 minutes is over twice the slowest normal exit.
+ */
+export const LINGER_MS = 3 * 60_000;
 /** The guard's line about one kind, at most this often. */
 export const WARN_EVERY_MS = 10 * 60_000;
 /** enforce: one new probe of a lingering kind may still start this often (it may answer: the cause can clear). */
