@@ -1493,10 +1493,9 @@ portal (`unity` and `switch_branch` with a machine alone are refused, and the da
   release; RULES_VERSION 10). And a pair leg that holds its side counts one level up against the turn, as the Unity slot
   gate counts it (`heldSideKept`, w5341), unless the turn's holder is an older pair's waiting leg. Neither counts in a
   person's turn or a turn with no worker session (`ranked` false, w6884): those still get the quiet machine.
-  w6850's own term still spares, in those two, the build of any worker that outranks the holder (who counts low there);
-  w6897 takes that away in two stages. Now (warn-only) the turn logs `would lower to idle priority` (a person's turn) or
-  `would stop` (a session-less one) once per such build (`benchBuildWouldYield`, the `buildWouldYield` dep) and leaves it
-  as it was; the nightly's build stays spared and is never logged. A second PR turns it on.
+  Since w6897 w6850's own term does not count there either: in a person's turn every batch build but the nightly's drops
+  to idle priority, and in a session-less timed run every one but the nightly's stops, whatever its worker's priority
+  (it went behind a warn-only stage first, #1624, that logged `would lower` / `would stop` for those builds).
 
   **A person stops a worker's bench ticket** (w3730, lothsahn, 2026-11-08: "Make sure that this situation can never happen
   again… get it fixed"). Two ways in, one path (`server/benchStop.ts` `BenchStops.stop`):

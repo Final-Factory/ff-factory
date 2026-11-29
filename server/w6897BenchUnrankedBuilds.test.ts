@@ -1,17 +1,18 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { BenchTurn, benchBuildExempt, benchBuildWouldYield, type BenchTurnDeps, type Holder, type TurnBuild } from '../machine/benchTurn.ts';
-import type { BenchPriority, WorkPriority } from '../shared/types.ts';
+import { BenchTurn, benchBuildExempt, type BenchTurnDeps, type Holder, type TurnBuild } from '../machine/benchTurn.ts';
+import type { BenchPriority, PairRaise, WorkPriority } from '../shared/types.ts';
 
 /**
- * w6897 (from w6884's review of w6870), warn-only stage. A person's turn (w1894) and a timed run with no worker session are
- * ranked by nobody, so the holder counts low, and w6850's term still spares the build of any normal-or-above worker there.
- * Taking that away is stricter than main, so this stage only logs 'would lower' / 'would stop' for such builds and leaves
- * them exactly as before. The nightly's build stays spared and is never logged.
+ * w6897 (from w6884's review of w6870). A person's turn (w1894) and a timed run with no worker session are ranked by nobody,
+ * so the holder counts low, and w6850's term used to spare the build of any normal-or-above worker there: a person playing
+ * did not get the quiet machine (w6856). Its warn-only stage (#1624) logged 'would lower' / 'would stop' for those builds;
+ * now they are lowered or stopped like any other. The nightly's build stays spared. A worker's own turn ranks as before.
  */
 
 const T0 = Date.parse('2026-11-29T03:00:00Z');
 const mark = (priority: WorkPriority, extra: Partial<BenchPriority> = {}): BenchPriority => ({ priority, requests: [], ...extra });
+const pair = (half: PairRaise['half'], from: WorkPriority, since: string): PairRaise => ({ half, from, work: 'w6535', since, others: ['linux-amd'] });
 
 function holder(over: Partial<Holder> = {}): Holder {
   return { ticket: 't00000800', mode: 'exclusive', what: 'timed fps A', pid: 900, host: 'lothdesktop', sandbox: 'slot1', session: 'sTimed', requests: ['w7000'], granted: { at: 'x', ts: T0 / 1000 }, maxMin: 60, ownerPid: 800, until: T0 + 30 * 60_000, ...over };
@@ -19,22 +20,29 @@ function holder(over: Partial<Holder> = {}): Holder {
 
 const marks: Record<string, BenchPriority> = {
   sTimed: mark('normal'),
+  sFrantic: mark('frantic'),
   sHigh: mark('high'),
   sNormal: mark('normal'),
   sLow: mark('low'),
+  sHeld: mark('normal', { pair: pair('held', 'normal', '2026-11-29T02:00:00Z') }),
   sNightly: mark('normal', { exempt: 'nightly' }),
 };
 
+/** Placed workers by sandbox: slot7's build has no session of its own, only a high worker placed there now. */
+const placed: Record<string, string[]> = { slot7: ['sHigh'] };
+
 const builds = (): TurnBuild[] => [
-  { pid: 901, sandbox: 'slot3', session: 'sHigh' },
+  { pid: 901, sandbox: 'slot3', session: 'sHigh', startPriority: 'high' },
   { pid: 902, sandbox: 'slot4', session: 'sNormal' },
   { pid: 903, sandbox: 'slot5', session: 'sLow' },
   { pid: 904, sandbox: 'slot6', session: 'sNightly' },
+  { pid: 905, sandbox: 'slot7' },
+  { pid: 906, sandbox: 'slot8', session: 'sFrantic' },
+  { pid: 907, sandbox: 'slot9', session: 'sHeld' },
 ];
 
-async function turn(h: Holder, ticks = 1) {
-  const s = { builds: builds(), stopped: [] as number[], lowered: [] as number[], logs: [] as string[] };
-  let now = T0;
+async function turn(h: Holder) {
+  const s = { builds: builds(), stopped: [] as number[], lowered: [] as number[] };
   const d: BenchTurnDeps = {
     holder: () => h,
     editors: () => [],
@@ -46,8 +54,7 @@ async function turn(h: Holder, ticks = 1) {
     closePlayer: async () => 'asked',
     builds: () => s.builds,
     // the daemon's own wiring (machine/daemon.ts)
-    exemptSandbox: (_id, hs, buildSession, startPriority, ranked) => benchBuildExempt(marks, [], hs, buildSession, startPriority, ranked),
-    buildWouldYield: (_id, hs, buildSession) => benchBuildWouldYield(marks, [], hs, buildSession),
+    exemptSandbox: (id, hs, buildSession, startPriority, ranked) => benchBuildExempt(marks, placed[id] ?? [], hs, buildSession, startPriority, ranked),
     lowerBuild: (pid) => {
       s.lowered.push(pid);
       return 'dropped to idle';
@@ -59,47 +66,39 @@ async function turn(h: Holder, ticks = 1) {
     },
     noteSandbox: () => undefined,
     writeClosed: () => undefined,
-    log: (t) => s.logs.push(t),
-    now: () => now,
+    log: () => undefined,
+    now: () => T0,
   };
-  const bt = new BenchTurn(d);
-  for (let i = 0; i < ticks; i++) {
-    await bt.tick();
-    now += 10 * 60_000; // past every builds look interval
-  }
+  await new BenchTurn(d).tick();
   await new Promise((r) => setTimeout(r, 10));
-  const would = s.logs.filter((l) => l.includes('w6897 warn-only'));
-  return { stopped: [...s.stopped].sort(), lowered: [...new Set(s.lowered)].sort(), would };
+  return { stopped: [...s.stopped].sort(), lowered: [...new Set(s.lowered)].sort() };
 }
 
-test("w6897 (warn-only): a person's turn still leaves outranking workers' builds at their priority, and logs 'would lower' once each", async () => {
-  const person = holder({ session: undefined, requests: [], person: { who: 'lothsahn', ends: 'when lothsahn quits the game' } });
-  const r = await turn(person, 3);
+test("w6897: a person's turn drops every build but the nightly's to idle, whatever its worker's priority, and ends none", async () => {
+  const r = await turn(holder({ session: undefined, requests: [], person: { who: 'lothsahn', ends: 'when lothsahn quits the game' } }));
   assert.deepEqual(r.stopped, [], "a person's turn never ends a build (w1894)");
-  assert.deepEqual(r.lowered, [903], 'only the low build drops to idle, as on main');
-  assert.equal(r.would.length, 2, `logged once each over three looks: ${r.would.join(' | ')}`);
-  assert.match(r.would.find((l) => l.includes('pid 901')) ?? '', /would lower to idle priority/);
-  assert.match(r.would.find((l) => l.includes('pid 902')) ?? '', /would lower to idle priority/);
-  assert.ok(!r.would.some((l) => l.includes('pid 904')), 'the nightly is spared and never logged');
+  assert.deepEqual(r.lowered, [901, 902, 903, 905, 906, 907], 'high, normal, low, a placed high worker, frantic and a held pair leg all yield; the nightly does not');
 });
 
-test("w6897 (warn-only): a session-less timed run still leaves outranking workers' builds running, and logs 'would stop'", async () => {
+test('w6897: a session-less timed run stops every build but the nightly', async () => {
   const r = await turn(holder({ session: undefined, requests: [] }));
-  assert.deepEqual(r.stopped, [903], 'only the low build stops, as on main');
-  assert.equal(r.would.length, 2);
-  assert.ok(r.would.every((l) => /pid 90[12]: would stop/.test(l)), r.would.join(' | '));
+  assert.deepEqual(r.stopped, [901, 902, 903, 905, 906, 907]);
+  assert.deepEqual(r.lowered, []);
 });
 
-test("w6897 (warn-only): a worker's turn ranks as before and logs nothing", async () => {
+test("w6897: a worker's own turn still ranks (w6850, w6870): outranking and held-raised builds and the nightly are left", async () => {
   const r = await turn(holder());
-  assert.deepEqual(r.stopped, [902, 903], 'equal and lower stop; the high and the nightly are left (w6850)');
-  assert.deepEqual(r.would, []);
+  // normal holder: high, frantic and placed high outrank; the held normal leg counts one up (w6870); equal and lower stop
+  assert.deepEqual(r.stopped, [902, 903]);
+  assert.deepEqual(r.lowered, []);
 });
 
-test('w6897: benchBuildWouldYield is the w6850 outrank alone, never for the nightly', () => {
-  assert.equal(benchBuildWouldYield(marks, [], undefined, 'sHigh'), true);
-  assert.equal(benchBuildWouldYield(marks, ['sNormal'], undefined), true, 'a placed worker counts too');
-  assert.equal(benchBuildWouldYield(marks, [], undefined, 'sLow'), false, 'low against low: already lowered or stopped');
-  assert.equal(benchBuildWouldYield(marks, [], undefined, 'sNightly'), false);
-  assert.equal(benchBuildWouldYield(marks, [], undefined), false, 'no worker: nothing spares it');
+test('w6897: benchBuildExempt in a turn ranked by nobody spares the nightly alone', () => {
+  for (const s of ['sFrantic', 'sHigh', 'sNormal', 'sHeld', 'sLow']) assert.equal(benchBuildExempt(marks, [], undefined, s, 'urgent', false), false, s);
+  assert.equal(benchBuildExempt(marks, ['sHigh'], undefined, undefined, undefined, false), false, 'a placed worker does not count either');
+  assert.equal(benchBuildExempt(marks, [], undefined, 'sNightly', undefined, false), true);
+  assert.equal(benchBuildExempt(marks, ['sNightly'], undefined, 'sLow', undefined, false), true, 'a nightly placed in the sandbox still spares it');
+  // ranked (a worker's turn) is unchanged
+  assert.equal(benchBuildExempt(marks, [], 'sTimed', 'sHigh'), true);
+  assert.equal(benchBuildExempt(marks, [], 'sTimed', 'sNormal'), false);
 });
