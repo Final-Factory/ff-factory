@@ -138,8 +138,10 @@ the portal's key line and file, devdrive.ps1's arguments) to `%TEMP%\ff-worker-e
 the account can write, and starts `worker.ts elevated --steps <file> --sha256 <hash> --log <log> --root <root>`
 elevated. The SHA-256 of the exact bytes it wrote rides on the elevated command line, which nothing of the account can
 change once the prompt has started it; the elevated half reads the file once, refuses it when its hash differs (or is
-missing, or the file is over 64 KB), and parses those same bytes, so a file swapped or edited after the write runs
-nothing (scripts/worker/elevatedCheck.ts). It then checks every step's fields: this code's own firewall.ps1 or
+malformed, or the file is over 64 KB: it reads at most 64 KB and a byte), and parses those same bytes, so a file swapped or edited after the write runs
+nothing (scripts/worker/elevatedCheck.ts). A command line with no `--sha256` at all comes from an installer from
+before w7032 still in memory, and only warns: it ran unchecked before too, and nothing can strip the hash from a newer
+caller's command line. It then checks every step's fields: this code's own firewall.ps1 or
 devdrive.ps1 with only their parameters, the firewall paths under the root, the key file the shared
 `administrators_authorized_keys`, a SID that is one. The field check is **warn only** (a `WARNING: administrator step
 check` line in the install's output); `--check enforce` refuses, and making that the default is a later PR on

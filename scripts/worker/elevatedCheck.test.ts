@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { MAX_STEPS_BYTES, SID_RE, checkSteps, sha256Hex, stepsFromBytes, type CheckContext, type ElevatedStep } from './elevatedCheck.ts';
+import { MAX_STEPS_BYTES, SID_RE, checkSteps, readStepsFile, sha256Hex, stepsFromBytes, type CheckContext, type ElevatedStep } from './elevatedCheck.ts';
 import { elevatedFromFile, runElevatedSteps } from './worker.ts';
 
 const WORKER = path.join(path.dirname(fileURLToPath(import.meta.url)), 'worker.ts');
@@ -47,12 +47,27 @@ test('w7032: the steps file is taken only with the SHA-256 of the bytes the inst
   const edited = Buffer.from(bytes.toString().replace('100.124.172.97', '100.124.172.98'));
   assert.notEqual(edited.length, 0);
   assert.throws(() => stepsFromBytes(edited, hash), /SHA-256 is not the one/);
-  // No hash (an old caller, or a command line someone built by hand), or not a hash.
-  assert.throws(() => stepsFromBytes(bytes, undefined), /no SHA-256 on the command line/);
-  assert.throws(() => stepsFromBytes(bytes, 'abc'), /no SHA-256 on the command line/);
+  // Not a hash: refused. No hash at all (an installer from before w7032 still in memory, w7034 review): warned, as it
+  // ran before w7032.
+  assert.throws(() => stepsFromBytes(bytes, 'abc'), /refused the steps file: the SHA-256 on the command line \(--sha256\) is not 64 hex digits/);
+  const old = stepsFromBytes(bytes, undefined);
+  assert.deepEqual(old.steps, GOOD);
+  assert.match(old.warnings.join('\n'), /^WARNING: the steps file \(w7032\): no SHA-256 on the command line .*before w7032/);
   // Huge, even with its own hash.
   const big = Buffer.alloc(MAX_STEPS_BYTES + 1, 0x20);
   assert.throws(() => stepsFromBytes(big, sha256Hex(big)), /over the 65536/);
+  // Read through one handle, never more than the cap plus one byte (w7034 review).
+  const dir = tmp();
+  try {
+    const f = path.join(dir, 'big.json');
+    fs.writeFileSync(f, Buffer.alloc(4 * MAX_STEPS_BYTES, 0x20));
+    assert.equal(readStepsFile(f).length, MAX_STEPS_BYTES + 1);
+    assert.throws(() => stepsFromBytes(readStepsFile(f), sha256Hex(fs.readFileSync(f))), /over the 65536/);
+    fs.writeFileSync(f, bytes);
+    assert.deepEqual(readStepsFile(f), bytes);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
   assert.throws(() => stepsFromBytes(Buffer.from('{"kind":"firewall"}'), sha256Hex('{"kind":"firewall"}')), /not a list of steps/);
 });
 
@@ -67,6 +82,13 @@ test('w7032: the steps an install, an update and an uninstall make pass every fi
   assert.deepEqual(checkSteps(GOOD, WIN), []);
   assert.deepEqual(checkSteps([{ kind: 'firewall', args: [...FIREWALL.slice(0, 9), '-Remove'] }], WIN), []);
   assert.ok(SID_RE.test('S-1-5-18'));
+  // w7034 review: an Entra ID account (S-1-12-1-…), a UPN and a non-ASCII name are real accounts, not problems.
+  const dd = (user: string, sid: string) => [{ kind: 'dev-drive', args: DEVDRIVE.map((x) => (x === 'LOTHDESKTOP\\loth' ? user : x.startsWith('S-1-5-21') ? sid : x)) }] as ElevatedStep[];
+  assert.deepEqual(checkSteps(dd('ben@contoso.com', 'S-1-12-1-1234567890-1234567890-1234567890-1234567890'), WIN), []);
+  assert.deepEqual(checkSteps(dd('AzureAD\\BenRyding', 'S-1-12-1-3998217211-1263542911-2366468796-2849734245'), WIN), []);
+  assert.deepEqual(checkSteps(dd('MÜNCHEN-PC\\José Müller', 'S-1-5-21-1-2-3-1001'), WIN), []);
+  assert.deepEqual(checkSteps(dd('岡田', 'S-1-5-21-1-2-3-1001'), WIN), []);
+  for (const bad of ['loth" -Action remove', 'a\nb', 'x;y', 'a\\b\\c', '']) assert.equal(checkSteps(dd(bad, 'S-1-5-21-1-2-3-1001'), WIN).length, 1, bad);
 });
 
 test('w7032: out-of-range step fields are named, one problem each', () => {
@@ -149,12 +171,18 @@ test('w7032: the elevated command refuses a steps file swapped or edited after t
     const edited = runElevatedCli(dir, (f) => fs.writeFileSync(f, real.replace('authorized_keys', 'authorized_keys2')), hash);
     assert.equal(edited.code, 1, edited.err);
     assert.match(edited.log, /SHA-256 is not the one/);
-    // No --sha256 at all.
+    // A --sha256 that is not a hash: refused.
+    const bad = runElevatedCli(dir, (f) => fs.writeFileSync(f, real), 'not-a-hash');
+    assert.equal(bad.code, 1, bad.err);
+    assert.match(bad.log, /is not 64 hex digits/);
+    assert.equal(fs.readFileSync(keys, 'utf8'), start, 'no step ran');
+    // No --sha256 at all (an installer from before w7032 still in memory, w7034 review): it runs, with a warning.
     const bare = path.join(dir, 'bare.log');
     fs.writeFileSync(path.join(dir, 'steps.json'), real);
-    assert.equal(await elevatedFromFile({ steps: path.join(dir, 'steps.json'), log: bare }), 1);
-    assert.match(fs.readFileSync(bare, 'utf8'), /no SHA-256 on the command line/);
-    assert.equal(fs.readFileSync(keys, 'utf8'), start, 'no step ran');
+    assert.equal(await elevatedFromFile({ steps: path.join(dir, 'steps.json'), log: bare }), 0);
+    assert.match(fs.readFileSync(bare, 'utf8'), /WARNING: the steps file \(w7032\): no SHA-256 on the command line/);
+    assert.equal(fs.readFileSync(keys, 'utf8'), `${PORTAL_LINE}\n`);
+    fs.writeFileSync(keys, start);
     // The real file, unchanged: it runs (with the warn-only field note: this test's key file is not the admin one).
     const ok = runElevatedCli(dir, (f) => fs.writeFileSync(f, real), hash);
     assert.equal(ok.code, 0, `${ok.err}${ok.log}`);

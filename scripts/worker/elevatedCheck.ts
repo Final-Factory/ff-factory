@@ -20,6 +20,7 @@
  * set over the portal's ssh, puts `--hash warn` on the elevated command line, and the hash check then only warns.
  */
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
 
 /** What needs administrator rights on Windows, done in ONE elevated step (one UAC prompt). worker.ts re-exports it. */
@@ -28,6 +29,28 @@ export type ElevatedStep = { kind: 'firewall'; args: string[] } | { kind: 'autho
 /** The largest steps file the elevated half reads (a real one is a few KB: the firewall step's paths). */
 export const MAX_STEPS_BYTES = 64 * 1024;
 
+/**
+ * The steps file's bytes, read once through one handle and at most MAX_STEPS_BYTES + 1 of them (w7034 review: a huge
+ * file must not be pulled into the elevated half's memory before the cap refuses it). The extra byte lets
+ * stepsFromBytes see that it was over.
+ */
+export function readStepsFile(file: string): Buffer {
+  const fd = fs.openSync(file, 'r');
+  try {
+    const want = Math.min(fs.fstatSync(fd).size, MAX_STEPS_BYTES) + 1;
+    const buf = Buffer.alloc(want);
+    let got = 0;
+    while (got < want) {
+      const n = fs.readSync(fd, buf, got, want - got, null);
+      if (n === 0) break;
+      got += n;
+    }
+    return buf.subarray(0, got);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 export const sha256Hex = (bytes: Buffer | string) => crypto.createHash('sha256').update(bytes).digest('hex');
 
 export type CheckMode = 'enforce' | 'warn';
@@ -35,7 +58,7 @@ export const checkMode = (v: string | undefined, fallback: CheckMode): CheckMode
 
 /**
  * The steps from the bytes the elevated half read once, checked against the hash from its command line.
- * `hash` 'enforce' (the default) throws on a missing or wrong hash; 'warn' returns the problem in `warnings` and goes on.
+ * `hash` 'enforce' (the default) throws on a malformed or wrong hash (an absent one only warns: an installer from before w7032); 'warn' returns the problem in `warnings` and goes on.
  */
 export function stepsFromBytes(bytes: Buffer, expected: string | undefined, hash: CheckMode = 'enforce'): { steps: ElevatedStep[]; warnings: string[] } {
   const warnings: string[] = [];
@@ -43,8 +66,13 @@ export function stepsFromBytes(bytes: Buffer, expected: string | undefined, hash
     if (hash === 'enforce') throw new Error(`refused the steps file: ${why}`);
     warnings.push(`WARNING: the steps file (w7032, hash check warn-only by FFW_ELEVATED_HASH=warn): ${why}`);
   };
-  if (bytes.length > MAX_STEPS_BYTES) throw new Error(`refused the steps file: ${bytes.length} bytes, over the ${MAX_STEPS_BYTES} a real one stays under`);
-  if (!expected || !/^[0-9a-f]{64}$/.test(expected)) refuse('no SHA-256 on the command line (--sha256)');
+  if (bytes.length > MAX_STEPS_BYTES) throw new Error(`refused the steps file: over the ${MAX_STEPS_BYTES} bytes a real one stays under`);
+  // w7034 review: an installer from before w7032 still in memory (an update's old process launching the new worker.ts)
+  // sends no --sha256 at all and cannot send --hash warn. It ran unchecked before w7032 too, and no process of the
+  // account can take the hash off a newer caller's elevated command line, so an absent hash only warns. One that is
+  // there but malformed is refused like a mismatch.
+  if (expected === undefined || expected === '') warnings.push('WARNING: the steps file (w7032): no SHA-256 on the command line (--sha256): an installer from before w7032 launched this; its file ran unchecked');
+  else if (!/^[0-9a-f]{64}$/.test(expected)) refuse('the SHA-256 on the command line (--sha256) is not 64 hex digits');
   else if (sha256Hex(bytes) !== expected) refuse('its SHA-256 is not the one the installer wrote (it was replaced or edited after the write)');
   let parsed: unknown;
   try {
@@ -67,13 +95,22 @@ export interface CheckContext {
   adminKeysFile: string;
 }
 
-/** A Windows account SID (S-1-5-21-…, a local or domain account) or a well-known one such as S-1-5-18. */
-export const SID_RE = /^S-1-5(-\d{1,10}){1,14}$/;
+/**
+ * A Windows SID: S-1-5-21-… (a local or domain account), S-1-12-1-… (an Entra ID account, w7034 review), or a
+ * well-known one such as S-1-5-18. Digits and dashes only, so nothing else can ride in the value.
+ */
+export const SID_RE = /^S-1-\d{1,3}(-\d{1,10}){1,15}$/;
 const SSH_KEY_TYPE = '(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\\.com|sk-ecdsa-sha2-nistp256@openssh\\.com)';
 /** server/machineSsh.ts authorizedKeyLine: an optional from="<address>", the fixed options, the key, an optional comment. */
 const KEY_LINE_RE = new RegExp(`^(from="[0-9A-Fa-f.:/,*]{1,200}",)?no-agent-forwarding,no-port-forwarding,no-X11-forwarding ${SSH_KEY_TYPE} [A-Za-z0-9+/]{16,4096}={0,3}( [!-~]{1,200})?$`);
 const KEY_BLOB_RE = /^[A-Za-z0-9+/]{16,4096}={0,3}$/;
-const ACCOUNT_RE = /^[A-Za-z0-9 ._$-]{1,64}(\\[A-Za-z0-9 ._$-]{1,64})?$/;
+/**
+ * An account as whoami prints it: DOMAIN\\name, a bare name, or a UPN (ben@contoso.com, an Entra ID account), in any
+ * script (w7034 review: non-ASCII names). Windows forbids " / \\ [ ] : ; | = , + * ? < > in a user name; so does this,
+ * and control characters, so the value cannot carry another parameter or a second line.
+ */
+const ACCOUNT_PART = '[^"/\\\\\\[\\]:;|=,+*?<>\\p{Cc}]';
+const ACCOUNT_RE = new RegExp(`^${ACCOUNT_PART}{1,256}(\\\\${ACCOUNT_PART}{1,256})?$`, 'u');
 const SUFFIX_RE = /^[A-Za-z0-9 ._()-]{1,64}$/;
 
 /** firewall.ps1's parameters (worker.ts firewallArgs) and what each value must be. */

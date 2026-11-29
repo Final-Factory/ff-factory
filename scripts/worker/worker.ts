@@ -25,7 +25,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { checkMode, checkSteps, sha256Hex, stepsFromBytes, MAX_STEPS_BYTES, type CheckMode, type ElevatedStep } from './elevatedCheck.ts';
+import { checkMode, checkSteps, readStepsFile, sha256Hex, stepsFromBytes, MAX_STEPS_BYTES, type CheckMode, type ElevatedStep } from './elevatedCheck.ts';
 import { newLinuxCode, swapInLinuxCode } from './linuxCode.ts';
 import { LABEL, MIN_NODE, agentPath, bundle, macControlScript, macProbeScript, macReloadLines, nodeSupport, parseMacProbe, parseWinProbe, plist } from '../../server/machineDeploy.ts';
 import { linuxControlScript, linuxReloadLines, parseUnitShow, systemdUnit, unitFile, unitName, unitPathOf, withUnitPath } from '../../server/machineDeployLinux.ts';
@@ -1798,7 +1798,7 @@ async function elevatedSteps(steps: ElevatedStep[], o: { root?: string; timeoutM
 export async function elevatedFromFile(opts: Record<string, string>): Promise<number> {
   let got: { steps: ElevatedStep[]; warnings: string[] };
   try {
-    got = stepsFromBytes(fs.readFileSync(opts.steps), opts.sha256, checkMode(opts.hash, 'enforce'));
+    got = stepsFromBytes(readStepsFile(opts.steps), opts.sha256, checkMode(opts.hash, 'enforce'));
   } catch (e) {
     fs.appendFileSync(opts.log, `FAILED: ${(e as Error).message}\n`);
     return 1;
