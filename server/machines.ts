@@ -822,15 +822,14 @@ export class MachineManager {
       const out = was?.values ?? new Map<string, unknown[]>();
       let fresh = !was;
       for (const [k, v] of Object.entries(s.write)) {
-        // In the order sent, the newest last: a value sent again moves to the end.
+        // Every send in order, repeats included ([3, 4, 3]): a report matches its first, and what was sent after it still waits.
+        // A resend of the same last value adds nothing (w7002 review 5, delta 2).
         const vs = out.get(k) ?? [];
-        const at = vs.findIndex((x) => JSON.stringify(x) === JSON.stringify(v));
-        if (at < 0) fresh = true;
-        if (at < 0 || at !== vs.length - 1) {
-          if (at >= 0) vs.splice(at, 1);
+        if (!vs.length || JSON.stringify(vs[vs.length - 1]) !== JSON.stringify(v)) {
           vs.push(v);
+          fresh = true;
         }
-        out.set(k, vs);
+        out.set(k, vs.slice(-20));
       }
       this.mcSent.set(m.id, { seq, at: fresh || !was ? Date.now() : was.at, values: out });
       this.post(m.id, { type: 'machine_config_portal', values: s.write, seq }, false);

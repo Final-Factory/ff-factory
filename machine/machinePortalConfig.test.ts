@@ -465,6 +465,22 @@ test('w7002 enforce: an enforcing machine gets its portal values from its file, 
   assert.equal(store.machines.get('pc')!.machineConfigBase?.maxUnity, 1);
   machines.deployMachine({ id: 'pc', maxUnity: 3 });
   done({ ...who, maxUnity: 3 });
+  // A value sent, another, and the first again ([3, 4, 3]): the first write's report leaves the 4 and the second 3 waiting, so
+  // the 4 landing is the portal's own, and the person's 3 stands even if its last write fails (w7002 review 5, delta 2).
+  machines.deployMachine({ id: 'pc', maxUnity: 1 });
+  const s1 = seq();
+  machines.deployMachine({ id: 'pc', maxUnity: 4 });
+  const s2 = seq();
+  machines.deployMachine({ id: 'pc', maxUnity: 1 });
+  send(report({ ...who, maxUnity: 1 }, { trusted: true, portalSeq: s1 }));
+  send(report({ ...who, maxUnity: 4 }, { trusted: true, portalSeq: s2 }));
+  assert.equal(store.machines.get('pc')!.maxUnity, 1, "the person's last value stays");
+  done({ ...who, maxUnity: 4 }, { writeError: 'EPERM' });
+  assert.equal(store.machines.get('pc')!.maxUnity, 1, 'and stays when its last write fails');
+  assert.deepEqual(writes().at(-1), { type: 'machine_config_portal', values: { maxUnity: 1 } });
+  done({ ...who, maxUnity: 1 });
+  machines.deployMachine({ id: 'pc', maxUnity: 3 });
+  done({ ...who, maxUnity: 3 });
   // An older daemon (no portalSeq) whose file never shows the write: after 15 minutes from the last new value, resends
   // included, the write counts as done and a hand edit is the file's again.
   machines.deployMachine({ id: 'pc', maxUnity: 1 });
