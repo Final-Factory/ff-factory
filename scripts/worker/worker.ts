@@ -1889,7 +1889,7 @@ export function manifestFor(prev: Manifest | undefined, o: Pick<InstallOptions, 
     ...(drive ? { devDrive: drive } : {}),
     ...(o.playOnly || prev?.playOnly ? { playOnly: true } : {}),
     ...(o.noUnity || prev?.noUnity ? { noUnity: true } : {}),
-    // w7042: an update's noCleanup comes from this marker (planUpdate, isTestInstall), so it stays what the install made.
+    // w7042: false rules this root out as a test install whatever daemon.json's leftovers says (isTestInstall).
     testInstall: !!o.noCleanup,
     ...(prev?.portalKeyPending ? { portalKeyPending: prev.portalKeyPending } : {}),
   };
