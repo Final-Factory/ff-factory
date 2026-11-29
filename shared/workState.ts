@@ -43,6 +43,7 @@
 import { needsAwayText } from './availability.ts';
 import { asWorkPriority, questionFor, type BenchLock, type BuildHold, type Requester, type SessionInfo, type WorkItem } from './types.ts';
 import { agentState, holdsSandbox, hostFailureText } from './agentState.ts';
+import { isFetchingDetail } from './attachments.ts';
 import { gatesName, gatesOf, onRequest } from './blockers.ts';
 import { admitsPriority, holdLetsThrough, needsOf, pairRoom, pairText, reservedText, ROOM_STAND_MS, unfitWhy, type ReservedRoom, type RoomFit } from './capacity.ts';
 import type { QueueWait } from './queueWaits.ts';
@@ -1116,7 +1117,9 @@ function workLiveOf(w: WorkItem, f: WorkLiveFacts, holdsFor?: (sessionId: string
     const queued = busy.map((s) => ({ s, q: queueWaitOf(s, f, false) }));
     if (queued.every((x) => x.q)) return queueLive(queued[0].s, queued[0].q!);
     const tool = busy.find((s) => s.activeTool)?.activeTool;
-    return withMachines({ state: 'working', why: `${busy.map((s) => s.id).join(', ')} ${busy[0].status === 'starting' ? 'starting' : 'mid-turn'}${tool ? `, in ${tool.name} since ${ago(tool.since, f.now)}` : ''}${sharedWith(busy)}` }, busy);
+    // w61: a worker whose daemon still fetches its message's attachments says so, with how much.
+    const fetching = busy[0].status === 'starting' && isFetchingDetail(busy[0].statusDetail) ? ` (${busy[0].statusDetail})` : '';
+    return withMachines({ state: 'working', why: `${busy.map((s) => s.id).join(', ')} ${busy[0].status === 'starting' ? `starting${fetching}` : 'mid-turn'}${tool ? `, in ${tool.name} since ${ago(tool.since, f.now)}` : ''}${sharedWith(busy)}` }, busy);
   }
   if (w.ffbox && (w.ffbox.state === 'sent' || w.ffbox.state === 'accepted')) return { state: 'working', why: `on FFBox${w.ffbox.conversation ? ` (conversation ${w.ffbox.conversation})` : ''}` };
 

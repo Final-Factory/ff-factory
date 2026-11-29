@@ -35,6 +35,7 @@ import { ghLoginLabel, sanitizeGhLogin } from '../shared/ghLogin.ts';
 import { sanitizeSteamClient, steamLabel } from '../shared/steam.ts';
 import { sanitizeSelfReboot, selfRebootEligibility, selfRebootEventLine } from '../shared/selfReboot.ts';
 import { desktopLabel, sanitizeDesktop } from '../shared/desktop.ts';
+import { isFetchingDetail } from '../shared/attachments.ts';
 import { HOST_LOGIN, accountKeyOf, machineLogin, type AccountIdentity } from './usage.ts';
 import type { AttachmentStore } from './attachments.ts';
 import type { BenchPriority, BenchWarning, BusyJob, NoTimedRuns, TimedAskMark, DeliveredAttachment, EffortLevel, ImageInput, Machine, MachineGuardSettings, MachinePause, MachinePlatform, MachineSandbox, MachineStats, PermissionMode, PersonPlayReport, PlanUsage, Requester, SandboxPoolSettings, SessionInfo, CleanupSummary, WorkerFenceReport, AgentIntegrity } from '../shared/types.ts';
@@ -2852,7 +2853,9 @@ export class MachineManager {
         const s = this.handle(msg.info.id);
         if (!s || s.info.machineId !== id) return;
         // Its daemon has its turn now (w3597): counted by its own mark from here.
-        if (isMidTurn(msg.info)) {
+        // w61: not while its daemon still fetches the message's attachments (fetchingDetail): its turn has not started, and
+        // a refusal at the agent cap after the fetch still goes back in the queue.
+        if (isMidTurn(msg.info) && !(msg.info.status === 'starting' && isFetchingDetail(msg.info.statusDetail))) {
           if (this.starting.has(msg.info.id)) this.capStarted?.(id);
           this.starting.delete(msg.info.id);
         }
