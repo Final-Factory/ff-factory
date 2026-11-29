@@ -453,6 +453,10 @@ test('w6837: a runner whose hook copy is stale is warned about once a ticket, an
   const warned = s.log.filter((l) => /ci-park hook copy .* predates the moved bench queue/.test(l));
   assert.equal(warned.length, 1);
   assert.match(warned[0], /actions-runner's ci-park hook/);
+  // w6840: the third runner (ffw/ffu-runners/ffu-m3-2) has no hook at all: said once a ticket too
+  const missing = s.log.filter((l) => /has no ci-park hook/.test(l));
+  assert.equal(missing.length, 1);
+  assert.match(missing[0], /ffu-m3-2 has no ci-park hook/);
   assert.deepEqual(r.paused().map((p) => p.pid), [501, 502, 503]);
   s.holder = { ticket: 't00006838' };
   await r.tick();

@@ -9,4 +9,7 @@
     refreshes it. A copy from before w5545 (2026-11-25) looks for tickets in `<root>/tmp/bench.lock` and parks no job
     (BEAST's two runners, 2026-11-28, w6841). Once a ticket, each runner whose `bench-hook/bench_queue.py` is such a copy
     is logged as `bench runners: warn: ... predates the moved bench queue`.
+  - A runner with no hook at all is logged once a ticket too (`... has no ci-park hook`). Measured on LothDesktop
+    (w6840, 2026-11-29): neither runner had one; `ffu-lothdesktop-2` was busy when the ticket opened, so it was never
+    paused, and it took the queued job 1 s after its own ended, inside the hold.
   Tests: `benchRunners.test.ts`.
