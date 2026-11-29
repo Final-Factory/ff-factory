@@ -143,10 +143,11 @@ nothing (scripts/worker/elevatedCheck.ts). A command line with no `--sha256` at 
 before w7032 still in memory, and only warns: it ran unchecked before too, and nothing can strip the hash from a newer
 caller's command line. It then checks every step's fields: this code's own firewall.ps1 or
 devdrive.ps1 with only their parameters, the firewall paths under the root, the key file the shared
-`administrators_authorized_keys`, a SID that is one. The field check is **warn only** (a `WARNING: administrator step
-check` line in the install's output); `--check enforce` refuses, and making that the default is a later PR on
-lothsahn's go. Recovery with nobody at the PC: `FFW_ELEVATED_HASH=warn` in the environment of the installer or update
-(over the portal's ssh) makes the hash check warn too. macOS and Linux have no administrator step: the installer runs
+`administrators_authorized_keys`, a SID that is one. Since w7035 the installer passes `--check enforce`: a step out of
+range refuses them all before any runs (a `FAILED: refused the administrator steps` line). A command line with no
+`--check` (an installer from before w7035 still in memory) only warns (`WARNING: administrator step check`). Recovery
+with nobody at the PC, in the environment of the installer or update (over the portal's ssh): `FFW_ELEVATED_CHECK=warn`
+makes the field check warn and run the steps, as before w7035, and `FFW_ELEVATED_HASH=warn` makes the hash check warn. macOS and Linux have no administrator step: the installer runs
 as the account and never elevates there, and `elevatedSteps` refuses rather than start one.
 
 **Symlinks on Windows** (w596): the root's clone gets `core.symlinks false`. The daemon runs non-elevated, where

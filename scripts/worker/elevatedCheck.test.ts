@@ -9,7 +9,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { MAX_STEPS_BYTES, SID_RE, checkSteps, readStepsFile, sha256Hex, stepsFromBytes, type CheckContext, type ElevatedStep } from './elevatedCheck.ts';
-import { elevatedFromFile, runElevatedSteps } from './worker.ts';
+import { callerCheckMode, elevatedArgs, elevatedFromFile, runElevatedSteps } from './worker.ts';
 
 const WORKER = path.join(path.dirname(fileURLToPath(import.meta.url)), 'worker.ts');
 const BLOB = 'AAAAC3NzaC1lZDI1NTE5AAAAIGgE0GjCLsOOdLNBCR5KKXguNoZCX0Mh7C3tZbQzCDQx';
@@ -198,6 +198,45 @@ test('w7032: the elevated command refuses a steps file swapped or edited after t
     const recovered = runElevatedCli(dir, (f) => fs.writeFileSync(f, real), sha256Hex('not it'), ['--hash', 'warn']);
     assert.equal(recovered.code, 0, `${recovered.err}${recovered.log}`);
     assert.match(recovered.log, /WARNING: the steps file \(w7032, hash check warn-only/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('w7035: the installer asks --check enforce by default; FFW_ELEVATED_CHECK=warn (the recovery) asks warn', () => {
+  assert.equal(callerCheckMode({}), 'enforce');
+  assert.equal(callerCheckMode({ FFW_ELEVATED_CHECK: 'warn' }), 'warn');
+  assert.equal(callerCheckMode({ FFW_ELEVATED_CHECK: 'nonsense' }), 'enforce', 'only warn turns it off');
+  const o = { file: 'C:\\t\\s.json', sha256: 'a'.repeat(64), log: 'C:\\t\\s.log', root: 'D:\\ffw' };
+  const tail = (env: NodeJS.ProcessEnv) => elevatedArgs(o, env).slice(2);
+  assert.deepEqual(tail({}), ['--steps', o.file, '--sha256', o.sha256, '--log', o.log, '--root', o.root, '--check', 'enforce']);
+  assert.deepEqual(tail({ FFW_ELEVATED_CHECK: 'warn', FFW_ELEVATED_HASH: 'warn' }), ['--steps', o.file, '--sha256', o.sha256, '--log', o.log, '--root', o.root, '--hash', 'warn', '--check', 'warn']);
+  assert.equal(path.basename(elevatedArgs(o, {})[0]), 'worker.ts');
+  assert.equal(elevatedArgs(o, {})[1], 'elevated');
+});
+
+test('w7035: an out-of-range step through the real command: enforce refuses, --check warn (the recovery) runs it, no --check (an older installer) warns', () => {
+  const dir = tmp();
+  try {
+    const keys = path.join(dir, 'authorized_keys');
+    const start = `${PORTAL_LINE}\n${OTHER}\n`;
+    // This key file is not the shared admin one: out of range.
+    const real = JSON.stringify([{ kind: 'revoke-key', file: keys, blob: 'AAAAC3NzaC1lZDI1NTE5AAAAIJPzhFYZX4GtbGkBP2Fl8RqwkZaXjQ9fUWN9P+p+/OX3' }]);
+    const hash = sha256Hex(real);
+    fs.writeFileSync(keys, start);
+    const enforced = runElevatedCli(dir, (f) => fs.writeFileSync(f, real), hash, ['--check', callerCheckMode({})]);
+    assert.equal(enforced.code, 1);
+    assert.match(enforced.log, /FAILED: refused the administrator steps \(w7032\): step 1: the key file/);
+    assert.equal(fs.readFileSync(keys, 'utf8'), start, 'enforce ran nothing');
+    const recovered = runElevatedCli(dir, (f) => fs.writeFileSync(f, real), hash, ['--check', callerCheckMode({ FFW_ELEVATED_CHECK: 'warn' })]);
+    assert.equal(recovered.code, 0, `${recovered.err}${recovered.log}`);
+    assert.match(recovered.log, /WARNING: administrator step check \(w7032, warn only\): step 1: the key file/);
+    assert.equal(fs.readFileSync(keys, 'utf8'), `${PORTAL_LINE}\n`, 'the recovery ran the step');
+    fs.writeFileSync(keys, start);
+    const older = runElevatedCli(dir, (f) => fs.writeFileSync(f, real), hash);
+    assert.equal(older.code, 0, `${older.err}${older.log}`);
+    assert.match(older.log, /WARNING: administrator step check \(w7035\): no --check on the command line/);
+    assert.equal(fs.readFileSync(keys, 'utf8'), `${PORTAL_LINE}\n`);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

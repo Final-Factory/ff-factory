@@ -12,12 +12,13 @@
  *
  * Every step's fields are also checked (checkSteps): the script each runs is this code's own firewall.ps1 or
  * devdrive.ps1, the firewall paths are under the worker root given on the command line, the key file is the shared
- * administrators_authorized_keys, a SID looks like a SID, and only the parameters those scripts take appear. The field
- * check is warn-only (lockout rule: a wrong rule must not stop an install or an update); `--check enforce` makes it
- * refuse, and turning that on by default is a separate PR on lothsahn's go.
+ * administrators_authorized_keys, a SID looks like a SID, and only the parameters those scripts take appear. Since
+ * w7035 the installer passes `--check enforce`, which refuses before any step runs; a command line with no --check (an
+ * installer from before w7035) only warns.
  *
- * Recovery that needs nobody at the machine: FFW_ELEVATED_HASH=warn in the environment of the (non-elevated) caller,
- * set over the portal's ssh, puts `--hash warn` on the elevated command line, and the hash check then only warns.
+ * Recovery that needs nobody at the machine, in the environment of the (non-elevated) caller, set over the portal's ssh:
+ * FFW_ELEVATED_HASH=warn puts `--hash warn` on the elevated command line (the hash check only warns), and
+ * FFW_ELEVATED_CHECK=warn puts `--check warn` there (the field check only warns, as before w7035).
  */
 import crypto from 'node:crypto';
 import fs from 'node:fs';

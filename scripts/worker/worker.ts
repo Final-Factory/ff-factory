@@ -1765,12 +1765,10 @@ async function elevatedSteps(steps: ElevatedStep[], o: { root?: string; timeoutM
   try {
     let code = 0;
     let out = '';
-    if (elevated()) code = await runElevatedSteps(steps, log, { root });
+    if (elevated()) code = await runElevatedSteps(steps, log, { root, check: callerCheckMode() });
     else {
       // Start-Process -Verb RunAs takes one argument string; it reaches PowerShell through the environment, unquoted by no shell.
-      // FFW_ELEVATED_HASH=warn (w7032's recovery, set over the portal's ssh) turns the hash check into a warning.
-      const hashMode = checkMode(process.env.FFW_ELEVATED_HASH, 'enforce');
-      const args = [...process.execArgv, path.join(SRC, 'scripts', 'worker', 'worker.ts'), 'elevated', '--steps', file, '--sha256', sha256Hex(bytes), '--log', log, ...(root ? ['--root', root] : []), ...(hashMode === 'warn' ? ['--hash', 'warn'] : [])];
+      const args = [...process.execArgv, ...elevatedArgs({ file, sha256: sha256Hex(bytes), log, root })];
       const line = args.map((a) => (/[\s;]/.test(a) ? `"${a}"` : a)).join(' ');
       // w6665: strict (every install, update and heal since w6913) counts a declined prompt as declined: without -ErrorAction Stop a failed
       // Start-Process leaves $p null and `exit $p.ExitCode` exits 0 (measured, a missing exe: exit 0), so it looked done.
@@ -1802,7 +1800,23 @@ export async function elevatedFromFile(opts: Record<string, string>): Promise<nu
     fs.appendFileSync(opts.log, `FAILED: ${(e as Error).message}\n`);
     return 1;
   }
+  // w7035: the caller names the mode (--check enforce by default, warn by FFW_ELEVATED_CHECK=warn). No --check is an
+  // installer from before w7035 still loaded in memory, whose env var recovery cannot reach this: warn, and say so.
+  if (!opts.check) got.warnings.push('WARNING: administrator step check (w7035): no --check on the command line: an installer from before w7035 launched this; the check only warns');
   return runElevatedSteps(got.steps, opts.log, { ...(opts.root ? { root: opts.root } : {}), check: checkMode(opts.check, 'warn'), warnings: got.warnings });
+}
+
+/**
+ * w7035: the field check's mode the installer asks of its elevated half: enforce, unless FFW_ELEVATED_CHECK=warn is in
+ * its environment (the recovery with nobody at the PC, set over the portal's ssh for an install or an update).
+ */
+export const callerCheckMode = (env: NodeJS.ProcessEnv = process.env): CheckMode => checkMode(env.FFW_ELEVATED_CHECK, 'enforce');
+
+/** `worker.ts elevated`'s arguments as the installer starts it (after node's own flags). Exported for tests. */
+export function elevatedArgs(o: { file: string; sha256: string; log: string; root?: string }, env: NodeJS.ProcessEnv = process.env): string[] {
+  // FFW_ELEVATED_HASH=warn (w7032) and FFW_ELEVATED_CHECK=warn (w7035): the recoveries, set over the portal's ssh.
+  const hashMode = checkMode(env.FFW_ELEVATED_HASH, 'enforce');
+  return [path.join(SRC, 'scripts', 'worker', 'worker.ts'), 'elevated', '--steps', o.file, '--sha256', o.sha256, '--log', o.log, ...(o.root ? ['--root', o.root] : []), ...(hashMode === 'warn' ? ['--hash', 'warn'] : []), '--check', callerCheckMode(env)];
 }
 
 /** What the elevated half checks the steps against: this code's own scripts, the shared key file, the root it was given. */
@@ -1819,7 +1833,7 @@ export async function runElevatedSteps(steps: ElevatedStep[], log: string, o: { 
   const note = (line: string) => fs.appendFileSync(log, `${line}\n`);
   try {
     for (const w of o.warnings ?? []) note(w);
-    // w7032: every step's fields, checked before any runs. Warn-only (the lockout rule); --check enforce refuses.
+    // w7032: every step's fields, checked before any runs. --check enforce (the installer's default since w7035) refuses; warn notes them and runs.
     const problems = checkSteps(steps, elevatedCheckContext(o.root));
     if (problems.length && o.check === 'enforce') throw new Error(`refused the administrator steps (w7032): ${problems.join('; ')}`);
     for (const p of problems) note(`WARNING: administrator step check (w7032, warn only): ${p}`);
