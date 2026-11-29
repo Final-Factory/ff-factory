@@ -1189,6 +1189,9 @@ export class OpsWorker {
       );
       return `Updating ${m.id}'s worker install over its daemon's own link (w1596; no ssh, no worker job)${named ? ` with ${named}` : ' with no setting changed'}. The portal sends its update job's report to you as a [machine update] message when it ends (a few minutes; the new daemon takes the agents back, and a daemon that does not come back is put back by the job itself). It does not close ${id}: tell ${person.displayName} what it says, and close the request with update_work once it is done.${lockNote}${recorded}`;
     }
+    // w7007 review: enforce only over the link, whose job puts daemon.json back if the new daemon does not come back
+    // (scripts/worker/linkJob.ts putBack); the ssh route has no put-back, on any OS. warn, the way back, goes either way.
+    if (o.machineConfig === 'enforce') throw new Error(`machine_config enforce: only over ${m.id}'s daemon link, whose update job puts daemon.json back if the new daemon does not come back; this update would go by ssh, which has no such put-back, so nothing was run. Ask again once its daemon is connected (list_machines), or send machine_config warn`);
     // A connected daemon is never sent to ssh (w1918: LothLaptop joined without it; port 22 timed out and nothing said why).
     const why = this.d.linkProblem?.(m.id);
     if (why) throw new Error(`machine: ${why}. Nothing was run`);

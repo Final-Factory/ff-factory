@@ -58,7 +58,9 @@ If the new daemon does not come back after an enforcing update, the link job's p
 `putBack`) first puts `daemon.json.machine-config-before` back as daemon.json with `machineConfig: "warn"`, then the
 old code, so the old daemon starts on the settings it ran with and the next update only reports. A restore that fails
 is said, and the code still goes back. An update seen through drops the kept copy; every update drops a stale one
-before it starts. The other way back is `machine_update machine_config warn`. Tests: `machine/machineConfigEnforce.test.ts`.
+before it starts. The put-back is the link job's alone: an update by ssh has none, so `machine_update` refuses
+`machine_config enforce` unless it goes over the daemon's link (w7007); `warn` goes either way. The other way back is
+`machine_update machine_config warn`. Tests: `machine/machineConfigEnforce.test.ts`.
 
 ## Where it lives
 

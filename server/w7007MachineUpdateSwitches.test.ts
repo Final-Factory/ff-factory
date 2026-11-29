@@ -9,7 +9,13 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { withCoordinators } from '../scripts/coordinatorContext.ts';
 import { updateFlagsOf } from '../scripts/worker/linkJob.ts';
 import { inputSchemaOf, STRICT_TOOLS } from './belts.ts';
-import { machineUpdateLinkFlags, machineUpdateSshFlags, type MachineUpdateSettings } from './opsWorker.ts';
+import path from 'node:path';
+import { machineUpdateLinkFlags, machineUpdateSshFlags, OpsWorker, type MachineUpdateSettings } from './opsWorker.ts';
+import { SessionManager } from './sessions.ts';
+import { Store } from './store.ts';
+import { tmpDir } from './testTmp.ts';
+import type { Config } from './config.ts';
+import type { SessionInfo } from '../shared/types.ts';
 import type { ToolSpec } from './agents.ts';
 
 /**
@@ -64,6 +70,28 @@ test('w7007: the installers parse as this test reads them, and machine_config is
   assert.ok(s.win32.size >= 20 && s.posix.size >= 15, `read ${s.win32.size} Windows and ${s.posix.size} macOS/Linux settings`);
   assert.deepEqual(s.win32.get('machine_config'), ['warn', 'enforce']);
   assert.deepEqual(s.posix.get('machine_config'), ['warn', 'enforce'], 'install.sh --update takes --machine-config (it refused it as an unknown option before w7007)');
+});
+
+test('w7007 review: each update setting the installers take, they pass on to worker.ts update, which reads it', () => {
+  const s = settings();
+  const worker = fs.readFileSync(new URL('../scripts/worker/worker.ts', import.meta.url), 'utf8');
+  const kebab = (k: string) => k.replace(/_/g, '-');
+  // install.ps1 -Update: its update block, from the worker.ts update command line to the node call.
+  const upd = ps1.slice(ps1.indexOf("'update', '--root'"), ps1.indexOf('& $node.Path @argv', ps1.indexOf("'update', '--root'")));
+  for (const [k, v] of s.win32) {
+    const p = [...winParams.keys()].find((n) => snakeOfWin(n) === k)!;
+    const passed = v === 'switch' ? `if ($${p}) { $argv += '--${kebab(k)}' }` : `if ($${p}) { $argv += @('--${kebab(k)}', $${p}) }`;
+    assert.ok(upd.includes(passed), `install.ps1 -Update passes -${p} on: ${passed}`);
+    assert.ok(worker.includes(`'${kebab(k)}'`), `worker.ts update reads --${kebab(k)}`);
+  }
+  // install.sh --update: each option's arm sets a variable, and the update's command line carries it.
+  const updSh = sh.slice(sh.indexOf('UARGS=(update'), sh.indexOf('worker.ts" "${UARGS[@]}"'));
+  for (const k of s.posix.keys()) {
+    const arm = new RegExp(`^\\s+--${kebab(k)}\\)[^\\n]*?\\b([A-Z]+)=\\$2`, 'm').exec(sh);
+    assert.ok(arm, `install.sh --${kebab(k)}: its arm sets a variable`);
+    assert.match(updSh, new RegExp(`UARGS\\+=\\(--${kebab(k)} "\\$\\{?${arm[1]}(:-)?\\}?"\\)`), `install.sh --update passes --${kebab(k)} on as "$${arm[1]}"`);
+    assert.ok(worker.includes(`'${kebab(k)}'`), `worker.ts update reads --${kebab(k)}`);
+  }
 });
 
 test('w7007: ops_worker machine_update carries every daemon.json switch the update command takes, on Windows, macOS and Linux, and passes each on by the link and by ssh', async () => {
@@ -158,4 +186,56 @@ test('w7007: ops_worker refuses a parameter it does not know, by name, in the SD
     assert.equal((listed.tools.find((t) => t.name === 'ops_worker')!.inputSchema as { additionalProperties?: unknown }).additionalProperties, false, `${how}: the listed schema says so too`);
     await client.close();
   }
+});
+
+test('w7007 review: the orchestrator\'s own ops_worker, as the portal registers it, refuses an unknown key by name and runs nothing', async () => {
+  await withCoordinators(async (agents, kinds) => {
+    const info = kinds.find(([k]) => k === 'owner (Lothsahn)')![1];
+    let ran = 0;
+    (agents.ops as unknown as { machineInstall: () => string }).machineInstall = () => (ran++, 'ok');
+    const server = (agents as unknown as { orchestratorTools: (i: typeof info) => { instance: McpServer } }).orchestratorTools(info).instance;
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    await server.connect(a);
+    const client = new Client({ name: 'c', version: '1' });
+    await client.connect(b);
+    const bad = (await client.callTool({ name: 'ops_worker', arguments: { action: 'machine_update', machine: 'lothdesktop', work_ids: ['w7007'], machine_confg: 'enforce' } })) as { isError?: boolean; content: { text: string }[] };
+    assert.equal(bad.isError, true);
+    assert.match(bad.content[0].text, /machine_confg/);
+    assert.equal(ran, 0, 'machineInstall never ran');
+    const good = (await client.callTool({ name: 'ops_worker', arguments: { action: 'machine_update', machine: 'lothdesktop', work_ids: ['w7007'], machine_config: 'enforce' } })) as { isError?: boolean; content: { text: string }[] };
+    assert.equal(good.content[0].text, 'ok', JSON.stringify(good));
+    assert.equal(ran, 1);
+    const listed = await client.listTools();
+    assert.equal((listed.tools.find((t) => t.name === 'ops_worker')!.inputSchema as { additionalProperties?: unknown }).additionalProperties, false);
+    await client.close();
+  });
+});
+
+test('w7007 review: machine_config enforce goes only over the daemon link, whose job puts daemon.json back; by ssh it is refused on every OS, and warn goes either way', () => {
+  const store = new Store(tmpDir('ffsb-w7007-'));
+  const asked: unknown[] = [];
+  const mk = (link: boolean) =>
+    new OpsWorker({
+      sessions: new SessionManager({} as Config, store),
+      store,
+      options: () => ({}),
+      tellOrchestrator: () => {},
+      personTurn: () => false,
+      file: path.join(tmpDir('ffsb-w7007-ops-'), 'ops-worker.json'),
+      workProblem: () => undefined,
+      machine: (id) => ({ win: { id, root: 'D:\\ffw', platform: 'win32', target: 'win' }, mac: { id, root: '/Users/p/ffw', platform: 'darwin', target: 'mac' }, lin: { id, root: '/home/p/ffw', platform: 'linux', target: 'lin' } })[id],
+      ownRequestProblem: () => undefined,
+      ...(link ? { linkUpdate: (_id: string, flags: unknown) => (asked.push(flags), new Promise<never>(() => {})) } : {}),
+    });
+  const ben = { id: 'be', kind: 'orchestrator', orchestratorRole: 'personal', requestedBy: { userId: 'ben', displayName: 'Ben' } } as SessionInfo;
+  const ssh = mk(false);
+  for (const m of ['win', 'mac', 'lin']) assert.throws(() => ssh.machineInstall(ben, { machine: m, workId: 'w7007', machineConfig: 'enforce' }), /machine_config enforce: only over .*daemon link.*nothing was run/, m);
+  ssh.close();
+  const viaLink = mk(true);
+  for (const m of ['win', 'mac', 'lin']) {
+    assert.match(viaLink.machineInstall(ben, { machine: m, workId: 'w7007', machineConfig: 'enforce' }), /over its daemon's own link.*machineConfig enforce/, m);
+    assert.match(viaLink.machineInstall(ben, { machine: m, workId: 'w7007', machineConfig: 'warn' }), /machineConfig warn/, m);
+  }
+  assert.equal(asked.length, 6);
+  viaLink.close();
 });
