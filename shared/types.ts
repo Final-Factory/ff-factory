@@ -374,6 +374,11 @@ export interface SessionInfo {
     retired?: string;
   };
   /**
+   * w6998 (server/moveRescue.ts): a move rescue of this worker that waits for its computer, offline when its requests moved
+   * at the "on" stage: run when that computer's daemon says hello again, and its result sent to the requests' new workers.
+   */
+  rescuePending?: { machine: string; requests: string[]; at: string; to: string; branch?: string; sandbox?: string; tries?: number };
+  /**
    * Machine sessions (w613): its process ended because its daemon went away (a worker update, a restart, a crash) and
    * not on purpose, at this time. Its sandbox stays its (holdsSandbox, shared/agentState.ts) until it is messaged, stopped
    * on purpose, or released: HOLD_PLACE_MS (30 min, w656) after this, the release pass (server/placeAgain.ts) releases
