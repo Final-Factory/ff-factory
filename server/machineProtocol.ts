@@ -165,13 +165,11 @@ export interface LinkUpdateFlags {
   liveRunGuard?: 'off' | 'warn';
   /** w6599: daemon.json `readLog`, off or warn (the default): the worker read log, which records what workers open outside the work folder and refuses nothing; Windows only; unset: carried. A daemon that predates it ignores it. */
   readLog?: 'off' | 'warn';
-  /** w6665: add the install's administrator helpers it lacks (Windows: the firewall groups, the player-slot file and the portal's ssh key; worker.ts UpdateFlags.installHelpers), with one administrator prompt on the PC's desktop, waited for 5 minutes; declined or unanswered, the update carries on without them. Windows only. A daemon that predates it ignores it. */
-  installHelpers?: boolean;
   /** w6412: daemon.json editorGitPackages: how a sandbox editor gets a git package its Packages/manifest.json names that Library/PackageCache lacks (machine/gitPackages.ts). warn (the default) only names the missing packages in the start note, unity status and the Package Manager dialog notice; on also fetches each into a mirror under <root>/cache-medium/git-packages with the daemon's own git and credential, and gives a Windows Low-integrity editor the workers' Git on PATH and a url.insteadOf to that mirror, so its Package Manager fetches without a credential; off looks at nothing (the way back). Takes effect at the editor's next start. Any OS; unset: carried. A daemon that predates it ignores it. */
   editorGitPackages?: 'off' | 'warn' | 'on';
   /** w5616: daemon.json `slotFence`, off (the default), warn or on: the per-slot write and signal fence, macOS and Linux only in effect, any OS writes it; on is not built yet, the daemon runs it as warn; unset: carried. A daemon that predates it ignores it. */
   slotFence?: 'off' | 'warn' | 'on';
-  /** w6913: daemon.json `helperHeal`, off, warn (the default) or on: whether every update and tools run reports where the Windows computer is off the installer's helper baseline (firewall rules, slot config, the portal's key); on is the heal, not built yet, run as warn; any OS writes it; unset: carried. */
+  /** w6913: daemon.json `helperHeal`, off, warn or on (the default): on, every update takes the installer's helper steps and an unattended one that finds the Windows computer off the baseline (firewall rules, slot config, the portal's key) asks one administrator prompt on its desktop; warn reports only and updates keep to what root.json remembers; off also says nothing; any OS writes it; unset: carried. */
   helperHeal?: 'off' | 'warn' | 'on';
   /** w6949: daemon.json `machineConfig`, warn (the default) or enforce: whether every update takes this machine's config file's chosen keys over daemon.json (docs/machine-config.md); enforce only with a person's go; unset: carried. */
   machineConfig?: 'warn' | 'enforce';

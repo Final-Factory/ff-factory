@@ -160,10 +160,16 @@ export async function machineConfigOwnerProblem(file: string, o: { platform?: No
     // tell: the mandatory label does, and Get-Acl's Sddl leaves it out while icacls prints it (measured on BEAST, w6949).
     const script = `$ErrorActionPreference='Stop'; foreach ($p in @(${psQuote(dir)},${psQuote(file)})) { (Get-Acl -LiteralPath $p).GetOwner([Security.Principal.SecurityIdentifier]).Value; if ((icacls.exe $p | Out-String) -match 'Mandatory Label\\\\(Low|Untrusted) Mandatory Level') { 'low' } else { 'ok' } }; [Security.Principal.WindowsIdentity]::GetCurrent().User.Value`;
     let out: string;
+    // Windows PowerShell 5.1 started from a PowerShell 7 session (install.ps1 run in pwsh, a GitHub step) inherits pwsh's
+    // PSModulePath, and Get-Acl's module (Microsoft.PowerShell.Security) then fails to load (w7001, CI at 989cc7c1): with
+    // the variable left out, 5.1 builds its own default.
+    const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => k.toLowerCase() !== 'psmodulepath'));
     try {
-      out = (await execFileP('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { timeout: 60_000, windowsHide: true })).stdout;
+      out = (await execFileP('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { timeout: 60_000, windowsHide: true, env })).stdout;
     } catch (e) {
-      return `${OWNER_UNREAD} (${(e as Error).message.split(/\r?\n/)[0]})`;
+      // The message's first line is the command echoed back; PowerShell's own reason is in stderr.
+      const why = String((e as { stderr?: unknown }).stderr ?? '').split(/\r?\n/).map((s) => s.trim()).find(Boolean) ?? (e as Error).message.split(/\r?\n/)[0];
+      return `${OWNER_UNREAD} (${why})`;
     }
     // Fewer than its five lines (PowerShell exited 0 but printed nothing, say) is no verdict either (review 2).
     const lines = out.split(/\r?\n/).filter((l) => l.trim()).length;
