@@ -2048,7 +2048,11 @@ export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'pre
     // w5581, warn stage (review of #1265): an update re-makes every group, the node's too; while the node's rule lets it
     // in from any address, the update keeps it so (or when the rule cannot be read), so nothing narrows before the enforce stage.
     const node = agentNodeExe(l.root);
-    const nodeWide = o.update && fs.existsSync(node) ? await agentNodeRuleWide(l, node) : false;
+    // w6903 (lothsahn: "narrow LothLaptop's agent-node rule to the tailnet, through the installer's elevated path"): an
+    // install_helpers update makes the helpers as an install does, so the node's rule tailnet only, like a fresh install.
+    // Otherwise firewall.ps1 keeps it from any address only when the rule it replaces, read there elevated, was wide:
+    // an update never widens a tailnet-only rule, even when this unelevated read fails.
+    const nodeWide = o.update && !o.installHelpers && fs.existsSync(node) ? await agentNodeRuleWide(l, node) : false;
     steps.unshift({ kind: 'firewall', args: firewallArgs('add', l, o.maxSandboxes, editors, o.firewallSuffix, nodeWide) });
   } else if (isWin) say('Skipped the firewall rules (--no-firewall): players will prompt on first start.');
   const unattended = steps.length > 0 && o.update === true && !elevated() && !process.stdin.isTTY;
@@ -2072,6 +2076,7 @@ export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'pre
     if (o.installHelpers) {
       try {
         text = await elevatedSteps(steps, 5 * 60_000, true);
+        if (steps.some((s) => s.kind === 'firewall')) say(`The agent node's rule (w6903): made from the tailnet only (100.64.0.0/10, fd7a:115c:a1e0::/48), as an install makes it.`);
       } catch (e) {
         say(`WARNING: install helpers (w6665): not added (${(e as Error).message}); the update carries on, and root.json lists them as before.`);
         putBack();

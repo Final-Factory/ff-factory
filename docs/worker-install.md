@@ -791,9 +791,17 @@ rule to the tailnet") it allowed every address, so on BEAST anything on its LAN 
   warning leaves out "Windows Firewall", so the rollout does not rerun the tools elevated for it, and a repair for a
   missing or stale rule keeps the node's rule from any address (`firewall.ps1 -AgentNodeAnyAddress`), and so does an
   elevated update, which reads the node's rule first (`agentNodeRuleWide`; an unread rule counts as wide, so it is never
-  narrowed blind). A fresh install (`firewall.ps1 -AgentNode` without it) still makes it tailnet only. **Enforce stage (a later PR):** once every machine's
+  narrowed blind). A fresh install (`firewall.ps1 -AgentNode` without it) still makes it tailnet only. **Never widened
+  (w6903):** `-AgentNodeAnyAddress` keeps a rule from any address only when the rule it replaces, read by firewall.ps1
+  itself, elevated, before the old rules go (`Test-NodeRuleWide`), let in an address outside the tailnet; a tailnet-only
+  rule, or none, is made tailnet only. Before, an unelevated read that failed counted as wide and re-made a narrow rule
+  from any address. **An install_helpers update** (`ops_worker machine_update install_helpers`, w6665) makes the helpers
+  as an install does, so the node's rule tailnet only, in its one administrator prompt on the PC's desktop, on any PC it is sent to (it
+  skips the warn stage's outside-connection check): the route for LothLaptop's (w6903, lothsahn: "narrow LothLaptop's agent-node rule to the tailnet, through the installer's
+  elevated path"), a PC with no sshd whose updates skipped firewall.ps1 because its root.json listed no firewall groups.
+  The rule is inbound only: the daemon's link to the portal is outbound and never filtered by it. **Enforce stage (a later PR):** once every machine's
   warnings show no outside connection, the wide case triggers the elevated rewrite. No person at the machine.
-- **Revert** (back to any address), with no person at the machine: revert the PR first (otherwise the next tools
+- **Revert** (back to any address), with no person at the machine: send no `install_helpers` update, revert the PR first (otherwise the next tools
   rollout narrows it again), then over the portal's ssh, elevated (the ops worker):
   `Get-NetFirewallRule -Group 'Final Factory agent node' | Set-NetFirewallRule -RemoteAddress Any`.
   A test install's group carries its suffix (`'Final Factory agent node <suffix>'`).
