@@ -787,11 +787,39 @@ test('w5581: the firewall read, run, finds BEAST\'s wide node rule and passes a 
   assert.deepEqual([noProcs?.wide, noProcs?.peersUnknown], [[node], [`unread ${node}`]]);
 });
 
+/** w6903: firewall.ps1's Test-NodeRuleWide, run in Windows PowerShell against a stand-in address filter; prints True or False. */
+function runNodeWide(rules: { dir?: string; action?: string; remote?: string[]; throws?: boolean }[]): string {
+  const ps = fs.readFileSync(path.join(import.meta.dirname, '..', 'scripts', 'worker', 'firewall.ps1'), 'utf8');
+  const fn = /function Test-NodeRuleWide\(\$rules\) \{[\s\S]*?\r?\n\}\r?\n/.exec(ps)![0];
+  const objs = rules.map((r) => `[pscustomobject]@{ Direction = '${r.dir ?? 'Inbound'}'; Action = '${r.action ?? 'Allow'}'; Remote = @(${(r.remote ?? []).map((a) => `'${a}'`).join(',')}); Throws = $${r.throws ? 'true' : 'false'} }`);
+  const mocks = `function Get-NetFirewallAddressFilter { param([Parameter(ValueFromPipeline = $true)] $InputObject) process { if ($InputObject.Throws) { throw 'Access is denied' }; [pscustomobject]@{ RemoteAddress = $InputObject.Remote } } }\n`;
+  const file = path.join(tmpDir('fwwide-'), 'wide.ps1');
+  fs.writeFileSync(file, `$ErrorActionPreference = 'Stop'\n${mocks}${fn}Write-Output (Test-NodeRuleWide @(${objs.join(', ')}))\n`);
+  const r = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', file], { encoding: 'utf8' });
+  fs.rmSync(path.dirname(file), { recursive: true, force: true });
+  assert.equal(r.status, 0, r.stderr);
+  return r.stdout.trim();
+}
+
+test("w6903: firewall.ps1 keeps the node's rule from any address only when the rule it replaces was wide, so an update never widens it", { skip: process.platform !== 'win32' && 'needs Windows PowerShell' }, () => {
+  assert.equal(runNodeWide([{ remote: ['Any'] }]), 'True', "LothLaptop's rule (no RA4/RA6: Any) is wide");
+  assert.equal(runNodeWide([{ remote: ['100.64.0.0/255.192.0.0', 'fd7a:115c:a1e0::/48'] }]), 'False', "BEAST's and LothDesktop's tailnet rule is not");
+  assert.equal(runNodeWide([{ remote: ['100.64.0.0/10'] }]), 'False');
+  assert.equal(runNodeWide([{ remote: ['100.64.0.0/255.192.0.0', 'LocalSubnet'] }]), 'True', 'anything beside the tailnet is wide');
+  assert.equal(runNodeWide([]), 'False', 'no rule yet: made tailnet only, as an install makes it');
+  assert.equal(runNodeWide([{ dir: 'Outbound', remote: ['Any'] }, { action: 'Block', remote: ['Any'] }]), 'False', 'only inbound allows count');
+  assert.equal(runNodeWide([{ throws: true }]), 'True', 'an address filter that cannot be read is kept as it was, never narrowed blind');
+  assert.equal(runNodeWide([{ remote: [] }]), 'True', 'an empty read too');
+});
+
 test('w5581: firewall.ps1 makes the agent node\'s rule from the tailnet only, any protocol, and firewallRepair warns of a wide one', () => {
   const ps = fs.readFileSync(path.join(import.meta.dirname, '..', 'scripts', 'worker', 'firewall.ps1'), 'utf8');
   assert.match(ps, /Add-Allow \$AgentNode 'Final Factory agent node' \$NodeGroup "[^"]*" -Tailnet -Protocol Any/, 'the node: tailnet only, any protocol');
   assert.match(ps, /-Program \$exe -Protocol \$Protocol `\s*-RemoteAddress \$\(if \(\$AnyAddress\) \{ 'Any' \} else \{ \$script:Tailnet \}\)/, 'the tailnet branch passes the protocol, and -AgentNodeAnyAddress keeps it from any address');
-  assert.match(ps, /-Tailnet -Protocol Any -AnyAddress:\$AgentNodeAnyAddress/);
+  // w6903: -AgentNodeAnyAddress keeps a wide rule only when the rule it replaces, read elevated before the old rules go, was wide.
+  assert.match(ps, /-Tailnet -Protocol Any -AnyAddress:\$nodeWasWide/);
+  assert.match(ps, /if \(\$AgentNode -and \$AgentNodeAnyAddress\) \{ \$nodeWasWide = Test-NodeRuleWide @\(Get-NetFirewallRule -Group \$NodeGroup/);
+  assert.ok(ps.indexOf('$nodeWasWide = Test-NodeRuleWide') < ps.indexOf('$old | Remove-NetFirewallRule'), 'read before the old rules are removed');
   assert.match(ps, /Set-NetFirewallRule -RemoteAddress Any/, 'the header documents the revert');
   const worker = fs.readFileSync(path.join(import.meta.dirname, '..', 'scripts', 'worker', 'worker.ts'), 'utf8');
   assert.match(worker, /WARNING: tailnet-only rule \(w5581, warn only\)/, 'a wide rule is warned of');
@@ -801,7 +829,8 @@ test('w5581: firewall.ps1 makes the agent node\'s rule from the tailnet only, an
   assert.match(worker, /firewallArgs\('add', l, m\.slots, unityEditors\(\), m\.firewallSuffix, seen\.wide\.includes\(node\)\)/);
   assert.match(worker, /nodeAnyAddress \? \['-AgentNodeAnyAddress'\] : \[\]/);
   // Second review of #1265: an elevated update re-makes the groups too, so it reads the node's rule first and keeps a wide one.
-  assert.match(worker, /const nodeWide = o\.update && fs\.existsSync\(node\) \? await agentNodeRuleWide\(l, node\) : false;/);
+  // w6903: an install_helpers update makes the node's rule tailnet only, as a fresh install does.
+  assert.match(worker, /const nodeWide = o\.update && !o\.installHelpers && fs\.existsSync\(node\) \? await agentNodeRuleWide\(l, node\) : false;/);
   assert.match(worker, /firewallArgs\('add', l, o\.maxSandboxes, editors, o\.firewallSuffix, nodeWide\)/);
   assert.match(worker, /return !seen \|\| seen\.wide\.includes\(node\);/, 'an unread rule is kept as it is, never narrowed');
   assert.match(worker, /could not read the rules, so they were not checked \(\$\{raw\.trim\(\)/, 'a failed read says why (the error or its last lines)');
