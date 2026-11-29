@@ -221,17 +221,26 @@ test('w5067 save: a side-branch push that fails hands the work back uncommitted,
 test('w7017 save: a sandbox whose git names nobody commits as the fixed FF Factory identity; one that names someone keeps it', async (t) => {
   const r = repos();
   t.after(r.cleanup);
-  // What biscuit has: no user.name or user.email in any gitconfig. The empty values hide the machine's own identity, if it
-  // has one, and useConfigOnly stops git making one up from the host name, so this fails the same way on every machine.
+  // Like biscuit, which has no user.name or user.email in any gitconfig: the empty values hide the machine's own identity,
+  // if it has one, so the commit fails on every machine without the fix ("empty ident name"; biscuit's own words are
+  // "unable to auto-detect email address").
   r.git(r.work, 'config', 'user.name', '');
   r.git(r.work, 'config', 'user.email', '');
-  r.git(r.work, 'config', 'user.useConfigOnly', 'true');
   fs.writeFileSync(path.join(r.work, 'a.cs'), 'changed');
   const res = await saveWork({ dir: r.work, branch: 'w1-feature', message: MSG });
   assert.equal(res.files, 1);
   assert.equal(res.pushed, true);
   const who = `${SAVE_GIT_IDENTITY.name} <${SAVE_GIT_IDENTITY.email}>`;
   assert.equal(r.git(r.origin, 'log', '-1', '--format=%an <%ae>|%cn <%ce>', 'w1-feature'), `${who}|${who}`, 'author and committer both');
+
+  // Half an identity (a name, no email) is no identity: the commit takes the fixed one whole.
+  const half = repos();
+  t.after(half.cleanup);
+  half.git(half.work, 'config', 'user.name', 'only a name');
+  half.git(half.work, 'config', 'user.email', '');
+  fs.writeFileSync(path.join(half.work, 'a.cs'), 'changed');
+  await saveWork({ dir: half.work, branch: 'w1-feature', message: MSG });
+  assert.equal(half.git(half.work, 'log', '-1', '--format=%an <%ae>|%cn <%ce>'), `${who}|${who}`);
 
   const named = repos();
   t.after(named.cleanup);
