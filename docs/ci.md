@@ -172,6 +172,13 @@ fails on any high or critical advisory in a production dependency. An advisory's
 high only because it depends on a vulnerable one is reported once, under the advisory itself. Dev dependencies are not
 gated. Run it locally with `node scripts/audit-gate.ts`.
 
+**When npm's audit service is down** (a 5xx from the registry, or no answer at all), the gate tries that project again
+after 10, 30 and 60 seconds. If it is still down, the project is reported `NOT CHECKED` with a WARNING line and a
+`::warning` annotation on the run, and the step passes (w7083): an outage on npm's side is not a finding about our
+dependencies, and a red check there would hold every pull request, since a rerun of the job is refused. The next pull
+request or push to main audits the whole tree again, so a skipped check is caught there. Any other npm error (a 4xx, no
+lockfile, output it cannot parse) still fails the step.
+
 When it fails, fix the dependency: `npm audit fix` in that folder, or bump the package by hand when the fix is a new
 major (`npm install <pkg>@^<fixed>`), then run the tests the package touches. A transitive one that its parent pins
 needs the parent bumped, or an `overrides` entry in that `package.json`.
