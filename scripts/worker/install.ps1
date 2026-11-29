@@ -88,6 +88,12 @@
   signal fence on macOS and Linux (docs/worker-fence.md "Per-slot fence"); any OS writes it. warn logs each change in the root
   folders the per-slot fence would close to every sandbox worker, whoever made it, and refuses nothing; on is the enforcing fence, not built yet (the daemon runs it as
   warn); off (the default) stops the watch. Takes effect at the daemon's next start. Left out: the install keeps what it has.
+.PARAMETER SlotClaudeHome
+  With -Update (w5616): set daemon.json's slotClaudeHome, as ops_worker machine_update slot_claude_home does: each sandbox
+  slot's own Claude Code home, every OS (docs/worker-fence.md "Per-slot Claude Code home"). warn
+  makes the homes under <root>/claude/ff-slots, which the tools publish fills with the plugins, and moves no agent; on starts
+  each sandbox agent in its slot's home once that is ready; off (the default) keeps every agent in the shared home. Takes
+  effect at the daemon's next start. Left out: the install keeps what it has.
 .PARAMETER HelperHeal
   With -Update (w6913): set daemon.json's helperHeal, as ops_worker machine_update helper_heal does. on (the default):
   an update over the daemon's link that finds this PC off what the installer gives every Windows worker (firewall
@@ -190,6 +196,7 @@ param(
     [ValidateSet('off', 'warn')][string]$ReadLog,
     [ValidateSet('off', 'warn', 'on')][string]$EditorGitPackages,
     [ValidateSet('off', 'warn', 'on')][string]$SlotFence,
+    [ValidateSet('off', 'warn', 'on')][string]$SlotClaudeHome,
     [ValidateSet('off', 'warn', 'on')][string]$HelperHeal,
     [ValidateSet('warn', 'enforce')][string]$MachineConfig,
     [ValidateSet('warn', 'on')][string]$MediumAgentFolders,
@@ -373,6 +380,7 @@ if ($Update) {
     if ($ReadLog) { $argv += @('--read-log', $ReadLog) }
     if ($EditorGitPackages) { $argv += @('--editor-git-packages', $EditorGitPackages) }
     if ($SlotFence) { $argv += @('--slot-fence', $SlotFence) }
+    if ($SlotClaudeHome) { $argv += @('--slot-claude-home', $SlotClaudeHome) }
     if ($HelperHeal) { $argv += @('--helper-heal', $HelperHeal) }
     if ($MachineConfig) { $argv += @('--machine-config', $MachineConfig) }
     if ($MediumAgentFolders) { $argv += @('--medium-agent-folders', $MediumAgentFolders) }

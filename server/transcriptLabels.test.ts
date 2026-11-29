@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { deniesDeleteChild, explicitMedium, isLink, labelTree, labelTreeSync, liveSessionIds, lockTranscripts, lowTranscriptSpawner, ownFiles, probeTranscriptLock, setLabelSync, unlockTranscripts, type IcaclsSync } from './transcriptLabels.ts';
-import { projectSlug } from './claudeHome.ts';
+import { ensureSlotHome, projectSlug } from './claudeHome.ts';
 import { hasTrickName } from './fsLink.ts';
 import type { Exec } from '../machine/lowIntegrity.ts';
 import { removePrivileges } from './winPrivileges.fixtures.ts';
@@ -585,4 +585,69 @@ console.log(out.join('; '))`,
     atLow(`${TRY}t('append',()=>fs.appendFileSync(process.argv[1],''));t('plant',()=>fs.writeFileSync(process.argv[2],''));t('append sub',()=>fs.appendFileSync(process.argv[3],''));console.log(out.join())`, other, path.join(slug, 'eeeeeeee.jsonl'), sub),
     /append WRITTEN,plant WRITTEN,append sub WRITTEN/,
   );
+});
+
+test("ownFiles: a slot's own home (w5616) finds and makes its conversation in the shared projects, never through its link", () => {
+  const home = tmp();
+  const cwd = path.join(home, 'work');
+  const slot = path.join(home, 'ff-slots', 'slot1');
+  const fresh = ownFiles({ args: ['--session-id', SID], cwd, env: { CLAUDE_CONFIG_DIR: slot } });
+  assert.equal(fresh?.file, path.join(home, 'projects', projectSlug(cwd), `${SID}.jsonl`));
+  // A folder of that name elsewhere is no slot home: its own projects, as before.
+  const other = path.join(home, 'not-slots', 'slot1');
+  assert.equal(ownFiles({ args: ['--session-id', SID], cwd, env: { CLAUDE_CONFIG_DIR: other } })?.file, path.join(other, 'projects', projectSlug(cwd), `${SID}.jsonl`));
+});
+
+test("Windows: a slot's own home (w5616) is Low, its projects a junction to the locked shared one; a Low CLI in it writes its own transcript there and not another's", { skip: process.platform !== 'win32' ? 'Windows only' : atLowItself() ? 'this process runs at Low and cannot set a Medium label' : false }, async (t) => {
+  const root = tmp();
+  const home = path.join(root, 'claude');
+  const removed = removePrivileges(process.pid, ['SeBackupPrivilege', 'SeRestorePrivilege'], root);
+  assert.match(removed, /^SeBackupPrivilege (removed|not held)\s+SeRestorePrivilege (removed|not held)$/, removed);
+  const projects = path.join(home, 'projects');
+  const cwd = path.join(root, 'work');
+  const slug = path.join(projects, projectSlug(cwd));
+  fs.mkdirSync(slug, { recursive: true });
+  fs.mkdirSync(cwd);
+  const other = path.join(slug, 'bbbbbbbb-other.jsonl');
+  fs.writeFileSync(other, '{"type":"user"}\n');
+  const week = (Date.now() - 7 * 24 * 3600_000) / 1000;
+  fs.utimesSync(other, week, week);
+  setLabelSync(root, '(OI)(CI)low');
+  setLabelSync(home, '(OI)(CI)low');
+  const lowNode = path.join(root, 'node-low.exe');
+  fs.copyFileSync(process.execPath, lowNode);
+  setLabelSync(lowNode, 'low');
+  const exec: Exec = async (cmd, args) => {
+    try {
+      return { code: 0, stdout: execFileSync(cmd, args, { encoding: 'utf8' }), stderr: '' };
+    } catch (e) {
+      return { code: 1, stdout: String((e as { stdout?: string }).stdout ?? ''), stderr: (e as Error).message };
+    }
+  };
+  assert.equal(await lockTranscripts(projects, exec, (l) => t.diagnostic(l)), true);
+
+  const made = ensureSlotHome(home, 'slot1', undefined);
+  assert.ok(made, 'a slot home');
+  const link = path.join(made.dir, 'projects');
+  assert.ok(isLink(link), 'projects is a junction');
+  assert.equal(fs.realpathSync(link), fs.realpathSync(projects));
+  const shown = execFileSync('icacls', [made.dir], { encoding: 'utf8' });
+  t.diagnostic(`slot home: ${shown.replace(/\s+/g, ' ')}`);
+  assert.match(shown, /Low Mandatory Level/, "the slot home inherits claude's Low label");
+  assert.match(execFileSync('icacls', [projects], { encoding: 'utf8' }), /Medium Mandatory Level/, 'the shared projects keeps its Medium lock');
+
+  const sid2 = 'dddddddd-3333';
+  const env = { ...process.env, CLAUDE_CONFIG_DIR: made.dir, SLUG: projectSlug(cwd), OTHER: other } as Record<string, string>;
+  const p = lowTranscriptSpawner({ log: (l) => t.diagnostic(l) })({ command: lowNode, args: ['-e', FAKE_CLI, '--', '--session-id', sid2], cwd, env, signal: new AbortController().signal });
+  let out = '';
+  p.stdout.on('data', (c: Buffer) => (out += c.toString()));
+  const exited = new Promise<number | null>((r) => p.once('exit', (code: number | null) => r(code)));
+  p.stdin.write(INIT + USER);
+  const done = Date.now() + 30_000;
+  while (!out.includes('"result"') && Date.now() < done) await new Promise((r) => setTimeout(r, 50));
+  p.stdin.end();
+  assert.equal(await exited, 0, out);
+  assert.match(out, /"other":"refused ok"/, 'another conversation stays refused through the junction');
+  assert.equal(fs.readFileSync(path.join(slug, `${sid2}.jsonl`), 'utf8'), USER, 'its own transcript is in the shared projects');
+  assert.equal(fs.readFileSync(other, 'utf8'), '{"type":"user"}\n');
 });

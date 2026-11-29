@@ -7,7 +7,7 @@ import path from 'node:path';
 import { buildOptions, type LaunchSpec } from './launch.ts';
 import { SANDBOX_EXEC, fenceEnv, fenceFor, fencedArgv, ownTranscriptOf, seatbeltProfile, sessionIdOf, type WorkerFence } from './workerFence.ts';
 import { ensureReadBackDirs, LOGIN_LABEL_ON_SYSTEM_DRIVE, loginFenceFiles, judgeReadProbe, READ_PROBE_SCRIPT, readFenceMode, readFenceModeFile, readFenceOnHeld, readFenceProbeTargets, readRulesForNewRun, secretsDirs, writeInPlace, writeReadFenceMode } from '../machine/readFence.ts';
-import { projectSlug } from './claudeHome.ts';
+import { ensureSlotHome, projectSlug } from './claudeHome.ts';
 import { tmpDir } from './testTmp.ts';
 
 const F: WorkerFence = { kind: 'seatbelt', root: '/Users/p/ffw', home: '/Users/p', darwinTemp: '/private/var/folders/xx/T', darwinCache: '/private/var/folders/xx/C' };
@@ -256,6 +256,34 @@ test("w5563: ownTranscriptOf names the conversation in a Claude home inside the 
   assert.ok(fs.statSync(path.join(root, 'claude', 'projects', projectSlug(cwd))).isDirectory());
   assert.equal(ownTranscriptOf(f, { args: ['--session-id', 'abcdef12-3456'], cwd, env: { CLAUDE_CONFIG_DIR: '/elsewhere/claude' } }), undefined, 'a home outside the root is refused whole already');
   assert.equal(ownTranscriptOf(f, { args: [], cwd, env }), undefined);
+});
+
+test("w5616: ownTranscriptOf in a slot's own Claude home names the shared projects folder its link leads to", { skip: process.platform === 'win32' && 'the write lock is macOS and Linux; on Windows the transcript lock labels it (transcriptLabels.test.ts)' }, (t) => {
+  const root = fs.realpathSync(tmpDir('fence-own-slot-', t));
+  const f: WorkerFence = { ...F, root };
+  const cwd = path.join(root, 'sandboxes', 's1');
+  const shared = path.join(root, 'claude');
+  const slot = ensureSlotHome(shared, 'slot1', undefined)!.dir;
+  const args = ['--session-id', 'abcdef12-3456'];
+  const own = ownTranscriptOf(f, { args, cwd, env: { CLAUDE_CONFIG_DIR: slot } });
+  assert.deepEqual(own, { projects: path.join(shared, 'projects'), sid: 'abcdef12-3456' }, 'not <slot>/projects, which is only a link');
+  assert.ok(fs.statSync(path.join(shared, 'projects', projectSlug(cwd))).isDirectory(), "the cwd's project folder is made in the shared transcripts");
+  assert.deepEqual(ownTranscriptOf(f, { args, cwd, env: { CLAUDE_CONFIG_DIR: shared } }), own, 'the same rule as the shared home gives');
+  // a projects link that leads outside the root is refused whole, as a home outside it is
+  const outside = fs.realpathSync(tmpDir('fence-own-out-', t));
+  const evil = path.join(shared, 'ff-slots', 'evil');
+  fs.mkdirSync(evil);
+  fs.symlinkSync(outside, path.join(evil, 'projects'), 'dir');
+  assert.equal(ownTranscriptOf(f, { args, cwd, env: { CLAUDE_CONFIG_DIR: evil } }), undefined);
+  assert.deepEqual(fs.readdirSync(outside), [], 'nothing made where the link leads');
+  // review w7005: a link to elsewhere in the root gives no rule either, as on Linux (machine/writeLock.ts transcriptRules)
+  const inRoot = path.join(root, 'cache');
+  fs.mkdirSync(inRoot);
+  const swapped = path.join(shared, 'ff-slots', 'swapped');
+  fs.mkdirSync(swapped);
+  fs.symlinkSync(inRoot, path.join(swapped, 'projects'), 'dir');
+  assert.equal(ownTranscriptOf(f, { args, cwd, env: { CLAUDE_CONFIG_DIR: swapped } }), undefined);
+  assert.deepEqual(fs.readdirSync(inRoot), [], 'nothing made where the link leads');
 });
 
 test("live w5563: a fenced process writes its own conversation's transcript and folder, and no other's", { skip: (!mac && 'needs macOS sandbox-exec') || (nested && 'already inside a sandbox (a fenced worker): sandbox-exec cannot nest') }, () => {

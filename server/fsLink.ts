@@ -8,18 +8,31 @@ import path from 'node:path';
  * junction a Low-integrity process makes (each BEAST worker: its target is \??\Global\F:\...) on BEAST's Node 24 (w5915,
  * measured: lstat isSymbolicLink false, readdir's entry a link, readlink EINVAL). Where `p` really is (the system resolves
  * every redirect) then differs from its folder's real place plus its name.
+ *
+ * Review w7023 (w5616): a junction whose target is gone is no entry to lstat on a Dev Drive (ReFS: ENOENT, measured on
+ * BEAST F:), while its folder still lists it; such a name is a link too.
  */
 export function isLink(p: string): boolean {
   try {
     if (fs.lstatSync(p).isSymbolicLink()) return true;
-  } catch {
-    return false;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === 'ENOENT' && listedIn(path.dirname(p), path.basename(p));
   }
   try {
     const real = fs.realpathSync.native(p);
     return real.toLowerCase() !== path.join(fs.realpathSync.native(path.dirname(p)), path.basename(p)).toLowerCase();
   } catch {
     return true;
+  }
+}
+
+/** Whether folder `dir` lists `name` (without case on Windows); false when it cannot be read. */
+function listedIn(dir: string, name: string): boolean {
+  try {
+    const win = process.platform === 'win32';
+    return fs.readdirSync(dir).some((e) => (win ? e.toLowerCase() === name.toLowerCase() : e === name));
+  } catch {
+    return false;
   }
 }
 
@@ -60,7 +73,9 @@ export function presentAt(p: string): boolean {
 
 /**
  * Take link `p` away, never what it leads to. rmSync refuses a junction lstat calls a folder (ERR_FS_EISDIR, and unlink
- * EPERM, measured on BEAST, w5915); rmdir removes the junction only, and refuses a real folder with anything in it.
+ * EPERM, measured on BEAST, w5915); rmdir removes the junction only, and refuses a real folder with anything in it. A
+ * junction lstat cannot read (one whose target is gone on a Dev Drive, review w7023) rmSync's force passes over as
+ * missing: rmdir takes it away too.
  */
 export function removeLink(p: string): void {
   try {
@@ -68,7 +83,9 @@ export function removeLink(p: string): void {
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code !== 'ERR_FS_EISDIR' || !isLink(p)) throw e;
     fs.rmdirSync(p);
+    return;
   }
+  if (isLink(p)) fs.rmdirSync(p);
 }
 
 /** Where link `p` leads, as the system resolves it (readlink answers EINVAL for a Low-integrity junction, w5915). */

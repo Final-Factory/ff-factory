@@ -49,6 +49,8 @@ interface Machine {
   /** w5543: the Medium agents' folder the run also installs into; registerAgents.sh fails there with this code. */
   medium?: boolean;
   mediumShCode?: number;
+  /** w5616: registerAgents.sh fails with this code in each of these slots' homes (<claude>/ff-slots/<slot>). */
+  slotShFails?: Record<string, number>;
   /** w5776: the faults above hold only while the checkout carries the planted mark (.git/PLANTED); a clone has none. */
   plantedOnly?: boolean;
 }
@@ -107,6 +109,8 @@ function machine(o: Machine = {}) {
       fs.writeFileSync(marker, `${x.cwd}\n`);
       const into = x.env?.CLAUDE_CONFIG_DIR || path.join(home, '.claude');
       const mediumRun = into === mediumDir;
+      const slotFail = o.slotShFails?.[path.basename(into)] !== undefined && path.dirname(into) === path.join(claudeDir, 'ff-slots') ? o.slotShFails[path.basename(into)] : undefined;
+      if (slotFail !== undefined) return { code: slotFail, stdout: '', stderr: 'claude CLI not on PATH — skipping Claude Code' };
       const fails = mediumRun ? o.mediumShCode !== undefined : o.shCode !== undefined && (o.shFails === undefined || calls.filter((c) => c.cmd === 'sh').length <= o.shFails);
       if (!fails) {
         fs.mkdirSync(path.join(into, 'plugins'), { recursive: true });
@@ -120,9 +124,9 @@ function machine(o: Machine = {}) {
   const env: NodeJS.ProcessEnv = { PATH: '/usr/bin', HOME: home, ...(o.claudeConfigDir ? { CLAUDE_CONFIG_DIR: claudeDir } : {}), ...o.env };
   const tmpdir = path.join(base, 'tmp');
   fs.mkdirSync(tmpdir);
-  const run = (claude?: string) => publishAgentTools(root, { exec, say: (l) => lines.push(l), env, home, platform: 'linux', tmpdir }, { claude, ...(o.medium ? { medium: mediumDir } : {}) });
+  const run = (claude?: string, slots?: string[]) => publishAgentTools(root, { exec, say: (l) => lines.push(l), env, home, platform: 'linux', tmpdir }, { claude, ...(o.medium ? { medium: mediumDir } : {}), ...(slots ? { slots } : {}) });
   const read = (p: string) => (fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : undefined);
-  return { root, co, tmpdir, calls, lines, run, mediumDir, marker: () => read(marker), installed: () => installedVersions(JSON.parse(read(path.join(claudeDir, 'plugins', 'installed_plugins.json'))!)) };
+  return { root, co, tmpdir, calls, lines, run, mediumDir, claudeDir, marker: () => read(marker), installed: () => installedVersions(JSON.parse(read(path.join(claudeDir, 'plugins', 'installed_plugins.json'))!)) };
 }
 
 const ran = (m: ReturnType<typeof machine>, what: string) => m.calls.filter((c) => [c.cmd, ...c.args].join(' ').includes(what));
@@ -496,4 +500,42 @@ test('w5597: readers take the new checkout, else the old one until it moves', ()
   assert.equal(readableToolsCheckout(root, rel, has(toolsCheckout(root), legacyToolsCheckout(root))), toolsCheckout(root));
   assert.equal(readableToolsCheckout(root, rel, has(legacyToolsCheckout(root))), legacyToolsCheckout(root));
   assert.equal(readableToolsCheckout(root, rel, has()), undefined);
+});
+
+test("w5616: each slot's own Claude Code home gets the plugins from the same clone; a slot that fails is a warning, a missing one is skipped", async () => {
+  const m = machine({ claudeConfigDir: true, slotShFails: { slot2: 1 } });
+  for (const s of ['slot1', 'slot2']) fs.mkdirSync(path.join(m.claudeDir, 'ff-slots', s), { recursive: true });
+  assert.equal(await m.run(undefined, ['slot1', 'slot2', 'slot3', '../x']), EXIT.ok, 'a failed slot does not fail the run');
+  const sh = m.calls.filter((c) => c.cmd === 'sh');
+  assert.deepEqual(sh.map((c) => c.env?.CLAUDE_CONFIG_DIR), [m.claudeDir, path.join(m.claudeDir, 'ff-slots', 'slot1'), path.join(m.claudeDir, 'ff-slots', 'slot2'), path.join(m.claudeDir, 'ff-slots', 'slot2')], 'the workers\' folder first; a failed run is repeated once (w1895); slot3 (no folder) and ../x are not run');
+  assert.equal(new Set(sh.map((c) => c.cwd)).size, 1, 'one clone for all');
+  const slot1 = path.join(m.claudeDir, 'ff-slots', 'slot1');
+  assert.ok(m.lines.includes(`Agent tools before (slot slot1, ${slot1}): ff-agents not installed, ff-speckit not installed, ff-discord not installed`), m.lines.join('\n'));
+  assert.deepEqual(installedVersions(JSON.parse(fs.readFileSync(path.join(slot1, 'plugins', 'installed_plugins.json'), 'utf8')))['ff-agents'], '1.29.20');
+  assert.ok(m.lines.some((l) => l.startsWith("FAILED (slot slot2, ") && l.includes('registerAgents.sh exited 1')), m.lines.join('\n'));
+  assert.equal(m.lines.filter((l) => l.startsWith("WARNING: slot ")).length, 1);
+  assert.ok(m.lines.some((l) => l.startsWith("WARNING: slot slot2's Claude Code home was not brought to master's plugins (exit 1)")));
+  assert.ok(!m.lines.some((l) => l.includes('slot3') || l.includes('../x')));
+  assert.equal(m.lines.at(-1)?.startsWith('Agent tools published'), true);
+});
+
+test('w5616: a slot home that is a link, or under a linked ff-slots, is skipped with a warning and registerAgents.sh never runs there', async () => {
+  const m = machine({ claudeConfigDir: true });
+  const elsewhere = path.join(m.root, '..', 'elsewhere');
+  fs.mkdirSync(elsewhere);
+  fs.mkdirSync(path.join(m.claudeDir, 'ff-slots', 'slot1'), { recursive: true });
+  fs.symlinkSync(elsewhere, path.join(m.claudeDir, 'ff-slots', 'slot2'), process.platform === 'win32' ? 'junction' : 'dir');
+  assert.equal(await m.run(undefined, ['slot1', 'slot2']), EXIT.ok);
+  assert.deepEqual(m.calls.filter((c) => c.cmd === 'sh').map((c) => c.env?.CLAUDE_CONFIG_DIR), [m.claudeDir, path.join(m.claudeDir, 'ff-slots', 'slot1')]);
+  assert.ok(m.lines.some((l) => l.startsWith("WARNING: slot slot2's Claude Code home ") && l.includes('is not a folder of its own')), m.lines.join('\n'));
+  assert.deepEqual(fs.readdirSync(elsewhere), [], 'nothing installed where the link leads');
+
+  const all = machine({ claudeConfigDir: true });
+  const target = path.join(all.root, '..', 'target');
+  fs.mkdirSync(path.join(target, 'slot1'), { recursive: true });
+  fs.symlinkSync(target, path.join(all.claudeDir, 'ff-slots'), process.platform === 'win32' ? 'junction' : 'dir');
+  assert.equal(await all.run(undefined, ['slot1']), EXIT.ok);
+  assert.deepEqual(all.calls.filter((c) => c.cmd === 'sh').map((c) => c.env?.CLAUDE_CONFIG_DIR), [all.claudeDir]);
+  assert.ok(all.lines.some((l) => l.startsWith("WARNING: slot slot1's Claude Code home ") && l.includes('is not a folder of its own')));
+  assert.deepEqual(fs.readdirSync(path.join(target, 'slot1')), []);
 });
