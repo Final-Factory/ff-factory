@@ -37,7 +37,7 @@ export interface AgentGitDeps {
 
 export type AgentGitResult = 'current' | 'installed' | 'busy' | 'skipped' | 'failed';
 
-const fetchBytes = async (url: string): Promise<Buffer> => {
+export const fetchBytes = async (url: string): Promise<Buffer> => {
   const r = await fetch(url, { signal: AbortSignal.timeout(10 * 60_000) });
   if (!r.ok) throw new Error(`${url}: HTTP ${r.status}`);
   return Buffer.from(await r.arrayBuffer());

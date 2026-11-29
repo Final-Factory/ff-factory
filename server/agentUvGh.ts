@@ -1,0 +1,190 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fetchBytes, type AgentGitDeps } from './agentGit.ts';
+import { PINNED_GH, PINNED_UV, type PinnedTarget, type PinnedTool } from './uvGhPin.ts';
+
+/**
+ * The uv and gh on a Windows worker root (w7004 step 2, docs/worker-install.md "The agent tools"): `<root>\tools\uv`
+ * (uv.exe, uvx.exe) and `<root>\tools\gh` (bin\gh.exe, as gh's zip lays it out), the pins in uvGhPin.ts. Placed like the agent
+ * Git (agentGit.ts) and for the same reasons: `worker.ts tools` puts them there at Medium, each in a stage of this run's own,
+ * checked and run once before it replaces the folder, Low-labelled so Low workers can read and run them. Nothing uses them
+ * yet (no PATH change); a failure only says WARNING and returns undefined, so the install goes on as it was (lothsahn's
+ * lockout rule). It writes only under the root; on C: it only runs Windows' own tar.exe and icacls.
+ */
+
+export interface AgentUvGhDeps extends Pick<AgentGitDeps, 'exec' | 'say' | 'platform' | 'download' | 'now'> {
+  /** Windows' own tar.exe (bsdtar reads zip); tests name another. */
+  tar?: string;
+  /** process.arch by default. */
+  arch?: string;
+  /** Tests: the digest to expect instead of the pinned one. */
+  sha256?: string;
+}
+
+/** What one of the two tools is on Windows. */
+interface Spec {
+  /** The folder's name in `<root>\tools`, and the stamp's (`<name>.json`). */
+  name: 'uv' | 'gh';
+  label: string;
+  pin: PinnedTool;
+  /** The programs, relative to the folder: each is hashed into the stamp; the first says the version. */
+  exes: string[];
+  /** The version a `--version` line says, or undefined. */
+  says: (stdout: string) => string | undefined;
+}
+
+const UV: Spec = { name: 'uv', label: 'Agent uv', pin: PINNED_UV, exes: ['uv.exe', 'uvx.exe'], says: (s) => /^uv (\S+)/.exec(s.trim())?.[1] };
+const GH: Spec = { name: 'gh', label: 'Agent gh', pin: PINNED_GH, exes: [path.join('bin', 'gh.exe')], says: (s) => /^gh version (\S+)/.exec(s.trim())?.[1] };
+
+export const agentUvDir = (root: string) => path.join(root, 'tools', 'uv');
+export const agentGhDir = (root: string) => path.join(root, 'tools', 'gh');
+export const agentUvStamp = (root: string) => path.join(root, 'tools', 'uv.json');
+export const agentGhStamp = (root: string) => path.join(root, 'tools', 'gh.json');
+
+/** What a placement leaves: where the tool is, and whether this run put it there. */
+export type AgentUvGhResult = { dir: string; status: 'current' | 'installed' };
+
+type Stamp = { version: string; archive: string; files: Record<string, string> };
+const sha = (file: string) => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+const hashes = (s: Spec, dir: string): Record<string, string> => Object.fromEntries(s.exes.map((e) => [e, sha(path.join(dir, e))]));
+
+/** A stage or a put-aside copy this old is a crashed run's (w7041 review N2, N3), never one in flight. */
+export const LEFTOVER_MS = 60 * 60_000;
+
+/**
+ * Removes this tool's own stages (`<name>-<version>.part-<ts>`, and the fixed `<name>-<version>.part` of before) and
+ * put-aside copies (`<name>.old-<ts>`) an hour old or more, or an hour or more in the future (a clock set back). The age of
+ * one with a time in its name is that time, never its mtime: a rename keeps the mtime of the copy put aside (w7047 review),
+ * so a fresh `.old-<ts>` can carry a months-old one. Never throws; one it cannot remove stays for the next run.
+ */
+function tidyLeftovers(tools: string, name: string, now: number): void {
+  let entries: string[];
+  try {
+    entries = fs.readdirSync(tools);
+  } catch {
+    return;
+  }
+  const esc = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const timed = new RegExp(`^(?:${esc}-\\d[\\w.]*\\.part|${esc}\\.old)-(\\d+)$`);
+  const fixed = new RegExp(`^${esc}-\\d[\\w.]*\\.part$`);
+  for (const e of entries) {
+    const p = path.join(tools, e);
+    try {
+      const at = timed.exec(e)?.[1];
+      const when = at !== undefined ? Number(at) : fixed.test(e) ? fs.statSync(p).mtimeMs : undefined;
+      if (when !== undefined && Math.abs(now - when) >= LEFTOVER_MS) fs.rmSync(p, { recursive: true, force: true });
+    } catch {
+      // one in use stays for the next run
+    }
+  }
+}
+
+/**
+ * Whether the copy at `dir` is the pinned one, from its stamp: it names the pinned archive and every program there is the
+ * stamped one; else false and why. As agentGit.ts: a Low worker writes here, so a program is never run to ask (w5717).
+ */
+function stamped(s: Spec, dir: string, stampFile: string, archive: string): { ok: boolean; why: string } {
+  if (!s.exes.every((e) => fs.existsSync(path.join(dir, e)))) return { ok: false, why: 'none there' };
+  try {
+    const st = JSON.parse(fs.readFileSync(stampFile, 'utf8')) as Stamp;
+    const now = hashes(s, dir);
+    const same = s.exes.every((e) => st.files?.[e] === now[e]);
+    if (same && st.version === s.pin.version && st.archive === archive) return { ok: true, why: 'stamped' };
+    return { ok: false, why: same ? `a stamp of another build (${stampFile})` : `a program that is not the one stamped in ${stampFile}` };
+  } catch {
+    return { ok: false, why: `no stamp of its install (${stampFile})` };
+  }
+}
+
+async function ensure(root: string, d: AgentUvGhDeps, s: Spec): Promise<AgentUvGhResult | undefined> {
+  if (d.platform !== 'win32') return undefined;
+  const dir = path.join(root, 'tools', s.name);
+  const stampFile = path.join(root, 'tools', `${s.name}.json`);
+  const target = `${d.platform}-${d.arch ?? process.arch}` as PinnedTarget;
+  const asset = s.pin.assets[target];
+  if (!asset) {
+    d.say(`${s.label}: no pinned ${s.name} ${s.pin.version} build for ${target}; none is placed.`);
+    return undefined;
+  }
+  const want = d.sha256 ?? asset.sha256;
+  const tools = path.dirname(dir);
+  const run = (d.now ?? Date.now)();
+  // This run's own stage (w7041 review N3): two installs at once on one root never remove each other's.
+  const stage = path.join(tools, `${s.name}-${s.pin.version}.part-${run}`);
+  let old: string | undefined;
+  try {
+    tidyLeftovers(tools, s.name, run);
+    const st = stamped(s, dir, stampFile, want);
+    if (st.ok) {
+      d.say(`${s.label}: ${s.pin.version} at ${dir} (current).`);
+      return { dir, status: 'current' };
+    }
+    if (st.why !== 'none there') d.say(`${s.label}: the ${s.name} at ${dir} has ${st.why}; it is replaced from a fresh download.`);
+    fs.mkdirSync(stage, { recursive: true });
+    const bytes = await (d.download ?? fetchBytes)(`${s.pin.base}/${asset.file}`);
+    const sum = crypto.createHash('sha256').update(bytes).digest('hex');
+    if (sum !== want) throw new Error(`${asset.file} has SHA-256 ${sum}, not the pinned ${want}`);
+    const zip = path.join(stage, asset.file);
+    fs.writeFileSync(zip, bytes);
+    const unpacked = path.join(stage, s.name);
+    fs.mkdirSync(unpacked);
+    const tar = d.tar ?? path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'tar.exe');
+    const x = await d.exec(tar, ['-xf', zip, '-C', unpacked], { timeoutMs: 10 * 60_000 });
+    if (x.code !== 0) throw new Error(`the ${s.name} archive did not unpack: ${(x.stderr || x.stdout).trim().slice(-300)}`);
+    fs.rmSync(zip, { force: true });
+    const missing = s.exes.find((e) => !fs.existsSync(path.join(unpacked, e)));
+    if (missing) throw new Error(`the unpacked archive holds no ${missing}`);
+    // Only the copy this run unpacked is run, in its own folder, never the installed one (w5717).
+    const r = await d.exec(path.join(unpacked, s.exes[0]!), ['--version'], { timeoutMs: 30_000 });
+    const got = r.code === 0 ? s.says(r.stdout) : undefined;
+    if (got !== s.pin.version) throw new Error(`the unpacked ${s.name} says ${got ?? 'nothing'}, not ${s.pin.version}`);
+    const lab = await d.exec('icacls', [unpacked, '/setintegritylevel', '(OI)(CI)low'], { timeoutMs: 30 * 60_000 });
+    if (lab.code !== 0) d.say(`WARNING: ${s.label}: could not label ${unpacked} Low (${(lab.stderr || lab.stdout).trim().slice(-200)}); the daemon labels it at its next start.`);
+    if (fs.existsSync(dir)) {
+      old = path.join(tools, `${s.name}.old-${run}`);
+      try {
+        fs.renameSync(dir, old);
+      } catch (e) {
+        d.say(`${s.label}: the ${s.name} at ${dir} is in use (${(e as NodeJS.ErrnoException).code}); it stays until the next rollout.`);
+        fs.rmSync(stage, { recursive: true, force: true });
+        return undefined;
+      }
+    }
+    fs.renameSync(unpacked, dir);
+    fs.writeFileSync(stampFile, `${JSON.stringify({ version: s.pin.version, archive: want, files: hashes(s, dir) } satisfies Stamp)}\n`);
+    fs.rmSync(stage, { recursive: true, force: true });
+    if (old) fs.rmSync(old, { recursive: true, force: true });
+    d.say(`${s.label}: ${s.pin.version} placed at ${dir} (not used yet, w7004).`);
+    return { dir, status: 'installed' };
+  } catch (e) {
+    // Nothing here may throw (ensureAgentUv and ensureAgentGh never do, w7047 review): what cannot be removed stays for tidyLeftovers.
+    const remove = (p: string) => {
+      try {
+        fs.rmSync(p, { recursive: true, force: true });
+      } catch {
+        // left for the next run's tidy
+      }
+    };
+    remove(stage);
+    // The copy put aside comes back when the new one did not get its place: a machine keeps the tool it had.
+    if (old && !fs.existsSync(dir)) {
+      try {
+        fs.renameSync(old, dir);
+      } catch {
+        // left aside: the next run finds none there and places it again
+      }
+    } else if (old) {
+      // The new copy has its place but no stamp (w7041 review N2): the old one is not kept, and the next run replaces it.
+      remove(old);
+    }
+    d.say(`WARNING: ${s.label}: could not put ${s.pin.version} at ${dir}: ${(e as Error).message}`);
+    return undefined;
+  }
+}
+
+/** Put the pinned uv (uv.exe, uvx.exe) at `<root>\tools\uv`, unless it is there already. Windows only; never throws. */
+export const ensureAgentUv = (root: string, d: AgentUvGhDeps): Promise<AgentUvGhResult | undefined> => ensure(root, d, UV);
+
+/** Put the pinned gh at `<root>\tools\gh` (bin\gh.exe), unless it is there already. Windows only; never throws. */
+export const ensureAgentGh = (root: string, d: AgentUvGhDeps): Promise<AgentUvGhResult | undefined> => ensure(root, d, GH);

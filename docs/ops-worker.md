@@ -75,8 +75,8 @@ To update a machine's worker install, it runs the update there (w613, [worker-in
 daemon; and says what changed and what the portal sees:
 
 ```bash
-ssh m5 'bash -c "$(curl -fsSL https://raw.githubusercontent.com/Final-Factory/ff-factory/<commit>/scripts/worker/install.sh)" -- --update --ref <commit> --root /Users/Shared/ffw'
-ssh beast 'powershell -NoProfile -ExecutionPolicy Bypass -Command "& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Final-Factory/ff-factory/<commit>/scripts/worker/install.ps1))) -Update -Ref <commit> -Root C:\ffw"'
+ssh m5 'bash -c "$(curl -fsSL https://raw.githubusercontent.com/Final-Factory/ff-factory/<commit>/scripts/worker/install.sh)" -- --update --ref <commit> --root /Users/Shared/ffw --machine-config warn'
+ssh beast 'powershell -NoProfile -ExecutionPolicy Bypass -Command "& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Final-Factory/ff-factory/<commit>/scripts/worker/install.ps1))) -Update -Ref <commit> -Root C:\ffw -MachineConfig warn"'
 ```
 
 `<commit>` is the portal's full commit, the `commit` field of `/api/health` (w5516): never `main`, whose head may be code
@@ -108,6 +108,14 @@ machine, by itself ([After a verified deploy](#after-a-verified-deploy-w887)). "
 such call per machine, with no setting named. An update never needs a drain or a wait (w605): it stops only the daemon, and
 the agents in their agent hosts, mid-turn ones included, run on and are adopted by the new daemon
 ([worker-install.md](worker-install.md), "An update does not stop running work").
+
+Every daemon.json switch the installer's update takes (`worker_fence`, `long_runs`, `slot_fence`, `machine_config`, …) is
+a `machine_update` parameter of the same name in snake case, and the portal passes it on by the daemon link and by ssh on
+Windows, macOS and Linux; `server/w7007MachineUpdateSwitches.test.ts` fails when the installer gains a switch the tool
+lacks, or stops passing one on to worker.ts. `machine_config enforce` goes only over the daemon link: only the link's
+update job puts daemon.json back if the new daemon does not come back (machine-config.md, "The recovery"), so with the
+daemon not connected the portal refuses it and runs nothing; `warn` goes by either route. `ops_worker` refuses a parameter it does not know, naming it ("Unrecognized key"), and runs nothing (w7007:
+`machine_config` sent to a portal that did not have it yet was dropped, and the update said "with no setting changed").
 
 **Over the daemon's link first** (w1596, lothsahn: "Yes, move updates and restarts onto the daemon link; drop the SSH
 need"): when the machine's daemon offers it (a worker root install from w1596 on, connected), `machine_update` does not give

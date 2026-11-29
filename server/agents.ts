@@ -1,5 +1,5 @@
 import { newCost, timedCost, type Cost } from './placeCost.ts';
-import { baselineDrift, daemonNodePinLine, driftLine, portalSettings } from '../shared/machineBaseline.ts';
+import { baselineDrift, driftLine, pinnedToolsLine, portalSettings } from '../shared/machineBaseline.ts';
 import { helperBaselineLine } from '../machine/helperBaseline.ts';
 import { driftOutsideConfig, machineConfigFolder, machineHoldsOf, machineConfigLine } from '../shared/machineConfig.ts';
 import { deployLead, deployStayNote, deployWaitLine } from './deployResume.ts';
@@ -111,7 +111,7 @@ import { INBOX_DIR, MAX_ATTACHMENTS, attachmentLine, fmtBytes, playerAttachmentO
 import { MACHINE_ACCOUNT, SECRET_KEYS, dispatcherOwnAccount, dispatcherPoolPerson, machineRunEnv, maskSecret, pinnedDispatcherEnv, poolRunEnv, redactSecrets } from './secrets.ts';
 import { Identity, forLine } from './identity.ts';
 import { crossOwnerLine, DECISION_WORDS_HOURS, DECISION_WORDS_MIN, INVESTIGATE_AT, loopGuards, moveBeforeOf, type MoveBefore, Orchestrators, personsResume, OWNER_LOOP_MESSAGES_PER_HOUR, PERSON_MESSAGE_CHARS, timerFilings, unpushedText } from './orchestrators.ts';
-import { beltFor, DESTRUCTIVE_TOOLS, type BeltRole } from './belts.ts';
+import { beltFor, DESTRUCTIVE_TOOLS, inputSchemaOf, type BeltRole } from './belts.ts';
 import { TurnModels } from './turnModel.ts';
 import { deferredToolsLine, sdkExtras, toolsOf } from './toolManifest.ts';
 import { DEFAULT_WAIT_SECONDS, MAX_SEND_CHARS, MAX_TOOL_FILE_BYTES, MAX_WAIT_SECONDS, RemoteChat, type Progress, type RemoteCaller } from './remoteChat.ts';
@@ -7161,17 +7161,41 @@ A report is for a person who asked for one, and people want very few. File one w
     return { ...s, ...agentQueueFacts(s.id, agentQueueAll(this.machines.allStats())) };
   }
 
-  /** Live agents of a place (a process up or mid-turn), and how many earlier ones there were. */
-  private liveAgents(ids: string[]): { live: SessionInfo[]; earlier: number } {
+  /**
+   * Whether an agent of a place is still at work there (w6993): a process up, mid-turn, a permission open, or a check-in or
+   * queued message that resumes it (w509), and one that still holds its sandbox until the release pass releases it (w656).
+   * In a light agent folder (w5924) the release pass never runs, so a stopped worker's releaseDue and heldSince stay set for
+   * good (holdsSandbox): there it is one not released whose request is still open, its work still in the folder. The rest
+   * are finished: list_sandboxes counts them as "+N stopped earlier" and the page's overview never gets them.
+   */
+  agentAtWork(s: SessionInfo, light: boolean): boolean {
+    if (this.sessions.sessions.get(s.id)?.live || BUSY_STATUS.has(s.status) || s.pendingPermissions.length > 0 || holdsItsPlace(s)) return true;
+    if (!light) return holdsSandbox(s);
+    return !s.placeReleased && !this.workOver(s);
+  }
+
+  /**
+   * w6993 (lothsahn: "We should just display the folder and agents that are doing work or are somehow paused but still have
+   * work in the folder"): a sandbox's agent ids as the page gets them, those at work there only (agentAtWork). Its whole
+   * history is GET /api/machines/<id>/sandboxes/<sb>/sessions, for its own page's tabs.
+   */
+  agentIdsAtWork(sb: Pick<MachineSandbox, 'kind' | 'sessionIds'>): string[] {
+    const light = isLight(sb);
+    return sb.sessionIds.filter((id) => {
+      const s = this.store.sessions.get(id);
+      return !!s && this.agentAtWork(s, light);
+    });
+  }
+
+  /** Live agents of a place (agentAtWork), and how many earlier ones there were. */
+  private liveAgents(ids: string[], light = false): { live: SessionInfo[]; earlier: number } {
     const all = ids.map((id) => this.store.sessions.get(id)).filter((s): s is SessionInfo => !!s);
-    // A stopped agent its check-in or a queued message will resume (w509: Stopped) is listed with the live ones, and so
-    // is one that still holds its sandbox until the release pass releases it (w656).
-    const live = sortAgents(all.filter((s) => this.sessions.sessions.get(s.id)?.live || BUSY_STATUS.has(s.status) || s.pendingPermissions.length > 0 || holdsItsPlace(s) || holdsSandbox(s)));
+    const live = sortAgents(all.filter((s) => this.agentAtWork(s, light)));
     return { live, earlier: all.length - live.length };
   }
 
-  private agentsPart(ids: string[]) {
-    const { live, earlier } = this.liveAgents(ids);
+  private agentsPart(ids: string[], light = false) {
+    const { live, earlier } = this.liveAgents(ids, light);
     const more = earlier ? ` (+${earlier} stopped earlier)` : '';
     return live.length ? `  agents${more}:\n${live.map((s) => this.agentLine(s)).join('\n')}` : `  agents: none live${more}`;
   }
@@ -7836,11 +7860,13 @@ A report is for a person who asked for one, and people want very few. File one w
 
   /** Whether a light folder holds a worker (one that has not left it: released, or its work closed). */
   private lightBusy(sb: MachineSandbox): boolean {
-    return sb.status !== 'ready' || this.sessionsOf(sb.sessionIds).some((s) => occupies(s, !!this.sessions.sessions.get(s.id)?.live));
+    // w6993: at work there (agentAtWork), not occupies: a stopped worker's releaseDue never clears in a light folder, so every
+    // folder read "in use" (beast/agent4, its one worker w5018's stopped, on 2026-11-29).
+    return sb.status !== 'ready' || this.sessionsOf(sb.sessionIds).some((s) => this.agentAtWork(s, true));
   }
 
   private describeLightFolder(m: Machine, sb: MachineSandbox) {
-    return [`- ${m.id}/${sb.id} (light folder${this.lightBusy(sb) ? '' : ', empty: deleted once no open request holds it'}): ${sb.status}; ${sb.path}`, this.agentsPart(sb.sessionIds)].join('\n');
+    return [`- ${m.id}/${sb.id} (light folder${this.lightBusy(sb) ? '' : ', empty: deleted once no open request holds it'}): ${sb.status}; ${sb.path}`, this.agentsPart(sb.sessionIds, true)].join('\n');
   }
 
   /**
@@ -9463,7 +9489,7 @@ ${w.repo ?? ''}
     const all = this.machines.list().map((x) => ({ id: x.id, platform: x.platform, baseline: x.info?.baseline, portal: portalSettings(poolSettingsOf(x)) }));
     const drifts = m.platform ? baselineDrift(all).get(m.platform) : undefined;
     const parts = [
-      daemonNodePinLine(m.platform, m.info?.baseline),
+      pinnedToolsLine(m.platform, m.info?.baseline),
       helperBaselineLine(m.platform, m.info?.baseline?.flags),
       m.platform ? driftLine(m.id, drifts) : undefined,
       // w6949 (warn stage): where the daemon and the portal are off the machine's config, and drift the config does not hold.
@@ -10146,7 +10172,7 @@ ${w.repo ?? ''}
    */
   orchestratorToolDefs(info: SessionInfo) {
     const role = this.orchestrators.ownerOf(info) ? 'personal' : 'dispatcher';
-    return this.orchestratorBelt(info).map((t) => sdkTool(t.name, t.description, t.schema, t.handler, sdkExtras(role, t.name)));
+    return this.orchestratorBelt(info).map((t) => sdkTool(t.name, t.description, inputSchemaOf(t), t.handler, sdkExtras(role, t.name)));
   }
 
   private orchestratorTools(info: SessionInfo) {
@@ -11133,7 +11159,7 @@ The rule for every agent: the ff-agents evidence-gate skill's lessons/whats-in-a
       allowedTools: ['Bash', 'Read', 'Glob', 'Grep', 'Write', 'Edit', 'mcp__portal'],
       disallowedTools: ['WebFetch', 'WebSearch', 'Task', 'Agent', 'Skill', 'NotebookEdit'],
       // No ToolSearch in its tools, so all of its few tools load in every call; the manifest marks them always (w1163).
-      mcpServers: { portal: createSdkMcpServer({ name: 'portal', version: '1.0.0', tools: belt.map((t) => sdkTool(t.name, branded(t.description, this.cfg), t.schema, t.handler, sdkExtras('ops', t.name))) }) },
+      mcpServers: { portal: createSdkMcpServer({ name: 'portal', version: '1.0.0', tools: belt.map((t) => sdkTool(t.name, branded(t.description, this.cfg), inputSchemaOf(t), t.handler, sdkExtras('ops', t.name))) }) },
       settings: { autoMemoryEnabled: false, disableClaudeAiConnectors: true },
       hooks: { PreToolUse: [{ hooks: [opsGuard(undefined, undefined, undefined, (target) => this.machines.sshTargetProblem(target))] }] },
       maxBudgetUsd: OPS_LIMITS.budgetUsd,
