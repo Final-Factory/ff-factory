@@ -1178,9 +1178,10 @@ export class Daemon {
       afterKill: () => this.slots.tick(),
       runs: () => runsIn(this.slots.dir),
     };
-    // w7000: under npm test (scripts/testEnv.ts sets FF_REAL_PROCS=off) no daemon is real, whatever deps a test leaves out: a
-    // test daemon with its machine's id and no root took every worker on BEAST for its own stopped sessions and ended them.
-    const testRun = process.env.FF_REAL_PROCS === 'off';
+    // w7000: in a test no daemon is real, whatever deps a test leaves out: a test daemon with its machine's id and no root took
+    // every worker on BEAST for its own stopped sessions and ended them. npm test sets FF_REAL_PROCS=off (scripts/testEnv.ts);
+    // node --test sets NODE_TEST_CONTEXT in each test file's process, also where testEnv.ts is not loaded (CI, a bare run).
+    const testRun = process.env.FF_REAL_PROCS === 'off' || (!!process.env.NODE_TEST_CONTEXT && process.env.FF_REAL_PROCS !== 'on');
     this.reaper = new UnityReaper(
       reaperDeps ??
         (poolDeps || testRun
