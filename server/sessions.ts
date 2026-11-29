@@ -2466,8 +2466,12 @@ export class SessionManager {
         this.parkOnPool(s, e);
         return uuid;
       }
-      if (!opts.hold) throw e;
-      return queue((e as Error).message, 'machine');
+      // w7018: a stopped worker's machine offline is a machine to wait for (as for a released one, w643): the message is
+      // held and goes when the daemon says hello again, or AWAY_RULES moves the worker once the computer is away past the
+      // grace (w2544). Measured 2026-11-22..29: at least 16 message_agent calls refused so, the dispatcher's and people's.
+      const msg = (e as Error).message;
+      if (!opts.hold && !(s.info.kind === 'worker' && !s.live && OFFLINE.test(msg) && msg.startsWith(`machine ${s.info.machineId} `))) throw e;
+      return queue(msg, 'machine');
     }
   }
 

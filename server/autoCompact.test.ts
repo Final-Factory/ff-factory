@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { SessionManager, setQueryForTesting, type AutoCompaction, type SessionHandle, type TurnEndMeta } from './sessions.ts';
-import { AUTO_COMPACT_DEFAULTS, AutoCompactor, COMPACT_HOLD, COST_TRIGGER_MIN_TOKENS, DISPATCHER_FOCUS, MAX_COMPACT_ATTEMPTS, MIN_TURNS_BETWEEN, PERSONAL_FOCUS, QUIET_COMPACT_DEFAULTS, RETRY_AFTER_MS, autoCompactSettings, compactBlocker, compactionDue, quietWaitMs } from './autoCompact.ts';
+import { COMPACT_FOCUS_CHARS, SessionManager, setQueryForTesting, type AutoCompaction, type SessionHandle, type TurnEndMeta } from './sessions.ts';
+import { AUTO_COMPACT_DEFAULTS, AutoCompactor, COMPACT_HOLD, COST_TRIGGER_MIN_TOKENS, DISPATCHER_FOCUS, withToolNames, MAX_COMPACT_ATTEMPTS, MIN_TURNS_BETWEEN, PERSONAL_FOCUS, QUIET_COMPACT_DEFAULTS, RETRY_AFTER_MS, autoCompactSettings, compactBlocker, compactionDue, quietWaitMs } from './autoCompact.ts';
 import { Store } from './store.ts';
 import type { Config } from './config.ts';
 import type { Requester, SessionInfo } from '../shared/types.ts';
@@ -151,7 +151,7 @@ test('past the threshold, an orchestrator compacts by itself after its turn: one
   say(o.info.id, 'a long one #ctx 60000');
   await until(() => compacted(store, o.info.id).length === 1 && o.info.status === 'idle' && !!o.info.lastCompaction, 'the automatic compaction');
   assert.equal(compactions.length, 1);
-  assert.equal(compactions[0].focus, PERSONAL_FOCUS, "a person's orchestrator keeps its open requests, questions, decisions and ids");
+  assert.equal(compactions[0].focus, withToolNames(PERSONAL_FOCUS, false), "a person's orchestrator keeps its open requests, questions, decisions and ids");
   assert.deepEqual(compactions[0].auto, { trigger: 'tokens', reason: 'the context passed 50,000 tokens' });
   // One line in the chat, when it is done; nothing when it starts.
   assert.deepEqual(systemLines(store, o.info.id).filter((l) => /ompact/.test(l)), ['Compacted: 60,000 → 18,000 tokens (automatically: the context passed 50,000 tokens), in 2 s.']);
@@ -174,7 +174,7 @@ test('the dispatcher gets the same, with its own focus', async (t) => {
   const d = make('dispatcher');
   say(d.info.id, '[intake] five reports #ctx 70000');
   await until(() => compacted(store, d.info.id).length === 1, 'the compaction');
-  assert.equal(compactions[0].focus, DISPATCHER_FOCUS);
+  assert.equal(compactions[0].focus, withToolNames(DISPATCHER_FOCUS, false));
 });
 
 test('a costly turn compacts it once the context is 100k or more', async (t) => {
@@ -233,7 +233,7 @@ test('compact_conversation: the orchestrator asks for it; it runs after the turn
   assert.match(auto.request(o.info.id, 'keep the w530 numbers'), /compacted once this turn ends \(its context is 25,000 tokens now\)/);
   say(o.info.id, 'wrap up');
   await until(() => compacted(store, o.info.id).length === 1, 'the compaction');
-  assert.deepEqual(compactions[0], { focus: 'keep the w530 numbers', auto: { trigger: 'self', reason: 'the orchestrator asked for it' } });
+  assert.deepEqual(compactions[0], { focus: withToolNames('keep the w530 numbers', false), auto: { trigger: 'self', reason: 'the orchestrator asked for it' } });
   assert.match(compacted(store, o.info.id)[0], /\(automatically: the orchestrator asked for it\)/);
   await until(() => o.info.lastCompaction?.trigger === 'self', 'the record');
   assert.throws(() => auto.request(o.info.id), /compacted 0 turn\(s\) ago \(30,000 → 18,000 tokens\)/);
@@ -528,4 +528,18 @@ test('w6191: a stopped compactor arms no retry when the sessions stop after it, 
   await sleep(RETRIES[0] * 5);
   assert.equal(o.info.status, 'stopped', 'no retry started it again');
   assert.equal(o.info.compactOwed?.attempts, 1);
+});
+
+test('w7018: every automatic focus asks the summary for the full tool names, and never makes a focus too long', () => {
+  for (const [f, worker] of [[PERSONAL_FOCUS, false], [DISPATCHER_FOCUS, false]] as const) {
+    assert.doesNotMatch(f, /(?<!mcp__sandboxes__)\blist_work\b/, 'a focus names list_work by its callable name');
+    const out = withToolNames(f, worker);
+    assert.match(out, /mcp__sandboxes__list_work, never a bare list_work/);
+    assert.match(out, /built-in tools \(Read, Grep, Glob, Bash, Edit, Write, ToolSearch\) take no prefix/);
+    assert.ok(out.length <= COMPACT_FOCUS_CHARS, `${out.length} characters`);
+  }
+  assert.match(withToolNames('keep w1', true), /mcp__machine__read_work, never a bare read_work/);
+  assert.equal(withToolNames(withToolNames('keep w1', false), false), withToolNames('keep w1', false), 'added once');
+  const long = 'x'.repeat(COMPACT_FOCUS_CHARS - 10);
+  assert.equal(withToolNames(long, false), long, 'a focus near the limit goes as it is');
 });
