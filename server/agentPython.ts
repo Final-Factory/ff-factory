@@ -94,6 +94,42 @@ export function pinnedAgentPython(
   return isFile(path.join(bin, 'python3')) ? bin : no(`no file at ${path.join(bin, 'python3')}`);
 }
 
+/**
+ * w7004 step 6d: the daemon's one decision on the agents' python folder. A hit is kept for good; a miss is looked at again
+ * when asked for a minute or more later (an update restarts the daemon before its tools step places the python), on a
+ * monotonic clock so a wall-clock step back cannot stop it. A miss that turns into a hit calls lateHit, which rewrites
+ * what was written from the miss (the Mac and Linux `python` shim). The miss is logged once, the hit when found.
+ */
+export function agentPythonLookup(
+  find: (why: (w: string) => void) => string | undefined,
+  d: { now?: () => number; log?: (line: string) => void; lateHit?: (dir: string) => void; recheckMs?: number } = {},
+): () => string | undefined {
+  const now = d.now ?? (() => performance.now());
+  const recheckMs = d.recheckMs ?? 60_000;
+  let memo: string | null | undefined;
+  let missAt = 0;
+  return () => {
+    if (memo === undefined || (memo === null && now() - missAt >= recheckMs)) {
+      let why = 'not found';
+      const found = find((w) => (why = w));
+      const before = memo;
+      memo = found ?? null;
+      missAt = now();
+      if (found) {
+        d.log?.(`python: agents run the pinned python ${DAEMON_PYTHON.version} in ${found} (w7004)`);
+        if (before === null) {
+          try {
+            d.lateHit?.(found);
+          } catch (e) {
+            d.log?.(`python: rewriting the python shim for the pinned python failed (${(e as Error).message}); the next start writes it`);
+          }
+        }
+      } else if (before === undefined) d.log?.(`python: the agents' pinned python is not placed here yet (${why}); keeping the python on PATH, looking again each minute it is asked for`);
+    }
+    return memo ?? undefined;
+  };
+}
+
 function runUvDefault(uv: string, args: string[], env: NodeJS.ProcessEnv): Promise<Ran> {
   return new Promise((resolve) => {
     execFile(uv, args, { encoding: 'utf8', timeout: 15 * 60_000, windowsHide: true, env, maxBuffer: 16 * 1024 * 1024 }, (e, stdout, stderr) => {
