@@ -28,7 +28,7 @@ import {
   type RunnerEnvState,
 } from '../machine/runnerEnv.ts';
 import { COOLDOWN_MS } from '../machine/runnerUnits.ts';
-import { HEALS_PER_DAY, HEAL_WINDOW_MS, type RunnerHealMode, runnerHealMode } from '../machine/runnerHeal.ts';
+import { HEALS_PER_DAY, HEAL_WINDOW_MS, type RunnerHealMode, runnerEnvHealLine, runnerHealMode } from '../machine/runnerHeal.ts';
 
 test('runnerEnvTempDir: _tmp inside ffw, runner-tmp/<folder> outside, Windows paths case-insensitive and native', () => {
   assert.equal(runnerEnvTempDir('V:\\ffw\\ffu-runners\\ffu-lothdesktop-1', 'V:\\ffw', 'win32'), 'V:\\ffw\\ffu-runners\\ffu-lothdesktop-1\\_tmp');
@@ -469,6 +469,14 @@ test('RunnerEnv: a failed write is said once and nothing is restarted; a failing
 });
 
 // w7013: a later mismatch after the one restart is a heal (machine/runnerHeal.ts)
+
+test('runnerEnvHealLine: the start-up line names the mode the heal will use, every value', () => {
+  assert.equal(runnerEnvHealLine('enforce'), 'runner env heal: enforce (w7013)');
+  assert.equal(runnerEnvHealLine('off'), 'runner env heal: off (w7013)');
+  assert.equal(runnerEnvHealLine('warn'), 'runner env heal: warn (w7013)');
+  assert.equal(runnerEnvHealLine(undefined), 'runner env heal: warn (the default: daemon.json has no runnerEnvHeal) (w7013)');
+  assert.equal(runnerEnvHealLine('ENFORCE'), 'runner env heal: warn (daemon.json runnerEnvHeal "ENFORCE" is not off, warn or enforce) (w7013)');
+});
 
 test('runnerHealMode: only "off" and "enforce" are taken as given; unset or anything else is "warn"', () => {
   assert.equal(runnerHealMode('off'), 'off');

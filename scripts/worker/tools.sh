@@ -51,6 +51,8 @@ ff_node_asset() { # [os arch] -> "<tarball> <sha256>", or nothing on a computer 
   esac
 }
 FF_PYTHON_VERSION=3.13.17
+# How long an older agents' python stays after a re-pin (ff_pinned_prune GRACE): agents run it from their own PATH.
+FF_AGENT_PYTHON_GRACE=${FF_AGENT_PYTHON_GRACE:-604800}
 FF_PYTHON_BUILD=20261021
 # python-build-standalone's install_only builds of CPython 3.13.17 (the version the Windows install pins, server/
 # daemonPythonPin.ts DAEMON_PYTHON), release 20261021's SHA256SUMS, fetched 2026-11-28 (w6923); the darwin-arm64 tarball was
@@ -199,11 +201,21 @@ ff_dir_in_use() { # dir
 # w6937 (review r403): once the pinned copy is there and checked, the copies of other versions beside it go (a re-pin left
 # them on disk). Only a folder the installer placed (.ff-pinned) goes, and not one ff_dir_in_use counts as in use: the
 # running daemon's own node, and a folder on the daemon's PATH, stay until the next update after its reload.
-ff_pinned_prune() { # label dir version
-  local label=$1 dir=$2 version=$3 parent base prefix f
+# GRACE (seconds, optional): for a folder agents run from their own PATH, which ff_dir_in_use cannot see (the agents'
+# python, w7110 review): the first update that finds another version marks it .ff-retired, and only one GRACE after that
+# mark removes it, so an agent started before the re-pin keeps its python until it has long finished. A GRACE that is not
+# a number counts as 7 days, never as none; the current folder's mark is cleared (a pin rolled back to a retired version
+# must not carry an old mark to the next re-pin), and a mark in the future counts as now (w7119 review). Both are read as
+# base 10 with at most 9 (grace) or 12 (mark) digits: a leading 0 then 8 or 9 is no octal error, which would end the
+# installer's whole tools block past `|| true`, and no value overflows 64 bits (w7127 review).
+ff_pinned_prune() { # label dir version [grace]
+  local label=$1 dir=$2 version=$3 grace=${4:-0} parent base prefix f since now
   parent=$(dirname "$dir") base=$(basename "$dir")
   prefix=${base%"$version"}
   [ "$prefix" != "$base" ] || return 0
+  case "$grace" in '' | *[!0-9]* | ??????????*) grace=604800 ;; esac
+  grace=$((10#$grace))
+  if [ "$grace" -gt 0 ] && [ -f "$dir/.ff-retired" ]; then rm -f "$dir/.ff-retired"; fi
   for f in "$parent/$prefix"*; do
     [ -d "$f" ] && [ ! -L "$f" ] || continue
     [ "$f" != "$dir" ] || continue
@@ -212,6 +224,17 @@ ff_pinned_prune() { # label dir version
     if ff_dir_in_use "$f"; then
       ff_say "$label: $f (another version) is in use by a running process; the next update removes it."
       continue
+    fi
+    if [ "$grace" -gt 0 ]; then
+      now=$(date +%s)
+      since=$(cat "$f/.ff-retired" 2>/dev/null) || since=''
+      case "$since" in '' | *[!0-9]* | ?????????????*)
+        printf '%s\n' "$now" >"$f/.ff-retired" && ff_say "$label: $f (another version) is retired; an update $((grace / 86400)) days on removes it."
+        continue ;;
+      esac
+      since=$((10#$since))
+      if [ "$since" -gt "$now" ]; then printf '%s\n' "$now" >"$f/.ff-retired"; continue; fi
+      if [ $((now - since)) -lt "$grace" ]; then continue; fi
     fi
     rm -rf "$f" && ff_say "$label: removed $f (another version)."
   done
@@ -360,6 +383,76 @@ ff_place_gh() { # root
   ff_place_pinned_tool 'Pinned gh' "$(ff_gh_dir "$root")" "$root/daemon/gh-package" "$archive" "$sha" "$base/$archive" "$inner" ff_check_gh "$FF_GH_VERSION"
 }
 
+ff_agent_python_dir() { printf '%s/daemon/agent-python-%s' "${1%/}" "$FF_PYTHON_VERSION"; }
+ff_check_agent_python() { # dir -> prints its version; 0 if it is the pinned one with ssl, sqlite3 and uv's EXTERNALLY-MANAGED
+  local v
+  v=$("$1/bin/python3" -I -c 'import ssl, sqlite3, sys, sysconfig, os; assert os.path.isfile(os.path.join(sysconfig.get_paths()["stdlib"], "EXTERNALLY-MANAGED")); print("%d.%d.%d" % sys.version_info[:3])' 2>/dev/null) || v=''
+  printf '%s' "$v"
+  [ "$v" = "$FF_PYTHON_VERSION" ]
+}
+# The agents' python in ROOT (w7004 step 6, server/agentPython.ts): the daemon's version, a copy of its own at
+# <daemon>/agent-python-<version>, put there by the pinned uv (`uv python install`, which checks the download against the
+# SHA-256 built into that uv), never by hand. Its stage keeps uv's cache, temp and config inside it, and every other UV_
+# setting of the computer is dropped. 0 with it at <dir>/bin/python3, 1 when it is not there (agents keep the python on
+# PATH). The daemon puts <dir>/bin on agents' PATH.
+ff_place_agent_python() { # root
+  local root=${1%/} label="Agents' python" dir uvdir now stage built aside='' got places=1
+  local -a unset=()
+  dir=$(ff_agent_python_dir "$root")
+  uvdir=$(ff_uv_dir "$root")
+  # A dry or no-place run moves and removes nothing (w7107 review), as ff_place_pinned_tool.
+  if [ "${FF_TOOLS_DRY:-0}" = 1 ] || [ "${FF_TOOLS_NO_PLACE:-0}" = 1 ]; then places=0; fi
+  if [ "$places" = 1 ]; then ff_pinned_tidy "$label" "$dir" "$root/daemon/agent-python-package" "$FF_PYTHON_VERSION"; fi
+  if ff_check_agent_python "$dir" >/dev/null; then
+    ff_say "$label: $FF_PYTHON_VERSION at $dir (kept)."
+    if [ "$places" = 1 ]; then ff_pinned_prune "$label" "$dir" "$FF_PYTHON_VERSION" "$FF_AGENT_PYTHON_GRACE" || true; fi
+    return 0
+  fi
+  if [ "${FF_TOOLS_DRY:-0}" = 1 ]; then ff_say "$label: would put $FF_PYTHON_VERSION at $dir."; return 1; fi
+  if [ "${FF_TOOLS_NO_PLACE:-0}" = 1 ]; then ff_say "$label: none at $dir yet (this run places none); agents keep the python on PATH."; return 1; fi
+  ff_check_uv "$uvdir" >/dev/null || { ff_say "WARNING: $label: not placed, since the pinned uv that installs it is not at $uvdir; agents keep the python on PATH."; return 1; }
+  now=$(date +%s)
+  stage="$dir-$now.part"
+  mkdir -p "$stage/install" || { ff_say "WARNING: $label: could not make $stage; agents keep the python on PATH, and the next update tries again."; return 1; }
+  while IFS='=' read -r k _; do case "$k" in UV_* | PYTHON*) unset+=(-u "$k") ;; esac; done < <(env)
+  if ! env ${unset[@]+"${unset[@]}"} UV_PYTHON_INSTALL_DIR="$stage/install" UV_CACHE_DIR="$stage/cache" UV_NO_CONFIG=1 UV_PYTHON_DOWNLOADS=manual TMPDIR="$stage" \
+    "$uvdir/uv" python install "$FF_PYTHON_VERSION" --no-bin >"$stage/uv.log" 2>&1; then
+    got=$(tail -c 300 "$stage/uv.log")
+    rm -rf "$stage"
+    ff_say "WARNING: $label: uv python install $FF_PYTHON_VERSION failed ($got); agents keep the python on PATH, and the next update tries again."
+    return 1
+  fi
+  built=''
+  for f in "$stage/install/cpython-$FF_PYTHON_VERSION-"*; do [ -d "$f" ] && [ ! -L "$f" ] && built=$f; done
+  if [ -z "$built" ] || ! mv "$built" "$stage/python"; then
+    rm -rf "$stage"
+    ff_say "WARNING: $label: uv left no cpython-$FF_PYTHON_VERSION folder; agents keep the python on PATH, and the next update tries again."
+    return 1
+  fi
+  got=$(ff_check_agent_python "$stage/python") || {
+    rm -rf "$stage"
+    ff_say "WARNING: $label: the placed copy says ${got:-nothing}, not $FF_PYTHON_VERSION with ssl, sqlite3 and EXTERNALLY-MANAGED; agents keep the python on PATH."
+    return 1
+  }
+  # Marks it as the installer's, so a later re-pin's ff_pinned_prune removes it (w7107 review).
+  printf '%s\n' "$FF_PYTHON_VERSION" >"$stage/python/.ff-pinned"
+  if [ -e "$dir" ] || [ -L "$dir" ]; then
+    aside="$dir.old-$now"
+    mv "$dir" "$aside" || { rm -rf "$stage"; ff_say "WARNING: $label: $dir is not the pinned $FF_PYTHON_VERSION and could not be put aside; it stays as it is."; return 1; }
+  fi
+  if ! mv "$stage/python" "$dir"; then
+    if [ -n "$aside" ]; then mv "$aside" "$dir"; fi
+    rm -rf "$stage"
+    ff_say "WARNING: $label: could not put $FF_PYTHON_VERSION at $dir; agents keep the python on PATH, and the next update tries again."
+    return 1
+  fi
+  rm -rf "$stage"
+  if [ -n "$aside" ]; then rm -rf "$aside"; fi
+  ff_say "$label: $FF_PYTHON_VERSION put at $dir."
+  ff_pinned_prune "$label" "$dir" "$FF_PYTHON_VERSION" "$FF_AGENT_PYTHON_GRACE" || true
+  return 0
+}
+
 # Every pinned tool in ROOT, for worker.ts (an update over the daemon's link runs worker.ts, not this installer): never fails.
 ff_place_pinned() { # root
   ff_place_node "$1" || true
@@ -367,6 +460,7 @@ ff_place_pinned() { # root
   ff_place_lfs "$1" || true
   ff_place_uv "$1" || true
   ff_place_gh "$1" || true
+  ff_place_agent_python "$1" || true
 }
 ff_git_ok() {
   local v
@@ -414,6 +508,8 @@ ff_tools() { # root
   # uv and gh (w7004 step 2): placed, never put on PATH, and a failure only warns (ff_place_pinned_tool says why).
   ff_place_uv "$root" || true
   ff_place_gh "$root" || true
+  # The agents' python (w7004 step 6), through the pinned uv just placed: on agents' PATH, never the daemon's; a failure only warns.
+  ff_place_agent_python "$root" || true
   if ! git lfs version >/dev/null 2>&1; then
     if [ "${FF_TOOLS_DRY:-0}" != 1 ] && ff_brew_offer git-lfs git-lfs && git lfs version >/dev/null 2>&1; then ff_say 'git-lfs: installed now.'
     else missing+=("git-lfs ($([ "$linux" = 1 ] && echo 'sudo apt install git-lfs' || echo 'brew install git-lfs'))"); fi

@@ -2,7 +2,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { flatten, normPath, pathSpellings, shellWords, spellingsRegex, splitShell, GIT_READ_ONLY } from './mainCloneGuard.ts';
 import { DAEMON_NODE_FOLDER } from './agentNodePin.ts';
-import { DAEMON_PYTHON_FOLDER } from './daemonPythonPin.ts';
+import { AGENT_PYTHON_FOLDER, DAEMON_PYTHON_FOLDER } from './daemonPythonPin.ts';
 import { DAEMON_GIT_LFS_FOLDER } from './gitLfsPin.ts';
 import { DAEMON_GH_FOLDER, DAEMON_UV_FOLDER } from './uvGhPin.ts';
 import { globBase, mayList, readProblem, realReadFs, type ReadCtx, type ReadFs, type SecretRules } from './secretGuard.ts';
@@ -74,9 +74,10 @@ export const HOST_READ_ALLOW = ['devdrive.json', 'moved.json'];
  * starts it for pr_evidence.py (machine/evidenceGate.ts trustedPython), for the same reason.
  * The pinned git-lfs of a Mac or Linux install (w6924, server/gitLfsPin.ts): first on the daemon's PATH, so a worker's git
  * runs it for every LFS file.
- * The pinned uv and gh of a Mac or Linux install (w7004, server/uvGhPin.ts): agents will run them.
+ * The pinned uv and gh of a Mac or Linux install (w7004, server/uvGhPin.ts), and the agents' python (w7004 step 6,
+ * server/agentPython.ts): agents run them.
  */
-export const FENCE_READ_ALLOW = [...DAEMON_READ_ALLOW.filter((p) => !p.startsWith('update/')), 'update', 'gh-app/bin', 'unity-mcp', 'rpc', DAEMON_NODE_FOLDER, DAEMON_PYTHON_FOLDER, DAEMON_GIT_LFS_FOLDER, DAEMON_UV_FOLDER, DAEMON_GH_FOLDER];
+export const FENCE_READ_ALLOW = [...DAEMON_READ_ALLOW.filter((p) => !p.startsWith('update/')), 'update', 'gh-app/bin', 'unity-mcp', 'rpc', DAEMON_NODE_FOLDER, DAEMON_PYTHON_FOLDER, DAEMON_GIT_LFS_FOLDER, DAEMON_UV_FOLDER, DAEMON_GH_FOLDER, AGENT_PYTHON_FOLDER];
 
 /**
  * w5957 (N5): the files in FENCE_READ_ALLOW must keep their give-back when the daemon rewrites them. A Landlock grant is by

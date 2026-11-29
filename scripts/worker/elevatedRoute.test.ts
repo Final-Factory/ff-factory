@@ -91,8 +91,11 @@ test('w7036: arguments are quoted as CommandLineToArgvW reads them', () => {
 test('w7036: the recovery FFW_ELEVATED_ROUTE=old is the launch before w7036, exactly', () => {
   assert.equal(routeMode('old'), 'old');
   assert.equal(routeMode('enforce'), 'enforce');
-  assert.equal(routeMode(undefined), 'warn');
-  assert.equal(routeMode('anything'), 'warn');
+  // w7049: enforce is the default; only old and warn (the recoveries) turn it off.
+  assert.equal(routeMode('warn'), 'warn');
+  assert.equal(routeMode(undefined), 'enforce');
+  assert.equal(routeMode(''), 'enforce');
+  assert.equal(routeMode('anything'), 'enforce');
   const p = elevatedPlan(input({ mode: 'old', execArgv: ['--no-warnings'], hashWarn: true }));
   assert.equal(p.exe, 'C:\\Program Files\\nodejs\\node.exe');
   const file = 'C:\\Users\\Loth\\AppData\\Local\\Temp\\ff-worker-elevated-4242-abcd1234.json';
@@ -106,7 +109,7 @@ test('w7036: no SID or a line too long: the old route with a WARNING (warn only)
   const noSid = elevatedPlan(input({ userSid: undefined }));
   assert.equal(noSid.dir, undefined);
   assert.match(noSid.warnings[0], /^WARNING: protected elevated launch \(w7036, warn only\): could not read this account's SID/);
-  assert.throws(() => elevatedPlan(input({ userSid: 'not-a-sid', mode: 'enforce' })), /refused the elevated launch \(w7036, FFW_ELEVATED_ROUTE=enforce\)/);
+  assert.throws(() => elevatedPlan(input({ userSid: 'not-a-sid', mode: 'enforce' })), /refused the elevated launch \(w7036, enforce: the default since w7049/);
   // Random, so the stub's compression cannot shrink it.
   const long = 'D:\\' + crypto.randomBytes(9000).toString('hex');
   const big = elevatedPlan(input({ root: long }));

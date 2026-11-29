@@ -41,13 +41,14 @@ import { readJsonDurable as readJsonFile } from '../../server/durable.ts';
 import { publishAgentTools } from '../../server/agentTools.ts';
 import { agentGitDir, ensureAgentGit } from '../../server/agentGit.ts';
 import { ensureAgentGh, ensureAgentUv } from '../../server/agentUvGh.ts';
+import { ensureAgentPython } from '../../server/agentPython.ts';
 import { gitFence, gitFenceEnv, isGit, REFUSED_EXIT, refusedStderr } from '../../server/safeGit.ts';
 import { daemonNodePinLine } from '../../shared/machineBaseline.ts';
 import { pathWithFirst, pinnedLfsDir, pinnedNode, placePinnedTools, toolsOnlyRoot, withoutGonePinned } from './unixTools.ts';
 import { leftoverAside, processesNaming, putOldInstallBack, setOldInstallAside } from './reinstallPosix.ts';
 import { helperDrift, helperDriftLine, helperHealSetting, readHealRecord, readHelperBaseline, readUnixHelpers, unityEditors, type HelperHealSetting } from '../../machine/helperBaseline.ts';
 import { machineConfigWriters, repairMachineConfigWriters } from '../../machine/machineConfigWriters.ts';
-import { dropDaemonJsonBefore, keepDaemonJsonBefore, machineConfigOwnerProblem, readMachineConfigFile, readMachineConfigReport, writeMachineConfigFile } from '../../machine/machineConfig.ts';
+import { dropDaemonJsonBefore, keepDaemonJsonBefore, MachineConfigRaced, machineConfigOwnerProblem, readMachineConfigFile, readMachineConfigReport, writeMachineConfigFile } from '../../machine/machineConfig.ts';
 import { convergeDaemonConfig, machineConfigAfter, machineConfigMode, parseMachineConfig, machineConfigPath, machineConfigUpdateLine, workerFenceOf, type MachineConfigConverge, type MachineConfigMode } from '../../shared/machineConfig.ts';
 import { NODE_GROUP, agentNodeDir, agentNodeExe, ensureAgentNode, ensureDaemonNode, firewallCheckScript, parseFirewallCheck } from '../../server/agentNode.ts';
 import { ensureDaemonPython } from '../../server/daemonPython.ts';
@@ -57,7 +58,8 @@ import { ELEVATE_PS, ELEVATE_STRICT_PS } from './elevate.ts';
 import { elevatedFromFile, runElevatedSteps } from './elevatedRun.ts';
 import { elevatedPlan, readElevatedLogs, REFUSED_EXIT as ELEVATED_REFUSED, routeMode, sidFromWhoami } from './elevatedRoute.ts';
 import { clearHealRecord, clearHelperAsk, healNote, helperAskDecision, helperHealDecision, noteHealDeclined, noteHelperDeclined, readHelperAsks, warnHoldsFirewall } from './helperAsks.ts';
-import { READ_LOG_TASK } from '../../machine/readLog.ts';
+import { MAC_READ_LOG_DIR, MAC_READ_LOG_LABEL, MAC_READ_LOG_PLIST, READ_LOG_TASK } from '../../machine/readLog.ts';
+import { MAC_FDA_NOTE, haveTty, macReadLogCommand, macReadLogThere, runMacReadLogStep } from './readLogDaemon.ts';
 import { elevatedTools, readLogTaskReadPs, readLogTaskVerdict, stepEnv, systemDirectory } from './readLogTask.ts';
 
 export const LAYOUT_VERSION = 1;
@@ -119,7 +121,7 @@ export const anchorOf = (m: Pick<Manifest, 'devDrive'> | undefined) => (m?.devDr
 
 /** What the uninstall removes besides the root, recorded as the install makes it. */
 export interface OutsideItem {
-  kind: 'task' | 'launchagent' | 'systemd-unit' | 'firewall-group' | 'file' | 'authorized-key' | 'dev-drive' | 'read-log-task';
+  kind: 'task' | 'launchagent' | 'systemd-unit' | 'firewall-group' | 'file' | 'authorized-key' | 'dev-drive' | 'read-log-task' | 'read-log-daemon';
   name: string;
   /** authorized-key: the key's base64 (the lines the uninstall removes). */
   note?: string;
@@ -367,6 +369,7 @@ export function parseArgs(argv: string[]): { cmd: string; opts: Record<string, s
 
 const isWin = process.platform === 'win32';
 const isLinux = process.platform === 'linux';
+const isMac = process.platform === 'darwin';
 /** What runs the daemon here, for sentences: "the X task", "the X LaunchAgent", "the X systemd user service". */
 const serviceNoun = (service: string) => (isWin ? `the ${service} task` : isLinux ? `the ${service} systemd user service` : `the ${service} LaunchAgent`);
 const say = (line: string) => console.log(line);
@@ -1821,8 +1824,10 @@ async function elevatedSteps(steps: ElevatedStep[], o: { root?: string; timeoutM
 /**
  * The elevated launch from a process that is not elevated (one UAC prompt). w7036: by default the protected route
  * (elevatedRoute.ts): Windows PowerShell from System32 with its program on its command line copies node.exe and the code
- * into an Administrators-only folder, checks their hashes, and runs them from there. FFW_ELEVATED_ROUTE=old (the
- * recovery, over the portal's ssh) is the launch before w7036; =enforce refuses what warn-only lets through.
+ * into an Administrators-only folder, checks their hashes, and runs them from there. Enforce is the default (w7049): a
+ * folder or copy that fails its check is refused and nothing runs. FFW_ELEVATED_ROUTE=warn falls back with a WARNING;
+ * =old is the launch before w7036. Both are recoveries for a launch that is not elevated; an elevated caller never comes
+ * here (elevatedSteps runs the steps itself).
  * Exported for the Windows job's end-to-end test (elevate.test.ts).
  */
 export async function launchElevated(steps: ElevatedStep[], o: { tag?: string; root?: string; timeoutMs?: number; strict?: boolean; env?: NodeJS.ProcessEnv } = {}): Promise<string> {
@@ -1849,7 +1854,7 @@ export async function launchElevated(steps: ElevatedStep[], o: { tag?: string; r
     // Every log that holds text, the protected folder's first (the account may read it there, not write it).
     const logs = readElevatedLogs(plan.logs);
     const text = [...plan.warnings, logs.text].join('\n');
-    if (code === ELEVATED_REFUSED) throw new Error(`the protected elevated launch refused (w7036, FFW_ELEVATED_ROUTE=enforce): ${(text || out).trim().slice(-600)}`);
+    if (code === ELEVATED_REFUSED) throw new Error(`the protected elevated launch refused (w7036, enforce by default since w7049; FFW_ELEVATED_ROUTE=old or warn is the recovery): ${(text || out).trim().slice(-600)}`);
     if (code !== 0) throw new Error(`the administrator step failed or was declined (${code}): ${(text || out).trim().slice(-600)}`);
     // w6665: every step writes its log; an empty one under strict means the elevated half never ran.
     if (o.strict && !logs.found) throw new Error(`the administrator step did not run (no log): ${out.trim().slice(-600)}`);
@@ -2307,6 +2312,9 @@ export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'pre
     noteOutside(m, { kind: 'file', name: cfg, note: 'the slot root for scripts outside the daemon' });
     writeManifest(l.root, m);
   }
+  // w7024: the read log's root helper, the Mac's one administrator step (sudo), the same on every Mac. One per Mac (its label
+  // and socket are fixed): a second instance or a test install leaves it to the main one.
+  if (isMac && !o.firewallSuffix && !o.noCleanup) macReadLogStep(l, m);
 
   if (o.owner) await giveRoot(l, o.owner);
 
@@ -2337,7 +2345,7 @@ export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'pre
   }
   if (online) {
     // Only an install seen through writes the file (seeding one where there was none), as an update does.
-    if (mc) for (const line of await machineConfigWrite(mc.file, mc.converge, JSON.parse(fs.readFileSync(path.join(l.daemon, 'daemon.json'), 'utf8')), o.owner ? { owner: o.owner } : {})) say(line);
+    if (mc) for (const line of await machineConfigWrite(mc.file, mc.converge, JSON.parse(fs.readFileSync(path.join(l.daemon, 'daemon.json'), 'utf8')), o.owner ? { owner: o.owner, trustedSids: await machineConfigTrustedSids(undefined, o.owner) } : {})) say(line);
     await nightlyTaskCheck(l);
     summary(l, m);
     return true;
@@ -2878,6 +2886,28 @@ async function updateSource(l: Layout, f: UpdateFlags, portalUrl: string): Promi
 }
 
 /** Windows: the user the daemon's task runs as (its principal), as icacls takes it (a SID as *S-1-...), or undefined. */
+/**
+ * w7080: the SID of an --owner account (`*S-1-…`, a bare SID, or an account name translated on Windows), so the machine
+ * config's owner check trusts the file the run gives that account (w7002 re-review P1-A); [] when there is none or it
+ * does not translate (the check then names that owner, which is what it did before). Exported for tests.
+ */
+export async function ownerSids(owner: string | undefined, platform: NodeJS.Platform = process.platform): Promise<string[]> {
+  if (!owner) return [];
+  const bare = owner.replace(/^\*/, '');
+  if (/^S-1-[\d-]+$/.test(bare)) return [bare];
+  if (platform !== 'win32') return [];
+  const out = (await ps('reading the owner\'s SID', `(New-Object System.Security.Principal.NTAccount(${win.psq(owner)})).Translate([System.Security.Principal.SecurityIdentifier]).Value`).catch(() => '')).trim();
+  return /^S-1-[\d-]+$/.test(out) ? [out] : [];
+}
+
+/**
+ * w7080: the SIDs the machine config's owner check trusts besides Administrators and SYSTEM: the task's user an elevated
+ * update gives its files to, else the --owner account's (ownerSids). Exported for tests.
+ */
+export async function machineConfigTrustedSids(taskSid: string | undefined, owner: string | undefined, platform: NodeJS.Platform = process.platform): Promise<string[]> {
+  return taskSid ? [taskSid] : ownerSids(owner, platform);
+}
+
 async function taskUser(service: string): Promise<{ owner: string; sid?: string } | undefined> {
   const out = (await ps('reading the daemon task\'s user', `$t = Get-ScheduledTask -TaskName ${win.psq(win.taskName({ task: service }))} -ErrorAction SilentlyContinue\nif ($t) { [string]$t.Principal.UserId }\n`).catch(() => '')).trim();
   if (!out) return undefined;
@@ -3122,7 +3152,9 @@ export async function update(root: string, f: UpdateFlags): Promise<boolean> {
   // w6949's enforce stage: the machine config's chosen keys over daemon.json's before the flags (so a flag still wins), or
   // held with daemon.json as it was when the file cannot be trusted. A kept copy is only ever this update's.
   dropDaemonJsonBefore(configFile);
-  const mc = await machineConfigBefore(config, f, m.machineId, { trustedSids: taskSid ? [taskSid] : [] });
+  // w7080: an --owner account is trusted like the task's user it stands for.
+  const trusted = await machineConfigTrustedSids(taskSid, owner);
+  const mc = await machineConfigBefore(config, f, m.machineId, { trustedSids: trusted });
   for (const line of machineConfigBeforeLines(mc)) say(line);
   if (mc.converge.changed.length) keepDaemonJsonBefore(configFile);
   const o = planUpdate(l.root, m, mc.converge.daemon, token, { ...f, absoluteWorktrees: rel === 'false', ...(owner ? { owner } : {}) });
@@ -3196,7 +3228,7 @@ export async function update(root: string, f: UpdateFlags): Promise<boolean> {
   await helperBaselineReport(l, readManifest(l.root) ?? m, helperHealSetting(after.helperHeal));
   // Only an update seen through writes the file: one the put-back undoes leaves it as it was, with the daemon.json kept.
   if (ok) {
-    for (const line of await machineConfigWrite(mc.file, mc.converge, after, { trustedSids: taskSid ? [taskSid] : [], ...(owner ? { owner } : {}) })) say(line);
+    for (const line of await machineConfigWrite(mc.file, mc.converge, after, { trustedSids: trusted, ...(owner ? { owner } : {}) })) say(line);
     dropDaemonJsonBefore(configFile);
   }
   machineConfigSay(l);
@@ -3269,6 +3301,9 @@ export async function tools(root: string, ownerFlag?: string): Promise<number> {
   for (const placed of [await ensureAgentUv(l.root, { exec, say, platform: process.platform }), await ensureAgentGh(l.root, { exec, say, platform: process.platform })]) {
     if (placed?.status === 'installed' && owner) await giveTo(owner, [placed.dir]).catch((e) => say(`WARNING: could not give ${placed.dir} to ${owner}: ${(e as Error).message}`));
   }
+  // w7004 step 6: the agents' python (server/agentPython.ts), through the pinned uv just placed; a WARNING when it cannot be.
+  const py = await ensureAgentPython(l.root, { exec, say, platform: process.platform });
+  if (py?.status === 'installed' && owner) await giveTo(owner, [py.dir]).catch((e) => say(`WARNING: could not give ${py.dir} to ${owner}: ${(e as Error).message}`));
   // w6913: every Windows worker's rules are checked, whatever root.json remembers; a test install (isTestInstall, as
   // planUpdate keeps it) only the groups it made, so a test root never makes a person's PC's live groups.
   if (isWin && (m.outside.some((x) => x.kind === 'firewall-group') || (!m.firewallSuffix && !testInstall && heal === 'on'))) await firewallRepair(l, m, heal);
@@ -3315,6 +3350,34 @@ async function helperDriftNow(l: Layout, m: Manifest, keyPlaced = false, readLog
   }
 }
 
+/** The note root.json keeps for the Mac's read-log helper (w7024). */
+const MAC_READ_LOG_NOTE = `the read log's root helper (w7024, warn only): the LaunchDaemon ${MAC_READ_LOG_LABEL}, /Library/LaunchDaemons/${MAC_READ_LOG_LABEL}.plist, running ${MAC_READ_LOG_DIR}/bin/ffreadlog-* (a folder only root can write) for this account's daemon`;
+
+/**
+ * w7024: the Mac's read-log helper. Built and registered when this code's build of it is not there yet (an install, or an
+ * update with a new helper), by sudo on this terminal; an update with no terminal (over the daemon's link) says the command
+ * that does it instead, and changes nothing. Never throws: the install goes on without it.
+ */
+function macReadLogStep(l: Layout, m: Manifest): void {
+  const record = () => {
+    noteOutside(m, { kind: 'read-log-daemon', name: MAC_READ_LOG_LABEL, note: MAC_READ_LOG_NOTE });
+    writeManifest(l.root, m);
+  };
+  if (macReadLogThere(m.service)) return record();
+  const cmd = macReadLogCommand(process.execPath, path.join(l.src, 'scripts', 'worker', 'worker.ts'), l.root);
+  if (!haveTty()) return say(`The read log's root helper (w7024, warn only) is not installed or not current; it needs this Mac's administrator password, so run in Terminal: ${cmd}`);
+  say("The read log's root helper (w7024, warn only: it records what workers open outside the root and blocks nothing): building it as root (sudo asks for this Mac's password)...");
+  let why: string | undefined;
+  try {
+    why = runMacReadLogStep('install', m.service);
+  } catch (e) {
+    why = (e as Error).message;
+  }
+  if (why || !macReadLogThere(m.service)) return say(`WARNING: the read log's root helper was not installed (${why ?? 'it is not there after the step'}); the install carries on without it. Run later: ${cmd}`);
+  record();
+  say(`The read log's root helper runs. Once on this Mac, ${MAC_FDA_NOTE}.`);
+}
+
 /**
  * w6599: whether the installer's FFFactoryReadLog task is registered. w7091 (w7085 L3): not by its name alone, which any
  * account may register a task of: it must run as SYSTEM from the admin-only folder (readLogTaskVerdict). Read unelevated
@@ -3356,7 +3419,7 @@ export async function machineConfigBefore(config: Record<string, unknown>, f: { 
 export async function installMachineConfig(o: InstallOptions, id: string, x: { platform?: NodeJS.Platform; l: Layout }): Promise<{ file: string; converge: MachineConfigConverge; plain: Record<string, unknown>; plainUnitySlotsDir?: string }> {
   const platform = x.platform ?? process.platform;
   const plain = applyWorkerFence({ ...(o.carry ?? {}), ...(o.machineConfig ? { machineConfig: o.machineConfig } : {}) }, o.workerFence, platform);
-  const mc = await machineConfigBefore(plain, {}, id, { platform, ...(o.machineConfigFile ? { file: o.machineConfigFile } : {}) });
+  const mc = await machineConfigBefore(plain, {}, id, { platform, trustedSids: await machineConfigTrustedSids(undefined, o.owner, platform), ...(o.machineConfigFile ? { file: o.machineConfigFile } : {}) });
   for (const line of machineConfigBeforeLines(mc)) say(line.replace('the daemon.json before is kept until the update is seen through', 'the daemon.json without them comes back if the daemon does not connect'));
   // daemonJson reads voice from the daemon.json in place when the carry has none (existingVoice): the put-back's voice is
   // the one from before the file, so it is kept here, before the install writes daemon.json.
@@ -3416,9 +3479,19 @@ function machineConfigActLines(mc: { file: string; converge: MachineConfigConver
  * daemon wrote meanwhile is kept, never the one read before the restart (w7002 review P1-1). A file changed since is
  * checked again first (another account may have written it); one that fails the check is not written. Exported for tests.
  */
-export async function machineConfigWrite(file: string, c: MachineConfigConverge, after: Record<string, unknown>, o: { platform?: NodeJS.Platform; trustedSids?: string[]; ownerCheck?: (file: string) => Promise<string | undefined>; owner?: string; repair?: (file: string) => Promise<string[]> } = {}): Promise<string[]> {
+export async function machineConfigWrite(file: string, c: MachineConfigConverge, after: Record<string, unknown>, o: { platform?: NodeJS.Platform; trustedSids?: string[]; ownerCheck?: (file: string) => Promise<string | undefined>; owner?: string; repair?: (file: string) => Promise<string[]>; beforeRename?: () => void } = {}): Promise<string[]> {
   if (c.mode !== 'enforce' || c.held || !c.base) return [];
-  let base = c.base;
+  // w7080: a portal write the daemon makes between this read and the rename is never lost: the write is refused then
+  // (writeMachineConfigFile `expect`) and made again from the file as it is, up to three times.
+  for (let attempt = 1; ; attempt++) {
+    const out = await machineConfigWriteOnce(file, c, after, o);
+    if (out !== 'raced') return out;
+    if (attempt >= 3) return [`WARNING: machine config (w6949, enforce): ${file} was not written: it kept changing while the update wrote it (3 tries); daemon.json stays as the update wrote it.`];
+  }
+}
+
+async function machineConfigWriteOnce(file: string, c: MachineConfigConverge, after: Record<string, unknown>, o: { platform?: NodeJS.Platform; trustedSids?: string[]; ownerCheck?: (file: string) => Promise<string | undefined>; owner?: string; repair?: (file: string) => Promise<string[]>; beforeRename?: () => void }): Promise<string[] | 'raced'> {
+  let base = c.base!;
   const now = readMachineConfigFile(file);
   if (now.state === 'unreadable') return [`WARNING: machine config (w6949, enforce): ${file} was not written: it could not be read again before the write (${now.reason.split(/\r?\n/)[0]}).`];
   if (now.state === 'read') {
@@ -3433,8 +3506,10 @@ export async function machineConfigWrite(file: string, c: MachineConfigConverge,
   const { config, secretOnly } = machineConfigAfter(base, after);
   let wrote: boolean;
   try {
-    wrote = writeMachineConfigFile(file, config, { always: c.seeded });
+    o.beforeRename?.();
+    wrote = writeMachineConfigFile(file, config, { always: c.seeded, expect: now.state === 'read' ? now.text : null });
   } catch (e) {
+    if (e instanceof MachineConfigRaced) return 'raced';
     return [`WARNING: machine config (w6949, enforce): ${file} was not written (${(e as Error).message.split(/\r?\n/)[0]}); daemon.json stays as the update wrote it.`];
   }
   const out = [wrote ? `Machine config (w6949, enforce): ${file} written from daemon.json as the update left it.` : `Machine config (w6949, enforce): ${file} already holds daemon.json as the update left it; not rewritten.`];
@@ -3791,6 +3866,10 @@ export async function uninstall(o: UninstallOptions): Promise<void> {
   if (isWin && m.outside.some((x) => x.kind === 'read-log-task')) steps.push({ kind: 'read-log-task', action: 'remove' });
   const stepsRun = await uninstallElevated(steps, l.root);
   if (stepsRun.text) say(stepsRun.text);
+  if (isMac && m.outside.some((x) => x.kind === 'read-log-daemon')) {
+    const why = haveTty() ? runMacReadLogStep('remove', m.service) : 'no terminal for sudo';
+    say(why ? `WARNING: the read log's root helper is still there (${why}); remove it in Terminal with: sudo launchctl bootout system/${MAC_READ_LOG_LABEL}; sudo rm -f ${MAC_READ_LOG_PLIST}; sudo rm -rf "${MAC_READ_LOG_DIR}"` : "Removed the read log's root helper.");
+  }
   if (!isWin && slotConfigRoot(macSlotConfig())?.startsWith(l.root)) {
     fs.rmSync(macSlotConfig(), { force: true });
     say(`Removed ${macSlotConfig()}.`);
@@ -3905,6 +3984,8 @@ while ($id -and $mine.Add([int]$id)) { $id = ($all | Where-Object { $_.ProcessId
       { what: `slot config ${macSlotConfig()} pointing into the root`, present: !!slotConfigRoot(macSlotConfig())?.startsWith(l.root), detail: slotConfigRoot(macSlotConfig()) ?? 'none' },
       slotsPointerItem(l.root),
     );
+    // w7024: the read log's root helper, when this install made it
+    if (m?.outside.some((x) => x.kind === 'read-log-daemon')) items.push({ what: `the read log's root helper ${MAC_READ_LOG_PLIST}`, present: fs.existsSync(MAC_READ_LOG_PLIST) });
   }
   // The portal's ssh key (w568): its lines, unless they were there before the install. Windows' admin file cannot be
   // read without administrator rights: the uninstall's elevated step said what it removed.
@@ -4001,7 +4082,7 @@ async function readCredential(): Promise<string> {
   return Buffer.concat(chunks).toString('utf8').split(/\r?\n/)[0].trim();
 }
 
-const USAGE = `node scripts/worker/worker.ts <install|update|reinstall|uninstall|check|tools> --root <folder> [options]
+const USAGE = `node scripts/worker/worker.ts <install|update|reinstall|uninstall|check|tools|read-log-helper> --root <folder> [options]
   install   --portal-url <url> --credential-stdin [--max-sandboxes 3] [--max-agents-per-sandbox 2] [--max-unity 2]
             [--repo-url ${DEFAULT_REPO}] [--service <task or label>] [--no-firewall] [--no-cleanup] [--absolute-worktrees] [--unity-slots-dir <dir> (a test install)]
             [--instance <name> [--claude-config-dir <dir>] (a second instance's daemon beside the main one: docs/instances.md)]
@@ -4058,8 +4139,8 @@ const USAGE = `node scripts/worker/worker.ts <install|update|reinstall|uninstall
             [--live-run-guard off|warn] (w6378, every OS: warn, the default, logs a WARNING when a sandbox trim, release or delete would hit
              a sandbox where a run of its worker still lives; off looks at nothing, the way back; daemon.json liveRunGuard;
              default: as daemon.json has it, warn if it has none)
-            [--read-log off|warn] (w6599, Windows machines: warn, the default, logs what workers open outside the work folder and not on its
-             allowlist, refusing nothing; off runs no ETW session, the way back; daemon.json readLog;
+            [--read-log off|warn] (w6599, Windows and macOS (w7024): warn, the default, logs what workers open outside the work folder and not on its
+             allowlist, refusing nothing; off runs no ETW session or Endpoint Security client, the way back; daemon.json readLog;
              default: as daemon.json has it, warn if it has none)
             [--editor-git-packages off|warn|on] (w6412, every OS: how a sandbox editor gets a git package its Packages/manifest.json names that
              Library/PackageCache lacks, machine/gitPackages.ts; warn, the default, only names the missing packages in the start note, unity status
@@ -4106,6 +4187,8 @@ const USAGE = `node scripts/worker/worker.ts <install|update|reinstall|uninstall
              --anchor, --owner and the Dev Drive flags are Windows only)
   uninstall [--yes] [--force] [--keep-registration]
   check     [--service <task or label>] (lists what of the install exists on this computer)
+  read-log-helper [--remove] (w7024, macOS: builds and registers the read log's root helper, the LaunchDaemon ${MAC_READ_LOG_LABEL},
+            as the install's administrator step does; sudo asks for this Mac's password; --remove takes it away)
   tools     [--owner <user> (Windows, elevated: default the user the daemon's task runs as)]
             (w1476: the latest ff-agents, ff-speckit and ff-discord plugins for Claude Code: <root>/tools/final-factory-agents
              fast-forwarded to origin/master, then its registerAgents.sh; a person's checkout is never touched. Exit 0
@@ -4329,6 +4412,22 @@ export async function main(argv = process.argv.slice(2)) {
   } else if (cmd === 'tools') {
     if (!opts.root) throw new Error(USAGE);
     process.exitCode = await tools(opts.root, opts.owner);
+  } else if (cmd === 'read-log-helper') {
+    // w7024: the Mac's read-log helper alone (install_helpers' equivalent): what the install's administrator step does, run
+    // by the person in Terminal when the install or an update could not ask for the password. --remove takes it away.
+    if (!isMac) throw new Error('read-log-helper: macOS only (Windows: the FFFactoryReadLog task, made by the install\'s administrator step)');
+    if (!opts.root) throw new Error(USAGE);
+    const root = path.resolve(opts.root);
+    const m = readManifest(root);
+    const remove = flags.has('remove');
+    if (!m && !remove) throw new Error(`${root} holds no worker install (no root.json)`);
+    const why = runMacReadLogStep(remove ? 'remove' : 'install', m?.service ?? LABEL);
+    if (why) throw new Error(`the read log's root helper: ${why}`);
+    if (m && remove) m.outside = m.outside.filter((x) => x.kind !== 'read-log-daemon');
+    else if (m && macReadLogThere(m.service)) noteOutside(m, { kind: 'read-log-daemon', name: MAC_READ_LOG_LABEL, note: MAC_READ_LOG_NOTE });
+    else if (m) throw new Error("the read log's root helper is not there after the step");
+    if (m) writeManifest(root, m);
+    say(remove ? "Removed the read log's root helper." : `The read log's root helper runs. Once on this Mac, ${MAC_FDA_NOTE}.`);
   } else if (cmd === 'check') {
     if (!opts.root) throw new Error(USAGE);
     const root = path.resolve(opts.root);

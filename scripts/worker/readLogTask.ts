@@ -115,14 +115,20 @@ export async function machineProgramData(run: Run): Promise<string> {
 /**
  * w7091 (w7085 L3): the task as Windows has it, read unelevated (its rights let signed-in users read it): the machine's
  * ProgramData (READ_LOG_RESOLVE_PS, HKLM's, which any account may read) and the registered task's XML, base64 so no console
- * code page bends it, or FFW-NOTASK. readLogTaskVerdict judges what it prints.
+ * code page bends it on its way to node, or FFW-NOTASK. readLogTaskVerdict judges what it prints.
+ *
+ * w7111: the XML comes from System32's schtasks.exe (`/query /xml ONE`), not the Task Scheduler's COM object. Under stepEnv's
+ * environment `Schedule.Service`'s Connect() took 12 to 30 s on GitHub's Windows runner (230 ms with the caller's environment;
+ * schtasks under stepEnv 220 ms with the same verdict; run 46318404972), and an update reads it two or three times, which
+ * pushed link-e2e's rollback leg past its 300 s. A task schtasks cannot show (not there, or not readable) is FFW-NOTASK, as
+ * the COM read's throw was. A path outside the console's code page reads back bent and fails the verdict: the heal asks again.
  */
 export function readLogTaskReadPs(task = READ_LOG_TASK): string {
   if (!/^[A-Za-z0-9._-]+$/.test(task)) throw new Error(`"${task}" is not a task name`);
-  return `${READ_LOG_RESOLVE_PS}$s = New-Object -ComObject Schedule.Service
-$s.Connect()
-try { $t = $s.GetFolder('\\').GetTask('${task}') } catch { 'FFW-NOTASK'; exit 0 }
-'FFW-TASK ' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([string]$t.Xml))
+  return `${READ_LOG_RESOLVE_PS}$ErrorActionPreference = 'Continue'
+$x = & ([IO.Path]::Combine([Environment]::SystemDirectory, 'schtasks.exe')) /query /tn '${task}' /xml ONE
+if ($LASTEXITCODE -ne 0 -or -not $x) { 'FFW-NOTASK'; exit 0 }
+'FFW-TASK ' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($x -join "\`n")))
 `;
 }
 
