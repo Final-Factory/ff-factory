@@ -49,7 +49,7 @@ const psQuote = (s: string) => `'${s.replace(/'/g, "''")}'`;
 /**
  * The Windows script: for the folder and then the file, `obj <dir|file>`, `owner <sid>`, `label <low|ok>` (icacls prints
  * the mandatory label, Get-Acl's rules leave it out: measured on BEAST, w6949), one `ace` line per access rule that applies
- * to the object itself (`ace <Allow|Deny> <mask> <propagation> <sid> <name>`), then `me <sid>` and `end`.
+ * to the object itself (`ace <Allow|Deny> <mask> <propagation> <inherited True|False> <sid> <name>`), then `me <sid>` and `end`.
  */
 export function windowsWritersScript(file: string): string {
   const dir = path.dirname(file);
@@ -62,7 +62,7 @@ export function windowsWritersScript(file: string): string {
     "  if ((icacls.exe $o[1] | Out-String) -match 'Mandatory Label\\\\(Low|Untrusted) Mandatory Level') { 'label low' } else { 'label ok' }",
     '  foreach ($r in $a.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {',
     "    $n = try { $r.IdentityReference.Translate([Security.Principal.NTAccount]).Value } catch { '' }",
-    "    'ace {0} {1} {2} {3} {4}' -f $r.AccessControlType, $r.FileSystemRights.value__, $r.PropagationFlags.value__, $r.IdentityReference.Value, $n",
+    "    'ace {0} {1} {2} {3} {4} {5}' -f $r.AccessControlType, $r.FileSystemRights.value__, $r.PropagationFlags.value__, $r.IsInherited, $r.IdentityReference.Value, $n",
     '  }',
     '}',
     "'me ' + [Security.Principal.WindowsIdentity]::GetCurrent().User.Value",
@@ -98,12 +98,17 @@ export function windowsWritersProblem(out: string, trustedSids: string[] = []): 
       if (!ownerTrusted) found.push(`its owner ${rest[0] || '(unread)'} can change ${what}'s permissions`);
     } else if (kind === 'label' && rest[0] !== 'ok') found.push(`Low-integrity processes (a fenced worker) can write ${what} (its Low or Untrusted label)`);
     else if (kind === 'ace') {
-      const [type, mask, propagation, sid, ...name] = rest;
+      // w7140: an inherited rule is named as such; icacls /reset keeps it (it comes from the folder above). The older
+      // five-field line (no inherited field) still reads.
+      const inh = rest[3] === 'True' || rest[3] === 'False';
+      const [type, mask, propagation] = rest;
+      const [sid, ...name] = rest.slice(inh ? 4 : 3);
+      const inherited = rest[3] === 'True' ? ' (inherited from the folder above, which icacls /reset keeps)' : '';
       // An inherit-only rule (propagation bit 2) is for what the folder holds, never the folder itself.
       if (type !== 'Allow' || Number(propagation) & 2) continue;
       if (trusted.has(sid) || (OWNER_SIDS.includes(sid) && ownerTrusted)) continue;
       const rights = (what === 'the file' ? FILE_RIGHTS : DIR_RIGHTS).filter(([bit]) => (Number(mask) & bit) !== 0).map(([, n]) => n);
-      if (rights.length) found.push(`${name.join(' ') || sid} (${sid}) can ${rights.join(', ')} on ${what}`);
+      if (rights.length) found.push(`${name.join(' ') || sid} (${sid}) can ${rights.join(', ')} on ${what}${inherited}`);
     }
   }
   if (objs.size < 2) return `${WRITERS_UNREAD} (PowerShell named ${objs.size} of the folder and the file)`;
@@ -132,11 +137,12 @@ export function macWriters(what: string, ls: string, st: { uid: number; gid: num
 }
 
 /** The mode bits' writers, on macOS and Linux alike. */
-function posixModeWriters(what: string, st: { uid: number; gid: number; mode: number }, uid: number): string[] {
+function posixModeWriters(what: string, st: { uid: number; gid: number; mode: number }, uid: number, shown = st.mode): string[] {
   const found: string[] = [];
+  const mode = (shown & 0o777).toString(8);
   if (st.uid !== uid && st.uid !== 0) found.push(`its owner uid ${st.uid} can write ${what}`);
-  if (st.mode & 0o020) found.push(`group gid ${st.gid} can write ${what} (mode ${(st.mode & 0o777).toString(8)})`);
-  if (st.mode & 0o002) found.push(`everyone can write ${what} (mode ${(st.mode & 0o777).toString(8)})`);
+  if (st.mode & 0o020) found.push(`group gid ${st.gid} can write ${what} (mode ${mode})`);
+  if (st.mode & 0o002) found.push(`everyone can write ${what} (mode ${mode})`);
   return found;
 }
 
@@ -148,7 +154,8 @@ function posixModeWriters(what: string, st: { uid: number; gid: number; mode: nu
  */
 export function linuxWriters(what: string, getfacl: string | undefined, st: { uid: number; gid: number; mode: number }, uid: number): string[] {
   if (getfacl === undefined || !/^mask::/m.test(getfacl)) return posixModeWriters(what, st, uid);
-  const found = posixModeWriters(what, { ...st, mode: st.mode & ~0o020 }, uid);
+  // The group bits are the mask here and are judged through the ACL below; the mode said is still the real one (w7142).
+  const found = posixModeWriters(what, { ...st, mode: st.mode & ~0o020 }, uid, st.mode);
   const mask = /^mask::(\S+)/m.exec(getfacl)?.[1] ?? '---';
   for (const l of getfacl.split(/\r?\n/)) {
     const m = /^(user|group):([^:]*):(\S+)/.exec(l.trim());
@@ -162,11 +169,13 @@ export function linuxWriters(what: string, getfacl: string | undefined, st: { ui
 /**
  * Who but the file's owner, an administrator or SYSTEM (Windows) or this user or root (macOS, Linux) can write the
  * machine config file or replace it: one clause each, or undefined for nobody. A check that could not run begins with
- * WRITERS_UNREAD. `trustedSids`: the daemon task's user, for an elevated update.
+ * WRITERS_UNREAD. `trustedSids`: the daemon task's user, for an elevated update. No file (or no folder): undefined, as
+ * there is nothing to write into anyone's values (w7141, w7142: m5 and biscuit have none yet).
  */
 export async function machineConfigWriters(file: string, o: { platform?: NodeJS.Platform; trustedSids?: string[] } = {}): Promise<string | undefined> {
   const platform = o.platform ?? process.platform;
   const dir = path.dirname(file);
+  if (!fs.existsSync(file)) return undefined;
   try {
     if (platform === 'win32') {
       // Windows PowerShell 5.1 started from PowerShell 7 fails to load Get-Acl's module with pwsh's PSModulePath (w7001).
@@ -233,6 +242,7 @@ export async function repairMachineConfigWriters(file: string, o: { platform?: N
     }
   }
   const after = await machineConfigWriters(file, o);
-  out.unshift(after ? `WARNING: machine config (w7076): ${file} can still be written by others after its repair: ${after}.` : `Machine config (w7076): ${file} was open to other writers (${before}); now only its owner, administrators and SYSTEM (root) can write it.`);
+  const inheritedNote = after && /\(inherited from the folder above/.test(after) ? ' The inherited grants come from a folder above it: close them there.' : '';
+  out.unshift(after ? `WARNING: machine config (w7076): ${file} can still be written by others after its repair: ${after}.${inheritedNote}` : `Machine config (w7076): ${file} was open to other writers (${before}); now only its owner, administrators and SYSTEM (root) can write it.`);
   return out;
 }

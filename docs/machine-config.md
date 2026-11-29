@@ -122,7 +122,13 @@ others who can write it.
 Administrators, SYSTEM, CREATOR OWNER and Users' read); on macOS and Linux, where this user owns it, group and other
 write off and the extended ACL removed (`chmod -N`, `setfacl -b`). A file still open after that is said as a WARNING.
 What a parent folder passes down is not removed, so a file in a folder whose parent gives Users write is still named
-after the repair (BEAST's `F:\ffw` gives Authenticated Users Modify: a test file there stays flagged, measured).
+after the repair (BEAST's `F:\ffw` gives Authenticated Users Modify: a test file there stays flagged, measured). Such a
+grant is named `... (inherited from the folder above, which icacls /reset keeps)`, and the repair's WARNING adds that the
+inherited grants must be closed on the folder above (LothDesktop's `V:fw` passes down Authenticated Users Modify and a
+Low label the same way, w7140). No file (or no folder) yet names nobody: the check says nothing, nothing is repaired and
+neither the daemon nor an enforcing update holds anything for writers (m5 and biscuit, w7141 and w7142; test
+"w7076 probes: a missing file names no writers ..."). On Linux the mode said is the file's real one even where an ACL
+makes its group bits the mask (biscuit's 666 file was said as 646 before, w7142).
 
 **Enforce (built, off on every machine until lothsahn says go):** daemon.json `machineConfigWriters` is `warn` (unset)
 or `enforce`, set by `ops_worker machine_update machine_config_writers` (the installers' `--machine-config-writers` and
