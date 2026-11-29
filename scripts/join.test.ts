@@ -292,7 +292,7 @@ test('no installer starts PowerShell with a command line that downloads and runs
   assert.ok(bad.test(`powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "irm 'https://p/join/windows.ps1' | iex"`), 'the check sees the shape that failed');
 });
 
-test('join.ps1: run again on an installed PC, it updates the install with no code, keeping its ssh; a new join asks for no ssh or tailnet tag (w1596)', { skip: !powershell && 'no PowerShell here (pwsh not on PATH)' }, async (t) => {
+test('join.ps1: run again on an installed PC, it updates the install with no code, keeping its ssh; a new join runs the same install, with no tailnet tag (w1596, w6913)', { skip: !powershell && 'no PowerShell here (pwsh not on PATH)' }, async (t) => {
   const portal = await testPortal({ sshReachable: false });
   t.after(portal.close);
   const tmp = tmpDir('ffjoin-ps2-');
@@ -319,8 +319,9 @@ test('join.ps1: run again on an installed PC, it updates the install with no cod
   const { code } = portal.codes.create({ machineId: 'testpc', tailnetName: 'testpc', limits: {}, by: 'Lothsahn' });
   const r = await run(powershell!, psArgs(script, '-PortalUrl', portal.base, '-Root', path.join(tmp, 'fresh'), '-Tailscale', f.tailscale, '-Installer', f.installer, '-SkipMachineSetup', '-Yes'), { ...env, FF_JOIN_CODE: code });
   assert.equal(r.code, 0, r.out);
-  assert.equal(JSON.parse(fs.readFileSync(f.record, 'utf8')).noSsh, true);
-  assert.doesNotMatch(r.out, /tag:fff-worker|Edit ACL tags|port 22|OpenSSH/, 'no tailnet step: the portal does not need ssh to this PC');
+  // w6913: a join runs the same install (no -NoSsh); the installer writes the portal's key only where an sshd answers.
+  assert.equal(JSON.parse(fs.readFileSync(f.record, 'utf8')).noSsh, false);
+  assert.doesNotMatch(r.out, /tag:fff-worker|Edit ACL tags|port 22|OpenSSH/, 'no tailnet step, and nothing turns on an sshd');
 
   // w58 (cassidy-pc): an install that stopped before its daemon was set up (root.json, moved.json, no daemon.json) is joined
   // afresh with a code, not updated into "this root's daemon was never installed".
