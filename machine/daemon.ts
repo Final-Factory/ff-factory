@@ -76,7 +76,7 @@ import { readStatusFilesAsync, type StatusFile } from '../server/unityMcp.ts';
 import { addSecretEnv, addSecretValues, redactSecrets, redactValue, skippedSecrets } from '../server/secrets.ts';
 import { CliScrubber, type CliScrubReport } from '../server/cliScrub.ts';
 import { cliProjectsDir } from '../server/cliTranscript.ts';
-import { fencedLoginFiles, legacyProjectsDirs, loginClaudeEnv, moveClaudeHome, workerClaudeDir } from '../server/claudeHome.ts';
+import { fencedLoginFiles, legacyProjectsDirs, loginClaudeEnv, moveClaudeHome, slotHomeMode, startSlotHomes, workerClaudeDir } from '../server/claudeHome.ts';
 import { FileTail, defaultEventsFile } from '../server/maxEvents.ts';
 import { OutsideWatch, outsideWatchFile, readOutsideWatch } from './outsideWatch.ts';
 import { copyTree, removeTree, run } from '../server/proc.ts';
@@ -424,6 +424,12 @@ export interface DaemonConfig {
    * daemon process; set remotely by `ops_worker machine_update slot_fence`.
    */
   slotFence?: 'off' | 'warn' | 'on';
+  /**
+   * w5616 (stage 3 of w5544, lothsahn's answer on r406: a Claude Code home per slot): daemon.json `slotClaudeHome`, every
+   * OS. warn makes each slot's home and the tools publish fills it, moving no agent; on starts each sandbox agent in its
+   * slot's home once it is ready (server/claudeHome.ts agentClaudeEnv); off or unset: the shared <root>/claude, as before.
+   */
+  slotClaudeHome?: 'off' | 'warn' | 'on';
   /**
    * w6913: the helper heal (machine/helperBaseline.ts): "on" (unset) makes an unattended Windows update that finds the
    * computer off what the installer gives every Windows worker make it again in one administrator prompt, asked again
@@ -2432,6 +2438,7 @@ export class Daemon {
     }
     this.startGuard();
     this.startSlotFence();
+    this.startSlotHomes();
     // w3731: a revoke whose grace timer the daemon before this one held still ends its helper if the helper ignored it.
     if (this.cfg.root) {
       try {
@@ -4547,6 +4554,19 @@ export class Daemon {
    * w5616: daemon.json `slotFence` at the daemon's start (machine/slotFence.ts). "warn", and "on" until the enforcing fence
    * is built, start the watch of the root folders the per-slot fence would close; nothing is refused. Windows: stage 4.
    */
+  /**
+   * w5616: daemon.json `slotClaudeHome` at the daemon's start (server/claudeHome.ts startSlotHomes): warn and on give each
+   * sandbox slot its own Claude Code home, which the agent tools publish fills with the plugins; on also starts the slot's
+   * agents there (server/launch.ts, through FF_CLAUDE_SLOT_HOMES, which the agent hosts inherit). Every OS.
+   */
+  private startSlotHomes(): void {
+    try {
+      const line = startSlotHomes(process.env, slotHomeMode(this.cfg.slotClaudeHome), this.pool.list().map((s) => s.id));
+      if (line) log(line);
+    } catch (e) {
+      log(`slot Claude homes: could not start: ${(e as Error).message}`);
+    }
+  }
   private startSlotFence(): void {
     const asked = slotFenceSetting(this.cfg.slotFence);
     const line = slotFenceLine(asked);
