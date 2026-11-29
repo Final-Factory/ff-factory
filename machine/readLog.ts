@@ -142,8 +142,10 @@ export const READ_LOG_LINES_A_DAY = 300;
 const NAME_KEEP_MS = 24 * 60 * 60_000;
 const RETRY_MS = 60 * 60_000;
 const PIPE_RETRY_MS = 60_000;
-/** Elevated pipe drops in a row with no `ready` between them before the retry backs off to an hour (w7008 L4). */
+/** Elevated pipe drops in a row, none of them after a steady run, before the retry backs off to an hour (w7008 L4, w7029). */
 const PIPE_DROPS = 3;
+/** An elevated helper that ran this long after its `ready` dropped for a reason of its own, and starts the count again. */
+const PIPE_STEADY_MS = 10 * 60_000;
 
 /** The folder a path's log line is grouped by: the path's first three parts (`C:\Users\rydin`), the file for a shorter one. */
 export function folderOf(p: string): string {
@@ -163,8 +165,9 @@ export class ReadLog {
   private elevated = false;
   /** Why the elevated helper was not used, the last time. */
   private noPipe?: string;
-  /** Elevated pipe drops since its last `ready`. */
+  /** Elevated pipe drops in a row, each within PIPE_STEADY_MS of its `ready` (or before one). */
   private drops = 0;
+  private readyAt = 0;
   private firstStat = true;
   private day = '';
   private flagged = new Set<string>();
@@ -316,8 +319,9 @@ export class ReadLog {
       } catch {
         return;
       }
-      if (m.event === 'ready') this.drops = 0;
-      if (m.event === 'ready') this.d.log(`read log: running${this.elevated ? ` (the elevated helper, ${READ_LOG_TASK})` : ''} (warn only: it records what workers open outside ${this.d.root} and refuses nothing)`);
+      if (m.event === 'ready') this.readyAt = this.now().getTime();
+      // w7029: a fallback says why, or a test (and a person) cannot tell what kept the elevated helper out
+      if (m.event === 'ready') this.d.log(`read log: running${this.elevated ? ` (the elevated helper, ${READ_LOG_TASK})` : this.noPipe ? ` (its own helper: ${this.noPipe})` : ''} (warn only: it records what workers open outside ${this.d.root} and refuses nothing)`);
       else if (m.event === 'error') error = String(m.why);
       else if (m.event === 'read') this.onRead(m as unknown as ReadLine);
       else if (m.event === 'stat') this.onStat(m as unknown as ReadStat);
@@ -329,8 +333,10 @@ export class ReadLog {
       if (this.stopped) return;
       // the elevated helper's pipe dropped (its task restarted, a new helper installed): tried again in a minute, not an hour,
       // unless it keeps dropping before it is ready (w7008 L4: a helper that fails at once is not retried every minute)
+      if (this.readyAt && this.now().getTime() - this.readyAt >= PIPE_STEADY_MS) this.drops = 0;
+      this.readyAt = 0;
       const soon = this.elevated && ++this.drops < PIPE_DROPS;
-      this.later(error ?? (this.elevated ? `the elevated helper closed its pipe${soon ? '' : ` ${this.drops} times without starting`}` : `its helper ended (exit ${code})`), soon ? PIPE_RETRY_MS : RETRY_MS);
+      this.later(error ?? (this.elevated ? `the elevated helper closed its pipe${soon ? '' : ` ${this.drops} times in a row within ten minutes of starting`}` : `its helper ended (exit ${code})`), soon ? PIPE_RETRY_MS : RETRY_MS);
     });
   }
 

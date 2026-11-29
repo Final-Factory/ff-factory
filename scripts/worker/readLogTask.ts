@@ -165,6 +165,9 @@ export async function installReadLogTask(o: { source: string; sid: string; dir?:
   fs.writeFileSync(file, `\ufeff${readLogTaskXml(exe, o.sid)}`, 'utf16le');
   // again: what the build made, and the XML, are Administrators' and no link, before the task names them
   await prep(' after the build');
+  // w7029 I1: a hard link has its target's owner, so the owner check passes a link to a file a user can still write (made
+  // in an older folder that inherited ProgramData's "Users create files"); nothing the task runs or reads may be one
+  shared(dir);
   // the running server, an older helper perhaps, ends first: the daemon is back on the new one within a minute
   await o.run('schtasks.exe', ['/end', '/tn', READ_LOG_TASK]);
   const r = await o.run('schtasks.exe', ['/create', '/tn', READ_LOG_TASK, '/xml', file, '/f']);
@@ -173,6 +176,15 @@ export async function installReadLogTask(o: { source: string; sid: string; dir?:
   if (st.code !== 0) out.push(`WARNING: the ${READ_LOG_TASK} task is registered but did not start now (${(st.stderr || st.stdout).trim().slice(-200)}); it starts at the next hour or boot.`);
   out.push(`The read log's elevated helper (w6599): the ${READ_LOG_TASK} task runs ${exe} as SYSTEM, from a folder only administrators can write, and serves this account's daemon only.`);
   return out;
+}
+
+/** Refuses the folder when any file under it has another name too (a hard link): the folder is locked by now, so no new one. */
+export function shared(dir: string): void {
+  for (const e of fs.readdirSync(dir, { withFileTypes: true, recursive: true })) {
+    const f = path.join(e.parentPath, e.name);
+    const st = fs.lstatSync(f);
+    if (st.isFile() && st.nlink > 1) throw new Error(`the read log's folder after the build: ${f} has ${st.nlink} names (a hard link to a file elsewhere); refused (nothing registered, nothing deleted): an administrator looks at it`);
+  }
 }
 
 /** Runs elevated, at an uninstall: the task ended and removed, its folder deleted. */

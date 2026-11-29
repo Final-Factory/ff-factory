@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { READ_LOG_DIR_SDDL, READ_LOG_TASK_SDDL, installReadLogTask, readLogTaskDir, readLogTaskPrepPs, readLogTaskXml } from './readLogTask.ts';
+import { READ_LOG_DIR_SDDL, READ_LOG_TASK_SDDL, installReadLogTask, shared, readLogTaskDir, readLogTaskPrepPs, readLogTaskXml } from './readLogTask.ts';
 
 const SID = 'S-1-5-21-111-222-333-1001';
 
@@ -68,4 +68,25 @@ test('w6599: a refused folder registers nothing; a ready one builds there with i
   assert.match(out.at(-1)!, /ffreadlog-abc.exe as SYSTEM/);
   assert.deepEqual(fs.readdirSync(dir), ['task.xml'], 'F2: the task XML stays in the locked folder, not %TEMP%');
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('w7029 I1: a file in the folder with a second name elsewhere (a hard link) is refused before the task is registered', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'readlogtask-'));
+  const out = fs.mkdtempSync(path.join(os.tmpdir(), 'readlogout-'));
+  fs.mkdirSync(path.join(dir, 'bin'));
+  fs.writeFileSync(path.join(out, 'writable.exe'), 'x');
+  fs.writeFileSync(path.join(dir, 'bin', 'ok.exe'), 'x');
+  shared(dir);
+  fs.linkSync(path.join(out, 'writable.exe'), path.join(dir, 'bin', 'ffreadlog-abc.exe'));
+  assert.throws(() => shared(dir), /ffreadlog-abc\.exe has 2 names .*refused \(nothing registered, nothing deleted\)/);
+  const calls: string[] = [];
+  const run = async (cmd: string) => {
+    calls.push(cmd);
+    return { code: 0, stdout: 'FFW-READY x\n', stderr: '' };
+  };
+  await assert.rejects(installReadLogTask({ source: 's.cs', sid: SID, dir, run, build: () => path.join(dir, 'bin', 'ffreadlog-abc.exe') }), /2 names/);
+  assert.ok(!calls.includes('schtasks.exe'), 'nothing ended or registered');
+  assert.ok(fs.existsSync(path.join(out, 'writable.exe')), 'nothing deleted');
+  fs.rmSync(dir, { recursive: true, force: true });
+  fs.rmSync(out, { recursive: true, force: true });
 });

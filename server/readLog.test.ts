@@ -257,7 +257,34 @@ test('w6599: the daemon uses the elevated helper through its client when it says
     c.child.emit('exit', 0);
     await flush();
   }
-  assert.match(lines.at(-1)!, /closed its pipe 3 times without starting; tried again in an hour/, lines.join('\n'));
+  assert.match(lines.at(-1)!, /closed its pipe 3 times in a row within ten minutes of starting; tried again in an hour/, lines.join('\n'));
+  r.stop();
+  fs.rmSync(appDir, { recursive: true, force: true });
+});
+
+test('w7029: a helper that drops after a steady run starts the drop count again; one that drops soon after each ready does not', async () => {
+  const appDir = fs.mkdtempSync(path.join(os.tmpdir(), 'readlog-'));
+  const lines: string[] = [];
+  let at = Date.parse('2026-11-29T12:00:00Z');
+  const clients: ReturnType<typeof fakeHelper>[] = [];
+  const r = new ReadLog({ appDir, root: 'F:\\ffw', mode: 'warn', platform: 'win32', env: ENV, hosts: () => [], log: (l) => lines.push(l), helper: () => 'x.exe', elevated: true, now: () => new Date(at), start: () => { const f = fakeHelper(); clients.push(f); return f.child; } });
+  const leg = async (ranMs: number) => {
+    (r as unknown as { start(): void }).start();
+    const c = clients.at(-1)!;
+    c.say({ event: 'hello', protocol: READ_LOG_PROTOCOL });
+    await flush();
+    c.say({ event: 'ready' });
+    await flush();
+    at += ranMs;
+    c.child.emit('exit', 0);
+    await flush();
+    return lines.at(-1)!;
+  };
+  await leg(1000);
+  await leg(1000);
+  assert.match(await leg(11 * 60_000), /closed its pipe; tried again in a minute/, 'a steady run is not a failing one');
+  await leg(1000);
+  assert.match(await leg(1000), /3 times in a row within ten minutes of starting; tried again in an hour/);
   r.stop();
   fs.rmSync(appDir, { recursive: true, force: true });
 });
@@ -280,6 +307,12 @@ test('w6599: no elevated helper (no pipe, a squatter\'s pipe, one of another pro
     await flush();
     assert.deepEqual(calls, [['--client', READ_LOG_SESSION], [READ_LOG_SESSION]], kind);
     assert.ok(kind === 'ended' || killed === 1, `${kind}: its client is ended`);
+    if (kind === 'absent') {
+      // w7029: a fallback that runs says why it is not the elevated helper
+      own.say({ event: 'ready' });
+      await flush();
+      assert.ok(lines.some((l) => l.startsWith('read log: running (its own helper: the elevated helper task (FFFactoryReadLog) is not installed or not running)')), lines.join('\n'));
+    }
     own.say({ event: 'error', why: 'EnableTraceEx2 failed for Microsoft-Windows-Kernel-File: access denied (5)' });
     await flush();
     own.child.emit('exit', 1);
@@ -295,7 +328,8 @@ test('w6599: winReadLog.cs speaks the protocol the daemon expects, its pipe admi
   const cs = fs.readFileSync(path.join(import.meta.dirname, '..', 'machine', 'winReadLog.cs'), 'utf8');
   assert.equal(Number(/public const int PROTOCOL = (\d+);/.exec(cs)?.[1]), READ_LOG_PROTOCOL);
   // F3/F4: the daemon's SID may read and write but never make an instance of the name; no Low process gets in at all
-  assert.match(cs, /"D:P\(A;;GA;;;SY\)\(A;;0x12008b;;;" \+ sid \+ "\)S:\(ML;;NWNRNX;;;ME\)"/);
+  // owned by Administrators, which no squatter can name (w7029: so the client's owner check holds on CI as under SYSTEM)
+  assert.match(cs, /"O:BAD:P\(A;;GA;;;SY\)\(A;;0x12008b;;;" \+ sid \+ "\)S:\(ML;;NWNRNX;;;ME\)"/);
   assert.match(cs, /public const uint CLIENT_ACCESS = 0x12008B;/);
   assert.equal(0x12008b & 0x4, 0, 'no FILE_CREATE_PIPE_INSTANCE');
   assert.match(cs, /TrustedOwner\(string sid\) \{ return sid == "S-1-5-18" \|\| sid == "S-1-5-32-544"; \}/);

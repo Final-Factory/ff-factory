@@ -414,6 +414,7 @@ static class FfReadLog
         Entry p;
         lock (Gate) if (!Tracked.TryGetValue(parent, out p)) return;
         if (created == 0 || created < p.Start) return;
+        if (!Owned(child, true)) return;
         Entry c = new Entry { Root = p.Root, RootAt = p.RootAt, Start = created, Image = image, From = ts, Pending = true };
         // a start handled late does not replace a later holder of the child's pid
         lock (Gate) { Entry old; if (Tracked.TryGetValue(child, out old) && old.From > ts) return; Tracked[child] = c; }
@@ -621,6 +622,7 @@ static class FfReadLog
                     // Firefox whose updater exited), never this root's
                     long cs = StartOfFn(c);
                     if (cs == 0 || cs < pe.Start) continue;
+                    if (!Owned(c, true)) continue;
                     string image = ImageOfFn(c);
                     if (GapFn != null) GapFn(c);
                     lock (Gate)
@@ -643,7 +645,8 @@ static class FfReadLog
             lock (Gate) if (NotWorker.TryGetValue(pid, out ns) && ns == s1) continue;
             if (!IsLowFn(pid)) continue;
             string image = ImageOfFn(pid);
-            bool worker = IsWorkersFn(pid, image);
+            // w7029 N1: an orphan of another account is never the daemon's worker, whatever `work` path its client sent
+            bool worker = Owned(pid, false) && IsWorkersFn(pid, image);
             if (GapFn != null) GapFn(pid);
             if (!worker)
             {
@@ -963,6 +966,28 @@ static class FfReadLog
         Command("roots 130:" + ms(T + 3000) + " 131:" + ms(T + 3001));
         check(Tracked.ContainsKey(501), "a worker's process given a person's old pid is not hidden by the cache");
 
+        // w7029 N1: with --owner, neither the orphan sweep nor a root's children take another account's processes
+        Command("roots");
+        OwnerSid = "S-1-5-21-1-2-3-1001";
+        OwnerOfFn = p => p == 502 || p == 136 ? "S-1-5-21-1-2-3-1002" : p == 137 ? null : OwnerSid;
+        run(502, 9999, T + 6000); low.Add(502); marked.Add(502);
+        run(503, 9999, T + 6000); low.Add(503); marked.Add(503);
+        run(135, 4, T + 6001);
+        run(136, 135, T + 6002);
+        run(137, 135, T + 6003);
+        Command("roots 135:" + ms(T + 6001));
+        check(!Tracked.ContainsKey(502), "--owner: a Low orphan of another account is not swept in");
+        check(Tracked.ContainsKey(503), "--owner: one of the daemon's account is");
+        check(!Tracked.ContainsKey(136), "--owner: a root's child of another account is not followed");
+        check(Tracked.ContainsKey(137), "--owner: a root's child whose account cannot be read (gone) is");
+        run(138, 135, T + 6004);
+        OwnerOfFn = p => p == 138 ? "S-1-5-21-1-2-3-1002" : OwnerSid;
+        OnStart(138, 135, T + 6004, "C:\\apps\\x.exe", tick());
+        check(!Tracked.ContainsKey(138), "--owner: a child started as another account is not followed from its start event");
+        OwnerSid = null;
+        foreach (uint x in new uint[] { 502, 503, 135, 136, 137, 138 }) exit(x);
+        Command("roots");
+
         // w6734 B2: a process that exits, its stop handled, between Seed's check and its insert is not inserted
         Command("roots");
         run(140, 4, T + 6000);
@@ -1063,6 +1088,16 @@ static class FfReadLog
         string r = Marshal.PtrToStringUni(str);
         LocalFree(str);
         return r;
+    }
+
+    // --owner (w7029 N1): a process is followed only when it runs as the daemon's account. `unknown` is what to say of one
+    // whose account cannot be read: a child seen by its start event after it already exited (the shortest tools) is followed,
+    // its parent being the daemon account's; a process the sweep finds alive and cannot read is not.
+    static bool Owned(uint pid, bool unknown)
+    {
+        if (OwnerSid == null) return true;
+        string o = OwnerOfFn(pid);
+        return o == null ? unknown : o == OwnerSid;
     }
 
     static bool IsSid(string s) { return s != null && System.Text.RegularExpressions.Regex.IsMatch(s, "^S-1-[0-9]+(-[0-9]+)+$"); }
@@ -1199,12 +1234,17 @@ static class FfReadLog
     [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool ConvertStringSecurityDescriptorToSecurityDescriptorW(string sddl, uint revision, out IntPtr sd, IntPtr size);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr CreateFileW(string name, uint access, uint share, IntPtr sa, uint disposition, uint flags, IntPtr template);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool WaitNamedPipeW(string name, uint timeout);
+    [DllImport("kernel32.dll")] static extern bool GetNamedPipeServerProcessId(IntPtr pipe, out uint pid);
     [DllImport("advapi32.dll")] static extern uint GetSecurityInfo(IntPtr handle, int type, uint info, out IntPtr owner, IntPtr group, IntPtr dacl, IntPtr sacl, out IntPtr sd);
 
-    /** The pipe's security: SYSTEM all, the daemon's SID CLIENT_ACCESS, nobody else; a Medium label no Low process gets past. */
+    /**
+     * The pipe's security: owned by Administrators, which SYSTEM and an elevated administrator may name as owner and nobody
+     * else may (so the client's owner check holds the same as SYSTEM and on CI, w7029: an elevated runner's own default owner
+     * is its user); SYSTEM all, the daemon's SID CLIENT_ACCESS, nobody else; a Medium label no Low process gets past.
+     */
     public static string PipeSddl(string sid)
     {
-        return "D:P(A;;GA;;;SY)(A;;0x12008b;;;" + sid + ")S:(ML;;NWNRNX;;;ME)";
+        return "O:BAD:P(A;;GA;;;SY)(A;;0x12008b;;;" + sid + ")S:(ML;;NWNRNX;;;ME)";
     }
 
     /** A pipe's owner the client trusts: SYSTEM, or Administrators (an elevated administrator's default owner). */
@@ -1417,7 +1457,14 @@ static class FfReadLog
             uint rc = GetSecurityInfo(h, 6, 1, out owner, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, out sd); // SE_KERNEL_OBJECT, OWNER
             string o = rc == 0 ? SidString(owner) : null;
             if (rc == 0) LocalFree(sd);
-            if (!TrustedOwner(o)) { NoPipe("its pipe is served by " + (o ?? "an owner it could not read (" + rc + ")") + ", not SYSTEM or Administrators: refused"); return 3; }
+            if (!TrustedOwner(o))
+            {
+                // w7029 N2: whoever holds the name (a Low process may make a pipe while the task is down) is named, so it is found
+                uint sp;
+                string who = GetNamedPipeServerProcessId(h, out sp) ? " (pid " + sp + ", " + ImageOf(sp) + ")" : "";
+                NoPipe("its pipe is served by " + (o ?? "an owner it could not read (" + rc + ")") + who + ", not SYSTEM or Administrators: refused, a squatter of the name");
+                return 3;
+            }
             using (ManualResetEvent inDone = new ManualResetEvent(false))
             {
                 Func<bool> stop = () => inDone.WaitOne(0);
