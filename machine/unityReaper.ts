@@ -314,10 +314,15 @@ export class UnityReaper {
    * is ranked by the request of the worker that started it.
    */
   runSession(u: Pick<UnityProcess, 'ppid'>, procs: Proc[], runs: { pid: number; session?: string }[] = this.d.runs?.() ?? []): string | undefined {
+    return this.runAbove(u, procs, runs)?.session;
+  }
+
+  /** w6870: the run file above the build `u` that recorded a session (runSession), whole: its grant's start priority too. */
+  runAbove<R extends { pid: number; session?: string }>(u: Pick<UnityProcess, 'ppid'>, procs: Proc[], runs: R[]): R | undefined {
     const byPid = new Map(procs.map((p) => [p.pid, p]));
     for (let pid = u.ppid, i = 0; pid > 1 && i < 8; pid = byPid.get(pid)?.ppid ?? 0, i++) {
       const r = runs.find((x) => x.pid === pid);
-      if (r?.session) return r.session;
+      if (r?.session) return r;
     }
     return undefined;
   }

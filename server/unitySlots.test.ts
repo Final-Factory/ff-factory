@@ -595,10 +595,10 @@ test('w1874: a run records its session in the mailbox, read back by runsIn', asy
   const d = { dir, pid: process.pid, now: () => Date.now(), sleep: async (ms: number) => void (await settle(ms)), say: () => undefined };
   const h = await acquire(d, { count: 1, label: 'w1789 bench build A-dev', session: 'cc1272a4', pollMs: 20 });
   t.after(() => h.stop());
-  assert.deepEqual(runsIn(dir), [{ pid: process.pid, session: 'cc1272a4' }]);
+  assert.deepEqual(runsIn(dir), [{ pid: process.pid, session: 'cc1272a4', priority: 'low' }]);
   const h2 = await acquire({ ...d, pid: process.pid + 1 }, { count: 1, label: 'no session', pollMs: 20 }).catch(() => undefined);
   t.after(() => h2?.stop());
-  assert.deepEqual(runsIn(dir).sort((a, b) => a.pid - b.pid), [{ pid: process.pid, session: 'cc1272a4' }, { pid: process.pid + 1 }]);
+  assert.deepEqual(runsIn(dir).sort((a, b) => a.pid - b.pid), [{ pid: process.pid, session: 'cc1272a4', priority: 'low' }, { pid: process.pid + 1 }]);
   assert.deepEqual(runsIn(path.join(dir, 'missing')), []);
 });
 
