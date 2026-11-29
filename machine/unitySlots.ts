@@ -676,6 +676,20 @@ export const arbiterFile = (dir: string) => path.join(dir, 'arbiter.json');
 /** When this process started, in ms: of two daemons of one machine on one mailbox, the newer stays (w1918). */
 const PROCESS_STARTED = Math.round(Date.now() - process.uptime() * 1000);
 
+/** What the arbiter writes when it grants a request. */
+export interface GrantFile {
+  id: string;
+  grantedAt: string;
+  /**
+   * w6870: the bench priority of the run's session when it was granted (`level ?? priority` of priorities.json; a `waiting`
+   * pair leg's own priority, not its raise). The bench turn ranks the build by the higher of this and the session's mark now,
+   * so a build started for an urgent request keeps that rank after its worker is sent a lower one (servedBy, w6850).
+   */
+  priority?: WorkPriority;
+  /** w6870: the requests that session served then (priorities.json `requests`), for the logs. */
+  requests?: string[];
+}
+
 /** What a client writes. */
 export interface RequestFile {
   v: 1;
@@ -690,20 +704,25 @@ export interface RequestFile {
   createdAt: string;
 }
 
-/** The run requests in a mailbox with the session each recorded (w1874: the reaper's owner rule). Reads only. */
-export function runsIn(dir: string): { pid: number; session?: string }[] {
+/**
+ * The run requests in a mailbox with the session each recorded (w1874: the reaper's owner rule), and the priority its grant
+ * recorded at the run's start (w6870: GrantFile.priority). Reads only.
+ */
+export function runsIn(dir: string): { pid: number; session?: string; priority?: WorkPriority }[] {
   let names: string[] = [];
   try {
     names = fs.readdirSync(dir);
   } catch {
     return [];
   }
-  const out: { pid: number; session?: string }[] = [];
+  const out: { pid: number; session?: string; priority?: WorkPriority }[] = [];
   for (const n of names) {
     const m = /^req-(.+)\.json$/.exec(n);
     if (!m || !ID.test(m[1])) continue;
     const f = readJson<RequestFile>(path.join(dir, n));
-    if (f && Number.isInteger(f.pid) && f.pid > 0) out.push({ pid: f.pid, ...(typeof f.session === 'string' && f.session ? { session: f.session.slice(0, 64) } : {}) });
+    if (!f || !Number.isInteger(f.pid) || f.pid <= 0) continue;
+    const priority = asWorkPriority(readJson<GrantFile>(grantFile(dir, m[1]))?.priority);
+    out.push({ pid: f.pid, ...(typeof f.session === 'string' && f.session ? { session: f.session.slice(0, 64) } : {}), ...(priority ? { priority } : {}) });
   }
   return out;
 }
@@ -966,14 +985,18 @@ export class UnitySlots {
     } catch {
       ramWords = undefined; // w6414: only words for a message; a failure changes no wait
     }
-    const a = assess({ platform: this.d.platform, procs, requests: reqs, places: this.places(), limit: this.d.limit(), now, ramPct, ramLimitPct: this.d.ramLimitPct, ramWords, holderWaitMs: this.d.holderWaitMs, ...this.work() });
+    const work = this.work();
+    const a = assess({ platform: this.d.platform, procs, requests: reqs, places: this.places(), limit: this.d.limit(), now, ramPct, ramLimitPct: this.d.ramLimitPct, ramWords, holderWaitMs: this.d.holderWaitMs, ...work });
     if (this.closed) return a;
     this.preempt(a, reqs, now);
     const byId = new Map(reqs.map((r) => [r.id, r]));
     this.logJumps(a, byId);
     for (const id of a.grant) {
-      await writeAtomicAsync(grantFile(this.d.dir, id), JSON.stringify({ id, grantedAt: new Date(now).toISOString() }));
       const r = byId.get(id)!;
+      const pair = work.pairOf?.(r.session);
+      const requests = work.requestsOf?.(r.session) ?? [];
+      const grant: GrantFile = { id, grantedAt: new Date(now).toISOString(), ...(r.session ? { priority: pair?.half === 'waiting' ? pair.from : work.priorityOf?.(r.session) } : {}), ...(requests.length ? { requests } : {}) };
+      await writeAtomicAsync(grantFile(this.d.dir, id), JSON.stringify(grant));
       r.grantedAt = now;
       this.d.log?.(`unity slots: granted ${r.count} to "${r.label}" (${r.holder})`);
       try {

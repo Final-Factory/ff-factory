@@ -822,7 +822,8 @@ thresholds) and its folders may differ. Each daemon reports, in its hello (probe
 
 - `tools`: the versions of its own node, the agents' node (`tools/node` where installed), claude (its configured one, else
   the Agent SDK's own binary the sessions start), git and bash (`tools/git` on Windows where installed), gh, python
-  (`FF_PYTHON`, else `python`/`python3`) and uv; `missing` or `failed (exit N)` when a tool does not answer.
+  (the one the daemon runs its trusted scripts with, below; `missing (only the Microsoft Store alias)` when that alias is
+  all it found) and uv; `missing` or `failed (exit N)` when a tool does not answer.
 - `flags`: its daemon.json feature keys (`FEATURE_KEYS` in shared/machineBaseline.ts: the fences, locks, guards and
   similar; sandboxCacheTrim only as `on`/`off`, its numbers being sizing), each as JSON with paths under its root written
   `<root>`; `unset` when absent. Every other DaemonConfig key is listed in `NON_FEATURE_KEYS`, and a test fails on a new key
@@ -858,6 +859,25 @@ Low workers start that node too: ff-pr, ff-leftovers, ffu-slot, the Unity slot s
 helper all run the daemon's `process.execPath`, and Windows needs read access to start an exe. So the read fence gives
 `node-<version>` back to reads (`FENCE_READ_ALLOW`, server/daemonReads.ts; machine/readFenceGaps.test.ts checks every
 node the shims start), and `ensureDaemonNode` sets the folder's own plain Medium label before it moves it into place.
+
+**The daemon's python (w6899).** The daemon runs `bench_queue.py` (every `unity-slot run`'s bench ticket) and the guard's
+`pr_evidence.py` at its own level with a python it trusts (`trustedPython`, machine/evidenceGate.ts). Before w6899 that
+was whatever `python` its PATH had once worker folders were dropped: Ben's profile Python 3.10 on BEAST, a 3.12 on
+LothDesktop, and on LothLaptop only the Microsoft Store alias, so every `unity-slot run` there was refused (`no python on a
+trusted PATH`). No machine had a python from the installer (lothsahn, 2026-11-29: "Python and every worker tool get
+installed into ffw by the installer or updater, and machines are identical per OS").
+
+The Windows installer and every update now put python.org's own 3.13.17 package (NuGet `python`, the full installer
+layout; `DAEMON_PYTHON` in server/daemonPythonPin.ts) at `<root>\daemon\python-3.13.17\python.exe` (`ensureDaemonPython`,
+server/daemonPython.ts), the same way as the daemon's node: the package's SHA-256 checked and kept in
+`<root>\daemon\python-package`, unpacked with Windows' tar.exe into a stage, labelled plain Medium (the read fence gives the
+folder back, `FENCE_READ_ALLOW`), every file hashed against the pin (Python's own `__pycache__` folders left out), run once
+(`-I -V`) and renamed into place. A copy that hashes to the pin is kept; anything else is replaced; when it cannot be
+placed the install says `WARNING: Daemon python: ...` and the daemon finds its python as before.
+
+On Windows with no `FF_PYTHON`, `trustedPython` takes that copy first, then the trusted PATH. A Microsoft Store app
+execution alias (any `...\Microsoft\WindowsApps` folder) never wins the lookup on any Windows machine: `resolveTrusted`
+skips the folder, and the refusal names the alias it skipped and the daemon python the next update puts there.
 Without that label, the new folder stays closed to Low reads like the rest of the daemon's folder until the restarted daemon's
 label pass reaches it, which took minutes on LothDesktop (w5980). A label it cannot set counts as a failed placement
 (review w6655).
@@ -1483,6 +1503,16 @@ portal (`unity` and `switch_branch` with a machine alone are refused, and the da
   started it as well as by the workers placed in its sandbox (docs/unity-lifecycle.md, "The exclusive turn"). Only a
   worker's turn is ranked so: a person's turn (w1894) and a turn with no worker session (a person's own timed run) still
   close every worker's editor and ask their players to quit, whatever their priority (w6856's review).
+  **A build keeps the priority it started at** (w6870, lothsahn): a worker sent a lower request after it started a build
+  would otherwise lower that build's rank with it. The Unity slot arbiter writes the run's session priority into its
+  `grant-*.json` (`priority`, `requests`; a waiting pair leg's own priority, not its raise), and the turn ranks the build
+  by the higher of that and the session's mark now (`benchBuildExempt`, `startPriority`). The bench queue does the same
+  for a shared ticket once it is granted (bench_queue.py `priority_of`: the higher of the mark now and `priority` recorded
+  at take; a ticket still waiting ranks by the mark now, so it never ends a holder's turn the old rules kept; not for an
+  exclusive ticket or an editor's or player's life ticket; a pair run's waiting leg records `pair.from` at take, frantic as
+  release; RULES_VERSION 10). And a pair leg that holds its side counts one level up against the turn, as the Unity slot
+  gate counts it (`heldSideKept`, w5341), unless the turn's holder is an older pair's waiting leg. Neither counts in a
+  person's turn or a turn with no worker session (`ranked` false, w6884): those still get the quiet machine.
 
   **A person stops a worker's bench ticket** (w3730, lothsahn, 2026-11-08: "Make sure that this situation can never happen
   again… get it fixed"). Two ways in, one path (`server/benchStop.ts` `BenchStops.stop`):
