@@ -1,0 +1,1 @@
+- The read log's helper heal (w6599) counts the FFFactoryReadLog task as installed only when it runs as SYSTEM from the admin-only `ProgramData\FFFactoryReadLog\bin`, not by its name alone, so a task of that name an account registers itself no longer stops the heal (w7091, w7085 L3). Its Windows Add-Type test gets a temp folder of its own and passes unelevated (L1).

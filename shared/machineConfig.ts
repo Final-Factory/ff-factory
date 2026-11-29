@@ -112,6 +112,8 @@ export const PORTAL_CONFIG_KEYS = [
   'librarySeedCopy',
   'librarySeedGB',
   'unityBelowNormal',
+  'playerMaxFps',
+  'playerRefusedArgs',
   'slotRepos',
   'commitCheck',
   'protectedPaths',
@@ -140,6 +142,8 @@ export const PORTAL_KEY_HOMES: Readonly<Record<(typeof PORTAL_CONFIG_KEYS)[numbe
   librarySeedCopy: 'record',
   librarySeedGB: 'record',
   unityBelowNormal: 'record',
+  playerMaxFps: 'record',
+  playerRefusedArgs: 'record',
   slotRepos: 'record',
   commitCheck: 'record',
   protectedPaths: 'record',
@@ -203,6 +207,8 @@ export const MACHINE_RECORD_KEY_HOMES: Readonly<Record<keyof Machine, 'config' |
   librarySeedCopy: 'config',
   librarySeedGB: 'config',
   unityBelowNormal: 'config',
+  playerMaxFps: 'config',
+  playerRefusedArgs: 'config',
   slotRepos: 'config',
   commitCheck: 'config',
   noTimedRuns: 'config',
@@ -520,6 +526,11 @@ export interface MachineConfigReport {
    * retry left), so the portal knows which of its writes this report's file already shows.
    */
   portalSeq?: number;
+  /**
+   * w7076, warn stage, either mode: who but the file's owner, an administrator or SYSTEM (root) can write the file or
+   * replace it, as the daemon's last check found (machine/machineConfigWriters.ts). Reported only: its values are still taken.
+   */
+  writers?: string;
 }
 
 /** The report for one machine: its config file's text (undefined: no file) against its daemon.json. */
@@ -561,6 +572,7 @@ export function sanitizeMachineConfigReport(v: unknown): MachineConfigReport | u
     if (typeof v.writeError === 'string') out.writeError = v.writeError.slice(0, 300);
     if (typeof v.portalSeq === 'number' && Number.isFinite(v.portalSeq)) out.portalSeq = v.portalSeq;
   } else if (v.mode === 'warn') out.mode = 'warn';
+  if (typeof v.writers === 'string' && v.writers) out.writers = v.writers.slice(0, 600);
   return out;
 }
 
@@ -579,6 +591,39 @@ export const SANDBOX_LIMIT_BOUNDS = {
   diskCriticalGB: [1, 10_000],
   maxSandboxAgents: [1, 16],
 } as const satisfies Record<string, readonly [number, number]>;
+
+/** w7026: the bounds of a machine's playerMaxFps, in frames per second (add_machine, machine_update, machine.json's portal section). */
+export const PLAYER_MAX_FPS_BOUNDS = [30, 1000] as const;
+
+/** w7026: `v` as a playerMaxFps the daemon may apply (a whole number within PLAYER_MAX_FPS_BOUNDS), else undefined: no cap. */
+export function playerMaxFpsOf(v: unknown): number | undefined {
+  return typeof v === 'number' && Number.isInteger(v) && v >= PLAYER_MAX_FPS_BOUNDS[0] && v <= PLAYER_MAX_FPS_BOUNDS[1] ? v : undefined;
+}
+
+/** w7026: a machine's playerRefusedArgs: at most this many flags of at most this many characters each. */
+export const PLAYER_REFUSED_ARGS_BOUNDS = { items: 16, chars: 64 } as const;
+
+/** w7026: whether `v` is one refused flag: "-" and 1 to 63 characters without whitespace (a launch switch such as -force-device-index). */
+const isRefusedFlag = (v: unknown): v is string => typeof v === 'string' && v.length <= PLAYER_REFUSED_ARGS_BOUNDS.chars && /^-\S+$/.test(v);
+
+/** w7026: why `v` is no playerRefusedArgs list (each entry trimmed first), or undefined. An empty list is one: it clears the key. */
+export function playerRefusedArgsProblem(v: unknown): string | undefined {
+  if (!Array.isArray(v) || v.length > PLAYER_REFUSED_ARGS_BOUNDS.items) return `not a list of at most ${PLAYER_REFUSED_ARGS_BOUNDS.items} flags`;
+  const bad = v.find((x) => !isRefusedFlag(typeof x === 'string' ? x.trim() : x));
+  return bad === undefined ? undefined : `${JSON.stringify(bad)} is not a flag (it starts with "-", has no spaces and is at most ${PLAYER_REFUSED_ARGS_BOUNDS.chars} characters)`;
+}
+
+/** w7026: the list as the portal stores it: entries trimmed, each once, none as undefined. Not a list as it is, for portalValueProblem to refuse. */
+export function playerRefusedArgsOf(v: unknown): string[] | undefined {
+  if (!Array.isArray(v)) return undefined;
+  const kept = [...new Set(v.map((x) => (typeof x === 'string' ? x.trim() : x)))];
+  return kept.length ? (kept as string[]) : undefined;
+}
+
+/** w7026: the entries of `v` the daemon may refuse by (the valid flags of a list, trimmed), none for anything else. */
+export function playerRefusedArgsIn(v: unknown): string[] {
+  return Array.isArray(v) ? v.map((x) => (typeof x === 'string' ? x.trim() : x)).filter(isRefusedFlag) : [];
+}
 
 /**
  * A folder as the portal stores it (add_machine's machine_dir, server/machines.ts machineDir): trimmed, without a trailing
@@ -610,6 +655,7 @@ export function portalStoredValue(k: string, v: unknown): unknown {
     }
   };
   if (k === 'librarySeed') return dir(v);
+  if (k === 'playerRefusedArgs' && Array.isArray(v) && v.every((x) => typeof x === 'string')) return playerRefusedArgsOf(v);
   if (k === 'protectedPaths' && Array.isArray(v)) {
     // Blank entries dropped, as machine_update's protected_paths drops them (w7002 review 2).
     const kept = v.filter((p) => typeof p !== 'string' || p.trim() !== '').map(dir);
@@ -670,6 +716,10 @@ export function portalValueProblem(k: string, v: unknown): string | undefined {
         return isInt(v, SANDBOX_LIMIT_BOUNDS[k][0], SANDBOX_LIMIT_BOUNDS[k][1]);
       case 'librarySeedGB':
         return isNum(v, 0, 10_000);
+      case 'playerMaxFps':
+        return isInt(v, PLAYER_MAX_FPS_BOUNDS[0], PLAYER_MAX_FPS_BOUNDS[1]);
+      case 'playerRefusedArgs':
+        return playerRefusedArgsProblem(v) === undefined;
       case 'librarySeed':
         // "" clears the seed, as add_machine's library_seed "" does.
         return v === '' || absolute(v);
@@ -901,6 +951,7 @@ export function machineConfigLine(r: MachineConfigReport | undefined, portal: Re
     // An old error with nothing left to write is past (w7002 review P2-5): the daemon keeps it until its next write.
     if (r.writeError && (!synced || Object.keys(synced.write).length)) parts.push(`the daemon did not write the portal's values into the file: ${r.writeError}`);
   }
+  if (r.writers) parts.push(`others can write the file (w7076, warn only: its values are still taken): ${r.writers}`);
   if (r.unknown.length) parts.push(`daemon.json keys no config or install writes: ${r.unknown.join(', ')}`);
   if (outside.length) parts.push(`differs from its OS's machines outside the config: ${outside.join(', ')}`);
   return parts.length ? `machine config (${r.mode === 'enforce' ? 'w7002, enforce' : 'w6949, warn only'}): ${parts.join('; ')}` : undefined;

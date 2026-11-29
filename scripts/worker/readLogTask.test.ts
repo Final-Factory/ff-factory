@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { readLogStep } from './elevatedRun.ts';
-import { elevatedTools, stepEnv, systemDirectory, systemRun, READ_LOG_DIR_SDDL, READ_LOG_RESOLVE_PS, READ_LOG_TASK_SDDL, TRUSTED_INSTALLER, installReadLogTask, machineProgramData, removeReadLogTask, shared, readLogTaskDir, readLogTaskPrepPs, readLogTaskXml } from './readLogTask.ts';
+import { elevatedTools, stepEnv, systemDirectory, systemRun, READ_LOG_DIR_SDDL, READ_LOG_RESOLVE_PS, READ_LOG_TASK_SDDL, TRUSTED_INSTALLER, installReadLogTask, machineProgramData, removeReadLogTask, shared, readLogTaskDir, readLogTaskPrepPs, readLogTaskReadPs, readLogTaskVerdict, readLogTaskXml } from './readLogTask.ts';
 
 const SID = 'S-1-5-21-111-222-333-1001';
 
@@ -242,7 +242,60 @@ test('w7075 finding 1, on Windows: a COR_PROFILER planted in the caller\'s envir
   const ps = (env: NodeJS.ProcessEnv) => spawnSync(tools.powershell, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', probe], { encoding: 'utf8', windowsHide: true, timeout: 120_000, env });
   // the control: the inherited environment hands them on (no COR_ENABLE_PROFILING, so nothing loads)
   assert.match(ps(planted).stdout, /COR=C:\\nowhere\\w7075-probe\.dll;NODE=--require/);
-  const r = ps({ ...stepEnv(sys) });
-  assert.match(r.stdout, /^COR=;NODE=$/m, r.stderr);
-  assert.match(r.stdout, /ADDTYPE=7075/, r.stderr);
+  // w7091 (w7085 L1): stepEnv's TEMP is C:\Windows\Temp, which only an administrator may write; the real build points it
+  // at the locked folder, and this test at a folder of its own, so it passes in a shell that is not elevated too.
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'w7091-'));
+  try {
+    const r = ps({ ...stepEnv(sys), TEMP: tmp, TMP: tmp });
+    assert.match(r.stdout, /^COR=;NODE=$/m, r.stderr);
+    assert.match(r.stdout, /ADDTYPE=7075/, r.stderr);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// w7091 (w7085 L3): the helper heal counts the task there only when it is the installer's, never by its name alone.
+const PD = 'C:\\ProgramData';
+const EXE = `${PD}\\FFFactoryReadLog\\bin\\ffreadlog-0123456789ab.exe`;
+const said = (taskXml: string, dir = PD) => `FFW-DIR ${dir}\nFFW-TASK ${Buffer.from(taskXml, 'utf8').toString('base64')}\n`;
+const installers = readLogTaskXml(EXE, SID);
+
+test('w7091 L3: the installer\'s own task counts as there', () => {
+  assert.deepEqual(readLogTaskVerdict(said(installers)), { ok: true, why: "the installer's" });
+  assert.equal(readLogTaskVerdict(said(installers.replace(`<Command>${EXE}</Command>`, `<Command>&quot;${EXE}&quot;</Command>`))).ok, true);
+  assert.equal(readLogTaskVerdict(said(installers.replace('<UserId>S-1-5-18</UserId>', '<UserId>NT AUTHORITY\\SYSTEM</UserId>'))).ok, true);
+});
+
+test('w7091 L3: a task of that name an account registered, or one running anything else, is drift', () => {
+  // the account's own task: its own SID, a group, or no principal at all (the name alone counted it there before w7091)
+  assert.equal(readLogTaskVerdict(said(installers.replace('<UserId>S-1-5-18</UserId>', `<UserId>${SID}</UserId>`))).ok, false);
+  assert.equal(readLogTaskVerdict(said(installers.replace('<UserId>S-1-5-18</UserId>', '<GroupId>S-1-5-32-545</GroupId>'))).ok, false);
+  assert.equal(readLogTaskVerdict(said(installers.replace(/<UserId>[^<]*<\/UserId>/, ''))).ok, false);
+  // SYSTEM, but its program is somewhere a user may write, or not the helper, or by a path that climbs out of bin
+  for (const cmd of ['C:\\Users\\x\\ffreadlog-0123456789ab.exe', `${PD}\\FFFactoryReadLog\\ffreadlog-0123456789ab.exe`, `${PD}\\FFFactoryReadLog\\bin\\evil.exe`, `${PD}\\FFFactoryReadLog\\bin\\..\\..\\x\\ffreadlog-0123456789ab.exe`, `D:\\ProgramData\\FFFactoryReadLog\\bin\\ffreadlog-0123456789ab.exe`, 'powershell.exe'])
+    assert.equal(readLogTaskVerdict(said(installers.replace(`<Command>${EXE}</Command>`, `<Command>${cmd}</Command>`))).ok, false, cmd);
+  // a second action, or a COM handler instead
+  assert.equal(readLogTaskVerdict(said(installers.replace('</Exec>', '</Exec><Exec><Command>C:\\x.exe</Command></Exec>'))).ok, false);
+  assert.equal(readLogTaskVerdict(said(installers.replace(/<Exec>[\s\S]*<\/Exec>/, '<ComHandler><ClassId>{0}</ClassId></ComHandler>'))).ok, false);
+  // not registered, or a read that did not finish
+  assert.deepEqual(readLogTaskVerdict(`FFW-DIR ${PD}\nFFW-NOTASK\n`), { ok: false, why: 'not registered' });
+  assert.equal(readLogTaskVerdict('').ok, false);
+  assert.equal(readLogTaskVerdict(`FFW-TASK ${Buffer.from(installers).toString('base64')}\n`).ok, false);
+  assert.throws(() => readLogTaskReadPs("x'; evil"), /not a task name/);
+});
+
+test('w7091 L3, on Windows: the unelevated read finds the machine\'s ProgramData and says a missing task is not there', { skip: process.platform !== 'win32' }, () => {
+  const sys = systemDirectory();
+  assert.ok(sys);
+  const r = spawnSync(elevatedTools(sys).powershell, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', readLogTaskReadPs('FFW-w7091-no-such-task')], { encoding: 'utf8', windowsHide: true, timeout: 60_000, env: stepEnv(sys) });
+  assert.match(r.stdout, /^FFW-DIR [A-Za-z]:\\/m, r.stderr);
+  assert.deepEqual(readLogTaskVerdict(r.stdout), { ok: false, why: 'not registered' }, r.stdout + r.stderr);
+});
+
+test('w7091 L3: the helper heal reads the task through readLogTaskVerdict, not by its name alone', () => {
+  const src = fs.readFileSync(path.join(import.meta.dirname, 'worker.ts'), 'utf8');
+  const body = /function readLogTaskThere\(\)[^{]*\{([\s\S]*?)\n\}/.exec(src)?.[1] ?? '';
+  assert.match(body, /readLogTaskVerdict\(/);
+  assert.match(body, /readLogTaskReadPs\(/);
+  assert.doesNotMatch(body, /schtasks/);
 });

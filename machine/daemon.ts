@@ -1243,6 +1243,11 @@ export class Daemon {
         // w6316 finding 2: its layouts and leases in players/<slot> are the daemon's writes for the shared-lock watch.
         daemonWrites: (folders) => this.sharedWrites.begin(folders),
         lastInputAt: () => this.personInputAt,
+        // w7026: the pool settings' cap on a leg's player frame rate (the portal's welcome, else daemon.json's)
+        playerMaxFps: () => this.currentPool()?.playerMaxFps,
+        // w7026: launch flags no leg's player here is started with (a belt for a portal that does not refuse them up front)
+        playerRefusedArgs: () => this.currentPool()?.playerRefusedArgs,
+        machineId: cfg.id,
         // w1996: on a worker computer the run queues like any timed leg and borrows a free sandbox's player slots
         worker: {
           sandboxIds: () => (this.pool ? this.pool.list().map((sb) => sb.id) : []),
@@ -3266,8 +3271,9 @@ export class Daemon {
    */
   private machineConfigReport(recheck = true) {
     try {
-      const r = readMachineConfigReport({ configFile: this.cfg.configFile, root: this.cfg.root, home: HOME, trust: this.mcTrust });
-      if (recheck && r.mode === 'enforce' && r.held === 'not checked yet') this.checkMachineConfigTrust();
+      const { unchecked, ...r } = readMachineConfigReport({ configFile: this.cfg.configFile, root: this.cfg.root, home: HOME, trust: this.mcTrust });
+      // w7076: a file in either mode is checked for who else may write it; an enforcing one for its trust as well.
+      if (recheck && unchecked) this.checkMachineConfigTrust();
       return { ...r, ...(this.mcWriteError ? { writeError: this.mcWriteError } : {}), ...(this.mcPortalSeq !== undefined ? { portalSeq: this.mcPortalSeq } : {}) };
     } catch (e) {
       log(`machine config (w6949): ${(e as Error).message}`);
@@ -3310,12 +3316,21 @@ export class Daemon {
   private mcPendingWrite?: { values: Record<string, unknown>; seq: number | undefined; at: number };
 
   /** w7002: the last trust check of the machine config file (machineConfigTrust), and whether one runs. */
-  private mcTrust?: { held?: string; stamp: string };
+  private mcTrust?: { held?: string; stamp: string; writers?: string };
   private mcTrustRunning = false;
   /** Checks in a row that gave no verdict to keep (w7002 review S5): machineConfigRecheckDelay backs off on them. */
   private mcTrustFailures = 0;
   /** The one pending re-check (review 2): while it waits, a hello starts no other. */
   private mcTrustTimer?: NodeJS.Timeout;
+
+  /** Whether the file changed since the last check (its verdict is of another stamp). */
+  private mcTrustStale(): boolean {
+    try {
+      return !!readMachineConfigReport({ configFile: this.cfg.configFile, root: this.cfg.root, home: HOME, trust: this.mcTrust }).unchecked;
+    } catch {
+      return false;
+    }
+  }
 
   private checkMachineConfigTrust() {
     if (this.mcTrustRunning || this.mcTrustTimer || this.stopped) return;
@@ -3327,7 +3342,7 @@ export class Daemon {
         const r = this.machineConfigReport(false);
         if (r) this.send({ type: 'machine_config', machineConfig: this.machineConfigSent(r) });
         // A slow or failing owner check is not a verdict to keep; a file changed during the check is checked again.
-        const why = t.retry ? 'retry' : r?.held === 'not checked yet' ? 'changed' : undefined;
+        const why = t.retry ? 'retry' : this.mcTrustStale() ? 'changed' : undefined;
         this.mcTrustFailures = why ? this.mcTrustFailures + 1 : 0;
         again = machineConfigRecheckDelay(this.mcTrustFailures, why);
       })
@@ -3446,6 +3461,8 @@ export class Daemon {
       compact: true,
       // w1946: it plays timed runs for workers elsewhere (a worker install), and the ones it holds now.
       ...(this.timed ? { timedRuns: true, timedActive: this.timed.active() } : {}),
+      // w7026: when this computer booted, so the portal can tell a daemon restart from the machine going down under a timed run.
+      bootedAt: new Date(Date.now() - os.uptime() * 1000).toISOString(),
       // w3939: it holds the nightly lab's fixtures (<root>/nightly-history/fixtures, never on C:) for the portal to copy.
       ...(labFixtures ? { labFixtures: true } : {}),
       // w5924: it makes, reports and deletes light agent folders (machine/lightFolders.ts).
