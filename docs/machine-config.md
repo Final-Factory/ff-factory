@@ -28,8 +28,8 @@ and `machine/machineConfig.ts` (the daemon's read). Tests: `machine/machineConfi
       next update keeps it. Where there was no file it seeds one from daemon.json as it is, so turning it on changes
       nothing.
 
-   The portal's section (its record, NO_TIMED_RUNS/NO_PLAYERS) is still only reported: the portal does not take its
-   values from the file yet, and a fresh install does not read one yet. The install test in
+   The portal's section (its record, NO_TIMED_RUNS/NO_PLAYERS) is still only reported (w7002 builds the portal's half,
+   "The portal's values" below), and a fresh install does not read one yet. The install test in
    `machine/machineConfigEnforce.test.ts` rebuilds a machine's daemon.json from its file: a bare daemon.json with only
    what the installer derives converges to the file's every key, and a second update changes nothing.
 
@@ -55,6 +55,33 @@ If the new daemon does not come back after an enforcing update, the link job's p
 old code, so the old daemon starts on the settings it ran with and the next update only reports. A restore that fails
 is said, and the code still goes back. An update seen through drops the kept copy; every update drops a stale one
 before it starts. The other way back is `machine_update machine_config warn`. Tests: `machine/machineConfigEnforce.test.ts`.
+
+## The portal's values (w7002)
+
+lothsahn, 2026-11-29, deciding which side wins: "The worker setting files should be the system of record. The portal
+should reflect what the worker has, and if there is a discrepancy the portal should fix it by updating its value. If a
+user makes a setting change on the portal to be sent to the worker, it should overwrite whatever the worker currently
+has." So the file wins when they differ; a person's change on the portal is sent to the machine, and its daemon writes it
+into the file (never a worker). Stages, as above:
+
+1. **Warn (built).** The daemon's report carries its `machineConfig` mode and, in enforce, whether it may act on the file
+   (`held`, or `trusted`): the same checks an enforcing update makes (the fence, the owner, the id;
+   machine/machineConfig.ts `machineConfigTrust`). The owner check runs PowerShell on Windows, so the daemon runs it after
+   it starts and sends the report again (`machine_config`); a file changed since (its stamp) is "not checked yet" until
+   checked again. For an enforcing machine whose daemon trusts the file, list_machines says what the portal would take
+   (`portalConfigPlan`): each key whose file value differs and is within the portal's bounds (`portalValueProblem`:
+   add_machine's sizing 1 to 8, Unity 0 to 8, the enums, short text, the config section's shapes); a value out of bounds
+   is kept as the portal has it and named. A key the file leaves out is never unset: an enforcing update seeds a file with
+   an empty portal section, so the portal's value goes into the file instead. `noSsh` is the machine's install's (its
+   root.json), so a file that differs is only reported. Warn machines' lines are as before. Nothing is taken or written.
+2. **Enforce (next; lothsahn's go, prototyped on LothDesktop first).** The portal takes the plan into its record and
+   config.json's machines section, and sends its values the file lacks, and a person's change, to the daemon, which writes
+   them into the file.
+
+Where every key of the portal's machine record comes from is `MACHINE_RECORD_KEY_HOMES` (shared/machineConfig.ts: config,
+daemon, install, identity or state), typed over the record so a new field without a home fails tsc, and its test checks
+that every choice in it is a key of the file (`machine/machinePortalConfig.test.ts`): no per-machine choice lies outside
+the file.
 
 ## Where it lives
 

@@ -3089,6 +3089,14 @@ export class MachineManager {
       case 'worker_fence':
         this.takeFence(id, msg.fence);
         return;
+      case 'machine_config': {
+        // w7002: its report again, once its daemon checked who may have written the file; kept within bounds as the hello's.
+        const machineConfig = sanitizeMachineConfigReport(msg.machineConfig);
+        if (!m.info || !machineConfig) return;
+        m.info = { ...m.info, machineConfig };
+        this.store.putMachine(m);
+        return;
+      }
       case 'self_update_offer': {
         // w4672: the hello offered no update over the link (its root.json unreadable then); the daemon offers it now.
         const h = this.hellos.get(id);

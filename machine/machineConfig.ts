@@ -7,7 +7,7 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { machineConfigPath, machineConfigReport, type MachineConfig, type MachineConfigRead, type MachineConfigReport } from '../shared/machineConfig.ts';
+import { convergeDaemonConfig, machineConfigMode, machineConfigPath, machineConfigReport, workerFenceOf, type MachineConfig, type MachineConfigRead, type MachineConfigReport } from '../shared/machineConfig.ts';
 
 const execFileP = promisify(execFile);
 
@@ -35,9 +35,19 @@ export function readMachineConfigReport(o: {
   platform?: NodeJS.Platform;
   env?: NodeJS.ProcessEnv;
   file?: string;
+  /** w7002: machineConfigTrust's answer, once the daemon has it (enforce only; absent, or of another file: not checked yet). */
+  trust?: { held?: string; stamp: string };
 }): MachineConfigReport {
   const file = o.file ?? machineConfigPath(o.platform ?? process.platform, o.env ?? process.env, o.home);
   const daemon = o.daemon ?? rawDaemonJson(o.configFile);
+  const mode = machineConfigMode(daemon.machineConfig);
+  // A file changed since its check (another stamp) is not checked yet: its owner may be another now.
+  const checked = o.trust && o.trust.stamp === machineConfigStamp(file) ? o.trust : undefined;
+  const trust = mode === 'warn' ? {} : checked ? (checked.held ? { held: checked.held } : { trusted: true as const }) : { held: 'not checked yet' };
+  return { ...readReport(file, daemon, o), mode, ...trust };
+}
+
+function readReport(file: string, daemon: Record<string, unknown>, o: { root?: string; home: string }): MachineConfigReport {
   let text: string | undefined;
   let readError: string | undefined;
   try {
@@ -46,6 +56,42 @@ export function readMachineConfigReport(o: {
     if ((e as NodeJS.ErrnoException).code !== 'ENOENT') readError = (e as Error).message;
   }
   return machineConfigReport(file, text, daemon, { root: o.root, home: o.home, readError });
+}
+
+/** w7002: the file as it is now (its size, change time and inode), or "missing": a trust check holds for one stamp only. */
+export function machineConfigStamp(file: string): string {
+  try {
+    const s = fs.statSync(file);
+    return `${s.size}:${s.mtimeMs}:${s.ctimeMs}:${s.ino}`;
+  } catch {
+    return 'missing';
+  }
+}
+
+/**
+ * w7002: whether an enforcing daemon may have the portal act on its file, as an enforcing update would act on it
+ * (convergeDaemonConfig with the owner check): `held` says why not. Warn, or no file: nothing is held. The owner check
+ * runs PowerShell on Windows, so the daemon runs this once after it starts, never in its hello.
+ */
+export async function machineConfigTrust(o: { configFile?: string; daemon?: Record<string, unknown>; id: string; home: string; platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; file?: string }): Promise<{ held?: string; stamp: string }> {
+  const platform = o.platform ?? process.platform;
+  const file = o.file ?? machineConfigPath(platform, o.env ?? process.env, o.home);
+  const daemon = o.daemon ?? rawDaemonJson(o.configFile);
+  // Taken before the read, so a file changed during the check reads as another stamp and is checked again.
+  const stamp = machineConfigStamp(file);
+  if (machineConfigMode(daemon.machineConfig) !== 'enforce') return { stamp };
+  const read = readMachineConfigFile(file);
+  const fence = workerFenceOf(platform);
+  let ownerProblem: string | undefined;
+  if (read.state === 'read' && daemon[fence.key] === fence.want) {
+    try {
+      ownerProblem = await machineConfigOwnerProblem(file, { platform });
+    } catch (e) {
+      ownerProblem = `its owner could not be read (${(e as Error).message.split(/\r?\n/)[0]})`;
+    }
+  }
+  const held = convergeDaemonConfig({ daemon, id: o.id, platform, read, ownerProblem }).held;
+  return held ? { held, stamp } : { stamp };
 }
 
 // ---------------------------------------------------------------- enforce stage (w6949): the installer's and updater's IO

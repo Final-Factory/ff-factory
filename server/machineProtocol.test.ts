@@ -194,7 +194,10 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // daemon never answers it).
 // w6792 (no bump): the 'self_reboot' message { selfReboot } (whether the machine reboots itself when its daemon stays stuck);
 // an older portal drops it (onMessage has no default case), and an older daemon never sends it (the panel then shows none).
-const DECIDED = { protocol: 9, fingerprint: 'e07e3aa283a862ee' };
+// w7002 (no bump): the 'machine_config' message { machineConfig } (its machine config report again, once the daemon's
+// trust check of the file is done); an older portal drops it (no default case), and an older daemon never sends it (its
+// hello's report then stands, with no mode: read as warn).
+const DECIDED = { protocol: 9, fingerprint: '45b30ca89412b33f' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {
