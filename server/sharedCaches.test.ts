@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { judgePath } from './cleanupFolders.ts';
-import { UvCachePruner, applyMediumUvToolDir, findUv, pinnedUv, mediumUvCacheDir, mediumUvCacheFor, mediumUvToolDir, mediumUvToolFor, workerUvToolBinDir, workerUvToolDir, prunedBytes, sandboxUvEnv, uvCandidates, workerDeterminismAuditDir, workerUvCacheDir } from '../machine/sharedCaches.ts';
+import { UvCachePruner, applyMediumUvToolDir, findUv, pinnedGh, pinnedUv, mediumUvCacheDir, mediumUvCacheFor, mediumUvToolDir, mediumUvToolFor, workerUvToolBinDir, workerUvToolDir, prunedBytes, sandboxUvEnv, uvCandidates, workerDeterminismAuditDir, workerUvCacheDir } from '../machine/sharedCaches.ts';
 import { rootEnv } from '../machine/daemon.ts';
 import { MEDIUM_CHILDREN } from '../machine/lowIntegrity.ts';
 import { LOCKED_CHILDREN } from '../machine/writeLock.ts';
@@ -199,4 +199,28 @@ test('w7004 step 3b: pinnedUv is the Windows copy only when its stamp is ok, and
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('w7004 step 4: pinnedGh is the Windows copy only when its stamp is ok, and the daemon-folder gh on Mac and Linux only when it is a file', () => {
+  const ok = () => ({ ok: true, why: 'stamped' });
+  const whys: string[] = [];
+  const why = (w: string) => void whys.push(w);
+  assert.equal(pinnedGh('V:\\ffw', 'V:\\ffw\\daemon', 'win32', { ready: ok }), 'V:\\ffw\\tools\\gh\\bin\\gh.exe');
+  assert.equal(pinnedGh('V:\\ffw', 'V:\\ffw\\daemon', 'win32', { ready: () => ({ ok: false, why: 'none there' }), why }), undefined);
+  assert.equal(pinnedGh(undefined, 'V:\\ffw\\daemon', 'win32', { ready: ok, why }), undefined);
+  assert.deepEqual(whys, ['none there', 'no worker root']);
+  const gh = path.join('/ffw/daemon', 'gh-2.106.0', 'bin', 'gh');
+  for (const platform of ['darwin', 'linux'] as const) {
+    assert.equal(pinnedGh('/ffw', '/ffw/daemon', platform, { isFile: (p) => p === gh }), gh, platform);
+    assert.equal(pinnedGh('/ffw', '/ffw/daemon', platform, { isFile: () => false }), undefined, `${platform}: not placed`);
+  }
+  assert.equal(pinnedGh('/ffw', '/ffw/daemon', 'freebsd', { isFile: () => true }), undefined);
+});
+
+test('w7004 step 4: every gh the daemon picks (agents\' PATH, its login watch, the Low self-test, trustedGh) comes from its one pinned-gh decision', () => {
+  const src = fs.readFileSync(path.join(import.meta.dirname, '..', 'machine', 'daemon.ts'), 'utf8');
+  assert.ok(src.includes('useDaemonGh(found);'), 'trustedGh gets the decision');
+  assert.ok(src.includes("probe(cmd === 'gh' && pinnedGhExe ? pinnedGhExe : cmd, args, o)"), 'the gh login watch');
+  assert.ok(src.includes("const where = pinned ? undefined : await exec('where.exe', ['gh']"), 'the Low self-test');
+  assert.ok(src.includes('uvDir, ghExe && path.dirname(ghExe)]'), "agents' PATH");
 });
