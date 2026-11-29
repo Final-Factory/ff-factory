@@ -77,7 +77,8 @@ test('w7036: the protected launch runs node and the code from an Administrators-
     const text = await launchElevated(c.steps, { tag: c.tag, strict: true, env: { ...process.env, FFW_ELEVATED_ROUTE: '' } });
     assert.match(text, /removed 1 line\(s\) from /);
     assert.ok(c.ran());
-    assert.doesNotMatch(text, /protected elevated launch/, text);
+    // Node flags the test runner adds are left out with a WARNING; the route itself must not have fallen back.
+    assert.doesNotMatch(text, /protected elevated launch \(w7036, warn only\)|refused the elevated launch/, text);
     const d = protectedDir(c.tag);
     assert.equal(ownerOf(d), 'S-1-5-32-544');
     assert.deepEqual(fs.readdirSync(d), ['elevated.log'], 'the copies go; the log stays for the caller');
@@ -134,7 +135,8 @@ test('w7036: a copy whose hash differs from what the caller read warns and runs 
           assert.ok(c.ran());
         } else {
           assert.equal(r.status, REFUSED_EXIT, `${r.stdout}${r.stderr}${log}`);
-          assert.match(log, /FAILED: protected elevated launch \(w7036\): the copy of .*elevatedCheck\.ts/);
+          assert.match(`${log}${r.stderr}`, /FAILED: protected elevated launch \(w7036\): the copy of .*elevatedCheck\.ts/);
+          assert.match(log, /FAILED: protected elevated launch \(w7036\): the copy of .*elevatedCheck\.ts/, `stderr: ${r.stderr}`);
           assert.ok(!c.ran(), 'nothing ran');
         }
       } finally {
@@ -173,7 +175,8 @@ test('w7048 finding 4: a source that is a link is refused (enforce: exit 86, FAI
       const r = spawnSync(plan.exe, plan.argLine.split(' '), { encoding: 'utf8', timeout: 5 * 60_000 });
       const log = fs.existsSync(plan.logs[0]) ? fs.readFileSync(plan.logs[0], 'utf8') : '';
       assert.equal(r.status, REFUSED_EXIT, `${r.stdout}${r.stderr}${log}`);
-      assert.match(log, /FAILED: protected elevated launch \(w7036\): .* is a link/);
+      assert.match(`${log}${r.stderr}`, /FAILED: protected elevated launch \(w7036\): .* is a link/);
+      assert.match(log, /FAILED: protected elevated launch \(w7036\): .* is a link/, `stderr: ${r.stderr}`);
       assert.ok(!c.ran(), 'nothing ran');
       assert.deepEqual(fs.readdirSync(protectedDir(c.tag)), ['elevated.log'], 'refused, the copies go too');
     } finally {
@@ -195,7 +198,7 @@ test('w7048 finding 2: the protected child gets the machine environment, not the
     const out = path.join(dir, 'env.txt');
     const tmp = path.join(dir, 'tmp');
     const realProgramData = process.env.ProgramData || 'C:\\ProgramData';
-    const env: NodeJS.ProcessEnv = { ...process.env, OPENSSL_CONF: 'C:\\planted\\openssl.cnf', OPENSSL_MODULES: 'C:\\planted', SSL_CERT_FILE: 'C:\\planted\\ca.pem', COR_ENABLE_PROFILING: '0', COR_PROFILER: '{00000000-0000-0000-0000-000000000000}', COR_PROFILER_PATH: 'C:\\planted\\p.dll', COMPLUS_Version: 'v0', DOTNET_STARTUP_HOOKS: 'C:\\planted\\h.dll', NODE_OPTIONS: '--require C:\\planted\\x.js', NODE_PATH: 'C:\\planted', TEMP: 'C:\\planted-temp', TMP: 'C:\\planted-temp', ProgramData: 'C:\\planted-pd', ALLUSERSPROFILE: 'C:\\planted-pd', PSModulePath: 'C:\\planted', Path: `C:\\planted;${process.env.Path ?? process.env.PATH ?? ''}` };
+    const env: NodeJS.ProcessEnv = { ...process.env, OPENSSL_CONF: 'C:\\planted\\openssl.cnf', OPENSSL_MODULES: 'C:\\planted', SSL_CERT_FILE: 'C:\\planted\\ca.pem', COR_ENABLE_PROFILING: '0', COR_PROFILER: '{00000000-0000-0000-0000-000000000000}', COR_PROFILER_PATH: 'C:\\planted\\p.dll', COMPLUS_FfwPlanted: 'C:\\planted', DOTNET_STARTUP_HOOKS: 'C:\\planted\\h.dll', NODE_OPTIONS: '--require C:\\planted\\x.js', NODE_PATH: 'C:\\planted', TEMP: 'C:\\planted-temp', TMP: 'C:\\planted-temp', ProgramData: 'C:\\planted-pd', ALLUSERSPROFILE: 'C:\\planted-pd', PSModulePath: 'C:\\planted', Path: `C:\\planted;${process.env.Path ?? process.env.PATH ?? ''}` };
     const r = runPs(`${fns}\n$c = Start-Child "$sys\\cmd.exe" '/d /c set > "${out}"' $true '${tmp}' '${dir}'\nexit $c`, env);
     assert.equal(r.status, 0, `${r.stdout}${r.stderr}`);
     const vars = new Map(fs.readFileSync(out, 'utf8').split(/\r?\n/).filter((l) => l.includes('=')).map((l) => [l.slice(0, l.indexOf('=')).toUpperCase(), l.slice(l.indexOf('=') + 1)] as const));

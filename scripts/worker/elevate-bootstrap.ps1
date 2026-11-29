@@ -133,7 +133,11 @@ try {
   Assert-Protected $D
   # The log: the one file the account may read (w7048 finding 4); node appends to it and keeps its rights.
   $log = [IO.Path]::Combine($D, 'elevated.log')
+  # Its rules are all explicit: a security descriptor given at creation is not merged with the folder's inherited rules.
   $fs = [Security.AccessControl.FileSecurity]::new()
+  $fs.SetAccessRuleProtection($true, $false)
+  $fs.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]::new($SidA), 'FullControl', 'Allow'))
+  $fs.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]::new($SidS), 'FullControl', 'Allow'))
   $fs.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]::new($UserSid), 'Read', 'Allow'))
   [IO.File]::Create($log, 1, [IO.FileOptions]::None, $fs).Dispose()
   $tmp = [IO.Path]::Combine($D, 'tmp')
@@ -157,7 +161,9 @@ try {
 } catch {
   $why = "$($_.Exception.Message)" -replace '"', "'"
   if ($Enforce -or -not $OldNode) {
-    if ($D) { try { [IO.File]::AppendAllText([IO.Path]::Combine($D, 'elevated.log'), "FAILED: protected elevated launch (w7036): $why`r`n") } catch {} }
+    $line = "FAILED: protected elevated launch (w7036): $why"
+    [Console]::Error.WriteLine($line)
+    if ($D) { try { [IO.File]::AppendAllText([IO.Path]::Combine($D, 'elevated.log'), "$line`r`n") } catch { [Console]::Error.WriteLine("the protected log took no line: $($_.Exception.Message)") } }
     $code = 86  # REFUSED_EXIT in elevatedRoute.ts
   } else {
     # Warn only: the route before w7036, with the reason in its log.
