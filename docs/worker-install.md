@@ -180,7 +180,13 @@ portal's ssh. It runs the same node, script and arguments as before w7036, throu
 
 **What it does not close:**
 - The elevated `powershell.exe` itself starts with an environment UAC builds from the account's `HKCU\Environment`, so a
-  `COR_PROFILER` set there loads into it.
+  `COR_PROFILER` set there loads into it. CLR settings the account can write under `HKCU\Software\Microsoft\.NETFramework`
+  may reach both elevated PowerShells the same way (a guess, not checked).
+- Under warn, any failure in the copy step falls back to the checkout's code, not only a folder that was already there.
+  An account can force that: delete or lock a source file after the installer reads it, so the copy fails. The bootstrap
+  writes the reason to the protected `elevated.log` before the checkout's code starts (w7058), and it does the same for a
+  changed copy's hash. The installer joins that log into what it shows, so the account can make the downgrade happen but
+  cannot hide it. Enforce (w7049) refuses instead.
 - The checkout is writable by the account at rest. The route closes the gap between the installer reading the code and
   the elevated half running it, not a change made before the installer starts.
 - A process that is already elevated (an administrator's ssh update) still runs the steps itself, from its own code.

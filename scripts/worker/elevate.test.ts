@@ -131,7 +131,8 @@ test('w7036: a copy whose hash differs from what the caller read warns and runs 
         const log = fs.existsSync(plan.logs[0]) ? fs.readFileSync(plan.logs[0], 'utf8') : '';
         if (mode === 'warn') {
           assert.equal(r.status, 0, `${r.stdout}${r.stderr}${log}`);
-          assert.match(log, /WARNING: protected elevated launch \(w7036, warn only\): the copy of .*elevatedCheck\.ts has SHA-256/);
+          // Twice: the bootstrap's own line (w7058 finding C: it does not rest on the code it warns about), then node's.
+          assert.equal(log.match(/WARNING: protected elevated launch \(w7036, warn only\): the copy of .*elevatedCheck\.ts has SHA-256/g)?.length, 2, log);
           assert.ok(c.ran());
         } else {
           assert.equal(r.status, REFUSED_EXIT, `${r.stdout}${r.stderr}${log}`);
@@ -161,29 +162,39 @@ test('w7036: the recovery FFW_ELEVATED_ROUTE=old runs the launch before w7036 an
   }
 });
 
-test('w7048 finding 4: a source that is a link is refused (enforce: exit 86, FAILED in the log, nothing ran, the copies gone)', { skip: !isElevatedWin && 'an elevated Windows runner only' }, () => {
-  const c = keyCase('link');
-  try {
-    const plan = elevatedPlan({ src: SRC, windowsDir: winDir(), programFiles: programFiles(), tag: c.tag, tempDir: os.tmpdir(), steps: c.steps, nodeExe: process.execPath, execArgv: process.execArgv, userSid: mySid(), mode: 'enforce' });
-    assert.ok(plan.dir, plan.warnings.join('\n'));
-    // The steps file is a symbolic link to the real bytes (same hash): a link could read a file only administrators may.
-    for (const w of plan.writes) {
-      fs.writeFileSync(`${w.file}.real`, w.bytes, { flag: 'wx' });
-      fs.symlinkSync(`${w.file}.real`, w.file, 'file');
-    }
+test('w7048 finding 4: a source that is a link is refused (enforce: exit 86, FAILED in the log, nothing ran; warn: the fallback, its reason in the protected log); the copies go', { skip: !isElevatedWin && 'an elevated Windows runner only' }, () => {
+  for (const mode of ['enforce', 'warn'] as const) {
+    const c = keyCase(`link-${mode}`);
     try {
-      const r = spawnSync(plan.exe, plan.argLine.split(' '), { encoding: 'utf8', timeout: 5 * 60_000 });
-      const log = fs.existsSync(plan.logs[0]) ? fs.readFileSync(plan.logs[0], 'utf8') : '';
-      assert.equal(r.status, REFUSED_EXIT, `${r.stdout}${r.stderr}${log}`);
-      assert.match(`${log}${r.stderr}`, /FAILED: protected elevated launch \(w7036\): .* is a link/);
-      assert.match(log, /FAILED: protected elevated launch \(w7036\): .* is a link/, `stderr: ${r.stderr}`);
-      assert.ok(!c.ran(), 'nothing ran');
-      assert.deepEqual(fs.readdirSync(protectedDir(c.tag)), ['elevated.log'], 'refused, the copies go too');
+      const plan = elevatedPlan({ src: SRC, windowsDir: winDir(), programFiles: programFiles(), tag: c.tag, tempDir: os.tmpdir(), steps: c.steps, nodeExe: process.execPath, execArgv: process.execArgv, userSid: mySid(), mode });
+      assert.ok(plan.dir, plan.warnings.join('\n'));
+      // The steps file is a symbolic link to the real bytes (same hash): a link could read a file only administrators may.
+      for (const w of plan.writes) {
+        fs.writeFileSync(`${w.file}.real`, w.bytes, { flag: 'wx' });
+        fs.symlinkSync(`${w.file}.real`, w.file, 'file');
+      }
+      try {
+        const r = spawnSync(plan.exe, plan.argLine.split(' '), { encoding: 'utf8', timeout: 5 * 60_000 });
+        const log = fs.existsSync(plan.logs[0]) ? fs.readFileSync(plan.logs[0], 'utf8') : '';
+        if (mode === 'enforce') {
+          assert.equal(r.status, REFUSED_EXIT, `${r.stdout}${r.stderr}${log}`);
+          assert.match(`${log}${r.stderr}`, /FAILED: protected elevated launch \(w7036\): .* is a link/);
+          assert.match(log, /FAILED: protected elevated launch \(w7036\): .* is a link/, `stderr: ${r.stderr}`);
+          assert.ok(!c.ran(), 'nothing ran');
+        } else {
+          // Any failure in the copy step falls back under warn. The reason is in the protected log, written by the
+          // bootstrap before the checkout's code starts, so that code cannot drop it (w7058 finding C).
+          assert.equal(r.status, 0, `${r.stdout}${r.stderr}${log}`);
+          assert.match(log, /WARNING: protected elevated launch \(w7036, warn only\): .* is a link; ran the steps from the checkout instead/, `stderr: ${r.stderr}`);
+          assert.ok(c.ran(), 'the fallback ran the step');
+        }
+        assert.deepEqual(fs.readdirSync(protectedDir(c.tag)), ['elevated.log'], 'the copies go either way');
+      } finally {
+        for (const w of plan.writes) for (const f of [w.file, `${w.file}.real`]) fs.rmSync(f, { force: true });
+      }
     } finally {
-      for (const w of plan.writes) for (const f of [w.file, `${w.file}.real`]) fs.rmSync(f, { force: true });
+      c.done();
     }
-  } finally {
-    c.done();
   }
 });
 

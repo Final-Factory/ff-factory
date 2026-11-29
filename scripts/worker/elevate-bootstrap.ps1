@@ -116,6 +116,13 @@ function New-AdminSecurity {
   $sec.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]::new($SidS), 'FullControl', $inh, $np, 'Allow'))
   return $sec
 }
+function Add-Log([string]$line) {
+  # The bootstrap's own lines in the protected log (w7058 finding C): a warning or a fallback reason must not reach the log
+  # only through the code it warns about. Its failure is said on stderr, never hidden.
+  [Console]::Error.WriteLine($line)
+  if (-not $D) { return }
+  try { [IO.File]::AppendAllText([IO.Path]::Combine($D, 'elevated.log'), "$line`r`n") } catch { [Console]::Error.WriteLine("the protected log took no line: $($_.Exception.Message)") }
+}
 # FFW-MAIN
 
 $warn = @()
@@ -151,7 +158,9 @@ try {
     if ($got -ne $f[2]) {
       $why = "the copy of $($f[1]) has SHA-256 $got, not the $($f[2]) the installer read (it changed after that read)"
       if ($Enforce) { throw $why }
-      $warn += "WARNING: protected elevated launch (w7036, warn only): $why; it runs anyway"
+      $w = "WARNING: protected elevated launch (w7036, warn only): $why; it runs anyway"
+      Add-Log $w
+      $warn += $w
     }
   }
   [IO.File]::WriteAllText([IO.Path]::Combine($D, 'package.json'), '{"type":"module"}')
@@ -161,13 +170,14 @@ try {
 } catch {
   $why = "$($_.Exception.Message)" -replace '"', "'"
   if ($Enforce -or -not $OldNode) {
-    $line = "FAILED: protected elevated launch (w7036): $why"
-    [Console]::Error.WriteLine($line)
-    if ($D) { try { [IO.File]::AppendAllText([IO.Path]::Combine($D, 'elevated.log'), "$line`r`n") } catch { [Console]::Error.WriteLine("the protected log took no line: $($_.Exception.Message)") } }
+    Add-Log "FAILED: protected elevated launch (w7036): $why"
     $code = 86  # REFUSED_EXIT in elevatedRoute.ts
   } else {
-    # Warn only: the route before w7036, with the reason in its log.
-    $code = Start-Child $OldNode ("$OldArgs --warning `"WARNING: protected elevated launch (w7036, warn only): $why; ran the steps from the checkout instead`"") $false '' ''
+    # Warn only: the route before w7036. The reason goes to the protected log first (when the folder was made), then to
+    # the checkout's code, whose own log the account can change.
+    $w = "WARNING: protected elevated launch (w7036, warn only): $why; ran the steps from the checkout instead"
+    Add-Log $w
+    $code = Start-Child $OldNode ("$OldArgs --warning `"$w`"") $false '' ''
   }
 } finally {
   # Everything but the log goes, refused or not; this launch's folders more than a day old go whole. Only inside $P,
