@@ -36,6 +36,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { RunnerCensus } from './benchRunners.ts';
 import { runnerRestartScript } from './hostGuard.ts';
+import { HEALS_PER_DAY, HEAL_WARN_TAIL, type HealMark, type RunnerHealMode, addMark, healKey, healVerdict } from './runnerHeal.ts';
 import { COOLDOWN_MS, busySince } from './runnerUnits.ts';
 
 export type EnvPlatform = 'darwin' | 'win32';
@@ -63,8 +64,10 @@ export interface RestartEntry {
 export interface RunnerEnvState {
   /** Runners restarted and not yet seen back for RESTART_SETTLE_MS. */
   restarting: RestartEntry[];
-  /** The temp folder each runner was restarted once for: never again for it. */
+  /** The temp folder each runner was restarted once for: a later restart for it is a heal (w7013). */
   done: Record<string, string>;
+  /** w7013: the heals of each runner (machine/runnerHeal.ts): never twice for one key, at most HEALS_PER_DAY in 24 h. */
+  healed?: Record<string, HealMark[]>;
 }
 
 /** Wait this long after a restart before a runner that is not there counts as gone (run-helper.cmd waits 5 s). */
@@ -186,6 +189,13 @@ export interface RunnerEnvDeps {
   configure(r: EnvRunner, want: [string, string][]): Promise<void>;
   /** Whether the running listener has the configured environment; undefined when that cannot be read. */
   current(r: EnvRunner, pid: number, want: [string, string][]): Promise<boolean | undefined>;
+  /**
+   * w7013: what the running listener has instead, as a stable text (macOS: the loaded values of the wanted keys that differ;
+   * Windows: when .env last changed after the listener started); undefined when that cannot be read. A heal is keyed by it.
+   */
+  seen?(r: EnvRunner, pid: number, want: [string, string][]): Promise<string | undefined>;
+  /** w7013: daemon.json runnerEnvHeal (machine/runnerHeal.ts runnerHealMode), read at every look; unset: "warn". */
+  healMode?(): RunnerHealMode;
   /** Why the runner must not be restarted here (a Windows service), or undefined. */
   unrestartable?(r: EnvRunner, pid: number): Promise<string | undefined>;
   /** Restarts it with its configuration: macOS bootout and bootstrap; Windows its listener ended with exit code 2. */
@@ -243,7 +253,8 @@ export class RunnerEnv {
 
   private state(): RunnerEnvState {
     const s = this.d.readState();
-    return { restarting: Array.isArray(s?.restarting) ? s.restarting : [], done: s?.done && typeof s.done === 'object' ? s.done : {} };
+    const healed = s?.healed && typeof s.healed === 'object' ? s.healed : undefined;
+    return { restarting: Array.isArray(s?.restarting) ? s.restarting : [], done: s?.done && typeof s.done === 'object' ? s.done : {}, ...(healed ? { healed } : {}) };
   }
 
   private save(s: RunnerEnvState) {
@@ -302,6 +313,45 @@ export class RunnerEnv {
     return changed;
   }
 
+  /**
+   * w7013: whether a listener whose one restart for this temp folder is used may be healed: what it has instead read (seen),
+   * not already restarted for, under HEALS_PER_DAY, and daemon.json runnerEnvHeal "enforce" ("warn" says so once per key).
+   */
+  private async healable(r: EnvRunner, pid: number, want: [string, string][], s: RunnerEnvState): Promise<{ key: string; seen: string } | undefined> {
+    const heal = (key: string, text: string) => {
+      if (this.said.has(key)) return;
+      this.said.add(key);
+      this.d.log(`runner units: ${r.name} (${r.root}): ${text}`);
+    };
+    let seen: string | undefined;
+    try {
+      seen = await this.d.seen?.(r, pid, want);
+    } catch {
+      seen = undefined;
+    }
+    if (seen === undefined) {
+      heal(`${r.name}/seen`, `could not read what listener pid ${pid} has instead of ${wantText(want)}: not restarted for it (w7013)`);
+      return undefined;
+    }
+    const key = healKey(want, seen);
+    const v = healVerdict(s.healed?.[r.name], key, this.d.now());
+    if (v === 'again') {
+      heal(`${r.name}/again/${key}`, `listener pid ${pid} still has ${seen} after its restart for it: left running (w7013)`);
+      return undefined;
+    }
+    if (v === 'capped') {
+      heal(`${r.name}/capped/${key}`, `listener pid ${pid} has ${seen}, but it was restarted ${HEALS_PER_DAY} times in 24 h for its environment: left running (w7013)`);
+      return undefined;
+    }
+    const mode = this.d.healMode?.() ?? 'warn';
+    if (mode === 'off') return undefined;
+    if (mode === 'warn') {
+      heal(`${r.name}/warn/${key}`, `idle listener pid ${pid} has ${seen}, not what this daemon wrote (${wantText(want)}): would restart it once (${HEAL_WARN_TAIL})`);
+      return undefined;
+    }
+    return { key, seen };
+  }
+
   private idle(r: EnvRunner, c: RunnerCensus): { pid: number } | undefined {
     const p = this.d.platform;
     const l = c.listeners.find((x) => sameRoot(x.root, r.root, p));
@@ -337,14 +387,16 @@ export class RunnerEnv {
         try {
           await this.d.configure(r, want);
           this.said.delete(`${r.name}/write`);
+          this.ok.clear(); // a listener seen with the old values is asked again (w7013)
           this.d.log(`runner env: ${r.name} (${r.root}): wrote ${want.map(([k, v]) => `${k}=${v}`).join(', ')} into ${r.plist ?? '.env'} (w5999)`);
         } catch (e) {
           this.sayOnce(`${r.name}/write`, `${r.name} (${r.root}): could not write its configuration (${(e as Error).message})`);
         }
         continue; // the restart, if one is needed, is the next pass's
       }
-      // an idle listener started without it: restarted once
-      if (s.done[r.name] === tmp || s.restarting.some((e) => e.name === r.name)) continue;
+      // an idle listener started without it: restarted once; a later mismatch is a heal (w7013)
+      if (s.restarting.some((e) => e.name === r.name)) continue;
+      const once = s.done[r.name] === tmp;
       const t = this.last.get(r.name);
       if (t !== undefined && this.d.now() - t < COOLDOWN_MS) continue;
       const l = this.idle(r, census);
@@ -370,24 +422,45 @@ export class RunnerEnv {
         this.sayOnce(`${r.name}/unrestartable`, `${r.name} (${r.root}): ${why}: not restarted for its temp folder`);
         continue;
       }
+      // w7046: a just-started listener, or one resumed for its reconnect, is neither paused nor busy: a hold still keeps it
+      if (this.d.held(r)) {
+        this.sayOnce(`${r.name}/held`, `${r.name} (${r.root}): a load-gate hold has this machine's runners: not restarted for its environment while it lasts (w7013)`);
+        continue;
+      }
+      const heal = once ? await this.healable(r, l.pid, want, s) : undefined;
+      if (once && !heal) continue;
       // a fresh look just before it: the pass's census can be seconds old (w5884 N1), a bench turn may have paused it
       const fresh = await this.d.census();
       const again = this.idle(r, fresh);
       if (!again || again.pid !== l.pid) continue;
-      s.done[r.name] = tmp;
+      // every restart for its environment counts toward HEALS_PER_DAY, the first too (as on Linux)
+      (s.healed ??= {})[r.name] = addMark(s.healed[r.name], heal ? heal.key : healKey(want, 'first restart'), this.d.now());
+      if (!heal) s.done[r.name] = tmp;
       s.restarting.push({ name: r.name, root: r.root, ...(r.plist ? { plist: r.plist } : {}), at: this.d.now(), pid: l.pid });
       this.save(s); // before the restart: a daemon that dies in it still starts the runner again
       changed = false;
       this.last.set(r.name, this.d.now());
       try {
         await this.d.restart(r, l.pid);
-        this.d.log(`runner env: ${r.name} (${r.root}): idle listener pid ${l.pid} started without TMPDIR=${tmp}: restarted once for it (w5999)`);
+        if (heal) this.d.log(`runner units: ${r.name} (${r.root}): idle listener pid ${l.pid} has ${heal.seen}, not what this daemon wrote (${wantText(want)}): restarted once for it (w7013)`);
+        else this.d.log(`runner env: ${r.name} (${r.root}): idle listener pid ${l.pid} started without TMPDIR=${tmp}: restarted once for it (w5999)`);
       } catch (e) {
-        this.d.log(`runner env: ${r.name} (${r.root}): restarting idle listener pid ${l.pid} for its temp folder failed: ${(e as Error).message}; started again if it is gone (w5999)`);
+        this.d.log(`runner ${heal ? 'units' : 'env'}: ${r.name} (${r.root}): restarting idle listener pid ${l.pid} for its ${heal ? 'environment' : 'temp folder'} failed: ${(e as Error).message}; started again if it is gone (${heal ? 'w7013' : 'w5999'})`);
       }
     }
     if (changed) this.save(s);
   }
+}
+
+const wantText = (want: [string, string][]) => want.map(([k, v]) => `${k}=${v}`).join(', ');
+
+/** What a loaded environment has instead of the wanted values (the differing keys, "(unset)" for a missing one), or "". */
+export function seenText(have: Map<string, string>, want: [string, string][], platform: EnvPlatform): string {
+  const h = new Map([...have].map(([k, v]) => [keyOf(k, platform), v]));
+  return want
+    .filter(([k, v]) => h.get(keyOf(k, platform)) !== v)
+    .map(([k]) => `${k}=${h.get(keyOf(k, platform)) ?? '(unset)'}`)
+    .join(', ');
 }
 
 /** TerminateProcess(pid, 2) of one process of this user's, as a PowerShell script (exit code 2: run-helper.cmd relaunches). */
@@ -430,7 +503,7 @@ export interface RunnerEnvOpsInput {
   exec(cmd: string, args: string[]): Promise<string>;
 }
 
-export type RunnerEnvOps = Pick<RunnerEnvDeps, 'runners' | 'tempDir' | 'configured' | 'configure' | 'current' | 'unrestartable' | 'restart' | 'alive' | 'start' | 'readState' | 'writeState'>;
+export type RunnerEnvOps = Pick<RunnerEnvDeps, 'runners' | 'tempDir' | 'configured' | 'configure' | 'current' | 'seen' | 'unrestartable' | 'restart' | 'alive' | 'start' | 'readState' | 'writeState'>;
 
 export const runnerEnvStateFile = (workerRoot: string) => path.join(workerRoot, 'tmp', 'runner-env.json');
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -517,6 +590,10 @@ export function runnerEnvOps(o: RunnerEnvOpsInput): RunnerEnvOps {
         const env = launchctlEnv(await o.exec('launchctl', ['print', job(r)]).catch(() => undefined));
         return env === undefined ? undefined : hasEnv(env, want, platform);
       },
+      seen: async (r, _pid, want) => {
+        const env = launchctlEnv(await o.exec('launchctl', ['print', job(r)]).catch(() => undefined));
+        return env === undefined ? undefined : seenText(env, want, platform) || undefined;
+      },
       // runsvc.sh answers SIGTERM by stopping its listener for good: launchd unloads the job, then loads it from its plist
       restart: async (r) => {
         await o.exec('launchctl', ['bootout', job(r)]);
@@ -592,6 +669,8 @@ export function runnerEnvOps(o: RunnerEnvOpsInput): RunnerEnvOps {
       if (!Number.isFinite(started)) return undefined;
       return started > fs.statSync(envFile(r)).mtimeMs;
     },
+    // Windows shows no other process's environment: the .env it has not read is named by when it last changed
+    seen: async (r) => `.env changed at ${new Date(fs.statSync(envFile(r)).mtimeMs).toISOString()} after it started`,
     // config.cmd --runasservice leaves .service: RunnerService.exe runs that listener, not run.cmd's loop
     unrestartable: async (r) => (fs.existsSync(path.join(r.root, '.service')) ? 'it runs as a Windows service, which takes .env at its next start' : undefined),
     restart: async (_r, pid) => {
