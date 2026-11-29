@@ -183,6 +183,11 @@ export async function helperFlagsFor(read: () => Promise<Record<string, string>>
   return got ?? lastHelpers ?? { ...HELPERS_PENDING };
 }
 
+/** w7093: the helper read still running after a hello answered without it (late, pending or the last read's), else undefined. */
+export function helperReadInFlight(): Promise<Record<string, string>> | undefined {
+  return helperRead;
+}
+
 /** For tests: forget the helper read in flight and the last one. */
 export function resetHelperFlags(): void {
   helperRead = undefined;
