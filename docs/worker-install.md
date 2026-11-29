@@ -951,8 +951,12 @@ Both are the way back with no person at the machine: with either, every update (
 keeps to the helpers root.json remembers, as before w6913, and makes nothing new; and while the agent node's or
 ffu-server's rule reads open to any address or cannot be read, no update and no tools run rebuilds the rules at all
 (`Skipped the firewall rules (w6913): helper_heal is warn and ...`), since firewall.ps1 would narrow it. An install and a
-join make the helpers whatever the setting. The daemon's flags are reported whatever the setting. On a Mac or Linux PC
-the setting changes nothing: the slot config and the portal's key need no administrator, and every update writes them.
+join make the helpers whatever the setting. The daemon's flags are reported whatever the setting. **Mac and Linux run the
+same check** (w6913): the slot config (`~/.config/finalfactory/player-slots.json`) and the portal's key in
+`~/.ssh/authorized_keys` where an sshd answers (Remote Login on a Mac), read from the machine by the daemon's hello and
+after every update. Both are written again by every update with no administrator rights, so drift there needs no prompt:
+the next update puts it back, whatever the setting. Off the baseline shows on the card as on Windows; `helper_heal off`
+silences the line.
 
 After the helper baseline, every update, tools run and fresh install also prints the machine config's line
 (`Machine config (w6949...)`, warn only): where daemon.json is off the machine's `machine.json`, kept at the OS's config

@@ -45,7 +45,7 @@ import { gitFence, gitFenceEnv, isGit, REFUSED_EXIT, refusedStderr } from '../..
 import { daemonNodePinLine } from '../../shared/machineBaseline.ts';
 import { pathWithFirst, pinnedLfsDir, pinnedNode, placePinnedTools, toolsOnlyRoot, withoutGonePinned } from './unixTools.ts';
 import { leftoverAside, processesNaming, putOldInstallBack, setOldInstallAside } from './reinstallPosix.ts';
-import { helperDrift, helperDriftLine, helperHealSetting, readHealRecord, readHelperBaseline, unityEditors, type HelperHealSetting } from '../../machine/helperBaseline.ts';
+import { helperDrift, helperDriftLine, helperHealSetting, readHealRecord, readHelperBaseline, readUnixHelpers, unityEditors, type HelperHealSetting } from '../../machine/helperBaseline.ts';
 import { dropDaemonJsonBefore, keepDaemonJsonBefore, machineConfigOwnerProblem, readMachineConfigFile, readMachineConfigReport, writeMachineConfigFile } from '../../machine/machineConfig.ts';
 import { convergeDaemonConfig, machineConfigAfter, machineConfigMode, machineConfigPath, machineConfigUpdateLine, workerFenceOf, type MachineConfigConverge, type MachineConfigMode } from '../../shared/machineConfig.ts';
 import { NODE_GROUP, agentNodeDir, agentNodeExe, ensureAgentNode, ensureDaemonNode, firewallCheckScript, parseFirewallCheck } from '../../server/agentNode.ts';
@@ -3213,13 +3213,13 @@ export async function tools(root: string, ownerFlag?: string): Promise<number> {
 }
 
 /**
- * w6913, warn stage: where this Windows computer is off the helper baseline the installer gives every Windows worker
+ * w6913: where this computer is off the helper baseline the installer gives every worker of its OS
  * (machine/helperBaseline.ts), read from the machine itself, unelevated, whatever root.json remembers: a join whose
  * prompt was declined or skipped, or an update nobody could answer, leaves root.json and the machine apart. Changes
  * nothing; helperHeal off says nothing.
  */
 async function helperBaselineReport(l: Layout, m: Manifest, heal: HelperHealSetting) {
-  if (!isWin || heal === 'off') return;
+  if (heal === 'off') return;
   // A report, never a verdict: whatever it meets, the update, tools run or install goes on as it would without it (a
   // throw here would fail a link update and put the old daemon back, w6913 review).
   const drift = await helperDriftNow(l, m);
@@ -3228,17 +3228,18 @@ async function helperBaselineReport(l: Layout, m: Manifest, heal: HelperHealSett
   // Nothing off any more: a declined heal's record goes, so a later loss asks again.
   if (!drift.length && declined) clearHealRecord(l.root);
   const after = declined && drift.length ? `The heal's administrator prompt was declined or failed on ${declined.at.slice(0, 10)} (${declined.why.slice(0, 160)}); updates (over the daemon's link, or install.ps1 -Update not elevated) ask again only when something new is missing; one from an administrator PowerShell makes them now.` : undefined;
-  say(helperDriftLine(drift, heal, after) ?? 'Helper baseline (w6913): the firewall rules (the agent node tailnet only), the slot config and the portal key where an sshd runs are as the installer gives them.');
+  say(helperDriftLine(drift, heal, after) ?? `Helper baseline (w6913): ${isWin ? 'the firewall rules (the agent node tailnet only), ' : ''}the slot config and the portal key where an sshd runs are as the installer gives them.`);
 }
 
 /**
- * helperDrift of this Windows computer as it is now (machine/helperBaseline.ts), read unelevated: [] off Windows, and
+ * helperDrift of this computer as it is now (machine/helperBaseline.ts), read unelevated (a Mac or Linux PC: readUnixHelpers), and
  * undefined when the read itself threw. `keyPlaced`: the portal's key was just written to the account's own file, which
  * root.json lists only after the step. Never throws.
  */
 async function helperDriftNow(l: Layout, m: Manifest, keyPlaced = false): Promise<string[] | undefined> {
-  if (!isWin) return [];
   try {
+    // A Mac or Linux PC: its slot config and the portal's key where an sshd runs (no firewall rules are made there).
+    if (!isWin) return helperDrift(await readUnixHelpers({ root: l.root, pairs: m.slots, platform: process.platform }));
     const flags = await readHelperBaseline({ root: l.root, pairs: m.slots, key: keyPlaced || m.outside.some((x) => x.kind === 'authorized-key'), ps: (script) => ps('reading the helper baseline', script, 60_000), ...(m.firewallSuffix ? { suffix: m.firewallSuffix } : {}) });
     return helperDrift(flags);
   } catch {
