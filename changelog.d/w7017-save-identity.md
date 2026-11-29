@@ -2,4 +2,4 @@
   `user.email` in any gitconfig (biscuit), saveWork's commit failed with "unable to auto-detect email address". Now a
   sandbox whose git names no name or no email commits as `FF Factory save <ff-factory-save@users.noreply.github.com>`,
   passed as `-c` on Windows, macOS and Linux alike. A configured identity is kept, and no gitconfig is changed. Slot
-  rescue (w6803) and move rescue (w6998) already did this. Tests: `saveWork.test.ts` (w7017).
+  rescue (w6803) already did this, and move rescue (w6998) does too. Tests: `saveWork.test.ts` (w7017).
