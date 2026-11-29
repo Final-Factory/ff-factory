@@ -112,7 +112,8 @@ const KEY_BLOB_RE = /^[A-Za-z0-9+/]{16,4096}={0,3}$/;
  */
 const ACCOUNT_PART = '[^"/\\\\\\[\\]:;|=,+*?<>\\p{Cc}]';
 const ACCOUNT_RE = new RegExp(`^${ACCOUNT_PART}{1,256}(\\\\${ACCOUNT_PART}{1,256})?$`, 'u');
-const SUFFIX_RE = /^[A-Za-z0-9 ._()-]{1,64}$/;
+/** A firewall group suffix (--firewall-suffix, -GroupSuffix). worker.ts firewallSuffixFlag refuses anything else when the option is read. */
+export const SUFFIX_RE = /^[A-Za-z0-9 ._()-]{1,64}$/;
 
 /** firewall.ps1's parameters (worker.ts firewallArgs) and what each value must be. */
 const FIREWALL_PARAMS: Record<string, 'path' | 'paths' | 'int' | 'switch' | 'unity' | 'suffix'> = {

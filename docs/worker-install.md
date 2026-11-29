@@ -147,7 +147,12 @@ devdrive.ps1 with only their parameters, the firewall paths under the root, the 
 range refuses them all before any runs (a `FAILED: refused the administrator steps` line). A command line with no
 `--check` (an installer from before w7035 still in memory) only warns (`WARNING: administrator step check`). Recovery
 with nobody at the PC, in the environment of the installer or update (over the portal's ssh): `FFW_ELEVATED_CHECK=warn`
-makes the field check warn and run the steps, as before w7035, and `FFW_ELEVATED_HASH=warn` makes the hash check warn. macOS and Linux have no administrator step: the installer runs
+makes the field check warn and run the steps, as before w7035, and `FFW_ELEVATED_HASH=warn` makes the hash check warn. One refused field refuses the whole batch, the ssh key step with it. On a fresh install there is no ssh yet, so the way back
+is `FFW_ELEVATED_CHECK=warn` in the environment of an install run by hand or over ssh. The installer refuses a bad
+`--firewall-suffix` when it reads the option, and writes `--dev-drive-skip` as `U,T` whatever form it was given, so neither
+reaches the check as a refusal. A process of the same account can also set `FFW_ELEVATED_CHECK=warn` in the caller's
+environment. That is no new hole: such a process already controls the non-elevated caller and its checkout. The check
+guards the steps file and the fields between the caller and the elevated half, not a compromised caller. macOS and Linux have no administrator step: the installer runs
 as the account and never elevates there, and `elevatedSteps` refuses rather than start one.
 
 **Symlinks on Windows** (w596): the root's clone gets `core.symlinks false`. The daemon runs non-elevated, where

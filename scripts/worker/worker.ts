@@ -25,7 +25,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { checkMode, checkSteps, readStepsFile, sha256Hex, stepsFromBytes, MAX_STEPS_BYTES, type CheckMode, type ElevatedStep } from './elevatedCheck.ts';
+import { checkMode, checkSteps, readStepsFile, sha256Hex, stepsFromBytes, MAX_STEPS_BYTES, SUFFIX_RE, type CheckMode, type ElevatedStep } from './elevatedCheck.ts';
 import { newLinuxCode, swapInLinuxCode } from './linuxCode.ts';
 import { LABEL, MIN_NODE, agentPath, bundle, macControlScript, macProbeScript, macReloadLines, nodeSupport, parseMacProbe, parseWinProbe, plist } from '../../server/machineDeploy.ts';
 import { linuxControlScript, linuxReloadLines, parseUnitShow, systemdUnit, unitFile, unitName, unitPathOf, withUnitPath } from '../../server/machineDeployLinux.ts';
@@ -1730,6 +1730,11 @@ export function syncPlayerFolders(players: string, keep: string[], log: (line: s
   return out;
 }
 
+/** A Windows path in the one form the elevated half's field check takes: backslashes, normalized (the Hub's list may hold C:/Program Files/...). Anything else is left as it is. */
+export function windowsPathForm(p: string): string {
+  return /^[A-Za-z]:[\\/]/.test(p) ? path.win32.normalize(p) : p;
+}
+
 export function firewallArgs(action: 'add' | 'remove', l: Layout, slots: number, editors: string[], suffix?: string): string[] {
   const script = path.join(SRC, 'scripts', 'worker', 'firewall.ps1');
   // The agents' node (w1742, server/agentNode.ts): its path gets its rule before the rollout first puts node there.
@@ -1737,7 +1742,7 @@ export function firewallArgs(action: 'add' | 'remove', l: Layout, slots: number,
   const node = action === 'add' ? ['-AgentNode', agentNodeExe(l.root), '-StaleUnder', l.tmp] : [];
   // ffu-server in every ffu slot, from Tailscale only (w5442, machine/ffuSlots.ts ffuServerExes).
   const ffu = action === 'add' ? ['-FfuServer', ffuServerExes(l.root).join(';')] : [];
-  return ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, '-Root', l.players, '-Pairs', String(slots), ...node, ...ffu, ...(action === 'remove' ? ['-Remove'] : []), ...(editors.length ? ['-UnityExe', editors.join(';')] : []), ...(suffix ? ['-GroupSuffix', suffix] : [])];
+  return ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, '-Root', l.players, '-Pairs', String(slots), ...node, ...ffu, ...(action === 'remove' ? ['-Remove'] : []), ...(editors.length ? ['-UnityExe', editors.map(windowsPathForm).join(';')] : []), ...(suffix ? ['-GroupSuffix', suffix] : [])];
 }
 
 /**
@@ -3566,6 +3571,20 @@ export interface UninstallOptions {
   keepRegistration: boolean;
 }
 
+/**
+ * The uninstall's administrator steps (w7035). The elevated half now refuses a batch whose field is out of range, or the
+ * prompt is declined; the uninstall goes on with the rest (the root, the service, the portal's registration) and ends
+ * non-zero, with the reason in a WARNING line. Exported for tests (`run` stands in for elevatedSteps).
+ */
+export async function uninstallElevated(steps: ElevatedStep[], root: string, run: (steps: ElevatedStep[], o: { root: string }) => Promise<string> = elevatedSteps): Promise<{ text: string; failed: boolean }> {
+  if (!steps.length) return { text: '', failed: false };
+  try {
+    return { text: await run(steps, { root }), failed: false };
+  } catch (e) {
+    return { text: `WARNING: the administrator steps (${steps.map((s) => s.kind).join(', ')}) did not run, and the uninstall goes on without them: ${(e as Error).message}`, failed: true };
+  }
+}
+
 export async function uninstall(o: UninstallOptions): Promise<void> {
   const given = path.resolve(o.root);
   const at = !fs.existsSync(path.join(given, 'root.json')) ? (readMoved(given) ?? given) : given;
@@ -3650,7 +3669,8 @@ export async function uninstall(o: UninstallOptions): Promise<void> {
     for (const dir of [l.sandboxes, l.seed]) if (unlinkRootFolder(dir)) say(`Removed the junction ${dir}.`);
     steps.push({ kind: 'dev-drive', args: devDrivePsArgs(['-Action', 'remove', '-Root', hostDirOf(m.devDrive, l.root)]) });
   }
-  if (steps.length) say(await elevatedSteps(steps, { root: l.root }));
+  const stepsRun = await uninstallElevated(steps, l.root);
+  if (stepsRun.text) say(stepsRun.text);
   if (!isWin && slotConfigRoot(macSlotConfig())?.startsWith(l.root)) {
     fs.rmSync(macSlotConfig(), { force: true });
     say(`Removed ${macSlotConfig()}.`);
@@ -3683,7 +3703,7 @@ export async function uninstall(o: UninstallOptions): Promise<void> {
   // 6. Prove it.
   const left = await check(l.root, m);
   report(left, m);
-  if (left.some((c) => c.present)) process.exitCode = 5;
+  if (left.some((c) => c.present) || stepsRun.failed) process.exitCode = 5;
 }
 
 // ---------------------------------------------------------------- check: what of an install exists here
@@ -3974,10 +3994,13 @@ export function devDriveFlags(opts: Record<string, string>, flags: Set<string>):
   if (gb !== undefined && !/^\d+$/.test(gb)) throw new Error(`--dev-drive-max-gb is a whole number of GB (got "${gb}")`);
   const skip = opts['dev-drive-skip'];
   if (skip !== undefined && !/^[A-Za-z](?:[,;]?[A-Za-z])*$/.test(skip)) throw new Error(`--dev-drive-skip is drive letters, like U,T (got "${skip}")`);
+  // w7035: UT, U;T and u,t all mean U,T. The one form every later step takes is upper case letters joined by commas: the
+  // elevated half's field check allows only that (elevatedCheck.ts), and devdrive-lib.ps1 ConvertTo-Letters reads it.
+  const skipLetters = skip === undefined ? '' : skip.replace(/[,;]/g, '').toUpperCase().split('').join(',');
   return {
     ...(flags.has('no-dev-drive') ? { devDrive: 'off' as const } : flags.has('dev-drive') || flags.has('move-to-dev-drive') ? { devDrive: 'on' as const } : {}),
     ...(gb !== undefined ? { devDriveMaxGB: Number(gb) } : {}),
-    ...(skip ? { devDriveSkip: skip } : {}),
+    ...(skipLetters ? { devDriveSkip: skipLetters } : {}),
     ...(flags.has('move-to-dev-drive') ? { moveToDevDrive: true } : {}),
   };
 }
@@ -3994,12 +4017,19 @@ export function instanceOptions(name: string, root: string, opts: Record<string,
   return {
     instance: name,
     service: opts.service ?? (platform === 'win32' ? `${win.TASK_NAME}-${name}` : `${LABEL}.${name}`),
-    firewallSuffix: opts['firewall-suffix'] ?? name,
+    firewallSuffix: firewallSuffixFlag(opts['firewall-suffix']) ?? name,
     unitySlotsDir: opts['unity-slots-dir'] ?? p.join(root, 'unity-slots'),
     noCleanup: true,
     ssh: false,
     env: { CLAUDE_CONFIG_DIR: opts['claude-config-dir'] ?? p.join(root, 'claude') },
   };
+}
+
+/** `--firewall-suffix <text>` (w7035): a short group suffix, as the elevated half's field check allows. Refused here, before anything changes. Exported for tests. */
+export function firewallSuffixFlag(v: string | undefined): string | undefined {
+  if (v === undefined) return undefined;
+  if (!SUFFIX_RE.test(v)) throw new Error(`--firewall-suffix is 1 to 64 letters, digits, spaces and . _ ( ) - (got "${v}")`);
+  return v;
 }
 
 export async function main(argv = process.argv.slice(2)) {
@@ -4012,6 +4042,7 @@ export async function main(argv = process.argv.slice(2)) {
     // w7001: a fresh install's own fence and machine config switch (a bare flag is refused, as on the update).
     const workerFence = flags.has('worker-fence') ? workerFenceFlag('') : workerFenceFlag(opts['worker-fence']);
     const machineConfig = flags.has('machine-config') ? machineConfigFlag('') : machineConfigFlag(opts['machine-config']);
+    const firewallSuffix = firewallSuffixFlag(opts['firewall-suffix']);
     await install({
       root: opts.root,
       portalUrl: opts['portal-url'].replace(/\/+$/, ''),
@@ -4026,7 +4057,7 @@ export async function main(argv = process.argv.slice(2)) {
       absoluteWorktrees: flags.has('absolute-worktrees'),
       unitySlotsDir: opts['unity-slots-dir'],
       owner: opts.owner,
-      firewallSuffix: opts['firewall-suffix'],
+      firewallSuffix,
       unityEditorRoot: opts['unity-editor-root'],
       unityPath: opts['unity-path'],
       ssh: !flags.has('no-ssh'),
@@ -4148,7 +4179,7 @@ export async function main(argv = process.argv.slice(2)) {
           noCleanup: flags.has('no-cleanup'),
           absoluteWorktrees: flags.has('absolute-worktrees'),
           owner: opts.owner,
-          firewallSuffix: opts['firewall-suffix'],
+          firewallSuffix: firewallSuffixFlag(opts['firewall-suffix']),
           unitySlotsDir: opts['unity-slots-dir'],
           ssh: !flags.has('no-ssh'),
           sshHost: opts['ssh-host'],
