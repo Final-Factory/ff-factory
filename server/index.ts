@@ -1297,7 +1297,9 @@ function appStateIn(me: NonNullable<ReturnType<typeof auth.userInfo>>, mine: Ret
   lap('machines');
   const live = liveHub.viewsFor(me.userId);
   // w5861: without the fields the page never reads; w5907: only the sessions the page shows on open (server/pageState.ts).
-  const named = pageNamedSessions({ work, ids: [mine.info.id, agents.dispatcherId], standing: standingAgents, machines: machineList, live });
+  // w6993: a sandbox's newest agents from its whole history, not only the ones at work machineView lists: its tabs, details
+  // sheet, Max's activity rows and the Waiting cards read those sessions from the state (the overview lists only machineView's).
+  const named = pageNamedSessions({ work, ids: [mine.info.id, agents.dispatcherId], standing: standingAgents, machines: machines.list(), live });
   const kept = pageSessions(store.sessions.values(), named, Date.now(), pageSessionsCache);
   const sessions = sessionsPart(kept.sessions, sessionRevs, sessionRevs.since(have));
   lap('sessions');
