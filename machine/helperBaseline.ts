@@ -127,23 +127,13 @@ export function helperFlags(p: HelperPrograms, read: HelperRead | undefined, key
 export const HELPER_KEYS = ['install.nodeRule', 'install.slotRules', 'install.ffuRules', 'install.unityRules', 'install.slotFile', 'install.portalSsh'];
 
 /**
- * w6948's warn stage: a player-slot or Unity-editor rule open wider than the tailnet and the home network. firewall.ps1
- * still makes those rules from any address, so making the helpers again cannot fix it: it is said (homeRuleWarnings) but
- * kept out of helperDrift, which the heal acts on, until the enforce stage narrows the rules firewall.ps1 makes.
+ * The install.* flags off the baseline: each "<flag> <value>" whose value is not ok (tailnet for the node rule). A slot or
+ * editor rule wider than the tailnet and the home network is drift since w6948's enforce stage: firewall.ps1 makes them
+ * narrowed, so the heal's remake narrows them.
  */
-const warnOnly = (k: string, v: string) => (k === 'install.slotRules' || k === 'install.unityRules') && v.startsWith('any address');
-
-/** The install.* flags off the baseline: each "<flag> <value>" whose value is not ok (tailnet for the node rule). */
 export function helperDrift(flags: Record<string, string>): string[] {
   return Object.entries(flags)
-    .filter(([k, v]) => HELPER_KEYS.includes(k) && !warnOnly(k, v) && !(v === 'ok' || v.startsWith('ok ') || (k === 'install.nodeRule' && v === 'tailnet')))
-    .map(([k, v]) => `${k.slice('install.'.length)} ${v}`);
-}
-
-/** w6948 (warn only): "slotRules any address 6 of 6", "unityRules any address 1 of 1": rules wider than tailnet+LocalSubnet. */
-export function homeRuleWarnings(flags: Record<string, string>): string[] {
-  return Object.entries(flags)
-    .filter(([k, v]) => warnOnly(k, v))
+    .filter(([k, v]) => HELPER_KEYS.includes(k) && !(v === 'ok' || v.startsWith('ok ') || (k === 'install.nodeRule' && v === 'tailnet')))
     .map(([k, v]) => `${k.slice('install.'.length)} ${v}`);
 }
 
@@ -165,7 +155,7 @@ export function helperBaselineLine(platform: string | undefined, flags: Record<s
   // A hello whose read had not finished says so, never nothing (nothing reads as "all ok").
   if (flags?.['install.helpers'] === 'pending') return 'helpers not read yet (w6913): the firewall read outlasted the hello; the next hello brings it';
   if (!flags?.['install.nodeRule']) return undefined;
-  const drift = [...helperDrift(flags), ...homeRuleWarnings(flags)];
+  const drift = helperDrift(flags);
   return drift.length ? `helpers off the baseline (w6913, warn only): ${drift.join(', ')}` : undefined;
 }
 
