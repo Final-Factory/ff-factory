@@ -1163,15 +1163,7 @@ test('w855: machine_update opens a job in a harness turn, for the person\'s own 
     assert.ok(rlWin.text.includes(`-ReadLog ${m}"'`), rlWin.text);
   }
   assert.deepEqual(workerUpdateFlags('win32', {}, {}, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, 'off'), ['-ReadLog off']);
-  // w6665: install helpers, Windows only; the ssh route carries it as -InstallHelpers.
-  assert.throws(() => ops.machineInstall(ben, { machine: 'biscuit', workId: 'w847', installHelpers: true }), /install_helpers: Windows only, and biscuit is not a Windows PC/);
-  assert.throws(() => ops.machineInstall(ben, { machine: 'beast', workId: 'w847', installHelpers: 'yes' as never }), /install_helpers: true or false/);
-  ops.machineInstall(ben, { machine: 'beast', workId: 'w847', installHelpers: true });
-  await new Promise((r) => setTimeout(r, 300));
-  const ihWin = store.readTranscript(OPS_ID, 360).filter((e) => e.kind === 'user').at(-1) as { text: string };
-  assert.ok(ihWin.text.includes(`-InstallHelpers"'`), ihWin.text);
-  assert.deepEqual(workerUpdateFlags('win32', {}, {}, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, true), ['-InstallHelpers']);
-  assert.deepEqual(workerUpdateFlags('linux', {}, {}, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, true), [], 'Windows only');
+  // w6913: install_helpers is gone (every update makes the helpers), so the tool takes no such field.
   // w6412: editor git packages, off, warn or on and nothing else, every OS; the link and ssh routes both carry it.
   for (const bad of ['yes', 'enforce', '']) assert.throws(() => ops.machineInstall(ben, { machine: 'beast', workId: 'w847', editorGitPackages: bad as never }), /editor_git_packages: off, warn or on/);
   for (const m of ['off', 'warn', 'on'] as const) {
@@ -1204,16 +1196,16 @@ test('w855: machine_update opens a job in a harness turn, for the person\'s own 
     const schLin = store.readTranscript(OPS_ID, 360).filter((e) => e.kind === 'user').at(-1) as { text: string };
     assert.ok(schLin.text.includes(`--slot-claude-home ${m}'`), schLin.text);
   }
-  assert.deepEqual(workerUpdateFlags('win32', {}, {}, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, 'off'), ['-SlotClaudeHome off']);
-  assert.deepEqual(workerUpdateFlags('linux', {}, {}, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, 'warn'), ['--slot-claude-home warn']);
+  assert.deepEqual(workerUpdateFlags('win32', {}, {}, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, 'off'), ['-SlotClaudeHome off']);
+  assert.deepEqual(workerUpdateFlags('linux', {}, {}, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, 'warn'), ['--slot-claude-home warn']);
   // w6913: the helper baseline report, off, warn or on and nothing else; the link and ssh routes both carry it.
   for (const bad of ['yes', 'enforce', '']) assert.throws(() => ops.machineInstall(ben, { machine: 'beast', workId: 'w847', helperHeal: bad as never }), /helper_heal: off, warn or on/);
   ops.machineInstall(ben, { machine: 'beast', workId: 'w847', helperHeal: 'off' });
   await new Promise((r) => setTimeout(r, 300));
   const hhWin = store.readTranscript(OPS_ID, 360).filter((e) => e.kind === 'user').at(-1) as { text: string };
   assert.ok(hhWin.text.includes(`-HelperHeal off"'`), hhWin.text);
-  assert.deepEqual(workerUpdateFlags('win32', {}, {}, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, 'on'), ['-HelperHeal on']);
-  assert.deepEqual(workerUpdateFlags('linux', {}, {}, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, 'warn'), ['--helper-heal warn'], 'every OS writes it');
+  assert.deepEqual(workerUpdateFlags('win32', {}, {}, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, 'on'), ['-HelperHeal on']);
+  assert.deepEqual(workerUpdateFlags('linux', {}, {}, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, 'warn'), ['--helper-heal warn'], 'every OS writes it');
   // ...so install.sh, which the ssh update of a Mac or Linux machine runs, takes it and passes it on (w6913 review: it said
   // "unknown option" and exited 2).
   const sh = fs.readFileSync(path.join(import.meta.dirname, '..', 'scripts', 'worker', 'install.sh'), 'utf8');
@@ -1306,14 +1298,6 @@ test('w1596: machine_update of a machine whose daemon updates over its own link:
   assert.throws(() => ops.machineInstall(ben, { machine: 'coosego', workId: 'w847', readLog: 'on' as never }), /read_log: off or warn/);
   assert.throws(() => ops.machineInstall(ben, { machine: 'penguin', workId: 'w847', readLog: 'off' }), /read_log: Windows only, and penguin is not a Windows PC/);
   assert.equal(asked.length, beforeRl, 'a refused value asks nothing');
-  // w6665: install helpers alone is a valid update over the link on Windows; never on another OS, and false sends nothing.
-  ops.machineInstall(ben, { machine: 'coosego', workId: 'w847', installHelpers: true });
-  assert.deepEqual(asked.at(-1), { id: 'coosego', flags: { installHelpers: true } });
-  ops.machineInstall(ben, { machine: 'coosego', workId: 'w847', installHelpers: false });
-  assert.deepEqual(asked.at(-1), { id: 'coosego', flags: {} });
-  const beforeIh = asked.length;
-  assert.throws(() => ops.machineInstall(ben, { machine: 'penguin', workId: 'w847', installHelpers: true }), /install_helpers: Windows only, and penguin is not a Windows PC/);
-  assert.equal(asked.length, beforeIh, 'a refused value asks nothing');
   // w6412: the editor git packages setting alone is a valid update over the link on every OS; a value off the list never goes.
   for (const [id, m] of [['coosego', 'off'], ['penguin', 'warn'], ['coosego', 'on']] as const) {
     ops.machineInstall(ben, { machine: id, workId: 'w847', editorGitPackages: m });

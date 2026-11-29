@@ -13,7 +13,7 @@ import { installScript, taskName, taskXml, uninstallScript } from '../server/mac
 import { adoptLayout, leaveRoot, poolSettingsOf } from '../server/machines.ts';
 import type { Machine } from '../shared/types.ts';
 import { carryExclude, claudeSlug, plan, rehome, sameVolume, stopOldScript, type OldLayout } from './worker/migrate.ts';
-import { cloneRepo, credentialId, daemonJson, mergePath, planUpdate, plistPathOf, settingsDiff, update, updateVerdict, withPlistPath, withStandardPaths, gitVersion, holdRedeploys, layoutOf, writeMacSlotConfig, nightlyTaskProblem, playerFolders, supervisorProblems, parseWinSupervisorFacts, supervisorSeen, winSupervisorScript, syncPlayerFolders, noteOutside, parseArgs, preflightProblems, preflightWarnings, removeSlotsPointer, writeSlotsPointer, type Facts, type InstallOptions, type Manifest } from './worker/worker.ts';
+import { cloneRepo, credentialId, daemonJson, mergePath, planUpdate, plistPathOf, settingsDiff, update, updateVerdict, withPlistPath, withStandardPaths, gitVersion, holdRedeploys, layoutOf, writeMacSlotConfig, nightlyTaskProblem, playerFolders, supervisorProblems, parseWinSupervisorFacts, supervisorSeen, winSupervisorScript, syncPlayerFolders, noteOutside, parseArgs, preflightProblems, preflightWarnings, removeSlotsPointer, writeSlotsPointer, installOnlyGroups, type Facts, type InstallOptions, type Manifest } from './worker/worker.ts';
 import { slotsPointer } from '../machine/unitySlots.ts';
 import { tmpDir } from '../server/testTmp.ts';
 import { adminFromProbe, authorizeIn, authorizedKeysFile, fetchPortalKey, inAdministrators, keyBlob, parseKeyscan, registerSsh, revokeIn, tailnetNameOf, withAuthorizedKey, withoutAuthorizedKey } from './worker/portalSsh.ts';
@@ -645,21 +645,31 @@ test('worker update (w613): every tuned setting is carried unless a flag changes
   assert.ok(diff.includes('~ sandboxes.maxSandboxes: 3 -> 4'), diff.join('\n'));
   assert.ok(!diff.some((d) => /maxAgents\b|protectedPaths|librarySeed|editorPriority|blockClone|hostGuard/.test(d)), diff.join('\n'));
   assert.deepEqual(settingsDiff({ token: 'a', x: 1 }, { token: 'b', x: 1 }), [], 'a token is never shown, not even as changed');
-  // The firewall rules and the portal's ssh as the install made them (root.json's outside list), or as a flag says.
-  assert.deepEqual([o.firewall, o.ssh], [false, false], 'a test install with --no-firewall --no-ssh stays without them');
+  // w6913: every update takes the firewall and key steps an install takes, whatever root.json remembers; a flag still wins.
+  assert.deepEqual([o.firewall, o.ssh], [true, true], 'an update that remembers no helpers makes them (one install path)');
   const made = { ...BEAST_ROOT, outside: [{ kind: 'firewall-group', name: 'Final Factory player slots' }, { kind: 'authorized-key', name: 'C:\\ProgramData\\ssh\\administrators_authorized_keys' }] } as Manifest;
   const real = planUpdate(root, made, BEAST_CONFIG, BEAST_TOKEN, {});
   assert.deepEqual([real.firewall, real.ssh], [true, true], 'a real install keeps its rules and its key');
   assert.equal(planUpdate(root, made, BEAST_CONFIG, BEAST_TOKEN, { ssh: false }).ssh, false);
-  // w6665: --install-helpers adds both to an install that lacks them (a join with -NoSsh), and says so to install();
-  // an explicit --no-firewall or --no-ssh still wins, and an update without it changes nothing.
+  // w6913: a machine that joined without the helpers (a join with -NoSsh, root.json lists only its task) gets them on a
+  // normal update, with no flag: install_helpers is gone. An explicit --no-firewall or --no-ssh still wins.
   const bare = { ...BEAST_ROOT, outside: [{ kind: 'task', name: 'FFFactoryDaemon' }] } as Manifest;
   const plainBare = planUpdate(root, bare, BEAST_CONFIG, BEAST_TOKEN, {});
-  assert.deepEqual([plainBare.firewall, plainBare.ssh, plainBare.installHelpers], [false, false, undefined], 'no helpers without the flag');
-  const helpers = planUpdate(root, bare, BEAST_CONFIG, BEAST_TOKEN, { installHelpers: true });
-  assert.deepEqual([helpers.firewall, helpers.ssh, helpers.installHelpers], [true, true, true]);
-  const noSsh = planUpdate(root, bare, BEAST_CONFIG, BEAST_TOKEN, { installHelpers: true, ssh: false });
+  assert.deepEqual([plainBare.firewall, plainBare.ssh], [true, true], 'a normal update makes the helpers a join left out');
+  assert.equal('installHelpers' in plainBare, false, 'no install_helpers flavour');
+  const noSsh = planUpdate(root, bare, BEAST_CONFIG, BEAST_TOKEN, { ssh: false });
   assert.deepEqual([noSsh.firewall, noSsh.ssh], [true, false]);
+  // A test install (daemon.json leftovers false, --no-cleanup) keeps only what it made: no firewall or key it skipped.
+  const test = planUpdate(root, bare, { ...BEAST_CONFIG, leftovers: false }, BEAST_TOKEN, {});
+  assert.deepEqual([test.firewall, test.ssh], [false, false], 'a test install stays without them');
+  const testMade = planUpdate(root, made, { ...BEAST_CONFIG, leftovers: false }, BEAST_TOKEN, {});
+  assert.deepEqual([testMade.firewall, testMade.ssh], [true, true], 'a test install keeps the ones it made');
+  // helper_heal warn or off (BEAST under Ben's hold): an update keeps to what root.json remembers, elevated or not.
+  const warn = planUpdate(root, bare, { ...BEAST_CONFIG, helperHeal: 'warn' }, BEAST_TOKEN, {});
+  assert.deepEqual([warn.firewall, warn.ssh], [false, false], 'helper_heal warn: nothing new');
+  assert.deepEqual([planUpdate(root, made, { ...BEAST_CONFIG, helperHeal: 'off' }, BEAST_TOKEN, {}).firewall, planUpdate(root, bare, BEAST_CONFIG, BEAST_TOKEN, { helperHeal: 'warn' }).firewall], [true, false], 'kept rules stay kept; the flag of this update counts');
+  // w6919: a key whose fetch failed is tried again even on a test install.
+  assert.equal(planUpdate(root, { ...bare, portalKeyPending: { at: '2026-11-28T00:00:00Z', error: 'offline' } } as Manifest, { ...BEAST_CONFIG, leftovers: false }, BEAST_TOKEN, {}).ssh, true);
   // Elevated on Windows: the task's user gets what it makes.
   assert.equal(planUpdate(root, BEAST_ROOT, BEAST_CONFIG, BEAST_TOKEN, { owner: '*S-1-5-21-1' }).owner, '*S-1-5-21-1');
   assert.deepEqual(
@@ -1354,7 +1364,9 @@ test('w6919: a failed portal-key fetch is recorded in root.json, and the next in
   assert.equal(keyPending(undefined, { skip: 'no sshd here' }, false, now), undefined, 'a skip that is not a failure records nothing');
   assert.equal(keyPending(failed, { file: '/Users/u/.ssh/authorized_keys' }, false, now), failed, 'the install step deletes it once the key is placed');
   const root = path.join(os.tmpdir(), `ffw-keypending-${process.pid}`);
-  assert.equal(planUpdate(root, BEAST_ROOT, BEAST_CONFIG, BEAST_TOKEN, {}).ssh, false, 'no key, none pending: none asked');
+  assert.equal(planUpdate(root, BEAST_ROOT, { ...BEAST_CONFIG, leftovers: false }, BEAST_TOKEN, {}).ssh, false, 'a test install with no key, none pending: none asked');
+  assert.equal(planUpdate(root, BEAST_ROOT, BEAST_CONFIG, BEAST_TOKEN, {}).ssh, true, 'w6913: a real one asks every update (placed only where an sshd answers)');
+  assert.equal(keyPending(failed, { skip: 'no sshd answers', noSshd: true }, false, now), undefined, 'w6913: no sshd is no failure, and drops an old record');
   assert.equal(planUpdate(root, { ...BEAST_ROOT, portalKeyPending: failed }, BEAST_CONFIG, BEAST_TOKEN, {}).ssh, true, 'a pending key: the update fetches it again');
   assert.equal(planUpdate(root, { ...BEAST_ROOT, portalKeyPending: failed }, BEAST_CONFIG, BEAST_TOKEN, { ssh: false }).ssh, false, '--no-ssh still wins');
   const m = manifestFor({ ...BEAST_ROOT, portalKeyPending: failed }, planUpdate(root, BEAST_ROOT, BEAST_CONFIG, BEAST_TOKEN, {}), 'beast', root, now);
@@ -1368,4 +1380,10 @@ test('w6919: a Mac or Linux root holding only the pinned node tools.sh placed is
   assert.equal(rootState(root), 'empty');
   fs.writeFileSync(path.join(root, 'notes.txt'), '');
   assert.notEqual(rootState(root), 'empty');
+});
+
+test('w6913 (sixth review): only the node and ffu-server groups show the install made rules, never the slot group the lab script shares', () => {
+  assert.deepEqual(installOnlyGroups(undefined), ['Final Factory agent node', 'Final Factory ffu-server']);
+  assert.deepEqual(installOnlyGroups('t1'), ['Final Factory agent node t1', 'Final Factory ffu-server t1']);
+  assert.ok(!installOnlyGroups(undefined).some((g) => /player slot|Unity/i.test(g)));
 });
