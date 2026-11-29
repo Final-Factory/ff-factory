@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { SessionManager, setQueryForTesting, type AutoCompaction, type SessionHandle, type TurnEndMeta } from './sessions.ts';
-import { AutoCompactor, EARLY_COMPACT_MARK, WORKER_COMPACT_DEFAULTS, WORKER_FOCUS, compactBlocker, earlyCompactSettings, inEarlyCompactPilot, inPilot, withEarlyCompactMark, workerAutoCompactWindow, workerCompactSettings, workerCompactionDue } from './autoCompact.ts';
+import { AutoCompactor, EARLY_COMPACT_MARK, WORKER_COMPACT_DEFAULTS, WORKER_FOCUS, withToolNames, compactBlocker, earlyCompactSettings, inEarlyCompactPilot, inPilot, withEarlyCompactMark, workerAutoCompactWindow, workerCompactSettings, workerCompactionDue } from './autoCompact.ts';
 import { workerSettings } from './agents.ts';
 import { Store } from './store.ts';
 import type { Config } from './config.ts';
@@ -134,7 +134,7 @@ test('a worker in the pilot compacts after a turn that ends in a long wait, with
   say('then wait #ctx 160000');
   await until(() => !!w.info.lastCompaction && w.info.status === 'idle', 'the compaction before the wait');
   assert.equal(compactions.length, 1);
-  assert.equal(compactions[0].focus, WORKER_FOCUS);
+  assert.equal(compactions[0].focus, withToolNames(WORKER_FOCUS, true));
   assert.equal(compactions[0].auto?.trigger, 'wait');
   assert.equal(w.info.lastCompaction?.trigger, 'wait');
   assert.equal(w.info.contextTokens, 18_000);

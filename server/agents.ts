@@ -54,6 +54,11 @@ import { PATH_HEALTH_FILE, filePathHealth } from './pathHealth.ts';
 import { cliTranscriptPath } from './cliTranscript.ts';
 
 /** A live state as list_work takes it (shared/workState.ts). */
+/** w6998: how long after a computer's hello its pending move rescues run (its daemon settles first), and how often one is tried. */
+const RESCUE_AFTER_HELLO_MS = 20_000;
+const RESCUE_TRIES = 5;
+/** w6998, the w7016 review M3: how long a move waits for a "warn" rescue, which only reads (an "on" one has its five minutes). */
+const RESCUE_WARN_MS = 60_000;
 const LIVE_STATE = z.enum(WORK_LIVE_STATES as unknown as [WorkLiveState, ...WorkLiveState[]]);
 import { ROOT, branded, claudeAiConnectorsFor, configPath, privacyGuardsOn, projectBrief, projectOf, connectorEnv, ownerLine, pinnedVaultEntry, publicIdentityLine, publicIdentityOf, type Config, hostSoftFreeGB, type HostGuardConfig } from './config.ts';
 import { dryRun, refuseInDryRun } from './dryRun.ts';
@@ -86,6 +91,7 @@ import { drainOf, newDrain, drainHolds, drainWouldHold, holdReadback, type HeldW
 import { runnerHoldText } from '../shared/runnerHold.ts';
 import { PAUSED_STATE, needsAwayText } from '../shared/availability.ts';
 import { movedAwayMode, movedAwayVerdict, type HeirFacts, type MovedAwayFacts } from './movedAwayEnforce.ts';
+import { moveRescueMode, pendingRescueText, rescueFoundWork, rescueText } from './moveRescue.ts';
 import { MOVE_AFTER_MS, MoveGuard, NONE_MARK, ROOM_WAIT, briefOf, holdMoves, homeWait, moveDecision, movedPrompt, stayLine, warmWait, type MoveFacts } from './resumeMove.ts';
 import { playHolds, playLine } from '../shared/personPlay.ts';
 import { sandboxUseText, unitySlotsLine } from '../shared/fleet.ts';
@@ -351,12 +357,34 @@ const READ_WORK_TOOL = `Read the work ledger, read-only: the requests people and
 export interface AgentTranscriptArgs {
   session_id: string;
   last?: number;
+  /** w7018: aliases a worker's call used (search_transcripts names its count limit): session for session_id, limit for last. */
+  session?: string;
+  limit?: number;
   full_text?: boolean;
   since?: string;
   until?: string;
   timing?: boolean;
 }
 const TRANSCRIPT_WINDOW_MAX_MS = 24 * 3600_000;
+
+/** A request's title, at most this many characters (request_work). */
+export const WORK_TITLE_MAX = 120;
+
+/** `text` cut to `max` characters at a word, with "…" (w7018): a long title is shortened, not refused. */
+export function wordClip(text: string, max: number): string {
+  if (text.length <= max) return text;
+  const head = text.slice(0, max - 1);
+  const at = head.lastIndexOf(' ');
+  return `${(at > max / 2 ? head.slice(0, at) : head).trimEnd()}…`;
+}
+
+/** agent_transcript's arguments with its aliases folded in (w7018): session for session_id, limit for last. */
+export function transcriptArgs(a: Record<string, unknown>): Record<string, unknown> {
+  const { session, limit, ...rest } = a;
+  if (rest.session_id === undefined && session !== undefined) rest.session_id = session;
+  if (rest.last === undefined && limit !== undefined) rest.last = limit;
+  return rest;
+}
 
 const WORKER_AGENT_TRANSCRIPT_TOOL = `Read the recent condensed transcript of any agent session (a worker, an orchestrator, a standing agent), read-only: yours by default, refused only to a worker on a request filed from players' text (Discord, FFBox). Its messages, tool calls, errors and turn results; secrets are masked as it is read. session_id from search_transcripts. since and until (ISO times with a zone, at most 24 h apart) read that window instead of the last events, each event with its time; timing: true answers how each whole turn in the window spent its wall time (model steps, every tool call, a message from a person waiting mid-turn), an hour back by default (w5222).`;
 const WORKER_SEARCH_TRANSCRIPTS_TOOL = `Full-text search across every agent's transcript, read-only: yours by default, refused only to a worker on a request filed from players' text (Discord, FFBox). All words must match ("quoted phrases" stay together). Filters: sandbox, machine, agent (a session id, standing agent id or part of a title), since and until (ISO times or dates) for a time window. Each hit names its session (read it whole with agent_transcript); secrets are masked in the snippets.`;
@@ -617,6 +645,17 @@ const IDLE_REAP_MS = 60 * 60_000;
  * code-review skill prints its findings as text without it). PowerShell (172) and ListAgents (23) stay; Claude Code loads
  * PowerShell on Windows only anyway (w1481, docs/worker-base.md D2).
  */
+/**
+ * start_agent with a machine alone for agent-only work, where that machine's daemon makes no light agent folders (w7018):
+ * why, and the two ways that work (a FREE game sandbox there, or a computer whose daemon makes them).
+ */
+export function noLightFolderRefusal(machine: string, online: boolean, freeSandboxes: string[], lightMachines: string[], workId?: string): string {
+  const why = online ? `${machine}'s daemon makes no light agent folders yet (w5924; it is updated once no agent runs there)` : `${machine} is offline, so no light agent folder can be made there`;
+  const here = freeSandboxes.length ? `name a FREE sandbox there (sandbox "${freeSandboxes[0]}"${freeSandboxes.length > 1 ? `; free: ${freeSandboxes.join(', ')}` : ''})` : `name a sandbox there once one is FREE (none is now)`;
+  const elsewhere = lightMachines.length ? `, or start it with machine ${lightMachines.map((x) => `"${x}"`).join(', ')} (their daemons make light folders)` : '';
+  return `start_agent with machine "${machine}" alone${workId ? ` for ${workId}` : ''} needs a new light agent folder there, and ${why}: ${here}${elsewhere}.`;
+}
+
 export const WORKER_UNUSED_TOOLS = ['Workflow', 'ScheduleWakeup', 'AskUserQuestion', 'ReportFindings'] as const;
 
 /**
@@ -1133,7 +1172,11 @@ export class Agents {
     sessions.placementFree = (fn) => this.unmemoized(fn);
     sessions.placementChanged = () => this.placementChanged();
     // w1944: a daemon that connects (every one after a portal restart, which drops a capacity ping still waiting) is room news.
-    machines.onOnline = (id) => this.orchestrators.capacityMayHaveFreed(`${id}'s daemon connected`);
+    machines.onOnline = (id) => {
+      this.orchestrators.capacityMayHaveFreed(`${id}'s daemon connected`);
+      // w6998: a move rescue that waited for this computer runs once its daemon has settled after the hello.
+      setTimeout(() => this.runPendingRescues(id), RESCUE_AFTER_HELLO_MS).unref?.();
+    };
     // w4468: the play hold lifting frees that computer as surely as a stopped worker: w4460 and w4207 waited on no ping when
     // lothsahn's game on LothDesktop ended.
     machines.onPlayEnded = (id) => this.orchestrators.capacityMayHaveFreed(`a person's game on ${id} ended (its play hold lifted)`);
@@ -2652,8 +2695,8 @@ export class Agents {
   /** w4497, w4528: a worker's agent_transcript, any worker's but one on a request quoting players' text. */
   async agentTranscriptFor(sessionId: string, raw: Record<string, unknown>): Promise<string> {
     this.transcriptAccessOf(sessionId, 'agent_transcript');
-    const { args: a, warnings } = clampArgs(raw, { last: [5, 400] });
-    if (typeof a.session_id !== 'string' || !a.session_id) throw new Error('session_id is required');
+    const { args: a, warnings } = clampArgs(transcriptArgs(raw), { last: [5, 400] });
+    if (typeof a.session_id !== 'string' || !a.session_id) throw new Error('session_id is required: the session id, from search_transcripts');
     return withWarnings(await this.agentTranscriptText(a as unknown as AgentTranscriptArgs), warnings);
   }
 
@@ -4396,6 +4439,109 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       : Promise.reject(new Error(`${i.machineId ?? 'its machine'}'s daemon cannot save work now (offline, or before w656)`));
   }
 
+  /**
+   * w6998 (server/moveRescue.ts): the move rescue of worker `info` before its requests `reqs` move to `to`: its daemon reads
+   * (at "on": saves) the work of its ffu slots, its sandbox or light folder and its temp folder that is not on origin. Answers
+   * the line for the new worker's handover (HandBack.saved), or undefined when the rescue is off or found nothing at "warn".
+   * Its computer offline at "on": the rescue is recorded on the worker (rescuePending) and runs when that computer is back
+   * (runPendingRescues). Never throws: a move goes on whatever the rescue did.
+   */
+  private async rescueForMove(info: SessionInfo, reqs: WorkItem[], to: string, branch: string | undefined): Promise<string | undefined> {
+    const m = info.machineId;
+    if (!m || !reqs.length) return undefined;
+    const mode = moveRescueMode(this.cfg.moveRescue, m);
+    if (mode === 'off') return undefined;
+    const ids = reqs.map((w) => w.id).join(', ');
+    // The w7016 review, H1: a released sandbox may be another worker's now (its work was saved on its branch at the release).
+    const sandbox = info.placeReleased ? undefined : info.machineSandbox;
+    const held = this.rescueSandbox(info, sandbox);
+    if (!this.machines.canMoveRescue(m)) {
+      if (mode !== 'on') {
+        console.log(`move rescue (w6998, warn): ${info.id} on ${m} (${ids}) moves to ${to}; its daemon cannot run the rescue now (offline, or older than w6998), so nothing was read; at "on" it would wait for ${m}`);
+        return undefined;
+      }
+      info.rescuePending = { machine: m, requests: reqs.map((w) => w.id), at: new Date().toISOString(), to, ...(branch ? { branch } : {}), ...(sandbox ? { sandbox } : {}) };
+      this.store.putSession(info);
+      console.log(`move rescue (w6998): ${info.id} on ${m} (${ids}) moves to ${to} with ${m} unreachable: its rescue waits for ${m} to say hello again`);
+      return pendingRescueText(m, info.id, branch);
+    }
+    try {
+      const r = await this.machines.moveRescue(m, { session: info.id, request: reqs[0]!.id, ...(held.sandbox ? { sandbox: held.sandbox } : {}), ...(branch ? { branch } : {}), save: mode === 'on', ...this.rescueToken(m, info.id) }, mode === 'on' ? undefined : RESCUE_WARN_MS);
+      if (held.note) r.notes = [...(r.notes ?? []), held.note];
+      const text = rescueText(r, m);
+      console.log(`move rescue (w6998, ${mode}): ${info.id} on ${m} (${ids}) moves to ${to}: ${text}`);
+      return rescueFoundWork(r) || mode === 'on' ? text : undefined;
+    } catch (e) {
+      const why = (e as Error).message;
+      console.warn(`move rescue (w6998, ${mode}): ${info.id} on ${m} (${ids}) moves to ${to}; the rescue failed: ${why}`);
+      return `the move rescue (w6998) on ${m} failed (${why}): start from what its worker pushed, and ask your orchestrator before you redo work it may have left there`;
+    }
+  }
+
+  /**
+   * w6998, the w7016 review H1: the sandbox the rescue may read for worker `info`, or why not: one another worker is placed in
+   * now (running or stopped) holds that worker's files, never this one's.
+   */
+  private rescueSandbox(info: SessionInfo, sandbox: string | undefined): { sandbox?: string; note?: string } {
+    if (!sandbox || !info.machineId) return {};
+    const sb = this.store.machines.get(info.machineId)?.sandboxes?.find((x) => x.id === sandbox);
+    const others = (sb?.sessionIds ?? []).filter((s) => s !== info.id);
+    return others.length ? { note: `sandbox ${sandbox} was not read: worker ${others.join(', ')} holds it now` } : { sandbox };
+  }
+
+  private rescueToken(machineId: string, sessionId: string): { githubToken?: string } {
+    const t = this.githubTokenFor(machineId, sessionId, `the move rescue of ${sessionId}'s work (w6998)`);
+    return t ? { githubToken: t } : {};
+  }
+
+  /** w6998: workers whose pending rescue runs now (runPendingRescues), so a second hello does not start it twice. */
+  private readonly rescuing = new Set<string>();
+
+  /**
+   * w6998: the move rescues that waited for computer `machineId` (SessionInfo.rescuePending), run now that its daemon is back;
+   * each result goes to the current worker of each moved request still open, as a system message. A rescue that fails is
+   * tried again at the next hello, RESCUE_TRIES times in all. At "off" (the recovery switch) a pending rescue waits.
+   */
+  runPendingRescues(machineId: string): void {
+    const id = machineId.toLowerCase();
+    for (const info of this.store.sessions.values()) {
+      const p = info.rescuePending;
+      if (!p || p.machine.toLowerCase() !== id || this.rescuing.has(info.id)) continue;
+      const mode = moveRescueMode(this.cfg.moveRescue, p.machine);
+      if (mode === 'off' || !this.machines.canMoveRescue(p.machine)) continue;
+      this.rescuing.add(info.id);
+      const held = this.rescueSandbox(info, p.sandbox);
+      void this.machines
+        .moveRescue(p.machine, { session: info.id, request: p.requests[0] ?? 'unknown', ...(held.sandbox ? { sandbox: held.sandbox } : {}), ...(p.branch ? { branch: p.branch } : {}), save: mode === 'on', ...this.rescueToken(p.machine, info.id) }, mode === 'on' ? undefined : RESCUE_WARN_MS)
+        .then(
+          (r) => {
+            if (held.note) r.notes = [...(r.notes ?? []), held.note];
+            delete info.rescuePending;
+            this.store.putSession(info);
+            const text = rescueText(r, p.machine);
+            console.log(`move rescue (w6998, ${mode}): ${info.id}'s pending rescue on ${p.machine} ran: ${text}`);
+            for (const rid of p.requests) {
+              const w = this.store.work.get(rid.toLowerCase());
+              if (!w || !isOpen(w)) continue;
+              // Its newest worker, live or stopped (a message resumes a stopped one with it).
+              const heir = [...w.sessionIds].reverse().find((x) => x !== info.id && onRequest(w, x) && this.store.sessions.get(x)?.kind === 'worker');
+              if (!heir) continue;
+              void this.sendWithAttachments(heir, `[move rescue, w6998] ${p.machine} is back. ${rid} moved off its worker ${info.id} there at ${p.at}, and the rescue that waited for ${p.machine} ran: ${text}.`, 'system').catch((e) =>
+                console.warn(`move rescue (w6998): telling ${heir} about ${info.id}'s rescue failed: ${(e as Error).message}`),
+              );
+            }
+          },
+          (e) => {
+            p.tries = (p.tries ?? 0) + 1;
+            if (p.tries >= RESCUE_TRIES) delete info.rescuePending;
+            this.store.putSession(info);
+            console.warn(`move rescue (w6998): ${info.id}'s pending rescue on ${p.machine} failed (try ${p.tries} of ${RESCUE_TRIES}): ${(e as Error).message}`);
+          },
+        )
+        .finally(() => this.rescuing.delete(info.id));
+    }
+  }
+
   /** w2046: resumes being moved to a computer with room: session id to the messages that go with it and where it goes. */
   private readonly roomMoving = new Map<string, { to: string; texts: string[]; first?: QueuedSend; sends?: QueuedSend[] }>();
   /** w5950: moved-away workers being retired now (retireMovedAway), with their new workers: retired once (the w5975 review). */
@@ -5267,6 +5413,11 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
         saved = `its sandbox's uncommitted work could not be saved (${(e as Error).message}); what its worker pushed is what the next one gets`;
       }
     }
+    // w6998: the rest of its work (its ffu slots, unpushed commits, its temp folder's clones and files) for the new worker.
+    // Its check-in is cancelled first, so it cannot resume while the rescue runs (the w7016 review, M3).
+    this.waker.cancel(info.id);
+    const rescued = await this.rescueForMove(info, reqs, to, branch);
+    if (rescued) saved = saved ? `${saved}; ${rescued}` : rescued;
     // lothsahn: "When it moves workers to another box, it should request they clean up and force those slots to be released".
     const at = new Date().toISOString();
     if (!released) info.placeReleased = { at, sandbox: info.machineSandbox!, branch: branch ?? info.machineSandbox!, why: `its work moved to ${to} (w2046)` };
@@ -6142,7 +6293,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const timedOrder = this.openWorkOf(info).map((w) => this.timedOrderProblem(target, w)).find(Boolean);
     if (timedOrder) throw new Error(`${timedOrder} ${sessionId} stays on ${from}.`);
     if (!hasRoom(place)) throw new Error(`${target} has no room for game work now (${busyReasons(place).join('; ')}): ${sessionId} stays on ${from}. Move it when list_sandboxes shows room there.`);
-    if (isMidTurn(info) || info.pendingPermissions.length) throw new Error(`${sessionId} is mid-turn: move it once its turn ends (a move hands its requests to a new session, and a turn cut off loses its step)`);
+    if (isMidTurn(info) || info.pendingPermissions.length) throw new Error(`${sessionId} is mid-turn, and a move waits for its turn to end by design (it hands its requests to a new session, and a turn cut off loses its step): call stop_agent with move_to again after its turn-end [worker update], or, when it must go now, stop_agent without move_to first (its turn is cut off) and then move it.`);
     const reqs = this.openWorkOf(info);
     if (!reqs.length) throw new Error(`${sessionId} serves no open request: nothing to move (stop_agent without move_to stops it)`);
     const reason = why.replace(/\s+/g, ' ').trim().slice(0, 200) || `moved to ${target} by the dispatcher`;
@@ -6166,6 +6317,9 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
         saved = `its sandbox's uncommitted work could not be saved (${(e as Error).message}); what its worker pushed is what the next one gets`;
       }
     }
+    // w6998: the rest of its work (its ffu slots, unpushed commits, its temp folder's clones and files) for the new worker.
+    const rescued = await this.rescueForMove(info, reqs, target, branch);
+    if (rescued) saved = saved ? `${saved}; ${rescued}` : rescued;
     const stage = view ? `Its Live view ran on ${from} (materials ${JSON.stringify(view.materials)}, fps ${view.fps}, width ${view.width}): stage it again in your sandbox's editor (the scene and the asset on screen in play mode, the HUD hidden, the camera where the person should look), live_view start with the same settings, and tell the person it streams again from ${target}. ` : '';
     for (const w of reqs) {
       const { branch: own, line: prLine } = moveBranchOf(branch, w);
@@ -8468,6 +8622,16 @@ A report is for a person who asked for one, and people want very few. File one w
             if (a.title?.trim()) jobTitle(w?.id ?? nextId, a.title);
             const requestedBy = actor(a.for_user, a.work_id);
             const files = this.attachmentsFor(a.attachments, w);
+            // w7018: a machine alone for agent-only work, where its daemon makes no light folders yet (lothdesktop on an older
+            // daemon, 2026-11-29), was refused as "runs workers in sandboxes only" while the same call worked elsewhere: say why.
+            if (!lightOn && needs === 'agent' && !a.extra_agent && !a.sandbox?.trim() && a.machine?.trim()) {
+              const m = this.store.machines.get(a.machine.trim());
+              if (m && poolSettingsOf(m) && !this.machines.offersLight(m.id)) {
+                const free = gameSandboxes(m.sandboxes).filter((sb) => this.free(sb, m.id)).map((sb) => `${m.id}/${sb.id}`);
+                const lights = this.machines.list().filter((x) => x.id !== m.id && this.machines.offersLight(x.id)).map((x) => x.id);
+                throw new Error(noLightFolderRefusal(m.id, this.machines.isOnline(m.id), free, lights, w?.id));
+              }
+            }
             if (lightOn) {
               // w5924: the agent cap still holds as for any start (the send queue, the daemon's own count): a light folder adds no seats.
               const made = await this.machines.createLightFolder(lightOn, w?.id ?? nextId);
@@ -8607,7 +8771,7 @@ ${w.repo ?? ''}
               .string()
               .optional()
               .describe(
-                `Dispatcher, with work_id: what the job is now, in a few plain words; the worker is retitled "<work_id>: <title>" (at most ${TITLE_MAX} characters with it). Required when the worker is not on that request yet; optional for a follow-up on the request it is on.`,
+                `Dispatcher, with work_id: REQUIRED unless the worker is already on that request. What the job is now, in a few plain words; the worker is retitled "<work_id>: <title>" (at most ${TITLE_MAX} characters with it).`,
               ),
           },
           wrap(async ({ session_id, text, for_user, work_id, attachments, title, session, session_reason, override_gate }) => {
@@ -8659,7 +8823,7 @@ ${w.repo ?? ''}
               return this.startFreshSession(w, item, { text, title: title?.trim() || item.title, requestedBy, attachments, from, why, overrideGate: override_gate, moveFrom: true });
             }
             if (item && !linked) {
-              if (!title?.trim()) throw new Error(`${TITLE_HELP} A worker handed ${item.id} is retitled for it, and a new session is titled with it.`);
+              if (!title?.trim()) throw new Error(`message_agent with work_id ${item.id} needs title here: worker ${w.info.id} is not on ${item.id} yet, and a worker handed a request is retitled for it (a new session is titled with it). ${TITLE_HELP}`);
               const rel = this.orchestrators.relationTo(item, w.info.id);
               const read = `the server read it as ${rel.related ? 'related' : 'unrelated'}: ${rel.why}`;
               if (session && !clash && !session_reason?.trim()) throw new Error(`session "${session}" overrules the server's reading (${read}): say why in session_reason`);
@@ -8765,8 +8929,12 @@ ${w.repo ?? ''}
         tool(
           'agent_transcript',
           'Read the recent condensed transcript of a worker agent: its messages, tool calls, errors and turn results.',
-          { session_id: z.string(), last: rangedNumber(5, 400, 'How many events (default 40).').optional(), full_text: z.boolean().optional().describe('Longer cuts of each message and tool call (default: assistant text 600 characters, tool input 120).') },
-          wrap(clamped({ last: [5, 400] }, async (a: AgentTranscriptArgs) => this.agentTranscriptText(a))),
+          { session_id: z.string().optional(), session: z.string().optional(), last: rangedNumber(5, 400, 'How many events (default 40).').optional(), limit: z.number().optional(), full_text: z.boolean().optional().describe('Longer cuts of each message and tool call (default: assistant text 600 characters, tool input 120).') },
+          wrap(async (raw: Record<string, unknown>) => {
+            const a = transcriptArgs(raw);
+            if (typeof a.session_id !== 'string' || !a.session_id) throw new Error('session_id is required: the session id, from search_transcripts');
+            return clamped({ last: [5, 400] }, async (x: AgentTranscriptArgs) => this.agentTranscriptText(x))(a as unknown as AgentTranscriptArgs);
+          }),
         ),
         tool(
           'ops_worker',
@@ -10023,7 +10191,7 @@ ${w.repo ?? ''}
         'request_work',
         `File a request for work with the dispatcher, which owns the sandboxes, machines and agents and makes sure nobody does the same work twice. Check list_work first: if the work is already in flight, say so instead (or file it with related_ids naming it and what differs). Write the brief as a worker needs it: goal, done-criteria, constraints, the skill to use if one fits; for work that spends, publishes, changes something live, releases or changes what players see, also the decisions it must settle. The result says at once whether it may repeat other work; the dispatcher's decision comes back as a [dispatch] message. At most ${loopGuards(this.cfg).filings} filings between two messages of your person${ctx.owner && timerFilings(this.cfg, ctx.owner.userId) !== loopGuards(this.cfg).filings ? `, ${timerFilings(this.cfg, ctx.owner.userId)} when turns your own timers started made them (counted with the rest)` : ''}. At ${INVESTIGATE_AT} in one turn FF Factory files a bug to look into why by itself: never file that yourself.`,
         {
-          title: z.string().min(1).max(120).describe('What it is, in one line: "Fix the belt splitter desync (spec 098)".'),
+          title: z.string().min(1).max(1000).describe(`One line, at most ${WORK_TITLE_MAX} characters (cut past it): "Fix the belt splitter desync (spec 098)".`),
           brief: z.string().min(1).max(8000).describe('The full brief: goal, done-criteria, constraints, the skill to use, what your person said.'),
           priority: priority.optional().describe('Default normal. frantic: a release and what it waits on (w4620; named release before w4710, still accepted). urgent: broken for players, or blocking someone. low: whenever nothing above it fits a free slot (it waits behind normal work, and starts when only it fits).'),
           constraints: z.string().max(2000).optional().describe('Where it must or must not run, deadlines, what not to touch.'),
@@ -10048,7 +10216,12 @@ ${w.repo ?? ''}
             'For a broad request (triage a batch of threads, "the bug reports since <date>"): what it covers. While it is open, an FFBox dev request from inside its scope joins it instead of being filed. threads: Discord thread ids (those its title or subjects name are added by themselves; not those a brief only mentions); or source (discord, codereview, shell, web) and/or channel (FFBox\'s watch alias, e.g. "bug_reports") with since and/or until (ISO times): the conversations created in that window.',
           ),
         },
-        wrap(async (a) => o.file(chat(), { ...a, attachments: this.attachmentsFor(a.attachments) })),
+        wrap(async (a) => {
+          // w7018: 23 filings in a week (2026-11-22..29) were refused for a title over 120 characters and filed again: it is cut.
+          const title = wordClip(a.title.replace(/\s+/g, ' ').trim(), WORK_TITLE_MAX);
+          const filed = o.file(chat(), { ...a, title, attachments: this.attachmentsFor(a.attachments) });
+          return title.length < a.title.trim().length ? `${filed}\nIts title was ${a.title.trim().length} characters, over ${WORK_TITLE_MAX}: it was filed as "${title}" (the brief holds the detail).` : filed;
+        }),
       ),
       tool(
         'list_work',
@@ -10881,8 +11054,8 @@ The rule for every agent: the ff-agents evidence-gate skill's lessons/whats-in-a
           : `A machine change that needs its installer rerun is never a question for a person (w855, lothsahn, 2026-10-10: "don't ask ben to run installers.  Update your instructions.  Stop doing that.  When we say update the machines, do the update, including installers if necessary"). That covers a sandbox count on a worker-root install (add_machine's max_sandboxes is refused there), a daemon update and a reinstall. Make the settings you can (add_machine max_unity, max_agents_per_sandbox, max_sandbox_agents), then decide_work note the requester's orchestrator, which has the ops worker, with the exact step: "ops_worker machine_update, machine biscuit, max_sandboxes 3, work_id <the request>". That action runs the installer through the ops worker in any turn of theirs, with the request as the gate (it must be one of the person's own open requests). Never put the step in a decide_work ask, a question or a note that tells a person to run something.`;
         const update = `After a verified portal deploy FF Factory updates every worker-root machine's daemon by itself and reports it to the orchestrator of whoever asked for the deploy, or the dispatcher's (docs/ops-worker.md, "After a verified deploy", w887): do not ${n ? 'call machine_update' : 'file, ask for or brief a machine update'} for that. An update never needs a drain or a wait (w605, docs/worker-install.md, "An update does not stop running work"): it stops only the daemon, agents mid-turn run on in their own agent hosts and the new daemon adopts them. Never write "drain", "wait until agents are between turns" or "time each one" into a machine-update brief or note. The portal's own restart is different: request_app_update does drain its workers.`;
         const disk = n
-          ? `Low disk on a machine is never a question for ${n} or the machine's owner (w626): when a worker or a notice says a machine is short of space, file clean-up work for that machine (request_work with disk_cleanup: "<machine id>", so its worker starts past the machine's low-disk gate, w3328: remove FF Factory's own leftovers there and report what was freed) instead of asking anyone to free space or to approve the removal. The work deletes only inside the machine's worker install folder (its root, in list_machines: D:/work/ffw, F:/ffw, ~/ffw; lothsahn, 2026-10-10, w896: "in general we should only be clearing data in the install folder for the worker"); outside it the brief asks for sizes and a list of what makes FF Factory write there, never a delete, and on a Windows machine nothing at all: there the work reads, measures and deletes only on the install folder's drive (V: on LothDesktop, F: on BEAST) and never on C: (lothsahn, 2026-10-22, w1755: "Fix the instructions for Windows boxes to only look at v:"), apart from reading the game's data folders under AppData (AppData\\LocalLow\\Never Games, and Local's and Roaming's), which nothing modifies (lothsahn, 2026-10-22, w1755: "Let's let it scan the never games folder, but not the rest of C.  And it shouldn't modify it." and "By never games I mean in appdata"). Never write a delete outside the folder into the brief (C:, AppData, system temp, caches, installers, ~/.claude transcripts, the game's data folder), nor, for a Windows machine, any look at C: (a size, a scan, "where did AppData's space go"). Never write a list of live or "will resume" workers into a clean-up brief either (w1379: w1374's list missed a735f37c, on the stalled w1332, and its builds were deleted): the brief says to run \`ff-leftovers folders\` and delete only its DELETE rows, each with \`ff-leftovers remove <path>\` (w4394; a raw rm -rf of a worker's folder is denied), because the ledger, not the brief, knows which stopped or stalled workers' requests are still open.`
-          : `Low disk on a computer (a \`[machine <id>] Clean-up cannot free enough disk space\` notice, DISK in list_machines, a worker saying so) is fixed by the machine, never by its owner (Ben, 2026-10-07, w626): run machine_cleanup on it (below the soft threshold its daemon also removes FF Factory's own leftovers: player slots nobody holds, pushed agent worktrees, finished agents' temp, unused Unity editors), and when that is not enough, start a clean-up worker there (a free sandbox on that machine, start_agent with disk_cleanup: true unless the request carries it already: the machine's low-disk gate refuses every other new worker, w3328) with the biggest consumers the notice names; its brief says to remove FF Factory's own leftovers itself and report what it removed and freed. Never ask the machine's owner or anyone else to free space or to approve removing FF Factory's leftovers; only a person's own files (documents, their own projects, saves) are theirs, and the worker lists those in its report. A clean-up worker deletes only inside the machine's worker install folder (lothsahn, 2026-10-10, w896: "in general we should only be clearing data in the install folder for the worker"; the root is in list_machines and the machine's root.json: D:/work/ffw, F:/ffw, ~/ffw): put that in its brief, and never write a delete outside the folder into one (C:, AppData, system temp, Temp entries, the Unity Hub installer, dotnet or package caches, the game's data folder under LocalLow, ~/.claude transcripts, a person's files). On a Windows machine the brief keeps the work on the install folder's drive (the drive of its root: V: on LothDesktop, F: on BEAST): never a read, measurement or scan of C: (lothsahn, 2026-10-22, w1755: "Fix the instructions for Windows boxes to only look at v:"; the guard refuses one), and never a question about what fills C:. On macOS and Linux, for what is outside the folder the brief asks for measuring only: sizes, plus a list of every setting, script or reference that makes FF Factory write there so it can be moved inside the folder (a request of its own). The notice names the biggest consumers (on Windows only those on the install drive) and tags the ones outside the folder "measure only": a big one outside is a finding to report, not a thing to delete. The daemon's own pass follows the same rule (it lists what is outside and removes nothing there; on Windows it neither measures nor lists anything off the install drive). Never write a list of live or "will resume" workers into a clean-up brief (w1379: w1374's list missed a735f37c, on the stalled w1332, and its builds were deleted): tell the worker to run \`ff-leftovers folders\` and delete only its DELETE rows, each with \`ff-leftovers remove <path>\` (w4394; a raw rm -rf of a worker's folder is denied), because the ledger, not the brief, knows which stopped or stalled workers' requests are still open. A clean-up worker that names an FFU runner's job folder (\`ffu-runners/<runner>/_work/...\`) for machine_cleanup cannot delete it itself (Windows' Medium label on the runners, w5499) and the daemon's hourly pass keeps it 14 days on a disk that is not low: run machine_cleanup on that machine (an asked pass counts as low, so ffu-runner-work takes it once untouched 15 min while no job runs, w5929); never brief a worker to "trigger" that rule itself.`;
+          ? `Low disk on a machine is never a question for ${n} or the machine's owner (w626): when a worker or a notice says a machine is short of space, file clean-up work for that machine (request_work with disk_cleanup: "<machine id>", so its worker starts past the machine's low-disk gate, w3328: remove FF Factory's own leftovers there and report what was freed) instead of asking anyone to free space or to approve the removal. The work deletes only inside the machine's worker install folder (its root, in list_machines: D:/work/ffw, F:/ffw, ~/ffw; lothsahn, 2026-10-10, w896: "in general we should only be clearing data in the install folder for the worker"); outside it the brief asks for sizes and a list of what makes FF Factory write there, never a delete, and on a Windows machine nothing at all: there the work reads, measures and deletes only on the install folder's drive (V: on LothDesktop, F: on BEAST) and never on C: (lothsahn, 2026-10-22, w1755: "Fix the instructions for Windows boxes to only look at v:"), apart from reading the game's data folders under AppData (AppData\\LocalLow\\Never Games, and Local's and Roaming's), which nothing modifies (lothsahn, 2026-10-22, w1755: "Let's let it scan the never games folder, but not the rest of C.  And it shouldn't modify it." and "By never games I mean in appdata"). Never write a delete outside the folder into the brief (C:, AppData, system temp, caches, installers, ~/.claude transcripts, the game's data folder), nor, for a Windows machine, any look at C: (a size, a scan, "where did AppData's space go"). That holds for sandbox workers only: the ops worker may always read C: on every machine over ssh (a listing, a log, a config file, a scheduled task), and never write, modify or delete there (lothsahn, 2026-11-29, w7015: "allow ops workers to always read. The C drive ... This is just for reads"); a C: read goes to ops_worker, never declined as "never touch C:". Never write a list of live or "will resume" workers into a clean-up brief either (w1379: w1374's list missed a735f37c, on the stalled w1332, and its builds were deleted): the brief says to run \`ff-leftovers folders\` and delete only its DELETE rows, each with \`ff-leftovers remove <path>\` (w4394; a raw rm -rf of a worker's folder is denied), because the ledger, not the brief, knows which stopped or stalled workers' requests are still open.`
+          : `Low disk on a computer (a \`[machine <id>] Clean-up cannot free enough disk space\` notice, DISK in list_machines, a worker saying so) is fixed by the machine, never by its owner (Ben, 2026-10-07, w626): run machine_cleanup on it (below the soft threshold its daemon also removes FF Factory's own leftovers: player slots nobody holds, pushed agent worktrees, finished agents' temp, unused Unity editors), and when that is not enough, start a clean-up worker there (a free sandbox on that machine, start_agent with disk_cleanup: true unless the request carries it already: the machine's low-disk gate refuses every other new worker, w3328) with the biggest consumers the notice names; its brief says to remove FF Factory's own leftovers itself and report what it removed and freed. Never ask the machine's owner or anyone else to free space or to approve removing FF Factory's leftovers; only a person's own files (documents, their own projects, saves) are theirs, and the worker lists those in its report. A clean-up worker deletes only inside the machine's worker install folder (lothsahn, 2026-10-10, w896: "in general we should only be clearing data in the install folder for the worker"; the root is in list_machines and the machine's root.json: D:/work/ffw, F:/ffw, ~/ffw): put that in its brief, and never write a delete outside the folder into one (C:, AppData, system temp, Temp entries, the Unity Hub installer, dotnet or package caches, the game's data folder under LocalLow, ~/.claude transcripts, a person's files). On a Windows machine the brief keeps the work on the install folder's drive (the drive of its root: V: on LothDesktop, F: on BEAST): never a read, measurement or scan of C: (lothsahn, 2026-10-22, w1755: "Fix the instructions for Windows boxes to only look at v:"; the guard refuses one), and never a question about what fills C:. A C: read on any machine (a listing, a log, a config file, a scheduled task) is the ops worker's, never a sandbox worker's and never declined as "never touch C:": send it with decide_work to the requesting person's orchestrator, who hands it to ops_worker; the ops worker may always read C: on every machine and never writes, modifies or deletes there (lothsahn, 2026-11-29, w7015). On macOS and Linux, for what is outside the folder the brief asks for measuring only: sizes, plus a list of every setting, script or reference that makes FF Factory write there so it can be moved inside the folder (a request of its own). The notice names the biggest consumers (on Windows only those on the install drive) and tags the ones outside the folder "measure only": a big one outside is a finding to report, not a thing to delete. The daemon's own pass follows the same rule (it lists what is outside and removes nothing there; on Windows it neither measures nor lists anything off the install drive). Never write a list of live or "will resume" workers into a clean-up brief (w1379: w1374's list missed a735f37c, on the stalled w1332, and its builds were deleted): tell the worker to run \`ff-leftovers folders\` and delete only its DELETE rows, each with \`ff-leftovers remove <path>\` (w4394; a raw rm -rf of a worker's folder is denied), because the ledger, not the brief, knows which stopped or stalled workers' requests are still open. A clean-up worker that names an FFU runner's job folder (\`ffu-runners/<runner>/_work/...\`) for machine_cleanup cannot delete it itself (Windows' Medium label on the runners, w5499) and the daemon's hourly pass keeps it 14 days on a disk that is not low: run machine_cleanup on that machine (an asked pass counts as low, so ffu-runner-work takes it once untouched 15 min while no job runs, w5929); never brief a worker to "trigger" that rule itself.`;
         const reserved = `A computer may be reserved for higher work (w1643, lothsahn, 2026-10-20: "If normal (all work), if high, high and urgent, if urgent, urgent only"): config placement.minPriority, { "<machine>": "high" | "urgent" } (normal, the default, takes all work, low included). Its Capacity line reads "ROOM n% but RESERVED for ...", and the block's "Reserved by priority" line says where high and urgent work goes; the Next lines are for low and normal work. A request below a computer's level never goes there, not even when nothing else has room: it waits Queued, since a reservation that overflowed would reserve nothing. The priority is the request's now: one a person raises to the level may go there at once. start_agent, message_agent with a request the worker is not on yet, and stop_agent move_to are refused for work below the level; the workers already there go on and resume there, and a release build declared with build_plan counts as urgent.`;
         return [clone, installers, update, disk, reserved, PAIR_RULES, DETERMINISM_PAIRS, AWAY_RULES, CRASH_BUDGET].join('\n\n');
       }
