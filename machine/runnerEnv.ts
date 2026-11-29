@@ -578,8 +578,13 @@ export function runnerEnvOps(o: RunnerEnvOpsInput): RunnerEnvOps {
       keepOriginal(workerRoot!, r.name, file, '.env');
       const text = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : undefined;
       const tmp = envTempFile(file, workerRoot!);
-      fs.writeFileSync(tmp, withEnv(text, want, platform));
-      fs.renameSync(tmp, file);
+      try {
+        fs.writeFileSync(tmp, withEnv(text, want, platform));
+        fs.renameSync(tmp, file);
+      } catch (e) {
+        fs.rmSync(tmp, { force: true });
+        throw e;
+      }
     },
     // the listener read .env at its start: one started before .env last changed has the old values
     current: async (r, pid) => {

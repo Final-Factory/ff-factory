@@ -211,6 +211,26 @@ test('envTempFile: one name per writer, so two daemons never share a temp file; 
   }
 });
 
+test('configure: a directory at the old shared temp name does not stop the write, and a failed write leaves no temp file (w6945)', async () => {
+  const ffw = fs.mkdtempSync(path.join(os.tmpdir(), 'w6945b-'));
+  try {
+    const r1 = path.join(ffw, 'ffu-runners', 'ffu-x-1');
+    fs.mkdirSync(path.join(r1, '.env.ff-tmp'), { recursive: true });
+    fs.writeFileSync(path.join(r1, '.env'), 'PATH=a\n');
+    const ops = runnerEnvOps({ platform: 'win32', workerRoot: ffw, home: ffw, uid: 0, exec: async () => '' });
+    const r ={ name: 'ffu-x-1', root: r1 };
+    await ops.configure(r, wantedEnv(path.join(r1, '_tmp'), 'win32'));
+    assert.ok(fs.readFileSync(path.join(r1, '.env'), 'utf8').includes('TEMP='));
+    // a rename that fails (the target is a directory) removes the writer's temp file
+    fs.rmSync(path.join(r1, '.env'));
+    fs.mkdirSync(path.join(r1, '.env'));
+    await assert.rejects(ops.configure(r, wantedEnv(path.join(r1, '_tmp'), 'win32')));
+    assert.deepEqual(fs.readdirSync(r1).sort(), ['.env', '.env.ff-tmp']);
+  } finally {
+    fs.rmSync(ffw, { recursive: true, force: true });
+  }
+});
+
 test('RunnerEnv: a .env that already holds the wanted values is not written, and nothing is logged as written (w6945)', async () => {
   const h = harness({ current: true });
   h.setConf(new Map([['PATH', 'a'], ...wantedEnv(TMP, 'win32')]));
