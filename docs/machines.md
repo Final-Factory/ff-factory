@@ -1449,6 +1449,14 @@ portal (`unity` and `switch_branch` with a machine alone are refused, and the da
   started it as well as by the workers placed in its sandbox (docs/unity-lifecycle.md, "The exclusive turn"). Only a
   worker's turn is ranked so: a person's turn (w1894) and a turn with no worker session (a person's own timed run) still
   close every worker's editor and ask their players to quit, whatever their priority (w6856's review).
+  **A build keeps the priority it started at** (w6870, lothsahn): a worker sent a lower request after it started a build
+  would otherwise lower that build's rank with it. The Unity slot arbiter writes the run's session priority into its
+  `grant-*.json` (`priority`, `requests`; a waiting pair leg's own priority, not its raise), and the turn ranks the build
+  by the higher of that and the session's mark now (`benchBuildExempt`, `startPriority`). The bench queue does the same
+  for a shared ticket (bench_queue.py `priority_of`: the higher of the mark now and `priority` recorded at take; not for an
+  exclusive ticket or an editor's or player's life ticket; RULES_VERSION 9). And a pair leg that holds its side counts
+  one level up against the turn, as the Unity slot gate counts it (`heldSideKept`, w5341), unless the turn's holder is an
+  older pair's waiting leg.
 
   **A person stops a worker's bench ticket** (w3730, lothsahn, 2026-11-08: "Make sure that this situation can never happen
   again… get it fixed"). Two ways in, one path (`server/benchStop.ts` `BenchStops.stop`):

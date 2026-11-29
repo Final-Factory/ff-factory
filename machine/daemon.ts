@@ -1255,11 +1255,11 @@ export class Daemon {
       builds: (procs) => {
         const runs = runsIn(this.slots.dir);
         return this.reaper.batches(procs).map((c) => {
-          const session = this.reaper.runSession(c.u, procs, runs);
-          return { pid: c.u.pid, sandbox: c.place.id, ...(session ? { session } : {}) };
+          const run = this.reaper.runAbove(c.u, procs, runs);
+          return { pid: c.u.pid, sandbox: c.place.id, ...(run?.session ? { session: run.session } : {}), ...(run?.priority ? { startPriority: run.priority } : {}) };
         });
       },
-      exemptSandbox: (id, holder, buildSession) => benchBuildExempt(this.benchMarks, this.placedIn(id), holder, buildSession),
+      exemptSandbox: (id, holder, buildSession, startPriority) => benchBuildExempt(this.benchMarks, this.placedIn(id), holder, buildSession, startPriority),
       outranksHolder: (sandbox, holder, session) => benchOutranks(this.benchMarks, [...(sandbox ? this.placedIn(sandbox) : []), session], holder),
       stopBuild: (pid, _sandbox, why) => this.reaper.endBatch(pid, why),
       lowerBuild: (pid, procs) => {
