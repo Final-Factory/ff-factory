@@ -47,6 +47,9 @@ export const until = async (what: string, cond: () => boolean, ms = 60_000) => {
 /** A bare origin and the machine's main clone of it (on master), with a warm Library the clone never commits. */
 export const repos = () => testRepos();
 
+/** w6991: the projects whose editor object the pool released (SandboxEditor.unity.release). */
+export const releasedEditors = new Set<string>();
+
 /** Real git, copy and delete; a stand-in editor (no Unity), and free space the test sets. */
 export function deps(repoPath: string, o: { free?: () => number | undefined; copyBytes?: number; bridge?: (project: string, since: number | undefined, running: Set<string>) => boolean } = {}) {
   const running = new Set<string>();
@@ -70,6 +73,7 @@ export function deps(repoPath: string, o: { free?: () => number | undefined; cop
         },
         status: async () => (running.has(sb.path) ? 'running: pid 4242' : 'not running'),
         editors: () => (running.has(sb.path) ? [{ pid: 4242, ppid: 1, cmd: `Unity -projectPath ${sb.path}` }] : []),
+        release: () => void releasedEditors.add(sb.path),
       },
     }),
     bridgeUp: (p, since) => (o.bridge ? o.bridge(p, since, running) : running.has(p)),

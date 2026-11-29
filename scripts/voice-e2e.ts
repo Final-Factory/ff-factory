@@ -64,6 +64,9 @@ const wav = fs.readFileSync(positionals[0]);
 const out: Record<string, unknown> = { gpuIdleVramMiB: vram() };
 
 const t0 = Date.now();
+// w7000: this daemon has BEAST's id and no root: a real one would take the machine's live workers for its own stopped
+// sessions and end them (machine/leftovers.ts). It needs only the GPU, never the machine's processes.
+process.env.FF_REAL_PROCS = 'off';
 const d = new Daemon(
   { portalUrl: url, id: 'beast', token, repoPath: tmp, appDir: tmp, tempDir: tmp, claude: 'definitely-not-a-claude-binary', maxEventsFile: null, unitySlotsDir: path.join(tmp, 'slots'), cleanup: { everyMinutes: 0, softFreeGB: 0 }, voice: { enabled: true, toolsDir: values['gpu-tools'], autoInstall: false } },
   undefined,
