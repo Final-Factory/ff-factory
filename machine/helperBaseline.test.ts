@@ -114,6 +114,21 @@ test('helperFlags: an ffu-server rule open to any address is drift', () => {
   assert.equal(flags['install.ffuRules'], `any address 1 of ${P.ffu.length}`);
 });
 
+test('w6913 (fifth review): an open rule is said before a missing one beside it, so helper_heal warn holds the rebuild', async () => {
+  const { warnHoldsFirewall } = await import('../scripts/worker/helperAsks.ts');
+  // One ffu-server rule missing, another open to any address: the open one is named.
+  const ffu = helperFlags(P, parseHelperBaseline(answer({ missing: [P.ffu[1]], wide: [P.ffu[0]] })), true, 'ok');
+  assert.equal(ffu['install.ffuRules'], `any address 1 of ${P.ffu.length}`);
+  assert.match(warnHoldsFirewall(true, 'warn', helperDrift(ffu))!, /ffuRules any address/);
+  // The node with a Block (missing) and an "allow access" Allow from any address (wide) read at once.
+  const raw = answer({ wide: [P.node] }).replace(`ok ${P.node}`, `missing ${P.node}`);
+  const node = helperFlags(P, parseHelperBaseline(raw), true, 'ok');
+  assert.equal(node['install.nodeRule'], 'any address');
+  assert.match(warnHoldsFirewall(true, 'warn', helperDrift(node))!, /nodeRule any address/);
+  // Only missing: rebuilt as before (made tailnet only, nothing narrowed).
+  assert.equal(warnHoldsFirewall(true, 'warn', helperDrift(helperFlags(P, parseHelperBaseline(answer({ missing: [P.ffu[1], P.node] })), true, 'ok'))), undefined);
+});
+
 test('slotFileState: ok for this root and pair count (any case, a BOM), stale for another, missing when absent', () => {
   const file = (body: string) => () => body;
   assert.equal(slotFileState('x', ROOT, 2, file('\uFEFF{"root":"f:\\\\FFW\\\\players","layout":"sandbox-pairs","count":2}')), 'ok');

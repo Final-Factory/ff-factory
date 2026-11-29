@@ -19,7 +19,8 @@
   listeners bind 127.0.0.1 (ff-factory's server/listenLoopback.test.ts), which never prompts; the rule is for any other
   node listen, so it never prompts either: on BEAST the instance portals (docs/instances.md) run on this node and their
   daemons and people reach them over the tailnet. It names no port: a new instance takes a new one (scripts/instance/new.ts
-  --port). A rule widened by hand is made tailnet only again by the next install, update or repair, so a wider one
+  --port). A rule widened by hand is made tailnet only again by the next install, update or repair (not while the machine's
+  helper_heal is warn or off: then an update or repair beside an open rule rebuilds nothing), so a wider one
   needs a code change here (docs/worker-install.md "The agent node's firewall rule"). -StaleUnder (the root's tmp folder) deletes the rules earlier prompts left for programs
   under it: a worker's own node copies, each in a session temp folder the harness has since removed.
 

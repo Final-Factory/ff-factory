@@ -128,14 +128,20 @@ export function helperFlags(p: HelperPrograms, read: HelperRead | undefined, key
   const addrFailed = (e: string) => !!read && read.addressesFailed.some((f) => f.toLowerCase().startsWith(`${e.toLowerCase()} `));
   const of = (list: string[], tailnet = false) => {
     if (!read) return 'unread';
-    const off = list.filter((e) => has(read.missing, e)).length;
-    if (off) return `missing ${off} of ${list.length}`;
+    // An open or unread tailnet-only rule is said before a missing one beside it (w6913 fifth review): helper_heal warn's
+    // hold reads these words, and a rebuild for the missing one would narrow the open one.
     const wide = tailnet ? list.filter((e) => has(read.wide, e) && !addrFailed(e)).length : 0;
     if (wide) return `any address ${wide} of ${list.length}`;
+    const failed = tailnet ? list.filter((e) => addrFailed(e)).length : 0;
+    if (failed) return `unread ${failed} of ${list.length}`;
+    const off = list.filter((e) => has(read.missing, e)).length;
+    if (off) return `missing ${off} of ${list.length}`;
     const unread = list.filter((e) => !has(read.ok, e) || (tailnet && !narrowRead(e))).length;
     return unread ? `unread ${unread} of ${list.length}` : 'ok';
   };
-  const node = !read ? 'unread' : has(read.missing, p.node) ? 'missing' : addrFailed(p.node) ? 'unread' : has(read.wide, p.node) ? 'any address' : has(read.ok, p.node) && narrowRead(p.node) ? 'tailnet' : 'unread';
+  // The same order for the node: an allow rule from any address (an "allow access" prompt's) beside a Block reads wide
+  // and missing at once, and it is the wide one a rebuild would narrow.
+  const node = !read ? 'unread' : addrFailed(p.node) ? 'unread' : has(read.wide, p.node) ? 'any address' : has(read.missing, p.node) ? 'missing' : has(read.ok, p.node) && narrowRead(p.node) ? 'tailnet' : 'unread';
   return {
     'install.nodeRule': node,
     'install.slotRules': of(p.slots),
