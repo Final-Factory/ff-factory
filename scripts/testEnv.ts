@@ -31,7 +31,9 @@ if (process.platform === 'win32') {
 // So the cache is pinned to the file PowerShell uses anyway, %LOCALAPPDATA%\Microsoft\Windows\PowerShell\
 // ModuleAnalysisCache (PSModuleAnalysisCachePath, Microsoft's about_Environment_Variables), read from the environment and
 // not from USERPROFILE: outside the repo and outside the tests' temp folder (windows.yml's "Nothing left" step), written
-// once and reused. Every program a test starts inherits it. Not 'nul' (w6895): with the cache off, PowerShell 5.1
+// once and reused. A path already set is kept: a GitHub Windows runner sets its own pre-warmed
+// C:\PSModuleAnalysisCachePath\ModuleAnalysisCache, which is why the bootstrap test took 3.5 s there before #1610 overrode
+// it. Every program a test starts inherits it. Not 'nul' (w6895): with the cache off, PowerShell 5.1
 // analyses every module again on each lookup, and on a GitHub runner's large PSModulePath machineDeployWin's bootstrap
 // test went from 3.5 s to 146-260 s and the Windows job hit its watchdog. windows.yml's "The repo is as checked out"
 // step fails a run that writes into the repo again.

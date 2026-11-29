@@ -128,12 +128,24 @@ test('w6273: a git a test starts asks no credential helper the machine names and
   assert.equal(fs.existsSync(marker), false, 'the planted helper never ran');
 });
 
-test('w6895: on Windows a test\'s PowerShell keeps its module cache in the real cache file, not in the repo and not off', { skip: process.platform !== 'win32' && 'Windows only' }, () => {
+test("w6895: on Windows a test's PowerShell keeps its module cache in a real cache file, not in the repo and not off", { skip: process.platform !== 'win32' && 'Windows only' }, () => {
   // 'nul' (w6864) made PowerShell 5.1 analyse every module again on each lookup: minutes per test on a GitHub runner.
-  const p = process.env.PSModuleAnalysisCachePath ?? '';
+  // A cache path already set is kept (a GitHub Windows runner sets its pre-warmed C:\PSModuleAnalysisCachePath\...);
+  // with none set, the guard names the file PowerShell uses anyway, from LOCALAPPDATA and not from USERPROFILE.
+  const repo = ROOT.toLowerCase() + path.sep;
+  const temp = fs.realpathSync.native(os.tmpdir()).toLowerCase() + path.sep;
+  const check = (p: string) => {
+    assert.ok(p && p.toLowerCase() !== 'nul', `the cache is on: ${p}`);
+    assert.ok(!path.resolve(ROOT, p).toLowerCase().startsWith(repo), `the cache is outside the repo: ${p}`);
+    assert.ok(!path.resolve(p).toLowerCase().startsWith(temp), `the cache is outside the tests' temp folder: ${p}`);
+  };
+  check(process.env.PSModuleAnalysisCachePath ?? '');
   if (!process.env.LOCALAPPDATA) return;
-  assert.equal(path.resolve(p).toLowerCase(), path.join(process.env.LOCALAPPDATA, 'Microsoft', 'Windows', 'PowerShell', 'ModuleAnalysisCache').toLowerCase());
-  const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..').toLowerCase();
-  assert.ok(!path.resolve(p).toLowerCase().startsWith(repo + path.sep), `the cache is outside the repo: ${p}`);
-  assert.ok(!path.resolve(p).toLowerCase().startsWith(fs.realpathSync.native(os.tmpdir()).toLowerCase() + path.sep), `the cache is outside the tests' temp folder: ${p}`);
+  const env: Record<string, string | undefined> = { ...process.env, USERPROFILE: os.tmpdir() };
+  delete env.PSModuleAnalysisCachePath;
+  delete env.FF_TEST_ENV_CLEAN;
+  const r = spawnSync(process.execPath, ['--import', './scripts/testEnv.ts', '-e', 'process.stdout.write(process.env.PSModuleAnalysisCachePath ?? "")'], { env, cwd: ROOT, encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout.toLowerCase(), path.join(process.env.LOCALAPPDATA, 'Microsoft', 'Windows', 'PowerShell', 'ModuleAnalysisCache').toLowerCase());
+  check(r.stdout);
 });
