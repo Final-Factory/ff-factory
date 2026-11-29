@@ -6828,6 +6828,8 @@ body {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
   align-items: start;
+  /* w6993: rows as tall as their cards; a short board (only agents at work listed) no longer spreads its rows down the page. */
+  align-content: start;
   gap: var(--s-4);
   padding: var(--s-4) var(--s-6) var(--s-6);
 }
