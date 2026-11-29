@@ -1487,7 +1487,8 @@ export class Daemon {
         if (!real || process.platform !== 'linux') return [];
         return findRunnerUnits(userUnits).map((u) => ({ name: u.unit.replace(/\.service$/, ''), root: u.root }));
       },
-      owns: (root) => owners.mine(root, 'runner place'),
+      // the rule alone, never warn mode's "all of them"; under the caller name whose once-only lines are already said here
+      owns: (root) => owners.owns(root, process.platform === 'linux' ? 'runner units' : 'runner env'),
       registration: (root) => readRegistration(root),
       log: (line) => log(line),
     });

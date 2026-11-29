@@ -388,8 +388,8 @@ folder is not `<root>/ffu-runners/<one folder>`:
 `runner units: ffu-runner (C:\Users\rydin\ffu-runner, registered as ffu-beast) is installed outside F:\ffw\ffu-runners:
 left where it is and running (warn only); a re-place would re-make it in F:\ffw\ffu-runners\ffu-beast while it is idle (w7019)`
 
-A target that already exists is said (`... already exists: a re-place would need another name`), and an install owning
-more than the 2 ffu runners a machine keeps is said once. Nothing is written, stopped or started, so there is nothing to
+A target that already exists is said (`... already exists: a re-place would need another name`). Ownership is the rule
+alone (`RunnerOwnership.owns`), so under daemon.json `runnerOwnership: "warn"` no instance judges another's runner. Nothing is written, stopped or started, so there is nothing to
 recover: a person can ignore the line. The re-place itself is a later stage, its own pull request, switched on only with
 lothsahn's go. Not covered here: a Windows runner outside `<root>\ffu-runners` whose listener is not running is not seen
 (Windows finds runners by their listeners). Tests: `server/w7019RunnerPlace.test.ts`.

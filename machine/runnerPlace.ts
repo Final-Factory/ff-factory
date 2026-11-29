@@ -118,7 +118,7 @@ export class RunnerPlace {
     try {
       await this.step();
     } catch (e) {
-      this.sayOnce('error', `runner units: runner placement could not look: ${(e as Error).message} (w7019)`);
+      this.sayOnce(`error/${(e as Error).message}`, `runner units: runner placement could not look: ${(e as Error).message} (w7019)`);
     } finally {
       this.ticking = false;
     }
@@ -135,11 +135,9 @@ export class RunnerPlace {
     if (!wr) return;
     const p = this.d.platform;
     const found: PlaceFinding[] = [];
-    let ffu = 0;
     for (const r of await this.d.runners()) {
       const reg = this.d.registration(r.root);
       if (!isFfuRunner(reg) || !this.d.owns(r.root)) continue;
-      ffu++;
       if (placedInside(r.root, wr, p)) continue;
       const target = placeTarget(r, reg, wr, p);
       found.push({ name: r.name, root: r.root, ...(reg?.agentName ? { agentName: reg.agentName } : {}), ...(target ? { target } : {}) });
@@ -149,8 +147,6 @@ export class RunnerPlace {
         `runner units: ${r.name} (${r.root}${reg?.agentName && reg.agentName !== r.name ? `, registered as ${reg.agentName}` : ''}) is installed outside ${runnersHome(wr, p)}: left where it is and running (warn only); ${target ? `a re-place would re-make it in ${target}${taken}` : 'its name is not a folder name a re-place could use'} while it is idle (w7019)`,
       );
     }
-    // lothsahn: at most 2 ffu runners per machine; said, never acted on here
-    if (ffu > 2) this.sayOnce(`count/${ffu}`, `runner units: this install owns ${ffu} ffu runners, more than the 2 a machine keeps (w7019)`);
     this.last = found;
   }
 }

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { RunnerOwnership } from '../machine/runnerOwner.ts';
 import { RunnerPlace, isFfuRunner, placeTarget, placedInside, readRegistration, runnersHome, type PlacedRunner, type RunnerPlaceDeps, type RunnerRegistration } from '../machine/runnerPlace.ts';
 
 /**
@@ -88,17 +89,20 @@ test('another instance\'s runner, an unreadable registration and no worker root 
   assert.deepEqual(n.lines, []);
 });
 
-test('a taken target is said, more than two ffu runners are said, and a failing look is said once', async () => {
+test('a taken target is said, the runner count is not, and each different failing look is said once', async () => {
   const roots = ['C:\\a', 'F:\\ffw\\ffu-runners\\b', 'F:\\ffw\\ffu-runners\\c'];
   const regs = Object.fromEntries(roots.map((r, i) => [r, { ...FFU, agentName: ['ffu-beast-2', 'b', 'c'][i] }]));
   const { place, lines } = make(roots.map((root) => ({ name: path.basename(root), root })), regs, { exists: (p) => p === 'F:\\ffw\\ffu-runners\\ffu-beast-2' });
   await place.tick();
   assert.match(lines[0], /already exists: a re-place would need another name/);
-  assert.match(lines[1], /^runner units: this install owns 3 ffu runners, more than the 2 a machine keeps \(w7019\)$/);
-  const bad = make([], {}, { runners: async () => Promise.reject(new Error('census failed')) });
+  assert.equal(lines.length, 1, lines.join('\n'));
+  let why = 'census failed';
+  const bad = make([], {}, { runners: async () => Promise.reject(new Error(why)) });
   await bad.place.tick();
   await bad.place.tick();
-  assert.deepEqual(bad.lines, ['runner units: runner placement could not look: census failed (w7019)']);
+  why = 'listing timed out';
+  await bad.place.tick();
+  assert.deepEqual(bad.lines, ['runner units: runner placement could not look: census failed (w7019)', 'runner units: runner placement could not look: listing timed out (w7019)']);
 });
 
 test('the registration is read from .runner with its byte order mark', () => {
@@ -110,4 +114,17 @@ test('the registration is read from .runner with its byte order mark', () => {
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('owns answers by the rule alone, under runnerOwnership warn too, and asks nothing of a game runner', async () => {
+  for (const enforce of [true, false]) {
+    const o = new RunnerOwnership({ workerRoot: 'F:\\ffw', platform: 'win32', hookRoot: () => 'F:\\ffw\\light-tree' }, () => {}, { enforce });
+    assert.equal(o.owns('C:\\Users\\rydin\\ffu-runner', 'runner env'), false, `enforce ${enforce}`);
+    assert.equal(o.owns('F:\\ffw\\ffu-runners\\ffu-beast-2', 'runner env'), true);
+    assert.equal(o.mine('C:\\Users\\rydin\\ffu-runner', 'runner env'), !enforce);
+  }
+  const asked: string[] = [];
+  const { place, lines } = make([{ name: 'game', root: 'C:\\game-runner' }], { 'C:\\game-runner': { poolName: 'Default', gitHubUrl: 'https://github.com/Final-Factory/FinalFactory' } }, { owns: (r) => (asked.push(r), true) });
+  await place.tick();
+  assert.deepEqual([asked, lines], [[], []]);
 });
