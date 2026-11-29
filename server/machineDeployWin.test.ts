@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
 import { spawn, execFileSync } from 'node:child_process';
 import type { AddressInfo } from 'node:net';
 import { WebSocketServer } from 'ws';
@@ -528,7 +529,9 @@ function runPs(script: string, opts: { data?: string; env?: NodeJS.ProcessEnv; t
   return new Promise((resolve) => {
     const line = win.psCommand().join(' ');
     const [exe, ...args] = opts.shell === 'cmd' ? ['cmd.exe', '/c', line] : opts.shell === 'powershell' ? ['powershell.exe', '-c', line] : win.psCommand();
-    const child = spawn(exe, args, { env: withoutCoverage(opts.env), windowsHide: true });
+    // w6864: a temp USERPROFILE without AppData\Local made PowerShell write its module cache into the working directory
+    // (the repo); 'nul' turns the cache off and the temp folder is the working directory, here as well as in testEnv.ts.
+    const child = spawn(exe, args, { env: withoutCoverage({ PSModuleAnalysisCachePath: 'nul', ...opts.env }), cwd: os.tmpdir(), windowsHide: true });
     let stdout = '';
     let stderr = '';
     child.stdout.on('data', (d) => (stdout += d));
