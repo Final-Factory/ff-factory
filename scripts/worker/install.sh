@@ -80,7 +80,7 @@ while [ $# -gt 0 ]; do
     --live-run-guard) case "${2:-}" in off|warn) LRGUARD=$2 ;; *) echo "--live-run-guard is off or warn, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --editor-git-packages) case "${2:-}" in off|warn|on) EDGITPKG=$2 ;; *) echo "--editor-git-packages is off, warn or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --machine-config) case "${2:-}" in warn|enforce) MCONFIG=$2 ;; *) echo "--machine-config is warn or enforce, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
-    --machine-config-file) MCFILE=$2; shift 2 ;;
+    --machine-config-file) [ -n "${2:-}" ] || { echo "--machine-config-file needs a path" >&2; exit 2; }; MCFILE=$2; shift 2 ;;
     --slot-fence) case "${2:-}" in off|warn|on) SLOTFENCE=$2 ;; *) echo "--slot-fence is off, warn or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --helper-heal) case "${2:-}" in off|warn|on) HELPERHEAL=$2 ;; *) echo "--helper-heal is off, warn or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --editor-tmpdir) case "${2:-}" in on|off) ETMP=$2 ;; *) echo "--editor-tmpdir is on or off, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;

@@ -341,7 +341,7 @@ test('w7001 (CI test install): a fresh install into a folder holding only a mach
     ownFile(o.machineConfigFile!, { version: 1, id: 'm5', daemon: { ...machineDaemon, [FENCE.key]: 'not-the-fence' }, portal: {}, holds: {} });
     if (await lowHere(t, o.machineConfigFile!)) return;
     const l = layoutOf(path.join(dir, 'root'));
-    const mc = await installMachineConfig(o, 'm5');
+    const mc = await installMachineConfig(o, 'm5', { l });
     assert.equal(mc.converge.held, undefined, mc.converge.held ?? '');
     const fresh = daemonJson(o, l, 'm5', undefined);
     for (const [k, v] of Object.entries(machineDaemon)) assert.deepEqual(fresh[k], v, `${k} is the file's`);
@@ -357,7 +357,7 @@ test('w7001 (CI test install): a fresh install into a folder holding only a mach
     assert.deepEqual(upd.converge.daemon, fresh);
     // A second run (a reinstall carries the daemon.json the first wrote) changes nothing either.
     const o2 = installOpts(dir, { workerFence: 'on', machineConfig: 'enforce', carry: fresh });
-    const mc2 = await installMachineConfig(o2, 'm5');
+    const mc2 = await installMachineConfig(o2, 'm5', { l });
     assert.deepEqual(mc2.converge.changed, []);
     assert.deepEqual(daemonJson(o2, l, 'm5', undefined), fresh);
   } finally {
@@ -373,7 +373,7 @@ test('w7001: a fresh install acts only with enforce and the fence on; warn, no f
     const l = layoutOf(path.join(dir, 'root'));
     const run = async (extra: Partial<InstallOptions>, id = 'm5') => {
       const o = installOpts(dir, extra);
-      const mc = await installMachineConfig(o, id);
+      const mc = await installMachineConfig(o, id, { l });
       return { mc, j: daemonJson(o, l, id, undefined) };
     };
     const warn = await run({ workerFence: 'on' });
@@ -405,7 +405,7 @@ test('w7001 (recovery, nobody at the machine): a daemon that does not connect af
     const before = fs.readFileSync(o.machineConfigFile!, 'utf8');
     const l = layoutOf(path.join(dir, 'root'));
     fs.mkdirSync(l.daemon, { recursive: true });
-    const mc = await installMachineConfig(o, 'm5');
+    const mc = await installMachineConfig(o, 'm5', { l });
     assert.ok(mc.converge.changed.length);
     fs.writeFileSync(path.join(l.daemon, 'daemon.json'), JSON.stringify(daemonJson(o, l, 'm5', undefined)));
     const lines = installMachineConfigPutBack(o, l, 'm5', undefined, mc, 'the daemon did not connect with them');

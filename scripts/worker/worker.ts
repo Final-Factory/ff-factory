@@ -2202,7 +2202,8 @@ export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'pre
   // w6913: a fresh install or join says at once when its elevated step left the machine off the helper baseline (a
   // declined prompt still exits 0); an update says it at its end, after the restart.
   if (!o.update) await helperBaselineReport(l, m, 'warn');
-  if (!o.update) machineConfigSay(l);
+  // A test install's own --machine-config-file is not the file the report reads (this OS's path), so it says nothing then.
+  if (!o.update && !o.machineConfigFile) machineConfigSay(l);
 
   // 6. The portal sees it.
   let online = await portalSeesIt(o, id);
@@ -3144,14 +3145,14 @@ export async function machineConfigBefore(config: Record<string, unknown>, f: { 
  * from the flag or the carried daemon.json, never the file; warn changes nothing (machineConfigSay reports the drift after).
  * `plain` is what the install writes without the file, for the put-back. Exported for tests.
  */
-export async function installMachineConfig(o: InstallOptions, id: string, x: { platform?: NodeJS.Platform; l?: Layout } = {}): Promise<{ file: string; converge: MachineConfigConverge; plain: Record<string, unknown>; plainUnitySlotsDir?: string }> {
+export async function installMachineConfig(o: InstallOptions, id: string, x: { platform?: NodeJS.Platform; l: Layout }): Promise<{ file: string; converge: MachineConfigConverge; plain: Record<string, unknown>; plainUnitySlotsDir?: string }> {
   const platform = x.platform ?? process.platform;
   const plain = applyWorkerFence({ ...(o.carry ?? {}), ...(o.machineConfig ? { machineConfig: o.machineConfig } : {}) }, o.workerFence, platform);
   const mc = await machineConfigBefore(plain, {}, id, { platform, ...(o.machineConfigFile ? { file: o.machineConfigFile } : {}) });
   for (const line of machineConfigBeforeLines(mc)) say(line.replace('the daemon.json before is kept until the update is seen through', 'the daemon.json without them comes back if the daemon does not connect'));
   // daemonJson reads voice from the daemon.json in place when the carry has none (existingVoice): the put-back's voice is
   // the one from before the file, so it is kept here, before the install writes daemon.json.
-  const back = !('voice' in plain) && x.l ? { ...plain, voice: existingVoice(x.l) } : plain;
+  const back = 'voice' in plain ? plain : { ...plain, voice: existingVoice(x.l) };
   const plainUnitySlotsDir = o.unitySlotsDir;
   o.carry = mc.converge.daemon;
   // daemonJson writes unitySlotsDir from the options, never the carry (planUpdate lifts it from a converged daemon.json
