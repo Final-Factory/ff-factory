@@ -17,8 +17,9 @@ import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { createGzip } from 'node:zlib';
 import { Readable } from 'node:stream';
+import { playerMaxFpsOf, playerRefusedArgsIn } from '../shared/machineConfig.ts';
 import { priorityRank, type AttachmentRef } from '../shared/types.ts';
-import { legArgs, legOrder, legTimeoutS, perfSummaryOf, summaryTable, timedArgsProblem, timedSettingsOf, variantNameProblem, TIMED_SLOTS, TURN_PLAN_MS, type LegSummary, type Piece, type TimedRunOrder, type TimedRunReport, type TimedVariant } from '../shared/timedRun.ts';
+import { fpsCapLine, legArgs, legFpsCap, legOrder, legTimeoutS, perfSummaryOf, refusedArgIn, refusedArgText, summaryTable, timedArgsProblem, timedSettingsOf, variantNameProblem, TIMED_SLOTS, TURN_PLAN_MS, type LegSummary, type Piece, type TimedRunOrder, type TimedRunReport, type TimedVariant } from '../shared/timedRun.ts';
 import { fetchAttachment } from './attachments.ts';
 import { benchLockDir, pidAlive } from './benchLock.ts';
 import { benchQueueDir, queueTickets, type TicketState } from './benchQueue.ts';
@@ -58,6 +59,18 @@ export interface TimedRunnerDeps {
   daemonWrites?: (folders: string[]) => () => void;
   /** A person's last key or click here (epoch ms), when the tray reports it. */
   lastInputAt?: () => number | undefined;
+  /**
+   * w7026: this machine's playerMaxFps (the pool settings'): a cap on the frame rate of every player a leg starts, read at
+   * each leg's start. Unset, or a value outside the bounds: no cap.
+   */
+  playerMaxFps?: () => number | undefined;
+  /**
+   * w7026: this machine's playerRefusedArgs (the pool settings'): launch flags no leg's player is started with. A leg whose
+   * arguments hold one (case-insensitive, as a whole token) is not started and fails its run, as an older portal may still
+   * send such an order. `machineId` names the computer in that message.
+   */
+  playerRefusedArgs?: () => readonly string[] | undefined;
+  machineId?: string;
   /** The game's saves folder, for every build (default: each build's own, savesDirsFor). */
   savesDir?: string;
   /** Tests: fetch a piece into `dest`. */
@@ -988,6 +1001,13 @@ export class TimedRunner {
 
   /** One leg: the quiet wait, the player with its fixed arguments and time bound, its CPU every 2 s, its numbers. */
   private async leg(o: TimedRunOrder, v: TimedVariant, round: number, exe: string, saveName: string, runDir: string, contention: string[]): Promise<LegSummary> {
+    // w7026: before anything starts (the quiet wait, the player), a flag this computer refuses fails the leg and its run
+    const refused = refusedArgIn(playerRefusedArgsIn(this.d.playerRefusedArgs?.()), v.args);
+    if (refused) {
+      const why = refusedArgText(this.d.machineId ?? 'this computer', refused, v.name);
+      contention.push(`${new Date().toISOString()} ${v.name} round ${round} not started: ${why}`);
+      throw new Error(why);
+    }
     const out = path.join(runDir, v.name, `round${round}`);
     fs.mkdirSync(out, { recursive: true });
     // Quiet: other load on this machine under 25% for 5 s, waiting 2 minutes at most (quiet_gate.sh waits 5 and goes on).
@@ -996,7 +1016,14 @@ export class TimedRunner {
     const mem = () => Math.round(100 * (1 - os.freemem() / os.totalmem()));
     contention.push(`${new Date().toISOString()} ${v.name} round ${round} start: cpu=${load.toFixed(0)}% ram=${mem()}%${load >= 25 ? ' (still busy after 2 minutes: ran anyway)' : ''}`);
     const logFile = path.join(out, 'player.log');
-    const args = legArgs(o.settings, v, round, saveName, logFile);
+    // w7026: the machine's cap on its players' frame rate (a variant asking less keeps it), said in the run's logs and launch.txt
+    const maxFps = playerMaxFpsOf(this.d.playerMaxFps?.());
+    const args = legArgs(o.settings, v, round, saveName, logFile, maxFps);
+    const fpsCap = maxFps !== undefined ? legFpsCap(v.args, maxFps) : undefined;
+    if (fpsCap !== undefined) {
+      this.d.log(`timed run ${o.id}: ${v.name} round ${round}: ${fpsCapLine(fpsCap)}`);
+      contention.push(`${new Date().toISOString()} ${v.name} round ${round}: ${fpsCapLine(fpsCap)}`);
+    }
     // w5574: the player folder is one a worker can write; it starts only while it holds exactly the order's build.
     const wrong = await buildProblem(v, path.dirname(exe));
     if (wrong) throw new Error(`${v.name} round ${round}: not started: ${path.dirname(exe)} is not the build the run laid out (w5574): ${wrong.problem}`);
@@ -1035,7 +1062,7 @@ export class TimedRunner {
     await sampler;
     const seconds = Math.round((Date.now() - start) / 1000);
     fs.writeFileSync(path.join(out, 'cpu.csv'), csv.join('\n') + '\n');
-    fs.writeFileSync(path.join(out, 'launch.txt'), `${exe} ${args.join(' ')}\nfence ${fence.kind}\nexit ${code} after ${seconds} s\n`);
+    fs.writeFileSync(path.join(out, 'launch.txt'), `${exe} ${args.join(' ')}\nfence ${fence.kind}\n${fpsCap !== undefined ? `${fpsCapLine(fpsCap)}\n` : ''}exit ${code} after ${seconds} s\n`);
     contention.push(`${new Date().toISOString()} ${v.name} round ${round} end after ${seconds}s: exit ${code}`);
     const log = fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8') : '';
     const nums = perfSummaryOf(log);
@@ -1043,7 +1070,7 @@ export class TimedRunner {
     const inputAfter = this.d.lastInputAt?.();
     const touched = inputAfter !== undefined && inputAfter !== inputBefore && inputAfter >= start;
     const note = code === 'timeout' ? `ended at its ${Math.round(bound / 1000)} s bound` : typeof code === 'string' ? code : !nums ? `no PerfSummary in player.log (exit ${code})` : touched ? 'a person used this computer during the leg' : undefined;
-    return { variant: v.name, round, ok: !!nums && code !== 'timeout', seconds, ...(nums ?? {}), ...(cpus.length ? { cpuPct: cpus.reduce((a, b) => a + b, 0) / cpus.length } : {}), ...(note ? { note } : {}) };
+    return { variant: v.name, round, ok: !!nums && code !== 'timeout', seconds, ...(fpsCap !== undefined ? { fpsCap } : {}), ...(nums ?? {}), ...(cpus.length ? { cpuPct: cpus.reduce((a, b) => a + b, 0) / cpus.length } : {}), ...(note ? { note } : {}) };
   }
 }
 
