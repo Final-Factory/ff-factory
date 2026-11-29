@@ -21,6 +21,7 @@ import { MachineManager } from './machines.ts';
 import { Daemon } from '../machine/daemon.ts';
 import { until, repos, deps, FakeAgent, PROBES } from './machineSandboxesTestKit.ts';
 import type { Config } from './config.ts';
+import { noLightFolderRefusal } from './agents.ts';
 
 const NOW = Date.parse('2026-11-26T12:00:00Z');
 const iso = (ms: number) => new Date(ms).toISOString();
@@ -135,6 +136,16 @@ const sandbox = (id: string, over: Partial<MachineSandbox> = {}): MachineSandbox
   ...over,
 });
 const light = (id: string, over: Partial<MachineSandbox> = {}): MachineSandbox => ({ ...sandbox(id), kind: 'light', branch: '', base: '', path: `/sb/agent-work/${id}`, git: undefined, ...over });
+
+test('w7018: start_agent with machine alone where the daemon makes no light folders says so, and names a free sandbox and the computers that do', () => {
+  // 2026-11-29: lothdesktop's older daemon refused it as "runs workers in sandboxes only" while the same call worked on beast.
+  const old = noLightFolderRefusal('lothdesktop', true, ['lothdesktop/slot2', 'lothdesktop/slot5'], ['beast', 'm5'], 'w7001');
+  assert.match(old, /^start_agent with machine "lothdesktop" alone for w7001 needs a new light agent folder there, and lothdesktop's daemon makes no light agent folders yet/);
+  assert.match(old, /name a FREE sandbox there \(sandbox "lothdesktop\/slot2"; free: lothdesktop\/slot2, lothdesktop\/slot5\), or start it with machine "beast", "m5"/);
+  assert.doesNotMatch(old, /sandboxes only/);
+  const off = noLightFolderRefusal('lothlaptop', false, [], []);
+  assert.equal(off, 'start_agent with machine "lothlaptop" alone needs a new light agent folder there, and lothlaptop is offline, so no light agent folder can be made there: name a sandbox there once one is FREE (none is now).');
+});
 
 test('w5924: light folders are counted apart from game sandboxes, and said so', () => {
   const list = [sandbox('slot1'), light('agent1'), sandbox('slot2'), light('agent2')];

@@ -1454,6 +1454,10 @@ on the drive of the worker install folder, and never on C:. The drive is the ins
 whose install folder is on C: may be looked at only inside that folder. macOS and Linux keep the w896 rule above (measure and
 report outside the folder).
 
+**The ops worker reads C: always** (lothsahn, 2026-11-29, w7015: "Please change my never touch C to allow ops workers to always read. The C drive. Ops workers are special and should be able to see what's going on and not be blocked that way. This is just for reads."): the rule above binds the sandbox workers. The
+portal's ops worker may read C: on every machine over ssh (listings, logs, config, scheduled tasks), and never writes,
+modifies or deletes there. A C: read reaches it through a person's orchestrator ([ops-worker.md](ops-worker.md#c-on-every-machine-read-always-never-write-w7015)).
+
 **The one exception: the game's data folders under AppData, read-only** (lothsahn, 2026-10-22: "Let's let it scan the never
 games folder, but not the rest of C.  And it shouldn't modify it.", then "By never games I mean in appdata"). A worker may
 read and measure `AppData\LocalLow\Never Games` (the game's saves, settings and logs), and a `Never Games` folder in
