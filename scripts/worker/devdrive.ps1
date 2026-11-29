@@ -255,6 +255,8 @@ try {
         Say "removed $Vhdx"
       }
       Remove-Item -LiteralPath $StateFile -Force -ErrorAction SilentlyContinue
+      # w6906: the declined helper prompts noted beside it (helperAsks.ts).
+      Remove-Item -LiteralPath (Join-Path $Root 'devdrive-asks.json') -Force -ErrorAction SilentlyContinue
       Finish @{ removed = $true }
     }
   }

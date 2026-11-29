@@ -19,11 +19,13 @@ export const DRIVE_ROOT_DIR = 'ffw';
  *   dropped drive cannot take it, its agent hosts or its logs away, and the FFFactoryDaemon task, which starts at logon, maybe
  *   before the boot mount, finds its action. BEAST's C:\ffw-anchor, for the same reason (docs/worker-root.md 2.2). daemon.json
  *   names these paths itself: no junctions;
+ * - devdrive-asks.json: the helper tasks whose administrator prompt was declined, asked again only by an update a person
+ *   runs (w6906, helperAsks.ts);
  * - moved.json: where the root is, for an update or a person given the folder the install went into;
  * - .reinstall: only while `install --reinstall` runs, what it carries from the old install to the new root.
  * The helper scripts the boot mount runs are not here: they live in %ProgramData%\ffsb-helpers (install-privileged-helpers.ps1).
  */
-export const HOST_FILES = ['devdrive.vhdx', 'devdrive.json', 'daemon', 'secrets', 'moved.json', '.reinstall'];
+export const HOST_FILES = ['devdrive.vhdx', 'devdrive.json', 'devdrive-asks.json', 'daemon', 'secrets', 'moved.json', '.reinstall'];
 
 /** One of the host folder's own entries. */
 export const isHostFile = (name: string) => HOST_FILES.includes(name.toLowerCase());

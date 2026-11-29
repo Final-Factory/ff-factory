@@ -845,6 +845,14 @@ which needs no administrator: a session that is not elevated gets `Get-DiskImage
 VHDX) and `Get-Partition -DiskNumber` gives the letter. Until w1633 it piped the image into `Get-Disk`, which fails there, and
 every automatic update on lothdesktop read its mounted `V:` as "not attached" (2026-10-20; `scripts/devdrive.test.ts`, w1633).
 
+**A helper task an older drive lacks** (`ffsb-helper-grow`, `-dedup`, `-deduprepair`) comes from one administrator step in an
+update (`ensureHelperTask`, worker.ts): a UAC prompt for "Node.js JavaScript Runtime" on the PC's desktop, waited for 5 minutes,
+even in an update the portal asks for over the daemon's link. It asks with the strict launch (w6665) and checks the task after
+it; a declined or failed ask is written into `devdrive-asks.json` beside `devdrive.json`, and later updates over the link skip
+that task and say so in update-job.log (w6906: LothLaptop was asked in eight updates in a row for `ffsb-helper-dedup`). An
+update run at the PC, an elevated one, an install_helpers update or the installer asks once more; a task found installed
+clears its note.
+
 **The boot mount.** `scripts/install-privileged-helpers.ps1` (run by the installer, elevated) copies
 `ffsb-helper.ps1` and `devdrive-lib.ps1` to `%ProgramData%\ffsb-helpers` (writable by SYSTEM and Administrators only) and
 registers `ffsb-helper-mount` (SYSTEM, **at startup, 30 s after boot**, and on demand), `-trim` and `-compact`. The
