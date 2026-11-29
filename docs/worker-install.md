@@ -730,7 +730,13 @@ What `worker.ts tools` does (`server/agentTools.ts` `publishAgentTools`):
    start-up `relabelInside` walk of the daemon's folder (No-Read-Up added to 2 explicitly labelled paths at 22:40:31Z) met
    the freshly labelled node still staged in `daemon\agent-node\*.part`, and the rename to `tools\node` kept that label,
    so Low agents got "Access is denied" (PowerShell) and "node.exe: Is a directory" (Git Bash) until the next rollout.
-   Test: `server/toolsLabelsWin.test.ts` plants that label and checks the repair with a real Low token.
+   Test: `server/toolsLabelsWin.test.ts` plants that label and checks the repair with a real Low token. The daemon checks
+   the same thing from the agents' side after each start (so after every deploy), once its fence labelling is done: it
+   runs `unity-slot status` from `<root>\tools-medium\shims` in the agent Git bash, at Low as an agent does (w6883,
+   `lowSlotStatus` in `machine/agentIntegrity.ts`), and logs `worker integrity: unity-slot status at Low answers (...)` or
+   `WARNING: worker integrity: unity-slot status at Low fails (exit N: ...)`. Its environment is the daemon's bare one,
+   so on a machine whose agents reach the slots through the daemon's calls the answer can be "no slot arbiter ... missing
+   or stale": that still exits 0 and proves node runs.
 9. Windows, when the install made firewall rules: reads, without admin rights, whether each player slot, the agents'
    node and ffu-server in each ffu slot (w5442) has an enabled inbound allow rule for its exact path, whether an enabled
    inbound allow rule lets the node in from any address rather than the tailnet only (`wide`, w5581), and whether rules
