@@ -44,7 +44,7 @@ import { needsAwayText } from './availability.ts';
 import { asWorkPriority, questionFor, type BenchLock, type BuildHold, type Requester, type SessionInfo, type WorkItem } from './types.ts';
 import { agentState, holdsSandbox, hostFailureText } from './agentState.ts';
 import { gatesName, gatesOf, onRequest } from './blockers.ts';
-import { admitsPriority, needsOf, pairRoom, pairText, reservedText, ROOM_STAND_MS, unfitWhy, type ReservedRoom, type RoomFit } from './capacity.ts';
+import { admitsPriority, holdLetsThrough, needsOf, pairRoom, pairText, reservedText, ROOM_STAND_MS, unfitWhy, type ReservedRoom, type RoomFit } from './capacity.ts';
 import type { QueueWait } from './queueWaits.ts';
 import { lostLine, lostStands } from './lostCheckIn.ts';
 
@@ -131,8 +131,11 @@ export interface WorkLiveFacts {
   agentRoom?: readonly string[];
   /** Computers that take no work now (shared/availability.ts): offline past the blip grace, or paused. */
   away?: Readonly<Record<string, 'offline' | 'paused'>>;
-  /** Computers with room that a placement hold keeps work off (w1089), with who and why: a Queued request says so. */
-  heldRoom?: readonly { id: string; why: string; for: readonly ('game' | 'agent')[] }[];
+  /**
+   * Computers with room that a placement hold keeps work off (w1089), with who and why: a Queued request says so. `except`
+   * (w6876): the requests the hold lets through, for which that computer is room.
+   */
+  heldRoom?: readonly { id: string; why: string; for: readonly ('game' | 'agent')[]; except?: readonly string[] }[];
   /** Computers with room that placement.minPriority reserves for higher work (w1643): room only for a request at that level now. */
   reservedRoom?: readonly ReservedRoom[];
   /** Each computer with room, id to its platform and no-timed-runs reason (w1944, RoomNow.fit): work it cannot run is not WRONG beside it. */
@@ -921,7 +924,7 @@ function queueLive(s: SessionInfo, q: QueueWait): WorkLive {
 }
 
 /** The computers with room for `w` (of `wanted`, when named): those it can run on (`fits`), and those it cannot, with why. */
-type RoomFacts = Pick<WorkLiveFacts, 'room' | 'agentRoom' | 'reservedRoom' | 'roomFit' | 'roomSlots' | 'roomHeld'>;
+type RoomFacts = Pick<WorkLiveFacts, 'room' | 'agentRoom' | 'heldRoom' | 'reservedRoom' | 'roomFit' | 'roomSlots' | 'roomHeld'>;
 
 /**
  * The computers a Queued request waits for: its queuedFor.needs, except for a pair run not yet started (w4468), whose room is
@@ -937,10 +940,12 @@ export function queuedNeeds(w: Pick<WorkItem, 'pair' | 'queuedFor'>): string[] |
 function roomFor(w: WorkItem, f: RoomFacts, wanted: readonly string[] | undefined) {
   const needs = wanted?.map((n) => n.toLowerCase());
   const kind = needsOf(w);
+  // w6876: a held computer whose hold lets this request through (holdLetsThrough) is room for it.
+  const through = (f.heldRoom ?? []).filter((h) => h.for.includes(kind) && holdLetsThrough(h.except, w.id)).map((h) => h.id);
   const known = kind === 'game' ? f.room : f.agentRoom;
   // A computer reserved for higher work (w1643) is room only for a request whose priority now reaches its level.
   const reserved = (f.reservedRoom ?? []).filter((r) => r.for.includes(kind) && (!needs?.length || needs.includes(r.id.toLowerCase())));
-  const room = [...(known ?? []), ...reserved.filter((r) => admitsPriority(r.min, w.priority)).map((r) => r.id)].filter((id) => !needs?.length || needs.includes(id.toLowerCase()));
+  const room = [...(known ?? []), ...through, ...reserved.filter((r) => admitsPriority(r.min, w.priority)).map((r) => r.id)].filter((id) => !needs?.length || needs.includes(id.toLowerCase()));
   // w1944: a computer it cannot run on (a Mac for an MP scenario, the m5 for timed work) is no room for it, and says why.
   const unfit = room.map((id) => ({ id, why: unfitWhy(w, id, f.roomFit, needs) })).filter((x): x is { id: string; why: string } => !!x.why);
   // w2358: nor is room start_agent refuses it (a sandbox held for an older pair run or for timed work): w2363 read "beast has
@@ -1039,7 +1044,7 @@ function queuedLive(w: WorkItem, f: WorkLiveFacts, wanted: readonly string[] | u
     const mins = (w.pair ? Math.min : Math.max)(...fits.map((id) => Math.floor(age(id) / 60_000)));
     return { state: 'queued', why: `${head} ${what}; ${have(fits)} since ${mins} min ago: the capacity ping brings it to the dispatcher` };
   }
-  const held = (f.heldRoom ?? []).filter((h) => h.for.includes(kind) && (!needs?.length || needs.includes(h.id.toLowerCase())));
+  const held = (f.heldRoom ?? []).filter((h) => h.for.includes(kind) && (!needs?.length || needs.includes(h.id.toLowerCase())) && !holdLetsThrough(h.except, w.id));
   const reservedWhy = reservedText(reserved, kind, w.priority, slot);
   const heldWhy = `${held.length ? `; ${held.map((h) => `${h.id} has ${slot} but is held (${h.why})`).join('; ')}` : ''}${reservedWhy ? `; ${reservedWhy}` : ''}${unfit.length ? `; ${unfit.map((u) => `${u.id} has ${slot} but cannot take it: ${u.why}`).join('; ')}` : ''}`;
   // w3507: the sandbox FF Factory frees for it from lower-priority work, or why none may be taken (server/priorityReclaim.ts).
