@@ -149,7 +149,8 @@ export function baselineDrift(machines: BaselineMachine[]): Map<MachinePlatform,
     };
     for (const m of ms) {
       for (const [k, v] of Object.entries(m.baseline?.tools ?? {})) add(`tool.${k}`, v, m.id);
-      for (const [k, v] of Object.entries(m.baseline?.flags ?? {})) add(`flag.${k}`, v, m.id);
+      // A heal's declined date (w6913) is a machine's own history, not a setting: never compared across machines.
+      for (const [k, v] of Object.entries(m.baseline?.flags ?? {})) if (k !== 'install.healDeclined') add(`flag.${k}`, v, m.id);
       for (const [k, v] of Object.entries(m.portal ?? {})) add(`portal.${k}`, v, m.id);
     }
     const drifts: Drift[] = [];
