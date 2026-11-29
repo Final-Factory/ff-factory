@@ -281,7 +281,9 @@ export function waitSummary(item: { w: WorkItem; live: WorkLive; ask: WaitingAsk
       ? 'its worker resumes with your answer within a minute'
       : 'its worker resumes with your answer at the next free sandbox'
     : 'the dispatcher reads your answer and decides what happens to the request';
-  const after = r?.after ? r.after : `Your answer goes to your orchestrator, which records it on the request; ${resumes}.`;
+  // w6925: of several open questions, each its own card, the worker waits for the last one's answer.
+  const waits = asks.length > 1 ? (worker ? `its worker resumes once all ${asks.length} of its open questions are answered, each on its own card` : `the dispatcher decides once all ${asks.length} of its open questions are answered, each on its own card`) : resumes;
+  const after = r?.after ? r.after : `Your answer goes to your orchestrator, which records it on the request; ${waits}.`;
   return {
     kind: 'question',
     what,
@@ -325,6 +327,21 @@ export function sameAsk(ask: Pick<Ask, 'question'> & { options?: readonly { labe
 export function asksAnsweredBy(asks: readonly Ask[], note: string): number[] {
   const words = ` ${askWords(note)} `;
   return asks.flatMap((a, i) => (a.options.some((o) => askWords(o.label).length >= 8 && words.includes(` ${askWords(o.label)} `)) ? [i] : []));
+}
+
+/**
+ * Which of [needs you] record `r`'s open questions a note answers (w6925): the one its card named (`question`, 1-based:
+ * update_work answers_question), none when that one is already answered, else those whose answers it quotes
+ * (asksAnsweredBy), else all of them (a note that quotes none, a short "Yes", answers the whole wait as before). `left` is
+ * what stays open after it: the request still waits on its person while any is.
+ */
+export function asksANoteAnswers(r: { asks?: Ask[]; answeredAsks?: number[] }, note: string, question?: number): { hit: number[]; open: number[]; left: number[] } {
+  const asks = r.asks ?? [];
+  const open = asks.map((_, i) => i).filter((i) => !(r.answeredAsks ?? []).includes(i));
+  const named = question !== undefined && question >= 1 && question <= asks.length ? question - 1 : undefined;
+  const quoted = asksAnsweredBy(asks, note).filter((i) => open.includes(i));
+  const hit = named !== undefined ? (open.includes(named) ? [named] : []) : quoted.length ? quoted : open;
+  return { hit, open, left: open.filter((i) => !hit.includes(i)) };
 }
 
 /** The questions of a [needs you] record still open: those no note answered yet (w1868, answeredAsks). */

@@ -1319,3 +1319,28 @@ test('w6000: worker update --daemon-tmpdir writes daemonTmpdir to daemon.json on
   assert.throws(() => daemonTmpdirFlag('yes'), /--daemon-tmpdir is on or off/);
   assert.throws(() => daemonTmpdirFlag(''), /--daemon-tmpdir is on or off/);
 });
+
+test('w6919: a failed portal-key fetch is recorded in root.json, and the next install or update tries again', async () => {
+  const { keyPending } = await import('./worker/worker.ts');
+  const now = '2026-11-28T00:00:00Z';
+  const failed = keyPending(undefined, { skip: 'the portal did not answer', failed: true }, false, now);
+  assert.deepEqual(failed, { at: now, error: 'the portal did not answer' });
+  assert.equal(keyPending(failed, { skip: 'the portal did not answer', failed: true }, true, now), undefined, '--no-ssh asks for no key');
+  assert.equal(keyPending(undefined, { skip: 'no sshd here' }, false, now), undefined, 'a skip that is not a failure records nothing');
+  assert.equal(keyPending(failed, { file: '/Users/u/.ssh/authorized_keys' }, false, now), failed, 'the install step deletes it once the key is placed');
+  const root = path.join(os.tmpdir(), `ffw-keypending-${process.pid}`);
+  assert.equal(planUpdate(root, BEAST_ROOT, BEAST_CONFIG, BEAST_TOKEN, {}).ssh, false, 'no key, none pending: none asked');
+  assert.equal(planUpdate(root, { ...BEAST_ROOT, portalKeyPending: failed }, BEAST_CONFIG, BEAST_TOKEN, {}).ssh, true, 'a pending key: the update fetches it again');
+  assert.equal(planUpdate(root, { ...BEAST_ROOT, portalKeyPending: failed }, BEAST_CONFIG, BEAST_TOKEN, { ssh: false }).ssh, false, '--no-ssh still wins');
+  const m = manifestFor({ ...BEAST_ROOT, portalKeyPending: failed }, planUpdate(root, BEAST_ROOT, BEAST_CONFIG, BEAST_TOKEN, {}), 'beast', root, now);
+  assert.deepEqual(m.portalKeyPending, failed, 'an update keeps the record until the key is placed');
+});
+
+test('w6919: a Mac or Linux root holding only the pinned node tools.sh placed is still empty for the first install', { skip: process.platform === 'win32' && 'the pinned node is placed by tools.sh on Mac and Linux' }, () => {
+  const root = tmpDir('ffw-toolsonly-');
+  fs.mkdirSync(path.join(root, 'daemon', 'node-v24.22.1', 'bin'), { recursive: true });
+  fs.mkdirSync(path.join(root, 'daemon', 'node-package'));
+  assert.equal(rootState(root), 'empty');
+  fs.writeFileSync(path.join(root, 'notes.txt'), '');
+  assert.notEqual(rootState(root), 'empty');
+});

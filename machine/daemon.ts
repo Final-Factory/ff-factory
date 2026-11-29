@@ -100,7 +100,7 @@ import { CommitCheck, editorStartGate, warnOnly } from './commitCharge.ts';
 import { fetchPlanUsage, parseUsage, usageEnv, type AccountIdentity, type UsageReply } from '../server/usage.ts';
 import { onInstallDrive } from '../server/rootFence.ts';
 import { CleanupRunner, DEFAULT_CLEANUP, cleanupHoldFloorGB, appendCleanupLog, staleAtFile, passMarkerFile, biggestConsumers, fenceToRoot, sizePlan, cleanupRules, hostCleanupEnv, neverDelete, planCleanup, rulesOnInstallDrive, runCleanup, sessionTempDir, sessionTempEnv, staleUnityLibraries, volumeStat, type CleanupGuard, type CleanupItem, type CleanupRun } from '../server/cleanup.ts';
-import { RELEASE_SETTINGS, anyBusyNow, ffuSlotBusyNow, mergePlans, planInstallLeftovers, runnerBusyNow, runnerTargetLinksNow } from '../server/installLeftovers.ts';
+import { RELEASE_SETTINGS, anyBusyNow, ffuSlotBusyNow, mergePlans, planInstallLeftovers, runnerBusyNow, runnerFirstModeLine, runnerFirstSettings, runnerTargetLinksNow } from '../server/installLeftovers.ts';
 import { gitBashStrayRoot, gitBashStrayTop, sweepGitBashStray } from '../server/gitBashPath.ts';
 import { publishedFile, readPublished, recordPublished } from '../server/published.ts';
 import { SessionSweeper, sweepSettings } from '../server/sessionSweep.ts';
@@ -373,6 +373,12 @@ export interface DaemonConfig {
    * unmanaged, with nobody at the machine. Read at the daemon's start.
    */
   runnerOwnership?: 'warn' | 'enforce';
+  /**
+   * w6547: what the low first step of a clean-up does with an idle FFU runner's settled job folders (server/installLeftovers.ts
+   * runnerFirstMode): "on" (the default when unset) takes them, "warn" only lists them in the log, "off" leaves them to the
+   * full low pass. The switch back with nobody at the machine; read at each first step, said once at the daemon's start.
+   */
+  runnerFirstMode?: 'off' | 'warn' | 'on';
   /**
    * w5863, w5899: the path fence (machine/pathFence.ts, docs/worker-fence.md "The agents' PATH folders"): "on" (the default
    * when unset) puts the unity-slot shims on every agent's PATH in <root>/tools-medium/shims, which fenced workers cannot
@@ -1321,6 +1327,7 @@ export class Daemon {
     });
     // w6853: several FF Factory instances can share a machine (BEAST): each daemon changes only its own runners
     // w6861 (w6900's review): the mode is said at start, so a person sees the switch took (any value but "warn" enforces)
+    log(runnerFirstModeLine(cfg));
     const ownerMode: unknown = cfg.runnerOwnership;
     log(`runner ownership: ${ownerMode === 'warn' ? 'warn (daemon.json runnerOwnership)' : 'enforce'}${ownerMode !== undefined && ownerMode !== 'warn' && ownerMode !== 'enforce' ? ` (daemon.json runnerOwnership ${JSON.stringify(ownerMode)} is neither "warn" nor "enforce")` : ''} (w6861)`);
     const owners = new RunnerOwnership(
@@ -1833,7 +1840,7 @@ export class Daemon {
   private ffuFirstStep(low: boolean, guard: CleanupGuard, mid: string) {
     return {
       plan: async () => {
-        const p = await planInstallLeftovers({ root: this.cfg.root, sandboxes: [], tempRoots: [], guard, procs: await this.procs().catch(() => undefined), self: [process.pid, process.ppid], scope: 'ffu-slots', low });
+        const p = await planInstallLeftovers({ root: this.cfg.root, sandboxes: [], tempRoots: [], guard, procs: await this.procs().catch(() => undefined), self: [process.pid, process.ppid], scope: 'ffu-slots', low, settings: runnerFirstSettings(this.cfg) });
         // w6524: what the low first step would take of the FFU runners' job folders, in warn mode, said where the log shows it.
         const warned = (p.listed ?? []).filter((l) => l.why.startsWith('warn-only (runnerFirstMode'));
         if (warned.length) log(`clean-up: ffu slots first${mid} (w6524): ${warned.length} runner job folder(s) listed, none removed: ${warned.slice(0, 4).map((l) => `${l.path} (${l.why.slice(0, 200)})`).join('; ')}`);

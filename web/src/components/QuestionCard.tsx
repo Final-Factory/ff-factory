@@ -77,7 +77,7 @@ export interface QuestionCardProps {
   id: string;
   testId: string;
   title: string;
-  /** Structured questions, shown one at a time. Empty: `question` is asked in words alone. */
+  /** Structured questions, shown one at a time (a wait of several gives each its own card, w6925: WaitingTab WaitCard). Empty: `question` is asked in words alone. */
   asks: Ask[];
   /** The question when there are no structured ones (a free-text question, cleaned). */
   question: string;
@@ -127,6 +127,8 @@ export interface QuestionCardProps {
    * in plain words, at the top of the card.
    */
   lead?: ReactNode;
+  /** w6925: this card is one of a wait's several questions, each a card of its own: which one, said above it. */
+  part?: { index: number; of: number };
 }
 
 /**
@@ -229,7 +231,7 @@ export function QuestionCard(p: QuestionCardProps) {
   // The recommended answer first, whatever order it came in (shared/ask.ts checkAsk puts it there too).
   const options = [...(ask?.options ?? [])].sort((a, b) => Number(!!b.recommended) - Number(!!a.recommended));
   const pickedHere = answers[step];
-  const progress = n > 1 && (
+  const progress = n > 1 ? (
     <div className="qc-progress" data-testid="qc-progress">
       <span className="small dim">
         Question {step + 1} of {n}
@@ -250,6 +252,14 @@ export function QuestionCard(p: QuestionCardProps) {
         </button>
       )}
     </div>
+  ) : (
+    p.part && (
+      <div className="qc-progress" data-testid="qc-part">
+        <span className="small dim">
+          Question {p.part.index + 1} of {p.part.of} on this request
+        </span>
+      </div>
+    )
   );
   const optionButtons = options.length > 0 && (
     <div className="qc-options" role="group" aria-label={`Answers to: ${q}`}>

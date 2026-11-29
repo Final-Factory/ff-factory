@@ -41,6 +41,7 @@ function sources(): string[] {
 const NOT_GIT: Record<string, string> = {
   'machine/playersLaunch.ts|cmd': 'a players-broker player, inside the player fence (fencedPlayer: sandbox-exec or the Landlock wrapper around the slot exe, w5615)',
   'machine/daemon.ts|runnerEnvCmd': 'plutil, launchctl and powershell.exe for the macOS and Windows CI runners (machine/runnerEnv.ts, w5999)',
+  'scripts/worker/unixTools.ts|exe': "the root's pinned node (<root>/daemon/node-<version>/bin/node), asked only its version (pinnedNode, w6919)",
   'server/spawnThread.ts|m.cmd': 'whatever execFileOffThread is given: its callers fence git (proc.run), and the lint checks each caller as a spawner (w6077)',
   'server/spawnThread.ts|cmd': 'the same, on the main thread when the spawn thread is off: its callers fence git (proc.run; w6077)',
   'server/spawnThread.ts|s.cmd': 'an agent host (node and its script), started detached by launchDetached for machine/agentHost.ts launchHost, never git (w6639)',
