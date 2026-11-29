@@ -374,6 +374,26 @@ every runner on the machine, the runner priority (`machine/runnerPriority.ts`) o
 Dev Drive grow restart (`machine/hostGuard.ts`) starts the runners a grow of its own drive ended. Tests:
 `server/w6853RunnerOwner.test.ts`.
 
+### Every ffu runner lives in `<root>/ffu-runners` (w7019, stage 1: warn only)
+
+lothsahn (2026-11-29, on BEAST's ffu runner in `C:\Users\rydin\ffu-runner`, run by the scheduled task `\ffu-runner`
+beside `F:\ffw\ffu-runners\ffu-beast-2`): "Yes move it and cleanup the c:". Every ffu CI runner on every machine and OS
+is installed and run from `<root>/ffu-runners/<name>`. Stage 1 (`machine/runnerPlace.ts`) only looks: two minutes after the
+daemon starts and every 10 minutes after, each daemon lists the runners it owns (the rule above) the way the modules
+above find them (Linux: its systemd user units; macOS: its `actions.runner.*` LaunchAgents; Windows: the running
+listeners and `<root>\ffu-runners`), keeps the ffu ones (`.runner` names the org runner group `ffu-machines` or the
+`Final-Factory/ffu` repository; the game repo's runners are not looked at), and says once a daemon run each one whose
+folder is not `<root>/ffu-runners/<one folder>`:
+
+`runner units: ffu-runner (C:\Users\rydin\ffu-runner, registered as ffu-beast) is installed outside F:\ffw\ffu-runners:
+left where it is and running (warn only); a re-place would re-make it in F:\ffw\ffu-runners\ffu-beast while it is idle (w7019)`
+
+A target that already exists is said (`... already exists: a re-place would need another name`). Ownership is the rule
+alone (`RunnerOwnership.owns`), so under daemon.json `runnerOwnership: "warn"` no instance judges another's runner. Nothing is written, stopped or started, so there is nothing to
+recover: a person can ignore the line. The re-place itself is a later stage, its own pull request, switched on only with
+lothsahn's go. Not covered here: a Windows runner outside `<root>\ffu-runners` whose listener is not running is not seen
+(Windows finds runners by their listeners). Tests: `server/w7019RunnerPlace.test.ts`.
+
 ### Unity's licensing client after a /tmp clean-up (w6902)
 
 Unity Hub, or an editor that finds none running, starts `Unity.Licensing.Client --namedPipe Unity-LicenseClient-<user>`.
