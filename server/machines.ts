@@ -2970,7 +2970,7 @@ export class MachineManager {
         // GitHub App tokens (w1519): a daemon that keeps them gets the current set at once.
         if (msg.ghApp) this.pushGhAppTokens(id);
         // w1946: a play-only machine's timed runs: what it holds now, so the portal sends again what a restart lost.
-        if (msg.timedRuns) setImmediate(() => this.timedHello?.(id, Array.isArray(msg.timedActive) ? msg.timedActive.map(String) : []));
+        if (msg.timedRuns) setImmediate(() => this.timedHello?.(id, Array.isArray(msg.timedActive) ? msg.timedActive.map(String) : [], typeof msg.bootedAt === 'string' ? msg.bootedAt : undefined));
         // w3939: a computer that holds the nightly lab's fixtures: the portal copies the ones it lacks (server/labFixtures.ts).
         if (msg.labFixtures) setImmediate(() => this.onLabHolder?.(id));
         if (!msg.guard) delete m.guard;
@@ -3662,7 +3662,7 @@ export class MachineManager {
   /** A line from the Mac's Max events file (server/max.ts validates it). */
   maxEvent?: (machineId: string, line: string) => void;
   /** w1946: a play-only machine's daemon said hello with its timed runs, and what it reports of one (server/timedRuns.ts). */
-  timedHello?: (machineId: string, active: string[]) => void;
+  timedHello?: (machineId: string, active: string[], bootedAt?: string) => void;
   /** w1996: a daemon's exclusive-bench hours (server/benchHoursStore.ts validates them). */
   benchHours?: (machineId: string, rows: unknown) => void;
   /** w4922: a sandbox's local test run (server/testHistory.ts); answers what to tell the daemon (ok: keep no more). */

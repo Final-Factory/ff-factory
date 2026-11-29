@@ -3434,6 +3434,8 @@ export class Daemon {
       compact: true,
       // w1946: it plays timed runs for workers elsewhere (a worker install), and the ones it holds now.
       ...(this.timed ? { timedRuns: true, timedActive: this.timed.active() } : {}),
+      // w7026: when this computer booted, so the portal can tell a daemon restart from the machine going down under a timed run.
+      bootedAt: new Date(Date.now() - os.uptime() * 1000).toISOString(),
       // w3939: it holds the nightly lab's fixtures (<root>/nightly-history/fixtures, never on C:) for the portal to copy.
       ...(labFixtures ? { labFixtures: true } : {}),
       // w5924: it makes, reports and deletes light agent folders (machine/lightFolders.ts).

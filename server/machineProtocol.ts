@@ -484,6 +484,8 @@ export type FromDaemon =
       /** It runs timed runs on a play-only machine (w1946, `timed_run`), and the ones it holds now, running first. An older portal ignores both. */
       timedRuns?: boolean;
       timedActive?: string[];
+      /** w7026: when the computer booted (os.uptime): a timed run it was playing before then went down with the machine. An older portal ignores it. */
+      bootedAt?: string;
       /** It runs the urgent lane's Steam check and upload itself (w5551, `steam_upload`). An older portal ignores it. */
       steamUpload?: boolean;
       /** It runs steam_upload's `install` (w5640). */

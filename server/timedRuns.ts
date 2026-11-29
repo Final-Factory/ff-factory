@@ -530,7 +530,7 @@ export class TimedRuns {
   }
 
   /** A daemon said hello: what it runs now; runs sent to it before and not among them are sent again (it restarted). */
-  onHello(machineId: string, active: string[] | undefined) {
+  onHello(machineId: string, active: string[] | undefined, bootedAt?: string) {
     // w2218: a run its daemon still holds that the portal no longer waits for there (finished, failed, moved or unknown)
     // is stopped, so its ticket goes back whether or not the worker that sent it is still there to notice.
     for (const id of active ?? []) {
@@ -542,6 +542,19 @@ export class TimedRuns {
       // w2414: a run its daemon still holds (queued there behind others) fetches its pieces later: its grant may be gone
       if (r.state === 'sent' || r.state === 'running') this.grantPieces(r);
       if ((r.state === 'sent' || r.state === 'running') && !(active ?? []).includes(r.id)) {
+        // w7026: a run whose legs were playing when the computer itself went down (it booted after the run's last report) is
+        // not sent again. LothLaptop powered off at 16:24Z, 16:43Z and 16:57Z on 2026-11-29, each time 2 to 4 min into
+        // tr_35fbf3aa1f's uncapped player legs, and each hello sent the run again, so every power-on took the laptop down
+        // once more. A daemon restart alone (an update) keeps the boot time, and its run is sent again as before.
+        const booted = bootedAt ? Date.parse(bootedAt) : NaN;
+        if (r.state === 'running' && booted > Date.parse(r.updatedAt)) {
+          delete r.bumping;
+          r.error = `${machineId} went down while its legs played (it booted at ${bootedAt!.slice(11, 16)}Z, after the run's last report at ${r.updatedAt.slice(11, 16)}Z), so it is not sent again: a run that takes a computer down would take it down again (w7026). Call timed_run again only once that computer's person says it is safe, or place it on another computer`;
+          this.d.note?.(r.requests, `timed run ${r.id} for ${machineId} FAILED: ${r.error}.`);
+          this.d.log?.(`timed run ${r.id}: ${r.error}`);
+          void this.finish(r, 'failed');
+          continue;
+        }
         delete r.bumping;
         this.set(r, 'queued', `${machineId}'s daemon restarted: sent again`);
       }
