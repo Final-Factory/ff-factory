@@ -1760,18 +1760,22 @@ test('w3597: a resume its daemon refuses at the agent cap is Queued for a slot, 
   const { store, sessions, mm, daemon, cleanup } = await setup();
   t.after(cleanup);
   const d = daemon();
-  await until('online', () => mm.isOnline('mx') && !!store.machines.get('mx')?.info);
+  // w6852: 60 s, not the file's 5: a daemon's start and each turn are steps the code takes by itself, and a machine-wide
+  // stall held this daemon's first line 5.5 s on BEAST (w6834 run 3: "timed out waiting for online"). 'resumed' below
+  // stays under CAP_REFUSED_HOLD_MS (60 s from the refusal), so only the slot freeing can deliver it, never a 30 s pass.
+  const STALL_MS = 60_000;
+  await until('online', () => mm.isOnline('mx') && !!store.machines.get('mx')?.info, STALL_MS);
   // The daemon's own cap is full at one agent mid-turn, while the portal counts room (on 2026-11-08 BEAST refused three
   // resumes ffu #452's merge sent in one pass: "already 6 agents running in this machine's sandboxes (max_sandbox_agents 6)").
   (d as unknown as { maxSessions: number }).maxSessions = 1;
   const busy = mm.createSession('mx', { kind: 'worker', sandbox: 'sb', title: 'busy', permissionMode: 'default' });
   sessions.send(busy.info.id, 'long build');
-  await until('mid-turn', () => busy.info.status === 'running' && busy.live);
+  await until('mid-turn', () => busy.info.status === 'running' && busy.live, STALL_MS);
   const worker = mm.createSession('mx', { kind: 'worker', sandbox: 'sb', title: 'w3564', permissionMode: 'default' });
   // Sent: until its daemon answers it takes a slot, so a second resume in the same pass waits instead of being refused too.
   sessions.send(worker.info.id, 'w3564 is unblocked: PR #452 merged. Carry on from where you left it.', 'system');
   assert.equal(mm.runningIn('mx', '*'), 2, 'the turn just sent counts as mid-turn before its daemon reports it');
-  await until('requeued', () => sessions.queued().some((q) => q.id === worker.info.id));
+  await until('requeued', () => sessions.queued().some((q) => q.id === worker.info.id), STALL_MS);
   assert.notEqual(worker.info.status, 'error', 'a cap refusal is no failure');
   const q = sessions.queued().find((x) => x.id === worker.info.id)!;
   assert.equal(q.on, 'capacity');
@@ -1786,9 +1790,9 @@ test('w3597: a resume its daemon refuses at the agent cap is Queued for a slot, 
   assert.equal(sessions.drain(), 0);
   // The busy agent's turn ends (here: it stops): the slot is free, and the resume goes by itself.
   sessions.get(busy.info.id).stop();
-  await until('resumed', () => store.readTranscript(worker.info.id).some((e) => e.kind === 'user' && e.text.includes('w3564 is unblocked')));
+  await until('resumed', () => store.readTranscript(worker.info.id).some((e) => e.kind === 'user' && e.text.includes('w3564 is unblocked')), 30_000);
   assert.equal(sessions.queued().some((x) => x.id === worker.info.id), false);
-  await until('its turn ran', () => store.readTranscript(worker.info.id).some((e) => e.kind === 'assistant'));
+  await until('its turn ran', () => store.readTranscript(worker.info.id).some((e) => e.kind === 'assistant'), STALL_MS);
 });
 
 // w3663 (lothsahn): "a newer same_machine 'run it here' timed-run verdict gets overwritten by an older 'run it elsewhere'

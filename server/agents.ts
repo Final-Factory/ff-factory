@@ -1161,6 +1161,7 @@ export class Agents {
       path.join(cfg.dataDir, 'timers.json'),
     );
     this.orchestrators = new Orchestrators({
+      workLive: () => this.workLive(),
       holdMachine: (a, by, workId) => this.holdMachine(a, by, workId),
       holdReadback: (machine) => this.holdReadbackOf(machine),
       spendHoldAsk: (workId) => this.spendHoldAskIfInForce(workId),
