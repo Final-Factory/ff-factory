@@ -1143,6 +1143,18 @@ test('w855: machine_update opens a job in a harness turn, for the person\'s own 
   assert.deepEqual(workerUpdateFlags('win32', {}, {}, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, 'on'), ['-LongRuns on']);
   assert.deepEqual(workerUpdateFlags('linux', {}, {}, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, 'off'), ['--long-runs off'], 'every OS');
   assert.deepEqual(workerUpdateFlags('darwin', {}, {}, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined), [], 'unset: no flag');
+  // w7013: the runner environment heal, off, warn or enforce and nothing else, every OS.
+  for (const bad of ['on', 'ENFORCE', '']) assert.throws(() => ops.machineInstall(ben, { machine: 'beast', workId: 'w847', runnerEnvHeal: bad as never }), /runner_env_heal: off, warn or enforce/);
+  for (const m of ['off', 'warn', 'enforce'] as const) {
+    ops.machineInstall(ben, { machine: 'beast', workId: 'w847', runnerEnvHeal: m });
+    await new Promise((r) => setTimeout(r, 300));
+    const rhWin = store.readTranscript(OPS_ID, 340).filter((e) => e.kind === 'user').at(-1) as { text: string };
+    assert.ok(rhWin.text.includes(`-RunnerEnvHeal ${m}`), rhWin.text);
+  }
+  const at = (platform: NodeJS.Platform, v: 'off' | 'warn' | 'enforce' | undefined) => (workerUpdateFlags as (...a: unknown[]) => string[])(platform, {}, {}, ...Array(21).fill(undefined), v);
+  assert.deepEqual(at('win32', 'enforce'), ['-RunnerEnvHeal enforce']);
+  assert.deepEqual(at('linux', 'warn'), ['--runner-env-heal warn'], 'every OS');
+  assert.deepEqual(at('darwin', undefined), [], 'unset: no flag');
   // w6378: live-run guard, off or warn and nothing else, every OS; the link and ssh routes both carry it.
   for (const bad of ['on', 'enforce', '']) assert.throws(() => ops.machineInstall(ben, { machine: 'beast', workId: 'w847', liveRunGuard: bad as never }), /live_run_guard: off or warn/);
   for (const m of ['off', 'warn'] as const) {

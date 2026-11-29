@@ -67,6 +67,10 @@
   default) logs and refuses so the caller starts it as before, on starts it, off refuses; warn or off is the way back.
   Left out: the install keeps what it has.
   only logs it (the recovery). Left out: the install keeps what it has.
+.PARAMETER RunnerEnvHeal
+  With -Update (w7013, machine/runnerHeal.ts): set daemon.json runnerEnvHeal, as ops_worker machine_update runner_env_heal
+  does: enforce restarts an idle runner whose live temp environment differs from what the daemon wrote, once per value,
+  never mid-job; warn (the default) only logs it, the way back; off looks at nothing. Left out: the install keeps what it has.
 .PARAMETER LiveRunGuard
   With -Update (w6378): set daemon.json's liveRunGuard, as ops_worker machine_update live_run_guard does: warn (the
   default) logs a WARNING when a sandbox trim, release or delete would hit a sandbox where a run of its worker still
@@ -192,6 +196,7 @@ param(
     [ValidateSet('off', 'warn', 'on')][string]$SharedLock,
     [ValidateSet('warn', 'on')][string]$HostRestage,
     [ValidateSet('off', 'warn', 'on')][string]$LongRuns,
+    [ValidateSet('off', 'warn', 'enforce')][string]$RunnerEnvHeal,
     [ValidateSet('off', 'warn')][string]$LiveRunGuard,
     [ValidateSet('off', 'warn')][string]$ReadLog,
     [ValidateSet('off', 'warn', 'on')][string]$EditorGitPackages,
@@ -376,6 +381,7 @@ if ($Update) {
     if ($SharedLock) { $argv += @('--shared-lock', $SharedLock) }
     if ($HostRestage) { $argv += @('--host-restage', $HostRestage) }
     if ($LongRuns) { $argv += @('--long-runs', $LongRuns) }
+    if ($RunnerEnvHeal) { $argv += @('--runner-env-heal', $RunnerEnvHeal) }
     if ($LiveRunGuard) { $argv += @('--live-run-guard', $LiveRunGuard) }
     if ($ReadLog) { $argv += @('--read-log', $ReadLog) }
     if ($EditorGitPackages) { $argv += @('--editor-git-packages', $EditorGitPackages) }
