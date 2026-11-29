@@ -134,7 +134,7 @@ import { BenchRunners, isOpsRunner, readHookCopy, readListenerLog, readRunnersFi
 import { applyDaemonTmpdir, systemTempDir } from './daemonTemp.ts';
 import { DROPIN_NAME, RunnerUnits, findRunnerUnits, runnerTempDir } from './runnerUnits.ts';
 import { RunnerEnv, runnerEnvOps, sameRoot } from './runnerEnv.ts';
-import { HOOK_FILES, HookRefresh, hookRefreshMode, readText, writeTextAtomic } from './hookRefresh.ts';
+import { HOOK_FILES, HookRefresh, gitBlobId, hookRefreshMode, rawLogBlobs, readText, writeTextAtomic, type HookSource } from './hookRefresh.ts';
 import { RunnerOwnership, ownedUnits, readInstall } from './runnerOwner.ts';
 import { CI_FIRST, CiFirst, linuxReads, parseScopeList, parseScopeShow } from './ciFirst.ts';
 import { WIN_CI_FIRST, WinCiFirst, machineBusyMs, readLowered, writeLowered } from './ciFirstWin.ts';
@@ -348,8 +348,8 @@ export interface DaemonConfig {
   runnerPriority?: 'off' | 'warn' | 'enforce';
   /**
    * w6847: each CI runner's installed ci-park hook copy (<runner>/bench-hook/bench_queue.py, ci_runner_hook.sh) is
-   * rewritten when it differs from the game repo's origin/master (machine/hookRefresh.ts). Unset or "enforce" refreshes,
-   * "warn" only logs, "off" stops it. Read at the daemon's start.
+   * rewritten when it differs from the game repo's origin/master (machine/hookRefresh.ts), only inside the worker root and
+   * only over an earlier version. Unset or "warn" only logs, "enforce" refreshes, "off" stops it. Read at the daemon's start.
    */
   ciHookRefresh?: 'off' | 'warn' | 'enforce';
   /**
@@ -1425,12 +1425,18 @@ export class Daemon {
     // w6847: the runners' ci-park hook copies kept as the game repo's origin/master has them (machine/hookRefresh.ts)
     this.hookRefresh = new HookRefresh({
       mode: hookRefreshMode(real, cfg.ciHookRefresh),
+      root: cfg.root,
       source: async () => {
-        const out: Record<string, string> = {};
-        for (const f of HOOK_FILES) {
-          out[f.name] = await new Promise<string>((resolve, reject) =>
-            gitExecFile(['-C', cfg.repoPath, 'show', `origin/master:${f.repo}`], { timeout: 60_000, windowsHide: true, maxBuffer: 8 << 20 }, (err, stdout, stderr) => (err ? reject(new Error(`git show origin/master:${f.repo}: ${(stderr || err.message).trim().slice(0, 300)}`)) : resolve(stdout))),
+        const git = (args: string[]) =>
+          new Promise<string>((resolve, reject) =>
+            gitExecFile(['-C', cfg.repoPath, ...args], { timeout: 60_000, windowsHide: true, maxBuffer: 8 << 20, env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' } }, (err, stdout, stderr) => (err ? reject(new Error(`git ${args.slice(0, 2).join(' ')}: ${(stderr || err.message).trim().slice(0, 300)}`)) : resolve(stdout))),
           );
+        const out: Record<string, HookSource> = {};
+        for (const f of HOOK_FILES) {
+          const text = await git(['cat-file', 'blob', `origin/master:${f.repo}`]);
+          const earlier = rawLogBlobs(await git(['log', '--no-abbrev', '--raw', '--format=', 'origin/master', '--', f.repo]));
+          earlier.delete(gitBlobId(text));
+          out[f.name] = { text, earlier };
         }
         return out;
       },

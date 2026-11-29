@@ -7,23 +7,33 @@
 // 11-08 read F:\ffw\tmp\bench.lock). w6837's warn stage logs such a copy once a ticket (machine/benchRunners.ts staleHook);
 // this is the refresh stage, a separate change by lothsahn's lockout rule.
 //
-// Every REFRESH_EVERY_MS the daemon reads both files at the game repo's origin/master in its main clone (git show: nothing
-// in the clone changes), and for each running listener's runner folder that this instance owns, that is not an operations
-// runner and already has a hook installed (bench-hook/bench_queue.py), it rewrites each file that differs (written beside
-// it, then renamed over it, so a job starting meanwhile reads the old or the new file whole). A hook is read whenever a job
+// Every REFRESH_EVERY_MS the daemon reads both files at the game repo's origin/master in its main clone (git cat-file with
+// GIT_OPTIONAL_LOCKS=0: nothing in the clone changes), with every blob each file had on origin/master before. For each
+// running listener's runner folder that this instance owns, that is not an operations runner and already has a hook
+// installed (bench-hook/bench_queue.py), it rewrites each file that differs (written beside it, then renamed over it, so a
+// job starting meanwhile reads the old or the new file whole), under two fences no setting opens (review of #1611, w6891):
+// - only inside this install's worker root (cfg.root, realpath, the drive included on Windows): C:\Users\rydin\ffu-runner
+//   (BEAST's ffu-beast) or m3's ~/ffu-runner stays the installer's or an ops job's, and a second daemon on BEAST, whose root
+//   is its own folder, never writes Final Factory's runners;
+// - only over a copy that is one of the file's earlier blobs on origin/master: a copy this clone does not know (installed
+//   from a newer master than a clone nobody fetched, or edited by hand) is left alone, so nothing moves backwards. A hook is read whenever a job
 // starts, so a refreshed copy takes effect with the next job: no runner restarts. A runner with no hook is left alone: a
 // first install also sets ACTIONS_RUNNER_HOOK_JOB_STARTED in .env, which the listener reads only at its start, so it is the
 // installer's step (benchRunners.ts warns about it once a ticket). worker-root and python-path stay as the installer wrote
 // them. Every failure is said once per runner, file and reason, and changes nothing else.
 //
-// Setting ciHookRefresh (daemon.json): unset or "enforce" refreshes, "warn" only logs what it would refresh, "off" stops it.
+// Setting ciHookRefresh (daemon.json): unset or "warn" only logs what it would refresh, "enforce" refreshes, "off" stops
+// it. Warn is the default by lothsahn's lockout rule: enforce is turned on in its own change once the warn lines read right.
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { RunnerCensus } from './benchRunners.ts';
 
 export type HookRefreshMode = 'off' | 'warn' | 'enforce';
 
-/** The files install_ci_runner_hook.sh copies into <runner>/bench-hook/, and where they are in the game repo. */
+/** The files install_ci_runner_hook.sh copies into <runner>/bench-hook/, and where they are in the game repo. Replaced one
+ * after the other, so a job may start between them with one old and one new: ci_runner_hook.sh only runs
+ * `python -I bench_queue.py ci-park`, which every version of both has kept. */
 export const HOOK_FILES = [
   { name: 'bench_queue.py', repo: 'scripts/bench/bench_queue.py' },
   { name: 'ci_runner_hook.sh', repo: 'scripts/bench/ci_runner_hook.sh' },
@@ -34,7 +44,58 @@ export const REFRESH_EVERY_MS = 10 * 60_000;
 
 export function hookRefreshMode(real: boolean, configured?: unknown): HookRefreshMode {
   if (!real) return 'off';
-  return configured === 'off' || configured === 'warn' ? configured : 'enforce';
+  return configured === 'off' || configured === 'enforce' ? configured : 'warn';
+}
+
+/** A file's text at origin/master and the blobs it had there before. */
+export interface HookSource {
+  text: string;
+  earlier: Set<string>;
+}
+
+/** git's blob id of a text (git hash-object). */
+export function gitBlobId(text: string): string {
+  const b = Buffer.from(text, 'utf8');
+  return crypto.createHash('sha1').update(`blob ${b.length}\0`).update(b).digest('hex');
+}
+
+/** Every blob id `git log --raw --no-abbrev --format=` names (old and new side), the all-zero id left out. */
+export function rawLogBlobs(out: string): Set<string> {
+  const ids = new Set<string>();
+  for (const line of out.split('\n')) {
+    const m = /^:\d+ \d+ ([0-9a-f]{40}) ([0-9a-f]{40}) /.exec(line);
+    if (!m) continue;
+    for (const id of [m[1], m[2]]) if (!/^0+$/.test(id)) ids.add(id);
+  }
+  return ids;
+}
+
+/** Whether an installed copy is one of the file's earlier versions: its blob id as it is, or with CRLF read as LF (a
+ * checkout with autocrlf copied it). */
+export function earlierCopy(have: string, src: HookSource): boolean {
+  if (src.earlier.has(gitBlobId(have))) return true;
+  const lf = have.replace(/\r\n/g, '\n');
+  return lf !== have && src.earlier.has(gitBlobId(lf));
+}
+
+/** Whether dir is inside root once both are resolved (realpath; case and drive folded on Windows). False when either
+ * cannot be resolved. */
+export function insideRoot(dir: string, root: string | undefined, platform: NodeJS.Platform = process.platform): boolean {
+  if (!root) return false;
+  let d: string, r: string;
+  try {
+    d = fs.realpathSync.native(dir);
+    r = fs.realpathSync.native(root);
+  } catch {
+    return false;
+  }
+  const p = platform === 'win32' ? path.win32 : path.posix;
+  if (platform === 'win32') {
+    d = d.toLowerCase();
+    r = r.toLowerCase();
+  }
+  const rel = p.relative(r, d);
+  return rel !== '' && !rel.startsWith('..') && !p.isAbsolute(rel);
 }
 
 /** What a hook file should hold: a shell script without CRs (bash -e fails on CRLF; the installer strips them on Windows). */
@@ -44,8 +105,10 @@ export function wantText(name: string, text: string): string {
 
 export interface HookRefreshDeps {
   mode: HookRefreshMode;
-  /** The game repo's files at origin/master, by HOOK_FILES name; throws when they cannot be read. */
-  source(): Promise<Record<string, string>>;
+  /** This install's worker root: nothing outside it is written. Unset: nothing is. */
+  root: string | undefined;
+  /** The game repo's files at origin/master with their earlier blobs, by HOOK_FILES name; throws when they cannot be read. */
+  source(): Promise<Record<string, HookSource>>;
   census(): Promise<RunnerCensus>;
   opsRunner(root: string): boolean;
   /** w6853: whether this daemon instance owns the runner folder (BEAST runs several instances). */
@@ -89,7 +152,7 @@ export class HookRefresh {
   }
 
   private async step(): Promise<string[]> {
-    let src: Record<string, string>;
+    let src: Record<string, HookSource>;
     try {
       src = await this.d.source();
     } catch (e) {
@@ -111,6 +174,7 @@ export class HookRefresh {
       if (this.d.opsRunner(root) || !this.d.owns(root)) continue;
       const dir = path.join(root, HOOK_DIR);
       let installed: boolean;
+      let inside: boolean;
       try {
         installed = this.d.read(path.join(dir, HOOK_FILES[0].name)) !== undefined;
       } catch (e) {
@@ -118,12 +182,13 @@ export class HookRefresh {
         continue;
       }
       if (!installed) continue;
+      inside = insideRoot(dir, this.d.root);
       for (const f of HOOK_FILES) {
         const file = path.join(dir, f.name);
         const key = `${root} ${f.name}`;
-        const text = src[f.name];
-        if (text === undefined) continue;
-        const want = wantText(f.name, text);
+        const s = src[f.name];
+        if (s === undefined) continue;
+        const want = wantText(f.name, s.text);
         try {
           const have = this.d.read(file);
           if (have === want) {
@@ -131,6 +196,14 @@ export class HookRefresh {
             continue;
           }
           const was = have === undefined ? 'missing' : `${Buffer.byteLength(have)} bytes`;
+          if (!inside) {
+            this.sayOnce(key, 'outside', `ci hook refresh: would refresh runner ${root}'s ${HOOK_DIR}/${f.name} (${was}), but it is outside this install's worker root ${this.d.root ?? '(none)'}: left to the installer or an ops job (w6847)`);
+            continue;
+          }
+          if (have !== undefined && !earlierCopy(have, s)) {
+            this.sayOnce(key, `unknown ${gitBlobId(have)}`, `ci hook refresh: runner ${root}'s ${HOOK_DIR}/${f.name} (blob ${gitBlobId(have).slice(0, 10)}) is no earlier version of the game repo's origin/master here (a newer master than this clone has, or edited by hand): left alone (w6847)`);
+            continue;
+          }
           if (this.d.mode === 'warn') {
             this.sayOnce(key, `warn ${was}`, `ci hook refresh: would refresh runner ${root}'s ${HOOK_DIR}/${f.name} (${was}) from the game repo's origin/master (${Buffer.byteLength(want)} bytes) (w6847, warn-only)`);
           } else {
@@ -158,12 +231,20 @@ export function readText(file: string): string | undefined {
   }
 }
 
-/** Write beside the file, then rename over it: a reader sees the old text or the new one whole. */
+/** Write beside the file, then rename over it: a reader sees the old text or the new one whole. The old file's mode is kept
+ * (a new one gets 0775 when exec, else 0664), executable wherever it is readable when exec. */
 export function writeTextAtomic(file: string, text: string, exec: boolean) {
   const tmp = `${file}.ff-refresh-${process.pid}`;
   try {
-    fs.writeFileSync(tmp, text, { mode: exec ? 0o775 : 0o664 });
-    if (exec && process.platform !== 'win32') fs.chmodSync(tmp, 0o775);
+    let mode = exec ? 0o775 : 0o664;
+    try {
+      mode = fs.statSync(file).mode & 0o7777;
+    } catch {
+      /* no file yet: the default */
+    }
+    if (exec) mode |= 0o100 | ((mode & 0o044) >> 2);
+    fs.writeFileSync(tmp, text, { mode });
+    if (process.platform !== 'win32') fs.chmodSync(tmp, mode);
     fs.renameSync(tmp, file);
   } catch (e) {
     try {
