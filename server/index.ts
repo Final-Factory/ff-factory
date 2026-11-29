@@ -2991,27 +2991,38 @@ function hostForUser(h: HostStatus, user: string): HostStatus {
  * "1/3 sandboxes" counts in use as the agents' tools do and never works it out a second way.
  */
 function machineView(m: Machine): Machine {
-  // w6993 (lothsahn: "Isn't this a bunch of data the portal tracks and sends that can slow things down?"): a machine and each
-  // of its sandboxes name only their agents at work (Agents.agentIdsAtWork), not every agent they ever ran; a sandbox's page
-  // fetches its whole history (GET /api/machines/<id>/sandboxes/<sb>/sessions), and transcripts keep every session.
+  if (!m.sandboxes?.length) return { ...m, sessionIds: agentsAtWork(m).machine };
+  // w6381: one claims pass for the machine's sandboxes (Agents.sandboxesFree), not one per sandbox.
+  const free = agents.sandboxesFree(m.id, m.sandboxes);
+  const at = agentsAtWork(m);
+  return { ...m, sandboxes: m.sandboxes.map((sb, i) => ({ ...sb, free: free[i], sessionIds: at.sandboxes[i] })), sessionIds: at.machine };
+}
+/**
+ * w6993 (lothsahn: "Isn't this a bunch of data the portal tracks and sends that can slow things down?"): a machine and each
+ * of its sandboxes name only their agents at work (Agents.agentIdsAtWork), not every agent they ever ran; a sandbox's page
+ * fetches its whole history (GET /api/machines/<id>/sandboxes/<sb>/sessions), and transcripts keep every session.
+ */
+function agentsAtWork(m: Machine): { sandboxes: string[][]; machine: string[] } {
   const atWork = (id: string) => {
     const s = store.sessions.get(id);
     return !!s && (s.kind === 'standing' || agents.agentAtWork(s, false));
   };
-  if (!m.sandboxes?.length) return { ...m, sessionIds: m.sessionIds.filter(atWork) };
-  // w6381: one claims pass for the machine's sandboxes (Agents.sandboxesFree), not one per sandbox.
-  const free = agents.sandboxesFree(m.id, m.sandboxes);
-  const sandboxes = m.sandboxes.map((sb, i) => ({ ...sb, free: free[i], sessionIds: agents.agentIdsAtWork(sb) }));
-  const placed = new Set(sandboxes.flatMap((sb) => sb.sessionIds));
-  const inSandbox = new Set(m.sandboxes.flatMap((sb) => sb.sessionIds));
-  return { ...m, sandboxes, sessionIds: m.sessionIds.filter((id) => placed.has(id) || (!inSandbox.has(id) && atWork(id))) };
+  const sandboxes = (m.sandboxes ?? []).map((sb) => agents.agentIdsAtWork(sb));
+  const placed = new Set(sandboxes.flat());
+  const inSandbox = new Set((m.sandboxes ?? []).flatMap((sb) => sb.sessionIds));
+  return { sandboxes, machine: m.sessionIds.filter((id) => placed.has(id) || (!inSandbox.has(id) && atWork(id))) };
 }
+const atWorkKey = (a: { sandboxes: string[][]; machine: string[] }) => `${a.sandboxes.map((x) => x.join('+')).join(',')};${a.machine.join('+')}`;
+/** w6993: the agents at work each machine was last sent with (broadcast), so a session's change re-sends only a moved one. */
+const atWorkSent = new Map<string, string>();
 /**
  * What makes a sandbox free changes without a machine event (a worker's turn ends, a claim lapses, a bench lock goes):
- * every few seconds a machine whose FREE set moved is sent again (w2067).
+ * every few seconds a machine whose FREE set or agents at work moved is sent again (w2067, w6993).
  */
 const freeSent = new Map<string, string>();
-const freeKey = (v: Machine) => (v.sandboxes ?? []).map((sb) => `${sb.id}:${sb.free ? 1 : 0}`).join(',');
+// w6993: and whose agents at work moved (machineView names only those): an agent that starts working again, or one that
+// finishes, changes no machine record, so without this the page kept the list it got last.
+const freeKey = (v: Machine) => `${(v.sandboxes ?? []).map((sb) => `${sb.id}:${sb.free ? 1 : 0}:${sb.sessionIds.join('+')}`).join(',')};${v.sessionIds.join('+')}`;
 setInterval(() => {
   // w6381: every machine's FREE read in one claims memo, then the moved ones sent (each send builds its own view).
   const moved = agents.placeAgain.withClaimsMemo(() => machines.list().filter((m) => freeSent.get(m.id) !== freeKey(machineView(m))));
@@ -3021,6 +3032,7 @@ function broadcast(e: ServerEvent) {
   if (e.type === 'machine') {
     const machine = machineView(e.machine);
     freeSent.set(machine.id, freeKey(machine));
+    atWorkSent.set(machine.id, atWorkKey({ sandboxes: (machine.sandboxes ?? []).map((sb) => sb.sessionIds), machine: machine.sessionIds }));
     e = { ...e, machine };
   }
   if (e.type === 'host') {
@@ -3033,6 +3045,13 @@ function broadcast(e: ServerEvent) {
   for (const [c, user] of clients) if (c.readyState === c.OPEN && (!only || only.has(user.toLowerCase()))) c.send(data);
 }
 bus.on('event', broadcast);
+// w6993: a session's change can move its machine's agents at work (a new worker's first turn starts, a turn ends with its
+// work over): its machine goes again at once when it moved, not on the next 5 s pass.
+bus.on('event', (e: ServerEvent) => {
+  if (e.type !== 'session' || !e.session.machineId) return;
+  const m = store.machines.get(e.session.machineId);
+  if (m && atWorkSent.get(m.id) !== atWorkKey(agentsAtWork(m))) emit({ type: 'machine', machine: m });
+});
 // A removed session's own temp folder goes with it (docs/self-recovery.md "Per-agent hygiene").
 bus.on('event', (e: ServerEvent) => {
   if (e.type === 'session_removed') void liveHub.sessionGone(e.id);
