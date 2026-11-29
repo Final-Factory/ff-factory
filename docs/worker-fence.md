@@ -853,6 +853,22 @@ root for 10 minutes, across 19 folders. It logged one line: `tmp/bench.queue/tim
 `on`, the bench queue, the unity-slot arbiter's folder, `claude/` (Claude Code's home: `.claude.json`, sessions,
 shell snapshots, plugins) and `gamedata-home` each need a route that is not a shared write.
 
+Biscuit's first warn day, 2026-11-29 00:08 to 12:09 UTC (`slot_fence warn` sent by lothsahn's orchestrator; the
+daemon started 13 more times after that and every start logged warn): 342 lines, 4 of them the 20-names cap.
+
+| Folder | Lines | What writes it | Route needed before `on` |
+|---|---|---|---|
+| `claude/` top: `.claude.json`, `policy-limits.json*`, `remote-settings.json*`, `.last-cleanup` | 87, plus 128 of their atomic temps | every Claude Code session | a Claude home per slot, or these files allowed |
+| `claude/` `sessions`, `shell-snapshots`, `backups`, `session-env`, `plugins` | 63 | every Claude Code session | as above |
+| `repo/config` | 14 | git in a worktree sandbox (biscuit's are worktrees of the clone: `git rev-parse --git-common-dir` is `<root>/repo`) | slot repos and `store_lock on` first; until then `repo` stays in the set |
+| `player-cache/` | 20 | player builds and their pins | the player slot pool's own route |
+| `test-history/`, `nightly-history/` | 19 | test and nightly runs | the daemon writes them, or a per-slot folder |
+| `tmp/bench.queue`, `unity-slots/jobs`, `tmp/lic-check.log` | 7 | the bench queue, `unity-slot run`, the licence check | the daemon's rpc (`bench/*`, `runs/*`) |
+
+The watch sees two levels, so a worktree's writes deeper in `repo` (objects, refs, `worktrees/<slot>`) are not
+counted. Atomic temps (`<name>.tmp.<random>`) used up `claude/`'s 20 names an hour four times that day. Since
+`ATOMIC_TMP` (`machine/slotCaches.ts`) they key and log as the file they become.
+
 **Signals and abstract sockets on Linux.** Every Landlock run is scoped for signals at ABI 6+ (`SCOPE_SIGNAL`), and
 each worker is its own domain. So a worker's signal to the daemon or to a peer slot's processes is already refused:
 `kill -0` of the daemon from a worker gave "Operation not permitted" (biscuit, 2026-11-28). `ff-landlock.py

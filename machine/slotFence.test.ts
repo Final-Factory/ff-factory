@@ -135,6 +135,21 @@ test('repeats of one name do not count toward the cap at a folder top (w6854)', 
   assert.equal(lines.at(-1), slotFenceCapLine(top));
 });
 
+test("an atomic write's temps log as the file they become and take no name under the cap (w5616, biscuit's warn day)", () => {
+  const lines: string[] = [];
+  const top = path.join(os.tmpdir(), `slotfence-atomic-${process.pid}`);
+  const on = sharedEventHandler((l) => lines.push(l), { now: () => 1_000_000_000_000, perFolder: true, line: slotFenceWarnLine, topCap: { names: 2, line: slotFenceCapLine } });
+  on(top, top, '.claude.json.tmp.2715575.90345f9b9dec');
+  for (let k = 0; k < 30; k++) on(top, top, `policy-limits.json.stamp.json.tmp.${(0xfd129fbb + k).toString(16)}`);
+  on(top, top, '.claude.json');
+  on(top, top, 'policy-limits.json.stamp.json');
+  assert.equal(lines.length, 2, lines.join('\n'));
+  assert.match(lines[0], new RegExp(`${path.join(top, '.claude.json').replace(/[\\.]/g, '\\$&')} changed`));
+  assert.match(lines[1], /policy-limits\.json\.stamp\.json changed/);
+  on(top, top, 'third.json');
+  assert.equal(lines.at(-1), slotFenceCapLine(top), 'the cap still counts real names');
+});
+
 test('pruning the dedup record keeps the keys still inside their hour (w6854)', () => {
   let now = 1_000_000_000_000;
   const lines: string[] = [];
