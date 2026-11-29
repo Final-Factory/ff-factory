@@ -507,7 +507,16 @@ folder and flags it, refusing nothing. It logs paths and the reading program onl
   could hold a planted helper of the very name the build reuses), is refused, not trusted or deleted. The build's temp files
   (`tmp`) and the task's XML (`task.xml`, kept) are inside it, not the person's `%TEMP%`, and it is checked again after the
   build, before the task names the helper. A file with a second name (a hard link, which has its target's owner and so
-  passes the owner check while a user may still write it elsewhere) is refused then too (w7029). The helper's source is the elevated process's own checkout. Every install and
+  passes the owner check while a user may still write it elsewhere) is refused then too (w7029). The elevated step takes
+  nothing from the person's environment that picks code (w7044 N4): it starts PowerShell and schtasks by their full
+  System32 paths (the folder of the kernel32.dll Node loaded), sets `PSModulePath` to System32's own modules folder for
+  the step and puts it back after (unset, Windows PowerShell 5.1 puts the account's Documents modules first, where a
+  planted `Microsoft.PowerShell.Utility` would hand SYSTEM's build a fake `Add-Type`, measured), and its scripts call
+  .NET (`[IO.Path]::Combine`, `[IO.DirectoryInfo]`) rather than cmdlets such as `Join-Path`. The helper's source and the
+  step's code are the elevated process's own checkout, which the account can write (w7044 N5): w7036 (ff-factory PR
+  #1683) runs the elevated half from an administrator-owned copy instead, and the read-log step joins that route; its
+  code (`scripts/worker/readLogTask.ts`, `machine/readLogNames.ts`, `machine/csHelper.ts`) imports only Node builtins
+  and itself so the copy can carry it with `machine/winReadLog.cs`. Every install and
   update re-makes the task in its one administrator prompt (a new helper beside the old one: an update deletes nothing); an
   unattended update asks for that prompt when the task is missing (`readLogTask missing`, the helper heal of w6913), and an
   uninstall removes the task and the folder. One a PC: a second
@@ -518,8 +527,8 @@ folder and flags it, refusing nothing. It logs paths and the reading program onl
   now`; it cannot serve the name as SYSTEM or Administrators, so it never passes as the helper. A Low process cannot open
   the pipe, but while the task is down (between its restarts, or before it first runs) it may make a pipe of the free name
   itself (w7029 N2): the client then refuses it, names its pid and image in the running line, and the daemon falls back as
-  above, so the read log goes off loudly, never quietly fed. The steps file the installer hands its elevated half
-  sits in the person's `%TEMP%` (older than this helper, for every elevated step): follow-up w7032.
+  above, so the read log goes off loudly, never quietly fed. The steps file the installer hands its elevated half is
+  checked against its hash, field by field (w7032).
 - It follows every process below a live agent host (the daemon sends the hosts every 15 s; the host's own opens are not
   counted) and reports each file one of them opens outside the allowlist, `readAllowWin` in `machine/readLog.ts`. An open is
   what Kernel-File sees: a stat, a directory listing and an open for writing count as well as a read.

@@ -25,6 +25,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { checkMode, checkSteps, readStepsFile, sha256Hex, stepsFromBytes, MAX_STEPS_BYTES, type CheckMode, type ElevatedStep } from './elevatedCheck.ts';
 import { newLinuxCode, swapInLinuxCode } from './linuxCode.ts';
 import { LABEL, MIN_NODE, agentPath, bundle, macControlScript, macProbeScript, macReloadLines, nodeSupport, parseMacProbe, parseWinProbe, plist } from '../../server/machineDeploy.ts';
 import { linuxControlScript, linuxReloadLines, parseUnitShow, systemdUnit, unitFile, unitName, unitPathOf, withUnitPath } from '../../server/machineDeployLinux.ts';
@@ -39,6 +40,7 @@ import { REINSTALL_KEEPS, driveRootOf, isHostFile, moveMap, readMoved, rebaseJso
 import { readJsonDurable as readJsonFile } from '../../server/durable.ts';
 import { publishAgentTools } from '../../server/agentTools.ts';
 import { agentGitDir, ensureAgentGit } from '../../server/agentGit.ts';
+import { ensureAgentGh, ensureAgentUv } from '../../server/agentUvGh.ts';
 import { gitFence, gitFenceEnv, isGit, REFUSED_EXIT, refusedStderr } from '../../server/safeGit.ts';
 import { daemonNodePinLine } from '../../shared/machineBaseline.ts';
 import { pathWithFirst, pinnedLfsDir, pinnedNode, placePinnedTools, toolsOnlyRoot, withoutGonePinned } from './unixTools.ts';
@@ -52,9 +54,9 @@ import { ADMIN_PROBE_PS, aclArgs, adminFromProbe, authorizeIn, authorizedKeysFil
 import { isLink, removeLink } from '../../server/fsLink.ts';
 import { ELEVATE_PS, ELEVATE_STRICT_PS } from './elevate.ts';
 import { clearHealRecord, clearHelperAsk, healNote, helperAskDecision, helperHealDecision, noteHealDeclined, noteHelperDeclined, readHelperAsks, warnHoldsFirewall } from './helperAsks.ts';
-import { installReadLogTask, removeReadLogTask } from './readLogTask.ts';
+import { elevatedTools, installReadLogTask, removeReadLogTask, systemDirectory, systemRun } from './readLogTask.ts';
 import { READ_LOG_TASK } from '../../machine/readLog.ts';
-import { csHelper } from '../../machine/workerCaps.ts';
+import { csHelper } from '../../machine/csHelper.ts';
 
 export const LAYOUT_VERSION = 1;
 export const DEFAULT_REPO = 'https://github.com/Final-Factory/FinalFactory.git';
@@ -1238,7 +1240,7 @@ async function giveRoot(l: Layout, owner: string) {
 // ---------------------------------------------------------------- the Dev Drive (w900)
 
 const devDriveScript = () => path.join(SRC, 'scripts', 'worker', 'devdrive.ps1');
-const devDrivePsArgs = (a: string[]) => ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', devDriveScript(), ...a];
+export const devDrivePsArgs = (a: string[]) => ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', devDriveScript(), ...a];
 export const devDriveFile = (root: string) => path.join(root, 'devdrive.json');
 
 /** What devdrive.ps1 says about the drive without changing it (no administrator needed): attached? which letter? `host`: the folder that holds the VHDX. */
@@ -1270,7 +1272,7 @@ async function devDriveEnsure(host: string, args: string[], action = 'ensure', s
     text = r.stdout;
     if (r.code !== 0) throw new Error(`the Dev Drive could not be set up: ${devDriveFailure(r)}`);
   } else {
-    text = await elevatedSteps([{ kind: 'dev-drive', args: psArgs }], promptTimeoutMs, strict);
+    text = await elevatedSteps([{ kind: 'dev-drive', args: psArgs }], { ...(promptTimeoutMs ? { timeoutMs: promptTimeoutMs } : {}), strict });
     for (const line of text.split('\n')) if (line.trim() && !line.startsWith('FFW-DEVDRIVE')) say(`  ${line.trim()}`);
   }
   const out = parseDevDriveOutput(text);
@@ -1731,7 +1733,7 @@ export function syncPlayerFolders(players: string, keep: string[], log: (line: s
   return out;
 }
 
-function firewallArgs(action: 'add' | 'remove', l: Layout, slots: number, editors: string[], suffix?: string): string[] {
+export function firewallArgs(action: 'add' | 'remove', l: Layout, slots: number, editors: string[], suffix?: string): string[] {
   const script = path.join(SRC, 'scripts', 'worker', 'firewall.ps1');
   // The agents' node (w1742, server/agentNode.ts): its path gets its rule before the rollout first puts node there.
   // From the tailnet only, always (w6913): no install, update or repair makes it wider.
@@ -1746,7 +1748,7 @@ function firewallArgs(action: 'add' | 'remove', l: Layout, slots: number, editor
  * portal's key in C:\ProgramData\ssh\administrators_authorized_keys for an admin account (w568), which a non-elevated
  * admin cannot even read.
  */
-export type ElevatedStep = { kind: 'firewall'; args: string[] } | { kind: 'authorize-key'; file: string; line: string } | { kind: 'revoke-key'; file: string; blob: string } | { kind: 'dev-drive'; args: string[] } | { kind: 'read-log-task'; action: 'add' | 'remove'; sid?: string };
+export type { ElevatedStep } from './elevatedCheck.ts';
 
 /** What an administrator step does, in the install's words (w6599 added the read log's task). */
 function stepWhat(s: ElevatedStep, doing = false): string {
@@ -1756,19 +1758,29 @@ function stepWhat(s: ElevatedStep, doing = false): string {
 }
 
 /** Run the steps in this process when it is elevated, else in an elevated copy of this script (one prompt). Returns its log. */
-async function elevatedSteps(steps: ElevatedStep[], timeoutMs?: number, strict = false): Promise<string> {
+async function elevatedSteps(steps: ElevatedStep[], o: { root?: string; timeoutMs?: number; strict?: boolean } = {}): Promise<string> {
   if (!steps.length) return '';
+  const { root, timeoutMs, strict = false } = o;
+  // w7032: only Windows launches an elevated half (Start-Process -Verb RunAs). macOS and Linux have no step that needs
+  // root: say so rather than start powershell.exe there.
+  if (!isWin && !elevated()) throw new Error(`the administrator steps (${steps.map((s) => s.kind).join(', ')}) run only on Windows; this installer never elevates on ${process.platform}`);
   const tag = `${process.pid}-${crypto.randomUUID().slice(0, 8)}`;
   const log = path.join(os.tmpdir(), `ff-worker-elevated-${tag}.log`);
   const file = path.join(os.tmpdir(), `ff-worker-elevated-${tag}.json`);
-  fs.writeFileSync(file, JSON.stringify(steps));
+  // w7032: %TEMP% is writable by every process of this account, so the elevated half takes the file only with the
+  // SHA-256 of these exact bytes, passed on its command line (elevatedCheck.ts).
+  const bytes = Buffer.from(JSON.stringify(steps), 'utf8');
+  if (bytes.length > MAX_STEPS_BYTES) throw new Error(`the administrator steps are ${bytes.length} bytes, over the ${MAX_STEPS_BYTES} the elevated half reads`);
+  fs.writeFileSync(file, bytes, { flag: 'wx' });
   try {
     let code = 0;
     let out = '';
-    if (elevated()) code = await runElevatedSteps(steps, log);
+    if (elevated()) code = await runElevatedSteps(steps, log, { root });
     else {
       // Start-Process -Verb RunAs takes one argument string; it reaches PowerShell through the environment, unquoted by no shell.
-      const args = [...process.execArgv, path.join(SRC, 'scripts', 'worker', 'worker.ts'), 'elevated', '--steps', file, '--log', log];
+      // FFW_ELEVATED_HASH=warn (w7032's recovery, set over the portal's ssh) turns the hash check into a warning.
+      const hashMode = checkMode(process.env.FFW_ELEVATED_HASH, 'enforce');
+      const args = [...process.execArgv, path.join(SRC, 'scripts', 'worker', 'worker.ts'), 'elevated', '--steps', file, '--sha256', sha256Hex(bytes), '--log', log, ...(root ? ['--root', root] : []), ...(hashMode === 'warn' ? ['--hash', 'warn'] : [])];
       const line = args.map((a) => (/[\s;]/.test(a) ? `"${a}"` : a)).join(' ');
       // w6665: strict (every install, update and heal since w6913) counts a declined prompt as declined: without -ErrorAction Stop a failed
       // Start-Process leaves $p null and `exit $p.ExitCode` exits 0 (measured, a missing exe: exit 0), so it looked done.
@@ -1788,10 +1800,39 @@ async function elevatedSteps(steps: ElevatedStep[], timeoutMs?: number, strict =
   }
 }
 
+/**
+ * `worker.ts elevated` (w7032): the steps file read ONCE, its bytes checked against --sha256 from the command line and
+ * parsed from those same bytes, then run. A swapped, edited or oversized file is refused before any step runs.
+ */
+export async function elevatedFromFile(opts: Record<string, string>): Promise<number> {
+  let got: { steps: ElevatedStep[]; warnings: string[] };
+  try {
+    got = stepsFromBytes(readStepsFile(opts.steps), opts.sha256, checkMode(opts.hash, 'enforce'));
+  } catch (e) {
+    fs.appendFileSync(opts.log, `FAILED: ${(e as Error).message}\n`);
+    return 1;
+  }
+  return runElevatedSteps(got.steps, opts.log, { ...(opts.root ? { root: opts.root } : {}), check: checkMode(opts.check, 'warn'), warnings: got.warnings });
+}
+
+/** What the elevated half checks the steps against: this code's own scripts, the shared key file, the root it was given. */
+export const elevatedCheckContext = (root?: string) => ({
+  platform: process.platform,
+  ...(root ? { root } : {}),
+  firewallScript: path.join(SRC, 'scripts', 'worker', 'firewall.ps1'),
+  devDriveScript: devDriveScript(),
+  adminKeysFile: authorizedKeysFile('win32', os.homedir(), true),
+});
+
 /** The elevated half (`worker.ts elevated`): each step in order, its words appended to `log`. Returns an exit code. */
-export async function runElevatedSteps(steps: ElevatedStep[], log: string): Promise<number> {
+export async function runElevatedSteps(steps: ElevatedStep[], log: string, o: { root?: string; check?: CheckMode; warnings?: string[] } = {}): Promise<number> {
   const note = (line: string) => fs.appendFileSync(log, `${line}\n`);
   try {
+    for (const w of o.warnings ?? []) note(w);
+    // w7032: every step's fields, checked before any runs. Warn-only (the lockout rule); --check enforce refuses.
+    const problems = checkSteps(steps, elevatedCheckContext(o.root));
+    if (problems.length && o.check === 'enforce') throw new Error(`refused the administrator steps (w7032): ${problems.join('; ')}`);
+    for (const p of problems) note(`WARNING: administrator step check (w7032, warn only): ${p}`);
     for (const s of steps) {
       if (s.kind === 'firewall') {
         const r = await exec('powershell.exe', [...s.args, '-LogFile', log]);
@@ -1810,22 +1851,27 @@ export async function runElevatedSteps(steps: ElevatedStep[], log: string): Prom
       } else if (s.kind === 'read-log-task') {
         // w6599: the read log's helper, run as SYSTEM from an admin-only folder (scripts/worker/readLogTask.ts).
         // Warn only, so never fatal: a step that fails says so and the install or update carries on (the daemon then runs
-        // its own child, and the next elevated update tries again). Windows PowerShell started from a pwsh 7 session takes
-        // pwsh's PSModulePath and cannot load its own modules (Add-Type, the ACLs: w6599's CI), so it goes without one.
+        // its own child, and the next elevated update tries again). PowerShell and schtasks by their System32 paths, and
+        // PSModulePath System32's modules only (w7044 N4): not pwsh 7's (whose modules Windows PowerShell cannot load: w6599's
+        // CI), and not unset, which puts the account's own Documents modules first, where a planted Add-Type would build SYSTEM's program.
         const psPath = process.env.PSModulePath;
-        delete process.env.PSModulePath;
         try {
-          const run = (cmd: string, args: string[]) => exec(cmd, args);
+          const sys = systemDirectory();
+          if (!sys) throw new Error('could not find the System32 folder Windows loaded kernel32.dll from');
+          const tools = elevatedTools(sys);
+          process.env.PSModulePath = tools.modules;
+          const run = systemRun(sys, (cmd, args) => exec(cmd, args));
           // the helper's source is this elevated process's own (w7008 F2), never a path from the steps file
           const lines =
             s.action === 'add'
-              ? await installReadLogTask({ source: path.join(SRC, 'machine', 'winReadLog.cs'), sid: s.sid!, run, build: (dir, source) => csHelper(dir, source, 'ffreadlog', "the read log's elevated helper", note) })
+              ? await installReadLogTask({ source: path.join(SRC, 'machine', 'winReadLog.cs'), sid: s.sid!, run, build: (dir, source) => csHelper(dir, source, 'ffreadlog', "the read log's elevated helper", note, tools.powershell) })
               : await removeReadLogTask({ run });
           for (const x of lines) note(x);
         } catch (e) {
           note(`WARNING: the read log's elevated helper (w6599) was not set up: ${(e as Error).message}. The read log stays warn only; the daemon tries its own helper, and the next install or elevated update tries this again.`);
         } finally {
           if (psPath !== undefined) process.env.PSModulePath = psPath;
+          else delete process.env.PSModulePath;
         }
       } else {
         note(`The portal's ssh key: removed ${revokeIn(s.file, s.blob)} line(s) from ${s.file}.`);
@@ -2219,7 +2265,7 @@ export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'pre
       say(`${what} (one administrator prompt${decision.onDesktop ? " on this PC's desktop, waited for 5 minutes" : ''}; ${decision.why})...`);
       try {
         // Strict (w6665): a declined prompt counts as declined, never as done.
-        const text = await elevatedSteps(steps, decision.onDesktop ? 5 * 60_000 : undefined, true);
+        const text = await elevatedSteps(steps, { root: l.root, ...(decision.onDesktop ? { timeoutMs: 5 * 60_000 } : {}), strict: true });
         if (steps.some((s) => s.kind === 'firewall')) {
           recordFirewall();
           say("The agent node's rule: from the tailnet only (100.64.0.0/10, fd7a:115c:a1e0::/48), on every Windows worker (w6913).");
@@ -3181,6 +3227,10 @@ export async function tools(root: string, ownerFlag?: string): Promise<number> {
   if ((await ensureAgentGit(l.root, { exec, say, platform: process.platform })) === 'installed' && owner) {
     await giveTo(owner, [agentGitDir(l.root)]).catch((e) => say(`WARNING: could not give ${agentGitDir(l.root)} to ${owner}: ${(e as Error).message}`));
   }
+  // w7004 step 2: the pinned uv and gh (server/agentUvGh.ts), placed and used by nothing yet; a WARNING when one cannot be.
+  for (const placed of [await ensureAgentUv(l.root, { exec, say, platform: process.platform }), await ensureAgentGh(l.root, { exec, say, platform: process.platform })]) {
+    if (placed?.status === 'installed' && owner) await giveTo(owner, [placed.dir]).catch((e) => say(`WARNING: could not give ${placed.dir} to ${owner}: ${(e as Error).message}`));
+  }
   // w6913: every Windows worker's rules are checked, whatever root.json remembers; a test install (daemon.json leftovers
   // false, as planUpdate keeps it) only the groups it made, so a test root never makes a person's PC's live groups.
   if (isWin && (m.outside.some((x) => x.kind === 'firewall-group') || (!m.firewallSuffix && !testInstall && heal === 'on'))) await firewallRepair(l, m, heal);
@@ -3387,7 +3437,7 @@ export async function firewallRepair(l: Layout, m: Manifest, heal: HelperHealSet
   try {
     say(`Windows Firewall: ${what}; making the install's rules again.`);
     const editors = unityEditors();
-    say((await elevatedSteps([{ kind: 'firewall', args: firewallArgs('add', l, m.slots, editors, m.firewallSuffix) }], undefined, true)).trim());
+    say((await elevatedSteps([{ kind: 'firewall', args: firewallArgs('add', l, m.slots, editors, m.firewallSuffix) }], { root: l.root, strict: true })).trim());
     // Everything firewall.ps1 makes is listed, as the install lists it (w6913 fourth review), so the uninstall removes it all.
     recordFirewallGroups(l, m, m.slots, editors, m.firewallSuffix);
   } catch (e) {
@@ -3643,7 +3693,7 @@ export async function uninstall(o: UninstallOptions): Promise<void> {
     steps.push({ kind: 'dev-drive', args: devDrivePsArgs(['-Action', 'remove', '-Root', hostDirOf(m.devDrive, l.root)]) });
   }
   if (isWin && m.outside.some((x) => x.kind === 'read-log-task')) steps.push({ kind: 'read-log-task', action: 'remove' });
-  if (steps.length) say(await elevatedSteps(steps));
+  if (steps.length) say(await elevatedSteps(steps, { root: l.root }));
   if (!isWin && slotConfigRoot(macSlotConfig())?.startsWith(l.root)) {
     fs.rmSync(macSlotConfig(), { force: true });
     say(`Removed ${macSlotConfig()}.`);
@@ -4109,7 +4159,7 @@ export async function main(argv = process.argv.slice(2)) {
   } else if (cmd === 'elevated') {
     // The install's one administrator step (elevatedSteps): run by an elevated copy of this script.
     if (!opts.steps || !opts.log) throw new Error(USAGE);
-    process.exitCode = await runElevatedSteps(JSON.parse(fs.readFileSync(opts.steps, 'utf8')) as ElevatedStep[], opts.log);
+    process.exitCode = await elevatedFromFile(opts);
   } else if (cmd === 'uninstall') {
     if (!opts.root) throw new Error(USAGE);
     await uninstall({ root: opts.root, yes: flags.has('yes'), force: flags.has('force'), keepRegistration: flags.has('keep-registration') });

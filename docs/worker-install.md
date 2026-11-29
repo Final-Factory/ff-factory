@@ -133,6 +133,22 @@ them up front instead: docs/worker-root.md 4.4, w6348); and it waits until the p
 updates the code and keeps everything else (that is also how a root install is **updated**, see "Updating" below: the portal never
 redeploys one over ssh, it says "re-run its installer" when the daemon is outdated).
 
+**The administrator step's steps file** (w7032): the non-elevated installer writes the steps (firewall.ps1's arguments,
+the portal's key line and file, devdrive.ps1's arguments) to `%TEMP%\ff-worker-elevated-<tag>.json`, which any process of
+the account can write, and starts `worker.ts elevated --steps <file> --sha256 <hash> --log <log> --root <root>`
+elevated. The SHA-256 of the exact bytes it wrote rides on the elevated command line, which nothing of the account can
+change once the prompt has started it; the elevated half reads the file once, refuses it when its hash differs (or is
+malformed, or the file is over 64 KB: it reads at most 64 KB and a byte), and parses those same bytes, so a file swapped or edited after the write runs
+nothing (scripts/worker/elevatedCheck.ts). A command line with no `--sha256` at all comes from an installer from
+before w7032 still in memory, and only warns: it ran unchecked before too, and nothing can strip the hash from a newer
+caller's command line. It then checks every step's fields: this code's own firewall.ps1 or
+devdrive.ps1 with only their parameters, the firewall paths under the root, the key file the shared
+`administrators_authorized_keys`, a SID that is one. The field check is **warn only** (a `WARNING: administrator step
+check` line in the install's output); `--check enforce` refuses, and making that the default is a later PR on
+lothsahn's go. Recovery with nobody at the PC: `FFW_ELEVATED_HASH=warn` in the environment of the installer or update
+(over the portal's ssh) makes the hash check warn too. macOS and Linux have no administrator step: the installer runs
+as the account and never elevates there, and `elevatedSteps` refuses rather than start one.
+
 **Symlinks on Windows** (w596): the root's clone gets `core.symlinks false`. The daemon runs non-elevated, where
 Windows refuses to make a symlink without Developer Mode, and the game repo has one (`AGENTS.md`). Git for Windows'
 installer can set `core.symlinks true` system-wide, and a clone made elevated (`--owner` over ssh) does not get the
@@ -700,7 +716,13 @@ same steps, so a re-run of either updates what is there.
 | Python (w6923) | python-build-standalone's `install_only` build of `DAEMON_PYTHON.version` (`server/daemonPythonPin.ts`, 3.13.17 today, the version Windows pins; release 20261021), checked against the SHA-256 pinned in tools.sh for each of the four, unpacked at `<root>/daemon/python-<version>` (the folder Windows uses, already in the read fence), stamped the same way, its tarball kept in `<root>/daemon/python-package`. The daemon runs its own scripts with `<that folder>/bin/python3` when it is there (`machine/evidenceGate.ts` `trustedPython`; `FF_PYTHON` still wins), else with the `python3` on its trusted PATH, as before. It must import `ssl` and `sqlite3` and say the pinned version to be used. |
 | git 2.48+ | the computer's own (there is no portable build); offered through Homebrew on a Mac, else named with its install line. |
 | git-lfs (w6924) | git-lfs's static release build of `GIT_LFS.version` (`server/gitLfsPin.ts`, 3.8.1 today), checked against the SHA-256 pinned in tools.sh for each of the four (a zip on a Mac, a tar.gz on Linux), unpacked at `<root>/daemon/git-lfs-<version>` (given back by the read fence, `daemonReads.ts` `FENCE_READ_ALLOW`), stamped the same way, its archive kept in `<root>/daemon/git-lfs-package`. That folder goes first on the installer's PATH and on the daemon's (the LaunchAgent's or unit's PATH, on a fresh install and on every update, `unixTools.ts` `pathWithFirst`), so the daemon and its agents run it when git asks for `git-lfs`. Without it, the computer's own, offered through Homebrew on a Mac, else named as missing. |
+| uv, with uvx (w7004) | astral-sh's release build of `PINNED_UV.version` (`server/uvGhPin.ts`, 0.13.10 today), checked against the SHA-256 pinned in tools.sh for each of the four (a tar.gz each), unpacked at `<root>/daemon/uv-<version>` (`uv` and `uvx`), stamped the same way, its archive kept in `<root>/daemon/uv-package`. **Not used yet and on no PATH** (w7004 step 2): findUv, the Unity MCP's uvx and the gh shim still use the computer's own; step 3 switches them. |
+| gh (w7004) | GitHub's release build of `PINNED_GH.version` (`server/uvGhPin.ts`, 2.106.0 today), checked the same way for each of the four (a zip on a Mac, a tar.gz on Linux), unpacked at `<root>/daemon/gh-<version>` (`bin/gh`), kept in `<root>/daemon/gh-package`. Not used yet, as uv. |
 | Claude Code | the computer's own; offered (`claude.ai/install.sh`), else named as missing. |
+
+uv and gh are placed warn-only: a download that fails, a SHA that is not the pinned one or a program that says another version prints
+a `WARNING: Pinned uv:` or `Pinned gh:` line, leaves any copy that was there and never changes `ff_tools`' return code (a machine
+is never left worse off). Windows places them too, at `<root>\tools\uv` and `<root>\tools\gh` ([the agent tools](#the-agent-tools-w1476), step 8a).
 
 `join.sh` runs it for a new machine once the root is known; `install.sh` runs it at the start of every install, `--update`
 and `--reinstall` (`--tools` and a fresh install into a folder of other files use the pinned node only when it is already
@@ -864,6 +886,14 @@ What `worker.ts tools` does (`server/agentTools.ts` `publishAgentTools`):
    `WARNING: worker integrity: unity-slot status at Low fails (exit N: ...)`. Its environment is the daemon's bare one,
    so on a machine whose agents reach the slots through the daemon's calls the answer can be "no slot arbiter ... missing
    or stale": that still exits 0 and proves node runs.
+8a. Windows: puts the pinned uv 0.13.10 (`uv.exe`, `uvx.exe`) at `<root>\tools\uv` and gh 2.106.0 at `<root>\tools\gh`
+   (`bin\gh.exe`, as its zip lays it out) (w7004 step 2, `server/agentUvGh.ts`, pins in `server/uvGhPin.ts`), each from the
+   publisher's release zip checked against its pinned SHA-256, unpacked with Windows' `tar.exe` into a stage of this run's
+   own, run once (`--version` must say the pinned version), labelled Low like `tools\git` and swapped in, with a stamp
+   (`tools\uv.json`, `tools\gh.json`: version, archive digest, each program's SHA-256). A copy whose stamp matches is kept
+   (`(current)`, nothing downloaded or run); one whose program changed is replaced. **Nothing uses them yet** (no PATH
+   change): findUv, the Unity MCP's uvx and the gh shim still use the computer's own, and step 3 switches them. A failure
+   prints `WARNING: Agent uv:` / `Agent gh:` and changes nothing, not the exit code either.
 9. Windows, when the install made firewall rules: reads, without admin rights, whether each player slot, the agents'
    node and ffu-server in each ffu slot (w5442) has an enabled inbound allow rule for its exact path, whether an enabled
    inbound allow rule lets the node in from any address rather than the tailnet only (`wide`, w5581), and whether rules

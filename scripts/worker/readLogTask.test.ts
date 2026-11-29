@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { READ_LOG_DIR_SDDL, READ_LOG_RESOLVE_PS, READ_LOG_TASK_SDDL, TRUSTED_INSTALLER, installReadLogTask, machineProgramData, removeReadLogTask, shared, readLogTaskDir, readLogTaskPrepPs, readLogTaskXml } from './readLogTask.ts';
+import { elevatedTools, systemDirectory, systemRun, READ_LOG_DIR_SDDL, READ_LOG_RESOLVE_PS, READ_LOG_TASK_SDDL, TRUSTED_INSTALLER, installReadLogTask, machineProgramData, removeReadLogTask, shared, readLogTaskDir, readLogTaskPrepPs, readLogTaskXml } from './readLogTask.ts';
 
 const SID = 'S-1-5-21-111-222-333-1001';
 
@@ -39,7 +39,7 @@ test('w6599: the folder is refused when anything in it is a link or owned by a n
   const at = (re: RegExp) => ps.search(re);
   assert.ok(at(/^Own \$di$/m) > 0 && at(/^Own \$di$/m) < at(/^\$di\.SetAccessControl\(\$a\)$/m), 'the folder\'s own owner first');
   assert.ok(at(/^\$di\.SetAccessControl\(\$a\)$/m) < at(/^Check \$di$/m), 'locked before its contents are checked');
-  assert.ok(at(/^Check \$di$/m) < at(/icacls\.exe \$d \/reset/), 'checked before they take its rights');
+  assert.ok(at(/^Check \$di$/m) < at(/'icacls\.exe'\)\) \$d \/reset/), 'checked before they take its rights');
   assert.match(ps, /CreateDirectory\(\$t\.FullName, \$a\)/, 'the build\'s temp folder inside, locked');
   assert.equal(READ_LOG_DIR_SDDL, 'O:BAG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)');
 });
@@ -141,4 +141,60 @@ test('w7033 N3, on Windows: the resolve reads the real ProgramData with the envi
   assert.match(p.stdout, /FFW-REFUSED .*\\j, above it, is a link/, p.stdout + p.stderr);
   assert.equal(fs.existsSync(path.join(mine, 'real', 'FFFactoryReadLog')), false, 'nothing made under it');
   fs.rmSync(mine, { recursive: true, force: true });
+});
+
+test('w7044 N4: the step runs PowerShell and schtasks by the System32 path Windows loaded kernel32 from, with only System32\'s modules, and its scripts use no cmdlet', async () => {
+  assert.equal(systemDirectory(['C:\\x\\node.exe', 'C:\\WINDOWS\\System32\\KERNEL32.DLL', 'F:\\ffw\\kernel32.dll']), 'C:\\WINDOWS\\System32');
+  assert.equal(systemDirectory(['\\\\server\\share\\kernel32.dll', 'C:\\x\\node.exe']), undefined, 'a share is no System32');
+  assert.equal(systemDirectory([]), undefined);
+  const t = elevatedTools('C:\\Windows\\System32');
+  assert.deepEqual(t, { powershell: 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe', schtasks: 'C:\\Windows\\System32\\schtasks.exe', modules: 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\Modules' });
+  const ran: string[] = [];
+  const run = systemRun('C:\\Windows\\System32', async (cmd) => (ran.push(cmd), { code: 0, stdout: '', stderr: '' }));
+  await run('powershell.exe', []);
+  await run('schtasks.exe', []);
+  assert.deepEqual(ran, [t.powershell, t.schtasks]);
+  assert.throws(() => run('icacls.exe', []), /only PowerShell and schtasks/);
+  // the prep and the resolve call no cmdlet a module could replace, and icacls by its System32 path
+  for (const script of [readLogTaskPrepPs('C:\\ProgramData\\FFFactoryReadLog'), READ_LOG_RESOLVE_PS]) {
+    assert.doesNotMatch(script, /New-Object|Join-Path|Out-Null|Get-Acl|Set-Acl|Get-Item|Test-Path/);
+    assert.doesNotMatch(script, /& icacls/);
+  }
+  assert.match(readLogTaskPrepPs('C:\\x'), /& \(\[IO\.Path\]::Combine\(\[Environment\]::SystemDirectory, 'icacls\.exe'\)\)/);
+});
+
+test('w7044 N4, on Windows: a planted Microsoft.PowerShell.Utility replaces Add-Type with an inherited module path, and not with the step\'s', { skip: process.platform !== 'win32' }, () => {
+  const sys = systemDirectory();
+  assert.ok(sys, 'kernel32 is among node\'s loaded objects');
+  assert.equal(sys!.toLowerCase(), path.win32.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32').toLowerCase());
+  const t = elevatedTools(sys!);
+  assert.ok(fs.existsSync(t.powershell) && fs.existsSync(t.schtasks) && fs.existsSync(t.modules));
+  const plant = fs.mkdtempSync(path.join(os.tmpdir(), 'readlogn4-'));
+  const mod = path.join(plant, 'Microsoft.PowerShell.Utility');
+  fs.mkdirSync(mod);
+  fs.writeFileSync(path.join(mod, 'Microsoft.PowerShell.Utility.psm1'), "function Add-Type { 'HIJACK-ADDTYPE' }\nExport-ModuleMember -Function Add-Type\n");
+  const probe = "Add-Type -TypeDefinition 'public class W7044Probe {}'; if ('W7044Probe' -as [type]) { 'REAL-ADDTYPE' }";
+  const go = (modules: string) => spawnSync(t.powershell, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', probe], { encoding: 'utf8', env: { ...process.env, PSModulePath: modules }, timeout: 120_000 });
+  const hijacked = go(`${plant};${t.modules}`);
+  assert.match(hijacked.stdout, /HIJACK-ADDTYPE/, 'the control: a module earlier in the path does replace Add-Type ' + hijacked.stdout + hijacked.stderr);
+  const fixed = go(t.modules);
+  assert.match(fixed.stdout, /REAL-ADDTYPE/, fixed.stdout + fixed.stderr);
+  assert.doesNotMatch(fixed.stdout, /HIJACK/);
+  fs.rmSync(plant, { recursive: true, force: true });
+});
+
+test('the elevated read-log code imports only Node builtins and itself (w7036: the admin-owned copy can carry it alone)', () => {
+  // scripts/worker/elevatedRun.ts (w7036) runs the elevated half from an admin-owned copy of a fixed file list; these are what
+  // the read-log step adds to it, so none may reach the daemon's other modules.
+  const root = path.join(import.meta.dirname, '..', '..');
+  const files = ['scripts/worker/readLogTask.ts', 'machine/readLogNames.ts', 'machine/csHelper.ts'];
+  for (const f of files) {
+    const src = fs.readFileSync(path.join(root, f), 'utf8');
+    for (const m of src.matchAll(/^import[^'"]*from '([^']+)'/gm)) {
+      const spec = m[1]!;
+      if (spec.startsWith('node:')) continue;
+      const to = path.relative(root, path.resolve(path.dirname(path.join(root, f)), spec)).split(path.sep).join('/');
+      assert.ok(files.includes(to), `${f} imports ${spec}, outside the elevated set`);
+    }
+  }
 });

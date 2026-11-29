@@ -1,0 +1,1 @@
+- Machines: list_machines names each tool off its OS's pin or not run from ffw (`off the pins: claude 2.1.312, not the pinned 2.1.323, from profile; uv from profile`), warn only; the daemon reports where each tool is (`<tool>.from`), and the daemon-node pin covers Mac and Linux (lothsahn, w7004).

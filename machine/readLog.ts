@@ -23,7 +23,10 @@ import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
-import { csHelper } from './workerCaps.ts';
+import { csHelper } from './csHelper.ts';
+import { READ_LOG_PROTOCOL, READ_LOG_SESSION, READ_LOG_TASK } from './readLogNames.ts';
+
+export { READ_LOG_PROTOCOL, READ_LOG_SESSION, READ_LOG_TASK };
 
 export type ReadLogMode = 'off' | 'warn';
 
@@ -31,9 +34,6 @@ export type ReadLogMode = 'off' | 'warn';
 export function readLogModeOf(v: unknown): ReadLogMode {
   return v === 'off' ? 'off' : 'warn';
 }
-
-/** The ETW session's name: one a machine (one daemon a machine). */
-export const READ_LOG_SESSION = 'ffw-readlog';
 
 export interface AllowEntry {
   /** The folder (everything at or under it is allowed) or, with `exact`, the one path. */
@@ -120,10 +120,6 @@ export interface ReadLogDeps {
   elevated?: boolean;
 }
 
-/** The line protocol the elevated helper speaks after its hello, as winReadLog.cs's PROTOCOL; a helper of another one is not used. */
-export const READ_LOG_PROTOCOL = 1;
-/** The elevated helper's task (scripts/worker/readLogTask.ts registers it). */
-export const READ_LOG_TASK = 'FFFactoryReadLog';
 
 /** The helper as the daemon speaks to it: its own child, or the `--client` relay to the elevated helper's pipe. */
 interface Helper {

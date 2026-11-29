@@ -20,9 +20,39 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { READ_LOG_SESSION, READ_LOG_TASK } from '../../machine/readLog.ts';
+import { READ_LOG_SESSION, READ_LOG_TASK } from '../../machine/readLogNames.ts';
 
 export type Run = (cmd: string, args: string[]) => Promise<{ code: number | null; stdout: string; stderr: string }>;
+
+/**
+ * w7044 N4: the real System32 folder, the one Windows loaded kernel32.dll from (a KnownDLL, never searched for), so never
+ * an environment variable: `HKCU\Environment` may set SystemRoot, windir or Path for the account's elevated processes too.
+ */
+export function systemDirectory(objects: string[] = ((process.report?.getReport() as { sharedObjects?: string[] } | undefined)?.sharedObjects ?? [])): string | undefined {
+  const k = objects.find((x) => /^[A-Za-z]:\\[^"*?<>|]*\\kernel32\.dll$/i.test(x));
+  return k ? path.win32.dirname(k) : undefined;
+}
+
+/**
+ * w7044 N4: the read log step's programs, by their full System32 paths (never powershell.exe found through the working
+ * folder or Path), and the one module folder PowerShell may load from: System32's (it adds Program Files', admin-only, by
+ * itself). With PSModulePath unset, Windows PowerShell 5.1 puts the account's own Documents\WindowsPowerShell\Modules
+ * first, whose Microsoft.PowerShell.Utility would replace Add-Type (measured, w7044).
+ */
+export function elevatedTools(sys: string): { powershell: string; schtasks: string; modules: string } {
+  return { powershell: path.win32.join(sys, 'WindowsPowerShell', 'v1.0', 'powershell.exe'), schtasks: path.win32.join(sys, 'schtasks.exe'), modules: path.win32.join(sys, 'WindowsPowerShell', 'v1.0', 'Modules') };
+}
+
+/** The Run the elevated step hands installReadLogTask: each program by its System32 path, anything else refused. */
+export function systemRun(sys: string, exec: Run): Run {
+  const t = elevatedTools(sys);
+  const full: Record<string, string> = { 'powershell.exe': t.powershell, 'schtasks.exe': t.schtasks };
+  return (cmd, args) => {
+    const f = full[cmd];
+    if (!f) throw new Error(`the read log step runs only PowerShell and schtasks, not ${cmd}`);
+    return exec(f, args);
+  };
+}
 
 /** The admin-only folder the task's program lives in, under the ProgramData folder given (READ_LOG_RESOLVE_PS finds it). */
 export function readLogTaskDir(programData: string): string {
@@ -138,7 +168,7 @@ $d = '${q}'
 $ok = @('S-1-5-32-544', 'S-1-5-18')
 $sidType = [Security.Principal.SecurityIdentifier]
 # w7033 N3: every folder above it SYSTEM's, Administrators' or TrustedInstaller's and no link, so no user may rename it away
-$up = New-Object IO.DirectoryInfo $d
+$up = [IO.DirectoryInfo]::new($d)
 while ($up.Parent) {
   $up = $up.Parent
   if (-not $up.Exists) { "FFW-REFUSED $($up.FullName), above it, does not exist"; exit 3 }
@@ -155,17 +185,17 @@ function Check([IO.FileSystemInfo]$i) {
   Own $i
   if ($i -is [IO.DirectoryInfo]) { foreach ($c in $i.GetFileSystemInfos()) { Check $c } }
 }
-$a = New-Object Security.AccessControl.DirectorySecurity
+$a = [Security.AccessControl.DirectorySecurity]::new()
 $a.SetSecurityDescriptorSddlForm('${READ_LOG_DIR_SDDL}')
 if ([IO.File]::Exists($d)) { "FFW-REFUSED $d is a file"; exit 3 }
-$di = New-Object IO.DirectoryInfo $d
+$di = [IO.DirectoryInfo]::new($d)
 if (-not $di.Exists) { [void][IO.Directory]::CreateDirectory($d, $a) }
 $di.Refresh()
 Own $di
 $di.SetAccessControl($a)
 Check $di
-if ($di.GetFileSystemInfos().Count -gt 0) { & icacls.exe $d /reset /T /C /Q | Out-Null }
-$t = New-Object IO.DirectoryInfo (Join-Path $d 'tmp')
+if ($di.GetFileSystemInfos().Count -gt 0) { [void](& ([IO.Path]::Combine([Environment]::SystemDirectory, 'icacls.exe')) $d /reset /T /C /Q) }
+$t = [IO.DirectoryInfo]::new([IO.Path]::Combine($d, 'tmp'))
 if (-not $t.Exists) { [void][IO.Directory]::CreateDirectory($t.FullName, $a) }
 $t.Refresh()
 Own $t
