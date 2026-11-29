@@ -25,7 +25,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { checkMode, MAX_STEPS_BYTES, type ElevatedStep } from './elevatedCheck.ts';
+import { checkMode, MAX_STEPS_BYTES, SUFFIX_RE, type CheckMode, type ElevatedStep } from './elevatedCheck.ts';
 import { newLinuxCode, swapInLinuxCode } from './linuxCode.ts';
 import { LABEL, MIN_NODE, agentPath, bundle, macControlScript, macProbeScript, macReloadLines, nodeSupport, parseMacProbe, parseWinProbe, plist } from '../../server/machineDeploy.ts';
 import { linuxControlScript, linuxReloadLines, parseUnitShow, systemdUnit, unitFile, unitName, unitPathOf, withUnitPath } from '../../server/machineDeployLinux.ts';
@@ -46,6 +46,7 @@ import { daemonNodePinLine } from '../../shared/machineBaseline.ts';
 import { pathWithFirst, pinnedLfsDir, pinnedNode, placePinnedTools, toolsOnlyRoot, withoutGonePinned } from './unixTools.ts';
 import { leftoverAside, processesNaming, putOldInstallBack, setOldInstallAside } from './reinstallPosix.ts';
 import { helperDrift, helperDriftLine, helperHealSetting, readHealRecord, readHelperBaseline, readUnixHelpers, unityEditors, type HelperHealSetting } from '../../machine/helperBaseline.ts';
+import { machineConfigWriters, repairMachineConfigWriters } from '../../machine/machineConfigWriters.ts';
 import { dropDaemonJsonBefore, keepDaemonJsonBefore, MachineConfigRaced, machineConfigOwnerProblem, readMachineConfigFile, readMachineConfigReport, writeMachineConfigFile } from '../../machine/machineConfig.ts';
 import { convergeDaemonConfig, machineConfigAfter, machineConfigMode, parseMachineConfig, machineConfigPath, machineConfigUpdateLine, workerFenceOf, type MachineConfigConverge, type MachineConfigMode } from '../../shared/machineConfig.ts';
 import { NODE_GROUP, agentNodeDir, agentNodeExe, ensureAgentNode, ensureDaemonNode, firewallCheckScript, parseFirewallCheck } from '../../server/agentNode.ts';
@@ -57,6 +58,7 @@ import { elevatedFromFile, runElevatedSteps } from './elevatedRun.ts';
 import { elevatedPlan, readElevatedLogs, REFUSED_EXIT as ELEVATED_REFUSED, routeMode, sidFromWhoami } from './elevatedRoute.ts';
 import { clearHealRecord, clearHelperAsk, healNote, helperAskDecision, helperHealDecision, noteHealDeclined, noteHelperDeclined, readHelperAsks, warnHoldsFirewall } from './helperAsks.ts';
 import { READ_LOG_TASK } from '../../machine/readLog.ts';
+import { elevatedTools, readLogTaskReadPs, readLogTaskVerdict, stepEnv, systemDirectory } from './readLogTask.ts';
 
 export const LAYOUT_VERSION = 1;
 export const DEFAULT_REPO = 'https://github.com/Final-Factory/FinalFactory.git';
@@ -1764,6 +1766,11 @@ export function syncPlayerFolders(players: string, keep: string[], log: (line: s
   return out;
 }
 
+/** A Windows path in the one form the elevated half's field check takes: backslashes, normalized (the Hub's list may hold C:/Program Files/...). Anything else is left as it is. */
+export function windowsPathForm(p: string): string {
+  return /^[A-Za-z]:[\\/]/.test(p) ? path.win32.normalize(p) : p;
+}
+
 export function firewallArgs(action: 'add' | 'remove', l: Layout, slots: number, editors: string[], suffix?: string): string[] {
   const script = path.join(SRC, 'scripts', 'worker', 'firewall.ps1');
   // The agents' node (w1742, server/agentNode.ts): its path gets its rule before the rollout first puts node there.
@@ -1771,7 +1778,7 @@ export function firewallArgs(action: 'add' | 'remove', l: Layout, slots: number,
   const node = action === 'add' ? ['-AgentNode', agentNodeExe(l.root), '-StaleUnder', l.tmp] : [];
   // ffu-server in every ffu slot, from Tailscale only (w5442, machine/ffuSlots.ts ffuServerExes).
   const ffu = action === 'add' ? ['-FfuServer', ffuServerExes(l.root).join(';')] : [];
-  return ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, '-Root', l.players, '-Pairs', String(slots), ...node, ...ffu, ...(action === 'remove' ? ['-Remove'] : []), ...(editors.length ? ['-UnityExe', editors.join(';')] : []), ...(suffix ? ['-GroupSuffix', suffix] : [])];
+  return ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, '-Root', l.players, '-Pairs', String(slots), ...node, ...ffu, ...(action === 'remove' ? ['-Remove'] : []), ...(editors.length ? ['-UnityExe', editors.map(windowsPathForm).join(';')] : []), ...(suffix ? ['-GroupSuffix', suffix] : [])];
 }
 
 /**
@@ -1800,7 +1807,7 @@ async function elevatedSteps(steps: ElevatedStep[], o: { root?: string; timeoutM
     // Already elevated (an administrator's ssh update, an elevated PowerShell): this process runs them, from its own code.
     const log = path.join(os.tmpdir(), `ff-worker-elevated-${tag}.log`);
     try {
-      const code = await runElevatedSteps(steps, log, root ? { root } : {});
+      const code = await runElevatedSteps(steps, log, { ...(root ? { root } : {}), check: callerCheckMode() });
       const text = fs.existsSync(log) ? fs.readFileSync(log, 'utf8') : '';
       if (code !== 0) throw new Error(`the administrator step failed (${code}): ${text.trim().slice(-600)}`);
       return text.trim();
@@ -1827,7 +1834,7 @@ export async function launchElevated(steps: ElevatedStep[], o: { tag?: string; r
   // w7032: %TEMP% is writable by every process of this account, so the elevated half takes a steps file only with the
   // SHA-256 of these exact bytes, passed on its command line (elevatedCheck.ts).
   const programFiles = env.ProgramW6432 || env.ProgramFiles || 'C:\\Program Files';
-  const plan = elevatedPlan({ src: SRC, windowsDir, tag, programFiles, tempDir: os.tmpdir(), steps, nodeExe: process.execPath, execArgv: process.execArgv, ...(userSid ? { userSid } : {}), ...(o.root ? { root: o.root } : {}), hashWarn: checkMode(env.FFW_ELEVATED_HASH, 'enforce') === 'warn', mode });
+  const plan = elevatedPlan({ src: SRC, windowsDir, tag, programFiles, tempDir: os.tmpdir(), steps, nodeExe: process.execPath, execArgv: process.execArgv, ...(userSid ? { userSid } : {}), ...(o.root ? { root: o.root } : {}), hashWarn: checkMode(env.FFW_ELEVATED_HASH, 'enforce') === 'warn', check: callerCheckMode(env), mode });
   for (const w of plan.writes) {
     if (w.bytes.length > MAX_STEPS_BYTES) throw new Error(`the administrator steps are ${w.bytes.length} bytes, over the ${MAX_STEPS_BYTES} the elevated half reads`);
     fs.writeFileSync(w.file, w.bytes, { flag: 'wx' });
@@ -1855,6 +1862,13 @@ export async function launchElevated(steps: ElevatedStep[], o: { tag?: string; r
 }
 
 export { elevatedCheckContext, elevatedFromFile, runElevatedSteps } from './elevatedRun.ts';
+
+/**
+ * w7035: the field check's mode the installer asks of its elevated half: enforce, unless FFW_ELEVATED_CHECK=warn is in
+ * its environment (the recovery with nobody at the PC, set over the portal's ssh for an install or an update). Both
+ * routes (w7036's protected one and the old one) pass it as --check (elevatedPlan).
+ */
+export const callerCheckMode = (env: NodeJS.ProcessEnv = process.env): CheckMode => checkMode(env.FFW_ELEVATED_CHECK, 'enforce');
 
 /** The portal's key line for this machine and where it goes (w568), or why not (the step is skipped, never fatal). */
 async function portalKeyPlan(o: InstallOptions, home: string): Promise<{ file: string; line: string; admin: boolean } | { skip: string; failed?: true; noSshd?: true }> {
@@ -3325,10 +3339,17 @@ async function helperDriftNow(l: Layout, m: Manifest, keyPlaced = false, readLog
   }
 }
 
-/** w6599: whether the FFFactoryReadLog task is registered (schtasks /query, which its rights let any account read). */
+/**
+ * w6599: whether the installer's FFFactoryReadLog task is registered. w7091 (w7085 L3): not by its name alone, which any
+ * account may register a task of: it must run as SYSTEM from the admin-only folder (readLogTaskVerdict). Read unelevated
+ * by System32's PowerShell with stepEnv's environment; a read that fails counts as not there (the heal asks again).
+ */
 function readLogTaskThere(): boolean {
   if (!isWin) return false;
-  return spawnSync('schtasks.exe', ['/query', '/tn', READ_LOG_TASK], { windowsHide: true, timeout: 30_000, stdio: 'ignore' }).status === 0;
+  const sys = systemDirectory();
+  if (!sys) return false;
+  const r = spawnSync(elevatedTools(sys).powershell, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', readLogTaskReadPs(READ_LOG_TASK)], { encoding: 'utf8', windowsHide: true, timeout: 60_000, env: stepEnv(sys) });
+  return readLogTaskVerdict(r.stdout ?? '').ok;
 }
 
 /**
@@ -3336,7 +3357,7 @@ function readLogTaskThere(): boolean {
  * acted on) and the converge step (shared/machineConfig.ts convergeDaemonConfig). The run's own --machine-config counts.
  * Exported for tests.
  */
-export async function machineConfigBefore(config: Record<string, unknown>, f: { machineConfig?: MachineConfigMode }, id: string, o: { file?: string; platform?: NodeJS.Platform; trustedSids?: string[] } = {}): Promise<{ file: string; converge: MachineConfigConverge }> {
+export async function machineConfigBefore(config: Record<string, unknown>, f: { machineConfig?: MachineConfigMode }, id: string, o: { file?: string; platform?: NodeJS.Platform; trustedSids?: string[] } = {}): Promise<{ file: string; converge: MachineConfigConverge; writers?: string }> {
   const platform = o.platform ?? process.platform;
   const file = o.file ?? machineConfigPath(platform, process.env, os.homedir());
   const daemon = f.machineConfig ? { ...config, machineConfig: f.machineConfig } : config;
@@ -3344,7 +3365,9 @@ export async function machineConfigBefore(config: Record<string, unknown>, f: { 
   const fence = workerFenceOf(platform);
   const acted = machineConfigMode(daemon.machineConfig) === 'enforce' && read.state === 'read' && daemon[fence.key] === fence.want;
   const ownerProblem = acted ? await machineConfigOwnerProblem(file, { platform, trustedSids: o.trustedSids }) : undefined;
-  return { file, converge: convergeDaemonConfig({ daemon, id, platform, read, ownerProblem }) };
+  // w7076, warn stage, either mode: who else may write the file is said and holds nothing.
+  const writers = read.state === 'read' ? await machineConfigWriters(file, { platform, trustedSids: o.trustedSids }) : undefined;
+  return { file, converge: convergeDaemonConfig({ daemon, id, platform, read, ownerProblem }), ...(writers ? { writers } : {}) };
 }
 
 /**
@@ -3395,9 +3418,15 @@ async function portalSeesIt(o: InstallOptions, id: string): Promise<boolean> {
 }
 
 /** What the update says before it installs: what the file changed, or why it was held. Exported for tests. */
-export function machineConfigBeforeLines(mc: { file: string; converge: MachineConfigConverge }): string[] {
+export function machineConfigBeforeLines(mc: { file: string; converge: MachineConfigConverge; writers?: string }): string[] {
   const c = mc.converge;
-  if (c.mode !== 'enforce') return [];
+  const writers = mc.writers ? [`WARNING: machine config (w7076, warn only): others can write ${mc.file}: ${mc.writers}. Its values are taken as before; an enforcing update closes it to them when it writes the file.`] : [];
+  if (c.mode !== 'enforce') return writers;
+  return [...writers, ...machineConfigActLines(mc)];
+}
+
+function machineConfigActLines(mc: { file: string; converge: MachineConfigConverge }): string[] {
+  const c = mc.converge;
   if (c.held) return [`WARNING: machine config (w6949, enforce): ${mc.file} not acted on: ${c.held}. daemon.json is kept as it was; fix or remove the file, or set machine_update machine_config warn.`];
   const kept = (c.kept ?? []).map((x) => `Machine config (w6949, enforce): ${x}.`);
   if (!c.changed.length) return [`Machine config (w6949, enforce): daemon.json already matches ${mc.file}${kept.length ? ' but for its fence' : ''}.`, ...kept];
@@ -3411,7 +3440,7 @@ export function machineConfigBeforeLines(mc: { file: string; converge: MachineCo
  * daemon wrote meanwhile is kept, never the one read before the restart (w7002 review P1-1). A file changed since is
  * checked again first (another account may have written it); one that fails the check is not written. Exported for tests.
  */
-export async function machineConfigWrite(file: string, c: MachineConfigConverge, after: Record<string, unknown>, o: { platform?: NodeJS.Platform; trustedSids?: string[]; ownerCheck?: (file: string) => Promise<string | undefined>; owner?: string; beforeRename?: () => void } = {}): Promise<string[]> {
+export async function machineConfigWrite(file: string, c: MachineConfigConverge, after: Record<string, unknown>, o: { platform?: NodeJS.Platform; trustedSids?: string[]; ownerCheck?: (file: string) => Promise<string | undefined>; owner?: string; repair?: (file: string) => Promise<string[]>; beforeRename?: () => void } = {}): Promise<string[]> {
   if (c.mode !== 'enforce' || c.held || !c.base) return [];
   // w7080: a portal write the daemon makes between this read and the rename is never lost: the write is refused then
   // (writeMachineConfigFile `expect`) and made again from the file as it is, up to three times.
@@ -3422,7 +3451,7 @@ export async function machineConfigWrite(file: string, c: MachineConfigConverge,
   }
 }
 
-async function machineConfigWriteOnce(file: string, c: MachineConfigConverge, after: Record<string, unknown>, o: { platform?: NodeJS.Platform; trustedSids?: string[]; ownerCheck?: (file: string) => Promise<string | undefined>; owner?: string; beforeRename?: () => void }): Promise<string[] | 'raced'> {
+async function machineConfigWriteOnce(file: string, c: MachineConfigConverge, after: Record<string, unknown>, o: { platform?: NodeJS.Platform; trustedSids?: string[]; ownerCheck?: (file: string) => Promise<string | undefined>; owner?: string; repair?: (file: string) => Promise<string[]>; beforeRename?: () => void }): Promise<string[] | 'raced'> {
   let base = c.base!;
   const now = readMachineConfigFile(file);
   if (now.state === 'unreadable') return [`WARNING: machine config (w6949, enforce): ${file} was not written: it could not be read again before the write (${now.reason.split(/\r?\n/)[0]}).`];
@@ -3445,6 +3474,8 @@ async function machineConfigWriteOnce(file: string, c: MachineConfigConverge, af
     return [`WARNING: machine config (w6949, enforce): ${file} was not written (${(e as Error).message.split(/\r?\n/)[0]}); daemon.json stays as the update wrote it.`];
   }
   const out = [wrote ? `Machine config (w6949, enforce): ${file} written from daemon.json as the update left it.` : `Machine config (w6949, enforce): ${file} already holds daemon.json as the update left it; not rewritten.`];
+  // w7076: nobody but its owner, administrators and SYSTEM (root) may write it or its folder; the give below comes after.
+  out.push(...(await (o.repair ?? ((f: string) => repairMachineConfigWriters(f, { platform: o.platform, trustedSids: o.trustedSids })))(file)));
   // w7002 re-review P1-A: a file an elevated run writes is Administrators' and %ProgramData%'s Users have read and add-file
   // there, no delete-child (measured on BEAST), so the daemon could never replace it with a person's portal change: the
   // task's user gets it, and Modify on it, as giveTo does for the rest of what an elevated run makes.
@@ -3693,6 +3724,22 @@ export interface UninstallOptions {
   keepRegistration: boolean;
 }
 
+/**
+ * The uninstall's administrator steps (w7035). The elevated half now refuses a batch whose field is out of range, or the
+ * prompt is declined; the uninstall goes on with the rest (the root, the service, the portal's registration) and ends
+ * non-zero (it sets exit code 5 here), with the reason in a WARNING line. Exported for tests (`run` stands in for elevatedSteps).
+ */
+export async function uninstallElevated(steps: ElevatedStep[], root: string, run: (steps: ElevatedStep[], o: { root: string }) => Promise<string> = elevatedSteps): Promise<{ text: string; failed: boolean }> {
+  if (!steps.length) return { text: '', failed: false };
+  try {
+    return { text: await run(steps, { root }), failed: false };
+  } catch (e) {
+    // The uninstall fails at the end (exit 5), whatever else it removes.
+    process.exitCode = 5;
+    return { text: `WARNING: the administrator steps (${steps.map((s) => s.kind).join(', ')}) did not run, and the uninstall goes on without them: ${(e as Error).message}`, failed: true };
+  }
+}
+
 export async function uninstall(o: UninstallOptions): Promise<void> {
   const given = path.resolve(o.root);
   const at = !fs.existsSync(path.join(given, 'root.json')) ? (readMoved(given) ?? given) : given;
@@ -3778,7 +3825,8 @@ export async function uninstall(o: UninstallOptions): Promise<void> {
     steps.push({ kind: 'dev-drive', args: devDrivePsArgs(['-Action', 'remove', '-Root', hostDirOf(m.devDrive, l.root)]) });
   }
   if (isWin && m.outside.some((x) => x.kind === 'read-log-task')) steps.push({ kind: 'read-log-task', action: 'remove' });
-  if (steps.length) say(await elevatedSteps(steps, { root: l.root }));
+  const stepsRun = await uninstallElevated(steps, l.root);
+  if (stepsRun.text) say(stepsRun.text);
   if (!isWin && slotConfigRoot(macSlotConfig())?.startsWith(l.root)) {
     fs.rmSync(macSlotConfig(), { force: true });
     say(`Removed ${macSlotConfig()}.`);
@@ -3811,6 +3859,7 @@ export async function uninstall(o: UninstallOptions): Promise<void> {
   // 6. Prove it.
   const left = await check(l.root, m);
   report(left, m);
+  // A refused administrator step set exit code 5 already (uninstallElevated); nothing here clears it.
   if (left.some((c) => c.present)) process.exitCode = 5;
 }
 
@@ -4111,10 +4160,13 @@ export function devDriveFlags(opts: Record<string, string>, flags: Set<string>):
   if (gb !== undefined && !/^\d+$/.test(gb)) throw new Error(`--dev-drive-max-gb is a whole number of GB (got "${gb}")`);
   const skip = opts['dev-drive-skip'];
   if (skip !== undefined && !/^[A-Za-z](?:[,;]?[A-Za-z])*$/.test(skip)) throw new Error(`--dev-drive-skip is drive letters, like U,T (got "${skip}")`);
+  // w7035: UT, U;T and u,t all mean U,T. The one form every later step takes is upper case letters joined by commas: the
+  // elevated half's field check allows only that (elevatedCheck.ts), and devdrive-lib.ps1 ConvertTo-Letters reads it.
+  const skipLetters = skip === undefined ? '' : skip.replace(/[,;]/g, '').toUpperCase().split('').join(',');
   return {
     ...(flags.has('no-dev-drive') ? { devDrive: 'off' as const } : flags.has('dev-drive') || flags.has('move-to-dev-drive') ? { devDrive: 'on' as const } : {}),
     ...(gb !== undefined ? { devDriveMaxGB: Number(gb) } : {}),
-    ...(skip ? { devDriveSkip: skip } : {}),
+    ...(skipLetters ? { devDriveSkip: skipLetters } : {}),
     ...(flags.has('move-to-dev-drive') ? { moveToDevDrive: true } : {}),
   };
 }
@@ -4131,12 +4183,19 @@ export function instanceOptions(name: string, root: string, opts: Record<string,
   return {
     instance: name,
     service: opts.service ?? (platform === 'win32' ? `${win.TASK_NAME}-${name}` : `${LABEL}.${name}`),
-    firewallSuffix: opts['firewall-suffix'] ?? name,
+    firewallSuffix: firewallSuffixFlag(opts['firewall-suffix']) ?? name,
     unitySlotsDir: opts['unity-slots-dir'] ?? p.join(root, 'unity-slots'),
     noCleanup: true,
     ssh: false,
     env: { CLAUDE_CONFIG_DIR: opts['claude-config-dir'] ?? p.join(root, 'claude') },
   };
+}
+
+/** `--firewall-suffix <text>` (w7035): a short group suffix, as the elevated half's field check allows. Refused here, before anything changes. Exported for tests. */
+export function firewallSuffixFlag(v: string | undefined): string | undefined {
+  if (v === undefined) return undefined;
+  if (!SUFFIX_RE.test(v)) throw new Error(`--firewall-suffix is 1 to 64 letters, digits, spaces and . _ ( ) - (got "${v}")`);
+  return v;
 }
 
 export async function main(argv = process.argv.slice(2)) {
@@ -4145,10 +4204,12 @@ export async function main(argv = process.argv.slice(2)) {
   const { cmd, opts, flags } = parseArgs(argv);
   const num = (k: string, d: number) => (opts[k] === undefined ? d : Number(opts[k]));
   if (cmd === 'install') {
-    if (!opts.root || !opts['portal-url'] || !flags.has('credential-stdin')) throw new Error(USAGE);
+    // The options' own checks come first, ahead of the usage check and the credential read (w7035).
     // w7001: a fresh install's own fence and machine config switch (a bare flag is refused, as on the update).
     const workerFence = flags.has('worker-fence') ? workerFenceFlag('') : workerFenceFlag(opts['worker-fence']);
     const machineConfig = flags.has('machine-config') ? machineConfigFlag('') : machineConfigFlag(opts['machine-config']);
+    const firewallSuffix = firewallSuffixFlag(opts['firewall-suffix']);
+    if (!opts.root || !opts['portal-url'] || !flags.has('credential-stdin')) throw new Error(USAGE);
     await install({
       root: opts.root,
       portalUrl: opts['portal-url'].replace(/\/+$/, ''),
@@ -4163,7 +4224,7 @@ export async function main(argv = process.argv.slice(2)) {
       absoluteWorktrees: flags.has('absolute-worktrees'),
       unitySlotsDir: opts['unity-slots-dir'],
       owner: opts.owner,
-      firewallSuffix: opts['firewall-suffix'],
+      firewallSuffix,
       unityEditorRoot: opts['unity-editor-root'],
       unityPath: opts['unity-path'],
       ssh: !flags.has('no-ssh'),
@@ -4262,6 +4323,8 @@ export async function main(argv = process.argv.slice(2)) {
     if (!opts.root) throw new Error(USAGE);
     await uninstall({ root: opts.root, yes: flags.has('yes'), force: flags.has('force'), keepRegistration: flags.has('keep-registration') });
   } else if (cmd === 'migrate') {
+    // The suffix is checked first, before anything else is read or moved (w7035).
+    const firewallSuffix = firewallSuffixFlag(opts['firewall-suffix']);
     // There is no layout from before worker roots on Linux to move (Linux PCs started with the root install).
     if (isLinux) throw new Error('migrate moves a Mac or a Windows PC into a root; a Linux PC is installed straight into one (install)');
     if (!opts.root) throw new Error(USAGE);
@@ -4289,7 +4352,7 @@ export async function main(argv = process.argv.slice(2)) {
           noCleanup: flags.has('no-cleanup'),
           absoluteWorktrees: flags.has('absolute-worktrees'),
           owner: opts.owner,
-          firewallSuffix: opts['firewall-suffix'],
+          firewallSuffix,
           unitySlotsDir: opts['unity-slots-dir'],
           ssh: !flags.has('no-ssh'),
           sshHost: opts['ssh-host'],

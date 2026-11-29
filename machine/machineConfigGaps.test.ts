@@ -74,7 +74,7 @@ test("w7080 (1): the daemon's portal write refused at the rename reads as a chan
     const daemon = { [fence.key]: fence.want, machineConfig: 'enforce' };
     fs.writeFileSync(cfg, JSON.stringify(daemon));
     writeMachineConfigFile(file, seedMachineConfig({ id: 'm5', daemon, portal: { maxUnity: 3 } }));
-    const trust = { stamp: `${machineConfigStamp(file)}|fence ${JSON.stringify(fence.want)}` };
+    const trust = { stamp: `${machineConfigStamp(file)}|fence ${JSON.stringify(fence.want)}|mode enforce` };
     assert.equal(writeMachineConfigPortal({ configFile: cfg, home: dir, file, trust, values: { maxUnity: 2 } }), undefined, 'no race: written');
     assert.equal((JSON.parse(fs.readFileSync(file, 'utf8')) as MachineConfig).portal.maxUnity, 2);
   } finally {

@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { gitExecFileSync } from './safeGit.ts';
+import { keepIdleConnections } from './httpKeepAlive.ts';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { HOST_ROLES, FINAL_FACTORY_PRODUCT_NAME, brandName, configPath, loadConfig, productName, projectOf, projectView, machineActivityPause, machinePersonPlay, machineCleanupSettings, pruneRetiredConfig, publicIdentityOf, retiredKeysLine, ROOT } from './config.ts';
 import { migrateConfig, retireOldTokenFile, secretsDirOf } from './configMigration.ts';
@@ -674,7 +675,7 @@ setInterval(() => {
 }, 60_000).unref();
 // w1996: a computer timing another worker's run hosts more than its own worker, so its bench queue keeps the turn limits
 machines.timedRunsOn = (id) => timedRuns.runsOn(id).length;
-machines.timedHello = (id, active) => timedRuns.onHello(id, active);
+machines.timedHello = (id, active, bootedAt) => timedRuns.onHello(id, active, bootedAt);
 machines.timedReport = (id, msg) => timedRuns.onReport(id, msg);
 // The nightly lab's fixtures for workers on any computer (w3939): the portal's attachment store caches them, copied from the
 // computer that holds them (lothdesktop) when asked, and when its daemon says hello.
@@ -3088,6 +3089,9 @@ setInterval(refreshSystem, 5000);
 
 wss.on('error', (e) => console.warn('websocket server error:', e.message));
 server.on('clientError', (_e, socket) => socket.destroy());
+// Idle connections outlast Tailscale serve's (90 s), so the portal never closes one under a request it sent: a POST
+// written as the portal closed one was reset, and the proxy answered 502 (w7098, server/httpKeepAlive.ts).
+keepIdleConnections(server);
 // Failing to listen (port taken) is fatal, not something to "keep running" through: exit, and let
 // the supervisor retry, instead of idling as a server that serves nothing.
 server.on('error', (e) => {

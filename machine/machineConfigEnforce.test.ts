@@ -136,7 +136,8 @@ test('w6949 (CI test install): a machine is reproduced from its config: a bare d
     // The machine as it is: its daemon.json, seeded into a file, as the first enforcing update does.
     const live = { ...fenced, sandboxIdleStopMinutes: 5, freezeWatch: 6, longRuns: 3, workerCaps: 'enforce', slotFence: 'warn', helperHeal: 'warn' };
     const first = convergeDaemonConfig({ daemon: live, id: 'm5', platform: 'linux', read: readMachineConfigFile(file) });
-    assert.deepEqual((await machineConfigWrite(file, first, live)).length, 1);
+    // The repair (w7076) is its own test's (w7076 real files): a fenced worker's temp folder on Windows fails it.
+    assert.deepEqual((await machineConfigWrite(file, first, live, { repair: async () => [] })).length, 1);
     assert.equal(readMachineConfigFile(file).state, 'read');
     // A fresh install of the same machine: only what the installer derives, the fence and the switch.
     const fresh = { id: 'm5', portalUrl: 'https://p', writeLock: true, machineConfig: 'enforce' };
@@ -252,7 +253,8 @@ test('w7002 review P1-1: the update keeps the portal section the restarted daemo
     // While the update waits for the portal, the daemon writes a person's change into the portal section.
     const mid = JSON.parse(fs.readFileSync(file, 'utf8')) as MachineConfig;
     writeMachineConfigFile(file, { ...mid, portal: { maxUnity: 1 } });
-    assert.equal((await machineConfigWrite(file, c, { ...fenced, longRuns: 4 }, { ownerCheck: async () => undefined })).length, 1);
+    const wrote = await machineConfigWrite(file, c, { ...fenced, longRuns: 4 }, { ownerCheck: async () => undefined, repair: async (f) => [`repaired ${path.basename(f)}`] });
+    assert.deepEqual(wrote.slice(1), ['repaired machine.json'], 'w7076: the written file is closed to other writers, its lines said');
     const after = JSON.parse(fs.readFileSync(file, 'utf8')) as MachineConfig;
     assert.deepEqual(after.portal, { maxUnity: 1 }, "the daemon's write is kept");
     assert.equal(after.daemon.longRuns, 4, 'the daemon section is the update\'s');
@@ -262,7 +264,7 @@ test('w7002 review P1-1: the update keeps the portal section the restarted daemo
     assert.match(lines[0], /^WARNING: .*not trusted now \(owned by someone else\)/);
     assert.equal((JSON.parse(fs.readFileSync(file, 'utf8')) as MachineConfig).daemon.longRuns, 4);
     // Re-review P1-A: an elevated run gives the file to the task's user (Windows only; elsewhere nothing to give).
-    const given = await machineConfigWrite(file, c, fenced, { ownerCheck: async () => undefined, owner: 'no-such-user-w7002', platform: 'linux' });
+    const given = await machineConfigWrite(file, c, fenced, { ownerCheck: async () => undefined, owner: 'no-such-user-w7002', platform: 'linux', repair: async () => [] });
     assert.equal(given.length, 1, 'not Windows: written, nothing given');
     if (process.platform === 'win32') {
       const refused = await machineConfigWrite(file, c, fenced, { ownerCheck: async () => undefined, owner: 'no-such-user-w7002' });
@@ -552,3 +554,89 @@ test('w7042: a --no-cleanup test install stays one through its updates, the mark
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// w7076 (real files, on each OS CI runs this on: Linux, Windows and macOS): a file only its owner, administrators and
+// SYSTEM (root) can write passes the writers check; a copy opened to everyone is flagged, naming who, and the repair an
+// enforcing update makes closes it again. In a temp folder inside the worker root on a person's machine, never C:.
+test('w7076 (real files): a well-permissioned file passes, a loosened copy is flagged by name, and its repair passes again', async (t) => {
+  const { machineConfigWriters, repairMachineConfigWriters } = await import('./machineConfigWriters.ts');
+  const dir = tmp('writers');
+  try {
+    const file = path.join(dir, 'cfg', 'machine.json');
+    ownFile(file, config({}));
+    if (await lowHere(t, file)) return;
+    assert.equal(await machineConfigWriters(file, { platform: P }), undefined, 'as the installer makes it');
+    if (P === 'win32') execFileSync('icacls.exe', [file, '/grant', '*S-1-1-0:(W)'], { stdio: 'ignore' });
+    else fs.chmodSync(file, 0o666);
+    const open = (await machineConfigWriters(file, { platform: P })) ?? '';
+    assert.match(open, P === 'win32' ? /\(S-1-1-0\) can write data, append data on the file/ : /everyone can write the file \(mode 666\)/);
+    const fixed = await repairMachineConfigWriters(file, { platform: P });
+    assert.match(fixed.join('\n'), /was open to other writers/);
+    assert.equal(await machineConfigWriters(file, { platform: P }), undefined, 'repaired');
+    // Its folder too: one that lets everyone replace the file is named as its folder.
+    if (P === 'win32') execFileSync('icacls.exe', [path.dirname(file), '/grant', '*S-1-1-0:(DC)'], { stdio: 'ignore' });
+    else fs.chmodSync(path.dirname(file), 0o777);
+    assert.match((await machineConfigWriters(file, { platform: P })) ?? '', / its folder/);
+    await repairMachineConfigWriters(file, { platform: P });
+    assert.equal(await machineConfigWriters(file, { platform: P }), undefined, 'its folder repaired');
+    // An ACL entry the mode does not show (macOS's, Linux's where setfacl is installed).
+    const acl = P === 'darwin' ? ['chmod', ['+a', 'everyone allow write', file]] : P === 'linux' ? ['setfacl', ['-m', 'u:nobody:rw', file]] : undefined;
+    if (acl) {
+      try {
+        execFileSync(acl[0] as string, acl[1] as string[], { stdio: 'ignore' });
+      } catch {
+        return t.diagnostic(`${acl[0]} not available here: the ACL leg is the parser tests' (machineConfigWriters.test.ts)`);
+      }
+      assert.match((await machineConfigWriters(file, { platform: P })) ?? '', P === 'darwin' ? /everyone can write on the file \(its ACL\)/ : /user \d+ can write the file \(its ACL\)/);
+      await repairMachineConfigWriters(file, { platform: P });
+      assert.equal(await machineConfigWriters(file, { platform: P }), undefined, 'its ACL repaired');
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// w7076, the stamp (machineConfigStamp) behind the daemon's "checked already" verdict: on Windows whoever can write the
+// file can edit it and put its write and change times back (SetFileInformationByHandle FileBasicInfo), so the stamp holds
+// its bytes as well. CI's runner is NTFS; BEAST's F: is ReFS (both measured, docs/machine-config.md).
+test('w7076: a same-size edit with its times put back still changes the stamp (Windows)', { skip: P !== 'win32' }, async (t) => {
+  const { machineConfigStamp } = await import('./machineConfig.ts');
+  const dir = tmp('stamp');
+  try {
+    const file = path.join(dir, 'machine.json');
+    fs.writeFileSync(file, '{"x": 1}');
+    const before = machineConfigStamp(file);
+    const script = path.join(dir, 'reset.ps1');
+    fs.writeFileSync(script, PS_RESET);
+    const out = execFileSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, '-File', file], { encoding: 'utf8' }).trim().split(/\r?\n/).at(-1) ?? '';
+    t.diagnostic(`times put back: ${out}`);
+    assert.match(out, /^fs \S+ reset True$/, 'the probe: a writer can put the times back');
+    assert.equal(fs.readFileSync(file, 'utf8'), '{"v": 1}');
+    const after = machineConfigStamp(file);
+    assert.equal(before.split(':').slice(0, 4).join(':'), after.split(':').slice(0, 4).join(':'), 'size and times as before');
+    assert.notEqual(after, before, 'its bytes are in the stamp');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+const PS_RESET = `param([string]$File)
+Add-Type -TypeDefinition @"
+using System; using System.IO; using System.Runtime.InteropServices; using Microsoft.Win32.SafeHandles;
+public static class CT {
+  [StructLayout(LayoutKind.Sequential)] public struct FBI { public long Creation, LastAccess, LastWrite, Change; public uint Attr; }
+  [DllImport("kernel32.dll", SetLastError=true)] static extern bool GetFileInformationByHandleEx(SafeFileHandle h, int c, out FBI i, int n);
+  [DllImport("kernel32.dll", SetLastError=true)] static extern bool SetFileInformationByHandle(SafeFileHandle h, int c, ref FBI i, int n);
+  public static FBI Get(FileStream f) { FBI i; if (!GetFileInformationByHandleEx(f.SafeFileHandle, 0, out i, Marshal.SizeOf(typeof(FBI)))) throw new Exception("get " + Marshal.GetLastWin32Error()); return i; }
+  public static void Set(FileStream f, FBI i) { if (!SetFileInformationByHandle(f.SafeFileHandle, 0, ref i, Marshal.SizeOf(typeof(FBI)))) throw new Exception("set " + Marshal.GetLastWin32Error()); }
+}
+"@
+$f = [IO.File]::Open($File, 'Open', 'ReadWrite', 'ReadWrite')
+$before = [CT]::Get($f)
+Start-Sleep -Milliseconds 50
+$f.Position = 0; $b = [Text.Encoding]::ASCII.GetBytes('{"v"'); $f.Write($b, 0, 4); $f.Flush()
+$back = [CT]::Get($f); $back.LastWrite = $before.LastWrite; $back.Change = $before.Change; $back.LastAccess = $before.LastAccess
+[CT]::Set($f, $back)
+$f.Close()
+$f = [IO.File]::Open($File, 'Open', 'Read', 'ReadWrite'); $after = [CT]::Get($f); $f.Close()
+"fs $([IO.DriveInfo]::new([IO.Path]::GetPathRoot($File)).DriveFormat) reset $($after.Change -eq $before.Change -and $after.LastWrite -eq $before.LastWrite)"
+`;
