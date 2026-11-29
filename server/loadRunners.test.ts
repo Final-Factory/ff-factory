@@ -184,12 +184,25 @@ test('w3305: the look after a suspend reads a fresh listing: a worker started as
   assert.ok(!g.state().suspended.some((x) => x.pid === 4101));
 });
 
-test('w3305: LothDesktop is gated again, at Ben\'s about 70%; BEAST and every other machine are not', () => {
-  assert.deepEqual(Object.keys(LOAD_GATES), ['lothdesktop']);
-  assert.equal(LOAD_GATES.lothdesktop, G);
+test('w7010: no machine is gated by CPU load any more (lothsahn: paused only when the exclusive lock is held)', () => {
+  assert.deepEqual(Object.keys(LOAD_GATES), []);
+  assert.equal(LOAD_GATES.lothdesktop, undefined);
+  // the settings a gate would take are kept, for the logic's tests above
   assert.equal(G.pauseAtPct, 70);
   assert.ok(G.resumeBelowPct < G.pauseAtPct);
   assert.ok(G.runners.test('ffu-lothdesktop-1') && !G.runners.test('actions-runner'));
+});
+
+test("w7010: LothDesktop's daemon, updated with a closed gate on file at 100% CPU, resumes both listeners at its first look", async () => {
+  // the shape of V:/ffw/tmp/ci-load-gate.json on 2026-11-29 17:58Z (pids as this harness lists them)
+  const state: LoadGateState = { closed: true, since: '2026-11-29T15:55:04.901Z', suspended: [{ pid: 4101, root: `${R}/ffu-lothdesktop-1`, at: '2026-11-29T15:55:05.961Z' }, { pid: 4102, root: `${R}/ffu-lothdesktop-2`, at: '2026-11-29T15:55:06.749Z' }] };
+  const { s, run } = harness({ state, settings: LOAD_GATES.lothdesktop ?? null });
+  await run(0, 100);
+  assert.deepEqual(s.calls, ['resume 4101', 'resume 4102']);
+  await run(300_000, 100);
+  assert.deepEqual(s.calls, ['resume 4101', 'resume 4102']);
+  assert.equal(s.written.at(-1)?.closed, false);
+  assert.deepEqual(s.written.at(-1)?.suspended, []);
 });
 
 test('w3305: the CPU sampler reads the busy share since its last call', () => {
