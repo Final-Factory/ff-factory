@@ -70,7 +70,7 @@ test('w7038: a changed machine config report reaches the portal without a reconn
   assert.deepEqual(sent, ['machine_config']);
   assert.equal(onPortal()?.state, 'ok');
   // A malformed report from a daemon: the portal keeps the last.
-  (machines as unknown as { onMessage(id: string, m: unknown): void }).onMessage('pc', { type: 'machine_config', report: { state: 'nonsense' } });
+  (machines as unknown as { onMessage(id: string, m: unknown): void }).onMessage('pc', { type: 'machine_config', machineConfig: { state: 'nonsense' } });
   assert.equal(onPortal()?.path, file);
   assert.equal(onPortal()?.state, 'ok');
   // A daemon.json key off the config later: sent again.

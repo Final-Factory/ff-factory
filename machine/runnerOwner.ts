@@ -188,6 +188,16 @@ export class RunnerOwnership {
     } else if (s.mine && !guess) this.said.delete(sayKey);
     return s.mine || !this.enforce;
   }
+
+  /**
+   * Whether this daemon owns the runner by the rule alone, whatever daemon.json runnerOwnership says (w7019's review: under
+   * "warn" `mine` answers true for every runner, and each instance on a machine would judge the same runner's folder). Says
+   * the same once-only line as `mine` under the same `who`.
+   */
+  owns(runnerRoot: string, who = 'runners'): boolean {
+    this.mine(runnerRoot, who);
+    return this.seen.get(key(runnerRoot, this.o.platform))?.mine ?? false;
+  }
 }
 
 /** The runner units (machine/runnerUnits.ts) this daemon manages: those `owners` answers for (all of them under daemon.json runnerOwnership "warn"). */
