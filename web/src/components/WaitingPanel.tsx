@@ -7,6 +7,8 @@ import { useEffect, useMemo, useRef } from 'react';
 import type { AppState } from '../../../shared/types';
 import { ownerAnswersFor, receiptFor, type OnYouItem, type WaitingItem } from '../../../shared/waiting';
 import { waitedFor } from '../../../shared/waitSummary';
+import { partCardId } from '../../../shared/questionCard';
+import { splitMedia } from '../../../shared/ask';
 import { promptFrom, sessionRoute, useOnYou } from '../attention';
 import { focusWait, openWait, useStore, type AnsweredCard } from '../store';
 import { useKeepScroll } from '../scrollKeep';
@@ -25,6 +27,8 @@ export function answeredOf(it: Card, answered: Answered): AnsweredCard | undefin
   switch (it.kind) {
     case 'wait': {
       const { w, since } = it.item;
+      // w6925: a question's own card of several has its own receipt.
+      if (it.part) return receiptFor(answered, partCardId(w.id, it.part), since);
       return receiptFor(answered, `wait.${w.id}`, since) ?? receiptFor(answered, `approve.${w.id}`, since) ?? receiptFor(answered, `handup.${w.id}`, since);
     }
     case 'ask':
@@ -72,8 +76,10 @@ function rowWords(app: AppState, it: Card): { question: string; chips: string[];
     }
     case 'wait': {
       const { w, ask } = it.item;
-      const q = w.needsYou && !w.needsYou.answered ? w.needsYou.question : w.question?.text ?? w.flag?.text ?? it.item.text;
-      const chips = [ask === 'approve' ? 'Approve or decline' : '', it.holds ? 'A worker waits' : ''].filter(Boolean);
+      // w6925: a question's own card of several shows its own question.
+      const one = it.part ? (w.needsYou?.asks?.length ? w.needsYou.asks : w.question?.asks)?.[it.part.index] : undefined;
+      const q = one ? splitMedia(one.question).text : w.needsYou && !w.needsYou.answered ? w.needsYou.question : w.question?.text ?? w.flag?.text ?? it.item.text;
+      const chips = [ask === 'approve' ? 'Approve or decline' : '', it.part ? `Question ${it.part.index + 1} of ${it.part.of}` : '', it.holds ? 'A worker waits' : ''].filter(Boolean);
       return { question: ask === 'approve' ? `${w.title}` : q, chips, about: `${w.id} · ${clip(w.title, 60)}` };
     }
     case 'ask': {
@@ -89,7 +95,7 @@ export function OnYouCard({ app, it, now }: { app: AppState; it: Card; now: numb
     case 'wait': {
       // Its worker's permission prompts are on top of the list already (onYou): the card does not show them again.
       const forOwner = it.item.mine ? undefined : ownerAnswersFor(it.item.w, it.item.live, app.me, app.owners);
-      return <WaitCard app={app} item={it.item} now={now} holds={it.holds} promptsOnTop {...(forOwner ? { forOwner } : {})} />;
+      return <WaitCard app={app} item={it.item} now={now} holds={it.holds} promptsOnTop {...(forOwner ? { forOwner } : {})} {...(it.part ? { part: it.part } : {})} />;
     }
     case 'ask':
       return <AskWaitCard app={app} item={it.item} now={now} holds={it.holds} />;
@@ -140,7 +146,10 @@ export function WaitingPanel({ app, page }: { app: AppState; page?: boolean }) {
   const gone = useMemo(() => {
     const listed = new Set<string>();
     for (const c of cards) {
-      if (c.kind === 'wait') ['wait', 'approve', 'handup'].forEach((p) => listed.add(`${p}.${c.item.w.id}`));
+      if (c.kind === 'wait') {
+        ['wait', 'approve', 'handup'].forEach((p) => listed.add(`${p}.${c.item.w.id}`));
+        if (c.part) listed.add(partCardId(c.item.w.id, c.part));
+      }
       else if (c.kind === 'ask') listed.add(`ask.${c.item.sessionId}.${c.item.a.seq}`);
       else listed.add(`deleg.${c.delegationId}`);
     }

@@ -801,7 +801,7 @@ test('w1597: a worker asks with questions: refused with a path, a PR list or no 
   assert.equal(r.asks?.length, 2, 'the record carries the questions for the card');
   assert.ok(r.previews.includes('/srv/fff/review/w1/notes.png'), "a question's still is among the previews");
   const msg = heard(ben.id, '[needs you]')[0].text;
-  assert.match(msg, /Its card asks these 2 on the Waiting tab[\s\S]*Q1\. When should the update go live\?\n1\. As soon as it is built, with a Steam event \(Recommended\) - Ten builds reach players at once\.\n2\. Hold it: I pick the day\n\nQ2\. Should the vision speed-up go in\?\n1\. Put it in \(Recommended\)/);
+  assert.match(msg, /It asks these 2, one card each on the Waiting tab[\s\S]*Card 1 of 2: When should the update go live\?\n1\. As soon as it is built, with a Steam event \(Recommended\) - Ten builds reach players at once\.\n2\. Hold it: I pick the day\n\nCard 2 of 2: Should the vision speed-up go in\?\n1\. Put it in \(Recommended\)/);
   // A click on the card sends the answer as typed words would (shared/questionCard.ts answerMessage); the orchestrator records
   // it with update_work in Ben's turn, and the worker resumes with it.
   const answer = answersText(r.asks!, ['As soon as it is built, with a Steam event', 'Put it in']);
@@ -929,6 +929,56 @@ test('w1868: two questions on one request, the first answered: the second can st
   assert.ok(store.work.get('w1')!.needsYou!.answered);
   assert.match(wakeOf(agents, id)!.note, /Frame look, verbatim[\s\S]*Station strip: "The whole strip comes up over the window"/);
   // Nothing of this test fires after it ends.
+  agents.cancelWake(id);
+});
+
+test('w6925: two questions, a card each: a short "Yes" on card 2 answers question 2 alone, card 2 again answers nothing, a copy of card 2 is refused, and the worker resumes on the last answer with both', async (t) => {
+  const env = await setupOnMachine(t);
+  const { store, sessions, agents, dispatcher, chat, call, heard } = env;
+  const loth = chat(LOTH).info;
+  await call(loth, 'request_work', { title: 'Stacked windows show the back text', brief: 'Fix the see-through frames and the covered Hide button.' });
+  const started = await call(dispatcher().info, 'start_agent', { sandbox: 'pc/alpha', prompt: 'Do it', title: 'w1: frames', work_id: 'w1' });
+  const id = /Started agent (\w+)/.exec(started.text)![1];
+  const info = store.sessions.get(id)!;
+  await firstTurn(info);
+  const h = env.machines.hooks!.handlersFor(info, store.machines.get('pc')!);
+  await h.waiting_on_person!({ who: 'Lothsahn', what: 'Pick the frame look and what comes up over the strip', questions: [FRAME_Q, STRIP_Q], after: 'I build the picked look.' });
+  sessions.events.emit('turnEnd', sessions.get(id), 'Stills published.\n\nw1: still open: waiting on Lothsahn to pick the frame look and the strip');
+  await until('Lothsahn hears it', () => heard(loth.id, '[needs you]').length >= 1);
+  // The relay lists them one card each and says how to record each answer.
+  const msg = heard(loth.id, '[needs you]')[0].text;
+  assert.match(msg, /It asks these 2, one card each on the Waiting tab/);
+  assert.match(msg, /Card 1 of 2: How solid should a window frame be[\s\S]*Card 2 of 2: When a window covers the Station strip/);
+  assert.match(msg, /the card's number as answers_question \(w6925\)/);
+
+  // A copy of card 2 with ask_person is refused (w6813 holds across the split cards): the card is on the tab already.
+  await until('that turn ends', () => chat(LOTH).info.status === 'idle');
+  const copy = await call(loth, 'ask_person', { ...STRIP_Q, request: 'w1' });
+  assert.match(copy.text, /Not asked: Lothsahn already has this as a card/);
+
+  // "Yes" quotes no answer: without the number it would answer both. With it, question 2 alone.
+  chat(LOTH).lastFrom = 'human';
+  const first = await call(loth, 'update_work', { id: 'w1', note: 'Yes', answers_question: 2 });
+  assert.match(first.text, /answers question 2 of the 2 in its \[needs you\] \(w1868\); question 1 still waits/);
+  assert.deepEqual(store.work.get('w1')!.needsYou!.answeredAsks, [1]);
+  assert.equal(store.work.get('w1')!.needsYou!.answered, undefined);
+  assert.equal(agents.workLive().get('w1')?.state, 'waiting', 'still Waiting on input');
+  assert.equal(wakeOf(agents, id), undefined);
+
+  // Card 2 again: nothing more is answered, and nothing resumes.
+  chat(LOTH).lastFrom = 'human';
+  const again = await call(loth, 'update_work', { id: 'w1', note: 'No', answers_question: 2 });
+  assert.match(again.text, /answers nothing more: question 2 of the 2 in its \[needs you\] was already answered \(w6925\); question 1 still waits on its card/);
+  assert.equal(store.work.get('w1')!.needsYou!.answered, undefined);
+  assert.equal(agents.workLive().get('w1')?.state, 'waiting');
+
+  // The last card: the wait clears, and the worker resumes with every answer.
+  chat(LOTH).lastFrom = 'human';
+  const last = await call(loth, 'update_work', { id: 'w1', note: 'Yes', answers_question: 1 });
+  assert.match(last.text, /answers the \[needs you\] question/);
+  assert.ok(store.work.get('w1')!.needsYou!.answered);
+  assert.notEqual(agents.workLive().get('w1')?.state, 'waiting');
+  assert.match(wakeOf(agents, id)!.note, /Yes[\s\S]*No[\s\S]*Yes/);
   agents.cancelWake(id);
 });
 

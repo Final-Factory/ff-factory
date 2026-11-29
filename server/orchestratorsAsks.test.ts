@@ -1740,3 +1740,32 @@ test('w5341: a pair leg here is sent one level up while its other leg holds a Un
   store.putMachine({ ...store.machines.get('other')!, sandboxes: [{ ...beta, unity: { ...beta.unity, state: 'stopped' } }] });
   assert.deepEqual(agents.benchPriorities('pc')[a.id], { priority: 'normal', requests: ['w1'] });
 });
+
+test('w6925: the dispatcher\'s two questions are a card each: the first answer keeps the request a question, Waiting on input; the last clears it', async (t) => {
+  const { store, dispatcher, chat, call, heard } = setup(t);
+  const loth = chat(LOTH).info;
+  await call(loth, 'request_work', { title: 'Far space past 20k', brief: 'Investigate what far space contains.' });
+  await until('the dispatcher hears it', () => heard(dispatcher().info.id, '[work request] w1').length === 1);
+  const questions = [
+    { question: 'What should far space contain?', options: [{ label: 'Add asteroids to Deep Space', recommended: true }, { label: 'Leave it as it is' }] },
+    { question: 'Push the map edge out too?', options: [{ label: 'Yes', recommended: true }, { label: 'No' }] },
+  ];
+  const asked = await call(dispatcher().info, 'decide_work', { id: 'w1', action: 'ask', note: 'Two picks for far space.', questions });
+  assert.equal(asked.isError, false, asked.text);
+  await until('lothsahn has it', () => heard(loth.id, '[needs you]').length === 1);
+  await until('that turn ends', () => chat(LOTH).info.status === 'idle');
+  chat(LOTH).lastFrom = 'human';
+  const first = await call(loth, 'update_work', { id: 'w1', note: 'No', answers_question: 2 });
+  assert.equal(first.isError, false, first.text);
+  const w = store.work.get('w1')!;
+  assert.equal(w.status, 'question', 'still a question: one card is open');
+  assert.equal(w.question?.text, 'Two picks for far space.');
+  assert.deepEqual(w.needsYou?.answeredAsks, [1]);
+  assert.match((await call(dispatcher().info, 'list_work', { id: 'w1' })).text, /Waiting on input on Lothsahn/);
+  chat(LOTH).lastFrom = 'human';
+  await call(loth, 'update_work', { id: 'w1', note: 'Add asteroids to Deep Space', answers_question: 1 });
+  const done = store.work.get('w1')!;
+  assert.notEqual(done.status, 'question');
+  assert.equal(done.question, undefined);
+  assert.ok(done.needsYou?.answered);
+});

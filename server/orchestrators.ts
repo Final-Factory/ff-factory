@@ -81,7 +81,7 @@ import { reviewRootOf } from './reviewMedia.ts';
 import { visualAskCheck } from './visualAsk.ts';
 import { notesSettle, personNotes, relatedRequests, settledRefusal } from './priorDecisions.ts';
 import { alreadySent, asksSame, matchedAsk, needsYouDigestText, needsYouRecord, needsYouText, whoOf, workersNamedBy, type NeedsYouWait } from './needsYou.ts';
-import { asksAnsweredBy, asksWhatItAsks, onlyAsksBack, openAsksOf, sameAsk, WAIT_LINE_CHARS } from '../shared/waitSummary.ts';
+import { asksANoteAnswers, asksAnsweredBy, asksWhatItAsks, onlyAsksBack, openAsksOf, sameAsk, WAIT_LINE_CHARS } from '../shared/waitSummary.ts';
 import { holdsItsPlace, stoppedOffline } from '../shared/agentState.ts';
 import { displayName } from '../shared/labels.ts';
 import { permissionAccess, permissionWhat, type PermissionAccess } from '../shared/permissionAccess.ts';
@@ -261,7 +261,7 @@ interface HeldCall {
 }
 /** update_work's input (Agents' tool). */
 type HoldInput = { machine: string; action: 'hold' | 'lift'; except?: string[]; hours?: number; resumes?: 'running' | 'all' };
-type UpdateInput = { hold?: HoldInput; id: string; question_for?: string; already_asked?: boolean; note?: string; priority?: WorkPriority; close?: 'done' | 'cancelled'; reopen?: boolean; approve?: boolean; decline?: boolean; subjects?: string[]; ledger_read?: boolean; spend_read?: boolean; main_clone?: string | false; disk_cleanup?: string | false; when?: ConditionInput; words?: string; expires_days?: number; assign_to?: string; report?: ReportKind | false };
+type UpdateInput = { hold?: HoldInput; id: string; question_for?: string; already_asked?: boolean; note?: string; answers_question?: number; priority?: WorkPriority; close?: 'done' | 'cancelled'; reopen?: boolean; approve?: boolean; decline?: boolean; subjects?: string[]; ledger_read?: boolean; spend_read?: boolean; main_clone?: string | false; disk_cleanup?: string | false; when?: ConditionInput; words?: string; expires_days?: number; assign_to?: string; report?: ReportKind | false };
 
 /** Held calls kept per chat at most, and for how long. */
 const HELD_MAX = 10;
@@ -1460,11 +1460,11 @@ export class Orchestrators {
    * told whose question it would settle and names the worker (a note to every worker would leave the question open and
    * reach workers it is not for, the very misreading w2895 showed). With one worker it answers that worker, as before.
    */
-  private routeNote(w: WorkItem, by: Requester, note: string, forWho?: string[]): string {
+  private routeNote(w: WorkItem, by: Requester, note: string, forWho?: string[], question?: number): string {
     const r = w.needsYou!;
     const on = this.stillOn(w);
     const others = on.filter((id) => id !== r.worker);
-    if (!others.length) return this.answerNeedsYou(w, by, note, forWho);
+    if (!others.length) return this.answerNeedsYou(w, by, note, forWho, question);
     const words = (id: string) => {
       const s = this.store.sessions.get(id);
       return [s?.title, s?.lastResult, s?.waitingOn?.what, ...(s?.waitingOn?.asks ?? []).map((a) => a.question), ...(id === r.worker ? [r.question, r.report] : [])];
@@ -1475,7 +1475,7 @@ export class Orchestrators {
       return `names none of the ${ids.length} workers on ${w.id} (${ids.join(', ')}), so it was sent to none of them and answers nothing yet (w3117): it would settle worker ${r.worker ?? '?'}'s [needs you] question "${clip(r.question.replace(/\s+/g, ' '), 160)}". If it answers that, call update_work again naming ${r.worker ?? 'that worker'} (its session id or its PR); if it is for another worker, name that one`;
     }
     const out: string[] = [];
-    if (r.worker && named.includes(r.worker)) out.push(this.answerNeedsYou(w, by, note, forWho));
+    if (r.worker && named.includes(r.worker)) out.push(this.answerNeedsYou(w, by, note, forWho, question));
     else out.push(`not an answer to worker ${r.worker ?? '?'}'s [needs you] question, which still waits: the note names ${named.join(', ')} (w3117)`);
     for (const sid of named.filter((id) => id !== r.worker)) out.push(this.noteToWorker(w, by, note, sid));
     return out.join('; ');
@@ -1504,16 +1504,18 @@ It is for your part of the work, not an answer to another worker's question.`;
    * Its declaration ends with that message, and the alert clears. A dispatcher question with no worker goes to the
    * dispatcher as before. Returns the line for the request's log and the dispatcher's [work update].
    */
-  private answerNeedsYou(w: WorkItem, by: Requester, note: string, forWho?: string[]): string {
+  private answerNeedsYou(w: WorkItem, by: Requester, note: string, forWho?: string[], question?: number): string {
     const r = w.needsYou!;
     // w1868 (w1821): of several questions, a note that answers some of them (it quotes their answers) leaves the others on
     // the card, each with its own answered state; the worker resumes once all are answered, with every answer.
+    // w6925: each question is a card of its own, and its answer names its number (answers_question), so a short "Yes" on
+    // question 2 answers question 2 alone.
     const asks = r.asks ?? [];
     if (asks.length > 1) {
       const before = r.answeredAsks ?? [];
-      const open = asks.map((_, i) => i).filter((i) => !before.includes(i));
-      const hit = asksAnsweredBy(asks, note).filter((i) => open.includes(i));
-      if (hit.length && hit.length < open.length) {
+      const { hit, open } = asksANoteAnswers(r, note, question);
+      if (!hit.length) return `answers nothing more: question ${question} of the ${asks.length} in its [needs you] was already answered (w6925); question ${open.map((i) => i + 1).join(' and ')} still waits on ${open.length > 1 ? 'their cards' : 'its card'}, and the note is kept on the request`;
+      if (hit.length < open.length) {
         r.answeredAsks = [...before, ...hit].sort((a, b) => a - b);
         const left = open.filter((i) => !hit.includes(i));
         return `answers question ${hit.map((i) => i + 1).join(' and ')} of the ${asks.length} in its [needs you] (w1868); question ${left.map((i) => i + 1).join(' and ')} still waits on the card, and its worker resumes once ${left.length > 1 ? 'they are' : 'it is'} answered`;
@@ -3280,8 +3282,11 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       // "Hold w3155 until Ben says he's ready", relayed on a [needs you]) adds to it: before, it put the request back to `new`
       // with no question, so the w2217 bound offered it to the dispatcher again as undecided and it asked Ben again.
       const held = !keeps && !w.humanAsked && !!w.question && !w.flag;
+      // w6925 (lothsahn: "Do one option per card, for all my cards please"): a wait's questions are a card each, and an answer
+      // to some of them leaves the rest asked: the request stays Waiting on input, its question with it, until the last.
+      const partOnly = !held && !keeps && w.humanAsked && !!w.needsYou && !w.needsYou.answered && (w.needsYou.asks?.length ?? 0) > 1 && asksANoteAnswers(w.needsYou, note, input.answers_question).left.length > 0;
       if (held) what.push(`the question stays open: a note outside ${owner.displayName}'s own turn answers nothing, it waits on their answer`);
-      else {
+      else if (!partOnly) {
         if (w.status === 'question' && !keeps) w.status = 'new';
         // w3615: answered by someone it was not asked of (another requester): the asked people's cards about it go too.
         const settled = !keeps && w.humanAsked ? this.settleQuestion(w, owner.displayName, { except: owner, keepRecord: true }) : undefined;
@@ -3304,7 +3309,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       // w6813: the [needs you] it answers, taken before routeNote marks it answered: the cards that ask the same go too.
       const before = w.humanAsked && w.needsYou && !w.needsYou.answered && !keeps ? { ...w.needsYou } : undefined;
       // w1378: a person's own answer to a [needs you] question goes to the worker that waits on it.
-      if (w.humanAsked && w.needsYou && !w.needsYou.answered && !keeps) what.push(this.routeNote(w, owner, note, forOwner ? asked.map((r) => r.displayName) : undefined));
+      if (w.humanAsked && w.needsYou && !w.needsYou.answered && !keeps) what.push(this.routeNote(w, owner, note, forOwner ? asked.map((r) => r.displayName) : undefined, input.answers_question));
       // Only the questions this note answered (w1868: one of several leaves the rest open, and their cards with them).
       const left = w.needsYou && !w.needsYou.answered ? openAsksOf(w.needsYou) : [];
       const answeredNow = before ? openAsksOf(before).filter((q) => !left.includes(q)) : [];

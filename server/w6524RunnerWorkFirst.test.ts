@@ -66,11 +66,10 @@ async function first(root: string, o: { low?: boolean; settings?: Partial<Instal
 const runnerItems = (root: string, p: { items: { rule: string; path: string }[] }) => p.items.filter((i) => i.rule === 'ffu-runner-work').map((i) => rel(root, i.path));
 const warned = (root: string, p: { listed: { path: string; why: string }[] }) => p.listed.filter((l) => l.why.startsWith('warn-only (runnerFirstMode warn, w6524): the low first step would take ')).map((l) => rel(root, l.path));
 
-test('w6524: the default is warn: the low first step lists an idle runner\'s settled job folder and plans nothing', async (t) => {
+test('w6524: warn: the low first step lists an idle runner\'s settled job folder and plans nothing', async (t) => {
   const root = install(t);
   world(root, 2);
-  assert.equal(INSTALL_LEFTOVER_DEFAULTS.runnerFirstMode, 'warn');
-  const p = await first(root);
+  const p = await first(root, { settings: { runnerFirstMode: 'warn' } });
   assert.deepEqual(runnerItems(root, p), []);
   assert.deepEqual(warned(root, p), ['ffu-runners/r1/_work/ffu']);
   assert.match(p.listed.find((l) => l.why.includes('w6524'))!.why, /no job running, untouched for 15 min \(the disk is low\)/);
@@ -106,7 +105,7 @@ test('w6524: a first step that is not low, mode off, a runner running a job, or 
   }
 });
 
-test('w6524: a value that is not off, warn or on falls back to warn', () => {
-  assert.equal(installLeftoverSettings({ runnerFirstMode: 'yes' }).runnerFirstMode, 'warn');
-  assert.equal(installLeftoverSettings({ runnerFirstMode: 'on' }).runnerFirstMode, 'on');
+test('w6524: a value that is not off, warn or on falls back to the default (on since w6547)', () => {
+  assert.equal(installLeftoverSettings({ runnerFirstMode: 'yes' }).runnerFirstMode, INSTALL_LEFTOVER_DEFAULTS.runnerFirstMode);
+  assert.equal(installLeftoverSettings({ runnerFirstMode: 'warn' }).runnerFirstMode, 'warn');
 });
