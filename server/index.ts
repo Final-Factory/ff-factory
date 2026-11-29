@@ -2355,7 +2355,14 @@ route('POST', '/api/machines/([\\w-]+)/sandboxes/([\\w-]+)/unity', async (req, [
   return { note: await machines.unity(id, action, false, sb) };
 });
 
-route('GET', '/api/machines/([\\w-]+)/sandboxes/([\\w-]+)/unity-log', async (_r, [id, sb], url) => ({
+// w6993: a sandbox's every agent, the oldest first, for its own page's tabs (the page's state names only those at work).
+route('GET', '/api/machines/([\\w-]+)/sandboxes/([\\w-]+)/sessions', async (_r, [id, sb]) => {
+  const x = store.machines.get(id)?.sandboxes?.find((s) => s.id === sb);
+  if (!x) throw new HttpError(404, `no sandbox ${id}/${sb}`);
+  return { sessionIds: x.sessionIds };
+});
+
+route('GET', '/api/machines/([\\w-]+)/sandboxes/([\\w-]+)/unity-log',async (_r, [id, sb], url) => ({
   lines: (await machines.sandboxLog(id, sb, Math.min(5000, Number(url.searchParams.get('lines')) || 200))).split('\n'),
 }));
 
@@ -2982,10 +2989,20 @@ function hostForUser(h: HostStatus, user: string): HostStatus {
  * "1/3 sandboxes" counts in use as the agents' tools do and never works it out a second way.
  */
 function machineView(m: Machine): Machine {
-  if (!m.sandboxes?.length) return m;
+  // w6993 (lothsahn: "Isn't this a bunch of data the portal tracks and sends that can slow things down?"): a machine and each
+  // of its sandboxes name only their agents at work (Agents.agentIdsAtWork), not every agent they ever ran; a sandbox's page
+  // fetches its whole history (GET /api/machines/<id>/sandboxes/<sb>/sessions), and transcripts keep every session.
+  const atWork = (id: string) => {
+    const s = store.sessions.get(id);
+    return !!s && (s.kind === 'standing' || agents.agentAtWork(s, false));
+  };
+  if (!m.sandboxes?.length) return { ...m, sessionIds: m.sessionIds.filter(atWork) };
   // w6381: one claims pass for the machine's sandboxes (Agents.sandboxesFree), not one per sandbox.
   const free = agents.sandboxesFree(m.id, m.sandboxes);
-  return { ...m, sandboxes: m.sandboxes.map((sb, i) => ({ ...sb, free: free[i] })) };
+  const sandboxes = m.sandboxes.map((sb, i) => ({ ...sb, free: free[i], sessionIds: agents.agentIdsAtWork(sb) }));
+  const placed = new Set(sandboxes.flatMap((sb) => sb.sessionIds));
+  const inSandbox = new Set(m.sandboxes.flatMap((sb) => sb.sessionIds));
+  return { ...m, sandboxes, sessionIds: m.sessionIds.filter((id) => placed.has(id) || (!inSandbox.has(id) && atWork(id))) };
 }
 /**
  * What makes a sandbox free changes without a machine event (a worker's turn ends, a claim lapses, a bench lock goes):
