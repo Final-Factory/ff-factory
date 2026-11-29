@@ -115,6 +115,14 @@ open, else to nobody (started outside the gate: a person's own editor among them
 more; a sandbox counts its editor from the moment it is starting; each process outside the gate counts one. So
 "editors 4 of 3: 1 interactive, 3 batch" is the real load, and nothing more is granted while it is over.
 
+**Reading a kernel OOM report** (w6994). The kernel's process list names every Unity binary `Unity`, AssetImportWorkers
+included, and shows no command line, so three `Unity` rows are not three editors. An editor brings its own
+Unity.ILPP.Runner and UnityAutoQuitter; an AssetImportWorker is a smaller `Unity` (about 0.8 to 1.2 GB) with only its own
+UnityAutoQuitter, started after the editor. Count editors by the `ffw-unity-<sandbox>-*.scope` units the journal shows
+started and not yet ended, and the editor log's `Starting new worker id: N` lines. biscuit's OOM kill at 2026-11-26
+22:12Z listed three `Unity` rows (12.6 GB with swap): slot1's one editor and its two import workers, while its cap of 1
+was refusing slot2's editor ("editors 1 of 1: 1 interactive, 0 batch").
+
 **The gate.** An interactive editor goes through `unity start` as before; a start is refused while the machine is full
 or launches wait ahead of it, with the counts and who holds the slots (a restart keeps the slot its editor had, so a
 hung editor always comes back). Every other launch takes a slot through a mailbox the daemon arbitrates, the

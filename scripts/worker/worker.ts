@@ -44,8 +44,8 @@ import { daemonNodePinLine } from '../../shared/machineBaseline.ts';
 import { pathWithFirst, pinnedLfsDir, pinnedNode, placePinnedTools, toolsOnlyRoot, withoutGonePinned } from './unixTools.ts';
 import { leftoverAside, processesNaming, putOldInstallBack, setOldInstallAside } from './reinstallPosix.ts';
 import { helperDrift, helperDriftLine, helperHealSetting, readHealRecord, readHelperBaseline, unityEditors, type HelperHealSetting } from '../../machine/helperBaseline.ts';
-import { readMachineConfigReport } from '../../machine/machineConfig.ts';
-import { machineConfigUpdateLine } from '../../shared/machineConfig.ts';
+import { dropDaemonJsonBefore, keepDaemonJsonBefore, machineConfigOwnerProblem, readMachineConfigFile, readMachineConfigReport, writeMachineConfigFile } from '../../machine/machineConfig.ts';
+import { convergeDaemonConfig, machineConfigAfter, machineConfigMode, machineConfigPath, machineConfigUpdateLine, workerFenceOf, type MachineConfigConverge, type MachineConfigMode } from '../../shared/machineConfig.ts';
 import { NODE_GROUP, agentNodeDir, agentNodeExe, ensureAgentNode, ensureDaemonNode, firewallCheckScript, parseFirewallCheck } from '../../server/agentNode.ts';
 import { ensureDaemonPython } from '../../server/daemonPython.ts';
 import { ADMIN_PROBE_PS, aclArgs, adminFromProbe, authorizeIn, authorizedKeysFile, fetchPortalKey, hostnameFallback, keyBlob, parseKeyscan, registerSsh, revokeIn, tailnetNameOf, tailscaleCandidates } from './portalSsh.ts';
@@ -2304,6 +2304,8 @@ export interface UpdateFlags {
   slotFence?: 'off' | 'warn' | 'on';
   /** w6913: daemon.json helperHeal: on (unset) is the heal, an unattended update that finds the machine off the installer's helper baseline (firewall rules, slot config, the portal's key) makes them again in one administrator prompt, asked again after a decline only when something new is missing; warn only reports, on every update and tools run; off says nothing. */
   helperHeal?: 'off' | 'warn' | 'on';
+  /** w6949: daemon.json machineConfig: warn (unset) reports where daemon.json is off the machine config; enforce has every update take the file's chosen keys (docs/machine-config.md). */
+  machineConfig?: MachineConfigMode;
   /** The Dev Drive (w900): "on" makes one if the install has none; unset keeps the one it has (an update never makes one on its own). */
   devDrive?: 'on' | 'off';
   devDriveMaxGB?: number;
@@ -2533,6 +2535,13 @@ export function slotFenceFlag(v: string | undefined): 'off' | 'warn' | 'on' | un
 export function helperHealFlag(v: string | undefined): 'off' | 'warn' | 'on' | undefined {
   if (v === undefined) return undefined;
   if (v !== 'off' && v !== 'warn' && v !== 'on') throw new Error(`--helper-heal is off, warn or on, not "${v}"`);
+  return v;
+}
+
+/** `--machine-config warn|enforce` (w6949): anything else is refused, never guessed at. Exported for tests. */
+export function machineConfigFlag(v: string | undefined): MachineConfigMode | undefined {
+  if (v === undefined) return undefined;
+  if (v !== 'warn' && v !== 'enforce') throw new Error(`--machine-config is warn or enforce, not "${v}"`);
   return v;
 }
 
@@ -2953,6 +2962,7 @@ export async function update(root: string, f: UpdateFlags): Promise<boolean> {
   say(`FF Factory worker update of ${l.root} (machine ${m.machineId})`);
   say(`Before: daemon ${before.version ?? 'unknown'}; the portal sees it ${before.view?.online ? 'online' : 'offline'}${before.view?.agents.length ? `, ${before.view.agents.length} live agent(s): ${before.view.agents.map((a) => `${a.id}${a.sandbox ? ` in ${a.sandbox}` : ''}${a.midTurn ? ' (mid-turn)' : ''}`).join(', ')}` : ''}.`);
   let owner = f.owner;
+  let taskSid: string | undefined;
   if (isWin && elevated() && !owner) {
     // Elevated (an administrator's ssh session, w613: BEAST's): what the update makes goes to the task's own user, as
     // --owner does for the portal's ssh deploy, so the daemon's non-elevated git does not find Administrators' files.
@@ -2961,10 +2971,17 @@ export async function update(root: string, f: UpdateFlags): Promise<boolean> {
     const me = (await ps('reading this session\'s user', '[Security.Principal.WindowsIdentity]::GetCurrent().User.Value')).trim();
     if (who.sid && who.sid !== me) throw new Error(`the ${m.service} task runs as ${who.sid}, not this session's user ${me}: update from that user's session (ssh in as them), or pass --owner`);
     owner = who.owner;
+    taskSid = who.sid;
     say(`Elevated session: what the update makes goes to ${owner}, the user the ${m.service} task runs as.`);
   }
   const rel = (await exec('git', ['-C', l.repo, 'config', '--get', 'worktree.useRelativePaths'])).stdout.trim();
-  const o = planUpdate(l.root, m, config, token, { ...f, absoluteWorktrees: rel === 'false', ...(owner ? { owner } : {}) });
+  // w6949's enforce stage: the machine config's chosen keys over daemon.json's before the flags (so a flag still wins), or
+  // held with daemon.json as it was when the file cannot be trusted. A kept copy is only ever this update's.
+  dropDaemonJsonBefore(configFile);
+  const mc = await machineConfigBefore(config, f, m.machineId, { trustedSids: taskSid ? [taskSid] : [] });
+  for (const line of machineConfigBeforeLines(mc)) say(line);
+  if (mc.converge.changed.length) keepDaemonJsonBefore(configFile);
+  const o = planUpdate(l.root, m, mc.converge.daemon, token, { ...f, absoluteWorktrees: rel === 'false', ...(owner ? { owner } : {}) });
   if (f.workerFence) say(workerFenceLine(f.workerFence));
   if (f.workerCaps) say(`worker caps: ${f.workerCaps}`);
   if (f.transcriptLock) say(`transcript lock: ${f.transcriptLock}`);
@@ -2984,6 +3001,7 @@ export async function update(root: string, f: UpdateFlags): Promise<boolean> {
   if (f.editorGitPackages) say(`editor git packages: ${f.editorGitPackages}`);
   if (f.slotFence) say(`slot fence: ${f.slotFence}`);
   if (f.helperHeal) say(`helper heal: ${f.helperHeal}`);
+  if (f.machineConfig) say(`machine config: ${f.machineConfig}`);
   // Every prerequisite first (w629), before anything is fetched, stopped or restarted: m5's update over ssh found no
   // git-lfs, and its refused run still restarted the daemon and then reported the old one as current.
   say('Checking prerequisites (nothing changes until they all pass)...');
@@ -3030,6 +3048,11 @@ export async function update(root: string, f: UpdateFlags): Promise<boolean> {
   say(diff.length ? `Settings changed (daemon.json; everything else carried):\n${diff.map((d) => `  ${d}`).join('\n')}` : 'Settings: none changed (every setting carried).');
   say(`Credential: the machine's own (${path.basename(l.token)}), reused; nothing issued or printed.`);
   await helperBaselineReport(l, readManifest(l.root) ?? m, helperHealSetting(after.helperHeal));
+  // Only an update seen through writes the file: one the put-back undoes leaves it as it was, with the daemon.json kept.
+  if (ok) {
+    for (const line of machineConfigWrite(mc.file, mc.converge, after)) say(line);
+    dropDaemonJsonBefore(configFile);
+  }
   machineConfigSay(l);
   say(`${v.line}${view?.agents.length ? `; ${view.agents.length} live agent(s)` : ''}.`);
   if (!ok) say(`Its log: ${path.join(l.logs, 'daemon.log')}`);
@@ -3128,6 +3151,49 @@ async function helperDriftNow(l: Layout, m: Manifest, keyPlaced = false): Promis
   } catch {
     return undefined;
   }
+}
+
+/**
+ * w6949's enforce stage, before the update writes daemon.json: the file read, its owner checked (only when it would be
+ * acted on) and the converge step (shared/machineConfig.ts convergeDaemonConfig). The run's own --machine-config counts.
+ * Exported for tests.
+ */
+export async function machineConfigBefore(config: Record<string, unknown>, f: { machineConfig?: MachineConfigMode }, id: string, o: { file?: string; platform?: NodeJS.Platform; trustedSids?: string[] } = {}): Promise<{ file: string; converge: MachineConfigConverge }> {
+  const platform = o.platform ?? process.platform;
+  const file = o.file ?? machineConfigPath(platform, process.env, os.homedir());
+  const daemon = f.machineConfig ? { ...config, machineConfig: f.machineConfig } : config;
+  const read = readMachineConfigFile(file);
+  const fence = workerFenceOf(platform);
+  const acted = machineConfigMode(daemon.machineConfig) === 'enforce' && read.state === 'read' && daemon[fence.key] === fence.want;
+  const ownerProblem = acted ? await machineConfigOwnerProblem(file, { platform, trustedSids: o.trustedSids }) : undefined;
+  return { file, converge: convergeDaemonConfig({ daemon, id, platform, read, ownerProblem }) };
+}
+
+/** What the update says before it installs: what the file changed, or why it was held. Exported for tests. */
+export function machineConfigBeforeLines(mc: { file: string; converge: MachineConfigConverge }): string[] {
+  const c = mc.converge;
+  if (c.mode !== 'enforce') return [];
+  if (c.held) return [`WARNING: machine config (w6949, enforce): ${mc.file} not acted on: ${c.held}. daemon.json is kept as it was; fix or remove the file, or set machine_update machine_config warn.`];
+  const kept = (c.kept ?? []).map((x) => `Machine config (w6949, enforce): ${x}.`);
+  if (!c.changed.length) return [`Machine config (w6949, enforce): daemon.json already matches ${mc.file}${kept.length ? ' but for its fence' : ''}.`, ...kept];
+  return [`Machine config (w6949, enforce): daemon.json takes ${c.changed.length} value(s) from ${mc.file} (the daemon.json before is kept until the update is seen through):`, ...c.changed.map((x) => `  ${x}`), ...kept];
+}
+
+/**
+ * After the update wrote daemon.json, an enforcing run writes the file from it (seeding one where there was none), so a
+ * flag this run set is in the file and the next update keeps it. Held or warn: nothing is written. Exported for tests.
+ */
+export function machineConfigWrite(file: string, c: MachineConfigConverge, after: Record<string, unknown>): string[] {
+  if (c.mode !== 'enforce' || c.held || !c.base) return [];
+  const { config, secretOnly } = machineConfigAfter(c.base, after);
+  try {
+    writeMachineConfigFile(file, config);
+  } catch (e) {
+    return [`WARNING: machine config (w6949, enforce): ${file} was not written (${(e as Error).message.split(/\r?\n/)[0]}); daemon.json stays as the update wrote it.`];
+  }
+  const out = [`Machine config (w6949, enforce): ${file} written from daemon.json as the update left it.`];
+  if (secretOnly.length) out.push(`Machine config (w6949): ${secretOnly.join(', ')} hold(s) a secret-looking key, so they stay in daemon.json only (secrets never go in the file).`);
+  return out;
 }
 
 /**
@@ -3730,6 +3796,11 @@ const USAGE = `node scripts/worker/worker.ts <install|update|reinstall|uninstall
              on (the default) is the heal: an unattended update that finds it off makes them again in one administrator prompt on
              the PC's desktop, asked again after a decline only when something new is missing; off says nothing; daemon.json helperHeal;
              default: as daemon.json has it, on if it has none)
+            [--machine-config warn|enforce] (w6949: warn reports where daemon.json is off this machine's config file and changes
+             nothing; enforce has the update take the file's chosen keys first (a flag in the same run still wins) and write the
+             file back from daemon.json, only with the worker fence on and the file owned by an administrator, SYSTEM or the
+             task's user; a held file leaves daemon.json as it was; daemon.json machineConfig; send enforce only with a person's go;
+             default: as daemon.json has it, warn if it has none; docs/machine-config.md)
             [--runner-priority off|warn|enforce] (w6163, Windows: enforce sets the ffu CI runners' scheduled tasks to priority 4 and raises
              their listeners to Normal, warn only logs what it reads, the recovery, off stops it; daemon.json runnerPriority;
              default: as daemon.json has it, the daemon's own default if it has none)
@@ -3852,6 +3923,7 @@ export async function main(argv = process.argv.slice(2)) {
     const editorGitPackages = flags.has('editor-git-packages') ? editorGitPackagesFlag('') : editorGitPackagesFlag(opts['editor-git-packages']);
     const slotFence = flags.has('slot-fence') ? slotFenceFlag('') : slotFenceFlag(opts['slot-fence']);
     const helperHeal = flags.has('helper-heal') ? helperHealFlag('') : helperHealFlag(opts['helper-heal']);
+    const machineConfig = flags.has('machine-config') ? machineConfigFlag('') : machineConfigFlag(opts['machine-config']);
     // w6665: the helpers it adds are Windows' (firewall groups, player-slot file, administrators_authorized_keys).
     await update(opts.root, {
       maxSandboxes: opt('max-sandboxes'),
@@ -3882,6 +3954,7 @@ export async function main(argv = process.argv.slice(2)) {
       ...(editorGitPackages ? { editorGitPackages } : {}),
       ...(slotFence ? { slotFence } : {}),
       ...(helperHeal ? { helperHeal } : {}),
+      ...(machineConfig ? { machineConfig } : {}),
       ...devDriveFlags(opts, flags),
     });
   } else if (cmd === 'reinstall') {

@@ -9,6 +9,36 @@ The nightly run plays from its sandbox's pair since w1099; the nightly lab's own
 `--max-sandboxes N` makes the sandboxes' count and these N pairs together. The design and the inventory it rests on: [worker-root.md](worker-root.md). lothsahn's
 decisions of 2026-10-06 override it where they differ (listed at the end).
 
+## One build for every worker and every OS (w6996)
+
+lothsahn, 2026-11-29: "Stop building architecture specific fixes unless you're blocked on capability somehow. Make sure
+every worker change applies to all architectures and except for a slow rollout for safety, should eventually be on for all
+workers. We need to have our workers look as similar as possible." And: "Make sure this is in your rules for how the workers
+and portal is updated. If we run into a problem on one worker and solve it, it should be solved for all workers."
+
+This binds every change to workers, machines, the daemon, the installers (`install.ps1`, `install.sh`, `join.sh`), the
+updater (the update over the daemon's link, `ops_worker machine_update`), CI scripts and runner tooling:
+
+- **Built for Windows, macOS and Linux together**, in one pull request or one planned series. An OS is left out only when it
+  truly lacks the capability, and the PR says which capability and shows the evidence (the OS's docs, a probe's output, the
+  exact error). Where the mechanism differs by OS (Seatbelt, Landlock, a Windows job object or ACL), each OS gets its own
+  mechanism; the behaviour is the same.
+- **A staged rollout for safety is fine** (warn first, one machine first), and its plan ends with the change on for every
+  worker on every OS. No OS is left off, and no machine-specific switch is left on at the end: a per-machine setting used for
+  the rollout is removed, or set the same everywhere, by the plan's last step.
+- **Machines differ only in their config files**: sizing, in `machine.json` ([machine-config.md](machine-config.md)) and the
+  values the installer writes from it. Paths, gates, fences, tools and behaviour are the same code on every worker.
+- **A fix found on one machine is built into the shared code, the installer or the updater**, so every worker gets it on its
+  next update and a new machine gets it at install. It is never left as a hand fix on that machine (a command over ssh, a
+  file edited in place, a registry key or service setting set by hand) or a setting only that machine has. When a hand fix
+  was needed to get a machine working now, the same PR or a handed-up follow-up builds it in.
+
+A PR for any of these carries a `## Platforms` section: one line per OS (built and tested; built, tested by CI only; or left
+out, with the missing capability and its evidence), the rollout's stages ending "on for every worker", and, for a fix found
+on one machine, the shared change that gives it to every worker. The same question is on the evidence gate's merge
+checklist (ff-agents `evidence-gate`, `checklists/merge.md`). Misses it would have caught: ffu #1207 and #1224 (memory
+gates for CI runners, Linux only) and w5616's per-slot Claude Code home (ff-factory #1653, macOS and Linux only).
+
 ## The layout
 
 ```text
@@ -494,6 +524,10 @@ Then an admin tags the PC in the admin console (Machines, the PC, Edit ACL tags)
 turns off its key expiry, as for the machines added before.
 
 ### Updating
+
+**What an update carries is the same for every worker** (w6996, [the rule](#one-build-for-every-worker-and-every-os-w6996)):
+a problem solved on one machine is solved in the shared code, the installer or this update, so every worker gets it here; a
+setting only one machine has is sizing in its config file, or it is a rollout stage the plan ends.
 
 **A portal update does not need a worker update** (w605). The portal and the daemon are versioned by their protocol
 (`server/machineProtocol.ts`), not by commit: a daemon from another commit whose protocol the portal drives (7 and up
