@@ -2146,7 +2146,10 @@ export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'pre
         // Only what this run's steps addressed is noted (w6913 fifth review): a helper left out on purpose was never asked for.
         const after = (await helperDriftNow(l, m, true))?.filter(addressed);
         if (after && !after.length) clearHealRecord(l.root);
-        else noteHealDeclined(l.root, healNote(drift, after), after ? 'the administrator step ran, and these are still off after it' : 'the administrator step ran, and the machine could not be read after it');
+        else {
+          const note = healNote(drift, after);
+          noteHealDeclined(l.root, note.length ? note : ['unread'], after ? 'the administrator step ran, and these are still off after it' : 'the administrator step ran, and the machine could not be read after it');
+        }
         const existed = /^key-existed=(true|false)$/m.exec(text)?.[1];
         if (existed) keyExisted = existed === 'true';
         say(text.replace(/^key-existed=.*\n?/m, '').trim());
