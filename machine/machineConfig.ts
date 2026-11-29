@@ -248,8 +248,8 @@ export function writeMachineConfigFile(file: string, config: MachineConfig, o: {
   const dir = path.dirname(file);
   fs.mkdirSync(dir, { recursive: true, mode: 0o755 });
   const tmp = path.join(dir, `.machine.json.${process.pid}.tmp`);
-  fs.writeFileSync(tmp, text, { mode: 0o644 });
   try {
+    fs.writeFileSync(tmp, text, { mode: 0o644 });
     fs.renameSync(tmp, file);
   } catch (e) {
     fs.rmSync(tmp, { force: true });

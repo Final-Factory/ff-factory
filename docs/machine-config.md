@@ -138,7 +138,7 @@ into the file (never a worker). Stages, as above:
    Then it checks the file again at once and sends its report, which says why a write was not made (`writeError`). A write
    the daemon did not make is sent again at its next hello, or 10 minutes after the last send while it stays connected;
    one refused because the file changed since its check (an update's own write) is written once more by the daemon as
-   soon as its new check trusts the file. On Windows `%ProgramData%\FinalFactory` gives Users read and add-file but no
+   soon as its new check trusts the file, within 2 minutes. The portal remembers what it sent until a report shows it in the file: that report is its own write coming back, so a person who changes a value and back before it arrives keeps their last value. On Windows `%ProgramData%\FinalFactory` gives Users read and add-file but no
    delete-child (measured on BEAST, 2026-11-29), so a file an elevated update wrote could not be replaced by the daemon:
    the update gives the file to the task's user, with Modify on it (`machineConfigWrite`, as `giveTo` does).
    Values taken into config.json (activityPause, cleanup) are sent to the daemon at once, as set_app_config sends them.

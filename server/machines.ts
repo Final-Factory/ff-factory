@@ -726,6 +726,12 @@ export class MachineManager {
   setMachineAppConfig?: (id: string, key: 'personPlay' | 'activityPause' | 'cleanup', value: Record<string, unknown>) => void;
   /** w7002: each machine's last write sent to its file, so one its daemon did not make is sent again at most every 10 minutes. */
   private mcWrites = new Map<string, { json: string; at: number }>();
+  /**
+   * w7002 review 3: each machine's values sent to its file that no report has shown there yet (for 2 hours at most). When
+   * one shows, it is the portal's own write coming back, so it is the agreement: a person's later change is not then
+   * mistaken for the file's, which would undo it.
+   */
+  private mcSent = new Map<string, Map<string, { value: unknown; at: number }>>();
   /** w7002 review P2-1: a write not yet in the file is sent again after its 10 minutes while the machine stays connected. */
   private mcRetry = new Map<string, NodeJS.Timeout>();
   /** w7002: each enforcing machine's last pass (portalConfigSync), for list_machines. */
@@ -740,8 +746,21 @@ export class MachineManager {
   syncMachineConfig(m: Machine): boolean {
     const r = m.info?.machineConfig;
     if (!r || r.mode !== 'enforce' || r.trusted !== true || r.state !== 'ok' || !r.portal) return false;
+    // The portal's own writes the file now shows are the agreement (mcSent).
+    let base = m.machineConfigBase;
+    const sent = this.mcSent.get(m.id);
+    for (const [k, w] of sent ?? []) {
+      const fileValue = r.portal[k];
+      if (Date.now() - w.at > 2 * 3600_000) sent?.delete(k);
+      else if (w.value === null ? fileValue === undefined : samePortalValue(k, fileValue, w.value)) {
+        base = { ...(base ?? {}) };
+        if (w.value === null) delete base[k];
+        else base[k] = fileValue;
+        sent?.delete(k);
+      }
+    }
     // A root install's sandbox count is its installer's (adoptLayout, setRootSettings): it goes into the file, never back.
-    const s = portalConfigSync(r.portal, this.configValuesOf(m), m.machineConfigBase, { dropped: r.dropped, installOwned: m.root ? ['maxSandboxes'] : [] });
+    const s = portalConfigSync(r.portal, this.configValuesOf(m), base, { dropped: r.dropped, installOwned: m.root ? ['maxSandboxes'] : [] });
     const rec = m as unknown as Record<string, unknown>;
     let repool = false;
     for (const t of s.plan.take) {
@@ -768,16 +787,9 @@ export class MachineManager {
         }
       }
     }
-    // A take the portal could not hold (a default filled in again, a local machine's clean-up of none) did not move it: the
-    // portal's value is the agreement then, so it is not mistaken next time for a person's change that overwrites the
-    // file (w7002 re-review 2). The key stays as drift.
-    const now = this.configValuesOf(m);
-    for (const t of s.plan.take) {
-      if (!samePortalValue(t.key, now[t.key], t.to)) {
-        if (now[t.key] === undefined) delete s.base[t.key];
-        else s.base[t.key] = now[t.key];
-      }
-    }
+    // A take the portal could not hold as the file has it (personPlay's `who`, filled in by the config's defaults) keeps the
+    // file's value as the agreement, so the portal's next pass writes what it holds into the file once, and the two agree
+    // from then on (w7002 review 3; making the portal's value the agreement took it again on every report).
     if (s.plan.take.length) console.log(`machine config (w7002): ${m.id} took ${s.plan.take.map((t) => t.key).join(', ')} from its file`);
     m.machineConfigBase = s.base;
     this.store.putMachine(m);
@@ -788,6 +800,9 @@ export class MachineManager {
     const due = last && last.json === json ? last.at + 10 * 60_000 - Date.now() : 0;
     if (json !== '{}' && due <= 0 && this.links.has(m.id)) {
       this.mcWrites.set(m.id, { json, at: Date.now() });
+      const out = this.mcSent.get(m.id) ?? new Map<string, { value: unknown; at: number }>();
+      for (const [k, v] of Object.entries(s.write)) out.set(k, { value: v, at: Date.now() });
+      this.mcSent.set(m.id, out);
       this.post(m.id, { type: 'machine_config_portal', values: s.write }, false);
       console.log(`machine config (w7002): ${m.id}'s file gets the portal's ${Object.keys(s.write).join(', ')}`);
     } else if (json !== '{}' && this.links.has(m.id) && !this.mcRetry.has(m.id)) {

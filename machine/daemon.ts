@@ -3264,7 +3264,7 @@ export class Daemon {
     this.mcWriteError = why;
     // A file changed since its check (an update's own write lands after the daemon's hello check): written once more when
     // the check this starts trusts it, not ten minutes later at the portal's resend (w7002 re-review 3).
-    this.mcPendingWrite = why && !retried && /changed since its check/.test(why) ? values : undefined;
+    this.mcPendingWrite = why && !retried && /changed since its check/.test(why) ? { values, at: Date.now() } : undefined;
     log(why ? `machine config (w7002): the portal's ${Object.keys(values).join(', ')} not written into the file: ${why}` : `machine config (w7002): wrote the portal's ${Object.keys(values).join(', ')} into the file`);
     clearTimeout(this.mcTrustTimer);
     this.mcTrustTimer = undefined;
@@ -3277,8 +3277,11 @@ export class Daemon {
     }
   }
 
-  /** The portal's values a stale stamp refused, written once more after the next trusted check (writePortalConfig). */
-  private mcPendingWrite?: Record<string, unknown>;
+  /**
+   * The portal's values a stale stamp refused, written once more after the next trusted check (writePortalConfig), within
+   * 2 minutes only: a later one may be older than a person's next change, which the portal sends again itself (w7002 review 3).
+   */
+  private mcPendingWrite?: { values: Record<string, unknown>; at: number };
 
   /** w7002: the last trust check of the machine config file (machineConfigTrust), and whether one runs. */
   private mcTrust?: { held?: string; stamp: string };
@@ -3306,9 +3309,10 @@ export class Daemon {
       .finally(() => {
         this.mcTrustRunning = false;
         const pending = this.mcPendingWrite;
-        if (pending && again === undefined && this.mcTrust && !this.mcTrust.held && !this.stopped) {
+        if (pending && Date.now() - pending.at > 2 * 60_000) this.mcPendingWrite = undefined;
+        else if (pending && again === undefined && this.mcTrust && !this.mcTrust.held && !this.stopped) {
           this.mcPendingWrite = undefined;
-          this.writePortalConfig(pending, true);
+          this.writePortalConfig(pending.values, true);
           return;
         }
         if (again !== undefined && !this.stopped) {

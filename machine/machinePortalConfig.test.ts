@@ -383,20 +383,37 @@ test('w7002 enforce: an enforcing machine gets its portal values from its file, 
   ]);
   assert.equal(machineConfigLine(m.info!.machineConfig, machines.configValuesOf(m), {}, [], machines.mcSyncs.get('pc'))?.includes('the portal took from the file: maxUnity 3 -> 2'), true);
   const writes = () => sent.filter((x) => (x as { type: string }).type === 'machine_config_portal');
-  assert.deepEqual(writes(), [], 'the file holds every value the portal has');
+  assert.deepEqual(writes(), [], 'nothing written in the pass that took');
+  // personPlay's `who` comes from the config's defaults, so the portal cannot hold the file's value as it is: the file's stays
+  // the agreement and the portal's next pass writes its own into the file once (w7002 review 3), not a take every report.
+  const who = { ...file, personPlay: { enabled: true, graceMinutes: 5, who: 'Ben' } };
   // A person changes maxUnity on the portal: the daemon is told to write it into the file.
   machines.deployMachine({ id: 'pc', maxUnity: 1 });
   assert.equal(store.machines.get('pc')!.maxUnity, 1, "the person's value stays");
-  assert.deepEqual(writes(), [{ type: 'machine_config_portal', values: { maxUnity: 1 } }]);
+  assert.deepEqual(writes(), [{ type: 'machine_config_portal', values: { maxUnity: 1, personPlay: { enabled: true, graceMinutes: 5, who: 'Ben' } } }]);
   // The file's report still says 2 until the daemon wrote it: the portal keeps the person's 1 and does not resend at once.
   send(report({ ...file, maxUnity: 2 }, { trusted: true }));
   assert.equal(store.machines.get('pc')!.maxUnity, 1);
   assert.equal(writes().length, 1);
+  assert.equal(appConfig.filter((x) => (x as string[])[1] === 'personPlay').length, 1, 'personPlay taken once only');
   // Written: they agree, and a later change in the file alone is taken again.
-  send(report({ ...file, maxUnity: 1 }, { trusted: true }));
+  send(report({ ...who, maxUnity: 1 }, { trusted: true }));
   assert.equal(store.machines.get('pc')!.machineConfigBase?.maxUnity, 1);
-  send(report({ ...file, maxUnity: 2 }, { trusted: true }));
+  for (let i = 0; i < 3; i++) send(report({ ...who, maxUnity: 1 }, { trusted: true }));
+  assert.equal(appConfig.length, 3, 'nothing taken again once they agree');
+  assert.equal(writes().length, 1, 'nothing written again once they agree');
+  send(report({ ...who, maxUnity: 2 }, { trusted: true }));
   assert.equal(store.machines.get('pc')!.maxUnity, 2);
+  // A person changes it and back before the daemon's report shows the first write: that report is the portal's own write
+  // coming back, so the person's last value goes to the file instead of being undone (w7002 review 3, P1).
+  machines.deployMachine({ id: 'pc', maxUnity: 1 });
+  machines.deployMachine({ id: 'pc', maxUnity: 2 });
+  send(report({ ...who, maxUnity: 1 }, { trusted: true }));
+  assert.equal(store.machines.get('pc')!.maxUnity, 2, "the person's last value stays");
+  assert.deepEqual(writes().at(-1), { type: 'machine_config_portal', values: { maxUnity: 2 } });
+  send(report({ ...who, maxUnity: 2 }, { trusted: true }));
+  assert.equal(store.machines.get('pc')!.maxUnity, 2);
+  assert.equal(store.machines.get('pc')!.machineConfigBase?.maxUnity, 2);
   // A warn machine is only reported, as before.
   send(report({ maxSandboxes: 4, maxUnity: 3 }, { mode: 'warn' }));
   assert.equal(store.machines.get('pc')!.maxUnity, 2);
