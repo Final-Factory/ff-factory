@@ -81,7 +81,7 @@ import { FileTail, defaultEventsFile } from '../server/maxEvents.ts';
 import { OutsideWatch, outsideWatchFile, readOutsideWatch } from './outsideWatch.ts';
 import { copyTree, removeTree, run } from '../server/proc.ts';
 import { agentClaude, probeBaseline } from './baseline.ts';
-import { readMachineConfigReport } from './machineConfig.ts';
+import { machineConfigRecheckDelay, machineConfigTrust, readMachineConfigReport } from './machineConfig.ts';
 import type { MachineBaseline } from '../shared/machineBaseline.ts';
 import { workerCopier, type WorkerCopy } from './workerCopy.ts';
 import { probeReadFenceWin } from './readFenceWin.ts';
@@ -1374,7 +1374,8 @@ export class Daemon {
       now: () => Date.now(),
       platform: process.platform,
     });
-    // w3305: a gated machine's CI runners (LOAD_GATES: LothDesktop's ffu runners) take jobs only while its CPU has room
+    // w3305: a gated machine's CI runners take jobs only while its CPU has room. LOAD_GATES is empty since w7010 (no machine
+    // is gated): this keeps a person's hold (w5916) and resumes what an old gate left suspended.
     this.loadGate = new LoadGate({
       settings: real ? LOAD_GATES[cfg.id.toLowerCase()] : undefined,
       procs: real ? () => pd.procs() : async () => [],
@@ -2860,6 +2861,7 @@ export class Daemon {
     this.guard?.stop();
     this.cliScrub?.stop();
     clearTimeout(this.usageTimer);
+    clearTimeout(this.mcTrustTimer);
     for (const t of this.timers) clearInterval(t);
     this.readLog.stop();
     this.loopWatch?.stop();
@@ -3201,14 +3203,55 @@ export class Daemon {
     while (this.outbox.length && this.ws?.readyState === WebSocket.OPEN) this.ws.send(this.outbox.shift()!);
   }
 
-  /** w6949: the machine config report for the hello (machine/machineConfig.ts); a failed read says why, never throws. */
-  private machineConfigReport() {
+  /**
+   * w6949: the machine config report for the hello (machine/machineConfig.ts); a failed read says why, never throws. w7002:
+   * an enforcing one whose file is not checked yet (since this start, or since the file changed) starts the check, which
+   * sends the report again once it is done.
+   */
+  private machineConfigReport(recheck = true) {
     try {
-      return readMachineConfigReport({ configFile: this.cfg.configFile, root: this.cfg.root, home: HOME });
+      const r = readMachineConfigReport({ configFile: this.cfg.configFile, root: this.cfg.root, home: HOME, trust: this.mcTrust });
+      if (recheck && r.mode === 'enforce' && r.held === 'not checked yet') this.checkMachineConfigTrust();
+      return r;
     } catch (e) {
       log(`machine config (w6949): ${(e as Error).message}`);
       return undefined;
     }
+  }
+
+  /** w7002: the last trust check of the machine config file (machineConfigTrust), and whether one runs. */
+  private mcTrust?: { held?: string; stamp: string };
+  private mcTrustRunning = false;
+  /** Checks in a row that gave no verdict to keep (w7002 review S5): machineConfigRecheckDelay backs off on them. */
+  private mcTrustFailures = 0;
+  /** The one pending re-check (review 2): while it waits, a hello starts no other. */
+  private mcTrustTimer?: NodeJS.Timeout;
+
+  private checkMachineConfigTrust() {
+    if (this.mcTrustRunning || this.mcTrustTimer || this.stopped) return;
+    this.mcTrustRunning = true;
+    let again: number | undefined;
+    void machineConfigTrust({ configFile: this.cfg.configFile, id: this.cfg.id, home: HOME })
+      .then((t) => {
+        this.mcTrust = t;
+        const r = this.machineConfigReport(false);
+        if (r) this.send({ type: 'machine_config', machineConfig: r });
+        // A slow or failing owner check is not a verdict to keep; a file changed during the check is checked again.
+        const why = t.retry ? 'retry' : r?.held === 'not checked yet' ? 'changed' : undefined;
+        this.mcTrustFailures = why ? this.mcTrustFailures + 1 : 0;
+        again = machineConfigRecheckDelay(this.mcTrustFailures, why);
+      })
+      .catch((e) => log(`machine config (w7002): the trust check failed: ${(e as Error).message}`))
+      .finally(() => {
+        this.mcTrustRunning = false;
+        if (again !== undefined && !this.stopped) {
+          this.mcTrustTimer = setTimeout(() => {
+            this.mcTrustTimer = undefined;
+            this.checkMachineConfigTrust();
+          }, again);
+          this.mcTrustTimer.unref();
+        }
+      });
   }
 
   /** The OS and claude version probes of the last hello (w970): a reconnect within an hour reuses them. */
