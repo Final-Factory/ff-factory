@@ -9,8 +9,10 @@
  * commits on no remote branch). With `save` it then keeps that work where the new worker can fetch it, WITHOUT touching the
  * checkout: the uncommitted files go into a commit made through a separate index (the working tree, the index and HEAD stay
  * as they were), and the tip is pushed to `rescue/ffu-slot/<slot>-<session8>-<sha8>` (a slot) or
- * `rescue/move/<request>-<session8>-<sha8>` (anything else) and kept as a local branch of that name; a push that fails
- * publishes a git bundle of it instead. The temp folder's own files (stills, clips, reports, exports, scripts; not the clones,
+ * `rescue/move/<request>-<session8>-<sha8>` (anything else); a push that fails, or an origin not known to be private,
+ * publishes a git bundle of it instead. Nothing is written in the checkout's git folder (the sixth review of PR #1673, S-2):
+ * the snapshot's objects, the rescue ref and the bundle are in a bare repository in the daemon's scratch folder, which
+ * borrows the checkout's objects, and every git call is pinned to the checkout's own git folder and work tree (S-1). The temp folder's own files (stills, clips, reports, exports, scripts; not the clones,
  * caches or Claude Code's own folder) are packed into one .tar.gz and published as an attachment. Without `save` (the "warn"
  * stage, MoveRescueMode) it only reads: nothing is committed, pushed or published.
  *
@@ -37,6 +39,11 @@ export interface RescueTarget {
   label: string;
   /** Set for an ffu slot: the rescue branch is then rescue/ffu-slot/<slot>-... as the slot's own rescue (w5885) names it. */
   slot?: string;
+  /**
+   * An ffu slot's: the shared bare clone its worktree belongs to (the sixth review of PR #1673, S-1). A checkout whose `.git`
+   * is a file is read only when it is that clone's own worktrees/<id>, naming this checkout back.
+   */
+  commonDir?: string;
 }
 
 export interface MoveRescueDeps {
@@ -82,7 +89,18 @@ export interface MoveRescueDeps {
    * snapshot carries untracked files no secret scan has read and a push to a public repository cannot be taken back. Unset:
    * private only with `localOrigin` (tests).
    */
-  originPrivate?: (url: string) => Promise<boolean | undefined>;
+  originPrivate?: (url: string, timeoutMs: number) => Promise<boolean | undefined>;
+  /**
+   * The object folders a checkout may borrow from through objects/info/alternates: the machine's main clone's (a game
+   * sandbox is a slot repo, machine/slotRepo.ts). Any other alternate is refused (the sixth review of PR #1673, S-1): through
+   * it HEAD could name another repository's commits, and the bundle would carry them.
+   */
+  objectStores?: string[];
+  /**
+   * A folder of the daemon's own where a bundle that could not be published is kept (over the portal's limit, or its publish
+   * failed), since nothing is left in the checkout (S-2). Unset: it goes with the scratch folder.
+   */
+  keep?: string;
 }
 
 /** owner/repo of an https GitHub URL (remoteFor's form), or undefined. */
@@ -105,6 +123,8 @@ const SKIP_DIRS = new Set(['node_modules', 'target', 'library', '.cache', '__pyc
  * archive's name made the daemon overwrite the file it pointed at).
  */
 export const RESCUE_SCRATCH = '.ff-move-rescue';
+/** Beside it, the bundles that could not be published (the sixth review of PR #1673, S-2), named in the handover. */
+export const RESCUE_KEPT = '.ff-move-rescue-kept';
 
 /**
  * How long a rescue saves and publishes for (the second review, L3): the portal waits five minutes for it at "on", and a
@@ -368,20 +388,23 @@ const safeName = (s: string) => s.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+
  * commit-tree on HEAD. The copy keeps the index's stat cache (the w7016 review, M4): from read-tree alone `add -A` hashes
  * every tracked file again and runs the LFS filter on each, minutes in a game sandbox. It also keeps what was staged.
  */
-async function snapshotCommit(d: MoveRescueDeps, dir: string, label: string, branch: string | undefined): Promise<string> {
+async function snapshotCommit(d: MoveRescueDeps, dir: string, pin: Pinned, objects: NodeJS.ProcessEnv, label: string, branch: string | undefined): Promise<string> {
   const idx = path.join(d.scratch, `index-${safeName(d.session.slice(0, 8))}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
-  const env = { GIT_INDEX_FILE: idx };
+  // The new blobs and the commit go in the scratch repository's objects (S-2), the checkout's read through its alternates.
+  const env = { ...objects, GIT_INDEX_FILE: idx };
   const must = async (args: string[], what: string, e: NodeJS.ProcessEnv = env) => {
-    const r = await d.git(args, dir, e);
+    const r = await d.git(args, dir, { ...e, ...pin.env });
     if (r.code !== 0) throw new Error(`${what}: ${short(r.err) || `exit ${r.code}`}`);
     return r.out.trim();
   };
   try {
-    const real = (await d.git(['rev-parse', '--git-path', 'index'], dir, READ_ONLY_GIT)).out.trim();
+    // The index is the pinned git folder's own, never one it links to (S-1): a linked one is not copied, and read-tree
+    // starts the index from HEAD instead.
+    const real = path.join(pin.gitDir, 'index');
     let seeded = false;
     try {
-      if (real) {
-        fs.copyFileSync(path.resolve(dir, real), idx, fs.constants.COPYFILE_EXCL);
+      if (!isLink(real) && fs.lstatSync(real).isFile()) {
+        fs.copyFileSync(real, idx, fs.constants.COPYFILE_EXCL);
         seeded = true;
       }
     } catch {
@@ -474,8 +497,10 @@ export async function bundleBase(d: MoveRescueDeps, dir: string, ref: string, en
  */
 async function privateOnly(d: MoveRescueDeps, remote: { url: string; args: string[] }): Promise<{ url: string; args: string[] } | { error: string }> {
   let priv: boolean | undefined;
+  // The sixth review, S-3: the lookup ends with the rescue's time, at most 15 seconds.
+  const ms = Math.min(15_000, d.deadline ? d.deadline - Date.now() : 15_000);
   try {
-    priv = d.originPrivate ? await d.originPrivate(remote.url) : d.localOrigin === true;
+    priv = !d.originPrivate ? d.localOrigin === true : ms >= 1000 ? await d.originPrivate(remote.url, ms) : undefined;
   } catch {
     priv = undefined;
   }
@@ -483,9 +508,104 @@ async function privateOnly(d: MoveRescueDeps, remote: { url: string; args: strin
   return { error: `not pushed: its origin ${short(remote.url).slice(0, 120)} is ${priv === false ? 'a public repository' : 'not known to be private (GitHub did not say)'}, and a rescue commit holds files no secret scan has read, so the work goes only in a private bundle` };
 }
 
+/** A checkout's git folder and work tree as its layout has them, and the environment that pins git to them (pinCheckout). */
+export interface Pinned {
+  gitDir: string;
+  commonDir: string;
+  env: NodeJS.ProcessEnv;
+}
+
+const samePath = (a: string, b: string) => (process.platform === 'win32' || process.platform === 'darwin' ? a.toLowerCase() === b.toLowerCase() : a === b);
+const realOf = (p: string) => fs.realpathSync.native(p).replace(/[\\/]+$/, '');
+
+/**
+ * The sixth review of PR #1673, S-1: where a checkout's git folder and work tree are, from the folder's own layout, never from
+ * its config, and the environment (GIT_DIR, GIT_WORK_TREE, GIT_COMMON_DIR) that pins every rescue git call to them. git takes
+ * a repository's core.worktree even when it found `.git` by itself, and a `.git` file's gitdir and a worktree's commondir as
+ * they are written, so a worker that set one had the daemon's status and add -A read a folder of the worker's choosing (the
+ * daemon's secrets, a person's project) and push or publish its files. Refused, with why: a `.git` that is a link or leads
+ * elsewhere; a `.git` file unless it is `t.commonDir`'s own worktrees/<id> naming this checkout back; a git folder with a
+ * commondir file; object folders or packs that are links; and alternates other than `stores`, since through them HEAD could
+ * name another repository's commits and the bundle would carry them.
+ */
+export function pinCheckout(t: RescueTarget, stores: string[] = []): Pinned | { error: string } {
+  const no = (why: string) => ({ error: `not read: ${why}, so it may not be this checkout's own (the move rescue reads only a checkout's own git folder)` });
+  try {
+    const dir = path.resolve(t.dir);
+    const dot = path.join(dir, '.git');
+    if (isLink(dir)) return no(`${dir} leads elsewhere`);
+    const st = fs.lstatSync(dot);
+    if (st.isSymbolicLink() || leadsElsewhere(dot)) return no('its .git is a link');
+    let gitDir: string;
+    let commonDir: string;
+    if (st.isDirectory()) {
+      gitDir = commonDir = realOf(dot);
+    } else if (st.isFile()) {
+      if (!t.commonDir) return no('its .git is a file naming a git folder elsewhere, and only an ffu slot is a worktree');
+      const m = /^gitdir: *(.+?)\s*$/m.exec(fs.readFileSync(dot, 'utf8'));
+      if (!m) return no('its .git file names no git folder');
+      commonDir = realOf(t.commonDir);
+      const trees = path.join(commonDir, 'worktrees');
+      if (isLink(trees)) return no(`${trees} is a link`);
+      gitDir = realOf(path.resolve(dir, m[1]!));
+      if (!samePath(path.dirname(gitDir), trees)) return no(`its .git file names ${short(m[1]!).slice(0, 160)}, not a worktree of ${t.commonDir}`);
+      const back = fs.readFileSync(path.join(gitDir, 'gitdir'), 'utf8').trim();
+      if (!samePath(realOf(path.resolve(gitDir, back)), realOf(dot))) return no(`its worktree entry ${path.basename(gitDir)} names another checkout`);
+    } else return no('its .git is neither a folder nor a file');
+    if (gitDir === commonDir && fs.existsSync(path.join(gitDir, 'commondir'))) return no('its git folder names another repository (commondir)');
+    const objects = path.join(commonDir, 'objects');
+    for (const p of [objects, path.join(objects, 'pack'), path.join(objects, 'info')]) if (fs.existsSync(p) && isLink(p)) return no(`its ${path.relative(commonDir, p)} is a link`);
+    for (const e of fs.readdirSync(objects, { withFileTypes: true })) if (e.isSymbolicLink() || (e.isDirectory() && leadsElsewhere(path.join(objects, e.name)))) return no(`its objects/${e.name} is a link`);
+    const pack = path.join(objects, 'pack');
+    if (fs.existsSync(pack)) for (const e of fs.readdirSync(pack, { withFileTypes: true })) if (e.isSymbolicLink() || !e.isFile() || leadsElsewhere(path.join(pack, e.name))) return no(`its objects/pack/${e.name} is a link or not a file`);
+    const alt = path.join(objects, 'info', 'alternates');
+    if (fs.existsSync(alt)) {
+      const ok = stores.flatMap((s) => {
+        try {
+          return [realOf(s)];
+        } catch {
+          return [];
+        }
+      });
+      for (const l of fs.readFileSync(alt, 'utf8').split(/\r?\n/).map((x) => x.trim()).filter((x) => x && !x.startsWith('#'))) {
+        let r: string;
+        try {
+          r = realOf(path.resolve(objects, l));
+        } catch {
+          return no(`it borrows objects from ${short(l).slice(0, 160)}, which is not there`);
+        }
+        if (!ok.some((s) => samePath(s, r))) return no(`it borrows objects from ${short(l).slice(0, 160)}, not from this machine's main clone`);
+      }
+    }
+    return { gitDir, commonDir, env: { GIT_DIR: gitDir, GIT_WORK_TREE: dir, ...(gitDir !== commonDir ? { GIT_COMMON_DIR: commonDir } : {}) } };
+  } catch (e) {
+    return no(`its git folder could not be read (${short((e as Error).message)})`);
+  }
+}
+
+/**
+ * A bare repository of the daemon's own in the scratch folder (the sixth review of PR #1673, S-2) that borrows the checkout's
+ * objects: the snapshot's objects are written there, and the rescue ref and the bundle are made there, so nothing is written
+ * in the checkout's git folder, where a worker's planted link (a junction at .git/logs/refs/heads/rescue) had git write a
+ * reflog in a folder of the worker's choosing.
+ */
+async function scratchRepo(d: MoveRescueDeps, pin: Pinned): Promise<string> {
+  const repo = path.join(d.scratch, `repo-${safeName(d.session.slice(0, 8))}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.git`);
+  const r = await d.git(['init', '--bare', '-q', repo], d.scratch);
+  if (r.code !== 0) throw new Error(`git init: ${short(r.err) || `exit ${r.code}`}`);
+  if (fs.existsSync(path.join(repo, 'reftable')) || !fs.existsSync(path.join(repo, 'refs'))) throw new Error('git init made a repository without loose refs, which the rescue writes');
+  fs.mkdirSync(path.join(repo, 'objects', 'info'), { recursive: true });
+  fs.writeFileSync(path.join(repo, 'objects', 'info', 'alternates'), `${path.join(pin.commonDir, 'objects').replace(/\\/g, '/')}\n`, { flag: 'wx' });
+  return repo;
+}
+
 /** Read one checkout and, with `save`, keep its work on a rescue branch (pushed, else as a published bundle). */
 export async function rescueCheckout(d: MoveRescueDeps, t: RescueTarget): Promise<MoveRescueCheckout> {
-  const s = await surveyCheckout(d.git, t.dir);
+  const pin = pinCheckout(t, d.objectStores);
+  if ('error' in pin) return { label: t.label, dirty: 0, unpushed: 0, error: pin.error };
+  // Every call in the checkout is pinned to its own git folder and work tree (S-1).
+  const dp: MoveRescueDeps = { ...d, git: (args, cwd, env) => d.git(args, cwd, { ...env, ...pin.env }) };
+  const s = await surveyCheckout(dp.git, t.dir);
   const base: MoveRescueCheckout = { label: t.label, ...(s.branch ? { branch: s.branch } : {}), ...(s.head ? { head: s.head } : {}), dirty: s.dirty, unpushed: s.unpushed, ...(s.error ? { error: s.error } : {}) };
   if (s.error || !s.head || (!s.dirty && !s.unpushed) || !d.save) return base;
   // The second review, L4: a checkout another worker took during the rescue is left to it.
@@ -493,48 +613,72 @@ export async function rescueCheckout(d: MoveRescueDeps, t: RescueTarget): Promis
   if (taken) return { ...base, error: taken };
   if (d.deadline && Date.now() > d.deadline) return { ...base, error: 'not saved: the rescue ran out of its time first' };
   try {
-    const sha = s.dirty ? await snapshotCommit(d, t.dir, t.label, s.branch) : s.head;
+    const repo = await scratchRepo(d, pin);
+    const objects = { GIT_OBJECT_DIRECTORY: path.join(repo, 'objects') };
+    const sha = s.dirty ? await snapshotCommit(d, t.dir, pin, objects, t.label, s.branch) : s.head;
     // The third review, L4: asked again once the snapshot is made, just before anything is written or pushed.
     const takenNow = d.stillOurs?.(t);
     if (takenNow) return { ...base, error: takenNow };
     const who = safeName(d.session.slice(0, 8));
     const ref = t.slot ? `rescue/ffu-slot/${t.slot}-${who}-${sha.slice(0, 8)}` : `rescue/move/${safeName(d.request)}-${who}-${sha.slice(0, 8)}`;
-    const br = await d.git(['branch', '-f', ref, sha], t.dir);
-    if (br.code !== 0) throw new Error(`git branch: ${short(br.err)}`);
     const out: MoveRescueCheckout = { ...base, rescue: { ref, sha, pushed: false } };
     // No hooks folder of its own (the second review, H1: one in the scratch folder, which the moved worker can write, ran a
     // planted hook with the token). Every git call here goes through the fence (server/safeGit.ts), whose core.hooksPath is
     // FF Factory's server/gitHooks: no hook of the clone's own runs (the w7016 review, M5), and git-lfs's pre-push there
-    // pushes the LFS files the branch needs, wherever its .gitattributes say so (the second review, L2).
-    const env = { ...NO_PROMPT, ...d.pushEnv };
-    const found = await remoteFor(d, t.dir);
+    // pushes the LFS files the branch needs, wherever its .gitattributes say so (the second review, L2). The commit is
+    // pushed by its id from the checkout, which reads the scratch repository's objects: no ref of the checkout's is written.
+    const env = { ...NO_PROMPT, ...d.pushEnv, ...objects };
+    const found = await remoteFor(dp, t.dir);
     const remote = 'url' in found ? await privateOnly(d, found) : found;
-    const push = 'url' in remote ? await d.git([...remote.args, 'push', '--quiet', remote.url, `refs/heads/${ref}:refs/heads/${ref}`], t.dir, env) : undefined;
+    const push = 'url' in remote ? await dp.git([...remote.args, 'push', '--quiet', remote.url, `${sha}:refs/heads/${ref}`], t.dir, env) : undefined;
     if (push?.code === 0) {
       out.rescue!.pushed = true;
       return out;
     }
     out.rescue!.error = push ? short(push.err) || `git push exit ${push.code}` : (remote as { error: string }).error;
-    // Not on origin: a bundle of what origin lacks goes as an attachment.
+    // Not on origin: a bundle of what origin lacks goes as an attachment, made in the scratch repository from the ref and
+    // the checkout's refs/remotes/origin/* copied there.
+    const baseArgs = await bundleBase(dp, t.dir, sha, env);
+    const fe = await dp.git(['for-each-ref', '--format=%(objectname) %(refname:lstrip=2)', 'refs/remotes/origin'], t.dir, READ_ONLY_GIT);
+    const copied = (fe.code === 0 ? fe.out.split('\n') : [])
+      .map((l) => l.trim().split(' '))
+      .filter((p): p is [string, string] => p.length === 2 && /^[0-9a-f]{40,64}$/.test(p[0]!) && /^origin\/[^\s\0]+$/.test(p[1]!))
+      .map(([h, n]) => `${h} refs/remotes/${n}`);
+    fs.writeFileSync(path.join(repo, 'packed-refs'), [...copied, `${sha} refs/heads/${ref}`].sort((a, b) => (a.slice(a.indexOf(' ')) < b.slice(b.indexOf(' ')) ? -1 : 1)).join('\n') + '\n', { flag: 'wx' });
     const file = path.join(d.scratch, `${safeName(ref)}.bundle`);
-    const bundle = await d.git(['bundle', 'create', file, ref, ...(await bundleBase(d, t.dir, ref, env))], t.dir);
+    const bundle = await d.git(['bundle', 'create', file, `refs/heads/${ref}`, ...baseArgs], repo, { GIT_DIR: repo });
     if (bundle.code !== 0) {
       out.rescue!.error += `; the bundle failed too: ${short(bundle.err)}`;
       return out;
     }
     const size = fs.statSync(file).size;
     if (d.maxBytes && size > d.maxBytes) {
-      out.rescue!.error += `; its bundle (${Math.round(size / 1024 / 1024)} MB) is over the portal's attachment limit, so it is only on this computer, as local branch ${ref}`;
+      out.rescue!.error += `; its bundle (${Math.round(size / 1024 / 1024)} MB) is over the portal's attachment limit${keepBundle(d, file)}`;
       return out;
     }
     try {
       out.rescue!.bundle = await d.publish(file, `${safeName(ref)}.bundle`);
     } catch (e) {
-      out.rescue!.error += `; publishing its bundle failed: ${short((e as Error).message)}`;
+      out.rescue!.error += `; publishing its bundle failed: ${short((e as Error).message)}${keepBundle(d, file)}`;
     }
     return out;
   } catch (e) {
     return { ...base, error: short((e as Error).message) };
+  }
+}
+
+/** Move a bundle that could not be published to `d.keep`, and say where it is (S-2: nothing is left in the checkout). */
+function keepBundle(d: MoveRescueDeps, file: string): string {
+  if (!d.keep) return ', and it was not kept';
+  try {
+    const bad = scratchProblem(d.keep);
+    if (bad) return `, and it was not kept: ${bad}`;
+    const to = path.join(d.keep, path.basename(file));
+    if (fs.existsSync(to) || isLink(to)) return `, and it was not kept: ${to} is there already`;
+    fs.renameSync(file, to);
+    return `, so it is kept on this computer only, at ${to}`;
+  } catch (e) {
+    return `, and it was not kept: ${short((e as Error).message)}`;
   }
 }
 

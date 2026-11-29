@@ -126,7 +126,7 @@ export function rescueText(r: MoveRescueReport, machine: string): string {
     const on = `${machine} ${c.label}${c.branch ? ` (on ${c.branch})` : ''}`;
     if (c.rescue?.pushed) parts.push(`${on} had ${what}: saved and pushed as branch ${c.rescue.ref} (${c.rescue.sha.slice(0, 10)}); \`git fetch origin ${c.rescue.ref}\` and check it out or cherry-pick it${c.rescue.error ? ` (${c.rescue.error})` : ''}`);
     else if (c.rescue?.bundle) parts.push(`${on} had ${what}: its push failed (${c.rescue.error ?? 'no reason given'}), so it is in git bundle ${c.rescue.bundle} (fetch_attachment, then \`git fetch <file> ${c.rescue.ref}\`)`);
-    else if (c.rescue) parts.push(`${on} had ${what}: kept as local branch ${c.rescue.ref} on ${machine} only (${c.rescue.error ?? 'not pushed'})`);
+    else if (c.rescue) parts.push(`${on} had ${what}: saved as ${c.rescue.ref} (${c.rescue.sha.slice(0, 10)}) but neither pushed nor published (${c.rescue.error ?? 'not pushed'})`);
     else if (c.error) parts.push(`${on} had ${what}, and the rescue could not save it (${c.error})`);
     else parts.push(`${on} has ${what}, not saved (the move rescue only reads on ${machine} for now)`);
   }

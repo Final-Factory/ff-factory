@@ -3353,7 +3353,18 @@ LothDesktop and Beast, not just when BEAST is full").
       and for any other, or when GitHub does not answer, the work goes only in the bundle, a portal attachment. That is safer
       than leaving only the untracked files out, since a token pasted into a tracked file would leak the same way; the
       bundle has no LFS objects, but the game and ffu repositories are private and still get the push. Mutation check for
-      these: 9 of 9.
+      these: 9 of 9. The sixth fresh review (w7074, on PR #1673) failed it again. git takes a repository's own
+      `core.worktree` (and a `.git` file's gitdir) even when it found `.git` by itself, so a worker that pointed its clone's
+      worktree at another folder had the daemon commit that folder's files and push or publish them (S-1, measured on BEAST).
+      Every rescue git call is now pinned with GIT_DIR, GIT_WORK_TREE and GIT_COMMON_DIR to the checkout's git folder as its
+      layout has it (`pinCheckout`). A checkout is not read when its `.git` is a link, when its `.git` file is not an ffu
+      slot's own worktree of the shared clone naming it back, when an object folder or pack is a link, or when it borrows
+      objects from anywhere but the main clone. The rescue also wrote its branch, and so a reflog, in the checkout's git
+      folder, where a planted junction sent the reflog elsewhere (S-2). It now writes nothing there: the snapshot's objects,
+      the rescue ref and the bundle are in a bare repository in the daemon's scratch folder that borrows the checkout's
+      objects, the push sends the commit by its id, and a bundle that cannot be published is kept in the daemon's
+      `.ff-move-rescue-kept` folder, named in the handover. The private lookup ends with the rescue's time (S-3). Mutation
+      check for these: 9 of 10; the one missed, a `.git` that is a link, is refused on Linux by the next check too.
 - **Urgent and frantic work keeps its sandbox between turns, and its resume never sits Queued** (w5260, lothsahn: "A
   worker blocked on CI keeps its sandbox, or at least gets it back first. While a frantic or urgent worker is between turns,
   its sandbox is not given to lower-priority work"). On 2026-11-23 w5186 (frantic, the Build 63 release waited on it) ended

@@ -117,8 +117,8 @@ import { movedRequestsOf, type SessionOwner } from '../server/resumable.ts';
 import { LeftoverReaper, answerProcsAsk, installLeftoversShim, readEnvs, readLeases, realInspect, type LeftoverDeps } from './leftovers.ts';
 import { POLL_MS as PROCS_POLL_MS, ProcsBroker, procsMailbox } from './procsBroker.ts';
 import { installPrShim } from './prFlow.ts';
-import { FFU_SLOTS_DEFAULT_MAX, installFfuSlotShim, readFfuSlotsReport, readSlotState, runFfuSlotSweep, slotCheckout } from './ffuSlots.ts';
-import { clonesIn, githubRepoOf, RESCUE_BUDGET_MS, RESCUE_SCRATCH, rescueTimeouts, runMoveRescue, MOVE_RESCUE_HELLO, type RescueTarget } from './moveRescue.ts';
+import { FFU_SLOTS_DEFAULT_MAX, installFfuSlotShim, readFfuSlotsReport, readSlotState, runFfuSlotSweep, slotCheckout, slotsBase } from './ffuSlots.ts';
+import { clonesIn, githubRepoOf, RESCUE_BUDGET_MS, RESCUE_KEPT, RESCUE_SCRATCH, rescueTimeouts, runMoveRescue, MOVE_RESCUE_HELLO, type RescueTarget } from './moveRescue.ts';
 import type { MoveRescueReport } from '../server/moveRescue.ts';
 import { FfuSlotAutoSweep } from './ffuSlotAutoSweep.ts';
 import { agentNodePathDir, shimNode } from '../server/agentNode.ts';
@@ -2056,7 +2056,7 @@ export class Daemon {
     const targets: RescueTarget[] = [];
     const notes: string[] = [];
     const state = root ? readSlotState(root) : { slots: [] };
-    if (root) for (const s of state.slots) if (s.holder === msg.session || s.freedFrom === msg.session) targets.push({ dir: slotCheckout(root, s.id), label: `ffu ${s.id}`, slot: s.id });
+    if (root) for (const s of state.slots) if (s.holder === msg.session || s.freedFrom === msg.session) targets.push({ dir: slotCheckout(root, s.id), label: `ffu ${s.id}`, slot: s.id, commonDir: path.join(slotsBase(root), 'repo') });
     const sb = msg.sandbox ? this.pool.list().find((x) => x.id === msg.sandbox) : undefined;
     // The w7016 review, H1: a sandbox another worker runs in now, or one on another branch than the moved worker's, is not
     // this worker's to read: its files are that worker's. (The portal sends no sandbox another worker holds, running or not.)
@@ -2080,6 +2080,10 @@ export class Daemon {
       ...(temp ? { tempDir: temp } : {}),
       scratch,
       deadline,
+      // The sixth review of PR #1673, S-1: a game sandbox borrows the main clone's objects, and no other's.
+      objectStores: [path.join(this.cfg.repoPath, '.git', 'objects'), path.join(this.cfg.repoPath, 'objects')],
+      // S-2: a bundle that could not be published is kept here, since nothing is left in the checkout.
+      keep: path.join(appDirOfConfig(this.cfg), RESCUE_KEPT),
       // The second review, L4: a sandbox or slot another worker took during the rescue is not saved as this one's.
       stillOurs: (t) => {
         if (t.slot && root) {
@@ -2111,12 +2115,12 @@ export class Daemon {
       ...(msg.githubToken ? { pushEnv: githubNetEnv(msg.githubToken) } : {}),
       ...(msg.maxBytes ? { maxBytes: msg.maxBytes } : {}),
       // The fifth review of PR #1673, L-D: only a repository GitHub says is private is pushed to (moveRescue.ts privateOnly).
-      originPrivate: async (url) => {
+      originPrivate: async (url, timeoutMs) => {
         const r = githubRepoOf(url);
         if (!r) return undefined;
         const res = await fetch(`https://api.github.com/repos/${r.owner}/${r.repo}`, {
           headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'ff-factory-move-rescue', ...(msg.githubToken ? { Authorization: `Bearer ${msg.githubToken}` } : {}) },
-          signal: AbortSignal.timeout(15_000),
+          signal: AbortSignal.timeout(timeoutMs),
         });
         if (!res.ok) return undefined;
         const p = ((await res.json()) as { private?: unknown }).private;

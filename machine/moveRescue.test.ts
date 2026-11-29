@@ -698,3 +698,164 @@ test('w6998, the fifth review L-D: only an origin GitHub says is private is push
   assert.deepEqual(pushes, []);
   fs.rmSync(root, { recursive: true, force: true });
 });
+
+test('w6998, the sixth review of PR #1673, S-1: a checkout\'s own core.worktree does not point the rescue at another folder', async () => {
+  const { root, origin, clone } = setup();
+  const outside = path.join(root, 'daemon-secrets');
+  fs.mkdirSync(outside);
+  fs.writeFileSync(path.join(outside, 'token.json'), 'FAKE-SECRET-w6998\n');
+  git(clone, 'config', 'core.worktree', outside);
+  fs.writeFileSync(path.join(clone, 'a.txt'), 'two\n');
+  for (const over of [{}, { localOrigin: false, originPrivate: async () => false }] as Partial<MoveRescueDeps>[]) {
+    const d = deps(root, { targets: [{ dir: clone, label: 'sandbox agent4' }], ...over, scratch: path.join(root, `scratch-${Object.keys(over).length}`) });
+    const c = (await runMoveRescue(d)).checkouts[0]!;
+    assert.equal(c.dirty, 1, 'only the checkout\'s own a.txt');
+    const sha = c.rescue!.sha;
+    const from = c.rescue?.pushed ? origin : (() => {
+      const fresh = path.join(root, 'fresh');
+      git(root, 'init', '-q', fresh);
+      git(fresh, 'fetch', '-q', d.published[0]!, `${c.rescue!.ref}:got`);
+      return fresh;
+    })();
+    const files = git(from, 'ls-tree', '-r', '--name-only', sha).split('\n');
+    assert.deepEqual(files.sort(), ['.gitignore', 'a.txt']);
+    assert.equal(git(from, 'show', `${sha}:a.txt`), 'two');
+  }
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('w6998, the sixth review of PR #1673, S-1: a .git file naming another repository is not read, and that repository gets nothing', async () => {
+  const { root, clone: victim } = setup();
+  fs.writeFileSync(path.join(victim, 'b.txt'), 'victim\n');
+  git(victim, 'add', 'b.txt');
+  git(victim, 'commit', '-q', '-m', 'victim only');
+  const evil = path.join(root, 'evil');
+  fs.mkdirSync(evil);
+  fs.writeFileSync(path.join(evil, '.git'), `gitdir: ${path.join(victim, '.git')}\n`);
+  fs.writeFileSync(path.join(evil, 'x.txt'), 'x\n');
+  const evil2 = path.join(root, 'evil2');
+  fs.mkdirSync(evil2);
+  dirLink(path.join(victim, '.git'), path.join(evil2, '.git'));
+  fs.writeFileSync(path.join(evil2, 'x.txt'), 'x\n');
+  const refs = git(victim, 'for-each-ref');
+  const objs = git(victim, 'count-objects', '-v');
+  // Not even with a commonDir: the victim's .git is no worktree of it.
+  for (const t of [{ dir: evil, label: 'sandbox evil' }, { dir: evil, label: 'ffu slot3', slot: 'slot3', commonDir: path.join(victim, '.git') }, { dir: evil2, label: 'sandbox evil2' }]) {
+    const d = deps(root, { targets: [t] });
+    const c = (await runMoveRescue(d)).checkouts[0]!;
+    assert.match(c.error ?? '', /^not read: /, t.label);
+    assert.equal(c.rescue, undefined);
+    assert.deepEqual(d.published, []);
+  }
+  assert.equal(git(victim, 'for-each-ref'), refs);
+  assert.equal(git(victim, 'count-objects', '-v'), objs);
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('w6998, the sixth review of PR #1673, S-1: an ffu slot\'s worktree of its shared clone is read; one of another clone is not', async () => {
+  const { root, origin } = setup();
+  const shared = path.join(root, 'repo');
+  git(root, 'clone', '--bare', '-q', origin, shared);
+  const wt = path.join(root, 'slot3', 'ffu');
+  git(shared, 'worktree', 'add', '-q', '--detach', wt, 'work');
+  fs.writeFileSync(path.join(wt, 'a.txt'), 'slot\n');
+  const other = path.join(root, 'other.git');
+  git(root, 'clone', '--bare', '-q', origin, other);
+  const bad = deps(root, { targets: [{ dir: wt, label: 'ffu slot3', slot: 'slot3', commonDir: other }] });
+  assert.match((await runMoveRescue(bad)).checkouts[0]!.error ?? '', /^not read: its \.git file names .*not a worktree of/);
+  const none = deps(root, { targets: [{ dir: wt, label: 'ffu slot3', slot: 'slot3' }] });
+  assert.match((await runMoveRescue(none)).checkouts[0]!.error ?? '', /^not read: .*only an ffu slot is a worktree/);
+  const d = deps(root, { targets: [{ dir: wt, label: 'ffu slot3', slot: 'slot3', commonDir: shared }] });
+  const c = (await runMoveRescue(d)).checkouts[0]!;
+  assert.equal(c.error, undefined);
+  assert.equal(c.rescue?.pushed, true);
+  assert.match(c.rescue!.ref, /^rescue\/ffu-slot\/slot3-abcdef12-/);
+  assert.equal(git(origin, 'show', `${c.rescue!.ref}:a.txt`), 'slot');
+  // Nothing written in the shared clone either (S-2).
+  assert.equal(git(shared, 'for-each-ref', 'refs/heads/rescue'), '');
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('w6998, the sixth review of PR #1673, S-1: alternates other than the main clone\'s, and linked object folders, are refused', async () => {
+  const { root, clone } = setup();
+  const { root: root2, clone: store } = setup();
+  fs.writeFileSync(path.join(clone, 'a.txt'), 'two\n');
+  fs.writeFileSync(path.join(clone, '.git', 'objects', 'info', 'alternates'), `${path.join(store, '.git', 'objects').replace(/\\/g, '/')}\n`);
+  const refused = deps(root, { targets: [{ dir: clone, label: 'sandbox slot2' }] });
+  assert.match((await runMoveRescue(refused)).checkouts[0]!.error ?? '', /^not read: it borrows objects from .*not from this machine's main clone/);
+  const allowed = deps(root, { targets: [{ dir: clone, label: 'sandbox slot2' }], objectStores: [path.join(store, '.git', 'objects')], scratch: path.join(root, 'scratch2') });
+  const c = (await runMoveRescue(allowed)).checkouts[0]!;
+  assert.equal(c.error, undefined);
+  assert.equal(c.rescue?.pushed, true);
+  fs.rmSync(path.join(clone, '.git', 'objects', 'info', 'alternates'));
+  // A loose-object folder linked to another repository's.
+  const name = fs.readdirSync(path.join(store, '.git', 'objects')).find((n) => /^[0-9a-f]{2}$/.test(n))!;
+  fs.rmSync(path.join(clone, '.git', 'objects', name), { recursive: true, force: true });
+  dirLink(path.join(store, '.git', 'objects', name), path.join(clone, '.git', 'objects', name));
+  const linked = deps(root, { targets: [{ dir: clone, label: 'sandbox slot2' }], scratch: path.join(root, 'scratch3') });
+  assert.match((await runMoveRescue(linked)).checkouts[0]!.error ?? '', new RegExp(`^not read: its objects/${name} is a link`));
+  fs.rmSync(root, { recursive: true, force: true });
+  fs.rmSync(root2, { recursive: true, force: true });
+});
+
+test('w6998, the sixth review of PR #1673, S-2: nothing is written in the checkout\'s git folder, even through a planted link', async () => {
+  const { root, clone } = setup();
+  fs.writeFileSync(path.join(clone, 'b.txt'), 'b\n');
+  git(clone, 'add', 'b.txt');
+  git(clone, 'commit', '-q', '-m', 'local only');
+  fs.writeFileSync(path.join(clone, 'c.txt'), 'uncommitted\n');
+  git(clone, 'remote', 'set-url', 'origin', path.join(root, 'missing.git'));
+  const elsewhere = path.join(root, 'elsewhere');
+  fs.mkdirSync(elsewhere);
+  fs.mkdirSync(path.join(clone, '.git', 'logs', 'refs', 'heads'), { recursive: true });
+  dirLink(elsewhere, path.join(clone, '.git', 'logs', 'refs', 'heads', 'rescue'));
+  const objs = git(clone, 'count-objects', '-v');
+  const refs = git(clone, 'for-each-ref');
+  const d = deps(root, { targets: [{ dir: clone, label: 'sandbox agent4' }] });
+  const c = (await runMoveRescue(d)).checkouts[0]!;
+  assert.equal(c.rescue?.pushed, false);
+  assert.equal(c.rescue?.bundle, 'att_000000000001');
+  assert.deepEqual(fs.readdirSync(elsewhere), [], 'no reflog through the link');
+  assert.equal(git(clone, 'for-each-ref'), refs, 'no rescue ref in the checkout');
+  assert.equal(git(clone, 'count-objects', '-v'), objs, 'no object written in the checkout');
+  // The bundle still carries the commit and the uncommitted file.
+  const fresh = path.join(root, 'fresh');
+  git(root, 'clone', '-q', path.join(root, 'origin.git'), fresh);
+  git(fresh, 'fetch', '-q', d.published[0]!, `${c.rescue!.ref}:got`);
+  assert.equal(git(fresh, 'show', 'got:c.txt'), 'uncommitted');
+  assert.equal(git(fresh, 'show', 'got~1:b.txt'), 'b');
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('w6998, the sixth review of PR #1673, S-2: a bundle over the portal\'s limit is kept in the daemon\'s folder and named', async () => {
+  const { root, clone } = setup();
+  fs.writeFileSync(path.join(clone, 'a.txt'), 'two\n');
+  git(clone, 'remote', 'set-url', 'origin', path.join(root, 'missing.git'));
+  const keep = path.join(root, 'kept');
+  const d = deps(root, { targets: [{ dir: clone, label: 'sandbox agent4' }], maxBytes: 1, keep });
+  const c = (await runMoveRescue(d)).checkouts[0]!;
+  assert.equal(c.rescue?.bundle, undefined);
+  assert.match(c.rescue?.error ?? '', /over the portal's attachment limit, so it is kept on this computer only, at /);
+  const kept = fs.readdirSync(keep);
+  assert.equal(kept.length, 1);
+  assert.ok(c.rescue!.error!.includes(path.join(keep, kept[0]!)));
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('w6998, the sixth review of PR #1673, S-3: the private lookup ends with the rescue\'s time', async () => {
+  const { root, clone } = setup();
+  fs.writeFileSync(path.join(clone, 'a.txt'), 'two\n');
+  git(clone, 'remote', 'set-url', 'origin', 'https://github.com/Final-Factory/ff-factory.git');
+  const asked: number[] = [];
+  const d = deps(root, {
+    targets: [{ dir: clone, label: 'sandbox agent4' }],
+    localOrigin: false,
+    deadline: Date.now() + 8000,
+    originPrivate: async (_url, ms) => (asked.push(ms), false),
+    git: async (args, cwd, env) => (args.includes('ls-remote') ? { code: 1, out: '', err: '' } : runGit(args, cwd, env)),
+  });
+  await runMoveRescue(d);
+  assert.equal(asked.length, 1);
+  assert.ok(asked[0]! <= 8000 && asked[0]! > 1000, String(asked[0]));
+  fs.rmSync(root, { recursive: true, force: true });
+});
