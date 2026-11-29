@@ -534,8 +534,15 @@ test("tools.sh ff_place_agent_python: a dry or no-place run moves and removes no
   assert.match(r.out, /put at/);
   assert.equal(fs.readFileSync(path.join(dir, '.ff-pinned'), 'utf8').trim(), v, 'marked as the installer\'s');
   for (const n of left) assert.ok(!fs.existsSync(path.join(daemon, n)), `${n} is cleared`);
-  if (psWorks) assert.ok(!fs.existsSync(other), 'the other version the installer placed goes');
-  else assert.match(r.out, /in use by a running process/, 'with ps refused, it counts as in use and stays');
+  if (psWorks) {
+    // Agents run it from their own PATH, which ps does not show (w7110 review): retired first, removed a grace later.
+    assert.ok(fs.existsSync(other) && /^\d+$/.test(fs.readFileSync(path.join(other, '.ff-retired'), 'utf8').trim()), 'the other version is retired, not removed');
+    assert.match(r.out, /is retired/);
+    fs.writeFileSync(path.join(other, '.ff-retired'), `${Math.floor(Date.now() / 1000) - 8 * 86400}\n`);
+    const later = place(root, { TMPDIR: tmp }, 'ff_place_agent_python');
+    assert.equal(later.rc, 0, later.out);
+    assert.ok(!fs.existsSync(other), 'removed once its grace is over');
+  } else assert.match(r.out, /in use by a running process/, 'with ps refused, it counts as in use and stays');
   assert.ok(fs.existsSync(notOurs), 'a folder the installer did not mark stays');
   const kept = place(root, { TMPDIR: tmp }, 'ff_place_agent_python');
   assert.equal(kept.rc, 0, kept.out);

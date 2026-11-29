@@ -141,7 +141,7 @@ import { applyDaemonTmpdir, systemTempDir } from './daemonTemp.ts';
 import { DROPIN_NAME, RunnerUnits, findRunnerUnits, readUnitHeals, runnerTempDir, writeUnitHeals } from './runnerUnits.ts';
 import { RunnerEnv, runnerEnvOps, runnerEnvTempDir, sameRoot, wantedEnv, withEnv } from './runnerEnv.ts';
 import { moveOps } from './runnerMove.ts';
-import { type HealMark, runnerHealMode } from './runnerHeal.ts';
+import { type HealMark, runnerEnvHealLine, runnerHealMode } from './runnerHeal.ts';
 import { RunnerPlace, readRegistration, runnerPlaceMode, type PlaceState } from './runnerPlace.ts';
 import { LOOK_EVERY_MS as LICENSE_LOOK_EVERY_MS, LicenseHeal, licenseHealMode, realLicenseHealDeps } from './licenseHeal.ts';
 import { HOOK_FILES, HookRefresh, gitBlobId, hookRefreshMode, rawLogBlobs, readText, writeTextAtomic, type HookSource } from './hookRefresh.ts';
@@ -1386,6 +1386,8 @@ export class Daemon {
     // w6861 (w6900's review): the mode is said at start, so a person sees the switch took (any value but "warn" enforces)
     log(runnerFirstModeLine(cfg));
     const ownerMode: unknown = cfg.runnerOwnership;
+    // w7013: the runner environment heal's mode, said at start on every OS (it reads daemon.json again at every look)
+    log(runnerEnvHealLine(cfg.runnerEnvHeal));
     log(`runner ownership: ${ownerMode === 'warn' ? 'warn (daemon.json runnerOwnership)' : 'enforce'}${ownerMode !== undefined && ownerMode !== 'warn' && ownerMode !== 'enforce' ? ` (daemon.json runnerOwnership ${JSON.stringify(ownerMode)} is neither "warn" nor "enforce")` : ''} (w6861)`);
     const owners = new RunnerOwnership(
       { workerRoot: cfg.root, platform: process.platform, listed: Array.isArray(cfg.ownRunners) ? cfg.ownRunners.filter((x): x is string => typeof x === 'string') : [], mainInstall: () => readInstall(cfg.root) },
@@ -3279,7 +3281,7 @@ export class Daemon {
     if (this.baselineRereading || this.ws?.readyState !== WebSocket.OPEN) return;
     this.baselineRereading = true;
     try {
-      const baseline = await probeBaseline({ run, cfg: this.cfg as unknown as Record<string, unknown>, root: this.cfg.root, appDir: appDirOfConfig(this.cfg), home: HOME, claude: this.agentClaude(), helperWaitMs: 120_000, helpers });
+      const baseline = await probeBaseline({ run, cfg: this.cfg as unknown as Record<string, unknown>, root: this.cfg.root, appDir: appDirOfConfig(this.cfg), home: HOME, claude: this.agentClaude(), agentPython: this.agentPythonDir() ?? null, helperWaitMs: 120_000, helpers });
       if (baseline.flags['install.helpers'] === 'pending') return;
       if (this.helloProbes) this.helloProbes = { ...this.helloProbes, baseline };
       this.resentBaseline = { at: Date.now(), baseline };
@@ -3511,7 +3513,7 @@ export class Daemon {
       const [osv, claude, baseline] = await Promise.all([
         process.platform === 'darwin' ? run('sw_vers', ['-productVersion'], { timeoutMs: 5000 }) : Promise.resolve({ code: -1, stdout: '', stderr: '' }),
         run(agentClaude(this.agentClaude()), ['--version'], { timeoutMs: 15000 }),
-        probeBaseline({ run, cfg: this.cfg as unknown as Record<string, unknown>, root: this.cfg.root, appDir: appDirOfConfig(this.cfg), home: HOME, claude: this.agentClaude() }).catch((e: Error) => {
+        probeBaseline({ run, cfg: this.cfg as unknown as Record<string, unknown>, root: this.cfg.root, appDir: appDirOfConfig(this.cfg), home: HOME, claude: this.agentClaude(), agentPython: this.agentPythonDir() ?? null }).catch((e: Error) => {
           log(`machine baseline (w6603): ${e.message}`);
           return undefined;
         }),

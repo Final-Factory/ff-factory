@@ -333,6 +333,8 @@ the daemon log. Tests: `server/w5999RunnerEnv.test.ts`, `server/w5263RunnerUnits
 
 Set it with `ops_worker machine_update runner_env_heal off|warn|enforce` (installer `--runner-env-heal`, install.ps1
 `-RunnerEnvHeal`), every OS; unset carries what daemon.json has. `enforce` only with lothsahn's go; `warn` is the way back.
+The daemon says the mode at start, on every OS: `runner env heal: enforce (w7013)` (or `off`, `warn`; an unset or unknown
+value is named and counts as `warn`), beside `runner ownership:`. The heal still reads daemon.json at every look.
 
 ### The runners' ci-park hook copies stay fresh (w6847)
 
