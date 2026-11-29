@@ -1,6 +1,6 @@
 /**
  * The installer's elevated half (w7032, w7036): runs the administrator steps. It imports only node's own modules,
- * elevatedCheck.ts and portalSsh.ts, so that the elevated launch (elevatedRoute.ts) can copy it, with node.exe and the
+ * elevatedCheck.ts, portalSsh.ts and the read log's readLogTask.ts and csHelper.ts (w6599), all in ELEVATED_CODE, so that the elevated launch (elevatedRoute.ts) can copy it, with node.exe and the
  * scripts the steps run, into a folder only Administrators can write, check each copy's SHA-256 against the hash the
  * caller put on the elevated command line, and run it from there (`node <copy>\scripts\worker\elevatedRun.ts --steps ...`).
  * worker.ts's `elevated` command runs the same code from the checkout (the route before w7036, and its recovery).
@@ -14,6 +14,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { checkMode, checkSteps, readStepsFile, stepsFromBytes, type CheckMode, type ElevatedStep } from './elevatedCheck.ts';
 import { aclArgs, authorizeIn, authorizedKeysFile, revokeIn } from './portalSsh.ts';
+import { csHelper } from '../../machine/csHelper.ts';
+import { elevatedTools, installReadLogTask, removeReadLogTask, stepEnv, systemDirectory, systemRun } from './readLogTask.ts';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
@@ -25,9 +27,9 @@ export function systemExe(rel: string, platform: NodeJS.Platform = process.platf
 const POWERSHELL = 'WindowsPowerShell\\v1.0\\powershell.exe';
 
 type Ran = { code: number | null; stdout: string; stderr: string };
-function run(cmd: string, args: string[], timeoutMs?: number): Promise<Ran> {
+function run(cmd: string, args: string[], timeoutMs?: number, env?: NodeJS.ProcessEnv): Promise<Ran> {
   return new Promise((resolve) => {
-    const child = spawn(cmd, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(cmd, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], ...(env ? { env } : {}) });
     let stdout = '';
     let stderr = '';
     const timer = timeoutMs ? setTimeout(() => child.kill(), timeoutMs) : undefined;
@@ -77,6 +79,8 @@ export async function runElevatedSteps(steps: ElevatedStep[], log: string, o: { 
         const r = await run(systemExe(POWERSHELL), s.args, 30 * 60_000);
         note((r.stdout || '').trim());
         if (r.code !== 0) throw new Error(`devdrive.ps1 exited ${r.code}: ${((r.stdout.split('\n').find((x) => x.startsWith('FAILED:')) ?? r.stderr) || r.stdout).trim().slice(-500)}`);
+      } else if (s.kind === 'read-log-task') {
+        await readLogStep(s, note);
       } else {
         note(`The portal's ssh key: removed ${revokeIn(s.file, s.blob)} line(s) from ${s.file}.`);
       }
@@ -85,6 +89,33 @@ export async function runElevatedSteps(steps: ElevatedStep[], log: string, o: { 
   } catch (e) {
     note(`FAILED: ${(e as Error).message}`);
     return 1;
+  }
+}
+
+/**
+ * w6599: the read log's helper, run as SYSTEM from an admin-only folder (readLogTask.ts). Warn only, so never fatal: a step
+ * that fails says so and the install or update carries on (the daemon then runs its own child, and the next elevated update
+ * tries again). Its programs are PowerShell and schtasks by their System32 paths, found from the kernel32.dll Windows loaded
+ * (w7044 N4), each with stepEnv's environment, made from that folder alone, never this process's (w7075: the account's
+ * HKCU\Environment reaches an elevated process, and its COR_PROFILER_PATH loaded a DLL into PowerShell). The helper's
+ * source is the one beside this file (w7008 F2): in the protected copy (w7036), the checked copy. `d` is for tests.
+ */
+export async function readLogStep(s: Extract<ElevatedStep, { kind: 'read-log-task' }>, note: (line: string) => void, d: { here?: string; sys?: string; spawnRun?: typeof run } = {}): Promise<void> {
+  const here = d.here ?? HERE;
+  const spawnRun = d.spawnRun ?? run;
+  try {
+    const sys = d.sys ?? systemDirectory();
+    if (!sys) throw new Error('could not find the System32 folder Windows loaded kernel32.dll from');
+    const tools = elevatedTools(sys);
+    const env = stepEnv(sys);
+    const exec = systemRun(sys, (cmd, args) => spawnRun(cmd, args, 120_000, env));
+    const lines =
+      s.action === 'add'
+        ? await installReadLogTask({ source: path.join(here, '..', '..', 'machine', 'winReadLog.cs'), sid: s.sid!, run: exec, env, build: (dir, source) => csHelper(dir, source, 'ffreadlog', "the read log's elevated helper", note, tools.powershell, env) })
+        : await removeReadLogTask({ run: exec });
+    for (const x of lines) note(x);
+  } catch (e) {
+    note(`WARNING: the read log's elevated helper (w6599) was not set up: ${(e as Error).message}. The read log stays warn only; the daemon tries its own helper, and the next install or elevated update tries this again.`);
   }
 }
 

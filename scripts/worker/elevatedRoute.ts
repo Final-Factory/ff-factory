@@ -33,6 +33,11 @@ export const ELEVATED_CODE = [
   'scripts/worker/elevatedRun.ts',
   'scripts/worker/elevatedCheck.ts',
   'scripts/worker/portalSsh.ts',
+  // w6599: the read log step (its code imports only node's modules and these; readLogTask.test.ts)
+  'scripts/worker/readLogTask.ts',
+  'machine/readLogNames.ts',
+  'machine/csHelper.ts',
+  'machine/winReadLog.cs',
   'scripts/worker/firewall.ps1',
   'scripts/worker/devdrive.ps1',
   'scripts/privileged/devdrive-lib.ps1',

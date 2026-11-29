@@ -26,6 +26,7 @@
 # --shared-lock off|warn|on (w5615) clones the tool caches per slot and has the daemon install and launch players; on makes the shared ones read-only to workers;
 # --host-restage warn|on (w6305) has the daemon end an idle agent adopted across a sharedLock switch between turns (on) or only log it (warn);
 # --long-runs off|warn|on (w6367) sets the long-run route (machine/longRuns.ts) that starts a sanctioned long run (the nightly) outside its worker's agent host: on starts it, warn (the default) logs and refuses, off refuses;
+# --runner-env-heal off|warn|enforce (w7013) sets daemon.json runnerEnvHeal: enforce restarts an idle runner whose live temp environment differs from what the daemon wrote, once per value; warn (the default) only logs it; off looks at nothing;
 # --live-run-guard off|warn (w6378) sets whether the daemon logs a WARNING when a sandbox trim, release or delete would hit a sandbox where a run of its worker still lives (warn, the default) or looks at nothing (off);
 # --editor-git-packages off|warn|on (w6412) sets how a sandbox editor gets a git package its Packages/manifest.json names that Library/PackageCache lacks (machine/gitPackages.ts): warn (the default) only names the missing packages, on also fetches each into a mirror under <root>/cache-medium/git-packages with the daemon's own git and credential, off looks at nothing (the way back); takes effect at the editor's next start;
 # --slot-claude-home off|warn|on (w5616) sets daemon.json slotClaudeHome, every OS (docs/worker-fence.md "Per-slot Claude Code home"): warn makes each sandbox slot's own Claude Code home under <root>/claude/ff-slots, which the tools publish fills with the plugins, and moves no agent, on starts each sandbox agent in its slot's home once that is ready, off (the default) keeps every agent in the shared home; takes effect at the daemon's next start;
@@ -79,6 +80,7 @@ while [ $# -gt 0 ]; do
     --shared-lock) case "${2:-}" in off|warn|on) SHLOCK=$2 ;; *) echo "--shared-lock is off, warn or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --host-restage) case "${2:-}" in warn|on) HRESTAGE=$2 ;; *) echo "--host-restage is warn or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --long-runs) case "${2:-}" in off|warn|on) LRUNS=$2 ;; *) echo "--long-runs is off, warn or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
+    --runner-env-heal) case "${2:-}" in off|warn|enforce) RENVHEAL=$2 ;; *) echo "--runner-env-heal is off, warn or enforce, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --live-run-guard) case "${2:-}" in off|warn) LRGUARD=$2 ;; *) echo "--live-run-guard is off or warn, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --editor-git-packages) case "${2:-}" in off|warn|on) EDGITPKG=$2 ;; *) echo "--editor-git-packages is off, warn or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --machine-config) case "${2:-}" in warn|enforce) MCONFIG=$2 ;; *) echo "--machine-config is warn or enforce, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
@@ -237,6 +239,7 @@ if [ "$UPDATE" = 1 ]; then
   [ -z "${SHLOCK:-}" ] || UARGS+=(--shared-lock "$SHLOCK")
   [ -z "${HRESTAGE:-}" ] || UARGS+=(--host-restage "$HRESTAGE")
   [ -z "${LRUNS:-}" ] || UARGS+=(--long-runs "$LRUNS")
+  [ -z "${RENVHEAL:-}" ] || UARGS+=(--runner-env-heal "$RENVHEAL")
   [ -z "${LRGUARD:-}" ] || UARGS+=(--live-run-guard "$LRGUARD")
   [ -z "${EDGITPKG:-}" ] || UARGS+=(--editor-git-packages "$EDGITPKG")
   [ -z "${SLOTFENCE:-}" ] || UARGS+=(--slot-fence "$SLOTFENCE")
