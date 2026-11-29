@@ -1069,24 +1069,34 @@ Then trial E on one machine as the stricter variant, if the holes or Low's quirk
     with every Low worker; Medium editors wrote there before. The port registry (`unity-mcp-port-<hash>.json`) goes to
     the profile's `.unity-mcp` (`GetFolderPath(UserProfile)` ignores the variable), which a Low editor cannot write: it
     reuses the port of the file left there and the daemon finds it by the status file, so nothing breaks.
-- **The fenced editor's environment: warn-only for now** (w5864, from w5838). `launchFenced` still starts a Low Windows
-  editor with the daemon's whole `process.env` (daemon.json `env` included) under the temp, fence and sandbox variables,
-  and a Low worker can read a Low editor's environment. The minimal one is `fencedEditorEnv` (`machine/editorEnv.ts`):
-  Windows' own variables, the root's folders (`rootEnv`: Unity reads `UPM_CACHE_ROOT` and `ASSETSTORE_CACHE_PATH`),
-  `UNITY_MCP_*`, the switches the game's editor scripts read (`FF_TEST_HISTORY`, `UNITY_JOBS_NATIVE_LEAK_DETECTION_MODE`),
-  then the launch's own variables; any name or value shaped like a credential (`secretEnvNames`) is dropped even where
-  allowed. Licensing needs no variable (`-licensingIpc`). Each fenced start logs `editor env (warn-only, w5864): ... would
-  leave out N variable(s): <names>` with the credential-like ones named apart (names only, never a value).
+- **The fenced editor's environment is the minimal one** (w5864, from w5838; enforced by w5901 after the warn-only stage
+  of #1290, lothsahn's lockout rule). A Low worker can read a Low editor's environment, so `launchFenced` no longer hands
+  it the daemon's whole `process.env` (daemon.json `env` included): it starts the launcher and the editor with
+  `fencedEditorEnv` (`machine/editorEnv.ts`, through `fencedLaunchEnv` in `machine/unity.ts`): Windows' own variables, the
+  root's folders (`rootEnv`: Unity reads `UPM_CACHE_ROOT` and `ASSETSTORE_CACHE_PATH`), `UNITY_MCP_*`, the switches the
+  game's editor scripts read (`FF_TEST_HISTORY`, `UNITY_JOBS_NATIVE_LEAK_DETECTION_MODE`), then the launch's own
+  variables (a name the launch sets itself, such as `TMPDIR`, is replaced, not reported left out); any name or value
+  shaped like a credential (`secretEnvNames`) is dropped even where allowed. Licensing needs no variable
+  (`-licensingIpc`). Each fenced start logs `editor env (w5864): <project> started at Low with the minimal environment;
+  it left out N variable(s): <names>` with the credential-like ones named apart (names only, never a value).
+  - **The recovery needs nobody** (`MacUnity.bootCheck`): after a minimal-env start the daemon looks every 5 s for the
+    bridge's status file written since the launch (`bridgeUpSince`, `server/unityHang.ts`). A launch that fails, or an
+    editor that exits before it, never shows, keeps its log silent for 10 min, or has no bridge 90 min after its start,
+    is stopped and started again once with the daemon's whole environment, after an `editor env (w5864): WARNING: ... did not come up with the
+    minimal environment (<why>)` line naming what the minimal one left out. That sandbox keeps the whole environment
+    (`fullEnvFallback`, in memory) until the daemon restarts, and its starts log `... with the daemon's whole environment
+    (the full-env fallback, until the daemon restarts)`. Any stop or start while the check runs ends it, so a person's
+    stop is no failed start. Tests: `server/w5901FencedEditorEnv.test.ts`, `server/editorEnv.test.ts`.
+  - **Warn period** (BEAST's daemon.log, 60 starts 2026-11-26T17:29Z to 11-29T05:28Z): every start left out the same 25
+    names (Chocolatey, NVM, DOTNET_ROOT, OneDrive, PowerShell's, the Claude folders, `FF_DAEMON_RPC`, `FF_UNITY_SLOTS`,
+    `STEAM_USER`, `TMPDIR`; credential-like `FF_DAEMON_TOKEN`). None is read by the editor or the bridge: `STEAM_USER`
+    only by the game's build upload (`BuildCommand2.cs`), `TMPDIR` falls back to `TEMP` and the launch sets it anyway.
   - **Measured** (BEAST slot4, 2026-11-26 00:46Z): the editor started through the Low node launcher with only the minimal
     env (53 names, 79 left out, from a worker's environment): `whoami /groups` inside it said Low Mandatory Level;
     licensing as the daemon's own full-env start of slot4 at 2026-11-25 23:40Z (the -low channel absent, the
     `-6000.3.19` client launched, "Successfully resolved entitlement details" 11 times, "Unity Personal"); the scripts
     compiled; the bridge's status file in `UNITY_MCP_STATUS_DIR` said ready and `execute_code` ran; no name in its
     environment matched TOKEN, SECRET, PASSWORD, API_KEY, CREDENTIAL or AUTH.
-  - **Enforcing is a separate pull request** after the warn period (lothsahn's lockout rule), not a setting here: the warn
-    lines show what each machine's daemon (BEAST, LothDesktop) holds that would go, which a setting flipped blind would
-    not, and the enforce change carries its own recovery that needs nobody: an editor that does not come up with the
-    minimal env is started again with the whole one and a `WARNING` naming what was missing.
 - Every 15 s the daemon ends any Low Roslyn compiler server that runs from an install's own path (`strayLowServers`), so
   a worker that starts Unity by its install path cannot break the machine's Medium compiles (w5347).
   - **One test for the sweep and the advice** (w6857): `isStrayLowServer` (`machine/compilerServer.ts`) decides both what

@@ -4,7 +4,9 @@ import { workerToolCacheEnv } from './sharedCaches.ts';
 /**
  * w5864: the environment a fenced (Low) Windows sandbox editor needs, and nothing else. `launchFenced` gave it the daemon's
  * whole `process.env` (daemon.json's `env` included, daemon.ts), and a Low worker at the same integrity level can read a Low
- * editor's memory and environment, so any credential in there reached every worker. The editor needs Windows' own
+ * editor's memory and environment, so any credential in there reached every worker. w5901 (the enforce stage, after the
+ * warn-only one of ff-factory #1290): the editor starts with this environment; one that does not come up with it is
+ * started again once with the whole one (fullEnvFallback below, machine/unity.ts MacUnity.bootCheck). The editor needs Windows' own
  * variables, the worker root's folders (rootEnv in daemon.ts: Unity's package and Asset Store caches among them), the Unity
  * MCP bridge's and the game's editor scripts' switches, and what the launch adds on top (the temp folder, the fence's
  * APPDATA/LOCALAPPDATA/USERPROFILE/UNITY_MCP_STATUS_DIR, the sandbox's game data and uv folders). Licensing needs no
@@ -65,6 +67,9 @@ export function fencedEditorEnv(base: NodeJS.ProcessEnv, ...extra: (Record<strin
     else stripped.push(k);
   }
   const env: Record<string, string> = { ...kept };
+  // A name the launch sets itself (its TEMP, TMPDIR, USERPROFILE) is replaced, not left out: never reported stripped.
+  const set = new Set(extra.flatMap((e) => Object.keys(e ?? {})).map((k) => k.toUpperCase()));
+  for (let i = stripped.length - 1; i >= 0; i--) if (set.has(stripped[i].toUpperCase())) stripped.splice(i, 1);
   for (const e of extra) for (const [k, v] of Object.entries(e ?? {})) {
     // One spelling per name: a later `Path` replaces an earlier `PATH`, as Windows would see it.
     for (const old of Object.keys(env)) if (old !== k && old.toUpperCase() === k.toUpperCase()) delete env[old];
@@ -76,8 +81,32 @@ export function fencedEditorEnv(base: NodeJS.ProcessEnv, ...extra: (Record<strin
   return { env, stripped: [...new Set([...stripped, ...secret])].sort(), secretLike };
 }
 
-/** The daemon log's warn-only line for one fenced start (names only, never a value). */
-export function fencedEditorEnvWarning(project: string, r: FencedEditorEnv): string {
-  const secret = r.secretLike.length ? `; of them like a credential: ${r.secretLike.join(', ')}` : '';
-  return `editor env (warn-only, w5864): ${project} started at Low with the daemon's whole environment; the minimal one would leave out ${r.stripped.length} variable(s): ${r.stripped.join(', ') || 'none'}${secret}`;
+const names = (r: FencedEditorEnv) => `${r.stripped.length} variable(s): ${r.stripped.join(', ') || 'none'}${r.secretLike.length ? `; of them like a credential: ${r.secretLike.join(', ')}` : ''}`;
+
+/** The daemon log's line for one fenced start with the minimal environment (names only, never a value). */
+export function fencedEditorEnvLine(project: string, r: FencedEditorEnv): string {
+  return `editor env (w5864): ${project} started at Low with the minimal environment; it left out ${names(r)}`;
 }
+
+/** The daemon log's line for a fenced start with the daemon's whole environment, after the fallback (names only). */
+export function fencedEditorFullEnvLine(project: string, r: FencedEditorEnv): string {
+  return `editor env (w5864): ${project} started at Low with the daemon's whole environment (the full-env fallback, until the daemon restarts); the minimal one leaves out ${names(r)}`;
+}
+
+/** The WARNING when a fenced editor did not come up with the minimal environment and starts again with the whole one. */
+export function fencedEditorFallbackWarning(project: string, why: string, r: FencedEditorEnv | undefined): string {
+  return `editor env (w5864): WARNING: ${project} did not come up with the minimal environment (${why}); starting it again once with the daemon's whole environment, which this sandbox keeps until the daemon restarts. The minimal environment left out ${r ? names(r) : 'the variables its start line names'}`;
+}
+
+/**
+ * w5901: the sandboxes whose fenced editor did not come up with the minimal environment, by project path (case- and
+ * slash-insensitive). They start with the daemon's whole environment until the daemon restarts: it lives in memory only.
+ */
+const fullEnv = new Set<string>();
+const projectKey = (p: string) => p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+export const fullEnvFallback = {
+  has: (project: string) => fullEnv.has(projectKey(project)),
+  add: (project: string) => void fullEnv.add(projectKey(project)),
+  /** Tests only: the daemon's restart. */
+  clear: () => fullEnv.clear(),
+};
