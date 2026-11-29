@@ -81,7 +81,9 @@ async function cleanUp(root: string, ...pids: number[]) {
   const ours: number[] = [];
   for (const p of pids) {
     const was = await started.get(p);
-    if (was === undefined || !pidAlive(p) || (await procs.startedAt(p).catch(() => undefined)) !== was) continue;
+    // Within 2 s: on a Mac or Linux a start time is now less ps's elapsed time, whole seconds (inspectProcs).
+    const now = pidAlive(p) ? await procs.startedAt(p).catch(() => undefined) : undefined;
+    if (was === undefined || now === undefined || Math.abs(now - was) > 2_000) continue;
     ours.push(p);
     try {
       process.kill(p, 'SIGKILL');
