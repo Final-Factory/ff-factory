@@ -361,6 +361,16 @@ export interface Config {
    */
   lostCheckIns?: 'warn' | 'on';
   /**
+   * w6993 (PlaceAgain.lightSweep): whether a light agent folder's worker that already left it (placeReleased: an earlier
+   * folder of the same id was deleted under it, or it moved on; a worker placed in a folder has it cleared) still keeps the
+   * folder from being deleted. "warn" (unset) keeps today's rule (every worker ever recorded under the folder's id stopped
+   * with its work over) and journals once per folder the ones the new rule would delete, with the left workers that hold
+   * them; "on" deletes those (the daemon still refuses a folder with unpushed work, and a left worker that is live, not
+   * stopped, asking, or has a check-in or queued message ahead still holds it); "off" is today's rule without the journal
+   * line (the recovery switch). Read live.
+   */
+  lightSweepLeft?: 'off' | 'warn' | 'on';
+  /**
    * w5985 (server/agentCensus.ts, placementCountOf): "on" makes placement count a machine's agents as capFull does (turns
    * sent and not yet reported included, standing agents too) and take the larger of that and its daemon's census while
    * the census is under 45 s old; "off" (unset) counts reported mid-turn sandbox sessions, as before (the recovery switch).

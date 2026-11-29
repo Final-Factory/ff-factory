@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { agentGhDir, agentGhStamp, agentUvDir, agentUvStamp, ensureAgentGh, ensureAgentUv, type AgentUvGhDeps } from './agentUvGh.ts';
+import { LEFTOVER_MS, agentGhDir, agentGhStamp, agentUvDir, agentUvStamp, ensureAgentGh, ensureAgentUv, type AgentUvGhDeps } from './agentUvGh.ts';
 import { PINNED_GH, PINNED_UV, type PinnedTool } from './uvGhPin.ts';
 import { tmpDir } from './testTmp.ts';
 
@@ -72,12 +72,13 @@ const gh = (o?: Opts) => fake('gh', PINNED_GH, o);
 test('places the pinned uv at <root>\\tools\\uv from its release zip, runs the unpacked one before the swap, and keeps a stamped one', async () => {
   const root = tmp();
   const { d, ran, urls, said } = uv();
+  d.now = () => 42;
   const r = await ensureAgentUv(root, d);
   assert.deepEqual(r, { dir: agentUvDir(root), status: 'installed' });
   assert.deepEqual(urls, [`${PINNED_UV.base}/${PINNED_UV.assets['win32-x64'].file}`]);
   for (const f of ['uv.exe', 'uvx.exe']) assert.ok(fs.existsSync(path.join(agentUvDir(root), f)), f);
   assert.deepEqual(fs.readdirSync(path.join(root, 'tools')).sort(), ['uv', 'uv.json'], 'no stage or archive left behind');
-  const stage = path.join(root, 'tools', `uv-${PINNED_UV.version}.part`, 'uv');
+  const stage = path.join(root, 'tools', `uv-${PINNED_UV.version}.part-42`, 'uv');
   assert.ok(ran.includes(`uv.exe --version`));
   assert.ok(ran.indexOf('uv.exe --version') < ran.indexOf(`icacls ${stage} /setintegritylevel (OI)(CI)low`), 'run, then labelled Low, before the swap');
   assert.ok(said.some((l) => l.includes('Agent uv') && l.includes('placed')), said.join('\n'));
@@ -179,6 +180,68 @@ test('a copy in use that cannot be put aside stays, and nothing is said as a fai
   assert.ok(!said.some((l) => l.startsWith('WARNING')), said.join('\n'));
   assert.equal(fs.readFileSync(path.join(live, 'uv.exe'), 'utf8'), 'changed');
   assert.deepEqual(fs.readdirSync(path.join(root, 'tools')).sort(), ['uv', 'uv.json']);
+});
+
+test('w7041 review N2: a stamp that cannot be written keeps the new copy and leaves no .old-* copy behind', async () => {
+  const root = tmp();
+  await ensureAgentUv(root, uv().d);
+  fs.writeFileSync(path.join(agentUvDir(root), 'uv.exe'), 'changed');
+  const { d, said } = uv();
+  const orig = fs.writeFileSync;
+  (fs as { writeFileSync: typeof fs.writeFileSync }).writeFileSync = ((p: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
+    if (String(p) === agentUvStamp(root)) throw Object.assign(new Error('denied'), { code: 'EPERM' });
+    return (orig as (...a: unknown[]) => void)(p, ...rest);
+  }) as typeof fs.writeFileSync;
+  try {
+    assert.equal(await ensureAgentUv(root, d), undefined);
+  } finally {
+    (fs as { writeFileSync: typeof fs.writeFileSync }).writeFileSync = orig;
+  }
+  assert.ok(said.some((l) => l.startsWith('WARNING') && l.includes('denied')), said.join('\n'));
+  assert.equal(fs.readFileSync(path.join(agentUvDir(root), 'uv.exe'), 'utf8').startsWith('uv '), true);
+  assert.deepEqual(fs.readdirSync(path.join(root, 'tools')).sort(), ['uv', 'uv.json']);
+});
+
+test('w7041 review N2, N3: each run stages in its own folder, and removes only its own stages and .old-* copies an hour old by the time in their name', async () => {
+  const root = tmp();
+  const tools = path.join(root, 'tools');
+  fs.mkdirSync(tools, { recursive: true });
+  const now = Date.now();
+  const longAgo = now - LEFTOVER_MS - 60_000;
+  const make = (n: string, mtime: number) => {
+    fs.mkdirSync(path.join(tools, n));
+    fs.utimesSync(path.join(tools, n), new Date(mtime), new Date(mtime));
+  };
+  const gone = [`uv-0.13.10.part-${longAgo}`, `uv.old-${longAgo}`, `uv.old-${now + LEFTOVER_MS + 60_000}`, 'gh-2.106.0.part'];
+  // A fresh .old-<ts> keeps the mtime of the copy it was (a rename does, w7047 review): its name says it is fresh.
+  const kept = [`uv.old-${now - 1000}`, `uv-0.13.10.part-${now - 1000}`, 'uv-0.13.10.part', `uvx.old-${longAgo}`, `uvw-0.13.10.part-${longAgo}`, 'uv.old-abc', `ghx.old-${longAgo}`, 'uvx-keep'];
+  for (const n of [...gone, ...kept]) make(n, longAgo);
+  // The fixed name of before has no time in it: its mtime is its age, and one a little in the future is kept.
+  fs.utimesSync(path.join(tools, 'uv-0.13.10.part'), new Date(now + 1000), new Date(now + 1000));
+  const u = uv();
+  u.d.now = () => now;
+  assert.equal((await ensureAgentUv(root, u.d))?.status, 'installed');
+  assert.ok(u.ran.some((r) => r.startsWith('tar.fake') && r.includes(`uv-0.13.10.part-${now}`)), u.ran.join('\n'));
+  const g = gh();
+  g.d.now = () => now;
+  assert.equal((await ensureAgentGh(root, g.d))?.status, 'installed');
+  assert.deepEqual(fs.readdirSync(tools).sort(), [...kept, 'gh', 'gh.json', 'uv', 'uv.json'].sort());
+});
+
+test('w7047 review: a failure whose clean-up cannot remove the stage still only warns, never throws', async () => {
+  const root = tmp();
+  const { d, said } = uv({ unpackFails: true });
+  const orig = fs.rmSync;
+  (fs as { rmSync: typeof fs.rmSync }).rmSync = ((p: fs.PathLike, o?: fs.RmOptions) => {
+    if (/\.part-\d+$/.test(String(p))) throw Object.assign(new Error('busy'), { code: 'EBUSY' });
+    return orig(p, o);
+  }) as typeof fs.rmSync;
+  try {
+    assert.equal(await ensureAgentUv(root, d), undefined);
+  } finally {
+    (fs as { rmSync: typeof fs.rmSync }).rmSync = orig;
+  }
+  assert.ok(said.some((l) => l.startsWith('WARNING') && l.includes('did not unpack')), said.join('\n'));
 });
 
 test('skips off Windows, and on a CPU with no pinned build, touching nothing', async () => {
