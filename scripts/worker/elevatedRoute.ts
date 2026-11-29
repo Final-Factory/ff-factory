@@ -23,7 +23,7 @@ import fs from 'node:fs';
 import zlib from 'node:zlib';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { sha256Hex, SID_RE, type ElevatedStep } from './elevatedCheck.ts';
+import { sha256Hex, SID_RE, type CheckMode, type ElevatedStep } from './elevatedCheck.ts';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const BOOTSTRAP = path.join(HERE, 'elevate-bootstrap.ps1');
@@ -168,6 +168,8 @@ export interface PlanInput {
   root?: string;
   /** FFW_ELEVATED_HASH=warn (w7032's recovery): --hash warn to the elevated half. */
   hashWarn?: boolean;
+  /** The field check's mode (w7035: callerCheckMode, enforce unless FFW_ELEVATED_CHECK=warn): --check to the elevated half, either route. */
+  check?: CheckMode;
   mode: RouteMode;
   readFile?: (file: string) => Buffer;
 }
@@ -193,7 +195,7 @@ export interface Plan {
 export function elevatedPlan(p: PlanInput): Plan {
   const read = p.readFile ?? ((f: string) => fs.readFileSync(f));
   const runJs = path.win32.join(p.src, 'scripts', 'worker', 'elevatedRun.ts');
-  const tail = [...(p.root ? ['--root', p.root] : []), ...(p.hashWarn ? ['--hash', 'warn'] : [])];
+  const tail = [...(p.root ? ['--root', p.root] : []), ...(p.hashWarn ? ['--hash', 'warn'] : []), ...(p.check ? ['--check', p.check] : [])];
   const oldLog = path.win32.join(p.tempDir, `ff-worker-elevated-${p.tag}.log`);
   const oldFile = path.win32.join(p.tempDir, `ff-worker-elevated-${p.tag}.json`);
   const oldBytes = Buffer.from(JSON.stringify(p.steps), 'utf8');

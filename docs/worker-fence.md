@@ -525,7 +525,9 @@ folder and flags it, refusing nothing. It logs paths and the reading program onl
   fallback (`FFW_ELEVATED_ROUTE=old`, or a copy that could not be made) it is the checkout's, as before w7036; the step's
   children still get only `stepEnv`. Every install and
   update re-makes the task in its one administrator prompt (a new helper beside the old one: an update deletes nothing); an
-  unattended update asks for that prompt when the task is missing (`readLogTask missing`, the helper heal of w6913), and an
+  unattended update asks for that prompt when the task is missing (`readLogTask missing`, the helper heal of w6913) or is not the
+  installer's: a task of that name counts only when it runs as SYSTEM with its one action `<the machine's ProgramData>\FFFactoryReadLog\bin\ffreadlog-<hash>.exe`
+  (w7091; any account may register a task of the name, but only an administrator one as SYSTEM), and an
   uninstall removes the task and the folder. One a PC: a second
   instance (a firewall suffix) leaves it to the main one.
   What stays open (warn only, so it refuses nothing either way): a Medium process of the daemon's account (a person's, or an

@@ -91,7 +91,7 @@ async function setup(t: { after: (fn: () => unknown) => void }, o: { root?: bool
     fs.rmSync(root, { recursive: true });
     fs.writeFileSync(root, 'not a drive');
   }
-  const config: DaemonConfig = { portalUrl: url, id: 'mx', token, repoPath: tmp, ...(o.root !== false ? { root } : {}), appDir, claude: 'no-such-claude', maxEventsFile: null, cleanup: { everyMinutes: 0 }, updateOrigin: { url: repo.root, branch: git(repo.root, 'branch', '--show-current') } } as DaemonConfig;
+  const config: DaemonConfig = { portalUrl: url, id: 'mx', token, repoPath: tmp, ...(o.root !== false ? { root } : {}), appDir, claude: 'no-such-claude', pinnedClaude: 'off', maxEventsFile: null, cleanup: { everyMinutes: 0 }, updateOrigin: { url: repo.root, branch: git(repo.root, 'branch', '--show-current') } } as DaemonConfig;
   RECONNECT_MS.value = 200;
   REOFFER_MS.value = 200;
   const d = new Daemon(config, undefined, PROBES);

@@ -46,6 +46,7 @@ async function fakeHost(dir: string, o: { staleSec?: number; recordStart?: strin
   fs.writeFileSync(f.host, JSON.stringify({ hostProtocol: HOST_PROTOCOL, sessionId: path.basename(dir), pid: host.pid, startedAt: o.recordStart ?? new Date().toISOString() }));
   await until('the stand-in host started its child', () => fs.existsSync(path.join(dir, 'child.pid')) && Number(fs.readFileSync(path.join(dir, 'child.pid'), 'utf8')) > 0);
   const child = Number(fs.readFileSync(path.join(dir, 'child.pid'), 'utf8'));
+  for (const p of [host.pid!, child]) await own(p);
   beat(dir, o.staleSec ?? 0);
   if (o.state !== false) fs.writeFileSync(f.state, JSON.stringify({ op: 'state', info: info(path.basename(dir)), live: true, lastFrom: 'orchestrator' }));
   fs.writeFileSync(f.place, JSON.stringify({ cwd: dir, sandbox: 'slot1' }));
@@ -60,16 +61,37 @@ function beat(dir: string, ageSec: number) {
   fs.utimesSync(f.beat, at, at);
 }
 
-/** End the stand-in processes, wait until they are gone, then remove the test's folder (it is their cwd: Windows holds it until then). */
+/** When each stand-in process started (fakeHost), so a clean-up ends only that process, never another that got its pid. */
+const started = new Map<number, Promise<number | undefined>>();
+/** Note that this test started the process with this pid (its start time), so cleanUp may end it. */
+const own = (pid: number) => {
+  const at = realHostProcs().startedAt(pid).catch(() => undefined);
+  started.set(pid, at);
+  return at;
+};
+
+/**
+ * End the stand-in processes, wait until they are gone, then remove the test's folder (it is their cwd: Windows holds it until
+ * then). w7071: a pid is ended only while it is still the process fakeHost started (the same start time): most tests have
+ * already seen these ended, and a freed pid can belong to another test's process by now (on Windows, ending one node
+ * process ends its whole tree, so such a kill ended workerCaps.test.ts's stand-in host and its tools).
+ */
 async function cleanUp(root: string, ...pids: number[]) {
+  const procs = realHostProcs();
+  const ours: number[] = [];
   for (const p of pids) {
+    const was = await started.get(p);
+    // Within 2 s: on a Mac or Linux a start time is now less ps's elapsed time, whole seconds (inspectProcs).
+    const now = pidAlive(p) ? await procs.startedAt(p).catch(() => undefined) : undefined;
+    if (was === undefined || now === undefined || Math.abs(now - was) > 2_000) continue;
+    ours.push(p);
     try {
       process.kill(p, 'SIGKILL');
     } catch {
       // gone
     }
   }
-  for (const p of pids) await waitGone(realHostProcs(), p, 10_000);
+  for (const p of ours) await waitGone(procs, p, 10_000);
   assert.equal(await removeHostDir(root), undefined);
 }
 
@@ -525,6 +547,7 @@ test('w6508: a poll write of an earlier start that lands after a new start never
     launch: () => {
       const p = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], { cwd: root, stdio: 'ignore', windowsHide: true });
       pids.push(p.pid!);
+      void own(p.pid!);
       return p.pid!;
     },
   });
