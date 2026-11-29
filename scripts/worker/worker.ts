@@ -2108,7 +2108,12 @@ export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'pre
     // on this PC's desktop, once; a declined or failed prompt is not asked again until something new is missing.
     const unattended = !!o.update && !elevated() && !process.stdin.isTTY;
     const heal = helperHealSetting(o.carry?.helperHeal);
-    const drift = unattended ? await helperDriftNow(l, m, keyExisted !== undefined) : undefined;
+    // Only what this run's steps can put right counts (w6913 review): the key only with a key step (the installer writes it
+    // only where an sshd answers its keyscan, which a Running service on another port does not), the rules only with the
+    // firewall step. Else an accepted prompt that fixes nothing would be asked again at every update.
+    const addressed = (d: string) => (/^portalSsh /.test(d) ? steps.some((s) => s.kind === 'authorize-key') : steps.some((s) => s.kind === 'firewall'));
+    const read = unattended ? await helperDriftNow(l, m, keyExisted !== undefined) : undefined;
+    const drift = read?.filter(addressed);
     const decision = helperHealDecision({ update: !!o.update, elevated: elevated(), console: !!process.stdin.isTTY, desktop: unattended && (await hasDesktop()), heal, drift, declined: readHealRecord(l.root) });
     const what = steps.map((s) => (s.kind === 'firewall' ? 'Windows Firewall: making the rules' : "the portal's ssh key into administrators_authorized_keys")).join(', and ');
     if (!decision.run) say(`Helper heal (w6913): skipped ${what.replace('Windows Firewall: making', 'the firewall')}: ${decision.why}.`);
@@ -2121,7 +2126,11 @@ export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'pre
           recordFirewall();
           say("The agent node's rule: from the tailnet only (100.64.0.0/10, fd7a:115c:a1e0::/48), on every Windows worker (w6913).");
         }
-        clearHealRecord(l.root);
+        // Read again: what the step could not put right is noted as asked, so the next update does not ask for it again
+        // (only something new missing does); all of it put right clears the note.
+        const left = (await helperDriftNow(l, m, true))?.filter((d) => !/ unread/.test(d));
+        if (left?.length) noteHealDeclined(l.root, left, 'the administrator step ran, and these are still off after it');
+        else clearHealRecord(l.root);
         const existed = /^key-existed=(true|false)$/m.exec(text)?.[1];
         if (existed) keyExisted = existed === 'true';
         say(text.replace(/^key-existed=.*\n?/m, '').trim());
@@ -2133,7 +2142,8 @@ export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'pre
         if (steps.some((s) => s.kind === 'firewall') && now && !now.some((d) => /^(nodeRule|slotRules|ffuRules|unityRules|slotFile) /.test(d))) recordFirewall();
         // lothsahn: "if declined, don't ask again until something new is missing": the drift it would have fixed is noted
         // (as read before the prompt when the read after it fails, so an unread read never makes every later entry new).
-        noteHealDeclined(l.root, now ?? drift ?? ['unread'], why);
+        const sure = (d?: string[]) => (d?.some((x) => !/ unread/.test(x)) ? d : undefined);
+        noteHealDeclined(l.root, sure(now) ?? drift ?? now ?? ['unread'], why);
         say(`WARNING: helper heal (w6913): the administrator step was not done (${why}); the ${o.update ? 'update' : 'install'} carries on without it. Updates over the daemon's link ask again only when something new is missing; running the installer at the PC asks now. Silence: machine_update helper_heal off.`);
       }
     }
@@ -2518,6 +2528,7 @@ export function planUpdate(root: string, m: Manifest, config: Record<string, unk
   const maxAgentsPerSandbox = pick(f.maxAgentsPerSandbox, 'maxAgentsPerSandbox', 2);
   const maxUnity = pick(f.maxUnity, 'maxUnity', 2);
   const anchor = anchorOf(m);
+  const healOn = helperHealSetting(f.helperHeal ?? config.helperHeal) === 'on';
   return {
     root,
     ...(anchor ? { anchor } : {}),
@@ -2531,10 +2542,12 @@ export function planUpdate(root: string, m: Manifest, config: Record<string, unk
     // w6913 (lothsahn: "updating the worker should be as simple as running that installer"): an update takes every step
     // an install takes, the firewall rules and the portal's key (where an sshd runs) included, whatever root.json
     // remembers; a machine that joined without them gets them here (the heal, one prompt). An explicit --no-firewall or
-    // --no-ssh still wins, and a test install (daemon.json leftovers false) keeps only what it made.
-    firewall: f.firewall ?? (config.leftovers !== false || m.outside.some((x) => x.kind === 'firewall-group')),
+    // --no-ssh still wins, and a test install (daemon.json leftovers false) keeps only what it made. helper_heal warn or
+    // off (this update's flag, else daemon.json) is the way back: an update then keeps to what root.json remembers, as
+    // before w6913, so a machine on warn (BEAST under Ben's hold) gains nothing new from any update, elevated or not.
+    firewall: f.firewall ?? ((config.leftovers !== false && healOn) || m.outside.some((x) => x.kind === 'firewall-group')),
     // w6919: a key whose fetch failed (root.json portalKeyPending) is still wanted, so this update tries it again.
-    ssh: f.ssh ?? (config.leftovers !== false || m.outside.some((x) => x.kind === 'authorized-key') || !!m.portalKeyPending),
+    ssh: f.ssh ?? ((config.leftovers !== false && healOn) || m.outside.some((x) => x.kind === 'authorized-key') || !!m.portalKeyPending),
     ...(m.firewallSuffix ? { firewallSuffix: m.firewallSuffix } : {}),
     ...(m.instance ? { instance: m.instance } : {}),
     ...(m.noUnity ? { noUnity: true } : {}),
@@ -2980,7 +2993,8 @@ export async function tools(root: string, ownerFlag?: string): Promise<number> {
   const l = layoutOf(moved ?? given, anchorOf(m));
   let claude: string | undefined;
   let heal: HelperHealSetting = helperHealSetting(undefined);
-  let testInstall = false;
+  // No readable daemon.json: treated as a test install, so an unsuffixed root never makes live groups blind.
+  let testInstall = true;
   // An instance's own Claude Code folder (daemon.json env, w14): its plugins go where its agents look.
   let env: NodeJS.ProcessEnv = process.env;
   try {
@@ -3020,7 +3034,7 @@ export async function tools(root: string, ownerFlag?: string): Promise<number> {
   }
   // w6913: every Windows worker's rules are checked, whatever root.json remembers; a test install (daemon.json leftovers
   // false, as planUpdate keeps it) only the groups it made, so a test root never makes a person's PC's live groups.
-  if (isWin && (m.outside.some((x) => x.kind === 'firewall-group') || (!m.firewallSuffix && !testInstall))) await firewallRepair(l, m);
+  if (isWin && (m.outside.some((x) => x.kind === 'firewall-group') || (!m.firewallSuffix && !testInstall && heal === 'on'))) await firewallRepair(l, m, heal);
   await helperBaselineReport(l, readManifest(l.root) ?? m, heal);
   return code;
 }
@@ -3067,7 +3081,7 @@ async function helperDriftNow(l: Layout, m: Manifest, keyPlaced = false): Promis
  * tools run comes over the portal's ssh, elevated on an administrator's computer (administrators_authorized_keys,
  * w568), so it can run the step itself; otherwise it says what is missing, never a prompt nobody answers.
  */
-export async function firewallRepair(l: Layout, m: Manifest) {
+export async function firewallRepair(l: Layout, m: Manifest, heal: HelperHealSetting = helperHealSetting(undefined)) {
   const slots = Array.from({ length: m.slots }, (_, i) => [0, 1].map((p) => path.join(l.players, `slot${i + 1}-${p}`, 'player', 'finalfactory.exe'))).flat();
   const node = agentNodeExe(l.root);
   const ffu = ffuServerExes(l.root);
@@ -3080,7 +3094,11 @@ export async function firewallRepair(l: Layout, m: Manifest) {
   // outside the tailnet is off the baseline like a missing one, and is made again tailnet only (its warning says
   // "Windows Firewall", so the rollout's elevated rerun, machineRollout.publishTools, makes it). A rule whose addresses
   // could not be read is not counted as wide. The connections from outside the tailnet it cuts off are named.
-  const wide = seen.wide.filter((w) => !seen.from.some((x) => x.toLowerCase().startsWith(`${w.toLowerCase()} unread`)));
+  const wideRead = seen.wide.filter((w) => !seen.from.some((x) => x.toLowerCase().startsWith(`${w.toLowerCase()} unread`)));
+  // helper_heal warn or off (BEAST under Ben's hold): a wide rule is only reported, in words that do not say "Windows
+  // Firewall", so the rollout's elevated rerun does not narrow it; on (the default) makes it again tailnet only.
+  if (heal !== 'on' && wideRead.length) say(`WARNING: tailnet-only rule (w6913, helper_heal ${heal}, nothing changed): ${wideRead.join(', ')} reachable from outside the tailnet.`);
+  const wide = heal === 'on' ? wideRead : [];
   if (!seen.missing.length && !seen.stale && !wide.length) return say(`Windows Firewall: the rules for the ${slots.length} player folders${exes.includes(node) ? ', the agent node (tailnet only)' : ''} and ffu-server in the ${ffu.length / 3} ffu slots are there.`);
   const outsiders = [...seen.peers, ...seen.peersUnknown.filter((p) => wide.some((w) => p.endsWith(` ${w}`))).map((p) => `could not see (${p})`)];
   const what = [

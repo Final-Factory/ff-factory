@@ -167,7 +167,7 @@ export interface LinkUpdateFlags {
   editorGitPackages?: 'off' | 'warn' | 'on';
   /** w5616: daemon.json `slotFence`, off (the default), warn or on: the per-slot write and signal fence, macOS and Linux only in effect, any OS writes it; on is not built yet, the daemon runs it as warn; unset: carried. A daemon that predates it ignores it. */
   slotFence?: 'off' | 'warn' | 'on';
-  /** w6913: daemon.json `helperHeal`, off, warn (the default) or on: whether every update and tools run reports where the Windows computer is off the installer's helper baseline (firewall rules, slot config, the portal's key); on is the heal, not built yet, run as warn; any OS writes it; unset: carried. */
+  /** w6913: daemon.json `helperHeal`, off, warn or on (the default): on, every update takes the installer's helper steps and an unattended one that finds the Windows computer off the baseline (firewall rules, slot config, the portal's key) asks one administrator prompt on its desktop; warn reports only and updates keep to what root.json remembers; off also says nothing; any OS writes it; unset: carried. */
   helperHeal?: 'off' | 'warn' | 'on';
 }
 
