@@ -574,6 +574,14 @@ GitHub changes. The machines and thresholds are `LOAD_GATES` (only `lothdesktop`
 `<root>/tmp/ci-load-gate.json`, so a restarted daemon resumes what it suspended. The daemon's log says each close, open,
 suspend and resume (`ci load gate:`).
 
+**A resume that fails is tried again (w7060).** When a resume fails (on Windows the suspend script: PowerShell did not
+start, its 60 s ran out, or OpenProcess failed), the listener's entry stays in `ci-load-gate.json` and the resume is tried
+again after 30 s, then 1, 2, 4 and 8 minutes, then every 10 minutes (`RESUME_RETRY_MS`, `RESUME_RETRY_MAX_MS`), until it
+lands. The looks in between make no call. An entry whose pid is gone, or is no longer that runner's listener (a reused
+pid), is dropped without a call, so a retry only ever resumes the recorded listener and never suspends anything. A
+listener that took a job as it was suspended and could not be resumed is marked `mustResume` and retried whatever the gate
+says. The log line reads `could not be resumed: <why>; it stays on the list and is tried again in <n> s`.
+
 ## A person's game: the agents yield while a person plays (w1894)
 
 **Why** (item 1 of w1785's ranked list, filed for lothsahn: "Please file all of w1785s ranked list"). On LothDesktop one

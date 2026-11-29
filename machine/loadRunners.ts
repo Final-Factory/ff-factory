@@ -68,7 +68,7 @@ export interface LoadGateState {
   /** When the gate last closed or opened. */
   since?: string;
   /** Suspended listeners. Written before each suspend (w5916), so a daemon that dies mid-suspend still resumes it. */
-  suspended: { pid: number; root: string; at: string }[];
+  suspended: { pid: number; root: string; at: string; mustResume?: boolean }[];
   hold?: RunnerHold;
   /** w5916: runners whose listener ended while held (a Dev Drive grow ends every process on the drive): started on the lift. */
   startOnLift?: string[];
@@ -84,6 +84,13 @@ export const HOLD_LAPSE_MS = 12 * 3_600_000;
  */
 export const RECONNECT_AFTER_MS = 7 * 24 * 3_600_000;
 export const RECONNECT_FOR_MS = 10 * 60_000;
+/**
+ * w7060: a resume that failed (PowerShell did not start, its 60 s ran out, OpenProcess failed) keeps the listener's entry
+ * and is tried again, first after RESUME_RETRY_MS, then twice as long each time up to RESUME_RETRY_MAX_MS: never at every
+ * 5 s look, and only on the recorded pid while it is still that runner's listener.
+ */
+export const RESUME_RETRY_MS = 30_000;
+export const RESUME_RETRY_MAX_MS = 10 * 60_000;
 
 export interface LoadGateDeps {
   settings: LoadGateSettings | undefined;
@@ -124,6 +131,8 @@ export class LoadGate {
   private reconnect = new Map<number, number>();
   /** w5916: the hold was lifted (or lapsed) since the last look: what a resume then says. */
   private lifted = false;
+  /** w7060: listeners whose resume failed (pid: when to try again, and the wait after that). */
+  private retry = new Map<number, { at: number; wait: number }>();
 
   constructor(d: LoadGateDeps) {
     this.d = d;
@@ -241,7 +250,8 @@ export class LoadGate {
     const cpuClosed = !!g && this.st.closed;
     // The hold drains every runner but an operations runner; the CPU gate only its own (w3305).
     const wants = (root: string) => (held && !this.d.opsRunner?.(root)) || (cpuClosed && !!g && g.runners.test(base(root)));
-    const off = this.st.suspended.filter((p) => !wants(p.root));
+    // w7060: mustResume is a listener that took a job as it was suspended and whose resume failed: resumed whatever the gate says.
+    const off = this.st.suspended.filter((p) => p.mustResume || !wants(p.root));
     if (off.length) await this.resume(off, why);
     this.lifted = false;
     const stale = this.st.suspended.filter((p) => now - Date.parse(p.at) > RECONNECT_AFTER_MS);
@@ -255,17 +265,42 @@ export class LoadGate {
     else this.report = undefined;
   }
 
-  /** Resume these suspended listeners (each still a listener of its runner) and drop them from the list. */
+  /**
+   * Resume these suspended listeners (each still a listener of its runner) and drop them from the list. One whose resume
+   * failed stays on the list and is tried again after a growing wait (w7060); one that is gone, or whose pid is no longer
+   * that runner's listener, is dropped without a call.
+   */
   private async resume(list: LoadGateState['suspended'], why: string) {
     const procs = await this.d.procs();
     const listening = new Set(runnerCensus(procs).listeners.map((l) => `${l.pid} ${l.root}`));
+    const keep = new Set<number>();
+    let tried = false;
     for (const p of list) {
       // the pid may be another program's after a reboot: only a listener of that runner is resumed
-      if (!listening.has(`${p.pid} ${p.root}`)) continue;
+      if (!listening.has(`${p.pid} ${p.root}`)) {
+        this.retry.delete(p.pid);
+        continue;
+      }
+      const r = this.retry.get(p.pid);
+      if (r && this.d.now() < r.at) {
+        keep.add(p.pid);
+        continue;
+      }
+      tried = true;
       const err = await this.d.suspend(p.pid, true);
-      this.d.log(`ci load gate: ${why}: runner ${p.root} (listener pid ${p.pid}) ${err ? `could not be resumed: ${err}` : 'resumed: it takes CI jobs again'}`);
+      if (err) {
+        const wait = r ? Math.min(r.wait * 2, RESUME_RETRY_MAX_MS) : RESUME_RETRY_MS;
+        this.retry.set(p.pid, { at: this.d.now() + wait, wait });
+        keep.add(p.pid);
+        this.d.log(`ci load gate: ${why}: runner ${p.root} (listener pid ${p.pid}) could not be resumed: ${err}; it stays on the list and is tried again in ${wait / 1000} s (w7060)`);
+        continue;
+      }
+      this.retry.delete(p.pid);
+      this.d.log(`ci load gate: ${why}: runner ${p.root} (listener pid ${p.pid}) resumed: it takes CI jobs again${r ? ' (after a failed resume, w7060)' : ''}`);
     }
-    const gone = new Set(list.map((p) => p.pid));
+    const gone = new Set(list.filter((p) => !keep.has(p.pid)).map((p) => p.pid));
+    // a look that only waits out a retry changes nothing: no write, and the said-once notes stay said
+    if (!gone.size && !tried) return;
     this.st = { ...this.st, suspended: this.st.suspended.filter((p) => !gone.has(p.pid)) };
     this.heldSaid.clear();
     this.d.write(this.st);
@@ -300,6 +335,7 @@ export class LoadGate {
     const live = new Set(c.listeners.map((l) => `${l.pid} ${l.root}`));
     const kept = this.st.suspended.filter((p) => live.has(`${p.pid} ${p.root}`));
     let changed = kept.length !== this.st.suspended.length;
+    for (const pid of this.retry.keys()) if (!kept.some((p) => p.pid === pid)) this.retry.delete(pid);
     this.st.suspended = kept;
     const done = new Set(kept.map((p) => p.pid));
     const others = this.d.othersPaused?.() ?? new Set<number>();
@@ -351,9 +387,17 @@ export class LoadGate {
         const after = listenerLog(this.d.diag(l.root));
         const seen = c.listeners.find((x) => x.pid === l.pid);
         if (!seen || busy(c, seen) || after.state !== 'idle' || after.line !== l.log.line) {
-          await this.d.suspend(l.pid, true);
-          drop(l.pid);
+          const err = await this.d.suspend(l.pid, true);
           if (hold(l.root)) waits.push(l.root);
+          if (err) {
+            // w7060: kept, marked to be resumed at the next looks (with resume's growing wait), whatever the gate says
+            this.st.suspended = this.st.suspended.map((p) => (p.pid === l.pid ? { ...p, mustResume: true } : p));
+            this.retry.set(l.pid, { at: this.d.now() + RESUME_RETRY_MS, wait: RESUME_RETRY_MS });
+            this.d.write(this.st);
+            this.d.log(`ci load gate: runner ${l.root} (listener pid ${l.pid}) took a job as it was suspended and could not be resumed: ${err}; tried again in ${RESUME_RETRY_MS / 1000} s (w7060)`);
+            continue;
+          }
+          drop(l.pid);
           this.d.log(`ci load gate: runner ${l.root} (listener pid ${l.pid}) took a job as it was suspended: resumed; suspended once the job ends`);
           continue;
         }
