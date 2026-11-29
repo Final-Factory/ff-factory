@@ -538,12 +538,12 @@ test("w2856: every card leads with its question, its answers right under it; wha
   for (let i = 0; i < n; i++) {
     const card = cards.nth(i);
     const id = (await card.getAttribute("data-testid")) ?? String(i);
-    // The question is the card's first line (a multi-question card's progress may sit above it), whole and readable; an
+    // The question is the card's first line (a multi-question card's progress, or which of a wait's questions this card is, w6925, may sit above it), whole and readable; an
     // intake card's plain summary of what is being approved sits above it (w3602, lothsahn: "What am I approving?").
     const lead = await card.evaluate((el) =>
       [...el.children]
         .map((c) => c.getAttribute("data-testid"))
-        .filter((t) => t !== "qc-progress")
+        .filter((t) => t !== "qc-progress" && t !== "qc-part")
         .slice(0, 2),
     );
     expect(
@@ -795,21 +795,32 @@ test.describe("w4238", () => {
       await page.setViewportSize({ width: 1440, height: 1800 });
       await settle(page);
     }
-    // Question 1 answered, question 2 left to Ben.
+    // w6925: question 2 is a card of its own, with its own buttons; the section still counts one request.
+    const second = section.getByTestId("wait-w4196-q2");
+    await expect(second.getByTestId("qc-question")).toContainText(
+      "Show the power bar on the card?",
+    );
+    await expect(card.getByTestId("qc-part")).toHaveText(
+      "Question 1 of 2 on this request",
+    );
+    await expect(second.getByTestId("qc-part")).toHaveText(
+      "Question 2 of 2 on this request",
+    );
+    await expect(card.getByTestId("qc-progress")).toHaveCount(0);
+    await expect(card).toContainText("its worker resumes once all 2 of its open questions are answered, each on its own card");
+    // Question 1 answered with one click; question 2's card stays for Ben.
     await card.getByTestId("qc-option").first().click();
-    await expect(card.getByTestId("qc-send-part")).toBeVisible();
-    await card.getByTestId("qc-send-part").click();
     await expect.poll(() => sent.length).toBe(1);
     expect(sent[0]).toContain(
-      "Answer on w4196 (Station card: pick the layout)",
+      "Answer on w4196 (Station card: pick the layout) to question 1 of 2. It asked: “Which Station card layout should players see?",
     );
-    expect(sent[0]).toContain(
-      "1. Which Station card layout should players see?\n   Compact card",
-    );
-    expect(sent[0]).not.toContain("Show the power bar on the card?\n   ");
+    expect(sent[0]).toContain("\n\nCompact card\n\n");
+    expect(sent[0]).not.toContain("Show the power bar on the card?");
     expect(sent[0]).toContain(
       "This is Ben's question; I answer it for Ben as an owner (w3606)",
     );
-    expect(sent[0]).toContain("I leave question 2 to Ben");
+    expect(sent[0]).toContain("Its other questions stay on their own cards for Ben");
+    expect(sent[0]).toContain("answers_question 1");
+    await expect(second.getByTestId("qc-option")).toHaveCount(2);
   });
 });
