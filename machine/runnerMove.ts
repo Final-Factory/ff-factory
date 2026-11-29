@@ -109,9 +109,9 @@ export function winCheckScript(from: string, to: string): string {
   return [
     `$from = '${f}'; $to = '${t}'`,
     ...psFind,
-    `$t = & $starts $from`,
+    `$t = @(& $starts $from)`,
     `if ($t.Count -ne 1) { [Console]::Error.Write("$($t.Count) scheduled tasks start $from"); exit 3 }`,
-    `if ((& $starts $to).Count) { [Console]::Error.Write("a scheduled task starts $to already"); exit 3 }`,
+    `if (@(& $starts $to).Count) { [Console]::Error.Write("a scheduled task starts $to already"); exit 3 }`,
   ].join('\n');
 }
 
@@ -128,8 +128,8 @@ export function winRepointScript(from: string, to: string, keepDir: string): str
   return [
     `$from = '${f}'; $to = '${t}'`,
     ...psFind,
-    `$t = & $starts $from`,
-    `if ($t.Count -eq 0) { $d = & $starts $to; if ($d.Count -eq 1) { [Console]::Out.Write($d[0].TaskName); exit 0 } }`,
+    `$t = @(& $starts $from)`,
+    `if ($t.Count -eq 0) { $d = @(& $starts $to); if ($d.Count -eq 1) { [Console]::Out.Write($d[0].TaskName); exit 0 } }`,
     `if ($t.Count -ne 1) { [Console]::Error.Write("$($t.Count) scheduled tasks start $from"); exit 3 }`,
     `$t = $t[0]`,
     `$x = Join-Path '${k}' ($t.TaskName + '.task.xml')`,
@@ -157,7 +157,7 @@ export function winStartScript(root: string): string {
   return [
     `$root = '${r}'`,
     ...psFind,
-    `$t = & $starts $root`,
+    `$t = @(& $starts $root)`,
     `if ($t.Count -ne 1) { [Console]::Error.Write("$($t.Count) scheduled tasks start $root"); exit 3 }`,
     `$t = $t[0]`,
     `$state = { (Get-ScheduledTask -TaskName $t.TaskName -TaskPath $t.TaskPath -ErrorAction Stop).State }`,
@@ -184,7 +184,7 @@ export function winSwapStartupScript(from: string, to: string, keepDir: string, 
     `$from = '${f}'; $to = '${t}'`,
     ...psFind,
     `$re = '(?<![\\w.-])' + [regex]::Escape($from) + '(?![\\w.-])'`,
-    `$t = & $starts $to`,
+    `$t = @(& $starts $to)`,
     `$f = $null`,
     `if ($t.Count -eq 1 -and $t[0].TaskName -match '^[A-Za-z0-9][A-Za-z0-9._-]*$') { $f = Join-Path (${dir}) ($t[0].TaskName + '.cmd') }`,
     `if (-not $f -or -not (Test-Path -LiteralPath $f -PathType Leaf) -or [IO.File]::ReadAllText($f) -notmatch $re) {`,
