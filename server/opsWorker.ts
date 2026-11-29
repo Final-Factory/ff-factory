@@ -837,7 +837,21 @@ export function workerUpdateFlags(
  * a verified deploy (server/machineRollout.ts, which runs it over ssh itself).
  */
 export function workerUpdateRemote(m: { root: string; platform?: string }, commit: string, extra = ''): string {
-  return installerRemote(m, commit, m.platform === 'win32' ? '-Update' : '--update', extra);
+  return installerRemote(m, commit, m.platform === 'win32' ? '-Update' : '--update', sshMachineConfig(m.platform, extra));
+}
+
+/**
+ * w7030: an update by ssh always runs with machine_config warn. machineConfig is a lasting daemon.json mode, and an update
+ * that names none keeps daemon.json's own (scripts/worker/worker.ts update), so a machine on enforce went on enforcing by
+ * ssh, where nothing puts daemon.json back if the new daemon does not come back: only the daemon link's job does
+ * (scripts/worker/linkJob.ts putBack). By ssh the machine config is only reported, and enforce is set again over the
+ * link. A warn the caller already names is kept; enforce by ssh is refused before this (machineInstall).
+ */
+export function sshMachineConfig(platform: string | undefined, extra: string): string {
+  if (/(^|\s)(-MachineConfig|--machine-config)\s+warn(\s|$)/.test(extra)) return extra;
+  if (/(-MachineConfig|--machine-config)\b/.test(extra)) throw new Error(`an update by ssh runs with machine_config warn only (w7030: nothing puts daemon.json back by ssh), not: ${extra}`);
+  const warn = platform === 'win32' ? '-MachineConfig warn' : '--machine-config warn';
+  return extra ? `${extra} ${warn}` : warn;
 }
 
 /** The installer's agent tools form (w1476, server/agentTools.ts): the latest final-factory-agents plugins, nothing else changed. */
