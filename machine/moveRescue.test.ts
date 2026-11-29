@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { pathToFileURL } from 'node:url';
 import os from 'node:os';
 import path from 'node:path';
 import { gitSpawnSync } from '../server/safeGit.ts';
@@ -83,6 +84,9 @@ test('w6998: at "on" a dirty checkout is saved on a pushed rescue branch, its wo
   git(clone, 'add', 'new.txt');
   const head = git(clone, 'rev-parse', 'HEAD');
   const status = git(clone, 'status', '--porcelain');
+  // Origin's own URL is the file:// one the push names, as on a real checkout, whose origin is the https URL pushed to.
+  git(clone, 'remote', 'set-url', 'origin', pathToFileURL(origin).href);
+  const refs = git(clone, 'for-each-ref');
   const d = deps(root, { targets: [{ dir: clone, label: 'ffu slot3', slot: 'slot3' }] });
   const r = await runMoveRescue(d);
   const c = r.checkouts[0]!;
@@ -94,6 +98,8 @@ test('w6998: at "on" a dirty checkout is saved on a pushed rescue branch, its wo
   assert.equal(git(clone, 'rev-parse', 'HEAD'), head);
   assert.equal(git(clone, 'status', '--porcelain'), status);
   assert.equal(fs.readFileSync(path.join(clone, 'a.txt'), 'utf8'), 'two\n');
+  // No ref of the checkout's is written: from the checkout, git 2.56 would write refs/remotes/origin/rescue/... for the push.
+  assert.equal(git(clone, 'for-each-ref'), refs);
   // On origin, the rescue commit holds both files on top of HEAD, and not the ignored one.
   const sha = git(origin, 'rev-parse', `refs/heads/${c.rescue!.ref}`);
   assert.equal(sha, c.rescue!.sha);

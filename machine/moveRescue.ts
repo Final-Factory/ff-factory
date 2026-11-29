@@ -24,6 +24,7 @@ import zlib from 'node:zlib';
 import { pipeline } from 'node:stream/promises';
 import { Readable, Transform } from 'node:stream';
 import { createHash } from 'node:crypto';
+import { pathToFileURL } from 'node:url';
 import type { MoveRescueCheckout, MoveRescueReport, MoveRescueTemp } from '../server/moveRescue.ts';
 import { RESCUE_GIT_IDENTITY } from './ffuSlots.ts';
 
@@ -462,8 +463,9 @@ export async function remoteFor(d: MoveRescueDeps, dir: string): Promise<{ url: 
   const r = await d.git(['remote', 'get-url', '--push', 'origin'], dir, READ_ONLY_GIT);
   const url = r.out.trim();
   if (r.code !== 0 || !url) return { error: `not pushed: the checkout has no origin (${short(r.err) || `exit ${r.code}`})` };
-  // Tests push by the URL too, as production does, so no remote-tracking ref is written in the checkout (the seventh review).
-  if (d.localOrigin) return { url, args: [] };
+  // Tests push by the URL too, as production does (the seventh review), as a file:// URL: from the scratch repository, which
+  // has no remotes, git-lfs finds no LFS endpoint for a bare path ("missing protocol", measured).
+  if (d.localOrigin) return { url: /^[a-z][a-z0-9+.-]+:\/\//i.test(url) ? url : pathToFileURL(path.resolve(dir, url)).href, args: [] };
   if (!/^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?(\.git)?\/?$/.test(url)) return { error: `not pushed: its origin is ${short(url).slice(0, 120)}, not GitHub over https` };
   const named = await d.git(['config', '--show-scope', '-z', '--get-regexp', '^remote\\.'], dir, READ_ONLY_GIT);
   if (named.code !== 0 && named.code !== 1) return { error: `not pushed: its remotes could not be read (${short(named.err) || `exit ${named.code}`})` };
@@ -699,12 +701,15 @@ export async function rescueCheckout(d: MoveRescueDeps, t: RescueTarget): Promis
     // planted hook with the token). Every git call here goes through the fence (server/safeGit.ts), whose core.hooksPath is
     // FF Factory's server/gitHooks: no hook of the clone's own runs (the w7016 review, M5), and git-lfs's pre-push there
     // pushes the LFS files the branch needs, wherever its .gitattributes say so (the second review, L2). The commit is
-    // pushed by its id from the checkout, which reads the scratch repository's objects: no ref of the checkout's is written.
+    // pushed by its id from the scratch repository, which reads the checkout's objects through its alternates and has no
+    // remotes. From the checkout, git 2.56 writes a remote-tracking ref there for a push to a URL that is a remote's (measured:
+    // refs/remotes/origin/rescue/..., naming a commit only the scratch repository holds, which breaks the worker's next
+    // `rev-list --remotes`; git 2.53 writes none, and `-c remote.origin.fetch=` does not stop it).
     const env = { ...NO_PROMPT, ...d.pushEnv, ...objects };
     const found = await remoteFor(dp, t.dir);
     const remote = 'url' in found ? await privateOnly(d, found) : found;
     if ('url' in remote) await seedLfs(d, dp.git, t.dir, sha, lfs, [path.join(pin.commonDir, 'lfs', 'objects'), ...(d.objectStores ?? []).map((o) => path.join(path.dirname(o), 'lfs', 'objects'))], objects);
-    const push = 'url' in remote ? await dl.git([...remote.args, 'push', '--quiet', remote.url, `${sha}:refs/heads/${ref}`], t.dir, env) : undefined;
+    const push = 'url' in remote ? await d.git([...pinnedConfig(lfs), ...remote.args, 'push', '--quiet', remote.url, `${sha}:refs/heads/${ref}`], repo, { ...env, GIT_DIR: repo }) : undefined;
     if (push?.code === 0) {
       out.rescue!.pushed = true;
       return out;

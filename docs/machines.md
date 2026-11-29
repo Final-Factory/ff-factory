@@ -3401,7 +3401,11 @@ LothDesktop and Beast, not just when BEAST is full").
       checkout's path; no such path reaches the rescue, and a whole-path realpath check would refuse macOS's `/var`).
       Mutation check for these: 5 of 5. Also fixed then: the snapshot's copy of the index had a new mtime, which turned off
       git's racily-clean check, so a file rewritten at the same size in the same tick as the last index write was left out
-      of the WIP commit (measured, intermittently); the copy now gets an mtime a second before the original's.
+      of the WIP commit (measured, intermittently); the copy now gets an mtime a second before the original's. And CI's git
+      2.56.1 (this machine's 2.53 does not) writes a remote-tracking ref in the pushing repository for a push to a URL that
+      is one of its remotes' (measured with both gits): `refs/remotes/origin/rescue/...` in the checkout, naming a commit
+      only the scratch repository holds. So the rescue commit is pushed from the scratch repository, which has no remotes
+      and reads the checkout's objects through its alternates; `-c remote.origin.fetch=` does not stop the write.
 - **Urgent and frantic work keeps its sandbox between turns, and its resume never sits Queued** (w5260, lothsahn: "A
   worker blocked on CI keeps its sandbox, or at least gets it back first. While a frantic or urgent worker is between turns,
   its sandbox is not given to lower-priority work"). On 2026-11-23 w5186 (frantic, the Build 63 release waited on it) ended
