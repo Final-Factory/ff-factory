@@ -9,7 +9,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
-import { READ_LOG_LINES_A_DAY, READ_LOG_SESSION, ReadLog, folderOf, helperEnv, readAllowWin, readLogModeOf } from '../machine/readLog.ts';
+import { READ_LOG_LINES_A_DAY, READ_LOG_PROTOCOL, READ_LOG_SESSION, READ_LOG_TASK, ReadLog, folderOf, helperEnv, readAllowWin, readLogModeOf } from '../machine/readLog.ts';
 import { csHelper } from '../machine/workerCaps.ts';
 
 const ENV = { SystemRoot: 'C:\\Windows', ProgramFiles: 'C:\\Program Files', 'ProgramFiles(x86)': 'C:\\Program Files (x86)', ProgramData: 'C:\\ProgramData' };
@@ -218,6 +218,170 @@ test('w6599: the real ETW helper reports a file a host\'s child opens outside th
     r.stop();
     host.kill();
     await new Promise((res) => setTimeout(res, 1500));
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('w6599: the daemon uses the elevated helper through its client when it says hello, and is back on it a minute after it drops, an hour after three drops', async () => {
+  const appDir = fs.mkdtempSync(path.join(os.tmpdir(), 'readlog-'));
+  const lines: string[] = [];
+  const calls: string[][] = [];
+  const clients: ReturnType<typeof fakeHelper>[] = [];
+  const r = new ReadLog({
+    appDir, root: 'F:\\ffw', mode: 'warn', platform: 'win32', env: ENV, hosts: () => [{ session: 's', pid: 100, startedAt: 1 }], log: (l) => lines.push(l), helper: () => 'x.exe', elevated: true,
+    start: (_e, a) => {
+      calls.push(a);
+      const f = fakeHelper();
+      clients.push(f);
+      return f.child;
+    },
+  });
+  r.start();
+  clients[0]!.say({ event: 'hello', protocol: READ_LOG_PROTOCOL });
+  await flush();
+  assert.deepEqual(calls, [['--client', READ_LOG_SESSION]], 'its client only: no child of its own while the elevated helper serves');
+  const p = clients[0]!;
+  assert.ok(p.sent.includes('work F:\\ffw') && p.sent.includes('allow C:\\ProgramData') && p.sent.at(-1) === 'roots 100:1', p.sent.join('\n'));
+  p.say({ event: 'ready' });
+  await flush();
+  assert.ok(lines.some((l) => l.startsWith(`read log: running (the elevated helper, ${READ_LOG_TASK})`)), lines.join('\n'));
+  p.child.emit('exit', 0);
+  await flush();
+  assert.ok(lines.some((l) => /closed its pipe; tried again in a minute/.test(l)), lines.join('\n'));
+  // L4: drops with no ready between them back off to an hour
+  for (let i = 0; i < 2; i++) {
+    (r as unknown as { start(): void }).start();
+    const c = clients.at(-1)!;
+    c.say({ event: 'hello', protocol: READ_LOG_PROTOCOL });
+    await flush();
+    c.child.emit('exit', 0);
+    await flush();
+  }
+  assert.match(lines.at(-1)!, /closed its pipe 3 times in a row within ten minutes of starting; tried again in an hour/, lines.join('\n'));
+  r.stop();
+  fs.rmSync(appDir, { recursive: true, force: true });
+});
+
+test('w7029: a helper that drops after a steady run starts the drop count again; one that drops soon after each ready does not', async () => {
+  const appDir = fs.mkdtempSync(path.join(os.tmpdir(), 'readlog-'));
+  const lines: string[] = [];
+  let at = Date.parse('2026-11-29T12:00:00Z');
+  const clients: ReturnType<typeof fakeHelper>[] = [];
+  const r = new ReadLog({ appDir, root: 'F:\\ffw', mode: 'warn', platform: 'win32', env: ENV, hosts: () => [], log: (l) => lines.push(l), helper: () => 'x.exe', elevated: true, now: () => new Date(at), start: () => { const f = fakeHelper(); clients.push(f); return f.child; } });
+  const leg = async (ranMs: number) => {
+    (r as unknown as { start(): void }).start();
+    const c = clients.at(-1)!;
+    c.say({ event: 'hello', protocol: READ_LOG_PROTOCOL });
+    await flush();
+    c.say({ event: 'ready' });
+    await flush();
+    at += ranMs;
+    c.child.emit('exit', 0);
+    await flush();
+    return lines.at(-1)!;
+  };
+  await leg(1000);
+  await leg(1000);
+  assert.match(await leg(11 * 60_000), /closed its pipe; tried again in a minute/, 'a steady run is not a failing one');
+  await leg(1000);
+  assert.match(await leg(1000), /3 times in a row within ten minutes of starting; tried again in an hour/);
+  r.stop();
+  fs.rmSync(appDir, { recursive: true, force: true });
+});
+
+test('w6599: no elevated helper (no pipe, a squatter\'s pipe, one of another protocol, a client that ends) falls back to the daemon\'s own child and says why', async () => {
+  const appDir = fs.mkdtempSync(path.join(os.tmpdir(), 'readlog-'));
+  for (const kind of ['absent', 'squatter', 'protocol', 'ended'] as const) {
+    const lines: string[] = [];
+    const client = fakeHelper();
+    const own = fakeHelper();
+    let killed = 0;
+    Object.assign(client.child, { kill: () => (killed++, true) });
+    const calls: string[][] = [];
+    const r = new ReadLog({ appDir, root: 'F:\\ffw', mode: 'warn', platform: 'win32', env: ENV, hosts: () => [], log: (l) => lines.push(l), helper: () => 'x.exe', elevated: true, start: (_e, a) => (calls.push(a), a[0] === '--client' ? client.child : own.child) });
+    r.start();
+    if (kind === 'absent') client.say({ event: 'no-pipe', why: 'the elevated helper task (FFFactoryReadLog) is not installed or not running' });
+    else if (kind === 'squatter') client.say({ event: 'no-pipe', why: 'its pipe is served by S-1-5-21-9-9-9-1001, not SYSTEM or Administrators: refused' });
+    else if (kind === 'protocol') client.say({ event: 'hello', protocol: READ_LOG_PROTOCOL + 1 });
+    else client.child.emit('close', 3);
+    await flush();
+    assert.deepEqual(calls, [['--client', READ_LOG_SESSION], [READ_LOG_SESSION]], kind);
+    assert.ok(kind === 'ended' || killed === 1, `${kind}: its client is ended`);
+    if (kind === 'absent') {
+      // w7029: a fallback that runs says why it is not the elevated helper
+      own.say({ event: 'ready' });
+      await flush();
+      assert.ok(lines.some((l) => l.startsWith('read log: running (its own helper: the elevated helper task (FFFactoryReadLog) is not installed or not running)')), lines.join('\n'));
+    }
+    own.say({ event: 'error', why: 'EnableTraceEx2 failed for Microsoft-Windows-Kernel-File: access denied (5)' });
+    await flush();
+    own.child.emit('exit', 1);
+    const off = lines.find((l) => l.startsWith('read log: off for now')) ?? '';
+    const want = { absent: /the elevated helper task \(FFFactoryReadLog\) is not installed or not running: an install or update adds it in its administrator prompt\); tried again in an hour/, squatter: /served by S-1-5-21-9-9-9-1001, not SYSTEM or Administrators: refused: an install/, protocol: /speaks protocol 2, this daemon 1/, ended: /client ended before its hello \(exit 3\)/ }[kind];
+    assert.match(off, want, off);
+    r.stop();
+  }
+  fs.rmSync(appDir, { recursive: true, force: true });
+});
+
+test('w6599: winReadLog.cs speaks the protocol the daemon expects, its pipe admits SYSTEM and the daemon\'s account only, and its client trusts only a SYSTEM or Administrators pipe', () => {
+  const cs = fs.readFileSync(path.join(import.meta.dirname, '..', 'machine', 'winReadLog.cs'), 'utf8');
+  assert.equal(Number(/public const int PROTOCOL = (\d+);/.exec(cs)?.[1]), READ_LOG_PROTOCOL);
+  // F3/F4: the daemon's SID may read and write but never make an instance of the name; no Low process gets in at all
+  // owned by Administrators, which no squatter can name (w7029: so the client's owner check holds on CI as under SYSTEM)
+  assert.match(cs, /"O:BAD:P\(A;;GA;;;SY\)\(A;;0x12008b;;;" \+ sid \+ "\)S:\(ML;;NWNRNX;;;ME\)"/);
+  assert.match(cs, /public const uint CLIENT_ACCESS = 0x12008B;/);
+  assert.equal(0x12008b & 0x4, 0, 'no FILE_CREATE_PIPE_INSTANCE');
+  assert.match(cs, /TrustedOwner\(string sid\) \{ return sid == "S-1-5-18" \|\| sid == "S-1-5-32-544"; \}/);
+  assert.match(cs, /SECURITY_SQOS_PRESENT \| SECURITY_IDENTIFICATION/);
+  assert.match(cs, /PIPE_REJECT_REMOTE_CLIENTS/);
+  assert.match(cs, /FILE_FLAG_FIRST_PIPE_INSTANCE/);
+});
+
+test('w6599: the elevated helper\'s --serve relays the real helper over its pipe, and the daemon logs through it (Windows)', { skip: process.platform !== 'win32' }, async (t) => {
+  const tmp = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'readlog-serve-')));
+  const appDir = path.join(tmp, 'app');
+  const root = path.join(tmp, 'root');
+  fs.mkdirSync(root, { recursive: true });
+  const outside = path.join(tmp, 'outside-served.txt');
+  fs.writeFileSync(outside, 'x');
+  const exe = csHelper(appDir, path.join(import.meta.dirname, '..', 'machine', 'winReadLog.cs'), 'ffreadlog', 'read log test', (l) => t.diagnostic(l));
+  assert.ok(exe, 'the helper builds with Add-Type');
+  const sid = /S-1-\d+(-\d+)+/.exec(spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', '[Security.Principal.WindowsIdentity]::GetCurrent().User.Value'], { encoding: 'utf8' }).stdout)?.[0];
+  assert.ok(sid, 'whoami gives this account\'s SID');
+  // the task's command line, run here as this account (an administrator on CI) instead of SYSTEM
+  const session = 'ffw-readlog-test2';
+  const server = spawn(exe, ['--serve', session, sid], { stdio: ['ignore', 'ignore', 'pipe'] });
+  server.stderr!.on('data', (b: Buffer) => t.diagnostic(`serve: ${b.toString().trim()}`));
+  const hostAt = Date.now();
+  const host = spawn(process.execPath, ['-e', `process.stdin.once('data', () => { const r = require('child_process').spawnSync('cmd.exe', ['/d', '/c', 'type', ${JSON.stringify(outside)}], { stdio: 'ignore' }); process.exit(r.status ?? 1); });`], { stdio: ['pipe', 'ignore', 'ignore'] });
+  const lines: string[] = [];
+  const until = async (ok: () => boolean, ms: number) => {
+    for (const end = Date.now() + ms; Date.now() < end && !ok(); ) await new Promise((res) => setTimeout(res, 250));
+    return ok();
+  };
+  await new Promise((res) => setTimeout(res, 3000));
+  // a name nobody serves: the client says so and exits 3, so the daemon runs its own child
+  const none = spawnSync(exe, ['--client', 'ffw-readlog-nobody'], { encoding: 'utf8', timeout: 30_000 });
+  assert.equal(none.status, 3, none.stdout);
+  assert.match(none.stdout, /"event":"no-pipe".*not installed or not running/);
+  // no `start`: the daemon's way, its client of the pipe first
+  const r = new ReadLog({ appDir, root, mode: 'warn', platform: 'win32', hosts: () => [{ session: 'serve-session', pid: host.pid!, startedAt: hostAt }], log: (l) => (lines.push(l), t.diagnostic(l)), helper: () => exe, session });
+  try {
+    r.start();
+    await until(() => lines.some((l) => l.startsWith('read log: running') || l.startsWith('read log: off')), 30_000);
+    const denied = lines.find((l) => l.includes('access denied'));
+    if (denied && !process.env.CI) return t.skip('this account may not start an ETW session (not an administrator here)');
+    assert.ok(lines.some((l) => l.startsWith('read log: running (the elevated helper, FFFactoryReadLog)')), lines.join('\n'));
+    await new Promise((res) => setTimeout(res, 2000));
+    host.stdin!.write('go\n');
+    assert.ok(await until(() => lines.some((l) => l.includes(outside)), 20_000), `the outside read is flagged through the pipe:\n${lines.join('\n')}`);
+  } finally {
+    r.stop();
+    host.kill();
+    await new Promise((res) => setTimeout(res, 1500));
+    server.kill();
+    spawnSync(exe, [session, 'stop'], { windowsHide: true, timeout: 30_000, stdio: 'ignore' });
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
