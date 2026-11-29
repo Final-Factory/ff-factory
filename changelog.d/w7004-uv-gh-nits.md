@@ -1,1 +1,2 @@
 - w7004 (w7041 review nits): a Windows uv or gh placement stages in a folder of its own run, removes its stages and put-aside copies an hour old, leaves no `.old-*` copy when its stamp cannot be written, and says rightly what it runs on C:.
+- w7004 (w7047 review): the Windows uv/gh tidy judges a stage or `.old-*` copy by the time in its name, matches only its own tool, and its failure clean-up never throws.

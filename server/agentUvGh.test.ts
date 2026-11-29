@@ -202,23 +202,46 @@ test('w7041 review N2: a stamp that cannot be written keeps the new copy and lea
   assert.deepEqual(fs.readdirSync(path.join(root, 'tools')).sort(), ['uv', 'uv.json']);
 });
 
-test('w7041 review N2, N3: each run stages in its own folder; stages and .old-* copies an hour old are removed, newer ones and other tools kept', async () => {
+test('w7041 review N2, N3: each run stages in its own folder, and removes only its own stages and .old-* copies an hour old by the time in their name', async () => {
   const root = tmp();
   const tools = path.join(root, 'tools');
   fs.mkdirSync(tools, { recursive: true });
   const now = Date.now();
-  const make = (n: string, age: number) => {
+  const longAgo = now - LEFTOVER_MS - 60_000;
+  const make = (n: string, mtime: number) => {
     fs.mkdirSync(path.join(tools, n));
-    const t = new Date(now - age);
-    fs.utimesSync(path.join(tools, n), t, t);
+    fs.utimesSync(path.join(tools, n), new Date(mtime), new Date(mtime));
   };
-  for (const n of ['uv-0.13.10.part', 'uv-0.13.10.part-1', 'uv.old-1']) make(n, LEFTOVER_MS + 1000);
-  for (const n of ['uv-0.13.10.part-2', 'gh.old-3', 'uvx-keep']) make(n, n === 'uv-0.13.10.part-2' ? 1000 : LEFTOVER_MS + 1000);
-  const { d, ran } = uv();
-  d.now = () => now;
-  assert.equal((await ensureAgentUv(root, d))?.status, 'installed');
-  assert.ok(ran.some((r) => r.startsWith('tar.fake') && r.includes(`uv-0.13.10.part-${now}`)), ran.join('\n'));
-  assert.deepEqual(fs.readdirSync(tools).sort(), ['gh.old-3', 'uv', 'uv-0.13.10.part-2', 'uv.json', 'uvx-keep']);
+  const gone = [`uv-0.13.10.part-${longAgo}`, `uv.old-${longAgo}`, `uv.old-${now + LEFTOVER_MS + 60_000}`, 'gh-2.106.0.part'];
+  // A fresh .old-<ts> keeps the mtime of the copy it was (a rename does, w7047 review): its name says it is fresh.
+  const kept = [`uv.old-${now - 1000}`, `uv-0.13.10.part-${now - 1000}`, 'uv-0.13.10.part', `uvx.old-${longAgo}`, `uvw-0.13.10.part-${longAgo}`, 'uv.old-abc', `ghx.old-${longAgo}`, 'uvx-keep'];
+  for (const n of [...gone, ...kept]) make(n, longAgo);
+  // The fixed name of before has no time in it: its mtime is its age, and one a little in the future is kept.
+  fs.utimesSync(path.join(tools, 'uv-0.13.10.part'), new Date(now + 1000), new Date(now + 1000));
+  const u = uv();
+  u.d.now = () => now;
+  assert.equal((await ensureAgentUv(root, u.d))?.status, 'installed');
+  assert.ok(u.ran.some((r) => r.startsWith('tar.fake') && r.includes(`uv-0.13.10.part-${now}`)), u.ran.join('\n'));
+  const g = gh();
+  g.d.now = () => now;
+  assert.equal((await ensureAgentGh(root, g.d))?.status, 'installed');
+  assert.deepEqual(fs.readdirSync(tools).sort(), [...kept, 'gh', 'gh.json', 'uv', 'uv.json'].sort());
+});
+
+test('w7047 review: a failure whose clean-up cannot remove the stage still only warns, never throws', async () => {
+  const root = tmp();
+  const { d, said } = uv({ unpackFails: true });
+  const orig = fs.rmSync;
+  (fs as { rmSync: typeof fs.rmSync }).rmSync = ((p: fs.PathLike, o?: fs.RmOptions) => {
+    if (/\.part-\d+$/.test(String(p))) throw Object.assign(new Error('busy'), { code: 'EBUSY' });
+    return orig(p, o);
+  }) as typeof fs.rmSync;
+  try {
+    assert.equal(await ensureAgentUv(root, d), undefined);
+  } finally {
+    (fs as { rmSync: typeof fs.rmSync }).rmSync = orig;
+  }
+  assert.ok(said.some((l) => l.startsWith('WARNING') && l.includes('did not unpack')), said.join('\n'));
 });
 
 test('skips off Windows, and on a CPU with no pinned build, touching nothing', async () => {
