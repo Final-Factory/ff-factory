@@ -2561,6 +2561,7 @@ export class Daemon {
     this.timers.push(setInterval(loopLabel('timer benchRunners.tick', () => void this.benchRunners.tick()), 5_000));
     this.timers.push(setInterval(loopLabel('timer loadGate.tick', () => void this.loadGate.tick().then(() => this.sendRunnerHold())), 5_000));
     this.timers.push(setInterval(loopLabel('timer runnerUnits.tick', () => void this.runnerUnits.tick()), 60_000));
+    this.timers.push(setInterval(loopLabel('timer machineConfig', () => this.sendMachineConfig()), 60_000));
     if (this.runnerEnv) this.timers.push(setInterval(loopLabel('timer runnerEnv.tick', () => void this.runnerEnv?.tick()), 60_000));
     this.timers.push(setInterval(loopLabel('timer hookRefresh.tick', () => void this.hookRefresh.tick()), 60_000));
     // w6902: a first look a minute after the start (Windows says once it has nothing to look at), then every 10 minutes
@@ -3083,6 +3084,30 @@ export class Daemon {
     ws.ping();
   }
 
+  /** The machine config report last sent (w7038), so a resend goes only when it changes. */
+  private machineConfigKey?: string;
+
+  /** w7038: the report the hello carries, kept as the last one sent. */
+  private machineConfigSent<T>(report: T): T {
+    this.machineConfigKey = JSON.stringify(report ?? null);
+    return report;
+  }
+
+  /**
+   * w7038: the machine config report again when it changed since the last one sent. An enforcing update writes the file
+   * after this daemon is up (scripts/worker/worker.ts machineConfigWrite), so the hello's report is from before the write
+   * and list_machines said "no config file yet" until the next reconnect. A report that could not be read is not sent.
+   */
+  sendMachineConfig() {
+    if (this.ws?.readyState !== WebSocket.OPEN || !this.welcomed) return;
+    const report = this.machineConfigReport();
+    if (!report) return;
+    const key = JSON.stringify(report);
+    if (key === this.machineConfigKey) return;
+    this.machineConfigKey = key;
+    this.send({ type: 'machine_config', report });
+  }
+
   /** The last runner hold report sent on this link (w5916), so it goes only when it changes. */
   private runnerHoldKey?: string;
 
@@ -3305,7 +3330,7 @@ export class Daemon {
         // w6603: its tools' versions and feature keys, for the portal's per-OS drift check.
         ...(baseline ? { baseline } : {}),
         // w6949 (warn stage): where daemon.json is off its machine config, and the config's portal section to compare.
-        machineConfig: this.machineConfigReport(),
+        machineConfig: this.machineConfigSent(this.machineConfigReport()),
       },
     });
     this.flush();

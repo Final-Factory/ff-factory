@@ -3084,6 +3084,14 @@ export class MachineManager {
         } else if (r) this.update(id, { runnerHold: r });
         return;
       }
+      case 'machine_config': {
+        // w7038: a report newer than the hello's (an enforcing update wrote the file after the daemon came up). One that
+        // does not sanitize keeps the last, so the guard's protected path (agents.ts) never goes.
+        const info = this.store.machines.get(id)?.info;
+        const machineConfig = sanitizeMachineConfigReport(msg.report);
+        if (info && machineConfig) this.update(id, { info: { ...info, machineConfig } });
+        return;
+      }
       case 'host_health':
         if (msg.health && typeof msg.health === 'object') this.update(id, { guard: msg.health });
         return;

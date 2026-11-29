@@ -126,6 +126,12 @@ test('w6949: daemon.json keys no list knows are a difference outside the config'
   assert.deepEqual(unknownDaemonKeys(j), []);
 });
 
+test('w7038: the enforce switch is a known daemon.json key, not a difference outside the config', () => {
+  // LothDesktop with enforce on said "daemon.json keys no config or install writes: machineConfig" on every update.
+  assert.deepEqual(unknownDaemonKeys({ ...DAEMON, machineConfig: 'enforce' }), []);
+  assert.deepEqual(unknownDaemonKeys({ ...DAEMON, machineConfig: 'warn', oldThing: 1 }), ['oldThing']);
+});
+
 test('w6949: drift between machines of an OS that the config does not hold is named', () => {
   const drifts = [
     { key: 'flag.storeLock', values: [{ value: '"on"', machines: ['beast'] }, { value: 'unset', machines: ['lothdesktop'] }] },

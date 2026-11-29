@@ -369,7 +369,7 @@ export function portalConfigDrift(c: MachineConfig, portal: Record<string, unkno
 
 /** daemon.json keys no list knows (hand-set, or left by an older install): a difference outside the config. */
 export function unknownDaemonKeys(daemon: Record<string, unknown>): string[] {
-  const known = new Set<string>([...CONFIG_DAEMON_KEYS, ...DERIVED_DAEMON_KEYS, ...SECRET_DAEMON_KEYS, 'sandboxes']);
+  const known = new Set<string>([...CONFIG_DAEMON_KEYS, ...DERIVED_DAEMON_KEYS, ...SECRET_DAEMON_KEYS, ...SWITCH_DAEMON_KEYS, 'sandboxes']);
   return Object.keys(daemon).filter((k) => !known.has(k)).sort();
 }
 

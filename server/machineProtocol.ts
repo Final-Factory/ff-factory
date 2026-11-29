@@ -506,6 +506,8 @@ export type FromDaemon =
   | { type: 'host_health'; health: Pick<HostHealth, 'checkedAt' | 'sandboxRoot' | 'level' | 'detail' | 'blocked'> }
   /** w5916: what a person's hold does to its CI runners (draining, stopped), at welcome and when it changes; null: no hold. */
   | { type: 'runner_hold'; report: RunnerHoldReport | null }
+  /** w7038: its machine config report (as the hello's info.machineConfig) when it changed since the hello; a portal before it ignores it. */
+  | { type: 'machine_config'; report: unknown }
   /** Its worker write fence's state, at welcome and when it changes (w5555): a failed one holds its sandbox workers. */
   | { type: 'worker_fence'; fence: WorkerFenceReport }
   /** The session's current record (the daemon's AgentSession changed it). */
