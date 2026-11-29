@@ -649,6 +649,55 @@ clean and places the agent again when it resumes (docs/machines.md, "Released sa
 sandbox held, and `list_sandboxes` says why. On LothDesktop at 08:29 UTC on 2026-10-07, the update stopped Ben's 77956901, which had no
 check-in, and slot2 showed FREE.
 
+### Mac and Linux: one installer, the same steps (w6919)
+
+Part of w6913 ("one installer per OS; updating = re-running it"). On a Mac or Linux PC `join.sh` and `install.sh` take the
+same steps, so a re-run of either updates what is there.
+
+**The tools** (`scripts/worker/tools.sh`, sourced by both; `ff_tools <root>`). One pinned set, the same on every machine of an OS:
+
+| Tool | Where it comes from |
+|---|---|
+| node | nodejs.org's build of `AGENT_NODE.version` (`server/agentNodePin.ts`, v24.22.1 today), checked against the SHA-256 pinned in tools.sh for darwin-arm64, darwin-x64, linux-x64 and linux-arm64, unpacked at `<root>/daemon/node-<version>` (the folder Windows uses), stamped `.ff-pinned` with that SHA. Its tarball is kept in `<root>/daemon/node-package` so a repair needs no download. |
+| git 2.48+ | the computer's own (there is no portable build); offered through Homebrew on a Mac, else named with its install line. |
+| git-lfs, Claude Code | the computer's own; offered (Homebrew, `claude.ai/install.sh`), else named as missing. |
+
+`join.sh` runs it for a new machine once the root is known; `install.sh` runs it at the start of every install, `--update`
+and `--reinstall` (`--tools` and a fresh install into a folder of other files use the pinned node only when it is already
+right and place none). A right copy is kept; a wrong one is replaced through a stage, the old copy put aside first and put
+back if the new one cannot be put in place. A failed download, a SHA that is not the pinned one or a node that says another
+version changes nothing: the computer's own node is used (with a WARNING) and the next install or update tries again.
+`worker.ts` runs the daemon (the LaunchAgent's ProgramArguments, the unit's ExecStart) on the pinned node when it is there,
+stamped and says the pinned version (`scripts/worker/unixTools.ts` `pinnedNode`), else on the computer's own. An update keeps
+its PATH's order (`mergePath`), so only the daemon's own command line moves to the pinned node on a machine installed earlier.
+
+Not yet in ffw on Mac and Linux (handed up as follow-ups): the daemon's Python, and git-lfs.
+
+**A re-run finds every install.** `join.sh` with no `--root` reads every `~/Library/LaunchAgents/com.fffactory.daemon*.plist`
+and `~/.config/systemd/user/com.fffactory.daemon*.service`, so an instance's `com.fffactory.daemon.<name>` counts too, and
+takes each one's root from the `<root>/daemon/app` (or `daemon/code/app`) it names. One install: it is updated. Several: they
+are listed and a person picks a number; with `--yes` or no terminal the main one (`com.fffactory.daemon`) is updated, or with
+none of them main it stops and asks for `--root`.
+
+**A failed portal-key fetch is retried.** When `GET /machine/ssh` fails during an install without `--no-ssh`, root.json records
+`portalKeyPending` (`at`, `error`), and the next install or update asks for the key again (`planUpdate` sets `ssh` while it is
+there). It is deleted once the key is placed; `--no-ssh` drops it.
+
+**`--reinstall` on Mac and Linux** (`worker.ts reinstall`, `scripts/worker/reinstallPosix.ts`; `join.sh --reinstall`,
+`install.sh --reinstall`). Windows' reinstall moves the root onto a Dev Drive (below); a Mac or Linux PC has none, so its
+reinstall makes the install again in place with the settings `daemon.json` holds (`planUpdate`, as an update reads them), its
+credential, `REINSTALL_KEEPS` (repo, secrets, nightly lab, temp and scratch folders) and the pinned node:
+
+1. It refuses, changing nothing, while an agent runs here (the portal is asked), a process other than the daemon names the
+   root (Unity in a sandbox, a player, a shell), a sandbox holds unpushed or uncommitted work, it runs under the install's own
+   daemon (an agent's shell; run it over ssh or from a terminal), or an earlier reinstall's `<root>/.reinstall/old-*` is still
+   there. `--anchor` is Windows only.
+2. It holds the portal's redeploys, keeps the LaunchAgent's or unit's text and stops the daemon.
+3. Every other entry of the root goes aside into `<root>/.reinstall/old-<stamp>` (renames on one volume; if one will not move,
+   the rest go back and it stops), and a fresh install runs.
+4. Done: the old install is deleted. Failed: what the new one made goes, the old entries, root.json and the service file come
+   back, the old daemon is started again, and it exits 2, so a machine nobody is at keeps working.
+
 ### The agent tools (w1476)
 
 Lothsahn, 2026-10-18: "Please create a new work item that deploying the latest tools is part of every deploy operation".

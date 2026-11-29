@@ -1,0 +1,105 @@
+// w6919: the Mac and Linux reinstall's file moves (reinstallPosix.ts; docs/worker-install.md "Reinstalling"): the old
+// install goes aside and comes back whole when the new one fails, with its pinned node, on a temp folder.
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { test } from 'node:test';
+import { DAEMON_NODE_FOLDER } from '../../server/agentNodePin.ts';
+import { tmpDir } from '../../server/testTmp.ts';
+import { leftoverAside, processesNaming, putOldInstallBack, setOldInstallAside } from './reinstallPosix.ts';
+import { ancestorsRun, reinstallProblems, type Manifest } from './worker.ts';
+
+function oldInstall(): string {
+  const root = tmpDir('ffreinst-');
+  fs.writeFileSync(path.join(root, 'root.json'), '{"machineId":"m5"}');
+  fs.mkdirSync(path.join(root, 'daemon', 'app'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'daemon', 'daemon.json'), '{"old":true}');
+  fs.mkdirSync(path.join(root, 'daemon', DAEMON_NODE_FOLDER, 'bin'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'daemon', DAEMON_NODE_FOLDER, 'bin', 'node'), 'node');
+  fs.mkdirSync(path.join(root, 'daemon', 'node-package'));
+  for (const d of ['sandboxes', 'secrets', 'repo', 'tmp']) fs.mkdirSync(path.join(root, d));
+  fs.writeFileSync(path.join(root, 'secrets', 'token'), 't');
+  return root;
+}
+
+test('reinstall in place: the old install goes aside but the kept folders and the pinned node stay; a failure puts it all back', () => {
+  const root = oldInstall();
+  const a = setOldInstallAside(root, ['secrets', 'repo', 'tmp', '.reinstall'], 'S1');
+  assert.deepEqual(a.moved.sort(), ['daemon', 'sandboxes']);
+  assert.deepEqual(fs.readdirSync(root).sort(), ['.reinstall', 'daemon', 'repo', 'root.json', 'secrets', 'tmp']);
+  assert.deepEqual(fs.readdirSync(path.join(root, 'daemon')).sort(), ['node-package', DAEMON_NODE_FOLDER].sort(), 'the new daemon folder starts with only the pinned node');
+  assert.equal(fs.readFileSync(path.join(a.old, 'daemon', 'daemon.json'), 'utf8'), '{"old":true}');
+  assert.ok(fs.existsSync(path.join(a.old, 'root.json')), "root.json's copy goes with the old install");
+  assert.deepEqual(leftoverAside(root), [a.old]);
+
+  // The new install makes its own files, then fails.
+  fs.writeFileSync(path.join(root, 'daemon', 'daemon.json'), '{"new":true}');
+  fs.mkdirSync(path.join(root, 'sandboxes', 'slot1'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'root.json'), '{"machineId":"new"}');
+  const back = putOldInstallBack(a);
+  assert.deepEqual(back.errors, []);
+  assert.equal(fs.readFileSync(path.join(root, 'daemon', 'daemon.json'), 'utf8'), '{"old":true}');
+  assert.ok(fs.existsSync(path.join(root, 'daemon', DAEMON_NODE_FOLDER, 'bin', 'node')), 'the pinned node is back in the old daemon folder');
+  assert.ok(fs.existsSync(path.join(root, 'daemon', 'app')));
+  assert.deepEqual(fs.readdirSync(path.join(root, 'sandboxes')), [], 'the old, empty sandboxes folder');
+  assert.equal(fs.readFileSync(path.join(root, 'root.json'), 'utf8'), '{"machineId":"m5"}');
+  assert.equal(fs.readFileSync(path.join(root, 'secrets', 'token'), 'utf8'), 't');
+  assert.ok(fs.existsSync(path.join(back.failed, 'daemon', 'daemon.json')), 'what the new install made is in failed-<stamp> for the caller to delete');
+  assert.deepEqual(leftoverAside(root), [], 'old-<stamp> is gone');
+});
+
+test('reinstall in place: an entry that will not move leaves nothing half done', () => {
+  const root = oldInstall();
+  const before = fs.readdirSync(root).sort();
+  let n = 0;
+  const flaky = (from: string, to: string) => {
+    if (++n === 2) throw Object.assign(new Error('busy'), { code: 'EBUSY' });
+    fs.renameSync(from, to);
+  };
+  assert.throws(() => setOldInstallAside(root, ['secrets', 'repo', 'tmp', '.reinstall'], 'S2', flaky), /could not set .* aside \(EBUSY\).*Nothing was changed/);
+  assert.deepEqual(fs.readdirSync(root).filter((x) => x !== '.reinstall').sort(), before);
+  assert.equal(fs.readFileSync(path.join(root, 'daemon', 'daemon.json'), 'utf8'), '{"old":true}');
+  assert.deepEqual(leftoverAside(root), []);
+
+  // Putting back: one entry that will not move is reported, the rest still move, and old-<stamp> stays for a person.
+  const a = setOldInstallAside(root, ['secrets', 'repo', 'tmp', '.reinstall'], 'S3');
+  const stuck = (from: string, to: string) => {
+    if (from === path.join(a.old, 'sandboxes')) throw Object.assign(new Error('busy'), { code: 'EBUSY' });
+    fs.renameSync(from, to);
+  };
+  const back = putOldInstallBack(a, stuck);
+  assert.equal(back.errors.length, 1);
+  assert.match(back.errors[0]!, /sandboxes.*EBUSY/);
+  assert.equal(fs.readFileSync(path.join(root, 'daemon', 'daemon.json'), 'utf8'), '{"old":true}');
+  assert.deepEqual(leftoverAside(root), [a.old]);
+});
+
+test('reinstall in place: the processes that hold the install, not the installer, its shell or the daemon it stops', () => {
+  const ps = [
+    '  1     0 /sbin/launchd',
+    ' 100     1 /Users/u/ffw/daemon/node-v24.22.1/bin/node /Users/u/ffw/daemon/app/machine/daemon.ts',
+    ' 200   100 /Users/u/ffw/daemon/node-v24.22.1/bin/node /Users/u/ffw/daemon/app/machine/agentHost.ts',
+    ' 300     1 /Applications/Unity/Unity -projectPath /Users/u/ffw/sandboxes/slot1',
+    ' 400     1 sshd: u@ttys001',
+    ' 401   400 -zsh',
+    ' 402   401 bash /Users/u/ffw/tmp/src/scripts/worker/install.sh --reinstall --root /Users/u/ffw',
+    ' 403   402 node /Users/u/ffw/tmp/src/scripts/worker/worker.ts reinstall --root /Users/u/ffw',
+    ' 500     1 vim /Users/u/ffw2/notes.txt',
+    ' 600     1 tail -f /Users/u/ffw',
+  ].join('\n');
+  const isDaemon = (c: string) => c.includes('/Users/u/ffw/daemon/') && /machine\/(daemon|agentHost)\.ts/.test(c);
+  const found = processesNaming(ps, ['/Users/u/ffw'], 403, isDaemon);
+  assert.deepEqual(found.map((x) => x.split(':')[0]), ['300', '600'], 'Unity in a sandbox and a shell on the root; not ffw2, not the installer chain');
+  assert.equal(ancestorsRun(ps, 403, isDaemon), false, 'over ssh');
+  assert.equal(ancestorsRun(`${ps}\n 700   200 bash -c reinstall\n 701   700 node worker.ts reinstall`, 701, isDaemon), true, "from an agent's shell under the daemon");
+});
+
+test('reinstallProblems on a Mac or Linux PC: no elevated session or Dev Drive asked; the daemon\'s own shell and a leftover aside refuse', () => {
+  const manifest = { machineId: 'm5' } as unknown as Manifest;
+  const base = { root: '/Users/u/ffw', windows: false, elevated: false, manifest, agents: [], processes: [], risks: [], seedBytes: 0, freeBytes: 100 * 1024 ** 3 };
+  assert.deepEqual(reinstallProblems(base).problems, []);
+  assert.match(reinstallProblems({ ...base, underDaemon: true }).problems.join(), /runs under the install's own daemon/);
+  assert.match(reinstallProblems({ ...base, leftover: ['/Users/u/ffw/.reinstall/old-1'] }).problems.join(), /old-1 holds an earlier reinstall's old install/);
+  assert.match(reinstallProblems({ ...base, manifest: undefined }).problems.join(), /no root\.json/);
+  assert.match(reinstallProblems({ ...base, windows: true }).problems.join(), /elevated session/, 'Windows still needs one');
+});
