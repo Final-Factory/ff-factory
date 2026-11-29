@@ -382,39 +382,66 @@ test('w7002 enforce: an enforcing machine gets its portal values from its file, 
     { type: 'cleanup_config', config: { everyMinutes: 120, softFreeGB: 50, staleOutput: { mode: 'warn' } } },
   ]);
   assert.equal(machineConfigLine(m.info!.machineConfig, machines.configValuesOf(m), {}, [], machines.mcSyncs.get('pc'))?.includes('the portal took from the file: maxUnity 3 -> 2'), true);
-  const writes = () => sent.filter((x) => (x as { type: string }).type === 'machine_config_portal');
-  assert.deepEqual(writes(), [], 'nothing written in the pass that took');
+  type Write = { type: string; values: Record<string, unknown>; seq: number };
+  const all = () => sent.filter((x) => (x as { type: string }).type === 'machine_config_portal') as Write[];
+  const writes = () => all().map(({ type, values }) => ({ type, values }));
+  const seq = () => all().at(-1)!.seq;
+  const done = (portal: Record<string, unknown>, extra: Record<string, unknown> = {}) => send(report(portal, { trusted: true, portalSeq: seq(), ...extra }));
   // personPlay's `who` comes from the config's defaults, so the portal cannot hold the file's value as it is: the file's stays
-  // the agreement and the portal's next pass writes its own into the file once (w7002 review 3), not a take every report.
-  const who = { ...file, personPlay: { enabled: true, graceMinutes: 5, who: 'Ben' } };
-  // A person changes maxUnity on the portal: the daemon is told to write it into the file.
+  // the agreement and a second pass at once writes the portal's into the file (w7002 review 3, 4), not a take every report.
+  const pp = { enabled: true, graceMinutes: 5, who: 'Ben' };
+  const who = { ...file, personPlay: pp };
+  assert.deepEqual(writes(), [{ type: 'machine_config_portal', values: { personPlay: pp } }]);
+  assert.equal(typeof seq(), 'number');
+  // A person changes maxUnity on the portal: the daemon is told to write it into the file, with personPlay not yet done.
   machines.deployMachine({ id: 'pc', maxUnity: 1 });
   assert.equal(store.machines.get('pc')!.maxUnity, 1, "the person's value stays");
-  assert.deepEqual(writes(), [{ type: 'machine_config_portal', values: { maxUnity: 1, personPlay: { enabled: true, graceMinutes: 5, who: 'Ben' } } }]);
+  assert.deepEqual(writes().at(-1), { type: 'machine_config_portal', values: { personPlay: pp, maxUnity: 1 } });
+  const n = writes().length;
   // The file's report still says 2 until the daemon wrote it: the portal keeps the person's 1 and does not resend at once.
   send(report({ ...file, maxUnity: 2 }, { trusted: true }));
   assert.equal(store.machines.get('pc')!.maxUnity, 1);
-  assert.equal(writes().length, 1);
+  assert.equal(writes().length, n);
   assert.equal(appConfig.filter((x) => (x as string[])[1] === 'personPlay').length, 1, 'personPlay taken once only');
   // Written: they agree, and a later change in the file alone is taken again.
-  send(report({ ...who, maxUnity: 1 }, { trusted: true }));
+  done({ ...who, maxUnity: 1 });
   assert.equal(store.machines.get('pc')!.machineConfigBase?.maxUnity, 1);
-  for (let i = 0; i < 3; i++) send(report({ ...who, maxUnity: 1 }, { trusted: true }));
+  for (let i = 0; i < 3; i++) done({ ...who, maxUnity: 1 });
   assert.equal(appConfig.length, 3, 'nothing taken again once they agree');
-  assert.equal(writes().length, 1, 'nothing written again once they agree');
-  send(report({ ...who, maxUnity: 2 }, { trusted: true }));
+  assert.equal(writes().length, n, 'nothing written again once they agree');
+  done({ ...who, maxUnity: 2 });
   assert.equal(store.machines.get('pc')!.maxUnity, 2);
   // A person changes it and back before the daemon's report shows the first write: that report is the portal's own write
   // coming back, so the person's last value goes to the file instead of being undone (w7002 review 3, P1).
   machines.deployMachine({ id: 'pc', maxUnity: 1 });
   machines.deployMachine({ id: 'pc', maxUnity: 2 });
-  send(report({ ...who, maxUnity: 1 }, { trusted: true }));
+  done({ ...who, maxUnity: 1 });
   assert.equal(store.machines.get('pc')!.maxUnity, 2, "the person's last value stays");
   assert.deepEqual(writes().at(-1), { type: 'machine_config_portal', values: { maxUnity: 2 } });
-  send(report({ ...who, maxUnity: 2 }, { trusted: true }));
-  assert.equal(store.machines.get('pc')!.maxUnity, 2);
+  done({ ...who, maxUnity: 2 });
   assert.equal(store.machines.get('pc')!.machineConfigBase?.maxUnity, 2);
-  // A warn machine is only reported, as before.
-  send(report({ maxSandboxes: 4, maxUnity: 3 }, { mode: 'warn' }));
+  // Two writes in flight (the second kept by the daemon for after its check), then a change back: the report of the first
+  // (its portalSeq below the last write's) and then of the second are both the portal's own (w7002 review 4, P1).
+  machines.deployMachine({ id: 'pc', maxUnity: 3 });
+  const first = seq();
+  machines.deployMachine({ id: 'pc', maxUnity: 4 });
+  const second = seq();
+  machines.deployMachine({ id: 'pc', maxUnity: 2 });
+  send(report({ ...who, maxUnity: 3 }, { trusted: true, portalSeq: first }));
   assert.equal(store.machines.get('pc')!.maxUnity, 2);
+  assert.deepEqual(writes().at(-1), { type: 'machine_config_portal', values: { maxUnity: 2 } });
+  send(report({ ...who, maxUnity: 4 }, { trusted: true, portalSeq: second }));
+  assert.equal(store.machines.get('pc')!.maxUnity, 2, "the person's last value stays");
+  done({ ...who, maxUnity: 2 });
+  assert.equal(store.machines.get('pc')!.machineConfigBase?.maxUnity, 2);
+  // A write the daemon is done with but did not make, then a change back and a hand edit: the edit is the file's, taken
+  // (w7002 review 4, P2).
+  machines.deployMachine({ id: 'pc', maxUnity: 3 });
+  done({ ...who, maxUnity: 2 }, { writeError: 'EPERM' });
+  machines.deployMachine({ id: 'pc', maxUnity: 2 });
+  done({ ...who, maxUnity: 3 });
+  assert.equal(store.machines.get('pc')!.maxUnity, 3, 'the hand edit is taken');
+  // A warn machine is only reported, as before.
+  send(report({ maxSandboxes: 4, maxUnity: 1 }, { mode: 'warn' }));
+  assert.equal(store.machines.get('pc')!.maxUnity, 3);
 });

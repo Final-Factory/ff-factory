@@ -460,8 +460,12 @@ machines.personPlayFor = (id) => machinePersonPlay(cfg, id);
 // w7002: an enforcing machine's config file's personPlay, activityPause or cleanup, field by field (every machine's
 // cleanup.staleOutput stays the portal's).
 machines.setMachineAppConfig = (id, key, value) => {
+  // Only the fields that differ become this machine's own: the rest still follow a change made for every machine (w7002
+  // review 4).
+  const was = (key === 'personPlay' ? machinePersonPlay(cfg, id) : key === 'activityPause' ? machineActivityPause(cfg, id) : machineCleanupSettings(cfg, id)) as unknown as Record<string, unknown>;
   for (const [field, v] of Object.entries(value)) {
     if (key === 'cleanup' && field === 'staleOutput') continue;
+    if (JSON.stringify(was[field]) === JSON.stringify(v)) continue;
     setAppConfig(configPath(), cfg, `machines.${key}.${field}` as Parameters<typeof setAppConfig>[2], v, { machine: id });
   }
 };

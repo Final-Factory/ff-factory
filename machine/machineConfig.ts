@@ -252,7 +252,11 @@ export function writeMachineConfigFile(file: string, config: MachineConfig, o: {
     fs.writeFileSync(tmp, text, { mode: 0o644 });
     fs.renameSync(tmp, file);
   } catch (e) {
-    fs.rmSync(tmp, { force: true });
+    try {
+      fs.rmSync(tmp, { force: true });
+    } catch {
+      // the write's own error is the one to say
+    }
     throw e;
   }
   return true;

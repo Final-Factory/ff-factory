@@ -515,6 +515,11 @@ export interface MachineConfigReport {
   trusted?: true;
   /** w7002, enforce only: why the portal's last values were not written into the file (machine_config_portal). */
   writeError?: string;
+  /**
+   * w7002 review 4: the `seq` of the last machine_config_portal the daemon is done with (written, or not written with no
+   * retry left), so the portal knows which of its writes this report's file already shows.
+   */
+  portalSeq?: number;
 }
 
 /** The report for one machine: its config file's text (undefined: no file) against its daemon.json. */
@@ -554,6 +559,7 @@ export function sanitizeMachineConfigReport(v: unknown): MachineConfigReport | u
     else if (v.trusted === true) out.trusted = true;
     else out.held = 'not checked yet';
     if (typeof v.writeError === 'string') out.writeError = v.writeError.slice(0, 300);
+    if (typeof v.portalSeq === 'number' && Number.isFinite(v.portalSeq)) out.portalSeq = v.portalSeq;
   } else if (v.mode === 'warn') out.mode = 'warn';
   return out;
 }
@@ -785,7 +791,7 @@ export interface PortalConfigSync {
  * - `installOwned` keys (a root install's sandbox count, which its installer makes the player folders for): the portal's.
  * A key the file leaves out gets the portal's value (portalConfigPlan's toFile). Reported and dropped keys are never written.
  */
-export function portalConfigSync(file: Record<string, unknown>, portal: Record<string, unknown>, base: Record<string, unknown> | undefined, o: { dropped?: readonly string[]; installOwned?: readonly string[] } = {}): PortalConfigSync {
+export function portalConfigSync(file: Record<string, unknown>, portal: Record<string, unknown>, base: Record<string, unknown> | undefined, o: { dropped?: readonly string[]; installOwned?: readonly string[]; pending?: readonly string[] } = {}): PortalConfigSync {
   const dropped = o.dropped ?? [];
   const changed: string[] = [];
   const write: Record<string, unknown> = {};
@@ -796,7 +802,9 @@ export function portalConfigSync(file: Record<string, unknown>, portal: Record<s
   for (const k of PORTAL_WRITE_KEYS) {
     if (dropped.includes(k) || own.includes(k) || file[k] === undefined || samePortalValue(k, file[k], portal[k])) continue;
     // No agreement on the key yet is the file's: it is the system of record.
-    const portalMoved = base !== undefined && k in base && !samePortalValue(k, portal[k], base[k]);
+    // A key the portal wrote and the daemon is not done with yet (`pending`): the file may still show an older write of the
+    // portal's own, never the file's change, so the portal's value stands (w7002 review 4).
+    const portalMoved = o.pending?.includes(k) || (base !== undefined && k in base && !samePortalValue(k, portal[k], base[k]));
     if (!o.installOwned?.includes(k) && !portalMoved) continue;
     changed.push(k);
     delete view[k];

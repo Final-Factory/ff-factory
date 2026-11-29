@@ -228,7 +228,7 @@ export type ToDaemon =
    * or the file leaves them out); null takes a key out. The daemon writes them only into a file its last trust check
    * trusted (machine/machineConfig.ts writeMachineConfigPortal) and sends its report again. An older daemon ignores it.
    */
-  | { type: 'machine_config_portal'; values: Record<string, unknown> }
+  | { type: 'machine_config_portal'; values: Record<string, unknown>; seq?: number }
   /**
    * First message after connecting: the portal's sessions on this machine and where their transcripts end.
    * `maxSessions` (its name kept so an older daemon still reads it, w536): the machine's agent cap, which the daemon
