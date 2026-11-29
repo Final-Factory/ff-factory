@@ -118,7 +118,7 @@ import { LeftoverReaper, answerProcsAsk, installLeftoversShim, readEnvs, readLea
 import { POLL_MS as PROCS_POLL_MS, ProcsBroker, procsMailbox } from './procsBroker.ts';
 import { installPrShim } from './prFlow.ts';
 import { FFU_SLOTS_DEFAULT_MAX, installFfuSlotShim, readFfuSlotsReport, readSlotState, runFfuSlotSweep, slotCheckout } from './ffuSlots.ts';
-import { clonesIn, RESCUE_BUDGET_MS, RESCUE_SCRATCH, rescueTimeouts, runMoveRescue, MOVE_RESCUE_HELLO, type RescueTarget } from './moveRescue.ts';
+import { clonesIn, githubRepoOf, RESCUE_BUDGET_MS, RESCUE_SCRATCH, rescueTimeouts, runMoveRescue, MOVE_RESCUE_HELLO, type RescueTarget } from './moveRescue.ts';
 import type { MoveRescueReport } from '../server/moveRescue.ts';
 import { FfuSlotAutoSweep } from './ffuSlotAutoSweep.ts';
 import { agentNodePathDir, shimNode } from '../server/agentNode.ts';
@@ -2103,6 +2103,18 @@ export class Daemon {
       },
       ...(msg.githubToken ? { pushEnv: githubNetEnv(msg.githubToken) } : {}),
       ...(msg.maxBytes ? { maxBytes: msg.maxBytes } : {}),
+      // The fifth review of PR #1673, L-D: only a repository GitHub says is private is pushed to (moveRescue.ts privateOnly).
+      originPrivate: async (url) => {
+        const r = githubRepoOf(url);
+        if (!r) return undefined;
+        const res = await fetch(`https://api.github.com/repos/${r.owner}/${r.repo}`, {
+          headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'ff-factory-move-rescue', ...(msg.githubToken ? { Authorization: `Bearer ${msg.githubToken}` } : {}) },
+          signal: AbortSignal.timeout(15_000),
+        });
+        if (!res.ok) return undefined;
+        const p = ((await res.json()) as { private?: unknown }).private;
+        return typeof p === 'boolean' ? p : undefined;
+      },
     }).finally(() => fs.rmSync(scratch, { recursive: true, force: true }));
     if (notes.length) report.notes = [...notes, ...(report.notes ?? [])];
     const earlier = (state.rescues ?? []).filter((r) => r.holder === msg.session || r.holder === msg.session.slice(0, 8));

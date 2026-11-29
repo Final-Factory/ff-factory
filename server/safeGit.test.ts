@@ -1226,3 +1226,41 @@ test('w6998, the fourth review of PR #1673, H-A: a planted http.proxy gets no co
     fs.rmSync(f.root, { recursive: true, force: true });
   }
 });
+
+test('w6998, the fifth review of PR #1673, N-1: a repository-set cookie jar refuses every scanned call', () => {
+  for (const key of ['http.cookiefile', 'http.savecookies', 'http.https://github.com/.cookiefile', 'http.https://github.com.savecookies']) {
+    const rows = parseScan(`local\0${key}\nx\0`);
+    for (const a of [['ls-remote', '--heads', 'https://github.com/a/b.git'], ['push', 'origin', 'x'], ['fetch', 'origin'], ['status'], ['checkout', 'HEAD', '--', '.'], ['maintenance', 'run']])
+      assert.match(refusal(a, rows) ?? '', new RegExp(`^refused by FF Factory \\(w6998\\): .*${key.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')}.*cookie jar.*--unset-all`), `${key}: ${a.join(' ')}`);
+    assert.deepEqual(scannedOverrides(rows), [], `${key} is refused, not overridden`);
+  }
+  // The user's own jar is theirs.
+  assert.equal(refusal(['ls-remote', 'origin'], parseScan('global\0http.cookiefile\nx\0global\0http.savecookies\ntrue\0')), undefined);
+});
+
+test('w6998, the fifth review of PR #1673, N-2: maintenance and request-pull reach a remote, so a planted proxy refuses them', () => {
+  for (const key of ['http.proxy', 'url.https://x/.insteadof']) {
+    const rows = parseScan(`local\0${key}\nhttps://example.invalid/\0`);
+    for (const a of [['maintenance', 'run', '--task=prefetch'], ['request-pull', 'HEAD', 'https://github.com/a/b.git']]) assert.match(refusal(a, rows) ?? '', /^refused by FF Factory \(w(6998|5573)\)/, `${key}: ${a.join(' ')}`);
+  }
+});
+
+test('w6998, the fifth review of PR #1673, N-1: a fenced call in a checkout with a planted cookie jar is refused and leaves the file alone', { skip }, async () => {
+  const f = fixture();
+  try {
+    const { main, wt } = worktree(f);
+    const victim = path.join(f.root, 'victim-daemon.json');
+    fs.writeFileSync(victim, '{"daemon":true}\n');
+    git(main, 'remote', 'add', 'origin', 'https://github.com/Final-Factory/no-such-repo.git');
+    git(main, 'config', 'http.cookieFile', victim);
+    git(main, 'config', 'http.saveCookies', 'true');
+    for (const a of [['ls-remote', '--heads', 'https://github.com/Final-Factory/no-such-repo.git'], ['ls-remote', 'origin'], ['push', 'origin', 'HEAD:refs/heads/x'], ['status', '--porcelain']]) {
+      const r = await run('git', ['-C', wt, ...a]);
+      assert.equal(r.code, REFUSED_EXIT, a.join(' '));
+      assert.match(r.stderr, /^fatal: refused by FF Factory \(w6998\): .*http\.(cookiefile|savecookies)/, a.join(' '));
+    }
+    assert.equal(fs.readFileSync(victim, 'utf8'), '{"daemon":true}\n');
+  } finally {
+    fs.rmSync(f.root, { recursive: true, force: true });
+  }
+});

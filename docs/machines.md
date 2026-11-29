@@ -3344,7 +3344,16 @@ LothDesktop and Beast, not just when BEAST is full").
       and the JS realpath does not resolve it): each path is now also compared by `realpathSync.native` against its
       parent's (`leadsElsewhere`, M-B), and the link tests run on Windows with junctions (the file is in
       `.github/windows-tests.txt`). File ids are compared as bigints (an NTFS id is past 2^53), and a file with a second
-      hard link is not packed (L-A). Mutation check: 30 of 30 on Linux.
+      hard link is not packed (L-A). Mutation check: 30 of 30 on Linux. The fifth fresh review (w7068, on PR #1673) failed
+      that version as well. A checkout's own `http.cookieFile` with `http.saveCookies` made the daemon's ls-remote write its
+      cookie jar over a file the worker named (N-1, measured on BEAST): the fence now refuses every scanned call while the
+      repository's own config sets either key (`isCookieJar`). `git maintenance` and `git request-pull` count as calls that
+      reach a remote (N-2). A rescue commit holds untracked files no secret scan has read, and ff-factory's origin is public
+      (L-D): the rescue now pushes only to a repository GitHub's API says is private (`privateOnly`, with the run's token),
+      and for any other, or when GitHub does not answer, the work goes only in the bundle, a portal attachment. That is safer
+      than leaving only the untracked files out, since a token pasted into a tracked file would leak the same way; the
+      bundle has no LFS objects, but the game and ffu repositories are private and still get the push. Mutation check for
+      these: 9 of 9.
 - **Urgent and frantic work keeps its sandbox between turns, and its resume never sits Queued** (w5260, lothsahn: "A
   worker blocked on CI keeps its sandbox, or at least gets it back first. While a frantic or urgent worker is between turns,
   its sandbox is not given to lower-priority work"). On 2026-11-23 w5186 (frantic, the Build 63 release waited on it) ended

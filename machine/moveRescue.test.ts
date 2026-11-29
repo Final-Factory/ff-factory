@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { gitSpawnSync } from '../server/safeGit.ts';
 import zlib from 'node:zlib';
-import { BUNDLE_MAX_EXCLUDES, bundleBase, leadsElsewhere, clonesIn, MOVE_RESCUE_HELLO, packTar, REMOTE_GUARD, remoteFor, rescueTimeouts, runMoveRescue, tempFiles, RESCUE_SCRATCH, type MoveRescueDeps } from './moveRescue.ts';
+import { BUNDLE_MAX_EXCLUDES, bundleBase, githubRepoOf, leadsElsewhere, clonesIn, MOVE_RESCUE_HELLO, packTar, REMOTE_GUARD, remoteFor, rescueTimeouts, runMoveRescue, tempFiles, RESCUE_SCRATCH, type MoveRescueDeps } from './moveRescue.ts';
 
 const ID = ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', '-c', 'init.defaultBranch=main'];
 
@@ -391,7 +391,7 @@ test('w6998, the w7016 review M4: the snapshot keeps what was staged, and the re
   fs.rmSync(root, { recursive: true, force: true });
 });
 
-test('w6998, the second review H1 and the w7016 review M5: no hook the worker could plant runs, and the push lands', { skip: process.platform === 'win32' }, async () => {
+test('w6998, the second review H1 and the w7016 review M5: no hook the worker could plant runs, and the push lands', async () => {
   const { root, origin, clone } = setup();
   const ran = path.join(root, 'hook-ran');
   // In the clone's own hooks and in the folders of the scratch space, which sits in the moved worker's temp folder.
@@ -600,6 +600,7 @@ test('w6998, the fourth review M-C: every call that reaches a remote names origi
   const d = deps(root, {
     targets: [{ dir: clone, label: 'sandbox slot2' }],
     localOrigin: false,
+    originPrivate: async () => true,
     pushEnv: { GH_TOKEN: 'fake-token-w6998' },
     // Nothing here reaches github.com: each call that would is recorded, and the push fails, so the bundle lists origin.
     git: async (args, cwd, env) => {
@@ -640,5 +641,60 @@ test('w6998, the fourth review L-A: a file replaced by another between the walk 
   fs.linkSync(outside, path.join(temp, 'linked.json'));
   const listed = (await tempFiles(temp)).files.map((f) => f.rel);
   assert.deepEqual(listed, ['a.txt']);
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('w6998, the fifth review L-D: only an origin GitHub says is private is pushed to; else the work, untracked files too, goes only in the bundle', async () => {
+  const gh = 'https://github.com/Final-Factory/ff-factory.git';
+  assert.deepEqual(githubRepoOf(gh), { owner: 'Final-Factory', repo: 'ff-factory' });
+  assert.equal(githubRepoOf('https://github.com.example.invalid/a/b.git'), undefined);
+  for (const [name, answer] of [['public', async () => false], ['unknown', async () => undefined], ['failed', async () => { throw new Error('no network'); }], ['private', async () => true]] as const) {
+    const { root, clone } = setup();
+    git(clone, 'remote', 'set-url', 'origin', gh);
+    fs.writeFileSync(path.join(clone, 'scratch-token.txt'), 'ghp_FAKE_w6998\n');
+    const asked: string[] = [];
+    const pushes: string[][] = [];
+    const d = deps(root, {
+      targets: [{ dir: clone, label: 'sandbox agent4' }],
+      localOrigin: false,
+      originPrivate: async (url) => {
+        asked.push(url);
+        return answer();
+      },
+      pushEnv: { GH_TOKEN: 'fake-token-w6998' },
+      git: async (args, cwd, env) => {
+        if (args.includes('push')) {
+          pushes.push(args);
+          return { code: 0, out: '', err: '' };
+        }
+        return args.includes('ls-remote') ? { code: 1, out: '', err: 'no network in this test' } : runGit(args, cwd, env);
+      },
+    });
+    const c = (await runMoveRescue(d)).checkouts[0]!;
+    assert.deepEqual(asked.slice(0, 1), [gh], name);
+    if (name === 'private') {
+      assert.equal(c.rescue?.pushed, true, name);
+      assert.equal(pushes.length, 1, name);
+    } else {
+      assert.equal(c.rescue?.pushed, false, name);
+      assert.deepEqual(pushes, [], `${name}: nothing was pushed`);
+      assert.match(c.rescue?.error ?? '', name === 'public' ? /a public repository.*private bundle/ : /not known to be private.*private bundle/, name);
+      // The bundle holds the untracked file, so the work still reaches the next worker.
+      const fresh = path.join(root, 'fresh');
+      git(root, 'init', '-q', fresh);
+      git(fresh, 'fetch', '-q', d.published[0]!, `${c.rescue!.ref}:got`);
+      assert.equal(git(fresh, 'show', 'got:scratch-token.txt'), 'ghp_FAKE_w6998', name);
+    }
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+  // Unset outside the tests: not pushed.
+  const { root, clone } = setup();
+  git(clone, 'remote', 'set-url', 'origin', gh);
+  fs.writeFileSync(path.join(clone, 'a.txt'), 'two\n');
+  const pushes: string[][] = [];
+  const d = deps(root, { targets: [{ dir: clone, label: 'sandbox agent4' }], localOrigin: false, git: async (args, cwd, env) => (args.includes('push') ? (pushes.push(args), { code: 0, out: '', err: '' }) : args.includes('ls-remote') ? { code: 1, out: '', err: '' } : runGit(args, cwd, env)) });
+  const c = (await runMoveRescue(d)).checkouts[0]!;
+  assert.equal(c.rescue?.pushed, false);
+  assert.deepEqual(pushes, []);
   fs.rmSync(root, { recursive: true, force: true });
 });

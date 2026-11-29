@@ -76,6 +76,19 @@ export interface MoveRescueDeps {
    * rescue talks only to an https GitHub URL, with git's local and ssh transports shut (the third review, H1; remoteFor).
    */
   localOrigin?: boolean;
+  /**
+   * The fifth review of PR #1673, L-D: whether `origin` (its https GitHub URL) is a private repository: true, false, or undefined
+   * when GitHub did not say. Only a private one is pushed to; for any other the work goes only in the published bundle, since a
+   * snapshot carries untracked files no secret scan has read and a push to a public repository cannot be taken back. Unset:
+   * private only with `localOrigin` (tests).
+   */
+  originPrivate?: (url: string) => Promise<boolean | undefined>;
+}
+
+/** owner/repo of an https GitHub URL (remoteFor's form), or undefined. */
+export function githubRepoOf(url: string): { owner: string; repo: string } | undefined {
+  const m = /^https:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(\.git)?\/?$/.exec(url);
+  return m ? { owner: m[1]!, repo: m[2]! } : undefined;
 }
 
 /** What the archive of a temp folder may hold (an attachment's size cap is the portal's; this keeps it well under). */
@@ -452,6 +465,24 @@ export async function bundleBase(d: MoveRescueDeps, dir: string, ref: string, en
   return h && h !== tip ? ['--not', h] : [];
 }
 
+/**
+ * The fifth review of PR #1673, L-D: `remote` only when origin is a private repository, else why not. A rescue commit holds
+ * what the worker never committed (untracked scratch, a pasted log, perhaps a token) and skipped the prepush secret scan, and
+ * ff-factory's origin is public: a push there is published for good. The bundle that goes instead is a portal attachment, which
+ * only the portal's people and agents read, so the work still reaches the next worker. Safer than leaving only the untracked
+ * files out: a token pasted into a tracked file is the same leak, and a public origin gets nothing it was not given by a person.
+ */
+async function privateOnly(d: MoveRescueDeps, remote: { url: string; args: string[] }): Promise<{ url: string; args: string[] } | { error: string }> {
+  let priv: boolean | undefined;
+  try {
+    priv = d.originPrivate ? await d.originPrivate(remote.url) : d.localOrigin === true;
+  } catch {
+    priv = undefined;
+  }
+  if (priv === true) return remote;
+  return { error: `not pushed: its origin ${short(remote.url).slice(0, 120)} is ${priv === false ? 'a public repository' : 'not known to be private (GitHub did not say)'}, and a rescue commit holds files no secret scan has read, so the work goes only in a private bundle` };
+}
+
 /** Read one checkout and, with `save`, keep its work on a rescue branch (pushed, else as a published bundle). */
 export async function rescueCheckout(d: MoveRescueDeps, t: RescueTarget): Promise<MoveRescueCheckout> {
   const s = await surveyCheckout(d.git, t.dir);
@@ -476,7 +507,8 @@ export async function rescueCheckout(d: MoveRescueDeps, t: RescueTarget): Promis
     // FF Factory's server/gitHooks: no hook of the clone's own runs (the w7016 review, M5), and git-lfs's pre-push there
     // pushes the LFS files the branch needs, wherever its .gitattributes say so (the second review, L2).
     const env = { ...NO_PROMPT, ...d.pushEnv };
-    const remote = await remoteFor(d, t.dir);
+    const found = await remoteFor(d, t.dir);
+    const remote = 'url' in found ? await privateOnly(d, found) : found;
     const push = 'url' in remote ? await d.git([...remote.args, 'push', '--quiet', remote.url, `refs/heads/${ref}:refs/heads/${ref}`], t.dir, env) : undefined;
     if (push?.code === 0) {
       out.rescue!.pushed = true;

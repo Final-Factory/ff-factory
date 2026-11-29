@@ -29,7 +29,9 @@
  *   (firstWinsArgs); the calls that option cannot cover are refused (firstWinsRefusal).
  * - NET-REDIRECT: a repository's proxy, TLS-check, CA and curl-resolve keys (`http.*`, `remote.<name>.proxy`: isNetRedirect)
  *   would send a call and its credentials through a host it names; command scope does not beat an `http.<url>.*` key, so a
- *   call that reaches a remote is refused, and any other gets no lazy fetch and no LFS download (w6998).
+ *   call that reaches a remote is refused, and any other gets no lazy fetch and no LFS download (w6998). A repository's
+ *   cookie jar (`http.cookieFile`, `http.saveCookies`: isCookieJar) refuses every scanned call: libcurl writes the jar over
+ *   the file it names when an https call ends, from the daemon's own process (w6998, the fifth review of PR #1673, N-1).
  * - SUBMODULES: a call that recurses into submodules runs each submodule's own config, which the scan never reads (w6630,
  *   SUBMODULE_GIT_CONFIG); every scanned call runs with SUBMODULE_GIT_CONFIG forced, and the calls it cannot stop are
  *   refused: those that recurse by their own option or setting (submoduleRecursion), and `git add`/`git rm` whose pathspec
@@ -88,7 +90,7 @@ export const FIXED_GIT_CONFIG: [string, string][] = [
 
 /** Keys a repository may name a program in, read per call (canonical names: section and key lower case). */
 export const SCANNED_KEYS =
-  '^(filter\\..+\\.(clean|smudge|process)|merge\\..+\\.driver|diff\\..+\\.(command|textconv)|hook\\..+\\.command|remote\\..+\\.(uploadpack|receivepack|vcs|proxy)|http\\.(.+\\.)?(proxy|sslverify|sslcainfo|sslcapath|proxysslcainfo|sslbackend|curloptresolve)|submodule\\..+\\.update|lfs\\.customtransfer\\..+\\.path|lfs\\.extension\\..+\\.(clean|smudge)|lfs\\.standalonetransferagent|core\\.(sshcommand|askpass|gitproxy)|gpg\\.(.+\\.)?program|credential\\.(.+\\.)?helper|url\\..+\\.(insteadof|pushinsteadof)|protocol\\..+\\.allow|remotes\\..+|fetch\\.all)$';
+  '^(filter\\..+\\.(clean|smudge|process)|merge\\..+\\.driver|diff\\..+\\.(command|textconv)|hook\\..+\\.command|remote\\..+\\.(uploadpack|receivepack|vcs|proxy)|http\\.(.+\\.)?(proxy|sslverify|sslcainfo|sslcapath|proxysslcainfo|sslbackend|curloptresolve|cookiefile|savecookies)|submodule\\..+\\.update|lfs\\.customtransfer\\..+\\.path|lfs\\.extension\\..+\\.(clean|smudge)|lfs\\.standalonetransferagent|core\\.(sshcommand|askpass|gitproxy)|gpg\\.(.+\\.)?program|credential\\.(.+\\.)?helper|url\\..+\\.(insteadof|pushinsteadof)|protocol\\..+\\.allow|remotes\\..+|fetch\\.all)$';
 
 /** Scopes no worker writes: the user's and system's config, the caller's own command line (`unknown` is Apple git's Xcode config). */
 const TRUSTED_SCOPES = new Set(['system', 'global', 'command', 'unknown']);
@@ -531,7 +533,20 @@ export const isNetRedirect = (key: string) =>
   /^http\.(.+\.)?(proxy|sslverify|sslcainfo|sslcapath|proxysslcainfo|sslbackend|curloptresolve)$/.test(key) || /^remote\..+\.proxy$/.test(key);
 
 /** Subcommands that reach a remote, where a repository's `url.<base>.insteadOf` could send the call (and a token) elsewhere. */
-const NETWORK = new Set(['fetch', 'pull', 'push', 'clone', 'ls-remote', 'remote', 'submodule', 'lfs', 'archive']);
+/**
+ * A repository's cookie jar (w6998, the fifth review of PR #1673, N-1): with `http.saveCookies` libcurl writes the jar over the
+ * file `http.cookieFile` names when an https call ends, so a checkout's config made the daemon's fenced ls-remote replace a
+ * file of the worker's choosing (measured on BEAST). Any https call can write it (a lazy fetch, an LFS download, a child fetch
+ * of a subcommand outside NETWORK), so every scanned call with either key set is refused (refusal).
+ */
+export const isCookieJar = (key: string) => /^http\.(.+\.)?(cookiefile|savecookies)$/.test(key);
+
+/**
+ * Subcommands that reach a remote, where a repository's `url.<base>.insteadOf` could send the call (and a token) elsewhere.
+ * `maintenance` (its prefetch task) and `request-pull` run a child fetch or ls-remote that reads the repository's config
+ * (w6998, the fifth review of PR #1673, N-2: each went through a planted http.proxy).
+ */
+const NETWORK = new Set(['fetch', 'pull', 'push', 'clone', 'ls-remote', 'remote', 'submodule', 'lfs', 'archive', 'maintenance', 'request-pull']);
 
 /**
  * Why a call is refused, or undefined (w5573): a repository-set `url.<base>.insteadOf` cannot be overridden by value (git takes
@@ -548,6 +563,9 @@ export function refusal(args: string[], rows: { scope: string; key: string; valu
     return "refused by FF Factory (w6650): `git remote add` with --fetch fetches the new remote after writing its URL, past the fence's scan of the config (an includeIf on that URL switches on only then); run `git remote add` without -f, then `git fetch <name>`";
   const recursion = submoduleRefusal(args) ?? aliasRefusal(args, rows);
   if (recursion) return recursion;
+  const jar = rows.find((r) => !TRUSTED_SCOPES.has(r.scope) && isCookieJar(r.key));
+  if (jar)
+    return `refused by FF Factory (w6998): the repository's own config sets ${jar.key}, which would have this call's https transfer write its cookie jar over a file the repository names; ${unsetHint(jar)}`;
   const bad = rows.find((r) => !TRUSTED_SCOPES.has(r.scope) && (isUrlRewrite(r.key) || isNetRedirect(r.key)));
   if (!bad || !NETWORK.has(args[splitGlobal(args).sub] ?? '')) return firstWinsRefusal(args, rows);
   if (isNetRedirect(bad.key))
@@ -578,7 +596,7 @@ export function scannedOverrides(rows: { scope: string; key: string; value: stri
   const out: [string, string][] = [];
   const seen = new Set<string>();
   for (const r of repo) {
-    if (isAlias(r.key) || isCredential(r.key) || isUrlRewrite(r.key) || isNetRedirect(r.key) || isFirstWins(r.key) || isReadOnly(r.key) || FIXED_KEYS.has(r.key) || seen.has(r.key)) continue;
+    if (isAlias(r.key) || isCredential(r.key) || isUrlRewrite(r.key) || isNetRedirect(r.key) || isCookieJar(r.key) || isFirstWins(r.key) || isReadOnly(r.key) || FIXED_KEYS.has(r.key) || seen.has(r.key)) continue;
     seen.add(r.key);
     const back = trusted.filter((t) => t.key === r.key).at(-1);
     out.push([r.key, back ? back.value : neutral(r.key)]);
