@@ -286,7 +286,7 @@ test('w6949: --machine-config, the link job and machine_update carry warn or enf
   assert.throws(() => machineConfigFlag('on'), /warn or enforce/);
   assert.deepEqual(updateFlagsOf('/src', { machineConfig: 'enforce' }), { source: '/src', machineConfig: 'enforce' });
   assert.deepEqual(updateFlagsOf('/src', { machineConfig: 'on' as never }), { source: '/src' });
-  const args = (platform: NodeJS.Platform) => workerUpdateFlags(platform, {}, {}, ...(Array(20).fill(undefined) as []), 'enforce' as never);
+  const args = (platform: NodeJS.Platform) => workerUpdateFlags(platform, {}, {}, ...(Array(19).fill(undefined) as []), 'enforce' as never);
   assert.ok(args('win32').includes('-MachineConfig enforce'), args('win32').join(' '));
   assert.ok(args('linux').includes('--machine-config enforce'), args('linux').join(' '));
 });
