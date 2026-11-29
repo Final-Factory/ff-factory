@@ -324,9 +324,14 @@ root is written (`insideRoot`: realpath, case and drive folded on Windows, so `C
 Final Factory's runners), and only a copy that is one of the file's earlier blobs on origin/master is replaced (a copy
 from a newer master than a clone nobody fetched, or edited by hand, is said once and left alone). A hook is read as each
 job starts, so no runner restarts. A runner with no hook is left to the installer (its `.env` line is read only at the
-listener's start); the bench pause warns about it once a ticket. `daemon.json` `ciHookRefresh`: unset or `warn` only logs
-`would refresh` (lothsahn's lockout rule: enforce is turned on in its own change once those lines read right), `enforce`
-refreshes, `off` stops it. Its lines start `ci hook refresh:`; a failure is said once per runner, file and reason.
+listener's start); the bench pause warns about it once a ticket. `daemon.json` `ciHookRefresh`: unset or `enforce`
+refreshes (the default since w6898; #1611 shipped it warn-only first by lothsahn's lockout rule), `warn` only logs
+`would refresh`, `off` stops it, and any other value is read as `warn`. Enforce writes only while runner ownership is
+enforced (w6853, w6861): under `daemon.json` `runnerOwnership: "warn"` every runner answers as this instance's, and BEAST's
+worker root `F:\ffw` holds the other instances' roots, so the root fence alone would let one daemon write another's
+runners (re-review w6894); then it logs `would refresh ... runner ownership is warn-only here` instead. Recovery with
+nobody at the machine: `ciHookRefresh: "warn"` (or `"off"`) and a daemon restart. Its lines start `ci hook refresh:`; a
+failure is said once per runner, file and reason, and a refresh says `refreshed from the game repo's origin/master`.
 
 ### Each daemon changes only its own instance's runners (w6853, warn-only for now)
 
