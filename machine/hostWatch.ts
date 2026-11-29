@@ -18,6 +18,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { run } from '../server/proc.ts';
+import { pidAlive } from './pids.ts';
 import { inspectProcs } from './unityReaper.ts';
 import { realDeps as realUnityDeps, treeOf, type UnityPlatform } from './unity.ts';
 
@@ -71,15 +72,7 @@ export interface HostProcs {
 }
 
 /** Whether a process with this pid exists (a signal-0 probe; EPERM means it exists but is not ours). */
-export function pidAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    return (e as NodeJS.ErrnoException).code === 'EPERM';
-  }
-}
+export { pidAlive };
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 

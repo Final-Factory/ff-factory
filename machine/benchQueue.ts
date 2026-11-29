@@ -14,6 +14,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { rpcCall, RpcRefused } from './daemonRpc.ts';
+import { bootFor, lockDeadSinceBoot, oursFor } from './pids.ts';
 import { trustedGh, trustedPython } from './evidenceGate.ts';
 import { ghAppPaths, readGhAppTokens } from './ghApp.ts';
 import { appTokenFor } from '../shared/githubAppRoute.ts';
@@ -492,7 +493,7 @@ function turnOf(info: Record<string, unknown>, turn: { start?: unknown; ci_wait?
 }
 
 /** The tickets in the queue whose helper process lives, in order (read only: the helpers' OS locks are the truth). */
-export function queueTickets(lock: string, alive: (pid: number) => boolean): QueueTicket[] {
+export function queueTickets(lock: string, alive: (pid: number) => boolean, boot = bootFor(alive)): QueueTicket[] {
   const dir = benchQueueDir(lock);
   let names: string[];
   try {
@@ -511,6 +512,8 @@ export function queueTickets(lock: string, alive: (pid: number) => boolean): Que
   for (const n of names) {
     const info = read(path.join(dir, n, 'info.json'));
     if (!info || !Number.isInteger(info.pid) || !alive(info.pid)) continue;
+    // w7132: a ticket taken before this computer's last boot: its helper ended with the boot, the pid now is another's.
+    if (lockDeadSinceBoot(Date.parse(String(info.created ?? '')), info.pid, boot, oursFor(alive))) continue;
     out.push({ ticket: n, mode: info.mode === 'shared' ? 'shared' : 'exclusive', what: String(info.what ?? ''), pid: info.pid, sandbox: info.sandbox || undefined, cwd: info.cwd || undefined, created: info.created, granted: read(path.join(dir, n, 'granted')), revoked: read(path.join(dir, n, 'revoked')), session: info.session || undefined, host: info.host || undefined, requests: Array.isArray(info.requests) ? info.requests.map(String) : undefined, maxMin: typeof info.max_min === 'number' ? info.max_min : undefined, turnMin: typeof info.turn_min === 'number' ? info.turn_min : undefined, limit: read(path.join(dir, n, 'limit.json')), keep: read(path.join(dir, n, 'keep.json')), parked: read(path.join(dir, n, 'parked')), ...turnOf(info, read(path.join(dir, n, 'turn.json'))), ownerPid: Number.isInteger(info.owner_check_pid) ? info.owner_check_pid : Number.isInteger(info.owner_pid) ? info.owner_pid : undefined });
   }
   return out;
