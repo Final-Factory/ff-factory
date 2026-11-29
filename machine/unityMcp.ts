@@ -170,9 +170,19 @@ function unityMcpFrom(claudeJson: string, repoPath: string): { server?: StdioSer
  */
 export function scopedUnityMcp(server: StdioServer, appDir: string, place: string, home = true, platform: NodeJS.Platform = process.platform, exists: (p: string) => boolean = fs.existsSync): StdioServer {
   const dir = mcpStatusDir(appDir, place);
+  return { command: server.command, args: server.args, env: { ...server.env, UNITY_MCP_STATUS_DIR: dir, FF_UNITY_MCP: '1', ...(home && platform === 'win32' ? { USERPROFILE: dir, HOME: dir } : {}), ...uvPythonPin(appDir, platform, exists) } };
+}
+
+/**
+ * The scoped server's UV_PYTHON (scopedUnityMcp above), empty off Windows or before the daemon's Python is installed. The
+ * uv cache warm-up (sharedCaches.ts warmUvCache) runs with it too: the server runs `uvx --offline`, so a cache filled for
+ * another interpreter has none of its packages. #1641 pinned only the server, the warm-up's offline check passed for the
+ * PATH Python 3.10, and every agent on BEAST had no Unity MCP bridge (uv: "mcp>=1.24.0,<=1.29.1 needs to be downloaded
+ * from a registry", measured 2026-11-29, w6947).
+ */
+export function uvPythonPin(appDir: string, platform: NodeJS.Platform = process.platform, exists: (p: string) => boolean = fs.existsSync): Record<string, string> {
   const py = platform === 'win32' ? daemonOwnPythonPath(appDir, platform, path.win32.join) : undefined;
-  const uvPython: Record<string, string> = py && exists(py) ? { UV_PYTHON: py } : {};
-  return { command: server.command, args: server.args, env: { ...server.env, UNITY_MCP_STATUS_DIR: dir, FF_UNITY_MCP: '1', ...(home && platform === 'win32' ? { USERPROFILE: dir, HOME: dir } : {}), ...uvPython } };
+  return py && exists(py) ? { UV_PYTHON: py } : {};
 }
 
 /**

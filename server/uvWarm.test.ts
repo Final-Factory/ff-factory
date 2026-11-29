@@ -1,6 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { uvWarmRuns } from '../machine/unityMcp.ts';
+import fs from 'node:fs';
+import path from 'node:path';
+import { scopedUnityMcp, uvPythonPin, uvWarmRuns } from '../machine/unityMcp.ts';
 import { fileUrlPath, warmUvCache } from '../machine/sharedCaches.ts';
 
 const UVX = { command: 'C:/Users/u/.local/bin/uvx.exe', args: ['--offline', '--from', 'mcpforunityserver==10.0.0', 'mcp-for-unity'] };
@@ -44,6 +46,25 @@ test('the warm for Low agents runs under its own APPDATA and LOCALAPPDATA and sa
   for (const e of seen) assert.deepEqual([e.APPDATA, e.LOCALAPPDATA, e.UV_CACHE_DIR], [low.APPDATA, low.LOCALAPPDATA, 'F:/ffw/cache/uv']);
   const fail = async () => ({ error: 'no network' });
   assert.match(await warmUvCache(UVX.command, uvWarmRuns(UVX), 'F:/ffw/cache/uv', fail, low, 'Low agents') ?? '', /with its package for Low agents, so Low agents here get no Unity MCP bridge: no network/);
+});
+
+test("w6947: the warm fills the cache for the scoped server's own UV_PYTHON, or its uvx --offline finds no packages (BEAST, #1641)", async () => {
+  // BEAST, 2026-11-29: #1641 pinned the server to the daemon's 3.13 and not the warm, whose offline check passed for the
+  // PATH Python 3.10; every agent's server then died ("mcp>=1.24.0,<=1.29.1 needs to be downloaded from a registry").
+  const app = 'F:\\ffw\\daemon';
+  const pin = uvPythonPin(app, 'win32', () => true);
+  assert.equal(pin.UV_PYTHON, scopedUnityMcp(UVX, app, 'slot1', true, 'win32', () => true).env!.UV_PYTHON);
+  const seen: NodeJS.ProcessEnv[] = [];
+  const fake = async (_bin: string, args: string[], env: NodeJS.ProcessEnv) => (seen.push(env), args[0] === '--offline' ? { error: 'not found in the cache' } : {});
+  await warmUvCache(UVX.command, uvWarmRuns(UVX), 'F:/ffw/cache/uv', fake, pin);
+  assert.deepEqual(seen.map((e) => e.UV_PYTHON), [pin.UV_PYTHON, pin.UV_PYTHON]);
+  assert.deepEqual(uvPythonPin(app, 'win32', () => false), {});
+  assert.deepEqual(uvPythonPin('/ffw/daemon', 'linux', () => true), {});
+  // Every warm the daemon runs passes the pin (machine/daemon.ts).
+  const src = fs.readFileSync(path.join(import.meta.dirname, '..', 'machine', 'daemon.ts'), 'utf8');
+  const calls = src.split('warmUvCache(').slice(1);
+  assert.ok(calls.length >= 2);
+  for (const c of calls) assert.match(c.slice(0, c.indexOf('\n')), /uvPythonPin\(/, `a warmUvCache call without uvPythonPin: ${c.slice(0, 120)}`);
 });
 
 test('w5542: the daemon never warms a uvx or a package a worker planted in the root, and a Low run reads no uv config', async () => {
