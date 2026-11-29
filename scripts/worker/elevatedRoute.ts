@@ -11,10 +11,10 @@
  * allowlisted environment and only the node flags allowed below. The log is in that folder, the one file the account
  * may read; the caller reads it back.
  *
- * Lockout rule: warn only. A folder that cannot be made or checked runs the route before w7036 with a WARNING; a copy
- * whose hash differs runs with a WARNING. FFW_ELEVATED_ROUTE=enforce refuses both (exit 86). Recovery with nobody at
- * the PC: FFW_ELEVATED_ROUTE=old in the environment of the installer or update (over the portal's ssh) is exactly the
- * launch before w7036.
+ * Enforce by default (w7049): a folder that cannot be made or checked, or a copy whose hash differs, is refused (exit
+ * 86) and no step runs. FFW_ELEVATED_ROUTE=warn runs the route before w7036 instead, with a WARNING; =old is exactly the
+ * launch before w7036. Both matter only for a launch that is not elevated (a UAC prompt someone accepts): an update over
+ * the portal's ssh is already elevated, runs the steps in-process and never takes this route, so it is always open.
  *
  * Pure apart from reading files: the plan is built and checked on every OS (elevatedRoute.test.ts); it is run only on
  * Windows (elevate.test.ts, in the Windows job).
@@ -46,7 +46,7 @@ export const ELEVATED_CODE = [
   'scripts/install-privileged-helpers.ps1',
 ];
 
-/** The exit code of a protected launch refused under FFW_ELEVATED_ROUTE=enforce. */
+/** The exit code of a refused protected launch (enforce, the default since w7049). */
 export const REFUSED_EXIT = 86;
 
 /**
@@ -75,7 +75,8 @@ export function readElevatedLogs(logs: string[], read: (f: string) => string = (
 export const MAX_ELEVATED_LINE = 30_000;
 
 export type RouteMode = 'warn' | 'enforce' | 'old';
-export const routeMode = (v: string | undefined): RouteMode => (v === 'old' || v === 'enforce' ? v : 'warn');
+// w7049: enforce unless FFW_ELEVATED_ROUTE is old (the route before w7036) or warn (the fallback with a WARNING), the recoveries.
+export const routeMode = (v: string | undefined): RouteMode => (v === 'old' || v === 'warn' ? v : 'enforce');
 
 /** Node flags the protected copy keeps (w7036: "check node.exe itself and its execArgv"): type stripping and warnings only. */
 const ALLOWED_FLAG = /^--(experimental-strip-types|experimental-transform-types|no-experimental-strip-types|no-warnings|no-deprecation|disable-warning=[A-Za-z0-9_-]{1,64})$/;
@@ -210,7 +211,7 @@ export function elevatedPlan(p: PlanInput): Plan {
   });
   if (p.mode === 'old') return old(['WARNING: protected elevated launch (w7036): off by FFW_ELEVATED_ROUTE=old; the steps run from the checkout as before w7036.']);
   const fail = (why: string): Plan => {
-    if (p.mode === 'enforce') throw new Error(`refused the elevated launch (w7036, FFW_ELEVATED_ROUTE=enforce): ${why}`);
+    if (p.mode === 'enforce') throw new Error(`refused the elevated launch (w7036, enforce: the default since w7049; FFW_ELEVATED_ROUTE=old or warn is the recovery): ${why}`);
     return old([`WARNING: protected elevated launch (w7036, warn only): ${why}; the steps run from the checkout instead.`]);
   };
   if (!p.userSid || !SID_RE.test(p.userSid)) return fail('could not read this account\'s SID (whoami /user)');

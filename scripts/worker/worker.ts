@@ -1824,8 +1824,10 @@ async function elevatedSteps(steps: ElevatedStep[], o: { root?: string; timeoutM
 /**
  * The elevated launch from a process that is not elevated (one UAC prompt). w7036: by default the protected route
  * (elevatedRoute.ts): Windows PowerShell from System32 with its program on its command line copies node.exe and the code
- * into an Administrators-only folder, checks their hashes, and runs them from there. FFW_ELEVATED_ROUTE=old (the
- * recovery, over the portal's ssh) is the launch before w7036; =enforce refuses what warn-only lets through.
+ * into an Administrators-only folder, checks their hashes, and runs them from there. Enforce is the default (w7049): a
+ * folder or copy that fails its check is refused and nothing runs. FFW_ELEVATED_ROUTE=warn falls back with a WARNING;
+ * =old is the launch before w7036. Both are recoveries for a launch that is not elevated; an elevated caller never comes
+ * here (elevatedSteps runs the steps itself).
  * Exported for the Windows job's end-to-end test (elevate.test.ts).
  */
 export async function launchElevated(steps: ElevatedStep[], o: { tag?: string; root?: string; timeoutMs?: number; strict?: boolean; env?: NodeJS.ProcessEnv } = {}): Promise<string> {
@@ -1852,7 +1854,7 @@ export async function launchElevated(steps: ElevatedStep[], o: { tag?: string; r
     // Every log that holds text, the protected folder's first (the account may read it there, not write it).
     const logs = readElevatedLogs(plan.logs);
     const text = [...plan.warnings, logs.text].join('\n');
-    if (code === ELEVATED_REFUSED) throw new Error(`the protected elevated launch refused (w7036, FFW_ELEVATED_ROUTE=enforce): ${(text || out).trim().slice(-600)}`);
+    if (code === ELEVATED_REFUSED) throw new Error(`the protected elevated launch refused (w7036, enforce by default since w7049; FFW_ELEVATED_ROUTE=old or warn is the recovery): ${(text || out).trim().slice(-600)}`);
     if (code !== 0) throw new Error(`the administrator step failed or was declined (${code}): ${(text || out).trim().slice(-600)}`);
     // w6665: every step writes its log; an empty one under strict means the elevated half never ran.
     if (o.strict && !logs.found) throw new Error(`the administrator step did not run (no log): ${out.trim().slice(-600)}`);
