@@ -276,6 +276,14 @@ test("w5616: ownTranscriptOf in a slot's own Claude home names the shared projec
   fs.symlinkSync(outside, path.join(evil, 'projects'), 'dir');
   assert.equal(ownTranscriptOf(f, { args, cwd, env: { CLAUDE_CONFIG_DIR: evil } }), undefined);
   assert.deepEqual(fs.readdirSync(outside), [], 'nothing made where the link leads');
+  // review w7005: a link to elsewhere in the root gives no rule either, as on Linux (machine/writeLock.ts transcriptRules)
+  const inRoot = path.join(root, 'cache');
+  fs.mkdirSync(inRoot);
+  const swapped = path.join(shared, 'ff-slots', 'swapped');
+  fs.mkdirSync(swapped);
+  fs.symlinkSync(inRoot, path.join(swapped, 'projects'), 'dir');
+  assert.equal(ownTranscriptOf(f, { args, cwd, env: { CLAUDE_CONFIG_DIR: swapped } }), undefined);
+  assert.deepEqual(fs.readdirSync(inRoot), [], 'nothing made where the link leads');
 });
 
 test("live w5563: a fenced process writes its own conversation's transcript and folder, and no other's", { skip: (!mac && 'needs macOS sandbox-exec') || (nested && 'already inside a sandbox (a fenced worker): sandbox-exec cannot nest') }, () => {

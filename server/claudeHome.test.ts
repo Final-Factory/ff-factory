@@ -9,6 +9,7 @@ import { buildOptions, type LaunchSpec } from './launch.ts';
 import { cliTranscriptPath } from './cliTranscript.ts';
 import { resolveUnityMcpServer } from '../machine/unityMcp.ts';
 import { tmpDir } from './testTmp.ts';
+import { isLink, linkTarget } from './fsLink.ts';
 
 function world() {
   const base = tmpDir('claudehome-');
@@ -323,8 +324,8 @@ test("ensureSlotHome makes the slot's home with a relative projects link to the 
   assert.ok(made?.did.some((d) => /^settings\.json carried \(model, permissions\)$/.test(d)), made?.did.join(' | '));
   assert.ok(made?.did.includes('projects linked to the shared transcripts'));
   const link = path.join(dir, 'projects');
-  assert.ok(fs.lstatSync(link).isSymbolicLink());
-  const target = fs.readlinkSync(link);
+  assert.ok(isLink(link));
+  const target = linkTarget(link);
   // Relative where it can be (a root that moves keeps it); a junction's target is absolute.
   if (process.platform !== 'win32') assert.ok(!path.isAbsolute(target), `relative: ${target}`);
   assert.equal(fs.realpathSync(link), fs.realpathSync(path.join(w.dir, 'projects')), 'the shared projects was made and is what the link leads to');
@@ -336,7 +337,7 @@ test('ensureSlotHome replaces an empty projects folder with the link, and sets a
   const dir = path.join(w.dir, 'ff-slots', 'slot1');
   fs.mkdirSync(path.join(dir, 'projects'), { recursive: true });
   assert.deepEqual(ensureSlotHome(w.dir, 'slot1', undefined)?.did, ['projects linked to the shared transcripts'], 'an empty folder is just replaced');
-  assert.ok(fs.lstatSync(path.join(dir, 'projects')).isSymbolicLink());
+  assert.ok(isLink(path.join(dir, 'projects')));
   assert.deepEqual(fs.readdirSync(dir).sort(), ['projects']);
 
   // a worker swaps the link for a folder holding a transcript
@@ -371,10 +372,10 @@ test("ensureSlotHome repeated changes nothing, and an id that cannot name a fold
   fs.writeFileSync(path.join(w.legacy, 'settings.json'), JSON.stringify({ model: 'opus' }));
   const first = ensureSlotHome(w.dir, 'slot1', w.legacy)!;
   const link = path.join(first.dir, 'projects');
-  const target = fs.readlinkSync(link);
+  const target = linkTarget(link);
   const ino = fs.lstatSync(link).ino;
   assert.deepEqual(ensureSlotHome(w.dir, 'slot1', w.legacy)?.did, []);
-  assert.equal(fs.readlinkSync(link), target);
+  assert.equal(linkTarget(link), target);
   assert.equal(fs.lstatSync(link).ino, ino, 'the link is not made again');
   assert.deepEqual(fs.readdirSync(first.dir).filter((n) => n.includes('replaced')), []);
   for (const bad of ['..', 'a/b', '', '.x']) assert.equal(ensureSlotHome(w.dir, bad, w.legacy), undefined, JSON.stringify(bad));
@@ -461,7 +462,7 @@ test("startSlotHomes: off clears the variable; a moved Claude folder leaves it u
   assert.deepEqual(slotHomesIn(w.dir), ['slot1', 'slot2']);
   for (const s of ['slot1', 'slot2']) {
     assert.match(line, new RegExp(`${s} waits on the agent tools publish for its plugins; made`), s);
-    assert.ok(fs.lstatSync(path.join(w.dir, 'ff-slots', s, 'projects')).isSymbolicLink(), s);
+    assert.ok(isLink(path.join(w.dir, 'ff-slots', s, 'projects')), s);
   }
   assert.match(line, /a\/b \(not a folder name, stays shared\)/);
   assert.match(line, /^slot Claude homes \(warn\): .*no agent moves \(warn\)/);
@@ -513,7 +514,7 @@ test('ensureSlotHome refuses a slot home or ff-slots that is a link, and writes 
   fs.symlinkSync(elsewhere, path.join(w.dir, 'ff-slots', 'slot1'), LINK);
   assert.throws(() => ensureSlotHome(w.dir, 'slot1', w.legacy), /not a folder of its own/);
   assert.deepEqual(fs.readdirSync(elsewhere), [], 'nothing written where the link leads');
-  assert.ok(fs.lstatSync(path.join(w.dir, 'ff-slots', 'slot1')).isSymbolicLink(), 'the link is left as it is');
+  assert.ok(isLink(path.join(w.dir, 'ff-slots', 'slot1')), 'the link is left as it is');
   assert.ok(!fs.existsSync(path.join(w.dir, 'projects')), 'not even the shared projects was made');
 
   // ff-slots itself is a link

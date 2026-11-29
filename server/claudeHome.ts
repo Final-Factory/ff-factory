@@ -29,6 +29,7 @@
 // never on the workers' one (agentClaudeEnv).
 import fs from 'node:fs';
 import path from 'node:path';
+import { isLink, removeLink } from './fsLink.ts';
 
 /** The folder the daemon moved its agents from (the person's ~/.claude); set only by moveClaudeHome. */
 export const LEGACY_VAR = 'FF_CLAUDE_LEGACY_DIR';
@@ -107,13 +108,18 @@ export const slotClaudeDir = (workerDir: string, slot: string): string | undefin
 /** daemon.json `slotClaudeHome` read as a mode: anything but warn or on is off. */
 export const slotHomeMode = (v: unknown): 'off' | 'warn' | 'on' => (v === 'warn' || v === 'on' ? v : 'off');
 
+// The system's own resolution (realpathSync.native): on a Dev Drive (ReFS) the JS realpath answers a junction's own path and
+// lstat calls it a folder (review w7005, measured on BEAST F: with Node 24.22; fsLink.ts isLink, w5915). Compared without
+// case on Windows, as fsLink.ts does.
 const realOf = (p: string): string | undefined => {
   try {
-    return fs.realpathSync(p);
+    const r = fs.realpathSync.native(p);
+    return process.platform === 'win32' ? r.toLowerCase() : r;
   } catch {
     return undefined;
   }
 };
+const keyOf = (p: string): string => (process.platform === 'win32' ? p.toLowerCase() : p);
 
 /**
  * Whether slot `slot`'s home is a real folder at its own place: its real path is <real worker home>/ff-slots/<slot>, so
@@ -123,7 +129,7 @@ const realOf = (p: string): string | undefined => {
 export function slotHomeInPlace(workerDir: string, slot: string): boolean {
   const dir = slotClaudeDir(workerDir, slot);
   const base = realOf(workerDir);
-  return !!dir && !!base && realOf(dir) === path.join(base, SLOT_HOMES_CHILD, slot);
+  return !!dir && !!base && realOf(dir) === keyOf(path.join(base, SLOT_HOMES_CHILD, slot));
 }
 
 /** Whether `dir`'s `projects` leads where the shared home's does (the transcripts the portal reads, transcriptLock.ts or not). */
@@ -147,7 +153,7 @@ export function ensureSlotHome(workerDir: string, slot: string, legacy: string |
   const parent = path.join(workerDir, SLOT_HOMES_CHILD);
   if (!fs.existsSync(parent)) fs.mkdirSync(parent, { recursive: true });
   const base = realOf(workerDir);
-  if (!base || realOf(parent) !== path.join(base, SLOT_HOMES_CHILD)) throw new Error(`${parent} is not a folder of its own (a link?): left as it is, and every slot stays on the shared home`);
+  if (!base || realOf(parent) !== keyOf(path.join(base, SLOT_HOMES_CHILD))) throw new Error(`${parent} is not a folder of its own (a link?): left as it is, and every slot stays on the shared home`);
   if (!fs.existsSync(dir)) {
     fs.mkdirSync(dir);
     did.push('made');
@@ -164,10 +170,10 @@ export function ensureSlotHome(workerDir: string, slot: string, legacy: string |
     } catch {
       st = undefined;
     }
-    if (st?.isSymbolicLink()) {
+    if (st && isLink(l)) {
       // A link to elsewhere (a junction left on a root that moved, or one a worker swapped) holds nothing of its own:
-      // removed, never followed (unlinking a link or a junction leaves its target alone).
-      fs.unlinkSync(l);
+      // removed, never followed (removeLink takes the link away, never what it leads to; a Dev Drive junction too).
+      removeLink(l);
       did.push('removed a projects link that pointed elsewhere');
     } else if (st?.isDirectory() && fs.readdirSync(l).length === 0) fs.rmdirSync(l);
     else if (st) {

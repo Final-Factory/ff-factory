@@ -18,7 +18,7 @@
 // The machine credential (the `ffm_<id>_…` token the portal issued for this machine) is read from stdin, kept only in
 // <root>/secrets/machine-token (owner-only) and never printed or put on a command line.
 
-import { carrySettings, mediumClaudeDir, movesClaudeHome, slotHomeMode, slotHomesIn, workerClaudeDir } from '../../server/claudeHome.ts';
+import { carrySettings, mediumClaudeDir, movesClaudeHome, SLOT_HOMES_CHILD, slotHomeMode, slotHomesIn, workerClaudeDir } from '../../server/claudeHome.ts';
 import { spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -1231,7 +1231,26 @@ async function giveRoot(l: Layout, owner: string) {
   if (path.dirname(l.daemon) !== l.root) await giveTo(owner, [l.daemon, l.secrets]);
   // Not through the Dev Drive's junctions (w900: that is the sandboxes' and the seed's whole trees), nor the attached VHDX.
   const skip = (e: string) => e === 'sandboxes' || e === 'devdrive.vhdx' || isLink(path.join(l.root, e));
-  await giveTo(owner, fs.readdirSync(l.root).filter((e) => !skip(e)).map((e) => path.join(l.root, e)));
+  const entries = fs.readdirSync(l.root).filter((e) => !skip(e));
+  await giveTo(owner, entries.filter((e) => e !== path.basename(workerClaudeDir(l.root))).map((e) => path.join(l.root, e)));
+  for (const g of entries.includes(path.basename(workerClaudeDir(l.root))) ? giveList(workerClaudeDir(l.root), [SLOT_HOMES_CHILD, '*']) : []) await giveTo(owner, [g.path], g.recursive);
+}
+
+/**
+ * Review w7005 (w5616): what to give in `dir` without icacls /T ever walking through a link a worker may have made there
+ * (/T follows a junction): `dir` itself, then each entry that is no link, a whole tree; `deeper` names the entries ('*':
+ * every one) to go into a level further instead, as `claude`'s ff-slots and each slot home in it, whose `projects` is a
+ * junction to the shared transcripts. Exported for its test.
+ */
+export function giveList(dir: string, deeper: string[] = []): { path: string; recursive: boolean }[] {
+  const out = [{ path: dir, recursive: false }];
+  for (const e of fs.readdirSync(dir)) {
+    const p = path.join(dir, e);
+    if (isLink(p)) continue;
+    if (deeper.length && (deeper[0] === '*' || deeper[0] === e) && fs.statSync(p).isDirectory()) out.push(...giveList(p, deeper.slice(1)));
+    else out.push({ path: p, recursive: true });
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------- the Dev Drive (w900)

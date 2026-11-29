@@ -17,7 +17,7 @@ import { DAEMON_ONLY_CHILDREN, MEDIUM_ONLY_CHILDREN } from './claudeHome.ts';
 import type { SpawnOptions, SpawnedProcess } from '@anthropic-ai/claude-agent-sdk';
 import { FENCE_READ_ALLOW, fenceRootReadBack } from './daemonReads.ts';
 import { openChildren } from '../machine/lowIntegrity.ts';
-import { projectSlug } from './claudeHome.ts';
+import { projectSlug, SLOT_HOMES_CHILD, slotProjectsLinked } from './claudeHome.ts';
 import { STORE_CHILD } from '../machine/storeLock.ts';
 import { sharedLockParents, sharedLockRel } from '../machine/sharedLockPaths.ts';
 
@@ -298,6 +298,9 @@ export function ownTranscriptOf(f: WorkerFence, o: { args: string[]; cwd?: strin
   const sid = sessionIdOf(o.args);
   const home = o.env.CLAUDE_CONFIG_DIR;
   if (!sid || !home || !path.isAbsolute(home)) return undefined;
+  // A slot home whose `projects` was swapped for a link elsewhere (between its launch's ensureSlotHome and this spawn) gets
+  // no rule, never one for wherever the link leads (review w7005; Linux: machine/writeLock.ts transcriptRules).
+  if (path.basename(path.dirname(home)) === SLOT_HOMES_CHILD && !slotProjectsLinked(home, path.dirname(path.dirname(home)))) return undefined;
   // w5616: a slot's own Claude home links `projects` to the shared one's (claudeHome.ts ensureSlotHome); the rules name the
   // folder it leads to, since Seatbelt matches the path a write resolves to.
   const projects = real(path.join(real(home), 'projects'));

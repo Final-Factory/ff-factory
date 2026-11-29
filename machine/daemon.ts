@@ -413,9 +413,9 @@ export interface DaemonConfig {
    */
   slotFence?: 'off' | 'warn' | 'on';
   /**
-   * w5616 (stage 3 of w5544, lothsahn's answer on r406: a Claude Code home per slot): daemon.json `slotClaudeHome`, macOS
-   * and Linux. warn makes each slot's home and the tools publish fills it, moving no agent; on starts each sandbox agent
-   * in its slot's home once it is ready (server/claudeHome.ts slotHomeEnv); off or unset: the shared <root>/claude, as before.
+   * w5616 (stage 3 of w5544, lothsahn's answer on r406: a Claude Code home per slot): daemon.json `slotClaudeHome`, every
+   * OS. warn makes each slot's home and the tools publish fills it, moving no agent; on starts each sandbox agent in its
+   * slot's home once it is ready (server/claudeHome.ts agentClaudeEnv); off or unset: the shared <root>/claude, as before.
    */
   slotClaudeHome?: 'off' | 'warn' | 'on';
   /**
@@ -4377,7 +4377,7 @@ export class Daemon {
   /**
    * w5616: daemon.json `slotClaudeHome` at the daemon's start (server/claudeHome.ts startSlotHomes): warn and on give each
    * sandbox slot its own Claude Code home, which the agent tools publish fills with the plugins; on also starts the slot's
-   * agents there (server/launch.ts, through FF_CLAUDE_SLOT_HOMES, which the agent hosts inherit). macOS and Linux only.
+   * agents there (server/launch.ts, through FF_CLAUDE_SLOT_HOMES, which the agent hosts inherit). Every OS.
    */
   private startSlotHomes(): void {
     try {

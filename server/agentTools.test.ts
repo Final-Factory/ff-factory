@@ -524,7 +524,7 @@ test('w5616: a slot home that is a link, or under a linked ff-slots, is skipped 
   const elsewhere = path.join(m.root, '..', 'elsewhere');
   fs.mkdirSync(elsewhere);
   fs.mkdirSync(path.join(m.claudeDir, 'ff-slots', 'slot1'), { recursive: true });
-  fs.symlinkSync(elsewhere, path.join(m.claudeDir, 'ff-slots', 'slot2'), 'dir');
+  fs.symlinkSync(elsewhere, path.join(m.claudeDir, 'ff-slots', 'slot2'), process.platform === 'win32' ? 'junction' : 'dir');
   assert.equal(await m.run(undefined, ['slot1', 'slot2']), EXIT.ok);
   assert.deepEqual(m.calls.filter((c) => c.cmd === 'sh').map((c) => c.env?.CLAUDE_CONFIG_DIR), [m.claudeDir, path.join(m.claudeDir, 'ff-slots', 'slot1')]);
   assert.ok(m.lines.some((l) => l.startsWith("WARNING: slot slot2's Claude Code home ") && l.includes('is not a folder of its own')), m.lines.join('\n'));
@@ -533,7 +533,7 @@ test('w5616: a slot home that is a link, or under a linked ff-slots, is skipped 
   const all = machine({ claudeConfigDir: true });
   const target = path.join(all.root, '..', 'target');
   fs.mkdirSync(path.join(target, 'slot1'), { recursive: true });
-  fs.symlinkSync(target, path.join(all.claudeDir, 'ff-slots'), 'dir');
+  fs.symlinkSync(target, path.join(all.claudeDir, 'ff-slots'), process.platform === 'win32' ? 'junction' : 'dir');
   assert.equal(await all.run(undefined, ['slot1']), EXIT.ok);
   assert.deepEqual(all.calls.filter((c) => c.cmd === 'sh').map((c) => c.env?.CLAUDE_CONFIG_DIR), [all.claudeDir]);
   assert.ok(all.lines.some((l) => l.startsWith("WARNING: slot slot1's Claude Code home ") && l.includes('is not a folder of its own')));
