@@ -4,7 +4,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { gitSpawnSync } from '../server/safeGit.ts';
-import { BUNDLE_MAX_EXCLUDES, clonesIn, packTar, runMoveRescue, tempFiles, RESCUE_SCRATCH, type MoveRescueDeps } from './moveRescue.ts';
+import zlib from 'node:zlib';
+import { BUNDLE_MAX_EXCLUDES, bundleBase, clonesIn, MOVE_RESCUE_HELLO, packTar, REMOTE_GUARD, remoteFor, rescueTimeouts, runMoveRescue, tempFiles, RESCUE_SCRATCH, type MoveRescueDeps } from './moveRescue.ts';
 
 const ID = ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', '-c', 'init.defaultBranch=main'];
 
@@ -45,6 +46,8 @@ function deps(root: string, over: Partial<MoveRescueDeps> = {}): MoveRescueDeps 
     targets: [],
     scratch: path.join(root, 'scratch'),
     git: runGit,
+    // Their origins are folders; the third review H1 test turns this off.
+    localOrigin: true,
     publish: async (file) => {
       assert.ok(fs.existsSync(file), `published file ${file} exists`);
       published.push(file);
@@ -396,11 +399,147 @@ test('w6998, the second review L4: a checkout another worker took during the res
   const { root, origin, clone } = setup();
   fs.writeFileSync(path.join(clone, 'a.txt'), 'two\n');
   const before = git(origin, 'for-each-ref');
-  const taken = await runMoveRescue(deps(root, { targets: [{ dir: clone, label: 'sandbox slot2' }], stillOurs: () => 'sandbox slot2 was not saved: worker 99 took it during the rescue' }));
+  const ran: string[] = [];
+  const watched: MoveRescueDeps['git'] = (args, cwd, env) => (ran.push(args.join(' ')), runGit(args, cwd, env));
+  const taken = await runMoveRescue(deps(root, { targets: [{ dir: clone, label: 'sandbox slot2' }], git: watched, stillOurs: () => 'sandbox slot2 was not saved: worker 99 took it during the rescue' }));
   assert.equal(taken.checkouts[0]!.rescue, undefined);
+  assert.ok(!ran.some((a) => / add -A|write-tree/.test(` ${a}`)), `no snapshot of a taken checkout: ${ran.join('; ')}`);
   assert.match(taken.checkouts[0]!.error ?? '', /worker 99 took it/);
   const late = await runMoveRescue(deps(root, { targets: [{ dir: clone, label: 'sandbox slot2' }], deadline: Date.now() - 1 }));
   assert.match(late.checkouts[0]!.error ?? '', /ran out of its time/);
+  assert.equal(git(origin, 'for-each-ref'), before);
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+/** A bare repository the worker made, with a pre-receive hook that writes what it saw to `ran`. */
+function plantedOrigin(root: string, ran: string): string {
+  const bare = path.join(root, 'mine.git');
+  fs.mkdirSync(bare);
+  git(bare, 'init', '--bare', '-q');
+  fs.writeFileSync(path.join(bare, 'hooks', 'pre-receive'), `#!/bin/sh\necho "ran token=$GH_TOKEN" >> '${ran}'\nexit 0\n`);
+  fs.chmodSync(path.join(bare, 'hooks', 'pre-receive'), 0o755);
+  return bare;
+}
+
+test('w6998, the third review H1: an origin or pushurl the worker pointed at a repository of its own is not pushed to, and its hooks never run', { skip: process.platform === 'win32' }, async () => {
+  for (const how of ['url', 'pushurl'] as const) {
+    const { root, clone } = setup();
+    const ran = path.join(root, 'hook-ran');
+    const bare = plantedOrigin(root, ran);
+    if (how === 'url') git(clone, 'remote', 'set-url', 'origin', bare);
+    else git(clone, 'config', 'remote.origin.pushurl', `file://${bare}`);
+    fs.writeFileSync(path.join(clone, 'a.txt'), 'two\n');
+    const d = deps(root, { targets: [{ dir: clone, label: 'sandbox slot2' }], localOrigin: false, pushEnv: { GH_TOKEN: 'fake-token-w6998' } });
+    const r = await runMoveRescue(d);
+    const c = r.checkouts[0]!;
+    assert.equal(c.rescue?.pushed, false, how);
+    assert.match(c.rescue?.error ?? '', /not GitHub over https/, how);
+    assert.ok(c.rescue?.bundle, `${how}: the work went in a bundle`);
+    assert.equal(fs.existsSync(ran) ? fs.readFileSync(ran, 'utf8') : '', '', `${how}: no hook of the worker's ran`);
+    assert.equal(git(bare, 'for-each-ref'), '', `${how}: nothing reached it`);
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('w6998, the third review H1: the remote guard shuts the file transport, and an https GitHub origin is pushed to by its URL', { skip: process.platform === 'win32' }, async () => {
+  const { root, clone } = setup();
+  const ran = path.join(root, 'hook-ran');
+  const bare = plantedOrigin(root, ran);
+  const push = await runGit([...REMOTE_GUARD, 'push', '--quiet', bare, 'HEAD:refs/heads/x'], clone, { GH_TOKEN: 'fake-token-w6998' });
+  assert.notEqual(push.code, 0);
+  assert.match(push.err, /not allowed/);
+  assert.equal(fs.existsSync(ran) ? fs.readFileSync(ran, 'utf8') : '', '', 'no hook ran');
+  git(clone, 'remote', 'set-url', 'origin', 'https://github.com/Final-Factory/ff-factory.git');
+  assert.deepEqual(await remoteFor(deps(root, { localOrigin: false }), clone), { url: 'https://github.com/Final-Factory/ff-factory.git', args: REMOTE_GUARD });
+  git(clone, 'remote', 'set-url', 'origin', 'https://github.com.example.invalid/a/b.git');
+  assert.match(JSON.stringify(await remoteFor(deps(root, { localOrigin: false }), clone)), /not GitHub over https/);
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('w6998, the third review H2: a symlink at the archive\'s name, or a scratch folder that is a link, writes nothing through it', { skip: process.platform === 'win32' }, async () => {
+  const { root } = setup();
+  const temp = path.join(root, 'ffa-abcdef12');
+  fs.mkdirSync(temp);
+  fs.writeFileSync(path.join(temp, 'still.png'), 'png');
+  const victim = path.join(root, 'victim.json');
+  fs.writeFileSync(victim, '{"keep":true}');
+  const scratch = path.join(root, 'scratch');
+  fs.mkdirSync(scratch);
+  fs.symlinkSync(victim, path.join(scratch, 'move-rescue-w9999-abcdef12.tar.gz'));
+  const r = await runMoveRescue(deps(root, { tempDir: temp, scratch }));
+  assert.ok(r.temp?.attachment, JSON.stringify(r.temp));
+  assert.equal(fs.readFileSync(victim, 'utf8'), '{"keep":true}', 'the file the link named is unchanged');
+  // A scratch folder that is itself a link to another folder: nothing is saved, and nothing is written there.
+  const elsewhere = path.join(root, 'elsewhere');
+  fs.mkdirSync(elsewhere);
+  const linked = path.join(root, 'linked-scratch');
+  fs.symlinkSync(elsewhere, linked);
+  const r2 = await runMoveRescue(deps(root, { tempDir: temp, scratch: linked }));
+  assert.equal(r2.saved, false);
+  assert.match((r2.notes ?? []).join(' '), /nothing was saved/);
+  assert.deepEqual(fs.readdirSync(elsewhere), []);
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('w6998, the third review M1: a folder swapped for a link between the walk and the pack is not packed', { skip: process.platform === 'win32' }, async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'w6998-swap-'));
+  const temp = path.join(root, 'ffa-abcdef12');
+  fs.mkdirSync(path.join(temp, 'd'), { recursive: true });
+  fs.writeFileSync(path.join(temp, 'd', 'daemon.json'), 'worker-file');
+  const outside = path.join(root, 'outside');
+  fs.mkdirSync(outside);
+  fs.writeFileSync(path.join(outside, 'daemon.json'), 'SECRET-w6998');
+  const { files } = await tempFiles(temp);
+  fs.renameSync(path.join(temp, 'd'), path.join(temp, 'd.old'));
+  fs.symlinkSync(outside, path.join(temp, 'd'));
+  const out = path.join(root, 'a.tar.gz');
+  const r = await packTar(temp, files, out);
+  assert.equal(r.packed, 0);
+  assert.ok(!zlib.gunzipSync(fs.readFileSync(out)).includes('SECRET-w6998'), 'the outside file is not in the archive');
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('w6998, the third review L1: past its time the temp folder is not published; the time limits and the hello', async () => {
+  const { root } = setup();
+  const temp = path.join(root, 'ffa-abcdef12');
+  fs.mkdirSync(temp);
+  fs.writeFileSync(path.join(temp, 'still.png'), 'png');
+  const d = deps(root, { tempDir: temp, deadline: Date.now() - 1 });
+  const r = await runMoveRescue(d);
+  assert.match(r.temp?.error ?? '', /ran out of its time/);
+  assert.deepEqual(d.published, []);
+  let now = 1_000_000;
+  const t = rescueTimeouts(now + 90_000, () => now);
+  assert.deepEqual([t.git(true), t.git(false), t.publish()], [60_000, 90_000, 120_000]);
+  now += 89_500;
+  assert.deepEqual([t.git(true), t.git(false), t.publish()], [1000, 1000, 61_000]);
+  assert.equal(MOVE_RESCUE_HELLO.moveRescueSave, true, 'the portal saves only for a daemon whose hello says so');
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('w6998, the third review L2: stale refs with long names past the character budget give the default branch\'s base', async () => {
+  const { root, clone } = setup();
+  fs.writeFileSync(path.join(clone, 'b.txt'), 'local\n');
+  git(clone, 'add', '-A');
+  git(clone, 'commit', '-q', '-m', 'local');
+  const local = git(clone, 'rev-parse', 'HEAD');
+  for (let i = 0; i < 120; i++) git(clone, 'update-ref', `refs/remotes/origin/${'long-branch-name-'.repeat(6)}${i}`, local);
+  git(clone, 'branch', 'rescue/x', local);
+  const base = await bundleBase(deps(root), clone, 'rescue/x', {});
+  assert.ok(120 <= BUNDLE_MAX_EXCLUDES);
+  assert.ok(!base.some((a) => a.startsWith('--exclude=')), base.slice(0, 3).join(' '));
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('w6998, the third review L4: a checkout taken while its snapshot was made is not pushed', async () => {
+  const { root, origin, clone } = setup();
+  fs.writeFileSync(path.join(clone, 'a.txt'), 'two\n');
+  const before = git(origin, 'for-each-ref');
+  let asked = 0;
+  const r = await runMoveRescue(deps(root, { targets: [{ dir: clone, label: 'sandbox slot2' }], stillOurs: () => (asked++ ? 'sandbox slot2 was not saved: worker 99 took it during the rescue' : undefined) }));
+  assert.equal(asked, 2);
+  assert.equal(r.checkouts[0]!.rescue, undefined);
+  assert.match(r.checkouts[0]!.error ?? '', /worker 99 took it/);
   assert.equal(git(origin, 'for-each-ref'), before);
   fs.rmSync(root, { recursive: true, force: true });
 });

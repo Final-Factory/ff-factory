@@ -3283,7 +3283,18 @@ LothDesktop and Beast, not just when BEAST is full").
       32,767 (M1); "on" saves only with a daemon whose hello offers `moveRescueSave`, which this stage added, and is read
       as "warn" otherwise, while a pending rescue waits for that daemon's update (M2); a rescue saves and publishes for at most
       `RESCUE_BUDGET_MS` (3.5 min), inside the portal's five-minute wait (L3); and a checkout another worker took during the
-      rescue is not saved (`stillOurs`, L4). Each fix's test fails with that fix taken out (checked by hand).
+      rescue is not saved (`stillOurs`, L4). The third fresh review (w7043, on PR #1673) failed that version too. A worker
+      that pointed `origin` or its pushurl at a bare repository of its own got its pre-receive hook run inside the daemon's
+      push, with the token, since git's local transport strips the fence's config (H1). Now the rescue pushes and lists only
+      `origin`'s push URL when it is https on github.com, by the URL itself (so no `remote.origin.*` setting applies), with
+      git's file, ssh, http, git and ext transports shut (`REMOTE_GUARD`); any other origin gets a bundle. Its scratch
+      folder (index copies, bundles, the archive) is the daemon's own (`<appDir>/.ff-move-rescue/<session>`, removed after
+      each rescue), not the worker's temp folder, where a symlink at the archive's name made the daemon overwrite the file it
+      named; it is refused if it or its parent is a link or a junction, and the archive is opened with `wx` (H2). A file is
+      packed only if it is still the one the walk saw: opened without following a link, its real path still under the temp
+      folder, and the same device and inode, so a folder swapped for a link cannot pull outside files in (M1). The stale-ref
+      excludes are also capped at 8,000 characters (L2), and `stillOurs` is asked again after the snapshot, just before the
+      push (L4). Each fix's test fails with that fix taken out (a script that removes each in turn: 19 of 19).
 - **Urgent and frantic work keeps its sandbox between turns, and its resume never sits Queued** (w5260, lothsahn: "A
   worker blocked on CI keeps its sandbox, or at least gets it back first. While a frantic or urgent worker is between turns,
   its sandbox is not given to lower-priority work"). On 2026-11-23 w5186 (frantic, the Build 63 release waited on it) ended

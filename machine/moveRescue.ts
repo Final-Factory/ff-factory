@@ -71,6 +71,11 @@ export interface MoveRescueDeps {
   stillOurs?: (t: RescueTarget) => string | undefined;
   /** The second review, L3: past this time (epoch ms) nothing more is saved or published, so it ends inside the portal's wait. */
   deadline?: number;
+  /**
+   * Tests only: push to and list `origin` wherever it points, over any transport (their origins are folders). Unset, the
+   * rescue talks only to an https GitHub URL, with git's local and ssh transports shut (the third review, H1; remoteFor).
+   */
+  localOrigin?: boolean;
 }
 
 /** What the archive of a temp folder may hold (an attachment's size cap is the portal's; this keeps it well under). */
@@ -81,7 +86,11 @@ export const TEMP_LIMITS = { files: 2000, fileBytes: 200 * 1024 * 1024, totalByt
  * transcripts and tool output, not the worker's work) and git clones, which are rescued as checkouts.
  */
 const SKIP_DIRS = new Set(['node_modules', 'target', 'library', '.cache', '__pycache__', '.venv', 'venv', '.git', '.gradle', '.npm', 'obj', 'temp', 'logs-cache']);
-/** Where the rescue writes its bundles and archive inside the temp folder: never packed itself. */
+/**
+ * The name of the folder the rescue writes its index copies, bundles and archive in, and never packs. It is a folder of the
+ * daemon's own (machine/daemon.ts), never the worker's temp folder (the third review, H2: a symlink planted there at the
+ * archive's name made the daemon overwrite the file it pointed at).
+ */
 export const RESCUE_SCRATCH = '.ff-move-rescue';
 
 /**
@@ -89,6 +98,22 @@ export const RESCUE_SCRATCH = '.ff-move-rescue';
  * publish after that would find its call closed. A publish may run up to a minute past it.
  */
 export const RESCUE_BUDGET_MS = 3.5 * 60_000;
+/**
+ * What this daemon's hello offers (machine/daemon.ts): `moveRescue`, it reads a worker's work before a move; `moveRescueSave`,
+ * its "on" stage has the reviews' fixes (the second review, M2: the portal reads "on" as "warn" without it). Bump to a new
+ * key when a later fix must again keep an older daemon from saving.
+ */
+export const MOVE_RESCUE_HELLO = { moveRescue: true, moveRescueSave: true } as const;
+
+/**
+ * The time limits of a rescue's git calls and publishes, from its deadline (the second review, L3): a read gets a minute, a
+ * snapshot or a push up to five, and a publish up to two, each no longer than what is left (at least a second), a publish
+ * a minute past it.
+ */
+export function rescueTimeouts(deadline: number, now: () => number = Date.now) {
+  const left = () => Math.max(1000, deadline - now());
+  return { git: (readOnly: boolean) => Math.min(readOnly ? 60_000 : 5 * 60_000, left()), publish: () => Math.min(120_000, left() + 60_000) };
+}
 const skipDir = (name: string) => SKIP_DIRS.has(name.toLowerCase()) || /^claude-/i.test(name) || name === RESCUE_SCRATCH;
 
 /** A push with no token that works fails at once instead of waiting on a prompt nobody answers (the w7016 review, M3). */
@@ -148,8 +173,8 @@ export async function clonesIn(tempDir: string, depth = 3, b = WALK_BUDGET): Pro
  * The files of a temp folder worth handing on: everything outside its clones and SKIP_DIRS, newest first, within TEMP_LIMITS.
  * `stopped`: the walk ran out of its WALK_BUDGET, so some files were never looked at.
  */
-export async function tempFiles(tempDir: string, limits = TEMP_LIMITS, b = WALK_BUDGET): Promise<{ files: { rel: string; bytes: number; mtime: number }[]; skipped: number; stopped: boolean }> {
-  const all: { rel: string; bytes: number; mtime: number }[] = [];
+export async function tempFiles(tempDir: string, limits = TEMP_LIMITS, b = WALK_BUDGET): Promise<{ files: TempFile[]; skipped: number; stopped: boolean }> {
+  const all: TempFile[] = [];
   let skipped = 0;
   const left = budget(b);
   const walk = async (dir: string, rel: string) => {
@@ -167,9 +192,9 @@ export async function tempFiles(tempDir: string, limits = TEMP_LIMITS, b = WALK_
       }
       if (!n.isFile()) continue;
       try {
-        const st = await fs.promises.stat(p);
-        if (st.size > limits.fileBytes) skipped++;
-        else all.push({ rel: r, bytes: st.size, mtime: st.mtimeMs });
+        const st = await fs.promises.lstat(p);
+        if (!st.isFile() || st.size > limits.fileBytes) skipped++;
+        else all.push({ rel: r, bytes: st.size, mtime: st.mtimeMs, dev: st.dev, ino: st.ino });
       } catch {
         skipped++;
       }
@@ -188,6 +213,39 @@ export async function tempFiles(tempDir: string, limits = TEMP_LIMITS, b = WALK_
     total += f.bytes;
   }
   return { files, skipped, stopped: left.stopped };
+}
+
+/** A file of a temp folder to pack: `dev` and `ino` are the file the walk saw (the third review, M1; packTar). */
+export interface TempFile {
+  rel: string;
+  bytes: number;
+  mtime: number;
+  dev?: number;
+  ino?: number;
+}
+
+/**
+ * Open `rel` under `root` for reading only if it is still the file the walk saw (the third review, M1: a folder swapped for a
+ * symlink between the walk and the pack pulled the daemon's own files into the archive). The last part is opened without
+ * following a link (O_NOFOLLOW; Windows has none, and a worker there seldom may make a symlink, but a junction it may), its
+ * real path must still be under the root's, and the open file must be the one the walk recorded (device and inode).
+ */
+async function openWalked(root: string, f: Pick<TempFile, 'rel' | 'dev' | 'ino'>): Promise<fs.promises.FileHandle | undefined> {
+  const p = path.join(root, ...f.rel.split('/'));
+  const realRoot = await fs.promises.realpath(root);
+  const real = await fs.promises.realpath(p);
+  if (!real.startsWith(realRoot + path.sep)) return undefined;
+  const fh = await fs.promises.open(real, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+  try {
+    const st = await fh.stat();
+    const same = st.isFile() && (f.ino === undefined || !f.ino || (st.ino === f.ino && st.dev === f.dev));
+    // Again after the open: a folder swapped back in between the realpath and the open leaves this path elsewhere.
+    if (same && (await fs.promises.realpath(p)) === real) return fh;
+  } catch {
+    // Not the file the walk saw.
+  }
+  await fh.close();
+  return undefined;
 }
 
 /** A ustar header for `name` (split into prefix and name past 100 bytes; a longer path throws). */
@@ -229,7 +287,7 @@ function tarHeader(name: string, size: number, mtime: number, mode = 0o644): Buf
  * Pack `files` (relative to `dir`) into a gzipped ustar archive at `out`, which tar reads on Windows, macOS and Linux. Answers
  * what went in: a file it could not read, or whose path is too long for ustar, is left out (the w7016 review, L1).
  */
-export async function packTar(dir: string, files: { rel: string }[], out: string): Promise<{ packed: number; bytes: number }> {
+export async function packTar(dir: string, files: Pick<TempFile, 'rel' | 'dev' | 'ino'>[], out: string): Promise<{ packed: number; bytes: number }> {
   let packed = 0;
   let bytes = 0;
   async function* entries() {
@@ -237,9 +295,14 @@ export async function packTar(dir: string, files: { rel: string }[], out: string
       let data: Buffer;
       let st: fs.Stats;
       try {
-        const p = path.join(dir, ...f.rel.split('/'));
-        st = await fs.promises.stat(p);
-        data = await fs.promises.readFile(p);
+        const fh = await openWalked(dir, f);
+        if (!fh) continue;
+        try {
+          st = await fh.stat();
+          data = await fh.readFile();
+        } finally {
+          await fh.close();
+        }
       } catch {
         continue;
       }
@@ -258,7 +321,9 @@ export async function packTar(dir: string, files: { rel: string }[], out: string
     }
     yield Buffer.alloc(1024, 0);
   }
-  await pipeline(Readable.from(entries()), zlib.createGzip(), fs.createWriteStream(out));
+  // A new file, never one already there (the third review, H2): `wx` fails on a symlink or a file at `out`.
+  fs.rmSync(out, { force: true });
+  await pipeline(Readable.from(entries()), zlib.createGzip(), fs.createWriteStream(out, { flags: 'wx' }));
   return { packed, bytes };
 }
 
@@ -301,7 +366,7 @@ async function snapshotCommit(d: MoveRescueDeps, dir: string, label: string, bra
     let seeded = false;
     try {
       if (real) {
-        fs.copyFileSync(path.resolve(dir, real), idx);
+        fs.copyFileSync(path.resolve(dir, real), idx, fs.constants.COPYFILE_EXCL);
         seeded = true;
       }
     } catch {
@@ -319,8 +384,34 @@ async function snapshotCommit(d: MoveRescueDeps, dir: string, label: string, bra
   }
 }
 
-/** At most this many stale remote-tracking refs are named one by one in a bundle's base (the second review, M1). */
+/**
+ * At most this many stale remote-tracking refs, and this many characters of them, are named one by one in a bundle's base
+ * (the second review, M1; the third review, L2: 200 long branch names alone could pass Windows' 32,767 again).
+ */
 export const BUNDLE_MAX_EXCLUDES = 200;
+export const BUNDLE_MAX_EXCLUDE_CHARS = 8000;
+
+/**
+ * The third review, H1: options on every git call that talks to a remote. The fence allows git's file and ssh transports, and
+ * a local one runs git-receive-pack in the repository named, with that repository's own hooks (git strips the fence's config
+ * from its environment): a worker that pointed `origin` or its pushurl at a bare repository of its own ran a pre-receive
+ * hook with the token. Only https stays open.
+ */
+export const REMOTE_GUARD = ['-c', 'protocol.file.allow=never', '-c', 'protocol.ssh.allow=never', '-c', 'protocol.http.allow=never', '-c', 'protocol.git.allow=never', '-c', 'protocol.ext.allow=never'];
+
+/**
+ * Where the rescue pushes and lists: `origin`'s push URL, which must be https on github.com, given as the URL itself, so no
+ * `remote.origin.*` setting (pushurl, receivepack, vcs) of the worker's applies to the push (the third review, H1). With
+ * `localOrigin` (tests), `origin` as it is. Answers `{ error }` for any other origin, and the work then goes in a bundle.
+ */
+export async function remoteFor(d: MoveRescueDeps, dir: string): Promise<{ url: string; args: string[] } | { error: string }> {
+  if (d.localOrigin) return { url: 'origin', args: [] };
+  const r = await d.git(['remote', 'get-url', '--push', 'origin'], dir, READ_ONLY_GIT);
+  const url = r.out.trim();
+  if (r.code !== 0 || !url) return { error: `not pushed: the checkout has no origin (${short(r.err) || `exit ${r.code}`})` };
+  if (!/^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?(\.git)?\/?$/.test(url)) return { error: `not pushed: its origin is ${short(url).slice(0, 120)}, not GitHub over https` };
+  return { url, args: REMOTE_GUARD };
+}
 
 /**
  * What a bundle of `ref` leaves out (the w7016 review, L3): the commits origin still has, so the heir's clone of origin has
@@ -332,13 +423,15 @@ export const BUNDLE_MAX_EXCLUDES = 200;
  */
 export async function bundleBase(d: MoveRescueDeps, dir: string, ref: string, env: NodeJS.ProcessEnv): Promise<string[]> {
   const tip = (await d.git(['rev-parse', ref], dir, READ_ONLY_GIT)).out.trim();
-  const ls = await d.git(['ls-remote', '--heads', 'origin'], dir, env);
+  const remote = await remoteFor(d, dir);
+  const ls = 'url' in remote ? await d.git([...remote.args, 'ls-remote', '--heads', remote.url], dir, env) : { code: 1, out: '', err: '' };
   if (ls.code === 0) {
     const live = new Set(ls.out.split('\n').map((l) => l.split('\t')[0]!.trim()).filter((s) => /^[0-9a-f]{40,64}$/.test(s)));
     const fe = await d.git(['for-each-ref', '--format=%(objectname) %(refname:lstrip=2)', 'refs/remotes/origin'], dir, READ_ONLY_GIT);
     const mine = fe.code === 0 ? fe.out.split('\n').map((l) => l.trim()).filter(Boolean).map((l) => ({ sha: l.slice(0, l.indexOf(' ')), name: l.slice(l.indexOf(' ') + 1) })) : [];
     const out = mine.filter((r) => !live.has(r.sha) || r.sha === tip);
-    if (out.length < mine.length && out.length <= BUNDLE_MAX_EXCLUDES) return ['--not', ...out.map((r) => `--exclude=${r.name}`), '--remotes=origin'];
+    const chars = out.reduce((n, r) => n + r.name.length + 11, 0);
+    if (out.length < mine.length && out.length <= BUNDLE_MAX_EXCLUDES && chars <= BUNDLE_MAX_EXCLUDE_CHARS) return ['--not', ...out.map((r) => `--exclude=${r.name}`), '--remotes=origin'];
   }
   const head = await d.git(['rev-parse', '--verify', '--quiet', 'refs/remotes/origin/HEAD'], dir, READ_ONLY_GIT);
   const h = head.code === 0 ? head.out.trim() : '';
@@ -356,6 +449,9 @@ export async function rescueCheckout(d: MoveRescueDeps, t: RescueTarget): Promis
   if (d.deadline && Date.now() > d.deadline) return { ...base, error: 'not saved: the rescue ran out of its time first' };
   try {
     const sha = s.dirty ? await snapshotCommit(d, t.dir, t.label, s.branch) : s.head;
+    // The third review, L4: asked again once the snapshot is made, just before anything is written or pushed.
+    const takenNow = d.stillOurs?.(t);
+    if (takenNow) return { ...base, error: takenNow };
     const who = safeName(d.session.slice(0, 8));
     const ref = t.slot ? `rescue/ffu-slot/${t.slot}-${who}-${sha.slice(0, 8)}` : `rescue/move/${safeName(d.request)}-${who}-${sha.slice(0, 8)}`;
     const br = await d.git(['branch', '-f', ref, sha], t.dir);
@@ -366,12 +462,13 @@ export async function rescueCheckout(d: MoveRescueDeps, t: RescueTarget): Promis
     // FF Factory's server/gitHooks: no hook of the clone's own runs (the w7016 review, M5), and git-lfs's pre-push there
     // pushes the LFS files the branch needs, wherever its .gitattributes say so (the second review, L2).
     const env = { ...NO_PROMPT, ...d.pushEnv };
-    const push = await d.git(['push', '--quiet', 'origin', `refs/heads/${ref}:refs/heads/${ref}`], t.dir, env);
-    if (push.code === 0) {
+    const remote = await remoteFor(d, t.dir);
+    const push = 'url' in remote ? await d.git([...remote.args, 'push', '--quiet', remote.url, `refs/heads/${ref}:refs/heads/${ref}`], t.dir, env) : undefined;
+    if (push?.code === 0) {
       out.rescue!.pushed = true;
       return out;
     }
-    out.rescue!.error = short(push.err) || `git push exit ${push.code}`;
+    out.rescue!.error = push ? short(push.err) || `git push exit ${push.code}` : (remote as { error: string }).error;
     // Not on origin: a bundle of what origin lacks goes as an attachment.
     const file = path.join(d.scratch, `${safeName(ref)}.bundle`);
     const bundle = await d.git(['bundle', 'create', file, ref, ...(await bundleBase(d, t.dir, ref, env))], t.dir);
@@ -440,7 +537,15 @@ export async function rescueTemp(d: MoveRescueDeps): Promise<MoveRescueTemp | un
 /** The whole rescue for one session: every checkout, then the temp folder. Never throws: each failure is in the report. */
 export async function runMoveRescue(d: MoveRescueDeps): Promise<MoveRescueReport> {
   // At "warn" nothing is written, not even its scratch folder (the w7016 review, M1).
-  if (d.save) fs.mkdirSync(d.scratch, { recursive: true });
+  const notes: string[] = [];
+  if (d.save) {
+    const bad = scratchProblem(d.scratch);
+    if (bad) {
+      // Read only, as at "warn": nothing is written through a folder that is not where it should be.
+      notes.push(`nothing was saved: ${bad}`);
+      d = { ...d, save: false };
+    }
+  }
   const checkouts: MoveRescueCheckout[] = [];
   const seen = new Set<string>();
   const inTemp = d.tempDir && fs.existsSync(d.tempDir) ? await clonesIn(d.tempDir) : [];
@@ -457,5 +562,32 @@ export async function runMoveRescue(d: MoveRescueDeps): Promise<MoveRescueReport
   } catch (e) {
     temp = { dir: d.tempDir ?? '', files: 0, bytes: 0, skipped: 0, sample: [], error: short((e as Error).message) };
   }
-  return { session: d.session, request: d.request, saved: d.save, at: new Date((d.now ?? Date.now)()).toISOString(), checkouts, ...(temp ? { temp } : {}) };
+  return { session: d.session, request: d.request, saved: d.save, at: new Date((d.now ?? Date.now)()).toISOString(), checkouts, ...(temp ? { temp } : {}), ...(notes.length ? { notes } : {}) };
+}
+
+/**
+ * Make the scratch folder, and answer why it is unsafe to write in, or undefined (the third review, H2): neither it nor its
+ * parent may be a symlink or a junction (Node's lstat calls a junction a symlink), and its real path must be where it is.
+ */
+export function scratchProblem(scratch: string): string | undefined {
+  try {
+    const parent = path.dirname(path.resolve(scratch));
+    fs.mkdirSync(parent, { recursive: true });
+    if (fs.lstatSync(parent).isSymbolicLink()) return `its scratch folder's parent ${parent} is a link`;
+    if (!fs.existsSync(scratch) && !isLink(scratch)) fs.mkdirSync(scratch);
+    const st = fs.lstatSync(scratch);
+    if (st.isSymbolicLink() || !st.isDirectory()) return `its scratch folder ${scratch} is a link or not a folder`;
+    if (fs.realpathSync(scratch) !== path.join(fs.realpathSync(parent), path.basename(scratch))) return `its scratch folder ${scratch} leads elsewhere`;
+    return undefined;
+  } catch (e) {
+    return `its scratch folder ${scratch} could not be made: ${short((e as Error).message)}`;
+  }
+}
+
+function isLink(p: string): boolean {
+  try {
+    return fs.lstatSync(p).isSymbolicLink();
+  } catch {
+    return false;
+  }
 }
