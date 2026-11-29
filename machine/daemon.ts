@@ -137,9 +137,10 @@ import { readBenchWarnings } from './benchWarnings.ts';
 import { BenchRunners, isOpsRunner, readHookCopy, readListenerLog, readRunnersFile, runnerCensus, sendSignal, writeRunnersFile } from './benchRunners.ts';
 import { applyDaemonTmpdir, systemTempDir } from './daemonTemp.ts';
 import { DROPIN_NAME, RunnerUnits, findRunnerUnits, readUnitHeals, runnerTempDir, writeUnitHeals } from './runnerUnits.ts';
-import { RunnerEnv, runnerEnvOps, sameRoot } from './runnerEnv.ts';
+import { RunnerEnv, runnerEnvOps, runnerEnvTempDir, sameRoot, wantedEnv, withEnv } from './runnerEnv.ts';
+import { moveOps } from './runnerMove.ts';
 import { type HealMark, runnerHealMode } from './runnerHeal.ts';
-import { RunnerPlace, readRegistration } from './runnerPlace.ts';
+import { RunnerPlace, readRegistration, runnerPlaceMode, type PlaceState } from './runnerPlace.ts';
 import { LOOK_EVERY_MS as LICENSE_LOOK_EVERY_MS, LicenseHeal, licenseHealMode, realLicenseHealDeps } from './licenseHeal.ts';
 import { HOOK_FILES, HookRefresh, gitBlobId, hookRefreshMode, rawLogBlobs, readText, writeTextAtomic, type HookSource } from './hookRefresh.ts';
 import { RunnerOwnership, ownedUnits, readInstall } from './runnerOwner.ts';
@@ -381,6 +382,12 @@ export interface DaemonConfig {
    * look, so the ops worker's edit over ssh takes effect with no restart.
    */
   runnerEnvHeal?: 'off' | 'warn' | 'enforce';
+  /**
+   * w7019 stage 2: an ffu runner this daemon owns found outside <root>/ffu-runners (machine/runnerPlace.ts): "warn" (unset,
+   * unknown, or daemon.json unreadable) only says it, "move" re-makes it there while it is idle (lothsahn's go, 2026-11-29:
+   * "Go on BEAST"), "off" neither. Read at every look.
+   */
+  runnerPlace?: 'warn' | 'move' | 'off';
   /**
    * w6853: CI runner folders this daemon owns besides those machine/runnerOwner.ts finds by itself (under <root>/ffu-runners,
    * whose bench hook names this worker root, or hookless outside every ffu-runners folder on the main install). Enforced since
@@ -1512,8 +1519,9 @@ export class Daemon {
         now: () => Date.now(),
       });
     }
-    // w7019 stage 1: the ffu runners this install owns that sit outside <root>/ffu-runners, said once each as a "runner
-    // units:" line; nothing is changed (machine/runnerPlace.ts). Found as runnerUnits (Linux) and runnerEnv (macOS, Windows) do.
+    // w7019: the ffu runners this install owns that sit outside <root>/ffu-runners, said once each as a "runner units:" line
+    // (stage 1), and re-made there while idle under daemon.json runnerPlace "move" (stage 2, machine/runnerPlace.ts and
+    // runnerMove.ts). Found as runnerUnits (Linux) and runnerEnv (macOS, Windows) do.
     const placeOps =
       real && (process.platform === 'darwin' || process.platform === 'win32')
         ? runnerEnvOps({ platform: process.platform, workerRoot: cfg.root, home: os.homedir(), uid: process.getuid?.() ?? 0, exec: runnerEnvExec })
@@ -1522,14 +1530,64 @@ export class Daemon {
       platform: process.platform === 'win32' || process.platform === 'darwin' ? process.platform : 'linux',
       workerRoot: real ? cfg.root : undefined,
       runners: async () => {
-        if (placeOps) return (await placeOps.runners(runnerCensus(await pd.procs()))).map((r) => ({ name: r.name, root: r.root }));
+        if (placeOps) return (await placeOps.runners(runnerCensus(await pd.procs()))).map((r) => ({ name: r.name, root: r.root, ...(r.plist ? { unitFile: r.plist } : {}) }));
         if (!real || process.platform !== 'linux') return [];
-        return findRunnerUnits(userUnits).map((u) => ({ name: u.unit.replace(/\.service$/, ''), root: u.root }));
+        return findRunnerUnits(userUnits).map((u) => ({ name: u.unit.replace(/\.service$/, ''), root: u.root, unitFile: path.join(userUnits, u.unit) }));
       },
       // the rule alone, never warn mode's "all of them"; under the caller name whose once-only lines are already said here
       owns: (root) => owners.owns(root, process.platform === 'linux' ? 'runner units' : 'runner env'),
       registration: (root) => readRegistration(root),
       log: (line) => log(line),
+      mode: () => {
+        const file = cfg.configFile ? readJsonFile<DaemonConfig>(cfg.configFile) : undefined;
+        return runnerPlaceMode(file ? file.runnerPlace : cfg.configFile ? 'warn' : cfg.runnerPlace);
+      },
+      ...(real && cfg.root
+        ? {
+            move: (() => {
+              const wr = cfg.root!;
+              const plat = process.platform === 'win32' || process.platform === 'darwin' ? process.platform : 'linux';
+              const stateFile = path.join(wr, 'tmp', 'runner-place.json');
+              return {
+                ops: moveOps({
+                  platform: plat,
+                  workerRoot: wr,
+                  uid: process.getuid?.() ?? 0,
+                  exec: runnerEnvExec,
+                  // Windows: the copy's .env gets the temp folder a runner inside the root has (runnerEnv.ts), so it is not
+                  // restarted once more for it
+                  ...(plat === 'win32'
+                    ? {
+                        envFor: (to: string, text: string | undefined) => {
+                          const tmp = runnerEnvTempDir(to, wr, 'win32');
+                          return tmp ? withEnv(text, wantedEnv(tmp, 'win32'), 'win32') : text;
+                        },
+                        // made once the copy is renamed in (Windows renames no folder onto one that exists)
+                        dirsFor: (to: string) => [runnerEnvTempDir(to, wr, 'win32')].filter((d): d is string => !!d),
+                      }
+                    : {}),
+                }),
+                census: async () => runnerCensus(await pd.procs()),
+                diag: (root: string) => readListenerLog(root),
+                paused: () => new Set([...this.benchRunners.paused(), ...this.loadGate.state().suspended].map((p) => p.pid)),
+                held: (root: string) => {
+                  const st = this.loadGate.state();
+                  return !!st.hold || (st.startOnLift ?? []).some((x) => sameRoot(x, root, plat === 'win32' ? 'win32' : 'darwin'));
+                },
+                opsRunner: (root: string) => isOpsRunner(root),
+                restarting: (root: string) => !!this.runnerEnv?.restarting(root),
+                readState: () => readJsonFile<PlaceState>(stateFile),
+                writeState: (s: PlaceState) => {
+                  fs.mkdirSync(path.dirname(stateFile), { recursive: true });
+                  fs.writeFileSync(`${stateFile}.tmp`, JSON.stringify(s));
+                  fs.renameSync(`${stateFile}.tmp`, stateFile);
+                },
+                now: () => Date.now(),
+                sleep: (ms: number) => new Promise<void>((r) => setTimeout(r, ms)),
+              };
+            })(),
+          }
+        : {}),
     });
     // w6902: the licensing client whose /tmp socket a clean-up removed (machine/licenseHeal.ts); daemon.json read at each look
     this.licenseHeal = new LicenseHeal(
