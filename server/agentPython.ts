@@ -142,6 +142,7 @@ export async function ensureAgentPython(root: string, d: AgentPythonDeps): Promi
   const stampFile = agentPythonStamp(root);
   const tools = path.dirname(dir);
   const run = (d.now ?? Date.now)();
+  const took = () => `${(((d.now ?? Date.now)() - run) / 1000).toFixed(1)} s`;
   const stage = path.join(tools, `python-${version}.part-${run}`);
   let old: string | undefined;
   const remove = (p: string) => {
@@ -159,7 +160,7 @@ export async function ensureAgentPython(root: string, d: AgentPythonDeps): Promi
       if (bad) st = { ok: false, why: bad };
     }
     if (st.ok) {
-      d.say(`${label}: ${version} at ${dir} (current).`);
+      d.say(`${label}: ${version} at ${dir} (current, checked in ${took()}).`);
       return { dir, status: 'current' };
     }
     const uvOk = (d.uvReady ?? ((x: string) => pinnedUvReady(x)))(root);
@@ -207,7 +208,7 @@ export async function ensureAgentPython(root: string, d: AgentPythonDeps): Promi
     fs.writeFileSync(stampFile, `${JSON.stringify({ version, files: keyDigests(dir) } satisfies Stamp)}\n`);
     remove(stage);
     if (old) remove(old);
-    d.say(`${label}: ${version} placed at ${dir} (agents run it once its stamp checks, w7004 step 6).`);
+    d.say(`${label}: ${version} placed at ${dir} in ${took()} (agents run it once its stamp checks, w7004 step 6).`);
     return { dir, status: 'installed' };
   } catch (e) {
     remove(stage);
