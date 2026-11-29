@@ -43,7 +43,7 @@ import { gitFence, gitFenceEnv, isGit, REFUSED_EXIT, refusedStderr } from '../..
 import { daemonNodePinLine } from '../../shared/machineBaseline.ts';
 import { pathWithFirst, pinnedLfsDir, pinnedNode, placePinnedTools, toolsOnlyRoot, withoutGonePinned } from './unixTools.ts';
 import { leftoverAside, processesNaming, putOldInstallBack, setOldInstallAside } from './reinstallPosix.ts';
-import { helperDrift, helperDriftLine, helperHealSetting, readHelperBaseline, unityEditors, type HelperHealSetting } from '../../machine/helperBaseline.ts';
+import { helperDrift, helperDriftLine, helperHealSetting, readHealRecord, readHelperBaseline, unityEditors, type HelperHealSetting } from '../../machine/helperBaseline.ts';
 import { dropDaemonJsonBefore, keepDaemonJsonBefore, machineConfigOwnerProblem, readMachineConfigFile, readMachineConfigReport, writeMachineConfigFile } from '../../machine/machineConfig.ts';
 import { convergeDaemonConfig, machineConfigAfter, machineConfigMode, machineConfigPath, machineConfigUpdateLine, workerFenceOf, type MachineConfigConverge, type MachineConfigMode } from '../../shared/machineConfig.ts';
 import { NODE_GROUP, agentNodeDir, agentNodeExe, ensureAgentNode, ensureDaemonNode, firewallCheckScript, parseFirewallCheck } from '../../server/agentNode.ts';
@@ -51,8 +51,8 @@ import { ensureDaemonPython } from '../../server/daemonPython.ts';
 import { ADMIN_PROBE_PS, aclArgs, adminFromProbe, authorizeIn, authorizedKeysFile, fetchPortalKey, hostnameFallback, keyBlob, parseKeyscan, registerSsh, revokeIn, tailnetNameOf, tailscaleCandidates } from './portalSsh.ts';
 import { isLink, removeLink } from '../../server/fsLink.ts';
 import { ELEVATE_PS, ELEVATE_STRICT_PS } from './elevate.ts';
-import { clearHelperAsk, helperAskDecision, noteHelperDeclined, readHelperAsks } from './helperAsks.ts';
-import { installReadLogTask, readLogTaskDir, removeReadLogTask } from './readLogTask.ts';
+import { clearHealRecord, clearHelperAsk, healNote, helperAskDecision, helperHealDecision, noteHealDeclined, noteHelperDeclined, readHelperAsks, warnHoldsFirewall } from './helperAsks.ts';
+import { installReadLogTask, removeReadLogTask } from './readLogTask.ts';
 import { READ_LOG_TASK } from '../../machine/readLog.ts';
 import { csHelper } from '../../machine/workerCaps.ts';
 
@@ -243,6 +243,12 @@ export interface InstallOptions {
   seedFrom?: string;
   /** daemon.json settings the old daemon had (a migration: its host guard, protected paths, MCP server, limits). */
   carry?: Record<string, unknown>;
+  /** w7001, a fresh install's own --worker-fence (the update's is UpdateFlags.workerFence): "on" sets this platform's fence key. */
+  workerFence?: 'on' | 'off';
+  /** w7001, a fresh install's own --machine-config: written as daemon.json's `machineConfig`; enforce takes the machine config file's chosen keys. */
+  machineConfig?: MachineConfigMode;
+  /** w7001: the machine config file a test install reads and writes instead of the OS's (machineConfigPath); never a real worker's. */
+  machineConfigFile?: string;
   /** A migration replaces the old daemon's service on purpose (worker.ts migrate). */
   replacesService?: boolean;
   /**
@@ -265,14 +271,6 @@ export interface InstallOptions {
    * PATH kept in its order, the old Library seed kept, and no administrator prompt that nobody can answer.
    */
   update?: boolean;
-  /**
-   * w6665: an update asked to add the install's administrator helpers (Windows: the firewall groups, the player-slot file
-   * and the portal's ssh key; ops_worker machine_update install_helpers, --install-helpers) to a PC whose install lacks
-   * them, as a join with -NoSsh and a declined prompt leaves it. Its one administrator prompt goes to this PC's desktop
-   * even with no console (an update over the daemon's link), waited for 5 minutes; declined, unanswered or with no desktop,
-   * the update carries on without them and root.json does not list them.
-   */
-  installHelpers?: boolean;
   /**
    * The GPU Whisper for the portal's mic (w615, docs/voice.md "Whisper on a worker's GPU"): a faster-whisper model name
    * turns it on (daemon.json `voice`), "off" turns it off; unset keeps what daemon.json has (off on a new install).
@@ -1320,7 +1318,7 @@ async function ensureHelperTask(task: string, what: string, host: string, ensure
   // w6906: an update over the daemon's link asked on every update while the task was missing (LothLaptop: eight prompts in eight
   // updates); a declined or failed ask is written down, and only an update a person runs asks again.
   const d = helperAskDecision(readHelperAsks(host), task, personRan || elevated());
-  if (!d.ask) return void say(`Dev Drive: ${what} (${task}) is not installed: its administrator prompt was declined or failed on ${d.declined.at.slice(0, 10)}, so an update over the daemon's link does not ask again (w6906). An install_helpers update, an update run at the PC or the installer asks once more.`);
+  if (!d.ask) return void say(`Dev Drive: ${what} (${task}) is not installed: its administrator prompt was declined or failed on ${d.declined.at.slice(0, 10)}, so an update over the daemon's link does not ask again (w6906). An update run at the PC or the installer asks once more.`);
   say(`Dev Drive: installing ${what} (${task}): one administrator prompt on this PC (waited for 5 minutes)...`);
   let why = '';
   try {
@@ -1333,7 +1331,7 @@ async function ensureHelperTask(task: string, what: string, host: string, ensure
   if (await installed()) return void clearHelperAsk(host, task);
   why ||= 'the administrator step ended and the task is still not registered';
   noteHelperDeclined(host, task, why);
-  say(`Dev Drive: ${what} was not installed (${why}). Updates over the daemon's link will not ask for it again (w6906); an install_helpers update, an update run at the PC or the installer asks once more.`);
+  say(`Dev Drive: ${what} was not installed (${why}). Updates over the daemon's link will not ask for it again (w6906); an update run at the PC or the installer asks once more.`);
 }
 
 async function wantDevDriveGrow(host: string, wantGB: number, haveGB: number, ensureArgs: string[], personRan: boolean) {
@@ -1390,7 +1388,7 @@ async function setupDevDrive(o: InstallOptions, l: Layout, f: Facts & { probe: {
   const had = m.devDrive;
   const host = hostDirOf(had, l.root);
   // w6906: a person started this update (not one the portal asked for over the daemon's link): it may ask for a declined helper again.
-  const personRan = !o.update || !!process.stdin.isTTY || !!o.installHelpers;
+  const personRan = !o.update || !!process.stdin.isTTY;
   const ensureArgs = (maxGB: number) => {
     const args = ['-Root', host, ...(host !== l.root ? ['-WorkerRoot', l.root, '-DaemonConfig', path.join(l.daemon, 'daemon.json')] : []), '-MaxGB', String(maxGB)];
     if (f.probe.user) args.push('-User', f.probe.user);
@@ -1733,11 +1731,11 @@ export function syncPlayerFolders(players: string, keep: string[], log: (line: s
   return out;
 }
 
-function firewallArgs(action: 'add' | 'remove', l: Layout, slots: number, editors: string[], suffix?: string, nodeAnyAddress = false): string[] {
+function firewallArgs(action: 'add' | 'remove', l: Layout, slots: number, editors: string[], suffix?: string): string[] {
   const script = path.join(SRC, 'scripts', 'worker', 'firewall.ps1');
   // The agents' node (w1742, server/agentNode.ts): its path gets its rule before the rollout first puts node there.
-  // nodeAnyAddress (w5581's warn stage): a repair keeps a wide node rule wide.
-  const node = action === 'add' ? ['-AgentNode', agentNodeExe(l.root), '-StaleUnder', l.tmp, ...(nodeAnyAddress ? ['-AgentNodeAnyAddress'] : [])] : [];
+  // From the tailnet only, always (w6913): no install, update or repair makes it wider.
+  const node = action === 'add' ? ['-AgentNode', agentNodeExe(l.root), '-StaleUnder', l.tmp] : [];
   // ffu-server in every ffu slot, from Tailscale only (w5442, machine/ffuSlots.ts ffuServerExes).
   const ffu = action === 'add' ? ['-FfuServer', ffuServerExes(l.root).join(';')] : [];
   return ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, '-Root', l.players, '-Pairs', String(slots), ...node, ...ffu, ...(action === 'remove' ? ['-Remove'] : []), ...(editors.length ? ['-UnityExe', editors.join(';')] : []), ...(suffix ? ['-GroupSuffix', suffix] : [])];
@@ -1752,7 +1750,7 @@ export type ElevatedStep = { kind: 'firewall'; args: string[] } | { kind: 'autho
 
 /** What an administrator step does, in the install's words (w6599 added the read log's task). */
 function stepWhat(s: ElevatedStep, doing = false): string {
-  if (s.kind === 'firewall') return doing ? 'Windows Firewall: adding the rules' : 'the firewall rules';
+  if (s.kind === 'firewall') return doing ? 'Windows Firewall: making the rules' : 'the firewall rules';
   if (s.kind === 'read-log-task') return "the read log's elevated helper (the FFFactoryReadLog task)";
   return doing ? "the portal's ssh key into administrators_authorized_keys" : "the portal's ssh key in administrators_authorized_keys";
 }
@@ -1772,7 +1770,7 @@ async function elevatedSteps(steps: ElevatedStep[], timeoutMs?: number, strict =
       // Start-Process -Verb RunAs takes one argument string; it reaches PowerShell through the environment, unquoted by no shell.
       const args = [...process.execArgv, path.join(SRC, 'scripts', 'worker', 'worker.ts'), 'elevated', '--steps', file, '--log', log];
       const line = args.map((a) => (/[\s;]/.test(a) ? `"${a}"` : a)).join(' ');
-      // w6665: strict (an install_helpers update) counts a declined prompt as declined: without -ErrorAction Stop a failed
+      // w6665: strict (every install, update and heal since w6913) counts a declined prompt as declined: without -ErrorAction Stop a failed
       // Start-Process leaves $p null and `exit $p.ExitCode` exits 0 (measured, a missing exe: exit 0), so it looked done.
       const launch = strict ? ELEVATE_STRICT_PS : ELEVATE_PS;
       const r = await exec('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', launch], { env: { ...process.env, FFW_NODE: process.execPath, FFW_ARGS: line }, ...(timeoutMs ? { timeoutMs } : {}) });
@@ -1841,8 +1839,10 @@ export async function runElevatedSteps(steps: ElevatedStep[], log: string): Prom
 }
 
 /** The portal's key line for this machine and where it goes (w568), or why not (the step is skipped, never fatal). */
-async function portalKeyPlan(o: InstallOptions, home: string): Promise<{ file: string; line: string; admin: boolean } | { skip: string; failed?: true }> {
+async function portalKeyPlan(o: InstallOptions, home: string): Promise<{ file: string; line: string; admin: boolean } | { skip: string; failed?: true; noSshd?: true }> {
   if (o.ssh === false) return { skip: 'skipped (--no-ssh)' };
+  // lothsahn (w6913): "put the portal's key on Macs and Linux where Remote Login or sshd is already on"; never turned on here.
+  if (!(await sshdAnswers())) return { skip: `no sshd answers on this computer (${isWin ? 'the OpenSSH Server service' : isLinux ? 'sshd' : 'Remote Login'} is off), so no key; the next install or update adds it once one runs`, noSshd: true };
   const k = await fetchPortalKey(o.portalUrl, o.token);
   if (!k.ok) return { skip: k.error, failed: true };
   const admin = isWin && !o.sshUser && adminFromProbe(await ps('checking whether this account is an administrator', ADMIN_PROBE_PS));
@@ -1864,9 +1864,19 @@ async function tailnetName(): Promise<string | undefined> {
  * between), with its ssh user and the name the portal reaches it by, to POST /machine/ssh; the portal pins them and
  * answers whether its ssh gets in. Never fatal: ssh is the portal's way to start, stop or unload this daemon from afar.
  */
-async function registerPortalSsh(o: InstallOptions) {
+/** This computer's own sshd's host keys, read over loopback (none: no sshd answers). */
+async function localHostKeys() {
   const scan = await exec(isWin ? 'ssh-keyscan.exe' : 'ssh-keyscan', ['-T', '5', '-t', 'ed25519,ecdsa,rsa', '127.0.0.1'], { timeoutMs: 30_000 }).catch(() => undefined);
-  const hostKeys = parseKeyscan(scan?.stdout ?? '');
+  return parseKeyscan(scan?.stdout ?? '');
+}
+
+/** An sshd answers on this computer (Remote Login on a Mac, sshd on Linux, the OpenSSH Server service on Windows). */
+async function sshdAnswers(): Promise<boolean> {
+  return (await localHostKeys()).length > 0;
+}
+
+async function registerPortalSsh(o: InstallOptions) {
+  const hostKeys = await localHostKeys();
   if (!hostKeys.length) {
     say(`The portal's ssh: no sshd answers on this computer (${isWin ? 'the OpenSSH Server service' : isLinux ? 'sudo apt install openssh-server' : 'Remote Login, in System Settings > General > Sharing'}), so the portal cannot start, stop or unload this daemon from afar. Turn it on and run this installer again.`);
     return;
@@ -1911,8 +1921,9 @@ export function manifestFor(prev: Manifest | undefined, o: Pick<InstallOptions, 
  * root.json's portalKeyPending after the key step (w6919): set when the key was wanted and its fetch failed, dropped with
  * an explicit --no-ssh, kept otherwise (a key placed drops it after the step). Exported for tests.
  */
-export function keyPending(prev: Manifest['portalKeyPending'], key: { skip: string; failed?: true } | { file: string }, noSsh: boolean, now: string): Manifest['portalKeyPending'] {
-  if (noSsh) return undefined;
+export function keyPending(prev: Manifest['portalKeyPending'], key: { skip: string; failed?: true; noSshd?: true } | { file: string }, noSsh: boolean, now: string): Manifest['portalKeyPending'] {
+  // w6913: no sshd runs, so no key is wanted until one does (every update looks again).
+  if (noSsh || ('skip' in key && key.noSshd)) return undefined;
   if ('skip' in key && key.failed) return { at: now, error: key.skip };
   return prev;
 }
@@ -2092,6 +2103,10 @@ export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'pre
     say(`Dev Drive: not made, and the install carries on without it (sandboxes stay on ${path.win32.parse(l.root).root}): ${(e as Error).message}\nRun the update with -DevDrive once that is fixed, or install with -NoDevDrive to stop this message.`);
   }
 
+  // w7001: a fresh install or a reinstall takes this machine's config file as an update does (an update converged it
+  // already), after the Dev Drive and before anything reads the options the file may set (unitySlotsDir, below).
+  const mc = o.update ? undefined : await installMachineConfig(o, id, { l });
+
   // The Unity slots mailbox is the root's own, <root>/unity-slots (machine/daemon.ts withRootDefaults, w5377): nothing
   // outside the root to note, unless the install names one there. An entry an older install left (the home folder's
   // ~/.ff-factory/unity-slots) is dropped, or every update report goes on listing it (BEAST, w5402).
@@ -2110,6 +2125,12 @@ export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'pre
   writeManifest(l.root, m);
   const d = isWin ? await installDaemonWin(o, l, id, f.probe) : isLinux ? await installDaemonLinux(o, l, id, f.probe) : await installDaemonMac(o, l, id, f.probe);
   say(`Daemon ${d.version} installed as ${serviceNoun(o.service)}${d.started ? ' and started' : ' (it starts at the next logon)'}.`);
+  // w7001: a daemon that starts only at the next logon cannot be seen through with the file's values, so it starts on the
+  // daemon.json the install writes without them, with warn; the next update with enforce takes them, seen through.
+  if (!d.started && mc?.converge.changed.length) {
+    for (const line of installMachineConfigPutBack(o, l, id, f.probe.claude, mc, 'it starts only at the next logon, so the install cannot see it through')) say(line);
+    mc.converge = { ...mc.converge, held: 'put back: the daemon was not started' };
+  }
   if (isLinux && f.display === false) say("Note: no desktop session's display reaches the user's systemd manager yet, so Unity editors cannot open here. Log in to the desktop (the daemon also starts with each desktop login); turn on automatic login for an unattended PC.");
   await requireSupervisor(l, o.service, d.started);
   // No Unity slots pointer: the mailbox stays at its standard place in the home folder (daemonJson), where the daemon,
@@ -2119,10 +2140,10 @@ export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'pre
 
   // 5. The portal's key (w568): fetched with this machine's credential; on Windows an admin account's goes in the shared
   //    administrators_authorized_keys, in the one administrator step below, any other account's in its own file now.
-  // w6665: an install_helpers update never fails on the key: a failed probe is a warning and no key.
-  const key = o.installHelpers
-    ? await portalKeyPlan(o, f.probe.home).catch((e: Error) => ({ skip: `WARNING: install helpers (w6665): ${e.message}`, failed: true as const }))
-    : await portalKeyPlan(o, f.probe.home);
+  //    Only where an sshd already answers (lothsahn, w6913: "put the portal's key on Macs and Linux where Remote Login or
+  //    sshd is already on"); nothing here turns one on. An install or update never fails on the key: a failed probe is a
+  //    warning and no key (w6665).
+  const key = await portalKeyPlan(o, f.probe.home).catch((e: Error) => ({ skip: `WARNING: ${e.message}`, failed: true as const }));
   const steps: ElevatedStep[] = [];
   let keyExisted: boolean | undefined;
   // w6919: a key that was wanted and could not be fetched is recorded, so the next install or update tries again.
@@ -2135,73 +2156,108 @@ export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'pre
   if ('skip' in key) say(`The portal's ssh key: not added (${key.skip})${'failed' in key ? '; root.json records it, and the next install or update tries again' : ''}.`);
   else if (isWin && key.admin) steps.push({ kind: 'authorize-key', file: key.file, line: key.line });
   else {
-    const r = authorizeIn(key.file, key.line);
-    if (isWin) await must('setting the rights of authorized_keys', 'icacls', aclArgs(key.file, false, f.probe.sid ? `*${f.probe.sid}` : undefined));
-    keyExisted = r.existed;
-    say(`The portal's ssh key: ${r.changed ? (r.existed ? 'updated in' : 'added to') : 'already in'} ${key.file}.`);
+    // Never fails the install or update (w6913 fifth review: every update now writes it where an sshd answers): a write
+    // that throws is a warning, and root.json records the key as pending, so the next one tries again.
+    try {
+      const r = authorizeIn(key.file, key.line);
+      if (isWin) await must('setting the rights of authorized_keys', 'icacls', aclArgs(key.file, false, f.probe.sid ? `*${f.probe.sid}` : undefined));
+      keyExisted = r.existed;
+      say(`The portal's ssh key: ${r.changed ? (r.existed ? 'updated in' : 'added to') : 'already in'} ${key.file}.`);
+    } catch (e) {
+      m.portalKeyPending = { at: now, error: (e as Error).message.slice(0, 300) };
+      writeManifest(l.root, m);
+      say(`WARNING: The portal's ssh key: not added to ${key.file} (${(e as Error).message}); root.json records it, and the next install or update tries again.`);
+    }
   }
 
-  // w6665: what root.json listed before an install_helpers update, put back when its prompt is not answered with yes.
-  const outsideBefore = o.installHelpers ? m.outside.map((x) => ({ ...x })) : undefined;
-  // Windows Firewall: the fixed slot paths and the Unity editors, once; with the admin key, in the same prompt.
-  if (isWin && o.firewall) {
-    const editors = unityEditors(f.probe.home);
-    const sfx = o.firewallSuffix ? ` ${o.firewallSuffix}` : '';
-    noteOutside(m, { kind: 'firewall-group', name: SLOT_GROUP + sfx, note: `${o.maxSandboxes} sandboxes' player folders (slot1-0..slot${o.maxSandboxes}-1) under ${l.players}` });
-    if (editors.length) noteOutside(m, { kind: 'firewall-group', name: UNITY_GROUP + sfx, note: editors.join('; ') });
-    noteOutside(m, { kind: 'firewall-group', name: NODE_GROUP + sfx, note: agentNodeExe(l.root) });
-    noteOutside(m, { kind: 'firewall-group', name: FFU_SERVER_GROUP + sfx, note: ffuNote(l.root) });
-    if (!o.firewallSuffix) noteOutside(m, { kind: 'file', name: path.join(process.env.ProgramData ?? 'C:\\ProgramData', 'FinalFactory', 'player-slots.json'), note: 'the slot root for scripts outside the daemon' });
-    writeManifest(l.root, m);
-    // w5581, warn stage (review of #1265): an update re-makes every group, the node's too; while the node's rule lets it
-    // in from any address, the update keeps it so (or when the rule cannot be read), so nothing narrows before the enforce stage.
-    const node = agentNodeExe(l.root);
-    // w6903 (lothsahn: "narrow LothLaptop's agent-node rule to the tailnet, through the installer's elevated path"): an
-    // install_helpers update makes the helpers as an install does, so the node's rule tailnet only, like a fresh install.
-    // Otherwise firewall.ps1 keeps it from any address only when the rule it replaces, read there elevated, was wide:
-    // an update never widens a tailnet-only rule, even when this unelevated read fails.
-    const nodeWide = o.update && !o.installHelpers && fs.existsSync(node) ? await agentNodeRuleWide(l, node) : false;
-    steps.unshift({ kind: 'firewall', args: firewallArgs('add', l, o.maxSandboxes, editors, o.firewallSuffix, nodeWide) });
-  } else if (isWin) say('Skipped the firewall rules (--no-firewall): players will prompt on first start.');
-  // w6599: the read log's elevated helper (lothsahn: "Run only the read-log helper elevated, as its own task, from a folder
-  // only admins can write"), in the same one prompt, on every Windows PC: an install adds it, an update re-makes it where
-  // root.json lists it (a new helper beside the old one, nothing deleted), and an install_helpers update adds it where it lacks.
-  // One per PC: its pipe and task names are fixed, so a second instance (a firewall suffix) leaves it to the main one.
-  if (isWin && !o.firewallSuffix && f.probe.sid && (!o.update || o.installHelpers || m.outside.some((x) => x.kind === 'read-log-task'))) {
-    noteOutside(m, { kind: 'read-log-task', name: READ_LOG_TASK, note: `the read log's helper (w6599, warn only): a SYSTEM task running ${readLogTaskDir()}\\bin\\ffreadlog-*.exe for this account's daemon; that folder only administrators can write` });
-    writeManifest(l.root, m);
-    steps.push({ kind: 'read-log-task', action: 'add', sid: f.probe.sid });
+  // Windows Firewall: the fixed slot paths, the Unity editors, the agents' node (always from the tailnet only: lothsahn,
+  // w6913, "Close it to tailscale on all workers now") and ffu-server; with the admin key, in the same one prompt. Every
+  // install and every update takes this step (w6913: updating is running the installer again); root.json lists the
+  // groups only once the step has made them, so a declined prompt never leaves a record of rules that are not there.
+  const editors = isWin && o.firewall ? unityEditors(f.probe.home) : [];
+  const sfx = o.firewallSuffix ? ` ${o.firewallSuffix}` : '';
+  const recordFirewall = () => recordFirewallGroups(l, m, o.maxSandboxes, editors, o.firewallSuffix);
+  // Groups made but never listed (w6913 fifth review: a prompt accepted as its wait ran out, a read-back that failed) are
+  // read and listed here, before anything else, so the uninstall removes them: only rules in installOnlyGroups count.
+  if (isWin && o.firewall && !m.outside.some((x) => x.kind === 'firewall-group') && ((await firewallGroupsPresent(o.firewallSuffix)) ?? 0) > 0) {
+    recordFirewall();
+    say("Windows Firewall: the install's groups were there but not listed in root.json; listed now, so the uninstall removes them.");
   }
-  const unattended = steps.length > 0 && o.update === true && !elevated() && !process.stdin.isTTY;
-  // w6665: an install_helpers update asks on this PC's desktop (an update over the daemon's link runs in the person's session).
-  const askOnDesktop = unattended && !!o.installHelpers && isWin && (await hasDesktop());
-  const putBack = () => {
-    if (!outsideBefore) return;
-    m.outside = outsideBefore;
+  // helper_heal warn or off (w6913 fourth review): an update, elevated or not, never rebuilds the rules while the node's,
+  // ffu-server's, a slot's or an editor's rule reads open or unread, since firewall.ps1 would narrow it.
+  const healSet = helperHealSetting(o.carry?.helperHeal);
+  const hold = isWin && o.firewall && o.update && healSet !== 'on' ? warnHoldsFirewall(true, healSet, await helperDriftNow(l, m)) : undefined;
+  if (hold) say(`Skipped the firewall rules (w6913): ${hold}. machine_update helper_heal on makes them.`);
+  else if (isWin && o.firewall) steps.unshift({ kind: 'firewall', args: firewallArgs('add', l, o.maxSandboxes, editors, o.firewallSuffix) });
+  else if (isWin) say('Skipped the firewall rules (--no-firewall): players will prompt on first start.');
+  // w6599: the read log's elevated helper (lothsahn: "Run only the read-log helper elevated, as its own task, from a folder
+  // only admins can write"), in the same one prompt, on every Windows PC: every install and update makes it (a new helper
+  // beside the old one, nothing deleted), and an unattended update heals it when the task is missing. One per PC: its pipe
+  // and task names are fixed, so a second instance (a firewall suffix) leaves it to the main one. root.json lists it once made.
+  const readLog = isWin && !o.firewallSuffix && !!f.probe.sid;
+  if (readLog) steps.push({ kind: 'read-log-task', action: 'add', sid: f.probe.sid });
+  const recordReadLog = () => {
+    noteOutside(m, { kind: 'read-log-task', name: READ_LOG_TASK, note: "the read log's helper (w6599, warn only): a SYSTEM task running %ProgramData%\\FFFactoryReadLog\\bin\\ffreadlog-*.exe (the machine's ProgramData, never the environment's) for this account's daemon; that folder only administrators can write" });
     writeManifest(l.root, m);
   };
-  if (unattended && !askOnDesktop) {
-    // Nobody can answer an administrator prompt here (an ssh session that is not elevated): what the install put there stays.
-    say(`Skipped ${steps.map((s) => stepWhat(s)).join(' and ')}: this session is not elevated and nobody can answer a prompt; the ones the install made stay (an elevated or interactive update refreshes them).`);
-    if (o.installHelpers) {
-      say('WARNING: install helpers (w6665): not added, since this session has no desktop for the administrator prompt; root.json lists them as before.');
-      putBack();
-    }
-  } else if (steps.length) {
-    say(`${steps.map((s) => stepWhat(s, true)).join(', and ')} (one administrator prompt${askOnDesktop ? " on this PC's desktop, waited for 5 minutes" : ''})...`);
-    let text = '';
-    if (o.installHelpers) {
+  if (steps.length) {
+    // The heal (w6913): an unattended update (the daemon's link) asks only when the machine is off the helper baseline,
+    // on this PC's desktop, once; a declined or failed prompt is not asked again until something new is missing.
+    const unattended = !!o.update && !elevated() && !process.stdin.isTTY;
+    const heal = helperHealSetting(o.carry?.helperHeal);
+    // Only what this run's steps can put right counts (w6913 review): the key only with a key step (the installer writes it
+    // only where an sshd answers its keyscan, which a Running service on another port does not), the rules only with the
+    // firewall step. Else an accepted prompt that fixes nothing would be asked again at every update.
+    const addressed = (d: string) => (/^portalSsh /.test(d) ? steps.some((s) => s.kind === 'authorize-key') : /^readLogTask /.test(d) ? readLog : steps.some((s) => s.kind === 'firewall'));
+    const read = unattended ? await helperDriftNow(l, m, keyExisted !== undefined, readLog) : undefined;
+    const drift = read?.filter(addressed);
+    const decision = helperHealDecision({ update: !!o.update, elevated: elevated(), console: !!process.stdin.isTTY, desktop: unattended && (await hasDesktop()), heal, drift, declined: readHealRecord(l.root) });
+    const what = steps.map((s) => stepWhat(s, true)).join(', and ');
+    const skipped = steps.map((s) => stepWhat(s)).join(' and ');
+    if (!decision.run) say(`Helper heal (w6913): skipped ${skipped}: ${decision.why}.`);
+    else {
+      say(`${what} (one administrator prompt${decision.onDesktop ? " on this PC's desktop, waited for 5 minutes" : ''}; ${decision.why})...`);
       try {
-        text = await elevatedSteps(steps, 5 * 60_000, true);
-        if (steps.some((s) => s.kind === 'firewall')) say(`The agent node's rule (w6903): made from the tailnet only (100.64.0.0/10, fd7a:115c:a1e0::/48), as an install makes it.`);
+        // Strict (w6665): a declined prompt counts as declined, never as done.
+        const text = await elevatedSteps(steps, decision.onDesktop ? 5 * 60_000 : undefined, true);
+        if (steps.some((s) => s.kind === 'firewall')) {
+          recordFirewall();
+          say("The agent node's rule: from the tailnet only (100.64.0.0/10, fd7a:115c:a1e0::/48), on every Windows worker (w6913).");
+        }
+        // Read again: what the step could not put right is noted as asked, so the next update does not ask for it again
+        // (only something new missing does); all of it put right clears the note.
+        // A read that fails or reads nothing for sure notes what was asked for, so it is not asked again blind; the
+        // report at the update's end clears the note once a sure read finds nothing off.
+        // Only what this run's steps addressed is noted (w6913 fifth review): a helper left out on purpose was never asked for.
+        if (readLog && readLogTaskThere()) recordReadLog();
+        const after = (await helperDriftNow(l, m, true, readLog))?.filter(addressed);
+        if (after && !after.length) clearHealRecord(l.root);
+        else {
+          const note = healNote(drift, after);
+          noteHealDeclined(l.root, note.length ? note : ['unread'], after ? 'the administrator step ran, and these are still off after it' : 'the administrator step ran, and the machine could not be read after it');
+        }
+        const existed = /^key-existed=(true|false)$/m.exec(text)?.[1];
+        if (existed) keyExisted = existed === 'true';
+        say(text.replace(/^key-existed=.*\n?/m, '').trim());
       } catch (e) {
-        say(`WARNING: install helpers (w6665): not added (${(e as Error).message}); the update carries on, and root.json lists them as before.`);
-        putBack();
+        const why = (e as Error).message;
+        if (readLog && readLogTaskThere()) recordReadLog();
+        const now = (await helperDriftNow(l, m, keyExisted !== undefined, readLog))?.filter(addressed);
+        // w6913 review: firewall.ps1 runs first, so a later step's failure (the key), or a run stopped midway, can leave
+        // rules made. The groups only it makes are read back (installOnlyGroups: never the slot group the lab script shares,
+        // nor a rule an "allow access" prompt made, which is in no group): any rule there and root.json lists them all.
+        if (steps.some((s) => s.kind === 'firewall')) {
+          const groups = await firewallGroupsPresent(o.firewallSuffix);
+          if (groups === undefined) say("WARNING: helper heal (w6913): could not read whether the install's firewall groups were made, so root.json does not list them yet; the next install or update reads them again and lists any it finds.");
+          else if (groups > 0) recordFirewall();
+        }
+        // lothsahn: "if declined, don't ask again until something new is missing": the drift it would have fixed is noted,
+        // the read before the prompt standing in wherever the read after it says unread.
+        const note = healNote(drift, now);
+        noteHealDeclined(l.root, note.length ? note : ['unread'], why);
+        say(`WARNING: helper heal (w6913): the administrator step was not done (${why}); the ${o.update ? 'update' : 'install'} carries on without it. Updates (over the daemon's link, or install.ps1 -Update from a PowerShell that is not elevated) ask again only when something new is missing; an update from an administrator PowerShell or an elevated tools run makes them now. Silence: machine_update helper_heal off.`);
       }
-    } else text = await elevatedSteps(steps);
-    const existed = /^key-existed=(true|false)$/m.exec(text)?.[1];
-    if (existed) keyExisted = existed === 'true';
-    say(text.replace(/^key-existed=.*\n?/m, '').trim());
+    }
   }
   if (!('skip' in key) && keyExisted !== undefined) {
     const blob = keyBlob(key.line)!;
@@ -2225,22 +2281,34 @@ export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'pre
   // w6913: a fresh install or join says at once when its elevated step left the machine off the helper baseline (a
   // declined prompt still exits 0); an update says it at its end, after the restart.
   if (!o.update) await helperBaselineReport(l, m, 'warn');
-  if (!o.update) machineConfigSay(l);
+  // A test install's own --machine-config-file is not the file the report reads (this OS's path), so it says nothing then.
+  if (!o.update && !o.machineConfigFile) machineConfigSay(l);
 
   // 6. The portal sees it.
-  const p = new Progress();
-  for (let i = 0; i < 45; i++) {
-    const w = await whoami(o.portalUrl, o.token);
-    if (w.ok && w.me.online) {
-      p.done(`The portal sees ${id} online${w.me.root ? ` with root ${w.me.root}` : ''}.`);
-      await nightlyTaskCheck(l);
-      summary(l, m);
-      return true;
+  let online = await portalSeesIt(o, id);
+  // w7001's recovery, with nobody at the machine: a daemon that does not connect with values it took from the file gets the
+  // daemon.json the install writes without them, with machineConfig warn, and starts again; the file is left as it was.
+  if (!online && d.started && mc && !mc.converge.held && mc.converge.changed.length) {
+    mc.converge = { ...mc.converge, held: 'put back after the daemon did not connect' };
+    try {
+      for (const line of installMachineConfigPutBack(o, l, id, f.probe.claude, mc, 'the daemon did not connect with them')) say(line);
+      if (isWin) await ps('restarting the daemon', win.controlScript('restart', l.daemon, { task: o.service, only: true }));
+      else if (isLinux) await bash('restarting the daemon', linuxControlScript('restart', o.service));
+      else await bash('restarting the daemon', macControlScript('restart', o.service));
+      online = await portalSeesIt(o, id);
+    } catch (e) {
+      // The put-back is written before the restart: a failed restart leaves it for the daemon's next start.
+      say(`WARNING: machine config (w7001): the put-back's restart failed (${(e as Error).message.split(/\r?\n/)[0]}); daemon.json is the one without the file's values, for the daemon's next start.`);
     }
-    p.update(`waiting for the daemon to connect to ${o.portalUrl} (${i * 2}s)`);
-    await new Promise((r) => setTimeout(r, 2000));
   }
-  p.done(`The daemon has not connected yet. Its log: ${path.join(l.logs, 'daemon.log')}`);
+  if (online) {
+    // Only an install seen through writes the file (seeding one where there was none), as an update does.
+    if (mc) for (const line of machineConfigWrite(mc.file, mc.converge, JSON.parse(fs.readFileSync(path.join(l.daemon, 'daemon.json'), 'utf8')))) say(line);
+    await nightlyTaskCheck(l);
+    summary(l, m);
+    return true;
+  }
+  say(`The daemon has not connected yet. Its log: ${path.join(l.logs, 'daemon.log')}`);
   process.exitCode = 1;
   await nightlyTaskCheck(l);
   summary(l, m);
@@ -2266,8 +2334,6 @@ export interface UpdateFlags {
   /** Override what the install did: firewall rules (Windows) and the portal's ssh (--no-firewall, --no-ssh). */
   firewall?: boolean;
   ssh?: boolean;
-  /** w6665 (--install-helpers, machine_update install_helpers): add the firewall rules and the portal's ssh key the install lacks, with one prompt on the PC's desktop (InstallOptions.installHelpers). */
-  installHelpers?: boolean;
   /** The GPU Whisper for the portal's mic (w615): a model name turns it on, "off" turns it off; unset carries daemon.json's. */
   voiceWhisper?: string;
   /** The worker write fence (w5377): "on" sets this platform's daemon.json key, "off" removes it; unset carries daemon.json's. */
@@ -2306,7 +2372,7 @@ export interface UpdateFlags {
   editorGitPackages?: 'off' | 'warn' | 'on';
   /** w5616 (stage 3 of w5544): daemon.json slotFence: warn logs each change in the root folders the per-slot fence would close to every sandbox worker, whoever made it, refusing nothing; on is the enforcing fence (not built yet: the daemon runs it as warn); off (the default) stops the watch. macOS and Linux take effect, any OS writes it (docs/worker-fence.md "Per-slot fence"). */
   slotFence?: 'off' | 'warn' | 'on';
-  /** w6913: daemon.json helperHeal: warn (unset) reports where the machine is off the installer's helper baseline (firewall rules, slot config, the portal's key) on every update and tools run; on is the heal in one elevated prompt (not built yet, runs as warn); off says nothing. */
+  /** w6913: daemon.json helperHeal: on (unset) is the heal, an unattended update that finds the machine off the installer's helper baseline (firewall rules, slot config, the portal's key) makes them again in one administrator prompt, asked again after a decline only when something new is missing; warn only reports, on every update and tools run; off says nothing. */
   helperHeal?: 'off' | 'warn' | 'on';
   /** w6949: daemon.json machineConfig: warn (unset) reports where daemon.json is off the machine config; enforce has every update take the file's chosen keys (docs/machine-config.md). */
   machineConfig?: MachineConfigMode;
@@ -2595,6 +2661,7 @@ export function planUpdate(root: string, m: Manifest, config: Record<string, unk
   const maxAgentsPerSandbox = pick(f.maxAgentsPerSandbox, 'maxAgentsPerSandbox', 2);
   const maxUnity = pick(f.maxUnity, 'maxUnity', 2);
   const anchor = anchorOf(m);
+  const healOn = helperHealSetting(f.helperHeal ?? config.helperHeal) === 'on';
   return {
     root,
     ...(anchor ? { anchor } : {}),
@@ -2605,13 +2672,15 @@ export function planUpdate(root: string, m: Manifest, config: Record<string, unk
     maxUnity,
     repoUrl: m.repoUrl || DEFAULT_REPO,
     service: m.service,
-    // As the install had them: firewall rules only if it made them, the portal's ssh only if it set it up (root.json's
-    // outside list records both), unless a flag says otherwise.
-    // w6665: --install-helpers adds both where the install lacks them (an explicit --no-firewall or --no-ssh still wins).
-    firewall: f.firewall ?? (f.installHelpers || m.outside.some((x) => x.kind === 'firewall-group')),
+    // w6913 (lothsahn: "updating the worker should be as simple as running that installer"): an update takes every step
+    // an install takes, the firewall rules and the portal's key (where an sshd runs) included, whatever root.json
+    // remembers; a machine that joined without them gets them here (the heal, one prompt). An explicit --no-firewall or
+    // --no-ssh still wins, and a test install (daemon.json leftovers false) keeps only what it made. helper_heal warn or
+    // off (this update's flag, else daemon.json) is the way back: an update then keeps to what root.json remembers, as
+    // before w6913, so a machine on warn (BEAST under Ben's hold) gains nothing new from any update, elevated or not.
+    firewall: f.firewall ?? ((config.leftovers !== false && healOn) || m.outside.some((x) => x.kind === 'firewall-group')),
     // w6919: a key whose fetch failed (root.json portalKeyPending) is still wanted, so this update tries it again.
-    ssh: f.ssh ?? (f.installHelpers || m.outside.some((x) => x.kind === 'authorized-key') || !!m.portalKeyPending),
-    ...(f.installHelpers ? { installHelpers: true } : {}),
+    ssh: f.ssh ?? ((config.leftovers !== false && healOn) || m.outside.some((x) => x.kind === 'authorized-key') || !!m.portalKeyPending),
     ...(m.firewallSuffix ? { firewallSuffix: m.firewallSuffix } : {}),
     ...(m.instance ? { instance: m.instance } : {}),
     ...(m.noUnity ? { noUnity: true } : {}),
@@ -3072,13 +3141,16 @@ export async function tools(root: string, ownerFlag?: string): Promise<number> {
   if (!m) throw new Error(`no worker install at ${moved ?? given} (no root.json): install it first (docs/worker-install.md, "Install")`);
   const l = layoutOf(moved ?? given, anchorOf(m));
   let claude: string | undefined;
+  // No readable daemon.json: warn, and treated as a test install, so an unsuffixed root never makes or narrows rules blind.
   let heal: HelperHealSetting = 'warn';
+  let testInstall = true;
   // An instance's own Claude Code folder (daemon.json env, w14): its plugins go where its agents look.
   let env: NodeJS.ProcessEnv = process.env;
   try {
-    const j = JSON.parse(fs.readFileSync(path.join(l.daemon, 'daemon.json'), 'utf8')) as { claude?: unknown; env?: unknown; helperHeal?: unknown };
+    const j = JSON.parse(fs.readFileSync(path.join(l.daemon, 'daemon.json'), 'utf8')) as { claude?: unknown; env?: unknown; helperHeal?: unknown; leftovers?: unknown };
     if (typeof j.claude === 'string') claude = j.claude;
     heal = helperHealSetting(j.helperHeal);
+    testInstall = j.leftovers === false;
     if (j.env && typeof j.env === 'object') env = { ...process.env, ...(j.env as Record<string, string>) };
   } catch {
     // no daemon.json: Claude Code from PATH
@@ -3109,7 +3181,9 @@ export async function tools(root: string, ownerFlag?: string): Promise<number> {
   if ((await ensureAgentGit(l.root, { exec, say, platform: process.platform })) === 'installed' && owner) {
     await giveTo(owner, [agentGitDir(l.root)]).catch((e) => say(`WARNING: could not give ${agentGitDir(l.root)} to ${owner}: ${(e as Error).message}`));
   }
-  if (isWin && m.outside.some((x) => x.kind === 'firewall-group')) await firewallRepair(l, m);
+  // w6913: every Windows worker's rules are checked, whatever root.json remembers; a test install (daemon.json leftovers
+  // false, as planUpdate keeps it) only the groups it made, so a test root never makes a person's PC's live groups.
+  if (isWin && (m.outside.some((x) => x.kind === 'firewall-group') || (!m.firewallSuffix && !testInstall && heal === 'on'))) await firewallRepair(l, m, heal);
   await helperBaselineReport(l, readManifest(l.root) ?? m, heal);
   machineConfigSay(l);
   return code;
@@ -3125,12 +3199,37 @@ async function helperBaselineReport(l: Layout, m: Manifest, heal: HelperHealSett
   if (!isWin || heal === 'off') return;
   // A report, never a verdict: whatever it meets, the update, tools run or install goes on as it would without it (a
   // throw here would fail a link update and put the old daemon back, w6913 review).
+  const drift = await helperDriftNow(l, m);
+  if (!drift) return say('Helper baseline (w6913): not read; nothing was changed.');
+  const declined = readHealRecord(l.root);
+  // Nothing off any more: a declined heal's record goes, so a later loss asks again.
+  if (!drift.length && declined) clearHealRecord(l.root);
+  const after = declined && drift.length ? `The heal's administrator prompt was declined or failed on ${declined.at.slice(0, 10)} (${declined.why.slice(0, 160)}); updates (over the daemon's link, or install.ps1 -Update not elevated) ask again only when something new is missing; one from an administrator PowerShell makes them now.` : undefined;
+  say(helperDriftLine(drift, heal, after) ?? 'Helper baseline (w6913): the firewall rules (the agent node tailnet only), the slot config and the portal key where an sshd runs are as the installer gives them.');
+}
+
+/**
+ * helperDrift of this Windows computer as it is now (machine/helperBaseline.ts), read unelevated: [] off Windows, and
+ * undefined when the read itself threw. `keyPlaced`: the portal's key was just written to the account's own file, which
+ * root.json lists only after the step. Never throws.
+ */
+async function helperDriftNow(l: Layout, m: Manifest, keyPlaced = false, readLog = false): Promise<string[] | undefined> {
+  if (!isWin) return [];
   try {
-    const flags = await readHelperBaseline({ root: l.root, pairs: m.slots, key: m.outside.some((x) => x.kind === 'authorized-key'), ps: (script) => ps('reading the helper baseline', script, 60_000), ...(m.firewallSuffix ? { suffix: m.firewallSuffix } : {}) });
-    say(helperDriftLine(helperDrift(flags), heal) ?? 'Helper baseline (w6913): the firewall rules (the agent node tailnet only), the slot config and the portal key where an sshd runs are as the installer gives them.');
-  } catch (e) {
-    say(`Helper baseline (w6913): not read (${(e as Error).message}); nothing was changed.`);
+    const flags = await readHelperBaseline({ root: l.root, pairs: m.slots, key: keyPlaced || m.outside.some((x) => x.kind === 'authorized-key'), ps: (script) => ps('reading the helper baseline', script, 60_000), ...(m.firewallSuffix ? { suffix: m.firewallSuffix } : {}) });
+    const drift = helperDrift(flags);
+    // w6599: the read log's task, readable unelevated (its rights give Authenticated Users read)
+    if (readLog && !readLogTaskThere()) drift.push('readLogTask missing');
+    return drift;
+  } catch {
+    return undefined;
   }
+}
+
+/** w6599: whether the FFFactoryReadLog task is registered (schtasks /query, which its rights let any account read). */
+function readLogTaskThere(): boolean {
+  if (!isWin) return false;
+  return spawnSync('schtasks.exe', ['/query', '/tn', READ_LOG_TASK], { windowsHide: true, timeout: 30_000, stdio: 'ignore' }).status === 0;
 }
 
 /**
@@ -3147,6 +3246,53 @@ export async function machineConfigBefore(config: Record<string, unknown>, f: { 
   const acted = machineConfigMode(daemon.machineConfig) === 'enforce' && read.state === 'read' && daemon[fence.key] === fence.want;
   const ownerProblem = acted ? await machineConfigOwnerProblem(file, { platform, trustedSids: o.trustedSids }) : undefined;
   return { file, converge: convergeDaemonConfig({ daemon, id, platform, read, ownerProblem }) };
+}
+
+/**
+ * w7001, a fresh install or a reinstall (docs/machine-config.md): the settings it writes daemon.json from (a reinstall's
+ * carried daemon.json, else none), with this run's --machine-config and --worker-fence, go through the same step and checks
+ * an update makes (machineConfigBefore). Enforce, the file acted on: the install writes its chosen keys. The fence comes only
+ * from the flag or the carried daemon.json, never the file; warn changes nothing (machineConfigSay reports the drift after).
+ * `plain` is what the install writes without the file, for the put-back. Exported for tests.
+ */
+export async function installMachineConfig(o: InstallOptions, id: string, x: { platform?: NodeJS.Platform; l: Layout }): Promise<{ file: string; converge: MachineConfigConverge; plain: Record<string, unknown>; plainUnitySlotsDir?: string }> {
+  const platform = x.platform ?? process.platform;
+  const plain = applyWorkerFence({ ...(o.carry ?? {}), ...(o.machineConfig ? { machineConfig: o.machineConfig } : {}) }, o.workerFence, platform);
+  const mc = await machineConfigBefore(plain, {}, id, { platform, ...(o.machineConfigFile ? { file: o.machineConfigFile } : {}) });
+  for (const line of machineConfigBeforeLines(mc)) say(line.replace('the daemon.json before is kept until the update is seen through', 'the daemon.json without them comes back if the daemon does not connect'));
+  // daemonJson reads voice from the daemon.json in place when the carry has none (existingVoice): the put-back's voice is
+  // the one from before the file, so it is kept here, before the install writes daemon.json.
+  const back = 'voice' in plain ? plain : { ...plain, voice: existingVoice(x.l) };
+  const plainUnitySlotsDir = o.unitySlotsDir;
+  o.carry = mc.converge.daemon;
+  // daemonJson writes unitySlotsDir from the options, never the carry (planUpdate lifts it from a converged daemon.json
+  // the same way): the run's own --unity-slots-dir wins over the file, as an update's flags do.
+  if (!o.unitySlotsDir && typeof mc.converge.daemon.unitySlotsDir === 'string') o.unitySlotsDir = mc.converge.daemon.unitySlotsDir;
+  return { ...mc, plain: back, plainUnitySlotsDir };
+}
+
+/** w7001's put-back: daemon.json as the install writes it without the file's values, with machineConfig warn. Exported for tests. */
+export function installMachineConfigPutBack(o: InstallOptions, l: Layout, id: string, claude: string | undefined, mc: { file: string; plain: Record<string, unknown>; plainUnitySlotsDir?: string }, why: string): string[] {
+  const text = JSON.stringify(daemonJson({ ...o, unitySlotsDir: mc.plainUnitySlotsDir, carry: { ...mc.plain, machineConfig: 'warn' } }, l, id, claude), null, 2);
+  // In place: writeFileSync keeps an existing file's ACL on Windows and its mode on Unix (0o600 applies to a new file only).
+  fs.writeFileSync(path.join(l.daemon, 'daemon.json'), text, { mode: 0o600 });
+  return [`WARNING: machine config (w7001, enforce): the values taken from ${mc.file} are put back out of daemon.json (${why}): it is as the install writes it without them, with machineConfig warn. The file is left as it was: fix it if needed, then set machine_update machine_config enforce again.`];
+}
+
+/** Waits up to 90 s for the portal to see this machine online, as the install's last step. */
+async function portalSeesIt(o: InstallOptions, id: string): Promise<boolean> {
+  const p = new Progress();
+  for (let i = 0; i < 45; i++) {
+    const w = await whoami(o.portalUrl, o.token);
+    if (w.ok && w.me.online) {
+      p.done(`The portal sees ${id} online${w.me.root ? ` with root ${w.me.root}` : ''}.`);
+      return true;
+    }
+    p.update(`waiting for the daemon to connect to ${o.portalUrl} (${i * 2}s)`);
+    await new Promise((r) => setTimeout(r, 2000));
+  }
+  p.done('The daemon has not connected yet.');
+  return false;
 }
 
 /** What the update says before it installs: what the file changed, or why it was held. Exported for tests. */
@@ -3188,12 +3334,6 @@ function machineConfigSay(l: Layout) {
   }
 }
 
-/** w5581: true when the agent node's rule lets it in from outside the tailnet, or cannot be read (an update then keeps it as it is). */
-async function agentNodeRuleWide(l: Layout, node: string): Promise<boolean> {
-  const seen = parseFirewallCheck(await ps("reading the agent node's firewall rule", firewallCheckScript([node], l.tmp, [node]), 2 * 60_000).catch((e) => `${(e as Error).message}`));
-  return !seen || seen.wide.includes(node);
-}
-
 /**
  * The install's firewall rules, checked on every tools rollout and made again when one is missing (w1742). A daemon update
  * runs without administrator rights and skips firewall.ps1, so the agent node's rule (new in #517) never reached
@@ -3201,7 +3341,7 @@ async function agentNodeRuleWide(l: Layout, node: string): Promise<boolean> {
  * tools run comes over the portal's ssh, elevated on an administrator's computer (administrators_authorized_keys,
  * w568), so it can run the step itself; otherwise it says what is missing, never a prompt nobody answers.
  */
-export async function firewallRepair(l: Layout, m: Manifest) {
+export async function firewallRepair(l: Layout, m: Manifest, heal: HelperHealSetting = helperHealSetting(undefined)) {
   const slots = Array.from({ length: m.slots }, (_, i) => [0, 1].map((p) => path.join(l.players, `slot${i + 1}-${p}`, 'player', 'finalfactory.exe'))).flat();
   const node = agentNodeExe(l.root);
   const ffu = ffuServerExes(l.root);
@@ -3210,24 +3350,79 @@ export async function firewallRepair(l: Layout, m: Manifest) {
   const seen = parseFirewallCheck(raw);
   // w5581: the reason goes with it (the error, or the last lines it printed), so a failed read can be put right from the log.
   if (!seen) return say(`WARNING: Windows Firewall: could not read the rules, so they were not checked (${raw.trim().split('\n').slice(-4).join(' | ').slice(0, 400) || 'no output'}).`);
-  // w5581, warn stage: a rule that lets the agent node or ffu-server in from any address is reported, never made again here,
-  // and its warning leaves out "Windows Firewall" so the rollout's elevated rerun (machineRollout.publishTools) does not
-  // narrow it either. "peer" names each connection from outside the tailnet that narrowing would cut off; the enforce
-  // stage, a later PR, waits for those to be zero on every machine.
-  if (seen.wide.length) say(`WARNING: tailnet-only rule (w5581, warn only): ${seen.wide.join(', ')} can be reached from outside the tailnet (allowed from: ${seen.from.join('; ') || 'none read'}); connections from outside the tailnet now: ${[...seen.peers, ...seen.peersUnknown.filter((p) => seen.wide.some((w) => p.endsWith(` ${w}`))).map((p) => `could not see (${p})`)].join(', ') || 'none'}${seen.read ? ` (${seen.read})` : ''}.`);
-  if (!seen.missing.length && !seen.stale) return say(`Windows Firewall: the rules for the ${slots.length} player folders${exes.includes(node) ? (seen.wide.includes(node) ? ', the agent node (from any address, see above)' : ', the agent node (tailnet only)') : ''} and ffu-server in the ${ffu.length / 3} ffu slots are there.`);
-  const what = [...(seen.missing.length ? [`no allow rule for ${seen.missing.join(', ')}`] : []), ...(seen.stale ? [`${seen.stale} rule(s) earlier prompts left under ${l.tmp}`] : [])].join('; ');
+  // w6913 (lothsahn: "Close it to tailscale on all workers now"): a rule that lets the agent node or ffu-server in from
+  // outside the tailnet is off the baseline like a missing one, and is made again tailnet only (its warning says
+  // "Windows Firewall", so the rollout's elevated rerun, machineRollout.publishTools, makes it). A rule whose addresses
+  // could not be read is not counted as wide. The connections from outside the tailnet it cuts off are named.
+  const wideRead = seen.wide.filter((w) => !seen.from.some((x) => x.toLowerCase().startsWith(`${w.toLowerCase()} unread`)));
+  // warn or off (w6913 fourth review): a rule whose addresses could not be read may be open, so it holds the rebuild too.
+  const wideOrUnread = seen.wide;
+  // helper_heal warn or off (BEAST under Ben's hold): a wide rule is only reported, in words that do not say "Windows
+  // Firewall", so the rollout's elevated rerun does not narrow it; on (the default) makes it again tailnet only.
+  // A rebuild (firewall.ps1) always makes the node's rule tailnet only, so with a wide rule on such a machine nothing is
+  // rebuilt, even for a missing or stale rule beside it (w6913 third review): the whole finding is reported, not acted on.
+  if (heal !== 'on' && wideOrUnread.length) {
+    if (heal === 'off') return;
+    const rest = [...(seen.missing.length ? [`no allow rule for ${seen.missing.join(', ')}`] : []), ...(seen.stale ? [`${seen.stale} rule(s) earlier prompts left under ${l.tmp}`] : [])];
+    return say(`WARNING: tailnet-only rule (w6913, helper_heal ${heal}, nothing changed): ${wideOrUnread.join(', ')} reachable from outside the tailnet or not read${rest.length ? `; also ${rest.join('; ')}` : ''}. A rebuild would narrow it, so none is made while helper_heal is ${heal}.`);
+  }
+  // The slot and editor rules (w6948): firewall.ps1 makes them from the tailnet and the home network, so a rebuild narrows
+  // any of them still open to any address. This read does not check their addresses; the helper baseline's read does,
+  // and its hold is the update's (warnHoldsFirewall), so a warn or off tools run rebuilds nothing while one is open.
+  const held = heal !== 'on' ? warnHoldsFirewall(true, heal, await helperDriftNow(l, m)) : undefined;
+  if (held) {
+    if (heal === 'off') return;
+    return say(`WARNING: player or editor rule (w6948, nothing changed): ${held}. machine_update helper_heal on makes them.`);
+  }
+  const wide = wideRead;
+  if (!seen.missing.length && !seen.stale && !wide.length) return say(`Windows Firewall: the rules for the ${slots.length} player folders${exes.includes(node) ? ', the agent node (tailnet only)' : ''} and ffu-server in the ${ffu.length / 3} ffu slots are there.`);
+  const outsiders = [...seen.peers, ...seen.peersUnknown.filter((p) => wide.some((w) => p.endsWith(` ${w}`))).map((p) => `could not see (${p})`)];
+  const what = [
+    ...(seen.missing.length ? [`no allow rule for ${seen.missing.join(', ')}`] : []),
+    ...(wide.length ? [`${wide.join(', ')} reachable from outside the tailnet (connections from outside it now: ${outsiders.join(', ') || 'none'})`] : []),
+    ...(seen.stale ? [`${seen.stale} rule(s) earlier prompts left under ${l.tmp}`] : []),
+  ].join('; ');
   if (!elevated()) return say(`WARNING: Windows Firewall: ${what}. This session is not elevated; an elevated tools run or update (the portal's ssh, ops_worker machine_update) makes them.`);
   const sfx = m.firewallSuffix ? ` ${m.firewallSuffix}` : '';
   try {
     say(`Windows Firewall: ${what}; making the install's rules again.`);
-    say((await elevatedSteps([{ kind: 'firewall', args: firewallArgs('add', l, m.slots, unityEditors(), m.firewallSuffix, seen.wide.includes(node)) }])).trim());
-    if (exes.includes(node)) noteOutside(m, { kind: 'firewall-group', name: NODE_GROUP + sfx, note: node });
-    noteOutside(m, { kind: 'firewall-group', name: FFU_SERVER_GROUP + sfx, note: ffuNote(l.root) });
-    writeManifest(l.root, m);
+    const editors = unityEditors();
+    say((await elevatedSteps([{ kind: 'firewall', args: firewallArgs('add', l, m.slots, editors, m.firewallSuffix) }], undefined, true)).trim());
+    // Everything firewall.ps1 makes is listed, as the install lists it (w6913 fourth review), so the uninstall removes it all.
+    recordFirewallGroups(l, m, m.slots, editors, m.firewallSuffix);
   } catch (e) {
     say(`WARNING: Windows Firewall: ${what}, and making them failed: ${(e as Error).message}`);
   }
+}
+
+/** Lists in root.json the groups (and the slot config) firewall.ps1 add makes, as the install and the tools repair both make them. */
+function recordFirewallGroups(l: Layout, m: Manifest, slots: number, editors: string[], suffix: string | undefined) {
+  const sfx = suffix ? ` ${suffix}` : '';
+  noteOutside(m, { kind: 'firewall-group', name: SLOT_GROUP + sfx, note: `${slots} sandboxes' player folders (slot1-0..slot${slots}-1) under ${l.players}` });
+  if (editors.length) noteOutside(m, { kind: 'firewall-group', name: UNITY_GROUP + sfx, note: editors.join('; ') });
+  noteOutside(m, { kind: 'firewall-group', name: NODE_GROUP + sfx, note: agentNodeExe(l.root) });
+  noteOutside(m, { kind: 'firewall-group', name: FFU_SERVER_GROUP + sfx, note: ffuNote(l.root) });
+  if (!suffix) noteOutside(m, { kind: 'file', name: path.join(process.env.ProgramData ?? 'C:\\ProgramData', 'FinalFactory', 'player-slots.json'), note: 'the slot root for scripts outside the daemon' });
+  writeManifest(l.root, m);
+}
+
+/**
+ * The groups whose rules only firewall.ps1 makes (w6913 sixth review): the agent node's and ffu-server's. The slot and Unity
+ * groups share their names with the game repo's lab script (scripts/nightly/setup_player_slot_firewall.ps1), so their
+ * rules alone never show that this install made anything. firewall.ps1 empties all four groups first and makes the slot
+ * rules before the node's, so a rule in either of these means its run got that far and the others are its own. Exported for tests.
+ */
+export function installOnlyGroups(suffix: string | undefined): string[] {
+  const sfx = suffix ? ` ${suffix}` : '';
+  return [NODE_GROUP + sfx, FFU_SERVER_GROUP + sfx];
+}
+
+/** How many rules installOnlyGroups hold, read unelevated; undefined when the read fails. */
+async function firewallGroupsPresent(suffix: string | undefined): Promise<number | undefined> {
+  const names = installOnlyGroups(suffix).map((g) => `'${g.replace(/'/g, "''")}'`).join(', ');
+  const out = await ps('reading the install\'s firewall groups', `$n = 0; foreach ($g in @(${names})) { $n += @(Get-NetFirewallRule -Group $g -ErrorAction SilentlyContinue).Count }; "groups=$n"`, 60_000).catch(() => '');
+  const n = /groups=(\d+)/.exec(out)?.[1];
+  return n === undefined ? undefined : Number(n);
 }
 
 /** root.json's note for the ffu-server group (w5442). */
@@ -3670,11 +3865,11 @@ const USAGE = `node scripts/worker/worker.ts <install|update|reinstall|uninstall
             [--no-dev-drive] [--dev-drive-max-gb N] [--dev-drive-skip U,T] (Windows: a new install makes a Dev Drive in the root, w900)
             [--play-only] (w2004: no game repo clone, no sandboxes, no Dev Drive; the tray stays)
             [--no-unity] (w57: the portal's project is no Unity game; --max-unity may be 0)
+            [--worker-fence on|off] [--machine-config warn|enforce] [--machine-config-file <test file>] (w7001, docs/machine-config.md:
+             enforce with the fence on takes this machine's config file's chosen keys into the new daemon.json)
   update    [--max-sandboxes N] [--max-agents-per-sandbox N] [--max-unity N] (only to change them)
             [--ref portal|main|<commit> (the daemon code; default: the commit the portal runs)] [--source <checkout>]
             [--owner <user> (Windows, elevated: default the user the daemon's task runs as)] [--no-firewall] [--no-ssh]
-            [--install-helpers] (w6665, Windows: add the firewall rules and the portal's ssh key the install lacks; one
-             administrator prompt, on the PC's desktop when there is no console, waited for 5 minutes)
             (this machine's own install, in place: every setting, the credential and the PATH carried; no game-repo
              fetch; restarts the daemon and checks the portal sees it; docs/worker-install.md, "Updating")
             [--voice-whisper <model>|off] (the GPU Whisper for the portal's mic, w615; default: as daemon.json has it)
@@ -3727,8 +3922,9 @@ const USAGE = `node scripts/worker/worker.ts <install|update|reinstall|uninstall
              default: as daemon.json has it, off if it has none)
             [--helper-heal off|warn|on] (w6913, Windows: warn reports where the machine is off the installer's helper baseline
              (firewall rules with the agent node tailnet only, the slot config, the portal's key where an sshd runs) and changes nothing;
-             on is the heal in one elevated prompt, not built yet, so it runs as warn; off says nothing; daemon.json helperHeal;
-             default: as daemon.json has it, warn if it has none)
+             on (the default) is the heal: an unattended update that finds it off makes them again in one administrator prompt on
+             the PC's desktop, asked again after a decline only when something new is missing; off says nothing; daemon.json helperHeal;
+             default: as daemon.json has it, on if it has none)
             [--machine-config warn|enforce] (w6949: warn reports where daemon.json is off this machine's config file and changes
              nothing; enforce has the update take the file's chosen keys first (a flag in the same run still wins) and write the
              file back from daemon.json, only with the worker fence on and the file owned by an administrator, SYSTEM or the
@@ -3806,6 +4002,9 @@ export async function main(argv = process.argv.slice(2)) {
   const num = (k: string, d: number) => (opts[k] === undefined ? d : Number(opts[k]));
   if (cmd === 'install') {
     if (!opts.root || !opts['portal-url'] || !flags.has('credential-stdin')) throw new Error(USAGE);
+    // w7001: a fresh install's own fence and machine config switch (a bare flag is refused, as on the update).
+    const workerFence = flags.has('worker-fence') ? workerFenceFlag('') : workerFenceFlag(opts['worker-fence']);
+    const machineConfig = flags.has('machine-config') ? machineConfigFlag('') : machineConfigFlag(opts['machine-config']);
     await install({
       root: opts.root,
       portalUrl: opts['portal-url'].replace(/\/+$/, ''),
@@ -3832,6 +4031,9 @@ export async function main(argv = process.argv.slice(2)) {
       ...(flags.has('play-only') ? { playOnly: true } : {}),
       ...(flags.has('no-unity') ? { noUnity: true } : {}),
       ...(opts.instance ? instanceOptions(opts.instance, path.resolve(opts.root), opts) : {}),
+      ...(workerFence ? { workerFence } : {}),
+      ...(machineConfig ? { machineConfig } : {}),
+      ...(opts['machine-config-file'] ? { machineConfigFile: path.resolve(opts['machine-config-file']) } : {}),
     });
   } else if (cmd === 'update') {
     if (!opts.root) throw new Error(USAGE);
@@ -3858,7 +4060,6 @@ export async function main(argv = process.argv.slice(2)) {
     const helperHeal = flags.has('helper-heal') ? helperHealFlag('') : helperHealFlag(opts['helper-heal']);
     const machineConfig = flags.has('machine-config') ? machineConfigFlag('') : machineConfigFlag(opts['machine-config']);
     // w6665: the helpers it adds are Windows' (firewall groups, player-slot file, administrators_authorized_keys).
-    if (flags.has('install-helpers') && process.platform !== 'win32') throw new Error('--install-helpers: Windows only');
     await update(opts.root, {
       maxSandboxes: opt('max-sandboxes'),
       maxAgentsPerSandbox: opt('max-agents-per-sandbox'),
@@ -3868,7 +4069,6 @@ export async function main(argv = process.argv.slice(2)) {
       ...(opts.source ? { source: opts.source } : {}),
       ...(flags.has('no-firewall') ? { firewall: false } : {}),
       ...(flags.has('no-ssh') ? { ssh: false } : {}),
-      ...(flags.has('install-helpers') ? { installHelpers: true } : {}),
       ...(opts['voice-whisper'] !== undefined ? { voiceWhisper: opts['voice-whisper'] } : {}),
       ...(workerFence ? { workerFence } : {}),
       ...(workerCaps ? { workerCaps } : {}),

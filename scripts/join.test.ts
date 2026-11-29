@@ -155,8 +155,8 @@ test('join.ps1: a dry run changes nothing; the join hands the installer a privat
   assert.ok(!r.out.includes(code), 'nor does the code');
   assert.match(r.out, new RegExp(`credential \\(\\.\\.\\.${cred.slice(-4)}\\)`));
   assert.match(r.out, /The portal sees it: online, daemon abc1234/);
-  assert.equal(rec.noSsh, true, 'w1596: a new join installs with -NoSsh: the portal updates it over its daemon link');
-  assert.match(r.out, /no ssh, firewall rule or tailnet tag is needed/);
+  assert.equal(rec.noSsh, false, 'w6913: a join takes the same steps as any install (the key only where an sshd already runs), so no -NoSsh');
+  assert.match(r.out, /over its daemon's own link \(outbound\); the firewall rules and the portal's key the installer made are for the players/);
   assert.doesNotMatch(r.out, /OpenSSH|tag:fff-worker|port 22/);
   assert.equal(portal.codes.find(code), undefined, 'the code is spent');
   // w1603: the run's log, named on screen, holds what the screen showed and the installer's own lines, never a secret.
@@ -292,7 +292,7 @@ test('no installer starts PowerShell with a command line that downloads and runs
   assert.ok(bad.test(`powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "irm 'https://p/join/windows.ps1' | iex"`), 'the check sees the shape that failed');
 });
 
-test('join.ps1: run again on an installed PC, it updates the install with no code, keeping its ssh; a new join asks for no ssh or tailnet tag (w1596)', { skip: !powershell && 'no PowerShell here (pwsh not on PATH)' }, async (t) => {
+test('join.ps1: run again on an installed PC, it updates the install with no code, keeping its ssh; a new join runs the same install, with no tailnet tag (w1596, w6913)', { skip: !powershell && 'no PowerShell here (pwsh not on PATH)' }, async (t) => {
   const portal = await testPortal({ sshReachable: false });
   t.after(portal.close);
   const tmp = tmpDir('ffjoin-ps2-');
@@ -319,8 +319,9 @@ test('join.ps1: run again on an installed PC, it updates the install with no cod
   const { code } = portal.codes.create({ machineId: 'testpc', tailnetName: 'testpc', limits: {}, by: 'Lothsahn' });
   const r = await run(powershell!, psArgs(script, '-PortalUrl', portal.base, '-Root', path.join(tmp, 'fresh'), '-Tailscale', f.tailscale, '-Installer', f.installer, '-SkipMachineSetup', '-Yes'), { ...env, FF_JOIN_CODE: code });
   assert.equal(r.code, 0, r.out);
-  assert.equal(JSON.parse(fs.readFileSync(f.record, 'utf8')).noSsh, true);
-  assert.doesNotMatch(r.out, /tag:fff-worker|Edit ACL tags|port 22|OpenSSH/, 'no tailnet step: the portal does not need ssh to this PC');
+  // w6913: a join runs the same install (no -NoSsh); the installer writes the portal's key only where an sshd answers.
+  assert.equal(JSON.parse(fs.readFileSync(f.record, 'utf8')).noSsh, false);
+  assert.doesNotMatch(r.out, /tag:fff-worker|Edit ACL tags|port 22|OpenSSH/, 'no tailnet step, and nothing turns on an sshd');
 
   // w58 (cassidy-pc): an install that stopped before its daemon was set up (root.json, moved.json, no daemon.json) is joined
   // afresh with a code, not updated into "this root's daemon was never installed".
@@ -366,7 +367,7 @@ test('join.sh: a dry run changes nothing; the join hands install.sh a 0600 crede
   assert.equal(rec.credential, cred);
   assert.equal(rec.mode, '-rw-------', 'owner-only');
   assert.ok(rec.args.includes('--max-sandboxes') && rec.args.includes(root));
-  assert.ok(rec.args.includes('--no-ssh'), 'w1596: a new join installs with --no-ssh');
+  assert.ok(!rec.args.includes('--no-ssh'), 'w6913: a join takes the same steps as any install, so no --no-ssh');
   assert.doesNotMatch(r.out, /Remote Login is off|sshd: |No sshd|tag:fff-worker/);
   assert.ok(!fs.existsSync(rec.credentialFile), 'deleted');
   assert.equal(fs.readdirSync(tmp).filter((n) => n.startsWith('ff-join.')).length, 0, "the run's private folder is gone");

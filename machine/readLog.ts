@@ -212,7 +212,7 @@ export class ReadLog {
 
   private later(why: string, ms = RETRY_MS): void {
     // w6599: an unelevated daemon's own child is refused the kernel providers; say what would make it run
-    const hint = !this.elevated && this.noPipe && /access denied/.test(why) ? ` (${this.noPipe}: an install, or machine_update install_helpers, adds it)` : '';
+    const hint = !this.elevated && this.noPipe && /access denied/.test(why) ? ` (${this.noPipe}: an install or update adds it in its administrator prompt)` : '';
     this.d.log(`read log: off for now, ${why}${hint}; tried again in ${ms === RETRY_MS ? 'an hour' : 'a minute'} (warn only: nothing is refused either way)`);
     if (this.stopped) return;
     clearTimeout(this.retry);

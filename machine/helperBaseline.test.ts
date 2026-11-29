@@ -26,10 +26,11 @@ function answer(o: { sshd?: string; missing?: string[]; wide?: string[]; home?: 
   ].join('\r\n');
 }
 
-test('helperHealSetting: off and on are kept; anything else is warn (the default)', () => {
+test('helperHealSetting: unset and on are on (the default since w6913), off is kept, anything else is warn', () => {
   assert.equal(helperHealSetting('off'), 'off');
-  assert.equal(helperHealSetting('on'), 'on');
-  for (const v of [undefined, 'warn', 'enforce', true, 1, 'OFF']) assert.equal(helperHealSetting(v), 'warn');
+  assert.equal(helperHealSetting('warn'), 'warn');
+  for (const v of [undefined, null, 'on']) assert.equal(helperHealSetting(v), 'on');
+  for (const v of ['enforce', true, 1, 'OFF', 'Warn', 'On', '']) assert.equal(helperHealSetting(v), 'warn');
 });
 
 test('helperPrograms: both players of each pair, the agent node, ffu-server and the editors, as firewall.ps1 names them', () => {
@@ -63,11 +64,13 @@ test('helperFlags: BEAST, LothDesktop and LothLaptop as measured (w6912, w6915, 
   const flags = helperFlags(P, parseHelperBaseline(answer({ sshd: 'Running', wide: [P.node] })), true, 'ok');
   assert.equal(flags['install.nodeRule'], 'any address');
   assert.deepEqual(helperDrift(flags), ['nodeRule any address']);
-  assert.match(helperBaselineLine('win32', flags)!, /^helpers off the baseline \(w6913, warn only\): nodeRule any address$/);
+  assert.match(helperBaselineLine('win32', flags)!, /^helpers off the baseline \(w6913\): nodeRule any address$/);
+  // A declined heal stays on the card (lothsahn: "if declined, don't ask again until something new is missing").
+  assert.match(helperBaselineLine('win32', { ...flags, 'install.healDeclined': '2026-11-28' })!, /nodeRule any address; the heal's administrator step was declined, failed or left this off on 2026-11-28, and it asks again only when something new is missing \(machine_update helper_heal off silences it\)$/);
 });
 
 test('helperFlags: a join whose prompt was declined: no rules, no slot config, an sshd without the key', () => {
-  const flags = helperFlags(P, parseHelperBaseline(answer({ sshd: 'Stopped', missing: [...P.slots, P.node, ...P.ffu, ...P.unity] })), false, 'missing');
+  const flags = helperFlags(P, parseHelperBaseline(answer({ sshd: 'Running', missing: [...P.slots, P.node, ...P.ffu, ...P.unity] })), false, 'missing');
   assert.equal(flags['install.nodeRule'], 'missing');
   assert.equal(flags['install.slotRules'], 'missing 4 of 4');
   assert.equal(flags['install.ffuRules'], `missing ${P.ffu.length} of ${P.ffu.length}`);
@@ -75,6 +78,12 @@ test('helperFlags: a join whose prompt was declined: no rules, no slot config, a
   assert.equal(flags['install.slotFile'], 'missing');
   assert.equal(flags['install.portalSsh'], 'missing (sshd runs, no key)');
   assert.equal(helperDrift(flags).length, 6);
+});
+
+test('helperFlags: a stopped OpenSSH Server gets no key, as the installer gives none (w6913 review: else every update asks)', () => {
+  const flags = helperFlags(P, parseHelperBaseline(answer({ sshd: 'Stopped' })), false, 'ok');
+  assert.equal(flags['install.portalSsh'], 'ok (no sshd)');
+  assert.ok(!helperDrift(flags).some((d) => d.startsWith('portalSsh')));
 });
 
 test('helperFlags: no OpenSSH Server is on the baseline (the key goes only where an sshd runs); no editors is ok', () => {
@@ -114,16 +123,17 @@ test('w6948 enforce: slot and editor rules wider than the tailnet and the home n
   assert.equal(wide['install.slotRules'], `any address ${P.slots.length} of ${P.slots.length}`);
   assert.equal(wide['install.unityRules'], 'any address 1 of 1');
   assert.deepEqual(helperDrift(wide), [`slotRules any address ${P.slots.length} of ${P.slots.length}`, 'unityRules any address 1 of 1'], "firewall.ps1 makes them narrowed now, so the heal's remake fixes it");
-  assert.match(helperBaselineLine('win32', wide)!, /^helpers off the baseline \(w6913, warn only\): slotRules any address 4 of 4, unityRules any address 1 of 1$/);
+  assert.match(helperBaselineLine('win32', wide)!, /^helpers off the baseline \(w6913\): slotRules any address 4 of 4, unityRules any address 1 of 1$/);
   assert.match(helperDriftLine(helperDrift(wide), 'warn')!, /slotRules any address 4 of 4/);
   // A LAN range beside the tailnet is not LocalSubnet: wide too.
   assert.equal(helperFlags(P, parseHelperBaseline(answer({ wide: [P.slots[0]], home: '192.168.1.0/255.255.255.0,100.64.0.0/255.192.0.0' })), true, 'ok')['install.slotRules'], `any address 1 of ${P.slots.length}`);
   // Narrowed (the enforce stage): ok, nothing said.
   const narrow = helperFlags(P, parseHelperBaseline(answer({})), true, 'ok');
   assert.deepEqual([narrow['install.slotRules'], narrow['install.unityRules'], helperDrift(narrow)], ['ok', 'ok', []]);
-  // A missing rule is still the heal's: missing outranks wide.
+  // A missing rule beside open ones: the open ones are said (w6913 fifth review), since the heal's rebuild for the missing
+  // one narrows them too, and helper_heal warn's hold reads these words. Both are drift the heal fixes.
   const gone = helperFlags(P, parseHelperBaseline(answer({ missing: [P.slots[0]], wide: P.slots.slice(1) })), true, 'ok');
-  assert.deepEqual(helperDrift(gone), [`slotRules missing 1 of ${P.slots.length}`]);
+  assert.deepEqual(helperDrift(gone), [`slotRules any address ${P.slots.length - 1} of ${P.slots.length}`]);
   // A slot whose addresses were not read is unread, never ok.
   assert.equal(helperFlags(P, parseHelperBaseline(answer({}).replace(/^from .*slot1-0.*$/m, '')), true, 'ok')['install.slotRules'], `unread 1 of ${P.slots.length}`);
 });
@@ -131,6 +141,32 @@ test('w6948 enforce: slot and editor rules wider than the tailnet and the home n
 test('helperFlags: an ffu-server rule open to any address is drift', () => {
   const flags = helperFlags(P, parseHelperBaseline(answer({ wide: [P.ffu[0]] })), true, 'ok');
   assert.equal(flags['install.ffuRules'], `any address 1 of ${P.ffu.length}`);
+});
+
+test('w6913 (fifth review): an open rule is said before a missing one beside it, so helper_heal warn holds the rebuild', async () => {
+  const { warnHoldsFirewall } = await import('../scripts/worker/helperAsks.ts');
+  // One ffu-server rule missing, another open to any address: the open one is named.
+  const ffu = helperFlags(P, parseHelperBaseline(answer({ missing: [P.ffu[1]], wide: [P.ffu[0]] })), true, 'ok');
+  assert.equal(ffu['install.ffuRules'], `any address 1 of ${P.ffu.length}`);
+  assert.match(warnHoldsFirewall(true, 'warn', helperDrift(ffu))!, /ffuRules any address/);
+  // The node with a Block (missing) and an "allow access" Allow from any address (wide) read at once.
+  const raw = answer({ wide: [P.node] }).replace(`ok ${P.node}`, `missing ${P.node}`);
+  const node = helperFlags(P, parseHelperBaseline(raw), true, 'ok');
+  assert.equal(node['install.nodeRule'], 'any address');
+  assert.match(warnHoldsFirewall(true, 'warn', helperDrift(node))!, /nodeRule any address/);
+  // A slot rule from any address (every Windows worker before w6948's enforce stage): the rebuild narrows it too.
+  const slot = helperFlags(P, parseHelperBaseline(answer({ wide: [P.slots[0]] })), true, 'ok');
+  assert.match(warnHoldsFirewall(true, 'warn', helperDrift(slot))!, /slotRules any address 1 of/);
+  assert.equal(warnHoldsFirewall(true, 'on', helperDrift(slot)), undefined, 'on (the default) narrows it');
+  assert.match(warnHoldsFirewall(true, 'off', ['unityRules unread 1 of 1'])!, /unityRules unread/, 'an editor rule not read holds it too');
+  // The tools run's repair asks the same hold before it reaches its rebuild (w6913 review of the w6948 merge).
+  const src = fs.readFileSync(path.join(import.meta.dirname, '..', 'scripts', 'worker', 'worker.ts'), 'utf8');
+  const repair = src.slice(src.indexOf('export async function firewallRepair('));
+  const at = (s: string) => repair.indexOf(s);
+  assert.ok(at("const held = heal !== 'on' ? warnHoldsFirewall(true, heal, await helperDriftNow(l, m))") > 0, 'firewallRepair asks the hold');
+  assert.ok(at("const held = heal !== 'on'") < at('if (!elevated()) return say(`WARNING: Windows Firewall: ${what}'), 'before the rebuild');
+  // Only missing: rebuilt as before (made tailnet only, nothing narrowed).
+  assert.equal(warnHoldsFirewall(true, 'warn', helperDrift(helperFlags(P, parseHelperBaseline(answer({ missing: [P.ffu[1], P.node] })), true, 'ok'))), undefined);
 });
 
 test('slotFileState: ok for this root and pair count (any case, a BOM), stale for another, missing when absent', () => {
@@ -148,9 +184,11 @@ test('slotFileState: ok for this root and pair count (any case, a BOM), stale fo
   assert.equal(winSlotConfig({ ProgramData: 'D:\\PD' }), 'D:\\PD\\FinalFactory\\player-slots.json');
 });
 
-test('helperDriftLine: warn says what is off and that nothing changed; on runs as warn; off says nothing', () => {
-  assert.match(helperDriftLine(['nodeRule any address'], 'warn')!, /^WARNING: helper baseline \(w6913, warn only\): .*nodeRule any address\. Nothing was changed;.*machine_update helper_heal off\.$/);
-  assert.match(helperDriftLine(['slotFile missing'], 'on')!, /helper_heal on asked, but the heal is not built yet, so this runs as warn/);
+test('helperDriftLine: warn says nothing changed; on says the next update heals it, or what the heal did; off says nothing', () => {
+  assert.match(helperDriftLine(['nodeRule any address'], 'warn')!, /^WARNING: helper baseline \(w6913\): this machine is off .*: nodeRule any address\. Nothing was changed \(helper_heal warn; .*\)\. Silence: machine_update helper_heal off\.$/);
+  assert.match(helperDriftLine(['slotFile missing'], 'on')!, /slotFile missing\. Nothing was changed here; the next update heals it\./);
+  assert.match(helperDriftLine(['slotFile missing'], 'on', 'Its prompt was declined.')!, /slotFile missing\. Its prompt was declined\. Silence/);
+  assert.match(helperDriftLine(['nodeRule unread'], 'on')!, /could not read what the installer gives/);
   assert.equal(helperDriftLine(['slotFile missing'], 'off'), undefined);
 });
 

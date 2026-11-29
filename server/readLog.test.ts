@@ -317,7 +317,7 @@ test('w6599: no elevated helper (no pipe, a squatter\'s pipe, one of another pro
     await flush();
     own.child.emit('exit', 1);
     const off = lines.find((l) => l.startsWith('read log: off for now')) ?? '';
-    const want = { absent: /the elevated helper task \(FFFactoryReadLog\) is not installed or not running: an install, or machine_update install_helpers, adds it\); tried again in an hour/, squatter: /served by S-1-5-21-9-9-9-1001, not SYSTEM or Administrators: refused: an install/, protocol: /speaks protocol 2, this daemon 1/, ended: /client ended before its hello \(exit 3\)/ }[kind];
+    const want = { absent: /the elevated helper task \(FFFactoryReadLog\) is not installed or not running: an install or update adds it in its administrator prompt\); tried again in an hour/, squatter: /served by S-1-5-21-9-9-9-1001, not SYSTEM or Administrators: refused: an install/, protocol: /speaks protocol 2, this daemon 1/, ended: /client ended before its hello \(exit 3\)/ }[kind];
     assert.match(off, want, off);
     r.stop();
   }
