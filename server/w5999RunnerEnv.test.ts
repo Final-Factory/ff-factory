@@ -11,6 +11,7 @@ import {
   RESTART_SETTLE_MS,
   RunnerEnv,
   envFileValues,
+  envTempFile,
   hasEnv,
   keepOriginal,
   launchctlEnv,
@@ -191,6 +192,34 @@ test('runnerEnvOps on macOS: plutil writes the keys, adding EnvironmentVariables
   }
 });
 
+test('envTempFile: one name per writer, so two daemons never share a temp file; configure leaves none behind (w6945)', async () => {
+  const f = path.join('V:', 'ffw', 'ffu-runners', 'ffu-x-1', '.env');
+  assert.notEqual(envTempFile(f, 'V:/ffw', 10), envTempFile(f, 'V:/ffw/ben-factory/worker', 10));
+  assert.notEqual(envTempFile(f, 'V:/ffw', 10), envTempFile(f, 'V:/ffw', 11));
+  assert.equal(envTempFile(f, 'V:/ffw', 10), envTempFile(f, 'v:/FFW', 10));
+  assert.ok(envTempFile(f, 'V:/ffw', 10).startsWith(`${f}.ff-tmp-`));
+  const ffw = fs.mkdtempSync(path.join(os.tmpdir(), 'w6945-'));
+  try {
+    const r1 = path.join(ffw, 'ffu-runners', 'ffu-x-1');
+    fs.mkdirSync(r1, { recursive: true });
+    fs.writeFileSync(path.join(r1, '.env'), 'PATH=a\n');
+    const ops = runnerEnvOps({ platform: 'win32', workerRoot: ffw, home: ffw, uid: 0, exec: async () => '' });
+    await ops.configure({ name: 'ffu-x-1', root: r1 }, wantedEnv(path.join(r1, '_tmp'), 'win32'));
+    assert.deepEqual(fs.readdirSync(r1).sort(), ['.env']);
+  } finally {
+    fs.rmSync(ffw, { recursive: true, force: true });
+  }
+});
+
+test('RunnerEnv: a .env that already holds the wanted values is not written, and nothing is logged as written (w6945)', async () => {
+  const h = harness({ current: true });
+  h.setConf(new Map([['PATH', 'a'], ...wantedEnv(TMP, 'win32')]));
+  await h.env.tick();
+  await h.env.tick();
+  assert.ok(!h.did.includes('configure'), h.did.join());
+  assert.ok(!h.lines.some((l) => /wrote /.test(l)), h.lines.join('\n'));
+});
+
 // The class, with fakes
 
 const ROOT = 'V:\\ffw\\ffu-runners\\ffu-x-1';
@@ -246,6 +275,7 @@ function harness(o: { busyLog?: string; current?: boolean | undefined; ops?: boo
     setState: (s: RunnerEnvState) => (state = s),
     advance: (ms: number) => (now += ms),
     setCensus: (c: RunnerCensus) => (census = c),
+    setConf: (c: Map<string, string>) => (conf = c),
     back: (pid: number) => (census = { listeners: [{ pid, root: 'V:/ffw/ffu-runners/ffu-x-1', busy: false }], workers: [], leftovers: [] }),
   };
 }
