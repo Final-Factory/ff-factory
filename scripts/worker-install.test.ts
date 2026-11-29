@@ -17,7 +17,7 @@ import { cloneRepo, credentialId, daemonJson, mergePath, planUpdate, plistPathOf
 import { slotsPointer } from '../machine/unitySlots.ts';
 import { tmpDir } from '../server/testTmp.ts';
 import { adminFromProbe, authorizeIn, authorizedKeysFile, fetchPortalKey, inAdministrators, keyBlob, parseKeyscan, registerSsh, revokeIn, tailnetNameOf, withAuthorizedKey, withoutAuthorizedKey } from './worker/portalSsh.ts';
-import { applyDaemonTmpdirSetting, daemonTmpdirFlag, applyToolsDiskLock, toolsDiskLockFlag, applyWinCiFirst, winCiFirstFlag, applyRunnerPriority, runnerPriorityFlag, applyHostRestage, hostRestageFlag, applyLongRuns, longRunsFlag, applyLiveRunGuard, liveRunGuardFlag, applyReadLog, applySlotFence, applySlotClaudeHome, applyHelperHeal, helperHealFlag, readLogFlag, slotFenceFlag, slotClaudeHomeFlag, applyEditorGitPackages, editorGitPackagesFlag, applyEditorTmpdir, applyMediumAgentFolders, applyPathFence, applyStoreLock, applySharedLock, applyTranscriptLock, applyWorkerCaps, applyWorkerFence, dropStaleSlotsNote, cloneEnv, keepRepoAuth, repoIsPrivate, rootState, devDriveFailure, editorTmpdirFlag, exec, main, manifestFor, mediumAgentFoldersFlag, pathFenceFlag, runElevatedSteps, storeLockFlag, sharedLockFlag, transcriptLockFlag, workerCapsFlag, workerFenceFlag, workerFenceLine } from './worker/worker.ts';
+import { applyDaemonTmpdirSetting, daemonTmpdirFlag, applyToolsDiskLock, toolsDiskLockFlag, applyWinCiFirst, winCiFirstFlag, applyRunnerPriority, runnerPriorityFlag, applyHostRestage, hostRestageFlag, applyRunnerEnvHeal, runnerEnvHealFlag, applyLongRuns, longRunsFlag, applyLiveRunGuard, liveRunGuardFlag, applyReadLog, applySlotFence, applySlotClaudeHome, applyHelperHeal, helperHealFlag, readLogFlag, slotFenceFlag, slotClaudeHomeFlag, applyEditorGitPackages, editorGitPackagesFlag, applyEditorTmpdir, applyMediumAgentFolders, applyPathFence, applyStoreLock, applySharedLock, applyTranscriptLock, applyWorkerCaps, applyWorkerFence, dropStaleSlotsNote, cloneEnv, keepRepoAuth, repoIsPrivate, rootState, devDriveFailure, editorTmpdirFlag, exec, main, manifestFor, mediumAgentFoldersFlag, pathFenceFlag, runElevatedSteps, storeLockFlag, sharedLockFlag, transcriptLockFlag, workerCapsFlag, workerFenceFlag, workerFenceLine } from './worker/worker.ts';
 
 const TOKEN = `ffm_lothdesktop_${'A'.repeat(43)}`;
 const OPTS = { root: 'D:\\work\\ffw', portalUrl: 'https://portal.example', maxSandboxes: 3, maxAgentsPerSandbox: 2, maxUnity: 2 };
@@ -1215,6 +1215,23 @@ test('w6305: worker update --host-restage writes hostRestage to daemon.json on e
   assert.equal(hostRestageFlag(undefined), undefined);
   for (const m of ['warn', 'on']) assert.equal(hostRestageFlag(m), m);
   for (const bad of ['off', 'ON', 'enforce', '']) assert.throws(() => hostRestageFlag(bad), /--host-restage is warn or on/);
+});
+
+test('w7013: worker update --runner-env-heal writes runnerEnvHeal to daemon.json on every OS; unset carries it; anything but off, warn or enforce is refused', () => {
+  const root = path.join(os.tmpdir(), `ffw-update-reh-${process.pid}`);
+  const l = layoutOf(root);
+  const written = (config: Record<string, unknown>, f: { runnerEnvHeal?: 'off' | 'warn' | 'enforce' }, platform: NodeJS.Platform = 'win32') => daemonJson(planUpdate(root, BEAST_ROOT, config, BEAST_TOKEN, f, platform), l, 'beast', undefined);
+  assert.equal('runnerEnvHeal' in written(BEAST_CONFIG, {}), false, 'no key unless asked');
+  for (const p of ['win32', 'linux', 'darwin'] as const) for (const m of ['off', 'warn', 'enforce'] as const) assert.equal(written(BEAST_CONFIG, { runnerEnvHeal: m }, p).runnerEnvHeal, m, `${p} ${m}`);
+  const had = { ...BEAST_CONFIG, runnerEnvHeal: 'enforce' };
+  assert.equal(written(had, {}).runnerEnvHeal, 'enforce', 'unset carries it');
+  assert.equal(written(had, { runnerEnvHeal: 'warn' }).runnerEnvHeal, 'warn', 'the way back replaces it');
+  const cfg = { a: 1 };
+  assert.equal(applyRunnerEnvHeal(cfg, undefined), cfg, 'unset: the very config');
+  assert.deepEqual(applyRunnerEnvHeal(cfg, 'enforce'), { a: 1, runnerEnvHeal: 'enforce' });
+  assert.equal(runnerEnvHealFlag(undefined), undefined);
+  for (const m of ['off', 'warn', 'enforce']) assert.equal(runnerEnvHealFlag(m), m);
+  for (const bad of ['on', 'ENFORCE', '']) assert.throws(() => runnerEnvHealFlag(bad), /--runner-env-heal is off, warn or enforce/);
 });
 
 test('w6367: worker update --long-runs writes longRuns to daemon.json on every OS; unset carries it; anything but off, warn or on is refused', () => {

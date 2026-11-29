@@ -55,7 +55,7 @@ async function setup(o: { env?: Record<string, string>; secretEnv?: string[]; da
   // Nothing of the real computer's: its own slots mailbox, temp folder and no clean-up, no Unity MCP, no Max events.
   fs.writeFileSync(
     configFile,
-    JSON.stringify({ portalUrl: url, id: 'mx', token, repoPath: repo, appDir, tempDir: path.join(tmp, 'agent-tmp'), unitySlotsDir: path.join(tmp, 'slots'), claude: 'no-such-claude', maxEventsFile: null, cleanup: { everyMinutes: 0, softFreeGB: 0 }, unityMcpServer: { command: 'no-such-unity-mcp', args: [] } }),
+    JSON.stringify({ portalUrl: url, id: 'mx', token, repoPath: repo, appDir, tempDir: path.join(tmp, 'agent-tmp'), unitySlotsDir: path.join(tmp, 'slots'), claude: 'no-such-claude', pinnedClaude: 'off', maxEventsFile: null, cleanup: { everyMinutes: 0, softFreeGB: 0 }, unityMcpServer: { command: 'no-such-unity-mcp', args: [] } }),
   );
   const daemons: ChildProcess[] = [];
   let logs = '';
