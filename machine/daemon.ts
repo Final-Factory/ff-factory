@@ -356,8 +356,8 @@ export interface DaemonConfig {
   ciHookRefresh?: 'off' | 'warn' | 'enforce';
   /**
    * w6902: a Unity licensing client whose /tmp socket a clean-up removed (machine/licenseHeal.ts) is ended so Unity Hub or
-   * the next editor starts a fresh one; Linux only (macOS only says it, Windows has nothing to look at). Unset or "warn"
-   * only logs "would restart ...", "enforce" ends it, "off" stops the check. Read again at every look (every 10 minutes and
+   * the next editor starts a fresh one; Linux only (macOS only says it, Windows has nothing to look at). Unset or "enforce"
+   * ends it, "warn" only logs "would restart ...", "off" stops the check; an unknown value counts as "warn". Read again at every look (every 10 minutes and
    * before an editor start or a unity-slot grant), so the ops worker's edit over ssh takes effect with no restart.
    */
   licenseClientHeal?: 'off' | 'warn' | 'enforce';
