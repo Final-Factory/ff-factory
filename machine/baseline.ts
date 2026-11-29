@@ -7,6 +7,7 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import { agentGitDir, agentGitPathDir } from '../server/agentGit.ts';
 import { agentNodeExe, agentNodePathDir } from '../server/agentNode.ts';
+import { pinnedGh, pinnedUv } from './sharedCaches.ts';
 import { featureFlags, versionOf, type MachineBaseline, type ToolSource } from '../shared/machineBaseline.ts';
 import { pythonExe } from './benchQueue.ts';
 import { trustedPython } from './evidenceGate.ts';
@@ -51,9 +52,11 @@ export function toolCommands(o: { root?: string; appDir?: string; claude?: strin
     claude: [agentClaude(o.claude, platform), ['--version']],
     git: [gitDir && o.root ? path.join(agentGitDir(o.root), 'cmd', 'git.exe') : 'git', ['--version']],
     bash: [gitDir && o.root ? path.join(agentGitDir(o.root), 'bin', 'bash.exe') : 'bash', ['--version']],
-    gh: ['gh', ['--version']],
+    // w7004 step 4: the pinned gh agents and the daemon run, once it is placed (sharedCaches.ts pinnedGh), else PATH's.
+    gh: [(o.root || o.appDir ? pinnedGh(o.root, o.appDir ?? '', platform, { isFile: (p) => exists(p) }) : undefined) ?? 'gh', ['--version']],
     python: o.appDir ? daemonPythonCommand(o.appDir, o.root, platform, o.env ?? process.env, o.exists) : [pythonExe(o.env ?? process.env, platform), ['--version']],
-    uv: ['uv', ['--version']],
+    // w7004 step 3b: the pinned uv agents and the daemon run, once its stamp checks (sharedCaches.ts pinnedUv), else PATH's.
+    uv: [(o.root || o.appDir ? pinnedUv(o.root, o.appDir ?? '', platform, { isFile: (p) => exists(p) })?.uv : undefined) ?? 'uv', ['--version']],
   };
 }
 

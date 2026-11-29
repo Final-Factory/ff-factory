@@ -30,10 +30,13 @@ possible"): what is not sizing here is the same code on every worker, on every O
    3. keeps the daemon.json it replaced as `daemon.json.machine-config-before` beside it (the recovery, below);
    4. after it wrote daemon.json, writes the file from it (`machineConfigAfter`), so a flag lands in the file and the
       next update keeps it. Where there was no file it seeds one from daemon.json as it is, so turning it on changes
-      nothing.
+      nothing. A file that already holds those bytes is left alone, so its modified time says when a value last changed
+      (w7038).
 
-   The portal's section (its record, NO_TIMED_RUNS/NO_PLAYERS) is still only reported: the portal does not take its
-   values from the file yet (w7002, "The portal's values" below). The install test in `machine/machineConfigEnforce.test.ts` rebuilds a machine's daemon.json
+   The portal's section (its record, NO_TIMED_RUNS/NO_PLAYERS, config.json's machines values) is the portal's to take
+   and the daemon's to write (w7002, "The portal's values" below), never the update's: an update writes the daemon
+   section over the portal section as it reads just before that write, so a value the restarted daemon wrote meanwhile is
+   kept, and a file changed since the update's own read is checked again first and not written if it fails. The install test in `machine/machineConfigEnforce.test.ts` rebuilds a machine's daemon.json
    from its file: a bare daemon.json with only what the installer derives converges to the file's every key, and a second
    update changes nothing.
 
@@ -115,11 +118,37 @@ into the file (never a worker). Stages, as above:
    overwritten. Two keys are only reported. `noSsh` belongs to the machine's install (its root.json). `cleanup.staleOutput`
    is every machine's rule (config `machines.cleanup.staleOutput`), not one machine's. The drift check compares the same
    way. Warn machines' lines are as before. Nothing is taken or written.
-2. **Enforce (next; lothsahn's go, prototyped on LothDesktop first).** The portal takes the plan into its record and
-   config.json's machines section, and sends its values the file lacks, and a person's change, to the daemon, which writes
-   them into the file. `adoptLayout` (server/machines.ts) writes the record on every hello from the daemon's install
-   (`maxSandboxes` from its pool, the sizing defaults, the Library seed and how it is copied, protected paths rebased to
-   the install, `noSsh`; `leaveRoot` drops `noSsh` and puts the Library seed back), so those keys need one rule first: the file wins, and an install reads its pool from it.
+2. **Enforce (built; on only where daemon.json says `machineConfig: enforce`, w7003 turns it on one machine at a time).**
+   Each time a trusted report comes in (`machine_config`, or a reconnect's hello), and each time a person changes one of
+   the machine's values on the portal (add_machine on a root install, set_app_config's machines.personPlay, activityPause
+   or cleanup, the machine panel's or tray's activity pause), `MachineManager.syncMachineConfig` makes the two one
+   (`portalConfigSync`). The record keeps `machineConfigBase`, the values the file and the portal last agreed on, so a
+   difference tells which side moved:
+   - only the file changed (or there is no agreement on the key yet): the portal takes the file's value, into its record or
+     config.json's machines section (through set_app_config's bounds);
+   - the portal changed since the agreement (a person's change, made while the machine was online or not), or both did:
+     the portal's value is sent to the daemon (`machine_config_portal`), and null for a value a person cleared;
+   - a key the file leaves out gets the portal's value the same way;
+   - a root install's `maxSandboxes` is its installer's (it makes the player folders, and `adoptLayout` takes it from the
+     pool on every hello), so the file gets the portal's, never the other way.
+
+   The daemon writes the values into the file's portal section and leaves the rest as it is
+   (machine/machineConfig.ts `writeMachineConfigPortal`), but only into a file its last trust check trusted, read at that
+   check's stamp: a file changed since may be another account's, and the daemon's write would make it the daemon's own.
+   Then it checks the file again at once and sends its report, which says why a write was not made (`writeError`). A write
+   the daemon did not make is sent again at its next hello, or 10 minutes after the last send while it stays connected;
+   one refused because the file changed since its check (an update's own write) is written once more by the daemon as
+   soon as its new check trusts the file, within 2 minutes. Each write carries a `seq`, and the daemon's report says the last one it is done with (`portalSeq`). Until the daemon is done with a write, its keys are the portal's: the file may still show an older write of the portal's own, so a person who changes a value and back before the report arrives keeps their last value. Once it is done, a key the file shows as written is the agreement, and one it does not (the write failed) is the file's again, so a later hand edit is taken. An older daemon sends no `portalSeq`: a write is done once its file shows any value the portal sent for the key, or 15 minutes after its last new value (resends of the same values do not count). A value taken into config.json sets only the fields that differ as the machine's own, so the rest still follow a change made for every machine. On Windows `%ProgramData%\FinalFactory` gives Users read and add-file but no
+   delete-child (measured on BEAST, 2026-11-29), so a file an elevated update wrote could not be replaced by the daemon:
+   the update gives the file to the task's user, with Modify on it (`machineConfigWrite`, as `giveTo` does).
+   Values taken into config.json (activityPause, cleanup) are sent to the daemon at once, as set_app_config sends them.
+   cleanup's every-machine staleOutput never goes into a file, and a portal value the file cannot hold (out of bounds, or
+   over 1000 characters) is reported as drift, not sent. A file value out of bounds with no agreement yet is refused, and
+   the portal's value becomes the agreement, so a person's later change overwrites it. The agreement moves only when a
+   report shows both sides the same, so a change waits, kept in the record, until the file has it. `adoptLayout` and
+   `leaveRoot` run on every hello before the pass, so the install's values are what the file is compared with, and a
+   value they changed goes into the file as a portal change. `noSsh` stays the install's: the portal reflects whether the
+   machine's install put its ssh key there.
 
 Where every key of the portal's machine record comes from is `MACHINE_RECORD_KEY_HOMES` (shared/machineConfig.ts: config,
 daemon, install, identity or state), typed over the record so a new field without a home fails tsc, and its test checks
@@ -195,7 +224,9 @@ own daemon.json (`daemonJson`) has no key outside them.
 - **The daemon's hello** carries `info.machineConfig` (`MachineConfigReport`). It has the file's state (`ok`, `missing`,
   `unreadable` or `refused`), the daemon.json keys that are off the config with both values, any daemon.json keys no
   list knows, and the config's portal section and holds for the portal to compare. The portal keeps it within bounds
-  (`sanitizeMachineConfigReport`).
+  (`sanitizeMachineConfigReport`). The update writes the file after the new daemon is up, so the daemon looks again every minute and sends
+  the report (`machine_config`) when it changed since the last one sent (w7038: list_machines had said "no config file yet"
+  until the next reconnect).
 - **list_machines** shows `machine config (w6949, warn only): ...`. The line names:
   - a missing or bad file;
   - where daemon.json or the portal is off the config;

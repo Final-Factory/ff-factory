@@ -214,3 +214,9 @@ test('w6599: a read log task step passes with add and a SID, or remove alone; an
   assert.match(bad[3], /step 4: .*only action and sid/);
   assert.match(bad[4], /step 5: unknown field\(s\) source/);
 });
+
+test('w7075 finding 4: action and sid belong to the read log task alone', () => {
+  const ctx = { platform: 'win32' as NodeJS.Platform, adminKeysFile: 'C:\\ProgramData\\ssh\\administrators_authorized_keys', firewallScript: 'x', devDriveScript: 'y' };
+  const p = checkSteps([{ kind: 'revoke-key', file: ctx.adminKeysFile, blob: 'AAAAC3NzaC1lZDI1NTE5AAAAIA', sid: 'S-1-5-18', action: 'add' } as never], ctx);
+  assert.ok(p.some((x) => /unknown field\(s\) sid, action|unknown field\(s\) action, sid/.test(x)), p.join('; '));
+});

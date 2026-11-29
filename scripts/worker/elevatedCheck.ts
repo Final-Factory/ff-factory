@@ -193,7 +193,8 @@ export function checkSteps(steps: unknown[], c: CheckContext): string[] {
     const n = i + 1;
     if (!s || typeof s !== 'object') return void out.push(`step ${n}: not an object`);
     const st = s as Record<string, unknown>;
-    const extra = Object.keys(st).filter((k) => !['kind', 'args', 'file', 'line', 'blob', 'action', 'sid'].includes(k));
+    // action and sid are the read log task's alone (w7075 finding 4); its branch refuses the others' fields
+    const extra = Object.keys(st).filter((k) => !['kind', 'args', 'file', 'line', 'blob', ...(st.kind === 'read-log-task' ? ['action', 'sid'] : [])].includes(k));
     if (extra.length) out.push(`step ${n}: unknown field(s) ${extra.join(', ')}`);
     if (st.kind === 'firewall') {
       if (!c.root) out.push(`step ${n}: a firewall step needs the worker root on the command line (--root)`);

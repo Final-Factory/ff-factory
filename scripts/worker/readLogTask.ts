@@ -43,6 +43,30 @@ export function elevatedTools(sys: string): { powershell: string; schtasks: stri
   return { powershell: path.win32.join(sys, 'WindowsPowerShell', 'v1.0', 'powershell.exe'), schtasks: path.win32.join(sys, 'schtasks.exe'), modules: path.win32.join(sys, 'WindowsPowerShell', 'v1.0', 'Modules') };
 }
 
+/**
+ * w7075 finding 1: the whole environment the read log step's programs get, made from the System32 folder alone. Never the
+ * elevated process's own: a split-token administrator's elevated process takes `HKCU\Environment`, which any Medium process
+ * of the account writes, and its COR_PROFILER_PATH loaded a planted DLL into the step's PowerShell (measured on BEAST, w7075);
+ * COMPLUS_, DOTNET_, PATH and the rest pick code the same way. TEMP and TMP are Windows' own Temp until the build sets them to
+ * the locked folder's `tmp` (installReadLogTask).
+ */
+export function stepEnv(sys: string): Record<string, string> {
+  const win = path.win32.dirname(sys);
+  const t = elevatedTools(sys);
+  const temp = path.win32.join(win, 'Temp');
+  return {
+    SystemRoot: win,
+    windir: win,
+    SystemDrive: win.slice(0, 2),
+    ComSpec: path.win32.join(sys, 'cmd.exe'),
+    PATH: [sys, win, path.win32.join(sys, 'Wbem'), path.win32.join(sys, 'WindowsPowerShell', 'v1.0')].join(';'),
+    PATHEXT: '.COM;.EXE;.BAT;.CMD',
+    PSModulePath: t.modules,
+    TEMP: temp,
+    TMP: temp,
+  };
+}
+
 /** The Run the elevated step hands installReadLogTask: each program by its System32 path, anything else refused. */
 export function systemRun(sys: string, exec: Run): Run {
   const t = elevatedTools(sys);
@@ -204,7 +228,7 @@ Own $t
 }
 
 /** Runs elevated: the folder, the helper built in it, the task registered and (re)started. Returns its log lines. */
-export async function installReadLogTask(o: { source: string; sid: string; dir?: string; run: Run; build: (dir: string, source: string) => string | undefined }): Promise<string[]> {
+export async function installReadLogTask(o: { source: string; sid: string; dir?: string; run: Run; build: (dir: string, source: string) => string | undefined; env?: Record<string, string | undefined> }): Promise<string[]> {
   const dir = o.dir ?? readLogTaskDir(await machineProgramData(o.run));
   const out: string[] = [];
   const prep = async (when: string) => {
@@ -215,16 +239,18 @@ export async function installReadLogTask(o: { source: string; sid: string; dir?:
   };
   // the folder's rights first, so the helper is built inside an admin-only folder
   await prep('');
-  // Add-Type's own temp files go in the locked folder, not the person's %TEMP% (w7008 F2): powershell.exe takes them from TEMP
-  const env = { TEMP: process.env.TEMP, TMP: process.env.TMP };
-  process.env.TEMP = process.env.TMP = path.join(dir, 'tmp');
+  // Add-Type's own temp files go in the locked folder, not the person's %TEMP% (w7008 F2): powershell.exe takes them from TEMP,
+  // in the environment the build runs with (o.env, stepEnv's, which `build` and `run` share; else this process's)
+  const target: Record<string, string | undefined> = o.env ?? process.env;
+  const env = { TEMP: target.TEMP, TMP: target.TMP };
+  target.TEMP = target.TMP = path.join(dir, 'tmp');
   let exe: string | undefined;
   try {
     exe = o.build(dir, o.source);
   } finally {
     for (const [k, v] of Object.entries(env)) {
-      if (v === undefined) delete process.env[k];
-      else process.env[k] = v;
+      if (v === undefined) delete target[k];
+      else target[k] = v;
     }
   }
   if (!exe) throw new Error(`the read log's helper could not be built in ${dir}`);

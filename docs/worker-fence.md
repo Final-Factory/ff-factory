@@ -508,15 +508,22 @@ folder and flags it, refusing nothing. It logs paths and the reading program onl
   (`tmp`) and the task's XML (`task.xml`, kept) are inside it, not the person's `%TEMP%`, and it is checked again after the
   build, before the task names the helper. A file with a second name (a hard link, which has its target's owner and so
   passes the owner check while a user may still write it elsewhere) is refused then too (w7029). The elevated step takes
-  nothing from the person's environment that picks code (w7044 N4): it starts PowerShell and schtasks by their full
-  System32 paths (the folder of the kernel32.dll Node loaded), sets `PSModulePath` to System32's own modules folder for
-  the step and puts it back after (unset, Windows PowerShell 5.1 puts the account's Documents modules first, where a
-  planted `Microsoft.PowerShell.Utility` would hand SYSTEM's build a fake `Add-Type`, measured), and its scripts call
-  .NET (`[IO.Path]::Combine`, `[IO.DirectoryInfo]`) rather than cmdlets such as `Join-Path`. The helper's source and the
-  step's code are the elevated process's own checkout, which the account can write (w7044 N5): w7036 (ff-factory PR
-  #1683) runs the elevated half from an administrator-owned copy instead, and the read-log step joins that route; its
-  code (`scripts/worker/readLogTask.ts`, `machine/readLogNames.ts`, `machine/csHelper.ts`) imports only Node builtins
-  and itself so the copy can carry it with `machine/winReadLog.cs`. Every install and
+  nothing from the person's environment that picks code. An elevated process of a split-token administrator takes the
+  account's `HKCU\Environment`, which any Medium process of the account writes. So the step:
+  - starts PowerShell and schtasks by their full System32 paths, the folder of the kernel32.dll Node loaded (w7044 N4);
+  - gives each of them, and the `Add-Type` build, a whole environment made from that folder alone (`stepEnv`: SystemRoot,
+    PATH of System32's folders, `PSModulePath` of System32's modules, TEMP in the locked folder for the build), never its
+    own. Inherited, the account's `COR_PROFILER_PATH` loaded a planted DLL into the step's PowerShell (measured on BEAST,
+    w7075), and the account's `PSModulePath`, or its Documents modules when unset, handed it a fake `Add-Type`
+    (measured, w7044);
+  - calls .NET in its scripts (`[IO.Path]::Combine`, `[IO.DirectoryInfo]`) rather than cmdlets such as `Join-Path`.
+
+  The step runs in the installer's protected elevated half (w7036, `scripts/worker/elevatedRun.ts`). That half is node and
+  the code from an administrator-only copy whose hashes are checked (`ELEVATED_CODE`, which lists the read log's
+  `readLogTask.ts`, `readLogNames.ts`, `csHelper.ts` and `winReadLog.cs`), with node's own environment allowlisted
+  (`elevate-bootstrap.ps1`). So the helper's source is the checked copy, not the account's checkout. On the warn-only
+  fallback (`FFW_ELEVATED_ROUTE=old`, or a copy that could not be made) it is the checkout's, as before w7036; the step's
+  children still get only `stepEnv`. Every install and
   update re-makes the task in its one administrator prompt (a new helper beside the old one: an update deletes nothing); an
   unattended update asks for that prompt when the task is missing (`readLogTask missing`, the helper heal of w6913), and an
   uninstall removes the task and the folder. One a PC: a second
@@ -948,6 +955,64 @@ biscuit:
 - A socket made inside the same domain still connects (`machine/slotFence.test.ts`).
 - A run under the option reaches X only through its path socket, so its DISPLAY must be in path form,
   `unix:/tmp/.X11-unix/X0`. libxcb does not fall back from the abstract name.
+
+## Per-slot Claude Code home (w5616, every OS)
+
+The warn day's biggest groups (table above) are Claude Code's own writes in `claude/`: `.claude.json`, `policy-limits.json`,
+`sessions`, `shell-snapshots`, `backups`, `session-env`, `plugins`. Every session writes them, so the per-slot fence cannot
+close `claude/` while every slot shares one home. lothsahn chose a home per slot (w5616, on r406: "Give each sandbox slot
+its own Claude Code home; transcripts stay where the portal reads…"), rolled out warn first. It is one code path on every
+OS (lothsahn, w5616: "Make sure every worker change applies to all architectures and except for a slow rollout for safety,
+should eventually be on for all workers"): the rollout ends with `on` for every worker on macOS, Linux and Windows.
+
+- **Where.** `<root>/claude/ff-slots/<slot>` (`slotClaudeDir`, `server/claudeHome.ts`), a slot id being a plain folder
+  name. It sits inside `claude/`, so every fence today already lets a worker write it; the enforce change narrows that to
+  the slot's own.
+- **Transcripts stay where the portal reads them.** The home's `projects` is a relative link to `../../projects`, the
+  shared home's (on a machine with the transcript lock, itself a link to `<root>/transcripts`); on Windows a junction,
+  which needs no privilege and takes an absolute target. The portal, resume, the
+  scrubber and `cliTranscriptPath` read the same folder as before. Landlock and Seatbelt match the resolved path, so
+  `transcriptRules` (`machine/writeLock.ts`) and `ownTranscriptOf` (`server/workerFence.ts`) resolve the link first; a slot
+  home whose link leads elsewhere gets no transcript rules and a log line.
+- **Windows.** A slot home inherits the `(OI)(CI)low` label of `claude` (`machine/lowIntegrity.ts`), as the shared home's
+  files do, so its Low worker writes it. The shared `projects` keeps its own Medium label (the transcript lock,
+  `server/transcriptLabels.ts`), which a junction does not undo. The agent host labels a slot agent's own conversation Low
+  at the shared folder's own path (`ownFiles`), never through the junction, which the Low worker could swap. Proven by
+  `server/transcriptLabels.test.ts` "Windows: a slot's own home" on the Windows CI.
+- **Made by** `ensureSlotHome`: at the daemon's start for every sandbox (`startSlotHomes`, one `slot Claude homes (<mode>):`
+  line naming each slot's state), and before each sandbox agent's launch (`server/launch.ts`), so a slot added later or a
+  link a worker broke is repaired. It carries `settings.json` once (as `carrySettings`: never `enabledPlugins`,
+  `extraKnownMarketplaces` or credential helpers) and relinks `projects`: a link that leads elsewhere (a junction left on
+  a root that moved, or one a worker swapped) is removed without following it, an empty folder is removed, anything else
+  is renamed to `projects.replaced-<time>`, never deleted.
+- **A link is never followed.** The daemon, the agent host and the tools publish run outside every fence, so a slot home
+  (or `ff-slots`) whose real path is not its own place (`slotHomeInPlace`: a link a worker made) is left as it is, logged,
+  never written or filled, and that slot's agents start in the shared home.
+- **Plugins.** The agent tools publish (`worker.ts tools`, `publishAgentTools` `slots`) runs `registerAgents.sh` into each
+  slot home from the same clone, after the shared and Medium folders: about 25 MB a slot (measured on biscuit: ff-agents
+  8.4 MB, the marketplace 13 MB, the directory cache 2.8 MB). Each home gets its own install, not a link to the shared
+  `plugins`, because Claude Code writes there at run time (`known_marketplaces.json`, the directory cache), which a
+  read-only link would refuse once enforced. A slot that fails is a WARNING, not a failed publish.
+- **Who moves.** `agentClaudeEnv` starts a sandbox agent in its slot's home only with `on` and `slotHomeReady`: its plugins
+  installed, every plugin on the shared home's version, and `projects` leading to the shared one. Otherwise the agent
+  starts in the shared home, as before. Medium agents stay in `claude-medium`; the daemon and the usage probe are
+  unchanged.
+- **The switch.** `daemon.json` `slotClaudeHome` (`ops_worker machine_update slot_claude_home`, `install.sh
+  --slot-claude-home`, `install.ps1 -SlotClaudeHome`), read at the daemon's start, which sets `FF_CLAUDE_SLOT_HOMES` for
+  its agent hosts. `warn` makes and fills the homes and moves no agent; `on` moves them; `off` (the default) makes nothing
+  and moves nobody. Every OS takes it.
+- **Filled at once.** The daemon makes the homes at its start, but only an agent tools publish puts their plugins in, and
+  the rollout's publish runs before a settings update: LothDesktop's five homes were made at 19:37:23Z with none (w7070).
+  So `machine_update` with `slot_claude_home warn` or `on` runs the tools publish after a good update
+  (`server/opsWorker.ts` `slotHomeTools`): over the daemon's link the portal sends the tools job and a second
+  `[machine update]` message with its outcome; by ssh the worker's job names the installer's tools form to run once the
+  daemon is online. A tools run that fails is a WARNING; the update stands and the next deploy's publish fills them.
+- **Rollout.** LothDesktop first (lothsahn: "Prototype worker changes in LothDesktop for now."): warn there, then `on`
+  once the warn lines and the homes' plugins were read, by a daemon update and never a restart of LothDesktop itself;
+  then warn and `on` on every other machine, macOS, Linux and Windows alike, until every worker runs `on`. The enforce change (each slot's
+  fence closed to the other slots' homes) is a separate PR with an unattended recovery and lothsahn's go.
+- **Way back.** `slot_claude_home off` and a daemon restart: new agents start in the shared home. The slot homes stay on
+  disk (about 25 MB each) and their transcripts were never in them.
 
 ## Known limits
 

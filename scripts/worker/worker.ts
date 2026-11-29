@@ -18,14 +18,14 @@
 // The machine credential (the `ffm_<id>_…` token the portal issued for this machine) is read from stdin, kept only in
 // <root>/secrets/machine-token (owner-only) and never printed or put on a command line.
 
-import { carrySettings, mediumClaudeDir, movesClaudeHome, workerClaudeDir } from '../../server/claudeHome.ts';
+import { carrySettings, mediumClaudeDir, movesClaudeHome, SLOT_HOMES_CHILD, slotHomeMode, slotHomesIn, workerClaudeDir } from '../../server/claudeHome.ts';
 import { spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { checkMode, checkSteps, readStepsFile, sha256Hex, stepsFromBytes, MAX_STEPS_BYTES, type CheckMode, type ElevatedStep } from './elevatedCheck.ts';
+import { checkMode, MAX_STEPS_BYTES, type ElevatedStep } from './elevatedCheck.ts';
 import { newLinuxCode, swapInLinuxCode } from './linuxCode.ts';
 import { LABEL, MIN_NODE, agentPath, bundle, macControlScript, macProbeScript, macReloadLines, nodeSupport, parseMacProbe, parseWinProbe, plist } from '../../server/machineDeploy.ts';
 import { linuxControlScript, linuxReloadLines, parseUnitShow, systemdUnit, unitFile, unitName, unitPathOf, withUnitPath } from '../../server/machineDeployLinux.ts';
@@ -47,16 +47,16 @@ import { pathWithFirst, pinnedLfsDir, pinnedNode, placePinnedTools, toolsOnlyRoo
 import { leftoverAside, processesNaming, putOldInstallBack, setOldInstallAside } from './reinstallPosix.ts';
 import { helperDrift, helperDriftLine, helperHealSetting, readHealRecord, readHelperBaseline, readUnixHelpers, unityEditors, type HelperHealSetting } from '../../machine/helperBaseline.ts';
 import { dropDaemonJsonBefore, keepDaemonJsonBefore, machineConfigOwnerProblem, readMachineConfigFile, readMachineConfigReport, writeMachineConfigFile } from '../../machine/machineConfig.ts';
-import { convergeDaemonConfig, machineConfigAfter, machineConfigMode, machineConfigPath, machineConfigUpdateLine, workerFenceOf, type MachineConfigConverge, type MachineConfigMode } from '../../shared/machineConfig.ts';
+import { convergeDaemonConfig, machineConfigAfter, machineConfigMode, parseMachineConfig, machineConfigPath, machineConfigUpdateLine, workerFenceOf, type MachineConfigConverge, type MachineConfigMode } from '../../shared/machineConfig.ts';
 import { NODE_GROUP, agentNodeDir, agentNodeExe, ensureAgentNode, ensureDaemonNode, firewallCheckScript, parseFirewallCheck } from '../../server/agentNode.ts';
 import { ensureDaemonPython } from '../../server/daemonPython.ts';
 import { ADMIN_PROBE_PS, aclArgs, adminFromProbe, authorizeIn, authorizedKeysFile, fetchPortalKey, hostnameFallback, keyBlob, parseKeyscan, registerSsh, revokeIn, tailnetNameOf, tailscaleCandidates } from './portalSsh.ts';
 import { isLink, removeLink } from '../../server/fsLink.ts';
 import { ELEVATE_PS, ELEVATE_STRICT_PS } from './elevate.ts';
+import { elevatedFromFile, runElevatedSteps } from './elevatedRun.ts';
+import { elevatedPlan, readElevatedLogs, REFUSED_EXIT as ELEVATED_REFUSED, routeMode, sidFromWhoami } from './elevatedRoute.ts';
 import { clearHealRecord, clearHelperAsk, healNote, helperAskDecision, helperHealDecision, noteHealDeclined, noteHelperDeclined, readHelperAsks, warnHoldsFirewall } from './helperAsks.ts';
-import { elevatedTools, installReadLogTask, removeReadLogTask, systemDirectory, systemRun } from './readLogTask.ts';
 import { READ_LOG_TASK } from '../../machine/readLog.ts';
-import { csHelper } from '../../machine/csHelper.ts';
 
 export const LAYOUT_VERSION = 1;
 export const DEFAULT_REPO = 'https://github.com/Final-Factory/FinalFactory.git';
@@ -1240,7 +1240,32 @@ async function giveRoot(l: Layout, owner: string) {
   if (path.dirname(l.daemon) !== l.root) await giveTo(owner, [l.daemon, l.secrets]);
   // Not through the Dev Drive's junctions (w900: that is the sandboxes' and the seed's whole trees), nor the attached VHDX.
   const skip = (e: string) => e === 'sandboxes' || e === 'devdrive.vhdx' || isLink(path.join(l.root, e));
-  await giveTo(owner, fs.readdirSync(l.root).filter((e) => !skip(e)).map((e) => path.join(l.root, e)));
+  const entries = fs.readdirSync(l.root).filter((e) => !skip(e));
+  await giveTo(owner, entries.filter((e) => e !== path.basename(workerClaudeDir(l.root))).map((e) => path.join(l.root, e)));
+  for (const g of entries.includes(path.basename(workerClaudeDir(l.root))) ? giveList(workerClaudeDir(l.root), [SLOT_HOMES_CHILD, '*']) : []) await giveTo(owner, [g.path], g.recursive);
+}
+
+/**
+ * Review w7005 (w5616): what to give in `dir` without icacls /T ever walking through a link a worker may have made there
+ * (/T follows a junction): `dir` itself, then each entry that is no link, a whole tree; `deeper` names the entries ('*':
+ * every one) to go into a level further instead, as `claude`'s ff-slots and each slot home in it, whose `projects` is a
+ * junction to the shared transcripts. Exported for its test.
+ */
+export function giveList(dir: string, deeper: string[] = []): { path: string; recursive: boolean }[] {
+  const out = [{ path: dir, recursive: false }];
+  for (const e of fs.readdirSync(dir)) {
+    const p = path.join(dir, e);
+    if (isLink(p)) continue;
+    let st: fs.Stats;
+    try {
+      st = fs.statSync(p);
+    } catch {
+      continue; // gone, or nothing stat can read (review w7023: a name a worker made must never fail the install): given nothing
+    }
+    if (deeper.length && (deeper[0] === '*' || deeper[0] === e) && st.isDirectory()) out.push(...giveList(p, deeper.slice(1)));
+    else out.push({ path: p, recursive: true });
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------- the Dev Drive (w900)
@@ -1771,124 +1796,65 @@ async function elevatedSteps(steps: ElevatedStep[], o: { root?: string; timeoutM
   // root: say so rather than start powershell.exe there.
   if (!isWin && !elevated()) throw new Error(`the administrator steps (${steps.map((s) => s.kind).join(', ')}) run only on Windows; this installer never elevates on ${process.platform}`);
   const tag = `${process.pid}-${crypto.randomUUID().slice(0, 8)}`;
-  const log = path.join(os.tmpdir(), `ff-worker-elevated-${tag}.log`);
-  const file = path.join(os.tmpdir(), `ff-worker-elevated-${tag}.json`);
-  // w7032: %TEMP% is writable by every process of this account, so the elevated half takes the file only with the
-  // SHA-256 of these exact bytes, passed on its command line (elevatedCheck.ts).
-  const bytes = Buffer.from(JSON.stringify(steps), 'utf8');
-  if (bytes.length > MAX_STEPS_BYTES) throw new Error(`the administrator steps are ${bytes.length} bytes, over the ${MAX_STEPS_BYTES} the elevated half reads`);
-  fs.writeFileSync(file, bytes, { flag: 'wx' });
-  try {
-    let code = 0;
-    let out = '';
-    if (elevated()) code = await runElevatedSteps(steps, log, { root });
-    else {
-      // Start-Process -Verb RunAs takes one argument string; it reaches PowerShell through the environment, unquoted by no shell.
-      // FFW_ELEVATED_HASH=warn (w7032's recovery, set over the portal's ssh) turns the hash check into a warning.
-      const hashMode = checkMode(process.env.FFW_ELEVATED_HASH, 'enforce');
-      const args = [...process.execArgv, path.join(SRC, 'scripts', 'worker', 'worker.ts'), 'elevated', '--steps', file, '--sha256', sha256Hex(bytes), '--log', log, ...(root ? ['--root', root] : []), ...(hashMode === 'warn' ? ['--hash', 'warn'] : [])];
-      const line = args.map((a) => (/[\s;]/.test(a) ? `"${a}"` : a)).join(' ');
-      // w6665: strict (every install, update and heal since w6913) counts a declined prompt as declined: without -ErrorAction Stop a failed
-      // Start-Process leaves $p null and `exit $p.ExitCode` exits 0 (measured, a missing exe: exit 0), so it looked done.
-      const launch = strict ? ELEVATE_STRICT_PS : ELEVATE_PS;
-      const r = await exec('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', launch], { env: { ...process.env, FFW_NODE: process.execPath, FFW_ARGS: line }, ...(timeoutMs ? { timeoutMs } : {}) });
-      code = r.code ?? 1;
-      out = `${r.stderr}${r.stdout}`;
+  if (elevated()) {
+    // Already elevated (an administrator's ssh update, an elevated PowerShell): this process runs them, from its own code.
+    const log = path.join(os.tmpdir(), `ff-worker-elevated-${tag}.log`);
+    try {
+      const code = await runElevatedSteps(steps, log, root ? { root } : {});
+      const text = fs.existsSync(log) ? fs.readFileSync(log, 'utf8') : '';
+      if (code !== 0) throw new Error(`the administrator step failed (${code}): ${text.trim().slice(-600)}`);
+      return text.trim();
+    } finally {
+      fs.rmSync(log, { force: true });
     }
-    const text = fs.existsSync(log) ? fs.readFileSync(log, 'utf8') : '';
-    if (code !== 0) throw new Error(`the administrator step failed or was declined (${code}): ${(text || out).trim().slice(-600)}`);
-    // w6665: every step writes its log; an empty one under strict means the elevated half never ran.
-    if (strict && !text.trim()) throw new Error(`the administrator step did not run (no log): ${out.trim().slice(-600)}`);
-    return text.trim();
-  } finally {
-    fs.rmSync(file, { force: true });
-    fs.rmSync(log, { force: true });
   }
+  return launchElevated(steps, { tag, ...(root ? { root } : {}), ...(timeoutMs ? { timeoutMs } : {}), strict });
 }
 
 /**
- * `worker.ts elevated` (w7032): the steps file read ONCE, its bytes checked against --sha256 from the command line and
- * parsed from those same bytes, then run. A swapped, edited or oversized file is refused before any step runs.
+ * The elevated launch from a process that is not elevated (one UAC prompt). w7036: by default the protected route
+ * (elevatedRoute.ts): Windows PowerShell from System32 with its program on its command line copies node.exe and the code
+ * into an Administrators-only folder, checks their hashes, and runs them from there. FFW_ELEVATED_ROUTE=old (the
+ * recovery, over the portal's ssh) is the launch before w7036; =enforce refuses what warn-only lets through.
+ * Exported for the Windows job's end-to-end test (elevate.test.ts).
  */
-export async function elevatedFromFile(opts: Record<string, string>): Promise<number> {
-  let got: { steps: ElevatedStep[]; warnings: string[] };
-  try {
-    got = stepsFromBytes(readStepsFile(opts.steps), opts.sha256, checkMode(opts.hash, 'enforce'));
-  } catch (e) {
-    fs.appendFileSync(opts.log, `FAILED: ${(e as Error).message}\n`);
-    return 1;
+export async function launchElevated(steps: ElevatedStep[], o: { tag?: string; root?: string; timeoutMs?: number; strict?: boolean; env?: NodeJS.ProcessEnv } = {}): Promise<string> {
+  const env = o.env ?? process.env;
+  const tag = o.tag ?? `${process.pid}-${crypto.randomUUID().slice(0, 8)}`;
+  const mode = routeMode(env.FFW_ELEVATED_ROUTE);
+  const windowsDir = env.SystemRoot || env.windir || 'C:\\Windows';
+  const userSid = mode === 'old' ? undefined : sidFromWhoami((await exec(path.win32.join(windowsDir, 'System32', 'whoami.exe'), ['/user', '/fo', 'csv', '/nh']).catch(() => ({ stdout: '' }))).stdout);
+  // w7032: %TEMP% is writable by every process of this account, so the elevated half takes a steps file only with the
+  // SHA-256 of these exact bytes, passed on its command line (elevatedCheck.ts).
+  const programFiles = env.ProgramW6432 || env.ProgramFiles || 'C:\\Program Files';
+  const plan = elevatedPlan({ src: SRC, windowsDir, tag, programFiles, tempDir: os.tmpdir(), steps, nodeExe: process.execPath, execArgv: process.execArgv, ...(userSid ? { userSid } : {}), ...(o.root ? { root: o.root } : {}), hashWarn: checkMode(env.FFW_ELEVATED_HASH, 'enforce') === 'warn', mode });
+  for (const w of plan.writes) {
+    if (w.bytes.length > MAX_STEPS_BYTES) throw new Error(`the administrator steps are ${w.bytes.length} bytes, over the ${MAX_STEPS_BYTES} the elevated half reads`);
+    fs.writeFileSync(w.file, w.bytes, { flag: 'wx' });
   }
-  return runElevatedSteps(got.steps, opts.log, { ...(opts.root ? { root: opts.root } : {}), check: checkMode(opts.check, 'warn'), warnings: got.warnings });
-}
-
-/** What the elevated half checks the steps against: this code's own scripts, the shared key file, the root it was given. */
-export const elevatedCheckContext = (root?: string) => ({
-  platform: process.platform,
-  ...(root ? { root } : {}),
-  firewallScript: path.join(SRC, 'scripts', 'worker', 'firewall.ps1'),
-  devDriveScript: devDriveScript(),
-  adminKeysFile: authorizedKeysFile('win32', os.homedir(), true),
-});
-
-/** The elevated half (`worker.ts elevated`): each step in order, its words appended to `log`. Returns an exit code. */
-export async function runElevatedSteps(steps: ElevatedStep[], log: string, o: { root?: string; check?: CheckMode; warnings?: string[] } = {}): Promise<number> {
-  const note = (line: string) => fs.appendFileSync(log, `${line}\n`);
   try {
-    for (const w of o.warnings ?? []) note(w);
-    // w7032: every step's fields, checked before any runs. Warn-only (the lockout rule); --check enforce refuses.
-    const problems = checkSteps(steps, elevatedCheckContext(o.root));
-    if (problems.length && o.check === 'enforce') throw new Error(`refused the administrator steps (w7032): ${problems.join('; ')}`);
-    for (const p of problems) note(`WARNING: administrator step check (w7032, warn only): ${p}`);
-    for (const s of steps) {
-      if (s.kind === 'firewall') {
-        const r = await exec('powershell.exe', [...s.args, '-LogFile', log]);
-        if (r.code !== 0) throw new Error(`firewall.ps1 exited ${r.code}: ${(r.stderr || r.stdout).trim().slice(-400)}`);
-      } else if (s.kind === 'authorize-key') {
-        const r = authorizeIn(s.file, s.line);
-        const acl = await exec('icacls', aclArgs(s.file, true));
-        if (acl.code !== 0) throw new Error(`icacls ${s.file} exited ${acl.code}: ${(acl.stderr || acl.stdout).trim().slice(-300)}`);
-        note(`The portal's ssh key: ${r.changed ? (r.existed ? 'updated in' : 'added to') : 'already in'} ${s.file} (Administrators and SYSTEM only).`);
-        note(`key-existed=${r.existed}`);
-      } else if (s.kind === 'dev-drive') {
-        // devdrive.ps1 prints what it did and ends with FFW-DEVDRIVE {json}; its words go to the log, which the caller reads.
-        const r = await exec('powershell.exe', s.args, { timeoutMs: 30 * 60_000 });
-        note((r.stdout || '').trim());
-        if (r.code !== 0) throw new Error(`devdrive.ps1 exited ${r.code}: ${((r.stdout.split('\n').find((x) => x.startsWith('FAILED:')) ?? r.stderr) || r.stdout).trim().slice(-500)}`);
-      } else if (s.kind === 'read-log-task') {
-        // w6599: the read log's helper, run as SYSTEM from an admin-only folder (scripts/worker/readLogTask.ts).
-        // Warn only, so never fatal: a step that fails says so and the install or update carries on (the daemon then runs
-        // its own child, and the next elevated update tries again). PowerShell and schtasks by their System32 paths, and
-        // PSModulePath System32's modules only (w7044 N4): not pwsh 7's (whose modules Windows PowerShell cannot load: w6599's
-        // CI), and not unset, which puts the account's own Documents modules first, where a planted Add-Type would build SYSTEM's program.
-        const psPath = process.env.PSModulePath;
-        try {
-          const sys = systemDirectory();
-          if (!sys) throw new Error('could not find the System32 folder Windows loaded kernel32.dll from');
-          const tools = elevatedTools(sys);
-          process.env.PSModulePath = tools.modules;
-          const run = systemRun(sys, (cmd, args) => exec(cmd, args));
-          // the helper's source is this elevated process's own (w7008 F2), never a path from the steps file
-          const lines =
-            s.action === 'add'
-              ? await installReadLogTask({ source: path.join(SRC, 'machine', 'winReadLog.cs'), sid: s.sid!, run, build: (dir, source) => csHelper(dir, source, 'ffreadlog', "the read log's elevated helper", note, tools.powershell) })
-              : await removeReadLogTask({ run });
-          for (const x of lines) note(x);
-        } catch (e) {
-          note(`WARNING: the read log's elevated helper (w6599) was not set up: ${(e as Error).message}. The read log stays warn only; the daemon tries its own helper, and the next install or elevated update tries this again.`);
-        } finally {
-          if (psPath !== undefined) process.env.PSModulePath = psPath;
-          else delete process.env.PSModulePath;
-        }
-      } else {
-        note(`The portal's ssh key: removed ${revokeIn(s.file, s.blob)} line(s) from ${s.file}.`);
-      }
-    }
-    return 0;
-  } catch (e) {
-    note(`FAILED: ${(e as Error).message}`);
-    return 1;
+    // w6665: strict (an install_helpers update) counts a declined prompt as declined: without -ErrorAction Stop a failed
+    // Start-Process leaves $p null and `exit $p.ExitCode` exits 0 (measured, a missing exe: exit 0), so it looked done.
+    const launch = o.strict ? ELEVATE_STRICT_PS : ELEVATE_PS;
+    const r = await exec(path.win32.join(windowsDir, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'), ['-NoProfile', '-NonInteractive', '-Command', launch], { env: { ...env, FFW_NODE: plan.exe, FFW_ARGS: plan.argLine }, ...(o.timeoutMs ? { timeoutMs: o.timeoutMs } : {}) });
+    const code = r.code ?? 1;
+    const out = `${r.stderr}${r.stdout}`;
+    // Every log that holds text, the protected folder's first (the account may read it there, not write it).
+    const logs = readElevatedLogs(plan.logs);
+    const text = [...plan.warnings, logs.text].join('\n');
+    if (code === ELEVATED_REFUSED) throw new Error(`the protected elevated launch refused (w7036, FFW_ELEVATED_ROUTE=enforce): ${(text || out).trim().slice(-600)}`);
+    if (code !== 0) throw new Error(`the administrator step failed or was declined (${code}): ${(text || out).trim().slice(-600)}`);
+    // w6665: every step writes its log; an empty one under strict means the elevated half never ran.
+    if (o.strict && !logs.found) throw new Error(`the administrator step did not run (no log): ${out.trim().slice(-600)}`);
+    return text.trim();
+  } finally {
+    for (const w of plan.writes) fs.rmSync(w.file, { force: true });
+    // The old route's log is the account's; the protected one goes with its folder (elevate-bootstrap.ps1, after a day).
+    for (const f of plan.logs) if (!plan.dir || !f.startsWith(plan.dir)) fs.rmSync(f, { force: true });
   }
 }
+
+export { elevatedCheckContext, elevatedFromFile, runElevatedSteps } from './elevatedRun.ts';
 
 /** The portal's key line for this machine and where it goes (w568), or why not (the step is skipped, never fatal). */
 async function portalKeyPlan(o: InstallOptions, home: string): Promise<{ file: string; line: string; admin: boolean } | { skip: string; failed?: true; noSshd?: true }> {
@@ -2357,7 +2323,7 @@ export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'pre
   }
   if (online) {
     // Only an install seen through writes the file (seeding one where there was none), as an update does.
-    if (mc) for (const line of machineConfigWrite(mc.file, mc.converge, JSON.parse(fs.readFileSync(path.join(l.daemon, 'daemon.json'), 'utf8')))) say(line);
+    if (mc) for (const line of await machineConfigWrite(mc.file, mc.converge, JSON.parse(fs.readFileSync(path.join(l.daemon, 'daemon.json'), 'utf8')), o.owner ? { owner: o.owner } : {})) say(line);
     await nightlyTaskCheck(l);
     summary(l, m);
     return true;
@@ -2426,6 +2392,8 @@ export interface UpdateFlags {
   editorGitPackages?: 'off' | 'warn' | 'on';
   /** w5616 (stage 3 of w5544): daemon.json slotFence: warn logs each change in the root folders the per-slot fence would close to every sandbox worker, whoever made it, refusing nothing; on is the enforcing fence (not built yet: the daemon runs it as warn); off (the default) stops the watch. macOS and Linux take effect, any OS writes it (docs/worker-fence.md "Per-slot fence"). */
   slotFence?: 'off' | 'warn' | 'on';
+  /** w5616 (stage 3 of w5544): daemon.json slotClaudeHome: warn makes each sandbox slot's own Claude Code home and has the tools publish fill it, moving no agent; on starts each sandbox agent in its slot's home once it is ready; off (the default) keeps every agent in the shared home. Every OS (docs/worker-fence.md "Per-slot Claude Code home"). */
+  slotClaudeHome?: 'off' | 'warn' | 'on';
   /** w6913: daemon.json helperHeal: on (unset) is the heal, an unattended update that finds the machine off the installer's helper baseline (firewall rules, slot config, the portal's key) makes them again in one administrator prompt, asked again after a decline only when something new is missing; warn only reports, on every update and tools run; off says nothing. */
   helperHeal?: 'off' | 'warn' | 'on';
   /** w6949: daemon.json machineConfig: warn (unset) reports where daemon.json is off the machine config; enforce has every update take the file's chosen keys (docs/machine-config.md). */
@@ -2655,6 +2623,13 @@ export function slotFenceFlag(v: string | undefined): 'off' | 'warn' | 'on' | un
   return v;
 }
 
+/** `--slot-claude-home off|warn|on` (w5616): anything else is refused, never guessed at. Exported for tests. */
+export function slotClaudeHomeFlag(v: string | undefined): 'off' | 'warn' | 'on' | undefined {
+  if (v === undefined) return undefined;
+  if (v !== 'off' && v !== 'warn' && v !== 'on') throw new Error(`--slot-claude-home is off, warn or on, not "${v}"`);
+  return v;
+}
+
 /** `--helper-heal off|warn|on` (w6913): anything else is refused, never guessed at. Exported for tests. */
 export function helperHealFlag(v: string | undefined): 'off' | 'warn' | 'on' | undefined {
   if (v === undefined) return undefined;
@@ -2677,6 +2652,11 @@ export function applyHelperHeal(config: Record<string, unknown>, setting: 'off' 
 /** daemon.json with slotFence set (w5616); every platform. Exported for tests. */
 export function applySlotFence(config: Record<string, unknown>, setting: 'off' | 'warn' | 'on' | undefined): Record<string, unknown> {
   return setting ? { ...config, slotFence: setting } : config;
+}
+
+/** daemon.json with slotClaudeHome set (w5616); every platform. Exported for tests. */
+export function applySlotClaudeHome(config: Record<string, unknown>, setting: 'off' | 'warn' | 'on' | undefined): Record<string, unknown> {
+  return setting ? { ...config, slotClaudeHome: setting } : config;
 }
 
 /** `--runner-priority off|warn|enforce` (w6163): anything else is refused, never guessed at. Exported for tests. */
@@ -2757,7 +2737,7 @@ export function planUpdate(root: string, m: Manifest, config: Record<string, unk
     ...(f.devDriveMaxGB !== undefined ? { devDriveMaxGB: f.devDriveMaxGB } : {}),
     ...(f.devDriveSkip ? { devDriveSkip: f.devDriveSkip } : {}),
     ...(f.moveToDevDrive ? { moveToDevDrive: true, devDrive: 'on' as const } : {}),
-    carry: { ...applyHelperHeal(applySlotFence(applyReadLog(applyEditorGitPackages(applyLiveRunGuard(applyLongRuns(applyHostRestage(applySharedLock(applyRunnerPriority(applyWinCiFirst(applyToolsDiskLock(applyDaemonTmpdirSetting(applyMediumAgentFolders(applyPathFence(applyEditorTmpdir(applyStoreLock(applyTranscriptLock(applyWorkerCaps(applyWorkerFence(config, f.workerFence, platform), f.workerCaps), f.transcriptLock, platform), f.storeLock), f.editorTmpdir, platform), f.pathFence, platform), f.mediumAgentFolders), f.daemonTmpdir), f.toolsDiskLock, platform), f.winCiFirst, platform), f.runnerPriority, platform), f.sharedLock), f.hostRestage), f.longRuns), f.liveRunGuard), f.editorGitPackages), f.readLog), f.slotFence), f.helperHeal), sandboxes: { ...pool, maxSandboxes, maxAgentsPerSandbox, maxUnity } },
+    carry: { ...applyHelperHeal(applySlotClaudeHome(applySlotFence(applyReadLog(applyEditorGitPackages(applyLiveRunGuard(applyLongRuns(applyHostRestage(applySharedLock(applyRunnerPriority(applyWinCiFirst(applyToolsDiskLock(applyDaemonTmpdirSetting(applyMediumAgentFolders(applyPathFence(applyEditorTmpdir(applyStoreLock(applyTranscriptLock(applyWorkerCaps(applyWorkerFence(config, f.workerFence, platform), f.workerCaps), f.transcriptLock, platform), f.storeLock), f.editorTmpdir, platform), f.pathFence, platform), f.mediumAgentFolders), f.daemonTmpdir), f.toolsDiskLock, platform), f.winCiFirst, platform), f.runnerPriority, platform), f.sharedLock), f.hostRestage), f.longRuns), f.liveRunGuard), f.editorGitPackages), f.readLog), f.slotFence), f.slotClaudeHome), f.helperHeal), sandboxes: { ...pool, maxSandboxes, maxAgentsPerSandbox, maxUnity } },
     // A test install stays one through its updates (w1596), by root.json's marker (w7042): a `leftovers: false` the machine
     // config file put in daemon.json is that machine's choice, carried as it is, and turns no clean-up off.
     ...(testInstall ? { noCleanup: true } : {}),
@@ -3136,6 +3116,7 @@ export async function update(root: string, f: UpdateFlags): Promise<boolean> {
   if (f.readLog) say(`read log: ${f.readLog}`);
   if (f.editorGitPackages) say(`editor git packages: ${f.editorGitPackages}`);
   if (f.slotFence) say(`slot fence: ${f.slotFence}`);
+  if (f.slotClaudeHome) say(`slot Claude home: ${f.slotClaudeHome}`);
   if (f.helperHeal) say(`helper heal: ${f.helperHeal}`);
   if (f.machineConfig) say(`machine config: ${f.machineConfig}`);
   // Every prerequisite first (w629), before anything is fetched, stopped or restarted: m5's update over ssh found no
@@ -3186,7 +3167,7 @@ export async function update(root: string, f: UpdateFlags): Promise<boolean> {
   await helperBaselineReport(l, readManifest(l.root) ?? m, helperHealSetting(after.helperHeal));
   // Only an update seen through writes the file: one the put-back undoes leaves it as it was, with the daemon.json kept.
   if (ok) {
-    for (const line of machineConfigWrite(mc.file, mc.converge, after)) say(line);
+    for (const line of await machineConfigWrite(mc.file, mc.converge, after, { trustedSids: taskSid ? [taskSid] : [], ...(owner ? { owner } : {}) })) say(line);
     dropDaemonJsonBefore(configFile);
   }
   machineConfigSay(l);
@@ -3209,12 +3190,14 @@ export async function tools(root: string, ownerFlag?: string): Promise<number> {
   let claude: string | undefined;
   // No readable daemon.json: warn, and treated as a test install, so an unsuffixed root never makes or narrows rules blind.
   let heal: HelperHealSetting = 'warn';
+  let slotHomes: 'off' | 'warn' | 'on' = 'off';
   let testInstall = true;
   // An instance's own Claude Code folder (daemon.json env, w14): its plugins go where its agents look.
   let env: NodeJS.ProcessEnv = process.env;
   try {
-    const j = JSON.parse(fs.readFileSync(path.join(l.daemon, 'daemon.json'), 'utf8')) as { claude?: unknown; env?: unknown; helperHeal?: unknown; leftovers?: unknown };
+    const j = JSON.parse(fs.readFileSync(path.join(l.daemon, 'daemon.json'), 'utf8')) as { claude?: unknown; env?: unknown; helperHeal?: unknown; leftovers?: unknown; slotClaudeHome?: unknown };
     if (typeof j.claude === 'string') claude = j.claude;
+    slotHomes = slotHomeMode(j.slotClaudeHome);
     heal = helperHealSetting(j.helperHeal);
     testInstall = isTestInstall(m, j);
     if (j.env && typeof j.env === 'object') env = { ...process.env, ...(j.env as Record<string, string>) };
@@ -3226,6 +3209,7 @@ export async function tools(root: string, ownerFlag?: string): Promise<number> {
   // w5543: and the Medium agents' own folder (<root>/claude-medium, which no worker fence lets a worker write) gets the same
   // plugins in the same run.
   let medium: string | undefined;
+  let slots: string[] = [];
   if (movesClaudeHome(env)) {
     const dir = workerClaudeDir(l.root);
     fs.mkdirSync(dir, { recursive: true });
@@ -3234,11 +3218,16 @@ export async function tools(root: string, ownerFlag?: string): Promise<number> {
     medium = mediumClaudeDir(l.root);
     fs.mkdirSync(medium, { recursive: true });
     say(`Claude Code's folder for this install's Medium agents: ${medium} (settings.json from ~/.claude: ${carrySettings(path.join(os.homedir(), '.claude'), medium)}).`);
+    // w5616: each sandbox slot's own home the daemon made at its start (daemon.json slotClaudeHome warn or on), filled too.
+    if (slotHomes !== 'off') {
+      slots = slotHomesIn(dir);
+      say(`Sandbox slots' own Claude Code homes (slotClaudeHome ${slotHomes}): ${slots.length ? slots.join(', ') : 'none made yet (the daemon makes them at its start)'}.`);
+    }
   }
   let owner = ownerFlag;
   if (isWin && elevated() && !owner) owner = (await taskUser(m.service))?.owner;
   say(`FF Factory agent tools on ${m.machineId} (${l.root})`);
-  const code = await publishAgentTools(l.root, { exec, say, env, home: os.homedir(), platform: process.platform, ...(owner ? { giveTo: (paths: string[]) => giveTo(owner, paths) } : {}) }, { claude, ...(medium ? { medium } : {}) });
+  const code = await publishAgentTools(l.root, { exec, say, env, home: os.homedir(), platform: process.platform, ...(owner ? { giveTo: (paths: string[]) => giveTo(owner, paths) } : {}) }, { claude, ...(medium ? { medium } : {}), ...(slots.length ? { slots } : {}) });
   // The agents' node at one fixed path (w1742): a WARNING when it cannot be placed, never a failed publish of the plugins.
   if ((await ensureAgentNode(l.root, { exec, say, platform: process.platform })) === 'installed' && owner) {
     await giveTo(owner, [agentNodeDir(l.root)]).catch((e) => say(`WARNING: could not give ${agentNodeDir(l.root)} to ${owner}: ${(e as Error).message}`));
@@ -3378,17 +3367,41 @@ export function machineConfigBeforeLines(mc: { file: string; converge: MachineCo
 
 /**
  * After the update wrote daemon.json, an enforcing run writes the file from it (seeding one where there was none), so a
- * flag this run set is in the file and the next update keeps it. Held or warn: nothing is written. Exported for tests.
+ * flag this run set is in the file and the next update keeps it. Held or warn: nothing is written. The portal section is
+ * the daemon's to write (w7002 enforce): it is read again just before the write, so a person's portal change the restarted
+ * daemon wrote meanwhile is kept, never the one read before the restart (w7002 review P1-1). A file changed since is
+ * checked again first (another account may have written it); one that fails the check is not written. Exported for tests.
  */
-export function machineConfigWrite(file: string, c: MachineConfigConverge, after: Record<string, unknown>): string[] {
+export async function machineConfigWrite(file: string, c: MachineConfigConverge, after: Record<string, unknown>, o: { platform?: NodeJS.Platform; trustedSids?: string[]; ownerCheck?: (file: string) => Promise<string | undefined>; owner?: string } = {}): Promise<string[]> {
   if (c.mode !== 'enforce' || c.held || !c.base) return [];
-  const { config, secretOnly } = machineConfigAfter(c.base, after);
+  let base = c.base;
+  const now = readMachineConfigFile(file);
+  if (now.state === 'unreadable') return [`WARNING: machine config (w6949, enforce): ${file} was not written: it could not be read again before the write (${now.reason.split(/\r?\n/)[0]}).`];
+  if (now.state === 'read') {
+    const p = parseMachineConfig(now.text);
+    if (!('config' in p)) return [`WARNING: machine config (w6949, enforce): ${file} was not written: it changed during the update and does not read now (${p.error}).`];
+    if (JSON.stringify(p.config.portal ?? {}) !== JSON.stringify(base.portal ?? {})) {
+      const problem = await (o.ownerCheck ?? ((f: string) => machineConfigOwnerProblem(f, { platform: o.platform, trustedSids: o.trustedSids })))(file);
+      if (problem) return [`WARNING: machine config (w6949, enforce): ${file} was not written: it changed during the update and is not trusted now (${problem}).`];
+      base = { ...base, portal: p.config.portal };
+    }
+  }
+  const { config, secretOnly } = machineConfigAfter(base, after);
+  let wrote: boolean;
   try {
-    writeMachineConfigFile(file, config);
+    wrote = writeMachineConfigFile(file, config, { always: c.seeded });
   } catch (e) {
     return [`WARNING: machine config (w6949, enforce): ${file} was not written (${(e as Error).message.split(/\r?\n/)[0]}); daemon.json stays as the update wrote it.`];
   }
-  const out = [`Machine config (w6949, enforce): ${file} written from daemon.json as the update left it.`];
+  const out = [wrote ? `Machine config (w6949, enforce): ${file} written from daemon.json as the update left it.` : `Machine config (w6949, enforce): ${file} already holds daemon.json as the update left it; not rewritten.`];
+  // w7002 re-review P1-A: a file an elevated run writes is Administrators' and %ProgramData%'s Users have read and add-file
+  // there, no delete-child (measured on BEAST), so the daemon could never replace it with a person's portal change: the
+  // task's user gets it, and Modify on it, as giveTo does for the rest of what an elevated run makes.
+  if (o.owner && (o.platform ?? process.platform) === 'win32') {
+    const r = await exec('icacls', [file, '/setowner', o.owner, '/C', '/Q']);
+    const g = r.code === 0 ? await exec('icacls', [file, '/grant', `${o.owner}:(M)`, '/C', '/Q']) : r;
+    if (g.code !== 0) out.push(`WARNING: machine config (w7002): ${file} could not be given to ${o.owner} (${(g.stderr || g.stdout).trim().split(/\r?\n/)[0]}), so its daemon cannot write the portal's values into it.`);
+  }
   if (secretOnly.length) out.push(`Machine config (w6949): ${secretOnly.join(', ')} hold(s) a secret-looking key, so they stay in daemon.json only (secrets never go in the file).`);
   return out;
 }
@@ -3991,6 +4004,12 @@ const USAGE = `node scripts/worker/worker.ts <install|update|reinstall|uninstall
              the per-slot fence would close to every sandbox worker, whoever made it, and refuses nothing; on is the enforcing fence, not built yet, so the daemon runs it as warn; off,
              the default and the way back, stops the watch; daemon.json slotFence; send on only with a person's go;
              default: as daemon.json has it, off if it has none)
+            [--slot-claude-home off|warn|on] (w5616, every OS: warn makes each sandbox slot's own Claude
+             Code home (<root>/claude/ff-slots/<slot>, its projects a link to the shared transcripts) and has the agent tools publish install the
+             plugins into it, moving no agent; on starts each sandbox agent in its slot's home once that home's plugins match the shared home's,
+             else in the shared home as before; off, the default and the way back, starts every sandbox agent in the shared home; daemon.json
+             slotClaudeHome; send on only after warn shows each slot ready;
+             default: as daemon.json has it, off if it has none)
             [--helper-heal off|warn|on] (w6913, Windows: warn reports where the machine is off the installer's helper baseline
              (firewall rules with the agent node tailnet only, the slot config, the portal's key where an sshd runs) and changes nothing;
              on (the default) is the heal: an unattended update that finds it off makes them again in one administrator prompt on
@@ -4128,6 +4147,7 @@ export async function main(argv = process.argv.slice(2)) {
     const readLog = flags.has('read-log') ? readLogFlag('') : readLogFlag(opts['read-log']);
     const editorGitPackages = flags.has('editor-git-packages') ? editorGitPackagesFlag('') : editorGitPackagesFlag(opts['editor-git-packages']);
     const slotFence = flags.has('slot-fence') ? slotFenceFlag('') : slotFenceFlag(opts['slot-fence']);
+    const slotClaudeHome = flags.has('slot-claude-home') ? slotClaudeHomeFlag('') : slotClaudeHomeFlag(opts['slot-claude-home']);
     const helperHeal = flags.has('helper-heal') ? helperHealFlag('') : helperHealFlag(opts['helper-heal']);
     const machineConfig = flags.has('machine-config') ? machineConfigFlag('') : machineConfigFlag(opts['machine-config']);
     // w6665: the helpers it adds are Windows' (firewall groups, player-slot file, administrators_authorized_keys).
@@ -4159,6 +4179,7 @@ export async function main(argv = process.argv.slice(2)) {
       ...(readLog ? { readLog } : {}),
       ...(editorGitPackages ? { editorGitPackages } : {}),
       ...(slotFence ? { slotFence } : {}),
+      ...(slotClaudeHome ? { slotClaudeHome } : {}),
       ...(helperHeal ? { helperHeal } : {}),
       ...(machineConfig ? { machineConfig } : {}),
       ...devDriveFlags(opts, flags),

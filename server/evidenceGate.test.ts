@@ -5,7 +5,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 
 type PlatformPath = typeof path.posix;
-import { evidenceGated, installPythonShim, evidencePython, evidenceVerdict, fetchHudData, findPrEvidence, portalPrEvidence, type GitRun } from '../machine/evidenceGate.ts';
+import { evidenceGated, installPythonShim, trustedGh, useDaemonGh, evidencePython, evidenceVerdict, fetchHudData, findPrEvidence, portalPrEvidence, type GitRun } from '../machine/evidenceGate.ts';
 import { prMain, type PrDeps, type Ran } from '../machine/prFlow.ts';
 import { ghMerge } from './blockerWatch.ts';
 import { checkShell, type EvidenceResolver } from './guard.ts';
@@ -437,4 +437,16 @@ test('w5836: a python shim runs python3 where a macOS or Linux machine has only 
   assert.equal(installPythonShim(bin, `${bin}:${usr}`, 'linux', only), 'removed');
   assert.ok(!fs.existsSync(path.join(bin, 'python')));
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('w7004 step 4: trustedGh is the daemon\'s pinned gh once the daemon names it, and PATH\'s otherwise', () => {
+  const before = trustedGh('V:\\nowhere', 'V:\\nowhere\\daemon');
+  try {
+    useDaemonGh('V:\\ffw\\tools\\gh\\bin\\gh.exe');
+    assert.equal(trustedGh(), 'V:\\ffw\\tools\\gh\\bin\\gh.exe');
+    assert.equal(trustedGh('V:\\nowhere', 'V:\\nowhere\\daemon'), 'V:\\ffw\\tools\\gh\\bin\\gh.exe');
+  } finally {
+    useDaemonGh(undefined);
+  }
+  assert.equal(trustedGh('V:\\nowhere', 'V:\\nowhere\\daemon'), before, 'unset again: PATH as before');
 });

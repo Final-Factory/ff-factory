@@ -173,6 +173,8 @@ export interface LinkUpdateFlags {
   helperHeal?: 'off' | 'warn' | 'on';
   /** w6949: daemon.json `machineConfig`, warn (the default) or enforce: whether every update takes this machine's config file's chosen keys over daemon.json (docs/machine-config.md); enforce only with a person's go; unset: carried. */
   machineConfig?: 'warn' | 'enforce';
+  /** w5616: daemon.json `slotClaudeHome`, off (the default), warn or on: each sandbox slot's own Claude Code home, every OS; warn makes the homes and fills them, moving no agent; on starts each sandbox agent in its slot's home once it is ready; unset: carried. A daemon that predates it ignores it. */
+  slotClaudeHome?: 'off' | 'warn' | 'on';
 }
 
 /**
@@ -223,6 +225,12 @@ export type SignalName = 'turnEnd' | 'permission' | 'result' | 'ended' | 'rateLi
 export const MAIN_CLONE_NO_AGENTS = "a machine's main clone takes no agents (w536): give a sandbox";
 
 export type ToDaemon =
+  /**
+   * w7002, enforce: the portal's values for the machine config file's portal section (a person changed them on the portal,
+   * or the file leaves them out); null takes a key out. The daemon writes them only into a file its last trust check
+   * trusted (machine/machineConfig.ts writeMachineConfigPortal) and sends its report again. An older daemon ignores it.
+   */
+  | { type: 'machine_config_portal'; values: Record<string, unknown>; seq?: number }
   /**
    * First message after connecting: the portal's sessions on this machine and where their transcripts end.
    * `maxSessions` (its name kept so an older daemon still reads it, w536): the machine's agent cap, which the daemon
@@ -509,7 +517,7 @@ export type FromDaemon =
   | { type: 'runner_hold'; report: RunnerHoldReport | null }
   /** Its worker write fence's state, at welcome and when it changes (w5555): a failed one holds its sandbox workers. */
   | { type: 'worker_fence'; fence: WorkerFenceReport }
-  /** w7002: its machine config report again (as the hello's info.machineConfig), once its trust check is done. */
+  /** w7002: its machine config report again (as the hello's info.machineConfig), once its trust check is done; w7038: and when it changed since the last one sent. */
   | { type: 'machine_config'; machineConfig: MachineConfigReport }
   /** The session's current record (the daemon's AgentSession changed it). */
   | { type: 'session'; info: SessionInfo; live: boolean }

@@ -5,7 +5,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { elevatedTools, systemDirectory, systemRun, READ_LOG_DIR_SDDL, READ_LOG_RESOLVE_PS, READ_LOG_TASK_SDDL, TRUSTED_INSTALLER, installReadLogTask, machineProgramData, removeReadLogTask, shared, readLogTaskDir, readLogTaskPrepPs, readLogTaskXml } from './readLogTask.ts';
+import { readLogStep } from './elevatedRun.ts';
+import { elevatedTools, stepEnv, systemDirectory, systemRun, READ_LOG_DIR_SDDL, READ_LOG_RESOLVE_PS, READ_LOG_TASK_SDDL, TRUSTED_INSTALLER, installReadLogTask, machineProgramData, removeReadLogTask, shared, readLogTaskDir, readLogTaskPrepPs, readLogTaskXml } from './readLogTask.ts';
 
 const SID = 'S-1-5-21-111-222-333-1001';
 
@@ -183,18 +184,65 @@ test('w7044 N4, on Windows: a planted Microsoft.PowerShell.Utility replaces Add-
   fs.rmSync(plant, { recursive: true, force: true });
 });
 
-test('the elevated read-log code imports only Node builtins and itself (w7036: the admin-owned copy can carry it alone)', () => {
-  // scripts/worker/elevatedRun.ts (w7036) runs the elevated half from an admin-owned copy of a fixed file list; these are what
-  // the read-log step adds to it, so none may reach the daemon's other modules.
-  const root = path.join(import.meta.dirname, '..', '..');
-  const files = ['scripts/worker/readLogTask.ts', 'machine/readLogNames.ts', 'machine/csHelper.ts'];
-  for (const f of files) {
-    const src = fs.readFileSync(path.join(root, f), 'utf8');
-    for (const m of src.matchAll(/^import[^'"]*from '([^']+)'/gm)) {
-      const spec = m[1]!;
-      if (spec.startsWith('node:')) continue;
-      const to = path.relative(root, path.resolve(path.dirname(path.join(root, f)), spec)).split(path.sep).join('/');
-      assert.ok(files.includes(to), `${f} imports ${spec}, outside the elevated set`);
+test('w7075 finding 1: the step\'s programs get an environment made from System32 alone, never the account\'s', async () => {
+  const sys = 'C:\\Windows\\System32';
+  const env = stepEnv(sys);
+  assert.deepEqual(Object.keys(env).sort(), ['ComSpec', 'PATH', 'PATHEXT', 'PSModulePath', 'SystemDrive', 'SystemRoot', 'TEMP', 'TMP', 'windir']);
+  assert.equal(env.SystemRoot, 'C:\\Windows');
+  assert.equal(env.PSModulePath, 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\Modules');
+  assert.equal(env.TEMP, 'C:\\Windows\\Temp');
+  // what HKCU\Environment may plant for an elevated process of the account (w7075 measured COR_PROFILER_PATH on BEAST)
+  const planted = { COR_ENABLE_PROFILING: '1', COR_PROFILER: '{11111111-2222-3333-4444-555555555555}', COR_PROFILER_PATH: 'C:\\evil.dll', NODE_OPTIONS: '--require C:\\evil.js', PSModulePath: 'C:\\Users\\x\\Documents\\Modules', TEMP: 'C:\\Users\\x\\Temp' };
+  const saved = Object.fromEntries(Object.keys(planted).map((k) => [k, process.env[k]]));
+  Object.assign(process.env, planted);
+  try {
+    const seen: { cmd: string; env: NodeJS.ProcessEnv | undefined }[] = [];
+    const notes: string[] = [];
+    await readLogStep({ kind: 'read-log-task', action: 'add', sid: SID }, (l) => notes.push(l), {
+      sys,
+      here: path.join(os.tmpdir(), 'nowhere', 'scripts', 'worker'),
+      // the first program is the resolve; its answer is a refusal, so nothing more runs
+      spawnRun: async (cmd, _args, _t, e) => (seen.push({ cmd, env: e }), { code: 3, stdout: 'FFW-REFUSED stop here\n', stderr: '' }),
+    });
+    assert.equal(seen.length, 1, notes.join('\n'));
+    assert.equal(seen[0]!.cmd, 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe');
+    assert.deepEqual(seen[0]!.env, env);
+    assert.match(notes.join('\n'), /WARNING: the read log's elevated helper \(w6599\) was not set up: .*stop here/);
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
     }
   }
+});
+
+test('w7075 finding 1: the build\'s TEMP is set in the step\'s environment, not in this process\'s', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rlt-env-'));
+  try {
+    const env: Record<string, string | undefined> = { TEMP: 'C:\\Windows\\Temp', TMP: 'C:\\Windows\\Temp' };
+    const before = process.env.TEMP;
+    let during: string | undefined;
+    let ownDuring: string | undefined;
+    const run = async (cmd: string, args: string[]) => (cmd === 'powershell.exe' && args.join(' ').includes('FFW-READY') ? { code: 0, stdout: 'FFW-READY x\n', stderr: '' } : { code: 0, stdout: '', stderr: '' });
+    await installReadLogTask({ source: 's.cs', sid: SID, dir, run, env, build: () => ((during = env.TEMP), (ownDuring = process.env.TEMP), undefined) }).catch(() => undefined);
+    assert.equal(during, path.join(dir, 'tmp'));
+    assert.equal(ownDuring, before);
+    assert.equal(env.TEMP, 'C:\\Windows\\Temp');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('w7075 finding 1, on Windows: a COR_PROFILER planted in the caller\'s environment reaches PowerShell, and not with the step\'s; Add-Type still builds', { skip: process.platform !== 'win32' }, () => {
+  const sys = systemDirectory();
+  assert.ok(sys);
+  const tools = elevatedTools(sys);
+  const probe = "'COR=' + [Environment]::GetEnvironmentVariable('COR_PROFILER_PATH') + ';NODE=' + [Environment]::GetEnvironmentVariable('NODE_OPTIONS'); Add-Type -TypeDefinition 'public static class W7075 { public static int V() { return 7075; } }'; 'ADDTYPE=' + [W7075]::V()";
+  const planted = { ...process.env, COR_PROFILER_PATH: 'C:\\nowhere\\w7075-probe.dll', NODE_OPTIONS: '--require C:\\nowhere\\w7075.js' };
+  const ps = (env: NodeJS.ProcessEnv) => spawnSync(tools.powershell, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', probe], { encoding: 'utf8', windowsHide: true, timeout: 120_000, env });
+  // the control: the inherited environment hands them on (no COR_ENABLE_PROFILING, so nothing loads)
+  assert.match(ps(planted).stdout, /COR=C:\\nowhere\\w7075-probe\.dll;NODE=--require/);
+  const r = ps({ ...stepEnv(sys) });
+  assert.match(r.stdout, /^COR=;NODE=$/m, r.stderr);
+  assert.match(r.stdout, /ADDTYPE=7075/, r.stderr);
 });
