@@ -30,7 +30,8 @@ possible"): what is not sizing here is the same code on every worker, on every O
    3. keeps the daemon.json it replaced as `daemon.json.machine-config-before` beside it (the recovery, below);
    4. after it wrote daemon.json, writes the file from it (`machineConfigAfter`), so a flag lands in the file and the
       next update keeps it. Where there was no file it seeds one from daemon.json as it is, so turning it on changes
-      nothing.
+      nothing. A file that already holds those bytes is left alone, so its modified time says when a value last changed
+      (w7038).
 
    The portal's section (its record, NO_TIMED_RUNS/NO_PLAYERS) is still only reported: the portal does not take its
    values from the file yet (w7002, "The portal's values" below). The install test in `machine/machineConfigEnforce.test.ts` rebuilds a machine's daemon.json
@@ -195,7 +196,9 @@ own daemon.json (`daemonJson`) has no key outside them.
 - **The daemon's hello** carries `info.machineConfig` (`MachineConfigReport`). It has the file's state (`ok`, `missing`,
   `unreadable` or `refused`), the daemon.json keys that are off the config with both values, any daemon.json keys no
   list knows, and the config's portal section and holds for the portal to compare. The portal keeps it within bounds
-  (`sanitizeMachineConfigReport`).
+  (`sanitizeMachineConfigReport`). The update writes the file after the new daemon is up, so the daemon looks again every minute and sends
+  the report (`machine_config`) when it changed since the last one sent (w7038: list_machines had said "no config file yet"
+  until the next reconnect).
 - **list_machines** shows `machine config (w6949, warn only): ...`. The line names:
   - a missing or bad file;
   - where daemon.json or the portal is off the config;

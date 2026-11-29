@@ -314,7 +314,7 @@ function PlaceHead({ glance: g, title, unused, free, unity, sub, active, hint, o
   );
 }
 
-function SandboxItem({ sb, me, call, now, sel, variant, go }: { sb: FleetSandbox; me?: UserInfo; call?: SlotCall; now: number; sel: FleetSelection; variant: Variant; go: (r: Route) => void }) {
+function SandboxItem({ sb, me, call, now, sel, variant, go, light }: { sb: FleetSandbox; me?: UserInfo; call?: SlotCall; now: number; sel: FleetSelection; variant: Variant; go: (r: Route) => void; light?: boolean }) {
   const placeGlance = machineSandboxGlance(sb.machineSandbox!, sb.agents.live);
   // A worker here waits on you (w1430): the slot says "Asked you", quietly, with no badge (w1521: "Needs you" and its badge are a
   // permission's, which placeGlance already says), unless something more urgent (a permission, a blocked editor, a failure)
@@ -333,7 +333,7 @@ function SandboxItem({ sb, me, call, now, sel, variant, go }: { sb: FleetSandbox
       title={title}
       unused={free}
       free={free}
-      unity={sb.status === 'ready' ? { tone: unityTone(sb.unity), label: unityLabel[sb.unity] } : undefined}
+      unity={sb.status === 'ready' && !light ? { tone: unityTone(sb.unity), label: unityLabel[sb.unity] } : undefined}
       sub={
         <>
           {!free && (
@@ -347,11 +347,12 @@ function SandboxItem({ sb, me, call, now, sel, variant, go }: { sb: FleetSandbox
                   </span>
                 </>
               )}
-              {' · '}
+              {sb.branch && ' · '}
             </>
           )}
-          <span className="mono fl-branch">{sb.branch}</span>
-          {variant === 'board' && sb.status === 'ready' && !unityAbout && <span className={`tone-${unityTone(sb.unity)}`}> · {unityLabel[sb.unity]}</span>}
+          {/* w6993: a light agent folder has no branch and no editor: no empty field between two dots, no "Unity off". */}
+          {sb.branch && <span className="mono fl-branch">{sb.branch}</span>}
+          {variant === 'board' && sb.status === 'ready' && !unityAbout && !light && <span className={`tone-${unityTone(sb.unity)}`}>{sb.branch || !free ? ' · ' : ''}{unityLabel[sb.unity]}</span>}
         </>
       }
       active={sel.sandbox === sb.key && !sel.sessionId}
@@ -410,7 +411,7 @@ function Places({ c, viewer, now, sel, variant, go, onNewSandbox }: { c: FleetCo
             Light agent folders
           </div>
           {c.lights.map((sb) => (
-            <SandboxItem key={sb.key} sb={sb} me={viewer.me} call={callOf(sb)} now={now} sel={sel} variant={variant} go={go} />
+            <SandboxItem key={sb.key} sb={sb} me={viewer.me} call={callOf(sb)} now={now} sel={sel} variant={variant} go={go} light />
           ))}
         </div>
       )}

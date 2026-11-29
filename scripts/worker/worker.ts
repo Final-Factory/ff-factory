@@ -3295,12 +3295,13 @@ export function machineConfigBeforeLines(mc: { file: string; converge: MachineCo
 export function machineConfigWrite(file: string, c: MachineConfigConverge, after: Record<string, unknown>): string[] {
   if (c.mode !== 'enforce' || c.held || !c.base) return [];
   const { config, secretOnly } = machineConfigAfter(c.base, after);
+  let wrote: boolean;
   try {
-    writeMachineConfigFile(file, config);
+    wrote = writeMachineConfigFile(file, config, { always: c.seeded });
   } catch (e) {
     return [`WARNING: machine config (w6949, enforce): ${file} was not written (${(e as Error).message.split(/\r?\n/)[0]}); daemon.json stays as the update wrote it.`];
   }
-  const out = [`Machine config (w6949, enforce): ${file} written from daemon.json as the update left it.`];
+  const out = [wrote ? `Machine config (w6949, enforce): ${file} written from daemon.json as the update left it.` : `Machine config (w6949, enforce): ${file} already holds daemon.json as the update left it; not rewritten.`];
   if (secretOnly.length) out.push(`Machine config (w6949): ${secretOnly.join(', ')} hold(s) a secret-looking key, so they stay in daemon.json only (secrets never go in the file).`);
   return out;
 }

@@ -1844,6 +1844,10 @@ takes such work".
     stopped, asking, or has a check-in or queued message ahead still holds the folder (`leftLightFolder`).
   - `"off"` is today's rule without the line: the recovery switch.
 
+  A released worker resumes in its own folder (`seat`) only while it is the folder it left: never one the sweep is
+  deleting (`dropping`), whose files would go with it, and never one made after the worker was released
+  (`madeAfter`: the same id reused for another worker). Either way it gets a new folder of its own.
+
   Tests: `server/lightFolders.test.ts` (w6993) and `server/appConfig.test.ts`.
 - Tests: `server/lightFolders.test.ts` (the store, the refusal, a real daemon and portal, counting, the Capacity line,
   the move on resume, the sweep).

@@ -201,6 +201,7 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // only to a daemon whose hello offered moveRescue (canMoveRescue), so an older daemon never gets one (the move then goes on
 // with no rescue, journalled at "warn"), and an older portal never sends it. Its optional `branch` (the w7016 review, H1) came
 // before any daemon ran it.
+// w7038 (no change): the daemon sends w7002's 'machine_config' also when its report changed since the last one sent.
 const DECIDED = { protocol: 9, fingerprint: '208325c7d70e8903' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
