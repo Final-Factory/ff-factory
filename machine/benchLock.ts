@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { BenchLock, BenchPriority, BenchQueueReport, CrashHoldMark, NoTimedRuns, TimedAskMark } from '../shared/types.ts';
 import type { TimedAskState } from '../server/timedAsk.ts';
+import { pidAlive } from './pids.ts';
 import { benchQueueDir, queueTickets, type QueueTicket } from './benchQueue.ts';
 import type { PassedMark } from './benchRaise.ts';
 
@@ -25,15 +26,8 @@ export const legacyBenchLockDir = (root: string) => path.join(root, 'tmp', 'benc
  */
 export const BENCH_LOCK_STALE_MS = 40 * 60_000;
 
-/** Whether a process lives (EPERM: it does, someone else's); node's signal 0 checks a native pid on Windows too. */
-export function pidAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    return (e as NodeJS.ErrnoException).code === 'EPERM';
-  }
-}
+/** Whether a process lives: machine/pids.ts (w7132: one copy, beside the before-boot rule every lock reader needs). */
+export { pidAlive };
 
 /** The bench lock under the worker root while a run holds it, or undefined (free, stale, or no worker root). */
 export function readBenchLock(root: string | undefined, now: number = Date.now(), alive: (pid: number) => boolean = pidAlive): BenchLock | undefined {

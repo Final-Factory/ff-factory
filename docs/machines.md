@@ -2276,6 +2276,17 @@ fewest agent slots. On a worker computer the daemon (`machine/timedRunner.ts` `w
   `scripts/nightly/player_slots.py` lease rules), the only folders whose firewall rules exist. The run leases them for its
   turn and marks `slot.json` with a fingerprint no build has (`linkInto`), so `player_slots.py` refills the slot at that
   sandbox's next launch.
+- **A power cut leaves nothing that holds a slot or the bench** (w7132, lothlaptop 2026-11-29: four leases from runs a power
+  cut killed held slot1 for 12 h, two of their pids answering EPERM after the reboot). A lease, a bench ticket or a long run's
+  record of this host written before its last boot (`os.uptime`, the clock the daemon's hello sends as `bootedAt`) is dead
+  (`lockDeadSinceBoot` in machine/pids.ts): every holder ended with the boot, so a pid that answers now is another
+  process's. EPERM still means a process with that pid runs (Windows: OpenProcess refused access; macOS and Linux: another
+  user's), so it counts for a lock written after the boot. Only one written within 10 minutes before the boot (a clock
+  stepped forward since) is kept, and only while its pid runs as one the daemon may signal. A slot's earlier fill is kept
+  only when it finished after the boot and its files are still the build folder's (the same file, or a copy written after
+  it); a fill from before the boot (that power cut left slot1-0's files the right sizes and all zeros, its marker still
+  `ready`) is laid out again. A player folder that fails the launch check is laid out again from the cache once, then
+  checked again (`launchCheck`, `refillSlot`). Only the build folder and `<slot>/player` are removed for it.
 - **Checked by content before it runs** (w5574, from w5542's audit): those folders and the piece cache are in the worker
   root, so a worker could leave a file of the same size there. A build is kept from an earlier run, and a leg's player
   starts, only while its folder holds exactly the order's files, each piece hashing to the SHA-256 the order names, and
