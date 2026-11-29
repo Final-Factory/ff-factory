@@ -15,7 +15,7 @@ import { workerToolCacheEnv } from './sharedCaches.ts';
  * Traced from: Unity and Windows (the system variables below), the game repo's editor code (every
  * `Environment.GetEnvironmentVariable` under Assets: FF_WORKER_ROOT, FF_TEST_HISTORY, UNITY_JOBS_NATIVE_LEAK_DETECTION_MODE,
  * TEMP, PATH, HOME, USER; the rest are batch, CI or player variables a daemon never sets), and com.coplaydev.unity-mcp's
- * (UNITY_MCP_*, the telemetry switches, PATH, SystemRoot, ProgramFiles).
+ * (its UNITY_MCP_ switches, named in SWITCHES; the telemetry switches, PATH, SystemRoot, ProgramFiles).
  */
 
 /** Windows' own variables: the loader, the shell, the profile and the processor, none of them a credential. */
@@ -32,17 +32,22 @@ const WINDOWS = [
 /** The worker root's folders (daemon.ts rootEnv): paths only. Unity reads UPM_CACHE_ROOT and ASSETSTORE_CACHE_PATH. */
 const ROOT = ['FF_WORKER_ROOT', 'FF_PLAYER_SLOT_ROOT', 'UV_CACHE_DIR', 'UV_TOOL_DIR', 'UV_TOOL_BIN_DIR', 'FF_DETERMINISM_AUDIT_DIR', 'FF_GAME_DATA_DIR', 'FF_PLAYER_HOME', 'CARGO_HOME', ...Object.keys(workerToolCacheEnv('/', 'win32'))];
 
-/** Switches the bridge and the game's editor scripts read. */
-const SWITCHES = ['FF_TEST_HISTORY', 'UNITY_JOBS_NATIVE_LEAK_DETECTION_MODE', 'DISABLE_TELEMETRY', 'MCP_DISABLE_TELEMETRY'];
-const PREFIXES = ['UNITY_MCP_'];
+/**
+ * Switches the bridge and the game's editor scripts read. w6991: the bridge's own names one by one, not a `UNITY_MCP_`
+ * prefix (any name under it passed, a short secret too): every `UNITY_MCP_*` that com.coplaydev.unity-mcp v10.3.0
+ * (the game's packages-lock.json pin) reads (Editor/Helpers/TelemetryHelper.cs, Services/HttpAutoStartHandler.cs, Services/McpEditorShutdownCleanup.cs,
+ * Services/Transport/Transports/StdioBridgeHost.cs) and the game's editor scripts' UNITY_MCP_STATUS_DIR. A name a newer
+ * bridge adds is left out and named in the start line; an editor that does not come up without it falls back.
+ */
+const SWITCHES = [
+  'FF_TEST_HISTORY', 'UNITY_JOBS_NATIVE_LEAK_DETECTION_MODE', 'DISABLE_TELEMETRY', 'MCP_DISABLE_TELEMETRY',
+  'UNITY_MCP_STATUS_DIR', 'UNITY_MCP_ALLOW_BATCH', 'UNITY_MCP_DISABLE_TELEMETRY', 'UNITY_MCP_STDIO_COMMAND_TIMEOUT_MS',
+];
 
 /** Every name a fenced editor may get from the daemon's environment, upper-cased (Windows' names are case-insensitive). */
 export const FENCED_EDITOR_ENV_ALLOW: ReadonlySet<string> = new Set([...WINDOWS, ...ROOT, ...SWITCHES].map((n) => n.toUpperCase()));
 
-const allowed = (name: string) => {
-  const n = name.toUpperCase();
-  return FENCED_EDITOR_ENV_ALLOW.has(n) || PREFIXES.some((p) => n.startsWith(p));
-};
+const allowed = (name: string) => FENCED_EDITOR_ENV_ALLOW.has(name.toUpperCase());
 
 export interface FencedEditorEnv {
   /** The environment to start the editor with. */
