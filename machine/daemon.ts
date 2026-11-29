@@ -45,12 +45,13 @@ import { DaemonWrites, SlotCaches, asDaemonWrite, idleForRefresh, inFolder, with
 import { makeSharedLockDirs } from './sharedLockPaths.ts';
 import { lockIn } from './lockIn.ts';
 import { playersRpcHandlers, processStartTimes } from './playersBroker.ts';
+import { bootAnchorFile, bootedAtMs, initBootAnchor } from './pids.ts';
 import { brokerLauncher } from './playersLaunch.ts';
 import { longRunsRpcHandlers, longRunsSetting } from './longRuns.ts';
 import { playerFenceFor, type PlayerFence } from './playerFence.ts';
 import { enforcedShimDir, guardOldShimBin, guardShimModes, pathFenceLine, pathFenceMode, readyShimDir, shimDirFor, shimQuarantineDir, unlinkShimBinLink, watchShimBin, retryShimWrite, type ShimModeGuard } from './pathFence.ts';
 import { isSlotRepo } from './slotRepo.ts';
-import { HANG_WATCH, HOST_PROTOCOL, HostedSession, hostFolders, hostStartedAt, hostStartedAtAsync, hostLook, hostNodeArgs, hostPlace, hostsDir, hostsWithPathDir, hostsWithoutTranscripts, pidAlive, readHostState, restageModeOf } from './agentHost.ts';
+import { HANG_WATCH, HOST_PROTOCOL, HostedSession, hostFolders, hostStartedAt, hostStartedAtAsync, hostLook, hostNodeArgs, hostPlace, hostsDir, hostsWithPathDir, hostsWithoutTranscripts, pidAlive, readHostState, restageModeOf, takeSignalPos } from './agentHost.ts';
 import { capsModeOf, jobHelper } from './workerCaps.ts';
 import { junctionRmSignalLine } from '../server/junctionRmWarn.ts';
 import { SelfUpdater, readJson as readJsonFile, type PublishedOrigin } from './selfUpdate.ts';
@@ -1770,7 +1771,9 @@ export class Daemon {
         // w6266: the junction rm warning's line is kept in daemon.log (the host's own log goes with its folder).
         const jl = name === 'junctionRm' ? junctionRmSignalLine(arg) : undefined;
         if (jl) log(jl);
-        this.out({ type: 'signal', name, sessionId: s.info.id, arg: name === 'permission' ? undefined : arg, ...(meta?.compaction ? { meta: { compaction: meta.compaction } } : {}) });
+        // w7104: where an agent host's signal came from, so the portal drops one the next daemon reads again.
+        const pos = takeSignalPos(s, name);
+        this.out({ type: 'signal', name, sessionId: s.info.id, arg: name === 'permission' ? undefined : arg, ...(meta?.compaction ? { meta: { compaction: meta.compaction } } : {}), ...(pos ? { pos } : {}) });
         this.awake();
       });
     }
@@ -2522,6 +2525,8 @@ export class Daemon {
     } catch (e) {
       log(`agent hosts: could not look for them: ${(e as Error).message}`);
     }
+    // w7132: this boot's earliest boot time, kept across daemon restarts, for the before-boot rule of the lock readers (pids.ts).
+    if (this.cfg.root) initBootAnchor(bootAnchorFile(this.cfg.root));
     this.startGuard();
     this.startSlotFence();
     this.startSlotHomes();
@@ -2591,6 +2596,8 @@ export class Daemon {
     // The sandboxes' editors (state, hang/crash watch), their git status, the disk guard and the idle-editor stop.
     // A first look at once: until it, the portal shows every sandbox's git as "not read yet" (and its editor stopped).
     this.timers.push(setInterval(loopLabel('timer pool.tick', () => void this.pool.tick()), 30_000));
+    // w7132: sample the boot each minute, so a clock step between lock reads cannot move the anchor later (pids.ts bootedAtMs).
+    this.timers.push(setInterval(loopLabel('timer bootAnchor', () => void bootedAtMs()), 60_000));
     void this.pool.tick();
     // w4672: a hello that offered no update over the link (root.json unreadable then: its Dev Drive not yet attached) is
     // offered again once the install record is back, without waiting for the next reconnect.

@@ -27,6 +27,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { checkMode, MAX_STEPS_BYTES, SUFFIX_RE, type CheckMode, type ElevatedStep } from './elevatedCheck.ts';
 import { newLinuxCode, swapInLinuxCode } from './linuxCode.ts';
+import { healable, healBrokenCode } from './codeHeal.ts';
+import { withUpdateLock, type UpdateLock, type UpdateLockMode } from './updateLock.ts';
 import { LABEL, MIN_NODE, agentPath, bundle, macControlScript, macProbeScript, macReloadLines, nodeSupport, parseMacProbe, parseWinProbe, plist } from '../../server/machineDeploy.ts';
 import { linuxControlScript, linuxReloadLines, parseUnitShow, systemdUnit, unitFile, unitName, unitPathOf, withUnitPath } from '../../server/machineDeployLinux.ts';
 import * as win from '../../server/machineDeployWin.ts';
@@ -2004,6 +2006,13 @@ async function confirm(question: string, yes: boolean): Promise<boolean> {
 }
 
 export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'prepare' | 'finish' = 'all', facts?: Awaited<ReturnType<typeof gatherFacts>>): Promise<boolean> {
+  // w7121: an install over a daemon that is there takes its update lock (an update's own install holds it already); a
+  // fresh root has no daemon folder yet, and none to overlap with: it is not made early, so the root's checks see it as given.
+  const d = layoutOf(path.resolve(o.root), o.anchor).daemon;
+  return fs.existsSync(d) ? underLock(d, 'install', () => installLocked(o, from, phase, facts)) : installLocked(o, from, phase, facts);
+}
+
+async function installLocked(o: InstallOptions, from = SRC, phase: 'all' | 'prepare' | 'finish' = 'all', facts?: Awaited<ReturnType<typeof gatherFacts>>): Promise<boolean> {
   let l = layoutOf(path.resolve(o.root), o.anchor);
   o.root = l.root;
   say(`FF Factory worker install into ${l.root}`);
@@ -2990,6 +2999,12 @@ export function updateVerdict(target: string, installed: string | undefined, vie
  * install there, as for an update; --dev-drive-max-gb sizes the new drive. Asks nothing (an ssh session has no console).
  */
 export async function reinstall(root: string, f: UpdateFlags): Promise<boolean> {
+  // w7121: the daemon folder's update lock, while that folder is there to make again.
+  const d = layoutOf(path.resolve(root)).daemon;
+  return fs.existsSync(d) ? underLock(d, 'reinstall', () => reinstallLocked(root, f)) : reinstallLocked(root, f);
+}
+
+async function reinstallLocked(root: string, f: UpdateFlags): Promise<boolean> {
   const l = layoutOf(path.resolve(root));
   const m = readManifest(l.root);
   if (!m) throw new Error(`no worker install at ${l.root} (no root.json)${readMoved(l.root) ? `: its root is ${readMoved(l.root)} already` : ''}`);
@@ -3128,7 +3143,30 @@ export function ancestorsRun(psOut: string, pid: number, match: (command: string
   return false;
 }
 
+/**
+ * w7121: the mode the installer takes the daemon folder's update lock in (scripts/worker/updateLock.ts) until the enforce PR
+ * (lothsahn's lockout rule): another update that holds it is waited for up to 15 min, then this one says it would refuse and
+ * goes on as before.
+ */
+export const INSTALLER_LOCK_MODE: UpdateLockMode = 'warn';
+
+/** This process's line in the update lock: which installer form, and what started it. */
+const lockWhat = (form: string) => `the installer's ${form} (worker.ts ${form}${process.env.FF_LINK_JOB_LOG ? ', in a link job' : ''}, node pid ${process.pid})`;
+
+/** Run `fn` holding the daemon folder's update lock (w7121): every updater of this machine's daemon takes it. */
+const underLock = <T>(daemonDir: string, form: string, fn: (lock: UpdateLock) => Promise<T>) => withUpdateLock(daemonDir, lockWhat(form), { say, mode: INSTALLER_LOCK_MODE }, fn);
+
 export async function update(root: string, f: UpdateFlags): Promise<boolean> {
+  // w7121: the lock first, before anything is read to act on; where the daemon is, as updateLocked finds it.
+  const given = path.resolve(root);
+  const moved = !fs.existsSync(path.join(given, 'root.json')) ? readMoved(given) : undefined;
+  const m = readManifest(moved ?? given);
+  if (!m) return updateLocked(root, f, false);
+  // A heal moves the daemon's code: only the updater that holds the lock does it, never one that went on past a warn.
+  return underLock(layoutOf(moved ?? given, anchorOf(m)).daemon, 'update', (lock) => updateLocked(root, f, lock.held));
+}
+
+async function updateLocked(root: string, f: UpdateFlags, mayHeal: boolean): Promise<boolean> {
   // The root moved onto its Dev Drive (w1070): the folder it was installed into says where.
   const given = path.resolve(root);
   const moved = !fs.existsSync(path.join(given, 'root.json')) ? readMoved(given) : undefined;
@@ -3146,6 +3184,12 @@ export async function update(root: string, f: UpdateFlags): Promise<boolean> {
   const before = { version: daemonVersionIn(l), view: await portalView(portalUrl, token) };
   say(`FF Factory worker update of ${l.root} (machine ${m.machineId})`);
   say(`Before: daemon ${before.version ?? 'unknown'}; the portal sees it ${before.view?.online ? 'online' : 'offline'}${before.view?.agents.length ? `, ${before.view.agents.length} live agent(s): ${before.view.agents.map((a) => `${a.id}${a.sandbox ? ` in ${a.sandbox}` : ''}${a.midTurn ? ' (mid-turn)' : ''}`).join(', ')}` : ''}.`);
+  // w7121: an app folder an earlier update left without code, with good code in app.old, is put right first, so the daemon
+  // runs again whatever this update meets, and the swap below keeps good code as app.old.
+  if (!mayHeal) {
+    if (healable(l.daemon)) say(`WARNING: app has no code and app.old holds ff-factory ${healable(l.daemon)}, but this update does not hold the update lock (w7121), so it leaves the put-back to the update that does.`);
+  }
+  else if ((await healBrokenCode(l.daemon, m.service, say)) === 'healed') before.version = daemonVersionIn(l);
   let owner = f.owner;
   let taskSid: string | undefined;
   if (isWin && elevated() && !owner) {
@@ -3167,7 +3211,7 @@ export async function update(root: string, f: UpdateFlags): Promise<boolean> {
   const trusted = await machineConfigTrustedSids(taskSid, owner);
   const mc = await machineConfigBefore(config, f, m.machineId, { trustedSids: trusted });
   for (const line of machineConfigBeforeLines(mc)) say(line);
-  if (mc.converge.changed.length) keepDaemonJsonBefore(configFile);
+  if (machineConfigKeepsBefore(mc.converge)) keepDaemonJsonBefore(configFile);
   const o = planUpdate(l.root, m, mc.converge.daemon, token, { ...f, absoluteWorktrees: rel === 'false', ...(owner ? { owner } : {}) });
   if (f.workerFence) say(workerFenceLine(f.workerFence));
   if (f.workerCaps) say(`worker caps: ${f.workerCaps}`);
@@ -3211,6 +3255,8 @@ export async function update(root: string, f: UpdateFlags): Promise<boolean> {
   if (!sameCommit(onDisk, code.commit)) {
     // The install stopped before it swapped the code: the daemon was not restarted for it, and is not restarted now.
     say(`\nFAILED: the install did not put ff-factory ${code.commit.slice(0, 12)} in place (the daemon's code is ${onDisk ?? 'unknown'}); nothing was restarted for it.`);
+    // w7121: a swap cut off part way (app without code, app.old good) is put right before the update ends.
+    if (mayHeal) await healBrokenCode(l.daemon, m.service, say);
     process.exitCode = 1;
     return false;
   }
@@ -3403,6 +3449,11 @@ function readLogTaskThere(): boolean {
   return readLogTaskVerdict(r.stdout ?? '').ok;
 }
 
+/** w7003: the update turns enforce on (its flag, over a daemon.json not on enforce): daemon.json is kept and the file takes it. */
+export function machineConfigTurnsOn(config: Record<string, unknown>, f: { machineConfig?: MachineConfigMode }): boolean {
+  return f.machineConfig === 'enforce' && machineConfigMode(config.machineConfig) !== 'enforce';
+}
+
 /**
  * w6949's enforce stage, before the update writes daemon.json: the file read, its owner checked (only when it would be
  * acted on) and the converge step (shared/machineConfig.ts convergeDaemonConfig). The run's own --machine-config counts.
@@ -3439,7 +3490,8 @@ export async function machineConfigBefore(
     writers = await writersCheck(file);
   }
   const ownerProblem = acted ? await (o.ownerCheck ?? ((p: string) => machineConfigOwnerProblem(p, { platform, trustedSids: o.trustedSids })))(file) : undefined;
-  return { file, converge: convergeDaemonConfig({ daemon, id, platform, read, ownerProblem, writersProblem: writers }), ...(writers ? { writers } : {}), ...(repaired ? { repaired } : {}) };
+  const turnedOn = machineConfigTurnsOn(config, f);
+  return { file, converge: convergeDaemonConfig({ daemon, id, platform, read, ownerProblem, writersProblem: writers, turnedOn }), ...(writers ? { writers } : {}), ...(repaired ? { repaired } : {}) };
 }
 
 /**
@@ -3489,6 +3541,15 @@ async function portalSeesIt(o: InstallOptions, id: string): Promise<boolean> {
   return false;
 }
 
+/**
+ * Whether the update keeps daemon.json.machine-config-before, the put-back of an update not seen through: when it took
+ * values from the file, and when it turns enforce on (w7003 review P2: a failed turn-on goes back to warn, or the next
+ * update, already on enforce, would take the stale file it never wrote). Exported for tests.
+ */
+export function machineConfigKeepsBefore(c: MachineConfigConverge): boolean {
+  return c.changed.length > 0 || c.adopted !== undefined;
+}
+
 /** What the update says before it installs: what the file changed, or why it was held. Exported for tests. */
 export function machineConfigBeforeLines(mc: { file: string; converge: MachineConfigConverge; writers?: string; repaired?: string[] }): string[] {
   const c = mc.converge;
@@ -3509,6 +3570,10 @@ function machineConfigActLines(mc: { file: string; converge: MachineConfigConver
   const forWriters = !!mc.writers && c.held === writersWords(mc.writers);
   if (c.held && forWriters) return [`WARNING: machine config (w7076, enforce): ${mc.file} held for its writers, not acted on: ${c.held}${mc.writers!.startsWith(WRITERS_UNREAD) ? '' : ', still after its repair'}. daemon.json is kept as it was; fix the file's permissions, or set machine_update machine_config_writers warn (its values are then taken, the writers only said).`];
   if (c.held) return [`WARNING: machine config (w6949, enforce): ${mc.file} not acted on: ${c.held}. daemon.json is kept as it was; fix or remove the file, or set machine_update machine_config warn.`];
+  if (c.adopted) {
+    if (!c.adopted.length) return [`Machine config (w6949, enforce): turned on; daemon.json already matches ${mc.file}.`];
+    return [`Machine config (w6949, enforce): turned on, so daemon.json is kept and ${mc.file} takes its ${c.adopted.length} value(s) the file differs on (w7003):`, ...c.adopted.map((x) => `  ${x}`)];
+  }
   const kept = (c.kept ?? []).map((x) => `Machine config (w6949, enforce): ${x}.`);
   if (!c.changed.length) return [`Machine config (w6949, enforce): daemon.json already matches ${mc.file}${kept.length ? ' but for its fence' : ''}.`, ...kept];
   return [`Machine config (w6949, enforce): daemon.json takes ${c.changed.length} value(s) from ${mc.file} (the daemon.json before is kept until the update is seen through):`, ...c.changed.map((x) => `  ${x}`), ...kept];
@@ -3527,9 +3592,15 @@ export async function machineConfigWrite(file: string, c: MachineConfigConverge,
   // (writeMachineConfigFile `expect`) and made again from the file as it is, up to three times.
   for (let attempt = 1; ; attempt++) {
     const out = await machineConfigWriteOnce(file, c, after, o);
-    if (out !== 'raced') return out;
-    if (attempt >= 3) return [`WARNING: machine config (w6949, enforce): ${file} was not written: it kept changing while the update wrote it (3 tries); daemon.json stays as the update wrote it.`];
+    if (out !== 'raced') return turnOnUnwritten(c, file, out);
+    if (attempt >= 3) return turnOnUnwritten(c, file, [`WARNING: machine config (w6949, enforce): ${file} was not written: it kept changing while the update wrote it (3 tries); daemon.json stays as the update wrote it.`]);
   }
+}
+
+/** w7003 review P3: a turn-on whose file was not written leaves enforce on over the stale file, which the next update takes. */
+function turnOnUnwritten(c: MachineConfigConverge, file: string, out: string[]): string[] {
+  if (!c.adopted?.length || !out[0]?.startsWith('WARNING')) return out;
+  return [...out, `WARNING: machine config (w7003): enforce is on, but ${file} still differs from daemon.json on ${c.adopted.length} value(s); the next update takes the file as it is and would undo them. Fix the file, or set machine_update machine_config warn and turn enforce on again.`];
 }
 
 async function machineConfigWriteOnce(file: string, c: MachineConfigConverge, after: Record<string, unknown>, o: { platform?: NodeJS.Platform; trustedSids?: string[]; ownerCheck?: (file: string) => Promise<string | undefined>; owner?: string; repair?: (file: string) => Promise<string[]>; beforeRename?: () => void }): Promise<string[] | 'raced'> {

@@ -384,6 +384,12 @@ export interface MachineConfigConverge {
   held?: string;
   /** There was no file: it is seeded, and written even if one with the same bytes appeared since (its owner was never checked, w7038 review F5). */
   seeded?: boolean;
+  /**
+   * w7003: this update turns enforce on, so daemon.json is kept and the file takes it: the file's keys daemon.json differs
+   * from, one line each. A file left from an earlier enforce went stale while warn wrote nothing to it (LothDesktop lost a
+   * runnerEnvHeal flag set under warn).
+   */
+  adopted?: string[];
 }
 
 /** A daemon.json value the file can never hold: one with a secret-looking key inside (an `env` with a token). */
@@ -395,8 +401,9 @@ const secretHeld = (v: unknown) => !!secretKeyIn(v);
  * only, and the fence keys, which the file never moves (FENCE_DAEMON_KEYS). No file yet: the update seeds it from today's values, so nothing changes. A file it cannot trust (the fence off, not
  * read, refused, another machine's, an owner that is not the daemon's account or an administrator) is held: nothing is
  * changed from it and the update goes on, so a bad file never stops an update (the recovery: docs/machine-config.md).
+ * `turnedOn` (w7003): the update that turns enforce on keeps daemon.json and has the file take it, as a seed does.
  */
-export function convergeDaemonConfig(o: { daemon: Record<string, unknown>; id: string; platform: NodeJS.Platform; read: MachineConfigRead; ownerProblem?: string; writersProblem?: string }): MachineConfigConverge {
+export function convergeDaemonConfig(o: { daemon: Record<string, unknown>; id: string; platform: NodeJS.Platform; read: MachineConfigRead; ownerProblem?: string; writersProblem?: string; turnedOn?: boolean }): MachineConfigConverge {
   const mode = machineConfigMode(o.daemon.machineConfig);
   const keep = (held?: string): MachineConfigConverge => ({ mode, daemon: o.daemon, changed: [], ...(held ? { held } : {}) });
   if (mode === 'warn') return keep();
@@ -411,10 +418,14 @@ export function convergeDaemonConfig(o: { daemon: Record<string, unknown>; id: s
   const p = parseMachineConfig(o.read.text);
   if ('error' in p) return keep(`the file is ${p.refused ? 'refused' : 'not a config'}: ${p.error}`);
   if (p.config.id.toLowerCase() !== o.id.toLowerCase()) return keep(`the file is for machine ${JSON.stringify(p.config.id)}, not ${o.id}`);
+  const shown = (v: unknown) => (v === undefined ? 'unset' : secretHeld(v) ? 'a value with a secret-looking key, not shown' : short(flagValue(v)));
+  if (o.turnedOn) {
+    const adopted = CONFIG_DAEMON_KEYS.filter((k) => !secretHeld(o.daemon[k]) && flagValue(p.config.daemon[k]) !== flagValue(o.daemon[k])).map((k) => `${k}: the file ${shown(p.config.daemon[k])} -> ${shown(o.daemon[k])}`);
+    return { mode, daemon: o.daemon, changed: [], adopted, base: p.config };
+  }
   const next = { ...o.daemon };
   const changed: string[] = [];
   const kept: string[] = [];
-  const shown = (v: unknown) => (v === undefined ? 'unset' : secretHeld(v) ? 'a value with a secret-looking key, not shown' : short(flagValue(v)));
   for (const k of CONFIG_DAEMON_KEYS) {
     if (secretHeld(o.daemon[k])) continue;
     const want = p.config.daemon[k];

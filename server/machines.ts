@@ -19,7 +19,7 @@ import { CensusWatch, censusOf, placementCountMode, placementCountOf, type Place
 import type { CatalogTool, LaunchSpec, ToolHandler } from './launch.ts';
 import type { RemoteVoiceStatus } from '../shared/voice.ts';
 import { AnsweredCalls } from './answeredCalls.ts';
-import { ATTACHMENT_PROTOCOL, BATCH_CLEAR_PROTOCOL, MAIN_CLONE_NO_AGENTS, RELOCATE_FALLBACK_MINUTES, RELOCATE_PROTOCOL, SANDBOX_PROTOCOL, protocolProblem, relocateProblem, type DaemonLiveView, type DaemonSandbox, type FromDaemon, type LinkUpdateFlags, type LinkUpdateReport, type ToDaemon } from './machineProtocol.ts';
+import { ATTACHMENT_PROTOCOL, BATCH_CLEAR_PROTOCOL, MAIN_CLONE_NO_AGENTS, RELOCATE_FALLBACK_MINUTES, RELOCATE_PROTOCOL, SANDBOX_PROTOCOL, protocolProblem, relocateProblem, type DaemonLiveView, type DaemonSandbox, type FromDaemon, type LinkUpdateFlags, type SignalPos, type LinkUpdateReport, type ToDaemon } from './machineProtocol.ts';
 import { LINK_ACK_MS, linkControlWaitMs, PendingCalls, THIN_REFUSED, type UpdateBundle, UpdateBundles, UpdateNotReached, unwaitedAnswer } from './machineLink.ts';
 import type { OutsideWatchConfig } from '../machine/outsideWatch.ts';
 import type { PortalPinStatus } from '../machine/portalPin.ts';
@@ -1854,6 +1854,8 @@ export class MachineManager {
    */
   /** w5515: per session, the account keys (sessionAccount) the portal handed it in a send's spec since this portal started. */
   private handedAccounts = new Map<string, Set<string>>();
+  /** The last agent host signal taken per session (w7104): a repeat of it from the next daemon is dropped. */
+  private readonly signalPos = new Map<string, SignalPos>();
   private starting = new Map<string, { at: number; text: string; from: 'human' | 'orchestrator' | 'system'; uuid: string; images: ImageInput[]; requestedBy?: Requester; attachments: DeliveredAttachment[] }>();
 
   /** Whether a turn this portal just sent `s` counts as mid-turn before its daemon says so (w3597). */
@@ -3164,6 +3166,16 @@ export class MachineManager {
         return;
       case 'signal': {
         const s = this.handle(msg.sessionId);
+        // w7104: the next daemon read again a signal the one before had sent but not yet marked sent (killed in between):
+        // taken once. A new host start has a new key, and its signals are all taken.
+        if (s && s.info.machineId === id && msg.pos && typeof msg.pos.host === 'string' && Number.isFinite(msg.pos.at)) {
+          const last = this.signalPos.get(s.info.id);
+          if (last && last.host === msg.pos.host && msg.pos.at <= last.at) {
+            console.log(`machine ${id}: ${s.info.id}'s ${msg.name} signal came again (its daemon was killed before it saved that it sent it): dropped (w7104)`);
+            return;
+          }
+          this.signalPos.set(s.info.id, msg.pos);
+        }
         // meta (w1469): a compaction's turn end says so, as an AgentSession's here does; an older daemon sends none.
         if (s && s.info.machineId === id && (msg.name === 'turnEnd' || msg.name === 'ended')) this.starting.delete(s.info.id);
         if (s && s.info.machineId === id) this.sessions.events.emit(msg.name, s, msg.arg, ...(msg.meta ? [msg.meta] : []));
