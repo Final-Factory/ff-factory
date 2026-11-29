@@ -134,6 +134,7 @@ import { BenchRunners, isOpsRunner, readHookCopy, readListenerLog, readRunnersFi
 import { applyDaemonTmpdir, systemTempDir } from './daemonTemp.ts';
 import { DROPIN_NAME, RunnerUnits, findRunnerUnits, runnerTempDir } from './runnerUnits.ts';
 import { RunnerEnv, runnerEnvOps, sameRoot } from './runnerEnv.ts';
+import { LOOK_EVERY_MS as LICENSE_LOOK_EVERY_MS, LicenseHeal, licenseHealMode, realLicenseHealDeps } from './licenseHeal.ts';
 import { HOOK_FILES, HookRefresh, gitBlobId, hookRefreshMode, rawLogBlobs, readText, writeTextAtomic, type HookSource } from './hookRefresh.ts';
 import { RunnerOwnership, ownedUnits, readInstall } from './runnerOwner.ts';
 import { CI_FIRST, CiFirst, linuxReads, parseScopeList, parseScopeShow } from './ciFirst.ts';
@@ -354,6 +355,13 @@ export interface DaemonConfig {
    */
   ciHookRefresh?: 'off' | 'warn' | 'enforce';
   /**
+   * w6902: a Unity licensing client whose /tmp socket a clean-up removed (machine/licenseHeal.ts) is ended so Unity Hub or
+   * the next editor starts a fresh one; Linux only (macOS only says it, Windows has nothing to look at). Unset or "warn"
+   * only logs "would restart ...", "enforce" ends it, "off" stops the check. Read again at every look (every 10 minutes and
+   * before an editor start or a unity-slot grant), so the ops worker's edit over ssh takes effect with no restart.
+   */
+  licenseClientHeal?: 'off' | 'warn' | 'enforce';
+  /**
    * w6853: CI runner folders this daemon owns besides those machine/runnerOwner.ts finds by itself (under <root>/ffu-runners,
    * whose bench hook names this worker root, or hookless outside every ffu-runners folder on the main install). Enforced since
    * w6861: a runner not owned is left alone. Read at the daemon's start.
@@ -403,6 +411,13 @@ export interface DaemonConfig {
    * daemon process; set remotely by `ops_worker machine_update slot_fence`.
    */
   slotFence?: 'off' | 'warn' | 'on';
+  /**
+   * w6913: the helper baseline report (machine/helperBaseline.ts): "warn" (unset) makes every Windows update and tools
+   * run say where the computer is off what the installer gives every Windows worker; "on" is the heal in one elevated
+   * prompt, not built yet, and runs as "warn"; "off" says nothing. Read by the updater (scripts/worker/worker.ts), not the
+   * daemon; set remotely by `ops_worker machine_update helper_heal`.
+   */
+  helperHeal?: 'off' | 'warn' | 'on';
   /**
    * w6378: a trim, release or delete of a sandbox where a run of its worker still lives (a night, a unity-slot run, a
    * batchmode Unity): "warn" (default) logs a WARNING and goes ahead; "off" looks at nothing (machine/liveRunGuard.ts).
@@ -803,6 +818,8 @@ export class Daemon {
   /** w5999: the macOS and Windows runners' temp folders inside the worker root (machine/runnerEnv.ts). */
   readonly runnerEnv?: RunnerEnv;
   readonly hookRefresh: HookRefresh;
+  /** w6902: the orphaned Unity licensing client check (machine/licenseHeal.ts). */
+  readonly licenseHeal: LicenseHeal;
   readonly ciFirst: CiFirst;
   /** w6110: the same on a Windows CI-first machine (WIN_CI_FIRST: lothdesktop), by priority class; warn only so far: it logs. */
   readonly winCiFirst: WinCiFirst;
@@ -1126,7 +1143,11 @@ export class Daemon {
       preempt: (p, why) => this.slotPreemptClose(p, why),
       ramPct: () => this.ramPct(),
       ramWords: () => warnOnly('reading the commit figure', () => this.commitCheck.words(), log),
-      onGrant: (r) => void warnOnly('a unity-slot grant', () => this.commitCheck.check(`a unity-slot grant to "${r.label}" (${r.holder})`, r.count), log),
+      onGrant: (r) => {
+        void warnOnly('a unity-slot grant', () => this.commitCheck.check(`a unity-slot grant to "${r.label}" (${r.holder})`, r.count), log);
+        // w6902: an orphaned licensing client would fail the batch Unity this grant starts (machine/licenseHeal.ts)
+        void this.licenseHeal?.preflight(`a unity-slot grant to "${r.label}" (${r.holder})`);
+      },
       machine: cfg.id,
       // w4620: the queue goes in strict priority order, read live from the bench queue's priorities.json under this root
       root: cfg.root,
@@ -1442,6 +1463,18 @@ export class Daemon {
         now: () => Date.now(),
       });
     }
+    // w6902: the licensing client whose /tmp socket a clean-up removed (machine/licenseHeal.ts); daemon.json read at each look
+    this.licenseHeal = new LicenseHeal(
+      realLicenseHealDeps({
+        platform: process.platform,
+        mode: () => {
+          const file = cfg.configFile ? readJsonFile<DaemonConfig>(cfg.configFile) : undefined;
+          // daemon.json unreadable or broken: warn, never a start-up enforce the file may since have turned off
+          return licenseHealMode(real, file ? file.licenseClientHeal : cfg.configFile ? 'warn' : cfg.licenseClientHeal);
+        },
+        log: (line) => log(line),
+      }),
+    );
     // w6847: the runners' ci-park hook copies kept as the game repo's origin/master has them (machine/hookRefresh.ts)
     this.hookRefresh = new HookRefresh({
       mode: hookRefreshMode(real, cfg.ciHookRefresh),
@@ -1550,6 +1583,8 @@ export class Daemon {
         warm: DEFAULT_BUILD.includes(cfg.id.toLowerCase()) ? [RELEASE_SANDBOX] : [],
         releaseSweep: (sandboxPath) => this.releaseSweep(sandboxPath),
         liveRun: (id, sandboxPath) => this.liveRunIn(id, sandboxPath),
+        // w6902: an orphaned licensing client would leave the editor unlicensed (machine/licenseHeal.ts)
+        beforeLaunch: async (id) => void (await this.licenseHeal?.preflight(`an editor start in sandbox ${id}`)),
         log,
         // w1894: no editor starts while a person plays here (the turn closed the others; they reopen after its grace)
         // w6411: the commit check is warn-only: the gate is the host guard's and a person's, whatever it says (commitCharge.ts)
@@ -2450,6 +2485,9 @@ export class Daemon {
     this.timers.push(setInterval(loopLabel('timer runnerUnits.tick', () => void this.runnerUnits.tick()), 60_000));
     if (this.runnerEnv) this.timers.push(setInterval(loopLabel('timer runnerEnv.tick', () => void this.runnerEnv?.tick()), 60_000));
     this.timers.push(setInterval(loopLabel('timer hookRefresh.tick', () => void this.hookRefresh.tick()), 60_000));
+    // w6902: a first look a minute after the start (Windows says once it has nothing to look at), then every 10 minutes
+    this.timers.push(setTimeout(loopLabel('timer licenseHeal.first', () => void this.licenseHeal.tick()), 60_000).unref()); // never what keeps a process alive
+    if (process.platform !== 'win32') this.timers.push(setInterval(loopLabel('timer licenseHeal.tick', () => void this.licenseHeal.tick()), LICENSE_LOOK_EVERY_MS));
     if (this.ciFirst.enabled) this.timers.push(setInterval(loopLabel('timer ciFirst.tick', () => void this.ciFirst.tick()), 60_000));
     if (this.runnerPriority.mode !== 'off') {
       let tickFailing = false; // said once, not every minute
@@ -3112,8 +3150,9 @@ export class Daemon {
           return undefined;
         }),
       ]);
-      // A failed probe (claude missing or timed out) is tried again on the next hello.
-      this.helloProbes = claude.code === 0 ? { at: Date.now(), osv, claude, baseline } : undefined;
+      // A failed probe (claude missing or timed out) is tried again on the next hello, and so is a helper read that had
+      // not finished (w6913: kept, the portal would go an hour without it).
+      this.helloProbes = claude.code === 0 && baseline?.flags['install.helpers'] !== 'pending' ? { at: Date.now(), osv, claude, baseline } : undefined;
       probed = { at: Date.now(), osv, claude, baseline };
     }
     const { osv, claude, baseline } = probed!;

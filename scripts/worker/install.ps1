@@ -74,7 +74,7 @@
   With -Update (w6665): add the administrator helpers the install lacks (the firewall groups, the player-slot file and
   the portal's ssh key), as ops_worker machine_update install_helpers does. One administrator prompt, on this PC's
   desktop when the update has no console, waited for 5 minutes; declined or unanswered, the update carries on without
-  them. -NoFirewall or -NoSsh still leaves that one out.
+  them. -NoSsh still leaves the key out (-NoFirewall is not passed on with -Update).
 .PARAMETER ReadLog
   With -Update (w6599): set daemon.json's readLog, as ops_worker machine_update read_log does: warn (the default)
   records what workers open outside the work folder and not on its allowlist, refusing nothing; off runs no ETW
@@ -92,6 +92,11 @@
   signal fence on macOS and Linux (docs/worker-fence.md "Per-slot fence"); any OS writes it. warn logs each change in the root
   folders the per-slot fence would close to every sandbox worker, whoever made it, and refuses nothing; on is the enforcing fence, not built yet (the daemon runs it as
   warn); off (the default) stops the watch. Takes effect at the daemon's next start. Left out: the install keeps what it has.
+.PARAMETER HelperHeal
+  With -Update (w6913): set daemon.json's helperHeal, as ops_worker machine_update helper_heal does. warn (the default)
+  makes every update and tools run report where this PC is off what the installer gives every Windows worker (firewall
+  rules, the player-slot config, the portal's key where an sshd runs) and changes nothing; on is the heal in one elevated
+  prompt, not built yet (runs as warn); off says nothing. Left out: the install keeps what it has.
 .PARAMETER DaemonTmpdir
   With -Update (w6000, docs/worker-root.md): set the daemon's own temp folder in daemon.json (daemonTmpdir), as ops_worker
   machine_update daemon_tmpdir does: on (the default) points the daemon's TEMP and TMP at <root>\tmp-daemon, off keeps the
@@ -182,6 +187,7 @@ param(
     [ValidateSet('off', 'warn')][string]$ReadLog,
     [ValidateSet('off', 'warn', 'on')][string]$EditorGitPackages,
     [ValidateSet('off', 'warn', 'on')][string]$SlotFence,
+    [ValidateSet('off', 'warn', 'on')][string]$HelperHeal,
     [ValidateSet('warn', 'on')][string]$MediumAgentFolders,
     [ValidateSet('on', 'off')][string]$DaemonTmpdir,
     [ValidateSet('warn', 'on')][string]$ToolsDiskLock,
@@ -364,6 +370,7 @@ if ($Update) {
     if ($InstallHelpers) { $argv += '--install-helpers' }
     if ($EditorGitPackages) { $argv += @('--editor-git-packages', $EditorGitPackages) }
     if ($SlotFence) { $argv += @('--slot-fence', $SlotFence) }
+    if ($HelperHeal) { $argv += @('--helper-heal', $HelperHeal) }
     if ($MediumAgentFolders) { $argv += @('--medium-agent-folders', $MediumAgentFolders) }
     if ($DaemonTmpdir) { $argv += @('--daemon-tmpdir', $DaemonTmpdir) }
     if ($ToolsDiskLock) { $argv += @('--tools-disk-lock', $ToolsDiskLock) }
