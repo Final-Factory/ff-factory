@@ -58,6 +58,8 @@ const rulesOf = (p: string) => runPs(`$a = if ([IO.Directory]::Exists('${p}')) {
 const WRITE_MASK = 0x2 | 0x4 | 0x10 | 0x100 | 0x10000 | 0x40 | 0x40000 | 0x80000 | 0x10000000 | 0x40000000;
 const ownerOf = (dir: string) => spawnSync(path.join(winDir(), 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'), ['-NoProfile', '-Command', `[IO.Directory]::GetAccessControl('${dir}').GetOwner([Security.Principal.SecurityIdentifier]).Value`], { encoding: 'utf8' }).stdout.trim();
 
+// The steps revoke a key from a temp file, which the field check (enforce by default since w7035) refuses: these tests
+// are of the route, so every launch through the caller passes FFW_ELEVATED_CHECK=warn, the check's recovery.
 function keyCase(name: string) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), `ffw-w7036-${name}-`));
   const keys = path.join(dir, 'authorized_keys');
@@ -74,7 +76,7 @@ function keyCase(name: string) {
 test('w7036: the protected launch runs node and the code from an Administrators-owned copy and logs there', { skip: !isElevatedWin && 'an elevated Windows runner only' }, async () => {
   const c = keyCase('ok');
   try {
-    const text = await launchElevated(c.steps, { tag: c.tag, strict: true, env: { ...process.env, FFW_ELEVATED_ROUTE: '' } });
+    const text = await launchElevated(c.steps, { tag: c.tag, strict: true, env: { ...process.env, FFW_ELEVATED_ROUTE: '', FFW_ELEVATED_CHECK: 'warn' } });
     assert.match(text, /removed 1 line\(s\) from /);
     assert.ok(c.ran());
     // Node flags the test runner adds are left out with a WARNING; the route itself must not have fallen back.
@@ -102,7 +104,7 @@ test('w7036: a folder already there runs the old route with a WARNING (warn only
   const c = keyCase('pre');
   try {
     fs.mkdirSync(protectedDir(c.tag));
-    const text = await launchElevated(c.steps, { tag: c.tag, env: { ...process.env, FFW_ELEVATED_ROUTE: '' } });
+    const text = await launchElevated(c.steps, { tag: c.tag, env: { ...process.env, FFW_ELEVATED_ROUTE: '', FFW_ELEVATED_CHECK: 'warn' } });
     assert.match(text, /WARNING: protected elevated launch \(w7036, warn only\): .* was there before this launch made it; ran the steps from the checkout instead/);
     assert.ok(c.ran(), text);
   } finally {
@@ -111,7 +113,7 @@ test('w7036: a folder already there runs the old route with a WARNING (warn only
   const e = keyCase('pre-enforce');
   try {
     fs.mkdirSync(protectedDir(e.tag));
-    await assert.rejects(launchElevated(e.steps, { tag: e.tag, env: { ...process.env, FFW_ELEVATED_ROUTE: 'enforce' } }), /protected elevated launch refused/);
+    await assert.rejects(launchElevated(e.steps, { tag: e.tag, env: { ...process.env, FFW_ELEVATED_ROUTE: 'enforce', FFW_ELEVATED_CHECK: 'warn' } }), /protected elevated launch refused/);
     assert.ok(!e.ran(), 'nothing ran');
   } finally {
     e.done();
@@ -152,7 +154,7 @@ test('w7036: a copy whose hash differs from what the caller read warns and runs 
 test('w7036: the recovery FFW_ELEVATED_ROUTE=old runs the launch before w7036 and makes no protected folder', { skip: !isElevatedWin && 'an elevated Windows runner only' }, async () => {
   const c = keyCase('old');
   try {
-    const text = await launchElevated(c.steps, { tag: c.tag, strict: true, env: { ...process.env, FFW_ELEVATED_ROUTE: 'old' } });
+    const text = await launchElevated(c.steps, { tag: c.tag, strict: true, env: { ...process.env, FFW_ELEVATED_ROUTE: 'old', FFW_ELEVATED_CHECK: 'warn' } });
     assert.match(text, /off by FFW_ELEVATED_ROUTE=old/);
     assert.match(text, /removed 1 line\(s\) from /);
     assert.ok(c.ran());

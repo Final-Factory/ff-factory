@@ -180,3 +180,16 @@ test('w7048 finding 7: the caller shows every log that holds text, the protected
   assert.equal(readElevatedLogs(['D\\elevated.log', 'T\\old.log'], read).text, 'removed 1 line(s) from k\nsecond');
   assert.deepEqual(readElevatedLogs(['nope'], read), { text: '', found: false });
 });
+
+test('w7035: the field check mode (--check) reaches the elevated half on both routes, after the other flags', () => {
+  // The old route (the recovery): on its node command line.
+  const old = elevatedPlan(input({ mode: 'old', check: 'enforce' }));
+  assert.ok(old.argLine.endsWith(' --root D:\\work\\ffw --check enforce'), old.argLine);
+  assert.ok(elevatedPlan(input({ mode: 'old', check: 'warn', hashWarn: true })).argLine.endsWith(' --root D:\\work\\ffw --hash warn --check warn'));
+  // The protected route: in the program's node arguments and in its fallback's.
+  const text = program(elevatedPlan(input({ check: 'enforce' })).argLine);
+  assert.match(text, /\$NodeArgs = '--root D:\\work\\ffw --check enforce'/);
+  assert.match(text, /\$OldArgs = '[^']* --root D:\\work\\ffw --check enforce'/);
+  // No check given (a caller from before w7035): no --check, so the elevated half warns that it only warns.
+  assert.doesNotMatch(elevatedPlan(input({ mode: 'old' })).argLine, /--check/);
+});

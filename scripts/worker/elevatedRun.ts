@@ -60,7 +60,7 @@ export async function runElevatedSteps(steps: ElevatedStep[], log: string, o: { 
   const note = (line: string) => fs.appendFileSync(log, `${line}\n`);
   try {
     for (const w of o.warnings ?? []) note(w);
-    // w7032: every step's fields, checked before any runs. Warn-only (the lockout rule); --check enforce refuses.
+    // w7032: every step's fields, checked before any runs. --check enforce (the installer's default since w7035) refuses; warn notes them and runs.
     const problems = checkSteps(steps, elevatedCheckContext(o.root));
     if (problems.length && o.check === 'enforce') throw new Error(`refused the administrator steps (w7032): ${problems.join('; ')}`);
     for (const p of problems) note(`WARNING: administrator step check (w7032, warn only): ${p}`);
@@ -133,6 +133,9 @@ export async function elevatedFromFile(opts: Record<string, string>, warnings: s
     fs.appendFileSync(opts.log, `FAILED: ${(e as Error).message}\n`);
     return 1;
   }
+  // w7035: the caller names the mode (--check enforce by default, warn by FFW_ELEVATED_CHECK=warn). No --check is an
+  // installer from before w7035 still loaded in memory, whose env var recovery cannot reach this: warn, and say so.
+  if (!opts.check) got.warnings.push('WARNING: administrator step check (w7035): no --check on the command line: an installer from before w7035 launched this; the check only warns');
   return runElevatedSteps(got.steps, opts.log, { ...(opts.root ? { root: opts.root } : {}), check: checkMode(opts.check, 'warn'), warnings: got.warnings });
 }
 
