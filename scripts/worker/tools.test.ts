@@ -9,6 +9,7 @@ import { test } from 'node:test';
 import { AGENT_NODE, DAEMON_NODE_FOLDER } from '../../server/agentNodePin.ts';
 import { DAEMON_PYTHON, DAEMON_PYTHON_FOLDER } from '../../server/daemonPythonPin.ts';
 import { DAEMON_GIT_LFS_FOLDER, GIT_LFS } from '../../server/gitLfsPin.ts';
+import { DAEMON_GH_FOLDER, DAEMON_UV_FOLDER, PINNED_GH, PINNED_UV } from '../../server/uvGhPin.ts';
 import { FENCE_READ_ALLOW } from '../../server/daemonReads.ts';
 import { tmpDir } from '../../server/testTmp.ts';
 import { pathWithFirst, pinnedLfsDir, pinnedNode, pinnedNodeDir, placePinnedTools, toolsOnlyRoot, withoutGonePinned } from './unixTools.ts';
@@ -172,7 +173,7 @@ test('tools.sh places the pinned Python in the root, keeps a right one, and keep
   assert.ok(fs.existsSync(path.join(dir, 'bin', 'python3')), 'the copy that was there stays');
 
   // ff_place_pinned (what worker.ts runs) never fails, even when nothing can be placed.
-  const all = place(path.join(tmp, 'root2'), { ...env, FF_TOOLS_NODE_BASE: path.join(tmp, 'nowhere'), FF_TOOLS_NODE_ASSET: 'x.tar.gz 00', FF_TOOLS_PYTHON_BASE: path.join(tmp, 'nowhere') }, 'ff_place_pinned');
+  const all = place(path.join(tmp, 'root2'), { ...env, FF_TOOLS_NODE_BASE: path.join(tmp, 'nowhere'), FF_TOOLS_NODE_ASSET: 'x.tar.gz 00', FF_TOOLS_PYTHON_BASE: path.join(tmp, 'nowhere'), FF_TOOLS_UV_BASE: path.join(tmp, 'nowhere'), FF_TOOLS_GH_BASE: path.join(tmp, 'nowhere') }, 'ff_place_pinned');
   assert.equal(all.rc, 0, all.out);
   assert.match(all.out, /WARNING/);
 });
@@ -381,6 +382,113 @@ for (const zip of [true, false]) {
     assert.ok(fs.existsSync(path.join(dir, 'git-lfs')), 'the copy that was there stays');
   });
 }
+
+// w7004 step 2: uv (with uvx) and gh, placed the same way, put on no PATH and used by nothing yet.
+test('tools.sh pins uv and gh by the same version, archive and SHA-256 as server/uvGhPin.ts, for each Mac and Linux build', () => {
+  const sh = fs.readFileSync(TOOLS, 'utf8');
+  assert.equal(/^FF_UV_VERSION=(\S+)$/m.exec(sh)?.[1], PINNED_UV.version, 'tools.sh FF_UV_VERSION follows server/uvGhPin.ts');
+  assert.equal(/^FF_GH_VERSION=(\S+)$/m.exec(sh)?.[1], PINNED_GH.version, 'tools.sh FF_GH_VERSION follows server/uvGhPin.ts');
+  assert.equal(DAEMON_UV_FOLDER, `uv-${PINNED_UV.version}`);
+  assert.equal(DAEMON_GH_FOLDER, `gh-${PINNED_GH.version}`);
+  const unixTargets = ['darwin-arm64', 'darwin-x64', 'linux-x64', 'linux-arm64'] as const;
+  for (const t of unixTargets) {
+    for (const pin of [PINNED_UV, PINNED_GH]) {
+      const a = pin.assets[t];
+      assert.match(a.sha256, /^[0-9a-f]{64}$/);
+      // tools.sh writes gh's version as ${v}, once, in the file name.
+      assert.ok(sh.includes(`"${a.file.replace(PINNED_GH.version, '${v}')} ${a.sha256}"`), `${a.file} ${a.sha256} (${t}) is pinned in tools.sh`);
+      assert.equal(a.inner, a.file.replace(/\.(zip|tar\.gz)$/, ''), 'tools.sh unpacks from the archive name without its extension');
+      assert.ok(a.file.endsWith(pin === PINNED_UV ? '.tar.gz' : t.startsWith('darwin') ? '.zip' : '.tar.gz'));
+    }
+  }
+  assert.equal(sh.match(/^ {4}(Darwin|Linux)\/[A-Za-z0-9_ |/]+\) echo "(uv-|gh_)/gm)?.length, 8, 'tools.sh pins exactly those eight archives');
+  assert.ok(PINNED_UV.assets['win32-x64'].file.endsWith('.zip') && PINNED_GH.assets['win32-x64'].file.endsWith('.zip'), 'Windows gets zips (agentUvGh.ts)');
+  for (const pin of [PINNED_UV, PINNED_GH]) assert.ok(!sh.includes(pin.assets['win32-x64'].sha256), "the Windows digests are server/agentUvGh.ts's alone");
+});
+
+/** An archive like uv's or gh's release: <inner>/<bin file(s)>, whose `<exe> --version` says `<says>` in the tool's own words. */
+function fakeUvGh(dir: string, tool: 'uv' | 'gh', says: string, zip: boolean): { name: string; sha: string; base: string } {
+  const tag = `${tool}-${says}-${zip}`;
+  const src = path.join(dir, `${tag}-src`);
+  const inner = `${tool}-fake-${says}`;
+  const exes = tool === 'uv' ? [path.join(inner, 'uv'), path.join(inner, 'uvx')] : [path.join(inner, 'bin', 'gh')];
+  for (const e of exes) {
+    fs.mkdirSync(path.dirname(path.join(src, e)), { recursive: true });
+    const line = tool === 'uv' ? `uv ${says} (abc123 2026-11-25)` : `gh version ${says} (2026-11-25)`;
+    fs.writeFileSync(path.join(src, e), `#!/bin/sh\n[ "$1" = --version ] && echo "${line}"\n`);
+    fs.chmodSync(path.join(src, e), 0o755);
+  }
+  const base = path.join(dir, `${tag}-base`);
+  fs.mkdirSync(base, { recursive: true });
+  const name = `${inner}.${zip ? 'zip' : 'tar.gz'}`;
+  if (zip) execFileSync('zip', ['-qr', path.join(base, name), inner], { cwd: src });
+  else execFileSync('tar', ['-czf', path.join(base, name), '-C', src, inner]);
+  return { name, base, sha: crypto.createHash('sha256').update(fs.readFileSync(path.join(base, name))).digest('hex') };
+}
+
+for (const c of [
+  { tool: 'uv' as const, zip: false, pin: PINNED_UV, folder: DAEMON_UV_FOLDER, exe: ['uv'], label: 'Pinned uv' },
+  { tool: 'gh' as const, zip: true, pin: PINNED_GH, folder: DAEMON_GH_FOLDER, exe: ['bin', 'gh'], label: 'Pinned gh' },
+  { tool: 'gh' as const, zip: false, pin: PINNED_GH, folder: DAEMON_GH_FOLDER, exe: ['bin', 'gh'], label: 'Pinned gh' },
+]) {
+  const up = c.tool.toUpperCase();
+  test(`tools.sh places the pinned ${c.tool} from a ${c.zip ? 'zip' : 'tar.gz'}, keeps a right one, and a wrong SHA-256 or version leaves no folder, or the old one, and a WARNING`, { skip: (isWin && 'bash: Mac and Linux') || (c.zip && !hasZip && 'no zip here') }, () => {
+    const tmp = tmpDir(`fftools${c.tool}-`);
+    const good = fakeUvGh(tmp, c.tool, c.pin.version, c.zip);
+    const env = { TMPDIR: tmp, [`FF_TOOLS_${up}_BASE`]: good.base, [`FF_TOOLS_${up}_ASSET`]: `${good.name} ${good.sha}` };
+    const fn = `ff_place_${c.tool}`;
+    const root = path.join(tmp, 'root');
+    const dir = path.join(root, 'daemon', c.folder);
+    const first = place(root, env, fn);
+    assert.equal(first.rc, 0, first.out);
+    assert.match(first.out, new RegExp(`${c.label}: ${c.pin.version.replace(/\./g, '\\.')} put at`));
+    assert.ok(fs.existsSync(path.join(dir, ...c.exe)), 'the program is at its place');
+    if (c.tool === 'uv') assert.ok(fs.existsSync(path.join(dir, 'uvx')), 'uvx beside uv');
+    assert.ok(fs.existsSync(path.join(dir, '.ff-pinned')), 'stamped with the archive SHA-256');
+    assert.deepEqual(fs.readdirSync(path.join(root, 'daemon')).sort(), [c.folder, `${c.tool}-package`].sort());
+    assert.ok(toolsOnlyRoot(root, fs.readdirSync(root)), `a root holding only the pinned ${c.tool} counts as empty for the first install`);
+    assert.match(place(root, env, fn).out, /\(kept\)/);
+
+    // A wrong SHA-256 on a fresh root: a WARNING, rc 1 (ff_place_pinned and ff_tools go on), and no folder.
+    const fresh = path.join(tmp, 'fresh');
+    const wrongFresh = place(fresh, { ...env, [`FF_TOOLS_${up}_ASSET`]: `${good.name} ${'0'.repeat(64)}` }, fn);
+    assert.equal(wrongFresh.rc, 1, wrongFresh.out);
+    assert.match(wrongFresh.out, /WARNING.*not the pinned/);
+    assert.ok(!fs.existsSync(path.join(fresh, 'daemon', c.folder)), 'nothing placed');
+    assert.deepEqual(fs.readdirSync(path.join(fresh, 'daemon')), [`${c.tool}-package`], 'no stage or partial download left');
+    assert.deepEqual(fs.readdirSync(path.join(fresh, 'daemon', `${c.tool}-package`)), [], 'nor a kept archive');
+
+    // Over a placed copy that is not the pinned one's stamp: the old one stays when the new one is wrong.
+    fs.writeFileSync(path.join(dir, '.ff-pinned'), 'other\n');
+    fs.rmSync(path.join(root, 'daemon', `${c.tool}-package`), { recursive: true });
+    const bad = fakeUvGh(tmp, c.tool, '0.0.1', c.zip);
+    const wrongSha = place(root, { ...env, [`FF_TOOLS_${up}_BASE`]: bad.base, [`FF_TOOLS_${up}_ASSET`]: `${bad.name} ${good.sha}` }, fn);
+    assert.equal(wrongSha.rc, 1, wrongSha.out);
+    assert.match(wrongSha.out, /WARNING.*not the pinned/);
+    const wrongVersion = place(root, { ...env, [`FF_TOOLS_${up}_BASE`]: bad.base, [`FF_TOOLS_${up}_ASSET`]: `${bad.name} ${bad.sha}` }, fn);
+    assert.equal(wrongVersion.rc, 1, wrongVersion.out);
+    assert.match(wrongVersion.out, /says 0\.0\.1/);
+    assert.ok(fs.existsSync(path.join(dir, ...c.exe)), 'the copy that was there stays');
+  });
+}
+
+test('tools.sh ff_place_pinned places uv and gh with node, Python and git-lfs, and a refused uv or gh is only a WARNING', { skip: (isWin && 'bash: Mac and Linux') || (!hasZip && 'no zip here') }, () => {
+  const tmp = tmpDir('fftoolsuvgh-');
+  const uv = fakeUvGh(tmp, 'uv', PINNED_UV.version, false);
+  const gh = fakeUvGh(tmp, 'gh', PINNED_GH.version, true);
+  const nowhere = path.join(tmp, 'nowhere');
+  // Node, Python and git-lfs cannot be fetched here, as in the test above; uv and gh can.
+  const env = { TMPDIR: tmp, FF_TOOLS_NODE_BASE: nowhere, FF_TOOLS_NODE_ASSET: 'x.tar.gz 00', FF_TOOLS_PYTHON_BASE: nowhere, FF_TOOLS_PYTHON_ASSET: 'x.tar.gz 00', FF_TOOLS_LFS_BASE: nowhere, FF_TOOLS_LFS_ASSET: 'x.tar.gz 00' };
+  const ok = place(path.join(tmp, 'root'), { ...env, FF_TOOLS_UV_BASE: uv.base, FF_TOOLS_UV_ASSET: `${uv.name} ${uv.sha}`, FF_TOOLS_GH_BASE: gh.base, FF_TOOLS_GH_ASSET: `${gh.name} ${gh.sha}` }, 'ff_place_pinned');
+  assert.equal(ok.rc, 0, ok.out);
+  assert.ok(fs.existsSync(path.join(tmp, 'root', 'daemon', DAEMON_UV_FOLDER, 'uvx')));
+  assert.ok(fs.existsSync(path.join(tmp, 'root', 'daemon', DAEMON_GH_FOLDER, 'bin', 'gh')));
+  const refused = place(path.join(tmp, 'root2'), { ...env, FF_TOOLS_UV_BASE: nowhere, FF_TOOLS_UV_ASSET: 'x.tar.gz 00', FF_TOOLS_GH_BASE: nowhere, FF_TOOLS_GH_ASSET: 'x.zip 00' }, 'ff_place_pinned');
+  assert.equal(refused.rc, 0, refused.out);
+  assert.match(refused.out, /WARNING: Pinned uv: could not download/);
+  assert.match(refused.out, /WARNING: Pinned gh: could not download/);
+  assert.ok(!fs.existsSync(path.join(tmp, 'root2', 'daemon', DAEMON_UV_FOLDER)) && !fs.existsSync(path.join(tmp, 'root2', 'daemon', DAEMON_GH_FOLDER)));
+});
 
 test('pathWithFirst: the pinned git-lfs goes first and appears once; with none, the PATH is unchanged', () => {
   assert.equal(pathWithFirst('/opt/homebrew/bin:/usr/bin', '/r/daemon/git-lfs-3.8.1'), '/r/daemon/git-lfs-3.8.1:/opt/homebrew/bin:/usr/bin');
