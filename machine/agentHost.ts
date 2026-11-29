@@ -256,6 +256,18 @@ export const OFFSET_WIDTH = 16;
 /** An offset as it is written in daemon.offset and daemon.offset.stop: zero-padded, which Number() and every older daemon read as it. */
 export const offsetText = (at: number) => String(at).padStart(OFFSET_WIDTH, '0');
 
+/**
+ * The position of the signal an agent host is forwarding now (w7104), for the daemon's forwarder: taken by its name and
+ * once, so a signal a listener sets off inside that one's emit (an 'ended') goes without it, never as its repeat.
+ */
+export function takeSignalPos(s: unknown, name: SignalName): SignalPos | undefined {
+  const h = s as { signalPos?: SignalPos & { name: SignalName } };
+  const sp = h.signalPos;
+  if (!sp || sp.name !== name) return undefined;
+  h.signalPos = undefined;
+  return { host: sp.host, at: sp.at };
+}
+
 export function hostFiles(dir: string) {
   const f = (n: string) => path.join(dir, n);
   return { dir, in: f('in.jsonl'), out: f('out.jsonl'), host: f('host.json'), state: f('state.json'), place: f('place.json'), offset: f('daemon.offset'), offsetStop: f('daemon.offset.stop'), signalled: f('daemon.signalled'), key: f('daemon.key'), beat: f('beat'), log: f('host.log'), creds: f('creds.sha'), lockEnv: f('lockenv.sha'), scope: f('scope'), progress: f('daemon.progress') };
@@ -534,8 +546,12 @@ export class HostedSession implements SessionHandle {
    * daemon started, whose signals go without it.
    */
   private hostKey?: string;
-  /** The signal being forwarded now, read by the daemon as it sends it (w7104). */
-  signalPos?: SignalPos;
+  /**
+   * The signal being forwarded now (w7104), taken by the daemon's forwarder as it sends that signal: by its name, and once,
+   * so a signal a listener sets off inside this one's emit (an 'ended') never goes with this one's position and is never
+   * dropped as its repeat (PR #1713's review).
+   */
+  signalPos?: SignalPos & { name: SignalName };
   private disposed = false;
   /** The host process's pid as launched (host.json says it too once written). */
   private pid?: number;
@@ -1185,7 +1201,7 @@ export class HostedSession implements SessionHandle {
         if (at && at <= this.signalledAt) return;
         // w7104: a kill can land between this send and the save below (Linux CI run 46308319233), so the next daemon reads
         // this line again; its key and end let the portal take it once.
-        this.signalPos = at && this.hostKey ? { host: this.hostKey, at } : undefined;
+        this.signalPos = at && this.hostKey ? { name: m.name, host: this.hostKey, at } : undefined;
         try {
           this.deps.events.emit(m.name, this, m.arg, ...(m.meta ? [m.meta] : []));
         } finally {
@@ -1196,8 +1212,10 @@ export class HostedSession implements SessionHandle {
           // Synchronous, as it is once a turn or so: the next daemon must never read it short of a signal sent.
           try {
             fs.writeFileSync(this.files.signalled, offsetText(at));
-          } catch {
-            // its folder is gone (the host is done): no daemon reads it again
+          } catch (e) {
+            // Its folder is gone (the host is done): no daemon reads it again. Anything else is logged (w7104's review): the
+            // next daemon would read this signal again, and the portal drops it as a repeat.
+            if (fs.existsSync(this.files.dir)) this.deps.log(`agent host ${id}: could not save ${this.files.signalled}: ${(e as Error).message}`);
           }
         }
         return;

@@ -3147,7 +3147,7 @@ export class MachineManager {
         const s = this.handle(msg.sessionId);
         // w7104: the next daemon read again a signal the one before had sent but not yet marked sent (killed in between):
         // taken once. A new host start has a new key, and its signals are all taken.
-        if (s && s.info.machineId === id && msg.pos) {
+        if (s && s.info.machineId === id && msg.pos && typeof msg.pos.host === 'string' && Number.isFinite(msg.pos.at)) {
           const last = this.signalPos.get(s.info.id);
           if (last && last.host === msg.pos.host && msg.pos.at <= last.at) {
             console.log(`machine ${id}: ${s.info.id}'s ${msg.name} signal came again (its daemon was killed before it saved that it sent it): dropped (w7104)`);

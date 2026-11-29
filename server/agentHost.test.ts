@@ -12,7 +12,9 @@ import type { AddressInfo } from 'node:net';
 import { Store } from './store.ts';
 import { SessionManager, isMidTurn, type SessionHandle, type TurnEndMeta } from './sessions.ts';
 import { MachineManager, RESUME_DELAY_MS } from './machines.ts';
-import { LineTail, hostAlive, hostFiles, offsetText, pidAlive } from '../machine/agentHost.ts';
+import { EventEmitter } from 'node:events';
+import { HostedSession, LineTail, hostAlive, hostFiles, offsetText, pidAlive, takeSignalPos } from '../machine/agentHost.ts';
+import type { SignalName, SignalPos } from './machineProtocol.ts';
 import type { Config } from './config.ts';
 import type { CatalogTool, LaunchSpec } from './launch.ts';
 import type { MachineSandbox } from '../shared/types.ts';
@@ -311,6 +313,35 @@ test("w7104: a daemon killed between forwarding a turn end and saving daemon.sig
   sessions.send(id, 'again');
   await until('its next turn', () => turnEnds.length === 2, 60_000, logs);
   assert.deepEqual(turnEnds, ['Echo: hello', 'Echo: again'], 'a turn after it still ends as it should');
+});
+
+test("w7104: a signal set off inside another signal's emit (an 'ended' a listener causes) goes without that signal's position, so the portal never drops it as a repeat", async () => {
+  // PR #1713's review: the position rides on the host while its signal is emitted; a listener that ends the agent there
+  // (endNow, 'ended') would have sent its 'ended' with the cap hit's position, and the portal dropped it as a repeat.
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ffsb-w7104-'));
+  const sent: { name: SignalName; pos?: SignalPos }[] = [];
+  const events = new EventEmitter();
+  // The daemon's forwarder (machine/daemon.ts) for these two, then a listener that ends the agent on a cap hit.
+  for (const n of ['workerCap', 'ended'] as SignalName[]) events.on(n, (h: unknown) => sent.push({ name: n, pos: takeSignalPos(h, n) }));
+  let s!: HostedSession;
+  events.on('workerCap', () => void s.endNow('cap'));
+  s = new HostedSession({ id: 'sess', title: 't', kind: 'worker', status: 'idle', pendingPermissions: [], turns: 0 } as never, 0, {
+    root, out: () => {}, events, handlers: () => ({}), spec: () => ({ cwd: root }) as never, editorUp: () => undefined, changed: () => {}, log: () => {},
+    launch: () => process.pid, procs: { alive: () => false, startedAt: async () => undefined, killTree: async () => {}, sleep: async () => {} },
+  } as never);
+  try {
+    s.send('hi');
+    const f = hostFiles(path.join(root, 'sess'));
+    fs.appendFileSync(f.out, JSON.stringify({ op: 'signal', name: 'workerCap', arg: { kind: 'memory' } }) + '\n');
+    (s as unknown as { poll: () => void }).poll();
+    const key = fs.readFileSync(f.key, 'utf8').trim();
+    assert.deepEqual(sent.map((x) => x.name), ['workerCap', 'ended']);
+    assert.deepEqual(sent[0].pos, { host: key, at: fs.statSync(f.out).size }, 'the cap hit goes with its host start and line end');
+    assert.equal(sent[1].pos, undefined, 'the ended it set off goes without one');
+    await s.settled();
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
 });
 
 test('w6548: LineTail says where each line it hands on ends, in bytes, across reads and a half line', () => {

@@ -221,10 +221,10 @@ export type DaemonSandbox = Omit<MachineSandbox, 'purpose' | 'sessionIds'>;
  * (server/junctionRmWarn.ts). The daemon writes the line to daemon.log and the portal to its own log, both of which outlast
  * the host (whose host.log goes with its folder). An older daemon or portal drops it.
  */
+export type SignalName = 'turnEnd' | 'permission' | 'result' | 'ended' | 'rateLimit' | 'tempSize' | 'workerCap' | 'junctionRm';
+
 /** Where a forwarded signal came from (w7104): the host start's key and its line's end in out.jsonl, in bytes. */
 export type SignalPos = { host: string; at: number };
-
-export type SignalName = 'turnEnd' | 'permission' | 'result' | 'ended' | 'rateLimit' | 'tempSize' | 'workerCap' | 'junctionRm';
 
 /** The refusal of unity and switch on a machine's main clone, by the portal and by the daemon (w536). */
 export const MAIN_CLONE_NO_AGENTS = "a machine's main clone takes no agents (w536): give a sandbox";
