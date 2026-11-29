@@ -34,8 +34,8 @@ const ROOT = ['FF_WORKER_ROOT', 'FF_PLAYER_SLOT_ROOT', 'UV_CACHE_DIR', 'UV_TOOL_
 
 /**
  * Switches the bridge and the game's editor scripts read. w6991: the bridge's own names one by one, not a `UNITY_MCP_`
- * prefix (any name under it passed, a short secret too): every `UNITY_MCP_*` that com.coplaydev.unity-mcp@da7b9ae4aeeb
- * reads (Editor/Helpers/TelemetryHelper.cs, Services/HttpAutoStartHandler.cs, Services/McpEditorShutdownCleanup.cs,
+ * prefix (any name under it passed, a short secret too): every `UNITY_MCP_*` that com.coplaydev.unity-mcp v10.3.0
+ * (the game's packages-lock.json pin) reads (Editor/Helpers/TelemetryHelper.cs, Services/HttpAutoStartHandler.cs, Services/McpEditorShutdownCleanup.cs,
  * Services/Transport/Transports/StdioBridgeHost.cs) and the game's editor scripts' UNITY_MCP_STATUS_DIR. A name a newer
  * bridge adds is left out and named in the start line; an editor that does not come up without it falls back.
  */

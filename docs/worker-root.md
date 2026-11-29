@@ -1075,7 +1075,7 @@ Then trial E on one machine as the stricter variant, if the holes or Low's quirk
   `fencedEditorEnv` (`machine/editorEnv.ts`, through `fencedLaunchEnv` in `machine/unity.ts`): Windows' own variables, the
   root's folders (`rootEnv`: Unity reads `UPM_CACHE_ROOT` and `ASSETSTORE_CACHE_PATH`), the bridge's own switches one by
   one (w6991: `UNITY_MCP_STATUS_DIR`, `UNITY_MCP_ALLOW_BATCH`, `UNITY_MCP_DISABLE_TELEMETRY`,
-  `UNITY_MCP_STDIO_COMMAND_TIMEOUT_MS`, every one com.coplaydev.unity-mcp@da7b9ae4aeeb reads; no `UNITY_MCP_` prefix), the switches the
+  `UNITY_MCP_STDIO_COMMAND_TIMEOUT_MS`, every one com.coplaydev.unity-mcp v10.3.0 reads; no `UNITY_MCP_` prefix), the switches the
   game's editor scripts read (`FF_TEST_HISTORY`, `UNITY_JOBS_NATIVE_LEAK_DETECTION_MODE`), then the launch's own
   variables (a name the launch sets itself, such as `TMPDIR`, is replaced, not reported left out); any name or value
   shaped like a credential (`secretEnvNames`) is dropped even where allowed. Licensing needs no variable

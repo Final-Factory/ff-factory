@@ -236,6 +236,34 @@ test('w6991: the pool tells the editor object it drops on a release, so its boot
   assert.ok(releasedEditors.has(where), 'release() did not reach the editor object');
 });
 
+test('w6991: the pool tells the editor object it drops on a delete too', async (t) => {
+  const r = repos();
+  t.after(r.cleanup);
+  const { p } = pool(r);
+  await p.create({ id: 'sb1', branch: 'sandbox/sb1', base: 'origin/master', seedLibrary: false, startUnity: false });
+  await ready(p, 'sb1');
+  await p.unity('sb1', 'start');
+  const where = p.list().find((x) => x.id === 'sb1')!.path;
+  releasedEditors.clear();
+  assert.match(await p.remove('sb1'), /^Deleted sandbox sb1/);
+  assert.ok(releasedEditors.has(where), 'remove() did not reach the editor object');
+});
+
+test('w6991: a release that lands while the fallback stops the hung editor starts nothing after the stop', async () => {
+  fullEnvFallback.clear();
+  const { w, u } = fakeWin(); // alive, log silent: the fallback stops it first
+  const d = (u as unknown as { d: UnityDeps }).d;
+  const kill = d.kill;
+  d.kill = (pid, sig) => {
+    u.release();
+    return kill(pid, sig);
+  };
+  await u.start();
+  assert.equal(await u.bootChecking, 'ended');
+  assert.equal(w.launches.length, 1);
+  fullEnvFallback.clear();
+});
+
 test("w6991: the watch's restart during a boot check ends it and starts a new one; the fallback start sets no boot check of its own", async () => {
   fullEnvFallback.clear();
   const a = fakeWin();

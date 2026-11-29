@@ -608,8 +608,11 @@ export class MacUnity {
    * check still running ends, so it never restarts an editor in a sandbox the pool no longer has.
    */
   release(): void {
+    this.released = true;
     this.launchGen++;
   }
+  /** w6991: set by release(); a fallback whose stop (up to ~17 s) a release lands in starts nothing after it. */
+  private released = false;
 
   constructor(repo: string, deps?: UnityDeps, bin?: () => string, platform: UnityPlatform = 'darwin', where: UnityLocation = {}, opts: { logFile?: string; fence?: () => EditorFence | undefined; env?: Record<string, string> | (() => Record<string, string>); gitPackages?: GitPackages } = {}) {
     this.repo = norm(repo);
@@ -917,6 +920,7 @@ export class MacUnity {
         fullEnvFallback.add(this.repo);
         log(fencedEditorFallbackWarning(this.repo, why, minimal));
         if (alive) await this.stop({ force: true });
+        if (this.released) return 'ended'; // w6991: released during the stop (stop() bumps launchGen itself)
         log(`editor env (w5901): ${this.repo}: ${await this.start()}`);
         return 'fell-back';
       }
