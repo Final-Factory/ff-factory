@@ -84,6 +84,7 @@ static void Say(const char *s) {
     return;
   }
   if (Out < 0) return;
+  if (OutBroken) return; /* one failed write ends the client: no later line goes after a half one (review w7113 N2) */
   char *b = malloc(n + 1);
   memcpy(b, s, n);
   b[n] = '\n';
@@ -958,8 +959,9 @@ static pid_t (*DaemonPid)(void) = RealDaemonPid;
 static bool (*LiveId)(pid_t, PeerId *) = RealLiveId;
 static bool (*PeerSandboxed)(const PeerId *) = RealPeerSandboxed;
 
-/* The daemon's pid, read again at most every 10 s, so a loop of refused connects costs no launchctl per connect. */
-static pid_t CachedDaemon;
+/* The daemon's process, its pid and pid version, read again at most every 10 s, so a loop of refused connects costs no
+ * launchctl per connect. The identity is cached, not the pid alone, so a pid handed out again is no match (review w7113 N1). */
+static PeerId CachedDaemon;
 static int64_t CachedAt = -1000000;
 
 /* Why a peer may not be served, or NULL. It must be the daemon's process itself: the account's uid, the pid launchd runs the
@@ -968,13 +970,20 @@ static const char *PeerVerdict(uid_t sockUid, const PeerId *p) {
   static char why[200];
   if (sockUid != Uid || p->euid != Uid) return "another account than the daemon's";
   int64_t now = NowMs();
-  if (p->pid != CachedDaemon && now - CachedAt >= 10000) { CachedDaemon = DaemonPid(); CachedAt = now; }
-  if (CachedDaemon <= 0) {
+  bool same = CachedDaemon.pid > 0 && p->pid == CachedDaemon.pid && p->pidversion == CachedDaemon.pidversion;
+  if (!same && now - CachedAt >= 10000) {
+    CachedAt = now;
+    memset(&CachedDaemon, 0, sizeof CachedDaemon);
+    pid_t d = DaemonPid();
+    PeerId id;
+    if (d > 0 && LiveId(d, &id) && id.pid == d) CachedDaemon = id;
+  }
+  if (CachedDaemon.pid <= 0) {
     snprintf(why, sizeof why, "the daemon's job %s runs no process now", Label);
     return why;
   }
-  if (p->pid != CachedDaemon) {
-    snprintf(why, sizeof why, "not the daemon (launchd runs %s as pid %d)", Label, (int)CachedDaemon);
+  if (p->pid != CachedDaemon.pid || p->pidversion != CachedDaemon.pidversion) {
+    snprintf(why, sizeof why, "not the daemon (launchd runs %s as pid %d)", Label, (int)CachedDaemon.pid);
     return why;
   }
   PeerId live;
@@ -1457,6 +1466,19 @@ static int SelfTest(void) {
     Expect(FakeDaemonCalls == calls, "a connect loop runs no launchctl per connect");
     PeerId reused = {501, 4000, 6, false, {{0}}};
     Expect(PeerVerdict(501, &reused) != NULL, "the daemon's pid handed out again (another pid version) is refused");
+    {
+      /* review w7113 N1: the daemon dies, its job runs again as 5000, and 4000 goes to another process; an hour on, that
+       * process is still not the daemon */
+      int64_t was = FakeNow;
+      FakeDaemon = 5000; FakeDaemonVersion = 8;
+      FakeNow += 3600000;
+      PeerId taken = {501, 4000, 99, false, {{0}}};
+      Expect(PeerVerdict(501, &taken) != NULL, "a reused pid read after the cache has aged is refused");
+      PeerId again = {501, 5000, 8, false, {{0}}};
+      Expect(PeerVerdict(501, &again) == NULL, "the job's new process is served");
+      FakeNow = was; FakeDaemon = 4000; FakeDaemonVersion = 7; CachedAt = -1000000;
+      memset(&CachedDaemon, 0, sizeof CachedDaemon);
+    }
     PeerId root = {0, 4000, 7, false, {{0}}};
     Expect(PeerVerdict(501, &root) != NULL && PeerVerdict(0, &d) != NULL, "another uid is refused");
     FakeSandboxedPeer = true;
