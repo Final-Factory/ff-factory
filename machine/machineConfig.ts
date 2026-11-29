@@ -7,7 +7,7 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { machineConfigPath, machineConfigReport, type MachineConfig, type MachineConfigRead, type MachineConfigReport } from '../shared/machineConfig.ts';
+import { convergeDaemonConfig, machineConfigMode, machineConfigPath, machineConfigReport, workerFenceOf, type MachineConfig, type MachineConfigRead, type MachineConfigReport } from '../shared/machineConfig.ts';
 
 const execFileP = promisify(execFile);
 
@@ -35,9 +35,22 @@ export function readMachineConfigReport(o: {
   platform?: NodeJS.Platform;
   env?: NodeJS.ProcessEnv;
   file?: string;
+  /** w7002: machineConfigTrust's answer, once the daemon has it (enforce only; absent, or of another file: not checked yet). */
+  trust?: { held?: string; stamp: string };
 }): MachineConfigReport {
   const file = o.file ?? machineConfigPath(o.platform ?? process.platform, o.env ?? process.env, o.home);
   const daemon = o.daemon ?? rawDaemonJson(o.configFile);
+  const mode = machineConfigMode(daemon.machineConfig);
+  // A file changed since its check (another stamp, before or after this read) is not checked yet: its owner may be another.
+  const platform = o.platform ?? process.platform;
+  const before = trustStamp(file, daemon, platform);
+  const report = readReport(file, daemon, o);
+  const checked = o.trust && o.trust.stamp === before && before === trustStamp(file, daemon, platform) ? o.trust : undefined;
+  const trust = mode === 'warn' ? {} : checked ? (checked.held ? { held: checked.held } : { trusted: true as const }) : { held: 'not checked yet' };
+  return { ...report, mode, ...trust };
+}
+
+function readReport(file: string, daemon: Record<string, unknown>, o: { root?: string; home: string }): MachineConfigReport {
   let text: string | undefined;
   let readError: string | undefined;
   try {
@@ -46,6 +59,74 @@ export function readMachineConfigReport(o: {
     if ((e as NodeJS.ErrnoException).code !== 'ENOENT') readError = (e as Error).message;
   }
   return machineConfigReport(file, text, daemon, { root: o.root, home: o.home, readError });
+}
+
+/** w7002: the file as it is now (its size, change time and inode), or "missing": a trust check holds for one stamp only. */
+export function machineConfigStamp(file: string): string {
+  try {
+    // bigint: an NTFS file id is past a Number's exact integers (measured on BEAST's F:, w7002 review N3).
+    const s = fs.statSync(file, { bigint: true });
+    return `${s.size}:${s.mtimeNs}:${s.ctimeNs}:${s.ino}`;
+  } catch {
+    return 'missing';
+  }
+}
+
+/**
+ * What a trust verdict holds for (w7002 review N7): the file as it is now, and daemon.json's worker fence as written, so
+ * turning the fence off or on makes the verdict "not checked yet" again (the machine id is the daemon's own, fixed).
+ */
+function trustStamp(file: string, daemon: Record<string, unknown>, platform: NodeJS.Platform): string {
+  return `${machineConfigStamp(file)}|fence ${JSON.stringify(daemon[workerFenceOf(platform).key] ?? null)}`;
+}
+
+/**
+ * w7002: how long the daemon waits before its next trust check, or undefined for none (review 2: one rule, tested):
+ * `failures` checks in a row that gave no verdict to keep. An owner check that could not run waits 1, 2, 4 ... minutes,
+ * a file that changed during its check 5, 10, 20 ... seconds; both at most 30 minutes.
+ */
+export function machineConfigRecheckDelay(failures: number, why: 'retry' | 'changed' | undefined): number | undefined {
+  if (!why || failures < 1) return undefined;
+  return Math.min((why === 'retry' ? 60_000 : 5_000) * 2 ** Math.min(failures - 1, 20), 30 * 60_000);
+}
+
+/**
+ * w7002: whether an enforcing daemon may have the portal act on its file, as an enforcing update would act on it
+ * (convergeDaemonConfig with the owner check): `held` says why not. Warn, or no file: nothing is held. The owner check
+ * runs PowerShell on Windows, so the daemon runs this once after it starts, never in its hello. `retry`: the owner could
+ * not be read (PowerShell slow or failing), so the verdict is not one to keep (w7002 review S5).
+ */
+export async function machineConfigTrust(o: {
+  configFile?: string;
+  daemon?: Record<string, unknown>;
+  id: string;
+  home: string;
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
+  file?: string;
+  /** Tests: the owner check (machineConfigOwnerProblem). */
+  ownerCheck?: (file: string, platform: NodeJS.Platform) => Promise<string | undefined>;
+}): Promise<{ held?: string; stamp: string; retry?: true }> {
+  const platform = o.platform ?? process.platform;
+  const file = o.file ?? machineConfigPath(platform, o.env ?? process.env, o.home);
+  const daemon = o.daemon ?? rawDaemonJson(o.configFile);
+  // Taken before the read, so a file changed during the check reads as another stamp and is checked again.
+  const stamp = trustStamp(file, daemon, platform);
+  if (machineConfigMode(daemon.machineConfig) !== 'enforce') return { stamp };
+  const read = readMachineConfigFile(file);
+  const fence = workerFenceOf(platform);
+  let ownerProblem: string | undefined;
+  if (read.state === 'read' && daemon[fence.key] === fence.want) {
+    try {
+      ownerProblem = await (o.ownerCheck ?? ((f, p) => machineConfigOwnerProblem(f, { platform: p })))(file, platform);
+    } catch (e) {
+      ownerProblem = `${OWNER_UNREAD} (${(e as Error).message.split(/\r?\n/)[0]})`;
+    }
+  }
+  const held = convergeDaemonConfig({ daemon, id: o.id, platform, read, ownerProblem }).held;
+  if (!held) return { stamp };
+  // The owner check's own answer says it could not run (review 2: never a match inside another reason's text).
+  return ownerProblem?.startsWith(OWNER_UNREAD) ? { held, stamp, retry: true } : { held, stamp };
 }
 
 // ---------------------------------------------------------------- enforce stage (w6949): the installer's and updater's IO
@@ -58,6 +139,9 @@ export function readMachineConfigFile(file: string): MachineConfigRead {
     return (e as NodeJS.ErrnoException).code === 'ENOENT' ? { state: 'missing' } : { state: 'unreadable', reason: (e as Error).message };
   }
 }
+
+/** How an owner check that could not run begins its reason (machineConfigTrust retries it). */
+export const OWNER_UNREAD = 'its owner could not be read';
 
 /** Owners a file of the config may have on Windows besides the daemon's own account: Administrators and SYSTEM. */
 export const TRUSTED_OWNER_SIDS = ['S-1-5-32-544', 'S-1-5-18'] as const;
@@ -76,11 +160,20 @@ export async function machineConfigOwnerProblem(file: string, o: { platform?: No
     // tell: the mandatory label does, and Get-Acl's Sddl leaves it out while icacls prints it (measured on BEAST, w6949).
     const script = `$ErrorActionPreference='Stop'; foreach ($p in @(${psQuote(dir)},${psQuote(file)})) { (Get-Acl -LiteralPath $p).GetOwner([Security.Principal.SecurityIdentifier]).Value; if ((icacls.exe $p | Out-String) -match 'Mandatory Label\\\\(Low|Untrusted) Mandatory Level') { 'low' } else { 'ok' } }; [Security.Principal.WindowsIdentity]::GetCurrent().User.Value`;
     let out: string;
+    // Windows PowerShell 5.1 started from a PowerShell 7 session (install.ps1 run in pwsh, a GitHub step) inherits pwsh's
+    // PSModulePath, and Get-Acl's module (Microsoft.PowerShell.Security) then fails to load (w7001, CI at 989cc7c1): with
+    // the variable left out, 5.1 builds its own default.
+    const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => k.toLowerCase() !== 'psmodulepath'));
     try {
-      out = (await execFileP('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { timeout: 60_000, windowsHide: true })).stdout;
+      out = (await execFileP('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { timeout: 60_000, windowsHide: true, env })).stdout;
     } catch (e) {
-      return `its owner could not be read (${(e as Error).message.split(/\r?\n/)[0]})`;
+      // The message's first line is the command echoed back; PowerShell's own reason is in stderr.
+      const why = String((e as { stderr?: unknown }).stderr ?? '').split(/\r?\n/).map((s) => s.trim()).find(Boolean) ?? (e as Error).message.split(/\r?\n/)[0];
+      return `${OWNER_UNREAD} (${why})`;
     }
+    // Fewer than its five lines (PowerShell exited 0 but printed nothing, say) is no verdict either (review 2).
+    const lines = out.split(/\r?\n/).filter((l) => l.trim()).length;
+    if (lines < 5) return `${OWNER_UNREAD} (PowerShell printed ${lines} of its 5 lines)`;
     return windowsOwnerProblem(out, o.trustedSids);
   }
   const uid = process.getuid?.() ?? -1;

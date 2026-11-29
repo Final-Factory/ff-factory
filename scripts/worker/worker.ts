@@ -25,6 +25,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { checkMode, checkSteps, readStepsFile, sha256Hex, stepsFromBytes, MAX_STEPS_BYTES, type CheckMode, type ElevatedStep } from './elevatedCheck.ts';
 import { newLinuxCode, swapInLinuxCode } from './linuxCode.ts';
 import { LABEL, MIN_NODE, agentPath, bundle, macControlScript, macProbeScript, macReloadLines, nodeSupport, parseMacProbe, parseWinProbe, plist } from '../../server/machineDeploy.ts';
 import { linuxControlScript, linuxReloadLines, parseUnitShow, systemdUnit, unitFile, unitName, unitPathOf, withUnitPath } from '../../server/machineDeployLinux.ts';
@@ -39,6 +40,7 @@ import { REINSTALL_KEEPS, driveRootOf, isHostFile, moveMap, readMoved, rebaseJso
 import { readJsonDurable as readJsonFile } from '../../server/durable.ts';
 import { publishAgentTools } from '../../server/agentTools.ts';
 import { agentGitDir, ensureAgentGit } from '../../server/agentGit.ts';
+import { ensureAgentGh, ensureAgentUv } from '../../server/agentUvGh.ts';
 import { gitFence, gitFenceEnv, isGit, REFUSED_EXIT, refusedStderr } from '../../server/safeGit.ts';
 import { daemonNodePinLine } from '../../shared/machineBaseline.ts';
 import { pathWithFirst, pinnedLfsDir, pinnedNode, placePinnedTools, toolsOnlyRoot, withoutGonePinned } from './unixTools.ts';
@@ -240,6 +242,12 @@ export interface InstallOptions {
   seedFrom?: string;
   /** daemon.json settings the old daemon had (a migration: its host guard, protected paths, MCP server, limits). */
   carry?: Record<string, unknown>;
+  /** w7001, a fresh install's own --worker-fence (the update's is UpdateFlags.workerFence): "on" sets this platform's fence key. */
+  workerFence?: 'on' | 'off';
+  /** w7001, a fresh install's own --machine-config: written as daemon.json's `machineConfig`; enforce takes the machine config file's chosen keys. */
+  machineConfig?: MachineConfigMode;
+  /** w7001: the machine config file a test install reads and writes instead of the OS's (machineConfigPath); never a real worker's. */
+  machineConfigFile?: string;
   /** A migration replaces the old daemon's service on purpose (worker.ts migrate). */
   replacesService?: boolean;
   /**
@@ -1229,7 +1237,7 @@ async function giveRoot(l: Layout, owner: string) {
 // ---------------------------------------------------------------- the Dev Drive (w900)
 
 const devDriveScript = () => path.join(SRC, 'scripts', 'worker', 'devdrive.ps1');
-const devDrivePsArgs = (a: string[]) => ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', devDriveScript(), ...a];
+export const devDrivePsArgs = (a: string[]) => ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', devDriveScript(), ...a];
 export const devDriveFile = (root: string) => path.join(root, 'devdrive.json');
 
 /** What devdrive.ps1 says about the drive without changing it (no administrator needed): attached? which letter? `host`: the folder that holds the VHDX. */
@@ -1261,7 +1269,7 @@ async function devDriveEnsure(host: string, args: string[], action = 'ensure', s
     text = r.stdout;
     if (r.code !== 0) throw new Error(`the Dev Drive could not be set up: ${devDriveFailure(r)}`);
   } else {
-    text = await elevatedSteps([{ kind: 'dev-drive', args: psArgs }], promptTimeoutMs, strict);
+    text = await elevatedSteps([{ kind: 'dev-drive', args: psArgs }], { ...(promptTimeoutMs ? { timeoutMs: promptTimeoutMs } : {}), strict });
     for (const line of text.split('\n')) if (line.trim() && !line.startsWith('FFW-DEVDRIVE')) say(`  ${line.trim()}`);
   }
   const out = parseDevDriveOutput(text);
@@ -1722,7 +1730,7 @@ export function syncPlayerFolders(players: string, keep: string[], log: (line: s
   return out;
 }
 
-function firewallArgs(action: 'add' | 'remove', l: Layout, slots: number, editors: string[], suffix?: string): string[] {
+export function firewallArgs(action: 'add' | 'remove', l: Layout, slots: number, editors: string[], suffix?: string): string[] {
   const script = path.join(SRC, 'scripts', 'worker', 'firewall.ps1');
   // The agents' node (w1742, server/agentNode.ts): its path gets its rule before the rollout first puts node there.
   // From the tailnet only, always (w6913): no install, update or repair makes it wider.
@@ -1737,22 +1745,32 @@ function firewallArgs(action: 'add' | 'remove', l: Layout, slots: number, editor
  * portal's key in C:\ProgramData\ssh\administrators_authorized_keys for an admin account (w568), which a non-elevated
  * admin cannot even read.
  */
-export type ElevatedStep = { kind: 'firewall'; args: string[] } | { kind: 'authorize-key'; file: string; line: string } | { kind: 'revoke-key'; file: string; blob: string } | { kind: 'dev-drive'; args: string[] };
+export type { ElevatedStep } from './elevatedCheck.ts';
 
 /** Run the steps in this process when it is elevated, else in an elevated copy of this script (one prompt). Returns its log. */
-async function elevatedSteps(steps: ElevatedStep[], timeoutMs?: number, strict = false): Promise<string> {
+async function elevatedSteps(steps: ElevatedStep[], o: { root?: string; timeoutMs?: number; strict?: boolean } = {}): Promise<string> {
   if (!steps.length) return '';
+  const { root, timeoutMs, strict = false } = o;
+  // w7032: only Windows launches an elevated half (Start-Process -Verb RunAs). macOS and Linux have no step that needs
+  // root: say so rather than start powershell.exe there.
+  if (!isWin && !elevated()) throw new Error(`the administrator steps (${steps.map((s) => s.kind).join(', ')}) run only on Windows; this installer never elevates on ${process.platform}`);
   const tag = `${process.pid}-${crypto.randomUUID().slice(0, 8)}`;
   const log = path.join(os.tmpdir(), `ff-worker-elevated-${tag}.log`);
   const file = path.join(os.tmpdir(), `ff-worker-elevated-${tag}.json`);
-  fs.writeFileSync(file, JSON.stringify(steps));
+  // w7032: %TEMP% is writable by every process of this account, so the elevated half takes the file only with the
+  // SHA-256 of these exact bytes, passed on its command line (elevatedCheck.ts).
+  const bytes = Buffer.from(JSON.stringify(steps), 'utf8');
+  if (bytes.length > MAX_STEPS_BYTES) throw new Error(`the administrator steps are ${bytes.length} bytes, over the ${MAX_STEPS_BYTES} the elevated half reads`);
+  fs.writeFileSync(file, bytes, { flag: 'wx' });
   try {
     let code = 0;
     let out = '';
-    if (elevated()) code = await runElevatedSteps(steps, log);
+    if (elevated()) code = await runElevatedSteps(steps, log, { root });
     else {
       // Start-Process -Verb RunAs takes one argument string; it reaches PowerShell through the environment, unquoted by no shell.
-      const args = [...process.execArgv, path.join(SRC, 'scripts', 'worker', 'worker.ts'), 'elevated', '--steps', file, '--log', log];
+      // FFW_ELEVATED_HASH=warn (w7032's recovery, set over the portal's ssh) turns the hash check into a warning.
+      const hashMode = checkMode(process.env.FFW_ELEVATED_HASH, 'enforce');
+      const args = [...process.execArgv, path.join(SRC, 'scripts', 'worker', 'worker.ts'), 'elevated', '--steps', file, '--sha256', sha256Hex(bytes), '--log', log, ...(root ? ['--root', root] : []), ...(hashMode === 'warn' ? ['--hash', 'warn'] : [])];
       const line = args.map((a) => (/[\s;]/.test(a) ? `"${a}"` : a)).join(' ');
       // w6665: strict (every install, update and heal since w6913) counts a declined prompt as declined: without -ErrorAction Stop a failed
       // Start-Process leaves $p null and `exit $p.ExitCode` exits 0 (measured, a missing exe: exit 0), so it looked done.
@@ -1772,10 +1790,39 @@ async function elevatedSteps(steps: ElevatedStep[], timeoutMs?: number, strict =
   }
 }
 
+/**
+ * `worker.ts elevated` (w7032): the steps file read ONCE, its bytes checked against --sha256 from the command line and
+ * parsed from those same bytes, then run. A swapped, edited or oversized file is refused before any step runs.
+ */
+export async function elevatedFromFile(opts: Record<string, string>): Promise<number> {
+  let got: { steps: ElevatedStep[]; warnings: string[] };
+  try {
+    got = stepsFromBytes(readStepsFile(opts.steps), opts.sha256, checkMode(opts.hash, 'enforce'));
+  } catch (e) {
+    fs.appendFileSync(opts.log, `FAILED: ${(e as Error).message}\n`);
+    return 1;
+  }
+  return runElevatedSteps(got.steps, opts.log, { ...(opts.root ? { root: opts.root } : {}), check: checkMode(opts.check, 'warn'), warnings: got.warnings });
+}
+
+/** What the elevated half checks the steps against: this code's own scripts, the shared key file, the root it was given. */
+export const elevatedCheckContext = (root?: string) => ({
+  platform: process.platform,
+  ...(root ? { root } : {}),
+  firewallScript: path.join(SRC, 'scripts', 'worker', 'firewall.ps1'),
+  devDriveScript: devDriveScript(),
+  adminKeysFile: authorizedKeysFile('win32', os.homedir(), true),
+});
+
 /** The elevated half (`worker.ts elevated`): each step in order, its words appended to `log`. Returns an exit code. */
-export async function runElevatedSteps(steps: ElevatedStep[], log: string): Promise<number> {
+export async function runElevatedSteps(steps: ElevatedStep[], log: string, o: { root?: string; check?: CheckMode; warnings?: string[] } = {}): Promise<number> {
   const note = (line: string) => fs.appendFileSync(log, `${line}\n`);
   try {
+    for (const w of o.warnings ?? []) note(w);
+    // w7032: every step's fields, checked before any runs. Warn-only (the lockout rule); --check enforce refuses.
+    const problems = checkSteps(steps, elevatedCheckContext(o.root));
+    if (problems.length && o.check === 'enforce') throw new Error(`refused the administrator steps (w7032): ${problems.join('; ')}`);
+    for (const p of problems) note(`WARNING: administrator step check (w7032, warn only): ${p}`);
     for (const s of steps) {
       if (s.kind === 'firewall') {
         const r = await exec('powershell.exe', [...s.args, '-LogFile', log]);
@@ -2067,6 +2114,10 @@ export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'pre
     say(`Dev Drive: not made, and the install carries on without it (sandboxes stay on ${path.win32.parse(l.root).root}): ${(e as Error).message}\nRun the update with -DevDrive once that is fixed, or install with -NoDevDrive to stop this message.`);
   }
 
+  // w7001: a fresh install or a reinstall takes this machine's config file as an update does (an update converged it
+  // already), after the Dev Drive and before anything reads the options the file may set (unitySlotsDir, below).
+  const mc = o.update ? undefined : await installMachineConfig(o, id, { l });
+
   // The Unity slots mailbox is the root's own, <root>/unity-slots (machine/daemon.ts withRootDefaults, w5377): nothing
   // outside the root to note, unless the install names one there. An entry an older install left (the home folder's
   // ~/.ff-factory/unity-slots) is dropped, or every update report goes on listing it (BEAST, w5402).
@@ -2085,6 +2136,12 @@ export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'pre
   writeManifest(l.root, m);
   const d = isWin ? await installDaemonWin(o, l, id, f.probe) : isLinux ? await installDaemonLinux(o, l, id, f.probe) : await installDaemonMac(o, l, id, f.probe);
   say(`Daemon ${d.version} installed as ${serviceNoun(o.service)}${d.started ? ' and started' : ' (it starts at the next logon)'}.`);
+  // w7001: a daemon that starts only at the next logon cannot be seen through with the file's values, so it starts on the
+  // daemon.json the install writes without them, with warn; the next update with enforce takes them, seen through.
+  if (!d.started && mc?.converge.changed.length) {
+    for (const line of installMachineConfigPutBack(o, l, id, f.probe.claude, mc, 'it starts only at the next logon, so the install cannot see it through')) say(line);
+    mc.converge = { ...mc.converge, held: 'put back: the daemon was not started' };
+  }
   if (isLinux && f.display === false) say("Note: no desktop session's display reaches the user's systemd manager yet, so Unity editors cannot open here. Log in to the desktop (the daemon also starts with each desktop login); turn on automatic login for an unattended PC.");
   await requireSupervisor(l, o.service, d.started);
   // No Unity slots pointer: the mailbox stays at its standard place in the home folder (daemonJson), where the daemon,
@@ -2163,7 +2220,7 @@ export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'pre
       say(`${what} (one administrator prompt${decision.onDesktop ? " on this PC's desktop, waited for 5 minutes" : ''}; ${decision.why})...`);
       try {
         // Strict (w6665): a declined prompt counts as declined, never as done.
-        const text = await elevatedSteps(steps, decision.onDesktop ? 5 * 60_000 : undefined, true);
+        const text = await elevatedSteps(steps, { root: l.root, ...(decision.onDesktop ? { timeoutMs: 5 * 60_000 } : {}), strict: true });
         if (steps.some((s) => s.kind === 'firewall')) {
           recordFirewall();
           say("The agent node's rule: from the tailnet only (100.64.0.0/10, fd7a:115c:a1e0::/48), on every Windows worker (w6913).");
@@ -2223,22 +2280,34 @@ export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'pre
   // w6913: a fresh install or join says at once when its elevated step left the machine off the helper baseline (a
   // declined prompt still exits 0); an update says it at its end, after the restart.
   if (!o.update) await helperBaselineReport(l, m, 'warn');
-  if (!o.update) machineConfigSay(l);
+  // A test install's own --machine-config-file is not the file the report reads (this OS's path), so it says nothing then.
+  if (!o.update && !o.machineConfigFile) machineConfigSay(l);
 
   // 6. The portal sees it.
-  const p = new Progress();
-  for (let i = 0; i < 45; i++) {
-    const w = await whoami(o.portalUrl, o.token);
-    if (w.ok && w.me.online) {
-      p.done(`The portal sees ${id} online${w.me.root ? ` with root ${w.me.root}` : ''}.`);
-      await nightlyTaskCheck(l);
-      summary(l, m);
-      return true;
+  let online = await portalSeesIt(o, id);
+  // w7001's recovery, with nobody at the machine: a daemon that does not connect with values it took from the file gets the
+  // daemon.json the install writes without them, with machineConfig warn, and starts again; the file is left as it was.
+  if (!online && d.started && mc && !mc.converge.held && mc.converge.changed.length) {
+    mc.converge = { ...mc.converge, held: 'put back after the daemon did not connect' };
+    try {
+      for (const line of installMachineConfigPutBack(o, l, id, f.probe.claude, mc, 'the daemon did not connect with them')) say(line);
+      if (isWin) await ps('restarting the daemon', win.controlScript('restart', l.daemon, { task: o.service, only: true }));
+      else if (isLinux) await bash('restarting the daemon', linuxControlScript('restart', o.service));
+      else await bash('restarting the daemon', macControlScript('restart', o.service));
+      online = await portalSeesIt(o, id);
+    } catch (e) {
+      // The put-back is written before the restart: a failed restart leaves it for the daemon's next start.
+      say(`WARNING: machine config (w7001): the put-back's restart failed (${(e as Error).message.split(/\r?\n/)[0]}); daemon.json is the one without the file's values, for the daemon's next start.`);
     }
-    p.update(`waiting for the daemon to connect to ${o.portalUrl} (${i * 2}s)`);
-    await new Promise((r) => setTimeout(r, 2000));
   }
-  p.done(`The daemon has not connected yet. Its log: ${path.join(l.logs, 'daemon.log')}`);
+  if (online) {
+    // Only an install seen through writes the file (seeding one where there was none), as an update does.
+    if (mc) for (const line of machineConfigWrite(mc.file, mc.converge, JSON.parse(fs.readFileSync(path.join(l.daemon, 'daemon.json'), 'utf8')))) say(line);
+    await nightlyTaskCheck(l);
+    summary(l, m);
+    return true;
+  }
+  say(`The daemon has not connected yet. Its log: ${path.join(l.logs, 'daemon.log')}`);
   process.exitCode = 1;
   await nightlyTaskCheck(l);
   summary(l, m);
@@ -3111,6 +3180,10 @@ export async function tools(root: string, ownerFlag?: string): Promise<number> {
   if ((await ensureAgentGit(l.root, { exec, say, platform: process.platform })) === 'installed' && owner) {
     await giveTo(owner, [agentGitDir(l.root)]).catch((e) => say(`WARNING: could not give ${agentGitDir(l.root)} to ${owner}: ${(e as Error).message}`));
   }
+  // w7004 step 2: the pinned uv and gh (server/agentUvGh.ts), placed and used by nothing yet; a WARNING when one cannot be.
+  for (const placed of [await ensureAgentUv(l.root, { exec, say, platform: process.platform }), await ensureAgentGh(l.root, { exec, say, platform: process.platform })]) {
+    if (placed?.status === 'installed' && owner) await giveTo(owner, [placed.dir]).catch((e) => say(`WARNING: could not give ${placed.dir} to ${owner}: ${(e as Error).message}`));
+  }
   // w6913: every Windows worker's rules are checked, whatever root.json remembers; a test install (daemon.json leftovers
   // false, as planUpdate keeps it) only the groups it made, so a test root never makes a person's PC's live groups.
   if (isWin && (m.outside.some((x) => x.kind === 'firewall-group') || (!m.firewallSuffix && !testInstall && heal === 'on'))) await firewallRepair(l, m, heal);
@@ -3167,6 +3240,53 @@ export async function machineConfigBefore(config: Record<string, unknown>, f: { 
   const acted = machineConfigMode(daemon.machineConfig) === 'enforce' && read.state === 'read' && daemon[fence.key] === fence.want;
   const ownerProblem = acted ? await machineConfigOwnerProblem(file, { platform, trustedSids: o.trustedSids }) : undefined;
   return { file, converge: convergeDaemonConfig({ daemon, id, platform, read, ownerProblem }) };
+}
+
+/**
+ * w7001, a fresh install or a reinstall (docs/machine-config.md): the settings it writes daemon.json from (a reinstall's
+ * carried daemon.json, else none), with this run's --machine-config and --worker-fence, go through the same step and checks
+ * an update makes (machineConfigBefore). Enforce, the file acted on: the install writes its chosen keys. The fence comes only
+ * from the flag or the carried daemon.json, never the file; warn changes nothing (machineConfigSay reports the drift after).
+ * `plain` is what the install writes without the file, for the put-back. Exported for tests.
+ */
+export async function installMachineConfig(o: InstallOptions, id: string, x: { platform?: NodeJS.Platform; l: Layout }): Promise<{ file: string; converge: MachineConfigConverge; plain: Record<string, unknown>; plainUnitySlotsDir?: string }> {
+  const platform = x.platform ?? process.platform;
+  const plain = applyWorkerFence({ ...(o.carry ?? {}), ...(o.machineConfig ? { machineConfig: o.machineConfig } : {}) }, o.workerFence, platform);
+  const mc = await machineConfigBefore(plain, {}, id, { platform, ...(o.machineConfigFile ? { file: o.machineConfigFile } : {}) });
+  for (const line of machineConfigBeforeLines(mc)) say(line.replace('the daemon.json before is kept until the update is seen through', 'the daemon.json without them comes back if the daemon does not connect'));
+  // daemonJson reads voice from the daemon.json in place when the carry has none (existingVoice): the put-back's voice is
+  // the one from before the file, so it is kept here, before the install writes daemon.json.
+  const back = 'voice' in plain ? plain : { ...plain, voice: existingVoice(x.l) };
+  const plainUnitySlotsDir = o.unitySlotsDir;
+  o.carry = mc.converge.daemon;
+  // daemonJson writes unitySlotsDir from the options, never the carry (planUpdate lifts it from a converged daemon.json
+  // the same way): the run's own --unity-slots-dir wins over the file, as an update's flags do.
+  if (!o.unitySlotsDir && typeof mc.converge.daemon.unitySlotsDir === 'string') o.unitySlotsDir = mc.converge.daemon.unitySlotsDir;
+  return { ...mc, plain: back, plainUnitySlotsDir };
+}
+
+/** w7001's put-back: daemon.json as the install writes it without the file's values, with machineConfig warn. Exported for tests. */
+export function installMachineConfigPutBack(o: InstallOptions, l: Layout, id: string, claude: string | undefined, mc: { file: string; plain: Record<string, unknown>; plainUnitySlotsDir?: string }, why: string): string[] {
+  const text = JSON.stringify(daemonJson({ ...o, unitySlotsDir: mc.plainUnitySlotsDir, carry: { ...mc.plain, machineConfig: 'warn' } }, l, id, claude), null, 2);
+  // In place: writeFileSync keeps an existing file's ACL on Windows and its mode on Unix (0o600 applies to a new file only).
+  fs.writeFileSync(path.join(l.daemon, 'daemon.json'), text, { mode: 0o600 });
+  return [`WARNING: machine config (w7001, enforce): the values taken from ${mc.file} are put back out of daemon.json (${why}): it is as the install writes it without them, with machineConfig warn. The file is left as it was: fix it if needed, then set machine_update machine_config enforce again.`];
+}
+
+/** Waits up to 90 s for the portal to see this machine online, as the install's last step. */
+async function portalSeesIt(o: InstallOptions, id: string): Promise<boolean> {
+  const p = new Progress();
+  for (let i = 0; i < 45; i++) {
+    const w = await whoami(o.portalUrl, o.token);
+    if (w.ok && w.me.online) {
+      p.done(`The portal sees ${id} online${w.me.root ? ` with root ${w.me.root}` : ''}.`);
+      return true;
+    }
+    p.update(`waiting for the daemon to connect to ${o.portalUrl} (${i * 2}s)`);
+    await new Promise((r) => setTimeout(r, 2000));
+  }
+  p.done('The daemon has not connected yet.');
+  return false;
 }
 
 /** What the update says before it installs: what the file changed, or why it was held. Exported for tests. */
@@ -3261,7 +3381,7 @@ export async function firewallRepair(l: Layout, m: Manifest, heal: HelperHealSet
   try {
     say(`Windows Firewall: ${what}; making the install's rules again.`);
     const editors = unityEditors();
-    say((await elevatedSteps([{ kind: 'firewall', args: firewallArgs('add', l, m.slots, editors, m.firewallSuffix) }], undefined, true)).trim());
+    say((await elevatedSteps([{ kind: 'firewall', args: firewallArgs('add', l, m.slots, editors, m.firewallSuffix) }], { root: l.root, strict: true })).trim());
     // Everything firewall.ps1 makes is listed, as the install lists it (w6913 fourth review), so the uninstall removes it all.
     recordFirewallGroups(l, m, m.slots, editors, m.firewallSuffix);
   } catch (e) {
@@ -3516,7 +3636,7 @@ export async function uninstall(o: UninstallOptions): Promise<void> {
     for (const dir of [l.sandboxes, l.seed]) if (unlinkRootFolder(dir)) say(`Removed the junction ${dir}.`);
     steps.push({ kind: 'dev-drive', args: devDrivePsArgs(['-Action', 'remove', '-Root', hostDirOf(m.devDrive, l.root)]) });
   }
-  if (steps.length) say(await elevatedSteps(steps));
+  if (steps.length) say(await elevatedSteps(steps, { root: l.root }));
   if (!isWin && slotConfigRoot(macSlotConfig())?.startsWith(l.root)) {
     fs.rmSync(macSlotConfig(), { force: true });
     say(`Removed ${macSlotConfig()}.`);
@@ -3738,6 +3858,8 @@ const USAGE = `node scripts/worker/worker.ts <install|update|reinstall|uninstall
             [--no-dev-drive] [--dev-drive-max-gb N] [--dev-drive-skip U,T] (Windows: a new install makes a Dev Drive in the root, w900)
             [--play-only] (w2004: no game repo clone, no sandboxes, no Dev Drive; the tray stays)
             [--no-unity] (w57: the portal's project is no Unity game; --max-unity may be 0)
+            [--worker-fence on|off] [--machine-config warn|enforce] [--machine-config-file <test file>] (w7001, docs/machine-config.md:
+             enforce with the fence on takes this machine's config file's chosen keys into the new daemon.json)
   update    [--max-sandboxes N] [--max-agents-per-sandbox N] [--max-unity N] (only to change them)
             [--ref portal|main|<commit> (the daemon code; default: the commit the portal runs)] [--source <checkout>]
             [--owner <user> (Windows, elevated: default the user the daemon's task runs as)] [--no-firewall] [--no-ssh]
@@ -3873,6 +3995,9 @@ export async function main(argv = process.argv.slice(2)) {
   const num = (k: string, d: number) => (opts[k] === undefined ? d : Number(opts[k]));
   if (cmd === 'install') {
     if (!opts.root || !opts['portal-url'] || !flags.has('credential-stdin')) throw new Error(USAGE);
+    // w7001: a fresh install's own fence and machine config switch (a bare flag is refused, as on the update).
+    const workerFence = flags.has('worker-fence') ? workerFenceFlag('') : workerFenceFlag(opts['worker-fence']);
+    const machineConfig = flags.has('machine-config') ? machineConfigFlag('') : machineConfigFlag(opts['machine-config']);
     await install({
       root: opts.root,
       portalUrl: opts['portal-url'].replace(/\/+$/, ''),
@@ -3899,6 +4024,9 @@ export async function main(argv = process.argv.slice(2)) {
       ...(flags.has('play-only') ? { playOnly: true } : {}),
       ...(flags.has('no-unity') ? { noUnity: true } : {}),
       ...(opts.instance ? instanceOptions(opts.instance, path.resolve(opts.root), opts) : {}),
+      ...(workerFence ? { workerFence } : {}),
+      ...(machineConfig ? { machineConfig } : {}),
+      ...(opts['machine-config-file'] ? { machineConfigFile: path.resolve(opts['machine-config-file']) } : {}),
     });
   } else if (cmd === 'update') {
     if (!opts.root) throw new Error(USAGE);
@@ -3974,7 +4102,7 @@ export async function main(argv = process.argv.slice(2)) {
   } else if (cmd === 'elevated') {
     // The install's one administrator step (elevatedSteps): run by an elevated copy of this script.
     if (!opts.steps || !opts.log) throw new Error(USAGE);
-    process.exitCode = await runElevatedSteps(JSON.parse(fs.readFileSync(opts.steps, 'utf8')) as ElevatedStep[], opts.log);
+    process.exitCode = await elevatedFromFile(opts);
   } else if (cmd === 'uninstall') {
     if (!opts.root) throw new Error(USAGE);
     await uninstall({ root: opts.root, yes: flags.has('yes'), force: flags.has('force'), keepRegistration: flags.has('keep-registration') });

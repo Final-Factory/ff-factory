@@ -183,7 +183,7 @@ reboots ("Build the live stage now; it gets its own independent review before it
 - Workers gain nothing: the supervisor runs at the user's own level from its logon task and reboots from one named step
   (`Reboot-Now`, called only by its own 15-minute check after the guards); no file, request or link message asks for it
   (w6784's restart request asks only for a restart of the daemon; a test checks both), and a worker's shutdown command
-  stays refused by the guard (`runsPowerOff`). Tests never reach the real reboot: `supervisorWin.test.ts` replaces both
+  stays refused by the guard (`runsPowerOff`). Tests never reach the real reboot: their rig (`supervisorWinRig.ts`) replaces both
   calls with fakes and refuses a script that still has either.
 
 **The offline backstop (w6784).** The offline redeploy above leaves two kinds of machine alone: a worker root install
@@ -856,13 +856,26 @@ portal setting, never a hand edit on one machine.
 **The machine config (w6949, warn only).** Each worker's chosen values (daemon.json's feature keys and choices, the
 portal's record and per-machine settings, its holds) are to live in one `machine.json` at the OS's config place, outside
 the ffw root: docs/machine-config.md. list_machines adds `machine config (w6949, warn only): ...` where the daemon or the
-portal is off that file, and names the drift above that the file does not hold.
+portal is off that file, and names the drift above that the file does not hold. A machine whose daemon.json says
+`machineConfig: enforce` shows `machine config (w7002, enforce; the portal changes nothing yet): ...` instead. Once its
+daemon has checked the file (the fence on, a trusted owner, its own id), that line says what the portal would take from
+the file (`the portal would take from the file: maxUnity 3 -> 2`), what it keeps as its own (out of its bounds) and what
+it would write into the file. Until the file is checked, or when it is held, the line shows the drift and `the portal
+takes nothing from the file: <why>` (docs/machine-config.md, "The portal's values").
 
 **The daemon's node (w6603).** Each OS has one node its daemon runs on, `PINNED_DAEMON_NODE` in
-shared/machineBaseline.ts: on Windows the agents' pinned node (`AGENT_NODE` in server/agentNode.ts, v24.22.1; a test keeps
-the two equal). Mac and Linux have no pin yet and are compared with their peers only. A daemon on another node shows first
-in that line (`daemon node 22.17.0, not the pinned 24.22.1`), even when every machine of its OS agrees (lothsahn,
-2026-11-27: "Python being in the work folder, and any other tools, should be part of the install process").
+shared/machineBaseline.ts: the agents' pinned node (`AGENT_NODE` in server/agentNode.ts, v24.22.1, and FF_NODE_VERSION in
+scripts/worker/tools.sh on a Mac or Linux; a test keeps them equal), on every OS since w7004.
+
+**The pinned tools (w7004, warn only).** `PINNED_TOOLS` in shared/machineBaseline.ts holds each OS's pinned version of the
+daemon's and agents' node, the daemon's python (`DAEMON_PYTHON`), the agents' git on Windows (`AGENT_GIT`) and claude (the
+Agent SDK's own binary, `claudeCodeVersion` of the locked SDK); tests keep each equal to its source. The daemon also reports
+where each tool it probed is, as `<tool>.from` in its tools: `ffw` (under the root or the daemon's folder), `profile` (under
+the user's home) or `system`. list_machines starts the line with each tool off its pin, or in `ROOT_TOOLS` and not run from
+the root, even when every machine of its OS agrees: `off the pins: claude 2.1.312, not the pinned 2.1.323, from profile; uv
+from profile` (lothsahn, 2026-11-29: "Dependencies that the workers use like python and UV and such should be installed
+and updated by the installer"). gh and uv have no version pin yet; git and bash on a Mac or Linux come from the system.
+Nothing acts on the line.
 
 The Windows installer and every update put the daemon on it (`installDaemonWin`, scripts/worker/worker.ts):
 `ensureDaemonNode` places the daemon's own copy at `<root>\daemon\node-<version>\node.exe`, in the daemon's folder that no
