@@ -472,8 +472,70 @@ folder and flags it, refusing nothing. It logs paths and the reading program onl
 
 - `machine/winReadLog.cs`, built with Add-Type into `<appDir>/bin/ffreadlog-<hash>.exe` like the job helper, runs one
   real-time ETW session a machine, `ffw-readlog`, on Windows' own Kernel-Process (process start and stop) and Kernel-File
-  (event 12, Create) providers. The daemon (Medium) may start it as a member of Administrators or Performance Log Users; a
-  Low worker may not (measured on BEAST: "Access is denied").
+  (event 12, Create) providers. Only an elevated token may enable those two providers (w6989, below), so it runs as SYSTEM,
+  in a task the installer registers (next item); a daemon that is itself elevated may still run it as its own child. A Low
+  worker may do neither (measured on BEAST: "Access is denied").
+- The elevated helper (lothsahn, 2026-11-29: "Run only the read-log helper elevated, as its own task, from a folder only
+  admins can write"). The installer's one administrator prompt (`scripts/worker/readLogTask.ts`), the same on every Windows
+  PC, makes `%ProgramData%\FFFactoryReadLog` (owner Administrators, inheritance cut: SYSTEM and Administrators full control,
+  Users read and run only; ProgramData is the machine's, read from HKLM's ProfileList and the system directory's drive,
+  never the environment's, which `HKCU\Environment` could point at a folder the account owns: w7033 N3; every folder above
+  it must be SYSTEM's, Administrators' or TrustedInstaller's and no link, and the uninstall deletes that same folder only),
+  builds the helper there as `bin\ffreadlog-<hash>.exe`, and registers the SYSTEM task
+  `FFFactoryReadLog` (at boot and hourly, one instance, restarted on failure). It runs `ffreadlog --serve ffw-readlog <the
+  daemon account's SID>`: a named pipe, `\\.\pipe\ffw-readlog`, local clients only, that SYSTEM and that account alone may
+  open, the account only to read and write it, never to make an instance of the name; its Medium label keeps every Low
+  process out (no read, write or run up). The server makes its next instance as a client connects, so the name is never
+  free while it runs. It says `{"event":"hello","protocol":1}` and then relays a SYSTEM `ffreadlog ffw-readlog --owner
+  <SID>` child, the same line protocol the daemon speaks to its own child; `--owner` makes that child follow only
+  processes of the daemon's account: the roots it is sent, the children it follows below them, and the orphans it sweeps
+  at start (w7029: a live process it cannot read the owner of is left out, at seed and in the sweep alike (w7033 L5); a child
+  seen only by its start event after it exited counts as its parent's account). A process may set its own token's rights
+  so that SYSTEM cannot read it and so leave itself out (w7033 I2): that hides it from a warn-only log, the residual class
+  below, and never lets SYSTEM watch another account. The daemon reaches it through `ffreadlog --client ffw-readlog`, which uses the pipe only
+  when its owner is SYSTEM or Administrators (the pipe is made `O:BA`, so it is Administrators' whether SYSTEM or an
+  elevated test makes it; anyone may make a pipe of a free name, but only they can own one so), with an
+  identification-only token, and otherwise says `no-pipe` and why (a squatter by its pid and image); the daemon then runs
+  its own child (`read log: running (the elevated helper, FFFactoryReadLog)` says which, and `running (its own helper:
+  <why>)` the fallback). A pipe that drops is tried again in a minute, and in an hour after three drops in a row each
+  within ten minutes of its start; a helper that ran ten minutes before dropping starts the count again. Workers can neither change nor start the task (a SYSTEM task
+  whose own rights let only SYSTEM and Administrators change or run it, an admin-only folder), and the daemon only reads what
+  it serves; nothing is written outside the folder but the task.
+- The folder has no moment in which another user may write it (w7008's review): a new one is made with its rights on, and
+  one already there must be Administrators' or SYSTEM's and no link before it is locked, then everything in it is checked and
+  given the folder's rights. Anything a non-administrator owns, or a link (ProgramData lets any user make a folder, which
+  could hold a planted helper of the very name the build reuses), is refused, not trusted or deleted. The build's temp files
+  (`tmp`) and the task's XML (`task.xml`, kept) are inside it, not the person's `%TEMP%`, and it is checked again after the
+  build, before the task names the helper. A file with a second name (a hard link, which has its target's owner and so
+  passes the owner check while a user may still write it elsewhere) is refused then too (w7029). The elevated step takes
+  nothing from the person's environment that picks code. An elevated process of a split-token administrator takes the
+  account's `HKCU\Environment`, which any Medium process of the account writes. So the step:
+  - starts PowerShell and schtasks by their full System32 paths, the folder of the kernel32.dll Node loaded (w7044 N4);
+  - gives each of them, and the `Add-Type` build, a whole environment made from that folder alone (`stepEnv`: SystemRoot,
+    PATH of System32's folders, `PSModulePath` of System32's modules, TEMP in the locked folder for the build), never its
+    own. Inherited, the account's `COR_PROFILER_PATH` loaded a planted DLL into the step's PowerShell (measured on BEAST,
+    w7075), and the account's `PSModulePath`, or its Documents modules when unset, handed it a fake `Add-Type`
+    (measured, w7044);
+  - calls .NET in its scripts (`[IO.Path]::Combine`, `[IO.DirectoryInfo]`) rather than cmdlets such as `Join-Path`.
+
+  The step runs in the installer's protected elevated half (w7036, `scripts/worker/elevatedRun.ts`). That half is node and
+  the code from an administrator-only copy whose hashes are checked (`ELEVATED_CODE`, which lists the read log's
+  `readLogTask.ts`, `readLogNames.ts`, `csHelper.ts` and `winReadLog.cs`), with node's own environment allowlisted
+  (`elevate-bootstrap.ps1`). So the helper's source is the checked copy, not the account's checkout. On the warn-only
+  fallback (`FFW_ELEVATED_ROUTE=old`, or a copy that could not be made) it is the checkout's, as before w7036; the step's
+  children still get only `stepEnv`. Every install and
+  update re-makes the task in its one administrator prompt (a new helper beside the old one: an update deletes nothing); an
+  unattended update asks for that prompt when the task is missing (`readLogTask missing`, the helper heal of w6913), and an
+  uninstall removes the task and the folder. One a PC: a second
+  instance (a firewall suffix) leaves it to the main one.
+  What stays open (warn only, so it refuses nothing either way): a Medium process of the daemon's account (a person's, or an
+  agent's tool not lowered) may hold the pipe's one client place while the daemon has not, and so feed or hide lines, or
+  while the task is down make the daemon fall back to its own child, which is refused the kernel providers and logs `off for
+  now`; it cannot serve the name as SYSTEM or Administrators, so it never passes as the helper. A Low process cannot open
+  the pipe, but while the task is down (between its restarts, or before it first runs) it may make a pipe of the free name
+  itself (w7029 N2): the client then refuses it, names its pid and image in the running line, and the daemon falls back as
+  above, so the read log goes off loudly, never quietly fed. The steps file the installer hands its elevated half is
+  checked against its hash, field by field (w7032).
 - It follows every process below a live agent host (the daemon sends the hosts every 15 s; the host's own opens are not
   counted) and reports each file one of them opens outside the allowlist, `readAllowWin` in `machine/readLog.ts`. An open is
   what Kernel-File sees: a stat, a directory listing and an open for writing count as well as a read.
@@ -525,14 +587,16 @@ folder and flags it, refusing nothing. It logs paths and the reading program onl
   new entry comes by a harness PR with its reason (lothsahn: "Workers should have to justify allowlists for files or folders
   they can access--then have those added to the harness as needed"), never granted ad hoc.
 - daemon.json `readLog`: `warn` (unset: the default) or `off`, which starts no session and stops one an earlier daemon left
-  behind; the way back with nobody at the machine is `ops_worker machine_update read_log off`, or the installer's
+  behind (with the elevated helper, the daemon then never opens its pipe, and the helper starts no session without a client);
+  the way back with nobody at the machine is `ops_worker machine_update read_log off`, or the installer's
   `--read-log` / `-ReadLog`. A helper that cannot start (no rights, no compiler) logs `read log: off for now, <why>` and is
   tried again hourly.
 - Measured on LothDesktop (w6989, 2026-11-28 09:12Z to 11-29 14:55Z): it never ran there. Every try logged
   `EnableTraceEx2 failed: access denied (5)`: the session started (StartTrace passed), and enabling the kernel providers was
   refused, which is their own access list against the daemon's unelevated token (the logon task runs at `LeastPrivilege`),
-  not group membership as the old message said. The message now names the provider that refused. Fixing it needs an
-  admin-granted route, a decision for lothsahn (w6599).
+  not group membership as the old message said. The message now names the provider that refused. BEAST was the same (w6990:
+  43 of 44 tries denied; one `4201`, the instance gone before its providers were enabled, which a test sharing the live
+  session's name may have caused, a guess: tests now use their own). The elevated helper above is the fix.
 - macOS and Linux are later stages.
 
 **The ops worker is not a fenced worker** (w7015, lothsahn, 2026-11-29: "allow ops workers to always read. The C drive
@@ -937,6 +1001,12 @@ should eventually be on for all workers"): the rollout ends with `on` for every 
   --slot-claude-home`, `install.ps1 -SlotClaudeHome`), read at the daemon's start, which sets `FF_CLAUDE_SLOT_HOMES` for
   its agent hosts. `warn` makes and fills the homes and moves no agent; `on` moves them; `off` (the default) makes nothing
   and moves nobody. Every OS takes it.
+- **Filled at once.** The daemon makes the homes at its start, but only an agent tools publish puts their plugins in, and
+  the rollout's publish runs before a settings update: LothDesktop's five homes were made at 19:37:23Z with none (w7070).
+  So `machine_update` with `slot_claude_home warn` or `on` runs the tools publish after a good update
+  (`server/opsWorker.ts` `slotHomeTools`): over the daemon's link the portal sends the tools job and a second
+  `[machine update]` message with its outcome; by ssh the worker's job names the installer's tools form to run once the
+  daemon is online. A tools run that fails is a WARNING; the update stands and the next deploy's publish fills them.
 - **Rollout.** LothDesktop first (lothsahn: "Prototype worker changes in LothDesktop for now."): warn there, then `on`
   once the warn lines and the homes' plugins were read, by a daemon update and never a restart of LothDesktop itself;
   then warn and `on` on every other machine, macOS, Linux and Windows alike, until every worker runs `on`. The enforce change (each slot's

@@ -331,6 +331,9 @@ w3424; Linux's first TMPDIR restart is as w5834 made it).
 only logs `would restart it once`, `"enforce"` restarts, `"off"` does neither. Every heal line starts `runner units:` in
 the daemon log. Tests: `server/w5999RunnerEnv.test.ts`, `server/w5263RunnerUnits.test.ts`.
 
+Set it with `ops_worker machine_update runner_env_heal off|warn|enforce` (installer `--runner-env-heal`, install.ps1
+`-RunnerEnvHeal`), every OS; unset carries what daemon.json has. `enforce` only with lothsahn's go; `warn` is the way back.
+
 ### The runners' ci-park hook copies stay fresh (w6847)
 
 The game repo's job-started hook (`scripts/bench/install_ci_runner_hook.sh`) runs copies of `bench_queue.py` and
