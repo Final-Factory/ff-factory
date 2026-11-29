@@ -191,6 +191,8 @@ test('w7048 finding 4: a source that is a link is refused (enforce: exit 86, FAI
         assert.deepEqual(fs.readdirSync(protectedDir(c.tag)), ['elevated.log'], 'the copies go either way');
       } finally {
         for (const w of plan.writes) for (const f of [w.file, `${w.file}.real`]) fs.rmSync(f, { force: true });
+        // The warn fallback logs to the old route's log in TEMP too; the protected one goes with c.done().
+        for (const f of plan.logs.slice(1)) fs.rmSync(f, { force: true });
       }
     } finally {
       c.done();
