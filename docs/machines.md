@@ -396,6 +396,10 @@ line `probe guard: <mode>` says which is in force.
   off the install drive (C:) is read, measured, listed or named in a notice, and a worker's scan there is refused, apart from
   reading the game's AppData `Never Games` folders, which nothing modifies
   ([self-recovery.md](self-recovery.md#windows-the-install-drive-only-w1755), w1755).
+  That binds the sandbox workers: the ops worker may always read C: on every machine over ssh (listings, logs, config,
+  scheduled tasks) and never writes, modifies or deletes there (lothsahn, 2026-11-29, w7015;
+  [ops-worker.md](ops-worker.md#c-on-every-machine-read-always-never-write-w7015)); a C: read goes to it through a
+  person's orchestrator.
   `machine_cleanup` runs a pass now; the dispatcher's call answers at once and its result comes as a `[clean-up]` message
   (w5278: a pass walks the whole disk, 153 s on m3), other callers wait for it.
 - **Standing agents** run on a machine and need one ([standing-agents.md](standing-agents.md)): their folder is `agents/<id>` in the daemon's folder
