@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { gitSpawnSync } from '../server/safeGit.ts';
-import { clonesIn, packTar, runMoveRescue, tempFiles, RESCUE_SCRATCH, type MoveRescueDeps } from './moveRescue.ts';
+import { BUNDLE_MAX_EXCLUDES, clonesIn, packTar, runMoveRescue, tempFiles, RESCUE_SCRATCH, type MoveRescueDeps } from './moveRescue.ts';
 
 const ID = ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', '-c', 'init.defaultBranch=main'];
 
@@ -286,6 +286,9 @@ test('w6998, the w7016 review L3: a bundle leaves out only what origin still has
   git(clone, 'commit', '-q', '-m', 'old');
   git(clone, 'push', '-q', 'origin', 'old');
   git(origin, 'update-ref', '-d', 'refs/heads/old');
+  // Gone from origin altogether, as a deleted branch is once origin collects its garbage.
+  git(origin, 'reflog', 'expire', '--expire=now', '--all');
+  git(origin, 'gc', '-q', '--prune=now');
   fs.writeFileSync(path.join(clone, 'b.txt'), 'b\n');
   git(clone, 'add', 'b.txt');
   git(clone, 'commit', '-q', '-m', 'on top of old');
@@ -298,10 +301,48 @@ test('w6998, the w7016 review L3: a bundle leaves out only what origin still has
   const c = r.checkouts[0]!;
   assert.equal(c.rescue?.pushed, false);
   assert.equal(c.rescue?.bundle, 'att_000000000001');
+  // A clone that has only what origin's refs reach (--no-local: no hard-linked copy of origin's objects).
   const fresh = path.join(root, 'fresh');
-  git(root, 'clone', '-q', origin, fresh);
+  git(root, 'clone', '-q', '--no-local', origin, fresh);
+  assert.notEqual(gitSpawnSync(['cat-file', '-e', `${git(clone, 'rev-parse', 'old')}^{commit}`], { cwd: fresh }).status, 0, 'the fresh clone lacks the stale commit');
   git(fresh, 'fetch', '-q', d.published[0]!, `${c.rescue!.ref}:got`);
   assert.equal(git(fresh, 'rev-parse', 'got'), head);
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('w6998, the second review M1: a bundle\'s base names only the stale refs, however many branches origin has', async () => {
+  const { root, origin, clone } = setup();
+  const base = git(clone, 'rev-parse', 'HEAD');
+  // 300 live branches on origin, all fetched, and two stale ones (deleted on origin after the fetch).
+  const lines = Array.from({ length: 302 }, (_, i) => `create refs/heads/b${String(i).padStart(3, '0')}-${'x'.repeat(40)} ${base}`).join('\n');
+  const u = gitSpawnSync(['update-ref', '--stdin'], { cwd: origin, encoding: 'utf8', input: `${lines}\n` });
+  assert.equal(u.status, 0, u.stderr);
+  git(clone, 'fetch', '-q', 'origin');
+  git(origin, 'update-ref', '-d', `refs/heads/b300-${'x'.repeat(40)}`);
+  git(origin, 'update-ref', '-d', `refs/heads/b301-${'x'.repeat(40)}`);
+  fs.writeFileSync(path.join(clone, 'b.txt'), 'b\n');
+  git(clone, 'add', 'b.txt');
+  git(clone, 'commit', '-q', '-m', 'local');
+  fs.writeFileSync(path.join(origin, 'hooks', 'pre-receive'), '#!/bin/sh\nexit 1\n');
+  fs.chmodSync(path.join(origin, 'hooks', 'pre-receive'), 0o755);
+  let longest = 0;
+  const d = deps(root, {
+    targets: [{ dir: clone, label: 'sandbox agent4' }],
+    git: async (args, cwd, env) => {
+      if (args[0] === 'bundle') longest = Math.max(longest, args.join(' ').length);
+      return runGit(args, cwd, env);
+    },
+  });
+  const c = (await runMoveRescue(d)).checkouts[0]!;
+  assert.equal(c.rescue?.bundle, 'att_000000000001', JSON.stringify(c));
+  assert.ok(longest < 2000, `the bundle's command line is ${longest} characters`);
+  const v = gitSpawnSync(['bundle', 'list-heads', d.published[0]!], { cwd: clone, encoding: 'utf8' });
+  assert.equal(v.status, 0, v.stderr);
+  const fresh = path.join(root, 'fresh');
+  git(root, 'clone', '-q', '--no-local', origin, fresh);
+  git(fresh, 'fetch', '-q', d.published[0]!, `${c.rescue!.ref}:got`);
+  assert.equal(git(fresh, 'rev-parse', 'got'), git(clone, 'rev-parse', 'HEAD'));
+  assert.ok(BUNDLE_MAX_EXCLUDES >= 2);
   fs.rmSync(root, { recursive: true, force: true });
 });
 
@@ -313,6 +354,8 @@ test('w6998, the w7016 review M4: the snapshot keeps what was staged, and the re
   fs.writeFileSync(path.join(clone, 'a.txt'), 'worktree\n');
   fs.writeFileSync(path.join(clone, 'gone.txt'), 'x\n');
   git(clone, 'add', 'gone.txt');
+  fs.writeFileSync(path.join(clone, 'ignored.log'), 'forced\n');
+  git(clone, 'add', '-f', 'ignored.log');
   fs.rmSync(path.join(clone, 'gone.txt'));
   const index = path.join(clone, '.git', 'index');
   const bytes = fs.readFileSync(index);
@@ -320,6 +363,7 @@ test('w6998, the w7016 review M4: the snapshot keeps what was staged, and the re
   const r = await runMoveRescue(deps(root, { targets: [{ dir: clone, label: 'sandbox slot2' }] }));
   const sha = r.checkouts[0]!.rescue!.sha;
   assert.equal(git(origin, 'show', `${sha}:a.txt`), 'worktree');
+  assert.equal(git(origin, 'show', `${sha}:ignored.log`), 'forced', 'a force-added ignored file is kept');
   assert.notEqual(gitSpawnSync(['cat-file', '-e', `${sha}:gone.txt`], { cwd: origin }).status, 0);
   assert.ok(fs.readFileSync(index).equals(bytes), 'the index is byte for byte the same');
   assert.equal(fs.statSync(index).mtimeMs, mtime);
@@ -327,16 +371,36 @@ test('w6998, the w7016 review M4: the snapshot keeps what was staged, and the re
   fs.rmSync(root, { recursive: true, force: true });
 });
 
-test('w6998, the w7016 review M5: the clone\'s own pre-push hook does not run, and the push lands', { skip: process.platform === 'win32' }, async () => {
+test('w6998, the second review H1 and the w7016 review M5: no hook the worker could plant runs, and the push lands', { skip: process.platform === 'win32' }, async () => {
   const { root, origin, clone } = setup();
   const ran = path.join(root, 'hook-ran');
-  fs.writeFileSync(path.join(clone, '.git', 'hooks', 'pre-push'), `#!/bin/sh\ntouch '${ran}'\nexit 1\n`);
-  fs.chmodSync(path.join(clone, '.git', 'hooks', 'pre-push'), 0o755);
+  // In the clone's own hooks and in the folders of the scratch space, which sits in the moved worker's temp folder.
+  const scratch = path.join(root, 'ffa-abcdef12', RESCUE_SCRATCH);
+  for (const dir of [path.join(clone, '.git', 'hooks'), path.join(scratch, 'no-hooks'), path.join(scratch, 'hooks')]) {
+    fs.mkdirSync(dir, { recursive: true });
+    for (const h of ['pre-push', 'reference-transaction', 'post-commit', 'pre-commit', 'post-index-change']) {
+      fs.writeFileSync(path.join(dir, h), `#!/bin/sh\necho "${dir} ${h}" >> '${ran}'\nexit 0\n`);
+      fs.chmodSync(path.join(dir, h), 0o755);
+    }
+  }
   fs.writeFileSync(path.join(clone, 'a.txt'), 'two\n');
-  const r = await runMoveRescue(deps(root, { targets: [{ dir: clone, label: 'sandbox slot2' }] }));
+  const r = await runMoveRescue(deps(root, { targets: [{ dir: clone, label: 'sandbox slot2' }], scratch }));
   const c = r.checkouts[0]!;
   assert.ok(c.rescue?.pushed, JSON.stringify(c));
   assert.equal(git(origin, 'rev-parse', `refs/heads/${c.rescue!.ref}`), c.rescue!.sha);
-  assert.ok(!fs.existsSync(ran), 'the hook did not run');
+  assert.equal(fs.existsSync(ran) ? fs.readFileSync(ran, 'utf8') : '', '', 'no planted hook ran');
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('w6998, the second review L4: a checkout another worker took during the rescue is not saved, and one past its time is not either', async () => {
+  const { root, origin, clone } = setup();
+  fs.writeFileSync(path.join(clone, 'a.txt'), 'two\n');
+  const before = git(origin, 'for-each-ref');
+  const taken = await runMoveRescue(deps(root, { targets: [{ dir: clone, label: 'sandbox slot2' }], stillOurs: () => 'sandbox slot2 was not saved: worker 99 took it during the rescue' }));
+  assert.equal(taken.checkouts[0]!.rescue, undefined);
+  assert.match(taken.checkouts[0]!.error ?? '', /worker 99 took it/);
+  const late = await runMoveRescue(deps(root, { targets: [{ dir: clone, label: 'sandbox slot2' }], deadline: Date.now() - 1 }));
+  assert.match(late.checkouts[0]!.error ?? '', /ran out of its time/);
+  assert.equal(git(origin, 'for-each-ref'), before);
   fs.rmSync(root, { recursive: true, force: true });
 });

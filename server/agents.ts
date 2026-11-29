@@ -4452,8 +4452,13 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
   private async rescueForMove(info: SessionInfo, reqs: WorkItem[], to: string, branch: string | undefined): Promise<string | undefined> {
     const m = info.machineId;
     if (!m || !reqs.length) return undefined;
-    const mode = moveRescueMode(this.cfg.moveRescue, m);
+    let mode = moveRescueMode(this.cfg.moveRescue, m);
     if (mode === 'off') return undefined;
+    // The second review, M2: a daemon without the "on" stage's fixes only reads.
+    if (mode === 'on' && this.machines.canMoveRescue(m) && !this.machines.canMoveRescueSave(m)) {
+      console.log(`move rescue (w6998): ${m}'s daemon has no moveRescueSave (it needs its update), so ${info.id}'s rescue only reads`);
+      mode = 'warn';
+    }
     const ids = reqs.map((w) => w.id).join(', ');
     // The w7016 review, H1: a released sandbox may be another worker's now (its work was saved on its branch at the release).
     const sandbox = info.placeReleased ? undefined : info.machineSandbox;
@@ -4532,7 +4537,8 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
         continue;
       }
       const mode = moveRescueMode(this.cfg.moveRescue, p.machine);
-      if (mode === 'off' || !this.machines.canMoveRescue(p.machine)) continue;
+      // The second review, M2: a daemon without the "on" stage's fixes waits for its update (or RESCUE_MAX_AGE_MS).
+      if (mode === 'off' || !this.machines.canMoveRescue(p.machine) || (mode === 'on' && !this.machines.canMoveRescueSave(p.machine))) continue;
       this.rescuing.add(info.id);
       const held = this.rescueSandbox(info, p.sandbox);
       void this.machines

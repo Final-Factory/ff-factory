@@ -120,6 +120,7 @@ test('w6998: at "on" a move off an unreachable computer leaves its rescue pendin
   const m = machines as unknown as { canMoveRescue: (id: string) => boolean; moveRescue: (id: string, a: { save: boolean; session: string }) => Promise<unknown> };
   const asked: unknown[] = [];
   m.canMoveRescue = () => true;
+  (m as unknown as { canMoveRescueSave: () => boolean }).canMoveRescueSave = () => true;
   m.moveRescue = async (id, a) => (asked.push([id, a.session, a.save]), REPORT);
   const sent: [string, string][] = [];
   (agents as unknown as { sendWithAttachments: (id: string, text: string) => Promise<string> }).sendWithAttachments = async (id, text) => (sent.push([id, text]), 'u');
@@ -138,6 +139,7 @@ test('w6998: unset, a move off a computer other than LothDesktop runs no rescue'
   const m = machines as unknown as { canMoveRescue: (id: string) => boolean; moveRescue: (id: string, a: { save: boolean }) => Promise<unknown> };
   const asked: boolean[] = [];
   m.canMoveRescue = () => true;
+  (m as unknown as { canMoveRescueSave: () => boolean }).canMoveRescueSave = () => true;
   m.moveRescue = async (_id, a) => (asked.push(a.save), { ...REPORT, saved: false, checkouts: [{ label: 'ffu slot4', dirty: 3, unpushed: 0 }] });
   const d5 = worker('d5ab39da', { machineId: 'm3', machineSandbox: 'slot1', placeReleased: released });
   request(['d5ab39da']);
@@ -154,6 +156,7 @@ test('w6998: at "warn" the daemon only reads, and what it found goes to the hand
   const m = machines as unknown as { canMoveRescue: (id: string) => boolean; moveRescue: (id: string, a: { save: boolean }) => Promise<unknown> };
   const asked: boolean[] = [];
   m.canMoveRescue = () => true;
+  (m as unknown as { canMoveRescueSave: () => boolean }).canMoveRescueSave = () => true;
   m.moveRescue = async (_id, a) => (asked.push(a.save), { ...REPORT, saved: false, checkouts: [{ label: 'ffu slot4', dirty: 3, unpushed: 0 }] });
   const d5 = worker('d5ab39da', { machineId: 'm3', machineSandbox: 'slot1', placeReleased: { at: OLD, sandbox: 'slot1', branch: 'w1903-x', why: 'it waits' } });
   request(['d5ab39da']);
@@ -171,6 +174,7 @@ test('w6998: with its gate shut, a move rescue set to "on" only reads', async (t
   const m = machines as unknown as { canMoveRescue: (id: string) => boolean; moveRescue: (id: string, a: { save: boolean }) => Promise<unknown> };
   const asked: boolean[] = [];
   m.canMoveRescue = () => true;
+  (m as unknown as { canMoveRescueSave: () => boolean }).canMoveRescueSave = () => true;
   m.moveRescue = async (_id, a) => (asked.push(a.save), { ...REPORT, saved: false, checkouts: [] });
   const d5 = worker('d5ab39da', { machineId: 'm3', machineSandbox: 'slot1', placeReleased: { at: OLD, sandbox: 'slot1', branch: 'w1903-x', why: 'it waits' } });
   request(['d5ab39da']);
@@ -186,6 +190,7 @@ test('w6998, the w7016 review H1: the rescue never reads a sandbox that was rele
   const m = machines as unknown as { canMoveRescue: (id: string) => boolean; moveRescue: (id: string, a: { sandbox?: string; branch?: string }, ms?: number) => Promise<unknown> };
   const asked: { sandbox?: string; branch?: string; ms?: number }[] = [];
   m.canMoveRescue = () => true;
+  (m as unknown as { canMoveRescueSave: () => boolean }).canMoveRescueSave = () => true;
   m.moveRescue = async (_id, a, ms) => (asked.push({ sandbox: a.sandbox, branch: a.branch, ms }), { ...REPORT, saved: false, checkouts: [] });
   // slot1 is held now by worker e7e7e7e7, which took other work there.
   store.machines.set('m3', { id: 'm3', sandboxes: [{ id: 'slot1', branch: 'other', base: 'origin/master', path: '/x/slot1', purpose: '', status: 'ready', createdAt: OLD, unity: { state: 'stopped' }, sessionIds: ['e7e7e7e7'] }] } as unknown as Machine);
@@ -206,6 +211,7 @@ test('w6998, the w7016 review L5: a pending rescue whose requests closed is drop
   const asked: string[] = [];
   let fail = false;
   m.canMoveRescue = () => true;
+  (m as unknown as { canMoveRescueSave: () => boolean }).canMoveRescueSave = () => true;
   m.moveRescue = async (_id, a) => {
     asked.push(a.session);
     if (fail) throw new Error('m3 dropped the call');
@@ -251,7 +257,9 @@ test('w6998, the w7016 review L5: a pending rescue whose requests closed is drop
 test('w6998, the w7016 review M6: a rescue\'s publish is answered for a stopped worker only through its own open move_rescue call', async (t) => {
   const { machines, store, worker } = await setup(t);
   store.putMachine({ id: 'm3', name: 'm3' } as unknown as Machine);
+  store.putMachine({ id: 'm5', name: 'm5' } as unknown as Machine);
   worker('d5ab39da', { machineId: 'm3', machineSandbox: 'slot1' });
+  worker('other', { machineId: 'm3', machineSandbox: 'slot2' });
   const x = machines as unknown as {
     rescueCalls: Map<string, { machine: string; session: string }>;
     hooks: { rescuePublish?: (info: SessionInfo, m: Machine, a: Record<string, unknown>) => Promise<string>; handlersFor: () => object };
@@ -266,4 +274,31 @@ test('w6998, the w7016 review M6: a rescue\'s publish is answered for a stopped 
   // Another session, another machine, another call or another tool: refused as before (the session is not live).
   for (const r of [await ask({ sessionId: 'other' }), await ask({}, 'm5'), await ask({ rescue: 'nope' }), await ask({ method: 'post_as_max' })]) assert.equal(r.ok, false);
   assert.equal(got.length, 1);
+});
+
+test('w6998, the second review M2: at "on" a daemon without moveRescueSave only reads, and a pending rescue waits for its update', async (t) => {
+  const { cfg, machines, store, hbs, agents, worker, request, queued, roomMove, settled } = await setup(t);
+  (cfg as unknown as { moveRescue: unknown }).moveRescue = { default: 'on' };
+  const m = machines as unknown as { canMoveRescue: (id: string) => boolean; canMoveRescueSave: (id: string) => boolean; moveRescue: (id: string, a: { save: boolean }) => Promise<unknown> };
+  const asked: boolean[] = [];
+  let updated = false;
+  m.canMoveRescue = () => true;
+  m.canMoveRescueSave = () => updated;
+  m.moveRescue = async (_id, a) => (asked.push(a.save), { ...REPORT, saved: a.save, checkouts: [] });
+  const d5 = worker('d5ab39da', { machineId: 'm3', machineSandbox: 'slot1', placeReleased: { at: OLD, sandbox: 'slot1', branch: 'w1903-x', why: 'it waits' } });
+  request(['d5ab39da']);
+  assert.equal(roomMove(d5, queued('d5ab39da', 'go on')), true);
+  await settled();
+  assert.deepEqual(asked, [false]);
+  assert.equal((hbs[0] as { saved?: string }).saved, undefined);
+  // A pending rescue (its computer was offline at the move) is not run by a daemon without the fixes, and is by one with them.
+  worker('d5ab39da', { machineId: 'm3', machineSandbox: 'slot1', rescuePending: { machine: 'm3', requests: ['w1903'], at: new Date().toISOString(), to: 'm5/slot3' } });
+  agents.runPendingRescues('m3');
+  await new Promise((r) => setTimeout(r, 30));
+  assert.deepEqual(asked, [false]);
+  assert.ok(store.sessions.get('d5ab39da')?.rescuePending, 'still pending');
+  updated = true;
+  agents.runPendingRescues('m3');
+  for (let n = 0; n < 100 && store.sessions.get('d5ab39da')?.rescuePending; n++) await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(asked, [false, true]);
 });

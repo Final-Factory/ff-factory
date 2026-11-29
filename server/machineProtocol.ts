@@ -453,6 +453,8 @@ export type FromDaemon =
       saveWork?: boolean;
       /** It runs the move rescue (w6998, `move_rescue`). An older portal ignores it. */
       moveRescue?: boolean;
+      /** Its move rescue's "on" stage carries the w7016 review's fixes (w6998): without it the portal only reads. */
+      moveRescueSave?: boolean;
       /** It streams a sandbox's running game for a live view (w1398, `live`). An older portal ignores it. */
       liveView?: boolean;
       /** It closes a Live view's idle editor on request (w1746, `live` op idleClose) and reopens it at the next turn. An older portal ignores it. */

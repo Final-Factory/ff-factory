@@ -3270,11 +3270,20 @@ LothDesktop and Beast, not just when BEAST is full").
       first one's answer. Fixed in the enforce PR, before `"on"`: the archive is packed under the portal's attachment cap
       (files picked to 90% of it, the oldest dropped until it fits, and counted as skipped) and a bundle over it stays a local
       branch, named in the handover (H2); the snapshot's index is a copy of the real one, so what was staged is kept (M4);
-      pushes run with an empty hooks folder and `--no-verify`, after `git lfs push` in a checkout that uses LFS (M5); a
+      no hook of the clone's own runs, since every daemon git call has the fence's `core.hooksPath` (`server/gitHooks`,
+      git-lfs's pre-push only), so a push also uploads the LFS files it needs (M5); a
       rescue's publish_attachment carries its `move_rescue` call id (`rpc.rescue`), and the portal answers it for that call's
       own session even when it has stopped or moved (M6); a file the archive cannot hold is counted as skipped, and the exec
       bit is kept (L1); a bundle leaves out only what `git ls-remote origin` still has (L3); and a pending rescue whose
-      requests all closed is dropped, while one older than 7 days or failed 5 times is given up and its new workers are told (L5).
+      requests all closed is dropped, while one older than 7 days or failed 5 times is given up and its new workers are told (L5). The second fresh review (w7037, on PR #1673)
+      failed a first version that pointed `core.hooksPath` at an empty folder in the scratch space, which sits in the moved
+      worker's own temp folder: a hook planted there ran with the GitHub token (H1). The override is gone. Also fixed: the
+      bundle base is `--not --exclude=<stale>... --remotes=origin` (two git calls, a command line that grows with stale refs
+      only, at most `BUNDLE_MAX_EXCLUDES`), since 1639 shas passed one by one came to about 67,000 characters, past Windows'
+      32,767 (M1); "on" saves only with a daemon whose hello offers `moveRescueSave`, which this stage added, and is read
+      as "warn" otherwise, while a pending rescue waits for that daemon's update (M2); a rescue saves and publishes for at most
+      `RESCUE_BUDGET_MS` (3.5 min), inside the portal's five-minute wait (L3); and a checkout another worker took during the
+      rescue is not saved (`stillOurs`, L4). Each fix's test fails with that fix taken out (checked by hand).
 - **Urgent and frantic work keeps its sandbox between turns, and its resume never sits Queued** (w5260, lothsahn: "A
   worker blocked on CI keeps its sandbox, or at least gets it back first. While a frantic or urgent worker is between turns,
   its sandbox is not given to lower-priority work"). On 2026-11-23 w5186 (frantic, the Build 63 release waited on it) ended

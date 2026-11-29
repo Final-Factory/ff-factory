@@ -64,6 +64,13 @@ export interface MoveRescueDeps {
    */
   maxBytes?: number;
   now?: () => number;
+  /**
+   * The second review, L4: asked just before a checkout is saved, answers why it is not this worker's any more (another
+   * worker took its sandbox or slot during the rescue), or undefined.
+   */
+  stillOurs?: (t: RescueTarget) => string | undefined;
+  /** The second review, L3: past this time (epoch ms) nothing more is saved or published, so it ends inside the portal's wait. */
+  deadline?: number;
 }
 
 /** What the archive of a temp folder may hold (an attachment's size cap is the portal's; this keeps it well under). */
@@ -76,6 +83,12 @@ export const TEMP_LIMITS = { files: 2000, fileBytes: 200 * 1024 * 1024, totalByt
 const SKIP_DIRS = new Set(['node_modules', 'target', 'library', '.cache', '__pycache__', '.venv', 'venv', '.git', '.gradle', '.npm', 'obj', 'temp', 'logs-cache']);
 /** Where the rescue writes its bundles and archive inside the temp folder: never packed itself. */
 export const RESCUE_SCRATCH = '.ff-move-rescue';
+
+/**
+ * How long a rescue saves and publishes for (the second review, L3): the portal waits five minutes for it at "on", and a
+ * publish after that would find its call closed. A publish may run up to a minute past it.
+ */
+export const RESCUE_BUDGET_MS = 3.5 * 60_000;
 const skipDir = (name: string) => SKIP_DIRS.has(name.toLowerCase()) || /^claude-/i.test(name) || name === RESCUE_SCRATCH;
 
 /** A push with no token that works fails at once instead of waiting on a prompt nobody answers (the w7016 review, M3). */
@@ -306,39 +319,30 @@ async function snapshotCommit(d: MoveRescueDeps, dir: string, label: string, bra
   }
 }
 
-/** Whether a checkout keeps files in Git LFS (a `filter=lfs` line in its .gitattributes). */
-async function usesLfs(dir: string): Promise<boolean> {
-  try {
-    return /filter=lfs/.test(await fs.promises.readFile(path.join(dir, '.gitattributes'), 'utf8'));
-  } catch {
-    return false;
-  }
-}
-
-/** Push the LFS files `ref` needs (what git-lfs's pre-push hook would have done); answers a note when that failed. */
-async function lfsPush(d: MoveRescueDeps, dir: string, ref: string, noHooks: string, env: NodeJS.ProcessEnv): Promise<string | undefined> {
-  const r = await d.git(['-c', `core.hooksPath=${noHooks}`, 'lfs', 'push', 'origin', ref], dir, env);
-  return r.code === 0 ? undefined : `its LFS files were not pushed (${short(r.err) || `git lfs push exit ${r.code}`}): fetch the rescue branch on this computer's network or ask for them`;
-}
+/** At most this many stale remote-tracking refs are named one by one in a bundle's base (the second review, M1). */
+export const BUNDLE_MAX_EXCLUDES = 200;
 
 /**
- * What a bundle of `ref` leaves out (the w7016 review, L3): the commits origin still has, as `git ls-remote origin` shows and
- * this clone holds, so the heir's clone of origin has every prerequisite. Stale remote-tracking refs (a branch deleted on
- * origin) are never used. With origin out of reach: its default branch (origin/HEAD), else nothing, a whole bundle.
+ * What a bundle of `ref` leaves out (the w7016 review, L3): the commits origin still has, so the heir's clone of origin has
+ * every prerequisite. That is this clone's refs/remotes/origin/*, less each one whose tip `git ls-remote origin` no longer
+ * lists (a branch deleted or moved on origin) or that is `ref`'s own tip (an empty bundle, which git refuses). The base is
+ * `--not --exclude=<stale>... --remotes=origin`, so its command line grows with the stale refs only, never with origin's
+ * branches (the second review, M1: 1639 shas came to about 67,000 characters, past Windows' 32,767), and it costs two git
+ * calls. With origin out of reach, or too many stale refs: its default branch (origin/HEAD), else a whole bundle.
  */
-async function bundleBase(d: MoveRescueDeps, dir: string, ref: string, env: NodeJS.ProcessEnv): Promise<string[]> {
-  const ls = await d.git(['ls-remote', '--heads', 'origin'], dir, env);
-  const shas = ls.code === 0 ? [...new Set(ls.out.split('\n').map((l) => l.split('\t')[0]!.trim()).filter((s) => /^[0-9a-f]{40,64}$/.test(s)))] : [];
-  const have: string[] = [];
-  for (const s of shas) if ((await d.git(['cat-file', '-e', `${s}^{commit}`], dir, READ_ONLY_GIT)).code === 0) have.push(s);
-  if (!have.length) {
-    const head = await d.git(['rev-parse', '--verify', '--quiet', 'refs/remotes/origin/HEAD'], dir, READ_ONLY_GIT);
-    if (head.code === 0 && head.out.trim()) have.push(head.out.trim());
-  }
-  // A base that is the tip itself (nothing new) would make an empty bundle, which git refuses: then the whole history goes.
+export async function bundleBase(d: MoveRescueDeps, dir: string, ref: string, env: NodeJS.ProcessEnv): Promise<string[]> {
   const tip = (await d.git(['rev-parse', ref], dir, READ_ONLY_GIT)).out.trim();
-  const base = have.filter((s) => s !== tip);
-  return base.length ? ['--not', ...base] : [];
+  const ls = await d.git(['ls-remote', '--heads', 'origin'], dir, env);
+  if (ls.code === 0) {
+    const live = new Set(ls.out.split('\n').map((l) => l.split('\t')[0]!.trim()).filter((s) => /^[0-9a-f]{40,64}$/.test(s)));
+    const fe = await d.git(['for-each-ref', '--format=%(objectname) %(refname:lstrip=2)', 'refs/remotes/origin'], dir, READ_ONLY_GIT);
+    const mine = fe.code === 0 ? fe.out.split('\n').map((l) => l.trim()).filter(Boolean).map((l) => ({ sha: l.slice(0, l.indexOf(' ')), name: l.slice(l.indexOf(' ') + 1) })) : [];
+    const out = mine.filter((r) => !live.has(r.sha) || r.sha === tip);
+    if (out.length < mine.length && out.length <= BUNDLE_MAX_EXCLUDES) return ['--not', ...out.map((r) => `--exclude=${r.name}`), '--remotes=origin'];
+  }
+  const head = await d.git(['rev-parse', '--verify', '--quiet', 'refs/remotes/origin/HEAD'], dir, READ_ONLY_GIT);
+  const h = head.code === 0 ? head.out.trim() : '';
+  return h && h !== tip ? ['--not', h] : [];
 }
 
 /** Read one checkout and, with `save`, keep its work on a rescue branch (pushed, else as a published bundle). */
@@ -346,6 +350,10 @@ export async function rescueCheckout(d: MoveRescueDeps, t: RescueTarget): Promis
   const s = await surveyCheckout(d.git, t.dir);
   const base: MoveRescueCheckout = { label: t.label, ...(s.branch ? { branch: s.branch } : {}), ...(s.head ? { head: s.head } : {}), dirty: s.dirty, unpushed: s.unpushed, ...(s.error ? { error: s.error } : {}) };
   if (s.error || !s.head || (!s.dirty && !s.unpushed) || !d.save) return base;
+  // The second review, L4: a checkout another worker took during the rescue is left to it.
+  const taken = d.stillOurs?.(t);
+  if (taken) return { ...base, error: taken };
+  if (d.deadline && Date.now() > d.deadline) return { ...base, error: 'not saved: the rescue ran out of its time first' };
   try {
     const sha = s.dirty ? await snapshotCommit(d, t.dir, t.label, s.branch) : s.head;
     const who = safeName(d.session.slice(0, 8));
@@ -353,19 +361,17 @@ export async function rescueCheckout(d: MoveRescueDeps, t: RescueTarget): Promis
     const br = await d.git(['branch', '-f', ref, sha], t.dir);
     if (br.code !== 0) throw new Error(`git branch: ${short(br.err)}`);
     const out: MoveRescueCheckout = { ...base, rescue: { ref, sha, pushed: false } };
-    // The clone's own hooks never run (the w7016 review, M5: a prepush hook would run its tests inside the move): an empty
-    // hooks folder. That skips git-lfs's pre-push hook too, so a checkout that uses LFS pushes its LFS files first.
-    const noHooks = path.join(d.scratch, 'no-hooks');
-    fs.mkdirSync(noHooks, { recursive: true });
+    // No hooks folder of its own (the second review, H1: one in the scratch folder, which the moved worker can write, ran a
+    // planted hook with the token). Every git call here goes through the fence (server/safeGit.ts), whose core.hooksPath is
+    // FF Factory's server/gitHooks: no hook of the clone's own runs (the w7016 review, M5), and git-lfs's pre-push there
+    // pushes the LFS files the branch needs, wherever its .gitattributes say so (the second review, L2).
     const env = { ...NO_PROMPT, ...d.pushEnv };
-    const lfsNote = (await usesLfs(t.dir)) ? await lfsPush(d, t.dir, ref, noHooks, env) : undefined;
-    const push = await d.git(['-c', `core.hooksPath=${noHooks}`, 'push', '--quiet', '--no-verify', 'origin', `refs/heads/${ref}:refs/heads/${ref}`], t.dir, env);
+    const push = await d.git(['push', '--quiet', 'origin', `refs/heads/${ref}:refs/heads/${ref}`], t.dir, env);
     if (push.code === 0) {
       out.rescue!.pushed = true;
-      if (lfsNote) out.rescue!.error = lfsNote;
       return out;
     }
-    out.rescue!.error = `${short(push.err) || `git push exit ${push.code}`}${lfsNote ? `; ${lfsNote}` : ''}`;
+    out.rescue!.error = short(push.err) || `git push exit ${push.code}`;
     // Not on origin: a bundle of what origin lacks goes as an attachment.
     const file = path.join(d.scratch, `${safeName(ref)}.bundle`);
     const bundle = await d.git(['bundle', 'create', file, ref, ...(await bundleBase(d, t.dir, ref, env))], t.dir);
@@ -396,6 +402,7 @@ export async function rescueTemp(d: MoveRescueDeps): Promise<MoveRescueTemp | un
   const bytes = files.reduce((n, f) => n + f.bytes, 0);
   const t: MoveRescueTemp = { dir: d.tempDir, files: files.length, bytes, skipped, sample: files.slice(0, 8).map((f) => f.rel), ...(stopped ? { stopped: true } : {}) };
   if (!d.save || !files.length) return t;
+  if (d.deadline && Date.now() > d.deadline) return { ...t, error: 'not published: the rescue ran out of its time first' };
   const name = `move-rescue-${safeName(d.request)}-${safeName(d.session.slice(0, 8))}.tar.gz`;
   const out = path.join(d.scratch, name);
   try {

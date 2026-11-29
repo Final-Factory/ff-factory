@@ -118,7 +118,7 @@ import { LeftoverReaper, answerProcsAsk, installLeftoversShim, readEnvs, readLea
 import { POLL_MS as PROCS_POLL_MS, ProcsBroker, procsMailbox } from './procsBroker.ts';
 import { installPrShim } from './prFlow.ts';
 import { FFU_SLOTS_DEFAULT_MAX, installFfuSlotShim, readFfuSlotsReport, readSlotState, runFfuSlotSweep, slotCheckout } from './ffuSlots.ts';
-import { clonesIn, RESCUE_SCRATCH, runMoveRescue, type RescueTarget } from './moveRescue.ts';
+import { clonesIn, RESCUE_BUDGET_MS, RESCUE_SCRATCH, runMoveRescue, type RescueTarget } from './moveRescue.ts';
 import type { MoveRescueReport } from '../server/moveRescue.ts';
 import { FfuSlotAutoSweep } from './ffuSlotAutoSweep.ts';
 import { agentNodePathDir, shimNode } from '../server/agentNode.ts';
@@ -2024,6 +2024,10 @@ export class Daemon {
     else if (sb?.path) for (const dir of await clonesIn(sb.path, 2)) targets.push({ dir, label: dir === sb.path ? `sandbox ${sb.id}` : `${sb.id}/${path.relative(sb.path, dir).split(path.sep).join('/')}` });
     const temp = this.sessionTemps(msg.session).find((d) => fs.existsSync(d));
     const scratch = path.join(temp ?? this.sessionTemp(msg.session), RESCUE_SCRATCH);
+    // The second review, L3: every step ends inside the portal's five-minute wait at "on", so a publish never comes after
+    // the call it serves has closed.
+    const deadline = Date.now() + RESCUE_BUDGET_MS;
+    const left = () => Math.max(1000, deadline - Date.now());
     const report = await runMoveRescue({
       session: msg.session,
       request: msg.request,
@@ -2031,10 +2035,21 @@ export class Daemon {
       targets,
       ...(temp ? { tempDir: temp } : {}),
       scratch,
-      // A read (READ_ONLY_GIT) gets a minute; a snapshot or a push its five (the w7016 review, M3).
+      deadline,
+      // The second review, L4: a sandbox or slot another worker took during the rescue is not saved as this one's.
+      stillOurs: (t) => {
+        if (t.slot && root) {
+          const h = readSlotState(root).slots.find((s) => s.id === t.slot)?.holder;
+          return h && h !== msg.session ? `${t.label} was not saved: worker ${h} took it during the rescue` : undefined;
+        }
+        const inSb = !!sb?.path && (path.resolve(t.dir) + path.sep).startsWith(path.resolve(sb.path) + path.sep);
+        const now = inSb && sb ? this.placedIn(sb.id).filter((s) => s !== msg.session) : [];
+        return now.length ? `${t.label} was not saved: worker ${now.join(', ')} took it during the rescue` : undefined;
+      },
+      // A read (READ_ONLY_GIT) gets a minute; a snapshot or a push what is left of the rescue's time (the w7016 review, M3).
       git: (args, cwd, env) =>
         new Promise((resolve) =>
-          gitExecFile(args, { cwd, env: { ...process.env, ...env }, timeout: env?.GIT_OPTIONAL_LOCKS === '0' ? 60_000 : 5 * 60_000, maxBuffer: 16 * 1024 * 1024, windowsHide: true }, (err, out, e) =>
+          gitExecFile(args, { cwd, env: { ...process.env, ...env }, timeout: Math.min(env?.GIT_OPTIONAL_LOCKS === '0' ? 60_000 : 5 * 60_000, left()), maxBuffer: 16 * 1024 * 1024, windowsHide: true }, (err, out, e) =>
             resolve({ code: err ? (typeof (err as unknown as { code?: unknown }).code === 'number' ? ((err as unknown as { code: number }).code) : 1) : 0, out, err: e || (err ? err.message : '') }),
           ),
         ),
@@ -2043,7 +2058,7 @@ export class Daemon {
         const text = await publishAttachmentFromMachine(this.cfg.portalUrl, this.cfg.token, path.dirname(file), [path.dirname(file)], { file }, (a) =>
           // `rescue`: the move_rescue call it serves, which lets the portal answer it for a session that has stopped or moved
           // (the w7016 review, M6).
-          this.calls.call({ type: 'rpc', id: randomUUID(), sessionId: msg.session, method: 'publish_attachment', args: a, rescue: msg.id }, 120_000),
+          this.calls.call({ type: 'rpc', id: randomUUID(), sessionId: msg.session, method: 'publish_attachment', args: a, rescue: msg.id }, Math.min(120_000, left() + 60_000)),
         );
         const id = /att_[a-z0-9]{12}/.exec(text)?.[0];
         if (!id) throw new Error(`the publish answered no attachment id: ${text.slice(0, 120)}`);
@@ -3262,6 +3277,8 @@ export class Daemon {
       saveWork: true,
       // It reads, and at the "on" stage pushes and publishes, a worker's work before a move takes its request (w6998).
       moveRescue: true,
+      // Its "on" stage has the w7016 review's fixes (w6998, the second review M2): the portal saves only with this one.
+      moveRescueSave: true,
       // It keeps GitHub App installation tokens for its runs (w1519, gh_app_tokens).
       ...(this.ghApp ? { ghApp: true } : {}),
       // It streams a sandbox's running game for a live view (w1398, docs/live-view.md), and says which views run (w1509).

@@ -199,8 +199,9 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // with no rescue, journalled at "warn"), and an older portal never sends it. Its optional `branch` (the w7016 review, H1) came
 // before any daemon ran it. Its enforce stage (no bump): move_rescue's optional `maxBytes` (an older daemon packs under its own
 // caps) and the rpc's optional `rescue` (the move_rescue call a publish serves; an older portal answers it as before, and an
-// older daemon never sends it).
-const DECIDED = { protocol: 9, fingerprint: 'd70db433e0df1d91' };
+// older daemon never sends it). The hello's optional `moveRescueSave` (the second review, M2): a daemon without it is read at
+// "warn", and an older portal ignores it.
+const DECIDED = { protocol: 9, fingerprint: '35f9c63bb75211e6' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {
