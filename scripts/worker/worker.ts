@@ -2303,7 +2303,7 @@ export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'pre
   }
   if (online) {
     // Only an install seen through writes the file (seeding one where there was none), as an update does.
-    if (mc) for (const line of await machineConfigWrite(mc.file, mc.converge, JSON.parse(fs.readFileSync(path.join(l.daemon, 'daemon.json'), 'utf8')), o.owner ? { owner: o.owner, trustedSids: await ownerSids(o.owner) } : {})) say(line);
+    if (mc) for (const line of await machineConfigWrite(mc.file, mc.converge, JSON.parse(fs.readFileSync(path.join(l.daemon, 'daemon.json'), 'utf8')), o.owner ? { owner: o.owner, trustedSids: await machineConfigTrustedSids(undefined, o.owner) } : {})) say(line);
     await nightlyTaskCheck(l);
     summary(l, m);
     return true;
@@ -2844,6 +2844,14 @@ export async function ownerSids(owner: string | undefined, platform: NodeJS.Plat
   return /^S-1-[\d-]+$/.test(out) ? [out] : [];
 }
 
+/**
+ * w7080: the SIDs the machine config's owner check trusts besides Administrators and SYSTEM: the task's user an elevated
+ * update gives its files to, else the --owner account's (ownerSids). Exported for tests.
+ */
+export async function machineConfigTrustedSids(taskSid: string | undefined, owner: string | undefined, platform: NodeJS.Platform = process.platform): Promise<string[]> {
+  return taskSid ? [taskSid] : ownerSids(owner, platform);
+}
+
 async function taskUser(service: string): Promise<{ owner: string; sid?: string } | undefined> {
   const out = (await ps('reading the daemon task\'s user', `$t = Get-ScheduledTask -TaskName ${win.psq(win.taskName({ task: service }))} -ErrorAction SilentlyContinue\nif ($t) { [string]$t.Principal.UserId }\n`).catch(() => '')).trim();
   if (!out) return undefined;
@@ -3089,7 +3097,7 @@ export async function update(root: string, f: UpdateFlags): Promise<boolean> {
   // held with daemon.json as it was when the file cannot be trusted. A kept copy is only ever this update's.
   dropDaemonJsonBefore(configFile);
   // w7080: an --owner account is trusted like the task's user it stands for.
-  const trusted = taskSid ? [taskSid] : await ownerSids(owner);
+  const trusted = await machineConfigTrustedSids(taskSid, owner);
   const mc = await machineConfigBefore(config, f, m.machineId, { trustedSids: trusted });
   for (const line of machineConfigBeforeLines(mc)) say(line);
   if (mc.converge.changed.length) keepDaemonJsonBefore(configFile);
@@ -3305,7 +3313,7 @@ export async function machineConfigBefore(config: Record<string, unknown>, f: { 
 export async function installMachineConfig(o: InstallOptions, id: string, x: { platform?: NodeJS.Platform; l: Layout }): Promise<{ file: string; converge: MachineConfigConverge; plain: Record<string, unknown>; plainUnitySlotsDir?: string }> {
   const platform = x.platform ?? process.platform;
   const plain = applyWorkerFence({ ...(o.carry ?? {}), ...(o.machineConfig ? { machineConfig: o.machineConfig } : {}) }, o.workerFence, platform);
-  const mc = await machineConfigBefore(plain, {}, id, { platform, trustedSids: await ownerSids(o.owner, platform), ...(o.machineConfigFile ? { file: o.machineConfigFile } : {}) });
+  const mc = await machineConfigBefore(plain, {}, id, { platform, trustedSids: await machineConfigTrustedSids(undefined, o.owner, platform), ...(o.machineConfigFile ? { file: o.machineConfigFile } : {}) });
   for (const line of machineConfigBeforeLines(mc)) say(line.replace('the daemon.json before is kept until the update is seen through', 'the daemon.json without them comes back if the daemon does not connect'));
   // daemonJson reads voice from the daemon.json in place when the carry has none (existingVoice): the put-back's voice is
   // the one from before the file, so it is kept here, before the install writes daemon.json.

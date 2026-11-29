@@ -6,8 +6,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { convergeDaemonConfig, seedMachineConfig, workerFenceOf, type MachineConfig } from '../shared/machineConfig.ts';
-import { MachineConfigRaced, machineConfigStamp, readMachineConfigFile, writeMachineConfigFile, writeMachineConfigPortal } from './machineConfig.ts';
-import { machineConfigWrite, ownerSids } from '../scripts/worker/worker.ts';
+import { MachineConfigRaced, machineConfigOwnerProblem, machineConfigStamp, readMachineConfigFile, writeMachineConfigFile, writeMachineConfigPortal } from './machineConfig.ts';
+import { installMachineConfig, layoutOf, machineConfigTrustedSids, machineConfigWrite, ownerSids, type InstallOptions } from '../scripts/worker/worker.ts';
+import { parseWhoamiGroups, tokenIsElevated } from '../server/elevation.ts';
 
 const tmp = (name: string) => fs.mkdtempSync(path.join(os.tmpdir(), `w7080-${name}-`));
 const fenced = { ...{ [workerFenceOf('linux').key]: workerFenceOf('linux').want }, machineConfig: 'enforce' };
@@ -92,13 +93,19 @@ test('w7080 (2): an --owner account is trusted by its SID: a SID as given, a nam
     assert.deepEqual(await ownerSids(name), [me]);
     assert.deepEqual(await ownerSids('no-such-user-w7080'), []);
   }
+  // What an update and an install trust (w7087 review P2): the task's user an elevated update found, else the --owner's.
+  assert.deepEqual(await machineConfigTrustedSids('S-1-5-21-9', '*S-1-5-19'), ['S-1-5-21-9']);
+  assert.deepEqual(await machineConfigTrustedSids(undefined, '*S-1-5-19', 'linux'), ['S-1-5-19']);
+  assert.deepEqual(await machineConfigTrustedSids(undefined, undefined), []);
 });
 
 // The give needs SeRestorePrivilege (an elevated administrator): CI's Windows runner is one, a fenced worker never is.
+// Windows' own whoami by its full path: under Git Bash (the CI job's shell) a bare whoami.exe is coreutils' (w7087 review).
 const elevatedWin = () => {
   if (process.platform !== 'win32') return false;
   try {
-    return execFileSync('whoami.exe', ['/groups'], { encoding: 'utf8' }).includes('S-1-16-12288');
+    const whoami = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'whoami.exe');
+    return tokenIsElevated(parseWhoamiGroups(execFileSync(whoami, ['/groups', '/fo', 'csv'], { encoding: 'utf8' })));
   } catch {
     return false;
   }
@@ -120,6 +127,14 @@ test('w7080 (3): an elevated run gives the file it writes to the --owner account
     assert.equal(acl[0], 'S-1-5-19', 'owned by the account');
     // Modify: 0x1301bf.
     assert.ok(acl.slice(1).some((l) => l.startsWith('S-1-5-19 ') && (Number(l.split(' ')[1]) & 0x1301bf) === 0x1301bf), acl.join('\n'));
+    // The owner check takes the file the account owns only when it is told to trust that account (w7087 review P2)...
+    assert.match((await machineConfigOwnerProblem(file, { platform: 'win32' })) ?? '', /S-1-5-19|LOCAL SERVICE/i, 'not trusted by itself');
+    assert.equal(await machineConfigOwnerProblem(file, { platform: 'win32', trustedSids: ['S-1-5-19'] }), undefined);
+    // ...and an install run with that --owner trusts it, one without holds it.
+    const o = (owner?: string) => ({ maxSandboxes: 3, maxAgentsPerSandbox: 2, maxUnity: 2, portalUrl: 'https://p', machineConfigFile: file, workerFence: 'on', machineConfig: 'enforce', ...(owner ? { owner } : {}) }) as InstallOptions;
+    const l = layoutOf(path.join(dir, 'root'));
+    assert.equal((await installMachineConfig(o('*S-1-5-19'), 'm5', { l, platform: 'win32' })).converge.held, undefined, 'the --owner is trusted');
+    assert.match((await installMachineConfig(o(), 'm5', { l, platform: 'win32' })).converge.held ?? '', /./, 'held without it');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

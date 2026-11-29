@@ -171,13 +171,15 @@ The w7002 reviews left seven gaps (w7080, asked by lothsahn). Each is fixed with
    Tests: `machine/machineConfigGaps.test.ts` (w7080 (1)).
 2. **The installer's `--owner` account was not trusted.** An install or update run with `--owner` gives the file to that
    account, and the owner check then named it as not trusted. Its SID is trusted now, as the task's user is
-   (`ownerSids`: a `*S-1-…` or bare SID as given, a name translated on Windows, none for a name elsewhere).
-   Tests: w7080 (2).
+   (`machineConfigTrustedSids`, `ownerSids`: a `*S-1-…` or bare SID as given, a name translated on Windows, none for a
+   name elsewhere). Tests: w7080 (2) for what is trusted, and w7080 (3), elevated, for a file the `--owner` account owns:
+   the owner check holds it alone, passes it with that SID, and an install with that `--owner` is not held.
 3. **The owner give was not tested elevated.** The give needs SeRestorePrivilege, which only an elevated administrator
    has. w7080 (3) writes the file elevated, gives it to LOCAL SERVICE (S-1-5-19: it exists on every Windows machine and
    logs nobody in) and checks the owner and the Modify rights. It runs where the session is elevated (`whoami /groups`
-   shows S-1-16-12288), so it runs in the Windows CI job (.github/windows-tests.txt) and is skipped on a worker, which is
-   never elevated.
+   shows a high integrity level, read with Windows' own `%SystemRoot%\System32\whoami.exe`: under Git Bash a bare
+   `whoami.exe` is coreutils'), so it runs in the Windows CI job (.github/windows-tests.txt) and is skipped on a worker,
+   which is never elevated.
 4. **The portal's sent writes lived only in memory.** `MachineManager`'s writes the daemon is not done with (mcSent) are
    kept on the machine's record now (`machineConfigSent`, home `state`), so a portal restarted between its send and the
    daemon's write still knows that the older value the file shows is its own, not the file's change, and keeps a
