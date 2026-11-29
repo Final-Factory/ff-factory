@@ -9,6 +9,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { AGENT_NODE, DAEMON_NODE_FOLDER } from '../../server/agentNodePin.ts';
 import { DAEMON_PYTHON_FOLDER } from '../../server/daemonPythonPin.ts';
+import { DAEMON_GIT_LFS_FOLDER } from '../../server/gitLfsPin.ts';
 
 /** <root>/daemon/node-<version>. */
 export function pinnedNodeDir(root: string): string {
@@ -17,7 +18,7 @@ export function pinnedNodeDir(root: string): string {
 
 /** What tools.sh leaves in a root's daemon folder before any install: the pinned node or Python (w6923), its archive, a stage or an old copy. */
 const esc = (s: string) => s.replace(/\./g, '\\.');
-const TOOLS_ENTRY = new RegExp(`^((${esc(DAEMON_NODE_FOLDER)}|${esc(DAEMON_PYTHON_FOLDER)})(\\.old-\\d+|-\\d+\\.part)?|node-package|python-package)$`);
+const TOOLS_ENTRY = new RegExp(`^((${esc(DAEMON_NODE_FOLDER)}|${esc(DAEMON_PYTHON_FOLDER)}|${esc(DAEMON_GIT_LFS_FOLDER)})(\\.old-\\d+|-\\d+\\.part)?|node-package|python-package|git-lfs-package)$`);
 
 /**
  * Whether the root holds only what tools.sh placed ahead of a first install (the pinned node in daemon/), so the install
@@ -64,4 +65,16 @@ export function placePinnedTools(src: string, root: string, say: (s: string) => 
   const r = run('bash', ['-c', 'source "$1" && ff_place_pinned "$2"', 'ff-tools', tools, root]);
   for (const l of `${r.stdout ?? ''}${r.stderr ?? ''}`.split('\n')) if (l.trim()) say(l);
   if (r.status !== 0) say(`WARNING: the pinned tools step (tools.sh) exited ${r.status}; the computer's own tools are used, and the next update tries again.`);
+}
+
+/** w6924: the root's pinned git-lfs folder (tools.sh ff_lfs_dir), for the daemon's PATH when it is there and stamped. */
+export function pinnedLfsDir(root: string): string | undefined {
+  const dir = path.join(root, 'daemon', DAEMON_GIT_LFS_FOLDER);
+  return fs.existsSync(path.join(dir, 'git-lfs')) && fs.existsSync(path.join(dir, '.ff-pinned')) ? dir : undefined;
+}
+
+/** A PATH value with `dir` first and nowhere else (w6924: the pinned git-lfs wins over the computer's own). */
+export function pathWithFirst(value: string, dir: string | undefined): string {
+  if (!dir) return value;
+  return [dir, ...value.split(':').filter((d) => d && d !== dir)].join(':');
 }

@@ -10,9 +10,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DAEMON_NODE_FOLDER } from '../../server/agentNodePin.ts';
 import { DAEMON_PYTHON_FOLDER } from '../../server/daemonPythonPin.ts';
+import { DAEMON_GIT_LFS_FOLDER } from '../../server/gitLfsPin.ts';
 
-/** What stays in the daemon folder across a reinstall: the pinned node and Python and their archives (tools.sh), so no download again. */
-export const KEEP_IN_DAEMON = [DAEMON_NODE_FOLDER, 'node-package', DAEMON_PYTHON_FOLDER, 'python-package'];
+/** What stays in the daemon folder across a reinstall: the pinned node, Python and git-lfs and their archives (tools.sh), so no download again. */
+export const KEEP_IN_DAEMON = [DAEMON_NODE_FOLDER, 'node-package', DAEMON_PYTHON_FOLDER, 'python-package', DAEMON_GIT_LFS_FOLDER, 'git-lfs-package'];
 
 export interface InPlaceAside {
   root: string;
