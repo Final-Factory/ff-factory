@@ -41,7 +41,7 @@ import { publishAgentTools } from '../../server/agentTools.ts';
 import { agentGitDir, ensureAgentGit } from '../../server/agentGit.ts';
 import { gitFence, gitFenceEnv, isGit, REFUSED_EXIT, refusedStderr } from '../../server/safeGit.ts';
 import { daemonNodePinLine } from '../../shared/machineBaseline.ts';
-import { pathWithFirst, pinnedLfsDir, pinnedNode, placePinnedTools, toolsOnlyRoot } from './unixTools.ts';
+import { pathWithFirst, pinnedLfsDir, pinnedNode, placePinnedTools, toolsOnlyRoot, withoutGonePinned } from './unixTools.ts';
 import { leftoverAside, processesNaming, putOldInstallBack, setOldInstallAside } from './reinstallPosix.ts';
 import { helperDrift, helperDriftLine, helperHealSetting, readHealRecord, readHelperBaseline, unityEditors, type HelperHealSetting } from '../../machine/helperBaseline.ts';
 import { NODE_GROUP, agentNodeDir, agentNodeExe, ensureAgentNode, ensureDaemonNode, firewallCheckScript, parseFirewallCheck } from '../../server/agentNode.ts';
@@ -929,7 +929,7 @@ async function installDaemonWin(o: InstallOptions, l: Layout, id: string, probe:
 async function installDaemonMac(o: InstallOptions, l: Layout, id: string, probe: { node?: string; claude?: string; home: string; uid?: string; path?: string }) {
   // w6923: the pinned node and Python into the root (tools.sh), on every install and update, the one over the daemon's link
   // included; the daemon then runs on the pinned node when it is right, else on the node it had.
-  placePinnedTools(l.src, l.root, say);
+  await placePinnedTools(l.src, l.root, say);
   const pin = pinnedNode(l.root);
   if (pin.node) probe.node = pin.node;
   const lfsDir = pinnedLfsDir(l.root);
@@ -957,9 +957,10 @@ async function installDaemonMac(o: InstallOptions, l: Layout, id: string, probe:
   // An update keeps the PATH the daemon had, in its order (w613: m5's ~/.unity/bin moved to the end), and adds what is new.
   const oldPath = (o.update || o.inPlaceReinstall) && fs.existsSync(plistFile) ? plistPathOf(fs.readFileSync(plistFile, 'utf8')) : undefined;
   const text = plist(probe.home, probe.node!, support.flag, probe.path ?? '', l.daemon, o.service);
-  // w6924: the pinned git-lfs first, on a fresh install and on every update, so the daemon and its agents run it.
+  // w6924: the pinned git-lfs first, on a fresh install and on every update, so the daemon and its agents run it; w6937: a
+  // pinned folder tools.sh removed (another version) leaves the PATH.
   const now = plistPathOf(text);
-  fs.writeFileSync(plistFile, now === undefined ? text : withPlistPath(text, pathWithFirst(oldPath ? mergePath(oldPath, now) : now, lfsDir)));
+  fs.writeFileSync(plistFile, now === undefined ? text : withPlistPath(text, pathWithFirst(withoutGonePinned(oldPath ? mergePath(oldPath, now) : now, l.daemon), lfsDir)));
   await bash('loading the LaunchAgent', `set -e\n${macReloadLines(`gui/${probe.uid}`, o.service)}`, 2 * 60_000);
   return { version, started: true };
 }
@@ -972,7 +973,7 @@ async function installDaemonMac(o: InstallOptions, l: Layout, id: string, probe:
 async function installDaemonLinux(o: InstallOptions, l: Layout, id: string, probe: { node?: string; claude?: string; home: string; path?: string }) {
   // w6923: the pinned node and Python into the root (tools.sh), on every install and update, the one over the daemon's link
   // included; the daemon then runs on the pinned node when it is right, else on the node it had.
-  placePinnedTools(l.src, l.root, say);
+  await placePinnedTools(l.src, l.root, say);
   const pin = pinnedNode(l.root);
   if (pin.node) probe.node = pin.node;
   const lfsDir = pinnedLfsDir(l.root);
@@ -994,9 +995,10 @@ async function installDaemonLinux(o: InstallOptions, l: Layout, id: string, prob
   // An update keeps the PATH the daemon had, in its order (w613), and adds what is new.
   const oldPath = (o.update || o.inPlaceReinstall) && fs.existsSync(file) ? unitPathOf(fs.readFileSync(file, 'utf8')) : undefined;
   const text = systemdUnit({ home: probe.home, node: probe.node!, flag: support.flag, path: agentPath(probe.home, probe.node!, probe.path ?? ''), appDir: l.daemon, label: o.service });
-  // w6924: the pinned git-lfs first, on a fresh install and on every update, so the daemon and its agents run it.
+  // w6924: the pinned git-lfs first, on a fresh install and on every update, so the daemon and its agents run it; w6937: a
+  // pinned folder tools.sh removed (another version) leaves the PATH.
   const now = unitPathOf(text);
-  fs.writeFileSync(file, now === undefined ? text : withUnitPath(text, pathWithFirst(oldPath ? mergePath(oldPath, now) : now, lfsDir)));
+  fs.writeFileSync(file, now === undefined ? text : withUnitPath(text, pathWithFirst(withoutGonePinned(oldPath ? mergePath(oldPath, now) : now, l.daemon), lfsDir)));
   const linger = await exec('loginctl', ['enable-linger'], { timeoutMs: 30_000 });
   if (linger.code !== 0) say(`Lingering is off (loginctl enable-linger: ${(linger.stderr || linger.stdout).trim() || linger.code}): the daemon stops when you log out. Run \`sudo loginctl enable-linger ${os.userInfo().username}\` to keep it running.`);
   await bash('starting the systemd user service', `set -e\n${linuxReloadLines(o.service)}`, 2 * 60_000);

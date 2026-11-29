@@ -141,7 +141,7 @@ import { CI_FIRST, CiFirst, linuxReads, parseScopeList, parseScopeShow } from '.
 import { WIN_CI_FIRST, WinCiFirst, machineBusyMs, readLowered, writeLowered } from './ciFirstWin.ts';
 import { RunnerPriority, parseProcRows, parseTaskRows, processPriorityScript, runnerPriorityMode, runnerTaskScript } from './runnerPriority.ts';
 import { cpuSampler, LOAD_GATES, LoadGate, readLoadGateFile, winSuspendScript, writeLoadGateFile } from './loadRunners.ts';
-import { askPlayerToQuit, BenchTurn, benchBuildExempt, benchBuildWouldYield, benchOutranks, closedDetail, holderSandboxes, writeClosedFile, type Holder } from './benchTurn.ts';
+import { askPlayerToQuit, BenchTurn, benchBuildExempt, benchOutranks, closedDetail, holderSandboxes, writeClosedFile, type Holder } from './benchTurn.ts';
 import { GRACE_MIN, PersonPlay, personEnds, personHolderText, personHoldText, personTicket, priorityOf, setPriorityOf, treeOf, type PersonPlaySettings } from './personPlay.ts';
 import { benchTicketFor, pythonExe, queueTickets, refreshTrustedBenchAsync, type QueueTicket } from './benchQueue.ts';
 import { runSteamJob } from './steamUpload.ts';
@@ -1304,8 +1304,7 @@ export class Daemon {
           return { pid: c.u.pid, sandbox: c.place.id, ...(run?.session ? { session: run.session } : {}), ...(run?.priority ? { startPriority: run.priority } : {}) };
         });
       },
-      exemptSandbox: (id, holder, buildSession, startPriority, ranked) => benchBuildExempt(this.benchMarks, this.placedIn(id), holder, buildSession, startPriority, ranked),
-      buildWouldYield: (id, holder, buildSession) => benchBuildWouldYield(this.benchMarks, this.placedIn(id), holder, buildSession),
+      exemptSandbox: (id, holder, buildSession, startPriority, ranked, keepFrantic) => benchBuildExempt(this.benchMarks, this.placedIn(id), holder, buildSession, startPriority, ranked, keepFrantic),
       outranksHolder: (sandbox, holder, session) => benchOutranks(this.benchMarks, [...(sandbox ? this.placedIn(sandbox) : []), session], holder),
       stopBuild: (pid, _sandbox, why) => this.reaper.endBatch(pid, why),
       lowerBuild: (pid, procs) => {

@@ -31,6 +31,7 @@
 // never while a worker runs under it, its log says busy, a bench turn or the load gate holds it suspended, or it cooled
 // less than COOLDOWN_MS. An operations runner (ff-ops-runner, the deploy route) gets its configuration but is never
 // restarted: it takes it at its next start. Every failure is said once and changes nothing else: no agent waits on this.
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { RunnerCensus } from './benchRunners.ts';
@@ -434,6 +435,15 @@ export type RunnerEnvOps = Pick<RunnerEnvDeps, 'runners' | 'tempDir' | 'configur
 export const runnerEnvStateFile = (workerRoot: string) => path.join(workerRoot, 'tmp', 'runner-env.json');
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+/**
+ * The file a .env is written to before it is renamed over the real one. Named for the writer (its worker root and pid): two
+ * daemons on one computer (an instance beside the main install, w6853) once shared `<file>.ff-tmp`, and a shorter write
+ * landing on a longer one left the longer one's tail after the last line, a line with no "=" (w6945).
+ */
+export function envTempFile(file: string, workerRoot: string, pid: number = process.pid): string {
+  return `${file}.ff-tmp-${createHash('sha1').update(workerRoot.toLowerCase()).digest('hex').slice(0, 8)}-${pid}`;
+}
+
 /** The original, kept once: <worker root>/tmp/runner-env/<name><ext>.orig. */
 export function keepOriginal(workerRoot: string, name: string, file: string, ext: string) {
   const dir = path.join(workerRoot, 'tmp', 'runner-env');
@@ -567,8 +577,14 @@ export function runnerEnvOps(o: RunnerEnvOpsInput): RunnerEnvOps {
       const file = envFile(r);
       keepOriginal(workerRoot!, r.name, file, '.env');
       const text = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : undefined;
-      fs.writeFileSync(`${file}.ff-tmp`, withEnv(text, want, platform));
-      fs.renameSync(`${file}.ff-tmp`, file);
+      const tmp = envTempFile(file, workerRoot!);
+      try {
+        fs.writeFileSync(tmp, withEnv(text, want, platform));
+        fs.renameSync(tmp, file);
+      } catch (e) {
+        fs.rmSync(tmp, { force: true });
+        throw e;
+      }
     },
     // the listener read .env at its start: one started before .env last changed has the old values
     current: async (r, pid) => {
