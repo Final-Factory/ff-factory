@@ -530,8 +530,9 @@ function runPs(script: string, opts: { data?: string; env?: NodeJS.ProcessEnv; t
     const line = win.psCommand().join(' ');
     const [exe, ...args] = opts.shell === 'cmd' ? ['cmd.exe', '/c', line] : opts.shell === 'powershell' ? ['powershell.exe', '-c', line] : win.psCommand();
     // w6864: a temp USERPROFILE without AppData\Local made PowerShell write its module cache into the working directory
-    // (the repo); 'nul' turns the cache off and the temp folder is the working directory, here as well as in testEnv.ts.
-    const child = spawn(exe, args, { env: withoutCoverage({ PSModuleAnalysisCachePath: 'nul', ...opts.env }), cwd: os.tmpdir(), windowsHide: true });
+    // (the repo); testEnv.ts pins PSModuleAnalysisCachePath to the real cache file (not 'nul', w6895: minutes per test on
+    // a runner), and the temp folder is the working directory.
+    const child = spawn(exe, args, { env: withoutCoverage(opts.env), cwd: os.tmpdir(), windowsHide: true });
     let stdout = '';
     let stderr = '';
     child.stdout.on('data', (d) => (stdout += d));
