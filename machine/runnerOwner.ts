@@ -10,9 +10,12 @@
 //   scripts/bench/install_ci_runner_hook.sh from FF_WORKER_ROOT: m3's ~/actions-runner and ~/ffu-runner and BEAST's
 //   C:\Users\rydin\ffu-runner sit outside ffw and are owned this way), or
 // - it is listed in its daemon.json `ownRunners`, or
-// - it has no bench hook, lies in no instance's ffu-runners folder, and this daemon is the computer's main install (its
-//   <root>/root.json names no `instance`): a runner set up by hand outside ffw stays the main install's with nobody at the
-//   machine, and a second instance (worker.ts install --instance) never takes it.
+// - it has no bench hook, lies in no instance's ffu-runners folder (one whose parent holds a root.json), and this daemon is the
+//   computer's main install (its <root>/root.json reads and names no `instance`): a runner set up by hand outside ffw stays
+//   the main install's with nobody at the machine, and a second instance (worker.ts install --instance) never takes it.
+//   Fails closed (w6861, w6860's review): a missing or unreadable root.json is no main install, so it takes no runner by this
+//   rule; root.json is read again at each look (OWNER_LOOK_MS), so a Dev Drive attached late (LothLaptop, w4672) ends it with
+//   nobody at the machine. Each reading is said once ("root.json names no instance: ..."), so the log confirms it.
 // Anything that changes a runner (its environment, a pause, a restart, a hook refresh such as w6847's) asks this, so several
 // daemons on one machine never fight over one runner.
 // Warn-only first (lothsahn's lockout rule; w6855's review): until a later PR turns `enforce` on, a runner that is not this
@@ -30,9 +33,17 @@ export interface RunnerOwnerRule {
   listed?: string[];
   /** The worker root a runner's bench hook names (<runner>/bench-hook/worker-root), undefined with none. */
   hookRoot?(runnerRoot: string): string | undefined;
-  /** This daemon is the computer's main install (root.json names no `instance`): it owns hookless runners in no ffu-runners folder. */
-  mainInstall?: boolean;
+  /**
+   * Whether this daemon is the computer's main install: it owns hookless runners in no ffu-runners folder. A function is asked
+   * at each look (the daemon passes `() => readInstall(root)`); true and false are for tests.
+   */
+  mainInstall?: boolean | (() => Install);
+  /** Whether a folder is a worker root (holds a root.json): an `ffu-runners` folder is another instance's only under one. */
+  isWorkerRoot?(dir: string): boolean;
 }
+
+/** What a worker root's root.json says this install is (w6861): the main install, a named second instance, or unknown. */
+export type Install = { kind: 'main' } | { kind: 'instance'; name: string } | { kind: 'unknown'; why: string };
 
 const flat = (p: string) => p.replace(/\\/g, '/').replace(/\/+/g, '/').replace(/\/$/, '');
 const key = (p: string, platform: NodeJS.Platform) => (platform === 'win32' ? flat(p).toLowerCase() : flat(p));
@@ -47,16 +58,48 @@ export function benchHookRoot(runnerRoot: string): string | undefined {
   }
 }
 
+/** What <root>/root.json says this install is: `instance` names a second instance (w14); none is the main install. */
+export function readInstall(workerRoot: string | undefined): Install {
+  if (!workerRoot) return { kind: 'unknown', why: 'no worker root' };
+  let text: string;
+  try {
+    text = fs.readFileSync(path.join(workerRoot, 'root.json'), 'utf8');
+  } catch (e) {
+    return { kind: 'unknown', why: `root.json unreadable: ${(e as NodeJS.ErrnoException).code ?? String(e)}` };
+  }
+  let j: unknown;
+  try {
+    j = JSON.parse(text.replace(/^\uFEFF/, ''));
+  } catch {
+    return { kind: 'unknown', why: 'root.json is not JSON' };
+  }
+  if (!j || typeof j !== 'object' || Array.isArray(j)) return { kind: 'unknown', why: 'root.json is not an object' };
+  const instance = (j as { instance?: unknown }).instance;
+  if (instance === undefined || instance === null || instance === '') return { kind: 'main' };
+  return typeof instance === 'string' ? { kind: 'instance', name: instance } : { kind: 'unknown', why: 'root.json\'s instance is not a string' };
+}
+
 /** The `instance` a worker root's root.json names (a second instance's install, w14), undefined for the main install or none. */
 export function installInstance(workerRoot: string | undefined): string | undefined {
-  if (!workerRoot) return undefined;
-  try {
-    const j = JSON.parse(fs.readFileSync(path.join(workerRoot, 'root.json'), 'utf8').replace(/^\uFEFF/, '')) as { instance?: unknown };
-    return typeof j.instance === 'string' && j.instance ? j.instance : undefined;
-  } catch {
-    return undefined;
-  }
+  const i = readInstall(workerRoot);
+  return i.kind === 'instance' ? i.name : undefined;
 }
+
+/** The line a daemon says once for each reading of its root.json (w6861). */
+export function installLine(workerRoot: string | undefined, i: Install): string {
+  const at = workerRoot ? path.join(workerRoot, 'root.json') : '(no worker root)';
+  if (i.kind === 'main') return `runner owner: ${at} names no instance: the computer's main install, which owns hookless runners outside every ffu-runners folder (w6853)`;
+  if (i.kind === 'instance') return `runner owner: ${at} names instance ${i.name}: a second instance, which owns no hookless runner outside its ffu-runners (w6853)`;
+  return `runner owner: ${at}: ${i.why}: taking no runner by the main-install rule until it reads (w6861, fails closed)`;
+}
+
+const hasRootJson = (dir: string) => {
+  try {
+    return fs.existsSync(path.join(dir, 'root.json'));
+  } catch {
+    return false;
+  }
+};
 
 /** Whether this daemon owns the runner at `runnerRoot`, and why (or why not), by the rule above. */
 export function runnerOwner(runnerRoot: string, o: RunnerOwnerRule): { mine: boolean; why: string } {
@@ -69,8 +112,13 @@ export function runnerOwner(runnerRoot: string, o: RunnerOwnerRule): { mine: boo
   const hook = o.hookRoot?.(runnerRoot);
   if (hook && key(hook, p) === own) return { mine: true, why: `its bench hook names ${o.workerRoot}` };
   if (hook) return { mine: false, why: `its bench hook names worker root ${hook}, not ${o.workerRoot}` };
-  if (r.includes('/ffu-runners/')) return { mine: false, why: `in another instance's ffu-runners folder, no bench hook` };
-  if (o.mainInstall) return { mine: true, why: 'no bench hook, in no ffu-runners folder, and this is the computer\'s main install' };
+  // another instance's ffu-runners: only a folder of that name whose parent is a worker root (w6860's review: a hand-made
+  // runner in a folder that happens to be named so, outside every root, falls to the main-install rule)
+  const at = r.indexOf('/ffu-runners/');
+  if (at > 0 && (o.isWorkerRoot ?? hasRootJson)(flat(runnerRoot).slice(0, at))) return { mine: false, why: `in another instance's ffu-runners folder, no bench hook` };
+  const install: Install = typeof o.mainInstall === 'function' ? o.mainInstall() : o.mainInstall ? { kind: 'main' } : { kind: 'instance', name: '?' };
+  if (install.kind === 'main') return { mine: true, why: 'no bench hook, in no ffu-runners folder, and this is the computer\'s main install' };
+  if (install.kind === 'unknown') return { mine: false, why: `no bench hook, in no ffu-runners folder, and this install is unknown (${install.why}): fails closed` };
   return { mine: false, why: `not under ${o.workerRoot}/ffu-runners, no bench hook, not in ownRunners, and this is a second instance` };
 }
 
@@ -90,8 +138,24 @@ export class RunnerOwnership {
   private seen = new Map<string, { mine: boolean; why: string; at: number }>();
   private said = new Map<string, string>();
 
+  private saidInstall: string | undefined;
+
   constructor(o: RunnerOwnerRule, log: (line: string) => void, opts: { now?: () => number; enforce?: boolean } = {}) {
     this.o = { hookRoot: benchHookRoot, ...o };
+    // w6861: each reading of root.json is said once (at start, and again when it changes), so the log confirms the install
+    const read = o.mainInstall;
+    if (typeof read === 'function') {
+      this.o.mainInstall = () => {
+        const i = read();
+        const line = installLine(o.workerRoot, i);
+        if (line !== this.saidInstall) {
+          this.saidInstall = line;
+          log(line);
+        }
+        return i;
+      };
+      this.o.mainInstall();
+    }
     this.enforce = opts.enforce ?? false;
     const now = opts.now ?? Date.now;
     this.log = log;

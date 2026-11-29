@@ -312,7 +312,8 @@ ever stops an agent from starting. Tests: `server/w5999RunnerEnv.test.ts`.
 ### Each daemon changes only its own instance's runners (w6853, warn-only for now)
 
 A machine can run several FF Factory instances, each with its own daemon and worker root (BEAST: Final Factory at
-`F:\ffw`, light-tree at `F:\ffw\ben-factory\worker`, left-to-solve at `F:\ffw\math-factory\worker`). Every daemon
+`F:\ffw`, light-tree at `F:\ffw\ben-factory\worker`, left-to-solve at `F:\ffw\math-factory\worker`, lens-scout at
+`F:\ffw\lens-factory\worker`). Every daemon
 takes every `Runner.Listener` in the process census as its own, so on 2026-11-28 the light-tree and left-to-solve
 daemons rewrote TEMP/TMP/TMPDIR in Final Factory's runners' `.env` every minute. The runner temp folders above, the
 bench pause and its CI-leftover ends, and the Linux runner units each ask `machine/runnerOwner.ts` first. A daemon owns a
@@ -321,10 +322,18 @@ runner that:
 - has a bench hook naming its worker root (`<runner>/bench-hook/worker-root`, written by the game repo's
   `scripts/bench/install_ci_runner_hook.sh`);
 - is listed in its `daemon.json` `ownRunners`; or
-- has no bench hook, lies in no `ffu-runners` folder, and the daemon is the computer's main install (`<root>/root.json`
-  names no `instance`). A runner set up by hand outside ffw then stays the main install's with nobody at the machine, and
-  a second instance (`worker.ts install --instance`) never takes it. This guess is said once per caller as
+- has no bench hook, lies in no instance's `ffu-runners` folder (a folder of that name counts only when its parent holds
+  a `root.json`), and the daemon is the computer's main install (`<root>/root.json` reads and names no `instance`). A
+  runner set up by hand outside ffw then stays the main install's with nobody at the machine, and a second instance
+  (`worker.ts install --instance`) never takes it. This guess is said once per caller as
   `<caller>: runner <folder> taken as this instance's (<why>) (w6853)`.
+
+**The main-install rule fails closed (w6861, w6860's review):** a missing, unreadable or malformed `root.json` is no main
+install, so such a daemon takes no runner by that rule (its own `ffu-runners`, a hook and `ownRunners` still hold).
+`root.json` is read again at each look, so a Dev Drive attached after the daemon started (LothLaptop, w4672) ends it with
+nobody at the machine. Each reading is said once at start and again when it changes: `runner owner: <root>/root.json names
+no instance: the computer's main install ...`, `... names instance <name>: a second instance ...`, or `runner owner:
+<root>/root.json: <why>: taking no runner by the main-install rule until it reads (w6861, fails closed)`.
 
 **Warn-only (lothsahn's lockout rule; the review in w6855):** a runner that is not the daemon's is still managed as
 before, and said once per caller as `<caller>: runner <folder> is not this instance's (<why>): would leave it alone, still
