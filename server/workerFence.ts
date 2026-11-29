@@ -19,6 +19,7 @@ import { FENCE_READ_ALLOW, fenceRootReadBack } from './daemonReads.ts';
 import { openChildren } from '../machine/lowIntegrity.ts';
 import { projectSlug, SLOT_HOMES_CHILD, slotProjectsLinked } from './claudeHome.ts';
 import { STORE_CHILD } from '../machine/storeLock.ts';
+import { MAC_READ_LOG_SOCKET } from '../machine/readLogNames.ts';
 import { sharedLockParents, sharedLockRel } from '../machine/sharedLockPaths.ts';
 
 export const SANDBOX_EXEC = '/usr/bin/sandbox-exec';
@@ -146,6 +147,13 @@ export const SIGNAL_RULES = [';; signals: only to this fence\'s own processes (w
  */
 export const PREF_RULES = [";; preferences through cfprefsd are refused too (w5659, with the file deny of ~/Library/Preferences)", '(deny user-preference-write)'];
 
+/**
+ * w7024: a worker never reaches the read log's root helper (machine/macReadLog.c, docs/worker-fence.md "The read log"): its
+ * socket serves the daemon's uid, so without this a fenced worker of that uid could connect and take the one client place,
+ * which stops the log. The helper refuses a sandboxed peer and one below an agent host too; this is the fence's own half.
+ */
+export const READ_LOG_SOCKET_RULES = [';; the read log helper\'s socket is the daemon\'s alone (w7024)', `(deny network-outbound (remote unix-socket (path-literal ${lit(MAC_READ_LOG_SOCKET)})))`];
+
 export function seatbeltProfile(f: WorkerFence, own?: OwnTranscript): string {
   const home = (p: string) => mac.join(f.home, p);
   const extra = (f.extraWritable ?? []).filter((p) => mac.isAbsolute(p));
@@ -191,6 +199,7 @@ export function seatbeltProfile(f: WorkerFence, own?: OwnTranscript): string {
     ')',
     ...(f.readOff ? [";; reads: the read fence is switched off on this machine (daemon_control read-fence-off, w5546)"] : readRules(f)),
     ...SIGNAL_RULES,
+    ...READ_LOG_SOCKET_RULES,
     // One preference rule for both switches: w5659's workerPrefFence, or the owner-secret rules under the read fence (w5560).
     ...(f.prefDeny || (f.ownerSecrets && !f.readOff) ? PREF_RULES : []),
   ].join('\n');

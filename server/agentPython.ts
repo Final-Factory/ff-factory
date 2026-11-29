@@ -237,9 +237,11 @@ export async function ensureAgentPython(root: string, d: AgentPythonDeps): Promi
       } catch {
         // left aside: the next run finds none there and places it again
       }
-    } else if (old) {
+    } else if (old && stamped(dir, stampFile, version).ok) {
       remove(old);
     }
+    // Else what is there now is not the stamped copy (another placement's put-back, w7110 review): this run's old copy stays
+    // aside, and is cleared an hour on as any leftover.
     d.say(`WARNING: ${label}: could not put ${version} at ${dir}: ${(e as Error).message}`);
     return undefined;
   }

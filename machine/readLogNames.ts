@@ -11,3 +11,9 @@ export const READ_LOG_SESSION = 'ffw-readlog';
 export const READ_LOG_PROTOCOL = 1;
 /** The elevated helper's task (scripts/worker/readLogTask.ts registers it). */
 export const READ_LOG_TASK = 'FFFactoryReadLog';
+
+/** macOS (w7024): the root LaunchDaemon that serves the read log, its folder (root's alone), its socket and its plist. */
+export const MAC_READ_LOG_LABEL = 'com.finalfactory.readlog';
+export const MAC_READ_LOG_DIR = '/Library/Application Support/FFFactoryReadLog';
+export const MAC_READ_LOG_SOCKET = `${MAC_READ_LOG_DIR}/run/ffw-readlog.sock`;
+export const MAC_READ_LOG_PLIST = `/Library/LaunchDaemons/${MAC_READ_LOG_LABEL}.plist`;
