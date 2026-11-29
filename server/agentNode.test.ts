@@ -6,7 +6,7 @@ import { tmpDir } from './testTmp.ts';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { parseHolders, holdersScript, type Holder } from './agentNodeHolders.ts';
-import { AGENT_NODE, TAILNET_FORMS, agentNodeDir, agentNodeExe, agentNodeHome, agentNodePathDir, agentNodeStamp, daemonNodeDir, daemonNodeExe, ensureAgentNode, ensureDaemonNode, labelProblem, readProblem, agentsCannotRun, treeDiff, treeDigest, firewallCheckScript, parseFirewallCheck, type AgentNodeDeps } from './agentNode.ts';
+import { AGENT_NODE, HOME_FORMS, TAILNET_FORMS, agentNodeDir, agentNodeExe, agentNodeHome, agentNodePathDir, agentNodeStamp, daemonNodeDir, daemonNodeExe, ensureAgentNode, ensureDaemonNode, labelProblem, readProblem, agentsCannotRun, treeDiff, treeDigest, firewallCheckScript, parseFirewallCheck, type AgentNodeDeps } from './agentNode.ts';
 
 /**
  * w1742: the agents' node lives at one fixed path per Windows worker root, so no worker unpacks its own into a session temp
@@ -823,6 +823,18 @@ test("w6903: firewall.ps1 keeps the node's rule from any address only when the r
   assert.equal(runNodeWide([{ remote: ['100.64.0.0/255.192.0.0'] }, { remote: ['Any'] }]), 'True', "an any-address rule outside the group (a prompt's) beside a tailnet one is wide: kept as it was");
   assert.equal(runNodeWide([{ throws: true }]), 'True', 'an address filter that cannot be read is kept as it was, never narrowed blind');
   assert.equal(runNodeWide([{ remote: [] }]), 'True', 'an empty read too');
+});
+
+test('w6948: firewall.ps1 makes the slot and editor rules inbound from the tailnet and the home network, the editors\' outbound from any address', () => {
+  const ps = fs.readFileSync(path.join(import.meta.dirname, '..', 'scripts', 'worker', 'firewall.ps1'), 'utf8');
+  assert.match(ps, /\$HomeNet = @\(\$Tailnet \+ 'LocalSubnet'\)/);
+  const forms = /\$Tailnet = @\(([^)]*)\)/.exec(ps)![1].split(',').map((x) => x.trim().replace(/'/g, ''));
+  assert.deepEqual([...forms, 'LocalSubnet'].every((f) => HOME_FORMS.includes(f)), true, "firewall.ps1's home network is what the check passes (agentNode.ts HOME_FORMS)");
+  assert.match(ps, /Add-Allow \(Join-Path \$Root "slot\$k-\$p\\player\\finalfactory\.exe"\) [^\n]* -One -HomeNet/, 'every slot');
+  assert.match(ps, /Add-Allow \$exe "Unity editor [^\n]* -HomeNet/, 'every editor');
+  assert.match(ps, /-RemoteAddress \$\(if \(\$HomeNet\) \{ \$script:HomeNet \} else \{ 'Any' \}\)/, "the slot's one inbound rule");
+  assert.match(ps, /-RemoteAddress \$\(if \(\$HomeNet -and \$dir -eq 'Inbound'\) \{ \$script:HomeNet \} else \{ 'Any' \}\)/, "the editor's inbound narrowed, its outbound any address");
+  assert.match(ps, /\(\(\$Tailnet -or \$HomeNet\) -and \$_\.Action -eq 'Allow' -and \[string\]\$_\.Direction -eq 'Inbound'\)/, "a prompt's inbound allow for those paths goes");
 });
 
 test('w5581: firewall.ps1 makes the agent node\'s rule from the tailnet only, any protocol, and firewallRepair warns of a wide one', () => {
