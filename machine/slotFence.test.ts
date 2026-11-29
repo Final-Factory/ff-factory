@@ -82,6 +82,9 @@ test("slotOwnedTop: a slot's or a session's own entry in a shared folder is skip
   assert.ok(own('/w/gamedata', 'sandboxes'));
   assert.ok(!own('/w/gamedata', 'UserData'));
   assert.ok(own('/w/claude', 'projects'));
+  assert.ok(own('/w/claude', 'ff-slots'), "each slot's own Claude home (w5616), like the transcripts");
+  assert.ok(!own('/w/claude', 'plugins') && !own('/w/claude', 'ff-slot') && !own('/w/claude-medium', 'ff-slots'));
+  assert.ok(!own('/w/gamedata', 'ff-slots') && !own('/w/cache', 'ff-slots'));
   assert.ok(!own('/w/claude', '.claude.json'));
   assert.ok(!own('/w/home', 'ffa-x'), 'only in the temp root');
   assert.ok(!slotOwnedTop({ root: '/w' })('/w/cache', 'uv'), 'shared lock off: the caches close with the per-slot fence');

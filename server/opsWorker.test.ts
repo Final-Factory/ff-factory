@@ -1184,6 +1184,20 @@ test('w855: machine_update opens a job in a harness turn, for the person\'s own 
   }
   assert.deepEqual(workerUpdateFlags('win32', {}, {}, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, 'off'), ['-SlotFence off']);
   assert.deepEqual(workerUpdateFlags('linux', {}, {}, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, 'warn'), ['--slot-fence warn'], 'every OS');
+  // w5616: each slot's Claude Code home, off, warn or on and nothing else, every OS; the link and ssh routes both carry it.
+  for (const bad of ['yes', 'enforce', '']) assert.throws(() => ops.machineInstall(ben, { machine: 'biscuit', workId: 'w847', slotClaudeHome: bad as never }), /slot_claude_home: off, warn or on/);
+  ops.machineInstall(ben, { machine: 'beast', workId: 'w847', slotClaudeHome: 'warn' });
+  await new Promise((r) => setTimeout(r, 300));
+  const schWin = store.readTranscript(OPS_ID, 360).filter((e) => e.kind === 'user').at(-1) as { text: string };
+  assert.ok(schWin.text.includes(`-SlotClaudeHome warn -MachineConfig warn"'`), schWin.text);
+  for (const m of ['off', 'warn', 'on'] as const) {
+    ops.machineInstall(ben, { machine: 'biscuit', workId: 'w847', slotClaudeHome: m });
+    await new Promise((r) => setTimeout(r, 300));
+    const schLin = store.readTranscript(OPS_ID, 360).filter((e) => e.kind === 'user').at(-1) as { text: string };
+    assert.ok(schLin.text.includes(`--slot-claude-home ${m} --machine-config warn'`), schLin.text);
+  }
+  assert.deepEqual(workerUpdateFlags('win32', {}, {}, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, 'off'), ['-SlotClaudeHome off']);
+  assert.deepEqual(workerUpdateFlags('linux', {}, {}, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, 'warn'), ['--slot-claude-home warn']);
   // w6913: the helper baseline report, off, warn or on and nothing else; the link and ssh routes both carry it.
   for (const bad of ['yes', 'enforce', '']) assert.throws(() => ops.machineInstall(ben, { machine: 'beast', workId: 'w847', helperHeal: bad as never }), /helper_heal: off, warn or on/);
   ops.machineInstall(ben, { machine: 'beast', workId: 'w847', helperHeal: 'off' });
@@ -1299,6 +1313,16 @@ test('w1596: machine_update of a machine whose daemon updates over its own link:
   assert.throws(() => ops.machineInstall(ben, { machine: 'penguin', workId: 'w847', transcriptLock: 'warn' as never }), /transcript_lock: on or off/);
   assert.throws(() => ops.machineInstall(ben, { machine: 'coosego', workId: 'w847', transcriptLock: 'on' }), /transcript_lock: Linux only/);
   assert.equal(asked.length, beforeTl, 'a refused value asks nothing');
+  // w5616: the slot Claude home setting alone is a valid update over the link on every OS; a value off the list never goes.
+  for (const m of ['off', 'warn', 'on'] as const) {
+    ops.machineInstall(ben, { machine: 'penguin', workId: 'w847', slotClaudeHome: m });
+    assert.deepEqual(asked.at(-1), { id: 'penguin', flags: { slotClaudeHome: m } });
+  }
+  const beforeSch = asked.length;
+  assert.throws(() => ops.machineInstall(ben, { machine: 'penguin', workId: 'w847', slotClaudeHome: 'yes' as never }), /slot_claude_home: off, warn or on/);
+  assert.equal(asked.length, beforeSch, 'a refused value asks nothing');
+  ops.machineInstall(ben, { machine: 'coosego', workId: 'w847', slotClaudeHome: 'warn' });
+  assert.deepEqual(asked.at(-1), { id: 'coosego', flags: { slotClaudeHome: 'warn' } }, 'a Windows PC too');
   // w5833: the editor temp folder alone is a valid update over the link; a value off the list, or a Windows machine, never goes.
   ops.machineInstall(ben, { machine: 'penguin', workId: 'w847', editorTmpdir: 'on' });
   assert.deepEqual(asked.at(-1), { id: 'penguin', flags: { editorTmpdir: 'on' } });

@@ -149,6 +149,50 @@ lothsahn's go. Recovery with nobody at the PC: `FFW_ELEVATED_HASH=warn` in the e
 (over the portal's ssh) makes the hash check warn too. macOS and Linux have no administrator step: the installer runs
 as the account and never elevates there, and `elevatedSteps` refuses rather than start one.
 
+**The administrator step's code** (w7036): the elevated half no longer runs code or writes a log the account can change.
+Before, it ran `node.exe` and `worker.ts` from the checkout and appended to `%TEMP%\ff-worker-elevated-<tag>.log`. Now
+the elevated process is Windows PowerShell from System32, with its whole program on its own command line
+(`-EncodedCommand`, built by `scripts/worker/elevatedRoute.ts`). The program is `scripts/worker/elevate-bootstrap.ps1`
+with the launch's values written in. It is carried deflate-compressed in a short stub, so the line stays under the
+30000-character limit with a runner's long paths. It uses .NET only, because a cmdlet would load its module from a
+path the account's environment names.
+- **The folder:** it makes `<Program Files>\ffw-elevated` and then `<Program Files>\ffw-elevated\<tag>` inside it. Only
+  an administrator can create under Program Files. Both folders are owned by Administrators, with Administrators and
+  SYSTEM full control, no inherited rights, and nothing for the account.
+- **The checks:** it refuses a folder that was already there or is a link. It also refuses any rule, generic rights
+  included, that lets another account write.
+- **The copies:** it copies `node.exe` and the code (`elevatedRun.ts`, `elevatedCheck.ts`, `portalSsh.ts` and the
+  scripts the steps run: `ELEVATED_CODE`) into the folder. It refuses a source that is a link, checks each copy against
+  the SHA-256 the caller read and put on the command line, and runs node there.
+- **The environment:** node gets an allowlisted environment. It is built from the machine's variables (HKLM), minus any
+  that load code (`NODE_*`, `OPENSSL_*`, `SSL_*`, `COR_*`, `COMPLUS_*`, `DOTNET_*` and others) or name a folder. The
+  folders come from Windows APIs: SystemRoot, ProgramData, Program Files and the profile. TEMP and TMP point into the
+  protected folder. Only type-stripping and warning flags from the caller's `execArgv` are kept.
+- **The log:** `elevated.log` is the one file the account may read, and the caller reads it back with the old route's
+  log. Everything else is deleted after the run, refused or not, and the folder after a day.
+
+**Warn only** (the lockout rule): if the folder cannot be made or checked, the route before w7036 runs, with a
+`WARNING: protected elevated launch` line. The same happens when a copy's hash differs. `FFW_ELEVATED_ROUTE=enforce`
+refuses both (exit 86); making that the default is a later PR, w7049, and needs lothsahn's go.
+
+**Recovery** with nobody at the PC: set `FFW_ELEVATED_ROUTE=old` in the environment of the installer or update, over the
+portal's ssh. It runs the same node, script and arguments as before w7036, through the same `ELEVATE_PS`.
+
+**What it does not close:**
+- The elevated `powershell.exe` itself starts with an environment UAC builds from the account's `HKCU\Environment`, so a
+  `COR_PROFILER` set there loads into it. CLR settings the account can write under `HKCU\Software\Microsoft\.NETFramework`
+  may reach both elevated PowerShells the same way (a guess, not checked).
+- Under warn, any failure in the copy step falls back to the checkout's code, not only a folder that was already there.
+  An account can force that: delete or lock a source file after the installer reads it, so the copy fails. The bootstrap
+  writes the reason to the protected `elevated.log` before the checkout's code starts (w7058), and it does the same for a
+  changed copy's hash. The installer joins that log into what it shows, so the account can make the downgrade happen but
+  cannot hide it. Enforce (w7049) refuses instead.
+- The checkout is writable by the account at rest. The route closes the gap between the installer reading the code and
+  the elevated half running it, not a change made before the installer starts.
+- A process that is already elevated (an administrator's ssh update) still runs the steps itself, from its own code.
+
+macOS and Linux are unchanged: they never elevate.
+
 **Symlinks on Windows** (w596): the root's clone gets `core.symlinks false`. The daemon runs non-elevated, where
 Windows refuses to make a symlink without Developer Mode, and the game repo has one (`AGENTS.md`). Git for Windows'
 installer can set `core.symlinks true` system-wide, and a clone made elevated (`--owner` over ssh) does not get the
