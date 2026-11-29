@@ -373,12 +373,18 @@ ff_check_agent_python() { # dir -> prints its version; 0 if it is the pinned one
 # setting of the computer is dropped. 0 with it at <dir>/bin/python3, 1 when it is not there (agents keep the python on
 # PATH). The daemon puts <dir>/bin on agents' PATH.
 ff_place_agent_python() { # root
-  local root=${1%/} label="Agents' python" dir uvdir now stage built aside='' got
+  local root=${1%/} label="Agents' python" dir uvdir now stage built aside='' got places=1
   local -a unset=()
   dir=$(ff_agent_python_dir "$root")
   uvdir=$(ff_uv_dir "$root")
-  ff_pinned_tidy "$label" "$dir" "$root/daemon/agent-python-package" "$FF_PYTHON_VERSION"
-  if ff_check_agent_python "$dir" >/dev/null; then ff_say "$label: $FF_PYTHON_VERSION at $dir (kept)."; return 0; fi
+  # A dry or no-place run moves and removes nothing (w7107 review), as ff_place_pinned_tool.
+  if [ "${FF_TOOLS_DRY:-0}" = 1 ] || [ "${FF_TOOLS_NO_PLACE:-0}" = 1 ]; then places=0; fi
+  if [ "$places" = 1 ]; then ff_pinned_tidy "$label" "$dir" "$root/daemon/agent-python-package" "$FF_PYTHON_VERSION"; fi
+  if ff_check_agent_python "$dir" >/dev/null; then
+    ff_say "$label: $FF_PYTHON_VERSION at $dir (kept)."
+    if [ "$places" = 1 ]; then ff_pinned_prune "$label" "$dir" "$FF_PYTHON_VERSION"; fi
+    return 0
+  fi
   if [ "${FF_TOOLS_DRY:-0}" = 1 ]; then ff_say "$label: would put $FF_PYTHON_VERSION at $dir."; return 1; fi
   if [ "${FF_TOOLS_NO_PLACE:-0}" = 1 ]; then ff_say "$label: none at $dir yet (this run places none); agents keep the python on PATH."; return 1; fi
   ff_check_uv "$uvdir" >/dev/null || { ff_say "WARNING: $label: not placed, since the pinned uv that installs it is not at $uvdir; agents keep the python on PATH."; return 1; }
@@ -405,6 +411,8 @@ ff_place_agent_python() { # root
     ff_say "WARNING: $label: the placed copy says ${got:-nothing}, not $FF_PYTHON_VERSION with ssl, sqlite3 and EXTERNALLY-MANAGED; agents keep the python on PATH."
     return 1
   }
+  # Marks it as the installer's, so a later re-pin's ff_pinned_prune removes it (w7107 review).
+  printf '%s\n' "$FF_PYTHON_VERSION" >"$stage/python/.ff-pinned"
   if [ -e "$dir" ] || [ -L "$dir" ]; then
     aside="$dir.old-$now"
     mv "$dir" "$aside" || { rm -rf "$stage"; ff_say "WARNING: $label: $dir is not the pinned $FF_PYTHON_VERSION and could not be put aside; it stays as it is."; return 1; }
@@ -418,6 +426,7 @@ ff_place_agent_python() { # root
   rm -rf "$stage"
   if [ -n "$aside" ]; then rm -rf "$aside"; fi
   ff_say "$label: $FF_PYTHON_VERSION put at $dir."
+  ff_pinned_prune "$label" "$dir" "$FF_PYTHON_VERSION"
 }
 
 # Every pinned tool in ROOT, for worker.ts (an update over the daemon's link runs worker.ts, not this installer): never fails.

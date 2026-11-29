@@ -1,9 +1,8 @@
-import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { AGENT_PYTHON_FOLDER, DAEMON_PYTHON } from './daemonPythonPin.ts';
-import { agentUvDir, LEFTOVER_MS, labelsProblem, pinnedUvReady, type AgentUvGhDeps } from './agentUvGh.ts';
+import { agentUvDir, LEFTOVER_MS, labelsProblem, pinnedUvReady, tree, type AgentUvGhDeps } from './agentUvGh.ts';
 
 /**
  * The agents' python (w7004 step 6, docs/worker-install.md "The agent tools"): CPython DAEMON_PYTHON.version, the daemon's
@@ -15,8 +14,10 @@ import { agentUvDir, LEFTOVER_MS, labelsProblem, pinnedUvReady, type AgentUvGhDe
  *
  * Windows: `<root>\tools\python` (python.exe at its top), placed here by `worker.ts tools` like uv and gh (agentUvGh.ts) and
  * kept Medium (machine/lowIntegrity.ts MEDIUM_TOOLS), so Low agents read and run it and write none. Its stamp
- * (`tools\python.json`) holds the digests of the files that make it this build (KEY_FILES), not the whole tree: python writes
- * `__pycache__` in its Lib as agents run it. Mac and Linux: `<daemon folder>/agent-python-<version>` (bin/python3), placed by
+ * (`tools\python.json`) holds the SHA-256 of every file in the copy, as uv's and gh's do (w7107 review): its Lib is compiled
+ * once in the stage, so python writes no `__pycache__` there as agents run it (measured on 3.13.17: 568 .pyc shipped, 1039
+ * after compileall, none more after imports), and a file a Medium process added or changed there (a sitecustomize.py, a
+ * .pyc) makes the copy another one, replaced at the next update. Mac and Linux: `<daemon folder>/agent-python-<version>` (bin/python3), placed by
  * scripts/worker/tools.sh ff_place_agent_python the same way; workers cannot write the daemon's folder and the read fence
  * gives it back (daemonReads.ts FENCE_READ_ALLOW). A failure only says WARNING: agents keep the python on PATH, as before.
  */
@@ -24,10 +25,10 @@ import { agentUvDir, LEFTOVER_MS, labelsProblem, pinnedUvReady, type AgentUvGhDe
 export const agentPythonDir = (root: string) => path.join(root, 'tools', 'python');
 export const agentPythonStamp = (root: string) => path.join(root, 'tools', 'python.json');
 
-/** The files whose digests make the Windows copy the one uv placed. */
+/** The files the Windows build must hold before it is used (its stamp covers every file). */
 const KEY_FILES = ['python.exe', 'pythonw.exe', 'python3.dll', `python${DAEMON_PYTHON.version.split('.').slice(0, 2).join('')}.dll`, path.join('Lib', 'EXTERNALLY-MANAGED')];
 
-type Stamp = { version: string; files: Record<string, string> };
+type Stamp = { version: string; tree?: boolean; files: Record<string, string> };
 type Ran = { code: number | null; stdout: string; stderr: string };
 
 export interface AgentPythonDeps extends Pick<AgentUvGhDeps, 'exec' | 'say' | 'platform' | 'now'> {
@@ -41,23 +42,19 @@ export interface AgentPythonDeps extends Pick<AgentUvGhDeps, 'exec' | 'say' | 'p
   version?: string;
 }
 
-const sha = (file: string) => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
-
-function keyDigests(dir: string): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const f of KEY_FILES) out[f.split(path.sep).join('/')] = sha(path.join(dir, f));
-  return out;
-}
-
-/** Whether the copy at `dir` is the stamped one of `version`: its key files' digests are the stamp's. Never throws. */
+/** Whether the copy at `dir` is the stamped one of `version`: exactly the stamped files, none with another hard link (agentUvGh.ts stamped). Never throws. */
 function stamped(dir: string, stampFile: string, version: string): { ok: boolean; why: string } {
   if (!fs.existsSync(path.join(dir, 'python.exe'))) return { ok: false, why: 'none there' };
   try {
     const st = JSON.parse(fs.readFileSync(stampFile, 'utf8')) as Stamp;
     if (st.version !== version) return { ok: false, why: `a stamp of python ${st.version}, not ${version} (${stampFile})` };
-    const now = keyDigests(dir);
-    const changed = Object.keys(now).filter((k) => st.files?.[k] !== now[k]);
-    return changed.length ? { ok: false, why: `files that are not the ones stamped in ${stampFile} (${changed.join(', ')})` } : { ok: true, why: 'stamped' };
+    if (st.tree !== true) return { ok: false, why: `a stamp of its key files only, from before the w7107 review (${stampFile})` };
+    const now = tree(dir);
+    const want = st.files ?? {};
+    const changed = [...new Set([...Object.keys(want), ...Object.keys(now.files)])].filter((k) => want[k] !== now.files[k]).sort();
+    if (changed.length) return { ok: false, why: `files that are not the ones stamped in ${stampFile} (${changed.slice(0, 3).join(', ')}${changed.length > 3 ? ', ...' : ''})` };
+    if (now.linked.length) return { ok: false, why: `a file with another hard link (${now.linked.slice(0, 3).join(', ')})` };
+    return { ok: true, why: 'stamped' };
   } catch (e) {
     return fs.existsSync(stampFile) ? { ok: false, why: `a stamp that could not be checked (${(e as Error).message})` } : { ok: false, why: `no stamp of its install (${stampFile})` };
   }
@@ -106,13 +103,30 @@ function runUvDefault(uv: string, args: string[], env: NodeJS.ProcessEnv): Promi
   });
 }
 
-/** Removes this copy's stages (`python-<version>.part-<ts>`) and put-aside copies (`python.old-<ts>`) an hour old or more, as agentUvGh.ts. */
-function tidyLeftovers(tools: string, now: number): void {
+/**
+ * Removes this copy's stages (`python-<version>.part-<ts>`) and put-aside copies (`python.old-<ts>`) an hour old or more, as
+ * agentUvGh.ts. First, with no copy at `dir` (a run that stopped between putting the old one aside and the new one in, or
+ * whose restore failed), the newest put-aside one goes back, as tools.sh ff_pinned_tidy does (w7107 review): its stamp is
+ * still its own, so agents run it again from the next start.
+ */
+function tidyLeftovers(tools: string, dir: string, now: number, say: (line: string) => void): void {
   let entries: string[];
   try {
     entries = fs.readdirSync(tools);
   } catch {
     return;
+  }
+  if (!fs.existsSync(dir)) {
+    const back = entries.filter((e) => /^python\.old-\d+$/.test(e) && Math.abs(now - Number(e.slice(11))) >= LEFTOVER_MS).sort((a, b) => Number(b.slice(11)) - Number(a.slice(11)))[0];
+    if (back) {
+      try {
+        fs.renameSync(path.join(tools, back), dir);
+        say(`Agents' python: put ${path.join(tools, back)} back at ${dir} (a placement had stopped halfway).`);
+        entries = entries.filter((e) => e !== back);
+      } catch {
+        // removed below, and placed again
+      }
+    }
   }
   for (const e of entries) {
     const at = /^(?:python-\d[\w.]*\.part|python\.old)-(\d+)$/.exec(e)?.[1];
@@ -153,7 +167,7 @@ export async function ensureAgentPython(root: string, d: AgentPythonDeps): Promi
     }
   };
   try {
-    tidyLeftovers(tools, run);
+    tidyLeftovers(tools, dir, run, d.say);
     let st = stamped(dir, stampFile, version);
     if (st.ok) {
       const bad = await labelsProblem(dir, d);
@@ -194,6 +208,11 @@ export async function ensureAgentPython(root: string, d: AgentPythonDeps): Promi
     const c = await d.exec(path.join(unpacked, 'python.exe'), ['-I', '-c', 'import ssl, sqlite3, sys; print("%d.%d.%d" % sys.version_info[:3])'], { timeoutMs: 60_000 });
     const got = c.code === 0 ? c.stdout.trim() : undefined;
     if (got !== version) throw new Error(`the placed python says ${got ?? (c.stderr || c.stdout).trim().slice(-200)}, not ${version} with ssl and sqlite3`);
+    // Its Lib compiled here, once: agents' imports then write no __pycache__ into the stamped tree (0.5 s, measured).
+    const cc = await d.exec(path.join(unpacked, 'python.exe'), ['-I', '-m', 'compileall', '-q', '-j', '0', path.join(unpacked, 'Lib')], { timeoutMs: 10 * 60_000 });
+    if (cc.code !== 0) throw new Error(`compileall of its Lib failed (${cc.code}): ${(cc.stderr || cc.stdout).trim().slice(-300)}`);
+    const t = tree(unpacked);
+    if (t.linked.length) throw new Error(`the build holds a file with another hard link (${t.linked.slice(0, 3).join(', ')})`);
     if (fs.existsSync(dir)) {
       old = path.join(tools, `python.old-${run}`);
       try {
@@ -205,7 +224,7 @@ export async function ensureAgentPython(root: string, d: AgentPythonDeps): Promi
       }
     }
     fs.renameSync(unpacked, dir);
-    fs.writeFileSync(stampFile, `${JSON.stringify({ version, files: keyDigests(dir) } satisfies Stamp)}\n`);
+    fs.writeFileSync(stampFile, `${JSON.stringify({ version, tree: true, files: t.files } satisfies Stamp)}\n`);
     remove(stage);
     if (old) remove(old);
     d.say(`${label}: ${version} placed at ${dir} in ${took()} (agents run it once its stamp checks, w7004 step 6).`);

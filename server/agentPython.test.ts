@@ -9,7 +9,8 @@ import { tmpDir } from './testTmp.ts';
 /**
  * w7004 step 6: the agents' python a Windows root keeps at <root>\tools\python, put there by the pinned uv. These hold its
  * placement with a fake uv: uv runs with its install, cache and temp folders inside this run's stage and no UV_ setting of
- * the computer, the build is run once before the swap, a stamped copy is left alone, a failure leaves what was there, no
+ * the computer, the build is run and its Lib compiled once before the swap, its stamp covers every file (w7107 review), a
+ * stamped copy is left alone, a failure leaves what was there, a copy left aside with nothing in its place comes back, no
  * pinned uv places nothing, and Mac and Linux skip (tools.sh places theirs).
  */
 
@@ -20,10 +21,11 @@ const KEYS = ['python.exe', 'pythonw.exe', 'python3.dll', `python${V.split('.').
 const icaclsOk = (dir: string) =>
   `${dir} BEAST\\rydin:(I)(F)\r\n${' '.repeat(dir.length + 1)}BUILTIN\\Users:(I)(RX)\r\n${' '.repeat(dir.length + 1)}Mandatory Label\\Medium Mandatory Level:(OI)(CI)(NW)\r\n\r\nSuccessfully processed 1 files; Failed processing 0 files\r\n`;
 
-function deps(o: { says?: string; uvFails?: boolean; uvOk?: boolean; content?: string } = {}) {
+function deps(o: { says?: string; uvFails?: boolean; uvOk?: boolean; content?: string; compileFails?: boolean } = {}) {
   const lines: string[] = [];
   const uvCalls: { args: string[]; env: NodeJS.ProcessEnv }[] = [];
   const ran: string[] = [];
+  const compiled: string[] = [];
   const d: AgentPythonDeps = {
     platform: 'win32',
     say: (l) => void lines.push(l),
@@ -45,10 +47,19 @@ function deps(o: { says?: string; uvFails?: boolean; uvOk?: boolean; content?: s
     exec: async (cmd, args) => {
       ran.push(cmd);
       if (cmd === 'icacls') return { code: 0, stdout: icaclsOk(args[0]!), stderr: '' };
+      if (args.includes('compileall')) {
+        // As python -m compileall: a .pyc for the library, inside the stage.
+        const lib = args[args.length - 1]!;
+        compiled.push(lib);
+        if (o.compileFails) return { code: 1, stdout: '', stderr: 'Compiling ... SyntaxError' };
+        fs.mkdirSync(path.join(lib, '__pycache__'), { recursive: true });
+        fs.writeFileSync(path.join(lib, '__pycache__', 'os.cpython-313.pyc'), 'pyc');
+        return { code: 0, stdout: '', stderr: '' };
+      }
       return { code: 0, stdout: `${o.says ?? V}\r\n`, stderr: '' };
     },
   };
-  return { d, lines, uvCalls, ran };
+  return { d, lines, uvCalls, ran, compiled };
 }
 
 test('w7004 step 6: the agents\' python is put at tools\\python by the pinned uv in a stage of its own, run once there, stamped, then left alone', async (t) => {
@@ -67,6 +78,11 @@ test('w7004 step 6: the agents\' python is put at tools\\python by the pinned uv
   assert.equal(call!.env.UV_PYTHON_INSTALL_MIRROR, undefined, "the computer's UV_ settings never choose the build");
   assert.equal(call!.env.UV_NO_CONFIG, '1');
   assert.ok(a.ran[0]!.startsWith(stage), 'the copy in the stage is run, never the installed one');
+  assert.deepEqual(a.compiled.map((l) => l.startsWith(stage)), [true], 'its Lib is compiled once, in the stage');
+  assert.ok(fs.existsSync(path.join(agentPythonDir(root), 'Lib', '__pycache__', 'os.cpython-313.pyc')), 'the compiled library is placed with it');
+  const st = JSON.parse(fs.readFileSync(agentPythonStamp(root), 'utf8'));
+  assert.equal(st.tree, true);
+  assert.ok('Lib/__pycache__/os.cpython-313.pyc' in st.files && 'python.exe' in st.files, 'the stamp covers every file');
   assert.ok(!fs.existsSync(stage), 'the stage is gone');
   assert.deepEqual(fs.readdirSync(path.join(root, 'tools')).sort(), ['python', 'python.json']);
   assert.ok(pinnedAgentPythonReady(root).ok);
@@ -74,10 +90,17 @@ test('w7004 step 6: the agents\' python is put at tools\\python by the pinned uv
   assert.deepEqual(await ensureAgentPython(root, b.d), { dir: agentPythonDir(root), status: 'current' });
   assert.equal(b.uvCalls.length, 0);
   assert.deepEqual(b.ran, ['icacls'], 'a stamped copy is only read, never run');
-  // Python's own __pycache__ in its Lib does not make it another copy; a changed key file does.
-  fs.mkdirSync(path.join(agentPythonDir(root), 'Lib', '__pycache__'));
-  fs.writeFileSync(path.join(agentPythonDir(root), 'Lib', '__pycache__', 'os.cpython-313.pyc'), 'x');
+  // Any file added or changed makes it another copy (w7107 review): a .pyc or a sitecustomize.py, or a changed DLL; a hard
+  // link to a file outside does too.
+  const added = path.join(agentPythonDir(root), 'Lib', '__pycache__', 'sitecustomize.cpython-313.pyc');
+  fs.writeFileSync(added, 'x');
+  assert.match(pinnedAgentPythonReady(root).why, /sitecustomize\.cpython-313\.pyc/);
+  fs.rmSync(added);
   assert.ok(pinnedAgentPythonReady(root).ok);
+  const outside = path.join(root, 'outside.txt');
+  fs.linkSync(path.join(agentPythonDir(root), 'pythonw.exe'), outside);
+  assert.match(pinnedAgentPythonReady(root).why, /hard link .*pythonw\.exe/);
+  fs.rmSync(outside);
   fs.writeFileSync(path.join(agentPythonDir(root), 'python3.dll'), 'tampered');
   assert.match(pinnedAgentPythonReady(root).why, /python3\.dll/);
   const c = deps({ content: 'two' });
@@ -105,6 +128,35 @@ test('w7004 step 6: a failed uv, a build that says another version, or no pinned
   assert.equal(fs.readFileSync(agentPythonStamp(root), 'utf8'), before, 'the copy that was there stays');
   assert.deepEqual(fs.readdirSync(path.join(root, 'tools')).sort(), ['python', 'python.json'], 'no stage is left');
   assert.equal(await ensureAgentPython(root, { ...deps().d, platform: 'linux' }), undefined, 'tools.sh places Mac and Linux');
+  const cc = deps({ compileFails: true, content: 'three' });
+  assert.equal(await ensureAgentPython(root, cc.d), undefined);
+  assert.match(cc.lines.join('\n'), /WARNING: .*compileall of its Lib failed/);
+  assert.equal(fs.readFileSync(agentPythonStamp(root), 'utf8'), before, 'a failed compile leaves the copy that was there');
+});
+
+test('w7004 step 6: an old key-files stamp is replaced, and a copy put aside with nothing in its place comes back (w7107 review)', async (t) => {
+  const root = tmpDir('agent-python-');
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  assert.equal((await ensureAgentPython(root, deps().d))?.status, 'installed');
+  const stamp = agentPythonStamp(root);
+  const st = JSON.parse(fs.readFileSync(stamp, 'utf8'));
+  fs.writeFileSync(stamp, JSON.stringify({ version: st.version, files: { 'python.exe': st.files['python.exe'] } }));
+  assert.match(pinnedAgentPythonReady(root).why, /key files only/);
+  assert.equal((await ensureAgentPython(root, deps().d))?.status, 'installed');
+  assert.ok(pinnedAgentPythonReady(root).ok);
+  // A run that stopped between putting the old copy aside and the new one in (deps().now is 1_800_000_000_000).
+  const aside = path.join(root, 'tools', `python.old-${1_800_000_000_000 - 2 * 3600_000}`);
+  fs.renameSync(agentPythonDir(root), aside);
+  const back = deps();
+  assert.deepEqual(await ensureAgentPython(root, back.d), { dir: agentPythonDir(root), status: 'current' });
+  assert.ok(back.lines.some((l) => /put .*python\.old-.* back at/.test(l)), back.lines.join('\n'));
+  assert.equal(back.uvCalls.length, 0, 'nothing downloaded');
+  assert.ok(!fs.existsSync(aside));
+  // One set aside less than an hour ago may be a live run's: it stays, and the copy is placed.
+  const recent = path.join(root, 'tools', `python.old-${1_800_000_000_000 - 60_000}`);
+  fs.renameSync(agentPythonDir(root), recent);
+  assert.equal((await ensureAgentPython(root, deps().d))?.status, 'installed');
+  assert.ok(fs.existsSync(recent));
 });
 
 test('w7004 step 6: pinnedAgentPython is tools\\python on Windows once its stamp checks, the daemon folder\'s agent-python bin elsewhere, else undefined and why', () => {

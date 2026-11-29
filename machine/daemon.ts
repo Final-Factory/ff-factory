@@ -4748,7 +4748,7 @@ export class Daemon {
   private pinnedClaudeMemo?: string | null;
   private pinnedPythonMemo?: string | null;
   /**
-   * w7004 step 6: the folder of the agents' python (server/agentPython.ts pinnedAgentPython: Windows `<root>	ools\python`
+   * w7004 step 6: the folder of the agents' python (server/agentPython.ts pinnedAgentPython: Windows `<root>\tools\python`
    * once its stamp checks, Mac and Linux `<daemon folder>/agent-python-<version>/bin`), decided once and logged; undefined
    * keeps the python on PATH, as before. Never the daemon's own python (the trusted one the guard runs).
    */

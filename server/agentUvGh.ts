@@ -59,7 +59,7 @@ type Stamp = { version: string; archive: string; tree?: true; files: Record<stri
 const sha = (file: string) => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 
 /** Every file under `dir` ('/'-separated, sorted) with its SHA-256, and those with another hard link. */
-function tree(dir: string): { files: Record<string, string>; linked: string[] } {
+export function tree(dir: string): { files: Record<string, string>; linked: string[] } {
   const files: Record<string, string> = {};
   const linked: string[] = [];
   const walk = (rel: string) => {
