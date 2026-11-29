@@ -143,10 +143,16 @@ nothing (scripts/worker/elevatedCheck.ts). A command line with no `--sha256` at 
 before w7032 still in memory, and only warns: it ran unchecked before too, and nothing can strip the hash from a newer
 caller's command line. It then checks every step's fields: this code's own firewall.ps1 or
 devdrive.ps1 with only their parameters, the firewall paths under the root, the key file the shared
-`administrators_authorized_keys`, a SID that is one. The field check is **warn only** (a `WARNING: administrator step
-check` line in the install's output); `--check enforce` refuses, and making that the default is a later PR on
-lothsahn's go. Recovery with nobody at the PC: `FFW_ELEVATED_HASH=warn` in the environment of the installer or update
-(over the portal's ssh) makes the hash check warn too. macOS and Linux have no administrator step: the installer runs
+`administrators_authorized_keys`, a SID that is one. Since w7035 the installer passes `--check enforce`: a step out of
+range refuses them all before any runs (a `FAILED: refused the administrator steps` line). A command line with no
+`--check` (an installer from before w7035 still in memory) only warns (`WARNING: administrator step check`). Recovery
+with nobody at the PC, in the environment of the installer or update (over the portal's ssh): `FFW_ELEVATED_CHECK=warn`
+makes the field check warn and run the steps, as before w7035, and `FFW_ELEVATED_HASH=warn` makes the hash check warn. One refused field refuses the whole batch, the ssh key step with it. On a fresh install there is no ssh yet, so the way back
+is `FFW_ELEVATED_CHECK=warn` in the environment of an install run by hand or over ssh. The installer refuses a bad
+`--firewall-suffix` when it reads the option, and writes `--dev-drive-skip` as `U,T` whatever form it was given, so neither
+reaches the check as a refusal. A process of the same account can also set `FFW_ELEVATED_CHECK=warn` in the caller's
+environment. That is no new hole: such a process already controls the non-elevated caller and its checkout. The check
+guards the steps file and the fields between the caller and the elevated half, not a compromised caller. macOS and Linux have no administrator step: the installer runs
 as the account and never elevates there, and `elevatedSteps` refuses rather than start one.
 
 **The administrator step's code** (w7036): the elevated half no longer runs code or writes a log the account can change.
@@ -191,7 +197,8 @@ w7036, through the same `ELEVATE_PS`.
   An account can force that: delete or lock a source file after the installer reads it, so the copy fails. The bootstrap
   writes the reason to the protected `elevated.log` before the checkout's code starts (w7058), and it does the same for a
   changed copy's hash. The installer joins that log into what it shows, so the account can make the downgrade happen but
-  cannot hide it. Enforce, the default since w7049, refuses instead.
+  cannot hide it short of the code that then runs elevated: that code (the checkout's, or a copy whose hash changed)
+  could rewrite the log after the bootstrap's line. Enforce, the default since w7049, closes that: it refuses instead.
 - The checkout is writable by the account at rest. The route closes the gap between the installer reading the code and
   the elevated half running it, not a change made before the installer starts.
 - A process that is already elevated (an administrator's ssh update) still runs the steps itself, from its own code.
@@ -681,6 +688,10 @@ reinstalling beast and m5 on 2026-10-07, f3f19c0 → 9ea8476):
   waited for 5 minutes. Declined, failed or unanswered, it writes `<root>/helper-heal.json` (when and what was off) and
   asks again only when something new is missing (lothsahn: "One admin prompt that fixes everything; if declined, don't
   ask again until something new is missing"); the machine's card keeps saying so. `install_helpers` is gone.
+  The read log's elevated helper (the SYSTEM task `FFFactoryReadLog`, w6599, [worker-fence.md](worker-fence.md)) is one
+  of these steps on every Windows PC but a second instance (a firewall suffix): every install and update re-makes it, and
+  an unattended update counts `readLogTask missing` as drift to heal: read unelevated through the Task Scheduler, the task
+  counts as there only when it runs as SYSTEM from `<ProgramData>\FFFactoryReadLog\bin` (w7091), not by its name alone.
 - **On a Mac, the PATH keeps its order.** The new LaunchAgent plist keeps the old plist's PATH entries first, in their
   order, and adds only folders that are new. m5's `~/.unity/bin` had moved to the end. On Windows the task carries no
   environment of its own (its XML has a user and an action only), so there is nothing there to keep. The task's user
@@ -768,11 +779,27 @@ same steps, so a re-run of either updates what is there.
 | git-lfs (w6924) | git-lfs's static release build of `GIT_LFS.version` (`server/gitLfsPin.ts`, 3.8.1 today), checked against the SHA-256 pinned in tools.sh for each of the four (a zip on a Mac, a tar.gz on Linux), unpacked at `<root>/daemon/git-lfs-<version>` (given back by the read fence, `daemonReads.ts` `FENCE_READ_ALLOW`), stamped the same way, its archive kept in `<root>/daemon/git-lfs-package`. That folder goes first on the installer's PATH and on the daemon's (the LaunchAgent's or unit's PATH, on a fresh install and on every update, `unixTools.ts` `pathWithFirst`), so the daemon and its agents run it when git asks for `git-lfs`. Without it, the computer's own, offered through Homebrew on a Mac, else named as missing. |
 | uv, with uvx (w7004) | astral-sh's release build of `PINNED_UV.version` (`server/uvGhPin.ts`, 0.13.10 today), checked against the SHA-256 pinned in tools.sh for each of the four (a tar.gz each), unpacked at `<root>/daemon/uv-<version>` (`uv` and `uvx`), given back to reads by the read fence (`daemonReads.ts` `FENCE_READ_ALLOW`, w7004 step 3a) so the agents can run it, stamped the same way, its archive kept in `<root>/daemon/uv-package`. **The daemon runs it, and its folder is first on agents' PATH after the node** (w7004 step 3b: the Unity MCP's uvx, the cache warm-up, the prune and the agents' own `uv`, once both programs are files; see step 8a). |
 | gh (w7004) | GitHub's release build of `PINNED_GH.version` (`server/uvGhPin.ts`, 2.106.0 today), checked the same way for each of the four (a zip on a Mac, a tar.gz on Linux), unpacked at `<root>/daemon/gh-<version>` (`bin/gh`), given back to reads the same way, kept in `<root>/daemon/gh-package`. **The daemon runs it, and its folder is on agents' PATH after the uv's** (w7004 step 4: the gh-app shim, `ff-pr`, agents' shells and the daemon's own gh, once `bin/gh` is a file; see step 8a). |
-| Claude Code | the computer's own; offered (`claude.ai/install.sh`), else named as missing. |
+| The agents' python (w7004 step 6) | A copy of its own of `DAEMON_PYTHON.version` (3.13.17 today), installed by the pinned uv (`uv python install <version> --no-bin`), which checks the build against the SHA-256 uv 0.13.10 carries for it (`HashMismatch` otherwise), in a stage of this run's own with uv's install, cache and temp folders inside it, `UV_NO_CONFIG=1`, `UV_PYTHON_DOWNLOADS=manual` and no other `UV_` or `PYTHON` setting of the computer; then `bin/python3 -I` must import ssl and sqlite3 and say that version, and the copy is marked `.ff-pinned` (so a later re-pin removes it) and moved to `<root>/daemon/agent-python-<version>` (`AGENT_PYTHON_FOLDER`, given back to reads by the read fence). Apart from the daemon's own python above, so nothing an agent does to it reaches the daemon. **Its `bin` goes on agents' PATH after the gh's, and the python shim looks there first** (once `bin/python3` is a file). Warn-only: `WARNING: Agents' python:` and nothing changes. |
+| Claude Code | **Agents run the Agent SDK's own claude** (w7004 step 5, every OS): `@anthropic-ai/claude-agent-sdk-<os>-<arch>`, which package-lock.json fixes by version and hash and the install's and every update's `npm ci` place in the daemon's code folder (`PINNED_TOOLS` claude, 2.1.323 today, kept equal to the SDK's `claudeCodeVersion` by a test). The daemon decides once per start and logs `claude: agents run the pinned claude <version> at <path> (w7004)`; the Low copy, the usage probe and the baseline's `claude` are the same one, and every agent gets `DISABLE_AUTOUPDATER=1`. The computer's own (`daemon.json` `claude`, probed at install; offered from `claude.ai/install.sh`, else named as missing) is used only when that binary is missing or `pinnedClaude` is `off`, and for the logins and the plugin install. |
 
 uv and gh are placed warn-only: a download that fails, a SHA that is not the pinned one or a program that says another version prints
 a `WARNING: Pinned uv:` or `Pinned gh:` line, leaves any copy that was there and never changes `ff_tools`' return code (a machine
 is never left worse off). Windows places them too, at `<root>\tools\uv` and `<root>\tools\gh` ([the agent tools](#the-agent-tools-w1476), step 8a).
+
+#### The ops worker's emergency route for the pinned tools (w7004)
+
+The installer and every update place and keep the pinned tools; nobody else installs them. When a pinned copy is the
+trouble on one machine, the ops worker takes it out of use over ssh without a reinstall, and the next update puts it back:
+
+| Tool | Take it out of use (then restart the daemon) | Back |
+|---|---|---|
+| uv, uvx | Windows: rename `<root>\tools\uv.json` (the stamp); Mac, Linux: rename `<root>/daemon/uv-<version>`. The daemon logs `uv: the pinned uv is not placed here yet` and runs the computer's uv. | The next update places and stamps it again. |
+| gh | Windows: rename `<root>\tools\gh.json`; Mac, Linux: rename `<root>/daemon/gh-<version>`. Logged `gh: the pinned gh is not placed here yet`; the gh on PATH. | The same. |
+| python (the agents') | Windows: rename `<root>\tools\python.json`; Mac, Linux: rename `<root>/daemon/agent-python-<version>`. Logged `python: the agents' pinned python is not placed here yet`; agents run the python on PATH, as before step 6. | The same. |
+| claude | Set `"pinnedClaude": "off"` in daemon.json. Logged `claude: daemon.json pinnedClaude is off`; agents run daemon.json `claude` (else the SDK's own). An update keeps the setting. | Remove the key. |
+
+A hand-installed newer version is never the fix: the next update does not see it, and the drift check's tool lines name the
+machine as off its pins until the pin in this repo moves (a PR) and every machine updates.
 
 `join.sh` runs it for a new machine once the root is known; `install.sh` runs it at the start of every install, `--update`
 and `--reinstall` (`--tools` and a fresh install into a folder of other files use the pinned node only when it is already
@@ -960,6 +987,20 @@ What `worker.ts tools` does (`server/agentTools.ts` `publishAgentTools`):
    uv or none>`; a copy placed later (an update) is used from the next start, and until then everything runs the computer's
    uv as before (nothing fails). **The daemon and the agents run the gh** (w7004 step 4): its folder goes on every agent's PATH after the uv's (`slotEnv`), so the gh-app shim's `findRealGh`, `ff-pr` and agents' shells find it first, and the daemon's own gh (its login watch, `trustedGh`, the Low self-test, the baseline's `gh` probe) is the same one: `<root>\tools\gh\bin\gh.exe` only when its stamp matches every file, on Mac and Linux `<daemon folder>/gh-2.106.0/bin/gh` when it is a file (`pinnedGh`). Decided once per start and logged (`gh: the pinned gh 2.106.0 at <path> (w7004)` or `gh: the pinned gh is not placed here yet (<why>); keeping the gh on PATH`); until it is placed, the computer's gh as before. The guard and the portal keep the gh on their PATH. A failure to place either
    prints `WARNING: Agent uv:` / `Agent gh:` and changes nothing, not the exit code either.
+8b. Windows: puts the agents' python 3.13.17 at `<root>\tools\python` (w7004 step 6, `server/agentPython.ts`), after 8a and
+   only once the pinned uv's stamp checks: `uv python install 3.13.17 --no-bin --no-registry` into a stage of this run's own
+   (`python-<version>.part-<time>`, with uv's install, cache and temp folders inside it and no `UV_` or `PYTHON` setting of the
+   computer; uv checks the download against its own SHA-256 for it), the one `cpython-3.13.17-*` folder moved flat, its key
+   files there, `python.exe -I` run once (it must import ssl and sqlite3 and say 3.13.17), its `Lib` compiled once
+   (`python.exe -I -m compileall -q -j 0 Lib`, so agents' imports write no `__pycache__` there), then swapped in as uv and gh
+   are, with a stamp (`tools\python.json`: the version and the SHA-256 of every file, as uv's and gh's; a file with another
+   hard link fails it). A key-files stamp from before the w7107 review is replaced. Medium like uv and gh (`python` is in
+   `MEDIUM_TOOLS`), kept when its stamp and labels check. A `python.old-<time>` an hour old or more with no copy in its place
+   (a run stopped halfway) is put back first. Measured on BEAST: 2.1 s for a fresh placement. The daemon decides once
+   per start and logs `python: agents run the pinned python 3.13.17 in <dir> (w7004)` or `python: the agents' pinned python
+   is not placed here yet (<why>); keeping the python on PATH`; when placed, its folder goes on every agent's PATH after the
+   gh's (`slotEnv`) and the baseline's `agentPython` line reads it. A failure prints `WARNING: Agents' python:`, leaves what was
+   there and changes nothing else.
 9. Windows, when the install made firewall rules: reads, without admin rights, whether each player slot, the agents'
    node and ffu-server in each ffu slot (w5442) has an enabled inbound allow rule for its exact path, whether an enabled
    inbound allow rule lets the node in from any address rather than the tailnet only (`wide`, w5581), and whether rules

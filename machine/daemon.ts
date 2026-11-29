@@ -80,9 +80,11 @@ import { fencedLoginFiles, legacyProjectsDirs, loginClaudeEnv, moveClaudeHome, s
 import { FileTail, defaultEventsFile } from '../server/maxEvents.ts';
 import { OutsideWatch, outsideWatchFile, readOutsideWatch } from './outsideWatch.ts';
 import { copyTree, removeTree, run } from '../server/proc.ts';
-import { agentClaude, probeBaseline } from './baseline.ts';
+import { agentClaude, helperReadInFlight, pinnedClaude, probeBaseline } from './baseline.ts';
+import { pinnedAgentPython } from '../server/agentPython.ts';
+import { DAEMON_PYTHON } from '../server/daemonPythonPin.ts';
 import { machineConfigRecheckDelay, machineConfigTrust, readMachineConfigReport, writeMachineConfigPortal } from './machineConfig.ts';
-import type { MachineBaseline } from '../shared/machineBaseline.ts';
+import { PINNED_TOOLS, type MachineBaseline } from '../shared/machineBaseline.ts';
 import { sanitizePortalWrite } from '../shared/machineConfig.ts';
 import { workerCopier, type WorkerCopy } from './workerCopy.ts';
 import { probeReadFenceWin } from './readFenceWin.ts';
@@ -137,9 +139,10 @@ import { readBenchWarnings } from './benchWarnings.ts';
 import { BenchRunners, isOpsRunner, readHookCopy, readListenerLog, readRunnersFile, runnerCensus, sendSignal, writeRunnersFile } from './benchRunners.ts';
 import { applyDaemonTmpdir, systemTempDir } from './daemonTemp.ts';
 import { DROPIN_NAME, RunnerUnits, findRunnerUnits, readUnitHeals, runnerTempDir, writeUnitHeals } from './runnerUnits.ts';
-import { RunnerEnv, runnerEnvOps, sameRoot } from './runnerEnv.ts';
+import { RunnerEnv, runnerEnvOps, runnerEnvTempDir, sameRoot, wantedEnv, withEnv } from './runnerEnv.ts';
+import { moveOps } from './runnerMove.ts';
 import { type HealMark, runnerHealMode } from './runnerHeal.ts';
-import { RunnerPlace, readRegistration } from './runnerPlace.ts';
+import { RunnerPlace, readRegistration, runnerPlaceMode, type PlaceState } from './runnerPlace.ts';
 import { LOOK_EVERY_MS as LICENSE_LOOK_EVERY_MS, LicenseHeal, licenseHealMode, realLicenseHealDeps } from './licenseHeal.ts';
 import { HOOK_FILES, HookRefresh, gitBlobId, hookRefreshMode, rawLogBlobs, readText, writeTextAtomic, type HookSource } from './hookRefresh.ts';
 import { RunnerOwnership, ownedUnits, readInstall } from './runnerOwner.ts';
@@ -175,6 +178,12 @@ import { UvCachePruner, applyMediumUvToolDir, findUv, pinnedGh, pinnedUv, medium
 import { PINNED_GH, PINNED_UV } from '../server/uvGhPin.ts';
 import { DISK_CRITICAL_GB_DEFAULT, machinePlatformOf, priorityRank, type AttachmentRef, type BenchPriority, type FfuSlotsReport, type CompactionTrigger, type HostHealth, type HostStats, type NoTimedRuns, type TimedAskMark, type PersonPlayReport, type SandboxPoolSettings, type SessionInfo, type TranscriptEvent } from '../shared/types.ts';
 import { isMainModule } from './isMain.ts';
+
+/**
+ * w7004 step 5: every agent's claude stays the version the installer placed. Claude Code's own updater would write a newer
+ * one outside the root (~/.local), which the next update does not see; fenced runs had this already (workerFence.ts fenceEnv).
+ */
+const NO_CLAUDE_UPDATES = { DISABLE_AUTOUPDATER: '1' } as const;
 
 export interface DaemonConfig {
   /**
@@ -376,6 +385,12 @@ export interface DaemonConfig {
    */
   runnerEnvHeal?: 'off' | 'warn' | 'enforce';
   /**
+   * w7019 stage 2: an ffu runner this daemon owns found outside <root>/ffu-runners (machine/runnerPlace.ts): "warn" (unset,
+   * unknown, or daemon.json unreadable) only says it, "move" re-makes it there while it is idle (lothsahn's go, 2026-11-29:
+   * "Go on BEAST"), "off" neither. Read at every look.
+   */
+  runnerPlace?: 'warn' | 'move' | 'off';
+  /**
    * w6853: CI runner folders this daemon owns besides those machine/runnerOwner.ts finds by itself (under <root>/ffu-runners,
    * whose bench hook names this worker root, or hookless outside every ffu-runners folder on the main install). Enforced since
    * w6861: a runner not owned is left alone. Read at the daemon's start.
@@ -508,6 +523,12 @@ export interface DaemonConfig {
    * (PINNED_PORTAL_HOSTS). Edited by hand over ssh (no installer flag writes it; an installer update, a reinstall or a migration keeps it; a full install rerun drops it), never by a message over the link.
    */
   pinnedPortalHosts?: string[];
+  /**
+   * w7004 step 5 (docs/worker-install.md): the claude its agents run. Unset or 'on': the pinned one, the Agent SDK's own
+   * binary (baseline.ts pinnedClaude), when it is there, else `claude` above. 'off': `claude` above (the claude the install
+   * probed, else the SDK's), as before: the ops worker's emergency switch, set by hand over ssh; an update keeps it.
+   */
+  pinnedClaude?: 'on' | 'off';
   /** The daemon.json this config was read from (set by the entry point, never written): where a relocate is kept. */
   configFile?: string;
   /**
@@ -1231,6 +1252,11 @@ export class Daemon {
         // w6316 finding 2: its layouts and leases in players/<slot> are the daemon's writes for the shared-lock watch.
         daemonWrites: (folders) => this.sharedWrites.begin(folders),
         lastInputAt: () => this.personInputAt,
+        // w7026: the pool settings' cap on a leg's player frame rate (the portal's welcome, else daemon.json's)
+        playerMaxFps: () => this.currentPool()?.playerMaxFps,
+        // w7026: launch flags no leg's player here is started with (a belt for a portal that does not refuse them up front)
+        playerRefusedArgs: () => this.currentPool()?.playerRefusedArgs,
+        machineId: cfg.id,
         // w1996: on a worker computer the run queues like any timed leg and borrows a free sandbox's player slots
         worker: {
           sandboxIds: () => (this.pool ? this.pool.list().map((sb) => sb.id) : []),
@@ -1495,8 +1521,9 @@ export class Daemon {
         now: () => Date.now(),
       });
     }
-    // w7019 stage 1: the ffu runners this install owns that sit outside <root>/ffu-runners, said once each as a "runner
-    // units:" line; nothing is changed (machine/runnerPlace.ts). Found as runnerUnits (Linux) and runnerEnv (macOS, Windows) do.
+    // w7019: the ffu runners this install owns that sit outside <root>/ffu-runners, said once each as a "runner units:" line
+    // (stage 1), and re-made there while idle under daemon.json runnerPlace "move" (stage 2, machine/runnerPlace.ts and
+    // runnerMove.ts). Found as runnerUnits (Linux) and runnerEnv (macOS, Windows) do.
     const placeOps =
       real && (process.platform === 'darwin' || process.platform === 'win32')
         ? runnerEnvOps({ platform: process.platform, workerRoot: cfg.root, home: os.homedir(), uid: process.getuid?.() ?? 0, exec: runnerEnvExec })
@@ -1505,14 +1532,64 @@ export class Daemon {
       platform: process.platform === 'win32' || process.platform === 'darwin' ? process.platform : 'linux',
       workerRoot: real ? cfg.root : undefined,
       runners: async () => {
-        if (placeOps) return (await placeOps.runners(runnerCensus(await pd.procs()))).map((r) => ({ name: r.name, root: r.root }));
+        if (placeOps) return (await placeOps.runners(runnerCensus(await pd.procs()))).map((r) => ({ name: r.name, root: r.root, ...(r.plist ? { unitFile: r.plist } : {}) }));
         if (!real || process.platform !== 'linux') return [];
-        return findRunnerUnits(userUnits).map((u) => ({ name: u.unit.replace(/\.service$/, ''), root: u.root }));
+        return findRunnerUnits(userUnits).map((u) => ({ name: u.unit.replace(/\.service$/, ''), root: u.root, unitFile: path.join(userUnits, u.unit) }));
       },
       // the rule alone, never warn mode's "all of them"; under the caller name whose once-only lines are already said here
       owns: (root) => owners.owns(root, process.platform === 'linux' ? 'runner units' : 'runner env'),
       registration: (root) => readRegistration(root),
       log: (line) => log(line),
+      mode: () => {
+        const file = cfg.configFile ? readJsonFile<DaemonConfig>(cfg.configFile) : undefined;
+        return runnerPlaceMode(file ? file.runnerPlace : cfg.configFile ? 'warn' : cfg.runnerPlace);
+      },
+      ...(real && cfg.root
+        ? {
+            move: (() => {
+              const wr = cfg.root!;
+              const plat = process.platform === 'win32' || process.platform === 'darwin' ? process.platform : 'linux';
+              const stateFile = path.join(wr, 'tmp', 'runner-place.json');
+              return {
+                ops: moveOps({
+                  platform: plat,
+                  workerRoot: wr,
+                  uid: process.getuid?.() ?? 0,
+                  exec: runnerEnvExec,
+                  // Windows: the copy's .env gets the temp folder a runner inside the root has (runnerEnv.ts), so it is not
+                  // restarted once more for it
+                  ...(plat === 'win32'
+                    ? {
+                        envFor: (to: string, text: string | undefined) => {
+                          const tmp = runnerEnvTempDir(to, wr, 'win32');
+                          return tmp ? withEnv(text, wantedEnv(tmp, 'win32'), 'win32') : text;
+                        },
+                        // made once the copy is renamed in (Windows renames no folder onto one that exists)
+                        dirsFor: (to: string) => [runnerEnvTempDir(to, wr, 'win32')].filter((d): d is string => !!d),
+                      }
+                    : {}),
+                }),
+                census: async () => runnerCensus(await pd.procs()),
+                diag: (root: string) => readListenerLog(root),
+                paused: () => new Set([...this.benchRunners.paused(), ...this.loadGate.state().suspended].map((p) => p.pid)),
+                held: (root: string) => {
+                  const st = this.loadGate.state();
+                  return !!st.hold || (st.startOnLift ?? []).some((x) => sameRoot(x, root, plat === 'win32' ? 'win32' : 'darwin'));
+                },
+                opsRunner: (root: string) => isOpsRunner(root),
+                restarting: (root: string) => !!this.runnerEnv?.restarting(root),
+                readState: () => readJsonFile<PlaceState>(stateFile),
+                writeState: (s: PlaceState) => {
+                  fs.mkdirSync(path.dirname(stateFile), { recursive: true });
+                  fs.writeFileSync(`${stateFile}.tmp`, JSON.stringify(s));
+                  fs.renameSync(`${stateFile}.tmp`, stateFile);
+                },
+                now: () => Date.now(),
+                sleep: (ms: number) => new Promise<void>((r) => setTimeout(r, ms)),
+              };
+            })(),
+          }
+        : {}),
     });
     // w6902: the licensing client whose /tmp socket a clean-up removed (machine/licenseHeal.ts); daemon.json read at each look
     this.licenseHeal = new LicenseHeal(
@@ -2510,6 +2587,8 @@ export class Daemon {
     // w4672: a hello that offered no update over the link (root.json unreadable then: its Dev Drive not yet attached) is
     // offered again once the install record is back, without waiting for the next reconnect.
     this.timers.push(setInterval(loopLabel('timer offerSelfUpdate', () => this.offerSelfUpdate()), REOFFER_MS.value));
+    // w7093: the baseline again every hour, so a read taken while an update had the firewall rules down is not shown for days.
+    this.timers.push(setInterval(loopLabel('timer resendBaseline', () => void this.resendBaseline()), BASELINE_RESEND_MS));
     // w5377: the worker fence, set up in the background (Windows labels folders); w5555: sandbox workers wait until it is
     // decided, and are held if it failed, never started unfenced.
     this.fenceReady = this.fenceSetup().catch(() => undefined);
@@ -2531,7 +2610,8 @@ export class Daemon {
       // ff-pr (w1478): a worker's push, PR, landed check and merge on green, one command each.
       installPrShim(bin, node);
       // w5836: python where a macOS or Linux machine has only python3, for the documented `python "$FF_SKILLS/…"` commands.
-      installPythonShim(bin);
+      // w7004 step 6: it looks in the agents' python's folder first, the one their PATH has before the computer's.
+      installPythonShim(bin, [this.agentPythonDir(), process.env.PATH].filter(Boolean).join(path.delimiter));
       // ffu-slot (w3764): a worker's ffu checkout with a warm cargo target, leased from <install>/ffu-sandboxes.
       installFfuSlotShim(bin, cleanupFactsFile(appDirOfConfig(this.cfg)), FFU_SLOTS_DEFAULT_MAX, node);
       return bin;
@@ -3184,6 +3264,33 @@ export class Daemon {
     this.send({ type: 'self_reboot', selfReboot });
   }
 
+  private baselineRereading = false;
+  /** w7093 review: the last baseline resendBaseline sent, so a reconnect hello that read its probes before it does not send an older one. */
+  private resentBaseline?: { at: number; baseline: MachineBaseline };
+
+  /**
+   * w7093: read the baseline again and send it as a 'baseline' message. The portal kept the hello's, and a daemon says
+   * hello only when its link opens, so a helper read that came late or ran while an update had the firewall groups
+   * removed was shown until the next reconnect (BEAST "helpers not read yet", LothDesktop "slotRules missing 8 of 8",
+   * 2026-11-29). Warn-only: the portal shows it, nothing acts on it. A pending read again sends nothing. `helpers`: the
+   * late read itself, finished, so it is not read a second time (w7093 review).
+   */
+  private async resendBaseline(helpers?: Record<string, string>): Promise<void> {
+    if (this.baselineRereading || this.ws?.readyState !== WebSocket.OPEN) return;
+    this.baselineRereading = true;
+    try {
+      const baseline = await probeBaseline({ run, cfg: this.cfg as unknown as Record<string, unknown>, root: this.cfg.root, appDir: appDirOfConfig(this.cfg), home: HOME, claude: this.agentClaude(), helperWaitMs: 120_000, helpers });
+      if (baseline.flags['install.helpers'] === 'pending') return;
+      if (this.helloProbes) this.helloProbes = { ...this.helloProbes, baseline };
+      this.resentBaseline = { at: Date.now(), baseline };
+      this.send({ type: 'baseline', baseline });
+    } catch (e) {
+      log(`machine baseline again (w7093): ${(e as Error).message}`);
+    } finally {
+      this.baselineRereading = false;
+    }
+  }
+
   private send(msg: FromDaemon) {
     if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify(msg));
   }
@@ -3254,8 +3361,9 @@ export class Daemon {
    */
   private machineConfigReport(recheck = true) {
     try {
-      const r = readMachineConfigReport({ configFile: this.cfg.configFile, root: this.cfg.root, home: HOME, trust: this.mcTrust });
-      if (recheck && r.mode === 'enforce' && r.held === 'not checked yet') this.checkMachineConfigTrust();
+      const { unchecked, ...r } = this.mcIo.report({ configFile: this.cfg.configFile, root: this.cfg.root, home: HOME, trust: this.mcTrust });
+      // w7076: a file in either mode is checked for who else may write it; an enforcing one for its trust as well.
+      if (recheck && unchecked) this.checkMachineConfigTrust();
       return { ...r, ...(this.mcWriteError ? { writeError: this.mcWriteError } : {}), ...(this.mcPortalSeq !== undefined ? { portalSeq: this.mcPortalSeq } : {}) };
     } catch (e) {
       log(`machine config (w6949): ${(e as Error).message}`);
@@ -3263,6 +3371,8 @@ export class Daemon {
     }
   }
 
+  /** w7080: the machine config file's read, trust check and portal write; a test replaces them (machine/w7080DaemonPortalSeq.test.ts). */
+  mcIo = { report: readMachineConfigReport, trust: machineConfigTrust, write: writeMachineConfigPortal };
   /** w7002: why the portal's last values were not written into the file (machine_config_portal), sent in the report. */
   private mcWriteError?: string;
   /** w7002 review 4: the seq of the last machine_config_portal this daemon is done with, sent in the report. */
@@ -3273,7 +3383,7 @@ export class Daemon {
    * again at once (its new stamp is this write's), which sends the report; one not written says why in the report.
    */
   private writePortalConfig(values: Record<string, unknown>, seq: number | undefined, retried = false) {
-    const why = writeMachineConfigPortal({ configFile: this.cfg.configFile, home: HOME, trust: this.mcTrust, values });
+    const why = this.mcIo.write({ configFile: this.cfg.configFile, home: HOME, trust: this.mcTrust, values });
     this.mcWriteError = why;
     // A file changed since its check (an update's own write lands after the daemon's hello check): written once more when
     // the check this starts trusts it, not ten minutes later at the portal's resend (w7002 re-review 3).
@@ -3298,24 +3408,33 @@ export class Daemon {
   private mcPendingWrite?: { values: Record<string, unknown>; seq: number | undefined; at: number };
 
   /** w7002: the last trust check of the machine config file (machineConfigTrust), and whether one runs. */
-  private mcTrust?: { held?: string; stamp: string };
+  private mcTrust?: { held?: string; stamp: string; writers?: string };
   private mcTrustRunning = false;
   /** Checks in a row that gave no verdict to keep (w7002 review S5): machineConfigRecheckDelay backs off on them. */
   private mcTrustFailures = 0;
   /** The one pending re-check (review 2): while it waits, a hello starts no other. */
   private mcTrustTimer?: NodeJS.Timeout;
 
+  /** Whether the file changed since the last check (its verdict is of another stamp). */
+  private mcTrustStale(): boolean {
+    try {
+      return !!readMachineConfigReport({ configFile: this.cfg.configFile, root: this.cfg.root, home: HOME, trust: this.mcTrust }).unchecked;
+    } catch {
+      return false;
+    }
+  }
+
   private checkMachineConfigTrust() {
     if (this.mcTrustRunning || this.mcTrustTimer || this.stopped) return;
     this.mcTrustRunning = true;
     let again: number | undefined;
-    void machineConfigTrust({ configFile: this.cfg.configFile, id: this.cfg.id, home: HOME })
+    void this.mcIo.trust({ configFile: this.cfg.configFile, id: this.cfg.id, home: HOME })
       .then((t) => {
         this.mcTrust = t;
         const r = this.machineConfigReport(false);
         if (r) this.send({ type: 'machine_config', machineConfig: this.machineConfigSent(r) });
         // A slow or failing owner check is not a verdict to keep; a file changed during the check is checked again.
-        const why = t.retry ? 'retry' : r?.held === 'not checked yet' ? 'changed' : undefined;
+        const why = t.retry ? 'retry' : this.mcTrustStale() ? 'changed' : undefined;
         this.mcTrustFailures = why ? this.mcTrustFailures + 1 : 0;
         again = machineConfigRecheckDelay(this.mcTrustFailures, why);
       })
@@ -3391,8 +3510,8 @@ export class Daemon {
       // w6603: the claude its agents run (the SDK's own when none is configured), and the machine baseline beside it.
       const [osv, claude, baseline] = await Promise.all([
         process.platform === 'darwin' ? run('sw_vers', ['-productVersion'], { timeoutMs: 5000 }) : Promise.resolve({ code: -1, stdout: '', stderr: '' }),
-        run(agentClaude(this.cfg.claude), ['--version'], { timeoutMs: 15000 }),
-        probeBaseline({ run, cfg: this.cfg as unknown as Record<string, unknown>, root: this.cfg.root, appDir: appDirOfConfig(this.cfg), home: HOME, claude: this.cfg.claude }).catch((e: Error) => {
+        run(agentClaude(this.agentClaude()), ['--version'], { timeoutMs: 15000 }),
+        probeBaseline({ run, cfg: this.cfg as unknown as Record<string, unknown>, root: this.cfg.root, appDir: appDirOfConfig(this.cfg), home: HOME, claude: this.agentClaude() }).catch((e: Error) => {
           log(`machine baseline (w6603): ${e.message}`);
           return undefined;
         }),
@@ -3401,9 +3520,15 @@ export class Daemon {
       // not finished (w6913: kept, the portal would go an hour without it).
       this.helloProbes = claude.code === 0 && baseline?.flags['install.helpers'] !== 'pending' ? { at: Date.now(), osv, claude, baseline } : undefined;
       probed = { at: Date.now(), osv, claude, baseline };
+      // w7093: the hello went without the helper read (pending, or the last read's), and the hello is sent only on connect:
+      // the read, once done, goes to the portal on its own.
+      const late = helperReadInFlight();
+      if (late) void late.then((h) => this.resendBaseline(h));
     }
     const { osv, claude, baseline } = probed!;
     const labFixtures = await fixtures;
+    // w7093 review: a resend that finished after these probes is the fresher read.
+    const helloBaseline = this.resentBaseline && this.resentBaseline.at > probed!.at ? this.resentBaseline.baseline : baseline;
     const selfUpdate = this.selfUpdate.offered();
     this.selfUpdateOffered = selfUpdate;
     this.send({
@@ -3434,6 +3559,8 @@ export class Daemon {
       compact: true,
       // w1946: it plays timed runs for workers elsewhere (a worker install), and the ones it holds now.
       ...(this.timed ? { timedRuns: true, timedActive: this.timed.active() } : {}),
+      // w7026: when this computer booted, so the portal can tell a daemon restart from the machine going down under a timed run.
+      bootedAt: new Date(Date.now() - os.uptime() * 1000).toISOString(),
       // w3939: it holds the nightly lab's fixtures (<root>/nightly-history/fixtures, never on C:) for the portal to copy.
       ...(labFixtures ? { labFixtures: true } : {}),
       // w5924: it makes, reports and deletes light agent folders (machine/lightFolders.ts).
@@ -3462,7 +3589,7 @@ export class Daemon {
         daemon: readVersion(),
         platform: machinePlatformOf(process.platform),
         // w6603: its tools' versions and feature keys, for the portal's per-OS drift check.
-        ...(baseline ? { baseline } : {}),
+        ...(helloBaseline ? { baseline: helloBaseline } : {}),
         // w6949 (warn stage): where daemon.json is off its machine config, and the config's portal section to compare.
         machineConfig: this.machineConfigSent(this.machineConfigReport()),
       },
@@ -3648,7 +3775,9 @@ export class Daemon {
     // w7004 step 4: and the pinned gh's folder (tools\gh\bin, the daemon's gh-<version>/bin), the one the gh-app shim's
     // findRealGh, ff-pr and agents' shells then find first. With none placed yet, the computer's gh on PATH, as before.
     const ghExe = this.pinnedGhDecision();
-    const first = [this.slotBin, agentNodePathDir(this.cfg.root), uvDir, ghExe && path.dirname(ghExe)].filter((d): d is string => !!d);
+    // w7004 step 6: and the agents' python's folder, so `python` (and on Mac and Linux `python3`) and uv's own interpreter
+    // search find it first. With none placed yet, the python on PATH, as before.
+    const first = [this.slotBin, agentNodePathDir(this.cfg.root), uvDir, ghExe && path.dirname(ghExe), this.agentPythonDir()].filter((d): d is string => !!d);
     if (first.length) {
       // Windows keeps it as "Path": the same key, or the agent would get two.
       const key = Object.keys(process.env).find((k) => k.toUpperCase() === 'PATH') ?? 'PATH';
@@ -3684,7 +3813,7 @@ export class Daemon {
     const asOf = new Date().toISOString();
     let msg: FromDaemon;
     try {
-      const r = await this.probes.usage(this.cfg.claude);
+      const r = await this.probes.usage(this.agentClaude());
       msg = { type: 'usage', account: r.account, usage: parseUsage(r.reply, asOf) };
     } catch (e) {
       msg = { type: 'usage', account: {}, usage: { available: false, asOf, models: [], why: `could not fetch plan usage on this Mac: ${(e as Error).message.slice(0, 200)}` } };
@@ -4455,13 +4584,13 @@ export class Daemon {
     // gets an empty gh folder of its own in the root. Windows already moves gh's APPDATA into the root (lowEnv).
     const { ghOwn } = ow;
     const lowVars = low && this.cfg.root ? { ...lowEnv(this.cfg.root, low.git, pathKey, lowPath, ghDir), ...(low.unity ? { FF_UNITY_EDITOR_ROOT: low.unity } : {}) } : {};
-    const claudeExecutable = low ? this.checkedLowClaude(low) : (spec.claudeExecutable ?? this.cfg.claude);
+    const claudeExecutable = low ? this.checkedLowClaude(low) : (spec.claudeExecutable ?? this.agentClaude());
     const groups = spec.sandbox && this.shellGroupsOn ? shellGroupEnv(this.slotMailbox, { ...process.env, ...spec.env }) : {};
     // w5565: a sandbox agent keeps the workers' uv cache; the daemon's own (Medium) one is read-only to it. w5693: and its uv tool folder.
     const uv = spec.sandbox ? sandboxUvEnv({ ...process.env, ...spec.env }, this.cfg.root) : {};
     // w5615: with the shared lock, its own clones of the tool caches and audit folder, and player_slots.py asks the broker.
     const slotOwn = this.lockEnvFor(spec.sandbox);
-    return { ...spec, ...lock, stdioMcp: this.stdioMcpFor(spec), claudeExecutable, ...(fence ? { fence } : {}), ...(low?.transcripts ? { transcriptLabels: true } : {}), env: { ...withoutMaxEvents(spec.env, !!spec.sandbox), ...ghMachine, ...uv, ...slotOwn, ...this.agentTempEnv(info.id, !!spec.sandbox), ...(maxFile ? { FF_MAX_EVENTS: maxFile } : {}), ...slot, ...this.rpcEnv(info.id, spec.sandbox), ...app, ...(fence ? fenceEnv(fence) : {}), ...lowVars, ...ghOwn, ...groups } };
+    return { ...spec, ...lock, stdioMcp: this.stdioMcpFor(spec), claudeExecutable, ...(fence ? { fence } : {}), ...(low?.transcripts ? { transcriptLabels: true } : {}), env: { ...withoutMaxEvents(spec.env, !!spec.sandbox), ...ghMachine, ...uv, ...slotOwn, ...this.agentTempEnv(info.id, !!spec.sandbox), ...(maxFile ? { FF_MAX_EVENTS: maxFile } : {}), ...slot, ...this.rpcEnv(info.id, spec.sandbox), ...app, ...(fence ? fenceEnv(fence) : {}), ...NO_CLAUDE_UPDATES, ...lowVars, ...ghOwn, ...groups } };
   }
 
   /**
@@ -4653,6 +4782,39 @@ export class Daemon {
   }
   private pinnedUvMemo?: { uv: string; uvx: string } | null;
   private pinnedGhMemo?: string | null;
+  private pinnedClaudeMemo?: string | null;
+  private pinnedPythonMemo?: string | null;
+  /**
+   * w7004 step 6: the folder of the agents' python (server/agentPython.ts pinnedAgentPython: Windows `<root>\tools\python`
+   * once its stamp checks, Mac and Linux `<daemon folder>/agent-python-<version>/bin`), decided once and logged; undefined
+   * keeps the python on PATH, as before. Never the daemon's own python (the trusted one the guard runs).
+   */
+  private agentPythonDir(): string | undefined {
+    if (this.pinnedPythonMemo === undefined) {
+      let why = 'not found';
+      const found = pinnedAgentPython(this.cfg.root, appDirOfConfig(this.cfg), process.platform, { why: (w) => (why = w) });
+      this.pinnedPythonMemo = found ?? null;
+      log(found ? `python: agents run the pinned python ${DAEMON_PYTHON.version} in ${found} (w7004)` : `python: the agents' pinned python is not placed here yet (${why}); keeping the python on PATH`);
+    }
+    return this.pinnedPythonMemo ?? undefined;
+  }
+  /**
+   * w7004 step 5: the claude this daemon's agents run (and its Low copy, its usage probe and its baseline's `claude`),
+   * decided once and logged: the pinned one (baseline.ts pinnedClaude) unless daemon.json `pinnedClaude` is 'off', else
+   * daemon.json `claude`, else undefined (the Agent SDK then starts its own, the same binary).
+   */
+  private agentClaude(): string | undefined {
+    if (this.pinnedClaudeMemo === undefined) {
+      let why = 'not found';
+      const off = this.cfg.pinnedClaude === 'off';
+      const found = off ? undefined : pinnedClaude(process.platform, process.arch, { why: (w) => (why = w) });
+      this.pinnedClaudeMemo = found ?? null;
+      const pin = PINNED_TOOLS[machinePlatformOf(process.platform)].claude;
+      const other = this.cfg.claude ?? "the Agent SDK's own";
+      log(found ? `claude: agents run the pinned claude ${pin} at ${found} (w7004)` : off ? `claude: daemon.json pinnedClaude is off; agents run ${other}` : `claude: the pinned claude ${pin} is not there (${why}); agents run ${other}`);
+    }
+    return this.pinnedClaudeMemo ?? this.cfg.claude;
+  }
   /**
    * w7004 step 4: the gh this daemon process and its agents run, decided once (sharedCaches.ts pinnedGh) and logged: the
    * pinned gh once it is placed, else the computer's, as before. It also becomes trustedGh's answer here (useDaemonGh).
@@ -5159,7 +5321,8 @@ export class Daemon {
       for (const line of disks.lines) log(line);
       const writable = (p: string) => [root, ...allow].some((a) => !path.relative(a, p).startsWith('..') && !path.isAbsolute(path.relative(a, p)));
       if (!writable(this.slotMailbox)) log(`worker integrity: the Unity slots mailbox ${this.slotMailbox} is outside the root and not in workerIntegrityAllow; a Low worker's unity-slot run cannot ask for a slot`);
-      const sdkClaude = this.cfg.claude ?? path.join(path.dirname(createRequire(import.meta.url).resolve('@anthropic-ai/claude-agent-sdk-win32-x64/package.json')), 'claude.exe');
+      // w7004 step 5: the Low copy is made from the claude Medium agents run (agentClaude), the pinned one once it is there.
+      const sdkClaude = this.agentClaude() ?? path.join(path.dirname(createRequire(import.meta.url).resolve('@anthropic-ai/claude-agent-sdk-win32-x64/package.json')), 'claude.exe');
       // w5877: one per daemon run, which never takes over another run's copies; w6417: made at the first ask (lowCopiesNow).
       this.lowCopiesNow();
       // w6284: the slot caches' first tick may have run before the Low node copy its copies need; try what it lacks again now.
@@ -6617,6 +6780,8 @@ export function keepAwakeCommand(platform: NodeJS.Platform, pid: number): string
 
 /** How long a hello's OS and claude probes are reused by the next one. */
 const HELLO_PROBE_TTL_MS = 60 * 60_000;
+/** w7093: how often the daemon reads its baseline again and sends it, beside the hello's. */
+const BASELINE_RESEND_MS = 60 * 60_000;
 /** How long the first hello waits for the lab fixtures' folder look (w6486). */
 const LAB_FIXTURES_HELLO_WAIT_MS = 15_000;
 

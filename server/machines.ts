@@ -1,6 +1,6 @@
 import { noteBench, recentPlayers, type PlayerSeen } from './crashHolds.ts';
 import { sanitizeBaseline } from '../shared/machineBaseline.ts';
-import { PORTAL_KEY_HOMES, portalConfigSync, samePortalValue, SANDBOX_LIMIT_BOUNDS, sanitizeMachineConfigReport, storedMachineDir, type PortalConfigSync } from '../shared/machineConfig.ts';
+import { PLAYER_MAX_FPS_BOUNDS, playerRefusedArgsOf, playerRefusedArgsProblem, PORTAL_KEY_HOMES, portalConfigSync, samePortalValue, SANDBOX_LIMIT_BOUNDS, sanitizeMachineConfigReport, storedMachineDir, type PortalConfigSync } from '../shared/machineConfig.ts';
 import { MACHINE_ID, dropStagedToken, enrolledMachines, issueMachineToken, machineTokensFile, promoteStagedToken, readMachineTokens, revokeMachineToken, stageMachineToken, stagedKey, tokenSha } from './machineTokens.ts';
 import { JoinCodes, checkJoinLimits, joinRefusal, machineJoinsFile, type JoinLimits } from './machineJoin.ts';
 import fs from 'node:fs';
@@ -194,7 +194,7 @@ export interface SandboxLimits {
 }
 
 /** A machine's pool extras (docs/beast-machine.md): the Library seed, editor priority and the folders never to touch. */
-export type PoolExtras = Pick<Machine, 'librarySeed' | 'librarySeedCopy' | 'librarySeedGB' | 'unityBelowNormal' | 'slotRepos' | 'commitCheck' | 'protectedPaths' | 'noTimedRuns' | 'noPlayers' | 'playOnly'>;
+export type PoolExtras = Pick<Machine, 'librarySeed' | 'librarySeedCopy' | 'librarySeedGB' | 'unityBelowNormal' | 'playerMaxFps' | 'playerRefusedArgs' | 'slotRepos' | 'commitCheck' | 'protectedPaths' | 'noTimedRuns' | 'noPlayers' | 'playOnly'>;
 
 /**
  * The machines that take no timed runs unless their record says otherwise (w1861). lothsahn, 2026-10-23, after Ben's
@@ -255,6 +255,8 @@ export function poolSettingsOf(m: Pick<Machine, 'sandboxRoot'> & SandboxLimits &
     ...(m.librarySeedCopy ? { librarySeedCopy: m.librarySeedCopy } : {}),
     ...(m.librarySeedGB !== undefined ? { librarySeedGB: m.librarySeedGB } : {}),
     ...(m.unityBelowNormal ? { belowNormal: true } : {}),
+    ...(m.playerMaxFps ? { playerMaxFps: m.playerMaxFps } : {}),
+    ...(m.playerRefusedArgs?.length ? { playerRefusedArgs: m.playerRefusedArgs } : {}),
     ...(m.slotRepos === 'new' || m.slotRepos === 'all' ? { slotRepos: m.slotRepos } : {}),
     ...(m.commitCheck === 'off' ? { commitCheck: 'off' as const } : {}),
     ...(m.protectedPaths?.length ? { protectedPaths: m.protectedPaths } : {}),
@@ -355,6 +357,30 @@ export function localDaemonExtras(cfg: Pick<Config, 'unity' | 'hostGuard' | 'hos
 export function guardSettingsOf(cfg: Pick<Config, 'hostGuard' | 'hostDiskPaths' | 'limits'>): MachineGuardSettings {
   const g = cfg.hostGuard;
   return { pollSeconds: g.pollSeconds, warnFreeGB: g.warnFreeGB, criticalFreeGB: g.criticalFreeGB, hysteresisGB: g.hysteresisGB, remountMinFreeGB: g.remountMinFreeGB, hostDiskPaths: [...cfg.hostDiskPaths], reapBrowsersAfterHours: g.reapBrowsersAfterHours, reapEveryMinutes: g.reapEveryMinutes, minFreeRamGB: cfg.limits.minFreeRamGB };
+}
+
+/**
+ * w7026: the playerMaxFps a deploy or machine_update stores. Unset keeps `prev`, 0 clears the cap (the same as the
+ * machine.json portal section leaving it out), else a whole number of frames per second within PLAYER_MAX_FPS_BOUNDS.
+ * Exported for tests.
+ */
+export function playerMaxFpsOption(v: number | undefined, prev: number | undefined): number | undefined {
+  if (v === undefined) return prev;
+  if (v === 0) return undefined;
+  const [min, max] = PLAYER_MAX_FPS_BOUNDS;
+  if (!Number.isInteger(v) || v < min || v > max) throw new Error(`player_max_fps must be a whole number from ${min} to ${max} frames per second (or 0 for no cap)`);
+  return v;
+}
+
+/**
+ * w7026: the playerRefusedArgs a deploy or machine_update stores. Unset keeps `prev`, an empty list clears the key, else at
+ * most 16 flags (shared/machineConfig.ts PLAYER_REFUSED_ARGS_BOUNDS), trimmed, each once. Exported for tests.
+ */
+export function playerRefusedArgsOption(v: string[] | undefined, prev: string[] | undefined): string[] | undefined {
+  if (v === undefined) return prev;
+  const why = playerRefusedArgsProblem(v);
+  if (why) throw new Error(`player_refused_args: ${why}`);
+  return playerRefusedArgsOf(v);
 }
 
 /** The limits a deploy stores: each given one checked, an unset one kept from the previous deploy. Exported for tests. */
@@ -705,6 +731,8 @@ export class MachineManager {
       librarySeedCopy: m.librarySeedCopy,
       librarySeedGB: m.librarySeedGB,
       unityBelowNormal: m.unityBelowNormal,
+      playerMaxFps: m.playerMaxFps,
+      playerRefusedArgs: m.playerRefusedArgs,
       slotRepos: m.slotRepos,
       commitCheck: m.commitCheck,
       protectedPaths: m.protectedPaths,
@@ -733,6 +761,26 @@ export class MachineManager {
    * A daemon that sends no portalSeq (an older one) is done with a key once its file shows the value.
    */
   private mcSent = new Map<string, { seq: number; at: number; values: Map<string, unknown[]> }>();
+  /** w7080: mcSent of machine `m`, from its record after a portal restart (machineConfigSent). */
+  private sentOf(m: Machine) {
+    const kept = this.mcSent.get(m.id);
+    if (kept) return kept;
+    const r = m.machineConfigSent;
+    if (!r || typeof r.seq !== 'number' || typeof r.at !== 'number' || !r.values || typeof r.values !== 'object') return undefined;
+    const v = { seq: r.seq, at: r.at, values: new Map(Object.entries(r.values).filter(([, vs]) => Array.isArray(vs))) };
+    this.mcSent.set(m.id, v);
+    return v;
+  }
+  /** w7080: mcSent of machine `m` set (or dropped), and kept on its record so a restarted portal has it. */
+  private keepSent(m: Machine, v: { seq: number; at: number; values: Map<string, unknown[]> } | undefined) {
+    if (v && v.values.size) {
+      this.mcSent.set(m.id, v);
+      m.machineConfigSent = { seq: v.seq, at: v.at, values: Object.fromEntries(v.values) };
+    } else {
+      this.mcSent.delete(m.id);
+      delete m.machineConfigSent;
+    }
+  }
   private mcSeq = 0;
   /** w7002 review P2-1: a write not yet in the file is sent again after its 10 minutes while the machine stays connected. */
   private mcRetry = new Map<string, NodeJS.Timeout>();
@@ -751,7 +799,7 @@ export class MachineManager {
     // The portal's own writes (mcSent): the ones the daemon is done with and its file shows are the agreement; the rest
     // are still the portal's.
     let base = m.machineConfigBase;
-    const sent = this.mcSent.get(m.id);
+    const sent = this.sentOf(m);
     if (sent) {
       // Any value the portal sent for a key since the last agreement may be the one the file shows: an earlier write can land
       // and a later one fail (w7002 review 5).
@@ -769,9 +817,9 @@ export class MachineManager {
         if (done || i === vs.length - 1) sent.values.delete(k);
         else sent.values.set(k, vs.slice(i + 1));
       }
-      if (!sent.values.size) this.mcSent.delete(m.id);
+      this.keepSent(m, sent);
     }
-    const pending = [...(this.mcSent.get(m.id)?.values.keys() ?? [])];
+    const pending = [...(this.sentOf(m)?.values.keys() ?? [])];
     // A root install's sandbox count is its installer's (adoptLayout, setRootSettings): it goes into the file, never back.
     const s = portalConfigSync(r.portal, this.configValuesOf(m), base, { dropped: r.dropped, installOwned: m.root ? ['maxSandboxes'] : [], pending });
     const rec = m as unknown as Record<string, unknown>;
@@ -818,7 +866,7 @@ export class MachineManager {
       // A seq from the clock: a restarted portal's next is still above any its daemon is done with.
       const seq = (this.mcSeq = Math.max(Date.now(), this.mcSeq + 1));
       // Its 15 minutes count from the last new value, not from a resend of the same ones.
-      const was = this.mcSent.get(m.id);
+      const was = this.sentOf(m);
       const out = was?.values ?? new Map<string, unknown[]>();
       let fresh = !was;
       for (const [k, v] of Object.entries(s.write)) {
@@ -831,7 +879,8 @@ export class MachineManager {
         }
         out.set(k, vs.slice(-20));
       }
-      this.mcSent.set(m.id, { seq, at: fresh || !was ? Date.now() : was.at, values: out });
+      this.keepSent(m, { seq, at: fresh || !was ? Date.now() : was.at, values: out });
+      this.store.putMachine(m);
       this.post(m.id, { type: 'machine_config_portal', values: s.write, seq }, false);
       console.log(`machine config (w7002): ${m.id}'s file gets the portal's ${Object.keys(s.write).join(', ')}`);
     } else if (json !== '{}' && this.links.has(m.id) && !this.mcRetry.has(m.id)) {
@@ -2147,6 +2196,8 @@ export class MachineManager {
       librarySeedCopy: opts.librarySeedCopy ?? prev?.librarySeedCopy,
       librarySeedGB: opts.librarySeedGB ?? prev?.librarySeedGB,
       unityBelowNormal: opts.unityBelowNormal ?? prev?.unityBelowNormal,
+      playerMaxFps: playerMaxFpsOption(opts.playerMaxFps, prev?.playerMaxFps),
+      playerRefusedArgs: playerRefusedArgsOption(opts.playerRefusedArgs, prev?.playerRefusedArgs),
       slotRepos: opts.slotRepos ?? prev?.slotRepos,
       commitCheck: opts.commitCheck ?? prev?.commitCheck,
       noTimedRuns: opts.noTimedRuns ?? prev?.noTimedRuns,
@@ -2203,6 +2254,8 @@ export class MachineManager {
       ...(opts.librarySeedCopy !== undefined ? { librarySeedCopy: opts.librarySeedCopy } : {}),
       ...(opts.librarySeedGB !== undefined ? { librarySeedGB: opts.librarySeedGB } : {}),
       ...(opts.unityBelowNormal !== undefined ? { unityBelowNormal: opts.unityBelowNormal } : {}),
+      ...(opts.playerMaxFps !== undefined ? { playerMaxFps: playerMaxFpsOption(opts.playerMaxFps, undefined) } : {}),
+      ...(opts.playerRefusedArgs !== undefined ? { playerRefusedArgs: playerRefusedArgsOption(opts.playerRefusedArgs, undefined) } : {}),
       ...(opts.slotRepos !== undefined ? { slotRepos: opts.slotRepos } : {}),
       ...(opts.commitCheck !== undefined ? { commitCheck: opts.commitCheck } : {}),
       ...(opts.noTimedRuns !== undefined ? { noTimedRuns: opts.noTimedRuns } : {}),
@@ -2251,6 +2304,8 @@ export class MachineManager {
       ...(opts.librarySeed !== undefined ? { librarySeed: opts.librarySeed === '' ? undefined : opts.librarySeed } : {}),
       ...(opts.librarySeedCopy !== undefined ? { librarySeedCopy: opts.librarySeedCopy } : {}),
       ...(opts.unityBelowNormal !== undefined ? { unityBelowNormal: opts.unityBelowNormal } : {}),
+      ...(opts.playerMaxFps !== undefined ? { playerMaxFps: playerMaxFpsOption(opts.playerMaxFps, undefined) } : {}),
+      ...(opts.playerRefusedArgs !== undefined ? { playerRefusedArgs: playerRefusedArgsOption(opts.playerRefusedArgs, undefined) } : {}),
       ...(opts.slotRepos !== undefined ? { slotRepos: opts.slotRepos } : {}),
       ...(opts.commitCheck !== undefined ? { commitCheck: opts.commitCheck } : {}),
       ...(opts.noTimedRuns !== undefined ? { noTimedRuns: opts.noTimedRuns } : {}),
@@ -2970,7 +3025,7 @@ export class MachineManager {
         // GitHub App tokens (w1519): a daemon that keeps them gets the current set at once.
         if (msg.ghApp) this.pushGhAppTokens(id);
         // w1946: a play-only machine's timed runs: what it holds now, so the portal sends again what a restart lost.
-        if (msg.timedRuns) setImmediate(() => this.timedHello?.(id, Array.isArray(msg.timedActive) ? msg.timedActive.map(String) : []));
+        if (msg.timedRuns) setImmediate(() => this.timedHello?.(id, Array.isArray(msg.timedActive) ? msg.timedActive.map(String) : [], typeof msg.bootedAt === 'string' ? msg.bootedAt : undefined));
         // w3939: a computer that holds the nightly lab's fixtures: the portal copies the ones it lacks (server/labFixtures.ts).
         if (msg.labFixtures) setImmediate(() => this.onLabHolder?.(id));
         if (!msg.guard) delete m.guard;
@@ -3249,6 +3304,14 @@ export class MachineManager {
         m.info = { ...m.info, machineConfig };
         this.store.putMachine(m);
         if (this.syncMachineConfig(m)) this.links.get(id)?.ws.send(JSON.stringify(this.welcomeOf(m) satisfies ToDaemon));
+        return;
+      }
+      case 'baseline': {
+        // w7093: its baseline read again (a late helper read, or the hourly one), kept as short strings as the hello's.
+        const baseline = sanitizeBaseline(msg.baseline);
+        if (!m.info || !baseline) return;
+        m.info = { ...m.info, baseline };
+        this.store.putMachine(m);
         return;
       }
       case 'self_update_offer': {
@@ -3662,7 +3725,7 @@ export class MachineManager {
   /** A line from the Mac's Max events file (server/max.ts validates it). */
   maxEvent?: (machineId: string, line: string) => void;
   /** w1946: a play-only machine's daemon said hello with its timed runs, and what it reports of one (server/timedRuns.ts). */
-  timedHello?: (machineId: string, active: string[]) => void;
+  timedHello?: (machineId: string, active: string[], bootedAt?: string) => void;
   /** w1996: a daemon's exclusive-bench hours (server/benchHoursStore.ts validates them). */
   benchHours?: (machineId: string, rows: unknown) => void;
   /** w4922: a sandbox's local test run (server/testHistory.ts); answers what to tell the daemon (ok: keep no more). */

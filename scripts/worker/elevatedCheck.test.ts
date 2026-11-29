@@ -9,7 +9,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { MAX_STEPS_BYTES, SID_RE, checkSteps, readStepsFile, sha256Hex, stepsFromBytes, type CheckContext, type ElevatedStep } from './elevatedCheck.ts';
-import { elevatedFromFile, runElevatedSteps } from './worker.ts';
+import { callerCheckMode, devDriveFlags, elevatedFromFile, firewallArgs, firewallSuffixFlag, instanceOptions, layoutOf, main, parseArgs, runElevatedSteps, uninstallElevated, windowsPathForm } from './worker.ts';
 
 const WORKER = path.join(path.dirname(fileURLToPath(import.meta.url)), 'worker.ts');
 const BLOB = 'AAAAC3NzaC1lZDI1NTE5AAAAIGgE0GjCLsOOdLNBCR5KKXguNoZCX0Mh7C3tZbQzCDQx';
@@ -201,4 +201,129 @@ test('w7032: the elevated command refuses a steps file swapped or edited after t
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('w7035: the installer asks --check enforce by default; FFW_ELEVATED_CHECK=warn (the recovery) asks warn', () => {
+  assert.equal(callerCheckMode({}), 'enforce');
+  assert.equal(callerCheckMode({ FFW_ELEVATED_CHECK: 'warn' }), 'warn');
+  assert.equal(callerCheckMode({ FFW_ELEVATED_CHECK: 'nonsense' }), 'enforce', 'only warn turns it off');
+});
+
+test('w7035: an out-of-range step through the real command: enforce refuses, --check warn (the recovery) runs it, no --check (an older installer) warns', () => {
+  const dir = tmp();
+  try {
+    const keys = path.join(dir, 'authorized_keys');
+    const start = `${PORTAL_LINE}\n${OTHER}\n`;
+    // This key file is not the shared admin one: out of range.
+    const real = JSON.stringify([{ kind: 'revoke-key', file: keys, blob: 'AAAAC3NzaC1lZDI1NTE5AAAAIJPzhFYZX4GtbGkBP2Fl8RqwkZaXjQ9fUWN9P+p+/OX3' }]);
+    const hash = sha256Hex(real);
+    fs.writeFileSync(keys, start);
+    const enforced = runElevatedCli(dir, (f) => fs.writeFileSync(f, real), hash, ['--check', callerCheckMode({})]);
+    assert.equal(enforced.code, 1);
+    assert.match(enforced.log, /FAILED: refused the administrator steps \(w7032\): step 1: the key file/);
+    assert.equal(fs.readFileSync(keys, 'utf8'), start, 'enforce ran nothing');
+    const recovered = runElevatedCli(dir, (f) => fs.writeFileSync(f, real), hash, ['--check', callerCheckMode({ FFW_ELEVATED_CHECK: 'warn' })]);
+    assert.equal(recovered.code, 0, `${recovered.err}${recovered.log}`);
+    assert.match(recovered.log, /WARNING: administrator step check \(w7032, warn only\): step 1: the key file/);
+    assert.equal(fs.readFileSync(keys, 'utf8'), `${PORTAL_LINE}\n`, 'the recovery ran the step');
+    fs.writeFileSync(keys, start);
+    const older = runElevatedCli(dir, (f) => fs.writeFileSync(f, real), hash);
+    assert.equal(older.code, 0, `${older.err}${older.log}`);
+    assert.match(older.log, /WARNING: administrator step check \(w7035\): no --check on the command line/);
+    assert.equal(fs.readFileSync(keys, 'utf8'), `${PORTAL_LINE}\n`);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// w7035 review: what the installer accepts on its command line must pass the check it now enforces.
+test('w7035: --dev-drive-skip UT, U;T and u,t all reach the dev-drive step as U,T, which passes the field check', () => {
+  const skipOf = (v: string) => {
+    const { opts, flags } = parseArgs(['update', '--dev-drive-skip', v]);
+    return devDriveFlags(opts, flags).devDriveSkip;
+  };
+  for (const v of ['UT', 'U;T', 'u,t', 'U,T', 'u;t', 'u']) {
+    const skip = skipOf(v);
+    assert.equal(skip, v.replace(/[,;]/g, '').toUpperCase().split('').join(','), v);
+    assert.deepEqual(checkSteps([{ kind: 'dev-drive', args: [...DEVDRIVE, '-Skip', skip!] }], WIN), [], v);
+  }
+  // The check itself still allows only the comma form.
+  assert.equal(checkSteps([{ kind: 'dev-drive', args: [...DEVDRIVE, '-Skip', 'U;T'] }], WIN).length, 1);
+  assert.throws(() => skipOf('U:\\'), /drive letters/);
+});
+
+test('w7035: a firewall suffix the check would refuse is refused when the option is read, before anything changes', { timeout: 60_000 }, async () => {
+  for (const bad of ['lab#2', 'a;b', 'x"y', '', 'a'.repeat(65)]) {
+    assert.throws(() => firewallSuffixFlag(bad), /--firewall-suffix/, bad);
+    assert.throws(() => instanceOptions('lens', 'D:\\work\\ffw', { 'firewall-suffix': bad }, 'win32'), /--firewall-suffix/, bad);
+  }
+  for (const good of ['LS', '(w513 test)', 'lab 2', 'a.b_c-d']) {
+    assert.equal(firewallSuffixFlag(good), good);
+    assert.deepEqual(checkSteps([{ kind: 'firewall', args: [...FIREWALL.slice(0, -1), good] }], WIN), [], good);
+  }
+  assert.equal(firewallSuffixFlag(undefined), undefined);
+  // Through main, ahead of the usage check, the credential read and install(): nothing was touched. No --credential-stdin,
+  // so a main that skipped the suffix check stops on the usage error instead of waiting on stdin.
+  await assert.rejects(main(['install', '--root', path.join(os.tmpdir(), 'ffw-w7035-never'), '--portal-url', 'http://127.0.0.1:1', '--firewall-suffix', 'lab#2']), /--firewall-suffix is 1 to 64/);
+  assert.equal(fs.existsSync(path.join(os.tmpdir(), 'ffw-w7035-never')), false);
+  // The migration checks it first too, ahead of its usage and platform checks (no --root, so nothing else could run).
+  await assert.rejects(main(['migrate', '--firewall-suffix', 'lab#2']), /--firewall-suffix is 1 to 64/);
+});
+
+test('w7035: the uninstall goes on past a refused administrator step: a WARNING line, and it fails at the end', async () => {
+  const steps: ElevatedStep[] = [{ kind: 'firewall', args: ['-NoProfile'] }, { kind: 'revoke-key', file: WIN.adminKeysFile, blob: BLOB }];
+  const refused = await uninstallElevated(steps, WIN.root!, async () => {
+    throw new Error('the administrator step failed or was declined (1): FAILED: refused the administrator steps: step 1: not this code\'s own firewall.ps1');
+  });
+  assert.equal(refused.failed, true);
+  // The uninstall ends non-zero (5) for it, whatever the rest removes.
+  assert.equal(process.exitCode, 5);
+  process.exitCode = undefined;
+  assert.match(refused.text, /^WARNING: the administrator steps \(firewall, revoke-key\) did not run, and the uninstall goes on without them: .*refused the administrator steps/);
+  const seen: unknown[] = [];
+  const ok = await uninstallElevated(steps, WIN.root!, async (st, o) => {
+    seen.push(st, o);
+    return 'done';
+  });
+  assert.deepEqual(ok, { text: 'done', failed: false });
+  assert.equal(process.exitCode, undefined, 'a step batch that ran sets no exit code');
+  assert.deepEqual(seen, [steps, { root: WIN.root }]);
+  assert.deepEqual(await uninstallElevated([], WIN.root!, async () => assert.fail('no steps, no run')), { text: '', failed: false });
+});
+
+test('w7035: a Unity editor path with forward slashes reaches the firewall step in the form the check takes', () => {
+  const l = layoutOf('D:\\work\\ffw');
+  const unityOf = (editors: string[]) => {
+    const a = firewallArgs('add', l, 6, editors, 'test');
+    return a[a.indexOf('-UnityExe') + 1];
+  };
+  const slashed = 'C:/Program Files/Unity/Hub/Editor/6000.3.19f1/Editor/Unity.exe';
+  const unity = unityOf([slashed, 'D:\\Unity\\Editor\\Unity.exe']);
+  assert.equal(unity, 'C:\\Program Files\\Unity\\Hub\\Editor\\6000.3.19f1\\Editor\\Unity.exe;D:\\Unity\\Editor\\Unity.exe');
+  const i = FIREWALL.indexOf('-UnityExe');
+  const step = (u: string): ElevatedStep[] => [{ kind: 'firewall', args: [...FIREWALL.slice(0, i + 1), u, ...FIREWALL.slice(i + 2)] }];
+  assert.deepEqual(checkSteps(step(unity), WIN), []);
+  assert.equal(checkSteps(step(slashed), WIN).length, 1, 'the unnormalised form is what the check refuses');
+  // A UNC path is left as it is (the check still refuses it: an editor on a share is not taken).
+  for (const unc of ['\\\\server\\share\\Unity\\Editor\\Unity.exe', '//server/share/Unity/Editor/Unity.exe']) assert.equal(windowsPathForm(unc), unc);
+  // Only Windows drive paths are touched: a Mac editor path stays as it is.
+  assert.equal(unityOf(['/Applications/Unity/Hub/Editor/6000.3.19f1/Unity.app']), '/Applications/Unity/Hub/Editor/6000.3.19f1/Unity.app');
+});
+
+test('w6599: a read log task step passes with add and a SID, or remove alone; anything else is refused', () => {
+  const sid = 'S-1-5-21-111-222-333-1001';
+  assert.deepEqual(checkSteps([{ kind: 'read-log-task', action: 'add', sid }, { kind: 'read-log-task', action: 'remove' }], WIN), []);
+  const bad = checkSteps([{ kind: 'read-log-task', action: 'run', sid }, { kind: 'read-log-task', action: 'add', sid: 'S-1-5-21-1 & calc' }, { kind: 'read-log-task', action: 'remove', sid }, { kind: 'read-log-task', action: 'add', sid, args: ['x'] }, { kind: 'read-log-task', action: 'add', sid, source: 'F:\\x.cs' }], WIN);
+  assert.equal(bad.length, 5, bad.join('\n'));
+  assert.match(bad[0], /step 1: .*not add or remove/);
+  assert.match(bad[1], /step 2: .*not a SID/);
+  assert.match(bad[2], /step 3: .*removal takes no account/);
+  assert.match(bad[3], /step 4: .*only action and sid/);
+  assert.match(bad[4], /step 5: unknown field\(s\) source/);
+});
+
+test('w7075 finding 4: action and sid belong to the read log task alone', () => {
+  const ctx = { platform: 'win32' as NodeJS.Platform, adminKeysFile: 'C:\\ProgramData\\ssh\\administrators_authorized_keys', firewallScript: 'x', devDriveScript: 'y' };
+  const p = checkSteps([{ kind: 'revoke-key', file: ctx.adminKeysFile, blob: 'AAAAC3NzaC1lZDI1NTE5AAAAIA', sid: 'S-1-5-18', action: 'add' } as never], ctx);
+  assert.ok(p.some((x) => /unknown field\(s\) sid, action|unknown field\(s\) action, sid/.test(x)), p.join('; '));
 });

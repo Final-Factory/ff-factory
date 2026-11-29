@@ -23,7 +23,7 @@ import { isLink } from '../server/fsLink.ts';
 /** The seeds of the cloned caches, under `<root>/cache` ('/'-separated). */
 export const SHARED_SEED_DIRS = ['uv', 'pip', 'npm', 'nuget/packages', 'upm', 'dotnet', 'ms-playwright'] as const;
 /** The tools children the lock keeps from workers on every OS (lowIntegrity.ts MEDIUM_TOOLS, checked equal by its test). */
-export const SHARED_LOCK_TOOLS = ['node', 'low', 'unity-low', 'uv', 'gh'] as const;
+export const SHARED_LOCK_TOOLS = ['node', 'low', 'unity-low', 'uv', 'gh', 'python'] as const;
 /**
  * The cache children workers write under the lock (machine/sharedCaches.ts workerToolCacheEnv, workerUvToolDir and the
  * rest; slotCaches.ts slotCacheDir). On Windows `cache` turns Medium, so a missing one could no longer be made by a worker:

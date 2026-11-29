@@ -31,7 +31,7 @@ import type { AttachmentRef, BenchLock, FfuSlotsReport, BenchPriority, BenchQueu
  * field of a switch or unity message and act on the main clone, so the portal never sends one to it.
  * 6: the portal's own host as a machine (docs/beast-machine.md): the `adopt` and `release` sandbox ops (a worktree
  * that already exists is taken into the pool, or dropped from it, without touching the folder), and the pool
- * settings' `maxAgents`, `librarySeed`, `librarySeedCopy`, `librarySeedGB`, `belowNormal` and `protectedPaths` (and, w5614, `slotRepos`, which an older daemon ignores: it makes worktrees; w6411, `commitCheck`, which an older daemon ignores: it has no commit check).
+ * settings' `maxAgents`, `librarySeed`, `librarySeedCopy`, `librarySeedGB`, `belowNormal` and `protectedPaths` (and, w5614, `slotRepos`, which an older daemon ignores: it makes worktrees; w6411, `commitCheck`, which an older daemon ignores: it has no commit check; w7026, `playerMaxFps`, which an older daemon ignores: its timed legs run uncapped; w7026, `playerRefusedArgs`, which an older daemon ignores: it does not check a leg's flags, the portal does).
  * 7: attachments (docs/attachments.md): `attachments` on `send`, which the daemon fetches into the place's Inbox
  * (GET /machine/attachments/<id> with its token) before the message goes to the agent, and the `fetch_attachment` tool.
  * A protocol-6 daemon would drop them, so the portal never sends it any.
@@ -161,6 +161,8 @@ export interface LinkUpdateFlags {
   hostRestage?: 'warn' | 'on';
   /** The long-run route (w6367, machine/longRuns.ts), off, warn or on, any OS: daemon.json `longRuns`; unset: carried. A daemon that predates it ignores it. */
   longRuns?: 'off' | 'warn' | 'on';
+  /** w7013: daemon.json `runnerEnvHeal` (machine/runnerHeal.ts), off, warn or enforce, any OS; unset: carried. A daemon that predates it ignores it. */
+  runnerEnvHeal?: 'off' | 'warn' | 'enforce';
   /** w6378: daemon.json `liveRunGuard`, off or warn (the default): whether a sandbox trim, release or delete logs a WARNING when a run of its worker still lives; any OS; unset: carried. A daemon that predates it ignores it. */
   liveRunGuard?: 'off' | 'warn';
   /** w6599: daemon.json `readLog`, off or warn (the default): the worker read log, which records what workers open outside the work folder and refuses nothing; Windows only; unset: carried. A daemon that predates it ignores it. */
@@ -482,6 +484,8 @@ export type FromDaemon =
       /** It runs timed runs on a play-only machine (w1946, `timed_run`), and the ones it holds now, running first. An older portal ignores both. */
       timedRuns?: boolean;
       timedActive?: string[];
+      /** w7026: when the computer booted (os.uptime): a timed run it was playing before then went down with the machine. An older portal ignores it. */
+      bootedAt?: string;
       /** It runs the urgent lane's Steam check and upload itself (w5551, `steam_upload`). An older portal ignores it. */
       steamUpload?: boolean;
       /** It runs steam_upload's `install` (w5640). */
@@ -519,6 +523,8 @@ export type FromDaemon =
   | { type: 'worker_fence'; fence: WorkerFenceReport }
   /** w7002: its machine config report again (as the hello's info.machineConfig), once its trust check is done; w7038: and when it changed since the last one sent. */
   | { type: 'machine_config'; machineConfig: MachineConfigReport }
+  /** w7093: its baseline again (as the hello's info.baseline), when a late helper read finished and every hour. */
+  | { type: 'baseline'; baseline: unknown }
   /** The session's current record (the daemon's AgentSession changed it). */
   | { type: 'session'; info: SessionInfo; live: boolean }
   | { type: 'event'; sessionId: string; event: TranscriptEvent }

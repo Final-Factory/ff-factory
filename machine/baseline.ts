@@ -10,6 +10,7 @@ import { agentNodeExe, agentNodePathDir } from '../server/agentNode.ts';
 import { pinnedGh, pinnedUv } from './sharedCaches.ts';
 import { featureFlags, versionOf, type MachineBaseline, type ToolSource } from '../shared/machineBaseline.ts';
 import { pythonExe } from './benchQueue.ts';
+import { pinnedAgentPython } from '../server/agentPython.ts';
 import { trustedPython } from './evidenceGate.ts';
 import { readHelperBaseline, readUnixHelpers } from './helperBaseline.ts';
 import { installHasSsh, installHelpersOf } from './installSsh.ts';
@@ -31,6 +32,37 @@ export function agentClaude(configured: string | undefined, platform: NodeJS.Pla
   } catch {
     return 'claude';
   }
+}
+
+/**
+ * w7004 step 5: the pinned claude, the Agent SDK's own binary for this OS (`@anthropic-ai/claude-agent-sdk-<os>-<arch>`),
+ * which package-lock.json fixes by version and hash and the installer's and updater's `npm ci` place (PINNED_TOOLS claude;
+ * a test keeps the pin equal to the SDK's claudeCodeVersion). The one when it is a file; else undefined, and `why` says
+ * why. Never throws.
+ */
+export function pinnedClaude(
+  platform: NodeJS.Platform = process.platform,
+  arch: string = process.arch,
+  d: { resolve?: (id: string) => string; isFile?: (p: string) => boolean; why?: (why: string) => void } = {},
+): string | undefined {
+  const id = `@anthropic-ai/claude-agent-sdk-${platform}-${arch}`;
+  let exe: string;
+  try {
+    exe = path.join(path.dirname((d.resolve ?? createRequire(import.meta.url).resolve)(`${id}/package.json`)), platform === 'win32' ? 'claude.exe' : 'claude');
+  } catch {
+    d.why?.(`no ${id} installed`);
+    return undefined;
+  }
+  const isFile = d.isFile ?? ((p: string) => {
+    try {
+      return fs.statSync(p, { throwIfNoEntry: false })?.isFile() === true;
+    } catch {
+      return false;
+    }
+  });
+  if (isFile(exe)) return exe;
+  d.why?.(`no file at ${exe}`);
+  return undefined;
 }
 
 /** The baseline's python when the daemon has no trusted one and only a Microsoft Store alias was found (w6899). */
@@ -55,9 +87,20 @@ export function toolCommands(o: { root?: string; appDir?: string; claude?: strin
     // w7004 step 4: the pinned gh agents and the daemon run, once it is placed (sharedCaches.ts pinnedGh), else PATH's.
     gh: [(o.root || o.appDir ? pinnedGh(o.root, o.appDir ?? '', platform, { isFile: (p) => exists(p) }) : undefined) ?? 'gh', ['--version']],
     python: o.appDir ? daemonPythonCommand(o.appDir, o.root, platform, o.env ?? process.env, o.exists) : [pythonExe(o.env ?? process.env, platform), ['--version']],
+    // w7004 step 6: the python agents run, the pinned one once it is placed (server/agentPython.ts pinnedAgentPython), else
+    // PATH's by its absolute path; a Microsoft Store alias is never run (it opens the Store), and its value says so.
+    agentPython: agentPythonCommand(o.root, o.appDir, platform, o.env ?? process.env, exists),
     // w7004 step 3b: the pinned uv agents and the daemon run, once its stamp checks (sharedCaches.ts pinnedUv), else PATH's.
     uv: [(o.root || o.appDir ? pinnedUv(o.root, o.appDir ?? '', platform, { isFile: (p) => exists(p) })?.uv : undefined) ?? 'uv', ['--version']],
   };
+}
+
+function agentPythonCommand(root: string | undefined, appDir: string | undefined, platform: NodeJS.Platform, env: NodeJS.ProcessEnv, exists: (p: string) => boolean): [string, string[]] {
+  const dir = root || appDir ? pinnedAgentPython(root, appDir ?? '', platform, { isFile: (p) => exists(p) }) : undefined;
+  if (dir) return [platform === 'win32' ? path.win32.join(dir, 'python.exe') : path.posix.join(dir, 'python3'), ['--version']];
+  const found = resolveTool(pythonExe(env, platform), env, platform, exists);
+  if (!found) return ['', ['missing']];
+  return platform === 'win32' && /[\\/]Microsoft[\\/]WindowsApps[\\/]/i.test(found) ? ['', [STORE_ALIAS_ONLY]] : [found, ['--version']];
 }
 
 function daemonPythonCommand(appDir: string, root: string | undefined, platform: NodeJS.Platform, env: NodeJS.ProcessEnv, exists?: (p: string) => boolean): [string, string[]] {
@@ -152,6 +195,11 @@ export async function helperFlagsFor(read: () => Promise<Record<string, string>>
   return got ?? lastHelpers ?? { ...HELPERS_PENDING };
 }
 
+/** w7093: the helper read still running after a hello answered without it (late, pending or the last read's), else undefined. */
+export function helperReadInFlight(): Promise<Record<string, string>> | undefined {
+  return helperRead;
+}
+
 /** For tests: forget the helper read in flight and the last one. */
 export function resetHelperFlags(): void {
   helperRead = undefined;
@@ -159,9 +207,10 @@ export function resetHelperFlags(): void {
 }
 
 /** Runs each tool's --version (in parallel, 15 s each) and reads the daemon's feature keys and the install's helpers. */
-export async function probeBaseline(o: { run: ProbeRun; cfg: Record<string, unknown>; root?: string; appDir?: string; home?: string; claude?: string; platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; exists?: (p: string) => boolean; ps?: (script: string) => Promise<string>; helperWaitMs?: number; daemonExe?: string }): Promise<MachineBaseline> {
+export async function probeBaseline(o: { run: ProbeRun; cfg: Record<string, unknown>; root?: string; appDir?: string; home?: string; claude?: string; platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; exists?: (p: string) => boolean; ps?: (script: string) => Promise<string>; helperWaitMs?: number; daemonExe?: string; helpers?: Record<string, string> }): Promise<MachineBaseline> {
   const cmds = toolCommands(o);
-  const helpers = helperFlagsFor(() => installFlags(o.root, o.platform ?? process.platform, o.ps ?? localPs, o.env), o.helperWaitMs ?? 15_000);
+  // w7093 review: `helpers`, a helper read already finished (the late one a hello went without), is taken as it is, not read again.
+  const helpers = o.helpers ? Promise.resolve(o.helpers) : helperFlagsFor(() => installFlags(o.root, o.platform ?? process.platform, o.ps ?? localPs, o.env), o.helperWaitMs ?? 15_000);
   const entries = await Promise.all(
     Object.entries(cmds).map(async ([name, [cmd, args]]) => {
       // No command: the tool is known missing without running anything, and its one argument says how (daemonPythonCommand).

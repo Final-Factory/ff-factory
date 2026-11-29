@@ -1835,14 +1835,20 @@ takes such work".
   so once and tries again after `LIGHT_RETRY_MS` (6 h). A game sandbox is never deleted or recreated by any of this.
 - **Workers that left a folder id (w6993).** A folder id is reused (the first free one), and the store keeps every worker
   it ever had under that id: lothdesktop/agent2's sweep line on 2026-11-29 named 19. A worker released from an earlier
-  folder of the id (`placeReleased`; a worker placed in a folder has it cleared) left it, but under today's rule its
-  reopened work still keeps the current folder from being deleted. `lightSweepLeft` (set_app_config, owner-only, read
-  live) decides:
-  - `"warn"` (unset) keeps today's rule. It journals, once per folder, `place again: would delete the light agent
-    folder <machine>/<id> (lightSweepLeft "warn", w6993): only workers that left it hold it: <ids>`.
-  - `"on"` deletes such a folder. The daemon's unpushed-work refusal still applies. A left worker that is live, not
-    stopped, asking, or has a check-in or queued message ahead still holds the folder (`leftLightFolder`).
-  - `"off"` is today's rule without the line: the recovery switch.
+  folder of the id (`placeReleased`; a worker placed in a folder has it cleared) left it. Its reopened work resumes in a
+  new folder (seat(), toLight), never in a folder being deleted or one made after it left (`madeAfter`). `lightSweepLeft`
+  (set_app_config, owner-only, read live) decides:
+  - `"on"` (unset, since w7077) deletes such a folder. The daemon's unpushed-work refusal still applies. A left worker
+    that is live, not stopped, asking, or has a check-in or queued message ahead still holds the folder
+    (`leftLightFolder`). The deletes are journalled as `deleting the light agent folder <machine>/<id>: ... or left it
+    earlier with work open elsewhere (<ids>; lightSweepLeft "on", w6993)`.
+  - `"warn"` keeps the folder and journals, once per folder, `place again: would delete the light agent folder
+    <machine>/<id> (lightSweepLeft "warn", w6993): only workers that left it hold it: <ids>`. It is the way back:
+    an owner sets it with set_app_config, nobody at the machine. A value the portal does not know reads as `"warn"`.
+  - `"off"` keeps the folder with no line.
+  - Warn mode ran from 19:05Z to the w7077 merge on 2026-11-29 and journalled no folder at all. In that hour the sweep
+    deleted over 20 folders by the rule above it (every worker stopped with its work over): a folder held only by
+    workers that left it is rare.
 
   A released worker resumes in its own folder (`seat`) only while it is the folder it left: never one the sweep is
   deleting (`dropping`), whose files would go with it, and never one made after the worker was released
@@ -2184,6 +2190,22 @@ functionality needed"), it takes one named operation and nothing else:
    repo's `scripts/bench/probe_ab_win.sh` leg with its fixed arguments (`legArgs`: solo, the save, the perf probe after the
    settle, quit after the dwell, and vsync and the frame cap held off through `-ffFeelProbe -ffFeelVsync 0 -ffFeelFps -1` as
    probe_ab_win.sh does unless CAPPED=1, w6744; a variant that passes its own `-ffFeelVsync 1` measures capped).
+   A machine setting, `playerMaxFps` (w7026; add_machine and, since w7114, ops_worker machine_update `player_max_fps`, 30 to 1000, 0 clears it,
+   machine.json's `portal.playerMaxFps`; unset: no cap), caps every player its daemon starts for a leg: the daemon ends the
+   arguments with `-ffFeelFps <cap>`, after the variant's own (the game takes the last), or with the variant's own fps when
+   that is positive and lower. It is for a computer that powers off under uncapped legs (LothLaptop, 2 to 4 minutes into
+   a leg). The leg's `launch.txt`, the run's `contention.txt` and log, and the last line of `summary.tsv` then say "frame
+   rate capped at N by this machine's playerMaxFps (w7026)", and the leg's `fpsCap` carries N. The cap reaches the
+   daemon in the pool settings (`playerMaxFps`); an older daemon ignores it and plays uncapped.
+   A second machine setting, `playerRefusedArgs` (w7026; add_machine and, since w7114, ops_worker machine_update `player_refused_args`, which writes the record only and runs no update, up to 16 flags
+   of up to 64 characters each, each starting with "-"; `[]` clears it; machine.json's `portal.playerRefusedArgs`), lists
+   launch flags this computer never starts a player with. LothLaptop powered off hard three times, each on a leg started
+   with `-force-device-index 1` (its Radeon iGPU); its config sets `["-force-device-index"]`. The portal refuses a
+   `timed_run` whose variant holds a refused flag (a token compared case-insensitively and whole, so `-force-device-index=1`
+   is not one) when it is named for that computer, and never picks that computer for it by default or when it moves a run
+   (`refusedVariantText`); the message names the computer, the flag and w7026 and says to place the run on another computer.
+   The daemon checks again before each leg (`TimedRunner`, for an older portal) and fails the leg and its run with the same
+   message. Both flags and the cap work alike on Windows, macOS and Linux.
    Before a leg it waits up to 2 minutes for the rest of the machine to drop below 25% CPU, and it samples the CPU every 2 s during the leg. A leg that runs past its bound is ended. A leg during which a person used the
    computer (the tray's last input) carries a note. The legs run in probe_ab_win.sh's order, flipped on even rounds. The daemon's
    own clean-up waits while a run plays.

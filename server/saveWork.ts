@@ -1,7 +1,10 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { run } from './proc.ts';
-import { clearStaleIndexLock, gitFailure, STATUS_TIMEOUT_MS } from './staleGitLock.ts';
+import { checkoutPin, type CheckoutPin } from './checkoutPin.ts';
+import { clearStaleIndexLock, clearStaleLockIn, gitFailure, STATUS_TIMEOUT_MS } from './staleGitLock.ts';
 import { parseStatus } from './gitStatus.ts';
 import { fontAtlasNoise, mayBeDynamicFont, noiseFiles } from './editorNoise.ts';
 import { guardRemote } from './remoteGuard.ts';
@@ -93,9 +96,30 @@ export interface SaveResult {
   notes: string[];
 }
 
+/**
+ * w7089: the pin of the checkout a save or a record runs in (server/checkoutPin.ts): every git call of it runs with its
+ * GIT_WORK_TREE (and, on a normal layout, GIT_DIR and GIT_COMMON_DIR), never with the work tree or git folder the checkout's
+ * own config or `.git` file names.
+ */
+const PIN = new AsyncLocalStorage<{ dir: string; pin: CheckoutPin }>();
+
+/** The repository a sandbox is a worktree of, and the object folders it may borrow from (a slot repo's alternates). */
+export interface SaveLayout {
+  commonDir?: string;
+  stores?: string[];
+}
+
+/** Run `fn` with `dir`'s git calls pinned to its own work tree and git folder (w7089). */
+export function withCheckoutPin<T>(dir: string, layout: SaveLayout, fn: (pin: CheckoutPin) => Promise<T>): Promise<T> {
+  const pin = checkoutPin({ dir, ...(layout.commonDir ? { commonDir: layout.commonDir } : {}) }, layout.stores);
+  return PIN.run({ dir, pin }, () => fn(pin));
+}
+
 /** `net`: the environment of a push or fetch (w868: a person's GitHub token from the vault), over ENV. */
 async function git(dir: string, args: string[], timeoutMs = 120_000, net?: NodeJS.ProcessEnv) {
-  return run('git', ['-C', dir, ...args], { timeoutMs, env: net ? { ...ENV, ...net } : ENV });
+  const p = PIN.getStore();
+  const pin = p && p.dir === dir ? p.pin.env : undefined;
+  return run('git', ['-C', dir, ...args], { timeoutMs, env: { ...ENV, ...pin, ...net } });
 }
 
 async function must(dir: string, args: string[], what: string, timeoutMs?: number, net?: NodeJS.ProcessEnv) {
@@ -123,7 +147,8 @@ async function foreignPath(dir: string): Promise<string> {
 }
 
 /** Record the untracked files in `dir` as not `branch`'s worker's, just after the sandbox was switched to it; returns them. */
-export async function recordForeign(dir: string, branch: string): Promise<string[]> {
+export async function recordForeign(dir: string, branch: string, layout?: SaveLayout): Promise<string[]> {
+  if (layout && !PIN.getStore()) return withCheckoutPin(dir, layout, () => recordForeign(dir, branch));
   const files = await untrackedFiles(dir);
   const at = await foreignPath(dir);
   if (files.length) fs.writeFileSync(at, JSON.stringify({ branch, files }));
@@ -197,10 +222,24 @@ export const savedBranch = (branch: string, sha: string) => `ff-saved/${branch}-
  * remote-tracking ref, so the next switch away finds nothing unpushed and does not push the branch either, and the PR's
  * head stays where CI runs it. The worker pushes it with its next push, or drops it.
  */
-export async function saveWork(opts: { dir: string; branch: string; message: string; limits?: typeof SAVE_LIMITS; env?: NodeJS.ProcessEnv; holdPush?: string }): Promise<SaveResult> {
+export async function saveWork(opts: { dir: string; branch: string; message: string; limits?: typeof SAVE_LIMITS; env?: NodeJS.ProcessEnv; holdPush?: string } & SaveLayout): Promise<SaveResult> {
+  // w7089 (the warn stage): a layout the pin does not know is said, in the notes or the refusal, and the save goes on.
+  return withCheckoutPin(opts.dir, opts, async (pin) => {
+    try {
+      const res = await savePinned(opts, pin);
+      if (pin.warning) res.notes.unshift(pin.warning);
+      return res;
+    } catch (e) {
+      if (pin.warning && e instanceof Error) e.message += ` (${pin.warning})`;
+      throw e;
+    }
+  });
+}
+
+async function savePinned(opts: { dir: string; branch: string; message: string; limits?: typeof SAVE_LIMITS; env?: NodeJS.ProcessEnv; holdPush?: string }, pin: CheckoutPin): Promise<SaveResult> {
   const { dir, branch } = opts;
-  // w6432: a lock a crashed git left would fail the add below, and every retry the same.
-  const unlocked = await clearStaleIndexLock(dir);
+  // w6432: a lock a crashed git left would fail the add below, and every retry the same. w7089: looked for in the pinned git folder.
+  const unlocked = pin.gitDir ? clearStaleLockIn(pin.gitDir, Date.now()) : await clearStaleIndexLock(dir);
   const st = parseStatus(await must(dir, ['status', '--porcelain=v2', '--branch'], 'git status', STATUS_TIMEOUT_MS));
   if (st.branch !== branch) throw new Error(`the sandbox is on ${st.branch}, not the worker's branch ${branch}: nothing was saved`);
   if (SHARED.test(branch)) throw new Error(`its work is on ${branch}, a shared branch: committing there is a decision for a person`);
@@ -220,9 +259,15 @@ export async function saveWork(opts: { dir: string; branch: string; message: str
   }, `the save's push in ${dir}`);
   const specs = ['.', ...(await skipSpecs(dir)), ...left.map((f) => `:(exclude,literal)${f}`)];
   // From a file: another worker's leftovers can be hundreds of paths, past Windows' command line.
-  const specFile = path.join(path.dirname(await foreignPath(dir)), 'ff-save-pathspec');
-  fs.writeFileSync(specFile, specs.join('\0'));
-  await must(dir, ['add', '-A', `--pathspec-from-file=${specFile}`, '--pathspec-file-nul'], 'git add');
+  // w7089: in the daemon's own temp folder, not in a git folder a worker's `.git` file may have named.
+  const specDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-save-'));
+  const specFile = path.join(specDir, 'ff-save-pathspec');
+  try {
+    fs.writeFileSync(specFile, specs.join('\0'));
+    await must(dir, ['add', '-A', `--pathspec-from-file=${specFile}`, '--pathspec-file-nul'], 'git add');
+  } finally {
+    fs.rmSync(specDir, { recursive: true, force: true });
+  }
   const files = (await must(dir, ['diff', '--cached', '--name-only', '-z'], 'listing what is saved')).split('\0').filter(Boolean).length;
   if (!files) return { files: 0, pushed: false, notes: [...noise, restored.length || left.length ? 'nothing else to save' : `nothing to save (build output in ${SAVE_SKIPS.join(' or ')} stays, uncommitted)`] };
   await must(dir, [...(await saveIdentityArgs(dir)), 'commit', '-q', '--no-verify', '-m', opts.message], 'git commit');

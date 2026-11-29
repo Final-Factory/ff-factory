@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { gitExecFileSync } from './safeGit.ts';
+import { keepIdleConnections } from './httpKeepAlive.ts';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { HOST_ROLES, FINAL_FACTORY_PRODUCT_NAME, brandName, configPath, loadConfig, productName, projectOf, projectView, machineActivityPause, machinePersonPlay, machineCleanupSettings, pruneRetiredConfig, publicIdentityOf, retiredKeysLine, ROOT } from './config.ts';
 import { migrateConfig, retireOldTokenFile, secretsDirOf } from './configMigration.ts';
@@ -25,7 +26,7 @@ import { MaxManager } from './max.ts';
 import { IntakeManager } from './intake.ts';
 import { BugThreadWatch } from './bugThreads.ts';
 import { FfboxBugThreads } from './ffboxBugThreads.ts';
-import { setAppConfig, toggleNightly } from './appConfig.ts';
+import { setAppConfig, setMachineAppConfigFields, toggleNightly } from './appConfig.ts';
 import { LedgerSweep, slugOf } from './ledgerSweep.ts';
 import { AutoDeploy, ghAutoDeploy, heldLine, sameCommit, type BatchPr } from './autoDeploy.ts';
 import { DEPLOY_NOTICE_LIMITS, DeployNotice, prsInRelease } from './deployNotice.ts';
@@ -459,16 +460,7 @@ machines.activityFor = (id) => machineActivityPause(cfg, id);
 machines.personPlayFor = (id) => machinePersonPlay(cfg, id);
 // w7002: an enforcing machine's config file's personPlay, activityPause or cleanup, field by field (every machine's
 // cleanup.staleOutput stays the portal's).
-machines.setMachineAppConfig = (id, key, value) => {
-  // Only the fields that differ become this machine's own: the rest still follow a change made for every machine (w7002
-  // review 4).
-  const was = (key === 'personPlay' ? machinePersonPlay(cfg, id) : key === 'activityPause' ? machineActivityPause(cfg, id) : machineCleanupSettings(cfg, id)) as unknown as Record<string, unknown>;
-  for (const [field, v] of Object.entries(value)) {
-    if (key === 'cleanup' && field === 'staleOutput') continue;
-    if (JSON.stringify(was[field]) === JSON.stringify(v)) continue;
-    setAppConfig(configPath(), cfg, `machines.${key}.${field}` as Parameters<typeof setAppConfig>[2], v, { machine: id });
-  }
-};
+machines.setMachineAppConfig = (id, key, value) => setMachineAppConfigFields(configPath(), cfg, id, key, value);
 /** Set machine `id`'s activity pause in config (its own entry) and log who did; the caller pushes it to the daemon. */
 function setActivityPause(id: string, a: { enabled?: boolean; idleMinutes?: number }, by: string) {
   const was = machineActivityPause(cfg, id);
@@ -683,7 +675,7 @@ setInterval(() => {
 }, 60_000).unref();
 // w1996: a computer timing another worker's run hosts more than its own worker, so its bench queue keeps the turn limits
 machines.timedRunsOn = (id) => timedRuns.runsOn(id).length;
-machines.timedHello = (id, active) => timedRuns.onHello(id, active);
+machines.timedHello = (id, active, bootedAt) => timedRuns.onHello(id, active, bootedAt);
 machines.timedReport = (id, msg) => timedRuns.onReport(id, msg);
 // The nightly lab's fixtures for workers on any computer (w3939): the portal's attachment store caches them, copied from the
 // computer that holds them (lothdesktop) when asked, and when its daemon says hello.
@@ -3097,6 +3089,9 @@ setInterval(refreshSystem, 5000);
 
 wss.on('error', (e) => console.warn('websocket server error:', e.message));
 server.on('clientError', (_e, socket) => socket.destroy());
+// Idle connections outlast Tailscale serve's (90 s), so the portal never closes one under a request it sent: a POST
+// written as the portal closed one was reset, and the proxy answered 502 (w7098, server/httpKeepAlive.ts).
+keepIdleConnections(server);
 // Failing to listen (port taken) is fatal, not something to "keep running" through: exit, and let
 // the supervisor retry, instead of idling as a server that serves nothing.
 server.on('error', (e) => {

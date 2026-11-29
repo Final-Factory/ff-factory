@@ -48,6 +48,7 @@ export const FEATURE_KEYS = [
   'ciHookRefresh',
   'licenseClientHeal',
   'runnerEnvHeal',
+  'runnerPlace',
   'pathFence',
   'storeLock',
   'sharedLock',
@@ -64,6 +65,7 @@ export const FEATURE_KEYS = [
   'freezeWatch',
   'unityMcpScopedHome',
   'pinnedPortalHosts',
+  'pinnedClaude',
 ] as const;
 
 /**
@@ -84,7 +86,7 @@ export const NON_FEATURE_KEYS = [
 const ON_OFF_KEYS: ReadonlySet<string> = new Set(['sandboxCacheTrim']);
 
 /** The tools a daemon reports, in the order list_machines shows them. */
-export const BASELINE_TOOLS = ['daemonNode', 'agentNode', 'claude', 'git', 'bash', 'gh', 'python', 'uv'] as const;
+export const BASELINE_TOOLS = ['daemonNode', 'agentNode', 'claude', 'git', 'bash', 'gh', 'python', 'agentPython', 'uv'] as const;
 
 const MAX_VALUE = 160;
 
@@ -170,12 +172,13 @@ export function baselineDrift(machines: BaselineMachine[]): Map<MachinePlatform,
  * The version each OS's tools are pinned to in this repo, which the installer and every update place in the root (w7004;
  * lothsahn, 2026-11-29: "Dependencies that the workers use like python and UV and such should be installed and updated
  * by the installer"): the daemon's and the agents' node (`AGENT_NODE`, server/agentNode.ts; FF_NODE_VERSION in
- * scripts/worker/tools.sh), the daemon's python (`DAEMON_PYTHON`, server/daemonPythonPin.ts; FF_PYTHON_VERSION), the
+ * scripts/worker/tools.sh), the daemon's python (`DAEMON_PYTHON`, server/daemonPythonPin.ts; FF_PYTHON_VERSION) and the agents' (`agentPython`, the same
+ * version, server/agentPython.ts, w7004 step 6), the
  * agents' git on Windows (`AGENT_GIT`, server/agentGit.ts) and claude, the Agent SDK's own binary that package-lock.json
  * fixes. Tests keep each equal to its source. A tool with no pin here (gh, uv; git and bash on a Mac or Linux) is
  * compared with its peers only (`baselineDrift`).
  */
-const UNIX_PINS = { daemonNode: '24.22.1', agentNode: '24.22.1', python: '3.13.17', claude: '2.1.323' };
+const UNIX_PINS = { daemonNode: '24.22.1', agentNode: '24.22.1', python: '3.13.17', agentPython: '3.13.17', claude: '2.1.323' };
 export const PINNED_TOOLS: Record<MachinePlatform, Record<string, string>> = {
   win32: { ...UNIX_PINS, git: '2.56.1.windows.1' },
   darwin: UNIX_PINS,
@@ -188,9 +191,9 @@ export const PINNED_TOOLS: Record<MachinePlatform, Record<string, string>> = {
  * the system.
  */
 export const ROOT_TOOLS: Record<MachinePlatform, readonly string[]> = {
-  win32: ['daemonNode', 'agentNode', 'claude', 'git', 'bash', 'gh', 'python', 'uv'],
-  darwin: ['daemonNode', 'agentNode', 'claude', 'gh', 'python', 'uv'],
-  linux: ['daemonNode', 'agentNode', 'claude', 'gh', 'python', 'uv'],
+  win32: ['daemonNode', 'agentNode', 'claude', 'git', 'bash', 'gh', 'python', 'agentPython', 'uv'],
+  darwin: ['daemonNode', 'agentNode', 'claude', 'gh', 'python', 'agentPython', 'uv'],
+  linux: ['daemonNode', 'agentNode', 'claude', 'gh', 'python', 'agentPython', 'uv'],
 };
 
 /** Where a tool's executable is (w7004): in the root or the daemon's folder, the user's profile, or elsewhere. */

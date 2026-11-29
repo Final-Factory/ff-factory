@@ -84,6 +84,13 @@ nobody verified. `machine_update` writes it in itself ([worker-install.md](worke
 
 An update needs no new credential: never `fffctl credential issue` for one (issuing cuts the running daemon off).
 
+**A Windows heal after a declined prompt needs the ssh update, not `machine_update`** (w6948, 2026-11-29). `machine_update`
+goes over the daemon's own link whenever it has one (`server/machineRollout.ts` `viaLink`), and that run is not elevated. Once
+the heal's desktop prompt was declined or got no answer (error 1223), such an update skips the heal until something new is off
+(`scripts/worker/helperAsks.ts`, `<root>/helper-heal.json`): w7062's two link updates left BEAST's and LothDesktop's slot and
+editor rules open to any address. Run the installer update over ssh as above: an administrator's ssh session is elevated, so
+it makes the rules with no prompt and clears the record (8d8b80ba, exit 0 on both).
+
 ### Updating and re-running a machine's installer (w855)
 
 **This is the worker's job, never a person's** (lothsahn, 2026-10-10: "don't ask ben to run installers.  Update your

@@ -27,6 +27,7 @@
  */
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -128,7 +129,25 @@ const portalUrl = `http://127.0.0.1:${port}`;
 const driver = `http://127.0.0.1:${port + 1}`;
 const credential = fs.readFileSync(path.join(scratch, 'portal', 'credential.txt'), 'utf8').trim();
 const linkState = async () => (await (await fetch(`${driver}/link`)).json()) as { canLink: boolean; online: boolean; daemon: string | null };
-const link = async (action: string, flags?: Record<string, number>) => (await (await fetch(`${driver}/link`, { method: 'POST', body: JSON.stringify({ action, flags }) })).json()) as { ok: boolean; error?: string; report?: { ok: boolean; rollback?: string; note?: string; before?: string; after?: string; log: string } };
+// Not fetch: its 300 s wait for the answer's headers is shorter than an update whose daemon never comes back (the job waits
+// for it, then puts B back: 268 s on a green windows-latest run, run 46309899502), so a slower install crashed the test with
+// HeadersTimeoutError and none of its logs (w7004 step 6, run 46310261712). The driver answers when the job does.
+const postLink = (body: string) =>
+  new Promise<string>((resolve, reject) => {
+    const req = http.request(`${driver}/link`, { method: 'POST', timeout: 20 * 60_000 }, (res) => {
+      let out = '';
+      res.setEncoding('utf8');
+      res.on('data', (c: string) => (out += c));
+      res.on('end', () => resolve(out));
+      res.on('error', reject);
+    });
+    req.on('timeout', () => req.destroy(new Error('the test portal did not answer a link action in 20 min')));
+    req.on('error', reject);
+    req.end(body);
+  });
+/** The pinned tools' lines of an update's report, with how long each took (w7004 step 6), printed whatever the result. */
+const toolLines = (what: string, log?: string) => console.log(`${what}: ${(log ?? '').split(/\r?\n/).filter((x) => /Agents' python|Agent uv|Agent gh/.test(x)).join(' | ') || '(no pinned-tool lines)'}`);
+const link = async (action: string, flags?: Record<string, number>) => JSON.parse(await postLink(JSON.stringify({ action, flags }))) as { ok: boolean; error?: string; report?: { ok: boolean; rollback?: string; note?: string; before?: string; after?: string; log: string } };
 const waitFor = async (what: string, cond: () => Promise<boolean>, ms = 120_000) => {
   const end = Date.now() + ms;
   while (Date.now() < end) {
@@ -187,6 +206,7 @@ try {
   // 2. An update to the portal's commit (B), over the link.
   const before = connects();
   const up = await link('update');
+  toolLines('the update to B', up.report?.log);
   check(up.ok && !!up.report?.ok, 'an update to B over the link', up.error ?? up.report?.note ?? '');
   check(version().startsWith(short(B)), "the daemon's code is B", version());
   check(await waitFor('the portal to see B', async () => (await linkState()).daemon?.startsWith(short(B)) === true, 60_000), 'the portal sees the daemon online on B');
@@ -216,6 +236,7 @@ try {
   check(version().startsWith(short(B)), "the daemon's code is still B after the refusal", version());
   git(P, 'branch', '-f', 'main', C);
   const bad = await link('update');
+  toolLines('the update to C', bad.report?.log);
   check(bad.ok && bad.report?.ok === false, 'an update to C, whose daemon never comes back, is reported failed', bad.error ?? '');
   check(bad.report?.rollback === 'ok', 'its job put B back by itself', bad.report?.note ?? '');
   check(version().startsWith(short(B)), "the daemon's code is B again", version());
