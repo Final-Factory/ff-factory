@@ -12,7 +12,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { gitOffThread } from '../server/safeGit.ts';
-import { DAEMON_PYTHON_FOLDER } from '../server/daemonPythonPin.ts';
+import { daemonOwnPythonPath } from '../server/daemonPythonPin.ts';
 
 type PlatformPath = typeof path.posix;
 
@@ -286,14 +286,14 @@ export function trustedPython(o: {
   const exists = o.exists ?? isFileOnDisk;
   if (!host.FF_PYTHON) {
     // w6899 (Windows), w6923 (Mac and Linux: tools.sh places python-build-standalone's build there).
-    const own = platform === 'win32' ? P.join(o.appDir, DAEMON_PYTHON_FOLDER, 'python.exe') : P.join(o.appDir, DAEMON_PYTHON_FOLDER, 'bin', 'python3');
+    const own = daemonOwnPythonPath(o.appDir, platform, P.join);
     if (exists(own)) return { python: own, env };
   }
   const skipped: string[] = [];
   const python = resolveTrusted(want, env[pathKey]!, P, exists, env.PATHEXT ?? host.PATHEXT, skipped, o.there);
   if (!python) {
     const alias = skipped.length ? ` (skipped ${skipped.join(', ')}: a Microsoft Store app execution alias, not a Python)` : '';
-    const own = !host.FF_PYTHON ? `; the daemon's own ${platform === 'win32' ? P.join(o.appDir, DAEMON_PYTHON_FOLDER, 'python.exe') : P.join(o.appDir, DAEMON_PYTHON_FOLDER, 'bin', 'python3')} is not there yet, which the next machine update puts there` : '';
+    const own = !host.FF_PYTHON ? `; the daemon's own ${daemonOwnPythonPath(o.appDir, platform, P.join)} is not there yet, which the next machine update puts there` : '';
     return { error: `no ${want} on a trusted PATH${alias}${own}` };
   }
   return { python, env };

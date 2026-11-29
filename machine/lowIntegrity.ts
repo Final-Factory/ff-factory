@@ -59,6 +59,14 @@ export const WORKER_CHILDREN = [
 ];
 
 /**
+ * The worker children lowTargets never makes when they are missing (w6947): repo is the bare store worker.ts cloneRepo makes
+ * (an empty one is not labelled), tools the daemon's own layout (w5717: a Low tools folder made ahead would let a worker
+ * plant tools/node), and sandboxes, whose absence is how the host guard sees a sandbox drive gone (writeLock.ts
+ * makeOpenRootChildren leaves it out for the same reason).
+ */
+export const NOT_MADE_CHILDREN = ['repo', 'sandboxes', 'tools'];
+
+/**
  * The root children the Linux Landlock lock and the Mac Seatbelt fence open to workers (w5569): WORKER_CHILDREN, plus the
  * root child that holds each `extra` the config puts in the root (its temp or sandboxes folder elsewhere than tmp and
  * sandboxes), less `closed` (daemon, secrets, the daemon's own folder). Names as written: these file systems match case.
@@ -169,8 +177,13 @@ export function lowTargets(i: LowTargetsInput): LowTargets & { medium: string[];
     }
     dirs.push(path.join(i.root, c.name));
   }
-  // lowEnv's APPDATA and LOCALAPPDATA live here; labelLow makes it when it is missing.
-  if (!i.children.some((c) => c.name.toLowerCase() === 'home')) dirs.push(path.join(i.root, 'home'));
+  // w6947: every worker child that is missing is made here (labelLow makes and labels it), as home always was (lowEnv's
+  // APPDATA and LOCALAPPDATA live there): the root is Medium, so a Low worker cannot make one, and on a root that started
+  // fenced (LothLaptop's V:\ffw, 2026-11-29) player-cache and gamedata never existed, so player_cache.py and every data
+  // write of a slot player were refused. Not repo, tools or sandboxes (NOT_MADE_CHILDREN), nor a root child an extra names.
+  const made = new Set(i.children.map((c) => c.name.toLowerCase()));
+  for (const e of i.extra ?? []) if (e && inside(e, i.root) && !same(e, i.root)) made.add(path.relative(i.root, e).split(/[\\/]/)[0].toLowerCase());
+  for (const c of WORKER_CHILDREN) if (write.has(c) && !made.has(c) && !NOT_MADE_CHILDREN.includes(c)) dirs.push(path.join(i.root, c));
   for (const e of i.extra ?? []) {
     if (!e || inside(e, i.root) || dirs.some((d) => same(d, e))) continue;
     if (inside(e, i.appDir) && !(i.allowInAppDir ?? []).some((a) => !!a && same(a, e))) continue;
