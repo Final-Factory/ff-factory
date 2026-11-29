@@ -81,7 +81,7 @@ import { FileTail, defaultEventsFile } from '../server/maxEvents.ts';
 import { OutsideWatch, outsideWatchFile, readOutsideWatch } from './outsideWatch.ts';
 import { copyTree, removeTree, run } from '../server/proc.ts';
 import { agentClaude, probeBaseline } from './baseline.ts';
-import { machineConfigTrust, readMachineConfigReport } from './machineConfig.ts';
+import { machineConfigRecheckDelay, machineConfigTrust, readMachineConfigReport } from './machineConfig.ts';
 import type { MachineBaseline } from '../shared/machineBaseline.ts';
 import { workerCopier, type WorkerCopy } from './workerCopy.ts';
 import { probeReadFenceWin } from './readFenceWin.ts';
@@ -2762,6 +2762,7 @@ export class Daemon {
     this.guard?.stop();
     this.cliScrub?.stop();
     clearTimeout(this.usageTimer);
+    clearTimeout(this.mcTrustTimer);
     for (const t of this.timers) clearInterval(t);
     this.readLog.stop();
     this.loopWatch?.stop();
@@ -3122,31 +3123,34 @@ export class Daemon {
   /** w7002: the last trust check of the machine config file (machineConfigTrust), and whether one runs. */
   private mcTrust?: { held?: string; stamp: string };
   private mcTrustRunning = false;
-  /** Owner checks in a row that could not run (w7002 review S5): the next one waits 1, 2, 4 ... up to 30 minutes. */
+  /** Checks in a row that gave no verdict to keep (w7002 review S5): machineConfigRecheckDelay backs off on them. */
   private mcTrustFailures = 0;
+  /** The one pending re-check (review 2): while it waits, a hello starts no other. */
+  private mcTrustTimer?: NodeJS.Timeout;
 
   private checkMachineConfigTrust() {
-    if (this.mcTrustRunning) return;
+    if (this.mcTrustRunning || this.mcTrustTimer || this.stopped) return;
     this.mcTrustRunning = true;
     let again: number | undefined;
     void machineConfigTrust({ configFile: this.cfg.configFile, id: this.cfg.id, home: HOME })
       .then((t) => {
         this.mcTrust = t;
-        this.mcTrustFailures = t.retry ? this.mcTrustFailures + 1 : 0;
         const r = this.machineConfigReport(false);
         if (r) this.send({ type: 'machine_config', machineConfig: r });
         // A slow or failing owner check is not a verdict to keep; a file changed during the check is checked again.
-        if (t.retry) again = Math.min(60_000 * 2 ** (this.mcTrustFailures - 1), 30 * 60_000);
-        else if (r?.held === 'not checked yet') again = 5_000;
+        const why = t.retry ? 'retry' : r?.held === 'not checked yet' ? 'changed' : undefined;
+        this.mcTrustFailures = why ? this.mcTrustFailures + 1 : 0;
+        again = machineConfigRecheckDelay(this.mcTrustFailures, why);
       })
       .catch((e) => log(`machine config (w7002): the trust check failed: ${(e as Error).message}`))
       .finally(() => {
         this.mcTrustRunning = false;
-        if (again !== undefined) {
-          setTimeout(() => {
-            this.mcTrust = undefined;
+        if (again !== undefined && !this.stopped) {
+          this.mcTrustTimer = setTimeout(() => {
+            this.mcTrustTimer = undefined;
             this.checkMachineConfigTrust();
-          }, again).unref();
+          }, again);
+          this.mcTrustTimer.unref();
         }
       });
   }

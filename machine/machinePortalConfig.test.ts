@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type { Config } from '../server/config.ts';
 import { normalizeSetting } from '../server/appConfig.ts';
-import { MachineManager, limitOptions, machineDir } from '../server/machines.ts';
+import { MachineManager, NO_TIMED_RUNS, limitOptions, machineDir, noTimedRunsOf } from '../server/machines.ts';
 import { SessionManager } from '../server/sessions.ts';
 import { Store } from '../server/store.ts';
 import type { Machine } from '../shared/types.ts';
@@ -25,7 +25,7 @@ import {
   sanitizeMachineConfigReport,
   seedMachineConfig,
 } from '../shared/machineConfig.ts';
-import { OWNER_UNREAD, machineConfigStamp, machineConfigTrust, readMachineConfigReport } from './machineConfig.ts';
+import { OWNER_UNREAD, machineConfigRecheckDelay, machineConfigStamp, machineConfigTrust, readMachineConfigReport } from './machineConfig.ts';
 
 const PORTAL = { maxSandboxes: 6, maxAgentsPerSandbox: 2, maxUnity: 3, diskWarnGB: 40, noTimedRuns: 'Ben uses it', personPlay: { enabled: false, graceMinutes: 10 } };
 const NONE = { take: [], refused: [], toFile: [], reported: [] };
@@ -49,8 +49,11 @@ test('w7002: the plan takes what the file says within the portal\'s bounds, refu
   assert.deepEqual(plan.take, [
     { key: 'maxUnity', from: 3, to: 2 },
     { key: 'slotRepos', from: undefined, to: 'all' },
-    { key: 'noTimedRuns', from: 'Ben uses it', to: undefined },
+    { key: 'noTimedRuns', from: 'Ben uses it', to: '' },
   ]);
+  // Review 2: m5's built-in no-timed-runs reason (NO_TIMED_RUNS) is cleared by a record's "", and comes back if left out.
+  assert.deepEqual(portalConfigPlan({ noTimedRuns: '  ' }, { noTimedRuns: NO_TIMED_RUNS.m5 }).take, [{ key: 'noTimedRuns', from: NO_TIMED_RUNS.m5, to: '' }]);
+  assert.equal(noTimedRunsOf({ id: 'm5', noTimedRuns: '' }), undefined, 'the take as the record holds it: none');
   assert.deepEqual(plan.refused.map((r) => r.key), ['maxSandboxes']);
   assert.match(plan.refused[0].why, /^40 is outside the portal's bounds for maxSandboxes$/);
   assert.deepEqual(plan.reported.map((r) => r.key), ['noSsh'], 'the install decides the portal ssh; the file only reports it');
@@ -71,6 +74,7 @@ test('w7002 review: the plan compares values whole and as the portal stores them
   // Folders as machineDir stores them.
   assert.deepEqual(portalConfigPlan({ librarySeed: 'D:/seed/', protectedPaths: ['D:/x'] }, { librarySeed: 'D:\\seed', protectedPaths: ['D:\\x'] }), NONE);
   assert.deepEqual(portalConfigPlan({ protectedPaths: [] }, {}), NONE);
+  assert.deepEqual(portalConfigPlan({ protectedPaths: ['D:/x', ' '] }, { protectedPaths: ['D:\\x'] }), NONE, 'a blank entry is dropped, as machine_update drops it');
   assert.deepEqual(portalConfigPlan({ librarySeed: 'D:/other' }, { librarySeed: 'D:\\seed' }).take, [{ key: 'librarySeed', from: 'D:\\seed', to: 'D:\\other' }], 'taken as the portal stores it');
   assert.deepEqual(portalConfigPlan({ librarySeed: '' }, { librarySeed: 'D:\\seed' }).take, [{ key: 'librarySeed', from: 'D:\\seed', to: undefined }], '"" clears a seed, as add_machine\'s does');
   // S1: a difference past flagValue's 160 characters still counts, in the plan and in the drift.
@@ -82,6 +86,9 @@ test('w7002 review: the plan compares values whole and as the portal stores them
   const drift = portalConfigDrift({ version: 1, id: 'pc', daemon: {}, portal: { cleanup: fileCleanup }, holds: {} }, { cleanup }, {});
   assert.deepEqual(drift.map((l) => l.split(':')[0]), ['cleanup'], 'the drift check sees it');
   assert.deepEqual(portalConfigDrift({ version: 1, id: 'pc', daemon: {}, portal: { cleanup }, holds: {} }, { cleanup }, {}), [], 'the same: no drift');
+  const { staleOutput: _s, ...own } = cleanup;
+  assert.deepEqual(portalConfigDrift({ version: 1, id: 'pc', daemon: {}, portal: { cleanup: own }, holds: {} }, { cleanup }, {}), [], 'review 2: a file without staleOutput is no drift, as the plan says');
+  assert.deepEqual(portalConfigPlan({ cleanup: own }, { cleanup }), NONE);
   // S7: staleOutput is every machine's: reported, never taken from one machine's file.
   const p = portalConfigPlan({ cleanup: fileCleanup }, { cleanup });
   assert.deepEqual(p.take, []);
@@ -181,15 +188,21 @@ test('w7002: the daemon checks the file once and a changed file is not checked y
     assert.match((await machineConfigTrust({ daemon, id: 'm5', home: dir, file: mj, ownerCheck: async () => undefined })).held ?? '', /for machine "beast", not m5/);
     const off = await machineConfigTrust({ daemon: { id: 'beast', machineConfig: 'enforce' }, id: 'beast', home: dir, file: mj });
     assert.match(off.held ?? '', /worker fence is off/);
-    assert.deepEqual(await machineConfigTrust({ daemon: { id: 'beast' }, id: 'beast', home: dir, file: mj }), { stamp: machineConfigStamp(mj) }, 'warn: nothing to check');
+    assert.deepEqual(await machineConfigTrust({ daemon: { id: 'beast' }, id: 'beast', home: dir, file: mj }), { stamp: `${machineConfigStamp(mj)}|fence null` }, 'warn: nothing to check');
     const r = readMachineConfigReport({ daemon, home: dir, file: mj, trust: other });
     assert.equal(r.held, other.held);
     // The trusted path, with the owner check answered (it is the w6949 updater's, tested there): trusted, for this stamp.
     const fine = await machineConfigTrust({ daemon, id: 'beast', home: dir, file: mj, ownerCheck: async () => undefined });
-    assert.deepEqual(fine, { stamp: machineConfigStamp(mj) });
+    assert.deepEqual(fine, { stamp: `${machineConfigStamp(mj)}|fence ${JSON.stringify(Object.values(fenceOn)[0])}` });
     const trusted = readMachineConfigReport({ daemon, home: dir, file: mj, trust: fine });
     assert.equal(trusted.trusted, true);
     assert.equal(trusted.held, undefined);
+    // N7: the verdict holds for daemon.json's fence as checked; another fence is not checked yet.
+    assert.equal(readMachineConfigReport({ daemon: { id: 'beast', machineConfig: 'enforce' }, home: dir, file: mj, trust: fine }).held, 'not checked yet');
+    // Review 2: only the owner check's own "could not be read" retries, never the phrase inside another reason.
+    const quoted = await machineConfigTrust({ daemon, id: 'beast', home: dir, file: mj, ownerCheck: async () => `the file is owned by x ("${OWNER_UNREAD}")` });
+    assert.ok(quoted.held);
+    assert.equal(quoted.retry, undefined);
     // S5: an owner check that could not run holds the file but asks to be run again; a real verdict is kept.
     const slow = await machineConfigTrust({ daemon, id: 'beast', home: dir, file: mj, ownerCheck: async () => Promise.reject(new Error('powershell timed out')) });
     assert.equal(slow.retry, true);
@@ -221,4 +234,13 @@ test('w7002: the portal keeps the report a daemon sends again once it checked th
   assert.match(machineConfigLine(r, machines.configValuesOf(store.machines.get('pc')!), {}, [])!, /would take from the file: maxUnity 3 -> 2/);
   send({ type: 'machine_config', machineConfig: { state: 'bogus' } });
   assert.equal(store.machines.get('pc')!.info!.machineConfig!.trusted, true, 'a report it cannot read changes nothing');
+});
+
+test('w7002 review 2: the daemon backs off its re-checks and keeps a verdict', () => {
+  assert.equal(machineConfigRecheckDelay(0, undefined), undefined, 'a verdict: no re-check');
+  assert.equal(machineConfigRecheckDelay(3, undefined), undefined);
+  assert.deepEqual([1, 2, 3].map((n) => machineConfigRecheckDelay(n, 'retry')), [60_000, 120_000, 240_000]);
+  assert.deepEqual([1, 2, 3].map((n) => machineConfigRecheckDelay(n, 'changed')), [5_000, 10_000, 20_000]);
+  assert.equal(machineConfigRecheckDelay(40, 'retry'), 30 * 60_000, 'at most 30 minutes');
+  assert.equal(machineConfigRecheckDelay(400, 'changed'), 30 * 60_000);
 });

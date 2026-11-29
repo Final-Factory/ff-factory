@@ -71,17 +71,25 @@ into the file (never a worker). Stages, as above:
 1. **Warn (built).** The daemon's report carries its `machineConfig` mode and, in enforce, whether it may act on the file
    (`held`, or `trusted`): the same checks an enforcing update makes (the fence, the owner, the id;
    machine/machineConfig.ts `machineConfigTrust`). The owner check runs PowerShell on Windows, so the daemon runs it after
-   it starts and sends the report again (`machine_config`); a file changed since (its stamp) is "not checked yet" until
-   checked again, and an owner check that could not run (PowerShell slow or failing) is run again after 1, 2, 4 ... up to
-   30 minutes rather than kept. For an enforcing machine whose daemon trusts the file (`trusted: true`, never any other
+   it starts and sends the report again (`machine_config`). A verdict holds for one stamp: the file's size, times and
+   file id, and daemon.json's worker fence as written. A file or fence changed since is "not checked yet" until checked
+   again, after 5, 10, 20 ... seconds. An owner check that could not run (PowerShell slow, failing or printing too little)
+   is not kept, and is run again after 1, 2, 4 ... minutes. Both back-offs stop at 30 minutes, and the daemon keeps at
+   most one re-check pending (`machineConfigRecheckDelay`). For an enforcing machine whose daemon trusts the file (`trusted: true`, never any other
    value), list_machines says what the portal would take (`portalConfigPlan`). Each value is compared whole and as the
-   portal stores it (`portalStoredValue`): a reason trimmed, with "" or blank meaning none; a folder as add_machine's
-   machineDir stores it, with "" clearing a Library seed; and of `cleanup` only the machine's own part. A key whose file
-   value differs and is within the portal's bounds is taken. The bounds (`portalValueProblem`) are the ones a person's
-   change meets:
-   add_machine's (`SANDBOX_LIMIT_BOUNDS`, which limitOptions uses too, absolute folders, reasons of up to 300 characters,
+   portal stores it (`portalStoredValue`):
+   - a reason is trimmed, and compared as the machine's effective reason;
+   - a blank reason is taken as "", which also clears a built-in one (m5's NO_TIMED_RUNS);
+   - a folder is compared as add_machine's machineDir stores it, with "" clearing a Library seed;
+   - blank protected paths are dropped, as machine_update drops them;
+   - of `cleanup`, only the machine's own part is compared.
+
+   A key whose file value differs and is within the portal's bounds is taken. The bounds (`portalValueProblem`) are the
+   ones a person's change meets: add_machine's (`SANDBOX_LIMIT_BOUNDS`, which limitOptions uses too, absolute folders,
    the critical disk level not above the warn level) and set_config's for config.json's machines keys (a test checks them
-   against `normalizeSetting`). A value out of bounds is kept as the portal has it and named. A key the file leaves out is
+   against `normalizeSetting`). Where a person's change has no bound, the file's own limits apply: reasons of up to 300
+   characters, up to 20 protected paths, and a Library seed size of 0 to 10000 GB. A value out of bounds is kept as the
+   portal has it and named. A key the file leaves out is
    never unset: an enforcing update seeds a file with an empty portal section, so the portal's value goes into the file
    instead. A value the portal's sanitizer drops (over 1000 characters) is named `dropped` and neither taken nor
    overwritten. Two keys are only reported. `noSsh` belongs to the machine's install (its root.json). `cleanup.staleOutput`
@@ -91,7 +99,7 @@ into the file (never a worker). Stages, as above:
    config.json's machines section, and sends its values the file lacks, and a person's change, to the daemon, which writes
    them into the file. `adoptLayout` (server/machines.ts) writes the record on every hello from the daemon's install
    (`maxSandboxes` from its pool, the sizing defaults, the Library seed and how it is copied, protected paths rebased to
-   the install, `noSsh`), so those keys need one rule first: the file wins, and an install reads its pool from it.
+   the install, `noSsh`; `leaveRoot` drops `noSsh` and puts the Library seed back), so those keys need one rule first: the file wins, and an install reads its pool from it.
 
 Where every key of the portal's machine record comes from is `MACHINE_RECORD_KEY_HOMES` (shared/machineConfig.ts: config,
 daemon, install, identity or state), typed over the record so a new field without a home fails tsc, and its test checks

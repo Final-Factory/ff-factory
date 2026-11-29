@@ -461,7 +461,7 @@ export function portalConfigDrift(c: MachineConfig, portal: Record<string, unkno
       continue;
     }
     // Compared whole and as the portal stores it (w7002 review S1, S4); only the line is short.
-    if (!samePortalValue(k, c.portal[k], portal[k]) || (k === 'cleanup' && isObject(c.portal.cleanup) && isObject(portal.cleanup) && fullValue(c.portal.cleanup.staleOutput) !== fullValue(portal.cleanup.staleOutput))) {
+    if (!samePortalValue(k, c.portal[k], portal[k]) || (k === 'cleanup' && isObject(c.portal.cleanup) && isObject(portal.cleanup) && c.portal.cleanup.staleOutput !== undefined && fullValue(c.portal.cleanup.staleOutput) !== fullValue(portal.cleanup.staleOutput))) {
       out.push(`${k}: config ${short(flagValue(c.portal[k]))}, portal ${short(flagValue(portal[k]))}`);
     }
   }
@@ -597,12 +597,25 @@ export function portalStoredValue(k: string, v: unknown): unknown {
     }
   };
   if (k === 'librarySeed') return dir(v);
-  if (k === 'protectedPaths' && Array.isArray(v)) return v.length ? v.map(dir) : undefined;
+  if (k === 'protectedPaths' && Array.isArray(v)) {
+    // Blank entries dropped, as machine_update's protected_paths drops them (w7002 review 2).
+    const kept = v.filter((p) => typeof p !== 'string' || p.trim() !== '').map(dir);
+    return kept.length ? kept : undefined;
+  }
   if (k === 'cleanup' && isObject(v)) {
     const { staleOutput: _, ...own } = v;
     return own;
   }
   return v;
+}
+
+/**
+ * The value a take writes into the portal's record. As portalStoredValue, except that a blank reason is written as "", not
+ * left out: the record's "" clears a built-in reason (NO_TIMED_RUNS, NO_PLAYERS), and leaving it out brings that back
+ * (w7002 review 2). The compare is on the effective value (configValuesOf reads noTimedRunsOf), so "" there is none.
+ */
+export function portalRecordValue(k: string, v: unknown): unknown {
+  return TEXT_KEYS.has(k) && typeof v === 'string' ? v.trim() : portalStoredValue(k, v);
 }
 
 /** Whole sorted JSON (never flagValue's short one, review S1): two values the same here are the same. */
@@ -657,7 +670,7 @@ export function portalValueProblem(k: string, v: unknown): string | undefined {
       case 'commitCheck':
         return v === 'warn' || v === 'off';
       case 'protectedPaths':
-        return Array.isArray(v) && v.length <= MAX_ITEMS && v.every(absolute);
+        return Array.isArray(v) && v.length <= MAX_ITEMS && v.every((p) => (typeof p === 'string' && p.trim() === '') || absolute(p));
       case 'noTimedRuns':
       case 'noPlayers':
       case 'playOnly':
@@ -724,7 +737,7 @@ export function portalConfigPlan(file: Record<string, unknown>, portal: Record<s
     }
     const why = portalValueProblem(k, want);
     if (why) plan.refused.push({ key: k, why });
-    else plan.take.push({ key: k, from: portal[k], to: portalStoredValue(k, want) });
+    else plan.take.push({ key: k, from: portal[k], to: portalRecordValue(k, want) });
   }
   // add_machine's rule across two keys: the critical level is not above the warn level, as the portal would hold them.
   const after = (k: string) => (plan.take.find((t) => t.key === k)?.to ?? portal[k]) as number | undefined;

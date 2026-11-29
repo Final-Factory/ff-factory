@@ -42,9 +42,10 @@ export function readMachineConfigReport(o: {
   const daemon = o.daemon ?? rawDaemonJson(o.configFile);
   const mode = machineConfigMode(daemon.machineConfig);
   // A file changed since its check (another stamp, before or after this read) is not checked yet: its owner may be another.
-  const before = machineConfigStamp(file);
+  const platform = o.platform ?? process.platform;
+  const before = trustStamp(file, daemon, platform);
   const report = readReport(file, daemon, o);
-  const checked = o.trust && o.trust.stamp === before && before === machineConfigStamp(file) ? o.trust : undefined;
+  const checked = o.trust && o.trust.stamp === before && before === trustStamp(file, daemon, platform) ? o.trust : undefined;
   const trust = mode === 'warn' ? {} : checked ? (checked.held ? { held: checked.held } : { trusted: true as const }) : { held: 'not checked yet' };
   return { ...report, mode, ...trust };
 }
@@ -72,6 +73,24 @@ export function machineConfigStamp(file: string): string {
 }
 
 /**
+ * What a trust verdict holds for (w7002 review N7): the file as it is now, and daemon.json's worker fence as written, so
+ * turning the fence off or on makes the verdict "not checked yet" again (the machine id is the daemon's own, fixed).
+ */
+function trustStamp(file: string, daemon: Record<string, unknown>, platform: NodeJS.Platform): string {
+  return `${machineConfigStamp(file)}|fence ${JSON.stringify(daemon[workerFenceOf(platform).key] ?? null)}`;
+}
+
+/**
+ * w7002: how long the daemon waits before its next trust check, or undefined for none (review 2: one rule, tested):
+ * `failures` checks in a row that gave no verdict to keep. An owner check that could not run waits 1, 2, 4 ... minutes,
+ * a file that changed during its check 5, 10, 20 ... seconds; both at most 30 minutes.
+ */
+export function machineConfigRecheckDelay(failures: number, why: 'retry' | 'changed' | undefined): number | undefined {
+  if (!why || failures < 1) return undefined;
+  return Math.min((why === 'retry' ? 60_000 : 5_000) * 2 ** Math.min(failures - 1, 20), 30 * 60_000);
+}
+
+/**
  * w7002: whether an enforcing daemon may have the portal act on its file, as an enforcing update would act on it
  * (convergeDaemonConfig with the owner check): `held` says why not. Warn, or no file: nothing is held. The owner check
  * runs PowerShell on Windows, so the daemon runs this once after it starts, never in its hello. `retry`: the owner could
@@ -92,7 +111,7 @@ export async function machineConfigTrust(o: {
   const file = o.file ?? machineConfigPath(platform, o.env ?? process.env, o.home);
   const daemon = o.daemon ?? rawDaemonJson(o.configFile);
   // Taken before the read, so a file changed during the check reads as another stamp and is checked again.
-  const stamp = machineConfigStamp(file);
+  const stamp = trustStamp(file, daemon, platform);
   if (machineConfigMode(daemon.machineConfig) !== 'enforce') return { stamp };
   const read = readMachineConfigFile(file);
   const fence = workerFenceOf(platform);
@@ -106,7 +125,8 @@ export async function machineConfigTrust(o: {
   }
   const held = convergeDaemonConfig({ daemon, id: o.id, platform, read, ownerProblem }).held;
   if (!held) return { stamp };
-  return held.includes(OWNER_UNREAD) ? { held, stamp, retry: true } : { held, stamp };
+  // The owner check's own answer says it could not run (review 2: never a match inside another reason's text).
+  return ownerProblem?.startsWith(OWNER_UNREAD) ? { held, stamp, retry: true } : { held, stamp };
 }
 
 // ---------------------------------------------------------------- enforce stage (w6949): the installer's and updater's IO
@@ -145,6 +165,9 @@ export async function machineConfigOwnerProblem(file: string, o: { platform?: No
     } catch (e) {
       return `${OWNER_UNREAD} (${(e as Error).message.split(/\r?\n/)[0]})`;
     }
+    // Fewer than its five lines (PowerShell exited 0 but printed nothing, say) is no verdict either (review 2).
+    const lines = out.split(/\r?\n/).filter((l) => l.trim()).length;
+    if (lines < 5) return `${OWNER_UNREAD} (PowerShell printed ${lines} of its 5 lines)`;
     return windowsOwnerProblem(out, o.trustedSids);
   }
   const uid = process.getuid?.() ?? -1;
