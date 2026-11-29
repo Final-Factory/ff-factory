@@ -391,7 +391,7 @@ test('w5924: through a real daemon: its hello offers light folders; the portal m
   assert.deepEqual(gameSandboxes(store.machines.get('pc')!.sandboxes).map((s) => s.id), ['sb1'], 'the game sandbox untouched');
 });
 
-test('w6993: lightSweepLeft: a worker that left an earlier folder of the same id holds it only under "off" and "warn" (which journals it once); "on" deletes it', async () => {
+test('w6993: lightSweepLeft: a worker that left an earlier folder of the same id holds it only under "off" and "warn" (which journals it once); "on" and unset (w7077) delete it', async () => {
   const left = { at: iso(NOW - 120 * MIN), sandbox: 'agent2', branch: '', why: 'its work is over and its light agent folder was deleted (w5924)' };
   const mk = () => {
     // Its request reopened after it left (no message yet); the folder's own worker finished.
@@ -417,7 +417,7 @@ test('w6993: lightSweepLeft: a worker that left an earlier folder of the same id
       console.log = log;
     }
   };
-  for (const mode of [undefined, 'warn', 'bogus']) {
+  for (const mode of ['warn', 'bogus']) {
     const r = await run(mode);
     assert.deepEqual(r.dropped, [], `${String(mode)}: today's rule keeps it`);
     assert.deepEqual(r.logged, ['place again: would delete the light agent folder pc/agent2 (lightSweepLeft "warn", w6993): only workers that left it hold it: gone'], `${String(mode)}: said once, agent3 not`);
@@ -425,8 +425,12 @@ test('w6993: lightSweepLeft: a worker that left an earlier folder of the same id
   }
   const off = await run('off');
   assert.deepEqual([off.dropped, off.logged], [[], []], 'off: today\'s rule, nothing journalled');
+  for (const mode of ['on', undefined, null]) {
+    const r = await run(mode);
+    assert.deepEqual(r.dropped, ['agent2'], `${String(mode)}: deleted; the one due a check-in keeps agent3`);
+    assert.deepEqual(r.logged, [], `${String(mode)}: no warn line`);
+  }
   const on = await run('on');
-  assert.deepEqual(on.dropped, ['agent2'], 'on: deleted; the one due a check-in keeps agent3');
   assert.ok(on.did.some((l) => /deleting the light agent folder pc\/agent2: .*or left it earlier with work open elsewhere \(gone; lightSweepLeft "on", w6993\)/.test(l)));
   assert.match(on.cur.placeReleased?.why ?? '', /light agent folder was deleted/);
 });
