@@ -31,15 +31,15 @@ const skip =
 
 const RAISED = /portal priority \(w6221\): pid \d+ from class 0x[0-9A-F]+, I\/O \d, memory \d to class 0x8000, I\/O 2, memory 5\r?\n/;
 
-/** Runs the start-portal.sh startScript writes, with a stand-in portal that ends with 7; `plant` edits the script first. */
-function runPortal(plant: (script: string) => string = (s) => s): { status: number | null; stderr: string; log: string } {
+/** Runs the start-portal.sh startScript writes, with a stand-in portal that ends with 7; `plant` edits the script first (`log`: its portal.log, as the script writes it). */
+function runPortal(plant: (script: string, log: string) => string = (s) => s): { status: number | null; stderr: string; log: string } {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ffinst-prio-'));
   try {
     fs.mkdirSync(path.join(dir, 'app', 'server'), { recursive: true });
     // the stand-in portal: up long enough to be raised, then ends with a code of its own
     fs.writeFileSync(path.join(dir, 'app', 'server', 'index.ts'), "console.log('stand-in portal up'); setTimeout(() => process.exit(7), 20_000);\n");
     const script = path.join(dir, 'start-portal.sh');
-    fs.writeFileSync(script, plant(startScript({ name: 'prio', project: 'Prio Test', port: 18999, dir, nodeDir: path.dirname(process.execPath) })));
+    fs.writeFileSync(script, plant(startScript({ name: 'prio', project: 'Prio Test', port: 18999, dir, nodeDir: path.dirname(process.execPath) }), path.join(dir, 'portal.log').replace(/\\/g, '/')));
     const r = spawnSync(bash, [script], { encoding: 'utf8', timeout: 120_000, windowsHide: true });
     const logFile = path.join(dir, 'portal.log');
     assert.ok(fs.existsSync(logFile), `the script wrote no portal.log (status ${r.status}, ${r.error})
@@ -58,26 +58,23 @@ test('start-portal.sh raises the portal it starts and ends with its exit code', 
   assert.doesNotMatch(log, /raise failed|could not open|not the portal|error/, log);
 });
 
-/** A Windows pid that named a process a moment ago and names none now. */
-function deadPid(): number {
-  const r = spawnSync(process.execPath, ['-e', '0']);
-  assert.equal(r.status, 0);
-  assert.equal(spawnSync('tasklist.exe', ['/FI', `PID eq ${r.pid}`, '/NH'], { encoding: 'utf8' }).stdout.includes(` ${r.pid} `), false);
-  return r.pid as number;
-}
-
 test('w6542: a winpid read too early, naming a process already gone (error 87), is read again and the portal raised', { skip }, () => {
-  // the planted early read: the first read names a process that has ended, as run 46073019269's pid 9096 did
+  // the planted early read: the first read names a process that has ended, as run 46073019269's pid 9096 did. w6852: that
+  // process ends only once the stand-in portal is up and holds its own pid. A pid freed before the script ran (w6542's first
+  // staging) could be given again to the portal's node.exe itself, and then read 1 named the portal (w6834, run0: pid 62760
+  // was both the "gone" pid and the one raised).
   const read = '  winpid=$(cat "/proc/$portal/winpid" 2>/dev/null)';
-  const gone = deadPid();
-  const { status, stderr, log } = runPortal((s) => {
+  const { status, stderr, log } = runPortal((s, logFile) => {
     assert.ok(s.includes(read), s);
-    return s.replace(read, `${read}\n  [ "$try" = 1 ] && winpid=${gone}`);
+    const gone = `until grep -qs 'stand-in portal up' "${logFile}"; do sleep 0.1; done; winpid=$(node -e 'console.log(process.pid)')`;
+    return s.replace(read, `${read}\n  [ "$try" = 1 ] && { ${gone}; }`);
   });
   assert.equal(status, 7, `${stderr}\n${log}`);
-  assert.match(log, new RegExp(`portal priority \\(w6542\\): read 1 of its winpid, ${gone}, named no portal node.exe yet; reading it again\\r?\\n`), log);
+  const early = log.match(/portal priority \(w6542\): read 1 of its winpid, (\d+), named no portal node.exe yet; reading it again\r?\n/);
+  assert.ok(early, log);
   assert.match(log, RAISED, log);
   assert.equal(log.match(/portal priority \(w6221\)/g)?.length, 1, log);
+  assert.doesNotMatch(log, new RegExp(`portal priority \\(w6221\\): pid ${early[1]} `), log);
 });
 
 /** PORTAL_PRIORITY_PS run as start-portal.sh runs it (-EncodedCommand), on FF_PORTAL_PID=pid. */

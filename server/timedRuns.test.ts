@@ -271,10 +271,14 @@ test('end to end: two builds made on one computer are timed on a play-only one u
     return tr.go('sess-1', a);
   };
   const call = (builds: unknown[]) => timedRunFromMachine({ portalUrl, token: 'tok-beast', roots: [sandbox], cwd: sandbox, tempDir: path.join(d, 'beast', 'tmp'), args: { builds, save: 'bench.zip', rounds: 2, sample_s: 5, settle_s: 5 }, rpc });
+  // w6852: each run's result waited for up to 4 minutes, not 60 s. It is the delivery the test then checks, so a longer wait
+  // changes no assertion and a passing run takes no longer (about 4 s for all three runs here); in the full suite on a loaded
+  // BEAST, 4 node players a run and a 35-50 s stall took one run past 60 s (w6834 run 5), and passing runs took up to 110 s.
+  // A leg's own bound (legTimeoutS, about 270 s at these settings) is what would end a hung player, not this wait.
   const done = (n: number) =>
     new Promise<void>((resolve, reject) => {
-      const until = Date.now() + 60_000;
-      const look = () => (delivered.length >= n ? resolve() : Date.now() > until ? reject(new Error('no result in 60 s')) : setTimeout(look, 50));
+      const until = Date.now() + 240_000;
+      const look = () => (delivered.length >= n ? resolve() : Date.now() > until ? reject(new Error('no result in 4 minutes')) : setTimeout(look, 50));
       look();
     });
 

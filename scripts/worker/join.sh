@@ -134,7 +134,8 @@ install_tools() {
 }
 
 # --- an install that is already here: update it, no code
-root_installed() { [ -n "$1" ] && { [ -f "$1/root.json" ] || [ -f "$1/moved.json" ]; }; }
+# One that stopped before its daemon was set up (no daemon/daemon.json, w58) is no install to update: a new join installs over it.
+root_installed() { [ -n "$1" ] && [ -f "$1/daemon/daemon.json" ] && { [ -f "$1/root.json" ] || [ -f "$1/moved.json" ]; }; }
 if [ -z "$ROOT" ]; then
   for f in "$HOME/Library/LaunchAgents/com.fffactory.daemon.plist" "$HOME/.config/systemd/user/com.fffactory.daemon.service"; do
     [ -f "$f" ] || continue
