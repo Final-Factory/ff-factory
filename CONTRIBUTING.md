@@ -88,7 +88,7 @@ Three from the Windows supervisor (w6784):
 
 - **On Windows a child left behind holds its parent's pipes open**: a test that waits on `'close'` for a script whose
   child outlives it waits until that child ends. Wait on `'exit'`, and end the children (the test's own pids) before
-  removing the folder they run in (`server/supervisorWin.test.ts`).
+  removing the folder they run in (`server/supervisorWinRig.ts`).
 - **Node's strip-only TypeScript refuses parameter properties** (`constructor(private n = 3)` is
   `ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX` at import; `npm run typecheck` catches it first as TS1294, since `tsconfig.json`
   sets `erasableSyntaxOnly`): declare the fields and assign them in the constructor (`machine/startStreak.ts`).
@@ -186,6 +186,14 @@ Two from hangs (w906):
   `scripts/test-inflight-reporter.ts` and `--test-timeout=300000`: a test that runs 5 min fails by name, and a run past
   its deadline prints the tests still running and the processes under it, then fails its step. Read that before
   re-running a job; a test file listed with no test under it is a process that does not exit (an open handle).
+- **One long test file sets its shard's time** (w7031). A file runs its tests one after another, and node sorts the files
+  by path before it shards and starts them, so a long file late in that order ends last: `server/supervisorWin.test.ts`
+  grew to 244 s of real-PowerShell waits in a day, started about 400 s into Linux shard 1, and the shard outran the
+  watchdog (run 46284224327); Windows' job ran past its 9 min the same way (01:03-01:51Z on 2026-11-29). Split such a
+  file into files that run beside each other, a shared rig in a plain `.ts` beside them (`server/supervisorWinRig.ts`).
+  The Linux job fails on a file over 150 s (`scripts/test-file-times.ts --max-wall`). The watchdog's list counts a file
+  whose process has ended apart from the ones still running: node reports a file's results only after the files before
+  it, so a long file shows every file after it as "running" (that run listed 1214 tests; one file was running).
 - **A Windows job that ran to its timeout with no log at all lost its runner**, not to a slow test: the watchdog fails
   our own hangs earlier with the log kept. GitHub's hosted Windows runners sometimes stop communicating mid-job
   (actions/runner#4632, about 5% of long Windows jobs there), and a stale-id walk could end the runner's processes
