@@ -183,7 +183,7 @@ reboots ("Build the live stage now; it gets its own independent review before it
 - Workers gain nothing: the supervisor runs at the user's own level from its logon task and reboots from one named step
   (`Reboot-Now`, called only by its own 15-minute check after the guards); no file, request or link message asks for it
   (w6784's restart request asks only for a restart of the daemon; a test checks both), and a worker's shutdown command
-  stays refused by the guard (`runsPowerOff`). Tests never reach the real reboot: `supervisorWin.test.ts` replaces both
+  stays refused by the guard (`runsPowerOff`). Tests never reach the real reboot: their rig (`supervisorWinRig.ts`) replaces both
   calls with fakes and refuses a script that still has either.
 
 **The offline backstop (w6784).** The offline redeploy above leaves two kinds of machine alone: a worker root install
@@ -856,7 +856,12 @@ portal setting, never a hand edit on one machine.
 **The machine config (w6949, warn only).** Each worker's chosen values (daemon.json's feature keys and choices, the
 portal's record and per-machine settings, its holds) are to live in one `machine.json` at the OS's config place, outside
 the ffw root: docs/machine-config.md. list_machines adds `machine config (w6949, warn only): ...` where the daemon or the
-portal is off that file, and names the drift above that the file does not hold.
+portal is off that file, and names the drift above that the file does not hold. A machine whose daemon.json says
+`machineConfig: enforce` shows `machine config (w7002, enforce; the portal changes nothing yet): ...` instead. Once its
+daemon has checked the file (the fence on, a trusted owner, its own id), that line says what the portal would take from
+the file (`the portal would take from the file: maxUnity 3 -> 2`), what it keeps as its own (out of its bounds) and what
+it would write into the file. Until the file is checked, or when it is held, the line shows the drift and `the portal
+takes nothing from the file: <why>` (docs/machine-config.md, "The portal's values").
 
 **The daemon's node (w6603).** Each OS has one node its daemon runs on, `PINNED_DAEMON_NODE` in
 shared/machineBaseline.ts: the agents' pinned node (`AGENT_NODE` in server/agentNode.ts, v24.22.1, and FF_NODE_VERSION in
