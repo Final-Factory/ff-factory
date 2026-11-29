@@ -69,17 +69,36 @@ test('the Dispatcher tab row shows that it scrolls, and its title matches the ot
     return !!t && !!b && b.x + b.width <= t.x + t.width + 1;
   };
   expect(await inView()).toBe(false);
-  // The arrow scrolls to the end: the last tab whole, the arrow gone, the fade now at the start.
-  await more.click();
+  // The arrow pages to the end (a page stops at a tab's edge, so a phone's row may take two): the last tab whole, the arrow
+  // gone, the fade now at the start.
+  for (let i = 0; i < 4 && (await more.count()); i++) {
+    const before = await tabs.evaluate((el) => el.scrollLeft);
+    await more.click();
+    await expect.poll(() => tabs.evaluate((el) => el.scrollLeft)).toBeGreaterThan(before);
+    await page.waitForTimeout(400);
+  }
   await expect.poll(inView).toBe(true);
   await expect(more).toHaveCount(0);
   await expect(tabs).toHaveClass(/more-start/);
   await expect(panel.getByRole('button', { name: 'Earlier tabs' })).toBeVisible();
+  // The selected tab (Requests) is scrolled out at the start: that arrow carries its accent mark.
+  await expect(panel.getByRole('button', { name: 'Earlier tabs' })).toHaveClass(/picked/);
+  await expect(more).toHaveCount(0);
+  // The tab that slid under the still pointer is not lit like the selected one (w6907's critic: "Conversation" turned
+  // near-white after the arrow's click while Requests was off screen).
+  const colour = (name: RegExp) => panel.getByRole('tab', { name }).evaluate((el) => getComputedStyle(el).color);
+  await expect.poll(async () => (await colour(/^Conversation/)) === (await colour(/^Spend/))).toBe(true);
   await settle(page);
   await stills(page, 'scrolled');
-  // The arrow at the start scrolls back.
-  await panel.getByRole('button', { name: 'Earlier tabs' }).click();
-  await expect(panel.getByRole('button', { name: 'Earlier tabs' })).toHaveCount(0);
+  // The arrow at the start pages back to the first tab.
+  const earlier = panel.getByRole('button', { name: 'Earlier tabs' });
+  for (let i = 0; i < 4 && (await earlier.count()); i++) {
+    const before = await tabs.evaluate((el) => el.scrollLeft);
+    await earlier.click();
+    await expect.poll(() => tabs.evaluate((el) => el.scrollLeft)).toBeLessThan(before);
+    await page.waitForTimeout(400);
+  }
+  await expect(earlier).toHaveCount(0);
   await expect(more).toBeVisible();
 
   // A tab chosen by its address is scrolled into view.

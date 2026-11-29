@@ -3861,15 +3861,15 @@ button.react-chip:hover {
 }
 
 .tab-row > .tabs.more-end {
-  mask-image: linear-gradient(to left, transparent 30px, #000 96px);
+  mask-image: linear-gradient(to left, transparent 30px, #000 128px);
 }
 
 .tab-row > .tabs.more-start {
-  mask-image: linear-gradient(to right, transparent 30px, #000 96px);
+  mask-image: linear-gradient(to right, transparent 30px, #000 128px);
 }
 
 .tab-row > .tabs.more-start.more-end {
-  mask-image: linear-gradient(to right, transparent 30px, #000 96px, #000 calc(100% - 96px), transparent calc(100% - 30px));
+  mask-image: linear-gradient(to right, transparent 30px, #000 128px, #000 calc(100% - 128px), transparent calc(100% - 30px));
 }
 
 .tab-row-arrow {
@@ -3878,6 +3878,17 @@ button.react-chip:hover {
   bottom: 0;
   height: auto;
   width: 32px;
+}
+
+/* After an arrow's click the tab that slid under the pointer keeps its resting colour: only the selected tab is bright. */
+.tab-row > .tabs.quiet .tab:hover:not(.active) {
+  color: var(--text-2);
+}
+
+/* The selected tab is scrolled out that way: its arrow is drawn bright, as the selected tab's label (no underline of its
+   own: a second accent mark beside the tab's reads as the selection, w6907's critic). */
+.tab-row-arrow.picked {
+  color: var(--text);
 }
 
 .tab-row-start {
