@@ -12,7 +12,7 @@ import type { Duplex } from 'node:stream';
 import { Store } from './store.ts';
 import { QUEUE_HOLD_MS, SessionManager, snapshotOf, type SessionHandle, type SessionSink } from './sessions.ts';
 import { collectResume } from './restart.ts';
-import { HOST_DIED, HOST_DIED_RESUME_MS, INTERRUPT_ANSWER_MS, DAEMON_RUN_FIELDS, MachineManager, RESUME_DELAY_MS, RemoteSession, cutOffMidTurn, daemonBehind, daemonRunState, enrolledMachines, issueMachineToken, minutesText, revokeMachineToken } from './machines.ts';
+import { DAEMON_BACKSTOP, HOST_DIED, HOST_DIED_RESUME_MS, INTERRUPT_ANSWER_MS, DAEMON_RUN_FIELDS, MachineManager, RESUME_DELAY_MS, RemoteSession, cutOffMidTurn, daemonBehind, daemonRunState, enrolledMachines, issueMachineToken, minutesText, revokeMachineToken } from './machines.ts';
 import { OLDEST_DAEMON_PROTOCOL, PROTOCOL_VERSION, protocolProblem } from './machineProtocol.ts';
 import { buildOptions } from './launch.ts';
 import { HOST_LOGIN } from './usage.ts';
@@ -1760,18 +1760,22 @@ test('w3597: a resume its daemon refuses at the agent cap is Queued for a slot, 
   const { store, sessions, mm, daemon, cleanup } = await setup();
   t.after(cleanup);
   const d = daemon();
-  await until('online', () => mm.isOnline('mx') && !!store.machines.get('mx')?.info);
+  // w6852: 60 s, not the file's 5: a daemon's start and each turn are steps the code takes by itself, and a machine-wide
+  // stall held this daemon's first line 5.5 s on BEAST (w6834 run 3: "timed out waiting for online"). 'resumed' below
+  // stays under CAP_REFUSED_HOLD_MS (60 s from the refusal), so only the slot freeing can deliver it, never a 30 s pass.
+  const STALL_MS = 60_000;
+  await until('online', () => mm.isOnline('mx') && !!store.machines.get('mx')?.info, STALL_MS);
   // The daemon's own cap is full at one agent mid-turn, while the portal counts room (on 2026-11-08 BEAST refused three
   // resumes ffu #452's merge sent in one pass: "already 6 agents running in this machine's sandboxes (max_sandbox_agents 6)").
   (d as unknown as { maxSessions: number }).maxSessions = 1;
   const busy = mm.createSession('mx', { kind: 'worker', sandbox: 'sb', title: 'busy', permissionMode: 'default' });
   sessions.send(busy.info.id, 'long build');
-  await until('mid-turn', () => busy.info.status === 'running' && busy.live);
+  await until('mid-turn', () => busy.info.status === 'running' && busy.live, STALL_MS);
   const worker = mm.createSession('mx', { kind: 'worker', sandbox: 'sb', title: 'w3564', permissionMode: 'default' });
   // Sent: until its daemon answers it takes a slot, so a second resume in the same pass waits instead of being refused too.
   sessions.send(worker.info.id, 'w3564 is unblocked: PR #452 merged. Carry on from where you left it.', 'system');
   assert.equal(mm.runningIn('mx', '*'), 2, 'the turn just sent counts as mid-turn before its daemon reports it');
-  await until('requeued', () => sessions.queued().some((q) => q.id === worker.info.id));
+  await until('requeued', () => sessions.queued().some((q) => q.id === worker.info.id), STALL_MS);
   assert.notEqual(worker.info.status, 'error', 'a cap refusal is no failure');
   const q = sessions.queued().find((x) => x.id === worker.info.id)!;
   assert.equal(q.on, 'capacity');
@@ -1786,9 +1790,9 @@ test('w3597: a resume its daemon refuses at the agent cap is Queued for a slot, 
   assert.equal(sessions.drain(), 0);
   // The busy agent's turn ends (here: it stops): the slot is free, and the resume goes by itself.
   sessions.get(busy.info.id).stop();
-  await until('resumed', () => store.readTranscript(worker.info.id).some((e) => e.kind === 'user' && e.text.includes('w3564 is unblocked')));
+  await until('resumed', () => store.readTranscript(worker.info.id).some((e) => e.kind === 'user' && e.text.includes('w3564 is unblocked')), 30_000);
   assert.equal(sessions.queued().some((x) => x.id === worker.info.id), false);
-  await until('its turn ran', () => store.readTranscript(worker.info.id).some((e) => e.kind === 'assistant'));
+  await until('its turn ran', () => store.readTranscript(worker.info.id).some((e) => e.kind === 'assistant'), STALL_MS);
 });
 
 // w3663 (lothsahn): "a newer same_machine 'run it here' timed-run verdict gets overwritten by an older 'run it elsewhere'
@@ -1920,4 +1924,69 @@ test('w5515: a Mac agent reporting an account the portal never handed it keeps t
   s.send('hello');
   await until('its turn ran', () => s.info.status === 'idle' && s.info.turns > 0);
   assert.equal(s.info.account, undefined, 'the forged account is not taken');
+});
+
+test('machine: a self_reboot message lands on the machine, sanitized, and its eligibility and reboots are logged once (w6792)', async (t) => {
+  const { store, mm, daemon, cleanup } = await setup();
+  t.after(cleanup);
+  daemon();
+  await until('online', () => mm.isOnline('mx') && !!store.machines.get('mx')?.info);
+  const lines: string[] = [];
+  t.mock.method(console, 'log', (l: string) => lines.push(String(l)));
+  const send = (selfReboot: unknown) => (mm as unknown as { onMessage(id: string, msg: unknown): void }).onMessage('mx', { type: 'self_reboot', selfReboot });
+  const at = '2026-11-28T15:00:00.000Z';
+  send({ mode: 'warn', eligible: true, why: 'automatic logon to rydin', command: 'shutdown /r' });
+  assert.deepEqual(store.machines.get('mx')!.selfReboot, { mode: 'warn', eligible: true, why: 'automatic logon to rydin' });
+  send({ mode: 'warn', eligible: true, why: 'automatic logon to rydin', last: { at, mode: 'warn', why: 'the daemon was stuck 15 min' } });
+  send({ mode: 'warn', eligible: true, why: 'automatic logon to rydin', last: { at, mode: 'warn', why: 'the daemon was stuck 15 min' } });
+  send({ why: 'no mode' });
+  assert.equal(store.machines.get('mx')!.selfReboot?.last?.at, at, 'a message that is not one changes nothing');
+  assert.deepEqual(lines.filter((l) => l.includes('self-reboot') || l.includes('rebooted itself')), [
+    'machine mx: self-reboot: eligible (warn only): automatic logon to rydin',
+    `machine mx: would have rebooted itself at ${at} (warn only): the daemon was stuck 15 min`,
+  ]);
+});
+
+test('machine: the offline backstop (w6784) warns, then enforced restarts, a daemon the redeploy leaves alone (a worker root install) once it has been offline 10 min while ssh answers, at most every 30 min', async (t) => {
+  const { mm, daemon, cleanup } = await setup();
+  t.after(cleanup);
+  const reports: string[] = [];
+  mm.report = (text) => reports.push(text);
+  const d = daemon();
+  await until('online', () => mm.isOnline('mx'));
+  mm.update('mx', { root: 'F:/ffw' } as never);
+  d.shutdown();
+  await until('offline', () => !mm.isOnline('mx'));
+  const restarts: string[] = [];
+  mm.controlDaemon = (async (id: string, action: string) => (restarts.push(`${id} ${action}`), 'restarted')) as typeof mm.controlDaemon;
+  mm.deployMachine = (() => assert.fail('a root install is never redeployed')) as never;
+  let probes = 0;
+  const ssh = async () => (probes++, true);
+  const t0 = Date.now();
+  await mm.watchOffline(t0, ssh);
+  assert.deepEqual(await mm.watchOffline(t0 + 9 * 60_000, ssh), []);
+  assert.equal(probes, 0, 'no ssh probe before 10 min');
+  assert.deepEqual(await mm.watchOffline(t0 + 11 * 60_000, ssh), [], 'warn-only acts on nothing');
+  const warns = () => reports.filter((r) => r.includes('backstop (w6784, warn-only)'));
+  assert.equal(warns().length, 1, reports.join('\n'));
+  assert.match(warns()[0], /mx has been offline 11 min while ssh reaches it; enforced, the portal would run machine_daemon restart/);
+  await mm.watchOffline(t0 + 30 * 60_000, ssh);
+  assert.equal(warns().length, 1, 'at most every 30 min');
+  assert.deepEqual(restarts, []);
+  // Enforced: one restart, then not again within 30 min.
+  const was = DAEMON_BACKSTOP.mode;
+  DAEMON_BACKSTOP.mode = 'enforce';
+  t.after(() => (DAEMON_BACKSTOP.mode = was));
+  assert.deepEqual(await mm.watchOffline(t0 + 42 * 60_000, ssh), ['mx']);
+  assert.deepEqual(restarts, ['mx restart']);
+  assert.ok(reports.some((r) => /backstop \(w6784\): mx was offline 42 min while ssh reached it; ran machine_daemon restart: restarted/.test(r)), reports.join('\n'));
+  await mm.watchOffline(t0 + 60 * 60_000, ssh);
+  assert.deepEqual(restarts, ['mx restart']);
+  // A computer ssh does not reach is left alone; one stopped on purpose too.
+  mm.update('mx', { daemonStopped: true });
+  await mm.watchOffline(t0 + 200 * 60_000, ssh);
+  assert.deepEqual(restarts, ['mx restart']);
+  mm.update('mx', { daemonStopped: undefined });
+  await mm.watchOffline(t0 + 300 * 60_000, async () => false);
+  assert.deepEqual(restarts, ['mx restart']);
 });

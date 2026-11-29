@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import os from 'node:os';
 import fs from 'node:fs';
 import path from 'node:path';
-import { gitFence, isGit } from './safeGit.ts';
+import { gitFence, isGit, REFUSED_EXIT, refusedStderr } from './safeGit.ts';
 import { execFileOffThread } from './spawnThread.ts';
 import { hasTrickName, presentAt } from './fsLink.ts';
 
@@ -25,17 +25,21 @@ export interface RunOptions {
   env?: NodeJS.ProcessEnv;
   /** Aborting kills the child; the result then has a non-zero code. */
   signal?: AbortSignal;
+  /** w6784: the probe guard's kind for a timed run (server/probeGuard.ts); default: its program, arguments and folder. */
+  probe?: string;
 }
 
 export async function run(cmd: string, args: string[], opts: RunOptions = {}): Promise<RunResult> {
   // w5541: git runs no program the checkout's own config names (server/safeGit.ts).
-  const f = isGit(cmd) ? await gitFence(args, { cwd: opts.cwd, env: opts.env }) : { args, env: opts.env ?? process.env };
+  const f: { args: string[]; env: NodeJS.ProcessEnv; refused?: string } = isGit(cmd) ? await gitFence(args, { cwd: opts.cwd, env: opts.env }) : { args, env: opts.env ?? process.env };
+  // w6834: a refused call is answered as git's fatal error, the reason its whole stderr, and git never starts.
+  if (f.refused !== undefined) return { code: REFUSED_EXIT, stdout: '', stderr: refusedStderr(f.refused) };
   return new Promise((resolve) => {
     // w6077: the daemon starts programs from its spawn thread (server/spawnThread.ts); elsewhere this is execFile itself.
     execFileOffThread(
       cmd,
       f.args,
-      { cwd: opts.cwd, timeout: opts.timeoutMs ?? 0, maxBuffer: 64 * 1024 * 1024, env: f.env, windowsHide: true, signal: opts.signal },
+      { cwd: opts.cwd, timeout: opts.timeoutMs ?? 0, maxBuffer: 64 * 1024 * 1024, env: f.env, windowsHide: true, signal: opts.signal, ...(opts.probe ? { probe: opts.probe } : {}) },
       (err, stdout, stderr) => {
         // err.code is the exit status for a program that ran, or a string like ENOENT when it could not start.
         const raw = (err as { code?: unknown } | null)?.code;

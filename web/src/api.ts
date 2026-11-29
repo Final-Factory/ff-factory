@@ -341,6 +341,13 @@ export interface SocketHandlers {
   have?: (gapMs: number) => string | undefined;
   /** w6336: the hashes of the parts the page holds (shared/pageParts.ts partsHave), so a reconnect resends only what changed. */
   parts?: () => string | undefined;
+  /**
+   * w6763: what a page's first socket sends from its saved copy (shared/pageCache.ts bootQuery): the copy's rev, its
+   * parts' hashes and whose it is, so a fresh load gets only what changed since the copy was saved.
+   */
+  boot?: () => { have?: string; parts?: string; u: string } | undefined;
+  /** w6763: for the ready report, when the saved copy was on screen and when the page's script began (ms since load). */
+  timing?: () => { shell?: number; script?: number };
 }
 
 /** Heard nothing (not even the server's ping) for this long: the socket is dead, even if it still reads open. */
@@ -374,10 +381,14 @@ export function connectSocket(h: SocketHandlers): () => void {
     if (lastCode !== undefined) q.set('code', String(lastCode));
     if (lostAt) q.set('gap', String(Date.now() - lostAt));
     if (tries) q.set('tries', String(tries));
-    const have = everOpened && lostAt ? h.have?.(Date.now() - lostAt) : undefined;
+    // w6762: this page's clock as the attempt begins; the server sets its own beside it (when the upgrade arrived).
+    q.set('at', String(Date.now()));
+    const boot = everOpened ? undefined : h.boot?.();
+    const have = everOpened && lostAt ? h.have?.(Date.now() - lostAt) : boot?.have;
     if (have) q.set('have', have);
-    const parts = everOpened ? h.parts?.() : undefined;
+    const parts = everOpened ? h.parts?.() : boot?.parts;
     if (parts) q.set('parts', parts);
+    if (boot && (have || parts)) q.set('u', boot.u);
     return `${base}?${q}`;
   };
 
@@ -400,6 +411,7 @@ export function connectSocket(h: SocketHandlers): () => void {
     const began = performance.now();
     const firstConnect = !everOpened;
     let openAt = 0;
+    let openEpoch = 0;
     let told = false;
     // A hung attempt (w5318: a failing Funnel takes the connection and never answers) fires no close for minutes.
     const hung = setTimeout(() => {
@@ -410,6 +422,7 @@ export function connectSocket(h: SocketHandlers): () => void {
       if (ws !== sock) return;
       opened = true;
       openAt = performance.now();
+      openEpoch = Date.now();
       attempt = 0;
       tries = 0;
       heard = Date.now();
@@ -421,6 +434,7 @@ export function connectSocket(h: SocketHandlers): () => void {
       if (ws !== sock) return;
       heard = Date.now();
       const inAt = performance.now();
+      const stateEpoch = heard;
       let ev: ServerEvent;
       try {
         ev = JSON.parse(typeof m.data === 'string' ? m.data : '');
@@ -431,7 +445,7 @@ export function connectSocket(h: SocketHandlers): () => void {
       h.onEvent(ev);
       if (ev.type === 'state' && !told) {
         told = true;
-        tellReady(sock, { open: openAt - began, state: inAt - openAt, parse: performance.now() - inAt }, inAt, firstConnect);
+        tellReady(sock, { open: openAt - began, state: inAt - openAt, parse: performance.now() - inAt, openEpoch, stateEpoch }, inAt, firstConnect);
       }
     };
     sock.onclose = async (e) => {
@@ -456,7 +470,7 @@ export function connectSocket(h: SocketHandlers): () => void {
   // w6336: once the first state is applied and drawn (the event batch flushes on the next frame; a task after it runs
   // after that frame's paint), the server logs every phase of this connect (server/pageSockets.ts ready). A hidden tab
   // draws no frames: it says nothing rather than a render time that is only how long it stayed hidden.
-  const tellReady = (sock: WebSocket, t: { open: number; state: number; parse: number }, inAt: number, firstConnect: boolean) => {
+  const tellReady = (sock: WebSocket, t: { open: number; state: number; parse: number; openEpoch: number; stateEpoch: number }, inAt: number, firstConnect: boolean) => {
     if (document.visibilityState === 'hidden') return;
     requestAnimationFrame(() =>
       setTimeout(() => {
@@ -464,7 +478,7 @@ export function connectSocket(h: SocketHandlers): () => void {
         const now = performance.now();
         const render = now - inAt - t.parse;
         try {
-          sock.send(JSON.stringify({ type: 'ready', ...t, render, ...(firstConnect ? { load: now } : {}) }));
+          sock.send(JSON.stringify({ type: 'ready', ...t, render, ...(firstConnect ? { load: now, ...h.timing?.() } : {}) }));
         } catch {
           // Closing as it was sent: the next open says it.
         }

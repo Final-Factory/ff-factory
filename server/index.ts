@@ -127,11 +127,13 @@ import { configureAgentAccount } from './agentAccount.ts';
 import { dataGuardSettings, footprint, gzipRatioCached, runDataGuard } from './dataGuard.ts';
 import { cleanMediaTrouble, mediaTroubleLine } from '../shared/mediaTrouble.ts';
 import { LoopWatch } from './loopWatch.ts';
+import { CpuSampler, PAGE_DEFLATE, probePool, timeNextDeflate } from './connectTiming.ts';
 import { PageSockets, PAGE_MAX_PAYLOAD, fromThisMachine } from './pageSockets.ts';
 import { costMark, costSince } from './placeCost.ts';
 import { pageAllStats } from './ffuSlotsView.ts';
 import { pageNamedSessions, pageSession, pageSessions, PageSessionsCache, SESSION_REVS_FILE, SessionRevs, sessionsPart, stateSizes } from './pageState.ts';
 import { dropKeptParts } from '../shared/pageParts.ts';
+import { holdsOwnCopy } from '../shared/pageCache.ts';
 import { StallProfiler } from './stallProfile.ts';
 import { drainOf, drainHold } from './machineDrain.ts';
 
@@ -412,6 +414,7 @@ const joinHttp = machineJoinHttp({
   githubToken: (machineId, person) => githubTokens()?.forMachine(machineId, person, `${machineId}'s worker install (the game repo's clone)`),
   script: (kind) => joinHttpScript(kind),
   commit: () => portalCommit(),
+  project: () => ({ name: projectOf(cfg).name, unity: projectOf(cfg).unity, repoUrl: cfg.repo.url }),
   refused: () => (dryRun() ? DRY_RUN_WHY : undefined),
   report: (text) => machines.report?.(text),
 });
@@ -1054,8 +1057,11 @@ const intake = new IntakeManager({
   // FFBox runs ffbox master, which takes maybe: no offer list gates it (docs/ffbox-connector-contract.md, "No negotiation").
   takesMaybe: () => true,
   // The nightly run's key (w864): minted at each fire under one name, so the night before's dies; redacted from now on.
-  mintNightlyKey: () => {
-    const key = auth.createApiKey('nightly-run', undefined, 'nightly');
+  // w6761: an extra key for the same night after a portal restart goes under a name of its own (nightly-run.<time>), so
+  // the night holding the first keeps it; each fire's plain mint revokes those too.
+  mintNightlyKey: (extra) => {
+    if (!extra) for (const k of auth.apiKeyInfos()) if (k.name.startsWith('nightly-run.')) auth.revokeApiKey(k.name);
+    const key = auth.createApiKey(extra ? `nightly-run.${Date.now().toString(36)}` : 'nightly-run', undefined, 'nightly');
     addSecretValues([key]);
     return key;
   },
@@ -1103,6 +1109,9 @@ const blockerWatch = new BlockerWatch({
   nightlyAt: () => nightlyAt,
   room: () => agents.roomNow(),
   roomFacts: () => agents.roomFacts(),
+  // w6769: the look's last synchronous steps read places() and the claims once between them.
+  placementOnce: (fn) => agents.placementRead(fn),
+  placementChanged: () => agents.placementReadChanged(),
   legacyPairs: () => agents.recheckLegacyPairs(),
   // w2079: a worker whose work a resume's move is carrying away is not lost: the sweep leaves it be.
   queued: (id) => sessions.queued().some((q) => q.id === id) || agents.isMoving(id),
@@ -2768,7 +2777,11 @@ const server = http.createServer(async (req, res) => {
 
 // Big messages (the full state a page gets when it connects, megabytes at thousands of sessions) go compressed;
 // the stream of small events does not pay for zlib. No context takeover: no zlib memory kept per page between messages.
-const wss = new WebSocketServer({ noServer: true, maxPayload: PAGE_MAX_PAYLOAD, perMessageDeflate: { threshold: 16 * 1024, serverNoContextTakeover: true, clientNoContextTakeover: true } });
+/** Page messages under this go out uncompressed (ws's perMessageDeflate threshold; zlib's buffer: PAGE_DEFLATE, w6762). */
+const PAGE_DEFLATE_THRESHOLD = PAGE_DEFLATE.threshold;
+/** w6762: samples the VM's CPU at each page connect's open and hand-off (connectTiming.ts). */
+const cpuSampler = new CpuSampler();
+const wss = new WebSocketServer({ noServer: true, maxPayload: PAGE_MAX_PAYLOAD, perMessageDeflate: { ...PAGE_DEFLATE, zlibDeflateOptions: { ...PAGE_DEFLATE.zlibDeflateOptions } } });
 /** Every page's socket, with the login it signed in as (notices meant for one person go to their pages only). */
 const clients = new Map<WebSocket, string>();
 /**
@@ -2855,6 +2868,8 @@ server.on('upgrade', (req, socket, head) => {
     return socket.destroy();
   }
   const user = auth.user(req)!;
+  // w6762: the server's clock when the page's upgrade arrived, set beside the page's own on its ready line.
+  const arrivedAt = Date.now();
   wss.handleUpgrade(req, socket, head, (ws) => {
     clients.set(ws, user);
     alive.add(ws);
@@ -2873,15 +2888,20 @@ server.on('upgrade', (req, socket, head) => {
       if (!isBinary) pageSockets.ready(ws, data.toString());
     });
     const t0 = performance.now();
+    // w6762: the CPU and the thread pool over this connect's handoff (connectTiming.ts), for the sent and ready lines.
+    const cpuAtOpen = cpuSampler.sample();
+    probePool((lag) => pageSockets.pool(ws, lag));
     const q = new URL(req.url ?? '/', 'http://x').searchParams;
     // w6336: a reconnecting page's parts it holds unchanged are left out (shared/pageParts.ts).
     const phases: [string, number][] = [];
     // w6428: what placement cost within this build (free, places, claims), for the line's 'place' part.
     const marks = [costMark(agents.placeCost.free), costMark(agents.placeCost.places), costMark(agents.placeAgain.claimsCost)] as const;
-    const whole = appState(user, q.get('have'), phases);
+    // w6763: a fresh load's rev and hashes come from the page's saved copy, taken only when it is this person's.
+    const own = holdsOwnCopy(q.get('u'), user);
+    const whole = appState(user, own ? q.get('have') : null, phases);
     const place = `${costSince('places', agents.placeCost.places, marks[1])}${costSince('free', agents.placeCost.free, marks[0])}${costSince('claims', agents.placeAgain.claimsCost, marks[2])}`.trim();
     const tKeep = performance.now();
-    const state = dropKeptParts(whole, q.get('parts'));
+    const state = dropKeptParts(whole, own ? q.get('parts') : null);
     const t1 = performance.now();
     phases.push(['kept', t1 - tKeep]);
     // w6382: a slow build is named function by function in the journal at the profile window's end (stallProfile.ts noteSpan).
@@ -2891,8 +2911,13 @@ server.on('upgrade', (req, socket, head) => {
     firstStateUntil.set(ws, Date.now() + FIRST_STATE_GRACE_MS);
     // w5861: the log says how long the first state took to build and to hand to the network (on a slow path the last
     // of it waits for the page to take what came before), so a slow open shows where its seconds went.
-    ws.send(first, () => pageSockets.sent(ws, performance.now() - t0));
-    pageSockets.opened(ws, user, req, { ms: built, bytes: first.length, sessions: state.sessions.length, delta: !!state.sessionsDelta, buildMs: t1 - t0, jsonMs: built - (t1 - t0), kept: state.partsKept, checked: pageSessionsCache.checked, work: state.workDelta ? { sent: state.work?.length ?? 0, of: state.workDelta.ids.length } : undefined, phases, place });
+    const deflate = first.length >= PAGE_DEFLATE_THRESHOLD ? timeNextDeflate(ws) : {};
+    ws.send(first, () => {
+      const sentPerf = performance.now();
+      pageSockets.cpu(ws, cpuSampler.between(cpuAtOpen, cpuSampler.sample()));
+      pageSockets.sent(ws, sentPerf - t0, sentPerf);
+    });
+    pageSockets.opened(ws, user, req, { ms: built, bytes: first.length, sessions: state.sessions.length, delta: !!state.sessionsDelta, buildMs: t1 - t0, jsonMs: built - (t1 - t0), kept: state.partsKept, checked: pageSessionsCache.checked, work: state.workDelta ? { sent: state.work?.length ?? 0, of: state.workDelta.ids.length } : undefined, phases, place }, { arrivedAt, deflate });
     if (Date.now() - lastSizesAt >= 3_600_000) {
       lastSizesAt = Date.now();
       setImmediate(() => console.log(`page state sizes: ${stateSizes(state)}`));

@@ -491,6 +491,13 @@ w1832), the daemon:
   touched. Looked for at the grant, then every 30 s (`BUILD_LOOK_MS`: the process listing costs CPU the run measures).
   Left: the holder's sandbox and its owner's tree, an exempt worker's sandbox (the urgent release builder, the nightly:
   `BenchPriority.exempt`), and a Unity whose project is no sandbox (the main clone, a person's own).
+  **Never a higher-priority build** (w4620; w6850, lothsahn: an exclusive ticket never stops running work of a higher
+  priority than its own, it waits for it): a build is left when a worker placed in its sandbox, or the session whose
+  `unity-slot run` started it (its `req-*.json` in the slots mailbox, `UnityReaper.runSession`: a detached job, a worker
+  that moved on), outranks the holder (`benchBuildExempt` in `machine/benchTurn.ts`; no mark counts low). One of equal or
+  lower priority is stopped as above. The bench queue already keeps such a build's ticket: a lower-priority waiter sets no
+  turn limit on it (game repo `bench_queue.py` `_enforce_limits`), and an urgent ticket is granted ahead of a high
+  exclusive one that waited first.
 - **pauses this machine's idle CI runners and ends CI leftovers** (w3112; on m3 on 2026-11-04 GitHub Actions jobs ran
   from 15:35 to 16:09 beside exclusive ticket t00001116, the 1-minute load average up to 24.1, about 2 idle, and debug
   `ffu-server` processes the jobs left ran on afterwards): `machine/benchRunners.ts` `BenchRunners`, every 5 s. A
@@ -634,12 +641,26 @@ the holder pid of a lease on this host. The walk stops at init/systemd/launchd a
 link only when the parent started before the child (a dead parent's pid reused on Windows). A slot player with no lease
 of its own is then judged as an orphan, as with the look off (w1196).
 
+**A game exiting, and the first look after a start (w6737).** On LothDesktop, 2026-11-28, two agents' slot players counted
+as lothsahn playing and held the machine 10+ min each: w6684's (`V:\ffw\players\slot1-0\player\finalfactory.exe`, pid
+53744) at 05:57:51Z, while `ff-leftovers end` was ending it and just after a daemon restart, and the players broker's
+(`V:\ffw\players\slot3-0\player\finalfactory.exe`, pid 100716) at 06:10:00Z, which was gone by 06:10:52Z. Windows'
+Win32_Process lists an exiting process by its name with no command line, so the slot path, and the lease (matched by slot),
+were both lost. So three more rules: a game listed with no command line that a lease on this host names by its own pid
+(the broker's and `player_slots.py launch`'s leases do) is never a person's; nor is one with no command line that an earlier
+look knew as a worker's (`agentGames`). A game whose path reads is judged by its path on every look and is never hidden by
+those two: a lease left behind by a dead player (BEAST kept such leases 6-9 h) or a remembered pid Windows gave to a
+person's game would otherwise hide that game for as long as it ran (w6745's review). And a game counts as a person's only once two looks in a row (`LEFTOVER.PERSON_LOOKS`, a minute apart) found it so, three for
+one listed with no command line (`PERSON_PATHLESS_LOOKS`). The first look after a daemon start holds nothing new; a person's
+game is found a minute later, and a hold kept from before the restart stays (it goes into its grace on that look and back
+to playing on the next).
+
 **Checking it without a person.** Start a game from outside the player pool with no worker in it or above it: no
 `FF_SESSION_ID`, `FF_SANDBOX_ID` or `FF_MACHINE_ID` in its environment or its parents', and no temp folder or sandbox in
 its command line. On Windows, `explorer.exe <exe>` makes Explorer its parent and its environment the desktop's; a new exe
 path raises the Windows Firewall prompt, so use a path whose rule exists (the Steam install's).
 
-Tests: `server/personPlay.test.ts`, the w1894 and w2994 cases in `server/leftovers.test.ts`.
+Tests: `server/personPlay.test.ts`, the w1894, w2994 and w6737 cases in `server/leftovers.test.ts`.
 
 ## Orphaned and hung batch builds are ended (w791)
 

@@ -5,10 +5,12 @@ import type { TurnUsage } from './spend.ts';
 import type { GithubPermissionId } from './githubRequirements.ts';
 import type { GhLogin } from './ghLogin.ts';
 import type { SteamClient } from './steam.ts';
+import type { SelfRebootInfo } from './selfReboot.ts';
 import type { DesktopSession } from './desktop.ts';
 import type { MachineBaseline } from './machineBaseline.ts';
 import type { Answered } from './replies.ts';
 import type { Ask } from './ask.ts';
+import type { LostCheckIn } from './lostCheckIn.ts';
 
 /** 'blocked': the editor is alive but stuck on a modal dialog, or silent for too long while starting (see unity.blocked). */
 /** A working tree's real state, read from git (docs: server/gitStatus.ts). */
@@ -753,6 +755,12 @@ export interface FfuSlotsReport {
   /** The slots a machine may make (FF_FFU_SLOTS_MAX). */
   max: number;
   slots: FfuSlotView[];
+  /**
+   * w6803: work a sweep saved on a rescue branch that is not on origin yet (machine/ffuSlots.ts pushRescue): kept in the
+   * shared clone, and tried again by a later sweep when `due` (RESCUE_RETRY_MS after the last try). `error` is why the last
+   * push failed.
+   */
+  unpushedRescues?: { branch: string; holder: string; slot: string; at: string; due: boolean; error?: string }[];
 }
 
 /**
@@ -789,8 +797,9 @@ export interface PersonPlayReport {
  */
 /**
  * A worker's place in its machine's bench queue by priority (w1628). lothsahn, 2026-10-20: "Yes, the queue should first
- * sort by priority, using the logic the worker is working on within each priority group": the highest priority of its
- * open requests, and those requests.
+ * sort by priority, using the logic the worker is working on within each priority group": the highest priority of the
+ * open requests its current turn serves (w6850, servedBy: a request it holds but no longer serves lends no priority), else
+ * of all its open requests; and those requests.
  */
 export interface BenchPriority {
   priority: WorkPriority;
@@ -1371,6 +1380,8 @@ export interface Machine {
   gh?: GhLogin;
   /** Its Steam client as its daemon last read it (w2459, shared/steam.ts): installed, running, the signed-in account id and name. */
   steam?: SteamClient;
+  /** Whether it reboots itself when its daemon stays stuck, and when it last did or (warn only) would have (w6792, shared/selfReboot.ts). */
+  selfReboot?: SelfRebootInfo;
   /** Its desktop session as its daemon last read it (w2459, shared/desktop.ts): a locked screen takes no menu clicks. */
   desktop?: DesktopSession;
   git?: GitStatus;
@@ -2493,6 +2504,15 @@ export interface WorkPair {
    */
   retryOf?: string;
   avoid?: string[];
+  /** w6687: what the asker cited for each computer on `avoid` (request_pair avoid_why), by id; kept for the audit's log, never trusted. */
+  avoidWhy?: Record<string, string>;
+  /**
+   * w6754 (the w6697 review, 1): the computers where a leg of the run this one retries failed, as the server saw it
+   * (pairFailedOn: offline, its worker errored, or no DONE while another leg said DONE). Set only by the server, so the audit
+   * counts it as a reason to keep them on `avoid`; an asker's avoid_why never does. Every retry filed since w6758 carries it
+   * (empty when no leg failed), so a retry without it was filed before (w6758, the w6756 review, 3).
+   */
+  failedOn?: string[];
   /**
    * w4925: a person's words (decide_work block's override_gate) asking this unstarted pair run to wait on a computer or an
    * hour while others have room; without them such a block is refused, and the ledger flags one that stands beside room.
@@ -2746,6 +2766,11 @@ export interface WorkItem {
   /** What happened, oldest first: "10:02 filed by Lothsahn", "10:03 merged into w11: same fix". */
   log: string[];
   /**
+   * w6758 (the w6756 review, 5): the machine exclusions the audit logged as citing no live reason ("source|machine"), so a
+   * restart does not log them again however long the log has grown since. Pruned of marks no longer carried.
+   */
+  exclusionsLogged?: string[];
+  /**
    * Recorded, not filed: a worker that started outside the ledger (the dispatcher's direct start, the dashboard, /mcp,
    * a delegation) and is listed so the ledger shows all work. It does not count against its person's filing limits.
    */
@@ -2883,6 +2908,11 @@ export interface WorkItem {
   awayMove?: { at: string; line: string };
   /** w2544: it names `machine` (its pin), so it waited for that computer instead of moving: its orchestrator was told once. */
   awayKept?: { machine: string; at: string };
+  /**
+   * w6768: a worker's own check-in came due and nothing could deliver it (its worker gone, or its computer away past the
+   * grace): Stalled with that reason until a worker on it takes a turn again (shared/lostCheckIn.ts).
+   */
+  lostCheckIn?: LostCheckIn;
   /**
    * w2358: the dispatcher's brief (start_agent's prompt) that made this timed work, or named its OS, when start_agent refused
    * it for that: needsTimed reads it as a note of that time, so decide_work queue and the room shares read the request as

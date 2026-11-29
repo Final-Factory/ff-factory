@@ -188,15 +188,16 @@ export function linuxDrmGpu(read: (p: string) => string = (p) => fs.readFileSync
 
 /**
  * The GPU probe's command in place of nvidia-smi, as a JSON array [cmd, ...args] whose output reads as nvidia-smi's (tests:
- * a fake that hangs, w6234). Unset in every install.
+ * a fake that hangs, w6234), and its deadline in ms from FFSB_GPU_PROBE_TIMEOUT_MS (w6852: a test's fake that hangs until
+ * the test lets it go, so the probe is still in flight however long the machine stalls). Both unset in every install.
  */
-function nvidiaCommand(): [string, string[]] {
+function nvidiaCommand(): [string, string[], number] {
   const o = process.env.FFSB_GPU_PROBE_CMD;
   if (o) {
     const [cmd, ...args] = JSON.parse(o) as string[];
-    return [cmd, args];
+    return [cmd, args, Number(process.env.FFSB_GPU_PROBE_TIMEOUT_MS) || 5000];
   }
-  return ['nvidia-smi', ['--query-gpu=name,memory.total,memory.used,utilization.gpu', '--format=csv,noheader,nounits']];
+  return ['nvidia-smi', ['--query-gpu=name,memory.total,memory.used,utilization.gpu', '--format=csv,noheader,nounits'], 5000];
 }
 
 /** No nvidia-smi on this computer (it could not start): not tried again until the portal restarts. */
@@ -209,8 +210,8 @@ async function gpuNow(memTotalBytes: number): Promise<ProbeResult<HostStats['gpu
   }
   let nvidia: HostStats['gpu'];
   if (!noNvidiaSmi) {
-    const [cmd, args] = nvidiaCommand();
-    const r = await runOffThread(cmd, args, 5000);
+    const [cmd, args, timeoutMs] = nvidiaCommand();
+    const r = await runOffThread(cmd, args, timeoutMs);
     if (r.timedOut) return { value: undefined, timedOut: true };
     if (r.code === -1 && /ENOENT/.test(r.stderr) && !process.env.FFSB_GPU_PROBE_CMD) noNvidiaSmi = true;
     nvidia = r.code === 0 ? parseNvidiaSmi(r.stdout) : undefined;

@@ -333,6 +333,15 @@ export class Store {
   putWork(w: WorkItem) {
     // w3706: every close, whatever made it, writes the request's final outcome before it is saved (server/findings.ts).
     settleOutcome(w);
+    // w6863: a request saved as `new` carries its undecided mark from then (its updatedAt, as the blocker watch would set
+    // it), so the watch's next tick (Orchestrators.undecidedBound) has nothing to write. Set by that tick, the mark changed
+    // requests nobody touched up to 60 s after they were filed, unseen by any page offline over the tick, which then had
+    // them resent on its reconnect (e2e/reconnectParts.spec.ts failed on it on WebKit, PR #1589).
+    if (w.status !== 'new') delete w.undecided;
+    else if (!w.undecided && w.approval?.state !== 'pending') {
+      const now = Date.now();
+      w.undecided = { since: new Date(Math.min(now, Date.parse(w.updatedAt) || now)).toISOString() };
+    }
     // Its log lines, DONE reports, [needs you] text and notes: never a secret in work.json or on screen (w1584).
     redactInPlace(w);
     this.work.set(w.id, w);

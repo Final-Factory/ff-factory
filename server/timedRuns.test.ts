@@ -102,6 +102,13 @@ test('the legs are probe_ab_win.sh\'s: its arguments, and the order flipped on e
   assert.equal(at('-ffAutomationAutoQuit'), 'true');
   assert.equal(at('-logFile'), 'V:/out/player.log');
   assert.equal(a[a.length - 1], '-ffX');
+  // w6744: vsync and the frame cap off, as probe_ab_win.sh's legs (a 60 Hz screen otherwise reads 16.7 ms on every arm),
+  // before the variant's args so its own -ffFeelVsync wins; the variant may still ask for it.
+  assert.ok(a.includes('-ffFeelProbe'));
+  assert.equal(at('-ffFeelVsync'), '0');
+  assert.equal(at('-ffFeelFps'), '-1');
+  assert.ok(a.indexOf('-ffFeelVsync') < a.indexOf('-ffX'));
+  assert.equal(timedArgsProblem(['-ffFeelVsync', '1']), undefined);
   assert.deepEqual(legArgs(TIMED_DEFAULTS, { name: 'igpu', args: ['-force-device-index', '1'] }, 1, 's', 'l').slice(-2), ['-force-device-index', '1']);
   assert.deepEqual(
     legOrder(['base', 'fix'], 2).map((l) => `${l.variant}${l.round}`),
@@ -264,10 +271,14 @@ test('end to end: two builds made on one computer are timed on a play-only one u
     return tr.go('sess-1', a);
   };
   const call = (builds: unknown[]) => timedRunFromMachine({ portalUrl, token: 'tok-beast', roots: [sandbox], cwd: sandbox, tempDir: path.join(d, 'beast', 'tmp'), args: { builds, save: 'bench.zip', rounds: 2, sample_s: 5, settle_s: 5 }, rpc });
+  // w6852: each run's result waited for up to 4 minutes, not 60 s. It is the delivery the test then checks, so a longer wait
+  // changes no assertion and a passing run takes no longer (about 4 s for all three runs here); in the full suite on a loaded
+  // BEAST, 4 node players a run and a 35-50 s stall took one run past 60 s (w6834 run 5), and passing runs took up to 110 s.
+  // A leg's own bound (legTimeoutS, about 270 s at these settings) is what would end a hung player, not this wait.
   const done = (n: number) =>
     new Promise<void>((resolve, reject) => {
-      const until = Date.now() + 60_000;
-      const look = () => (delivered.length >= n ? resolve() : Date.now() > until ? reject(new Error('no result in 60 s')) : setTimeout(look, 50));
+      const until = Date.now() + 240_000;
+      const look = () => (delivered.length >= n ? resolve() : Date.now() > until ? reject(new Error('no result in 4 minutes')) : setTimeout(look, 50));
       look();
     });
 

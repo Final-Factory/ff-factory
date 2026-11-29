@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import test from 'node:test';
 import { FREEZE_DEFAULTS, freezeWatchSettings, startFreezeWatch } from './freezeWatch.ts';
+import { tmpDir } from '../server/testTmp.ts';
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -17,8 +17,12 @@ function holdTheLoopFor(ms: number): number {
   return n;
 }
 
-function outFile(): { file: string; fd: number } {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'freeze-watch-'));
+type After = { after: (fn: () => void) => void };
+
+// w6835: every folder here is removed after its test (tmpDir with t), also when the test fails; the test's own finally
+// closes the log first. A full Windows run with a fresh TEMP had left freeze-watch-* twice and freeze-exit-* once.
+function outFile(t: After): { file: string; fd: number } {
+  const dir = tmpDir('freeze-watch-', t);
   const file = path.join(dir, 'daemon.log');
   return { file, fd: fs.openSync(file, 'a') };
 }
@@ -34,8 +38,8 @@ test('settings: defaults, bounds, and false turns it off', () => {
   assert.equal(freezeWatchSettings(false), undefined);
 });
 
-test('a frozen loop is logged while it is frozen, with the main thread\'s stack, and the process goes on', async () => {
-  const { file, fd } = outFile();
+test('a frozen loop is logged while it is frozen, with the main thread\'s stack, and the process goes on', async (t) => {
+  const { file, fd } = outFile(t);
   const w = startFreezeWatch({ afterMs: 1000, repeatMs: 60_000, fd, beatMs: 50, everyMs: 50 });
   try {
     await sleep(300); // the thread is up and has seen beats
@@ -61,8 +65,8 @@ test('a frozen loop is logged while it is frozen, with the main thread\'s stack,
   }
 });
 
-test('a freeze that goes on is said again every repeatMs; a loop that beats says nothing', async () => {
-  const { file, fd } = outFile();
+test('a freeze that goes on is said again every repeatMs; a loop that beats says nothing', async (t) => {
+  const { file, fd } = outFile(t);
   const w = startFreezeWatch({ afterMs: 1500, repeatMs: 1200, fd, beatMs: 50, everyMs: 50 });
   try {
     await sleep(900); // beating (a loaded test machine's loop stalls up to about 1 s; the threshold is above it): nothing
@@ -78,8 +82,8 @@ test('a freeze that goes on is said again every repeatMs; a loop that beats says
 });
 
 // Stage 2: a child process stands in for the daemon, since the watch ends the whole process.
-test('a freeze that reaches exitMs ends the process, after its stack is in the log', async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'freeze-exit-'));
+test('a freeze that reaches exitMs ends the process, after its stack is in the log', async (t) => {
+  const dir = tmpDir('freeze-exit-', t);
   const log = path.join(dir, 'daemon.log');
   const child = path.join(dir, 'frozen-daemon.mjs');
   const watch = pathToFileURL(path.resolve(import.meta.dirname, 'freezeWatch.ts')).href;
@@ -88,7 +92,7 @@ test('a freeze that reaches exitMs ends the process, after its stack is in the l
     `import fs from 'node:fs';
 import { startFreezeWatch } from ${JSON.stringify(watch)};
 const fd = fs.openSync(${JSON.stringify(log)}, 'a');
-startFreezeWatch({ afterMs: 1000, repeatMs: 60_000, exitMs: 2000, fd, beatMs: 50, everyMs: 50 });
+startFreezeWatch({ afterMs: 1000, repeatMs: 60_000, exitMs: 2000, fd, beatMs: 50, everyMs: 50, markerFile: ${JSON.stringify(path.join(dir, 'daemon-ending.json'))} });
 function holdTheLoopFor(ms) { const end = Date.now() + ms; let n = 0; while (Date.now() < end) n++; return n; }
 setTimeout(() => { holdTheLoopFor(30_000); fs.writeSync(fd, 'NOT ENDED\\n'); process.exit(0); }, 300);
 `,
@@ -110,12 +114,18 @@ setTimeout(() => { holdTheLoopFor(30_000); fs.writeSync(fd, 'NOT ENDED\\n'); pro
   const stack = lines.findIndex((l, i) => i > ending && /main thread is in holdTheLoopFor \(/.test(l));
   assert.ok(stack > ending, `the stack after it: ${text}`);
   assert.ok(lines.findIndex((l) => l.includes('event loop: ending the daemon now (SIGKILL)')) > stack, `the kill line, last: ${text}`);
+  // w6784: the marker the supervisor reads to tell a process stuck mid-exit after this kill, written before it.
+  const marker = JSON.parse(fs.readFileSync(path.join(dir, 'daemon-ending.json'), 'utf8')) as { pid: number; at: string; why: string };
+  assert.equal(marker.pid, p.pid);
+  assert.match(marker.why, /^freeze watch: SIGKILL after a \d+ s freeze$/);
+  assert.ok(Math.abs(Date.parse(marker.at) - Date.now()) < 30_000, marker.at);
+  assert.ok(!text.includes('still running'), text);
 });
 
 // w6611's review: after a sleep (here SIGSTOP/SIGCONT, which holds both threads), a short busy job on wake was measured from
 // the beat before the sleep and the daemon was killed. A freeze is measured from the wake. POSIX only: Windows has no SIGSTOP.
-test('a job just after a sleep is not taken for a freeze', { skip: process.platform === 'win32' && 'no SIGSTOP on Windows' }, async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'freeze-sleep-'));
+test('a job just after a sleep is not taken for a freeze', { skip: process.platform === 'win32' && 'no SIGSTOP on Windows' }, async (t) => {
+  const dir = tmpDir('freeze-sleep-', t);
   const log = path.join(dir, 'daemon.log');
   const child = path.join(dir, 'sleepy-daemon.mjs');
   const watch = pathToFileURL(path.resolve(import.meta.dirname, 'freezeWatch.ts')).href;

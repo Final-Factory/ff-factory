@@ -1751,17 +1751,23 @@ test('nightly run (w864): the night\'s key is minted at the fire and reaches onl
   // A later process of the same worker gets the same key: the lab's running night holds it.
   assert.equal(machines.hooks!.specFor(w.info, m).env?.FF_FACTORY_NIGHTLY_KEY, `ffsb_night1_${'x'.repeat(30)}`);
   assert.equal(minted, 1);
-  // A restarted portal has no key in memory: a worker already given one is not given another (that would revoke the
-  // running night's), and the next night's fire mints a fresh one, which replaces it.
+  // A restarted portal has no key in memory. w6761: a worker already given one gets an extra key beside it (on
+  // 2026-11-28 the worker FF Factory started after the 09:06 UTC restart had none, so the night was NOT DELIVERED), not
+  // the plain mint that would revoke the running night's; the next night's fire mints a plain one, which replaces both.
   intake.close();
-  const again = new IntakeManager({ cfg, store, identity: agents.identity, orchestrators: o, now: () => clock.now, mintNightlyKey: () => `ffsb_night${++minted}_${'y'.repeat(30)}` });
+  const kinds: string[] = [];
+  const again = new IntakeManager({ cfg, store, identity: agents.identity, orchestrators: o, now: () => clock.now, mintNightlyKey: (extra) => (kinds.push(extra ? 'extra' : 'plain'), `ffsb_night${++minted}_${'y'.repeat(30)}`) });
   t.after(() => again.close());
   agents.nightlyKeyFor = (ids, url) => again.nightlyRunEnv(ids, url);
-  assert.equal(machines.hooks!.specFor(w.info, m).env?.FF_FACTORY_NIGHTLY_KEY, undefined);
-  assert.equal(minted, 1);
+  assert.equal(machines.hooks!.specFor(w.info, m).env?.FF_FACTORY_NIGHTLY_KEY, `ffsb_night2_${'y'.repeat(30)}`);
+  assert.equal(machines.hooks!.specFor(w.info, m).env?.FF_FACTORY_URL, m.portalUrl.replace(/\/+$/, ''));
+  assert.equal(machines.hooks!.specFor(w.info, m).env?.FF_FACTORY_NIGHTLY_KEY, `ffsb_night2_${'y'.repeat(30)}`, 'one extra per restart, not per process');
+  assert.deepEqual(kinds, ['extra'], 'never a plain mint, which would revoke the key the running night holds');
+  assert.equal(machines.hooks!.specFor(other.info, m).env?.FF_FACTORY_NIGHTLY_KEY, undefined, 'still no other worker');
   clock.now = NY_0300_EDT + 86_400_000 + 60_000;
   again.checkNightlyRun();
-  assert.equal(minted, 2, 'the next night mints its own');
+  assert.equal(minted, 3, 'the next night mints its own');
+  assert.deepEqual(kinds, ['extra', 'plain']);
 });
 
 test('nightly run (w864): after a restart, a night whose worker never got its key gets a fresh one', (t) => {
@@ -1867,6 +1873,27 @@ test('nightly merge review (w905): its worker\'s jobs are filed as the Sentry\'s
   const next = work().find((w) => w.source?.kind === 'nightly-review' && w.id !== review.id)!;
   assert.equal(next.source?.nightlyReview?.since, 'e'.repeat(40));
   assert.match(next.brief, /The last review got to master `eeeeeeee/);
+});
+
+test('nightly merge review (w6767): a closing report without REVIEWED-THROUGH does not lose the one an earlier report had', (t) => {
+  const { intake, clock, work, store } = reviewClock(t);
+  clock.now = NY_0600_EDT - 60_000;
+  intake.checkNightlyReview();
+  clock.now = NY_0600_EDT + 60_000;
+  intake.checkNightlyReview();
+  const review = work().find((w) => w.source?.kind === 'nightly-review')!;
+  // The review report was kept in the request's record, but the portal never saw it as a turn end (w6764's sequence).
+  const at = new Date(clock.now).toISOString();
+  store.putWork({ ...store.work.get(review.id)!, findings: [{ at, by: 'abc', text: REVIEW_REPORT }] });
+  const closing = 'The follow-up is filed; nothing waits on it.';
+  intake.onNightlyWorkerTurn([review.id], closing);
+  const [x] = intake.summary().nightly!.reviews!;
+  assert.deepEqual([x.status, x.reviewedThrough], ['done', 'e'.repeat(40)]);
+  // The closing report alone, on a request that ended: the grace-period check reads the record too.
+  clock.now = NY_0600_EDT + 86_400_000 + 60_000;
+  intake.checkNightlyReview();
+  const next = work().find((w) => w.source?.kind === 'nightly-review' && w.id !== review.id)!;
+  assert.equal(next.source?.nightlyReview?.since, 'e'.repeat(40));
 });
 
 test('nightly merge review (w905): a review that ends without reviewing tells its person', (t) => {

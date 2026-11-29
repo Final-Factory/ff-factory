@@ -233,8 +233,68 @@ its time with V:'s last dismount (events 300 and 303 in `Microsoft-Windows-ReFS/
 id, f1ab3378 on LothDesktop). A remount logs no event 7 ("stopped monitoring") there; only the service's own stop
 did (2026-11-27 22:59Z, measured).
 
+**The repair runs by itself (w6597).** `ffsb-helper-deduprepair` runs `refs-dedup-repair.ps1` every night at 01:30, before
+the 02:00 (local) dedup job, and the helper's `mount`, `compact` and `grow` start it at once when their watch finds no
+event 6. It reads the two event logs and the volume task's state, and calls the drive broken when V:'s last dismount is
+newer than its last event 6, when the last job failed with 0x80070015 since the last event 6, or when the volume's task
+has been Running for more than 3 hours since the last job started. To repair, it stops `refsdedupsvc`, tries `schtasks /end` on the volume's
+task if that is still Running, starts the service, and waits up to 2 minutes for a new event 6. Its result is
+`C:\ProgramData\ffsb-helpers\results\dedup-repair\dedup-repair.json` (one line per run in `dedup-repair.log` beside it),
+and each result records the account, groups and privileges that run had (`whoami`).
+It runs with only the rights the repair needs: as LOCAL SERVICE with the task's own SID (`ProcessTokenSidType
+Unrestricted`) and no privilege but `SeChangeNotifyPrivilege`. The installer grants that SID one ACE on `refsdedupsvc`
+(`LCRPWP`: query status, start, stop) and write on its own results folder, and nothing else. It saves the service's
+security descriptor as it was first found in `refsdedupsvc.sddl.orig`. That copy is never restored from: a Windows update can
+change the descriptor later, so restoring the copy by hand would undo that update's change; to take the grant away, use `-Uninstall`.
+Installed and updated like the other helper tasks
+(`devdrive.ps1 ensure`, `install-privileged-helpers.ps1 -Actions deduprepair`). The app's user may start it but not change it.
+`-DedupRepairMode check` installs it to find and log only. `-Uninstall` removes the task and the ACE, and reads the descriptor
+back to confirm the ACE is gone. Neither is a lasting off switch: the next `devdrive.ps1 ensure` or elevated worker update
+registers the task again in repair mode.
+A read the repair cannot make fails loudly (`ok=false`): an event log it may not read, or a volume task whose state
+the Task Scheduler refuses it (`unreadable`), is never taken as "nothing to repair" or "repaired". Nor is a volume task that is there but has no next run time
+(Disabled, or no trigger): it is reported (`ok=false`) without a restart, which would not change the task (w6799). It reads the task and
+the service through their APIs (the Task Scheduler's `Schedule.Service`, the service controller), not the text of
+`schtasks` or `sc query`, whose words are translated on a non-English Windows; "missing" is the Task Scheduler's own
+not-found code, 0x80070002 or 0x80070003 (w6796).
+Once it has stopped the service it always starts it again (a second try if the first start is refused), whatever fails
+after the stop. Stopping the service deletes the volume task, and that task is the nightly job's trigger, so "repaired"
+needs it back with a next run time (a Disabled task has none): the run waits up to 120 s for the service to register it
+again and fails (`ok=false`) if it does not. The script never makes the task itself. A missing volume task is also a reason
+to repair on its own, but only once: when a repair's restart did not bring it back (dedup turned off on V:, say), the next
+runs report it (`ok=false`, "not restarting the service again", so the watch warns each day) without restarting the service,
+until V: is next dismounted and mounted (w6796). (Measured on LothDesktop,
+2026-11-28: after the ops worker's stop and start the task was back, registered anew (never run, next run 02:00); on
+windows-latest, which watches no volume, it stays missing.) (The
+first forced test on LothDesktop, 2026-11-28, left the service stopped: `schtasks /query` of the deleted task wrote to
+stderr, which Windows PowerShell 5.1 treats as a terminating error under `Stop`. Native commands now run through a helper
+that keeps their stderr as text.)
+
+**The forced test.** Starting the volume task by hand does not trigger a repair: it logs a fresh job start, and a task is
+stuck only after 3 hours Running. The test mode does: `install-privileged-helpers.ps1 -Actions deduprepair -DedupRepairMode
+force` registers the task to repair whatever the state. Then, elevated:
+0. Check no dedup job is running on V: (the volume task is not Running and the newest ReFsDedupSvc event is not a
+   start, 3).
+1. `schtasks /run /tn "\Microsoft\Windows\ReFsDedupSvc\{<volume GUID>}"` and check it shows Running. A real dedup job
+   starts and the repair's service stop cuts it short; the next nightly job runs as usual.
+   This makes the test cover a Running task.
+2. `schtasks /run /tn ffsb-helper-deduprepair`, wait until it is not Running, and read `dedup-repair.json`. Want `did` to
+   list the stop, the task gone or ended, the start and `service RUNNING`; `state` "repaired" with a new event 6 and
+   "volume task back"; and then check it yourself: `schtasks /query /tn "\Microsoft\Windows\ReFsDedupSvc\{<volume GUID>}"
+   /fo list` answers, not Running, with a Next Run Time (the nightly trigger). (Those field names are English Windows';
+   the script itself reads the Task Scheduler's API.)
+3. `install-privileged-helpers.ps1 -Actions deduprepair` again, which puts it back in repair mode. Never leave it in force
+   mode: it would restart the service every night.
+If it goes wrong: elevated, `sc.exe start refsdedupsvc`, then wait for event 6 for V: and check the volume task answers
+with a Next Run Time as in step 2. If the task is still missing, stop there and ask: making it again is a dedup setting.
+The Dev Drive e2e runs force mode as the task (LOCAL SERVICE) on windows-latest, and runs the script elevated with
+`-FailAfterStop` to prove the service is started again after a fault.
+
 The full log is `C:\ProgramData\ffsb-helpers\results\refs-dedup-trial.log`. To undo:
 `Clear-ReFSDedupSchedule -Volume V:` then `Disable-ReFSDedup -Volume V:`. Data already shared stays shared (sourced).
+Then remove the repair task too: `install-privileged-helpers.ps1 -Uninstall -Actions deduprepair`. Otherwise its 01:30 run
+finds no volume task, restarts refsdedupsvc once, and then reports "not restarting" every night. The next
+`devdrive.ps1 ensure` or elevated worker update registers it again; the back-off above keeps that to a warning.
 
 **The daily job is incremental, so a weekly full pass runs too (w4502).** `Start-ReFSDedupJob` without `-FullRun` processes
 "only new or changed files" (Microsoft's docs). On 2026-11-16 the nightly job reported success (29 min, result 0) while 54 GB

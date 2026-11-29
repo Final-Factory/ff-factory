@@ -995,7 +995,7 @@ export function workerRules(w: Pick<WorkItem, 'id' | 'source' | 'brief' | 'triag
       `This is the night ${d}'s merge review, the Nightly Regression Sentry's job, filed by the portal's job timer (docs/intake.md, "The nightly merge review"). Your instructions are the game repo's \`scripts/nightly/merge-review.md\` on origin/master: read it first and follow it. It holds the Sentry's charter, its two duties, the brief templates and the risk ranking.`,
       '',
       `- Review the merges to origin/master ${s.nightlyReview?.since ? `after \`${s.nightlyReview.since}\` (where the last review got to): \`git log --first-parent ${s.nightlyReview.since}..origin/master\`` : 'of the last 24 hours (no earlier review is on record)'}.`,
-      "- Do not run the jobs yourself: you write their briefs. The portal files each one as a request, auto-approved, for the dispatcher to place, exactly as the Sentry's delegations were. The one pull request you open is merge-review.md's one-time archive of the Sentry's folder (docs only; merge it on green CI).",
+      "- Do not run the jobs yourself: you write their briefs. The portal files each one as a request, auto-approved, for the dispatcher to place, exactly as the Sentry's delegations were. You open no pull request: merge-review.md's jobs are the whole output.",
       "- Before you write a job, check that nothing already covers it: tonight's nightly lab regressions (the nightly intake files those itself; your brief lists the open ones, and `bash scripts/nightly/nightly_worker.sh where <date>` names the night's report on this machine, read-only), an open PR or branch on the same fix (`gh pr list`, `git branch -r --list 'origin/regress/*' 'origin/tests/*'`), and the requests your brief names. Name what you skipped and why.",
       '',
       'End your final message with one block per job, exactly in this form, each line on its own:',
@@ -1005,7 +1005,7 @@ export function workerRules(w: Pick<WorkItem, 'id' | 'source' | 'brief' | 'triag
       '<the full brief, as merge-review.md\'s templates write it>',
       'END-NIGHTLY-JOB',
       '```',
-      'then one line `REVIEWED-THROUGH: <the full sha of the newest origin/master commit you reviewed>`, then `RESOLVED: nightly review <date>: <n> jobs (<the PRs they cover>)`. A night with nothing to check still ends with REVIEWED-THROUGH and RESOLVED: `RESOLVED: nightly review <date>: nothing to check`. The portal files the jobs once; a resent block is not filed twice.',
+      'then one line `REVIEWED-THROUGH: <the full sha of the newest origin/master commit you reviewed>`, then `RESOLVED: nightly review <date>: <n> jobs (<the PRs they cover>)`. Every final report repeats the REVIEWED-THROUGH line, including a short closing report sent after a follow-up or a resume: the portal keeps the newest one it finds, but never leave it out. A night with nothing to check still ends with REVIEWED-THROUGH and RESOLVED: `RESOLVED: nightly review <date>: nothing to check`. The portal files the jobs once; a resent block is not filed twice.',
     ].join('\n');
   }
   if (s.kind === 'master-batch' && s.masterBatch?.kind === 'gate-miss') {

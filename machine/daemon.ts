@@ -21,7 +21,7 @@ import { FenceGate, fenceKindFor, fenceWanted } from './fenceGate.ts';
 import { installShellGroups, readShellGroups, shellGroupEnv, shellGroupsDir } from './shellGroups.ts';
 import { liveSessionIds, lockTranscripts, probeTranscriptLockAsync, unlockTranscripts } from '../server/transcriptLabels.ts';
 import { deleteGenericCreds, ghConfigDirFor, isLabelledMedium, labelLow, labelNoReadUp, unlabelNoReadUp, noReadUpTargets, onSystemDrive, openNoReadUp, relabelInside, NO_READ_UP, type Exec, LowCopies, lowCopiesWanted, ownerGameDataLock, lowDiskImages, toolsDiskPlan, type ToolsDiskLockMode, pickEnv, PROBE_ENV_KEYS, removeEntry, toolsShimsDir, windowsShims, windowsShimsDir, dropOldToolsShims, lowToolsDir, quarantineStrayShims, lowEnv, lowRunners, lowTargets, lowUnityDir, lowUnityJunctions, strayLowServers } from './lowIntegrity.ts';
-import { compilerServersAsync } from './compilerServer.ts';
+import { compilerServersAsync, compilerServersLookAsync, isStrayLowServer, newStrayLines, strayPlan, unityProcessesAsync } from './compilerServer.ts';
 import { agentGitBash, agentGitPathDir } from '../server/agentGit.ts';
 import { createRequire } from 'node:module';
 import { CATALOG, buildOptions, githubCredentialEnv, type CatalogTool, type LaunchSpec, type ToolHandler } from '../server/launch.ts';
@@ -29,14 +29,17 @@ import { MAIN_CLONE_NO_AGENTS, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION, RELOCAT
 import { writeFileDurable } from '../server/durable.ts';
 import { LoopWatch, linkBeat, loopLabel, loopRun } from '../server/loopWatch.ts';
 import { StallProfiler } from '../server/stallProfile.ts';
-import { freezeWatchSettings, startFreezeWatch, type FreezeWatch } from './freezeWatch.ts';
+import { DAEMON_ENDING_MARKER, freezeWatchSettings, startFreezeWatch, type FreezeWatch } from './freezeWatch.ts';
+import { DAEMON_ALIVE_EVERY_MS, portalUnreachableBy, readSelfReboot, writeAlive, type PortalUnreachable } from './selfReboot.ts';
 import { execFileOffThread, useSpawnThread } from '../server/spawnThread.ts';
+import { useProbeGuard } from '../server/probeGuard.ts';
 import { warmScopeProbes } from './linuxScope.ts';
 import { FF_LANDLOCK, makeOpenRootChildren, readLockArgs, writeLockArgs } from './writeLock.ts';
 import { ensureDaemonOnlyDirs, ensureReadBackDirs, judgeReadProbe, READ_PROBE_SCRIPT, readFenceMode, readFenceModeFile, readFenceOnHeld, readFenceProbeTargets, readRulesForNewRun, ownerSocketsAfterProbe, OWNER_SOCKET_PROBE_TIMEOUT_MS, sayOwnerSocketProbe, sayReadProbe, secretsDirs, loginFenceFiles, LOGIN_LABEL_ON_SYSTEM_DRIVE, SOCKET_PROBE_SCRIPT, writeInPlace, writeReadFenceMode, type ReadFenceMode } from './readFence.ts';
 import { FENCE_READ_ALLOW, fenceRootReadBack } from '../server/daemonReads.ts';
 import { TRANSCRIPTS, linkTranscripts, transcriptsLinked } from './transcriptLock.ts';
 import { decideStoreLock, storeLockLine, watchStore, type StoreLockDecision } from './storeLock.ts';
+import { slotFenceLine, slotFenceMode, slotFenceSetting, watchSlotFence } from './slotFence.ts';
 import { DaemonWrites, SlotCaches, asDaemonWrite, idleForRefresh, inFolder, within, sharedLockBlockers, sharedLockedFolders, sharedLockLine, sharedLockSetting, slotCacheDir, slotCacheEnv, watchShared, type SharedLockSetting } from './slotCaches.ts';
 import { makeSharedLockDirs } from './sharedLockPaths.ts';
 import { lockIn } from './lockIn.ts';
@@ -64,6 +67,7 @@ import { SandboxPool, realPoolDeps, totalAgentsRefusal, type PoolDeps } from './
 import { describeCounted, type AgentCensus, type CensusAgent } from '../server/agentCensus.ts';
 import { batchUnityIn, holdParts, nightsIn, slotRunsFor, switchHoldRefusal } from './switchHolds.ts';
 import { liveRunGuardModeOf } from './liveRunGuard.ts';
+import { ReadLog, readLogModeOf } from './readLog.ts';
 import { gitPackagesModeOf } from './gitPackages.ts';
 import { UnitySlots, editorInstancePid, editorInstancePidAsync, gamePlayers, unityProcesses, writeShims, isAlive, runsIn, slotRpcHandlers, slotsDir, type Preempt } from './unitySlots.ts';
 import { McpScopes, mcpHomeStatusDir, mcpStatusDir, resolveUnityMcpServer, scopedUnityMcp, uvWarmRuns, mcpPlaces, workerEditorStatusDir, type StdioServer } from './unityMcp.ts';
@@ -113,7 +117,7 @@ import { POLL_MS as PROCS_POLL_MS, ProcsBroker, procsMailbox } from './procsBrok
 import { installPrShim } from './prFlow.ts';
 import { FFU_SLOTS_DEFAULT_MAX, installFfuSlotShim, readFfuSlotsReport, runFfuSlotSweep } from './ffuSlots.ts';
 import { FfuSlotAutoSweep } from './ffuSlotAutoSweep.ts';
-import { agentNodePathDir } from '../server/agentNode.ts';
+import { agentNodePathDir, shimNode } from '../server/agentNode.ts';
 import { hasOwnGithub, holdKeychainLeg, judgeToolLeg, KEYCHAIN_MACH_SERVICES, keychainHeld, keychainHoldFile, machineGhEnv, machineGhToken, ownerReadDenied, ownerRunWiring, ownerSocketDenyArgs, ownerSocketPaths, ownerSocketProbeTargets, ownerToolLegs, PROBE_KEYCHAIN_ITEM, sayOwnerRules, sayOwnerLabels, ownerLabelTargets, ownerLabelMode, ghLoginStorage, machineGhStatusEnv, ghLoginToFile, ghLoginToKeyring, realGhRun, OWNER_GH_MOVED_NOTE, workerGhConfigDir, type ToolLegVerdict } from './ownerSecrets.ts';
 import { installPythonShim, trustedGh } from './evidenceGate.ts';
 import { ghAppPaths, ghAppRunEnv, ghAppSessionSetup, installGhAppShims, refreshSessionTokens, sessionTokensDir, writeGhAppTokens, type GhAppSetup } from './ghApp.ts';
@@ -129,11 +133,12 @@ import { BenchRunners, isOpsRunner, readListenerLog, readRunnersFile, runnerCens
 import { applyDaemonTmpdir, systemTempDir } from './daemonTemp.ts';
 import { DROPIN_NAME, RunnerUnits, findRunnerUnits, runnerTempDir } from './runnerUnits.ts';
 import { RunnerEnv, runnerEnvOps, sameRoot } from './runnerEnv.ts';
+import { RunnerOwnership, installInstance, ownedUnits } from './runnerOwner.ts';
 import { CI_FIRST, CiFirst, linuxReads, parseScopeList, parseScopeShow } from './ciFirst.ts';
 import { WIN_CI_FIRST, WinCiFirst, machineBusyMs, readLowered, writeLowered } from './ciFirstWin.ts';
 import { RunnerPriority, parseProcRows, parseTaskRows, processPriorityScript, runnerPriorityMode, runnerTaskScript } from './runnerPriority.ts';
 import { cpuSampler, LOAD_GATES, LoadGate, readLoadGateFile, winSuspendScript, writeLoadGateFile } from './loadRunners.ts';
-import { askPlayerToQuit, BenchTurn, closedDetail, holderSandboxes, writeClosedFile, type Holder } from './benchTurn.ts';
+import { askPlayerToQuit, BenchTurn, benchBuildExempt, benchOutranks, closedDetail, holderSandboxes, writeClosedFile, type Holder } from './benchTurn.ts';
 import { GRACE_MIN, PersonPlay, personEnds, personHolderText, personHoldText, personTicket, priorityOf, setPriorityOf, treeOf, type PersonPlaySettings } from './personPlay.ts';
 import { benchTicketFor, pythonExe, queueTickets, refreshTrustedBenchAsync, type QueueTicket } from './benchQueue.ts';
 import { runSteamJob } from './steamUpload.ts';
@@ -153,7 +158,8 @@ import { TrayHost, trayInstance } from './tray.ts';
 import { FirefoxCloser, closeFirefox, firefoxFile, winFirefoxDeps } from './firefox.ts';
 import { GhLoginWatch, LOOK_EVERY_MS as GH_LOOK_EVERY_MS, lookHostsFile, type GhLoginDeps } from './ghLogin.ts';
 import { READ_EVERY_MS as STEAM_READ_EVERY_MS, SteamClientWatch, realSteamDeps, type SteamClientDeps } from './steamClient.ts';
-import { DaemonRpc, legacyRpcInfoFile, loadRpcKey, makeToken, rpcInfoFile, rpcKeyFile, RPC_ENV, TOKEN_ENV, type RpcHandler } from './daemonRpc.ts';
+import { SteamStarter, realSteamStartDeps, steamStartMsgProblem, type SteamStartDeps } from './steamStart.ts';
+import { DaemonRpc, RpcRefused, legacyRpcInfoFile, loadRpcKey, makeToken, rpcInfoFile, rpcKeyFile, RPC_ENV, TOKEN_ENV, type RpcHandler } from './daemonRpc.ts';
 import { BenchProxy } from './benchProxy.ts';
 import { MEDIUM_AGENT_VAR, fixUserPath, planMediumCaches, planMediumFolders, type MediumCaches, type MediumCachesMode, type MediumFolders, type MediumFoldersMode } from './mediumFolders.ts';
 import { UvCachePruner, applyMediumUvToolDir, findUv, mediumUvCacheDir, mediumUvCacheFor, runQuiet, runQuietEnv, sandboxUvEnv, seedCargoHome, warmUvCache, workerCargoHome, workerCargoHomeDir, workerDeterminismAuditDir, workerToolCacheEnv, workerUvCacheDir } from './sharedCaches.ts';
@@ -339,6 +345,12 @@ export interface DaemonConfig {
    */
   runnerPriority?: 'off' | 'warn' | 'enforce';
   /**
+   * w6853: CI runner folders this daemon owns besides those machine/runnerOwner.ts finds by itself (under <root>/ffu-runners,
+   * whose bench hook names this worker root, or hookless outside every ffu-runners folder on the main install). Warn-only for
+   * now: a runner not owned is still managed and said once as "would leave it alone". Read at the daemon's start.
+   */
+  ownRunners?: string[];
+  /**
    * w5863, w5899: the path fence (machine/pathFence.ts, docs/worker-fence.md "The agents' PATH folders"): "on" (the default
    * when unset) puts the unity-slot shims on every agent's PATH in <root>/tools-medium/shims, which fenced workers cannot
    * write; "warn" leaves them in the mailbox's bin and logs each write there the daemon did not make; "off" leaves them there
@@ -364,10 +376,22 @@ export interface DaemonConfig {
    */
   hostRestage?: 'warn' | 'on';
   /**
+   * w5616 (stage 3 of w5544): the per-slot write fence on macOS and Linux (machine/slotFence.ts, docs/worker-fence.md
+   * "Per-slot fence"): "warn" watches the root folders it would close to every sandbox worker and logs each change there,
+   * refusing nothing; "on" is the enforcing fence, not built yet, and runs as "warn". Off when unset; decided once per
+   * daemon process; set remotely by `ops_worker machine_update slot_fence`.
+   */
+  slotFence?: 'off' | 'warn' | 'on';
+  /**
    * w6378: a trim, release or delete of a sandbox where a run of its worker still lives (a night, a unity-slot run, a
    * batchmode Unity): "warn" (default) logs a WARNING and goes ahead; "off" looks at nothing (machine/liveRunGuard.ts).
    */
   liveRunGuard?: 'off' | 'warn';
+  /**
+   * w6599: the worker read log, Windows only (machine/readLog.ts): "warn" (default) records what workers open outside the work
+   * folder and not on its allowlist, refusing nothing; "off" runs no ETW session and stops one an earlier daemon left.
+   */
+  readLog?: 'off' | 'warn';
   /**
    * w6412: a git package a sandbox's Packages/manifest.json names that its Library/PackageCache lacks (machine/gitPackages.ts):
    * "warn" (default) names it, the cause and the route in the start note, `unity status`, the switch's notes and the
@@ -601,6 +625,8 @@ export interface Probes {
   gh?: GhLoginDeps['run'];
   /** The Steam client's keys, files and process (w2459, machine/steamClient.ts). Tests leave it out: the host's Steam is not theirs. */
   steam?: () => SteamClientDeps;
+  /** Starting the installed Steam client in the desktop session (w6727, machine/steamStart.ts), Windows only. Tests leave it out. */
+  steamStart?: (log: (line: string) => void) => SteamStartDeps;
 }
 
 const REAL_PROBES: Probes = {
@@ -610,6 +636,7 @@ const REAL_PROBES: Probes = {
   bashTmp: () => ensureGitBashTmp(),
   gh: run,
   steam: realSteamDeps,
+  steamStart: realSteamStartDeps,
 };
 
 /** Builds a session; the real one is an AgentSession, tests pass a fake. */
@@ -642,6 +669,8 @@ const STATS_MS = 15_000;
 const HOST_SINCE_MS = 20_000;
 /** w6675: a Unity MCP status refresh still running after this is left behind (logged), and a new one starts. */
 export const MCP_REFRESH_HUNG_MS = 60_000;
+/** w6695: how long an exiting daemon waits for agent host commands still being appended (w6703; BEAST measured 59 s appends). */
+const HOST_COMMANDS_EXIT_CAP_MS = 30_000;
 /** w5615: how often the clone keeper looks for a sandbox whose caches to make, merge back or refresh. */
 const SLOT_CACHES_EVERY_MS = 10 * 60_000;
 /** w6393: how long a light folder's create waits for its cache clones before it answers: below the portal's 60 s for the create (server/machines.ts createLightFolder). */
@@ -755,6 +784,7 @@ export class Daemon {
   readonly ciFirst: CiFirst;
   /** w6110: the same on a Windows CI-first machine (WIN_CI_FIRST: lothdesktop), by priority class; warn only so far: it logs. */
   readonly winCiFirst: WinCiFirst;
+  readonly readLog: ReadLog;
   readonly runnerPriority: RunnerPriority;
   /** w1829: what a worker's next message hears about its player a timed run's turn asked to quit. */
   private readonly benchPlayerNotes = new Map<string, string>();
@@ -768,6 +798,10 @@ export class Daemon {
   private personLookAt?: string;
   /** w1860: the portal's bench marks per session (its last bench_priorities): an exempt worker's builds are never stopped. */
   private benchMarks: Record<string, BenchPriority> = {};
+  /** The worker sessions placed in sandbox `id` now (w6850: the bench turn ranks what runs there by them). */
+  private placedIn(id: string): string[] {
+    return [...this.entries].filter(([, e]) => e.spec?.sandbox === id).map(([sid]) => sid);
+  }
   /** w1962: the portal's last bench_priorities (its marks as sent), the passed shared tickets, and what was written last. */
   private benchSent?: { singleWorker?: boolean; noTimedRuns?: NoTimedRuns; timedAsk?: TimedAskMark };
   private benchPassed?: Record<string, PassedMark>;
@@ -779,6 +813,13 @@ export class Daemon {
   private ghLogin?: GhLoginWatch;
   /** The machine's Steam client: installed, running, signed in, as which account (w2459, machine/steamClient.ts). */
   private steamClient?: SteamClientWatch;
+  /** What it last sent of the supervisor's self-reboot file (w6792), as JSON: sent again only when it changes, and after each hello. */
+  private selfRebootSent?: string;
+  /** w6792: the link the portal welcomed (welcomed stays true across links), and the last try that could not reach it. */
+  private welcomedLink?: WebSocket;
+  private portalUnreachable?: PortalUnreachable;
+  /** Starts the installed Steam client in the desktop session: a person's steam_start and the players broker's self-healing (w6727). */
+  private steamStarterMade?: SteamStarter;
   /** Claude Code's own transcripts on this computer, kept free of the secret values this daemon knows (w1688). */
   private cliScrub?: CliScrubber;
   /** The secrets named so far as too short to mask by value (logged once each, by name). */
@@ -921,8 +962,30 @@ export class Daemon {
   /** How a restart over the link ends this process (its supervisor starts it again); tests replace it. */
   exitForRestart = () => {
     this.shutdown();
-    setTimeout(() => process.exit(0), 500);
+    void this.exitWhenWritten().then(() => process.exit(0));
   };
+
+  /**
+   * w6695: resolves once every hosted session's commands are in its in.jsonl (an append under way off the loop, w6703's
+   * review: a send lost on exit is never delivered), or after capMs.
+   */
+  hostCommandsWritten(capMs = HOST_COMMANDS_EXIT_CAP_MS): Promise<void> {
+    const hosted = [...this.entries.values()].map((e) => e.s).filter((s): s is HostedSession => s instanceof HostedSession);
+    let timer: NodeJS.Timeout | undefined;
+    const cap = new Promise<void>((r) => {
+      timer = setTimeout(() => {
+        log(`shutting down: agent host commands still being written after ${capMs / 1000} s; exiting anyway`);
+        r();
+      }, capMs);
+      timer.unref?.();
+    });
+    return Promise.race([Promise.all(hosted.map((s) => s.flushed())).then(() => undefined), cap]).finally(() => clearTimeout(timer));
+  }
+
+  /** After shutdown(): at least 500 ms as before, and until the hosts' commands are written (capped). */
+  exitWhenWritten(): Promise<void> {
+    return Promise.all([this.hostCommandsWritten(), new Promise((r) => setTimeout(r, 500))]).then(() => undefined);
+  }
 
   /**
    * A newer daemon of this machine answers its Unity slots mailbox (w1918: three answered LothLaptop's): this older one ends
@@ -1190,11 +1253,16 @@ export class Daemon {
       closePlayer: (pid) => askPlayerToQuit(pid, platform),
       notePlayer: (session, text) => this.benchPlayerNotes.set(session, text),
       // w1860: the other sandboxes' builds, test runs and batch compiles stop too (the reaper's way of ending one)
-      builds: (procs) => this.reaper.batches(procs).map((c) => ({ pid: c.u.pid, sandbox: c.place.id })),
-      exemptSandbox: (id, holder) => {
-        const rank = (s: string | undefined) => priorityRank((s && (this.benchMarks[s]?.level ?? this.benchMarks[s]?.priority)) || 'low');
-        return [...this.entries].some(([sid, e]) => e.spec?.sandbox === id && (this.benchMarks[sid]?.exempt === 'nightly' || rank(sid) > rank(holder)));
+      // w6850: each build carries the session of the unity-slot run that started it, so exemptSandbox ranks its own request
+      builds: (procs) => {
+        const runs = runsIn(this.slots.dir);
+        return this.reaper.batches(procs).map((c) => {
+          const session = this.reaper.runSession(c.u, procs, runs);
+          return { pid: c.u.pid, sandbox: c.place.id, ...(session ? { session } : {}) };
+        });
       },
+      exemptSandbox: (id, holder, buildSession) => benchBuildExempt(this.benchMarks, this.placedIn(id), holder, buildSession),
+      outranksHolder: (sandbox, holder, session) => benchOutranks(this.benchMarks, [...(sandbox ? this.placedIn(sandbox) : []), session], holder),
       stopBuild: (pid, _sandbox, why) => this.reaper.endBatch(pid, why),
       lowerBuild: (pid, procs) => {
         const tree = treeOf(pid, procs);
@@ -1213,6 +1281,13 @@ export class Daemon {
       log: (line) => log(line),
       now: () => Date.now(),
     });
+    // w6853: several FF Factory instances can share a machine (BEAST): each daemon changes only its own runners
+    const owners = new RunnerOwnership(
+      { workerRoot: cfg.root, platform: process.platform, listed: Array.isArray(cfg.ownRunners) ? cfg.ownRunners.filter((x): x is string => typeof x === 'string') : [], mainInstall: !installInstance(cfg.root) },
+      (line) => log(line),
+      // warn-only (lothsahn's lockout rule): the enforce step is its own PR, once no machine's log names a Final Factory runner
+      { enforce: false },
+    );
     // w3112: no CI job beside a timed run (a person's game does not pause them: only a timing needs the machine quiet)
     this.benchRunners = new BenchRunners({
       holder: () => this.timedHolderHere(),
@@ -1221,6 +1296,7 @@ export class Daemon {
       signal: (pid, sig) => (!real ? 'not a real daemon' : process.platform === 'win32' && sig !== 'SIGTERM' ? winSuspend(pid, sig === 'SIGCONT') : sendSignal(pid, sig)),
       diag: (root) => (real ? readListenerLog(root) : undefined),
       opsRunner: (root) => real && isOpsRunner(root),
+      owns: (root) => !real || owners.mine(root, 'bench runners'),
       // w5916: a listener the load gate or a hold suspended stays the gate's: a turn's end never continues it
       othersPaused: () => new Set(this.loadGate.state().suspended.map((p) => p.pid)),
       read: () => (cfg.root ? readRunnersFile(cfg.root) : undefined),
@@ -1263,7 +1339,7 @@ export class Daemon {
     // worker died is restarted, and each unit outlives one job's OOM kill (machine/runnerUnits.ts)
     const userUnits = path.join(os.homedir(), '.config', 'systemd', 'user');
     this.runnerUnits = new RunnerUnits({
-      units: () => (real && process.platform === 'linux' ? findRunnerUnits(userUnits) : []),
+      units: () => (real && process.platform === 'linux' ? ownedUnits(findRunnerUnits(userUnits), owners) : []),
       readDropin: (unit, name = DROPIN_NAME) => {
         try {
           return fs.readFileSync(path.join(userUnits, `${unit}.d`, name), 'utf8');
@@ -1325,6 +1401,7 @@ export class Daemon {
           return !!st.hold || (st.startOnLift ?? []).some((x) => sameRoot(x, r.root, envPlatform));
         },
         opsRunner: (root) => isOpsRunner(root),
+        owns: (root) => owners.mine(root, 'runner env'),
         census: async () => runnerCensus(await pd.procs()),
         diag: (root) => readListenerLog(root),
         paused: () => new Set([...this.benchRunners.paused(), ...this.loadGate.state().suspended].map((p) => p.pid)),
@@ -1346,6 +1423,19 @@ export class Daemon {
       setWeights: async (unit, cpu, io) => void (await userctl(['set-property', '--runtime', unit, `CPUWeight=${cpu}`, `IOWeight=${io}`])),
       ...linuxReads,
       census: async () => runnerCensus(await pd.procs()),
+      log: (line) => log(line),
+    });
+    // w6599: the worker read log (machine/readLog.ts): what workers open outside the work folder, logged, never refused
+    this.readLog = new ReadLog({
+      appDir: appDirOfConfig(cfg),
+      root: cfg.root,
+      mode: readLogModeOf(cfg.readLog),
+      platform: real ? process.platform : 'linux',
+      hosts: () => [...this.hostSessions].filter(([, h]) => h.live && h.hostPid).map(([session, h]) => {
+        const sandbox = hostPlace(h.dir)?.sandbox;
+        // w6728: the time its host record says it started, so the helper takes the pid only for the process that started then
+        return { session, pid: h.hostPid!, startedAt: hostStartedAt(h.dir), ...(sandbox ? { sandbox } : {}) };
+      }),
       log: (line) => log(line),
     });
     // w6110: on Windows the agents' processes go below the CI runners' jobs by priority class (machine/ciFirstWin.ts)
@@ -2136,6 +2226,7 @@ export class Daemon {
       log(`agent hosts: could not look for them: ${(e as Error).message}`);
     }
     this.startGuard();
+    this.startSlotFence();
     // w3731: a revoke whose grace timer the daemon before this one held still ends its helper if the helper ignored it.
     if (this.cfg.root) {
       try {
@@ -2218,13 +2309,15 @@ export class Daemon {
     const oldBin = path.join(this.slotMailbox, 'bin');
     const shims = (bin: string) => {
       // ff-leftovers (w1197): a worker lists and ends what it started before DONE or a stop.
-      installLeftoversShim(bin, undefined, undefined, undefined, cleanupFactsFile(appDirOfConfig(this.cfg)));
+      // w6672: each shim starts shimNode, a node Low workers can read, never the daemon's own copy in its closed folder.
+      const node = shimNode(this.cfg.root);
+      installLeftoversShim(bin, node, undefined, undefined, cleanupFactsFile(appDirOfConfig(this.cfg)));
       // ff-pr (w1478): a worker's push, PR, landed check and merge on green, one command each.
-      installPrShim(bin);
+      installPrShim(bin, node);
       // w5836: python where a macOS or Linux machine has only python3, for the documented `python "$FF_SKILLS/…"` commands.
       installPythonShim(bin);
       // ffu-slot (w3764): a worker's ffu checkout with a warm cargo target, leased from <install>/ffu-sandboxes.
-      installFfuSlotShim(bin, cleanupFactsFile(appDirOfConfig(this.cfg)), FFU_SLOTS_DEFAULT_MAX);
+      installFfuSlotShim(bin, cleanupFactsFile(appDirOfConfig(this.cfg)), FFU_SLOTS_DEFAULT_MAX, node);
       return bin;
     };
     let shimModes: ShimModeGuard | undefined;
@@ -2239,7 +2332,7 @@ export class Daemon {
       if (process.platform === 'win32' && this.cfg.root) {
         const root = this.cfg.root;
         const waits = () => (this.hosted ? hostsWithPathDir(this.hostsRoot, toolsShimsDir(root)) : []);
-        const w = windowsShims(root, { write: (d) => void shims(writeShims(d)), waits, log });
+        const w = windowsShims(root, { write: (d) => void shims(writeShims(d, shimNode(this.cfg.root))), waits, log });
         this.slotBin = w.bin;
         // w6101: once no agent started before the move runs it, <root>/tools/shims goes; files in the new folder the
         // daemon does not write are moved out, now and again once the fence has labelled tools-medium Medium.
@@ -2250,7 +2343,7 @@ export class Daemon {
           quarantineStrayShims(root, { log });
           void this.fenceReady?.then(() => quarantineStrayShims(root, { log })).catch(() => undefined);
         }
-      } else this.slotBin = shims(writeShims(shimDirFor(pf, this.slotMailbox, this.cfg.root)));
+      } else this.slotBin = shims(writeShims(shimDirFor(pf, this.slotMailbox, this.cfg.root), shimNode(this.cfg.root)));
     } catch (e) {
       log(`unity slots: could not write the unity-slot commands: ${(e as Error).message}`);
       if (pf === 'on' && process.platform !== 'win32' && this.cfg.root) {
@@ -2261,7 +2354,7 @@ export class Daemon {
         this.slotBin = dir;
         log(`path fence: could not write the shims in ${dir} (${(e as NodeJS.ErrnoException).code ?? (e as Error).message}); agents run what is there until a write succeeds, tried again each minute. Not put in ${oldBin}, which fenced workers can write. Recovery: path_fence off`);
         // w6144 (w6103 note 1): once a retry writes them, the mode guard (started below with nothing to guard) learns them.
-        this.timers.push(retryShimWrite(dir, { write: (d) => void shims(writeShims(d)), wrote: () => shimModes?.learn(), log }));
+        this.timers.push(retryShimWrite(dir, { write: (d) => void shims(writeShims(d, shimNode(this.cfg.root))), wrote: () => shimModes?.learn(), log }));
       }
     }
     if (process.platform === 'win32') {
@@ -2285,7 +2378,7 @@ export class Daemon {
     // GitHub Apps (w1519): the gh shim and git helper a run the portal named apps for gets (machine/ghApp.ts).
     try {
       const p = ghAppPaths(appDirOfConfig(this.cfg));
-      this.ghApp = { bin: p.bin, file: p.file, helper: installGhAppShims(p.bin) };
+      this.ghApp = { bin: p.bin, file: p.file, helper: installGhAppShims(p.bin, shimNode(this.cfg.root)) };
     } catch (e) {
       log(`github apps: could not write the gh shim: ${(e as Error).message}`);
     }
@@ -2307,6 +2400,8 @@ export class Daemon {
       this.timers.push(setInterval(loopLabel('timer runnerPriority.tick', tick), 60_000));
       setTimeout(tick, 15_000).unref();
     }
+    this.readLog.start();
+    if (this.readLog.enabled) this.timers.push(setInterval(loopLabel('timer readLog.tick', () => this.readLog.tick()), 15_000));
     if (this.winCiFirst.enabled) {
       const tick = () => void this.winCiFirst.tick().catch((e) => log(`ci first: the tick failed: ${(e as Error).message}`));
       this.timers.push(setInterval(loopLabel('timer winCiFirst.tick', tick), 60_000));
@@ -2412,9 +2507,26 @@ export class Daemon {
     this.loopWatch = new LoopWatch({ log: (l) => log(l), who: 'the daemon', stallLogMs: DAEMON_STALL_LOG_MS }).start();
     // w6555: BEAST's loop was held 891 s on 2026-11-27 (w6546) and its log said nothing until it ended; this thread says it during.
     const fw = freezeWatchSettings(this.cfg.freezeWatch);
+    // w6784: run-daemon.ps1 reads this marker to tell a daemon stuck mid-exit (BEAST, 2026-11-28: still there hours after the
+    // freeze watch's kill) from one at work; written just before the kill, and at every exit the process gets to run.
+    const endingMarker = process.platform === 'win32' ? path.join(appDirOfConfig(this.cfg), 'logs', DAEMON_ENDING_MARKER) : undefined;
+    if (endingMarker) {
+      process.once('exit', (code) => {
+        try {
+          fs.writeFileSync(endingMarker, JSON.stringify({ pid: process.pid, at: new Date().toISOString(), why: `exit code ${code}` }));
+        } catch {
+          // The supervisor then waits as it did before w6784.
+        }
+      });
+    }
+    // w6792: tells run-daemon.ps1 this daemon works (linked to the portal), which ends a stuck episode before any reboot, and
+    // sends the portal what the supervisor wrote about rebooting this machine (machine/selfReboot.ts).
+    const rebootLogs = path.join(appDirOfConfig(this.cfg), 'logs');
+    this.timers.push(setInterval(loopLabel('timer selfReboot', () => this.selfRebootTick(rebootLogs)), DAEMON_ALIVE_EVERY_MS));
+    this.selfRebootTick(rebootLogs);
     if (fw && process.env.FF_FREEZE_WATCH !== 'off') {
       try {
-        this.freezeWatch = startFreezeWatch({ afterMs: fw.afterMin * 60_000, repeatMs: fw.repeatMin * 60_000, exitMs: fw.exitMin === false || process.env.FF_FREEZE_WATCH === 'log' ? 0 : fw.exitMin * 60_000, onError: (e) => log(`freeze watch: its thread failed: ${e.message}`) });
+        this.freezeWatch = startFreezeWatch({ afterMs: fw.afterMin * 60_000, repeatMs: fw.repeatMin * 60_000, exitMs: fw.exitMin === false || process.env.FF_FREEZE_WATCH === 'log' ? 0 : fw.exitMin * 60_000, markerFile: endingMarker, onError: (e) => log(`freeze watch: its thread failed: ${e.message}`) });
       } catch (e) {
         log(`freeze watch: not started: ${(e as Error).message}`);
       }
@@ -2546,6 +2658,7 @@ export class Daemon {
     this.cliScrub?.stop();
     clearTimeout(this.usageTimer);
     for (const t of this.timers) clearInterval(t);
+    this.readLog.stop();
     this.loopWatch?.stop();
     this.stallProfiler?.stop();
     this.freezeWatch?.stop();
@@ -2634,7 +2747,15 @@ export class Daemon {
     const url = base.replace(/^http/, 'ws').replace(/\/+$/, '') + '/machine';
     const ws = new WebSocket(url, { headers: { authorization: `Bearer ${this.cfg.token}` }, handshakeTimeout: 8_000 });
     this.ws = ws;
+    // w6792: a try that fails before its link opens, unanswered or with a 502, 503 or 504, says the portal cannot be reached.
+    let opened = false;
+    let answered = false;
+    const failed = (f: { status?: number; message?: string }) => {
+      const why = portalUnreachableBy(f);
+      this.portalUnreachable = why ? { at: new Date().toISOString(), why } : undefined;
+    };
     ws.on('open', () => {
+      opened = true;
       this.attempt = 0;
       this.dials = 0;
       this.downSince = 0;
@@ -2659,6 +2780,8 @@ export class Daemon {
       // With this listener, ws leaves the aborting to us: without it each refused attempt (a 502 while the
       // portal restarts) hung until the handshake timeout, and a restart took 40 s to get over.
       log(`portal refused the connection: HTTP ${res.statusCode}`);
+      answered = true;
+      failed({ status: res.statusCode });
       // ws follows no redirect (followRedirects is off): it is refused here as before, and reported (w5576).
       const loc = res.headers.location;
       if (res.statusCode && res.statusCode >= 300 && res.statusCode < 400 && typeof loc === 'string') {
@@ -2674,7 +2797,10 @@ export class Daemon {
       req.destroy();
       ws.terminate();
     });
-    ws.on('error', (e) => log('socket error:', e.message));
+    ws.on('error', (e) => {
+      log('socket error:', e.message);
+      if (!opened && !answered) failed({ message: e.message });
+    });
     ws.on('close', (code) => {
       if (this.ws !== ws) return;
       this.ws = undefined;
@@ -2790,6 +2916,23 @@ export class Daemon {
     if (key === this.runnerHoldKey || this.ws?.readyState !== WebSocket.OPEN) return;
     this.runnerHoldKey = key;
     this.send({ type: 'runner_hold', report });
+  }
+
+  /** w6792: the heartbeat the supervisor reads (Windows), and the supervisor's self-reboot file to the portal when it changed. */
+  private selfRebootTick(logsDir = path.join(appDirOfConfig(this.cfg), 'logs')) {
+    const linked = this.ws?.readyState === WebSocket.OPEN && this.welcomed && this.welcomedLink === this.ws;
+    if (process.platform === 'win32') {
+      try {
+        writeAlive(logsDir, linked, new Date(), this.portalUnreachable);
+      } catch {
+        // No logs folder (a test's daemon): the supervisor then sees no working daemon, as before w6792.
+      }
+    }
+    const selfReboot = linked ? readSelfReboot(logsDir) : undefined;
+    const json = selfReboot && JSON.stringify(selfReboot);
+    if (!selfReboot || json === this.selfRebootSent) return;
+    this.selfRebootSent = json;
+    this.send({ type: 'self_reboot', selfReboot });
   }
 
   private send(msg: FromDaemon) {
@@ -2947,6 +3090,8 @@ export class Daemon {
       // w5924: it makes, reports and deletes light agent folders (machine/lightFolders.ts).
       lightFolders: true,
       ...(this.cfg.root ? { steamUpload: true, steamInstall: true } : {}),
+      // w6727: it starts the installed Steam client in its desktop session on a person's ask (Windows).
+      ...(this.steamStarter() ? { steamStart: true } : {}),
       // Its owner's pause (w1532): a paused machine is held and its workers hand their requests back.
       pause: this.pause.current(),
       // It updates, restarts and unloads itself on the portal's word over this link (w1596): a worker root install.
@@ -2985,6 +3130,9 @@ export class Daemon {
     // The last gh login reading (w1463): a portal that restarted, or a new one, has it at once.
     this.ghLogin?.resend();
     this.steamClient?.resend();
+    // w6792: a portal that restarted has the self-reboot state at once, and the supervisor sees this daemon linked now.
+    this.selfRebootSent = undefined;
+    this.selfRebootTick();
     // The portal keeps the last report across a reconnect: a flapping link must not start a CLI each time.
     if (Date.now() - this.lastUsage > this.usageMs / 2) void this.reportUsage();
     else this.scheduleUsage();
@@ -4096,6 +4244,23 @@ export class Daemon {
     return this.sharedLockMemo;
   }
   private stopSharedWatch?: () => void;
+  private stopSlotFenceWatch?: () => void;
+  /**
+   * w5616: daemon.json `slotFence` at the daemon's start (machine/slotFence.ts). "warn", and "on" until the enforcing fence
+   * is built, start the watch of the root folders the per-slot fence would close; nothing is refused. Windows: stage 4.
+   */
+  private startSlotFence(): void {
+    const asked = slotFenceSetting(this.cfg.slotFence);
+    const line = slotFenceLine(asked);
+    if (line) log(line);
+    if (slotFenceMode(asked) === 'off' || !this.cfg.root || this.stopSlotFenceWatch) return;
+    try {
+      const watch = { root: this.cfg.root, tempDir: this.cfg.tempDir, sandboxRoot: this.sandboxRoot(), appDir: appDirOfConfig(this.cfg), lockStore: this.storeLock.locked, sharedLock: sharedLockSetting(this.cfg.sharedLock) !== 'off' };
+      this.stopSlotFenceWatch = watchSlotFence(watch, (l) => log(l), { daemonOwns: (file, t) => this.sharedWrites.owns(file, t) });
+    } catch (e) {
+      log(`slot fence: could not start the watch: ${(e as Error).message}`);
+    }
+  }
   /**
    * Writes the daemon itself makes in the locked folders (a merge-back, a player install, a prune), per folder: the watch
    * skips changes inside the folders a write names while it runs and for DAEMON_GRACE_MS after (macOS reports them late,
@@ -4196,6 +4361,7 @@ export class Daemon {
     const root = this.cfg.root;
     if (!root || this.sharedLock === 'off') return {};
     let fence: PlayerFence | undefined;
+    const launcher = brokerLauncher({ root, playerFence: () => (fence ??= playerFenceFor()), lowNode: () => this.lowMake(process.execPath) });
     // w6274: each call is a daemon write (slot.json, leases, the copy), so the shared-lock watch counts it as the daemon's.
     const handlers = playersRpcHandlers({
       root,
@@ -4207,14 +4373,33 @@ export class Daemon {
       removeTree: async (dir) => {
         await this.sharedWrite(() => removeTree(dir), [dir]);
       },
-      launch: brokerLauncher({ root, playerFence: () => (fence ??= playerFenceFor()), lowNode: () => this.lowMake(process.execPath) }),
+      launch: launcher,
       // w6549: a lease whose pid a later process took is dead (one Win32_Process or ps query per check of a slot).
       startedAt: (pids) => processStartTimes(pids),
       // w5615: under "on" workers cannot write players: the copy is staged in the caller's own cache folder, then locked in.
       ...(this.sharedLock === 'on' ? { stageDir: (sb: string) => slotCacheDir(root, sb), lockIn: (dst: string) => this.lockShared(dst) } : {}),
       log: (l) => log(l),
     });
-    return Object.fromEntries(Object.entries(handlers).map(([k, h]): [string, RpcHandler] => [k, (c, b) => this.sharedWrite(() => h(c, b), [path.join(root, 'players')])]));
+    return Object.fromEntries(
+      Object.entries(handlers).map(([k, h]): [string, RpcHandler] => [
+        k,
+        async (c, b) => {
+          // w6727 self-healing: a Windows launch finds Steam not running and starts it first, bounded (machine/steamStart.ts).
+          // Before the broker's one queue and the players/ write mark (w6732), so a Steam wait holds up no other sandbox.
+          if (k === 'players/launch') {
+            const steam = await this.steamStarter()?.beforePlayer(`${c.session}${c.sandbox ? ` in ${c.sandbox}` : ''}`);
+            if (steam && 'refused' in steam) throw new RpcRefused(`players/launch: ${steam.refused}`, 503);
+          }
+          return this.sharedWrite(() => h(c, b), [path.join(root, 'players')]);
+        },
+      ]),
+    );
+  }
+
+  /** The daemon's Steam starter (w6727): Windows only, and only with the probe (tests leave it out). */
+  private steamStarter(): SteamStarter | undefined {
+    if (process.platform !== 'win32' || !this.probes.steamStart) return undefined;
+    return (this.steamStarterMade ??= new SteamStarter(this.probes.steamStart((line) => log(line))));
   }
 
   /** w6367: the long-run route (machine/longRuns.ts), behind daemon.json `longRuns` (warn by default). */
@@ -4437,6 +4622,43 @@ export class Daemon {
   }
 
   /**
+   * w6857: with Low off, a Low compiler server on an install's own path is a leftover of a past Low trial (or a Low run
+   * started by hand), and takes every Medium compile of that install (w5347). Warn-only for now (lothsahn's rule for a
+   * daemon that ends processes in a new case: log what it would do first): it logs each stray server once, with whether it
+   * would end it or spare it for a live Low Unity of its install (compilerServer.ts strayPlan), and ends nothing. Reads the
+   * process list only; a failed look is the next look's. Once a minute: an idle server lives 10 minutes.
+   */
+  private strayServerWatch(root: string | undefined): void {
+    const said = new Map<number, string>();
+    let looking = false;
+    this.timers.push(setInterval(loopLabel('timer strayServerWatch', async () => {
+      if (looking) return;
+      looking = true;
+      try {
+        // a failed look (PowerShell error or timeout) is not "no servers": it would forget what was logged and log it again
+        const servers = await compilerServersLookAsync();
+        if (!servers) return;
+        const candidates = servers.filter((s) => isStrayLowServer(s, root));
+        const running = servers.map((s) => s.pid);
+        if (!candidates.length) {
+          newStrayLines(said, running, []);
+          return;
+        }
+        const plan = strayPlan(candidates, await unityProcessesAsync(), root);
+        const lines = [
+          ...plan.end.map((s) => [s.pid, `would end Low compiler server ${s.pid} (started ${s.started}, ${s.dll}), which runs from the install's own path`] as const),
+          ...plan.spare.map(({ server: s, by }) => [s.pid, `would spare Low compiler server ${s.pid} (started ${s.started}, ${s.dll}): ${by ? `Unity ${by} of its install runs at Low or unread integrity, so it may serve a live build` : 'the Unity processes could not be read'}`] as const),
+        ];
+        for (const line of newStrayLines(said, running, lines)) log(`worker integrity (Low off, warn-only, w6857): ${line}; ends nothing yet`);
+      } catch {
+        /* the next look */
+      } finally {
+        looking = false;
+      }
+    }), 60_000));
+  }
+
+  /**
    * Sets up the Windows worker fence when daemon.json says `workerIntegrity: "low"` (w5377): labels the root's folders
    * Low, makes the Low claude copy and the Unity junctions, and runs the copy once (`--version`). Sandbox workers wait
    * until it is done and are held, with the reason in the log and the portal, if any step fails (w5555). Never throws.
@@ -4445,7 +4667,10 @@ export class Daemon {
     if (this.lowStarted) return;
     this.lowStarted = true;
     const root = this.cfg.root;
-    if (this.cfg.workerIntegrity !== 'low') return;
+    if (this.cfg.workerIntegrity !== 'low') {
+      if (process.platform === 'win32') this.strayServerWatch(root);
+      return;
+    }
     if (process.platform !== 'win32' || !root) {
       return this.lowFail('workerIntegrity is set but applies on Windows with a worker root only');
     }
@@ -5532,6 +5757,22 @@ export class Daemon {
       case 'lab_fixture_upload':
         void this.labFixture(msg);
         return;
+      case 'steam_start': {
+        // w6727 (machine/steamStart.ts): a person's named operation; the message names no path and no arguments.
+        const reply = (ok: boolean, state: 'already' | 'started' | 'refused' | 'failed', text: string) => this.send({ type: 'steam_start_result', id: msg.id, ok, state, text });
+        const problem = steamStartMsgProblem(msg as unknown as Record<string, unknown>);
+        const starter = this.steamStarter();
+        if (problem || !starter) {
+          const text = problem ?? 'this daemon does not start Steam (not a Windows machine)';
+          log(`steam start: refused: ${text}`);
+          return reply(false, 'refused', text);
+        }
+        void starter.manual(`asked by ${String(msg.why ?? 'a person').slice(0, 200)}`).then(
+          (r) => reply(r.state === 'already' || r.state === 'started', r.state, r.said),
+          (e) => reply(false, 'failed', (e as Error).message),
+        );
+        return;
+      }
       case 'steam_upload': {
         // w5551 (machine/steamUpload.ts): the urgent lane's Steam step, with the credential no worker holds.
         if (!this.cfg.root) return this.send({ type: 'steam_upload_state', id: msg.id, state: 'failed', error: 'this daemon has no worker root' });
@@ -5599,6 +5840,8 @@ export class Daemon {
         if (msg.owners) this.owners = msg.owners;
         this.portalSessions = new Set(msg.sessions.map((s) => s.id));
         this.welcomed = true;
+        this.welcomedLink = this.ws;
+        this.portalUnreachable = undefined;
         void this.reportBenchHours();
         // The worker fence's state (w5555): the portal alerts on a failed one and places no worker here.
         this.send({ type: 'worker_fence', fence: this.fence.state });
@@ -5951,6 +6194,8 @@ if (isMainModule(import.meta.filename)) {
   // w6077: programs start from a thread of their own, not the loop (server/spawnThread.ts): starting one PowerShell held BEAST's
   // loop up to 35.5 s. FF_SPAWN_THREAD=off (daemon.json "env") starts them on the loop again; a thread that keeps dying does too.
   useSpawnThread(process.env.FF_SPAWN_THREAD !== 'off', (line) => log(line));
+  // w6784: a probe kind whose last one is stuck past its kill (a WMI hang) is not piled up on; FF_PROBE_GUARD=off|warn|enforce.
+  log(`probe guard: ${useProbeGuard(process.env.FF_PROBE_GUARD, (line) => log(line))} (w6784)`);
   // A worker root (w513): agents and the scripts they run find the player slots (and the nightly history) in it.
   // w5501: a CARGO_HOME outside the root (the person's ~/.cargo on C:, where a Low worker's `cargo fetch` was refused) moves
   // to <root>/cache/cargo, seeded in the background from the old one, which is only read; one inside the root stays.
@@ -6005,7 +6250,7 @@ if (isMainModule(import.meta.filename)) {
   const quit = () => {
     log('shutting down: agents in agent hosts run on for the next daemon; any others stop');
     d.shutdown();
-    setTimeout(() => process.exit(0), 500);
+    void d.exitWhenWritten().then(() => process.exit(0));
   };
   process.on('SIGTERM', quit);
   process.on('SIGINT', quit);

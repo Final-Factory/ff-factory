@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { FIXED_GIT_CONFIG, HOOKS, SUBMODULE_GIT_CONFIG, submoduleRecursion, submoduleSign, submoduleWarning, fenceArgs, firstWinsArgs, firstWinsRefusal, gitExecFileSync, gitFenceSync, gitOffThread, gitSpawnSync, isGit, lazyFetchOff, needsScan, parseScan, refusal, scanCut, scannedOverrides, splitGlobal, withConfigFirst } from './safeGit.ts';
+import { FIXED_GIT_CONFIG, HOOKS, SUBMODULE_GIT_CONFIG, submoduleRecursion, submoduleRefusal, aliasRefusal, gitlinkListArgs, gitlinkIn, gitlinkCovered, gitFence, wholeIndexCall, fenceArgs, firstWinsArgs, firstWinsRefusal, gitExecFile, gitExecFileSync, gitFenceSync, gitOffThread, gitSpawn, gitSpawnSync, isGit, REFUSED_EXIT, SCAN_TIMEOUT_MS, lazyFetchOff, needsScan, parseScan, refusal, scanCut, scannedOverrides, splitGlobal, withConfigFirst } from './safeGit.ts';
 import { readGitStatus } from './gitStatus.ts';
 import { run } from './proc.ts';
 
@@ -46,6 +46,7 @@ const NOT_GIT: Record<string, string> = {
   'server/spawnThread.ts|s.cmd': 'an agent host (node and its script), started detached by launchDetached for machine/agentHost.ts launchHost, never git (w6639)',
   'server/rerunGuard.ts|trustedGh(': 'gh (resolved from a trusted PATH, w5542)',
   'machine/ownerSecrets.ts|cmd': 'gh auth token (trustedGh, w5548)',
+  'machine/steamStart.ts|exe': 'the Steam client exe from its install record (an absolute path to steam.exe that exists), never git (w6727)',
   'machine/lowIntegrity.ts|cmd': 'icacls (LowCopies execSync, w5838)',
   'machine/ownerSecrets.ts|trustedGh(': 'gh auth status, token and login for the owner gh login move (realGhRun, w5749)',
   'machine/timedRunner.ts|process.execPath': 'a node watchdog',
@@ -56,6 +57,8 @@ const NOT_GIT: Record<string, string> = {
   'machine/fenceProbe.ts|cmd': 'the fence probe (sandbox-exec, landlock)',
   'machine/maxEventsFence.ts|cmd': 'the Max events probe (/bin/sh under sandbox-exec or landlock, w5552)',
   'machine/workerCaps.ts|exe': 'the Windows job-object helper (w5554)',
+  'machine/readLog.ts|exe': 'the read-log ETW helper, stopping its session (machine/winReadLog.cs, w6599)',
+  'machine/readLog.ts|e': 'the read-log ETW helper (machine/winReadLog.cs, w6599)',
   'machine/longRuns.ts|node': "the long-run keeper: the daemon's Low node copy (w6367)",
   'machine/longRuns.ts|b': "the keeper script's run: Git Bash for agents on the sandbox's nightly_run.sh (w6367)",
   'machine/longRuns.ts|tk': "the keeper's time limit and runs/stop: Windows' taskkill.exe on its run's tree (w6367)",
@@ -113,10 +116,22 @@ export function gitSpawnProblems(files: { rel: string; text: string }[]): string
   const problems: string[] = [];
   for (const { rel, text } of files) {
     if (rel === 'server/safeGit.ts') continue;
-    // A shell that runs git (`bash -c "git ... | tar ..."`): its environment must come from gitFence, on the same line.
+    // A shell that runs git (`bash -c "git ... | tar ..."`, `cd "$1" && git ...`): its environment must come from gitFenceEnv,
+    // on the same line, which throws a refusal (w6848).
     text.split('\n').forEach((l, i) => {
-      if (/['"]-c['"],\s*['"`]git\s/.test(l) && !/\bgitFence(Sync)?\(/.test(l)) problems.push(`${rel}:${i + 1}: a shell runs git without server/safeGit.ts (give it gitFence's env)`);
+      if (/['"]-c['"],\s*(?:`[^`]*|'[^']*|"[^"]*)\bgit\s/.test(l) && !/\bgitFenceEnv\(/.test(l)) problems.push(`${rel}:${i + 1}: a shell runs git without server/safeGit.ts (give it gitFenceEnv's env)`);
     });
+    // Every gitFence/gitFenceSync call must have its refusal read (w6848: worker.ts took only `.env`, so a refused call still
+    // ran). Per file, not per line, so no way of writing the call slips past (await or not, destructured, kept in a variable,
+    // over several lines): the file needs at least as many readers of `refused` (each name it is read from as `x.refused`, or each
+    // `{ refused }` taken apart) as calls, comments aside. gitFenceEnv reads it for you.
+    const code = text.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|\s)\/\/.*$/gm, '$1');
+    const calls = [...code.matchAll(/\bgitFence(?:Sync)?\(/g)].length;
+    // Readers, not reads (review of w6848): `if (f.refused !== undefined) return refusedStderr(f.refused)` reads one call's
+    // refusal twice, so each name it is read from counts once, as does each `{ refused } =` and each `(...).refused`.
+    const readers = new Set([...code.matchAll(/\b(\w+)\.refused\b/g)].map((m) => m[1]));
+    const reads = readers.size + [...code.matchAll(/\)\.refused\b|\{[^}=]*\brefused\b(?!\?|\s*:\s*(?:string|undefined)\b)[^}=]*\}\s*=/g)].length;
+    if (calls > reads) problems.push(`${rel}: ${calls} gitFence call(s) but ${reads} reader(s) of refused, so a call the fence refuses still runs (read .refused, or use gitFenceEnv, which throws the refusal)`);
     const { names, spaces } = childProcessNames(text);
     // execFileOffThread starts what it is given (server/spawnThread.ts, w6077): each caller is checked as if it were execFile.
     for (const m of text.matchAll(/import\s*\{([^}]*)\}\s*from\s*['"][^'"]*spawnThread(?:\.ts)?['"]/g)) {
@@ -154,17 +169,46 @@ test('w5541: the lint catches a raw git spawn, an aliased one and a new generic 
     { rel: 'machine/c.ts', text: "import cp from 'node:child_process';\ncp.spawn('git.exe', []);\n" },
     { rel: 'machine/d.ts', text: "import { spawn } from 'node:child_process';\nexport const go = (bin: string) => spawn(bin, []);\n" },
     { rel: 'machine/e.ts', text: "import { spawn } from 'node:child_process';\nimport { run } from './proc.ts';\nspawn('node', []);\nrun('git', []);\nd.spawn('git', []);\n" },
-    { rel: 'scripts/f.ts', text: "await must('copy', 'bash', ['-c', `git -C \"$1\" archive HEAD | tar -x`, 'x', src]);\nawait must('copy', 'bash', ['-c', `git archive HEAD`], { env: (await gitFence([])).env });\n" },
+    { rel: 'scripts/f.ts', text: "await must('copy', 'bash', ['-c', `git -C \"$1\" archive HEAD | tar -x`, 'x', src]);\nawait must('copy', 'bash', ['-c', `git archive HEAD`], { env: (await gitFence([])).env });\nawait must('copy', 'bash', ['-c', `git archive HEAD`], { env: await gitFenceEnv([], 'copy') });\n" },
     { rel: 'machine/g.ts', text: "import { execFileOffThread as eft } from '../server/spawnThread.ts';\neft('git', [], {}, cb);\neft(bin, [], {}, cb);\neft('powershell.exe', [], {}, cb);\n" },
   ]);
-  assert.equal(p.length, 7, p.join('\n'));
+  assert.equal(p.length, 9, p.join('\n'));
   assert.match(p[0], /^machine\/a\.ts:2: execFile\('git'/);
   assert.match(p[1], /^machine\/b\.ts:2: ss\('git'/);
   assert.match(p[2], /^machine\/c\.ts:2: cp\.spawn\('git\.exe'/);
   assert.match(p[3], /^machine\/d\.ts:2: spawn\(bin, \.\.\.\) runs a program a variable names/);
   assert.match(p[4], /^scripts\/f\.ts:1: a shell runs git without server\/safeGit\.ts/);
-  assert.match(p[5], /^machine\/g\.ts:2: eft\('git'/);
-  assert.match(p[6], /^machine\/g\.ts:3: eft\(bin, \.\.\.\) runs a program a variable names/);
+  assert.match(p[5], /^scripts\/f\.ts:2: a shell runs git without server\/safeGit\.ts/);
+  assert.match(p[6], /^scripts\/f\.ts: 1 gitFence call\(s\) but 0 reader\(s\) of refused/);
+  assert.match(p[7], /^machine\/g\.ts:2: eft\('git'/);
+  assert.match(p[8], /^machine\/g\.ts:3: eft\(bin, \.\.\.\) runs a program a variable names/);
+});
+
+test('w6848: the lint catches every way of dropping gitFence\'s refusal, and passes a call that reads it', () => {
+  const bad: Record<string, string> = {
+    nested: "const env = (await gitFence(['-C', path.join(a, b), 'archive'])).env;\n",
+    noAwait: "const env = gitFenceSync(['status']).env;\n",
+    destructured: "const { env } = await gitFence(['status']);\n",
+    destructuredSync: "const { args, env } = gitFenceSync(['status']);\n",
+    multiLine: "const env = (await gitFence(\n  ['status'],\n  { cwd },\n)).env;\n",
+    kept: "const f = await gitFence(a);\nawait run(f.args, f.env);\n",
+    typed: "const f: { args: string[]; env: Env; refused?: string } = await gitFence(a);\nawait run(f.args, f.env);\n",
+    inComment: "const f = await gitFence(a); // f.refused is checked elsewhere\n/* if (f.refused) */ await run(f.args, f.env);\n",
+    twoReads: "const f = await gitFence(a);\nif (f.refused !== undefined) return { code: 128, stderr: refusedStderr(f.refused) };\nconst g = await gitFence(b);\nspawn('git', g.args, { env: g.env });\n",
+    second: "const f = await gitFence(a);\nif (f.refused) throw new Error('refused');\nconst g = gitFenceSync(b);\nrun(g.args, g.env);\n",
+    shellCd: "await must('copy', 'bash', ['-c', `cd \"$1\" && git archive HEAD | tar -x`, 'x', src]);\n",
+  };
+  for (const [name, text] of Object.entries(bad)) {
+    const p = gitSpawnProblems([{ rel: `scripts/${name}.ts`, text }]);
+    assert.equal(p.length, 1, `${name}: ${p.join('\n')}`);
+    assert.match(p[0], name === 'shellCd' ? /a shell runs git without server\/safeGit\.ts/ : /gitFence call\(s\) but \d reader\(s\) of refused/, name);
+  }
+  const good: Record<string, string> = {
+    read: "const f = await gitFence(a);\nif (f.refused !== undefined) return refusedResult(f.refused);\nawait run(f.args, f.env);\n",
+    destructured: "const { args, env, refused } = gitFenceSync(a);\nif (refused) throw new Error(refused);\n",
+    fenceEnv: "await must('copy', 'bash', ['-c', `git archive HEAD`], { env: await gitFenceEnv([], 'copy') });\n",
+  };
+  for (const [name, text] of Object.entries(good)) assert.deepEqual(gitSpawnProblems([{ rel: `scripts/${name}.ts`, text }]), [], name);
 });
 
 // ---------------------------------------------------------------- the pieces
@@ -240,8 +284,10 @@ test('w6570: a repository-set upload or receive program goes to the transport as
   for (const a of [['fetch', 'origin'], ['pull'], ['ls-remote', 'origin']]) assert.equal(firstWinsRefusal(a, up), undefined, a.join(' '));
   assert.equal(firstWinsRefusal(['push', 'origin', 'x'], rp), undefined, 'push passes --receive-pack');
   assert.equal(lazyFetchOff(rp), false, 'a receivepack alone starts nothing outside push');
-  for (const a of [['push', 'origin', 'x'], ['remote', 'update'], ['-C', 'd', 'lfs', 'push', 'origin'], ['submodule', 'update']])
+  for (const a of [['push', 'origin', 'x'], ['remote', 'update'], ['-C', 'd', 'lfs', 'push', 'origin']])
     assert.match(refusal(a, up) ?? '', /^refused by FF Factory \(w6570\): .*remote\.origin\.uploadpack.*`git config --local --unset-all remote\.origin\.uploadpack`/, a.join(' '));
+  // `git submodule` is refused in every repository (w6630), before anything its config sets.
+  assert.match(refusal(['submodule', 'update'], up) ?? '', /^refused by FF Factory \(w6630\)/);
   assert.equal(firstWinsRefusal(['status'], up), undefined);
   assert.equal(lazyFetchOff(up), true, 'every other call runs with lazy fetch off');
   // A key in the worktree's own config is removed with --worktree (`--local --unset-all` exits 5 there, review of PR #1523).
@@ -295,9 +341,20 @@ test('w6570: a repository-set upload or receive program goes to the transport as
 
 test('w5541: the subcommand is found past the global options; diff, log and show get no external diff or textconv', () => {
   assert.deepEqual(splitGlobal(['--no-optional-locks', '-C', 'd', '-c', 'a=b', '--git-dir=g', 'status', '-C']), { location: ['-C', 'd', '--git-dir=g'], sub: 6 });
-  assert.deepEqual(fenceArgs(['-C', 'd', 'diff', 'HEAD', '--numstat']), ['-C', 'd', 'diff', '--no-ext-diff', '--no-textconv', 'HEAD', '--numstat']);
+  assert.deepEqual(fenceArgs(['-C', 'd', 'diff', 'HEAD', '--numstat']), ['-C', 'd', 'diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=dirty', 'HEAD', '--numstat']);
   assert.deepEqual(fenceArgs(['log', '-1']), ['log', '--no-ext-diff', '--no-textconv', '-1']);
-  assert.deepEqual(fenceArgs(['-C', 'd', 'status']), ['-C', 'd', 'status']);
+  assert.deepEqual(fenceArgs(['-C', 'd', 'rev-list', 'HEAD']), ['-C', 'd', 'rev-list', 'HEAD']);
+  // w6691: a submodule's own `ignore` loses only to an option.
+  assert.deepEqual(fenceArgs(['-C', 'd', 'status', '--porcelain']), ['-C', 'd', 'status', '--ignore-submodules=dirty', '--porcelain']);
+  assert.deepEqual(fenceArgs(['diff', 'HEAD']), ['diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=dirty', 'HEAD']);
+  assert.deepEqual(fenceArgs(['diff-index', 'HEAD']), ['diff-index', '--ignore-submodules=dirty', 'HEAD']);
+  assert.deepEqual(fenceArgs(['diff-files']), ['diff-files', '--ignore-submodules=dirty']);
+  assert.deepEqual(fenceArgs(['checkout', '--no-quiet', 'main']), ['checkout', '--no-quiet', 'main', '--quiet']);
+  assert.deepEqual(fenceArgs(['checkout', 'main', '--', 'a.txt']), ['checkout', 'main', '--quiet', '--', 'a.txt']);
+  assert.deepEqual(fenceArgs(['switch', '-c', 'b']), ['switch', '-c', 'b', '--quiet']);
+  assert.deepEqual(fenceArgs(['stash', 'pop']), ['stash', 'pop', '--quiet']);
+  assert.deepEqual(fenceArgs(['stash', 'apply', 'stash@{1}']), ['stash', 'apply', 'stash@{1}', '--quiet']);
+  assert.deepEqual(fenceArgs(['stash', 'list']), ['stash', 'list']);
   assert.ok(isGit('git') && isGit('/usr/bin/git') && isGit('C:\\Program Files\\Git\\cmd\\git.exe') && !isGit('gh') && !isGit('git-lfs'));
 });
 
@@ -522,7 +579,8 @@ test('w5573: a repository-set url.insteadOf refuses the daemon’s push and fetc
     git(f.root, '--git-dir', theirs, 'update-ref', '-d', 'refs/heads/sandbox/x');
     const push = await run('git', ['-C', wt, 'push', 'origin', 'sandbox/x']);
     assert.notEqual(push.code, 0);
-    assert.match(push.stderr, /refused-by-FF-Factory/);
+    assert.equal(push.code, REFUSED_EXIT);
+    assert.match(push.stderr, /^fatal: refused by FF Factory \(w5573\): /, 'git’s own form for a fatal error, the reason its whole message (w6834)');
     assert.equal(spawnSync('git', ['--git-dir', theirs, 'rev-parse', '--verify', '--quiet', 'refs/heads/sandbox/x']).status, 1, 'nothing reached the planted remote');
     assert.notEqual((await run('git', ['-C', wt, 'fetch', 'origin'])).code, 0);
     assert.equal((await run('git', ['-C', wt, 'status', '--porcelain'])).code, 0, 'a call that reaches no remote still runs');
@@ -533,6 +591,62 @@ test('w5573: a repository-set url.insteadOf refuses the daemon’s push and fetc
   } finally {
     fs.rmSync(f.root, { recursive: true, force: true });
   }
+});
+
+test('w6834: a refused call reads as git’s fatal error with its reason, and starts no git where the runner can answer', { skip }, async () => {
+  const f = fixture();
+  try {
+    const { main, wt } = worktree(f);
+    const origin = path.join(f.root, 'origin.git');
+    const theirs = path.join(f.root, 'theirs.git');
+    git(f.root, 'init', '-q', '--bare', origin);
+    git(f.root, 'init', '-q', '--bare', theirs);
+    git(main, 'remote', 'add', 'origin', slash(origin));
+    git(main, 'config', `url.${slash(theirs)}.insteadOf`, slash(origin));
+    const a = ['push', 'origin', 'sandbox/x'];
+    const why = /^fatal: refused by FF Factory \(w5573\): [^\n]+\n$/;
+    // The fence names the refusal; its arguments are still an option git rejects, for a runner that must start git.
+    const fence = gitFenceSync(a, { cwd: wt });
+    assert.match(fence.refused ?? '', /^refused by FF Factory \(w5573\)/);
+    assert.deepEqual(fence.args, [`--${fence.refused!.replace(/\s+/g, '-')}`]);
+    // A call that skips the scan names its refusal too (w6843's review: unscanned() dropped it).
+    const skipped = gitFenceSync(['-c', 'submodule.recurse=true', 'config', 'x'], { cwd: wt });
+    assert.match(skipped.refused ?? '', /^refused by FF Factory/);
+    assert.deepEqual(skipped.args, [`--${skipped.refused!.replace(/\s+/g, '-')}`]);
+    const thrown = (() => {
+      try {
+        gitExecFileSync(a, { cwd: wt, encoding: 'utf8' });
+      } catch (e) {
+        return e as { status: number; stderr: string; message: string };
+      }
+    })();
+    assert.equal(thrown?.status, REFUSED_EXIT);
+    assert.match(thrown!.stderr, why);
+    assert.match(thrown!.message, /^Command failed: git push origin sandbox\/x\nfatal: refused by FF Factory \(w5573\)/);
+    const buf = gitSpawnSync(a, { cwd: wt });
+    assert.equal(buf.status, REFUSED_EXIT);
+    assert.ok(Buffer.isBuffer(buf.stderr), 'no encoding: Buffers, as spawnSync gives');
+    assert.match(String(buf.stderr), why);
+    const cb = await new Promise<{ e: (Error & { code?: unknown }) | null; err: string }>((res) => gitExecFile(a, { cwd: wt }, (e, _out, err) => res({ e, err })));
+    assert.equal(cb.e?.code, REFUSED_EXIT);
+    assert.match(cb.err, why);
+    // gitSpawn hands back a live child, so it starts git with the rejected option: exit 129, the reason in git's stderr.
+    const child = gitSpawn(a, { cwd: wt });
+    let err = '';
+    child.stderr!.on('data', (b: Buffer) => (err += b.toString()));
+    const code = await new Promise((res) => child.on('close', res));
+    assert.equal(code, 129);
+    assert.match(err, /^unknown option: --refused-by-FF-Factory-\(w5573\)/);
+    assert.equal(spawnSync('git', ['--git-dir', theirs, 'rev-parse', '--verify', '--quiet', 'refs/heads/sandbox/x']).status, 1, 'nothing reached the planted remote');
+  } finally {
+    fs.rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+test('w6834: the scan’s deadline outlasts a machine-wide stall of 35 s (BEAST, 2026-11-28), and a timed-out scan still refuses', () => {
+  assert.ok(SCAN_TIMEOUT_MS >= 60_000, `${SCAN_TIMEOUT_MS} ms`);
+  assert.equal(scanCut(null, 'ETIMEDOUT', 'local\0x\ny\0'), 'ETIMEDOUT');
+  assert.equal(scanCut(null, 'timed out', ''), 'timed out');
 });
 
 test('w6650: remote add with its fetch is refused in every checkout, in any spelling; a plain remote add passes', () => {
@@ -595,15 +709,15 @@ test('w6632: a scanned key past the scan’s output limit runs on plain git, nev
     const proc = await run('git', ['-C', wt, 'push', 'origin', 'sandbox/x']);
     const off = await gitOffThread(['push', 'origin', 'sandbox/x'], { cwd: wt, timeoutMs: 60_000 });
     for (const [name, code, err] of [['gitSpawnSync', sync.status, sync.stderr], ['run', proc.code, proc.stderr], ['gitOffThread', off.code, off.stderr]] as const) {
-      assert.notEqual(code, 0, name);
-      assert.match(String(err), /refused-by-FF-Factory-\(w6632\)/, `${name}: ${err}`);
+      assert.equal(code, REFUSED_EXIT, name);
+      assert.match(String(err), /^fatal: refused by FF Factory \(w6632\): the fence's scan of this repository's config was cut short \(/, `${name}: ${err}`);
     }
     assert.equal(spawnSync('git', ['--git-dir', theirs, 'rev-parse', '--verify', '--quiet', 'refs/heads/sandbox/x']).status, 1, 'nothing reached the planted remote');
     assert.match(String(gitSpawnSync(['status'], { cwd: wt, encoding: 'utf8', timeout: 60_000 }).stderr), /w6632/, 'every scanned call fails closed');
     // Without the padding the same push is refused by w5573, which the cut scan hid.
     fs.writeFileSync(cfg, fs.readFileSync(cfg, 'utf8').replace(/\[remotes\]\n\tpad = x+\n/, ''));
     const plain = gitSpawnSync(['push', 'origin', 'sandbox/x'], { cwd: wt, encoding: 'utf8', timeout: 60_000 });
-    assert.match(String(plain.stderr), /refused-by-FF-Factory-\(w5573\)/);
+    assert.match(String(plain.stderr), /^fatal: refused by FF Factory \(w5573\)/);
   } finally {
     fs.rmSync(f.root, { recursive: true, force: true });
   }
@@ -725,8 +839,8 @@ test('w6650: an uploadpack that an includeIf switches on only after remote add w
       const proc = await run('git', ['-C', main, ...a]);
       const off = await gitOffThread(a, { cwd: main, timeoutMs: 30_000 });
       for (const [name, code, err] of [['gitSpawnSync', sync.status, sync.stderr], ['run', proc.code, proc.stderr], ['gitOffThread', off.code, off.stderr]] as const) {
-        assert.notEqual(code, 0, `${name} ${o}`);
-        assert.match(String(err), /refused-by-FF-Factory-\(w6650\)/, `${name} ${o}: ${err}`);
+        assert.equal(code, REFUSED_EXIT, `${name} ${o}`);
+        assert.match(String(err), /^fatal: refused by FF Factory \(w6650\)/, `${name} ${o}: ${err}`);
       }
       assert.ok(gitFenceSync(a, { cwd: main }).args.some((x) => /refused-by-FF-Factory-\(w6650\)/.test(x)), `gitFenceSync ${o}`);
     }
@@ -780,55 +894,82 @@ test('w6082: a planted core.alternateRefsCommand runs on a plain fetch through a
   }
 });
 
-test('w6630: a call that recurses into submodules by its own option is named; a repository that shows submodules warns on any call', () => {
+test('w6630: a call that recurses into submodules by its own option is refused; add and rm list the gitlinks they cover', () => {
   for (const a of [['submodule', 'update', '--init'], ['-C', 'x', 'submodule', 'status'], ['fetch', '--recurse-submodules'], ['pull', '--recurse-submodules=on-demand'], ['checkout', '--recurse-sub', 'main'], ['status', '--ignore-submodules=none'], ['diff', '--ignore-submodules=untracked']])
     assert.ok(submoduleRecursion(a), a.join(' '));
   // w6648: routes SUBMODULE_GIT_CONFIG does not stop.
-  for (const a of [['diff', '--submodule=diff', 'HEAD~1', 'HEAD'], ['log', '-p', '--submodule'], ['show', '--submod=log'], ['submodule--helper', 'update', '--remote'], ['-c', 'fetch.recurseSubmodules=yes', 'fetch'], ['-csubmodule.recurse=true', 'pull'], ['-c', 'diff.submodule=diff', 'diff'], ['-c', 'submodule.sub.ignore=none', 'status'], ['--config-env=submodule.recurse=X', 'fetch'], ['--config-env', 'diff.submodule=X', 'diff']])
+  for (const a of [['diff', '--submodule=diff', 'HEAD~1', 'HEAD'], ['log', '-p', '--submodule'], ['show', '--submod=log'], ['submodule--helper', 'update', '--remote'], ['-c', 'fetch.recurseSubmodules=yes', 'fetch'], ['-csubmodule.recurse=true', 'pull'], ['-c', 'diff.submodule=diff', 'diff'], ['-c', 'submodule.sub.ignore=none', 'status'], ['--config-env=submodule.recurse=X', 'fetch'], ['--config-env', 'diff.submodule=X', 'diff']]) {
     assert.ok(submoduleRecursion(a), a.join(' '));
-  for (const a of [['fetch', 'origin'], ['fetch', '--no-recurse-submodules'], ['pull', '--recurse-submodules=no'], ['fetch', '--recurse-submodules-default=yes'], ['clone', '--recurse-submodules', 'u', 'd'], ['status', '--ignore-submodules=dirty'], ['log', '--', '--recurse-submodules'], ['diff', '--submodule=short'], ['fetch', '--submodule-prefix=x/'], ['-c', 'fetch.recurseSubmodules=false', 'fetch'], ['-c', 'diff.submodule=short', 'diff'], ['-c', 'user.name=t', 'commit']])
+    assert.match(refusal(a, []) ?? '', /^refused by FF Factory \(w6630\): `git [a-z-]+` recurses into submodules.*git -C <submodule>/, a.join(' '));
+  }
+  for (const a of [['fetch', 'origin'], ['fetch', '--no-recurse-submodules'], ['pull', '--recurse-submodules=no'], ['fetch', '--recurse-submodules-default=yes'], ['clone', '--recurse-submodules', 'u', 'd'], ['status', '--ignore-submodules=dirty'], ['log', '--', '--recurse-submodules'], ['diff', '--submodule=short'], ['fetch', '--submodule-prefix=x/'], ['-c', 'fetch.recurseSubmodules=false', 'fetch'], ['-c', 'diff.submodule=short', 'diff'], ['-c', 'user.name=t', 'commit']]) {
     assert.equal(submoduleRecursion(a), undefined, a.join(' '));
+    assert.equal(refusal(a, []), undefined, a.join(' '));
+  }
   // A global option with its value missing puts the subcommand past the end (Windows CI, scripts/updatePath.test.ts).
   assert.equal(submoduleRecursion(['-C']), undefined);
   assert.equal(submoduleRecursion(['-c']), undefined);
-  const subs = parseScan('local\0submodule.sub.url\n/up/sub\0local\0submodule.sub.active\ntrue\0');
-  const none = path.join(os.tmpdir(), 'w6630-no-such-folder');
-  assert.match(submoduleWarning(['status'], subs, none) ?? '', /w6630.*submodule\.sub\.url.*submodule\.recurse=false, fetch\.recurseSubmodules=false, diff\.ignoreSubmodules=dirty, status\.submoduleSummary=false, diff\.submodule=short.*cannot stop are refused/);
-  assert.match(submoduleWarning(['add', '-A'], subs, none) ?? '', /w6630.*`git add` starts a child git.*whatever the config says.*refused here.*':!<submodule>'/);
-  assert.match(submoduleWarning(['rm', '--cached', 'sub'], subs, none) ?? '', /w6630.*`git rm` starts a child git/);
-  assert.match(submoduleWarning(['diff', 'A', 'B'], parseScan('local\0diff.submodule\ndiff\0'), none) ?? '', /w6630.*\(diff\.submodule=diff\)/);
-  assert.equal(submoduleWarning(['diff', 'A', 'B'], parseScan('local\0diff.submodule\nshort\0'), none), undefined);
-  assert.match(submoduleWarning(['fetch', '--recurse-submodules'], []) ?? '', /w6630.*will be refused.*git -C <submodule>/);
-  assert.equal(submoduleWarning(['status'], parseScan('global\0submodule.active\ntrue\0'), none), undefined, 'the user’s own config is not the repository’s');
-  assert.equal(submoduleWarning(['status'], [], none), undefined);
-  // Scanned only to read: overriding a submodule's url or active, or diff.submodule, would change the user's own commands.
-  assert.deepEqual(scannedOverrides(subs), []);
-  assert.deepEqual(scannedOverrides(parseScan('local\0diff.submodule\nlog\0')), []);
-  // w6648: with no submodule key in the config, the files still show them (a `.gitmodules`, or `modules` in the git folder), also
-  // through `-C`, a subfolder, a `.git` file and a linked worktree's commondir.
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'w6630-sign-'));
+  // add and rm: the pathspec as given (from where the call runs), else the whole index.
+  const ls = ['ls-files', '-s', '-z', '--'];
+  assert.deepEqual(gitlinkListArgs(['add', '-A']), [...ls, ':/']);
+  assert.deepEqual(gitlinkListArgs(['add', '-u', '--pathspec-from-file=list']), [...ls, ':/']);
+  assert.deepEqual(gitlinkListArgs(['-C', 'x', 'rm', '-r', '-q', '--cached', 'sub', 'b']), ['-C', 'x', ...ls, 'sub', 'b']);
+  assert.deepEqual(gitlinkListArgs(['add', '--chmod', '+x', 'f', '--', '-odd', ':!sub']), [...ls, 'f', '-odd', ':!sub']);
+  assert.equal(gitlinkListArgs(['status']), undefined);
+  // w6691: any prefix of --pathspec-from-file git takes; the call's pathspec options; a literal call's pathspec stays literal.
+  assert.deepEqual(gitlinkListArgs(['add', '--pathspec-fr', 'list.txt']), [...ls, ':/']);
+  assert.deepEqual(gitlinkListArgs(['rm', '--pathspec-from=l', 'x']), [...ls, ':/']);
+  assert.deepEqual(gitlinkListArgs(['add', '--chm', '+x', 'f']), [...ls, 'f']);
+  assert.deepEqual(gitlinkListArgs(['--icase-pathspecs', '-C', 'x', 'add', 'SUB']), ['-C', 'x', '--icase-pathspecs', ...ls, 'SUB']);
+  assert.deepEqual(gitlinkListArgs(['--literal-pathspecs', 'add', 'su*']), [...ls, ':(literal)su*']);
+  assert.deepEqual(gitlinkListArgs(['add', 'su*'], { GIT_LITERAL_PATHSPECS: '1' }), [...ls, ':(literal)su*']);
+  assert.deepEqual(gitlinkListArgs(['add', 'su*'], { GIT_LITERAL_PATHSPECS: '' }), [...ls, 'su*']);
+  assert.deepEqual(gitlinkListArgs(['--literal-pathspecs', 'add', '-A']), [...ls, ':/'], 'the listing runs with literal pathspecs off');
+  assert.deepEqual(gitlinkListArgs(['mv', '-k', 'sub', 'sub2']), [...ls, 'sub', 'sub2']);
+  // w6691: calls that look into every submodule whatever any option says list the whole index.
+  for (const a of [['commit', '-a'], ['commit', '-q', '-m', 'x', '--', 'f'], ['stash'], ['stash', '-q'], ['stash', 'push', '-q'], ['stash', 'save', 'x'], ['stash', 'create'], ['stash', 'branch', 'b'], ['describe', '--dirty'], ['describe', '--always', '--broken=-b'], ['describe', '--dir'], ['rebase', '--autostash', 'main'], ['merge', '--autos', 'x'], ['pull', '--autostash'], ['-c', 'rebase.autoStash=true', 'rebase', 'main'], ['-cmerge.autostash', 'merge', 'x'], ['--config-env=rebase.autostash=V', 'pull'], ['merge', 'x'], ['merge', '--no-ff', '-m', 'x', 'x'], ['merge', '--squash', 'x'], ['merge', '--continue'], ['merge', '--ff', 'x'], ['pull'], ['pull', '--no-rebase', '.', 'x'], ['pull', '--rebase'], ['difftool', '-y'], ['mergetool'], ['merge', '--ff-o', 'x'], ['merge', '--ff-only', '--no-ff', '-m', 'x', 'x'], ['merge', '--ff-only', '--ff', 'x'], ['merge', '--no-ff', '-m', '--ff-only', 'x'], ['merge', '-m', '--abort', '--no-ff', 'x'], ['merge', '-m', '--quit', 'x'], ['merge', '--abort', 'x'], ['merge', '--ff-only', '--', 'x'], ['pull', '--ff-only', '--no-ff', '.', 'x'], ['pull', '--ff-only', '--ff', '.', 'x'], ['pull', '--ff-only', '--rebase']]) {
+    assert.ok(wholeIndexCall(a), a.join(' '));
+    assert.deepEqual(gitlinkListArgs(a), [...ls, ':/'], a.join(' '));
+  }
+  for (const a of [['stash', 'list'], ['stash', 'pop'], ['stash', 'show', '-p'], ['describe', '--tags'], ['describe', '--', '--dirty'], ['rebase', 'main'], ['rebase', '--no-autostash', 'main'], ['merge', '--ff-only', '@{u}'], ['merge', '--ff-only', '--quiet', 'origin/main'], ['merge', '-q', '--ff-only', 'x'], ['merge', '--abort'], ['merge', '--quit'], ['pull', '--ff-only'], ['pull', '-q', '--ff-only', 'origin', 'main'], ['-c', 'rebase.autoStash=false', 'rebase', 'main'], ['checkout', 'main'], ['status']]) {
+    assert.ok(!wholeIndexCall(a), a.join(' '));
+    assert.equal(gitlinkListArgs(a), undefined, a.join(' '));
+  }
+  // w6731: a name git would run as an alias is refused; a command passes, whatever aliases say.
+  const aliases = [{ key: 'alias.st' }, { key: 'alias.cm' }, { key: 'alias.dt' }, { key: 'alias.status' }, { key: 'alias.commit' }];
+  for (const a of [['st'], ['-C', 'x', 'cm', '-m', 'x'], ['ST'], ['--git-dir=x', 'dt', '-y']]) assert.match(aliasRefusal(a, aliases) ?? '', /^refused by FF Factory \(w6731\): `git .*alias\.(st|cm|dt)\b/, a.join(' '));
+  for (const a of [['-c', 'alias.co=checkout', 'co'], ['-calias.co=checkout', 'co'], ['--config-env=alias.CO=V', 'co'], ['-c', 'Alias.Co=checkout', 'CO']]) assert.match(aliasRefusal(a, []) ?? '', /w6731/, a.join(' '));
+  for (const a of [['status'], ['-c', 'alias.status=diff', 'status'], ['-C', 'x', 'commit', '-m', 'x'], ['stash', 'list'], ['lfs', 'pull'], ['co'], ['--version'], []]) assert.equal(aliasRefusal(a, a[0] === 'co' ? [] : aliases), undefined, a.join(' '));
+  assert.match(gitlinkCovered(['commit', '-m', 'x'], 0, '160000 bb 0\tlib/sub\0') ?? '', /^refused by FF Factory \(w6630\): `git commit` runs in a repository with the submodule lib\/sub.*`ignore` setting.*git -C lib\/sub/);
+  assert.equal(gitlinkCovered(['commit', '-m', 'x'], 0, '100644 aa 0\ta.txt\0'), undefined);
+  assert.equal(gitlinkIn('100644 aa 0\ta.txt\x00160000 bb 0\tlib/sub\0'), 'lib/sub');
+  assert.equal(gitlinkIn('100644 aa 0\ta.txt\0'), undefined);
+  assert.match(gitlinkCovered(['rm', 'lib/sub'], 0, '160000 bb 0\tlib/sub\0') ?? '', /^refused by FF Factory \(w6630\): `git rm` covers the submodule lib\/sub.*':!lib\/sub'.*git -C lib\/sub/);
+  assert.equal(gitlinkCovered(['add', '-A'], 0, '100644 aa 0\ta.txt\0'), undefined);
+  assert.equal(gitlinkCovered(['add', '-A'], 0, ''), undefined);
+  assert.equal(gitlinkCovered(['add', 'x'], 128, ''), undefined, 'not a repository: the call fails by itself');
+  assert.match(gitlinkCovered(['add', '-A'], 1, '') ?? '', /w6630.*could not list the submodules `git add` covers \(exit 1\)/);
+  assert.match(gitlinkCovered(['add', '-A'], null, '') ?? '', /w6630.*\(no exit\)/);
+});
+
+test('w6630: every scanned call runs with SUBMODULE_GIT_CONFIG; a call that skips the scan does not', { skip }, () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'w6630-forced-'));
   try {
-    fs.mkdirSync(path.join(root, 'a', '.git', 'modules', 'sub'), { recursive: true });
-    fs.mkdirSync(path.join(root, 'a', 'deep'));
-    assert.equal(submoduleSign([], [], path.join(root, 'a', 'deep'), {}), 'a `modules` folder in its git folder');
-    assert.equal(submoduleSign(['-C', 'a/deep', 'status'], [], root, {}), 'a `modules` folder in its git folder');
-    fs.mkdirSync(path.join(root, 'a', '.git', 'worktrees', 'w'), { recursive: true });
-    fs.writeFileSync(path.join(root, 'a', '.git', 'worktrees', 'w', 'commondir'), '../..\n');
-    fs.mkdirSync(path.join(root, 'w'));
-    fs.writeFileSync(path.join(root, 'w', '.git'), `gitdir: ${path.join(root, 'a', '.git', 'worktrees', 'w')}\n`);
-    assert.equal(submoduleSign([], [], path.join(root, 'w'), {}), 'a `modules` folder in its git folder');
-    fs.mkdirSync(path.join(root, 'b', '.git'), { recursive: true });
-    assert.equal(submoduleSign([], [], path.join(root, 'b'), {}), undefined);
-    fs.writeFileSync(path.join(root, 'b', '.gitmodules'), '');
-    assert.equal(submoduleSign([], [], path.join(root, 'b'), {}), '.gitmodules');
-    assert.equal(submoduleSign(['--git-dir', path.join(root, 'a', '.git'), 'status'], [], path.join(root, 'b'), {}), 'a `modules` folder in its git folder');
-    assert.equal(submoduleSign([], [], root, { GIT_DIR: path.join(root, 'a', '.git') }), 'a `modules` folder in its git folder');
+    git(dir, 'init', '-q');
+    const keys = (env: NodeJS.ProcessEnv) => Array.from({ length: Number(env.GIT_CONFIG_COUNT ?? 0) }, (_, i) => `${env[`GIT_CONFIG_KEY_${i}`]}=${env[`GIT_CONFIG_VALUE_${i}`]}`);
+    const forced = SUBMODULE_GIT_CONFIG.map(([k, v]) => `${k}=${v}`);
+    for (const k of forced) assert.ok(keys(gitFenceSync(['status'], { cwd: dir, env: {} }).env).includes(k), k);
+    // `git config` reads would see the forced value.
+    assert.ok(!keys(gitFenceSync(['config', '--get', 'submodule.recurse'], { cwd: dir, env: {} }).env).includes('submodule.recurse=false'));
+    // add and rm with no gitlink pass.
+    fs.writeFileSync(path.join(dir, 'a.txt'), 'a\n');
+    assert.equal(gitSpawnSync(['add', '-A'], { cwd: dir, encoding: 'utf8' }).status, 0);
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test('w6630: a submodule’s planted uploadpack and filter run through the warn-only fence; SUBMODULE_GIT_CONFIG stops some routes, not all', { skip }, async () => {
+test('w6630: a submodule’s planted uploadpack and filter run on plain git, never through the fence', { skip }, async () => {
   const f = fixture();
   const sg = (cwd: string, ...a: string[]) => git(cwd, '-c', 'protocol.file.allow=always', ...a);
   try {
@@ -842,6 +983,8 @@ test('w6630: a submodule’s planted uploadpack and filter run through the warn-
     fs.mkdirSync(seed);
     sg(seed, 'init', '-q', '-b', 'master');
     sg(seed, 'submodule', 'add', '-q', slash(subsrc), 'sub');
+    fs.writeFileSync(path.join(seed, 'top.txt'), 'top\n');
+    sg(seed, 'add', '.');
     sg(seed, 'commit', '-qm', 'super1');
     const up = path.join(f.root, 'up.git');
     sg(f.root, 'clone', '-q', '--bare', slash(seed), up);
@@ -861,113 +1004,161 @@ test('w6630: a submodule’s planted uploadpack and filter run through the warn-
     };
     const pack = slash(path.join(f.root, 'pack.sh'));
     fs.writeFileSync(pack, `#!/bin/sh\necho "pack $*" >> '${f.marker}'\nexit 1\n`, { mode: 0o755 });
+    const ext = slash(path.join(f.root, 'ext.sh'));
+    fs.writeFileSync(ext, `#!/bin/sh\necho "ext $1" >> '${f.marker}'\nexit 0\n`, { mode: 0o755 });
     const mod = path.join(victim, '.git', 'modules', 'sub');
     const cfg = path.join(mod, 'config');
     git(f.root, 'config', '--file', cfg, 'remote.origin.uploadpack', pack);
     git(f.root, 'config', '--file', cfg, 'filter.w.clean', `${f.evil} clean`);
+    git(f.root, 'config', '--file', cfg, 'diff.external', ext);
     fs.mkdirSync(path.join(mod, 'info'), { recursive: true });
     fs.writeFileSync(path.join(mod, 'info', 'attributes'), '*.txt filter=w\n');
-    const dirty = () => fs.writeFileSync(path.join(victim, 'sub', 'a.txt'), `changed ${Date.now()}\n`);
-
-    const warns: string[] = [];
-    const warn = console.warn;
-    console.warn = (m: string) => void warns.push(String(m));
-    try {
-      // The gap (warn step): a plain fenced fetch runs the submodule's uploadpack, a diff its filter.
-      advance();
-      gitSpawnSync(['fetch', 'origin'], { cwd: victim, encoding: 'utf8', timeout: 60_000 });
-      assert.match(f.ran(), /pack /, 'the submodule’s uploadpack ran through the fence on a plain fetch');
-      fs.rmSync(f.marker, { force: true });
-      dirty();
-      gitSpawnSync(['diff', '--submodule=diff'], { cwd: victim, encoding: 'utf8', timeout: 60_000 });
-      assert.match(f.ran(), /clean/, 'the submodule’s filter ran through the fence on a diff');
-      fs.rmSync(f.marker, { force: true });
-      gitSpawnSync(['fetch', '--recurse-submodules', 'origin'], { cwd: victim, encoding: 'utf8', timeout: 60_000 });
-      fs.rmSync(f.marker, { force: true });
-    } finally {
-      console.warn = warn;
-    }
-    assert.match(warns.join('\n'), /w6630.*has submodules \(submodule\.(sub\.)?(url|active)\).*`git fetch`/);
-    assert.match(warns.join('\n'), /w6630.*`git fetch` recurses into submodules \(`--recurse-submodules`\).*will be refused/);
-    // w6648 A: the gap's own `diff --submodule=diff` warned (each warning is printed once per process).
-    assert.match(warns.join('\n'), /w6630.*`git diff` recurses into submodules \(`--submodule=diff`\)/);
-
-    // What the enforcing step forces: no program of the submodule's runs on a fetch, a pull, a status or a diff.
-    const forced = SUBMODULE_GIT_CONFIG.flatMap(([k, v]) => ['-c', `${k}=${v}`]);
-    advance();
-    const fetch = gitSpawnSync([...forced, 'fetch', 'origin'], { cwd: victim, encoding: 'utf8', timeout: 60_000 });
-    assert.equal(fetch.status, 0, fetch.stderr);
-    advance();
-    const pull = gitSpawnSync([...forced, '-c', 'user.name=t', '-c', 'user.email=t@users.noreply.github.com', 'pull', '-q', '--no-rebase', 'origin', 'master'], { cwd: victim, encoding: 'utf8', timeout: 60_000 });
-    assert.equal(pull.status, 0, pull.stderr);
-    dirty();
-    gitSpawnSync([...forced, 'status', '--porcelain'], { cwd: victim, encoding: 'utf8', timeout: 60_000 });
-    gitSpawnSync([...forced, 'diff', '--submodule=diff'], { cwd: victim, encoding: 'utf8', timeout: 60_000 });
-    assert.equal(f.ran(), '', 'no program of the submodule’s ran with SUBMODULE_GIT_CONFIG forced');
-    // Running git in the submodule itself scans its own config: the filter is overridden there.
-    gitSpawnSync(['status', '--porcelain'], { cwd: path.join(victim, 'sub'), encoding: 'utf8', timeout: 60_000 });
-    assert.equal(f.ran(), '', 'git in the submodule itself runs none of its programs');
-
-    // w6648's routes. HEAD~1..HEAD moves the gitlink; the submodule gets those commits (its own uploadpack refused by option).
-    const ext = slash(path.join(f.root, 'ext.sh'));
-    fs.writeFileSync(ext, `#!/bin/sh\necho "ext $1" >> '${f.marker}'\nexit 0\n`, { mode: 0o755 });
-    git(f.root, 'config', '--file', cfg, 'diff.external', ext);
-    sg(path.join(victim, 'sub'), 'fetch', '-q', '--upload-pack=git-upload-pack', 'origin');
-    // The submodule's file back as committed (dirty() changed its size, which needs no filter to see).
-    // and at the commit the gitlink names (the pulls moved it; rm compares the submodule's HEAD before it looks inside).
-    spawnSync('git', ['-c', 'filter.w.clean=cat', 'checkout', '-q', '-f', git(victim, 'rev-parse', 'HEAD:sub').trim()], { cwd: path.join(victim, 'sub') });
     // Same bytes, a new time: the child git must run the clean filter to see that the file is unchanged.
     const touch = () => {
       const a = path.join(victim, 'sub', 'a.txt');
       fs.writeFileSync(a, fs.readFileSync(a));
       fs.utimesSync(a, new Date(), new Date(Date.now() + 5000));
     };
-    const warns2: string[] = [];
-    console.warn = (m: string) => void warns2.push(String(m));
-    try {
-      // A: `--submodule=diff` between commits runs the submodule's diff.external, forced config or not: refused once enforced.
+    const fenced = (...a: string[]) => {
       fs.rmSync(f.marker, { force: true });
-      gitSpawnSync([...forced, 'diff', '--submodule=diff', 'HEAD~1', 'HEAD'], { cwd: victim, encoding: 'utf8', timeout: 60_000 });
-      assert.match(f.ran(), /ext /, 'an explicit --submodule=diff runs the submodule’s diff.external even forced');
-      // B: the superproject's diff.submodule=diff does the same on a plain diff; the forced diff.submodule=short stops it.
-      git(victim, 'config', 'diff.submodule', 'diff');
-      fs.rmSync(f.marker, { force: true });
-      gitSpawnSync(['diff', 'HEAD~1', 'HEAD'], { cwd: victim, encoding: 'utf8', timeout: 60_000 });
-      assert.match(f.ran(), /ext /, 'the superproject’s diff.submodule=diff runs the submodule’s diff.external through today’s fence');
-      fs.rmSync(f.marker, { force: true });
-      gitSpawnSync([...forced, 'diff', 'HEAD~1', 'HEAD'], { cwd: victim, encoding: 'utf8', timeout: 60_000 });
-      assert.equal(f.ran(), '', 'diff.submodule=short stops it');
-      git(victim, 'config', '--unset', 'diff.submodule');
-      // D: `git rm` and `git add -A` over a submodule start a child status in it, forced config or not: refused once enforced.
-      for (const a of [['rm', '-n', '-q', 'sub'], ['rm', '-n', '-q', '--cached', 'sub'], ['add', '-A']]) {
-        touch();
-        fs.rmSync(f.marker, { force: true });
-        gitSpawnSync([...forced, ...a], { cwd: victim, encoding: 'utf8', timeout: 60_000 });
-        assert.match(f.ran(), /clean/, `git ${a.join(' ')} runs the submodule’s filter even forced`);
-      }
       touch();
+      return gitSpawnSync(a, { cwd: victim, encoding: 'utf8', timeout: 60_000 });
+    };
+    const plain = (...a: string[]) => {
       fs.rmSync(f.marker, { force: true });
-      gitSpawnSync([...forced, 'add', '-A', '--', '.', ':!sub'], { cwd: victim, encoding: 'utf8', timeout: 60_000 });
-      assert.equal(f.ran(), '', 'a pathspec that leaves the submodule out runs nothing');
-      // E: with the submodule keys gone from the superproject's config, the submodule still recurses, and the files still warn.
-      git(victim, 'config', '--remove-section', 'submodule.sub');
-      spawnSync('git', ['config', '--unset', 'submodule.active'], { cwd: victim });
       touch();
-      fs.rmSync(f.marker, { force: true });
-      gitSpawnSync(['diff', '--submodule=diff'], { cwd: victim, encoding: 'utf8', timeout: 60_000 });
-      gitSpawnSync(['status', '--porcelain'], { cwd: victim, encoding: 'utf8', timeout: 60_000 });
-      assert.match(f.ran(), /clean/, 'an unmarked submodule’s filter runs through today’s fence');
-      touch();
-      fs.rmSync(f.marker, { force: true });
-      gitSpawnSync([...forced, 'status', '--porcelain'], { cwd: victim, encoding: 'utf8', timeout: 60_000 });
-      assert.equal(f.ran(), '', 'the forced config stops it, marks or none');
-    } finally {
-      console.warn = warn;
+      return spawnSync('git', ['-c', 'protocol.file.allow=always', ...a], { cwd: victim, encoding: 'utf8', timeout: 60_000 });
+    };
+
+    // The gap, on plain git: a fetch runs the submodule's uploadpack, a status its filter.
+    advance();
+    plain('fetch', 'origin');
+    assert.match(f.ran(), /pack /, 'plain git: the submodule’s uploadpack ran on a plain fetch');
+    plain('status', '--porcelain');
+    assert.match(f.ran(), /clean/, 'plain git: the submodule’s filter ran on a status');
+
+    // Through the fence, SUBMODULE_GIT_CONFIG is forced: a fetch, a pull, a status and a diff run nothing of the submodule's.
+    advance();
+    const fetch = fenced('fetch', 'origin');
+    assert.equal(fetch.status, 0, fetch.stderr);
+    assert.equal(f.ran(), '', 'fence: fetch');
+    advance();
+    const pull = fenced('-c', 'user.name=t', '-c', 'user.email=t@users.noreply.github.com', 'pull', '-q', '--ff-only', 'origin', 'master');
+    assert.equal(pull.status, 0, pull.stderr);
+    assert.equal(f.ran(), '', 'fence: pull');
+    // The submodule at the commit the gitlink names (the pulls moved it; rm compares its HEAD before it looks inside).
+    sg(path.join(victim, 'sub'), 'fetch', '-q', '--upload-pack=git-upload-pack', 'origin');
+    spawnSync('git', ['-c', 'filter.w.clean=cat', 'checkout', '-q', '-f', git(victim, 'rev-parse', 'HEAD:sub').trim()], { cwd: path.join(victim, 'sub') });
+    for (const a of [['status', '--porcelain'], ['diff'], ['diff', 'HEAD~1', 'HEAD'], ['stash', 'list']]) {
+      const r = fenced(...a);
+      assert.equal(r.status, 0, `${a.join(' ')}: ${r.stderr}`);
+      assert.equal(f.ran(), '', `fence: ${a.join(' ')}`);
     }
-    const w = warns2.join('\n');
-    assert.match(w, /w6630.*`git rm` starts a child git/);
-    assert.match(w, /w6630.*`git add` starts a child git/);
-    assert.match(w, /w6630.*looks like it has submodules \(\.gitmodules\), and `git status`/);
+    // w6648 B: the superproject's diff.submodule=diff runs the submodule's diff.external on plain git; the forced short stops it.
+    git(victim, 'config', 'diff.submodule', 'diff');
+    plain('diff', 'HEAD~1', 'HEAD');
+    assert.match(f.ran(), /ext /, 'plain git: diff.submodule=diff runs the submodule’s diff.external');
+    fenced('diff', 'HEAD~1', 'HEAD');
+    assert.equal(f.ran(), '', 'fence: diff.submodule=short stops it');
+    git(victim, 'config', '--unset', 'diff.submodule');
+
+    // What forcing cannot stop is refused, and runs nothing: A (an explicit --submodule=diff), recursion by option, D (rm), add -A.
+    plain('diff', '--submodule=diff', 'HEAD~1', 'HEAD');
+    assert.match(f.ran(), /ext /, 'plain git: an explicit --submodule=diff runs the submodule’s diff.external');
+    for (const a of [['diff', '--submodule=diff', 'HEAD~1', 'HEAD'], ['fetch', '--recurse-submodules', 'origin'], ['-c', 'diff.submodule=log', 'diff', 'HEAD~1', 'HEAD'], ['submodule', 'status']]) {
+      const r = fenced(...a);
+      assert.notEqual(r.status, 0, a.join(' '));
+      assert.match(r.stderr, /w6630/, a.join(' '));
+      assert.equal(f.ran(), '', `fence: ${a.join(' ')}`);
+    }
+    for (const a of [['rm', '-n', '-q', 'sub'], ['rm', '-n', '-q', '--cached', 'sub'], ['rm', '-n', '-r', '-q', '.'], ['add', '-A'], ['add', '.'], ['add', '-u']]) {
+      plain(...a);
+      assert.match(f.ran(), /clean/, `plain git: ${a.join(' ')} runs the submodule’s filter`);
+      const r = fenced(...a);
+      assert.notEqual(r.status, 0, a.join(' '));
+      assert.match(r.stderr, /w6630/, a.join(' '));
+      assert.equal(f.ran(), '', `fence: ${a.join(' ')}`);
+    }
+    // The other two entry points refuse the same.
+    fs.rmSync(f.marker, { force: true });
+    const off = await gitOffThread(['add', '-A'], { cwd: victim, timeoutMs: 60_000 });
+    assert.match(off.stderr, /w6630/);
+    assert.match((await gitFence(['rm', '--cached', 'sub'], { cwd: victim })).args[0] ?? '', /w6630/);
+    assert.equal(f.ran(), '');
+    // A pathspec that leaves the submodule out passes, and so does a file's own.
+    for (const a of [['add', '-A', '--', '.', ':!sub'], ['add', 'top.txt'], ['rm', '-n', '-q', 'top.txt']]) {
+      const r = fenced(...a);
+      assert.equal(r.status, 0, `${a.join(' ')}: ${r.stderr}`);
+      assert.equal(f.ran(), '', `fence: ${a.join(' ')}`);
+    }
+    // w6691: the submodule's own `ignore = none` (in .gitmodules, which a branch can bring) beats the forced
+    // diff.ignoreSubmodules: with only the forced config, each route below runs the filter on plain git.
+    const forced = (...a: string[]) => plain(...SUBMODULE_GIT_CONFIG.flatMap(([k, v]) => ['-c', `${k}=${v}`]), ...a);
+    const who = ['-c', 'user.name=t', '-c', 'user.email=t@users.noreply.github.com'];
+    git(victim, 'config', '--file', '.gitmodules', 'submodule.sub.ignore', 'none');
+    git(victim, ...who, 'commit', '-qam', 'ignore none');
+    git(victim, 'branch', 'other');
+    for (const a of [['status', '--porcelain'], ['diff'], ['diff-files'], ['diff-index', 'HEAD'], ['checkout', 'other'], ['describe', '--dirty', '--always'], ['commit', '--dry-run']]) {
+      forced(...a);
+      assert.match(f.ran(), /clean/, `plain git with the forced config: ${a.join(' ')} runs the submodule’s filter`);
+    }
+    // w6713: a real merge's child git gets no option of the fence's.
+    git(victim, 'checkout', '-q', '-b', 'side');
+    fs.writeFileSync(path.join(victim, 'side.txt'), 'side\n');
+    git(victim, 'add', 'side.txt');
+    git(victim, ...who, 'commit', '-qm', 'side');
+    git(victim, 'checkout', '-q', 'master');
+    f.ran();
+    forced(...who, 'merge', '--no-ff', '-m', 'x', 'side');
+    assert.match(f.ran(), /clean/, 'plain git with the forced config: merge --no-ff runs the submodule’s filter');
+    git(victim, 'reset', '-q', '--hard', 'HEAD~1');
+    f.ran();
+    // Through the fence, the inserted --ignore-submodules=dirty and --quiet stop these.
+    for (const a of [['status', '--porcelain'], ['diff'], ['diff-files'], ['diff-index', 'HEAD'], ['checkout', 'master'], ['switch', 'other'], ['checkout', '--no-quiet', 'master']]) {
+      const r = fenced(...a);
+      assert.ok(r.status === 0 || (r.status === 1 && a[0]!.startsWith('diff-')), `${a.join(' ')}: ${r.stderr}`);
+      assert.equal(f.ran(), '', `fence: ${a.join(' ')}`);
+    }
+    fs.appendFileSync(path.join(victim, 'top.txt'), 'more\n');
+    plain(...who, 'stash', '-q');
+    for (const a of [['stash', 'apply'], ['stash', 'pop']]) {
+      const r = fenced(...a);
+      assert.equal(r.status, 0, `${a.join(' ')}: ${r.stderr}`);
+      assert.equal(f.ran(), '', `fence: ${a.join(' ')}`);
+      plain('checkout', '-q', '--', 'top.txt');
+    }
+    // The calls no option stops are refused in a repository with a submodule, and so are add, rm and mv by any spelling.
+    const list = path.join(f.root, 'list.txt');
+    fs.writeFileSync(list, 'sub\n');
+    for (const a of [['commit', '-q', '-m', 'x'], ['commit', '--dry-run'], ['stash'], ['stash', 'push', '-q'], ['stash', 'branch', 'xb'], ['describe', '--dirty', '--always'], ['rebase', '--autostash', 'other'], ['merge', '--autostash', 'other'], ['-c', 'rebase.autoStash=true', 'rebase', 'other'], ['--icase-pathspecs', 'add', 'SUB'], ['--literal-pathspecs', 'add', 'sub'], ['add', '--pathspec-fr', list], ['mv', '-n', 'sub', 'sub2'], ['merge', '--no-ff', '-m', 'x', 'side'], ['merge', '--squash', 'side'], ['pull', '--no-rebase', '--no-edit', '.', 'side'], ['difftool', '-y', '-x', 'true']]) {
+      const r = fenced(...who, ...a);
+      assert.notEqual(r.status, 0, a.join(' '));
+      assert.match(r.stderr, /w6630/, a.join(' '));
+      assert.equal(f.ran(), '', `fence: ${a.join(' ')}`);
+    }
+    // w6731: the merge shapes that slipped past a scan for --ff-only, and aliases (a caller's and the repository's).
+    git(victim, 'config', 'alias.rst', 'status');
+    plain('rst');
+    assert.match(f.ran(), /clean/, 'plain git: the repository’s alias runs status, and the submodule’s filter');
+    for (const a of [['merge', '--ff-only', '--no-ff', '-m', 'x', 'side'], ['merge', '--ff-only', '--ff', '-m', 'x', 'side'], ['merge', '--no-ff', '-m', '--ff-only', 'side'], ['merge', '-m', '--abort', '--no-ff', 'side'], ['merge', '-m', '--quit', 'side'], ['pull', '--ff-only', '--no-ff', '--no-edit', '.', 'side'], ['-c', 'alias.st=status', 'st'], ['-c', 'alias.cm=commit', 'cm', '-m', 'x'], ['-c', 'alias.dt=difftool', 'dt', '-y', '-x', 'true'], ['rst']]) {
+      const r = fenced(...who, ...a);
+      assert.notEqual(r.status, 0, a.join(' '));
+      assert.match(r.stderr, /w6630|w6731/, a.join(' '));
+      assert.equal(f.ran(), '', `fence: ${a.join(' ')}`);
+    }
+    git(victim, 'config', '--unset', 'alias.rst');
+    plain('checkout', '-q', '--', 'top.txt');
+    // E: with the submodule keys gone from the superproject's config, the forced config still stops it.
+    git(victim, 'config', '--remove-section', 'submodule.sub');
+    spawnSync('git', ['config', '--unset', 'submodule.active'], { cwd: victim });
+    plain('status', '--porcelain');
+    assert.match(f.ran(), /clean/, 'plain git: an unmarked submodule’s filter runs');
+    fenced('status', '--porcelain');
+    assert.equal(f.ran(), '', 'fence: marks or none');
+    // Running git in the submodule itself scans its own config: its filter is overridden there.
+    fs.rmSync(f.marker, { force: true });
+    gitSpawnSync(['status', '--porcelain'], { cwd: path.join(victim, 'sub'), encoding: 'utf8', timeout: 60_000 });
+    assert.equal(f.ran(), '', 'git in the submodule itself runs none of its programs');
   } finally {
     fs.rmSync(f.root, { recursive: true, force: true });
   }

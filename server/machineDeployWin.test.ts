@@ -6,7 +6,7 @@ import { spawn, execFileSync } from 'node:child_process';
 import type { AddressInfo } from 'node:net';
 import { WebSocketServer } from 'ws';
 import * as win from './machineDeployWin.ts';
-import { bundle, daemonConfig, macControlScript, parseWinProbe, pickRepo, platformOfUname, probeSlug } from './machineDeploy.ts';
+import { bundle, daemonConfig, macControlScript, parseWinProbe, pickRepo, platformOfUname, probeSlug, TASK_ALREADY_RUNNING, winControlAnswer } from './machineDeploy.ts';
 import { SSH_REACHABLE_ARGS, daemonLogPath, machineForPath } from './machines.ts';
 import { checkShell } from './guard.ts';
 import { DAEMON_YIELD_EXIT, keepAwakeCommand } from '../machine/daemon.ts';
@@ -14,6 +14,7 @@ import { editorBinary, editorLogPath, editorTree, editorsFor, parseWinProcs, rep
 import { ROOT } from './config.ts';
 import { powershell } from './testPowershell.ts';
 import { listArchives, maintainLogs } from '../machine/logRetention.ts';
+import { DAEMON_ENDING_MARKER } from '../machine/freezeWatch.ts';
 import { tmpDir } from './testTmp.ts';
 
 // Windows machines (docs/machines.md, "Windows machines"): the scripts the portal sends over ssh, the platform
@@ -159,10 +160,44 @@ test('windows: the supervisor finds its own folder, passes the config, restarts 
   // w2038: each run's log is kept under its own stamp (never one .prev that the next restart overwrites).
   assert.doesNotMatch(s, /\.prev/);
   assert.match(s, /ToString\("yyyyMMdd'T'HHmmssfff'Z'"\)/);
-  assert.match(s, /Move-Item -LiteralPath \$p -Destination \$to/);
+  assert.match(s, /Move-Item -LiteralPath \$f\.FullName -Destination \$to/);
   // w1918: a daemon that ended for a newer one of its machine (DAEMON_YIELD_EXIT) is not started again.
-  assert.match(s, new RegExp(`if \\(\\$proc\\.ExitCode -eq ${DAEMON_YIELD_EXIT}\\) \\{[^}]*; break \\}`));
+  assert.match(s, new RegExp(`if \\(\\$proc\\.ExitCode -eq ${DAEMON_YIELD_EXIT} -and -not \\$asked\\) \\{[^}]*; break \\}`));
 });
+
+// w6784: BEAST's daemon was stuck mid-exit for hours after the freeze watch's SIGKILL (2026-11-28 07:41Z) while run-daemon.ps1
+// sat in a bare $proc.WaitForExit() and logged nothing. The wait is now in steps and says when a daemon that wrote its ending
+// marker has not exited $stuckAfter s later (warn only).
+test('windows: the supervisor waits in steps, removes a stale ending marker, and logs a daemon stuck mid-exit (w6784)', () => {
+  const s = win.supervisorScript('C:\\nodejs\\node.exe', false);
+  assert.doesNotMatch(s, /\$proc\.WaitForExit\(\)/, 'no unbounded wait');
+  assert.match(s, /while \(-not \$proc\.WaitForExit\(\$waitStepMs\)\)/);
+  assert.match(s, new RegExp(`\\$marker = Join-Path \\$logs '${DAEMON_ENDING_MARKER.replace('.', '\\.')}'`));
+  assert.match(s, new RegExp(`\\$stuckAfter = ${win.SUPERVISOR_STUCK_AFTER_S}\\n`));
+  const removed = s.indexOf('Remove-Item -LiteralPath $marker');
+  assert.ok(removed > 0 && removed < s.indexOf('$proc = Start-Process'), "a marker of the last run is gone before the next starts");
+  assert.ok(s.indexOf('while (-not $proc.WaitForExit') < s.indexOf('if ($proc.ExitCode -eq'), 'the exit code is read once it exited');
+});
+
+// w6784: BEAST's machine_daemon start at 2026-11-28 08:20Z answered "started" and changed nothing: the task was already
+// running (one instance), its supervisor waiting on a daemon stuck mid-exit.
+test('windows: a start reads the task\'s state and the supervisor\'s last daemon first, and says when the task was already running (w6784)', () => {
+  const s = win.controlScript('start');
+  // w6785's review: Get-ScheduledTask is CIM, which hung on BEAST: it runs in a child with a time bound.
+  const state = s.indexOf(`'state=' + (Invoke-FFBounded "(Get-ScheduledTask -TaskName 'FFFactoryDaemon' -ErrorAction SilentlyContinue).State" ${win.TASK_STATE_WAIT_MS})`);
+  assert.ok(state > 0 && state < s.indexOf('Start-FFDaemon;'), 'before the start');
+  assert.match(s, /Select-String 'started the daemon, pid \(\\d\+\)'/, 'the line run-daemon.ps1 writes');
+  assert.match(win.supervisorScript('C:\\n\\node.exe', false), /Say "started the daemon, pid \$\(\$proc\.Id\)"/);
+  assert.doesNotMatch(win.controlScript('restart'), /state=/, 'a restart stopped it first');
+  assert.equal(winControlAnswer('state=Ready\nstarted=True\n'), 'started the FFFactoryDaemon task');
+  assert.equal(winControlAnswer('state=Running\r\ndaemonPid=16100 alive=True\r\nstarted=True\r\n'), `the FFFactoryDaemon task ${TASK_ALREADY_RUNNING}; its supervisor's last daemon is pid 16100, still running`);
+  assert.equal(winControlAnswer('state=Running\nstarted=True\n'), `the FFFactoryDaemon task ${TASK_ALREADY_RUNNING}`);
+  assert.equal(winControlAnswer('state=\nstarted=False\n'), 'nobody is logged on there, so the daemon starts at the next logon');
+  assert.equal(winControlAnswer('stopped=2\nstarted=True\n'), 'stopped the FFFactoryDaemon task (2 process(es) ended; Unity editors left running); started the FFFactoryDaemon task');
+  assert.ok(/^[\x00-\x7F]*$/.test(s), 'pure ASCII (psq)');
+});
+
+// w6784: the supervisor's wait, its recovery and the ssh route are run whole by real PowerShell in supervisorWin.test.ts.
 
 test('windows: the probe output is parsed (CRLF too), and the shortest clone wins unless one was given', () => {
   const p = parseWinProbe(
@@ -866,8 +901,9 @@ $null = [Console]::In.ReadLine()
 // w2038: the supervisor's rotation, run for real (the rest of retention: logRetention.test.ts).
 test('logs: the real supervisor block, run by PowerShell over many restarts, keeps every run', { skip: process.platform !== 'win32' && 'PowerShell runs the Windows supervisor' }, () => {
   const s = win.supervisorScript('C:\\nodejs\\node.exe', false);
-  const block = /  # Each run's output is kept[\s\S]*?\n  \}\n(?=  \$started)/.exec(s)?.[0];
-  assert.ok(block, 'the rotation block of supervisorScript');
+  const fn = /function Rotate-Out\(\$base\) \{[\s\S]*?\n\}\n/.exec(s)?.[0];
+  assert.ok(fn, 'Rotate-Out in supervisorScript (w6784)');
+  const block = `${fn}$null = Rotate-Out 'daemon'\n$null = Rotate-Out 'daemon.err'\n`;
   const dir = tmpDir('fflogs-');
   // The same second twice (a fast crash loop) must not overwrite either.
   const script = `$logs = $env:FFLOGS\n${block}`;

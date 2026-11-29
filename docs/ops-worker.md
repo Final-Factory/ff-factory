@@ -136,6 +136,14 @@ Its `ssh`, `scp`, `sftp`, `fffctl` and `fff-machine-ssh` are wrappers on its PAT
 `list_sandboxes` and `system_status` (read only), its own `wake_me`, and its own timers (`set_timer`, `list_timers`,
 `update_timer`, `cancel_timer`; [Polls and waits](#polls-and-waits-timers-w1106)). `ops_worker status` lists its timers.
 
+### Starting Steam on a Windows PC (w6727)
+
+Action **`steam_start`**, with `machine` and exactly one `work_ids` entry (one of the caller's person's own open requests,
+as for `machine_update`), asks that PC's daemon to start the installed Steam client in the desktop session. It opens no
+job and runs no command of the caller's: the daemon does one named thing and answers in the same call (already running,
+started and signed in as whom, refused and why, or failed and what was up). Windows PCs only. What it does and refuses:
+[machines.md](machines.md), "Starting the Steam client".
+
 ## Git and GitHub jobs (w1869)
 
 lothsahn, 2026-10-23: "Analyze your recent tool failures and make it so they don't happen in the future." The job that
@@ -156,6 +164,9 @@ orchestrators drive. The route is the machines' own logins, over the ssh the wor
 - **A branch delete** needs no clone: `gh api repos/OWNER/REPO/branches/BRANCH --jq .commit.sha` (it is there),
   `gh api -X DELETE repos/OWNER/REPO/git/refs/heads/BRANCH`, then `git ls-remote --heads git@github.com:OWNER/REPO.git BRANCH`
   prints nothing. This is the sequence the w1788 job ran (the portal's journal, 2026-10-23 15:16Z).
+  Since w6815 (2026-11-28) a sandbox worker deletes a feature branch itself, by the same API call or `git push origin
+  --delete`, so such a job comes here only when no worker holds the request. Master, main and the release branches in
+  `server/protectedBranches.ts` are refused to workers; deleting one is a person's call, made in their words.
 - **A job that needs a clone** makes it in a new `mktemp -d` folder on the machine, never in a person's clone or a sandbox.
 - Only what the job names is deleted, closed or merged; no token is printed (`grep -v Token` on `gh auth status`).
 
@@ -299,10 +310,20 @@ Learned on BEAST, 2026-11-26:
   `WaitForExit(<ms>)`, and kill only that call when it times out. `Restart-Service WSLService -Force` hangs in
   StopPending as well; `Stop-Process -Id <the wslservice pid> -Force` works, and the service starts again by itself
   within seconds (handles back to a few hundred).
+- A script started with `&` over ssh is blocked on a Windows machine with a restrictive execution policy
+  (LothDesktop; w6797). Run it as `powershell.exe -NoProfile -ExecutionPolicy Bypass -File <script>`, the way the
+  ffsb-helper tasks themselves run.
 - Restarting the service does not give back the kernel's paged pool (it stayed at about 19 GB): only a reboot does, and
   that is a person's call.
 - The WSL distros and their disk folders, without `wsl.exe`: `HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss`
   (each key's `DistributionName` and `BasePath`).
+
+## A multi-step job on a machine: check each step (w6797)
+
+Check that each install or change step worked before the next one, for example by reading a scheduled task's arguments
+back after registering it. On LothDesktop's forced test of the nightly dedup self-repair (w6597) an install failed
+unnoticed and the next step ran the repair in the wrong mode. It did no harm, but it could have. Report each check's
+result with the step.
 
 ## How it runs
 

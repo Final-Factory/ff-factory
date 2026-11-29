@@ -111,6 +111,17 @@ anywhere the user could. Now `machine/playerFence.ts` wraps it on Linux and macO
   the mark at all three points (`otherPlayerInWords`; start_agent and the re-check take the worker's part of a filed
   run's brief, `pairAskWords`, so FF Factory's own words and their hex session id do not count). A sha in a brief that
   is only context keeps the mark too, failing closed: pass `legacy_data` "none" when no leg runs a pre-w5297 player.
+  Since w6680 every sha the run names is read, not only `commit` (`pairDataDirAt`, `pairPlayerShas`; at request_pair,
+  start_agent and the minute re-check alike): w6678 ran A at the pre-1.0 tip `dc4643b4c2` and B at PR #4463's head
+  `718a14689a`, its `legacy_data` named `dc4643b4c2`, and only `718a14689a` was read, so a run whose both players carry the
+  backport waited for a Medium computer none had. The mark goes only when every named commit's `GameDataPaths.cs` reads
+  the variable (at most 8 commits); one that lacks it, cannot be read, or answers for another commit keeps it, and so does
+  any `0.50.x.y` build or Steam/installed player, except a version written in parentheses right after a sha that was read,
+  "dc4643b4c2 (0.50.0.120)", which is that commit's own version (`versionOfChecked`). Only that bare shape (w6686, from
+  w6682's review of PR #1543): the bracket closes right after the version ("dc4643b4c2 (0.50.0.47 installed)" keeps the
+  mark), the sha sits at most three spaces before the "(", no published, installed, downloaded, Steam, release,
+  shipped, live, retail or public word sits up to two words before the sha ("the published
+  dc4643b4c2 (0.50.0.47)" keeps it), and "v0.50.0.47" is a version too.
   A build named without a number counts as another player too (w6458, from w6454's review of PR #1484): "the Steam
   pre-1.0 build", "installed from Steam", "the published 0.50 player", "the pre-1.0 release" (`INSTALLED_BUILD`). Its
   words are read only after the pre-1.0 or 0.50 words marked the run, and "a Steam lobby" or "the release branch" are no
@@ -450,6 +461,73 @@ Limits:
 - Same as the write half: the guard (server/daemonReads.ts) still decides what a worker's own tools may read; the fence
   is what holds for every process the worker starts.
 
+## The read log: what workers open outside the work folder (w6599, Windows)
+
+lothsahn, 2026-11-27, choosing after w6599's research (r398: every Windows route that refuses reads by default and keeps Git
+Bash, node, editors and players working needs a third-party driver): "Keep today's fence and add read logging only". So the
+fences above stay as they are, nothing changes on any system drive, and the daemon records what workers read outside the work
+folder and flags it, refusing nothing. It logs paths and the reading program only, never a file's contents or a credential.
+
+- `machine/winReadLog.cs`, built with Add-Type into `<appDir>/bin/ffreadlog-<hash>.exe` like the job helper, runs one
+  real-time ETW session a machine, `ffw-readlog`, on Windows' own Kernel-Process (process start and stop) and Kernel-File
+  (event 12, Create) providers. The daemon (Medium) may start it as a member of Administrators or Performance Log Users; a
+  Low worker may not (measured on BEAST: "Access is denied").
+- It follows every process below a live agent host (the daemon sends the hosts every 15 s; the host's own opens are not
+  counted) and reports each file one of them opens outside the allowlist, `readAllowWin` in `machine/readLog.ts`. An open is
+  what Kernel-File sees: a stat, a directory listing and an open for writing count as well as a read.
+- A worker's tool whose shell exited, or one that ran on through a daemon restart, has no living host above it. At start the
+  helper therefore also follows a Low process with no tracked parent, but only one that is a worker's: its environment
+  carries FF_SESSION_ID (read from the process as `machine/leftovers.ts` does), or it runs a program from the work folder (a
+  Git Bash tool shows no environment, w1575). Low alone is not enough: a person's Firefox, Slack, Discord, Signal, Spotify
+  and Steam run Low processes too (found by w6715's review on BEAST), and their paths stay out of the log.
+- Windows hands a dead process's pid out again, and a process keeps naming its dead parent's pid (61 of BEAST's 132
+  processes did, Discord, Slack and Firefox among them, w6723's review). And ETW may lose a stop event, so a followed pid's
+  entry can outlive its process while Windows gives the pid to a person's (w6728's review). So no pid is trusted on its own
+  anywhere in the helper; every followed process is known by its pid and its creation time:
+  - a root: the daemon sends each host as `<pid>:<startedAt>`, the start time its host record gives, and the helper takes
+    the pid only if its process started within the daemon's own window of that time (90 s before to 5 s after, as
+    `machine/hostWatch.ts` checks a host). Else it says `root-refused`, logged as `read log: agent host <pid> not followed`.
+    A host that exits is dropped at its stop event and is never taken back under a reused pid. A read names its host by both
+    numbers, so a reused host pid never names another session;
+  - an event (an open, or a followed process's start of a child) counts only if it is the process's own: stamped by the
+    session's clock within the process's span, from its start event (or the moment it was found running) to its own stop
+    event. Before that stop, a running process with the entry's creation time on the pid makes it so. A pid with no running
+    process, or another one, is never trusted on its own (w6734's review: ETW may lose a stop event, count a loss late, or
+    deliver its per-CPU buffers out of order): the event waits for the process's own stop, matched by the creation time the
+    stop event carries, and counts only if stamped before it. A stop of another process on the pid (the followed one's stop
+    lost, the pid given out again) drops the entry and what waited. The session delivers about a second late, so a short tool
+    has always exited by the time its opens are handled; that wait is what lets them through (w6599's CI);
+  - a child (at its start event, and in the walk when a root is named): followed only when its creation time is at or after
+    its parent's, and the start is its parent's own as above. At a start event the time comes from the event alone: one
+    without it is not followed, since the process on the pid now may be a later holder's;
+  - an insert after the walk's checks: each process is checked again under the lock it is inserted under, so one whose stop
+    was handled between its check and its insert is not inserted (no stop event would ever remove it);
+  - a Low orphan: its creation time is read before and after its checks and must be the same, and a person's process is
+    remembered as not a worker's by pid and creation time, so a worker's process given the pid later is looked at afresh;
+  - every minute, each followed pid whose process is gone or has another creation time is dropped, with what waited, at the
+    second check that finds it so (its stop may still be on its way at the first).
+
+  `ffreadlog --selftest` runs these rules against a made-up process table (a lost stop then a reused pid, a short tool whose
+  opens are handled after it exited, a stop handled before a late open, a later holder's stop in place of the tool's, a
+  process exiting between its check and its insert, a start event without its creation time); the
+  Windows CI job runs it. A host that dies leaves its descendants followed (its orphaned tools are a worker's still, each
+  checked by its own creation time) until they exit; the daemon keeps the host's name a day for their reads.
+- Each report goes to `<appDir>/logs/read-log-<UTC date>.jsonl` (`t`, `session`, `sandbox`, `pid`, `image`, `path`; at most
+  50 MB a day, kept 14 days) and, once a day per worker and folder (a path's first three parts), to daemon.log as
+  `read log: <session> (<sandbox>): <program> read <path>, outside the work folder and not on the allowlist (warn only:
+  nothing was refused)`, at most 300 such lines a day. Its first minute says how many file opens it saw, so a session that
+  sees nothing shows. Past the 300 lines only a count goes on (`read log: <n> more reads outside the work folder on <date>`).
+- The allowlist: the work folder; `%SystemRoot%`, `%ProgramFiles%`, `%ProgramFiles(x86)%` and `%ProgramData%` (lothsahn's
+  w6599 answer kept ProgramData readable); a drive's root and the folders above the work folder, as paths only. Each entry
+  carries its reason in the code. Profiles (`C:\Users\...`) and Public are not on it: a read there is what the log is for. A
+  new entry comes by a harness PR with its reason (lothsahn: "Workers should have to justify allowlists for files or folders
+  they can access--then have those added to the harness as needed"), never granted ad hoc.
+- daemon.json `readLog`: `warn` (unset: the default) or `off`, which starts no session and stops one an earlier daemon left
+  behind; the way back with nobody at the machine is `ops_worker machine_update read_log off`, or the installer's
+  `--read-log` / `-ReadLog`. A helper that cannot start (no rights, no compiler) logs `read log: off for now, <why>` and is
+  tried again hourly.
+- macOS and Linux are later stages.
+
 ## Owner secrets: gh login, ~/.ssh, browsers, the Keychain (w5548, w5553, w5560)
 
 Before this, a fenced Mac worker read everything in the owner's home outside the root: measured on m5 (2026-11-25), a
@@ -674,6 +752,116 @@ out:
 Before the switch, w6050 replayed 13 real temp writes from workers' transcripts (2026-11-12 to 11-26) and 28 everyday
 commands that read a temp folder through the parser. All 13 writes were seen and none of the 28 reads was refused
 (server/tmpWriteFence.test.ts, "real temp writes").
+
+## Remote branch deletes: feature branches yes, master and release branches no (w6815)
+
+lothsahn, 2026-11-28: "It should block deleting master or a release branch, but not feature branches." Until then the
+sandbox guard refused every remote branch delete, so a worker that had pushed a probe or diagnostic branch handed its
+deletion up and an orchestrator had to find a machine with a working gh login (w6812 found none).
+
+- **Allowed, on every repo**: `git push <remote> --delete <branch>...`, `git push -d <remote> <branch>`,
+  `git push <remote> :<branch>` (or `:refs/heads/<branch>`), and `gh api -X DELETE
+  repos/<owner>/<repo>/git/refs/heads/<branch>` (also `--method DELETE`, `--method=DELETE`, `{owner}/{repo}`, a
+  percent-encoded name) with no body.
+- **Refused**: a name in `server/protectedBranches.ts` (`PROTECTED_BRANCHES`, the one list both routes read: master,
+  main, develop, pre-1.0, Steam branch names, `release/*`, `release-*`, `urgent/*`, `hotfix/*`, `ffbox/release-*`,
+  `ci/*`, version lines such as `0.16.1`, and safety copies under `backup/`, `ff-backup/`, `ff-saved/`, `rescue/`;
+  the file says where each comes from), and any name that is not clearly a branch: HEAD, a tag or other ref outside
+  `refs/heads/`, a variable or glob, and git's short ref names (`heads/main` is main, `tags/v1` a tag). Force pushes,
+  `+refspec`, `--mirror`/`--all`/`--branches`/`--prune`, other ref rewrites through the API (PATCH, POST, protection,
+  merges, rulesets, the GraphQL ref mutations), `gh release delete --cleanup-tag`, a push refspec set with
+  `git -c remote.<r>.push=` and pushes to master stay refused.
+- **Tags**: `git push origin --delete <name>` deletes a TAG when the remote has a tag of that name and no branch (the
+  game repo's `mode2-manual-*` tags, ffu's `play`). So for a plain name the guard reads the remote first (`git ls-remote`,
+  10 s at most) and lets the delete through only when the name is a branch there and nothing else. A remote it cannot
+  read refuses a plain name; the full name, `git push origin --delete refs/heads/<branch>`, never reaches a tag and needs
+  no read.
+- **Options as git reads them**: git takes any unique prefix of a long option, so `--de`, `--dele` are `--delete` and
+  `--mirr`, `--pru`, `--forc` are read as what they abbreviate. In a short cluster `-o` takes the rest as its value, so
+  `-od` is a push option, not `-d` (w6817's review found each of these, and the tag hole, in the first version).
+- **Audit**: each delete the guard lets through writes one line to the daemon's log before the command runs:
+  `w6815 remote branch delete allowed: session=<id> sandbox=<name> route=<git push|gh api> repo=<github.com/owner/repo>
+  branch=<name> sha=<40 hex|unknown>`. The sha is the one the tag check read, or read with `git ls-remote` (10 s at most,
+  all the command's deletes at once); an unreadable sha is logged
+  as unknown and never refuses the delete. A deleted branch can be made again at that sha from any clone that has the
+  commit: `git push origin <sha>:refs/heads/<branch>`.
+- **Server side**: GitHub's own rulesets refuse deleting the game repo's master, develop and pre-1.0 ("Protect master and
+  develop from rewrites", "Protect pre-1.0 from rewrites", read 2026-11-28); `release/*` and the other repos' default
+  branches have no such rule, so the guard is their one layer.
+- **A mistaken refusal** (a feature branch matched by a pattern) is fixed with no one at a machine: any worker edits
+  `server/protectedBranches.ts` and its cases in `server/branchDelete.test.ts` in its own clone of FF Factory, merges on
+  green CI, and the deploy reaches the machines by itself. Meanwhile the ops worker's route (docs/ops-worker.md, "Git and
+  GitHub jobs") deletes it from a machine's own gh login, which this guard does not run on.
+
+Code: `checkShell` and `ghApiBranchDelete` in `server/guard.ts`, the list in `server/protectedBranches.ts`. Tests:
+`server/branchDelete.test.ts`.
+
+## Per-slot fence (w5616, stage 3 of w5544, macOS and Linux)
+
+Today the fence keeps a sandbox worker inside the worker root, but inside it the worker may write every folder workers
+write (`openChildren` in `machine/lowIntegrity.ts`): one sandbox can write another's checkout, temp and cache clones,
+and the shared folders. The per-slot fence narrows that to the slot's own folders. It goes out in two changes, warn
+first (lothsahn's lockout rule: log the denials and block nothing, test a recovery route that needs nobody at the
+machine, then enforce in a later change once the warn logs are clean).
+
+**Setting.** daemon.json `slotFence`, sent with `ops_worker machine_update slot_fence off|warn|on` (installer:
+`--slot-fence`, `-SlotFence`). Every OS writes it; macOS and Linux act on it, and Windows is stage 4.
+
+- `off`: unset, and the recovery. Nothing runs.
+- `warn` (this change): nothing is refused, and the daemon watches. See below.
+- `on`: the enforcing fence, a later change of w5616. Until it lands the daemon runs `on` as `warn` and its start line
+  says so.
+
+**The way back** is `machine_update slot_fence off`. The update restarts the daemon, and the next start runs no watch
+and no fence. It needs nobody at the machine. Before `on` ships, that route is tried on a machine that has `on`.
+
+**One slot's write set** (`slotWriteSet` in `machine/slotFence.ts`):
+
+- its sandbox
+- its editor's temp, `tmp/editor-<slot>`
+- its cache clones, `cache/slots/<slot>` (w5615)
+- its game data, `gamedata/sandboxes/<slot>`
+- each of its sessions' temp folders, `tmp/ffa-<id>`
+- its transcripts, under the transcript lock's rules
+- the devices and the named exceptions outside the root, as today
+
+On Linux, TMPDIR stays in the session's own temp folder and `/dev` stays writable.
+
+**What `warn` logs** (`watchSlotFence`). The daemon watches every root folder the per-slot fence would close to every
+sandbox worker that workers may write today. That is `slotFenceWatched`:
+
+- It takes every `openChildren` folder.
+- It skips the sandboxes folder, the folders locked already (the daemon's, secrets, transcripts, `repo` under the store
+  lock), and, with `shared_lock` warn or on, the shared lock's folders (stage 2 watches those itself).
+- Inside a folder it skips a first-level entry that belongs to one slot or session (`slotOwnedTop`): `tmp/ffa-*`,
+  `tmp/editor-*`, `cache/slots`, `gamedata/sandboxes`, `claude/projects`.
+- A changed folder below a watched one gives one line an hour: `slot fence (warn): <file> changed; ...`. At a watched
+  folder's top each changed name gives one line an hour, at most 20 names an hour per folder; past that, one line says
+  the rest are not logged until the hour is over (w6851's review).
+- Writes the daemon marks as its own (`sharedWrites`) are left out.
+
+Linux names no writer for a file event to an unprivileged reader: inotify gives no pid, and fanotify needs
+CAP_SYS_ADMIN. So a line means only that a file changed. A worker, an editor (Linux editors start unfenced:
+`editorFence`) or the daemon may have written it. Writes into a peer slot's own folders are not watched. The enforcing
+fence refuses those, and that is measured: w5600 on m5, w5601 on biscuit. macOS has the same limit in this change.
+Whether a `(with report)` allow rule can name the writer on macOS is being tested on m5 (w6844, "w5616 m5 leg").
+
+Measured on biscuit (Ubuntu, Linux 7.0.0-38, Landlock ABI 8), 2026-11-28: the warn watch ran read-only on the live
+root for 10 minutes, across 19 folders. It logged one line: `tmp/bench.queue/timed.*.json` (the bench queue). Before
+`on`, the bench queue, the unity-slot arbiter's folder, `claude/` (Claude Code's home: `.claude.json`, sessions,
+shell snapshots, plugins) and `gamedata-home` each need a route that is not a shared write.
+
+**Signals and abstract sockets on Linux.** Every Landlock run is scoped for signals at ABI 6+ (`SCOPE_SIGNAL`), and
+each worker is its own domain. So a worker's signal to the daemon or to a peer slot's processes is already refused:
+`kill -0` of the daemon from a worker gave "Operation not permitted" (biscuit, 2026-11-28). `ff-landlock.py
+--scope-abstract-unix` adds `LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET`. This change does not pass the option yet. Measured on
+biscuit:
+
+- Without it, an abstract socket made outside the domain is reachable, and so is `@/tmp/.X11-unix/X0` (the X server).
+- With it, both are refused (errno 1).
+- A socket made inside the same domain still connects (`machine/slotFence.test.ts`).
+- A run under the option reaches X only through its path socket, so its DISPLAY must be in path form,
+  `unix:/tmp/.X11-unix/X0`. libxcb does not fall back from the abstract name.
 
 ## Known limits
 

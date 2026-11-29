@@ -51,6 +51,11 @@ const worker = (base: SessionInfo, id: string, title: string, status: SessionInf
   backgroundTasks: undefined,
   backgroundJobs: undefined,
   heldSince: undefined,
+  // w6863: nor its last reply. The fake orchestrator echoes other tests' messages, and one ending in "?" made a copy's
+  // request read as waiting on its requester (shared/workState.ts asksAPerson), so it sorted above sb1's permission (w1521).
+  lastResult: undefined,
+  lastResultAt: undefined,
+  waitingOn: undefined,
   id,
   kind: 'worker',
   title,
@@ -209,6 +214,9 @@ async function fixedFleet(page: Page, hash = '#/', shape: (s: AppState) => AppSt
     r.fulfill({ json: { lines: ['[Licensing::Module] Channel doesn\'t exist', 'Refreshing native plugins compatible for Editor', 'error CS0103: The name \'Foo\' does not exist'] } }),
   );
   await page.clock.setFixedTime(NOW);
+  // This fleet is a rewrite of a whole first state: a reload must not draw the page's saved copy of the last one, nor
+  // open its socket with that copy's rev and hashes (w6763), which would bring a delta `shape` cannot rewrite.
+  await page.addInitScript(() => void indexedDB.deleteDatabase('ff-page'));
   // Every group open at the start of a test; a reload inside it keeps what the test folded.
   await page.addInitScript(() => {
     if (sessionStorage.getItem('fleet-test')) return;

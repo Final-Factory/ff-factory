@@ -4,6 +4,7 @@ import path from 'node:path';
 import { holdersScript, parseHolders, type Holder } from './agentNodeHolders.ts';
 import { currentAccount } from '../machine/lowIntegrity.ts';
 import { AGENT_NODE, DAEMON_NODE_FOLDER } from './agentNodePin.ts';
+import { LOWRUN } from './lowRunTest.ts';
 
 /**
  * The agents' node on a Windows worker root (w1742; lothsahn, 2026-10-22: "we're making random folders under the temp
@@ -46,6 +47,8 @@ export interface AgentNodeDeps {
   retryMs?: number;
   /** The account the daemon runs as, as icacls names it (currentAccount by default; tests pass their own). */
   account?: string;
+  /** Tests: why `node.exe --version` run with a worker's Low token failed, or nothing when it ran (LOWRUN by default, w6865). */
+  lowRun?: (exe: string) => Promise<string | undefined>;
 }
 
 export type AgentNodeResult = 'current' | 'installed' | 'busy' | 'skipped' | 'failed';
@@ -256,6 +259,84 @@ async function labelCheck(dir: string, d: AgentNodeDeps): Promise<string | undef
   const r = await d.exec('icacls', [dir, '/T', '/C'], { timeoutMs: 5 * 60_000 });
   const p = r.code === 0 ? labelProblem(r.stdout, dir) : `icacls could not read it (${r.code}: ${(r.stderr || r.stdout).trim().slice(-200)})`;
   return p && `its labels let a Low worker write it: ${p}`;
+}
+
+/**
+ * w6865: what in `icacls <dir> /T` keeps a Low agent from reading or running the node: a label with No-Read-Up or
+ * No-Execute-Up, at any level (`Mandatory Label\Medium Mandatory Level:(OI)(CI)(NW,NR)`). The node is unpacked in the
+ * record's folder, inside the daemon's folder, which the read fence closes, and its walk (machine/lowIntegrity.ts
+ * relabelInside) adds NR to every explicitly labelled path it finds there: on BEAST on 2026-11-28 the walk of the daemon
+ * started at 22:39:25Z ran at 22:40:23..31Z, while the tools job of that rollout staged the node there ("No-Read-Up added
+ * to 2 explicitly labelled path(s)", one more than the run before), and the swap at 22:41:00Z moved that label into
+ * `tools\node`, a rename keeping it: every gh and ff-pr shim then failed with "Access is denied" for the Low agents.
+ * Output this cannot read counts against the folder.
+ */
+export function readProblem(out: string): string | undefined {
+  const sum = /^Successfully processed \d+ files; Failed processing (\d+) files/m.exec(out);
+  if (!sum) return 'icacls did not finish';
+  if (sum[1] !== '0') return `icacls could not read some: ${sum[0].trim()}`;
+  const l = out.split(/\r?\n/).find((x) => /Mandatory Label\\[^:]*:(\([A-Z,]+\))*\([A-Z,]*\bN[RX]\b[A-Z,]*\)/i.test(x));
+  return l ? `a label keeps Low agents from reading or running it: ${l.trim().slice(0, 200)}` : undefined;
+}
+
+/**
+ * w6865: the command line a Low process runs to start `exe` itself, as a shim does. CreateProcessAsUser opens the image
+ * with the CALLER's token, so the launcher (Medium or elevated) starting node.exe directly gets past No-Read-Up (CI run
+ * 46201619998: it printed its version under `(I)(NW,NR)`); a Low cmd.exe starting it is refused, as BEAST's shims were.
+ */
+export function lowProbeCmd(exe: string): string {
+  const sys = process.env.SystemRoot || process.env.windir || 'C:\\Windows';
+  return `"${path.join(sys, 'System32', 'cmd.exe')}" /d /c ""${exe}" --version"`;
+}
+
+/**
+ * w6865: `node.exe --version` started by a Low cmd.exe that runs with a worker's token (server/lowRunTest.ts LOWRUN: Low
+ * label, Administrators deny-only, no privilege but SeChangeNotify), in `tools` so the Low process needs nothing of the
+ * daemon's folder; the launcher's files go in `work`. Answers why a Low agent could not run it, or nothing when it printed `want`.
+ */
+async function lowRunProblem(exe: string, work: string, d: AgentNodeDeps, want: string): Promise<string | undefined> {
+  if (d.lowRun) return d.lowRun(exe);
+  fs.mkdirSync(work, { recursive: true });
+  const launcher = path.join(work, 'lowrun.ps1');
+  const cmd = path.join(work, 'cmd.txt');
+  const out = path.join(work, 'out.txt');
+  fs.writeFileSync(launcher, LOWRUN);
+  fs.writeFileSync(cmd, lowProbeCmd(exe));
+  const r = await d.exec('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', launcher, cmd, out, path.dirname(path.dirname(exe))], { timeoutMs: 3 * 60_000 });
+  const said = fs.existsSync(out) ? fs.readFileSync(out, 'utf8').trim() : '';
+  if (r.code === 0 && said === want) return undefined;
+  const first = (s: string) => s.split(/\r?\n/).map(l => l.trim()).find(Boolean) ?? '';
+  return `run at Low it answered ${r.code}: ${(said || first(r.stderr) || first(r.stdout)).slice(0, 200) || 'nothing'}`;
+}
+
+/**
+ * w6865: why the Low agents (and so every gh and ff-pr shim, which run `tools\node\node.exe`) cannot read or run the node
+ * at `dir` (`problem`). A node a No-Read-Up or No-Execute-Up label shuts them out of is labelled plain Medium first
+ * (No-Write-Up only; measured on BEAST's F:: `icacls /setintegritylevel` replaces `(NW,NR)` with `(NW)` and its children
+ * inherit that) and read again (`repaired` says so). That opens reads only: no Low process can write it at Medium, so it
+ * needs nobody and trusts nothing (lothsahn's lockout rule). `want`: the version it must print (tests run their own node). Exported for tests.
+ */
+export async function agentsCannotRun(dir: string, work: string, d: AgentNodeDeps, want: string = AGENT_NODE.version): Promise<{ problem?: string; repaired?: string }> {
+  const read = async () => {
+    const r = await d.exec('icacls', [dir, '/T', '/C'], { timeoutMs: 5 * 60_000 });
+    return r.code === 0 ? readProblem(r.stdout) : `icacls could not read it (${r.code}: ${(r.stderr || r.stdout).trim().slice(-200)})`;
+  };
+  const lab = await read();
+  let repaired: string | undefined;
+  if (lab) {
+    const r = await d.exec('icacls', [dir, '/setintegritylevel', '(OI)(CI)medium'], { timeoutMs: 30 * 60_000 });
+    const again = await read();
+    if (r.code !== 0 || again) return { problem: `${lab}; labelling it plain Medium did not clear it (${r.code === 0 ? again : (r.stderr || r.stdout).trim().slice(-200)})` };
+    repaired = `${lab}; labelled plain Medium again`;
+  }
+  const run = await lowRunProblem(path.join(dir, 'node.exe'), work, d, want);
+  return run ? { problem: repaired ? `${repaired}, and still ${run}` : run, repaired } : { repaired };
+}
+
+/** w6865: the words a line about the node there ends with: what shut the Low agents out, and whether that was repaired. */
+function agentsLine(r: { problem?: string; repaired?: string }): string {
+  if (r.problem) return `; WARNING: Low agents (and the gh and ff-pr shims) cannot run it: ${r.problem}`;
+  return r.repaired ? `; Low agents could not read it (${r.repaired}), and now run it` : '; Low agents run it';
 }
 
 async function readHolders(dirs: string[], writesOnly: boolean, d: AgentNodeDeps): Promise<Holder[]> {
@@ -495,7 +576,8 @@ export async function ensureAgentNode(root: string, d: AgentNodeDeps): Promise<A
         }
       }
       if (busy) {
-        d.say(`WARNING: Agent node: node not reinstalled (${why}): ${dir} is still in use (${busy}${named ? `; ${named}` : ''}); nothing is ended, and the node there stays until the next rollout.`);
+        const agents = agentsLine(await agentsCannotRun(dir, path.join(stage, 'low-probe'), d));
+        d.say(`WARNING: Agent node: node not reinstalled (${why}): ${dir} is still in use (${busy}${named ? `; ${named}` : ''}); nothing is ended, and the node there stays until the next rollout${agents}.`);
         remove(stage);
         return 'busy';
       }
@@ -519,6 +601,9 @@ export async function ensureAgentNode(root: string, d: AgentNodeDeps): Promise<A
       }
       throw e;
     }
+    // w6865: the node as the Low agents meet it where it now is. One the read fence's walk gave No-Read-Up while it was
+    // staged inside the daemon's folder is labelled plain Medium here, where that walk never reaches, and run at Low.
+    const agents = agentsLine(await agentsCannotRun(dir, path.join(stage, 'low-probe'), d));
     let unrecorded = '';
     try {
       remove(`${stampFile}.part`);
@@ -530,12 +615,14 @@ export async function ensureAgentNode(root: string, d: AgentNodeDeps): Promise<A
     }
     remove(stage);
     const kept = old && !remove(old) ? ` (${path.basename(old)} is still in use by a node that runs from it; a later rollout deletes it)` : '';
-    d.say(`Agent node: node reinstalled (${why}): ${AGENT_NODE.version} at ${dir}; the daemon puts it first on its agents' PATH${kept}${unrecorded}.`);
+    d.say(`Agent node: node reinstalled (${why}): ${AGENT_NODE.version} at ${dir}; the daemon puts it first on its agents' PATH${kept}${unrecorded}${agents}.`);
     return 'installed';
   } catch (e) {
+    const there = fs.existsSync(path.join(dir, 'node.exe')) && !notAFolder(dir);
+    const agents = there ? agentsLine(await agentsCannotRun(dir, path.join(stage, 'low-probe'), d).catch((x: Error) => ({ problem: x.message }))) : '';
     remove(stage);
-    const left = fs.existsSync(path.join(dir, 'node.exe')) ? 'the node there stays' : `${dir} has no node yet; the next rollout tries again`;
-    d.say(`WARNING: Agent node: node not reinstalled (${why}): could not put ${AGENT_NODE.version} at ${dir}: ${(e as Error).message}; ${left}.`);
+    const left = there ? 'the node there stays' : `${dir} has no node yet; the next rollout tries again`;
+    d.say(`WARNING: Agent node: node not reinstalled (${why}): could not put ${AGENT_NODE.version} at ${dir}: ${(e as Error).message}; ${left}${agents}.`);
     return 'failed';
   }
 }
@@ -670,6 +757,21 @@ export async function ensureDaemonNode(root: string, d: AgentNodeDeps): Promise<
 export function agentNodePathDir(root: string | undefined, platform: NodeJS.Platform = process.platform, exists: (p: string) => boolean = fs.existsSync): string | undefined {
   if (!root || platform !== 'win32') return undefined;
   return exists(agentNodeExe(root)) ? agentNodeDir(root) : undefined;
+}
+
+/**
+ * The node the workers' shims start (ff-pr, ff-leftovers, ffu-slot, the Unity slot shims, the gh shim and its credential
+ * helper; w6672). On Windows: the root's agent node, the same pinned version, which Low workers already run. Not the
+ * daemon's own copy (`daemonNodeDir`, w6603): that sits in `<root>\daemon`, which the read fence closes to Low reads, and its
+ * read-back (FENCE_READ_ALLOW) is joined to the daemon's code folder, which on LothDesktop is `D:\workfw\daemon`, not
+ * `V:fw\daemon`; there Git Bash answered "node.exe: Is a directory" for every worker. Elsewhere, or before the agent node
+ * is in place: the daemon's own node, as before.
+ */
+export function shimNode(root: string | undefined, platform: NodeJS.Platform = process.platform, exists: (p: string) => boolean = fs.existsSync, execPath: string = process.execPath): string {
+  if (!root || platform !== 'win32') return execPath;
+  // agentNodeExe's path, joined the Windows way on any host, as the tests run Windows layouts on Linux too.
+  const exe = path.win32.join(root, 'tools', 'node', 'node.exe');
+  return exists(exe) ? exe : execPath;
 }
 
 /** How Windows Firewall shows firewall.ps1's tailnet ($Tailnet: 100.64.0.0/10, fd7a:115c:a1e0::/48) in a rule's RemoteAddress. */

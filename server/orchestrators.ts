@@ -81,7 +81,7 @@ import { reviewRootOf } from './reviewMedia.ts';
 import { visualAskCheck } from './visualAsk.ts';
 import { notesSettle, personNotes, relatedRequests, settledRefusal } from './priorDecisions.ts';
 import { alreadySent, asksSame, matchedAsk, needsYouDigestText, needsYouRecord, needsYouText, whoOf, workersNamedBy, type NeedsYouWait } from './needsYou.ts';
-import { asksAnsweredBy, sameAsk, WAIT_LINE_CHARS } from '../shared/waitSummary.ts';
+import { asksAnsweredBy, asksWhatItAsks, onlyAsksBack, openAsksOf, sameAsk, WAIT_LINE_CHARS } from '../shared/waitSummary.ts';
 import { holdsItsPlace, stoppedOffline } from '../shared/agentState.ts';
 import { displayName } from '../shared/labels.ts';
 import { permissionAccess, permissionWhat, type PermissionAccess } from '../shared/permissionAccess.ts';
@@ -90,12 +90,15 @@ import { inheritedPayer, isSamePerson, personForWork, sessionPerson, tokenPerson
 import { MERGE_ON_GREEN_MARK } from './mergeOnGreen.ts';
 import { mergeOwnerProblem, mergeOwnerRefusal, type MergeOwner } from './mergeOwner.ts';
 import { handoffQuote, handoffReport, isHandoff } from './handoffReport.ts';
-import { dataDirClearedText, otherPlayerInWords, PAIR_FILED_BY, type DataDirVerdict } from './gameDataDir.ts';
+import { dataDirClearedText, otherPlayerInWords, PAIR_FILED_BY, type PairDataDirVerdict } from './gameDataDir.ts';
 import { commitsIn, normPr, pairCommitsOf, pairPrOf, pairRanCommit, prIn, resultFor, sameCommit, samePr } from './pairRuns.ts';
 import type { AttachmentRef, PairPlayer, BenchGrant, ConditionalDecision, CrashHold, ForYouMark, OpenAsk, WorkNeedsYou, GateResume, GitStatus, Machine, WorkAutoClosed, WorkBlocker, WorkDigest, ProviderConversation, Requester, Sandbox, SessionInfo, TranscriptEvent, WorkFfbox, WorkFfboxDev, WorkHandedUp, WorkItem, WorkOverlap, WorkPair, WorkPriority, WorkScope, WorkSource, WorkSourceKind, WorkTriage } from '../shared/types.ts';
 import { designGoAsk } from './designGo.ts';
 import { failureLine, failureOf, failurePriority, kindOfKey, structuredFailure, wordFailure, type Failure } from './failurePriority.ts';
 import { openQuestionsOf } from './reports.ts';
+import { auditExclusions, exclusionMode, exclusionReason, markText, needsUnreasoned, warnLine, type ExclusionFacts, type ExclusionVerdict } from './exclusionAudit.ts';
+import { waitingItems } from '../shared/waiting.ts';
+import type { WorkLive } from '../shared/workState.ts';
 import { DISK_CLEANUP_FLOOR_GB, REPORT_KINDS, WORK_PRIORITIES, asWorkPriority, atLeast, questionFor, type ReportKind, type ReportSummary } from '../shared/types.ts';
 import { FOR_YOU_CHARS, FOR_YOU_KEPT, forYouId, splitForYou } from '../shared/forYou.ts';
 
@@ -106,6 +109,24 @@ export interface MoveBefore {
   handedBack?: WorkItem['handedBack'];
   gateResumes?: WorkItem['gateResumes'];
   link?: NonNullable<WorkItem['links']>[string];
+}
+
+/** At most this many closed requests go to the page (forPage): open and stalled ones always go. */
+export const PAGE_CLOSED_MAX = 100;
+
+/**
+ * What the page gets of the ledger: every open and stalled request, and those closed in the last 3 days, the newest
+ * PAGE_CLOSED_MAX of them; newest change first. w6872: the cap of 100 was on all of them, so once more than 100 requests had
+ * changed since, an open one that only waited (w6706's and w6708's [needs you], raised 06:13 and 07:00 UTC) left the page and
+ * its card left the Waiting tab, while list_work and the w6813 guard, reading the whole ledger, said it was there.
+ */
+export function workForPage(items: Iterable<WorkItem>, now: number): WorkItem[] {
+  const since = now - 3 * 86_400_000;
+  const all = [...items].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  const open = (w: WorkItem) => isOpen(w) || w.status === 'stalled';
+  const closed = all.filter((w) => !open(w) && Date.parse(w.updatedAt) >= since).slice(0, PAGE_CLOSED_MAX);
+  const keep = new Set(closed);
+  return all.filter((w) => open(w) || keep.has(w));
 }
 
 export function moveBeforeOf(w: WorkItem, sessionId: string): MoveBefore {
@@ -420,6 +441,8 @@ export interface OrchestratorsDeps {
    * publishedFilesOf). Every relay of a request's report to a worker waiting on it carries it outside the report's cut.
    */
   publishedFiles?: (w: WorkItem) => string;
+  /** w6872: every request's live state (Agents.workLive), for the Waiting tab's own check (onWaitingTab); absent: no card is taken as shown. */
+  workLive?: () => ReadonlyMap<string, WorkLive>;
   /** w2358: runs `fn` with the computers (Agents.places) computed once, until placesChanged (Agents.withPlacesOnce). */
   placesOnce?: <T>(fn: () => T) => T;
   placesChanged?: () => void;
@@ -442,6 +465,8 @@ export interface OrchestratorsDeps {
   personPlaying?: (id: string) => string | undefined;
   /** w2443: why a machine is paused from its tray (pauseWhy), or undefined while it runs. */
   machinePaused?: (id: string) => string | undefined;
+  /** w6687: the live facts a machine exclusion may cite (crash holds, placement holds and rules, the computers); absent: no audit. */
+  exclusionFacts?: () => ExclusionFacts;
   /** Whether a computer takes no work now (shared/availability.ts): offline past the blip grace, or paused. Absent: all do. */
   machineAway?: (id: string) => 'offline' | 'paused' | undefined;
   /**
@@ -1654,6 +1679,54 @@ It is for your part of the work, not an answer to another worker's question.`;
     return undefined;
   }
 
+  /**
+   * w6872: whether `w` is a card on `person`'s own Waiting tab ("Waiting on you"), by the page's own steps
+   * (web/src/components/DispatcherPanel.tsx): the request is among those the page gets (forPage), and waitingItems, over its
+   * live state, lists it as their move. The w6813 guard refuses an ask_person copy only then.
+   */
+  onWaitingTab(w: WorkItem, person: Pick<Requester, 'userId' | 'displayName'>): boolean {
+    if (!this.forPage().includes(w)) return false;
+    const live = this.d.workLive?.().get(w.id);
+    if (!live) return false;
+    return waitingItems([w], new Map([[w.id, live]]), { userId: person.userId, displayName: person.displayName, reviewer: false })[0]?.mine === true;
+  }
+
+  /** Copies refused once by cardCopyRefusal (w6813), by chat, request and [needs you]: the same call again goes through. */
+  private readonly cardCopies = new Set<string>();
+
+  /**
+   * w6813 (lothsahn: "I've answered all the cards but many were duplicates"): a question about a request whose [needs you]
+   * waits on this person is already a card on their Waiting tab, with its answers as buttons. The orchestrator's ask_person
+   * copy of it, reworded so the page could not tell them apart, was a second card: w6778's #152099 at 17:39 beside the
+   * worker's [needs you] of 17:39:28, w6792's #152081 beside its own of 17:35:26. Refused once per [needs you]; the same call
+   * again goes through, for a question that really is another one.
+   */
+  private cardCopyRefusal(asker: string, person: Requester, ask: Ask, input: unknown): string | undefined {
+    const raw = (input ?? {}) as { request?: unknown };
+    const named = typeof raw.request === 'string' && /^w\d+$/i.test(raw.request.trim()) ? raw.request.trim().toLowerCase() : undefined;
+    const ids = [...new Set([ask.question, ...ask.options.map((o) => `${o.label} ${o.description}`)].flatMap((t) => [...splitMedia(t).text.matchAll(/w\d+/gi)].map((m) => m[0].toLowerCase())))];
+    const id = named ?? (ids.length === 1 ? ids[0] : undefined);
+    const w = id ? this.store.work.get(id) : undefined;
+    const r = w && isOpen(w) && w.needsYou && !w.needsYou.answered ? w.needsYou : undefined;
+    // Only a card that shows with buttons: one with its answers listed, on a request not blocked (a blocked one's card leaves
+    // the tab, as w6781's did from 14:40 while the copy of its GPU-label question, #151470, was the only one), and that the
+    // tab really draws for them (w6872: w6706's and w6708's were refused as copies while their page lacked them).
+    if (!w || !r?.asks?.length || w.status === 'blocked' || w.blocked || !r.who.some((n) => same(n, person.displayName) || same(n, person.userId))) return undefined;
+    if (!this.onWaitingTab(w, person)) return undefined;
+    const key = `${asker}
+${w.id}
+${r.raisedAt ?? r.at}
+${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
+    if (this.cardCopies.has(key)) return undefined;
+    this.cardCopies.add(key);
+    console.log(`ask_person refused (w6813) for ${person.displayName} on ${w.id}: its [needs you] is already their card`);
+    return (
+      `Not asked: ${person.displayName} already has this as a card. ${w.id}'s [needs you] (raised ${(r.raisedAt ?? r.at).slice(11, 16)} UTC) shows on their Waiting tab with its answers as buttons, and an answer there reaches its worker. ` +
+      `A second card of the same question is the duplicate w6813 stops (lothsahn: "I've answered all the cards but many were duplicates"). If they need it explained, say it in a line and point them at that card. ` +
+      `If this really is another question, call ask_person again with it and it goes through.`
+    );
+  }
+
   /** Repeats refused once by answeredBefore (w1812), by who asks and the question: the same call again goes through. */
   private readonly askRepeats = new Set<string>();
 
@@ -2160,11 +2233,9 @@ It is for your part of the work, not an answer to another worker's question.`;
     return w;
   }
 
-  /** What the page shows: every open item, and those closed in the last 3 days, at most 100. */
+  /** What the page shows (workForPage): every open and stalled item, and those closed in the last 3 days. */
   forPage(): WorkItem[] {
-    const since = this.now().getTime() - 3 * 86_400_000;
-    const keep = [...this.store.work.values()].filter((w) => isOpen(w) || w.status === 'stalled' || Date.parse(w.updatedAt) >= since);
-    return keep.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, 100);
+    return workForPage(this.store.work.values(), this.now().getTime());
   }
 
   /** A line in a request's log, saved (w5914: server/routeRequests.ts notes the route requests and the waiting workers). */
@@ -3230,12 +3301,18 @@ It is for your part of the work, not an answer to another worker's question.`;
         what.push(`answers the ${w.flag.kind === 'error' ? 'escalated error' : 'design question'} "${clip(w.flag.text, 120)}"`);
         w.flag = undefined;
       }
+      // w6813: the [needs you] it answers, taken before routeNote marks it answered: the cards that ask the same go too.
+      const before = w.humanAsked && w.needsYou && !w.needsYou.answered && !keeps ? { ...w.needsYou } : undefined;
       // w1378: a person's own answer to a [needs you] question goes to the worker that waits on it.
       if (w.humanAsked && w.needsYou && !w.needsYou.answered && !keeps) what.push(this.routeNote(w, owner, note, forOwner ? asked.map((r) => r.displayName) : undefined));
+      // Only the questions this note answered (w1868: one of several leaves the rest open, and their cards with them).
+      const left = w.needsYou && !w.needsYou.answered ? openAsksOf(w.needsYou) : [];
+      const answeredNow = before ? openAsksOf(before).filter((q) => !left.includes(q)) : [];
+      const record = before && (!before.asks?.length || answeredNow.length) ? { question: before.question, asks: answeredNow } : undefined;
       // w1868: and the open question cards about it that the note answers leave the person's Waiting on input tab.
-      if (w.humanAsked) this.closeAsksAnsweredBy(owner, w, note);
+      if (w.humanAsked) this.closeAsksAnsweredBy(owner, w, note, record);
       // w3606: answered for another owner, the asked owners' own cards about it leave their tabs too.
-      if (forOwner && answering) for (const p of asked.filter((r) => !same(r.userId, owner.userId))) this.closeAsksAnsweredBy(p, w, note);
+      if (forOwner && answering) for (const p of asked.filter((r) => !same(r.userId, owner.userId))) this.closeAsksAnsweredBy(p, w, note, record);
     }
     if (input.close) {
       // A PERSON'S CLOSE IS FINAL (w370): no automatic-close mark or loose PR link survives it for the cleanup's
@@ -3304,6 +3381,8 @@ It is for your part of the work, not an answer to another worker's question.`;
     // w1812: a question this person already answered is not asked again (refused once; a repeat goes through).
     const again = this.repeatRefusal(chat.info.id, owner, checked.ask);
     if (again) throw new Error(again);
+    const copy = this.cardCopyRefusal(chat.info.id, owner, checked.ask, input);
+    if (copy) throw new Error(copy);
     const settled = this.settledByNotes(owner, checked.ask, input);
     if (settled) throw new Error(settled);
     const missing = this.previewsMissing(checked.ask, input, owner.displayName);
@@ -3373,8 +3452,10 @@ It is for your part of the work, not an answer to another worker's question.`;
     }
     if (e.kind === 'user' && e.from === 'human') {
       this.cardShown.delete(sid);
-      const seq = splitReply(e.text, NOTE_MARKS).quote?.seq;
-      if (seq !== undefined) this.closeAsks(sid, (a) => a.seq === seq);
+      const reply = splitReply(e.text, NOTE_MARKS);
+      const seq = reply.quote?.seq;
+      // w6813: a reply that only asks back answers nothing: its card stays open until it is answered or closed.
+      if (seq !== undefined) this.closeAsks(sid, (a) => a.seq === seq && !onlyAsksBack(reply.words, a.ask));
       if (seq !== undefined) this.closeForYou(sid, (m) => m.seq === seq);
     }
   }
@@ -3440,15 +3521,18 @@ It is for your part of the work, not an answer to another worker's question.`;
 
   /**
    * A person's note on request `w` (their answer, update_work) closes their orchestrator's open questions about it that it
-   * answers: the one that quotes one of its answers, or the only one open about it.
+   * answers: the one that quotes one of its answers, or the only one open about it. And w6813: every card that asks what the
+   * request's [needs you] `record` asked, whatever request it names, or none: lothsahn answered w6781's GPU-label question on
+   * its card at 14:42 and the orchestrator's copy, filed under w6786 (#151470), stayed open, a card nobody could see.
    */
-  private closeAsksAnsweredBy(person: Requester, w: WorkItem, note: string) {
+  private closeAsksAnsweredBy(person: Requester, w: WorkItem, note: string, record?: { question: string; asks: Ask[] }) {
     const chat = this.personalOf(person.userId);
     if (!chat) return;
     const about = (chat.info.openAsks ?? []).filter((a) => a.request === w.id);
     const hit = about.filter((a) => asksAnsweredBy([a.ask], note).length);
     const go = hit.length ? hit : about.length === 1 ? about : [];
-    if (go.length) this.closeAsks(chat.info.id, (a) => go.includes(a));
+    const twins = record ? (chat.info.openAsks ?? []).filter((a) => !go.includes(a) && asksWhatItAsks(a.ask, record)) : [];
+    if (go.length || twins.length) this.closeAsks(chat.info.id, (a) => go.includes(a) || twins.includes(a));
   }
 
   /**
@@ -4764,6 +4848,15 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
         legOnly = true;
         what = `a leg queued for capacity on ${needs.join(' or ')} (its worker carries on; the leg stays Queued, and is flagged WRONG when ${needs.length > 1 ? 'one of them has' : 'it has'} room, until a worker starts for it there: start_agent with work_id "${w.id}" in a FREE sandbox on ${needs.join(' or ')})${held ? `; ${held}` : ''}`;
       } else {
+        // w6754: under config placement.exclusions enforce, needs ("only on X/Y") that leave out a computer no live reason
+        // keeps off are refused, with each reason; needs that are the request's pin are the pin's (w2521), judged as one.
+        const exFacts = this.d.exclusionFacts?.();
+        // A pair run is judged by its avoid, never its needs (the audit skips them too), and its Steam and cross-OS needs are
+        // facts the audit cannot see, so a pair run's needs are not refused here (w6758, the w6756 review, 1).
+        if (needs.length && !pin && !(pair ?? w.pair) && exclusionMode(exFacts) === 'enforce') {
+          const bad = needsUnreasoned(w, needs, exFacts!);
+          if (bad.length) throw new Error(`needs ${needs.join(', ')} leave out ${bad.map((v) => v.machine).join(', ')}, and nothing live keeps ${w.id} off ${bad.length > 1 ? 'them' : 'it'} (w6754, config placement.exclusions is enforce): no crash hold of ${w.id}, machine hold or pause, config placement rule, capability or person's words names ${bad.length > 1 ? 'them' : 'it'}. A hold an earlier brief names is no hold unless list_sandboxes shows it. Queue it with needs that add ${bad.map((v) => v.machine).join(', ')}, or with no needs.`);
+        }
         w.queuedFor = { at: this.now().toISOString(), ...(needs.length ? { needs } : {}) };
         if (pair) w.pair = pair;
         what = `queued for capacity${input.pair_legs && pair ? ` (marked ${pairText(pair)})` : ''}${needs.length ? ` on ${needs.join(' or ')}` : ''}${held ? `; ${held}` : ''}${repeat ? `; note: pair run ${repeat.twin.id} of the same pull request already finished (on ${pairCommitsOf(repeat.twin).map((c) => c.slice(0, 10)).join(', ') || 'a commit it does not record'}): if this runs the same commit it is a repeat, so reject it (w2057)` : ''}`;
@@ -5404,7 +5497,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
    * have room at once, and its own request is Blocked on that request's report: the w890 release frees its sandbox when its
    * turn ends, and the report resumes it. One open pair run per request: asked again, it waits on the one there is.
    */
-  filePair(sessionId: string, a: { what?: string; brief?: string; legs?: number; cross_os?: string; timed?: boolean; request?: string; retry?: boolean; avoid?: string[]; pr?: string; commit?: string; steam?: string; menus?: string; split?: string; player?: PairPlayer; legacy_data?: string; data_dir?: DataDirVerdict }): string {
+  filePair(sessionId: string, a: { what?: string; brief?: string; legs?: number; cross_os?: string; timed?: boolean; request?: string; retry?: boolean; avoid?: string[]; avoid_why?: string; pr?: string; commit?: string; steam?: string; menus?: string; split?: string; player?: PairPlayer; legacy_data?: string; data_dir?: PairDataDirVerdict }): string {
     const w = this.workerRequest(sessionId, a.request, 'request_pair', { reopen: true });
     const what = clip(String(a.what ?? '').replace(/\s+/g, ' ').trim(), 100);
     const brief = String(a.brief ?? '').trim();
@@ -5429,7 +5522,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     // w4618: 1 leg unless it names a reason to need computers at once; a leg count asked for outright stands (legsSaid).
     const splitSaid = String(a.split ?? '').replace(/\s+/g, ' ').trim().slice(0, 300);
     const legs = a.legs ?? (pairComputersReason({ title: what, brief, pair: { crossOs, steam, timed: a.timed === true, split: splitSaid && !saysNone(splitSaid) ? splitSaid : undefined } }) ? 2 : 1);
-    const named = [...new Set((a.avoid ?? []).map((m) => String(m).trim().toLowerCase()).filter(Boolean))];
+    const asked = [...new Set((a.avoid ?? []).map((m) => String(m).trim().toLowerCase()).filter(Boolean))];
     const given = String(a.commit ?? '').trim().toLowerCase() || undefined;
     if (given && !/^[0-9a-f]{7,40}$/.test(given)) throw new Error(`commit is the head commit the legs run (git rev-parse HEAD, 7 to 40 hex), not "${clip(given, 60)}"`);
     // w4613: the published player must be of the commit the legs run; without commit, its commit is the run's.
@@ -5444,9 +5537,11 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       const v = a.data_dir;
       // w6235: legacy_data about another player (a Steam 0.50 build, another sha) is not settled by this commit's file;
       // w6451: nor are what and brief that name one, the words a run with no legacy_data is marked from.
-      const other = commit ? otherPlayerInWords(commit, saysNone(legacySaid) ? '' : legacySaid, what, brief) : undefined;
+      // w6680: the verdict names every commit it read (Agents.pairDataDir reads each sha the run names); a sha it did not
+      // read still keeps the mark.
+      const other = commit ? otherPlayerInWords(commit, saysNone(legacySaid) ? '' : legacySaid, what, brief, v?.reads ? v.commits : [commit]) : undefined;
       if (v?.reads && commit && sameCommit(v.commit, commit) && !other) {
-        dataDirChecked = dataDirClearedText(v.commit);
+        dataDirChecked = dataDirClearedText(v.commit, v.commits.slice(1));
         legacyData = undefined;
       } else {
         const why = !commit ? 'no commit was given, so FF Factory could not check it for the FF_GAME_DATA_DIR backport (pass commit; w6189)'
@@ -5468,6 +5563,13 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       if (lf?.short) throw new Error(`Nothing filed: ${lf.line}. Ask again once a computer measures Medium (its daemon log says "sandbox agents measured at" at each start).`);
     }
     const spent = open && this.pairSpent(open, a.retry === true);
+    // w6754: under config placement.exclusions enforce, a computer to avoid that no live reason names (a crash hold of this
+    // request, a machine hold, a config rule, a capability, a failed leg or a person's words) is not applied, and the
+    // answer says so. An asker's avoid_why is never a reason ("No game player on BEAST (crash hold)", w6685).
+    const failedBefore = open ? this.pairFailedOn(open) : [];
+    const avoidNot = this.avoidNotApplied(w, asked, failedBefore, { legs, split: splitSaid && !saysNone(splitSaid) ? splitSaid : undefined, timed: a.timed === true, legacyData });
+    const named = asked.filter((m) => !avoidNot.some((x) => x.machine === placeId(m)));
+    const notApplied = avoidNot.length ? ` Not applied (w6754, config placement.exclusions is enforce): avoid ${avoidNot.map((x) => `${x.machine}, since ${x.reason}`).join('; ')}. A computer is kept off only for a live reason: if one holds, it shows in list_sandboxes (crash holds, holds), config placement, or a person's own words on the request.` : '';
     // w2057: w665's PR #2340 had a pair run (w1936, filed by hand) that passed while its worker waited, and a second one was
     // queued after it. Without an open run of its own, a filing joins the open run of the same pull request, and is answered
     // with the finished run of the same pull request and commit; retry: true asks for a fresh run anyway.
@@ -5498,6 +5600,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       p = open;
       if (named.length && !open.pair?.started) {
         p.pair = { ...p.pair!, avoid: [...new Set([...(p.pair!.avoid ?? []), ...named])] };
+        citeAvoid(p, named, a.avoid_why);
         p.constraints = pairText(p.pair);
         this.stamp(p, `worker ${sessionId} on ${w.id} asked again: not on ${named.join(', ')} (w2041)`);
         this.store.putWork(p);
@@ -5517,16 +5620,27 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       const avoid = [...new Set([...(open ? this.pairFailedOn(open) : []), ...named])];
       const split = a.split?.replace(/\s+/g, ' ').trim().slice(0, 300);
       p = this.newPair(w, sessionId, { what, brief, legs, ...(a.legs !== undefined ? { legsSaid: true as const } : {}), crossOs, timed: a.timed === true, ...(split && !saysNone(split) ? { split } : {}), ...(steam ? { steam } : {}), ...(menus ? { menus } : {}), ...(menusNone ? { noMenus: MENUS_NONE } : {}), ...(steamNone ? { noSteam: STEAM_NONE } : {}), ...(open ? { retryOf: open.id } : {}), avoid, ...(pr ? { pr } : {}), ...(commit ? { commit } : {}), ...(a.player ? { player: a.player } : {}), ...(legacyData ? { legacyData } : {}), ...(dataDirChecked ? { dataDirChecked } : {}) });
+      if (open) for (const m of this.pairFailedOn(open)) if (!named.includes(m)) citeAvoid(p, [m], `an earlier leg of ${open.id} failed there (w2041)`, true);
+      // w6754 (the w6697 review, 1): the server's own record of where the earlier legs failed, the audit's reason to keep them off.
+      // Set on every retry, empty too, so a retry without it is one filed before w6754 (w6758, the w6756 review, 3).
+      if (open && p.pair) {
+        p.pair = { ...p.pair, failedOn: failedBefore };
+        this.store.putWork(p);
+      }
       if (open) this.supersedePair(open, p, spent!);
       head = open
         ? `${open.id} (${spent}) is cancelled, and its legs no longer count for ${w.id}: filed ${p.id}, a retry, ${pairText(p.pair!)}, with fresh legs. Only ${p.id}'s report resumes you, never one from ${open.id}'s legs. The dispatcher starts its legs together, one new worker on each computer, as soon as that many computers have room at once.`
         : `Filed ${p.id}, ${pairText(p.pair!)}${macRefusedScenario(p) ? `, no leg on a Mac (each leg starts ${macRefusedScenario(p)}'s host and client on its own computer; w3697)` : ''}, for ${w.id}. ${p.pair!.legs === 1 ? 'The dispatcher starts its one leg, a new worker that runs the host and the client on its own computer, as soon as one computer has room.' : "The dispatcher starts its legs together, one new worker on each computer, as soon as that many computers have room at once; each leg's first message says which leg it is and where the others are."}`;
     }
+    if (named.length && p.pair && !p.pair.started) {
+      citeAvoid(p, named, a.avoid_why);
+      this.store.putWork(p);
+    }
     // w2459: too few computers signed in to different Steam accounts for it: the pair run is Blocked on that, not Queued.
     const steamShort = !p.pair?.started && p.status !== 'blocked' ? this.steamShortOf(p.pair) : undefined;
     const steamHeld = steamShort ? ` ${p.id} needs Steam and is ${this.blockOnSteam(p, steamShort, `worker ${sessionId}`)}; it starts by itself once enough are.` : '';
     const blocked = this.workerBlocked(sessionId, { request: w.id, reports: [p.id], what: `pair run ${p.id}: ${what}` });
-    return `${head}${dataDirChecked && !open ? ` Not a pre-w5297 run: ${dataDirChecked}.` : ''}${steamHeld} ${blocked} Commit and push your work before the turn ends: your sandbox is then released at once for other work, and you are resumed (in a free sandbox on your machine, on your branch) when the pair's host leg reports its result.`;
+    return `${head}${notApplied}${dataDirChecked && !open ? ` Not a pre-w5297 run: ${dataDirChecked}.` : ''}${steamHeld} ${blocked} Commit and push your work before the turn ends: your sandbox is then released at once for other work, and you are resumed (in a free sandbox on your machine, on your branch) when the pair's host leg reports its result.`;
   }
 
   /**
@@ -5544,6 +5658,19 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     if (failed.length) return `a leg failed on ${failed.join(', ')}`;
     if (retry) return 'retried by its asker';
     return undefined;
+  }
+
+  /**
+   * w6754: the computers a request_pair avoid names that no live reason keeps off, with why, when config
+   * placement.exclusions is enforce (else none: warn leaves the avoid as asked, and the minute audit logs it). Judged as the
+   * pair run would be (its legs, split, timed and legacy marks; the asking request's own crash holds and person's words), with
+   * the computers where the run it retries failed counting as a reason.
+   */
+  private avoidNotApplied(w: WorkItem, asked: readonly string[], failedOn: readonly string[], pair: Pick<WorkPair, 'legs' | 'split' | 'timed' | 'legacyData'>): { machine: string; reason: string }[] {
+    const facts = this.d.exclusionFacts?.();
+    if (!asked.length || exclusionMode(facts) !== 'enforce') return [];
+    const subject = { id: w.id, constraints: undefined, notes: undefined, needs: 'game' as const, pair: { ...pair, for: w.id, ...(failedOn.length ? { failedOn: [...failedOn] } : {}) } };
+    return asked.map(placeId).filter((m) => !exclusionReason(m, subject, facts!, w)).map((machine) => ({ machine, reason: `nothing live names it (no crash hold of ${w.id}, machine hold or pause, config placement rule, capability, failed leg or person's words)` }));
   }
 
   /** The computers of a started pair run's legs that failed (w2041): offline now, its worker errored, or no DONE while another leg said DONE. */
@@ -9985,6 +10112,98 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     return roomEnough(facts, w, on) ? on : [];
   }
 
+  /** w6687: the last verdict on each request's machine exclusions, by "request|source|machine" (memory; seeded from the log, w6754 d). */
+  private readonly exclusionSeen = new Map<string, ExclusionVerdict>();
+  /** w6754 (d, e): the keys already logged as citing no live reason, until a real reason (not a machine hold) takes over. */
+  private readonly exclusionWarned = new Set<string>();
+
+  /**
+   * w6687, w6754: each minute, judge every machine exclusion and pin an open request carries (server/exclusionAudit.ts) and
+   * act, by config placement.exclusions, on each one that cites no live crash hold, machine hold, config rule, checkable
+   * capability, failed leg, subject or person's words, including one whose crash hold has cleared:
+   *   - warn (the default, lothsahn's lockout rule): log it on the request once;
+   *   - enforce: drop it from the pair run's avoid, or add the computer to the queue's needs, log that, and leave it Queued
+   *     (the room flag in the same blocker-watch tick starts it on the computer it can now use); a pin is only logged;
+   *   - off: nothing.
+   * Logged once per mark (w6754 d, e): not again after a restart (the request's log already says it), nor when its computer
+   * drops off or is held and comes back; again only after a real reason held it in between. Returns the requests it logged on.
+   */
+  auditExclusions(): string[] {
+    const facts = this.d.exclusionFacts?.();
+    const mode = exclusionMode(facts);
+    if (!facts || mode === 'off') return [];
+    const logged: string[] = [];
+    const live = new Set<string>();
+    for (const w of this.store.work.values()) {
+      if (w.status === 'done' || w.status === 'rejected' || w.status === 'cancelled' || w.status === 'merged') continue;
+      const parent = w.pair?.for ? this.store.work.get(w.pair.for) : undefined;
+      const lines: string[] = [];
+      const drop = { avoid: [] as string[], needs: [] as string[] };
+      let marks: string[] | undefined;
+      const verdicts = auditExclusions(w, facts, parent);
+      for (const v of verdicts) {
+        const key = `${w.id}|${v.source}|${v.machine}`;
+        live.add(key);
+        const was = this.exclusionSeen.get(key);
+        this.exclusionSeen.set(key, v);
+        const mark = `${v.source}|${v.machine}`;
+        if (v.keep) {
+          // A machine hold (offline, paused, a build) says nothing about the mark: the warning stands (w6754 e).
+          if (v.kind !== 'machine-hold') {
+            this.exclusionWarned.delete(key);
+            if (w.exclusionsLogged?.includes(mark)) marks = (marks ?? w.exclusionsLogged).filter((m) => m !== mark);
+          }
+          continue;
+        }
+        const enforce = mode === 'enforce' && v.source !== 'machinePin';
+        if (enforce) (v.source === 'pair.avoid' ? drop.avoid : drop.needs).push(v.machine);
+        // Seen before a restart: its mark on the request (w6758), or for one logged before that, its line in the log (w6754 d).
+        else if (this.exclusionWarned.has(key) || (!was && (w.exclusionsLogged?.includes(mark) || w.log.some((l) => l.includes(`${markText(v)}:`))))) {
+          this.exclusionWarned.add(key);
+          // One logged before w6758 is known only by its log line: keep its mark too, before the line scrolls out (the w6760 review, b).
+          if (!w.exclusionsLogged?.includes(mark)) marks = [...new Set([...(marks ?? w.exclusionsLogged ?? []), mark])];
+          continue;
+        }
+        this.exclusionWarned.add(key);
+        if (!enforce) marks = [...new Set([...(marks ?? w.exclusionsLogged ?? []), mark])];
+        const line = warnLine(v, was, mode, enforce);
+        lines.push(line);
+        console.log(`[w6687 exclusions] ${w.id}: ${line}`);
+      }
+      if (drop.avoid.length && w.pair) {
+        const avoid = (w.pair.avoid ?? []).filter((m) => !drop.avoid.includes(placeId(m)));
+        const avoidWhy = Object.fromEntries(Object.entries(w.pair.avoidWhy ?? {}).filter(([m]) => !drop.avoid.includes(m)));
+        const was = pairText(w.pair);
+        w.pair = { ...w.pair, avoid, avoidWhy: Object.keys(avoidWhy).length ? avoidWhy : undefined };
+        if (w.constraints === was) w.constraints = pairText(w.pair);
+      }
+      if (drop.needs.length && w.queuedFor?.needs) w.queuedFor = { ...w.queuedFor, needs: [...new Set([...w.queuedFor.needs, ...drop.needs])] };
+      if (drop.avoid.length || drop.needs.length) this.roomFlags.delete(w.id);
+      // Marks it no longer carries go with the next write (w6758).
+      const carried = new Set(verdicts.map((v) => `${v.source}|${v.machine}`));
+      if (marks || w.exclusionsLogged?.some((m) => !carried.has(m))) {
+        const kept = (marks ?? w.exclusionsLogged ?? []).filter((m) => carried.has(m));
+        const same = kept.length === (w.exclusionsLogged ?? []).length && kept.every((m) => w.exclusionsLogged?.includes(m));
+        if (!same) {
+          w.exclusionsLogged = kept.length ? kept : undefined;
+          if (!lines.length && !drop.avoid.length && !drop.needs.length) this.store.putWork(w);
+        }
+      }
+      if (!lines.length) {
+        if (drop.avoid.length || drop.needs.length) this.store.putWork(w);
+        continue;
+      }
+      // Only its log changes (not stamp: the audit touches no gate, check-in or updatedAt).
+      const now = this.now();
+      w.log = [...w.log, ...lines.map((line) => logLine(now, line))].slice(-40);
+      this.store.putWork(w);
+      logged.push(w.id);
+    }
+    for (const key of [...this.exclusionSeen.keys()]) if (!live.has(key)) this.exclusionSeen.delete(key);
+    for (const key of [...this.exclusionWarned]) if (!live.has(key)) this.exclusionWarned.delete(key);
+    return logged;
+  }
+
   flagQueuedWithRoom(room: readonly string[] | RoomNow): string[] {
     // The room the page and decide_work queue read (this.roomNow()); a bare list is the game room, nothing held.
     const facts: RoomNow = Array.isArray(room) ? { game: [...room], agent: [], held: [] } : (room as RoomNow);
@@ -10270,4 +10489,23 @@ export function sameTimedAsk(leg: WorkItem, sessionId: string, brief: string, pl
   if (pin && leg.machinePin && !leg.machinePin.ids.includes(pin)) return false;
   const key = timedAskKey(brief);
   return t.ask !== undefined ? t.ask === key : timedAskKey(leg.brief).startsWith(key);
+}
+
+/**
+ * w6687: record what the asker cited for each computer it put on a pair run's avoid list (request_pair avoid_why), so the
+ * exclusion audit (server/exclusionAudit.ts) logs it beside its verdict. The words are kept, never trusted: the audit reads
+ * the live holds, config and capabilities, and a cited hold that is not live counts for nothing.
+ */
+/** The cite filePair writes for a computer where a leg of the run a retry replaces failed (w2041). */
+const SERVER_FAILED_CITE = /^an earlier leg of w\d+ failed there \(w2041\)$/i;
+
+export function citeAvoid(p: WorkItem, machines: readonly string[], why: string | undefined, byServer = false): void {
+  if (!p.pair || !machines.length) return;
+  const said = why?.replace(/\s+/g, ' ').trim().slice(0, 200) || 'no reason given';
+  // The audit trusts the server's own w2041 cite on a retry filed before w6754 (no failedOn): an asker's copy of it is marked
+  // as theirs, so it is never read as the server's (w6758, the w6760 review, a).
+  const text = !byServer && SERVER_FAILED_CITE.test(said) ? `the asker wrote: ${said}` : said;
+  const cited = { ...(p.pair.avoidWhy ?? {}) };
+  for (const m of machines) cited[placeId(m)] = text;
+  p.pair = { ...p.pair, avoidWhy: cited };
 }

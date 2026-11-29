@@ -32,7 +32,7 @@ import { diskWaitIn, handUpWaitRef, lastOpenLine, personWaitOn, portalWaitIn, re
 import type { SessionInfo, WorkBlocker, WorkItem } from '../shared/types.ts';
 import type { RoomNow } from './placement.ts';
 import { steamShortIn } from '../shared/capacity.ts';
-import { awayLabelsOf, awayNote, failedNote, isAwayLeg, settleJobs, offlineByMachine, offlineLabels, type Leg } from '../machine/awayRunners.ts';
+import { awayLabels, awayLabelsOf, awayNote, failedNote, isAwayLeg, mergeRunners, nextRunnerPage, runnerListPaths, settleJobs, offlineByMachine, type Leg, type Runner as AwayRunner } from '../machine/awayRunners.ts';
 import { mergeTimeProblem } from './mergeOwner.ts';
 
 const EVERY_MS = 60_000;
@@ -59,7 +59,7 @@ export type PrState = { state: 'open' | 'merged' | 'closed'; text: string; sha?:
 export interface BlockerWatchDeps {
   store: Store;
   orchestrators: Pick<Orchestrators, 'unblock' | 'blockerStuck' | 'blockerDecide' | 'gatesCleared' | 'flagQueuedWithRoom' | 'carryOutConditional' | 'dropConditional'> &
-    Partial<Pick<Orchestrators, 'cutDefaultPairs' | 'tellPrConflict' | 'prWorker' | 'handPrGate' | 'recordReportedWait' | 'retellReportWaits' | 'noticeLongOffline' | 'noteCiRead' | 'noteReadPaused' | 'sweepResumes' | 'requeueCapacityBlocks' | 'requeueBrokenPairs' | 'pairDidNotCompile' | 'replaceNoTimedWaits' | 'timedLegBound' | 'mergedOnGreen' | 'keepMergeReport' | 'undecidedBound' | 'holdSteamPairs' | 'flagDeadWait'>>;
+    Partial<Pick<Orchestrators, 'cutDefaultPairs' | 'tellPrConflict' | 'prWorker' | 'handPrGate' | 'recordReportedWait' | 'retellReportWaits' | 'noticeLongOffline' | 'noteCiRead' | 'noteReadPaused' | 'sweepResumes' | 'requeueCapacityBlocks' | 'requeueBrokenPairs' | 'pairDidNotCompile' | 'replaceNoTimedWaits' | 'timedLegBound' | 'mergedOnGreen' | 'keepMergeReport' | 'undecidedBound' | 'holdSteamPairs' | 'flagDeadWait' | 'auditExclusions'>>;
   /** w1841: tell the workers waiting on a bench lock that is free now (Agents.resumeBenchWaits): request id to what it did. */
   benchResume?: () => [string, string][];
   /** w2544: work waiting on a computer away (offline or paused) past the grace moves elsewhere (Agents.moveAwayWork). */
@@ -109,6 +109,13 @@ export interface BlockerWatchDeps {
   room?: () => string[];
   /** Room for each kind of work and the held computers (w1089, w1098); preferred over `room`. */
   roomFacts?: () => RoomNow;
+  /**
+   * w6769: runs `fn`, the look's last synchronous steps (the exclusion audit, the pair cut, the room and its flag), with places()
+   * and each machine's claims worked out once (Agents.placementRead); placementChanged empties both after a step changed the
+   * ledger. Each step read places afresh: 5 places a look, 0.7-5.0 s blocks (169 s of 653 s blocked, 05-12Z on 2026-11-28).
+   */
+  placementOnce?: <T>(fn: () => T) => T;
+  placementChanged?: () => void;
   /** w6235: clear the pre-w5297 mark of queued pair runs whose commit reads FF_GAME_DATA_DIR (Agents.recheckLegacyPairs). */
   legacyPairs?: () => Promise<string[]>;
   now?: () => number;
@@ -437,11 +444,34 @@ export class BlockerWatch {
       for (const id of this.d.orchestrators.timedLegBound?.() ?? []) did.set(id, 'timed leg: started, pre-empted or re-queued (w2055)');
       // A Steam pair run on a fleet short of computers signed in to Steam (w2459): Blocked on that, not Queued.
       for (const id of this.d.orchestrators.holdSteamPairs?.() ?? []) did.set(id, 'blocked: too few computers signed in to Steam for its pair run (w2459)');
-      // w4618: a Queued pair run that one computer runs (no reason to need computers at once) is cut to one leg, once.
-      for (const id of this.d.orchestrators.cutDefaultPairs?.() ?? []) did.set(id, 'cut to one leg: a pair run with no reason to need computers at once (w4618)');
-      // Queued with room (w643): the same room test the page and decide_work queue read, for game work and for agent-slot work (w1098).
-      const room: RoomNow | undefined = this.d.roomFacts?.() ?? (this.d.room ? { game: this.d.room(), agent: [], held: [] } : undefined);
-      if (room && (room.game.length || room.agent.length || room.reserved?.length)) for (const id of this.d.orchestrators.flagQueuedWithRoom(room)) did.set(id, 'flagged: queued while a computer has room');
+      // w6769: the steps below read places() and the claims once between them, again only after one saved or dropped a
+      // request (Store.workRev) or said it changed one. Nothing below awaits.
+      const tail = () => {
+        let rev = this.d.store.workRev;
+        const after = (ids: readonly unknown[]) => {
+          if (ids.length || this.d.store.workRev !== rev) this.d.placementChanged?.();
+          rev = this.d.store.workRev;
+        };
+        // w6687 stage 1: machine exclusions that cite no live hold, config rule, capability or person's words are logged, not dropped.
+        // Its own catch (w6697 review): a throw in the audit must not skip the pair cut and the room flag below.
+        let audited: string[] = [];
+        try {
+          audited = this.d.orchestrators.auditExclusions?.() ?? [];
+          for (const id of audited) did.set(id, 'a machine exclusion that cites no live reason: logged, or dropped under config placement.exclusions enforce (w6687, w6754)');
+        } catch (e) {
+          console.warn(`blocker watch: exclusion audit (w6687): ${(e as Error).message}`);
+        }
+        after(audited);
+        // w4618: a Queued pair run that one computer runs (no reason to need computers at once) is cut to one leg, once.
+        const cut = this.d.orchestrators.cutDefaultPairs?.() ?? [];
+        for (const id of cut) did.set(id, 'cut to one leg: a pair run with no reason to need computers at once (w4618)');
+        after(cut);
+        // Queued with room (w643): the same room test the page and decide_work queue read, for game work and for agent-slot work (w1098).
+        const room: RoomNow | undefined = this.d.roomFacts?.() ?? (this.d.room ? { game: this.d.room(), agent: [], held: [] } : undefined);
+        if (room && (room.game.length || room.agent.length || room.reserved?.length)) for (const id of this.d.orchestrators.flagQueuedWithRoom(room)) did.set(id, 'flagged: queued while a computer has room');
+      };
+      if (this.d.placementOnce) this.d.placementOnce(tail);
+      else tail();
     } catch (e) {
       console.warn(`blocker watch: ${(e as Error).message}`);
     } finally {
@@ -1390,24 +1420,42 @@ export function queuedRunsState(runs: (GhRun & { id?: number })[], ref: string):
   return { done: false, text: `${open.length} of ${runs.length} workflow runs on ${ref} waiting to start, no jobs picked up yet: ${which}` };
 }
 
-/** w3147: the away labels (machine/awayRunners.ts) of `repo` whose runners are all offline now; when the runner list is unreadable, those whose FF Factory machine is offline. */
+/**
+ * w3147: the away labels (machine/awayRunners.ts) of `repo` whose runners are all offline now; when no runner list is
+ * readable, those whose FF Factory machine is offline. w6828: the repository's list and the organization's (w6824 moved the
+ * machines' ffu runners to an organization runner group) are read and merged; a label no listed runner carries goes by
+ * the machine link too (awayLabels). Either list refused or unreadable, the other stands alone.
+ */
 async function awayNow(repo: string, run: Runner, opts: RunOptions, online?: (machineId: string) => boolean | undefined, reads?: CheckReads): Promise<readonly string[]> {
   const labels = awayLabelsOf(repo);
   if (!labels.length) return [];
+  const paths = runnerListPaths(repo);
   // w3758: a runner list this credential was refused is not asked for again until REFUSED_FOR_MS has passed (one REST call a read).
-  const key = `${repo} runners`;
-  if (refusedNow(reads, key)) return offlineByMachine(labels, online);
-  const r = await ghGet(run, `repos/${repo}/actions/runners?per_page=100`, opts, reads?.who);
-  // The runner list needs Administration: read, which the portal's tokens lack: then FF Factory's own link to the machine.
-  if (r.code !== 0) {
-    if (permissionRefusal(r)) noteRefused(reads, key);
-    return offlineByMachine(labels, online);
-  }
-  try {
-    return offlineLabels(JSON.parse(r.stdout) as Parameters<typeof offlineLabels>[0], labels);
-  } catch {
-    return offlineByMachine(labels, online);
-  }
+  // A list cut short (a later page failed) is unreadable, not whole: a runner on the unread page may be online (w6830).
+  const list = async (path: string, key: string): Promise<{ runners?: AwayRunner[] } | undefined> => {
+    if (refusedNow(reads, key)) return undefined;
+    const runners: AwayRunner[] = [];
+    for (let page: number | undefined = 1; page !== undefined; ) {
+      const r = await ghGet(run, `${path}?per_page=100${page > 1 ? `&page=${page}` : ''}`, opts, reads?.who);
+      // The repository's list needs Administration: read, the organization's Self-hosted runners: read (organization).
+      if (r.code !== 0) {
+        if (permissionRefusal(r)) noteRefused(reads, key);
+        return undefined;
+      }
+      let body: { runners?: AwayRunner[]; total_count?: number };
+      try {
+        body = JSON.parse(r.stdout) as typeof body;
+      } catch {
+        return undefined;
+      }
+      runners.push(...(body.runners ?? []));
+      page = nextRunnerPage(page, body, runners.length);
+    }
+    return { runners };
+  };
+  const [own, org] = [await list(paths.repo, `${repo} runners`), await list(paths.org, `${repo.split('/')[0]} org runners`)];
+  if (!own && !org) return offlineByMachine(labels, online);
+  return awayLabels(mergeRunners(own, org), labels, online);
 }
 
 /**

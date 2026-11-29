@@ -77,6 +77,32 @@ function Test-DedupWatch {
       if ($ev) { return '' }
       if ($i -lt 11) { Start-Sleep -Seconds 5 }
     }
+    # The repair task (w6597, install-privileged-helpers.ps1 -Actions deduprepair): run it now rather than waiting for the night.
+    $rt = 'ffsb-helper-deduprepair'
+    $rj = Join-Path $PSScriptRoot 'results\dedup-repair\dedup-repair.json'
+    # Read through the Task Scheduler's API, not schtasks' text, whose status words are translated on a non-English Windows
+    # (w6796). Not registered throws, and leaves $rtask null (never under 'Stop' to the caller: caught here, w6791 N3).
+    $eap = $ErrorActionPreference
+    $rtask = $null
+    try { $tsv = New-Object -ComObject Schedule.Service; $tsv.Connect(); $rtask = $tsv.GetFolder('\').GetTask($rt) } catch { $rtask = $null }
+    if ($rtask) {
+      $t0 = (Get-Date).ToUniversalTime()
+      # A run already going (IgnoreNew drops ours): take its result, from any start within the task's 15-minute limit (w6623 M2).
+      if ([int]$rtask.State -eq 4) { $t0 = $t0.AddMinutes(-15) }   # 4: TASK_STATE_RUNNING
+      $ErrorActionPreference = 'Continue'
+      try { & schtasks.exe /run /tn $rt *> $null } finally { $ErrorActionPreference = $eap }
+      for ($i = 0; $i -lt 60; $i++) {
+        Start-Sleep -Seconds 3
+        try { $res = Get-Content -Raw $rj | ConvertFrom-Json } catch { $res = $null }
+        if ($res -and ([datetime]$res.at).ToUniversalTime() -ge $t0.AddSeconds(-2)) {
+          if ($res.ok -and "$($res.state)" -like 'repaired*') { return "; dedup repaired (w6597): $($res.state)" }
+          if ($res.ok) { return '' }   # the service began watching the drive meanwhile
+          return "; dedup not repaired (w6597, $rt $($res.mode)): $($res.state) $(@($res.reasons) -join '; ') $($res.detail)".TrimEnd()
+        }
+      }
+      # The repair can take about 4 minutes (stop, start, event 6) and this helper's caller allows 5 in all: leave it running.
+      return "; dedup repair still running (w6597): $rt wrote no result within 3 minutes; it finishes on its own (results\dedup-repair\dedup-repair.json)"
+    }
     return "; warn-only (w6573): the ReFS dedup service logged no 'started monitoring' for $($Letter): since its dismount at $($dm.TimeCreated.ToUniversalTime().ToString('s'))Z, so its scheduled dedup may not run again until the service restarts (an administrator: stop the volume's task under \Microsoft\Windows\ReFsDedupSvc\ if it is Running, then Restart-Service refsdedupsvc)"
   } catch { return "; dedup watch not checked (w6573): $($_.Exception.Message)" }
 }

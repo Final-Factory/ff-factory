@@ -33,6 +33,7 @@ import { safeImage } from './images.ts';
 import { hostStartFailed, offlineDetail } from '../shared/agentState.ts';
 import { ghLoginLabel, sanitizeGhLogin } from '../shared/ghLogin.ts';
 import { sanitizeSteamClient, steamLabel } from '../shared/steam.ts';
+import { sanitizeSelfReboot, selfRebootEligibility, selfRebootEventLine } from '../shared/selfReboot.ts';
 import { desktopLabel, sanitizeDesktop } from '../shared/desktop.ts';
 import { HOST_LOGIN, accountKeyOf, machineLogin, type AccountIdentity } from './usage.ts';
 import type { AttachmentStore } from './attachments.ts';
@@ -135,6 +136,18 @@ const RESUME_WITHIN_MS = 6 * 3_600_000;
  * 4 to 13 hours after each crash, with workers stranded on it, and nobody heard). Exported for tests.
  */
 export const OFFLINE_ALERT_MS = { value: 30 * 60_000 };
+/**
+ * The offline backstop (w6784): a daemon offline BACKSTOP_MS while its computer answers ssh, which the offline redeploy
+ * leaves alone (a worker root install such as BEAST, or one with agents running), gets one `machine_daemon restart` at
+ * most every 30 minutes; on Windows that asks its supervisor for a fresh daemon (docs/machines.md, "A daemon stuck
+ * mid-exit"). BEAST on 2026-11-28 stayed offline from 07:41Z until a person acted. Warn-only first: 'warn' says what it
+ * would do; 'enforce' does it; 'off'. FF_DAEMON_BACKSTOP overrides. Exported for tests.
+ */
+export const DAEMON_BACKSTOP = { mode: 'warn' as 'off' | 'warn' | 'enforce', afterMs: 10 * 60_000, everyMs: 30 * 60_000 };
+export function backstopMode(): 'off' | 'warn' | 'enforce' {
+  const env = process.env.FF_DAEMON_BACKSTOP;
+  return env === 'off' || env === 'warn' || env === 'enforce' ? env : DAEMON_BACKSTOP.mode;
+}
 /** A daemon's words for a worker's agent host that died under it (machine/agentHost.ts HostedSession, w2884). Exported for tests. */
 export const HOST_DIED = /^its agent host (stopped unexpectedly|is gone|gave no heartbeat|made no progress)/;
 /** How long after a host's death its worker's resume goes out (the daemon's teardown of the old host first); tests shorten it. */
@@ -686,6 +699,8 @@ export class MachineManager {
   /** When each machine was last seen going offline (or this server started without it). */
   private offlineSince = new Map<string, number>();
   private lastAutoDeploy = new Map<string, number>();
+  /** w6784: when the offline backstop last acted (or, warn-only, said it would) per machine. */
+  private lastBackstop = new Map<string, number>();
   /** The outside-watch config for a machine (null: it does not watch; wired by index.ts). */
   outsideWatchFor?: (machineId: string) => OutsideWatchConfig | null;
 
@@ -1137,10 +1152,14 @@ export class MachineManager {
       this.alertOffline(m, now);
       if (m.daemonStopped) continue; // stopped on purpose (machine_daemon stop): it stays down until started
       if (m.relocatedTo) continue; // sent to another portal (relocate): a redeploy from here would pull it back
-      if (m.root) continue; // a worker root install (w513) is started and updated on its computer, never over ssh
       if (m.awaitingInstall) continue; // a record waiting for its worker installer (add_machine worker_install, w676)
-      const why = redeployDue({ status: m.status, deploying: this.deploying.has(m.id), liveAgents: this.liveCount(m.id) }, now - this.offlineSince.get(m.id)!, now - (this.lastAutoDeploy.get(m.id) ?? 0));
-      if (!why) continue;
+      // A worker root install (w513) is started and updated on its computer, never redeployed over ssh; the backstop
+      // below may still restart it.
+      const why = m.root ? undefined : redeployDue({ status: m.status, deploying: this.deploying.has(m.id), liveAgents: this.liveCount(m.id) }, now - this.offlineSince.get(m.id)!, now - (this.lastAutoDeploy.get(m.id) ?? 0));
+      if (!why) {
+        await this.backstop(m, now, reachable, done);
+        continue;
+      }
       // The portal's own host needs no ssh: it is always there when this code runs.
       if (!m.local && !(await reachable(m.host))) continue;
       this.lastAutoDeploy.set(m.id, now);
@@ -1153,6 +1172,32 @@ export class MachineManager {
       }
     }
     return done;
+  }
+
+  /**
+   * The offline backstop (w6784, DAEMON_BACKSTOP): one `machine_daemon restart` for a daemon offline afterMs while ssh
+   * answers, which the redeploy above left alone; at most every everyMs. Warn-only says what it would run.
+   */
+  private async backstop(m: Machine, now: number, reachable: (host: string) => Promise<boolean>, done: string[]) {
+    const mode = backstopMode();
+    if (mode === 'off' || m.local) return;
+    if (this.deploying.has(m.id) || m.status === 'deploying') return;
+    const offline = now - this.offlineSince.get(m.id)!;
+    if (offline < DAEMON_BACKSTOP.afterMs || now - (this.lastBackstop.get(m.id) ?? 0) < DAEMON_BACKSTOP.everyMs) return;
+    if (!(await reachable(m.host))) return;
+    this.lastBackstop.set(m.id, now);
+    const mins = Math.round(offline / 60_000);
+    if (mode === 'warn') {
+      this.report?.(`[machines] backstop (w6784, warn-only): ${m.id} has been offline ${mins} min while ssh reaches it; enforced, the portal would run machine_daemon restart on it now (docs/machines.md, "The offline backstop").`);
+      return;
+    }
+    try {
+      const said = await this.controlDaemon(m.id, 'restart');
+      done.push(m.id);
+      this.report?.(`[machines] backstop (w6784): ${m.id} was offline ${mins} min while ssh reached it; ran machine_daemon restart: ${said}`);
+    } catch (e) {
+      this.report?.(`[machines] backstop (w6784): ${m.id} is offline ${mins} min while ssh reaches it, and machine_daemon restart failed: ${(e as Error).message}`);
+    }
   }
 
   /**
@@ -1196,7 +1241,7 @@ export class MachineManager {
   // ---------------------------------------------------------------- daemon versions
 
   /** What each connected daemon said in its hello. */
-  private readonly hellos = new Map<string, { protocol: number; oldestPortal?: number; daemon?: string; catalog?: string[]; guard?: boolean; agentHosts?: boolean; saveWork?: boolean; liveView?: boolean; liveIdleClose?: boolean; liveRestage?: boolean; liveKeep?: boolean; compact?: boolean; ghApp?: boolean; selfUpdate?: number; timedRuns?: boolean; labFixtures?: boolean; steamUpload?: boolean; steamInstall?: boolean; portalPin?: PortalPinStatus; readFenceSwitch?: boolean; lightFolders?: boolean }>();
+  private readonly hellos = new Map<string, { protocol: number; oldestPortal?: number; daemon?: string; catalog?: string[]; guard?: boolean; agentHosts?: boolean; saveWork?: boolean; liveView?: boolean; liveIdleClose?: boolean; liveRestage?: boolean; liveKeep?: boolean; compact?: boolean; ghApp?: boolean; selfUpdate?: number; timedRuns?: boolean; labFixtures?: boolean; steamUpload?: boolean; steamInstall?: boolean; steamStart?: boolean; portalPin?: PortalPinStatus; readFenceSwitch?: boolean; lightFolders?: boolean }>();
 
   /** Each connected daemon's GPU Whisper (w615), from its hello and its `voice` messages. */
   private readonly voices = new Map<string, RemoteVoiceStatus>();
@@ -2194,9 +2239,12 @@ export class MachineManager {
       this.update(m.id, { daemonStopped: undefined });
       return `${m.id}: restarted over its daemon's link (its supervisor starts it again${keeps ? '; its agents run on and the new daemon takes them back' : ''}).`;
     }
-    const { controlDaemon } = await import('./machineDeploy.ts');
+    const { controlDaemon, TASK_ALREADY_RUNNING, SUPERVISOR_HAS_DAEMON } = await import('./machineDeploy.ts');
     const done = await controlDaemon(m.host, m.platform, action, m.appDir, !!m.local);
     this.update(m.id, { daemonStopped: action === 'stop' ? true : undefined });
+    // w6784: BEAST's start at 2026-11-28 08:20Z answered "started" while its supervisor waited on a daemon stuck mid-exit.
+    if (done.includes(TASK_ALREADY_RUNNING) && !this.isOnline(m.id)) return `${m.id}: ${done}, and no daemon of it is connected: its supervisor or its daemon is stuck (its supervisor recovers a daemon stuck mid-exit by itself and says so in logs\\supervisor.log, unless supervisor-warn-only is set; docs/machines.md, "A daemon stuck mid-exit").`;
+    if (done.includes(SUPERVISOR_HAS_DAEMON) && !this.isOnline(m.id)) return `${m.id}: ${done}, and no daemon of it is connected: machine_daemon restart asks that supervisor for a fresh one (docs/machines.md, "A daemon stuck mid-exit").`;
     return `${m.id}: ${done}.`;
   }
 
@@ -2632,6 +2680,12 @@ export class MachineManager {
       this.transcribeCalls.delete(cid);
       c.reject(new Error(`${id} went offline`));
     }
+    for (const [cid, c] of this.steamStartCalls) {
+      if (c.machine !== id) continue;
+      clearTimeout(c.timer);
+      this.steamStartCalls.delete(cid);
+      c.reject(new Error(`${id} went offline before it answered the Steam start; whether Steam started is unknown (list_machines shows its Steam)`));
+    }
     if (this.stats.delete(id)) emit({ type: 'machine_stats', id, stats: null });
     const m = this.store.machines.get(id);
     if (m) {
@@ -2716,7 +2770,7 @@ export class MachineManager {
     if (!m) return;
     switch (msg.type) {
       case 'hello': {
-        this.hellos.set(id, { protocol: msg.protocol, ...(msg.oldestPortal !== undefined ? { oldestPortal: msg.oldestPortal } : {}), daemon: msg.info?.daemon, catalog: msg.catalog, ...(msg.guard ? { guard: true } : {}), ...(msg.agentHosts ? { agentHosts: true } : {}), ...(msg.saveWork ? { saveWork: true } : {}), ...(msg.liveView ? { liveView: true } : {}), ...(msg.liveIdleClose ? { liveIdleClose: true } : {}), ...(msg.liveRestage ? { liveRestage: true } : {}), ...(msg.liveKeep ? { liveKeep: true } : {}), ...(msg.compact ? { compact: true } : {}), ...(msg.timedRuns ? { timedRuns: true } : {}), ...(msg.labFixtures ? { labFixtures: true } : {}), ...(msg.steamUpload ? { steamUpload: true } : {}), ...(msg.steamInstall ? { steamInstall: true } : {}), ...(msg.ghApp ? { ghApp: true } : {}), ...(typeof msg.selfUpdate === 'number' ? { selfUpdate: msg.selfUpdate } : {}), ...(msg.portalPin && typeof msg.portalPin === 'object' ? { portalPin: msg.portalPin } : {}), ...(msg.readFenceSwitch ? { readFenceSwitch: true } : {}), ...(msg.lightFolders ? { lightFolders: true } : {}) });
+        this.hellos.set(id, { protocol: msg.protocol, ...(msg.oldestPortal !== undefined ? { oldestPortal: msg.oldestPortal } : {}), daemon: msg.info?.daemon, catalog: msg.catalog, ...(msg.guard ? { guard: true } : {}), ...(msg.agentHosts ? { agentHosts: true } : {}), ...(msg.saveWork ? { saveWork: true } : {}), ...(msg.liveView ? { liveView: true } : {}), ...(msg.liveIdleClose ? { liveIdleClose: true } : {}), ...(msg.liveRestage ? { liveRestage: true } : {}), ...(msg.liveKeep ? { liveKeep: true } : {}), ...(msg.compact ? { compact: true } : {}), ...(msg.timedRuns ? { timedRuns: true } : {}), ...(msg.labFixtures ? { labFixtures: true } : {}), ...(msg.steamUpload ? { steamUpload: true } : {}), ...(msg.steamInstall ? { steamInstall: true } : {}), ...(msg.steamStart ? { steamStart: true } : {}), ...(msg.ghApp ? { ghApp: true } : {}), ...(typeof msg.selfUpdate === 'number' ? { selfUpdate: msg.selfUpdate } : {}), ...(msg.portalPin && typeof msg.portalPin === 'object' ? { portalPin: msg.portalPin } : {}), ...(msg.readFenceSwitch ? { readFenceSwitch: true } : {}), ...(msg.lightFolders ? { lightFolders: true } : {}) });
         // GitHub App tokens (w1519): a daemon that keeps them gets the current set at once.
         if (msg.ghApp) this.pushGhAppTokens(id);
         // w1946: a play-only machine's timed runs: what it holds now, so the portal sends again what a restart lost.
@@ -2994,6 +3048,15 @@ export class MachineManager {
         console.log(`machine ${id}: its daemon offers updates over its link now (protocol ${msg.selfUpdate}): its install record is readable again`);
         return;
       }
+      case 'steam_start_result': {
+        const p = this.steamStartCalls.get(msg.id);
+        if (!p) return;
+        this.steamStartCalls.delete(msg.id);
+        clearTimeout(p.timer);
+        if (msg.ok) p.resolve(String(msg.text ?? ''));
+        else p.reject(new Error(String(msg.text || 'failed')));
+        return;
+      }
       case 'live_result': {
         const p = this.liveCalls.get(msg.id);
         if (!p) return;
@@ -3029,6 +3092,17 @@ export class MachineManager {
         this.update(id, desktop ? { steam, desktop } : { steam });
         if (steamLabel(steam) !== was) console.log(`machine ${id}: steam client ${steamLabel(steam)}`);
         if (desktop && desktopLabel(desktop) !== wasDesk) console.log(`machine ${id}: screen ${desktopLabel(desktop)}`);
+        return;
+      }
+      case 'self_reboot': {
+        // w6792: the supervisor's self-reboot state, as short strings (sanitizeSelfReboot); the machine's panel shows it.
+        const selfReboot = sanitizeSelfReboot(msg.selfReboot);
+        if (!selfReboot) return;
+        const was = m.selfReboot;
+        this.update(id, { selfReboot });
+        if (!was || selfRebootEligibility(was) !== selfRebootEligibility(selfReboot)) console.log(`machine ${id}: ${selfRebootEligibility(selfReboot)}`);
+        if (selfReboot.last && (!was?.last || selfRebootEventLine(selfReboot.last) !== selfRebootEventLine(was.last))) console.log(`machine ${id}: ${selfRebootEventLine(selfReboot.last)}`);
+        if (selfReboot.skip && selfReboot.skip.why !== was?.skip?.why) console.log(`machine ${id}: self-reboot held: ${selfReboot.skip.why}`);
         return;
       }
       case 'self_update_ack':
@@ -3635,6 +3709,37 @@ export class MachineManager {
   /** Whether a machine's daemon installs steamcmd for steam_upload (w5640: its hello offered `steamInstall`). */
   canSteamInstall(machineId: string): boolean {
     return this.canSteamUpload(machineId) && !!this.hellos.get(machineId)?.steamInstall;
+  }
+
+  private readonly steamStartCalls = new Map<string, { machine: string; resolve: (text: string) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
+
+  /** Whether a machine's daemon is online and starts its Steam client on a person's ask (w6727: its hello offered `steamStart`). */
+  canSteamStart(machineId: string): boolean {
+    return this.isOnline(machineId) && !!this.hellos.get(machineId)?.steamStart;
+  }
+
+  /**
+   * Start a Windows machine's installed Steam client in its desktop session (w6727, machine/steamStart.ts): the daemon's
+   * answer text (already running, started), or its refusal or failure as an error. The message carries no path and no
+   * arguments, only who asked; the daemon finds Steam from Steam's own install record.
+   */
+  steamStart(machineId: string, why: string, timeoutMs = 4 * 60_000): Promise<string> {
+    if (!this.canSteamStart(machineId)) return Promise.reject(new Error(`${machineId}'s daemon cannot start Steam (it is offline, not a Windows machine, or needs a daemon update)`));
+    return new Promise<string>((resolve, reject) => {
+      const id = randomUUID();
+      const timer = setTimeout(() => {
+        this.steamStartCalls.delete(id);
+        reject(new Error(`machine ${machineId} did not answer the Steam start in ${Math.round(timeoutMs / 1000)} s`));
+      }, timeoutMs);
+      this.steamStartCalls.set(id, { machine: machineId, resolve, reject, timer });
+      try {
+        this.post(machineId, { type: 'steam_start', id, why: why.slice(0, 300) });
+      } catch (e) {
+        clearTimeout(timer);
+        this.steamStartCalls.delete(id);
+        reject(e as Error);
+      }
+    });
   }
 
   /** Start a Steam check or upload on the machine (w5551); its word comes back through steamUploadReport. */

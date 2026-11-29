@@ -11,6 +11,7 @@ import type { SessionOwner } from './resumable.ts';
 import type { RemoteVoiceStatus } from '../shared/voice.ts';
 import type { GhLogin } from '../shared/ghLogin.ts';
 import type { SteamClient } from '../shared/steam.ts';
+import type { SelfRebootInfo } from '../shared/selfReboot.ts';
 import type { DesktopSession } from '../shared/desktop.ts';
 import type { GhAppToken } from '../shared/githubAppRoute.ts';
 import type { TimedRunOrder, TimedRunReport } from '../shared/timedRun.ts';
@@ -44,6 +45,8 @@ import type { AttachmentRef, BenchLock, FfuSlotsReport, BenchPriority, BenchQueu
  * `save_result`, which an older portal never asks for and drops.
  * Also (w1463, no bump): `gh_login`, the machine's gh account and scope names, which an older portal drops.
  * Also (w2459, no bump): `steam_client`, the machine's Steam client and signed-in account, which an older portal drops.
+ * Also (w6792, no bump): `self_reboot`, whether the machine may reboot itself when its daemon stays stuck and when it last
+ * did (or would have), which an older portal drops.
  * Also (w1519, no bump): `ghApp` in the hello and `gh_app_tokens`, GitHub App installation tokens, sent only to a daemon that
  * offered it.
  * Also (w1596, no bump): `selfUpdate` in the hello, and `self_update` and `daemon_control`, sent only to a daemon that offered
@@ -58,6 +61,8 @@ import type { AttachmentRef, BenchLock, FfuSlotsReport, BenchPriority, BenchQueu
  * `steam_upload`, sent only to a daemon that offered it.
  * Also (w5551, no bump): `steamUpload` in the hello and `steam_upload`, sent only to a daemon that offered it, answered by
  * `steam_upload_state`, which an older portal drops.
+ * Also (w6727, no bump): `steamStart` in the hello and `steam_start`, sent only to a daemon that offered it, answered by
+ * `steam_start_result`, which an older portal never asks for.
  */
 export const PROTOCOL_VERSION = 9;
 
@@ -156,8 +161,12 @@ export interface LinkUpdateFlags {
   longRuns?: 'off' | 'warn' | 'on';
   /** w6378: daemon.json `liveRunGuard`, off or warn (the default): whether a sandbox trim, release or delete logs a WARNING when a run of its worker still lives; any OS; unset: carried. A daemon that predates it ignores it. */
   liveRunGuard?: 'off' | 'warn';
+  /** w6599: daemon.json `readLog`, off or warn (the default): the worker read log, which records what workers open outside the work folder and refuses nothing; Windows only; unset: carried. A daemon that predates it ignores it. */
+  readLog?: 'off' | 'warn';
   /** w6412: daemon.json editorGitPackages: how a sandbox editor gets a git package its Packages/manifest.json names that Library/PackageCache lacks (machine/gitPackages.ts). warn (the default) only names the missing packages in the start note, unity status and the Package Manager dialog notice; on also fetches each into a mirror under <root>/cache-medium/git-packages with the daemon's own git and credential, and gives a Windows Low-integrity editor the workers' Git on PATH and a url.insteadOf to that mirror, so its Package Manager fetches without a credential; off looks at nothing (the way back). Takes effect at the editor's next start. Any OS; unset: carried. A daemon that predates it ignores it. */
   editorGitPackages?: 'off' | 'warn' | 'on';
+  /** w5616: daemon.json `slotFence`, off (the default), warn or on: the per-slot write and signal fence, macOS and Linux only in effect, any OS writes it; on is not built yet, the daemon runs it as warn; unset: carried. A daemon that predates it ignores it. */
+  slotFence?: 'off' | 'warn' | 'on';
 }
 
 /**
@@ -354,6 +363,12 @@ export type ToDaemon =
    * by steam_upload_state. Sent only to a daemon whose hello offered `steamUpload`.
    */
   | { type: 'steam_upload'; id: string; action: 'check' | 'upload' | 'install'; session: string; sandbox?: string; version?: string; app?: 'main' | 'demo'; runs?: Partial<Record<'windows' | 'mac' | 'linux', string>>; live?: string; preview?: boolean; secrets: Record<string, string>; guardCode?: string; githubToken?: string; account?: string }
+  /**
+   * Start the machine's installed Steam client in the logged-in desktop session at Medium (w6727, machine/steamStart.ts,
+   * docs/machines.md "Starting the Steam client"): a person's named operation (ops_worker steam_start). It names no path and
+   * no arguments; `why` is only logged. Answered by steam_start_result. Sent only to a daemon whose hello offered `steamStart`.
+   */
+  | { type: 'steam_start'; id: string; why?: string }
   /** GitHub App installation tokens for this machine's runs (w1519, docs/github-apps.md): the whole set, each time it changes. */
   | { type: 'gh_app_tokens'; tokens: GhAppToken[] }
   /**
@@ -431,6 +446,8 @@ export type FromDaemon =
       liveRestage?: boolean;
       /** It writes a kept Live view knob into the sandbox's .mat on request (w1839, `live` op keep). An older portal ignores it. */
       liveKeep?: boolean;
+      /** w6727: it starts the installed Steam client in its desktop session on a person's ask (steam_start). */
+      steamStart?: boolean;
       /**
        * The live views it runs now (w1509): a portal that restarted takes them back, and one whose views are missing here
        * (this daemon restarted) starts them again. An older daemon sends none; an older portal ignores it.
@@ -554,6 +571,8 @@ export type FromDaemon =
   | { type: 'transcribe_result'; id: string; ok: boolean; error?: string; text?: string; audioSeconds?: number; seconds?: number; model?: string; device?: string; loadSeconds?: number }
   /** The answer to a `live` (w1398): the command's result text (JSON for look.material.list), or why not. */
   | { type: 'live_result'; id: string; ok: boolean; text: string }
+  /** The answer to a `steam_start` (w6727): already running, started, refused or failed, and what the daemon saw. */
+  | { type: 'steam_start_result'; id: string; ok: boolean; state: 'already' | 'started' | 'refused' | 'failed'; text: string }
   /**
    * The machine's own gh login (w1463, machine/ghLogin.ts): the account and its token's scope names, never the token. After
    * each reading (at start, every 30 minutes, when gh's hosts file changes) and after each hello. An older portal drops it.
@@ -565,6 +584,12 @@ export type FromDaemon =
    * them (every 2 minutes) and after each hello. An older portal drops it; an older daemon sends no desktop.
    */
   | { type: 'steam_client'; steam: SteamClient; desktop?: DesktopSession }
+  /**
+   * Whether this machine reboots itself when its daemon stays stuck (w6792, shared/selfReboot.ts): eligible and why, the mode,
+   * a stuck episode going on, the guard holding it, and the last reboot (or, warn only, the one it would have done). What the
+   * supervisor wrote (Windows), or why not (macOS, Linux); when it changes (read every 30 s) and after each hello.
+   */
+  | { type: 'self_reboot'; selfReboot: SelfRebootInfo }
   /** A live view's state when it changes (w1398): live, holding (detail says why), stopped. An older portal drops it. */
   | { type: 'live_state'; liveId: string; state: 'starting' | 'live' | 'holding' | 'stopped'; detail: string; frames: number }
   /** A live view set up again from its recipe (w1839): whether it worked, why not, how long, and how long each leg took (ms). An older portal drops it. */

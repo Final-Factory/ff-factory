@@ -7,6 +7,7 @@ import path from 'node:path';
 import type { PermissionMode, ProjectView } from '../shared/types.ts';
 import { CLEANUP_SOFT_GB_DEFAULT } from '../shared/types.ts';
 import type { MinPriority } from '../shared/capacity.ts';
+import type { ExclusionMode } from './placement.ts';
 import { checkObject, dataRecoveries, readJsonDurable, writeFileDurable } from './durable.ts';
 import { staleOutputSettings, type StaleOutputSettings } from './staleOutput.ts';
 import { checkPoolConfig, type PoolConfig } from './tokenPool.ts';
@@ -344,6 +345,13 @@ export interface Config {
    * when a started new worker holds each of its requests; "off" skips the check (the recovery switch). Read live.
    */
   movedAwayWorkers?: 'off' | 'warn' | 'on';
+  /**
+   * w6768 (Agents.resumeLost): a request whose worker's own check-in came due with nothing to deliver it (WorkItem.lostCheckIn).
+   * "on" (unset) resumes it elsewhere with the check-in's note: a worker on a computer away past the grace moves as a stopped
+   * worker's work does (w2544), a worker that is gone is replaced by a fresh worker where the work fits; "warn" only shows it
+   * Stalled and tells the dispatcher once (the recovery switch). Read live.
+   */
+  lostCheckIns?: 'warn' | 'on';
   /**
    * w5985 (server/agentCensus.ts, placementCountOf): "on" makes placement count a machine's agents as capFull does (turns
    * sent and not yet reported included, standing agents too) and take the larger of that and its daemon's census while
@@ -683,9 +691,11 @@ export interface Config {
    * clears, machine ids in order; unset: beast (placement.ts DEFAULT_BUILD). Set with placement.build. `minPriority` (w1643):
    * machine id to the lowest priority of work it takes (high: high and urgent only; urgent: urgent only; a computer left out takes
    * all work). Set with placement.minPriority. `spillAtPercent` (w2054): the load past which new work spills down the list
-   * (placement.ts SPILL_AT_PCT, 50 when unset). Set with placement.spillAtPercent.
+   * (placement.ts SPILL_AT_PCT, 50 when unset). Set with placement.spillAtPercent. `exclusions` (w6754): what FF Factory
+   * does with a machine exclusion that cites no live reason (server/exclusionAudit.ts): warn (log it, the default), enforce
+   * (drop it and re-queue) or off. Set with placement.exclusions.
    */
-  placement?: { prefer?: string[]; avoid?: Record<string, string>; hold?: Record<string, string>; holdExcept?: Record<string, string[]>; live?: string[]; build?: string[]; minPriority?: Record<string, MinPriority>; spillAtPercent?: number };
+  placement?: { prefer?: string[]; avoid?: Record<string, string>; hold?: Record<string, string>; holdExcept?: Record<string, string[]>; live?: string[]; build?: string[]; minPriority?: Record<string, MinPriority>; spillAtPercent?: number; exclusions?: ExclusionMode };
   /** Paths no sandbox agent may write to or mention in a shell command (e.g. the live co-op checkout). */
   protectedPaths: string[];
   limits: {

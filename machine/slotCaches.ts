@@ -802,7 +802,21 @@ export interface SharedWatchOptions {
   daemonOwns?: (file: string, t: number) => boolean;
   graceMs?: number;
   now?: () => number;
+  /** w5616: a first-level entry of a watched folder that is neither logged nor watched (a slot's own folder there). */
+  skipTop?: (top: string, name: string) => boolean;
+  /** w5616: the line for a change, in place of the shared lock's (`dir` given when random .tmp names were grouped). */
+  line?: (file: string, groupedIn?: string) => string;
+  /** w5616: one line an hour per folder below a watched one, not per name (session files make a new name each run). */
+  perFolder?: boolean;
+  /**
+   * w5616 (w6851's review): at most `names` top-level names of one watched folder logged an hour, then one `line(top)`
+   * until the hour is over, so a writer that makes a new name at a folder's top each time cannot flood the log.
+   */
+  topCap?: { names: number; line: (top: string) => string };
 }
+
+/** Past this many keys the dedup record drops those older than an hour (w6851: it grew by one per new name for ever). */
+const SAID_PRUNE_AT = 2000;
 
 /**
  * The watch's decision for one event: the entry `name` in `dir` (a watched folder below `top`) changed. Logs it unless
@@ -816,6 +830,7 @@ export function sharedEventHandler(
   const now = o.now ?? Date.now;
   const grace = o.graceMs ?? DAEMON_GRACE_MS;
   const said = new Map<string, number>();
+  const topNames = new Map<string, { since: number; names: number }>();
   return (dir, top, n) => {
     if (o.daemonBusy?.()) return;
     const t = now();
@@ -828,6 +843,7 @@ export function sharedEventHandler(
       n === "pool.lock"
     )
       return;
+    if (dir === top && o.skipTop?.(top, n)) return;
     const file = path.join(dir, n);
     if (o.daemonOwns?.(file, t)) return;
     if (n) {
@@ -839,9 +855,21 @@ export function sharedEventHandler(
       }
     }
     const grouped = RANDOM_TMP.test(n);
-    const key = grouped ? `${dir}/.tmp*` : `${top}/${n}`;
+    // perFolder: a top entry keys as its own path, the key its contents log under, so a folder and a file in it are one
+    // line (Windows reports the folder too when a file in it is written, w5616).
+    const key = grouped ? `${dir}/.tmp*` : o.perFolder ? (dir === top ? file : dir) : `${top}/${n}`;
     if ((said.get(key) ?? -Infinity) > t - 3600_000) return;
+    if (o.topCap && dir === top && !grouped) {
+      const c = topNames.get(top);
+      if (!c || c.since <= t - 3600_000) topNames.set(top, { since: t, names: 1 });
+      else if (++c.names > o.topCap.names) {
+        if (c.names === o.topCap.names + 1) log(o.topCap.line(top));
+        return;
+      }
+    }
+    if (said.size >= SAID_PRUNE_AT) for (const [k, at] of said) if (at <= t - 3600_000) said.delete(k);
     said.set(key, t);
+    if (o.line) return log(o.line(file, grouped ? dir : undefined));
     log(
       `shared lock (warn): ${file} changed and the daemon did not write it${grouped ? ` (random .tmp names in ${dir} make one line an hour)` : ""}; a worker's write there is refused once shared_lock is on (w5615)`,
     );
@@ -879,7 +907,8 @@ export function watchShared(
         if (
           e.isDirectory() &&
           e.name !== SLOTS_CHILD &&
-          !e.name.startsWith(".ff-")
+          !e.name.startsWith(".ff-") &&
+          !o.skipTop?.(f, e.name)
         )
           watchOne(path.join(f, e.name), f);
     } catch {

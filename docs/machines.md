@@ -67,10 +67,143 @@ restarts on every exit but 75, 10 s later after a run of over 5 minutes (`server
 has KeepAlive true and ThrottleInterval 10 (`server/machineDeploy.ts`); Linux's unit has `Restart=always`, `RestartSec=10`
 and `KillMode=process` (`server/machineDeployLinux.ts`). Agent hosts run detached in their own process group, so they and
 their editors run on and the fresh daemon finds them, as after a daemon update. `freezeWatch: { exitMin: false }` or
-`FF_FREEZE_WATCH=log` only logs; `freezeWatch: false` or `FF_FREEZE_WATCH=off` turns the watch off. If a daemon still has not come back 2 minutes after the portal started or after it
+`FF_FREEZE_WATCH=log` only logs; `freezeWatch: false` or `FF_FREEZE_WATCH=off` turns the watch off. Before BEAST froze (2026-11-28) agent hosts failed to start three times in eleven minutes, so the daemon counts its agent hosts' starts across all sandboxes (`machine/startStreak.ts`, w6784): 3 failed in a row (an error from the spawn, or no heartbeat in 60 s) log one `early warning (w6784, warn-only)` line in daemon.log, again every 3 further failures, and a host that comes alive logs `early warning cleared`. It only logs. If a daemon still has not come back 2 minutes after the portal started or after it
 dropped, and its Mac answers ssh, the portal redeploys it by itself (as `add_machine` does), at most
 every 30 minutes and never while its agents are running. So after a restart, give daemons a minute
 before redeploying by hand.
+
+**A daemon stuck mid-exit (w6784).** A Windows process ended by TerminateProcess can stay in the kernel half-exited, with no
+user code running and its handle never signalled: on 2026-11-28 BEAST's daemon was frozen 181 s at 07:41:20Z, the freeze
+watch ended it at 07:41:25Z, and pid 16100 was still there hours later (two threads), with `run-daemon.ps1` waiting on it and
+so starting nothing, about 15 WMI and perf-counter PowerShells hung beside it, and `machine_daemon start` answering
+"started". What now happens (stage 1, warn only, #1570; stage 2, the recovery, w6784's second change):
+- The daemon writes `logs\daemon-ending.json` (`{pid, at, why}`, `machine/freezeWatch.ts` `DAEMON_ENDING_MARKER`) just
+  before the freeze watch's SIGKILL and at every exit it runs. The freeze watch's thread says
+  `event loop: the daemon (pid N) is still running N s after its SIGKILL; trying it again` every 10 s (one timer) if it is
+  still there to say it.
+- `run-daemon.ps1` removes that file before each start and waits for the daemon in 5 s steps instead of one unbounded
+  `WaitForExit()`. When the file names the running pid and is `SUPERVISOR_STUCK_AFTER_S` (120) s old, the supervisor ends
+  the daemon again itself (through the process handle it holds from starting it, which a live daemon cannot refuse, then 15 s
+  to go: the supervisor owns the kill and its check), and if it is still there
+  writes `the daemon, pid N, is still there: it is stuck mid-exit; left behind, a fresh one starts beside it (w6784)` and
+  starts a fresh daemon 10 s later. A left-behind pid is listed in `logs\supervisor.json` (`abandoned`) while it is there.
+  Off switch, no reinstall: a file `supervisor-warn-only` in the daemon's folder; then it only logs `... it is stuck mid-exit;
+  ... says warn only, so this supervisor goes on waiting for it` (stage 1's behaviour), and `has exited after all` if it does.
+- A stuck process keeps its handles, daemon.log among them. A log the supervisor cannot move aside is left, and the next
+  daemon writes `daemon.held1.log` (`daemon.err.held1.log`; `held2` and on for more), said in supervisor.log; the next
+  rotation that can move them files every one as `daemon.log.<stamp>`, which log retention keeps and prunes as usual.
+- **A start route without the Task Scheduler or WMI.** On BEAST both hung (`Get-ScheduledTask`, `schtasks` and the task's
+  start all hung), and every other route went through them. The supervisor already runs in the user's interactive session
+  (which Unity needs) and now rewrites `logs\supervisor.json` (`{pid, daemonPid, abandoned, at}`) every 5 s step, its back-off
+  included. A `machine_daemon restart` over ssh (a daemon without a link) first asks a live supervisor (that file under 30 s
+  old and its pid running) by writing `logs\daemon-restart-request.json`: the supervisor takes it at its next step, ends its
+  daemon (left behind as above if it does not go) and starts a fresh one at once, and the restart answers `its supervisor (pid
+  S) started a fresh daemon, pid N, in place of pid M, without the Task Scheduler`. A start asks it only while it has no
+  daemon (it skips its back-off), else answers that the supervisor is live and has daemon pid M, and that a restart asks it for
+  a fresh one. Only with no live supervisor, or none that answered in 60 s, does it go the old way (Stop-FFDaemon and the
+  task). A machine whose supervisor is gone too still needs the task, or a logon: nothing else may start a program in a
+  user's interactive session from an ssh session.
+- `machine_daemon start` on Windows reads the task's state (in a child given 15 s, `Invoke-FFBounded`: `Get-ScheduledTask`
+  is CIM) and the supervisor's last daemon first. A task already running answers `the FFFactoryDaemon task was already
+  running, so this start changed nothing; its supervisor's last daemon is pid N, still running|gone` (Task Scheduler runs one
+  instance), and with no daemon connected it adds that its supervisor or daemon is stuck.
+- Stop-FFDaemon (stop, restart, deploy, unload) also asks every supervisor to end itself (w6862): it writes a fresh id into
+  `logs\supervisor-stop.json`, and each supervisor ends, with its daemon, at its next 5 s step once the id is not the one it
+  read at its own start (a supervisor started later runs on). It then waits up to 25 s for them. It asks only after the kill
+  loop, once every step that can hang in WMI (w6784) has returned: a hang before that leaves the old daemon and its
+  supervisor up, so a stuck stop never leaves a link-only machine with no supervisor (review w6866). On a PC or runner with UAC
+  off the supervisor runs High and an update or unload job runs at Medium (w6662), which can neither read the supervisor's
+  command line nor end it: the kill left it running, and it started the daemon again after its back-off (Worker update CI run
+  46196699062: three supervisors outlived an unload over the link, and two started daemons 40 s later).
+- Stop-FFDaemon (stop, restart, deploy) no longer refuses over a process that took its Stop-Process and is still there 15 s
+  later: that process is stuck in the kernel and runs no code, so it cannot answer beside the next daemon (the w1918 refusal
+  stays for one that refused Stop-Process). It is named in the answer: `pid(s) N took Stop-Process and are still there, stuck
+  mid-exit (they run no code); left behind`.
+  Not yet known (w6790): whether Windows answers that Stop-Process on a process already ending with access denied, which
+  would file BEAST's kind of stuck pid as refused on this route; the supervisor's route (above) does not depend on it.
+- A fresh daemon beside a stuck one would not yield to it: the newer-twin handshake (`machine/unitySlots.ts`, w1918) yields
+  only to a twin with a later start whose `arbiter.json` is fresh (`ARBITER_FRESH_MS`), and a stuck process writes nothing;
+  daemonRpc and the live port listen on port 0 (OS-picked), so nothing to bind twice.
+
+**A machine that reboots itself when its daemon stays stuck (w6792).** lothsahn, 2026-11-28: "If the daemon is stuck, can
+we reboot after 15minutes? That way it fixes any stuck issues?" When the recovery above has not brought back a working
+daemon, a reboot is the one fix left that needs nobody at the machine, but only on a machine that comes back by itself.
+It came in two reviewed stages (lothsahn's lockout rule): stage 1 only logged `would reboot now (warn only)`; stage 2
+reboots ("Build the live stage now; it gets its own independent review before it merges", lothsahn). The switch is
+`SUPERVISOR_REBOOT_LIVE` in `server/machineDeployWin.ts`; set to false, the supervisor goes back to warn only.
+- **A stuck episode** begins when `run-daemon.ps1` finds its daemon stuck mid-exit (its marker named it and it is still there,
+  counted from the marker's time) or a restart asked of it ends nothing. It ends when the daemon running then says it works:
+  every 30 s the daemon writes `logs\daemon-alive.json` (`{pid, at, linked}`, `machine/selfReboot.ts`), and one from the
+  supervisor's current daemon, linked to the portal and at most 90 s old, ends it (`self-reboot: the daemon, pid N, works
+  (linked to the portal) N min after the stuck state began: the episode is over, no reboot (w6792)`). A fresh daemon that
+  starts but never links (BEAST's hung WMI and Task Scheduler, 2026-11-28) does not end it. "Linked" means the portal
+  welcomed this link, not only that a socket opened.
+- **After 15 minutes** (`SUPERVISOR_REBOOT_AFTER_S`, from when the stuck state began) of an episode still going, the
+  supervisor reboots the machine, once per episode, unless a guard holds it, said once per guard: `self-reboot: stuck N
+  min, no reboot: <why> (w6792)`. The guards, in order: a file `supervisor-no-reboot` in the daemon's folder (the off
+  switch); the machine would not come back by itself, or that is not read yet (below); a daemon started under 2 minutes
+  ago (it gets as long as a link takes); a daemon that works but cannot reach the portal (below); another session at the
+  console; the console's idle time unreadable; keyboard or mouse input at the console in the last 30 minutes
+  (`GetLastInputInfo`, the console session's own reading); a reboot of its own in the last 6 hours (`lastLiveAt`, kept
+  across reboots).
+- **The portal down is no reason to reboot** (w6809's review). The heartbeat carries `portalUnreachable {at, why}`: the
+  last try to link that got no HTTP answer, or a 502, 503 or 504, cleared when a link is welcomed. While that try is under
+  2 minutes old (`SUPERVISOR_PORTAL_HOLD_S`) the reboot waits (`no reboot: the daemon works but cannot reach the portal
+  (...)`): every machine would otherwise reboot during a portal outage, and none of them would bring it back. A daemon the
+  portal answers but never welcomes stops holding it 2 minutes after its last failed try.
+- **The reboot.** It logs `self-reboot: rebooting now, reason: the daemon was stuck N min (...) and this supervisor's own
+  recovery brought back no working daemon (w6792)` and writes the reason to `logs\supervisor-reboot.json` first, then runs
+  `%SystemRoot%\System32\shutdown.exe /r /f /t 0 /d u:0:5 /c "FF Factory: ..."` (apps closed without asking, reason "Other
+  Failure: System Unresponsive" in the System event log, event 1074), which needs neither the Task Scheduler nor WMI, both
+  hung on BEAST. If shutdown.exe answers anything but 0, or nothing in 60 s, or the machine is still up 10 minutes after it
+  said yes (`SUPERVISOR_REBOOT_FALLBACK_S`; not when the daemon works again or someone used the console since, who may
+  have called it off with `shutdown /a`), the supervisor calls `NtShutdownSystem` (ntdll, after enabling the user's own
+  shutdown privilege), which reboots at once without asking any service (nothing running is told first). A failure of that too is logged (`self-reboot: this
+  machine did not reboot: ...`) and kept as `last.failed`; the rate guard counts the try either way.
+- **Comes back by itself** is detected, never configured by machine name, at the supervisor's start and every hour after
+  (never during an episode), in a runspace so a hung schtasks cannot stop the supervisor: Winlogon `AutoAdminLogon` is 1;
+  `AutoLogonSID`, when set, is this daemon's user; `DefaultUserName` names this user (a Microsoft account's address is
+  matched by the group SID the user's token carries); a stored password, seen without reading it: a `DefaultPassword`
+  value by its name, or, for one kept as an LSA secret (Sysinternals Autologon, netplwiz) that only an administrator can
+  see, the last boot logged this user on by itself (within 120 s of the boot and 5 s of the console connecting) with
+  `AutoAdminLogon` still 1 (Windows sets it to 0 when it finds no password, KB 324737); and `schtasks /query` finds the
+  `FFFactoryDaemon` logon task (15 s bound; a hung Task Scheduler keeps the last answer). Logged when it changes:
+  `self-reboot: eligible|not eligible: <why>; mode live (w6792)`. A `DefaultPassword` value alone is not enough (it can be
+  stale or wrong): the last boot must have logged this user on by itself as well. A check that does not answer in 2
+  minutes is stopped, and no new one starts until that stop has gone through. BEAST, 2026-11-28 (measured): automatic
+  logon to its user with the password in the LSA, logged on 11 s after boot and 2.3 s after the console connected.
+- **macOS and Linux are not eligible** and say why on the machine's panel: launchd (KeepAlive) and systemd
+  (Restart=always) restart their daemon and no supervisor of ours watches it, a reboot needs root, and on a Mac with
+  FileVault the disk stays locked after a restart until someone types the password.
+- **The portal shows it.** The supervisor writes `logs\supervisor-reboot.json` (mode, eligible and why, the episode, the guard
+  holding it, the last reboot or would-be reboot, `lastLiveAt`); the daemon sends it (`self_reboot`) when it changes and
+  after each hello, the portal logs `machine X: self-reboot: ...` and `machine X: rebooted itself at T: ...` (or `tried to
+  reboot itself at T and could not (...)`), and the machine's panel shows a **Self-reboot** chip (on, off, stuck) with the
+  last one and why. After the reboot the next daemon reports the same file, so the panel says when and why it rebooted.
+- Workers gain nothing: the supervisor runs at the user's own level from its logon task and reboots from one named step
+  (`Reboot-Now`, called only by its own 15-minute check after the guards); no file, request or link message asks for it
+  (w6784's restart request asks only for a restart of the daemon; a test checks both), and a worker's shutdown command
+  stays refused by the guard (`runsPowerOff`). Tests never reach the real reboot: `supervisorWin.test.ts` replaces both
+  calls with fakes and refuses a script that still has either.
+
+**The offline backstop (w6784).** The offline redeploy above leaves two kinds of machine alone: a worker root install
+(BEAST, started on its computer, never redeployed over ssh) and one with agents running. BEAST stayed offline from 07:41Z
+on 2026-11-28 until a person acted. So for such a daemon, offline 10 minutes while its computer answers ssh, the portal
+runs one `machine_daemon restart` at most every 30 minutes (`server/machines.ts` `backstop`, `DAEMON_BACKSTOP`); on
+Windows that asks its supervisor for a fresh daemon, as above. It is warn-only first: it posts `[machines] backstop
+(w6784, warn-only): ... would run machine_daemon restart` instead. `FF_DAEMON_BACKSTOP=enforce` in the portal's
+environment (or `DAEMON_BACKSTOP.mode`) makes it act, `off` turns it off. A daemon stopped on purpose, relocated, or
+waiting for its installer is left alone, and so is a computer ssh does not reach.
+
+**The probe guard (w6784, `server/probeGuard.ts`).** Every program run with a timeout through `execFileOffThread`
+(`server/spawnThread.ts`, so `run()` too) or `runOffThread` (`server/hostProbe.ts`) is a probe of a kind: its `probe` name,
+else its program, arguments and folder. One whose answer has not come 10 s after its timeout (execFile answers only once it
+has exited, so it is still there past its kill) lingers, and the daemon log says `probe guard: <probe> (pid N), started ...,
+has not ended ... it lingers`. While one of a kind lingers, `FF_PROBE_GUARD` (in the daemon's environment) decides what a new
+one of that kind does: `warn` (the default now) starts it and says once per 10 minutes per kind that it would not be under
+enforce; `enforce` answers its caller at once with code -1 and why, lets one retry through every 15 minutes while fewer
+than 3 of it linger, and answers the caller of a probe that lingers as timed out; `off` tracks nothing. The daemon's start
+line `probe guard: <mode>` says which is in force.
 
 - **Auth.** A 256-bit token per machine; the portal keeps only its SHA-256 (state.json) and compares
   in constant time. `/machine` is on the public Funnel URL, so a bad token is logged and throttled.
@@ -565,6 +698,45 @@ log on again. A deploy while nobody is logged on installs everything and says so
   `app_dir`) is protected in every spelling (`C:\Users\x\.ff-factory`, `~/.ff-factory`, `%USERPROFILE%`,
   `$env:USERPROFILE`, Git Bash's `/c/Users/...`; `D:\work\.ff-factory`, `D:/work/...`, `/d/work/...`).
 
+### Starting the Steam client (w6727)
+
+One narrow, named operation of the Windows daemon (`machine/steamStart.ts`, lothsahn 2026-11-27: "Great.  Do it"): start the
+installed Steam client in the desktop session. Workers run at Low, where Steam stops at its "registry not writable, Repair?"
+dialog, and ssh lands in session 0, off the desktop; the daemon runs at Medium as the logged-in user in that user's session,
+so it is the one place a Steam can start the way a person's double-click starts it.
+
+- **What it starts.** Only the exe named by Steam's own install record (`HKCU\Software\Valve\Steam` `SteamExe`, else
+  `SteamPath\steam.exe`), which must be an absolute path to a `steam.exe` that exists. The `steam_start` message carries
+  `id` and a short `why` and nothing else: a path, arguments or any other field is refused. Steam gets no arguments.
+- **When it refuses.** Unless the daemon runs at Medium (never Low, never High or System) in a session other than 0, and
+  Windows' own `quser` shows that session as the daemon's own user's, logged in (active, or its remote desktop
+  disconnected). Windows' tools run by their System32 paths. Anything it cannot read refuses too.
+- **Already running:** it does nothing and says so.
+- **How it starts it.** It hands the exe to the user's Explorer in that session (`explorer.exe <steam.exe>`), so Steam starts
+  outside the daemon's scheduled-task job, as the shell starts a program. If no Explorer runs there (it had crashed on BEAST,
+  2026-11-27), the daemon starts the exe itself, detached, in Steam's folder, with the daemon's environment less FF Factory's
+  own variables and anything named like a credential. It then waits, bounded (2 min for a person's call), for steam.exe and
+  its sign-in, hands it off once more if no steam.exe showed in 20 s, and answers what it saw: signed in as whom, connected
+  or not, and any Steam or crash-reporter window title that is up. It reads windows and never clicks one: never press Repair.
+- **Nothing lasting.** No scheduled task, service, registry value, file, firewall or network change; it reads with `reg
+  query`, `tasklist`, `whoami` and `quser`, and starts nothing but that exe.
+- **Who calls it.** A person's orchestrator, through `ops_worker` action `steam_start` with `machine` and one of that
+  person's own open requests in `work_ids` (docs/ops-worker.md). The daemon offers it in its hello (`steamStart`).
+
+**Self-healing.** Before the players broker starts a player on a Windows PC (`players/launch`: every players run and pair
+run), the daemon checks Steam. Installed but not running, it starts it as above and waits up to 45 s, inside the game
+repo's 120 s broker wait. The check runs before the broker's queue and its `players/` write mark, so a Steam wait
+holds up no other sandbox's install or launch. One start runs at a time: a launch that finds one under way (a person's,
+or another launch's) waits for it at most 45 s and spends no try; only the launch that began a start counts its failure. A try that leaves Steam not
+running refuses that launch with a clear error; the next automatic try waits 2, then 10, then 30 minutes, and there are at
+most 4 in 6 hours, until Steam is seen running again or a person starts it. A launch that cannot try (no desktop user,
+Steam not installed, backing off, at the cap) starts the player as before. The daemon log has a line for every try.
+
+Left out, on purpose: clicking or closing any Steam dialog (never press Repair; driving another program's window is
+not safe to do blind); ending a Steam that hangs (it may be updating, or be a person's own Steam); timed runs (a start
+would skew the timing, and solo runs need no Steam); and a watcher that restarts Steam whenever it stops (it would restart
+a Steam a person closed on purpose, on their own PC).
+
 ### Setting up a Windows PC (for its owner)
 
 Once, on the PC, as the user whose desktop the agents should run in. Commands are for an **administrator**
@@ -924,8 +1096,22 @@ Capacity block's "Next ..." lines.
   there and nowhere else, and while every computer it is pinned to is unavailable its state is **Blocked**, "needs
   lothlaptop, which is paused: it is pinned there (...) and starts by itself when one is back" (`pinnedAway`,
   `shared/workState.ts`). That wait is never a question to a person; `decide_work pin none` lifts the pin.
+- **A check-in nothing can deliver is said, then resumed (w6768).** A worker's own `wake_me` that comes due while its
+  worker is gone (removed with a deleted sandbox) or its computer is away past the grace is reported by the Waker
+  (`onLost`, after its last retry) and recorded on the request (`WorkItem.lostCheckIn`): it reads **Stalled**, "its
+  check-in at 09:45Z is due, and worker e41a69e8 is gone", and the dispatcher is told once. Unless another worker on
+  the request carries it (mid-turn, its own check-in, a CI wait or a job), `moveAwayWork` then resumes it each minute it
+  can (`resumeLost`): a stopped worker on an away computer is moved as above with the check-in's note as its message, and
+  a gone worker is replaced by a fresh worker where the work fits (its pin kept, placed as `start_agent` places it: its
+  workflows push, Live view, player build or timed run), its prompt leading with the note and its handover saying it
+  was restarted; a stopped worker whose computer is here (back before a move found room, or its wake refused at the
+  agent limit) is woken again where it is with the note, once (w6774), unless its request's gate holds its resumes (the
+  gate's own resume wakes it then) or a message already waits for it (w6782). A start that fails or finds no room, or a wake
+  refused, is tried again after 10 min, and a `start_agent` and FF Factory's own start see each other's (`startUnderWay`). Its next turn or a new worker on the request ends it.
+  `lostCheckIns` (set_app_config, owner-only, read live) is `"on"` (unset) or `"warn"`, the recovery switch that only
+  shows Stalled and tells the dispatcher. Since w6768, deleting a sandbox no longer removes the workers that released it.
 
-Tests: `server/w4870AwayMachines.test.ts`, `server/w2544AwayMachines.test.ts`.
+Tests: `server/w4870AwayMachines.test.ts`, `server/w2544AwayMachines.test.ts`, `server/w6768LostCheckIn.test.ts`.
 
 ## Work that draws a window
 
@@ -1260,6 +1446,17 @@ portal (`unity` and `switch_branch` with a machine alone are refused, and the da
     waits for it.
   A busy holder is still pre-empted by the queue's own turn limit when an equal or higher-priority waiter waits (w1832),
   and keeps the lock while only lower-priority work waits (w1860).
+  **An exclusive ticket never pre-empts higher-priority work** (w6850, lothsahn): it waits for a running build, Unity slot
+  run or player of a higher priority to end instead of stopping it, and an urgent job queued behind a lower-priority
+  exclusive ticket goes first (priority first, then arrival); equal or lower priority keeps the rules above. Each ticket's
+  priority is its worker's in `priorities.json` (`Agents.benchPriorities`): since w6850 the top of the open requests its
+  current turn serves (`servedBy`, shared/workState.ts: the request it was last sent, and any linked after), not of every
+  request it holds; with none of those open, the top of all it holds. On LothDesktop on 2026-11-27 worker 7755bd22 held
+  w6814 (high) and w6778 (urgent, done in substance), so w6814's timed tickets ran as urgent and its exclusive turn
+  stopped the urgent pair run w6535's build twice (20:23Z, 21:18Z). The daemon's turn ranks a build by the session that
+  started it as well as by the workers placed in its sandbox (docs/unity-lifecycle.md, "The exclusive turn"). Only a
+  worker's turn is ranked so: a person's turn (w1894) and a turn with no worker session (a person's own timed run) still
+  close every worker's editor and ask their players to quit, whatever their priority (w6856's review).
 
   **A person stops a worker's bench ticket** (w3730, lothsahn, 2026-11-08: "Make sure that this situation can never happen
   again… get it fixed"). Two ways in, one path (`server/benchStop.ts` `BenchStops.stop`):
@@ -1868,8 +2065,9 @@ functionality needed"), it takes one named operation and nothing else:
    (`tNNNNNNNN/info.json`, `granted`, `bench.lock/owner`), held by the daemon's own process: a play-only machine has no checkout
    or python for `bench_queue.py`, so the bench row and `readBenchLock` show it like any other ticket. Each leg is the game
    repo's `scripts/bench/probe_ab_win.sh` leg with its fixed arguments (`legArgs`: solo, the save, the perf probe after the
-   settle, quit after the dwell). Before a leg it waits up to 2 minutes for the rest of the machine to drop below 25% CPU, and
-   it samples the CPU every 2 s during the leg. A leg that runs past its bound is ended. A leg during which a person used the
+   settle, quit after the dwell, and vsync and the frame cap held off through `-ffFeelProbe -ffFeelVsync 0 -ffFeelFps -1` as
+   probe_ab_win.sh does unless CAPPED=1, w6744; a variant that passes its own `-ffFeelVsync 1` measures capped).
+   Before a leg it waits up to 2 minutes for the rest of the machine to drop below 25% CPU, and it samples the CPU every 2 s during the leg. A leg that runs past its bound is ended. A leg during which a person used the
    computer (the tray's last input) carries a note. The legs run in probe_ab_win.sh's order, flipped on even rounds. The daemon's
    own clean-up waits while a run plays.
 3. **The logs come back** as one `timed-<run>.tar.gz` (ustar, gzipped) in probe_ab_win.sh's layout
@@ -3045,6 +3243,40 @@ LothDesktop and Beast, not just when BEAST is full").
     computers sized by RAM and by their editor limit (biscuit's is 1). Should "frees no sandbox" lines show urgent work
     waiting with nothing reclaimable, that is the measurement to decide it on.
   - Tests: `server/w3507PriorityReclaim.test.ts`.
+- **A machine exclusion cites a live reason** (w6687, lothsahn: "machine exclusions must cite a live hold and expire with
+  it"). For over a day every built-player job was kept off BEAST by "No game player on BEAST (crash hold)", copied from
+  brief to brief and into request_pair (`avoid: ["beast"]`), after the one real crash hold (2026-11-26 18:39Z) had cleared
+  16 minutes after it was set (w6685). Each minute the blocker watch (`Orchestrators.auditExclusions`,
+  `server/exclusionAudit.ts`) judges a pair run's `avoid` before its legs start, a machine pin, and a Queued request's
+  `needs` (every computer it leaves out, offline ones included). A machine stays out only for: a live crash hold of the
+  request itself or of the request its pair run is for (w6754; another request's hold is not a reason), a hold, pause,
+  drain or offline state (a machine hold; a build's or a person's game's hold is a machine hold, and only a key config
+  holds is `config`), a config `placement.avoid` or `placement.hold` key, a capability (a Mac for a run with a client,
+  w3697; no players; no timed runs for a timed run; Medium integrity for a pre-w5297 player), a computer where a leg of
+  the run a retry replaces failed (`WorkPair.failedOn`, set by the server only, w2041), a pin on the machine the work is
+  about (its title or brief names it, not as one to avoid) or a pin its worker set with timed_place, or a person's words
+  (a `pin_words` pin, the request's or its parent's constraints, a person's note). Needs that only repeat the request's
+  pin are not judged again.
+  - **Stage 1, warn-only** (lothsahn's lockout rule): an exclusion with none of these gets one line on its request,
+    `w6687 warn-only, nothing dropped: enforcing would drop <machine> from <its pair avoid | its pin | its queue needs>:
+    ...`, once per change (a cleared crash hold it was kept for says so), and the same line in the portal journal as
+    `[w6687 exclusions]`. Nothing is dropped or re-queued. A line is not written again after a restart (the request's
+    log already holds it, or its `exclusionsLogged` marks do, however long the log has grown: w6758) or when a computer
+    drops off and comes back (w6754).
+  - **Stage 2, config `placement.exclusions`** (w6754): `warn` (the default, stage 1's lines), `enforce` or `off` (no
+    audit). Under `enforce` the audit drops an avoid with no live reason (`w6754 enforced: dropped <machine> from its
+    pair avoid: ...`) or widens a Queued request's needs with the computer, and the room flag in the same minute starts
+    it; request_pair applies no avoid without a reason and its answer says which and why; decide_work queue refuses
+    needs that leave out a computer no reason names (never a pair run's: its Steam and cross-OS needs are not facts the
+    audit has, w6758). A pin is only ever logged, even under enforce (`w6754 enforce, pins are only logged, ...`); widened
+    needs say `added <machine> to its queue needs`. A pair-run retry filed before w6754 has no `failedOn`: the server's own
+    cite `an earlier leg of <the run it retries> failed there (w2041)` stands for it (w6758). Every fence, the Mac
+    multiplayer-client guard and Ben's m5 hold on game players stay as they are: none of them is an exclusion here.
+    Turning `enforce` on is lothsahn's switch.
+  - request_pair's `avoid_why` is kept beside each avoided machine (`WorkPair.avoidWhy`) and shown in the line; it is
+    never itself a reason. The capacity block carries `Crash holds now (w3740, the live list ...)`, so the dispatcher
+    reads holds from the live list and nowhere else.
+  - Tests: `server/w6687ExclusionAudit.test.ts`, `server/w6754ExclusionEnforce.test.ts`.
 - **The numbers are judgments**: 85% RAM (BEAST at 86% was overloaded, LothDesktop at 47% had room; one more editor
   takes 8-12 GB, about 15% of 64 GB) and the 10-point margin (one agent of ten slots, or about 6 GB of 64). Live agents
   count, not only mid-turn ones, because an idle agent's process holds its memory too (docs/orchestrators.md, "Agent

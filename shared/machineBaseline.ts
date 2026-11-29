@@ -48,6 +48,8 @@ export const FEATURE_KEYS = [
   'sharedLock',
   'hostRestage',
   'liveRunGuard',
+  'readLog',
+  'slotFence',
   'editorGitPackages',
   'longRuns',
   'sandboxCacheTrim',
@@ -61,13 +63,13 @@ export const FEATURE_KEYS = [
  * tokenFile, root, repoPath, claude, appDir, unityEditorRoot, unityPath, tempDir, maxEventsFile, unityMcpServer,
  * previousPortalUrl, relocatedAt, configFile, unitySlotsDir, slotQueueDir. Sizing and timing: maxSessions, sandboxes,
  * sandboxIdleStopMinutes, sessionSweep, cleanup. One machine's own: hostGuard (the portal host's guard), voice (a GPU
- * machine's), updateOrigin (tests only).
+ * machine's), ownRunners (its own CI runner folders, w6853), updateOrigin (tests only).
  */
 export const NON_FEATURE_KEYS = [
   'env', 'extraRoots', 'portalUrl', 'id', 'token', 'tokenFile', 'root', 'repoPath', 'claude', 'appDir', 'unityEditorRoot',
   'unityPath', 'tempDir', 'maxEventsFile', 'unityMcpServer', 'previousPortalUrl', 'relocatedAt', 'configFile',
   'unitySlotsDir', 'slotQueueDir', 'maxSessions', 'sandboxes', 'sandboxIdleStopMinutes', 'sessionSweep', 'cleanup',
-  'hostGuard', 'voice', 'updateOrigin',
+  'hostGuard', 'voice', 'ownRunners', 'updateOrigin',
 ] as const;
 
 /** Feature keys whose value is sizing (sandboxCacheTrim's kept builds and GB): compared only as on, off or unset. */

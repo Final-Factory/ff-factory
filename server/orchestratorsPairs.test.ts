@@ -241,6 +241,7 @@ test('w2041: w1976 as it happened: a retry of a spent pair run cancels it and fi
   assert.deepEqual(n.sessionIds, [], 'fresh legs: none of the old run carries over');
   assert.equal(n.pair!.retryOf, first);
   assert.deepEqual(n.pair!.avoid, ['lothlaptop'], 'the offline client computer; the host computer pc is fine');
+  assert.deepEqual(n.pair!.failedOn, ['lothlaptop'], 'w6758: the server records where the leg failed, the audit\'s reason to keep it off (w6754)');
   assert.match(n.constraints ?? '', /not on lothlaptop$/);
   assert.match(n.brief, new RegExp(`This is a retry of ${first}.*no leg goes on lothlaptop`));
   assert.match(unfitWhy(n, 'lothlaptop', undefined) ?? '', /^lothlaptop is where an earlier leg of this pair run failed/);
@@ -386,10 +387,15 @@ test('w4596: request_pair legs 1 files a pair run of 1 leg that no Mac takes, an
 test('w4618: request_pair without legs files one leg on the default lab, and two when it names a reason to need computers at once (cross_os, steam, timed, split, a pair lab, pair_relay); a count passed outright stands', async (t) => {
   const env = await twoComputers(t);
   const { store } = env;
+  // w6852: the ledger's status question, 3 s after each worker's first turn ends without its request's status, is a turn of
+  // that worker's in pc/alpha: a stall on a loaded BEAST let w4571's land as w4707's worker started there, refused as the
+  // sandbox was busy (as w5915 in orchestratorsGates.test.ts). This test is about request_pair, not the question.
+  env.agents.orchestrators.statusAskDelayMs = 3_600_000;
   const ids = ['w4571', 'w4701', 'w4702', 'w4703', 'w4704', 'w4705', 'w4706', 'w4707', 'w4708'];
   putRequests(store, ids.map((id) => ({ id, by: BEN, status: 'active' as const })));
   const file = async (id: string, extra: Record<string, unknown>) => {
-    const a = await startedFor(env, id);
+    // w6852: its first turn given a minute (5 s by default): a stall on a loaded BEAST outran 5 s; the turn is what it waits for.
+    const a = await startedFor(env, id, {}, 60_000);
     const out = String(await a.h.request_pair!({ what: `MP scenarios for ${id}`, brief: 'Play MP-station-drive-join host + client with ffnightly.py run on the default lab; pass: 0 diverged.', ...extra }));
     const p = /^Filed (w\d+)/.exec(out);
     assert.ok(p, out);
@@ -1120,6 +1126,77 @@ test('w6451: the queue re-check forgets runs that are no longer queued and marke
   await agents.recheckLegacyPairs(t0 + 60_000);
   assert.deepEqual([...map.keys()], [], 'a closed run is dropped');
   assert.deepEqual(asked, ['ac80d7b0']);
+});
+
+// w6680 (for lothsahn): w6678, a pair run of A at the pre-1.0 tip dc4643b4c2 and B at PR #4463's head 718a14689a, kept its
+// pre-w5297 mark because its legacy_data named dc4643b4c2 and only the pair's commit 718a14689a was read; both carry the
+// FF_GAME_DATA_DIR backport (w6679), so the run waited for a Medium-integrity computer none had. The mark and words are w6678's.
+const W6680_A = 'dc4643b4c204739e37b9cb024446053598441c7f';
+const W6680_B = '718a14689a4e05d4b23f391f9bddd5e4e45db3e4';
+const W6680_MARK = 'run A is a pre-1.0 player at dc4643b4c2 (0.50.0.120), which predates w5297; its legacy_data names commit dc4643b4c2, but FF Factory checked only 718a14689a for the FF_GAME_DATA_DIR backport, so the mark stays (w6235)';
+const W6680_BRIEF = `For w6673: the pre-1.0 port. A) origin/pre-1.0 at ${W6680_A}, without the fix. B) the PR head ${W6680_B}, with the fix. Both runs: python scripts/nightly/ffnightly.py run --sha <that commit> --scenarios-from ${W6680_B} --no-retry.`;
+const w6680Reads = (lacks: string[], asked: string[]) => (c: string): Promise<DataDirVerdict> => {
+  asked.push(c);
+  const full = [W6680_A, W6680_B].find((k) => k.startsWith(c));
+  return Promise.resolve(!full ? { reads: false, checked: false, why: `GitHub knows no commit ${c.slice(0, 10)}` }
+    : lacks.includes(full) ? { reads: false, checked: true, why: `Assets/Scripts/FFCore/GameData/GameDataPaths.cs at ${full.slice(0, 10)} does not read FF_GAME_DATA_DIR: it predates the backport (game PR #4357; w6189)` }
+    : { reads: true, commit: full });
+};
+const w6680Run = (id: string) => ({ id, by: LOTH, status: 'queued' as const, queuedFor: { at: T0 }, title: 'Pair run for w6673: MP-W6673-guardian-midfight-join, red on pre-1.0 vs green on PR #4463', brief: `${W6680_BRIEF}\n\nFF Factory filed this for worker d2f77c4f on w6673 (w1945, request_pair): a pair run of 1 leg.`, pair: { legs: 1, legacyData: W6680_MARK, commit: W6680_B } });
+
+test('w6680: the queue re-check and start_agent read every player commit of a two-commit pair, and clear it when both have the backport', async (t) => {
+  const env = await setupOnMachine(t);
+  const { store, agents, dispatcher, call, machines } = env;
+  const asked: string[] = [];
+  agents.gameDataDirAt = w6680Reads([], asked);
+  putRequests(store, [w6680Run('w6678'), w6680Run('w6681')]);
+  // w6678 queued with the stale mark: the minute re-check reads dc4643b4c2 as well as the pair's own 718a14689a, and clears it.
+  assert.deepEqual(await agents.recheckLegacyPairs(Date.parse(T0)), ['w6678', 'w6681']);
+  const w = store.work.get('w6678')!;
+  assert.equal(w.pair?.legacyData, undefined);
+  assert.match(w.pair?.dataDirChecked ?? '', /^its players at 718a14689a and dc4643b4c2 all read FF_GAME_DATA_DIR/);
+  assert.ok(w.log.some((l) => /the queue re-check: its players at 718a14689a and dc4643b4c2 all read FF_GAME_DATA_DIR/.test(l)), w.log.join('\n'));
+  assert.ok(asked.some((c) => W6680_A.startsWith(c)), `the non-head commit was read: ${asked.join(', ')}`);
+  // Placement then lets its leg on a fenced (Low-integrity) Windows sandbox; start_agent agrees on a fresh marked copy.
+  assert.equal(unfitWhy(w, 'pc', { pc: { platform: 'win32', fence: 'on', agentIntegrity: 'low' } }), undefined);
+  for (const id of ['w6678', 'w6681']) store.work.get(id)!.status = 'done';
+  putRequests(store, [w6680Run('w6682')]);
+  machines.update('pc', { platform: 'win32', fence: { state: 'on', kind: 'low', agentIntegrity: 'low' } });
+  const r = await call(dispatcher().info, 'start_agent', { work_id: 'w6682', prompt: 'Run the pair.', title: 'pair', sandbox: 'pc/alpha' });
+  assert.equal(r.isError, false, r.text);
+  assert.equal(store.work.get('w6682')!.pair?.legacyData, undefined);
+});
+
+test('w6680: a two-commit pair where one commit lacks the backport keeps the mark at the re-check, start_agent and request_pair', async (t) => {
+  const env = await setupOnMachine(t);
+  const { store, agents, dispatcher, call, machines } = env;
+  agentsRoom(agents, []);
+  const asked: string[] = [];
+  agents.gameDataDirAt = w6680Reads([W6680_A], asked);
+  putRequests(store, [w6680Run('w6683'), w6680Run('w6684'), { id: 'w6685', by: LOTH }]);
+  assert.deepEqual(await agents.recheckLegacyPairs(Date.parse(T0)), []);
+  assert.equal(store.work.get('w6683')!.pair?.legacyData, W6680_MARK, 'the head reads it, but A does not: the mark stays');
+  assert.ok(asked.some((c) => W6680_A.startsWith(c)), `A was read: ${asked.join(', ')}`);
+  machines.update('pc', { platform: 'win32', fence: { state: 'on', kind: 'low', agentIntegrity: 'low' } });
+  const r = await call(dispatcher().info, 'start_agent', { work_id: 'w6684', prompt: 'Run the pair.', title: 'pair', sandbox: 'pc/alpha' });
+  assert.equal(r.isError, true);
+  assert.match(r.text, /leg 1 \(the host\) on pc\/alpha: pc: its sandbox agents were measured at Low integrity/);
+  const s = await startedFor(env, 'w6685');
+  const before = store.work.size;
+  await assert.rejects(
+    async () => s.h.request_pair!({ what: 'MP-W6673-guardian-midfight-join, red on pre-1.0 vs green on PR #4463', brief: W6680_BRIEF, commit: W6680_B, legacy_data: 'run A is a pre-1.0 player at dc4643b4c2 (0.50.0.120), which predates w5297' }),
+    /^Error: Nothing filed: no computer fits a pair run of a pre-w5297 player \(run A is .*GameDataPaths\.cs at dc4643b4c2 does not read FF_GAME_DATA_DIR.*one of the 2 player commits the run names \(718a14689a, dc4643b4c2\)/,
+  );
+  assert.equal(store.work.size, before, 'nothing filed');
+  // Both with the backport: request_pair files it unmarked, naming both commits (the queued copies dropped first, since a
+  // pair run of the same PR and commit answers a new filing).
+  for (const id of ['w6683', 'w6684']) store.work.delete(id);
+  agents.gameDataDirAt = w6680Reads([], asked);
+  const out = String(await s.h.request_pair!({ what: 'MP-W6673-guardian-midfight-join, red on pre-1.0 vs green on PR #4463', brief: W6680_BRIEF, commit: W6680_B, legacy_data: 'run A is a pre-1.0 player at dc4643b4c2 (0.50.0.120), which predates w5297' }));
+  const p = store.work.get(/^Filed (w\d+)/.exec(out)?.[1] ?? '')!;
+  assert.ok(p, out);
+  assert.equal(p.pair?.legacyData, undefined);
+  assert.match(out, /Not a pre-w5297 run: its players at 718a14689a and dc4643b4c2 all read FF_GAME_DATA_DIR/);
 });
 
 test('w6451: pairAskWords keeps the worker\'s own words of a filed pair run', () => {

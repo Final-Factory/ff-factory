@@ -3,6 +3,7 @@ import { baselineDrift, daemonNodePinLine, driftLine, portalSettings } from '../
 import { deployLead, deployStayNote, deployWaitLine } from './deployResume.ts';
 import { describePortalPin } from '../machine/portalPin.ts';
 import { crashHoldMark } from './crashHolds.ts';
+import { crashHoldsLine, liveCrashHoldList } from './exclusionAudit.ts';
 import { untimedText } from '../shared/benchGlance.ts';
 import { modelChoices, workerModelChoice } from './workerModel.ts';
 import path from 'node:path';
@@ -40,7 +41,8 @@ import { statusLinesIn, stillOpenIn } from './ledgerRules.ts';
 import { inlineReviewMedia, MEDIA_FILE, outsideReview, publishedCopy, reviewRootOf } from './reviewMedia.ts';
 import { visualAskCheck } from './visualAsk.ts';
 import { ciPushHold } from './savePushHold.ts';
-import { BLOCKER_KIND_HELP, conflictText, FULL_SHA, gateSetter, gatesName, gatesOf, isWith, latestWorker, newestFirst, offSince, onRequest, prLabel, prRefOf, type PrHealth } from '../shared/blockers.ts';
+import { lostLine, lostStands, type LostCheckIn } from '../shared/lostCheckIn.ts';
+import { BLOCKER_KIND_HELP, conflictText, FULL_SHA, gateSetter, gatesName, gatesOf, isWith, othersGates, latestWorker, newestFirst, offSince, onRequest, prLabel, prRefOf, type PrHealth } from '../shared/blockers.ts';
 import { isSamePerson, personForWork, poolOwnerOf, tokenPersonForWork, vaultContext, withPool } from './vault.ts';
 import { ghRunner, githubFromVault, githubPersonOf, githubTokens } from './githubTokens.ts';
 import { clashLine, expectedFiles, type FfuClash, ffuStartClashes, FfuPrReads, peerFilesNote, sharedFilesNote } from './ffuOverlap.ts';
@@ -133,7 +135,7 @@ import { RELEASE_RULES } from './releaseLanes.ts';
 import { canPushWorkflows, changesWorkflows, ghBriefLine, ghLoginLabel, ghMachineLine } from '../shared/ghLogin.ts';
 import { steamLabel, steamLacks } from '../shared/steam.ts';
 import { desktopLabel, desktopLacks, linuxLockWarn, needsWindow, pairDrivesMenus, saysNone, screenUnlockAskProblem, windowLacks } from '../shared/desktop.ts';
-import { dataDirClearedText, gameCommitAt, otherPlayerInWords, pairAskWords, gameDataDirAt, type CommitVerdict, type DataDirVerdict } from './gameDataDir.ts';
+import { dataDirClearedText, gameCommitAt, pairAskWords, pairDataDirAt, gameDataDirAt, type CommitVerdict, type DataDirVerdict, type PairDataDirVerdict } from './gameDataDir.ts';
 import { FACTORY_BRANCH_PREFIX, sandboxBranchFor, sourceTag, workerRules } from './intakeRules.ts';
 import { DEV_LIMITS, buildSubmit } from './providerProtocol.ts';
 import { TITLE_HELP, TITLE_MAX, jobTitle } from './jobTitle.ts';
@@ -725,6 +727,16 @@ export function movedText(q: Pick<QueuedSend, 'text' | 'attachments'>): string {
 /** A sandbox made ready for new work (w5278): the note and branch known now, and the slow part, if any, to run. */
 type SandboxPlan = { note: string; branch?: string; run?: () => Promise<{ note: string; branch?: string }> };
 
+/**
+ * A worker's bench priority (w1628, w6850): the top priority of the open requests its current turn serves (`served`,
+ * shared/workState.ts servedBy), else of all the open requests it holds. A request it set aside or finished in substance
+ * no longer lends its priority to the timed runs of the request it is on.
+ */
+export function benchTopPriority(open: readonly WorkItem[], served: ReadonlySet<string>): WorkPriority {
+  const now = open.filter((w) => served.has(w.id));
+  return (now.length ? now : open).reduce((a, w) => (priorityIndex(w.priority) > priorityIndex(a) ? w.priority : a), 'low' as WorkPriority);
+}
+
 export class Agents {
   private readonly cfg: Config;
   private readonly store: Store;
@@ -997,6 +1009,13 @@ export class Agents {
     sessions.turnModel = (info, from, text, opens) => turnModels.pick(info, from, text, opens);
     // What each agent waits on between turns (w475): its wake_me and a queued message, on its session for the page.
     this.waker.onChange = () => this.syncWaiting();
+    // w6768: a due check-in nothing can deliver (its worker gone, its computer away past the grace) is said on its requests.
+    this.waker.onLost = (sid, wake, why) => void this.lostCheckIn(sid, wake, why);
+    this.waker.awayOf = (sid) => {
+      const i = this.store.sessions.get(sid);
+      const a = i?.machineId ? this.longAwayOf(i.machineId) : undefined;
+      return a ? `is on ${a.line}` : undefined;
+    };
     sessions.onQueueChange = () => this.syncWaiting();
     const reap = setInterval(() => this.reapIdle(), REAP_EVERY_MS);
     reap.unref?.();
@@ -1142,6 +1161,7 @@ export class Agents {
       path.join(cfg.dataDir, 'timers.json'),
     );
     this.orchestrators = new Orchestrators({
+      workLive: () => this.workLive(),
       holdMachine: (a, by, workId) => this.holdMachine(a, by, workId),
       holdReadback: (machine) => this.holdReadbackOf(machine),
       spendHoldAsk: (workId) => this.spendHoldAskIfInForce(workId),
@@ -1151,6 +1171,7 @@ export class Agents {
       identity,
       options: this.orchestratorOptions,
       places: () => ({ machines: machines.list() }),
+      exclusionFacts: () => ({ crashHolds: liveCrashHoldList(this.store.work.values()), prefs: this.placement(), config: this.cfg.placement ?? {}, computers: this.places() }),
       recentCommits: () => this.recentCommits,
       room: () => this.roomNow(),
       roomFacts: () => this.roomFacts(),
@@ -2343,17 +2364,16 @@ export class Agents {
    * w6189: the data-folder verdict for a request_pair call that its words or legacy_data would mark pre-w5297, or undefined
    * when nothing would mark it (no GitHub call) or no commit is known (filePair then keeps the refusal and says so).
    */
-  private async pairDataDir(a: Record<string, unknown>, player: PairPlayer | undefined): Promise<DataDirVerdict | undefined> {
+  private async pairDataDir(a: Record<string, unknown>, player: PairPlayer | undefined): Promise<PairDataDirVerdict | undefined> {
     const said = typeof a.legacy_data === 'string' ? a.legacy_data.trim() : '';
     if (saysNone(said)) return undefined;
-    if (!said && !mentionsLegacyPlayer(typeof a.what === 'string' ? a.what : '', typeof a.brief === 'string' ? a.brief : '')) return undefined;
+    const what = typeof a.what === 'string' ? a.what : '';
+    const brief = typeof a.brief === 'string' ? a.brief : '';
+    if (!said && !mentionsLegacyPlayer(what, brief)) return undefined;
     const commit = (typeof a.commit === 'string' ? a.commit.trim().toLowerCase() : '') || player?.key.slice(0, 40);
     if (!commit || !/^[0-9a-f]{7,40}$/.test(commit)) return undefined;
-    try {
-      return await this.gameDataDirAt(commit);
-    } catch (e) {
-      return { reads: false, checked: false, why: `FF Factory could not check ${commit.slice(0, 10)} for the FF_GAME_DATA_DIR backport (${clip((e as Error).message, 160)}; w6189)` };
-    }
+    // w6680: every player commit the run names (its A/B shas, legacy_data's), not only `commit`.
+    return pairDataDirAt(this.gameDataDirAt, commit, said, what, brief, { readFirst: true });
   }
 
   /**
@@ -2366,13 +2386,14 @@ export class Agents {
     if (!w.pair?.legacyData || !commit) return false;
     // w6451: the run's own what and brief too, for a run marked from them before request_pair kept their reason in the mark.
     const own = pairAskWords(w);
-    if (otherPlayerInWords(commit, w.pair.legacyData, own.what, own.brief)) return false;
-    const v = await this.gameDataDirAt(commit).catch((): undefined => undefined);
-    if (!v?.reads || !sameCommit(v.commit, commit)) return false;
+    // w6680: every player commit the run names is read (w6678: A at dc4643b4c2, B at 718a14689a, and only the second was);
+    // the mark goes only when each one reads FF_GAME_DATA_DIR, and any build named without a commit keeps it.
+    const v = await pairDataDirAt(this.gameDataDirAt, commit, w.pair.legacyData, own.what, own.brief);
+    if (!v.reads || !sameCommit(v.commit, commit)) return false;
     // The read awaited GitHub: act on the request as it is now, and only while it is still marked for that same commit.
     const now = this.store.work.get(w.id) ?? w;
     if (!now.pair?.legacyData || now.pair.commit !== commit) return false;
-    const cleared = dataDirClearedText(v.commit);
+    const cleared = dataDirClearedText(v.commit, v.commits.slice(1));
     const { legacyData: was, ...rest } = now.pair;
     now.pair = { ...rest, dataDirChecked: cleared };
     now.log = [...now.log, logLine(new Date(), `${by}: ${cleared}; it was marked "${clip(was ?? '', 120)}"`)].slice(-40);
@@ -2428,6 +2449,7 @@ export class Agents {
       ...(typeof a.request === 'string' && a.request.trim() ? { request: a.request } : {}),
       ...(a.retry === true ? { retry: true } : {}),
       ...(Array.isArray(a.avoid) ? { avoid: a.avoid.filter((x): x is string => typeof x === 'string').slice(0, 6) } : {}),
+      ...(typeof a.avoid_why === 'string' && a.avoid_why.trim() ? { avoid_why: a.avoid_why } : {}),
       ...(typeof a.pr === 'string' && a.pr.trim() ? { pr: a.pr } : {}),
       ...(typeof a.commit === 'string' && a.commit.trim() ? { commit: a.commit } : {}),
       ...(player ? { player } : {}),
@@ -4472,7 +4494,6 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const entry = { to: d.move.to, texts: [movedText(q)], sends: [q] };
     this.roomMoving.set(info.id, entry);
     const waited = Math.round((now - (Date.parse(q.at) || now)) / 1000);
-    this.warnOutranked('room move', info, reqs, d.move.to);
     console.log(`room move: worker ${info.id} on ${info.machineId}/${info.machineSandbox} (${reqs.map((w) => w.id).join(', ')}) moves to ${d.move.to} ${waited} s after its message was queued: ${hold}; ${d.move.why}`);
     this.unmemoized(() => void this.track(this.moveForRoom(info, reqs, d.move.to, d.move.why, hold, entry, q).finally(() => this.roomMoving.delete(info.id))));
     return true;
@@ -4550,6 +4571,78 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
   }
 
   /**
+   * w6768: a worker's due check-in that nothing can deliver (Waker.onLost): its worker is gone (removed with a deleted sandbox:
+   * w6370's e41a69e8), or its computer is away past the grace and its wake was refused (w6484's 69908625 on BEAST). Each open
+   * request it is on carries it (WorkItem.lostCheckIn), so its live state is Stalled with the reason; its log and the server
+   * log say what the automatic move would do, and the dispatcher is told once to start or move it: the recovery needs nobody
+   * at a machine. Warn-only: nothing moves yet (lothsahn's lockout rule: turning the move on is its own PR). Returns the
+   * requests it was recorded on.
+   */
+  lostCheckIn(sessionId: string, wake: { at: number; note: string }, why: string, now = Date.now()): string[] {
+    const due = new Date(wake.at).toISOString();
+    const reqs = [...this.store.work.values()].filter((w) => isOpen(w) && w.sessionIds.includes(sessionId) && onRequest(w, sessionId));
+    const gone = !this.store.sessions.has(sessionId);
+    const done: string[] = [];
+    for (const w of reqs) {
+      if (w.lostCheckIn?.worker === sessionId && w.lostCheckIn.due === due) continue;
+      if (w.done?.[sessionId]) continue; // its worker reported done on it: nothing of it waits on that check-in
+      // Review w6771 (B1): another worker on it that is at work or comes back by itself (its own check-in, a job between
+      // turns) carries it: no Stalled, and no second worker started beside it. Logged only.
+      const other = this.carrierOf(w, sessionId, now);
+      if (other) {
+        console.log(`lost check-in: ${w.id}: ${lostLine({ worker: sessionId, due, why })}, but ${other} carries it (w6768): nothing to do`);
+        continue;
+      }
+      const turns: Record<string, number> = {};
+      for (const id of w.sessionIds) {
+        const s = onRequest(w, id) ? this.store.sessions.get(id) : undefined;
+        if (s) turns[s.id] = s.turns;
+      }
+      const l: LostCheckIn = { worker: sessionId, due, note: wake.note.slice(0, 2000), why, seen: new Date(now).toISOString(), turns, ids: [...w.sessionIds] };
+      // w6774 (review w6773, nit 2): the route named is the one resumeLost takes: a fresh worker for one gone, a move off a
+      // computer away past the grace, else its worker woken again where it is (a wake refused at the agent limit, say).
+      const machine = gone ? undefined : this.store.sessions.get(sessionId)?.machineId;
+      const route: 'fresh' | 'move' | 'again' = gone ? 'fresh' : machine && this.longAwayOf(machine, now) ? 'move' : 'again';
+      // w6782 (review w6777, N2): a request whose gate holds its worker's resumes (gateHolds) is not woken in place: its
+      // gate's own resume wakes the worker when it clears.
+      const held = route === 'again' && this.gateHolds(w, sessionId) ? gatesName(gatesOf(w), now) : undefined;
+      const would = held ? `leave its worker ${sessionId} to the resume of its gate (${held}), which wakes it when that clears` : { fresh: "start a fresh worker for it where it fits, with the check-in's note", move: `move it to a computer with room with the check-in's note, as a stopped worker's work is moved off an away computer (w2544)`, again: `wake its worker ${sessionId} again where it is with the check-in's note, or move it if its computer stays away past the grace` }[route];
+      const on = (this.cfg.lostCheckIns ?? 'on') === 'on';
+      const line = on ? `${lostLine(l)} (w6768): FF Factory will ${would}${held ? '' : ' once it can'}` : `${lostLine(l)}: nothing resumes it (w6768); lostCheckIns is "warn", so nothing moves: "on" would ${would}`;
+      console.warn(`lost check-in: ${w.id}: ${line}`);
+      this.orchestrators.ledgerEdit(w.id, line, (x) => {
+        x.lostCheckIn = l;
+      });
+      const how = { fresh: 'start a worker for it with start_agent (an agent slot is enough unless its brief needs more)', move: `stop_agent its worker ${sessionId} with move_to a computer with room`, again: `message_agent its worker ${sessionId}` }[route];
+      const act = held && on
+        ? `FF Factory does not wake its worker ${sessionId} in place: ${w.id} is held on ${held}, whose resume wakes it when that clears (lostCheckIns "on"). Only if it still reads Stalled once that clears, ${how}, passing its note: "${l.note.slice(0, 600) || '(none)'}".`
+        : on
+        ? `FF Factory ${{ fresh: 'starts a fresh worker for it', move: 'moves it off that computer', again: `wakes its worker ${sessionId} again where it is` }[route]} by itself, with the check-in's note, ${route === 'again' ? 'as soon as it can be woken' : 'as soon as a computer has room'} (lostCheckIns "on"). Only if it still reads Stalled for this in 15 min, ${how}, passing its note: "${l.note.slice(0, 600) || '(none)'}".`
+        : `${how[0].toUpperCase()}${how.slice(1)}, passing its note: "${l.note.slice(0, 600) || '(none)'}".`;
+      this.orchestrators.toDispatcher(
+        `[ledger] LOST CHECK-IN (w6768): ${w.id} "${w.title.slice(0, 80)}" (${names(w.requesters)}, ${w.priority}): ${lostLine(l)}. ${act} Said once.`,
+        w.requesters[0],
+      );
+      done.push(w.id);
+    }
+    return done;
+  }
+
+  /** w6768: another worker on `w` than `lost` that is at work or comes back by itself (its own check-in, a job): "worker X ...". */
+  private carrierOf(w: WorkItem, lost: string, now: number): string | undefined {
+    for (const id of w.sessionIds) {
+      if (id === lost || !onRequest(w, id) || w.done?.[id]) continue;
+      const s = this.store.sessions.get(id);
+      if (!s) continue;
+      if (isMidTurn(s)) return `worker ${id} (at work)`;
+      if (this.waker.pending(id)) return `worker ${id} (its own check-in)`;
+      const a = agentState(s, undefined, now);
+      if ((a.state === 'between_turns' && a.kind !== 'queued') || a.resumes?.startsWith('check-in')) return `worker ${id} (${a.resumes ?? 'between turns'})`;
+    }
+    return undefined;
+  }
+
+  /**
    * Whether computer `id` has been away (offline or paused) past the grace (w2544, server/machineAway.ts): FF Factory's blip
    * window, timing.unavailableIdleMinutes (5 min by default). Undefined while it runs or its drop is a blip.
    */
@@ -4568,7 +4661,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
    * started again whole. Returns true when a move started, a string when it waits as it is (the reason), undefined when
    * nothing applies.
    */
-  private moveAway(info: SessionInfo, a: { away: Away; line: string }, hold: string, q?: QueuedSend): true | string | undefined {
+  private moveAway(info: SessionInfo, a: { away: Away; line: string }, hold: string, q?: QueuedSend, texts?: string[]): true | string | undefined {
     if (this.roomMoving.has(info.id) || this.timedMoving.has(info.id)) return undefined;
     const m = info.machineId!.toLowerCase();
     const { reqs: all, owned, gone } = this.movableWorkOf(info);
@@ -4590,8 +4683,8 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       this.roomKept.set(info.id, why);
       return 'stay' in d ? stayLine(hold, d.stay) : `${hold}; ${NONE_MARK}: ${d.none}`;
     }
-    this.roomKept.delete(info.id);
     const to = d.move.to;
+    this.roomKept.delete(info.id);
     const sb = this.store.machines.get(m)?.sandboxes?.find((x) => x.id === info.machineSandbox);
     const branch = info.placeReleased?.branch ?? this.branchNow(info);
     const ids = reqs.map((w) => w.id).join(', ');
@@ -4610,9 +4703,8 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       lost: info.placeReleased ? `its sandbox was released before ${m} went away, and its work saved and pushed then` : unpushedText(sb?.git && (!branch || sb.git.branch === branch) ? sb.git : undefined),
       timedLeg: reqs.some((w) => !!w.timedLeg),
     });
-    const entry = { to, texts: q ? [movedText(q)] : [], sends: q ? [q] : [], how: `moved by FF Factory: ${a.line} (w2544)`, lead, reason: `${a.line}, and ${to} has room (w2544)`, away: a.line };
+    const entry = { to, texts: q ? [movedText(q)] : (texts ?? []), sends: q ? [q] : [], how: `moved by FF Factory: ${a.line} (w2544)`, lead, reason: `${a.line}, and ${to} has room (w2544)`, away: a.line };
     this.roomMoving.set(info.id, entry);
-    this.warnOutranked('away move', info, reqs, to);
     console.log(`away move: worker ${info.id} on ${info.machineId}/${info.machineSandbox} (${ids}) moves to ${to}: ${a.line}; ${d.move.why}`);
     this.unmemoized(() => {
       for (const w of reqs) this.orchestrators.dropAwayGates(w, m, a.line);
@@ -4629,9 +4721,14 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
    */
   moveAwayWork(now = Date.now()): [string, string][] {
     const did: [string, string][] = [];
-    const workers = new Map<string, { info: SessionInfo; a: { away: Away; line: string } }>();
+    const workers = new Map<string, { info: SessionInfo; a: { away: Away; line: string }; texts?: string[] }>();
     for (const w of this.store.work.values()) {
       if (!isOpen(w)) continue;
+      if (w.lostCheckIn) {
+        const r = this.resumeLost(w, now);
+        if (r && 'move' in r && !workers.has(r.move.info.id)) workers.set(r.move.info.id, r.move);
+        else if (r && 'did' in r) did.push([w.id, r.did]);
+      }
       if (w.status === 'blocked') {
         for (const g of gatesOf(w)) {
           const sid = g.kind === 'machine' && g.ref ? gateSetter(g) : undefined;
@@ -4644,11 +4741,137 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       }
       if (w.status === 'queued') did.push(...this.unpinAwayNeeds(w, now));
     }
-    for (const { info, a } of workers.values()) {
+    for (const { info, a, texts } of workers.values()) {
       const ids = this.workIdsOf(info);
-      if (this.moveAway(info, a, a.line) === true) for (const id of ids) did.push([id, `moved off ${a.line} (w2544)`]);
+      if (this.moveAway(info, a, a.line, undefined, texts) === true) for (const id of ids) did.push([id, `moved off ${a.line} (w2544)`]);
     }
     return did;
+  }
+
+  /**
+   * w6768: requests whose fresh worker for a lost check-in is starting, and when a start or a wake in place was last tried
+   * without result (tried again after 10 min), and the lost check-ins whose worker was woken again in place (once each).
+   */
+  private readonly lostStarting = new Set<string>();
+  private readonly lostFailed = new Map<string, number>();
+  private readonly lostWoken = new Set<string>();
+
+  /**
+   * w6768, config lostCheckIns "on" (unset; "warn" is the recovery switch): request `w`, whose worker's own check-in came due with
+   * nothing to deliver it (WorkItem.lostCheckIn), resumes elsewhere with the check-in's note. A worker still known, stopped on a
+   * computer away past the grace, is moved as a stopped worker's work is (`move`, for moveAway, w2544: its sandbox's work saved,
+   * the check-in's note its message); a worker that is gone is replaced by a fresh worker where the work fits (startLost); a
+   * worker whose computer is here (back before the move, or the wake refused for another reason) is woken again where it is
+   * (wakeLost, w6774). A lost check-in that no longer stands (a turn since, a new worker) is cleared for good. Called each
+   * minute by moveAwayWork.
+   */
+  private resumeLost(w: WorkItem, now: number): { move: { info: SessionInfo; a: { away: Away; line: string }; texts: string[] } } | { did: string } | undefined {
+    const l = w.lostCheckIn!;
+    const workers = w.sessionIds.filter((id) => onRequest(w, id)).map((id) => this.store.sessions.get(id)).filter((s): s is SessionInfo => !!s);
+    if (!lostStands(w, workers)) {
+      const x = this.store.work.get(w.id);
+      if (x?.lostCheckIn === l) {
+        delete x.lostCheckIn;
+        this.store.putWork(x);
+      }
+      return undefined;
+    }
+    if ((this.cfg.lostCheckIns ?? 'on') !== 'on' || this.carrierOf(w, l.worker, now)) return undefined;
+    const info = this.store.sessions.get(l.worker);
+    if (info) {
+      if (info.kind !== 'worker' || !info.machineId || isMidTurn(info) || this.sessions.sessions.get(info.id)?.live) return undefined;
+      const a = this.longAwayOf(info.machineId, now);
+      // w6774 (review w6773, nits 2 and 3): its computer is here (back before a move found room, or the wake was refused for
+      // another reason, the agent limit say): its worker is woken again where it is with the check-in's note.
+      if (!a) return this.wakeLost(w, l, info, now);
+      if (!info.machineSandbox) return undefined;
+      const text = `[wake_me, w6768] Your worker's check-in at ${l.due.slice(11, 16)}Z came due while its computer was ${a.line}, so FF Factory moved the work here. Its note: ${l.note || '(none)'}`;
+      return { move: { info, a, texts: [text] } };
+    }
+    const r = this.startLost(w, l, now);
+    return r ? { did: r } : undefined;
+  }
+
+  /**
+   * w6768: a fresh worker for request `w`, whose worker `l.worker` is gone (removed with a deleted sandbox: w6370's e41a69e8),
+   * on the computer placement picks for its work (its pin kept), started as a moved worker is (startMoved), its prompt leading
+   * with the lost check-in and its note. Returns what it did once a start began; undefined while it waits.
+   */
+  private startLost(w: WorkItem, l: LostCheckIn, now: number): string | undefined {
+    // w6774 (review w6773, nit 1): a start_agent or FF Factory's timed leg start for it under way is a start too.
+    if (this.lostStarting.has(w.id) || this.startUnderWay(w.id) || now - (this.lostFailed.get(w.id) ?? -Infinity) < 10 * 60_000) return undefined;
+    const pin = this.pinOf(w);
+    // w6774 (review w6773, nit 4): placed as start_agent places it: where its .github/workflows push is allowed, and a Live
+    // view, a player build or timed work on the computers that come first for it.
+    const workflows = changesWorkflows(`${w.title}\n${w.brief}\n${w.repo ?? ''}\n`);
+    const places = (workflows ? this.placesFor(personForWork(this.cfg, w)) : this.places()).filter((p) => !pin?.ids?.length || namesMachine(pin.ids, p.id));
+    const kind: NeedKind = needsOf(w) === 'agent' ? 'agent' : 'game';
+    const first: FirstKind | false = needsLive(w) ? 'live' : needsBuild(w) ? 'build' : timedKind(needsTimed(w));
+    const pick = pickComputer(places, this.lastPlaced, forPriority(this.placement(), w.priority), kind, workflows, first);
+    if (!pick) {
+      this.lostFailed.set(w.id, now);
+      console.log(`lost check-in: ${w.id}: ${lostLine(l)}; no computer has room for a fresh worker now, tried again in 10 min (w6768)`);
+      return undefined;
+    }
+    const to = pick.pick.id;
+    const ghost: SessionInfo = { id: l.worker, kind: 'worker', title: `${w.id}: ${w.title}`.slice(0, 120), status: 'stopped', permissionMode: this.cfg.worker.permissionMode, createdAt: l.seen, lastActivityAt: l.seen, turns: 0, costUsd: 0, pendingPermissions: [], machineId: '(removed)', machineSandbox: '(removed)', requestedBy: w.requestedBy };
+    const why = `${lostLine(l)}, so nothing could deliver it`;
+    const lead = `[lost check-in, w6768] FF Factory started you for ${w.id}: ${why}. Its note: "${l.note || '(none)'}". That worker no longer exists: carry ${w.id} on from its request, its log and its pull requests (their branches hold its pushed work).`;
+    const hb: HandBack = { machine: '(removed)', why, note: `the check-in's note: ${l.note.slice(0, 400)}`, how: 'started by FF Factory: its worker was gone at its check-in (w6768)', to };
+    this.lostStarting.add(w.id);
+    console.log(`lost check-in: ${w.id}: ${lostLine(l)}: a fresh worker starts on ${to} (${pick.why}) (w6768)`);
+    void this.startMoved(ghost, w, to, pick.why, why, undefined, lead, hb)
+      .then((at) => this.orchestrators.noteMove(w.id, `${lostLine(l)}: started a fresh worker in ${at} with the check-in's note (w6768)`))
+      .catch((e) => {
+        this.lostFailed.set(w.id, Date.now());
+        console.warn(`lost check-in: ${w.id}: the fresh worker on ${to} did not start: ${(e as Error).message}; tried again in 10 min (w6768)`);
+      })
+      .finally(() => this.lostStarting.delete(w.id));
+    return `a fresh worker starts on ${to} for its lost check-in (w6768)`;
+  }
+
+  /**
+   * w6782 (review w6777, N1): whether request `w`'s gates hold a resume of worker `sid` (staleResume keeps it in heldCheckIns
+   * until they clear): blocked or on a question with a gate left, and not only on other live workers' gates (w2153).
+   */
+  private gateHolds(w: WorkItem, sid: string): boolean {
+    if (!w.blocked || (w.status !== 'blocked' && w.status !== 'question')) return false;
+    const gates = gatesOf(w);
+    return !(gates.length > 0 && othersGates(w, sid).length === gates.length);
+  }
+
+  /**
+   * w6774 (review w6773, nits 2 and 3): request `w`'s worker `info`, stopped on a computer that is here, woken again where it is
+   * with its lost check-in's note, as its wake would have. Its computer offline within the grace waits; a wake refused (the
+   * agent limit, its computer's hold) is tried again after 10 min. Its next turn ends the lost check-in.
+   */
+  private wakeLost(w: WorkItem, l: LostCheckIn, info: SessionInfo, now: number): { did: string } | undefined {
+    if (info.machineId && !this.machines.isOnline(info.machineId)) return undefined;
+    // Not for a request whose gate holds the worker's resumes (review w6776, R1; w6782, review w6777 N1: staleResume's own
+    // condition): its gate's resume wakes the worker for it, and a wake sent for it is held there without reaching the
+    // worker, which would use up the once-only wake below for the worker's other, active request. A request blocked only
+    // on another live worker's gate (a pair run's other leg), or with no gate left, is woken in place.
+    if (this.gateHolds(w, info.id)) return undefined;
+    // w6782 (review w6777, N3): a message already waiting for it (a gate's resume held for room, say) wakes it; one sent now
+    // would queue behind it and be delivered as a second turn. Tried again on a later pass while the lost check-in stands.
+    // A parked one too (review w6783, nit 1): a wake sent behind it is parked with it, and both go when its pool clears.
+    if (this.sessions.queued().some((q) => q.id === info.id) || this.sessions.parked(info.id).length) return undefined;
+    // Keyed by the worker, not the request (review w6775, B1): a worker on two open requests holds the same lost check-in on
+    // each, and is woken once for both. In memory only: a portal restart while a send is held could send it once more.
+    const key = `${info.id}@${l.due}`;
+    const tried = `wake:${info.id}`;
+    if (this.lostWoken.has(key) || now - (this.lostFailed.get(tried) ?? -Infinity) < 10 * 60_000) return undefined;
+    this.lostFailed.set(tried, now);
+    const text = `[wake_me, w6768] Your check-in at ${l.due.slice(11, 16)}Z could not be delivered then (${l.why.replace(/^is /, '')}); FF Factory wakes you with it now. Your note: ${l.note || '(none)'}`;
+    try {
+      this.sessions.send(info.id, text, 'system', undefined, { ops: 'wake', resumeOf: { work: w.id, note: l.note } });
+    } catch (e) {
+      console.log(`lost check-in: ${w.id}: waking worker ${info.id} again did not go: ${(e as Error).message.slice(0, 200)}; tried again in 10 min (w6774)`);
+      return undefined;
+    }
+    this.lostWoken.add(key); // once per lost check-in: a send held for room is delivered by itself, never sent twice
+    console.log(`lost check-in: ${w.id}: ${lostLine(l)}: its worker was woken again where it is with the check-in's note (w6774)`);
+    return { did: `its worker ${info.id} woken again where it is for its lost check-in (w6774)` };
   }
 
   /** A Queued request's waits for computers that have all been away past the grace (w2544): dropped, unless it names one. */
@@ -4933,17 +5156,19 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
   }
 
   /**
-   * w6432 (warn-only): a room or away move that takes a game sandbox on `to` while higher-priority work is queued for one
-   * there (or its start just failed there) says so. On 2026-11-27 moves off offline m5 and BEAST put w6235 into
-   * lothdesktop/slot1 (15:04Z) and w5479 into slot5 (15:15Z), both normal, while w6431 (frantic) waited for a sandbox there.
+   * w6432: why a room or away move of a worker on game work takes no game sandbox on `to` (moveFacts holds that computer, so
+   * the move goes elsewhere or waits and is tried again), or undefined: higher-priority work is queued for one there (or its
+   * start just failed there). On 2026-11-27 moves off offline m5 and BEAST put w6235 into lothdesktop/slot1 (15:04Z) and
+   * w5479 into slot5 (15:15Z), both normal, while w6431 (frantic) waited for a sandbox there. Journalled once per worker,
+   * computer and work in 10 minutes.
    */
-  private warnOutranked(what: string, info: SessionInfo, reqs: WorkItem[], to: string): void {
-    if (!reqs.some((w) => needsOf(w) === 'game')) return;
+  private outrankedThere(info: SessionInfo, reqs: WorkItem[], to: string): string | undefined {
     const mine = topPriority(reqs.map((w) => w.priority));
     const ahead = this.placeAgain.outranking(rankOf(mine), to);
-    if (!ahead) return;
-    const ids = reqs.map((w) => w.id).join(', ');
-    this.placeAgain.warnOnce(`${what}:${info.id}:${to}:${ahead.work}`, `${what} (w6432, warn-only): worker ${info.id} (${ids}, ${mine ?? 'no open request'}) takes a game sandbox on ${to} while ${ahead.work} (${ahead.priority}) is queued for one there; once enforced it waits`);
+    if (!ahead) return undefined;
+    const why = `higher-priority ${ahead.work} (${ahead.priority}) is queued for a game sandbox on ${to}, so it goes first (w6432)`;
+    this.placeAgain.warnOnce(`move:${info.id}:${to}:${ahead.work}`, `move: worker ${info.id} on ${info.machineId}/${info.machineSandbox} (${reqs.map((w) => w.id).join(', ')}, ${mine ?? 'no open request'}) takes no game sandbox on ${to}: ${why}`);
+    return why;
   }
 
   private moveFacts(info: SessionInfo, reqs: WorkItem[]): MoveFacts {
@@ -4959,7 +5184,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     for (const p of places) {
       if (p.id === placeId(info.machineId!)) continue;
       // w5860: work that needs only an agent seat leaves another request's older leg its seat there too.
-      const why = !game.length ? reqs.map((w) => this.legHoldProblem(p.id, w, 'seat')).find(Boolean) : p.freeSandboxes < 1 ? undefined : game.map((w) => this.heldFor(p.id, w)).find(Boolean);
+      const why = !game.length ? reqs.map((w) => this.legHoldProblem(p.id, w, 'seat')).find(Boolean) : p.freeSandboxes < 1 ? undefined : (game.map((w) => this.heldFor(p.id, w)).find(Boolean) ?? this.outrankedThere(info, reqs, p.id));
       if (why) held[p.id] = why.split(/\. Start /)[0]!;
     }
     // w5942: a computer whose daemon just refused a start at its cap is no target, whatever the portal's count says.
@@ -5443,6 +5668,8 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
   startUnderWay(id: string, mine?: 'leg' | 'agent'): string | undefined {
     const leg = mine !== 'leg' ? this.legStarting.get(id) : undefined;
     if (leg) return `FF Factory is starting it itself on ${leg} now (its timing order, w2055)`;
+    // w6774 (review w6773, nit 1): FF Factory's fresh worker for its lost check-in (startLost).
+    if (this.lostStarting.has(id)) return "FF Factory is starting a fresh worker for its lost check-in now (w6768)";
     const agent = mine !== 'agent' ? this.agentStarting.get(id) : undefined;
     if (agent) return `a start_agent for it is starting it in ${agent} now`;
     return undefined;
@@ -6134,7 +6361,11 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       // w4620 (lothsahn: "not have special handling for releases... Let it go through the priority process being built"): a
       // release builder's tickets go at its request's priority (frantic, above urgent), like anyone's; w1656's override is gone.
       if (!open.length) continue;
-      const top = open.reduce((a, w) => (priorityIndex(w.priority) > priorityIndex(a) ? w.priority : a), 'low' as WorkPriority);
+      // w6850: the priority of the request its current turn serves (servedBy: the one it was last sent), not the top of all
+      // it holds. On LothDesktop on 2026-11-27 worker 7755bd22 held w6814 (high) and w6778 (urgent, done in substance), so
+      // w6814's timed tickets ran as urgent and its exclusive turn stopped the urgent pair run w6535's build twice (20:23Z
+      // pid 53956, 21:18Z pid 58312). It falls back to the top of all it holds when none it serves is open here.
+      const top = benchTopPriority(open, servedBy(info.id, ledger));
       // w1832: the scheduled nightly's worker is never cut short by the turn limits (it still waits at its own priority).
       const exempt = open.some((w) => w.source?.kind === 'nightly-run') ? 'nightly' : undefined;
       // w1969: its timed_place verdict while it holds, for this machine's guard
@@ -6164,7 +6395,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       // w2411: a worker moved off the run's request serves it no more; the run keeps its request's priority
       const mine = info ? this.openWorkOf(info, bySession) : [];
       const open = mine.length ? mine : r.requests.map((id) => this.store.work.get(id)).filter((w): w is WorkItem => !!w && isOpen(w));
-      const top = open.length ? open.reduce((a, w) => (priorityIndex(w.priority) > priorityIndex(a) ? w.priority : a), 'low' as WorkPriority) : 'low';
+      const top = open.length ? benchTopPriority(open, info ? servedBy(info.id, ledger) : new Set()) : 'low';
       // w4620: a run with no open request counts as low, like every ticket filed without a request priority
       out[r.session] = { ...benchRank(top), requests: open.length ? open.map((w) => w.id) : r.requests, timed: here };
       grantOf(r.session, open);
@@ -6548,6 +6779,7 @@ Plain \`sleep\` in the shell and the Monitor tool do NOT bring you back once you
 ## Git
 ${publicIdentityLine(this.cfg)}${light ? `In this light folder your repository is your own clone: branch, commit, push and open its pull request there with git and gh (\`ff-pr\` in that clone), never on the ${project.name} main clone.
 ` : ''}To change branches${light ? ` of a game sandbox (never yours here)` : ''}, ALWAYS call \`mcp__machine__switch_branch\`, never \`git switch\` / \`git checkout <branch>\` yourself; it is refused while the editor runs (stop it first) or a nightly or unity-slot batch build holds the sandbox. \`git checkout -- <path>\` and \`git restore\` for files are fine.
+A remote feature branch you no longer need (a probe, a diagnostic branch, a closed PR's) you delete yourself, on any repo: \`git push origin --delete <branch>\` or \`gh api -X DELETE repos/<owner>/<repo>/git/refs/heads/<branch>\`. The guard refuses master, main and release branches; never ask the orchestrator to delete a feature branch for you.
 ${light ? '' : project.integration === 'pull-request' ? `The user wants work landing on the game repo's \`master\` often, through pull requests. Commit on \`${branch}\` as you reach good checkpoints. When a piece is done and verified (compiles, tests pass, per the repo's CLAUDE.md), \`ff-pr push --base master --title ... --body-file ...\` merges origin/master in, pushes your branch, opens its PR into master and checks the push landed ("Waiting on CI" above); without ff-pr: \`git fetch origin && git merge origin/master\`, re-verify if the merge pulled in changes, \`git push -u origin ${branch}\`, \`gh pr create --base master\`. Merge it once its verification is done and CI is green (\`ff-pr merge\`, or \`gh pr merge <n> --merge\`). The trunk rules are CLAUDE.md's "\`master\` is the one trunk" (no direct push to master, never rebase a pushed branch, never develop) and "Unfinished content goes behind a feature toggle". Never force-push anywhere.` : `Commit on \`${branch}\` as you reach good checkpoints. This project takes no pull requests and runs no CI: how finished work lands is in "This deployment" below. Never force-push anywhere.`}
 
 ${attachmentRules('mcp__machine__fetch_attachment')}
@@ -6880,6 +7112,11 @@ A report is for a person who asked for one, and people want very few. File one w
    */
   placementRead<T>(fn: () => T): T {
     return this.withPlacesOnce(() => this.placeAgain.withClaimsMemo(fn));
+  }
+
+  /** w6769: within placementRead, the next places() and claims compute afresh (a step of the blocker watch changed the ledger). */
+  placementReadChanged(): void {
+    this.placementChanged();
   }
 
   /** " (spoken for: …)" when a released worker is being placed again there or its resume waits for it (w640), else "". */
@@ -7914,7 +8151,8 @@ A report is for a person who asked for one, and people want very few. File one w
       const ffu = ffuSlotLines(m.id, this.machines.statsOf(m.id)?.ffuSlots, this.ffuHolder);
       if (ffu.length) parts.push('', ...ffu);
     }
-    const cap = [...capacityLines(this.places(), this.lastPlaced, this.placement()), ...[this.timedRuns?.capacityLine()].filter((l): l is string => !!l)];
+    const capBlock = capacityLines(this.places(), this.lastPlaced, this.placement());
+    const cap = [...capBlock, ...(capBlock.length ? [crashHoldsLine(liveCrashHoldList(this.store.work.values()))] : []), ...[this.timedRuns?.capacityLine()].filter((l): l is string => !!l)];
     this.logTimedLine(cap);
     return [...cap, ...(cap.length ? [''] : []), ...parts, ...this.ops.groupLines()].join('\n').replace(/^\n+/, '');
   }
@@ -8015,13 +8253,19 @@ A report is for a person who asked for one, and people want very few. File one w
             if (!t.machineSandbox) throw new Error(`${sandbox} names a machine, not a sandbox`);
             const msb = this.machines.requireSandbox(t.machine, t.machineSandbox);
             this.machines.requireSandboxDaemon(t.machine);
-            const ids = [...msb.sessionIds];
+            // w6768: a worker that released it before is neither stopped nor removed (it may be mid-turn elsewhere now).
+            const kept = msb.sessionIds.filter((id) => this.sessions.sessions.has(id) && releasedFrom(this.store.sessions.get(id), msb.id));
+            const ids = msb.sessionIds.filter((id) => !kept.includes(id));
             for (const id of ids) this.sessions.sessions.get(id)?.stop();
             // The daemon refuses while an agent process there is live; give the stops a moment to land.
             for (let i = 0; i < 20 && ids.some((id) => this.sessions.sessions.get(id)?.live); i++) await new Promise((r) => setTimeout(r, 500));
             const text = await this.machines.deleteSandbox(t.machine, msb.id);
+            // w6768: a worker that released this sandbox earlier (it is placed again when it resumes) stays on its sandbox's
+            // list (the sandbox's record goes, with that list); it is kept, with its requests and its pending check-in, as a
+            // worker whose light agent folder was deleted is (w5924). On 2026-11-27 at 22:04Z deleting lothdesktop/slot5
+            // removed w6370's worker e41a69e8 that way, 7 h after it released slot5, and its 09:45Z check-in never ran.
             for (const id of ids) if (this.sessions.sessions.has(id)) this.sessions.remove(id);
-            return text;
+            return kept.length ? `${text} Kept ${kept.join(', ')}: they had released it before (w6768), and are placed again when they resume.` : text;
           }),
         ),
         tool(
@@ -8486,14 +8730,14 @@ ${w.repo ?? ''}
         ),
         tool(
           'ops_worker',
-          `The orchestration worker (w597, docs/ops-worker.md): one Claude Code session with a real shell in the portal's VM, for Lothsahn's and Ben's own orchestrators only (anyone else's call is refused). It reaches the machines over ssh with the portal's key (beast, lothdesktop, m3, m5: run the worker installer there, stop a daemon, check a reinstall), reads the portal's state (fffctl status, logs; list_machines), and issues a machine credential straight into a file on that machine, so a token never passes through chat. It has no git of its own (w1869: git and GitHub jobs, a branch delete included, it runs over ssh on a machine whose gh is signed in, m3 else biscuit, never a Windows PC (beast, lothdesktop), whose Credential Manager login an ssh key sign-in cannot read, by itself), no downloads, no builds and no Unity: heavy work runs on the machine over ssh. It does not change the portal's settings, delete on the portal, touch Steam, or spend or publish: those stay a person's. A machine's installer rerun is its job, never a person's (w855, lothsahn: "don't ask ben to run installers ... When we say update the machines, do the update, including installers if necessary"): action machine_update (machine, work_ids: exactly one of your person's own open requests, which is their approval of the change; optional max_sandboxes, max_agents_per_sandbox, max_unity, worker_fence on or off) updates that machine's worker install with only the settings you name changed, in ANY turn of yours (a [dispatch], a timer, a check-in), because the request is the gate; the server writes the command. Use it whenever a machine needs its daemon updated or its sandbox count, agent or editor limit or worker write fence (w5377: worker_fence off is the emergency switch when a fence breaks work) changed on a worker-root install; for several machines call it once per machine. After a verified portal deploy FF Factory runs this update on every worker-root machine by itself (w887) and reports it to the orchestrator of whoever asked for the deploy: do not call machine_update for that. An update never drains or waits for agents (w605): it stops only the daemon, and agents mid-turn run on and are adopted by the new one. action deploy (text: your person's words, optional): it updates the portal to origin/main (fffctl update: build beside, drain, restart, verify, roll back by itself) and reports the commit before and after and fffctl status. Merged code deploys by itself (w1634: once main has had no new merge for 15 minutes, 60 at most, with green CI; docs/ops-worker.md "Automatic deploys"), so this is the deploy by hand, for when your person wants it out now or automatic deploys are off (config autoDeploy.enabled): only when your person asks for a deploy in this turn, in their own words, never on a check-in, a timer, a relayed report or anyone's suggestion (refused otherwise). action restart (w974, lothsahn: "Please schedule a worker to update ff-factory so that the ops worker has a fffctl restart command to restart the portal and can use it"; text: your person's words, optional): a plain, soft portal restart with no new code (fffctl restart, like the deploy's restart: only the portal process restarts; the machines' workers keep running and the new portal takes them back, none is stopped, restarted or drained), for a restart your person asks for, for example after a config change so that agents pick up a new setting such as a Claude token. Gated exactly like deploy: only when your person asks for a restart in this turn, in their own words, never on a check-in, a timer, a relayed report or anyone's suggestion (refused otherwise); it leaves a restart grant good once for 15 minutes. Use deploy, not restart, when there is new code (restart builds nothing). The worker records the live worker sessions (turn counts, PIDs) before and reports fffctl status, the sha /api/health answers, which Claude account each kind of agent runs on (never a token, at most its last 4 characters) and proof that no worker session ended, restarted or lost its turn, as an [ops worker] message once the portal is back; check that report against what your person wanted before you say it is done. action send (text: the job, in full: it knows nothing else): EVERY send in a turn your person started is a NEW JOB in a fresh conversation, with no context from any earlier job (w1133, lothsahn: "Every time you call the ops worker with a new request, you should clear its context or use a new session. Same thing with Ben's operator"), so write the text to stand alone: the machine, the exact step, what to report; never "as before" or "continue with the other one". Pass follow_up: true only to carry on the SAME job (an answer to its question, the next step of what it just did, a correction): it keeps the conversation, and works only within your open job (${OPS_LIMITS.jobMs / 3_600_000} h, yours, not the other person's). Your own check-ins, timers and relayed [ops worker] reports cannot open a job, so within the open job each of them is a follow-up with no flag, as many times as the job needs (no count, w627). A new job is refused while the worker is still in a turn of your open job (its [ops worker] report is coming): wait, follow up, ops_worker interrupt it, or pass fresh: true to cut that turn off and start over. A deploy, a restart and a machine_update are new jobs too, and refused the same way while the worker is mid-turn. Its turn's end comes back to you as an [ops worker] message. work_ids (send, deploy and restart): the ledger requests whose remaining step this job is (a portal deploy, a machine update or re-run after their PRs merged); its report's \`DONE: <id>\` lines then close them, with their people told, as a worker's would. status: its state, job and last steps. interrupt: end its turn. stop: end its process (the conversation stays).`,
+          `The orchestration worker (w597, docs/ops-worker.md): one Claude Code session with a real shell in the portal's VM, for Lothsahn's and Ben's own orchestrators only (anyone else's call is refused). It reaches the machines over ssh with the portal's key (beast, lothdesktop, m3, m5: run the worker installer there, stop a daemon, check a reinstall), reads the portal's state (fffctl status, logs; list_machines), and issues a machine credential straight into a file on that machine, so a token never passes through chat. It has no git of its own (w1869: git and GitHub jobs, a branch delete included, it runs over ssh on a machine whose gh is signed in, m3 else biscuit, never a Windows PC (beast, lothdesktop), whose Credential Manager login an ssh key sign-in cannot read, by itself), no downloads, no builds and no Unity: heavy work runs on the machine over ssh. It does not change the portal's settings, delete on the portal, touch Steam (but action steam_start below), or spend or publish: those stay a person's. A machine's installer rerun is its job, never a person's (w855, lothsahn: "don't ask ben to run installers ... When we say update the machines, do the update, including installers if necessary"): action machine_update (machine, work_ids: exactly one of your person's own open requests, which is their approval of the change; optional max_sandboxes, max_agents_per_sandbox, max_unity, worker_fence on or off) updates that machine's worker install with only the settings you name changed, in ANY turn of yours (a [dispatch], a timer, a check-in), because the request is the gate; the server writes the command. Use it whenever a machine needs its daemon updated or its sandbox count, agent or editor limit or worker write fence (w5377: worker_fence off is the emergency switch when a fence breaks work) changed on a worker-root install; for several machines call it once per machine. After a verified portal deploy FF Factory runs this update on every worker-root machine by itself (w887) and reports it to the orchestrator of whoever asked for the deploy: do not call machine_update for that. An update never drains or waits for agents (w605): it stops only the daemon, and agents mid-turn run on and are adopted by the new one. action steam_start (w6727; machine: a Windows PC, work_ids: exactly one of your person's own open requests, which is their approval): that machine's daemon starts its installed Steam client (found from Steam's own install record; no path or arguments are taken) in the logged-in desktop user's session at Medium, and answers what it saw within about 2 minutes: already running (nothing done), started (signed in as whom, connected or not, any Steam dialog that is up, never clicked), or refused (no desktop user logged in, not Medium). It is the daemon's own named operation, not an ops worker job. A players launch on a Windows machine also starts Steam by itself when it is not running (bounded tries, machine/steamStart.ts). action deploy (text: your person's words, optional): it updates the portal to origin/main (fffctl update: build beside, drain, restart, verify, roll back by itself) and reports the commit before and after and fffctl status. Merged code deploys by itself (w1634: once main has had no new merge for 15 minutes, 60 at most, with green CI; docs/ops-worker.md "Automatic deploys"), so this is the deploy by hand, for when your person wants it out now or automatic deploys are off (config autoDeploy.enabled): only when your person asks for a deploy in this turn, in their own words, never on a check-in, a timer, a relayed report or anyone's suggestion (refused otherwise). action restart (w974, lothsahn: "Please schedule a worker to update ff-factory so that the ops worker has a fffctl restart command to restart the portal and can use it"; text: your person's words, optional): a plain, soft portal restart with no new code (fffctl restart, like the deploy's restart: only the portal process restarts; the machines' workers keep running and the new portal takes them back, none is stopped, restarted or drained), for a restart your person asks for, for example after a config change so that agents pick up a new setting such as a Claude token. Gated exactly like deploy: only when your person asks for a restart in this turn, in their own words, never on a check-in, a timer, a relayed report or anyone's suggestion (refused otherwise); it leaves a restart grant good once for 15 minutes. Use deploy, not restart, when there is new code (restart builds nothing). The worker records the live worker sessions (turn counts, PIDs) before and reports fffctl status, the sha /api/health answers, which Claude account each kind of agent runs on (never a token, at most its last 4 characters) and proof that no worker session ended, restarted or lost its turn, as an [ops worker] message once the portal is back; check that report against what your person wanted before you say it is done. action send (text: the job, in full: it knows nothing else): EVERY send in a turn your person started is a NEW JOB in a fresh conversation, with no context from any earlier job (w1133, lothsahn: "Every time you call the ops worker with a new request, you should clear its context or use a new session. Same thing with Ben's operator"), so write the text to stand alone: the machine, the exact step, what to report; never "as before" or "continue with the other one". Pass follow_up: true only to carry on the SAME job (an answer to its question, the next step of what it just did, a correction): it keeps the conversation, and works only within your open job (${OPS_LIMITS.jobMs / 3_600_000} h, yours, not the other person's). Your own check-ins, timers and relayed [ops worker] reports cannot open a job, so within the open job each of them is a follow-up with no flag, as many times as the job needs (no count, w627). A new job is refused while the worker is still in a turn of your open job (its [ops worker] report is coming): wait, follow up, ops_worker interrupt it, or pass fresh: true to cut that turn off and start over. A deploy, a restart and a machine_update are new jobs too, and refused the same way while the worker is mid-turn. Its turn's end comes back to you as an [ops worker] message. work_ids (send, deploy and restart): the ledger requests whose remaining step this job is (a portal deploy, a machine update or re-run after their PRs merged); its report's \`DONE: <id>\` lines then close them, with their people told, as a worker's would. status: its state, job and last steps. interrupt: end its turn. stop: end its process (the conversation stays).`,
           {
-            action: z.enum(['send', 'deploy', 'restart', 'machine_update', 'status', 'interrupt', 'stop']),
+            action: z.enum(['send', 'deploy', 'restart', 'machine_update', 'steam_start', 'status', 'interrupt', 'stop']),
             text: z.string().optional().describe('action send: what it should do, in full. Action deploy or restart: your person\'s own words, as they said them.'),
             fresh: z.boolean().optional().describe('action send: not needed for a new job (every send in your person\'s turn is one, in a fresh conversation). Cuts off a turn the worker is still in, then starts the new job. Not with follow_up.'),
             follow_up: z.boolean().optional().describe('action send: carry on the SAME job: its conversation and process are kept. Only within your open job (12 h, yours; from a harness turn - a check-in, a timer, a relayed report - only the first 1 h of the job); refused otherwise. Omitted, a send in your person\'s turn is a new job with a fresh conversation.'),
             work_ids: z.array(z.string()).optional().describe('action send, deploy or restart: the open or stalled requests ("w605") whose step left after the merge this job is; its DONE lines close them. Action machine_update: exactly one, the person\'s own open request that asks for the change.'),
-            machine: z.string().optional().describe('action machine_update: the machine id ("biscuit", "m5").'),
+            machine: z.string().optional().describe('action machine_update or steam_start: the machine id ("biscuit", "m5").'),
             max_sandboxes: z.number().int().min(1).max(16).optional().describe('action machine_update: set the machine\'s sandbox count (a worker-root install gets it only from its installer). Omitted: kept.'),
             max_agents_per_sandbox: z.number().int().min(1).max(16).optional().describe('action machine_update: set its agents per sandbox. Omitted: kept.'),
             max_unity: z.number().int().min(1).max(16).optional().describe('action machine_update: set its Unity editor limit. Omitted: kept.'),
@@ -8513,12 +8757,14 @@ ${w.repo ?? ''}
             shared_lock: z.enum(['off', 'warn', 'on']).optional().describe("action machine_update: the shared-cache lock (w5615, docs/worker-root.md \"Per-slot caches and the players broker\"): each sandbox gets its own copy-on-write clone of the tool caches (uv, pip, npm, NuGet, UPM, .NET, Playwright) and players are installed and launched by the daemon; warn changes the env and logs worker writes to the shared caches, players, seed and tools; on makes those read-only to workers. Unset: as daemon.json has it."),
             host_restage: z.enum(['warn', 'on']).optional().describe("action machine_update: w6305: what the daemon does with an idle agent whose host was adopted across a sharedLock switch (w6287, docs/worker-root.md \"After a sharedLock switch\"): warn (the default, and the recovery) logs one line per such host; on ends that agent between turns, never mid-turn, so its next message starts a new host on the new mode's cache paths and FF_PLAYER_BROKER. Written as daemon.json hostRestage; takes effect at the daemon's next start, which this update makes. Send on only with a person's go, after the warn lines of a real switch were read (lothsahn's lockout rule; docs/worker-root.md 4.4); warn needs none."),
             long_runs: z.enum(['off', 'warn', 'on']).optional().describe("action machine_update: w6367: the long-run route (machine/longRuns.ts) that starts a sanctioned long run (the nightly) outside its worker's agent host; warn (the default) logs and refuses so the caller starts it as before, on starts it, off refuses; warn or off is the way back, though off does not end runs already live (they end at their 20 h limit or by runs/stop). Written as daemon.json longRuns; takes effect at the daemon's next start, which this update makes. Send on only with a person's go (lothsahn's lockout rule; docs/worker-fence.md 'Long runs'); warn and off need none."),
+            read_log: z.enum(['off', 'warn']).optional().describe("action machine_update: w6599: the worker read log, Windows only: warn (the default) records what workers open outside the work folder and not on its allowlist, refusing nothing; off runs no ETW session (the way back)."),
+            slot_fence: z.enum(['off', 'warn', 'on']).optional().describe("action machine_update: w5616 (stage 3 of w5544): the per-slot write and signal fence on macOS and Linux (docs/worker-fence.md \"Per-slot fence\"). warn logs each change in the worker-root folders the per-slot fence would close to every sandbox worker (all but each slot's sandbox, temp, cache clones, game data and transcripts), whoever made it, and refuses nothing; on is the enforcing fence, not built yet: until it lands the daemon runs it as warn and says so; off (the default, and the recovery) stops the watch. Written as daemon.json slotFence; takes effect at the daemon's next start, which this update makes. Send on only with a person's go, after the warn lines were read (lothsahn's lockout rule); warn and off need none. Unset: as daemon.json has it."),
             live_run_guard: z.enum(['off', 'warn']).optional().describe("action machine_update: w6378: daemon.json liveRunGuard: warn (the default) logs a WARNING when a sandbox trim, release or delete would hit a sandbox where a run of its worker still lives; off stops the look. The way back with nobody at the machine."),
             editor_git_packages: z.enum(['off', 'warn', 'on']).optional().describe("action machine_update: w6412: daemon.json editorGitPackages: how a sandbox editor gets a git package its Packages/manifest.json names that Library/PackageCache lacks (machine/gitPackages.ts). warn (the default) only names the missing packages in the start note, unity status and the Package Manager dialog notice; on also fetches each into a mirror under <root>/cache-medium/git-packages with the daemon's own git and credential, and gives a Windows Low-integrity editor the workers' Git on PATH and a url.insteadOf to that mirror, so its Package Manager fetches without a credential; off looks at nothing (the way back). Takes effect at the editor's next start. The way back with nobody at the machine."),
             runner_priority: z.enum(['off', 'warn', 'enforce']).optional().describe("action machine_update: w6163, Windows only: the ffu CI runners' scheduled tasks and listeners at Normal priority (machine/runnerPriority.ts): warn only logs what it reads (the default everywhere but the machines in RUNNER_PRIORITY_ENFORCE, and the recovery), enforce sets the tasks to priority 4 and raises the listeners to Normal, off stops it. Written as daemon.json runnerPriority; takes effect at the daemon's next start. Unset leaves it as it is."),
             medium_agent_folders: z.enum(['warn', 'on']).optional().describe("action machine_update: Medium agents' own temp root and cargo home (w5862, w5869; docs/worker-root.md \"Medium agents' temp folders and cargo home\"): on moves Medium agents (outside a sandbox) to <root>/tmp-medium and <root>/cache-medium/cargo; warn only logs the exposure. Written as daemon.json mediumAgentFolders; the daemon restarts with it"),
           },
-          wrap(async ({ action, text, fresh, follow_up, work_ids, machine, max_sandboxes, max_agents_per_sandbox, max_unity, dev_drive, move_to_dev_drive, dev_drive_max_gb, worker_fence, worker_caps, transcript_lock, store_lock, editor_tmpdir, path_fence, medium_agent_folders, daemon_tmpdir, tools_disk_lock, win_ci_first, shared_lock, runner_priority, host_restage, long_runs, live_run_guard, editor_git_packages, words }) => {
+          wrap(async ({ action, text, fresh, follow_up, work_ids, machine, max_sandboxes, max_agents_per_sandbox, max_unity, dev_drive, move_to_dev_drive, dev_drive_max_gb, worker_fence, worker_caps, transcript_lock, store_lock, editor_tmpdir, path_fence, medium_agent_folders, daemon_tmpdir, tools_disk_lock, win_ci_first, shared_lock, runner_priority, host_restage, long_runs, live_run_guard, editor_git_packages, read_log, slot_fence, words }) => {
             const caller = ctx.sessionId ? this.store.sessions.get(ctx.sessionId) : undefined;
             if (ctx.role !== 'personal' || !opsAllowedOrchestrator(caller)) throw new Error(OPS_REFUSED);
             if (action === 'send') return this.ops.send(caller, text ?? '', fresh === true, work_ids ?? [], false, follow_up === true, words);
@@ -8526,7 +8772,13 @@ ${w.repo ?? ''}
             if (action === 'restart') return this.ops.restart(caller, text ?? '', work_ids ?? [], words);
             if (action === 'machine_update') {
               if (!machine || (work_ids ?? []).length !== 1) throw new Error('machine_update takes machine and exactly one work_ids entry: the person\'s own open request that asks for the update');
-              return this.ops.machineInstall(caller, { machine, workId: work_ids![0], maxSandboxes: max_sandboxes, maxAgentsPerSandbox: max_agents_per_sandbox, maxUnity: max_unity, devDrive: dev_drive, moveToDevDrive: move_to_dev_drive, devDriveMaxGB: dev_drive_max_gb, workerFence: worker_fence, workerCaps: worker_caps, transcriptLock: transcript_lock, storeLock: store_lock, editorTmpdir: editor_tmpdir, pathFence: path_fence, mediumAgentFolders: medium_agent_folders, daemonTmpdir: daemon_tmpdir, toolsDiskLock: tools_disk_lock, winCiFirst: win_ci_first, sharedLock: shared_lock, runnerPriority: runner_priority, hostRestage: host_restage, longRuns: long_runs, liveRunGuard: live_run_guard, editorGitPackages: editor_git_packages });
+              return this.ops.machineInstall(caller, { machine, workId: work_ids![0], maxSandboxes: max_sandboxes, maxAgentsPerSandbox: max_agents_per_sandbox, maxUnity: max_unity, devDrive: dev_drive, moveToDevDrive: move_to_dev_drive, devDriveMaxGB: dev_drive_max_gb, workerFence: worker_fence, workerCaps: worker_caps, transcriptLock: transcript_lock, storeLock: store_lock, editorTmpdir: editor_tmpdir, pathFence: path_fence, mediumAgentFolders: medium_agent_folders, daemonTmpdir: daemon_tmpdir, toolsDiskLock: tools_disk_lock, winCiFirst: win_ci_first, sharedLock: shared_lock, runnerPriority: runner_priority, hostRestage: host_restage, longRuns: long_runs, liveRunGuard: live_run_guard, editorGitPackages: editor_git_packages, readLog: read_log, slotFence: slot_fence });
+            }
+            if (action === 'steam_start') {
+              // w6727: the daemon's one named Steam operation, answered by it directly (no ops worker job, no shell).
+              if (!machine || (work_ids ?? []).length !== 1) throw new Error("steam_start takes machine and exactly one work_ids entry: the person's own open request that asks for it");
+              const s = this.ops.steamStartCheck(caller, { machine, workId: work_ids![0] });
+              return `${s.machine}: ${await this.machines.steamStart(s.machine, s.why)}`;
             }
             if (action === 'status') return `${this.ops.status()}\nIts timers (w1106): ${describeTimers(this.timers.list(OPS_ID), this.timers.deliveredToday(OPS_ID))}\n${this.condensed(this.store.readTranscript(OPS_ID, 20))}`;
             return this.ops.control(caller, action);
@@ -8745,6 +8997,7 @@ ${w.repo ?? ''}
               `${statsLine(s.hostname, s)} (this host)`,
               ...(this.machineStatusLines?.() ?? []),
               ...capacityLines(this.places(), this.lastPlaced, this.placement()),
+              crashHoldsLine(liveCrashHoldList(this.store.work.values())),
               ...this.unsetHoldAsks(),
               ...[this.timedRuns?.capacityLine()].filter((l): l is string => !!l),
               ...(this.usageLines?.() ?? []),
@@ -10472,7 +10725,7 @@ ${this.worldBrief(false)}
 - Desyncs, crashes and hangs are urgent (w4810): raise one of ${n}'s still open below urgent with update_work (a hitch is not a hang; urgent approves nothing).
 - Reports (w5223, docs/reports.md): mark request_work report <kind> only when ${n}'s own words ask for a report or a design to review, or it is a cost estimate; a question or an investigation is answered in the worker's final message.
 - Ask every question to ${n} with ask_person, never in text only (w1868: each is a Waiting-tab card; set request, after): one recommended option, full-answer labels. A visual question carries its stills and clips in it as ![what](<path>), else it is refused (w1602, w2478; no_previews: why none applies). A pick between designs: each option shows its own stills in its description (up to 4; the question's stand for none; no_previews never excuses it). Previews go in the card only, never again in your message (w2664). A refused ask_person draws no card: fix it and call again, never paste the stills in text. Answered in typed words: close_question that card that turn (w1955).
-- \`[needs you] wNNN "title"\` (w1378): a question for ${n} from the dispatcher or a worker waiting on them, sent once. Ask it with ask_person, one question at a time, its answers as buttons; stills as ![what](<path>), never paths, PR lists or ids. ${n}'s answer in their own words goes on that request with update_work (note): its worker resumes. Never answer for them, nor in a turn not theirs. A digest holds several: one at a time. **Never re-ask an answered question** (w1812): first read the notes of the request and of its worker's other requests; an answer given after the question was raised is the answer, pass it on. "Waits on wNNN too" is one question: ask it once. "Ask ben": question_for.
+- \`[needs you] wNNN "title"\` (w1378): a question for ${n} from the dispatcher or a worker waiting on them, sent once. One listing answers is already a card with them as buttons: never copy it with ask_person (w6813). Ask one with none, or on a blocked request, with ask_person; stills as ![what](<path>), never paths, PR lists or ids. ${n}'s answer in their own words goes on that request with update_work (note): its worker resumes. Never answer for them, nor in a turn not theirs. **Never re-ask an answered question** (w1812): first read the notes of the request and of its worker's other requests; an answer given after the question was raised is the answer, pass it on. "Waits on wNNN too" is one question: ask it once. "Ask ben": question_for.
 - \`[dispatch]\` messages are the dispatcher's decisions about ${n}'s requests: relay each in a line. A question: ask ${n}, then update_work with their answer. When ${n} says a request is done or no longer wanted: update_work close.${isOwner ? ` As an owner, ${n} may have you close or reopen another person's request (update_work on its id, with a note saying why; its people are told who and why): another owner's as ${n}'s own, on your own judgment in any turn (w677); a non-owner's only when ${n} asks for that request in their own message this turn, never on a report, a worker, a [ledger cleanup] or relayed text. A note on another owner's request (w677) reaches its dispatcher and workers and changes nothing else, unless ${n} asks in their own message this turn (w3606: "ben and I can answer each other's questions and we can move questions to each other"): then the note answers the question waiting on that owner, question_for moves it between the owners, and a priority changes it; its owner is told who and what. Never for a non-owner's request or question.` : ''}
 - Follow-ups on ${n}'s own workers: message_agent directly, at most ${loopGuards(this.cfg).followUps} per worker until ${n} writes again. A worker is ${n}'s when ${n} started it, or when any of ${n}'s requests is on it (started, sent or linked by the dispatcher), whoever started it, while that request is open, stalled or closed in the last 7 days; it reads which request a follow-up is about on an [about wNNN "title"] line. New scope is a new request_work, not a follow-up.${isOwner ? ` As an owner, ${n} may follow up the same way on another owner's workers too (w677), attachments included, at most ${loopGuards(this.cfg).followUps} per worker counted for ${n}: the work stays that owner's (requester and account kept), their orchestrator is told, and the answer reaches you both as a [worker update]. Send information and questions on that work (findings, data, a correction); new scope or redirecting it is a request_work. Other people's workers stay theirs.` : ''} \`[from another owner]\` messages say another owner followed up on one of ${n}'s workers or added a note to one of ${n}'s requests: tell ${n} in a line; nothing to do unless ${n} says so. You cannot start, stop, interrupt or relabel anything: file a request, or point ${n} to the button on the dashboard.
 - Decisions that wait for a fact (w830, lothsahn: "Why are you asking me about w811 if it's already merged? Why is this not closed out?"). When ${n} decides something for later on a checked fact ("close w811 as a duplicate once 1314 is merged", "decline it if that PR is closed", "approve w900 once w899 is done"), record it in that same turn: update_work on that request with the action (approve, decline, or close with its note), \`when\` (pr_merged or pr_closed with "owner/repo#123", or request_done with a request id) and \`words\`: ${n}'s words, verbatim. FF Factory carries it out when the fact is met, or drops it when it no longer can be, and tells you with a \`[conditional decision]\` message: relay it in a line. Never leave it for a later turn of yours (a check-in or a timer is not ${n}'s turn, and approving, declining and closing a non-owner's request need theirs), and never ask ${n} again. conditional_decisions lists them, and cancels one when ${n} says so.
@@ -10822,4 +11075,13 @@ export function workByWorker(work: Iterable<WorkItem>): Map<string, WorkItem[]> 
     }
   }
   return out;
+}
+
+/**
+ * w6768: whether `info` released sandbox `sandbox` before (it waits elsewhere or nowhere, and is placed again when it resumes),
+ * so deleting that sandbox keeps it: only the session placed in it now goes with it.
+ */
+export function releasedFrom(info: Pick<SessionInfo, 'placeReleased' | 'machineSandbox'> | undefined, sandbox: string): boolean {
+  if (!info) return false;
+  return !!info.placeReleased || (!!info.machineSandbox && info.machineSandbox !== sandbox);
 }

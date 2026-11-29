@@ -14,7 +14,7 @@ import { spawn } from 'node:child_process';
 import type { FromDaemon, ToDaemon } from '../server/machineProtocol.ts';
 import { addSecretValues, redactSecrets } from '../server/secrets.ts';
 import { STEAM_CHILD } from '../server/claudeHome.ts';
-import { gitFence, isGit } from '../server/safeGit.ts';
+import { gitFence, isGit, REFUSED_EXIT, refusedStderr } from '../server/safeGit.ts';
 
 export type SteamUploadMsg = Extract<ToDaemon, { type: 'steam_upload' }>;
 type StateMsg = Extract<FromDaemon, { type: 'steam_upload_state' }>;
@@ -135,7 +135,8 @@ let busy = false;
 
 // The ffbox clone's git goes through server/safeGit.ts (w5541): a worker could have written a config it would read.
 const defaultRun: Runner = async (cmd, args, o) => {
-  const g = isGit(cmd) ? await gitFence(args, { cwd: o.cwd, env: o.env }) : { args, env: o.env };
+  const g: { args: string[]; env?: NodeJS.ProcessEnv; refused?: string } = isGit(cmd) ? await gitFence(args, { cwd: o.cwd, env: o.env }) : { args, env: o.env };
+  if (g.refused !== undefined) return { code: REFUSED_EXIT, out: refusedStderr(g.refused) };
   return new Promise((resolve) => {
     const p = spawn(cmd, g.args, { env: g.env, cwd: o.cwd, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
     let out = '';
