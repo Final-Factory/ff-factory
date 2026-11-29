@@ -2081,10 +2081,18 @@ export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'pre
   if ('skip' in key) say(`The portal's ssh key: not added (${key.skip})${'failed' in key ? '; root.json records it, and the next install or update tries again' : ''}.`);
   else if (isWin && key.admin) steps.push({ kind: 'authorize-key', file: key.file, line: key.line });
   else {
-    const r = authorizeIn(key.file, key.line);
-    if (isWin) await must('setting the rights of authorized_keys', 'icacls', aclArgs(key.file, false, f.probe.sid ? `*${f.probe.sid}` : undefined));
-    keyExisted = r.existed;
-    say(`The portal's ssh key: ${r.changed ? (r.existed ? 'updated in' : 'added to') : 'already in'} ${key.file}.`);
+    // Never fails the install or update (w6913 fifth review: every update now writes it where an sshd answers): a write
+    // that throws is a warning, and root.json records the key as pending, so the next one tries again.
+    try {
+      const r = authorizeIn(key.file, key.line);
+      if (isWin) await must('setting the rights of authorized_keys', 'icacls', aclArgs(key.file, false, f.probe.sid ? `*${f.probe.sid}` : undefined));
+      keyExisted = r.existed;
+      say(`The portal's ssh key: ${r.changed ? (r.existed ? 'updated in' : 'added to') : 'already in'} ${key.file}.`);
+    } catch (e) {
+      m.portalKeyPending = { at: now, error: (e as Error).message.slice(0, 300) };
+      writeManifest(l.root, m);
+      say(`WARNING: The portal's ssh key: not added to ${key.file} (${(e as Error).message}); root.json records it, and the next install or update tries again.`);
+    }
   }
 
   // Windows Firewall: the fixed slot paths, the Unity editors, the agents' node (always from the tailnet only: lothsahn,
@@ -2094,6 +2102,12 @@ export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'pre
   const editors = isWin && o.firewall ? unityEditors(f.probe.home) : [];
   const sfx = o.firewallSuffix ? ` ${o.firewallSuffix}` : '';
   const recordFirewall = () => recordFirewallGroups(l, m, o.maxSandboxes, editors, o.firewallSuffix);
+  // Groups made but never listed (w6913 fifth review: a prompt accepted as its wait ran out, a read-back that failed) are
+  // read and listed here, before anything else, so the uninstall removes them: only the install's own groups count.
+  if (isWin && o.firewall && !m.outside.some((x) => x.kind === 'firewall-group') && ((await firewallGroupsPresent(o.firewallSuffix)) ?? 0) > 0) {
+    recordFirewall();
+    say("Windows Firewall: the install's groups were there but not listed in root.json; listed now, so the uninstall removes them.");
+  }
   // helper_heal warn or off (w6913 fourth review): an update, elevated or not, never rebuilds the rules while the node's
   // or ffu-server's rule reads open or unread, since firewall.ps1 would narrow it.
   const healSet = helperHealSetting(o.carry?.helperHeal);
@@ -2129,7 +2143,8 @@ export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'pre
         // (only something new missing does); all of it put right clears the note.
         // A read that fails or reads nothing for sure notes what was asked for, so it is not asked again blind; the
         // report at the update's end clears the note once a sure read finds nothing off.
-        const after = await helperDriftNow(l, m, true);
+        // Only what this run's steps addressed is noted (w6913 fifth review): a helper left out on purpose was never asked for.
+        const after = (await helperDriftNow(l, m, true))?.filter(addressed);
         if (after && !after.length) clearHealRecord(l.root);
         else noteHealDeclined(l.root, healNote(drift, after), after ? 'the administrator step ran, and these are still off after it' : 'the administrator step ran, and the machine could not be read after it');
         const existed = /^key-existed=(true|false)$/m.exec(text)?.[1];
@@ -2137,20 +2152,20 @@ export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'pre
         say(text.replace(/^key-existed=.*\n?/m, '').trim());
       } catch (e) {
         const why = (e as Error).message;
-        const now = await helperDriftNow(l, m, keyExisted !== undefined);
+        const now = (await helperDriftNow(l, m, keyExisted !== undefined))?.filter(addressed);
         // w6913 review: firewall.ps1 runs first, so a later step's failure (the key), or a run stopped midway, can leave
         // rules made. Our own groups are read back (a rule an "allow access" prompt made for the same program is in none,
         // so it never counts): any of them there and root.json lists them, so the uninstall still removes them.
         if (steps.some((s) => s.kind === 'firewall')) {
           const groups = await firewallGroupsPresent(o.firewallSuffix);
-          if (groups === undefined) say("WARNING: helper heal (w6913): could not read whether the install's firewall groups were made, so root.json does not list them; the next update reads them again.");
+          if (groups === undefined) say("WARNING: helper heal (w6913): could not read whether the install's firewall groups were made, so root.json does not list them yet; the next install or update reads them again and lists any it finds.");
           else if (groups > 0) recordFirewall();
         }
         // lothsahn: "if declined, don't ask again until something new is missing": the drift it would have fixed is noted,
         // the read before the prompt standing in wherever the read after it says unread.
         const note = healNote(drift, now);
         noteHealDeclined(l.root, note.length ? note : ['unread'], why);
-        say(`WARNING: helper heal (w6913): the administrator step was not done (${why}); the ${o.update ? 'update' : 'install'} carries on without it. Updates over the daemon's link ask again only when something new is missing; an update from an administrator PowerShell (install.ps1 -Update) or an elevated tools run makes them now. Silence: machine_update helper_heal off.`);
+        say(`WARNING: helper heal (w6913): the administrator step was not done (${why}); the ${o.update ? 'update' : 'install'} carries on without it. Updates (over the daemon's link, or install.ps1 -Update from a PowerShell that is not elevated) ask again only when something new is missing; an update from an administrator PowerShell or an elevated tools run makes them now. Silence: machine_update helper_heal off.`);
       }
     }
   }
@@ -3060,7 +3075,7 @@ async function helperBaselineReport(l: Layout, m: Manifest, heal: HelperHealSett
   const declined = readHealRecord(l.root);
   // Nothing off any more: a declined heal's record goes, so a later loss asks again.
   if (!drift.length && declined) clearHealRecord(l.root);
-  const after = declined && drift.length ? `The heal's administrator prompt was declined or failed on ${declined.at.slice(0, 10)} (${declined.why.slice(0, 160)}); updates over the daemon's link ask again only when something new is missing, and the installer run at the PC asks now.` : undefined;
+  const after = declined && drift.length ? `The heal's administrator prompt was declined or failed on ${declined.at.slice(0, 10)} (${declined.why.slice(0, 160)}); updates (over the daemon's link, or install.ps1 -Update not elevated) ask again only when something new is missing; one from an administrator PowerShell makes them now.` : undefined;
   say(helperDriftLine(drift, heal, after) ?? `Helper baseline (w6913): ${isWin ? 'the firewall rules (the agent node tailnet only), ' : ''}the slot config and the portal key where an sshd runs are as the installer gives them.`);
 }
 
@@ -3108,6 +3123,7 @@ export async function firewallRepair(l: Layout, m: Manifest, heal: HelperHealSet
   // A rebuild (firewall.ps1) always makes the node's rule tailnet only, so with a wide rule on such a machine nothing is
   // rebuilt, even for a missing or stale rule beside it (w6913 third review): the whole finding is reported, not acted on.
   if (heal !== 'on' && wideOrUnread.length) {
+    if (heal === 'off') return;
     const rest = [...(seen.missing.length ? [`no allow rule for ${seen.missing.join(', ')}`] : []), ...(seen.stale ? [`${seen.stale} rule(s) earlier prompts left under ${l.tmp}`] : [])];
     return say(`WARNING: tailnet-only rule (w6913, helper_heal ${heal}, nothing changed): ${wideOrUnread.join(', ')} reachable from outside the tailnet or not read${rest.length ? `; also ${rest.join('; ')}` : ''}. A rebuild would narrow it, so none is made while helper_heal is ${heal}.`);
   }
