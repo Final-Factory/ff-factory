@@ -197,8 +197,9 @@ waiting for its installer is left alone, and so is a computer ssh does not reach
 
 **The probe guard (w6784, `server/probeGuard.ts`).** Every program run with a timeout through `execFileOffThread`
 (`server/spawnThread.ts`, so `run()` too) or `runOffThread` (`server/hostProbe.ts`) is a probe of a kind: its `probe` name,
-else its program, arguments and folder. One whose answer has not come 10 s after its timeout (execFile answers only once it
-has exited, so it is still there past its kill) lingers, and the daemon log says `probe guard: <probe> (pid N), started ...,
+else its program, arguments and folder. One whose answer has not come 3 minutes after its timeout (execFile answers only once
+it has exited, so it is still there past its kill) lingers (w6807: it was 10 s, but on BEAST under load 52 probes took
+longer to exit after their kill, up to 81 s, and every one did exit), and the daemon log says `probe guard: <probe> (pid N), started ...,
 has not ended ... it lingers`. While one of a kind lingers, `FF_PROBE_GUARD` (in the daemon's environment) decides what a new
 one of that kind does: `warn` (the default now) starts it and says once per 10 minutes per kind that it would not be under
 enforce; `enforce` answers its caller at once with code -1 and why, lets one retry through every 15 minutes while fewer
