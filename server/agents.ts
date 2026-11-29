@@ -77,7 +77,7 @@ import { withTerseProse } from './terseProse.ts';
 import { WORKER_READ_RULES_TOOL, workerRuleText } from './workerRules.ts';
 import { activityLine, Waker } from './wake.ts';
 import { TIMER_LIMITS, Timers, scheduleText, type TimerView } from './timers.ts';
-import { EVEN_MARGIN, RAM_BUSY_PCT, benchText, buildOf, busyReasons, capacityLines, classRank, forPriority, hasRoom, exceptOf, holdReason, liveOf, loadText, lowestPriority, minOf, pairCanFinish, pairNoPlacement, pickComputer, fitOf, legacyFit, placeId, pinnedWork, placementHint, reservedReason, roomEnough, roomForWork, roomNow, timedFacts, timedKindOf, timedPinRefusal, voiceVram, type Computer, type FirstKind, type NeedKind, type PlacementPrefs, type RoomNow, type TimedKind } from './placement.ts';
+import { EVEN_MARGIN, RAM_BUSY_PCT, benchText, buildOf, busyReasons, capacityLines, classRank, forPriority, forWork, hasRoom, exceptOf, holdReason, liveOf, loadText, lowestPriority, minOf, pairCanFinish, pairNoPlacement, pickComputer, fitOf, legacyFit, placeId, pinnedWork, placementHint, reservedReason, roomEnough, roomForWork, roomNow, timedFacts, timedKindOf, timedPinRefusal, voiceVram, type Computer, type FirstKind, type NeedKind, type PlacementPrefs, type RoomNow, type TimedKind } from './placement.ts';
 import { MachinePauses, PAUSE_TICK_MS, pauseHold, pauseHolds, type HandBack } from './machinePause.ts';
 import { drainOf, newDrain, drainHolds, drainWouldHold, holdReadback, type HeldWorker } from './machineDrain.ts';
 import { runnerHoldText } from '../shared/runnerHold.ts';
@@ -957,7 +957,7 @@ export class Agents {
         const open = this.openWorkOf(info);
         const kind: NeedKind = open.every((w) => needsOf(w) === 'agent') ? 'agent' : 'game';
         // A move is a placement (w1643): only to a computer that takes every request it serves.
-        return pickComputer(this.places().filter((p) => p.id !== placeId(from)), this.lastPlaced, forPriority(this.placement(), lowestPriority(open)), kind)?.pick.id;
+        return pickComputer(this.places().filter((p) => p.id !== placeId(from)), this.lastPlaced, forWork(forPriority(this.placement(), lowestPriority(open)), open.map((w) => w.id)), kind)?.pick.id;
       },
       move: (id, to, why) => this.moveWorker(id, to, why),
       // w1668: an urgent release builds in its computer's slot1: its builder is moved there first.
@@ -4806,7 +4806,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const places = (workflows ? this.placesFor(personForWork(this.cfg, w)) : this.places()).filter((p) => !pin?.ids?.length || namesMachine(pin.ids, p.id));
     const kind: NeedKind = needsOf(w) === 'agent' ? 'agent' : 'game';
     const first: FirstKind | false = needsLive(w) ? 'live' : needsBuild(w) ? 'build' : timedKind(needsTimed(w));
-    const pick = pickComputer(places, this.lastPlaced, forPriority(this.placement(), w.priority), kind, workflows, first);
+    const pick = pickComputer(places, this.lastPlaced, forWork(forPriority(this.placement(), w.priority), w.id), kind, workflows, first);
     if (!pick) {
       this.lostFailed.set(w.id, now);
       console.log(`lost check-in: ${w.id}: ${lostLine(l)}; no computer has room for a fresh worker now, tried again in 10 min (w6768)`);
@@ -7958,9 +7958,10 @@ A report is for a person who asked for one, and people want very few. File one w
    * (w1463): the work changes .github/workflows, for `person`, whose vault GitHub token (where machines.githubFromVault is on)
    * takes the place of each machine's own login.
    */
-  private placeNote(on: string | undefined, kind: NeedKind = 'game', workflows?: { person: string | undefined }, live: boolean | FirstKind = false, priority?: WorkPriority): string {
+  private placeNote(on: string | undefined, kind: NeedKind = 'game', workflows?: { person: string | undefined }, live: boolean | FirstKind = false, priority?: WorkPriority, work?: string): string {
     // Read for the request's priority now (w1643): a computer placement.minPriority reserves above it counts as held for it.
-    return on ? (placementHint(on, workflows ? this.placesFor(workflows.person) : this.places(), this.lastPlaced, forPriority(this.placement(), priority), this.review?.root, kind, !!workflows, live) ?? '') : '';
+    // w6876: and a hold that lets the request through is no hold for it.
+    return on ? (placementHint(on, workflows ? this.placesFor(workflows.person) : this.places(), this.lastPlaced, forWork(forPriority(this.placement(), priority), work), this.review?.root, kind, !!workflows, live) ?? '') : '';
   }
 
   /**
@@ -8237,7 +8238,7 @@ A report is for a person who asked for one, and people want very few. File one w
             const timedPin = this.timedPinProblem(on.toLowerCase(), timedKind(needsTimed(w)));
             if (timedPin) throw new Error(timedPin);
             // Read before it is made: the new sandbox would count as in use (w416).
-            const hint = this.placeNote(on.toLowerCase(), w?.needs ?? 'game', undefined, needsLive(w) ? 'live' : needsBuild(w) ? 'build' : timedKind(needsTimed(w)), w?.priority);
+            const hint = this.placeNote(on.toLowerCase(), w?.needs ?? 'game', undefined, needsLive(w) ? 'live' : needsBuild(w) ? 'build' : timedKind(needsTimed(w)), w?.priority, w?.id);
             const made = await this.machines.createSandbox(on, { name: a.name, branch, base: a.base, startUnity: a.start_unity, seedLibrary: a.seed_library });
             this.lastPlaced = on.toLowerCase();
             return `${made}${hint}`;
@@ -8446,7 +8447,7 @@ ${w.brief}
 ${w.repo ?? ''}
 ` : ''}${a.prompt}`) ? { person: w ? personForWork(this.cfg, w) : requestedBy.userId } : undefined;
             // Work that needs a Live view goes to placement.live first (w1600): said in the note, by request or prompt.
-            const hint = this.placeNote(newOn, needs, workflows, needsLive(w, a.prompt) ? 'live' : needsBuild(w, a.prompt) ? 'build' : timedKind(needsTimed(w, a.prompt)), w?.priority);
+            const hint = this.placeNote(newOn, needs, workflows, needsLive(w, a.prompt) ? 'live' : needsBuild(w, a.prompt) ? 'build' : timedKind(needsTimed(w, a.prompt)), w?.priority, w?.id);
             // w2054: what placement named for it and each computer's load at that moment, read before it is placed; portal_logs shows it.
             const placedLog = newOn ? this.placedLog(w?.id ?? nextId, newOn, needs, needsLive(w, a.prompt) ? 'live' : needsBuild(w, a.prompt) ? 'build' : timedKind(needsTimed(w, a.prompt)), w?.priority) : undefined;
             // A sandbox a waiting worker released on its own branch is switched to a fresh one first (w640), never for work
@@ -10495,7 +10496,8 @@ ${w.repo ?? ''}
     // w1944: since when, read at every read of the room (the page, list_work, the blocker watch each minute, the capacity ping),
     // on the clock the WRONG flag reads (Orchestrators.now).
     const now = this.orchestrators?.now().getTime() ?? Date.now();
-    const keys = new Set([...r.game.map((id) => `game:${id}`), ...r.agent.map((id) => `agent:${id}`), ...(r.reserved ?? []).flatMap((x) => x.for.map((k) => `${k}:${x.id}`))]);
+    // w6876: and a held computer whose hold lets some request through: room for that request, so its room stands (roomStood).
+    const keys = new Set([...r.game.map((id) => `game:${id}`), ...r.agent.map((id) => `agent:${id}`), ...(r.reserved ?? []).flatMap((x) => x.for.map((k) => `${k}:${x.id}`)), ...r.held.filter((h) => h.except?.length).flatMap((h) => h.for.map((k) => `${k}:${h.id}`))]);
     for (const k of [...this.roomSeen.keys()]) if (!keys.has(k)) this.roomSeen.delete(k);
     for (const k of keys) if (!this.roomSeen.has(k)) this.roomSeen.set(k, now);
     return { ...r, since: Object.fromEntries([...keys].map((k) => [k, this.roomSeen.get(k)!])) };
