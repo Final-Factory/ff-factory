@@ -931,8 +931,9 @@ should eventually be on for all workers"): the rollout ends with `on` for every 
   --slot-claude-home`, `install.ps1 -SlotClaudeHome`), read at the daemon's start, which sets `FF_CLAUDE_SLOT_HOMES` for
   its agent hosts. `warn` makes and fills the homes and moves no agent; `on` moves them; `off` (the default) makes nothing
   and moves nobody. Every OS takes it.
-- **Rollout.** warn on biscuit, then `on` there once the warn lines and the homes' plugins were read; then warn and `on`
-  on the other machines, macOS, Linux and Windows alike, until every worker runs `on`. The enforce change (each slot's
+- **Rollout.** LothDesktop first (lothsahn: "Prototype worker changes in LothDesktop for now."): warn there, then `on`
+  once the warn lines and the homes' plugins were read, by a daemon update and never a restart of LothDesktop itself;
+  then warn and `on` on every other machine, macOS, Linux and Windows alike, until every worker runs `on`. The enforce change (each slot's
   fence closed to the other slots' homes) is a separate PR with an unattended recovery and lothsahn's go.
 - **Way back.** `slot_claude_home off` and a daemon restart: new agents start in the shared home. The slot homes stay on
   disk (about 25 MB each) and their transcripts were never in them.
