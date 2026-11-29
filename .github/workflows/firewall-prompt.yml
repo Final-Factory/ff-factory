@@ -1,0 +1,37 @@
+name: Worker firewall prompt end to end
+
+# w6948: the player-slot and Unity-editor firewall rules firewall.ps1 makes, narrowed to the tailnet and the home network
+# (LocalSubnet), keep Windows' "allow this app" prompt away on a real Windows, and read back as the install's check expects
+# (scripts/worker/test/firewall-prompt-e2e.ts). GitHub's Windows runner is elevated and throwaway: the test turns the
+# firewall's notifications on, which a worker never does. On pull requests and by hand only; never on a push to main,
+# whose pull request ran it (w925).
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'scripts/worker/firewall.ps1'
+      - 'scripts/worker/test/firewall-prompt-e2e.ts'
+      - 'server/agentNode.ts'
+      - '.github/workflows/firewall-prompt.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: firewall-prompt-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  firewall-prompt:
+    name: Firewall prompt (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+      - name: Narrowed slot and editor rules, a prompt's rule removed, no prompt; a control with no rule prompts
+        run: node scripts/worker/test/firewall-prompt-e2e.ts "${{ runner.temp }}\w6948-firewall"
