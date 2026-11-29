@@ -1247,7 +1247,13 @@ export function giveList(dir: string, deeper: string[] = []): { path: string; re
   for (const e of fs.readdirSync(dir)) {
     const p = path.join(dir, e);
     if (isLink(p)) continue;
-    if (deeper.length && (deeper[0] === '*' || deeper[0] === e) && fs.statSync(p).isDirectory()) out.push(...giveList(p, deeper.slice(1)));
+    let st: fs.Stats;
+    try {
+      st = fs.statSync(p);
+    } catch {
+      continue; // gone, or nothing stat can read (review w7023: a name a worker made must never fail the install): given nothing
+    }
+    if (deeper.length && (deeper[0] === '*' || deeper[0] === e) && st.isDirectory()) out.push(...giveList(p, deeper.slice(1)));
     else out.push({ path: p, recursive: true });
   }
   return out;

@@ -170,9 +170,10 @@ export function ensureSlotHome(workerDir: string, slot: string, legacy: string |
     } catch {
       st = undefined;
     }
-    if (st && isLink(l)) {
+    if (isLink(l)) {
       // A link to elsewhere (a junction left on a root that moved, or one a worker swapped) holds nothing of its own:
-      // removed, never followed (removeLink takes the link away, never what it leads to; a Dev Drive junction too).
+      // removed, never followed (removeLink takes the link away, never what it leads to; a Dev Drive junction too, and one
+      // whose target is gone, which lstat cannot read there: review w7023).
       removeLink(l);
       did.push('removed a projects link that pointed elsewhere');
     } else if (st?.isDirectory() && fs.readdirSync(l).length === 0) fs.rmdirSync(l);

@@ -4,12 +4,13 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
-import { agentClaudeEnv, carrySettings, carryTranscript, claudeDirs, claudeJsonFiles, claudeLoginFiles, ensureSlotHome, fencedLoginFiles, LEGACY_VAR, legacyProjectsDirs, loginClaudeEnv, MEDIUM_VAR, mediumPluginClaudeEnv, moveClaudeHome, pluginClaudeEnv, pluginsReady, SLOT_HOME_VAR, slotClaudeDir, slotHomeMode, slotHomeReady, slotHomesIn, startSlotHomes, WORKER_VAR, withoutLoginPaths } from './claudeHome.ts';
+import { agentClaudeEnv, carrySettings, carryTranscript, claudeDirs, claudeJsonFiles, claudeLoginFiles, ensureSlotHome, fencedLoginFiles, LEGACY_VAR, legacyProjectsDirs, loginClaudeEnv, MEDIUM_VAR, mediumPluginClaudeEnv, moveClaudeHome, pluginClaudeEnv, pluginsReady, SLOT_HOME_VAR, slotClaudeDir, slotHomeMode, slotHomeReady, slotHomesIn, slotProjectsLinked, startSlotHomes, WORKER_VAR, withoutLoginPaths } from './claudeHome.ts';
 import { buildOptions, type LaunchSpec } from './launch.ts';
 import { cliTranscriptPath } from './cliTranscript.ts';
 import { resolveUnityMcpServer } from '../machine/unityMcp.ts';
 import { tmpDir } from './testTmp.ts';
 import { isLink, linkTarget, removeLink } from './fsLink.ts';
+import { refsDanglingLstat } from './testRefs.ts';
 
 function world() {
   const base = tmpDir('claudehome-');
@@ -528,6 +529,22 @@ test('ensureSlotHome refuses a slot home or ff-slots that is a link, and writes 
   assert.throws(() => ensureSlotHome(w.dir, 'slot2', w.legacy), /not a folder of its own/);
   assert.deepEqual(fs.readdirSync(target), [], 'no slot folder made in the target');
   assert.ok(!fs.existsSync(path.join(w.dir, 'projects')));
+});
+
+test('review w7023: a projects junction whose target is gone, which lstat cannot read on a Dev Drive, is removed and linked again', (t) => {
+  const w = world();
+  const made = ensureSlotHome(w.dir, 'slot1', undefined);
+  const l = path.join(made!.dir, 'projects');
+  const gone = path.join(w.base, 'gone');
+  fs.mkdirSync(gone);
+  removeLink(l);
+  fs.symlinkSync(gone, l, LINK);
+  fs.rmdirSync(gone);
+  refsDanglingLstat(t);
+  assert.ok(ensureSlotHome(w.dir, 'slot1', undefined)?.did.includes('removed a projects link that pointed elsewhere'));
+  assert.ok(slotProjectsLinked(made!.dir, w.dir), 'linked to the shared transcripts again');
+  assert.deepEqual(fs.readdirSync(made!.dir).sort(), ['projects'], 'nothing moved aside');
+  assert.deepEqual(ensureSlotHome(w.dir, 'slot1', undefined)?.did, [], 'and settled');
 });
 
 test('slotHomeReady is false for a slot home that is a link, however ready what it leads to looks', () => {

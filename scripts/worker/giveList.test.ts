@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { giveList } from './worker.ts';
+import { refsDanglingLstat } from '../../server/testRefs.ts';
 
 const LINK = process.platform === 'win32' ? 'junction' : 'dir';
 
@@ -21,6 +22,12 @@ test("review w7005 (w5616): the installer's ownership walk under claude never go
   fs.symlinkSync(path.join(claude, 'projects'), path.join(claude, 'ff-slots', 'slot1', 'projects'), LINK);
   fs.symlinkSync(outside, path.join(claude, 'planted'), LINK);
   fs.symlinkSync(outside, path.join(claude, 'ff-slots', 'slot2'), LINK);
+  // review w7023: links whose target is gone, which lstat cannot read on a Dev Drive (simulated), never fail the walk
+  fs.mkdirSync(path.join(root, 'gone'));
+  fs.symlinkSync(path.join(root, 'gone'), path.join(claude, 'ff-slots', 'slot3'), LINK);
+  fs.symlinkSync(path.join(root, 'gone'), path.join(claude, 'ff-slots', 'slot1', 'stray'), LINK);
+  fs.rmdirSync(path.join(root, 'gone'));
+  refsDanglingLstat(t);
 
   const got = giveList(claude, ['ff-slots', '*']).map((g) => `${path.relative(root, g.path).split(path.sep).join('/')}${g.recursive ? ' /T' : ''}`).sort();
   assert.deepEqual(got, [
