@@ -71,7 +71,7 @@ import { liveRunGuardModeOf } from './liveRunGuard.ts';
 import { ReadLog, readLogModeOf } from './readLog.ts';
 import { gitPackagesModeOf } from './gitPackages.ts';
 import { UnitySlots, editorInstancePid, editorInstancePidAsync, gamePlayers, unityProcesses, writeShims, isAlive, runsIn, slotRpcHandlers, slotsDir, type Preempt } from './unitySlots.ts';
-import { McpScopes, mcpHomeStatusDir, mcpStatusDir, resolveUnityMcpServer, scopedUnityMcp, uvWarmRuns, mcpPlaces, workerEditorStatusDir, type StdioServer } from './unityMcp.ts';
+import { McpScopes, mcpHomeStatusDir, mcpStatusDir, resolveUnityMcpServer, scopedUnityMcp, uvPythonPin, uvWarmRuns, mcpPlaces, workerEditorStatusDir, type StdioServer } from './unityMcp.ts';
 import { readStatusFilesAsync, type StatusFile } from '../server/unityMcp.ts';
 import { addSecretEnv, addSecretValues, redactSecrets, redactValue, skippedSecrets } from '../server/secrets.ts';
 import { CliScrubber, type CliScrubReport } from '../server/cliScrub.ts';
@@ -81,6 +81,7 @@ import { FileTail, defaultEventsFile } from '../server/maxEvents.ts';
 import { OutsideWatch, outsideWatchFile, readOutsideWatch } from './outsideWatch.ts';
 import { copyTree, removeTree, run } from '../server/proc.ts';
 import { agentClaude, probeBaseline } from './baseline.ts';
+import { readMachineConfigReport } from './machineConfig.ts';
 import type { MachineBaseline } from '../shared/machineBaseline.ts';
 import { workerCopier, type WorkerCopy } from './workerCopy.ts';
 import { probeReadFenceWin } from './readFenceWin.ts';
@@ -2573,7 +2574,7 @@ export class Daemon {
       const root = this.cfg.root;
       void (async () => {
         for (const [dir, forWhom] of [[mediumUvCacheDir(root), 'Medium agents'], [workerUvCacheDir(root), 'sandbox agents']] as const) {
-          const m = await this.uvWarmAsDaemon(dir, () => warmUvCache(command, uvWarmRuns({ command, args }), dir, runQuietEnv, {}, forWhom, { root, appDir: appDirOfConfig(this.cfg) })).catch((e) => `unity mcp: filling the uv cache for ${forWhom} failed: ${(e as Error).message}`);
+          const m = await this.uvWarmAsDaemon(dir, () => warmUvCache(command, uvWarmRuns({ command, args }), dir, runQuietEnv, uvPythonPin(appDirOfConfig(this.cfg)), forWhom, { root, appDir: appDirOfConfig(this.cfg) })).catch((e) => `unity mcp: filling the uv cache for ${forWhom} failed: ${(e as Error).message}`);
           if (m) log(m);
         }
       })();
@@ -3096,6 +3097,16 @@ export class Daemon {
     while (this.outbox.length && this.ws?.readyState === WebSocket.OPEN) this.ws.send(this.outbox.shift()!);
   }
 
+  /** w6949: the machine config report for the hello (machine/machineConfig.ts); a failed read says why, never throws. */
+  private machineConfigReport() {
+    try {
+      return readMachineConfigReport({ configFile: this.cfg.configFile, root: this.cfg.root, home: HOME });
+    } catch (e) {
+      log(`machine config (w6949): ${(e as Error).message}`);
+      return undefined;
+    }
+  }
+
   /** The OS and claude version probes of the last hello (w970): a reconnect within an hour reuses them. */
   private helloProbes?: { at: number; osv: { code: number; stdout: string }; claude: { code: number; stdout: string }; baseline?: MachineBaseline };
   /** Whether this computer offers the lab's fixtures, as last looked (w6486: offeredDir runs off the event loop). */
@@ -3213,6 +3224,8 @@ export class Daemon {
         platform: machinePlatformOf(process.platform),
         // w6603: its tools' versions and feature keys, for the portal's per-OS drift check.
         ...(baseline ? { baseline } : {}),
+        // w6949 (warn stage): where daemon.json is off its machine config, and the config's portal section to compare.
+        machineConfig: this.machineConfigReport(),
       },
     });
     this.flush();
@@ -4903,7 +4916,7 @@ export class Daemon {
       if (mcp.server) {
         const { APPDATA, LOCALAPPDATA } = lowEnv(root, undefined, 'PATH', undefined);
         const server = mcp.server;
-        void this.uvWarmAsDaemon(workerUvCacheDir(root), () => warmUvCache(server.command, uvWarmRuns(server), workerUvCacheDir(root), runQuietEnv, { APPDATA, LOCALAPPDATA }, 'Low agents', { root, appDir: appDirOfConfig(this.cfg) })).then((m) => m && log(m)).catch((e) => log(`unity mcp: filling the uv cache for Low agents failed: ${(e as Error).message}`));
+        void this.uvWarmAsDaemon(workerUvCacheDir(root), () => warmUvCache(server.command, uvWarmRuns(server), workerUvCacheDir(root), runQuietEnv, { APPDATA, LOCALAPPDATA, ...uvPythonPin(appDirOfConfig(this.cfg)) }, 'Low agents', { root, appDir: appDirOfConfig(this.cfg) })).then((m) => m && log(m)).catch((e) => log(`unity mcp: filling the uv cache for Low agents failed: ${(e as Error).message}`));
       }
       // w5347: a Low compiler server on an install's own path takes every Medium compile on the machine; end it at once.
       // w5938: off the event loop (compilerServersAsync), and one look at a time.

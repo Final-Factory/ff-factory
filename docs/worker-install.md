@@ -82,7 +82,7 @@ check fails**, listing every problem with its fix:
 
 - not elevated (Windows); node 22.6+; git 2.48+ (decision 12: it offers `winget install --id Git.Git -e` and installs only on an explicit "y"; on a Mac it names `brew upgrade git`); git-lfs; Claude Code;
 - the root: an absolute path whose parent exists, empty or new, or this machine's earlier install (a re-run);
-- at least 20 GB free there (the clone is about 11 GB; each sandbox 15 to 125 GB on BEAST, measured in w511);
+- at least 20 GB free there (the clone is about 11 GB; each sandbox 15 to 125 GB on BEAST, measured in w511). An update of a root that has its clone only warns below 20 GB (w6936): it keeps the clone, fetches nothing into it and replaces only the daemon's code, and puts the old daemon back by itself if the new one does not come up. It also warns below 2 GB where the daemon's code goes. Warn-only for now; any refusal comes in a separate change;
 - the portal answers and accepts the credential for this machine id (`GET /machine/whoami`);
 - no daemon already installed under the same service name from elsewhere (that is a migration);
 - someone is logged on (Windows: the daemon runs in the interactive session for the Claude login, the GPU and Unity).
@@ -882,6 +882,10 @@ the update's and tools run's line: `warn` (unset) reports, `off` says nothing, `
 puts back what is off), **not built yet**: it runs as warn until its own PR, which needs lothsahn's go (the lockout rule).
 The daemon's flags are reported whatever the setting. Mac and Linux have no helpers outside the root to read: their
 slot config and supervisor are rewritten by every install.
+
+After the helper baseline, every update, tools run and fresh install also prints the machine config's line
+(`Machine config (w6949...)`, warn only): where daemon.json is off the machine's `machine.json`, kept at the OS's config
+place outside the root. Nothing writes that file yet: docs/machine-config.md.
 
 Measured before this stage (registry read-backs, unelevated): BEAST (w6915), LothDesktop (w6916) and LothLaptop (w6912)
 all have the agent node's rule open to any address, so each reads `install.nodeRule any address`.

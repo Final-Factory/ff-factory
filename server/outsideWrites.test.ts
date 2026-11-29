@@ -137,6 +137,7 @@ const KNOWN: Record<string, [number, string]> = {
   'server/reaper.ts': [3, 'reads'],
   'server/rootFence.ts': [5, 'guard: path lists only'],
   'server/tmpWriteFence.ts': [5, 'guard (w6008): path patterns it warns on; writes nothing'],
+  'shared/machineConfig.ts': [1, "w6949: the machine config's place, %ProgramData%\\FinalFactory\\machine.json on Windows (machineConfigPath; outside the root on purpose, lothsahn); the warn stage only reads it (docs/machine-config.md)"],
   'server/secretGuard.ts': [3, 'guard: path lists only'],
   'server/standingGuard.ts': [1, 'guard: path lists only'],
   'server/testHistoryCi.ts': [1, 'the portal\'s own scratch'],
