@@ -4,4 +4,4 @@
   refused `--machine-config` as an unknown option; it now takes it, as install.ps1 and the daemon link already did. A test
   (`server/w7007MachineUpdateSwitches.test.ts`) fails when the installer gains a switch the tool lacks, on every OS.
   `machine_config enforce` goes only over the daemon link, whose update job puts daemon.json back if the new daemon does
-  not come back; by ssh, which has no put-back, it is refused and nothing runs.
+  not come back; by ssh, which has no put-back, a `machine_update` naming it is refused and nothing runs.
