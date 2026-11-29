@@ -74,7 +74,7 @@ export const STORE_ALIAS_ONLY = 'missing (only the Microsoft Store alias)';
  * trustedPython: its own pinned copy, else a python on a PATH with no worker-writable folder), and when there is none the
  * command is empty and its value says why: 'missing', or STORE_ALIAS_ONLY (w6899: LothLaptop's daemon had only that).
  */
-export function toolCommands(o: { root?: string; appDir?: string; claude?: string; platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; exists?: (p: string) => boolean }): Record<string, [string, string[]]> {
+export function toolCommands(o: { root?: string; appDir?: string; claude?: string; agentPython?: string | null; platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; exists?: (p: string) => boolean }): Record<string, [string, string[]]> {
   const platform = o.platform ?? process.platform;
   const exists = o.exists ?? fs.existsSync;
   const nodeDir = agentNodePathDir(o.root, platform, exists);
@@ -89,14 +89,16 @@ export function toolCommands(o: { root?: string; appDir?: string; claude?: strin
     python: o.appDir ? daemonPythonCommand(o.appDir, o.root, platform, o.env ?? process.env, o.exists) : [pythonExe(o.env ?? process.env, platform), ['--version']],
     // w7004 step 6: the python agents run, the pinned one once it is placed (server/agentPython.ts pinnedAgentPython), else
     // PATH's by its absolute path; a Microsoft Store alias is never run (it opens the Store), and its value says so.
-    agentPython: agentPythonCommand(o.root, o.appDir, platform, o.env ?? process.env, exists),
+    // The daemon passes its once-per-start decision (agentPython: its folder, or null for none), so a probe never hashes
+    // the Windows copy's whole tree on the event loop again (w7110 review); without it, the stamp is checked here.
+    agentPython: agentPythonCommand(o.root, o.appDir, platform, o.env ?? process.env, exists, o.agentPython),
     // w7004 step 3b: the pinned uv agents and the daemon run, once its stamp checks (sharedCaches.ts pinnedUv), else PATH's.
     uv: [(o.root || o.appDir ? pinnedUv(o.root, o.appDir ?? '', platform, { isFile: (p) => exists(p) })?.uv : undefined) ?? 'uv', ['--version']],
   };
 }
 
-function agentPythonCommand(root: string | undefined, appDir: string | undefined, platform: NodeJS.Platform, env: NodeJS.ProcessEnv, exists: (p: string) => boolean): [string, string[]] {
-  const dir = root || appDir ? pinnedAgentPython(root, appDir ?? '', platform, { isFile: (p) => exists(p) }) : undefined;
+function agentPythonCommand(root: string | undefined, appDir: string | undefined, platform: NodeJS.Platform, env: NodeJS.ProcessEnv, exists: (p: string) => boolean, decided?: string | null): [string, string[]] {
+  const dir = decided !== undefined ? (decided ?? undefined) : root || appDir ? pinnedAgentPython(root, appDir ?? '', platform, { isFile: (p) => exists(p) }) : undefined;
   if (dir) return [platform === 'win32' ? path.win32.join(dir, 'python.exe') : path.posix.join(dir, 'python3'), ['--version']];
   const found = resolveTool(pythonExe(env, platform), env, platform, exists);
   if (!found) return ['', ['missing']];
@@ -207,7 +209,7 @@ export function resetHelperFlags(): void {
 }
 
 /** Runs each tool's --version (in parallel, 15 s each) and reads the daemon's feature keys and the install's helpers. */
-export async function probeBaseline(o: { run: ProbeRun; cfg: Record<string, unknown>; root?: string; appDir?: string; home?: string; claude?: string; platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; exists?: (p: string) => boolean; ps?: (script: string) => Promise<string>; helperWaitMs?: number; daemonExe?: string; helpers?: Record<string, string> }): Promise<MachineBaseline> {
+export async function probeBaseline(o: { run: ProbeRun; cfg: Record<string, unknown>; root?: string; appDir?: string; home?: string; claude?: string; agentPython?: string | null; platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; exists?: (p: string) => boolean; ps?: (script: string) => Promise<string>; helperWaitMs?: number; daemonExe?: string; helpers?: Record<string, string> }): Promise<MachineBaseline> {
   const cmds = toolCommands(o);
   // w7093 review: `helpers`, a helper read already finished (the late one a hello went without), is taken as it is, not read again.
   const helpers = o.helpers ? Promise.resolve(o.helpers) : helperFlagsFor(() => installFlags(o.root, o.platform ?? process.platform, o.ps ?? localPs, o.env), o.helperWaitMs ?? 15_000);
