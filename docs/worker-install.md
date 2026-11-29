@@ -143,10 +143,16 @@ nothing (scripts/worker/elevatedCheck.ts). A command line with no `--sha256` at 
 before w7032 still in memory, and only warns: it ran unchecked before too, and nothing can strip the hash from a newer
 caller's command line. It then checks every step's fields: this code's own firewall.ps1 or
 devdrive.ps1 with only their parameters, the firewall paths under the root, the key file the shared
-`administrators_authorized_keys`, a SID that is one. The field check is **warn only** (a `WARNING: administrator step
-check` line in the install's output); `--check enforce` refuses, and making that the default is a later PR on
-lothsahn's go. Recovery with nobody at the PC: `FFW_ELEVATED_HASH=warn` in the environment of the installer or update
-(over the portal's ssh) makes the hash check warn too. macOS and Linux have no administrator step: the installer runs
+`administrators_authorized_keys`, a SID that is one. Since w7035 the installer passes `--check enforce`: a step out of
+range refuses them all before any runs (a `FAILED: refused the administrator steps` line). A command line with no
+`--check` (an installer from before w7035 still in memory) only warns (`WARNING: administrator step check`). Recovery
+with nobody at the PC, in the environment of the installer or update (over the portal's ssh): `FFW_ELEVATED_CHECK=warn`
+makes the field check warn and run the steps, as before w7035, and `FFW_ELEVATED_HASH=warn` makes the hash check warn. One refused field refuses the whole batch, the ssh key step with it. On a fresh install there is no ssh yet, so the way back
+is `FFW_ELEVATED_CHECK=warn` in the environment of an install run by hand or over ssh. The installer refuses a bad
+`--firewall-suffix` when it reads the option, and writes `--dev-drive-skip` as `U,T` whatever form it was given, so neither
+reaches the check as a refusal. A process of the same account can also set `FFW_ELEVATED_CHECK=warn` in the caller's
+environment. That is no new hole: such a process already controls the non-elevated caller and its checkout. The check
+guards the steps file and the fields between the caller and the elevated half, not a compromised caller. macOS and Linux have no administrator step: the installer runs
 as the account and never elevates there, and `elevatedSteps` refuses rather than start one.
 
 **The administrator step's code** (w7036): the elevated half no longer runs code or writes a log the account can change.
@@ -186,7 +192,8 @@ portal's ssh. It runs the same node, script and arguments as before w7036, throu
   An account can force that: delete or lock a source file after the installer reads it, so the copy fails. The bootstrap
   writes the reason to the protected `elevated.log` before the checkout's code starts (w7058), and it does the same for a
   changed copy's hash. The installer joins that log into what it shows, so the account can make the downgrade happen but
-  cannot hide it. Enforce (w7049) refuses instead.
+  cannot hide it short of the code that then runs elevated: that code (the checkout's, or a copy whose hash changed)
+  could rewrite the log after the bootstrap's line. Only enforce (w7049) closes that; it refuses instead.
 - The checkout is writable by the account at rest. The route closes the gap between the installer reading the code and
   the elevated half running it, not a change made before the installer starts.
 - A process that is already elevated (an administrator's ssh update) still runs the steps itself, from its own code.
@@ -678,7 +685,8 @@ reinstalling beast and m5 on 2026-10-07, f3f19c0 → 9ea8476):
   ask again until something new is missing"); the machine's card keeps saying so. `install_helpers` is gone.
   The read log's elevated helper (the SYSTEM task `FFFactoryReadLog`, w6599, [worker-fence.md](worker-fence.md)) is one
   of these steps on every Windows PC but a second instance (a firewall suffix): every install and update re-makes it, and
-  an unattended update counts `readLogTask missing` (read with `schtasks /query`) as drift to heal.
+  an unattended update counts `readLogTask missing` as drift to heal: read unelevated through the Task Scheduler, the task
+  counts as there only when it runs as SYSTEM from `<ProgramData>\FFFactoryReadLog\bin` (w7091), not by its name alone.
   On a Mac the same administrator step (sudo) builds the read log's root helper, the LaunchDaemon
   `com.finalfactory.readlog` (w7024, [worker-fence.md](worker-fence.md#the-read-log-on-macos-w7024)); an update with no
   terminal says its command, `worker.ts read-log-helper --root <root>`, instead. The person also gives `/usr/bin/eslogger`
