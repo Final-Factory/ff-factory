@@ -1,7 +1,7 @@
 // w6919: tools.sh, the one tools step join.sh and install.sh both run on a Mac or Linux PC (docs/worker-install.md
 // "The tools"). These run its node placement against a fake tarball in a temp folder: no download, nothing outside it.
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -11,7 +11,7 @@ import { DAEMON_PYTHON, DAEMON_PYTHON_FOLDER } from '../../server/daemonPythonPi
 import { DAEMON_GIT_LFS_FOLDER, GIT_LFS } from '../../server/gitLfsPin.ts';
 import { FENCE_READ_ALLOW } from '../../server/daemonReads.ts';
 import { tmpDir } from '../../server/testTmp.ts';
-import { pathWithFirst, pinnedLfsDir, pinnedNode, pinnedNodeDir, placePinnedTools, toolsOnlyRoot } from './unixTools.ts';
+import { pathWithFirst, pinnedLfsDir, pinnedNode, pinnedNodeDir, placePinnedTools, toolsOnlyRoot, withoutGonePinned } from './unixTools.ts';
 
 const isWin = process.platform === 'win32';
 const TOOLS = path.join(import.meta.dirname, 'tools.sh');
@@ -177,18 +177,152 @@ test('tools.sh places the pinned Python in the root, keeps a right one, and keep
   assert.match(all.out, /WARNING/);
 });
 
-test('placePinnedTools: worker.ts runs tools.sh ff_place_pinned from the checkout it installs, and a failure is only said', () => {
+/** A checkout whose tools.sh defines ff_place_pinned as `body` (the root is $1). */
+function fakeCheckout(body: string): string {
   const src = tmpDir('ffplace-');
-  const said: string[] = [];
-  const calls: string[][] = [];
-  placePinnedTools(src, '/r', (l) => said.push(l), (c, a) => (calls.push([c, ...a]), { status: 0, stdout: '', stderr: '' }));
-  assert.equal(calls.length, 0, 'a checkout without tools.sh (an older one) is left alone');
   fs.mkdirSync(path.join(src, 'scripts', 'worker'), { recursive: true });
-  fs.writeFileSync(path.join(src, 'scripts', 'worker', 'tools.sh'), '');
-  placePinnedTools(src, '/r', (l) => said.push(l), (c, a) => (calls.push([c, ...a]), { status: 3, stdout: 'Pinned node: x (kept)\n', stderr: '' }));
-  assert.deepEqual(calls, [['bash', '-c', 'source "$1" && ff_place_pinned "$2"', 'ff-tools', path.join(src, 'scripts', 'worker', 'tools.sh'), '/r']]);
-  assert.equal(said[0], 'Pinned node: x (kept)');
-  assert.match(said[1]!, /WARNING: the pinned tools step \(tools\.sh\) exited 3/);
+  fs.writeFileSync(path.join(src, 'scripts', 'worker', 'tools.sh'), `ff_place_pinned() {\n${body}\n}\n`);
+  return src;
+}
+
+test('placePinnedTools: worker.ts runs tools.sh ff_place_pinned from the checkout it installs, and a failure is only said', { skip: isWin && 'bash: Mac and Linux' }, async () => {
+  const said: string[] = [];
+  await placePinnedTools(tmpDir('ffplace-'), '/r', (l) => said.push(l));
+  assert.equal(said.length, 0, 'a checkout without tools.sh (an older one) is left alone');
+  await placePinnedTools(fakeCheckout('echo "Pinned node: x (kept) at $1"; echo oops >&2; return 3'), '/r', (l) => said.push(l));
+  assert.deepEqual(said.slice(0, 2).sort(), ['Pinned node: x (kept) at /r', 'oops'].sort());
+  assert.match(said[2]!, /WARNING: the pinned tools step \(tools\.sh\) exited 3/);
+});
+
+test('placePinnedTools streams each line as it comes (w6937), so a slow download shows in the update log', { skip: isWin && 'bash: Mac and Linux' }, async () => {
+  const at: [string, number][] = [];
+  const t0 = Date.now();
+  await placePinnedTools(fakeCheckout('echo first; sleep 1.5; echo second'), '/r', (l) => at.push([l, Date.now() - t0]));
+  const total = Date.now() - t0;
+  assert.deepEqual(at.map(([l]) => l), ['first', 'second']);
+  assert.ok(at[0]![1] < total - 1000, `the first line came at ${at[0]![1]} ms, before the step ended at ${total} ms`);
+});
+
+test('placePinnedTools: the timeout ends tools.sh and its download (w6937), and is only said', { skip: isWin && 'bash: Mac and Linux' }, async () => {
+  const tmp = tmpDir('ffplacekill-');
+  const pidFile = path.join(tmp, 'curl.pid');
+  const said: string[] = [];
+  // A stand-in for curl: a child of bash that would run for a minute.
+  await placePinnedTools(fakeCheckout(`sleep 60 & echo $! >"${pidFile}"; echo started; wait`), '/r', (l) => said.push(l), 1500);
+  assert.equal(said[0], 'started');
+  assert.match(said.at(-1)!, /took longer than .* and was ended, with its downloads/);
+  const pid = Number(fs.readFileSync(pidFile, 'utf8'));
+  let alive = true;
+  for (let i = 0; i < 20 && alive; i++) {
+    try {
+      process.kill(pid, 0);
+      await new Promise((r) => setTimeout(r, 100));
+    } catch {
+      alive = false;
+    }
+  }
+  assert.equal(alive, false, 'the child (curl) is ended with bash');
+});
+
+// w6937: a killed placement's leftovers go at the next one, and a re-pin's old copies go once the new one is checked.
+test('tools.sh clears a killed placement\'s stage folders, old copies and half download (over an hour old), and puts back an old copy left with nothing in its place', { skip: isWin && 'bash: Mac and Linux' }, () => {
+  const tmp = tmpDir('fftoolstidy-');
+  const good = fakeTarball(tmp, V);
+  const env = { TMPDIR: tmp, FF_TOOLS_NODE_BASE: path.join(tmp, `base-${V}`), FF_TOOLS_NODE_ASSET: `${good.name} ${good.sha}` };
+  const root = path.join(tmp, 'root');
+  const daemon = path.join(root, 'daemon');
+  const dir = pinnedNodeDir(root);
+  assert.equal(place(root, env).rc, 0);
+  const now = Math.floor(Date.now() / 1000);
+  const old = now - 7200;
+  const left = [`${DAEMON_NODE_FOLDER}-${old}.part`, `${DAEMON_NODE_FOLDER}.old-${old}`, `node-v1.0.0-${old}.part`, `node-v1.0.0.old-${old}`];
+  const live = [`${DAEMON_NODE_FOLDER}-${now}.part`, `${DAEMON_NODE_FOLDER}.old-${now}`];
+  for (const n of [...left, ...live]) fs.mkdirSync(path.join(daemon, n));
+  const half = path.join(daemon, 'node-package', `${good.name}.part`);
+  fs.writeFileSync(half, 'x');
+  const hour = new Date(Date.now() - 2 * 3600_000);
+  fs.utimesSync(half, hour, hour);
+  const r = place(root, env);
+  assert.equal(r.rc, 0, r.out);
+  assert.match(r.out, /\(kept\)/);
+  for (const n of left) assert.ok(!fs.existsSync(path.join(daemon, n)), `${n} is cleared`);
+  for (const n of live) assert.ok(fs.existsSync(path.join(daemon, n)), `${n} (a placement that may still run) stays`);
+  assert.ok(!fs.existsSync(half), 'the half download is cleared');
+  for (const n of live) fs.rmSync(path.join(daemon, n), { recursive: true });
+
+  // Killed between setting the old copy aside and putting the new one in: the old copy comes back, and is then checked.
+  fs.renameSync(dir, path.join(daemon, `${DAEMON_NODE_FOLDER}.old-${old}`));
+  const back = place(root, env);
+  assert.equal(back.rc, 0, back.out);
+  assert.match(back.out, /put .* back at/);
+  assert.match(back.out, /\(kept\)/);
+  assert.equal(fs.readFileSync(path.join(dir, '.ff-pinned'), 'utf8').trim(), good.sha);
+
+  // A dry run touches nothing.
+  fs.mkdirSync(path.join(daemon, left[0]!));
+  place(root, { ...env, FF_TOOLS_DRY: '1' });
+  assert.ok(fs.existsSync(path.join(daemon, left[0]!)));
+});
+
+const psWorks = !isWin && spawnSync('ps', ['-A', '-ww', '-o', 'command=']).status === 0;
+test('tools.sh removes the copies of other versions once the pinned one is there, but not one a running process uses, and not the package folder', { skip: isWin && 'bash: Mac and Linux' }, async () => {
+  const tmp = tmpDir('fftoolsprune-');
+  const good = fakeTarball(tmp, V);
+  const env = { TMPDIR: tmp, FF_TOOLS_NODE_BASE: path.join(tmp, `base-${V}`), FF_TOOLS_NODE_ASSET: `${good.name} ${good.sha}` };
+  const root = path.join(tmp, 'root');
+  const daemon = path.join(root, 'daemon');
+  const oldCopy = (n: string, stamped = true) => {
+    fs.mkdirSync(path.join(daemon, n, 'bin'), { recursive: true });
+    if (stamped) fs.writeFileSync(path.join(daemon, n, '.ff-pinned'), 'sha\n');
+    const exe = path.join(daemon, n, 'bin', 'node');
+    fs.writeFileSync(exe, '#!/bin/sh\nsleep 30\n');
+    fs.chmodSync(exe, 0o755);
+    return exe;
+  };
+  oldCopy('node-v22.1.0');
+  oldCopy('node-v20.0.0', false);
+  const running = oldCopy('node-v23.0.0');
+  const p = spawn(running, [], { stdio: 'ignore' });
+  try {
+    await new Promise((r) => setTimeout(r, 300));
+    const r = place(root, env);
+    assert.equal(r.rc, 0, r.out);
+    if (!psWorks) {
+      // ps refused (an agent's sandbox): every copy counts as in use, and none goes.
+      assert.match(r.out, /node-v22\.1\.0 \(another version\) is in use/);
+      assert.ok(fs.existsSync(path.join(daemon, 'node-v22.1.0')));
+      return;
+    }
+    assert.match(r.out, /removed .*node-v22\.1\.0 \(another version\)/);
+    assert.ok(!fs.existsSync(path.join(daemon, 'node-v22.1.0')), 'a placed copy of another version goes');
+    assert.ok(fs.existsSync(path.join(daemon, 'node-v20.0.0')), 'a folder the installer did not place (no .ff-pinned) stays');
+    assert.ok(fs.existsSync(path.join(daemon, 'node-v23.0.0')), 'the copy a running process uses (the daemon before its reload) stays');
+    assert.match(r.out, /node-v23\.0\.0 \(another version\) is in use/);
+    assert.ok(fs.existsSync(path.join(daemon, 'node-package', good.name)), 'the package folder stays');
+  } finally {
+    p.kill('SIGKILL');
+  }
+  await new Promise((r) => setTimeout(r, 300));
+  const later = place(root, env);
+  assert.match(later.out, /\(kept\)/);
+  assert.ok(!fs.existsSync(path.join(daemon, 'node-v23.0.0')), 'the next run removes it once nothing uses it');
+});
+
+test('tools.sh counts a pinned folder on its own PATH as in use (review r404 N1: git runs git-lfs from PATH, which ps does not show)', { skip: isWin && 'bash: Mac and Linux' }, () => {
+  const tmp = tmpDir('fftoolsinuse-');
+  const dir = path.join(tmp, 'daemon', 'git-lfs-3.0.0');
+  fs.mkdirSync(dir, { recursive: true });
+  const inUse = (pathValue: string) => spawnSync('bash', ['-c', 'source "$1" && ff_dir_in_use "$2"', 'ff-tools', TOOLS, dir], { env: { ...process.env, PATH: pathValue } }).status;
+  assert.equal(inUse(`${dir}:${process.env.PATH}`), 0, 'on PATH: in use');
+  assert.equal(inUse(`${process.env.PATH}:${dir}/bin`), 0, 'a folder under it on PATH: in use');
+  assert.equal(inUse(`${process.env.PATH}:${dir}0`), psWorks ? 1 : 0, 'a longer name is not it (and with ps refused, everything is in use)');
+});
+
+test('withoutGonePinned: a pinned folder tools.sh removed leaves the PATH; folders still there, and the rest, keep their place', () => {
+  const there = new Set(['/r/daemon/node-v24.22.1', '/r/daemon/git-lfs-3.8.1']);
+  const value = '/r/daemon/git-lfs-3.8.1:/r/daemon/git-lfs-3.7.0:/r/daemon/node-v22.1.0/bin:/r/daemon/node-v24.22.1/bin:/usr/bin:/r/daemon/bin:/x/daemon/node-v1/bin';
+  assert.equal(withoutGonePinned(value, '/r/daemon', (p) => there.has(p)), '/r/daemon/git-lfs-3.8.1:/r/daemon/node-v24.22.1/bin:/usr/bin:/r/daemon/bin:/x/daemon/node-v1/bin');
+  assert.equal(withoutGonePinned('/usr/bin:/bin', '/r/daemon/', () => false), '/usr/bin:/bin');
 });
 
 // w6924: git-lfs, its static release build, placed the same way and put first on PATH.
