@@ -252,6 +252,15 @@ test('readUnixHelpers: a Mac or Linux install is read from the machine: the slot
   // Remote Login on and the key gone (a person's edit): off the baseline; the next update writes it back, no prompt.
   assert.equal((await at({ [keys]: 'ssh-ed25519 AAAAother x\n' }, true))['install.portalSsh'], 'missing (sshd runs, no key)');
   assert.equal((await at({}, 'throw'))['install.portalSsh'], 'unread');
+  // A commented-out key is no key (as the installer's writer reads the file), nor is the blob inside another word.
+  assert.equal((await at({ [keys]: '# ssh-ed25519 AAAAblob portal\n' }, true))['install.portalSsh'], 'missing (sshd runs, no key)');
+  assert.equal((await at({ [keys]: 'ssh-ed25519 AAAAblobX portal\n' }, true))['install.portalSsh'], 'missing (sshd runs, no key)');
+  assert.equal((await at({ [keys]: 'from="100.64.0.0/10" ssh-ed25519 AAAAblob portal\n' }, true))['install.portalSsh'], 'ok', 'after options');
+  // A key file that cannot be read is unread, never missing; a slot config that is gone is missing.
+  const denied = (f: string) => { if (f === keys) throw Object.assign(new Error('EACCES'), { code: 'EACCES' }); return read(f); };
+  assert.equal((await readUnixHelpers({ root: '/r', pairs: 2, platform: 'linux', home, read: denied, sshd: async () => true }))['install.portalSsh'], 'unread');
+  const noCfg = (f: string) => { if (f === cfg) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' }); return read(f); };
+  assert.equal((await readUnixHelpers({ root: '/r', pairs: 2, platform: 'linux', home, read: noCfg, sshd: async () => false }))['install.slotFile'], 'missing');
   // The slot config pointing at another root or count: stale.
   assert.equal((await at({ [cfg]: JSON.stringify({ root: '/other/players', count: 2 }) }, true))['install.slotFile'], 'stale');
   assert.equal((await at({ [cfg]: JSON.stringify({ root: '/r/players', count: 3 }) }, true))['install.slotFile'], 'stale');

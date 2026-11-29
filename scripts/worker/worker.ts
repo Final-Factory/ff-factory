@@ -3120,7 +3120,7 @@ export async function tools(root: string, ownerFlag?: string): Promise<number> {
 }
 
 /**
- * w6913, warn stage: where this Windows computer is off the helper baseline the installer gives every Windows worker
+ * w6913: where this computer is off the helper baseline the installer gives every worker of its OS
  * (machine/helperBaseline.ts), read from the machine itself, unelevated, whatever root.json remembers: a join whose
  * prompt was declined or skipped, or an update nobody could answer, leaves root.json and the machine apart. Changes
  * nothing; helperHeal off says nothing.
@@ -3139,7 +3139,7 @@ async function helperBaselineReport(l: Layout, m: Manifest, heal: HelperHealSett
 }
 
 /**
- * helperDrift of this Windows computer as it is now (machine/helperBaseline.ts), read unelevated: [] off Windows, and
+ * helperDrift of this computer as it is now (machine/helperBaseline.ts), read unelevated (a Mac or Linux PC: readUnixHelpers), and
  * undefined when the read itself threw. `keyPlaced`: the portal's key was just written to the account's own file, which
  * root.json lists only after the step. Never throws.
  */

@@ -246,11 +246,6 @@ export function unityEditors(home = os.homedir(), platform: NodeJS.Platform = pr
   return [...out].filter((p) => (isWin ? /unity\.exe$/i.test(p) : true));
 }
 
-/**
- * Reads this Windows computer's helper baseline: the install.* flags (helperFlags). `ps` runs a PowerShell script and
- * answers its output (throws when it fails). Off Windows: {} (Mac and Linux have no helpers outside the root to read; the
- * slot config and supervisor are rewritten by every install, w6913's audit).
- */
 /** Where a Mac or Linux install points scripts outside the daemon at its slots (worker.ts macSlotConfig; player_slots.py). */
 export const unixSlotConfig = (home = os.homedir()) => path.join(home, '.config', 'finalfactory', 'player-slots.json');
 
@@ -295,7 +290,9 @@ export async function readUnixHelpers(o: { root: string; pairs: number; platform
   else if (!keyEntry?.name || !keyEntry.note) portalSsh = 'missing (sshd runs, no key)';
   else {
     try {
-      portalSsh = read(keyEntry.name).split(/\r?\n/).some((line) => line.includes(keyEntry.note!)) ? 'ok' : 'missing (sshd runs, no key)';
+      // As the installer's writer reads the file (portalSsh.ts withAuthorizedKey): a commented-out line is no key.
+      const placed = read(keyEntry.name).split(/\r?\n/).some((line) => !line.trimStart().startsWith('#') && line.split(/[\s,]+/).includes(keyEntry.note!));
+      portalSsh = placed ? 'ok' : 'missing (sshd runs, no key)';
     } catch (e) {
       portalSsh = (e as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing (sshd runs, no key)' : 'unread';
     }
@@ -308,6 +305,10 @@ export async function readUnixHelpers(o: { root: string; pairs: number; platform
   };
 }
 
+/**
+ * Reads this Windows computer's helper baseline: the install.* flags (helperFlags). `ps` runs a PowerShell script and
+ * answers its output (throws when it fails). A Mac or Linux PC is read by readUnixHelpers.
+ */
 export async function readHelperBaseline(o: { root: string; pairs: number; key: boolean; ps: (script: string) => Promise<string>; platform?: NodeJS.Platform; suffix?: string; unity?: string[]; env?: NodeJS.ProcessEnv; read?: (f: string) => string }): Promise<Record<string, string>> {
   if ((o.platform ?? process.platform) !== 'win32') return {};
   const p = helperPrograms(o.root, o.pairs, o.unity ?? unityEditors(undefined, 'win32', o.env));
