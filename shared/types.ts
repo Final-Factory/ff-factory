@@ -797,8 +797,9 @@ export interface PersonPlayReport {
  */
 /**
  * A worker's place in its machine's bench queue by priority (w1628). lothsahn, 2026-10-20: "Yes, the queue should first
- * sort by priority, using the logic the worker is working on within each priority group": the highest priority of its
- * open requests, and those requests.
+ * sort by priority, using the logic the worker is working on within each priority group": the highest priority of the
+ * open requests its current turn serves (w6850, servedBy: a request it holds but no longer serves lends no priority), else
+ * of all its open requests; and those requests.
  */
 export interface BenchPriority {
   priority: WorkPriority;
@@ -3766,7 +3767,7 @@ export interface AppState {
   /** The computers with an agent slot for work that needs no editor (w1098); the same RoomNow as `room` (server/placement.ts). */
   agentRoom?: string[];
   /** Computers with room that a placement hold keeps work off, with who and why (w1089); a Queued request says so. */
-  heldRoom?: { id: string; why: string; for: ('game' | 'agent')[] }[];
+  heldRoom?: { id: string; why: string; for: ('game' | 'agent')[]; except?: string[] }[];
   /** Computers with room that placement.minPriority reserves for higher work (w1643), with their lowest priority: a request at that level may use them. */
   reservedRoom?: { id: string; min: 'normal' | 'high' | 'urgent'; for: readonly ('game' | 'agent')[] }[];
   /** Each computer with room, id to its platform and no-timed-runs reason (w1944): work it cannot run is not Queued wrongly beside it. */

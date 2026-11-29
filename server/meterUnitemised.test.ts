@@ -9,6 +9,7 @@ import { CliTranscriptTail, attachmentChars, cliTranscriptPath, rebuildMeter, re
 import { AgentSession, setQueryForTesting } from './sessions.ts';
 import { fakeQuery } from '../e2e/fakeAgent.ts';
 import { Store } from './store.ts';
+import { tmpDir } from './testTmp.ts';
 import type { SessionInfo, TranscriptEvent } from '../shared/types.ts';
 
 /**
@@ -228,7 +229,9 @@ test('w1556: a conversation with no saved tally is rebuilt from its transcript: 
 });
 
 test('w1556: AgentSession reads Claude Code\'s transcript before each call: hook output and reminders have their categories live', async (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ffsb-cli-live-'));
+  // w6835: the folder goes when this file's process exits (tmpDir, as in providers.test.ts): the session and the store
+  // may still write into it after this test's hooks, and a whole-suite Windows run (46194928788) found it made again.
+  const dir = tmpDir('ffsb-cli-live-');
   const work = path.join(dir, 'work');
   const env = { ...process.env, CLAUDE_CONFIG_DIR: path.join(dir, 'cfg') };
   const sid = 'conv-1556-live';
@@ -256,10 +259,7 @@ test('w1556: AgentSession reads Claude Code\'s transcript before each call: hook
   }) as never);
   t.after(() => setQueryForTesting(fakeQuery() as never));
   const store = new Store(path.join(dir, 'data'));
-  t.after(() => {
-    store.flush();
-    fs.rmSync(dir, { recursive: true, force: true });
-  });
+  t.after(() => store.flush());
   const settle = () => new Promise((r) => setTimeout(r, 30));
   const call = (id: string, u: U, content: unknown[] = [{ type: 'text', text: 'ok' }]) =>
     emit({ type: 'assistant', parent_tool_use_id: null, uuid: `as-${id}`, session_id: sid, message: { id, model: 'claude-opus-5-5', content, usage: { input_tokens: u.in ?? 0, cache_read_input_tokens: u.cr, cache_creation_input_tokens: u.cw, output_tokens: 0 } } });

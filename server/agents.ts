@@ -77,7 +77,7 @@ import { withTerseProse } from './terseProse.ts';
 import { WORKER_READ_RULES_TOOL, workerRuleText } from './workerRules.ts';
 import { activityLine, Waker } from './wake.ts';
 import { TIMER_LIMITS, Timers, scheduleText, type TimerView } from './timers.ts';
-import { EVEN_MARGIN, RAM_BUSY_PCT, benchText, buildOf, busyReasons, capacityLines, classRank, forPriority, hasRoom, exceptOf, holdReason, liveOf, loadText, lowestPriority, minOf, pairCanFinish, pairNoPlacement, pickComputer, fitOf, legacyFit, placeId, pinnedWork, placementHint, reservedReason, roomEnough, roomForWork, roomNow, timedFacts, timedKindOf, timedPinRefusal, voiceVram, type Computer, type FirstKind, type NeedKind, type PlacementPrefs, type RoomNow, type TimedKind } from './placement.ts';
+import { EVEN_MARGIN, RAM_BUSY_PCT, benchText, buildOf, busyReasons, capacityLines, classRank, forPriority, forWork, hasRoom, exceptOf, holdReason, liveOf, loadText, lowestPriority, minOf, pairCanFinish, pairNoPlacement, pickComputer, fitOf, legacyFit, placeId, pinnedWork, placementHint, reservedReason, roomEnough, roomForWork, roomNow, timedFacts, timedKindOf, timedPinRefusal, voiceVram, type Computer, type FirstKind, type NeedKind, type PlacementPrefs, type RoomNow, type TimedKind } from './placement.ts';
 import { MachinePauses, PAUSE_TICK_MS, pauseHold, pauseHolds, type HandBack } from './machinePause.ts';
 import { drainOf, newDrain, drainHolds, drainWouldHold, holdReadback, type HeldWorker } from './machineDrain.ts';
 import { runnerHoldText } from '../shared/runnerHold.ts';
@@ -727,6 +727,16 @@ export function movedText(q: Pick<QueuedSend, 'text' | 'attachments'>): string {
 /** A sandbox made ready for new work (w5278): the note and branch known now, and the slow part, if any, to run. */
 type SandboxPlan = { note: string; branch?: string; run?: () => Promise<{ note: string; branch?: string }> };
 
+/**
+ * A worker's bench priority (w1628, w6850): the top priority of the open requests its current turn serves (`served`,
+ * shared/workState.ts servedBy), else of all the open requests it holds. A request it set aside or finished in substance
+ * no longer lends its priority to the timed runs of the request it is on.
+ */
+export function benchTopPriority(open: readonly WorkItem[], served: ReadonlySet<string>): WorkPriority {
+  const now = open.filter((w) => served.has(w.id));
+  return (now.length ? now : open).reduce((a, w) => (priorityIndex(w.priority) > priorityIndex(a) ? w.priority : a), 'low' as WorkPriority);
+}
+
 export class Agents {
   private readonly cfg: Config;
   private readonly store: Store;
@@ -947,7 +957,7 @@ export class Agents {
         const open = this.openWorkOf(info);
         const kind: NeedKind = open.every((w) => needsOf(w) === 'agent') ? 'agent' : 'game';
         // A move is a placement (w1643): only to a computer that takes every request it serves.
-        return pickComputer(this.places().filter((p) => p.id !== placeId(from)), this.lastPlaced, forPriority(this.placement(), lowestPriority(open)), kind)?.pick.id;
+        return pickComputer(this.places().filter((p) => p.id !== placeId(from)), this.lastPlaced, forWork(forPriority(this.placement(), lowestPriority(open)), open.map((w) => w.id)), kind)?.pick.id;
       },
       move: (id, to, why) => this.moveWorker(id, to, why),
       // w1668: an urgent release builds in its computer's slot1: its builder is moved there first.
@@ -1151,6 +1161,7 @@ export class Agents {
       path.join(cfg.dataDir, 'timers.json'),
     );
     this.orchestrators = new Orchestrators({
+      workLive: () => this.workLive(),
       holdMachine: (a, by, workId) => this.holdMachine(a, by, workId),
       holdReadback: (machine) => this.holdReadbackOf(machine),
       spendHoldAsk: (workId) => this.spendHoldAskIfInForce(workId),
@@ -4796,7 +4807,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const places = (workflows ? this.placesFor(personForWork(this.cfg, w)) : this.places()).filter((p) => !pin?.ids?.length || namesMachine(pin.ids, p.id));
     const kind: NeedKind = needsOf(w) === 'agent' ? 'agent' : 'game';
     const first: FirstKind | false = needsLive(w) ? 'live' : needsBuild(w) ? 'build' : timedKind(needsTimed(w));
-    const pick = pickComputer(places, this.lastPlaced, forPriority(this.placement(), w.priority), kind, workflows, first);
+    const pick = pickComputer(places, this.lastPlaced, forWork(forPriority(this.placement(), w.priority), w.id), kind, workflows, first);
     if (!pick) {
       this.lostFailed.set(w.id, now);
       console.log(`lost check-in: ${w.id}: ${lostLine(l)}; no computer has room for a fresh worker now, tried again in 10 min (w6768)`);
@@ -6350,7 +6361,11 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       // w4620 (lothsahn: "not have special handling for releases... Let it go through the priority process being built"): a
       // release builder's tickets go at its request's priority (frantic, above urgent), like anyone's; w1656's override is gone.
       if (!open.length) continue;
-      const top = open.reduce((a, w) => (priorityIndex(w.priority) > priorityIndex(a) ? w.priority : a), 'low' as WorkPriority);
+      // w6850: the priority of the request its current turn serves (servedBy: the one it was last sent), not the top of all
+      // it holds. On LothDesktop on 2026-11-27 worker 7755bd22 held w6814 (high) and w6778 (urgent, done in substance), so
+      // w6814's timed tickets ran as urgent and its exclusive turn stopped the urgent pair run w6535's build twice (20:23Z
+      // pid 53956, 21:18Z pid 58312). It falls back to the top of all it holds when none it serves is open here.
+      const top = benchTopPriority(open, servedBy(info.id, ledger));
       // w1832: the scheduled nightly's worker is never cut short by the turn limits (it still waits at its own priority).
       const exempt = open.some((w) => w.source?.kind === 'nightly-run') ? 'nightly' : undefined;
       // w1969: its timed_place verdict while it holds, for this machine's guard
@@ -6380,7 +6395,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       // w2411: a worker moved off the run's request serves it no more; the run keeps its request's priority
       const mine = info ? this.openWorkOf(info, bySession) : [];
       const open = mine.length ? mine : r.requests.map((id) => this.store.work.get(id)).filter((w): w is WorkItem => !!w && isOpen(w));
-      const top = open.length ? open.reduce((a, w) => (priorityIndex(w.priority) > priorityIndex(a) ? w.priority : a), 'low' as WorkPriority) : 'low';
+      const top = open.length ? benchTopPriority(open, info ? servedBy(info.id, ledger) : new Set()) : 'low';
       // w4620: a run with no open request counts as low, like every ticket filed without a request priority
       out[r.session] = { ...benchRank(top), requests: open.length ? open.map((w) => w.id) : r.requests, timed: here };
       grantOf(r.session, open);
@@ -7944,9 +7959,10 @@ A report is for a person who asked for one, and people want very few. File one w
    * (w1463): the work changes .github/workflows, for `person`, whose vault GitHub token (where machines.githubFromVault is on)
    * takes the place of each machine's own login.
    */
-  private placeNote(on: string | undefined, kind: NeedKind = 'game', workflows?: { person: string | undefined }, live: boolean | FirstKind = false, priority?: WorkPriority): string {
+  private placeNote(on: string | undefined, kind: NeedKind = 'game', workflows?: { person: string | undefined }, live: boolean | FirstKind = false, priority?: WorkPriority, work?: string): string {
     // Read for the request's priority now (w1643): a computer placement.minPriority reserves above it counts as held for it.
-    return on ? (placementHint(on, workflows ? this.placesFor(workflows.person) : this.places(), this.lastPlaced, forPriority(this.placement(), priority), this.review?.root, kind, !!workflows, live) ?? '') : '';
+    // w6876: and a hold that lets the request through is no hold for it.
+    return on ? (placementHint(on, workflows ? this.placesFor(workflows.person) : this.places(), this.lastPlaced, forWork(forPriority(this.placement(), priority), work), this.review?.root, kind, !!workflows, live) ?? '') : '';
   }
 
   /**
@@ -7987,7 +8003,7 @@ A report is for a person who asked for one, and people want very few. File one w
     const held = a ? undefined : holdReason(on, this.placement(), w ? [w.id] : []);
     if (!a && !held) return undefined;
     const room = this.places().filter((p) => p.id !== placeId(on) && hasRoom(p)).map((p) => p.id);
-    return `${a ? (a.away.kind === 'paused' ? `${a.line} is ${PAUSED_STATE}` : `${a.line} is away past the ${Math.round(this.timedBlip().ms / 60_000)} min grace`) : held}: no new work goes there. ${room.length ? `Room now: ${room.join(', ')}.` : 'No other computer has room now: queue it.'} Only work that needs exactly ${placeId(on)} (its setup, repair, update or clean-up, or the only computer with what it names) waits for it: decide_work pin ${placeId(on)} with why in note, or the person's words in pin_words.`;
+    return `${a ? (a.away.kind === 'paused' ? `${a.line} is ${PAUSED_STATE}` : `${a.line} is away past the ${Math.round(this.timedBlip().ms / 60_000)} min grace`) : held}: no new work goes there. ${room.length ? `Room now: ${room.join(', ')}.` : 'No other computer has room now: queue it.'} Only work that needs exactly ${placeId(on)} (its setup, repair, update or clean-up, or the only computer with what it names) waits for it: decide_work pin ${placeId(on)} with why in note, or the person's words in pin_words.${a?.away.kind === 'paused' ? ` Its update needs no pin and no unpause: the rollout after a deploy and ops_worker machine_update reach it while paused (w6873).` : ''}`;
   }
 
   pinOf(w: WorkItem | undefined): MachinePin | undefined {
@@ -8223,7 +8239,7 @@ A report is for a person who asked for one, and people want very few. File one w
             const timedPin = this.timedPinProblem(on.toLowerCase(), timedKind(needsTimed(w)));
             if (timedPin) throw new Error(timedPin);
             // Read before it is made: the new sandbox would count as in use (w416).
-            const hint = this.placeNote(on.toLowerCase(), w?.needs ?? 'game', undefined, needsLive(w) ? 'live' : needsBuild(w) ? 'build' : timedKind(needsTimed(w)), w?.priority);
+            const hint = this.placeNote(on.toLowerCase(), w?.needs ?? 'game', undefined, needsLive(w) ? 'live' : needsBuild(w) ? 'build' : timedKind(needsTimed(w)), w?.priority, w?.id);
             const made = await this.machines.createSandbox(on, { name: a.name, branch, base: a.base, startUnity: a.start_unity, seedLibrary: a.seed_library });
             this.lastPlaced = on.toLowerCase();
             return `${made}${hint}`;
@@ -8432,7 +8448,7 @@ ${w.brief}
 ${w.repo ?? ''}
 ` : ''}${a.prompt}`) ? { person: w ? personForWork(this.cfg, w) : requestedBy.userId } : undefined;
             // Work that needs a Live view goes to placement.live first (w1600): said in the note, by request or prompt.
-            const hint = this.placeNote(newOn, needs, workflows, needsLive(w, a.prompt) ? 'live' : needsBuild(w, a.prompt) ? 'build' : timedKind(needsTimed(w, a.prompt)), w?.priority);
+            const hint = this.placeNote(newOn, needs, workflows, needsLive(w, a.prompt) ? 'live' : needsBuild(w, a.prompt) ? 'build' : timedKind(needsTimed(w, a.prompt)), w?.priority, w?.id);
             // w2054: what placement named for it and each computer's load at that moment, read before it is placed; portal_logs shows it.
             const placedLog = newOn ? this.placedLog(w?.id ?? nextId, newOn, needs, needsLive(w, a.prompt) ? 'live' : needsBuild(w, a.prompt) ? 'build' : timedKind(needsTimed(w, a.prompt)), w?.priority) : undefined;
             // A sandbox a waiting worker released on its own branch is switched to a fresh one first (w640), never for work
@@ -8743,12 +8759,13 @@ ${w.repo ?? ''}
             host_restage: z.enum(['warn', 'on']).optional().describe("action machine_update: w6305: what the daemon does with an idle agent whose host was adopted across a sharedLock switch (w6287, docs/worker-root.md \"After a sharedLock switch\"): warn (the default, and the recovery) logs one line per such host; on ends that agent between turns, never mid-turn, so its next message starts a new host on the new mode's cache paths and FF_PLAYER_BROKER. Written as daemon.json hostRestage; takes effect at the daemon's next start, which this update makes. Send on only with a person's go, after the warn lines of a real switch were read (lothsahn's lockout rule; docs/worker-root.md 4.4); warn needs none."),
             long_runs: z.enum(['off', 'warn', 'on']).optional().describe("action machine_update: w6367: the long-run route (machine/longRuns.ts) that starts a sanctioned long run (the nightly) outside its worker's agent host; warn (the default) logs and refuses so the caller starts it as before, on starts it, off refuses; warn or off is the way back, though off does not end runs already live (they end at their 20 h limit or by runs/stop). Written as daemon.json longRuns; takes effect at the daemon's next start, which this update makes. Send on only with a person's go (lothsahn's lockout rule; docs/worker-fence.md 'Long runs'); warn and off need none."),
             read_log: z.enum(['off', 'warn']).optional().describe("action machine_update: w6599: the worker read log, Windows only: warn (the default) records what workers open outside the work folder and not on its allowlist, refusing nothing; off runs no ETW session (the way back)."),
+            slot_fence: z.enum(['off', 'warn', 'on']).optional().describe("action machine_update: w5616 (stage 3 of w5544): the per-slot write and signal fence on macOS and Linux (docs/worker-fence.md \"Per-slot fence\"). warn logs each change in the worker-root folders the per-slot fence would close to every sandbox worker (all but each slot's sandbox, temp, cache clones, game data and transcripts), whoever made it, and refuses nothing; on is the enforcing fence, not built yet: until it lands the daemon runs it as warn and says so; off (the default, and the recovery) stops the watch. Written as daemon.json slotFence; takes effect at the daemon's next start, which this update makes. Send on only with a person's go, after the warn lines were read (lothsahn's lockout rule); warn and off need none. Unset: as daemon.json has it."),
             live_run_guard: z.enum(['off', 'warn']).optional().describe("action machine_update: w6378: daemon.json liveRunGuard: warn (the default) logs a WARNING when a sandbox trim, release or delete would hit a sandbox where a run of its worker still lives; off stops the look. The way back with nobody at the machine."),
             editor_git_packages: z.enum(['off', 'warn', 'on']).optional().describe("action machine_update: w6412: daemon.json editorGitPackages: how a sandbox editor gets a git package its Packages/manifest.json names that Library/PackageCache lacks (machine/gitPackages.ts). warn (the default) only names the missing packages in the start note, unity status and the Package Manager dialog notice; on also fetches each into a mirror under <root>/cache-medium/git-packages with the daemon's own git and credential, and gives a Windows Low-integrity editor the workers' Git on PATH and a url.insteadOf to that mirror, so its Package Manager fetches without a credential; off looks at nothing (the way back). Takes effect at the editor's next start. The way back with nobody at the machine."),
             runner_priority: z.enum(['off', 'warn', 'enforce']).optional().describe("action machine_update: w6163, Windows only: the ffu CI runners' scheduled tasks and listeners at Normal priority (machine/runnerPriority.ts): warn only logs what it reads (the default everywhere but the machines in RUNNER_PRIORITY_ENFORCE, and the recovery), enforce sets the tasks to priority 4 and raises the listeners to Normal, off stops it. Written as daemon.json runnerPriority; takes effect at the daemon's next start. Unset leaves it as it is."),
             medium_agent_folders: z.enum(['warn', 'on']).optional().describe("action machine_update: Medium agents' own temp root and cargo home (w5862, w5869; docs/worker-root.md \"Medium agents' temp folders and cargo home\"): on moves Medium agents (outside a sandbox) to <root>/tmp-medium and <root>/cache-medium/cargo; warn only logs the exposure. Written as daemon.json mediumAgentFolders; the daemon restarts with it"),
           },
-          wrap(async ({ action, text, fresh, follow_up, work_ids, machine, max_sandboxes, max_agents_per_sandbox, max_unity, dev_drive, move_to_dev_drive, dev_drive_max_gb, worker_fence, worker_caps, transcript_lock, store_lock, editor_tmpdir, path_fence, medium_agent_folders, daemon_tmpdir, tools_disk_lock, win_ci_first, shared_lock, runner_priority, host_restage, long_runs, live_run_guard, editor_git_packages, read_log, words }) => {
+          wrap(async ({ action, text, fresh, follow_up, work_ids, machine, max_sandboxes, max_agents_per_sandbox, max_unity, dev_drive, move_to_dev_drive, dev_drive_max_gb, worker_fence, worker_caps, transcript_lock, store_lock, editor_tmpdir, path_fence, medium_agent_folders, daemon_tmpdir, tools_disk_lock, win_ci_first, shared_lock, runner_priority, host_restage, long_runs, live_run_guard, editor_git_packages, read_log, slot_fence, words }) => {
             const caller = ctx.sessionId ? this.store.sessions.get(ctx.sessionId) : undefined;
             if (ctx.role !== 'personal' || !opsAllowedOrchestrator(caller)) throw new Error(OPS_REFUSED);
             if (action === 'send') return this.ops.send(caller, text ?? '', fresh === true, work_ids ?? [], false, follow_up === true, words);
@@ -8756,7 +8773,7 @@ ${w.repo ?? ''}
             if (action === 'restart') return this.ops.restart(caller, text ?? '', work_ids ?? [], words);
             if (action === 'machine_update') {
               if (!machine || (work_ids ?? []).length !== 1) throw new Error('machine_update takes machine and exactly one work_ids entry: the person\'s own open request that asks for the update');
-              return this.ops.machineInstall(caller, { machine, workId: work_ids![0], maxSandboxes: max_sandboxes, maxAgentsPerSandbox: max_agents_per_sandbox, maxUnity: max_unity, devDrive: dev_drive, moveToDevDrive: move_to_dev_drive, devDriveMaxGB: dev_drive_max_gb, workerFence: worker_fence, workerCaps: worker_caps, transcriptLock: transcript_lock, storeLock: store_lock, editorTmpdir: editor_tmpdir, pathFence: path_fence, mediumAgentFolders: medium_agent_folders, daemonTmpdir: daemon_tmpdir, toolsDiskLock: tools_disk_lock, winCiFirst: win_ci_first, sharedLock: shared_lock, runnerPriority: runner_priority, hostRestage: host_restage, longRuns: long_runs, liveRunGuard: live_run_guard, editorGitPackages: editor_git_packages, readLog: read_log });
+              return this.ops.machineInstall(caller, { machine, workId: work_ids![0], maxSandboxes: max_sandboxes, maxAgentsPerSandbox: max_agents_per_sandbox, maxUnity: max_unity, devDrive: dev_drive, moveToDevDrive: move_to_dev_drive, devDriveMaxGB: dev_drive_max_gb, workerFence: worker_fence, workerCaps: worker_caps, transcriptLock: transcript_lock, storeLock: store_lock, editorTmpdir: editor_tmpdir, pathFence: path_fence, mediumAgentFolders: medium_agent_folders, daemonTmpdir: daemon_tmpdir, toolsDiskLock: tools_disk_lock, winCiFirst: win_ci_first, sharedLock: shared_lock, runnerPriority: runner_priority, hostRestage: host_restage, longRuns: long_runs, liveRunGuard: live_run_guard, editorGitPackages: editor_git_packages, readLog: read_log, slotFence: slot_fence });
             }
             if (action === 'steam_start') {
               // w6727: the daemon's one named Steam operation, answered by it directly (no ops worker job, no shell).
@@ -9206,7 +9223,7 @@ ${w.repo ?? ''}
     // Its standing agents here; a sandbox's are under list_sandboxes.
     const standing = m.sessionIds.filter((id) => this.store.sessions.get(id)?.kind === 'standing');
     return [
-      `- "${displayName(m)}" (machine ${m.id}${m.name ? ` "${m.name}"` : ''}, ${machineKind(m)}, ${m.local ? "this host itself (the portal's own computer), no ssh" : m.noSsh ? 'no ssh (joined with -NoSsh: updated over its link, w4674)' : `ssh ${m.host}`}): ${this.machines.isOnline(m.id) ? (m.pause?.paused ? PAUSED_STATE : 'online') : `offline${m.lastSeen ? ` since ${m.lastSeen}` : ''}`}${m.daemonStopped ? ' (daemon stopped on purpose; machine_daemon start brings it back)' : ''}${this.machines.isOnline(m.id) && m.pause?.paused ? ` (${pauseHold(m.pause, Date.now())}): nothing is placed, queued or planned here, and what waits here moves, as for an offline computer; only work pinned here waits, Blocked` : `; ${m.status}`}${m.statusDetail ? ` (${m.statusDetail})` : ''}`,
+      `- "${displayName(m)}" (machine ${m.id}${m.name ? ` "${m.name}"` : ''}, ${machineKind(m)}, ${m.local ? "this host itself (the portal's own computer), no ssh" : m.noSsh ? 'no ssh (joined with -NoSsh: updated over its link, w4674)' : `ssh ${m.host}`}): ${this.machines.isOnline(m.id) ? (m.pause?.paused ? PAUSED_STATE : 'online') : `offline${m.lastSeen ? ` since ${m.lastSeen}` : ''}`}${m.daemonStopped ? ' (daemon stopped on purpose; machine_daemon start brings it back)' : ''}${this.machines.isOnline(m.id) && m.pause?.paused ? ` (${pauseHold(m.pause, Date.now())}): nothing is placed, queued or planned here, and what waits here moves, as for an offline computer; only work pinned here waits, Blocked. Its updates still reach it: the deploy rollout and ops_worker machine_update run on a paused computer and leave it paused (w6873), so an update never needs an unpause` : `; ${m.status}`}${m.statusDetail ? ` (${m.statusDetail})` : ''}`,
       `  repo ${m.repoPath || '?'}; ${m.info ? `${m.info.os}, node ${m.info.node}, claude ${m.info.claude ?? '?'}` : 'no daemon report yet'}; ${ghMachineLine(m.gh)}${githubFromVault(this.cfg, m.id) ? ' (runs for a person with a vault GitHub token use theirs instead: machines.githubFromVault)' : ''}; Steam: ${steamLabel(m.steam)}; screen: ${desktopLabel(m.desktop)}; ${pool ? 'workers in its sandboxes' : 'no workers (no sandbox_root)'}; up to ${agentCap(m)} agents in all, standing agents included; Claude account of its agents: ${MACHINE_ACCOUNT}`,
       // w6603: where it differs from the other machines of its OS (warn only).
       ...(this.baselineLine(m) ? [`  baseline (w6603, warn only): off its ${platformNoun(m.platform)} baseline: ${this.baselineLine(m)}`] : []),
@@ -10480,7 +10497,8 @@ ${w.repo ?? ''}
     // w1944: since when, read at every read of the room (the page, list_work, the blocker watch each minute, the capacity ping),
     // on the clock the WRONG flag reads (Orchestrators.now).
     const now = this.orchestrators?.now().getTime() ?? Date.now();
-    const keys = new Set([...r.game.map((id) => `game:${id}`), ...r.agent.map((id) => `agent:${id}`), ...(r.reserved ?? []).flatMap((x) => x.for.map((k) => `${k}:${x.id}`))]);
+    // w6876: and a held computer whose hold lets some request through: room for that request, so its room stands (roomStood).
+    const keys = new Set([...r.game.map((id) => `game:${id}`), ...r.agent.map((id) => `agent:${id}`), ...(r.reserved ?? []).flatMap((x) => x.for.map((k) => `${k}:${x.id}`)), ...r.held.filter((h) => h.except?.length).flatMap((h) => h.for.map((k) => `${k}:${h.id}`))]);
     for (const k of [...this.roomSeen.keys()]) if (!keys.has(k)) this.roomSeen.delete(k);
     for (const k of keys) if (!this.roomSeen.has(k)) this.roomSeen.set(k, now);
     return { ...r, since: Object.fromEntries([...keys].map((k) => [k, this.roomSeen.get(k)!])) };

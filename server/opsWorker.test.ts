@@ -1173,6 +1173,16 @@ test('w855: machine_update opens a job in a harness turn, for the person\'s own 
   }
   assert.deepEqual(workerUpdateFlags('win32', {}, {}, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, 'off'), ['-EditorGitPackages off']);
   assert.deepEqual(workerUpdateFlags('linux', {}, {}, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, 'warn'), ['--editor-git-packages warn'], 'every OS');
+  // w5616: slot fence, off, warn or on and nothing else, every OS (its effect is macOS and Linux); the link and ssh routes both carry it.
+  for (const bad of ['yes', 'enforce', '']) assert.throws(() => ops.machineInstall(ben, { machine: 'beast', workId: 'w847', slotFence: bad as never }), /slot_fence: off, warn or on/);
+  for (const m of ['off', 'warn', 'on'] as const) {
+    ops.machineInstall(ben, { machine: 'beast', workId: 'w847', slotFence: m });
+    await new Promise((r) => setTimeout(r, 300));
+    const sfWin = store.readTranscript(OPS_ID, 360).filter((e) => e.kind === 'user').at(-1) as { text: string };
+    assert.ok(sfWin.text.includes(`-SlotFence ${m}"'`), sfWin.text);
+  }
+  assert.deepEqual(workerUpdateFlags('win32', {}, {}, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, 'off'), ['-SlotFence off']);
+  assert.deepEqual(workerUpdateFlags('linux', {}, {}, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, 'warn'), ['--slot-fence warn'], 'every OS');
   ops.close();
 });
 

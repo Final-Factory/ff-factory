@@ -22,6 +22,7 @@ import path from 'node:path';
 import { sharedLockParents, sharedLockRel } from './sharedLockPaths.ts';
 import { hasTrickName, isLink as isLinkFs, removeLink } from '../server/fsLink.ts';
 import { execFileOffThread } from '../server/spawnThread.ts';
+import { lowUnityDir } from './compilerServer.ts';
 import { DAEMON_ONLY_CHILDREN, MEDIUM_ONLY_CHILDREN, STEAM_CHILD, STEAM_SECRET_FILES, TOOLS_MEDIUM_CHILD } from '../server/claudeHome.ts';
 
 export const LOW_LABEL = '(OI)(CI)low';
@@ -1257,7 +1258,7 @@ export function ghConfigDirFor(env: NodeJS.ProcessEnv, exists: (p: string) => bo
   return exists(path.join(dir, 'hosts.yml')) ? dir : undefined;
 }
 
-export const lowUnityDir = (root: string) => path.join(root, 'tools', 'unity-low');
+export { lowUnityDir };
 
 /**
  * Junctions `<root>\tools\unity-low\<version>` to each installed editor's `Editor` folder, for FF_UNITY_EDITOR_ROOT
@@ -1337,12 +1338,10 @@ export function junctionLeadsTo(link: string, target: string, readlink: (p: stri
 /**
  * Low-integrity Roslyn compiler servers that run from an install's own path rather than a junction under the root:
  * every Medium compile on the machine would reach them and fail with CS2012 (w5347). The daemon ends them as soon as it
- * sees one; a worker that started Unity by the install's path is told why in its own failed run. Exported for tests.
+ * sees one; a worker that started Unity by the install's path is told why in its own failed run. w6857: the test lives in
+ * compilerServer.ts (isStrayLowServer), shared with that advice.
  */
-export function strayLowServers(servers: { pid: number; rid: number; dll: string }[], root: string): number[] {
-  const under = lowUnityDir(root).toLowerCase();
-  return servers.filter((s) => s.rid > 0 && s.rid < 0x2000 && s.dll && !path.resolve(s.dll).toLowerCase().startsWith(under)).map((s) => s.pid);
-}
+export { strayLowServers } from './compilerServer.ts';
 
 /**
  * w5546 (lothsahn: "workers can't read the secrets and daemon folders on any OS"): the read half of the Windows fence. A

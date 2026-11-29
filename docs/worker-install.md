@@ -90,8 +90,12 @@ check fails**, listing every problem with its fix:
 Then: the root and `root.json`; the credential into `secrets/`; a bare clone of the game repo (its own refspec, LFS on,
 relative worktree paths, `core.symlinks false` on Windows; `--seed-from <clone>` seeds it from a local clone's origin branches instead of downloading, for a run with no GitHub credential such as an ssh session, LothDesktop 2026-10-07; a join where `machines.githubFromVault`
 is on for the machine brings the code's person's vault GitHub token with the credential, which `join.ps1` hands the
-installer's process only as `FF_INSTALL_GH_TOKEN` for the clone, written nowhere, w2004: desktop-coosego had no GitHub login
-and its clone failed with "could not read Username"; without either, the clone's error says so; a play-only install
+installer's process only as `FF_INSTALL_GH_TOKEN` for the clone and the fetch after it, w2004: desktop-coosego had no GitHub login
+and its clone failed with "could not read Username"; for a private repo (w58: Lens Scout's `bryding/lens-scout`, where
+cassidy-pc's install stopped at that fetch), the token is kept owner-only in `secrets/github-token` and the clone's own config
+names a helper that answers it for github.com, so the daemon's sandbox fetches and git in the sandboxes read it too (a
+session's own token still wins); a public repo such as Final Factory's keeps none and uses the computer's own login, as
+before; without either, the clone's error says so; a play-only install
 (`--play-only`) clones nothing); the daemon's code from the installer's checkout, `npm ci`; `daemon.json`; the task or
 LaunchAgent, started; the firewall rules for `players\slot1-0..slotN-1\player\finalfactory.exe` and the Unity editors, plus the
 slot config (one UAC prompt; light agent folders, `players\agentN-*`, get no rule, and on Windows the players broker refuses
@@ -198,6 +202,18 @@ restarts onto the daemon link; drop the SSH need", so the bootstrap no longer se
    It asks for the code (the dashboard's download has it already), shows the machine id and the limits it will use, and
    asks once before it changes anything; after that yes it installs the tools without another question (Windows itself
    asks for administrator rights for the Dev Drive).
+
+   **The portal's own project (w57, w58).** The portal serves `join/windows.ps1` and `join/unix.sh` with its project
+   written in (`withProject`, server/machineJoinHttp.ts): `config.json` `repo.url`, `project.name` and `project.unity`.
+   The installer clones that repo (`install.ps1 -RepoUrl`, `install.sh --repo-url`); before w58 the join passed none, so
+   every PC cloned the installer's default, Final Factory's repo, even one joining Lens Scout's portal. A portal whose
+   `project.unity` is `false` gets a join that says nothing about Unity Hub or Unity editors, asks no editor count, and
+   installs with `-NoUnity` / `--no-unity` (the code's `maxUnity` may be 0; root.json keeps `noUnity` for every update).
+   Left unset, `project` is Final Factory's (`PROJECT_DEFAULTS`, server/config.ts: Unity on), and a `repo.url` that is
+   not an https URL is not written in, so the installer's own default repo is cloned. A script run from a checkout
+   rather than served keeps those defaults too. Nothing in the scripts names a particular project: a new project's
+   portal needs only its own `config.json`. Every join installs the portal's own commit of ff-factory (w5516), so the
+   change reaches a portal's joins when that portal runs it.
    Options: `-Root D:\ffw`, `-MaxSandboxes N`, `-MaxAgentsPerSandbox N`, `-MaxUnity N`, `-DryRun` (checks everything, changes
    nothing, leaves the code unused), `-Yes` (asks nothing but the code). To pass them:
    `& ([scriptblock]::Create((irm https://<the portal>/join/windows.ps1))) -DryRun`.
@@ -247,7 +263,7 @@ replaces the old one, and the portal updates the same record, never a second one
 | Where the join is answered | Tailnet only: `/machine/join` and `/join/*` refuse a Funnel request (`Tailscale-Funnel-Request`) and any address outside the tailnet (`tailnetOnly`, as the orchestrator chat does); 10 wrong codes from one address in 15 minutes and it answers 429 | The portal is also on the public internet through Funnel, and the new PC is on the tailnet by definition |
 | The tailnet (w1592, retired by w1596: no tailnet change is needed now) | The tag `tag:fff-worker`, granted port 22 from `tag:fff-portal` once in the policy; the bootstrap offered `tailscale login --advertise-tags=tag:fff-worker` (a tag owner's browser sign-in) only when the portal's ssh does not get in, and never with `-Yes`; otherwise it prints the admin console step | Only a tag owner or admin may apply a tag, and the CLI needs a sign-in to do it ([Tailscale: tags](https://tailscale.com/kb/1068/tags): "To assign tags to a device using the CLI, run `tailscale login` command with the `--advertise-tags=tag:<tag-name>` flag"; `tailscale set` has no such flag, [CLI](https://tailscale.com/kb/1080/cli)). A tagged device's key expiry is off by default, which removes the "Disable key expiry" step. But a tagged device leaves its user's identity ("Applying a tag to a device previously authenticated with a user account removes the user account"), so the `autogroup:member` grants stop covering it: the policy block gives `tag:fff-worker` the same reach a member device has. Naming each PC in the grant, as today, still works and needs an admin each time |
 | Default limits | Unity editors: one per 16 GB of RAM above 8 GB and per 4 logical CPUs, 1 to 4. Sandboxes: editors + 1, at most one per 60 GB free on the root's drive, 1 to 8. Agents per sandbox: 2. No RAM figure: the installer's 3, 2, 2. A limit the owner gave with the code wins; one given at the PC wins over both; `add_machine` and `machine_update` change them later | A guess built on measurements: four Unity processes building took about 45 GB on LothDesktop's 64 GB (w469, [unity-lifecycle.md](unity-lifecycle.md#unity-slots-every-editor-counts)), about 12 GB for an editor with its build; a sandbox takes 15 to 125 GB (w511, above); a Claude process about 0.6 GB (portal-on-ffbox-host.md). 64 GB and 24 CPUs give 3 editors and 4 sandboxes, what LothDesktop runs |
-| Rerun | An installed PC updates with no code; a waiting record is reused; an installed id refuses a code ("run the bootstrap on it again"); an ssh-deployed id refuses one too (migrate it) | One record and one credential per machine; a code for an installed machine would only cut its daemon off |
+| Rerun | An installed PC updates with no code (installed: its `daemon\daemon.json` is there, in the root or the Dev Drive's host folder; one whose install stopped before that joins afresh with a code and installs over it, and a host folder holding only the Dev Drive's files takes the new install, reusing its VHDX, w58); a waiting record is reused; an installed id refuses a code ("run the bootstrap on it again"); an ssh-deployed id refuses one too (migrate it) | One record and one credential per machine; a code for an installed machine would only cut its daemon off |
 
 **What it never does**: print or log a credential (the portal logs the code's and the credential's last four only), put the
 code on a command line (it is typed at a prompt, which PowerShell keeps out of its history, or set as `FF_JOIN_CODE` inside
@@ -704,7 +720,17 @@ What `worker.ts tools` does (`server/agentTools.ts` `publishAgentTools`):
    Firewall asked about each one (lothdesktop kept rules for three `V:\ffw\tmp\ffa-*\` node.exe paths, 2026-10-12..20). A
    new version replaces the folder's contents, never its path, so the install's rule for it keeps fitting; a node still
    running from the old folder leaves it for the next rollout (`... is in use`). A failure prints `WARNING: Agent node:`
-   and does not change the exit code.
+   and does not change the exit code. After each swap (and when a busy swap keeps the old one) the node there is checked
+   for the Low agents, since every gh and ff-pr shim runs it (w6865, `agentsCannotRun`): `icacls /T` must show no
+   No-Read-Up or No-Execute-Up label (one is replaced by plain Medium, `(OI)(CI)(NW)`), then `node.exe --version` is
+   started by a cmd.exe running with a worker's token (`LOWRUN`; the image is opened with the caller's token, so a
+   Medium launcher starting node directly would get past the label) and must print the pinned version. The line ends `Low agents run it`,
+   `Low agents could not read it (...), and now run it`, or `WARNING: Low agents (and the gh and ff-pr shims) cannot run
+   it: ...`. Why: on BEAST on 2026-11-28 the daemon (3a9e6c9) started at 22:39:25Z and its tools job at 22:39:41Z; the
+   start-up `relabelInside` walk of the daemon's folder (No-Read-Up added to 2 explicitly labelled paths at 22:40:31Z) met
+   the freshly labelled node still staged in `daemon\agent-node\*.part`, and the rename to `tools\node` kept that label,
+   so Low agents got "Access is denied" (PowerShell) and "node.exe: Is a directory" (Git Bash) until the next rollout.
+   Test: `server/toolsLabelsWin.test.ts` plants that label and checks the repair with a real Low token.
 9. Windows, when the install made firewall rules: reads, without admin rights, whether each player slot, the agents'
    node and ffu-server in each ffu slot (w5442) has an enabled inbound allow rule for its exact path, whether an enabled
    inbound allow rule lets the node in from any address rather than the tailnet only (`wide`, w5581), and whether rules

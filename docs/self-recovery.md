@@ -309,6 +309,42 @@ up to 24 hours, then said and dropped. One seen back 6 minutes after its restart
 for that temp folder, across daemon restarts too. Every action is a `runner env:` line in the daemon log; nothing here
 ever stops an agent from starting. Tests: `server/w5999RunnerEnv.test.ts`.
 
+### Each daemon changes only its own instance's runners (w6853, warn-only for now)
+
+A machine can run several FF Factory instances, each with its own daemon and worker root (BEAST: Final Factory at
+`F:\ffw`, light-tree at `F:\ffw\ben-factory\worker`, left-to-solve at `F:\ffw\math-factory\worker`, lens-scout at
+`F:\ffw\lens-factory\worker`). Every daemon
+takes every `Runner.Listener` in the process census as its own, so on 2026-11-28 the light-tree and left-to-solve
+daemons rewrote TEMP/TMP/TMPDIR in Final Factory's runners' `.env` every minute. The runner temp folders above, the
+bench pause and its CI-leftover ends, and the Linux runner units each ask `machine/runnerOwner.ts` first. A daemon owns a
+runner that:
+- is under its own `<root>/ffu-runners`;
+- has a bench hook naming its worker root (`<runner>/bench-hook/worker-root`, written by the game repo's
+  `scripts/bench/install_ci_runner_hook.sh`);
+- is listed in its `daemon.json` `ownRunners`; or
+- has no bench hook, lies in no instance's `ffu-runners` folder (a folder of that name counts only when its parent holds
+  a `root.json`), and the daemon is the computer's main install (`<root>/root.json` reads and names no `instance`). A
+  runner set up by hand outside ffw then stays the main install's with nobody at the machine, and a second instance
+  (`worker.ts install --instance`) never takes it. This guess is said once per caller as
+  `<caller>: runner <folder> taken as this instance's (<why>) (w6853)`.
+
+**The main-install rule fails closed (w6861, w6860's review):** a missing, unreadable or malformed `root.json` is no main
+install, so such a daemon takes no runner by that rule (its own `ffu-runners`, a hook and `ownRunners` still hold).
+`root.json` is read again at each look, so a Dev Drive attached after the daemon started (LothLaptop, w4672) ends it with
+nobody at the machine. Each reading is said once at start and again when it changes: `runner owner: <root>/root.json names
+no instance: the computer's main install ...`, `... names instance <name>: a second instance ...`, or `runner owner:
+<root>/root.json: <why>: taking no runner by the main-install rule until it reads (w6861, fails closed)`.
+
+**Warn-only (lothsahn's lockout rule; the review in w6855):** a runner that is not the daemon's is still managed as
+before, and said once per caller as `<caller>: runner <folder> is not this instance's (<why>): would leave it alone, still
+managed (w6853, warn-only)`. A separate PR turns `enforce` on (`machine/daemon.ts`, where `RunnerOwnership` is made),
+only once no machine's log names a Final Factory runner on that list; then those lines read `... left alone (w6853)`. The
+answer is looked at again every 10 minutes, so a hook installed later is seen. A future hook refresh (w6847) uses the same
+check (`RunnerOwnership.mine`). Not covered: a person's hold and the load gate (`machine/loadRunners.ts`) still drain
+every runner on the machine, the runner priority (`machine/runnerPriority.ts`) only raises ffu runners to Normal, and the
+Dev Drive grow restart (`machine/hostGuard.ts`) starts the runners a grow of its own drive ended. Tests:
+`server/w6853RunnerOwner.test.ts`.
+
 ### CI jobs go first on biscuit (w5322)
 
 lothsahn, 2026-11-23: "Also make check runs urgent priority on biscuit by the framework so they go first." biscuit's ffu
