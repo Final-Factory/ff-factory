@@ -177,23 +177,28 @@ path the account's environment names.
 - **The log:** `elevated.log` is the one file the account may read, and the caller reads it back with the old route's
   log. Everything else is deleted after the run, refused or not, and the folder after a day.
 
-**Warn only** (the lockout rule): if the folder cannot be made or checked, the route before w7036 runs, with a
-`WARNING: protected elevated launch` line. The same happens when a copy's hash differs. `FFW_ELEVATED_ROUTE=enforce`
-refuses both (exit 86); making that the default is a later PR, w7049, and needs lothsahn's go.
+**Enforce by default** (since w7049): if the folder cannot be made or checked, or a copy's hash differs, the launch is
+refused (exit 86, a `FAILED: protected elevated launch` line in the protected log) and no step runs. Before w7049 it
+was warn only: `FFW_ELEVATED_ROUTE=warn` still is, running the route before w7036 with a
+`WARNING: protected elevated launch` line instead.
 
-**Recovery** with nobody at the PC: set `FFW_ELEVATED_ROUTE=old` in the environment of the installer or update, over the
-portal's ssh. It runs the same node, script and arguments as before w7036, through the same `ELEVATE_PS`.
+**Recovery:** an update over the portal's ssh is already elevated: it runs the steps in-process, never takes the
+protected route, and so is never refused by it. That route stays open with nobody at the PC. Only a launch that is not
+elevated (one administrator prompt someone accepts) takes the protected route; for it, set `FFW_ELEVATED_ROUTE=old` in
+the environment of the installer or update (exact lowercase). It runs the same node, script and arguments as before
+w7036, through the same `ELEVATE_PS`.
+`FFW_ELEVATED_ROUTE=warn` is the milder one: it still tries the protected route and falls back only when it fails.
 
 **What it does not close:**
 - The elevated `powershell.exe` itself starts with an environment UAC builds from the account's `HKCU\Environment`, so a
   `COR_PROFILER` set there loads into it. CLR settings the account can write under `HKCU\Software\Microsoft\.NETFramework`
   may reach both elevated PowerShells the same way (a guess, not checked).
-- Under warn, any failure in the copy step falls back to the checkout's code, not only a folder that was already there.
+- Under `FFW_ELEVATED_ROUTE=warn`, any failure in the copy step falls back to the checkout's code, not only a folder that was already there.
   An account can force that: delete or lock a source file after the installer reads it, so the copy fails. The bootstrap
   writes the reason to the protected `elevated.log` before the checkout's code starts (w7058), and it does the same for a
   changed copy's hash. The installer joins that log into what it shows, so the account can make the downgrade happen but
   cannot hide it short of the code that then runs elevated: that code (the checkout's, or a copy whose hash changed)
-  could rewrite the log after the bootstrap's line. Only enforce (w7049) closes that; it refuses instead.
+  could rewrite the log after the bootstrap's line. Enforce, the default since w7049, closes that: it refuses instead.
 - The checkout is writable by the account at rest. The route closes the gap between the installer reading the code and
   the elevated half running it, not a change made before the installer starts.
 - A process that is already elevated (an administrator's ssh update) still runs the steps itself, from its own code.
@@ -701,6 +706,10 @@ reinstalling beast and m5 on 2026-10-07, f3f19c0 → 9ea8476):
   of these steps on every Windows PC but a second instance (a firewall suffix): every install and update re-makes it, and
   an unattended update counts `readLogTask missing` as drift to heal: read unelevated through the Task Scheduler, the task
   counts as there only when it runs as SYSTEM from `<ProgramData>\FFFactoryReadLog\bin` (w7091), not by its name alone.
+  On a Mac the same administrator step (sudo) builds the read log's root helper, the LaunchDaemon
+  `com.finalfactory.readlog` (w7024, [worker-fence.md](worker-fence.md#the-read-log-on-macos-w7024)); an update with no
+  terminal says its command, `worker.ts read-log-helper --root <root>`, instead. The person also gives `/usr/bin/eslogger`
+  Full Disk Access once.
 - **On a Mac, the PATH keeps its order.** The new LaunchAgent plist keeps the old plist's PATH entries first, in their
   order, and adds only folders that are new. m5's `~/.unity/bin` had moved to the end. On Windows the task carries no
   environment of its own (its XML has a user and an action only), so there is nothing there to keep. The task's user

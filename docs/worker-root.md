@@ -1568,7 +1568,7 @@ tools, Mac/Linux per-slot fences". This is stage 2. One daemon.json setting, `sh
   mailbox, answering each ask in the folder it came from; `ff-leftovers` writes into its own sandbox's folder. The unity-slots
   queue itself needs no per-slot folder: it already goes through the daemon's RPC into the daemon's own folder (w5545).
 - **The players broker** (machine/playersBroker.ts, machine/playersLaunch.ts): RPC calls `players/install` {player, sha,
-  peer}, `players/launch` {peer, args, config}, `players/release` {lease} and `players/status`. The daemon copies the build
+  peer}, `players/launch` {peer, args, config, share}, `players/release` {lease} and `players/status`. The daemon copies the build
   into the caller's own `players/<sandbox>-<peer>/player` (a clone, never a hard link, so the slot's files are not the
   worker's), writes `slot.json` as `player_slots.py` does, and starts the player itself: in the player write fence on Linux and
   macOS (machine/playerFence.ts), through the Low node copy on Windows (never at the daemon's Medium), with no credential in
@@ -1578,7 +1578,7 @@ tools, Mac/Linux per-slot fences". This is stage 2. One daemon.json setting, `sh
   and a `-logFile` folder the player may write must be in that own temp folder. The player cache is worker-written (build_player.sh
   runs in workers), as nightly is, so it is no more trusted than them: the copy runs with the worker's rights and refuses
   links (machine/workerCopy.ts), into the caller's own slot only, so a file planted there reaches only a worker that chose
-  that entry, as running it from the cache would. A launch onto a slot whose player still runs is refused (w6212 L1).
+  that entry, as running it from the cache would. A launch onto a slot whose player still runs is refused (w6212 L1), unless it asks to share the slot (`share: true`, w7116): then a second player starts beside it when every player running there is the caller's own session's, neither it nor the running one has an automation config, and the slot runs fewer than `MAX_SHARED_PLAYERS` (2). lab.py asks for it for a three-peer scenario's second client, so host, a and b run from slotK-0, slotK-1 and slotK-1 as they did before the broker (w577), under the existing per-exe firewall rules; a caller that sends no `share` gets L1 as before.
 - **No player slot for a light folder on Windows** (w6348): a light agent folder (`agentN`, machine/lightFolders.ts) asks
   for `players/agentN-<peer>`, but Windows Firewall rules name one exact program path and the worker install's firewall step
   (scripts/worker/firewall.ps1) makes them only for `slotK-0`/`slotK-1`, so `player_slots.py` refuses to start a player

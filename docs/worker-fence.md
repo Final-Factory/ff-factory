@@ -463,7 +463,7 @@ Limits:
 - Same as the write half: the guard (server/daemonReads.ts) still decides what a worker's own tools may read; the fence
   is what holds for every process the worker starts.
 
-## The read log: what workers open outside the work folder (w6599, Windows)
+## The read log: what workers open outside the work folder (w6599 Windows, w7024 macOS)
 
 lothsahn, 2026-11-27, choosing after w6599's research (r398: every Windows route that refuses reads by default and keeps Git
 Bash, node, editors and players working needs a third-party driver): "Keep today's fence and add read logging only". So the
@@ -599,7 +599,76 @@ folder and flags it, refusing nothing. It logs paths and the reading program onl
   not group membership as the old message said. The message now names the provider that refused. BEAST was the same (w6990:
   43 of 44 tries denied; one `4201`, the instance gone before its providers were enabled, which a test sharing the live
   session's name may have caused, a guess: tests now use their own). The elevated helper above is the fix.
-- macOS and Linux are later stages.
+- macOS is below (w7024); Linux is a later stage.
+
+### The read log on macOS (w7024)
+
+The same log on every Mac, with Endpoint Security as its source: Apple's `/usr/bin/eslogger`, which only root may run and
+which needs Full Disk Access (eslogger(1)). So, as on Windows, only a small helper runs as root, and the daemon reads it.
+
+- `machine/macReadLog.c` is the helper. The installer's one administrator step (`scripts/worker/readLogDaemon.ts`, sudo
+  with the person's own password, the same on every Mac) builds it into `/Library/Application Support/FFFactoryReadLog`:
+  - That folder is root:wheel 0755. Before anything is written, every folder above it, and `/Library/LaunchDaemons`, must be
+    root's, no link, and writable by nobody else. A file in it that is another account's, a link, a hard link, or writable
+    by others (other than the socket) stops the step.
+  - The helper is rebuilt on every run, never reused. Its source is written into the folder's own `tmp` (0700) from the
+    script sudo reads on stdin (never a command line, which sudo logs), and its SHA-256 is checked.
+  - It is compiled only by the Command Line Tools' clang, with the environment emptied. `/Library/Developer` and every file
+    of the tools must be root's alone; `/Applications` is the admin group's to write (775, measured on m5), so Xcode's
+    toolchain is never used.
+  - The helper runs its selftest and is moved to `bin/ffreadlog-<hash>`.
+  - The plist is written in that `tmp`, checked by plutil, and moved into `/Library/LaunchDaemons` as root's 0644. Then
+    `launchctl bootstrap system` starts `com.finalfactory.readlog`, which runs
+    `ffreadlog --serve <socket> <daemon uid> <daemon label>` (the label is the daemon's LaunchAgent, `com.fffactory.daemon`).
+  - The uninstall (`--remove`) boots it out and deletes the plist and the folder.
+  - The step runs at install, and at an update that has a terminal. An update with no terminal only says the command:
+    `node <appDir>/src/scripts/worker/worker.ts read-log-helper --root <root>`.
+- The socket is `run/ffw-readlog.sock` in that folder. It is mode 0666, but the helper serves the daemon process alone
+  (review w7103 F1, F3): a peer is served only when
+  - its uid (getpeereid) and its audit token's effective uid (`LOCAL_PEERTOKEN`) are the daemon's;
+  - its pid is the pid launchd gives for the daemon's job (`launchctl print gui/<uid>/<label>`, else `user/<uid>/<label>`,
+    run with an emptied environment, cached for 10 seconds);
+  - its pid version matches that live process's audit token (`task_info(TASK_AUDIT_TOKEN)`), so a reused pid is refused;
+  - and it is not sandboxed (`sandbox_check_by_audit_token`).
+  A worker of the same account is therefore refused even unfenced: it is never the daemon's job. One client is served at
+  a time. A refused peer is told `{"event":"refused"}` and closed; the refusal goes to `helper.log` at most once a minute
+  (with a count of the rest), and `helper.log` is cut back once it passes 1 MB (F2). The daemon logs a refusal, or a
+  close before the hello, as a WARNING and tries again in a minute. A write to the daemon that fails or times out closes
+  it and stops eslogger, so no half line is ever followed by more (F4). `ffreadlog --daemon-pid <uid> <label>` prints the
+  pid the helper would take, for a check by anyone. A fenced worker's Seatbelt profile also denies a connect to the
+  socket (`READ_LOG_SOCKET_RULES`). The daemon trusts the socket only when it is root's and every folder up to `/` is
+  root's and writable by nobody else (`macSocketTrust`).
+- The helper starts eslogger (`fork exec exit open`) only while the daemon is connected, and stops it when the daemon goes.
+  It starts it with responsibility disclaimed, so the Full Disk Access grant goes to `/usr/bin/eslogger` itself, which only
+  a person gives: System Settings > Privacy & Security > Full Disk Access. Until then the daemon logs `eslogger ended ...
+  needs Full Disk Access` each hour, and nothing else changes.
+- What it follows is the Windows rule, by pid and start time:
+  - each live agent host the daemon names, and every fork below it with the same real and effective uid;
+  - an exec to another uid drops the process, and so does an exit;
+  - at the first roots, orphaned workers (sandboxed, same uid, with `FF_SESSION_ID` or an image under the work folder) and
+    the children of each host.
+  Every open outside `readAllowMac` goes to `<appDir>/logs/read-log-<date>.jsonl` and daemon.log with the same caps as
+  on Windows: the path and the program, never contents. Lost events (eslogger's `global_seq_num` gaps) are counted in the
+  minute line.
+- `readAllowMac` covers:
+  - the work folder;
+  - `/System/Library`, `/System/Applications`, `/System/Cryptexes`, `/System/iOSSupport` and `/System/DriverKit`;
+  - `/usr`, `/bin`, `/sbin`, `/Library`, `/Applications`, `/opt/homebrew`, `/usr/local` and `/dev`;
+  - `/private/etc`, the timezone database, `/private/var/select` and `/private/var/run`;
+  - as paths only: `/`, `/Users`, `/Volumes`, the `/System/Volumes/Data` chain, and the folders above the work folder.
+  Each entry carries its reason in the code. Homes, `/Users/Shared`, `/private/tmp` and `/private/var/folders` are not on
+  it.
+- The way back with nobody at the machine: daemon.json `readLog` `off`, set by `ops_worker machine_update read_log off`
+  or the installer's `--read-log off`. The daemon then never connects, and the helper runs no Endpoint Security client.
+- Open points, until the first root run on m5 and m3:
+  - eslogger's JSON keys are taken from its documented schema, not yet from a root run;
+  - the disclaimed spawn is unverified;
+  - eslogger's CPU cost is unmeasured;
+  - an `open` event counts any open, writes too;
+  - a person's own unsandboxed process of the daemon's uid could take the one client place, which stops the log (it
+    refuses nothing, so no harm beyond that);
+  - the step runs the installed daemon's own code as root, the same trust as the installer itself.
+- Linux is a later stage.
 
 **The ops worker is not a fenced worker** (w7015, lothsahn, 2026-11-29: "allow ops workers to always read. The C drive
 ... This is just for reads"). The fences and the read log here bind the sandbox workers, whose C: rules are unchanged. The
