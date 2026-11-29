@@ -71,7 +71,7 @@ async function fakeServer(dir: string, onConn: (c: net.Socket, sent: string[]) =
     c.on('error', () => undefined);
     onConn(c, sent);
   });
-  await new Promise<void>((res) => server.listen(sock, res));
+  await new Promise<void>((res) => server.listen({ path: sock }, res));
   return { sock, sent, conns, close: () => new Promise<void>((res) => (conns.forEach((c) => c.destroy()), server.close(() => res()))) };
 }
 
@@ -167,7 +167,7 @@ test('w7024: the helper speaks the protocol the daemon expects, takes a live hos
     c.on('close', () => h.kill());
   });
   const sock = path.join(dir, 's.sock');
-  await new Promise<void>((res) => srv.listen(sock, res));
+  await new Promise<void>((res) => srv.listen({ path: sock }, res));
   const lines: string[] = [];
   const r = new ReadLog({ appDir: dir, root: dir, mode: 'warn', platform: 'darwin', hosts: () => [{ session: 'live', pid: host.pid!, startedAt: hostAt }, { session: 'dead', pid: 99998, startedAt: hostAt }], log: (l) => lines.push(l), macSocket: sock, macTrust: () => undefined });
   r.start();
