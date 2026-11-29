@@ -251,6 +251,11 @@ export class RunnerEnv {
     this.d.log(`runner env: ${text} (w5999)`);
   }
 
+  /** Whether a restart of this folder is under way (w7019's move leaves the runner alone meanwhile). */
+  restarting(root: string): boolean {
+    return this.state().restarting.some((e) => sameRoot(e.root, root, this.d.platform));
+  }
+
   private state(): RunnerEnvState {
     const s = this.d.readState();
     const healed = s?.healed && typeof s.healed === 'object' ? s.healed : undefined;

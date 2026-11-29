@@ -11,9 +11,11 @@
 // "move", read at every look, re-makes it there (machine/runnerMove.ts: copied with its registration, what starts it
 // pointed at the copy, the old listener ended and the copy started, all while idle, one runner per look). Unset, unknown or
 // an unreadable daemon.json is "warn" (stage 1); "off" neither looks nor says. Recovery needs nobody (lothsahn's lockout
-// rule): each step is kept in <root>/tmp/runner-place.json before it is taken; a copy that is not up and listening for
-// VERIFY_MS after its start, or a daemon that died in a move whose copy is not running, points the start back at the old
-// folder and starts it there, and that runner is not moved again by this (said once). The old folder is never written.
+// rule): each step is kept in <root>/tmp/runner-place.json before it is taken, and a move under way is carried on at every
+// look whatever the mode; a copy that is not listening 2 x VERIFY_MS after its start, a step that fails, or a daemon that
+// died in a move whose copy is not running, puts it back (a step per look, a listener ended only while idle): the start
+// pointed back at the old folder and started there, and that runner is not moved again by this (said once). The move
+// writes nothing in the old folder.
 //
 // An ffu runner is one whose .runner (the runner's own registration file, written by config.cmd / config.sh) names the
 // organisation runner group ffu-machines or the Final-Factory/ffu repository (w6824); the game repo's runners and any
@@ -21,7 +23,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { RunnerCensus } from './benchRunners.ts';
-import type { MoveOps } from './runnerMove.ts';
+import { JobRunning, checkFolder, type MoveOps } from './runnerMove.ts';
 import { busySince } from './runnerUnits.ts';
 
 export type PlacePlatform = 'linux' | 'darwin' | 'win32';
@@ -101,12 +103,15 @@ export interface MoveEntry {
   to: string;
   unitFile?: string;
   /**
-   * copied: the copy is made; repointed: its start is being pointed at it; stopped: the old listener is being ended;
-   * started: the copy is started; done: it stayed up; failed: put back (never tried again by this).
+   * copying: the copy is being made; repointed: its start is being pointed at it; stopping: the old listener is being
+   * ended; started: the copy is started and checked; verified: it stayed up, its Startup file is next (Windows); done;
+   * putback: being put back, a step per look; failed: put back (never tried again by this).
    */
-  phase: 'copied' | 'repointed' | 'stopped' | 'started' | 'done' | 'failed';
+  phase: 'copying' | 'repointed' | 'stopping' | 'started' | 'verified' | 'done' | 'putback' | 'failed';
   at: number;
   why?: string;
+  /** What starts it, as the last step said ("scheduled task ffu-runner"). */
+  how?: string;
 }
 
 export interface PlaceState {
@@ -129,6 +134,8 @@ export interface PlaceMove {
   held(root: string): boolean;
   /** An operations runner (ff-ops-runner): never moved. */
   opsRunner(root: string): boolean;
+  /** A restart of the folder by runner env (machine/runnerEnv.ts) is under way: it would start the old folder again. */
+  restarting(root: string): boolean;
   readState(): PlaceState | undefined;
   writeState(s: PlaceState): void;
   now(): number;
@@ -199,8 +206,9 @@ export class RunnerPlace {
   private async step() {
     const wr = this.d.workerRoot;
     if (!wr) return;
-    // a move a daemon died in is finished or put back first, whatever the mode says now
-    if (this.d.move) await this.resume(this.d.move);
+    // a move under way (a daemon that died in one, a put-back not over) is carried on first, whatever the mode says now;
+    // no new move starts while one is
+    const open = this.d.move ? await this.advance(this.d.move) : false;
     const mode = this.d.mode?.() ?? 'warn';
     if (mode === 'off') return;
     const p = this.d.platform;
@@ -219,7 +227,7 @@ export class RunnerPlace {
         `out/${mv ? 'move' : 'warn'}/${norm(r.root).toLowerCase()}`,
         `runner units: ${r.name} (${r.root}${reg?.agentName && reg.agentName !== r.name ? `, registered as ${reg.agentName}` : ''}) is installed outside ${runnersHome(wr, p)}: ${mv ? 'runnerPlace "move": it is re-made' : 'left where it is and running (warn only); a re-place would re-make it'} ${target ? `in ${target}${takenText}` : '(its name is not a folder name a re-place could use)'} while it is idle (w7019)`,
       );
-      if (mv && target && !taken && !moved) moved = await this.moveOne(mv, r, target);
+      if (mv && target && !taken && !moved && !open) moved = await this.moveOne(mv, r, target);
     }
     this.last = found;
   }
@@ -255,6 +263,18 @@ export class RunnerPlace {
     return false;
   }
 
+  private say(e: MoveEntry, text: string) {
+    this.d.log(`runner units: ${e.name} (${e.from}): ${text} (w7019)`);
+  }
+
+  private oldRunner(e: MoveEntry): PlacedRunner {
+    return { name: e.name, root: e.from, ...(e.unitFile ? { unitFile: e.unitFile } : {}) };
+  }
+
+  private newRunner(e: MoveEntry): PlacedRunner {
+    return { ...this.oldRunner(e), root: e.to };
+  }
+
   /** Re-makes one runner in `to` while idle. Answers whether it took a step (one move per look). */
   private async moveOne(mv: PlaceMove, r: PlacedRunner, to: string): Promise<boolean> {
     const p = this.d.platform;
@@ -263,66 +283,90 @@ export class RunnerPlace {
     if (had?.phase === 'failed') {
       return this.skip(r, 'failed', `its re-place in ${had.to} failed before (${had.why ?? 'see the earlier line'}): not tried again by this; it runs where it is`);
     }
+    if (had?.phase === 'done') {
+      if (this.listening(await mv.census(), r.root)) {
+        return this.skip(r, 'again', `was re-made in ${had.to}, and a listener runs in the old folder again, on the same registration: left as it is; something still starts the old folder`);
+      }
+      return false;
+    }
     if (had) return false;
     if (mv.opsRunner(r.root)) return this.skip(r, 'ops', 'an operations runner: not moved');
     if (p === 'win32' && fs.existsSync(path.join(r.root, '.service'))) return this.skip(r, 'service', 'runs as a Windows service: not moved by this');
+    try {
+      checkFolder(r.root, p);
+      checkFolder(to, p);
+    } catch (err) {
+      return this.skip(r, 'path', `${(err as Error).message}: not moved by this`);
+    }
+    if ((p === 'linux' || p === 'darwin') && !r.unitFile) return this.skip(r, 'unit', 'no unit file or plist found that starts it: not moved by this');
+    const work = workFolderOf(r.root);
+    if (work && path.isAbsolute(work)) return this.skip(r, 'work', `its .runner names an absolute work folder (${work}): not moved by this`);
     if (mv.held(r.root)) return this.skip(r, 'held', "a load-gate hold has this machine's runners: moved once it lifts");
+    if (mv.restarting(r.root)) return this.skip(r, 'restarting', 'a restart of its own is under way (runner env): moved once it is over');
     const c = await mv.census();
     const l = this.idle(mv, c, r.root);
     if (!l) return this.skip(r, 'busy', this.listening(c, r.root) ? 'busy: moved once it is idle, never mid-job' : 'its listener is not running: moved once it runs idle');
-    const e: MoveEntry = { name: r.name, from: r.root, to, ...(r.unitFile ? { unitFile: r.unitFile } : {}), phase: 'copied', at: mv.now() };
-    const say = (t: string) => this.d.log(`runner units: ${r.name} (${r.root}): ${t} (w7019)`);
+    const e: MoveEntry = { name: r.name, from: r.root, to, ...(r.unitFile ? { unitFile: r.unitFile } : {}), phase: 'copying', at: mv.now() };
+    this.save(mv, s, e, 'copying');
     try {
       await mv.ops.copy(r, to);
     } catch (err) {
       this.save(mv, s, e, 'failed', `copying it failed: ${(err as Error).message}`);
-      say(`copying it to ${to} failed: ${(err as Error).message}; left running where it is, not tried again by this`);
+      this.say(e, `copying it to ${to} failed: ${(err as Error).message}; left running where it is, not tried again by this`);
       return true;
     }
     this.save(mv, s, e, 'repointed');
-    let what: string;
     try {
-      what = await mv.ops.repoint(r, r.root, to);
+      e.how = await mv.ops.repoint(r, r.root, to);
+      mv.writeState(s);
     } catch (err) {
-      await this.putBack(mv, s, e, `pointing its start at ${to} failed: ${(err as Error).message}`, false);
+      await this.putBack(mv, s, e, `pointing its start at ${to} failed: ${(err as Error).message}`);
       return true;
     }
     // a fresh look just before the stop: the copy took a while, and a job may have come
     const again = this.idle(mv, await mv.census(), r.root);
-    if (!again || again.pid !== l.pid) {
-      try {
-        await mv.ops.repoint(r, to, r.root);
-      } catch (err) {
-        await this.putBack(mv, s, e, `it took a job while it was copied, and pointing its start back failed: ${(err as Error).message}`, false);
-        return true;
-      }
-      const gone = await fs.promises.rm(to, { recursive: true, force: true }).then(
-        () => 'the copy is gone',
-        (err: Error) => `removing the copy failed (${err.message})`,
-      );
-      s.moves = s.moves.filter((x) => x !== e);
-      mv.writeState(s);
-      say(`took a job while it was copied: its start points at ${r.root} again and ${gone}; moved once it is idle (never mid-job)`);
+    if (!again || again.pid !== l.pid) return this.undo(mv, s, e, 'it took a job while it was copied');
+    this.save(mv, s, e, 'stopping');
+    this.say(e, `idle: copied to ${to}, ${e.how} now starts it there; ending idle listener pid ${l.pid}`);
+    try {
+      // the stop itself checks again that no job runs under the listener, just before it ends it
+      await mv.ops.stop(r, l.pid);
+    } catch (err) {
+      if (err instanceof JobRunning) return this.undo(mv, s, e, 'a job came just before its listener was ended');
+      await this.putBack(mv, s, e, `ending its old listener failed: ${(err as Error).message}`);
       return true;
     }
-    this.save(mv, s, e, 'stopped');
-    say(`idle: copied to ${to}, ${what} now starts it there; ending idle listener pid ${l.pid}`);
-    try {
-      await mv.ops.stop(r, l.pid);
-      if (!(await this.until(mv, STOP_MS, (c2) => !this.listening(c2, r.root)))) throw new Error(`its listener was still running ${STOP_MS / 1000} s later`);
-    } catch (err) {
-      await this.putBack(mv, s, e, `ending its old listener failed: ${(err as Error).message}`, true);
+    if (!(await this.until(mv, STOP_MS, (c2) => !this.listening(c2, r.root)))) {
+      await this.putBack(mv, s, e, `its listener was still running ${STOP_MS / 1000} s after it was ended`);
       return true;
     }
     this.save(mv, s, e, 'started');
-    let how: string;
     try {
-      how = await mv.ops.start({ ...r, root: to }, to);
+      e.how = await mv.ops.start(this.newRunner(e), to);
+      mv.writeState(s);
     } catch (err) {
-      await this.putBack(mv, s, e, `starting it in ${to} failed: ${(err as Error).message}`, true);
+      await this.putBack(mv, s, e, `starting it in ${to} failed: ${(err as Error).message}`);
       return true;
     }
-    await this.verify(mv, s, e, r, how);
+    await this.verify(mv, s, e);
+    return true;
+  }
+
+  /** Nothing was ended yet: its start points back at the old folder and the copy goes; moved at a later idle look. */
+  private async undo(mv: PlaceMove, s: PlaceState, e: MoveEntry, why: string): Promise<true> {
+    try {
+      await mv.ops.repoint(this.oldRunner(e), e.to, e.from);
+    } catch (err) {
+      await this.putBack(mv, s, e, `${why}, and pointing its start back failed: ${(err as Error).message}`);
+      return true;
+    }
+    const gone = await mv.ops.discard(e.to).then(
+      () => 'the copy is gone',
+      (err: Error) => `removing the copy failed (${err.message})`,
+    );
+    s.moves = s.moves.filter((x) => x !== e);
+    mv.writeState(s);
+    this.say(e, `${why}: its start points at ${e.from} again and ${gone}; moved once it is idle (never mid-job)`);
     return true;
   }
 
@@ -336,77 +380,131 @@ export class RunnerPlace {
     }
   }
 
-  /** The copy up and listening for VERIFY_MS without a break, and the old folder not running; else put back. */
-  private async verify(mv: PlaceMove, s: PlaceState, e: MoveEntry, r: PlacedRunner, how: string) {
-    const since = mv.now();
+  /**
+   * The copy up and listening for VERIFY_MS without a break, and the old folder not running. Put back only when the copy is
+   * not listening 2 x VERIFY_MS after its start (a copy that is listening may be running a job), or the old folder runs again.
+   */
+  private async verify(mv: PlaceMove, s: PlaceState, e: MoveEntry) {
     let upFrom: number | undefined;
     for (;;) {
       const c = await mv.census();
-      const up = !!this.listening(c, e.to) && !this.listening(c, e.from);
+      const up = !!this.listening(c, e.to);
+      if (this.listening(c, e.from)) {
+        await this.putBack(mv, s, e, `a listener runs in ${e.from} again beside the copy`);
+        return;
+      }
       if (!up) upFrom = undefined;
       else upFrom ??= mv.now();
       if (upFrom !== undefined && mv.now() - upFrom >= VERIFY_MS) break;
-      if (mv.now() - since >= 2 * VERIFY_MS) {
-        await this.putBack(mv, s, e, `the copy in ${e.to} was not up and listening for ${VERIFY_MS / 60_000} min after its start (${how})`, true);
+      if (!up && mv.now() - e.at >= 2 * VERIFY_MS) {
+        await this.putBack(mv, s, e, `the copy in ${e.to} was not up and listening for ${VERIFY_MS / 60_000} min after its start (${e.how ?? 'started'})`);
         return;
       }
       await mv.sleep(15_000);
     }
+    this.save(mv, s, e, 'verified');
+    await this.finish(mv, s, e);
+  }
+
+  /** A verified copy: its Startup file (Windows) pointed at it, then done. A failure is tried again at the next look. */
+  private async finish(mv: PlaceMove, s: PlaceState, e: MoveEntry) {
+    let swapped: string | undefined;
+    try {
+      swapped = await mv.ops.swapOldStart?.(this.newRunner(e), e.from, e.to);
+    } catch (err) {
+      this.sayOnce(`swap/${e.from}/${(err as Error).message}`, `runner units: ${e.name} (${e.from}): re-made in ${e.to} and listening, but pointing its Startup file at it failed: ${(err as Error).message}; tried again at the next look (w7019)`);
+      return;
+    }
     this.save(mv, s, e, 'done');
-    let removed: string | undefined;
-    let note = '';
-    try {
-      removed = await mv.ops.removeOldStart?.({ ...r, root: e.to }, e.from, e.to);
-    } catch (err) {
-      note = `; deleting its old Startup file failed: ${(err as Error).message}`;
-    }
-    this.d.log(`runner units: ${e.name} (${e.from}) is re-made in ${e.to} and has listened there for ${VERIFY_MS / 60_000} min (${how})${removed ? `; deleted ${removed}, which started the old folder` : ''}${note}; the old folder is left for its own delete (w7019)`);
+    this.say(e, `is re-made in ${e.to} and has listened there for ${VERIFY_MS / 60_000} min (${e.how ?? 'started'})${swapped ? `; ${swapped} now starts it there at logon (the original kept in ${path.join(this.d.workerRoot!, 'tmp', 'runner-place')})` : ''}; the old folder is left for its own delete`);
   }
 
-  /** Points the start back at the old folder and starts it there if it is not running; never moved again by this. */
-  private async putBack(mv: PlaceMove, s: PlaceState, e: MoveEntry, why: string, stopNew: boolean) {
-    const r: PlacedRunner = { name: e.name, root: e.from, ...(e.unitFile ? { unitFile: e.unitFile } : {}) };
-    const steps: string[] = [];
+  /**
+   * Puts a move back, a step per look until it is: the copy's listener ended only while idle, the start pointed back at the
+   * old folder, the old folder started and seen listening, the copy moved out of ffu-runners with its registration files
+   * removed. Then failed: never moved again by this.
+   */
+  private async putBack(mv: PlaceMove, s: PlaceState, e: MoveEntry, why?: string) {
+    if (e.phase !== 'putback') {
+      this.save(mv, s, e, 'putback', why ?? `a move was under way (${e.phase})`);
+      this.say(e, `${e.why}: putting it back in ${e.from}`);
+    }
+    const wait = (t: string) => this.sayOnce(`putback/${e.from}/${t}`, `runner units: ${e.name} (${e.from}): being put back: ${t}; tried again at the next look (w7019)`);
+    const r = this.oldRunner(e);
     try {
-      if (stopNew) {
-        const n = this.listening(await mv.census(), e.to);
-        if (n || this.d.platform !== 'win32') await mv.ops.stop({ ...r, root: e.to }, n?.pid);
+      let c = await mv.census();
+      const n = this.listening(c, e.to);
+      if (n) {
+        if (!this.idle(mv, c, e.to)) return wait(`its copy in ${e.to} runs a job: ended once it is idle, never mid-job`);
+        try {
+          await mv.ops.stop(this.newRunner(e), n.pid);
+        } catch (err) {
+          if (err instanceof JobRunning) return wait(`its copy in ${e.to} runs a job: ended once it is idle, never mid-job`);
+          throw err;
+        }
+        if (!(await this.until(mv, STOP_MS, (c2) => !this.listening(c2, e.to)))) return wait(`the listener in ${e.to} was still running ${STOP_MS / 1000} s after it was ended`);
       }
-      await mv.ops.repoint(r, e.to, e.from).then(
-        (w) => steps.push(`${w} starts ${e.from} again`),
-        (err: Error) => steps.push(`pointing its start back: ${err.message}`),
-      );
-      if (!this.listening(await mv.census(), e.from)) steps.push(`started (${await mv.ops.start(r, e.from)})`);
-      // kept for a look, out of ffu-runners: a second folder with its registration there would be listed as a runner
-      if (fs.existsSync(e.to)) {
-        const keep = path.join(this.d.workerRoot!, 'tmp', 'runner-place', `${path.basename(e.to)}.failed-${mv.now()}`);
-        fs.mkdirSync(path.dirname(keep), { recursive: true });
-        fs.renameSync(e.to, keep);
-        steps.push(`the copy kept in ${keep}`);
+      await mv.ops.repoint(r, e.to, e.from);
+      c = await mv.census();
+      if (!this.listening(c, e.from)) {
+        await mv.ops.start(r, e.from);
+        if (!(await this.until(mv, STOP_MS, (c2) => !!this.listening(c2, e.from)))) return wait(`started in ${e.from} and not listening yet`);
       }
     } catch (err) {
-      steps.push(`putting it back failed: ${(err as Error).message}`);
+      return wait(`a step failed: ${(err as Error).message}`);
     }
-    this.save(mv, s, e, 'failed', why);
-    this.d.log(`runner units: ${e.name} (${e.from}): ${why}: put back (${steps.join('; ') || 'nothing to undo'}); not moved again by this (w7019)`);
+    const kept = (this.d.exists ?? fs.existsSync)(e.to)
+      ? await mv.ops.keepFailed(e.to).then(
+          (k) => `; the copy is kept in ${k}, its registration files removed`,
+          (err: Error) => `; moving the copy out of ${path.dirname(e.to)} failed (${err.message})`,
+        )
+      : '';
+    this.save(mv, s, e, 'failed', e.why);
+    this.say(e, `${e.why}: put back, listening in ${e.from} again${kept}; not moved again by this`);
   }
 
-  /** A move a daemon died in: verified if its copy is listening and the old folder is not, else put back. */
-  private async resume(mv: PlaceMove) {
+  /** At every look, whatever the mode: a move under way (a daemon that died in one, a put-back not over) is carried on. */
+  private async advance(mv: PlaceMove): Promise<boolean> {
     const s = this.state(mv);
+    let open = false;
     for (const e of [...s.moves]) {
       if (e.phase === 'done' || e.phase === 'failed') continue;
+      open = true;
+      if (e.phase === 'putback') {
+        await this.putBack(mv, s, e);
+        continue;
+      }
+      if (e.phase === 'verified') {
+        await this.finish(mv, s, e);
+        continue;
+      }
       const c = await mv.census();
-      const r: PlacedRunner = { name: e.name, root: e.from, ...(e.unitFile ? { unitFile: e.unitFile } : {}) };
-      if (e.phase === 'copied') {
-        // the copy was made and nothing else: removed, so the next look starts over
-        await fs.promises.rm(e.to, { recursive: true, force: true }).catch(() => undefined);
+      const up = this.listening(c, e.to);
+      const old = this.listening(c, e.from);
+      if (e.phase === 'copying') {
+        // a copy that was being made: removed, so a later look starts over
+        if (!up) await mv.ops.discard(e.to).catch(() => undefined);
         s.moves = s.moves.filter((x) => x !== e);
         mv.writeState(s);
-      } else if ((e.phase === 'started' || e.phase === 'stopped') && this.listening(c, e.to) && !this.listening(c, e.from)) {
-        this.d.log(`runner units: ${e.name} (${e.from}): a move was under way when the daemon stopped and its copy in ${e.to} is listening: checking it stays up (w7019)`);
-        await this.verify(mv, s, e, r, 'started before the daemon stopped');
-      } else await this.putBack(mv, s, e, `a move was under way (${e.phase}) when the daemon stopped`, e.phase !== 'repointed');
+        this.say(e, `a copy was being made when the daemon stopped: removed; moved at a later idle look`);
+      } else if (up && !old) {
+        // stopped or started (a reboot after the repoint starts the copy on Linux and macOS too): checked it stays up
+        this.say(e, `a move was under way (${e.phase}) when the daemon stopped and its copy in ${e.to} is listening: checking it stays up`);
+        if (e.phase !== 'started') this.save(mv, s, e, 'started');
+        await this.verify(mv, s, e);
+      } else if (old && !up && e.phase === 'repointed') await this.undo(mv, s, e, 'a move was under way when the daemon stopped, before its listener was ended');
+      else await this.putBack(mv, s, e, `a move was under way (${e.phase}) when the daemon stopped`);
     }
+    return open || this.state(mv).moves.some((e) => e.phase !== 'done' && e.phase !== 'failed');
+  }
+}
+
+/** The work folder a runner's .runner names (relative to its folder unless absolute), or undefined. */
+function workFolderOf(root: string): string | undefined {
+  try {
+    const j = JSON.parse(fs.readFileSync(path.join(root, '.runner'), 'utf8').replace(/^﻿/, '')) as { workFolder?: unknown };
+    return typeof j.workFolder === 'string' ? j.workFolder : undefined;
+  } catch {
+    return undefined;
   }
 }

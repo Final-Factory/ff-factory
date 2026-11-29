@@ -1543,10 +1543,10 @@ export class Daemon {
                     ? {
                         envFor: (to: string, text: string | undefined) => {
                           const tmp = runnerEnvTempDir(to, wr, 'win32');
-                          if (!tmp) return text;
-                          fs.mkdirSync(tmp, { recursive: true });
-                          return withEnv(text, wantedEnv(tmp, 'win32'), 'win32');
+                          return tmp ? withEnv(text, wantedEnv(tmp, 'win32'), 'win32') : text;
                         },
+                        // made once the copy is renamed in (Windows renames no folder onto one that exists)
+                        dirsFor: (to: string) => [runnerEnvTempDir(to, wr, 'win32')].filter((d): d is string => !!d),
                       }
                     : {}),
                 }),
@@ -1558,6 +1558,7 @@ export class Daemon {
                   return !!st.hold || (st.startOnLift ?? []).some((x) => sameRoot(x, root, plat === 'win32' ? 'win32' : 'darwin'));
                 },
                 opsRunner: (root: string) => isOpsRunner(root),
+                restarting: (root: string) => !!this.runnerEnv?.restarting(root),
                 readState: () => readJsonFile<PlaceState>(stateFile),
                 writeState: (s: PlaceState) => {
                   fs.mkdirSync(path.dirname(stateFile), { recursive: true });

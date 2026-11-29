@@ -7,14 +7,15 @@
 // needed and GitHub keeps one runner of that name: nothing shows offline.
 //
 // Per OS, what starts the runner is pointed at the new folder (the old folder's path replaced by the new one's):
-// - Windows: its scheduled task's action (Set-ScheduledTask; the task found by its folder, as runnerRestartScript finds it).
-//   The old listener is ended with exit code 0 (run-helper.cmd then stops for good, where 2 relaunches it), the task
-//   started again, and, once the new listener has stayed up, the one Startup file named after the task that still starts
-//   the old folder is deleted (lothsahn: "Yes can delete one file"): left, a logon would start a second listener on the
-//   same registration.
+// - Windows: its scheduled task's action (Set-ScheduledTask; the task found by its folder, as runnerRestartScript finds it;
+//   its time limit set to none, where schtasks' default of 72 hours would end a listener). The old listener is ended with
+//   exit code 0 (run-helper.cmd then stops for good, where 2 relaunches it) unless a Runner.Worker runs under it, the task
+//   started again, and, once the new listener has stayed up, the one Startup file named after the task is pointed at the
+//   new folder, the original kept: the installers' task is a one-shot with no logon trigger, so that file is what starts the
+//   runner at logon, and left on the old folder a logon would start it there.
 // - Linux: its systemd user unit file (the original kept in <root>/tmp/runner-place/), daemon-reload; the old listener
-//   ends with `systemctl --user stop` (runsvc.sh stops it cleanly), the unit is started again.
-// - macOS: its LaunchAgent plist (XML; the original kept), the job booted out (SIGTERM: runsvc.sh stops cleanly) and
+//   ends with `systemctl --user stop` (run.sh stops it cleanly) unless a job runs under it, the unit is started again.
+// - macOS: its LaunchAgent plist (XML; the original kept), the job booted out (SIGTERM) unless a job runs under it, and
 //   bootstrapped again from the plist.
 import fs from 'node:fs';
 import path from 'node:path';
@@ -29,23 +30,39 @@ export interface MoveRunner {
   unitFile?: string;
 }
 
+/** A stop refused because a job is running under the listener (checked by the stop itself, just before it ends it). */
+export class JobRunning extends Error {}
+
 export interface MoveOps {
   /** Copies the runner's folder to `to` (not its job, log or temp folders), with its paths in .env pointed at `to`. */
   copy(r: MoveRunner, to: string): Promise<void>;
-  /** Points what starts the runner at `to` instead of `from`; answers what it changed ("scheduled task ffu-runner"). */
+  /** Removes a copy that was never started (and its half-made copy beside ffu-runners). */
+  discard(to: string): Promise<void>;
+  /** Moves a put-back copy out of ffu-runners, its registration files removed; answers where it went. */
+  keepFailed(to: string): Promise<string>;
+  /**
+   * Points what starts the runner at `to` instead of `from`; answers what it changed ("scheduled task ffu-runner"). Done
+   * already (it starts `to`) is no error.
+   */
   repoint(r: MoveRunner, from: string, to: string): Promise<string>;
-  /** Ends the old listener for good (it is idle): it does not relaunch itself. */
+  /** Ends the listener of `r.root` for good: it does not relaunch itself. Rejects with JobRunning when a job runs under it. */
   stop(r: MoveRunner, pid: number | undefined): Promise<void>;
   /** Starts the runner from what starts it (now pointing at the new or, in recovery, the old folder). */
   start(r: MoveRunner, root: string): Promise<string>;
-  /** Windows: deletes the one Startup file named after the task if it still starts `from`; answers its path, or undefined. */
-  removeOldStart?(r: MoveRunner, from: string, to: string): Promise<string | undefined>;
+  /**
+   * Windows: points the one Startup file named after the task (what starts the runner at logon; the task itself has no
+   * logon trigger) at `to` when it still starts `from`, the original kept; answers its path, or undefined.
+   */
+  swapOldStart?(r: MoveRunner, from: string, to: string): Promise<string | undefined>;
 }
 
 /** The top-level folders of a runner that are not copied: its job folder, its logs and its temp folder. */
 export const NOT_COPIED = new Set(['_work', '_diag', '_tmp']);
+/** A runner's registration files: removed from a put-back copy kept for a look, so nothing can run a second listener from it. */
+export const REGISTRATION_FILES = ['.runner', '.credentials', '.credentials_rsaparams'];
 
 const winPath = /^[a-z]:\\[A-Za-z0-9 _.\\-]+$/i;
+const posixPath = /^\/[A-Za-z0-9 _.\/-]+$/;
 
 function checkWin(p: string): string {
   const w = p.replace(/\//g, '\\').replace(/\\+$/, '');
@@ -53,71 +70,110 @@ function checkWin(p: string): string {
   return w;
 }
 
+/** A runner folder plain enough to be written into a script, a unit file or a plist unescaped. */
+export function checkFolder(p: string, platform: PlacePlatform): string {
+  if (platform === 'win32') return checkWin(p);
+  if (!posixPath.test(p) || p.includes('//')) throw new Error(`${p} is not a runner folder to move`);
+  return p.replace(/\/+$/, '');
+}
+
 /** Text with every whole-path use of `from` replaced by `to` (Windows: not case sensitive). */
 export function swapRoot(text: string, from: string, to: string, platform: PlacePlatform): string {
   const esc = from.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return text.replace(new RegExp(`${esc}(?![\\w.-])`, platform === 'win32' ? 'gi' : 'g'), () => to);
+  return text.replace(new RegExp(`(?<![\\w.-])${esc}(?![\\w.-])`, platform === 'win32' ? 'gi' : 'g'), () => to);
 }
 
-/** A PowerShell script that points the scheduled task starting `from` at `to`; it prints the task's name. */
+/** Whether `text` names the folder `root` as a whole path. */
+export function namesRoot(text: string, root: string, platform: PlacePlatform): boolean {
+  return swapRoot(text, root, '\u0000', platform) !== text;
+}
+
+const psFind = [
+  `$tasks = @(Get-ScheduledTask -ErrorAction Stop)`,
+  `$starts = { param($dir) $re = '(?<![\\w.-])' + [regex]::Escape($dir) + '(?![\\w.-])'; @($tasks | Where-Object { (($_.Actions | ForEach-Object { "$($_.Execute) $($_.Arguments) $($_.WorkingDirectory)" }) -join ' ') -match $re }) }`,
+];
+
+/**
+ * A PowerShell script that points the scheduled task starting `from` at `to` (none starts `from` and one starts `to`:
+ * done already); it prints the task's name. Its time limit is set to none: schtasks' 72 hours would end a listener.
+ */
 export function winRepointScript(from: string, to: string): string {
   const f = checkWin(from);
   const t = checkWin(to);
   return [
     `$from = '${f}'; $to = '${t}'`,
-    `$re = [regex]::Escape($from) + '(?![\\w.-])'`,
-    `$t = @(Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { (($_.Actions | ForEach-Object { "$($_.Execute) $($_.Arguments) $($_.WorkingDirectory)" }) -join ' ') -match $re })`,
+    ...psFind,
+    `$t = & $starts $from`,
+    `if ($t.Count -eq 0) { $d = & $starts $to; if ($d.Count -eq 1) { [Console]::Out.Write($d[0].TaskName); exit 0 } }`,
     `if ($t.Count -ne 1) { [Console]::Error.Write("$($t.Count) scheduled tasks start $from"); exit 3 }`,
     `$t = $t[0]`,
-    // the task's own action objects changed in place (New-ScheduledTaskAction is a CIM call of its own; editing keeps the
-    // action's every other property)
+    `$re = '(?<![\\w.-])' + [regex]::Escape($from) + '(?![\\w.-])'`,
+    // the task's own action objects changed in place (keeps the action's every other property)
     `foreach ($a in $t.Actions) {`,
     `  if ($a.Execute) { $a.Execute = [regex]::Replace($a.Execute, $re, $to, 'IgnoreCase') }`,
     `  if ($a.Arguments) { $a.Arguments = [regex]::Replace($a.Arguments, $re, $to, 'IgnoreCase') }`,
     `  if ($a.WorkingDirectory) { $a.WorkingDirectory = [regex]::Replace($a.WorkingDirectory, $re, $to, 'IgnoreCase') }`,
     `}`,
+    `$t.Settings.ExecutionTimeLimit = 'PT0S'`,
     `Set-ScheduledTask -InputObject $t -ErrorAction Stop | Out-Null`,
     `[Console]::Out.Write($t.TaskName)`,
   ].join('\n');
 }
 
 /**
- * A PowerShell script that starts the scheduled task starting `root`, once the instance that ran the old listener has
- * ended (a task still running ignores a new start): waited for up to 30 s, then stopped (its listener is already gone).
+ * A PowerShell script that starts the scheduled task starting `root`. A task still running (its instance that ran the old
+ * listener) ignores a start, so it waits up to 30 s for it to end, and never stops it: exit 5 if it still runs.
  */
 export function winStartScript(root: string): string {
   const r = checkWin(root);
   return [
     `$root = '${r}'`,
-    `$re = [regex]::Escape($root) + '(?![\\w.-])'`,
-    `$find = { Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { (($_.Actions | ForEach-Object { "$($_.Execute) $($_.Arguments) $($_.WorkingDirectory)" }) -join ' ') -match $re } | Select-Object -First 1 }`,
-    `$t = & $find`,
-    `if (-not $t) { [Console]::Error.Write("no scheduled task starts $root"); exit 3 }`,
-    `for ($i = 0; $i -lt 30 -and (& $find).State -eq 'Running'; $i++) { Start-Sleep -Seconds 1 }`,
-    `if ((& $find).State -eq 'Running') { Stop-ScheduledTask -InputObject $t }`,
-    `Start-ScheduledTask -InputObject $t`,
+    ...psFind,
+    `$t = & $starts $root`,
+    `if ($t.Count -ne 1) { [Console]::Error.Write("$($t.Count) scheduled tasks start $root"); exit 3 }`,
+    `$t = $t[0]`,
+    `$state = { (Get-ScheduledTask -TaskName $t.TaskName -TaskPath $t.TaskPath -ErrorAction Stop).State }`,
+    `for ($i = 0; $i -lt 30 -and (& $state) -eq 'Running'; $i++) { Start-Sleep -Seconds 1 }`,
+    `if ((& $state) -eq 'Running') { [Console]::Error.Write("scheduled task $($t.TaskName) is still running"); exit 5 }`,
+    `Start-ScheduledTask -TaskName $t.TaskName -TaskPath $t.TaskPath -ErrorAction Stop`,
     `[Console]::Out.Write("scheduled task $($t.TaskName)")`,
   ].join('\n');
 }
 
 /**
- * A PowerShell script that deletes the user's Startup\<task>.cmd only when it names `from` and not `to`: that one file
- * (lothsahn: "Yes can delete one file"). It prints the deleted file's path, or nothing.
+ * A PowerShell script that points the user's Startup\<task>.cmd at `to` when it starts `from` (the task found as the one
+ * starting `to`), the original kept in `keepDir`; it prints the file's path, or nothing.
  */
-export function winRemoveStartupScript(from: string, to: string, startupDir?: string): string {
+export function winSwapStartupScript(from: string, to: string, keepDir: string, startupDir?: string): string {
   const f = checkWin(from);
   const t = checkWin(to);
-  // the user's Startup folder; another only in a test (w7019's prototype ran this on LothDesktop with a folder of its own)
+  const k = checkWin(keepDir);
+  // the user's Startup folder; another only in a test
   const dir = startupDir === undefined ? `[Environment]::GetFolderPath('Startup')` : `'${checkWin(startupDir)}'`;
   return [
     `$from = '${f}'; $to = '${t}'`,
-    `$re = [regex]::Escape($from) + '(?![\\w.-])'`,
-    `$t = Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { (($_.Actions | ForEach-Object { "$($_.Execute) $($_.Arguments) $($_.WorkingDirectory)" }) -join ' ') -match ([regex]::Escape($to) + '(?![\\w.-])') } | Select-Object -First 1`,
-    `if (-not $t -or $t.TaskName -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$') { exit 0 }`,
-    `$f = Join-Path (${dir}) ($t.TaskName + '.cmd')`,
+    ...psFind,
+    `$t = & $starts $to`,
+    `if ($t.Count -ne 1 -or $t[0].TaskName -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$') { exit 0 }`,
+    `$f = Join-Path (${dir}) ($t[0].TaskName + '.cmd')`,
     `if (-not (Test-Path -LiteralPath $f -PathType Leaf)) { exit 0 }`,
-    `$s = Get-Content -LiteralPath $f -Raw`,
-    `if ($s -match $re -and $s -notmatch ([regex]::Escape($to) + '(?![\\w.-])')) { Remove-Item -LiteralPath $f -Force -ErrorAction Stop; [Console]::Out.Write($f) }`,
+    `$s = [IO.File]::ReadAllText($f)`,
+    `$re = '(?<![\\w.-])' + [regex]::Escape($from) + '(?![\\w.-])'`,
+    `if ($s -notmatch $re) { exit 0 }`,
+    `$k = Join-Path '${k}' ($t[0].TaskName + '.cmd.orig')`,
+    `if (-not (Test-Path -LiteralPath $k)) { [IO.File]::WriteAllText($k, $s, [Text.Encoding]::ASCII) }`,
+    `[IO.File]::WriteAllText($f, [regex]::Replace($s, $re, $to, 'IgnoreCase'), [Text.Encoding]::ASCII)`,
+    `[Console]::Out.Write($f)`,
+  ].join('\n');
+}
+
+/** The Windows stop: refused (exit 6) while a Runner.Worker runs under the listener, else TerminateProcess with exit code 0. */
+export function winStopScript(pid: number): string {
+  const end = winRelaunchScript(pid, 0);
+  return [
+    `$w = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=${pid}" -ErrorAction Stop | Where-Object { $_.Name -eq 'Runner.Worker.exe' })`,
+    `if ($w.Count) { [Console]::Error.Write('FFW-JOB-RUNNING'); exit 6 }`,
+    end,
   ].join('\n');
 }
 
@@ -129,13 +185,30 @@ export interface MoveOpsInput {
   exec(cmd: string, args: string[]): Promise<string>;
   /** The .env (Windows) or nothing: the temp settings a runner in `to` gets (runnerEnv.ts wantedEnv), applied to the copy. */
   envFor?(to: string, text: string | undefined): string | undefined;
+  /** Folders the copy needs once it is in place (its temp folder), made after it is renamed in. */
+  dirsFor?(to: string): string[];
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+/** renameSync, tried again for a while when Windows (an antivirus scan of the fresh files) holds them. */
+async function renameRetry(from: string, to: string) {
+  for (let i = 0; ; i++) {
+    try {
+      fs.renameSync(from, to);
+      return;
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code;
+      if (i >= 5 || !['EPERM', 'EBUSY', 'EACCES'].includes(code ?? '')) throw e;
+      await sleep(2_000 * (i + 1));
+    }
+  }
+}
+
 /** The real operations on this machine. */
 export function moveOps(o: MoveOpsInput): MoveOps {
   const keep = path.join(o.workerRoot, 'tmp', 'runner-place');
+  const staged = (to: string) => path.join(keep, `${path.basename(to)}.copy`);
   const keepOrig = (file: string) => {
     fs.mkdirSync(keep, { recursive: true });
     const k = path.join(keep, `${path.basename(file)}.orig`);
@@ -143,59 +216,90 @@ export function moveOps(o: MoveOpsInput): MoveOps {
     return k;
   };
   const ps = (script: string) => o.exec('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script]);
+  const cpOpts = { recursive: true, preserveTimestamps: true, verbatimSymlinks: true, errorOnExist: true, force: false } as const;
   const copy = async (r: MoveRunner, to: string) => {
+    checkFolder(r.root, o.platform);
+    checkFolder(to, o.platform);
     if (fs.existsSync(to)) throw new Error(`${to} already exists`);
     // copied beside, then renamed in: a half copy in ffu-runners would look like a runner to the other modules
     fs.mkdirSync(keep, { recursive: true });
-    const tmp = path.join(keep, `${path.basename(to)}.copy`);
+    const tmp = staged(to);
     await fs.promises.rm(tmp, { recursive: true, force: true });
-    const top = path.resolve(r.root);
-    await fs.promises.cp(r.root, tmp, {
-      recursive: true,
-      preserveTimestamps: true,
-      verbatimSymlinks: true,
-      errorOnExist: true,
-      force: false,
-      filter: (src) => !(path.dirname(path.resolve(src)) === top && NOT_COPIED.has(path.basename(src))),
-    });
-    const env = path.join(tmp, '.env');
-    const text = fs.existsSync(env) ? fs.readFileSync(env, 'utf8') : undefined;
-    const swapped = text === undefined ? undefined : swapRoot(text, r.root, to, o.platform);
-    const next = o.envFor ? o.envFor(to, swapped) : swapped;
-    if (next !== undefined && next !== text) fs.writeFileSync(env, next);
-    fs.mkdirSync(path.dirname(to), { recursive: true });
     try {
-      fs.renameSync(tmp, to);
+      const top = path.resolve(r.root);
+      await fs.promises.cp(r.root, tmp, { ...cpOpts, filter: (src) => !(path.dirname(path.resolve(src)) === top && NOT_COPIED.has(path.basename(src))) });
+      const env = path.join(tmp, '.env');
+      const text = fs.existsSync(env) ? fs.readFileSync(env, 'utf8') : undefined;
+      const swapped = text === undefined ? undefined : swapRoot(text, r.root, to, o.platform);
+      const next = o.envFor ? o.envFor(to, swapped) : swapped;
+      if (next !== undefined && next !== text) fs.writeFileSync(env, next);
+      fs.mkdirSync(path.dirname(to), { recursive: true });
+      try {
+        await renameRetry(tmp, to);
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== 'EXDEV') throw e;
+        // another volume: copied whole beside the target, then renamed in
+        const part = `${to}.part`;
+        await fs.promises.rm(part, { recursive: true, force: true });
+        await fs.promises.cp(tmp, part, cpOpts);
+        await renameRetry(part, to);
+        await fs.promises.rm(tmp, { recursive: true, force: true });
+      }
     } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== 'EXDEV') throw e;
-      await fs.promises.cp(tmp, to, { recursive: true, preserveTimestamps: true, verbatimSymlinks: true, errorOnExist: true, force: false });
-      await fs.promises.rm(tmp, { recursive: true, force: true });
+      await fs.promises.rm(tmp, { recursive: true, force: true }).catch(() => undefined);
+      await fs.promises.rm(`${to}.part`, { recursive: true, force: true }).catch(() => undefined);
+      throw e;
     }
+    for (const d of o.dirsFor?.(to) ?? []) fs.mkdirSync(d, { recursive: true });
+  };
+  const discard = async (to: string) => {
+    await fs.promises.rm(staged(to), { recursive: true, force: true });
+    await fs.promises.rm(`${to}.part`, { recursive: true, force: true });
+    await fs.promises.rm(to, { recursive: true, force: true });
+  };
+  const keepFailed = async (to: string) => {
+    const k = path.join(keep, `${path.basename(to)}.failed-${Date.now()}`);
+    fs.mkdirSync(keep, { recursive: true });
+    await renameRetry(to, k);
+    for (const f of REGISTRATION_FILES) fs.rmSync(path.join(k, f), { force: true });
+    return k;
   };
   const rewrite = (file: string, from: string, to: string) => {
     const text = fs.readFileSync(file, 'utf8');
+    if (!namesRoot(text, from, o.platform) && namesRoot(text, to, o.platform)) return;
     const next = swapRoot(text, from, to, o.platform);
     if (next === text) throw new Error(`${file} does not name ${from}`);
     const t = `${file}.ff-tmp`;
     fs.writeFileSync(t, next);
     fs.renameSync(t, file);
   };
+  // Linux and macOS: a stop refused while a Runner.Worker of the folder runs (pgrep exits 1 when none does)
+  const posixJobCheck = async (root: string) => {
+    const out = await o.exec('pgrep', ['-af', 'Runner.Worker']).catch(() => '');
+    if (out.split('\n').some((l) => l.includes(`${root}/`))) throw new JobRunning(`a job runs under ${root}`);
+  };
   if (o.platform === 'win32') {
     return {
       copy,
+      discard,
+      keepFailed,
       repoint: async (_r, from, to) => `scheduled task ${(await ps(winRepointScript(from, to))).trim()}`,
       stop: async (_r, pid) => {
         if (pid === undefined) return;
-        await ps(winRelaunchScript(pid, 0));
+        await ps(winStopScript(pid)).catch((e: Error) => {
+          throw /FFW-JOB-RUNNING/.test(String(e.message)) ? new JobRunning(`a job runs under listener pid ${pid}`) : e;
+        });
       },
       start: async (_r, root) => (await ps(winStartScript(root))).trim() || 'started',
-      removeOldStart: async (_r, from, to) => (await ps(winRemoveStartupScript(from, to))).trim() || undefined,
+      swapOldStart: async (_r, from, to) => (await ps(winSwapStartupScript(from, to, checkWin(keep)))).trim() || undefined,
     };
   }
   if (o.platform === 'linux') {
     const sc = (args: string[]) => o.exec('systemctl', ['--user', ...args]);
     return {
       copy,
+      discard,
+      keepFailed,
       repoint: async (r, from, to) => {
         const f = r.unitFile!;
         keepOrig(f);
@@ -204,6 +308,7 @@ export function moveOps(o: MoveOpsInput): MoveOps {
         return `unit ${path.basename(f)}`;
       },
       stop: async (r) => {
+        await posixJobCheck(r.root);
         await sc(['stop', path.basename(r.unitFile!)]);
       },
       start: async (r) => {
@@ -215,6 +320,8 @@ export function moveOps(o: MoveOpsInput): MoveOps {
   const job = (r: MoveRunner) => `gui/${o.uid}/${r.name}`;
   return {
     copy,
+    discard,
+    keepFailed,
     repoint: async (r, from, to) => {
       const f = r.unitFile!;
       if (!/^\s*<\?xml/.test(fs.readFileSync(f, 'utf8'))) throw new Error(`${f} is not an XML plist`);
@@ -223,6 +330,7 @@ export function moveOps(o: MoveOpsInput): MoveOps {
       return `LaunchAgent ${path.basename(f)}`;
     },
     stop: async (r) => {
+      await posixJobCheck(r.root);
       await o.exec('launchctl', ['bootout', job(r)]).catch(() => undefined);
     },
     start: async (r) => {
@@ -233,6 +341,12 @@ export function moveOps(o: MoveOpsInput): MoveOps {
           return `launchctl bootstrap ${r.unitFile}`;
         } catch (e) {
           last = e;
+          // already loaded (a reboot or the old job came back): kickstart it instead
+          const k = await o.exec('launchctl', ['kickstart', job(r)]).then(
+            () => true,
+            () => false,
+          );
+          if (k) return `launchctl kickstart ${job(r)}`;
           await sleep(3_000);
         }
       }
