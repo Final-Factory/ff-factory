@@ -133,7 +133,7 @@ import { BenchRunners, isOpsRunner, readListenerLog, readRunnersFile, runnerCens
 import { applyDaemonTmpdir, systemTempDir } from './daemonTemp.ts';
 import { DROPIN_NAME, RunnerUnits, findRunnerUnits, runnerTempDir } from './runnerUnits.ts';
 import { RunnerEnv, runnerEnvOps, sameRoot } from './runnerEnv.ts';
-import { RunnerOwnership, installInstance, ownedUnits } from './runnerOwner.ts';
+import { RunnerOwnership, ownedUnits, readInstall } from './runnerOwner.ts';
 import { CI_FIRST, CiFirst, linuxReads, parseScopeList, parseScopeShow } from './ciFirst.ts';
 import { WIN_CI_FIRST, WinCiFirst, machineBusyMs, readLowered, writeLowered } from './ciFirstWin.ts';
 import { RunnerPriority, parseProcRows, parseTaskRows, processPriorityScript, runnerPriorityMode, runnerTaskScript } from './runnerPriority.ts';
@@ -1283,7 +1283,7 @@ export class Daemon {
     });
     // w6853: several FF Factory instances can share a machine (BEAST): each daemon changes only its own runners
     const owners = new RunnerOwnership(
-      { workerRoot: cfg.root, platform: process.platform, listed: Array.isArray(cfg.ownRunners) ? cfg.ownRunners.filter((x): x is string => typeof x === 'string') : [], mainInstall: !installInstance(cfg.root) },
+      { workerRoot: cfg.root, platform: process.platform, listed: Array.isArray(cfg.ownRunners) ? cfg.ownRunners.filter((x): x is string => typeof x === 'string') : [], mainInstall: () => readInstall(cfg.root) },
       (line) => log(line),
       // warn-only (lothsahn's lockout rule): the enforce step is its own PR, once no machine's log names a Final Factory runner
       { enforce: false },

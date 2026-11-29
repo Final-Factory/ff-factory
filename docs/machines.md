@@ -899,6 +899,10 @@ unpause after 90 minutes of inactivity. Unpausing via the taskbar should prevent
 unpausing in the taskbar. When pausing, workers should be instructed to finish up their work, commit anything unfinished, and
 hand their jobs back to the dispatcher to be scheduled on other computers."). Windows only for now.
 
+A pause stops work, never maintenance (w6873): the rollout after a deploy, ops_worker `machine_update`, its fence and tool
+settings and the drift check reach a paused, online computer, which stays paused; "Offline and paused computers take no
+work" below lists what it does and does not block.
+
 - **The tray app** (`machine/tray/FFFactoryTray.cs`, `machine/tray.ts`). The daemon builds it with the C# compiler .NET
   Framework 4 puts on every Windows 10 and 11 PC (`Framework64\v4.0.30319\csc.exe`: C# 5, no SDK, no binary in the
   repository) into `<app_dir>/tray`, outside the `app` folder an update swaps, and builds it again whenever its sources
@@ -1096,6 +1100,28 @@ Capacity block's "Next ..." lines.
   there and nowhere else, and while every computer it is pinned to is unavailable its state is **Blocked**, "needs
   lothlaptop, which is paused: it is pinned there (...) and starts by itself when one is back" (`pinnedAway`,
   `shared/workState.ts`). That wait is never a question to a person; `decide_work pin none` lifts the pin.
+- **A pause stops work dispatch, never maintenance (w6873).** Lothsahn, 2026-11-28: "Please update ff factory so it can
+  run updates on paused clients. It just shouldn't dispatch work items". What a paused, online computer still gets, and
+  still is paused afterwards (nothing on these paths reads `Machine.pause` or the pause's hold; `server/w6873PausedMaintenance.test.ts`
+  fails if one starts to):
+  - **the automatic rollout after a verified deploy** (`server/machineRollout.ts`): its daemon update over the link and the
+    agent tools publish. Its only gates are a connected daemon that said hello, a timed run holding the bench, a full disk;
+    measured on 2026-11-28, LothLaptop, paused since w1532, took update job c43d1cd9 to 3a9e6c92 at 16:30:35-07:00 and was
+    unpaused only at 16:44:14;
+  - **ops_worker `machine_update`** (`server/opsWorker.ts` `machineInstall`) with its settings (fences, caps, locks) over
+    the link, or the installer over the portal's ssh where the machine has it, elevated (the firewall groups, the
+    portal's key);
+  - **the daemon's own side**: `self_update` and `daemon_control` take no notice of the pause (`machine/daemon.ts`), the
+    pause's 90 s stop (`machine/pauseStop.ts`) ends worker sessions, sandbox editors and timed runs but spares the update
+    job (its command line names the daemon's folder, `machine/leftovers.ts` protected paths), and the hello, with its
+    baseline probe for the per-OS drift check, is sent paused or not.
+
+  What it still stops: new requests and resumes there (`placement()`: the pause is a hold, and it drops a person's
+  `holdExcept` for that computer), pair legs (`startPairLegs`), moves, timed runs and builds, and the workers already there
+  stop and push (above, "Pausing a machine"). A request pinned there for a step a worker or a person must do at the
+  computer (an installer's administrator prompt on a `-NoSsh` machine, as w6665's helpers on LothLaptop) still waits for the
+  unpause: a worker there would be ended by the pause's stop. A person's machine hold (`hold_machine`, config
+  `placement.hold`) is separate and unchanged; an update needs neither lifted.
 - **A check-in nothing can deliver is said, then resumed (w6768).** A worker's own `wake_me` that comes due while its
   worker is gone (removed with a deleted sandbox) or its computer is away past the grace is reported by the Waker
   (`onLost`, after its last retry) and recorded on the request (`WorkItem.lostCheckIn`): it reads **Stalled**, "its

@@ -3767,7 +3767,7 @@ export interface AppState {
   /** The computers with an agent slot for work that needs no editor (w1098); the same RoomNow as `room` (server/placement.ts). */
   agentRoom?: string[];
   /** Computers with room that a placement hold keeps work off, with who and why (w1089); a Queued request says so. */
-  heldRoom?: { id: string; why: string; for: ('game' | 'agent')[] }[];
+  heldRoom?: { id: string; why: string; for: ('game' | 'agent')[]; except?: string[] }[];
   /** Computers with room that placement.minPriority reserves for higher work (w1643), with their lowest priority: a request at that level may use them. */
   reservedRoom?: { id: string; min: 'normal' | 'high' | 'urgent'; for: readonly ('game' | 'agent')[] }[];
   /** Each computer with room, id to its platform and no-timed-runs reason (w1944): work it cannot run is not Queued wrongly beside it. */

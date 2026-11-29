@@ -241,6 +241,15 @@ export const MIN_PRIORITIES: readonly MinPriority[] = ['normal', 'high', 'urgent
 const LEVEL: Record<string, number> = { low: 0, normal: 0, high: 1, urgent: 2, frantic: 3, release: 3 }; // release: frantic's name before w4710
 
 /** Whether a computer whose lowest priority is `min` takes work of `priority` (a request's priority now; unknown is normal). */
+/**
+ * Whether a hold's exceptions (placement.holdExcept w1863, a drain's except w5878; lower-case request ids) let a worker for
+ * one of `ids` through (w6876): the one test behind holdReason, list_machines' hold view, placement, the room a request
+ * fits, the capacity ping and the Queued WRONG flag. Before w6876 only holdReason and the hold view read the list, so
+ * lothlaptop, drained except for w6665, w5403, w5603 and w6342, started none of them by itself.
+ */
+export const holdLetsThrough = (except: readonly string[] | undefined, ids: string | readonly string[] | undefined): boolean =>
+  !!except?.length && (typeof ids === 'string' ? [ids] : ids ?? []).some((id) => except.includes(id.trim().toLowerCase()));
+
 export const admitsPriority = (min: MinPriority | undefined, priority: string | undefined): boolean => (LEVEL[priority ?? 'normal'] ?? 0) >= (LEVEL[min ?? 'normal'] ?? 0);
 
 /** "high and urgent work only", "urgent work only": what a reserved computer takes. */

@@ -2441,7 +2441,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     this.store.putWork(w);
     const agent = needsOf(w) === 'agent';
     const facts = this.roomNow();
-    const room = roomIds(facts, needsOf(w), w.priority);
+    const room = roomIds(facts, needsOf(w), w.priority, w.id);
     const where = room.length ? `${agent ? 'Agent slots' : 'Room'} now: ${room.join(', ')}.` : `No computer has ${agent ? 'an agent slot' : 'room'} now: it stays Queued, and the capacity ping names it when one frees.`;
     const on = h.to ? `on ${h.to}` : 'on another computer';
     const how = agent
@@ -4837,7 +4837,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
         );
       }
       // Held computers, and those placement.minPriority reserves above its priority (w1643), with room it may not use.
-      const held = [unusableText({ ...facts, held: facts.held.filter((h) => !needs.length || needs.includes(h.id)), reserved: (facts.reserved ?? []).filter((r) => !needs.length || needs.includes(r.id)) }, kind, w.priority), ...(fitting.short ? [fitting.short] : []), ...fitting.unfit.map((u) => `${u.id} has room but cannot take it: ${u.why}`), ...holds.map((h) => h.why), ahead.length ? `${ahead.join(', ')} ${ahead.length > 1 ? 'have' : 'has'} room, but ${aheadText(share!)}` : ''].filter(Boolean).join('; ');
+      const held = [unusableText({ ...facts, held: facts.held.filter((h) => !needs.length || needs.includes(h.id)), reserved: (facts.reserved ?? []).filter((r) => !needs.length || needs.includes(r.id)) }, kind, w.priority, w.id), ...(fitting.short ? [fitting.short] : []), ...fitting.unfit.map((u) => `${u.id} has room but cannot take it: ${u.why}`), ...holds.map((h) => h.why), ahead.length ? `${ahead.join(', ')} ${ahead.length > 1 ? 'have' : 'has'} room, but ${aheadText(share!)}` : ''].filter(Boolean).join('; ');
       // w1863: a leg for named computers of a request whose own worker carries on elsewhere ("queued for capacity on m5 … I
       // start a timing worker there when a slot frees"). It was the request's status, so the next message to that worker
       // (linkWorker: active) dropped it, and w1789's and w1785's m5 legs waited 8 hours unseen. Now it is its own entry.

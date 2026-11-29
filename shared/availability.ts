@@ -3,6 +3,9 @@
 // paused (its tray app, its activity pause or its schedule) is unavailable: nothing is placed, queued or planned there, and
 // what waits on it moves. Only work pinned to it (WorkItem.machinePin: setup, repair, update or clean-up of that computer,
 // or work with no other place to run) waits for it, and that wait is Blocked on the computer, never a question to a person.
+// Pause stops work dispatch only, never maintenance (w6873, lothsahn: "run updates on paused clients. It just shouldn't
+// dispatch work items"): the deploy rollout (server/machineRollout.ts) and ops_worker machine_update update a paused, online
+// computer over its link and leave it paused; none of them reads this.
 // A locked screen is narrower (shared/desktop.ts windowLacks): only work that draws a window keeps off it.
 import type { MachinePause } from './types.ts';
 
