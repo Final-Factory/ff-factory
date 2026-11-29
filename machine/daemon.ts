@@ -354,10 +354,16 @@ export interface DaemonConfig {
   ciHookRefresh?: 'off' | 'warn' | 'enforce';
   /**
    * w6853: CI runner folders this daemon owns besides those machine/runnerOwner.ts finds by itself (under <root>/ffu-runners,
-   * whose bench hook names this worker root, or hookless outside every ffu-runners folder on the main install). Warn-only for
-   * now: a runner not owned is still managed and said once as "would leave it alone". Read at the daemon's start.
+   * whose bench hook names this worker root, or hookless outside every ffu-runners folder on the main install). Enforced since
+   * w6861: a runner not owned is left alone. Read at the daemon's start.
    */
   ownRunners?: string[];
+  /**
+   * w6861: "enforce" (the default when unset) leaves another instance's runners alone; "warn" manages every runner as before and
+   * only says once which it would leave (stage 1, #1591): the switch back if enforcing leaves a runner of this instance's
+   * unmanaged, with nobody at the machine. Read at the daemon's start.
+   */
+  runnerOwnership?: 'warn' | 'enforce';
   /**
    * w5863, w5899: the path fence (machine/pathFence.ts, docs/worker-fence.md "The agents' PATH folders"): "on" (the default
    * when unset) puts the unity-slot shims on every agent's PATH in <root>/tools-medium/shims, which fenced workers cannot
@@ -1291,11 +1297,16 @@ export class Daemon {
       now: () => Date.now(),
     });
     // w6853: several FF Factory instances can share a machine (BEAST): each daemon changes only its own runners
+    // w6861 (w6900's review): the mode is said at start, so a person sees the switch took (any value but "warn" enforces)
+    const ownerMode: unknown = cfg.runnerOwnership;
+    log(`runner ownership: ${ownerMode === 'warn' ? 'warn (daemon.json runnerOwnership)' : 'enforce'}${ownerMode !== undefined && ownerMode !== 'warn' && ownerMode !== 'enforce' ? ` (daemon.json runnerOwnership ${JSON.stringify(ownerMode)} is neither "warn" nor "enforce")` : ''} (w6861)`);
     const owners = new RunnerOwnership(
       { workerRoot: cfg.root, platform: process.platform, listed: Array.isArray(cfg.ownRunners) ? cfg.ownRunners.filter((x): x is string => typeof x === 'string') : [], mainInstall: () => readInstall(cfg.root) },
       (line) => log(line),
-      // warn-only (lothsahn's lockout rule): the enforce step is its own PR, once no machine's log names a Final Factory runner
-      { enforce: false },
+      // enforced (w6861): stage 1 (#1591) and the fail-closed rule (#1604) ran warn-only first, and BEAST's logs named no Final
+      // Factory runner on Final Factory's own would-leave list (w6880, lothsahn's lockout rule); daemon.json runnerOwnership
+      // "warn" switches back
+      { enforce: cfg.runnerOwnership !== 'warn' },
     );
     // w3112: no CI job beside a timed run (a person's game does not pause them: only a timing needs the machine quiet)
     this.benchRunners = new BenchRunners({

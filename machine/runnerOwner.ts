@@ -10,7 +10,7 @@
 //   scripts/bench/install_ci_runner_hook.sh from FF_WORKER_ROOT: m3's ~/actions-runner and ~/ffu-runner and BEAST's
 //   C:\Users\rydin\ffu-runner sit outside ffw and are owned this way), or
 // - it is listed in its daemon.json `ownRunners`, or
-// - it has no bench hook, lies in no instance's ffu-runners folder (one whose parent holds a root.json), and this daemon is the
+// - it has no bench hook, lies in no instance's ffu-runners folder (one whose parent holds a root.json or a daemon folder), and this daemon is the
 //   computer's main install (its <root>/root.json reads and names no `instance`): a runner set up by hand outside ffw stays
 //   the main install's with nobody at the machine, and a second instance (worker.ts install --instance) never takes it.
 //   Fails closed (w6861, w6860's review): a missing or unreadable root.json is no main install, so it takes no runner by this
@@ -18,9 +18,10 @@
 //   nobody at the machine. Each reading is said once ("root.json names no instance: ..."), so the log confirms it.
 // Anything that changes a runner (its environment, a pause, a restart, a hook refresh such as w6847's) asks this, so several
 // daemons on one machine never fight over one runner.
-// Warn-only first (lothsahn's lockout rule; w6855's review): until a later PR turns `enforce` on, a runner that is not this
-// daemon's is still managed as before and only said once ("would leave ... alone"), so every machine's log shows what the
-// enforce step would skip before it skips anything.
+// Warn-only first (lothsahn's lockout rule; w6855's review), enforced since w6861: a runner that is not this daemon's is left
+// alone and said once ("left alone"). daemon.json runnerOwnership "warn" goes back to managing it as before and only saying so
+// ("would leave ... alone"). A runner this daemon paused for a bench turn is continued at the turn's end whatever this answers
+// (machine/benchRunners.ts walks its own paused list).
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -38,7 +39,7 @@ export interface RunnerOwnerRule {
    * at each look (the daemon passes `() => readInstall(root)`); true and false are for tests.
    */
   mainInstall?: boolean | (() => Install);
-  /** Whether a folder is a worker root (holds a root.json): an `ffu-runners` folder is another instance's only under one. */
+  /** Whether a folder is a worker root (holds a root.json or a daemon folder): an `ffu-runners` folder is another instance's only under one. */
   isWorkerRoot?(dir: string): boolean;
 }
 
@@ -93,9 +94,11 @@ export function installLine(workerRoot: string | undefined, i: Install): string 
   return `runner owner: ${at}: ${i.why}: taking no runner by the main-install rule until it reads (w6861, fails closed)`;
 }
 
-const hasRootJson = (dir: string) => {
+/** A worker root: its root.json, or its daemon folder (w6879's review: a second instance whose root.json is missing for a
+ * moment, mid-install, still has its daemon folder, so the main install never takes its ffu-runners by the main-install rule). */
+const isRoot = (dir: string) => {
   try {
-    return fs.existsSync(path.join(dir, 'root.json'));
+    return fs.existsSync(path.join(dir, 'root.json')) || fs.existsSync(path.join(dir, 'daemon'));
   } catch {
     return false;
   }
@@ -115,8 +118,8 @@ export function runnerOwner(runnerRoot: string, o: RunnerOwnerRule): { mine: boo
   // another instance's ffu-runners: only a folder of that name whose parent is a worker root (w6860's review: a hand-made
   // runner in a folder that happens to be named so, outside every root, falls to the main-install rule)
   const at = r.indexOf('/ffu-runners/');
-  if (at > 0 && (o.isWorkerRoot ?? hasRootJson)(flat(runnerRoot).slice(0, at))) return { mine: false, why: `in another instance's ffu-runners folder, no bench hook` };
-  const install: Install = typeof o.mainInstall === 'function' ? o.mainInstall() : o.mainInstall ? { kind: 'main' } : { kind: 'instance', name: '?' };
+  if (at > 0 && (o.isWorkerRoot ?? isRoot)(flat(runnerRoot).slice(0, at))) return { mine: false, why: `in another instance's ffu-runners folder, no bench hook` };
+  const install: Install = typeof o.mainInstall === 'function' ? o.mainInstall() : o.mainInstall === true ? { kind: 'main' } : o.mainInstall === false ? { kind: 'instance', name: '(not the main install)' } : { kind: 'unknown', why: 'not given' };
   if (install.kind === 'main') return { mine: true, why: 'no bench hook, in no ffu-runners folder, and this is the computer\'s main install' };
   if (install.kind === 'unknown') return { mine: false, why: `no bench hook, in no ffu-runners folder, and this install is unknown (${install.why}): fails closed` };
   return { mine: false, why: `not under ${o.workerRoot}/ffu-runners, no bench hook, not in ownRunners, and this is a second instance` };
@@ -182,7 +185,7 @@ export class RunnerOwnership {
   }
 }
 
-/** The runner units (machine/runnerUnits.ts) this daemon manages: those `owners` answers for (all of them while warn-only). */
+/** The runner units (machine/runnerUnits.ts) this daemon manages: those `owners` answers for (all of them under daemon.json runnerOwnership "warn"). */
 export function ownedUnits<T extends { root: string }>(units: T[], owners: Pick<RunnerOwnership, 'mine'>): T[] {
   return units.filter((u) => owners.mine(u.root, 'runner units'));
 }
