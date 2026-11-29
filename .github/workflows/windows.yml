@@ -18,6 +18,8 @@ on:
     paths:
       - '**/*.ps1'
       - 'machine/**'
+      - 'scripts/worker/worker.ts'
+      - 'shared/machineConfig.ts'
       - 'package-lock.json'
       - 'package.json'
       - 'scripts/instance-priority.test.ts'
