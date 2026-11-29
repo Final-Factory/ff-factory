@@ -81,7 +81,7 @@ import { FileTail, defaultEventsFile } from '../server/maxEvents.ts';
 import { OutsideWatch, outsideWatchFile, readOutsideWatch } from './outsideWatch.ts';
 import { copyTree, removeTree, run } from '../server/proc.ts';
 import { agentClaude, probeBaseline } from './baseline.ts';
-import { readMachineConfigReport } from './machineConfig.ts';
+import { machineConfigRecheckDelay, machineConfigTrust, readMachineConfigReport } from './machineConfig.ts';
 import type { MachineBaseline } from '../shared/machineBaseline.ts';
 import { workerCopier, type WorkerCopy } from './workerCopy.ts';
 import { probeReadFenceWin } from './readFenceWin.ts';
@@ -137,6 +137,7 @@ import { BenchRunners, isOpsRunner, readHookCopy, readListenerLog, readRunnersFi
 import { applyDaemonTmpdir, systemTempDir } from './daemonTemp.ts';
 import { DROPIN_NAME, RunnerUnits, findRunnerUnits, runnerTempDir } from './runnerUnits.ts';
 import { RunnerEnv, runnerEnvOps, sameRoot } from './runnerEnv.ts';
+import { RunnerPlace, readRegistration } from './runnerPlace.ts';
 import { LOOK_EVERY_MS as LICENSE_LOOK_EVERY_MS, LicenseHeal, licenseHealMode, realLicenseHealDeps } from './licenseHeal.ts';
 import { HOOK_FILES, HookRefresh, gitBlobId, hookRefreshMode, rawLogBlobs, readText, writeTextAtomic, type HookSource } from './hookRefresh.ts';
 import { RunnerOwnership, ownedUnits, readInstall } from './runnerOwner.ts';
@@ -826,6 +827,8 @@ export class Daemon {
   readonly runnerUnits: RunnerUnits;
   /** w5999: the macOS and Windows runners' temp folders inside the worker root (machine/runnerEnv.ts). */
   readonly runnerEnv?: RunnerEnv;
+  /** w7019: the ffu runners installed outside <root>/ffu-runners, said (stage 1: warn only). */
+  readonly runnerPlace: RunnerPlace;
   readonly hookRefresh: HookRefresh;
   /** w6902: the orphaned Unity licensing client check (machine/licenseHeal.ts). */
   readonly licenseHeal: LicenseHeal;
@@ -1446,6 +1449,12 @@ export class Daemon {
     // w5999: the macOS and Windows runners' temp folders inside the worker root, as runnerUnits does for Linux
     // (machine/runnerEnv.ts): TMPDIR (and Windows' TEMP and TMP) and DOTNET_EnableDiagnostics=0 in each runner's launchd
     // plist or .env, and an idle listener started without them restarted once
+    // w6554: started (and, past its timeout, ended) from the spawn thread: on 2026-11-27 BEAST's loop was held 24.5 s
+    // in a kill under RunnerEnv's step, the timeout of one of these PowerShell runs ending it on the loop
+    const runnerEnvExec = (runnerEnvCmd: string, args: string[]) =>
+      new Promise<string>((resolve, reject) =>
+        execFileOffThread(runnerEnvCmd, args, { timeout: 120_000, windowsHide: true, maxBuffer: 8 << 20 }, (err, stdout, stderr) => (err ? reject(new Error(`${runnerEnvCmd} ${args[0] ?? ''}: ${(String(stderr) || err.message).trim().slice(0, 400)}`)) : resolve(String(stdout)))),
+      );
     if (real && (process.platform === 'darwin' || process.platform === 'win32')) {
       const envPlatform = process.platform;
       this.runnerEnv = new RunnerEnv({
@@ -1455,12 +1464,7 @@ export class Daemon {
           workerRoot: cfg.root,
           home: os.homedir(),
           uid: process.getuid?.() ?? 0,
-          // w6554: started (and, past its timeout, ended) from the spawn thread: on 2026-11-27 BEAST's loop was held 24.5 s
-          // in a kill under RunnerEnv's step, the timeout of one of these PowerShell runs ending it on the loop
-          exec: (runnerEnvCmd, args) =>
-            new Promise((resolve, reject) =>
-              execFileOffThread(runnerEnvCmd, args, { timeout: 120_000, windowsHide: true, maxBuffer: 8 << 20 }, (err, stdout, stderr) => (err ? reject(new Error(`${runnerEnvCmd} ${args[0] ?? ''}: ${(String(stderr) || err.message).trim().slice(0, 400)}`)) : resolve(String(stdout)))),
-            ),
+          exec: runnerEnvExec,
         }),
         held: (r) => {
           const st = this.loadGate.state();
@@ -1475,6 +1479,25 @@ export class Daemon {
         now: () => Date.now(),
       });
     }
+    // w7019 stage 1: the ffu runners this install owns that sit outside <root>/ffu-runners, said once each as a "runner
+    // units:" line; nothing is changed (machine/runnerPlace.ts). Found as runnerUnits (Linux) and runnerEnv (macOS, Windows) do.
+    const placeOps =
+      real && (process.platform === 'darwin' || process.platform === 'win32')
+        ? runnerEnvOps({ platform: process.platform, workerRoot: cfg.root, home: os.homedir(), uid: process.getuid?.() ?? 0, exec: runnerEnvExec })
+        : undefined;
+    this.runnerPlace = new RunnerPlace({
+      platform: process.platform === 'win32' || process.platform === 'darwin' ? process.platform : 'linux',
+      workerRoot: real ? cfg.root : undefined,
+      runners: async () => {
+        if (placeOps) return (await placeOps.runners(runnerCensus(await pd.procs()))).map((r) => ({ name: r.name, root: r.root }));
+        if (!real || process.platform !== 'linux') return [];
+        return findRunnerUnits(userUnits).map((u) => ({ name: u.unit.replace(/\.service$/, ''), root: u.root }));
+      },
+      // the rule alone, never warn mode's "all of them"; under the caller name whose once-only lines are already said here
+      owns: (root) => owners.owns(root, process.platform === 'linux' ? 'runner units' : 'runner env'),
+      registration: (root) => readRegistration(root),
+      log: (line) => log(line),
+    });
     // w6902: the licensing client whose /tmp socket a clean-up removed (machine/licenseHeal.ts); daemon.json read at each look
     this.licenseHeal = new LicenseHeal(
       realLicenseHealDeps({
@@ -2562,6 +2585,9 @@ export class Daemon {
     this.timers.push(setInterval(loopLabel('timer loadGate.tick', () => void this.loadGate.tick().then(() => this.sendRunnerHold())), 5_000));
     this.timers.push(setInterval(loopLabel('timer runnerUnits.tick', () => void this.runnerUnits.tick()), 60_000));
     if (this.runnerEnv) this.timers.push(setInterval(loopLabel('timer runnerEnv.tick', () => void this.runnerEnv?.tick()), 60_000));
+    // w7019: a first look two minutes after the start, then every 10 minutes (it says each runner once a daemon run)
+    this.timers.push(setTimeout(loopLabel('timer runnerPlace.first', () => void this.runnerPlace.tick()), 120_000).unref());
+    this.timers.push(setInterval(loopLabel('timer runnerPlace.tick', () => void this.runnerPlace.tick()), 10 * 60_000));
     this.timers.push(setInterval(loopLabel('timer hookRefresh.tick', () => void this.hookRefresh.tick()), 60_000));
     // w6902: a first look a minute after the start (Windows says once it has nothing to look at), then every 10 minutes
     this.timers.push(setTimeout(loopLabel('timer licenseHeal.first', () => void this.licenseHeal.tick()), 60_000).unref()); // never what keeps a process alive
@@ -2834,6 +2860,7 @@ export class Daemon {
     this.guard?.stop();
     this.cliScrub?.stop();
     clearTimeout(this.usageTimer);
+    clearTimeout(this.mcTrustTimer);
     for (const t of this.timers) clearInterval(t);
     this.readLog.stop();
     this.loopWatch?.stop();
@@ -3175,14 +3202,55 @@ export class Daemon {
     while (this.outbox.length && this.ws?.readyState === WebSocket.OPEN) this.ws.send(this.outbox.shift()!);
   }
 
-  /** w6949: the machine config report for the hello (machine/machineConfig.ts); a failed read says why, never throws. */
-  private machineConfigReport() {
+  /**
+   * w6949: the machine config report for the hello (machine/machineConfig.ts); a failed read says why, never throws. w7002:
+   * an enforcing one whose file is not checked yet (since this start, or since the file changed) starts the check, which
+   * sends the report again once it is done.
+   */
+  private machineConfigReport(recheck = true) {
     try {
-      return readMachineConfigReport({ configFile: this.cfg.configFile, root: this.cfg.root, home: HOME });
+      const r = readMachineConfigReport({ configFile: this.cfg.configFile, root: this.cfg.root, home: HOME, trust: this.mcTrust });
+      if (recheck && r.mode === 'enforce' && r.held === 'not checked yet') this.checkMachineConfigTrust();
+      return r;
     } catch (e) {
       log(`machine config (w6949): ${(e as Error).message}`);
       return undefined;
     }
+  }
+
+  /** w7002: the last trust check of the machine config file (machineConfigTrust), and whether one runs. */
+  private mcTrust?: { held?: string; stamp: string };
+  private mcTrustRunning = false;
+  /** Checks in a row that gave no verdict to keep (w7002 review S5): machineConfigRecheckDelay backs off on them. */
+  private mcTrustFailures = 0;
+  /** The one pending re-check (review 2): while it waits, a hello starts no other. */
+  private mcTrustTimer?: NodeJS.Timeout;
+
+  private checkMachineConfigTrust() {
+    if (this.mcTrustRunning || this.mcTrustTimer || this.stopped) return;
+    this.mcTrustRunning = true;
+    let again: number | undefined;
+    void machineConfigTrust({ configFile: this.cfg.configFile, id: this.cfg.id, home: HOME })
+      .then((t) => {
+        this.mcTrust = t;
+        const r = this.machineConfigReport(false);
+        if (r) this.send({ type: 'machine_config', machineConfig: r });
+        // A slow or failing owner check is not a verdict to keep; a file changed during the check is checked again.
+        const why = t.retry ? 'retry' : r?.held === 'not checked yet' ? 'changed' : undefined;
+        this.mcTrustFailures = why ? this.mcTrustFailures + 1 : 0;
+        again = machineConfigRecheckDelay(this.mcTrustFailures, why);
+      })
+      .catch((e) => log(`machine config (w7002): the trust check failed: ${(e as Error).message}`))
+      .finally(() => {
+        this.mcTrustRunning = false;
+        if (again !== undefined && !this.stopped) {
+          this.mcTrustTimer = setTimeout(() => {
+            this.mcTrustTimer = undefined;
+            this.checkMachineConfigTrust();
+          }, again);
+          this.mcTrustTimer.unref();
+        }
+      });
   }
 
   /** The OS and claude version probes of the last hello (w970): a reconnect within an hour reuses them. */
