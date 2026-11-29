@@ -462,3 +462,19 @@ test('w6837: a runner whose hook copy is stale is warned about once a ticket, an
   await r.tick();
   assert.equal(s.log.filter((l) => /predates the moved bench queue/.test(l)).length, 2);
 });
+
+test('w6845: the fresh listing is read only after a listener that took a job as it was paused is continued', async () => {
+  const order: string[] = [];
+  const { s, r } = harness({
+    freshProcs: async () => {
+      order.push(`fresh after ${s.signals.join(',')}`);
+      return s.procs;
+    },
+  });
+  s.procs = [...LISTENERS, ...OTHER];
+  s.afterPause = [...LISTENERS, { pid: 620, ppid: 501, cmd: `${H}/actions-runner/bin/Runner.Worker spawnclient 1 2` }];
+  s.holder = { ticket: 't00006845' };
+  await r.tick();
+  assert.deepEqual(order, ['fresh after SIGSTOP 501,SIGSTOP 502,SIGSTOP 503,SIGCONT 501']);
+  assert.deepEqual(r.paused().map((p) => p.pid), [502, 503]);
+});

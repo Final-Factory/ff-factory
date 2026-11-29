@@ -340,26 +340,14 @@ export class BenchRunners {
       // A listener that took a job in the instant it was paused would hold that job's lock unrenewed: continue it.
       procs = await this.d.procs();
       c = runnerCensus(procs, h.ownerPid);
-      let fresh: RunnerCensus | undefined;
-      if (this.d.freshProcs) {
-        try {
-          fresh = runnerCensus(await this.d.freshProcs(), h.ownerPid);
-        } catch (e) {
-          this.d.log(`bench runners: warn: the fresh listing for the check after a pause failed (w6837): ${(e as Error).message ?? e}`);
-        }
-      }
+      const left: typeof stopped = [];
       for (const l of stopped) {
         // a stopped listener writes no more: a job line its log gained since the look was written before the pause. w3698:
         // only a line written since the look counts; a job line older than STALE_JOB_MS that holdsJob let through is the
         // same line read again, and continuing on it paused and continued that listener every look (it took jobs).
         const after = listenerLog(this.d.diag(l.root));
         const handed = after.line !== l.log.line || after.state !== l.log.state;
-        const busy = c.listeners.find((x) => x.pid === l.pid)?.busy;
-        if (!busy && !handed && fresh?.listeners.find((x) => x.pid === l.pid)?.busy) {
-          // w6837 warn-only: the cached listing missed a job this listener runs; the enforce step will continue it here
-          this.d.log(`bench runners: warn: runner ${l.root} (listener pid ${l.pid}) runs a job a fresh listing shows and the cached one missed (w6837): left paused (warn-only)`);
-        }
-        if (busy || handed) {
+        if (c.listeners.find((x) => x.pid === l.pid)?.busy || handed) {
           await this.d.signal(l.pid, 'SIGCONT');
           this.d.log(`bench runners: runner ${l.root} (listener pid ${l.pid}) took a job as it was paused: continued; paused once the job ends`);
           continue;
@@ -367,6 +355,22 @@ export class BenchRunners {
         this.st.paused.push({ pid: l.pid, root: l.root, at: now });
         this.d.log(`bench runners: runner ${l.root} (listener pid ${l.pid}) paused for ${h.ticket}: it takes no CI job until the turn ends`);
         changed = true;
+        left.push(l);
+      }
+      // w6837 warn-only: procs() is cached up to 5 s, so the check above can miss a job taken as the pause landed. An
+      // uncached listing is read only now, after every continue above (w6845: awaiting it first kept a listener that took
+      // a job suspended for the listing, up to 60 s on a slow WMI), and a miss is logged; the enforce step continues it.
+      if (left.length && this.d.freshProcs) {
+        try {
+          const fresh = runnerCensus(await this.d.freshProcs(), h.ownerPid);
+          for (const l of left) {
+            if (fresh.listeners.find((x) => x.pid === l.pid)?.busy) {
+              this.d.log(`bench runners: warn: runner ${l.root} (listener pid ${l.pid}) runs a job a fresh listing shows and the cached one missed (w6837): left paused (warn-only)`);
+            }
+          }
+        } catch (e) {
+          this.d.log(`bench runners: warn: the fresh listing for the check after a pause failed (w6837): ${(e as Error).message ?? e}`);
+        }
       }
     }
     const busy = new Set(c.workers.map((w) => w.root));
