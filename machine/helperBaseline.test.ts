@@ -62,7 +62,7 @@ test('helperFlags: BEAST, LothDesktop and LothLaptop as measured (w6912, w6915, 
 });
 
 test('helperFlags: a join whose prompt was declined: no rules, no slot config, an sshd without the key', () => {
-  const flags = helperFlags(P, parseHelperBaseline(answer({ sshd: 'Stopped', missing: [...P.slots, P.node, ...P.ffu, ...P.unity] })), false, 'missing');
+  const flags = helperFlags(P, parseHelperBaseline(answer({ sshd: 'Running', missing: [...P.slots, P.node, ...P.ffu, ...P.unity] })), false, 'missing');
   assert.equal(flags['install.nodeRule'], 'missing');
   assert.equal(flags['install.slotRules'], 'missing 4 of 4');
   assert.equal(flags['install.ffuRules'], `missing ${P.ffu.length} of ${P.ffu.length}`);
@@ -70,6 +70,12 @@ test('helperFlags: a join whose prompt was declined: no rules, no slot config, a
   assert.equal(flags['install.slotFile'], 'missing');
   assert.equal(flags['install.portalSsh'], 'missing (sshd runs, no key)');
   assert.equal(helperDrift(flags).length, 6);
+});
+
+test('helperFlags: a stopped OpenSSH Server gets no key, as the installer gives none (w6913 review: else every update asks)', () => {
+  const flags = helperFlags(P, parseHelperBaseline(answer({ sshd: 'Stopped' })), false, 'ok');
+  assert.equal(flags['install.portalSsh'], 'ok (no sshd)');
+  assert.ok(!helperDrift(flags).some((d) => d.startsWith('portalSsh')));
 });
 
 test('helperFlags: no OpenSSH Server is on the baseline (the key goes only where an sshd runs); no editors is ok', () => {

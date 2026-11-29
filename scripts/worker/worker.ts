@@ -2127,8 +2127,13 @@ export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'pre
         say(text.replace(/^key-existed=.*\n?/m, '').trim());
       } catch (e) {
         const why = (e as Error).message;
-        // lothsahn: "if declined, don't ask again until something new is missing": the drift it would have fixed is noted.
-        noteHealDeclined(l.root, (await helperDriftNow(l, m, keyExisted !== undefined)) ?? ['unread'], why);
+        const now = await helperDriftNow(l, m, keyExisted !== undefined);
+        // w6913 review: firewall.ps1 runs first, so a later step's failure (the key) leaves its rules made; read back from
+        // the machine, they are recorded, so the uninstall still removes them.
+        if (steps.some((s) => s.kind === 'firewall') && now && !now.some((d) => /^(nodeRule|slotRules|ffuRules|unityRules|slotFile) /.test(d))) recordFirewall();
+        // lothsahn: "if declined, don't ask again until something new is missing": the drift it would have fixed is noted
+        // (as read before the prompt when the read after it fails, so an unread read never makes every later entry new).
+        noteHealDeclined(l.root, now ?? drift ?? ['unread'], why);
         say(`WARNING: helper heal (w6913): the administrator step was not done (${why}); the ${o.update ? 'update' : 'install'} carries on without it. Updates over the daemon's link ask again only when something new is missing; running the installer at the PC asks now. Silence: machine_update helper_heal off.`);
       }
     }
@@ -2974,13 +2979,15 @@ export async function tools(root: string, ownerFlag?: string): Promise<number> {
   if (!m) throw new Error(`no worker install at ${moved ?? given} (no root.json): install it first (docs/worker-install.md, "Install")`);
   const l = layoutOf(moved ?? given, anchorOf(m));
   let claude: string | undefined;
-  let heal: HelperHealSetting = 'warn';
+  let heal: HelperHealSetting = helperHealSetting(undefined);
+  let testInstall = false;
   // An instance's own Claude Code folder (daemon.json env, w14): its plugins go where its agents look.
   let env: NodeJS.ProcessEnv = process.env;
   try {
-    const j = JSON.parse(fs.readFileSync(path.join(l.daemon, 'daemon.json'), 'utf8')) as { claude?: unknown; env?: unknown; helperHeal?: unknown };
+    const j = JSON.parse(fs.readFileSync(path.join(l.daemon, 'daemon.json'), 'utf8')) as { claude?: unknown; env?: unknown; helperHeal?: unknown; leftovers?: unknown };
     if (typeof j.claude === 'string') claude = j.claude;
     heal = helperHealSetting(j.helperHeal);
+    testInstall = j.leftovers === false;
     if (j.env && typeof j.env === 'object') env = { ...process.env, ...(j.env as Record<string, string>) };
   } catch {
     // no daemon.json: Claude Code from PATH
@@ -3011,8 +3018,9 @@ export async function tools(root: string, ownerFlag?: string): Promise<number> {
   if ((await ensureAgentGit(l.root, { exec, say, platform: process.platform })) === 'installed' && owner) {
     await giveTo(owner, [agentGitDir(l.root)]).catch((e) => say(`WARNING: could not give ${agentGitDir(l.root)} to ${owner}: ${(e as Error).message}`));
   }
-  // w6913: every Windows worker's rules are checked, whatever root.json remembers (a test install's own groups only when it made them).
-  if (isWin && (m.outside.some((x) => x.kind === 'firewall-group') || !m.firewallSuffix)) await firewallRepair(l, m);
+  // w6913: every Windows worker's rules are checked, whatever root.json remembers; a test install (daemon.json leftovers
+  // false, as planUpdate keeps it) only the groups it made, so a test root never makes a person's PC's live groups.
+  if (isWin && (m.outside.some((x) => x.kind === 'firewall-group') || (!m.firewallSuffix && !testInstall))) await firewallRepair(l, m);
   await helperBaselineReport(l, readManifest(l.root) ?? m, heal);
   return code;
 }
