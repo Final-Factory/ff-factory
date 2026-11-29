@@ -198,21 +198,27 @@ try {
   // left LothLaptop) gets them from a plain update, no flag. The test install's daemon.json says leftovers false, which
   // keeps a test install to what it made; dropping it makes this root an ordinary one for the last update. Elevated here
   // (GitHub's Windows runner is), so the step runs with no prompt, as the portal's elevated ssh update does.
-  if (isWin && elevated) {
-    const ps = (script: string) => (spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { encoding: 'utf8', windowsHide: true }).stdout ?? '').trim();
-    const rules = (group: string) => ps(`@(Get-NetFirewallRule -Group '${group}' -ErrorAction SilentlyContinue).Count`);
-    check(rules('Final Factory player slots') === '0', 'before: the test install made no firewall rules (--no-firewall)');
+  // Only on CI's throwaway runner (w6913 review): the root has no group suffix, so on a person's PC it would replace the
+  // live groups and player-slots.json, and the uninstall below would then delete them. Never with a live group or slot
+  // file present, and --no-ssh so no key is written.
+  const slotCfg = path.join(process.env.ProgramData ?? 'C:\\ProgramData', 'FinalFactory', 'player-slots.json');
+  const ps = (script: string) => (spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { encoding: 'utf8', windowsHide: true }).stdout ?? '').trim();
+  const rules = (group: string) => ps(`@(Get-NetFirewallRule -Group '${group}' -ErrorAction SilentlyContinue).Count`);
+  const live = isWin && elevated && process.env.GITHUB_ACTIONS === 'true' ? ['Final Factory player slots', 'Final Factory Unity editors', 'Final Factory agent node', 'Final Factory ffu-server'].filter((g) => rules(g) !== '0') : [];
+  if (isWin && elevated && process.env.GITHUB_ACTIONS !== 'true') console.log('(step 7, the helpers from a plain update: CI only, skipped here)');
+  else if (live.length || (isWin && elevated && fs.existsSync(slotCfg))) check(false, 'step 7: no live Final Factory firewall group or player-slots.json on this runner, so the step changes nothing it does not own', [...live, ...(fs.existsSync(slotCfg) ? [slotCfg] : [])].join(', '));
+  else if (isWin && elevated) {
     const real = JSON.parse(fs.readFileSync(cfgFile, 'utf8')) as Record<string, any>;
     delete real.leftovers;
     fs.writeFileSync(cfgFile, JSON.stringify(real, null, 2));
-    const heal = run(wrapper, undefined, { PATH: sshPath });
+    const heal = run([...wrapper, '-NoSsh'], undefined, { PATH: sshPath });
     check(heal.code === 0, 'the plain update of a root without the helpers', `exit ${heal.code}: ${heal.out.slice(-600)}`);
     check(Number(rules('Final Factory player slots')) >= 4, 'after: the player-slot rules are made', rules('Final Factory player slots'));
     const nodeRa = ps(`(@(Get-NetFirewallRule -Group 'Final Factory agent node' -ErrorAction SilentlyContinue | Get-NetFirewallAddressFilter | ForEach-Object { $_.RemoteAddress }) | Sort-Object -Unique) -join ','`);
     check(nodeRa !== '' && nodeRa.split(',').every((a) => ['100.64.0.0/255.192.0.0', '100.64.0.0/10', 'fd7a:115c:a1e0::/48'].includes(a)), "after: the agent node's rule is tailnet only", nodeRa);
     const rootJson = JSON.parse(fs.readFileSync(path.join(root, 'root.json'), 'utf8')) as { outside?: { kind: string }[] };
     check(!!rootJson.outside?.some((x) => x.kind === 'firewall-group'), 'root.json lists the firewall groups, so the uninstall removes them');
-    check(fs.existsSync(path.join(process.env.ProgramData ?? 'C:\\ProgramData', 'FinalFactory', 'player-slots.json')), 'after: the player-slot file is placed');
+    check(fs.existsSync(slotCfg), 'after: the player-slot file is placed');
   }
 } finally {
   git(l.repo, 'remote', 'set-url', 'origin', game);

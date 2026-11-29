@@ -94,7 +94,9 @@ export function parseHelperBaseline(out: string): HelperRead | undefined {
   const lines = out.replace(/\r/g, '').split('\n').map((l) => l.trim());
   const s = /^sshd (\S+)/m.exec(lines.join('\n'));
   const ok = lines.filter((l) => l.startsWith('ok ')).map((l) => l.slice(3));
-  return { sshd: s ? s[1] !== 'none' : undefined, ok, missing: seen.missing, wide: seen.wide, addressesRead: seen.from.filter((f) => !/ unread: /.test(f)), addressesFailed: seen.from.filter((f) => / unread: /.test(f)), stale: seen.stale };
+  // Only a running service counts (w6913 review): the installer's own test is that an sshd answers (worker.ts sshdAnswers),
+  // and a stopped one (OpenSSH Server installed and left Manual) gets no key, so judging it "missing" would ask every update.
+  return { sshd: s ? s[1] === 'Running' : undefined, ok, missing: seen.missing, wide: seen.wide, addressesRead: seen.from.filter((f) => !/ unread: /.test(f)), addressesFailed: seen.from.filter((f) => / unread: /.test(f)), stale: seen.stale };
 }
 
 /** The slot config as the machine has it: ok when it points at this root's players folder with this many pairs. */
