@@ -19,6 +19,7 @@ import { buildMirror, mirrorPath, precheckPlan, probeReadFenceWin, realVerdict, 
 import { personFile } from './personPlay.ts';
 import { DAEMON_NODE_FOLDER, daemonNodeExe, shimNode } from '../server/agentNode.ts';
 import { DAEMON_PYTHON_FOLDER } from '../server/daemonPythonPin.ts';
+import { DAEMON_GIT_LFS_FOLDER } from '../server/gitLfsPin.ts';
 
 const tmp = (n: string) => fs.mkdtempSync(path.join(os.tmpdir(), `w5957-${n}-`));
 const ino = (p: string) => fs.statSync(p, { bigint: true }).ino;
@@ -29,7 +30,7 @@ const src = (f: string) => fs.readFileSync(path.join(import.meta.dirname, '..', 
 test('w5957 N5: every file the fences give back in the daemon folder names how it is written, and none is written by rename', () => {
   // The daemon's node folder (node-v24.22.1, w6603) ends in what looks like an extension; it is a folder, made by rename
   // before the daemon starts, and the daemon's start labels it. So does its python's (python-3.13.17, w6899).
-  const files = FENCE_READ_ALLOW.filter((p) => /\.[a-z0-9]+$/i.test(p) && p !== DAEMON_NODE_FOLDER && p !== DAEMON_PYTHON_FOLDER);
+  const files = FENCE_READ_ALLOW.filter((p) => /\.[a-z0-9]+$/i.test(p) && p !== DAEMON_NODE_FOLDER && p !== DAEMON_PYTHON_FOLDER && p !== DAEMON_GIT_LFS_FOLDER);
   assert.deepEqual(files.filter((f) => !FENCE_FILE_WRITERS[f]), [], 'a given-back file with no writer listed in FENCE_FILE_WRITERS');
   assert.deepEqual(Object.keys(FENCE_FILE_WRITERS).filter((f) => !files.includes(f)), [], 'FENCE_FILE_WRITERS names a file that is not given back');
   // update/job.json and result.json are written by rename (machine/selfUpdate.ts writeJson): their folder is given back.

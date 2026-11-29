@@ -3260,7 +3260,8 @@ What his card showed (w1588, before): the dispatcher's restatement, the worker's
 orchestrator's `ask_person`):
 
 - **One question per decision**, in a plain sentence a person understands without opening anything. Several decisions are
-  several questions; the card asks them one at a time.
+  several questions; each is a card of its own with its own buttons (w6925), its answer recorded with
+  update_work answers_question <n>, and the wait clears when the last is answered.
 - **2 to 4 answers**, each a full sentence in the person's voice ("Put it in, without the newest step"), the one you recommend
   marked `recommended` (shown first, marked). An action is a question too: "Have you rebooted the m3 and logged in?" with
   "Done: the m3 is back" / "Not today".

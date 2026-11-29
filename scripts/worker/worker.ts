@@ -41,6 +41,9 @@ import { publishAgentTools } from '../../server/agentTools.ts';
 import { agentGitDir, ensureAgentGit } from '../../server/agentGit.ts';
 import { gitFence, gitFenceEnv, isGit, REFUSED_EXIT, refusedStderr } from '../../server/safeGit.ts';
 import { daemonNodePinLine } from '../../shared/machineBaseline.ts';
+import { pathWithFirst, pinnedLfsDir, pinnedNode, placePinnedTools, toolsOnlyRoot } from './unixTools.ts';
+import { leftoverAside, processesNaming, putOldInstallBack, setOldInstallAside } from './reinstallPosix.ts';
+import { helperDrift, helperDriftLine, helperHealSetting, readHelperBaseline, unityEditors, type HelperHealSetting } from '../../machine/helperBaseline.ts';
 import { NODE_GROUP, agentNodeDir, agentNodeExe, ensureAgentNode, ensureDaemonNode, firewallCheckScript, parseFirewallCheck } from '../../server/agentNode.ts';
 import { ensureDaemonPython } from '../../server/daemonPython.ts';
 import { ADMIN_PROBE_PS, aclArgs, adminFromProbe, authorizeIn, authorizedKeysFile, fetchPortalKey, hostnameFallback, keyBlob, parseKeyscan, registerSsh, revokeIn, tailnetNameOf, tailscaleCandidates } from './portalSsh.ts';
@@ -140,6 +143,11 @@ export interface Manifest {
   playOnly?: boolean;
   /** Its portal's project is no Unity game (install --no-unity, w57): it may run no Unity editor, now and at every update. */
   noUnity?: boolean;
+  /**
+   * w6919: the portal's ssh key was wanted but could not be fetched (the portal down, a refused credential): the next install
+   * or update tries again (planUpdate counts it as wanted), and the entry goes once the key is in or --no-ssh is given.
+   */
+  portalKeyPending?: { at: string; error: string };
 }
 
 export function readManifest(root: string): Manifest | undefined {
@@ -280,6 +288,11 @@ export interface InstallOptions {
    * and scratch folders and its Library seed are carried over; the rest, the old VHDX included, is deleted.
    */
   reinstall?: boolean;
+  /**
+   * Mac and Linux (w6919, `worker.ts reinstall`): the install made again in place, the old one aside in .reinstall until
+   * this finishes (reinstallPosix.ts). As an update: the service's PATH is kept in its order and the clone is not fetched.
+   */
+  inPlaceReinstall?: boolean;
   /** An update that sets the drive up also moves the sandboxes and the seed onto it (needs no agent and no editor in them). */
   moveToDevDrive?: boolean;
   /** A root on its Dev Drive: the host folder that holds the daemon's folder and the credential (layoutOf, w1070). */
@@ -573,6 +586,8 @@ export function rootState(root: string, machineId?: string): Facts['rootState'] 
   // Only what a Dev Drive install keeps in its host folder (driveRoot.ts HOST_FILES), from an install that stopped before its
   // daemon was set up (w58, cassidy-pc: "E:fw already holds other files"): nothing to keep apart, so an install goes there.
   if (entries.every(isHostFile) && !fs.existsSync(path.join(root, 'daemon', 'daemon.json'))) return 'empty';
+  // Only the pinned node tools.sh placed ahead of this first install (w6919): nothing to keep apart either.
+  if (!isWin && toolsOnlyRoot(root, entries)) return 'empty';
   const m = readManifest(root);
   if (m) return !machineId || m.machineId === machineId ? 'ours' : 'other';
   if (inPlaceRoot(root)) return 'ours';
@@ -632,6 +647,8 @@ async function managerHasDisplay(): Promise<boolean | undefined> {
 }
 
 async function gatherFacts(o: InstallOptions): Promise<Facts & { probe: { node?: string; claude?: string; sid?: string; home: string; user?: string; uid?: string; path?: string } }> {
+  // w6924: the root's pinned git-lfs first on this run's PATH, so the check and the clone's `git lfs` find it.
+  if (!isWin) process.env.PATH = pathWithFirst(process.env.PATH ?? '', pinnedLfsDir(o.root));
   const git = gitVersion((await exec('git', ['--version'])).stdout);
   const lfs = (await exec('git', ['lfs', 'version'])).code === 0;
   let probe: { node?: string; claude?: string; claudeShim?: string; sid?: string; home: string; user?: string; uid?: string; path?: string; loggedOn?: boolean };
@@ -641,6 +658,10 @@ async function gatherFacts(o: InstallOptions): Promise<Facts & { probe: { node?:
   } else {
     const p = parseMacProbe(await bash(isLinux ? 'probing this PC' : 'probing this Mac', macProbeScript('')));
     probe = { node: p.node, claude: p.claude, home: p.home, uid: p.uid, path: p.path };
+    // w6919: the daemon runs on the root's pinned node (tools.sh put it there) when it is right, else on this computer's.
+    const pin = pinnedNode(o.root);
+    if (pin.node) probe.node = pin.node;
+    else if (probe.node) say(`WARNING: the daemon runs on ${probe.node} for now (${pin.why}); the next install or update places the pinned node.`);
   }
   const id = credentialId(o.token);
   const portal = await whoami(o.portalUrl, o.token);
@@ -914,6 +935,13 @@ async function installDaemonWin(o: InstallOptions, l: Layout, id: string, probe:
 }
 
 async function installDaemonMac(o: InstallOptions, l: Layout, id: string, probe: { node?: string; claude?: string; home: string; uid?: string; path?: string }) {
+  // w6923: the pinned node and Python into the root (tools.sh), on every install and update, the one over the daemon's link
+  // included; the daemon then runs on the pinned node when it is right, else on the node it had.
+  placePinnedTools(l.src, l.root, say);
+  const pin = pinnedNode(l.root);
+  if (pin.node) probe.node = pin.node;
+  const lfsDir = pinnedLfsDir(l.root);
+  if (lfsDir) process.env.PATH = pathWithFirst(process.env.PATH ?? '', lfsDir);
   const support = nodeSupport((await must('node --version', probe.node!, ['-p', 'process.versions.node'])).trim());
   const newDir = path.join(l.daemon, 'app.new');
   fs.rmSync(newDir, { recursive: true, force: true });
@@ -935,9 +963,11 @@ async function installDaemonMac(o: InstallOptions, l: Layout, id: string, probe:
   fs.mkdirSync(agents, { recursive: true });
   const plistFile = path.join(agents, `${o.service}.plist`);
   // An update keeps the PATH the daemon had, in its order (w613: m5's ~/.unity/bin moved to the end), and adds what is new.
-  const oldPath = o.update && fs.existsSync(plistFile) ? plistPathOf(fs.readFileSync(plistFile, 'utf8')) : undefined;
+  const oldPath = (o.update || o.inPlaceReinstall) && fs.existsSync(plistFile) ? plistPathOf(fs.readFileSync(plistFile, 'utf8')) : undefined;
   const text = plist(probe.home, probe.node!, support.flag, probe.path ?? '', l.daemon, o.service);
-  fs.writeFileSync(plistFile, oldPath ? withPlistPath(text, mergePath(oldPath, plistPathOf(text) ?? '')) : text);
+  // w6924: the pinned git-lfs first, on a fresh install and on every update, so the daemon and its agents run it.
+  const now = plistPathOf(text);
+  fs.writeFileSync(plistFile, now === undefined ? text : withPlistPath(text, pathWithFirst(oldPath ? mergePath(oldPath, now) : now, lfsDir)));
   await bash('loading the LaunchAgent', `set -e\n${macReloadLines(`gui/${probe.uid}`, o.service)}`, 2 * 60_000);
   return { version, started: true };
 }
@@ -948,6 +978,13 @@ async function installDaemonMac(o: InstallOptions, l: Layout, id: string, probe:
  * after a logout and `systemctl --user` works over ssh.
  */
 async function installDaemonLinux(o: InstallOptions, l: Layout, id: string, probe: { node?: string; claude?: string; home: string; path?: string }) {
+  // w6923: the pinned node and Python into the root (tools.sh), on every install and update, the one over the daemon's link
+  // included; the daemon then runs on the pinned node when it is right, else on the node it had.
+  placePinnedTools(l.src, l.root, say);
+  const pin = pinnedNode(l.root);
+  if (pin.node) probe.node = pin.node;
+  const lfsDir = pinnedLfsDir(l.root);
+  if (lfsDir) process.env.PATH = pathWithFirst(process.env.PATH ?? '', lfsDir);
   const support = nodeSupport((await must('node --version', probe.node!, ['-p', 'process.versions.node'])).trim());
   // w6434: the code goes to code/app.new and is swapped in inside code/ (scripts/worker/linuxCode.ts).
   const newDir = newLinuxCode(l.daemon);
@@ -963,9 +1000,11 @@ async function installDaemonLinux(o: InstallOptions, l: Layout, id: string, prob
   const file = unitFile(probe.home, o.service);
   fs.mkdirSync(path.dirname(file), { recursive: true });
   // An update keeps the PATH the daemon had, in its order (w613), and adds what is new.
-  const oldPath = o.update && fs.existsSync(file) ? unitPathOf(fs.readFileSync(file, 'utf8')) : undefined;
+  const oldPath = (o.update || o.inPlaceReinstall) && fs.existsSync(file) ? unitPathOf(fs.readFileSync(file, 'utf8')) : undefined;
   const text = systemdUnit({ home: probe.home, node: probe.node!, flag: support.flag, path: agentPath(probe.home, probe.node!, probe.path ?? ''), appDir: l.daemon, label: o.service });
-  fs.writeFileSync(file, oldPath ? withUnitPath(text, mergePath(oldPath, unitPathOf(text) ?? '')) : text);
+  // w6924: the pinned git-lfs first, on a fresh install and on every update, so the daemon and its agents run it.
+  const now = unitPathOf(text);
+  fs.writeFileSync(file, now === undefined ? text : withUnitPath(text, pathWithFirst(oldPath ? mergePath(oldPath, now) : now, lfsDir)));
   const linger = await exec('loginctl', ['enable-linger'], { timeoutMs: 30_000 });
   if (linger.code !== 0) say(`Lingering is off (loginctl enable-linger: ${(linger.stderr || linger.stdout).trim() || linger.code}): the daemon stops when you log out. Run \`sudo loginctl enable-linger ${os.userInfo().username}\` to keep it running.`);
   await bash('starting the systemd user service', `set -e\n${linuxReloadLines(o.service)}`, 2 * 60_000);
@@ -1146,39 +1185,8 @@ async function requireSupervisor(l: Layout, service: string, started: boolean): 
   say(`Supervisor: ${isWin ? `the ${service} task runs ${path.win32.join(win.winDir(l.daemon), 'run-daemon.ps1')}, which starts the daemon again whenever it exits` : isLinux ? 'systemd starts the daemon again whenever it exits (Restart=always)' : `launchd starts the daemon again whenever it exits (KeepAlive)`}${started ? ', running' : ''}.`);
 }
 
-/** The Unity editors this computer has (the Hub's lists and its default folders): the firewall rules name them. */
-export function unityEditors(home = os.homedir()): string[] {
-  const out = new Set<string>();
-  const hub = isWin ? path.join(process.env.APPDATA ?? path.join(home, 'AppData', 'Roaming'), 'UnityHub') : path.join(home, 'Library', 'Application Support', 'UnityHub');
-  for (const f of ['editors-v2.json', 'editors.json']) {
-    try {
-      const j = JSON.parse(fs.readFileSync(path.join(hub, f), 'utf8')) as { data?: { location?: string[] | string }[] } | Record<string, { location?: string[] | string }>;
-      const list = Array.isArray((j as { data?: unknown }).data) ? (j as { data: { location?: string[] | string }[] }).data : Object.values(j);
-      for (const e of list) for (const loc of [e?.location ?? []].flat()) if (loc && fs.existsSync(loc)) out.add(loc);
-    } catch {
-      // no such list
-    }
-  }
-  const roots = isWin ? [path.join(process.env.ProgramFiles ?? 'C:\\Program Files', 'Unity', 'Hub', 'Editor')] : ['/Applications/Unity/Hub/Editor'];
-  // The install location chosen in the Hub (LothDesktop: C:\Program Files\Unity\Editor), as machine/unity.ts editorBinary reads it.
-  try {
-    const chosen = JSON.parse(fs.readFileSync(path.join(hub, 'secondaryInstallPath.json'), 'utf8')) as unknown;
-    if (typeof chosen === 'string' && chosen.trim()) roots.push(chosen.trim());
-  } catch {
-    // no choice made
-  }
-  for (const r of roots) {
-    try {
-      for (const v of fs.readdirSync(r)) {
-        const exe = isWin ? path.join(r, v, 'Editor', 'Unity.exe') : path.join(r, v, 'Unity.app');
-        if (fs.existsSync(exe)) out.add(exe);
-      }
-    } catch {
-      // no Hub folder
-    }
-  }
-  return [...out].filter((p) => (isWin ? /unity\.exe$/i.test(p) : true));
-}
+/** The Unity editors this computer has, whose play mode the firewall rules name (machine/helperBaseline.ts since w6913). */
+export { unityEditors };
 
 /** Give paths made by an elevated run to `owner` (Windows; `recursive`: every file under them). Exported for migrate.ts. */
 export async function giveTo(owner: string, paths: string[], recursive = true) {
@@ -1522,16 +1530,18 @@ interface ReinstallCarry {
  * aside in <root>\.reinstall, and deletes everything else of the old install. Everything it deletes is inside the root.
  */
 /** What stops a reinstall (nothing changes then), and whether the Library seed fits beside the new drive meanwhile. Exported for tests. */
-export function reinstallProblems(i: { root: string; windows: boolean; elevated: boolean; manifest?: Manifest; agents?: { id: string; sandbox?: string; midTurn?: boolean }[]; processes: string[]; risks: SandboxRisk[]; seedBytes: number; freeBytes: number; home?: { path: string; entries: string[] } }): { problems: string[]; keepSeed: boolean } {
+export function reinstallProblems(i: { root: string; windows: boolean; elevated: boolean; manifest?: Manifest; agents?: { id: string; sandbox?: string; midTurn?: boolean }[]; processes: string[]; risks: SandboxRisk[]; seedBytes: number; freeBytes: number; home?: { path: string; entries: string[] }; leftover?: string[]; underDaemon?: boolean }): { problems: string[]; keepSeed: boolean } {
   const problems: string[] = [];
   if (i.home && i.home.entries.length) problems.push(`${i.home.path}, where the drive, the daemon and the credential go, already holds ${i.home.entries.slice(0, 5).join(', ')}: give an empty or new folder`);
-  if (!i.windows) problems.push('--reinstall is for a Windows install with a Dev Drive');
-  if (!i.elevated) problems.push("--reinstall needs an elevated session (an administrator's ssh session): it deletes a VHDX and its SYSTEM tasks");
+  // w6919: a Mac or Linux install is made again in place (reinstallPosix.ts); only Windows' Dev Drive needs an elevated session.
+  if (i.windows && !i.elevated) problems.push("--reinstall needs an elevated session (an administrator's ssh session): it deletes a VHDX and its SYSTEM tasks");
   if (!i.manifest) problems.push(`${i.root} holds no install to make again (no root.json)`);
-  if (i.manifest?.devDrive?.rootOnDrive) problems.push(`${i.root}'s root is on its Dev Drive already`);
+  if (i.windows && i.manifest?.devDrive?.rootOnDrive) problems.push(`${i.root}'s root is on its Dev Drive already`);
   if (!i.agents) problems.push('the portal could not be asked which agents run here: it must say none do');
   else if (i.agents.length) problems.push(`${i.agents.length} agent(s) run here: ${i.agents.map((a) => `${a.id}${a.sandbox ? ` in ${a.sandbox}` : ''}${a.midTurn ? ' (mid-turn)' : ''}`).join(', ')}; let them finish their turns`);
   if (i.processes.length) problems.push(`${i.processes.length} process(es) use the install or its drive (Unity, a player, a build, the nightly lab?): ${i.processes.slice(0, 6).join('; ')}`);
+  if (i.underDaemon) problems.push("this runs under the install's own daemon (an agent's shell or the daemon's update link), which the reinstall stops: run it over ssh or from a terminal");
+  for (const l of i.leftover ?? []) problems.push(`${l} holds an earlier reinstall's old install, which never finished or went back: look at it (move it back or delete it) first`);
   for (const r of i.risks) problems.push(`sandbox ${r.sandbox} holds work that is not on origin (${r.unpushed.length} unpushed commit(s), ${r.dirty.length} uncommitted file(s)): commit it on its branch and push, then run this again`);
   // The seed (without its rebuilt caches) is copied to the host volume while the old drive goes, with 5 GB to spare there: by then
   // nothing writes to that volume (no agent, no process, the daemon stopped), so the reserve is only for the copy's own slack.
@@ -1771,10 +1781,10 @@ export async function runElevatedSteps(steps: ElevatedStep[], log: string): Prom
 }
 
 /** The portal's key line for this machine and where it goes (w568), or why not (the step is skipped, never fatal). */
-async function portalKeyPlan(o: InstallOptions, home: string): Promise<{ file: string; line: string; admin: boolean } | { skip: string }> {
+async function portalKeyPlan(o: InstallOptions, home: string): Promise<{ file: string; line: string; admin: boolean } | { skip: string; failed?: true }> {
   if (o.ssh === false) return { skip: 'skipped (--no-ssh)' };
   const k = await fetchPortalKey(o.portalUrl, o.token);
-  if (!k.ok) return { skip: k.error };
+  if (!k.ok) return { skip: k.error, failed: true };
   const admin = isWin && !o.sshUser && adminFromProbe(await ps('checking whether this account is an administrator', ADMIN_PROBE_PS));
   return { file: authorizedKeysFile(process.platform, home, admin), line: k.key.authorizedKey, admin };
 }
@@ -1833,7 +1843,18 @@ export function manifestFor(prev: Manifest | undefined, o: Pick<InstallOptions, 
     ...(drive ? { devDrive: drive } : {}),
     ...(o.playOnly || prev?.playOnly ? { playOnly: true } : {}),
     ...(o.noUnity || prev?.noUnity ? { noUnity: true } : {}),
+    ...(prev?.portalKeyPending ? { portalKeyPending: prev.portalKeyPending } : {}),
   };
+}
+
+/**
+ * root.json's portalKeyPending after the key step (w6919): set when the key was wanted and its fetch failed, dropped with
+ * an explicit --no-ssh, kept otherwise (a key placed drops it after the step). Exported for tests.
+ */
+export function keyPending(prev: Manifest['portalKeyPending'], key: { skip: string; failed?: true } | { file: string }, noSsh: boolean, now: string): Manifest['portalKeyPending'] {
+  if (noSsh) return undefined;
+  if ('skip' in key && key.failed) return { at: now, error: key.skip };
+  return prev;
 }
 
 /**
@@ -1965,7 +1986,7 @@ export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'pre
 
   // 3. The game repo, bare, and the installer's own checkout. A play-only computer needs no game repo (w2004).
   if (o.playOnly) say('Game repo: none (play-only).');
-  else await cloneRepo(l, o.repoUrl, !o.absoluteWorktrees, o.seedFrom, !o.update);
+  else await cloneRepo(l, o.repoUrl, !o.absoluteWorktrees, o.seedFrom, !o.update && !o.inPlaceReinstall);
   if (!o.playOnly && process.env.FF_INSTALL_GH_TOKEN?.trim()) {
     const kept = await keepRepoAuth(l, process.env.FF_INSTALL_GH_TOKEN, await repoIsPrivate(o.repoUrl));
     if (kept) say(`${o.repoUrl} is private: the GitHub token the portal sent is kept owner-only in ${path.join(l.secrets, 'github-token')}, for the daemon's and the sandboxes' fetches (not printed).`);
@@ -2039,11 +2060,18 @@ export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'pre
   //    administrators_authorized_keys, in the one administrator step below, any other account's in its own file now.
   // w6665: an install_helpers update never fails on the key: a failed probe is a warning and no key.
   const key = o.installHelpers
-    ? await portalKeyPlan(o, f.probe.home).catch((e: Error) => ({ skip: `WARNING: install helpers (w6665): ${e.message}` }))
+    ? await portalKeyPlan(o, f.probe.home).catch((e: Error) => ({ skip: `WARNING: install helpers (w6665): ${e.message}`, failed: true as const }))
     : await portalKeyPlan(o, f.probe.home);
   const steps: ElevatedStep[] = [];
   let keyExisted: boolean | undefined;
-  if ('skip' in key) say(`The portal's ssh key: not added (${key.skip}).`);
+  // w6919: a key that was wanted and could not be fetched is recorded, so the next install or update tries again.
+  const pending = keyPending(m.portalKeyPending, key, o.ssh === false, now);
+  if (pending !== m.portalKeyPending) {
+    if (pending) m.portalKeyPending = pending;
+    else delete m.portalKeyPending;
+    writeManifest(l.root, m);
+  }
+  if ('skip' in key) say(`The portal's ssh key: not added (${key.skip})${'failed' in key ? '; root.json records it, and the next install or update tries again' : ''}.`);
   else if (isWin && key.admin) steps.push({ kind: 'authorize-key', file: key.file, line: key.line });
   else {
     const r = authorizeIn(key.file, key.line);
@@ -2108,6 +2136,7 @@ export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'pre
   if (!('skip' in key) && keyExisted !== undefined) {
     const blob = keyBlob(key.line)!;
     if (!m.outside.some((x) => x.kind === 'authorized-key' && x.name.toLowerCase() === key.file.toLowerCase())) m.outside.push({ kind: 'authorized-key', name: key.file, note: blob, ...(keyExisted ? { existed: true } : {}) });
+    delete m.portalKeyPending;
     writeManifest(l.root, m);
   }
   if (!isWin && !o.noCleanup) {
@@ -2123,6 +2152,9 @@ export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'pre
 
   // The portal's ssh, its second half (w568): this machine's host keys pinned there, and its ssh tried.
   if (o.ssh !== false) await registerPortalSsh(o);
+  // w6913: a fresh install or join says at once when its elevated step left the machine off the helper baseline (a
+  // declined prompt still exits 0); an update says it at its end, after the restart.
+  if (!o.update) await helperBaselineReport(l, m, 'warn');
 
   // 6. The portal sees it.
   const p = new Progress();
@@ -2203,6 +2235,8 @@ export interface UpdateFlags {
   editorGitPackages?: 'off' | 'warn' | 'on';
   /** w5616 (stage 3 of w5544): daemon.json slotFence: warn logs each change in the root folders the per-slot fence would close to every sandbox worker, whoever made it, refusing nothing; on is the enforcing fence (not built yet: the daemon runs it as warn); off (the default) stops the watch. macOS and Linux take effect, any OS writes it (docs/worker-fence.md "Per-slot fence"). */
   slotFence?: 'off' | 'warn' | 'on';
+  /** w6913: daemon.json helperHeal: warn (unset) reports where the machine is off the installer's helper baseline (firewall rules, slot config, the portal's key) on every update and tools run; on is the heal in one elevated prompt (not built yet, runs as warn); off says nothing. */
+  helperHeal?: 'off' | 'warn' | 'on';
   /** The Dev Drive (w900): "on" makes one if the install has none; unset keeps the one it has (an update never makes one on its own). */
   devDrive?: 'on' | 'off';
   devDriveMaxGB?: number;
@@ -2428,6 +2462,18 @@ export function slotFenceFlag(v: string | undefined): 'off' | 'warn' | 'on' | un
   return v;
 }
 
+/** `--helper-heal off|warn|on` (w6913): anything else is refused, never guessed at. Exported for tests. */
+export function helperHealFlag(v: string | undefined): 'off' | 'warn' | 'on' | undefined {
+  if (v === undefined) return undefined;
+  if (v !== 'off' && v !== 'warn' && v !== 'on') throw new Error(`--helper-heal is off, warn or on, not "${v}"`);
+  return v;
+}
+
+/** daemon.json with helperHeal set (w6913); every platform writes it, Windows reads it. Exported for tests. */
+export function applyHelperHeal(config: Record<string, unknown>, setting: 'off' | 'warn' | 'on' | undefined): Record<string, unknown> {
+  return setting ? { ...config, helperHeal: setting } : config;
+}
+
 /** daemon.json with slotFence set (w5616); every platform. Exported for tests. */
 export function applySlotFence(config: Record<string, unknown>, setting: 'off' | 'warn' | 'on' | undefined): Record<string, unknown> {
   return setting ? { ...config, slotFence: setting } : config;
@@ -2483,7 +2529,8 @@ export function planUpdate(root: string, m: Manifest, config: Record<string, unk
     // outside list records both), unless a flag says otherwise.
     // w6665: --install-helpers adds both where the install lacks them (an explicit --no-firewall or --no-ssh still wins).
     firewall: f.firewall ?? (f.installHelpers || m.outside.some((x) => x.kind === 'firewall-group')),
-    ssh: f.ssh ?? (f.installHelpers || m.outside.some((x) => x.kind === 'authorized-key')),
+    // w6919: a key whose fetch failed (root.json portalKeyPending) is still wanted, so this update tries it again.
+    ssh: f.ssh ?? (f.installHelpers || m.outside.some((x) => x.kind === 'authorized-key') || !!m.portalKeyPending),
     ...(f.installHelpers ? { installHelpers: true } : {}),
     ...(m.firewallSuffix ? { firewallSuffix: m.firewallSuffix } : {}),
     ...(m.instance ? { instance: m.instance } : {}),
@@ -2496,7 +2543,7 @@ export function planUpdate(root: string, m: Manifest, config: Record<string, unk
     ...(f.devDriveMaxGB !== undefined ? { devDriveMaxGB: f.devDriveMaxGB } : {}),
     ...(f.devDriveSkip ? { devDriveSkip: f.devDriveSkip } : {}),
     ...(f.moveToDevDrive ? { moveToDevDrive: true, devDrive: 'on' as const } : {}),
-    carry: { ...applySlotFence(applyReadLog(applyEditorGitPackages(applyLiveRunGuard(applyLongRuns(applyHostRestage(applySharedLock(applyRunnerPriority(applyWinCiFirst(applyToolsDiskLock(applyDaemonTmpdirSetting(applyMediumAgentFolders(applyPathFence(applyEditorTmpdir(applyStoreLock(applyTranscriptLock(applyWorkerCaps(applyWorkerFence(config, f.workerFence, platform), f.workerCaps), f.transcriptLock, platform), f.storeLock), f.editorTmpdir, platform), f.pathFence, platform), f.mediumAgentFolders), f.daemonTmpdir), f.toolsDiskLock, platform), f.winCiFirst, platform), f.runnerPriority, platform), f.sharedLock), f.hostRestage), f.longRuns), f.liveRunGuard), f.editorGitPackages), f.readLog), f.slotFence), sandboxes: { ...pool, maxSandboxes, maxAgentsPerSandbox, maxUnity } },
+    carry: { ...applyHelperHeal(applySlotFence(applyReadLog(applyEditorGitPackages(applyLiveRunGuard(applyLongRuns(applyHostRestage(applySharedLock(applyRunnerPriority(applyWinCiFirst(applyToolsDiskLock(applyDaemonTmpdirSetting(applyMediumAgentFolders(applyPathFence(applyEditorTmpdir(applyStoreLock(applyTranscriptLock(applyWorkerCaps(applyWorkerFence(config, f.workerFence, platform), f.workerCaps), f.transcriptLock, platform), f.storeLock), f.editorTmpdir, platform), f.pathFence, platform), f.mediumAgentFolders), f.daemonTmpdir), f.toolsDiskLock, platform), f.winCiFirst, platform), f.runnerPriority, platform), f.sharedLock), f.hostRestage), f.longRuns), f.liveRunGuard), f.editorGitPackages), f.readLog), f.slotFence), f.helperHeal), sandboxes: { ...pool, maxSandboxes, maxAgentsPerSandbox, maxUnity } },
     // A test install stays one through its updates (w1596): daemon.json says so (daemonJson, --no-cleanup).
     ...(config.leftovers === false ? { noCleanup: true } : {}),
     update: true,
@@ -2688,6 +2735,8 @@ export async function reinstall(root: string, f: UpdateFlags): Promise<boolean> 
   const token = fs.readFileSync(l.token, 'utf8').trim();
   if (credentialId(token) !== m.machineId) throw new Error(`${l.token} does not hold machine ${m.machineId}'s credential`);
   let owner = f.owner;
+  // w6919: a Mac or Linux install is made again in place, the old one aside until the new one runs.
+  if (!isWin) return reinstallInPlace(l, m, config, token, f);
   if (isWin && elevated() && !owner) {
     const who = await taskUser(m.service);
     if (!who) throw new Error(`this session is elevated and the ${m.service} task is missing, so there is no user to give the files to: pass --owner <user>`);
@@ -2696,6 +2745,123 @@ export async function reinstall(root: string, f: UpdateFlags): Promise<boolean> 
   }
   const { moveToDevDrive: _m, update: _u, ...o } = planUpdate(l.root, m, config, token, { ...f, ...(owner ? { owner } : {}) });
   return install({ ...o, reinstall: true, devDrive: 'on', ...(f.anchor ? { driveHome: path.resolve(f.anchor) } : {}) });
+}
+
+/**
+ * `reinstall` on a Mac or Linux PC (w6919, docs/worker-install.md "Reinstalling"): checked as on Windows (no agent, no
+ * process using the root, no unpushed sandbox work), then the daemon stops, the old install goes aside in .reinstall
+ * (setOldInstallAside), and a fresh install runs in the same root with the same settings, credential, clone and pinned node.
+ * Finished: the old install is deleted. Failed (it returns false or throws): the old install comes back and its daemon starts.
+ */
+async function reinstallInPlace(l: Layout, m: Manifest, config: Record<string, unknown>, token: string, f: UpdateFlags): Promise<boolean> {
+  if (f.anchor) throw new Error('--anchor is for a Windows reinstall onto a Dev Drive; a Mac or Linux install is made again in its own root');
+  const { moveToDevDrive: _m, update: _u, ...o } = planUpdate(l.root, m, config, token, f);
+  const service = o.service;
+  const view = await portalView(o.portalUrl, token);
+  const isDaemon = (c: string) => c.includes(`${l.daemon}/`) && /machine\/(daemon|agentHost)\.ts/.test(c);
+  const ps = await exec('ps', ['-axww', '-o', 'pid=,ppid=,command='], { timeoutMs: 30_000 });
+  const procs = processesNaming(ps.stdout, [l.root], process.pid, isDaemon);
+  const underDaemon = ancestorsRun(ps.stdout, process.pid, isDaemon);
+  const risks = await sandboxRisks(l.sandboxes);
+  const { problems } = reinstallProblems({ root: l.root, windows: false, elevated: false, manifest: m, ...(view ? { agents: view.agents } : {}), processes: procs, risks, seedBytes: 0, freeBytes: 0, leftover: leftoverAside(l.root), underDaemon });
+  if (problems.length) {
+    say(`\nNot reinstalling: ${problems.length} problem(s); nothing was changed:`);
+    for (const p of problems) say(`- ${p}`);
+    process.exitCode = 2;
+    return false;
+  }
+  // secrets stays too (review r401 finding 4): the credential and any token in it are not made again by every install.
+  const kept = [...REINSTALL_KEEPS, 'secrets', '.reinstall'];
+  say(`\nReinstalling ${l.root} in place (w6919). The old install goes aside in ${path.join(l.root, '.reinstall')} while the new one is made, and is deleted once it runs (it comes back if the new one fails): its daemon, its sandboxes (their work is on origin), its players' copies and caches. Kept: the settings in daemon.json, the credential, ${[...REINSTALL_KEEPS, 'secrets'].join(', ')}, root.json and the pinned node.`);
+  const hold = await holdRedeploys(o.portalUrl, token);
+  if (!hold.ok) say(`(${hold.error}; carrying on: no agent runs here)`);
+  const home = os.homedir();
+  const serviceFile = isLinux ? unitFile(home, service) : path.join(home, 'Library', 'LaunchAgents', `${service}.plist`);
+  const serviceText = fs.existsSync(serviceFile) ? fs.readFileSync(serviceFile, 'utf8') : undefined;
+  const start = () => bash('starting the old daemon again', `set -e\n${isLinux ? linuxReloadLines(service) : macReloadLines(`gui/${process.getuid?.()}`, service)}`, 2 * 60_000);
+  // Review r401 finding 1: from the stop to the end, a dropped ssh session (SIGHUP, then EPIPE on the next line said), a
+  // Ctrl-C or a TERM must not kill this process with the old install aside and the daemon stopped: the signals are only
+  // said, output errors are dropped, and the run goes on to finish or to put the old install back (a child it was running
+  // when the signal came fails, which puts it back).
+  const onSignal = (sig: NodeJS.Signals) => say(`(${sig}: a reinstall is not stopped halfway; it finishes, or puts the old install back and starts its daemon)`);
+  const signals: NodeJS.Signals[] = ['SIGHUP', 'SIGINT', 'SIGTERM'];
+  const dropped = () => {};
+  for (const sig of signals) process.on(sig, onSignal);
+  process.stdout.on('error', dropped);
+  process.stderr.on('error', dropped);
+  try {
+    say('Stopping the old daemon...');
+    try {
+      await bash(
+        'stopping the daemon',
+        isLinux ? linuxControlScript('stop', service, l.daemon) : `${macControlScript('stop', service, l.daemon)}i=0\nwhile launchctl print gui/$(id -u)/${service} >/dev/null 2>&1 && [ $i -lt 60 ]; do sleep 1; i=$((i+1)); done\n`,
+        2 * 60_000,
+      );
+    } catch (e) {
+      // Review r401 finding 2: nothing has moved yet; the daemon is started again (it may be half stopped) and nothing changes.
+      await start().catch((x: Error) => say(`WARNING: could not start the old daemon again: ${x.message}`));
+      throw new Error(`the old daemon did not stop (${(e as Error).message}); nothing was moved, and the daemon was started again`);
+    }
+    let aside: ReturnType<typeof setOldInstallAside>;
+    try {
+      aside = setOldInstallAside(l.root, kept, new Date().toISOString().replace(/[:.]/g, '-'));
+    } catch (e) {
+      await start().catch((x: Error) => say(`WARNING: could not start the old daemon again: ${x.message}`));
+      throw e;
+    }
+    say(`The old install is aside in ${aside.old} (${aside.moved.join(', ')}).`);
+    let ok = false;
+    let err: unknown;
+    try {
+      ok = await install({ ...o, inPlaceReinstall: true });
+    } catch (e) {
+      err = e;
+    }
+    if (ok) {
+      say(`The new install runs: deleting the old one (${aside.old})...`);
+      fs.rmSync(aside.old, { recursive: true, force: true });
+      try {
+        fs.rmdirSync(aside.keep);
+      } catch {
+        /* something else there: left */
+      }
+      if (fs.existsSync(path.join(l.repo, 'HEAD'))) await exec('git', ['-C', l.repo, 'worktree', 'prune'], { timeoutMs: 5 * 60_000 });
+      return true;
+    }
+    say(`\nThe new install did not finish${err ? ` (${(err as Error).message})` : ''}: putting the old one back...`);
+    await bash('stopping the new daemon', isLinux ? linuxControlScript('stop', service, l.daemon) : macControlScript('stop', service, l.daemon), 2 * 60_000).catch(() => '');
+    const back = putOldInstallBack(aside);
+    if (serviceText !== undefined) fs.writeFileSync(serviceFile, serviceText);
+    if (back.errors.length) say(`WARNING: these would not move back (the rest did): ${back.errors.join('; ')}`);
+    else fs.rmSync(back.failed, { recursive: true, force: true });
+    await start().then(
+      () => say(`The old install is back in ${l.root} and its daemon started.`),
+      (x: Error) => say(`WARNING: the old install is back in ${l.root}, but its daemon did not start: ${x.message}`),
+    );
+    process.exitCode = 2;
+    if (err) throw err;
+    return false;
+  } finally {
+    for (const sig of signals) process.off(sig, onSignal);
+    process.stdout.off('error', dropped);
+    process.stderr.off('error', dropped);
+  }
+}
+
+/** Whether one of `pid`'s ancestors' command lines matches (this runs under the install's daemon). Exported for tests. */
+export function ancestorsRun(psOut: string, pid: number, match: (command: string) => boolean): boolean {
+  const rows = new Map<number, { ppid: number; command: string }>();
+  for (const l of psOut.split('\n')) {
+    const x = /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(l);
+    if (x) rows.set(Number(x[1]), { ppid: Number(x[2]), command: x[3]! });
+  }
+  const seen = new Set<number>();
+  for (let id = rows.get(pid)?.ppid; id && !seen.has(id); id = rows.get(id)?.ppid) {
+    seen.add(id);
+    const r = rows.get(id);
+    if (r && match(r.command)) return true;
+  }
+  return false;
 }
 
 export async function update(root: string, f: UpdateFlags): Promise<boolean> {
@@ -2747,6 +2913,7 @@ export async function update(root: string, f: UpdateFlags): Promise<boolean> {
   if (f.readLog) say(`read log: ${f.readLog}`);
   if (f.editorGitPackages) say(`editor git packages: ${f.editorGitPackages}`);
   if (f.slotFence) say(`slot fence: ${f.slotFence}`);
+  if (f.helperHeal) say(`helper heal: ${f.helperHeal}`);
   // Every prerequisite first (w629), before anything is fetched, stopped or restarted: m5's update over ssh found no
   // git-lfs, and its refused run still restarted the daemon and then reported the old one as current.
   say('Checking prerequisites (nothing changes until they all pass)...');
@@ -2791,6 +2958,7 @@ export async function update(root: string, f: UpdateFlags): Promise<boolean> {
   say(`\nAfter: daemon ${want ?? 'unknown'} (was ${before.version ?? 'unknown'}).`);
   say(diff.length ? `Settings changed (daemon.json; everything else carried):\n${diff.map((d) => `  ${d}`).join('\n')}` : 'Settings: none changed (every setting carried).');
   say(`Credential: the machine's own (${path.basename(l.token)}), reused; nothing issued or printed.`);
+  await helperBaselineReport(l, readManifest(l.root) ?? m, helperHealSetting(after.helperHeal));
   say(`${v.line}${view?.agents.length ? `; ${view.agents.length} live agent(s)` : ''}.`);
   if (!ok) say(`Its log: ${path.join(l.logs, 'daemon.log')}`);
   process.exitCode = ok ? 0 : 1;
@@ -2808,11 +2976,13 @@ export async function tools(root: string, ownerFlag?: string): Promise<number> {
   if (!m) throw new Error(`no worker install at ${moved ?? given} (no root.json): install it first (docs/worker-install.md, "Install")`);
   const l = layoutOf(moved ?? given, anchorOf(m));
   let claude: string | undefined;
+  let heal: HelperHealSetting = 'warn';
   // An instance's own Claude Code folder (daemon.json env, w14): its plugins go where its agents look.
   let env: NodeJS.ProcessEnv = process.env;
   try {
-    const j = JSON.parse(fs.readFileSync(path.join(l.daemon, 'daemon.json'), 'utf8')) as { claude?: unknown; env?: unknown };
+    const j = JSON.parse(fs.readFileSync(path.join(l.daemon, 'daemon.json'), 'utf8')) as { claude?: unknown; env?: unknown; helperHeal?: unknown };
     if (typeof j.claude === 'string') claude = j.claude;
+    heal = helperHealSetting(j.helperHeal);
     if (j.env && typeof j.env === 'object') env = { ...process.env, ...(j.env as Record<string, string>) };
   } catch {
     // no daemon.json: Claude Code from PATH
@@ -2844,7 +3014,26 @@ export async function tools(root: string, ownerFlag?: string): Promise<number> {
     await giveTo(owner, [agentGitDir(l.root)]).catch((e) => say(`WARNING: could not give ${agentGitDir(l.root)} to ${owner}: ${(e as Error).message}`));
   }
   if (isWin && m.outside.some((x) => x.kind === 'firewall-group')) await firewallRepair(l, m);
+  await helperBaselineReport(l, readManifest(l.root) ?? m, heal);
   return code;
+}
+
+/**
+ * w6913, warn stage: where this Windows computer is off the helper baseline the installer gives every Windows worker
+ * (machine/helperBaseline.ts), read from the machine itself, unelevated, whatever root.json remembers: a join whose
+ * prompt was declined or skipped, or an update nobody could answer, leaves root.json and the machine apart. Changes
+ * nothing; helperHeal off says nothing.
+ */
+async function helperBaselineReport(l: Layout, m: Manifest, heal: HelperHealSetting) {
+  if (!isWin || heal === 'off') return;
+  // A report, never a verdict: whatever it meets, the update, tools run or install goes on as it would without it (a
+  // throw here would fail a link update and put the old daemon back, w6913 review).
+  try {
+    const flags = await readHelperBaseline({ root: l.root, pairs: m.slots, key: m.outside.some((x) => x.kind === 'authorized-key'), ps: (script) => ps('reading the helper baseline', script, 60_000), ...(m.firewallSuffix ? { suffix: m.firewallSuffix } : {}) });
+    say(helperDriftLine(helperDrift(flags), heal) ?? 'Helper baseline (w6913): the firewall rules (the agent node tailnet only), the slot config and the portal key where an sshd runs are as the installer gives them.');
+  } catch (e) {
+    say(`Helper baseline (w6913): not read (${(e as Error).message}); nothing was changed.`);
+  }
 }
 
 /** w5581: true when the agent node's rule lets it in from outside the tailnet, or cannot be read (an update then keeps it as it is). */
@@ -3383,6 +3572,10 @@ const USAGE = `node scripts/worker/worker.ts <install|update|reinstall|uninstall
              the per-slot fence would close to every sandbox worker, whoever made it, and refuses nothing; on is the enforcing fence, not built yet, so the daemon runs it as warn; off,
              the default and the way back, stops the watch; daemon.json slotFence; send on only with a person's go;
              default: as daemon.json has it, off if it has none)
+            [--helper-heal off|warn|on] (w6913, Windows: warn reports where the machine is off the installer's helper baseline
+             (firewall rules with the agent node tailnet only, the slot config, the portal's key where an sshd runs) and changes nothing;
+             on is the heal in one elevated prompt, not built yet, so it runs as warn; off says nothing; daemon.json helperHeal;
+             default: as daemon.json has it, warn if it has none)
             [--runner-priority off|warn|enforce] (w6163, Windows: enforce sets the ffu CI runners' scheduled tasks to priority 4 and raises
              their listeners to Normal, warn only logs what it reads, the recovery, off stops it; daemon.json runnerPriority;
              default: as daemon.json has it, the daemon's own default if it has none)
@@ -3396,6 +3589,10 @@ const USAGE = `node scripts/worker/worker.ts <install|update|reinstall|uninstall
              given keeps only the VHDX and the daemon's start. Every setting and the credential carried. Refuses while an agent
              or a process uses it, or a sandbox holds work not on origin. Keeps the clone (as the new one's seed), the nightly
              lab, tmp, scratch and the Library seed; deletes the rest, the old VHDX included)
+            (Mac and Linux, w6919: made again in place, with the same checks; the old install goes aside in <root>/.reinstall
+             while the new one is made, and is deleted once it runs or put back, its daemon started, if it fails. Keeps
+             daemon.json's settings, the credential, the clone, the nightly lab, tmp, scratch, root.json and the pinned node.
+             --anchor, --owner and the Dev Drive flags are Windows only)
   uninstall [--yes] [--force] [--keep-registration]
   check     [--service <task or label>] (lists what of the install exists on this computer)
   tools     [--owner <user> (Windows, elevated: default the user the daemon's task runs as)]
@@ -3500,6 +3697,7 @@ export async function main(argv = process.argv.slice(2)) {
     const readLog = flags.has('read-log') ? readLogFlag('') : readLogFlag(opts['read-log']);
     const editorGitPackages = flags.has('editor-git-packages') ? editorGitPackagesFlag('') : editorGitPackagesFlag(opts['editor-git-packages']);
     const slotFence = flags.has('slot-fence') ? slotFenceFlag('') : slotFenceFlag(opts['slot-fence']);
+    const helperHeal = flags.has('helper-heal') ? helperHealFlag('') : helperHealFlag(opts['helper-heal']);
     // w6665: the helpers it adds are Windows' (firewall groups, player-slot file, administrators_authorized_keys).
     if (flags.has('install-helpers') && process.platform !== 'win32') throw new Error('--install-helpers: Windows only');
     await update(opts.root, {
@@ -3531,6 +3729,7 @@ export async function main(argv = process.argv.slice(2)) {
       ...(readLog ? { readLog } : {}),
       ...(editorGitPackages ? { editorGitPackages } : {}),
       ...(slotFence ? { slotFence } : {}),
+      ...(helperHeal ? { helperHeal } : {}),
       ...devDriveFlags(opts, flags),
     });
   } else if (cmd === 'reinstall') {

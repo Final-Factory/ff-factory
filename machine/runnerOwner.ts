@@ -165,6 +165,11 @@ export class RunnerOwnership {
     this.now = now;
   }
 
+  /** Whether `mine` answers false for another instance's runner (w6898: the hook refresh writes only then). */
+  get enforcing(): boolean {
+    return this.enforce;
+  }
+
   /** Whether this daemon owns the runner; `who` names the caller in the one line said when it is not. */
   mine(runnerRoot: string, who = 'runners'): boolean {
     const k = key(runnerRoot, this.o.platform);

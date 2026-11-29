@@ -134,9 +134,13 @@ export interface InstallLeftoverSettings {
    * The rule ffu-runner-work in the first step of a LOW pass (scope 'ffu-slots', w6524): an idle FFU runner's job folders,
    * untouched lowCacheSettleMinutes, taken before the slow steps, and so also by the low or asked step that runs alone while
    * a pass that is not low is in flight (server/cleanup.ts midPassLow). On LothDesktop, 2026-11-27, runner 2's 13.8 GB job
-   * folder stayed while an hourly pass ran 45+ min and four low or asked steps each planned 0 items. 'warn' (the default)
-   * lists what 'on' would take ("warn-only (runnerFirstMode warn, w6524)"), 'on' takes it, 'off' leaves the step as it was.
-   * lothsahn's lockout rule: warn-only first, 'on' in a separate PR. Not wired to daemon.json yet (as runnerTargetMode).
+   * folder stayed while an hourly pass ran 45+ min and four low or asked steps each planned 0 items. 'on' (the default) takes
+   * it, 'warn' lists what 'on' would take ("warn-only (runnerFirstMode warn, w6524)"), 'off' leaves the step as it was; a value
+   * that is not one of the three falls back to the default. lothsahn's lockout rule: warn-only first (#1506), then 'on' in its
+   * own PR (w6547) once the warn listings were clean: on LothDesktop, 2026-11-29 00:13Z to 02:00Z, seven low or asked steps
+   * listed 4 job folders 19 times, each of a runner its own _diag Worker logs show idle then (runner 1 idle 23:24Z to 01:21Z,
+   * runner 2 01:47Z to 02:08Z), and no runner running a job was ever listed. Each removal re-checks the runner first
+   * (runnerBusyNow). daemon.json `runnerFirstMode` ("warn" or "off") switches back with no code change at the next daemon start (runnerFirstSettings).
    */
   runnerFirstMode: 'off' | 'warn' | 'on';
   /**
@@ -179,10 +183,26 @@ export const INSTALL_LEFTOVER_DEFAULTS: InstallLeftoverSettings = {
   ffuSlotKeepHours: 48,
   ffuSlotReleasedKeepHours: 1,
   runnerTargetMode: 'off',
-  runnerFirstMode: 'warn',
+  runnerFirstMode: 'on',
   runnerTargetKeepHours: 48,
   runnerTargetCapGB: 24,
 };
+
+/**
+ * The settings the daemon's low first step plans with (w6547): the defaults, with daemon.json's `runnerFirstMode` ("on", "warn"
+ * or "off"; any other value is ignored) over them, so a machine switches the step back to warn or off with no code change.
+ */
+export function runnerFirstSettings(cfg: { runnerFirstMode?: unknown }): InstallLeftoverSettings {
+  return installLeftoverSettings(cfg.runnerFirstMode === undefined ? {} : { runnerFirstMode: cfg.runnerFirstMode });
+}
+
+/** The daemon's start line for runnerFirstMode (w6547), so a person sees a daemon.json switch took. */
+export function runnerFirstModeLine(cfg: { runnerFirstMode?: unknown }): string {
+  const v = cfg.runnerFirstMode;
+  const mode = runnerFirstSettings(cfg).runnerFirstMode;
+  const said = v === undefined ? ' (the default)' : v === mode ? ' (daemon.json runnerFirstMode)' : ` (daemon.json runnerFirstMode ${JSON.stringify(v)} is not "on", "warn" or "off")`;
+  return `runner job folders in the low first step: ${mode}${said} (w6547)`;
+}
 
 /** The settings in force: the defaults under whatever config gave (unknown or ill-typed values ignored). */
 export function installLeftoverSettings(raw: unknown): InstallLeftoverSettings {

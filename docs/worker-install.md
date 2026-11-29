@@ -52,7 +52,7 @@ MCP-for-Unity editor plugin), Unity's caches, logs and licence (`%LOCALAPPDATA%\
 | What | Windows | macOS |
 |---|---|---|
 | The service | scheduled task `FFFactoryDaemon` (at logon, the user's interactive session, not elevated) | LaunchAgent `com.fffactory.daemon` (`~/Library/LaunchAgents`); on Linux the systemd user unit `~/.config/systemd/user/com.fffactory.daemon.service` |
-| Firewall rules | group "Final Factory player slots" (per slot exe path: in and out, TCP and UDP, every profile), group "Final Factory Unity editors" (each Unity editor the Hub has) and group "Final Factory agent node" (one inbound rule for `<root>\tools\node\node.exe`, the agents' node at its one fixed path, w1742, any protocol and port, from Tailscale only since w5581: [The agent node's firewall rule](#the-agent-nodes-firewall-rule-w5581)) and group "Final Factory ffu-server" (inbound TCP from Tailscale only for `ffu-server.exe` in each ffu slot's `target\debug`, `target\release` and `bin`, w5442; [ffu-sandboxes.md](ffu-sandboxes.md)); the step also deletes rules earlier prompts left for programs under `<root>\tmp` | none |
+| Firewall rules | group "Final Factory player slots" (one inbound rule per slot exe path, any protocol, every profile, any address), group "Final Factory Unity editors" (each Unity editor the Hub has: inbound and outbound, TCP and UDP, any address) and group "Final Factory agent node" (one inbound rule for `<root>\tools\node\node.exe`, the agents' node at its one fixed path, w1742, any protocol and port, from Tailscale only since w5581: [The agent node's firewall rule](#the-agent-nodes-firewall-rule-w5581)) and group "Final Factory ffu-server" (inbound TCP from Tailscale only for `ffu-server.exe` in each ffu slot's `target\debug`, `target\release` and `bin`, w5442; [ffu-sandboxes.md](ffu-sandboxes.md)); the step also deletes rules earlier prompts left for programs under `<root>\tmp` | none |
 | The slot config for scripts outside the daemon | `%ProgramData%\FinalFactory\player-slots.json` | `~/.config/finalfactory/player-slots.json` |
 | The Unity slots mailbox (`~/.ff-factory/unity-slots`, its standard place: no pointer is written, so the daemon, its agents and the nightly harness all use the same one, w469) | `%USERPROFILE%\.ff-factory\unity-slots` | `~/.ff-factory/unity-slots` |
 | The Dev Drive (w900, w1070) | the SYSTEM tasks `ffsb-helper-mount` (also at every boot), `-trim` and `-compact`, and their script in `%ProgramData%\ffsb-helpers`; the folder given at install, which keeps the drive's file and what starts before it (`devdrive.vhdx`, `devdrive.json`, `start-daemon.ps1`, `moved.json`) | none |
@@ -649,6 +649,67 @@ clean and places the agent again when it resumes (docs/machines.md, "Released sa
 sandbox held, and `list_sandboxes` says why. On LothDesktop at 08:29 UTC on 2026-10-07, the update stopped Ben's 77956901, which had no
 check-in, and slot2 showed FREE.
 
+### Mac and Linux: one installer, the same steps (w6919)
+
+Part of w6913 ("one installer per OS; updating = re-running it"). On a Mac or Linux PC `join.sh` and `install.sh` take the
+same steps, so a re-run of either updates what is there.
+
+**The tools** (`scripts/worker/tools.sh`, sourced by both; `ff_tools <root>`). One pinned set, the same on every machine of an OS:
+
+| Tool | Where it comes from |
+|---|---|
+| node | nodejs.org's build of `AGENT_NODE.version` (`server/agentNodePin.ts`, v24.22.1 today), checked against the SHA-256 pinned in tools.sh for darwin-arm64, darwin-x64, linux-x64 and linux-arm64, unpacked at `<root>/daemon/node-<version>` (the folder Windows uses), stamped `.ff-pinned` with that SHA. Its tarball is kept in `<root>/daemon/node-package` so a repair needs no download. |
+| Python (w6923) | python-build-standalone's `install_only` build of `DAEMON_PYTHON.version` (`server/daemonPythonPin.ts`, 3.13.17 today, the version Windows pins; release 20261021), checked against the SHA-256 pinned in tools.sh for each of the four, unpacked at `<root>/daemon/python-<version>` (the folder Windows uses, already in the read fence), stamped the same way, its tarball kept in `<root>/daemon/python-package`. The daemon runs its own scripts with `<that folder>/bin/python3` when it is there (`machine/evidenceGate.ts` `trustedPython`; `FF_PYTHON` still wins), else with the `python3` on its trusted PATH, as before. It must import `ssl` and `sqlite3` and say the pinned version to be used. |
+| git 2.48+ | the computer's own (there is no portable build); offered through Homebrew on a Mac, else named with its install line. |
+| git-lfs (w6924) | git-lfs's static release build of `GIT_LFS.version` (`server/gitLfsPin.ts`, 3.8.1 today), checked against the SHA-256 pinned in tools.sh for each of the four (a zip on a Mac, a tar.gz on Linux), unpacked at `<root>/daemon/git-lfs-<version>` (given back by the read fence, `daemonReads.ts` `FENCE_READ_ALLOW`), stamped the same way, its archive kept in `<root>/daemon/git-lfs-package`. That folder goes first on the installer's PATH and on the daemon's (the LaunchAgent's or unit's PATH, on a fresh install and on every update, `unixTools.ts` `pathWithFirst`), so the daemon and its agents run it when git asks for `git-lfs`. Without it, the computer's own, offered through Homebrew on a Mac, else named as missing. |
+| Claude Code | the computer's own; offered (`claude.ai/install.sh`), else named as missing. |
+
+`join.sh` runs it for a new machine once the root is known; `install.sh` runs it at the start of every install, `--update`
+and `--reinstall` (`--tools` and a fresh install into a folder of other files use the pinned node only when it is already
+right and place none). A right copy is kept; a wrong one is replaced through a stage, the old copy put aside first and put
+back if the new one cannot be put in place. A failed download, a SHA that is not the pinned one or a node that says another
+version changes nothing: the computer's own node is used (with a WARNING) and the next install or update tries again.
+`worker.ts` runs the daemon (the LaunchAgent's ProgramArguments, the unit's ExecStart) on the pinned node when it is there,
+stamped and says the pinned version (`scripts/worker/unixTools.ts` `pinnedNode`), else on the computer's own. An update keeps
+its PATH's order (`mergePath`), so only the daemon's own command line moves to the pinned node on a machine installed earlier.
+
+**Every install and update places them, the one over the daemon's link too (w6923).** That update (`scripts/worker/linkJob.ts`)
+runs `worker.ts update` from the new checkout, not install.sh, so `worker.ts` itself runs the checkout's tools.sh
+(`ff_place_pinned <root>`, `unixTools.ts` `placePinnedTools`) at the start of the LaunchAgent or unit step. It never fails
+the install: a tool it cannot place is said with a WARNING, the computer's own is used, and the next update tries again.
+Linux's Landlock helper (`FF_LANDLOCK`) still runs the computer's own `python3`.
+
+git itself stays the computer's own on Mac and Linux: there is no portable build to pin.
+
+**A re-run finds every install.** `join.sh` with no `--root` reads every `~/Library/LaunchAgents/com.fffactory.daemon*.plist`
+and `~/.config/systemd/user/com.fffactory.daemon*.service`, so an instance's `com.fffactory.daemon.<name>` counts too, and
+takes each one's root from the `<root>/daemon/app` (or `daemon/code/app`) it names. One install: it is updated. Several: they
+are listed and a person picks a number; with `--yes` or no terminal the main one (`com.fffactory.daemon`) is updated, or with
+none of them main it stops and asks for `--root`.
+
+**A failed portal-key fetch is retried.** When `GET /machine/ssh` fails during an install without `--no-ssh`, root.json records
+`portalKeyPending` (`at`, `error`), and the next install or update asks for the key again (`planUpdate` sets `ssh` while it is
+there). It is deleted once the key is placed; `--no-ssh` drops it.
+
+**`--reinstall` on Mac and Linux** (`worker.ts reinstall`, `scripts/worker/reinstallPosix.ts`; `join.sh --reinstall`,
+`install.sh --reinstall`). Windows' reinstall moves the root onto a Dev Drive (below); a Mac or Linux PC has none, so its
+reinstall makes the install again in place with the settings `daemon.json` holds (`planUpdate`, as an update reads them), its
+credential, `REINSTALL_KEEPS` (repo, nightly lab, temp and scratch folders), `secrets` and the pinned node:
+
+1. It refuses, changing nothing, while an agent runs here (the portal is asked), a process other than the daemon names the
+   root (Unity in a sandbox, a player, a shell), a sandbox holds unpushed or uncommitted work, it runs under the install's own
+   daemon (an agent's shell; run it over ssh or from a terminal), or an earlier reinstall's `<root>/.reinstall/old-*` is still
+   there. `--anchor` is Windows only.
+2. It holds the portal's redeploys, keeps the LaunchAgent's or unit's text and stops the daemon. If the stop fails, nothing
+   has moved: the daemon is started again and it stops there.
+3. Every other entry of the root goes aside into `<root>/.reinstall/old-<stamp>` (renames on one volume; if one will not move,
+   or the pinned tools will not go into the new daemon folder, the rest go back and it stops; an entry that will not come back
+   is named and stays in `old-<stamp>`), and a fresh install runs.
+   From the stop to the end, a dropped ssh session (SIGHUP, then EPIPE on the output), Ctrl-C or SIGTERM does not end it
+   halfway: it says so and goes on, to finish or to put the old install back (review r401, w6922).
+4. Done: the old install is deleted. Failed: what the new one made goes, the old entries, root.json and the service file come
+   back, the old daemon is started again, and it exits 2, so a machine nobody is at keeps working.
+
 ### The agent tools (w1476)
 
 Lothsahn, 2026-10-18: "Please create a new work item that deploying the latest tools is part of every deploy operation".
@@ -765,6 +826,44 @@ Tested: `server/agentTools.test.ts` (fake git and sh), and by hand on BEAST on 2
 kept a person's marker, a record set back to 1.29.19 was updated to 1.29.20, a stray file in the checkout gave
 `NOT PUBLISHED ... (1 path)` and exit 3, and `install.ps1 -Tools -Root <fake root>` ran the same (exit 0).
 
+
+### The helper baseline (w6913)
+
+lothsahn: "THere should be one installer that does all the things and it just works." What the installer's elevated step
+puts on a Windows worker outside its root (the firewall rules above, the slot config `%ProgramData%\FinalFactory\player-slots.json`,
+whether an OpenSSH Server runs) is now read **from the machine itself**, unelevated, not from root.json (the portal's key
+itself is root.json's record: the administrators' key file is unreadable unelevated, so its flag says `recorded in root.json`):
+a join whose prompt was declined (it still exits 0, and root.json then lists groups that were never made), an update
+nobody could answer, a root move or a hand-made rule all leave root.json and the machine apart. machine/helperBaseline.ts
+reads it, and these say where a machine is off it, **warn only** (nothing is changed):
+
+- the daemon's hello: the machine baseline's `install.*` flags (`install.nodeRule` `tailnet`, `any address`, `missing`
+  or `unread`; `install.slotRules`, `install.ffuRules`, `install.unityRules` `ok`, `missing <n> of <m>` or
+  `unread <n> of <m>`, ffu also `any address <n> of <m>`; `install.slotFile` `ok`, `missing` or `stale`;
+  `install.portalSsh` `ok (recorded in root.json)`, `ok (no sshd)` or `missing (sshd runs, no key)`). Only a positive read
+  is ok: a program the read has no `ok` line for is `unread`, and the node and ffu-server are `tailnet` only when their
+  rule's addresses were read and are all the tailnet (w5581). The hello waits at most 15 s for the read (as long as it
+  already waits for `claude --version`) and otherwise sends the last finished one, or `install.helpers pending`
+  (list_machines: `helpers not read yet`, never silence that reads as ok) until the daemon next says hello (its link opens
+  again or it restarts); it keeps no probe cache meanwhile, so that hello reads again;
+  and list_machines' line `helpers off the baseline (w6913, warn only): ...`; baselineDrift compares them across the
+  Windows machines like every other flag (docs/machines.md, "Machine baseline");
+- every update, tools run, fresh install and join: `WARNING: helper baseline (w6913, warn only): ...`, or a line saying
+  it is as the installer gives it. It is a report, never a verdict: a read that fails or throws is said and the update
+  goes on as it would without it (a link update is never put back for it).
+
+The baseline is what the one installer is to give every Windows worker (w6913): an install made with `-NoSsh` (every
+join.ps1 so far) or `-NoFirewall` shows as off it on purpose, since the join is being brought onto the same steps; the
+heal's PR decides how a person's own opt-out is kept before anything is put back.
+
+daemon.json `helperHeal` (`ops_worker machine_update helper_heal off|warn|on`, `install.ps1 -Update -HelperHeal`, install.sh `--helper-heal`, which a Mac or Linux machine accepts and keeps without effect) sets
+the update's and tools run's line: `warn` (unset) reports, `off` says nothing, `on` is the heal (one elevated prompt that
+puts back what is off), **not built yet**: it runs as warn until its own PR, which needs lothsahn's go (the lockout rule).
+The daemon's flags are reported whatever the setting. Mac and Linux have no helpers outside the root to read: their
+slot config and supervisor are rewritten by every install.
+
+Measured before this stage (registry read-backs, unelevated): BEAST (w6915), LothDesktop (w6916) and LothLaptop (w6912)
+all have the agent node's rule open to any address, so each reads `install.nodeRule any address`.
 
 ### The agent node's firewall rule (w5581)
 

@@ -58,7 +58,7 @@ import { readDiscordConfig } from './discordConfig.ts';
 import { LIMIT_END, doneIdsIn, doneProblem, legDoneIdsIn, learnedProblem, supersededIn, reportProblem, mergedMentionsIn, notDoneReason, pausedIn, reportVerdict, stillOpenIn, toolErrors, turnEvidence, turnTroubleOf, type TurnTrouble } from './ledgerRules.ts';
 import { findingTargets, recordFinding } from './findings.ts';
 import { aheadText, queuedNeeds, answerAfter, asksAPerson, dispatcherAskIn, HAND_UP_CARD_MS, HAND_UP_RESEND_MS, handUpPerson, handUpsPending, holdsOf, orchestratorAskIn, standingTargetOf, personWaitIn, questionShareKey, reportWaitKey, roomShares, servedBy, UNDECIDED_BOUND_MS, unfiledFollowUpsIn } from '../shared/workState.ts';
-import { capacityBlockProblem, capacityWaitIn, macRefusedScenario, MAC_REFUSES_SCENARIO, needsOf, needsTimed, pairComputersReason, pairRoom, pairText, PAIR_MAX_LEGS, LEGACY_READ, LEGACY_INTEGRITY_CHECK, mentionsLegacyPlayer, resolveNeeds, steamShortIn, warmText } from '../shared/capacity.ts';
+import { capacityBlockProblem, capacityWaitIn, noteAsksGame, macRefusedScenario, MAC_REFUSES_SCENARIO, needsOf, needsTimed, pairComputersReason, pairRoom, pairText, PAIR_MAX_LEGS, LEGACY_READ, LEGACY_INTEGRITY_CHECK, mentionsLegacyPlayer, resolveNeeds, steamShortIn, warmText } from '../shared/capacity.ts';
 import { mentionsSteam, saysNoSteam, STEAM_NONE, STEAM_READ } from '../shared/steam.ts';
 import { mentionsMenus, MENUS_NONE, MENUS_READ, needsWindow, saysNone } from '../shared/desktop.ts';
 import type { HandBack } from './machinePause.ts';
@@ -69,6 +69,7 @@ import { PLAYERS_IN_SANDBOX } from './cloneGuard.ts';
 import { TIMED_LEG_WAIT_MS, unavailableText, bigFallbackRules, type SmallState } from './timedAsk.ts';
 import type { LegStep, Occupant } from './timedLegPlace.ts';
 import { minPriorityText } from '../shared/capacity.ts';
+import { isLight } from '../shared/sandboxKind.ts';
 import { repoSlug } from './ciReadHealth.ts';
 import { BENCH_GRANT_DAYS, BENCH_TURN_MIN, grantLine, grantProblem } from './benchGrants.ts';
 import { actionName, CONDITIONAL_DAYS, CONDITIONAL_MAX_DAYS, CONDITIONAL_PER_REQUEST, conditionalLine, conditionName, CARDS_MARK, HELD_MARK, inPersonWords, NOTE_MARKS, parseCondition, type ConditionInput } from '../shared/conditional.ts';
@@ -81,7 +82,7 @@ import { reviewRootOf } from './reviewMedia.ts';
 import { visualAskCheck } from './visualAsk.ts';
 import { notesSettle, personNotes, relatedRequests, settledRefusal } from './priorDecisions.ts';
 import { alreadySent, asksSame, matchedAsk, needsYouDigestText, needsYouRecord, needsYouText, whoOf, workersNamedBy, type NeedsYouWait } from './needsYou.ts';
-import { asksAnsweredBy, asksWhatItAsks, onlyAsksBack, openAsksOf, sameAsk, WAIT_LINE_CHARS } from '../shared/waitSummary.ts';
+import { asksANoteAnswers, asksAnsweredBy, asksWhatItAsks, onlyAsksBack, openAsksOf, sameAsk, WAIT_LINE_CHARS } from '../shared/waitSummary.ts';
 import { holdsItsPlace, stoppedOffline } from '../shared/agentState.ts';
 import { displayName } from '../shared/labels.ts';
 import { permissionAccess, permissionWhat, type PermissionAccess } from '../shared/permissionAccess.ts';
@@ -261,7 +262,7 @@ interface HeldCall {
 }
 /** update_work's input (Agents' tool). */
 type HoldInput = { machine: string; action: 'hold' | 'lift'; except?: string[]; hours?: number; resumes?: 'running' | 'all' };
-type UpdateInput = { hold?: HoldInput; id: string; question_for?: string; already_asked?: boolean; note?: string; priority?: WorkPriority; close?: 'done' | 'cancelled'; reopen?: boolean; approve?: boolean; decline?: boolean; subjects?: string[]; ledger_read?: boolean; spend_read?: boolean; main_clone?: string | false; disk_cleanup?: string | false; when?: ConditionInput; words?: string; expires_days?: number; assign_to?: string; report?: ReportKind | false };
+type UpdateInput = { hold?: HoldInput; id: string; question_for?: string; already_asked?: boolean; note?: string; answers_question?: number; priority?: WorkPriority; close?: 'done' | 'cancelled'; reopen?: boolean; approve?: boolean; decline?: boolean; subjects?: string[]; ledger_read?: boolean; spend_read?: boolean; main_clone?: string | false; disk_cleanup?: string | false; when?: ConditionInput; words?: string; expires_days?: number; assign_to?: string; report?: ReportKind | false; needs?: 'game' | 'agent' };
 
 /** Held calls kept per chat at most, and for how long. */
 const HELD_MAX = 10;
@@ -1460,11 +1461,11 @@ export class Orchestrators {
    * told whose question it would settle and names the worker (a note to every worker would leave the question open and
    * reach workers it is not for, the very misreading w2895 showed). With one worker it answers that worker, as before.
    */
-  private routeNote(w: WorkItem, by: Requester, note: string, forWho?: string[]): string {
+  private routeNote(w: WorkItem, by: Requester, note: string, forWho?: string[], question?: number): string {
     const r = w.needsYou!;
     const on = this.stillOn(w);
     const others = on.filter((id) => id !== r.worker);
-    if (!others.length) return this.answerNeedsYou(w, by, note, forWho);
+    if (!others.length) return this.answerNeedsYou(w, by, note, forWho, question);
     const words = (id: string) => {
       const s = this.store.sessions.get(id);
       return [s?.title, s?.lastResult, s?.waitingOn?.what, ...(s?.waitingOn?.asks ?? []).map((a) => a.question), ...(id === r.worker ? [r.question, r.report] : [])];
@@ -1475,7 +1476,7 @@ export class Orchestrators {
       return `names none of the ${ids.length} workers on ${w.id} (${ids.join(', ')}), so it was sent to none of them and answers nothing yet (w3117): it would settle worker ${r.worker ?? '?'}'s [needs you] question "${clip(r.question.replace(/\s+/g, ' '), 160)}". If it answers that, call update_work again naming ${r.worker ?? 'that worker'} (its session id or its PR); if it is for another worker, name that one`;
     }
     const out: string[] = [];
-    if (r.worker && named.includes(r.worker)) out.push(this.answerNeedsYou(w, by, note, forWho));
+    if (r.worker && named.includes(r.worker)) out.push(this.answerNeedsYou(w, by, note, forWho, question));
     else out.push(`not an answer to worker ${r.worker ?? '?'}'s [needs you] question, which still waits: the note names ${named.join(', ')} (w3117)`);
     for (const sid of named.filter((id) => id !== r.worker)) out.push(this.noteToWorker(w, by, note, sid));
     return out.join('; ');
@@ -1504,16 +1505,18 @@ It is for your part of the work, not an answer to another worker's question.`;
    * Its declaration ends with that message, and the alert clears. A dispatcher question with no worker goes to the
    * dispatcher as before. Returns the line for the request's log and the dispatcher's [work update].
    */
-  private answerNeedsYou(w: WorkItem, by: Requester, note: string, forWho?: string[]): string {
+  private answerNeedsYou(w: WorkItem, by: Requester, note: string, forWho?: string[], question?: number): string {
     const r = w.needsYou!;
     // w1868 (w1821): of several questions, a note that answers some of them (it quotes their answers) leaves the others on
     // the card, each with its own answered state; the worker resumes once all are answered, with every answer.
+    // w6925: each question is a card of its own, and its answer names its number (answers_question), so a short "Yes" on
+    // question 2 answers question 2 alone.
     const asks = r.asks ?? [];
     if (asks.length > 1) {
       const before = r.answeredAsks ?? [];
-      const open = asks.map((_, i) => i).filter((i) => !before.includes(i));
-      const hit = asksAnsweredBy(asks, note).filter((i) => open.includes(i));
-      if (hit.length && hit.length < open.length) {
+      const { hit, open } = asksANoteAnswers(r, note, question);
+      if (!hit.length) return `answers nothing more: question ${question} of the ${asks.length} in its [needs you] was already answered (w6925); question ${open.map((i) => i + 1).join(' and ')} still waits on ${open.length > 1 ? 'their cards' : 'its card'}, and the note is kept on the request`;
+      if (hit.length < open.length) {
         r.answeredAsks = [...before, ...hit].sort((a, b) => a - b);
         const left = open.filter((i) => !hit.includes(i));
         return `answers question ${hit.map((i) => i + 1).join(' and ')} of the ${asks.length} in its [needs you] (w1868); question ${left.map((i) => i + 1).join(' and ')} still waits on the card, and its worker resumes once ${left.length > 1 ? 'they are' : 'it is'} answered`;
@@ -3173,6 +3176,14 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       const cloneLine = this.setMainCloneAccess(chat, owner, w, input.main_clone, input.words);
       if (!input.note?.trim() && !input.priority && !input.close && !input.reopen && !input.subjects?.length && !input.approve && !input.decline) return cloneLine;
     }
+    // WHAT IT NEEDS OF A COMPUTER (w6931): said outright by its person; with nothing else asked, that is the whole update.
+    let needsLine = '';
+    if (input.needs !== undefined) {
+      if (!isFor(w, owner.userId) && !this.reviewers().some((r) => same(r.userId, owner.userId))) throw new Error(`${w.id} is not ${owner.displayName}'s request`);
+      needsLine = this.setNeeds(w, input.needs, owner.displayName, input.note ?? '');
+      this.gatherForDispatcher(owner, updateNotice(w, owner, needsLine));
+      if (!input.note?.trim() && !input.priority && !input.close && !input.reopen && !input.subjects?.length && !input.approve && !input.decline) return needsLine;
+    }
     // SUBJECTS ADDED LATER (w502): the threads and reports a request turned out to be the work for, open or closed.
     // Add-only; with nothing else asked, that is the whole update.
     let subjectLine = '';
@@ -3239,6 +3250,9 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     // in a turn a relayed message joined only with their words quoted (w5507).
     this.markAsked(w, this.turnOwnWords(chat, input.words));
     const what: string[] = [];
+    if (needsLine) what.push(needsLine);
+    // w6931: a note of its person's that says it needs a game sandbox ("re-mark it needs game", lothsahn on w5403) marks it so.
+    else if (note && needsOf(w) === 'agent' && noteAsksGame(note) && isFor(w, owner.userId)) what.push(this.setNeeds(w, 'game', owner.displayName, `their note: ${note}`));
     // w5895: a hold the person asked for is set now in their own turn, else recorded and handed to the dispatcher, loudly.
     if (input.hold) what.push(this.holdAsked(chat, owner, w, input.hold, input.words ?? input.note));
     let settledFor: { asked: Requester[]; line: string } | undefined;
@@ -3280,8 +3294,11 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       // "Hold w3155 until Ben says he's ready", relayed on a [needs you]) adds to it: before, it put the request back to `new`
       // with no question, so the w2217 bound offered it to the dispatcher again as undecided and it asked Ben again.
       const held = !keeps && !w.humanAsked && !!w.question && !w.flag;
+      // w6925 (lothsahn: "Do one option per card, for all my cards please"): a wait's questions are a card each, and an answer
+      // to some of them leaves the rest asked: the request stays Waiting on input, its question with it, until the last.
+      const partOnly = !held && !keeps && w.humanAsked && !!w.needsYou && !w.needsYou.answered && (w.needsYou.asks?.length ?? 0) > 1 && asksANoteAnswers(w.needsYou, note, input.answers_question).left.length > 0;
       if (held) what.push(`the question stays open: a note outside ${owner.displayName}'s own turn answers nothing, it waits on their answer`);
-      else {
+      else if (!partOnly) {
         if (w.status === 'question' && !keeps) w.status = 'new';
         // w3615: answered by someone it was not asked of (another requester): the asked people's cards about it go too.
         const settled = !keeps && w.humanAsked ? this.settleQuestion(w, owner.displayName, { except: owner, keepRecord: true }) : undefined;
@@ -3304,7 +3321,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       // w6813: the [needs you] it answers, taken before routeNote marks it answered: the cards that ask the same go too.
       const before = w.humanAsked && w.needsYou && !w.needsYou.answered && !keeps ? { ...w.needsYou } : undefined;
       // w1378: a person's own answer to a [needs you] question goes to the worker that waits on it.
-      if (w.humanAsked && w.needsYou && !w.needsYou.answered && !keeps) what.push(this.routeNote(w, owner, note, forOwner ? asked.map((r) => r.displayName) : undefined));
+      if (w.humanAsked && w.needsYou && !w.needsYou.answered && !keeps) what.push(this.routeNote(w, owner, note, forOwner ? asked.map((r) => r.displayName) : undefined, input.answers_question));
       // Only the questions this note answered (w1868: one of several leaves the rest open, and their cards with them).
       const left = w.needsYou && !w.needsYou.answered ? openAsksOf(w.needsYou) : [];
       const answeredNow = before ? openAsksOf(before).filter((q) => !left.includes(q)) : [];
@@ -4210,6 +4227,32 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
   }
 
   /**
+   * w6931: what `w` needs of a computer, said outright after it was filed (decide_work seat, update_work needs, or a
+   * requester's note saying "needs game"). Filing decides it once (w1098, resolveNeeds), and a guess from the words can be
+   * wrong: w5403 named ff-factory early in its brief, was guessed agent, and three starts in its game sandbox
+   * lothlaptop/slot1 each went to a new light agent folder, where its Unity checks could not run. Game work is never
+   * placed in a light folder after this (start_agent, message_agent refuse it), and agent work starts in one.
+   */
+  /** w6931: whether a session's sandbox is a light agent folder (w5924), as its daemon last reported it. */
+  private inLightFolder(sid: string): boolean {
+    const i = this.store.sessions.get(sid);
+    return isLight(i?.machineId && i.machineSandbox ? this.store.machines.get(i.machineId)?.sandboxes?.find((x) => x.id === i.machineSandbox) : undefined);
+  }
+
+  setNeeds(w: WorkItem, needs: 'game' | 'agent', by: string, note: string): string {
+    const was = needsOf(w);
+    if (w.needs === needs) return `${w.id} already needs ${needs === 'game' ? 'a game sandbox' : 'an agent slot only'}.`;
+    w.needs = needs;
+    this.roomFlags.delete(w.id);
+    this.stamp(w, `${by}: needs ${needs === 'game' ? 'a game sandbox (an editor, the slot player, the game tree)' : 'an agent slot only (a light agent folder, its own clone)'} now, said outright (w6931; it needed ${was === 'game' ? 'a game sandbox' : 'an agent slot only'})${note.trim() ? `: ${clip(note.trim(), 200)}` : ''}`);
+    this.store.putWork(w);
+    const light = needs === 'game' ? w.sessionIds.filter((sid) => onRequest(w, sid) && this.inLightFolder(sid)) : [];
+    return needs === 'game'
+      ? `${w.id} needs a game sandbox now (w6931): start_agent places its worker in the FREE game sandbox named, never in a light agent folder.${light.length ? ` ${light.join(', ')} ${light.length > 1 ? 'are' : 'is'} in a light folder and cannot open an editor there: start a new worker in a game sandbox (start_agent with work_id "${w.id}"), and stop_agent ${light.length > 1 ? 'those' : 'that one'} once it runs.` : ''}`
+      : `${w.id} needs an agent slot only now (w6931): its next worker starts in a new light agent folder on the computer named.`;
+  }
+
+  /**
    * Pin `w` to the one computer it needs (decide_work pin): its setup, repair, update or clean-up, or the only computer with
    * what it names (an OS, a GPU, a screen). Pinned work goes there or waits for it, Blocked while that computer is offline or
    * paused; nothing else waits on an unavailable computer. "none" lifts the pin.
@@ -4603,7 +4646,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
   }
 
   /** The dispatcher decides about a request (decide_work); the requesters' orchestrators get the reply. */
-  decide(input: { id: string; action?: Decision; note: string; into?: string; session_ids?: string[]; needs?: string[]; blocker?: Omit<WorkBlocker, 'at' | 'by' | 'sha'>; blockers?: Omit<WorkBlocker, 'at' | 'by' | 'sha'>[]; add_blocker?: boolean; drop_leg?: boolean; override_gate?: string; asks?: Ask[]; for?: string; pair_legs?: number; pair_menus?: string; pair_steam?: string; pair_split?: string; pair_allow?: string[]; report?: ReportKind | false; timed?: boolean; window?: boolean; pin?: string }): string {
+  decide(input: { id: string; action?: Decision; note: string; into?: string; session_ids?: string[]; needs?: string[]; blocker?: Omit<WorkBlocker, 'at' | 'by' | 'sha'>; blockers?: Omit<WorkBlocker, 'at' | 'by' | 'sha'>[]; add_blocker?: boolean; drop_leg?: boolean; override_gate?: string; asks?: Ask[]; for?: string; pair_legs?: number; pair_menus?: string; pair_steam?: string; pair_split?: string; pair_allow?: string[]; report?: ReportKind | false; timed?: boolean; window?: boolean; seat?: 'game' | 'agent'; pin?: string }): string {
     let keptBefore: WorkBlocker[] = [];
     const w = this.requireWork(input.id);
     if (w.approval?.state === 'pending') throw new Error(`${w.id} waits for a person to approve it (intake); it is not yours to decide yet`);
@@ -4623,6 +4666,12 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     if (input.window !== undefined) {
       const decided = this.decide({ ...input, window: undefined });
       return `${this.setWindowMark(this.requireWork(input.id), input.window, 'dispatcher', input.note)} ${decided}`.trim();
+    }
+    // w6931: what it needs of a computer, said outright: start_agent places it by this after.
+    if (input.seat !== undefined) {
+      // A refused decision leaves the mark as it was (w4634).
+      const decided = this.decide({ ...input, seat: undefined });
+      return `${this.setNeeds(this.requireWork(input.id), input.seat, 'dispatcher', input.note)} ${decided}`.trim();
     }
     // The one exception to "nothing on an unavailable computer": work that needs exactly that computer, said outright.
     if (input.pin !== undefined) {

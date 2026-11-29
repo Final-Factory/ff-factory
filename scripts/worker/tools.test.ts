@@ -1,0 +1,255 @@
+// w6919: tools.sh, the one tools step join.sh and install.sh both run on a Mac or Linux PC (docs/worker-install.md
+// "The tools"). These run its node placement against a fake tarball in a temp folder: no download, nothing outside it.
+import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { test } from 'node:test';
+import { AGENT_NODE, DAEMON_NODE_FOLDER } from '../../server/agentNodePin.ts';
+import { DAEMON_PYTHON, DAEMON_PYTHON_FOLDER } from '../../server/daemonPythonPin.ts';
+import { DAEMON_GIT_LFS_FOLDER, GIT_LFS } from '../../server/gitLfsPin.ts';
+import { FENCE_READ_ALLOW } from '../../server/daemonReads.ts';
+import { tmpDir } from '../../server/testTmp.ts';
+import { pathWithFirst, pinnedLfsDir, pinnedNode, pinnedNodeDir, placePinnedTools, toolsOnlyRoot } from './unixTools.ts';
+
+const isWin = process.platform === 'win32';
+const TOOLS = path.join(import.meta.dirname, 'tools.sh');
+const V = AGENT_NODE.version;
+
+test('tools.sh pins the same node as the daemon (AGENT_NODE) and the folder Windows uses', () => {
+  const sh = fs.readFileSync(TOOLS, 'utf8');
+  assert.equal(/^FF_NODE_VERSION=(\S+)$/m.exec(sh)?.[1], V, 'tools.sh FF_NODE_VERSION follows server/agentNodePin.ts');
+  assert.equal(DAEMON_NODE_FOLDER, `node-${V}`);
+  for (const a of ['darwin-arm64', 'darwin-x64', 'linux-x64', 'linux-arm64']) assert.match(sh, new RegExp(`node-\\$FF_NODE_VERSION-${a}\\.tar\\.gz [0-9a-f]{64}`), `${a} is pinned by SHA-256`);
+});
+
+/** A tarball like nodejs.org's whose bin/node says `says` to -p and runs everything else on this node. */
+function fakeTarball(dir: string, says: string): { name: string; sha: string } {
+  const name = `node-${V}-fake`;
+  const src = path.join(dir, `src-${says}`);
+  fs.mkdirSync(path.join(src, name, 'bin'), { recursive: true });
+  const node = path.join(src, name, 'bin', 'node');
+  fs.writeFileSync(node, `#!/bin/sh\nif [ "$1" = -p ]; then echo ${says}; exit 0; fi\nexec "${process.execPath}" "$@"\n`);
+  fs.chmodSync(node, 0o755);
+  const base = path.join(dir, `base-${says}`);
+  fs.mkdirSync(base, { recursive: true });
+  const tgz = path.join(base, `${name}.tar.gz`);
+  execFileSync('tar', ['-czf', tgz, '-C', src, name]);
+  return { name: `${name}.tar.gz`, sha: crypto.createHash('sha256').update(fs.readFileSync(tgz)).digest('hex') };
+}
+
+function place(root: string, env: Record<string, string>, fn = 'ff_place_node'): { rc: number; out: string } {
+  const r = spawnSync('bash', ['-c', `set -e; source "$1"; rc=0; ${fn} "$2" || rc=$?; echo "rc=$rc"`, 'x', TOOLS, root], { encoding: 'utf8', env: { ...process.env, ...env } });
+  const out = `${r.stdout}${r.stderr}`;
+  return { rc: Number(/rc=(\d+)/.exec(out)?.[1] ?? -1), out };
+}
+
+test('tools.sh places the pinned node in the root, keeps a right one, replaces a wrong one, and never leaves the root without the old one', { skip: isWin && 'bash: Mac and Linux' }, () => {
+  const tmp = tmpDir('fftools-');
+  const good = fakeTarball(tmp, V);
+  const env = { TMPDIR: tmp, FF_TOOLS_NODE_BASE: path.join(tmp, `base-${V}`), FF_TOOLS_NODE_ASSET: `${good.name} ${good.sha}` };
+  const root = path.join(tmp, 'root');
+  const dir = pinnedNodeDir(root);
+
+  const none = place(root, { ...env, FF_TOOLS_NO_PLACE: '1' });
+  assert.equal(none.rc, 1, none.out);
+  assert.ok(!fs.existsSync(root), 'FF_TOOLS_NO_PLACE places nothing');
+  assert.equal(place(root, { ...env, FF_TOOLS_DRY: '1' }).rc, 1);
+  assert.ok(!fs.existsSync(root), 'a dry run places nothing');
+
+  const first = place(root, env);
+  assert.equal(first.rc, 0, first.out);
+  assert.match(first.out, new RegExp(`Pinned node: ${V} put at`));
+  assert.equal(fs.readFileSync(path.join(dir, '.ff-pinned'), 'utf8').trim(), good.sha);
+  assert.ok(fs.existsSync(path.join(root, 'daemon', 'node-package', good.name)), 'the tarball is kept for a repair with no download');
+  assert.deepEqual(fs.readdirSync(path.join(root, 'daemon')).sort(), ['node-package', DAEMON_NODE_FOLDER].sort(), 'no stage or old copy left');
+  assert.ok(toolsOnlyRoot(root, fs.readdirSync(root)), 'a root holding only the pinned node counts as empty for the first install');
+  assert.deepEqual(pinnedNode(root, () => V), { node: path.join(dir, 'bin', 'node') });
+
+  const again = place(root, env);
+  assert.equal(again.rc, 0, again.out);
+  assert.match(again.out, /\(kept\)/);
+
+  // A copy without the stamp (or another build) is replaced; with the kept tarball, no download is needed.
+  fs.writeFileSync(path.join(dir, '.ff-pinned'), 'other\n');
+  fs.rmSync(path.join(tmp, `base-${V}`), { recursive: true });
+  const fixed = place(root, env);
+  assert.equal(fixed.rc, 0, fixed.out);
+  assert.match(fixed.out, /put at/);
+  assert.equal(fs.readFileSync(path.join(dir, '.ff-pinned'), 'utf8').trim(), good.sha);
+  assert.ok(!fs.readdirSync(path.join(root, 'daemon')).some((n) => n.includes('.old-') || n.endsWith('.part')));
+
+  // A tarball whose SHA-256 is not the pinned one, or a node that says another version: not used, the old copy stays.
+  fs.writeFileSync(path.join(dir, '.ff-pinned'), 'other\n');
+  fs.rmSync(path.join(root, 'daemon', 'node-package'), { recursive: true });
+  const bad = fakeTarball(tmp, 'v1.0.0');
+  const wrongSha = place(root, { ...env, FF_TOOLS_NODE_BASE: path.join(tmp, 'base-v1.0.0'), FF_TOOLS_NODE_ASSET: `${bad.name} ${good.sha}` });
+  assert.equal(wrongSha.rc, 1, wrongSha.out);
+  assert.match(wrongSha.out, /not the pinned/);
+  const wrongVersion = place(root, { ...env, FF_TOOLS_NODE_BASE: path.join(tmp, 'base-v1.0.0'), FF_TOOLS_NODE_ASSET: `${bad.name} ${bad.sha}` });
+  assert.equal(wrongVersion.rc, 1, wrongVersion.out);
+  assert.match(wrongVersion.out, /says v1\.0\.0/);
+  assert.ok(fs.existsSync(path.join(dir, 'bin', 'node')), 'the copy that was there stays');
+  assert.ok(!fs.readdirSync(path.join(root, 'daemon')).some((n) => n.endsWith('.part')), 'no stage left');
+});
+
+test('pinnedNode: the daemon runs on the pinned node only when it is there, stamped and says the pinned version', () => {
+  const root = tmpDir('ffpin-');
+  assert.match(pinnedNode(root, () => V).why!, /no pinned node/);
+  const dir = pinnedNodeDir(root);
+  fs.mkdirSync(path.join(dir, 'bin'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'bin', 'node'), '');
+  assert.match(pinnedNode(root, () => V).why!, /no \.ff-pinned stamp/);
+  fs.writeFileSync(path.join(dir, '.ff-pinned'), 'abc\n');
+  assert.match(pinnedNode(root, () => 'v22.0.0').why!, /says v22\.0\.0, not/);
+  assert.match(pinnedNode(root, () => undefined).why!, /says nothing/);
+  assert.deepEqual(pinnedNode(root, () => V), { node: path.join(dir, 'bin', 'node') });
+});
+
+test('toolsOnlyRoot: only the pinned node, its tarball, a stage or an old copy in daemon/ makes a root still empty', () => {
+  const root = tmpDir('fftoolsonly-');
+  assert.equal(toolsOnlyRoot(root, []), false, 'an empty root is plain empty (rootState says so itself)');
+  fs.mkdirSync(path.join(root, 'daemon', DAEMON_NODE_FOLDER), { recursive: true });
+  fs.mkdirSync(path.join(root, 'daemon', `${DAEMON_NODE_FOLDER}-1700000000.part`));
+  fs.mkdirSync(path.join(root, 'daemon', `${DAEMON_NODE_FOLDER}.old-1700000000`));
+  fs.mkdirSync(path.join(root, 'daemon', 'node-package'));
+  assert.equal(toolsOnlyRoot(root, ['daemon']), true);
+  assert.equal(toolsOnlyRoot(root, ['daemon', 'notes.txt']), false, 'anything else beside it');
+  fs.writeFileSync(path.join(root, 'daemon', 'daemon.json'), '{}');
+  assert.equal(toolsOnlyRoot(root, ['daemon']), false, 'a daemon was installed here');
+});
+
+// w6923: the daemon's Python, python-build-standalone's install_only build, placed the same way.
+test('tools.sh pins the Python Windows pins (DAEMON_PYTHON), by SHA-256 for each Mac and Linux build', () => {
+  const sh = fs.readFileSync(TOOLS, 'utf8');
+  assert.equal(/^FF_PYTHON_VERSION=(\S+)$/m.exec(sh)?.[1], DAEMON_PYTHON.version, 'tools.sh FF_PYTHON_VERSION follows server/daemonPythonPin.ts');
+  assert.equal(DAEMON_PYTHON_FOLDER, `python-${DAEMON_PYTHON.version}`);
+  for (const t of ['aarch64-apple-darwin', 'x86_64-apple-darwin', 'x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu']) {
+    assert.match(sh, new RegExp(`${t}-install_only\\.tar\\.gz [0-9a-f]{64}`), `${t} is pinned by SHA-256`);
+  }
+});
+
+/** A tarball like python-build-standalone's install_only: python/bin/python3, which prints `says` as its version. */
+function fakePython(dir: string, says: string): { name: string; sha: string; base: string } {
+  const src = path.join(dir, `pysrc-${says}`);
+  fs.mkdirSync(path.join(src, 'python', 'bin'), { recursive: true });
+  const py = path.join(src, 'python', 'bin', 'python3');
+  fs.writeFileSync(py, `#!/bin/sh\necho ${says}\n`);
+  fs.chmodSync(py, 0o755);
+  const base = path.join(dir, `pybase-${says}`);
+  fs.mkdirSync(base, { recursive: true });
+  const name = `cpython-${says}-fake-install_only.tar.gz`;
+  execFileSync('tar', ['-czf', path.join(base, name), '-C', src, 'python']);
+  return { name, base, sha: crypto.createHash('sha256').update(fs.readFileSync(path.join(base, name))).digest('hex') };
+}
+
+test('tools.sh places the pinned Python in the root, keeps a right one, and keeps the old one when the new one is wrong', { skip: isWin && 'bash: Mac and Linux' }, () => {
+  const tmp = tmpDir('fftoolspy-');
+  const good = fakePython(tmp, DAEMON_PYTHON.version);
+  const env = { TMPDIR: tmp, FF_TOOLS_PYTHON_BASE: good.base, FF_TOOLS_PYTHON_ASSET: `${good.name} ${good.sha}` };
+  const root = path.join(tmp, 'root');
+  const dir = path.join(root, 'daemon', DAEMON_PYTHON_FOLDER);
+
+  const first = place(root, env, 'ff_place_python');
+  assert.equal(first.rc, 0, first.out);
+  assert.match(first.out, new RegExp(`Pinned Python: ${DAEMON_PYTHON.version} put at`));
+  assert.ok(fs.existsSync(path.join(dir, 'bin', 'python3')));
+  assert.equal(fs.readFileSync(path.join(dir, '.ff-pinned'), 'utf8').trim(), good.sha);
+  assert.deepEqual(fs.readdirSync(path.join(root, 'daemon')).sort(), [DAEMON_PYTHON_FOLDER, 'python-package'].sort());
+  assert.ok(toolsOnlyRoot(root, fs.readdirSync(root)), 'a root holding only the pinned Python counts as empty for the first install');
+  assert.match(place(root, env, 'ff_place_python').out, /\(kept\)/);
+
+  fs.writeFileSync(path.join(dir, '.ff-pinned'), 'other\n');
+  fs.rmSync(path.join(root, 'daemon', 'python-package'), { recursive: true });
+  const bad = fakePython(tmp, '3.9.0');
+  const wrongSha = place(root, { ...env, FF_TOOLS_PYTHON_BASE: bad.base, FF_TOOLS_PYTHON_ASSET: `${bad.name} ${good.sha}` }, 'ff_place_python');
+  assert.equal(wrongSha.rc, 1, wrongSha.out);
+  assert.match(wrongSha.out, /WARNING.*not the pinned/);
+  const wrongVersion = place(root, { ...env, FF_TOOLS_PYTHON_BASE: bad.base, FF_TOOLS_PYTHON_ASSET: `${bad.name} ${bad.sha}` }, 'ff_place_python');
+  assert.equal(wrongVersion.rc, 1, wrongVersion.out);
+  assert.match(wrongVersion.out, /says 3\.9\.0/);
+  assert.ok(fs.existsSync(path.join(dir, 'bin', 'python3')), 'the copy that was there stays');
+
+  // ff_place_pinned (what worker.ts runs) never fails, even when nothing can be placed.
+  const all = place(path.join(tmp, 'root2'), { ...env, FF_TOOLS_NODE_BASE: path.join(tmp, 'nowhere'), FF_TOOLS_NODE_ASSET: 'x.tar.gz 00', FF_TOOLS_PYTHON_BASE: path.join(tmp, 'nowhere') }, 'ff_place_pinned');
+  assert.equal(all.rc, 0, all.out);
+  assert.match(all.out, /WARNING/);
+});
+
+test('placePinnedTools: worker.ts runs tools.sh ff_place_pinned from the checkout it installs, and a failure is only said', () => {
+  const src = tmpDir('ffplace-');
+  const said: string[] = [];
+  const calls: string[][] = [];
+  placePinnedTools(src, '/r', (l) => said.push(l), (c, a) => (calls.push([c, ...a]), { status: 0, stdout: '', stderr: '' }));
+  assert.equal(calls.length, 0, 'a checkout without tools.sh (an older one) is left alone');
+  fs.mkdirSync(path.join(src, 'scripts', 'worker'), { recursive: true });
+  fs.writeFileSync(path.join(src, 'scripts', 'worker', 'tools.sh'), '');
+  placePinnedTools(src, '/r', (l) => said.push(l), (c, a) => (calls.push([c, ...a]), { status: 3, stdout: 'Pinned node: x (kept)\n', stderr: '' }));
+  assert.deepEqual(calls, [['bash', '-c', 'source "$1" && ff_place_pinned "$2"', 'ff-tools', path.join(src, 'scripts', 'worker', 'tools.sh'), '/r']]);
+  assert.equal(said[0], 'Pinned node: x (kept)');
+  assert.match(said[1]!, /WARNING: the pinned tools step \(tools\.sh\) exited 3/);
+});
+
+// w6924: git-lfs, its static release build, placed the same way and put first on PATH.
+test('tools.sh pins git-lfs (GIT_LFS) by SHA-256 for each Mac and Linux build, in a folder the read fence gives back', () => {
+  const sh = fs.readFileSync(TOOLS, 'utf8');
+  assert.equal(/^FF_LFS_VERSION=(\S+)$/m.exec(sh)?.[1], GIT_LFS.version, 'tools.sh FF_LFS_VERSION follows server/gitLfsPin.ts');
+  assert.equal(DAEMON_GIT_LFS_FOLDER, `git-lfs-${GIT_LFS.version}`);
+  for (const a of ['darwin-arm64-$v.zip', 'darwin-amd64-$v.zip', 'linux-amd64-$v.tar.gz', 'linux-arm64-$v.tar.gz']) {
+    assert.match(sh, new RegExp(`git-lfs-${a.replace(/[$.]/g, '\\$&')} [0-9a-f]{64}`), `${a} is pinned by SHA-256`);
+  }
+  assert.ok(FENCE_READ_ALLOW.includes(DAEMON_GIT_LFS_FOLDER), 'workers can read and run it (daemonReads.ts)');
+});
+
+/** An archive like git-lfs's release: git-lfs-<version>/git-lfs, which says `git-lfs/<says> (...)` to `version`. */
+function fakeLfs(dir: string, says: string, zip: boolean): { name: string; sha: string; base: string } {
+  const src = path.join(dir, `lfssrc-${says}-${zip}`);
+  const inner = `git-lfs-${GIT_LFS.version}`;
+  fs.mkdirSync(path.join(src, inner), { recursive: true });
+  const exe = path.join(src, inner, 'git-lfs');
+  fs.writeFileSync(exe, `#!/bin/sh\n[ "$1" = version ] && echo "git-lfs/${says} (GitHub; fake)"\n`);
+  fs.chmodSync(exe, 0o755);
+  const base = path.join(dir, `lfsbase-${says}-${zip}`);
+  fs.mkdirSync(base, { recursive: true });
+  const name = `git-lfs-fake-v${says}.${zip ? 'zip' : 'tar.gz'}`;
+  if (zip) execFileSync('zip', ['-qr', path.join(base, name), inner], { cwd: src });
+  else execFileSync('tar', ['-czf', path.join(base, name), '-C', src, inner]);
+  return { name, base, sha: crypto.createHash('sha256').update(fs.readFileSync(path.join(base, name))).digest('hex') };
+}
+
+const hasZip = spawnSync('zip', ['-v']).status === 0 && spawnSync('unzip', ['-v']).status === 0;
+for (const zip of [true, false]) {
+  test(`tools.sh places the pinned git-lfs from a ${zip ? 'zip (Mac)' : 'tar.gz (Linux)'}, keeps a right one, keeps the old one when the new one is wrong`, { skip: (isWin && 'bash: Mac and Linux') || (zip && !hasZip && 'no zip here') }, () => {
+    const tmp = tmpDir('fftoolslfs-');
+    const good = fakeLfs(tmp, GIT_LFS.version, zip);
+    const env = { TMPDIR: tmp, FF_TOOLS_LFS_BASE: good.base, FF_TOOLS_LFS_ASSET: `${good.name} ${good.sha}` };
+    const root = path.join(tmp, 'root');
+    const dir = path.join(root, 'daemon', DAEMON_GIT_LFS_FOLDER);
+    assert.equal(pinnedLfsDir(root), undefined);
+    const first = place(root, env, 'ff_place_lfs');
+    assert.equal(first.rc, 0, first.out);
+    assert.match(first.out, new RegExp(`Pinned git-lfs: ${GIT_LFS.version} put at`));
+    assert.equal(pinnedLfsDir(root), dir, 'there and stamped: worker.ts puts it first on the PATH');
+    assert.deepEqual(fs.readdirSync(path.join(root, 'daemon')).sort(), [DAEMON_GIT_LFS_FOLDER, 'git-lfs-package'].sort());
+    assert.ok(toolsOnlyRoot(root, fs.readdirSync(root)), 'a root holding only the pinned git-lfs counts as empty for the first install');
+    assert.match(place(root, env, 'ff_place_lfs').out, /\(kept\)/);
+
+    fs.writeFileSync(path.join(dir, '.ff-pinned'), 'other\n');
+    fs.rmSync(path.join(root, 'daemon', 'git-lfs-package'), { recursive: true });
+    const bad = fakeLfs(tmp, '3.0.0', zip);
+    const wrongSha = place(root, { ...env, FF_TOOLS_LFS_BASE: bad.base, FF_TOOLS_LFS_ASSET: `${bad.name} ${good.sha}` }, 'ff_place_lfs');
+    assert.equal(wrongSha.rc, 1, wrongSha.out);
+    assert.match(wrongSha.out, /WARNING.*not the pinned/);
+    const wrongVersion = place(root, { ...env, FF_TOOLS_LFS_BASE: bad.base, FF_TOOLS_LFS_ASSET: `${bad.name} ${bad.sha}` }, 'ff_place_lfs');
+    assert.equal(wrongVersion.rc, 1, wrongVersion.out);
+    assert.match(wrongVersion.out, /says 3\.0\.0/);
+    assert.ok(fs.existsSync(path.join(dir, 'git-lfs')), 'the copy that was there stays');
+  });
+}
+
+test('pathWithFirst: the pinned git-lfs goes first and appears once; with none, the PATH is unchanged', () => {
+  assert.equal(pathWithFirst('/opt/homebrew/bin:/usr/bin', '/r/daemon/git-lfs-3.8.1'), '/r/daemon/git-lfs-3.8.1:/opt/homebrew/bin:/usr/bin');
+  assert.equal(pathWithFirst('/usr/bin:/r/daemon/git-lfs-3.8.1::/bin', '/r/daemon/git-lfs-3.8.1'), '/r/daemon/git-lfs-3.8.1:/usr/bin:/bin', 'an update moves it first');
+  assert.equal(pathWithFirst('/usr/bin:/bin', undefined), '/usr/bin:/bin');
+});

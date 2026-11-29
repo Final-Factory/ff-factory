@@ -284,15 +284,16 @@ export function trustedPython(o: {
   const want = evidencePython(host, platform);
   if (P.isAbsolute(want) && o.root && within(want, o.root, P) && !within(want, o.appDir, P)) return { error: `FF_PYTHON ${want} is in a folder workers can write` };
   const exists = o.exists ?? isFileOnDisk;
-  if (!host.FF_PYTHON && platform === 'win32') {
-    const own = P.join(o.appDir, DAEMON_PYTHON_FOLDER, 'python.exe');
+  if (!host.FF_PYTHON) {
+    // w6899 (Windows), w6923 (Mac and Linux: tools.sh places python-build-standalone's build there).
+    const own = platform === 'win32' ? P.join(o.appDir, DAEMON_PYTHON_FOLDER, 'python.exe') : P.join(o.appDir, DAEMON_PYTHON_FOLDER, 'bin', 'python3');
     if (exists(own)) return { python: own, env };
   }
   const skipped: string[] = [];
   const python = resolveTrusted(want, env[pathKey]!, P, exists, env.PATHEXT ?? host.PATHEXT, skipped, o.there);
   if (!python) {
     const alias = skipped.length ? ` (skipped ${skipped.join(', ')}: a Microsoft Store app execution alias, not a Python)` : '';
-    const own = platform === 'win32' && !host.FF_PYTHON ? `; the daemon's own ${P.join(o.appDir, DAEMON_PYTHON_FOLDER, 'python.exe')} is not there yet, which the next machine update puts there` : '';
+    const own = !host.FF_PYTHON ? `; the daemon's own ${platform === 'win32' ? P.join(o.appDir, DAEMON_PYTHON_FOLDER, 'python.exe') : P.join(o.appDir, DAEMON_PYTHON_FOLDER, 'bin', 'python3')} is not there yet, which the next machine update puts there` : '';
     return { error: `no ${want} on a trusted PATH${alias}${own}` };
   }
   return { python, env };

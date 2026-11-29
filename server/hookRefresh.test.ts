@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { RunnerCensus } from '../machine/benchRunners.ts';
 import { HOOK_DIR, HookRefresh, REFRESH_EVERY_MS, earlierCopy, gitBlobId, hookRefreshMode, insideRoot, rawLogBlobs, readText, wantText, writeTextAtomic, type HookRefreshDeps, type HookSource } from '../machine/hookRefresh.ts';
+import { RunnerOwnership } from '../machine/runnerOwner.ts';
 import { tmpDir } from './testTmp.ts';
 
 /**
@@ -45,6 +46,7 @@ function deps(roots: string[], over: Partial<HookRefreshDeps> = {}): TestDeps {
     census: async (): Promise<RunnerCensus> => ({ listeners: roots.map((root, i) => ({ pid: 100 + i, root, busy: false })), workers: [], leftovers: [] }),
     opsRunner: (root: string) => fs.existsSync(path.join(root, 'ff-ops-runner')),
     owns: () => true,
+    ownershipEnforced: () => true,
     read: readText,
     write: writeTextAtomic,
     log(line: string) {
@@ -143,9 +145,11 @@ test('warn only logs, once; off does nothing; a failed write or source is said o
   assert.match(s.lines[0], /could not be read: fatal.*no copy changed/);
 });
 
-test('hookRefreshMode: warn by default on a real daemon (the lockout rule), off in tests, enforce and off as configured', () => {
+test('hookRefreshMode: enforce by default on a real daemon (w6898), off in tests, warn and off as configured, warn for nonsense', () => {
   assert.equal(hookRefreshMode(false, 'enforce'), 'off');
-  assert.equal(hookRefreshMode(true), 'warn');
+  assert.equal(hookRefreshMode(false), 'off');
+  assert.equal(hookRefreshMode(true), 'enforce');
+  assert.equal(hookRefreshMode(true, 'warn'), 'warn');
   assert.equal(hookRefreshMode(true, 'enforce'), 'enforce');
   assert.equal(hookRefreshMode(true, 'off'), 'off');
   assert.equal(hookRefreshMode(true, 'nonsense'), 'warn');
@@ -213,4 +217,27 @@ test('writeTextAtomic: renames over the old file keeping its mode, and leaves no
   fs.writeFileSync(path.join(dir, 'x'), '');
   assert.throws(() => writeTextAtomic(dir, 'new\n', false));
   assert.deepEqual(fs.readdirSync(base).sort(), ['bench_queue.py', 'ci_runner_hook.sh']);
+});
+
+test('w6898: enforce writes nothing while runner ownership is warn-only, says so once, and writes once it is enforced', async () => {
+  const base = tmpDir('hookrefresh');
+  const stale = runner(base, 'r1', { 'bench_queue.py': OLD, 'ci_runner_hook.sh': wantText('x.sh', HOOK) });
+  let enforced = false;
+  const d = deps([stale], { ownershipEnforced: () => enforced });
+  const r = new HookRefresh(d);
+  assert.equal((await r.tick()).length, 1);
+  await r.tick(true);
+  assert.equal(fs.readFileSync(path.join(stale, HOOK_DIR, 'bench_queue.py'), 'utf8'), OLD);
+  assert.equal(d.lines.length, 1);
+  assert.match(d.lines[0], /would refresh .*bench_queue\.py.*runner ownership is warn-only here/);
+  enforced = true;
+  assert.equal((await r.tick(true)).length, 1);
+  assert.equal(fs.readFileSync(path.join(stale, HOOK_DIR, 'bench_queue.py'), 'utf8'), src()['bench_queue.py'].text);
+  assert.match(d.lines[1], /refreshed from the game repo's origin\/master/);
+});
+
+test('w6898: RunnerOwnership.enforcing says whether another instance\'s runner is answered as not owned', () => {
+  const rule = { workerRoot: tmpDir('owner'), platform: process.platform, listed: [], mainInstall: true };
+  assert.equal(new RunnerOwnership(rule, () => {}).enforcing, false);
+  assert.equal(new RunnerOwnership(rule, () => {}, { enforce: true }).enforcing, true);
 });

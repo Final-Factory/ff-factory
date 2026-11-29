@@ -5,6 +5,7 @@ import { FLAG_LABEL, questionFor, WORK_OPEN, type OpenAsk, type SessionInfo, typ
 import { asksWhatItAsks } from './waitSummary.ts';
 import { handUpCardOf, type WorkLive } from './workState.ts';
 import { onRequest } from './blockers.ts';
+import { cardParts, type CardPart } from './questionCard.ts';
 
 const OPEN = new Set<string>(WORK_OPEN);
 
@@ -293,7 +294,7 @@ export function ownerAnswersFor(
 export type OnYouItem =
   | { kind: 'permission'; key: string; at: string; holds: true; sessionId: string; requestId: string }
   | { kind: 'delegation'; key: string; at: string; holds: true; delegationId: string }
-  | { kind: 'wait'; key: string; at: string; holds: boolean; item: WaitingItem }
+  | { kind: 'wait'; key: string; at: string; holds: boolean; item: WaitingItem; part?: CardPart }
   | { kind: 'ask'; key: string; at: string; holds: boolean; item: AskItem };
 
 export interface OnYouInput {
@@ -374,7 +375,10 @@ export function onYou(input: OnYouInput): OnYou {
     if (i.ask === 'check' && workers.some((s) => prompted.has(s.id)) && !(i.w.needsYou && !i.w.needsYou.answered)) continue;
     // A request its card asks the viewer's orchestrator's question about (w6813) counts as theirs, but keeps its own `mine`:
     // its card answers as the Waiting on input tab always did (for its owner, or not at all).
-    cards.push({ kind: 'wait', key: `w:${i.w.id}`, at: i.since, holds: holdsWorker(i.w, sessions), item: i });
+    // w6925: a wait of several questions is a card per question, each counted, each with its own buttons.
+    const parts = i.ask === 'approve' ? [] : cardParts(i.w);
+    if (parts.length) for (const part of parts) cards.push({ kind: 'wait', key: `w:${i.w.id}:q${part.index + 1}`, at: i.since, holds: holdsWorker(i.w, sessions), item: i, part });
+    else cards.push({ kind: 'wait', key: `w:${i.w.id}`, at: i.since, holds: holdsWorker(i.w, sessions), item: i });
   }
   for (const a of asks) cards.push({ kind: 'ask', key: `a:${a.sessionId}:${a.a.seq}`, at: a.a.at, holds: holdsWorker(a.w, sessions), item: a });
   const perms = items.filter((i) => i.kind === 'permission').sort((x, y) => x.at.localeCompare(y.at));

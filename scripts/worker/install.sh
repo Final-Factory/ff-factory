@@ -26,6 +26,7 @@
 # --long-runs off|warn|on (w6367) sets the long-run route (machine/longRuns.ts) that starts a sanctioned long run (the nightly) outside its worker's agent host: on starts it, warn (the default) logs and refuses, off refuses;
 # --live-run-guard off|warn (w6378) sets whether the daemon logs a WARNING when a sandbox trim, release or delete would hit a sandbox where a run of its worker still lives (warn, the default) or looks at nothing (off);
 # --editor-git-packages off|warn|on (w6412) sets how a sandbox editor gets a git package its Packages/manifest.json names that Library/PackageCache lacks (machine/gitPackages.ts): warn (the default) only names the missing packages, on also fetches each into a mirror under <root>/cache-medium/git-packages with the daemon's own git and credential, off looks at nothing (the way back); takes effect at the editor's next start;
+# --helper-heal off|warn|on (w6913) sets daemon.json helperHeal, the helper baseline report (Windows only; accepted here so one update command line serves every OS);
 # --slot-fence off|warn|on (w5616) sets the per-slot write and signal fence on macOS and Linux (docs/worker-fence.md "Per-slot fence"): warn logs each change in the root folders the per-slot fence would close to every sandbox worker, whoever made it, and refuses nothing, on is the enforcing fence (not built yet: the daemon runs it as warn), off (the default) stops the watch;
 # --editor-tmpdir on|off (macOS and Linux, w5833) gives each sandbox's Unity editor its own temp folder under the root;
 # --path-fence on|off|warn (macOS and Linux, w5863) sets the watch of the unity-slot shims folder on every agent's PATH (off stops it);
@@ -37,9 +38,14 @@
 #   bash -c "$(curl -fsSL https://raw.githubusercontent.com/Final-Factory/ff-factory/<commit>/scripts/worker/install.sh)" -- --update --ref <commit> --root DIR
 # --tools instead of --update publishes the latest agent tools (final-factory-agents' plugins) for Claude Code here and
 # changes nothing else (w1476, docs/worker-install.md "The agent tools"); the portal runs it after every verified deploy.
+# --reinstall instead of --update makes the install there again in place (w6919, docs/worker-install.md "Reinstalling"),
+# keeping daemon.json's settings, the credential, the clone, nightly, tmp and scratch; a failed one puts the old install back.
+#
+# Every install, update and reinstall runs the same tools step first (scripts/worker/tools.sh, w6919, docs/worker-install.md
+# "The tools"): the pinned node into <root>/daemon/node-<version>, git, git-lfs and Claude Code checked. join.sh runs it too.
 set -euo pipefail
 
-ROOT="" PORTAL="" MAXSB="" MAXAG="" MAXU="" SLOTS=8 SERVICE="" INSTANCE="" SOURCE="" REF=main CREDFILE="" EXTRA="" REPO=https://github.com/Final-Factory/FinalFactory.git NOUNITY="" UPDATE=0 TOOLS=0 DREF=""
+ROOT="" PORTAL="" MAXSB="" MAXAG="" MAXU="" SLOTS=8 SERVICE="" INSTANCE="" SOURCE="" REF=main CREDFILE="" EXTRA="" REPO=https://github.com/Final-Factory/FinalFactory.git NOUNITY="" UPDATE=0 TOOLS=0 REINSTALL=0 DREF=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --root) ROOT=$2; shift 2 ;;
@@ -72,6 +78,7 @@ while [ $# -gt 0 ]; do
     --live-run-guard) case "${2:-}" in off|warn) LRGUARD=$2 ;; *) echo "--live-run-guard is off or warn, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --editor-git-packages) case "${2:-}" in off|warn|on) EDGITPKG=$2 ;; *) echo "--editor-git-packages is off, warn or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --slot-fence) case "${2:-}" in off|warn|on) SLOTFENCE=$2 ;; *) echo "--slot-fence is off, warn or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
+    --helper-heal) case "${2:-}" in off|warn|on) HELPERHEAL=$2 ;; *) echo "--helper-heal is off, warn or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --editor-tmpdir) case "${2:-}" in on|off) ETMP=$2 ;; *) echo "--editor-tmpdir is on or off, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --path-fence) case "${2:-}" in on|off|warn) PFENCE=$2 ;; *) echo "--path-fence is on, warn or off, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --daemon-tmpdir) case "${2:-}" in on|off) DTMP=$2 ;; *) echo "--daemon-tmpdir is on or off, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
@@ -79,6 +86,7 @@ while [ $# -gt 0 ]; do
     --credential-file) CREDFILE=$2; shift 2 ;;
     --update) UPDATE=1; shift ;;
     --tools) TOOLS=1; shift ;;
+    --reinstall) REINSTALL=1; shift ;;
     --daemon-ref) DREF=$2; shift 2 ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
   esac
@@ -96,10 +104,10 @@ LINUX=0; [ "$(uname -s)" = Linux ] && LINUX=1
 export PATH
 [ "$(id -u)" = 0 ] && { echo "Run this as yourself, not with sudo." >&2; exit 2; }
 
-if [ "$UPDATE" = 1 ] || [ "$TOOLS" = 1 ]; then
+if [ "$UPDATE" = 1 ] || [ "$TOOLS" = 1 ] || [ "$REINSTALL" = 1 ]; then
   # An update asks nothing (an ssh session has no terminal): the install that is there says everything else.
-  [ -n "$ROOT" ] || { echo "--update and --tools need --root DIR (the root of the install to update)." >&2; exit 2; }
-  [ -f "$ROOT/root.json" ] || { echo "$ROOT holds no worker install (no root.json): install it first, without --update or --tools." >&2; exit 2; }
+  [ -n "$ROOT" ] || { echo "--update, --reinstall and --tools need --root DIR (the root of the install to update)." >&2; exit 2; }
+  [ -f "$ROOT/root.json" ] || { echo "$ROOT holds no worker install (no root.json): install it first, without --update, --reinstall or --tools." >&2; exit 2; }
 else
 echo "FF Factory worker install. Everything this machine's worker uses goes in one folder (the root)."
 [ -n "$ROOT" ] || ROOT=$(ask "Root folder (any empty or new folder with 200+ GB free, e.g. $([ "$LINUX" = 1 ] && echo "$HOME/ffw" || echo /Users/Shared/ffw))" "")
@@ -113,27 +121,13 @@ if [ -n "$CREDFILE" ]; then CRED=$(head -n1 "$CREDFILE"); else read -r -s -p "Ma
 [ -n "$ROOT" ] && [ -n "$PORTAL" ] && [ -n "$CRED" ] || { echo "The root, the portal URL and the credential are all needed." >&2; exit 2; }
 fi
 
-# The tools this script itself needs: node 22.6+ that runs TypeScript, and git 2.48+ (the rest is checked by worker.ts).
-NODE="" ; BEST=0
-TSCHECK=$(mktemp -d); printf 'const a: number = 1;\n' >"$TSCHECK/t.ts"
-for n in $(command -v -a node 2>/dev/null) /opt/homebrew/bin/node /usr/local/bin/node "$HOME"/.local/node/bin/node "$HOME"/.nvm/versions/node/*/bin/node; do
-  [ -x "$n" ] || continue
-  v=$("$n" -p 'process.versions.node' 2>/dev/null) || continue
-  # Ubuntu's nodejs is built without TypeScript (ERR_NO_TYPESCRIPT): a node that cannot run the daemon does not count.
-  "$n" --experimental-strip-types --disable-warning=ExperimentalWarning "$TSCHECK/t.ts" >/dev/null 2>&1 || continue
-  num=$(echo "$v" | awk -F. '{printf "%d%03d", $1, $2}')
-  if [ "$num" -gt "$BEST" ]; then NODE=$n; BEST=$num; fi
-done
-rm -rf "$TSCHECK"
+# git 2.48+ first: it fetches the installer's own code. The rest (node above all) is the tools step below, once the code is here.
 offer() { echo "$1 is needed. Install it with: $2   then run this installer again." >&2; exit 2; }
+GITV=$(git --version 2>/dev/null | awk '{print $3}' | awk -F. '{printf "%d%03d", $1, $2}')
 if [ "$LINUX" = 1 ]; then
-  [ "$BEST" -ge 22006 ] || offer "Node.js 22.6 or newer that runs TypeScript (Ubuntu's nodejs package does not)" "the Linux x64 build from https://nodejs.org unpacked into ~/.local/node"
-  GITV=$(git --version 2>/dev/null | awk '{print $3}' | awk -F. '{printf "%d%03d", $1, $2}')
   [ "${GITV:-0}" -ge 2048 ] || offer "git 2.48 or newer (found: $(git --version 2>/dev/null || echo none))" "sudo apt install git (older Ubuntus: sudo add-apt-repository ppa:git-core/ppa first)"
 else
-[ "$BEST" -ge 22006 ] || offer "Node.js 22.6 or newer" "brew install node"
-GITV=$(git --version 2>/dev/null | awk '{print $3}' | awk -F. '{printf "%d%03d", $1, $2}')
-[ "${GITV:-0}" -ge 2048 ] || offer "git 2.48 or newer (found: $(git --version 2>/dev/null || echo none))" "brew install git"
+  [ "${GITV:-0}" -ge 2048 ] || offer "git 2.48 or newer (found: $(git --version 2>/dev/null || echo none))" "brew install git"
 fi
 
 # --ref is a branch, or a full commit id (w5516: what the portal's rollout and its join scripts pass, the commit it verified
@@ -173,8 +167,50 @@ if [ "$PINNED" = 1 ]; then
   [ -n "$DREF" ] || DREF=$REF
 fi
 
+# The tools step (w6919, scripts/worker/tools.sh): the pinned node into the root, git, git-lfs and Claude Code checked.
+# --tools only reads (the pinned node when it is right, else the computer's own) and places nothing; a fresh install places
+# the node only in a root that is new, empty or this installer's (a folder of other files is refused by worker.ts as before).
+NODE=""
+if [ -f "$SOURCE/scripts/worker/tools.sh" ]; then
+  # shellcheck source-path=SCRIPTDIR source=tools.sh
+  . "$SOURCE/scripts/worker/tools.sh"
+  NOPLACE=0
+  if [ "$TOOLS" = 1 ]; then NOPLACE=1
+  elif [ -d "$ROOT" ] && [ ! -f "$ROOT/root.json" ]; then
+    for e in "$ROOT"/* "$ROOT"/.[!.]*; do if [ -e "$e" ] && [ "${e##*/}" != daemon ]; then NOPLACE=1; fi; done
+  fi
+  TRC=0
+  FF_TOOLS_NO_PLACE=$NOPLACE ff_tools "$ROOT" || TRC=$?
+  if [ "$TRC" = 1 ]; then echo "The tools step found node or git missing (above): nothing was changed." >&2; exit 2; fi
+  NODE=$FF_NODE
+else
+  # An installer checkout from before w6919 (--source): its own search, the newest node 22.6+ that runs TypeScript.
+  TSCHECK=$(mktemp -d); printf 'const a: number = 1;\n' >"$TSCHECK/t.ts"
+  BEST=0
+  for n in $(command -v -a node 2>/dev/null) /opt/homebrew/bin/node /usr/local/bin/node "$HOME"/.local/node/bin/node "$HOME"/.nvm/versions/node/*/bin/node; do
+    [ -x "$n" ] || continue
+    v=$("$n" -p 'process.versions.node' 2>/dev/null) || continue
+    "$n" --experimental-strip-types --disable-warning=ExperimentalWarning "$TSCHECK/t.ts" >/dev/null 2>&1 || continue
+    num=$(echo "$v" | awk -F. '{printf "%d%03d", $1, $2}')
+    if [ "$num" -gt "$BEST" ]; then NODE=$n; BEST=$num; fi
+  done
+  rm -rf "$TSCHECK"
+fi
+[ -n "$NODE" ] || offer "Node.js 22.6 or newer that runs TypeScript (Ubuntu's nodejs package does not)" "$([ "$LINUX" = 1 ] && echo 'the Linux build from https://nodejs.org unpacked into ~/.local/node' || echo 'brew install node')"
+BEST=$("$NODE" -p 'process.versions.node' | awk -F. '{printf "%d%03d", $1, $2}')
+[ "$BEST" -ge 22006 ] || offer "Node.js 22.6 or newer (found $("$NODE" -p 'process.versions.node'))" "$([ "$LINUX" = 1 ] && echo 'the Linux build from https://nodejs.org unpacked into ~/.local/node' || echo 'brew install node')"
+
 FLAGS=(--disable-warning=ExperimentalWarning)
 [ "$BEST" -ge 23006 ] || FLAGS=(--experimental-strip-types "${FLAGS[@]}")
+if [ "$REINSTALL" = 1 ]; then
+  # The install made again in place (w6919): every setting and the credential come from the install, as for an update.
+  RARGS=(reinstall --root "$ROOT")
+  [ -z "$MAXSB" ] || RARGS+=(--max-sandboxes "$MAXSB")
+  [ -z "$MAXAG" ] || RARGS+=(--max-agents-per-sandbox "$MAXAG")
+  [ -z "$MAXU" ] || RARGS+=(--max-unity "$MAXU")
+  "$NODE" "${FLAGS[@]}" "$SOURCE/scripts/worker/worker.ts" "${RARGS[@]}" </dev/null
+  exit $?
+fi
 if [ "$TOOLS" = 1 ]; then
   # The latest agent tools (final-factory-agents' plugins) for Claude Code on this machine (w1476): stops nothing.
   "$NODE" "${FLAGS[@]}" "$SOURCE/scripts/worker/worker.ts" tools --root "$ROOT" </dev/null
@@ -197,6 +233,7 @@ if [ "$UPDATE" = 1 ]; then
   [ -z "${LRGUARD:-}" ] || UARGS+=(--live-run-guard "$LRGUARD")
   [ -z "${EDGITPKG:-}" ] || UARGS+=(--editor-git-packages "$EDGITPKG")
   [ -z "${SLOTFENCE:-}" ] || UARGS+=(--slot-fence "$SLOTFENCE")
+  [ -z "${HELPERHEAL:-}" ] || UARGS+=(--helper-heal "$HELPERHEAL")
   [ -z "${ETMP:-}" ] || UARGS+=(--editor-tmpdir "$ETMP")
   [ -z "${PFENCE:-}" ] || UARGS+=(--path-fence "$PFENCE")
   [ -z "${MFOLDERS:-}" ] || UARGS+=(--medium-agent-folders "$MFOLDERS")

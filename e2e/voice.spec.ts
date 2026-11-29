@@ -136,7 +136,8 @@ test('a question card has the chat mic: the words land in its answer box for rev
   await patchWork(page.request, id, { status: 'question', question: { text: 'Which save comes first?', at: new Date().toISOString(), asks } });
   await page.goto('/#/dispatcher/waiting');
   const card = page.getByTestId(`wait-${id}`);
-  await expect(card.getByTestId('qc-progress')).toContainText('Question 1 of 2');
+  // w6925: each question is a card of its own.
+  await expect(card.getByTestId('qc-part')).toContainText('Question 1 of 2');
 
   const mic = card.getByRole('button', { name: 'Dictate' });
   const box = card.getByLabel('Or type your own answer');
@@ -157,21 +158,24 @@ test('a question card has the chat mic: the words land in its answer box for rev
   await expect(card.getByTestId('qc-question')).toContainText('Which save comes first');
   if (process.env.QC_SHOTS) await card.screenshot({ path: `${process.env.QC_SHOTS}/card-dictated-${isMobile(page) ? 'narrow' : 'desktop'}.png` });
   await card.getByTestId('qc-send').click();
-  // Next question: the box is empty again and the mic is still there.
-  await expect(card.getByTestId('qc-progress')).toContainText('Question 2 of 2');
-  await expect(box).toHaveValue('');
-  await expect(card.getByRole('button', { name: 'Dictate' })).toBeVisible();
+  // The second question's own card: an empty box and the mic.
+  const card2 = page.getByTestId(`wait-${id}-q2`);
+  const box2 = card2.getByLabel('Or type your own answer');
+  const bar2 = card2.locator('.dictation-bar');
+  await expect(card2.getByTestId('qc-part')).toContainText('Question 2 of 2');
+  await expect(box2).toHaveValue('');
+  await expect(card2.getByRole('button', { name: 'Dictate' })).toBeVisible();
   // The last question, as in Ben's screenshot: listening, then the transcript waiting under Send.
-  const shot = (name: string) => (process.env.QC_SHOTS ? card.screenshot({ path: `${process.env.QC_SHOTS}/${name}-${isMobile(page) ? 'narrow' : 'desktop'}.png` }) : undefined);
-  await card.getByRole('button', { name: 'Dictate' }).click();
-  await expect(bar.locator('.dictation-interim')).toHaveText('Listening…');
+  const shot = (name: string) => (process.env.QC_SHOTS ? card2.screenshot({ path: `${process.env.QC_SHOTS}/${name}-${isMobile(page) ? 'narrow' : 'desktop'}.png` }) : undefined);
+  await card2.getByRole('button', { name: 'Dictate' }).click();
+  await expect(bar2.locator('.dictation-interim')).toHaveText('Listening…');
   await shot('q2-listening');
   await say(page, `use the second one because it matches the load menu, and tell the player why ${tag}`);
-  await bar.getByRole('button', { name: 'Done' }).click();
-  await expect(box).toHaveValue(`use the second one because it matches the load menu, and tell the player why ${tag}`);
-  await expect(card.getByTestId('qc-send')).toHaveText('Send');
+  await bar2.getByRole('button', { name: 'Done' }).click();
+  await expect(box2).toHaveValue(`use the second one because it matches the load menu, and tell the player why ${tag}`);
+  await expect(card2.getByTestId('qc-send')).toHaveText('Send');
   // What was dictated shows whole, for review: the box grew instead of cutting the second line off.
-  expect(await box.evaluate((el) => el.scrollHeight <= el.clientHeight)).toBe(true);
+  expect(await box2.evaluate((el) => el.scrollHeight <= el.clientHeight)).toBe(true);
   await shot('q2-dictated');
 });
 

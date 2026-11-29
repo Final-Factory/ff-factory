@@ -183,6 +183,22 @@ test('w6899: a Microsoft Store app execution alias never wins the lookup, and th
   );
 });
 
+test('w6923: on a Mac or Linux PC the daemon\'s own pinned python (bin/python3, tools.sh) comes before the PATH; FF_PYTHON still wins', () => {
+  const own = '/ffw/daemon/python-3.13.17/bin/python3';
+  const has = new Set([own, '/usr/bin/python3', '/opt/mine/python3']);
+  for (const platform of ['darwin', 'linux'] as NodeJS.Platform[]) {
+    const base = { workerEnv: { PATH: '/usr/bin' }, root: '/ffw', appDir: '/ffw/daemon', platform, exists: (p: string) => has.has(p) };
+    assert.deepEqual(trustedPython({ ...base, host: {} }), { python: own, env: { PATH: '/usr/bin' } });
+    const pinned = trustedPython({ ...base, host: { FF_PYTHON: '/opt/mine/python3' } });
+    assert.equal('python' in pinned && pinned.python, '/opt/mine/python3');
+  }
+  has.delete(own);
+  const fallback = trustedPython({ workerEnv: { PATH: '/usr/bin' }, host: {}, root: '/ffw', appDir: '/ffw/daemon', platform: 'linux', exists: (p) => has.has(p) });
+  assert.equal('python' in fallback && fallback.python, '/usr/bin/python3', 'a machine with no pinned python yet keeps its PATH python3');
+  const none = trustedPython({ workerEnv: { PATH: '/usr/bin' }, host: {}, root: '/ffw', appDir: '/ffw/daemon', platform: 'darwin', exists: () => false });
+  assert.equal('error' in none && none.error, "no python3 on a trusted PATH; the daemon's own /ffw/daemon/python-3.13.17/bin/python3 is not there yet, which the next machine update puts there");
+});
+
 test('w6899: on Windows the daemon\'s own pinned python comes before the PATH; FF_PYTHON still wins, and other platforms keep the PATH', () => {
   const own = 'F:\\ffw\\daemon\\python-3.13.17\\python.exe';
   const has = new Set([own, 'C:\\Python310\\python.exe', 'C:\\Mine\\python.exe']);

@@ -17,7 +17,7 @@ import { cloneRepo, credentialId, daemonJson, mergePath, planUpdate, plistPathOf
 import { slotsPointer } from '../machine/unitySlots.ts';
 import { tmpDir } from '../server/testTmp.ts';
 import { adminFromProbe, authorizeIn, authorizedKeysFile, fetchPortalKey, inAdministrators, keyBlob, parseKeyscan, registerSsh, revokeIn, tailnetNameOf, withAuthorizedKey, withoutAuthorizedKey } from './worker/portalSsh.ts';
-import { applyDaemonTmpdirSetting, daemonTmpdirFlag, applyToolsDiskLock, toolsDiskLockFlag, applyWinCiFirst, winCiFirstFlag, applyRunnerPriority, runnerPriorityFlag, applyHostRestage, hostRestageFlag, applyLongRuns, longRunsFlag, applyLiveRunGuard, liveRunGuardFlag, applyReadLog, applySlotFence, readLogFlag, slotFenceFlag, applyEditorGitPackages, editorGitPackagesFlag, applyEditorTmpdir, applyMediumAgentFolders, applyPathFence, applyStoreLock, applySharedLock, applyTranscriptLock, applyWorkerCaps, applyWorkerFence, dropStaleSlotsNote, cloneEnv, keepRepoAuth, repoIsPrivate, rootState, devDriveFailure, editorTmpdirFlag, exec, main, manifestFor, mediumAgentFoldersFlag, pathFenceFlag, runElevatedSteps, storeLockFlag, sharedLockFlag, transcriptLockFlag, workerCapsFlag, workerFenceFlag, workerFenceLine } from './worker/worker.ts';
+import { applyDaemonTmpdirSetting, daemonTmpdirFlag, applyToolsDiskLock, toolsDiskLockFlag, applyWinCiFirst, winCiFirstFlag, applyRunnerPriority, runnerPriorityFlag, applyHostRestage, hostRestageFlag, applyLongRuns, longRunsFlag, applyLiveRunGuard, liveRunGuardFlag, applyReadLog, applySlotFence, applyHelperHeal, helperHealFlag, readLogFlag, slotFenceFlag, applyEditorGitPackages, editorGitPackagesFlag, applyEditorTmpdir, applyMediumAgentFolders, applyPathFence, applyStoreLock, applySharedLock, applyTranscriptLock, applyWorkerCaps, applyWorkerFence, dropStaleSlotsNote, cloneEnv, keepRepoAuth, repoIsPrivate, rootState, devDriveFailure, editorTmpdirFlag, exec, main, manifestFor, mediumAgentFoldersFlag, pathFenceFlag, runElevatedSteps, storeLockFlag, sharedLockFlag, transcriptLockFlag, workerCapsFlag, workerFenceFlag, workerFenceLine } from './worker/worker.ts';
 
 const TOKEN = `ffm_lothdesktop_${'A'.repeat(43)}`;
 const OPTS = { root: 'D:\\work\\ffw', portalUrl: 'https://portal.example', maxSandboxes: 3, maxAgentsPerSandbox: 2, maxUnity: 2 };
@@ -1285,6 +1285,23 @@ test('w5616: worker update --slot-fence writes slotFence to daemon.json on every
   for (const bad of ['yes', 'WARN', 'enforce', '']) assert.throws(() => slotFenceFlag(bad), /--slot-fence is off, warn or on/);
 });
 
+test('w6913: worker update --helper-heal writes helperHeal to daemon.json on every OS; unset carries it; anything but off, warn or on is refused', () => {
+  const root = path.join(os.tmpdir(), `ffw-update-hh-${process.pid}`);
+  const l = layoutOf(root);
+  const written = (config: Record<string, unknown>, f: { helperHeal?: 'off' | 'warn' | 'on' }, platform: NodeJS.Platform = 'win32') => daemonJson(planUpdate(root, BEAST_ROOT, config, BEAST_TOKEN, f, platform), l, 'beast', undefined);
+  assert.equal('helperHeal' in written(BEAST_CONFIG, {}), false, 'no key unless asked (absent: warn)');
+  for (const p of ['win32', 'linux', 'darwin'] as const) for (const m of ['off', 'warn', 'on'] as const) assert.equal(written(BEAST_CONFIG, { helperHeal: m }, p).helperHeal, m, `${p} ${m}`);
+  const had = { ...BEAST_CONFIG, helperHeal: 'off' };
+  assert.equal(written(had, {}).helperHeal, 'off', 'unset carries it');
+  assert.equal(written(had, { helperHeal: 'warn' }).helperHeal, 'warn', 'the way back replaces it');
+  const cfg = { a: 1 };
+  assert.equal(applyHelperHeal(cfg, undefined), cfg, 'unset: the very config');
+  assert.deepEqual(applyHelperHeal(cfg, 'on'), { a: 1, helperHeal: 'on' });
+  assert.equal(helperHealFlag(undefined), undefined);
+  for (const m of ['off', 'warn', 'on']) assert.equal(helperHealFlag(m), m);
+  for (const bad of ['yes', 'WARN', 'enforce', '']) assert.throws(() => helperHealFlag(bad), /--helper-heal is off, warn or on/);
+});
+
 test('w6000: worker update --daemon-tmpdir writes daemonTmpdir to daemon.json on every OS; unset carries it; anything but on or off is refused', () => {
   const root = path.join(os.tmpdir(), `ffw-update-dtmp-${process.pid}`);
   const l = layoutOf(root);
@@ -1301,4 +1318,29 @@ test('w6000: worker update --daemon-tmpdir writes daemonTmpdir to daemon.json on
   assert.equal(daemonTmpdirFlag('off'), 'off');
   assert.throws(() => daemonTmpdirFlag('yes'), /--daemon-tmpdir is on or off/);
   assert.throws(() => daemonTmpdirFlag(''), /--daemon-tmpdir is on or off/);
+});
+
+test('w6919: a failed portal-key fetch is recorded in root.json, and the next install or update tries again', async () => {
+  const { keyPending } = await import('./worker/worker.ts');
+  const now = '2026-11-28T00:00:00Z';
+  const failed = keyPending(undefined, { skip: 'the portal did not answer', failed: true }, false, now);
+  assert.deepEqual(failed, { at: now, error: 'the portal did not answer' });
+  assert.equal(keyPending(failed, { skip: 'the portal did not answer', failed: true }, true, now), undefined, '--no-ssh asks for no key');
+  assert.equal(keyPending(undefined, { skip: 'no sshd here' }, false, now), undefined, 'a skip that is not a failure records nothing');
+  assert.equal(keyPending(failed, { file: '/Users/u/.ssh/authorized_keys' }, false, now), failed, 'the install step deletes it once the key is placed');
+  const root = path.join(os.tmpdir(), `ffw-keypending-${process.pid}`);
+  assert.equal(planUpdate(root, BEAST_ROOT, BEAST_CONFIG, BEAST_TOKEN, {}).ssh, false, 'no key, none pending: none asked');
+  assert.equal(planUpdate(root, { ...BEAST_ROOT, portalKeyPending: failed }, BEAST_CONFIG, BEAST_TOKEN, {}).ssh, true, 'a pending key: the update fetches it again');
+  assert.equal(planUpdate(root, { ...BEAST_ROOT, portalKeyPending: failed }, BEAST_CONFIG, BEAST_TOKEN, { ssh: false }).ssh, false, '--no-ssh still wins');
+  const m = manifestFor({ ...BEAST_ROOT, portalKeyPending: failed }, planUpdate(root, BEAST_ROOT, BEAST_CONFIG, BEAST_TOKEN, {}), 'beast', root, now);
+  assert.deepEqual(m.portalKeyPending, failed, 'an update keeps the record until the key is placed');
+});
+
+test('w6919: a Mac or Linux root holding only the pinned node tools.sh placed is still empty for the first install', { skip: process.platform === 'win32' && 'the pinned node is placed by tools.sh on Mac and Linux' }, () => {
+  const root = tmpDir('ffw-toolsonly-');
+  fs.mkdirSync(path.join(root, 'daemon', 'node-v24.22.1', 'bin'), { recursive: true });
+  fs.mkdirSync(path.join(root, 'daemon', 'node-package'));
+  assert.equal(rootState(root), 'empty');
+  fs.writeFileSync(path.join(root, 'notes.txt'), '');
+  assert.notEqual(rootState(root), 'empty');
 });

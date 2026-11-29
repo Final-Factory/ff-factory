@@ -1,5 +1,6 @@
 import { newCost, timedCost, type Cost } from './placeCost.ts';
 import { baselineDrift, daemonNodePinLine, driftLine, portalSettings } from '../shared/machineBaseline.ts';
+import { helperBaselineLine } from '../machine/helperBaseline.ts';
 import { deployLead, deployStayNote, deployWaitLine } from './deployResume.ts';
 import { describePortalPin } from '../machine/portalPin.ts';
 import { crashHoldMark } from './crashHolds.ts';
@@ -60,6 +61,7 @@ import { OWNER_ONLY_KEYS, SETTABLE_KEYS, readBackSetting, setAppConfig } from '.
 import { bus, type Store } from './store.ts';
 import { branchProblem, slugify, withBaseRepoLock } from './sandboxes.ts';
 import { gameSandboxes, isLight, lightFolders, lightUseText } from '../shared/sandboxKind.ts';
+import { agentInGameSandbox, gameInLightFolder, needsHow } from './seatRules.ts';
 import { MAIN_CLONE_NO_AGENTS, agentCap, machineDir, noPlayersOf, parseSandboxRef, poolSettingsOf, sameCommit, timedPlacementRefusalOf } from './machines.ts';
 import { JOIN_TTL_MINUTES } from './machineJoin.ts';
 import { searchTranscripts } from './search.ts';
@@ -281,7 +283,7 @@ const LIST_REPORTS_TOOL = "List the reports (docs/reports.md), newest first: the
 
 /** read_work's description (w642, docs/orchestrators.md "Workers read the ledger"). */
 /** The waiting_on_person tool's text (w691), for workers; docs/orchestrators.md, "Waiting, Queued, Blocked". */
-const WAITING_ON_PERSON_TOOL = `Say that only a person can move you on: they must reboot or log in to a computer, decide, approve, hand over a secret, plug something in. Never for a computer (w2147): a wait whose only ask is to bring a computer online, wake or unpause one, pick one, or allow one that is allowed is refused, since capacity waits Queued (timed_run, timed_place and request_pair queue by themselves). who: their name; what: what they must do; about: what the request is, in one plain line for someone who has read nothing about it; questions: what their card on the dashboard asks: one question per decision in a plain sentence, 2 to 4 full-sentence answers with your pick marked recommended and each answer saying what it does and costs, stills and clips as previews (publish_review them first: a path on your machine shows on no card; a request with review media whose card inlines none is refused, w2478, and no_previews says why only for a question about nothing visual; a design pick: each answer its own stills, up to 4, w2664), and no file paths, pull request lists or ids in the question; after: what happens once they answer. The card shows these six parts and nothing else, so a person answers it without opening anything. Several decisions are several questions, asked one at a time; the person clicks an answer or types their own, and you are resumed with it. Then end your turn with your report, naming the same person and action. The ledger shows your request Waiting on input (on that person), which a wake_me check-in cannot: a check-in shows it Working. Do not poll with wake_me for a person. You may also set one check-in as a fallback; the state stays Waiting on input. Your next message ends the declaration: if a person is still needed then, declare again.`;
+const WAITING_ON_PERSON_TOOL = `Say that only a person can move you on: they must reboot or log in to a computer, decide, approve, hand over a secret, plug something in. Never for a computer (w2147): a wait whose only ask is to bring a computer online, wake or unpause one, pick one, or allow one that is allowed is refused, since capacity waits Queued (timed_run, timed_place and request_pair queue by themselves). who: their name; what: what they must do; about: what the request is, in one plain line for someone who has read nothing about it; questions: what their card on the dashboard asks: one question per decision in a plain sentence, 2 to 4 full-sentence answers with your pick marked recommended and each answer saying what it does and costs, stills and clips as previews (publish_review them first: a path on your machine shows on no card; a request with review media whose card inlines none is refused, w2478, and no_previews says why only for a question about nothing visual; a design pick: each answer its own stills, up to 4, w2664), and no file paths, pull request lists or ids in the question; after: what happens once they answer. The card shows these six parts and nothing else, so a person answers it without opening anything. Several decisions are several questions, each its own card (w6925); the person clicks an answer or types their own on each, and you are resumed once the last is answered. Then end your turn with your report, naming the same person and action. The ledger shows your request Waiting on input (on that person), which a wake_me check-in cannot: a check-in shows it Working. Do not poll with wake_me for a person. You may also set one check-in as a fallback; the state stays Waiting on input. Your next message ends the declaration: if a person is still needed then, declare again.`;
 
 /** start_agent, message_agent and decide_work link: a person's own words to start a request whose gates are still open (w754). */
 const OVERRIDE_GATE = z
@@ -7922,6 +7924,17 @@ A report is for a person who asked for one, and people want very few. File one w
     return this.machines.offersLight(t.machine) ? t.machine : undefined;
   }
 
+  /** w6931: the sandbox a start names, as its daemon last reported it, or undefined (a machine alone, or no such sandbox). */
+  private namedSandbox(sandbox: string | undefined, machine: string | undefined): { machine: string; sb: MachineSandbox } | undefined {
+    try {
+      const t = this.target(sandbox, machine);
+      const sb = t.machineSandbox ? this.store.machines.get(t.machine)?.sandboxes?.find((x) => x.id === t.machineSandbox) : undefined;
+      return sb ? { machine: t.machine, sb } : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
   private newWorkOn(sandbox: string | undefined, machine: string | undefined): string | undefined {
     try {
       const t = this.target(sandbox, machine);
@@ -8295,7 +8308,7 @@ A report is for a person who asked for one, and people want very few. File one w
           'Start a Claude Code worker with a task prompt, in a sandbox on a machine ("lothdesktop/sb1": its own worktree and editor there; a bare name is this host\'s own daemon\'s). The worker has the full Final Factory harness (CLAUDE.md, the skills, its editor\'s Unity MCP bridge). Write the prompt as a complete brief: goal, done-criteria, constraints, and which skill to use if one fits; for work that spends, publishes, changes something live, releases or changes what players see, also the decisions it must settle. You will get a [worker update] message when it finishes a turn.',
           {
             sandbox: z.string().optional().describe(SANDBOX_ID),
-            machine: z.string().optional().describe('The machine (list_machines) of a bare sandbox name; never alone: workers run in sandboxes.'),
+            machine: z.string().optional().describe('Machine of a bare sandbox name; alone: agent work in a light folder'),
             prompt: z.string(),
             title: z
               .string()
@@ -8335,6 +8348,14 @@ A report is for a person who asked for one, and people want very few. File one w
             // w5924: work that needs only an agent slot starts in a new light agent folder on the computer named, not in a
             // game sandbox, wherever its daemon makes them (the sandbox named only says which computer).
             const lightOn = needs === 'agent' && !a.extra_agent && !w?.pair && !a.pair_sandboxes?.length ? this.lightTarget(a.sandbox, a.machine) : undefined;
+            // w6931: a FREE game sandbox named is where the dispatcher means to place it, never only which computer: agent-only work
+            // there is refused with the way to each place, not moved to a light folder unsaid (w5403: three starts named the free
+            // lothlaptop/slot1 and each landed in a new light folder, where its Unity checks could not run). Game work never
+            // starts in a light folder.
+            const namedFor = this.namedSandbox(a.sandbox, a.machine);
+            if (lightOn && namedFor && !isLight(namedFor.sb) && this.free(namedFor.sb, namedFor.machine)) throw new Error(agentInGameSandbox(w?.id, needsHow(w), `${namedFor.machine}/${namedFor.sb.id}`, namedFor.machine));
+            if (needs === 'game' && namedFor && isLight(namedFor.sb)) throw new Error(gameInLightFolder(w?.id, `${namedFor.machine}/${namedFor.sb.id}`));
+            const movedFrom = lightOn && namedFor && !isLight(namedFor.sb) ? `${namedFor.machine}/${namedFor.sb.id}` : undefined;
             const override = a.override_duplicate?.trim().slice(0, 300);
             if (w) {
               const problem = startProblem(w);
@@ -8502,7 +8523,8 @@ ${w.repo ?? ''}
               }
               const withFiles = files.length ? ` It gets ${files.length === 1 ? 'the attachment' : `${files.length} attachments`} (${files.map((f) => f.id).join(', ')}) in ${INBOX_DIR}/.` : '';
               const shared = ffuShared.length ? ` It may edit files other ffu work in flight edits (w5197): ${ffuShared.map(clashLine).join('; ')}; it was told, and so was each of those requests' worker: each merges origin/main before pushing and the later pull request resolves the conflicts.` : '';
-              return `Started agent ${s.info.id} "${s.info.title}" ${where}${picked.note || ` on ${this.cfg.defaultModel}`}, requested by ${requestedBy.displayName}${item}.${withFiles}${shared}${Agents.goneLine(files)}${this.queuedLine(s.info.id)}${handed.note}${hint}`;
+              const lightNote = movedFrom ? ` It is in a new light agent folder, not in ${movedFrom} (not free): ${w ? `${w.id} needs` : 'work without a request needs'} an agent slot only${w ? ` (${needsHow(w)})` : ''}, so it has no editor, no slot player and no game tree there (w5924, w6931). If it needs them, stop_agent it, mark it needs game (decide_work seat "game") and start it in a FREE game sandbox.` : '';
+              return `Started agent ${s.info.id} "${s.info.title}" ${where}${picked.note || ` on ${this.cfg.defaultModel}`}, requested by ${requestedBy.displayName}${item}.${withFiles}${shared}${Agents.goneLine(files)}${lightNote}${this.queuedLine(s.info.id)}${handed.note}${hint}`;
             };
             if (!plan.pending) {
               // Nothing to switch: held over the same microtasks as before w5278 (it awaited prepareForNewWork), so w2548's hold is seen.
@@ -8600,6 +8622,11 @@ ${w.repo ?? ''}
             const requestedBy = actor(for_user, work_id);
             const item = work_id ? this.orchestrators.requireWork(work_id) : undefined;
             const linked = !!item && onRequest(item, w.info.id);
+            // w6931: game work never goes on in a light agent folder: a7cd8f41 on w5403 was sent it there again ("already on it").
+            if (item && needsOf(item) === 'game') {
+              const own = this.namedSandbox(w.info.machineSandbox && w.info.machineId ? `${w.info.machineId}/${w.info.machineSandbox}` : undefined, undefined);
+              if (own && isLight(own.sb)) throw new Error(`${gameInLightFolder(item.id, `${own.machine}/${own.sb.id}`)} Worker ${w.info.id} is in that folder: start a new worker for ${item.id} with start_agent (work_id "${item.id}") in a FREE game sandbox, and stop_agent ${w.info.id} once it runs.`);
+            }
             // A gated request is not given to a worker, not even the one already on it (w754): what people add is kept for
             // when the gates clear and it is resumed. A message_agent would also mark it active and drop the gates.
             const gated = item ? this.orchestrators.gateProblem(item, override_gate) : undefined;
@@ -8765,12 +8792,13 @@ ${w.repo ?? ''}
             install_helpers: z.boolean().optional().describe("action machine_update: w6665, Windows only: add the install's administrator helpers the install lacks (the firewall groups, the agent node's rule re-made from the tailnet only on any PC it is sent to, even one that has it (w6903), the player-slot file and the portal's ssh key, as an install makes them; root.json's outside list records them), as a join with -NoSsh leaves a PC without. One administrator (UAC) prompt on that PC's desktop, waited for 5 minutes: a person must be there to approve it (ask them with waiting_on_person first). Declined or unanswered, the update carries on without them and says so. Send only with that machine's person's approval of the helpers."),
             read_log: z.enum(['off', 'warn']).optional().describe("action machine_update: w6599: the worker read log, Windows only: warn (the default) records what workers open outside the work folder and not on its allowlist, refusing nothing; off runs no ETW session (the way back)."),
             slot_fence: z.enum(['off', 'warn', 'on']).optional().describe("action machine_update: w5616 (stage 3 of w5544): the per-slot write and signal fence on macOS and Linux (docs/worker-fence.md \"Per-slot fence\"). warn logs each change in the worker-root folders the per-slot fence would close to every sandbox worker (all but each slot's sandbox, temp, cache clones, game data and transcripts), whoever made it, and refuses nothing; on is the enforcing fence, not built yet: until it lands the daemon runs it as warn and says so; off (the default, and the recovery) stops the watch. Written as daemon.json slotFence; takes effect at the daemon's next start, which this update makes. Send on only with a person's go, after the warn lines were read (lothsahn's lockout rule); warn and off need none. Unset: as daemon.json has it."),
+            helper_heal: z.enum(['off', 'warn', 'on']).optional().describe("action machine_update: w6913, Windows: whether every update and tools run reports where the PC is off what the installer gives every Windows worker (its firewall rules with the agent node tailnet only, the player-slot config, the portal's ssh key where an sshd runs), read from the machine unelevated; warn (the default) reports and changes nothing, on is the heal in one elevated prompt (not built yet: runs as warn; send only with lothsahn's go), off says nothing and is the way back; daemon.json helperHeal (docs/worker-install.md, \"The helper baseline\")."),
             live_run_guard: z.enum(['off', 'warn']).optional().describe("action machine_update: w6378: daemon.json liveRunGuard: warn (the default) logs a WARNING when a sandbox trim, release or delete would hit a sandbox where a run of its worker still lives; off stops the look. The way back with nobody at the machine."),
             editor_git_packages: z.enum(['off', 'warn', 'on']).optional().describe("action machine_update: w6412: daemon.json editorGitPackages: how a sandbox editor gets a git package its Packages/manifest.json names that Library/PackageCache lacks (machine/gitPackages.ts). warn (the default) only names the missing packages in the start note, unity status and the Package Manager dialog notice; on also fetches each into a mirror under <root>/cache-medium/git-packages with the daemon's own git and credential, and gives a Windows Low-integrity editor the workers' Git on PATH and a url.insteadOf to that mirror, so its Package Manager fetches without a credential; off looks at nothing (the way back). Takes effect at the editor's next start. The way back with nobody at the machine."),
             runner_priority: z.enum(['off', 'warn', 'enforce']).optional().describe("action machine_update: w6163, Windows only: the ffu CI runners' scheduled tasks and listeners at Normal priority (machine/runnerPriority.ts): warn only logs what it reads (the default everywhere but the machines in RUNNER_PRIORITY_ENFORCE, and the recovery), enforce sets the tasks to priority 4 and raises the listeners to Normal, off stops it. Written as daemon.json runnerPriority; takes effect at the daemon's next start. Unset leaves it as it is."),
             medium_agent_folders: z.enum(['warn', 'on']).optional().describe("action machine_update: Medium agents' own temp root and cargo home (w5862, w5869; docs/worker-root.md \"Medium agents' temp folders and cargo home\"): on moves Medium agents (outside a sandbox) to <root>/tmp-medium and <root>/cache-medium/cargo; warn only logs the exposure. Written as daemon.json mediumAgentFolders; the daemon restarts with it"),
           },
-          wrap(async ({ action, text, fresh, follow_up, work_ids, machine, max_sandboxes, max_agents_per_sandbox, max_unity, dev_drive, move_to_dev_drive, dev_drive_max_gb, worker_fence, worker_caps, transcript_lock, store_lock, editor_tmpdir, path_fence, medium_agent_folders, daemon_tmpdir, tools_disk_lock, win_ci_first, shared_lock, runner_priority, host_restage, long_runs, live_run_guard, editor_git_packages, read_log, install_helpers, slot_fence, words }) => {
+          wrap(async ({ action, text, fresh, follow_up, work_ids, machine, max_sandboxes, max_agents_per_sandbox, max_unity, dev_drive, move_to_dev_drive, dev_drive_max_gb, worker_fence, worker_caps, transcript_lock, store_lock, editor_tmpdir, path_fence, medium_agent_folders, daemon_tmpdir, tools_disk_lock, win_ci_first, shared_lock, runner_priority, host_restage, long_runs, live_run_guard, editor_git_packages, read_log, install_helpers, slot_fence, helper_heal, words }) => {
             const caller = ctx.sessionId ? this.store.sessions.get(ctx.sessionId) : undefined;
             if (ctx.role !== 'personal' || !opsAllowedOrchestrator(caller)) throw new Error(OPS_REFUSED);
             if (action === 'send') return this.ops.send(caller, text ?? '', fresh === true, work_ids ?? [], false, follow_up === true, words);
@@ -8778,7 +8806,7 @@ ${w.repo ?? ''}
             if (action === 'restart') return this.ops.restart(caller, text ?? '', work_ids ?? [], words);
             if (action === 'machine_update') {
               if (!machine || (work_ids ?? []).length !== 1) throw new Error('machine_update takes machine and exactly one work_ids entry: the person\'s own open request that asks for the update');
-              return this.ops.machineInstall(caller, { machine, workId: work_ids![0], maxSandboxes: max_sandboxes, maxAgentsPerSandbox: max_agents_per_sandbox, maxUnity: max_unity, devDrive: dev_drive, moveToDevDrive: move_to_dev_drive, devDriveMaxGB: dev_drive_max_gb, workerFence: worker_fence, workerCaps: worker_caps, transcriptLock: transcript_lock, storeLock: store_lock, editorTmpdir: editor_tmpdir, pathFence: path_fence, mediumAgentFolders: medium_agent_folders, daemonTmpdir: daemon_tmpdir, toolsDiskLock: tools_disk_lock, winCiFirst: win_ci_first, sharedLock: shared_lock, runnerPriority: runner_priority, hostRestage: host_restage, longRuns: long_runs, liveRunGuard: live_run_guard, editorGitPackages: editor_git_packages, readLog: read_log, installHelpers: install_helpers, slotFence: slot_fence });
+              return this.ops.machineInstall(caller, { machine, workId: work_ids![0], maxSandboxes: max_sandboxes, maxAgentsPerSandbox: max_agents_per_sandbox, maxUnity: max_unity, devDrive: dev_drive, moveToDevDrive: move_to_dev_drive, devDriveMaxGB: dev_drive_max_gb, workerFence: worker_fence, workerCaps: worker_caps, transcriptLock: transcript_lock, storeLock: store_lock, editorTmpdir: editor_tmpdir, pathFence: path_fence, mediumAgentFolders: medium_agent_folders, daemonTmpdir: daemon_tmpdir, toolsDiskLock: tools_disk_lock, winCiFirst: win_ci_first, sharedLock: shared_lock, runnerPriority: runner_priority, hostRestage: host_restage, longRuns: long_runs, liveRunGuard: live_run_guard, editorGitPackages: editor_git_packages, readLog: read_log, installHelpers: install_helpers, slotFence: slot_fence, helperHeal: helper_heal });
             }
             if (action === 'steam_start') {
               // w6727: the daemon's one named Steam operation, answered by it directly (no ops worker job, no shell).
@@ -9256,7 +9284,7 @@ ${w.repo ?? ''}
   /** Where a machine differs from the other machines of its OS (w6603): tools, daemon feature keys and the portal's own settings. */
   private baselineLine(m: Machine): string | undefined {
     const all = this.machines.list().map((x) => ({ id: x.id, platform: x.platform, baseline: x.info?.baseline, portal: portalSettings(poolSettingsOf(x)) }));
-    const parts = [daemonNodePinLine(m.platform, m.info?.baseline), m.platform ? driftLine(m.id, baselineDrift(all).get(m.platform)) : undefined].filter(Boolean);
+    const parts = [daemonNodePinLine(m.platform, m.info?.baseline), helperBaselineLine(m.platform, m.info?.baseline?.flags), m.platform ? driftLine(m.id, baselineDrift(all).get(m.platform)) : undefined].filter(Boolean);
     return parts.length ? parts.join('; ') : undefined;
   }
 
@@ -10033,7 +10061,7 @@ ${w.repo ?? ''}
       ),
       tool(
         'update_work',
-        "Add to or change one of your person's requests: a note (the answer to the dispatcher's question, or more detail), a priority, close (done: nothing more is needed; cancelled: no longer wanted), or reopen one closed in the last 7 days. The dispatcher hears of it, except a close as done. A close closes it for every requester (told who and why). To hand it on and keep it open: assign_to. A close your person asks for in their turn is outside the filings limit. If your person is an owner, you may also close or reopen another person's request, with a note saying why: another owner's as your person's own, in any turn and on your own judgment (w677); a non-owner's only when your person explicitly asks for it in this turn. An owner may also add a note to another owner's request (w677): it reaches its dispatcher, workers and people, and changes nothing else unless your person asks in their own words this turn (w3606): then the note answers the question waiting on an owner, question_for moves it between owners, a priority changes it; never a non-owner's. A decision your person makes for later, on a checked fact (\"close w811 as a duplicate once #1314 merges\"), is recorded now in their turn with when and words, and FF Factory carries it out itself when the fact is met (w830).",
+        "Add to or change one of your person's requests: a note (an answer, or more detail), a priority, close (done, or cancelled: no longer wanted), or reopen one closed in the last 7 days. The dispatcher hears of it, but not a close as done. A close is for all requesters (told who and why). To hand it on and keep it open: assign_to. A close your person asks for in their turn is outside the filings limit. If your person is an owner, you may also close or reopen another's request, with a note saying why: another owner's in any turn on your own judgment (w677); a non-owner's only when your person explicitly asks this turn. An owner may also note another owner's request (w677): it reaches its dispatcher, workers and people and changes nothing else unless your person asks in their own words this turn (w3606): then the note answers the question waiting on an owner, question_for moves it between owners, a priority changes it; never a non-owner's. A decision your person makes for later, on a checked fact (\"close w811 as a duplicate once #1314 merges\"), is recorded now with when and words; FF Factory carries it out when the fact is met (w830).",
         {
           id: z.string(),
           note: z.string().max(2000).optional(),
@@ -10043,6 +10071,13 @@ ${w.repo ?? ''}
           assign_to: z.string().optional().describe("Hand your person's request to another person (user id or name), still open: it is theirs now, your person is off it (a note may say why). Alone, without close."),
           question_for: z.string().optional().describe('Hand its question to this person ("Ask ben", w2867).'),
           already_asked: z.literal(true).optional().describe('They have it: send nothing.'),
+          answers_question: z
+            .number()
+            .int()
+            .min(1)
+            .max(6)
+            .optional()
+            .describe("The wait's question (1 = first) a note answers (w6925)."),
           approve: z.literal(true).optional().describe('An intake request that needs a human (list_work status needs_human): your person, a reviewer, approves it in their own words now. Never on your own.'),
           decline: z.literal(true).optional().describe('The same, declined (a note says why).'),
           when: z
@@ -10244,7 +10279,7 @@ ${w.repo ?? ''}
       ),
       tool(
         'decide_work',
-        "Decide about a work request; its requester's orchestrator gets your note as the answer. Your brief's Dispatching rules say which: merge (it repeats an open request, into; its people join it), link (workers already doing it, session_ids; refused for an unrelated request while a worker has another in hand, w740), queue (CAPACITY only, needs naming the computers when only some can take it; refused while one of them has room), block (a THING: blocker, or blockers that must ALL clear; it starts by itself and you are told; its gates survive a hold and a person's go-ahead, w754: blocking again with no blocker keeps them, and starting it while one is open needs override_gate with a person's own words), ask (what only a person can answer or decide, at most 3 per request), reject (say why), done (nothing more to do; say what came of it). No action: flags only. To start it: start_agent with its work_id, or message_agent with work_id for a worker whose earlier work it continues; that marks it active and tells its people.",
+        "Decide about a work request; its requester's orchestrator gets your note. Your brief says which: merge (it repeats an open request, into; its people join it), link (workers already doing it, session_ids; refused for an unrelated request while a worker has another in hand, w740), queue (CAPACITY only, needs naming the computers when only some can take it; refused while one of them has room), block (a THING: blocker, or blockers that must ALL clear; it starts by itself and you are told; its gates survive a hold and a person's go-ahead, w754: blocking again with no blocker keeps them, and starting it while one is open needs override_gate with a person's own words), ask (only a person can answer, at most 3), reject (say why), done (say what came of it). No action: flags only. To start it: start_agent with its work_id, or message_agent with work_id for a worker continuing it; that marks it active and tells its people.",
         {
           id: z.string(),
           action: z.enum(DECISIONS as unknown as [string, ...string[]]).optional(),
@@ -10265,6 +10300,7 @@ ${w.repo ?? ''}
           timed: z.boolean().optional().describe('w3720: false: times nothing (a determinism pair); true: measures timing. Beats its words.'),
           window: z.boolean().optional().describe('true: draws a window (never on a locked screen); false: headless'),
           pin: z.string().max(60).optional().describe('The one computer it can run on; why in note; "none" lifts'),
+          seat: z.enum(['game', 'agent']).optional().describe('w6931: game (editor, player) or agent (light folder)'),
           blockers: z.array(BLOCKER_SHAPE).max(6).optional().describe(`block: SEVERAL things it waits on (a request waiting for w727's PR and w752's fix has two). It starts only when ALL have cleared. Replaces what it waited on. Same shape as blocker.`),
           add_blocker: z.boolean().optional().describe('block with a single blocker on a request that is already blocked: add it to the gates it has, instead of replacing them.'),
           override_gate: z
@@ -10280,14 +10316,19 @@ ${w.repo ?? ''}
             .describe(`link: required. What the job is, in a few plain words; the linked workers are retitled "<id>: <title>" (at most ${TITLE_MAX} characters with it).`),
         },
         wrap(async ({ title, questions, ...a }) => {
+          // w6931: "decide_work needs game" (the light folder's unity refusal says so): needs naming game or agent alone is seat.
+          if (a.seat === undefined && a.action !== 'queue' && a.needs?.length === 1 && /^(?:game|agent)$/i.test(a.needs[0].trim())) {
+            a.seat = a.needs[0].trim().toLowerCase() as 'game' | 'agent';
+            a.needs = undefined;
+          }
           // w4634: without an action only the flags change; the action's own fields need one.
           if (!a.action) {
-            const flags = a.timed !== undefined || a.window !== undefined || a.pin !== undefined || a.report !== undefined || a.pair_legs !== undefined || a.pair_menus !== undefined || a.pair_steam !== undefined || a.pair_split !== undefined || !!a.pair_allow?.length;
+            const flags = a.seat !== undefined || a.timed !== undefined || a.window !== undefined || a.pin !== undefined || a.report !== undefined || a.pair_legs !== undefined || a.pair_menus !== undefined || a.pair_steam !== undefined || a.pair_split !== undefined || !!a.pair_allow?.length;
             const actionOnly = (['into', 'session_ids', 'needs', 'drop_leg', 'blocker', 'blockers', 'add_blocker', 'override_gate', 'for', 'no_previews'] as const).filter((k) => a[k] !== undefined);
             if (questions !== undefined) actionOnly.push('questions' as never);
             if (title !== undefined) actionOnly.push('title' as never);
             if (actionOnly.length) throw new Error(`decide_work: ${actionOnly.join(', ')} belong${actionOnly.length === 1 ? 's' : ''} to an action; give the action (${DECISIONS.join(', ')}).`);
-            if (!flags) throw new Error(`decide_work needs an action (${DECISIONS.join(', ')}), or, to change only a flag, that flag alone (timed, window, pin, report, pair_legs, pair_menus, pair_steam, pair_split, pair_allow) with no action (w4634).`);
+            if (!flags) throw new Error(`decide_work needs an action (${DECISIONS.join(', ')}), or, to change only a flag, that flag alone (seat, timed, window, pin, report, pair_legs, pair_menus, pair_steam, pair_split, pair_allow) with no action (w4634).`);
           }
           // Workers given a request are titled for it (w575): link names the job. (A merge moves no worker: only a request
           // nobody works on yet can be merged.)
