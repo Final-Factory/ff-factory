@@ -831,7 +831,7 @@ What `worker.ts tools` does (`server/agentTools.ts` `publishAgentTools`):
    node and ffu-server in each ffu slot (w5442) has an enabled inbound allow rule for its exact path, whether an enabled
    inbound allow rule lets the node in from any address rather than the tailnet only (`wide`, w5581), and whether rules
    earlier prompts left under `<root>\tmp` remain (`firewallCheckScript`, three bulk reads; two took 4 s on lothdesktop's
-   696 rules). A wide node rule is only warned of while w5581 is in its warn stage (see "The agents' node" below). All there: one `Windows Firewall: ...
+   696 rules). A wide node or ffu-server rule counts as off and is made again tailnet only (w6913), unless the machine is on `helper_heal warn` or `off`: then it is only reported, as `WARNING: tailnet-only rule (w6913, ...)`, which the rollout's elevated rerun does not act on. All there: one `Windows Firewall: ...
    are there.` line. Something missing and the run elevated: runs `firewall.ps1` as the install does and records the node's
    group in root.json. Not elevated: `WARNING: Windows Firewall: ...`, and the exit code stays. A daemon update and a tools
    run over the daemon's link are never elevated, so the node's rule from #517 reached no machine (w1742); the rollout

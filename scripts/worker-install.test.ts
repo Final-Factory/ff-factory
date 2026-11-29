@@ -656,6 +656,10 @@ test('worker update (w613): every tuned setting is carried unless a flag changes
   assert.deepEqual([test.firewall, test.ssh], [false, false], 'a test install stays without them');
   const testMade = planUpdate(root, made, { ...BEAST_CONFIG, leftovers: false }, BEAST_TOKEN, {});
   assert.deepEqual([testMade.firewall, testMade.ssh], [true, true], 'a test install keeps the ones it made');
+  // helper_heal warn or off (BEAST under Ben's hold): an update keeps to what root.json remembers, elevated or not.
+  const warn = planUpdate(root, bare, { ...BEAST_CONFIG, helperHeal: 'warn' }, BEAST_TOKEN, {});
+  assert.deepEqual([warn.firewall, warn.ssh], [false, false], 'helper_heal warn: nothing new');
+  assert.deepEqual([planUpdate(root, made, { ...BEAST_CONFIG, helperHeal: 'off' }, BEAST_TOKEN, {}).firewall, planUpdate(root, bare, BEAST_CONFIG, BEAST_TOKEN, { helperHeal: 'warn' }).firewall], [true, false], 'kept rules stay kept; the flag of this update counts');
   // w6919: a key whose fetch failed is tried again even on a test install.
   assert.equal(planUpdate(root, { ...bare, portalKeyPending: { at: '2026-11-28T00:00:00Z', error: 'offline' } } as Manifest, { ...BEAST_CONFIG, leftovers: false }, BEAST_TOKEN, {}).ssh, true);
   // Elevated on Windows: the task's user gets what it makes.
