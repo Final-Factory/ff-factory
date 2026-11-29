@@ -921,8 +921,9 @@ rule to the tailnet") it allowed every address, so on BEAST anything on its LAN 
   not seen running or the read failed). A rule whose addresses could not be read is not counted as wide. The rule is
   inbound only: the daemon's link to the portal is outbound and never filtered by it.
 - **Revert** (back to any address): a rule widened by hand is made tailnet only again by the next install, update or
-  repair (on a machine with `helper_heal warn` or `off`, no update or repair rebuilds the rules while the node's or
-  ffu-server's rule reads open or unread, so a widened rule stays until the setting is on), so a wider rule needs a code change in `firewall.ps1` (its `Add-Allow ... -Tailnet` for the node), merged and
+  repair (on a machine with `helper_heal warn` or `off`, no update or repair rebuilds the rules while the node's,
+  ffu-server's, a player slot's or an editor's rule reads open or unread, so a widened rule stays until the setting is
+  on), so a wider rule needs a code change in `firewall.ps1` (its `Add-Allow ... -Tailnet` for the node), merged and
   rolled out. A test install's group carries its suffix (`'Final Factory agent node <suffix>'`).
 
 ### The Dev Drive (w900)

@@ -2137,8 +2137,8 @@ export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'pre
     recordFirewall();
     say("Windows Firewall: the install's groups were there but not listed in root.json; listed now, so the uninstall removes them.");
   }
-  // helper_heal warn or off (w6913 fourth review): an update, elevated or not, never rebuilds the rules while the node's
-  // or ffu-server's rule reads open or unread, since firewall.ps1 would narrow it.
+  // helper_heal warn or off (w6913 fourth review): an update, elevated or not, never rebuilds the rules while the node's,
+  // ffu-server's, a slot's or an editor's rule reads open or unread, since firewall.ps1 would narrow it.
   const healSet = helperHealSetting(o.carry?.helperHeal);
   const hold = isWin && o.firewall && o.update && healSet !== 'on' ? warnHoldsFirewall(true, healSet, await helperDriftNow(l, m)) : undefined;
   if (hold) say(`Skipped the firewall rules (w6913): ${hold}. machine_update helper_heal on makes them.`);
@@ -3173,6 +3173,14 @@ export async function firewallRepair(l: Layout, m: Manifest, heal: HelperHealSet
     if (heal === 'off') return;
     const rest = [...(seen.missing.length ? [`no allow rule for ${seen.missing.join(', ')}`] : []), ...(seen.stale ? [`${seen.stale} rule(s) earlier prompts left under ${l.tmp}`] : [])];
     return say(`WARNING: tailnet-only rule (w6913, helper_heal ${heal}, nothing changed): ${wideOrUnread.join(', ')} reachable from outside the tailnet or not read${rest.length ? `; also ${rest.join('; ')}` : ''}. A rebuild would narrow it, so none is made while helper_heal is ${heal}.`);
+  }
+  // The slot and editor rules (w6948): firewall.ps1 makes them from the tailnet and the home network, so a rebuild narrows
+  // any of them still open to any address. This read does not check their addresses; the helper baseline's read does,
+  // and its hold is the update's (warnHoldsFirewall), so a warn or off tools run rebuilds nothing while one is open.
+  const held = heal !== 'on' ? warnHoldsFirewall(true, heal, await helperDriftNow(l, m)) : undefined;
+  if (held) {
+    if (heal === 'off') return;
+    return say(`WARNING: player or editor rule (w6948, nothing changed): ${held}. machine_update helper_heal on makes them.`);
   }
   const wide = wideRead;
   if (!seen.missing.length && !seen.stale && !wide.length) return say(`Windows Firewall: the rules for the ${slots.length} player folders${exes.includes(node) ? ', the agent node (tailnet only)' : ''} and ffu-server in the ${ffu.length / 3} ffu slots are there.`);
