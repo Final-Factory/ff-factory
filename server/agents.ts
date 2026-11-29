@@ -61,6 +61,7 @@ import { OWNER_ONLY_KEYS, SETTABLE_KEYS, readBackSetting, setAppConfig } from '.
 import { bus, type Store } from './store.ts';
 import { branchProblem, slugify, withBaseRepoLock } from './sandboxes.ts';
 import { gameSandboxes, isLight, lightFolders, lightUseText } from '../shared/sandboxKind.ts';
+import { agentInGameSandbox, gameInLightFolder, needsHow } from './seatRules.ts';
 import { MAIN_CLONE_NO_AGENTS, agentCap, machineDir, noPlayersOf, parseSandboxRef, poolSettingsOf, sameCommit, timedPlacementRefusalOf } from './machines.ts';
 import { JOIN_TTL_MINUTES } from './machineJoin.ts';
 import { searchTranscripts } from './search.ts';
@@ -7923,6 +7924,17 @@ A report is for a person who asked for one, and people want very few. File one w
     return this.machines.offersLight(t.machine) ? t.machine : undefined;
   }
 
+  /** w6931: the sandbox a start names, as its daemon last reported it, or undefined (a machine alone, or no such sandbox). */
+  private namedSandbox(sandbox: string | undefined, machine: string | undefined): { machine: string; sb: MachineSandbox } | undefined {
+    try {
+      const t = this.target(sandbox, machine);
+      const sb = t.machineSandbox ? this.store.machines.get(t.machine)?.sandboxes?.find((x) => x.id === t.machineSandbox) : undefined;
+      return sb ? { machine: t.machine, sb } : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
   private newWorkOn(sandbox: string | undefined, machine: string | undefined): string | undefined {
     try {
       const t = this.target(sandbox, machine);
@@ -8296,7 +8308,7 @@ A report is for a person who asked for one, and people want very few. File one w
           'Start a Claude Code worker with a task prompt, in a sandbox on a machine ("lothdesktop/sb1": its own worktree and editor there; a bare name is this host\'s own daemon\'s). The worker has the full Final Factory harness (CLAUDE.md, the skills, its editor\'s Unity MCP bridge). Write the prompt as a complete brief: goal, done-criteria, constraints, and which skill to use if one fits; for work that spends, publishes, changes something live, releases or changes what players see, also the decisions it must settle. You will get a [worker update] message when it finishes a turn.',
           {
             sandbox: z.string().optional().describe(SANDBOX_ID),
-            machine: z.string().optional().describe('The machine (list_machines) of a bare sandbox name; never alone: workers run in sandboxes.'),
+            machine: z.string().optional().describe('Machine of a bare sandbox name; alone: agent work in a light folder'),
             prompt: z.string(),
             title: z
               .string()
@@ -8336,6 +8348,14 @@ A report is for a person who asked for one, and people want very few. File one w
             // w5924: work that needs only an agent slot starts in a new light agent folder on the computer named, not in a
             // game sandbox, wherever its daemon makes them (the sandbox named only says which computer).
             const lightOn = needs === 'agent' && !a.extra_agent && !w?.pair && !a.pair_sandboxes?.length ? this.lightTarget(a.sandbox, a.machine) : undefined;
+            // w6931: a FREE game sandbox named is where the dispatcher means to place it, never only which computer: agent-only work
+            // there is refused with the way to each place, not moved to a light folder unsaid (w5403: three starts named the free
+            // lothlaptop/slot1 and each landed in a new light folder, where its Unity checks could not run). Game work never
+            // starts in a light folder.
+            const namedFor = this.namedSandbox(a.sandbox, a.machine);
+            if (lightOn && namedFor && !isLight(namedFor.sb) && this.free(namedFor.sb, namedFor.machine)) throw new Error(agentInGameSandbox(w?.id, needsHow(w), `${namedFor.machine}/${namedFor.sb.id}`, namedFor.machine));
+            if (needs === 'game' && namedFor && isLight(namedFor.sb)) throw new Error(gameInLightFolder(w?.id, `${namedFor.machine}/${namedFor.sb.id}`));
+            const movedFrom = lightOn && namedFor && !isLight(namedFor.sb) ? `${namedFor.machine}/${namedFor.sb.id}` : undefined;
             const override = a.override_duplicate?.trim().slice(0, 300);
             if (w) {
               const problem = startProblem(w);
@@ -8503,7 +8523,8 @@ ${w.repo ?? ''}
               }
               const withFiles = files.length ? ` It gets ${files.length === 1 ? 'the attachment' : `${files.length} attachments`} (${files.map((f) => f.id).join(', ')}) in ${INBOX_DIR}/.` : '';
               const shared = ffuShared.length ? ` It may edit files other ffu work in flight edits (w5197): ${ffuShared.map(clashLine).join('; ')}; it was told, and so was each of those requests' worker: each merges origin/main before pushing and the later pull request resolves the conflicts.` : '';
-              return `Started agent ${s.info.id} "${s.info.title}" ${where}${picked.note || ` on ${this.cfg.defaultModel}`}, requested by ${requestedBy.displayName}${item}.${withFiles}${shared}${Agents.goneLine(files)}${this.queuedLine(s.info.id)}${handed.note}${hint}`;
+              const lightNote = movedFrom ? ` It is in a new light agent folder, not in ${movedFrom} (not free): ${w ? `${w.id} needs` : 'work without a request needs'} an agent slot only${w ? ` (${needsHow(w)})` : ''}, so it has no editor, no slot player and no game tree there (w5924, w6931). If it needs them, stop_agent it, mark it needs game (decide_work seat "game") and start it in a FREE game sandbox.` : '';
+              return `Started agent ${s.info.id} "${s.info.title}" ${where}${picked.note || ` on ${this.cfg.defaultModel}`}, requested by ${requestedBy.displayName}${item}.${withFiles}${shared}${Agents.goneLine(files)}${lightNote}${this.queuedLine(s.info.id)}${handed.note}${hint}`;
             };
             if (!plan.pending) {
               // Nothing to switch: held over the same microtasks as before w5278 (it awaited prepareForNewWork), so w2548's hold is seen.
@@ -8601,6 +8622,11 @@ ${w.repo ?? ''}
             const requestedBy = actor(for_user, work_id);
             const item = work_id ? this.orchestrators.requireWork(work_id) : undefined;
             const linked = !!item && onRequest(item, w.info.id);
+            // w6931: game work never goes on in a light agent folder: a7cd8f41 on w5403 was sent it there again ("already on it").
+            if (item && needsOf(item) === 'game') {
+              const own = this.namedSandbox(w.info.machineSandbox && w.info.machineId ? `${w.info.machineId}/${w.info.machineSandbox}` : undefined, undefined);
+              if (own && isLight(own.sb)) throw new Error(`${gameInLightFolder(item.id, `${own.machine}/${own.sb.id}`)} Worker ${w.info.id} is in that folder: start a new worker for ${item.id} with start_agent (work_id "${item.id}") in a FREE game sandbox, and stop_agent ${w.info.id} once it runs.`);
+            }
             // A gated request is not given to a worker, not even the one already on it (w754): what people add is kept for
             // when the gates clear and it is resumed. A message_agent would also mark it active and drop the gates.
             const gated = item ? this.orchestrators.gateProblem(item, override_gate) : undefined;
@@ -10253,7 +10279,7 @@ ${w.repo ?? ''}
       ),
       tool(
         'decide_work',
-        "Decide about a work request; its requester's orchestrator gets your note as the answer. Your brief's Dispatching rules say which: merge (it repeats an open request, into; its people join it), link (workers already doing it, session_ids; refused for an unrelated request while a worker has another in hand, w740), queue (CAPACITY only, needs naming the computers when only some can take it; refused while one of them has room), block (a THING: blocker, or blockers that must ALL clear; it starts by itself and you are told; its gates survive a hold and a person's go-ahead, w754: blocking again with no blocker keeps them, and starting it while one is open needs override_gate with a person's own words), ask (what only a person can answer or decide, at most 3 per request), reject (say why), done (nothing more to do; say what came of it). No action: flags only. To start it: start_agent with its work_id, or message_agent with work_id for a worker whose earlier work it continues; that marks it active and tells its people.",
+        "Decide about a work request; its requester's orchestrator gets your note. Your brief says which: merge (it repeats an open request, into; its people join it), link (workers already doing it, session_ids; refused for an unrelated request while a worker has another in hand, w740), queue (CAPACITY only, needs naming the computers when only some can take it; refused while one of them has room), block (a THING: blocker, or blockers that must ALL clear; it starts by itself and you are told; its gates survive a hold and a person's go-ahead, w754: blocking again with no blocker keeps them, and starting it while one is open needs override_gate with a person's own words), ask (only a person can answer, at most 3), reject (say why), done (say what came of it). No action: flags only. To start it: start_agent with its work_id, or message_agent with work_id for a worker continuing it; that marks it active and tells its people.",
         {
           id: z.string(),
           action: z.enum(DECISIONS as unknown as [string, ...string[]]).optional(),
@@ -10274,6 +10300,7 @@ ${w.repo ?? ''}
           timed: z.boolean().optional().describe('w3720: false: times nothing (a determinism pair); true: measures timing. Beats its words.'),
           window: z.boolean().optional().describe('true: draws a window (never on a locked screen); false: headless'),
           pin: z.string().max(60).optional().describe('The one computer it can run on; why in note; "none" lifts'),
+          seat: z.enum(['game', 'agent']).optional().describe('w6931: game (editor, player) or agent (light folder)'),
           blockers: z.array(BLOCKER_SHAPE).max(6).optional().describe(`block: SEVERAL things it waits on (a request waiting for w727's PR and w752's fix has two). It starts only when ALL have cleared. Replaces what it waited on. Same shape as blocker.`),
           add_blocker: z.boolean().optional().describe('block with a single blocker on a request that is already blocked: add it to the gates it has, instead of replacing them.'),
           override_gate: z
@@ -10289,14 +10316,19 @@ ${w.repo ?? ''}
             .describe(`link: required. What the job is, in a few plain words; the linked workers are retitled "<id>: <title>" (at most ${TITLE_MAX} characters with it).`),
         },
         wrap(async ({ title, questions, ...a }) => {
+          // w6931: "decide_work needs game" (the light folder's unity refusal says so): needs naming game or agent alone is seat.
+          if (a.seat === undefined && a.action !== 'queue' && a.needs?.length === 1 && /^(?:game|agent)$/i.test(a.needs[0].trim())) {
+            a.seat = a.needs[0].trim().toLowerCase() as 'game' | 'agent';
+            a.needs = undefined;
+          }
           // w4634: without an action only the flags change; the action's own fields need one.
           if (!a.action) {
-            const flags = a.timed !== undefined || a.window !== undefined || a.pin !== undefined || a.report !== undefined || a.pair_legs !== undefined || a.pair_menus !== undefined || a.pair_steam !== undefined || a.pair_split !== undefined || !!a.pair_allow?.length;
+            const flags = a.seat !== undefined || a.timed !== undefined || a.window !== undefined || a.pin !== undefined || a.report !== undefined || a.pair_legs !== undefined || a.pair_menus !== undefined || a.pair_steam !== undefined || a.pair_split !== undefined || !!a.pair_allow?.length;
             const actionOnly = (['into', 'session_ids', 'needs', 'drop_leg', 'blocker', 'blockers', 'add_blocker', 'override_gate', 'for', 'no_previews'] as const).filter((k) => a[k] !== undefined);
             if (questions !== undefined) actionOnly.push('questions' as never);
             if (title !== undefined) actionOnly.push('title' as never);
             if (actionOnly.length) throw new Error(`decide_work: ${actionOnly.join(', ')} belong${actionOnly.length === 1 ? 's' : ''} to an action; give the action (${DECISIONS.join(', ')}).`);
-            if (!flags) throw new Error(`decide_work needs an action (${DECISIONS.join(', ')}), or, to change only a flag, that flag alone (timed, window, pin, report, pair_legs, pair_menus, pair_steam, pair_split, pair_allow) with no action (w4634).`);
+            if (!flags) throw new Error(`decide_work needs an action (${DECISIONS.join(', ')}), or, to change only a flag, that flag alone (seat, timed, window, pin, report, pair_legs, pair_menus, pair_steam, pair_split, pair_allow) with no action (w4634).`);
           }
           // Workers given a request are titled for it (w575): link names the job. (A merge moves no worker: only a request
           // nobody works on yet can be merged.)

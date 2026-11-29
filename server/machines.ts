@@ -3932,7 +3932,7 @@ export function leaveRoot(m: Machine): boolean {
 /** The first free sandbox slot name, slot1..slot<max>, or undefined when all are taken (w513). Exported for tests. */
 /** w5924: the unity tool's refusal in a light agent folder. */
 export const LIGHT_NO_UNITY = (where: string) =>
-  `${where} is a light agent folder (w5924): agent-only work has no game checkout and no Unity editor here. Work that needs an editor is game work (decide_work needs game) and goes in a game sandbox.`;
+  `${where} is a light agent folder (w5924): agent-only work has no game checkout and no Unity editor here. Work that needs an editor is game work (decide_work seat game) and goes in a game sandbox.`;
 
 export function slotName(taken: string[], max: number): string | undefined {
   const used = new Set(taken.map((t) => t.toLowerCase()));
