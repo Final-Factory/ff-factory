@@ -12,9 +12,9 @@
  * may read; the caller reads it back.
  *
  * Enforce by default (w7049): a folder that cannot be made or checked, or a copy whose hash differs, is refused (exit
- * 86) and no step runs. FFW_ELEVATED_ROUTE=warn runs the route before w7036 instead, with a WARNING. Recovery with nobody at
- * the PC: FFW_ELEVATED_ROUTE=old in the environment of the installer or update (over the portal's ssh) is exactly the
- * launch before w7036.
+ * 86) and no step runs. FFW_ELEVATED_ROUTE=warn runs the route before w7036 instead, with a WARNING; =old is exactly the
+ * launch before w7036. Both matter only for a launch that is not elevated (a UAC prompt someone accepts): an update over
+ * the portal's ssh is already elevated, runs the steps in-process and never takes this route, so it is always open.
  *
  * Pure apart from reading files: the plan is built and checked on every OS (elevatedRoute.test.ts); it is run only on
  * Windows (elevate.test.ts, in the Windows job).

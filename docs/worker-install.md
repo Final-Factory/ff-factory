@@ -176,8 +176,11 @@ refused (exit 86, a `FAILED: protected elevated launch` line in the protected lo
 was warn only: `FFW_ELEVATED_ROUTE=warn` still is, running the route before w7036 with a
 `WARNING: protected elevated launch` line instead.
 
-**Recovery** with nobody at the PC: set `FFW_ELEVATED_ROUTE=old` in the environment of the installer or update, over the
-portal's ssh. It runs the same node, script and arguments as before w7036, through the same `ELEVATE_PS`.
+**Recovery:** an update over the portal's ssh is already elevated: it runs the steps in-process, never takes the
+protected route, and so is never refused by it. That route stays open with nobody at the PC. Only a launch that is not
+elevated (one administrator prompt someone accepts) takes the protected route; for it, set `FFW_ELEVATED_ROUTE=old` in
+the environment of the installer or update (exact lowercase). It runs the same node, script and arguments as before
+w7036, through the same `ELEVATE_PS`.
 `FFW_ELEVATED_ROUTE=warn` is the milder one: it still tries the protected route and falls back only when it fails.
 
 **What it does not close:**
