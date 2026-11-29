@@ -6,8 +6,9 @@
 # The portal serves this file with its own address written in. It runs the installers' tools step (scripts/worker/tools.sh,
 # w6919, docs/worker-install.md "The tools": the pinned node into the root, git 2.48+, git-lfs and Claude Code checked, the
 # missing ones offered with Homebrew on a Mac and Claude Code's own installer, on your yes), redeems the code
-# (the credential goes straight into a private file, never onto the screen), runs the worker installer (install.sh
-# --no-ssh) with it and deletes the file. No Remote Login (sshd) or tailnet tag (w1596): the portal updates, restarts and
+# (the credential goes straight into a private file, never onto the screen), runs the worker installer (install.sh,
+# the same steps as any install, w6913: the portal's key where Remote Login or sshd already runs) with it and deletes the
+# file. It turns on no Remote Login (sshd) and adds no tailnet tag (w1596): the portal updates, restarts and
 # unloads this computer over its daemon's own link. Run again on an installed computer, it updates the install instead and
 # needs no code; one that joined with ssh keeps it as it is. It finds every install this computer's installers make (w6919):
 # a LaunchAgent or systemd user unit named com.fffactory.daemon or com.fffactory.daemon.<instance>. With more than one it
@@ -217,7 +218,7 @@ CRED="$WORK/machine-credential"
 say "The portal made the record for '$ID' and issued its credential (...$(json "$WORK/join.json" last4)), written to a private file for the installer."
 
 step 'Installing (install.sh)'
-args=(--root "$ROOT" --portal-url "$PORTAL" --max-sandboxes "$LS" --max-agents-per-sandbox "$LA" --max-unity "$LU" --credential-file "$CRED" --no-ssh ${REF_ARGS[@]+"${REF_ARGS[@]}"} ${PROJECT_ARGS[@]+"${PROJECT_ARGS[@]}"})
+args=(--root "$ROOT" --portal-url "$PORTAL" --max-sandboxes "$LS" --max-agents-per-sandbox "$LA" --max-unity "$LU" --credential-file "$CRED" ${REF_ARGS[@]+"${REF_ARGS[@]}"} ${PROJECT_ARGS[@]+"${PROJECT_ARGS[@]}"})
 rc=0
 if [ -n "$INSTALLER" ]; then bash "$INSTALLER" "${args[@]}" || rc=$?; else bash -c "$(curl -fsSL "$INSTALL_URL")" -- "${args[@]}" || rc=$?; fi
 rm -f "$CRED"

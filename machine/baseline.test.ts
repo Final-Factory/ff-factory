@@ -110,6 +110,11 @@ test('w6603 (w6613 review): the sanitiser caps keys, and a key with three values
   assert.equal(driftLine('m0', d.get('linux')), 'tool.git 1 (2 on m1, m2; 3 on m3)');
 });
 
+test('w6913: a heal\'s declined date is a machine\'s own history, never drift across machines', () => {
+  const d = baselineDrift(['2026-11-01', '2026-11-20'].map((v, i) => ({ id: `m${i}`, platform: 'win32' as const, baseline: { tools: {}, flags: { 'install.healDeclined': v, 'install.slotFile': i ? 'stale' : 'ok' } } })));
+  assert.equal(driftLine('m0', d.get('win32')), 'flag.install.slotFile ok (stale on m1)');
+});
+
 test('w6603: a daemon off its OS pinned node is named, warn only; on every OS since w7004; an unreported node is not', () => {
   assert.equal(daemonNodePinLine('win32', { tools: { daemonNode: '22.17.0' }, flags: {} }), 'daemon node 22.17.0, not the pinned 24.22.1');
   assert.equal(daemonNodePinLine('win32', { tools: { daemonNode: '24.22.1' }, flags: {} }), undefined);

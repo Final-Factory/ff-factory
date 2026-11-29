@@ -330,6 +330,16 @@ back after registering it. On LothDesktop's forced test of the nightly dedup sel
 unnoticed and the next step ran the repair in the wrong mode. It did no harm, but it could have. Report each check's
 result with the step.
 
+## C: on every machine: read always, never write (w7015)
+
+lothsahn, 2026-11-29: "Please change my never touch C to allow ops workers to always read. The C drive. Ops workers are special and should be able to see what's going on and not be blocked that way. This is just for reads." The never-touch-C: rule
+(w896, w1755, [self-recovery.md](self-recovery.md#windows-the-install-drive-only-w1755)) binds the sandbox workers. The ops
+worker may always read C: on every machine over ssh, LothDesktop included: listings, logs, config files, scheduled tasks.
+It never writes, modifies or deletes there (no delete, move, rename, copy into it, registry or task change); what the
+worker installer itself does there is unchanged. The dispatcher sends a C: read to the requesting person's orchestrator,
+who hands it to the ops worker (`ops_worker`); it does not decline one as "never touch C:" (it did, for w7011). Its brief
+says the same (`server/opsWorker.ts`).
+
 ## How it runs
 
 ```mermaid
