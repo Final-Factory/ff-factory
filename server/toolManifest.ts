@@ -231,5 +231,18 @@ export function deferredGroups(kind: AgentKind): ToolGroup[] {
 
 /** One line for a brief: how to load a deferred tool, one or a whole group. */
 export function deferredToolsLine(kind: AgentKind, which = 'The portal tools (mcp__sandboxes__*) you use less are'): string {
-  return `${which} deferred: their names are listed, and ToolSearch loads them before you call one: \`select:<name>[,<name>]\` for the ones you need, or \`group_<group>\` with max_results 20 for a whole group when you need several of it (${deferredGroups(kind).join(', ')}).`;
+  return `${which} deferred: their names are listed, and ToolSearch loads them before you call one: \`select:<name>[,<name>]\` for the ones you need, or \`group_<group>\` with max_results 20 for a whole group when you need several of it (${deferredGroups(kind).join(', ')}). ${toolNamesRule(kind)}`;
+}
+
+/**
+ * How to call a tool by name (w7018). Measured 2026-11-22..29 over every transcript: the commonest failed call of the
+ * orchestrators and the dispatcher was a portal tool by its bare name (list_work, request_work, message_agent, decide_work:
+ * "No such tool available"), as the briefs, memory and compaction summaries write them for short; the next, a built-in
+ * with the server's prefix (mcp__sandboxes__Read, mcp__sandboxes__ToolSearch). Workers called Monitor and TaskStop, which
+ * Claude Code defers, without ToolSearch, and lowercase bash.
+ */
+export function toolNamesRule(kind: AgentKind): string {
+  if (kind === 'worker' || kind === 'standing')
+    return 'Call a machine tool by its full name (`mcp__machine__read_work`; a bare name fails), and a built-in never prefixed and case-sensitive (`Bash`). Monitor and TaskStop are deferred too: `select:Monitor` first.';
+  return 'Call a portal tool by its full name (`mcp__sandboxes__list_work`; a bare `list_work` fails), and a built-in never prefixed (`Read`, not `mcp__sandboxes__Read`).';
 }

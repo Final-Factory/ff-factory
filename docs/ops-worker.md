@@ -109,6 +109,14 @@ such call per machine, with no setting named. An update never needs a drain or a
 the agents in their agent hosts, mid-turn ones included, run on and are adopted by the new daemon
 ([worker-install.md](worker-install.md), "An update does not stop running work").
 
+Every daemon.json switch the installer's update takes (`worker_fence`, `long_runs`, `slot_fence`, `machine_config`, …) is
+a `machine_update` parameter of the same name in snake case, and the portal passes it on by the daemon link and by ssh on
+Windows, macOS and Linux; `server/w7007MachineUpdateSwitches.test.ts` fails when the installer gains a switch the tool
+lacks, or stops passing one on to worker.ts. `machine_config enforce` goes only over the daemon link: only the link's
+update job puts daemon.json back if the new daemon does not come back (machine-config.md, "The recovery"), so with the
+daemon not connected the portal refuses it and runs nothing; `warn` goes by either route. `ops_worker` refuses a parameter it does not know, naming it ("Unrecognized key"), and runs nothing (w7007:
+`machine_config` sent to a portal that did not have it yet was dropped, and the update said "with no setting changed").
+
 **Over the daemon's link first** (w1596, lothsahn: "Yes, move updates and restarts onto the daemon link; drop the SSH
 need"): when the machine's daemon offers it (a worker root install from w1596 on, connected), `machine_update` does not give
 this worker a job at all. The portal sends the update over the daemon's own link (`OpsDeps.linkUpdate`, server/machines.ts
@@ -329,6 +337,16 @@ Check that each install or change step worked before the next one, for example b
 back after registering it. On LothDesktop's forced test of the nightly dedup self-repair (w6597) an install failed
 unnoticed and the next step ran the repair in the wrong mode. It did no harm, but it could have. Report each check's
 result with the step.
+
+## C: on every machine: read always, never write (w7015)
+
+lothsahn, 2026-11-29: "Please change my never touch C to allow ops workers to always read. The C drive. Ops workers are special and should be able to see what's going on and not be blocked that way. This is just for reads." The never-touch-C: rule
+(w896, w1755, [self-recovery.md](self-recovery.md#windows-the-install-drive-only-w1755)) binds the sandbox workers. The ops
+worker may always read C: on every machine over ssh, LothDesktop included: listings, logs, config files, scheduled tasks.
+It never writes, modifies or deletes there (no delete, move, rename, copy into it, registry or task change); what the
+worker installer itself does there is unchanged. The dispatcher sends a C: read to the requesting person's orchestrator,
+who hands it to the ops worker (`ops_worker`); it does not decline one as "never touch C:" (it did, for w7011). Its brief
+says the same (`server/opsWorker.ts`).
 
 ## How it runs
 
