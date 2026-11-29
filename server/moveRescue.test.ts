@@ -47,7 +47,7 @@ test('w6998: the handover line names each rescue branch, bundle and attachment',
   });
   assert.ok(rescueFoundWork(r));
   const t = rescueText(r, 'beast');
-  assert.match(t, /beast ffu slot3 \(on w9999-fix\) had 2 uncommitted file\(s\) and 1 commit\(s\) on no remote branch: saved and pushed as branch rescue\/ffu-slot\/slot3-abcdef12-0123abcd/);
+  assert.match(t, /beast ffu slot3 \(on w9999-fix\) had 2 uncommitted file\(s\) and 1 commit\(s\) on no branch of origin's: saved and pushed as branch rescue\/ffu-slot\/slot3-abcdef12-0123abcd/);
   assert.match(t, /git fetch origin rescue\/ffu-slot\/slot3/);
   assert.match(t, /its push failed \(denied\), so it is in git bundle att_000000000002/);
   assert.match(t, /earlier take of beast ffu slot2 saved this worker's work as branch rescue\/ffu-slot\/slot2-abcdef12-x \(on origin\)/);

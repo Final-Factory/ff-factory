@@ -121,7 +121,7 @@ import { LeftoverReaper, answerProcsAsk, installLeftoversShim, readEnvs, readLea
 import { POLL_MS as PROCS_POLL_MS, ProcsBroker, procsMailbox } from './procsBroker.ts';
 import { installPrShim } from './prFlow.ts';
 import { FFU_SLOTS_DEFAULT_MAX, installFfuSlotShim, readFfuSlotsReport, readSlotState, runFfuSlotSweep, slotCheckout, slotsBase } from './ffuSlots.ts';
-import { clonesIn, githubRepoOf, RESCUE_BUDGET_MS, RESCUE_KEPT, RESCUE_SCRATCH, rescueTimeouts, runMoveRescue, MOVE_RESCUE_HELLO, type RescueTarget } from './moveRescue.ts';
+import { clonesIn, githubRepoOf, removeScratch, RESCUE_BUDGET_MS, RESCUE_KEPT, RESCUE_SCRATCH, rescueTimeouts, runMoveRescue, MOVE_RESCUE_HELLO, sweepScratch, type RescueTarget } from './moveRescue.ts';
 import type { MoveRescueReport } from '../server/moveRescue.ts';
 import { FfuSlotAutoSweep } from './ffuSlotAutoSweep.ts';
 import { agentNodePathDir, shimNode } from '../server/agentNode.ts';
@@ -2145,7 +2145,16 @@ export class Daemon {
     const temp = this.sessionTemps(msg.session).find((d) => fs.existsSync(d));
     // The third review, H2: in the daemon's own folder, never the worker's temp folder, where a planted symlink at the
     // archive's name made the daemon overwrite the file it named. Removed once the rescue ends (what it held is published).
-    const scratch = path.join(appDirOfConfig(this.cfg), RESCUE_SCRATCH, msg.session.replace(/[^A-Za-z0-9_-]/g, '-').slice(0, 64));
+    const scratchName = (s: string) => s.replace(/[^A-Za-z0-9_-]/g, '-').slice(0, 64);
+    const scratch = path.join(appDirOfConfig(this.cfg), RESCUE_SCRATCH, scratchName(msg.session));
+    // The eighth review of PR #1673, L-5: what a crash, a restart or a remove that failed left of earlier rescues (an hour
+    // old, and not a running one's) goes now.
+    try {
+      const swept = sweepScratch(path.dirname(scratch), new Set([...this.moveRescues.keys()].map(scratchName)));
+      if (swept.removed.length || swept.failed.length) log(`move rescue (w6998): swept ${swept.removed.length} old scratch folder(s)${swept.failed.length ? `; ${swept.failed.join(', ')} would not go` : ''}`);
+    } catch (e) {
+      log(`move rescue (w6998): the scratch sweep failed: ${(e as Error).message}`);
+    }
     // The second review, L3: every step ends inside the portal's five-minute wait at "on", so a publish never comes after
     // the call it serves has closed.
     const deadline = Date.now() + RESCUE_BUDGET_MS;
@@ -2204,7 +2213,11 @@ export class Daemon {
         const p = ((await res.json()) as { private?: unknown }).private;
         return typeof p === 'boolean' ? p : undefined;
       },
-    }).finally(() => fs.rmSync(scratch, { recursive: true, force: true }));
+    }).finally(() => {
+      // The eighth review, M-3: a remove that fails is logged, never the report's end (sweepScratch takes the folder later).
+      const left = removeScratch(scratch);
+      if (left) log(`move rescue (w6998): ${scratch} was not removed (${left}); a later rescue sweeps it`);
+    });
     if (notes.length) report.notes = [...notes, ...(report.notes ?? [])];
     const earlier = (state.rescues ?? []).filter((r) => r.holder === msg.session || r.holder === msg.session.slice(0, 8));
     if (earlier.length) report.slotRescues = earlier.map((r) => ({ branch: r.pushedAs ?? r.branch, pushed: r.pushed, slot: r.slot }));

@@ -7,7 +7,7 @@ import path from 'node:path';
 import { gitSpawnSync } from '../server/safeGit.ts';
 import zlib from 'node:zlib';
 import { createHash } from 'node:crypto';
-import { BUNDLE_MAX_EXCLUDES, bundleBase, githubRepoOf, leadsElsewhere, clonesIn, MOVE_RESCUE_HELLO, packTar, pinnedConfig, REMOTE_GUARD, remoteFor, rescueTimeouts, runMoveRescue, tempFiles, RESCUE_SCRATCH, type MoveRescueDeps } from './moveRescue.ts';
+import { BUNDLE_MAX_EXCLUDES, bundleBase, githubRepoOf, leadsElsewhere, clonesIn, MOVE_RESCUE_HELLO, packTar, pinnedConfig, REMOTE_GUARD, remoteFor, removeScratch, rescueTimeouts, runMoveRescue, SCRATCH_SWEEP_AGE_MS, sweepScratch, tempFiles, RESCUE_SCRATCH, type MoveRescueDeps } from './moveRescue.ts';
 
 const ID = ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', '-c', 'init.defaultBranch=main'];
 
@@ -603,6 +603,7 @@ test('w6998, the fourth review M-C: every call that reaches a remote names origi
   git(clone, 'remote', 'set-url', 'origin', gh);
   fs.writeFileSync(path.join(clone, 'a.txt'), 'two\n');
   const calls: string[][] = [];
+  const cwds: string[] = [];
   const network = (args: string[]) => args.some((a) => ['push', 'ls-remote', 'fetch', 'lfs'].includes(a));
   const d = deps(root, {
     targets: [{ dir: clone, label: 'sandbox slot2' }],
@@ -613,6 +614,7 @@ test('w6998, the fourth review M-C: every call that reaches a remote names origi
     git: async (args, cwd, env) => {
       if (!network(args)) return runGit(args, cwd, env);
       calls.push(args);
+      cwds.push(cwd);
       return args.includes('push') ? { code: 1, out: '', err: 'no network in this test' } : { code: 0, out: '', err: '' };
     },
   });
@@ -623,17 +625,16 @@ test('w6998, the fourth review M-C: every call that reaches a remote names origi
   for (const a of calls) {
     // pinnedConfig's own -c pairs come first (the seventh review), then the guard.
     const g = a.slice(a.indexOf(REMOTE_GUARD[1]!) - 1);
-    assert.deepEqual(a.slice(0, a.length - g.length), pinnedConfig(a.find((x) => x.startsWith('lfs.storage='))?.slice('lfs.storage='.length)), a.join(' '));
+    // The push carries pinnedConfig's LFS store; the listing (the eighth review, L-3) runs no filter, so none.
+    assert.deepEqual(a.slice(0, a.length - g.length), a.includes('push') ? pinnedConfig(a.find((x) => x.startsWith('lfs.storage='))?.slice('lfs.storage='.length)) : [], a.join(' '));
     assert.deepEqual(g.slice(0, REMOTE_GUARD.length), REMOTE_GUARD, a.join(' '));
-    if (a.includes('push')) {
-      // Pushed from the scratch repository by its own remote, which the command line sets to origin's URL (git-lfs scans
-      // against refs/remotes/origin/*): no remote of the checkout's config is used.
-      assert.deepEqual(g.slice(REMOTE_GUARD.length, REMOTE_GUARD.length + 5), ['-c', `remote.origin.url=${gh}`, 'push', '--quiet', 'origin'], a.join(' '));
-    } else {
-      assert.ok(a.includes(gh), `${a.join(' ')}: names the URL`);
-      assert.ok(!a.includes('origin'), `${a.join(' ')}: not the remote by name`);
-    }
+    // Both from the scratch repository by its own remote, which the command line sets to origin's URL (git-lfs scans against
+    // refs/remotes/origin/*): no remote or other config of the checkout's is used.
+    assert.deepEqual(g.slice(REMOTE_GUARD.length, REMOTE_GUARD.length + 3), ['-c', `remote.origin.url=${gh}`, a.includes('push') ? 'push' : 'ls-remote'], a.join(' '));
+    assert.equal(a.at(-1) === 'origin' || a.includes('origin'), true, a.join(' '));
   }
+  // The eighth review of PR #1673, L-3: neither runs in the checkout, whose config a worker could change after the scan.
+  for (const c of cwds) assert.match(c, /[\\/]scratch[\\/]repo-/, c);
   fs.rmSync(root, { recursive: true, force: true });
 });
 
@@ -978,5 +979,142 @@ test('w6998, PR #1673: a file the index records as clean only because it is raci
   assert.equal(c.dirty, 1);
   assert.equal(c.rescue?.pushed, true, JSON.stringify(c));
   assert.equal(git(path.join(root, 'origin.git'), 'show', `${c.rescue!.ref}:a.txt`), 'two');
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('w6998, the eighth review of PR #1673, M-1: with no push, the bundle\'s LFS files go in an archive beside it, and a clone of origin checks them out', { skip: !hasLfs && 'no git-lfs here' }, async () => {
+  const { root, origin, clone } = setup();
+  git(clone, 'remote', 'set-url', 'origin', pathToFileURL(origin).href);
+  git(clone, 'lfs', 'install', '--local');
+  git(clone, 'lfs', 'track', '*.bin');
+  git(clone, 'add', '-A');
+  git(clone, 'commit', '-q', '-m', 'track');
+  git(clone, 'push', '-q', 'origin', 'work');
+  // One LFS file in an unpushed commit (its object only in the checkout's .git/lfs), one new and uncommitted (its object
+  // only where the snapshot's clean filter stores it, the scratch repository).
+  fs.writeFileSync(path.join(clone, 'old.bin'), 'committed, not pushed\n');
+  git(clone, 'add', '-A');
+  git(clone, 'commit', '-q', '-m', 'unpushed lfs');
+  fs.writeFileSync(path.join(clone, 'new.bin'), 'new and uncommitted\n');
+  const d = deps(root, { targets: [{ dir: clone, label: 'sandbox agent4' }], originPrivate: async () => false });
+  const r = await runMoveRescue(d);
+  const c = r.checkouts[0]!;
+  assert.equal(c.rescue?.pushed, false, JSON.stringify(c));
+  assert.ok(c.rescue?.bundle, JSON.stringify(c));
+  assert.equal(c.rescue?.lfs?.files, 2, JSON.stringify(c));
+  assert.ok(c.rescue?.lfs?.attachment, JSON.stringify(c));
+  const tgz = d.published.find((f) => f.endsWith('.lfs.tar.gz'))!;
+  const bundle = d.published.find((f) => f.endsWith('.bundle'))!;
+  // What the handover tells the new worker to do, done: fetch the bundle, unpack the archive into .git/lfs/objects, check out.
+  const fresh = path.join(root, 'fresh');
+  git(root, 'clone', '-q', origin, fresh);
+  git(fresh, 'lfs', 'install', '--local');
+  git(fresh, 'fetch', '-q', bundle, `${c.rescue!.ref}:got`);
+  const objs = path.join(fresh, '.git', 'lfs', 'objects');
+  fs.mkdirSync(objs, { recursive: true });
+  const { spawnSync } = await import('node:child_process');
+  const t = spawnSync('tar', ['-xzf', path.relative(objs, tgz), '-C', '.'], { encoding: 'utf8', cwd: objs });
+  if (!t.error) {
+    assert.equal(t.status, 0, t.stderr);
+    // The remote is a folder holding none of them, so the content can only come from the archive.
+    git(fresh, 'checkout', '-q', 'got');
+    assert.equal(fs.readFileSync(path.join(fresh, 'old.bin'), 'utf8'), 'committed, not pushed\n');
+    assert.equal(fs.readFileSync(path.join(fresh, 'new.bin'), 'utf8'), 'new and uncommitted\n');
+  } else for (const s of ['committed, not pushed\n', 'new and uncommitted\n']) assert.ok(zlib.gunzipSync(fs.readFileSync(tgz)).includes(lfsOid(s)));
+  // And the handover says where they are.
+  const { rescueText } = await import('../server/moveRescue.ts');
+  assert.match(rescueText(r, 'pc'), /its 2 LFS file\(s\) \([^)]*\) are in attachment att_\d{12}, a \.tar\.gz to unpack into \.git\/lfs\/objects/);
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('w6998, the eighth review of PR #1673, M-2: another branch\'s unpushed commit and the stashes are rescued and named', async () => {
+  const { root, origin, clone } = setup();
+  git(clone, 'remote', 'set-url', 'origin', pathToFileURL(origin).href);
+  git(clone, 'checkout', '-q', '-b', 'side.v1.x');
+  fs.writeFileSync(path.join(clone, 'side.txt'), 'side\n');
+  git(clone, 'add', '-A');
+  git(clone, 'commit', '-q', '-m', 'side, never pushed');
+  const side = git(clone, 'rev-parse', 'HEAD');
+  git(clone, 'checkout', '-q', 'work');
+  // A branch whose tip origin has is not counted.
+  git(clone, 'branch', 'pushed-copy', 'work');
+  fs.writeFileSync(path.join(clone, 'a.txt'), 'stashed one\n');
+  git(clone, 'stash', 'push', '-q');
+  fs.writeFileSync(path.join(clone, 'a.txt'), 'stashed two\n');
+  git(clone, 'stash', 'push', '-q');
+  const stashes = git(clone, 'log', '-g', '--format=%H', 'refs/stash').split('\n');
+  assert.equal(git(clone, 'status', '--porcelain'), '');
+  // At "warn" they are reported, where before the survey said nothing was unpushed.
+  const warn = (await runMoveRescue(deps(root, { targets: [{ dir: clone, label: 'sandbox agent4' }], save: false }))).checkouts[0]!;
+  assert.deepEqual(warn.others?.map((o) => o.name), ['branch side.v1.x', 'stash@{0}', 'stash@{1}']);
+  const { rescueText } = await import('../server/moveRescue.ts');
+  assert.match(rescueText({ session: 's', request: 'w1', saved: false, at: '', checkouts: [warn] }, 'pc'), /3 other branch\(es\) or stash\(es\) origin lacks \(branch side\.v1\.x, stash@\{0\}, stash@\{1\}\)/);
+  // At "on" each is pushed on a ref of its own beside HEAD's.
+  const c = (await runMoveRescue(deps(root, { targets: [{ dir: clone, label: 'sandbox agent4' }] }))).checkouts[0]!;
+  assert.equal(c.rescue?.pushed, true, JSON.stringify(c));
+  const extra = c.rescue!.extra!;
+  assert.deepEqual(extra.map((e) => e.of), ['branch side.v1.x', 'stash@{0}', 'stash@{1}']);
+  assert.deepEqual(extra.map((e) => e.sha), [side, ...stashes]);
+  for (const e of extra) assert.equal(git(origin, 'rev-parse', `refs/heads/${e.ref}`), e.sha, e.ref);
+  assert.match(extra[0]!.ref, /^rescue\/move\/w9999-abcdef12-branch-side-v1-x-[0-9a-f]{8}$/);
+  assert.equal(git(origin, 'show', `${extra[1]!.sha}:a.txt`), 'stashed two');
+  // Untouched: the checkout's branches, stashes and work tree.
+  assert.equal(git(clone, 'log', '-g', '--format=%H', 'refs/stash'), stashes.join('\n'));
+  assert.equal(git(clone, 'rev-parse', 'side.v1.x'), side);
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('w6998, the eighth review of PR #1673, M-2: with no push, the other tips go in the same bundle', async () => {
+  const { root, clone } = setup();
+  git(clone, 'checkout', '-q', '-b', 'side');
+  fs.writeFileSync(path.join(clone, 'side.txt'), 'side\n');
+  git(clone, 'add', '-A');
+  git(clone, 'commit', '-q', '-m', 'side');
+  const side = git(clone, 'rev-parse', 'HEAD');
+  git(clone, 'checkout', '-q', 'work');
+  const d = deps(root, { targets: [{ dir: clone, label: 'sandbox agent4' }], originPrivate: async () => false });
+  const c = (await runMoveRescue(d)).checkouts[0]!;
+  assert.equal(c.rescue?.pushed, false);
+  const fresh = path.join(root, 'fresh');
+  git(root, 'clone', '-q', path.join(root, 'origin.git'), fresh);
+  git(fresh, 'fetch', '-q', d.published[0]!, `${c.rescue!.extra![0]!.ref}:got`);
+  assert.equal(git(fresh, 'rev-parse', 'got'), side);
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('w6998, the eighth review of PR #1673, L-2: a commit pushed only to another remote is unpushed for origin', async () => {
+  const { root, clone } = setup();
+  const up = path.join(root, 'upstream.git');
+  fs.mkdirSync(up);
+  git(up, 'init', '--bare', '-q');
+  git(clone, 'remote', 'add', 'upstream', up);
+  fs.writeFileSync(path.join(clone, 'b.txt'), 'b\n');
+  git(clone, 'add', '-A');
+  git(clone, 'commit', '-q', '-m', 'upstream only');
+  git(clone, 'push', '-q', 'upstream', 'work');
+  const c = (await runMoveRescue(deps(root, { targets: [{ dir: clone, label: 'sandbox agent4' }], save: false }))).checkouts[0]!;
+  assert.equal(c.unpushed, 1, JSON.stringify(c));
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('w6998, the eighth review of PR #1673, M-3 and L-5: a scratch folder that will not go is answered, never thrown, and swept later', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'w6998-'));
+  const base = path.join(root, RESCUE_SCRATCH);
+  const stuck = path.join(base, 'stuck');
+  fs.mkdirSync(path.join(stuck, 'inner'), { recursive: true });
+  fs.writeFileSync(path.join(stuck, 'inner', 'f'), 'x');
+  // A folder whose entries cannot be removed, as a Windows folder a live process runs in.
+  fs.chmodSync(path.join(stuck, 'inner'), 0o500);
+  const why = removeScratch(stuck);
+  assert.match(why ?? '', /EACCES|EPERM/);
+  fs.chmodSync(path.join(stuck, 'inner'), 0o700);
+  // The sweep takes what is an hour old and not running, and leaves the rest.
+  for (const n of ['old', 'running', 'young']) fs.mkdirSync(path.join(base, n));
+  const hourAgo = new Date(Date.now() - SCRATCH_SWEEP_AGE_MS - 60_000);
+  for (const n of ['old', 'running']) fs.utimesSync(path.join(base, n), hourAgo, hourAgo);
+  fs.utimesSync(stuck, hourAgo, hourAgo);
+  const s = sweepScratch(base, new Set(['running']));
+  assert.deepEqual(s.removed.sort(), ['old', 'stuck']);
+  assert.deepEqual(fs.readdirSync(base).sort(), ['running', 'young']);
   fs.rmSync(root, { recursive: true, force: true });
 });

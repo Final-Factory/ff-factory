@@ -72,9 +72,23 @@ export interface MoveRescueCheckout {
   head?: string;
   /** Uncommitted files (git status lines, untracked included). */
   dirty: number;
-  /** Commits on no remote branch. */
+  /** HEAD's commits on no branch of origin's (the eighth review, L-2). */
   unpushed: number;
-  rescue?: { ref: string; sha: string; pushed: boolean; bundle?: string; error?: string };
+  /** Its other branches and stashes that origin lacks (the eighth review of PR #1673, M-2): "branch side", "stash@{0}". */
+  others?: { name: string; sha: string }[];
+  /** How many more there were than the rescue takes (machine/moveRescue.ts MAX_OTHER_TIPS). */
+  othersLeftOut?: number;
+  rescue?: {
+    ref: string;
+    sha: string;
+    pushed: boolean;
+    /** Each of `others`, saved on a ref of its own beside `ref` (pushed with it, or in the same bundle). */
+    extra?: { ref: string; sha: string; of: string }[];
+    bundle?: string;
+    /** The eighth review, M-1: with a bundle, the LFS objects its commits need, as a .tar.gz of .git/lfs/objects. */
+    lfs?: { files: number; bytes: number; attachment?: string; error?: string };
+    error?: string;
+  };
   error?: string;
 }
 
@@ -111,7 +125,7 @@ const mb = (n: number) => (n >= 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(1)} M
 
 /** Whether the report found anything the new worker lacks. */
 export function rescueFoundWork(r: MoveRescueReport): boolean {
-  return r.checkouts.some((c) => c.dirty || c.unpushed || c.rescue) || !!r.temp?.files || !!r.slotRescues?.length || !!r.notes?.length;
+  return r.checkouts.some((c) => c.dirty || c.unpushed || c.others?.length || c.rescue) || !!r.temp?.files || !!r.slotRescues?.length || !!r.notes?.length;
 }
 
 /**
@@ -121,12 +135,17 @@ export function rescueFoundWork(r: MoveRescueReport): boolean {
 export function rescueText(r: MoveRescueReport, machine: string): string {
   const parts: string[] = [];
   for (const c of r.checkouts) {
-    if (!c.dirty && !c.unpushed && !c.rescue) continue;
-    const what = [c.dirty ? `${c.dirty} uncommitted file(s)` : '', c.unpushed ? `${c.unpushed} commit(s) on no remote branch` : ''].filter(Boolean).join(' and ');
+    if (!c.dirty && !c.unpushed && !c.others?.length && !c.rescue) continue;
+    const others = c.others?.length ? `${c.others.length + (c.othersLeftOut ?? 0)} other branch(es) or stash(es) origin lacks (${c.others.map((o) => o.name).join(', ')}${c.othersLeftOut ? `, and ${c.othersLeftOut} more the rescue left behind` : ''})` : '';
+    const what = [c.dirty ? `${c.dirty} uncommitted file(s)` : '', c.unpushed ? `${c.unpushed} commit(s) on no branch of origin's` : '', others].filter(Boolean).join(' and ');
     const on = `${machine} ${c.label}${c.branch ? ` (on ${c.branch})` : ''}`;
-    if (c.rescue?.pushed) parts.push(`${on} had ${what}: saved and pushed as branch ${c.rescue.ref} (${c.rescue.sha.slice(0, 10)}); \`git fetch origin ${c.rescue.ref}\` and check it out or cherry-pick it${c.rescue.error ? ` (${c.rescue.error})` : ''}`);
-    else if (c.rescue?.bundle) parts.push(`${on} had ${what}: its push failed (${c.rescue.error ?? 'no reason given'}), so it is in git bundle ${c.rescue.bundle} (fetch_attachment, then \`git fetch <file> ${c.rescue.ref}\`)`);
-    else if (c.rescue) parts.push(`${on} had ${what}: saved as ${c.rescue.ref} (${c.rescue.sha.slice(0, 10)}) but neither pushed nor published (${c.rescue.error ?? 'not pushed'})`);
+    const x = c.rescue?.extra ?? [];
+    const extra = x.length ? `; its ${x.map((e) => `${e.of} as ${e.ref}`).join(', ')}` : '';
+    const lfs = c.rescue?.lfs;
+    const lfsText = !lfs ? '' : lfs.attachment ? `; its ${lfs.files} LFS file(s) (${mb(lfs.bytes)}) are in attachment ${lfs.attachment}, a .tar.gz to unpack into .git/lfs/objects (\`tar -xzf <file> -C .git/lfs/objects\`) before you check it out${lfs.error ? ` (${lfs.error})` : ''}` : `; its ${lfs.files} LFS file(s) were not published (${lfs.error ?? 'no reason given'}): the bundle has only their pointers`;
+    if (c.rescue?.pushed) parts.push(`${on} had ${what}: saved and pushed as branch ${c.rescue.ref} (${c.rescue.sha.slice(0, 10)})${extra}; \`git fetch origin ${c.rescue.ref}\` and check it out or cherry-pick it${c.rescue.error ? ` (${c.rescue.error})` : ''}`);
+    else if (c.rescue?.bundle) parts.push(`${on} had ${what}: its push failed (${c.rescue.error ?? 'no reason given'}), so it is in git bundle ${c.rescue.bundle} as ${c.rescue.ref}${extra} (fetch_attachment, then \`git fetch <file> ${c.rescue.ref}\`)${lfsText}`);
+    else if (c.rescue) parts.push(`${on} had ${what}: saved as ${c.rescue.ref} (${c.rescue.sha.slice(0, 10)})${extra} but neither pushed nor published (${c.rescue.error ?? 'not pushed'})${lfsText}`);
     else if (c.error) parts.push(`${on} had ${what}, and the rescue could not save it (${c.error})`);
     else parts.push(`${on} has ${what}, not saved (the move rescue only reads on ${machine} for now)`);
   }

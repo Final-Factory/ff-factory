@@ -374,8 +374,55 @@ export async function packTar(dir: string, files: Pick<TempFile, 'rel' | 'dev' |
  */
 export const READ_ONLY_GIT: NodeJS.ProcessEnv = { GIT_OPTIONAL_LOCKS: '0' };
 
-/** What is not on origin in one checkout: its branch and tip, uncommitted files, and commits on no remote branch. */
-export async function surveyCheckout(git: MoveRescueDeps['git'], dir: string): Promise<{ branch?: string; head?: string; dirty: number; unpushed: number; error?: string }> {
+/**
+ * The eighth review of PR #1673, M-2: at most this many other branch tips and stashes of a checkout are rescued; the rest are
+ * counted (othersLeftOut) and named in the handover as left behind.
+ */
+export const MAX_OTHER_TIPS = 40;
+
+/** A branch tip other than HEAD's, or a stash, that origin lacks (the eighth review of PR #1673, M-2). */
+export interface OtherTip {
+  /** "branch side", "stash@{0}". */
+  name: string;
+  sha: string;
+}
+
+/**
+ * The tips of a checkout besides HEAD that hold work origin lacks: each local branch whose tip is on no branch of origin's
+ * (refs/remotes/origin/*), and each stash (refs/stash and its reflog). The eighth review of PR #1673, M-2: a commit on a
+ * branch the worker had switched away from, or a stash, was not rescued, and the handover said "nothing unpushed".
+ */
+async function otherTips(git: MoveRescueDeps['git'], dir: string, head: string, branch: string | undefined): Promise<{ tips: OtherTip[]; leftOut: number } | { error: string }> {
+  const fe = await git(['for-each-ref', '--format=%(objectname) %(refname)', 'refs/heads'], dir, READ_ONLY_GIT);
+  if (fe.code !== 0) return { error: `not read: git for-each-ref: ${short(fe.err) || `exit ${fe.code}`}` };
+  const heads = fe.out
+    .split('\n')
+    .map((l) => l.trim().split(' '))
+    .filter((p): p is [string, string] => p.length === 2 && /^[0-9a-f]{40,64}$/.test(p[0]!) && p[1]!.startsWith('refs/heads/'))
+    .filter(([sha, ref]) => sha !== head && ref !== `refs/heads/${branch ?? ''}`);
+  const all: OtherTip[] = [];
+  if (heads.length) {
+    // One call for every branch: a tip origin has is not listed, and a tip it lacks always is (it is reachable from itself).
+    const rl = await git(['rev-list', '--branches', '--not', '--remotes=origin'], dir, READ_ONLY_GIT);
+    if (rl.code !== 0) return { error: `not read: git rev-list --branches: ${short(rl.err) || `exit ${rl.code}`}` };
+    const lacking = new Set(rl.out.split('\n').map((l) => l.trim()));
+    for (const [sha, ref] of heads) if (lacking.has(sha)) all.push({ name: `branch ${ref.slice('refs/heads/'.length)}`, sha });
+  }
+  const has = await git(['rev-parse', '--verify', '--quiet', 'refs/stash'], dir, READ_ONLY_GIT);
+  if (has.code === 0 && has.out.trim()) {
+    const st = await git(['log', '-g', '--format=%H', 'refs/stash', '--'], dir, READ_ONLY_GIT);
+    const shas = st.code === 0 ? st.out.split('\n').map((l) => l.trim()).filter((s) => /^[0-9a-f]{40,64}$/.test(s)) : [has.out.trim()];
+    shas.forEach((sha, i) => all.push({ name: `stash@{${i}}`, sha }));
+  }
+  return { tips: all.slice(0, MAX_OTHER_TIPS), leftOut: Math.max(0, all.length - MAX_OTHER_TIPS) };
+}
+
+/**
+ * What is not on origin in one checkout: its branch and tip, uncommitted files, commits on no branch of origin's (the eighth
+ * review of PR #1673, L-2: of origin's, where the new worker fetches, not of any remote's), and its other branches and
+ * stashes that origin lacks (M-2).
+ */
+export async function surveyCheckout(git: MoveRescueDeps['git'], dir: string): Promise<{ branch?: string; head?: string; dirty: number; unpushed: number; others?: OtherTip[]; othersLeftOut?: number; error?: string }> {
   const head = await git(['rev-parse', '--verify', '--quiet', 'HEAD'], dir, READ_ONLY_GIT);
   if (head.code !== 0) return { dirty: 0, unpushed: 0, error: short(head.err) || 'no commit checked out' };
   const branch = (await git(['symbolic-ref', '--quiet', '--short', 'HEAD'], dir, READ_ONLY_GIT)).out.trim() || undefined;
@@ -385,9 +432,12 @@ export async function surveyCheckout(git: MoveRescueDeps['git'], dir: string): P
   const st = await git(['status', '--porcelain', '--untracked-files=normal'], dir, READ_ONLY_GIT);
   if (st.code !== 0) return { ...at, dirty: 0, unpushed: 0, error: `not read: git status: ${short(st.err) || `exit ${st.code}`}` };
   const dirty = st.out.split('\n').filter((l) => l.trim()).length;
-  const rl = await git(['rev-list', '--count', 'HEAD', '--not', '--remotes'], dir, READ_ONLY_GIT);
+  const rl = await git(['rev-list', '--count', 'HEAD', '--not', '--remotes=origin'], dir, READ_ONLY_GIT);
   if (rl.code !== 0) return { ...at, dirty, unpushed: 0, error: `not read: git rev-list: ${short(rl.err) || `exit ${rl.code}`}` };
-  return { ...at, dirty, unpushed: Number(rl.out.trim()) || 0 };
+  const unpushed = Number(rl.out.trim()) || 0;
+  const o = await otherTips(git, dir, at.head, branch);
+  if ('error' in o) return { ...at, dirty, unpushed, error: o.error };
+  return { ...at, dirty, unpushed, ...(o.tips.length ? { others: o.tips } : {}), ...(o.leftOut ? { othersLeftOut: o.leftOut } : {}) };
 }
 
 const safeName = (s: string) => s.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '') || 'x';
@@ -490,12 +540,14 @@ export async function remoteFor(d: MoveRescueDeps, dir: string): Promise<{ url: 
  * branches (the second review, M1: 1639 shas came to about 67,000 characters, past Windows' 32,767), and it costs two git
  * calls. With origin out of reach, or too many stale refs: its default branch (origin/HEAD), else a whole bundle.
  */
-export async function bundleBase(d: MoveRescueDeps, dir: string, ref: string, env: NodeJS.ProcessEnv): Promise<string[]> {
+export async function bundleBase(d: MoveRescueDeps, dir: string, ref: string, env: NodeJS.ProcessEnv, ls?: (remote: { url: string; args: string[] }) => Promise<GitRan>): Promise<string[]> {
   const tip = (await d.git(['rev-parse', ref], dir, READ_ONLY_GIT)).out.trim();
   const remote = await remoteFor(d, dir);
-  const ls = 'url' in remote ? await d.git([...remote.args, 'ls-remote', '--heads', remote.url], dir, env) : { code: 1, out: '', err: '' };
-  if (ls.code === 0) {
-    const live = new Set(ls.out.split('\n').map((l) => l.split('\t')[0]!.trim()).filter((s) => /^[0-9a-f]{40,64}$/.test(s)));
+  // The eighth review of PR #1673, L-3: with `ls` (the rescue's), the token-bearing listing runs in the scratch repository,
+  // as the push does, so no config of the checkout's (written between remoteFor's scan and the call) applies to it.
+  const listed = 'url' in remote ? await (ls ? ls(remote) : d.git([...remote.args, 'ls-remote', '--heads', remote.url], dir, env)) : { code: 1, out: '', err: '' };
+  if (listed.code === 0) {
+    const live = new Set(listed.out.split('\n').map((l) => l.split('\t')[0]!.trim()).filter((s) => /^[0-9a-f]{40,64}$/.test(s)));
     const fe = await d.git(['for-each-ref', '--format=%(objectname) %(refname:lstrip=2)', 'refs/remotes/origin'], dir, READ_ONLY_GIT);
     const mine = fe.code === 0 ? fe.out.split('\n').map((l) => l.trim()).filter(Boolean).map((l) => ({ sha: l.slice(0, l.indexOf(' ')), name: l.slice(l.indexOf(' ') + 1) })) : [];
     const out = mine.filter((r) => !live.has(r.sha) || r.sha === tip);
@@ -559,8 +611,9 @@ export function pinnedConfig(lfs?: string): string[] {
  * refuses the push for the rest ("missing", measured). So the LFS objects of the commits origin lacks are copied there from
  * the checkout's own LFS folder and the main clone's, read only, each kept only when its content hashes to its name.
  */
-async function seedLfs(d: MoveRescueDeps, git: MoveRescueDeps['git'], dir: string, sha: string, lfs: string, sources: string[], env: NodeJS.ProcessEnv): Promise<void> {
-  const log = await git(['log', '--format=', '--raw', '--no-abbrev', '--no-renames', '-m', sha, '--not', '--remotes', '--', ':(attr:filter=lfs)'], dir, { ...READ_ONLY_GIT, ...env });
+async function seedLfs(d: MoveRescueDeps, git: MoveRescueDeps['git'], dir: string, shas: string[], lfs: string, sources: string[], env: NodeJS.ProcessEnv): Promise<void> {
+  // Of origin's branches (the eighth review, L-2), for every tip the rescue saves (M-2).
+  const log = await git(['log', '--format=', '--raw', '--no-abbrev', '--no-renames', '-m', ...shas, '--not', '--remotes=origin', '--', ':(attr:filter=lfs)'], dir, { ...READ_ONLY_GIT, ...env });
   if (log.code !== 0) return;
   const blobs = [...new Set([...log.out.matchAll(/^:\d+ \d+ [0-9a-f]+ ([0-9a-f]{40,64}) [AMT]/gm)].map((m) => m[1]!).filter((b) => !/^0+$/.test(b)))];
   for (let i = 0; i < blobs.length; i += 100) {
@@ -606,8 +659,8 @@ export async function rescueCheckout(d: MoveRescueDeps, t: RescueTarget): Promis
   // Every call in the checkout is pinned to its own git folder and work tree (S-1).
   const dp: MoveRescueDeps = { ...d, git: (args, cwd, env) => d.git([...pinnedConfig(), ...args], cwd, { ...env, ...pin.env }) };
   const s = await surveyCheckout(dp.git, t.dir);
-  const base: MoveRescueCheckout = { label: t.label, ...(s.branch ? { branch: s.branch } : {}), ...(s.head ? { head: s.head } : {}), dirty: s.dirty, unpushed: s.unpushed, ...(s.error ? { error: s.error } : {}) };
-  if (s.error || !s.head || (!s.dirty && !s.unpushed) || !d.save) return base;
+  const base: MoveRescueCheckout = { label: t.label, ...(s.branch ? { branch: s.branch } : {}), ...(s.head ? { head: s.head } : {}), dirty: s.dirty, unpushed: s.unpushed, ...(s.others ? { others: s.others } : {}), ...(s.othersLeftOut ? { othersLeftOut: s.othersLeftOut } : {}), ...(s.error ? { error: s.error } : {}) };
+  if (s.error || !s.head || (!s.dirty && !s.unpushed && !s.others?.length) || !d.save) return base;
   // The second review, L4: a checkout another worker took during the rescue is left to it.
   const taken = d.stillOurs?.(t);
   if (taken) return { ...base, error: taken };
@@ -620,13 +673,21 @@ export async function rescueCheckout(d: MoveRescueDeps, t: RescueTarget): Promis
     fs.mkdirSync(lfs);
     const dl: MoveRescueDeps = { ...d, git: (args, cwd, env) => d.git([...pinnedConfig(lfs), ...args], cwd, { ...env, ...pin.env }) };
     const sha = s.dirty ? await snapshotCommit(dl, t.dir, pin, objects, t.label, s.branch) : s.head;
-    if (sha === s.head && !s.unpushed) return { ...base, dirty: 0 };
+    if (sha === s.head && !s.unpushed && !s.others?.length) return { ...base, dirty: 0 };
     // The third review, L4: asked again once the snapshot is made, just before anything is written or pushed.
     const takenNow = d.stillOurs?.(t);
     if (takenNow) return { ...base, error: takenNow };
     const who = safeName(d.session.slice(0, 8));
-    const ref = t.slot ? `rescue/ffu-slot/${t.slot}-${who}-${sha.slice(0, 8)}` : `rescue/move/${safeName(d.request)}-${who}-${sha.slice(0, 8)}`;
-    const out: MoveRescueCheckout = { ...base, rescue: { ref, sha, pushed: false } };
+    const stem = t.slot ? `rescue/ffu-slot/${t.slot}-${who}` : `rescue/move/${safeName(d.request)}-${who}`;
+    const ref = `${stem}-${sha.slice(0, 8)}`;
+    // The eighth review, M-2: each other branch and stash origin lacks gets a ref of its own beside HEAD's. No dots (a ref
+    // may not hold "..", nor end in ".lock"), and a branch's name cut short: the sha keeps each one apart.
+    const extra = (s.others ?? []).map((o) => {
+      const tag = o.name.startsWith('stash@{') ? `stash${o.name.slice(7, -1)}` : `branch-${safeName(o.name.slice('branch '.length)).replace(/\.+/g, '-').slice(0, 60)}`;
+      return { ref: `${stem}-${tag}-${o.sha.slice(0, 8)}`, sha: o.sha, of: o.name };
+    });
+    const out: MoveRescueCheckout = { ...base, rescue: { ref, sha, pushed: false, ...(extra.length ? { extra } : {}) } };
+    const tips = [{ ref, sha }, ...extra];
     // No hooks folder of its own (the second review, H1: one in the scratch folder, which the moved worker can write, ran a
     // planted hook with the token). Every git call here goes through the fence (server/safeGit.ts), whose core.hooksPath is
     // FF Factory's server/gitHooks: no hook of the clone's own runs (the w7016 review, M5), and git-lfs's pre-push there
@@ -648,26 +709,36 @@ export async function rescueCheckout(d: MoveRescueDeps, t: RescueTarget): Promis
     fs.writeFileSync(path.join(repo, 'packed-refs'), copied.length ? copied.sort((a, b) => (a.slice(a.indexOf(' ')) < b.slice(b.indexOf(' ')) ? -1 : 1)).join('\n') + '\n' : '', { flag: 'wx' });
     const found = await remoteFor(dp, t.dir);
     const remote = 'url' in found ? await privateOnly(d, found) : found;
-    if ('url' in remote) await seedLfs(d, dp.git, t.dir, sha, lfs, [path.join(pin.commonDir, 'lfs', 'objects'), ...(d.objectStores ?? []).map((o) => path.join(path.dirname(o), 'lfs', 'objects'))], objects);
+    // The LFS objects of every tip origin lacks, for the push's pre-push and, if it goes to a bundle, for its archive (M-1).
+    const lfsSources = [path.join(pin.commonDir, 'lfs', 'objects'), ...(d.objectStores ?? []).map((o) => path.join(path.dirname(o), 'lfs', 'objects'))];
+    await seedLfs(d, dp.git, t.dir, tips.map((x) => x.sha), lfs, lfsSources, objects);
     // By the name `origin`, which git-lfs scans against (its refs/remotes/origin/*): the scratch repository's own remote, set on
-    // the command line to the URL just checked, with no config of the checkout's.
-    const push = 'url' in remote ? await d.git([...pinnedConfig(lfs), ...remote.args, '-c', `remote.origin.url=${remote.url}`, 'push', '--quiet', 'origin', `${sha}:refs/heads/${ref}`], repo, { ...env, GIT_DIR: repo }) : undefined;
+    // the command line to the URL just checked, with no config of the checkout's. --atomic: every tip lands, or none does.
+    const inScratch = (r: { url: string; args: string[] }, args: string[], cfg: string[] = []) => d.git([...cfg, ...r.args, '-c', `remote.origin.url=${r.url}`, ...args], repo, { ...env, GIT_DIR: repo });
+    const push = 'url' in remote ? await inScratch(remote, ['push', '--quiet', ...(extra.length ? ['--atomic'] : []), 'origin', ...tips.map((x) => `${x.sha}:refs/heads/${x.ref}`)], pinnedConfig(lfs)) : undefined;
     if (push?.code === 0) {
       out.rescue!.pushed = true;
       return out;
     }
     out.rescue!.error = push ? short(push.err) || `git push exit ${push.code}` : (remote as { error: string }).error;
-    // Not on origin: a bundle of what origin lacks goes as an attachment, made in the scratch repository from the ref and
+    // Not on origin: a bundle of what origin lacks goes as an attachment, made in the scratch repository from the refs and
     // the checkout's refs/remotes/origin/* copied there above.
-    const baseArgs = await bundleBase(dp, t.dir, sha, env);
-    const made = await d.git(['update-ref', `refs/heads/${ref}`, sha], repo, { GIT_DIR: repo });
-    if (made.code !== 0) throw new Error(`git update-ref: ${short(made.err) || `exit ${made.code}`}`);
+    const baseArgs = await bundleBase(dp, t.dir, sha, env, (r) => inScratch(r, ['ls-remote', '--heads', 'origin']));
+    for (const x of tips) {
+      const made = await d.git(['update-ref', `refs/heads/${x.ref}`, x.sha], repo, { GIT_DIR: repo });
+      if (made.code !== 0) throw new Error(`git update-ref: ${short(made.err) || `exit ${made.code}`}`);
+    }
     const file = path.join(d.scratch, `${safeName(ref)}.bundle`);
-    const bundle = await d.git(['bundle', 'create', file, `refs/heads/${ref}`, ...baseArgs], repo, { GIT_DIR: repo });
+    const bundle = await d.git(['bundle', 'create', file, ...tips.map((x) => `refs/heads/${x.ref}`), ...baseArgs], repo, { GIT_DIR: repo });
     if (bundle.code !== 0) {
       out.rescue!.error += `; the bundle failed too: ${short(bundle.err)}`;
       return out;
     }
+    // The eighth review, M-1: a bundle carries an LFS file's pointer only, and its content is in the scratch repository's
+    // lfs folder (the snapshot's) or the checkout's (an unpushed commit's), neither of which the new worker reaches; the
+    // scratch folder is removed when the rescue ends. So those objects go in an archive of their own beside the bundle.
+    const lfsFiles = await lfsArchive(d, path.join(lfs, 'objects'), path.join(d.scratch, `${safeName(ref)}.lfs.tar.gz`));
+    if (lfsFiles) out.rescue!.lfs = lfsFiles;
     const size = fs.statSync(file).size;
     if (d.maxBytes && size > d.maxBytes) {
       out.rescue!.error += `; its bundle (${Math.round(size / 1024 / 1024)} MB) is over the portal's attachment limit${keepBundle(d, file)}`;
@@ -682,6 +753,38 @@ export async function rescueCheckout(d: MoveRescueDeps, t: RescueTarget): Promis
   } catch (e) {
     return { ...base, error: short((e as Error).message) };
   }
+}
+
+/**
+ * The eighth review of PR #1673, M-1: pack the LFS objects in `objects` (the scratch repository's lfs/objects: what the
+ * snapshot stored and seedLfs copied, every one checked against its name) into `file`, a .tar.gz of <xx>/<yy>/<oid> to
+ * unpack into .git/lfs/objects, and publish it; one over the portal's limit, or whose publish failed, is kept as a bundle is.
+ * Answers undefined when there are none.
+ */
+async function lfsArchive(d: MoveRescueDeps, objects: string, file: string): Promise<{ files: number; bytes: number; attachment?: string; error?: string } | undefined> {
+  if (!fs.existsSync(objects)) return undefined;
+  const { files, skipped, stopped } = await tempFiles(objects, { files: 100_000, fileBytes: Number.MAX_SAFE_INTEGER, totalBytes: Number.MAX_SAFE_INTEGER });
+  const objs = files.filter((f) => /^[0-9a-f]{2}\/[0-9a-f]{2}\/[0-9a-f]{64}$/.test(f.rel));
+  if (!objs.length) return undefined;
+  const bytes = objs.reduce((n, f) => n + f.bytes, 0);
+  const r: { files: number; bytes: number; attachment?: string; error?: string } = { files: objs.length, bytes };
+  try {
+    const packed = await packTar(objects, objs, file);
+    if (packed.packed < objs.length || skipped || stopped) r.error = `only ${packed.packed} of its LFS objects could be packed`;
+    const size = fs.statSync(file).size;
+    if (d.maxBytes && size > d.maxBytes) {
+      r.error = `its LFS objects (${Math.round(size / 1024 / 1024)} MB) are over the portal's attachment limit${keepBundle(d, file)}`;
+      return r;
+    }
+    try {
+      r.attachment = await d.publish(file, path.basename(file));
+    } catch (e) {
+      r.error = `publishing its LFS objects failed: ${short((e as Error).message)}${keepBundle(d, file)}`;
+    }
+  } catch (e) {
+    r.error = `its LFS objects could not be packed: ${short((e as Error).message)}`;
+  }
+  return r;
 }
 
 /** Move a bundle that could not be published to `d.keep`, and say where it is (S-2: nothing is left in the checkout). */
@@ -793,3 +896,44 @@ export function scratchProblem(scratch: string): string | undefined {
   }
 }
 
+
+/**
+ * Remove a rescue's scratch folder, answering why it could not be, never throwing (the eighth review of PR #1673, M-3): a
+ * remove that threw after branches were pushed and attachments published lost the whole report, refs and ids. On Windows a
+ * folder a live process runs in (git-remote-https or git-lfs past a git call's timeout) or that an antivirus holds cannot go
+ * at once; sweepScratch takes it later.
+ */
+export function removeScratch(dir: string): string | undefined {
+  try {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
+    return undefined;
+  } catch (e) {
+    return short((e as Error).message);
+  }
+}
+
+/** A session's scratch folder is swept once nothing has run in it for this long (RESCUE_BUDGET_MS and its publishes are far shorter). */
+export const SCRATCH_SWEEP_AGE_MS = 60 * 60_000;
+
+/**
+ * The eighth review of PR #1673, L-5: remove the session folders under `root` (<app>/.ff-move-rescue) that a crash, a restart or
+ * a failed remove left, once SCRATCH_SWEEP_AGE_MS old and not a running rescue's (`running`, by folder name). Only the
+ * daemon's own folder, never a link out of it: answers the names removed and any that would not go.
+ */
+export function sweepScratch(root: string, running: Set<string>, now = Date.now()): { removed: string[]; failed: string[] } {
+  const out = { removed: [] as string[], failed: [] as string[] };
+  if (!fs.existsSync(root) || isLink(root) || leadsElsewhere(root)) return out;
+  for (const n of fs.readdirSync(root, { withFileTypes: true })) {
+    if (running.has(n.name)) continue;
+    const p = path.join(root, n.name);
+    try {
+      const st = fs.lstatSync(p);
+      if (now - st.mtimeMs < SCRATCH_SWEEP_AGE_MS) continue;
+      // A link is removed as itself (rmSync never follows it), which is all of it the daemon made.
+      (removeScratch(p) ? out.failed : out.removed).push(n.name);
+    } catch {
+      out.failed.push(n.name);
+    }
+  }
+  return out;
+}

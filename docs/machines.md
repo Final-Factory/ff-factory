@@ -3409,7 +3409,25 @@ LothDesktop and Beast, not just when BEAST is full").
       copy of the checkout's `refs/remotes/origin/*` and is pushed by its own remote `origin`, set on the command line to the
       checked URL: git-lfs's pre-push leaves out only what `--remotes=<the remote it was given>` names, and from a repository
       with no remote refs it took every LFS object in the branch's history and refused the push for one origin already had
-      (measured on Windows CI, "(missing) a.bin").
+      (measured on Windows CI, "(missing) a.bin"). The eighth (w7134) failed it on three Mediums. M-1: a bundle carries
+      only an LFS file's pointer, and its content was only in the scratch folder (the snapshot's) or the checkout's
+      `.git/lfs` (an unpushed commit's), so with no push it was lost; now the LFS objects of every saved tip go in a second
+      attachment beside the bundle, a `.tar.gz` of `<xx>/<yy>/<oid>` to unpack into `.git/lfs/objects`, which the handover
+      names (kept in `.ff-move-rescue-kept` like a bundle when it cannot be published). M-2: the survey read only HEAD, so a
+      commit on a branch the worker had switched away from, or a stash, was left behind under "nothing unpushed"; now each
+      local branch whose tip is on no branch of origin's, and each stash (`refs/stash` and its reflog), up to 40, gets a ref
+      of its own beside HEAD's (`<rescue ref stem>-branch-<name>-<sha8>`, `…-stash<N>-<sha8>`), pushed with it in one
+      `--atomic` push or put in the same bundle, and the handover names each. M-3: a scratch folder the daemon could not
+      remove (on Windows, one a process past a git call's timeout still runs in) threw away the whole report after branches
+      were pushed; the remove is now retried and logged, never thrown, and each rescue first sweeps the session folders under
+      `.ff-move-rescue` that are an hour old and not a running rescue's (L-5). Also: unpushed now means on no branch of
+      origin's, not of any remote (L-2), and the bundle base's `ls-remote` runs in the scratch repository like the push
+      (L-3). Not changed, and why: L-1, git freshens (sets the mtime of) an existing `sharedindex.*` and the loose objects or
+      packs `add` finds in the checkout's alternate objects, which is metadata only, as git itself does on every read
+      (contents and names unchanged, measured by the reviewer); a loose object planted as a symlink then makes the push fail,
+      not lose work. L-4, the push goes to whichever private GitHub https URL the checkout's own origin names, not compared
+      with the repository it should belong to; the token is the same person's the worker already holds, so it gains nothing
+      new. `.ff-move-rescue-kept` is never swept: what is in it is the only copy. Mutation check for these: 6 of 6.
 - **Urgent and frantic work keeps its sandbox between turns, and its resume never sits Queued** (w5260, lothsahn: "A
   worker blocked on CI keeps its sandbox, or at least gets it back first. While a frantic or urgent worker is between turns,
   its sandbox is not given to lower-priority work"). On 2026-11-23 w5186 (frantic, the Build 63 release waited on it) ended
