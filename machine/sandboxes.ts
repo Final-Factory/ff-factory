@@ -8,7 +8,7 @@ import path from 'node:path';
 import { branchProblem, pickEditorLog, pruneEditorLogs, slugify, withBaseRepoLock } from '../server/sandboxes.ts';
 import { switchBranch } from '../server/switchBranch.ts';
 import { restoreCommittedBytes } from '../server/committedBytes.ts';
-import { recordForeign, saveWork, someFiles, type SaveResult } from '../server/saveWork.ts';
+import { recordForeign, saveWork, someFiles, type SaveLayout, type SaveResult } from '../server/saveWork.ts';
 import { readGitStatus } from '../server/gitStatus.ts';
 import { diskLevel } from '../server/hostHealth.ts';
 import { bridgeUpSince } from '../server/unityHang.ts';
@@ -1659,7 +1659,7 @@ export class SandboxPool {
     });
     // What was untracked before this branch's worker came is not its work: a save of this branch leaves it (w2988).
     if (res.from !== res.to) {
-      const foreign = await recordForeign(r.path, res.to).catch(() => []);
+      const foreign = await recordForeign(r.path, res.to, await this.saveLayout()).catch(() => []);
       if (foreign.length) res.notes.push(`${foreign.length} untracked file(s) were already here from before, not yours, and a save of ${res.to} leaves them uncommitted (w2988): ${someFiles(foreign)}`);
     }
     if (took) res.notes.unshift(took);
@@ -1681,13 +1681,23 @@ export class SandboxPool {
   }
 
   /**
+   * w7089: the repository a sandbox's checkout must be a worktree of (the main clone, which no worker writes the location of),
+   * and the object folder a slot repo may borrow from, for the save's pin (server/checkoutPin.ts). Nothing when the main
+   * clone's git folder cannot be read: the save then pins the work tree alone and says why the git folder was not.
+   */
+  private async saveLayout(): Promise<SaveLayout> {
+    const store = await storeGitDir(this.d.git).catch(() => undefined);
+    return store ? { commonDir: store, stores: [path.join(store, 'objects')] } : {};
+  }
+
+  /**
    * Commit and push a sandbox's uncommitted work on `branch` before the portal releases it (w656, server/saveWork.ts).
    * The editor may run: git reads the files, it does not rewrite them.
    */
   async saveWork(id: string, branch: string, message: string, env?: NodeJS.ProcessEnv, holdPush?: string): Promise<SaveResult> {
     const r = this.require(id);
     if (r.status !== 'ready') throw new Error(`sandbox ${id} is ${r.status}`);
-    const res = await saveWork({ dir: r.path, branch, message, env, holdPush });
+    const res = await saveWork({ dir: r.path, branch, message, env, holdPush, ...(await this.saveLayout()) });
     if (isSlotRepo(r.path)) await this.keepInStore(r, branch);
     this.git.set(id, await this.d.gitStatus(r.path));
     this.changed(r);

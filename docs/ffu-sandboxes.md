@@ -179,6 +179,14 @@ uncommitted changes are committed and its tip is kept as branch `rescue/ffu-slot
 clone (a local branch, which `fetch --prune` never drops), then pushed to origin (ffu's CI runs on pushes to `main` and
 tags only, so the push starts nothing). If the commit fails, the take fails and the checkout stays as it was.
 
+The rescue's git and the take's reset, clean and checkout run pinned to the slot's own folders (w7089,
+`server/checkoutPin.ts`, shared with saveWork): `GIT_WORK_TREE` always, and `GIT_DIR`/`GIT_COMMON_DIR` when the slot's `.git`
+is a worktree entry of `ffu-sandboxes/repo` naming it back. Before w7089 a holder that set `core.worktree` (or pointed its
+`.git` file at a git folder of its own) had the rescue commit, and the next take's `clean -fdq` act on, a folder of the
+holder's choosing (measured on BEAST, `server/checkoutPin.test.ts`). A layout the pin does not know, or a link inside the git
+folder where git writes (a junction at `logs/refs/heads`), is only said for now (`ffu-slot: <slot>: w7089 warn: ...`), and the
+rescue goes on as before with the work tree pinned; refusing it is a separate change.
+
 The rescue commit is made as a GitHub noreply address (w6803, `rescueIdentity`): the run's own command-scope identity
 when it is one (a worker's take carries FF Factory's public identity), else `FF Factory ffu-slot rescue
 <ffu-slot-rescue@users.noreply.github.com>`, passed as `-c user.name/user.email` on that commit only, never by changing a
