@@ -885,6 +885,10 @@ ffu-server's rule reads open to any address or cannot be read, no update and no 
 join make the helpers whatever the setting. The daemon's flags are reported whatever the setting. On a Mac or Linux PC
 the setting changes nothing: the slot config and the portal's key need no administrator, and every update writes them.
 
+After the helper baseline, every update, tools run and fresh install also prints the machine config's line
+(`Machine config (w6949...)`, warn only): where daemon.json is off the machine's `machine.json`, kept at the OS's config
+place outside the root. Nothing writes that file yet: docs/machine-config.md.
+
 Measured before the heal (registry read-backs, unelevated): BEAST (w6915), LothDesktop (w6916) and LothLaptop (w6912)
 all had the agent node's rule open to any address; lothsahn closed it to the tailnet on every worker on 2026-11-28
 ("Close it to tailscale on all workers now.  Do not wait").

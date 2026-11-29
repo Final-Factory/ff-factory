@@ -1,5 +1,6 @@
 import { noteBench, recentPlayers, type PlayerSeen } from './crashHolds.ts';
 import { sanitizeBaseline } from '../shared/machineBaseline.ts';
+import { sanitizeMachineConfigReport } from '../shared/machineConfig.ts';
 import { MACHINE_ID, dropStagedToken, enrolledMachines, issueMachineToken, machineTokensFile, promoteStagedToken, readMachineTokens, revokeMachineToken, stageMachineToken, stagedKey, tokenSha } from './machineTokens.ts';
 import { JoinCodes, checkJoinLimits, joinRefusal, machineJoinsFile, type JoinLimits } from './machineJoin.ts';
 import fs from 'node:fs';
@@ -683,6 +684,37 @@ export class MachineManager {
     const s = this.stats.get(id);
     if (!s?.personPlay || !this.isOnline(id) || now - Date.parse(s.at) > PERSON_PLAY_STALE_MS) return undefined;
     return s.personPlay;
+  }
+
+  /**
+   * w6949: the portal's effective values for machine `m`, as its machine config's portal section (PORTAL_CONFIG_KEYS)
+   * holds them: its record, the hard-coded sets' answer (NO_TIMED_RUNS, NO_PLAYERS) and config.json's machines section.
+   * Undefined values are left out, as seedMachineConfig leaves them out.
+   */
+  configValuesOf(m: Machine): Record<string, unknown> {
+    const v: Record<string, unknown> = {
+      maxSandboxes: m.maxSandboxes,
+      maxAgentsPerSandbox: m.maxAgentsPerSandbox,
+      maxUnity: m.maxUnity,
+      maxSandboxAgents: m.maxSandboxAgents,
+      diskWarnGB: m.diskWarnGB,
+      diskCriticalGB: m.diskCriticalGB,
+      librarySeed: m.librarySeed,
+      librarySeedCopy: m.librarySeedCopy,
+      librarySeedGB: m.librarySeedGB,
+      unityBelowNormal: m.unityBelowNormal,
+      slotRepos: m.slotRepos,
+      commitCheck: m.commitCheck,
+      protectedPaths: m.protectedPaths,
+      noTimedRuns: noTimedRunsOf(m),
+      noPlayers: noPlayersOf(m),
+      playOnly: m.playOnly,
+      noSsh: m.noSsh,
+      personPlay: this.personPlayFor?.(m.id),
+      activityPause: this.activityFor?.(m.id),
+      cleanup: this.cleanupFor?.(m.id),
+    };
+    return Object.fromEntries(Object.entries(v).filter(([, x]) => x !== undefined));
   }
 
   /** w1894: machine `id`'s config machines.personPlay, sent with its bench priorities (set by server/index.ts). */
@@ -2795,7 +2827,9 @@ export class MachineManager {
         const platform = msg.info?.platform && ['darwin', 'win32', 'linux'].includes(msg.info.platform) ? msg.info.platform : m.platform;
         // w6603: its baseline kept only as short strings.
         const baseline = sanitizeBaseline((msg.info as { baseline?: unknown } | undefined)?.baseline);
-        Object.assign(m, { info: msg.info ? { ...msg.info, baseline } : msg.info, home: msg.home || m.home, platform, daemonStopped: undefined, relocatedTo: undefined, awaitingInstall: undefined });
+        // w6949: its machine config report, kept within bounds.
+        const machineConfig = sanitizeMachineConfigReport((msg.info as { machineConfig?: unknown } | undefined)?.machineConfig);
+        Object.assign(m, { info: msg.info ? { ...msg.info, baseline, machineConfig } : msg.info, home: msg.home || m.home, platform, daemonStopped: undefined, relocatedTo: undefined, awaitingInstall: undefined });
         // A worker root install (w513): its folders; a pool folder that changed goes back to it at once.
         const repool = msg.layout ? adoptLayout(m, msg.layout) : leaveRoot(m);
         this.store.putMachine(m);

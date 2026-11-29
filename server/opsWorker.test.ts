@@ -1112,7 +1112,7 @@ test('w855: machine_update opens a job in a harness turn, for the person\'s own 
   // w6163: the CI runners' priority: off, warn or enforce and nothing else, Windows only.
   for (const bad of ['on', '']) assert.throws(() => ops.machineInstall(ben, { machine: 'beast', workId: 'w847', runnerPriority: bad as never }), /runner_priority: off, warn or enforce/);
   assert.throws(() => ops.machineInstall(ben, { machine: 'biscuit', workId: 'w847', runnerPriority: 'enforce' }), /runner_priority: Windows only, and biscuit is not a Windows PC/);
-  assert.throws(() => ops.machineInstall(ben, { machine: 'beast', workId: 'w847', runnerPriority: 'enforce' }), /runner_priority enforce: not on BEAST/);
+  assert.throws(() => ops.machineInstall(ben, { machine: 'beast', workId: 'w847', runnerPriority: 'enforce' }), /runner_priority enforce: not on beast \(Ben's hold on BEAST's system settings/);
   for (const m of ['off', 'warn'] as const) {
     ops.machineInstall(ben, { machine: 'beast', workId: 'w847', runnerPriority: m });
     await new Promise((r) => setTimeout(r, 300));
