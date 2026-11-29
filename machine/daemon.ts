@@ -80,7 +80,7 @@ import { fencedLoginFiles, legacyProjectsDirs, loginClaudeEnv, moveClaudeHome, s
 import { FileTail, defaultEventsFile } from '../server/maxEvents.ts';
 import { OutsideWatch, outsideWatchFile, readOutsideWatch } from './outsideWatch.ts';
 import { copyTree, removeTree, run } from '../server/proc.ts';
-import { agentClaude, pinnedClaude, probeBaseline } from './baseline.ts';
+import { agentClaude, helperReadInFlight, pinnedClaude, probeBaseline } from './baseline.ts';
 import { machineConfigRecheckDelay, machineConfigTrust, readMachineConfigReport, writeMachineConfigPortal } from './machineConfig.ts';
 import { PINNED_TOOLS, type MachineBaseline } from '../shared/machineBaseline.ts';
 import { sanitizePortalWrite } from '../shared/machineConfig.ts';
@@ -2621,6 +2621,8 @@ export class Daemon {
     // w4672: a hello that offered no update over the link (root.json unreadable then: its Dev Drive not yet attached) is
     // offered again once the install record is back, without waiting for the next reconnect.
     this.timers.push(setInterval(loopLabel('timer offerSelfUpdate', () => this.offerSelfUpdate()), REOFFER_MS.value));
+    // w7093: the baseline again every hour, so a read taken while an update had the firewall rules down is not shown for days.
+    this.timers.push(setInterval(loopLabel('timer resendBaseline', () => void this.resendBaseline()), BASELINE_RESEND_MS));
     // w5377: the worker fence, set up in the background (Windows labels folders); w5555: sandbox workers wait until it is
     // decided, and are held if it failed, never started unfenced.
     this.fenceReady = this.fenceSetup().catch(() => undefined);
@@ -3295,6 +3297,33 @@ export class Daemon {
     this.send({ type: 'self_reboot', selfReboot });
   }
 
+  private baselineRereading = false;
+  /** w7093 review: the last baseline resendBaseline sent, so a reconnect hello that read its probes before it does not send an older one. */
+  private resentBaseline?: { at: number; baseline: MachineBaseline };
+
+  /**
+   * w7093: read the baseline again and send it as a 'baseline' message. The portal kept the hello's, and a daemon says
+   * hello only when its link opens, so a helper read that came late or ran while an update had the firewall groups
+   * removed was shown until the next reconnect (BEAST "helpers not read yet", LothDesktop "slotRules missing 8 of 8",
+   * 2026-11-29). Warn-only: the portal shows it, nothing acts on it. A pending read again sends nothing. `helpers`: the
+   * late read itself, finished, so it is not read a second time (w7093 review).
+   */
+  private async resendBaseline(helpers?: Record<string, string>): Promise<void> {
+    if (this.baselineRereading || this.ws?.readyState !== WebSocket.OPEN) return;
+    this.baselineRereading = true;
+    try {
+      const baseline = await probeBaseline({ run, cfg: this.cfg as unknown as Record<string, unknown>, root: this.cfg.root, appDir: appDirOfConfig(this.cfg), home: HOME, claude: this.agentClaude(), helperWaitMs: 120_000, helpers });
+      if (baseline.flags['install.helpers'] === 'pending') return;
+      if (this.helloProbes) this.helloProbes = { ...this.helloProbes, baseline };
+      this.resentBaseline = { at: Date.now(), baseline };
+      this.send({ type: 'baseline', baseline });
+    } catch (e) {
+      log(`machine baseline again (w7093): ${(e as Error).message}`);
+    } finally {
+      this.baselineRereading = false;
+    }
+  }
+
   private send(msg: FromDaemon) {
     if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify(msg));
   }
@@ -3522,9 +3551,15 @@ export class Daemon {
       // not finished (w6913: kept, the portal would go an hour without it).
       this.helloProbes = claude.code === 0 && baseline?.flags['install.helpers'] !== 'pending' ? { at: Date.now(), osv, claude, baseline } : undefined;
       probed = { at: Date.now(), osv, claude, baseline };
+      // w7093: the hello went without the helper read (pending, or the last read's), and the hello is sent only on connect:
+      // the read, once done, goes to the portal on its own.
+      const late = helperReadInFlight();
+      if (late) void late.then((h) => this.resendBaseline(h));
     }
     const { osv, claude, baseline } = probed!;
     const labFixtures = await fixtures;
+    // w7093 review: a resend that finished after these probes is the fresher read.
+    const helloBaseline = this.resentBaseline && this.resentBaseline.at > probed!.at ? this.resentBaseline.baseline : baseline;
     const selfUpdate = this.selfUpdate.offered();
     this.selfUpdateOffered = selfUpdate;
     this.send({
@@ -3586,7 +3621,7 @@ export class Daemon {
         daemon: readVersion(),
         platform: machinePlatformOf(process.platform),
         // w6603: its tools' versions and feature keys, for the portal's per-OS drift check.
-        ...(baseline ? { baseline } : {}),
+        ...(helloBaseline ? { baseline: helloBaseline } : {}),
         // w6949 (warn stage): where daemon.json is off its machine config, and the config's portal section to compare.
         machineConfig: this.machineConfigSent(this.machineConfigReport()),
       },
@@ -6760,6 +6795,8 @@ export function keepAwakeCommand(platform: NodeJS.Platform, pid: number): string
 
 /** How long a hello's OS and claude probes are reused by the next one. */
 const HELLO_PROBE_TTL_MS = 60 * 60_000;
+/** w7093: how often the daemon reads its baseline again and sends it, beside the hello's. */
+const BASELINE_RESEND_MS = 60 * 60_000;
 /** How long the first hello waits for the lab fixtures' folder look (w6486). */
 const LAB_FIXTURES_HELLO_WAIT_MS = 15_000;
 
