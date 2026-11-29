@@ -3574,13 +3574,15 @@ export interface UninstallOptions {
 /**
  * The uninstall's administrator steps (w7035). The elevated half now refuses a batch whose field is out of range, or the
  * prompt is declined; the uninstall goes on with the rest (the root, the service, the portal's registration) and ends
- * non-zero, with the reason in a WARNING line. Exported for tests (`run` stands in for elevatedSteps).
+ * non-zero (it sets exit code 5 here), with the reason in a WARNING line. Exported for tests (`run` stands in for elevatedSteps).
  */
 export async function uninstallElevated(steps: ElevatedStep[], root: string, run: (steps: ElevatedStep[], o: { root: string }) => Promise<string> = elevatedSteps): Promise<{ text: string; failed: boolean }> {
   if (!steps.length) return { text: '', failed: false };
   try {
     return { text: await run(steps, { root }), failed: false };
   } catch (e) {
+    // The uninstall fails at the end (exit 5), whatever else it removes.
+    process.exitCode = 5;
     return { text: `WARNING: the administrator steps (${steps.map((s) => s.kind).join(', ')}) did not run, and the uninstall goes on without them: ${(e as Error).message}`, failed: true };
   }
 }
@@ -3703,7 +3705,8 @@ export async function uninstall(o: UninstallOptions): Promise<void> {
   // 6. Prove it.
   const left = await check(l.root, m);
   report(left, m);
-  if (left.some((c) => c.present) || stepsRun.failed) process.exitCode = 5;
+  // A refused administrator step set exit code 5 already (uninstallElevated); nothing here clears it.
+  if (left.some((c) => c.present)) process.exitCode = 5;
 }
 
 // ---------------------------------------------------------------- check: what of an install exists here
@@ -4038,11 +4041,12 @@ export async function main(argv = process.argv.slice(2)) {
   const { cmd, opts, flags } = parseArgs(argv);
   const num = (k: string, d: number) => (opts[k] === undefined ? d : Number(opts[k]));
   if (cmd === 'install') {
-    if (!opts.root || !opts['portal-url'] || !flags.has('credential-stdin')) throw new Error(USAGE);
+    // The options' own checks come first, ahead of the usage check and the credential read (w7035).
     // w7001: a fresh install's own fence and machine config switch (a bare flag is refused, as on the update).
     const workerFence = flags.has('worker-fence') ? workerFenceFlag('') : workerFenceFlag(opts['worker-fence']);
     const machineConfig = flags.has('machine-config') ? machineConfigFlag('') : machineConfigFlag(opts['machine-config']);
     const firewallSuffix = firewallSuffixFlag(opts['firewall-suffix']);
+    if (!opts.root || !opts['portal-url'] || !flags.has('credential-stdin')) throw new Error(USAGE);
     await install({
       root: opts.root,
       portalUrl: opts['portal-url'].replace(/\/+$/, ''),
@@ -4152,6 +4156,8 @@ export async function main(argv = process.argv.slice(2)) {
     if (!opts.root) throw new Error(USAGE);
     await uninstall({ root: opts.root, yes: flags.has('yes'), force: flags.has('force'), keepRegistration: flags.has('keep-registration') });
   } else if (cmd === 'migrate') {
+    // The suffix is checked first, before anything else is read or moved (w7035).
+    const firewallSuffix = firewallSuffixFlag(opts['firewall-suffix']);
     // There is no layout from before worker roots on Linux to move (Linux PCs started with the root install).
     if (isLinux) throw new Error('migrate moves a Mac or a Windows PC into a root; a Linux PC is installed straight into one (install)');
     if (!opts.root) throw new Error(USAGE);
@@ -4179,7 +4185,7 @@ export async function main(argv = process.argv.slice(2)) {
           noCleanup: flags.has('no-cleanup'),
           absoluteWorktrees: flags.has('absolute-worktrees'),
           owner: opts.owner,
-          firewallSuffix: firewallSuffixFlag(opts['firewall-suffix']),
+          firewallSuffix,
           unitySlotsDir: opts['unity-slots-dir'],
           ssh: !flags.has('no-ssh'),
           sshHost: opts['ssh-host'],
