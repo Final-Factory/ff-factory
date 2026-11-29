@@ -49,6 +49,8 @@ export interface LockHolder {
   pid: number;
   /** The holder process's start time (ms since the epoch), when it could be read: with the pid it names the process. */
   startedAt?: number;
+  /** Linux: its start in clock ticks since boot (/proc/<pid>/stat), which a wall-clock step does not move. */
+  ticks?: number;
   what: string;
   at: string;
   host: string;
@@ -61,6 +63,8 @@ export interface LockDeps {
   pid?: number;
   alive?: (pid: number) => boolean;
   startTimes?: (pids: number[]) => Promise<Map<number, number>>;
+  /** Linux's tick start (linuxStartTicks); with `alive` stubbed (tests) it defaults to none. */
+  ticks?: (pid: number) => number | undefined;
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
   waitMs?: number;
@@ -125,6 +129,27 @@ function readHolder(file: string): { holder?: LockHolder; raw?: string; mtimeMs?
 /** Processes in this one that hold a lock, by its file: a nested take (the link job's update) is the holder's own. */
 const heldHere = new Map<string, { nonce: string; depth: number }>();
 
+/** Holders this process waited out and went on past (warn), by the lock they hold: a nested take goes on at once. */
+const warnedHere = new Map<string, number>();
+const identity = (r: { holder?: LockHolder; raw?: string; mtimeMs?: number }) => (r.holder ? `nonce:${r.holder.nonce}` : `raw:${r.mtimeMs}:${r.raw}`);
+function unwarn(id: string) {
+  const n = (warnedHere.get(id) ?? 1) - 1;
+  if (n > 0) warnedHere.set(id, n);
+  else warnedHere.delete(id);
+}
+
+/** Linux: a process's start in clock ticks since boot, field 22 of /proc/<pid>/stat; undefined elsewhere or when unreadable. Exported for tests. */
+export function linuxStartTicks(pid: number): number | undefined {
+  if (process.platform !== 'linux') return undefined;
+  try {
+    const s = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const v = Number(s.slice(s.lastIndexOf(')') + 2).split(' ')[19]);
+    return Number.isFinite(v) ? v : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 const key = (file: string) => (process.platform === 'win32' || process.platform === 'darwin' ? path.resolve(file).toLowerCase() : path.resolve(file));
 
 /**
@@ -134,10 +159,16 @@ const key = (file: string) => (process.platform === 'win32' || process.platform 
  * - the lock does not parse and is older than unreadableStaleMs.
  * A live pid whose start time cannot be read counts as the holder (the wait is bounded anyway).
  */
-export async function staleReason(read: { holder?: LockHolder; mtimeMs?: number }, d: Required<Pick<LockDeps, 'alive' | 'startTimes' | 'now'>>): Promise<string | undefined> {
+export async function staleReason(read: { holder?: LockHolder; mtimeMs?: number }, d: Required<Pick<LockDeps, 'alive' | 'startTimes' | 'now'>> & Pick<LockDeps, 'ticks'>): Promise<string | undefined> {
   const h = read.holder;
   if (!h) return read.mtimeMs !== undefined && d.now() - read.mtimeMs > UPDATE_LOCK.unreadableStaleMs ? 'its lock file does not parse and is older than 30 s' : undefined;
   if (!d.alive(h.pid)) return `its process (pid ${h.pid}) is gone`;
+  // Linux: the start in clock ticks since boot (/proc/<pid>/stat), which a wall-clock step (NTP, a VM resumed) leaves
+  // alone, where ps lstart moves with it. When both sides have it, it alone decides.
+  if (h.ticks !== undefined) {
+    const t = d.ticks?.(h.pid);
+    if (t !== undefined) return t !== h.ticks ? `pid ${h.pid} is another process now (it started at tick ${t}, the holder at tick ${h.ticks})` : undefined;
+  }
   if (h.startedAt === undefined) return undefined;
   const t = (await d.startTimes([h.pid]).catch(() => new Map<number, number>())).get(h.pid);
   if (t !== undefined && Math.abs(t - h.startedAt) > UPDATE_LOCK.startSlackMs) return `pid ${h.pid} is another process now (it started ${new Date(t).toISOString()}, the holder at ${new Date(h.startedAt).toISOString()})`;
@@ -195,6 +226,7 @@ export async function takeUpdateLock(daemonDir: string, what: string, deps: Lock
     startTimes: deps.startTimes ?? ((pids: number[]) => processStartTimes(pids)),
     now: deps.now ?? Date.now,
     sleep: deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms))),
+    ticks: deps.ticks ?? (deps.alive ? () => undefined : linuxStartTicks),
   };
   const pid = deps.pid ?? process.pid;
   const waitMs = deps.waitMs ?? UPDATE_LOCK.waitMs;
@@ -202,15 +234,33 @@ export async function takeUpdateLock(daemonDir: string, what: string, deps: Lock
   const k = key(file);
   // Ours by the lock file's own nonce, not only by its path: the link job names the daemon folder by job.appDir, the
   // installer's update by its layout, and a junction, a moved root or a short name must not make the job wait for itself.
-  const there = readHolder(file).holder;
+  const first = readHolder(file);
+  const there = first.holder;
   const ours = there && there.pid === process.pid ? [...heldHere].find(([, v]) => v.nonce === there.nonce) : undefined;
   if (ours) {
     const [ok, mine] = ours;
     mine.depth++;
     return { file, held: true, how: 'reentrant', waitedMs: 0, release: once(() => release(file, ok, mine.nonce)) };
   }
+  // This process already waited out this very holder and went on without the lock (warn): so does its nested take.
+  if (first.raw !== undefined && warnedHere.has(identity(first))) {
+    const id = identity(first);
+    warnedHere.set(id, (warnedHere.get(id) ?? 0) + 1);
+    return { file, held: false, how: 'warned', waitedMs: 0, release: once(() => unwarn(id)) };
+  }
+  // A live holder's start time is read once per 30 s, not per poll (on Windows each read is a PowerShell CIM query).
+  const seen = new Map<number, { at: number; t?: number }>();
+  const startOf = async (pids: number[]) => {
+    const p = pids[0]!;
+    const c = seen.get(p);
+    if (c && d.now() - c.at < 30_000) return new Map<number, number>(c.t === undefined ? [] : [[p, c.t]]);
+    const got = await d.startTimes([p]).catch(() => new Map<number, number>());
+    seen.set(p, { at: d.now(), ...(got.has(p) ? { t: got.get(p)! } : {}) });
+    return got;
+  };
   const startedAt = (await d.startTimes([pid]).catch(() => new Map<number, number>())).get(pid);
-  const me: LockHolder = { pid, ...(startedAt !== undefined ? { startedAt } : {}), what, at: new Date(d.now()).toISOString(), host: os.hostname(), nonce: crypto.randomBytes(8).toString('hex') };
+  const ticks = d.ticks(pid);
+  const me: LockHolder = { pid, ...(startedAt !== undefined ? { startedAt } : {}), ...(ticks !== undefined ? { ticks } : {}), what, at: new Date(d.now()).toISOString(), host: os.hostname(), nonce: crypto.randomBytes(8).toString('hex') };
   fs.mkdirSync(daemonDir, { recursive: true });
   const start = d.now();
   let broke = false;
@@ -227,9 +277,11 @@ export async function takeUpdateLock(daemonDir: string, what: string, deps: Lock
       if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
     }
     const read = readHolder(file);
-    if (!read.raw && !read.holder) continue; // removed between the create and the read: take it now
+    // Removed between the create and the read: take it now. An empty file is a lock, not a gap: a creator between its
+    // create and its write, or one that crashed there (power, ENOSPC), judged below like any unparsable one.
+    if (read.raw === undefined) continue;
     last = read.holder;
-    const stale = await staleReason(read, d);
+    const stale = await staleReason(read, { ...d, startTimes: startOf });
     if (stale) {
       deps.say(`Update lock (w7121): ${holderLine(read.holder)} no longer holds it: ${stale}. Breaking it.`);
       if (breakStale(file, read, deps.say, d.now)) {
@@ -242,7 +294,10 @@ export async function takeUpdateLock(daemonDir: string, what: string, deps: Lock
       const line = `another update holds this daemon's update lock (${file}): ${holderLine(read.holder)}, and it did not end within ${Math.round(waitMs / 60_000)} min`;
       if (deps.mode === 'enforce') throw new UpdateLockRefused(`Not updating: ${line}. Nothing was changed; run it again once that one ends (its log: logs/update-job.log, or the installer's own window).`, read.holder);
       deps.say(`WARNING: update lock (w7121, warn): this update would be refused under enforce: ${line}. It goes on without the lock, as updates did before.`);
-      return { file, held: false, how: 'warned', waitedMs: waited, release: () => undefined };
+      // A nested take in this process (the link job's installer update) goes on at once too: one wait, never two.
+      const id = identity(read);
+      warnedHere.set(id, (warnedHere.get(id) ?? 0) + 1);
+      return { file, held: false, how: 'warned', waitedMs: waited, release: once(() => unwarn(id)) };
     }
     if (saidAt === undefined || d.now() - saidAt >= UPDATE_LOCK.sayEveryMs) {
       deps.say(`Update lock (w7121): ${holderLine(read.holder)} is updating this daemon; waiting for it to end (${Math.round(waited / 1000)} s of at most ${Math.round(waitMs / 60_000)} min).`);

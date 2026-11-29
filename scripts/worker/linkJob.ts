@@ -47,6 +47,8 @@ export interface JobDeps {
   version: (which: 'app' | 'app.old') => string | undefined;
   /** w7121: whether a code folder holds code the supervisor can start (machine/daemon.ts and VERSION); default: it has a VERSION. */
   hasCode?: (which: 'app' | 'app.old') => boolean;
+  /** w7121: false when the job went on without the update lock (warn): it then moves no code it did not put in place. */
+  mayHeal?: boolean;
   /** app -> app.failed, app.old -> app, the daemon restarted (its agents run on). */
   swapBack: () => Promise<void>;
   restart: () => Promise<void>;
@@ -131,7 +133,7 @@ export async function putBack(job: UpdateJob, d: JobDeps): Promise<Outcome> {
   const now = d.version('app');
   const old = d.version('app.old');
   const has = d.hasCode ?? ((which: 'app' | 'app.old') => d.version(which) !== undefined);
-  if (!has('app') && has('app.old') && old) {
+  if (!has('app') && has('app.old') && old && d.mayHeal !== false) {
     // w7121: app holds no code (two updates overlapped: LothDesktop, 2026-11-29), app.old does: whatever commit it is, it beats none.
     d.say(`\nThe daemon's app folder holds no code (no machine/daemon.ts or VERSION) and app.old holds ${old.slice(0, 12)}: putting it back (app -> app.failed) and restarting the daemon; its agents run on (w7121)...`);
     try {
@@ -144,17 +146,20 @@ export async function putBack(job: UpdateJob, d: JobDeps): Promise<Outcome> {
     d.say(back ? `Put back: the portal sees the daemon online on ${old.slice(0, 12)}.` : `FAILED: ${old.slice(0, 12)} is back on disk, but the portal does not see its daemon online.`);
     return { ok: false, exit: 1, before: job.before, after: d.version('app'), rollback: back ? 'ok' : 'failed', note: back ? `the daemon's app folder held no code, so the job put app.old (${old.slice(0, 9)}) back and its daemon is online` : `the daemon's app folder held no code; app.old (${old.slice(0, 9)}) is back on disk but its daemon is not online: it needs a person (the machine's daemon log)` };
   }
-  if (job.commit && sameCommit(now, job.commit) && job.before && sameCommit(old, job.before)) {
-    d.say(`\nPutting ${job.before.slice(0, 12)} back (app.old; the new code goes to app.failed) and restarting the daemon; its agents run on...`);
+  // w7121: job.before is unknown when the job began on an app without code; its update's swap then kept the code that
+  // ran before (put back by the installer, or found) as app.old, and that is what to put back.
+  const prev = job.before ?? (d.mayHeal !== false && has('app.old') ? old : undefined);
+  if (job.commit && sameCommit(now, job.commit) && prev && sameCommit(old, prev)) {
+    d.say(`\nPutting ${prev.slice(0, 12)} back (app.old; the new code goes to app.failed) and restarting the daemon; its agents run on...`);
     try {
       await d.swapBack();
     } catch (e) {
       d.say(`FAILED to put it back: ${(e as Error).message}`);
-      return { ok: false, exit: 1, before: job.before, after: d.version('app'), rollback: 'failed', note: `the new daemon did not come back, and putting ${job.before.slice(0, 9)} back failed: ${(e as Error).message}` };
+      return { ok: false, exit: 1, before: job.before ?? prev, after: d.version('app'), rollback: 'failed', note: `the new daemon did not come back, and putting ${prev.slice(0, 9)} back failed: ${(e as Error).message}` };
     }
-    const back = await seenOn(job.before, d, true);
-    d.say(back ? `Put back: the portal sees the daemon online on ${job.before.slice(0, 12)} again.` : `FAILED: ${job.before.slice(0, 12)} is back on disk, but the portal does not see its daemon online.`);
-    return { ok: false, exit: 1, before: job.before, after: d.version('app'), rollback: back ? 'ok' : 'failed', note: back ? `the new daemon did not come back healthy, so the job put ${job.before.slice(0, 9)} back` : `the new daemon did not come back, and the daemon put back (${job.before.slice(0, 9)}) is not online either: it needs a person (the machine's daemon log)` };
+    const back = await seenOn(prev, d, true);
+    d.say(back ? `Put back: the portal sees the daemon online on ${prev.slice(0, 12)} again.` : `FAILED: ${prev.slice(0, 12)} is back on disk, but the portal does not see its daemon online.`);
+    return { ok: false, exit: 1, before: job.before ?? prev, after: d.version('app'), rollback: back ? 'ok' : 'failed', note: back ? `the new daemon did not come back healthy, so the job put ${prev.slice(0, 9)} back` : `the new daemon did not come back, and the daemon put back (${prev.slice(0, 9)}) is not online either: it needs a person (the machine's daemon log)` };
   }
   if (job.before && sameCommit(now, job.before)) {
     // The installer stopped before it swapped the code (a prerequisite, npm ci): the daemon that ran before is the one there.
@@ -163,7 +168,7 @@ export async function putBack(job: UpdateJob, d: JobDeps): Promise<Outcome> {
   }
   if (now && has('app') && (await seenOn(now, d, true))) {
     // w7121: another update (a hand-run installer) put its own good code in place, and its daemon is online: nothing to put back.
-    return { ok: false, exit: 1, before: job.before, after: now, note: `another update put ${now.slice(0, 9)} in place (neither the new ${job.commit?.slice(0, 9)} nor the ${job.before?.slice(0, 9) ?? 'unknown'} before), and the daemon on it is online: nothing was put back` };
+    return { ok: false, exit: 1, before: job.before, after: now, note: `the daemon's code is ${now.slice(0, 9)}, neither the new ${job.commit?.slice(0, 9)} nor the ${job.before?.slice(0, 9) ?? 'unknown'} before (another update or a put-back of app.old put it there), and the daemon on it is online: nothing was put back` };
   }
   return { ok: false, exit: 1, before: job.before, after: now, rollback: 'failed', note: `the daemon's code on disk is ${now ?? 'unknown'}, neither the new ${job.commit?.slice(0, 9)} nor the ${job.before?.slice(0, 9) ?? 'unknown'} before, so nothing was put back: it needs a person` };
 }
@@ -313,8 +318,8 @@ export const LINK_JOB_LOCK_MODE: UpdateLockMode = 'warn';
  * daemon code and takes none. Refused (enforce only): the job ends failed with the holder named, and nothing was changed.
  * Exported for tests.
  */
-export async function runLocked(job: UpdateJob, say: (l: string) => void, run: () => Promise<Outcome>, lockDeps: Partial<Parameters<typeof takeUpdateLock>[2]> = {}): Promise<Outcome> {
-  if (job.form === 'tools') return run();
+export async function runLocked(job: UpdateJob, say: (l: string) => void, run: (held: boolean) => Promise<Outcome>, lockDeps: Partial<Parameters<typeof takeUpdateLock>[2]> = {}): Promise<Outcome> {
+  if (job.form === 'tools') return run(false);
   let lock: Awaited<ReturnType<typeof takeUpdateLock>>;
   try {
     lock = await takeUpdateLock(job.appDir, `the link update job ${job.id.slice(0, 8)} (${job.form}${job.commit ? ` to ${job.commit.slice(0, 12)}` : ''})`, { say, mode: LINK_JOB_LOCK_MODE, ...lockDeps });
@@ -326,7 +331,7 @@ export async function runLocked(job: UpdateJob, say: (l: string) => void, run: (
     throw e;
   }
   try {
-    return await run();
+    return await run(lock.held);
   } finally {
     lock.release();
   }
@@ -363,7 +368,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
   say(`\n${new Date().toISOString()} FF Factory update job ${job.id}: ${job.form}${job.commit ? ` to ff-factory ${job.commit.slice(0, 12)}` : ''} (w1596, the portal asked over the daemon's link).`);
   Object.assign(job, { phase: 'running', pid: process.pid });
   writeJson(file, job);
-  const out = await runLocked(job, say, () => runJob(job, realDeps(job, say), resumed)).catch((e): Outcome => ({ ok: false, exit: 1, note: `the job failed: ${(e as Error).message}` }));
+  const out = await runLocked(job, say, (held) => runJob(job, { ...realDeps(job, say), mayHeal: held }, resumed)).catch((e): Outcome => ({ ok: false, exit: 1, note: `the job failed: ${(e as Error).message}` }));
   say(`${new Date().toISOString()} job ${job.id}: ${out.ok ? 'done' : 'FAILED'}${out.note ? ` (${out.note})` : ''}.`);
   const report: LinkUpdateReport = { id: job.id, form: job.form === 'tools' ? 'tools' : 'update', commit: job.commit ?? '', ...out, ...jobLog(f.log, job.id), at: new Date().toISOString() };
   writeJson(f.result, report);

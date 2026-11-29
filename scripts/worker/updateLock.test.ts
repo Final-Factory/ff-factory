@@ -8,7 +8,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { holderLine, takeUpdateLock, UpdateLockRefused, updateLockFile, withUpdateLock, type LockHolder } from './updateLock.ts';
+import { holderLine, linuxStartTicks, takeUpdateLock, UpdateLockRefused, updateLockFile, withUpdateLock, type LockHolder } from './updateLock.ts';
 
 const scratch = (name: string) => fs.mkdtempSync(path.join(process.env.TMPDIR ?? os.tmpdir(), `w7121-${name}-`));
 const quiet = () => undefined;
@@ -112,6 +112,7 @@ test('w7121: a stale lock is broken: its process gone, or its pid now another pr
   const c = await takeUpdateLock(F, 'me', { mode: 'warn', say: quiet, alive: () => true, startTimes: async () => new Map([[4242, 1_000_900]]), now: () => t, sleep: async (ms) => void (t += ms), waitMs: 10_000 });
   assert.equal(c.how, 'warned');
   assert.match(fs.readFileSync(updateLockFile(F), 'utf8'), /"nonce":"live"/, 'a live lock is never broken');
+  c.release();
   fs.rmSync(F, { recursive: true, force: true });
 });
 
@@ -209,5 +210,78 @@ test("w7121: the link job's nested take is its own when the installer names the 
   assert.ok(fs.existsSync(updateLockFile(dir)), "the nested release leaves the outer take's lock");
   outer.release();
   assert.ok(!fs.existsSync(updateLockFile(dir)));
+  fs.rmSync(F, { recursive: true, force: true });
+});
+
+test('w7121 review: an empty lock file (a creator killed between its create and its write) is waited for, then broken; never a spin', async () => {
+  const F = scratch('empty');
+  fs.writeFileSync(updateLockFile(F), '');
+  let t = Date.now();
+  let sleeps = 0;
+  const clock = { alive: () => true, startTimes: noStart, now: () => t, sleep: async (ms: number) => void ((t += ms), sleeps++) };
+  const fresh = await takeUpdateLock(F, 'me', { mode: 'warn', say: quiet, ...clock, waitMs: 10_000 });
+  assert.equal(fresh.how, 'warned', 'a fresh empty lock is waited for, within the bound');
+  assert.ok(sleeps >= 4, `it slept between looks (${sleeps})`);
+  fresh.release();
+  const old = new Date(Date.now() - 60_000);
+  fs.utimesSync(updateLockFile(F), old, old);
+  t = Date.now();
+  const broke = await takeUpdateLock(F, 'me', { mode: 'enforce', say: quiet, ...clock });
+  assert.equal(broke.how, 'broke');
+  broke.release();
+  assert.ok(!fs.existsSync(updateLockFile(F)));
+  fs.rmSync(F, { recursive: true, force: true });
+});
+
+test("w7121 review: after a warn, the same process's nested take goes on at once: one wait, never two", async () => {
+  const F = scratch('nested-warn');
+  writeLock(F, { pid: 4242, nonce: 'nested-warn-holder' });
+  let t = 0;
+  const clock = { alive: () => true, startTimes: noStart, now: () => t, sleep: async (ms: number) => void (t += ms) };
+  const outer = await takeUpdateLock(F, 'the link update job', { mode: 'warn', say: quiet, ...clock });
+  assert.equal(outer.how, 'warned');
+  const at = t;
+  const inner = await takeUpdateLock(F, "the installer's update", { mode: 'warn', say: quiet, ...clock });
+  assert.deepEqual([inner.how, inner.held, t - at], ['warned', false, 0]);
+  inner.release();
+  outer.release();
+  // Released: a later take waits for that holder again.
+  const again = await takeUpdateLock(F, 'me', { mode: 'warn', say: quiet, ...clock, waitMs: 4_000 });
+  assert.ok(again.waitedMs >= 4_000);
+  again.release();
+  fs.rmSync(F, { recursive: true, force: true });
+});
+
+test("w7121 review: on Linux the start in clock ticks decides, so a wall-clock step never breaks a live holder's lock", async () => {
+  const F = scratch('ticks');
+  // ps lstart moved by a 10 s clock step, the ticks unchanged: the holder, waited for.
+  writeLock(F, { pid: 4242, startedAt: 1_000_000, ticks: 777, nonce: 'ticks-live' });
+  let t = 0;
+  const clock = { alive: () => true, startTimes: async () => new Map([[4242, 1_010_000]]), now: () => t, sleep: async (ms: number) => void (t += ms), waitMs: 4_000 };
+  const w = await takeUpdateLock(F, 'me', { mode: 'warn', say: quiet, ...clock, ticks: () => 777 });
+  assert.equal(w.how, 'warned');
+  w.release();
+  // Another tick start: another process has the pid.
+  const said: string[] = [];
+  const b = await takeUpdateLock(F, 'me', { mode: 'enforce', say: (l) => said.push(l), ...clock, ticks: () => 999 });
+  assert.equal(b.how, 'broke');
+  assert.match(said.join('\n'), /pid 4242 is another process now \(it started at tick 999, the holder at tick 777\)/);
+  b.release();
+  if (process.platform === 'linux') {
+    const mine = linuxStartTicks(process.pid);
+    assert.ok(typeof mine === 'number' && mine > 0, `this process's tick start: ${mine}`);
+  } else assert.equal(linuxStartTicks(process.pid), undefined);
+  fs.rmSync(F, { recursive: true, force: true });
+});
+
+test("w7121 review: a live holder's start time is read once per 30 s, not on every 2 s look", async () => {
+  const F = scratch('cache');
+  writeLock(F, { pid: 4242, startedAt: 1_000_000, nonce: 'cache-live' });
+  let t = 0;
+  let reads = 0;
+  const w = await takeUpdateLock(F, 'me', { mode: 'warn', say: quiet, alive: () => true, startTimes: async (pids) => ((reads += pids.includes(4242) ? 1 : 0), new Map([[4242, 1_000_000]])), now: () => t, sleep: async (ms) => void (t += ms), waitMs: 120_000 });
+  assert.equal(w.how, 'warned');
+  assert.ok(reads >= 4 && reads <= 5, `${reads} reads in 2 min of 2 s looks`);
+  w.release();
   fs.rmSync(F, { recursive: true, force: true });
 });

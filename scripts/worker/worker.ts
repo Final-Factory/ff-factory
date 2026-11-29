@@ -27,8 +27,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { checkMode, MAX_STEPS_BYTES, SUFFIX_RE, type CheckMode, type ElevatedStep } from './elevatedCheck.ts';
 import { newLinuxCode, swapInLinuxCode } from './linuxCode.ts';
-import { healBrokenCode } from './codeHeal.ts';
-import { withUpdateLock, type UpdateLockMode } from './updateLock.ts';
+import { healable, healBrokenCode } from './codeHeal.ts';
+import { withUpdateLock, type UpdateLock, type UpdateLockMode } from './updateLock.ts';
 import { LABEL, MIN_NODE, agentPath, bundle, macControlScript, macProbeScript, macReloadLines, nodeSupport, parseMacProbe, parseWinProbe, plist } from '../../server/machineDeploy.ts';
 import { linuxControlScript, linuxReloadLines, parseUnitShow, systemdUnit, unitFile, unitName, unitPathOf, withUnitPath } from '../../server/machineDeployLinux.ts';
 import * as win from '../../server/machineDeployWin.ts';
@@ -3136,18 +3136,19 @@ export const INSTALLER_LOCK_MODE: UpdateLockMode = 'warn';
 const lockWhat = (form: string) => `the installer's ${form} (worker.ts ${form}${process.env.FF_LINK_JOB_LOG ? ', in a link job' : ''}, node pid ${process.pid})`;
 
 /** Run `fn` holding the daemon folder's update lock (w7121): every updater of this machine's daemon takes it. */
-const underLock = <T>(daemonDir: string, form: string, fn: () => Promise<T>) => withUpdateLock(daemonDir, lockWhat(form), { say, mode: INSTALLER_LOCK_MODE }, fn);
+const underLock = <T>(daemonDir: string, form: string, fn: (lock: UpdateLock) => Promise<T>) => withUpdateLock(daemonDir, lockWhat(form), { say, mode: INSTALLER_LOCK_MODE }, fn);
 
 export async function update(root: string, f: UpdateFlags): Promise<boolean> {
   // w7121: the lock first, before anything is read to act on; where the daemon is, as updateLocked finds it.
   const given = path.resolve(root);
   const moved = !fs.existsSync(path.join(given, 'root.json')) ? readMoved(given) : undefined;
   const m = readManifest(moved ?? given);
-  if (!m) return updateLocked(root, f);
-  return underLock(layoutOf(moved ?? given, anchorOf(m)).daemon, 'update', () => updateLocked(root, f));
+  if (!m) return updateLocked(root, f, false);
+  // A heal moves the daemon's code: only the updater that holds the lock does it, never one that went on past a warn.
+  return underLock(layoutOf(moved ?? given, anchorOf(m)).daemon, 'update', (lock) => updateLocked(root, f, lock.held));
 }
 
-async function updateLocked(root: string, f: UpdateFlags): Promise<boolean> {
+async function updateLocked(root: string, f: UpdateFlags, mayHeal: boolean): Promise<boolean> {
   // The root moved onto its Dev Drive (w1070): the folder it was installed into says where.
   const given = path.resolve(root);
   const moved = !fs.existsSync(path.join(given, 'root.json')) ? readMoved(given) : undefined;
@@ -3167,7 +3168,10 @@ async function updateLocked(root: string, f: UpdateFlags): Promise<boolean> {
   say(`Before: daemon ${before.version ?? 'unknown'}; the portal sees it ${before.view?.online ? 'online' : 'offline'}${before.view?.agents.length ? `, ${before.view.agents.length} live agent(s): ${before.view.agents.map((a) => `${a.id}${a.sandbox ? ` in ${a.sandbox}` : ''}${a.midTurn ? ' (mid-turn)' : ''}`).join(', ')}` : ''}.`);
   // w7121: an app folder an earlier update left without code, with good code in app.old, is put right first, so the daemon
   // runs again whatever this update meets, and the swap below keeps good code as app.old.
-  if ((await healBrokenCode(l.daemon, m.service, say)) === 'healed') before.version = daemonVersionIn(l);
+  if (!mayHeal) {
+    if (healable(l.daemon)) say(`WARNING: app has no code and app.old holds ff-factory ${healable(l.daemon)}, but this update does not hold the update lock (w7121), so it leaves the put-back to the update that does.`);
+  }
+  else if ((await healBrokenCode(l.daemon, m.service, say)) === 'healed') before.version = daemonVersionIn(l);
   let owner = f.owner;
   let taskSid: string | undefined;
   if (isWin && elevated() && !owner) {
@@ -3233,7 +3237,7 @@ async function updateLocked(root: string, f: UpdateFlags): Promise<boolean> {
     // The install stopped before it swapped the code: the daemon was not restarted for it, and is not restarted now.
     say(`\nFAILED: the install did not put ff-factory ${code.commit.slice(0, 12)} in place (the daemon's code is ${onDisk ?? 'unknown'}); nothing was restarted for it.`);
     // w7121: a swap cut off part way (app without code, app.old good) is put right before the update ends.
-    await healBrokenCode(l.daemon, m.service, say);
+    if (mayHeal) await healBrokenCode(l.daemon, m.service, say);
     process.exitCode = 1;
     return false;
   }

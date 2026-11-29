@@ -106,3 +106,27 @@ test("w7121: the installer's heal on Windows runs the link job's real rollback: 
     fs.rmSync(F, { recursive: true, force: true });
   }
 });
+
+test("w7121 review: the heal on Linux's code-link layout (w6434): app.old behind the link is put back, the link kept", { skip: process.platform === 'win32' && 'a real symlink: Node does not count a Windows junction as one (the layout is Linux only; CI runs this on Linux)' }, async () => {
+  for (const withIsMain of [true, false]) {
+    const F = scratch('heal-link');
+    fs.mkdirSync(path.join(F, 'code', 'app'), { recursive: true });
+    fs.writeFileSync(path.join(F, 'code', 'app', 'half.txt'), 'what the broken swap left');
+    code(path.join(F, 'code', 'app.old'), { version: 'd99fd4a0000' });
+    if (withIsMain) fs.writeFileSync(path.join(F, 'code', 'app.old', 'machine', 'isMain.ts'), '// w6443\n');
+    fs.symlinkSync(path.join('code', 'app'), path.join(F, 'app'));
+    assert.equal(healable(F), 'd99fd4a0000', 'app.old behind the link is seen');
+    const run = (async () => '') as typeof script;
+    assert.equal(await healBrokenCode(F, 'ff-factory-daemon', () => undefined, { platform: 'linux', run }), 'healed');
+    assert.equal(fs.readFileSync(path.join(F, 'app', 'machine', 'VERSION'), 'utf8').trim(), 'd99fd4a0000');
+    if (withIsMain) {
+      assert.ok(fs.lstatSync(path.join(F, 'app')).isSymbolicLink(), 'the link stays');
+      assert.ok(fs.existsSync(path.join(F, 'code', 'app.failed', 'half.txt')));
+    } else {
+      // Code from before w6434 cannot start behind the link: the old layout comes back (swapBackLinuxCode).
+      assert.ok(!fs.lstatSync(path.join(F, 'app')).isSymbolicLink());
+      assert.ok(fs.existsSync(path.join(F, 'app.failed', 'half.txt')));
+    }
+    fs.rmSync(F, { recursive: true, force: true });
+  }
+});

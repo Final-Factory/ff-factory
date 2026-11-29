@@ -290,12 +290,19 @@ try {
   fs.rmSync(oldCode, { recursive: true, force: true });
   fs.cpSync(appCode, oldCode, { recursive: true, verbatimSymlinks: true });
   fs.rmSync(path.join(appCode, 'machine'), { recursive: true, force: true });
-  const healed = spawnSync(node[0], [...node.slice(1), path.join(SRC, 'scripts', 'worker', 'worker.ts'), 'update', '--root', root, ...(elevated ? ['--owner', os.userInfo().username] : [])], { encoding: 'utf8', timeout: 20 * 60_000 });
+  // B's code as a checkout of its own: with no --source the update would install the portal's commit (C here, a daemon
+  // that exits at its start, and only in this scratch repo, so refused as "not on main").
+  const healSrc = path.join(scratch, 'heal-code');
+  git(scratch, 'clone', '-q', '--no-hardlinks', P, healSrc);
+  git(healSrc, 'checkout', '-q', '--detach', B);
+  fs.symlinkSync(path.join(SRC, 'node_modules'), path.join(healSrc, 'node_modules'), isWin ? 'junction' : 'dir');
+  const healed = spawnSync(node[0], [...node.slice(1), path.join(SRC, 'scripts', 'worker', 'worker.ts'), 'update', '--root', root, '--source', healSrc, ...(elevated ? ['--owner', os.userInfo().username] : [])], { encoding: 'utf8', timeout: 20 * 60_000 });
   process.stdout.write(healed.stdout ?? '');
   process.stderr.write(healed.stderr ?? '');
   check(/holds no code \(no machine\/daemon\.ts or VERSION\), and app\.old holds ff-factory \w+: putting it back/.test(healed.stdout ?? ''), "the installer's update finds app without code and puts app.old back first (w7121)");
   check(/Put back: ff-factory \w+ is in app again/.test(healed.stdout ?? ''), 'its put-back worked (w7121)');
   check(healed.status === 0 && fs.existsSync(path.join(appCode, 'machine', 'daemon.ts')), 'then the update ends with good code in app (w7121)', `exit ${healed.status}`);
+  check(version().startsWith(short(B)), "and that code is B's (w7121)", version());
   check(await waitFor('the daemon back online after the heal and the update', async () => (await linkState()).canLink), 'and the daemon is online, offering updates over its link (w7121)');
 
   // 5. An unload over the link.

@@ -330,7 +330,7 @@ test('w7121: another update put its own good code in place and its daemon is onl
   const r = await runJob(job(), m.deps);
   assert.equal(r.rollback, undefined);
   assert.equal(r.after, OTHER);
-  assert.match(r.note ?? '', /another update put ccccccccc in place .* the daemon on it is online: nothing was put back/);
+  assert.match(r.note ?? '', /the daemon's code is ccccccccc, neither .*another update or a put-back of app.old put it there.* the daemon on it is online: nothing was put back/);
   assert.ok(!m.steps.includes('swapBack'));
 });
 
@@ -364,5 +364,57 @@ test("w7121: the link job holds the daemon's update lock around its update and p
   assert.equal(ran, false);
   assert.deepEqual([no.ok, no.exit], [false, 1]);
   assert.match(no.note ?? '', /^Not updating: .*the installer \(update\) \(pid 4242/);
+  fs.rmSync(F, { recursive: true, force: true });
+});
+
+test('w7121 review: a job that went on past a warn (no lock) moves no code it did not put there: no put-back of app.old', async () => {
+  const m = machine({ updateOk: false });
+  m.deps.update = async () => {
+    m.steps.push('update');
+    [m.folders['app.old'], m.folders.app] = ['d99fd4a0000', undefined];
+    return false;
+  };
+  m.deps.mayHeal = false;
+  const r = await runJob(job(), m.deps);
+  assert.ok(!m.steps.includes('swapBack'), 'the updater that holds the lock does the put-back, not this one');
+  assert.equal(r.ok, false);
+});
+
+test('w7121 review: a job that began on an app without code (job.before unknown) still puts the code that ran before back when its update fails', async () => {
+  const m = machine({ updateOk: false, comesBack: 'old' });
+  [m.folders.app, m.folders['app.old']] = [undefined, OLD];
+  m.deps.update = async () => {
+    m.steps.push('update');
+    // The installer's heal (app.old -> app), then its swap (app -> app.old, the new code in app); the new daemon never comes up.
+    [m.folders.app, m.folders['app.old']] = [OLD, undefined];
+    [m.folders['app.old'], m.folders.app] = [m.folders.app, NEW.slice(0, 12)];
+    return false;
+  };
+  const r = await runJob(job(), m.deps);
+  assert.deepEqual([r.rollback, r.after, r.before], ['ok', OLD, OLD]);
+  assert.match(r.note ?? '', /the new daemon did not come back healthy, so the job put aaaaaaaaa back/);
+  assert.deepEqual(m.steps, ['save undefined', 'update', 'swapBack']);
+  // Without the lock it leaves app.old where it is.
+  const n = machine({ updateOk: false, comesBack: 'old' });
+  [n.folders.app, n.folders['app.old']] = [undefined, OLD];
+  n.deps.update = async () => {
+    n.steps.push('update');
+    [n.folders['app.old'], n.folders.app] = [OLD, NEW.slice(0, 12)];
+    return false;
+  };
+  n.deps.mayHeal = false;
+  await runJob(job(), n.deps);
+  assert.ok(!n.steps.includes('swapBack'));
+});
+
+test('w7121 review: runLocked tells the job whether it holds the lock: held when free, not held after a warn, none for tools', async () => {
+  const F = fs.mkdtempSync(path.join(process.env.TMPDIR ?? os.tmpdir(), 'w7121-held-'));
+  const seen: boolean[] = [];
+  await runLocked(job({ appDir: F }), () => undefined, async (held) => (seen.push(held), { ok: true, exit: 0 }));
+  await runLocked(job({ appDir: F, form: 'tools' }), () => undefined, async (held) => (seen.push(held), { ok: true, exit: 0 }));
+  fs.writeFileSync(updateLockFile(F), JSON.stringify({ pid: 4242, what: 'the installer (update)', at: '', host: 'h', nonce: 'held-test' }));
+  let t = 0;
+  await runLocked(job({ appDir: F }), () => undefined, async (held) => (seen.push(held), { ok: true, exit: 0 }), { alive: () => true, startTimes: async () => new Map(), now: () => t, sleep: async (ms) => void (t += ms) });
+  assert.deepEqual(seen, [true, false, false]);
   fs.rmSync(F, { recursive: true, force: true });
 });
