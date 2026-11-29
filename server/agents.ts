@@ -1225,6 +1225,12 @@ export class Agents {
       },
       usageRef: (ref) => this.usageRef?.(ref),
     });
+    // w6966: a nightly-run worker's exempt "nightly" mark goes to its daemon as it is linked, not at the next minute's push,
+    // so the night's first runs/start (machine/longRuns.ts, seconds after its start) finds it. Only nightly-run requests:
+    // other workers' marks keep the minute's cadence.
+    this.orchestrators.onWorkerLinked = (w, _session, machineId) => {
+      if (machineId && w.source?.kind === 'nightly-run') this.machines.pushBenchPrioritiesTo(machineId);
+    };
     // The orchestration worker (w597): its turns' ends go to the orchestrator of the person whose job it is.
     this.ops = new OpsWorker({
       sessions,

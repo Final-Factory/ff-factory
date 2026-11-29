@@ -777,6 +777,9 @@ export function shimNode(root: string | undefined, platform: NodeJS.Platform = p
 /** How Windows Firewall shows firewall.ps1's tailnet ($Tailnet: 100.64.0.0/10, fd7a:115c:a1e0::/48) in a rule's RemoteAddress. */
 export const TAILNET_FORMS = ['100.64.0.0/255.192.0.0', '100.64.0.0/10', 'fd7a:115c:a1e0::/48'];
 
+/** The tailnet and the home network (w6948: player slots and Unity editors); a hosted runner read 'LocalSubnet' back as that. */
+export const HOME_FORMS = [...TAILNET_FORMS, 'LocalSubnet'];
+
 /**
  * The PowerShell that reads, with no administrator rights, whether Windows Firewall lets each program listen without a
  * prompt (w1742): "ok <path>" when an enabled inbound Allow rule names that exact path and no enabled Block does, else
@@ -793,11 +796,15 @@ export const TAILNET_FORMS = ['100.64.0.0/255.192.0.0', '100.64.0.0/10', 'fd7a:1
  * filter for is read again on its own. Then "peer <path> <address>" for each connection that path's running process
  * has from outside loopback and the tailnet: what narrowing the rule would cut off; "peers notrunning <path>" or
  * "peers unread <path>" when that could not be seen, never a silent "none". "read ..." gives the counts read.
+ *
+ * For each path in `homeOk` (w6948: the player slots and the Unity editors, from the tailnet and the home network): the
+ * same "from" and "wide" lines, with LocalSubnet allowed beside the tailnet (HOME_FORMS), and no peers.
  */
-export function firewallCheckScript(exes: string[], tmp: string, tailnetOnly: string[] = []): string {
+export function firewallCheckScript(exes: string[], tmp: string, tailnetOnly: string[] = [], homeOk: string[] = []): string {
   const q = (s: string) => `'${s.replace(/'/g, "''")}'`;
   const under = `${path.win32.resolve(tmp).replace(/\\+$/, '')}\\`.toLowerCase();
   const narrow = tailnetOnly.length ? `@(${tailnetOnly.map(q).join(', ')})` : '@()';
+  const home = homeOk.length ? `@(${homeOk.map(q).join(', ')})` : '@()';
   return `$ErrorActionPreference = 'Stop'
 $progs = @{}
 $apps = @(Get-NetFirewallApplicationFilter)
@@ -853,6 +860,20 @@ foreach ($e in ${narrow}) {
     }
   } catch { "peers unread $e" }
   } catch { if (-not $wideSaid) { "wide $e" }; "from $e unread: $($_.Exception.Message -replace '\\s+', ' ')" }
+}
+$homeNet = @(${HOME_FORMS.map(q).join(', ')})
+foreach ($e in ${home}) {
+  $k = $e.ToLowerInvariant()
+  try {
+    $isWide = $false
+    foreach ($n in @($rules[$k] | Where-Object { $_ })) {
+      $ra = $from[$n]
+      if ($null -eq $ra) { $ra = @(Get-NetFirewallRule -Name $n | Get-NetFirewallAddressFilter | ForEach-Object { $_.RemoteAddress } | ForEach-Object { [string]$_ }) }
+      "from $e $(@($ra) -join ',')"
+      if (-not @($ra).Count -or @($ra | Where-Object { $homeNet -notcontains $_ }).Count) { $isWide = $true }
+    }
+    if ($isWide) { "wide $e" }
+  } catch { "wide $e"; "from $e unread: $($_.Exception.Message -replace '\\s+', ' ')" }
 }
 "stale=$stale"
 `;

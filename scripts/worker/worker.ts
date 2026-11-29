@@ -505,6 +505,10 @@ export interface Facts {
   rootState: 'missing' | 'empty' | 'ours' | 'other';
   rootParentExists: boolean;
   freeGB?: number;
+  /** The root's bare clone of the game repo is there (<repo>/HEAD): an update keeps it and fetches nothing into it (w613). */
+  cloneThere?: boolean;
+  /** Free GB where the daemon's code goes (<root>/daemon): all an update writes besides small files (w6936). */
+  daemonFreeGB?: number;
   portal: { ok: true; me: WhoAmI } | { ok: false; error: string };
   credentialId?: string;
   /** The service name is taken by a daemon that runs from somewhere else (today's layout: migrate instead). */
@@ -520,8 +524,25 @@ export interface Facts {
   sandboxEditors?: number;
 }
 
+/** An update of a root whose clone is there: it keeps the clone and fetches nothing into it (cloneRepo, w613). */
+function keepsClone(f: Facts, o: { update?: boolean }): boolean {
+  return !!o.update && !!f.cloneThere;
+}
+
+/**
+ * What the install or update should say but not refuse (w6936): warn-only, so a full disk never locks a machine's
+ * daemon out of its updates. An update that does run out of space mid-way still puts the old daemon back by itself
+ * (linkJob.ts). Exported for tests.
+ */
+export function preflightWarnings(f: Facts, o: { update?: boolean }): string[] {
+  const w: string[] = [];
+  if (keepsClone(f, o) && f.freeGB !== undefined && f.freeGB < 20) w.push(`only ${f.freeGB} GB free where the root goes: the update goes ahead (it keeps the clone and only replaces the daemon's code), but a new sandbox needs 15-125 GB, so free space there`);
+  if (keepsClone(f, o) && f.daemonFreeGB !== undefined && f.daemonFreeGB < 2) w.push(`only ${f.daemonFreeGB} GB free where the daemon's code goes: the update needs about 1 GB there; if it runs out mid-way it puts the old daemon back`);
+  return w;
+}
+
 /** Every reason the install cannot go ahead, from facts gathered without changing anything. Exported for tests. */
-export function preflightProblems(f: Facts, o: Pick<InstallOptions, 'root' | 'portalUrl' | 'maxSandboxes' | 'maxAgentsPerSandbox' | 'maxUnity'> & { instance?: string; noUnity?: boolean; owner?: string; devDrive?: 'on' | 'off'; devDriveMaxGB?: number; moveToDevDrive?: boolean }): string[] {
+export function preflightProblems(f: Facts, o: Pick<InstallOptions, 'root' | 'portalUrl' | 'maxSandboxes' | 'maxAgentsPerSandbox' | 'maxUnity'> & { instance?: string; noUnity?: boolean; owner?: string; devDrive?: 'on' | 'off'; devDriveMaxGB?: number; moveToDevDrive?: boolean; update?: boolean }): string[] {
   const p: string[] = [];
   // The Dev Drive (w900): its flags must make sense, and a move starts only when nothing works in the sandboxes.
   if (o.devDrive === 'on' && f.platform !== 'win32') p.push('--dev-drive: a Dev Drive is a Windows feature (this is not Windows)');
@@ -545,7 +566,10 @@ export function preflightProblems(f: Facts, o: Pick<InstallOptions, 'root' | 'po
   if (!pp.isAbsolute(o.root)) p.push(`the root must be an absolute path (got "${o.root}")`);
   if (!f.rootParentExists) p.push(`the folder the root goes in does not exist: ${pp.dirname(o.root)}`);
   if (f.rootState === 'other') p.push(`${o.root} already holds other files; pick an empty or new folder (or the root of an earlier install of this machine)`);
-  if (f.freeGB !== undefined && f.freeGB < 20) p.push(`only ${f.freeGB} GB free where the root goes; the clone alone needs about 11 GB and each sandbox 15-125 GB`);
+  // The 20 GB floor is for a new install, which clones about 11 GB. An update of a root that has its clone fetches
+  // nothing into it and only replaces the daemon's code (w6936: LothDesktop refused with 17 GB free, twice), so there
+  // it is a warning (preflightWarnings), never a refusal.
+  if (f.freeGB !== undefined && f.freeGB < 20 && !keepsClone(f, o)) p.push(`only ${f.freeGB} GB free where the root goes; the clone alone needs about 11 GB and each sandbox 15-125 GB`);
   if (!/^https?:\/\/[^/\s]+$/.test(o.portalUrl)) p.push(`the portal URL must look like https://<host> with no path (got "${o.portalUrl}")`);
   else if (!f.portal.ok) p.push(f.portal.error);
   else if (f.credentialId && f.portal.me.id !== f.credentialId) p.push(`the portal says this credential is machine ${f.portal.me.id}, not ${f.credentialId}`);
@@ -672,6 +696,8 @@ async function gatherFacts(o: InstallOptions): Promise<Facts & { probe: { node?:
     rootState: rootState(o.root, id),
     rootParentExists: fs.existsSync(path.dirname(o.root)),
     freeGB: freeGB(o.root),
+    cloneThere: fs.existsSync(path.join(layoutOf(o.root, o.anchor).repo, 'HEAD')),
+    daemonFreeGB: freeGB(layoutOf(o.root, o.anchor).daemon),
     portal,
     credentialId: id,
     serviceElsewhere: o.replacesService ? undefined : await serviceElsewhere(o.service, layoutOf(o.root, o.anchor).daemon),
@@ -1916,6 +1942,7 @@ export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'pre
   // An update gathered them already, before it changed anything (w629).
   const f = facts ?? (await gatherFacts(o));
   const problems = preflightProblems(f, o);
+  for (const w of preflightWarnings(f, o)) say(`WARNING: ${w}`);
   if (problems.length) {
     say(`\nNot installing: ${problems.length} problem(s):`);
     for (const p of problems) say(`- ${p}`);
@@ -2962,6 +2989,7 @@ export async function update(root: string, f: UpdateFlags): Promise<boolean> {
   say('Checking prerequisites (nothing changes until they all pass)...');
   const facts = await gatherFacts(o);
   const problems = preflightProblems(facts, o);
+  for (const w of preflightWarnings(facts, o)) say(`WARNING: ${w}`);
   if (problems.length) {
     say(`\nNot updating: ${problems.length} problem(s); the daemon was not touched and still runs ${before.version ?? 'what it ran'}:`);
     for (const p of problems) say(`- ${p}`);

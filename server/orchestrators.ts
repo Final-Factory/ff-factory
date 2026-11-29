@@ -874,6 +874,8 @@ export class Orchestrators {
   onPersonMessage?: (from: Requester, to: Requester, text: string) => void;
   /** An intake request waits for a person's approval, or a worker raised a design question (index.ts notifies). */
   onIntakeAttention?: (w: WorkItem, what: 'pending' | 'design') => void;
+  /** w6966: a worker was linked to a request (linkWorker): Agents sends a nightly-run worker's daemon its marks at once. */
+  onWorkerLinked?: (w: WorkItem, session: string, machineId?: string) => void;
   /** A coordinator's turn was stopped for passing its budget (w2007): index.ts pushes `what` to these people (user ids). */
   onTurnBudget?: (session: SessionInfo, users: string[], what: string) => void;
   /** Notices gathered for the dispatcher, per person they are about. */
@@ -7170,6 +7172,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     } else w.status = 'active';
     this.stamp(w, `dispatcher: ${what}${was}${others.length ? `; still blocked on ${gatesName(others)}, ${opts.moved ? 'the wait it moved with' : "another worker's wait"}` : ''}`);
     this.store.putWork(w);
+    this.onWorkerLinked?.(w, s.id, machine);
     if (opts.reply !== false || settled?.asked.length) this.toPeople(opts.reply !== false ? [...w.requesters, ...(settled?.asked ?? [])] : settled!.asked, dispatchNotice(w, what));
   }
 

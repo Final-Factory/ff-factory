@@ -52,7 +52,7 @@ MCP-for-Unity editor plugin), Unity's caches, logs and licence (`%LOCALAPPDATA%\
 | What | Windows | macOS |
 |---|---|---|
 | The service | scheduled task `FFFactoryDaemon` (at logon, the user's interactive session, not elevated) | LaunchAgent `com.fffactory.daemon` (`~/Library/LaunchAgents`); on Linux the systemd user unit `~/.config/systemd/user/com.fffactory.daemon.service` |
-| Firewall rules | group "Final Factory player slots" (one inbound rule per slot exe path, any protocol, every profile, any address), group "Final Factory Unity editors" (each Unity editor the Hub has: inbound and outbound, TCP and UDP, any address) and group "Final Factory agent node" (one inbound rule for `<root>\tools\node\node.exe`, the agents' node at its one fixed path, w1742, any protocol and port, from Tailscale only since w5581: [The agent node's firewall rule](#the-agent-nodes-firewall-rule-w5581)) and group "Final Factory ffu-server" (inbound TCP from Tailscale only for `ffu-server.exe` in each ffu slot's `target\debug`, `target\release` and `bin`, w5442; [ffu-sandboxes.md](ffu-sandboxes.md)); the step also deletes rules earlier prompts left for programs under `<root>\tmp` | none |
+| Firewall rules | group "Final Factory player slots" (one inbound rule per slot exe path, any protocol, every profile, from Tailscale and the home network (LocalSubnet) since w6948), group "Final Factory Unity editors" (each Unity editor the Hub has: inbound and outbound, TCP and UDP; inbound from Tailscale and the home network since w6948, outbound any address) and group "Final Factory agent node" (one inbound rule for `<root>\tools\node\node.exe`, the agents' node at its one fixed path, w1742, any protocol and port, from Tailscale only since w5581: [The agent node's firewall rule](#the-agent-nodes-firewall-rule-w5581)) and group "Final Factory ffu-server" (inbound TCP from Tailscale only for `ffu-server.exe` in each ffu slot's `target\debug`, `target\release` and `bin`, w5442; [ffu-sandboxes.md](ffu-sandboxes.md)); the step also deletes rules earlier prompts left for programs under `<root>\tmp` | none |
 | The slot config for scripts outside the daemon | `%ProgramData%\FinalFactory\player-slots.json` | `~/.config/finalfactory/player-slots.json` |
 | The Unity slots mailbox (`~/.ff-factory/unity-slots`, its standard place: no pointer is written, so the daemon, its agents and the nightly harness all use the same one, w469) | `%USERPROFILE%\.ff-factory\unity-slots` | `~/.ff-factory/unity-slots` |
 | The Dev Drive (w900, w1070) | the SYSTEM tasks `ffsb-helper-mount` (also at every boot), `-trim` and `-compact`, and their script in `%ProgramData%\ffsb-helpers`; the folder given at install, which keeps the drive's file and what starts before it (`devdrive.vhdx`, `devdrive.json`, `start-daemon.ps1`, `moved.json`) | none |
@@ -82,7 +82,7 @@ check fails**, listing every problem with its fix:
 
 - not elevated (Windows); node 22.6+; git 2.48+ (decision 12: it offers `winget install --id Git.Git -e` and installs only on an explicit "y"; on a Mac it names `brew upgrade git`); git-lfs; Claude Code;
 - the root: an absolute path whose parent exists, empty or new, or this machine's earlier install (a re-run);
-- at least 20 GB free there (the clone is about 11 GB; each sandbox 15 to 125 GB on BEAST, measured in w511);
+- at least 20 GB free there (the clone is about 11 GB; each sandbox 15 to 125 GB on BEAST, measured in w511). An update of a root that has its clone only warns below 20 GB (w6936): it keeps the clone, fetches nothing into it and replaces only the daemon's code, and puts the old daemon back by itself if the new one does not come up. It also warns below 2 GB where the daemon's code goes. Warn-only for now; any refusal comes in a separate change;
 - the portal answers and accepts the credential for this machine id (`GET /machine/whoami`);
 - no daemon already installed under the same service name from elsewhere (that is a migration);
 - someone is logged on (Windows: the daemon runs in the interactive session for the Claude login, the GPU and Unity).
@@ -861,7 +861,8 @@ makes the helpers" above):
 
 - the daemon's hello: the machine baseline's `install.*` flags (`install.nodeRule` `tailnet`, `any address`, `missing`
   or `unread`; `install.slotRules`, `install.ffuRules`, `install.unityRules` `ok`, `missing <n> of <m>` or
-  `unread <n> of <m>`, ffu also `any address <n> of <m>`; `install.slotFile` `ok`, `missing` or `stale`;
+  `unread <n> of <m>`, ffu also `any address <n> of <m>`, and the slots and editors `any address <n> of <m>` for a rule
+  that takes more than the tailnet and LocalSubnet (w6948; drift, which the heal's remake narrows); `install.slotFile` `ok`, `missing` or `stale`;
   `install.portalSsh` `ok (recorded in root.json)`, `ok (no sshd)` or `missing (sshd runs, no key)`). Only a positive read
   is ok: a program the read has no `ok` line for is `unread`, and the node and ffu-server are `tailnet` only when their
   rule's addresses were read and are all the tailnet (w5581). The hello waits at most 15 s for the read (as long as it

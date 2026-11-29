@@ -13,7 +13,7 @@ import { installScript, taskName, taskXml, uninstallScript } from '../server/mac
 import { adoptLayout, leaveRoot, poolSettingsOf } from '../server/machines.ts';
 import type { Machine } from '../shared/types.ts';
 import { carryExclude, claudeSlug, plan, rehome, sameVolume, stopOldScript, type OldLayout } from './worker/migrate.ts';
-import { cloneRepo, credentialId, daemonJson, mergePath, planUpdate, plistPathOf, settingsDiff, update, updateVerdict, withPlistPath, withStandardPaths, gitVersion, holdRedeploys, layoutOf, writeMacSlotConfig, nightlyTaskProblem, playerFolders, supervisorProblems, parseWinSupervisorFacts, supervisorSeen, winSupervisorScript, syncPlayerFolders, noteOutside, parseArgs, preflightProblems, removeSlotsPointer, writeSlotsPointer, installOnlyGroups, type Facts, type InstallOptions, type Manifest } from './worker/worker.ts';
+import { cloneRepo, credentialId, daemonJson, mergePath, planUpdate, plistPathOf, settingsDiff, update, updateVerdict, withPlistPath, withStandardPaths, gitVersion, holdRedeploys, layoutOf, writeMacSlotConfig, nightlyTaskProblem, playerFolders, supervisorProblems, parseWinSupervisorFacts, supervisorSeen, winSupervisorScript, syncPlayerFolders, noteOutside, parseArgs, preflightProblems, preflightWarnings, removeSlotsPointer, writeSlotsPointer, installOnlyGroups, type Facts, type InstallOptions, type Manifest } from './worker/worker.ts';
 import { slotsPointer } from '../machine/unitySlots.ts';
 import { tmpDir } from '../server/testTmp.ts';
 import { adminFromProbe, authorizeIn, authorizedKeysFile, fetchPortalKey, inAdministrators, keyBlob, parseKeyscan, registerSsh, revokeIn, tailnetNameOf, withAuthorizedKey, withoutAuthorizedKey } from './worker/portalSsh.ts';
@@ -69,6 +69,14 @@ test('worker install: every missing prerequisite is named before anything change
   assert.match(bad({ rootState: 'other' }), /already holds other files/);
   assert.match(bad({ rootParentExists: false }), /does not exist/);
   assert.match(bad({ freeGB: 12 }), /only 12 GB free/);
+  // w6936: an update of a root with its clone fetches nothing into it, so the new-install floor only warns there.
+  assert.match(preflightProblems({ ...GOOD, freeGB: 17, cloneThere: false }, { ...OPTS, update: true }).join(' '), /only 17 GB free/, 'an update with no clone still clones it');
+  assert.doesNotMatch(preflightProblems({ ...GOOD, freeGB: 17, cloneThere: true }, { ...OPTS, update: true }).join(' '), /GB free/, 'an update that keeps its clone is not refused');
+  assert.match(bad({ freeGB: 17, cloneThere: true }), /only 17 GB free/, 'a new install over a clone is still refused');
+  assert.match(preflightWarnings({ ...GOOD, freeGB: 17, cloneThere: true }, { update: true }).join(' '), /only 17 GB free where the root goes: the update goes ahead/);
+  assert.match(preflightWarnings({ ...GOOD, freeGB: 17, cloneThere: true, daemonFreeGB: 1 }, { update: true }).join(' '), /only 1 GB free where the daemon's code goes/);
+  assert.deepEqual(preflightWarnings({ ...GOOD, cloneThere: true, daemonFreeGB: 50 }, { update: true }), [], 'room enough: no warning');
+  assert.deepEqual(preflightWarnings({ ...GOOD, freeGB: 12 }, {}), [], 'an install is refused instead (above), not warned');
   assert.match(bad({}, { portalUrl: 'https://p/x' }), /no path/);
   assert.match(bad({ portal: { ok: false, error: 'the portal does not accept this credential' } }), /does not accept/);
   assert.match(bad({ portal: { ok: true, me: { id: 'm5', online: false, agents: [], sandboxes: [] } } }), /machine m5, not lothdesktop/);

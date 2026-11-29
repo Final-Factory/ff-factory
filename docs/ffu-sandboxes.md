@@ -70,7 +70,17 @@ ffu-slot sweep                               # free every slot a worker may take
 eval "$(ffu-slot take --branch other-branch)" # a second checkout: its own slot and target beside the first (w5885)
 eval "$(ffu-slot where --branch my-branch)"  # back to the slot on my-branch; plain `where` gives the one used last
 ffu-slot release --branch other-branch       # give one back; plain `release` gives back every slot of yours with no work
+ffu-slot release --slot slot2                # give back slot2 only
+ffu-slot release --help                      # the usage; changes nothing (any subcommand, --help or -h)
 ```
+
+**Help and unknown flags change nothing** (w6977). `--help` or `-h` with any subcommand prints the usage on stderr and exits
+0 before any state is read. A flag a subcommand does not take, a word where none is taken (`release slot2`), a value flag
+with no value or a flag given twice exits 2, says why, and changes nothing. Before w6977 every unknown word was ignored, so
+`ffu-slot release --help` on BEAST ran as a plain `release` and gave back both of a worker's slots (w6868). A plain
+`release` that gives back more than one slot says so: `released slot1, slot2 (every slot you held; --slot <id> gives back
+one)`. The tests (`machine/ffuSlotArgs.test.ts`) run on Linux (ci.yml), on Windows through the sh and .cmd shims
+(windows.yml) and on macOS (worker-update.yml).
 
 **One slot per branch** (w5885, lothsahn's note of 2026-11-26: "A worker with two checkouts may lease a second ffu slot,
 one slot per checkout and per branch, when one is free. The worker's own hold never counts as 'another worker's'"). w5475's

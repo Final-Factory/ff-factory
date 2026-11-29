@@ -151,7 +151,8 @@ export function healNote(before: string[] | undefined, after: string[] | undefin
 export function warnHoldsFirewall(update: boolean, heal: HelperHealSetting, drift: string[] | undefined): string | undefined {
   if (!update || heal === 'on') return undefined;
   if (!drift) return `helper_heal is ${heal} and the rules could not be read, so none is rebuilt (a rebuild would narrow an open one)`;
-  const open = drift.filter((d) => /^(nodeRule|ffuRules) (any address|unread)/.test(d));
+  // Every address-checked rule (w5581's node and ffu-server, w6948's slots and editors): a rebuild narrows each.
+  const open = drift.filter((d) => /^(nodeRule|ffuRules|slotRules|unityRules) (any address|unread)/.test(d));
   return open.length ? `helper_heal is ${heal} and ${open.join(', ')}, so none is rebuilt (a rebuild would narrow it)` : undefined;
 }
 
