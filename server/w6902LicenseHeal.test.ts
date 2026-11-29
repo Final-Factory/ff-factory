@@ -117,6 +117,16 @@ test('w6902: judge: anything it cannot settle is left alone (doubt or defer), ne
   assert.match(ed.why, /pid 4000 \(Unity\) is still connected/);
   assert.equal(kind([HUB, CLIENT], [...LISTEN, ...conn(HUB.pid, 1), ...conn(CLIENT.pid, 2)]).kind, 'orphan', "Hub's and its own connections do not hold it");
   assert.equal(kind([HUB, CLIENT], LISTEN, missing, 'darwin').kind, 'doubt', 'macOS: only said');
+  // w6908 review: an editor that started its own client and still uses it holds it, though it is the client's parent
+  const own = { ...CLIENT, ppid: EDITOR.pid, cmd: CLIENT.cmd.replace('/usr/lib/unityhub/UnityLicensingClient_V1', '/home/ben-ryding/Unity/Hub/Editor/6000.3.19f1/Editor/Data/Resources/Licensing/Client') };
+  assert.equal(kind([HUB, own, EDITOR], [...LISTEN, ...conn(EDITOR.pid, 1)]).kind, 'defer', 'its parent editor is still connected');
+  assert.equal(kind([HUB, own, EDITOR], LISTEN).kind, 'orphan', 'its parent editor no longer connected');
+  // w6908 review: a connection whose peer ss cannot tie to a pid (another user's, or not listed) holds it
+  const [mine, theirs] = conn(EDITOR.pid, 1);
+  const unknown = kind([HUB, CLIENT], [...LISTEN, mine, { ...theirs, pids: [] }]);
+  assert.equal(unknown.kind, 'defer', 'the peer end shows no pid');
+  assert.match(unknown.why, /1 connection to it has a peer ss cannot tie to a process/);
+  assert.equal(kind([HUB, CLIENT], [...LISTEN, mine]).kind, 'defer', 'the peer end is not in the table');
 });
 
 test('w6902: enforce ends the orphan with SIGTERM, Hub starts a fresh client, and the log says so', async () => {
@@ -167,6 +177,17 @@ test('w6902: enforce leaves alone a client an editor is still connected to, and 
   await new LicenseHeal(d).tick();
   assert.deepEqual(back.termed, []);
   assert.match(back.lines.at(-1)!, /left alone \(periodic\): its socket .* is back/);
+});
+
+test('w6902: enforce re-reads the pid right before SIGTERM and leaves it alone if it is no longer that client', async () => {
+  for (const later of [[HUB, { ...CLIENT, cmd: '/usr/bin/sleep 600' }], [HUB]] as HealProc[][]) {
+    const w = world();
+    const d = deps(w, 'enforce');
+    d.procs = async () => (w.psCalls++ === 0 ? [HUB, CLIENT, EDITOR] : later);
+    await new LicenseHeal(d).tick();
+    assert.deepEqual(w.termed, [], 'no SIGTERM');
+    assert.match(w.lines.join('\n'), /pid 3074474 left alone \(periodic\): (that pid is no longer the client serving \/tmp\/Unity-LicenseClient-ben-ryding\.sock|it has ended)/);
+  }
 });
 
 test('w6902: enforce never sends SIGKILL; a client that outlives SIGTERM is said', async () => {

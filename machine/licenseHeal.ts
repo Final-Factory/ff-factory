@@ -183,8 +183,18 @@ export function judge(platform: NodeJS.Platform, procs: HealProc[], socks: UnixS
     const notifications = path.posix.join(SOCKET_DIR, `${pipe}-notifications.sock`);
     const served = socks.filter((s) => s.state === 'ESTAB' && (s.local === sock || s.local === notifications) && s.pids.includes(c.pid));
     const peers = new Set<number>();
-    for (const s of served) for (const o of socks) if (o.inode === s.peerInode) for (const pid of o.pids) peers.add(pid);
-    const others = [...peers].filter((pid) => pid !== c.pid && pid !== c.ppid && !isHub(byPid.get(pid)?.cmd ?? ''));
+    let unknown = 0;
+    for (const s of served) {
+      const ends = socks.filter((o) => o.inode === s.peerInode && o.pids.length);
+      if (!ends.length) unknown++;
+      for (const o of ends) for (const pid of o.pids) peers.add(pid);
+    }
+    if (unknown) {
+      out.push({ pid: c.pid, kind: 'defer', sock, why: `its socket is gone, but ${unknown} connection${unknown === 1 ? '' : 's'} to it ${unknown === 1 ? 'has' : 'have'} a peer ss cannot tie to a process: left until ${unknown === 1 ? 'it ends' : 'they end'}` });
+      continue;
+    }
+    // Only Hub is exempt, even as its parent: an editor that started its own client and still uses it holds it (w6908 review).
+    const others = [...peers].filter((pid) => pid !== c.pid && !isHub(byPid.get(pid)?.cmd ?? ''));
     if (others.length) {
       const who = others.map((pid) => `pid ${pid}${byPid.has(pid) ? ` (${base(byPid.get(pid)!.cmd)})` : ''}`).join(', ');
       out.push({ pid: c.pid, kind: 'defer', sock, why: `its socket is gone, but ${who} is still connected to it: left until that ends` });
@@ -280,6 +290,13 @@ export class LicenseHeal {
     // Looked at again right before: a socket back by now means another client took the name.
     if (this.d.stat(v.sock!) !== 'missing') {
       this.d.log(`license heal: Unity licensing client pid ${v.pid} left alone (${why}): its socket ${v.sock} is back (w6902)`);
+      return;
+    }
+    // And the pid is still that client: its command line names the same socket (no pid reuse since the look).
+    const now = (await this.d.procs()).find((p) => p.pid === v.pid);
+    const pipe = now && isLicensingClient(now.cmd) ? namedPipe(now.cmd) : undefined;
+    if (!pipe || path.posix.join(SOCKET_DIR, `${pipe}.sock`) !== v.sock) {
+      this.d.log(`license heal: Unity licensing client pid ${v.pid} left alone (${why}): ${now ? 'that pid is no longer the client serving ' + v.sock : 'it has ended'} (w6902)`);
       return;
     }
     this.d.log(`license heal: restarting Unity licensing client pid ${v.pid} (${why}): ${v.why}; ending it with SIGTERM, and ${restarter} starts a fresh one (w6902)`);

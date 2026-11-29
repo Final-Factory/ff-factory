@@ -381,12 +381,15 @@ all of these hold, on Linux:
 - `ss -xapn` shows that very process listening on that path (an unlinked socket still shows there, as on biscuit);
 - it has run for 5 minutes or more;
 - no process but itself and Unity Hub has a connection to it (an editor that connected before the clean-up still talks to
-  it, and is never cut off mid-work: the client is left until that editor ends).
+  it, and is never cut off mid-work: the client is left until that editor ends). Only Hub is exempt: an editor that
+  started its own client is counted though it is the client's parent, and a connection whose peer `ss` cannot tie to a
+  process (another user's) holds the client too.
 
 Then, in enforce mode, it is ended with SIGTERM (never SIGKILL; a client that outlives it is said and left), after one more
-look that its socket is still gone, and the log says whether a fresh client bound the socket within 30 s. Anything it cannot
+look that its socket is still gone and that the pid's command line still names that socket, and the log says whether a fresh client bound the socket within 30 s. Anything it cannot
 settle (no `--namedPipe`, `ss` missing or failing, not seen listening there, something other than a socket at the path) is
-said and left alone. Unity Hub and the editors are never signalled.
+said and left alone. Unity Hub and the editors are never signalled. A daemon.json that cannot be read or parsed counts as
+`warn`, whatever the daemon started with.
 
 - **macOS:** the same socket names in `/private/tmp`, but the stock daily clean-up (periodic's `110.clean-tmps`, from
   FreeBSD's) deletes regular files only (`find -x -d . -type f ...`), so the socket stays. A missing socket is still said,

@@ -1442,7 +1442,8 @@ export class Daemon {
         platform: process.platform,
         mode: () => {
           const file = cfg.configFile ? readJsonFile<DaemonConfig>(cfg.configFile) : undefined;
-          return licenseHealMode(real, file ? file.licenseClientHeal : cfg.licenseClientHeal);
+          // daemon.json unreadable or broken: warn, never a start-up enforce the file may since have turned off
+          return licenseHealMode(real, file ? file.licenseClientHeal : cfg.configFile ? 'warn' : cfg.licenseClientHeal);
         },
         log: (line) => log(line),
       }),
