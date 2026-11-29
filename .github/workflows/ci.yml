@@ -141,6 +141,27 @@ jobs:
           if-no-files-found: ignore
           retention-days: 3
 
+  read-log-root:
+    if: github.event_name != 'push'
+    # The Linux read log's root parts (w7025): the fanotify helper and the systemd unit the installer's sudo step makes.
+    # A hosted runner's sudo needs no password and the machine is thrown away after, so they run for real here, and
+    # nowhere else (a worker elevates nothing: the tests skip without FF_READLOG_ROOT_TEST).
+    name: Read log as root (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - name: The helper and the unit, as root
+        env:
+          FF_READLOG_ROOT_TEST: '1'
+        run: node --import ./scripts/testEnv.ts --test server/readLog.test.ts scripts/worker/readLogUnit.test.ts
+
   coverage:
     # The shards' coverage added up (scripts/lcov-merge.ts): the table one run of the whole suite printed before w5679.
     if: ${{ !cancelled() && github.event_name != 'push' }}

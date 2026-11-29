@@ -450,8 +450,9 @@ export interface DaemonConfig {
    */
   liveRunGuard?: 'off' | 'warn';
   /**
-   * w6599: the worker read log, Windows only (machine/readLog.ts): "warn" (default) records what workers open outside the work
-   * folder and not on its allowlist, refusing nothing; "off" runs no ETW session and stops one an earlier daemon left.
+   * w6599: the worker read log, Windows and Linux (machine/readLog.ts): "warn" (default) records what workers open outside the
+   * work folder and not on its allowlist, refusing nothing; "off" runs no ETW session and stops one an earlier daemon left
+   * (Windows), or never connects to the root helper, which then watches nothing (Linux, w7025).
    */
   readLog?: 'off' | 'warn';
   /**
@@ -1573,7 +1574,8 @@ export class Daemon {
     this.readLog = new ReadLog({
       appDir: appDirOfConfig(cfg),
       root: cfg.root,
-      mode: readLogModeOf(cfg.readLog),
+      // a test daemon logs no reads: on Linux it would speak to this machine's root helper (w7025)
+      mode: real ? readLogModeOf(cfg.readLog) : 'off',
       platform: real ? process.platform : 'linux',
       hosts: () => [...this.hostSessions].filter(([, h]) => h.live && h.hostPid).map(([session, h]) => {
         const sandbox = hostPlace(h.dir)?.sandbox;

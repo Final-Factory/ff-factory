@@ -57,6 +57,8 @@ import { elevatedFromFile, runElevatedSteps } from './elevatedRun.ts';
 import { elevatedPlan, readElevatedLogs, REFUSED_EXIT as ELEVATED_REFUSED, routeMode, sidFromWhoami } from './elevatedRoute.ts';
 import { clearHealRecord, clearHelperAsk, healNote, helperAskDecision, helperHealDecision, noteHealDeclined, noteHelperDeclined, readHelperAsks, warnHoldsFirewall } from './helperAsks.ts';
 import { READ_LOG_TASK } from '../../machine/readLog.ts';
+import { LINUX_READ_LOG_HELPER_DIR, LINUX_READ_LOG_UNIT } from '../../machine/readLogNames.ts';
+import { readLogHelper, readLogUnitState, runReadLogUnit } from './readLogUnit.ts';
 
 export const LAYOUT_VERSION = 1;
 export const DEFAULT_REPO = 'https://github.com/Final-Factory/FinalFactory.git';
@@ -117,7 +119,7 @@ export const anchorOf = (m: Pick<Manifest, 'devDrive'> | undefined) => (m?.devDr
 
 /** What the uninstall removes besides the root, recorded as the install makes it. */
 export interface OutsideItem {
-  kind: 'task' | 'launchagent' | 'systemd-unit' | 'firewall-group' | 'file' | 'authorized-key' | 'dev-drive' | 'read-log-task';
+  kind: 'task' | 'launchagent' | 'systemd-unit' | 'firewall-group' | 'file' | 'authorized-key' | 'dev-drive' | 'read-log-task' | 'read-log-unit';
   name: string;
   /** authorized-key: the key's base64 (the lines the uninstall removes). */
   note?: string;
@@ -2279,6 +2281,8 @@ export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'pre
       }
     }
   }
+  // w7025: Linux's read log takes a root unit (scripts/worker/readLogUnit.ts), added in this run's one sudo prompt
+  if (isLinux && o.service === LABEL) await linuxReadLogUnit(l, m, o.service, !!o.update);
   if (!('skip' in key) && keyExisted !== undefined) {
     const blob = keyBlob(key.line)!;
     if (!m.outside.some((x) => x.kind === 'authorized-key' && x.name.toLowerCase() === key.file.toLowerCase())) m.outside.push({ kind: 'authorized-key', name: key.file, note: blob, ...(keyExisted ? { existed: true } : {}) });
@@ -3290,7 +3294,12 @@ async function helperBaselineReport(l: Layout, m: Manifest, heal: HelperHealSett
 async function helperDriftNow(l: Layout, m: Manifest, keyPlaced = false, readLog = false): Promise<string[] | undefined> {
   try {
     // A Mac or Linux PC: its slot config and the portal's key where an sshd runs (no firewall rules are made there).
-    if (!isWin) return helperDrift(await readUnixHelpers({ root: l.root, pairs: m.slots, platform: process.platform }));
+    if (!isWin) {
+      const drift = helperDrift(await readUnixHelpers({ root: l.root, pairs: m.slots, platform: process.platform }));
+      // w7025: the read log's root unit, read unprivileged (its file and folder are world-readable)
+      if (isLinux && m.service === LABEL && readLogUnitState(process.getuid!(), unitName(m.service), readLogHelper().sha) !== 'current') drift.push('readLogUnit missing');
+      return drift;
+    }
     const flags = await readHelperBaseline({ root: l.root, pairs: m.slots, key: keyPlaced || m.outside.some((x) => x.kind === 'authorized-key'), ps: (script) => ps('reading the helper baseline', script, 60_000), ...(m.firewallSuffix ? { suffix: m.firewallSuffix } : {}) });
     const drift = helperDrift(flags);
     // w6599: the read log's task, readable unelevated (its rights give Authenticated Users read)
@@ -3299,6 +3308,43 @@ async function helperDriftNow(l: Layout, m: Manifest, keyPlaced = false, readLog
   } catch {
     return undefined;
   }
+}
+
+/**
+ * w7025: whether this run can ask for sudo: a terminal of its own (install.sh runs node with no stdin, so the controlling
+ * terminal is what sudo would prompt on) and not a worker's shell (an agent elevates nothing). The daemon's link and an ssh
+ * update without -t have none.
+ */
+function sudoAtTerminal(): boolean {
+  if (process.env.FF_SESSION_ID || process.env.CLAUDECODE) return false;
+  try {
+    fs.closeSync(fs.openSync('/dev/tty', 'r'));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** w7025: the read log's root unit on Linux: listed in root.json once it is current, added in one sudo prompt at a terminal. */
+async function linuxReadLogUnit(l: Layout, m: Manifest, service: string, update: boolean): Promise<void> {
+  const uid = process.getuid!();
+  const unit = unitName(service);
+  const helper = readLogHelper();
+  const record = () => {
+    noteOutside(m, { kind: 'read-log-unit', name: LINUX_READ_LOG_UNIT, note: `the read log's helper (w7025, warn only): a root systemd unit running ${LINUX_READ_LOG_HELPER_DIR}/ffreadlog-*.py (a folder only root writes) for this account's daemon (${unit})` });
+    writeManifest(l.root, m);
+  };
+  const state = readLogUnitState(uid, unit, helper.sha);
+  if (state === 'current') return record();
+  if (!sudoAtTerminal()) {
+    say(`The read log's root unit (${LINUX_READ_LOG_UNIT}) is ${state === 'missing' ? 'not installed' : 'not this install\'s'}: this ${update ? 'update' : 'install'} has no terminal, and runs no sudo. The read log is off until an update is run at a terminal on this PC (install.sh -- --update --root ${l.root}), which adds it in one sudo prompt.`);
+    return;
+  }
+  say(`The read log's root unit (${LINUX_READ_LOG_UNIT}, warn only: it records what workers open outside their folders and refuses nothing), in one sudo prompt...`);
+  const code = await runReadLogUnit('add', { uid, unit, helper });
+  if (code === 0 && readLogUnitState(uid, unit, helper.sha) === 'current') return record();
+  if (m.outside.some((x) => x.kind === 'read-log-unit')) writeManifest(l.root, m);
+  say(`WARNING: the read log's root unit was not added (sudo exit ${code}); the ${update ? 'update' : 'install'} carries on without it, and the read log stays off and says why in daemon.log. An update at a terminal asks again.`);
 }
 
 /** w6599: whether the FFFactoryReadLog task is registered (schtasks /query, which its rights let any account read). */
@@ -3743,6 +3789,12 @@ export async function uninstall(o: UninstallOptions): Promise<void> {
   }
   if (isWin && m.outside.some((x) => x.kind === 'read-log-task')) steps.push({ kind: 'read-log-task', action: 'remove' });
   if (steps.length) say(await elevatedSteps(steps, { root: l.root }));
+  // w7025: the read log's root unit, in the uninstall's one sudo prompt (at a terminal; without one, the command to run)
+  if (isLinux && m.outside.some((x) => x.kind === 'read-log-unit')) {
+    const code = sudoAtTerminal() ? await runReadLogUnit('remove') : -1;
+    if (code === 0) say(`Removed ${LINUX_READ_LOG_UNIT} and ${LINUX_READ_LOG_HELPER_DIR}.`);
+    else say(`WARNING: ${LINUX_READ_LOG_UNIT} was not removed (${code < 0 ? 'no terminal for sudo' : `sudo exit ${code}`}): with nobody's workers left it watches nothing; remove it with: sudo systemctl disable --now ${LINUX_READ_LOG_UNIT} && sudo rm -f /etc/systemd/system/${LINUX_READ_LOG_UNIT} && sudo rm -rf ${LINUX_READ_LOG_HELPER_DIR} && sudo systemctl daemon-reload`);
+  }
   if (!isWin && slotConfigRoot(macSlotConfig())?.startsWith(l.root)) {
     fs.rmSync(macSlotConfig(), { force: true });
     say(`Removed ${macSlotConfig()}.`);
