@@ -545,7 +545,9 @@ export type Route =
   | { view: 'max'; tab?: string }
   /** A session's live view of the game beside its conversation (docs/live-view.md): #/live/<sessionId>. */
   | { view: 'live'; sessionId: string }
-  | { view: 'search'; q?: string };
+  | { view: 'search'; q?: string }
+  /** w6825: the Waiting on you list as a page, below 1280 px (from 1280 px it is the home page's right panel). */
+  | { view: 'waiting' };
 
 export function parseRoute(hash: string): Route {
   const parts = hash.replace(/^#\/?/, '').split('/').filter(Boolean).map(decodeURIComponent);
@@ -561,6 +563,7 @@ export function parseRoute(hash: string): Route {
   if (parts[0] === 'agent' && parts[1]) return { view: 'agent', agentId: parts[1], tab: parts[2] };
   if (parts[0] === 'provider' && parts[1]) return { view: 'provider', providerId: parts[1], tab: parts[2], item: parts[2] ? parts[3] : undefined };
   if (parts[0] === 'max') return { view: 'max', tab: parts[1] };
+  if (parts[0] === 'waiting') return { view: 'waiting' };
   return { view: 'home' };
 }
 
@@ -592,6 +595,8 @@ export function href(r: Route): string {
       return `#/max${r.tab ? '/' + encodeURIComponent(r.tab) : ''}`;
     case 'live':
       return `#/live/${encodeURIComponent(r.sessionId)}`;
+    case 'waiting':
+      return '#/waiting';
   }
 }
 

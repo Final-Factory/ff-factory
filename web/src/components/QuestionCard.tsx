@@ -5,7 +5,7 @@ import { isVideoPath } from '../../../shared/imagePaths';
 import { holdReload } from '../freshness';
 import { reportStill, watchStill } from '../mediaTrouble';
 import { useKeptState } from '../keep';
-import { openLightbox, toast } from '../store';
+import { noteAnswered, openLightbox, toast } from '../store';
 import { clearPending } from '../upload';
 import { fmtBytes } from '../util';
 import { useTextareaDictation } from '../voice/useTextareaDictation';
@@ -44,9 +44,13 @@ export function Previews({ media, session }: { media: CardMedia[]; session?: str
         </figure>
       ))}
       {stills.map(({ m, it }, i) => (
-        <button key={m.url} type="button" className="qc-thumb" data-testid="qc-still" title={`${it.name}: open full size`} aria-label={`Open ${it.name} full size`} onClick={() => openLightbox(stills.map((x) => x.it), i)}>
-          <img ref={watchStill('card')} src={it.src} alt={it.name} loading="eager" onError={(e) => (reportStill(e.currentTarget, 'card', 'error'), lost(m.url))} />
-        </button>
+        // w6825: the file's name under the still, as under a clip, so a still that is still loading is not a blank frame.
+        <figure key={m.url} className="qc-still-fig">
+          <button type="button" className="qc-thumb" data-testid="qc-still" title={`${it.name}: open full size`} aria-label={`Open ${it.name} full size`} onClick={() => openLightbox(stills.map((x) => x.it), i)}>
+            <img ref={watchStill('card')} src={it.src} alt={it.name} loading="eager" onError={(e) => (reportStill(e.currentTarget, 'card', 'error'), lost(m.url))} />
+          </button>
+          <figcaption className="small dim qc-cap">{m.url.split(/[\\/]/).pop()}</figcaption>
+        </figure>
       ))}
     </div>
   );
@@ -200,6 +204,7 @@ export function QuestionCard(p: QuestionCardProps) {
     const ok = await p.onAnswer!(text, next, sentFiles.flatMap((f) => (f.ref ? [f.ref.id] : [])));
     setSending(false);
     if (ok) {
+      noteAnswered(p.id, p.asks[0]?.question || p.question || p.title, n > 1 ? next.join('; ') : text);
       clearPending(filesKey, sentFiles);
       setKept('[]');
       setTyped('');
@@ -214,6 +219,7 @@ export function QuestionCard(p: QuestionCardProps) {
     const ok = await p.onAnswer!(given[given.length - 1] ?? '', given, attachments.flatMap((f) => (f.ref ? [f.ref.id] : [])));
     setSending(false);
     if (ok) {
+      noteAnswered(p.id, p.asks[0]?.question || p.question || p.title, given.join('; '));
       clearPending(filesKey, attachments);
       setKept('[]');
       setTyped('');

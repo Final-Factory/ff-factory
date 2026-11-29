@@ -44,6 +44,10 @@ on:
       - 'server/machineDeploy.ts'
       - 'server/machineDeployWin.test.ts'
       - 'server/machineDeployWin.ts'
+      - 'server/machineTokens.test.ts'
+      - 'server/machineTokens.ts'
+      - 'server/testMachine.test.ts'
+      - 'server/testMachine.ts'
       - 'server/supervisorWin.test.ts'
       - 'server/machineDialogs.test.ts'
       - 'server/machineJoinHttp.ts'
@@ -176,6 +180,16 @@ jobs:
           n=$(printf '%s' "$left" | grep -c . || true)
           echo "$n entries left in the tests' temp folder"
           [ "$n" = 0 ] || { echo "$left" | head -50; echo "::error::$n entries left in the tests' temp folder (w6835)"; exit 1; }
+      - name: The repo is as checked out
+        # w6864: a test's PowerShell wrote Microsoft/Windows/PowerShell/ModuleAnalysisCache into the repo, and it was committed
+        # (ab9e9042). Every file a test writes belongs in its temp folder (server/testTmp.ts), never in the checkout.
+        if: always()
+        shell: bash
+        run: |
+          left="$(git status --porcelain --untracked-files=all)"
+          # .gitignore lists /Microsoft/ so no one commits it again; that would hide it here, so it is looked for by name.
+          [ ! -e Microsoft ] || left="$left !! Microsoft/ (PowerShell's module cache)"
+          [ -z "$left" ] || { echo "$left" | head -50; echo "::error::the tests changed or left files in the repo (w6864)"; exit 1; }
       - name: Test files' time (the slowest, and a file whose process outlives its tests)
         if: always() && (github.event_name == 'schedule' || inputs.all)
         shell: bash

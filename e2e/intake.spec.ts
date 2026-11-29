@@ -443,18 +443,23 @@ test('each kind of Needs you item opens the panel with its Allow, Approve, Decli
   await expect(page.locator('.perm-pending').getByRole('button', { name: 'Allow', exact: true }).first()).toBeInViewport({ ratio: 1 });
   await shot('permission');
 
-  // A standing agent's delegation request: its Delegations tab, Approve and Reject in view.
+  // w6825: every other item opens the Waiting on you list at its own card (the orchestrator page's right panel on a wide
+  // window, its own page on a phone), with its controls in view.
+  const listUrl = isMobile(page) ? /#\/waiting$/ : /#\/$/;
+  const panel = page.getByTestId('waiting-panel');
+
+  // A standing agent's delegation request: Approve and Reject in view.
   await clickItem(`Wants a worker: Delegation ${tag}`);
-  await expect(page).toHaveURL(new RegExp(`#/agent/sa-${tag}/delegations`));
-  await expect(page.getByRole('button', { name: 'Reject' }).first()).toBeInViewport({ ratio: 1 });
-  await expect(page.getByRole('button', { name: /^Approve/ }).first()).toBeInViewport({ ratio: 1 });
+  await expect(page).toHaveURL(listUrl);
+  await expect(panel.getByRole('button', { name: 'Reject' }).first()).toBeInViewport({ ratio: 1 });
+  await expect(panel.getByRole('button', { name: /^Approve/ }).first()).toBeInViewport({ ratio: 1 });
   await shot('delegation');
 
-  // An intake approval, a dispatcher's question and a design question: each opens the Waiting on input tab at its own card, even
-  // after seven older requests above it, and when a worker is mid-turn on the request (its state then says Working).
-  const card = (id: string) => page.getByTestId(`wait-${id}`);
+  // An intake approval, a dispatcher's question and a design question: each opens its own card, even after seven older
+  // requests above it, and when a worker is mid-turn on the request (its state then says Working).
+  const card = (id: string) => panel.getByTestId(`wait-${id}`);
   await clickItem(`Approve or decline w${tag}1`);
-  await expect(page).toHaveURL(/#\/dispatcher\/waiting/);
+  await expect(page).toHaveURL(listUrl);
   await expect(card(`w${tag}1`).getByRole('button', { name: /^Approve it/ })).toBeInViewport({ ratio: 1 });
   await expect(card(`w${tag}1`).getByRole('button', { name: /^Decline it/ })).toBeInViewport({ ratio: 1 });
   await shot('intake-approval');
