@@ -191,7 +191,16 @@ function onBeastsDaemon(online = true) {
 }
 const fleet = onBeastsDaemon();
 
-async function fixedFleet(page: Page, hash = '#/', shape: (s: AppState) => AppState = fleet) {
+async function fixedFleet(page: Page, hash = '#/', shape: (s: AppState) => AppState = fleet, own = { work: false }) {
+  // own.work: the shared server's requests are not this fleet's either: its live request events are dropped, and the state the
+  // page fetches before its socket opens is shaped too (w6825: the Overview counts what waits on you).
+  if (own.work) {
+    await page.route(/\/api\/state(\?|$)/, async (route) => {
+      const res = await route.fetch();
+      if (!res.ok()) return route.fulfill({ response: res });
+      await route.fulfill({ response: res, json: shape((await res.json()) as AppState) });
+    });
+  }
   await page.routeWebSocket(/\/ws(\?|$)/, (ws) => {
     const server = ws.connectToServer();
     let orchId = '';
@@ -205,6 +214,8 @@ async function fixedFleet(page: Page, hash = '#/', shape: (s: AppState) => AppSt
       // What the live server says about sandboxes, machines and other tests' agents is not this fleet.
       if (['system', 'host', 'usage', 'accounts', 'machine_stats', 'machine', 'machine_removed', 'sandbox', 'sandbox_removed', 'standing', 'delegation', 'provider', 'live'].includes(e.type)) return;
       if ((e.type === 'session' && e.session.id !== orchId) || e.type === 'session_removed') return;
+      if (own.work && e.type === 'work') return;
+      if (own.work && e.type === 'session') return ws.send(JSON.stringify({ type: 'session', session: { ...e.session, pendingPermissions: [], openAsks: undefined } } satisfies ServerEvent));
       ws.send(raw);
     });
     ws.onMessage((m) => server.send(m));
@@ -310,7 +321,14 @@ test('fleet: a group folds away, and stays folded after a reload', async ({ page
 });
 
 test('fleet: the Overview board shows every computer as a card with its live agents', async ({ page }) => {
-  await fixedFleet(page, '#/overview');
+  // Nothing waits on the tester here: the shared server's requests from other tests are not this fleet's, only its own w900
+  // (the summary's "N waiting on you" would count them, w6825).
+  // The server's own sessions it borrows (the orchestrator, gallery1) bring no prompts or asks either.
+  const quiet = (s: AppState): AppState => {
+    const f = fleet(s);
+    return { ...f, work: (f.work ?? []).filter((w) => w.id === 'w900'), sessions: f.sessions.map((x) => ({ ...x, pendingPermissions: [], openAsks: undefined })) };
+  };
+  await fixedFleet(page, '#/overview', quiet, { work: true });
   const board = page.getByTestId('overview');
   await expect(board.locator('.page-title')).toHaveText('Overview');
   await expect(board.locator('.overview-sum')).toHaveText('3 agents live · 2 busy');
