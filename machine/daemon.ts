@@ -349,7 +349,8 @@ export interface DaemonConfig {
   /**
    * w6847: each CI runner's installed ci-park hook copy (<runner>/bench-hook/bench_queue.py, ci_runner_hook.sh) is
    * rewritten when it differs from the game repo's origin/master (machine/hookRefresh.ts), only inside the worker root and
-   * only over an earlier version. Unset or "warn" only logs, "enforce" refreshes, "off" stops it. Read at the daemon's start.
+   * only over an earlier version. Unset or "enforce" refreshes (w6898; it writes only while runner ownership is enforced),
+   * "warn" only logs, "off" stops it. Read at the daemon's start.
    */
   ciHookRefresh?: 'off' | 'warn' | 'enforce';
   /**
@@ -1455,6 +1456,7 @@ export class Daemon {
       census: async () => runnerCensus(await pd.procs()),
       opsRunner: (root) => isOpsRunner(root),
       owns: (root) => owners.mine(root, 'ci hook refresh'),
+      ownershipEnforced: () => owners.enforcing,
       read: (file) => readText(file),
       write: (file, text, exec) => writeTextAtomic(file, text, exec),
       log: (line) => log(line),

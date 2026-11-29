@@ -22,8 +22,12 @@
 // installer's step (benchRunners.ts warns about it once a ticket). worker-root and python-path stay as the installer wrote
 // them. Every failure is said once per runner, file and reason, and changes nothing else.
 //
-// Setting ciHookRefresh (daemon.json): unset or "warn" only logs what it would refresh, "enforce" refreshes, "off" stops
-// it. Warn is the default by lothsahn's lockout rule: enforce is turned on in its own change once the warn lines read right.
+// Setting ciHookRefresh (daemon.json): unset or "enforce" refreshes, "warn" only logs what it would refresh, "off" stops it;
+// any other value is read as warn. It shipped warn-only first (#1611, lothsahn's lockout rule) and enforce became the default
+// in its own change (w6898) once the warn lines read right. Enforce also needs runner ownership enforced (w6853, w6861):
+// while daemon.json runnerOwnership is "warn", every runner answers as this instance's, and on BEAST the worker root F:\ffw
+// holds the other instances' roots too, so the first fence alone would let one daemon write another's runners (re-review
+// w6894). Then enforce only logs, as warn does, and says why.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -44,6 +48,7 @@ export const REFRESH_EVERY_MS = 10 * 60_000;
 
 export function hookRefreshMode(real: boolean, configured?: unknown): HookRefreshMode {
   if (!real) return 'off';
+  if (configured === undefined) return 'enforce';
   return configured === 'off' || configured === 'enforce' ? configured : 'warn';
 }
 
@@ -113,6 +118,8 @@ export interface HookRefreshDeps {
   opsRunner(root: string): boolean;
   /** w6853: whether this daemon instance owns the runner folder (BEAST runs several instances). */
   owns(root: string): boolean;
+  /** w6898: whether `owns` is enforced (w6861); while it is warn-only every runner answers as owned, so nothing is written. */
+  ownershipEnforced(): boolean;
   /** A file's text, undefined when it does not exist; throws on any other failure. */
   read(file: string): string | undefined;
   /** Replace a file's text whole (write beside it, rename over it), keeping it executable when exec. */
@@ -206,6 +213,8 @@ export class HookRefresh {
           }
           if (this.d.mode === 'warn') {
             this.sayOnce(key, `warn ${was}`, `ci hook refresh: would refresh runner ${root}'s ${HOOK_DIR}/${f.name} (${was}) from the game repo's origin/master (${Buffer.byteLength(want)} bytes) (w6847, warn-only)`);
+          } else if (!this.d.ownershipEnforced()) {
+            this.sayOnce(key, `owners ${was}`, `ci hook refresh: would refresh runner ${root}'s ${HOOK_DIR}/${f.name} (${was}) from the game repo's origin/master (${Buffer.byteLength(want)} bytes), but runner ownership is warn-only here (daemon.json runnerOwnership, w6853): left as it was until it is enforced (w6898)`);
           } else {
             this.d.write(file, want, f.name.endsWith('.sh'));
             this.said.delete(key);
