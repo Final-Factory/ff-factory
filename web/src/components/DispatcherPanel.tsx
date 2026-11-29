@@ -19,7 +19,7 @@ import { Markdown } from './Markdown';
 import { SessionView } from './SessionView';
 import { PermissionCard } from './Transcript';
 import { accountOf } from './SystemMeters';
-import { Chip, Confirm, Dot, Icon, Menu, ModelChip, ToggleChip } from './ui';
+import { Chip, Confirm, Dot, Icon, Menu, ModelChip, TabRow, ToggleChip } from './ui';
 import { TimersButton } from './Timers';
 import { IntakeApproveCard, WaitingTab } from './WaitingTab';
 import { ownerAnswersFor } from '../../../shared/waiting';
@@ -131,7 +131,7 @@ export function DispatcherPanel({ app, tab, onClose }: { app: AppState; tab?: st
             </button>
           )}
           <Dot tone={glance.tone} pulse={isBusy(session)} />
-          <h2 className="ellipsis">Dispatcher</h2>
+          <h2 className="ellipsis pane-title">Dispatcher</h2>
           <div className="spacer" />
           {session && <ModelChip session={session} />}
           {ctx && (
@@ -182,7 +182,7 @@ export function DispatcherPanel({ app, tab, onClose }: { app: AppState; tab?: st
         <p className="sb-head-purpose">Everyone’s requests for work, what was decided, and who is on them.</p>
       </header>
 
-      <nav className="tabs" role="tablist">
+      <TabRow selected={current}>
         <button role="tab" aria-selected={current === 'requests'} className={`tab${current === 'requests' ? ' active' : ''}`} onClick={() => setTab('requests')}>
           Requests <span className="dim">{open.length}</span>
         </button>
@@ -208,7 +208,7 @@ export function DispatcherPanel({ app, tab, onClose }: { app: AppState; tab?: st
         <button role="tab" aria-selected={current === 'conversation'} className={`tab${current === 'conversation' ? ' active' : ''}`} onClick={() => setTab('conversation')}>
           Conversation
         </button>
-      </nav>
+      </TabRow>
 
       {current === 'requests' && <Requests app={app} work={work} open={open} stalled={stalled} closed={closed} focus={focus} now={now} waiting={totals.total} onMe={onMe} />}
       {current === 'waiting' && <WaitingTab app={app} now={now} />}
