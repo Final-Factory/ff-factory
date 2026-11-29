@@ -196,7 +196,7 @@ export interface BenchRunnersDeps {
   diag(root: string): string | undefined;
   /** Whether a runner root is an operations runner (isOpsRunner, w3424): never paused. */
   opsRunner?(root: string): boolean;
-  /** w6853: whether this instance owns the runner (machine/runnerOwner.ts; true for every runner while warn-only): another instance's is neither paused nor its leftovers ended. */
+  /** w6853: whether this instance owns the runner (machine/runnerOwner.ts; true for every runner under daemon.json runnerOwnership "warn"): another instance's is neither paused nor its leftovers ended. */
   owns?(root: string): boolean;
   /** Listener pids the load gate or a person's hold suspended (machine/loadRunners.ts, w5916): left to it, never continued here. */
   othersPaused?(): Set<number>;

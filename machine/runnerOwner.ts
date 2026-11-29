@@ -185,7 +185,7 @@ export class RunnerOwnership {
   }
 }
 
-/** The runner units (machine/runnerUnits.ts) this daemon manages: those `owners` answers for (all of them while warn-only). */
+/** The runner units (machine/runnerUnits.ts) this daemon manages: those `owners` answers for (all of them under daemon.json runnerOwnership "warn"). */
 export function ownedUnits<T extends { root: string }>(units: T[], owners: Pick<RunnerOwnership, 'mine'>): T[] {
   return units.filter((u) => owners.mine(u.root, 'runner units'));
 }

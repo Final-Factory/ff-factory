@@ -1297,6 +1297,9 @@ export class Daemon {
       now: () => Date.now(),
     });
     // w6853: several FF Factory instances can share a machine (BEAST): each daemon changes only its own runners
+    // w6861 (w6900's review): the mode is said at start, so a person sees the switch took (any value but "warn" enforces)
+    const ownerMode: unknown = cfg.runnerOwnership;
+    log(`runner ownership: ${ownerMode === 'warn' ? 'warn (daemon.json runnerOwnership)' : 'enforce'}${ownerMode !== undefined && ownerMode !== 'warn' && ownerMode !== 'enforce' ? ` (daemon.json runnerOwnership ${JSON.stringify(ownerMode)} is neither "warn" nor "enforce")` : ''} (w6861)`);
     const owners = new RunnerOwnership(
       { workerRoot: cfg.root, platform: process.platform, listed: Array.isArray(cfg.ownRunners) ? cfg.ownRunners.filter((x): x is string => typeof x === 'string') : [], mainInstall: () => readInstall(cfg.root) },
       (line) => log(line),
