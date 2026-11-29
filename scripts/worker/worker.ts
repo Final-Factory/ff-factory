@@ -1748,7 +1748,7 @@ function firewallArgs(action: 'add' | 'remove', l: Layout, slots: number, editor
  * portal's key in C:\ProgramData\ssh\administrators_authorized_keys for an admin account (w568), which a non-elevated
  * admin cannot even read.
  */
-export type ElevatedStep = { kind: 'firewall'; args: string[] } | { kind: 'authorize-key'; file: string; line: string } | { kind: 'revoke-key'; file: string; blob: string } | { kind: 'dev-drive'; args: string[] } | { kind: 'read-log-task'; action: 'add' | 'remove'; source?: string; sid?: string };
+export type ElevatedStep = { kind: 'firewall'; args: string[] } | { kind: 'authorize-key'; file: string; line: string } | { kind: 'revoke-key'; file: string; blob: string } | { kind: 'dev-drive'; args: string[] } | { kind: 'read-log-task'; action: 'add' | 'remove'; sid?: string };
 
 /** What an administrator step does, in the install's words (w6599 added the read log's task). */
 function stepWhat(s: ElevatedStep, doing = false): string {
@@ -1818,9 +1818,10 @@ export async function runElevatedSteps(steps: ElevatedStep[], log: string): Prom
         delete process.env.PSModulePath;
         try {
           const run = (cmd: string, args: string[]) => exec(cmd, args);
+          // the helper's source is this elevated process's own (w7008 F2), never a path from the steps file
           const lines =
             s.action === 'add'
-              ? await installReadLogTask({ source: s.source!, sid: s.sid!, run, tmp: os.tmpdir(), build: (dir, source) => csHelper(dir, source, 'ffreadlog', "the read log's elevated helper", note) })
+              ? await installReadLogTask({ source: path.join(SRC, 'machine', 'winReadLog.cs'), sid: s.sid!, run, build: (dir, source) => csHelper(dir, source, 'ffreadlog', "the read log's elevated helper", note) })
               : await removeReadLogTask({ run });
           for (const x of lines) note(x);
         } catch (e) {
@@ -2169,7 +2170,7 @@ export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'pre
   if (isWin && !o.firewallSuffix && f.probe.sid && (!o.update || o.installHelpers || m.outside.some((x) => x.kind === 'read-log-task'))) {
     noteOutside(m, { kind: 'read-log-task', name: READ_LOG_TASK, note: `the read log's helper (w6599, warn only): a SYSTEM task running ${readLogTaskDir()}\\bin\\ffreadlog-*.exe for this account's daemon; that folder only administrators can write` });
     writeManifest(l.root, m);
-    steps.push({ kind: 'read-log-task', action: 'add', source: path.join(SRC, 'machine', 'winReadLog.cs'), sid: f.probe.sid });
+    steps.push({ kind: 'read-log-task', action: 'add', sid: f.probe.sid });
   }
   const unattended = steps.length > 0 && o.update === true && !elevated() && !process.stdin.isTTY;
   // w6665: an install_helpers update asks on this PC's desktop (an update over the daemon's link runs in the person's session).

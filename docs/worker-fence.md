@@ -480,19 +480,32 @@ folder and flags it, refusing nothing. It logs paths and the reading program onl
   PC, makes `%ProgramData%\FFFactoryReadLog` (owner Administrators, inheritance cut: SYSTEM and Administrators full control,
   Users read and run only), builds the helper there as `bin\ffreadlog-<hash>.exe`, and registers the SYSTEM task
   `FFFactoryReadLog` (at boot and hourly, one instance, restarted on failure). It runs `ffreadlog --serve ffw-readlog <the
-  daemon account's SID>`: a named pipe, `\\.\pipe\ffw-readlog`, that only SYSTEM and that account may open (no Low
-  process: its label refuses a write up; no remote client), which says `{"event":"hello","protocol":1}` and then relays a
-  SYSTEM `ffreadlog ffw-readlog` child, the same line protocol the daemon speaks to its own child. The daemon tries the pipe
-  first and falls back to its own child (`read log: running (the elevated helper, FFFactoryReadLog)` says which). Workers can
-  neither change nor start the task (a SYSTEM task, an admin-only folder), and the daemon only reads what it serves; nothing
-  is written outside the folder but the task. A folder already there that holds a link, or anything a non-administrator
-  owns (ProgramData lets any user make a folder, and could hold a planted helper of the very name the build reuses), is
-  refused, not trusted or deleted. An update re-makes the task where root.json's `outside` lists `read-log-task` (a new
-  helper beside the old one: an update deletes nothing), an `install_helpers` update adds it where it lacks, and an uninstall
-  removes the task and the folder. One a PC: a second instance (a firewall suffix) leaves it to the main one.
+  daemon account's SID>`: a named pipe, `\\.\pipe\ffw-readlog`, local clients only, that SYSTEM and that account alone may
+  open, the account only to read and write it, never to make an instance of the name; its Medium label keeps every Low
+  process out (no read, write or run up). The server makes its next instance as a client connects, so the name is never
+  free while it runs. It says `{"event":"hello","protocol":1}` and then relays a SYSTEM `ffreadlog ffw-readlog --owner
+  <SID>` child, the same line protocol the daemon speaks to its own child; `--owner` makes that child take as roots only
+  processes of the daemon's account. The daemon reaches it through `ffreadlog --client ffw-readlog`, which uses the pipe only
+  when its owner is SYSTEM or Administrators (anyone may make a pipe of a free name; only they can own one so), with an
+  identification-only token, and otherwise says `no-pipe` and why; the daemon then runs its own child
+  (`read log: running (the elevated helper, FFFactoryReadLog)` says which). A pipe that drops is tried again in a minute,
+  after three drops with no `ready` between them in an hour. Workers can neither change nor start the task (a SYSTEM task
+  whose own rights let only SYSTEM and Administrators change or run it, an admin-only folder), and the daemon only reads what
+  it serves; nothing is written outside the folder but the task.
+- The folder has no moment in which another user may write it (w7008's review): a new one is made with its rights on, and
+  one already there must be Administrators' or SYSTEM's and no link before it is locked, then everything in it is checked and
+  given the folder's rights. Anything a non-administrator owns, or a link (ProgramData lets any user make a folder, which
+  could hold a planted helper of the very name the build reuses), is refused, not trusted or deleted. The build's temp files
+  (`tmp`) and the task's XML (`task.xml`, kept) are inside it, not the person's `%TEMP%`, and it is checked again after the
+  build, before the task names the helper. The helper's source is the elevated process's own checkout. An update re-makes
+  the task where root.json's `outside` lists `read-log-task` (a new helper beside the old one: an update deletes nothing), an
+  `install_helpers` update adds it where it lacks, and an uninstall removes the task and the folder. One a PC: a second
+  instance (a firewall suffix) leaves it to the main one.
   What stays open (warn only, so it refuses nothing either way): a Medium process of the daemon's account (a person's, or an
-  agent's tool not lowered) may open the pipe when the daemon has not, or serve it while the task is down, and so feed or
-  hide lines; a Low worker can do neither.
+  agent's tool not lowered) may hold the pipe's one client place while the daemon has not, and so feed or hide lines, or
+  while the task is down make the daemon fall back to its own child, which is refused the kernel providers and logs `off for
+  now`; it cannot serve the name, and a Low worker can do none of it. The steps file the installer hands its elevated half
+  sits in the person's `%TEMP%` (older than this helper, for every elevated step): a follow-up.
 - It follows every process below a live agent host (the daemon sends the hosts every 15 s; the host's own opens are not
   counted) and reports each file one of them opens outside the allowlist, `readAllowWin` in `machine/readLog.ts`. An open is
   what Kernel-File sees: a stat, a directory listing and an open for writing count as well as a read.

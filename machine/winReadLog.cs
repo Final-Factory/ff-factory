@@ -141,6 +141,9 @@ static class FfReadLog
     // memory is not read again; a later process given the pid is looked at afresh
     static readonly Dictionary<uint, long> NotWorker = new Dictionary<uint, long>();
     static readonly HashSet<string> RefusedRoots = new HashSet<string>();
+    // the account whose processes alone may be roots (--owner, the elevated server's child); null: any (the daemon's own child,
+    // which as the daemon's account sees only what that account may open anyway)
+    static string OwnerSid;
     static List<KeyValuePair<string, string>> devices = new List<KeyValuePair<string, string>>();
     static long fileEvents, procEvents, reported, dropped, overflow;
     static int thisMinute;
@@ -156,6 +159,7 @@ static class FfReadLog
     static Func<uint, bool> IsLowFn = IsLow;
     static Func<uint, string> ImageOfFn = ImageOf;
     static Func<uint, string, bool> IsWorkersFn = IsWorkers;
+    static Func<uint, string> OwnerOfFn = OwnerOf;
     static Func<List<KeyValuePair<uint, uint>>> SnapshotFn = Snapshot;
     static Func<long> LostFn = () => 0;
     // the session's clock now: ProcessTrace gives event timestamps as system time (FILETIME ticks), no RAW_TIMESTAMP asked
@@ -166,11 +170,18 @@ static class FfReadLog
 
     static int Main(string[] args)
     {
-        if (args.Length < 1) { Say("{\"event\":\"error\",\"why\":\"usage: ffreadlog <session name> [stop] | --selftest\"}"); return 1; }
+        if (args.Length < 1) { Say("{\"event\":\"error\",\"why\":\"usage: ffreadlog <session name> [stop | --owner <SID>] | --selftest | --serve <session name> <SID> | --client <session name>\"}"); return 1; }
         if (args[0] == "--selftest") return SelfTest();
         if (args[0] == "--serve") return Serve(args);
+        if (args[0] == "--client") return Client(args);
         string name = args[0];
         if (args.Length > 1 && args[1] == "stop") { Stop(name); return 0; }
+        // the elevated server's child (w6599 L2): roots only of the daemon's own account, so its client watches no one else's
+        if (args.Length > 2 && args[1] == "--owner")
+        {
+            if (!IsSid(args[2])) { Say("{\"event\":\"error\",\"why\":\"--owner takes a SID\"}"); return 1; }
+            OwnerSid = args[2];
+        }
         if (IntPtr.Size != 8) { Say("{\"event\":\"error\",\"why\":\"64-bit only\"}"); return 1; }
         Devices();
 
@@ -528,7 +539,12 @@ static class FfReadLog
         {
             long st = StartOfFn(r.Key);
             long ms = UnixMs(st);
-            if (st != 0 && ms <= r.Value + 5000 && ms >= r.Value - 90000) { starts[r.Key] = st; given[r.Key] = r.Value; }
+            bool when = st != 0 && ms <= r.Value + 5000 && ms >= r.Value - 90000;
+            if (when && OwnerSid != null && OwnerOfFn(r.Key) != OwnerSid)
+            {
+                if (RefusedRoots.Add(r.Key + ":" + r.Value)) Say("{\"event\":\"root-refused\",\"root\":\"" + r.Key + "\",\"why\":\"its process runs as another account than the daemon's\"}");
+            }
+            else if (when) { starts[r.Key] = st; given[r.Key] = r.Value; }
             else if (RefusedRoots.Add(r.Key + ":" + r.Value)) Say("{\"event\":\"root-refused\",\"root\":\"" + r.Key + "\",\"why\":\"" + (st == 0 ? "no such process" : "its process started at another time than its host") + "\"}");
         }
         if (GapFn != null) foreach (uint r in starts.Keys) GapFn(r);
@@ -912,6 +928,15 @@ static class FfReadLog
         Command("roots 110:" + ms(T + 1000) + " 120:" + ms(T));
         check(!Roots.Contains(120) && said("root-refused"), "a pid whose process is not the host's is refused");
         check(Roots.Contains(110), "a pid whose process is its host's stays a root");
+        // L2: the elevated server's child takes roots of the daemon's account only
+        OwnerSid = "S-1-5-21-1-2-3-1001";
+        OwnerOfFn = p => p == 121 ? "S-1-5-21-1-2-3-1002" : OwnerSid;
+        run(121, 4, T + 1000);
+        Command("roots 110:" + ms(T + 1000) + " 121:" + ms(T + 1000));
+        check(!Roots.Contains(121) && said("another account"), "--owner: a host of another account is refused");
+        check(Roots.Contains(110), "--owner: a host of the daemon's account stays a root");
+        OwnerSid = null;
+        exit(121);
         // a host that exits is dropped at its stop, and its pid given to another process is not taken back
         OnStop(110, T + 1000, tick());
         exit(110);
@@ -1029,6 +1054,38 @@ static class FfReadLog
         return low;
     }
 
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode)] static extern bool ConvertSidToStringSidW(IntPtr sid, out IntPtr str);
+
+    static string SidString(IntPtr sid)
+    {
+        IntPtr str;
+        if (sid == IntPtr.Zero || !ConvertSidToStringSidW(sid, out str)) return null;
+        string r = Marshal.PtrToStringUni(str);
+        LocalFree(str);
+        return r;
+    }
+
+    static bool IsSid(string s) { return s != null && System.Text.RegularExpressions.Regex.IsMatch(s, "^S-1-[0-9]+(-[0-9]+)+$"); }
+
+    // TokenUser (1): the account a process runs as, as a SID string; null when it cannot be read (then it is no root of --owner)
+    static string OwnerOf(uint pid)
+    {
+        IntPtr h = OpenProcess(0x1000, false, pid);
+        if (h == IntPtr.Zero) return null;
+        string r = null;
+        IntPtr token;
+        if (OpenProcessToken(h, 0x0008, out token))
+        {
+            IntPtr buf = Marshal.AllocHGlobal(256);
+            int ret;
+            if (GetTokenInformation(token, 1, buf, 256, out ret)) r = SidString(Marshal.ReadIntPtr(buf));
+            Marshal.FreeHGlobal(buf);
+            CloseHandle(token);
+        }
+        CloseHandle(h);
+        return r;
+    }
+
     static string ImageOf(uint pid)
     {
         IntPtr h = OpenProcess(0x1000, false, pid); // PROCESS_QUERY_LIMITED_INFORMATION
@@ -1110,15 +1167,27 @@ static class FfReadLog
 
     // w6599 (lothsahn, 2026-11-29: "Run only the read-log helper elevated, as its own task, from a folder only admins can
     // write"): `--serve <session> <daemon's SID>` runs as SYSTEM from the FFFactoryReadLog task, the exe in the installer's
-    // admin-only folder. It serves one client at a time on \\.\pipe\<session>, which only that SID (and SYSTEM) may open, at
-    // Medium or above (the label's No-Write-Up: a Low worker cannot write it), local clients only. Each connection gets a fresh
-    // `ffreadlog <session>` child (SYSTEM too, so it may enable the kernel providers), and the pipe carries its stdin and stdout
-    // byte for byte after one hello line, so the daemon speaks the lines it speaks to its own child. The client gone, the child's
-    // stdin closes and it stops its session; the child gone, the client is let go. Nothing it reads from the client is run:
-    // the child takes only its allow, exact, work and roots lines.
+    // admin-only folder. It serves one client at a time on \\.\pipe\<session>, local clients only. Only SYSTEM and that SID
+    // may open it, the SID with CLIENT_ACCESS alone (it may read and write, never make a pipe instance of the name), and its
+    // Medium label refuses a Low worker reading, writing or running it (NWNRNX). The name is never let go while the server runs:
+    // the next instance is made as a client connects, before its relay (w7008 F4), so nobody else can serve it meanwhile.
+    // Each connection gets a fresh `ffreadlog <session> --owner <SID>` child (SYSTEM too, so it may enable the kernel
+    // providers; it takes roots only of that account, w7008 L2), and the pipe carries its stdin and stdout byte for byte after
+    // one hello line, so the daemon speaks the lines it speaks to its own child. The client gone, the child's stdin closes and it
+    // stops its session; the child gone, the client is let go. Nothing it reads from the client is run: the child takes only its
+    // allow, exact, work and roots lines.
+    //
+    // `--client <session>` is the daemon's end: it opens the pipe with CLIENT_ACCESS and an identification-only token (a server
+    // may not act as the daemon), and uses it only when the pipe's owner is SYSTEM or Administrators, which a squatter of the
+    // name (any process may make a pipe) cannot be; else it says {"event":"no-pipe","why":...} and exits 3, and the daemon runs
+    // its own child. Then it relays its stdin to the pipe and the pipe to its stdout.
     public const int PROTOCOL = 1;
     const uint PIPE_ACCESS_DUPLEX = 3, FILE_FLAG_OVERLAPPED = 0x40000000, FILE_FLAG_FIRST_PIPE_INSTANCE = 0x00080000, PIPE_REJECT_REMOTE_CLIENTS = 8;
-    const int ERROR_IO_PENDING = 997, ERROR_PIPE_CONNECTED = 535;
+    /** The daemon's rights on the pipe: FILE_GENERIC_READ | FILE_WRITE_DATA, never FILE_CREATE_PIPE_INSTANCE (4). */
+    public const uint CLIENT_ACCESS = 0x12008B;
+    const uint OPEN_EXISTING = 3, SECURITY_SQOS_PRESENT = 0x00100000, SECURITY_IDENTIFICATION = 0x00010000;
+    const int ERROR_IO_PENDING = 997, ERROR_PIPE_CONNECTED = 535, ERROR_PIPE_BUSY = 231, ERROR_FILE_NOT_FOUND = 2, ERROR_ACCESS_DENIED = 5;
+    static readonly IntPtr INVALID = new IntPtr(-1);
     [StructLayout(LayoutKind.Sequential)] struct SecurityAttributes { public int nLength; public IntPtr lpSecurityDescriptor; public int bInheritHandle; }
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr CreateNamedPipeW(string name, uint openMode, uint pipeMode, uint maxInstances, uint outSize, uint inSize, uint timeout, ref SecurityAttributes sa);
     [DllImport("kernel32.dll", SetLastError = true)] static extern bool ConnectNamedPipe(IntPtr pipe, IntPtr overlapped);
@@ -1128,36 +1197,62 @@ static class FfReadLog
     [DllImport("kernel32.dll")] static extern bool CancelIoEx(IntPtr h, IntPtr overlapped);
     [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr mem);
     [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool ConvertStringSecurityDescriptorToSecurityDescriptorW(string sddl, uint revision, out IntPtr sd, IntPtr size);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr CreateFileW(string name, uint access, uint share, IntPtr sa, uint disposition, uint flags, IntPtr template);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool WaitNamedPipeW(string name, uint timeout);
+    [DllImport("advapi32.dll")] static extern uint GetSecurityInfo(IntPtr handle, int type, uint info, out IntPtr owner, IntPtr group, IntPtr dacl, IntPtr sacl, out IntPtr sd);
 
-    /** The pipe's security: SYSTEM all, the daemon's SID read and write, nobody else; a Medium label with No-Write-Up. */
+    /** The pipe's security: SYSTEM all, the daemon's SID CLIENT_ACCESS, nobody else; a Medium label no Low process gets past. */
     public static string PipeSddl(string sid)
     {
-        return "D:P(A;;GA;;;SY)(A;;GRGW;;;" + sid + ")S:(ML;;NW;;;ME)";
+        return "D:P(A;;GA;;;SY)(A;;0x12008b;;;" + sid + ")S:(ML;;NWNRNX;;;ME)";
+    }
+
+    /** A pipe's owner the client trusts: SYSTEM, or Administrators (an elevated administrator's default owner). */
+    public static bool TrustedOwner(string sid) { return sid == "S-1-5-18" || sid == "S-1-5-32-544"; }
+
+    static bool IsName(string s) { return s != null && System.Text.RegularExpressions.Regex.IsMatch(s, "^[A-Za-z0-9._-]+$"); }
+
+    static IntPtr NewPipe(string name, string sid, bool first)
+    {
+        IntPtr sd;
+        if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(PipeSddl(sid), 1, out sd, IntPtr.Zero)) { Console.Error.WriteLine("bad security descriptor: " + Marshal.GetLastWin32Error()); return INVALID; }
+        try
+        {
+            SecurityAttributes sa = new SecurityAttributes();
+            sa.nLength = Marshal.SizeOf(typeof(SecurityAttributes));
+            sa.lpSecurityDescriptor = sd;
+            // two instances: the one relaying and the next, which holds the name
+            return CreateNamedPipeW("\\\\.\\pipe\\" + name, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | (first ? FILE_FLAG_FIRST_PIPE_INSTANCE : 0), PIPE_REJECT_REMOTE_CLIENTS, 2, 65536, 65536, 0, ref sa);
+        }
+        finally
+        {
+            LocalFree(sd);
+        }
     }
 
     static int Serve(string[] args)
     {
-        if (args.Length < 3 || !System.Text.RegularExpressions.Regex.IsMatch(args[2], "^S-1-[0-9]+(-[0-9]+)+$") || !System.Text.RegularExpressions.Regex.IsMatch(args[1], "^[A-Za-z0-9._-]+$"))
+        if (args.Length < 3 || !IsSid(args[2]) || !IsName(args[1]))
         {
             Console.Error.WriteLine("usage: ffreadlog --serve <session name> <the daemon account's SID>");
             return 1;
         }
         string name = args[1], sid = args[2];
         string self = System.Diagnostics.Process.GetCurrentProcess().MainModule.FileName;
+        IntPtr h = INVALID;
         for (;;)
         {
-            IntPtr sd;
-            if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(PipeSddl(sid), 1, out sd, IntPtr.Zero)) { Console.Error.WriteLine("bad security descriptor: " + Marshal.GetLastWin32Error()); return 2; }
-            SecurityAttributes sa = new SecurityAttributes();
-            sa.nLength = Marshal.SizeOf(typeof(SecurityAttributes));
-            sa.lpSecurityDescriptor = sd;
-            IntPtr h = CreateNamedPipeW("\\\\.\\pipe\\" + name, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_REJECT_REMOTE_CLIENTS, 1, 65536, 65536, 0, ref sa);
-            LocalFree(sd);
-            // taken (another server, or a squatter, which the daemon's version check then refuses): tried again
-            if (h == new IntPtr(-1)) { Thread.Sleep(5000); continue; }
+            // taken (another server, or a squatter, which the client's owner check then refuses): tried again
+            if (h == INVALID) h = NewPipe(name, sid, true);
+            if (h == INVALID) { Thread.Sleep(5000); continue; }
+            IntPtr next = INVALID;
             try
             {
-                if (WaitClient(h)) Relay(h, self, name);
+                if (WaitClient(h))
+                {
+                    next = NewPipe(name, sid, false);
+                    Relay(h, self, name, sid);
+                }
             }
             catch
             {
@@ -1165,8 +1260,10 @@ static class FfReadLog
             }
             finally
             {
+                if (next == INVALID) next = NewPipe(name, sid, false);
                 CloseHandle(h);
             }
+            h = next;
         }
     }
 
@@ -1199,8 +1296,12 @@ static class FfReadLog
         }
     }
 
-    /** One read or write on the overlapped pipe, each with its own OVERLAPPED, so a read and a write may wait at once. -1: gone. */
-    static int PipeIo(IntPtr h, byte[] buf, int len, bool write)
+    /**
+     * One read or write on the overlapped pipe, each with its own OVERLAPPED, so a read and a write may wait at once. -1: gone,
+     * or `stop` said so. It waits in 1 s steps and asks `stop` between them, so an end said while no read was waiting (the
+     * child gone between two reads) still wakes it (w7008 L1).
+     */
+    static int PipeIo(IntPtr h, byte[] buf, int len, bool write, Func<bool> stop)
     {
         using (ManualResetEvent ev = new ManualResetEvent(false))
         {
@@ -1211,6 +1312,13 @@ static class FfReadLog
                 bool ok = write ? WriteFile(h, pin.AddrOfPinnedObject(), (uint)len, IntPtr.Zero, ov) : ReadFile(h, pin.AddrOfPinnedObject(), (uint)len, IntPtr.Zero, ov);
                 if (!ok && Marshal.GetLastWin32Error() != ERROR_IO_PENDING) return -1;
                 uint n;
+                while (!ev.WaitOne(1000))
+                {
+                    if (stop == null || !stop()) continue;
+                    CancelIoEx(h, ov);
+                    GetOverlappedResult(h, ov, out n, true);
+                    return -1;
+                }
                 if (!GetOverlappedResult(h, ov, out n, true)) return -1;
                 return (int)n;
             }
@@ -1222,12 +1330,12 @@ static class FfReadLog
         }
     }
 
-    static bool PipeWrite(IntPtr h, byte[] buf, int len)
+    static bool PipeWrite(IntPtr h, byte[] buf, int len, Func<bool> stop)
     {
         byte[] rest = buf;
         while (len > 0)
         {
-            int n = PipeIo(h, rest, len, true);
+            int n = PipeIo(h, rest, len, true, stop);
             if (n <= 0) return false;
             len -= n;
             if (len > 0) { byte[] next = new byte[len]; Buffer.BlockCopy(rest, n, next, 0, len); rest = next; }
@@ -1235,18 +1343,20 @@ static class FfReadLog
         return true;
     }
 
-    static void Relay(IntPtr h, string self, string name)
+    static void Relay(IntPtr h, string self, string name, string sid)
     {
         byte[] hello = new UTF8Encoding(false).GetBytes("{\"event\":\"hello\",\"protocol\":" + PROTOCOL + "}\n");
-        if (!PipeWrite(h, hello, hello.Length)) return;
-        System.Diagnostics.ProcessStartInfo si = new System.Diagnostics.ProcessStartInfo(self, "\"" + name + "\"");
+        if (!PipeWrite(h, hello, hello.Length, null)) return;
+        System.Diagnostics.ProcessStartInfo si = new System.Diagnostics.ProcessStartInfo(self, "\"" + name + "\" --owner " + sid);
         si.UseShellExecute = false;
         si.RedirectStandardInput = true;
         si.RedirectStandardOutput = true;
         si.CreateNoWindow = true;
         si.EnvironmentVariables.Remove("FFREADLOG_TRACE");
+        using (ManualResetEvent childDone = new ManualResetEvent(false))
         using (System.Diagnostics.Process child = System.Diagnostics.Process.Start(si))
         {
+            Func<bool> stop = () => childDone.WaitOne(0);
             System.IO.Stream childOut = child.StandardOutput.BaseStream, childIn = child.StandardInput.BaseStream;
             Thread up = new Thread(() =>
             {
@@ -1254,13 +1364,14 @@ static class FfReadLog
                 try
                 {
                     int n;
-                    while ((n = childOut.Read(b, 0, b.Length)) > 0) if (!PipeWrite(h, b, n)) break;
+                    while ((n = childOut.Read(b, 0, b.Length)) > 0) if (!PipeWrite(h, b, n, null)) break;
                 }
                 catch
                 {
                     // the child's stdout broke: as its end
                 }
-                // the child is gone (or the client): the read below is woken, and the client let go
+                // the child is gone (or the client): the read below ends, now or at its next second, and the client is let go
+                childDone.Set();
                 CancelIoEx(h, IntPtr.Zero);
             });
             up.IsBackground = true;
@@ -1269,7 +1380,7 @@ static class FfReadLog
             try
             {
                 int n;
-                while ((n = PipeIo(h, buf, buf.Length, false)) > 0) { childIn.Write(buf, 0, n); childIn.Flush(); }
+                while ((n = PipeIo(h, buf, buf.Length, false, stop)) > 0) { childIn.Write(buf, 0, n); childIn.Flush(); }
             }
             catch
             {
@@ -1278,6 +1389,73 @@ static class FfReadLog
             try { childIn.Close(); } catch { }
             if (!child.WaitForExit(30000)) try { child.Kill(); } catch { }
             up.Join(5000);
+        }
+    }
+
+    static void NoPipe(string why) { Say("{\"event\":\"no-pipe\",\"why\":\"" + Esc(why) + "\"}"); }
+
+    static int Client(string[] args)
+    {
+        if (args.Length < 2 || !IsName(args[1])) { Say("{\"event\":\"error\",\"why\":\"usage: ffreadlog --client <session name>\"}"); return 1; }
+        string path = "\\\\.\\pipe\\" + args[1];
+        IntPtr h;
+        for (int i = 0; ; i++)
+        {
+            h = CreateFileW(path, CLIENT_ACCESS, 0, IntPtr.Zero, OPEN_EXISTING, FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, IntPtr.Zero);
+            if (h != INVALID) break;
+            int e = Marshal.GetLastWin32Error();
+            if (e == ERROR_PIPE_BUSY && i < 3 && WaitNamedPipeW(path, 5000)) continue;
+            NoPipe(e == ERROR_FILE_NOT_FOUND ? "the elevated helper task (FFFactoryReadLog) is not installed or not running"
+                : e == ERROR_ACCESS_DENIED ? "its pipe refused this account (access denied: the task serves another account's daemon)"
+                : e == ERROR_PIPE_BUSY ? "its pipe stayed busy"
+                : "opening its pipe failed (" + e + ")");
+            return 3;
+        }
+        try
+        {
+            IntPtr owner, sd;
+            uint rc = GetSecurityInfo(h, 6, 1, out owner, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, out sd); // SE_KERNEL_OBJECT, OWNER
+            string o = rc == 0 ? SidString(owner) : null;
+            if (rc == 0) LocalFree(sd);
+            if (!TrustedOwner(o)) { NoPipe("its pipe is served by " + (o ?? "an owner it could not read (" + rc + ")") + ", not SYSTEM or Administrators: refused"); return 3; }
+            using (ManualResetEvent inDone = new ManualResetEvent(false))
+            {
+                Func<bool> stop = () => inDone.WaitOne(0);
+                System.IO.Stream input = Console.OpenStandardInput(), output = Console.OpenStandardOutput();
+                IntPtr hh = h;
+                Thread down = new Thread(() =>
+                {
+                    byte[] b = new byte[16384];
+                    try
+                    {
+                        int n;
+                        while ((n = input.Read(b, 0, b.Length)) > 0) if (!PipeWrite(hh, b, n, stop)) break;
+                    }
+                    catch
+                    {
+                        // the daemon closed our stdin: as its end
+                    }
+                    inDone.Set();
+                    CancelIoEx(hh, IntPtr.Zero);
+                });
+                down.IsBackground = true;
+                down.Start();
+                byte[] buf = new byte[16384];
+                try
+                {
+                    int n;
+                    while ((n = PipeIo(h, buf, buf.Length, false, stop)) > 0) { output.Write(buf, 0, n); output.Flush(); }
+                }
+                catch
+                {
+                    // the daemon closed our stdout: it is going
+                }
+                return 0;
+            }
+        }
+        finally
+        {
+            CloseHandle(h);
         }
     }
 

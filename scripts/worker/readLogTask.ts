@@ -38,6 +38,7 @@ export function readLogTaskXml(exe: string, sid: string, session = READ_LOG_SESS
   return `<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
+    <SecurityDescriptor>${READ_LOG_TASK_SDDL}</SecurityDescriptor>
     <Description>FF Factory read log (w6599, warn only): the helper that records what workers open outside their work folder, run as SYSTEM, since only an elevated token may enable the kernel's file events. It serves the daemon of ${xml(sid)} only. Installed by the FF Factory worker installer.</Description>
   </RegistrationInfo>
   <Triggers>
@@ -83,15 +84,21 @@ export function readLogTaskXml(exe: string, sid: string, session = READ_LOG_SESS
 `;
 }
 
+/** The task's own rights (w7008 L3): SYSTEM and Administrators full, signed-in users may read it, nobody else may change or run it. */
+export const READ_LOG_TASK_SDDL = 'D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;AU)';
+
 /** The folder's exact rights: owner Administrators, inheritance cut, SYSTEM and Administrators full, Users read and run. */
 export const READ_LOG_DIR_SDDL = 'O:BAG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)';
 
 /**
  * PowerShell, run elevated, that makes the folder admin-only, or refuses. ProgramData lets any user make a folder, and its
  * maker owns it: a folder or file there that a non-administrator made (or a link) could hold a planted helper of the very
- * name the build would reuse, so anything in it not owned by Administrators or SYSTEM is refused, never trusted, followed
- * or deleted. Then the folder takes exactly READ_LOG_DIR_SDDL, and what is in it inherits that (icacls /reset). Exit 3 and an
- * `FFW-REFUSED <why>` line when refused.
+ * name the build would reuse, so anything in it not owned by Administrators or SYSTEM is refused, never trusted, followed or
+ * deleted. No moment in which another user may write it (w7008 F1): a new folder is made with READ_LOG_DIR_SDDL already on
+ * it; one already there is refused unless it is Administrators' or SYSTEM's and no link, then locked with READ_LOG_DIR_SDDL
+ * first, so nothing more may be added, and only then is everything in it checked, and given the folder's rights (icacls
+ * /reset). Its `tmp` folder (the build's temp files) is made inside. Run again after the build, it checks what was built.
+ * Exit 3 and an `FFW-REFUSED <why>` line when refused.
  */
 export function readLogTaskPrepPs(dir: string): string {
   const q = dir.replace(/'/g, "''");
@@ -101,49 +108,69 @@ export function readLogTaskPrepPs(dir: string): string {
 $d = '${q}'
 $ok = @('S-1-5-32-544', 'S-1-5-18')
 $sidType = [Security.Principal.SecurityIdentifier]
-function Check([IO.FileSystemInfo]$i) {
+function Own([IO.FileSystemInfo]$i) {
   if ($i.Attributes -band [IO.FileAttributes]::ReparsePoint) { "FFW-REFUSED $($i.FullName) is a link"; exit 3 }
   $o = $i.GetAccessControl([Security.AccessControl.AccessControlSections]::Owner).GetOwner($sidType).Value
   if ($ok -notcontains $o) { "FFW-REFUSED $($i.FullName) is owned by $o, not Administrators or SYSTEM"; exit 3 }
+}
+function Check([IO.FileSystemInfo]$i) {
+  Own $i
   if ($i -is [IO.DirectoryInfo]) { foreach ($c in $i.GetFileSystemInfos()) { Check $c } }
 }
-$di = New-Object IO.DirectoryInfo $d
-if ($di.Exists -or [IO.File]::Exists($d)) {
-  if (-not $di.Exists) { "FFW-REFUSED $d is a file"; exit 3 }
-  Check $di
-  if ($di.GetFileSystemInfos().Count -gt 0) { & icacls.exe $d /reset /T /C /Q | Out-Null }
-} else { [void][IO.Directory]::CreateDirectory($d) }
 $a = New-Object Security.AccessControl.DirectorySecurity
 $a.SetSecurityDescriptorSddlForm('${READ_LOG_DIR_SDDL}')
+if ([IO.File]::Exists($d)) { "FFW-REFUSED $d is a file"; exit 3 }
 $di = New-Object IO.DirectoryInfo $d
+if (-not $di.Exists) { [void][IO.Directory]::CreateDirectory($d, $a) }
+$di.Refresh()
+Own $di
 $di.SetAccessControl($a)
+Check $di
+if ($di.GetFileSystemInfos().Count -gt 0) { & icacls.exe $d /reset /T /C /Q | Out-Null }
+$t = New-Object IO.DirectoryInfo (Join-Path $d 'tmp')
+if (-not $t.Exists) { [void][IO.Directory]::CreateDirectory($t.FullName, $a) }
+$t.Refresh()
+Own $t
 "FFW-READY $d"
 `;
 }
 
 /** Runs elevated: the folder, the helper built in it, the task registered and (re)started. Returns its log lines. */
-export async function installReadLogTask(o: { source: string; sid: string; dir?: string; run: Run; build: (dir: string, source: string) => string | undefined; tmp: string }): Promise<string[]> {
+export async function installReadLogTask(o: { source: string; sid: string; dir?: string; run: Run; build: (dir: string, source: string) => string | undefined }): Promise<string[]> {
   const dir = o.dir ?? readLogTaskDir();
   const out: string[] = [];
+  const prep = async (when: string) => {
+    const r = await o.run('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', readLogTaskPrepPs(dir)]);
+    const refused = /^FFW-REFUSED (.*)$/m.exec(r.stdout)?.[1];
+    if (refused) throw new Error(`the read log's folder${when}: ${refused.trim()}; refused (nothing followed, nothing deleted): an administrator looks at it`);
+    if (r.code !== 0 || !/^FFW-READY /m.test(r.stdout)) throw new Error(`making ${dir} admin-only${when} exited ${r.code}: ${(r.stderr || r.stdout).trim().slice(-300)}`);
+  };
   // the folder's rights first, so the helper is built inside an admin-only folder
-  const prep = await o.run('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', readLogTaskPrepPs(dir)]);
-  const refused = /^FFW-REFUSED (.*)$/m.exec(prep.stdout)?.[1];
-  if (refused) throw new Error(`the read log's folder: ${refused.trim()}; refused (nothing followed, nothing deleted): an administrator looks at it`);
-  if (prep.code !== 0 || !/^FFW-READY /m.test(prep.stdout)) throw new Error(`making ${dir} admin-only exited ${prep.code}: ${(prep.stderr || prep.stdout).trim().slice(-300)}`);
-  const exe = o.build(dir, o.source);
-  if (!exe) throw new Error(`the read log's helper could not be built in ${dir}`);
-  const file = path.join(o.tmp, `ff-readlog-task-${process.pid}.xml`);
-  fs.writeFileSync(file, `\ufeff${readLogTaskXml(exe, o.sid)}`, 'utf16le');
+  await prep('');
+  // Add-Type's own temp files go in the locked folder, not the person's %TEMP% (w7008 F2): powershell.exe takes them from TEMP
+  const env = { TEMP: process.env.TEMP, TMP: process.env.TMP };
+  process.env.TEMP = process.env.TMP = path.join(dir, 'tmp');
+  let exe: string | undefined;
   try {
-    // the running server, an older helper perhaps, ends first: the daemon is back on the new one within a minute
-    await o.run('schtasks.exe', ['/end', '/tn', READ_LOG_TASK]);
-    const r = await o.run('schtasks.exe', ['/create', '/tn', READ_LOG_TASK, '/xml', file, '/f']);
-    if (r.code !== 0) throw new Error(`registering the ${READ_LOG_TASK} task exited ${r.code}: ${(r.stderr || r.stdout).trim().slice(-300)}`);
-    const s = await o.run('schtasks.exe', ['/run', '/tn', READ_LOG_TASK]);
-    if (s.code !== 0) out.push(`WARNING: the ${READ_LOG_TASK} task is registered but did not start now (${(s.stderr || s.stdout).trim().slice(-200)}); it starts at the next hour or boot.`);
+    exe = o.build(dir, o.source);
   } finally {
-    fs.rmSync(file, { force: true });
+    for (const [k, v] of Object.entries(env)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
   }
+  if (!exe) throw new Error(`the read log's helper could not be built in ${dir}`);
+  // the task's XML in the locked folder too, kept (it is what was registered), so nobody swaps it before schtasks reads it
+  const file = path.join(dir, 'task.xml');
+  fs.writeFileSync(file, `\ufeff${readLogTaskXml(exe, o.sid)}`, 'utf16le');
+  // again: what the build made, and the XML, are Administrators' and no link, before the task names them
+  await prep(' after the build');
+  // the running server, an older helper perhaps, ends first: the daemon is back on the new one within a minute
+  await o.run('schtasks.exe', ['/end', '/tn', READ_LOG_TASK]);
+  const r = await o.run('schtasks.exe', ['/create', '/tn', READ_LOG_TASK, '/xml', file, '/f']);
+  if (r.code !== 0) throw new Error(`registering the ${READ_LOG_TASK} task exited ${r.code}: ${(r.stderr || r.stdout).trim().slice(-300)}`);
+  const st = await o.run('schtasks.exe', ['/run', '/tn', READ_LOG_TASK]);
+  if (st.code !== 0) out.push(`WARNING: the ${READ_LOG_TASK} task is registered but did not start now (${(st.stderr || st.stdout).trim().slice(-200)}); it starts at the next hour or boot.`);
   out.push(`The read log's elevated helper (w6599): the ${READ_LOG_TASK} task runs ${exe} as SYSTEM, from a folder only administrators can write, and serves this account's daemon only.`);
   return out;
 }

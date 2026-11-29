@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { READ_LOG_DIR_SDDL, installReadLogTask, readLogTaskDir, readLogTaskPrepPs, readLogTaskXml } from './readLogTask.ts';
+import { READ_LOG_DIR_SDDL, READ_LOG_TASK_SDDL, installReadLogTask, readLogTaskDir, readLogTaskPrepPs, readLogTaskXml } from './readLogTask.ts';
 
 const SID = 'S-1-5-21-111-222-333-1001';
 
@@ -21,6 +21,9 @@ test('w6599: the task runs the helper as SYSTEM at boot and hourly, one at a tim
   assert.throws(() => readLogTaskXml('x.exe', 'S-1-5-21-1 & calc'), /not a Windows SID/);
   assert.throws(() => readLogTaskXml('x.exe', SID, 'a b'), /not a session name/);
   assert.equal(readLogTaskDir('C:\\ProgramData'), 'C:\\ProgramData\\FFFactoryReadLog');
+  // L3: the task's own rights, so nobody but administrators changes or runs it whatever the scheduler's default
+  assert.match(x, new RegExp(`<SecurityDescriptor>${READ_LOG_TASK_SDDL.replace(/[()]/g, '\\$&')}</SecurityDescriptor>`));
+  assert.equal(READ_LOG_TASK_SDDL, 'D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;AU)');
 });
 
 test('w6599: the folder is refused when anything in it is a link or owned by a non-administrator, and gets an exact protected ACL', () => {
@@ -29,24 +32,40 @@ test('w6599: the folder is refused when anything in it is a link or owned by a n
   assert.match(ps, /ReparsePoint\) \{ "FFW-REFUSED/);
   assert.match(ps, /\$ok = @\('S-1-5-32-544', 'S-1-5-18'\)/);
   assert.doesNotMatch(ps, /Remove-Item|rmdir|\bdel\b/i, 'it deletes nothing');
+  // F1: no moment another user may write it: made with its rights, or its own owner checked and locked before what is in it
+  // is checked and reset
+  assert.match(ps, /CreateDirectory\(\$d, \$a\)/);
+  const at = (re: RegExp) => ps.search(re);
+  assert.ok(at(/^Own \$di$/m) > 0 && at(/^Own \$di$/m) < at(/^\$di\.SetAccessControl\(\$a\)$/m), 'the folder\'s own owner first');
+  assert.ok(at(/^\$di\.SetAccessControl\(\$a\)$/m) < at(/^Check \$di$/m), 'locked before its contents are checked');
+  assert.ok(at(/^Check \$di$/m) < at(/icacls\.exe \$d \/reset/), 'checked before they take its rights');
+  assert.match(ps, /CreateDirectory\(\$t\.FullName, \$a\)/, 'the build\'s temp folder inside, locked');
   assert.equal(READ_LOG_DIR_SDDL, 'O:BAG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)');
 });
 
-test('w6599: a refused folder registers nothing; a ready one builds there, then ends, registers and starts the task', async () => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'readlogtask-'));
+test('w6599: a refused folder registers nothing; a ready one builds there with its temp inside, keeps the task XML there, checks again, then ends, registers and starts the task', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'readlogtask-'));
   const calls: string[] = [];
-  let prepOut = 'FFW-REFUSED C:\\ProgramData\\FFFactoryReadLog is owned by S-1-5-21-9, not Administrators or SYSTEM\n';
-  const run = async (cmd: string, args: string[]) => (calls.push(`${cmd} ${cmd === 'powershell.exe' ? 'prep' : args.slice(0, 3).join(' ')}`), { code: cmd === 'powershell.exe' && prepOut.startsWith('FFW-REFUSED') ? 3 : 0, stdout: cmd === 'powershell.exe' ? prepOut : '', stderr: '' });
+  let prepOut = `FFW-REFUSED ${dir} is owned by S-1-5-21-9, not Administrators or SYSTEM\n`;
+  const run = async (cmd: string, args: string[]) => {
+    calls.push(`${cmd} ${cmd === 'powershell.exe' ? 'prep' : args.slice(0, 3).join(' ')}`);
+    if (cmd === 'schtasks.exe' && args[0] === '/create') assert.match(fs.readFileSync(args[4]!, 'utf16le'), /--serve ffw-readlog/, 'the XML is in place when it is registered');
+    return { code: cmd === 'powershell.exe' && prepOut.startsWith('FFW-REFUSED') ? 3 : 0, stdout: cmd === 'powershell.exe' ? prepOut : '', stderr: '' };
+  };
   let built = 0;
-  const build = () => (built++, 'C:\\ProgramData\\FFFactoryReadLog\\bin\\ffreadlog-abc.exe');
-  await assert.rejects(installReadLogTask({ source: 's.cs', sid: SID, dir: 'C:\\ProgramData\\FFFactoryReadLog', run, build, tmp }), /owned by S-1-5-21-9.*nothing deleted/);
+  let temp = '';
+  const tempBefore = process.env.TEMP;
+  const build = () => (built++, (temp = process.env.TEMP ?? ''), path.join(dir, 'bin', 'ffreadlog-abc.exe'));
+  await assert.rejects(installReadLogTask({ source: 's.cs', sid: SID, dir, run, build }), /owned by S-1-5-21-9.*nothing deleted/);
   assert.deepEqual([calls, built], [['powershell.exe prep'], 0]);
   calls.length = 0;
-  prepOut = 'FFW-READY C:\\ProgramData\\FFFactoryReadLog\n';
-  const out = await installReadLogTask({ source: 's.cs', sid: SID, dir: 'C:\\ProgramData\\FFFactoryReadLog', run, build, tmp });
-  assert.deepEqual(calls, ['powershell.exe prep', 'schtasks.exe /end /tn FFFactoryReadLog', 'schtasks.exe /create /tn FFFactoryReadLog', 'schtasks.exe /run /tn FFFactoryReadLog']);
+  prepOut = `FFW-READY ${dir}\n`;
+  const out = await installReadLogTask({ source: 's.cs', sid: SID, dir, run, build });
+  assert.deepEqual(calls, ['powershell.exe prep', 'powershell.exe prep', 'schtasks.exe /end /tn FFFactoryReadLog', 'schtasks.exe /create /tn FFFactoryReadLog', 'schtasks.exe /run /tn FFFactoryReadLog']);
   assert.equal(built, 1);
-  assert.match(out.at(-1)!, /runs C:\\ProgramData\\FFFactoryReadLog\\bin\\ffreadlog-abc.exe as SYSTEM/);
-  assert.deepEqual(fs.readdirSync(tmp), [], 'the task XML is removed');
-  fs.rmSync(tmp, { recursive: true, force: true });
+  assert.equal(temp, path.join(dir, 'tmp'), 'F2: the build\'s temp files go in the locked folder');
+  assert.equal(process.env.TEMP, tempBefore, 'TEMP is given back');
+  assert.match(out.at(-1)!, /ffreadlog-abc.exe as SYSTEM/);
+  assert.deepEqual(fs.readdirSync(dir), ['task.xml'], 'F2: the task XML stays in the locked folder, not %TEMP%');
+  fs.rmSync(dir, { recursive: true, force: true });
 });
