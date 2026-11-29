@@ -5,7 +5,7 @@ import path from 'node:path';
 import { agentPythonDir, agentPythonLookup, agentPythonStamp, ensureAgentPython, pinnedAgentPython, pinnedAgentPythonReady, type AgentPythonDeps } from './agentPython.ts';
 import { AGENT_PYTHON_FOLDER, DAEMON_PYTHON } from './daemonPythonPin.ts';
 import { tmpDir } from './testTmp.ts';
-import { installPythonShim } from '../machine/evidenceGate.ts';
+import { installPythonShim, repointPythonShim } from '../machine/evidenceGate.ts';
 
 /**
  * w7004 step 6: the agents' python a Windows root keeps at <root>\tools\python, put there by the pinned uv. These hold its
@@ -203,7 +203,7 @@ test('w7004 step 6d: a miss is looked at again a minute later, a hit is kept, an
     if (placed) return pinned;
     why('none there');
     return undefined;
-  }, { now: () => clock, log: (l) => logs.push(l), lateHit: (dir) => installPythonShim(bin, [dir, system].join(':'), 'linux', canRun) });
+  }, { now: () => clock, log: (l) => logs.push(l), lateHit: (dir) => repointPythonShim(bin, dir, 'linux', canRun) });
   const write = () => installPythonShim(bin, [lookup(), system].filter(Boolean).join(':'), 'linux', canRun);
   assert.equal(write(), 'written');
   assert.match(shim(), /exec "\/usr\/bin\/python3"/, 'from the miss: the computer\'s python3');
