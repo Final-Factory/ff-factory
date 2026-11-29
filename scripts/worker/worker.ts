@@ -2068,6 +2068,10 @@ export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'pre
     say(`Dev Drive: not made, and the install carries on without it (sandboxes stay on ${path.win32.parse(l.root).root}): ${(e as Error).message}\nRun the update with -DevDrive once that is fixed, or install with -NoDevDrive to stop this message.`);
   }
 
+  // w7001: a fresh install or a reinstall takes this machine's config file as an update does (an update converged it
+  // already), after the Dev Drive and before anything reads the options the file may set (unitySlotsDir, below).
+  const mc = o.update ? undefined : await installMachineConfig(o, id, { l });
+
   // The Unity slots mailbox is the root's own, <root>/unity-slots (machine/daemon.ts withRootDefaults, w5377): nothing
   // outside the root to note, unless the install names one there. An entry an older install left (the home folder's
   // ~/.ff-factory/unity-slots) is dropped, or every update report goes on listing it (BEAST, w5402).
@@ -2084,10 +2088,14 @@ export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'pre
     isWin ? { kind: 'task', name: o.service, note: 'runs the daemon at logon' } : isLinux ? { kind: 'systemd-unit', name: o.service, note: '~/.config/systemd/user' } : { kind: 'launchagent', name: o.service, note: '~/Library/LaunchAgents' },
   );
   writeManifest(l.root, m);
-  // w7001: a fresh install or a reinstall takes this machine's config file as an update does (an update converged it already).
-  const mc = o.update ? undefined : await installMachineConfig(o, id);
   const d = isWin ? await installDaemonWin(o, l, id, f.probe) : isLinux ? await installDaemonLinux(o, l, id, f.probe) : await installDaemonMac(o, l, id, f.probe);
   say(`Daemon ${d.version} installed as ${serviceNoun(o.service)}${d.started ? ' and started' : ' (it starts at the next logon)'}.`);
+  // w7001: a daemon that starts only at the next logon cannot be seen through with the file's values, so it starts on the
+  // daemon.json the install writes without them, with warn; the next update with enforce takes them, seen through.
+  if (!d.started && mc?.converge.changed.length) {
+    for (const line of installMachineConfigPutBack(o, l, id, f.probe.claude, mc, 'it starts only at the next logon, so the install cannot see it through')) say(line);
+    mc.converge = { ...mc.converge, held: 'put back: the daemon was not started' };
+  }
   if (isLinux && f.display === false) say("Note: no desktop session's display reaches the user's systemd manager yet, so Unity editors cannot open here. Log in to the desktop (the daemon also starts with each desktop login); turn on automatic login for an unattended PC.");
   await requireSupervisor(l, o.service, d.started);
   // No Unity slots pointer: the mailbox stays at its standard place in the home folder (daemonJson), where the daemon,
@@ -2200,13 +2208,18 @@ export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'pre
   let online = await portalSeesIt(o, id);
   // w7001's recovery, with nobody at the machine: a daemon that does not connect with values it took from the file gets the
   // daemon.json the install writes without them, with machineConfig warn, and starts again; the file is left as it was.
-  if (!online && d.started && mc && mc.converge.changed.length) {
-    for (const line of installMachineConfigPutBack(o, l, id, f.probe.claude, mc)) say(line);
-    if (isWin) await ps('restarting the daemon', win.controlScript('restart', l.daemon, { task: o.service, only: true }));
-    else if (isLinux) await bash('restarting the daemon', linuxControlScript('restart', o.service));
-    else await bash('restarting the daemon', macControlScript('restart', o.service));
+  if (!online && d.started && mc && !mc.converge.held && mc.converge.changed.length) {
     mc.converge = { ...mc.converge, held: 'put back after the daemon did not connect' };
-    online = await portalSeesIt(o, id);
+    try {
+      for (const line of installMachineConfigPutBack(o, l, id, f.probe.claude, mc, 'the daemon did not connect with them')) say(line);
+      if (isWin) await ps('restarting the daemon', win.controlScript('restart', l.daemon, { task: o.service, only: true }));
+      else if (isLinux) await bash('restarting the daemon', linuxControlScript('restart', o.service));
+      else await bash('restarting the daemon', macControlScript('restart', o.service));
+      online = await portalSeesIt(o, id);
+    } catch (e) {
+      // The put-back is written before the restart: a failed restart leaves it for the daemon's next start.
+      say(`WARNING: machine config (w7001): the put-back's restart failed (${(e as Error).message.split(/\r?\n/)[0]}); daemon.json is the one without the file's values, for the daemon's next start.`);
+    }
   }
   if (online) {
     // Only an install seen through writes the file (seeding one where there was none), as an update does.
@@ -3131,20 +3144,28 @@ export async function machineConfigBefore(config: Record<string, unknown>, f: { 
  * from the flag or the carried daemon.json, never the file; warn changes nothing (machineConfigSay reports the drift after).
  * `plain` is what the install writes without the file, for the put-back. Exported for tests.
  */
-export async function installMachineConfig(o: InstallOptions, id: string, x: { platform?: NodeJS.Platform } = {}): Promise<{ file: string; converge: MachineConfigConverge; plain: Record<string, unknown> }> {
+export async function installMachineConfig(o: InstallOptions, id: string, x: { platform?: NodeJS.Platform; l?: Layout } = {}): Promise<{ file: string; converge: MachineConfigConverge; plain: Record<string, unknown>; plainUnitySlotsDir?: string }> {
   const platform = x.platform ?? process.platform;
   const plain = applyWorkerFence({ ...(o.carry ?? {}), ...(o.machineConfig ? { machineConfig: o.machineConfig } : {}) }, o.workerFence, platform);
   const mc = await machineConfigBefore(plain, {}, id, { platform, ...(o.machineConfigFile ? { file: o.machineConfigFile } : {}) });
   for (const line of machineConfigBeforeLines(mc)) say(line.replace('the daemon.json before is kept until the update is seen through', 'the daemon.json without them comes back if the daemon does not connect'));
+  // daemonJson reads voice from the daemon.json in place when the carry has none (existingVoice): the put-back's voice is
+  // the one from before the file, so it is kept here, before the install writes daemon.json.
+  const back = !('voice' in plain) && x.l ? { ...plain, voice: existingVoice(x.l) } : plain;
+  const plainUnitySlotsDir = o.unitySlotsDir;
   o.carry = mc.converge.daemon;
-  return { ...mc, plain };
+  // daemonJson writes unitySlotsDir from the options, never the carry (planUpdate lifts it from a converged daemon.json
+  // the same way): the run's own --unity-slots-dir wins over the file, as an update's flags do.
+  if (!o.unitySlotsDir && typeof mc.converge.daemon.unitySlotsDir === 'string') o.unitySlotsDir = mc.converge.daemon.unitySlotsDir;
+  return { ...mc, plain: back, plainUnitySlotsDir };
 }
 
 /** w7001's put-back: daemon.json as the install writes it without the file's values, with machineConfig warn. Exported for tests. */
-export function installMachineConfigPutBack(o: InstallOptions, l: Layout, id: string, claude: string | undefined, mc: { file: string; plain: Record<string, unknown> }): string[] {
-  const text = JSON.stringify(daemonJson({ ...o, carry: { ...mc.plain, machineConfig: 'warn' } }, l, id, claude), null, 2);
+export function installMachineConfigPutBack(o: InstallOptions, l: Layout, id: string, claude: string | undefined, mc: { file: string; plain: Record<string, unknown>; plainUnitySlotsDir?: string }, why: string): string[] {
+  const text = JSON.stringify(daemonJson({ ...o, unitySlotsDir: mc.plainUnitySlotsDir, carry: { ...mc.plain, machineConfig: 'warn' } }, l, id, claude), null, 2);
+  // In place: writeFileSync keeps an existing file's ACL on Windows and its mode on Unix (0o600 applies to a new file only).
   fs.writeFileSync(path.join(l.daemon, 'daemon.json'), text, { mode: 0o600 });
-  return [`WARNING: machine config (w7001, enforce): the daemon did not connect with the values it took from ${mc.file}, so daemon.json is put back as the install writes it without them, with machineConfig warn, and the daemon starts again. The file is left as it was: fix it, then set machine_update machine_config enforce again.`];
+  return [`WARNING: machine config (w7001, enforce): the values taken from ${mc.file} are put back out of daemon.json (${why}): it is as the install writes it without them, with machineConfig warn. The file is left as it was: fix it if needed, then set machine_update machine_config enforce again.`];
 }
 
 /** Waits up to 90 s for the portal to see this machine online, as the install's last step. */

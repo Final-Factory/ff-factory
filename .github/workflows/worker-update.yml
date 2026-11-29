@@ -16,6 +16,7 @@ on:
     paths:
       - 'scripts/worker/**'
       - 'machine/**'
+      - 'shared/machineConfig.ts'
       - 'server/leftovers.test.ts'
       - 'server/agentTools.ts'
       - 'server/safeGit.ts'

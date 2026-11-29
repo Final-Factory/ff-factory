@@ -329,7 +329,9 @@ const lowHere = async (t: { skip: (m: string) => void }, file: string) => {
   t.skip('the temp folder of a fenced worker has a Low label here: CI runs it');
   return true;
 };
-const machineDaemon = { sandboxIdleStopMinutes: 5, freezeWatch: 6, longRuns: 3, workerCaps: 'enforce', slotFence: 'warn', helperHeal: 'warn' };
+// unitySlotsDir and voice too: daemonJson takes the first from the options, not the carry, and reads the second from the
+// daemon.json in place (w7001 review).
+const machineDaemon = { sandboxIdleStopMinutes: 5, freezeWatch: 6, longRuns: 3, workerCaps: 'enforce', slotFence: 'warn', helperHeal: 'warn', unitySlotsDir: path.join(os.tmpdir(), 'w7001-slots'), voice: { enabled: true, model: 'small.en' } };
 
 test('w7001 (CI test install): a fresh install into a folder holding only a machine config file writes the daemon.json an update converges to, and a second run changes nothing', async (t) => {
   const dir = tmp('fresh');
@@ -345,7 +347,7 @@ test('w7001 (CI test install): a fresh install into a folder holding only a mach
     for (const [k, v] of Object.entries(machineDaemon)) assert.deepEqual(fresh[k], v, `${k} is the file's`);
     assert.deepEqual(fresh[FENCE.key], FENCE.want, 'the fence is the flag\'s, never the file\'s');
     assert.equal(fresh.machineConfig, 'enforce');
-    assert.ok(!('voice' in fresh) && !('token' in fresh), 'no secret goes in');
+    assert.ok(!('token' in fresh), 'no secret goes in');
     // The install writes the file back from what it wrote, as an update does.
     machineConfigWrite(mc.file, mc.converge, fresh);
     // An update of that daemon.json converges to the very same daemon.json.
@@ -382,7 +384,8 @@ test('w7001: a fresh install acts only with enforce and the fence on; warn, no f
     assert.equal(unfenced.j.sandboxIdleStopMinutes, undefined);
     assert.equal(unfenced.j[FENCE.key], undefined, 'no flag, no fence: the file does not set one');
     const other = await run({ workerFence: 'on', machineConfig: 'enforce' }, 'beast');
-    assert.ok(other.mc.converge.held, 'another machine\'s file is held');
+    // Where the owner check refuses this worker's own Low-labelled temp folder (lowHere), that is the reason instead.
+    assert.match(other.mc.converge.held ?? '', P === 'win32' && !process.env.CI ? /not beast|Low or Untrusted/ : /the file is for machine "m5", not beast/);
     assert.equal(other.j.sandboxIdleStopMinutes, undefined);
     const none = await run({ workerFence: 'on', machineConfig: 'enforce', machineConfigFile: path.join(dir, 'nofile', 'machine.json') });
     assert.equal(none.mc.converge.held, undefined);
@@ -405,7 +408,7 @@ test('w7001 (recovery, nobody at the machine): a daemon that does not connect af
     const mc = await installMachineConfig(o, 'm5');
     assert.ok(mc.converge.changed.length);
     fs.writeFileSync(path.join(l.daemon, 'daemon.json'), JSON.stringify(daemonJson(o, l, 'm5', undefined)));
-    const lines = installMachineConfigPutBack(o, l, 'm5', undefined, mc);
+    const lines = installMachineConfigPutBack(o, l, 'm5', undefined, mc, 'the daemon did not connect with them');
     assert.match(lines.join('\n'), /put back/);
     const back = JSON.parse(fs.readFileSync(path.join(l.daemon, 'daemon.json'), 'utf8')) as Record<string, unknown>;
     for (const k of Object.keys(machineDaemon)) assert.equal(back[k], undefined, `${k} is gone`);
