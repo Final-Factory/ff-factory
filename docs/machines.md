@@ -197,8 +197,9 @@ waiting for its installer is left alone, and so is a computer ssh does not reach
 
 **The probe guard (w6784, `server/probeGuard.ts`).** Every program run with a timeout through `execFileOffThread`
 (`server/spawnThread.ts`, so `run()` too) or `runOffThread` (`server/hostProbe.ts`) is a probe of a kind: its `probe` name,
-else its program, arguments and folder. One whose answer has not come 10 s after its timeout (execFile answers only once it
-has exited, so it is still there past its kill) lingers, and the daemon log says `probe guard: <probe> (pid N), started ...,
+else its program, arguments and folder. One whose answer has not come 3 minutes after its timeout (execFile answers only once
+it has exited, so it is still there past its kill) lingers (w6807: it was 10 s, but on BEAST under load 52 probes took
+longer to exit after their kill, up to 81 s, and every one did exit), and the daemon log says `probe guard: <probe> (pid N), started ...,
 has not ended ... it lingers`. While one of a kind lingers, `FF_PROBE_GUARD` (in the daemon's environment) decides what a new
 one of that kind does: `warn` (the default now) starts it and says once per 10 minutes per kind that it would not be under
 enforce; `enforce` answers its caller at once with code -1 and why, lets one retry through every 15 minutes while fewer
@@ -401,6 +402,11 @@ line `probe guard: <mode>` says which is in force.
   (`~/.ff-factory/agents/<id>` by default) on that Mac, runs wait (like a full slot) while the machine is offline, and budgets work unchanged.
 
 ## Setup and updates, from this host
+
+**Every worker gets the same build** (w6996): a change to the daemon, the installers or the update is built for Windows,
+macOS and Linux together and ends on for every worker; a fix found on one machine goes into the shared code, installer or
+updater, never stays a hand fix there; machines differ only in their config files
+([the rule](worker-install.md#one-build-for-every-worker-and-every-os-w6996)).
 
 `add_machine` (orchestrator tool, and a button in the UI) does everything over ssh with this host's
 existing keys: finds node (≥ 22.6) and the FF clone, copies the portal's own code
