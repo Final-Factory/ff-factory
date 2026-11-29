@@ -137,10 +137,10 @@ export interface InstallLeftoverSettings {
    * folder stayed while an hourly pass ran 45+ min and four low or asked steps each planned 0 items. 'on' (the default) takes
    * it, 'warn' lists what 'on' would take ("warn-only (runnerFirstMode warn, w6524)"), 'off' leaves the step as it was; a value
    * that is not one of the three falls back to the default. lothsahn's lockout rule: warn-only first (#1506), then 'on' in its
-   * own PR (w6547) once the warn listings were clean: on LothDesktop, 2026-11-29 00:13Z to 02:00Z, eight low or asked steps
+   * own PR (w6547) once the warn listings were clean: on LothDesktop, 2026-11-29 00:13Z to 02:00Z, seven low or asked steps
    * listed 4 job folders 19 times, each of a runner its own _diag Worker logs show idle then (runner 1 idle 23:24Z to 01:21Z,
    * runner 2 01:47Z to 02:08Z), and no runner running a job was ever listed. Each removal re-checks the runner first
-   * (runnerBusyNow). daemon.json `runnerFirstMode` ("warn" or "off") switches back with no code change (runnerFirstSettings).
+   * (runnerBusyNow). daemon.json `runnerFirstMode` ("warn" or "off") switches back with no code change at the next daemon start (runnerFirstSettings).
    */
   runnerFirstMode: 'off' | 'warn' | 'on';
   /**
