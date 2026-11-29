@@ -8,14 +8,16 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { AGENT_NODE, DAEMON_NODE_FOLDER } from '../../server/agentNodePin.ts';
+import { DAEMON_PYTHON_FOLDER } from '../../server/daemonPythonPin.ts';
 
 /** <root>/daemon/node-<version>. */
 export function pinnedNodeDir(root: string): string {
   return path.join(root, 'daemon', DAEMON_NODE_FOLDER);
 }
 
-/** What tools.sh leaves in a root's daemon folder before any install: the pinned node, its tarball, a stage or an old copy. */
-const TOOLS_ENTRY = new RegExp(`^(${DAEMON_NODE_FOLDER.replace(/\./g, '\\.')}(\\.old-\\d+|-\\d+\\.part)?|node-package)$`);
+/** What tools.sh leaves in a root's daemon folder before any install: the pinned node or Python (w6923), its archive, a stage or an old copy. */
+const esc = (s: string) => s.replace(/\./g, '\\.');
+const TOOLS_ENTRY = new RegExp(`^((${esc(DAEMON_NODE_FOLDER)}|${esc(DAEMON_PYTHON_FOLDER)})(\\.old-\\d+|-\\d+\\.part)?|node-package|python-package)$`);
 
 /**
  * Whether the root holds only what tools.sh placed ahead of a first install (the pinned node in daemon/), so the install
@@ -49,4 +51,17 @@ export function pinnedNode(root: string, run: (exe: string) => string | undefine
 function runVersion(exe: string): string | undefined {
   const r = spawnSync(exe, ['-p', 'process.version'], { encoding: 'utf8', timeout: 30_000 });
   return r.status === 0 ? r.stdout.trim() : undefined;
+}
+
+/**
+ * w6923: place every pinned tool in the root with the checkout's own tools.sh (ff_place_pinned), so an update over the
+ * daemon's link (linkJob.ts runs worker.ts, not install.sh) places them too. It never fails the install: a tool that cannot
+ * be placed is said, and the computer's own is used. `run` is for tests.
+ */
+export function placePinnedTools(src: string, root: string, say: (s: string) => void, run: (cmd: string, args: string[]) => { status: number | null; stdout: string; stderr: string } = (_c, a) => spawnSync('bash', a, { encoding: 'utf8', timeout: 20 * 60_000 })): void {
+  const tools = path.join(src, 'scripts', 'worker', 'tools.sh');
+  if (!fs.existsSync(tools)) return;
+  const r = run('bash', ['-c', 'source "$1" && ff_place_pinned "$2"', 'ff-tools', tools, root]);
+  for (const l of `${r.stdout ?? ''}${r.stderr ?? ''}`.split('\n')) if (l.trim()) say(l);
+  if (r.status !== 0) say(`WARNING: the pinned tools step (tools.sh) exited ${r.status}; the computer's own tools are used, and the next update tries again.`);
 }

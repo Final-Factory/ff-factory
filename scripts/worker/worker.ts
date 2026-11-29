@@ -41,7 +41,7 @@ import { publishAgentTools } from '../../server/agentTools.ts';
 import { agentGitDir, ensureAgentGit } from '../../server/agentGit.ts';
 import { gitFence, gitFenceEnv, isGit, REFUSED_EXIT, refusedStderr } from '../../server/safeGit.ts';
 import { daemonNodePinLine } from '../../shared/machineBaseline.ts';
-import { pinnedNode, toolsOnlyRoot } from './unixTools.ts';
+import { pinnedNode, placePinnedTools, toolsOnlyRoot } from './unixTools.ts';
 import { leftoverAside, processesNaming, putOldInstallBack, setOldInstallAside } from './reinstallPosix.ts';
 import { helperDrift, helperDriftLine, helperHealSetting, readHelperBaseline, unityEditors, type HelperHealSetting } from '../../machine/helperBaseline.ts';
 import { NODE_GROUP, agentNodeDir, agentNodeExe, ensureAgentNode, ensureDaemonNode, firewallCheckScript, parseFirewallCheck } from '../../server/agentNode.ts';
@@ -933,6 +933,11 @@ async function installDaemonWin(o: InstallOptions, l: Layout, id: string, probe:
 }
 
 async function installDaemonMac(o: InstallOptions, l: Layout, id: string, probe: { node?: string; claude?: string; home: string; uid?: string; path?: string }) {
+  // w6923: the pinned node and Python into the root (tools.sh), on every install and update, the one over the daemon's link
+  // included; the daemon then runs on the pinned node when it is right, else on the node it had.
+  placePinnedTools(l.src, l.root, say);
+  const pin = pinnedNode(l.root);
+  if (pin.node) probe.node = pin.node;
   const support = nodeSupport((await must('node --version', probe.node!, ['-p', 'process.versions.node'])).trim());
   const newDir = path.join(l.daemon, 'app.new');
   fs.rmSync(newDir, { recursive: true, force: true });
@@ -967,6 +972,11 @@ async function installDaemonMac(o: InstallOptions, l: Layout, id: string, probe:
  * after a logout and `systemctl --user` works over ssh.
  */
 async function installDaemonLinux(o: InstallOptions, l: Layout, id: string, probe: { node?: string; claude?: string; home: string; path?: string }) {
+  // w6923: the pinned node and Python into the root (tools.sh), on every install and update, the one over the daemon's link
+  // included; the daemon then runs on the pinned node when it is right, else on the node it had.
+  placePinnedTools(l.src, l.root, say);
+  const pin = pinnedNode(l.root);
+  if (pin.node) probe.node = pin.node;
   const support = nodeSupport((await must('node --version', probe.node!, ['-p', 'process.versions.node'])).trim());
   // w6434: the code goes to code/app.new and is swapped in inside code/ (scripts/worker/linuxCode.ts).
   const newDir = newLinuxCode(l.daemon);

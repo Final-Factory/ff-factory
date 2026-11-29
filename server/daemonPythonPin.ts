@@ -1,5 +1,6 @@
 /**
- * The daemon's own pinned Python on Windows (w6899) and its folder's name in the daemon's folder, with no imports: the
+ * The daemon's own pinned Python on Windows (w6899) and its folder's name in the daemon's folder, with no imports (Mac and
+ * Linux place python-build-standalone's build of the same version in the same folder, scripts/worker/tools.sh, w6923): the
  * command guard reads DAEMON_PYTHON_FOLDER through daemonReads.ts and evidenceGate.ts on every call (agentNodePin.ts says
  * why a pin file stays import-free).
  *

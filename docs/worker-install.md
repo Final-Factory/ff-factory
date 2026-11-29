@@ -659,6 +659,7 @@ same steps, so a re-run of either updates what is there.
 | Tool | Where it comes from |
 |---|---|
 | node | nodejs.org's build of `AGENT_NODE.version` (`server/agentNodePin.ts`, v24.22.1 today), checked against the SHA-256 pinned in tools.sh for darwin-arm64, darwin-x64, linux-x64 and linux-arm64, unpacked at `<root>/daemon/node-<version>` (the folder Windows uses), stamped `.ff-pinned` with that SHA. Its tarball is kept in `<root>/daemon/node-package` so a repair needs no download. |
+| Python (w6923) | python-build-standalone's `install_only` build of `DAEMON_PYTHON.version` (`server/daemonPythonPin.ts`, 3.13.17 today, the version Windows pins; release 20261021), checked against the SHA-256 pinned in tools.sh for each of the four, unpacked at `<root>/daemon/python-<version>` (the folder Windows uses, already in the read fence), stamped the same way, its tarball kept in `<root>/daemon/python-package`. The daemon runs its own scripts with `<that folder>/bin/python3` when it is there (`machine/evidenceGate.ts` `trustedPython`; `FF_PYTHON` still wins), else with the `python3` on its trusted PATH, as before. It must import `ssl` and `sqlite3` and say the pinned version to be used. |
 | git 2.48+ | the computer's own (there is no portable build); offered through Homebrew on a Mac, else named with its install line. |
 | git-lfs, Claude Code | the computer's own; offered (Homebrew, `claude.ai/install.sh`), else named as missing. |
 
@@ -671,7 +672,13 @@ version changes nothing: the computer's own node is used (with a WARNING) and th
 stamped and says the pinned version (`scripts/worker/unixTools.ts` `pinnedNode`), else on the computer's own. An update keeps
 its PATH's order (`mergePath`), so only the daemon's own command line moves to the pinned node on a machine installed earlier.
 
-Not yet in ffw on Mac and Linux (handed up as follow-ups): the daemon's Python, and git-lfs.
+**Every install and update places them, the one over the daemon's link too (w6923).** That update (`scripts/worker/linkJob.ts`)
+runs `worker.ts update` from the new checkout, not install.sh, so `worker.ts` itself runs the checkout's tools.sh
+(`ff_place_pinned <root>`, `unixTools.ts` `placePinnedTools`) at the start of the LaunchAgent or unit step. It never fails
+the install: a tool it cannot place is said with a WARNING, the computer's own is used, and the next update tries again.
+Linux's Landlock helper (`FF_LANDLOCK`) still runs the computer's own `python3`.
+
+Not yet in ffw on Mac and Linux (handed up as a follow-up): git-lfs.
 
 **A re-run finds every install.** `join.sh` with no `--root` reads every `~/Library/LaunchAgents/com.fffactory.daemon*.plist`
 and `~/.config/systemd/user/com.fffactory.daemon*.service`, so an instance's `com.fffactory.daemon.<name>` counts too, and

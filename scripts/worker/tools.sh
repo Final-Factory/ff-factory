@@ -4,6 +4,8 @@
 # function, so a join and an update place and check the same pinned set.
 #
 #   ff_tools ROOT    -> sets FF_NODE (the node to run the installer with: ROOT's pinned one, else the computer's own)
+#                       and places ROOT's pinned Python (the daemon finds it itself, machine/evidenceGate.ts)
+#   ff_place_pinned ROOT -> places every pinned tool and never fails (worker.ts runs it on every install and update, w6923)
 #
 # - node: nodejs.org's own build of the pinned version (the same version the Windows install pins, server/agentNodePin.ts
 #   AGENT_NODE), put at <root>/daemon/node-<version> (the folder name Windows uses, DAEMON_NODE_FOLDER, which the read fence
@@ -12,6 +14,9 @@
 #   pinned tarball's stamp is kept. When it cannot be placed (no network, a refused download) the step says so, the run goes
 #   on with the best node 22.6+ this computer has, and the next install or update tries again: a machine is never left
 #   without a node for its daemon (lothsahn's lockout rule).
+# - Python (w6923): python-build-standalone's install_only build of the version Windows pins (server/daemonPythonPin.ts),
+#   at <root>/daemon/python-<version> (DAEMON_PYTHON_FOLDER), placed and kept the same way. The daemon runs its own scripts
+#   with it (machine/evidenceGate.ts trustedPython); without it, the computer's own python3, as before.
 # - git 2.48+: the computer's own (git fetched this installer, and neither macOS nor Linux has a portable git build to pin).
 # - git-lfs and Claude Code: checked; with a terminal, offered (Homebrew on a Mac, Claude Code's own installer).
 #
@@ -19,7 +24,8 @@
 # installer's own check decides). Environment: FF_TOOLS_DRY=1 changes nothing; FF_TOOLS_YES=1 answers yes to every offer;
 # FF_TOOLS_NO_PLACE=1 uses the root's pinned node when it is right but places none (install.sh --tools, or a fresh install
 # into a folder of other files, which worker.ts refuses). Tests: FF_TOOLS_NODE_BASE is a local folder holding the tarball
-# instead of https://nodejs.org/dist/<version>, and FF_TOOLS_NODE_ASSET="<tarball> <sha256>" replaces the pin.
+# instead of https://nodejs.org/dist/<version>, and FF_TOOLS_NODE_ASSET="<tarball> <sha256>" replaces the pin;
+# FF_TOOLS_PYTHON_BASE and FF_TOOLS_PYTHON_ASSET the same for Python.
 
 FF_NODE_VERSION=v24.22.1
 # nodejs.org/dist/v24.22.1/SHASUMS256.txt, fetched 2026-11-28 (w6919); its win-x64.zip line is AGENT_NODE.sha256, as pinned.
@@ -33,6 +39,22 @@ ff_node_asset() { # [os arch] -> "<tarball> <sha256>", or nothing on a computer 
     Linux/aarch64 | Linux/arm64) echo "node-$FF_NODE_VERSION-linux-arm64.tar.gz 33c37be234ba8bee041961047b19160f4d7d0f164e8e246f78bdd10feff148b3" ;;
   esac
 }
+FF_PYTHON_VERSION=3.13.17
+FF_PYTHON_BUILD=20261021
+# python-build-standalone's install_only builds of CPython 3.13.17 (the version the Windows install pins, server/
+# daemonPythonPin.ts DAEMON_PYTHON), release 20261021's SHA256SUMS, fetched 2026-11-28 (w6923); the darwin-arm64 tarball was
+# downloaded and matched then. Override: FF_TOOLS_PYTHON_ASSET="<archive> <sha256>" (tests).
+ff_python_asset() { # [os arch] -> "<archive> <sha256>", or nothing on a computer with no pinned build
+  local os=${1:-$(uname -s)} arch=${2:-$(uname -m)} b="cpython-$FF_PYTHON_VERSION+$FF_PYTHON_BUILD"
+  if [ -n "${FF_TOOLS_PYTHON_ASSET:-}" ]; then echo "$FF_TOOLS_PYTHON_ASSET"; return 0; fi
+  case "$os/$arch" in
+    Darwin/arm64) echo "$b-aarch64-apple-darwin-install_only.tar.gz 9c985cbf327425873469896ce748c7134b6deca8edb81e93c589ad2fc5aff445" ;;
+    Darwin/x86_64) echo "$b-x86_64-apple-darwin-install_only.tar.gz b7d7c2dd63545cabe996191b6f20f0b652c7de123d9ca451dda7e5f1ebbcbbbc" ;;
+    Linux/x86_64) echo "$b-x86_64-unknown-linux-gnu-install_only.tar.gz cbda6f7767884fc456860b11fd184391a9320cae00a86c0f49a1c7ac6e236f7a" ;;
+    Linux/aarch64 | Linux/arm64) echo "$b-aarch64-unknown-linux-gnu-install_only.tar.gz 616ab0a31b2a3f28119582f4d1943e342f13bac2ec5a8dfe8572c3c0bcadb95a" ;;
+  esac
+}
+ff_python_dir() { printf '%s/daemon/python-%s' "${1%/}" "$FF_PYTHON_VERSION"; }
 ff_node_dir() { printf '%s/daemon/node-%s' "${1%/}" "$FF_NODE_VERSION"; }
 
 ff_sha256() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi; }
@@ -68,65 +90,106 @@ ff_best_system_node() { # -> the newest node 22.6+ that runs TypeScript on this 
   printf '%s' "$best"
 }
 
-# The pinned node in ROOT: kept when it is there and right, else placed. Prints what it did; 0 with the node at
-# <dir>/bin/node, 1 when it is not there (the caller goes on with the computer's own node).
-ff_place_node() { # root
-  local root=${1%/} asset tarball sha dir daemon stamp now stage pkg kept got
-  asset=$(ff_node_asset)
-  [ -n "$asset" ] || { ff_say "Pinned node: none for $(uname -s) $(uname -m); the computer's own node is used."; return 1; }
-  tarball=${asset% *} sha=${asset#* }
-  dir=$(ff_node_dir "$root") daemon="$root/daemon" stamp="$dir/.ff-pinned"
-  if [ -x "$dir/bin/node" ] && [ "$(cat "$stamp" 2>/dev/null)" = "$sha" ] && [ "$("$dir/bin/node" -p 'process.version' 2>/dev/null)" = "$FF_NODE_VERSION" ]; then
-    ff_say "Pinned node: $FF_NODE_VERSION at $dir (kept)."
+# One pinned tool in ROOT's daemon folder (node, Python): kept when it is there, stamped with the archive's SHA-256 and its
+# check passes; else placed. The archive is downloaded (or taken from its kept copy in <daemon>/<pkg>), its SHA-256 checked,
+# unpacked into a stage beside the folder, checked by running it, stamped, and only then renamed into place; an old copy is
+# put aside first and put back if the rename fails, so the folder is never left without the copy it had. Prints what it
+# did; 0 with the tool in <dir>, 1 when it is not there (the caller goes on with the computer's own).
+#   ff_place_pinned_tool <label> <dir> <pkg dir> <archive> <sha256> <url> <folder in the archive> <check function> <version>
+# The check function takes a folder, prints what the tool there says it is, and returns 0 when that is the pinned one.
+ff_place_pinned_tool() {
+  local label=$1 dir=$2 pkg=$3 archive=$4 sha=$5 url=$6 inner=$7 check=$8 version=$9
+  local stamp="$dir/.ff-pinned" now stage kept got f
+  if [ -e "$dir" ] && [ "$(cat "$stamp" 2>/dev/null)" = "$sha" ] && "$check" "$dir" >/dev/null 2>&1; then
+    ff_say "$label: $version at $dir (kept)."
     return 0
   fi
-  if [ "${FF_TOOLS_DRY:-0}" = 1 ]; then ff_say "Pinned node: would put $FF_NODE_VERSION at $dir."; return 1; fi
-  if [ "${FF_TOOLS_NO_PLACE:-0}" = 1 ]; then ff_say "Pinned node: none at $dir yet (this run places none); the computer's own node is used."; return 1; fi
+  if [ "${FF_TOOLS_DRY:-0}" = 1 ]; then ff_say "$label: would put $version at $dir."; return 1; fi
+  if [ "${FF_TOOLS_NO_PLACE:-0}" = 1 ]; then ff_say "$label: none at $dir yet (this run places none); the computer's own is used."; return 1; fi
   now=$(date +%s)
-  stage="$daemon/node-$FF_NODE_VERSION-$now.part"
-  pkg="$daemon/node-package"
-  mkdir -p "$stage" "$pkg" || { ff_say "WARNING: Pinned node: could not make $stage; the computer's own node is used, and the next update tries again."; return 1; }
-  # The tarball is kept beside the daemon (as Windows keeps its python package): a later repair needs no download.
-  kept="$pkg/$tarball"
+  stage="$dir-$now.part"
+  mkdir -p "$stage" "$pkg" || { ff_say "WARNING: $label: could not make $stage; the computer's own is used, and the next update tries again."; return 1; }
+  # The archive is kept beside the daemon (as Windows keeps its python package): a later repair needs no download.
+  kept="$pkg/$archive"
   if [ ! -f "$kept" ] || [ "$(ff_sha256 "$kept")" != "$sha" ]; then
     rm -f "$kept"
-    local src="${FF_TOOLS_NODE_BASE:-https://nodejs.org/dist/$FF_NODE_VERSION}/$tarball"
-    if [ -n "${FF_TOOLS_NODE_BASE:-}" ] && [ -f "$src" ]; then cp "$src" "$kept.part"; else curl -fsSL --max-time 600 -o "$kept.part" "$src"; fi ||
-      { rm -rf "$stage" "$kept.part"; ff_say "WARNING: Pinned node: could not download $src; the computer's own node is used, and the next update tries again."; return 1; }
+    if [ -f "$url" ]; then cp "$url" "$kept.part"; else curl -fsSL --max-time 600 -o "$kept.part" "$url"; fi ||
+      { rm -rf "$stage" "$kept.part"; ff_say "WARNING: $label: could not download $url; the computer's own is used, and the next update tries again."; return 1; }
     got=$(ff_sha256 "$kept.part")
-    [ "$got" = "$sha" ] || { rm -rf "$stage" "$kept.part"; ff_say "WARNING: Pinned node: $tarball has SHA-256 $got, not the pinned $sha; not used (the computer's own node is), and the next update tries again."; return 1; }
+    [ "$got" = "$sha" ] || { rm -rf "$stage" "$kept.part"; ff_say "WARNING: $label: $archive has SHA-256 $got, not the pinned $sha; not used (the computer's own is), and the next update tries again."; return 1; }
     mv "$kept.part" "$kept"
   fi
-  local f
-  for f in "$pkg"/node-v*.tar.gz; do if [ -e "$f" ] && [ "$f" != "$kept" ]; then rm -f "$f"; fi; done
-  tar -xzf "$kept" -C "$stage" ||
-    { rm -rf "$stage"; ff_say "WARNING: Pinned node: could not unpack $kept; the computer's own node is used, and the next update tries again."; return 1; }
-  local unpacked="$stage/${tarball%.tar.gz}"
-  got=$("$unpacked/bin/node" -p 'process.version' 2>/dev/null || true)
-  if [ "$got" != "$FF_NODE_VERSION" ] || ! ff_node_runs_ts "$unpacked/bin/node"; then
+  for f in "$pkg"/*; do if [ -f "$f" ] && [ "$f" != "$kept" ]; then rm -f "$f"; fi; done
+  case "$archive" in
+    *.zip) unzip -q "$kept" -d "$stage" ;;
+    *) tar -xzf "$kept" -C "$stage" ;;
+  esac ||
+    { rm -rf "$stage"; ff_say "WARNING: $label: could not unpack $kept; the computer's own is used, and the next update tries again."; return 1; }
+  local unpacked="$stage/$inner"
+  if ! got=$("$check" "$unpacked" 2>/dev/null); then
     rm -rf "$stage"
-    ff_say "WARNING: Pinned node: the unpacked node says ${got:-nothing} or runs no TypeScript, not $FF_NODE_VERSION; the computer's own node is used, and the next update tries again."
+    ff_say "WARNING: $label: the unpacked copy says ${got:-nothing}, not $version; the computer's own is used, and the next update tries again."
     return 1
   fi
   printf '%s\n' "$sha" >"$unpacked/.ff-pinned"
-  # The old copy goes aside first and comes back if the new one cannot be put in its place: never no node there.
   local aside=''
   if [ -e "$dir" ] || [ -L "$dir" ]; then
     aside="$dir.old-$now"
-    mv "$dir" "$aside" || { rm -rf "$stage"; ff_say "WARNING: Pinned node: $dir is not the pinned $FF_NODE_VERSION and could not be put aside; it stays as it is."; return 1; }
+    mv "$dir" "$aside" || { rm -rf "$stage"; ff_say "WARNING: $label: $dir is not the pinned $version and could not be put aside; it stays as it is."; return 1; }
   fi
   if ! mv "$unpacked" "$dir"; then
     if [ -n "$aside" ]; then mv "$aside" "$dir"; fi
     rm -rf "$stage"
-    ff_say "WARNING: Pinned node: could not put $FF_NODE_VERSION at $dir; the computer's own node is used, and the next update tries again."
+    ff_say "WARNING: $label: could not put $version at $dir; the computer's own is used, and the next update tries again."
     return 1
   fi
   rm -rf "$stage"
   if [ -n "$aside" ]; then rm -rf "$aside"; fi
-  ff_say "Pinned node: $FF_NODE_VERSION put at $dir."
+  ff_say "$label: $version put at $dir."
   return 0
 }
 
+ff_check_node() { # dir -> prints its version; 0 if it is the pinned one and runs TypeScript
+  local v
+  v=$("$1/bin/node" -p 'process.version' 2>/dev/null) || v=''
+  printf '%s' "$v"
+  [ "$v" = "$FF_NODE_VERSION" ] && ff_node_runs_ts "$1/bin/node"
+}
+# The pinned node in ROOT: 0 with it at <dir>/bin/node, 1 when it is not there.
+ff_place_node() { # root
+  local root=${1%/} asset tarball sha base
+  asset=$(ff_node_asset)
+  [ -n "$asset" ] || { ff_say "Pinned node: none for $(uname -s) $(uname -m); the computer's own node is used."; return 1; }
+  tarball=${asset% *} sha=${asset#* }
+  base=${FF_TOOLS_NODE_BASE:-https://nodejs.org/dist/$FF_NODE_VERSION}
+  ff_place_pinned_tool 'Pinned node' "$(ff_node_dir "$root")" "$root/daemon/node-package" "$tarball" "$sha" "$base/$tarball" "${tarball%.tar.gz}" ff_check_node "$FF_NODE_VERSION"
+}
+
+ff_check_python() { # dir -> prints its version; 0 if it is the pinned one with ssl and sqlite3
+  local v
+  v=$("$1/bin/python3" -I -c 'import ssl, sqlite3, sys; print("%d.%d.%d" % sys.version_info[:3])' 2>/dev/null) || v=''
+  printf '%s' "$v"
+  [ "$v" = "$FF_PYTHON_VERSION" ]
+}
+# The daemon's pinned Python in ROOT (w6923): 0 with it at <dir>/bin/python3, 1 when it is not there. The daemon runs
+# bench_queue.py and pr_evidence.py with it (machine/evidenceGate.ts trustedPython).
+ff_place_python() { # root
+  local root=${1%/} asset archive sha base
+  asset=$(ff_python_asset)
+  [ -n "$asset" ] || { ff_say "Pinned Python: none for $(uname -s) $(uname -m); the computer's own python3 is used."; return 1; }
+  archive=${asset% *} sha=${asset#* }
+  base=${FF_TOOLS_PYTHON_BASE:-https://github.com/astral-sh/python-build-standalone/releases/download/$FF_PYTHON_BUILD}
+  # The archive's '+' is %2B in a release URL; a local test folder keeps the file's own name.
+  local name=$archive
+  [ -n "${FF_TOOLS_PYTHON_BASE:-}" ] || name=${archive//+/%2B}
+  ff_place_pinned_tool 'Pinned Python' "$(ff_python_dir "$root")" "$root/daemon/python-package" "$archive" "$sha" "$base/$name" python ff_check_python "$FF_PYTHON_VERSION"
+}
+
+# Every pinned tool in ROOT, for worker.ts (an update over the daemon's link runs worker.ts, not this installer): never fails.
+ff_place_pinned() { # root
+  ff_place_node "$1" || true
+  ff_place_python "$1" || true
+}
 ff_git_ok() {
   local v
   v=$(git --version 2>/dev/null | awk '{print $3}' | awk -F. '{printf "%d%03d", $1, $2}')
@@ -154,6 +217,9 @@ ff_tools() { # root
       rc=1
     fi
   fi
+  # The daemon's Python (w6923): the root's pinned copy, else the computer's own python3 (the daemon finds it on its PATH).
+  if ff_place_python "$root"; then :
+  elif [ "${FF_TOOLS_DRY:-0}" != 1 ] && [ "${FF_TOOLS_NO_PLACE:-0}" != 1 ]; then ff_say "WARNING: python: the daemon uses this computer's own python3 ($(command -v python3 || echo 'none here')) until the pinned one is placed."; fi
   # git 2.48+: the computer's own.
   if ! ff_git_ok; then
     if [ "${FF_TOOLS_DRY:-0}" != 1 ] && ff_brew_offer 'git 2.48 or newer' git && ff_git_ok; then ff_say "git: $(git --version) now."
