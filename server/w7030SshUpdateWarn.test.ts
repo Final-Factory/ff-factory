@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { sshMachineConfig, workerUpdateFlags, workerUpdateRemote } from './opsWorker.ts';
+import { opsBrief, sshMachineConfig, workerUpdateFlags, workerUpdateRemote } from './opsWorker.ts';
 import { machineConfigBefore, machineConfigFlag } from '../scripts/worker/worker.ts';
 import { convergeDaemonConfig, workerFenceOf, type MachineConfig } from '../shared/machineConfig.ts';
 
@@ -42,6 +42,32 @@ test('w7030: every ssh update the portal writes tells the installer machine_conf
     assert.equal(sshMachineConfig(platform, warn), warn);
     assert.throws(() => sshMachineConfig(platform, platform === 'win32' ? '-MachineConfig enforce' : '--machine-config enforce'), /warn only/);
   }
+});
+
+// The update commands a worker or a person types: the ops worker's brief, the docs and the installers' usage comments.
+const UPDATE_LINE = /(-- --update\b|install\.sh --update\b|install\.ps1\)\)\) -Update\b|install\.ps1 -Update\b)/;
+const typed = (name: string, text: string) =>
+  text.split('\n').filter((l) => UPDATE_LINE.test(l)).map((l) => ({ name, l }));
+
+test('w7030: every update command typed by hand carries machine_config warn too: the ops worker brief, the docs, the installers', () => {
+  const read = (f: string) => fs.readFileSync(new URL(`../${f}`, import.meta.url), 'utf8');
+  const lines = [
+    ...typed('opsBrief', opsBrief('Lothsahn')),
+    ...typed('docs/ops-worker.md', read('docs/ops-worker.md')),
+    ...typed('docs/worker-install.md', read('docs/worker-install.md')),
+    ...typed('install.sh', sh),
+    ...typed('install.ps1', ps1),
+  ].filter(({ name, l }) => name === 'opsBrief' || /^\s*(#\s*)?(ssh |bash |& \(|powershell )/.test(l)); // a command, not prose about one
+  for (const name of ['opsBrief', 'docs/ops-worker.md', 'docs/worker-install.md', 'install.sh', 'install.ps1']) assert.ok(lines.some((x) => x.name === name), `${name} shows an update command`);
+  for (const { name, l } of lines) {
+    const mac = /install\.sh/.test(l) ? /--update\b/.test(l) && /--machine-config warn\b/.test(l) : true;
+    const win = /install\.ps1/.test(l) ? /-Update\b/.test(l) && /-MachineConfig warn\b/.test(l) : true;
+    assert.ok(mac && win, `${name}: an update command without machine_config warn: ${l.trim()}`);
+  }
+  // The brief's own two commands, Mac and Windows, by name.
+  const brief = opsBrief('Lothsahn');
+  assert.match(brief, /-- --update --ref <commit> --root <root> --machine-config warn'/);
+  assert.match(brief, /-Update -Ref <commit> -Root <root> -MachineConfig warn"'/);
 });
 
 test('w7030: the installers take that warn and hand it to worker.ts update, which reads it', () => {
