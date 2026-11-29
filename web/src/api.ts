@@ -283,6 +283,8 @@ export const api = {
   removeMachine: (id: string) => request<{ note: string }>('DELETE', `/api/machines/${enc(id)}`),
   machineSandboxUnity: (machine: string, sandbox: string, action: 'start' | 'stop') =>
     request<{ note: string }>('POST', `/api/machines/${enc(machine)}/sandboxes/${enc(sandbox)}/unity`, { action }),
+  // w6993: a sandbox's every agent (the page's state names only those at work).
+  machineSandboxSessions: (machine: string, sandbox: string) => request<{ sessionIds: string[] }>('GET', `/api/machines/${enc(machine)}/sandboxes/${enc(sandbox)}/sessions`),
   machineSandboxLog: (machine: string, sandbox: string, lines = 200) =>
     request<{ lines: string[] }>('GET', `/api/machines/${enc(machine)}/sandboxes/${enc(sandbox)}/unity-log?lines=${lines}`),
   createStanding: (req: StandingAgentInput) => request<StandingAgent>('POST', '/api/standing', req),

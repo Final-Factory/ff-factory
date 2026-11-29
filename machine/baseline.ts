@@ -10,7 +10,7 @@ import { agentNodeExe, agentNodePathDir } from '../server/agentNode.ts';
 import { featureFlags, versionOf, type MachineBaseline, type ToolSource } from '../shared/machineBaseline.ts';
 import { pythonExe } from './benchQueue.ts';
 import { trustedPython } from './evidenceGate.ts';
-import { readHelperBaseline } from './helperBaseline.ts';
+import { readHelperBaseline, readUnixHelpers } from './helperBaseline.ts';
 import { installHasSsh, installHelpersOf } from './installSsh.ts';
 import { readJson } from './selfUpdate.ts';
 import { LOCAL, failureDetail, psScript } from '../server/machineDeployWin.ts';
@@ -113,9 +113,11 @@ async function localPs(script: string): Promise<string> {
  * (installHelpersOf). Empty without a readable root.json.
  */
 export async function installFlags(root: string | undefined, platform: NodeJS.Platform, ps: (script: string) => Promise<string>, env?: NodeJS.ProcessEnv): Promise<Record<string, string>> {
-  if (platform !== 'win32' || !root) return installHelpersOf(root);
+  if (!root || (platform !== 'win32' && platform !== 'darwin' && platform !== 'linux')) return installHelpersOf(root);
   const m = readJson<{ slots?: unknown; firewallSuffix?: unknown }>(path.join(root, 'root.json'));
-  if (!m || typeof m.slots !== 'number') return {};
+  if (!m || typeof m.slots !== 'number') return platform === 'win32' ? {} : installHelpersOf(root);
+  // A Mac or Linux PC (w6913, "run the same check on Mac and Linux"): its slot config and the portal's key, read itself.
+  if (platform !== 'win32') return readUnixHelpers({ root, pairs: m.slots, platform });
   return readHelperBaseline({ root, pairs: m.slots, key: installHasSsh(root) === true, ps, platform, ...(typeof m.firewallSuffix === 'string' && m.firewallSuffix ? { suffix: m.firewallSuffix } : {}), ...(env ? { env } : {}) });
 }
 
