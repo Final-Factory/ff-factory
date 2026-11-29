@@ -859,10 +859,18 @@ the ffw root: docs/machine-config.md. list_machines adds `machine config (w6949,
 portal is off that file, and names the drift above that the file does not hold.
 
 **The daemon's node (w6603).** Each OS has one node its daemon runs on, `PINNED_DAEMON_NODE` in
-shared/machineBaseline.ts: on Windows the agents' pinned node (`AGENT_NODE` in server/agentNode.ts, v24.22.1; a test keeps
-the two equal). Mac and Linux have no pin yet and are compared with their peers only. A daemon on another node shows first
-in that line (`daemon node 22.17.0, not the pinned 24.22.1`), even when every machine of its OS agrees (lothsahn,
-2026-11-27: "Python being in the work folder, and any other tools, should be part of the install process").
+shared/machineBaseline.ts: the agents' pinned node (`AGENT_NODE` in server/agentNode.ts, v24.22.1, and FF_NODE_VERSION in
+scripts/worker/tools.sh on a Mac or Linux; a test keeps them equal), on every OS since w7004.
+
+**The pinned tools (w7004, warn only).** `PINNED_TOOLS` in shared/machineBaseline.ts holds each OS's pinned version of the
+daemon's and agents' node, the daemon's python (`DAEMON_PYTHON`), the agents' git on Windows (`AGENT_GIT`) and claude (the
+Agent SDK's own binary, `claudeCodeVersion` of the locked SDK); tests keep each equal to its source. The daemon also reports
+where each tool it probed is, as `<tool>.from` in its tools: `ffw` (under the root or the daemon's folder), `profile` (under
+the user's home) or `system`. list_machines starts the line with each tool off its pin, or in `ROOT_TOOLS` and not run from
+the root, even when every machine of its OS agrees: `off the pins: claude 2.1.312, not the pinned 2.1.323, from profile; uv
+from profile` (lothsahn, 2026-11-29: "Dependencies that the workers use like python and UV and such should be installed
+and updated by the installer"). gh and uv have no version pin yet; git and bash on a Mac or Linux come from the system.
+Nothing acts on the line.
 
 The Windows installer and every update put the daemon on it (`installDaemonWin`, scripts/worker/worker.ts):
 `ensureDaemonNode` places the daemon's own copy at `<root>\daemon\node-<version>\node.exe`, in the daemon's folder that no
