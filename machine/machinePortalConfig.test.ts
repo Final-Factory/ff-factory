@@ -441,7 +441,28 @@ test('w7002 enforce: an enforcing machine gets its portal values from its file, 
   machines.deployMachine({ id: 'pc', maxUnity: 2 });
   done({ ...who, maxUnity: 3 });
   assert.equal(store.machines.get('pc')!.maxUnity, 3, 'the hand edit is taken');
+  // An earlier write lands and the last fails: the file shows one of the portal's own, so the person's last value stands and
+  // goes to the file again (w7002 review 5).
+  machines.deployMachine({ id: 'pc', maxUnity: 1 });
+  machines.deployMachine({ id: 'pc', maxUnity: 4 });
+  machines.deployMachine({ id: 'pc', maxUnity: 3 });
+  done({ ...who, maxUnity: 1 }, { writeError: 'EPERM' });
+  assert.equal(store.machines.get('pc')!.maxUnity, 3, "the person's last value stays");
+  assert.deepEqual(writes().at(-1), { type: 'machine_config_portal', values: { maxUnity: 3 } });
+  done({ ...who, maxUnity: 3 });
+  assert.equal(store.machines.get('pc')!.machineConfigBase?.maxUnity, 3);
+  // An older daemon (no portalSeq) whose file never shows the write: after 15 minutes from the last new value, resends
+  // included, the write counts as done and a hand edit is the file's again.
+  machines.deployMachine({ id: 'pc', maxUnity: 1 });
+  machines.deployMachine({ id: 'pc', maxUnity: 3 });
+  const mcSent = (machines as unknown as { mcSent: Map<string, { at: number }> }).mcSent;
+  send(report({ ...who, maxUnity: 2 }, { trusted: true }));
+  assert.equal(store.machines.get('pc')!.maxUnity, 3, "still the portal's while its write is not done");
+  mcSent.get('pc')!.at -= 16 * 60_000;
+  send(report({ ...who, maxUnity: 2 }, { trusted: true }));
+  assert.equal(store.machines.get('pc')!.maxUnity, 2, 'the hand edit is taken once the write counts as done');
+  assert.equal(mcSent.has('pc'), false);
   // A warn machine is only reported, as before.
   send(report({ maxSandboxes: 4, maxUnity: 1 }, { mode: 'warn' }));
-  assert.equal(store.machines.get('pc')!.maxUnity, 3);
+  assert.equal(store.machines.get('pc')!.maxUnity, 2);
 });

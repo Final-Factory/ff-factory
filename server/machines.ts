@@ -732,7 +732,7 @@ export class MachineManager {
    * older write of its own, which a person has changed since. Once it is, a key the file shows as sent is the agreement.
    * A daemon that sends no portalSeq (an older one) is done with a key once its file shows the value.
    */
-  private mcSent = new Map<string, { seq: number; at: number; values: Map<string, unknown> }>();
+  private mcSent = new Map<string, { seq: number; at: number; values: Map<string, unknown[]> }>();
   private mcSeq = 0;
   /** w7002 review P2-1: a write not yet in the file is sent again after its 10 minutes while the machine stays connected. */
   private mcRetry = new Map<string, NodeJS.Timeout>();
@@ -752,15 +752,17 @@ export class MachineManager {
     // are still the portal's.
     let base = m.machineConfigBase;
     const sent = this.mcSent.get(m.id);
-    if (sent && Date.now() - sent.at > 15 * 60_000) this.mcSent.delete(m.id);
-    else if (sent) {
-      const done = r.portalSeq !== undefined && r.portalSeq >= sent.seq;
-      for (const [k, v] of sent.values) {
-        const shows = v === null ? r.portal[k] === undefined : samePortalValue(k, r.portal[k], v);
-        if (!shows && !done) continue;
-        if (shows) {
+    if (sent) {
+      // Any value the portal sent for a key since the last agreement may be the one the file shows: an earlier write can land
+      // and a later one fail (w7002 review 5).
+      const done = (r.portalSeq !== undefined && r.portalSeq >= sent.seq) || Date.now() - sent.at > 15 * 60_000;
+      for (const [k, vs] of sent.values) {
+        const fileOf = r.portal ?? {};
+        const i = vs.findIndex((v) => (v === null ? fileOf[k] === undefined : samePortalValue(k, fileOf[k], v)));
+        if (i < 0 && !done) continue;
+        if (i >= 0) {
           base = { ...(base ?? {}) };
-          if (v === null) delete base[k];
+          if (vs[i] === null) delete base[k];
           else base[k] = r.portal[k];
         }
         sent.values.delete(k);
@@ -813,9 +815,19 @@ export class MachineManager {
       this.mcWrites.set(m.id, { json, at: Date.now() });
       // A seq from the clock: a restarted portal's next is still above any its daemon is done with.
       const seq = (this.mcSeq = Math.max(Date.now(), this.mcSeq + 1));
-      const out = this.mcSent.get(m.id)?.values ?? new Map<string, unknown>();
-      for (const [k, v] of Object.entries(s.write)) out.set(k, v);
-      this.mcSent.set(m.id, { seq, at: Date.now(), values: out });
+      // Its 15 minutes count from the last new value, not from a resend of the same ones.
+      const was = this.mcSent.get(m.id);
+      const out = was?.values ?? new Map<string, unknown[]>();
+      let fresh = !was;
+      for (const [k, v] of Object.entries(s.write)) {
+        const vs = out.get(k) ?? [];
+        if (!vs.some((x) => JSON.stringify(x) === JSON.stringify(v))) {
+          vs.push(v);
+          fresh = true;
+        }
+        out.set(k, vs);
+      }
+      this.mcSent.set(m.id, { seq, at: fresh || !was ? Date.now() : was.at, values: out });
       this.post(m.id, { type: 'machine_config_portal', values: s.write, seq }, false);
       console.log(`machine config (w7002): ${m.id}'s file gets the portal's ${Object.keys(s.write).join(', ')}`);
     } else if (json !== '{}' && this.links.has(m.id) && !this.mcRetry.has(m.id)) {

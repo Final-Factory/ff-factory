@@ -3322,6 +3322,9 @@ export class Daemon {
         if (pending && Date.now() - pending.at > 2 * 60_000) {
           this.mcPendingWrite = undefined;
           if (pending.seq !== undefined) this.mcPortalSeq = pending.seq;
+          this.mcWriteError = 'the file changed since its check and was not trusted again within 2 minutes';
+          const r = this.machineConfigReport(false);
+          if (r) this.send({ type: 'machine_config', machineConfig: r });
         } else if (pending && again === undefined && this.mcTrust && !this.mcTrust.held && !this.stopped) {
           this.mcPendingWrite = undefined;
           this.writePortalConfig(pending.values, pending.seq, true);
@@ -6055,6 +6058,7 @@ export class Daemon {
         const values = sanitizePortalWrite(msg.values);
         const seq = typeof msg.seq === 'number' && Number.isFinite(msg.seq) ? msg.seq : undefined;
         if (values) this.writePortalConfig(values, seq);
+        else if (seq !== undefined) this.mcPortalSeq = seq;
         else log('machine config (w7002): the portal\'s values were not written: none is a portal key within its bounds');
         return;
       }
