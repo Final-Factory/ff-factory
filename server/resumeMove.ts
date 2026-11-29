@@ -19,7 +19,7 @@
  * computer that could take it has room (shared/workState.ts).
  */
 import type { WorkPriority } from '../shared/types.ts';
-import { forPriority, holdReason, lowestPriority, pickComputer, placeId, type Computer, type FirstKind, type NeedKind, type PlacementPrefs } from './placement.ts';
+import { forPriority, forWork, holdReason, lowestPriority, pickComputer, placeId, type Computer, type FirstKind, type NeedKind, type PlacementPrefs } from './placement.ts';
 
 /**
  * How long a resume waits for room on its own computer before it moves (a judgment): long enough that a turn ending there
@@ -180,7 +180,8 @@ export function moveDecision(f: MoveFacts): MoveDecision {
   }
   const candidates = f.places.filter((p) => p.id !== here && !unfit.has(p.id));
   const first = f.requests.map((r) => r.first).find(Boolean) ?? false;
-  const prefs = forPriority(f.prefs, priority);
+  // w6876: a hold that lets one of its requests through (holdReason above) does not keep pickComputer off it either.
+  const prefs = forWork(forPriority(f.prefs, priority), ids);
   // w4738: UI-heavy work does not move to a computer with one Unity slot (biscuit) while another fits: w4488's stills leg went
   // there at 15:34Z on 2026-11-17. Off an away computer (w2544) it may, when nothing else has room.
   const ui = kind === 'game' && f.requests.some((r) => r.ui);

@@ -7,7 +7,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { BenchRunners, type BenchRunnersDeps, type RunnersState } from '../machine/benchRunners.ts';
 import type { RunnerCensus } from '../machine/benchRunners.ts';
-import { OWNER_LOOK_MS, RunnerOwnership, benchHookRoot, installInstance, ownedUnits, runnerOwner } from '../machine/runnerOwner.ts';
+import { OWNER_LOOK_MS, RunnerOwnership, benchHookRoot, installInstance, ownedUnits, readInstall, runnerOwner, type Install } from '../machine/runnerOwner.ts';
 import { findRunnerUnits } from '../machine/runnerUnits.ts';
 import { RunnerEnv, envFileValues, runnerEnvOps, runnerEnvTempDir, type RunnerEnvDeps, type RunnerEnvState } from '../machine/runnerEnv.ts';
 import type { Proc } from '../machine/unity.ts';
@@ -208,8 +208,9 @@ test('w6853 (enforce): a bench turn pauses only its own instance\'s idle listene
 
 test('runnerOwner: a runner with no bench hook outside every ffu-runners folder is the main install\'s, never a second instance\'s', () => {
   const none = () => undefined;
-  const main = { workerRoot: '/home/b/ffw', platform: 'linux' as const, hookRoot: none, mainInstall: true };
-  const second = { workerRoot: '/home/b/ffw/light', platform: 'linux' as const, hookRoot: none, mainInstall: false };
+  const isWorkerRoot = (d: string) => d === '/home/b/ffw' || d === '/home/b/ffw/light';
+  const main = { workerRoot: '/home/b/ffw', platform: 'linux' as const, hookRoot: none, mainInstall: true, isWorkerRoot };
+  const second = { workerRoot: '/home/b/ffw/light', platform: 'linux' as const, hookRoot: none, mainInstall: false, isWorkerRoot };
   assert.deepEqual(runnerOwner('/home/b/ffu-runner', main), { mine: true, why: 'no bench hook, in no ffu-runners folder, and this is the computer\'s main install' });
   assert.equal(runnerOwner('/home/b/ffu-runner', second).mine, false);
   // a hookless runner in a second instance's ffu-runners stays that instance's, though it lies under the main root
@@ -217,6 +218,51 @@ test('runnerOwner: a runner with no bench hook outside every ffu-runners folder 
   assert.equal(runnerOwner('/home/b/ffw/light/ffu-runners/lt-1', second).mine, true);
   // a hook naming another root wins over the main-install rule
   assert.equal(runnerOwner('/home/b/ffu-runner', { ...main, hookRoot: () => '/home/b/ffw/light' }).mine, false);
+  // w6861 (w6860's review): a folder named ffu-runners outside every worker root is nobody's instance's: the main install's
+  assert.equal(runnerOwner('/home/b/ci/ffu-runners/x', main).mine, true);
+  assert.equal(runnerOwner('/home/b/ci/ffu-runners/x', second).mine, false);
+});
+
+test('w6861: the main-install rule fails closed: an unreadable root.json takes no hookless runner, and a later read takes it', () => {
+  const none = () => undefined;
+  let install: Install = { kind: 'unknown', why: 'root.json unreadable: ENOENT' };
+  const rule = { workerRoot: 'V:\\ffw', platform: 'win32' as const, hookRoot: none, mainInstall: () => install, isWorkerRoot: () => false };
+  const r = runnerOwner('C:\\actions-runner', rule);
+  assert.equal(r.mine, false);
+  assert.match(r.why, /this install is unknown \(root.json unreadable: ENOENT\): fails closed/);
+  // own ffu-runners, a hook and ownRunners still hold without root.json
+  assert.equal(runnerOwner('V:\\ffw\\ffu-runners\\a', rule).mine, true);
+  assert.equal(runnerOwner('C:\\ffu-runner', { ...rule, hookRoot: () => 'v:/ffw' }).mine, true);
+  assert.equal(runnerOwner('C:\\actions-runner', { ...rule, listed: ['C:\\actions-runner'] }).mine, true);
+  // enforced: left alone and said; root.json read again at the next look (the Dev Drive attached, w4672) takes it back
+  let t = 0;
+  const lines: string[] = [];
+  const o = new RunnerOwnership(rule, (l) => lines.push(l), { enforce: true, now: () => t });
+  assert.equal(o.mine('C:\\actions-runner', 'runner env'), false);
+  assert.ok(lines.some((l) => /root.json: root.json unreadable: ENOENT: taking no runner by the main-install rule until it reads \(w6861, fails closed\)/.test(l)), lines.join('\n'));
+  assert.ok(lines.some((l) => /^runner env: runner C:\\actions-runner is not this instance's .*fails closed\): left alone/.test(l)), lines.join('\n'));
+  install = { kind: 'main' };
+  assert.equal(o.mine('C:\\actions-runner', 'runner env'), false, 'cached until OWNER_LOOK_MS');
+  t += OWNER_LOOK_MS;
+  assert.equal(o.mine('C:\\actions-runner', 'runner env'), true);
+  assert.ok(lines.some((l) => /names no instance: the computer's main install/.test(l)), lines.join('\n'));
+  // warn-only: still managed while unknown
+  install = { kind: 'unknown', why: 'root.json is not JSON' };
+  const w = new RunnerOwnership(rule, () => undefined, { enforce: false });
+  assert.equal(w.mine('C:\\actions-runner'), true);
+});
+
+test('w6861: the install reading is said once at start and again only when it changes', () => {
+  const lines: string[] = [];
+  let install: Install = { kind: 'instance', name: 'light-tree' };
+  const o = new RunnerOwnership({ workerRoot: '/r', platform: 'linux', hookRoot: () => undefined, mainInstall: () => install, isWorkerRoot: () => false }, (l) => lines.push(l), { enforce: true, now: () => 0 });
+  assert.deepEqual(lines, [`runner owner: ${path.join('/r', 'root.json')} names instance light-tree: a second instance, which owns no hookless runner outside its ffu-runners (w6853)`]);
+  o.mine('/a');
+  o.mine('/b');
+  assert.equal(lines.filter((l) => l.startsWith('runner owner:')).length, 1);
+  install = { kind: 'main' };
+  o.mine('/c');
+  assert.equal(lines.filter((l) => l.startsWith('runner owner:')).length, 2);
 });
 
 test('installInstance: root.json\'s instance (BOM too); none for a main install or a missing file', () => {
@@ -227,6 +273,17 @@ test('installInstance: root.json\'s instance (BOM too); none for a main install 
     assert.equal(installInstance(dir), undefined);
     fs.writeFileSync(path.join(dir, 'root.json'), `﻿${JSON.stringify({ machineId: 'm', instance: 'light-tree' })}`);
     assert.equal(installInstance(dir), 'light-tree');
+    // w6861: readInstall tells the main install from one it cannot read
+    assert.deepEqual(readInstall(dir), { kind: 'instance', name: 'light-tree' });
+    fs.writeFileSync(path.join(dir, 'root.json'), JSON.stringify({ machineId: 'm' }));
+    assert.deepEqual(readInstall(dir), { kind: 'main' });
+    fs.writeFileSync(path.join(dir, 'root.json'), '{"machineId": ');
+    assert.deepEqual(readInstall(dir), { kind: 'unknown', why: 'root.json is not JSON' });
+    fs.writeFileSync(path.join(dir, 'root.json'), JSON.stringify({ instance: 7 }));
+    assert.equal(readInstall(dir).kind, 'unknown');
+    fs.rmSync(path.join(dir, 'root.json'));
+    assert.deepEqual(readInstall(dir), { kind: 'unknown', why: 'root.json unreadable: ENOENT' });
+    assert.equal(readInstall(undefined).kind, 'unknown');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -262,6 +319,7 @@ test('w6853 runner units: biscuit\'s ffu-runner.service (in ffw/ffu-runners) sta
     unit('ffu-runner', path.join(ff, 'ffu-runners', 'ffu-biscuit'));
     unit('ffu-runner-home', path.join(top, 'ffu-runner')); // by hand outside ffw, no hook
     unit('ffu-runner-lt', path.join(ff, 'light', 'ffu-runners', 'lt-1'));
+    fs.writeFileSync(path.join(ff, 'light', 'root.json'), JSON.stringify({ instance: 'light' })); // a worker root
     const found = findRunnerUnits(units);
     assert.equal(found.length, 3);
     const names = (enforce: boolean, workerRoot: string, mainInstall: boolean) => {
