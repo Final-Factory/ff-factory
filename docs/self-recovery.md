@@ -309,11 +309,11 @@ up to 24 hours, then said and dropped. One seen back 6 minutes after its restart
 for that temp folder, across daemon restarts too. Every action is a `runner env:` line in the daemon log; nothing here
 ever stops an agent from starting. Tests: `server/w5999RunnerEnv.test.ts`.
 
-### Each daemon changes only its own instance's runners (w6853, warn-only for now)
+### Each daemon changes only its own instance's runners (w6853, enforced since w6861)
 
 A machine can run several FF Factory instances, each with its own daemon and worker root (BEAST: Final Factory at
 `F:\ffw`, light-tree at `F:\ffw\ben-factory\worker`, left-to-solve at `F:\ffw\math-factory\worker`, lens-scout at
-`F:\ffw\lens-factory\worker`). Every daemon
+`F:\ffw\lens-factory\worker`; a demos instance at `F:\ffw\demos\audiology-demo\worker` too, w6880). Every daemon
 takes every `Runner.Listener` in the process census as its own, so on 2026-11-28 the light-tree and left-to-solve
 daemons rewrote TEMP/TMP/TMPDIR in Final Factory's runners' `.env` every minute. The runner temp folders above, the
 bench pause and its CI-leftover ends, and the Linux runner units each ask `machine/runnerOwner.ts` first. A daemon owns a
@@ -323,7 +323,7 @@ runner that:
   `scripts/bench/install_ci_runner_hook.sh`);
 - is listed in its `daemon.json` `ownRunners`; or
 - has no bench hook, lies in no instance's `ffu-runners` folder (a folder of that name counts only when its parent holds
-  a `root.json`), and the daemon is the computer's main install (`<root>/root.json` reads and names no `instance`). A
+  a `root.json` or a `daemon` folder, so a second instance mid-install keeps its own), and the daemon is the computer's main install (`<root>/root.json` reads and names no `instance`). A
   runner set up by hand outside ffw then stays the main install's with nobody at the machine, and a second instance
   (`worker.ts install --instance`) never takes it. This guess is said once per caller as
   `<caller>: runner <folder> taken as this instance's (<why>) (w6853)`.
@@ -335,10 +335,15 @@ nobody at the machine. Each reading is said once at start and again when it chan
 no instance: the computer's main install ...`, `... names instance <name>: a second instance ...`, or `runner owner:
 <root>/root.json: <why>: taking no runner by the main-install rule until it reads (w6861, fails closed)`.
 
-**Warn-only (lothsahn's lockout rule; the review in w6855):** a runner that is not the daemon's is still managed as
-before, and said once per caller as `<caller>: runner <folder> is not this instance's (<why>): would leave it alone, still
-managed (w6853, warn-only)`. A separate PR turns `enforce` on (`machine/daemon.ts`, where `RunnerOwnership` is made),
-only once no machine's log names a Final Factory runner on that list; then those lines read `... left alone (w6853)`. The
+**Enforced (w6861), after a warn-only stage (lothsahn's lockout rule; the reviews in w6855, w6860, w6879):** a runner
+that is not the daemon's is left alone, said once per caller as `<caller>: runner <folder> is not this instance's (<why>):
+left alone (w6853)`. Stage 1 (#1591) and the fail-closed rule (#1604) ran warn-only first; on 2026-11-29 BEAST's Final
+Factory daemon read `F:\ffw\root.json names no instance: the computer's main install` and named none of its runners on its
+would-leave list (w6880). Recovery with nobody at the machine: daemon.json `runnerOwnership: "warn"` (read at the daemon's
+start) manages every runner as before and only says `... would leave it alone, still managed (w6853, warn-only)`; a
+runner folder a daemon must own whatever the rule says goes in its `ownRunners`. A runner a daemon paused for a bench
+turn is continued at the turn's end even if its answer turned to no meanwhile (`machine/benchRunners.ts` walks its own
+paused list, never the owner rule). The
 answer is looked at again every 10 minutes, so a hook installed later is seen. A future hook refresh (w6847) uses the same
 check (`RunnerOwnership.mine`). Not covered: a person's hold and the load gate (`machine/loadRunners.ts`) still drain
 every runner on the machine, the runner priority (`machine/runnerPriority.ts`) only raises ffu runners to Normal, and the
