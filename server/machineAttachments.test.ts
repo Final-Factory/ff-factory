@@ -190,7 +190,7 @@ test('portal to machine: a message with attachments reaches the agent after its 
   const main = path.join(root, 'main');
   fs.mkdirSync(main);
   const { token } = mm.register({ id: 'pc', host: 'pc', purpose: 'unused', status: 'ready', repoPath: main, home: root, portalUrl: url, sandboxes: [sandboxAt(clone)] });
-  const daemon = new Daemon({ portalUrl: url, id: 'pc', token, repoPath: main, appDir: path.join(root, 'app'), claude: 'no-such-claude', maxEventsFile: null }, (i, s, o, e) => new FakeAgent(i, s, o, e), PROBES);
+  const daemon = new Daemon({ portalUrl: url, id: 'pc', token, repoPath: main, appDir: path.join(root, 'app'), claude: 'no-such-claude', pinnedClaude: 'off', maxEventsFile: null }, (i, s, o, e) => new FakeAgent(i, s, o, e), PROBES);
   t.after(async () => {
     daemon.shutdown();
     server.close();
@@ -294,7 +294,7 @@ test('portal to machine: while its daemon fetches a large attachment, the worker
   const main = path.join(root, 'main');
   fs.mkdirSync(main);
   const { token } = mm.register({ id: 'pc', host: 'pc', purpose: 'unused', status: 'ready', repoPath: main, home: root, portalUrl: url, sandboxes: [sandboxAt(clone)] });
-  const daemon = new Daemon({ portalUrl: url, id: 'pc', token, repoPath: main, appDir: path.join(root, 'app'), claude: 'no-such-claude', maxEventsFile: null }, (i, s, o, e) => new FakeAgent(i, s, o, e), PROBES);
+  const daemon = new Daemon({ portalUrl: url, id: 'pc', token, repoPath: main, appDir: path.join(root, 'app'), claude: 'no-such-claude', pinnedClaude: 'off', maxEventsFile: null }, (i, s, o, e) => new FakeAgent(i, s, o, e), PROBES);
   t.after(async () => {
     release();
     daemon.shutdown();
@@ -378,7 +378,7 @@ test('publish_attachment, end to end: a worker on a Mac publishes a save; a work
     const { token } = mm.register({ id, host: id, purpose: 'unused', status: 'ready', repoPath: main, home: path.dirname(clone), portalUrl: url, sandboxes: [sandboxAt(clone)] });
     tokens[id] = token;
     daemons[id] = new Daemon(
-      { portalUrl: url, id, token, repoPath: main, appDir: path.join(path.dirname(clone), 'app'), tempDir: path.join(path.dirname(clone), 'tmp'), claude: 'no-such-claude', maxEventsFile: null },
+      { portalUrl: url, id, token, repoPath: main, appDir: path.join(path.dirname(clone), 'app'), tempDir: path.join(path.dirname(clone), 'tmp'), claude: 'no-such-claude', pinnedClaude: 'off', maxEventsFile: null },
       (i, s, o, e) => new FakeAgent(i, s, o, e),
       PROBES,
     );
