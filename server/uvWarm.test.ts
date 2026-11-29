@@ -88,3 +88,34 @@ test('w5810: a file URL names its path with the drive first on Windows, so the r
   assert.equal(fileUrlPath('file:///home/u/ffw/evil'), '/home/u/ffw/evil');
   assert.equal(fileUrlPath('mcp-for-unity'), 'mcp-for-unity');
 });
+
+test('w7004 step 3b: the warm-up lets exactly the pinned uvx through the root check, never another uvx in the root or a worker-writable --from', async () => {
+  const ran: string[] = [];
+  const fake = async (bin: string, _args: string[], _env: NodeJS.ProcessEnv) => { ran.push(bin); return {}; };
+  const pinnedUvx = 'V:\\ffw\\tools\\uv\\uvx.exe';
+  const trust = { root: 'V:\\ffw', appDir: 'V:\\ffw\\daemon', pinnedUvx };
+  const pinned = { command: pinnedUvx, args: UVX.args };
+  assert.match(await warmUvCache(pinned.command, uvWarmRuns(pinned), 'V:/ffw/cache/uv', fake, {}, 'agents', trust) ?? '', /its package is in/);
+  assert.deepEqual(ran, [pinnedUvx]);
+  // Case and slashes do not matter on Windows.
+  assert.match(await warmUvCache('v:/FFW/tools/UV/uvx.EXE', uvWarmRuns(pinned), 'V:/ffw/cache/uv', fake, {}, 'agents', trust) ?? '', /its package is in/);
+  assert.equal(ran.length, 2);
+  ran.length = 0;
+  for (const other of ['V:\\ffw\\tools\\uv\\uvx2.exe', 'V:\\ffw\\tools\\uvx.exe', 'V:\\ffw\\claude\\uvx.exe', 'V:\\ffw\\tools\\uv\\sub\\uvx.exe', 'V:\\ffw\\tools\\uv\\uv.exe']) {
+    assert.match(await warmUvCache(other, uvWarmRuns(pinned), 'V:/ffw/cache/uv', fake, {}, 'agents', trust) ?? '', /folder workers can write/, other);
+  }
+  const evil = { command: pinnedUvx, args: ['--offline', '--from', 'file:///V:/ffw/sandboxes/slot1/evil', 'mcp-for-unity'] };
+  assert.match(await warmUvCache(evil.command, uvWarmRuns(evil), 'V:/ffw/cache/uv', fake, {}, 'agents', trust) ?? '', /V:\/ffw\/sandboxes\/slot1\/evil is in a folder workers can write/);
+  // Without the pinned uvx named, the same path is refused as before.
+  assert.match(await warmUvCache(pinnedUvx, uvWarmRuns(pinned), 'V:/ffw/cache/uv', fake, {}, 'agents', { root: trust.root, appDir: trust.appDir }) ?? '', /folder workers can write/);
+  assert.equal(ran.length, 0, 'nothing refused was run');
+});
+
+test('w7004 step 3b: every uv the daemon starts (both pruners, the agents\' server, every warm-up) asks its one pinned-uv decision', () => {
+  const src = fs.readFileSync(path.join(import.meta.dirname, '..', 'machine', 'daemon.ts'), 'utf8');
+  assert.equal(src.split('uv: () => findUv()').length, 1, "a pruner that still takes the computer's uv");
+  assert.equal(src.split('uv: () => this.pinnedUvDecision()?.uv ?? findUv()').length, 3, 'both pruners');
+  assert.equal(src.split('withPinnedUvx(').length - 1, 3, 'the server of the agents and both warm-ups');
+  for (const c of src.split('warmUvCache(').slice(1)) assert.match(c.slice(0, c.indexOf('\n')), /pinnedUvx: this\.pinnedUvDecision\(\)\?\.uvx/, 'a warm without the pinned uvx named for the root check');
+  assert.ok(src.includes('const uvDir = this.pinnedUvDecision() && path.dirname(this.pinnedUvDecision()!.uv);') && src.includes('const first = [this.slotBin, agentNodePathDir(this.cfg.root), uvDir]'), "agents' PATH: the same uv as the prune");
+});
