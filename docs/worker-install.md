@@ -149,6 +149,50 @@ lothsahn's go. Recovery with nobody at the PC: `FFW_ELEVATED_HASH=warn` in the e
 (over the portal's ssh) makes the hash check warn too. macOS and Linux have no administrator step: the installer runs
 as the account and never elevates there, and `elevatedSteps` refuses rather than start one.
 
+**The administrator step's code** (w7036): the elevated half no longer runs code or writes a log the account can change.
+Before, it ran `node.exe` and `worker.ts` from the checkout and appended to `%TEMP%\ff-worker-elevated-<tag>.log`. Now
+the elevated process is Windows PowerShell from System32, with its whole program on its own command line
+(`-EncodedCommand`, built by `scripts/worker/elevatedRoute.ts`). The program is `scripts/worker/elevate-bootstrap.ps1`
+with the launch's values written in. It is carried deflate-compressed in a short stub, so the line stays under the
+30000-character limit with a runner's long paths. It uses .NET only, because a cmdlet would load its module from a
+path the account's environment names.
+- **The folder:** it makes `<Program Files>\ffw-elevated` and then `<Program Files>\ffw-elevated\<tag>` inside it. Only
+  an administrator can create under Program Files. Both folders are owned by Administrators, with Administrators and
+  SYSTEM full control, no inherited rights, and nothing for the account.
+- **The checks:** it refuses a folder that was already there or is a link. It also refuses any rule, generic rights
+  included, that lets another account write.
+- **The copies:** it copies `node.exe` and the code (`elevatedRun.ts`, `elevatedCheck.ts`, `portalSsh.ts` and the
+  scripts the steps run: `ELEVATED_CODE`) into the folder. It refuses a source that is a link, checks each copy against
+  the SHA-256 the caller read and put on the command line, and runs node there.
+- **The environment:** node gets an allowlisted environment. It is built from the machine's variables (HKLM), minus any
+  that load code (`NODE_*`, `OPENSSL_*`, `SSL_*`, `COR_*`, `COMPLUS_*`, `DOTNET_*` and others) or name a folder. The
+  folders come from Windows APIs: SystemRoot, ProgramData, Program Files and the profile. TEMP and TMP point into the
+  protected folder. Only type-stripping and warning flags from the caller's `execArgv` are kept.
+- **The log:** `elevated.log` is the one file the account may read, and the caller reads it back with the old route's
+  log. Everything else is deleted after the run, refused or not, and the folder after a day.
+
+**Warn only** (the lockout rule): if the folder cannot be made or checked, the route before w7036 runs, with a
+`WARNING: protected elevated launch` line. The same happens when a copy's hash differs. `FFW_ELEVATED_ROUTE=enforce`
+refuses both (exit 86); making that the default is a later PR, w7049, and needs lothsahn's go.
+
+**Recovery** with nobody at the PC: set `FFW_ELEVATED_ROUTE=old` in the environment of the installer or update, over the
+portal's ssh. It runs the same node, script and arguments as before w7036, through the same `ELEVATE_PS`.
+
+**What it does not close:**
+- The elevated `powershell.exe` itself starts with an environment UAC builds from the account's `HKCU\Environment`, so a
+  `COR_PROFILER` set there loads into it. CLR settings the account can write under `HKCU\Software\Microsoft\.NETFramework`
+  may reach both elevated PowerShells the same way (a guess, not checked).
+- Under warn, any failure in the copy step falls back to the checkout's code, not only a folder that was already there.
+  An account can force that: delete or lock a source file after the installer reads it, so the copy fails. The bootstrap
+  writes the reason to the protected `elevated.log` before the checkout's code starts (w7058), and it does the same for a
+  changed copy's hash. The installer joins that log into what it shows, so the account can make the downgrade happen but
+  cannot hide it. Enforce (w7049) refuses instead.
+- The checkout is writable by the account at rest. The route closes the gap between the installer reading the code and
+  the elevated half running it, not a change made before the installer starts.
+- A process that is already elevated (an administrator's ssh update) still runs the steps itself, from its own code.
+
+macOS and Linux are unchanged: they never elevate.
+
 **Symlinks on Windows** (w596): the root's clone gets `core.symlinks false`. The daemon runs non-elevated, where
 Windows refuses to make a symlink without Developer Mode, and the game repo has one (`AGENTS.md`). Git for Windows'
 installer can set `core.symlinks true` system-wide, and a clone made elevated (`--owner` over ssh) does not get the
@@ -717,8 +761,8 @@ same steps, so a re-run of either updates what is there.
 | Python (w6923) | python-build-standalone's `install_only` build of `DAEMON_PYTHON.version` (`server/daemonPythonPin.ts`, 3.13.17 today, the version Windows pins; release 20261021), checked against the SHA-256 pinned in tools.sh for each of the four, unpacked at `<root>/daemon/python-<version>` (the folder Windows uses, already in the read fence), stamped the same way, its tarball kept in `<root>/daemon/python-package`. The daemon runs its own scripts with `<that folder>/bin/python3` when it is there (`machine/evidenceGate.ts` `trustedPython`; `FF_PYTHON` still wins), else with the `python3` on its trusted PATH, as before. It must import `ssl` and `sqlite3` and say the pinned version to be used. |
 | git 2.48+ | the computer's own (there is no portable build); offered through Homebrew on a Mac, else named with its install line. |
 | git-lfs (w6924) | git-lfs's static release build of `GIT_LFS.version` (`server/gitLfsPin.ts`, 3.8.1 today), checked against the SHA-256 pinned in tools.sh for each of the four (a zip on a Mac, a tar.gz on Linux), unpacked at `<root>/daemon/git-lfs-<version>` (given back by the read fence, `daemonReads.ts` `FENCE_READ_ALLOW`), stamped the same way, its archive kept in `<root>/daemon/git-lfs-package`. That folder goes first on the installer's PATH and on the daemon's (the LaunchAgent's or unit's PATH, on a fresh install and on every update, `unixTools.ts` `pathWithFirst`), so the daemon and its agents run it when git asks for `git-lfs`. Without it, the computer's own, offered through Homebrew on a Mac, else named as missing. |
-| uv, with uvx (w7004) | astral-sh's release build of `PINNED_UV.version` (`server/uvGhPin.ts`, 0.13.10 today), checked against the SHA-256 pinned in tools.sh for each of the four (a tar.gz each), unpacked at `<root>/daemon/uv-<version>` (`uv` and `uvx`), stamped the same way, its archive kept in `<root>/daemon/uv-package`. **Not used yet and on no PATH** (w7004 step 2): findUv, the Unity MCP's uvx and the gh shim still use the computer's own; step 3 switches them. |
-| gh (w7004) | GitHub's release build of `PINNED_GH.version` (`server/uvGhPin.ts`, 2.106.0 today), checked the same way for each of the four (a zip on a Mac, a tar.gz on Linux), unpacked at `<root>/daemon/gh-<version>` (`bin/gh`), kept in `<root>/daemon/gh-package`. Not used yet, as uv. |
+| uv, with uvx (w7004) | astral-sh's release build of `PINNED_UV.version` (`server/uvGhPin.ts`, 0.13.10 today), checked against the SHA-256 pinned in tools.sh for each of the four (a tar.gz each), unpacked at `<root>/daemon/uv-<version>` (`uv` and `uvx`), given back to reads by the read fence (`daemonReads.ts` `FENCE_READ_ALLOW`, w7004 step 3a) so the agents can run it, stamped the same way, its archive kept in `<root>/daemon/uv-package`. **The daemon runs it, and its folder is first on agents' PATH after the node** (w7004 step 3b: the Unity MCP's uvx, the cache warm-up, the prune and the agents' own `uv`, once both programs are files; see step 8a), while the gh shim still uses the computer's own. |
+| gh (w7004) | GitHub's release build of `PINNED_GH.version` (`server/uvGhPin.ts`, 2.106.0 today), checked the same way for each of the four (a zip on a Mac, a tar.gz on Linux), unpacked at `<root>/daemon/gh-<version>` (`bin/gh`), given back to reads the same way, kept in `<root>/daemon/gh-package`. Not used yet, as uv. |
 | Claude Code | the computer's own; offered (`claude.ai/install.sh`), else named as missing. |
 
 uv and gh are placed warn-only: a download that fails, a SHA that is not the pinned one or a program that says another version prints
@@ -890,10 +934,26 @@ What `worker.ts tools` does (`server/agentTools.ts` `publishAgentTools`):
 8a. Windows: puts the pinned uv 0.13.10 (`uv.exe`, `uvx.exe`) at `<root>\tools\uv` and gh 2.106.0 at `<root>\tools\gh`
    (`bin\gh.exe`, as its zip lays it out) (w7004 step 2, `server/agentUvGh.ts`, pins in `server/uvGhPin.ts`), each from the
    publisher's release zip checked against its pinned SHA-256, unpacked with Windows' `tar.exe` into a stage of this run's
-   own (`<name>-<version>.part-<time>`; stages and put-aside `.old-<time>` copies an hour old are removed), run once (`--version` must say the pinned version), labelled Low like `tools\git` and swapped in, with a stamp
-   (`tools\uv.json`, `tools\gh.json`: version, archive digest, each program's SHA-256). A copy whose stamp matches is kept
-   (`(current)`, nothing downloaded or run); one whose program changed is replaced. **Nothing uses them yet** (no PATH
-   change): findUv, the Unity MCP's uvx and the gh shim still use the computer's own, and step 3 switches them. A failure
+   own (`<name>-<version>.part-<time>`; stages and put-aside `.old-<time>` copies an hour old are removed), run once (`--version` must say the pinned version) and swapped in, with a stamp
+   (`tools\uv.json`, `tools\gh.json`: version, archive digest, the SHA-256 of every file in the copy, w7064 review). **Medium, unlike `tools\git`** (w7004
+   step 3a): `uv` and `gh` are in `MEDIUM_TOOLS` (`machine/lowIntegrity.ts`), so only the daemon and `worker.ts tools` write them,
+   and Low agents read and run them. A new copy is unpacked under `tools`, which is Medium, and inherits that: it gets no label
+   of its own. A copy whose stamp matches is kept (`(current)`, nothing downloaded or run) once `icacls <dir> /T /C` shows
+   (`labelProblem`, `readProblem` in `agentNode.ts`, as for the node) that no label lets a Low worker write it and none keeps a
+   Low agent from reading or running it; one with a file added, changed or missing, a file with another hard link, a stamp that names only the programs (every
+   copy placed before step 3a, which was Low: the daemon's Medium pass relabels it before `worker.ts tools` runs, so its labels
+   no longer show a file a worker added), or a Low label still on it, is replaced at the next update, saying why. **The daemon and the agents run the uv** (w7004 step 3b): the
+   Unity MCP server's `uvx` (the entry's command when its name is `uvx` or `uvx.exe`, same arguments and environment), the
+   warm-up of the uv caches (`warmUvCache`; its w5542 root check lets exactly `<root>\tools\uv\uvx.exe` through, never another
+   uvx in the root or a `--from` a worker can write) and the daily `uv cache prune` of both caches all run the pinned copy, and its folder goes on every agent's PATH after the node (`slotEnv`), since the agents' own `uv run` shares those caches and the prune would empty their buckets of another uv version daily; the baseline's `uv` line probes the same copy, so the drift check shows it:
+   on Windows `<root>\tools\uv\uv.exe` and `uvx.exe`, only when the stamp above matches every file there (never because the
+   folder exists), on Mac and Linux `<daemon folder>/uv-0.13.10/uv` and `uvx` when both are files (`pinnedUv` in
+   `machine/sharedCaches.ts`). They move together because `uv cache prune` of uv 0.13.10 deletes every cache bucket of uv 0.11
+   and 0.12, and theirs those of 0.13.10 (the bucket names differ): a prune by one uv version with the server run by another
+   would empty the cache the agents' `uvx --offline` needs. So the daemon decides once per start, at its first use, and logs
+   `uv: the pinned uv 0.13.10 at <path> (w7004)` or `uv: the pinned uv is not placed here yet (<why>); keeping <the computer's
+   uv or none>`; a copy placed later (an update) is used from the next start, and until then everything runs the computer's
+   uv as before (nothing fails). **The gh shim still uses the computer's gh.** A failure to place either
    prints `WARNING: Agent uv:` / `Agent gh:` and changes nothing, not the exit code either.
 9. Windows, when the install made firewall rules: reads, without admin rights, whether each player slot, the agents'
    node and ffu-server in each ffu slot (w5442) has an enabled inbound allow rule for its exact path, whether an enabled

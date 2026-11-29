@@ -2,15 +2,20 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fetchBytes, type AgentGitDeps } from './agentGit.ts';
+import { labelProblem, readProblem } from './agentNode.ts';
 import { PINNED_GH, PINNED_UV, type PinnedTarget, type PinnedTool } from './uvGhPin.ts';
 
 /**
  * The uv and gh on a Windows worker root (w7004 step 2, docs/worker-install.md "The agent tools"): `<root>\tools\uv`
  * (uv.exe, uvx.exe) and `<root>\tools\gh` (bin\gh.exe, as gh's zip lays it out), the pins in uvGhPin.ts. Placed like the agent
  * Git (agentGit.ts) and for the same reasons: `worker.ts tools` puts them there at Medium, each in a stage of this run's own,
- * checked and run once before it replaces the folder, Low-labelled so Low workers can read and run them. Nothing uses them
- * yet (no PATH change); a failure only says WARNING and returns undefined, so the install goes on as it was (lothsahn's
- * lockout rule). It writes only under the root; on C: it only runs Windows' own tar.exe and icacls.
+ * checked and run once before it replaces the folder. Only the daemon and `worker.ts tools` write them (MEDIUM_TOOLS in
+ * machine/lowIntegrity.ts, w7004 step 3a): a copy unpacked in a stage under `tools`, which is Medium, inherits Medium and is
+ * given no label, so Low workers read and run it and write none. A copy a Low worker could write (every one placed before step
+ * 3a was labelled Low) or a Low agent cannot read or run is not current: it is replaced from a fresh download (labelsProblem).
+ * Step 3b: the daemon runs the uv (the Unity MCP's uvx, its cache warm-up and the prune) from `tools\uv` once a stamp check
+ * passes (pinnedUvReady); gh is still used by nothing (no PATH change). A failure only says WARNING and returns undefined, so
+ * the install goes on as it was (lothsahn's lockout rule). It writes only under the root; on C: it only runs Windows' own tar.exe and icacls (to read labels).
  */
 
 export interface AgentUvGhDeps extends Pick<AgentGitDeps, 'exec' | 'say' | 'platform' | 'download' | 'now'> {
@@ -45,9 +50,32 @@ export const agentGhStamp = (root: string) => path.join(root, 'tools', 'gh.json'
 /** What a placement leaves: where the tool is, and whether this run put it there. */
 export type AgentUvGhResult = { dir: string; status: 'current' | 'installed' };
 
-type Stamp = { version: string; archive: string; files: Record<string, string> };
+/**
+ * `tree`: `files` holds every file of the copy, not only its programs (w7064 review). A stamp without it is from before step
+ * 3a, when the folder was Low: a worker could have added a file beside the programs (a DLL uv.exe loads), and the daemon's
+ * Medium pass, which runs before `worker.ts tools` on an update, relabels such a copy Medium, so its labels no longer show it.
+ */
+type Stamp = { version: string; archive: string; tree?: true; files: Record<string, string> };
 const sha = (file: string) => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
-const hashes = (s: Spec, dir: string): Record<string, string> => Object.fromEntries(s.exes.map((e) => [e, sha(path.join(dir, e))]));
+
+/** Every file under `dir` ('/'-separated, sorted) with its SHA-256, and those with another hard link. */
+function tree(dir: string): { files: Record<string, string>; linked: string[] } {
+  const files: Record<string, string> = {};
+  const linked: string[] = [];
+  const walk = (rel: string) => {
+    for (const e of fs.readdirSync(path.join(dir, rel), { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1))) {
+      const r = rel ? `${rel}/${e.name}` : e.name;
+      if (e.isDirectory()) walk(r);
+      else {
+        const p = path.join(dir, r);
+        files[r] = sha(p);
+        if (fs.lstatSync(p).nlink > 1) linked.push(r);
+      }
+    }
+  };
+  walk('');
+  return { files, linked };
+}
 
 /** A stage or a put-aside copy this old is a crashed run's (w7041 review N2, N3), never one in flight. */
 export const LEFTOVER_MS = 60 * 60_000;
@@ -81,19 +109,42 @@ function tidyLeftovers(tools: string, name: string, now: number): void {
 }
 
 /**
- * Whether the copy at `dir` is the pinned one, from its stamp: it names the pinned archive and every program there is the
- * stamped one; else false and why. As agentGit.ts: a Low worker writes here, so a program is never run to ask (w5717).
+ * Whether the copy at `dir` is the pinned one, from its stamp: it names the pinned archive, it is a whole-tree stamp (w7064
+ * review), and the files there are exactly the stamped ones, none with another hard link; else false and why. As agentGit.ts: a Low worker writes here, so a program is never run to ask (w5717).
  */
 function stamped(s: Spec, dir: string, stampFile: string, archive: string): { ok: boolean; why: string } {
   if (!s.exes.every((e) => fs.existsSync(path.join(dir, e)))) return { ok: false, why: 'none there' };
   try {
     const st = JSON.parse(fs.readFileSync(stampFile, 'utf8')) as Stamp;
-    const now = hashes(s, dir);
-    const same = s.exes.every((e) => st.files?.[e] === now[e]);
-    if (same && st.version === s.pin.version && st.archive === archive) return { ok: true, why: 'stamped' };
-    return { ok: false, why: same ? `a stamp of another build (${stampFile})` : `a program that is not the one stamped in ${stampFile}` };
+    if (st.version !== s.pin.version || st.archive !== archive) return { ok: false, why: `a stamp of another build (${stampFile})` };
+    if (st.tree !== true) return { ok: false, why: `a stamp from before w7004 step 3a, when a Low worker could write it (${stampFile})` };
+    const now = tree(dir);
+    const want = st.files ?? {};
+    const changed = [...new Set([...Object.keys(want), ...Object.keys(now.files)])].filter((k) => want[k] !== now.files[k]).sort();
+    if (changed.length) return { ok: false, why: `files that are not the ones stamped in ${stampFile} (${changed.slice(0, 3).join(', ')}${changed.length > 3 ? ', ...' : ''})` };
+    if (now.linked.length) return { ok: false, why: `a file with another hard link (${now.linked.slice(0, 3).join(', ')})` };
+    return { ok: true, why: 'stamped' };
   } catch {
     return { ok: false, why: `no stamp of its install (${stampFile})` };
+  }
+}
+
+/**
+ * Why a Low worker could write the copy at `dir`, or a Low agent could not read or run it, from `icacls <dir> /T /C`
+ * (agentNode.ts labelProblem and readProblem, as for the node): a copy labelled Low keeps that label, and its bytes still match
+ * its stamp. Output that cannot be read, or an icacls that fails or throws, counts against the copy: it is put there again,
+ * which needs nobody.
+ */
+async function labelsProblem(dir: string, d: AgentUvGhDeps): Promise<string | undefined> {
+  try {
+    const r = await d.exec('icacls', [dir, '/T', '/C'], { timeoutMs: 5 * 60_000 });
+    if (r.code !== 0) return `labels that could not be read (icacls ${r.code}: ${(r.stderr || r.stdout).trim().slice(-200)})`;
+    const write = labelProblem(r.stdout, dir);
+    if (write) return `labels that let a Low worker write it: ${write}`;
+    const read = readProblem(r.stdout);
+    return read && `labels that Low agents cannot read or run (${read})`;
+  } catch (e) {
+    return `labels that could not be read (${(e as Error).message})`;
   }
 }
 
@@ -115,7 +166,12 @@ async function ensure(root: string, d: AgentUvGhDeps, s: Spec): Promise<AgentUvG
   let old: string | undefined;
   try {
     tidyLeftovers(tools, s.name, run);
-    const st = stamped(s, dir, stampFile, want);
+    let st = stamped(s, dir, stampFile, want);
+    // Its bytes are the pinned ones, but who could write them is in its labels, which only a fresh copy resets.
+    if (st.ok) {
+      const bad = await labelsProblem(dir, d);
+      if (bad) st = { ok: false, why: bad };
+    }
     if (st.ok) {
       d.say(`${s.label}: ${s.pin.version} at ${dir} (current).`);
       return { dir, status: 'current' };
@@ -139,8 +195,6 @@ async function ensure(root: string, d: AgentUvGhDeps, s: Spec): Promise<AgentUvG
     const r = await d.exec(path.join(unpacked, s.exes[0]!), ['--version'], { timeoutMs: 30_000 });
     const got = r.code === 0 ? s.says(r.stdout) : undefined;
     if (got !== s.pin.version) throw new Error(`the unpacked ${s.name} says ${got ?? 'nothing'}, not ${s.pin.version}`);
-    const lab = await d.exec('icacls', [unpacked, '/setintegritylevel', '(OI)(CI)low'], { timeoutMs: 30 * 60_000 });
-    if (lab.code !== 0) d.say(`WARNING: ${s.label}: could not label ${unpacked} Low (${(lab.stderr || lab.stdout).trim().slice(-200)}); the daemon labels it at its next start.`);
     if (fs.existsSync(dir)) {
       old = path.join(tools, `${s.name}.old-${run}`);
       try {
@@ -152,10 +206,10 @@ async function ensure(root: string, d: AgentUvGhDeps, s: Spec): Promise<AgentUvG
       }
     }
     fs.renameSync(unpacked, dir);
-    fs.writeFileSync(stampFile, `${JSON.stringify({ version: s.pin.version, archive: want, files: hashes(s, dir) } satisfies Stamp)}\n`);
+    fs.writeFileSync(stampFile, `${JSON.stringify({ version: s.pin.version, archive: want, tree: true, files: tree(dir).files } satisfies Stamp)}\n`);
     fs.rmSync(stage, { recursive: true, force: true });
     if (old) fs.rmSync(old, { recursive: true, force: true });
-    d.say(`${s.label}: ${s.pin.version} placed at ${dir} (not used yet, w7004).`);
+    d.say(`${s.label}: ${s.pin.version} placed at ${dir} (${s.name === 'uv' ? 'the daemon runs it once its stamp checks, w7004 step 3b' : 'not used yet, w7004'}).`);
     return { dir, status: 'installed' };
   } catch (e) {
     // Nothing here may throw (ensureAgentUv and ensureAgentGh never do, w7047 review): what cannot be removed stays for tidyLeftovers.
@@ -188,3 +242,21 @@ export const ensureAgentUv = (root: string, d: AgentUvGhDeps): Promise<AgentUvGh
 
 /** Put the pinned gh at `<root>\tools\gh` (bin\gh.exe), unless it is there already. Windows only; never throws. */
 export const ensureAgentGh = (root: string, d: AgentUvGhDeps): Promise<AgentUvGhResult | undefined> => ensure(root, d, GH);
+
+/**
+ * Whether the uv at `<root>\tools\uv` is the pinned one right now, for the daemon to run it (w7004 step 3b, machine/sharedCaches.ts
+ * pinnedUv): the stamp check `ensure` starts from, with the archive digest it would compute (`arch` is process.arch by
+ * default), and no more. Not the label check (that runs `icacls`, and `worker.ts tools` at every install and update replaces a
+ * copy a Low worker could write): the daemon points agents at the copy only when its files are exactly the stamped ones, never
+ * just because the folder exists. Hashes every file of the copy (about the size of uv.exe and uvx.exe), so the daemon asks once
+ * per start. Never throws.
+ */
+export function pinnedUvReady(root: string, arch: string = process.arch): { ok: boolean; why: string } {
+  const asset = PINNED_UV.assets[`win32-${arch}` as PinnedTarget];
+  if (!asset) return { ok: false, why: `no pinned uv ${PINNED_UV.version} build for win32-${arch}` };
+  try {
+    return stamped(UV, agentUvDir(root), agentUvStamp(root), asset.sha256);
+  } catch (e) {
+    return { ok: false, why: `its stamp could not be checked (${(e as Error).message})` };
+  }
+}

@@ -16,6 +16,7 @@
  * is not seen; the enforcing fence refuses that (measured: w5600 on m5, w5601 on biscuit).
  */
 import path from 'node:path';
+import { SLOT_HOMES_CHILD } from '../server/claudeHome.ts';
 import { sessionTempDir } from '../server/cleanup.ts';
 import { sandboxGameDataDir } from './gameData.ts';
 import { openChildren } from './lowIntegrity.ts';
@@ -109,7 +110,8 @@ export function slotFenceWatched(i: SlotFenceWatchInput): string[] {
 /**
  * A first-level entry of a watched folder that belongs to one slot or session, or to the shared lock: neither logged nor
  * watched. `tmp`: session temps `ffa-*` and editor temps `editor-*`; `cache`: `slots` (the clones) and, with the shared
- * lock, its locked children; `gamedata`: `sandboxes`; `claude`: `projects` (the transcripts, the transcript lock's).
+ * lock, its locked children; `gamedata`: `sandboxes`; `claude`: `projects` (the transcripts, the transcript lock's) and
+ * `ff-slots` (each slot's own Claude home, w5616: claudeHome.ts SLOT_HOMES_CHILD).
  */
 export function slotOwnedTop(i: SlotFenceWatchInput): (top: string, name: string) => boolean {
   const root = path.resolve(i.root);
@@ -124,7 +126,7 @@ export function slotOwnedTop(i: SlotFenceWatchInput): (top: string, name: string
     if (t === tmp) return false;
     if (t === cache) return name === SLOTS_CHILD || lockedInCache.has(name);
     if (t === path.join(root, 'gamedata')) return name === 'sandboxes';
-    if (t === path.join(root, 'claude')) return name === 'projects';
+    if (t === path.join(root, 'claude')) return name === 'projects' || name === SLOT_HOMES_CHILD;
     return false;
   };
 }

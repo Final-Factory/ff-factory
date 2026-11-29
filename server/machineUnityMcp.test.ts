@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { McpScopes, mcpHomeStatusDir, mcpStatusDir, resolveUnityMcpServer, scopedUnityMcp } from '../machine/unityMcp.ts';
+import { McpScopes, mcpHomeStatusDir, mcpStatusDir, resolveUnityMcpServer, scopedUnityMcp, withPinnedUvx } from '../machine/unityMcp.ts';
 import { Daemon, type Probes } from '../machine/daemon.ts';
 import { DAEMON_PYTHON_FOLDER } from './daemonPythonPin.ts';
 import { realPoolDeps } from '../machine/sandboxes.ts';
@@ -226,4 +226,19 @@ test('machine unity mcp: the portal asks for it for sandbox agents on a machine;
   // w2002: no <total_tokens> countdown after every tool result; the process gets the switch
   assert.equal(inSb.env?.CLAUDE_CODE_TOTAL_TOKENS_REMINDER, 'off');
   assert.equal(buildOptions(inSb, {}).env?.CLAUDE_CODE_TOTAL_TOKENS_REMINDER, 'off');
+});
+
+test('w7004 step 3b: withPinnedUvx swaps the command of a uvx server only, keeps its args and env, and asks for the pinned copy only then', () => {
+  const pinned = { uvx: 'V:\\ffw\\tools\\uv\\uvx.exe' };
+  const server = { ...UVX, env: { A: '1' } };
+  assert.deepEqual(withPinnedUvx(server, () => pinned), { command: pinned.uvx, args: UVX.args, env: { A: '1' } });
+  assert.equal(server.command, UVX.command, 'the server given is not changed');
+  for (const command of ['uvx', '/usr/local/bin/uvx', 'C:\\Users\\u\\.local\\bin\\UVX.EXE', 'uvx.exe']) assert.equal(withPinnedUvx({ ...UVX, command }, () => pinned).command, pinned.uvx, command);
+  let asked = 0;
+  for (const command of ['uv', 'uv.exe', 'node', 'C:\\x\\uvx-wrapper.exe', 'C:\\uvx\\python.exe', 'python']) {
+    const s = { command, args: ['a'] };
+    assert.equal(withPinnedUvx(s, () => (asked++, pinned)), s, command);
+  }
+  assert.equal(asked, 0);
+  assert.equal(withPinnedUvx(UVX, () => undefined), UVX, "no pinned uv yet: the computer's uvx stays");
 });

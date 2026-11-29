@@ -174,6 +174,21 @@ export function scopedUnityMcp(server: StdioServer, appDir: string, place: strin
 }
 
 /**
+ * w7004 step 3b: the server with the pinned uvx (sharedCaches.ts pinnedUv) as its command, when its command is a `uvx` or
+ * `uvx.exe` (whatever folder it is in, as uvWarmRuns reads it): same args, same env. Any other server is returned as it is.
+ * `pick` is asked only for a uvx server, and is the daemon's one decision for the process (machine/daemon.ts
+ * pinnedUvDecision): the Unity MCP's uvx, the warm-up of its cache and the prune must be one uv, since 0.13.10's
+ * `uv cache prune` deletes the buckets of uv 0.11 and 0.12, and theirs those of 0.13.10. With no pinned uvx yet the computer's
+ * stays, as before.
+ */
+export function withPinnedUvx<S extends StdioServer>(server: S, pick: () => { uvx: string } | undefined): S {
+  const name = path.win32.basename(server.command).toLowerCase();
+  if (name !== 'uvx' && name !== 'uvx.exe') return server;
+  const pinned = pick();
+  return pinned ? { ...server, command: pinned.uvx } : server;
+}
+
+/**
  * The scoped server's UV_PYTHON (scopedUnityMcp above), empty off Windows or before the daemon's Python is installed. The
  * uv cache warm-up (sharedCaches.ts warmUvCache) runs with it too: the server runs `uvx --offline`, so a cache filled for
  * another interpreter has none of its packages. #1641 pinned only the server, the warm-up's offline check passed for the

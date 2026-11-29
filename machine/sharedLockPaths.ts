@@ -6,7 +6,9 @@
  *
  * Locked: the seeds of the cloned tool caches (machine/slotCaches.ts SLOT_CACHE_TOOLS, checked equal by its test), `players`
  * (the broker installs, the daemon launches) and `seed` (the Library seed, written by `worker.ts install`). In `tools`, the
- * folders Windows already keeps Medium (lowIntegrity.ts MEDIUM_TOOLS): node, low and unity-low. Workers still write
+ * folders Windows already keeps Medium (lowIntegrity.ts MEDIUM_TOOLS): node, low, unity-low, uv and gh. The last two are
+ * placed in `tools` on Windows only; on Mac and Linux they are paths that do not exist, which neither fence minds (Seatbelt
+ * matches paths, and Landlock only skips the names it is given). Workers still write
  * cache/slots, cache/uv-tools, cache/uv-bin, cache/cargo, cache/xdg and the other tools children.
  *
  * A folder on the way to a locked one (cache, cache/nuget, tools) is not locked, but its own entries are: a worker could
@@ -21,7 +23,7 @@ import { isLink } from '../server/fsLink.ts';
 /** The seeds of the cloned caches, under `<root>/cache` ('/'-separated). */
 export const SHARED_SEED_DIRS = ['uv', 'pip', 'npm', 'nuget/packages', 'upm', 'dotnet', 'ms-playwright'] as const;
 /** The tools children the lock keeps from workers on every OS (lowIntegrity.ts MEDIUM_TOOLS, checked equal by its test). */
-export const SHARED_LOCK_TOOLS = ['node', 'low', 'unity-low'] as const;
+export const SHARED_LOCK_TOOLS = ['node', 'low', 'unity-low', 'uv', 'gh'] as const;
 /**
  * The cache children workers write under the lock (machine/sharedCaches.ts workerToolCacheEnv, workerUvToolDir and the
  * rest; slotCaches.ts slotCacheDir). On Windows `cache` turns Medium, so a missing one could no longer be made by a worker:
@@ -41,7 +43,7 @@ export function sharedLockPaths(root: string, withTools = true): string[] {
 
 /**
  * The folders on the way to the locked paths (not the root), each with the names of its entries that are locked or on the
- * way: `cache` -> uv, pip, npm, nuget, upm, dotnet, ms-playwright; `cache/nuget` -> packages; `tools` -> node, low, unity-low.
+ * way: `cache` -> uv, pip, npm, nuget, upm, dotnet, ms-playwright; `cache/nuget` -> packages; `tools` -> node, low, unity-low, uv, gh.
  */
 export function sharedLockParents(withTools = true): Map<string, Set<string>> {
   const out = new Map<string, Set<string>>();

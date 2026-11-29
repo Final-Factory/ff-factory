@@ -237,7 +237,7 @@ export function lowTargets(i: LowTargetsInput): LowTargets & { medium: string[];
 /**
  * w5615: the shared lock's part of lowTargets (LowTargetsInput.sharedLock): moves its folders between `dirs` and `medium`
  * and answers the ones labelLow labels all of (`trees`). Only folders under a worker child the fence labels (`dirs`).
- * tools is left to lowTargets' own rule above: it already keeps node, low and unity-low Medium.
+ * tools is left to lowTargets' own rule above: it already keeps node, low, unity-low, uv and gh Medium.
  */
 function sharedLockLabels(i: LowTargetsInput, dirs: string[], medium: string[]): { trees: string[]; guard: string[] } {
   const exists = i.exists ?? fs.existsSync;
@@ -304,8 +304,11 @@ function sharedLockLabels(i: LowTargetsInput, dirs: string[], medium: string[]):
   return { trees: locked, guard };
 }
 
-/** The children of `<root>/tools` only the daemon and `worker.ts tools` write, kept Medium (w5717 node; w5838 the rest). */
-export const MEDIUM_TOOLS = ['node', 'low', 'unity-low'];
+/**
+ * The children of `<root>/tools` only the daemon and `worker.ts tools` write, kept Medium (w5717 node; w5838 the rest; w7004 the
+ * placed uv and gh, which Low agents read and run: server/agentUvGh.ts).
+ */
+export const MEDIUM_TOOLS = ['node', 'low', 'unity-low', 'uv', 'gh'];
 
 /**
  * w6101: `<root>/tools/shims`, the Windows shims folder from w5838 until the move to `<root>/tools-medium/shims`. Out of
@@ -313,8 +316,14 @@ export const MEDIUM_TOOLS = ['node', 'low', 'unity-low'];
  * PATH. The daemon removes it once none does (dropOldToolsShims); `tools` is Medium, so no Low worker makes it again.
  */
 export const OLD_TOOLS_SHIMS = 'shims';
-/** A tools child the fence keeps Medium: MEDIUM_TOOLS, and the old shims folder while it is there (w6101). */
-const keptMediumTool = (name: string) => MEDIUM_TOOLS.includes(name.toLowerCase()) || name.toLowerCase() === OLD_TOOLS_SHIMS;
+/**
+ * w7004: the stages and put-aside copies of the placed uv and gh (server/agentUvGh.ts, `uv-<version>.part-<ts>`,
+ * `gh.old-<ts>`), left out of the walk: one it labelled Low mid-placement would carry that label into `tools\uv` with the
+ * rename. Left alone, they inherit Medium from `tools`.
+ */
+const UV_GH_PASSING = /^(?:uv|gh)(?:-\d[\w.]*\.part(?:-\d+)?|\.old-\d+)$/i;
+/** A tools child the fence keeps Medium: MEDIUM_TOOLS, uv's and gh's stages (w7004), and the old shims folder while it is there (w6101). */
+const keptMediumTool = (name: string) => MEDIUM_TOOLS.includes(name.toLowerCase()) || name.toLowerCase() === OLD_TOOLS_SHIMS || UV_GH_PASSING.test(name);
 
 /**
  * Where the daemon wrote the workers' shims on Windows from w5838 (a Medium folder, not the Low slots mailbox) until w6101
