@@ -241,8 +241,8 @@ work is a desync, a crash or a hang is filed **urgent** by itself (`server/failu
   orchestrator (the message endpoint) with the question quoted; it records them on the request with `update_work`, in your
   turn, as it would if you had typed them; the card goes once it has. No new endpoint, no new power. The sidebar's
   "Needs you" list and the phone's bell count the decisions on you, one item each (`decisionsOn`, w1356; w1228 made them
-  one item, "6 requests wait on you", which opened the top of the tab): a click opens this tab scrolled to that request's
-  card, its Approve / Decline or answer box in view (`focusWait`, `WaitingTab`). The tab lists every such decision
+  one item, "6 requests wait on you", which opened the top of the tab): a click opens that card in the Waiting on you list
+  (w6825, "What people see"; before it, this tab scrolled to the card: `focusWait`, `WaitingTab`). The tab lists every such decision
   whatever the request is doing meanwhile: a worker mid-turn on a request makes its live state Working, which `workLive`
   checks first, so the first tab left out a question the sidebar counted (w1356, measured: 10 counted, 8 cards). The
   Dispatcher row opens this tab while any wait, and the Requests tab opens with a "Go through them" link. In the list,
@@ -1006,6 +1006,25 @@ Ben's goal (2026-09-29) is that the ledger shows all dev work. Besides people's 
   - **Every item shows its request number, on a phone too** (w2143). A row's number has a column of its own above its age
     (it used to end the one-line state, which a phone cut off); a waiting card names it in its info line, linked to the
     request (`#/dispatcher/<id>`).
+- **Waiting on you** (w6825, layout B of report r228; Ben: "the intake more front and center in the experience instead of me
+  having to click dispatcher -> waiting on input"): everything a person can act on, as one list in one order
+  (`shared/waiting.ts` `onYou`, worked out once per state by `OnYouProvider` in `web/src/attention.tsx`): permission
+  prompts, then standing agents' requests for a worker, then requests that hold up a worker, then the rest, oldest first
+  inside each. Your orchestrator's own questions and a worker's declared `[needs you]` wait are in it; `[for you]` messages
+  are not (they stay in the bubble over the reply box).
+  - **Where it shows.** On a window 1280 px or wider the orchestrator page's right panel is the list, with no click
+    (`WaitingPanel`); another page (Dispatcher, a computer, an agent) takes the panel and its Close returns to the list.
+    Between 861 and 1279 px a "N waiting on you" button in the chat's header opens it as a page (`#/waiting`); on a phone
+    the bell does, full screen.
+  - **One open card.** Permission prompts sit on top in full. Every other item is a folded row (its question in two lines,
+    what it is, how long it has waited, a "A worker waits" chip), with no answer buttons on it: a mis-click would be sent
+    as the person's message. One card is open in full, the same card the tab shows; answering it leaves a one-line receipt
+    ("You answered: ...", kept 15 minutes) and opens the next. A click sends exactly what the same click on the tab sends
+    (`e2e/waitingPanel.spec.ts`).
+  - **One count.** The panel's header, the sidebar's Needs you block (the list's first four rows, then "N more"), the
+    Waiting on input tab's "Waiting on you" section, the phone's bell, the header button and the browser title ("(N)
+    FF Factory") all read the same list. The tab stays the view of everyone's waits; the panel links to it and lists waits
+    on someone else in a line (rows when nothing waits on you).
 - **`list_work`**: `source: intake | discord | ffbox | people`, `status: needs_human`; one request shows its source,
   triage, approval, design question and delivery.
 - **The heartbeat**: an Intake line with what needs a human, design questions for that person, FFBox branches to
