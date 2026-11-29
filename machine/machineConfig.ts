@@ -41,10 +41,12 @@ export function readMachineConfigReport(o: {
   const file = o.file ?? machineConfigPath(o.platform ?? process.platform, o.env ?? process.env, o.home);
   const daemon = o.daemon ?? rawDaemonJson(o.configFile);
   const mode = machineConfigMode(daemon.machineConfig);
-  // A file changed since its check (another stamp) is not checked yet: its owner may be another now.
-  const checked = o.trust && o.trust.stamp === machineConfigStamp(file) ? o.trust : undefined;
+  // A file changed since its check (another stamp, before or after this read) is not checked yet: its owner may be another.
+  const before = machineConfigStamp(file);
+  const report = readReport(file, daemon, o);
+  const checked = o.trust && o.trust.stamp === before && before === machineConfigStamp(file) ? o.trust : undefined;
   const trust = mode === 'warn' ? {} : checked ? (checked.held ? { held: checked.held } : { trusted: true as const }) : { held: 'not checked yet' };
-  return { ...readReport(file, daemon, o), mode, ...trust };
+  return { ...report, mode, ...trust };
 }
 
 function readReport(file: string, daemon: Record<string, unknown>, o: { root?: string; home: string }): MachineConfigReport {
@@ -61,8 +63,9 @@ function readReport(file: string, daemon: Record<string, unknown>, o: { root?: s
 /** w7002: the file as it is now (its size, change time and inode), or "missing": a trust check holds for one stamp only. */
 export function machineConfigStamp(file: string): string {
   try {
-    const s = fs.statSync(file);
-    return `${s.size}:${s.mtimeMs}:${s.ctimeMs}:${s.ino}`;
+    // bigint: an NTFS file id is past a Number's exact integers (measured on BEAST's F:, w7002 review N3).
+    const s = fs.statSync(file, { bigint: true });
+    return `${s.size}:${s.mtimeNs}:${s.ctimeNs}:${s.ino}`;
   } catch {
     return 'missing';
   }
@@ -71,9 +74,20 @@ export function machineConfigStamp(file: string): string {
 /**
  * w7002: whether an enforcing daemon may have the portal act on its file, as an enforcing update would act on it
  * (convergeDaemonConfig with the owner check): `held` says why not. Warn, or no file: nothing is held. The owner check
- * runs PowerShell on Windows, so the daemon runs this once after it starts, never in its hello.
+ * runs PowerShell on Windows, so the daemon runs this once after it starts, never in its hello. `retry`: the owner could
+ * not be read (PowerShell slow or failing), so the verdict is not one to keep (w7002 review S5).
  */
-export async function machineConfigTrust(o: { configFile?: string; daemon?: Record<string, unknown>; id: string; home: string; platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; file?: string }): Promise<{ held?: string; stamp: string }> {
+export async function machineConfigTrust(o: {
+  configFile?: string;
+  daemon?: Record<string, unknown>;
+  id: string;
+  home: string;
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
+  file?: string;
+  /** Tests: the owner check (machineConfigOwnerProblem). */
+  ownerCheck?: (file: string, platform: NodeJS.Platform) => Promise<string | undefined>;
+}): Promise<{ held?: string; stamp: string; retry?: true }> {
   const platform = o.platform ?? process.platform;
   const file = o.file ?? machineConfigPath(platform, o.env ?? process.env, o.home);
   const daemon = o.daemon ?? rawDaemonJson(o.configFile);
@@ -85,13 +99,14 @@ export async function machineConfigTrust(o: { configFile?: string; daemon?: Reco
   let ownerProblem: string | undefined;
   if (read.state === 'read' && daemon[fence.key] === fence.want) {
     try {
-      ownerProblem = await machineConfigOwnerProblem(file, { platform });
+      ownerProblem = await (o.ownerCheck ?? ((f, p) => machineConfigOwnerProblem(f, { platform: p })))(file, platform);
     } catch (e) {
-      ownerProblem = `its owner could not be read (${(e as Error).message.split(/\r?\n/)[0]})`;
+      ownerProblem = `${OWNER_UNREAD} (${(e as Error).message.split(/\r?\n/)[0]})`;
     }
   }
   const held = convergeDaemonConfig({ daemon, id: o.id, platform, read, ownerProblem }).held;
-  return held ? { held, stamp } : { stamp };
+  if (!held) return { stamp };
+  return held.includes(OWNER_UNREAD) ? { held, stamp, retry: true } : { held, stamp };
 }
 
 // ---------------------------------------------------------------- enforce stage (w6949): the installer's and updater's IO
@@ -104,6 +119,9 @@ export function readMachineConfigFile(file: string): MachineConfigRead {
     return (e as NodeJS.ErrnoException).code === 'ENOENT' ? { state: 'missing' } : { state: 'unreadable', reason: (e as Error).message };
   }
 }
+
+/** How an owner check that could not run begins its reason (machineConfigTrust retries it). */
+export const OWNER_UNREAD = 'its owner could not be read';
 
 /** Owners a file of the config may have on Windows besides the daemon's own account: Administrators and SYSTEM. */
 export const TRUSTED_OWNER_SIDS = ['S-1-5-32-544', 'S-1-5-18'] as const;
@@ -125,7 +143,7 @@ export async function machineConfigOwnerProblem(file: string, o: { platform?: No
     try {
       out = (await execFileP('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { timeout: 60_000, windowsHide: true })).stdout;
     } catch (e) {
-      return `its owner could not be read (${(e as Error).message.split(/\r?\n/)[0]})`;
+      return `${OWNER_UNREAD} (${(e as Error).message.split(/\r?\n/)[0]})`;
     }
     return windowsOwnerProblem(out, o.trustedSids);
   }

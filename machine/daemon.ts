@@ -3122,19 +3122,32 @@ export class Daemon {
   /** w7002: the last trust check of the machine config file (machineConfigTrust), and whether one runs. */
   private mcTrust?: { held?: string; stamp: string };
   private mcTrustRunning = false;
+  /** Owner checks in a row that could not run (w7002 review S5): the next one waits 1, 2, 4 ... up to 30 minutes. */
+  private mcTrustFailures = 0;
 
   private checkMachineConfigTrust() {
     if (this.mcTrustRunning) return;
     this.mcTrustRunning = true;
+    let again: number | undefined;
     void machineConfigTrust({ configFile: this.cfg.configFile, id: this.cfg.id, home: HOME })
       .then((t) => {
         this.mcTrust = t;
+        this.mcTrustFailures = t.retry ? this.mcTrustFailures + 1 : 0;
         const r = this.machineConfigReport(false);
         if (r) this.send({ type: 'machine_config', machineConfig: r });
+        // A slow or failing owner check is not a verdict to keep; a file changed during the check is checked again.
+        if (t.retry) again = Math.min(60_000 * 2 ** (this.mcTrustFailures - 1), 30 * 60_000);
+        else if (r?.held === 'not checked yet') again = 5_000;
       })
       .catch((e) => log(`machine config (w7002): the trust check failed: ${(e as Error).message}`))
       .finally(() => {
         this.mcTrustRunning = false;
+        if (again !== undefined) {
+          setTimeout(() => {
+            this.mcTrust = undefined;
+            this.checkMachineConfigTrust();
+          }, again).unref();
+        }
       });
   }
 

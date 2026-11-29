@@ -1,6 +1,6 @@
 import { noteBench, recentPlayers, type PlayerSeen } from './crashHolds.ts';
 import { sanitizeBaseline } from '../shared/machineBaseline.ts';
-import { sanitizeMachineConfigReport } from '../shared/machineConfig.ts';
+import { SANDBOX_LIMIT_BOUNDS, sanitizeMachineConfigReport, storedMachineDir } from '../shared/machineConfig.ts';
 import { MACHINE_ID, dropStagedToken, enrolledMachines, issueMachineToken, machineTokensFile, promoteStagedToken, readMachineTokens, revokeMachineToken, stageMachineToken, stagedKey, tokenSha } from './machineTokens.ts';
 import { JoinCodes, checkJoinLimits, joinRefusal, machineJoinsFile, type JoinLimits } from './machineJoin.ts';
 import fs from 'node:fs';
@@ -25,7 +25,6 @@ import type { PortalPinStatus } from '../machine/portalPin.ts';
 import { branchProblem, normalizePurpose, slugify } from './sandboxes.ts';
 import { gameSandboxes, lightFolders } from '../shared/sandboxKind.ts';
 import { lightName } from '../machine/lightFolders.ts';
-import { winDir } from './machineDeployWin.ts';
 import type { DaemonExtras, DeployOptions, DeployResult, MachineDirs } from './machineDeploy.ts';
 import { openPr } from './gitStatus.ts';
 import { ownersOf, resumableSessions, type SessionOwner } from './resumable.ts';
@@ -364,7 +363,9 @@ export function limitOptions(opts: SandboxLimits, prev: SandboxLimits | undefine
     if (v !== undefined && (!Number.isInteger(v) || v < min || v > max)) throw new Error(`${k} must be a whole number from ${min} to ${max}`);
     return v;
   };
-  const out = { maxSandboxes: pick('maxSandboxes', 1, 8), maxAgentsPerSandbox: pick('maxAgentsPerSandbox', 1, 8), maxUnity: pick('maxUnity', 0, 8), diskWarnGB: pick('diskWarnGB', 1, 10_000), diskCriticalGB: pick('diskCriticalGB', 1, 10_000), maxSandboxAgents: pick('maxSandboxAgents', 1, 16) };
+  // The bounds are shared with the machine config's (w7002, shared/machineConfig.ts SANDBOX_LIMIT_BOUNDS).
+  const b = SANDBOX_LIMIT_BOUNDS;
+  const out = { maxSandboxes: pick('maxSandboxes', ...b.maxSandboxes), maxAgentsPerSandbox: pick('maxAgentsPerSandbox', ...b.maxAgentsPerSandbox), maxUnity: pick('maxUnity', ...b.maxUnity), diskWarnGB: pick('diskWarnGB', ...b.diskWarnGB), diskCriticalGB: pick('diskCriticalGB', ...b.diskCriticalGB), maxSandboxAgents: pick('maxSandboxAgents', ...b.maxSandboxAgents) };
   if (out.diskWarnGB !== undefined && out.diskCriticalGB !== undefined && out.diskCriticalGB > out.diskWarnGB) throw new Error('disk_critical_gb must not be above disk_warn_gb');
   return out;
 }
@@ -3884,11 +3885,8 @@ export function daemonLogPath(platform: MachinePlatform | undefined, appDir?: st
  * Throws unless absolute. Exported for tests.
  */
 export function machineDir(p: string | undefined, what: string): string | undefined {
-  const t = p?.trim();
-  if (!t) return undefined;
-  if (/^[a-zA-Z]:[\\/]/.test(t)) return winDir(t);
-  if (t.startsWith('/')) return t.replace(/(?<=.)\/+$/, '');
-  throw new Error(`${what} "${t}" must be an absolute path (/Users/... on a Mac, D:\\... on Windows)`);
+  // Shared with the machine config's bounds (w7002), so the file's folders are checked and stored alike.
+  return storedMachineDir(p, what);
 }
 
 /**
