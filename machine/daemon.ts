@@ -1259,7 +1259,7 @@ export class Daemon {
           return { pid: c.u.pid, sandbox: c.place.id, ...(run?.session ? { session: run.session } : {}), ...(run?.priority ? { startPriority: run.priority } : {}) };
         });
       },
-      exemptSandbox: (id, holder, buildSession, startPriority) => benchBuildExempt(this.benchMarks, this.placedIn(id), holder, buildSession, startPriority),
+      exemptSandbox: (id, holder, buildSession, startPriority, ranked) => benchBuildExempt(this.benchMarks, this.placedIn(id), holder, buildSession, startPriority, ranked),
       outranksHolder: (sandbox, holder, session) => benchOutranks(this.benchMarks, [...(sandbox ? this.placedIn(sandbox) : []), session], holder),
       stopBuild: (pid, _sandbox, why) => this.reaper.endBatch(pid, why),
       lowerBuild: (pid, procs) => {

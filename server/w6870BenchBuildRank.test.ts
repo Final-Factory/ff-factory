@@ -24,7 +24,7 @@ function holder(over: Partial<Holder> = {}): Holder {
   return { ticket: 't00000700', mode: 'exclusive', what: 'timed fps A', pid: 900, host: 'lothdesktop', sandbox: 'slot1', session: 'sTimed', requests: ['w7000'], granted: { at: 'x', ts: T0 / 1000 }, maxMin: 60, ownerPid: 800, until: T0 + 30 * 60_000, ...over };
 }
 
-async function turnStops(builds: TurnBuild[], marks: Record<string, BenchPriority>, h: Holder = holder()) {
+async function turnStops(builds: TurnBuild[], marks: Record<string, BenchPriority>, h: Holder = holder(), lowered: number[] = []) {
   const s = { builds, stopped: [] as number[] };
   const d: BenchTurnDeps = {
     holder: () => h,
@@ -37,7 +37,11 @@ async function turnStops(builds: TurnBuild[], marks: Record<string, BenchPriorit
     closePlayer: async () => 'asked',
     builds: () => s.builds,
     // the daemon's own wiring (machine/daemon.ts)
-    exemptSandbox: (_id, hs, buildSession, startPriority) => benchBuildExempt(marks, [], hs, buildSession, startPriority),
+    exemptSandbox: (_id, hs, buildSession, startPriority, ranked) => benchBuildExempt(marks, [], hs, buildSession, startPriority, ranked),
+    lowerBuild: (pid) => {
+      lowered.push(pid);
+      return 'dropped to idle';
+    },
     stopBuild: async (pid) => {
       s.stopped.push(pid);
       s.builds = s.builds.filter((b) => b.pid !== pid);
@@ -126,4 +130,26 @@ test('w6870: the arbiter records the session priority in the grant (a waiting pa
   assert.deepEqual(runs.find((r) => r.pid === 4101), { pid: 4101, session: 'sUrgent', priority: 'urgent' });
   const procs = [{ pid: 4101, ppid: 1, cmd: 'unity-slot run' }, { pid: 4200, ppid: 4101, cmd: 'Unity -batchmode' }];
   assert.deepEqual(new UnityReaper({} as ReaperDeps).runAbove({ ppid: 4101 }, procs, runs), { pid: 4101, session: 'sUrgent', priority: 'urgent' });
+});
+
+test("w6870 (w6884): a person's turn and a turn with no worker session are ranked by nobody: a build's start priority and a held pair leg's raise spare nothing there; the nightly still is", async () => {
+  const marks = {
+    sWorker: mark('low'), // started for urgent w6778, its worker now marked low
+    sHeld: mark('low', { pair: pair('held', 'low', '2026-11-28T20:00:00Z') }),
+    sNightly: mark('low', { exempt: 'nightly' }),
+  };
+  const builds = (): TurnBuild[] => [
+    { pid: 801, sandbox: 'slot3', session: 'sWorker', startPriority: 'urgent' },
+    { pid: 802, sandbox: 'slot4', session: 'sHeld' },
+    { pid: 803, sandbox: 'slot5', session: 'sNightly' },
+  ];
+  const lowered: number[] = [];
+  const person = holder({ session: undefined, requests: [], person: { who: 'lothsahn', ends: 'when lothsahn quits the game' } });
+  assert.deepEqual(await turnStops(builds(), marks, person, lowered), [], "a person's turn never ends a build (w1894)");
+  assert.deepEqual(lowered.sort(), [801, 802], 'both drop to idle while a person plays; the nightly does not');
+  assert.deepEqual(await turnStops(builds(), marks, holder({ session: undefined, requests: [] })), [801, 802], 'a session-less timed run stops both');
+  // a worker's turn still counts both (the tests above), and the pure function says the same
+  assert.equal(benchBuildExempt(marks, [], undefined, 'sWorker', 'urgent', false), false);
+  assert.equal(benchBuildExempt(marks, [], undefined, 'sHeld', undefined, false), false);
+  assert.equal(benchBuildExempt(marks, [], undefined, 'sNightly', undefined, false), true);
 });
