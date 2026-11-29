@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
-import { agentClaudeEnv, carrySettings, carryTranscript, claudeDirs, claudeJsonFiles, claudeLoginFiles, fencedLoginFiles, LEGACY_VAR, legacyProjectsDirs, loginClaudeEnv, MEDIUM_VAR, mediumPluginClaudeEnv, moveClaudeHome, pluginClaudeEnv, pluginsReady, WORKER_VAR, withoutLoginPaths } from './claudeHome.ts';
+import { agentClaudeEnv, carrySettings, carryTranscript, claudeDirs, claudeJsonFiles, claudeLoginFiles, ensureSlotHome, fencedLoginFiles, LEGACY_VAR, legacyProjectsDirs, loginClaudeEnv, MEDIUM_VAR, mediumPluginClaudeEnv, moveClaudeHome, pluginClaudeEnv, pluginsReady, SLOT_HOME_VAR, slotClaudeDir, slotHomeMode, slotHomeReady, slotHomesIn, startSlotHomes, WORKER_VAR, withoutLoginPaths } from './claudeHome.ts';
 import { buildOptions, type LaunchSpec } from './launch.ts';
 import { cliTranscriptPath } from './cliTranscript.ts';
 import { resolveUnityMcpServer } from '../machine/unityMcp.ts';
@@ -283,4 +283,253 @@ test("w5559: the fences close the machine's login files but never the workers' o
   assert.equal(env[WORKER_VAR], w.dir);
   assert.deepEqual(fencedLoginFiles(env, w.home), [path.join(w.legacy, '.credentials.json'), path.join(env[MEDIUM_VAR]!, '.credentials.json')]);
   assert.deepEqual(fencedLoginFiles({}, w.home), [path.join(w.legacy, '.credentials.json')]);
+});
+
+// w5616: each sandbox slot's own Claude Code home, <worker home>/ff-slots/<slot>, whose `projects` links to the shared one's.
+const LINKS = process.platform === 'win32' && 'slot homes are macOS and Linux only (a symlink needs a privilege on Windows)';
+
+/** plugins/installed_plugins.json as the tools publish leaves it: each plugin at `version`, its install folder with skills. */
+function installPluginsAt(dir: string, versions: Record<string, string> = { 'ff-agents': '1.0.0', 'ff-speckit': '2.0.0' }) {
+  const plugins: Record<string, unknown[]> = {};
+  for (const [name, version] of Object.entries(versions)) {
+    const installPath = path.join(dir, 'plugins', 'cache', 'final-factory-agents', name, version);
+    fs.mkdirSync(path.join(installPath, 'skills'), { recursive: true });
+    plugins[`${name}@final-factory-agents`] = [{ scope: 'user', version, installPath }];
+  }
+  fs.mkdirSync(path.join(dir, 'plugins'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'plugins', 'installed_plugins.json'), JSON.stringify({ version: 2, plugins }));
+}
+
+test('slotClaudeDir names <worker home>/ff-slots/<slot> for a folder-name id and nothing else', () => {
+  assert.equal(slotClaudeDir('/r/claude', 'slot1'), path.join('/r/claude', 'ff-slots', 'slot1'));
+  assert.equal(slotClaudeDir('/r/claude', 'agent-work_2.b'), path.join('/r/claude', 'ff-slots', 'agent-work_2.b'));
+  for (const bad of ['..', '.', 'a/b', 'a\\b', '', '.x', '-x', 'x'.repeat(65)]) assert.equal(slotClaudeDir('/r/claude', bad), undefined, JSON.stringify(bad));
+});
+
+test('slotHomeMode keeps warn and on; anything else is off', () => {
+  assert.equal(slotHomeMode('warn'), 'warn');
+  assert.equal(slotHomeMode('on'), 'on');
+  for (const v of [undefined, null, 'off', 'yes', 'ON', true, 1]) assert.equal(slotHomeMode(v), 'off', String(v));
+});
+
+test("ensureSlotHome makes the slot's home with a relative projects link to the shared one and the legacy settings.json carried", { skip: LINKS }, () => {
+  const w = world();
+  fs.writeFileSync(path.join(w.legacy, 'settings.json'), JSON.stringify({ model: 'opus', enabledPlugins: { 'hh@x': true }, extraKnownMarketplaces: { m: {} }, permissions: { allow: ['Bash'] } }));
+  const made = ensureSlotHome(w.dir, 'slot1', w.legacy);
+  const dir = path.join(w.dir, 'ff-slots', 'slot1');
+  assert.equal(made?.dir, dir);
+  assert.equal(made?.did[0], 'made');
+  assert.ok(made?.did.some((d) => /^settings\.json carried \(model, permissions\)$/.test(d)), made?.did.join(' | '));
+  assert.ok(made?.did.includes('projects linked to the shared transcripts'));
+  const link = path.join(dir, 'projects');
+  assert.ok(fs.lstatSync(link).isSymbolicLink());
+  const target = fs.readlinkSync(link);
+  assert.ok(!path.isAbsolute(target), `relative: ${target}`);
+  assert.equal(fs.realpathSync(link), fs.realpathSync(path.join(w.dir, 'projects')), 'the shared projects was made and is what the link leads to');
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, 'settings.json'), 'utf8')), { model: 'opus', permissions: { allow: ['Bash'] } });
+});
+
+test('ensureSlotHome replaces an empty projects folder with the link, and sets a non-empty one aside with its files', { skip: LINKS }, () => {
+  const w = world();
+  const dir = path.join(w.dir, 'ff-slots', 'slot1');
+  fs.mkdirSync(path.join(dir, 'projects'), { recursive: true });
+  assert.deepEqual(ensureSlotHome(w.dir, 'slot1', undefined)?.did, ['projects linked to the shared transcripts'], 'an empty folder is just replaced');
+  assert.ok(fs.lstatSync(path.join(dir, 'projects')).isSymbolicLink());
+  assert.deepEqual(fs.readdirSync(dir).sort(), ['projects']);
+
+  // a worker swaps the link for a folder holding a transcript
+  fs.unlinkSync(path.join(dir, 'projects'));
+  fs.mkdirSync(path.join(dir, 'projects', 'p1'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'projects', 'p1', 'a.jsonl'), 'kept\n');
+  const now = Date.parse('2026-11-29T10:20:30.456Z');
+  const again = ensureSlotHome(w.dir, 'slot1', undefined, now);
+  const aside = path.join(dir, 'projects.replaced-2026-11-29T10-20-30-456Z');
+  assert.deepEqual(again?.did, ['moved what stood at projects to projects.replaced-2026-11-29T10-20-30-456Z', 'projects linked to the shared transcripts']);
+  assert.equal(fs.readFileSync(path.join(aside, 'p1', 'a.jsonl'), 'utf8'), 'kept\n', 'the files are kept');
+  assert.equal(fs.realpathSync(path.join(dir, 'projects')), fs.realpathSync(path.join(w.dir, 'projects')));
+});
+
+test("ensureSlotHome repeated changes nothing, and an id that cannot name a folder gets no home", { skip: LINKS }, () => {
+  const w = world();
+  fs.writeFileSync(path.join(w.legacy, 'settings.json'), JSON.stringify({ model: 'opus' }));
+  const first = ensureSlotHome(w.dir, 'slot1', w.legacy)!;
+  const link = path.join(first.dir, 'projects');
+  const target = fs.readlinkSync(link);
+  const ino = fs.lstatSync(link).ino;
+  assert.deepEqual(ensureSlotHome(w.dir, 'slot1', w.legacy)?.did, []);
+  assert.equal(fs.readlinkSync(link), target);
+  assert.equal(fs.lstatSync(link).ino, ino, 'the link is not made again');
+  assert.deepEqual(fs.readdirSync(first.dir).filter((n) => n.includes('replaced')), []);
+  for (const bad of ['..', 'a/b', '', '.x']) assert.equal(ensureSlotHome(w.dir, bad, w.legacy), undefined, JSON.stringify(bad));
+  assert.deepEqual(slotHomesIn(w.dir), ['slot1'], 'no folder was made for a bad id');
+  assert.ok(!fs.existsSync(path.join(w.dir, 'x')) && !fs.existsSync(path.join(w.dir, 'a')));
+});
+
+test('slotHomeReady: the projects link, the plugins and the shared home\'s versions must all hold', { skip: LINKS }, () => {
+  const w = world();
+  const dir = ensureSlotHome(w.dir, 'slot1', undefined)!.dir;
+  installPluginsAt(w.dir);
+  installPluginsAt(dir);
+  assert.equal(slotHomeReady(dir, w.dir), true, 'same plugins at the same versions, linked');
+  assert.equal(slotHomeReady(dir, w.dir, () => false), false, 'plugins not ready (pluginsReady says so)');
+
+  // plugins differ from the shared home's: older, missing, or unreadable
+  installPluginsAt(dir, { 'ff-agents': '0.9.0', 'ff-speckit': '2.0.0' });
+  assert.equal(pluginsReady(dir), true, 'it passes pluginsReady alone');
+  assert.equal(slotHomeReady(dir, w.dir), false, 'ff-agents older than the shared home');
+  installPluginsAt(dir, { 'ff-agents': '1.0.0' });
+  assert.equal(slotHomeReady(dir, w.dir), false, 'ff-speckit missing');
+  installPluginsAt(dir, { 'ff-agents': '1.0.0', 'ff-speckit': '2.0.0', 'ff-discord': '3.0.0' });
+  assert.equal(slotHomeReady(dir, w.dir), true, 'an extra plugin of its own is not the shared home\'s concern');
+  fs.rmSync(path.join(w.dir, 'plugins', 'installed_plugins.json'));
+  assert.equal(slotHomeReady(dir, w.dir), false, 'no versions to compare with');
+  installPluginsAt(w.dir);
+
+  // projects a real folder
+  fs.unlinkSync(path.join(dir, 'projects'));
+  fs.mkdirSync(path.join(dir, 'projects'));
+  assert.equal(slotHomeReady(dir, w.dir), false, 'projects is a folder, not the link');
+  assert.equal(slotHomeReady(dir, w.dir, () => true), false, 'whatever ready says');
+});
+
+test('slotHomeReady reads installed_plugins.json through the injected reader', { skip: LINKS }, () => {
+  const w = world();
+  const dir = ensureSlotHome(w.dir, 'slot1', undefined)!.dir;
+  const files: Record<string, string> = {
+    [path.join(w.dir, 'plugins', 'installed_plugins.json')]: JSON.stringify({ plugins: { 'ff-agents@final-factory-agents': [{ version: '1.0.0' }, { version: '1.1.0' }] } }),
+    [path.join(dir, 'plugins', 'installed_plugins.json')]: JSON.stringify({ plugins: { 'ff-agents@final-factory-agents': [{ version: '1.1.0' }, { version: '1.0.0' }] } }),
+  };
+  const read = (p: string) => files[p] ?? assert.fail(`read ${p}`);
+  assert.equal(slotHomeReady(dir, w.dir, () => true, read), true, 'the same versions in any order');
+  files[path.join(dir, 'plugins', 'installed_plugins.json')] = JSON.stringify({ plugins: { 'ff-agents@final-factory-agents': [{ version: '1.1.0' }] } });
+  assert.equal(slotHomeReady(dir, w.dir, () => true, read), false);
+  files[path.join(dir, 'plugins', 'installed_plugins.json')] = 'not json';
+  assert.equal(slotHomeReady(dir, w.dir, () => true, read), false);
+});
+
+test('slotHomesIn lists the valid slot folders sorted, not files or ids that cannot name a folder, and none without ff-slots', () => {
+  const w = world();
+  assert.deepEqual(slotHomesIn(w.dir), []);
+  const top = path.join(w.dir, 'ff-slots');
+  fs.mkdirSync(top, { recursive: true });
+  assert.deepEqual(slotHomesIn(w.dir), []);
+  for (const d of ['slot2', 'slot10', 'agent-work', '.hidden', '-dash']) fs.mkdirSync(path.join(top, d));
+  fs.writeFileSync(path.join(top, 'slot3'), 'a file');
+  assert.deepEqual(slotHomesIn(w.dir), ['agent-work', 'slot10', 'slot2']);
+});
+
+test("startSlotHomes: off clears the variable; Windows and a moved Claude folder leave it unset; warn makes each slot's home and says so", { skip: LINKS }, () => {
+  const w = world();
+  const moved = (): Record<string, string | undefined> => {
+    const env: Record<string, string | undefined> = {};
+    moveClaudeHome(env, w.root, w.home);
+    return env;
+  };
+  const off = { ...moved(), [SLOT_HOME_VAR]: 'on' };
+  assert.equal(startSlotHomes(off, 'off', ['slot1'], 'linux'), undefined);
+  assert.ok(!(SLOT_HOME_VAR in off), 'removed, not just emptied');
+  assert.ok(!fs.existsSync(path.join(w.dir, 'ff-slots')));
+
+  const win = { ...moved(), [SLOT_HOME_VAR]: 'on' };
+  assert.match(startSlotHomes(win, 'warn', ['slot1'], 'win32') ?? '', /macOS and Linux only/);
+  assert.equal(win[SLOT_HOME_VAR], undefined);
+  assert.ok(!fs.existsSync(path.join(w.dir, 'ff-slots')));
+
+  const own: Record<string, string | undefined> = { ...moved(), CLAUDE_CONFIG_DIR: '/x/claude-instance' };
+  assert.match(startSlotHomes(own, 'on', ['slot1'], 'linux') ?? '', /not the worker root's/);
+  assert.equal(own[SLOT_HOME_VAR], undefined);
+  const none: Record<string, string | undefined> = { CLAUDE_CONFIG_DIR: w.dir };
+  assert.match(startSlotHomes(none, 'on', ['slot1'], 'linux') ?? '', /not the worker root's/, 'no worker folder remembered');
+  assert.equal(none[SLOT_HOME_VAR], undefined);
+  assert.ok(!fs.existsSync(path.join(w.dir, 'ff-slots')));
+
+  const env = moved();
+  const line = startSlotHomes(env, 'warn', ['slot1', 'slot2', 'a/b'], 'linux')!;
+  assert.equal(env[SLOT_HOME_VAR], 'warn');
+  assert.deepEqual(slotHomesIn(w.dir), ['slot1', 'slot2']);
+  for (const s of ['slot1', 'slot2']) {
+    assert.match(line, new RegExp(`${s} waits on the agent tools publish for its plugins; made`), s);
+    assert.ok(fs.lstatSync(path.join(w.dir, 'ff-slots', s, 'projects')).isSymbolicLink(), s);
+  }
+  assert.match(line, /a\/b \(not a folder name, stays shared\)/);
+  assert.match(line, /^slot Claude homes \(warn\): .*no agent moves \(warn\)/);
+  // a second start finds them made
+  const again = startSlotHomes(env, 'on', ['slot1'], 'linux')!;
+  assert.equal(env[SLOT_HOME_VAR], 'on');
+  assert.match(again, /slot1 waits on the agent tools publish for its plugins; /);
+  assert.ok(!again.includes('; made'));
+});
+
+test("agentClaudeEnv with a slot: the slot's home once the homes are on and the slot is ready, else the workers' folder", { skip: LINKS }, () => {
+  const w = world();
+  const env: Record<string, string | undefined> = { PATH: '/bin' };
+  moveClaudeHome(env, w.root, w.home);
+  const token = { CLAUDE_CODE_OAUTH_TOKEN: 'x' };
+  installPluginsAt(w.dir);
+  const dir = ensureSlotHome(w.dir, 'slot1', undefined)!.dir;
+  installPluginsAt(dir);
+  const on: Record<string, string | undefined> = { ...env, [SLOT_HOME_VAR]: 'on' };
+  assert.equal(agentClaudeEnv(on, token, undefined, false, 'slot1').CLAUDE_CONFIG_DIR, dir);
+  assert.equal(agentClaudeEnv(on, token, undefined, false, 'slot1')[WORKER_VAR], w.dir, 'the workers\' folder is still remembered');
+  assert.equal(on.CLAUDE_CONFIG_DIR, w.dir, 'the input is not changed');
+  // no slot, or an id that cannot name a folder, or a slot with no home yet
+  assert.equal(agentClaudeEnv(on, token).CLAUDE_CONFIG_DIR, w.dir);
+  assert.equal(agentClaudeEnv(on, token, undefined, false, '../x').CLAUDE_CONFIG_DIR, w.dir);
+  assert.equal(agentClaudeEnv(on, token, undefined, false, 'slot9').CLAUDE_CONFIG_DIR, w.dir);
+  // warn and unset keep the workers' folder
+  assert.equal(agentClaudeEnv({ ...env, [SLOT_HOME_VAR]: 'warn' } as Record<string, string | undefined>, token, undefined, false, 'slot1').CLAUDE_CONFIG_DIR, w.dir);
+  assert.equal(agentClaudeEnv(env, token, undefined, false, 'slot1').CLAUDE_CONFIG_DIR, w.dir);
+  // on, but the slot's plugins are not at the shared home's versions
+  installPluginsAt(dir, { 'ff-agents': '0.9.0', 'ff-speckit': '2.0.0' });
+  assert.equal(agentClaudeEnv(on, token, undefined, false, 'slot1').CLAUDE_CONFIG_DIR, w.dir);
+  installPluginsAt(dir);
+  // a run on the stored login, or a Medium launch, never takes the slot's home
+  assert.equal(agentClaudeEnv(on, {}, undefined, false, 'slot1').CLAUDE_CONFIG_DIR, undefined);
+  assert.equal(agentClaudeEnv(on, token, () => true, true, 'slot1').CLAUDE_CONFIG_DIR, env[MEDIUM_VAR]);
+  // the injected ready decides the plugins, for the slot's home too
+  assert.equal(agentClaudeEnv(on, token, () => false, false, 'slot1').CLAUDE_CONFIG_DIR, undefined, 'the workers\' folder not ready: legacy as before');
+});
+
+test('ensureSlotHome refuses a slot home or ff-slots that is a link, and writes nothing where the link leads', { skip: LINKS }, () => {
+  const w = world();
+  fs.writeFileSync(path.join(w.legacy, 'settings.json'), JSON.stringify({ model: 'opus' }));
+  const elsewhere = path.join(w.base, 'elsewhere');
+
+  // the slot's own folder is a link a worker made
+  fs.mkdirSync(path.join(w.dir, 'ff-slots'), { recursive: true });
+  fs.mkdirSync(elsewhere);
+  fs.symlinkSync(elsewhere, path.join(w.dir, 'ff-slots', 'slot1'), 'dir');
+  assert.throws(() => ensureSlotHome(w.dir, 'slot1', w.legacy), /not a folder of its own/);
+  assert.deepEqual(fs.readdirSync(elsewhere), [], 'nothing written where the link leads');
+  assert.ok(fs.lstatSync(path.join(w.dir, 'ff-slots', 'slot1')).isSymbolicLink(), 'the link is left as it is');
+  assert.ok(!fs.existsSync(path.join(w.dir, 'projects')), 'not even the shared projects was made');
+
+  // ff-slots itself is a link
+  fs.rmSync(path.join(w.dir, 'ff-slots'), { recursive: true });
+  const target = path.join(w.base, 'target');
+  fs.mkdirSync(target);
+  fs.symlinkSync(target, path.join(w.dir, 'ff-slots'), 'dir');
+  assert.throws(() => ensureSlotHome(w.dir, 'slot2', w.legacy), /not a folder of its own/);
+  assert.deepEqual(fs.readdirSync(target), [], 'no slot folder made in the target');
+  assert.ok(!fs.existsSync(path.join(w.dir, 'projects')));
+});
+
+test('slotHomeReady is false for a slot home that is a link, however ready what it leads to looks', { skip: LINKS }, () => {
+  const w = world();
+  installPluginsAt(w.dir);
+  fs.mkdirSync(path.join(w.dir, 'projects'), { recursive: true });
+  // a folder elsewhere that has the plugins and a projects link of its own, as a ready slot home would
+  const elsewhere = path.join(w.base, 'elsewhere');
+  installPluginsAt(elsewhere);
+  fs.symlinkSync(path.join(w.dir, 'projects'), path.join(elsewhere, 'projects'), 'dir');
+  assert.equal(slotHomeReady(elsewhere, w.dir), false, 'not under ff-slots');
+  fs.mkdirSync(path.join(w.dir, 'ff-slots'));
+  const dir = path.join(w.dir, 'ff-slots', 'slot1');
+  fs.symlinkSync(elsewhere, dir, 'dir');
+  assert.equal(pluginsReady(dir), true);
+  assert.equal(slotHomeReady(dir, w.dir), false, 'a link to it is refused');
+  fs.unlinkSync(dir);
+  fs.cpSync(elsewhere, dir, { recursive: true, verbatimSymlinks: true });
+  installPluginsAt(dir);
+  assert.equal(slotHomeReady(dir, w.dir), true, 'the same content in a folder of its own is ready');
 });

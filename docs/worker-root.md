@@ -175,6 +175,7 @@ BEAST `C:\Users\rydin\.ff-factory`, LothDesktop `D:\work\.ff-factory` (its `app_
   runner-tmp/<runner folder>/    temp folder of a CI runner outside the root (w5834, w5999)
   tmp-medium/ffa-<session>/      Medium agents' TMP/TEMP/TMPDIR with daemon.json "mediumAgentFolders": "on" (w5862): read-only to workers
   claude/                        CLAUDE_CONFIG_DIR: settings, plugins, projects (transcripts, memory), .claude.json
+    ff-slots/<slot>/             a sandbox slot's own home (w5616, slotClaudeHome warn/on): its projects links to ../../projects
   claude-medium/                 the Medium agents' CLAUDE_CONFIG_DIR (standing agents, w5543): read-only to workers
   cache-medium/uv/               the daemon's and Medium agents' UV_CACHE_DIR (the Unity MCP server's uvx, w5565): read-only to workers
   cache-medium/uv-tools/         the daemon's and Medium agents' UV_TOOL_DIR (w5693): read-only to workers
@@ -462,6 +463,9 @@ agents to `<root>/claude`, in four parts that landed together:
    `otelHeadersHelper`) or an `env` entry whose name looks like a secret. The Unity MCP entry is read from
    `<root>/claude/.claude.json` first, then the person's `~/.claude.json`, where MCP for Unity registers it
    (`machine/unityMcp.ts`).
+
+Each sandbox slot can have its own home inside it, `claude/ff-slots/<slot>`, with its transcripts still in the shared
+`projects` (w5616, `daemon.json` `slotClaudeHome`): [worker-fence.md](worker-fence.md#per-slot-claude-code-home-w5616-macos-and-linux).
 
 What stays in `~/.claude`, on purpose:
 

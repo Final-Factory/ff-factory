@@ -89,6 +89,158 @@ export const DAEMON_ONLY_CHILDREN = [STEAM_CHILD, DAEMON_TMP_CHILD] as const;
  */
 export const STEAM_SECRET_FILES = ['config.json', 'uploads.json', 'steamcmd/config/config.vdf'] as const;
 
+/**
+ * w5616 (stage 3 of w5544; lothsahn on r406: "Give each sandbox slot its own Claude Code home; transcripts stay where the
+ * portal reads…"): the folder in <root>/claude that holds each sandbox slot's own Claude Code home, `ff-slots/<slot>`. The
+ * shared <root>/claude holds the settings.json hooks, plugins, MCP servers (.claude.json) and shell snapshots every sandbox
+ * agent loads, so a worker that writes it runs code in its peers' sessions; a home per slot keeps each slot's to itself once
+ * the per-slot fence opens only the slot's own (docs/worker-fence.md "Per-slot Claude Code home"). Inside <root>/claude, so
+ * every fence that opens the shared home opens these too until the enforcing fence narrows it to the slot's own.
+ */
+export const SLOT_HOMES_CHILD = 'ff-slots';
+/** daemon.json `slotClaudeHome` as the daemon set it on its environment at start: "warn" or "on"; unset is off. Its hosts inherit it. */
+export const SLOT_HOME_VAR = 'FF_CLAUDE_SLOT_HOMES';
+/** A sandbox id that may name a folder (slot1, agent-work): no separator, no dot first. */
+const SLOT_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
+/** <worker home>/ff-slots/<slot>, or undefined for an id that cannot name a folder. */
+export const slotClaudeDir = (workerDir: string, slot: string): string | undefined => (SLOT_ID.test(slot) ? path.join(workerDir, SLOT_HOMES_CHILD, slot) : undefined);
+/** daemon.json `slotClaudeHome` read as a mode: anything but warn or on is off. */
+export const slotHomeMode = (v: unknown): 'off' | 'warn' | 'on' => (v === 'warn' || v === 'on' ? v : 'off');
+
+const realOf = (p: string): string | undefined => {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return undefined;
+  }
+};
+
+/**
+ * Whether slot `slot`'s home is a real folder at its own place: its real path is <real worker home>/ff-slots/<slot>, so
+ * neither it nor ff-slots is a link a worker put there to have the daemon, the agent host or the tools publish (all outside
+ * every fence) write somewhere else. False when it is missing.
+ */
+export function slotHomeInPlace(workerDir: string, slot: string): boolean {
+  const dir = slotClaudeDir(workerDir, slot);
+  const base = realOf(workerDir);
+  return !!dir && !!base && realOf(dir) === path.join(base, SLOT_HOMES_CHILD, slot);
+}
+
+/** Whether `dir`'s `projects` leads where the shared home's does (the transcripts the portal reads, transcriptLock.ts or not). */
+export function slotProjectsLinked(dir: string, workerDir: string): boolean {
+  const want = realOf(path.join(workerDir, 'projects'));
+  return !!want && realOf(path.join(dir, 'projects')) === want;
+}
+
+/**
+ * Makes slot `slot`'s home in `workerDir` and answers it with what it did, for the log; undefined for an id that cannot name
+ * a folder. Its settings.json is carried from the legacy folder once (carrySettings, as the shared and Medium homes'), and its
+ * `projects` is a link to the shared home's, so every transcript stays where the portal, the scrubber and a resume in
+ * another slot read it. Whatever else stands at `projects` (a folder a worker made, a link elsewhere) is moved aside to
+ * `projects.replaced-<time>` and the link made again. Plugins are the tools publish's (server/agentTools.ts). Run outside
+ * every fence: by the daemon at start and by the agent host before a sandbox agent starts. Safe to repeat.
+ */
+export function ensureSlotHome(workerDir: string, slot: string, legacy: string | undefined, now = Date.now()): { dir: string; did: string[] } | undefined {
+  const dir = slotClaudeDir(workerDir, slot);
+  if (!dir) return undefined;
+  const did: string[] = [];
+  const parent = path.join(workerDir, SLOT_HOMES_CHILD);
+  if (!fs.existsSync(parent)) fs.mkdirSync(parent, { recursive: true });
+  const base = realOf(workerDir);
+  if (!base || realOf(parent) !== path.join(base, SLOT_HOMES_CHILD)) throw new Error(`${parent} is not a folder of its own (a link?): left as it is, and every slot stays on the shared home`);
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir);
+    did.push('made');
+  }
+  if (!slotHomeInPlace(workerDir, slot)) throw new Error(`${dir} is not a folder of its own (a link, or ${SLOT_HOMES_CHILD} is one): left as it is, and the slot stays on the shared home`);
+  if (legacy && !fs.existsSync(path.join(dir, CARRIED_MARKER))) did.push(`settings.json ${carrySettings(legacy, dir)}`);
+  const shared = path.join(workerDir, 'projects');
+  if (!fs.existsSync(shared)) fs.mkdirSync(shared, { recursive: true });
+  if (!slotProjectsLinked(dir, workerDir)) {
+    const l = path.join(dir, 'projects');
+    let st: fs.Stats | undefined;
+    try {
+      st = fs.lstatSync(l);
+    } catch {
+      st = undefined;
+    }
+    if (st?.isDirectory() && fs.readdirSync(l).length === 0) fs.rmdirSync(l);
+    else if (st) {
+      const aside = `${l}.replaced-${new Date(now).toISOString().replace(/[:.]/g, '-')}`;
+      fs.renameSync(l, aside);
+      did.push(`moved what stood at projects to ${path.basename(aside)}`);
+    }
+    fs.symlinkSync(path.relative(dir, shared), l);
+    did.push('projects linked to the shared transcripts');
+  }
+  return { dir, did };
+}
+
+/** installed_plugins.json's versions of each plugin, `name@marketplace` -> sorted versions; undefined when unreadable. */
+function pluginVersions(dir: string, read: (p: string) => string): Map<string, string> | undefined {
+  try {
+    const json = JSON.parse(read(path.join(dir, 'plugins', 'installed_plugins.json'))) as { plugins?: Record<string, { version?: unknown }[]> };
+    if (!json.plugins || typeof json.plugins !== 'object') return undefined;
+    return new Map(Object.entries(json.plugins).map(([k, v]) => [k, (Array.isArray(v) ? v.map((e) => String(e?.version)) : []).sort().join(',')]));
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Whether a slot's home may take its agents: its plugins are in (pluginsReady), each plugin the shared home has is there at
+ * the shared home's version (a slot is never on older or other plugins than its peers, whatever its own folder holds), and
+ * its `projects` leads to the shared transcripts. False on any doubt.
+ */
+export function slotHomeReady(dir: string, workerDir: string, ready: (dir: string | undefined) => boolean = pluginsReady, read: (p: string) => string = (p) => fs.readFileSync(p, 'utf8')): boolean {
+  if (!ready(dir) || !slotHomeInPlace(workerDir, path.basename(dir)) || path.dirname(dir) !== path.join(workerDir, SLOT_HOMES_CHILD) || !slotProjectsLinked(dir, workerDir)) return false;
+  const want = pluginVersions(workerDir, read);
+  const have = pluginVersions(dir, read);
+  if (!want || !have) return false;
+  for (const [k, v] of want) if (have.get(k) !== v) return false;
+  return true;
+}
+
+/** The slot homes made in a worker root's Claude Code folder (w5616): the folder names under ff-slots that slotClaudeDir takes, sorted. */
+export function slotHomesIn(workerDir: string): string[] {
+  try {
+    return fs
+      .readdirSync(path.join(workerDir, SLOT_HOMES_CHILD), { withFileTypes: true })
+      .filter((e) => e.isDirectory() && slotClaudeDir(workerDir, e.name))
+      .map((e) => e.name)
+      .sort();
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * The daemon's start (w5616), in place on `env` (its process.env, which its agent hosts inherit): SLOT_HOME_VAR set to the
+ * mode, or removed for off, and with warn or on each of `slots` given its home (ensureSlotHome). Answers the line to log, or
+ * undefined for off. macOS and Linux only: on Windows the homes would need their own Low labels (machine/lowIntegrity.ts),
+ * so nothing moves there.
+ */
+export function startSlotHomes(env: Env, mode: 'off' | 'warn' | 'on', slots: string[], platform: NodeJS.Platform = process.platform): string | undefined {
+  delete env[SLOT_HOME_VAR];
+  if (mode === 'off') return undefined;
+  if (platform === 'win32') return `slot Claude homes (${mode}): macOS and Linux only (docs/worker-fence.md "Per-slot Claude Code home"); every sandbox agent stays in the shared home`;
+  const worker = env[WORKER_VAR];
+  if (!worker || env.CLAUDE_CONFIG_DIR !== worker) return `slot Claude homes (${mode}): the agents' Claude Code folder is not the worker root's (FF_CLAUDE_HOME legacy, or an instance's own), so every sandbox agent stays where it is`;
+  env[SLOT_HOME_VAR] = mode;
+  const each = slots.map((s) => {
+    try {
+      const made = ensureSlotHome(worker, s, env[LEGACY_VAR]);
+      if (!made) return `${s} (not a folder name, stays shared)`;
+      const did = made.did.length ? `; ${made.did.join(', ')}` : '';
+      return `${s} ${slotHomeReady(made.dir, worker) ? 'ready' : 'waits on the agent tools publish for its plugins'}${did}`;
+    } catch (e) {
+      return `${s} could not be made (${(e as Error).message}), stays shared`;
+    }
+  });
+  const what = mode === 'on' ? `sandbox agents start in their slot's home once it is ready, else in ${worker} as before` : 'no agent moves (warn); on starts them there';
+  return `slot Claude homes (${mode}): each slot's own Claude Code home in ${path.join(worker, SLOT_HOMES_CHILD)}: ${each.join('; ') || 'no slots'}; ${what} (w5616)`;
+}
+
 /** Whether a worker root's agents move to <root>/claude: CLAUDE_CONFIG_DIR not set already (an instance's own) and no off switch. */
 export function movesClaudeHome(env: Env): boolean {
   return !env.CLAUDE_CONFIG_DIR && env[SWITCH_VAR] !== 'legacy';
@@ -152,13 +304,17 @@ export const hasOwnCredential = (env: Env) => !!(env.CLAUDE_CODE_OAUTH_TOKEN || 
  * The folder one agent launch uses (part 2): the worker folder once its plugins are in, else the legacy one; the legacy one
  * also for a run on the stored login (its login is there). `env`: the environment the launch starts from; `runEnv`: what the
  * run adds on top (its vault token). `medium` (w5543): a launch that runs at Medium, outside every worker fence (not a
- * sandbox's): the Medium agents' folder once its plugins are in, else the legacy one, never the workers' folder.
+ * sandbox's): the Medium agents' folder once its plugins are in, else the legacy one, never the workers' folder. `slot`
+ * (w5616): the sandbox a sandbox agent runs in; with the slot homes on (SLOT_HOME_VAR), its slot's own home once that is
+ * ready (slotHomeReady), else the workers' folder as before.
  */
-export function agentClaudeEnv<E extends Env>(env: E, runEnv: Env = {}, ready: (dir: string | undefined) => boolean = pluginsReady, medium = false): E {
+export function agentClaudeEnv<E extends Env>(env: E, runEnv: Env = {}, ready: (dir: string | undefined) => boolean = pluginsReady, medium = false, slot?: string): E {
   if (!env[LEGACY_VAR] || !env.CLAUDE_CONFIG_DIR || env.CLAUDE_CONFIG_DIR !== env[WORKER_VAR]) return env;
   const own = hasOwnCredential({ ...env, ...runEnv });
   if (medium) return own && ready(env[MEDIUM_VAR]) ? { ...env, CLAUDE_CONFIG_DIR: env[MEDIUM_VAR] } : legacyEnv(env);
-  return own && ready(env.CLAUDE_CONFIG_DIR) ? env : legacyEnv(env);
+  if (!own || !ready(env.CLAUDE_CONFIG_DIR)) return legacyEnv(env);
+  const dir = slot && env[SLOT_HOME_VAR] === 'on' ? slotClaudeDir(env.CLAUDE_CONFIG_DIR, slot) : undefined;
+  return dir && slotHomeReady(dir, env.CLAUDE_CONFIG_DIR, ready) ? { ...env, CLAUDE_CONFIG_DIR: dir } : env;
 }
 
 /** The environment that reads the machine's own claude.ai login (the usage probe): the legacy folder, where the login is. */

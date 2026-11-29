@@ -298,7 +298,9 @@ export function ownTranscriptOf(f: WorkerFence, o: { args: string[]; cwd?: strin
   const sid = sessionIdOf(o.args);
   const home = o.env.CLAUDE_CONFIG_DIR;
   if (!sid || !home || !path.isAbsolute(home)) return undefined;
-  const projects = path.join(real(home), 'projects');
+  // w5616: a slot's own Claude home links `projects` to the shared one's (claudeHome.ts ensureSlotHome); the rules name the
+  // folder it leads to, since Seatbelt matches the path a write resolves to.
+  const projects = real(path.join(real(home), 'projects'));
   if (!projects.startsWith(f.root + path.sep)) return undefined;
   for (const cwd of new Set(o.cwd ? [o.cwd, real(o.cwd)] : [])) {
     try {

@@ -18,7 +18,7 @@
 // The machine credential (the `ffm_<id>_…` token the portal issued for this machine) is read from stdin, kept only in
 // <root>/secrets/machine-token (owner-only) and never printed or put on a command line.
 
-import { carrySettings, mediumClaudeDir, movesClaudeHome, workerClaudeDir } from '../../server/claudeHome.ts';
+import { carrySettings, mediumClaudeDir, movesClaudeHome, slotHomeMode, slotHomesIn, workerClaudeDir } from '../../server/claudeHome.ts';
 import { spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -2267,6 +2267,8 @@ export interface UpdateFlags {
   editorGitPackages?: 'off' | 'warn' | 'on';
   /** w5616 (stage 3 of w5544): daemon.json slotFence: warn logs each change in the root folders the per-slot fence would close to every sandbox worker, whoever made it, refusing nothing; on is the enforcing fence (not built yet: the daemon runs it as warn); off (the default) stops the watch. macOS and Linux take effect, any OS writes it (docs/worker-fence.md "Per-slot fence"). */
   slotFence?: 'off' | 'warn' | 'on';
+  /** w5616 (stage 3 of w5544): daemon.json slotClaudeHome: warn makes each sandbox slot's own Claude Code home and has the tools publish fill it, moving no agent; on starts each sandbox agent in its slot's home once it is ready; off (the default) keeps every agent in the shared home. macOS and Linux take effect, any OS writes it (docs/worker-fence.md "Per-slot Claude Code home"). */
+  slotClaudeHome?: 'off' | 'warn' | 'on';
   /** w6913: daemon.json helperHeal: warn (unset) reports where the machine is off the installer's helper baseline (firewall rules, slot config, the portal's key) on every update and tools run; on is the heal in one elevated prompt (not built yet, runs as warn); off says nothing. */
   helperHeal?: 'off' | 'warn' | 'on';
   /** The Dev Drive (w900): "on" makes one if the install has none; unset keeps the one it has (an update never makes one on its own). */
@@ -2494,6 +2496,13 @@ export function slotFenceFlag(v: string | undefined): 'off' | 'warn' | 'on' | un
   return v;
 }
 
+/** `--slot-claude-home off|warn|on` (w5616): anything else is refused, never guessed at. Exported for tests. */
+export function slotClaudeHomeFlag(v: string | undefined): 'off' | 'warn' | 'on' | undefined {
+  if (v === undefined) return undefined;
+  if (v !== 'off' && v !== 'warn' && v !== 'on') throw new Error(`--slot-claude-home is off, warn or on, not "${v}"`);
+  return v;
+}
+
 /** `--helper-heal off|warn|on` (w6913): anything else is refused, never guessed at. Exported for tests. */
 export function helperHealFlag(v: string | undefined): 'off' | 'warn' | 'on' | undefined {
   if (v === undefined) return undefined;
@@ -2509,6 +2518,11 @@ export function applyHelperHeal(config: Record<string, unknown>, setting: 'off' 
 /** daemon.json with slotFence set (w5616); every platform. Exported for tests. */
 export function applySlotFence(config: Record<string, unknown>, setting: 'off' | 'warn' | 'on' | undefined): Record<string, unknown> {
   return setting ? { ...config, slotFence: setting } : config;
+}
+
+/** daemon.json with slotClaudeHome set (w5616); every platform. Exported for tests. */
+export function applySlotClaudeHome(config: Record<string, unknown>, setting: 'off' | 'warn' | 'on' | undefined): Record<string, unknown> {
+  return setting ? { ...config, slotClaudeHome: setting } : config;
 }
 
 /** `--runner-priority off|warn|enforce` (w6163): anything else is refused, never guessed at. Exported for tests. */
@@ -2575,7 +2589,7 @@ export function planUpdate(root: string, m: Manifest, config: Record<string, unk
     ...(f.devDriveMaxGB !== undefined ? { devDriveMaxGB: f.devDriveMaxGB } : {}),
     ...(f.devDriveSkip ? { devDriveSkip: f.devDriveSkip } : {}),
     ...(f.moveToDevDrive ? { moveToDevDrive: true, devDrive: 'on' as const } : {}),
-    carry: { ...applyHelperHeal(applySlotFence(applyReadLog(applyEditorGitPackages(applyLiveRunGuard(applyLongRuns(applyHostRestage(applySharedLock(applyRunnerPriority(applyWinCiFirst(applyToolsDiskLock(applyDaemonTmpdirSetting(applyMediumAgentFolders(applyPathFence(applyEditorTmpdir(applyStoreLock(applyTranscriptLock(applyWorkerCaps(applyWorkerFence(config, f.workerFence, platform), f.workerCaps), f.transcriptLock, platform), f.storeLock), f.editorTmpdir, platform), f.pathFence, platform), f.mediumAgentFolders), f.daemonTmpdir), f.toolsDiskLock, platform), f.winCiFirst, platform), f.runnerPriority, platform), f.sharedLock), f.hostRestage), f.longRuns), f.liveRunGuard), f.editorGitPackages), f.readLog), f.slotFence), f.helperHeal), sandboxes: { ...pool, maxSandboxes, maxAgentsPerSandbox, maxUnity } },
+    carry: { ...applyHelperHeal(applySlotClaudeHome(applySlotFence(applyReadLog(applyEditorGitPackages(applyLiveRunGuard(applyLongRuns(applyHostRestage(applySharedLock(applyRunnerPriority(applyWinCiFirst(applyToolsDiskLock(applyDaemonTmpdirSetting(applyMediumAgentFolders(applyPathFence(applyEditorTmpdir(applyStoreLock(applyTranscriptLock(applyWorkerCaps(applyWorkerFence(config, f.workerFence, platform), f.workerCaps), f.transcriptLock, platform), f.storeLock), f.editorTmpdir, platform), f.pathFence, platform), f.mediumAgentFolders), f.daemonTmpdir), f.toolsDiskLock, platform), f.winCiFirst, platform), f.runnerPriority, platform), f.sharedLock), f.hostRestage), f.longRuns), f.liveRunGuard), f.editorGitPackages), f.readLog), f.slotFence), f.slotClaudeHome), f.helperHeal), sandboxes: { ...pool, maxSandboxes, maxAgentsPerSandbox, maxUnity } },
     // A test install stays one through its updates (w1596): daemon.json says so (daemonJson, --no-cleanup).
     ...(config.leftovers === false ? { noCleanup: true } : {}),
     update: true,
@@ -2945,6 +2959,7 @@ export async function update(root: string, f: UpdateFlags): Promise<boolean> {
   if (f.readLog) say(`read log: ${f.readLog}`);
   if (f.editorGitPackages) say(`editor git packages: ${f.editorGitPackages}`);
   if (f.slotFence) say(`slot fence: ${f.slotFence}`);
+  if (f.slotClaudeHome) say(`slot Claude home: ${f.slotClaudeHome}`);
   if (f.helperHeal) say(`helper heal: ${f.helperHeal}`);
   // Every prerequisite first (w629), before anything is fetched, stopped or restarted: m5's update over ssh found no
   // git-lfs, and its refused run still restarted the daemon and then reported the old one as current.
@@ -3011,11 +3026,13 @@ export async function tools(root: string, ownerFlag?: string): Promise<number> {
   const l = layoutOf(moved ?? given, anchorOf(m));
   let claude: string | undefined;
   let heal: HelperHealSetting = 'warn';
+  let slotHomes: 'off' | 'warn' | 'on' = 'off';
   // An instance's own Claude Code folder (daemon.json env, w14): its plugins go where its agents look.
   let env: NodeJS.ProcessEnv = process.env;
   try {
-    const j = JSON.parse(fs.readFileSync(path.join(l.daemon, 'daemon.json'), 'utf8')) as { claude?: unknown; env?: unknown; helperHeal?: unknown };
+    const j = JSON.parse(fs.readFileSync(path.join(l.daemon, 'daemon.json'), 'utf8')) as { claude?: unknown; env?: unknown; helperHeal?: unknown; slotClaudeHome?: unknown };
     if (typeof j.claude === 'string') claude = j.claude;
+    slotHomes = slotHomeMode(j.slotClaudeHome);
     heal = helperHealSetting(j.helperHeal);
     if (j.env && typeof j.env === 'object') env = { ...process.env, ...(j.env as Record<string, string>) };
   } catch {
@@ -3026,6 +3043,7 @@ export async function tools(root: string, ownerFlag?: string): Promise<number> {
   // w5543: and the Medium agents' own folder (<root>/claude-medium, which no worker fence lets a worker write) gets the same
   // plugins in the same run.
   let medium: string | undefined;
+  let slots: string[] = [];
   if (movesClaudeHome(env)) {
     const dir = workerClaudeDir(l.root);
     fs.mkdirSync(dir, { recursive: true });
@@ -3034,11 +3052,16 @@ export async function tools(root: string, ownerFlag?: string): Promise<number> {
     medium = mediumClaudeDir(l.root);
     fs.mkdirSync(medium, { recursive: true });
     say(`Claude Code's folder for this install's Medium agents: ${medium} (settings.json from ~/.claude: ${carrySettings(path.join(os.homedir(), '.claude'), medium)}).`);
+    // w5616: each sandbox slot's own home the daemon made at its start (daemon.json slotClaudeHome warn or on), filled too.
+    if (slotHomes !== 'off' && process.platform !== 'win32') {
+      slots = slotHomesIn(dir);
+      say(`Sandbox slots' own Claude Code homes (slotClaudeHome ${slotHomes}): ${slots.length ? slots.join(', ') : 'none made yet (the daemon makes them at its start)'}.`);
+    }
   }
   let owner = ownerFlag;
   if (isWin && elevated() && !owner) owner = (await taskUser(m.service))?.owner;
   say(`FF Factory agent tools on ${m.machineId} (${l.root})`);
-  const code = await publishAgentTools(l.root, { exec, say, env, home: os.homedir(), platform: process.platform, ...(owner ? { giveTo: (paths: string[]) => giveTo(owner, paths) } : {}) }, { claude, ...(medium ? { medium } : {}) });
+  const code = await publishAgentTools(l.root, { exec, say, env, home: os.homedir(), platform: process.platform, ...(owner ? { giveTo: (paths: string[]) => giveTo(owner, paths) } : {}) }, { claude, ...(medium ? { medium } : {}), ...(slots.length ? { slots } : {}) });
   // The agents' node at one fixed path (w1742): a WARNING when it cannot be placed, never a failed publish of the plugins.
   if ((await ensureAgentNode(l.root, { exec, say, platform: process.platform })) === 'installed' && owner) {
     await giveTo(owner, [agentNodeDir(l.root)]).catch((e) => say(`WARNING: could not give ${agentNodeDir(l.root)} to ${owner}: ${(e as Error).message}`));
@@ -3619,6 +3642,12 @@ const USAGE = `node scripts/worker/worker.ts <install|update|reinstall|uninstall
              the per-slot fence would close to every sandbox worker, whoever made it, and refuses nothing; on is the enforcing fence, not built yet, so the daemon runs it as warn; off,
              the default and the way back, stops the watch; daemon.json slotFence; send on only with a person's go;
              default: as daemon.json has it, off if it has none)
+            [--slot-claude-home off|warn|on] (w5616, written on every OS, in effect on macOS and Linux: warn makes each sandbox slot's own Claude
+             Code home (<root>/claude/ff-slots/<slot>, its projects a link to the shared transcripts) and has the agent tools publish install the
+             plugins into it, moving no agent; on starts each sandbox agent in its slot's home once that home's plugins match the shared home's,
+             else in the shared home as before; off, the default and the way back, starts every sandbox agent in the shared home; daemon.json
+             slotClaudeHome; send on only after warn shows each slot ready;
+             default: as daemon.json has it, off if it has none)
             [--helper-heal off|warn|on] (w6913, Windows: warn reports where the machine is off the installer's helper baseline
              (firewall rules with the agent node tailnet only, the slot config, the portal's key where an sshd runs) and changes nothing;
              on is the heal in one elevated prompt, not built yet, so it runs as warn; off says nothing; daemon.json helperHeal;
@@ -3744,6 +3773,7 @@ export async function main(argv = process.argv.slice(2)) {
     const readLog = flags.has('read-log') ? readLogFlag('') : readLogFlag(opts['read-log']);
     const editorGitPackages = flags.has('editor-git-packages') ? editorGitPackagesFlag('') : editorGitPackagesFlag(opts['editor-git-packages']);
     const slotFence = flags.has('slot-fence') ? slotFenceFlag('') : slotFenceFlag(opts['slot-fence']);
+    const slotClaudeHome = flags.has('slot-claude-home') ? slotClaudeHomeFlag('') : slotClaudeHomeFlag(opts['slot-claude-home']);
     const helperHeal = flags.has('helper-heal') ? helperHealFlag('') : helperHealFlag(opts['helper-heal']);
     // w6665: the helpers it adds are Windows' (firewall groups, player-slot file, administrators_authorized_keys).
     if (flags.has('install-helpers') && process.platform !== 'win32') throw new Error('--install-helpers: Windows only');
@@ -3776,6 +3806,7 @@ export async function main(argv = process.argv.slice(2)) {
       ...(readLog ? { readLog } : {}),
       ...(editorGitPackages ? { editorGitPackages } : {}),
       ...(slotFence ? { slotFence } : {}),
+      ...(slotClaudeHome ? { slotClaudeHome } : {}),
       ...(helperHeal ? { helperHeal } : {}),
       ...devDriveFlags(opts, flags),
     });

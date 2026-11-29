@@ -886,6 +886,45 @@ biscuit:
 - A run under the option reaches X only through its path socket, so its DISPLAY must be in path form,
   `unix:/tmp/.X11-unix/X0`. libxcb does not fall back from the abstract name.
 
+## Per-slot Claude Code home (w5616, macOS and Linux)
+
+The warn day's biggest groups (table above) are Claude Code's own writes in `claude/`: `.claude.json`, `policy-limits.json`,
+`sessions`, `shell-snapshots`, `backups`, `session-env`, `plugins`. Every session writes them, so the per-slot fence cannot
+close `claude/` while every slot shares one home. lothsahn chose a home per slot (w5616, on r406: "Give each sandbox slot
+its own Claude Code home; transcripts stay where the portal reads…"), rolled out warn first.
+
+- **Where.** `<root>/claude/ff-slots/<slot>` (`slotClaudeDir`, `server/claudeHome.ts`), a slot id being a plain folder
+  name. It sits inside `claude/`, so every fence today already lets a worker write it; the enforce change narrows that to
+  the slot's own.
+- **Transcripts stay where the portal reads them.** The home's `projects` is a relative link to `../../projects`, the
+  shared home's (on a machine with the transcript lock, itself a link to `<root>/transcripts`). The portal, resume, the
+  scrubber and `cliTranscriptPath` read the same folder as before. Landlock and Seatbelt match the resolved path, so
+  `transcriptRules` (`machine/writeLock.ts`) and `ownTranscriptOf` (`server/workerFence.ts`) resolve the link first; a slot
+  home whose link leads elsewhere gets no transcript rules and a log line.
+- **Made by** `ensureSlotHome`: at the daemon's start for every sandbox (`startSlotHomes`, one `slot Claude homes (<mode>):`
+  line naming each slot's state), and before each sandbox agent's launch (`server/launch.ts`), so a slot added later or a
+  link a worker broke is repaired. It carries `settings.json` once (as `carrySettings`: never `enabledPlugins`,
+  `extraKnownMarketplaces` or credential helpers) and relinks `projects`: an empty folder is removed, anything else is
+  renamed to `projects.replaced-<time>`, never deleted.
+- **A link is never followed.** The daemon, the agent host and the tools publish run outside every fence, so a slot home
+  (or `ff-slots`) whose real path is not its own place (`slotHomeInPlace`: a link a worker made) is left as it is, logged,
+  never written or filled, and that slot's agents start in the shared home.
+- **Plugins.** The agent tools publish (`worker.ts tools`, `publishAgentTools` `slots`) runs `registerAgents.sh` into each
+  slot home from the same clone, after the shared and Medium folders: about 25 MB a slot (measured on biscuit: ff-agents
+  8.4 MB, the marketplace 13 MB, the directory cache 2.8 MB). Each home gets its own install, not a link to the shared
+  `plugins`, because Claude Code writes there at run time (`known_marketplaces.json`, the directory cache), which a
+  read-only link would refuse once enforced. A slot that fails is a WARNING, not a failed publish.
+- **Who moves.** `agentClaudeEnv` starts a sandbox agent in its slot's home only with `on` and `slotHomeReady`: its plugins
+  installed, every plugin on the shared home's version, and `projects` leading to the shared one. Otherwise the agent
+  starts in the shared home, as before. Medium agents stay in `claude-medium`; the daemon and the usage probe are
+  unchanged.
+- **The switch.** `daemon.json` `slotClaudeHome` (`ops_worker machine_update slot_claude_home`, `install.sh
+  --slot-claude-home`, `install.ps1 -SlotClaudeHome`), read at the daemon's start, which sets `FF_CLAUDE_SLOT_HOMES` for
+  its agent hosts. `warn` makes and fills the homes and moves no agent; `on` moves them; `off` (the default) makes nothing
+  and moves nobody. Windows refuses it (each home would need its own Low labels): stage 4.
+- **Way back.** `slot_claude_home off` and a daemon restart: new agents start in the shared home. The slot homes stay on
+  disk (about 25 MB each) and their transcripts were never in them.
+
 ## Known limits
 
 - **Linux is warn-only until its kernel has Landlock ABI 9 (Linux 7.1)** (w5748, w6443). Below it a fenced run reaches
