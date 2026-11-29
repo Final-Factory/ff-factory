@@ -58,6 +58,8 @@ export interface UnityDeps {
   bridgeUpSince?(project: string, since: number): boolean;
   /** w5901: a file's mtime in ms (the editor's log, whether its boot still makes progress); undefined when it is not there. */
   mtime?(file: string): number | undefined;
+  /** w6991: the last `bytes` of a file as text (the editor's log, how it ended); undefined when it is not there. */
+  tail?(file: string, bytes: number): string | undefined;
   /** w5901: a line for the daemon log. */
   log?(line: string): void;
   exists(p: string): boolean;
@@ -104,6 +106,20 @@ export interface FencedLaunchOpts {
  * take most of an hour). Looked at every POLL_MS.
  */
 export const BOOT = { POLL_MS: 5_000, STALL_MS: 10 * 60_000, CAP_MS: 90 * 60_000 };
+
+/** w5901/w6991: how a boot check ended: the bridge came up, the fallback ran, a stop or start ended it, or a clean quit. */
+export type BootCheck = 'up' | 'fell-back' | 'ended' | 'closed';
+
+/**
+ * w6991: whether an editor's log ends with Unity's own clean shutdown: a quit from its window or menu (a person's close),
+ * or the editor quitting by itself. Unity writes "Cleanup mono" once its shutdown has begun (in the last 64 KB of every
+ * gracefully stopped sandbox-editor log on BEAST, 2026-11-29; "Checking for leaked weakptr" after it is missing where the
+ * stop's grace ran out); a kill from outside or a crash ends before it.
+ * A crash's "Crash!!!" or a refused license still counts as a failed start.
+ */
+export function closedCleanly(logEnd: string): boolean {
+  return /Cleanup mono/.test(logEnd) && !/Crash!!!|No valid Unity Editor license/.test(logEnd);
+}
 
 /**
  * w5901: the environment a fenced Windows launch runs with (the Low launcher and the editor it starts) and its log line:
@@ -585,7 +601,15 @@ export class MacUnity {
   /** w5901: bumped by every start and stop, so a boot check of an editor stopped or started again since then ends. */
   private launchGen = 0;
   /** w5901: the running boot check of the last minimal-environment start, if any (tests await it). */
-  bootChecking?: Promise<'up' | 'fell-back' | 'ended'>;
+  bootChecking?: Promise<BootCheck>;
+
+  /**
+   * w6991: the sandbox pool drops this editor object (a release, a delete) and leaves the editor itself as it is: a boot
+   * check still running ends, so it never restarts an editor in a sandbox the pool no longer has.
+   */
+  release(): void {
+    this.launchGen++;
+  }
 
   constructor(repo: string, deps?: UnityDeps, bin?: () => string, platform: UnityPlatform = 'darwin', where: UnityLocation = {}, opts: { logFile?: string; fence?: () => EditorFence | undefined; env?: Record<string, string> | (() => Record<string, string>); gitPackages?: GitPackages } = {}) {
     this.repo = norm(repo);
@@ -857,9 +881,12 @@ export class MacUnity {
    * When it does not (it exits first, or no status within the start timeout, BOOT), this sandbox keeps the daemon's whole
    * environment until the daemon restarts, a WARNING names what the minimal one left out (names only, never a value), and
    * the editor starts again once with the whole one, which is not checked again. A stop or another start meanwhile (a
-   * person's, a tool's, the watch's restart) ends the check: that is not a failed start. Never throws.
+   * person's, a tool's, the watch's restart) ends the check: that is not a failed start. w6991: neither is an editor a person
+   * closed with its own quit while it loaded (its log ends with Unity's clean shutdown, closedCleanly): it is logged and
+   * not started again. A kill from outside (Task Manager) leaves no such sign and still counts, as the WARNING says.
+   * Never throws.
    */
-  private async bootCheck(gen: number, launchedAt: number, minimal: FencedEditorEnv | undefined): Promise<'up' | 'fell-back' | 'ended'> {
+  private async bootCheck(gen: number, launchedAt: number, minimal: FencedEditorEnv | undefined): Promise<BootCheck> {
     const log = (line: string) => (this.d.log ? this.d.log(line) : console.log(new Date().toISOString(), line));
     const min = (ms: number) => `${Math.round(ms / 60_000)} min`;
     try {
@@ -875,7 +902,14 @@ export class MacUnity {
         const logAt = this.logFile ? this.d.mtime?.(this.logFile) : undefined;
         const quiet = now - Math.max(launchedAt, logAt ?? launchedAt);
         let why: string | undefined;
-        if (!alive && seen) why = 'it exited before its MCP bridge came up';
+        if (!alive && seen) {
+          const end = this.logFile ? this.d.tail?.(this.logFile, 64 * 1024) : undefined;
+          if (end !== undefined && closedCleanly(end)) {
+            log(`editor env (w6991): ${this.repo} quit cleanly before its MCP bridge came up (its log ends with Unity's own shutdown: closed by a person or by itself, not a failed start); not started again, and it keeps the minimal environment`);
+            return 'closed';
+          }
+          why = 'it exited before its MCP bridge came up, without a clean shutdown in its log (a crash, or a kill from outside such as Task Manager, which cannot be told apart)';
+        }
         else if (!alive && now - launchedAt >= 60_000) why = 'its process never showed';
         else if (now - launchedAt >= BOOT.CAP_MS) why = `no MCP bridge status within ${min(BOOT.CAP_MS)} of its start`;
         else if (quiet >= BOOT.STALL_MS) why = `no MCP bridge status, and its log silent for ${min(quiet)}`;
@@ -1004,6 +1038,21 @@ export function realDeps(platform: UnityPlatform = 'darwin', log: (line: string)
     mtime: (file) => {
       try {
         return fs.statSync(file).mtimeMs;
+      } catch {
+        return undefined;
+      }
+    },
+    tail: (file, bytes) => {
+      try {
+        const fd = fs.openSync(file, 'r');
+        try {
+          const size = fs.fstatSync(fd).size;
+          const buf = Buffer.alloc(Math.min(bytes, size));
+          fs.readSync(fd, buf, 0, buf.length, size - buf.length);
+          return buf.toString('utf8');
+        } finally {
+          fs.closeSync(fd);
+        }
       } catch {
         return undefined;
       }

@@ -1073,7 +1073,9 @@ Then trial E on one machine as the stricter variant, if the holes or Low's quirk
   of #1290, lothsahn's lockout rule). A Low worker can read a Low editor's environment, so `launchFenced` no longer hands
   it the daemon's whole `process.env` (daemon.json `env` included): it starts the launcher and the editor with
   `fencedEditorEnv` (`machine/editorEnv.ts`, through `fencedLaunchEnv` in `machine/unity.ts`): Windows' own variables, the
-  root's folders (`rootEnv`: Unity reads `UPM_CACHE_ROOT` and `ASSETSTORE_CACHE_PATH`), `UNITY_MCP_*`, the switches the
+  root's folders (`rootEnv`: Unity reads `UPM_CACHE_ROOT` and `ASSETSTORE_CACHE_PATH`), the bridge's own switches one by
+  one (w6991: `UNITY_MCP_STATUS_DIR`, `UNITY_MCP_ALLOW_BATCH`, `UNITY_MCP_DISABLE_TELEMETRY`,
+  `UNITY_MCP_STDIO_COMMAND_TIMEOUT_MS`, every one com.coplaydev.unity-mcp@da7b9ae4aeeb reads; no `UNITY_MCP_` prefix), the switches the
   game's editor scripts read (`FF_TEST_HISTORY`, `UNITY_JOBS_NATIVE_LEAK_DETECTION_MODE`), then the launch's own
   variables (a name the launch sets itself, such as `TMPDIR`, is replaced, not reported left out); any name or value
   shaped like a credential (`secretEnvNames`) is dropped even where allowed. Licensing needs no variable
@@ -1086,7 +1088,11 @@ Then trial E on one machine as the stricter variant, if the holes or Low's quirk
     minimal environment (<why>)` line naming what the minimal one left out. That sandbox keeps the whole environment
     (`fullEnvFallback`, in memory) until the daemon restarts, and its starts log `... with the daemon's whole environment
     (the full-env fallback, until the daemon restarts)`. Any stop or start while the check runs ends it, so a person's
-    stop is no failed start. Tests: `server/w5901FencedEditorEnv.test.ts`, `server/editorEnv.test.ts`.
+    stop is no failed start; so is the pool's release of the sandbox (`MacUnity.release`, w6991). An editor that quit
+    with Unity's own shutdown while it loaded (its log has `Cleanup mono`, `closedCleanly`: a person closed its window,
+    or it quit by itself) is logged `editor env (w6991): ... quit cleanly` and not started again (w6991). A kill from
+    outside (Task Manager) or a crash leaves no such sign and still falls back; the WARNING says it cannot tell them apart.
+    Tests: `server/w5901FencedEditorEnv.test.ts`, `server/editorEnv.test.ts`.
   - **Warn period** (BEAST's daemon.log, 60 starts 2026-11-26T17:29Z to 11-29T05:28Z): every start left out the same 25
     names (Chocolatey, NVM, DOTNET_ROOT, OneDrive, PowerShell's, the Claude folders, `FF_DAEMON_RPC`, `FF_UNITY_SLOTS`,
     `STEAM_USER`, `TMPDIR`; credential-like `FF_DAEMON_TOKEN`). None is read by the editor or the bridge: `STEAM_USER`

@@ -5,6 +5,7 @@ import { fencedEditorEnv, fullEnvFallback } from '../machine/editorEnv.ts';
 import { rootEnv } from '../machine/daemon.ts';
 import { DAEMON_ONLY_ENV } from './vault.ts';
 import { SECRET_ENV } from '../shared/secretShapes.ts';
+import { releasedEditors, repos, pool, ready } from './machineSandboxesTestKit.ts';
 
 const REPO = String.raw`F:\ffw\sandboxes\slot4`;
 const BIN = String.raw`C:\Program Files\Unity\Hub\Editor\6000.3.19f1\Editor\Unity.exe`;
@@ -177,6 +178,101 @@ test('w5901: a launch that fails with the minimal env is tried again at once wit
   assert.match(w.lines.find((l) => /WARNING/.test(l))!, /its launch failed: could not start the launcher.*GH_TOKEN/);
   noValue(w.lines);
   assert.equal(fullEnvFallback.has(REPO), true);
+  fullEnvFallback.clear();
+});
+
+test('w6991: only the UNITY_MCP_ names the bridge reads reach the editor; another one under the prefix is left out', () => {
+  const base = { ...daemonEnv(), UNITY_MCP_AUTH: 'short', UNITY_MCP_ALLOW_BATCH: '1', UNITY_MCP_STDIO_COMMAND_TIMEOUT_MS: '60000', UNITY_MCP_DISABLE_TELEMETRY: '1' };
+  const r = fencedEditorEnv(base, FENCE.env);
+  assert.equal(r.env.UNITY_MCP_AUTH, undefined);
+  assert.equal(r.env.UNITY_MCP_INNOCENT_NAME, undefined);
+  assert.ok(r.stripped.includes('UNITY_MCP_AUTH'));
+  assert.equal(r.env.UNITY_MCP_ALLOW_BATCH, '1');
+  assert.equal(r.env.UNITY_MCP_STDIO_COMMAND_TIMEOUT_MS, '60000');
+  assert.equal(r.env.UNITY_MCP_DISABLE_TELEMETRY, '1');
+  assert.equal(r.env.UNITY_MCP_STATUS_DIR, FENCE.env.UNITY_MCP_STATUS_DIR);
+});
+
+test('w6991: an editor a person closed with its own quit while it loaded is not started again; a kill from outside still is, and the WARNING says it cannot tell', async () => {
+  fullEnvFallback.clear();
+  const a = fakeWin({ exitAfter: 3 });
+  (a.u as unknown as { d: UnityDeps }).d.tail = () => 'Shut down.\nCleanup mono\n';
+  await a.u.start();
+  assert.equal(await a.u.bootChecking, 'closed');
+  assert.equal(a.w.launches.length, 1);
+  assert.equal(fullEnvFallback.has(REPO), false);
+  assert.ok(!a.w.lines.some((l) => /WARNING/.test(l)));
+  assert.match(a.w.lines.find((l) => /quit cleanly/.test(l))!, /not started again/);
+
+  const b = fakeWin({ exitAfter: 3 });
+  (b.u as unknown as { d: UnityDeps }).d.tail = () => '[Licensing::Client] ...\nCrash!!!\nCleanup mono\n';
+  await b.u.start();
+  assert.equal(await b.u.bootChecking, 'fell-back');
+  assert.match(b.w.lines.find((l) => /WARNING/.test(l))!, /without a clean shutdown in its log .*cannot be told apart/);
+  fullEnvFallback.clear();
+});
+
+test('w6991: a sandbox the pool releases mid-boot is never started again by its boot check', async () => {
+  fullEnvFallback.clear();
+  const { w, u } = fakeWin({ exitAfter: 3 });
+  await u.start();
+  const check = u.bootChecking;
+  u.release();
+  assert.equal(await check, 'ended');
+  assert.equal(w.launches.length, 1);
+  assert.equal(fullEnvFallback.has(REPO), false);
+});
+
+test('w6991: the pool tells the editor object it drops on a release, so its boot check ends', async (t) => {
+  const r = repos();
+  t.after(r.cleanup);
+  const { p } = pool(r);
+  await p.create({ id: 'sb1', branch: 'sandbox/sb1', base: 'origin/master', seedLibrary: false, startUnity: false });
+  await ready(p, 'sb1');
+  await p.unity('sb1', 'start');
+  const where = p.list().find((x) => x.id === 'sb1')!.path;
+  releasedEditors.clear();
+  assert.match(p.release('sb1'), /^Released sandbox sb1/);
+  assert.ok(releasedEditors.has(where), 'release() did not reach the editor object');
+});
+
+test("w6991: the watch's restart during a boot check ends it and starts a new one; the fallback start sets no boot check of its own", async () => {
+  fullEnvFallback.clear();
+  const a = fakeWin();
+  await a.u.start();
+  const first = a.u.bootChecking;
+  await a.u.restart({ force: true }); // MacUnityWatch's restart of a hung editor
+  assert.equal(await first, 'ended');
+  assert.notEqual(a.u.bootChecking, first);
+  assert.equal(a.w.launches[1].opts?.fullEnv, false, 'the restart tries the minimal environment again');
+  a.w.bridge = true;
+  assert.equal(await a.u.bootChecking, 'up');
+  assert.ok(!a.w.lines.some((l) => /WARNING/.test(l)));
+
+  const b = fakeWin({ exitAfter: 3 });
+  await b.u.start();
+  const check = b.u.bootChecking;
+  assert.equal(await check, 'fell-back');
+  assert.equal(b.u.bootChecking, check, 'the full-env start set a boot check of its own');
+  assert.equal(b.w.launches.length, 2);
+  fullEnvFallback.clear();
+});
+
+test('w6991: a full-env launch that also throws after the minimal one threw fails the start, once, with the sandbox kept on the whole env', async () => {
+  fullEnvFallback.clear();
+  const { w, u } = fakeWin();
+  const deps = (u as unknown as { d: UnityDeps }).d;
+  let tries = 0;
+  deps.launchFenced = async (_f, _bin, _args, _cwd, env, opts) => {
+    tries++;
+    opts?.onEnv?.(fencedEditorEnv(daemonEnv(), env));
+    throw new Error(opts?.fullEnv ? 'the whole env failed too' : 'could not start the launcher');
+  };
+  await assert.rejects(u.start(), /the whole env failed too/);
+  assert.equal(tries, 2, 'tried the minimal env, then the whole one, and no more');
+  assert.equal(fullEnvFallback.has(REPO), true);
+  assert.equal(w.lines.filter((l) => /WARNING/.test(l)).length, 1);
+  noValue(w.lines);
   fullEnvFallback.clear();
 });
 
