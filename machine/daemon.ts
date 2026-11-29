@@ -2458,7 +2458,7 @@ export class Daemon {
     if (this.runnerEnv) this.timers.push(setInterval(loopLabel('timer runnerEnv.tick', () => void this.runnerEnv?.tick()), 60_000));
     this.timers.push(setInterval(loopLabel('timer hookRefresh.tick', () => void this.hookRefresh.tick()), 60_000));
     // w6902: a first look a minute after the start (Windows says once it has nothing to look at), then every 10 minutes
-    this.timers.push(setTimeout(loopLabel('timer licenseHeal.first', () => void this.licenseHeal.tick()), 60_000));
+    this.timers.push(setTimeout(loopLabel('timer licenseHeal.first', () => void this.licenseHeal.tick()), 60_000).unref()); // never what keeps a process alive
     if (process.platform !== 'win32') this.timers.push(setInterval(loopLabel('timer licenseHeal.tick', () => void this.licenseHeal.tick()), LICENSE_LOOK_EVERY_MS));
     if (this.ciFirst.enabled) this.timers.push(setInterval(loopLabel('timer ciFirst.tick', () => void this.ciFirst.tick()), 60_000));
     if (this.runnerPriority.mode !== 'off') {
