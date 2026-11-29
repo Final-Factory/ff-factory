@@ -309,6 +309,25 @@ up to 24 hours, then said and dropped. One seen back 6 minutes after its restart
 for that temp folder, across daemon restarts too. Every action is a `runner env:` line in the daemon log; nothing here
 ever stops an agent from starting. Tests: `server/w5999RunnerEnv.test.ts`.
 
+### The runners' ci-park hook copies stay fresh (w6847)
+
+The game repo's job-started hook (`scripts/bench/install_ci_runner_hook.sh`) runs copies of `bench_queue.py` and
+`ci_runner_hook.sh` in `<runner>/bench-hook/`, and nothing refreshed them: copies from before w5545 (game repo
+f64dd40a91, 2026-11-25) read `<root>/tmp/bench.lock`, not the daemon's `<root>/daemon/bench.queue`, and parked no job
+during an exclusive timing (biscuit's ffu-biscuit-2, w6839; BEAST's two runners, w6841/w6849). Every 10 minutes
+`machine/hookRefresh.ts` reads both files at origin/master in the main clone (`git cat-file` with `GIT_OPTIONAL_LOCKS=0`,
+the clone is not changed), with every earlier blob each had there (`git log --raw`), and rewrites each installed copy
+that differs (beside it, then renamed over it, its mode kept), in every running runner this instance owns that is not an
+operations runner. Two fences no setting opens (review of #1611, w6891): only a runner folder inside this install's worker
+root is written (`insideRoot`: realpath, case and drive folded on Windows, so `C:\Users\rydin\ffu-runner` on BEAST, m3's
+`~/ffu-runner` and a link out of the root stay the installer's or an ops job's, and a second instance on BEAST never writes
+Final Factory's runners), and only a copy that is one of the file's earlier blobs on origin/master is replaced (a copy
+from a newer master than a clone nobody fetched, or edited by hand, is said once and left alone). A hook is read as each
+job starts, so no runner restarts. A runner with no hook is left to the installer (its `.env` line is read only at the
+listener's start); the bench pause warns about it once a ticket. `daemon.json` `ciHookRefresh`: unset or `warn` only logs
+`would refresh` (lothsahn's lockout rule: enforce is turned on in its own change once those lines read right), `enforce`
+refreshes, `off` stops it. Its lines start `ci hook refresh:`; a failure is said once per runner, file and reason.
+
 ### Each daemon changes only its own instance's runners (w6853, enforced since w6861)
 
 A machine can run several FF Factory instances, each with its own daemon and worker root (BEAST: Final Factory at

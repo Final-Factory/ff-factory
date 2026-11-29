@@ -44,6 +44,7 @@ export const FEATURE_KEYS = [
   'winCiFirst',
   'runnerPriority',
   'runnerOwnership',
+  'ciHookRefresh',
   'pathFence',
   'storeLock',
   'sharedLock',
