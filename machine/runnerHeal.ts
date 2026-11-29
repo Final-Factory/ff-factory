@@ -20,6 +20,15 @@ export function runnerHealMode(configured: unknown): RunnerHealMode {
   return configured === 'off' || configured === 'enforce' ? configured : 'warn';
 }
 
+/** The daemon's start-up line for daemon.json runnerEnvHeal (w7013), every OS, so a person sees the switch took without
+ * reading daemon.json; a value that is not off, warn or enforce is named (it counts as warn). Log only: the heal itself still
+ * reads daemon.json at every look. */
+export function runnerEnvHealLine(configured: unknown): string {
+  const mode = runnerHealMode(configured);
+  const odd = configured !== undefined && configured !== mode ? ` (daemon.json runnerEnvHeal ${JSON.stringify(configured)} is not off, warn or enforce)` : configured === undefined ? ' (the default: daemon.json has no runnerEnvHeal)' : '';
+  return `runner env heal: ${mode}${odd} (w7013)`;
+}
+
 /** At most this many heals of one runner in HEAL_WINDOW_MS. */
 export const HEALS_PER_DAY = 3;
 export const HEAL_WINDOW_MS = 24 * 3_600_000;
