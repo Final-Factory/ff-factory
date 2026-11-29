@@ -84,9 +84,12 @@ test('w6902: parsers read ps etime, ss -xapn lines and the client command line',
   assert.ok(!isHub(EDITOR.cmd));
 });
 
-test('w6902: licenseHealMode is warn by default on a real daemon (the lockout rule), off in tests, enforce and off as set', () => {
+test('w6902: licenseHealMode is enforce by default on a real daemon, off in tests, warn and off as set, an unknown value warn', () => {
   assert.equal(licenseHealMode(false, 'enforce'), 'off');
-  assert.equal(licenseHealMode(true), 'warn');
+  assert.equal(licenseHealMode(false), 'off');
+  assert.equal(licenseHealMode(true), 'enforce');
+  assert.equal(licenseHealMode(true, null), 'enforce');
+  assert.equal(licenseHealMode(true, 'warn'), 'warn');
   assert.equal(licenseHealMode(true, 'enforce'), 'enforce');
   assert.equal(licenseHealMode(true, 'off'), 'off');
   assert.equal(licenseHealMode(true, 'nonsense'), 'warn');

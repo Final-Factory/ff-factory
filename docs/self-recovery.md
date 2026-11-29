@@ -374,7 +374,7 @@ every runner on the machine, the runner priority (`machine/runnerPriority.ts`) o
 Dev Drive grow restart (`machine/hostGuard.ts`) starts the runners a grow of its own drive ended. Tests:
 `server/w6853RunnerOwner.test.ts`.
 
-### Unity's licensing client after a /tmp clean-up (w6902, warn-only for now)
+### Unity's licensing client after a /tmp clean-up (w6902)
 
 Unity Hub, or an editor that finds none running, starts `Unity.Licensing.Client --namedPipe Unity-LicenseClient-<user>`.
 On Linux and macOS it listens on the Unix sockets `/tmp/Unity-LicenseClient-<user>.sock` and `-notifications.sock` (it
@@ -407,12 +407,15 @@ said and left alone. Unity Hub and the editors are never signalled. A daemon.jso
 - **Windows:** the client's channel is a named pipe (`\.\pipe\Unity-LicenseClient-<user>`) in the kernel's pipe file
   system, which lasts as long as the client holds it; no clean-up can remove it. A no-op, said once at the start.
 
-**Warn-only (lothsahn's lockout rule):** `daemon.json` `licenseClientHeal`: unset or `warn` only logs `license heal: would
-restart Unity licensing client pid <pid> (<when>): it listens on /tmp/...sock, which is gone ...`, `enforce` ends it, `off`
-stops the check. The setting is read again at every look, so the ops worker's edit over ssh takes effect with no daemon
-restart or person at the machine (`warn` or `off` is the recovery). Enforce becomes the default in its own change once the
-warn lines read right. Each look's result is logged when it changes and every 6 hours (`license heal: looked (periodic):
-pid <pid> healthy (/tmp/Unity-LicenseClient-<user>.sock) (w6902, warn)`); the same finding about the same client at most
+**Enforce by default (since w6902's second change):** `daemon.json` `licenseClientHeal`: unset or `enforce` ends the
+orphan, `warn` only logs `license heal: would restart Unity licensing client pid <pid> (<when>): it listens on
+/tmp/...sock, which is gone ...`, `off` stops the check, and a value it does not know counts as `warn`. The first change
+shipped warn-only by lothsahn's lockout rule; biscuit's first look after that deploy read `license heal: looked
+(periodic): pid 3152450 healthy (/tmp/Unity-LicenseClient-ben-ryding.sock) (w6902, warn)` (2026-11-29T04:04:58Z, w6933),
+the client and both sockets as `ps` and `ss` showed them. The setting is read again at every look, so the ops worker's
+edit over ssh takes effect with no daemon restart or person at the machine (`warn` or `off` is the recovery). Each look's
+result is logged when it changes and every 6 hours (`license heal: looked (periodic): pid <pid> healthy
+(/tmp/Unity-LicenseClient-<user>.sock) (w6902, enforce)`); the same finding about the same client at most
 once an hour. Tests: `server/w6902LicenseHeal.test.ts`.
 
 ### CI jobs go first on biscuit (w5322)

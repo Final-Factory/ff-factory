@@ -24,8 +24,9 @@
 //   which lives as long as the client's handle: no clean-up can remove it. A no-op.
 //
 // Setting licenseClientHeal (daemon.json), read again at every look so the ops worker can change it over ssh with no
-// restart: unset or "warn" only logs what it would end ("would restart ..."), "enforce" ends it, "off" stops the check.
-// Warn is the default by lothsahn's lockout rule; enforce becomes the default in its own change once the warn lines read right.
+// restart: unset or "enforce" ends it, "warn" only logs what it would end ("would restart ..."), "off" stops the check.
+// Warn was the default by lothsahn's lockout rule until biscuit's warn lines read right (w6933); a value it does not know
+// counts as warn, never enforce.
 import fs from 'node:fs';
 import path from 'node:path';
 import { run } from '../server/proc.ts';
@@ -45,6 +46,7 @@ const FRESH_WAIT_MS = 30_000;
 
 export function licenseHealMode(real: boolean, configured?: unknown): LicenseHealMode {
   if (!real) return 'off';
+  if (configured === undefined || configured === null) return 'enforce';
   return configured === 'off' || configured === 'enforce' ? configured : 'warn';
 }
 
