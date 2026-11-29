@@ -906,7 +906,7 @@ test('w6998, the seventh review of PR #1673, M-1: git-lfs writes nothing in the 
   assert.ok(warn.dirty >= 2, String(warn.dirty));
   assert.deepEqual(filesIn(outside), [], 'warn: nothing in the lfs.storage');
   assert.deepEqual(filesIn(own), before, 'warn: nothing in .git/lfs');
-  const c = (await runMoveRescue(deps(root, { targets: [{ dir: clone, label: 'sandbox agent4' }] }))).checkouts[0]!;
+  const c = (await runMoveRescue(deps(root, { targets: [{ dir: clone, label: 'sandbox agent4' }], git: async (args, cwd, env) => { const r = await runGit(args, cwd, args.includes('push') ? { ...env, GIT_TRACE: '1', GIT_TRACE_SETUP: '1' } : env); if (args.includes('push')) console.log('DIAG-M1', JSON.stringify({ args, cwd, code: r.code, out: r.out, err: r.err })); return r; } }))).checkouts[0]!;
   assert.equal(c.rescue?.pushed, true, JSON.stringify(c));
   assert.deepEqual(filesIn(outside), [], 'nothing in the lfs.storage');
   assert.deepEqual(filesIn(own), before, 'nothing in .git/lfs');
