@@ -195,9 +195,10 @@ export function resetHelperFlags(): void {
 }
 
 /** Runs each tool's --version (in parallel, 15 s each) and reads the daemon's feature keys and the install's helpers. */
-export async function probeBaseline(o: { run: ProbeRun; cfg: Record<string, unknown>; root?: string; appDir?: string; home?: string; claude?: string; platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; exists?: (p: string) => boolean; ps?: (script: string) => Promise<string>; helperWaitMs?: number; daemonExe?: string }): Promise<MachineBaseline> {
+export async function probeBaseline(o: { run: ProbeRun; cfg: Record<string, unknown>; root?: string; appDir?: string; home?: string; claude?: string; platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; exists?: (p: string) => boolean; ps?: (script: string) => Promise<string>; helperWaitMs?: number; daemonExe?: string; helpers?: Record<string, string> }): Promise<MachineBaseline> {
   const cmds = toolCommands(o);
-  const helpers = helperFlagsFor(() => installFlags(o.root, o.platform ?? process.platform, o.ps ?? localPs, o.env), o.helperWaitMs ?? 15_000);
+  // w7093 review: `helpers`, a helper read already finished (the late one a hello went without), is taken as it is, not read again.
+  const helpers = o.helpers ? Promise.resolve(o.helpers) : helperFlagsFor(() => installFlags(o.root, o.platform ?? process.platform, o.ps ?? localPs, o.env), o.helperWaitMs ?? 15_000);
   const entries = await Promise.all(
     Object.entries(cmds).map(async ([name, [cmd, args]]) => {
       // No command: the tool is known missing without running anything, and its one argument says how (daemonPythonCommand).

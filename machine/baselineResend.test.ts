@@ -9,7 +9,7 @@ import { MachineManager } from '../server/machines.ts';
 import { SessionManager } from '../server/sessions.ts';
 import { Store } from '../server/store.ts';
 import type { Machine } from '../shared/types.ts';
-import { helperFlagsFor, helperReadInFlight, resetHelperFlags } from './baseline.ts';
+import { helperFlagsFor, helperReadInFlight, probeBaseline, resetHelperFlags } from './baseline.ts';
 
 test('w7093: a helper read that outlasts the hello is in flight until it finishes, then gone', async () => {
   resetHelperFlags();
@@ -42,4 +42,19 @@ test("w7093: the portal keeps a baseline the daemon sends again, within the hell
   assert.equal((b.flags as Record<string, unknown>).bad, undefined, "kept as short strings, as the hello's");
   send({ type: 'baseline', baseline: 'bogus' });
   assert.equal(store.machines.get('pc')!.info!.baseline!.flags['install.slotRules'], 'ok', 'a baseline it cannot read changes nothing');
+});
+
+test('w7093 review: a finished late read is sent as it is, not read a second time', async () => {
+  resetHelperFlags();
+  const run = async () => ({ code: 0, stdout: 'tool 1.2.3', stderr: '' });
+  let reads = 0;
+  const ps = async () => {
+    reads++;
+    return '';
+  };
+  const b = await probeBaseline({ run, cfg: {}, root: 'R', claude: 'claude', platform: 'win32', env: {}, exists: () => false, ps, helpers: { 'install.slotRules': 'ok' } });
+  assert.equal(b.flags['install.slotRules'], 'ok');
+  assert.equal(reads, 0, 'no firewall read');
+  assert.equal(helperReadInFlight(), undefined);
+  resetHelperFlags();
 });
