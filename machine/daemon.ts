@@ -71,7 +71,7 @@ import { liveRunGuardModeOf } from './liveRunGuard.ts';
 import { ReadLog, readLogModeOf } from './readLog.ts';
 import { gitPackagesModeOf } from './gitPackages.ts';
 import { UnitySlots, editorInstancePid, editorInstancePidAsync, gamePlayers, unityProcesses, writeShims, isAlive, runsIn, slotRpcHandlers, slotsDir, type Preempt } from './unitySlots.ts';
-import { McpScopes, mcpHomeStatusDir, mcpStatusDir, resolveUnityMcpServer, scopedUnityMcp, uvPythonPin, uvWarmRuns, mcpPlaces, workerEditorStatusDir, type StdioServer } from './unityMcp.ts';
+import { McpScopes, mcpHomeStatusDir, mcpStatusDir, resolveUnityMcpServer, scopedUnityMcp, uvPythonPin, uvWarmRuns, withPinnedUvx, mcpPlaces, workerEditorStatusDir, type StdioServer } from './unityMcp.ts';
 import { readStatusFilesAsync, type StatusFile } from '../server/unityMcp.ts';
 import { addSecretEnv, addSecretValues, redactSecrets, redactValue, skippedSecrets } from '../server/secrets.ts';
 import { CliScrubber, type CliScrubReport } from '../server/cliScrub.ts';
@@ -170,7 +170,8 @@ import { SteamStarter, realSteamStartDeps, steamStartMsgProblem, type SteamStart
 import { DaemonRpc, RpcRefused, legacyRpcInfoFile, loadRpcKey, makeToken, rpcInfoFile, rpcKeyFile, RPC_ENV, TOKEN_ENV, type RpcHandler } from './daemonRpc.ts';
 import { BenchProxy } from './benchProxy.ts';
 import { MEDIUM_AGENT_VAR, fixUserPath, planMediumCaches, planMediumFolders, type MediumCaches, type MediumCachesMode, type MediumFolders, type MediumFoldersMode } from './mediumFolders.ts';
-import { UvCachePruner, applyMediumUvToolDir, findUv, mediumUvCacheDir, mediumUvCacheFor, runQuiet, runQuietEnv, sandboxUvEnv, seedCargoHome, warmUvCache, workerCargoHome, workerCargoHomeDir, workerDeterminismAuditDir, workerToolCacheEnv, workerUvCacheDir } from './sharedCaches.ts';
+import { UvCachePruner, applyMediumUvToolDir, findUv, pinnedUv, mediumUvCacheDir, mediumUvCacheFor, runQuiet, runQuietEnv, sandboxUvEnv, seedCargoHome, warmUvCache, workerCargoHome, workerCargoHomeDir, workerDeterminismAuditDir, workerToolCacheEnv, workerUvCacheDir } from './sharedCaches.ts';
+import { PINNED_UV } from '../server/uvGhPin.ts';
 import { DISK_CRITICAL_GB_DEFAULT, machinePlatformOf, priorityRank, type AttachmentRef, type BenchPriority, type FfuSlotsReport, type CompactionTrigger, type HostHealth, type HostStats, type NoTimedRuns, type TimedAskMark, type PersonPlayReport, type SandboxPoolSettings, type SessionInfo, type TranscriptEvent } from '../shared/types.ts';
 import { isMainModule } from './isMain.ts';
 
@@ -1712,9 +1713,9 @@ export class Daemon {
     });
     // w6314: a prune inside the shared-lock folders (the shared uv seed) is the daemon's own write for the warn watch.
     const pruneAround = (dir: string) => <T>(f: () => Promise<T>) => asDaemonWrite(this.sharedWrites, cfg.root, [dir], f);
-    if (cfg.root) this.uvPruner = new UvCachePruner({ dir: workerUvCacheDir(cfg.root), uv: () => findUv(), run: runQuiet, log, around: pruneAround(workerUvCacheDir(cfg.root)) });
+    if (cfg.root) this.uvPruner = new UvCachePruner({ dir: workerUvCacheDir(cfg.root), uv: () => this.pinnedUvDecision()?.uv ?? findUv(), run: runQuiet, log, around: pruneAround(workerUvCacheDir(cfg.root)) });
     // w5565: the daemon's and Medium agents' own cache, pruned on its own clock.
-    if (cfg.root) this.mediumUvPruner = new UvCachePruner({ dir: mediumUvCacheDir(cfg.root), uv: () => findUv(), run: runQuiet, log, around: pruneAround(mediumUvCacheDir(cfg.root)) });
+    if (cfg.root) this.mediumUvPruner = new UvCachePruner({ dir: mediumUvCacheDir(cfg.root), uv: () => this.pinnedUvDecision()?.uv ?? findUv(), run: runQuiet, log, around: pruneAround(mediumUvCacheDir(cfg.root)) });
     this.ffuRetry = this.makeFfuRetry();
     this.cleaner = new CleanupRunner({
       // Below the pool's disk_critical_gb a pass may take a live Unity cache, the last resort (w2752).
@@ -2286,7 +2287,7 @@ export class Daemon {
     const place = spec.sandbox;
     fs.mkdirSync(mcpHomeStatusDir(appDir, place), { recursive: true });
     this.syncMcpScopes();
-    return { UnityMCP: scopedUnityMcp(server, appDir, place, this.cfg.unityMcpScopedHome !== false) };
+    return { UnityMCP: scopedUnityMcp(withPinnedUvx(server, () => this.pinnedUvDecision()), appDir, place, this.cfg.unityMcpScopedHome !== false) };
   }
 
   /** Bring every place's Unity MCP status folder up to date, from the editor pids the watches know. */
@@ -2690,11 +2691,11 @@ export class Daemon {
     // Agents run it against the worker install's uv cache, which nothing else fills (w5377); w5565: Medium agents against
     // their own (mediumUvCacheDir), sandbox agents against the workers' one. One after the other: the same uv downloads.
     if (mcp.server && this.cfg.root) {
-      const { command, args } = mcp.server;
+      const { command, args } = withPinnedUvx(mcp.server, () => this.pinnedUvDecision());
       const root = this.cfg.root;
       void (async () => {
         for (const [dir, forWhom] of [[mediumUvCacheDir(root), 'Medium agents'], [workerUvCacheDir(root), 'sandbox agents']] as const) {
-          const m = await this.uvWarmAsDaemon(dir, () => warmUvCache(command, uvWarmRuns({ command, args }), dir, runQuietEnv, uvPythonPin(appDirOfConfig(this.cfg)), forWhom, { root, appDir: appDirOfConfig(this.cfg) })).catch((e) => `unity mcp: filling the uv cache for ${forWhom} failed: ${(e as Error).message}`);
+          const m = await this.uvWarmAsDaemon(dir, () => warmUvCache(command, uvWarmRuns({ command, args }), dir, runQuietEnv, uvPythonPin(appDirOfConfig(this.cfg)), forWhom, { root, appDir: appDirOfConfig(this.cfg), pinnedUvx: this.pinnedUvDecision()?.uvx })).catch((e) => `unity mcp: filling the uv cache for ${forWhom} failed: ${(e as Error).message}`);
           if (m) log(m);
         }
       })();
@@ -3590,7 +3591,11 @@ export class Daemon {
     if (spec.sandbox && this.cfg.root && process.platform === 'darwin' && this.workerFence) env.FF_UNITY_EDITOR_HOME = path.posix.join(this.cfg.root, 'home');
     // The root's agent node (w1742) after unity-slot: one fixed node path per machine, which the firewall rule names,
     // so no worker unpacks its own node into its temp folder (a new path, and a firewall prompt, every session).
-    const first = [this.slotBin, agentNodePathDir(this.cfg.root)].filter((d): d is string => !!d);
+    // w7004 step 3b: and the pinned uv's folder (tools\uv on Windows, the daemon's uv-<version> elsewhere), from the same
+    // decision as the Unity MCP's uvx and the prune: agents' own `uv run` shares the cache that prune empties of other uv
+    // versions' buckets. With none placed yet, the computer's uv on PATH, as before.
+    const uvDir = this.pinnedUvDecision() && path.dirname(this.pinnedUvDecision()!.uv);
+    const first = [this.slotBin, agentNodePathDir(this.cfg.root), uvDir].filter((d): d is string => !!d);
     if (first.length) {
       // Windows keeps it as "Path": the same key, or the agent would get two.
       const key = Object.keys(process.env).find((k) => k.toUpperCase() === 'PATH') ?? 'PATH';
@@ -4593,6 +4598,23 @@ export class Daemon {
       log: (l) => log(l),
     });
   }
+  private pinnedUvMemo?: { uv: string; uvx: string } | null;
+  /**
+   * w7004 step 3b: the pinned uv 0.13.10 (sharedCaches.ts pinnedUv) every use of uv here runs, or undefined for the computer's
+   * own (findUv, the server's own uvx). Decided once, at the first use, and kept for the life of the process: the pinned copy
+   * can appear mid-process (an update places it), and moving the uvx agents run without warming the cache for its buckets
+   * would leave them an empty cache and no Unity MCP bridge; `uv cache prune` of one uv version deletes the buckets of the
+   * other. The next daemon start asks again. The stamp check hashes the Windows copy once.
+   */
+  private pinnedUvDecision(): { uv: string; uvx: string } | undefined {
+    if (this.pinnedUvMemo === undefined) {
+      let why = 'not found';
+      const found = pinnedUv(this.cfg.root, appDirOfConfig(this.cfg), process.platform, { why: (w) => (why = w) });
+      this.pinnedUvMemo = found ?? null;
+      log(found ? `uv: the pinned uv ${PINNED_UV.version} at ${found.uv} (w7004)` : `uv: the pinned uv is not placed here yet (${why}); keeping ${findUv() ?? 'none'}`);
+    }
+    return this.pinnedUvMemo ?? undefined;
+  }
   /** A uv cache warm, as the daemon's own write when its cache is a shared-lock folder (w6314, review w6316 finding 1). */
   private uvWarmAsDaemon<T>(dir: string, f: () => Promise<T>): Promise<T> {
     return asDaemonWrite(this.sharedWrites, this.cfg.root, [dir], f);
@@ -5116,8 +5138,8 @@ export class Daemon {
       const mcp = resolveUnityMcpServer(this.cfg.unityMcpServer, this.cfg.repoPath);
       if (mcp.server) {
         const { APPDATA, LOCALAPPDATA } = lowEnv(root, undefined, 'PATH', undefined);
-        const server = mcp.server;
-        void this.uvWarmAsDaemon(workerUvCacheDir(root), () => warmUvCache(server.command, uvWarmRuns(server), workerUvCacheDir(root), runQuietEnv, { APPDATA, LOCALAPPDATA, ...uvPythonPin(appDirOfConfig(this.cfg)) }, 'Low agents', { root, appDir: appDirOfConfig(this.cfg) })).then((m) => m && log(m)).catch((e) => log(`unity mcp: filling the uv cache for Low agents failed: ${(e as Error).message}`));
+        const server = withPinnedUvx(mcp.server, () => this.pinnedUvDecision());
+        void this.uvWarmAsDaemon(workerUvCacheDir(root), () => warmUvCache(server.command, uvWarmRuns(server), workerUvCacheDir(root), runQuietEnv, { APPDATA, LOCALAPPDATA, ...uvPythonPin(appDirOfConfig(this.cfg)) }, 'Low agents', { root, appDir: appDirOfConfig(this.cfg), pinnedUvx: this.pinnedUvDecision()?.uvx })).then((m) => m && log(m)).catch((e) => log(`unity mcp: filling the uv cache for Low agents failed: ${(e as Error).message}`));
       }
       // w5347: a Low compiler server on an install's own path takes every Medium compile on the machine; end it at once.
       // w5938: off the event loop (compilerServersAsync), and one look at a time.

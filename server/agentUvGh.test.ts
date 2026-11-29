@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { LEFTOVER_MS, agentGhDir, agentGhStamp, agentUvDir, agentUvStamp, ensureAgentGh, ensureAgentUv, type AgentUvGhDeps } from './agentUvGh.ts';
+import { LEFTOVER_MS, agentGhDir, agentGhStamp, agentUvDir, agentUvStamp, ensureAgentGh, ensureAgentUv, pinnedUvReady, type AgentUvGhDeps } from './agentUvGh.ts';
 import { PINNED_GH, PINNED_UV, type PinnedTool } from './uvGhPin.ts';
 import { tmpDir } from './testTmp.ts';
 
@@ -422,4 +422,47 @@ test('the pins: a digest and a release URL for each build, Windows zips whose to
     assert.ok(pin.assets['win32-x64'].file.endsWith('.zip'));
     assert.equal(pin.assets['win32-x64'].inner, '', 'the Windows zips hold their files at the top');
   }
+});
+
+test('w7004 step 3b: pinnedUvReady is ok only for a whole-tree stamp of the pinned archive that every file of the copy still matches', () => {
+  const root = tmp();
+  const dir = agentUvDir(root);
+  assert.deepEqual(pinnedUvReady(root, 'x64'), { ok: false, why: 'none there' });
+  fs.mkdirSync(dir, { recursive: true });
+  const files = { 'uv.exe': 'uv', 'uvx.exe': 'uvx' };
+  const hash = (s: string) => crypto.createHash('sha256').update(s).digest('hex');
+  for (const [f, c] of Object.entries(files)) fs.writeFileSync(path.join(dir, f), c);
+  assert.equal(pinnedUvReady(root, 'x64').ok, false, 'the folder alone is not enough: no stamp');
+  const stamp = (o: object) => fs.writeFileSync(agentUvStamp(root), JSON.stringify({ version: PINNED_UV.version, archive: PINNED_UV.assets['win32-x64'].sha256, tree: true, files: Object.fromEntries(Object.entries(files).map(([f, c]) => [f, hash(c)])), ...o }));
+  stamp({});
+  assert.deepEqual(pinnedUvReady(root, 'x64'), { ok: true, why: 'stamped' });
+  stamp({ archive: sum });
+  assert.match(pinnedUvReady(root, 'x64').why, /a stamp of another build/, 'a stamp of another archive');
+  stamp({ version: '0.12.0' });
+  assert.equal(pinnedUvReady(root, 'x64').ok, false, 'a stamp of another version');
+  stamp({ tree: undefined });
+  assert.match(pinnedUvReady(root, 'x64').why, /before w7004 step 3a/, 'a stamp of the programs only');
+  stamp({});
+  fs.writeFileSync(path.join(dir, 'uvx.exe'), 'changed');
+  assert.match(pinnedUvReady(root, 'x64').why, /not the ones stamped.*uvx\.exe/, 'a changed program');
+  fs.writeFileSync(path.join(dir, 'uvx.exe'), 'uvx');
+  fs.writeFileSync(path.join(dir, 'uvx.dll'), 'planted');
+  assert.match(pinnedUvReady(root, 'x64').why, /uvx\.dll/, 'a file added beside the programs');
+  fs.rmSync(path.join(dir, 'uvx.dll'));
+  assert.equal(pinnedUvReady(root, 'x64').ok, true);
+  fs.writeFileSync(agentUvStamp(root), '{ not json');
+  assert.equal(pinnedUvReady(root, 'x64').ok, false, 'a stamp that cannot be read');
+  assert.match(pinnedUvReady(root, 'ia32').why, /no pinned uv .* build for win32-ia32/, 'a CPU with no pinned build');
+});
+
+test('w7004 step 3b: a copy ensureAgentUv placed against the pinned digest is the one pinnedUvReady accepts', async () => {
+  // A fake zip cannot meet the pinned digest, so the copy is placed with the test digest and stamped again as the pinned archive.
+  const root = tmp();
+  const { d } = uv();
+  assert.equal((await ensureAgentUv(root, d))?.status, 'installed');
+  assert.equal(pinnedUvReady(root, 'x64').ok, false, 'a stamp of the test digest is not the pinned archive');
+  const st = JSON.parse(fs.readFileSync(agentUvStamp(root), 'utf8')) as { archive: string };
+  st.archive = PINNED_UV.assets['win32-x64'].sha256;
+  fs.writeFileSync(agentUvStamp(root), JSON.stringify(st));
+  assert.deepEqual(pinnedUvReady(root, 'x64'), { ok: true, why: 'stamped' });
 });

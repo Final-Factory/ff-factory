@@ -13,8 +13,9 @@ import { PINNED_GH, PINNED_UV, type PinnedTarget, type PinnedTool } from './uvGh
  * machine/lowIntegrity.ts, w7004 step 3a): a copy unpacked in a stage under `tools`, which is Medium, inherits Medium and is
  * given no label, so Low workers read and run it and write none. A copy a Low worker could write (every one placed before step
  * 3a was labelled Low) or a Low agent cannot read or run is not current: it is replaced from a fresh download (labelsProblem).
- * Nothing uses them yet (no PATH change); a failure only says WARNING and returns undefined, so the install goes on as it was
- * (lothsahn's lockout rule). It writes only under the root; on C: it only runs Windows' own tar.exe and icacls (to read labels).
+ * Step 3b: the daemon runs the uv (the Unity MCP's uvx, its cache warm-up and the prune) from `tools\uv` once a stamp check
+ * passes (pinnedUvReady); gh is still used by nothing (no PATH change). A failure only says WARNING and returns undefined, so
+ * the install goes on as it was (lothsahn's lockout rule). It writes only under the root; on C: it only runs Windows' own tar.exe and icacls (to read labels).
  */
 
 export interface AgentUvGhDeps extends Pick<AgentGitDeps, 'exec' | 'say' | 'platform' | 'download' | 'now'> {
@@ -208,7 +209,7 @@ async function ensure(root: string, d: AgentUvGhDeps, s: Spec): Promise<AgentUvG
     fs.writeFileSync(stampFile, `${JSON.stringify({ version: s.pin.version, archive: want, tree: true, files: tree(dir).files } satisfies Stamp)}\n`);
     fs.rmSync(stage, { recursive: true, force: true });
     if (old) fs.rmSync(old, { recursive: true, force: true });
-    d.say(`${s.label}: ${s.pin.version} placed at ${dir} (not used yet, w7004).`);
+    d.say(`${s.label}: ${s.pin.version} placed at ${dir} (${s.name === 'uv' ? 'the daemon runs it once its stamp checks, w7004 step 3b' : 'not used yet, w7004'}).`);
     return { dir, status: 'installed' };
   } catch (e) {
     // Nothing here may throw (ensureAgentUv and ensureAgentGh never do, w7047 review): what cannot be removed stays for tidyLeftovers.
@@ -241,3 +242,21 @@ export const ensureAgentUv = (root: string, d: AgentUvGhDeps): Promise<AgentUvGh
 
 /** Put the pinned gh at `<root>\tools\gh` (bin\gh.exe), unless it is there already. Windows only; never throws. */
 export const ensureAgentGh = (root: string, d: AgentUvGhDeps): Promise<AgentUvGhResult | undefined> => ensure(root, d, GH);
+
+/**
+ * Whether the uv at `<root>\tools\uv` is the pinned one right now, for the daemon to run it (w7004 step 3b, machine/sharedCaches.ts
+ * pinnedUv): the stamp check `ensure` starts from, with the archive digest it would compute (`arch` is process.arch by
+ * default), and no more. Not the label check (that runs `icacls`, and `worker.ts tools` at every install and update replaces a
+ * copy a Low worker could write): the daemon points agents at the copy only when its files are exactly the stamped ones, never
+ * just because the folder exists. Hashes every file of the copy (about the size of uv.exe and uvx.exe), so the daemon asks once
+ * per start. Never throws.
+ */
+export function pinnedUvReady(root: string, arch: string = process.arch): { ok: boolean; why: string } {
+  const asset = PINNED_UV.assets[`win32-${arch}` as PinnedTarget];
+  if (!asset) return { ok: false, why: `no pinned uv ${PINNED_UV.version} build for win32-${arch}` };
+  try {
+    return stamped(UV, agentUvDir(root), agentUvStamp(root), asset.sha256);
+  } catch (e) {
+    return { ok: false, why: `its stamp could not be checked (${(e as Error).message})` };
+  }
+}
