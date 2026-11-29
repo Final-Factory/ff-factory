@@ -9,7 +9,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { CONFIG_DAEMON_KEYS, SWITCH_DAEMON_KEYS, convergeDaemonConfig, machineConfigAfter, machineConfigFolder, machineConfigMode, seedMachineConfig, workerFenceOf, type MachineConfig } from '../shared/machineConfig.ts';
 import { DAEMON_JSON_BEFORE, dropDaemonJsonBefore, keepDaemonJsonBefore, machineConfigOwnerProblem, readMachineConfigFile, restoreDaemonJsonBefore, windowsOwnerProblem, writeMachineConfigFile } from './machineConfig.ts';
-import { applyWorkerFence, daemonJson, installMachineConfig, isTestInstall, manifestFor, planUpdate, installMachineConfigPutBack, layoutOf, machineConfigBefore, machineConfigBeforeLines, machineConfigFlag, machineConfigWrite, type InstallOptions, type Manifest } from '../scripts/worker/worker.ts';
+import { applyWorkerFence, daemonJson, installMachineConfig, isTestInstall, manifestFor, planUpdate, installMachineConfigPutBack, layoutOf, machineConfigBefore, machineConfigBeforeLines, machineConfigFlag, machineConfigKeepsBefore, machineConfigTurnsOn, machineConfigWrite, type InstallOptions, type Manifest } from '../scripts/worker/worker.ts';
 import { runJob, updateFlagsOf, type JobDeps } from '../scripts/worker/linkJob.ts';
 import { workerUpdateFlags } from '../server/opsWorker.ts';
 import type { UpdateJob } from './selfUpdate.ts';
@@ -194,13 +194,73 @@ test('w6949: machineConfigBefore takes the run\'s own --machine-config, and only
     if (process.platform !== 'win32') {
       fs.chmodSync(dir, 0o755);
       fs.chmodSync(file, 0o644);
+      // w7003: the update that turns enforce on keeps daemon.json (the file takes it); one already on enforce takes the file.
       const on = await machineConfigBefore({ ...fenced, machineConfig: 'warn' }, { machineConfig: 'enforce' }, 'm5', { file, platform: 'linux' });
       assert.equal(on.converge.held, undefined);
-      assert.equal(on.converge.daemon.sandboxIdleStopMinutes, 4);
+      assert.equal(on.converge.daemon.sandboxIdleStopMinutes, undefined);
+      assert.deepEqual(on.converge.adopted, ['sandboxIdleStopMinutes: the file 4 -> unset']);
+      const again = await machineConfigBefore(fenced, { machineConfig: 'enforce' }, 'm5', { file, platform: 'linux' });
+      assert.equal(again.converge.adopted, undefined);
+      assert.equal(again.converge.daemon.sandboxIdleStopMinutes, 4);
       fs.chmodSync(file, 0o666);
       const loose = await machineConfigBefore(fenced, {}, 'm5', { file, platform: 'linux' });
       assert.match(loose.converge.held ?? '', /writable by its group or others/);
     }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('w7003: turning enforce on over a file left from an earlier enforce keeps a flag set under warn, and the file takes it', async () => {
+  // LothDesktop: enforce, then warn while runnerEnvHeal enforce was set (warn writes no file), then enforce again dropped it.
+  const dir = tmp('turn-on');
+  try {
+    const file = path.join(dir, 'machine.json');
+    writeMachineConfigFile(file, config({ sandboxIdleStopMinutes: 4 }));
+    const d = { ...fenced, machineConfig: 'warn', sandboxIdleStopMinutes: 4, runnerEnvHeal: 'enforce' };
+    const c = convergeDaemonConfig({ daemon: { ...d, machineConfig: 'enforce' }, id: 'm5', platform: 'linux', read: read(fs.readFileSync(file, 'utf8')), turnedOn: true });
+    assert.equal(c.daemon.runnerEnvHeal, 'enforce', 'the flag set under warn is kept');
+    assert.deepEqual(c.changed, [], 'nothing in daemon.json changes');
+    assert.deepEqual(c.adopted, ['runnerEnvHeal: the file unset -> "enforce"']);
+    assert.match(machineConfigBeforeLines({ file, converge: c }).join('\n'), /turned on, so daemon\.json is kept and .* takes its 1 value\(s\)[\s\S]*runnerEnvHeal/);
+    assert.match((await machineConfigWrite(file, c, c.daemon, { repair: async () => [] }))[0], /written from daemon\.json/);
+    // The next update, already on enforce, takes the file: it holds the flag now, so nothing changes.
+    const next = convergeDaemonConfig({ daemon: c.daemon, id: 'm5', platform: 'linux', read: read(fs.readFileSync(file, 'utf8')) });
+    assert.equal(next.adopted, undefined);
+    assert.deepEqual(next.changed, []);
+    assert.equal(next.daemon.runnerEnvHeal, 'enforce');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('w7003 review: which update turns enforce on, keeps the put-back, and warns when the file was not written', async () => {
+  // Every platform (the owner-checked machineConfigBefore leg above runs off Windows only).
+  assert.equal(machineConfigTurnsOn({ machineConfig: 'warn' }, { machineConfig: 'enforce' }), true);
+  assert.equal(machineConfigTurnsOn({}, { machineConfig: 'enforce' }), true, 'no machineConfig is warn');
+  assert.equal(machineConfigTurnsOn({ machineConfig: 'enforce' }, { machineConfig: 'enforce' }), false, 'already on enforce');
+  assert.equal(machineConfigTurnsOn({ machineConfig: 'warn' }, {}), false);
+  assert.equal(machineConfigTurnsOn({ machineConfig: 'enforce' }, {}), false);
+  const dir = tmp('turn-on-keep');
+  try {
+    const file = path.join(dir, 'machine.json');
+    writeMachineConfigFile(file, config({ sandboxIdleStopMinutes: 4 }));
+    const r = read(fs.readFileSync(file, 'utf8'));
+    const d = { ...fenced, machineConfig: 'enforce', runnerEnvHeal: 'enforce' };
+    const on = convergeDaemonConfig({ daemon: d, id: 'm5', platform: 'linux', read: r, turnedOn: true });
+    assert.deepEqual(on.changed, []);
+    assert.equal(machineConfigKeepsBefore(on), true, 'P2: a turn-on keeps the put-back though it changes nothing');
+    assert.equal(machineConfigKeepsBefore(convergeDaemonConfig({ daemon: d, id: 'm5', platform: 'linux', read: r })), true, 'took values from the file');
+    const same = convergeDaemonConfig({ daemon: { ...fenced, machineConfig: 'enforce', sandboxIdleStopMinutes: 4 }, id: 'm5', platform: 'linux', read: r });
+    assert.deepEqual(same.changed, []);
+    assert.equal(machineConfigKeepsBefore(same), false, 'already matching: nothing to put back');
+    const blocker = path.join(dir, 'not-a-folder');
+    fs.writeFileSync(blocker, 'x');
+    const lines = await machineConfigWrite(path.join(blocker, 'machine.json'), on, d);
+    assert.match(lines[0], /^WARNING: .* was not written/);
+    assert.match(lines[1] ?? '', /^WARNING: machine config \(w7003\): enforce is on, but .* still differs from daemon\.json on 2 value\(s\); the next update takes the file/);
+    const plain = await machineConfigWrite(path.join(blocker, 'machine.json'), same, same.daemon);
+    assert.equal(plain.length, 1, 'not a turn-on: the one warning, as before');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
