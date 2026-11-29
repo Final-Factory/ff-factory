@@ -774,7 +774,7 @@ test('w6998, the sixth review of PR #1673, S-1: an ffu slot\'s worktree of its s
   const bad = deps(root, { targets: [{ dir: wt, label: 'ffu slot3', slot: 'slot3', commonDir: other }] });
   assert.match((await runMoveRescue(bad)).checkouts[0]!.error ?? '', /^not read: its \.git file names .*not a worktree of/);
   const none = deps(root, { targets: [{ dir: wt, label: 'ffu slot3', slot: 'slot3' }] });
-  assert.match((await runMoveRescue(none)).checkouts[0]!.error ?? '', /^not read: .*only an ffu slot is a worktree/);
+  assert.match((await runMoveRescue(none)).checkouts[0]!.error ?? '', /^not read: .*no repository it should be a worktree of was named/);
   const d = deps(root, { targets: [{ dir: wt, label: 'ffu slot3', slot: 'slot3', commonDir: shared }] });
   const c = (await runMoveRescue(d)).checkouts[0]!;
   assert.equal(c.error, undefined);

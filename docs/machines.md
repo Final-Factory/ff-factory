@@ -3379,7 +3379,7 @@ LothDesktop and Beast, not just when BEAST is full").
       `core.worktree` (and a `.git` file's gitdir) even when it found `.git` by itself, so a worker that pointed its clone's
       worktree at another folder had the daemon commit that folder's files and push or publish them (S-1, measured on BEAST).
       Every rescue git call is now pinned with GIT_DIR, GIT_WORK_TREE and GIT_COMMON_DIR to the checkout's git folder as its
-      layout has it (`pinCheckout`). A checkout is not read when its `.git` is a link, when its `.git` file is not an ffu
+      layout has it (`pinCheckout`, w7089's shared `server/checkoutPin.ts`). A checkout is not read when its `.git` is a link, when its `.git` file is not an ffu
       slot's own worktree of the shared clone naming it back, when an object folder or pack is a link, or when it borrows
       objects from anywhere but the main clone. The rescue also wrote its branch, and so a reflog, in the checkout's git
       folder, where a planted junction sent the reflog elsewhere (S-2). It now writes nothing there: the snapshot's objects,

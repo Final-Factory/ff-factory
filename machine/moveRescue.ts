@@ -27,6 +27,10 @@ import { createHash } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import type { MoveRescueCheckout, MoveRescueReport, MoveRescueTemp } from '../server/moveRescue.ts';
 import { RESCUE_GIT_IDENTITY } from './ffuSlots.ts';
+// The strict pin is w7089's shared helper (PR #1708), one copy for the move rescue, saveWork and the ffu slot rescue.
+import { isLink, leadsElsewhere, pinCheckout, type Pinned } from '../server/checkoutPin.ts';
+
+export { leadsElsewhere };
 
 export interface GitRan {
   code: number;
@@ -523,81 +527,6 @@ async function privateOnly(d: MoveRescueDeps, remote: { url: string; args: strin
   return { error: `not pushed: its origin ${short(remote.url).slice(0, 120)} is ${priv === false ? 'a public repository' : 'not known to be private (GitHub did not say)'}, and a rescue commit holds files no secret scan has read, so the work goes only in a private bundle` };
 }
 
-/** A checkout's git folder and work tree as its layout has them, and the environment that pins git to them (pinCheckout). */
-export interface Pinned {
-  gitDir: string;
-  commonDir: string;
-  env: NodeJS.ProcessEnv;
-}
-
-const samePath = (a: string, b: string) => (process.platform === 'win32' || process.platform === 'darwin' ? a.toLowerCase() === b.toLowerCase() : a === b);
-const realOf = (p: string) => fs.realpathSync.native(p).replace(/[\\/]+$/, '');
-
-/**
- * The sixth review of PR #1673, S-1: where a checkout's git folder and work tree are, from the folder's own layout, never from
- * its config, and the environment (GIT_DIR, GIT_WORK_TREE, GIT_COMMON_DIR) that pins every rescue git call to them. git takes
- * a repository's core.worktree even when it found `.git` by itself, and a `.git` file's gitdir and a worktree's commondir as
- * they are written, so a worker that set one had the daemon's status and add -A read a folder of the worker's choosing (the
- * daemon's secrets, a person's project) and push or publish its files. Refused, with why: a `.git` that is a link or leads
- * elsewhere; a `.git` file unless it is `t.commonDir`'s own worktrees/<id> naming this checkout back; a git folder with a
- * commondir file; object folders or packs that are links; and alternates other than `stores`, since through them HEAD could
- * name another repository's commits and the bundle would carry them.
- */
-export function pinCheckout(t: RescueTarget, stores: string[] = []): Pinned | { error: string } {
-  const no = (why: string) => ({ error: `not read: ${why}, so it may not be this checkout's own (the move rescue reads only a checkout's own git folder)` });
-  try {
-    const dir = path.resolve(t.dir);
-    const dot = path.join(dir, '.git');
-    if (isLink(dir)) return no(`${dir} leads elsewhere`);
-    const st = fs.lstatSync(dot);
-    if (st.isSymbolicLink() || leadsElsewhere(dot)) return no('its .git is a link');
-    let gitDir: string;
-    let commonDir: string;
-    if (st.isDirectory()) {
-      gitDir = commonDir = realOf(dot);
-    } else if (st.isFile()) {
-      if (!t.commonDir) return no('its .git is a file naming a git folder elsewhere, and only an ffu slot is a worktree');
-      const m = /^gitdir: *(.+?)\s*$/m.exec(fs.readFileSync(dot, 'utf8'));
-      if (!m) return no('its .git file names no git folder');
-      commonDir = realOf(t.commonDir);
-      const trees = path.join(commonDir, 'worktrees');
-      if (isLink(trees)) return no(`${trees} is a link`);
-      gitDir = realOf(path.resolve(dir, m[1]!));
-      if (!samePath(path.dirname(gitDir), trees)) return no(`its .git file names ${short(m[1]!).slice(0, 160)}, not a worktree of ${t.commonDir}`);
-      const back = fs.readFileSync(path.join(gitDir, 'gitdir'), 'utf8').trim();
-      if (!samePath(realOf(path.resolve(gitDir, back)), realOf(dot))) return no(`its worktree entry ${path.basename(gitDir)} names another checkout`);
-    } else return no('its .git is neither a folder nor a file');
-    if (gitDir === commonDir && fs.existsSync(path.join(gitDir, 'commondir'))) return no('its git folder names another repository (commondir)');
-    const objects = path.join(commonDir, 'objects');
-    for (const p of [objects, path.join(objects, 'pack'), path.join(objects, 'info')]) if (fs.existsSync(p) && isLink(p)) return no(`its ${path.relative(commonDir, p)} is a link`);
-    for (const e of fs.readdirSync(objects, { withFileTypes: true })) if (e.isSymbolicLink() || (e.isDirectory() && leadsElsewhere(path.join(objects, e.name)))) return no(`its objects/${e.name} is a link`);
-    const pack = path.join(objects, 'pack');
-    if (fs.existsSync(pack)) for (const e of fs.readdirSync(pack, { withFileTypes: true })) if (e.isSymbolicLink() || !e.isFile() || leadsElsewhere(path.join(pack, e.name))) return no(`its objects/pack/${e.name} is a link or not a file`);
-    const alt = path.join(objects, 'info', 'alternates');
-    if (fs.existsSync(alt)) {
-      const ok = stores.flatMap((s) => {
-        try {
-          return [realOf(s)];
-        } catch {
-          return [];
-        }
-      });
-      for (const l of fs.readFileSync(alt, 'utf8').split(/\r?\n/).map((x) => x.trim()).filter((x) => x && !x.startsWith('#'))) {
-        let r: string;
-        try {
-          r = realOf(path.resolve(objects, l));
-        } catch {
-          return no(`it borrows objects from ${short(l).slice(0, 160)}, which is not there`);
-        }
-        if (!ok.some((s) => samePath(s, r))) return no(`it borrows objects from ${short(l).slice(0, 160)}, not from this machine's main clone`);
-      }
-    }
-    return { gitDir, commonDir, env: { GIT_DIR: gitDir, GIT_WORK_TREE: dir, ...(gitDir !== commonDir ? { GIT_COMMON_DIR: commonDir } : {}) } };
-  } catch (e) {
-    return no(`its git folder could not be read (${short((e as Error).message)})`);
-  }
-}
-
 /**
  * A bare repository of the daemon's own in the scratch folder (the sixth review of PR #1673, S-2) that borrows the checkout's
  * objects: the snapshot's objects are written there, and the rescue ref and the bundle are made there, so nothing is written
@@ -672,7 +601,8 @@ async function copyChecked(from: string, to: string, oid: string): Promise<boole
 /** Read one checkout and, with `save`, keep its work on a rescue branch (pushed, else as a published bundle). */
 export async function rescueCheckout(d: MoveRescueDeps, t: RescueTarget): Promise<MoveRescueCheckout> {
   const pin = pinCheckout(t, d.objectStores);
-  if ('error' in pin) return { label: t.label, dirty: 0, unpushed: 0, error: pin.error };
+  // The handover says what the rescue did not read, in its own words ("not read: ...").
+  if ('error' in pin) return { label: t.label, dirty: 0, unpushed: 0, error: pin.error.replace(/^not pinned: /, 'not read: ') };
   // Every call in the checkout is pinned to its own git folder and work tree (S-1).
   const dp: MoveRescueDeps = { ...d, git: (args, cwd, env) => d.git([...pinnedConfig(), ...args], cwd, { ...env, ...pin.env }) };
   const s = await surveyCheckout(dp.git, t.dir);
@@ -855,20 +785,3 @@ export function scratchProblem(scratch: string): string | undefined {
   }
 }
 
-function isLink(p: string): boolean {
-  try {
-    return fs.lstatSync(p).isSymbolicLink() || leadsElsewhere(p);
-  } catch {
-    return false;
-  }
-}
-
-/** Whether `p`'s real path is not its parent's real path plus its name: a junction, or a symlink anywhere below the root. */
-export function leadsElsewhere(p: string): boolean {
-  const abs = path.resolve(p);
-  const parent = path.dirname(abs);
-  if (parent === abs) return false;
-  const want = path.join(fs.realpathSync.native(parent), path.basename(abs));
-  const got = fs.realpathSync.native(abs);
-  return process.platform === 'win32' ? got.toLowerCase() !== want.toLowerCase() : got !== want;
-}
