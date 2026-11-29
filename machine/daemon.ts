@@ -4786,17 +4786,23 @@ export class Daemon {
   private pinnedGhMemo?: string | null;
   private pinnedClaudeMemo?: string | null;
   private pinnedPythonMemo?: string | null;
+  private pinnedPythonMissAt = 0;
   /**
    * w7004 step 6: the folder of the agents' python (server/agentPython.ts pinnedAgentPython: Windows `<root>\tools\python`
    * once its stamp checks, Mac and Linux `<daemon folder>/agent-python-<version>/bin`), decided once and logged; undefined
-   * keeps the python on PATH, as before. Never the daemon's own python (the trusted one the guard runs).
+   * keeps the python on PATH, as before. Never the daemon's own python (the trusted one the guard runs). A miss is looked
+   * at again a minute later: an update restarts the daemon before its tools step places the python (BEAST, 23:09 then
+   * 23:13), and a miss kept for the daemon's life left agents on the PATH's python until the next update (w7004 step 6d).
    */
   private agentPythonDir(): string | undefined {
-    if (this.pinnedPythonMemo === undefined) {
+    if (this.pinnedPythonMemo === undefined || (this.pinnedPythonMemo === null && Date.now() - this.pinnedPythonMissAt >= 60_000)) {
       let why = 'not found';
       const found = pinnedAgentPython(this.cfg.root, appDirOfConfig(this.cfg), process.platform, { why: (w) => (why = w) });
+      const first = this.pinnedPythonMemo === undefined;
       this.pinnedPythonMemo = found ?? null;
-      log(found ? `python: agents run the pinned python ${DAEMON_PYTHON.version} in ${found} (w7004)` : `python: the agents' pinned python is not placed here yet (${why}); keeping the python on PATH`);
+      this.pinnedPythonMissAt = Date.now();
+      if (found) log(`python: agents run the pinned python ${DAEMON_PYTHON.version} in ${found} (w7004)`);
+      else if (first) log(`python: the agents' pinned python is not placed here yet (${why}); keeping the python on PATH, looking again each minute it is asked for`);
     }
     return this.pinnedPythonMemo ?? undefined;
   }

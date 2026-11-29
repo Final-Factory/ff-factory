@@ -177,6 +177,7 @@ test('w7004 step 6: the daemon puts the agents\' python on their PATH and the py
   assert.ok(src.includes('ghExe && path.dirname(ghExe), this.agentPythonDir()].filter('), "agents' PATH");
   assert.ok(src.includes('installPythonShim(bin, [this.agentPythonDir(), process.env.PATH]'), 'the Mac and Linux python shim');
   assert.ok(src.includes('pinnedAgentPython(this.cfg.root, appDirOfConfig(this.cfg), process.platform'), 'one decision');
+  assert.ok(src.includes('this.pinnedPythonMemo === null && Date.now() - this.pinnedPythonMissAt >= 60_000'), 'a miss is looked at again: the update places it after the daemon restarts (w7004 step 6d)');
   const tools = fs.readFileSync(path.join(import.meta.dirname, '..', 'scripts', 'worker', 'tools.sh'), 'utf8');
   assert.match(tools, /ff_place_pinned\(\) \{[^}]*ff_place_agent_python "\$1" \|\| true/, 'every update places it on Mac and Linux');
   assert.match(tools, /ff_agent_python_dir\(\) \{ printf '%s\/daemon\/agent-python-%s'/, 'at the folder the daemon looks in');
