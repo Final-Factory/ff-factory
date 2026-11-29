@@ -4159,6 +4159,10 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     // w6513: the requests that can name it (workOf: within the drain's pass, indexed by worker once per ledger change, in
     // ledger order); onRequest needs it in sessionIds, so none is missed. A scan of the ledger per held message before.
     const mine = [...this.workOf(i.id)].filter((w) => isOpen(w) && onRequest(w, i.id)).map((w) => w.id);
+    // w6876: a new worker's first prompt goes before start_agent links it (startWorker sends, then linkWorker), so read the
+    // request it was started for (startingFor) too: at 01:11Z an excepted w6342's new worker had its brief held by the drain.
+    const starting = mine.length ? undefined : this.store.work.get(this.startingFor.get(i.id) ?? '');
+    if (starting && isOpen(starting) && !starting.movedOff?.[i.id]) mine.push(starting.id);
     // w5895, w5937: a drain set to let only its running workers finish ("and none resume") holds the resume of any other
     // worker there that no exception lets through, until hold_machine lift, update_work hold lift or resumes 'all'.
     const why = holdReason(i.machineId, this.placement(false), mine) ?? this.builds.resumeHold(i) ?? (i.kind === 'worker' ? this.drainResumeHold(i, mine) : undefined);
