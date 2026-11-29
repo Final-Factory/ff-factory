@@ -206,6 +206,57 @@ test('w6853 (enforce): a bench turn pauses only its own instance\'s idle listene
   assert.deepEqual(light.signals, ['SIGSTOP 503', 'SIGTERM 703']);
 });
 
+test('w6861 (w6879\'s review): a runner its daemon paused is continued at the turn\'s end even if its owner answer turned to no', async () => {
+  const H = '/home/b';
+  const procs: Proc[] = [{ pid: 501, ppid: 1, cmd: `${H}/ffu-runner/bin/Runner.Listener run` }];
+  let install: Install = { kind: 'main' };
+  let t = Date.parse('2026-11-04T15:35:00Z');
+  let holder: { ticket: string } | undefined = { ticket: 't1' };
+  const signals: string[] = [];
+  const owners = new RunnerOwnership({ workerRoot: `${H}/ffw`, platform: 'linux', hookRoot: () => undefined, mainInstall: () => install, isWorkerRoot: () => false }, () => {}, { enforce: true, now: () => t });
+  const r = new BenchRunners({
+    holder: () => holder,
+    procs: async () => procs,
+    signal: (pid, sig) => {
+      signals.push(`${sig} ${pid}`);
+    },
+    diag: () => '[2026-11-04 14:00:00Z INFO Terminal] WRITE LINE: 2026-11-04 14:00:00Z: Job check completed with result: Succeeded\n',
+    owns: (root) => owners.mine(root),
+    read: () => undefined as RunnersState | undefined,
+    write: () => {},
+    log: () => {},
+    now: () => t,
+    platform: 'linux',
+  });
+  await r.tick();
+  assert.deepEqual(signals, ['SIGSTOP 501'], 'the main install pauses its hookless runner');
+  // root.json turns unreadable mid-turn: the runner is no longer this daemon's, yet it is the one that paused it
+  install = { kind: 'unknown', why: 'root.json unreadable: ENOENT' };
+  t += OWNER_LOOK_MS;
+  assert.equal(owners.mine(`${H}/ffu-runner`), false);
+  holder = undefined;
+  for (let i = 0; i < 5; i++) await r.tick();
+  assert.deepEqual(signals, ['SIGSTOP 501', 'SIGCONT 501'], 'continued at the turn\'s end whatever the owner answer says');
+});
+
+test('w6861 (w6879\'s review): a second instance\'s ffu-runners stay its own while its root.json is missing, by its daemon folder', () => {
+  const top = tmpDir('w6861-root-');
+  try {
+    const light = path.join(top, 'light');
+    fs.mkdirSync(path.join(light, 'daemon'), { recursive: true }); // mid-install: no root.json yet
+    fs.writeFileSync(path.join(top, 'root.json'), '{}');
+    const runnerRoot = path.join(light, 'ffu-runners', 'ffu-lt-1');
+    const main = runnerOwner(runnerRoot, { workerRoot: top, platform: process.platform, hookRoot: () => undefined, mainInstall: () => readInstall(top) });
+    assert.deepEqual(main, { mine: false, why: 'in another instance\'s ffu-runners folder, no bench hook' });
+    assert.equal(runnerOwner(runnerRoot, { workerRoot: light, platform: process.platform, hookRoot: () => undefined, mainInstall: () => readInstall(light) }).mine, true);
+    // a hand-made folder named ffu-runners under no root and no daemon folder still falls to the main-install rule
+    const odd = path.join(top, 'odd', 'ffu-runners', 'r');
+    assert.equal(runnerOwner(odd, { workerRoot: top, platform: process.platform, hookRoot: () => undefined, mainInstall: () => readInstall(top) }).mine, true);
+  } finally {
+    fs.rmSync(top, { recursive: true, force: true });
+  }
+});
+
 test('runnerOwner: a runner with no bench hook outside every ffu-runners folder is the main install\'s, never a second instance\'s', () => {
   const none = () => undefined;
   const isWorkerRoot = (d: string) => d === '/home/b/ffw' || d === '/home/b/ffw/light';
@@ -289,7 +340,7 @@ test('installInstance: root.json\'s instance (BOM too); none for a main install 
   }
 });
 
-test('w6853 warn-only (as shipped): every runner is still managed as before; each not its own is said once as "would leave it alone"', async () => {
+test('w6853 warn-only (stage 1, before w6861): every runner is still managed as before; each not its own is said once as "would leave it alone"', async () => {
   const m = machine();
   try {
     const light = instance(m.light, m.census, false);

@@ -791,9 +791,17 @@ rule to the tailnet") it allowed every address, so on BEAST anything on its LAN 
   warning leaves out "Windows Firewall", so the rollout does not rerun the tools elevated for it, and a repair for a
   missing or stale rule keeps the node's rule from any address (`firewall.ps1 -AgentNodeAnyAddress`), and so does an
   elevated update, which reads the node's rule first (`agentNodeRuleWide`; an unread rule counts as wide, so it is never
-  narrowed blind). A fresh install (`firewall.ps1 -AgentNode` without it) still makes it tailnet only. **Enforce stage (a later PR):** once every machine's
+  narrowed blind). A fresh install (`firewall.ps1 -AgentNode` without it) still makes it tailnet only. **Never widened
+  (w6903):** `-AgentNodeAnyAddress` keeps a rule from any address only when the rule it replaces, read by firewall.ps1
+  itself, elevated, before the old rules go (`Test-NodeRuleWide`), let in an address outside the tailnet; a tailnet-only
+  rule, or none, is made tailnet only. Before, an unelevated read that failed counted as wide and re-made a narrow rule
+  from any address. **An install_helpers update** (`ops_worker machine_update install_helpers`, w6665) makes the helpers
+  as an install does, so the node's rule tailnet only, in its one administrator prompt on the PC's desktop, on any PC it is sent to (it
+  skips the warn stage's outside-connection check): the route for LothLaptop's (w6903, lothsahn: "narrow LothLaptop's agent-node rule to the tailnet, through the installer's
+  elevated path"), a PC with no sshd whose updates skipped firewall.ps1 because its root.json listed no firewall groups.
+  The rule is inbound only: the daemon's link to the portal is outbound and never filtered by it. **Enforce stage (a later PR):** once every machine's
   warnings show no outside connection, the wide case triggers the elevated rewrite. No person at the machine.
-- **Revert** (back to any address), with no person at the machine: revert the PR first (otherwise the next tools
+- **Revert** (back to any address), with no person at the machine: send no `install_helpers` update, revert the PR first (otherwise the next tools
   rollout narrows it again), then over the portal's ssh, elevated (the ops worker):
   `Get-NetFirewallRule -Group 'Final Factory agent node' | Set-NetFirewallRule -RemoteAddress Any`.
   A test install's group carries its suffix (`'Final Factory agent node <suffix>'`).
@@ -844,6 +852,14 @@ which needs no administrator: a session that is not elevated gets `Get-DiskImage
 `Number`, so the disk number comes from the `PhysicalDriveN` of its `DevicePath` (or from the disk whose `Location` is the
 VHDX) and `Get-Partition -DiskNumber` gives the letter. Until w1633 it piped the image into `Get-Disk`, which fails there, and
 every automatic update on lothdesktop read its mounted `V:` as "not attached" (2026-10-20; `scripts/devdrive.test.ts`, w1633).
+
+**A helper task an older drive lacks** (`ffsb-helper-grow`, `-dedup`, `-deduprepair`) comes from one administrator step in an
+update (`ensureHelperTask`, worker.ts): a UAC prompt for "Node.js JavaScript Runtime" on the PC's desktop, waited for 5 minutes,
+even in an update the portal asks for over the daemon's link. It asks with the strict launch (w6665) and checks the task after
+it; a declined or failed ask is written into `devdrive-asks.json` beside `devdrive.json`, and later updates over the link skip
+that task and say so in update-job.log (w6906: LothLaptop was asked in eight updates in a row for `ffsb-helper-dedup`). An
+update run at the PC, an elevated one, an install_helpers update or the installer asks once more; a task found installed
+clears its note.
 
 **The boot mount.** `scripts/install-privileged-helpers.ps1` (run by the installer, elevated) copies
 `ffsb-helper.ps1` and `devdrive-lib.ps1` to `%ProgramData%\ffsb-helpers` (writable by SYSTEM and Administrators only) and

@@ -141,7 +141,7 @@ import { CI_FIRST, CiFirst, linuxReads, parseScopeList, parseScopeShow } from '.
 import { WIN_CI_FIRST, WinCiFirst, machineBusyMs, readLowered, writeLowered } from './ciFirstWin.ts';
 import { RunnerPriority, parseProcRows, parseTaskRows, processPriorityScript, runnerPriorityMode, runnerTaskScript } from './runnerPriority.ts';
 import { cpuSampler, LOAD_GATES, LoadGate, readLoadGateFile, winSuspendScript, writeLoadGateFile } from './loadRunners.ts';
-import { askPlayerToQuit, BenchTurn, benchBuildExempt, benchOutranks, closedDetail, holderSandboxes, writeClosedFile, type Holder } from './benchTurn.ts';
+import { askPlayerToQuit, BenchTurn, benchBuildExempt, benchBuildWouldYield, benchOutranks, closedDetail, holderSandboxes, writeClosedFile, type Holder } from './benchTurn.ts';
 import { GRACE_MIN, PersonPlay, personEnds, personHolderText, personHoldText, personTicket, priorityOf, setPriorityOf, treeOf, type PersonPlaySettings } from './personPlay.ts';
 import { benchTicketFor, pythonExe, queueTickets, refreshTrustedBenchAsync, type QueueTicket } from './benchQueue.ts';
 import { runSteamJob } from './steamUpload.ts';
@@ -350,7 +350,8 @@ export interface DaemonConfig {
   /**
    * w6847: each CI runner's installed ci-park hook copy (<runner>/bench-hook/bench_queue.py, ci_runner_hook.sh) is
    * rewritten when it differs from the game repo's origin/master (machine/hookRefresh.ts), only inside the worker root and
-   * only over an earlier version. Unset or "warn" only logs, "enforce" refreshes, "off" stops it. Read at the daemon's start.
+   * only over an earlier version. Unset or "enforce" refreshes (w6898; it writes only while runner ownership is enforced),
+   * "warn" only logs, "off" stops it. Read at the daemon's start.
    */
   ciHookRefresh?: 'off' | 'warn' | 'enforce';
   /**
@@ -362,10 +363,16 @@ export interface DaemonConfig {
   licenseClientHeal?: 'off' | 'warn' | 'enforce';
   /**
    * w6853: CI runner folders this daemon owns besides those machine/runnerOwner.ts finds by itself (under <root>/ffu-runners,
-   * whose bench hook names this worker root, or hookless outside every ffu-runners folder on the main install). Warn-only for
-   * now: a runner not owned is still managed and said once as "would leave it alone". Read at the daemon's start.
+   * whose bench hook names this worker root, or hookless outside every ffu-runners folder on the main install). Enforced since
+   * w6861: a runner not owned is left alone. Read at the daemon's start.
    */
   ownRunners?: string[];
+  /**
+   * w6861: "enforce" (the default when unset) leaves another instance's runners alone; "warn" manages every runner as before and
+   * only says once which it would leave (stage 1, #1591): the switch back if enforcing leaves a runner of this instance's
+   * unmanaged, with nobody at the machine. Read at the daemon's start.
+   */
+  runnerOwnership?: 'warn' | 'enforce';
   /**
    * w5863, w5899: the path fence (machine/pathFence.ts, docs/worker-fence.md "The agents' PATH folders"): "on" (the default
    * when unset) puts the unity-slot shims on every agent's PATH in <root>/tools-medium/shims, which fenced workers cannot
@@ -1280,11 +1287,12 @@ export class Daemon {
       builds: (procs) => {
         const runs = runsIn(this.slots.dir);
         return this.reaper.batches(procs).map((c) => {
-          const session = this.reaper.runSession(c.u, procs, runs);
-          return { pid: c.u.pid, sandbox: c.place.id, ...(session ? { session } : {}) };
+          const run = this.reaper.runAbove(c.u, procs, runs);
+          return { pid: c.u.pid, sandbox: c.place.id, ...(run?.session ? { session: run.session } : {}), ...(run?.priority ? { startPriority: run.priority } : {}) };
         });
       },
-      exemptSandbox: (id, holder, buildSession) => benchBuildExempt(this.benchMarks, this.placedIn(id), holder, buildSession),
+      exemptSandbox: (id, holder, buildSession, startPriority, ranked) => benchBuildExempt(this.benchMarks, this.placedIn(id), holder, buildSession, startPriority, ranked),
+      buildWouldYield: (id, holder, buildSession) => benchBuildWouldYield(this.benchMarks, this.placedIn(id), holder, buildSession),
       outranksHolder: (sandbox, holder, session) => benchOutranks(this.benchMarks, [...(sandbox ? this.placedIn(sandbox) : []), session], holder),
       stopBuild: (pid, _sandbox, why) => this.reaper.endBatch(pid, why),
       lowerBuild: (pid, procs) => {
@@ -1305,11 +1313,16 @@ export class Daemon {
       now: () => Date.now(),
     });
     // w6853: several FF Factory instances can share a machine (BEAST): each daemon changes only its own runners
+    // w6861 (w6900's review): the mode is said at start, so a person sees the switch took (any value but "warn" enforces)
+    const ownerMode: unknown = cfg.runnerOwnership;
+    log(`runner ownership: ${ownerMode === 'warn' ? 'warn (daemon.json runnerOwnership)' : 'enforce'}${ownerMode !== undefined && ownerMode !== 'warn' && ownerMode !== 'enforce' ? ` (daemon.json runnerOwnership ${JSON.stringify(ownerMode)} is neither "warn" nor "enforce")` : ''} (w6861)`);
     const owners = new RunnerOwnership(
       { workerRoot: cfg.root, platform: process.platform, listed: Array.isArray(cfg.ownRunners) ? cfg.ownRunners.filter((x): x is string => typeof x === 'string') : [], mainInstall: () => readInstall(cfg.root) },
       (line) => log(line),
-      // warn-only (lothsahn's lockout rule): the enforce step is its own PR, once no machine's log names a Final Factory runner
-      { enforce: false },
+      // enforced (w6861): stage 1 (#1591) and the fail-closed rule (#1604) ran warn-only first, and BEAST's logs named no Final
+      // Factory runner on Final Factory's own would-leave list (w6880, lothsahn's lockout rule); daemon.json runnerOwnership
+      // "warn" switches back
+      { enforce: cfg.runnerOwnership !== 'warn' },
     );
     // w3112: no CI job beside a timed run (a person's game does not pause them: only a timing needs the machine quiet)
     this.benchRunners = new BenchRunners({
@@ -1469,6 +1482,7 @@ export class Daemon {
       census: async () => runnerCensus(await pd.procs()),
       opsRunner: (root) => isOpsRunner(root),
       owns: (root) => owners.mine(root, 'ci hook refresh'),
+      ownershipEnforced: () => owners.enforcing,
       read: (file) => readText(file),
       write: (file, text, exec) => writeTextAtomic(file, text, exec),
       log: (line) => log(line),
@@ -3117,7 +3131,7 @@ export class Daemon {
       const [osv, claude, baseline] = await Promise.all([
         process.platform === 'darwin' ? run('sw_vers', ['-productVersion'], { timeoutMs: 5000 }) : Promise.resolve({ code: -1, stdout: '', stderr: '' }),
         run(agentClaude(this.cfg.claude), ['--version'], { timeoutMs: 15000 }),
-        probeBaseline({ run, cfg: this.cfg as unknown as Record<string, unknown>, root: this.cfg.root, home: HOME, claude: this.cfg.claude }).catch((e: Error) => {
+        probeBaseline({ run, cfg: this.cfg as unknown as Record<string, unknown>, root: this.cfg.root, appDir: appDirOfConfig(this.cfg), home: HOME, claude: this.cfg.claude }).catch((e: Error) => {
           log(`machine baseline (w6603): ${e.message}`);
           return undefined;
         }),

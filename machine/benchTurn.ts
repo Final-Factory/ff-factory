@@ -43,7 +43,8 @@ import { holdEnds } from './benchLock.ts';
 import { isPersonTicket } from './personPlay.ts';
 import type { Proc } from './unity.ts';
 import { run, type RunResult } from '../server/proc.ts';
-import { priorityRank, type BenchPriority } from '../shared/types.ts';
+import { priorityRank, WORK_PRIORITIES, type BenchPriority, type WorkPriority } from '../shared/types.ts';
+import { heldSideKept } from './unitySlots.ts';
 
 export type Holder = QueueTicket & {
   until: number;
@@ -102,18 +103,51 @@ export interface TurnPlayer {
 /**
  * Whether a build is left beside the exclusive turn of `holder` (w1860, w4620, w6850): it is, when the nightly's worker or a
  * worker whose bench priority outranks the holder's is placed in the build's sandbox (`placed`) or started it
- * (`buildSession`, the session its unity-slot run recorded). A session with no mark counts low. Equal or lower priority
- * keeps w1860's behaviour: the build stops for the turn.
+ * (`buildSession`, the session its unity-slot run recorded), or when the priority its run's grant recorded at its start
+ * (`startPriority`, w6870) does: a build started for an urgent request keeps that rank after its worker is sent a lower one.
+ * A session with no mark counts low. Equal or lower priority keeps w1860's behaviour: the build stops for the turn.
+ * `ranked` is false for a person's turn (w1894) and a turn with no worker session (a person's own timed run): those are ranked
+ * by nobody and get the quiet machine, so w6870's two additions (the start priority and the held pair leg's raise) do not
+ * count there (w6884). What w6850 already spared there is left as it was (no stricter change without a warn-only stage).
  */
-export function benchBuildExempt(marks: Record<string, BenchPriority | undefined>, placed: string[], holder?: string, buildSession?: string): boolean {
+export function benchBuildExempt(
+  marks: Record<string, BenchPriority | undefined>,
+  placed: string[],
+  holder?: string,
+  buildSession?: string,
+  startPriority?: WorkPriority,
+  ranked = true,
+): boolean {
   const who = [...placed, ...(buildSession ? [buildSession] : [])];
-  return who.some((s) => marks[s]?.exempt === 'nightly') || benchOutranks(marks, who, holder);
+  return (
+    who.some((s) => marks[s]?.exempt === 'nightly') ||
+    benchOutranks(marks, who, holder, ranked) ||
+    (ranked && !!startPriority && priorityRank(startPriority) > benchRankOf(marks, holder))
+  );
 }
 
-/** w6850: whether any of `sessions` has a bench priority above the holder's (no mark counts low). */
-export function benchOutranks(marks: Record<string, BenchPriority | undefined>, sessions: (string | undefined)[], holder?: string): boolean {
-  const rank = (s: string | undefined) => priorityRank((s && (marks[s]?.level ?? marks[s]?.priority)) || 'low');
-  const mine = rank(holder);
+/**
+ * w6897 (warn-only stage): whether a build is spared in a turn ranked by nobody (a person's, w1894, or one with no worker
+ * session) only by w6850's term, a placed or starting worker outranking the holder (who counts low). Such a build is still
+ * left as it was; the turn logs that it would be lowered or stopped. The nightly's is never one of them: it stays spared.
+ */
+export function benchBuildWouldYield(marks: Record<string, BenchPriority | undefined>, placed: string[], holder?: string, buildSession?: string): boolean {
+  const who = [...placed, ...(buildSession ? [buildSession] : [])];
+  return !who.some((s) => marks[s]?.exempt === 'nightly') && benchOutranks(marks, who, holder, false);
+}
+
+/** A session's bench priority as a rank, higher first (`level ?? priority`; no mark counts low). */
+const benchRankOf = (marks: Record<string, BenchPriority | undefined>, s: string | undefined) => priorityRank((s && (marks[s]?.level ?? marks[s]?.priority)) || 'low');
+
+/**
+ * w6850: whether any of `sessions` has a bench priority above the holder's (no mark counts low). w6870: a pair leg that holds
+ * its side (`pair.half === 'held'`, w5341) counts one level up as a victim, as the Unity slot gate's preemption counts it
+ * (machine/unitySlots.ts heldSideKept): against every holder but an older pair's waiting leg.
+ */
+export function benchOutranks(marks: Record<string, BenchPriority | undefined>, sessions: (string | undefined)[], holder?: string, raiseHeld = true): boolean {
+  const mine = benchRankOf(marks, holder);
+  const top = WORK_PRIORITIES.length - 1;
+  const rank = (s: string) => Math.min(top, benchRankOf(marks, s) + (raiseHeld && heldSideKept(marks[s]?.pair, holder ? marks[holder]?.pair : undefined) ? 1 : 0));
   return sessions.some((s) => !!s && rank(s) > mine);
 }
 
@@ -126,6 +160,8 @@ export interface TurnBuild {
    * detached job, or a worker that has since moved to another sandbox, is still ranked by its own request.
    */
   session?: string;
+  /** w6870: the priority that run's grant recorded at its start (GrantFile.priority, machine/unitySlots.ts). */
+  startPriority?: WorkPriority;
 }
 
 export interface TurnClosed {
@@ -172,7 +208,12 @@ export interface BenchTurnDeps {
    * priority queues"): a lower-priority timed turn never stops a higher-priority build. w6850: `buildSession` is the session
    * that started the build (TurnBuild.session), ranked as well as the workers placed in the sandbox now.
    */
-  exemptSandbox?(id: string, holderSession?: string, buildSession?: string): boolean;
+  exemptSandbox?(id: string, holderSession?: string, buildSession?: string, startPriority?: WorkPriority, ranked?: boolean): boolean;
+  /**
+   * w6897 (warn-only): in a turn ranked by nobody, whether a build exemptSandbox spared is spared only because a worker of its
+   * outranks the holder (benchBuildWouldYield). The turn logs 'would lower' or 'would stop' for it and changes nothing.
+   */
+  buildWouldYield?(id: string, holderSession?: string, buildSession?: string): boolean;
   /**
    * w6850: whether an editor (its sandbox) or a player (its sandbox and session) belongs to work of a higher priority than
    * the holder's: it is left running. The bench queue already keeps their life tickets from such a turn (a lower-priority
@@ -276,6 +317,8 @@ export class BenchTurn {
   private readonly stopping = new Set<number>();
   /** w1894: batch Unity runs a person's turn dropped to idle priority, by pid (logged and told once each). */
   private readonly lowered = new Set<number>();
+  /** w6897 (warn-only): builds this turn would lower or stop if a person's or session-less turn ranked nobody's, logged once each. */
+  private readonly wouldYield = new Set<number>();
   /** w1894: idle-priority builds are put back at the next look with no person's turn (true at start: a daemon restart). */
   private restorePending = true;
 
@@ -315,6 +358,7 @@ export class BenchTurn {
       this.current = h?.ticket;
       this.asked.clear();
       this.lowered.clear();
+      this.wouldYield.clear();
       this.noPlayersSaid = false;
       this.buildsAt = 0;
     }
@@ -386,7 +430,19 @@ export class BenchTurn {
     if (lookBuilds) {
       this.buildsAt = now;
       for (const b of this.d.builds!(procs)) {
-        if (holdsSandbox(h, b.sandbox) || holderOwns(b.pid) || this.stopping.has(b.pid) || this.d.exemptSandbox?.(b.sandbox, h.session, b.session)) continue;
+        if (holdsSandbox(h, b.sandbox) || holderOwns(b.pid) || this.stopping.has(b.pid)) continue;
+        const ranked = !!h.session && !h.person;
+        if (this.d.exemptSandbox?.(b.sandbox, h.session, b.session, b.startPriority, ranked)) {
+          // w6897 (warn-only stage, lothsahn's rule for a stricter change): a person's turn or a session-less one is ranked by
+          // nobody, yet w6850's term still spares a build of a worker that outranks the low holder. Logged, not acted on.
+          if (!ranked && !this.wouldYield.has(b.pid) && this.d.buildWouldYield?.(b.sandbox, h.session, b.session)) {
+            this.wouldYield.add(b.pid);
+            this.d.log(
+              `bench turn: sandbox ${b.sandbox}: batch Unity pid ${b.pid}: would ${h.person ? 'lower to idle priority' : 'stop'} for ${by} (w6897 warn-only: spared now only because its worker outranks a turn ranked by nobody; left as it was)`,
+            );
+          }
+          continue;
+        }
         if (h.person) {
           // w1894: idle priority, again at each look for what it started since; never ended (it holds its shared ticket)
           const text = this.d.lowerBuild!(b.pid, procs);
