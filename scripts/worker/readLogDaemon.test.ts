@@ -18,7 +18,7 @@ const posix = process.platform !== 'win32';
 
 test('w7024: the root step parses, and its heredoc is the helper source byte for byte', { skip: !posix && 'needs /bin/sh' }, () => {
   const src = macReadLogSource();
-  const script = macReadLogScript(501, src);
+  const script = macReadLogScript(501, 'com.fffactory.daemon', src);
   assert.equal(spawnSync('/bin/sh', ['-n'], { input: script }).status, 0, 'sh -n');
   const body = script.split("<<'FFREADLOG_SOURCE_END'\n")[1]!.split('\nFFREADLOG_SOURCE_END\n')[0]! + '\n';
   assert.equal(createHash('sha256').update(body).digest('hex'), src.sha, 'the heredoc writes exactly the hashed source');
@@ -31,12 +31,14 @@ test('w7024: the root step parses, and its heredoc is the helper source byte for
 });
 
 test('w7024: an account uid only; a source holding the end line is refused', () => {
-  for (const bad of [0, -1, 1.5, NaN]) assert.throws(() => macReadLogScript(bad), /uid must be an account's/);
+  for (const bad of ['', '../x', 'a b', "a'b", 'x;rm']) assert.throws(() => macReadLogScript(501, bad), /not a LaunchAgent label/);
+  assert.match(macReadLogScript(501, 'com.fffactory.daemon'), /<string>\$UID_D<\/string><string>\$LABEL_D<\/string><\/array>/);
+  for (const bad of [0, -1, 1.5, NaN]) assert.throws(() => macReadLogScript(bad, 'com.fffactory.daemon'), /uid must be an account's/);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rld-'));
   try {
     const f = path.join(dir, 'x.c');
     fs.writeFileSync(f, 'int main(void){return 0;}\nFFREADLOG_SOURCE_END\n');
-    assert.throws(() => macReadLogScript(501, macReadLogSource(f)), /heredoc's end line/);
+    assert.throws(() => macReadLogScript(501, 'com.fffactory.daemon', macReadLogSource(f)), /heredoc's end line/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -48,20 +50,20 @@ test('w7024: sudo gets the script on stdin, never on its command line, with an e
     calls.push({ cmd, args, input: o.input });
     return { status: 0, signal: null, output: [], pid: 1, stdout: '', stderr: '' };
   }) as never;
-  assert.equal(runMacReadLogStep('install', 501, fake), undefined);
+  assert.equal(runMacReadLogStep('install', 'com.fffactory.daemon', 501, fake), undefined);
   const c = calls[0]!;
   assert.equal(c.cmd, '/usr/bin/sudo');
   assert.deepEqual(c.args.slice(2), ['/usr/bin/env', '-i', 'PATH=/usr/bin:/bin:/usr/sbin:/sbin', '/bin/sh', '-s', '--', 'install']);
   assert.ok(c.input.includes('#include'), 'the source is on stdin');
   assert.ok(!c.args.some((a) => a.includes('#include') || a.length > 200), 'and on no argument');
   const failed = ((() => ({ status: 1, signal: null })) as never);
-  assert.match(runMacReadLogStep('remove', 501, failed) ?? '', /sudo ended with 1/);
+  assert.match(runMacReadLogStep('remove', 'com.fffactory.daemon', 501, failed) ?? '', /sudo ended with 1/);
   assert.equal(macReadLogCommand('/n/node', '/d/worker.ts', '/r'), '"/n/node" "/d/worker.ts" read-log-helper --root "/r"');
 });
 
 test('w7024: run without root, the step refuses before it touches anything', { skip: !posix && 'needs /bin/sh' }, () => {
   if (process.getuid?.() === 0) return;
-  const r = spawnSync('/bin/sh', ['-s', '--', 'install'], { input: macReadLogScript(501), encoding: 'utf8' });
+  const r = spawnSync('/bin/sh', ['-s', '--', 'install'], { input: macReadLogScript(501, 'com.fffactory.daemon'), encoding: 'utf8' });
   assert.equal(r.status, 1);
   assert.match(r.stderr, /this step runs as root \(sudo\)/);
 });

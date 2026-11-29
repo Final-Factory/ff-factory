@@ -3333,17 +3333,17 @@ function macReadLogStep(l: Layout, m: Manifest): void {
     noteOutside(m, { kind: 'read-log-daemon', name: MAC_READ_LOG_LABEL, note: MAC_READ_LOG_NOTE });
     writeManifest(l.root, m);
   };
-  if (macReadLogThere()) return record();
+  if (macReadLogThere(m.service)) return record();
   const cmd = macReadLogCommand(process.execPath, path.join(l.src, 'scripts', 'worker', 'worker.ts'), l.root);
   if (!haveTty()) return say(`The read log's root helper (w7024, warn only) is not installed or not current; it needs this Mac's administrator password, so run in Terminal: ${cmd}`);
   say("The read log's root helper (w7024, warn only: it records what workers open outside the root and blocks nothing): building it as root (sudo asks for this Mac's password)...");
   let why: string | undefined;
   try {
-    why = runMacReadLogStep('install');
+    why = runMacReadLogStep('install', m.service);
   } catch (e) {
     why = (e as Error).message;
   }
-  if (why || !macReadLogThere()) return say(`WARNING: the read log's root helper was not installed (${why ?? 'it is not there after the step'}); the install carries on without it. Run later: ${cmd}`);
+  if (why || !macReadLogThere(m.service)) return say(`WARNING: the read log's root helper was not installed (${why ?? 'it is not there after the step'}); the install carries on without it. Run later: ${cmd}`);
   record();
   say(`The read log's root helper runs. Once on this Mac, ${MAC_FDA_NOTE}.`);
 }
@@ -3825,7 +3825,7 @@ export async function uninstall(o: UninstallOptions): Promise<void> {
   const stepsRun = await uninstallElevated(steps, l.root);
   if (stepsRun.text) say(stepsRun.text);
   if (isMac && m.outside.some((x) => x.kind === 'read-log-daemon')) {
-    const why = haveTty() ? runMacReadLogStep('remove') : 'no terminal for sudo';
+    const why = haveTty() ? runMacReadLogStep('remove', m.service) : 'no terminal for sudo';
     say(why ? `WARNING: the read log's root helper is still there (${why}); remove it in Terminal with: sudo launchctl bootout system/${MAC_READ_LOG_LABEL}; sudo rm -f ${MAC_READ_LOG_PLIST}; sudo rm -rf "${MAC_READ_LOG_DIR}"` : "Removed the read log's root helper.");
   }
   if (!isWin && slotConfigRoot(macSlotConfig())?.startsWith(l.root)) {
@@ -4379,10 +4379,10 @@ export async function main(argv = process.argv.slice(2)) {
     const m = readManifest(root);
     const remove = flags.has('remove');
     if (!m && !remove) throw new Error(`${root} holds no worker install (no root.json)`);
-    const why = runMacReadLogStep(remove ? 'remove' : 'install');
+    const why = runMacReadLogStep(remove ? 'remove' : 'install', m?.service ?? LABEL);
     if (why) throw new Error(`the read log's root helper: ${why}`);
     if (m && remove) m.outside = m.outside.filter((x) => x.kind !== 'read-log-daemon');
-    else if (m && macReadLogThere()) noteOutside(m, { kind: 'read-log-daemon', name: MAC_READ_LOG_LABEL, note: MAC_READ_LOG_NOTE });
+    else if (m && macReadLogThere(m.service)) noteOutside(m, { kind: 'read-log-daemon', name: MAC_READ_LOG_LABEL, note: MAC_READ_LOG_NOTE });
     else if (m) throw new Error("the read log's root helper is not there after the step");
     if (m) writeManifest(root, m);
     say(remove ? "Removed the read log's root helper." : `The read log's root helper runs. Once on this Mac, ${MAC_FDA_NOTE}.`);

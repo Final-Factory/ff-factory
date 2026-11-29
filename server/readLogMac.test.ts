@@ -114,15 +114,20 @@ test('w7024: the daemon speaks to the root helper over its socket: allowlist, wo
   fs.rmSync(appDir, { recursive: true, force: true });
 });
 
-test('w7024: a socket that closes before its hello, or says another protocol, is not used', async () => {
+test('w7024: a socket that closes before its hello, refuses this daemon, or says another protocol, is not used', async () => {
   const appDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rlmac-'));
-  for (const [act, want] of [[(c: net.Socket) => c.destroy(), /closed the socket before its hello/], [(c: net.Socket) => c.write('{"event":"hello","protocol":99}\n'), /speaks protocol 99/]] as const) {
+  const refuse = (c: net.Socket) => c.end('{"event":"refused","why":"not the daemon job"}\n');
+  for (const [act, want, again] of [
+    [(c: net.Socket) => c.destroy(), /^WARNING: .*closed the socket before its hello/, /tried again in a minute/],
+    [refuse, /^WARNING: .*the root helper refused this daemon: not the daemon job/, /tried again in a minute/],
+    [(c: net.Socket) => c.write('{"event":"hello","protocol":99}\n'), /speaks protocol 99/, /tried again in an hour/],
+  ] as const) {
     const srv = await fakeServer(appDir, (c) => act(c));
     const lines: string[] = [];
     const r = new ReadLog({ appDir, root: '/Users/me/ffw', mode: 'warn', platform: 'darwin', hosts: () => [], log: (l) => lines.push(l), macSocket: srv.sock, macTrust: () => undefined });
     r.start();
     await until(() => lines.some((l) => want.test(l)));
-    assert.ok(lines.some((l) => want.test(l) && /tried again in an hour/.test(l)), lines.join('\n'));
+    assert.ok(lines.some((l) => want.test(l) && again.test(l)), lines.join('\n'));
     r.stop();
     await srv.close();
     fs.rmSync(srv.sock, { force: true });
@@ -134,7 +139,7 @@ const cc = process.platform === 'darwin' && spawnSync('/usr/bin/xcrun', ['--find
 
 function build(dir: string): string {
   const exe = path.join(dir, 'ffreadlog');
-  const r = spawnSync('/usr/bin/cc', ['-Wall', '-Wextra', '-Werror', '-O2', '-o', exe, path.join(import.meta.dirname, '..', 'machine', 'macReadLog.c')], { encoding: 'utf8' });
+  const r = spawnSync('/usr/bin/cc', ['-Wall', '-Wextra', '-Werror', '-O2', '-o', exe, path.join(import.meta.dirname, '..', 'machine', 'macReadLog.c'), '-lbsm'], { encoding: 'utf8' });
   assert.equal(r.status, 0, r.stderr);
   return exe;
 }
@@ -145,7 +150,7 @@ test('w7024: macReadLog.c builds without a warning and passes its selftest (macO
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stdout, /"selftest","ok":true/);
   // --serve refuses to run as anyone but root, and never for root's uid
-  const s = spawnSync(path.join(dir, 'ffreadlog'), ['--serve', path.join(dir, 'x.sock'), String(process.getuid!())], { encoding: 'utf8' });
+  const s = spawnSync(path.join(dir, 'ffreadlog'), ['--serve', path.join(dir, 'x.sock'), String(process.getuid!()), 'com.fffactory.daemon'], { encoding: 'utf8' });
   assert.equal(s.status, 1);
   assert.match(s.stderr, /runs as root/);
   fs.rmSync(dir, { recursive: true, force: true });

@@ -618,15 +618,26 @@ which needs Full Disk Access (eslogger(1)). So, as on Windows, only a small help
     toolchain is never used.
   - The helper runs its selftest and is moved to `bin/ffreadlog-<hash>`.
   - The plist is written in that `tmp`, checked by plutil, and moved into `/Library/LaunchDaemons` as root's 0644. Then
-    `launchctl bootstrap system` starts `com.finalfactory.readlog`, which runs `ffreadlog --serve <socket> <daemon uid>`.
+    `launchctl bootstrap system` starts `com.finalfactory.readlog`, which runs
+    `ffreadlog --serve <socket> <daemon uid> <daemon label>` (the label is the daemon's LaunchAgent, `com.fffactory.daemon`).
   - The uninstall (`--remove`) boots it out and deletes the plist and the folder.
   - The step runs at install, and at an update that has a terminal. An update with no terminal only says the command:
     `node <appDir>/src/scripts/worker/worker.ts read-log-helper --root <root>`.
-- The socket is `run/ffw-readlog.sock` in that folder. It is mode 0666, but the helper serves one uid only, the daemon's
-  (getpeereid). It also refuses a peer that is sandboxed (`sandbox_check`), that has a tracked process among its parents,
-  or that has an `FF_SESSION_ID` process among them, and it serves one client at a time. A fenced worker's Seatbelt
-  profile also denies a connect to it (`READ_LOG_SOCKET_RULES`). The daemon trusts the socket only when it is root's and
-  every folder up to `/` is root's and writable by nobody else (`macSocketTrust`).
+- The socket is `run/ffw-readlog.sock` in that folder. It is mode 0666, but the helper serves the daemon process alone
+  (review w7103 F1, F3): a peer is served only when
+  - its uid (getpeereid) and its audit token's effective uid (`LOCAL_PEERTOKEN`) are the daemon's;
+  - its pid is the pid launchd gives for the daemon's job (`launchctl print gui/<uid>/<label>`, else `user/<uid>/<label>`,
+    run with an emptied environment, cached for 10 seconds);
+  - its pid version matches that live process's audit token (`task_info(TASK_AUDIT_TOKEN)`), so a reused pid is refused;
+  - and it is not sandboxed (`sandbox_check_by_audit_token`).
+  A worker of the same account is therefore refused even unfenced: it is never the daemon's job. One client is served at
+  a time. A refused peer is told `{"event":"refused"}` and closed; the refusal goes to `helper.log` at most once a minute
+  (with a count of the rest), and `helper.log` is cut back once it passes 1 MB (F2). The daemon logs a refusal, or a
+  close before the hello, as a WARNING and tries again in a minute. A write to the daemon that fails or times out closes
+  it and stops eslogger, so no half line is ever followed by more (F4). `ffreadlog --daemon-pid <uid> <label>` prints the
+  pid the helper would take, for a check by anyone. A fenced worker's Seatbelt profile also denies a connect to the
+  socket (`READ_LOG_SOCKET_RULES`). The daemon trusts the socket only when it is root's and every folder up to `/` is
+  root's and writable by nobody else (`macSocketTrust`).
 - The helper starts eslogger (`fork exec exit open`) only while the daemon is connected, and stops it when the daemon goes.
   It starts it with responsibility disclaimed, so the Full Disk Access grant goes to `/usr/bin/eslogger` itself, which only
   a person gives: System Settings > Privacy & Security > Full Disk Access. Until then the daemon logs `eslogger ended ...

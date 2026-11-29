@@ -6,11 +6,13 @@
  * It runs as root, as the LaunchDaemon com.finalfactory.readlog that the installer's one admin step registers
  * (scripts/worker/readLogDaemon.ts), from /Library/Application Support/FFFactoryReadLog/bin, a folder only root can write:
  *
- *   ffreadlog --serve <socket path> <the daemon's uid>
+ *   ffreadlog --serve <socket path> <the daemon's uid> <the daemon's LaunchAgent label>
  *
- * It serves a Unix socket in that root-only folder. Only a client of that uid is served, and never a sandboxed process (every
- * fenced worker runs under Seatbelt), nor one that is itself followed or below a followed process or an agent host. One client
- * at a time. Only while a client is connected does it run /usr/bin/eslogger (Endpoint Security's own client, macOS 13 and
+ * It serves a Unix socket in that root-only folder, to the daemon alone (review w7103 F1): the peer, read by its audit token
+ * (LOCAL_PEERTOKEN), must be the very process launchd runs as the daemon's LaunchAgent job in that account's domain (pid read
+ * by `launchctl print gui/<uid>/<label>`, as root; the same pid version as that live process's own token, so a pid handed out
+ * again is no match), and not sandboxed. A worker of the same account, fenced or not, is no such process. One client at a
+ * time. Only while a client is connected does it run /usr/bin/eslogger (Endpoint Security's own client, macOS 13 and
  * later) on fork, exec, exit and open; when the client goes, eslogger is stopped, so a daemon with daemon.json `readLog: off`
  * (which never connects) leaves no Endpoint Security client running. eslogger is a notify-only client: it can delay nothing.
  *
@@ -23,6 +25,7 @@
  * happened and no event waits for a later one (the Windows helper's waiting rules are for ETW's per-CPU buffers). A lost exit
  * (Endpoint Security drops events when a client falls behind; global_seq_num shows the gap) is caught by the minute's sweep.
  *
+ *   ffreadlog --daemon-pid <uid> <label>   the pid --serve takes as the daemon's, and its audit token (a check)
  *   ffreadlog --selftest      the following rules against a made-up process table (CI and the admin step run it)
  *   ffreadlog --local <uid>   the protocol on stdin and stdout and eslogger's lines from the file named by FFREADLOG_EVENTS
  *                             (tests only; it runs as whoever starts it, with that account's rights)
@@ -48,6 +51,9 @@
 #include <time.h>
 #include <unistd.h>
 #include <dlfcn.h>
+#include <bsm/libbsm.h>
+#include <mach/mach.h>
+#include <mach/mach_traps.h>
 
 #define PROTOCOL 1
 #define MAX_PER_MINUTE 600
@@ -63,6 +69,7 @@ int sandbox_check(pid_t pid, const char *operation, int type, ...);
 /* ---------- output ---------- */
 
 static int Out = -1; /* the client's socket, or stdout */
+static bool OutBroken; /* a write to the client failed or timed out (5 s): the loop closes it (review w7103 F4) */
 static char *Captured; /* selftest: what was said */
 static size_t CapLen;
 
@@ -84,7 +91,7 @@ static void Say(const char *s) {
   while (off < n + 1) {
     ssize_t w = write(Out, b + off, n + 1 - off);
     if (w < 0 && errno == EINTR) continue;
-    if (w <= 0) break;
+    if (w <= 0) { OutBroken = true; break; }
     off += (size_t)w;
   }
   free(b);
@@ -120,6 +127,9 @@ static void Log(const char *fmt, ...) {
   time_t t = time(NULL);
   char ts[32];
   strftime(ts, sizeof ts, "%Y-%m-%dT%H:%M:%SZ", gmtime(&t));
+  /* helper.log stays small (review w7103 F2): launchd appends to it, so it is cut at 1 MB on any line, not only at start */
+  struct stat es;
+  if (fstat(2, &es) == 0 && S_ISREG(es.st_mode) && es.st_size > (1 << 20)) ftruncate(2, 0);
   fprintf(stderr, "%s %s\n", ts, b);
 }
 
@@ -829,27 +839,162 @@ static void StopEslogger(void) {
 
 /* ---------- who may be the client ---------- */
 
-/* Why a peer may not be served, or NULL. Its uid must be the daemon's; it may not be sandboxed (every fenced worker is), nor be
- * followed, nor have a followed process, a host or a process carrying FF_SESSION_ID among its ancestors (an unfenced worker). */
+/* A peer as its audit token says: the token is fixed when it connects, and its pid version tells a pid handed out again. */
+typedef struct {
+  uid_t euid;
+  pid_t pid;
+  int pidversion;
+  bool hasToken;
+  audit_token_t token;
+} PeerId;
+
+static const char *Label = ""; /* the daemon's LaunchAgent label */
+
+/* A launchd label as machineDeploy.ts macLabel allows it. */
+static bool LabelOk(const char *l) {
+  size_t n = strlen(l);
+  if (n == 0 || n > 128) return false;
+  for (size_t i = 0; i < n; i++) {
+    char c = l[i];
+    bool an = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+    if (!an && (i == 0 || (c != '.' && c != '-'))) return false;
+  }
+  return true;
+}
+
+/* `launchctl print`'s own pid line: a tab, "pid = ", the number (its first level; nested blocks are indented further). */
+static pid_t ParseJobPid(const char *text) {
+  for (const char *p = text; p && *p;) {
+    if (strncmp(p, "\tpid = ", 7) == 0) {
+      char *e;
+      long v = strtol(p + 7, &e, 10);
+      if (v > 0 && v < PID_SLOTS && (*e == '\n' || *e == 0)) return (pid_t)v;
+    }
+    p = strchr(p, '\n');
+    if (p) p++;
+  }
+  return 0;
+}
+
+/* The pid launchd runs the daemon's job as, in the account's gui domain, else its user domain; 0 when none runs. Read by
+ * /bin/launchctl with an empty environment and only its stdout open; given up after 5 s. */
+static pid_t RealDaemonPid(void) {
+  const char *domains[2] = {"gui", "user"};
+  for (int d = 0; d < 2; d++) {
+    char target[300];
+    snprintf(target, sizeof target, "%s/%u/%s", domains[d], (unsigned)Uid, Label);
+    int pp[2];
+    if (pipe(pp) != 0) return 0;
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0);
+    posix_spawn_file_actions_adddup2(&fa, pp[1], 1);
+    posix_spawn_file_actions_addopen(&fa, 2, "/dev/null", O_WRONLY, 0);
+    posix_spawnattr_t at;
+    posix_spawnattr_init(&at);
+    posix_spawnattr_setflags(&at, POSIX_SPAWN_CLOEXEC_DEFAULT);
+    char *argv[] = {"/bin/launchctl", "print", target, NULL};
+    char *envp[] = {"PATH=/usr/bin:/bin:/usr/sbin:/sbin", NULL};
+    pid_t c = 0;
+    int rc = posix_spawn(&c, "/bin/launchctl", &fa, &at, argv, envp);
+    posix_spawn_file_actions_destroy(&fa);
+    posix_spawnattr_destroy(&at);
+    close(pp[1]);
+    if (rc != 0) { close(pp[0]); return 0; }
+    static char buf[65536];
+    size_t len = 0;
+    int64_t until = NowMs() + 5000;
+    for (;;) {
+      int64_t left = until - NowMs();
+      if (left <= 0) break;
+      struct pollfd f = {pp[0], POLLIN, 0};
+      int r = poll(&f, 1, (int)left);
+      if (r < 0 && errno == EINTR) continue;
+      if (r <= 0) break;
+      ssize_t n = read(pp[0], buf + len, sizeof buf - 1 - len);
+      if (n < 0 && errno == EINTR) continue;
+      if (n <= 0) break;
+      len += (size_t)n;
+      if (len >= sizeof buf - 1) break;
+    }
+    buf[len] = 0;
+    close(pp[0]);
+    int st = 0;
+    if (waitpid(c, &st, WNOHANG) == 0) { kill(c, SIGKILL); waitpid(c, &st, 0); }
+    pid_t pid = WIFEXITED(st) && WEXITSTATUS(st) == 0 ? ParseJobPid(buf) : 0;
+    if (pid > 0) return pid;
+  }
+  return 0;
+}
+
+/* A live process's own audit token (root may read any task's name port). */
+static bool RealLiveId(pid_t pid, PeerId *out) {
+  mach_port_name_t tn = MACH_PORT_NULL;
+  if (task_name_for_pid(mach_task_self(), pid, &tn) != KERN_SUCCESS) return false;
+  audit_token_t t;
+  mach_msg_type_number_t n = TASK_AUDIT_TOKEN_COUNT;
+  kern_return_t kr = task_info(tn, TASK_AUDIT_TOKEN, (task_info_t)&t, &n);
+  mach_port_deallocate(mach_task_self(), tn);
+  if (kr != KERN_SUCCESS) return false;
+  out->euid = audit_token_to_euid(t);
+  out->pid = audit_token_to_pid(t);
+  out->pidversion = audit_token_to_pidversion(t);
+  out->hasToken = true;
+  out->token = t;
+  return true;
+}
+
+/* Sandboxed, by the connection's own token where libsystem_sandbox has the call (no pid to be handed out again). */
+static bool RealPeerSandboxed(const PeerId *p) {
+  typedef int (*ByToken)(audit_token_t, const char *, int, ...);
+  static ByToken f;
+  static bool looked;
+  if (!looked) { f = (ByToken)dlsym(RTLD_DEFAULT, "sandbox_check_by_audit_token"); looked = true; }
+  if (f && p->hasToken) return f(p->token, NULL, 0) > 0;
+  return Sandboxed(p->pid);
+}
+
+static pid_t (*DaemonPid)(void) = RealDaemonPid;
+static bool (*LiveId)(pid_t, PeerId *) = RealLiveId;
+static bool (*PeerSandboxed)(const PeerId *) = RealPeerSandboxed;
+
+/* The daemon's pid, read again at most every 10 s, so a loop of refused connects costs no launchctl per connect. */
+static pid_t CachedDaemon;
+static int64_t CachedAt = -1000000;
+
+/* Why a peer may not be served, or NULL. It must be the daemon's process itself: the account's uid, the pid launchd runs the
+ * daemon's job as, that process's own pid version, and no sandbox (review w7103 F1, F3). */
+static const char *PeerVerdict(uid_t sockUid, const PeerId *p) {
+  static char why[200];
+  if (sockUid != Uid || p->euid != Uid) return "another account than the daemon's";
+  int64_t now = NowMs();
+  if (p->pid != CachedDaemon && now - CachedAt >= 10000) { CachedDaemon = DaemonPid(); CachedAt = now; }
+  if (CachedDaemon <= 0) {
+    snprintf(why, sizeof why, "the daemon's job %s runs no process now", Label);
+    return why;
+  }
+  if (p->pid != CachedDaemon) {
+    snprintf(why, sizeof why, "not the daemon (launchd runs %s as pid %d)", Label, (int)CachedDaemon);
+    return why;
+  }
+  PeerId live;
+  if (!LiveId(p->pid, &live)) return "the daemon's process could not be read";
+  if (live.pid != p->pid || live.pidversion != p->pidversion) return "its pid is the daemon's, but it is another process";
+  if (PeerSandboxed(p)) return "a sandboxed process";
+  return NULL;
+}
+
 static const char *PeerRefused(int fd, pid_t *peerPid) {
   uid_t u;
   gid_t g;
   if (getpeereid(fd, &u, &g) != 0) return "its uid could not be read";
   if (u != Uid) return "another account than the daemon's";
-  pid_t pid = 0;
-  socklen_t len = sizeof pid;
-  if (getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &len) != 0 || pid <= 0) return "its pid could not be read";
-  *peerPid = pid;
-  if (Sandboxed(pid)) return "a sandboxed process (a fenced worker's)";
-  pid_t p = pid;
-  for (int hops = 0; p > 1 && hops < 64; hops++) {
-    if (Get(p)) return "a followed process or one below it";
-    if (HasSession(p)) return "a worker's process (FF_SESSION_ID in its environment or an ancestor's)";
-    ProcInfo pi;
-    if (!Lookup(p, &pi)) break;
-    p = pi.ppid;
-  }
-  return NULL;
+  audit_token_t t;
+  socklen_t len = sizeof t;
+  if (getsockopt(fd, SOL_LOCAL, LOCAL_PEERTOKEN, &t, &len) != 0 || len != sizeof t) return "its audit token could not be read";
+  PeerId p = {audit_token_to_euid(t), audit_token_to_pid(t), audit_token_to_pidversion(t), true, t};
+  *peerPid = p.pid;
+  return PeerVerdict(u, &p);
 }
 
 /* ---------- serve ---------- */
@@ -879,6 +1024,8 @@ static const char *UnsafeDir(const char *sock) {
   return NULL;
 }
 
+static int64_t RefusedLogAt = -1000000;
+static unsigned RefusedQuiet;
 static volatile sig_atomic_t Quit;
 static void OnTerm(int s) { (void)s; Quit = 1; }
 
@@ -888,7 +1035,6 @@ static int Serve(const char *sockPath, const char *events) {
   signal(SIGTERM, OnTerm);
   signal(SIGINT, OnTerm);
   int lfd = -1;
-  ResetState(); /* the peer check reads the (empty) table before any client */
   if (!local) {
     if (geteuid() != 0) { Log("--serve runs as root (the LaunchDaemon)"); return 1; }
     const char *why = UnsafeDir(sockPath);
@@ -911,10 +1057,7 @@ static int Serve(const char *sockPath, const char *events) {
     chmod(sockPath, 0666);
     if (listen(lfd, 4) != 0) { Log("listen: %s", strerror(errno)); return 1; }
     fcntl(lfd, F_SETFD, FD_CLOEXEC);
-    /* helper.log stays small: launchd appends to it across restarts */
-    struct stat es;
-    if (fstat(2, &es) == 0 && S_ISREG(es.st_mode) && es.st_size > (1 << 20)) ftruncate(2, 0);
-    Log("serving %s for uid %d", sockPath, (int)Uid);
+    Log("serving %s for uid %d, the daemon's job %s", sockPath, (int)Uid, Label);
   }
   int cfd = local ? 0 : -1;
   Buf cb = {0}, eb = {0};
@@ -941,23 +1084,44 @@ static int Serve(const char *sockPath, const char *events) {
     int64_t now = NowMs();
     if (cfd >= 0 && now - lastMinute >= 60000) { lastMinute = now; Stat(); Sweep(); }
     if (cfd >= 0 && now - lastHour >= 3600000) { lastHour = now; memset(Seen, 0, SeenSlots * sizeof(uint64_t)); SeenN = 0; RefusedN = 0; }
+    if (!local && cfd >= 0 && OutBroken) {
+      /* the daemon stopped reading for 5 s, or went: close it rather than go on after half a line (review w7103 F4) */
+      Log("client closed: a write to it failed or timed out");
+      StopEslogger();
+      close(cfd);
+      cfd = -1;
+      Out = -1;
+      OutBroken = false;
+      ResetState();
+      continue;
+    }
     if (r <= 0) continue;
     if (il >= 0 && (fds[il].revents & POLLIN)) {
       int fd = accept(lfd, NULL, NULL);
       if (fd >= 0) {
+        fcntl(fd, F_SETFD, FD_CLOEXEC);
         int one = 1;
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
         pid_t peer = 0;
         const char *why = cfd >= 0 ? "another client holds the read log" : PeerRefused(fd, &peer);
         if (why) {
-          Log("refused a client (pid %d): %s", (int)peer, why);
+          /* one line a minute, with a count, whatever a connect loop does (review w7103 F2) */
+          if (now - RefusedLogAt >= 60000) {
+            Log("refused a client (pid %d): %s%s", (int)peer, why, RefusedQuiet ? " (and more refused since the last line)" : "");
+            RefusedLogAt = now;
+            RefusedQuiet = 0;
+          } else RefusedQuiet++;
+          char line[400], w[300];
+          Esc(w, sizeof w, why);
+          int n = snprintf(line, sizeof line, "{\"event\":\"refused\",\"why\":\"%s\"}\n", w);
+          if (n > 0) (void)send(fd, line, (size_t)n < sizeof line ? (size_t)n : sizeof line - 1, MSG_DONTWAIT);
           close(fd);
         } else {
-          fcntl(fd, F_SETFD, FD_CLOEXEC);
           struct timeval tv = {5, 0};
           setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
           cfd = fd;
           Out = cfd;
+          OutBroken = false;
           ResetState();
           cb.len = eb.len = 0;
           lastMinute = lastHour = now;
@@ -1124,6 +1288,17 @@ static void Expect(bool ok, const char *what) {
 static bool Said(const char *needle) { return Captured && strstr(Captured, needle); }
 static void Hush(void) { CapLen = 0; Captured[0] = 0; }
 
+static pid_t FakeDaemon;
+static int FakeDaemonVersion, FakeDaemonCalls;
+static bool FakeSandboxedPeer;
+static pid_t FakeDaemonPid(void) { FakeDaemonCalls++; return FakeDaemon; }
+static bool FakeLiveId(pid_t pid, PeerId *o) {
+  if (pid != FakeDaemon) return false;
+  o->euid = 501; o->pid = pid; o->pidversion = FakeDaemonVersion; o->hasToken = false;
+  return true;
+}
+static bool FakePeerSandboxed(const PeerId *p) { (void)p; return FakeSandboxedPeer; }
+
 static int SelfTest(void) {
   Lookup = FakeLookup; AllPids = FakeAll; HasSession = FakeSession; Image = FakeImage; Sandboxed = FakeSandboxed; NowMs = FakeNowMs;
   Captured = calloc(1, 1);
@@ -1267,26 +1442,31 @@ static int SelfTest(void) {
   FakeAdd(50, 1, T, 501, "/opt/homebrew/bin/node"); /* the daemon */
   FakeAdd(51, 50, T + 1, 501, "/x/host");
   Fake[FakeN - 1].session = true;
-  FakeAdd(52, 51, T + 2, 501, "/bin/sh");
-  for (int pid = 52, hops = 0; hops < 1; hops++) {
-    bool refused = false;
-    for (pid_t p = pid; p > 1;) {
-      if (Get(p) || HasSession(p)) { refused = true; break; }
-      ProcInfo pi;
-      if (!Lookup(p, &pi)) break;
-      p = pi.ppid;
-    }
-    Expect(refused, "a process below an agent host may not be the client");
-  }
   {
-    bool refused = false;
-    for (pid_t p = 50; p > 1;) {
-      if (Get(p) || HasSession(p)) { refused = true; break; }
-      ProcInfo pi;
-      if (!Lookup(p, &pi)) break;
-      p = pi.ppid;
-    }
-    Expect(!refused, "the daemon may");
+    /* who may be the client (review w7103 F1, F3): the daemon's own process, by its launchd job and pid version */
+    DaemonPid = FakeDaemonPid; LiveId = FakeLiveId; PeerSandboxed = FakePeerSandboxed;
+    Label = "com.fffactory.daemon";
+    FakeDaemon = 4000; FakeDaemonVersion = 7; FakeDaemonCalls = 0; CachedAt = -1000000;
+    PeerId d = {501, 4000, 7, false, {{0}}};
+    Expect(PeerVerdict(501, &d) == NULL, "the daemon's own process is served");
+    PeerId other = {501, 4001, 1, false, {{0}}};
+    const char *w = PeerVerdict(501, &other);
+    Expect(w && strstr(w, "not the daemon"), "a process of the same account that is not the daemon's job is refused (an unfenced worker)");
+    int calls = FakeDaemonCalls;
+    for (int i = 0; i < 50; i++) (void)PeerVerdict(501, &other);
+    Expect(FakeDaemonCalls == calls, "a connect loop runs no launchctl per connect");
+    PeerId reused = {501, 4000, 6, false, {{0}}};
+    Expect(PeerVerdict(501, &reused) != NULL, "the daemon's pid handed out again (another pid version) is refused");
+    PeerId root = {0, 4000, 7, false, {{0}}};
+    Expect(PeerVerdict(501, &root) != NULL && PeerVerdict(0, &d) != NULL, "another uid is refused");
+    FakeSandboxedPeer = true;
+    Expect(PeerVerdict(501, &d) != NULL, "a sandboxed daemon pid is refused");
+    FakeSandboxedPeer = false;
+    FakeDaemon = 0; CachedAt = -1000000;
+    Expect(PeerVerdict(501, &d) != NULL, "with no daemon job running, nobody is served");
+    Expect(ParseJobPid("gui/501/x = {\n\tactive count = 1\n\tpid = 46210\n\tstate = running\n\t\tpid = 9\n}\n") == 46210, "launchctl print's own pid line");
+    Expect(ParseJobPid("gui/501/x = {\n\tstate = not running\n\t\tpid = 9\n}\n") == 0, "no pid line at the job's level is no process");
+    Expect(LabelOk("com.fffactory.daemon") && !LabelOk("../x") && !LabelOk("") && !LabelOk("a/b") && !LabelOk(".a"), "labels as macLabel allows");
   }
   Expect(UnsafeDir("/tmp/x.sock") != NULL, "a socket in a folder others can write is refused");
   if (Fails) { fprintf(stderr, "selftest: %d failed\n", Fails); return 1; }
@@ -1301,13 +1481,26 @@ int main(int argc, char **argv) {
     Uid = (uid_t)strtoul(argv[2], NULL, 10);
     return Serve(NULL, getenv("FFREADLOG_EVENTS"));
   }
-  if (argc >= 4 && strcmp(argv[1], "--serve") == 0) {
+  if (argc >= 4 && strcmp(argv[1], "--daemon-pid") == 0) {
+    /* what --serve would take as the daemon: the job's pid and that process's pid version (a check, run as anyone) */
+    Uid = (uid_t)strtoul(argv[2], NULL, 10);
+    if (!LabelOk(argv[3])) return 2;
+    Label = argv[3];
+    pid_t d = DaemonPid();
+    PeerId live = {0, 0, 0, false, {{0}}};
+    bool got = d > 0 && LiveId(d, &live);
+    printf("{\"pid\":%d,\"token\":%s,\"euid\":%d,\"pidversion\":%d}\n", (int)d, got ? "true" : "false", (int)live.euid, live.pidversion);
+    return d > 0 ? 0 : 1;
+  }
+  if (argc >= 5 && strcmp(argv[1], "--serve") == 0) {
     char *end;
     unsigned long u = strtoul(argv[3], &end, 10);
     if (*end || u == 0) { Log("--serve takes the daemon's uid, not root's"); return 1; }
+    if (!LabelOk(argv[4])) { Log("--serve takes the daemon's LaunchAgent label, not \"%s\"", argv[4]); return 1; }
     Uid = (uid_t)u;
+    Label = argv[4];
     return Serve(argv[2], NULL);
   }
-  fprintf(stderr, "usage: ffreadlog --serve <socket path> <uid> | --selftest | --local <uid>\n");
+  fprintf(stderr, "usage: ffreadlog --serve <socket path> <uid> <daemon label> | --selftest | --local <uid>\n");
   return 2;
 }

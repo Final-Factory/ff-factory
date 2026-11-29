@@ -11,7 +11,8 @@
  *   to `bin/ffreadlog-<hash>`. Every program by its full path, the environment emptied (`env -i`), nothing from the account's
  *   home, PATH, temp folder or shell settings.
  * - the plist, written in that `tmp`, checked by plutil, and moved into /Library/LaunchDaemons as root's 0644; launchctl
- *   bootstraps com.finalfactory.readlog, which runs `ffreadlog --serve <socket> <this account's uid>` as root.
+ *   bootstraps com.finalfactory.readlog, which runs `ffreadlog --serve <socket> <this account's uid> <the daemon's LaunchAgent
+ *   label>` as root; it serves the process launchd runs as that job and nothing else (review w7103 F1).
  *
  * The step's script goes to sudo on its stdin, so the source never lands on a command line (sudo logs those). Workers can
  * change none of it, and the daemon only reads what the helper serves (machine/readLog.ts). The way back with nobody there:
@@ -38,9 +39,11 @@ export function macReadLogSource(file = MAC_READ_LOG_SOURCE): { text: string; sh
   return { text, sha, hash12: sha.slice(0, 12) };
 }
 
-/** The helper this code would install: there when the plist and its build of this source both are. */
-export function macReadLogThere(): boolean {
+/** The helper this code would install: there when the plist (for `label`'s daemon, when given) and its build of this source both are. */
+export function macReadLogThere(label?: string): boolean {
   try {
+    // and serving this install's daemon job (its plist names the label: a daemon under another label would be refused)
+    if (label !== undefined && !fs.readFileSync(MAC_READ_LOG_PLIST, 'utf8').includes(`<string>${label}</string></array>`)) return false;
     return fs.existsSync(MAC_READ_LOG_PLIST) && fs.existsSync(path.join(MAC_READ_LOG_DIR, 'bin', `ffreadlog-${macReadLogSource().hash12}`));
   } catch {
     return false;
@@ -50,8 +53,9 @@ export function macReadLogThere(): boolean {
 const END = 'FFREADLOG_SOURCE_END';
 
 /** The root step's script, run by `/bin/sh -s -- <action>` as root with an empty environment. */
-export function macReadLogScript(uid: number, src = macReadLogSource()): string {
+export function macReadLogScript(uid: number, label: string, src = macReadLogSource()): string {
   if (!Number.isInteger(uid) || uid <= 0) throw new Error(`the daemon's uid must be an account's, not ${uid}`);
+  if (!/^[A-Za-z0-9][A-Za-z0-9.-]{0,127}$/.test(label)) throw new Error(`"${label}" is not a LaunchAgent label`);
   if (src.text.split('\n').includes(END)) throw new Error(`the helper's source holds the heredoc's end line ${END}`);
   const q = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
   // one function, read whole before any of it runs: a program it starts can take no line of the script from sh's stdin
@@ -63,6 +67,7 @@ LABEL=${q(MAC_READ_LOG_LABEL)}
 PLIST=${q(MAC_READ_LOG_PLIST)}
 SOCK=${q(MAC_READ_LOG_SOCKET)}
 UID_D=${uid}
+LABEL_D=${label}
 HASH=${src.hash12}
 SHA=${src.sha}
 CLT=/Library/Developer/CommandLineTools
@@ -105,7 +110,7 @@ safe /Library/Developer
 safe "$CLT"
 [ -z "$(/usr/bin/find "$CLT" \\( ! -user root -o -perm -0002 -o -perm -0020 \\) ! -type l -print -quit)" ] || fail "$CLT holds files not root's alone"
 OUT="$D/tmp/ffreadlog"
-/usr/bin/env -i PATH=/usr/bin:/bin TMPDIR="$D/tmp/" "$CLT/usr/bin/clang" -isysroot "$CLT/SDKs/MacOSX.sdk" -O2 -Wall -o "$OUT" "$SRC" || fail "the build failed"
+/usr/bin/env -i PATH=/usr/bin:/bin TMPDIR="$D/tmp/" "$CLT/usr/bin/clang" -isysroot "$CLT/SDKs/MacOSX.sdk" -O2 -Wall -o "$OUT" "$SRC" -lbsm || fail "the build failed"
 /usr/bin/env -i "$OUT" --selftest >/dev/null || fail "the helper's selftest failed"
 /usr/sbin/chown root:wheel "$OUT"
 /bin/chmod 0755 "$OUT"
@@ -119,7 +124,7 @@ P="$D/tmp/$LABEL.plist"
 <dict>
   <key>Label</key><string>$LABEL</string>
   <key>ProgramArguments</key>
-  <array><string>$EXE</string><string>--serve</string><string>$SOCK</string><string>$UID_D</string></array>
+  <array><string>$EXE</string><string>--serve</string><string>$SOCK</string><string>$UID_D</string><string>$LABEL_D</string></array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>ThrottleInterval</key><integer>60</integer>
@@ -143,7 +148,7 @@ until /bin/launchctl bootstrap system "$PLIST" 2>/dev/null; do
 done
 for f in "$D"/bin/ffreadlog-*; do [ "$f" = "$EXE" ] || /bin/rm -f "$f"; done
 /bin/rm -rf "$D/tmp"
-echo "read log helper: $LABEL runs $EXE for uid $UID_D"
+echo "read log helper: $LABEL runs $EXE for uid $UID_D, the daemon job $LABEL_D"
 }
 main "$@" </dev/null
 `;
@@ -168,8 +173,8 @@ export function haveTty(): boolean {
  * Runs the step: sudo asks the person's password on the terminal, and the script comes on its stdin. Returns why it failed, or
  * undefined. `run` is for tests.
  */
-export function runMacReadLogStep(action: 'install' | 'remove', uid = process.getuid?.() ?? -1, run = spawnSync): string | undefined {
-  const script = macReadLogScript(uid);
+export function runMacReadLogStep(action: 'install' | 'remove', label: string, uid = process.getuid?.() ?? -1, run = spawnSync): string | undefined {
+  const script = macReadLogScript(uid, label);
   const r = run('/usr/bin/sudo', ['-p', `The read log's root helper (${action === 'remove' ? 'removing it' : 'warn only, it blocks nothing'}): password for %u: `, '/usr/bin/env', '-i', 'PATH=/usr/bin:/bin:/usr/sbin:/sbin', '/bin/sh', '-s', '--', action], { input: script, stdio: ['pipe', 'inherit', 'inherit'], timeout: 15 * 60_000 });
   if (r.error) return r.error.message;
   if (r.status !== 0) return `sudo ended with ${r.status ?? r.signal}`;

@@ -270,27 +270,29 @@ export class ReadLog {
       let done = false;
       const rl = readline.createInterface({ input: conn });
       rl.on('error', () => undefined);
-      const give = (why: string) => {
+      const give = (why: string, ms = RETRY_MS, warn = false) => {
         if (done) return;
         done = true;
         this.trying = false;
         clearTimeout(timer);
         rl.close();
         conn.destroy();
-        this.later(why);
+        this.later(why, ms, warn);
       };
       const timer = setTimeout(() => give('the root helper did not answer in 10 s'), 10_000);
       timer.unref?.();
       conn.on('error', (e) => give(`the root helper's socket: ${e.message}`));
-      // a helper that refuses this client closes at once (it said why in its helper.log)
-      conn.on('close', () => give(`the root helper closed the socket before its hello (another client holds it, or it refused this daemon: ${MAC_READ_LOG_DIR}/helper.log says why)`));
+      // review w7103 F1: a refusal (another client holds the one place, or this daemon is not the job it serves) is a WARNING
+      // and tried again in a minute: something else on this Mac may be holding the log off
+      conn.on('close', () => give(`the root helper closed the socket before its hello (${MAC_READ_LOG_DIR}/helper.log says why)`, PIPE_RETRY_MS, true));
       rl.once('line', (line) => {
-        let m: { event?: string; protocol?: number } = {};
+        let m: { event?: string; protocol?: number; why?: string } = {};
         try {
           m = JSON.parse(line);
         } catch {
           // not a hello
         }
+        if (m.event === 'refused') return give(`the root helper refused this daemon: ${String(m.why ?? '?').slice(0, 300)}`, PIPE_RETRY_MS, true);
         if (m.event !== 'hello' || m.protocol !== READ_LOG_PROTOCOL) return give(`the root helper speaks protocol ${m.protocol ?? '?'}, this daemon ${READ_LOG_PROTOCOL} (the next install or update refreshes it)`);
         if (done) return;
         done = true;
@@ -312,10 +314,10 @@ export class ReadLog {
     }
   }
 
-  private later(why: string, ms = RETRY_MS): void {
+  private later(why: string, ms = RETRY_MS, warn = false): void {
     // w6599: an unelevated daemon's own child is refused the kernel providers; say what would make it run
     const hint = !this.elevated && this.noPipe && /access denied/.test(why) ? ` (${this.noPipe}: an install or update adds it in its administrator prompt)` : '';
-    this.d.log(`read log: off for now, ${why}${hint}; tried again in ${ms === RETRY_MS ? 'an hour' : 'a minute'} (warn only: nothing is refused either way)`);
+    this.d.log(`${warn ? 'WARNING: ' : ''}read log: off for now, ${why}${hint}; tried again in ${ms === RETRY_MS ? 'an hour' : 'a minute'} (warn only: nothing is refused either way)`);
     if (this.stopped) return;
     clearTimeout(this.retry);
     this.retry = setTimeout(() => this.start(), ms);
