@@ -891,13 +891,14 @@ What `worker.ts tools` does (`server/agentTools.ts` `publishAgentTools`):
    (`bin\gh.exe`, as its zip lays it out) (w7004 step 2, `server/agentUvGh.ts`, pins in `server/uvGhPin.ts`), each from the
    publisher's release zip checked against its pinned SHA-256, unpacked with Windows' `tar.exe` into a stage of this run's
    own (`<name>-<version>.part-<time>`; stages and put-aside `.old-<time>` copies an hour old are removed), run once (`--version` must say the pinned version) and swapped in, with a stamp
-   (`tools\uv.json`, `tools\gh.json`: version, archive digest, each program's SHA-256). **Medium, unlike `tools\git`** (w7004
+   (`tools\uv.json`, `tools\gh.json`: version, archive digest, the SHA-256 of every file in the copy, w7064 review). **Medium, unlike `tools\git`** (w7004
    step 3a): `uv` and `gh` are in `MEDIUM_TOOLS` (`machine/lowIntegrity.ts`), so only the daemon and `worker.ts tools` write them,
    and Low agents read and run them. A new copy is unpacked under `tools`, which is Medium, and inherits that: it gets no label
    of its own. A copy whose stamp matches is kept (`(current)`, nothing downloaded or run) once `icacls <dir> /T /C` shows
    (`labelProblem`, `readProblem` in `agentNode.ts`, as for the node) that no label lets a Low worker write it and none keeps a
-   Low agent from reading or running it; one whose program changed, or that a Low label still covers (every copy placed
-   before step 3a, which was labelled Low), is replaced at the next update, saying why. **Nothing uses them yet** (no PATH
+   Low agent from reading or running it; one with a file added, changed or missing, a file with another hard link, a stamp that names only the programs (every
+   copy placed before step 3a, which was Low: the daemon's Medium pass relabels it before `worker.ts tools` runs, so its labels
+   no longer show a file a worker added), or a Low label still on it, is replaced at the next update, saying why. **Nothing uses them yet** (no PATH
    change): findUv, the Unity MCP's uvx and the gh shim still use the computer's own, and step 3 switches them. A failure
    prints `WARNING: Agent uv:` / `Agent gh:` and changes nothing, not the exit code either.
 9. Windows, when the install made firewall rules: reads, without admin rights, whether each player slot, the agents'

@@ -145,12 +145,52 @@ test('a program changed since the stamp is replaced from a fresh download, and t
   const { d, cmds, said } = uv();
   assert.equal((await ensureAgentUv(root, d))?.status, 'installed');
   assert.ok(!cmds.some((c) => c.startsWith(live + path.sep)), cmds.join('\n'));
-  assert.ok(said.some((l) => l.includes('not the one stamped')), said.join('\n'));
+  assert.ok(said.some((l) => l.includes('not the ones stamped') && l.includes('(uvx.exe)')), said.join('\n'));
   assert.equal(fs.readFileSync(path.join(live, 'uvx.exe'), 'utf8'), 'uvx.exe');
   assert.deepEqual(fs.readdirSync(path.join(root, 'tools')).sort(), ['uv', 'uv.json'], 'the old copy is gone');
   // A stamp of another build (a re-pin) is a copy to replace too.
   fs.writeFileSync(agentUvStamp(root), JSON.stringify({ version: '0.1.0', archive: sum, files: {} }));
   assert.equal((await ensureAgentUv(root, uv().d))?.status, 'installed');
+});
+
+test('w7064 review: a file beside the programs, or a stamp from before step 3a, is replaced though the labels are already Medium', async () => {
+  // The order of a real update: the new daemon's Medium pass relabels a Low copy Medium before worker.ts tools runs, so
+  // its labels show nothing; the whole-tree stamp does.
+  const root = tmp();
+  await ensureAgentUv(root, uv().d);
+  const live = agentUvDir(root);
+  fs.writeFileSync(path.join(live, 'version.dll'), 'a Low worker was here');
+  const a = uv();
+  assert.equal((await ensureAgentUv(root, a.d))?.status, 'installed');
+  assert.ok(a.said.some((l) => l.includes('not the ones stamped') && l.includes('version.dll')), a.said.join('\n'));
+  assert.ok(!fs.existsSync(path.join(live, 'version.dll')), 'the stray file is gone with its copy');
+  // A file of the stamp that is missing counts the same.
+  fs.rmSync(path.join(live, 'uvw.exe'), { force: true });
+  fs.mkdirSync(path.join(live, 'sub'));
+  fs.writeFileSync(path.join(live, 'sub', 'x.pyd'), 'x');
+  const b = uv();
+  assert.equal((await ensureAgentUv(root, b.d))?.status, 'installed');
+  assert.ok(b.said.some((l) => l.includes('sub/x.pyd')), b.said.join('\n'));
+  // Every stamp #1675 wrote names only the programs and no tree: replaced, whatever the labels say.
+  const st = JSON.parse(fs.readFileSync(agentUvStamp(root), 'utf8'));
+  assert.equal(st.tree, true);
+  assert.deepEqual(Object.keys(st.files).sort(), fs.readdirSync(live).sort(), 'the stamp names every file');
+  delete st.tree;
+  st.files = { 'uv.exe': st.files['uv.exe'], 'uvx.exe': st.files['uvx.exe'] };
+  fs.writeFileSync(agentUvStamp(root), JSON.stringify(st));
+  const c = uv();
+  assert.equal((await ensureAgentUv(root, c.d))?.status, 'installed');
+  assert.ok(c.said.some((l) => l.includes('a stamp from before w7004 step 3a')), c.said.join('\n'));
+  assert.equal((await ensureAgentUv(root, uv().d))?.status, 'current');
+});
+
+test('w7064 review: a file of the copy with another hard link is replaced', async () => {
+  const root = tmp();
+  await ensureAgentUv(root, uv().d);
+  fs.linkSync(path.join(agentUvDir(root), 'uvx.exe'), path.join(root, 'elsewhere.exe'));
+  const { d, said } = uv();
+  assert.equal((await ensureAgentUv(root, d))?.status, 'installed');
+  assert.ok(said.some((l) => l.includes('another hard link (uvx.exe)')), said.join('\n'));
 });
 
 /** The labels every copy placed before step 3a carries: an explicit Low label on its folder. */
@@ -160,13 +200,11 @@ test('w7004 step 3a: a stamped copy a Low label lets a Low worker write is repla
   const root = tmp();
   await ensureAgentUv(root, uv().d);
   const live = agentUvDir(root);
-  fs.writeFileSync(path.join(live, 'planted.txt'), 'a Low worker was here');
   const { d, said, urls, ran } = uv({ own: LOW_ROOT });
   assert.equal((await ensureAgentUv(root, d))?.status, 'installed');
   assert.ok(said.some((l) => l.includes('has labels that let a Low worker write it') && l.includes('Low Mandatory Level') && l.includes('replaced from a fresh download')), said.join('\n'));
   assert.equal(urls.length, 1);
   assert.ok(ran.some((r) => r.startsWith('tar.fake')));
-  assert.ok(!fs.existsSync(path.join(live, 'planted.txt')), 'the copy a Low worker could write is gone');
   assert.deepEqual(fs.readdirSync(path.join(root, 'tools')).sort(), ['uv', 'uv.json']);
   // The copy that replaced it inherits Medium alone: the next run finds it current.
   const next = uv();
