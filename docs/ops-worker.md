@@ -121,7 +121,8 @@ a `machine_update` parameter of the same name in snake case, and the portal pass
 Windows, macOS and Linux; `server/w7007MachineUpdateSwitches.test.ts` fails when the installer gains a switch the tool
 lacks, or stops passing one on to worker.ts. `machine_config enforce` goes only over the daemon link: only the link's
 update job puts daemon.json back if the new daemon does not come back (machine-config.md, "The recovery"), so with the
-daemon not connected the portal refuses it and runs nothing; `warn` goes by either route. `ops_worker` refuses a parameter it does not know, naming it ("Unrecognized key"), and runs nothing (w7007:
+daemon not connected the portal refuses it and runs nothing; `warn` goes by either route. `machine_config_writers`
+(w7076) goes the same way: `enforce` only over the link, `warn` (the way back) by either. `ops_worker` refuses a parameter it does not know, naming it ("Unrecognized key"), and runs nothing (w7007:
 `machine_config` sent to a portal that did not have it yet was dropped, and the update said "with no setting changed").
 
 **Over the daemon's link first** (w1596, lothsahn: "Yes, move updates and restarts onto the daemon link; drop the SSH

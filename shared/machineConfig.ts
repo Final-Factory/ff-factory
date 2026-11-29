@@ -54,10 +54,10 @@ export const DAEMON_CHOICE_KEYS = [
 ] as const;
 
 /**
- * daemon.json's switch for this file's stage (`machine_update machine_config`): a feature key the baseline compares, never
- * in the file, so a file cannot turn its own enforcement on or off.
+ * daemon.json's switches for this file's stage (`machine_update machine_config` and, w7076, `machine_config_writers`):
+ * feature keys the baseline compares, never in the file, so a file cannot turn its own enforcement on or off.
  */
-export const SWITCH_DAEMON_KEYS: readonly string[] = ['machineConfig'];
+export const SWITCH_DAEMON_KEYS: readonly string[] = ['machineConfig', 'machineConfigWriters'];
 
 /** Every daemon.json key the config's daemon section holds: the feature switches and the choices above. */
 export const CONFIG_DAEMON_KEYS: readonly string[] = [...FEATURE_KEYS, ...DAEMON_CHOICE_KEYS].filter((k) => !SWITCH_DAEMON_KEYS.includes(k));
@@ -332,6 +332,25 @@ export function machineConfigMode(v: unknown): MachineConfigMode {
 }
 
 /**
+ * w7076, daemon.json `machineConfigWriters`: warn (unset) only says who else can write the file; enforce has that hold the
+ * file as the owner check does, under machineConfig enforce with the fence on. Off on every machine until lothsahn's go.
+ */
+export function machineConfigWritersMode(v: unknown): MachineConfigMode {
+  return v === 'enforce' ? 'enforce' : 'warn';
+}
+
+/** w7076: how a writers check that could not run begins its answer (machine/machineConfigWriters.ts). */
+export const WRITERS_UNREAD = 'who may write it could not be read';
+
+/**
+ * w7076: the writers check's answer in words, `how` after the request id (", warn only: ..."): one that could not run
+ * says so (review w7097 P3 #2), never that others can write the file.
+ */
+export function writersWords(writers: string, how = ''): string {
+  return writers.startsWith(WRITERS_UNREAD) ? `who else can write the file could not be read (w7076${how})${writers.slice(WRITERS_UNREAD.length)}` : `others can write the file (w7076${how}): ${writers}`;
+}
+
+/**
  * The worker fence that must be on before the file is acted on (w6950 review F6): with it off, a worker could have
  * written the file. Windows' Low integrity cannot write up into ProgramData's Medium folder; Seatbelt and Landlock allow
  * writes only to listed folders, and the config's folder is none of them.
@@ -377,7 +396,7 @@ const secretHeld = (v: unknown) => !!secretKeyIn(v);
  * read, refused, another machine's, an owner that is not the daemon's account or an administrator) is held: nothing is
  * changed from it and the update goes on, so a bad file never stops an update (the recovery: docs/machine-config.md).
  */
-export function convergeDaemonConfig(o: { daemon: Record<string, unknown>; id: string; platform: NodeJS.Platform; read: MachineConfigRead; ownerProblem?: string }): MachineConfigConverge {
+export function convergeDaemonConfig(o: { daemon: Record<string, unknown>; id: string; platform: NodeJS.Platform; read: MachineConfigRead; ownerProblem?: string; writersProblem?: string }): MachineConfigConverge {
   const mode = machineConfigMode(o.daemon.machineConfig);
   const keep = (held?: string): MachineConfigConverge => ({ mode, daemon: o.daemon, changed: [], ...(held ? { held } : {}) });
   if (mode === 'warn') return keep();
@@ -386,6 +405,9 @@ export function convergeDaemonConfig(o: { daemon: Record<string, unknown>; id: s
   if (o.read.state === 'missing') return { mode, daemon: o.daemon, changed: [], seeded: true, base: seedMachineConfig({ id: o.id, daemon: o.daemon, portal: {}, holds: machineHoldsOf(o.id) }) };
   if (o.read.state === 'unreadable') return keep(`the file could not be read (${o.read.reason})`);
   if (o.ownerProblem) return keep(o.ownerProblem);
+  // w7076 enforce: who else can write the file (machineConfigWriters' answer) holds it, under machineConfigWriters enforce
+  // only; an answer that could not be read holds too (it fails closed). Warn: said, never held.
+  if (o.writersProblem && machineConfigWritersMode(o.daemon.machineConfigWriters) === 'enforce') return keep(writersWords(o.writersProblem));
   const p = parseMachineConfig(o.read.text);
   if ('error' in p) return keep(`the file is ${p.refused ? 'refused' : 'not a config'}: ${p.error}`);
   if (p.config.id.toLowerCase() !== o.id.toLowerCase()) return keep(`the file is for machine ${JSON.stringify(p.config.id)}, not ${o.id}`);
@@ -532,6 +554,8 @@ export interface MachineConfigReport {
    * replace it, as the daemon's last check found (machine/machineConfigWriters.ts). Reported only: its values are still taken.
    */
   writers?: string;
+  /** w7076, enforce only: daemon.json machineConfigWriters is enforce, so the writers hold the file (`held`). */
+  writersMode?: 'enforce';
 }
 
 /** The report for one machine: its config file's text (undefined: no file) against its daemon.json. */
@@ -572,6 +596,7 @@ export function sanitizeMachineConfigReport(v: unknown): MachineConfigReport | u
     else out.held = 'not checked yet';
     if (typeof v.writeError === 'string') out.writeError = v.writeError.slice(0, 300);
     if (typeof v.portalSeq === 'number' && Number.isFinite(v.portalSeq)) out.portalSeq = v.portalSeq;
+    if (v.writersMode === 'enforce') out.writersMode = 'enforce';
   } else if (v.mode === 'warn') out.mode = 'warn';
   if (typeof v.writers === 'string' && v.writers) out.writers = v.writers.slice(0, 600);
   return out;
@@ -952,7 +977,9 @@ export function machineConfigLine(r: MachineConfigReport | undefined, portal: Re
     // An old error with nothing left to write is past (w7002 review P2-5): the daemon keeps it until its next write.
     if (r.writeError && (!synced || Object.keys(synced.write).length)) parts.push(`the daemon did not write the portal's values into the file: ${r.writeError}`);
   }
-  if (r.writers) parts.push(`others can write the file (w7076, warn only: its values are still taken): ${r.writers}`);
+  // w7076: under writers enforce a hold for the writers already says them; another hold says them as enforced.
+  const writersEnforced = r.mode === 'enforce' && r.writersMode === 'enforce';
+  if (r.writers && !(writersEnforced && r.held === writersWords(r.writers))) parts.push(writersWords(r.writers, writersEnforced ? ', enforce: they hold the file' : ', warn only: its values are still taken'));
   if (r.unknown.length) parts.push(`daemon.json keys no config or install writes: ${r.unknown.join(', ')}`);
   if (outside.length) parts.push(`differs from its OS's machines outside the config: ${outside.join(', ')}`);
   return parts.length ? `machine config (${r.mode === 'enforce' ? 'w7002, enforce' : 'w6949, warn only'}): ${parts.join('; ')}` : undefined;
