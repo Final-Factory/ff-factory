@@ -138,3 +138,23 @@ test("w6603: the installer's helpers outside the root are reported from root.jso
   assert.deepEqual(installHelpersOf(root), { 'install.firewallGroups': '0', 'install.portalSsh': 'no' }, 'a join with -NoSsh and no firewall step (w1596)');
   fs.rmSync(root, { recursive: true, force: true });
 });
+
+test('w6899: with the daemon\'s folder, the baseline probes the python the daemon trusts, and a Store alias alone is missing', async () => {
+  const store = 'C:\\Users\\Lothsahn\\AppData\\Local\\Microsoft\\WindowsApps';
+  const own = 'F:\\ffw\\daemon\\python-3.13.17\\python.exe';
+  const ran: string[] = [];
+  const run = async (cmd: string) => {
+    ran.push(cmd);
+    return { code: 0, stdout: cmd === own ? 'Python 3.13.17' : cmd === 'C:\\Python310\\python.exe' ? 'Python 3.10.11' : 'tool 1.2.3', stderr: '' };
+  };
+  const o = { run, cfg: {}, root: 'F:\\ffw', appDir: 'F:\\ffw\\daemon', claude: 'claude', platform: 'win32' as NodeJS.Platform };
+  // LothLaptop before w6899: only the alias on the PATH. Nothing is run for python, and the value says why.
+  const alias = await probeBaseline({ ...o, env: { PATH: store }, exists: (p) => p === `${store}\\python.exe` });
+  assert.equal(alias.tools.python, 'missing (only the Microsoft Store alias)');
+  assert.ok(!ran.some((c) => /python/i.test(c)), 'the alias is never run');
+  assert.equal((await probeBaseline({ ...o, env: { PATH: '' }, exists: () => false })).tools.python, 'missing');
+  // BEAST before the update: its PATH python, run by its absolute path; after it, the daemon's own.
+  assert.equal((await probeBaseline({ ...o, env: { PATH: 'C:\\Python310' }, exists: (p) => p === 'C:\\Python310\\python.exe' })).tools.python, '3.10.11');
+  assert.equal((await probeBaseline({ ...o, env: { PATH: 'C:\\Python310' }, exists: (p) => p === own || p === 'C:\\Python310\\python.exe' })).tools.python, '3.13.17');
+  assert.deepEqual(toolCommands({ ...o, env: {}, exists: (p) => p === own }).python, [own, ['--version']]);
+});

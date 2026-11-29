@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { checkoutScript, findPrEvidence, refreshTrustedCheckout, resolveTrusted, trustedAgentsCheckout, trustedEvidenceRun, trustedPathValue } from '../machine/evidenceGate.ts';
+import { checkoutScript, findPrEvidence, refreshTrustedCheckout, resolveTrusted, trustedAgentsCheckout, trustedEvidenceRun, trustedPathValue, trustedPython } from '../machine/evidenceGate.ts';
 import { makeGhEvidence } from './guard.ts';
 import { tmpDir } from './testTmp.ts';
 
@@ -161,4 +161,38 @@ test('w5542: the trusted checkout is cloned aside and renamed into place, fetche
   fetchWorks = false;
   assert.match((await refreshTrustedCheckout(co, deps)) ?? '', /git fetch .*unable to access/);
   assert.ok(fs.existsSync(path.join(co, '.git', 'HEAD')), 'the copy it had stays');
+});
+
+test('w6899: a Microsoft Store app execution alias never wins the lookup, and the refusal says it was skipped', () => {
+  const store = 'C:\\Users\\Lothsahn\\AppData\\Local\\Microsoft\\WindowsApps';
+  // statSync of an alias is EACCES (measured), so exists() is false; lstat sees it, which is how it is named.
+  const there = (p: string) => p === `${store}\\python.exe`;
+  const skipped: string[] = [];
+  assert.equal(resolveTrusted('python', `${store};C:\\Windows\\System32`, path.win32, () => false, '.EXE', skipped, there), undefined);
+  assert.deepEqual(skipped, [`${store}\\python.exe`]);
+  // Even one statSync could read (an older Windows) is skipped, and a real python after it is found.
+  assert.equal(resolveTrusted('python', `${store};C:\\Python313`, path.win32, () => true, '.EXE'), 'C:\\Python313\\python.exe');
+  assert.equal(resolveTrusted('python', `${store.toLowerCase()}\\;D:\\py`, path.win32, () => true, '.EXE'), 'D:\\py\\python.exe', 'any case, a trailing slash');
+  // POSIX paths are not Windows aliases.
+  assert.equal(resolveTrusted('python3', '/x/Microsoft/WindowsApps', path.posix, () => true), '/x/Microsoft/WindowsApps/python3');
+  const t = trustedPython({ workerEnv: { PATH: store }, host: {}, root: 'F:\\ffw', appDir: 'F:\\ffw\\daemon', platform: 'win32', exists: () => false, there });
+  assert.ok('error' in t);
+  assert.equal(
+    t.error,
+    "no python on a trusted PATH (skipped C:\\Users\\Lothsahn\\AppData\\Local\\Microsoft\\WindowsApps\\python.exe: a Microsoft Store app execution alias, not a Python); the daemon's own F:\\ffw\\daemon\\python-3.13.17\\python.exe is not there yet, which the next machine update puts there",
+  );
+});
+
+test('w6899: on Windows the daemon\'s own pinned python comes before the PATH; FF_PYTHON still wins, and other platforms keep the PATH', () => {
+  const own = 'F:\\ffw\\daemon\\python-3.13.17\\python.exe';
+  const has = new Set([own, 'C:\\Python310\\python.exe', 'C:\\Mine\\python.exe']);
+  const base = { workerEnv: { PATH: 'C:\\Python310' }, root: 'F:\\ffw', appDir: 'F:\\ffw\\daemon', platform: 'win32' as NodeJS.Platform, exists: (p: string) => has.has(p) };
+  assert.deepEqual(trustedPython({ ...base, host: {} }), { python: own, env: { PATH: 'C:\\Python310' } });
+  const pinned = trustedPython({ ...base, host: { FF_PYTHON: 'C:\\Mine\\python.exe' } });
+  assert.equal('python' in pinned && pinned.python, 'C:\\Mine\\python.exe');
+  has.delete(own);
+  const fallback = trustedPython({ ...base, host: {} });
+  assert.equal('python' in fallback && fallback.python, 'C:\\Python310\\python.exe', 'a machine with no daemon python yet keeps its PATH python');
+  const mac = trustedPython({ workerEnv: { PATH: '/usr/bin' }, host: {}, root: '/ffw', appDir: '/ffw/daemon', platform: 'darwin', exists: (p) => p === '/usr/bin/python3' || p === '/ffw/daemon/python-3.13.17/python.exe' });
+  assert.equal('python' in mac && mac.python, '/usr/bin/python3');
 });
