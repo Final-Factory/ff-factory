@@ -635,3 +635,20 @@ test('runnerEnvOps on Windows: seen names when .env last changed', async () => {
     fs.rmSync(ffw, { recursive: true, force: true });
   }
 });
+
+test('RunnerEnv (w7046): under a load-gate hold no listener is restarted for its environment, first or heal', async () => {
+  const heal = healed({ seen: 'TMPDIR=/other', mode: 'enforce', held: true });
+  await heal.env.tick();
+  await heal.env.tick();
+  assert.deepEqual(heal.did, []);
+  assert.equal(heal.lines.filter((l) => /load-gate hold .*not restarted for its environment/.test(l)).length, 1);
+  const o: { current: boolean; held: boolean } = { current: false, held: true };
+  const first = harness(o);
+  await first.env.tick();
+  await first.env.tick();
+  assert.deepEqual(first.did, ['configure'], 'held: .env written, no first restart');
+  o.held = false;
+  first.advance(COOLDOWN_MS);
+  await first.env.tick();
+  assert.deepEqual(first.did, ['configure', 'restart 7']);
+});

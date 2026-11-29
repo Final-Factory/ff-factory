@@ -185,6 +185,14 @@ export interface RunnerUnitsDeps {
   opsRunner?(root: string): boolean;
   /** w7013: daemon.json runnerEnvHeal (machine/runnerHeal.ts), read at every look; unset: "warn". */
   healMode?(): RunnerHealMode;
+  /** w7046: a load-gate hold has this machine's runners now (machine/loadRunners.ts): no restart for their environment. */
+  held?(): boolean;
+  /**
+   * w7046: the restarts for each unit's environment, kept across daemon restarts (runnerUnitsStateFile), so the never-twice
+   * memory and HEALS_PER_DAY hold over them as on macOS and Windows. Unset: in memory only.
+   */
+  readHeals?(): Record<string, HealMark[]> | undefined;
+  writeHeals?(h: Record<string, HealMark[]>): void;
   /** Runs `systemctl --user <args>`; answers its stdout, or throws. */
   systemctl(args: string[]): Promise<string>;
   /** Free bytes on the volume holding `p`, undefined when it cannot be read. */
@@ -228,6 +236,27 @@ export class RunnerUnits {
    * is as before; a later one for something else seen is a heal, never twice for one key while this daemon runs.
    */
   private tmpRestarted = new Map<string, HealMark[]>();
+  /** Units given their w5834 first restart by this daemon run (that one may come once per run; its mark is kept). */
+  private firstDone = new Set<string>();
+  private healsLoaded = false;
+
+  private loadHeals() {
+    if (this.healsLoaded) return;
+    this.healsLoaded = true;
+    try {
+      for (const [k, v] of Object.entries(this.d.readHeals?.() ?? {})) if (Array.isArray(v)) this.tmpRestarted.set(k, v);
+    } catch (e) {
+      this.d.log(`runner units: could not read the kept restarts for runner environments (${(e as Error).message}): starting with none (w7013)`);
+    }
+  }
+
+  private saveHeals() {
+    try {
+      this.d.writeHeals?.(Object.fromEntries(this.tmpRestarted));
+    } catch (e) {
+      this.d.log(`runner units: could not keep the restarts for runner environments (${(e as Error).message}) (w7013)`);
+    }
+  }
 
   constructor(d: RunnerUnitsDeps) {
     this.d = d;
@@ -237,6 +266,7 @@ export class RunnerUnits {
     if (this.ticking) return;
     this.ticking = true;
     try {
+      this.loadHeals();
       await this.step();
     } catch (e) {
       this.d.log(`runner units: ${(e as Error).message}`);
@@ -394,10 +424,15 @@ export class RunnerUnits {
           const seen = [had !== want ? `TMPDIR=${had ?? '(unset)'}` : '', diagOff ? '' : `DOTNET_EnableDiagnostics=${diag ?? '(unset)'}`].filter(Boolean).join(', ');
           const key = healKey([['TMPDIR', want], ['DOTNET_EnableDiagnostics', '0']], seen);
           // the w5834 restart is for TMPDIR alone, as before; anything after it, or diagnostics alone, is a heal (w7013)
-          const first = !this.tmpRestarted.has(u.unit) && had !== want;
+          // once per daemon run, and never for a value a kept restart was already for (w7046)
+          const first = !this.firstDone.has(u.unit) && had !== want && healVerdict(this.tmpRestarted.get(u.unit), key, this.d.now()) === 'new';
           const ops = !first && (this.d.opsRunner?.(u.root) ?? false);
-          if (!ops && (first || this.healable(u.unit, u.root, want, l.pid, seen, key)) && (await this.tmpRestartable(u.unit, u.root, want, l.pid))) {
+          const held = this.d.held?.() ?? false;
+          if (held) this.sayOnce(`${u.unit}/held`, `${u.unit} (${u.root}): a load-gate hold has this machine's runners: not restarted for its environment while it lasts`);
+          if (!held && !ops && (first || this.healable(u.unit, u.root, want, l.pid, seen, key)) && (await this.tmpRestartable(u.unit, u.root, want, l.pid))) {
+            this.firstDone.add(u.unit);
             this.tmpRestarted.set(u.unit, addMark(this.tmpRestarted.get(u.unit), key, this.d.now()));
+            this.saveHeals();
             await this.d.systemctl(['restart', u.unit]);
             this.last.set(u.unit, this.d.now());
             if (first) this.d.log(`runner units: ${u.unit} (${u.root}): idle listener pid ${l.pid} started with ${seen}: restarted for TMPDIR=${want} (w5834)`);
@@ -419,4 +454,25 @@ export class RunnerUnits {
       this.d.log(`runner units: ${u.unit} (${u.root}): listener pid ${l.pid} busy since ${new Date(since).toISOString()} (its log) with no job worker for ${Math.round((this.d.now() - first) / 60_000)} min: restarted`);
     }
   }
+}
+
+/** w7046: where a daemon keeps the restarts for its Linux runners' environments (RunnerUnitsDeps.readHeals). */
+export const runnerUnitsStateFile = (workerRoot: string) => path.join(workerRoot, 'tmp', 'runner-units.json');
+
+export function readUnitHeals(workerRoot: string): Record<string, HealMark[]> | undefined {
+  let text: string;
+  try {
+    text = fs.readFileSync(runnerUnitsStateFile(workerRoot), 'utf8');
+  } catch {
+    return undefined; // none kept yet
+  }
+  const v = JSON.parse(text) as unknown;
+  return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, HealMark[]>) : undefined;
+}
+
+export function writeUnitHeals(workerRoot: string, h: Record<string, HealMark[]>): void {
+  const file = runnerUnitsStateFile(workerRoot);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(`${file}.${process.pid}.tmp`, JSON.stringify(h));
+  fs.renameSync(`${file}.${process.pid}.tmp`, file);
 }

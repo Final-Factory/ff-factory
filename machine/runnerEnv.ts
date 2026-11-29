@@ -422,6 +422,11 @@ export class RunnerEnv {
         this.sayOnce(`${r.name}/unrestartable`, `${r.name} (${r.root}): ${why}: not restarted for its temp folder`);
         continue;
       }
+      // w7046: a just-started listener, or one resumed for its reconnect, is neither paused nor busy: a hold still keeps it
+      if (this.d.held(r)) {
+        this.sayOnce(`${r.name}/held`, `${r.name} (${r.root}): a load-gate hold has this machine's runners: not restarted for its environment while it lasts (w7013)`);
+        continue;
+      }
       const heal = once ? await this.healable(r, l.pid, want, s) : undefined;
       if (once && !heal) continue;
       // a fresh look just before it: the pass's census can be seconds old (w5884 N1), a bench turn may have paused it
