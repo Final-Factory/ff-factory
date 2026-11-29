@@ -117,7 +117,9 @@ import { movedRequestsOf, type SessionOwner } from '../server/resumable.ts';
 import { LeftoverReaper, answerProcsAsk, installLeftoversShim, readEnvs, readLeases, realInspect, type LeftoverDeps } from './leftovers.ts';
 import { POLL_MS as PROCS_POLL_MS, ProcsBroker, procsMailbox } from './procsBroker.ts';
 import { installPrShim } from './prFlow.ts';
-import { FFU_SLOTS_DEFAULT_MAX, installFfuSlotShim, readFfuSlotsReport, runFfuSlotSweep } from './ffuSlots.ts';
+import { FFU_SLOTS_DEFAULT_MAX, installFfuSlotShim, readFfuSlotsReport, readSlotState, runFfuSlotSweep, slotCheckout } from './ffuSlots.ts';
+import { clonesIn, RESCUE_SCRATCH, runMoveRescue, type RescueTarget } from './moveRescue.ts';
+import type { MoveRescueReport } from '../server/moveRescue.ts';
 import { FfuSlotAutoSweep } from './ffuSlotAutoSweep.ts';
 import { agentNodePathDir, shimNode } from '../server/agentNode.ts';
 import { hasOwnGithub, holdKeychainLeg, judgeToolLeg, KEYCHAIN_MACH_SERVICES, keychainHeld, keychainHoldFile, machineGhEnv, machineGhToken, ownerReadDenied, ownerRunWiring, ownerSocketDenyArgs, ownerSocketPaths, ownerSocketProbeTargets, ownerToolLegs, PROBE_KEYCHAIN_ITEM, sayOwnerRules, sayOwnerLabels, ownerLabelTargets, ownerLabelMode, ghLoginStorage, machineGhStatusEnv, ghLoginToFile, ghLoginToKeyring, realGhRun, OWNER_GH_MOVED_NOTE, workerGhConfigDir, type ToolLegVerdict } from './ownerSecrets.ts';
@@ -1983,6 +1985,51 @@ export class Daemon {
   }
 
   /** The temp folder a session uses: a Medium one's in Medium agents' temp root once w5862's switch made it. */
+  /**
+   * w6998 (machine/moveRescue.ts): the move rescue of session `msg.session`, whose request moves off this computer: its ffu
+   * slots (held, or freed from it), its sandbox or light folder, the clones and files of its temp folder. With `save` the work
+   * not on origin goes to rescue branches and the temp folder's files into one published attachment; without, it only reads.
+   * Its checkouts are never changed (the commit is made beside them), so it runs whether or not that worker still runs.
+   */
+  private async moveRescue(msg: Extract<ToDaemon, { type: 'move_rescue' }>): Promise<MoveRescueReport> {
+    const root = this.cfg.root;
+    const targets: RescueTarget[] = [];
+    const state = root ? readSlotState(root) : { slots: [] };
+    if (root) for (const s of state.slots) if (s.holder === msg.session || s.freedFrom === msg.session) targets.push({ dir: slotCheckout(root, s.id), label: `ffu ${s.id}`, slot: s.id });
+    const sb = msg.sandbox ? this.pool.list().find((x) => x.id === msg.sandbox) : undefined;
+    if (sb?.path) for (const dir of clonesIn(sb.path, 2)) targets.push({ dir, label: dir === sb.path ? `sandbox ${sb.id}` : `${sb.id}/${path.relative(sb.path, dir).split(path.sep).join('/')}` });
+    const temp = this.sessionTemps(msg.session).find((d) => fs.existsSync(d));
+    const scratch = path.join(temp ?? this.sessionTemp(msg.session), RESCUE_SCRATCH);
+    const report = await runMoveRescue({
+      session: msg.session,
+      request: msg.request,
+      save: msg.save,
+      targets,
+      ...(temp ? { tempDir: temp } : {}),
+      scratch,
+      git: (args, cwd, env) =>
+        new Promise((resolve) =>
+          gitExecFile(args, { cwd, env: { ...process.env, ...env }, timeout: 5 * 60_000, maxBuffer: 16 * 1024 * 1024, windowsHide: true }, (err, out, e) =>
+            resolve({ code: err ? (typeof (err as unknown as { code?: unknown }).code === 'number' ? ((err as unknown as { code: number }).code) : 1) : 0, out, err: e || (err ? err.message : '') }),
+          ),
+        ),
+      // Published as the old session's own file (the portal answers its publish_attachment while it is known there).
+      publish: async (file) => {
+        const text = await publishAttachmentFromMachine(this.cfg.portalUrl, this.cfg.token, path.dirname(file), [path.dirname(file)], { file }, (a) =>
+          this.calls.call({ type: 'rpc', id: randomUUID(), sessionId: msg.session, method: 'publish_attachment', args: a }, 120_000),
+        );
+        const id = /att_[a-z0-9]{12}/.exec(text)?.[0];
+        if (!id) throw new Error(`the publish answered no attachment id: ${text.slice(0, 120)}`);
+        return id;
+      },
+      ...(msg.githubToken ? { pushEnv: githubNetEnv(msg.githubToken) } : {}),
+    });
+    const earlier = (state.rescues ?? []).filter((r) => r.holder === msg.session || r.holder === msg.session.slice(0, 8));
+    if (earlier.length) report.slotRescues = earlier.map((r) => ({ branch: r.pushedAs ?? r.branch, pushed: r.pushed, slot: r.slot }));
+    log(`move rescue (w6998): ${msg.session} (${msg.request}), ${msg.save ? 'saved' : 'read only'}: ${report.checkouts.map((c) => `${c.label} ${c.dirty}/${c.unpushed}${c.rescue ? ` -> ${c.rescue.ref}${c.rescue.pushed ? ' pushed' : ''}` : ''}`).join(', ') || 'no checkouts'}; temp ${report.temp ? `${report.temp.files} file(s)${report.temp.attachment ? ` -> ${report.temp.attachment}` : ''}` : 'none'}`);
+    return report;
+  }
+
   private sessionTemp(id: string): string {
     const m = this.mediumFolders().tempRoot;
     if (m) {
@@ -3183,6 +3230,8 @@ export class Daemon {
       ...(this.voice ? { voice: this.voice.status() } : {}),
       // It saves a sandbox's uncommitted work before the portal releases it (w656).
       saveWork: true,
+      // It reads, and at the "on" stage pushes and publishes, a worker's work before a move takes its request (w6998).
+      moveRescue: true,
       // It keeps GitHub App installation tokens for its runs (w1519, gh_app_tokens).
       ...(this.ghApp ? { ghApp: true } : {}),
       // It streams a sandbox's running game for a live view (w1398, docs/live-view.md), and says which views run (w1509).
@@ -6123,6 +6172,12 @@ export class Daemon {
         );
         return;
       }
+      case 'move_rescue':
+        void this.moveRescue(msg).then(
+          (report) => this.send({ type: 'move_rescue_result', id: msg.id, ok: true, report }),
+          (err) => this.send({ type: 'move_rescue_result', id: msg.id, ok: false, error: (err as Error).message }),
+        );
+        return;
       case 'status_now':
         // An older portal's ask for the main clone's git status: none is sent (w536).
         return;

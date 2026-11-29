@@ -54,6 +54,9 @@ import { PATH_HEALTH_FILE, filePathHealth } from './pathHealth.ts';
 import { cliTranscriptPath } from './cliTranscript.ts';
 
 /** A live state as list_work takes it (shared/workState.ts). */
+/** w6998: how long after a computer's hello its pending move rescues run (its daemon settles first), and how often one is tried. */
+const RESCUE_AFTER_HELLO_MS = 20_000;
+const RESCUE_TRIES = 5;
 const LIVE_STATE = z.enum(WORK_LIVE_STATES as unknown as [WorkLiveState, ...WorkLiveState[]]);
 import { ROOT, branded, claudeAiConnectorsFor, configPath, privacyGuardsOn, projectBrief, projectOf, connectorEnv, ownerLine, pinnedVaultEntry, publicIdentityLine, publicIdentityOf, type Config, hostSoftFreeGB, type HostGuardConfig } from './config.ts';
 import { dryRun, refuseInDryRun } from './dryRun.ts';
@@ -86,6 +89,7 @@ import { drainOf, newDrain, drainHolds, drainWouldHold, holdReadback, type HeldW
 import { runnerHoldText } from '../shared/runnerHold.ts';
 import { PAUSED_STATE, needsAwayText } from '../shared/availability.ts';
 import { movedAwayMode, movedAwayVerdict, type HeirFacts, type MovedAwayFacts } from './movedAwayEnforce.ts';
+import { moveRescueMode, pendingRescueText, rescueFoundWork, rescueText } from './moveRescue.ts';
 import { MOVE_AFTER_MS, MoveGuard, NONE_MARK, ROOM_WAIT, briefOf, holdMoves, homeWait, moveDecision, movedPrompt, stayLine, warmWait, type MoveFacts } from './resumeMove.ts';
 import { playHolds, playLine } from '../shared/personPlay.ts';
 import { sandboxUseText, unitySlotsLine } from '../shared/fleet.ts';
@@ -1133,7 +1137,11 @@ export class Agents {
     sessions.placementFree = (fn) => this.unmemoized(fn);
     sessions.placementChanged = () => this.placementChanged();
     // w1944: a daemon that connects (every one after a portal restart, which drops a capacity ping still waiting) is room news.
-    machines.onOnline = (id) => this.orchestrators.capacityMayHaveFreed(`${id}'s daemon connected`);
+    machines.onOnline = (id) => {
+      this.orchestrators.capacityMayHaveFreed(`${id}'s daemon connected`);
+      // w6998: a move rescue that waited for this computer runs once its daemon has settled after the hello.
+      setTimeout(() => this.runPendingRescues(id), RESCUE_AFTER_HELLO_MS).unref?.();
+    };
     // w4468: the play hold lifting frees that computer as surely as a stopped worker: w4460 and w4207 waited on no ping when
     // lothsahn's game on LothDesktop ended.
     machines.onPlayEnded = (id) => this.orchestrators.capacityMayHaveFreed(`a person's game on ${id} ended (its play hold lifted)`);
@@ -4396,6 +4404,92 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       : Promise.reject(new Error(`${i.machineId ?? 'its machine'}'s daemon cannot save work now (offline, or before w656)`));
   }
 
+  /**
+   * w6998 (server/moveRescue.ts): the move rescue of worker `info` before its requests `reqs` move to `to`: its daemon reads
+   * (at "on": saves) the work of its ffu slots, its sandbox or light folder and its temp folder that is not on origin. Answers
+   * the line for the new worker's handover (HandBack.saved), or undefined when the rescue is off or found nothing at "warn".
+   * Its computer offline at "on": the rescue is recorded on the worker (rescuePending) and runs when that computer is back
+   * (runPendingRescues). Never throws: a move goes on whatever the rescue did.
+   */
+  private async rescueForMove(info: SessionInfo, reqs: WorkItem[], to: string, branch: string | undefined): Promise<string | undefined> {
+    const m = info.machineId;
+    if (!m || !reqs.length) return undefined;
+    const mode = moveRescueMode(this.cfg.moveRescue, m);
+    if (mode === 'off') return undefined;
+    const ids = reqs.map((w) => w.id).join(', ');
+    if (!this.machines.canMoveRescue(m)) {
+      if (mode !== 'on') {
+        console.log(`move rescue (w6998, warn): ${info.id} on ${m} (${ids}) moves to ${to}; its daemon cannot run the rescue now (offline, or older than w6998), so nothing was read; at "on" it would wait for ${m}`);
+        return undefined;
+      }
+      info.rescuePending = { machine: m, requests: reqs.map((w) => w.id), at: new Date().toISOString(), to, ...(branch ? { branch } : {}) };
+      this.store.putSession(info);
+      console.log(`move rescue (w6998): ${info.id} on ${m} (${ids}) moves to ${to} with ${m} unreachable: its rescue waits for ${m} to say hello again`);
+      return pendingRescueText(m, info.id, branch);
+    }
+    try {
+      const r = await this.machines.moveRescue(m, { session: info.id, request: reqs[0]!.id, ...(info.machineSandbox ? { sandbox: info.machineSandbox } : {}), save: mode === 'on', ...this.rescueToken(m, info.id) });
+      const text = rescueText(r, m);
+      console.log(`move rescue (w6998, ${mode}): ${info.id} on ${m} (${ids}) moves to ${to}: ${text}`);
+      return rescueFoundWork(r) || mode === 'on' ? text : undefined;
+    } catch (e) {
+      const why = (e as Error).message;
+      console.warn(`move rescue (w6998, ${mode}): ${info.id} on ${m} (${ids}) moves to ${to}; the rescue failed: ${why}`);
+      return `the move rescue (w6998) on ${m} failed (${why}): start from what its worker pushed, and ask your orchestrator before you redo work it may have left there`;
+    }
+  }
+
+  private rescueToken(machineId: string, sessionId: string): { githubToken?: string } {
+    const t = this.githubTokenFor(machineId, sessionId, `the move rescue of ${sessionId}'s work (w6998)`);
+    return t ? { githubToken: t } : {};
+  }
+
+  /** w6998: workers whose pending rescue runs now (runPendingRescues), so a second hello does not start it twice. */
+  private readonly rescuing = new Set<string>();
+
+  /**
+   * w6998: the move rescues that waited for computer `machineId` (SessionInfo.rescuePending), run now that its daemon is back;
+   * each result goes to the current worker of each moved request still open, as a system message. A rescue that fails is
+   * tried again at the next hello, RESCUE_TRIES times in all. At "off" (the recovery switch) a pending rescue waits.
+   */
+  runPendingRescues(machineId: string): void {
+    const id = machineId.toLowerCase();
+    for (const info of this.store.sessions.values()) {
+      const p = info.rescuePending;
+      if (!p || p.machine.toLowerCase() !== id || this.rescuing.has(info.id)) continue;
+      const mode = moveRescueMode(this.cfg.moveRescue, p.machine);
+      if (mode === 'off' || !this.machines.canMoveRescue(p.machine)) continue;
+      this.rescuing.add(info.id);
+      void this.machines
+        .moveRescue(p.machine, { session: info.id, request: p.requests[0] ?? 'unknown', ...(info.machineSandbox ? { sandbox: info.machineSandbox } : {}), save: mode === 'on', ...this.rescueToken(p.machine, info.id) })
+        .then(
+          (r) => {
+            delete info.rescuePending;
+            this.store.putSession(info);
+            const text = rescueText(r, p.machine);
+            console.log(`move rescue (w6998, ${mode}): ${info.id}'s pending rescue on ${p.machine} ran: ${text}`);
+            for (const rid of p.requests) {
+              const w = this.store.work.get(rid.toLowerCase());
+              if (!w || !isOpen(w)) continue;
+              // Its newest worker, live or stopped (a message resumes a stopped one with it).
+              const heir = [...w.sessionIds].reverse().find((x) => x !== info.id && onRequest(w, x) && this.store.sessions.get(x)?.kind === 'worker');
+              if (!heir) continue;
+              void this.sendWithAttachments(heir, `[move rescue, w6998] ${p.machine} is back. ${rid} moved off its worker ${info.id} there at ${p.at}, and the rescue that waited for ${p.machine} ran: ${text}.`, 'system').catch((e) =>
+                console.warn(`move rescue (w6998): telling ${heir} about ${info.id}'s rescue failed: ${(e as Error).message}`),
+              );
+            }
+          },
+          (e) => {
+            p.tries = (p.tries ?? 0) + 1;
+            if (p.tries >= RESCUE_TRIES) delete info.rescuePending;
+            this.store.putSession(info);
+            console.warn(`move rescue (w6998): ${info.id}'s pending rescue on ${p.machine} failed (try ${p.tries} of ${RESCUE_TRIES}): ${(e as Error).message}`);
+          },
+        )
+        .finally(() => this.rescuing.delete(info.id));
+    }
+  }
+
   /** w2046: resumes being moved to a computer with room: session id to the messages that go with it and where it goes. */
   private readonly roomMoving = new Map<string, { to: string; texts: string[]; first?: QueuedSend; sends?: QueuedSend[] }>();
   /** w5950: moved-away workers being retired now (retireMovedAway), with their new workers: retired once (the w5975 review). */
@@ -5267,6 +5361,9 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
         saved = `its sandbox's uncommitted work could not be saved (${(e as Error).message}); what its worker pushed is what the next one gets`;
       }
     }
+    // w6998: the rest of its work (its ffu slots, unpushed commits, its temp folder's clones and files) for the new worker.
+    const rescued = await this.rescueForMove(info, reqs, to, branch);
+    if (rescued) saved = saved ? `${saved}; ${rescued}` : rescued;
     // lothsahn: "When it moves workers to another box, it should request they clean up and force those slots to be released".
     const at = new Date().toISOString();
     if (!released) info.placeReleased = { at, sandbox: info.machineSandbox!, branch: branch ?? info.machineSandbox!, why: `its work moved to ${to} (w2046)` };
@@ -6166,6 +6263,9 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
         saved = `its sandbox's uncommitted work could not be saved (${(e as Error).message}); what its worker pushed is what the next one gets`;
       }
     }
+    // w6998: the rest of its work (its ffu slots, unpushed commits, its temp folder's clones and files) for the new worker.
+    const rescued = await this.rescueForMove(info, reqs, target, branch);
+    if (rescued) saved = saved ? `${saved}; ${rescued}` : rescued;
     const stage = view ? `Its Live view ran on ${from} (materials ${JSON.stringify(view.materials)}, fps ${view.fps}, width ${view.width}): stage it again in your sandbox's editor (the scene and the asset on screen in play mode, the HUD hidden, the camera where the person should look), live_view start with the same settings, and tell the person it streams again from ${target}. ` : '';
     for (const w of reqs) {
       const { branch: own, line: prLine } = moveBranchOf(branch, w);

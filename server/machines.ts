@@ -6,6 +6,7 @@ import { JoinCodes, checkJoinLimits, joinRefusal, machineJoinsFile, type JoinLim
 import fs from 'node:fs';
 import { gitExecFileSync } from './safeGit.ts';
 import type { SaveResult } from './saveWork.ts';
+import type { MoveRescueReport } from './moveRescue.ts';
 import path from 'node:path';
 import type http from 'node:http';
 import type { Duplex } from 'node:stream';
@@ -1286,7 +1287,7 @@ export class MachineManager {
   // ---------------------------------------------------------------- daemon versions
 
   /** What each connected daemon said in its hello. */
-  private readonly hellos = new Map<string, { protocol: number; oldestPortal?: number; daemon?: string; catalog?: string[]; guard?: boolean; agentHosts?: boolean; saveWork?: boolean; liveView?: boolean; liveIdleClose?: boolean; liveRestage?: boolean; liveKeep?: boolean; compact?: boolean; ghApp?: boolean; selfUpdate?: number; timedRuns?: boolean; labFixtures?: boolean; steamUpload?: boolean; steamInstall?: boolean; steamStart?: boolean; portalPin?: PortalPinStatus; readFenceSwitch?: boolean; lightFolders?: boolean }>();
+  private readonly hellos = new Map<string, { protocol: number; oldestPortal?: number; daemon?: string; catalog?: string[]; guard?: boolean; agentHosts?: boolean; saveWork?: boolean; moveRescue?: boolean; liveView?: boolean; liveIdleClose?: boolean; liveRestage?: boolean; liveKeep?: boolean; compact?: boolean; ghApp?: boolean; selfUpdate?: number; timedRuns?: boolean; labFixtures?: boolean; steamUpload?: boolean; steamInstall?: boolean; steamStart?: boolean; portalPin?: PortalPinStatus; readFenceSwitch?: boolean; lightFolders?: boolean }>();
 
   /** Each connected daemon's GPU Whisper (w615), from its hello and its `voice` messages. */
   private readonly voices = new Map<string, RemoteVoiceStatus>();
@@ -2815,7 +2816,7 @@ export class MachineManager {
     if (!m) return;
     switch (msg.type) {
       case 'hello': {
-        this.hellos.set(id, { protocol: msg.protocol, ...(msg.oldestPortal !== undefined ? { oldestPortal: msg.oldestPortal } : {}), daemon: msg.info?.daemon, catalog: msg.catalog, ...(msg.guard ? { guard: true } : {}), ...(msg.agentHosts ? { agentHosts: true } : {}), ...(msg.saveWork ? { saveWork: true } : {}), ...(msg.liveView ? { liveView: true } : {}), ...(msg.liveIdleClose ? { liveIdleClose: true } : {}), ...(msg.liveRestage ? { liveRestage: true } : {}), ...(msg.liveKeep ? { liveKeep: true } : {}), ...(msg.compact ? { compact: true } : {}), ...(msg.timedRuns ? { timedRuns: true } : {}), ...(msg.labFixtures ? { labFixtures: true } : {}), ...(msg.steamUpload ? { steamUpload: true } : {}), ...(msg.steamInstall ? { steamInstall: true } : {}), ...(msg.steamStart ? { steamStart: true } : {}), ...(msg.ghApp ? { ghApp: true } : {}), ...(typeof msg.selfUpdate === 'number' ? { selfUpdate: msg.selfUpdate } : {}), ...(msg.portalPin && typeof msg.portalPin === 'object' ? { portalPin: msg.portalPin } : {}), ...(msg.readFenceSwitch ? { readFenceSwitch: true } : {}), ...(msg.lightFolders ? { lightFolders: true } : {}) });
+        this.hellos.set(id, { protocol: msg.protocol, ...(msg.oldestPortal !== undefined ? { oldestPortal: msg.oldestPortal } : {}), daemon: msg.info?.daemon, catalog: msg.catalog, ...(msg.guard ? { guard: true } : {}), ...(msg.agentHosts ? { agentHosts: true } : {}), ...(msg.saveWork ? { saveWork: true } : {}), ...(msg.moveRescue ? { moveRescue: true } : {}), ...(msg.liveView ? { liveView: true } : {}), ...(msg.liveIdleClose ? { liveIdleClose: true } : {}), ...(msg.liveRestage ? { liveRestage: true } : {}), ...(msg.liveKeep ? { liveKeep: true } : {}), ...(msg.compact ? { compact: true } : {}), ...(msg.timedRuns ? { timedRuns: true } : {}), ...(msg.labFixtures ? { labFixtures: true } : {}), ...(msg.steamUpload ? { steamUpload: true } : {}), ...(msg.steamInstall ? { steamInstall: true } : {}), ...(msg.steamStart ? { steamStart: true } : {}), ...(msg.ghApp ? { ghApp: true } : {}), ...(typeof msg.selfUpdate === 'number' ? { selfUpdate: msg.selfUpdate } : {}), ...(msg.portalPin && typeof msg.portalPin === 'object' ? { portalPin: msg.portalPin } : {}), ...(msg.readFenceSwitch ? { readFenceSwitch: true } : {}), ...(msg.lightFolders ? { lightFolders: true } : {}) });
         // GitHub App tokens (w1519): a daemon that keeps them gets the current set at once.
         if (msg.ghApp) this.pushGhAppTokens(id);
         // w1946: a play-only machine's timed runs: what it holds now, so the portal sends again what a restart lost.
@@ -3169,6 +3170,15 @@ export class MachineManager {
       case 'daemon_control_result':
         if (!this.linkControls.settle(msg.id, msg.ok ? true : new Error(`${id} refused it: ${msg.error ?? 'no reason given'}`)) && !this.linkControls.repeat(msg.id)) console.log(unwaitedAnswer(id, msg.id, this.linkControls.late(msg.id), msg.ok ? 'did it' : `refused it: ${msg.error ?? 'no reason given'}`));
         return;
+      case 'move_rescue_result': {
+        const p = this.rescueCalls.get(msg.id);
+        if (!p) return;
+        this.rescueCalls.delete(msg.id);
+        clearTimeout(p.timer);
+        if (msg.ok && msg.report) p.resolve(msg.report);
+        else p.reject(new Error(msg.error ?? 'failed'));
+        return;
+      }
       case 'save_result': {
         const p = this.saveCalls.get(msg.id);
         if (!p) return;
@@ -3624,6 +3634,7 @@ export class MachineManager {
     const calls = [
       ...[...this.switchCalls].map(([cid, c]) => ({ cid, c, map: this.switchCalls as Map<string, unknown>, what: 'branch switch' })),
       ...[...this.saveCalls].map(([cid, c]) => ({ cid, c, map: this.saveCalls as Map<string, unknown>, what: 'save of uncommitted work' })),
+      ...[...this.rescueCalls].map(([cid, c]) => ({ cid, c, map: this.rescueCalls as Map<string, unknown>, what: 'move rescue' })),
     ].filter((x) => x.c.machine === machineId);
     for (const { cid, c, map, what } of calls) {
       clearTimeout(c.timer);
@@ -3745,6 +3756,33 @@ export class MachineManager {
       } catch (e) {
         clearTimeout(timer);
         this.saveCalls.delete(id);
+        reject(e as Error);
+      }
+    });
+  }
+
+  private readonly rescueCalls = new Map<string, { machine: string; sandbox: string; resolve: (r: MoveRescueReport) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
+
+  /** Whether a machine's daemon is online and runs the move rescue (w6998: its hello offered `moveRescue`). */
+  canMoveRescue(machineId: string): boolean {
+    return this.isOnline(machineId) && !!this.hellos.get(machineId)?.moveRescue;
+  }
+
+  /** The move rescue of worker `session` on the machine (w6998, machine/moveRescue.ts): what it found, and with `save` kept. */
+  moveRescue(machineId: string, a: { session: string; request: string; sandbox?: string; save: boolean; githubToken?: string }, timeoutMs = 5 * 60_000): Promise<MoveRescueReport> {
+    if (!this.canMoveRescue(machineId)) return Promise.reject(new Error(`${machineId}'s daemon does not run the move rescue now (offline, or it needs a daemon update)`));
+    return new Promise<MoveRescueReport>((resolve, reject) => {
+      const id = randomUUID();
+      const timer = setTimeout(() => {
+        this.rescueCalls.delete(id);
+        reject(new Error(`machine ${machineId} did not finish the move rescue in ${Math.round(timeoutMs / 60_000)} minutes`));
+      }, timeoutMs);
+      this.rescueCalls.set(id, { machine: machineId, sandbox: `${a.session}'s work`, resolve, reject, timer });
+      try {
+        this.post(machineId, { type: 'move_rescue', id, session: a.session, request: a.request, ...(a.sandbox ? { sandbox: a.sandbox } : {}), save: a.save, ...(a.githubToken ? { githubToken: a.githubToken } : {}) });
+      } catch (e) {
+        clearTimeout(timer);
+        this.rescueCalls.delete(id);
         reject(e as Error);
       }
     });
