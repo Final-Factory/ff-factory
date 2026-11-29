@@ -107,12 +107,12 @@ function Add-Allow([string]$exe, [string]$name, [string]$group, [string]$why, [s
     $n
 }
 
-# w6903: true when an inbound allow rule among $rules lets the node in from outside the tailnet (Any, LocalSubnet, a
-# LAN range...). The tailnet's forms as Windows stores them: 100.64.0.0/10 reads back as 100.64.0.0/255.192.0.0.
+# w6903: true when an enabled inbound allow rule among $rules lets the node in from outside the tailnet (Any, LocalSubnet,
+# a LAN range...), as agentNode.ts's unelevated check counts them. The tailnet's forms as Windows stores them: 100.64.0.0/10 reads back as 100.64.0.0/255.192.0.0.
 function Test-NodeRuleWide($rules) {
     $tailnetForms = @('100.64.0.0/10', '100.64.0.0/255.192.0.0', 'fd7a:115c:a1e0::/48')
     foreach ($r in $rules) {
-        if ([string]$r.Direction -ne 'Inbound' -or [string]$r.Action -ne 'Allow') { continue }
+        if ([string]$r.Enabled -ne 'True' -or [string]$r.Direction -ne 'Inbound' -or [string]$r.Action -ne 'Allow') { continue }
         # An address filter that cannot be read, or reads empty, counts as wide: kept as it was, never narrowed blind.
         try { $addrs = @(($r | Get-NetFirewallAddressFilter -ErrorAction Stop).RemoteAddress) } catch { return $true }
         if (-not $addrs.Count) { return $true }
@@ -127,7 +127,8 @@ try {
     $old = @(Get-NetFirewallRule -Group $SlotGroup -ErrorAction SilentlyContinue) + @(Get-NetFirewallRule -Group $UnityGroup -ErrorAction SilentlyContinue) + @(Get-NetFirewallRule -Group $NodeGroup -ErrorAction SilentlyContinue) + @(Get-NetFirewallRule -Group $FfuGroup -ErrorAction SilentlyContinue)
     # w6903: read before the old rules go, elevated, so -AgentNodeAnyAddress keeps only a rule that was wide.
     $nodeWasWide = $false
-    if ($AgentNode -and $AgentNodeAnyAddress) { $nodeWasWide = Test-NodeRuleWide @(Get-NetFirewallRule -Group $NodeGroup -ErrorAction SilentlyContinue) }
+    # The group's rule and any other rule naming that exact path (an "allow access" prompt's, which Add-Allow -Tailnet removes).
+    if ($AgentNode -and $AgentNodeAnyAddress) { $nodeWasWide = Test-NodeRuleWide (@(Get-NetFirewallRule -Group $NodeGroup -ErrorAction SilentlyContinue) + @(Get-NetFirewallApplicationFilter -Program $AgentNode -ErrorAction SilentlyContinue | Get-NetFirewallRule -ErrorAction SilentlyContinue)) }
     if ($old.Count) { $old | Remove-NetFirewallRule }
     if ($Remove) {
         $removedConfig = $false

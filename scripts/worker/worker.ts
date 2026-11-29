@@ -2053,7 +2053,6 @@ export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'pre
     // Otherwise firewall.ps1 keeps it from any address only when the rule it replaces, read there elevated, was wide:
     // an update never widens a tailnet-only rule, even when this unelevated read fails.
     const nodeWide = o.update && !o.installHelpers && fs.existsSync(node) ? await agentNodeRuleWide(l, node) : false;
-    if (o.installHelpers && fs.existsSync(node)) say(`The agent node's rule (w6903): made from the tailnet only (100.64.0.0/10, fd7a:115c:a1e0::/48), as an install makes it.`);
     steps.unshift({ kind: 'firewall', args: firewallArgs('add', l, o.maxSandboxes, editors, o.firewallSuffix, nodeWide) });
   } else if (isWin) say('Skipped the firewall rules (--no-firewall): players will prompt on first start.');
   const unattended = steps.length > 0 && o.update === true && !elevated() && !process.stdin.isTTY;
@@ -2077,6 +2076,7 @@ export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'pre
     if (o.installHelpers) {
       try {
         text = await elevatedSteps(steps, 5 * 60_000, true);
+        if (steps.some((s) => s.kind === 'firewall')) say(`The agent node's rule (w6903): made from the tailnet only (100.64.0.0/10, fd7a:115c:a1e0::/48), as an install makes it.`);
       } catch (e) {
         say(`WARNING: install helpers (w6665): not added (${(e as Error).message}); the update carries on, and root.json lists them as before.`);
         putBack();
