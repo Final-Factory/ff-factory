@@ -66,6 +66,20 @@ export const LIGHT_GRACE_MS = 15 * 60_000;
 /** w5924: a light folder whose delete was refused (unpushed work in it) is tried again after this. */
 export const LIGHT_RETRY_MS = 6 * 3_600_000;
 
+/** w6993: config lightSweepLeft as read (unset or unknown is "warn"). */
+export function lightSweepLeftMode(v: unknown): 'off' | 'warn' | 'on' {
+  return v === 'off' || v === 'on' ? v : 'warn';
+}
+
+/**
+ * w6993: a worker recorded under a light folder's id that left it (released from an earlier folder of that id, or moved on)
+ * and is not live, running, asking, or due a check-in or a queued message: its open work does not hold this folder.
+ */
+export function leftLightFolder(s: SessionInfo, live: boolean, now: number): boolean {
+  if (!s.placeReleased || live || s.status !== 'stopped' || s.pendingPermissions.length > 0 || s.queuedSend) return false;
+  return !(s.wakeAt && Date.parse(s.wakeAt) > now);
+}
+
 /** A worker created this recently that has not run a turn yet is about to start (its brief waits for its sandbox). */
 const STARTING_MS = 60 * 60_000;
 
@@ -470,6 +484,8 @@ export interface PlaceAgainDeps {
   makeLight?: (machineId: string, why: string) => Promise<MachineSandbox>;
   /** w5924: delete an empty light folder (MachineManager.deleteLightFolder); its daemon refuses one that holds unpushed work. */
   dropLight?: (machineId: string, id: string) => Promise<unknown>;
+  /** w6993: config lightSweepLeft, read live (lightSweepLeftMode; unset is "warn"). */
+  lightSweepLeft?: () => unknown;
   /** Run the release pass again soon (a worker was just stopped to release its sandbox: w890 frees it within a minute of its turn's end). */
   soon?: () => void;
   /** Runs a release pass (w2026): AgentManager indexes the requests by worker for its length, so workOver, ciWait and waitOn read a worker's own requests, not all of them. */
@@ -581,6 +597,8 @@ export class PlaceAgain {
   /** w5924: light agent folders being deleted, and when a delete was refused (unpushed work), by "<machine>/<folder>". */
   private readonly dropping = new Set<string>();
   private readonly dropRefused = new Map<string, number>();
+  /** w6993: the light folders (machine/id@createdAt) lightSweepLeft "warn" has journalled as ones "on" would delete. */
+  private readonly leftWarned = new Set<string>();
   /** "<machine>/<sandbox>" to when and why its last save failed. */
   private readonly saveFailed = new Map<string, { at: number; why: string }>();
   /** Saves under way, for tests to wait on. */
@@ -1187,14 +1205,32 @@ export class PlaceAgain {
         const key = `${m.id}/${sb.id}`;
         if (this.dropping.has(key) || now - Date.parse(sb.createdAt) < LIGHT_GRACE_MS || now - (this.dropRefused.get(key) ?? -Infinity) < LIGHT_RETRY_MS) continue;
         const here = sessionsIn(m.id, sb.id);
-        if (here.some((s) => this.d.isLive(s.id) || s.status !== 'stopped' || s.pendingPermissions.length > 0 || !this.d.workOver(s))) continue;
+        const holders = here.filter((s) => this.d.isLive(s.id) || s.status !== 'stopped' || s.pendingPermissions.length > 0 || !this.d.workOver(s));
+        let left: SessionInfo[] = [];
+        if (holders.length) {
+          // w6993: a folder id is reused (the first free one), and the store keeps every worker it ever had under it. One
+          // released from an earlier folder of this id (placeReleased; a worker placed in a folder has it cleared) left it:
+          // its open work resumes in a new folder (toLight), so it holds this one only while it is live, running, asking, or
+          // has a check-in or queued message ahead.
+          left = holders.filter((s) => leftLightFolder(s, this.d.isLive(s.id), now));
+          const mode = lightSweepLeftMode(this.d.lightSweepLeft?.());
+          if (mode === 'off' || left.length < holders.length) continue;
+          if (mode === 'warn') {
+            const seen = `${key}@${sb.createdAt}`;
+            if (!this.leftWarned.has(seen)) {
+              this.leftWarned.add(seen);
+              console.log(`place again: would delete the light agent folder ${key} (lightSweepLeft "warn", w6993): only workers that left it hold it: ${left.map((s) => s.id).join(', ')}`);
+            }
+            continue;
+          }
+        }
         for (const s of here) {
           if (s.placeReleased) continue;
           s.placeReleased = { at: new Date(now).toISOString(), sandbox: sb.id, branch: '', why: 'its work is over and its light agent folder was deleted (w5924)' };
           this.d.save(s);
         }
         this.dropping.add(key);
-        did.push(`deleting the light agent folder ${key}: ${here.length ? `its worker${here.length > 1 ? 's' : ''} ${here.map((s) => s.id).join(', ')} stopped with ${here.length > 1 ? 'their' : 'its'} work over` : 'no worker is in it'} (w5924)`);
+        did.push(`deleting the light agent folder ${key}: ${here.length ? `its worker${here.length > 1 ? 's' : ''} ${here.map((s) => s.id).join(', ')} stopped with ${here.length > 1 ? 'their' : 'its'} work over` : 'no worker is in it'}${left.length ? `, or left it earlier with work open elsewhere (${left.map((s) => s.id).join(', ')}; lightSweepLeft "on", w6993)` : ''} (w5924)`);
         const p = this.d
           .dropLight(m.id, sb.id)
           .then(() => {
