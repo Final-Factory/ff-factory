@@ -104,7 +104,7 @@ async function setup(t: { after: (fn: () => unknown) => void }) {
   const b = await listen(mm);
   const { token } = mm.register({ id: 'mx', host: 'mx', purpose: 'unused', status: 'ready', repoPath: tmp, home: tmp, portalUrl: a.url });
   const configFile = path.join(tmp, 'daemon.json');
-  const written: DaemonConfig = { portalUrl: a.url, id: 'mx', token, repoPath: tmp, appDir: tmp, claude: 'no-such-claude', maxEventsFile: null };
+  const written: DaemonConfig = { portalUrl: a.url, id: 'mx', token, repoPath: tmp, appDir: tmp, claude: 'no-such-claude', pinnedClaude: 'off', maxEventsFile: null };
   fs.writeFileSync(configFile, JSON.stringify(written, null, 2));
   const daemons: Daemon[] = [];
   // A dropped or relocated daemon dials again after ~200 ms here, not ~2 s (the fallback window is set apart).

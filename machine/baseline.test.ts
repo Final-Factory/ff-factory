@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { agentClaude, probeBaseline, resolveTool, toolCommands, toolSource } from './baseline.ts';
+import { agentClaude, pinnedClaude, probeBaseline, resolveTool, toolCommands, toolSource } from './baseline.ts';
 import { installHelpersOf } from './installSsh.ts';
 import { AGENT_NODE } from '../server/agentNode.ts';
 import { AGENT_GIT } from '../server/agentGit.ts';
@@ -257,4 +257,31 @@ test('w7004 step 4: the gh probe is the pinned gh once it is placed, else the on
   }
   assert.equal(toolCommands({ platform: 'linux', exists: () => true }).gh[0], 'gh', 'no root or daemon folder: PATH');
   assert.equal(toolCommands({ root: fs.mkdtempSync(path.join(os.tmpdir(), 'ghprobe-')), appDir: app, platform: 'win32', exists: () => true }).gh[0], 'gh', 'Windows: no stamped copy');
+});
+
+test('w7004 step 5: pinnedClaude is the Agent SDK\'s own binary for this OS when it is a file, else undefined and why', () => {
+  const whys: string[] = [];
+  const why = (w: string) => void whys.push(w);
+  const ids: string[] = [];
+  const resolve = (id: string) => (ids.push(id), 'X/sdk/package.json');
+  assert.equal(pinnedClaude('win32', 'x64', { resolve, isFile: () => true }), path.join('X/sdk', 'claude.exe'));
+  assert.equal(pinnedClaude('darwin', 'arm64', { resolve, isFile: () => true }), path.join('X/sdk', 'claude'));
+  assert.deepEqual(ids, ['@anthropic-ai/claude-agent-sdk-win32-x64/package.json', '@anthropic-ai/claude-agent-sdk-darwin-arm64/package.json']);
+  assert.equal(pinnedClaude('linux', 'x64', { resolve, isFile: () => false, why }), undefined);
+  assert.equal(pinnedClaude('linux', 'riscv', { resolve: () => { throw new Error('nope'); }, why }), undefined);
+  assert.deepEqual(whys, [`no file at ${path.join('X/sdk', 'claude')}`, 'no @anthropic-ai/claude-agent-sdk-linux-riscv installed']);
+  const own = pinnedClaude();
+  if (own) assert.equal(own, agentClaude(undefined), 'here: the binary the SDK starts by itself');
+});
+
+test('w7004 step 5: every claude the daemon picks for its agents (Medium, the Low copy, the usage probe, the baseline) is its one decision, and agents never update it', () => {
+  const src = fs.readFileSync(path.join(import.meta.dirname, 'daemon.ts'), 'utf8');
+  const uses = src.split('\n').filter((l) => /this\.cfg\.claude\b/.test(l));
+  assert.equal(uses.length, 2, `only agentClaude() reads daemon.json claude: ${uses.join(' | ')}`);
+  assert.ok(src.includes('(spec.claudeExecutable ?? this.agentClaude())'), 'Medium agents');
+  assert.ok(src.includes('const sdkClaude = this.agentClaude() ?? '), 'the Low copy');
+  assert.ok(src.includes('this.probes.usage(this.agentClaude())'), 'the usage probe');
+  assert.ok(src.includes("run(agentClaude(this.agentClaude()), ['--version']") && src.includes('claude: this.agentClaude() })'), 'the hello and baseline probes');
+  assert.ok(src.includes("const off = this.cfg.pinnedClaude === 'off';"), 'the emergency switch');
+  assert.ok(src.includes('...NO_CLAUDE_UPDATES, ...lowVars'), "every agent's env");
 });

@@ -763,11 +763,25 @@ same steps, so a re-run of either updates what is there.
 | git-lfs (w6924) | git-lfs's static release build of `GIT_LFS.version` (`server/gitLfsPin.ts`, 3.8.1 today), checked against the SHA-256 pinned in tools.sh for each of the four (a zip on a Mac, a tar.gz on Linux), unpacked at `<root>/daemon/git-lfs-<version>` (given back by the read fence, `daemonReads.ts` `FENCE_READ_ALLOW`), stamped the same way, its archive kept in `<root>/daemon/git-lfs-package`. That folder goes first on the installer's PATH and on the daemon's (the LaunchAgent's or unit's PATH, on a fresh install and on every update, `unixTools.ts` `pathWithFirst`), so the daemon and its agents run it when git asks for `git-lfs`. Without it, the computer's own, offered through Homebrew on a Mac, else named as missing. |
 | uv, with uvx (w7004) | astral-sh's release build of `PINNED_UV.version` (`server/uvGhPin.ts`, 0.13.10 today), checked against the SHA-256 pinned in tools.sh for each of the four (a tar.gz each), unpacked at `<root>/daemon/uv-<version>` (`uv` and `uvx`), given back to reads by the read fence (`daemonReads.ts` `FENCE_READ_ALLOW`, w7004 step 3a) so the agents can run it, stamped the same way, its archive kept in `<root>/daemon/uv-package`. **The daemon runs it, and its folder is first on agents' PATH after the node** (w7004 step 3b: the Unity MCP's uvx, the cache warm-up, the prune and the agents' own `uv`, once both programs are files; see step 8a). |
 | gh (w7004) | GitHub's release build of `PINNED_GH.version` (`server/uvGhPin.ts`, 2.106.0 today), checked the same way for each of the four (a zip on a Mac, a tar.gz on Linux), unpacked at `<root>/daemon/gh-<version>` (`bin/gh`), given back to reads the same way, kept in `<root>/daemon/gh-package`. **The daemon runs it, and its folder is on agents' PATH after the uv's** (w7004 step 4: the gh-app shim, `ff-pr`, agents' shells and the daemon's own gh, once `bin/gh` is a file; see step 8a). |
-| Claude Code | the computer's own; offered (`claude.ai/install.sh`), else named as missing. |
+| Claude Code | **Agents run the Agent SDK's own claude** (w7004 step 5, every OS): `@anthropic-ai/claude-agent-sdk-<os>-<arch>`, which package-lock.json fixes by version and hash and the install's and every update's `npm ci` place in the daemon's code folder (`PINNED_TOOLS` claude, 2.1.323 today, kept equal to the SDK's `claudeCodeVersion` by a test). The daemon decides once per start and logs `claude: agents run the pinned claude <version> at <path> (w7004)`; the Low copy, the usage probe and the baseline's `claude` are the same one, and every agent gets `DISABLE_AUTOUPDATER=1`. The computer's own (`daemon.json` `claude`, probed at install; offered from `claude.ai/install.sh`, else named as missing) is used only when that binary is missing or `pinnedClaude` is `off`, and for the logins and the plugin install. |
 
 uv and gh are placed warn-only: a download that fails, a SHA that is not the pinned one or a program that says another version prints
 a `WARNING: Pinned uv:` or `Pinned gh:` line, leaves any copy that was there and never changes `ff_tools`' return code (a machine
 is never left worse off). Windows places them too, at `<root>\tools\uv` and `<root>\tools\gh` ([the agent tools](#the-agent-tools-w1476), step 8a).
+
+#### The ops worker's emergency route for the pinned tools (w7004)
+
+The installer and every update place and keep the pinned tools; nobody else installs them. When a pinned copy is the
+trouble on one machine, the ops worker takes it out of use over ssh without a reinstall, and the next update puts it back:
+
+| Tool | Take it out of use (then restart the daemon) | Back |
+|---|---|---|
+| uv, uvx | Windows: rename `<root>\tools\uv.json` (the stamp); Mac, Linux: rename `<root>/daemon/uv-<version>`. The daemon logs `uv: the pinned uv is not placed here yet` and runs the computer's uv. | The next update places and stamps it again. |
+| gh | Windows: rename `<root>\tools\gh.json`; Mac, Linux: rename `<root>/daemon/gh-<version>`. Logged `gh: the pinned gh is not placed here yet`; the gh on PATH. | The same. |
+| claude | Set `"pinnedClaude": "off"` in daemon.json. Logged `claude: daemon.json pinnedClaude is off`; agents run daemon.json `claude` (else the SDK's own). An update keeps the setting. | Remove the key. |
+
+A hand-installed newer version is never the fix: the next update does not see it, and the drift check's tool lines name the
+machine as off its pins until the pin in this repo moves (a PR) and every machine updates.
 
 `join.sh` runs it for a new machine once the root is known; `install.sh` runs it at the start of every install, `--update`
 and `--reinstall` (`--tools` and a fresh install into a folder of other files use the pinned node only when it is already
