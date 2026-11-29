@@ -763,6 +763,26 @@ export class MachineManager {
    * A daemon that sends no portalSeq (an older one) is done with a key once its file shows the value.
    */
   private mcSent = new Map<string, { seq: number; at: number; values: Map<string, unknown[]> }>();
+  /** w7080: mcSent of machine `m`, from its record after a portal restart (machineConfigSent). */
+  private sentOf(m: Machine) {
+    const kept = this.mcSent.get(m.id);
+    if (kept) return kept;
+    const r = m.machineConfigSent;
+    if (!r || typeof r.seq !== 'number' || typeof r.at !== 'number' || !r.values || typeof r.values !== 'object') return undefined;
+    const v = { seq: r.seq, at: r.at, values: new Map(Object.entries(r.values).filter(([, vs]) => Array.isArray(vs))) };
+    this.mcSent.set(m.id, v);
+    return v;
+  }
+  /** w7080: mcSent of machine `m` set (or dropped), and kept on its record so a restarted portal has it. */
+  private keepSent(m: Machine, v: { seq: number; at: number; values: Map<string, unknown[]> } | undefined) {
+    if (v && v.values.size) {
+      this.mcSent.set(m.id, v);
+      m.machineConfigSent = { seq: v.seq, at: v.at, values: Object.fromEntries(v.values) };
+    } else {
+      this.mcSent.delete(m.id);
+      delete m.machineConfigSent;
+    }
+  }
   private mcSeq = 0;
   /** w7002 review P2-1: a write not yet in the file is sent again after its 10 minutes while the machine stays connected. */
   private mcRetry = new Map<string, NodeJS.Timeout>();
@@ -781,7 +801,7 @@ export class MachineManager {
     // The portal's own writes (mcSent): the ones the daemon is done with and its file shows are the agreement; the rest
     // are still the portal's.
     let base = m.machineConfigBase;
-    const sent = this.mcSent.get(m.id);
+    const sent = this.sentOf(m);
     if (sent) {
       // Any value the portal sent for a key since the last agreement may be the one the file shows: an earlier write can land
       // and a later one fail (w7002 review 5).
@@ -799,9 +819,9 @@ export class MachineManager {
         if (done || i === vs.length - 1) sent.values.delete(k);
         else sent.values.set(k, vs.slice(i + 1));
       }
-      if (!sent.values.size) this.mcSent.delete(m.id);
+      this.keepSent(m, sent);
     }
-    const pending = [...(this.mcSent.get(m.id)?.values.keys() ?? [])];
+    const pending = [...(this.sentOf(m)?.values.keys() ?? [])];
     // A root install's sandbox count is its installer's (adoptLayout, setRootSettings): it goes into the file, never back.
     const s = portalConfigSync(r.portal, this.configValuesOf(m), base, { dropped: r.dropped, installOwned: m.root ? ['maxSandboxes'] : [], pending });
     const rec = m as unknown as Record<string, unknown>;
@@ -848,7 +868,7 @@ export class MachineManager {
       // A seq from the clock: a restarted portal's next is still above any its daemon is done with.
       const seq = (this.mcSeq = Math.max(Date.now(), this.mcSeq + 1));
       // Its 15 minutes count from the last new value, not from a resend of the same ones.
-      const was = this.mcSent.get(m.id);
+      const was = this.sentOf(m);
       const out = was?.values ?? new Map<string, unknown[]>();
       let fresh = !was;
       for (const [k, v] of Object.entries(s.write)) {
@@ -861,7 +881,8 @@ export class MachineManager {
         }
         out.set(k, vs.slice(-20));
       }
-      this.mcSent.set(m.id, { seq, at: fresh || !was ? Date.now() : was.at, values: out });
+      this.keepSent(m, { seq, at: fresh || !was ? Date.now() : was.at, values: out });
+      this.store.putMachine(m);
       this.post(m.id, { type: 'machine_config_portal', values: s.write, seq }, false);
       console.log(`machine config (w7002): ${m.id}'s file gets the portal's ${Object.keys(s.write).join(', ')}`);
     } else if (json !== '{}' && this.links.has(m.id) && !this.mcRetry.has(m.id)) {

@@ -281,7 +281,19 @@ test('w7004 step 5: every claude the daemon picks for its agents (Medium, the Lo
   assert.ok(src.includes('(spec.claudeExecutable ?? this.agentClaude())'), 'Medium agents');
   assert.ok(src.includes('const sdkClaude = this.agentClaude() ?? '), 'the Low copy');
   assert.ok(src.includes('this.probes.usage(this.agentClaude())'), 'the usage probe');
-  assert.ok(src.includes("run(agentClaude(this.agentClaude()), ['--version']") && src.includes('claude: this.agentClaude() })'), 'the hello and baseline probes');
+  assert.ok(src.includes("run(agentClaude(this.agentClaude()), ['--version']") && src.includes('claude: this.agentClaude(), agentPython: this.agentPythonDir() ?? null })'), 'the hello and baseline probes');
   assert.ok(src.includes("const off = this.cfg.pinnedClaude === 'off';"), 'the emergency switch');
   assert.ok(src.includes('...NO_CLAUDE_UPDATES, ...lowVars'), "every agent's env");
+});
+
+test("w7004 step 6 (w7110 review): the baseline's agentPython line uses the daemon's decision, never checking the stamp again", () => {
+  const seen: string[] = [];
+  const exists = (p: string) => (seen.push(p), true);
+  const placed = toolCommands({ root: 'X:/w', appDir: 'X:/w/app', platform: 'win32', env: {}, exists, agentPython: 'X:\\w\\tools\\python' });
+  assert.deepEqual(placed.agentPython, ['X:\\w\\tools\\python\\python.exe', ['--version']]);
+  const none = toolCommands({ root: 'X:/w', appDir: 'X:/w/app', platform: 'win32', env: { PATH: 'C:\\Py' }, exists: () => true, agentPython: null });
+  assert.notEqual(none.agentPython[0], 'X:\\w\\tools\\python\\python.exe', 'none placed: the python on PATH');
+  assert.ok(!seen.some((p) => /python\.json$/.test(p)), 'no stamp read');
+  const src = fs.readFileSync(path.join(import.meta.dirname, 'daemon.ts'), 'utf8');
+  assert.equal(src.split('agentPython: this.agentPythonDir() ?? null').length - 1, 2, 'both daemon probes pass it');
 });

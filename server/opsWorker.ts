@@ -740,7 +740,7 @@ export interface OpsDeps {
    * Set a root install's editor and agent limits on the portal's record (w2474, server/machines.ts deployMachine ->
    * setRootSettings): what its daemon runs by, sent to it in a new welcome. Throws on a value the record refuses.
    */
-  setRecordLimits?: (machineId: string, limits: { maxUnity?: number; maxAgentsPerSandbox?: number }) => void;
+  setRecordLimits?: (machineId: string, limits: { maxUnity?: number; maxAgentsPerSandbox?: number; playerMaxFps?: number; playerRefusedArgs?: string[] }) => { playerMaxFps?: number; playerRefusedArgs?: string[] } | void;
   /** Its turn of a job sent for requests ended: the ledger reads its DONE and still-open lines; answers what it did (w631). */
   workTurnEnded?: (info: SessionInfo, text: string, job: { workIds: readonly string[]; by: Requester }) => string[];
   now?: () => number;
@@ -774,7 +774,7 @@ export function linkUpdateMessage(machine: string, workId: string, r: LinkUpdate
 }
 
 /** What ops_worker machine_update may change on a machine (w855 and every daemon.json switch since; docs/ops-worker.md). */
-export type MachineUpdateSettings = { maxSandboxes?: number; maxAgentsPerSandbox?: number; maxUnity?: number; devDrive?: boolean; moveToDevDrive?: boolean; devDriveMaxGB?: number; workerFence?: 'on' | 'off'; workerCaps?: 'off' | 'warn' | 'enforce'; transcriptLock?: 'on' | 'off'; storeLock?: 'off' | 'warn' | 'on'; editorTmpdir?: 'on' | 'off'; pathFence?: 'off' | 'warn' | 'on'; mediumAgentFolders?: 'warn' | 'on'; daemonTmpdir?: 'on' | 'off'; toolsDiskLock?: 'warn' | 'on'; winCiFirst?: 'off' | 'warn' | 'enforce'; sharedLock?: 'off' | 'warn' | 'on'; runnerPriority?: 'off' | 'warn' | 'enforce'; hostRestage?: 'warn' | 'on'; longRuns?: 'off' | 'warn' | 'on'; runnerEnvHeal?: 'off' | 'warn' | 'enforce'; liveRunGuard?: 'off' | 'warn'; editorGitPackages?: 'off' | 'warn' | 'on'; readLog?: 'off' | 'warn'; slotFence?: 'off' | 'warn' | 'on'; helperHeal?: 'off' | 'warn' | 'on'; machineConfig?: 'warn' | 'enforce'; slotClaudeHome?: 'off' | 'warn' | 'on' };
+export type MachineUpdateSettings = { maxSandboxes?: number; maxAgentsPerSandbox?: number; maxUnity?: number; devDrive?: boolean; moveToDevDrive?: boolean; devDriveMaxGB?: number; workerFence?: 'on' | 'off'; workerCaps?: 'off' | 'warn' | 'enforce'; transcriptLock?: 'on' | 'off'; storeLock?: 'off' | 'warn' | 'on'; editorTmpdir?: 'on' | 'off'; pathFence?: 'off' | 'warn' | 'on'; mediumAgentFolders?: 'warn' | 'on'; daemonTmpdir?: 'on' | 'off'; toolsDiskLock?: 'warn' | 'on'; winCiFirst?: 'off' | 'warn' | 'enforce'; sharedLock?: 'off' | 'warn' | 'on'; runnerPriority?: 'off' | 'warn' | 'enforce'; hostRestage?: 'warn' | 'on'; longRuns?: 'off' | 'warn' | 'on'; runnerEnvHeal?: 'off' | 'warn' | 'enforce'; liveRunGuard?: 'off' | 'warn'; editorGitPackages?: 'off' | 'warn' | 'on'; readLog?: 'off' | 'warn'; slotFence?: 'off' | 'warn' | 'on'; helperHeal?: 'off' | 'warn' | 'on'; machineConfig?: 'warn' | 'enforce'; slotClaudeHome?: 'off' | 'warn' | 'on'; playerMaxFps?: number; playerRefusedArgs?: string[] };
 
 /**
  * w5616: an update that turns slotClaudeHome to warn or on runs the agent tools publish after it. The new daemon makes each
@@ -1212,10 +1212,21 @@ export class OpsWorker {
     // daemon.json (adoptLayout keeps the record's). The installer's flag alone wrote daemon.json and changed nothing the
     // daemon used: biscuit kept 2 editors after machine_update max_unity 1. So the record is set first (a value it refuses
     // stops the update before it runs), and the daemon has it at once, from a new welcome.
-    const rec = Object.fromEntries(Object.entries({ maxUnity: nums.maxUnity, maxAgentsPerSandbox: nums.maxAgentsPerSandbox }).filter(([, v]) => v !== undefined)) as { maxUnity?: number; maxAgentsPerSandbox?: number };
+    // w7114: w7026's playerMaxFps and playerRefusedArgs live in the record only (the portal places timed runs by them and the
+    // daemon's welcome carries them); deployMachine checks them as add_machine's (playerRefusedArgsOption, playerMaxFpsOption).
+    const rec = Object.fromEntries(Object.entries({ maxUnity: nums.maxUnity, maxAgentsPerSandbox: nums.maxAgentsPerSandbox, playerMaxFps: o.playerMaxFps, playerRefusedArgs: o.playerRefusedArgs }).filter(([, v]) => v !== undefined)) as { maxUnity?: number; maxAgentsPerSandbox?: number; playerMaxFps?: number; playerRefusedArgs?: string[] };
+    if ((rec.playerMaxFps !== undefined || rec.playerRefusedArgs !== undefined) && !this.d.setRecordLimits) throw new Error('player_max_fps and player_refused_args: this portal cannot write a machine record here');
+    const recordOnly = Object.keys(rec).length > 0 && Object.entries(o).every(([k, v]) => v === undefined || ['machine', 'workId', 'playerMaxFps', 'playerRefusedArgs'].includes(k));
     let recorded = '';
     if (Object.keys(rec).length && this.d.setRecordLimits) {
-      this.d.setRecordLimits(m.id, rec);
+      const now = this.d.setRecordLimits(m.id, rec) || {};
+      if (rec.playerMaxFps !== undefined) rec.playerMaxFps = now.playerMaxFps ?? 0;
+      if (rec.playerRefusedArgs !== undefined) rec.playerRefusedArgs = now.playerRefusedArgs ?? [];
+      if (recordOnly) {
+        const said = Object.entries(rec).map(([k, v]) => `${k} ${Array.isArray(v) ? (v.length ? v.join(' ') : 'none') : v === 0 ? 'off' : v}`).join(', ');
+        console.log(`ops-worker: ${person.userId} set ${m.id}'s record for ${id}: ${said}`);
+        return `The portal's record of ${m.id} now says ${said} (w7114: a record setting, so no installer, no update and no worker job ran). The portal places timed runs by it at once, and the daemon has it from its welcome (now if it is online, else when it connects); list_machines shows it.`;
+      }
       recorded = ` The portal's record of ${m.id} now says ${Object.entries(rec).map(([k, v]) => `${k} ${v}`).join(', ')} (what its daemon runs by; it has it already, and list_machines shows it).`;
     }
     // Over the machine's own daemon link (w1596) when it takes one: the portal runs it, no ssh and no worker job.
