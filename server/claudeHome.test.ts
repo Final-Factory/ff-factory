@@ -9,7 +9,7 @@ import { buildOptions, type LaunchSpec } from './launch.ts';
 import { cliTranscriptPath } from './cliTranscript.ts';
 import { resolveUnityMcpServer } from '../machine/unityMcp.ts';
 import { tmpDir } from './testTmp.ts';
-import { isLink, linkTarget } from './fsLink.ts';
+import { isLink, linkTarget, removeLink } from './fsLink.ts';
 
 function world() {
   const base = tmpDir('claudehome-');
@@ -328,7 +328,7 @@ test("ensureSlotHome makes the slot's home with a relative projects link to the 
   const target = linkTarget(link);
   // Relative where it can be (a root that moves keeps it); a junction's target is absolute.
   if (process.platform !== 'win32') assert.ok(!path.isAbsolute(target), `relative: ${target}`);
-  assert.equal(fs.realpathSync(link), fs.realpathSync(path.join(w.dir, 'projects')), 'the shared projects was made and is what the link leads to');
+  assert.equal(fs.realpathSync.native(link), fs.realpathSync.native(path.join(w.dir, 'projects')), 'the shared projects was made and is what the link leads to');
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, 'settings.json'), 'utf8')), { model: 'opus', permissions: { allow: ['Bash'] } });
 });
 
@@ -341,7 +341,7 @@ test('ensureSlotHome replaces an empty projects folder with the link, and sets a
   assert.deepEqual(fs.readdirSync(dir).sort(), ['projects']);
 
   // a worker swaps the link for a folder holding a transcript
-  fs.unlinkSync(path.join(dir, 'projects'));
+  removeLink(path.join(dir, 'projects'));
   fs.mkdirSync(path.join(dir, 'projects', 'p1'), { recursive: true });
   fs.writeFileSync(path.join(dir, 'projects', 'p1', 'a.jsonl'), 'kept\n');
   const now = Date.parse('2026-11-29T10:20:30.456Z');
@@ -349,22 +349,24 @@ test('ensureSlotHome replaces an empty projects folder with the link, and sets a
   const aside = path.join(dir, 'projects.replaced-2026-11-29T10-20-30-456Z');
   assert.deepEqual(again?.did, ['moved what stood at projects to projects.replaced-2026-11-29T10-20-30-456Z', 'projects linked to the shared transcripts']);
   assert.equal(fs.readFileSync(path.join(aside, 'p1', 'a.jsonl'), 'utf8'), 'kept\n', 'the files are kept');
-  assert.equal(fs.realpathSync(path.join(dir, 'projects')), fs.realpathSync(path.join(w.dir, 'projects')));
+  assert.equal(fs.realpathSync.native(path.join(dir, 'projects')), fs.realpathSync.native(path.join(w.dir, 'projects')));
 
   // a link to elsewhere (a junction left on a root that moved, or one a worker swapped) is removed, its target untouched
   const elsewhere = path.join(w.dir, 'elsewhere');
   fs.mkdirSync(elsewhere);
   fs.writeFileSync(path.join(elsewhere, 'b.jsonl'), 'theirs\n');
-  fs.unlinkSync(path.join(dir, 'projects'));
+  removeLink(path.join(dir, 'projects'));
   fs.symlinkSync(elsewhere, path.join(dir, 'projects'), LINK);
   assert.deepEqual(ensureSlotHome(w.dir, 'slot1', undefined, now)?.did, ['removed a projects link that pointed elsewhere', 'projects linked to the shared transcripts']);
   assert.equal(fs.readFileSync(path.join(elsewhere, 'b.jsonl'), 'utf8'), 'theirs\n', 'never followed');
-  assert.equal(fs.realpathSync(path.join(dir, 'projects')), fs.realpathSync(path.join(w.dir, 'projects')));
-  fs.rmSync(elsewhere, { recursive: true });
-  fs.unlinkSync(path.join(dir, 'projects'));
+  assert.equal(fs.realpathSync.native(path.join(dir, 'projects')), fs.realpathSync.native(path.join(w.dir, 'projects')));
+  // made while its target is there, then the target removed: on a Dev Drive (ReFS) a junction to a missing folder cannot
+  // be made (ENOENT, w7021)
+  removeLink(path.join(dir, 'projects'));
   fs.symlinkSync(elsewhere, path.join(dir, 'projects'), LINK);
+  fs.rmSync(elsewhere, { recursive: true });
   assert.ok(ensureSlotHome(w.dir, 'slot1', undefined, now)?.did.includes('removed a projects link that pointed elsewhere'), 'a dangling one too');
-  assert.equal(fs.realpathSync(path.join(dir, 'projects')), fs.realpathSync(path.join(w.dir, 'projects')));
+  assert.equal(fs.realpathSync.native(path.join(dir, 'projects')), fs.realpathSync.native(path.join(w.dir, 'projects')));
 });
 
 test("ensureSlotHome repeated changes nothing, and an id that cannot name a folder gets no home", () => {
@@ -404,7 +406,7 @@ test('slotHomeReady: the projects link, the plugins and the shared home\'s versi
   installPluginsAt(w.dir);
 
   // projects a real folder
-  fs.unlinkSync(path.join(dir, 'projects'));
+  removeLink(path.join(dir, 'projects'));
   fs.mkdirSync(path.join(dir, 'projects'));
   assert.equal(slotHomeReady(dir, w.dir), false, 'projects is a folder, not the link');
   assert.equal(slotHomeReady(dir, w.dir, () => true), false, 'whatever ready says');
@@ -518,7 +520,8 @@ test('ensureSlotHome refuses a slot home or ff-slots that is a link, and writes 
   assert.ok(!fs.existsSync(path.join(w.dir, 'projects')), 'not even the shared projects was made');
 
   // ff-slots itself is a link
-  fs.rmSync(path.join(w.dir, 'ff-slots'), { recursive: true });
+  removeLink(path.join(w.dir, 'ff-slots', 'slot1'));
+  fs.rmdirSync(path.join(w.dir, 'ff-slots'));
   const target = path.join(w.base, 'target');
   fs.mkdirSync(target);
   fs.symlinkSync(target, path.join(w.dir, 'ff-slots'), LINK);
@@ -541,8 +544,10 @@ test('slotHomeReady is false for a slot home that is a link, however ready what 
   fs.symlinkSync(elsewhere, dir, LINK);
   assert.equal(pluginsReady(dir), true);
   assert.equal(slotHomeReady(dir, w.dir), false, 'a link to it is refused');
-  fs.unlinkSync(dir);
-  fs.cpSync(elsewhere, dir, { recursive: true, verbatimSymlinks: true });
+  removeLink(dir);
+  // copied without its projects link and that linked again: cpSync takes a Dev Drive junction for a folder (w7021)
+  fs.cpSync(elsewhere, dir, { recursive: true, filter: (from) => from !== path.join(elsewhere, 'projects') });
+  fs.symlinkSync(path.join(w.dir, 'projects'), path.join(dir, 'projects'), LINK);
   installPluginsAt(dir);
   assert.equal(slotHomeReady(dir, w.dir), true, 'the same content in a folder of its own is ready');
 });
