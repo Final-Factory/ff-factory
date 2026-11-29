@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { integrityArgv, integrityOf, measureAgentIntegrity, writesMedium } from './agentIntegrity.ts';
+import { integrityArgv, integrityOf, lowSlotStatus, measureAgentIntegrity, slotStatusArgv, writesMedium } from './agentIntegrity.ts';
 import { FenceGate } from './fenceGate.ts';
 import { fenceReportOf } from '../server/machines.ts';
 
@@ -54,4 +54,18 @@ test('w6003: the gate sends the measured level with its state, keeps it when the
   assert.equal(sent.length, 3);
   assert.deepEqual(fenceReportOf(sent[2]), r);
   assert.equal(fenceReportOf({ state: 'on', agentIntegrity: 'medium-ish' })!.agentIntegrity, undefined, 'an unknown word is no level');
+});
+
+test('w6883: unity-slot status runs at Low by the agent Git bash after each deploy, and a node agents cannot run is a WARNING', async () => {
+  const bash = 'F:\\ffw\\tools\\git\\bin\\bash.exe';
+  const argv = slotStatusArgv(bash, 'F:\\ffw\\tools-medium\\shims\\unity-slot');
+  assert.deepEqual(argv, [bash, '-c', '"F:/ffw/tools-medium/shims/unity-slot" status']);
+  const ran: string[][] = [];
+  assert.deepEqual(await lowSlotStatus(argv, async (cmd, args) => (ran.push([cmd, ...args]), { code: 0, stdout: 'Unity on beast: editors 1 of 3: 1 interactive, 0 batch\n', stderr: '' })), { ok: true, line: 'Unity on beast: editors 1 of 3: 1 interactive, 0 batch' });
+  assert.deepEqual(ran, [argv]);
+  // An idle file mailbox still proves node ran (measured on beast, 2026-11-29).
+  assert.equal((await lowSlotStatus(argv, async () => ({ code: 0, stdout: '', stderr: 'No slot arbiter on this machine (F:\\ffw\\unity-slots\\arbiter.json missing or stale)\n' }))).ok, true);
+  // What w6871's worker and w6865 read at Low on beast while tools\node was No-Read-Up.
+  assert.deepEqual(await lowSlotStatus(argv, async () => ({ code: 126, stdout: '', stderr: '/f/ffw/tools-medium/shims/unity-slot: line 3: F:/ffw/tools/node/node.exe: Is a directory\n' })), { ok: false, why: 'exit 126: /f/ffw/tools-medium/shims/unity-slot: line 3: F:/ffw/tools/node/node.exe: Is a directory' });
+  assert.deepEqual(await lowSlotStatus(argv, async () => { throw new Error('timed out after 60000 ms'); }), { ok: false, why: 'timed out after 60000 ms' });
 });
