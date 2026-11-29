@@ -41,6 +41,7 @@ import { readJsonDurable as readJsonFile } from '../../server/durable.ts';
 import { publishAgentTools } from '../../server/agentTools.ts';
 import { agentGitDir, ensureAgentGit } from '../../server/agentGit.ts';
 import { ensureAgentGh, ensureAgentUv } from '../../server/agentUvGh.ts';
+import { ensureAgentPython } from '../../server/agentPython.ts';
 import { gitFence, gitFenceEnv, isGit, REFUSED_EXIT, refusedStderr } from '../../server/safeGit.ts';
 import { daemonNodePinLine } from '../../shared/machineBaseline.ts';
 import { pathWithFirst, pinnedLfsDir, pinnedNode, placePinnedTools, toolsOnlyRoot, withoutGonePinned } from './unixTools.ts';
@@ -3305,6 +3306,9 @@ export async function tools(root: string, ownerFlag?: string): Promise<number> {
   for (const placed of [await ensureAgentUv(l.root, { exec, say, platform: process.platform }), await ensureAgentGh(l.root, { exec, say, platform: process.platform })]) {
     if (placed?.status === 'installed' && owner) await giveTo(owner, [placed.dir]).catch((e) => say(`WARNING: could not give ${placed.dir} to ${owner}: ${(e as Error).message}`));
   }
+  // w7004 step 6: the agents' python (server/agentPython.ts), through the pinned uv just placed; a WARNING when it cannot be.
+  const py = await ensureAgentPython(l.root, { exec, say, platform: process.platform });
+  if (py?.status === 'installed' && owner) await giveTo(owner, [py.dir]).catch((e) => say(`WARNING: could not give ${py.dir} to ${owner}: ${(e as Error).message}`));
   // w6913: every Windows worker's rules are checked, whatever root.json remembers; a test install (isTestInstall, as
   // planUpdate keeps it) only the groups it made, so a test root never makes a person's PC's live groups.
   if (isWin && (m.outside.some((x) => x.kind === 'firewall-group') || (!m.firewallSuffix && !testInstall && heal === 'on'))) await firewallRepair(l, m, heal);
