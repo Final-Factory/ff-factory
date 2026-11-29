@@ -859,7 +859,9 @@ reads it, and these say where a machine is off it, **warn only** (nothing is cha
 
 - the daemon's hello: the machine baseline's `install.*` flags (`install.nodeRule` `tailnet`, `any address`, `missing`
   or `unread`; `install.slotRules`, `install.ffuRules`, `install.unityRules` `ok`, `missing <n> of <m>` or
-  `unread <n> of <m>`, ffu also `any address <n> of <m>`; `install.slotFile` `ok`, `missing` or `stale`;
+  `unread <n> of <m>`, ffu also `any address <n> of <m>`, and the slots and editors `any address <n> of <m>` for a rule
+  that takes more than the tailnet and LocalSubnet (w6948: said here and in the update's helper line, but kept out of the
+  heal's drift while firewall.ps1 still makes them from any address); `install.slotFile` `ok`, `missing` or `stale`;
   `install.portalSsh` `ok (recorded in root.json)`, `ok (no sshd)` or `missing (sshd runs, no key)`). Only a positive read
   is ok: a program the read has no `ok` line for is `unread`, and the node and ffu-server are `tailnet` only when their
   rule's addresses were read and are all the tailnet (w5581). The hello waits at most 15 s for the read (as long as it

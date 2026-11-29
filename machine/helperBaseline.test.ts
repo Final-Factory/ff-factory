@@ -2,14 +2,17 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
-import { HELPER_KEYS, helperBaselineLine, helperBaselineScript, helperDrift, helperDriftLine, helperFlags, helperHealSetting, helperPrograms, parseHelperBaseline, readHelperBaseline, slotFileState, winSlotConfig } from './helperBaseline.ts';
+import { HELPER_KEYS, helperBaselineLine, helperBaselineScript, helperDrift, helperDriftLine, helperFlags, homeRuleWarnings, helperHealSetting, helperPrograms, parseHelperBaseline, readHelperBaseline, slotFileState, winSlotConfig } from './helperBaseline.ts';
 import { helperFlagsFor, installFlags, resetHelperFlags } from './baseline.ts';
 
 const ROOT = 'F:\\ffw';
 const P = helperPrograms(ROOT, 2, ['C:\\Program Files\\Unity\\Hub\\Editor\\6000.0.1f1\\Editor\\Unity.exe']);
 
-/** firewallCheckScript's answer for P: every program ok and narrow (its addresses read as the tailnet), unless named. */
-function answer(o: { sshd?: string; missing?: string[]; wide?: string[] } = {}): string {
+/**
+ * firewallCheckScript's answer for P: every program ok and narrow (the node and ffu-server read as the tailnet, the slots
+ * and editors as the tailnet and LocalSubnet), unless named. `home` gives the wide slots' and editors' addresses (w6948).
+ */
+function answer(o: { sshd?: string; missing?: string[]; wide?: string[]; home?: string } = {}): string {
   const all = [...P.slots, P.node, ...P.ffu, ...P.unity];
   const has = (l: string[] | undefined, e: string) => (l ?? []).includes(e);
   return [
@@ -17,6 +20,7 @@ function answer(o: { sshd?: string; missing?: string[]; wide?: string[] } = {}):
     'read apps=10 addrs=10 inbound=10',
     ...all.map((e) => (has(o.missing, e) ? `missing ${e}` : `ok ${e}`)),
     ...[P.node, ...P.ffu].filter((e) => !has(o.missing, e)).map((e) => `from ${e} ${has(o.wide, e) ? 'Any' : '100.64.0.0/10,fd7a:115c:a1e0::/48'}`),
+    ...[...P.slots, ...P.unity].filter((e) => !has(o.missing, e)).map((e) => `from ${e} ${has(o.wide, e) ? (o.home ?? 'Any') : 'LocalSubnet,100.64.0.0/255.192.0.0,fd7a:115c:a1e0::/48'}`),
     ...(o.wide ?? []).map((e) => `wide ${e}`),
     'stale=0',
   ].join('\r\n');
@@ -38,6 +42,9 @@ test('helperPrograms: both players of each pair, the agent node, ffu-server and 
 
 test('helperBaselineScript: asks for sshd, then checks every program with the node and ffu-server tailnet only', () => {
   const s = helperBaselineScript(P, `${ROOT}\\tmp`);
+  // w6948: the slots and the editors are checked for the tailnet and the home network.
+  assert.ok(s.includes(`foreach ($e in @(${[...P.slots, ...P.unity].map((e) => `'${e}'`).join(', ')})) {`), s);
+  assert.ok(s.includes("$homeNet = @('100.64.0.0/255.192.0.0', '100.64.0.0/10', 'fd7a:115c:a1e0::/48', 'LocalSubnet')"), s);
   assert.match(s, /^try \{ \$s = Get-Service -Name sshd/);
   for (const e of [...P.slots, P.node, ...P.ffu, ...P.unity]) assert.ok(s.includes(`'${e}'`), e);
   // Read only: nothing in it makes, removes or changes a rule.
@@ -99,6 +106,27 @@ test('helperFlags: a program the read did not answer for is unread, never ok; a 
   assert.equal(helperFlags(P, parseHelperBaseline(noFrom), true, 'ok')['install.nodeRule'], 'unread');
   const ffuFailed = answer({}).replace(new RegExp(`^from ${P.ffu[0].replace(/\\/g, '\\\\')} .*$`, 'm'), `wide ${P.ffu[0]}\r\nfrom ${P.ffu[0]} unread: x`);
   assert.equal(helperFlags(P, parseHelperBaseline(ffuFailed), true, 'ok')['install.ffuRules'], `unread 1 of ${P.ffu.length}`);
+});
+
+test('w6948 warn: slot and editor rules wider than the tailnet and the home network are said, never handed to the heal', () => {
+  // Every Windows worker today (firewall.ps1 makes them from any address): said on the card and in the update's line.
+  const wide = helperFlags(P, parseHelperBaseline(answer({ wide: [...P.slots, ...P.unity] })), true, 'ok');
+  assert.equal(wide['install.slotRules'], `any address ${P.slots.length} of ${P.slots.length}`);
+  assert.equal(wide['install.unityRules'], 'any address 1 of 1');
+  assert.deepEqual(helperDrift(wide), [], 'the heal makes the rules again as firewall.ps1 makes them, still wide: it must not ask for that');
+  assert.deepEqual(homeRuleWarnings(wide), [`slotRules any address ${P.slots.length} of ${P.slots.length}`, 'unityRules any address 1 of 1']);
+  assert.match(helperBaselineLine('win32', wide)!, /^helpers off the baseline \(w6913, warn only\): slotRules any address 4 of 4, unityRules any address 1 of 1$/);
+  assert.match(helperDriftLine([...helperDrift(wide), ...homeRuleWarnings(wide)], 'warn')!, /slotRules any address 4 of 4/);
+  // A LAN range beside the tailnet is not LocalSubnet: wide too.
+  assert.equal(helperFlags(P, parseHelperBaseline(answer({ wide: [P.slots[0]], home: '192.168.1.0/255.255.255.0,100.64.0.0/255.192.0.0' })), true, 'ok')['install.slotRules'], `any address 1 of ${P.slots.length}`);
+  // Narrowed (the enforce stage): ok, nothing said.
+  const narrow = helperFlags(P, parseHelperBaseline(answer({})), true, 'ok');
+  assert.deepEqual([narrow['install.slotRules'], narrow['install.unityRules'], homeRuleWarnings(narrow)], ['ok', 'ok', []]);
+  // A missing rule is still the heal's: missing outranks wide.
+  const gone = helperFlags(P, parseHelperBaseline(answer({ missing: [P.slots[0]], wide: P.slots.slice(1) })), true, 'ok');
+  assert.deepEqual(helperDrift(gone), [`slotRules missing 1 of ${P.slots.length}`]);
+  // A slot whose addresses were not read is unread, never ok.
+  assert.equal(helperFlags(P, parseHelperBaseline(answer({}).replace(/^from .*slot1-0.*$/m, '')), true, 'ok')['install.slotRules'], `unread 1 of ${P.slots.length}`);
 });
 
 test('helperFlags: an ffu-server rule open to any address is drift', () => {

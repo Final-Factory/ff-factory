@@ -43,11 +43,12 @@ export function helperPrograms(root: string, pairs: number, unity: string[]): He
 /**
  * The PowerShell that reads the helper baseline with no administrator rights: "sshd <status>" or "sshd none" (whether an
  * OpenSSH Server is installed; the portal's key is placed only where one is), then firewallCheckScript's lines for every
- * program, with the agents' node and ffu-server checked for tailnet only (w5581).
+ * program, with the agents' node and ffu-server checked for tailnet only (w5581), and the player slots and the Unity
+ * editors for the tailnet and the home network (w6948).
  */
 export function helperBaselineScript(p: HelperPrograms, tmp: string): string {
   const sshd = `try { $s = Get-Service -Name sshd -ErrorAction Stop; "sshd $($s.Status)" } catch { 'sshd none' }\n`;
-  return sshd + firewallCheckScript([...p.slots, p.node, ...p.ffu, ...p.unity], tmp, [p.node, ...p.ffu]);
+  return sshd + firewallCheckScript([...p.slots, p.node, ...p.ffu, ...p.unity], tmp, [p.node, ...p.ffu], [...p.slots, ...p.unity]);
 }
 
 /** What helperBaselineScript read, or undefined when its output could not be read. */
@@ -57,7 +58,7 @@ export interface HelperRead {
   ok: string[];
   missing: string[];
   wide: string[];
-  /** The tailnet-only programs whose rule addresses were read ("from <path> <addresses>", not "from <path> unread: ..."). */
+  /** The address-checked programs (tailnet only, or tailnet and home network) whose rule addresses were read ("from <path> <addresses>", not "from <path> unread: ..."). */
   addressesRead: string[];
   /** The "from <path> unread: ..." lines: an address read that failed. */
   addressesFailed: string[];
@@ -96,25 +97,26 @@ export function slotFileState(file: string, root: string, pairs: number, read: (
  */
 export function helperFlags(p: HelperPrograms, read: HelperRead | undefined, key: boolean, slotFile: 'ok' | 'missing' | 'stale' | undefined): Record<string, string> {
   const has = (list: string[], e: string) => list.some((m) => m.toLowerCase() === e.toLowerCase());
-  // A tailnet-only program is narrow only when its rule's addresses were read and none is outside the tailnet (w5581).
+  // An address-checked program is narrow only when its rule's addresses were read and none is outside what it may take:
+  // the tailnet for the node and ffu-server (w5581), the tailnet and LocalSubnet for the slots and editors (w6948).
   const narrowRead = (e: string) => !!read && read.addressesRead.some((f) => f.toLowerCase().startsWith(`${e.toLowerCase()} `));
   // An address read that failed prints "wide" then "from <path> unread: ..." (firewallCheckScript's catch): unread, not open.
   const addrFailed = (e: string) => !!read && read.addressesFailed.some((f) => f.toLowerCase().startsWith(`${e.toLowerCase()} `));
-  const of = (list: string[], tailnet = false) => {
+  const of = (list: string[], narrow = false) => {
     if (!read) return 'unread';
     const off = list.filter((e) => has(read.missing, e)).length;
     if (off) return `missing ${off} of ${list.length}`;
-    const wide = tailnet ? list.filter((e) => has(read.wide, e) && !addrFailed(e)).length : 0;
+    const wide = narrow ? list.filter((e) => has(read.wide, e) && !addrFailed(e)).length : 0;
     if (wide) return `any address ${wide} of ${list.length}`;
-    const unread = list.filter((e) => !has(read.ok, e) || (tailnet && !narrowRead(e))).length;
+    const unread = list.filter((e) => !has(read.ok, e) || (narrow && !narrowRead(e))).length;
     return unread ? `unread ${unread} of ${list.length}` : 'ok';
   };
   const node = !read ? 'unread' : has(read.missing, p.node) ? 'missing' : addrFailed(p.node) ? 'unread' : has(read.wide, p.node) ? 'any address' : has(read.ok, p.node) && narrowRead(p.node) ? 'tailnet' : 'unread';
   return {
     'install.nodeRule': node,
-    'install.slotRules': of(p.slots),
+    'install.slotRules': of(p.slots, true),
     'install.ffuRules': of(p.ffu, true),
-    'install.unityRules': of(p.unity),
+    'install.unityRules': of(p.unity, true),
     ...(slotFile ? { 'install.slotFile': slotFile } : {}),
     // The administrators' key file is unreadable unelevated, so a placed key is root.json's record of it, said so.
     'install.portalSsh': key ? 'ok (recorded in root.json)' : read?.sshd === undefined ? 'unread' : read.sshd ? 'missing (sshd runs, no key)' : 'ok (no sshd)',
@@ -124,10 +126,24 @@ export function helperFlags(p: HelperPrograms, read: HelperRead | undefined, key
 /** The flags helperFlags writes (an older daemon's install.firewallGroups and yes/no portalSsh are not read as drift). */
 export const HELPER_KEYS = ['install.nodeRule', 'install.slotRules', 'install.ffuRules', 'install.unityRules', 'install.slotFile', 'install.portalSsh'];
 
+/**
+ * w6948's warn stage: a player-slot or Unity-editor rule open wider than the tailnet and the home network. firewall.ps1
+ * still makes those rules from any address, so making the helpers again cannot fix it: it is said (homeRuleWarnings) but
+ * kept out of helperDrift, which the heal acts on, until the enforce stage narrows the rules firewall.ps1 makes.
+ */
+const warnOnly = (k: string, v: string) => (k === 'install.slotRules' || k === 'install.unityRules') && v.startsWith('any address');
+
 /** The install.* flags off the baseline: each "<flag> <value>" whose value is not ok (tailnet for the node rule). */
 export function helperDrift(flags: Record<string, string>): string[] {
   return Object.entries(flags)
-    .filter(([k, v]) => HELPER_KEYS.includes(k) && !(v === 'ok' || v.startsWith('ok ') || (k === 'install.nodeRule' && v === 'tailnet')))
+    .filter(([k, v]) => HELPER_KEYS.includes(k) && !warnOnly(k, v) && !(v === 'ok' || v.startsWith('ok ') || (k === 'install.nodeRule' && v === 'tailnet')))
+    .map(([k, v]) => `${k.slice('install.'.length)} ${v}`);
+}
+
+/** w6948 (warn only): "slotRules any address 6 of 6", "unityRules any address 1 of 1": rules wider than tailnet+LocalSubnet. */
+export function homeRuleWarnings(flags: Record<string, string>): string[] {
+  return Object.entries(flags)
+    .filter(([k, v]) => warnOnly(k, v))
     .map(([k, v]) => `${k.slice('install.'.length)} ${v}`);
 }
 
@@ -149,7 +165,7 @@ export function helperBaselineLine(platform: string | undefined, flags: Record<s
   // A hello whose read had not finished says so, never nothing (nothing reads as "all ok").
   if (flags?.['install.helpers'] === 'pending') return 'helpers not read yet (w6913): the firewall read outlasted the hello; the next hello brings it';
   if (!flags?.['install.nodeRule']) return undefined;
-  const drift = helperDrift(flags);
+  const drift = [...helperDrift(flags), ...homeRuleWarnings(flags)];
   return drift.length ? `helpers off the baseline (w6913, warn only): ${drift.join(', ')}` : undefined;
 }
 
