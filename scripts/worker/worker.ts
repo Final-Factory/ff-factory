@@ -44,6 +44,8 @@ import { daemonNodePinLine } from '../../shared/machineBaseline.ts';
 import { pathWithFirst, pinnedLfsDir, pinnedNode, placePinnedTools, toolsOnlyRoot, withoutGonePinned } from './unixTools.ts';
 import { leftoverAside, processesNaming, putOldInstallBack, setOldInstallAside } from './reinstallPosix.ts';
 import { helperDrift, helperDriftLine, helperHealSetting, homeRuleWarnings, readHelperBaseline, unityEditors, type HelperHealSetting } from '../../machine/helperBaseline.ts';
+import { readMachineConfigReport } from '../../machine/machineConfig.ts';
+import { machineConfigUpdateLine } from '../../shared/machineConfig.ts';
 import { NODE_GROUP, agentNodeDir, agentNodeExe, ensureAgentNode, ensureDaemonNode, firewallCheckScript, parseFirewallCheck } from '../../server/agentNode.ts';
 import { ensureDaemonPython } from '../../server/daemonPython.ts';
 import { ADMIN_PROBE_PS, aclArgs, adminFromProbe, authorizeIn, authorizedKeysFile, fetchPortalKey, hostnameFallback, keyBlob, parseKeyscan, registerSsh, revokeIn, tailnetNameOf, tailscaleCandidates } from './portalSsh.ts';
@@ -511,6 +513,10 @@ export interface Facts {
   rootState: 'missing' | 'empty' | 'ours' | 'other';
   rootParentExists: boolean;
   freeGB?: number;
+  /** The root's bare clone of the game repo is there (<repo>/HEAD): an update keeps it and fetches nothing into it (w613). */
+  cloneThere?: boolean;
+  /** Free GB where the daemon's code goes (<root>/daemon): all an update writes besides small files (w6936). */
+  daemonFreeGB?: number;
   portal: { ok: true; me: WhoAmI } | { ok: false; error: string };
   credentialId?: string;
   /** The service name is taken by a daemon that runs from somewhere else (today's layout: migrate instead). */
@@ -526,8 +532,25 @@ export interface Facts {
   sandboxEditors?: number;
 }
 
+/** An update of a root whose clone is there: it keeps the clone and fetches nothing into it (cloneRepo, w613). */
+function keepsClone(f: Facts, o: { update?: boolean }): boolean {
+  return !!o.update && !!f.cloneThere;
+}
+
+/**
+ * What the install or update should say but not refuse (w6936): warn-only, so a full disk never locks a machine's
+ * daemon out of its updates. An update that does run out of space mid-way still puts the old daemon back by itself
+ * (linkJob.ts). Exported for tests.
+ */
+export function preflightWarnings(f: Facts, o: { update?: boolean }): string[] {
+  const w: string[] = [];
+  if (keepsClone(f, o) && f.freeGB !== undefined && f.freeGB < 20) w.push(`only ${f.freeGB} GB free where the root goes: the update goes ahead (it keeps the clone and only replaces the daemon's code), but a new sandbox needs 15-125 GB, so free space there`);
+  if (keepsClone(f, o) && f.daemonFreeGB !== undefined && f.daemonFreeGB < 2) w.push(`only ${f.daemonFreeGB} GB free where the daemon's code goes: the update needs about 1 GB there; if it runs out mid-way it puts the old daemon back`);
+  return w;
+}
+
 /** Every reason the install cannot go ahead, from facts gathered without changing anything. Exported for tests. */
-export function preflightProblems(f: Facts, o: Pick<InstallOptions, 'root' | 'portalUrl' | 'maxSandboxes' | 'maxAgentsPerSandbox' | 'maxUnity'> & { instance?: string; noUnity?: boolean; owner?: string; devDrive?: 'on' | 'off'; devDriveMaxGB?: number; moveToDevDrive?: boolean }): string[] {
+export function preflightProblems(f: Facts, o: Pick<InstallOptions, 'root' | 'portalUrl' | 'maxSandboxes' | 'maxAgentsPerSandbox' | 'maxUnity'> & { instance?: string; noUnity?: boolean; owner?: string; devDrive?: 'on' | 'off'; devDriveMaxGB?: number; moveToDevDrive?: boolean; update?: boolean }): string[] {
   const p: string[] = [];
   // The Dev Drive (w900): its flags must make sense, and a move starts only when nothing works in the sandboxes.
   if (o.devDrive === 'on' && f.platform !== 'win32') p.push('--dev-drive: a Dev Drive is a Windows feature (this is not Windows)');
@@ -551,7 +574,10 @@ export function preflightProblems(f: Facts, o: Pick<InstallOptions, 'root' | 'po
   if (!pp.isAbsolute(o.root)) p.push(`the root must be an absolute path (got "${o.root}")`);
   if (!f.rootParentExists) p.push(`the folder the root goes in does not exist: ${pp.dirname(o.root)}`);
   if (f.rootState === 'other') p.push(`${o.root} already holds other files; pick an empty or new folder (or the root of an earlier install of this machine)`);
-  if (f.freeGB !== undefined && f.freeGB < 20) p.push(`only ${f.freeGB} GB free where the root goes; the clone alone needs about 11 GB and each sandbox 15-125 GB`);
+  // The 20 GB floor is for a new install, which clones about 11 GB. An update of a root that has its clone fetches
+  // nothing into it and only replaces the daemon's code (w6936: LothDesktop refused with 17 GB free, twice), so there
+  // it is a warning (preflightWarnings), never a refusal.
+  if (f.freeGB !== undefined && f.freeGB < 20 && !keepsClone(f, o)) p.push(`only ${f.freeGB} GB free where the root goes; the clone alone needs about 11 GB and each sandbox 15-125 GB`);
   if (!/^https?:\/\/[^/\s]+$/.test(o.portalUrl)) p.push(`the portal URL must look like https://<host> with no path (got "${o.portalUrl}")`);
   else if (!f.portal.ok) p.push(f.portal.error);
   else if (f.credentialId && f.portal.me.id !== f.credentialId) p.push(`the portal says this credential is machine ${f.portal.me.id}, not ${f.credentialId}`);
@@ -678,6 +704,8 @@ async function gatherFacts(o: InstallOptions): Promise<Facts & { probe: { node?:
     rootState: rootState(o.root, id),
     rootParentExists: fs.existsSync(path.dirname(o.root)),
     freeGB: freeGB(o.root),
+    cloneThere: fs.existsSync(path.join(layoutOf(o.root, o.anchor).repo, 'HEAD')),
+    daemonFreeGB: freeGB(layoutOf(o.root, o.anchor).daemon),
     portal,
     credentialId: id,
     serviceElsewhere: o.replacesService ? undefined : await serviceElsewhere(o.service, layoutOf(o.root, o.anchor).daemon),
@@ -1909,6 +1937,7 @@ export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'pre
   // An update gathered them already, before it changed anything (w629).
   const f = facts ?? (await gatherFacts(o));
   const problems = preflightProblems(f, o);
+  for (const w of preflightWarnings(f, o)) say(`WARNING: ${w}`);
   if (problems.length) {
     say(`\nNot installing: ${problems.length} problem(s):`);
     for (const p of problems) say(`- ${p}`);
@@ -2157,6 +2186,7 @@ export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'pre
   // w6913: a fresh install or join says at once when its elevated step left the machine off the helper baseline (a
   // declined prompt still exits 0); an update says it at its end, after the restart.
   if (!o.update) await helperBaselineReport(l, m, 'warn');
+  if (!o.update) machineConfigSay(l);
 
   // 6. The portal sees it.
   const p = new Progress();
@@ -2921,6 +2951,7 @@ export async function update(root: string, f: UpdateFlags): Promise<boolean> {
   say('Checking prerequisites (nothing changes until they all pass)...');
   const facts = await gatherFacts(o);
   const problems = preflightProblems(facts, o);
+  for (const w of preflightWarnings(facts, o)) say(`WARNING: ${w}`);
   if (problems.length) {
     say(`\nNot updating: ${problems.length} problem(s); the daemon was not touched and still runs ${before.version ?? 'what it ran'}:`);
     for (const p of problems) say(`- ${p}`);
@@ -2961,6 +2992,7 @@ export async function update(root: string, f: UpdateFlags): Promise<boolean> {
   say(diff.length ? `Settings changed (daemon.json; everything else carried):\n${diff.map((d) => `  ${d}`).join('\n')}` : 'Settings: none changed (every setting carried).');
   say(`Credential: the machine's own (${path.basename(l.token)}), reused; nothing issued or printed.`);
   await helperBaselineReport(l, readManifest(l.root) ?? m, helperHealSetting(after.helperHeal));
+  machineConfigSay(l);
   say(`${v.line}${view?.agents.length ? `; ${view.agents.length} live agent(s)` : ''}.`);
   if (!ok) say(`Its log: ${path.join(l.logs, 'daemon.log')}`);
   process.exitCode = ok ? 0 : 1;
@@ -3017,6 +3049,7 @@ export async function tools(root: string, ownerFlag?: string): Promise<number> {
   }
   if (isWin && m.outside.some((x) => x.kind === 'firewall-group')) await firewallRepair(l, m);
   await helperBaselineReport(l, readManifest(l.root) ?? m, heal);
+  machineConfigSay(l);
   return code;
 }
 
@@ -3035,6 +3068,18 @@ async function helperBaselineReport(l: Layout, m: Manifest, heal: HelperHealSett
     say(helperDriftLine([...helperDrift(flags), ...homeRuleWarnings(flags)], heal) ?? 'Helper baseline (w6913): the firewall rules (the agent node tailnet only), the slot config and the portal key where an sshd runs are as the installer gives them.');
   } catch (e) {
     say(`Helper baseline (w6913): not read (${(e as Error).message}); nothing was changed.`);
+  }
+}
+
+/**
+ * Where daemon.json is off this machine's config (w6949, warn stage; docs/machine-config.md): said after an install,
+ * update or tools run, and nothing is changed. A report, never a verdict: whatever it meets, the run goes on.
+ */
+function machineConfigSay(l: Layout) {
+  try {
+    say(machineConfigUpdateLine(readMachineConfigReport({ configFile: path.join(l.daemon, 'daemon.json'), root: l.root, home: os.homedir() })));
+  } catch (e) {
+    say(`Machine config (w6949): not read (${(e as Error).message}); nothing was changed.`);
   }
 }
 

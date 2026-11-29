@@ -22,3 +22,10 @@ export const DAEMON_PYTHON = {
 
 /** The copy's folder in the daemon's folder; the read fence gives it back to reads (daemonReads.ts FENCE_READ_ALLOW). */
 export const DAEMON_PYTHON_FOLDER = `python-${DAEMON_PYTHON.version}`;
+
+/**
+ * The daemon's own python in `appDir`: python.exe on Windows, bin/python3 on Mac and Linux (w6923). `join` is the
+ * platform's path join (path.win32.join for a Windows path on any host), so this file stays import-free.
+ */
+export const daemonOwnPythonPath = (appDir: string, platform: NodeJS.Platform, join: (...p: string[]) => string): string =>
+  platform === 'win32' ? join(appDir, DAEMON_PYTHON_FOLDER, 'python.exe') : join(appDir, DAEMON_PYTHON_FOLDER, 'bin', 'python3');

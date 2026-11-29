@@ -9,6 +9,7 @@ import { readStatusFiles, syncStatusDir, syncStatusDirAsync, type StatusFile } f
 import { mcpStatusDirs } from '../server/unityHang.ts';
 import { normProject } from '../server/unityHang.ts';
 import type { StdioServer } from '../server/launch.ts';
+import { daemonOwnPythonPath } from '../server/daemonPythonPin.ts';
 
 export type { StdioServer };
 
@@ -158,10 +159,30 @@ function unityMcpFrom(claudeJson: string, repoPath: string): { server?: StdioSer
  * editors run fenced with another home. FF_UNITY_MCP=1 marks the server and what it starts (its uvx and python) so a kill of
  * the worker's tools spares it (w5766, machine/workerCaps.ts sparedByEnv): UNITY_MCP_STATUS_DIR cannot, since every
  * worker's shell carries it too (w5650, machine/daemon.ts).
+ *
+ * w6947: on Windows UV_PYTHON is the daemon's own pinned Python (`<daemon folder>\python-<version>\python.exe`, w6899,
+ * given back to the read fence by daemonReads.ts FENCE_READ_ALLOW), whenever it is there. Without it uv took the first
+ * python on PATH: on BEAST the person's own Python 3.10 in their profile (measured 2026-11-29), on LothLaptop, which has
+ * none, the Microsoft Store alias, whose base interpreter is under the person's AppData and is not found from the moved
+ * home, so the server died at every Low agent's start ("Broken Python trampoline", exit 2; "Python was not found", exit
+ * 49). One interpreter on every Windows machine, none under a person's AppData. A machine without it yet keeps uv's own
+ * choice until its next update installs it. Mac and Linux keep $HOME, where uv finds its own Pythons (above).
  */
-export function scopedUnityMcp(server: StdioServer, appDir: string, place: string, home = true, platform: NodeJS.Platform = process.platform): StdioServer {
+export function scopedUnityMcp(server: StdioServer, appDir: string, place: string, home = true, platform: NodeJS.Platform = process.platform, exists: (p: string) => boolean = fs.existsSync): StdioServer {
   const dir = mcpStatusDir(appDir, place);
-  return { command: server.command, args: server.args, env: { ...server.env, UNITY_MCP_STATUS_DIR: dir, FF_UNITY_MCP: '1', ...(home && platform === 'win32' ? { USERPROFILE: dir, HOME: dir } : {}) } };
+  return { command: server.command, args: server.args, env: { ...server.env, UNITY_MCP_STATUS_DIR: dir, FF_UNITY_MCP: '1', ...(home && platform === 'win32' ? { USERPROFILE: dir, HOME: dir } : {}), ...uvPythonPin(appDir, platform, exists) } };
+}
+
+/**
+ * The scoped server's UV_PYTHON (scopedUnityMcp above), empty off Windows or before the daemon's Python is installed. The
+ * uv cache warm-up (sharedCaches.ts warmUvCache) runs with it too: the server runs `uvx --offline`, so a cache filled for
+ * another interpreter has none of its packages. #1641 pinned only the server, the warm-up's offline check passed for the
+ * PATH Python 3.10, and every agent on BEAST had no Unity MCP bridge (uv: "mcp>=1.24.0,<=1.29.1 needs to be downloaded
+ * from a registry", measured 2026-11-29, w6947).
+ */
+export function uvPythonPin(appDir: string, platform: NodeJS.Platform = process.platform, exists: (p: string) => boolean = fs.existsSync): Record<string, string> {
+  const py = platform === 'win32' ? daemonOwnPythonPath(appDir, platform, path.win32.join) : undefined;
+  return py && exists(py) ? { UV_PYTHON: py } : {};
 }
 
 /**
