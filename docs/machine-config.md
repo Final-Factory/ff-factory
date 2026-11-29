@@ -73,10 +73,12 @@ If the new daemon does not come back after an enforcing update, the link job's p
 old code, so the old daemon starts on the settings it ran with and the next update only reports. A restore that fails
 is said, and the code still goes back. An update seen through drops the kept copy; every update drops a stale one
 before it starts. The put-back is the link job's alone: an update by ssh has none, so `machine_update` refuses
-`machine_config enforce` unless it goes over the daemon's link (w7007); `warn` goes either way. A daemon.json already on
-enforce keeps it through an ssh update that names no `machine_config` (worker.ts reads daemon.json's own value), so a
-machine on enforce is put on `warn` over its link before anyone updates it by ssh. The other way back is
-`machine_update machine_config warn`. Tests: `machine/machineConfigEnforce.test.ts`.
+`machine_config enforce` unless it goes over the daemon's link (w7007); `warn` goes either way. An update that names no
+`machine_config` keeps daemon.json's own, so a machine already on enforce would enforce by ssh too; every ssh update the
+portal writes (`machine_update`, and the rollout's fallback and rollback: server/opsWorker.ts `workerUpdateRemote`)
+therefore carries `machine_config warn` (w7030). By ssh the machine config is only reported, daemon.json is left on warn,
+and enforce is set again over the daemon's link. The other way back is `machine_update machine_config warn`. Tests:
+`machine/machineConfigEnforce.test.ts`, `server/w7030SshUpdateWarn.test.ts`.
 
 ## The portal's values (w7002)
 

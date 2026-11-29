@@ -560,16 +560,20 @@ over ssh (the orchestration worker's path, [ops-worker.md](ops-worker.md)). It i
 
 ```bash
 # a Mac, as the account the daemon runs as (locally, or over ssh with no keychain):
-bash -c "$(curl -fsSL https://raw.githubusercontent.com/Final-Factory/ff-factory/<commit>/scripts/worker/install.sh)" -- --update --ref <commit> --root /Users/Shared/ffw
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/Final-Factory/ff-factory/<commit>/scripts/worker/install.sh)" -- --update --ref <commit> --root /Users/Shared/ffw --machine-config warn
 # from a checkout of ff-factory instead:
-bash scripts/worker/install.sh --update --root /Users/Shared/ffw
+bash scripts/worker/install.sh --update --root /Users/Shared/ffw --machine-config warn
 ```
 
 ```powershell
 # Windows, as the account the daemon's task runs as: a normal PowerShell, or an ssh session (elevated or not):
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Final-Factory/ff-factory/<commit>/scripts/worker/install.ps1))) -Update -Ref <commit> -Root D:\ffw
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\worker\install.ps1 -Update -Root D:\ffw
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Final-Factory/ff-factory/<commit>/scripts/worker/install.ps1))) -Update -Ref <commit> -Root D:\ffw -MachineConfig warn
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\worker\install.ps1 -Update -Root D:\ffw -MachineConfig warn
 ```
+
+Every update typed by hand carries `--machine-config warn` / `-MachineConfig warn` (w7030): only an update over the
+daemon's link puts daemon.json back if it fails, so any other update only reports the machine config
+([machine-config.md](machine-config.md), "The recovery"). Enforce is set over the link, with ops_worker machine_update.
 
 **`<commit>` is the portal's own full commit** (w5516, the w5452 security audit's finding 11): the `commit` field of
 `curl -fsS <portal>/api/health` (`server/version.ts` `portalCommit`). The installer is fetched at that commit and told to
