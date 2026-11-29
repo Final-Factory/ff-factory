@@ -39,8 +39,9 @@ The update acts on the file only when all of these hold (shared/machineConfig.ts
 machine/machineConfig.ts `machineConfigOwnerProblem`); anything else is held:
 
 - the worker fence is on (`workerFenceOf`): Windows `workerIntegrity: "low"`, macOS `workerFence: "seatbelt"`, Linux
-  `writeLock: true`. With it off, a worker could have written the file. The fence keys are config keys too, so a file
-  that turns the fence off holds every update after that one;
+  `writeLock: true`. With it off, a worker could have written the file. The file never moves a fence key, whether it
+  leaves the key out or names another value (`FENCE_DAEMON_KEYS`, w6958 review): daemon.json's value is kept and the
+  update says so in a line; only a person's `machine_update` flag moves a fence, and the write-back records it;
 - the file reads, parses, holds no secret-looking key, and names this machine's id;
 - its folder and the file are owned by a trusted account: on Windows this session's user, the task's user (an
   elevated update), Administrators or SYSTEM, and neither carries a Low or Untrusted integrity label (a Low worker's

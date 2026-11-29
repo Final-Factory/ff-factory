@@ -231,6 +231,12 @@ export function machineConfigMode(v: unknown): MachineConfigMode {
  * written the file. Windows' Low integrity cannot write up into ProgramData's Medium folder; Seatbelt and Landlock allow
  * writes only to listed folders, and the config's folder is none of them.
  */
+/**
+ * The fence keys of every OS (w6958 review): the file never sets or unsets one, so a file without them cannot turn a fence
+ * off and hold every later update; only a person's machine_update flag moves a fence, and the write-back records it.
+ */
+export const FENCE_DAEMON_KEYS: readonly string[] = ['workerIntegrity', 'workerFence', 'writeLock'];
+
 export function workerFenceOf(platform: NodeJS.Platform): { key: string; want: unknown } {
   if (platform === 'win32') return { key: 'workerIntegrity', want: 'low' };
   if (platform === 'darwin') return { key: 'workerFence', want: 'seatbelt' };
@@ -246,6 +252,8 @@ export interface MachineConfigConverge {
   daemon: Record<string, unknown>;
   /** What the file changed, one line each; a value with a secret-looking key is not shown. */
   changed: string[];
+  /** Fence keys where the file differs and daemon.json's value was kept (FENCE_DAEMON_KEYS), one line each. */
+  kept?: string[];
   /** Write the file after the update from this base, its daemon section from daemon.json as written (machineConfigAfter). */
   base?: MachineConfig;
   /** Why the file was not acted on: the update goes on with daemon.json as it was. */
@@ -258,7 +266,7 @@ const secretHeld = (v: unknown) => !!secretKeyIn(v);
 /**
  * The enforce stage's step before an update writes daemon.json. warn: nothing. enforce: the file's daemon section replaces
  * daemon.json's chosen keys (a key left out is unset), except values holding a secret-looking key, which stay in daemon.json
- * only. No file yet: the update seeds it from today's values, so nothing changes. A file it cannot trust (the fence off, not
+ * only, and the fence keys, which the file never moves (FENCE_DAEMON_KEYS). No file yet: the update seeds it from today's values, so nothing changes. A file it cannot trust (the fence off, not
  * read, refused, another machine's, an owner that is not the daemon's account or an administrator) is held: nothing is
  * changed from it and the update goes on, so a bad file never stops an update (the recovery: docs/machine-config.md).
  */
@@ -276,16 +284,21 @@ export function convergeDaemonConfig(o: { daemon: Record<string, unknown>; id: s
   if (p.config.id.toLowerCase() !== o.id.toLowerCase()) return keep(`the file is for machine ${JSON.stringify(p.config.id)}, not ${o.id}`);
   const next = { ...o.daemon };
   const changed: string[] = [];
+  const kept: string[] = [];
   const shown = (v: unknown) => (v === undefined ? 'unset' : secretHeld(v) ? 'a value with a secret-looking key, not shown' : short(flagValue(v)));
   for (const k of CONFIG_DAEMON_KEYS) {
     if (secretHeld(o.daemon[k])) continue;
     const want = p.config.daemon[k];
     if (flagValue(want) === flagValue(o.daemon[k])) continue;
+    if (FENCE_DAEMON_KEYS.includes(k)) {
+      kept.push(`${k}: daemon.json ${shown(o.daemon[k])} kept (the file says ${shown(want)}; a fence moves only by machine_update)`);
+      continue;
+    }
     changed.push(`${k}: ${shown(o.daemon[k])} -> ${shown(want)}`);
     if (want === undefined) delete next[k];
     else next[k] = want;
   }
-  return { mode, daemon: next, changed, base: p.config };
+  return { mode, daemon: next, changed, ...(kept.length ? { kept } : {}), base: p.config };
 }
 
 /**

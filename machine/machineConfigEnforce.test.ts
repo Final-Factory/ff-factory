@@ -88,6 +88,36 @@ test('w6949: enforce takes the file\'s keys, drops the ones it leaves out, keeps
   assert.equal('voice' in (seed.base?.daemon ?? {}), false, 'the seed never holds a secret');
 });
 
+test('w6958 review: a file never turns a fence off, by leaving it out or by its value, and a person\'s fence flag sticks', () => {
+  // Windows: the file has no workerIntegrity (the reviewer's case), so enforce must keep daemon.json's 'low'.
+  const win = { id: 'm5', portalUrl: 'https://p', workerIntegrity: 'low', machineConfig: 'enforce', longRuns: 2 };
+  const noFence: MachineConfig = { version: 1, id: 'm5', daemon: { longRuns: 3 }, portal: {}, holds: {} };
+  const c = convergeDaemonConfig({ daemon: win, id: 'm5', platform: 'win32', read: read(noFence) });
+  assert.equal(c.held, undefined);
+  assert.equal(c.daemon.workerIntegrity, 'low', 'a fence key the file leaves out is kept');
+  assert.equal(c.daemon.longRuns, 3, 'the other keys still apply');
+  assert.deepEqual(c.changed, ['longRuns: 2 -> 3']);
+  assert.match(c.kept?.[0] ?? '', /^workerIntegrity: daemon\.json "low" kept \(the file says unset/);
+  assert.ok(machineConfigBeforeLines({ file: 'C:/cfg/machine.json', converge: c }).some((l) => /workerIntegrity: daemon\.json "low" kept/.test(l)));
+  // The file written after carries the fence from daemon.json, so the next update already matches.
+  const written = machineConfigAfter(c.base!, c.daemon).config;
+  assert.equal(written.daemon.workerIntegrity, 'low');
+  const next = convergeDaemonConfig({ daemon: c.daemon, id: 'm5', platform: 'win32', read: read(written) });
+  assert.deepEqual([next.changed, next.kept, next.held], [[], undefined, undefined]);
+  // A file that names another value: kept too, on every OS's fence key.
+  for (const [platform, key, on, off] of [['win32', 'workerIntegrity', 'low', 'medium'], ['darwin', 'workerFence', 'seatbelt', 'off'], ['linux', 'writeLock', true, false]] as const) {
+    const d = { id: 'm5', portalUrl: 'https://p', [key]: on, machineConfig: 'enforce' };
+    const k = convergeDaemonConfig({ daemon: d, id: 'm5', platform, read: read({ version: 1, id: 'm5', daemon: { [key]: off }, portal: {}, holds: {} }) });
+    assert.equal(k.held, undefined, platform);
+    assert.equal(k.daemon[key], on, `${platform}: ${key} stays on`);
+    assert.deepEqual(k.changed, [], platform);
+  }
+  // A person's flag turning the fence on (daemon.json had it off, the file has it off): the file does not undo it after.
+  const flagged = { ...win, workerIntegrity: 'low' };
+  const stale = convergeDaemonConfig({ daemon: flagged, id: 'm5', platform: 'win32', read: read({ ...noFence, daemon: { longRuns: 3, workerIntegrity: 'medium' } }) });
+  assert.equal(stale.daemon.workerIntegrity, 'low');
+});
+
 test('w6949: the file written after takes daemon.json as the update left it (a flag lands in it), never a secret, holds merged', () => {
   const base = { ...config({ sandboxIdleStopMinutes: 4 }), holds: { lothlaptop: 'x' } };
   const { config: out, secretOnly } = machineConfigAfter(base, { ...fenced, sandboxIdleStopMinutes: 6, voice: { apiKey: 'sk-x' }, machineConfig: 'enforce' });

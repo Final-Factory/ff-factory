@@ -3087,8 +3087,9 @@ export function machineConfigBeforeLines(mc: { file: string; converge: MachineCo
   const c = mc.converge;
   if (c.mode !== 'enforce') return [];
   if (c.held) return [`WARNING: machine config (w6949, enforce): ${mc.file} not acted on: ${c.held}. daemon.json is kept as it was; fix or remove the file, or set machine_update machine_config warn.`];
-  if (!c.changed.length) return [`Machine config (w6949, enforce): daemon.json already matches ${mc.file}.`];
-  return [`Machine config (w6949, enforce): daemon.json takes ${c.changed.length} value(s) from ${mc.file} (the daemon.json before is kept until the update is seen through):`, ...c.changed.map((x) => `  ${x}`)];
+  const kept = (c.kept ?? []).map((x) => `Machine config (w6949, enforce): ${x}.`);
+  if (!c.changed.length) return [`Machine config (w6949, enforce): daemon.json already matches ${mc.file}${kept.length ? ' but for its fence' : ''}.`, ...kept];
+  return [`Machine config (w6949, enforce): daemon.json takes ${c.changed.length} value(s) from ${mc.file} (the daemon.json before is kept until the update is seen through):`, ...c.changed.map((x) => `  ${x}`), ...kept];
 }
 
 /**
