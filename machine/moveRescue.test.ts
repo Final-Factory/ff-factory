@@ -5,7 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { gitSpawnSync } from '../server/safeGit.ts';
 import zlib from 'node:zlib';
-import { BUNDLE_MAX_EXCLUDES, bundleBase, githubRepoOf, leadsElsewhere, clonesIn, MOVE_RESCUE_HELLO, packTar, REMOTE_GUARD, remoteFor, rescueTimeouts, runMoveRescue, tempFiles, RESCUE_SCRATCH, type MoveRescueDeps } from './moveRescue.ts';
+import { createHash } from 'node:crypto';
+import { BUNDLE_MAX_EXCLUDES, bundleBase, githubRepoOf, leadsElsewhere, clonesIn, MOVE_RESCUE_HELLO, packTar, pinnedConfig, REMOTE_GUARD, remoteFor, rescueTimeouts, runMoveRescue, tempFiles, RESCUE_SCRATCH, type MoveRescueDeps } from './moveRescue.ts';
 
 const ID = ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', '-c', 'init.defaultBranch=main'];
 
@@ -614,7 +615,10 @@ test('w6998, the fourth review M-C: every call that reaches a remote names origi
   assert.ok(calls.some((a) => a.includes('push')), 'the rescue pushed');
   assert.ok(calls.some((a) => a.includes('ls-remote')), 'the bundle base listed origin');
   for (const a of calls) {
-    assert.deepEqual(a.slice(0, REMOTE_GUARD.length), REMOTE_GUARD, a.join(' '));
+    // pinnedConfig's own -c pairs come first (the seventh review), then the guard.
+    const g = a.slice(a.indexOf(REMOTE_GUARD[1]!) - 1);
+    assert.deepEqual(a.slice(0, a.length - g.length), pinnedConfig(a.find((x) => x.startsWith('lfs.storage='))?.slice('lfs.storage='.length)), a.join(' '));
+    assert.deepEqual(g.slice(0, REMOTE_GUARD.length), REMOTE_GUARD, a.join(' '));
     assert.ok(a.includes(gh), `${a.join(' ')}: names the URL`);
     assert.ok(!a.includes('origin'), `${a.join(' ')}: not the remote by name`);
   }
@@ -857,5 +861,83 @@ test('w6998, the sixth review of PR #1673, S-3: the private lookup ends with the
   await runMoveRescue(d);
   assert.equal(asked.length, 1);
   assert.ok(asked[0]! <= 8000 && asked[0]! > 1000, String(asked[0]));
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+const hasLfs = (() => {
+  try {
+    return gitSpawnSync(['lfs', 'version'], { encoding: 'utf8' }).status === 0;
+  } catch {
+    return false;
+  }
+})();
+const lfsOid = (s: string) => createHash('sha256').update(s).digest('hex');
+const filesIn = (dir: string): string[] => (fs.existsSync(dir) ? (fs.readdirSync(dir, { recursive: true }) as string[]).filter((f) => fs.statSync(path.join(dir, f)).isFile()).sort() : []);
+
+test('w6998, the seventh review of PR #1673, M-1: git-lfs writes nothing in the checkout or its lfs.storage, and the push still carries every LFS object origin lacks', { skip: !hasLfs && 'no git-lfs here' }, async () => {
+  const { root, clone } = setup();
+  git(clone, 'lfs', 'install', '--local');
+  git(clone, 'lfs', 'track', '*.bin');
+  fs.writeFileSync(path.join(clone, 'a.bin'), 'one\n');
+  git(clone, 'add', '-A');
+  git(clone, 'commit', '-q', '-m', 'lfs');
+  git(clone, 'push', '-q', 'origin', 'work');
+  fs.writeFileSync(path.join(clone, 'b.bin'), 'two\n');
+  git(clone, 'add', '-A');
+  git(clone, 'commit', '-q', '-m', 'unpushed, its LFS object only in the checkout');
+  // Gone from the work tree since, so only the checkout's LFS folder has its object (the seed's case).
+  fs.rmSync(path.join(clone, 'b.bin'));
+  fs.writeFileSync(path.join(clone, 'c.bin'), 'three\n');
+  // A worker's own lfs.storage, set after its commits: git-lfs would write the rescue's objects there.
+  const outside = path.join(root, 'outside');
+  fs.mkdirSync(outside);
+  git(clone, 'config', 'lfs.storage', outside);
+  const own = path.join(clone, '.git', 'lfs');
+  const before = filesIn(own);
+  // At "warn", status runs no LFS filter: nothing written anywhere.
+  const warn = (await runMoveRescue(deps(root, { targets: [{ dir: clone, label: 'sandbox agent4' }], save: false }))).checkouts[0]!;
+  // With no LFS filter a racily clean LFS file counts as dirty too; the snapshot drops what did not change.
+  assert.ok(warn.dirty >= 2, String(warn.dirty));
+  assert.deepEqual(filesIn(outside), [], 'warn: nothing in the lfs.storage');
+  assert.deepEqual(filesIn(own), before, 'warn: nothing in .git/lfs');
+  const c = (await runMoveRescue(deps(root, { targets: [{ dir: clone, label: 'sandbox agent4' }] }))).checkouts[0]!;
+  assert.equal(c.rescue?.pushed, true, JSON.stringify(c));
+  assert.deepEqual(filesIn(outside), [], 'nothing in the lfs.storage');
+  assert.deepEqual(filesIn(own), before, 'nothing in .git/lfs');
+  // git-lfs's pre-push refused a push whose LFS objects it could not find ("missing"); the seeded scratch folder has every
+  // one. (Here origin is a path, and git-lfs's lfs-standalone-file adapter takes the command-scope lfs.storage for the
+  // remote's too, so the upload itself is not modelled: over https it goes to GitHub's LFS API.)
+  const scratchLfs = filesIn(path.join(root, 'scratch')).filter((f) => f.includes(`${path.sep}lfs${path.sep}objects${path.sep}`)).map((f) => path.basename(f));
+  for (const s of ['two\n', 'three\n']) assert.ok(scratchLfs.includes(lfsOid(s)), `the scratch LFS folder has ${JSON.stringify(s)}`);
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('w6998, the seventh review of PR #1673, L-1: a checkout\'s core.splitIndex does not have the snapshot write in its git folder', async () => {
+  const { root, clone } = setup();
+  git(clone, 'config', 'core.splitIndex', 'true');
+  git(clone, 'update-index', '--split-index');
+  fs.writeFileSync(path.join(clone, 'a.txt'), 'two\n');
+  fs.writeFileSync(path.join(clone, 'new.txt'), 'new\n');
+  const dotGit = path.join(clone, '.git');
+  // Names only: reading a split index freshens its sharedindex file's mtime (git's own, like loose objects'), content unchanged.
+  const shot = () => fs.readdirSync(dotGit).sort();
+  const before = shot();
+  assert.ok(before.some((n) => n.startsWith('sharedindex.')), 'the fixture has a split index');
+  const c = (await runMoveRescue(deps(root, { targets: [{ dir: clone, label: 'sandbox agent4' }] }))).checkouts[0]!;
+  assert.equal(c.rescue?.pushed, true, JSON.stringify(c));
+  assert.deepEqual(shot(), before);
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('w6998, the seventh review of PR #1673, L-3: a status the fence refuses is the checkout\'s error, not "clean"', async () => {
+  const { root, clone } = setup();
+  fs.writeFileSync(path.join(clone, 'a.txt'), 'two\n');
+  const d = deps(root, {
+    targets: [{ dir: clone, label: 'sandbox agent4' }],
+    git: async (args, cwd, env) => (args.includes('status') ? { code: 128, out: '', err: 'fatal: refused by FF Factory (w6998): http.cookiefile' } : runGit(args, cwd, env)),
+  });
+  const c = (await runMoveRescue(d)).checkouts[0]!;
+  assert.match(c.error ?? '', /^not read: git status: fatal: refused by FF Factory/);
+  assert.equal(c.rescue, undefined);
   fs.rmSync(root, { recursive: true, force: true });
 });

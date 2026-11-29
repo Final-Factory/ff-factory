@@ -3370,7 +3370,20 @@ LothDesktop and Beast, not just when BEAST is full").
       the rescue ref and the bundle are in a bare repository in the daemon's scratch folder that borrows the checkout's
       objects, the push sends the commit by its id, and a bundle that cannot be published is kept in the daemon's
       `.ff-move-rescue-kept` folder, named in the handover. The private lookup ends with the rescue's time (S-3). Mutation
-      check for these: 9 of 10; the one missed, a `.git` that is a link, is refused on Linux by the next check too.
+      check for these: 9 of 10; the one missed, a `.git` that is a link, is refused on Linux by the next check too. The
+      seventh (w7101) failed it on git-lfs (M-1, measured on BEAST): `git add -A` runs git-lfs's clean filter, which stores
+      each file in the checkout's `.git/lfs` (through a planted junction there) or in a repo-set `lfs.storage` anywhere, and
+      `git status` runs it too on any file whose stat changed, at "warn" as well (measured). Every rescue call now carries
+      `pinnedConfig`: the reads run no LFS filter (a stat-only change then counts as dirty, and a snapshot whose tree equals
+      HEAD's makes no commit), and the snapshot and the push set `lfs.storage` to the scratch repository's own folder. Since
+      git-lfs's pre-push then finds only what the snapshot made there and refuses the push for the rest ("missing",
+      measured), the LFS objects of the commits origin lacks are first copied there from the checkout's and the main clone's
+      LFS folders, each kept only if its content hashes to its name. `core.splitIndex=false` keeps `add` from writing a
+      sharedindex file in the checkout (L-1; reading one still freshens its mtime, as git does for loose objects), a
+      status or rev-list the fence refuses is the checkout's error rather than "nothing to rescue" (L-3), and the tests
+      push by origin's URL as production does, so no remote-tracking ref is written. Not changed: L-2 (a link earlier in a
+      checkout's path; no such path reaches the rescue, and a whole-path realpath check would refuse macOS's `/var`).
+      Mutation check for these: 5 of 5.
 - **Urgent and frantic work keeps its sandbox between turns, and its resume never sits Queued** (w5260, lothsahn: "A
   worker blocked on CI keeps its sandbox, or at least gets it back first. While a frantic or urgent worker is between turns,
   its sandbox is not given to lower-priority work"). On 2026-11-23 w5186 (frantic, the Build 63 release waited on it) ended

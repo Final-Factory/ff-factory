@@ -22,7 +22,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { pipeline } from 'node:stream/promises';
-import { Readable } from 'node:stream';
+import { Readable, Transform } from 'node:stream';
+import { createHash } from 'node:crypto';
 import type { MoveRescueCheckout, MoveRescueReport, MoveRescueTemp } from '../server/moveRescue.ts';
 import { RESCUE_GIT_IDENTITY } from './ffuSlots.ts';
 
@@ -373,11 +374,15 @@ export async function surveyCheckout(git: MoveRescueDeps['git'], dir: string): P
   const head = await git(['rev-parse', '--verify', '--quiet', 'HEAD'], dir, READ_ONLY_GIT);
   if (head.code !== 0) return { dirty: 0, unpushed: 0, error: short(head.err) || 'no commit checked out' };
   const branch = (await git(['symbolic-ref', '--quiet', '--short', 'HEAD'], dir, READ_ONLY_GIT)).out.trim() || undefined;
+  const at = { ...(branch ? { branch } : {}), head: head.out.trim() };
+  // The seventh review of PR #1673, L-3: a status or rev-list the fence refused (or that failed) is the checkout's error,
+  // not "nothing to rescue", so the handover says it was not read.
   const st = await git(['status', '--porcelain', '--untracked-files=normal'], dir, READ_ONLY_GIT);
-  const dirty = st.code === 0 ? st.out.split('\n').filter((l) => l.trim()).length : 0;
+  if (st.code !== 0) return { ...at, dirty: 0, unpushed: 0, error: `not read: git status: ${short(st.err) || `exit ${st.code}`}` };
+  const dirty = st.out.split('\n').filter((l) => l.trim()).length;
   const rl = await git(['rev-list', '--count', 'HEAD', '--not', '--remotes'], dir, READ_ONLY_GIT);
-  const unpushed = rl.code === 0 ? Number(rl.out.trim()) || 0 : 0;
-  return { ...(branch ? { branch } : {}), head: head.out.trim(), dirty, unpushed };
+  if (rl.code !== 0) return { ...at, dirty, unpushed: 0, error: `not read: git rev-list: ${short(rl.err) || `exit ${rl.code}`}` };
+  return { ...at, dirty, unpushed: Number(rl.out.trim()) || 0 };
 }
 
 const safeName = (s: string) => s.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '') || 'x';
@@ -413,6 +418,8 @@ async function snapshotCommit(d: MoveRescueDeps, dir: string, pin: Pinned, objec
     if (!seeded) await must(['read-tree', 'HEAD'], 'git read-tree');
     await must(['add', '-A'], 'git add');
     const tree = await must(['write-tree'], 'git write-tree');
+    // A file whose stat changed but whose content did not counts as dirty in the survey, which runs no LFS filter.
+    if (tree === (await must(['rev-parse', 'HEAD^{tree}'], 'git rev-parse'))) return await must(['rev-parse', 'HEAD'], 'git rev-parse');
     const id = d.identity ?? RESCUE_GIT_IDENTITY;
     const msg = `WIP: what ${d.session} left uncommitted in ${label}${branch ? ` on ${branch}` : ''}, saved by FF Factory before ${d.request} moved (w6998)\n\nIts checkout was not changed: this commit was made beside it. Check it out, or cherry-pick it, to go on.`;
     return await must(['-c', `user.name=${id.name}`, '-c', `user.email=${id.email}`, 'commit-tree', tree, '-p', 'HEAD', '-m', msg], 'git commit-tree', { ...env, GIT_AUTHOR_NAME: id.name, GIT_AUTHOR_EMAIL: id.email, GIT_COMMITTER_NAME: id.name, GIT_COMMITTER_EMAIL: id.email });
@@ -447,10 +454,11 @@ export const REMOTE_GUARD = ['-c', 'protocol.file.allow=never', '-c', 'protocol.
  * config names any remote by a URL is not pushed to. (Its proxy and TLS keys are the fence's: server/safeGit.ts isNetRedirect.)
  */
 export async function remoteFor(d: MoveRescueDeps, dir: string): Promise<{ url: string; args: string[] } | { error: string }> {
-  if (d.localOrigin) return { url: 'origin', args: [] };
   const r = await d.git(['remote', 'get-url', '--push', 'origin'], dir, READ_ONLY_GIT);
   const url = r.out.trim();
   if (r.code !== 0 || !url) return { error: `not pushed: the checkout has no origin (${short(r.err) || `exit ${r.code}`})` };
+  // Tests push by the URL too, as production does, so no remote-tracking ref is written in the checkout (the seventh review).
+  if (d.localOrigin) return { url, args: [] };
   if (!/^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?(\.git)?\/?$/.test(url)) return { error: `not pushed: its origin is ${short(url).slice(0, 120)}, not GitHub over https` };
   const named = await d.git(['config', '--show-scope', '-z', '--get-regexp', '^remote\\.'], dir, READ_ONLY_GIT);
   if (named.code !== 0 && named.code !== 1) return { error: `not pushed: its remotes could not be read (${short(named.err) || `exit ${named.code}`})` };
@@ -599,12 +607,67 @@ async function scratchRepo(d: MoveRescueDeps, pin: Pinned): Promise<string> {
   return repo;
 }
 
+/**
+ * Config on every rescue call in a checkout (the seventh review of PR #1673, M-1 and L-1). git-lfs's clean filter stores each
+ * file it reads in the repository's LFS folder (.git/lfs, or a repo-set lfs.storage anywhere), following any link there, and
+ * `git status` runs it on every file whose stat changed (measured); core.splitIndex has `add` write sharedindex.* in the git
+ * folder. The reads (no `lfs`) run no LFS filter at all, so nothing is written at "warn" either; the snapshot and the push
+ * keep git-lfs's objects in `lfs`, the scratch repository's own folder (command scope outranks the repository's config).
+ */
+export function pinnedConfig(lfs?: string): string[] {
+  return ['-c', 'core.splitIndex=false', ...(lfs ? ['-c', `lfs.storage=${lfs}`] : ['-c', 'filter.lfs.process=', '-c', 'filter.lfs.clean=', '-c', 'filter.lfs.required=false'])];
+}
+
+/**
+ * M-1: with lfs.storage in the scratch repository, git-lfs's pre-push finds only the objects the snapshot made there and
+ * refuses the push for the rest ("missing", measured). So the LFS objects of the commits origin lacks are copied there from
+ * the checkout's own LFS folder and the main clone's, read only, each kept only when its content hashes to its name.
+ */
+async function seedLfs(d: MoveRescueDeps, git: MoveRescueDeps['git'], dir: string, sha: string, lfs: string, sources: string[], env: NodeJS.ProcessEnv): Promise<void> {
+  const log = await git(['log', '--format=', '--raw', '--no-abbrev', '--no-renames', '-m', sha, '--not', '--remotes', '--', ':(attr:filter=lfs)'], dir, { ...READ_ONLY_GIT, ...env });
+  if (log.code !== 0) return;
+  const blobs = [...new Set([...log.out.matchAll(/^:\d+ \d+ [0-9a-f]+ ([0-9a-f]{40,64}) [AMT]/gm)].map((m) => m[1]!).filter((b) => !/^0+$/.test(b)))];
+  for (let i = 0; i < blobs.length; i += 100) {
+    if (d.deadline && Date.now() > d.deadline) return;
+    const show = await git(['show', '--no-textconv', ...blobs.slice(i, i + 100)], dir, { ...READ_ONLY_GIT, ...env });
+    if (show.code !== 0) continue;
+    for (const [, oid] of show.out.matchAll(/^oid sha256:([0-9a-f]{64})$/gm)) {
+      const rel = path.join(oid!.slice(0, 2), oid!.slice(2, 4), oid!);
+      const to = path.join(lfs, 'objects', rel);
+      if (fs.existsSync(to)) continue;
+      for (const src of sources) {
+        const from = path.join(src, rel);
+        if (!fs.existsSync(from)) continue;
+        if (d.deadline && Date.now() > d.deadline) return;
+        fs.mkdirSync(path.dirname(to), { recursive: true });
+        if (await copyChecked(from, to, oid!)) break;
+      }
+    }
+  }
+}
+
+/** Copy `from` to `to` (a new file) only if its content's SHA-256 is `oid`; answer whether it was. */
+async function copyChecked(from: string, to: string, oid: string): Promise<boolean> {
+  const part = `${to}.part-${Math.random().toString(36).slice(2, 8)}`;
+  const h = createHash('sha256');
+  try {
+    await pipeline(fs.createReadStream(from), new Transform({ transform: (c, _e, cb) => (h.update(c), cb(null, c)) }), fs.createWriteStream(part, { flags: 'wx' }));
+    if (h.digest('hex') !== oid) return false;
+    fs.renameSync(part, to);
+    return true;
+  } catch {
+    return false;
+  } finally {
+    fs.rmSync(part, { force: true });
+  }
+}
+
 /** Read one checkout and, with `save`, keep its work on a rescue branch (pushed, else as a published bundle). */
 export async function rescueCheckout(d: MoveRescueDeps, t: RescueTarget): Promise<MoveRescueCheckout> {
   const pin = pinCheckout(t, d.objectStores);
   if ('error' in pin) return { label: t.label, dirty: 0, unpushed: 0, error: pin.error };
   // Every call in the checkout is pinned to its own git folder and work tree (S-1).
-  const dp: MoveRescueDeps = { ...d, git: (args, cwd, env) => d.git(args, cwd, { ...env, ...pin.env }) };
+  const dp: MoveRescueDeps = { ...d, git: (args, cwd, env) => d.git([...pinnedConfig(), ...args], cwd, { ...env, ...pin.env }) };
   const s = await surveyCheckout(dp.git, t.dir);
   const base: MoveRescueCheckout = { label: t.label, ...(s.branch ? { branch: s.branch } : {}), ...(s.head ? { head: s.head } : {}), dirty: s.dirty, unpushed: s.unpushed, ...(s.error ? { error: s.error } : {}) };
   if (s.error || !s.head || (!s.dirty && !s.unpushed) || !d.save) return base;
@@ -615,7 +678,12 @@ export async function rescueCheckout(d: MoveRescueDeps, t: RescueTarget): Promis
   try {
     const repo = await scratchRepo(d, pin);
     const objects = { GIT_OBJECT_DIRECTORY: path.join(repo, 'objects') };
-    const sha = s.dirty ? await snapshotCommit(d, t.dir, pin, objects, t.label, s.branch) : s.head;
+    // git-lfs writes only in the scratch repository's lfs folder (M-1).
+    const lfs = path.join(repo, 'lfs');
+    fs.mkdirSync(lfs);
+    const dl: MoveRescueDeps = { ...d, git: (args, cwd, env) => d.git([...pinnedConfig(lfs), ...args], cwd, { ...env, ...pin.env }) };
+    const sha = s.dirty ? await snapshotCommit(dl, t.dir, pin, objects, t.label, s.branch) : s.head;
+    if (sha === s.head && !s.unpushed) return { ...base, dirty: 0 };
     // The third review, L4: asked again once the snapshot is made, just before anything is written or pushed.
     const takenNow = d.stillOurs?.(t);
     if (takenNow) return { ...base, error: takenNow };
@@ -630,7 +698,8 @@ export async function rescueCheckout(d: MoveRescueDeps, t: RescueTarget): Promis
     const env = { ...NO_PROMPT, ...d.pushEnv, ...objects };
     const found = await remoteFor(dp, t.dir);
     const remote = 'url' in found ? await privateOnly(d, found) : found;
-    const push = 'url' in remote ? await dp.git([...remote.args, 'push', '--quiet', remote.url, `${sha}:refs/heads/${ref}`], t.dir, env) : undefined;
+    if ('url' in remote) await seedLfs(d, dp.git, t.dir, sha, lfs, [path.join(pin.commonDir, 'lfs', 'objects'), ...(d.objectStores ?? []).map((o) => path.join(path.dirname(o), 'lfs', 'objects'))], objects);
+    const push = 'url' in remote ? await dl.git([...remote.args, 'push', '--quiet', remote.url, `${sha}:refs/heads/${ref}`], t.dir, env) : undefined;
     if (push?.code === 0) {
       out.rescue!.pushed = true;
       return out;
