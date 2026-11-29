@@ -1,12 +1,13 @@
 // CI runners take jobs only while their machine has room (w3305; Ben, 2026-11-06: "Keep LothDesktop's runners, but have
-// them take ffu jobs only while the machine is under about 70% load"). LothDesktop runs two ffu runners
-// (V:/ffw/ffu-runners/ffu-lothdesktop-1 and -2, label ffu-windows) beside up to 10 agents, 3 editors and lothsahn's own
-// play. On 2026-11-06 its ffu `test (ffu-windows)` job took a median of 9.2 min and up to 20.3 min there against 4.5 min on
-// BEAST's runners (gh api, 60 runs), its CPU read 60-100% through most of that day's placement lines, and the Windows
-// multi-process tests that failed under load (w3271, ffu #329) failed on its runners.
+// them take ffu jobs only while the machine is under about 70% load"). Turned off for every machine by w7010 (lothsahn,
+// 2026-11-29: "Get rid of that rule. They should only be paused when the exclusive lock is held."): on 2026-11-29 the gate
+// held LothDesktop's ffu-lothdesktop-1 suspended about 9.2 h and -2 about 6.7 h of the day's first 16.6 h (daemon log),
+// GitHub showed both offline, and CI-first (machine/ciFirstWin.ts, w6110) now gives a running job the machine's CPU over
+// agents' tools. LOAD_GATES is empty, so a runner is paused only by the exclusive bench turn (machine/benchRunners.ts)
+// or a person's hold (w5916, below); the CPU code stays for a machine a person gates again by name.
 //
-// A job is offered to a runner only while its listener polls GitHub, so a listener that does not run takes no job and
-// the job goes to another runner with the label (BEAST's). So while the machine's CPU stays high the daemon suspends
+// How a gate works where one is set: a job is offered to a runner only while its listener polls GitHub, so a listener that
+// does not run takes no job and the job goes to another runner with the label. So while the machine's CPU stays high the daemon suspends
 // every idle, settled listener of a gated runner (NtSuspendProcess on Windows, SIGSTOP elsewhere), and resumes it once
 // the CPU has stayed low for a while: two thresholds and two windows, so it does not flap. It reuses the exclusive turn's
 // checks (machine/benchRunners.ts, w3112, w3195): a listener with a worker (a job) is never touched and is suspended
@@ -33,22 +34,19 @@ export interface LoadGateSettings {
 }
 
 /**
- * The machines whose runners are gated, by daemon id. Only LothDesktop (w3305; BEAST's runners stay as they are). The
- * thresholds start at Ben's "about 70%"; a pause needs a minute's mean over it (a compile spike of a few seconds is not
- * load), a resume two minutes under 55%.
+ * The gate LothDesktop had from w3305 to w7010, kept as the settings a gate would take: Ben's "about 70%"; a pause needs
+ * a minute's mean over it (a compile spike of a few seconds is not load), a resume two minutes under 55%. No machine uses it.
  */
 export const LOTHDESKTOP_GATE: LoadGateSettings = { pauseAtPct: 70, resumeBelowPct: 55, pauseOverMs: 60_000, resumeOverMs: 120_000, runners: /^ffu-/i };
 
 /**
- * On again since w3305's second pass (2026-11-07). The first live run (04:49-05:26Z) was turned off for three lost
- * LothDesktop jobs, but the runners' own _diag logs show the gate did not take them. Two were the runner's 30-second
- * listener-to-worker hand-off running out ("Job request message sending ... been cancelled, kill running worker", with a
- * Runner.Worker that wrote no log), which those logs show 17 times on 2026-11-03..06, before any gate existed. The third
- * was a failed test step whose listener renewed its job lock every minute to the end, so it was never suspended. Load is
- * what makes those hand-offs run out, and keeping load off the runners is the gate's job. No gate set for a machine:
- * the daemon resumes every listener a gate left suspended.
+ * The machines whose runners are gated, by daemon id: none (w7010, lothsahn, 2026-11-29: "Get rid of that rule. They
+ * should only be paused when the exclusive lock is held."). No gate set for a machine: the daemon resumes every listener
+ * a gate left suspended (its ci-load-gate.json), at its first look after the deploy. w3305's history: on 2026-11-06 an ffu
+ * `test (ffu-windows)` job took a median of 9.2 min on LothDesktop against 4.5 min on BEAST, and the gate was on from
+ * 2026-11-07 to 2026-11-29.
  */
-export const LOAD_GATES: Record<string, LoadGateSettings> = { lothdesktop: LOTHDESKTOP_GATE };
+export const LOAD_GATES: Record<string, LoadGateSettings> = {};
 
 /**
  * w5916: a person's hold on this machine (config placement.hold, or a drain set by hold_machine), as the portal last said
