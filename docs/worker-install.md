@@ -560,16 +560,20 @@ over ssh (the orchestration worker's path, [ops-worker.md](ops-worker.md)). It i
 
 ```bash
 # a Mac, as the account the daemon runs as (locally, or over ssh with no keychain):
-bash -c "$(curl -fsSL https://raw.githubusercontent.com/Final-Factory/ff-factory/<commit>/scripts/worker/install.sh)" -- --update --ref <commit> --root /Users/Shared/ffw
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/Final-Factory/ff-factory/<commit>/scripts/worker/install.sh)" -- --update --ref <commit> --root /Users/Shared/ffw --machine-config warn
 # from a checkout of ff-factory instead:
-bash scripts/worker/install.sh --update --root /Users/Shared/ffw
+bash scripts/worker/install.sh --update --root /Users/Shared/ffw --machine-config warn
 ```
 
 ```powershell
 # Windows, as the account the daemon's task runs as: a normal PowerShell, or an ssh session (elevated or not):
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Final-Factory/ff-factory/<commit>/scripts/worker/install.ps1))) -Update -Ref <commit> -Root D:\ffw
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\worker\install.ps1 -Update -Root D:\ffw
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Final-Factory/ff-factory/<commit>/scripts/worker/install.ps1))) -Update -Ref <commit> -Root D:\ffw -MachineConfig warn
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\worker\install.ps1 -Update -Root D:\ffw -MachineConfig warn
 ```
+
+Every update typed by hand carries `--machine-config warn` / `-MachineConfig warn` (w7030): only an update over the
+daemon's link puts daemon.json back if it fails, so any other update only reports the machine config
+([machine-config.md](machine-config.md), "The recovery"). Enforce is set over the link, with ops_worker machine_update.
 
 **`<commit>` is the portal's own full commit** (w5516, the w5452 security audit's finding 11): the `commit` field of
 `curl -fsS <portal>/api/health` (`server/version.ts` `portalCommit`). The installer is fetched at that commit and told to
@@ -886,7 +890,7 @@ What `worker.ts tools` does (`server/agentTools.ts` `publishAgentTools`):
 8a. Windows: puts the pinned uv 0.13.10 (`uv.exe`, `uvx.exe`) at `<root>\tools\uv` and gh 2.106.0 at `<root>\tools\gh`
    (`bin\gh.exe`, as its zip lays it out) (w7004 step 2, `server/agentUvGh.ts`, pins in `server/uvGhPin.ts`), each from the
    publisher's release zip checked against its pinned SHA-256, unpacked with Windows' `tar.exe` into a stage of this run's
-   own, run once (`--version` must say the pinned version), labelled Low like `tools\git` and swapped in, with a stamp
+   own (`<name>-<version>.part-<time>`; stages and put-aside `.old-<time>` copies an hour old are removed), run once (`--version` must say the pinned version), labelled Low like `tools\git` and swapped in, with a stamp
    (`tools\uv.json`, `tools\gh.json`: version, archive digest, each program's SHA-256). A copy whose stamp matches is kept
    (`(current)`, nothing downloaded or run); one whose program changed is replaced. **Nothing uses them yet** (no PATH
    change): findUv, the Unity MCP's uvx and the gh shim still use the computer's own, and step 3 switches them. A failure

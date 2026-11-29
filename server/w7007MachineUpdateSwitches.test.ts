@@ -39,7 +39,8 @@ const shOptions = new Map([...sh.matchAll(/^\s+(--[a-z0-9-]+)\)\s*(?:case "\$\{2
 
 /** Installer parameters that are not a setting of a machine update (where to install, what to run, one-off install choices). */
 const WIN_NOT_SETTINGS = ['Root', 'PortalUrl', 'Slots', 'Service', 'Instance', 'ClaudeConfigDir', 'FirewallSuffix', 'Source', 'Ref', 'RepoUrl', 'CredentialFile', 'NoFirewall', 'NoCleanup', 'AbsoluteWorktrees', 'UnitySlotsDir', 'SshHost', 'NoSsh', 'Update', 'Tools', 'DaemonRef', 'Owner', 'VoiceWhisper', 'NoDevDrive', 'PlayOnly', 'NoUnity', 'DevDriveSkip', 'Reinstall', 'Anchor'];
-const SH_NOT_SETTINGS = ['--root', '--portal-url', '--slots', '--service', '--instance', '--claude-config-dir', '--unity-slots-dir', '--firewall-suffix', '--source', '--ref', '--repo-url', '--absolute-worktrees', '--no-cleanup', '--no-ssh', '--no-unity', '--ssh-host', '--voice-whisper', '--credential-file', '--update', '--tools', '--reinstall', '--daemon-ref'];
+// --machine-config-file (w7001) is a fresh install's own machine config file path, passed to worker.ts install only.
+const SH_NOT_SETTINGS = ['--root', '--portal-url', '--slots', '--service', '--instance', '--claude-config-dir', '--unity-slots-dir', '--firewall-suffix', '--source', '--ref', '--machine-config-file', '--repo-url', '--absolute-worktrees', '--no-cleanup', '--no-ssh', '--no-unity', '--ssh-host', '--voice-whisper', '--credential-file', '--update', '--tools', '--reinstall', '--daemon-ref'];
 /** The settings that are not an on/off/warn switch: the limits, the Dev Drive and the Windows helpers. */
 const WIN_OTHER_SETTINGS = ['MaxSandboxes', 'MaxAgentsPerSandbox', 'MaxUnity', 'DevDrive', 'MoveToDevDrive', 'DevDriveMaxGB', 'InstallHelpers'];
 const SH_OTHER_SETTINGS = ['--max-sandboxes', '--max-agents-per-sandbox', '--max-unity'];

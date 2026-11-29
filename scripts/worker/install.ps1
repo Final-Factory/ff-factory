@@ -21,13 +21,13 @@
 
 .PARAMETER Update
   Update the install that is there (w613, docs/worker-install.md "Updating"), also from an ssh session, elevated or not:
-    & ([scriptblock]::Create((irm https://raw.githubusercontent.com/Final-Factory/ff-factory/main/scripts/worker/install.ps1))) -Update -Root D:\ffw
+    & ([scriptblock]::Create((irm https://raw.githubusercontent.com/Final-Factory/ff-factory/main/scripts/worker/install.ps1))) -Update -Root D:\ffw -MachineConfig warn
   It asks nothing: every setting, the credential and the task's user come from the install. -MaxSandboxes,
   -MaxAgentsPerSandbox, -MaxUnity change those; -WorkerFence on|off sets the worker write fence; -DaemonRef (default: the
   pinned -Ref, else the commit the portal runs).
   -Ref <full commit id> (w5516) pins the installer and the daemon code to that exact commit and refuses when it cannot check
   it out; the portal's rollout fetches this script at its own verified commit and passes it:
-    & ([scriptblock]::Create((irm https://raw.githubusercontent.com/Final-Factory/ff-factory/<commit>/scripts/worker/install.ps1))) -Update -Ref <commit> -Root D:\ffw
+    & ([scriptblock]::Create((irm https://raw.githubusercontent.com/Final-Factory/ff-factory/<commit>/scripts/worker/install.ps1))) -Update -Ref <commit> -Root D:\ffw -MachineConfig warn
 
 .PARAMETER Tools
   Publish the latest agent tools (final-factory-agents' plugins) for Claude Code on this PC, and change nothing else
