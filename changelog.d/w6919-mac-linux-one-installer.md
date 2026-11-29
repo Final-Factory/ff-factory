@@ -7,3 +7,5 @@
   made again in place with its settings, the old one set aside and put back if the new one fails. Docs: worker-install.md
   ("Mac and Linux: one installer, the same steps"). Tests: `scripts/worker/tools.test.ts`, `reinstallPosix.test.ts`,
   `worker-install.test.ts`, `join.test.ts`.
+  The reinstall keeps `secrets`, starts the daemon again if its stop fails, cannot be ended halfway by a dropped ssh session,
+  Ctrl-C or SIGTERM, and puts everything back when the pinned tools will not move (review r401).

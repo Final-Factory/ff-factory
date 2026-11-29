@@ -162,6 +162,8 @@ export interface PoolOptions {
    * a run logs a WARNING and goes ahead as before (liveRunGuard warn, machine/liveRunGuard.ts). Unset or failing: no line.
    */
   liveRun?(id: string, sandboxPath: string): Promise<string[]>;
+  /** w6902: a look just before an editor of this sandbox starts (the orphaned licensing client check); a failure is ignored. */
+  beforeLaunch?(id: string): Promise<void>;
   /** A line for the daemon's log. */
   log?(line: string): void;
   /** Why a sandbox editor may not start now (the machine's host guard, w466: the drive is gone, disk space is low), or undefined. */
@@ -1596,6 +1598,7 @@ export class SandboxPool {
     this.unityState.set(id, { state: 'starting', detail: 'launching', logPath: logFile, startedAt: this.d.now() });
     this.launchedAt.set(id, this.d.now());
     this.changed();
+    await this.o.beforeLaunch?.(id).catch((e: Error) => this.o.log?.(`sandbox ${id}: the look before the editor start failed, ignored: ${e.message}`));
     try {
       out.push(await ed.unity.start());
       if (ed.unity.burstNote) this.o.onEvent({ text: `sandbox ${id}: ${ed.unity.burstNote}`, sandbox: id });
