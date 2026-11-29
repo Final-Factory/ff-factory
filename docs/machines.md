@@ -396,6 +396,10 @@ line `probe guard: <mode>` says which is in force.
   off the install drive (C:) is read, measured, listed or named in a notice, and a worker's scan there is refused, apart from
   reading the game's AppData `Never Games` folders, which nothing modifies
   ([self-recovery.md](self-recovery.md#windows-the-install-drive-only-w1755), w1755).
+  That binds the sandbox workers: the ops worker may always read C: on every machine over ssh (listings, logs, config,
+  scheduled tasks) and never writes, modifies or deletes there (lothsahn, 2026-11-29, w7015;
+  [ops-worker.md](ops-worker.md#c-on-every-machine-read-always-never-write-w7015)); a C: read goes to it through a
+  person's orchestrator.
   `machine_cleanup` runs a pass now; the dispatcher's call answers at once and its result comes as a `[clean-up]` message
   (w5278: a pass walks the whole disk, 153 s on m3), other callers wait for it.
 - **Standing agents** run on a machine and need one ([standing-agents.md](standing-agents.md)): their folder is `agents/<id>` in the daemon's folder
@@ -3237,6 +3241,39 @@ LothDesktop and Beast, not just when BEAST is full").
     build work are known). `moveDecision` then leaves out computers whose `maxEditors` is 1; when only such a computer has
     room it waits ("no other computer can take it now (w2046)", naming "one Unity slot ... (w4738)"), except off an away
     computer, where it may go there when nothing else fits. It governs moves; new work's first placement is unchanged.
+    - **The move rescue** (w6998, lothsahn's lockout rule; `server/moveRescue.ts`, `machine/moveRescue.ts`): after
+      w6985's and w6986's requests moved off BEAST on 2026-11-29, their new workers had to stop for a hand rescue, since
+      the sandbox save above covers only the sandbox's uncommitted files, not its ffu slots, its unpushed commits or its temp
+      folder. Now `Agents.rescueForMove` (from `moveForRoom` and stop_agent `move_to`) asks the old computer's daemon
+      (`move_rescue`, hello `moveRescue`) to read every checkout of that worker: the ffu slots it holds or last held
+      (`ffuSlots.ts` holder/freedFrom), its sandbox or light folder, and each clone in its temp folder, plus the temp
+      folder's own files (no clones, caches, `node_modules`, `target`, Library; at most 2000 files, 200 MB each, 1 GB in
+      all). The owner's setting `moveRescue` (set_app_config, read live; `{ default?, machines?: { <id>: mode } }`, the
+      mode of the computer the work leaves) is:
+      - `"warn"`: the daemon only reads, and the new worker's handover ("saved") and the journal say what was left where
+        ("… has 2 uncommitted file(s), not saved … moveRescue \"warn\""); a computer it cannot ask is journalled only.
+      - `"on"`: each checkout with uncommitted files or commits on no remote branch is committed BESIDE it (a separate
+        `GIT_INDEX_FILE`, `commit-tree` on HEAD: its worktree, index and HEAD unchanged), kept as a local branch
+        `rescue/ffu-slot/<slot>-<session>-<sha>` (a slot, as w5885 names them) or `rescue/move/<request>-<session>-<sha>`,
+        and pushed to origin with the worker's GitHub token; a push that fails publishes a git bundle of what origin
+        lacks. The temp folder's files go as one `.tar.gz` attachment. The handover names each branch and `att_` id. A
+        computer that cannot be asked at the move (offline) gets `SessionInfo.rescuePending`: the handover says the rescue
+        is pending, and `Agents.runPendingRescues` runs it 20 s after that computer's next hello and sends the result to
+        each moved request's newest worker ("[move rescue, w6998] … is back"), tried at 5 hellos at most.
+      - `"off"`: nothing (the recovery switch, needing nobody at any machine).
+      Unset: `"warn"` on lothdesktop, `"off"` elsewhere (lothsahn, 2026-11-29: "Prototype worker changes in LothDesktop for
+      now"). `"on"` is refused by set_app_config and read as `"warn"` until its own PR sets `moveRescueGate.onAllowed`,
+      merged after an independent review and lothsahn's go; then LothDesktop goes `"on"` first, then every computer. No sweep or reset changed: the old worker's temp folder is already kept while a request it was on is open
+      (w4671, `resumable.ts workersOf`), and a slot taken again saves its holder's work first (w5885 `rescueWork`), which
+      the rescue reports (`slotRescues`). After w7016's review (on PR #1661): a released sandbox, or one another worker is
+      placed in now, is never read (`Agents.rescueSandbox`; the daemon also skips one a live worker runs in or on another
+      branch, and the handover says so); its read-only git calls run with `GIT_OPTIONAL_LOCKS=0` (no `.git/index` rewrite) and
+      a minute each, and at "warn" it writes nothing, not even its scratch folder; the temp folder walk is async and stops at
+      50,000 entries or 20 s (`WALK_BUDGET`); a move waits a minute at most for a "warn" rescue, and the old worker's check-in
+      is cancelled before it waits; a push never waits on a credential prompt; a second call for the same session gets the
+      first one's answer. Left for the enforce PR, before `"on"`: the archive and bundles under the portal's attachment cap
+      (H2), the snapshot's index seeded from the real one (M4), pushes without the clone's hooks (M5), a test of publishing
+      through a moved session (M6), and L1, L3 and L5.
 - **Urgent and frantic work keeps its sandbox between turns, and its resume never sits Queued** (w5260, lothsahn: "A
   worker blocked on CI keeps its sandbox, or at least gets it back first. While a frantic or urgent worker is between turns,
   its sandbox is not given to lower-priority work"). On 2026-11-23 w5186 (frantic, the Build 63 release waited on it) ended

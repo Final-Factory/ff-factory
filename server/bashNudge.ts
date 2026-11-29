@@ -43,7 +43,7 @@ export function nudgeKey(toolName: string, input: Record<string, unknown>, agent
 export function nudgeMessage(toolName: string): string {
   return (
     `${NUDGE_MARK} This ${toolName} command needs a person's approval, so it did not run. Do the same thing another way that needs none: ` +
-    'a dedicated tool (Read, Grep or Glob to read and search; Edit or Write to change a file), an MCP tool (mcp__machine__* for ' +
+    'a dedicated tool (Read, or Grep or Glob where your tool list has them, to read and search; Edit or Write to change a file), an MCP tool (mcp__machine__* for ' +
     "FF Factory's own steps), or a shell command you are already allowed to run (often the same command without the part " +
     "Claude Code's check flagged: one step per call, a delete with every path written out under $TMPDIR). " +
     'If there is truly no such route, run this exact command again with its description starting "No other route: " and the ' +
@@ -196,4 +196,4 @@ export const TURN_ENDED_WHILE_WAITING = '[FF Factory, w5914] Not run: your turn 
  * (standing.ts).
  */
 export const PREFER_TOOLS =
-  "Prefer the dedicated tools to the shell (Read, Grep and Glob to read and search; Edit and Write to change a file; an mcp__machine__* tool for FF Factory's steps), and avoid any command that needs a person's approval. When one does, FF Factory answers it first, before any person is asked: do the same thing another way that needs no approval; only when there is truly none, run the same command again with its description starting \"No other route: \" and the concrete reason. A person is asked then, and FF Factory files a request to build that route; once the harness names the new route, use it (docs/bash-nudge.md).";
+  "Prefer the dedicated tools to the shell (Read, and Grep and Glob where your tool list has them, to read and search; Edit and Write to change a file; an mcp__machine__* tool for FF Factory's steps), and avoid any command that needs a person's approval. When one does, FF Factory answers it first, before any person is asked: do the same thing another way that needs no approval; only when there is truly none, run the same command again with its description starting \"No other route: \" and the concrete reason. A person is asked then, and FF Factory files a request to build that route; once the harness names the new route, use it (docs/bash-nudge.md).";

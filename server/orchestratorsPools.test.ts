@@ -557,7 +557,7 @@ test('w1600: a Live view marks its request; a bench lock holds its editor; stop_
   const move = (extra: Record<string, unknown> = {}) => call(dispatcher().info, 'stop_agent', { session_id: a.id, move_to: 'BEAST', why: 'its Live view streams faster on beast (w1600)', ...extra });
   const was = a.info.status;
   a.info.status = 'running';
-  assert.match((await move()).text, /is mid-turn: move it once its turn ends/);
+  assert.match((await move()).text, /is mid-turn, and a move waits for its turn to end by design.*call stop_agent with move_to again after its turn-end \[worker update\]/);
   a.info.status = was;
   cfg.placement = { hold: { beast: 'Ben testing' } };
   assert.match((await move()).text, /beast is on hold \(Ben testing\).*stays on pc\/alpha/);

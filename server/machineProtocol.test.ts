@@ -197,7 +197,11 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // w7002 (no bump): the 'machine_config' message { machineConfig } (its machine config report again, once the daemon's
 // trust check of the file is done); an older portal drops it (no default case), and an older daemon never sends it (its
 // hello's report then stands, with no mode: read as warn).
-const DECIDED = { protocol: 9, fingerprint: '45b30ca89412b33f' };
+// w6998 (no bump): `move_rescue` / `move_rescue_result` and `moveRescue` in the hello, optional; the portal sends move_rescue
+// only to a daemon whose hello offered moveRescue (canMoveRescue), so an older daemon never gets one (the move then goes on
+// with no rescue, journalled at "warn"), and an older portal never sends it. Its optional `branch` (the w7016 review, H1) came
+// before any daemon ran it.
+const DECIDED = { protocol: 9, fingerprint: '208325c7d70e8903' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {
