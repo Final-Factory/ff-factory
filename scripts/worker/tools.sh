@@ -145,10 +145,14 @@ ff_pinned_tidy() { # label dir pkg version
   if [ -d "$pkg" ]; then find "$pkg" -maxdepth 1 -type f -name '*.part' -mmin +60 -exec rm -f {} + 2>/dev/null || true; fi
 }
 
-# 0 when a running process names DIR in its command line (the running daemon's own node, an agent's Python): ps runs alone,
-# so its own grep is never counted. When ps cannot be read, DIR counts as in use.
+# 0 when DIR may still be in use: a running process names it in its command line (the running daemon's own node, an
+# agent's Python; ps runs alone, so its own grep is never counted), or it is on this run's own PATH (review r404 N1: git
+# runs git-lfs and scripts run python3 by name from PATH, which ps does not show; a link update inherits the daemon's PATH,
+# which its agents get too). When ps cannot be read, DIR counts as in use. A process started outside the daemon with the
+# folder only on its PATH is not seen: its next lookup falls back to the computer's own tool.
 ff_dir_in_use() { # dir
   local list
+  case ":${PATH:-}:" in *":$1:"* | *":$1/"*) return 0 ;; esac
   list=$(ps -A -ww -o command= 2>/dev/null) || return 0
   [ -n "$list" ] || return 0
   case "$list" in *"$1/"*) return 0 ;; esac
@@ -156,8 +160,8 @@ ff_dir_in_use() { # dir
 }
 
 # w6937 (review r403): once the pinned copy is there and checked, the copies of other versions beside it go (a re-pin left
-# them on disk). Only a folder the installer placed (.ff-pinned) goes, and never one a running process uses: the running
-# daemon's own node stays until the next update after its reload.
+# them on disk). Only a folder the installer placed (.ff-pinned) goes, and not one ff_dir_in_use counts as in use: the
+# running daemon's own node, and a folder on the daemon's PATH, stay until the next update after its reload.
 ff_pinned_prune() { # label dir version
   local label=$1 dir=$2 version=$3 parent base prefix f
   parent=$(dirname "$dir") base=$(basename "$dir")

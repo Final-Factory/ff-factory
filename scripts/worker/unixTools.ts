@@ -78,7 +78,18 @@ export function placePinnedTools(src: string, root: string, say: (s: string) => 
       if (msg) say(msg);
       resolve();
     };
-    const p = spawn('bash', ['-c', 'source "$1" && ff_place_pinned "$2"', 'ff-tools', tools, root], { detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    // detached: bash leads its own process group, so the timeout ends its curl too (review r404 N3: Ctrl-C at an
+    // interactive install no longer reaches it; each download still stops at curl's --max-time 600).
+    const start = () => spawn('bash', ['-c', 'source "$1" && ff_place_pinned "$2"', 'ff-tools', tools, root], { detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    let p: ReturnType<typeof start>;
+    try {
+      p = start();
+    } catch (e) {
+      // review r404 N2: an errno node throws rather than emits must not break the never-reject contract.
+      say(`WARNING: the pinned tools step (tools.sh) did not start (${(e as Error).message}); the computer's own tools are used, and the next update tries again.`);
+      resolve();
+      return;
+    }
     const group = (sig: NodeJS.Signals) => {
       try {
         if (p.pid) process.kill(-p.pid, sig);

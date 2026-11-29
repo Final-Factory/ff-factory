@@ -308,6 +308,16 @@ test('tools.sh removes the copies of other versions once the pinned one is there
   assert.ok(!fs.existsSync(path.join(daemon, 'node-v23.0.0')), 'the next run removes it once nothing uses it');
 });
 
+test('tools.sh counts a pinned folder on its own PATH as in use (review r404 N1: git runs git-lfs from PATH, which ps does not show)', { skip: isWin && 'bash: Mac and Linux' }, () => {
+  const tmp = tmpDir('fftoolsinuse-');
+  const dir = path.join(tmp, 'daemon', 'git-lfs-3.0.0');
+  fs.mkdirSync(dir, { recursive: true });
+  const inUse = (pathValue: string) => spawnSync('bash', ['-c', 'source "$1" && ff_dir_in_use "$2"', 'ff-tools', TOOLS, dir], { env: { ...process.env, PATH: pathValue } }).status;
+  assert.equal(inUse(`${dir}:${process.env.PATH}`), 0, 'on PATH: in use');
+  assert.equal(inUse(`${process.env.PATH}:${dir}/bin`), 0, 'a folder under it on PATH: in use');
+  assert.equal(inUse(`${process.env.PATH}:${dir}0`), psWorks ? 1 : 0, 'a longer name is not it (and with ps refused, everything is in use)');
+});
+
 test('withoutGonePinned: a pinned folder tools.sh removed leaves the PATH; folders still there, and the rest, keep their place', () => {
   const there = new Set(['/r/daemon/node-v24.22.1', '/r/daemon/git-lfs-3.8.1']);
   const value = '/r/daemon/git-lfs-3.8.1:/r/daemon/git-lfs-3.7.0:/r/daemon/node-v22.1.0/bin:/r/daemon/node-v24.22.1/bin:/usr/bin:/r/daemon/bin:/x/daemon/node-v1/bin';

@@ -683,14 +683,19 @@ Linux's Landlock helper (`FF_LANDLOCK`) still runs the computer's own `python3`.
 - `placePinnedTools` runs tools.sh async and says each line as tools.sh prints it, so a slow download shows in
   `update-job.log` instead of up to 20 minutes of silence. bash leads its own process group: at the 20-minute limit the
   whole group (bash and its curl) is ended, with a WARNING, and the install goes on with the computer's own tools.
+  Because bash leads its own group, Ctrl-C at an interactive install does not reach it, and a killed `worker.ts` leaves it
+  to finish; each download still stops after 600 s.
 - At the start of each placement, tools.sh (`ff_pinned_tidy`) clears what a placement killed partway left beside the tool
   folder, more than an hour old (a live download stops after 600 s): stage folders (`<dir>-<stamp>.part`), copies set aside
   (`<dir>.old-<stamp>`), of any version, and a half download (`*.part`) in the package folder. A copy of this version set
   aside with nothing put in its place comes back first, and is then checked as usual.
 - Once the pinned copy is there and checked (placed or kept), tools.sh (`ff_pinned_prune`) removes copies of other
   versions beside it (`node-v*`, `python-*`, `git-lfs-*`): only folders it placed (`.ff-pinned`), never the package folder,
-  and never one a running process names in its command line (`ps`), so the running daemon's own node stays until the
-  first update after its reload. Where `ps` cannot be read, nothing is removed.
+  and never one a running process names in its command line (`ps`) or one on the installer's own PATH (a link update runs
+  with the daemon's PATH, which its agents get; git runs git-lfs by name from it, which `ps` does not show). So the running
+  daemon's own node and PATH folders stay until the first update after its reload. Where `ps` cannot be read, nothing is
+  removed. A process started outside the daemon with an old folder only on its PATH is not seen: its next lookup falls
+  back to the computer's own tool.
 - `worker.ts` then drops a pinned folder that is gone from the LaunchAgent's or unit's PATH (`unixTools.ts`
   `withoutGonePinned`, after `mergePath`); folders still there keep their place.
 
