@@ -48,6 +48,7 @@ export const FEATURE_KEYS = [
   'ciHookRefresh',
   'licenseClientHeal',
   'runnerEnvHeal',
+  'runnerPlace',
   'pathFence',
   'storeLock',
   'sharedLock',
