@@ -2128,8 +2128,12 @@ export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'pre
         }
         // Read again: what the step could not put right is noted as asked, so the next update does not ask for it again
         // (only something new missing does); all of it put right clears the note.
-        const left = (await helperDriftNow(l, m, true))?.filter((d) => !/ unread/.test(d));
-        if (left?.length) noteHealDeclined(l.root, left, 'the administrator step ran, and these are still off after it');
+        // A read that fails or reads nothing for sure notes what was asked for, so it is not asked again blind; the
+        // report at the update's end clears the note once a sure read finds nothing off.
+        const after = await helperDriftNow(l, m, true);
+        const left = after?.filter((d) => !/ unread/.test(d));
+        if (!after || (after.length && !left?.length)) noteHealDeclined(l.root, drift ?? [], 'the administrator step ran, and the machine could not be read after it');
+        else if (left?.length) noteHealDeclined(l.root, left, 'the administrator step ran, and these are still off after it');
         else clearHealRecord(l.root);
         const existed = /^key-existed=(true|false)$/m.exec(text)?.[1];
         if (existed) keyExisted = existed === 'true';
@@ -2139,7 +2143,14 @@ export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'pre
         const now = await helperDriftNow(l, m, keyExisted !== undefined);
         // w6913 review: firewall.ps1 runs first, so a later step's failure (the key) leaves its rules made; read back from
         // the machine, they are recorded, so the uninstall still removes them.
-        if (steps.some((s) => s.kind === 'firewall') && now && !now.some((d) => /^(nodeRule|slotRules|ffuRules|unityRules|slotFile) /.test(d))) recordFirewall();
+        // Any of our rules read present (the node's not missing, or some slot rule there) is recorded: firewall.ps1 may
+        // have stopped midway, and the uninstall removes only groups root.json lists (removing one not there is harmless).
+        const made = (d: string[]) => {
+          const node = d.find((x) => x.startsWith('nodeRule '));
+          const slots = /^slotRules missing (\d+) of (\d+)$/.exec(d.find((x) => x.startsWith('slotRules ')) ?? '');
+          return (!node || !/ (missing|unread)/.test(node)) || !d.some((x) => x.startsWith('slotRules ')) || (!!slots && Number(slots[1]) < Number(slots[2]));
+        };
+        if (steps.some((s) => s.kind === 'firewall') && now && made(now)) recordFirewall();
         // lothsahn: "if declined, don't ask again until something new is missing": the drift it would have fixed is noted
         // (as read before the prompt when the read after it fails, so an unread read never makes every later entry new).
         const sure = (d?: string[]) => (d?.some((x) => !/ unread/.test(x)) ? d : undefined);
@@ -3096,8 +3107,13 @@ export async function firewallRepair(l: Layout, m: Manifest, heal: HelperHealSet
   const wideRead = seen.wide.filter((w) => !seen.from.some((x) => x.toLowerCase().startsWith(`${w.toLowerCase()} unread`)));
   // helper_heal warn or off (BEAST under Ben's hold): a wide rule is only reported, in words that do not say "Windows
   // Firewall", so the rollout's elevated rerun does not narrow it; on (the default) makes it again tailnet only.
-  if (heal !== 'on' && wideRead.length) say(`WARNING: tailnet-only rule (w6913, helper_heal ${heal}, nothing changed): ${wideRead.join(', ')} reachable from outside the tailnet.`);
-  const wide = heal === 'on' ? wideRead : [];
+  // A rebuild (firewall.ps1) always makes the node's rule tailnet only, so with a wide rule on such a machine nothing is
+  // rebuilt, even for a missing or stale rule beside it (w6913 third review): the whole finding is reported, not acted on.
+  if (heal !== 'on' && wideRead.length) {
+    const rest = [...(seen.missing.length ? [`no allow rule for ${seen.missing.join(', ')}`] : []), ...(seen.stale ? [`${seen.stale} rule(s) earlier prompts left under ${l.tmp}`] : [])];
+    return say(`WARNING: tailnet-only rule (w6913, helper_heal ${heal}, nothing changed): ${wideRead.join(', ')} reachable from outside the tailnet${rest.length ? `; also ${rest.join('; ')}` : ''}. A rebuild would narrow it, so none is made while helper_heal is ${heal}.`);
+  }
+  const wide = wideRead;
   if (!seen.missing.length && !seen.stale && !wide.length) return say(`Windows Firewall: the rules for the ${slots.length} player folders${exes.includes(node) ? ', the agent node (tailnet only)' : ''} and ffu-server in the ${ffu.length / 3} ffu slots are there.`);
   const outsiders = [...seen.peers, ...seen.peersUnknown.filter((p) => wide.some((w) => p.endsWith(` ${w}`))).map((p) => `could not see (${p})`)];
   const what = [

@@ -58,7 +58,7 @@ test('helperFlags: BEAST, LothDesktop and LothLaptop as measured (w6912, w6915, 
   assert.deepEqual(helperDrift(flags), ['nodeRule any address']);
   assert.match(helperBaselineLine('win32', flags)!, /^helpers off the baseline \(w6913\): nodeRule any address$/);
   // A declined heal stays on the card (lothsahn: "if declined, don't ask again until something new is missing").
-  assert.match(helperBaselineLine('win32', { ...flags, 'install.healDeclined': '2026-11-28' })!, /nodeRule any address; the heal's administrator prompt was declined or failed 2026-11-28, and it asks again only when something new is missing \(machine_update helper_heal off silences it\)$/);
+  assert.match(helperBaselineLine('win32', { ...flags, 'install.healDeclined': '2026-11-28' })!, /nodeRule any address; the heal's administrator step was declined, failed or left this off on 2026-11-28, and it asks again only when something new is missing \(machine_update helper_heal off silences it\)$/);
 });
 
 test('helperFlags: a join whose prompt was declined: no rules, no slot config, an sshd without the key', () => {

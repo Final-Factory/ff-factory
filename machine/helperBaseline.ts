@@ -179,7 +179,7 @@ export function helperBaselineLine(platform: string | undefined, flags: Record<s
   if (!drift.length) return undefined;
   // lothsahn (w6913): "if declined, don't ask again until something new is missing"; the card keeps saying so.
   const declined = flags['install.healDeclined'];
-  return `helpers off the baseline (w6913): ${drift.join(', ')}${declined ? `; the heal's administrator prompt was declined or failed ${declined}, and it asks again only when something new is missing (machine_update helper_heal off silences it)` : ''}`;
+  return `helpers off the baseline (w6913): ${drift.join(', ')}${declined ? `; the heal's administrator step was declined, failed or left this off on ${declined}, and it asks again only when something new is missing (machine_update helper_heal off silences it)` : ''}`;
 }
 
 /**
