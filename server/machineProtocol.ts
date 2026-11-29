@@ -525,6 +525,8 @@ export type FromDaemon =
   | { type: 'worker_fence'; fence: WorkerFenceReport }
   /** w7002: its machine config report again (as the hello's info.machineConfig), once its trust check is done; w7038: and when it changed since the last one sent. */
   | { type: 'machine_config'; machineConfig: MachineConfigReport }
+  /** w7093: its baseline again (as the hello's info.baseline), when a late helper read finished and every hour. */
+  | { type: 'baseline'; baseline: unknown }
   /** The session's current record (the daemon's AgentSession changed it). */
   | { type: 'session'; info: SessionInfo; live: boolean }
   | { type: 'event'; sessionId: string; event: TranscriptEvent }

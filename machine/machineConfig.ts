@@ -251,11 +251,29 @@ export function writeMachineConfigPortal(o: { configFile?: string; home: string;
   const p = parseMachineConfig(text);
   if ('error' in p) return p.error.slice(0, 160);
   try {
-    writeMachineConfigFile(file, { ...p.config, portal: portalSectionAfter(p.config.portal ?? {}, o.values) });
+    // w7080: an update's write landing meanwhile is kept; this is refused as a changed file and written again after the
+    // check it starts (the daemon's pending write).
+    writeMachineConfigFile(file, { ...p.config, portal: portalSectionAfter(p.config.portal ?? {}, o.values) }, { expect: text });
   } catch (e) {
     return (e as Error).message.split(/\r?\n/)[0];
   }
   return undefined;
+}
+
+/** w7080: the file changed between the read a write was made from and its rename (writeMachineConfigFile `expect`). */
+export class MachineConfigRaced extends Error {
+  constructor() {
+    super('the file changed since its check (another write landed while this one was made)');
+  }
+}
+
+function currentText(file: string): string | null {
+  try {
+    return fs.readFileSync(file, 'utf8');
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw e;
+  }
 }
 
 /**
@@ -264,7 +282,7 @@ export function writeMachineConfigPortal(o: { configFile?: string; home: string;
  * modified time says when its bytes last changed (w7038). Returns whether it wrote. A refused replace (w7002 re-review)
  * leaves no temp file behind.
  */
-export function writeMachineConfigFile(file: string, config: MachineConfig, o: { always?: boolean } = {}): boolean {
+export function writeMachineConfigFile(file: string, config: MachineConfig, o: { always?: boolean; expect?: string | null } = {}): boolean {
   const text = `${JSON.stringify(config, null, 2)}\n`;
   try {
     if (!o.always && fs.readFileSync(file, 'utf8') === text) return false;
@@ -280,6 +298,10 @@ export function writeMachineConfigFile(file: string, config: MachineConfig, o: {
   try {
     fs.writeFileSync(tmp, text, { mode: 0o644, flag: 'wx' });
     made = true;
+    // w7080: the updater and the daemon both write the file (its daemon section and its portal section). With `expect`,
+    // the text the write was made from (null: there was none), the file is read once more just before the rename, and a
+    // write made meanwhile by the other is kept: this one is refused (MachineConfigRaced) and its caller merges again.
+    if (o.expect !== undefined && currentText(file) !== o.expect) throw new MachineConfigRaced();
     fs.renameSync(tmp, file);
   } catch (e) {
     try {

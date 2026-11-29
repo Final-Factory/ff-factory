@@ -238,6 +238,49 @@ daemon, install, identity or state), typed over the record so a new field withou
 that every choice in it is a key of the file (`machine/machinePortalConfig.test.ts`): no per-machine choice lies outside
 the file.
 
+### Gaps closed (w7080)
+
+The w7002 reviews left seven gaps (w7080, asked by lothsahn). Each is fixed with a test, or accepted here with why.
+
+1. **The update and the daemon writing the file at once.** An enforcing update writes the file's daemon section and the
+   daemon writes its portal section, each by reading the file, merging and renaming a temp file over it, so one could
+   rename over a write the other made meanwhile. `writeMachineConfigFile` takes `expect`, the text the write was made
+   from, and reads the file once more just before the rename: a write made meanwhile is kept, and this one is refused
+   (`MachineConfigRaced`). The update merges again from the file as it is, up to three tries, then says the file kept
+   changing and leaves it. The daemon's refused write reads as "changed since its check", so its pending write (below)
+   makes it again after the check it starts. What is left: the instant between that last read and the rename itself
+   (no lock that both Windows and POSIX honour across processes is used); a write lost in it is the portal's, which the
+   portal sends again (its 10 minutes), or the update's, which the next update writes again.
+   Tests: `machine/machineConfigGaps.test.ts` (w7080 (1)).
+2. **The installer's `--owner` account was not trusted.** An install or update run with `--owner` gives the file to that
+   account, and the owner check then named it as not trusted. Its SID is trusted now, as the task's user is
+   (`machineConfigTrustedSids`, `ownerSids`: a `*S-1-…` or bare SID as given, a name translated on Windows, none for a
+   name elsewhere). Tests: w7080 (2) for what is trusted, and w7080 (3), elevated, for a file the `--owner` account owns:
+   the owner check holds it alone, passes it with that SID, and an install with that `--owner` is not held.
+3. **The owner give was not tested elevated.** The give needs SeRestorePrivilege, which only an elevated administrator
+   has. w7080 (3) writes the file elevated, gives it to LOCAL SERVICE (S-1-5-19: it exists on every Windows machine and
+   logs nobody in) and checks the owner and the Modify rights. It runs where the session is elevated (`whoami /groups`
+   shows a high integrity level, read with Windows' own `%SystemRoot%\System32\whoami.exe`: under Git Bash a bare
+   `whoami.exe` is coreutils'), so it runs in the Windows CI job (.github/windows-tests.txt) and is skipped on a worker,
+   which is never elevated.
+4. **The portal's sent writes lived only in memory.** `MachineManager`'s writes the daemon is not done with (mcSent) are
+   kept on the machine's record now (`machineConfigSent`, home `state`), so a portal restarted between its send and the
+   daemon's write still knows that the older value the file shows is its own, not the file's change, and keeps a
+   person's newer value. Tests: `server/w7080MachineConfigSent.test.ts`.
+5. **No daemon-level test of the seq and the pending write.** `machine/w7080DaemonPortalSeq.test.ts` runs a real `Daemon`
+   with the file's read, trust check and write replaced (`Daemon.mcIo`, so no host file is touched): the `portalSeq` it is
+   done with, a write refused for a changed file made once more after its check, one whose check takes over 2 minutes
+   given up with its seq done and its `writeError` reported, and a write with nothing in bounds done at once.
+6. **No test that only the differing fields become a machine's own.** The setter moved out of server/index.ts into
+   `setMachineAppConfigFields` (server/appConfig.ts), tested in server/appConfig.test.ts: equal values write nothing,
+   one field differing writes only it, a later change for every machine still reaches the rest, and cleanup's
+   staleOutput is never written.
+7. **The sent values keep only the last 20 per key.** Accepted. Values pile up only while the daemon is not done with
+   them, a person would have to change one key more than 20 times in that while, they all expire 15 minutes after the
+   last new one, and a value the report shows that is no longer in the list is taken as the file's change only once the
+   daemon is done: the worst case is the portal taking a value a person set over 20 changes ago, which list_machines then
+   shows as taken from the file.
+
 ## Where it lives
 
 Every location is on the system drive, outside the ffw root, at each OS's own place for a program's config
