@@ -184,9 +184,19 @@ try {
   # which no account but an administrator can change (w7048 finding 5).
   try {
     if ($D -and [IO.Directory]::Exists($D)) {
+      # Each entry on its own, so one that fails leaves the rest to go. node.exe can still be held for a moment after its
+      # process exits (its image, or a scanner opening the new file): CI saw every copy left when the first delete threw
+      # (w7024, run 46315317038). Tried again for up to 5 s, then left for the day-old sweep.
       foreach ($e in [IO.Directory]::GetFileSystemEntries($D)) {
         if ([IO.Path]::GetFileName($e) -eq 'elevated.log') { continue }
-        if ([IO.Directory]::Exists($e)) { [IO.Directory]::Delete($e, $true) } else { [IO.File]::Delete($e) }
+        for ($try = 0; $try -lt 20; $try++) {
+          try {
+            if ([IO.Directory]::Exists($e)) { [IO.Directory]::Delete($e, $true) } elseif ([IO.File]::Exists($e)) { [IO.File]::Delete($e) }
+            break
+          } catch [IO.IOException], [UnauthorizedAccessException] {
+            Start-Sleep -Milliseconds 250
+          }
+        }
       }
     }
     if ([IO.Directory]::Exists($P)) {
