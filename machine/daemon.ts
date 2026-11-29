@@ -81,8 +81,9 @@ import { FileTail, defaultEventsFile } from '../server/maxEvents.ts';
 import { OutsideWatch, outsideWatchFile, readOutsideWatch } from './outsideWatch.ts';
 import { copyTree, removeTree, run } from '../server/proc.ts';
 import { agentClaude, probeBaseline } from './baseline.ts';
-import { machineConfigRecheckDelay, machineConfigTrust, readMachineConfigReport } from './machineConfig.ts';
+import { machineConfigRecheckDelay, machineConfigTrust, readMachineConfigReport, writeMachineConfigPortal } from './machineConfig.ts';
 import type { MachineBaseline } from '../shared/machineBaseline.ts';
+import { sanitizePortalWrite } from '../shared/machineConfig.ts';
 import { workerCopier, type WorkerCopy } from './workerCopy.ts';
 import { probeReadFenceWin } from './readFenceWin.ts';
 import { ensureGitBashTmp, keepGitBashTmp } from '../server/gitBashTmp.ts';
@@ -3252,12 +3253,46 @@ export class Daemon {
     try {
       const r = readMachineConfigReport({ configFile: this.cfg.configFile, root: this.cfg.root, home: HOME, trust: this.mcTrust });
       if (recheck && r.mode === 'enforce' && r.held === 'not checked yet') this.checkMachineConfigTrust();
-      return r;
+      return { ...r, ...(this.mcWriteError ? { writeError: this.mcWriteError } : {}), ...(this.mcPortalSeq !== undefined ? { portalSeq: this.mcPortalSeq } : {}) };
     } catch (e) {
       log(`machine config (w6949): ${(e as Error).message}`);
       return undefined;
     }
   }
+
+  /** w7002: why the portal's last values were not written into the file (machine_config_portal), sent in the report. */
+  private mcWriteError?: string;
+  /** w7002 review 4: the seq of the last machine_config_portal this daemon is done with, sent in the report. */
+  private mcPortalSeq?: number;
+
+  /**
+   * w7002, enforce: the portal's values into the file's portal section (writeMachineConfigPortal), then the file checked
+   * again at once (its new stamp is this write's), which sends the report; one not written says why in the report.
+   */
+  private writePortalConfig(values: Record<string, unknown>, seq: number | undefined, retried = false) {
+    const why = writeMachineConfigPortal({ configFile: this.cfg.configFile, home: HOME, trust: this.mcTrust, values });
+    this.mcWriteError = why;
+    // A file changed since its check (an update's own write lands after the daemon's hello check): written once more when
+    // the check this starts trusts it, not ten minutes later at the portal's resend (w7002 re-review 3).
+    this.mcPendingWrite = why && !retried && /changed since its check/.test(why) ? { values, seq, at: Date.now() } : undefined;
+    if (!this.mcPendingWrite && seq !== undefined) this.mcPortalSeq = seq;
+    log(why ? `machine config (w7002): the portal's ${Object.keys(values).join(', ')} not written into the file: ${why}` : `machine config (w7002): wrote the portal's ${Object.keys(values).join(', ')} into the file`);
+    clearTimeout(this.mcTrustTimer);
+    this.mcTrustTimer = undefined;
+    this.mcTrustFailures = 0;
+    // A check already running reads the new stamp as a changed file and checks again after 5 seconds.
+    if (!this.mcTrustRunning) this.checkMachineConfigTrust();
+    if (why) {
+      const r = this.machineConfigReport(false);
+      if (r) this.send({ type: 'machine_config', machineConfig: r });
+    }
+  }
+
+  /**
+   * The portal's values a stale stamp refused, written once more after the next trusted check (writePortalConfig), within
+   * 2 minutes only: a later one may be older than a person's next change, which the portal sends again itself (w7002 review 3).
+   */
+  private mcPendingWrite?: { values: Record<string, unknown>; seq: number | undefined; at: number };
 
   /** w7002: the last trust check of the machine config file (machineConfigTrust), and whether one runs. */
   private mcTrust?: { held?: string; stamp: string };
@@ -3284,6 +3319,18 @@ export class Daemon {
       .catch((e) => log(`machine config (w7002): the trust check failed: ${(e as Error).message}`))
       .finally(() => {
         this.mcTrustRunning = false;
+        const pending = this.mcPendingWrite;
+        if (pending && Date.now() - pending.at > 2 * 60_000) {
+          this.mcPendingWrite = undefined;
+          if (pending.seq !== undefined) this.mcPortalSeq = pending.seq;
+          this.mcWriteError = 'the file changed since its check and was not trusted again within 2 minutes';
+          const r = this.machineConfigReport(false);
+          if (r) this.send({ type: 'machine_config', machineConfig: r });
+        } else if (pending && again === undefined && this.mcTrust && !this.mcTrust.held && !this.stopped) {
+          this.mcPendingWrite = undefined;
+          this.writePortalConfig(pending.values, pending.seq, true);
+          return;
+        }
         if (again !== undefined && !this.stopped) {
           this.mcTrustTimer = setTimeout(() => {
             this.mcTrustTimer = undefined;
@@ -6029,6 +6076,20 @@ export class Daemon {
 
   private onMessage(msg: ToDaemon) {
     switch (msg.type) {
+      case 'machine_config_portal': {
+        const values = sanitizePortalWrite(msg.values);
+        const seq = typeof msg.seq === 'number' && Number.isFinite(msg.seq) ? msg.seq : undefined;
+        if (values) this.writePortalConfig(values, seq);
+        else {
+          log('machine config (w7002): the portal\'s values were not written: none is a portal key within its bounds');
+          if (seq !== undefined) {
+            this.mcPortalSeq = seq;
+            const r = this.machineConfigReport(false);
+            if (r) this.send({ type: 'machine_config', machineConfig: r });
+          }
+        }
+        return;
+      }
       case 'outside_watch': {
         const file = outsideWatchFile(appDirOfConfig(this.cfg));
         try {
