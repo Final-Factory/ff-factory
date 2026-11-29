@@ -47,7 +47,7 @@ import { pathWithFirst, pinnedLfsDir, pinnedNode, placePinnedTools, toolsOnlyRoo
 import { leftoverAside, processesNaming, putOldInstallBack, setOldInstallAside } from './reinstallPosix.ts';
 import { helperDrift, helperDriftLine, helperHealSetting, readHealRecord, readHelperBaseline, unityEditors, type HelperHealSetting } from '../../machine/helperBaseline.ts';
 import { dropDaemonJsonBefore, keepDaemonJsonBefore, machineConfigOwnerProblem, readMachineConfigFile, readMachineConfigReport, writeMachineConfigFile } from '../../machine/machineConfig.ts';
-import { convergeDaemonConfig, machineConfigAfter, machineConfigMode, machineConfigPath, machineConfigUpdateLine, workerFenceOf, type MachineConfigConverge, type MachineConfigMode } from '../../shared/machineConfig.ts';
+import { convergeDaemonConfig, machineConfigAfter, machineConfigMode, parseMachineConfig, machineConfigPath, machineConfigUpdateLine, workerFenceOf, type MachineConfigConverge, type MachineConfigMode } from '../../shared/machineConfig.ts';
 import { NODE_GROUP, agentNodeDir, agentNodeExe, ensureAgentNode, ensureDaemonNode, firewallCheckScript, parseFirewallCheck } from '../../server/agentNode.ts';
 import { ensureDaemonPython } from '../../server/daemonPython.ts';
 import { ADMIN_PROBE_PS, aclArgs, adminFromProbe, authorizeIn, authorizedKeysFile, fetchPortalKey, hostnameFallback, keyBlob, parseKeyscan, registerSsh, revokeIn, tailnetNameOf, tailscaleCandidates } from './portalSsh.ts';
@@ -2302,7 +2302,7 @@ export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'pre
   }
   if (online) {
     // Only an install seen through writes the file (seeding one where there was none), as an update does.
-    if (mc) for (const line of machineConfigWrite(mc.file, mc.converge, JSON.parse(fs.readFileSync(path.join(l.daemon, 'daemon.json'), 'utf8')))) say(line);
+    if (mc) for (const line of await machineConfigWrite(mc.file, mc.converge, JSON.parse(fs.readFileSync(path.join(l.daemon, 'daemon.json'), 'utf8')))) say(line);
     await nightlyTaskCheck(l);
     summary(l, m);
     return true;
@@ -3119,7 +3119,7 @@ export async function update(root: string, f: UpdateFlags): Promise<boolean> {
   await helperBaselineReport(l, readManifest(l.root) ?? m, helperHealSetting(after.helperHeal));
   // Only an update seen through writes the file: one the put-back undoes leaves it as it was, with the daemon.json kept.
   if (ok) {
-    for (const line of machineConfigWrite(mc.file, mc.converge, after)) say(line);
+    for (const line of await machineConfigWrite(mc.file, mc.converge, after, { trustedSids: taskSid ? [taskSid] : [] })) say(line);
     dropDaemonJsonBefore(configFile);
   }
   machineConfigSay(l);
@@ -3301,11 +3301,26 @@ export function machineConfigBeforeLines(mc: { file: string; converge: MachineCo
 
 /**
  * After the update wrote daemon.json, an enforcing run writes the file from it (seeding one where there was none), so a
- * flag this run set is in the file and the next update keeps it. Held or warn: nothing is written. Exported for tests.
+ * flag this run set is in the file and the next update keeps it. Held or warn: nothing is written. The portal section is
+ * the daemon's to write (w7002 enforce): it is read again just before the write, so a person's portal change the restarted
+ * daemon wrote meanwhile is kept, never the one read before the restart (w7002 review P1-1). A file changed since is
+ * checked again first (another account may have written it); one that fails the check is not written. Exported for tests.
  */
-export function machineConfigWrite(file: string, c: MachineConfigConverge, after: Record<string, unknown>): string[] {
+export async function machineConfigWrite(file: string, c: MachineConfigConverge, after: Record<string, unknown>, o: { platform?: NodeJS.Platform; trustedSids?: string[]; ownerCheck?: (file: string) => Promise<string | undefined> } = {}): Promise<string[]> {
   if (c.mode !== 'enforce' || c.held || !c.base) return [];
-  const { config, secretOnly } = machineConfigAfter(c.base, after);
+  let base = c.base;
+  const now = readMachineConfigFile(file);
+  if (now.state === 'unreadable') return [`WARNING: machine config (w6949, enforce): ${file} was not written: it could not be read again before the write (${now.reason.split(/\r?\n/)[0]}).`];
+  if (now.state === 'read') {
+    const p = parseMachineConfig(now.text);
+    if (!('config' in p)) return [`WARNING: machine config (w6949, enforce): ${file} was not written: it changed during the update and does not read now (${p.error}).`];
+    if (JSON.stringify(p.config.portal ?? {}) !== JSON.stringify(base.portal ?? {})) {
+      const problem = await (o.ownerCheck ?? ((f: string) => machineConfigOwnerProblem(f, { platform: o.platform, trustedSids: o.trustedSids })))(file);
+      if (problem) return [`WARNING: machine config (w6949, enforce): ${file} was not written: it changed during the update and is not trusted now (${problem}).`];
+      base = { ...base, portal: p.config.portal };
+    }
+  }
+  const { config, secretOnly } = machineConfigAfter(base, after);
   try {
     writeMachineConfigFile(file, config);
   } catch (e) {

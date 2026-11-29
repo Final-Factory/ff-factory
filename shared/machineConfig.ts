@@ -797,15 +797,25 @@ export function portalConfigSync(file: Record<string, unknown>, portal: Record<s
     if (portal[k] === undefined) write[k] = null;
   }
   const plan = portalConfigPlan(view, portal, dropped);
-  for (const t of plan.toFile) if (PORTAL_WRITE_KEYS.includes(t.key) && !portalValueProblem(t.key, t.value)) write[t.key] = t.value;
+  // What the daemon would drop (sanitizePortalWrite) is never sent; cleanup's every-machine staleOutput stays out of the file
+  // (w7002 review P2-2, P2-3).
+  for (const t of plan.toFile) {
+    const v = t.key === 'cleanup' ? portalStoredValue('cleanup', t.value) : t.value;
+    if (PORTAL_WRITE_KEYS.includes(t.key) && v !== undefined && !portalValueProblem(t.key, v) && (JSON.stringify(v) ?? '').length <= 1000) write[t.key] = v;
+  }
+  // A portal value that cannot be written (a local machine's clean-up of none) is reported as drift, not as a pending write.
+  const pending = changed.filter((k) => k in write);
   const next: Record<string, unknown> = { ...(base ?? {}) };
   for (const k of PORTAL_WRITE_KEYS) {
     const took = plan.take.find((t) => t.key === k);
     if (took) next[k] = file[k];
     else if (file[k] !== undefined && samePortalValue(k, file[k], portal[k])) next[k] = file[k];
     else if (file[k] === undefined && portal[k] === undefined) delete next[k];
+    // A file value out of bounds with no agreement yet: the portal's is the agreement, so a person's later change to the key
+    // counts as the portal's move and overwrites the file (w7002 review P2-7).
+    else if (!(k in next) && portal[k] !== undefined && plan.refused.some((r) => r.key === k)) next[k] = portal[k];
   }
-  return { plan, write, changed, base: next };
+  return { plan, write, changed: pending, base: next };
 }
 
 /**
@@ -867,7 +877,8 @@ export function machineConfigLine(r: MachineConfigReport | undefined, portal: Re
     if (plan) parts.push(...portalConfigPlanParts(plan, !!synced));
     else if (r.mode === 'enforce' && r.held) parts.push(`the portal takes nothing from the file: ${r.held}`);
     if (synced?.changed.length) parts.push(`changed on the portal, so the file gets the portal's: ${synced.changed.join(', ')}`);
-    if (r.writeError) parts.push(`the daemon did not write the portal's values into the file: ${r.writeError}`);
+    // An old error with nothing left to write is past (w7002 review P2-5): the daemon keeps it until its next write.
+    if (r.writeError && (!synced || Object.keys(synced.write).length)) parts.push(`the daemon did not write the portal's values into the file: ${r.writeError}`);
   }
   if (r.unknown.length) parts.push(`daemon.json keys no config or install writes: ${r.unknown.join(', ')}`);
   if (outside.length) parts.push(`differs from its OS's machines outside the config: ${outside.join(', ')}`);

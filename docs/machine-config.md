@@ -33,7 +33,9 @@ possible"): what is not sizing here is the same code on every worker, on every O
       nothing.
 
    The portal's section (its record, NO_TIMED_RUNS/NO_PLAYERS, config.json's machines values) is the portal's to take
-   and the daemon's to write (w7002, "The portal's values" below), never the update's. The install test in `machine/machineConfigEnforce.test.ts` rebuilds a machine's daemon.json
+   and the daemon's to write (w7002, "The portal's values" below), never the update's: an update writes the daemon
+   section over the portal section as it reads just before that write, so a value the restarted daemon wrote meanwhile is
+   kept, and a file changed since the update's own read is checked again first and not written if it fails. The install test in `machine/machineConfigEnforce.test.ts` rebuilds a machine's daemon.json
    from its file: a bare daemon.json with only what the installer derives converges to the file's every key, and a second
    update changes nothing.
 
@@ -131,7 +133,11 @@ into the file (never a worker). Stages, as above:
    (machine/machineConfig.ts `writeMachineConfigPortal`), but only into a file its last trust check trusted, read at that
    check's stamp: a file changed since may be another account's, and the daemon's write would make it the daemon's own.
    Then it checks the file again at once and sends its report, which says why a write was not made (`writeError`). A write
-   the daemon did not make is sent again with the next report, at most every 10 minutes. The agreement moves only when a
+   the daemon did not make is sent again at its next hello, or 10 minutes after the last send while it stays connected.
+   Values taken into config.json (activityPause, cleanup) are sent to the daemon at once, as set_app_config sends them.
+   cleanup's every-machine staleOutput never goes into a file, and a portal value the file cannot hold (out of bounds, or
+   over 1000 characters) is reported as drift, not sent. A file value out of bounds with no agreement yet is refused, and
+   the portal's value becomes the agreement, so a person's later change overwrites it. The agreement moves only when a
    report shows both sides the same, so a change waits, kept in the record, until the file has it. `adoptLayout` and
    `leaveRoot` run on every hello before the pass, so the install's values are what the file is compared with, and a
    value they changed goes into the file as a portal change. `noSsh` stays the install's: the portal reflects whether the

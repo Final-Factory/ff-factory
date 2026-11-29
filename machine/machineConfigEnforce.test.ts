@@ -129,14 +129,14 @@ test('w6949: the file written after takes daemon.json as the update left it (a f
   assert.equal(out.holds.lothlaptop, 'x');
 });
 
-test('w6949 (CI test install): a machine is reproduced from its config: a bare daemon.json converges to the file\'s every key', () => {
+test('w6949 (CI test install): a machine is reproduced from its config: a bare daemon.json converges to the file\'s every key', async () => {
   const dir = tmp('repro');
   try {
     const file = path.join(dir, 'cfg', 'machine.json');
     // The machine as it is: its daemon.json, seeded into a file, as the first enforcing update does.
     const live = { ...fenced, sandboxIdleStopMinutes: 5, freezeWatch: 6, longRuns: 3, workerCaps: 'enforce', slotFence: 'warn', helperHeal: 'warn' };
     const first = convergeDaemonConfig({ daemon: live, id: 'm5', platform: 'linux', read: readMachineConfigFile(file) });
-    assert.deepEqual(machineConfigWrite(file, first, live).length, 1);
+    assert.deepEqual((await machineConfigWrite(file, first, live)).length, 1);
     assert.equal(readMachineConfigFile(file).state, 'read');
     // A fresh install of the same machine: only what the installer derives, the fence and the switch.
     const fresh = { id: 'm5', portalUrl: 'https://p', writeLock: true, machineConfig: 'enforce' };
@@ -197,17 +197,41 @@ test('w6949: on Windows, a file a fenced worker could write (a Low label) is hel
   }
 });
 
-test('w6949: a write that fails is said, and leaves daemon.json alone; warn and held write nothing', () => {
+test('w6949: a write that fails is said, and leaves daemon.json alone; warn and held write nothing', async () => {
   const dir = tmp('write');
   try {
     const blocker = path.join(dir, 'not-a-folder');
     fs.writeFileSync(blocker, 'x');
     const c = convergeDaemonConfig({ daemon: fenced, id: 'm5', platform: 'linux', read: { state: 'missing' } });
-    const lines = machineConfigWrite(path.join(blocker, 'machine.json'), c, fenced);
+    const lines = await machineConfigWrite(path.join(blocker, 'machine.json'), c, fenced);
     assert.match(lines[0], /^WARNING: .* was not written/);
-    assert.deepEqual(machineConfigWrite(path.join(dir, 'a.json'), { ...c, mode: 'warn' }, fenced), []);
-    assert.deepEqual(machineConfigWrite(path.join(dir, 'b.json'), { ...c, held: 'x' }, fenced), []);
+    assert.deepEqual(await machineConfigWrite(path.join(dir, 'a.json'), { ...c, mode: 'warn' }, fenced), []);
+    assert.deepEqual(await machineConfigWrite(path.join(dir, 'b.json'), { ...c, held: 'x' }, fenced), []);
     assert.equal(fs.existsSync(path.join(dir, 'a.json')) || fs.existsSync(path.join(dir, 'b.json')), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('w7002 review P1-1: the update keeps the portal section the restarted daemon wrote, and writes no file changed by another account', async () => {
+  const dir = tmp('portal-kept');
+  try {
+    const file = path.join(dir, 'machine.json');
+    writeMachineConfigFile(file, seedMachineConfig({ id: 'm5', daemon: fenced, portal: { maxUnity: 3 } }));
+    const c = convergeDaemonConfig({ daemon: fenced, id: 'm5', platform: 'linux', read: readMachineConfigFile(file) });
+    assert.equal(c.held, undefined);
+    // While the update waits for the portal, the daemon writes a person's change into the portal section.
+    const mid = JSON.parse(fs.readFileSync(file, 'utf8')) as MachineConfig;
+    writeMachineConfigFile(file, { ...mid, portal: { maxUnity: 1 } });
+    assert.equal((await machineConfigWrite(file, c, { ...fenced, longRuns: 4 }, { ownerCheck: async () => undefined })).length, 1);
+    const after = JSON.parse(fs.readFileSync(file, 'utf8')) as MachineConfig;
+    assert.deepEqual(after.portal, { maxUnity: 1 }, "the daemon's write is kept");
+    assert.equal(after.daemon.longRuns, 4, 'the daemon section is the update\'s');
+    // Changed by an account the check does not trust: not written at all.
+    writeMachineConfigFile(file, { ...after, portal: { maxUnity: 2 } });
+    const lines = await machineConfigWrite(file, c, { ...fenced, longRuns: 5 }, { ownerCheck: async () => 'owned by someone else' });
+    assert.match(lines[0], /^WARNING: .*not trusted now \(owned by someone else\)/);
+    assert.equal((JSON.parse(fs.readFileSync(file, 'utf8')) as MachineConfig).daemon.longRuns, 4);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -349,7 +373,7 @@ test('w7001 (CI test install): a fresh install into a folder holding only a mach
     assert.equal(fresh.machineConfig, 'enforce');
     assert.ok(!('token' in fresh), 'no secret goes in');
     // The install writes the file back from what it wrote, as an update does.
-    machineConfigWrite(mc.file, mc.converge, fresh);
+    await machineConfigWrite(mc.file, mc.converge, fresh);
     // An update of that daemon.json converges to the very same daemon.json.
     const upd = await machineConfigBefore(fresh, {}, 'm5', { file: mc.file });
     assert.equal(upd.converge.held, undefined);

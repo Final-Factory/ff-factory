@@ -726,6 +726,8 @@ export class MachineManager {
   setMachineAppConfig?: (id: string, key: 'personPlay' | 'activityPause' | 'cleanup', value: Record<string, unknown>) => void;
   /** w7002: each machine's last write sent to its file, so one its daemon did not make is sent again at most every 10 minutes. */
   private mcWrites = new Map<string, { json: string; at: number }>();
+  /** w7002 review P2-1: a write not yet in the file is sent again after its 10 minutes while the machine stays connected. */
+  private mcRetry = new Map<string, NodeJS.Timeout>();
   /** w7002: each enforcing machine's last pass (portalConfigSync), for list_machines. */
   readonly mcSyncs = new Map<string, PortalConfigSync>();
 
@@ -751,6 +753,13 @@ export class MachineManager {
       } else if (home === 'appConfig') {
         try {
           this.setMachineAppConfig?.(m.id, t.key as 'personPlay' | 'activityPause' | 'cleanup', t.to as Record<string, unknown>);
+          // The daemon runs by them: sent now, as set_app_config sends them, not at its next connect (w7002 review P1-2).
+          // personPlay goes with its bench priorities every minute.
+          if (t.key === 'activityPause') this.pushActivityConfig(m.id);
+          if (t.key === 'cleanup') {
+            const c = this.cleanupFor?.(m.id);
+            if (c) this.post(m.id, { type: 'cleanup_config', config: c }, false);
+          }
         } catch (e) {
           // Not taken: the agreement stays where it was, so the next report tries again.
           console.log(`machine config (w7002): ${m.id}'s ${t.key} from its file was not set: ${(e as Error).message}`);
@@ -766,10 +775,18 @@ export class MachineManager {
     const json = JSON.stringify(s.write);
     if (json === '{}') this.mcWrites.delete(m.id);
     const last = this.mcWrites.get(m.id);
-    if (json !== '{}' && (last?.json !== json || Date.now() - last.at > 10 * 60_000) && this.links.has(m.id)) {
+    const due = last && last.json === json ? last.at + 10 * 60_000 - Date.now() : 0;
+    if (json !== '{}' && due <= 0 && this.links.has(m.id)) {
       this.mcWrites.set(m.id, { json, at: Date.now() });
       this.post(m.id, { type: 'machine_config_portal', values: s.write }, false);
       console.log(`machine config (w7002): ${m.id}'s file gets the portal's ${Object.keys(s.write).join(', ')}`);
+    } else if (json !== '{}' && this.links.has(m.id) && !this.mcRetry.has(m.id)) {
+      const timer = setTimeout(() => {
+        this.mcRetry.delete(m.id);
+        this.machineConfigChanged(m.id);
+      }, due + 1000);
+      timer.unref?.();
+      this.mcRetry.set(m.id, timer);
     }
     return repool;
   }
@@ -2782,6 +2799,10 @@ export class MachineManager {
 
   private detach(id: string) {
     this.links.delete(id);
+    // w7002: a write sent on this link may be lost with it; the next hello sends it again.
+    this.mcWrites.delete(id);
+    clearTimeout(this.mcRetry.get(id));
+    this.mcRetry.delete(id);
     this.census.forget(id);
     this.hellos.delete(id);
     this.voices.delete(id);

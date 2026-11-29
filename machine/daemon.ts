@@ -5980,6 +5980,7 @@ export class Daemon {
       case 'machine_config_portal': {
         const values = sanitizePortalWrite(msg.values);
         if (values) this.writePortalConfig(values);
+        else log('machine config (w7002): the portal\'s values were not written: none is a portal key within its bounds');
         return;
       }
       case 'outside_watch': {

@@ -202,8 +202,8 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // with no rescue, journalled at "warn"), and an older portal never sends it. Its optional `branch` (the w7016 review, H1) came
 // before any daemon ran it.
 // w7002 enforce (no bump): `machine_config_portal` { values } to the daemon (the portal's values for its machine config
-// file's portal section); an older daemon drops it (no default case), and the portal then keeps its values and reports the
-// drift. The report's optional `writeError` is dropped by an older portal's sanitizer.
+// file's portal section); an older daemon drops it (no default case): the portal still takes the file's values, and a person's
+// change stays in its record, shown as not yet in the file. The report's optional `writeError` is dropped by an older portal's sanitizer.
 const DECIDED = { protocol: 9, fingerprint: 'b11d179af192c8ad' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */

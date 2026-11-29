@@ -284,6 +284,18 @@ test('w7002 enforce: the file wins where only it changed, a person\'s portal cha
   // Once the file says it, the two agree again and nothing is written.
   const done = portalConfigSync({ ...agreed, maxUnity: 4 }, { ...agreed, maxUnity: 4 }, agreed);
   assert.deepEqual([done.plan.take, done.write, done.base.maxUnity], [[], {}, 4]);
+  // Review P2-3: cleanup's every-machine staleOutput never goes into one machine's file.
+  const stale = { everyMinutes: 60, softFreeGB: 50 };
+  assert.deepEqual(portalConfigSync({}, { cleanup: { ...stale, staleOutput: { mode: 'warn' } } }, undefined).write, { cleanup: stale });
+  // P2-4: a portal value the file cannot hold (a local machine's clean-up of none) is no pending write.
+  const local = portalConfigSync({ cleanup: stale }, { cleanup: { everyMinutes: 0, softFreeGB: 0 } }, { cleanup: stale });
+  assert.deepEqual([local.changed, local.write], [[], {}]);
+  // P2-2: nothing the daemon would drop for its length is sent.
+  assert.deepEqual(portalConfigSync({}, { protectedPaths: Array.from({ length: 60 }, (_, i) => `C:/some/long/folder/name/${i}`) }, undefined).write, {});
+  // P2-7: an out-of-bounds file value is refused, the portal's becomes the agreement, and a person's later change overwrites it.
+  const refused = portalConfigSync({ maxSandboxes: 999 }, { maxSandboxes: 6 }, undefined);
+  assert.deepEqual([refused.plan.refused.map((r) => r.key), refused.write, refused.base.maxSandboxes], [['maxSandboxes'], {}, 6]);
+  assert.deepEqual(portalConfigSync({ maxSandboxes: 999 }, { maxSandboxes: 5 }, refused.base).write, { maxSandboxes: 5 });
 });
 
 test('w7002 enforce: the daemon writes only known portal keys within bounds', () => {
@@ -334,12 +346,15 @@ test('w7002 enforce: an enforcing machine gets its portal values from its file, 
   const sent: unknown[] = [];
   (machines as unknown as { links: Map<string, unknown> }).links.set('pc', { ws: { send: (s: string) => sent.push(JSON.parse(s)) } });
   const appConfig: unknown[] = [];
-  const play: Record<string, { enabled: boolean; graceMinutes: number }> = {};
+  const app: Record<string, Record<string, unknown>> = { personPlay: { enabled: false, graceMinutes: 10 }, activityPause: { enabled: false, idleMinutes: 15 }, cleanup: { everyMinutes: 60, softFreeGB: 50, staleOutput: { mode: 'warn' } } };
   machines.setMachineAppConfig = (id, key, value) => {
     appConfig.push([id, key, value]);
-    play[id] = value as { enabled: boolean; graceMinutes: number };
+    app[key] = { ...app[key], ...value };
   };
-  machines.personPlayFor = (id) => play[id] ?? { enabled: false, graceMinutes: 10 };
+  machines.personPlayFor = () => app.personPlay as { enabled: boolean; graceMinutes: number };
+  machines.activityFor = () => app.activityPause as { enabled: boolean; idleMinutes: number };
+  machines.cleanupFor = () => app.cleanup as { everyMinutes: number; softFreeGB: number };
+  const file = { maxSandboxes: 4, maxAgentsPerSandbox: 2, noTimedRuns: '', personPlay: { enabled: true, graceMinutes: 5 }, activityPause: { enabled: true, idleMinutes: 20 }, cleanup: { everyMinutes: 120, softFreeGB: 50 } };
   store.putMachine({ id: 'pc', name: 'pc', platform: 'win32', root: 'V:/ffw', sessionIds: [], sandboxes: [], maxSandboxes: 4, maxUnity: 3, maxAgentsPerSandbox: 2, noTimedRuns: 'Ben uses it', info: { machineConfig: { path: 'p', state: 'ok', daemon: [], unknown: [], mode: 'enforce', held: 'not checked yet' } } } as unknown as Machine);
   const send = (msg: unknown) => (machines as unknown as { onMessage(id: string, msg: unknown): void }).onMessage('pc', msg);
   const report = (portal: Record<string, unknown>, extra: Record<string, unknown> = {}) => ({ type: 'machine_config', machineConfig: { path: 'p', state: 'ok', daemon: [], unknown: [], portal, holds: {}, mode: 'enforce', ...extra } });
@@ -348,11 +363,16 @@ test('w7002 enforce: an enforcing machine gets its portal values from its file, 
   assert.equal(store.machines.get('pc')!.maxUnity, 3);
   assert.deepEqual(sent, []);
   // Trusted: the portal takes the file's values within its bounds, and the file gets what it leaves out.
-  send(report({ maxSandboxes: 4, maxUnity: 2, maxAgentsPerSandbox: 2, noTimedRuns: '', personPlay: { enabled: true, graceMinutes: 5 } }, { trusted: true }));
+  send(report({ ...file, maxUnity: 2 }, { trusted: true }));
   const m = store.machines.get('pc')!;
   assert.equal(m.maxUnity, 2, 'taken from the file');
   assert.equal(m.noTimedRuns, '', 'a blank reason clears it');
-  assert.deepEqual(appConfig, [['pc', 'personPlay', { enabled: true, graceMinutes: 5 }]]);
+  assert.deepEqual(appConfig, [['pc', 'personPlay', { enabled: true, graceMinutes: 5 }], ['pc', 'activityPause', { enabled: true, idleMinutes: 20 }], ['pc', 'cleanup', { everyMinutes: 120, softFreeGB: 50 }]]);
+  // The daemon runs by them, so it gets them now, not at its next connect (w7002 review P1-2).
+  assert.deepEqual(sent.filter((x) => ['activity_config', 'cleanup_config'].includes((x as { type: string }).type)), [
+    { type: 'activity_config', config: { enabled: true, idleMinutes: 20 } },
+    { type: 'cleanup_config', config: { everyMinutes: 120, softFreeGB: 50, staleOutput: { mode: 'warn' } } },
+  ]);
   assert.equal(machineConfigLine(m.info!.machineConfig, machines.configValuesOf(m), {}, [], machines.mcSyncs.get('pc'))?.includes('the portal took from the file: maxUnity 3 -> 2'), true);
   const writes = () => sent.filter((x) => (x as { type: string }).type === 'machine_config_portal');
   assert.deepEqual(writes(), [], 'the file holds every value the portal has');
@@ -361,13 +381,13 @@ test('w7002 enforce: an enforcing machine gets its portal values from its file, 
   assert.equal(store.machines.get('pc')!.maxUnity, 1, "the person's value stays");
   assert.deepEqual(writes(), [{ type: 'machine_config_portal', values: { maxUnity: 1 } }]);
   // The file's report still says 2 until the daemon wrote it: the portal keeps the person's 1 and does not resend at once.
-  send(report({ maxSandboxes: 4, maxUnity: 2, maxAgentsPerSandbox: 2, noTimedRuns: '', personPlay: { enabled: true, graceMinutes: 5 } }, { trusted: true }));
+  send(report({ ...file, maxUnity: 2 }, { trusted: true }));
   assert.equal(store.machines.get('pc')!.maxUnity, 1);
   assert.equal(writes().length, 1);
   // Written: they agree, and a later change in the file alone is taken again.
-  send(report({ maxSandboxes: 4, maxUnity: 1, maxAgentsPerSandbox: 2, noTimedRuns: '', personPlay: { enabled: true, graceMinutes: 5 } }, { trusted: true }));
+  send(report({ ...file, maxUnity: 1 }, { trusted: true }));
   assert.equal(store.machines.get('pc')!.machineConfigBase?.maxUnity, 1);
-  send(report({ maxSandboxes: 4, maxUnity: 2, maxAgentsPerSandbox: 2, noTimedRuns: '', personPlay: { enabled: true, graceMinutes: 5 } }, { trusted: true }));
+  send(report({ ...file, maxUnity: 2 }, { trusted: true }));
   assert.equal(store.machines.get('pc')!.maxUnity, 2);
   // A warn machine is only reported, as before.
   send(report({ maxSandboxes: 4, maxUnity: 3 }, { mode: 'warn' }));
