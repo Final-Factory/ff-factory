@@ -19,6 +19,9 @@ function holdTheLoopFor(ms: number): number {
 
 type After = { after: (fn: () => void) => void };
 
+/** When a frozen line says the main loop last beat. */
+const lastBeat = (l: string) => Date.parse(/its last beat ([^,)]+)/.exec(l)?.[1] ?? '');
+
 // w6835: every folder here is removed after its test (tmpDir with t), also when the test fails; the test's own finally
 // closes the log first. A full Windows run with a fresh TEMP had left freeze-watch-* twice and freeze-exit-* once.
 function outFile(t: After): { file: string; fd: number } {
@@ -48,7 +51,10 @@ test('a frozen loop is logged while it is frozen, with the main thread\'s stack,
     const held = Date.now() - t0;
     await sleep(300); // the stack exchange's last messages
     const lines = fs.readFileSync(file, 'utf8').trim().split('\n');
-    const frozen = lines.filter((l) => / event loop: frozen for \d+ s so far /.test(l));
+    // w6888: only the lines of this freeze, the ones whose last beat came before the busy wait ended. On a loaded BEAST
+    // (w6885's run B) the test process itself froze again for over 1 s in the sleep after it (its read came 1 s late),
+    // and the watch rightly logged that second freeze as its own, with a beat after this one as its last.
+    const frozen = lines.filter((l) => / event loop: frozen for \d+ s so far /.test(l) && lastBeat(l) < t0 + held);
     assert.equal(frozen.length, 1, `one line per freeze while repeatMs has not passed: ${lines.join(' | ')}`);
     assert.match(frozen[0], /the daemon answers nothing; the freeze watch only logs \(w6555\)/);
     const stack = lines.find((l) => l.includes("the daemon's main thread is in "));
@@ -71,9 +77,12 @@ test('a freeze that goes on is said again every repeatMs; a loop that beats says
   try {
     await sleep(900); // beating (a loaded test machine's loop stalls up to about 1 s; the threshold is above it): nothing
     assert.equal(fs.readFileSync(file, 'utf8'), '');
+    const t0 = Date.now();
     holdTheLoopFor(4000);
+    const held = Date.now() - t0;
     await sleep(300);
-    const frozen = fs.readFileSync(file, 'utf8').split('\n').filter((l) => l.includes('event loop: frozen for'));
+    // w6888: this freeze's lines only (their last beat came before the busy wait ended), as in the test above.
+    const frozen = fs.readFileSync(file, 'utf8').split('\n').filter((l) => l.includes('event loop: frozen for') && lastBeat(l) < t0 + held);
     assert.ok(frozen.length >= 2 && frozen.length <= 3, `2-3 lines in a 4 s freeze, from 1.5 s, 1.2 s apart: ${frozen.join(' | ')}`);
   } finally {
     w.stop();
