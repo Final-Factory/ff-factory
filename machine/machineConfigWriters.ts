@@ -103,7 +103,7 @@ export function windowsWritersProblem(out: string, trustedSids: string[] = []): 
       const inh = rest[3] === 'True' || rest[3] === 'False';
       const [type, mask, propagation] = rest;
       const [sid, ...name] = rest.slice(inh ? 4 : 3);
-      const inherited = rest[3] === 'True' ? ' (inherited from the folder above, which icacls /reset keeps)' : '';
+      const inherited = rest[3] === 'True' ? ` (inherited from the folder above${what === 'its folder' ? ' it' : ''}, which icacls /reset keeps)` : '';
       // An inherit-only rule (propagation bit 2) is for what the folder holds, never the folder itself.
       if (type !== 'Allow' || Number(propagation) & 2) continue;
       if (trusted.has(sid) || (OWNER_SIDS.includes(sid) && ownerTrusted)) continue;
@@ -169,13 +169,12 @@ export function linuxWriters(what: string, getfacl: string | undefined, st: { ui
 /**
  * Who but the file's owner, an administrator or SYSTEM (Windows) or this user or root (macOS, Linux) can write the
  * machine config file or replace it: one clause each, or undefined for nobody. A check that could not run begins with
- * WRITERS_UNREAD. `trustedSids`: the daemon task's user, for an elevated update. No file (or no folder): undefined, as
- * there is nothing to write into anyone's values (w7141, w7142: m5 and biscuit have none yet).
+ * WRITERS_UNREAD. `trustedSids`: the daemon task's user, for an elevated update. A file that is not there is WRITERS_UNREAD
+ * too (ENOENT): the callers check only a file they read, so one gone by the check fails closed (w7145 P1).
  */
 export async function machineConfigWriters(file: string, o: { platform?: NodeJS.Platform; trustedSids?: string[] } = {}): Promise<string | undefined> {
   const platform = o.platform ?? process.platform;
   const dir = path.dirname(file);
-  if (!fs.existsSync(file)) return undefined;
   try {
     if (platform === 'win32') {
       // Windows PowerShell 5.1 started from PowerShell 7 fails to load Get-Acl's module with pwsh's PSModulePath (w7001).
@@ -216,6 +215,12 @@ export async function machineConfigWriters(file: string, o: { platform?: NodeJS.
  */
 export async function repairMachineConfigWriters(file: string, o: { platform?: NodeJS.Platform; trustedSids?: string[] } = {}): Promise<string[]> {
   const platform = o.platform ?? process.platform;
+  // No file (m5 and biscuit have none yet, w7141, w7142): nothing to repair. Only ENOENT: any other stat error is said.
+  try {
+    fs.statSync(file);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return [];
+  }
   const before = await machineConfigWriters(file, o);
   if (!before || before.startsWith(WRITERS_UNREAD)) return before ? [`WARNING: machine config (w7076): ${file}: ${before}; its permissions were left as they are.`] : [];
   const out: string[] = [];

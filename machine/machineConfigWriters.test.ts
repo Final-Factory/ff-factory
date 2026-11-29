@@ -309,12 +309,13 @@ test('w7076 (review w7097 P3 #2): a writers check that could not run is said as 
 
 // ---------------------------------------------------------------- w7076 probe follow-ups (w7140, w7141, w7142)
 
-test('w7076 probes: a missing file names no writers, and enforce never holds a machine for having none yet', async () => {
+test('w7076 probes: a missing file is not repaired, and enforce never holds a machine for having none yet', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'w7076-missing-'));
   try {
     // As on m5 and biscuit: no file, and on m5 no folder either. The real check runs, no stub.
     for (const file of [path.join(dir, 'machine.json'), path.join(dir, 'FinalFactory', 'machine.json')]) {
-      assert.equal(await machineConfigWriters(file), undefined, `${file}: no file, nobody to name`);
+      // Asked directly, the check fails closed (w7145 P1): its callers never ask it about a file they did not read.
+      assert.ok((await machineConfigWriters(file))?.startsWith(WRITERS_UNREAD), `${file}: could not be read`);
       assert.deepEqual(await repairMachineConfigWriters(file), [], 'nothing to repair');
       const fence = workerFenceOf(process.platform);
       const daemon = { id: 'm5', machineConfig: 'enforce', machineConfigWriters: 'enforce', [fence.key]: fence.want };
@@ -344,4 +345,34 @@ test('w7076 probes: Linux says the real mode when an ACL is there (biscuit: 666 
   const st = { uid: 1000, gid: 1000, mode: 0o100666 };
   assert.deepEqual(linuxWriters('the file', 'user::rw-\nuser:1001:rw-\ngroup::rw-\nmask::rw-\nother::rw-\n', st, 1000),
     ['everyone can write the file (mode 666)', 'user 1001 can write the file (its ACL)', 'group gid 1000 can write the file (its ACL)']);
+});
+
+test('w7076 probes (w7145 P1): a file read and then gone by the writers check is held under enforce, by the daemon and the update', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'w7076-gone-'));
+  try {
+    const fence = workerFenceOf(process.platform);
+    const daemon = { id: 'm5', machineConfig: 'enforce', machineConfigWriters: 'enforce', [fence.key]: fence.want };
+    // The real check, run after the file was moved away (someone who can write the folder, between the read and the check).
+    const gone = (file: string) => async () => {
+      fs.rmSync(file);
+      return machineConfigWriters(file);
+    };
+    const f1 = fileOf(dir, { sandboxIdleStopMinutes: 4 });
+    const t = await machineConfigTrust({ daemon, id: 'm5', home: dir, file: f1, ownerCheck: async () => undefined, writersCheck: gone(f1) });
+    assert.match(t.held ?? '', /^who else can write the file could not be read \(w7076\)/, 'the daemon holds it');
+    assert.equal(t.retry, true);
+    const f2 = fileOf(dir, { sandboxIdleStopMinutes: 4 });
+    // The owner check passes, as it would for the real file put back before it.
+    const u = await machineConfigBefore(daemon, { machineConfig: 'enforce', machineConfigWriters: 'enforce' }, 'm5', { file: f2, ownerCheck: async () => undefined, writersCheck: gone(f2) });
+    assert.match(u.converge.held ?? '', /could not be read \(w7076\)/, 'the update holds it');
+    assert.equal(u.converge.daemon.sandboxIdleStopMinutes, undefined, 'and takes none of its values');
+    assert.equal(u.repaired, undefined, 'an unread answer is not repaired');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('w7076 probes (w7145 P3): a folder\'s own inherited grant says the folder above it', () => {
+  const out = ['obj dir', 'owner S-1-5-32-544', 'label ok', 'ace Allow 1245631 0 True S-1-5-11 NT AUTHORITY\\Authenticated Users', 'obj file', `owner ${me}`, 'label ok', `me ${me}`, 'end'].join('\n');
+  assert.match(windowsWritersProblem(out) ?? '', / on its folder \(inherited from the folder above it, which icacls \/reset keeps\)$/);
 });
