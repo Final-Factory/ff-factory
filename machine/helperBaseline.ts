@@ -4,7 +4,8 @@
 // move or a hand-made rule all leave root.json and the machine apart; this reads the machine. Read only and unelevated
 // (Medium integrity reads Windows Firewall; a Low-integrity worker sees no rules, w6665), so the daemon's hello
 // (machine/baseline.ts) and every update and tools run (scripts/worker/worker.ts) can say where a machine is off it.
-// Warn only: nothing here changes a rule, a file or a key. The heal, one elevated prompt, is a later stage (helperHeal on).
+// Read only: nothing here changes a rule, a file or a key. The heal (helperHeal on, the default) is the installer's: an
+// update that finds drift makes the helpers again in its one elevated prompt (scripts/worker/worker.ts, helperAsks.ts).
 
 import fs from 'node:fs';
 import os from 'node:os';
@@ -12,12 +13,39 @@ import path from 'node:path';
 import { agentNodeExe, firewallCheckScript, parseFirewallCheck } from '../server/agentNode.ts';
 import { ffuServerExes } from './ffuSlots.ts';
 
-/** daemon.json `helperHeal` (`machine_update helper_heal`): off says nothing, warn (unset) reports, on is the heal (not built yet: runs as warn). */
+/**
+ * daemon.json `helperHeal` (`machine_update helper_heal`): on (unset) is the heal, an update that finds the machine off
+ * the baseline makes the helpers again in one administrator prompt (lothsahn, w6913: "One admin prompt that fixes
+ * everything; if declined, don't ask again until something new is missing"); warn only reports; off says nothing.
+ */
 export type HelperHealSetting = 'off' | 'warn' | 'on';
 
-/** daemon.json `helperHeal` as a setting: "off" and "on" are kept; anything else (unset included) is "warn". */
+/**
+ * daemon.json `helperHeal` as a setting: unset or "on" is "on"; "off" is kept; any other value (a typo such as "Warn")
+ * is "warn", so a setting nobody meant never turns the heal on (w6913 seventh review, the lockout rule).
+ */
 export function helperHealSetting(v: unknown): HelperHealSetting {
-  return v === 'off' || v === 'on' ? v : 'warn';
+  if (v === undefined || v === null || v === 'on') return 'on';
+  return v === 'off' ? 'off' : 'warn';
+}
+
+/**
+ * The heal's record of a declined or failed prompt (w6913): `<root>/helper-heal.json`, `{ at, why, items }`, items the
+ * drift it asked to fix (helperDrift's words). Written by the installer only (scripts/worker/helperAsks.ts); the daemon
+ * reads it for the machine's card.
+ */
+export const healRecordFile = (root: string) => path.join(root, 'helper-heal.json');
+export type HealRecord = { at: string; why: string; items: string[] };
+
+/** The heal's record, or undefined when there is none or it cannot be read. */
+export function readHealRecord(root: string, read: (f: string) => string = (f) => fs.readFileSync(f, 'utf8')): HealRecord | undefined {
+  try {
+    const j = JSON.parse(read(healRecordFile(root)).replace(/^\uFEFF/, '')) as Partial<HealRecord> | null;
+    if (!j || typeof j.at !== 'string') return undefined;
+    return { at: j.at, why: typeof j.why === 'string' ? j.why : '', items: Array.isArray(j.items) ? j.items.filter((x): x is string => typeof x === 'string') : [] };
+  } catch {
+    return undefined;
+  }
 }
 
 /** Windows' slot config (firewall.ps1 `$Config`), which player_slots.py and the game read for the slot root. */
@@ -71,7 +99,9 @@ export function parseHelperBaseline(out: string): HelperRead | undefined {
   const lines = out.replace(/\r/g, '').split('\n').map((l) => l.trim());
   const s = /^sshd (\S+)/m.exec(lines.join('\n'));
   const ok = lines.filter((l) => l.startsWith('ok ')).map((l) => l.slice(3));
-  return { sshd: s ? s[1] !== 'none' : undefined, ok, missing: seen.missing, wide: seen.wide, addressesRead: seen.from.filter((f) => !/ unread: /.test(f)), addressesFailed: seen.from.filter((f) => / unread: /.test(f)), stale: seen.stale };
+  // Only a running service counts (w6913 review): the installer's own test is that an sshd answers (worker.ts sshdAnswers),
+  // and a stopped one (OpenSSH Server installed and left Manual) gets no key, so judging it "missing" would ask every update.
+  return { sshd: s ? s[1] === 'Running' : undefined, ok, missing: seen.missing, wide: seen.wide, addressesRead: seen.from.filter((f) => !/ unread: /.test(f)), addressesFailed: seen.from.filter((f) => / unread: /.test(f)), stale: seen.stale };
 }
 
 /** The slot config as the machine has it: ok when it points at this root's players folder with this many pairs. */
@@ -104,14 +134,21 @@ export function helperFlags(p: HelperPrograms, read: HelperRead | undefined, key
   const addrFailed = (e: string) => !!read && read.addressesFailed.some((f) => f.toLowerCase().startsWith(`${e.toLowerCase()} `));
   const of = (list: string[], narrow = false) => {
     if (!read) return 'unread';
-    const off = list.filter((e) => has(read.missing, e)).length;
-    if (off) return `missing ${off} of ${list.length}`;
+    // An open or unread address-checked rule (the tailnet's, or the tailnet's and the home network's) is said before a
+    // missing one beside it (w6913 fifth review): helper_heal warn's hold reads these words, and a rebuild for the missing
+    // one would narrow the open one.
     const wide = narrow ? list.filter((e) => has(read.wide, e) && !addrFailed(e)).length : 0;
     if (wide) return `any address ${wide} of ${list.length}`;
+    const failed = narrow ? list.filter((e) => addrFailed(e)).length : 0;
+    if (failed) return `unread ${failed} of ${list.length}`;
+    const off = list.filter((e) => has(read.missing, e)).length;
+    if (off) return `missing ${off} of ${list.length}`;
     const unread = list.filter((e) => !has(read.ok, e) || (narrow && !narrowRead(e))).length;
     return unread ? `unread ${unread} of ${list.length}` : 'ok';
   };
-  const node = !read ? 'unread' : has(read.missing, p.node) ? 'missing' : addrFailed(p.node) ? 'unread' : has(read.wide, p.node) ? 'any address' : has(read.ok, p.node) && narrowRead(p.node) ? 'tailnet' : 'unread';
+  // The same order for the node: an allow rule from any address (an "allow access" prompt's) beside a Block reads wide
+  // and missing at once, and it is the wide one a rebuild would narrow.
+  const node = !read ? 'unread' : addrFailed(p.node) ? 'unread' : has(read.wide, p.node) ? 'any address' : has(read.missing, p.node) ? 'missing' : has(read.ok, p.node) && narrowRead(p.node) ? 'tailnet' : 'unread';
   return {
     'install.nodeRule': node,
     'install.slotRules': of(p.slots, true),
@@ -138,14 +175,14 @@ export function helperDrift(flags: Record<string, string>): string[] {
 }
 
 /**
- * The update's and tools run's line (warn stage): undefined when nothing is off or helperHeal is off. Says what the heal
- * would do, so a person reading the log knows nothing was changed.
+ * The update's and tools run's line: undefined when nothing is off or helperHeal is off. `after` says what this run did
+ * about it (the heal's outcome); without one, nothing was changed.
  */
-export function helperDriftLine(drift: string[], heal: HelperHealSetting): string | undefined {
+export function helperDriftLine(drift: string[], heal: HelperHealSetting, after?: string): string | undefined {
   if (heal === 'off' || !drift.length) return undefined;
-  const on = heal === 'on' ? 'helper_heal on asked, but the heal is not built yet, so this runs as warn; ' : '';
   const what = drift.every((d) => / unread/.test(d)) ? 'could not read what the installer gives every Windows worker' : 'this machine is off what the installer gives every Windows worker';
-  return `WARNING: helper baseline (w6913, warn only): ${what}: ${drift.join(', ')}. ${on}Nothing was changed; the heal (one elevated prompt) is a later stage. Silence: machine_update helper_heal off.`;
+  const did = after ?? (heal === 'warn' ? 'Nothing was changed (helper_heal warn; machine_update helper_heal on heals it at the next update).' : 'Nothing was changed here; the next update heals it.');
+  return `WARNING: helper baseline (w6913): ${what}: ${drift.join(', ')}. ${did} Silence: machine_update helper_heal off.`;
 }
 
 /** The list_machines line (w6913): "helpers off the baseline: nodeRule any address, ..." for a Windows machine, else undefined. */
@@ -156,7 +193,10 @@ export function helperBaselineLine(platform: string | undefined, flags: Record<s
   if (flags?.['install.helpers'] === 'pending') return 'helpers not read yet (w6913): the firewall read outlasted the hello; the next hello brings it';
   if (!flags?.['install.nodeRule']) return undefined;
   const drift = helperDrift(flags);
-  return drift.length ? `helpers off the baseline (w6913, warn only): ${drift.join(', ')}` : undefined;
+  if (!drift.length) return undefined;
+  // lothsahn (w6913): "if declined, don't ask again until something new is missing"; the card keeps saying so.
+  const declined = flags['install.healDeclined'];
+  return `helpers off the baseline (w6913): ${drift.join(', ')}${declined ? `; the heal's administrator step was declined, failed or left this off on ${declined}, and it asks again only when something new is missing (machine_update helper_heal off silences it)` : ''}`;
 }
 
 /**
@@ -206,5 +246,7 @@ export async function readHelperBaseline(o: { root: string; pairs: number; key: 
   if ((o.platform ?? process.platform) !== 'win32') return {};
   const p = helperPrograms(o.root, o.pairs, o.unity ?? unityEditors(undefined, 'win32', o.env));
   const out = await o.ps(helperBaselineScript(p, path.join(o.root, 'tmp'))).catch(() => '');
-  return helperFlags(p, parseHelperBaseline(out), o.key, o.suffix ? undefined : slotFileState(winSlotConfig(o.env), o.root, o.pairs, o.read));
+  const flags = helperFlags(p, parseHelperBaseline(out), o.key, o.suffix ? undefined : slotFileState(winSlotConfig(o.env), o.root, o.pairs, o.read));
+  const declined = readHealRecord(o.root, o.read);
+  return declined ? { ...flags, 'install.healDeclined': declined.at.slice(0, 10) } : flags;
 }

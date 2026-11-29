@@ -415,9 +415,9 @@ export interface DaemonConfig {
    */
   slotFence?: 'off' | 'warn' | 'on';
   /**
-   * w6913: the helper baseline report (machine/helperBaseline.ts): "warn" (unset) makes every Windows update and tools
-   * run say where the computer is off what the installer gives every Windows worker; "on" is the heal in one elevated
-   * prompt, not built yet, and runs as "warn"; "off" says nothing. Read by the updater (scripts/worker/worker.ts), not the
+   * w6913: the helper heal (machine/helperBaseline.ts): "on" (unset) makes an unattended Windows update that finds the
+   * computer off what the installer gives every Windows worker make it again in one administrator prompt, asked again
+   * after a decline only when something new is missing; "warn" only says where it is off; "off" says nothing. Read by the updater (scripts/worker/worker.ts), not the
    * daemon; set remotely by `ops_worker machine_update helper_heal`.
    */
   helperHeal?: 'off' | 'warn' | 'on';
