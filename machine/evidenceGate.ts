@@ -459,7 +459,17 @@ export async function fetchHudData(repo: string, pr: number | string, run: GitRu
 
 /** w5542: gh on the agent host's PATH with every folder workers can write left out (the shims folder comes first there: `<root>/tools-medium/shims` on Windows, w6101 (`<root>/tools/shims` from w5838), and on macOS and Linux, w5899, or `<root>/unity-slots/bin` with the path fence warn or off). */
 export function trustedGh(root: string | undefined = process.env.FF_WORKER_ROOT, appDir: string = trustedAppDir()): string {
-  return resolveTrusted('gh', trustedPathValue(process.env.PATH ?? process.env.Path, root, appDir)) ?? 'gh';
+  return daemonGh ?? resolveTrusted('gh', trustedPathValue(process.env.PATH ?? process.env.Path, root, appDir)) ?? 'gh';
+}
+
+let daemonGh: string | undefined;
+/**
+ * w7004 step 4: the pinned gh the daemon decided on at its start (machine/daemon.ts pinnedGhDecision), trustedGh's answer
+ * in the daemon's own process from then on. Set in code only, never from the environment (a worker sets its own), so the
+ * guard and the portal, which never call this, keep PATH's.
+ */
+export function useDaemonGh(gh: string | undefined): void {
+  daemonGh = gh;
 }
 
 /** w5542: git the same way, for the guard's reads of a worker's repository. */

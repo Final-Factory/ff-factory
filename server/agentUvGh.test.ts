@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { LEFTOVER_MS, agentGhDir, agentGhStamp, agentUvDir, agentUvStamp, ensureAgentGh, ensureAgentUv, pinnedUvReady, type AgentUvGhDeps } from './agentUvGh.ts';
+import { LEFTOVER_MS, agentGhDir, agentGhStamp, agentUvDir, agentUvStamp, ensureAgentGh, ensureAgentUv, pinnedGhReady, pinnedUvReady, type AgentUvGhDeps } from './agentUvGh.ts';
 import { PINNED_GH, PINNED_UV, type PinnedTool } from './uvGhPin.ts';
 import { tmpDir } from './testTmp.ts';
 
@@ -465,4 +465,25 @@ test('w7004 step 3b: a copy ensureAgentUv placed against the pinned digest is th
   st.archive = PINNED_UV.assets['win32-x64'].sha256;
   fs.writeFileSync(agentUvStamp(root), JSON.stringify(st));
   assert.deepEqual(pinnedUvReady(root, 'x64'), { ok: true, why: 'stamped' });
+});
+
+test('w7004 step 4: pinnedGhReady is ok only for a whole-tree stamp of the pinned gh archive that every file still matches', () => {
+  const root = tmp();
+  const dir = agentGhDir(root);
+  assert.deepEqual(pinnedGhReady(root, 'x64'), { ok: false, why: 'none there' });
+  fs.mkdirSync(path.join(dir, 'bin'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'bin', 'gh.exe'), 'gh');
+  assert.equal(pinnedGhReady(root, 'x64').ok, false, 'the program alone is not enough: no stamp');
+  const hash = (s: string) => crypto.createHash('sha256').update(s).digest('hex');
+  const stamp = (o: object) => fs.writeFileSync(agentGhStamp(root), JSON.stringify({ version: PINNED_GH.version, archive: PINNED_GH.assets['win32-x64'].sha256, tree: true, files: { 'bin/gh.exe': hash('gh') }, ...o }));
+  stamp({});
+  assert.deepEqual(pinnedGhReady(root, 'x64'), { ok: true, why: 'stamped' });
+  stamp({ archive: PINNED_UV.assets['win32-x64'].sha256 });
+  assert.match(pinnedGhReady(root, 'x64').why, /a stamp of another build/, "uv's archive is not gh's");
+  stamp({ tree: undefined });
+  assert.match(pinnedGhReady(root, 'x64').why, /before w7004 step 3a/);
+  stamp({});
+  fs.writeFileSync(path.join(dir, 'bin', 'gh.exe'), 'planted');
+  assert.match(pinnedGhReady(root, 'x64').why, /not the ones stamped.*bin\/gh\.exe/, 'a changed program');
+  assert.match(pinnedGhReady(root, 'riscv').why, /no pinned gh .* build for win32-riscv/);
 });

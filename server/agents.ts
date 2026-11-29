@@ -62,7 +62,7 @@ const RESCUE_WARN_MS = 60_000;
 const LIVE_STATE = z.enum(WORK_LIVE_STATES as unknown as [WorkLiveState, ...WorkLiveState[]]);
 import { ROOT, branded, claudeAiConnectorsFor, configPath, privacyGuardsOn, projectBrief, projectOf, connectorEnv, ownerLine, pinnedVaultEntry, publicIdentityLine, publicIdentityOf, type Config, hostSoftFreeGB, type HostGuardConfig } from './config.ts';
 import { dryRun, refuseInDryRun } from './dryRun.ts';
-import { MachineRollout, timedRunText } from './machineRollout.ts';
+import { MachineRollout, ROLLOUT_LIMITS, timedRunText } from './machineRollout.ts';
 import { OWNER_ONLY_KEYS, SETTABLE_KEYS, readBackSetting, setAppConfig } from './appConfig.ts';
 import { bus, type Store } from './store.ts';
 import { branchProblem, slugify, withBaseRepoLock } from './sandboxes.ts';
@@ -1304,6 +1304,8 @@ export class Agents {
       },
       // w1596: a machine whose daemon updates over its own link is updated by the portal itself, not over ssh.
       linkUpdate: (id, flags) => (machines.canLink(id) ? machines.linkUpdate(id, { flags }) : undefined),
+      // w5616: the agent tools publish after an update that turns slotClaudeHome to warn or on, with the rollout's wait.
+      linkTools: (id) => (machines.canLink(id) ? machines.linkUpdate(id, { form: 'tools', timeoutMs: ROLLOUT_LIMITS.toolsLinkMs }) : undefined),
       linkProblem: (id) => machines.sshProblem(id),
       setRecordLimits: (id, limits) => void machines.deployMachine({ id, ...limits }),
     });
@@ -9314,6 +9316,8 @@ ${w.repo ?? ''}
             }
             if (machine && !this.machines.list().some((m) => m.id === machine)) throw new Error(`no machine "${machine}"; the machines are ${this.machines.list().map((m) => m.id).join(', ') || '(none)'}`);
             const { before, after } = setAppConfig(configPath(), this.cfg, key, value, { machine, users: this.identity.list().map((u) => u.userId) });
+            // w7002: an enforcing machine's config file gets a person's change to its machines value.
+            if (/^machines\.(personPlay|activityPause|cleanup)\./.test(key)) this.machines.machineConfigChanged(machine);
             // w5895: read the live value back from the running server; a mismatch is the result, loud.
             const back = readBackSetting(this.cfg, key, after);
             if (!back.ok) {
@@ -9494,7 +9498,7 @@ ${w.repo ?? ''}
       helperBaselineLine(m.platform, m.info?.baseline?.flags),
       m.platform ? driftLine(m.id, drifts) : undefined,
       // w6949 (warn stage): where the daemon and the portal are off the machine's config, and drift the config does not hold.
-      machineConfigLine(m.info?.machineConfig, this.machines.configValuesOf(m), machineHoldsOf(m.id), driftOutsideConfig(m.id, drifts)),
+      machineConfigLine(m.info?.machineConfig, this.machines.configValuesOf(m), machineHoldsOf(m.id), driftOutsideConfig(m.id, drifts), this.machines.mcSyncs.get(m.id)),
     ].filter(Boolean);
     return parts.length ? parts.join('; ') : undefined;
   }

@@ -937,6 +937,12 @@ should eventually be on for all workers"): the rollout ends with `on` for every 
   --slot-claude-home`, `install.ps1 -SlotClaudeHome`), read at the daemon's start, which sets `FF_CLAUDE_SLOT_HOMES` for
   its agent hosts. `warn` makes and fills the homes and moves no agent; `on` moves them; `off` (the default) makes nothing
   and moves nobody. Every OS takes it.
+- **Filled at once.** The daemon makes the homes at its start, but only an agent tools publish puts their plugins in, and
+  the rollout's publish runs before a settings update: LothDesktop's five homes were made at 19:37:23Z with none (w7070).
+  So `machine_update` with `slot_claude_home warn` or `on` runs the tools publish after a good update
+  (`server/opsWorker.ts` `slotHomeTools`): over the daemon's link the portal sends the tools job and a second
+  `[machine update]` message with its outcome; by ssh the worker's job names the installer's tools form to run once the
+  daemon is online. A tools run that fails is a WARNING; the update stands and the next deploy's publish fills them.
 - **Rollout.** LothDesktop first (lothsahn: "Prototype worker changes in LothDesktop for now."): warn there, then `on`
   once the warn lines and the homes' plugins were read, by a daemon update and never a restart of LothDesktop itself;
   then warn and `on` on every other machine, macOS, Linux and Windows alike, until every worker runs `on`. The enforce change (each slot's

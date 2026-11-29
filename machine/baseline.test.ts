@@ -247,3 +247,14 @@ test('w7004 step 3b: the uv probe is the pinned uv once it is placed, else the o
   // Windows: only a copy whose whole-tree stamp checks (none here).
   assert.equal(toolCommands({ root: fs.mkdtempSync(path.join(os.tmpdir(), 'uvprobe-')), appDir: app, platform: 'win32', exists: () => true }).uv[0], 'uv');
 });
+
+test('w7004 step 4: the gh probe is the pinned gh once it is placed, else the one on PATH', () => {
+  const app = '/w/daemon';
+  const gh = path.join(app, 'gh-2.106.0', 'bin', 'gh');
+  for (const platform of ['darwin', 'linux'] as const) {
+    assert.equal(toolCommands({ root: '/w', appDir: app, platform, exists: (p) => p === gh }).gh[0], gh, platform);
+    assert.equal(toolCommands({ root: '/w', appDir: app, platform, exists: () => false }).gh[0], 'gh', `${platform}: not placed`);
+  }
+  assert.equal(toolCommands({ platform: 'linux', exists: () => true }).gh[0], 'gh', 'no root or daemon folder: PATH');
+  assert.equal(toolCommands({ root: fs.mkdtempSync(path.join(os.tmpdir(), 'ghprobe-')), appDir: app, platform: 'win32', exists: () => true }).gh[0], 'gh', 'Windows: no stamped copy');
+});
