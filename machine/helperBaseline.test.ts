@@ -22,10 +22,11 @@ function answer(o: { sshd?: string; missing?: string[]; wide?: string[] } = {}):
   ].join('\r\n');
 }
 
-test('helperHealSetting: off and warn are kept; anything else is on (the default since w6913)', () => {
+test('helperHealSetting: unset and on are on (the default since w6913), off is kept, anything else is warn', () => {
   assert.equal(helperHealSetting('off'), 'off');
   assert.equal(helperHealSetting('warn'), 'warn');
-  for (const v of [undefined, 'on', 'enforce', true, 1, 'OFF']) assert.equal(helperHealSetting(v), 'on');
+  for (const v of [undefined, null, 'on']) assert.equal(helperHealSetting(v), 'on');
+  for (const v of ['enforce', true, 1, 'OFF', 'Warn', 'On', '']) assert.equal(helperHealSetting(v), 'warn');
 });
 
 test('helperPrograms: both players of each pair, the agent node, ffu-server and the editors, as firewall.ps1 names them', () => {

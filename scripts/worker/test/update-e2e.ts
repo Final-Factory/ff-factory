@@ -207,6 +207,7 @@ try {
   const live = isWin && elevated && process.env.GITHUB_ACTIONS === 'true' ? ['Final Factory player slots', 'Final Factory Unity editors', 'Final Factory agent node', 'Final Factory ffu-server'].filter((g) => rules(g) !== '0') : [];
   if (isWin && elevated && process.env.GITHUB_ACTIONS !== 'true') console.log('(step 7, the helpers from a plain update: CI only, skipped here)');
   else if (live.length || (isWin && elevated && fs.existsSync(slotCfg))) check(false, 'step 7: no live Final Factory firewall group or player-slots.json on this runner, so the step changes nothing it does not own', [...live, ...(fs.existsSync(slotCfg) ? [slotCfg] : [])].join(', '));
+  else if (isWin && !elevated && process.env.GITHUB_ACTIONS === 'true') check(false, 'step 7: the helpers from a plain update need an elevated Windows runner (a GitHub-hosted one is), so this coverage is never lost silently', 'not elevated');
   else if (isWin && elevated) {
     const real = JSON.parse(fs.readFileSync(cfgFile, 'utf8')) as Record<string, any>;
     delete real.leftovers;

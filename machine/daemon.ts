@@ -81,6 +81,7 @@ import { FileTail, defaultEventsFile } from '../server/maxEvents.ts';
 import { OutsideWatch, outsideWatchFile, readOutsideWatch } from './outsideWatch.ts';
 import { copyTree, removeTree, run } from '../server/proc.ts';
 import { agentClaude, probeBaseline } from './baseline.ts';
+import { readMachineConfigReport } from './machineConfig.ts';
 import type { MachineBaseline } from '../shared/machineBaseline.ts';
 import { workerCopier, type WorkerCopy } from './workerCopy.ts';
 import { probeReadFenceWin } from './readFenceWin.ts';
@@ -3096,6 +3097,16 @@ export class Daemon {
     while (this.outbox.length && this.ws?.readyState === WebSocket.OPEN) this.ws.send(this.outbox.shift()!);
   }
 
+  /** w6949: the machine config report for the hello (machine/machineConfig.ts); a failed read says why, never throws. */
+  private machineConfigReport() {
+    try {
+      return readMachineConfigReport({ configFile: this.cfg.configFile, root: this.cfg.root, home: HOME });
+    } catch (e) {
+      log(`machine config (w6949): ${(e as Error).message}`);
+      return undefined;
+    }
+  }
+
   /** The OS and claude version probes of the last hello (w970): a reconnect within an hour reuses them. */
   private helloProbes?: { at: number; osv: { code: number; stdout: string }; claude: { code: number; stdout: string }; baseline?: MachineBaseline };
   /** Whether this computer offers the lab's fixtures, as last looked (w6486: offeredDir runs off the event loop). */
@@ -3213,6 +3224,8 @@ export class Daemon {
         platform: machinePlatformOf(process.platform),
         // w6603: its tools' versions and feature keys, for the portal's per-OS drift check.
         ...(baseline ? { baseline } : {}),
+        // w6949 (warn stage): where daemon.json is off its machine config, and the config's portal section to compare.
+        machineConfig: this.machineConfigReport(),
       },
     });
     this.flush();

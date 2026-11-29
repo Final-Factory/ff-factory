@@ -8,6 +8,7 @@ import type { SteamClient } from './steam.ts';
 import type { SelfRebootInfo } from './selfReboot.ts';
 import type { DesktopSession } from './desktop.ts';
 import type { MachineBaseline } from './machineBaseline.ts';
+import type { MachineConfigReport } from './machineConfig.ts';
 import type { Answered } from './replies.ts';
 import type { Ask } from './ask.ts';
 import type { LostCheckIn } from './lostCheckIn.ts';
@@ -1375,7 +1376,7 @@ export interface Machine {
   sessionIds: string[];
   /** Reported by the daemon. */
   /** baseline (w6603, shared/machineBaseline.ts): its tools' versions and feature keys, for the per-OS drift check. */
-  info?: { hostname: string; os: string; node: string; claude?: string; daemon: string; platform?: MachinePlatform; baseline?: MachineBaseline };
+  info?: { hostname: string; os: string; node: string; claude?: string; daemon: string; platform?: MachinePlatform; baseline?: MachineBaseline; machineConfig?: MachineConfigReport };
   /** Its own gh login as its daemon last read it (w1463, shared/ghLogin.ts): the account and scope names, never the token. */
   gh?: GhLogin;
   /** Its Steam client as its daemon last read it (w2459, shared/steam.ts): installed, running, the signed-in account id and name. */

@@ -1,6 +1,7 @@
 import { newCost, timedCost, type Cost } from './placeCost.ts';
 import { baselineDrift, daemonNodePinLine, driftLine, portalSettings } from '../shared/machineBaseline.ts';
 import { helperBaselineLine } from '../machine/helperBaseline.ts';
+import { driftOutsideConfig, machineHoldsOf, machineConfigLine } from '../shared/machineConfig.ts';
 import { deployLead, deployStayNote, deployWaitLine } from './deployResume.ts';
 import { describePortalPin } from '../machine/portalPin.ts';
 import { crashHoldMark } from './crashHolds.ts';
@@ -9283,7 +9284,14 @@ ${w.repo ?? ''}
   /** Where a machine differs from the other machines of its OS (w6603): tools, daemon feature keys and the portal's own settings. */
   private baselineLine(m: Machine): string | undefined {
     const all = this.machines.list().map((x) => ({ id: x.id, platform: x.platform, baseline: x.info?.baseline, portal: portalSettings(poolSettingsOf(x)) }));
-    const parts = [daemonNodePinLine(m.platform, m.info?.baseline), helperBaselineLine(m.platform, m.info?.baseline?.flags), m.platform ? driftLine(m.id, baselineDrift(all).get(m.platform)) : undefined].filter(Boolean);
+    const drifts = m.platform ? baselineDrift(all).get(m.platform) : undefined;
+    const parts = [
+      daemonNodePinLine(m.platform, m.info?.baseline),
+      helperBaselineLine(m.platform, m.info?.baseline?.flags),
+      m.platform ? driftLine(m.id, drifts) : undefined,
+      // w6949 (warn stage): where the daemon and the portal are off the machine's config, and drift the config does not hold.
+      machineConfigLine(m.info?.machineConfig, this.machines.configValuesOf(m), machineHoldsOf(m.id), driftOutsideConfig(m.id, drifts)),
+    ].filter(Boolean);
     return parts.length ? parts.join('; ') : undefined;
   }
 

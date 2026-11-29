@@ -21,9 +21,13 @@ import { ffuServerExes } from './ffuSlots.ts';
  */
 export type HelperHealSetting = 'off' | 'warn' | 'on';
 
-/** daemon.json `helperHeal` as a setting: "off" and "warn" are kept; anything else (unset included) is "on". */
+/**
+ * daemon.json `helperHeal` as a setting: unset or "on" is "on"; "off" is kept; any other value (a typo such as "Warn")
+ * is "warn", so a setting nobody meant never turns the heal on (w6913 seventh review, the lockout rule).
+ */
 export function helperHealSetting(v: unknown): HelperHealSetting {
-  return v === 'off' || v === 'warn' ? v : 'on';
+  if (v === undefined || v === null || v === 'on') return 'on';
+  return v === 'off' ? 'off' : 'warn';
 }
 
 /**

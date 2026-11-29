@@ -787,7 +787,6 @@ test('w5581: the firewall read, run, finds BEAST\'s wide node rule and passes a 
   assert.deepEqual([noProcs?.wide, noProcs?.peersUnknown], [[node], [`unread ${node}`]]);
 });
 
-/** w6903: firewall.ps1's Test-NodeRuleWide, run in Windows PowerShell against a stand-in address filter; prints True or False. */
 test('w5581, w6913: firewall.ps1 makes the agent node\'s rule from the tailnet only, any protocol, always, and firewallRepair makes a wide one again', () => {
   const ps = fs.readFileSync(path.join(import.meta.dirname, '..', 'scripts', 'worker', 'firewall.ps1'), 'utf8');
   assert.match(ps, /Add-Allow \$AgentNode 'Final Factory agent node' \$NodeGroup "[^"]*" -Tailnet -Protocol Any/, 'the node: tailnet only, any protocol');
