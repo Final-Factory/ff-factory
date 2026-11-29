@@ -1433,6 +1433,7 @@ export class Daemon {
       },
       startedTmpdir: (pid) => procEnvValue(pid, 'TMPDIR'),
       startedDiag: (pid) => procEnvValue(pid, 'DOTNET_EnableDiagnostics'),
+      opsRunner: (root) => real && isOpsRunner(root),
       healMode: () => runnerEnvHealMode(cfg),
       systemctl: (args) =>
         new Promise((resolve, reject) =>

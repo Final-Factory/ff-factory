@@ -431,14 +431,23 @@ test('(d, w7013) a listener seen with another value after its one restart: warn 
     await units.tick();
   }
   assert.deepEqual(acts(w), ['restart ffu-biscuit-2.service'], 'still the same value after its heal: left running');
-  assert.equal(w.logs.filter((l) => /still started without TMPDIR=.* after its one restart for TMPDIR=\/home\/ben-ryding\/ben-factory/.test(l)).length, 1);
-  // DOTNET_EnableDiagnostics counts too: a listener with the right TMPDIR but diagnostics on is a new value
+  assert.equal(w.logs.filter((l) => /still started with TMPDIR=\/home\/ben-ryding\/ben-factory\S* after its one restart for it/.test(l)).length, 1);
+  // DOTNET_EnableDiagnostics counts too, as a heal (w7045 F1): the w5834 first restart is for TMPDIR alone, so a listener
+  // with the right TMPDIR but diagnostics on obeys the setting: warn only says it, enforce restarts it
   env[710511] = `${R2}/_tmp`;
   const diag: Record<number, string | null> = { 710511: '1' };
-  const u2 = tmpWorld({}, env, { healMode: () => 'enforce', startedDiag: (pid) => diag[pid] });
+  let m2: 'warn' | 'enforce' = 'warn';
+  const u2 = tmpWorld({}, env, { healMode: () => m2, startedDiag: (pid) => diag[pid] });
+  await u2.units.tick();
+  u2.w.now += COOLDOWN_MS;
+  await u2.units.tick();
+  assert.deepEqual(acts(u2.w), ['daemon-reload'], 'warn: no restart for diagnostics alone, the first look included');
+  assert.equal(u2.w.logs.filter((l) => /started with DOTNET_EnableDiagnostics=1, not what this daemon wrote .*would restart it once \(w7013, warn/.test(l)).length, 1);
+  m2 = 'enforce';
+  u2.w.now += COOLDOWN_MS;
   await u2.units.tick();
   assert.deepEqual(acts(u2.w), ['daemon-reload', 'restart ffu-biscuit-2.service']);
-  assert.match(u2.w.logs.join('\n'), /started with DOTNET_EnableDiagnostics=1: restarted for TMPDIR=/);
+  assert.match(u2.w.logs.at(-1)!, /started with DOTNET_EnableDiagnostics=1, not what this daemon wrote .*restarted once for it \(w7013\)/);
   u2.w.calls = [];
   diag[710511] = '0';
   u2.w.now += COOLDOWN_MS;
@@ -470,4 +479,22 @@ test('(d, w7013) off heals nothing, a busy listener is never healed, and at most
   }
   assert.equal(acts(w).filter((c) => c === 'restart ffu-biscuit-2.service').length, 2, 'the first restart and two heals: three in the day');
   assert.equal(w.logs.filter((l) => /restarted 3 times in 24 h/.test(l)).length, 3, 'each capped value said once');
+});
+
+test('(d, w7013, w7045 F2) an operations runner and a listener whose job worker runs are never healed', async () => {
+  for (const kind of ['ops', 'worker'] as const) {
+    const env: Record<number, string | null | undefined> = { 710511: null };
+    const { w, units } = tmpWorld({}, env, { healMode: () => 'enforce', opsRunner: (root) => kind === 'ops' && root === R2 });
+    await units.tick();
+    assert.deepEqual(acts(w), ['daemon-reload', 'restart ffu-biscuit-2.service'], `${kind}: the w5834 first restart is as before`);
+    w.calls = [];
+    env[710511] = '/other';
+    if (kind === 'worker') w.census = { listeners: [{ pid: 710511, root: R2, busy: false }], workers: [{ pid: 9, root: R2 }], leftovers: [] };
+    for (let i = 0; i < 3; i++) {
+      w.now += COOLDOWN_MS;
+      await units.tick();
+    }
+    assert.ok(!acts(w).includes('restart ffu-biscuit-2.service'), kind);
+    assert.ok(!w.logs.some((l) => /restarted once for it \(w7013\)/.test(l)), kind);
+  }
 });

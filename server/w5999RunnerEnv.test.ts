@@ -245,17 +245,20 @@ test('RunnerEnv: a .env that already holds the wanted values is not written, and
 // The class, with fakes
 
 const ROOT = 'V:\\ffw\\ffu-runners\\ffu-x-1';
+const MAC_ROOT = '/Users/benryding/lens-scout-runner';
 const TMP = `${ROOT}\\_tmp`;
 
-function harness(o: { busyLog?: string; current?: boolean | undefined; ops?: boolean; held?: boolean; seen?: string; mode?: RunnerHealMode; platform?: 'win32' | 'darwin' } = {}) {
+function harness(o: { busyLog?: string; current?: boolean | undefined; ops?: boolean; held?: boolean; seen?: string; mode?: RunnerHealMode; platform?: 'win32' | 'darwin'; owns?: boolean } = {}) {
   let now = 1_000_000;
   let state: RunnerEnvState | undefined;
   let conf = new Map<string, string>([['PATH', 'a']]);
-  let census: RunnerCensus = { listeners: [{ pid: 7, root: 'V:/ffw/ffu-runners/ffu-x-1', busy: false }], workers: [], leftovers: [] };
+  // the census names a Windows root with forward slashes; a macOS one as it is
+  const croot = o.platform === 'darwin' ? MAC_ROOT : 'V:/ffw/ffu-runners/ffu-x-1';
+  let census: RunnerCensus = { listeners: [{ pid: 7, root: croot, busy: false }], workers: [], leftovers: [] };
   const lines: string[] = [];
   const did: string[] = [];
   const paused = new Set<number>();
-  const r: EnvRunner = { name: 'ffu-x-1', root: ROOT };
+  const r: EnvRunner = o.platform === 'darwin' ? { name: 'ffu-x-1', root: MAC_ROOT, plist: '/p.plist' } : { name: 'ffu-x-1', root: ROOT };
   const deps: RunnerEnvDeps = {
     platform: o.platform ?? 'win32',
     runners: async () => [r],
@@ -273,6 +276,7 @@ function harness(o: { busyLog?: string; current?: boolean | undefined; ops?: boo
       census = { listeners: [], workers: [], leftovers: [] };
     },
     alive: async (x, c) => c.listeners.some((l) => l.root.toLowerCase() === x.root.replace(/\\/g, '/').toLowerCase()),
+    ...(o.owns === undefined ? {} : { owns: () => o.owns! }),
     start: async () => {
       did.push('start');
       return 'scheduled task';
@@ -300,7 +304,7 @@ function harness(o: { busyLog?: string; current?: boolean | undefined; ops?: boo
     advance: (ms: number) => (now += ms),
     setCensus: (c: RunnerCensus) => (census = c),
     setConf: (c: Map<string, string>) => (conf = c),
-    back: (pid: number) => (census = { listeners: [{ pid, root: 'V:/ffw/ffu-runners/ffu-x-1', busy: false }], workers: [], leftovers: [] }),
+    back: (pid: number) => (census = { listeners: [{ pid, root: croot, busy: false }], workers: [], leftovers: [] }),
   };
 }
 
@@ -489,7 +493,7 @@ test('seenText and macOS seen: the m5 lens-scout job loaded with ben-factory TMP
 /** The one restart used (done), the listener still without the values: the state m5's ffw daemon was in. */
 function healed(o: Parameters<typeof harness>[0]) {
   const h = harness({ current: false, ...o });
-  h.setConf(new Map([['PATH', 'a'], ...wantedEnv(TMP, 'win32')]));
+  h.setConf(new Map([['PATH', 'a'], ...wantedEnv(TMP, o?.platform ?? 'win32')]));
   h.setState({ restarting: [], done: { 'ffu-x-1': TMP } });
   return h;
 }
@@ -573,4 +577,61 @@ test('RunnerEnv (w7013): enforce never heals a busy, paused or operations runner
   many.advance(HEAL_WINDOW_MS);
   await many.env.tick();
   assert.equal(many.did.filter((d) => d.startsWith('restart')).length, HEALS_PER_DAY + 1, 'a day later a new value may be healed again');
+});
+
+test('RunnerEnv (w7013, w7045): the m5 case end to end on macOS: enforce restarts the loaded job once for its other TMPDIR, never again', async () => {
+  const o: { seen?: string; mode: RunnerHealMode; current: boolean; platform: 'darwin' } = { seen: 'TMPDIR=/Users/benryding/ben-factory/worker/runner-tmp/lens-scout', mode: 'enforce', current: false, platform: 'darwin' };
+  const h = healed(o);
+  await h.env.tick();
+  assert.deepEqual(h.did, ['restart 7'], h.lines.join('\n'));
+  assert.match(h.lines.join('\n'), /runner units: ffu-x-1 \(\/Users\/benryding\/lens-scout-runner\): idle listener pid 7 has TMPDIR=\/Users\/benryding\/ben-factory\/worker\/runner-tmp\/lens-scout, not what this daemon wrote \(TMPDIR=.*, DOTNET_EnableDiagnostics=0\): restarted once for it \(w7013\)/);
+  h.back(8);
+  for (let i = 0; i < 4; i++) {
+    h.advance(COOLDOWN_MS);
+    await h.env.tick();
+  }
+  assert.deepEqual(h.did, ['restart 7']);
+});
+
+test('RunnerEnv (w7045): a runner this install does not own, or one whose job worker runs, is never healed', async () => {
+  const notMine = healed({ seen: 'TMPDIR=/other', mode: 'enforce', owns: false });
+  await notMine.env.tick();
+  assert.deepEqual(notMine.did, []);
+  const working = healed({ seen: 'TMPDIR=/other', mode: 'enforce' });
+  working.setCensus({ listeners: [{ pid: 7, root: 'V:/ffw/ffu-runners/ffu-x-1', busy: false }], workers: [{ pid: 9, root: 'v:/ffw/ffu-runners/FFU-X-1' }], leftovers: [] });
+  await working.env.tick();
+  await working.env.tick();
+  assert.deepEqual(working.did, []);
+});
+
+test('RunnerEnv (w7045 F3): the first restart counts toward the three a day, as on Linux', async () => {
+  const o: { seen?: string; mode: RunnerHealMode; current: boolean } = { seen: 'TMPDIR=/v1', mode: 'enforce', current: false };
+  const h = harness(o);
+  await h.env.tick(); // writes .env
+  await h.env.tick(); // the first restart
+  assert.deepEqual(h.did, ['configure', 'restart 7']);
+  assert.equal(h.state()!.healed!['ffu-x-1'].length, 1);
+  let pid = 7;
+  for (let i = 2; i <= 5; i++) {
+    h.back(++pid);
+    h.advance(COOLDOWN_MS);
+    await h.env.tick();
+    o.seen = `TMPDIR=/v${i}`;
+  }
+  assert.equal(h.did.filter((d) => d.startsWith('restart')).length, HEALS_PER_DAY, h.did.join(', '));
+});
+
+test('runnerEnvOps on Windows: seen names when .env last changed', async () => {
+  const ffw = fs.mkdtempSync(path.join(os.tmpdir(), 'w7013-'));
+  try {
+    const r1 = path.join(ffw, 'ffu-runners', 'ffu-x-1');
+    fs.mkdirSync(r1, { recursive: true });
+    fs.writeFileSync(path.join(r1, '.env'), 'PATH=a\r\n');
+    const t = new Date('2026-11-29T03:31:00Z');
+    fs.utimesSync(path.join(r1, '.env'), t, t);
+    const ops = runnerEnvOps({ platform: 'win32', workerRoot: ffw, home: ffw, uid: 0, exec: async () => '' });
+    assert.equal(await ops.seen!({ name: 'ffu-x-1', root: r1 }, 9, wantedEnv(path.join(r1, '_tmp'), 'win32')), '.env changed at 2026-11-29T03:31:00.000Z after it started');
+  } finally {
+    fs.rmSync(ffw, { recursive: true, force: true });
+  }
 });

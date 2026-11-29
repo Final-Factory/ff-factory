@@ -23,8 +23,8 @@ export function runnerHealMode(configured: unknown): RunnerHealMode {
 /** At most this many heals of one runner in HEAL_WINDOW_MS. */
 export const HEALS_PER_DAY = 3;
 export const HEAL_WINDOW_MS = 24 * 3_600_000;
-/** The marks kept per runner (the newest). */
-export const HEAL_KEEP = 8;
+/** The marks kept per runner (the newest): at 3 a day, a key is remembered for 10 days or more. */
+export const HEAL_KEEP = 32;
 
 export interface HealMark {
   key: string;

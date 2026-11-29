@@ -181,6 +181,8 @@ export interface RunnerUnitsDeps {
   startedTmpdir?(pid: number): string | null | undefined;
   /** w7013: DOTNET_EnableDiagnostics as the process started (/proc/<pid>/environ; null unset); undefined when unreadable. */
   startedDiag?(pid: number): string | null | undefined;
+  /** w7013: an operations runner (machine/benchRunners.ts isOpsRunner, w3424): never healed. */
+  opsRunner?(root: string): boolean;
   /** w7013: daemon.json runnerEnvHeal (machine/runnerHeal.ts), read at every look; unset: "warn". */
   healMode?(): RunnerHealMode;
   /** Runs `systemctl --user <args>`; answers its stdout, or throws. */
@@ -270,7 +272,7 @@ export class RunnerUnits {
       this.said.add(k);
     };
     if (v === 'again') {
-      said(`${unit}/tmp-again/${key}`, `listener pid ${pid} still started without TMPDIR=${want} after its one restart for ${seen}: left running; check \`systemctl --user show -p Environment ${unit}\` for an override (w5834, w7013)`);
+      said(`${unit}/tmp-again/${key}`, `listener pid ${pid} still started with ${seen} after its one restart for it (want TMPDIR=${want}, DOTNET_EnableDiagnostics=0): left running; check \`systemctl --user show -p Environment ${unit}\` for an override (w5834, w7013)`);
       return false;
     }
     if (v === 'capped') {
@@ -391,8 +393,10 @@ export class RunnerUnits {
         if (had !== undefined && (had !== want || !diagOff)) {
           const seen = [had !== want ? `TMPDIR=${had ?? '(unset)'}` : '', diagOff ? '' : `DOTNET_EnableDiagnostics=${diag ?? '(unset)'}`].filter(Boolean).join(', ');
           const key = healKey([['TMPDIR', want], ['DOTNET_EnableDiagnostics', '0']], seen);
-          const first = !this.tmpRestarted.has(u.unit);
-          if ((first || this.healable(u.unit, u.root, want, l.pid, seen, key)) && (await this.tmpRestartable(u.unit, u.root, want, l.pid))) {
+          // the w5834 restart is for TMPDIR alone, as before; anything after it, or diagnostics alone, is a heal (w7013)
+          const first = !this.tmpRestarted.has(u.unit) && had !== want;
+          const ops = !first && (this.d.opsRunner?.(u.root) ?? false);
+          if (!ops && (first || this.healable(u.unit, u.root, want, l.pid, seen, key)) && (await this.tmpRestartable(u.unit, u.root, want, l.pid))) {
             this.tmpRestarted.set(u.unit, addMark(this.tmpRestarted.get(u.unit), key, this.d.now()));
             await this.d.systemctl(['restart', u.unit]);
             this.last.set(u.unit, this.d.now());

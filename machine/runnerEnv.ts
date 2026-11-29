@@ -428,8 +428,9 @@ export class RunnerEnv {
       const fresh = await this.d.census();
       const again = this.idle(r, fresh);
       if (!again || again.pid !== l.pid) continue;
-      if (heal) (s.healed ??= {})[r.name] = addMark(s.healed[r.name], heal.key, this.d.now());
-      else s.done[r.name] = tmp;
+      // every restart for its environment counts toward HEALS_PER_DAY, the first too (as on Linux)
+      (s.healed ??= {})[r.name] = addMark(s.healed[r.name], heal ? heal.key : healKey(want, 'first restart'), this.d.now());
+      if (!heal) s.done[r.name] = tmp;
       s.restarting.push({ name: r.name, root: r.root, ...(r.plist ? { plist: r.plist } : {}), at: this.d.now(), pid: l.pid });
       this.save(s); // before the restart: a daemon that dies in it still starts the runner again
       changed = false;

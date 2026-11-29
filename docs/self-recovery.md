@@ -318,9 +318,12 @@ installs were still rewriting the plist in turn. Now a later mismatch is a heal 
 the daemon reads what the running listener has (macOS: `launchctl print`'s loaded values of the keys that differ; Linux:
 `/proc/<pid>/environ`, `TMPDIR` and `DOTNET_EnableDiagnostics`; Windows: the `.env` changed after the listener started) and,
 while the listener is idle, restarts it once for that value. A value it was already restarted for is said once and left
-running; a different one earns one more restart; at most 3 heals per runner in 24 hours. The heals are kept in
+running; a different one earns one more restart; at most 3 restarts for its environment per runner in 24 hours, the
+first one included, on every OS. On Linux the first restart is still for `TMPDIR` alone (w5834): a listener with the right
+`TMPDIR` but `DOTNET_EnableDiagnostics` on is a heal, so it obeys the setting below. The heals are kept in
 `<root>/tmp/runner-env.json` (macOS, Windows) or the daemon's memory (Linux), so a daemon restart never repeats one on
-macOS and Windows. Only the owning install heals (w6853), and never a busy, paused or operations runner.
+macOS and Windows. Only the owning install heals (w6853), and never a busy, paused or operations runner (`ff-ops-runner`,
+w3424; Linux's first TMPDIR restart is as w5834 made it).
 
 `daemon.json` `runnerEnvHeal` sets it, read at every look: `"warn"` (unset, unknown or an unreadable `daemon.json`: stage 1)
 only logs `would restart it once`, `"enforce"` restarts, `"off"` does neither. Every heal line starts `runner units:` in
