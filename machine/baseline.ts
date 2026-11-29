@@ -9,6 +9,7 @@ import { agentGitDir, agentGitPathDir } from '../server/agentGit.ts';
 import { agentNodeExe, agentNodePathDir } from '../server/agentNode.ts';
 import { featureFlags, versionOf, type MachineBaseline } from '../shared/machineBaseline.ts';
 import { pythonExe } from './benchQueue.ts';
+import { trustedPython } from './evidenceGate.ts';
 import { installHelpersOf } from './installSsh.ts';
 
 export type ProbeRun = (cmd: string, args: string[], o: { timeoutMs: number }) => Promise<{ code: number; stdout: string; stderr: string }>;
@@ -28,8 +29,16 @@ export function agentClaude(configured: string | undefined, platform: NodeJS.Pla
   }
 }
 
-/** The programs probed for each tool: [command, args]. On Windows the agents' own node and git (tools/) when installed. */
-export function toolCommands(o: { root?: string; claude?: string; platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; exists?: (p: string) => boolean }): Record<string, [string, string[]]> {
+/** The baseline's python when the daemon has no trusted one and only a Microsoft Store alias was found (w6899). */
+export const STORE_ALIAS_ONLY = 'missing (only the Microsoft Store alias)';
+
+/**
+ * The programs probed for each tool: [command, args]. On Windows the agents' own node and git (tools/) when installed.
+ * With the daemon's folder (appDir), python is the one the daemon runs its trusted scripts with (evidenceGate.ts
+ * trustedPython: its own pinned copy, else a python on a PATH with no worker-writable folder), and when there is none the
+ * command is empty and its value says why: 'missing', or STORE_ALIAS_ONLY (w6899: LothLaptop's daemon had only that).
+ */
+export function toolCommands(o: { root?: string; appDir?: string; claude?: string; platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; exists?: (p: string) => boolean }): Record<string, [string, string[]]> {
   const platform = o.platform ?? process.platform;
   const exists = o.exists ?? fs.existsSync;
   const nodeDir = agentNodePathDir(o.root, platform, exists);
@@ -40,16 +49,24 @@ export function toolCommands(o: { root?: string; claude?: string; platform?: Nod
     git: [gitDir && o.root ? path.join(agentGitDir(o.root), 'cmd', 'git.exe') : 'git', ['--version']],
     bash: [gitDir && o.root ? path.join(agentGitDir(o.root), 'bin', 'bash.exe') : 'bash', ['--version']],
     gh: ['gh', ['--version']],
-    python: [pythonExe(o.env ?? process.env, platform), ['--version']],
+    python: o.appDir ? daemonPythonCommand(o.appDir, o.root, platform, o.env ?? process.env, o.exists) : [pythonExe(o.env ?? process.env, platform), ['--version']],
     uv: ['uv', ['--version']],
   };
 }
 
+function daemonPythonCommand(appDir: string, root: string | undefined, platform: NodeJS.Platform, env: NodeJS.ProcessEnv, exists?: (p: string) => boolean): [string, string[]] {
+  const t = trustedPython({ workerEnv: env, host: env, root, appDir, platform, ...(exists ? { exists } : {}) });
+  if ('python' in t) return [t.python, ['--version']];
+  return ['', [/Microsoft Store app execution alias/.test(t.error) ? STORE_ALIAS_ONLY : 'missing']];
+}
+
 /** Runs each tool's --version (in parallel, 15 s each) and reads the daemon's feature keys. */
-export async function probeBaseline(o: { run: ProbeRun; cfg: Record<string, unknown>; root?: string; home?: string; claude?: string; platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; exists?: (p: string) => boolean }): Promise<MachineBaseline> {
+export async function probeBaseline(o: { run: ProbeRun; cfg: Record<string, unknown>; root?: string; appDir?: string; home?: string; claude?: string; platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; exists?: (p: string) => boolean }): Promise<MachineBaseline> {
   const cmds = toolCommands(o);
   const entries = await Promise.all(
     Object.entries(cmds).map(async ([name, [cmd, args]]) => {
+      // No command: the tool is known missing without running anything, and its one argument says how (daemonPythonCommand).
+      if (!cmd) return [name, args[0] ?? 'missing'] as const;
       const r = await o.run(cmd, args, { timeoutMs: 15000 }).catch((e: Error) => ({ code: -1, stdout: '', stderr: e.message }));
       if (r.code === 0) return [name, versionOf(`${r.stdout}\n${r.stderr}`)] as const;
       const why = `${r.stderr || r.stdout}`.trim().split(/\r?\n/)[0] ?? '';

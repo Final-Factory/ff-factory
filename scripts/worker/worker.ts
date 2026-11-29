@@ -42,6 +42,7 @@ import { agentGitDir, ensureAgentGit } from '../../server/agentGit.ts';
 import { gitFence, gitFenceEnv, isGit, REFUSED_EXIT, refusedStderr } from '../../server/safeGit.ts';
 import { daemonNodePinLine } from '../../shared/machineBaseline.ts';
 import { NODE_GROUP, agentNodeDir, agentNodeExe, ensureAgentNode, ensureDaemonNode, firewallCheckScript, parseFirewallCheck } from '../../server/agentNode.ts';
+import { ensureDaemonPython } from '../../server/daemonPython.ts';
 import { ADMIN_PROBE_PS, aclArgs, adminFromProbe, authorizeIn, authorizedKeysFile, fetchPortalKey, hostnameFallback, keyBlob, parseKeyscan, registerSsh, revokeIn, tailnetNameOf, tailscaleCandidates } from './portalSsh.ts';
 import { isLink, removeLink } from '../../server/fsLink.ts';
 import { ELEVATE_PS, ELEVATE_STRICT_PS } from './elevate.ts';
@@ -896,6 +897,9 @@ async function installDaemonWin(o: InstallOptions, l: Layout, id: string, probe:
   const support = nodeSupport(nodeVersion);
   const pin = daemonNodePinLine('win32', { tools: { daemonNode: nodeVersion }, flags: {} });
   if (pin) say(`WARNING: Daemon node (w6603): ${node} is ${pin}; the next update tries again.`);
+  // w6899: the daemon's own pinned Python, which it runs bench_queue.py and pr_evidence.py with (evidenceGate.ts
+  // trustedPython). When it cannot be placed the line says so and the daemon finds a python on its PATH as before.
+  await ensureDaemonPython(l.daemon, { exec, say, platform: process.platform });
   const config = JSON.stringify(daemonJson(o, l, id, probe.claude), null, 2);
   const service = { task: o.service, only: true };
   const tgz = path.join(os.tmpdir(), `ff-worker-${process.pid}.tgz`);
