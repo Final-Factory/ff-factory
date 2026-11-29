@@ -1990,20 +1990,38 @@ export class Daemon {
     return [agentTempRoot(this.cfg.tempDir), ...(m ? [m] : [])];
   }
 
-  /** The temp folder a session uses: a Medium one's in Medium agents' temp root once w5862's switch made it. */
   /**
    * w6998 (machine/moveRescue.ts): the move rescue of session `msg.session`, whose request moves off this computer: its ffu
    * slots (held, or freed from it), its sandbox or light folder, the clones and files of its temp folder. With `save` the work
    * not on origin goes to rescue branches and the temp folder's files into one published attachment; without, it only reads.
    * Its checkouts are never changed (the commit is made beside them), so it runs whether or not that worker still runs.
    */
-  private async moveRescue(msg: Extract<ToDaemon, { type: 'move_rescue' }>): Promise<MoveRescueReport> {
+  private moveRescue(msg: Extract<ToDaemon, { type: 'move_rescue' }>): Promise<MoveRescueReport> {
+    // The w7016 review, L4: a second call for a session whose rescue still runs (the portal timed the first out) gets the
+    // first one's answer, never a second rescue of the same checkouts.
+    const running = this.moveRescues.get(msg.session);
+    if (running) return running;
+    const p = this.moveRescueNow(msg).finally(() => this.moveRescues.delete(msg.session));
+    this.moveRescues.set(msg.session, p);
+    return p;
+  }
+
+  /** w6998: the move rescues running now, by session (moveRescue). */
+  private readonly moveRescues = new Map<string, Promise<MoveRescueReport>>();
+
+  private async moveRescueNow(msg: Extract<ToDaemon, { type: 'move_rescue' }>): Promise<MoveRescueReport> {
     const root = this.cfg.root;
     const targets: RescueTarget[] = [];
+    const notes: string[] = [];
     const state = root ? readSlotState(root) : { slots: [] };
     if (root) for (const s of state.slots) if (s.holder === msg.session || s.freedFrom === msg.session) targets.push({ dir: slotCheckout(root, s.id), label: `ffu ${s.id}`, slot: s.id });
     const sb = msg.sandbox ? this.pool.list().find((x) => x.id === msg.sandbox) : undefined;
-    if (sb?.path) for (const dir of clonesIn(sb.path, 2)) targets.push({ dir, label: dir === sb.path ? `sandbox ${sb.id}` : `${sb.id}/${path.relative(sb.path, dir).split(path.sep).join('/')}` });
+    // The w7016 review, H1: a sandbox another worker runs in now, or one on another branch than the moved worker's, is not
+    // this worker's to read: its files are that worker's. (The portal sends no sandbox another worker holds, running or not.)
+    const others = sb ? this.placedIn(sb.id).filter((s) => s !== msg.session) : [];
+    if (sb && others.length) notes.push(`sandbox ${sb.id} was not read: worker ${others.join(', ')} holds it now`);
+    else if (sb && msg.branch && sb.kind !== 'light' && sb.branch && sb.branch !== msg.branch) notes.push(`sandbox ${sb.id} was not read: it is on ${sb.branch} now, not ${msg.branch}`);
+    else if (sb?.path) for (const dir of await clonesIn(sb.path, 2)) targets.push({ dir, label: dir === sb.path ? `sandbox ${sb.id}` : `${sb.id}/${path.relative(sb.path, dir).split(path.sep).join('/')}` });
     const temp = this.sessionTemps(msg.session).find((d) => fs.existsSync(d));
     const scratch = path.join(temp ?? this.sessionTemp(msg.session), RESCUE_SCRATCH);
     const report = await runMoveRescue({
@@ -2013,9 +2031,10 @@ export class Daemon {
       targets,
       ...(temp ? { tempDir: temp } : {}),
       scratch,
+      // A read (READ_ONLY_GIT) gets a minute; a snapshot or a push its five (the w7016 review, M3).
       git: (args, cwd, env) =>
         new Promise((resolve) =>
-          gitExecFile(args, { cwd, env: { ...process.env, ...env }, timeout: 5 * 60_000, maxBuffer: 16 * 1024 * 1024, windowsHide: true }, (err, out, e) =>
+          gitExecFile(args, { cwd, env: { ...process.env, ...env }, timeout: env?.GIT_OPTIONAL_LOCKS === '0' ? 60_000 : 5 * 60_000, maxBuffer: 16 * 1024 * 1024, windowsHide: true }, (err, out, e) =>
             resolve({ code: err ? (typeof (err as unknown as { code?: unknown }).code === 'number' ? ((err as unknown as { code: number }).code) : 1) : 0, out, err: e || (err ? err.message : '') }),
           ),
         ),
@@ -2030,12 +2049,14 @@ export class Daemon {
       },
       ...(msg.githubToken ? { pushEnv: githubNetEnv(msg.githubToken) } : {}),
     });
+    if (notes.length) report.notes = notes;
     const earlier = (state.rescues ?? []).filter((r) => r.holder === msg.session || r.holder === msg.session.slice(0, 8));
     if (earlier.length) report.slotRescues = earlier.map((r) => ({ branch: r.pushedAs ?? r.branch, pushed: r.pushed, slot: r.slot }));
     log(`move rescue (w6998): ${msg.session} (${msg.request}), ${msg.save ? 'saved' : 'read only'}: ${report.checkouts.map((c) => `${c.label} ${c.dirty}/${c.unpushed}${c.rescue ? ` -> ${c.rescue.ref}${c.rescue.pushed ? ' pushed' : ''}` : ''}`).join(', ') || 'no checkouts'}; temp ${report.temp ? `${report.temp.files} file(s)${report.temp.attachment ? ` -> ${report.temp.attachment}` : ''}` : 'none'}`);
     return report;
   }
 
+  /** The temp folder a session uses: a Medium one's in Medium agents' temp root once w5862's switch made it. */
   private sessionTemp(id: string): string {
     const m = this.mediumFolders().tempRoot;
     if (m) {

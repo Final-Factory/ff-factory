@@ -86,6 +86,8 @@ export interface MoveRescueTemp {
   skipped: number;
   /** A few of the newest, relative to the folder. */
   sample: string[];
+  /** The walk ran out of its budget (machine/moveRescue.ts WALK_BUDGET): files past it were not looked at. */
+  stopped?: boolean;
   attachment?: string;
   error?: string;
 }
@@ -98,6 +100,8 @@ export interface MoveRescueReport {
   at: string;
   checkouts: MoveRescueCheckout[];
   temp?: MoveRescueTemp;
+  /** What the rescue did not read, and why ("sandbox slot1 was not read: worker 1234abcd holds it now"; the w7016 review, H1). */
+  notes?: string[];
   /** Branches an earlier slot take saved this session's work on (w5885), with whether they are on origin. */
   slotRescues?: { branch: string; pushed: boolean; slot: string }[];
 }
@@ -106,7 +110,7 @@ const mb = (n: number) => (n >= 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(1)} M
 
 /** Whether the report found anything the new worker lacks. */
 export function rescueFoundWork(r: MoveRescueReport): boolean {
-  return r.checkouts.some((c) => c.dirty || c.unpushed || c.rescue) || !!r.temp?.files || !!r.slotRescues?.length;
+  return r.checkouts.some((c) => c.dirty || c.unpushed || c.rescue) || !!r.temp?.files || !!r.slotRescues?.length || !!r.notes?.length;
 }
 
 /**
@@ -128,11 +132,12 @@ export function rescueText(r: MoveRescueReport, machine: string): string {
   for (const s of r.slotRescues ?? []) parts.push(`an earlier take of ${machine} ffu ${s.slot} saved this worker's work as branch ${s.branch}${s.pushed ? ' (on origin)' : ` (on ${machine} only, not pushed yet)`}`);
   const t = r.temp;
   if (t?.files) {
-    const list = t.sample.length ? `: ${t.sample.join(', ')}${t.files > t.sample.length ? ', …' : ''}` : '';
+    const list = `${t.sample.length ? `: ${t.sample.join(', ')}${t.files > t.sample.length ? ', …' : ''}` : ''}${t.stopped ? ' (the folder is too big to list whole: look in it for more)' : ''}`;
     if (t.attachment) parts.push(`its temp folder's ${t.files} file(s) (${mb(t.bytes)}${t.skipped ? `, ${t.skipped} too big left out` : ''}) are in attachment ${t.attachment}, a .tar.gz (fetch_attachment, then \`tar -xzf\`)${list}`);
     else if (t.error) parts.push(`its temp folder holds ${t.files} file(s) (${mb(t.bytes)}) the rescue could not publish (${t.error})${list}`);
     else parts.push(`its temp folder on ${machine} holds ${t.files} file(s) (${mb(t.bytes)}), not published${list}`);
   }
+  for (const n of r.notes ?? []) parts.push(`${machine} ${n}`);
   if (!parts.length) return `the move rescue (w6998) found nothing unpushed in ${r.session}'s checkouts on ${machine}, and no files in its temp folder`;
   const tail = r.saved ? '' : `. FF Factory's move rescue only reads on ${machine} for now (moveRescue "warn"): ask your orchestrator to have that work pushed or published from ${machine} before you redo it`;
   return `the move rescue (w6998) found on ${machine}: ${parts.join('; ')}${tail}`;

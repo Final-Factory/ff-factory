@@ -7,4 +7,6 @@
   and names both in the handover; a computer that is offline at the move is rescued when it is back, and the new worker
   is told then. The owner's setting `moveRescue` (set_app_config) is unset: `"warn"` on LothDesktop, `"off"` elsewhere;
   `"off"` is the recovery switch. Needs a portal deploy and the daemon update. Docs: machines.md ("The move rescue").
+  Its independent review (w7016) is fixed for "warn": it never reads a sandbox another worker holds, its git reads take no
+  index lock and it writes nothing, its temp folder walk is capped, and a move waits a minute at most for it.
   Tests: `moveRescue.test.ts` (machine and server), `moveRescueMove.test.ts`.

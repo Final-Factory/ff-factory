@@ -12,7 +12,7 @@ import { Identity } from './identity.ts';
 import { latestWorker } from '../shared/blockers.ts';
 import type { Computer } from './placement.ts';
 import type { Config } from './config.ts';
-import type { Requester, SessionInfo, UserInfo, WorkItem } from '../shared/types.ts';
+import type { Machine, Requester, SessionInfo, UserInfo, WorkItem } from '../shared/types.ts';
 
 /**
  * w6998: the move rescue, seen from the move (the setup is resumeMoveOnce.test.ts's). Earlier header, kept for the setup:
@@ -179,4 +179,23 @@ test('w6998: until the enforce PR, a move rescue set to "on" only reads', async 
   await settled();
   assert.deepEqual(asked, [false]);
   assert.equal((hbs[0] as { saved?: string }).saved, undefined, 'nothing found at warn: nothing in the handover');
+});
+
+test('w6998, the w7016 review H1: the rescue never reads a sandbox that was released or that another worker holds now', async (t) => {
+  const { cfg, machines, store, hbs, worker, request, queued, roomMove, settled } = await setup(t);
+  (cfg as unknown as { moveRescue: unknown }).moveRescue = { machines: { m3: 'warn' } };
+  const m = machines as unknown as { canMoveRescue: (id: string) => boolean; moveRescue: (id: string, a: { sandbox?: string; branch?: string }, ms?: number) => Promise<unknown> };
+  const asked: { sandbox?: string; branch?: string; ms?: number }[] = [];
+  m.canMoveRescue = () => true;
+  m.moveRescue = async (_id, a, ms) => (asked.push({ sandbox: a.sandbox, branch: a.branch, ms }), { ...REPORT, saved: false, checkouts: [] });
+  // slot1 is held now by worker e7e7e7e7, which took other work there.
+  store.machines.set('m3', { id: 'm3', sandboxes: [{ id: 'slot1', branch: 'other', base: 'origin/master', path: '/x/slot1', purpose: '', status: 'ready', createdAt: OLD, unity: { state: 'stopped' }, sessionIds: ['e7e7e7e7'] }] } as unknown as Machine);
+  const d5 = worker('d5ab39da', { machineId: 'm3', machineSandbox: 'slot1' });
+  request(['d5ab39da']);
+  assert.equal(roomMove(d5, queued('d5ab39da', 'go on')), true);
+  await settled();
+  assert.equal(asked.length, 1);
+  assert.equal(asked[0]!.sandbox, undefined, 'another worker holds slot1: not sent');
+  assert.equal(asked[0]!.ms, 60_000, 'a warn rescue waits a minute at most');
+  assert.match((hbs[0] as { saved?: string }).saved ?? '', /m3 sandbox slot1 was not read: worker e7e7e7e7 holds it now/);
 });

@@ -57,6 +57,8 @@ import { cliTranscriptPath } from './cliTranscript.ts';
 /** w6998: how long after a computer's hello its pending move rescues run (its daemon settles first), and how often one is tried. */
 const RESCUE_AFTER_HELLO_MS = 20_000;
 const RESCUE_TRIES = 5;
+/** w6998, the w7016 review M3: how long a move waits for a "warn" rescue, which only reads (an "on" one has its five minutes). */
+const RESCUE_WARN_MS = 60_000;
 const LIVE_STATE = z.enum(WORK_LIVE_STATES as unknown as [WorkLiveState, ...WorkLiveState[]]);
 import { ROOT, branded, claudeAiConnectorsFor, configPath, privacyGuardsOn, projectBrief, projectOf, connectorEnv, ownerLine, pinnedVaultEntry, publicIdentityLine, publicIdentityOf, type Config, hostSoftFreeGB, type HostGuardConfig } from './config.ts';
 import { dryRun, refuseInDryRun } from './dryRun.ts';
@@ -4417,18 +4419,22 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const mode = moveRescueMode(this.cfg.moveRescue, m);
     if (mode === 'off') return undefined;
     const ids = reqs.map((w) => w.id).join(', ');
+    // The w7016 review, H1: a released sandbox may be another worker's now (its work was saved on its branch at the release).
+    const sandbox = info.placeReleased ? undefined : info.machineSandbox;
+    const held = this.rescueSandbox(info, sandbox);
     if (!this.machines.canMoveRescue(m)) {
       if (mode !== 'on') {
         console.log(`move rescue (w6998, warn): ${info.id} on ${m} (${ids}) moves to ${to}; its daemon cannot run the rescue now (offline, or older than w6998), so nothing was read; at "on" it would wait for ${m}`);
         return undefined;
       }
-      info.rescuePending = { machine: m, requests: reqs.map((w) => w.id), at: new Date().toISOString(), to, ...(branch ? { branch } : {}) };
+      info.rescuePending = { machine: m, requests: reqs.map((w) => w.id), at: new Date().toISOString(), to, ...(branch ? { branch } : {}), ...(sandbox ? { sandbox } : {}) };
       this.store.putSession(info);
       console.log(`move rescue (w6998): ${info.id} on ${m} (${ids}) moves to ${to} with ${m} unreachable: its rescue waits for ${m} to say hello again`);
       return pendingRescueText(m, info.id, branch);
     }
     try {
-      const r = await this.machines.moveRescue(m, { session: info.id, request: reqs[0]!.id, ...(info.machineSandbox ? { sandbox: info.machineSandbox } : {}), save: mode === 'on', ...this.rescueToken(m, info.id) });
+      const r = await this.machines.moveRescue(m, { session: info.id, request: reqs[0]!.id, ...(held.sandbox ? { sandbox: held.sandbox } : {}), ...(branch ? { branch } : {}), save: mode === 'on', ...this.rescueToken(m, info.id) }, mode === 'on' ? undefined : RESCUE_WARN_MS);
+      if (held.note) r.notes = [...(r.notes ?? []), held.note];
       const text = rescueText(r, m);
       console.log(`move rescue (w6998, ${mode}): ${info.id} on ${m} (${ids}) moves to ${to}: ${text}`);
       return rescueFoundWork(r) || mode === 'on' ? text : undefined;
@@ -4437,6 +4443,17 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       console.warn(`move rescue (w6998, ${mode}): ${info.id} on ${m} (${ids}) moves to ${to}; the rescue failed: ${why}`);
       return `the move rescue (w6998) on ${m} failed (${why}): start from what its worker pushed, and ask your orchestrator before you redo work it may have left there`;
     }
+  }
+
+  /**
+   * w6998, the w7016 review H1: the sandbox the rescue may read for worker `info`, or why not: one another worker is placed in
+   * now (running or stopped) holds that worker's files, never this one's.
+   */
+  private rescueSandbox(info: SessionInfo, sandbox: string | undefined): { sandbox?: string; note?: string } {
+    if (!sandbox || !info.machineId) return {};
+    const sb = this.store.machines.get(info.machineId)?.sandboxes?.find((x) => x.id === sandbox);
+    const others = (sb?.sessionIds ?? []).filter((s) => s !== info.id);
+    return others.length ? { note: `sandbox ${sandbox} was not read: worker ${others.join(', ')} holds it now` } : { sandbox };
   }
 
   private rescueToken(machineId: string, sessionId: string): { githubToken?: string } {
@@ -4460,10 +4477,12 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       const mode = moveRescueMode(this.cfg.moveRescue, p.machine);
       if (mode === 'off' || !this.machines.canMoveRescue(p.machine)) continue;
       this.rescuing.add(info.id);
+      const held = this.rescueSandbox(info, p.sandbox);
       void this.machines
-        .moveRescue(p.machine, { session: info.id, request: p.requests[0] ?? 'unknown', ...(info.machineSandbox ? { sandbox: info.machineSandbox } : {}), save: mode === 'on', ...this.rescueToken(p.machine, info.id) })
+        .moveRescue(p.machine, { session: info.id, request: p.requests[0] ?? 'unknown', ...(held.sandbox ? { sandbox: held.sandbox } : {}), ...(p.branch ? { branch: p.branch } : {}), save: mode === 'on', ...this.rescueToken(p.machine, info.id) }, mode === 'on' ? undefined : RESCUE_WARN_MS)
         .then(
           (r) => {
+            if (held.note) r.notes = [...(r.notes ?? []), held.note];
             delete info.rescuePending;
             this.store.putSession(info);
             const text = rescueText(r, p.machine);
@@ -5362,6 +5381,8 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       }
     }
     // w6998: the rest of its work (its ffu slots, unpushed commits, its temp folder's clones and files) for the new worker.
+    // Its check-in is cancelled first, so it cannot resume while the rescue runs (the w7016 review, M3).
+    this.waker.cancel(info.id);
     const rescued = await this.rescueForMove(info, reqs, to, branch);
     if (rescued) saved = saved ? `${saved}; ${rescued}` : rescued;
     // lothsahn: "When it moves workers to another box, it should request they clean up and force those slots to be released".

@@ -367,7 +367,7 @@ export type ToDaemon =
    * checkouts and temp folder, and with `save` push what is not on origin to rescue branches and publish its temp folder's
    * files. Answered by move_rescue_result. Sent only to a daemon whose hello offered `moveRescue`.
    */
-  | { type: 'move_rescue'; id: string; session: string; request: string; sandbox?: string; save: boolean; githubToken?: string }
+  | { type: 'move_rescue'; id: string; session: string; request: string; sandbox?: string; branch?: string; save: boolean; githubToken?: string }
   /**
    * The urgent release lane's Steam login check or upload (w5551, server/steamUpload.ts, docs/steam-upload.md), checked by
    * the portal first: the daemon copies `runs` (each inside the calling session's sandbox or temp folder) into `<root>/steam`,

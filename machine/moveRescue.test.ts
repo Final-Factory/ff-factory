@@ -154,8 +154,8 @@ test('w6998: the temp folder is packed without its clones and caches, as a .tar.
   fs.renameSync(clone, path.join(temp, 'ff-factory'));
   const inner = path.join(temp, 'ff-factory');
   fs.writeFileSync(path.join(inner, 'a.txt'), 'dirty\n');
-  assert.deepEqual(clonesIn(temp), [inner]);
-  const listed = tempFiles(temp).files.map((f) => f.rel).sort();
+  assert.deepEqual(await clonesIn(temp), [inner]);
+  const listed = (await tempFiles(temp)).files.map((f) => f.rel).sort();
   assert.deepEqual(listed, ['notes.md', 'review/stills/a.png']);
   const d = deps(root, { tempDir: temp, scratch: path.join(temp, RESCUE_SCRATCH) });
   const r = await runMoveRescue(d);
@@ -190,5 +190,40 @@ test('w6998: packTar writes long names a tar reads', async () => {
   const t = spawnSync('tar', ['-tzf', out], { encoding: 'utf8' });
   if (!t.error) assert.equal(t.status, 0, t.stderr);
   if (!t.error) assert.ok(t.stdout.split(/\r?\n/).includes(rel), t.stdout);
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('w6998, the w7016 review M1: at "warn" the checkout\'s index and the temp folder are not written', async () => {
+  const { root, clone } = setup();
+  fs.writeFileSync(path.join(clone, 'a.txt'), 'two\n');
+  // An index older than its files: a plain `git status` would refresh and rewrite it.
+  const index = path.join(clone, '.git', 'index');
+  const old = new Date(Date.now() - 3600_000);
+  fs.utimesSync(index, old, old);
+  fs.utimesSync(path.join(clone, '.gitignore'), new Date(), new Date());
+  const before = fs.statSync(index).mtimeMs;
+  const temp = path.join(root, 'ffa-abcdef12');
+  fs.mkdirSync(temp);
+  fs.writeFileSync(path.join(temp, 'notes.md'), 'n');
+  const d = deps(root, { save: false, targets: [{ dir: clone, label: 'sandbox slot2' }], tempDir: temp, scratch: path.join(temp, RESCUE_SCRATCH) });
+  const r = await runMoveRescue(d);
+  assert.equal(r.checkouts[0]!.dirty, 1);
+  assert.equal(fs.statSync(index).mtimeMs, before, 'the index was not rewritten');
+  assert.ok(!fs.existsSync(path.join(clone, '.git', 'index.lock')));
+  assert.deepEqual(fs.readdirSync(temp), ['notes.md'], 'no scratch folder made at warn');
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('w6998, the w7016 review M2: the temp folder walk stops at its budget and says so', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'w6998-walk-'));
+  for (let i = 0; i < 30; i++) fs.writeFileSync(path.join(root, `f${i}.txt`), 'x');
+  fs.mkdirSync(path.join(root, 'deep'));
+  fs.writeFileSync(path.join(root, 'deep', 'late.txt'), 'x');
+  const all = await tempFiles(root);
+  assert.equal(all.stopped, false);
+  assert.equal(all.files.length, 31);
+  const cut = await tempFiles(root, undefined, { entries: 10, ms: 60_000 });
+  assert.equal(cut.stopped, true);
+  assert.equal(cut.files.length, 0, 'a folder past the cap is not listed');
   fs.rmSync(root, { recursive: true, force: true });
 });

@@ -3769,7 +3769,7 @@ export class MachineManager {
   }
 
   /** The move rescue of worker `session` on the machine (w6998, machine/moveRescue.ts): what it found, and with `save` kept. */
-  moveRescue(machineId: string, a: { session: string; request: string; sandbox?: string; save: boolean; githubToken?: string }, timeoutMs = 5 * 60_000): Promise<MoveRescueReport> {
+  moveRescue(machineId: string, a: { session: string; request: string; sandbox?: string; branch?: string; save: boolean; githubToken?: string }, timeoutMs = 5 * 60_000): Promise<MoveRescueReport> {
     if (!this.canMoveRescue(machineId)) return Promise.reject(new Error(`${machineId}'s daemon does not run the move rescue now (offline, or it needs a daemon update)`));
     return new Promise<MoveRescueReport>((resolve, reject) => {
       const id = randomUUID();
@@ -3779,7 +3779,7 @@ export class MachineManager {
       }, timeoutMs);
       this.rescueCalls.set(id, { machine: machineId, sandbox: `${a.session}'s work`, resolve, reject, timer });
       try {
-        this.post(machineId, { type: 'move_rescue', id, session: a.session, request: a.request, ...(a.sandbox ? { sandbox: a.sandbox } : {}), save: a.save, ...(a.githubToken ? { githubToken: a.githubToken } : {}) });
+        this.post(machineId, { type: 'move_rescue', id, session: a.session, request: a.request, ...(a.sandbox ? { sandbox: a.sandbox } : {}), ...(a.branch ? { branch: a.branch } : {}), save: a.save, ...(a.githubToken ? { githubToken: a.githubToken } : {}) });
       } catch (e) {
         clearTimeout(timer);
         this.rescueCalls.delete(id);
