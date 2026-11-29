@@ -43,6 +43,7 @@ export const FEATURE_KEYS = [
   'toolsDiskLock',
   'winCiFirst',
   'runnerPriority',
+  'ciHookRefresh',
   'pathFence',
   'storeLock',
   'sharedLock',

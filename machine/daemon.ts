@@ -133,6 +133,7 @@ import { BenchRunners, isOpsRunner, readListenerLog, readRunnersFile, runnerCens
 import { applyDaemonTmpdir, systemTempDir } from './daemonTemp.ts';
 import { DROPIN_NAME, RunnerUnits, findRunnerUnits, runnerTempDir } from './runnerUnits.ts';
 import { RunnerEnv, runnerEnvOps, sameRoot } from './runnerEnv.ts';
+import { HOOK_FILES, HookRefresh, hookRefreshMode, readText, writeTextAtomic } from './hookRefresh.ts';
 import { RunnerOwnership, ownedUnits, readInstall } from './runnerOwner.ts';
 import { CI_FIRST, CiFirst, linuxReads, parseScopeList, parseScopeShow } from './ciFirst.ts';
 import { WIN_CI_FIRST, WinCiFirst, machineBusyMs, readLowered, writeLowered } from './ciFirstWin.ts';
@@ -344,6 +345,12 @@ export interface DaemonConfig {
    * everywhere else, BEAST always; "off" stops it. Read at the daemon's start.
    */
   runnerPriority?: 'off' | 'warn' | 'enforce';
+  /**
+   * w6847: each CI runner's installed ci-park hook copy (<runner>/bench-hook/bench_queue.py, ci_runner_hook.sh) is
+   * rewritten when it differs from the game repo's origin/master (machine/hookRefresh.ts). Unset or "enforce" refreshes,
+   * "warn" only logs, "off" stops it. Read at the daemon's start.
+   */
+  ciHookRefresh?: 'off' | 'warn' | 'enforce';
   /**
    * w6853: CI runner folders this daemon owns besides those machine/runnerOwner.ts finds by itself (under <root>/ffu-runners,
    * whose bench hook names this worker root, or hookless outside every ffu-runners folder on the main install). Warn-only for
@@ -779,6 +786,7 @@ export class Daemon {
   readonly runnerUnits: RunnerUnits;
   /** w5999: the macOS and Windows runners' temp folders inside the worker root (machine/runnerEnv.ts). */
   readonly runnerEnv?: RunnerEnv;
+  readonly hookRefresh: HookRefresh;
   readonly ciFirst: CiFirst;
   /** w6110: the same on a Windows CI-first machine (WIN_CI_FIRST: lothdesktop), by priority class; warn only so far: it logs. */
   readonly winCiFirst: WinCiFirst;
@@ -1407,6 +1415,26 @@ export class Daemon {
         now: () => Date.now(),
       });
     }
+    // w6847: the runners' ci-park hook copies kept as the game repo's origin/master has them (machine/hookRefresh.ts)
+    this.hookRefresh = new HookRefresh({
+      mode: hookRefreshMode(real, cfg.ciHookRefresh),
+      source: async () => {
+        const out: Record<string, string> = {};
+        for (const f of HOOK_FILES) {
+          out[f.name] = await new Promise<string>((resolve, reject) =>
+            execFileOffThread('git', ['-C', cfg.repoPath, 'show', `origin/master:${f.repo}`], { timeout: 60_000, windowsHide: true, maxBuffer: 8 << 20 }, (err, stdout, stderr) => (err ? reject(new Error(`git show origin/master:${f.repo}: ${(String(stderr) || err.message).trim().slice(0, 300)}`)) : resolve(String(stdout)))),
+          );
+        }
+        return out;
+      },
+      census: async () => runnerCensus(await pd.procs()),
+      opsRunner: (root) => isOpsRunner(root),
+      owns: (root) => owners.mine(root, 'ci hook refresh'),
+      read: (file) => readText(file),
+      write: (file, text, exec) => writeTextAtomic(file, text, exec),
+      log: (line) => log(line),
+      now: () => Date.now(),
+    });
     // w5322: on a CI-first machine (CI_FIRST: biscuit) FF Factory's own scopes run below its CI runners (machine/ciFirst.ts)
     const userctl = (args: string[]) =>
       new Promise<string>((resolve, reject) =>
@@ -2374,6 +2402,7 @@ export class Daemon {
     this.timers.push(setInterval(loopLabel('timer loadGate.tick', () => void this.loadGate.tick().then(() => this.sendRunnerHold())), 5_000));
     this.timers.push(setInterval(loopLabel('timer runnerUnits.tick', () => void this.runnerUnits.tick()), 60_000));
     if (this.runnerEnv) this.timers.push(setInterval(loopLabel('timer runnerEnv.tick', () => void this.runnerEnv?.tick()), 60_000));
+    this.timers.push(setInterval(loopLabel('timer hookRefresh.tick', () => void this.hookRefresh.tick()), 60_000));
     if (this.ciFirst.enabled) this.timers.push(setInterval(loopLabel('timer ciFirst.tick', () => void this.ciFirst.tick()), 60_000));
     if (this.runnerPriority.mode !== 'off') {
       let tickFailing = false; // said once, not every minute
