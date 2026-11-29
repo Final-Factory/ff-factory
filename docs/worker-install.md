@@ -171,22 +171,24 @@ path the account's environment names.
 - **The log:** `elevated.log` is the one file the account may read, and the caller reads it back with the old route's
   log. Everything else is deleted after the run, refused or not, and the folder after a day.
 
-**Warn only** (the lockout rule): if the folder cannot be made or checked, the route before w7036 runs, with a
-`WARNING: protected elevated launch` line. The same happens when a copy's hash differs. `FFW_ELEVATED_ROUTE=enforce`
-refuses both (exit 86); making that the default is a later PR, w7049, and needs lothsahn's go.
+**Enforce by default** (since w7049): if the folder cannot be made or checked, or a copy's hash differs, the launch is
+refused (exit 86, a `FAILED: protected elevated launch` line in the protected log) and no step runs. Before w7049 it
+was warn only: `FFW_ELEVATED_ROUTE=warn` still is, running the route before w7036 with a
+`WARNING: protected elevated launch` line instead.
 
 **Recovery** with nobody at the PC: set `FFW_ELEVATED_ROUTE=old` in the environment of the installer or update, over the
 portal's ssh. It runs the same node, script and arguments as before w7036, through the same `ELEVATE_PS`.
+`FFW_ELEVATED_ROUTE=warn` is the milder one: it still tries the protected route and falls back only when it fails.
 
 **What it does not close:**
 - The elevated `powershell.exe` itself starts with an environment UAC builds from the account's `HKCU\Environment`, so a
   `COR_PROFILER` set there loads into it. CLR settings the account can write under `HKCU\Software\Microsoft\.NETFramework`
   may reach both elevated PowerShells the same way (a guess, not checked).
-- Under warn, any failure in the copy step falls back to the checkout's code, not only a folder that was already there.
+- Under `FFW_ELEVATED_ROUTE=warn`, any failure in the copy step falls back to the checkout's code, not only a folder that was already there.
   An account can force that: delete or lock a source file after the installer reads it, so the copy fails. The bootstrap
   writes the reason to the protected `elevated.log` before the checkout's code starts (w7058), and it does the same for a
   changed copy's hash. The installer joins that log into what it shows, so the account can make the downgrade happen but
-  cannot hide it. Enforce (w7049) refuses instead.
+  cannot hide it. Enforce, the default since w7049, refuses instead.
 - The checkout is writable by the account at rest. The route closes the gap between the installer reading the code and
   the elevated half running it, not a change made before the installer starts.
 - A process that is already elevated (an administrator's ssh update) still runs the steps itself, from its own code.

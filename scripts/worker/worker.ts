@@ -1834,7 +1834,7 @@ export async function launchElevated(steps: ElevatedStep[], o: { tag?: string; r
     // Every log that holds text, the protected folder's first (the account may read it there, not write it).
     const logs = readElevatedLogs(plan.logs);
     const text = [...plan.warnings, logs.text].join('\n');
-    if (code === ELEVATED_REFUSED) throw new Error(`the protected elevated launch refused (w7036, FFW_ELEVATED_ROUTE=enforce): ${(text || out).trim().slice(-600)}`);
+    if (code === ELEVATED_REFUSED) throw new Error(`the protected elevated launch refused (w7036, enforce by default since w7049; FFW_ELEVATED_ROUTE=old is the recovery): ${(text || out).trim().slice(-600)}`);
     if (code !== 0) throw new Error(`the administrator step failed or was declined (${code}): ${(text || out).trim().slice(-600)}`);
     // w6665: every step writes its log; an empty one under strict means the elevated half never ran.
     if (o.strict && !logs.found) throw new Error(`the administrator step did not run (no log): ${out.trim().slice(-600)}`);
