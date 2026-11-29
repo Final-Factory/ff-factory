@@ -1231,6 +1231,11 @@ export class Daemon {
         // w6316 finding 2: its layouts and leases in players/<slot> are the daemon's writes for the shared-lock watch.
         daemonWrites: (folders) => this.sharedWrites.begin(folders),
         lastInputAt: () => this.personInputAt,
+        // w7026: the pool settings' cap on a leg's player frame rate (the portal's welcome, else daemon.json's)
+        playerMaxFps: () => this.currentPool()?.playerMaxFps,
+        // w7026: launch flags no leg's player here is started with (a belt for a portal that does not refuse them up front)
+        playerRefusedArgs: () => this.currentPool()?.playerRefusedArgs,
+        machineId: cfg.id,
         // w1996: on a worker computer the run queues like any timed leg and borrows a free sandbox's player slots
         worker: {
           sandboxIds: () => (this.pool ? this.pool.list().map((sb) => sb.id) : []),

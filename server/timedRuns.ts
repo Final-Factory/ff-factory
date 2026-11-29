@@ -14,7 +14,7 @@ import type { AttachmentStore } from './attachments.ts';
 import { publicRef } from './attachments.ts';
 import { readJsonDurable, writeJsonDurable } from './durable.ts';
 import { priorityIndex, type AttachmentRef, type Machine, type WorkPriority } from '../shared/types.ts';
-import { legOrder, legPlanS, MAX_VARIANTS, PIECE_MAX_BYTES, runBoundMinutes, runPlanMinutes, runTurns, timedArgsProblem, timedPlanProblem, timedSettingsOf, TURN_PLAN_MS, variantNameProblem, type LegSummary, type Piece, type TimedRunOrder, type TimedSettings, type TimedVariant } from '../shared/timedRun.ts';
+import { legOrder, legPlanS, MAX_VARIANTS, PIECE_MAX_BYTES, refusedArgIn, refusedArgText, runBoundMinutes, runPlanMinutes, runTurns, timedArgsProblem, timedPlanProblem, timedSettingsOf, TURN_PLAN_MS, variantNameProblem, type LegSummary, type Piece, type TimedRunOrder, type TimedSettings, type TimedVariant } from '../shared/timedRun.ts';
 import { SMALL_TIMED_MAX_AGENTS } from './timedAsk.ts';
 
 export type TimedRunState = 'uploading' | 'queued' | 'sent' | 'running' | 'done' | 'failed';
@@ -147,6 +147,17 @@ export interface TimedTarget {
   agents: number;
   /** A person's hold on it (deps.held): no new run goes there until it is lifted. */
   held?: string;
+  /** w7026: launch flags its players are never started with (Machine.playerRefusedArgs): no run with one in a variant goes there. */
+  refusedArgs?: string[];
+}
+
+/** w7026: why a computer takes no run of these variants (one holds a flag it refuses, case-insensitively), or undefined. */
+export function refusedVariantText(t: Pick<TimedTarget, 'id' | 'refusedArgs'>, variants: readonly Pick<TimedVariant, 'name' | 'args'>[]): string | undefined {
+  for (const v of variants) {
+    const flag = refusedArgIn(t.refusedArgs, v.args);
+    if (flag) return refusedArgText(t.id, flag, v.name);
+  }
+  return undefined;
 }
 
 /**
@@ -260,7 +271,7 @@ export class TimedRuns {
       const small = isPlayOnly(m) ? undefined : this.d.smallWorker?.(m);
       if (!isPlayOnly(m) && !small) continue;
       const held = this.d.held?.(m.id);
-      out.push({ ...(held ? { held } : {}), id: m.id, kind: isPlayOnly(m) ? 'play-only' : 'small', online: this.d.isOnline(m.id), offers: this.d.offers(m.id), why: isPlayOnly(m) ? m.playOnly!.trim() : `a ${small!.agents > SMALL_TIMED_MAX_AGENTS ? 'big' : 'small'} worker computer (${small!.agents} agent slot${small!.agents === 1 ? '' : 's'})`, runs: this.runsOn(m.id), ...(m.platform ? { platform: m.platform } : {}), agents: small?.agents ?? 0 });
+      out.push({ ...(held ? { held } : {}), id: m.id, kind: isPlayOnly(m) ? 'play-only' : 'small', online: this.d.isOnline(m.id), offers: this.d.offers(m.id), why: isPlayOnly(m) ? m.playOnly!.trim() : `a ${small!.agents > SMALL_TIMED_MAX_AGENTS ? 'big' : 'small'} worker computer (${small!.agents} agent slot${small!.agents === 1 ? '' : 's'})`, runs: this.runsOn(m.id), ...(m.platform ? { platform: m.platform } : {}), ...(m.playerRefusedArgs?.length ? { refusedArgs: m.playerRefusedArgs } : {}), agents: small?.agents ?? 0 });
     }
     return out;
   }
@@ -275,23 +286,29 @@ export class TimedRuns {
    * one now (w2048, lothsahn: "Timings can't be compared across machines at all": a second run elsewhere would not compare
    * with the first), else the first Windows target (rankTargets).
    */
-  private target(named: unknown, who?: { session: string; requests: string[] }): string {
+  private target(named: unknown, who?: { session: string; requests: string[] }, variants: readonly Pick<TimedVariant, 'name' | 'args'>[] = []): string {
     const all = this.windowsTargets();
+    const refused = (t: TimedTarget) => refusedVariantText(t, variants);
     if ((named === undefined || named === '') && who) {
       const prev = this.list()
         .filter((r) => r.session === who.session || r.requests.some((q) => who.requests.includes(q)))
         .sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1))[0];
       const t = prev && all.find((x) => x.id === prev.machine);
-      if (t && t.online && t.offers && !t.held) return t.id;
+      if (t && t.online && t.offers && !t.held && !refused(t)) return t.id;
     }
     if (named !== undefined && named !== '') {
       const t = all.find((x) => x.id.toLowerCase() === String(named).toLowerCase());
       if (!t) throw new Error(`${String(named)} takes no timed run (w1946, w1996: a play-only computer, or a small worker computer that takes timed runs, on Windows: a run plays Windows players); the ones that do: ${all.map((x) => x.id).join(', ') || 'none yet'}`);
       if (t.held) throw new Error(`${t.id} is held (${t.held}): no timed run goes there until the hold is lifted; leave machine unset for the next one, or call timed_place again with via "leg"`);
+      const no = refused(t);
+      if (no) throw new Error(no);
       return t.id;
     }
-    const first = all.find((x) => !x.held);
-    if (!first && all.length) throw new Error(`every computer that takes a timed run is held now (${all.map((x) => `${x.id}: ${x.held}`).join('; ')}); call timed_place again with via "leg"`);
+    // w7026: a computer that refuses a flag of the variants is not picked
+    const taking = all.filter((x) => !refused(x));
+    if (!taking.length && all.length) throw new Error(`no computer that takes a timed run takes this one: ${all.map((x) => refused(x)).join('; ')}`);
+    const first = taking.find((x) => !x.held);
+    if (!first && taking.length) throw new Error(`every computer that takes a timed run is held now (${taking.map((x) => `${x.id}: ${x.held}`).join('; ')}); call timed_place again with via "leg"`);
     if (first) return first.id; // offline: the run waits for it, and the answer says so
     throw new Error('no computer takes a timed run now (w1946, w1996: a play-only computer, or a small Windows worker computer that takes timed runs); time on your own computer with the bench queue instead (scripts/bench/probe_ab_win.sh)');
   }
@@ -312,7 +329,7 @@ export class TimedRuns {
     if (planProblem) throw new Error(planProblem);
     const s = a.save as { name?: unknown; size?: unknown; sha256?: unknown } | undefined;
     if (!s || !SHA.test(String(s.sha256)) || !Number.isSafeInteger(s.size) || Number(s.size) <= 0 || Number(s.size) > PIECE_MAX_BYTES) throw new Error('save: a .zip save of at most 64 MB');
-    const machine = this.target(a.machine, who);
+    const machine = this.target(a.machine, who, variants);
     const id = `tr_${randomBytes(5).toString('hex')}`;
     const need = new Map<string, number>();
     for (const v of variants) for (const p of v.pieces) need.set(p.sha256, p.size);
@@ -840,7 +857,7 @@ export class TimedRuns {
       // A paused (held) computer is as one offline whose return nobody knows: its runs move at once.
       const held = all.find((t) => t.id === r.machine)?.held;
       if (since === undefined || (!held && now - since < wait.ms)) continue;
-      const to = all.find((t) => t.id !== r.machine && t.online && t.offers && !t.held);
+      const to = all.find((t) => t.id !== r.machine && t.online && t.offers && !t.held && !refusedVariantText(t, r.order!.variants));
       const from = r.machine;
       const why = held ? `${from} is paused; unavailable (${held})` : `${from} ${this.d.isOnline(from) ? 'connected but not running timed runs' : 'offline'} for ${Math.round((now - since) / 60_000)} min, past the wait of ${wait.why}`;
       if (!to) {
@@ -927,7 +944,7 @@ export class TimedRuns {
     if (!live) return `${text} The portal sees ${r.behind.id} ${a ? a.state : 'no more'}, so it starts next.`;
     text += a.waitingSince ? ` ${a.id} waits for ${a.machine}'s exclusive bench ticket since ${at(a.waitingSince)}${a.line ? `: ${a.line}` : ''}.` : ` ${a.id} is ${a.state}${a.line ? `: ${a.line}` : ''}.`;
     if (a.waitingSince && this.now() - Date.parse(a.waitingSince) > 30 * 60_000) {
-      const free = this.windowsTargets().filter((t) => t.id !== r.machine && t.online && t.offers && !t.held && !t.runs.length).map((t) => t.id);
+      const free = this.windowsTargets().filter((t) => t.id !== r.machine && t.online && t.offers && !t.held && !t.runs.length && !(r.order && refusedVariantText(t, r.order.variants))).map((t) => t.id);
       text += free.length
         ? ` That is longer than one exclusive turn (30 minutes, w1832): ${free.join(', ')} take${free.length === 1 ? 's' : ''} timed runs and ${free.length === 1 ? 'is' : 'are'} free now. To move, stop this run (timed_place cancel "${r.id}") and call timed_run again with machine "${free[0]}".`
         : ' That is longer than one exclusive turn (30 minutes, w1832), and no other computer that takes timed runs is free now: it stays queued here.';
