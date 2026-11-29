@@ -32,6 +32,7 @@ import { StallProfiler } from '../server/stallProfile.ts';
 import { DAEMON_ENDING_MARKER, freezeWatchSettings, startFreezeWatch, type FreezeWatch } from './freezeWatch.ts';
 import { DAEMON_ALIVE_EVERY_MS, portalUnreachableBy, readSelfReboot, writeAlive, type PortalUnreachable } from './selfReboot.ts';
 import { execFileOffThread, useSpawnThread } from '../server/spawnThread.ts';
+import { gitExecFile } from '../server/safeGit.ts';
 import { useProbeGuard } from '../server/probeGuard.ts';
 import { warmScopeProbes } from './linuxScope.ts';
 import { FF_LANDLOCK, makeOpenRootChildren, readLockArgs, writeLockArgs } from './writeLock.ts';
@@ -1422,7 +1423,7 @@ export class Daemon {
         const out: Record<string, string> = {};
         for (const f of HOOK_FILES) {
           out[f.name] = await new Promise<string>((resolve, reject) =>
-            execFileOffThread('git', ['-C', cfg.repoPath, 'show', `origin/master:${f.repo}`], { timeout: 60_000, windowsHide: true, maxBuffer: 8 << 20 }, (err, stdout, stderr) => (err ? reject(new Error(`git show origin/master:${f.repo}: ${(String(stderr) || err.message).trim().slice(0, 300)}`)) : resolve(String(stdout)))),
+            gitExecFile(['-C', cfg.repoPath, 'show', `origin/master:${f.repo}`], { timeout: 60_000, windowsHide: true, maxBuffer: 8 << 20 }, (err, stdout, stderr) => (err ? reject(new Error(`git show origin/master:${f.repo}: ${(stderr || err.message).trim().slice(0, 300)}`)) : resolve(stdout))),
           );
         }
         return out;
