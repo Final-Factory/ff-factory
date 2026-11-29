@@ -768,6 +768,17 @@ export function linkUpdateMessage(machine: string, workId: string, r: LinkUpdate
   return `[machine update for ${workId}] ${head}${lines.length ? `\n${lines.join('\n')}` : ''}\nCheck with list_machines that ${machine} shows what was asked, tell the person, and close ${workId} with update_work once it is done.${r.rollback === 'failed' ? ' Its daemon needs a person (its daemon log): say so first.' : ''}`;
 }
 
+/** What ops_worker machine_update may change on a machine (w855 and every daemon.json switch since; docs/ops-worker.md). */
+export type MachineUpdateSettings = { maxSandboxes?: number; maxAgentsPerSandbox?: number; maxUnity?: number; devDrive?: boolean; moveToDevDrive?: boolean; devDriveMaxGB?: number; workerFence?: 'on' | 'off'; workerCaps?: 'off' | 'warn' | 'enforce'; transcriptLock?: 'on' | 'off'; storeLock?: 'off' | 'warn' | 'on'; editorTmpdir?: 'on' | 'off'; pathFence?: 'off' | 'warn' | 'on'; mediumAgentFolders?: 'warn' | 'on'; daemonTmpdir?: 'on' | 'off'; toolsDiskLock?: 'warn' | 'on'; winCiFirst?: 'off' | 'warn' | 'enforce'; sharedLock?: 'off' | 'warn' | 'on'; runnerPriority?: 'off' | 'warn' | 'enforce'; hostRestage?: 'warn' | 'on'; longRuns?: 'off' | 'warn' | 'on'; liveRunGuard?: 'off' | 'warn'; editorGitPackages?: 'off' | 'warn' | 'on'; readLog?: 'off' | 'warn'; slotFence?: 'off' | 'warn' | 'on'; helperHeal?: 'off' | 'warn' | 'on'; machineConfig?: 'warn' | 'enforce'; slotClaudeHome?: 'off' | 'warn' | 'on' };
+
+/** w7007: a machine update's settings as its daemon link's flags (w1596): the ones named, nothing unset or false. */
+export const machineUpdateLinkFlags = (o: MachineUpdateSettings): LinkUpdateFlags =>
+  Object.fromEntries(Object.entries({ maxSandboxes: o.maxSandboxes, maxAgentsPerSandbox: o.maxAgentsPerSandbox, maxUnity: o.maxUnity, devDrive: o.devDrive, moveToDevDrive: o.moveToDevDrive, devDriveMaxGB: o.devDriveMaxGB, workerFence: o.workerFence, workerCaps: o.workerCaps, transcriptLock: o.transcriptLock, storeLock: o.storeLock, editorTmpdir: o.editorTmpdir, pathFence: o.pathFence, mediumAgentFolders: o.mediumAgentFolders, daemonTmpdir: o.daemonTmpdir, toolsDiskLock: o.toolsDiskLock, winCiFirst: o.winCiFirst, sharedLock: o.sharedLock, runnerPriority: o.runnerPriority, hostRestage: o.hostRestage, longRuns: o.longRuns, liveRunGuard: o.liveRunGuard, editorGitPackages: o.editorGitPackages, readLog: o.readLog, slotFence: o.slotFence, helperHeal: o.helperHeal, machineConfig: o.machineConfig, slotClaudeHome: o.slotClaudeHome }).filter(([, v]) => v !== undefined && v !== false));
+
+/** w7007: the same settings as the installer's own command-line flags, for the ssh route (install.ps1 -Update, install.sh --update). */
+export const machineUpdateSshFlags = (platform: string | undefined, o: MachineUpdateSettings): string[] =>
+  workerUpdateFlags(platform, { maxSandboxes: o.maxSandboxes, maxAgentsPerSandbox: o.maxAgentsPerSandbox, maxUnity: o.maxUnity }, { devDrive: o.devDrive, moveToDevDrive: o.moveToDevDrive, devDriveMaxGB: o.devDriveMaxGB }, o.workerFence, o.workerCaps, o.transcriptLock, o.storeLock, o.editorTmpdir, o.pathFence, o.mediumAgentFolders, o.daemonTmpdir, o.toolsDiskLock, o.winCiFirst, o.sharedLock, o.runnerPriority, o.hostRestage, o.longRuns, o.liveRunGuard, o.editorGitPackages, o.readLog, o.slotFence, o.helperHeal, o.machineConfig, o.slotClaudeHome);
+
 /** The settings an installer update may change (w855), as its command-line flags: only those named, whole numbers. */
 export function workerUpdateFlags(
   platform: string | undefined,
@@ -1082,7 +1093,7 @@ export class OpsWorker {
    */
   machineInstall(
     caller: SessionInfo | undefined,
-    o: { machine: string; workId: string; maxSandboxes?: number; maxAgentsPerSandbox?: number; maxUnity?: number; devDrive?: boolean; moveToDevDrive?: boolean; devDriveMaxGB?: number; workerFence?: 'on' | 'off'; workerCaps?: 'off' | 'warn' | 'enforce'; transcriptLock?: 'on' | 'off'; storeLock?: 'off' | 'warn' | 'on'; editorTmpdir?: 'on' | 'off'; pathFence?: 'off' | 'warn' | 'on'; mediumAgentFolders?: 'warn' | 'on'; daemonTmpdir?: 'on' | 'off'; toolsDiskLock?: 'warn' | 'on'; winCiFirst?: 'off' | 'warn' | 'enforce'; sharedLock?: 'off' | 'warn' | 'on'; runnerPriority?: 'off' | 'warn' | 'enforce'; hostRestage?: 'warn' | 'on'; longRuns?: 'off' | 'warn' | 'on'; liveRunGuard?: 'off' | 'warn'; editorGitPackages?: 'off' | 'warn' | 'on'; readLog?: 'off' | 'warn'; slotFence?: 'off' | 'warn' | 'on'; helperHeal?: 'off' | 'warn' | 'on'; machineConfig?: 'warn' | 'enforce'; slotClaudeHome?: 'off' | 'warn' | 'on' },
+    o: { machine: string; workId: string } & MachineUpdateSettings,
   ): string {
     const person = opsAllowedOrchestrator(caller);
     if (!person || !caller) throw new Error(OPS_REFUSED);
@@ -1166,7 +1177,7 @@ export class OpsWorker {
       recorded = ` The portal's record of ${m.id} now says ${Object.entries(rec).map(([k, v]) => `${k} ${v}`).join(', ')} (what its daemon runs by; it has it already, and list_machines shows it).`;
     }
     // Over the machine's own daemon link (w1596) when it takes one: the portal runs it, no ssh and no worker job.
-    const flags: LinkUpdateFlags = Object.fromEntries(Object.entries({ ...nums, ...dev, workerFence: o.workerFence, workerCaps: o.workerCaps, transcriptLock: o.transcriptLock, storeLock: o.storeLock, editorTmpdir: o.editorTmpdir, pathFence: o.pathFence, mediumAgentFolders: o.mediumAgentFolders, daemonTmpdir: o.daemonTmpdir, toolsDiskLock: o.toolsDiskLock, winCiFirst: o.winCiFirst, sharedLock: o.sharedLock, runnerPriority: o.runnerPriority, hostRestage: o.hostRestage, longRuns: o.longRuns, liveRunGuard: o.liveRunGuard, editorGitPackages: o.editorGitPackages, readLog: o.readLog, slotFence: o.slotFence, helperHeal: o.helperHeal, machineConfig: o.machineConfig, slotClaudeHome: o.slotClaudeHome }).filter(([, v]) => v !== undefined && v !== false));
+    const flags = machineUpdateLinkFlags(o);
     // w6287: the agents the new daemon adopts keep the environment their host started with.
     const lockNote = o.sharedLock !== undefined ? ` ${SHARED_LOCK_DELAY_NOTE}` : '';
     const viaLink = this.d.linkUpdate?.(m.id, flags);
@@ -1182,8 +1193,12 @@ export class OpsWorker {
     // A connected daemon is never sent to ssh (w1918: LothLaptop joined without it; port 22 timed out and nothing said why).
     const why = this.d.linkProblem?.(m.id);
     if (why) throw new Error(`machine: ${why}. Nothing was run`);
+    // w7007 review: enforce only over the link, whose job puts daemon.json back if the new daemon does not come back
+    // (scripts/worker/linkJob.ts putBack); the ssh route has no put-back, on any OS. warn, the way back, goes either way.
+    // It refuses naming enforce only: a daemon.json already on enforce stays so through an ssh update with no flag.
+    if (o.machineConfig === 'enforce') throw new Error(`machine_config enforce: only over ${m.id}'s daemon link, whose update job puts daemon.json back if the new daemon does not come back; this update would go by ssh, which has no such put-back, so nothing was run. Ask again once its daemon is connected (list_machines), or send machine_config warn`);
     if (!SAFE_TARGET.test(m.target) || !SAFE_ROOT.test(m.root) || /\s/.test(m.root)) throw new Error(`machine: ${m.id}'s ssh target or root folder has characters this job will not pass to a shell`);
-    const extra = workerUpdateFlags(m.platform, nums, dev, o.workerFence, o.workerCaps, o.transcriptLock, o.storeLock, o.editorTmpdir, o.pathFence, o.mediumAgentFolders, o.daemonTmpdir, o.toolsDiskLock, o.winCiFirst, o.sharedLock, o.runnerPriority, o.hostRestage, o.longRuns, o.liveRunGuard, o.editorGitPackages, o.readLog, o.slotFence, o.helperHeal, o.machineConfig, o.slotClaudeHome).join(' ');
+    const extra = machineUpdateSshFlags(m.platform, o).join(' ');
     const commit = (this.d.portalCommit ?? portalCommit)();
     if (!commit) throw new Error('machine: the portal does not know its own full commit (git rev-parse HEAD in its release), so there is no verified commit to install; nothing was run');
     const command = `ssh ${m.target} '${workerUpdateRemote({ root: m.root, platform: m.platform }, commit, extra)}'`;

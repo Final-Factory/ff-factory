@@ -4,8 +4,8 @@
 # function, so a join and an update place and check the same pinned set.
 #
 #   ff_tools ROOT    -> sets FF_NODE (the node to run the installer with: ROOT's pinned one, else the computer's own)
-#                       and places ROOT's pinned Python (the daemon finds it itself, machine/evidenceGate.ts) and git-lfs
-#                       (put first on PATH)
+#                       and places ROOT's pinned Python (the daemon finds it itself, machine/evidenceGate.ts), git-lfs
+#                       (put first on PATH), and uv and gh (put nowhere on PATH, used by nothing yet)
 #   ff_place_pinned ROOT -> places every pinned tool and never fails (worker.ts runs it on every install and update, w6923)
 #
 # - node: nodejs.org's own build of the pinned version (the same version the Windows install pins, server/agentNodePin.ts
@@ -22,14 +22,19 @@
 # - git-lfs (w6924): git-lfs's static release build of the pinned version (server/gitLfsPin.ts), at <root>/daemon/git-lfs-<version>,
 #   placed and kept the same way, and put first on PATH (this run's, and the daemon's by worker.ts); without it, the
 #   computer's own, offered through Homebrew on a Mac.
+# - uv (with uvx) and gh (w7004 step 2): astral-sh's and GitHub's own release builds of the pinned versions (server/uvGhPin.ts
+#   PINNED_UV, PINNED_GH), at <root>/daemon/uv-<version> (uv, uvx) and <root>/daemon/gh-<version> (bin/gh), placed and kept the
+#   same way. Not put on PATH and used by nothing yet (findUv, the Unity MCP's uvx and the gh shim still use the computer's
+#   own; step 3 switches them): a failed placement only prints a WARNING and never changes the return code.
 # - Claude Code: checked; with a terminal, offered (Claude Code's own installer).
 #
 # Return: 0 all there; 1 node or git missing (nothing can go on); 3 only git-lfs or Claude Code missing (the worker
-# installer's own check decides). Environment: FF_TOOLS_DRY=1 changes nothing; FF_TOOLS_YES=1 answers yes to every offer;
+# installer's own check decides); uv and gh never change it. Environment: FF_TOOLS_DRY=1 changes nothing; FF_TOOLS_YES=1 answers yes to every offer;
 # FF_TOOLS_NO_PLACE=1 uses the root's pinned node when it is right but places none (install.sh --tools, or a fresh install
 # into a folder of other files, which worker.ts refuses). Tests: FF_TOOLS_NODE_BASE is a local folder holding the tarball
 # instead of https://nodejs.org/dist/<version>, and FF_TOOLS_NODE_ASSET="<tarball> <sha256>" replaces the pin;
-# FF_TOOLS_PYTHON_BASE and FF_TOOLS_PYTHON_ASSET the same for Python, FF_TOOLS_LFS_BASE and FF_TOOLS_LFS_ASSET for git-lfs.
+# FF_TOOLS_PYTHON_BASE and FF_TOOLS_PYTHON_ASSET the same for Python, FF_TOOLS_LFS_BASE and FF_TOOLS_LFS_ASSET for git-lfs,
+# FF_TOOLS_UV_BASE and FF_TOOLS_UV_ASSET for uv, FF_TOOLS_GH_BASE and FF_TOOLS_GH_ASSET for gh.
 
 FF_NODE_VERSION=v24.22.1
 # nodejs.org/dist/v24.22.1/SHASUMS256.txt, fetched 2026-11-28 (w6919); its win-x64.zip line is AGENT_NODE.sha256, as pinned.
@@ -74,6 +79,36 @@ ff_lfs_asset() { # [os arch] -> "<archive> <sha256>", or nothing on a computer w
   esac
 }
 ff_lfs_dir() { printf '%s/daemon/git-lfs-%s' "${1%/}" "$FF_LFS_VERSION"; }
+FF_UV_VERSION=0.13.10
+# uv 0.13.10's release archives (github.com/astral-sh/uv/releases/download/0.13.10; server/uvGhPin.ts PINNED_UV), each digest
+# checked against the publisher's checksum file and the archive downloaded and matched 2026-11-29 (w7004). Each unpacks to
+# uv-<target>/ holding uv and uvx. Override: FF_TOOLS_UV_ASSET="<archive> <sha256>" (tests).
+ff_uv_asset() { # [os arch] -> "<archive> <sha256>", or nothing on a computer with no pinned build
+  local os=${1:-$(uname -s)} arch=${2:-$(uname -m)}
+  if [ -n "${FF_TOOLS_UV_ASSET:-}" ]; then echo "$FF_TOOLS_UV_ASSET"; return 0; fi
+  case "$os/$arch" in
+    Darwin/arm64) echo "uv-aarch64-apple-darwin.tar.gz e419bf07533bdbf48795fc793601c834dd79db57a8c49ce8e25cfe3a8639958d" ;;
+    Darwin/x86_64) echo "uv-x86_64-apple-darwin.tar.gz 153e03197588204c04fc4c81cc4bafbfa4280222a385e4ee36a87aeec0ae63b4" ;;
+    Linux/x86_64) echo "uv-x86_64-unknown-linux-gnu.tar.gz bf65ac1a0af10f92c522d91ac096c7c0a39657647b155577e7836c2cbbb4526c" ;;
+    Linux/aarch64 | Linux/arm64) echo "uv-aarch64-unknown-linux-gnu.tar.gz 14590f644805a6234ffe071154340669e38137f38e60aa9629690119704107d2" ;;
+  esac
+}
+ff_uv_dir() { printf '%s/daemon/uv-%s' "${1%/}" "$FF_UV_VERSION"; }
+FF_GH_VERSION=2.106.0
+# gh 2.106.0's release archives (github.com/cli/cli/releases/download/v2.106.0; server/uvGhPin.ts PINNED_GH), checked and
+# downloaded the same way 2026-11-29 (w7004). Each unpacks to gh_<version>_<os>_<arch>/ holding bin/gh. Override:
+# FF_TOOLS_GH_ASSET="<archive> <sha256>" (tests).
+ff_gh_asset() { # [os arch] -> "<archive> <sha256>", or nothing on a computer with no pinned build
+  local os=${1:-$(uname -s)} arch=${2:-$(uname -m)} v=$FF_GH_VERSION
+  if [ -n "${FF_TOOLS_GH_ASSET:-}" ]; then echo "$FF_TOOLS_GH_ASSET"; return 0; fi
+  case "$os/$arch" in
+    Darwin/arm64) echo "gh_${v}_macOS_arm64.zip 22b2b723dfbc69b6022b1b08604ff51c0db5aa8b6774b4ced1a47b8413a995d6" ;;
+    Darwin/x86_64) echo "gh_${v}_macOS_amd64.zip f43a04a5ffe0717e2e39d7591cbc50db24c6c38d09d0ea4998be27cd197758e3" ;;
+    Linux/x86_64) echo "gh_${v}_linux_amd64.tar.gz a476449fa9625413c54a3734eded62e9e480e49f421ff08e7f3b3879c059a033" ;;
+    Linux/aarch64 | Linux/arm64) echo "gh_${v}_linux_arm64.tar.gz 5e8a0c51e1a8345f36bd0b8bb88604b6a5388df16f3ab3e3b9b6d794fa223a67" ;;
+  esac
+}
+ff_gh_dir() { printf '%s/daemon/gh-%s' "${1%/}" "$FF_GH_VERSION"; }
 ff_node_dir() { printf '%s/daemon/node-%s' "${1%/}" "$FF_NODE_VERSION"; }
 
 ff_sha256() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi; }
@@ -289,11 +324,47 @@ ff_place_lfs() { # root
   ff_place_pinned_tool 'Pinned git-lfs' "$(ff_lfs_dir "$root")" "$root/daemon/git-lfs-package" "$archive" "$sha" "$base/$archive" "git-lfs-$FF_LFS_VERSION" ff_check_lfs "$FF_LFS_VERSION"
 }
 
+ff_check_uv() { # dir -> prints its version; 0 if it is the pinned one, with uvx beside it
+  local v
+  v=$("$1/uv" --version 2>/dev/null | sed -n 's|^uv \([0-9][0-9.]*\).*|\1|p') || v=''
+  printf '%s' "$v"
+  [ "$v" = "$FF_UV_VERSION" ] && [ -x "$1/uvx" ]
+}
+# The pinned uv in ROOT (w7004 step 2): 0 with it at <dir>/uv and <dir>/uvx, 1 when it is not there. Not on PATH: nothing uses it yet.
+ff_place_uv() { # root
+  local root=${1%/} asset archive sha base
+  asset=$(ff_uv_asset)
+  [ -n "$asset" ] || { ff_say "Pinned uv: none for $(uname -s) $(uname -m); the computer's own uv is used."; return 1; }
+  archive=${asset% *} sha=${asset#* }
+  base=${FF_TOOLS_UV_BASE:-https://github.com/astral-sh/uv/releases/download/$FF_UV_VERSION}
+  ff_place_pinned_tool 'Pinned uv' "$(ff_uv_dir "$root")" "$root/daemon/uv-package" "$archive" "$sha" "$base/$archive" "${archive%.tar.gz}" ff_check_uv "$FF_UV_VERSION"
+}
+
+ff_check_gh() { # dir -> prints its version; 0 if it is the pinned one
+  local v
+  v=$("$1/bin/gh" --version 2>/dev/null | sed -n 's|^gh version \([0-9][0-9.]*\).*|\1|p') || v=''
+  printf '%s' "$v"
+  [ "$v" = "$FF_GH_VERSION" ]
+}
+# The pinned gh in ROOT (w7004 step 2): 0 with it at <dir>/bin/gh, 1 when it is not there. Not on PATH: nothing uses it yet.
+ff_place_gh() { # root
+  local root=${1%/} asset archive sha base inner
+  asset=$(ff_gh_asset)
+  [ -n "$asset" ] || { ff_say "Pinned gh: none for $(uname -s) $(uname -m); the computer's own gh is used."; return 1; }
+  archive=${asset% *} sha=${asset#* }
+  base=${FF_TOOLS_GH_BASE:-https://github.com/cli/cli/releases/download/v$FF_GH_VERSION}
+  inner=${archive%.zip}
+  inner=${inner%.tar.gz}
+  ff_place_pinned_tool 'Pinned gh' "$(ff_gh_dir "$root")" "$root/daemon/gh-package" "$archive" "$sha" "$base/$archive" "$inner" ff_check_gh "$FF_GH_VERSION"
+}
+
 # Every pinned tool in ROOT, for worker.ts (an update over the daemon's link runs worker.ts, not this installer): never fails.
 ff_place_pinned() { # root
   ff_place_node "$1" || true
   ff_place_python "$1" || true
   ff_place_lfs "$1" || true
+  ff_place_uv "$1" || true
+  ff_place_gh "$1" || true
 }
 ff_git_ok() {
   local v
@@ -338,6 +409,9 @@ ff_tools() { # root
   # computer's own.
   if ff_place_lfs "$root"; then PATH="$(ff_lfs_dir "$root"):$PATH"; export PATH; hash -r
   elif [ "${FF_TOOLS_DRY:-0}" != 1 ] && [ "${FF_TOOLS_NO_PLACE:-0}" != 1 ]; then ff_say "WARNING: git-lfs: this computer's own ($(command -v git-lfs || echo 'none here')) is used until the pinned one is placed."; fi
+  # uv and gh (w7004 step 2): placed, never put on PATH, and a failure only warns (ff_place_pinned_tool says why).
+  ff_place_uv "$root" || true
+  ff_place_gh "$root" || true
   if ! git lfs version >/dev/null 2>&1; then
     if [ "${FF_TOOLS_DRY:-0}" != 1 ] && ff_brew_offer git-lfs git-lfs && git lfs version >/dev/null 2>&1; then ff_say 'git-lfs: installed now.'
     else missing+=("git-lfs ($([ "$linux" = 1 ] && echo 'sudo apt install git-lfs' || echo 'brew install git-lfs'))"); fi
