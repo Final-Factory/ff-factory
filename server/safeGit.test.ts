@@ -76,6 +76,7 @@ const NOT_GIT: Record<string, string> = {
   'machine/tray.ts|build.exe': 'the tray app',
   'machine/leftovers.ts|prog': "a program a worker launches for a person (the worker's own command)",
   'machine/sharedCaches.ts|bin': 'uv and cargo cache tools',
+  'server/agentPython.ts|uv': 'the pinned uv, installing the agents\' python (w7004 step 6)',
   'machine/ghApp.ts|gh': 'gh',
   'machine/unitySlots.ts|run.cmd': "a worker's own batch command (unity-slot run)",
   'machine/unitySlots.ts|process.execPath': 'node',

@@ -10,6 +10,7 @@ import { agentNodeExe, agentNodePathDir } from '../server/agentNode.ts';
 import { pinnedGh, pinnedUv } from './sharedCaches.ts';
 import { featureFlags, versionOf, type MachineBaseline, type ToolSource } from '../shared/machineBaseline.ts';
 import { pythonExe } from './benchQueue.ts';
+import { pinnedAgentPython } from '../server/agentPython.ts';
 import { trustedPython } from './evidenceGate.ts';
 import { readHelperBaseline, readUnixHelpers } from './helperBaseline.ts';
 import { installHasSsh, installHelpersOf } from './installSsh.ts';
@@ -86,9 +87,20 @@ export function toolCommands(o: { root?: string; appDir?: string; claude?: strin
     // w7004 step 4: the pinned gh agents and the daemon run, once it is placed (sharedCaches.ts pinnedGh), else PATH's.
     gh: [(o.root || o.appDir ? pinnedGh(o.root, o.appDir ?? '', platform, { isFile: (p) => exists(p) }) : undefined) ?? 'gh', ['--version']],
     python: o.appDir ? daemonPythonCommand(o.appDir, o.root, platform, o.env ?? process.env, o.exists) : [pythonExe(o.env ?? process.env, platform), ['--version']],
+    // w7004 step 6: the python agents run, the pinned one once it is placed (server/agentPython.ts pinnedAgentPython), else
+    // PATH's by its absolute path; a Microsoft Store alias is never run (it opens the Store), and its value says so.
+    agentPython: agentPythonCommand(o.root, o.appDir, platform, o.env ?? process.env, exists),
     // w7004 step 3b: the pinned uv agents and the daemon run, once its stamp checks (sharedCaches.ts pinnedUv), else PATH's.
     uv: [(o.root || o.appDir ? pinnedUv(o.root, o.appDir ?? '', platform, { isFile: (p) => exists(p) })?.uv : undefined) ?? 'uv', ['--version']],
   };
+}
+
+function agentPythonCommand(root: string | undefined, appDir: string | undefined, platform: NodeJS.Platform, env: NodeJS.ProcessEnv, exists: (p: string) => boolean): [string, string[]] {
+  const dir = root || appDir ? pinnedAgentPython(root, appDir ?? '', platform, { isFile: (p) => exists(p) }) : undefined;
+  if (dir) return [platform === 'win32' ? path.win32.join(dir, 'python.exe') : path.posix.join(dir, 'python3'), ['--version']];
+  const found = resolveTool(pythonExe(env, platform), env, platform, exists);
+  if (!found) return ['', ['missing']];
+  return platform === 'win32' && /[\\/]Microsoft[\\/]WindowsApps[\\/]/i.test(found) ? ['', [STORE_ALIAS_ONLY]] : [found, ['--version']];
 }
 
 function daemonPythonCommand(appDir: string, root: string | undefined, platform: NodeJS.Platform, env: NodeJS.ProcessEnv, exists?: (p: string) => boolean): [string, string[]] {
