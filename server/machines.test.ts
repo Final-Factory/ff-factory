@@ -363,12 +363,15 @@ test('machine: offline sessions show stopped and refuse messages; a reconnect re
 
   daemon();
   await until('online again', () => mm.isOnline('mx') && mm.protocolOf('mx') !== undefined);
-  await until('the held message went', () => store.readTranscript(s.info.id).length === 4, 10_000);
+  // A count lasts only until FakeAgent's reply 20 ms later, and `until` checks every 20 ms: waiting for "=== 4" missed
+  // it on CI (runs 46291625119, 46292502831; it went 3 to 5). Wait for the reply itself.
+  const answered = (text: string) => () => store.readTranscript(s.info.id).some((e) => e.kind === 'assistant' && e.text === `echo ${text}`);
+  await until('the held message went', answered('two'), 10_000);
   sessions.send(s.info.id, 'three');
-  await until('answered', () => store.readTranscript(s.info.id).length === 6);
+  await until('answered', answered('three'));
   assert.deepEqual(
-    store.readTranscript(s.info.id).map((e) => e.seq),
-    [1, 2, 3, 4, 5, 6],
+    store.readTranscript(s.info.id).map((e) => [e.seq, e.kind]),
+    [[1, 'user'], [2, 'assistant'], [3, 'system'], [4, 'user'], [5, 'assistant'], [6, 'user'], [7, 'assistant']],
   );
 });
 
