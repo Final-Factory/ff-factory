@@ -254,6 +254,19 @@ export function quietWaitMs(info: Pick<SessionInfo, 'contextTokens'>, s: AutoCom
 const num = (n: number) => n.toLocaleString('en-US');
 
 /**
+ * The reason a token-triggered compaction names once it really starts: the limit that fired it, not the one crossed first.
+ * With a quiet wait in force (hard over the soft atTokens, idleSeconds set), a context at hardAtTokens or more compacts at
+ * the turn's end (the hard limit, while a person may be talking), else after the idle spell (the soft limit). Other
+ * triggers keep their reason.
+ */
+export function firedReason(due: AutoCompaction, ctx: number | undefined, s: AutoCompactSettings): string {
+  const hard = s.hardAtTokens ?? 0;
+  if (due.trigger !== 'tokens' || !ctx || (s.idleSeconds ?? 0) <= 0 || hard <= s.atTokens) return due.reason;
+  if (ctx >= hard) return `the context reached the hard limit of ${num(hard)} tokens (${num(ctx)} tokens now; it applies while the conversation is active, and the soft limit of ${num(s.atTokens)} was passed too)`;
+  return `the conversation was idle past ${s.idleSeconds} s with the context over the soft limit of ${num(s.atTokens)} tokens (${num(ctx)} tokens now; the hard limit is ${num(hard)})`;
+}
+
+/**
  * Whether this orchestrator's conversation is due for an automatic compaction now, by its measured context and its last
  * turn's cost: why (the chat line says it), or undefined. Not within MIN_TURNS_BETWEEN turns of the last compaction, and
  * the token trigger also waits until the context has grown by half the threshold past what the last one left, so a
@@ -465,6 +478,7 @@ export class AutoCompactor {
         return `not yet: ${due.reason}; it compacts after ${s2.idleSeconds} s without a turn (${Math.ceil(wait / 1000)} s more), or at once from ${num(s2.hardAtTokens!)} tokens`;
       }
     }
+    if (!worker && due.trigger === 'tokens') due = { trigger: due.trigger, reason: firedReason(due, s.info.contextTokens, autoCompactSettings(this.cfg)) };
     const dispatcher = s.info.orchestratorRole === 'dispatcher' || (!s.info.orchestratorRole && !s.info.requestedBy);
     const own = asked || owed?.focus;
     const focus = withToolNames(own || (worker ? WORKER_FOCUS : dispatcher ? DISPATCHER_FOCUS : PERSONAL_FOCUS), !!worker);
