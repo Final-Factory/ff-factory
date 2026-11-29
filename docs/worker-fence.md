@@ -182,8 +182,10 @@ worker:
 - **Only one route**, a sandbox worker's only, at most 2 live per sandbox: `nightly` runs the game repo's
   `scripts/nightly/nightly_run.sh` in the caller's own sandbox, as a plain file there (no link out; junctions included, through
   `fs.realpathSync.native`, since the JS realpath leaves a Windows junction unresolved, review w6379 finding 6). It is allowed only for
-  a session the portal marks exempt "nightly", meaning it works an open nightly-run request. Nothing else a worker names is
-  run. (A `probe` route open to any sandbox worker was dropped in review w6376; the proof on a machine belongs to the
+  a session the portal marks exempt "nightly", meaning it works an open nightly-run request. The mark reaches the daemon
+  with the bench priorities, which go each minute and, for a nightly-run request, also at once when its worker is linked
+  (w6966: on 2026-11-29 LothDesktop's night called runs/start 16 s after its worker started, before the minute's push, and
+  was refused). Nothing else a worker names is run. (A `probe` route open to any sandbox worker was dropped in review w6376; the proof on a machine belongs to the
   change that turns the route on.)
 - **The env file** carries the worker's daemon token, so it must be `long-run-env-<digits>.json` directly in the caller's
   own sandbox folder: a plain file with one link (no symbolic or hard link), opened and checked through its handle. Only
