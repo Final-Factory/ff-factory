@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
-import { HELPER_KEYS, helperBaselineLine, helperBaselineScript, helperDrift, helperDriftLine, helperFlags, homeRuleWarnings, helperHealSetting, helperPrograms, parseHelperBaseline, readHelperBaseline, slotFileState, winSlotConfig } from './helperBaseline.ts';
+import { HELPER_KEYS, helperBaselineLine, helperBaselineScript, helperDrift, helperDriftLine, helperFlags, helperHealSetting, helperPrograms, parseHelperBaseline, readHelperBaseline, slotFileState, winSlotConfig } from './helperBaseline.ts';
 import { helperFlagsFor, installFlags, resetHelperFlags } from './baseline.ts';
 
 const ROOT = 'F:\\ffw';
@@ -108,20 +108,19 @@ test('helperFlags: a program the read did not answer for is unread, never ok; a 
   assert.equal(helperFlags(P, parseHelperBaseline(ffuFailed), true, 'ok')['install.ffuRules'], `unread 1 of ${P.ffu.length}`);
 });
 
-test('w6948 warn: slot and editor rules wider than the tailnet and the home network are said, never handed to the heal', () => {
-  // Every Windows worker today (firewall.ps1 makes them from any address): said on the card and in the update's line.
+test('w6948 enforce: slot and editor rules wider than the tailnet and the home network are drift, which the heal narrows', () => {
+  // A worker before its first update with the enforce stage (firewall.ps1 made them from any address).
   const wide = helperFlags(P, parseHelperBaseline(answer({ wide: [...P.slots, ...P.unity] })), true, 'ok');
   assert.equal(wide['install.slotRules'], `any address ${P.slots.length} of ${P.slots.length}`);
   assert.equal(wide['install.unityRules'], 'any address 1 of 1');
-  assert.deepEqual(helperDrift(wide), [], 'the heal makes the rules again as firewall.ps1 makes them, still wide: it must not ask for that');
-  assert.deepEqual(homeRuleWarnings(wide), [`slotRules any address ${P.slots.length} of ${P.slots.length}`, 'unityRules any address 1 of 1']);
+  assert.deepEqual(helperDrift(wide), [`slotRules any address ${P.slots.length} of ${P.slots.length}`, 'unityRules any address 1 of 1'], "firewall.ps1 makes them narrowed now, so the heal's remake fixes it");
   assert.match(helperBaselineLine('win32', wide)!, /^helpers off the baseline \(w6913, warn only\): slotRules any address 4 of 4, unityRules any address 1 of 1$/);
-  assert.match(helperDriftLine([...helperDrift(wide), ...homeRuleWarnings(wide)], 'warn')!, /slotRules any address 4 of 4/);
+  assert.match(helperDriftLine(helperDrift(wide), 'warn')!, /slotRules any address 4 of 4/);
   // A LAN range beside the tailnet is not LocalSubnet: wide too.
   assert.equal(helperFlags(P, parseHelperBaseline(answer({ wide: [P.slots[0]], home: '192.168.1.0/255.255.255.0,100.64.0.0/255.192.0.0' })), true, 'ok')['install.slotRules'], `any address 1 of ${P.slots.length}`);
   // Narrowed (the enforce stage): ok, nothing said.
   const narrow = helperFlags(P, parseHelperBaseline(answer({})), true, 'ok');
-  assert.deepEqual([narrow['install.slotRules'], narrow['install.unityRules'], homeRuleWarnings(narrow)], ['ok', 'ok', []]);
+  assert.deepEqual([narrow['install.slotRules'], narrow['install.unityRules'], helperDrift(narrow)], ['ok', 'ok', []]);
   // A missing rule is still the heal's: missing outranks wide.
   const gone = helperFlags(P, parseHelperBaseline(answer({ missing: [P.slots[0]], wide: P.slots.slice(1) })), true, 'ok');
   assert.deepEqual(helperDrift(gone), [`slotRules missing 1 of ${P.slots.length}`]);
