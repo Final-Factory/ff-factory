@@ -10,7 +10,7 @@ import { PINNED_GH, PINNED_UV, type PinnedTarget, type PinnedTool } from './uvGh
  * Git (agentGit.ts) and for the same reasons: `worker.ts tools` puts them there at Medium, each in a stage of this run's own,
  * checked and run once before it replaces the folder, Low-labelled so Low workers can read and run them. Nothing uses them
  * yet (no PATH change); a failure only says WARNING and returns undefined, so the install goes on as it was (lothsahn's
- * lockout rule). Nothing on C: is read or changed.
+ * lockout rule). It writes only under the root; on C: it only runs Windows' own tar.exe and icacls.
  */
 
 export interface AgentUvGhDeps extends Pick<AgentGitDeps, 'exec' | 'say' | 'platform' | 'download' | 'now'> {
@@ -53,6 +53,24 @@ const hashes = (s: Spec, dir: string): Record<string, string> => Object.fromEntr
  * Whether the copy at `dir` is the pinned one, from its stamp: it names the pinned archive and every program there is the
  * stamped one; else false and why. As agentGit.ts: a Low worker writes here, so a program is never run to ask (w5717).
  */
+/** A stage or a put-aside copy older than this is a crashed run's (w7041 review N2, N3), never one in flight. */
+export const LEFTOVER_MS = 60 * 60_000;
+
+/** Removes this tool's stages (`<name>-<version>.part`, `.part-<ts>`) and put-aside copies (`<name>.old-<ts>`) left an hour or more. */
+function tidyLeftovers(tools: string, name: string, now: number): void {
+  if (!fs.existsSync(tools)) return;
+  for (const e of fs.readdirSync(tools)) {
+    if (!e.startsWith(`${name}-`) && !e.startsWith(`${name}.old-`)) continue;
+    if (!/\.part(-\d+)?$/.test(e) && !/\.old-\d+$/.test(e)) continue;
+    const p = path.join(tools, e);
+    try {
+      if (now - fs.statSync(p).mtimeMs >= LEFTOVER_MS) fs.rmSync(p, { recursive: true, force: true });
+    } catch {
+      // one in use stays for the next run
+    }
+  }
+}
+
 function stamped(s: Spec, dir: string, stampFile: string, archive: string): { ok: boolean; why: string } {
   if (!s.exes.every((e) => fs.existsSync(path.join(dir, e)))) return { ok: false, why: 'none there' };
   try {
@@ -78,16 +96,18 @@ async function ensure(root: string, d: AgentUvGhDeps, s: Spec): Promise<AgentUvG
   }
   const want = d.sha256 ?? asset.sha256;
   const tools = path.dirname(dir);
-  const stage = path.join(tools, `${s.name}-${s.pin.version}.part`);
+  const run = (d.now ?? Date.now)();
+  // This run's own stage (w7041 review N3): two installs at once on one root never remove each other's.
+  const stage = path.join(tools, `${s.name}-${s.pin.version}.part-${run}`);
   let old: string | undefined;
   try {
+    tidyLeftovers(tools, s.name, run);
     const st = stamped(s, dir, stampFile, want);
     if (st.ok) {
       d.say(`${s.label}: ${s.pin.version} at ${dir} (current).`);
       return { dir, status: 'current' };
     }
     if (st.why !== 'none there') d.say(`${s.label}: the ${s.name} at ${dir} has ${st.why}; it is replaced from a fresh download.`);
-    fs.rmSync(stage, { recursive: true, force: true });
     fs.mkdirSync(stage, { recursive: true });
     const bytes = await (d.download ?? fetchBytes)(`${s.pin.base}/${asset.file}`);
     const sum = crypto.createHash('sha256').update(bytes).digest('hex');
@@ -109,7 +129,7 @@ async function ensure(root: string, d: AgentUvGhDeps, s: Spec): Promise<AgentUvG
     const lab = await d.exec('icacls', [unpacked, '/setintegritylevel', '(OI)(CI)low'], { timeoutMs: 30 * 60_000 });
     if (lab.code !== 0) d.say(`WARNING: ${s.label}: could not label ${unpacked} Low (${(lab.stderr || lab.stdout).trim().slice(-200)}); the daemon labels it at its next start.`);
     if (fs.existsSync(dir)) {
-      old = path.join(tools, `${s.name}.old-${(d.now ?? Date.now)()}`);
+      old = path.join(tools, `${s.name}.old-${run}`);
       try {
         fs.renameSync(dir, old);
       } catch (e) {
@@ -133,6 +153,9 @@ async function ensure(root: string, d: AgentUvGhDeps, s: Spec): Promise<AgentUvG
       } catch {
         // left aside: the next run finds none there and places it again
       }
+    } else if (old) {
+      // The new copy has its place but no stamp (w7041 review N2): the old one is not kept, and the next run replaces it.
+      fs.rmSync(old, { recursive: true, force: true });
     }
     d.say(`WARNING: ${s.label}: could not put ${s.pin.version} at ${dir}: ${(e as Error).message}`);
     return undefined;

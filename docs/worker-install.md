@@ -870,7 +870,7 @@ What `worker.ts tools` does (`server/agentTools.ts` `publishAgentTools`):
 8a. Windows: puts the pinned uv 0.13.10 (`uv.exe`, `uvx.exe`) at `<root>\tools\uv` and gh 2.106.0 at `<root>\tools\gh`
    (`bin\gh.exe`, as its zip lays it out) (w7004 step 2, `server/agentUvGh.ts`, pins in `server/uvGhPin.ts`), each from the
    publisher's release zip checked against its pinned SHA-256, unpacked with Windows' `tar.exe` into a stage of this run's
-   own, run once (`--version` must say the pinned version), labelled Low like `tools\git` and swapped in, with a stamp
+   own (`<name>-<version>.part-<time>`; stages and put-aside `.old-<time>` copies an hour old are removed), run once (`--version` must say the pinned version), labelled Low like `tools\git` and swapped in, with a stamp
    (`tools\uv.json`, `tools\gh.json`: version, archive digest, each program's SHA-256). A copy whose stamp matches is kept
    (`(current)`, nothing downloaded or run); one whose program changed is replaced. **Nothing uses them yet** (no PATH
    change): findUv, the Unity MCP's uvx and the gh shim still use the computer's own, and step 3 switches them. A failure

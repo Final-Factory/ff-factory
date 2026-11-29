@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { agentGhDir, agentGhStamp, agentUvDir, agentUvStamp, ensureAgentGh, ensureAgentUv, type AgentUvGhDeps } from './agentUvGh.ts';
+import { LEFTOVER_MS, agentGhDir, agentGhStamp, agentUvDir, agentUvStamp, ensureAgentGh, ensureAgentUv, type AgentUvGhDeps } from './agentUvGh.ts';
 import { PINNED_GH, PINNED_UV, type PinnedTool } from './uvGhPin.ts';
 import { tmpDir } from './testTmp.ts';
 
@@ -72,12 +72,13 @@ const gh = (o?: Opts) => fake('gh', PINNED_GH, o);
 test('places the pinned uv at <root>\\tools\\uv from its release zip, runs the unpacked one before the swap, and keeps a stamped one', async () => {
   const root = tmp();
   const { d, ran, urls, said } = uv();
+  d.now = () => 42;
   const r = await ensureAgentUv(root, d);
   assert.deepEqual(r, { dir: agentUvDir(root), status: 'installed' });
   assert.deepEqual(urls, [`${PINNED_UV.base}/${PINNED_UV.assets['win32-x64'].file}`]);
   for (const f of ['uv.exe', 'uvx.exe']) assert.ok(fs.existsSync(path.join(agentUvDir(root), f)), f);
   assert.deepEqual(fs.readdirSync(path.join(root, 'tools')).sort(), ['uv', 'uv.json'], 'no stage or archive left behind');
-  const stage = path.join(root, 'tools', `uv-${PINNED_UV.version}.part`, 'uv');
+  const stage = path.join(root, 'tools', `uv-${PINNED_UV.version}.part-42`, 'uv');
   assert.ok(ran.includes(`uv.exe --version`));
   assert.ok(ran.indexOf('uv.exe --version') < ran.indexOf(`icacls ${stage} /setintegritylevel (OI)(CI)low`), 'run, then labelled Low, before the swap');
   assert.ok(said.some((l) => l.includes('Agent uv') && l.includes('placed')), said.join('\n'));
@@ -179,6 +180,45 @@ test('a copy in use that cannot be put aside stays, and nothing is said as a fai
   assert.ok(!said.some((l) => l.startsWith('WARNING')), said.join('\n'));
   assert.equal(fs.readFileSync(path.join(live, 'uv.exe'), 'utf8'), 'changed');
   assert.deepEqual(fs.readdirSync(path.join(root, 'tools')).sort(), ['uv', 'uv.json']);
+});
+
+test('w7041 review N2: a stamp that cannot be written keeps the new copy and leaves no .old-* copy behind', async () => {
+  const root = tmp();
+  await ensureAgentUv(root, uv().d);
+  fs.writeFileSync(path.join(agentUvDir(root), 'uv.exe'), 'changed');
+  const { d, said } = uv();
+  const orig = fs.writeFileSync;
+  (fs as { writeFileSync: typeof fs.writeFileSync }).writeFileSync = ((p: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
+    if (String(p) === agentUvStamp(root)) throw Object.assign(new Error('denied'), { code: 'EPERM' });
+    return (orig as (...a: unknown[]) => void)(p, ...rest);
+  }) as typeof fs.writeFileSync;
+  try {
+    assert.equal(await ensureAgentUv(root, d), undefined);
+  } finally {
+    (fs as { writeFileSync: typeof fs.writeFileSync }).writeFileSync = orig;
+  }
+  assert.ok(said.some((l) => l.startsWith('WARNING') && l.includes('denied')), said.join('\n'));
+  assert.equal(fs.readFileSync(path.join(agentUvDir(root), 'uv.exe'), 'utf8').startsWith('uv '), true);
+  assert.deepEqual(fs.readdirSync(path.join(root, 'tools')).sort(), ['uv', 'uv.json']);
+});
+
+test('w7041 review N2, N3: each run stages in its own folder; stages and .old-* copies an hour old are removed, newer ones and other tools kept', async () => {
+  const root = tmp();
+  const tools = path.join(root, 'tools');
+  fs.mkdirSync(tools, { recursive: true });
+  const now = Date.now();
+  const make = (n: string, age: number) => {
+    fs.mkdirSync(path.join(tools, n));
+    const t = new Date(now - age);
+    fs.utimesSync(path.join(tools, n), t, t);
+  };
+  for (const n of ['uv-0.13.10.part', 'uv-0.13.10.part-1', 'uv.old-1']) make(n, LEFTOVER_MS + 1000);
+  for (const n of ['uv-0.13.10.part-2', 'gh.old-3', 'uvx-keep']) make(n, n === 'uv-0.13.10.part-2' ? 1000 : LEFTOVER_MS + 1000);
+  const { d, ran } = uv();
+  d.now = () => now;
+  assert.equal((await ensureAgentUv(root, d))?.status, 'installed');
+  assert.ok(ran.some((r) => r.startsWith('tar.fake') && r.includes(`uv-0.13.10.part-${now}`)), ran.join('\n'));
+  assert.deepEqual(fs.readdirSync(tools).sort(), ['gh.old-3', 'uv', 'uv-0.13.10.part-2', 'uv.json', 'uvx-keep']);
 });
 
 test('skips off Windows, and on a CPU with no pinned build, touching nothing', async () => {

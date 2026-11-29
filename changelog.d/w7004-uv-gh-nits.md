@@ -1,0 +1,1 @@
+- w7004 (w7041 review nits): a Windows uv or gh placement stages in a folder of its own run, removes its stages and put-aside copies an hour old, leaves no `.old-*` copy when its stamp cannot be written, and says rightly what it runs on C:.
