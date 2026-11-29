@@ -5,6 +5,7 @@
 // and a person's game's holds: no new work, move or pair leg goes there, and the workers already there resume and finish
 // (machineHold reads placement(false), which leaves it out).
 import type { Machine, MachineDrain } from '../shared/types.ts';
+import { holdLetsThrough } from '../shared/capacity.ts';
 
 /** The drain in force on `m`, or undefined (none, or past its `until`). */
 export function drainOf(m: Pick<Machine, 'drain'> | undefined, now = Date.now()): MachineDrain | undefined {
@@ -67,7 +68,7 @@ const nextResume = (s: HeldWorker) => (s.wake ? `will resume here at its check-i
 export function drainWouldHold(d: MachineDrain | undefined, s: Pick<HeldWorker, 'id' | 'works'>): string | undefined {
   if (!d || d.resumes !== 'running') return undefined;
   if (d.running?.includes(s.id)) return undefined;
-  if (s.works.some((w) => d.except?.includes(w))) return undefined;
+  if (holdLetsThrough(d.except, s.works)) return undefined;
   return `${d.who}'s drain lets only the workers running at ${hhmm(d.at)} finish ("${d.words}")`;
 }
 
