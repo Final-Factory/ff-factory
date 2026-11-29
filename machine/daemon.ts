@@ -137,6 +137,7 @@ import { BenchRunners, isOpsRunner, readHookCopy, readListenerLog, readRunnersFi
 import { applyDaemonTmpdir, systemTempDir } from './daemonTemp.ts';
 import { DROPIN_NAME, RunnerUnits, findRunnerUnits, runnerTempDir } from './runnerUnits.ts';
 import { RunnerEnv, runnerEnvOps, sameRoot } from './runnerEnv.ts';
+import { RunnerPlace, readRegistration } from './runnerPlace.ts';
 import { LOOK_EVERY_MS as LICENSE_LOOK_EVERY_MS, LicenseHeal, licenseHealMode, realLicenseHealDeps } from './licenseHeal.ts';
 import { HOOK_FILES, HookRefresh, gitBlobId, hookRefreshMode, rawLogBlobs, readText, writeTextAtomic, type HookSource } from './hookRefresh.ts';
 import { RunnerOwnership, ownedUnits, readInstall } from './runnerOwner.ts';
@@ -826,6 +827,8 @@ export class Daemon {
   readonly runnerUnits: RunnerUnits;
   /** w5999: the macOS and Windows runners' temp folders inside the worker root (machine/runnerEnv.ts). */
   readonly runnerEnv?: RunnerEnv;
+  /** w7019: the ffu runners installed outside <root>/ffu-runners, said (stage 1: warn only). */
+  readonly runnerPlace: RunnerPlace;
   readonly hookRefresh: HookRefresh;
   /** w6902: the orphaned Unity licensing client check (machine/licenseHeal.ts). */
   readonly licenseHeal: LicenseHeal;
@@ -1446,6 +1449,12 @@ export class Daemon {
     // w5999: the macOS and Windows runners' temp folders inside the worker root, as runnerUnits does for Linux
     // (machine/runnerEnv.ts): TMPDIR (and Windows' TEMP and TMP) and DOTNET_EnableDiagnostics=0 in each runner's launchd
     // plist or .env, and an idle listener started without them restarted once
+    // w6554: started (and, past its timeout, ended) from the spawn thread: on 2026-11-27 BEAST's loop was held 24.5 s
+    // in a kill under RunnerEnv's step, the timeout of one of these PowerShell runs ending it on the loop
+    const runnerEnvExec = (runnerEnvCmd: string, args: string[]) =>
+      new Promise<string>((resolve, reject) =>
+        execFileOffThread(runnerEnvCmd, args, { timeout: 120_000, windowsHide: true, maxBuffer: 8 << 20 }, (err, stdout, stderr) => (err ? reject(new Error(`${runnerEnvCmd} ${args[0] ?? ''}: ${(String(stderr) || err.message).trim().slice(0, 400)}`)) : resolve(String(stdout)))),
+      );
     if (real && (process.platform === 'darwin' || process.platform === 'win32')) {
       const envPlatform = process.platform;
       this.runnerEnv = new RunnerEnv({
@@ -1455,12 +1464,7 @@ export class Daemon {
           workerRoot: cfg.root,
           home: os.homedir(),
           uid: process.getuid?.() ?? 0,
-          // w6554: started (and, past its timeout, ended) from the spawn thread: on 2026-11-27 BEAST's loop was held 24.5 s
-          // in a kill under RunnerEnv's step, the timeout of one of these PowerShell runs ending it on the loop
-          exec: (runnerEnvCmd, args) =>
-            new Promise((resolve, reject) =>
-              execFileOffThread(runnerEnvCmd, args, { timeout: 120_000, windowsHide: true, maxBuffer: 8 << 20 }, (err, stdout, stderr) => (err ? reject(new Error(`${runnerEnvCmd} ${args[0] ?? ''}: ${(String(stderr) || err.message).trim().slice(0, 400)}`)) : resolve(String(stdout)))),
-            ),
+          exec: runnerEnvExec,
         }),
         held: (r) => {
           const st = this.loadGate.state();
@@ -1475,6 +1479,25 @@ export class Daemon {
         now: () => Date.now(),
       });
     }
+    // w7019 stage 1: the ffu runners this install owns that sit outside <root>/ffu-runners, said once each as a "runner
+    // units:" line; nothing is changed (machine/runnerPlace.ts). Found as runnerUnits (Linux) and runnerEnv (macOS, Windows) do.
+    const placeOps =
+      real && (process.platform === 'darwin' || process.platform === 'win32')
+        ? runnerEnvOps({ platform: process.platform, workerRoot: cfg.root, home: os.homedir(), uid: process.getuid?.() ?? 0, exec: runnerEnvExec })
+        : undefined;
+    this.runnerPlace = new RunnerPlace({
+      platform: process.platform === 'win32' || process.platform === 'darwin' ? process.platform : 'linux',
+      workerRoot: real ? cfg.root : undefined,
+      runners: async () => {
+        if (placeOps) return (await placeOps.runners(runnerCensus(await pd.procs()))).map((r) => ({ name: r.name, root: r.root }));
+        if (!real || process.platform !== 'linux') return [];
+        return findRunnerUnits(userUnits).map((u) => ({ name: u.unit.replace(/\.service$/, ''), root: u.root }));
+      },
+      // the rule alone, never warn mode's "all of them"; under the caller name whose once-only lines are already said here
+      owns: (root) => owners.owns(root, process.platform === 'linux' ? 'runner units' : 'runner env'),
+      registration: (root) => readRegistration(root),
+      log: (line) => log(line),
+    });
     // w6902: the licensing client whose /tmp socket a clean-up removed (machine/licenseHeal.ts); daemon.json read at each look
     this.licenseHeal = new LicenseHeal(
       realLicenseHealDeps({
@@ -2562,6 +2585,9 @@ export class Daemon {
     this.timers.push(setInterval(loopLabel('timer loadGate.tick', () => void this.loadGate.tick().then(() => this.sendRunnerHold())), 5_000));
     this.timers.push(setInterval(loopLabel('timer runnerUnits.tick', () => void this.runnerUnits.tick()), 60_000));
     if (this.runnerEnv) this.timers.push(setInterval(loopLabel('timer runnerEnv.tick', () => void this.runnerEnv?.tick()), 60_000));
+    // w7019: a first look two minutes after the start, then every 10 minutes (it says each runner once a daemon run)
+    this.timers.push(setTimeout(loopLabel('timer runnerPlace.first', () => void this.runnerPlace.tick()), 120_000).unref());
+    this.timers.push(setInterval(loopLabel('timer runnerPlace.tick', () => void this.runnerPlace.tick()), 10 * 60_000));
     this.timers.push(setInterval(loopLabel('timer hookRefresh.tick', () => void this.hookRefresh.tick()), 60_000));
     // w6902: a first look a minute after the start (Windows says once it has nothing to look at), then every 10 minutes
     this.timers.push(setTimeout(loopLabel('timer licenseHeal.first', () => void this.licenseHeal.tick()), 60_000).unref()); // never what keeps a process alive
