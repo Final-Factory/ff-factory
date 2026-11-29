@@ -13,6 +13,19 @@ export interface BeltTool {
   handler: (args: Record<string, unknown>) => Promise<{ content: { type: 'text'; text: string }[]; isError?: boolean }>;
 }
 
+/**
+ * w7007: the tools whose unknown parameters are refused, by name, instead of dropped. The MCP SDK parses a raw shape as a
+ * plain z.object, which strips a key it does not know without a word: ops_worker machine_update was sent machine_config
+ * "enforce" by a portal that did not have it yet and answered "with no setting changed". A strict tool's call with such a
+ * key fails before its handler runs, with "Unrecognized key" and the key's name.
+ */
+export const STRICT_TOOLS: ReadonlySet<string> = new Set(['ops_worker']);
+
+/** The input schema a tool is registered with (the in-process SDK servers and /mcp): its raw shape, or a strict object of it. */
+export const inputSchemaOf = (t: { name: string; schema: z.ZodRawShape }): z.ZodRawShape =>
+  // The SDKs take a whole zod object as well as a raw shape (createSdkMcpServer passes it on to McpServer.registerTool).
+  STRICT_TOOLS.has(t.name) ? (z.object(t.schema).strict() as unknown as z.ZodRawShape) : t.schema;
+
 /** A person's own orchestrator: read-only visibility, plus a few (server/toolManifest.ts lists which). */
 export const PERSONAL_TOOLS: ReadonlySet<string> = new Set(toolsOf('personal'));
 

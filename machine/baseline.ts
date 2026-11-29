@@ -7,7 +7,7 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import { agentGitDir, agentGitPathDir } from '../server/agentGit.ts';
 import { agentNodeExe, agentNodePathDir } from '../server/agentNode.ts';
-import { featureFlags, versionOf, type MachineBaseline } from '../shared/machineBaseline.ts';
+import { featureFlags, versionOf, type MachineBaseline, type ToolSource } from '../shared/machineBaseline.ts';
 import { pythonExe } from './benchQueue.ts';
 import { trustedPython } from './evidenceGate.ts';
 import { readHelperBaseline, readUnixHelpers } from './helperBaseline.ts';
@@ -61,6 +61,43 @@ function daemonPythonCommand(appDir: string, root: string | undefined, platform:
   const t = trustedPython({ workerEnv: env, host: env, root, appDir, platform, ...(exists ? { exists } : {}) });
   if ('python' in t) return [t.python, ['--version']];
   return ['', [/Microsoft Store app execution alias/.test(t.error) ? STORE_ALIAS_ONLY : 'missing']];
+}
+
+/**
+ * The file a command runs (w7004): itself when it is a path, else the first match on the PATH (on Windows with each
+ * PATHEXT extension), else undefined.
+ */
+export function resolveTool(cmd: string, env: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform, exists: (p: string) => boolean = fs.existsSync): string | undefined {
+  const p = platform === 'win32' ? path.win32 : path.posix;
+  if (!cmd) return undefined;
+  if (p.isAbsolute(cmd)) return cmd;
+  const exts = platform === 'win32' ? ['', ...(env.PATHEXT ?? '.COM;.EXE;.BAT;.CMD').split(';').filter(Boolean).map((e) => e.toLowerCase())] : [''];
+  for (const dir of (env.PATH ?? env.Path ?? '').split(p.delimiter)) {
+    if (!dir) continue;
+    for (const ext of exts) {
+      const f = p.join(dir, `${cmd}${ext}`);
+      if ((platform !== 'win32' || ext) && exists(f)) return f;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Where a tool's file is (w7004): 'ffw' under the root or the daemon's folder, 'profile' under the user's home (the root
+ * is looked at first: a Mac's root is inside the home), else 'system'.
+ */
+export function toolSource(file: string, o: { root?: string; appDir?: string; home?: string; platform?: NodeJS.Platform }): ToolSource {
+  const win = (o.platform ?? process.platform) === 'win32';
+  const p = win ? path.win32 : path.posix;
+  const norm = (x: string) => {
+    const r = p.resolve(x);
+    return win ? r.toLowerCase() : r;
+  };
+  const f = norm(file);
+  const under = (dir: string | undefined) => !!dir && (f === norm(dir) || f.startsWith(norm(dir) + p.sep));
+  if (under(o.root) || under(o.appDir)) return 'ffw';
+  if (under(o.home)) return 'profile';
+  return 'system';
 }
 
 /** A local PowerShell script's output; throws when it fails (the helper baseline's read, 60 s). */
@@ -119,7 +156,7 @@ export function resetHelperFlags(): void {
 }
 
 /** Runs each tool's --version (in parallel, 15 s each) and reads the daemon's feature keys and the install's helpers. */
-export async function probeBaseline(o: { run: ProbeRun; cfg: Record<string, unknown>; root?: string; appDir?: string; home?: string; claude?: string; platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; exists?: (p: string) => boolean; ps?: (script: string) => Promise<string>; helperWaitMs?: number }): Promise<MachineBaseline> {
+export async function probeBaseline(o: { run: ProbeRun; cfg: Record<string, unknown>; root?: string; appDir?: string; home?: string; claude?: string; platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; exists?: (p: string) => boolean; ps?: (script: string) => Promise<string>; helperWaitMs?: number; daemonExe?: string }): Promise<MachineBaseline> {
   const cmds = toolCommands(o);
   const helpers = helperFlagsFor(() => installFlags(o.root, o.platform ?? process.platform, o.ps ?? localPs, o.env), o.helperWaitMs ?? 15_000);
   const entries = await Promise.all(
@@ -132,5 +169,13 @@ export async function probeBaseline(o: { run: ProbeRun; cfg: Record<string, unkn
       return [name, /ENOENT|not found|not recognized/i.test(why) || (r.code === -1 && !why) ? 'missing' : `failed (exit ${r.code})`] as const;
     }),
   );
-  return { tools: { daemonNode: versionOf(process.version), ...Object.fromEntries(entries) }, flags: { ...featureFlags(o.cfg, { root: o.root, home: o.home }), ...(await helpers) } };
+  // w7004: where each tool that ran is, as `<tool>.from` (shared/machineBaseline.ts pinnedToolsLine).
+  const platform = o.platform ?? process.platform;
+  const where = (file: string | undefined) => (file ? toolSource(file, { root: o.root, appDir: o.appDir, home: o.home, platform }) : undefined);
+  const froms = Object.entries(cmds).flatMap(([name, [cmd]]) => {
+    const from = where(resolveTool(cmd, o.env ?? process.env, platform, o.exists));
+    return from ? [[`${name}.from`, from] as const] : [];
+  });
+  const daemonFrom = where(o.daemonExe ?? process.execPath);
+  return { tools: { daemonNode: versionOf(process.version), ...(daemonFrom ? { 'daemonNode.from': daemonFrom } : {}), ...Object.fromEntries(entries), ...Object.fromEntries(froms) }, flags: { ...featureFlags(o.cfg, { root: o.root, home: o.home }), ...(await helpers) } };
 }
