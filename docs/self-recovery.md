@@ -364,6 +364,44 @@ every runner on the machine, the runner priority (`machine/runnerPriority.ts`) o
 Dev Drive grow restart (`machine/hostGuard.ts`) starts the runners a grow of its own drive ended. Tests:
 `server/w6853RunnerOwner.test.ts`.
 
+### Unity's licensing client after a /tmp clean-up (w6902, warn-only for now)
+
+Unity Hub, or an editor that finds none running, starts `Unity.Licensing.Client --namedPipe Unity-LicenseClient-<user>`.
+On Linux and macOS it listens on the Unix sockets `/tmp/Unity-LicenseClient-<user>.sock` and `-notifications.sock` (it
+ignores TMPDIR); every editor and batch build reaches its licence through them. systemd-tmpfiles' daily clean-up (`q /tmp
+1777 root root 10d`, systemd's stock `tmpfiles.d/tmp.conf`) removes files in `/tmp` unused for 10 days, sockets included.
+On biscuit it removed both, 15 days after Hub started the client; the client went on listening on the unlinked sockets,
+no editor could reach it, and every Unity build failed until the ops worker ended the client by hand (w6892,
+2026-11-29 01:07Z). Hub, its parent, started a fresh client at once with both sockets back, and a batch editor licensed.
+
+`machine/licenseHeal.ts` looks for that orphan a minute after the daemon starts, every 10 minutes, and before the daemon
+starts a sandbox editor or grants unity slots to a batch build. A licensing client of the daemon's user is an orphan when
+all of these hold, on Linux:
+- its `--namedPipe` socket (`/tmp/<name>.sock`) is gone (`lstat`: nothing there);
+- `ss -xapn` shows that very process listening on that path (an unlinked socket still shows there, as on biscuit);
+- it has run for 5 minutes or more;
+- no process but itself and Unity Hub has a connection to it (an editor that connected before the clean-up still talks to
+  it, and is never cut off mid-work: the client is left until that editor ends).
+
+Then, in enforce mode, it is ended with SIGTERM (never SIGKILL; a client that outlives it is said and left), after one more
+look that its socket is still gone, and the log says whether a fresh client bound the socket within 30 s. Anything it cannot
+settle (no `--namedPipe`, `ss` missing or failing, not seen listening there, something other than a socket at the path) is
+said and left alone. Unity Hub and the editors are never signalled.
+
+- **macOS:** the same socket names in `/private/tmp`, but the stock daily clean-up (periodic's `110.clean-tmps`, from
+  FreeBSD's) deletes regular files only (`find -x -d . -type f ...`), so the socket stays. A missing socket is still said,
+  but the client is never ended there: there is no `ss` or `/proc` to confirm it still listens on that path.
+- **Windows:** the client's channel is a named pipe (`\.\pipe\Unity-LicenseClient-<user>`) in the kernel's pipe file
+  system, which lasts as long as the client holds it; no clean-up can remove it. A no-op, said once at the start.
+
+**Warn-only (lothsahn's lockout rule):** `daemon.json` `licenseClientHeal`: unset or `warn` only logs `license heal: would
+restart Unity licensing client pid <pid> (<when>): it listens on /tmp/...sock, which is gone ...`, `enforce` ends it, `off`
+stops the check. The setting is read again at every look, so the ops worker's edit over ssh takes effect with no daemon
+restart or person at the machine (`warn` or `off` is the recovery). Enforce becomes the default in its own change once the
+warn lines read right. Each look's result is logged when it changes and every 6 hours (`license heal: looked (periodic):
+pid <pid> healthy (/tmp/Unity-LicenseClient-<user>.sock) (w6902, warn)`); the same finding about the same client at most
+once an hour. Tests: `server/w6902LicenseHeal.test.ts`.
+
 ### CI jobs go first on biscuit (w5322)
 
 lothsahn, 2026-11-23: "Also make check runs urgent priority on biscuit by the framework so they go first." biscuit's ffu
