@@ -43,7 +43,7 @@ import { gitFence, gitFenceEnv, isGit, REFUSED_EXIT, refusedStderr } from '../..
 import { daemonNodePinLine } from '../../shared/machineBaseline.ts';
 import { pathWithFirst, pinnedLfsDir, pinnedNode, placePinnedTools, toolsOnlyRoot, withoutGonePinned } from './unixTools.ts';
 import { leftoverAside, processesNaming, putOldInstallBack, setOldInstallAside } from './reinstallPosix.ts';
-import { helperDrift, helperDriftLine, helperHealSetting, homeRuleWarnings, readHelperBaseline, unityEditors, type HelperHealSetting } from '../../machine/helperBaseline.ts';
+import { helperDrift, helperDriftLine, helperHealSetting, readHelperBaseline, unityEditors, type HelperHealSetting } from '../../machine/helperBaseline.ts';
 import { dropDaemonJsonBefore, keepDaemonJsonBefore, machineConfigOwnerProblem, readMachineConfigFile, readMachineConfigReport, writeMachineConfigFile } from '../../machine/machineConfig.ts';
 import { convergeDaemonConfig, machineConfigAfter, machineConfigMode, machineConfigPath, machineConfigUpdateLine, workerFenceOf, type MachineConfigConverge, type MachineConfigMode } from '../../shared/machineConfig.ts';
 import { NODE_GROUP, agentNodeDir, agentNodeExe, ensureAgentNode, ensureDaemonNode, firewallCheckScript, parseFirewallCheck } from '../../server/agentNode.ts';
@@ -3088,7 +3088,7 @@ async function helperBaselineReport(l: Layout, m: Manifest, heal: HelperHealSett
   // throw here would fail a link update and put the old daemon back, w6913 review).
   try {
     const flags = await readHelperBaseline({ root: l.root, pairs: m.slots, key: m.outside.some((x) => x.kind === 'authorized-key'), ps: (script) => ps('reading the helper baseline', script, 60_000), ...(m.firewallSuffix ? { suffix: m.firewallSuffix } : {}) });
-    say(helperDriftLine([...helperDrift(flags), ...homeRuleWarnings(flags)], heal) ?? 'Helper baseline (w6913): the firewall rules (the agent node tailnet only), the slot config and the portal key where an sshd runs are as the installer gives them.');
+    say(helperDriftLine(helperDrift(flags), heal) ?? 'Helper baseline (w6913): the firewall rules (the agent node tailnet only), the slot config and the portal key where an sshd runs are as the installer gives them.');
   } catch (e) {
     say(`Helper baseline (w6913): not read (${(e as Error).message}); nothing was changed.`);
   }
