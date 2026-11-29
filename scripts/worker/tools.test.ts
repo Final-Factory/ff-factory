@@ -496,3 +496,48 @@ test('pathWithFirst: the pinned git-lfs goes first and appears once; with none, 
   assert.equal(pathWithFirst('/usr/bin:/r/daemon/git-lfs-3.8.1::/bin', '/r/daemon/git-lfs-3.8.1'), '/r/daemon/git-lfs-3.8.1:/usr/bin:/bin', 'an update moves it first');
   assert.equal(pathWithFirst('/usr/bin:/bin', undefined), '/usr/bin:/bin');
 });
+
+/** A pinned uv in ROOT whose `python install` leaves a cpython folder whose bin/python3 says `says` (w7004 step 6). */
+function fakeAgentUv(root: string, says: string): string {
+  const dir = path.join(root, 'daemon', DAEMON_UV_FOLDER);
+  fs.mkdirSync(dir, { recursive: true });
+  const uv = `#!/bin/sh\nif [ "$1" = --version ]; then echo "uv ${PINNED_UV.version}"; exit 0; fi\nd="$UV_PYTHON_INSTALL_DIR/cpython-${DAEMON_PYTHON.version}-fake"\nmkdir -p "$d/bin" && printf '#!/bin/sh\necho ${says}\n' >"$d/bin/python3" && chmod 755 "$d/bin/python3"\n`;
+  fs.writeFileSync(path.join(dir, 'uv'), uv);
+  fs.writeFileSync(path.join(dir, 'uvx'), '#!/bin/sh\n');
+  for (const f of ['uv', 'uvx']) fs.chmodSync(path.join(dir, f), 0o755);
+  return dir;
+}
+
+test("tools.sh ff_place_agent_python: a dry or no-place run moves and removes nothing (w7107 review); a placement marks its copy and removes other versions", { skip: isWin && 'bash: Mac and Linux' }, () => {
+  const tmp = tmpDir('fftoolsagentpy-');
+  const root = path.join(tmp, 'root');
+  const daemon = path.join(root, 'daemon');
+  const v = DAEMON_PYTHON.version;
+  const dir = path.join(daemon, `agent-python-${v}`);
+  fakeAgentUv(root, v);
+  const old = Math.floor(Date.now() / 1000) - 7200;
+  const left = [`agent-python-${v}-${old}.part`, `agent-python-${v}.old-${old}`, `agent-python-3.12.0-${old}.part`];
+  for (const n of left) fs.mkdirSync(path.join(daemon, n), { recursive: true });
+  const other = path.join(daemon, 'agent-python-3.12.0');
+  fs.mkdirSync(other);
+  fs.writeFileSync(path.join(other, '.ff-pinned'), '3.12.0\n');
+  const notOurs = path.join(daemon, 'agent-python-mine');
+  fs.mkdirSync(notOurs);
+  for (const flag of ['FF_TOOLS_DRY', 'FF_TOOLS_NO_PLACE']) {
+    const r = place(root, { TMPDIR: tmp, [flag]: '1' }, 'ff_place_agent_python');
+    assert.equal(r.rc, 1, r.out);
+    for (const n of left) assert.ok(fs.existsSync(path.join(daemon, n)), `${flag}: ${n} stays`);
+    assert.ok(!fs.existsSync(dir) && fs.existsSync(other), `${flag}: nothing put back, placed or pruned`);
+  }
+  const r = place(root, { TMPDIR: tmp }, 'ff_place_agent_python');
+  assert.equal(r.rc, 0, r.out);
+  assert.match(r.out, /put at/);
+  assert.equal(fs.readFileSync(path.join(dir, '.ff-pinned'), 'utf8').trim(), v, 'marked as the installer\'s');
+  for (const n of left) assert.ok(!fs.existsSync(path.join(daemon, n)), `${n} is cleared`);
+  if (psWorks) assert.ok(!fs.existsSync(other), 'the other version the installer placed goes');
+  else assert.match(r.out, /in use by a running process/, 'with ps refused, it counts as in use and stays');
+  assert.ok(fs.existsSync(notOurs), 'a folder the installer did not mark stays');
+  const kept = place(root, { TMPDIR: tmp }, 'ff_place_agent_python');
+  assert.equal(kept.rc, 0, kept.out);
+  assert.match(kept.out, /\(kept\)/);
+});

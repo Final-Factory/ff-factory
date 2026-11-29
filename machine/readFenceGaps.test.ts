@@ -18,7 +18,7 @@ import { NO_READ_UP, READ_BACK, noReadUpTargets, relabelInside, relabelScript, t
 import { buildMirror, mirrorPath, precheckPlan, probeReadFenceWin, realVerdict, windowsReadVerdict } from './readFenceWin.ts';
 import { personFile } from './personPlay.ts';
 import { DAEMON_NODE_FOLDER, daemonNodeExe, shimNode } from '../server/agentNode.ts';
-import { DAEMON_PYTHON_FOLDER } from '../server/daemonPythonPin.ts';
+import { AGENT_PYTHON_FOLDER, DAEMON_PYTHON_FOLDER } from '../server/daemonPythonPin.ts';
 import { DAEMON_GIT_LFS_FOLDER } from '../server/gitLfsPin.ts';
 import { DAEMON_GH_FOLDER, DAEMON_UV_FOLDER } from '../server/uvGhPin.ts';
 
@@ -31,7 +31,7 @@ const src = (f: string) => fs.readFileSync(path.join(import.meta.dirname, '..', 
 test('w5957 N5: every file the fences give back in the daemon folder names how it is written, and none is written by rename', () => {
   // The daemon's node folder (node-v24.22.1, w6603) ends in what looks like an extension; it is a folder, made by rename
   // before the daemon starts, and the daemon's start labels it. So does its python's (python-3.13.17, w6899), and the uv's and gh's (w7004).
-  const folders = [DAEMON_NODE_FOLDER, DAEMON_PYTHON_FOLDER, DAEMON_GIT_LFS_FOLDER, DAEMON_UV_FOLDER, DAEMON_GH_FOLDER];
+  const folders = [DAEMON_NODE_FOLDER, DAEMON_PYTHON_FOLDER, DAEMON_GIT_LFS_FOLDER, DAEMON_UV_FOLDER, DAEMON_GH_FOLDER, AGENT_PYTHON_FOLDER];
   const files = FENCE_READ_ALLOW.filter((p) => /\.[a-z0-9]+$/i.test(p) && !folders.includes(p));
   assert.deepEqual(files.filter((f) => !FENCE_FILE_WRITERS[f]), [], 'a given-back file with no writer listed in FENCE_FILE_WRITERS');
   assert.deepEqual(Object.keys(FENCE_FILE_WRITERS).filter((f) => !files.includes(f)), [], 'FENCE_FILE_WRITERS names a file that is not given back');
