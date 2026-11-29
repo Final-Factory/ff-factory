@@ -133,11 +133,12 @@ import { BenchRunners, isOpsRunner, readListenerLog, readRunnersFile, runnerCens
 import { applyDaemonTmpdir, systemTempDir } from './daemonTemp.ts';
 import { DROPIN_NAME, RunnerUnits, findRunnerUnits, runnerTempDir } from './runnerUnits.ts';
 import { RunnerEnv, runnerEnvOps, sameRoot } from './runnerEnv.ts';
+import { RunnerOwnership, ownedUnits, readInstall } from './runnerOwner.ts';
 import { CI_FIRST, CiFirst, linuxReads, parseScopeList, parseScopeShow } from './ciFirst.ts';
 import { WIN_CI_FIRST, WinCiFirst, machineBusyMs, readLowered, writeLowered } from './ciFirstWin.ts';
 import { RunnerPriority, parseProcRows, parseTaskRows, processPriorityScript, runnerPriorityMode, runnerTaskScript } from './runnerPriority.ts';
 import { cpuSampler, LOAD_GATES, LoadGate, readLoadGateFile, winSuspendScript, writeLoadGateFile } from './loadRunners.ts';
-import { askPlayerToQuit, BenchTurn, closedDetail, holderSandboxes, writeClosedFile, type Holder } from './benchTurn.ts';
+import { askPlayerToQuit, BenchTurn, benchBuildExempt, benchOutranks, closedDetail, holderSandboxes, writeClosedFile, type Holder } from './benchTurn.ts';
 import { GRACE_MIN, PersonPlay, personEnds, personHolderText, personHoldText, personTicket, priorityOf, setPriorityOf, treeOf, type PersonPlaySettings } from './personPlay.ts';
 import { benchTicketFor, pythonExe, queueTickets, refreshTrustedBenchAsync, type QueueTicket } from './benchQueue.ts';
 import { runSteamJob } from './steamUpload.ts';
@@ -149,7 +150,7 @@ import { GAME_DATA_VARIABLE, PLAYER_HOME_VARIABLE, legacyGameDataRoot, sandboxGa
 import { findFixtures, listFixtures, offeredDir, sendFixture } from './labFixtures.ts';
 import { timedRunFromMachine } from './timedRunPack.ts';
 import { readBenchState } from './benchState.ts';
-import { attachmentLine, playerAttachmentOf } from '../shared/attachments.ts';
+import { attachmentLine, fetchingDetail, playerAttachmentOf } from '../shared/attachments.ts';
 import { PauseKeeper, pauseFile } from './pause.ts';
 import { PauseStop } from './pauseStop.ts';
 import { trayView } from './pauseRules.ts';
@@ -343,6 +344,12 @@ export interface DaemonConfig {
    * everywhere else, BEAST always; "off" stops it. Read at the daemon's start.
    */
   runnerPriority?: 'off' | 'warn' | 'enforce';
+  /**
+   * w6853: CI runner folders this daemon owns besides those machine/runnerOwner.ts finds by itself (under <root>/ffu-runners,
+   * whose bench hook names this worker root, or hookless outside every ffu-runners folder on the main install). Warn-only for
+   * now: a runner not owned is still managed and said once as "would leave it alone". Read at the daemon's start.
+   */
+  ownRunners?: string[];
   /**
    * w5863, w5899: the path fence (machine/pathFence.ts, docs/worker-fence.md "The agents' PATH folders"): "on" (the default
    * when unset) puts the unity-slot shims on every agent's PATH in <root>/tools-medium/shims, which fenced workers cannot
@@ -789,6 +796,10 @@ export class Daemon {
   private personLookAt?: string;
   /** w1860: the portal's bench marks per session (its last bench_priorities): an exempt worker's builds are never stopped. */
   private benchMarks: Record<string, BenchPriority> = {};
+  /** The worker sessions placed in sandbox `id` now (w6850: the bench turn ranks what runs there by them). */
+  private placedIn(id: string): string[] {
+    return [...this.entries].filter(([, e]) => e.spec?.sandbox === id).map(([sid]) => sid);
+  }
   /** w1962: the portal's last bench_priorities (its marks as sent), the passed shared tickets, and what was written last. */
   private benchSent?: { singleWorker?: boolean; noTimedRuns?: NoTimedRuns; timedAsk?: TimedAskMark };
   private benchPassed?: Record<string, PassedMark>;
@@ -1240,11 +1251,16 @@ export class Daemon {
       closePlayer: (pid) => askPlayerToQuit(pid, platform),
       notePlayer: (session, text) => this.benchPlayerNotes.set(session, text),
       // w1860: the other sandboxes' builds, test runs and batch compiles stop too (the reaper's way of ending one)
-      builds: (procs) => this.reaper.batches(procs).map((c) => ({ pid: c.u.pid, sandbox: c.place.id })),
-      exemptSandbox: (id, holder) => {
-        const rank = (s: string | undefined) => priorityRank((s && (this.benchMarks[s]?.level ?? this.benchMarks[s]?.priority)) || 'low');
-        return [...this.entries].some(([sid, e]) => e.spec?.sandbox === id && (this.benchMarks[sid]?.exempt === 'nightly' || rank(sid) > rank(holder)));
+      // w6850: each build carries the session of the unity-slot run that started it, so exemptSandbox ranks its own request
+      builds: (procs) => {
+        const runs = runsIn(this.slots.dir);
+        return this.reaper.batches(procs).map((c) => {
+          const session = this.reaper.runSession(c.u, procs, runs);
+          return { pid: c.u.pid, sandbox: c.place.id, ...(session ? { session } : {}) };
+        });
       },
+      exemptSandbox: (id, holder, buildSession) => benchBuildExempt(this.benchMarks, this.placedIn(id), holder, buildSession),
+      outranksHolder: (sandbox, holder, session) => benchOutranks(this.benchMarks, [...(sandbox ? this.placedIn(sandbox) : []), session], holder),
       stopBuild: (pid, _sandbox, why) => this.reaper.endBatch(pid, why),
       lowerBuild: (pid, procs) => {
         const tree = treeOf(pid, procs);
@@ -1263,6 +1279,13 @@ export class Daemon {
       log: (line) => log(line),
       now: () => Date.now(),
     });
+    // w6853: several FF Factory instances can share a machine (BEAST): each daemon changes only its own runners
+    const owners = new RunnerOwnership(
+      { workerRoot: cfg.root, platform: process.platform, listed: Array.isArray(cfg.ownRunners) ? cfg.ownRunners.filter((x): x is string => typeof x === 'string') : [], mainInstall: () => readInstall(cfg.root) },
+      (line) => log(line),
+      // warn-only (lothsahn's lockout rule): the enforce step is its own PR, once no machine's log names a Final Factory runner
+      { enforce: false },
+    );
     // w3112: no CI job beside a timed run (a person's game does not pause them: only a timing needs the machine quiet)
     this.benchRunners = new BenchRunners({
       holder: () => this.timedHolderHere(),
@@ -1271,6 +1294,7 @@ export class Daemon {
       signal: (pid, sig) => (!real ? 'not a real daemon' : process.platform === 'win32' && sig !== 'SIGTERM' ? winSuspend(pid, sig === 'SIGCONT') : sendSignal(pid, sig)),
       diag: (root) => (real ? readListenerLog(root) : undefined),
       opsRunner: (root) => real && isOpsRunner(root),
+      owns: (root) => !real || owners.mine(root, 'bench runners'),
       // w5916: a listener the load gate or a hold suspended stays the gate's: a turn's end never continues it
       othersPaused: () => new Set(this.loadGate.state().suspended.map((p) => p.pid)),
       read: () => (cfg.root ? readRunnersFile(cfg.root) : undefined),
@@ -1313,7 +1337,7 @@ export class Daemon {
     // worker died is restarted, and each unit outlives one job's OOM kill (machine/runnerUnits.ts)
     const userUnits = path.join(os.homedir(), '.config', 'systemd', 'user');
     this.runnerUnits = new RunnerUnits({
-      units: () => (real && process.platform === 'linux' ? findRunnerUnits(userUnits) : []),
+      units: () => (real && process.platform === 'linux' ? ownedUnits(findRunnerUnits(userUnits), owners) : []),
       readDropin: (unit, name = DROPIN_NAME) => {
         try {
           return fs.readFileSync(path.join(userUnits, `${unit}.d`, name), 'utf8');
@@ -1375,6 +1399,7 @@ export class Daemon {
           return !!st.hold || (st.startOnLift ?? []).some((x) => sameRoot(x, r.root, envPlatform));
         },
         opsRunner: (root) => isOpsRunner(root),
+        owns: (root) => owners.mine(root, 'runner env'),
         census: async () => runnerCensus(await pd.procs()),
         diag: (root) => readListenerLog(root),
         paused: () => new Set([...this.benchRunners.paused(), ...this.loadGate.state().suspended].map((p) => p.pid)),
@@ -5422,6 +5447,19 @@ export class Daemon {
     return s;
   }
 
+  /**
+   * w61: while this daemon fetches a message's attachments before delivering it, the portal shows the session starting,
+   * with what it fetches (fetchingDetail), instead of the Stopped, 0 turns it held from the session's creation (the ledger
+   * then called the request Stalled). A session already mid-turn keeps its own status: the message waits behind its turn.
+   * Its turn's own reports replace this one once the message is delivered; a refused start reports failed, as before.
+   */
+  private reportFetching(info: SessionInfo, files: AttachmentRef[]): void {
+    const e = this.entries.get(info.id);
+    const base = e?.s.info ?? info;
+    if (MID_TURN_STATUSES.has(base.status) || base.turnOpenSince) return;
+    this.out({ type: 'session', info: { ...base, status: 'starting', statusDetail: fetchingDetail(files, !base.turns) }, live: !!e?.s.live });
+  }
+
   private entry(info: SessionInfo, lastSeq: number): Entry {
     let e = this.entries.get(info.id);
     if (!e) {
@@ -5873,8 +5911,18 @@ export class Daemon {
           if (!files.length) return deliver();
           const why = refusal();
           if (why) return deliver();
-          fs.mkdirSync(msg.spec.cwd, { recursive: true });
-          deliver(await fetchAttachments(this.cfg.portalUrl, this.cfg.token, msg.spec.cwd, files));
+          let fetched: Awaited<ReturnType<typeof fetchAttachments>>;
+          try {
+            fs.mkdirSync(msg.spec.cwd, { recursive: true });
+            // w61: a large file takes minutes; the portal shows the agent starting meanwhile, not Stopped with 0 turns.
+            this.reportFetching(msg.info, files);
+            fetched = await fetchAttachments(this.cfg.portalUrl, this.cfg.token, msg.spec.cwd, files);
+          } catch (err) {
+            // Never left showing "fetching" with nothing coming: the portal records the failure, as a refused start's.
+            this.out({ type: 'failed', sessionId: id, error: `could not fetch its attachments: ${(err as Error).message}` });
+            return;
+          }
+          deliver(fetched);
         });
         this.sending.set(id, job);
         void job.finally(() => {

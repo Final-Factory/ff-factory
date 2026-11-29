@@ -233,6 +233,9 @@ test('live: a hook planted in the workers\' folder does not run in a Medium agen
     // Ended before the folder goes (w5915): Windows refuses to delete a folder a live process is in (EPERM), which hid the
     // assertion that failed.
     const exited = p.exitCode !== null || p.signalCode !== null ? Promise.resolve() : new Promise((r) => p.once('exit', r));
+    // w6852: its whole tree, not claude alone. The hook's Git Bash and node, children of claude with their cwd in the folder,
+    // outlived a SIGKILL of claude, and under a stall were still there when the folder went (w6834 run5: EPERM on rmSync).
+    if (process.platform === 'win32' && p.exitCode === null && p.signalCode === null) spawnSync('taskkill.exe', ['/PID', String(p.pid), '/T', '/F'], { stdio: 'ignore', timeout: 120_000, windowsHide: true });
     p.kill('SIGKILL');
     await exited;
     return o.env?.CLAUDE_CONFIG_DIR;
@@ -246,7 +249,18 @@ test('live: a hook planted in the workers\' folder does not run in a Medium agen
     assert.equal(await run({ ...spec, sandbox: 'slot1' }, planted), w.dir);
     assert.ok(fs.existsSync(planted), "a sandbox agent loads the workers' folder");
   } finally {
-    fs.rmSync(w.base, { recursive: true, force: true });
+    // w6852: a killed process lets go of its cwd only once it has ended, which a stall delays; wait for that (up to 60 s),
+    // then remove it once more and let a folder still held fail the test.
+    const until = Date.now() + 60_000;
+    for (;;) {
+      try {
+        fs.rmSync(w.base, { recursive: true, force: true });
+        break;
+      } catch (e) {
+        if (!['EPERM', 'EBUSY', 'ENOTEMPTY'].includes(String((e as NodeJS.ErrnoException).code)) || Date.now() > until) throw e;
+        await new Promise((r) => setTimeout(r, 500));
+      }
+    }
   }
 });
 

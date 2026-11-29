@@ -26,10 +26,18 @@ const PROBES: Probes = {
   usage: async () => ({ account: {}, reply: { rate_limits_available: false } }),
 };
 
-const until = async (what: string, cond: () => boolean, ms = 20_000) => {
+// w6852: 60 s, not 20: each wait is for a step the daemon takes by itself, and BEAST's machine-wide stalls run 25-50 s
+// (w6834 run 5: "the heartbeat ran 25 s late" while this file waited for 'online'). A stall past the deadline also wakes
+// this poll's timer before the link's messages that came meanwhile are read (node runs timers before I/O), so they are
+// read (setImmediate runs after the I/O phase) and the condition looked at once more before it gives up.
+const until = async (what: string, cond: () => boolean, ms = 60_000) => {
   const end = Date.now() + ms;
   while (!cond()) {
-    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
+    if (Date.now() > end) {
+      await new Promise((r) => setImmediate(r));
+      if (cond()) return;
+      throw new Error(`timed out waiting for ${what}`);
+    }
     await new Promise((r) => setTimeout(r, 25));
   }
 };
@@ -328,7 +336,8 @@ test('w1596: a restart over the link answers, then the daemon exits for its supe
   const s = await setup(t);
   await until('online', () => s.mm.canLink('mx'));
   await s.mm.linkControl('mx', 'restart');
-  await until('the daemon exits', () => s.exits.length === 1, 3000);
+  // w6852: the file's deadline, not 3 s: the exit is a 300 ms timer after the answer (selfUpdate.ts), which a stall holds.
+  await until('the daemon exits', () => s.exits.length === 1);
 
   s.d.selfUpdate.deps.launch = async (spec) => {
     s.launched.push(spec);
@@ -701,10 +710,15 @@ test('w5987: on a loop that keeps blocking, totalMs still ends the download, and
   const dir = tmpDir('ffdl-', t);
   // Half the bundle, then nothing (the w1641 stall), served while this thread's loop blocks 300 ms at a time outside a
   // timer, so every 100 ms stall check comes about 200 ms late.
+  // w6869: the next block is an immediate, not a 5 ms timer, so the loop never waits idle between blocks. With a timer, a
+  // thread the loaded machine left unscheduled 100 ms or more in that idle wait ran the stall check on time (BEAST's run0 of
+  // w6852: "did not finish in 2 s" with no late note; a 150 ms gap gives "stalled (no byte in 0 s)"). Now a check is due
+  // inside a block and runs only after it, at least 200 ms late however long the machine stalls; the socket is still read
+  // between blocks (the poll phase does not wait while an immediate is queued, but reads what is ready).
   const held = await bundleServer(t, body, () => 'stall');
   const blocking = (ms: number) => {
     let on = true;
-    const block = () => on && setImmediate(() => (Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms), on && setTimeout(block, 5)));
+    const block = (): unknown => on && setImmediate(() => (Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms), block()));
     block();
     return () => (on = false);
   };
@@ -731,14 +745,16 @@ test('w5987: on a loop that keeps blocking, totalMs still ends the download, and
   const checks = total.lines.filter((l) => !/kept the \d+ of 200000 bytes .*bundle\.part/.test(l));
   assert.ok(total.lines.length - checks.length <= 1, total.lines.join('\n'));
   assert.ok(checks.every((l) => /stall check came \d+ s late .*not a stall/.test(l)), total.lines.join('\n'));
-  // With the cap (here 3), the stall shows after 3 late checks in a row, long before totalMs.
-  const capped = await run('capped', { totalMs: 60_000, lateRow: 3 });
-  assert.match(capped.error, /the bundle's download stalled \(its stall check came late 3 times in a row with nothing read between\) at \d+ of 200000 bytes, after 1 attempt\(s\)/);
-  // The 2 late checks before the third are the 2 lines before the kept part. Under load others may come earlier (at 0
-  // bytes, before the answer; or one during the last chunk's write, still at its old size), so their count is not checked.
+  // With the cap (here 8), the stall shows after 8 late checks in a row, long before totalMs. w6869: 8, not 3, because each
+  // turn of this loop now blocks, so the answer comes one I/O step per turn: 4 late checks at 0 bytes before it on BEAST (3
+  // runs of 3), and a cap of 3 ended the download before a byte was read. 8 is a count of turns, so no stall can change it.
+  const capped = await run('capped', { totalMs: 60_000, lateRow: 8 });
+  assert.match(capped.error, /the bundle's download stalled \(its stall check came late 8 times in a row with nothing read between\) at \d+ of 200000 bytes, after 1 attempt\(s\)/);
+  // The 7 late checks before the eighth are the 7 lines before the kept part. Others come earlier (at 0 bytes, before the
+  // answer; or one during the last chunk's write, still at its old size), so their count is not checked.
   // The bundle server runs on this blocked loop too, so under load it may not have sent all 100000 bytes when the cap ends it.
   assert.match(capped.lines.at(-1)!, /kept the \d+ of 200000 bytes .*bundle\.part/);
-  assert.ok(capped.lines.length >= 3 && capped.lines.slice(-3, -1).every((l) => /stall check came \d+ s late .*not a stall/.test(l)), capped.lines.join('\n'));
+  assert.ok(capped.lines.length >= 8 && capped.lines.slice(-8, -1).every((l) => /stall check came \d+ s late .*not a stall/.test(l)), capped.lines.join('\n'));
   assert.ok(capped.ms < 30_000, `ended at ${capped.ms} ms (totalMs is 60 s)`);
 });
 

@@ -247,7 +247,9 @@ export async function twoSandboxes(t: { after: (fn: () => void | Promise<void>) 
   await mm.createSandbox('pc', { name: 'sb1', branch: 'feature/w1' });
   await mm.createSandbox('pc', { name: 'sb2' });
   const sbOf = (id: string) => store.machines.get('pc')?.sandboxes?.find((s) => s.id === id);
-  await until('both ready', () => sbOf('sb1')?.status === 'ready' && sbOf('sb2')?.status === 'ready');
+  // w6852: 5 minutes. Making the two covers some ten git calls (each allowed 120 s, deps()) and a Library copy, and on a loaded
+  // BEAST a 36 s machine-wide stall in that window ran it past the old 60 s (w6834's run 5, w2067's test).
+  await until('both ready', () => sbOf('sb1')?.status === 'ready' && sbOf('sb2')?.status === 'ready', 300_000);
   const path1 = sbOf('sb1')!.path;
   const path2 = sbOf('sb2')!.path;
   // A sandbox's git state read now, as the daemon's own look reads it (every 30 s), and reported to the portal. Not the

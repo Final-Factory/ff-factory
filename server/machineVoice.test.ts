@@ -287,16 +287,20 @@ test('w3712: a live pass goes to the GPU like a clip, without a log line or the 
 });
 
 test('w615: the portal falls back to its own CPU when the machine errors, times out or goes offline, and says why', async (t) => {
-  const s = await setup({ voice: { remote: { ...VOICE_REMOTE_DEFAULTS, timeoutSeconds: 0.3 } } });
+  const s = await setup();
   t.after(s.cleanup);
   await until('ready', () => s.service.status().state === 'ready');
 
+  // w6852: the error leg keeps the default 10 s timeout. With 0.3 s for the whole test, a stall of BEAST longer than that
+  // (w6834 run3) made the engine's error arrive after the timeout, and the fallback said "did not answer" instead.
   s.engine.mode = 'fail';
   let r = await s.service.transcribe(clip());
   assert.equal(r.engine, 'local');
   assert.equal(r.text, 'cpu text');
   assert.match(r.fallback ?? '', /^beast: CUDA out of memory/);
 
+  // The timeout is read per clip (voice.ts transcribe), so the hang leg alone gets 0.3 s.
+  s.cfg.voice.remote.timeoutSeconds = 0.3;
   s.engine.mode = 'hang';
   const t0 = Date.now();
   r = await s.service.transcribe(clip());

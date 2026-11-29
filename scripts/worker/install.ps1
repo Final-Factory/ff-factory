@@ -113,6 +113,9 @@
 .PARAMETER PlayOnly
   A play-only computer (w1946, w2004): no game repo clone, no sandboxes and no Dev Drive; the daemon, its tray app and one
   player-slot pair as on any computer. join.ps1 passes it when the join code is a play-only one.
+.PARAMETER NoUnity
+  The portal's project is no Unity game (w57, Lens Scout): nothing is asked about Unity editors, -MaxUnity may be 0, and
+  root.json keeps it for every update. join.ps1 passes it when its portal says so (config.json project.unity false).
 .PARAMETER NoDevDrive
   A new install makes a Dev Drive (w900, docs/worker-install.md "The Dev Drive"): a dynamically expanding VHDX in the root,
   formatted as a ReFS Dev Drive and mounted at the first free letter from V: down to A:, holding the sandboxes and the
@@ -180,6 +183,7 @@ param(
     [ValidateSet('off', 'warn', 'enforce')][string]$RunnerPriority,
     [switch]$NoDevDrive,
     [switch]$PlayOnly,
+    [switch]$NoUnity,
     [switch]$DevDrive,
     [switch]$MoveToDevDrive,
     [int]$DevDriveMaxGB = 0,
@@ -225,7 +229,8 @@ if (-not $Root) { $Root = Ask 'Root folder (any empty or new folder on a fast dr
 if (-not $PortalUrl) { $PortalUrl = Ask 'Portal URL' 'https://' }
 if (-not $MaxSandboxes) { $MaxSandboxes = [int](Ask 'Sandboxes at once' '3') }
 if (-not $MaxAgentsPerSandbox) { $MaxAgentsPerSandbox = [int](Ask 'Agents per sandbox' '2') }
-if (-not $MaxUnity) { $MaxUnity = [int](Ask 'Unity editors at once' '2') }
+# -NoUnity (w57, from join.ps1): the portal's project is no Unity game, so nothing is asked about Unity editors.
+if (-not $MaxUnity -and -not $NoUnity) { $MaxUnity = [int](Ask 'Unity editors at once' '2') }
 if ($CredentialFile) {
     $credential = (Get-Content -Raw -LiteralPath $CredentialFile).Trim()
 } else {
@@ -390,6 +395,7 @@ if ($Owner) { $argv += @('--owner', $Owner) }
 if ($VoiceWhisper) { $argv += @('--voice-whisper', $VoiceWhisper) }
 if ($NoDevDrive) { $argv += '--no-dev-drive' }
 if ($PlayOnly) { $argv += '--play-only' }
+if ($NoUnity) { $argv += '--no-unity' }
 if ($DevDrive) { $argv += '--dev-drive' }
 if ($MoveToDevDrive) { $argv += '--move-to-dev-drive' }
 if ($DevDriveMaxGB) { $argv += @('--dev-drive-max-gb', $DevDriveMaxGB) }

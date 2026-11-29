@@ -1817,3 +1817,48 @@ test('w3758: ffu#518 (23:39Z) and FinalFactory#3469 (00:00Z) as it happened: CI 
   assert.equal(store.work.get('w1')!.status, 'blocked');
   assert.equal(store.work.get('w2')!.status, 'blocked');
 });
+
+test('w6872: a worker\'s [needs you] card stays on the Waiting tab however many requests changed since, and the w6813 guard refuses a copy only while the tab shows it', async (t) => {
+  const { store, machines, agents, sessions, o, dispatcher, chat, call, heard } = await setupOnMachine(t);
+  const ben = chat(BEN).info;
+  await call(ben, 'request_work', { title: 'Oracle shop panel design', brief: 'Pick a layout.' });
+  const started = await call(dispatcher().info, 'start_agent', { sandbox: 'pc/alpha', prompt: 'Do it', title: 'w1: Oracle shop panel design', work_id: 'w1' });
+  const id = /Started agent (\w+)/.exec(started.text)![1];
+  const info = store.sessions.get(id)!;
+  await firstTurn(info);
+  const h = machines.hooks!.handlersFor(info, store.machines.get('pc')!);
+  const what = 'Pick the Oracle shop panel layout';
+  const questions = [{ question: 'Which layout should the Oracle shop panel use?', options: [{ label: 'A list', recommended: true }, { label: 'A tile grid' }] }];
+  await h.waiting_on_person!({ who: 'Ben', what, questions, request: 'w1', no_previews: 'a test' });
+  sessions.events.emit('turnEnd', sessions.get(id), `w1: still open: waiting on Ben to ${what}`);
+  await until('Ben’s orchestrator hears it', () => heard(ben.id, '[needs you]').length === 1);
+  const w1 = store.work.get('w1')!;
+  assert.equal(agents.workLive().get('w1')?.state, 'waiting');
+  assert.equal(o.onWaitingTab(w1, BEN), true, 'the card is on his tab');
+
+  // 150 newer open requests and 150 newer closed ones (w6706 and w6708 waited 17 h while more than 100 others changed): the
+  // page still gets w1, and every open one; at most 100 closed.
+  const later = new Date(Date.parse(w1.updatedAt) + 60_000).toISOString();
+  for (let i = 0; i < 300; i++) store.putWork({ ...structuredClone(w1), id: `w${1000 + i}`, needsYou: undefined, sessionIds: [], status: i < 150 ? 'new' : 'done', updatedAt: later });
+  const page = o.forPage();
+  assert.ok(page.includes(w1), 'w1 is still on the page');
+  assert.equal(page.filter((w) => isOpen(w)).length, [...store.work.values()].filter((w) => isOpen(w)).length, 'every open request');
+  assert.equal(page.filter((w) => w.status === 'done').length, 100, 'the newest 100 closed');
+  assert.equal(o.onWaitingTab(w1, BEN), true, 'and its card with it');
+
+  await until('that turn ends', () => chat(BEN).info.status === 'idle');
+  chat(BEN).lastFrom = 'human';
+  const copyOf = { question: 'w1: list or tiles for the Oracle shop?', options: [{ label: 'A list', description: '', recommended: true }, { label: 'A tile grid', description: '' }], request: 'w1', no_previews: 'a test' };
+  // The guard and the tab agree: while the tab would not draw the card (here its live state is not known), the copy goes through.
+  const deps = (o as unknown as { d: { workLive?: () => ReadonlyMap<string, unknown> } }).d;
+  const real = deps.workLive;
+  deps.workLive = () => new Map();
+  assert.equal(o.onWaitingTab(w1, BEN), false);
+  const through = await call(ben, 'ask_person', copyOf);
+  assert.equal(through.isError, false, `no card on the tab, so not a copy: ${through.text}`);
+  // While it does, the copy is refused.
+  deps.workLive = real;
+  const refused = await call(ben, 'ask_person', { ...copyOf, question: 'w1: which Oracle shop layout?' });
+  assert.equal(refused.isError, true, refused.text);
+  assert.match(refused.text, /Not asked: Ben already has this as a card/);
+});

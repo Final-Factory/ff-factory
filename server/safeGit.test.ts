@@ -116,10 +116,22 @@ export function gitSpawnProblems(files: { rel: string; text: string }[]): string
   const problems: string[] = [];
   for (const { rel, text } of files) {
     if (rel === 'server/safeGit.ts') continue;
-    // A shell that runs git (`bash -c "git ... | tar ..."`): its environment must come from gitFence, on the same line.
+    // A shell that runs git (`bash -c "git ... | tar ..."`, `cd "$1" && git ...`): its environment must come from gitFenceEnv,
+    // on the same line, which throws a refusal (w6848).
     text.split('\n').forEach((l, i) => {
-      if (/['"]-c['"],\s*['"`]git\s/.test(l) && !/\bgitFence(Sync)?\(/.test(l)) problems.push(`${rel}:${i + 1}: a shell runs git without server/safeGit.ts (give it gitFence's env)`);
+      if (/['"]-c['"],\s*(?:`[^`]*|'[^']*|"[^"]*)\bgit\s/.test(l) && !/\bgitFenceEnv\(/.test(l)) problems.push(`${rel}:${i + 1}: a shell runs git without server/safeGit.ts (give it gitFenceEnv's env)`);
     });
+    // Every gitFence/gitFenceSync call must have its refusal read (w6848: worker.ts took only `.env`, so a refused call still
+    // ran). Per file, not per line, so no way of writing the call slips past (await or not, destructured, kept in a variable,
+    // over several lines): the file needs at least as many readers of `refused` (each name it is read from as `x.refused`, or each
+    // `{ refused }` taken apart) as calls, comments aside. gitFenceEnv reads it for you.
+    const code = text.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|\s)\/\/.*$/gm, '$1');
+    const calls = [...code.matchAll(/\bgitFence(?:Sync)?\(/g)].length;
+    // Readers, not reads (review of w6848): `if (f.refused !== undefined) return refusedStderr(f.refused)` reads one call's
+    // refusal twice, so each name it is read from counts once, as does each `{ refused } =` and each `(...).refused`.
+    const readers = new Set([...code.matchAll(/\b(\w+)\.refused\b/g)].map((m) => m[1]));
+    const reads = readers.size + [...code.matchAll(/\)\.refused\b|\{[^}=]*\brefused\b(?!\?|\s*:\s*(?:string|undefined)\b)[^}=]*\}\s*=/g)].length;
+    if (calls > reads) problems.push(`${rel}: ${calls} gitFence call(s) but ${reads} reader(s) of refused, so a call the fence refuses still runs (read .refused, or use gitFenceEnv, which throws the refusal)`);
     const { names, spaces } = childProcessNames(text);
     // execFileOffThread starts what it is given (server/spawnThread.ts, w6077): each caller is checked as if it were execFile.
     for (const m of text.matchAll(/import\s*\{([^}]*)\}\s*from\s*['"][^'"]*spawnThread(?:\.ts)?['"]/g)) {
@@ -157,17 +169,46 @@ test('w5541: the lint catches a raw git spawn, an aliased one and a new generic 
     { rel: 'machine/c.ts', text: "import cp from 'node:child_process';\ncp.spawn('git.exe', []);\n" },
     { rel: 'machine/d.ts', text: "import { spawn } from 'node:child_process';\nexport const go = (bin: string) => spawn(bin, []);\n" },
     { rel: 'machine/e.ts', text: "import { spawn } from 'node:child_process';\nimport { run } from './proc.ts';\nspawn('node', []);\nrun('git', []);\nd.spawn('git', []);\n" },
-    { rel: 'scripts/f.ts', text: "await must('copy', 'bash', ['-c', `git -C \"$1\" archive HEAD | tar -x`, 'x', src]);\nawait must('copy', 'bash', ['-c', `git archive HEAD`], { env: (await gitFence([])).env });\n" },
+    { rel: 'scripts/f.ts', text: "await must('copy', 'bash', ['-c', `git -C \"$1\" archive HEAD | tar -x`, 'x', src]);\nawait must('copy', 'bash', ['-c', `git archive HEAD`], { env: (await gitFence([])).env });\nawait must('copy', 'bash', ['-c', `git archive HEAD`], { env: await gitFenceEnv([], 'copy') });\n" },
     { rel: 'machine/g.ts', text: "import { execFileOffThread as eft } from '../server/spawnThread.ts';\neft('git', [], {}, cb);\neft(bin, [], {}, cb);\neft('powershell.exe', [], {}, cb);\n" },
   ]);
-  assert.equal(p.length, 7, p.join('\n'));
+  assert.equal(p.length, 9, p.join('\n'));
   assert.match(p[0], /^machine\/a\.ts:2: execFile\('git'/);
   assert.match(p[1], /^machine\/b\.ts:2: ss\('git'/);
   assert.match(p[2], /^machine\/c\.ts:2: cp\.spawn\('git\.exe'/);
   assert.match(p[3], /^machine\/d\.ts:2: spawn\(bin, \.\.\.\) runs a program a variable names/);
   assert.match(p[4], /^scripts\/f\.ts:1: a shell runs git without server\/safeGit\.ts/);
-  assert.match(p[5], /^machine\/g\.ts:2: eft\('git'/);
-  assert.match(p[6], /^machine\/g\.ts:3: eft\(bin, \.\.\.\) runs a program a variable names/);
+  assert.match(p[5], /^scripts\/f\.ts:2: a shell runs git without server\/safeGit\.ts/);
+  assert.match(p[6], /^scripts\/f\.ts: 1 gitFence call\(s\) but 0 reader\(s\) of refused/);
+  assert.match(p[7], /^machine\/g\.ts:2: eft\('git'/);
+  assert.match(p[8], /^machine\/g\.ts:3: eft\(bin, \.\.\.\) runs a program a variable names/);
+});
+
+test('w6848: the lint catches every way of dropping gitFence\'s refusal, and passes a call that reads it', () => {
+  const bad: Record<string, string> = {
+    nested: "const env = (await gitFence(['-C', path.join(a, b), 'archive'])).env;\n",
+    noAwait: "const env = gitFenceSync(['status']).env;\n",
+    destructured: "const { env } = await gitFence(['status']);\n",
+    destructuredSync: "const { args, env } = gitFenceSync(['status']);\n",
+    multiLine: "const env = (await gitFence(\n  ['status'],\n  { cwd },\n)).env;\n",
+    kept: "const f = await gitFence(a);\nawait run(f.args, f.env);\n",
+    typed: "const f: { args: string[]; env: Env; refused?: string } = await gitFence(a);\nawait run(f.args, f.env);\n",
+    inComment: "const f = await gitFence(a); // f.refused is checked elsewhere\n/* if (f.refused) */ await run(f.args, f.env);\n",
+    twoReads: "const f = await gitFence(a);\nif (f.refused !== undefined) return { code: 128, stderr: refusedStderr(f.refused) };\nconst g = await gitFence(b);\nspawn('git', g.args, { env: g.env });\n",
+    second: "const f = await gitFence(a);\nif (f.refused) throw new Error('refused');\nconst g = gitFenceSync(b);\nrun(g.args, g.env);\n",
+    shellCd: "await must('copy', 'bash', ['-c', `cd \"$1\" && git archive HEAD | tar -x`, 'x', src]);\n",
+  };
+  for (const [name, text] of Object.entries(bad)) {
+    const p = gitSpawnProblems([{ rel: `scripts/${name}.ts`, text }]);
+    assert.equal(p.length, 1, `${name}: ${p.join('\n')}`);
+    assert.match(p[0], name === 'shellCd' ? /a shell runs git without server\/safeGit\.ts/ : /gitFence call\(s\) but \d reader\(s\) of refused/, name);
+  }
+  const good: Record<string, string> = {
+    read: "const f = await gitFence(a);\nif (f.refused !== undefined) return refusedResult(f.refused);\nawait run(f.args, f.env);\n",
+    destructured: "const { args, env, refused } = gitFenceSync(a);\nif (refused) throw new Error(refused);\n",
+    fenceEnv: "await must('copy', 'bash', ['-c', `git archive HEAD`], { env: await gitFenceEnv([], 'copy') });\n",
+  };
+  for (const [name, text] of Object.entries(good)) assert.deepEqual(gitSpawnProblems([{ rel: `scripts/${name}.ts`, text }]), [], name);
 });
 
 // ---------------------------------------------------------------- the pieces

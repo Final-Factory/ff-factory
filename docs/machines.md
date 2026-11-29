@@ -107,6 +107,14 @@ so starting nothing, about 15 WMI and perf-counter PowerShells hung beside it, a
   is CIM) and the supervisor's last daemon first. A task already running answers `the FFFactoryDaemon task was already
   running, so this start changed nothing; its supervisor's last daemon is pid N, still running|gone` (Task Scheduler runs one
   instance), and with no daemon connected it adds that its supervisor or daemon is stuck.
+- Stop-FFDaemon (stop, restart, deploy, unload) also asks every supervisor to end itself (w6862): it writes a fresh id into
+  `logs\supervisor-stop.json`, and each supervisor ends, with its daemon, at its next 5 s step once the id is not the one it
+  read at its own start (a supervisor started later runs on). It then waits up to 25 s for them. It asks only after the kill
+  loop, once every step that can hang in WMI (w6784) has returned: a hang before that leaves the old daemon and its
+  supervisor up, so a stuck stop never leaves a link-only machine with no supervisor (review w6866). On a PC or runner with UAC
+  off the supervisor runs High and an update or unload job runs at Medium (w6662), which can neither read the supervisor's
+  command line nor end it: the kill left it running, and it started the daemon again after its back-off (Worker update CI run
+  46196699062: three supervisors outlived an unload over the link, and two started daemons 40 s later).
 - Stop-FFDaemon (stop, restart, deploy) no longer refuses over a process that took its Stop-Process and is still there 15 s
   later: that process is stuck in the kernel and runs no code, so it cannot answer beside the next daemon (the w1918 refusal
   stays for one that refused Stop-Process). It is named in the answer: `pid(s) N took Stop-Process and are still there, stuck
@@ -891,6 +899,10 @@ unpause after 90 minutes of inactivity. Unpausing via the taskbar should prevent
 unpausing in the taskbar. When pausing, workers should be instructed to finish up their work, commit anything unfinished, and
 hand their jobs back to the dispatcher to be scheduled on other computers."). Windows only for now.
 
+A pause stops work, never maintenance (w6873): the rollout after a deploy, ops_worker `machine_update`, its fence and tool
+settings and the drift check reach a paused, online computer, which stays paused; "Offline and paused computers take no
+work" below lists what it does and does not block.
+
 - **The tray app** (`machine/tray/FFFactoryTray.cs`, `machine/tray.ts`). The daemon builds it with the C# compiler .NET
   Framework 4 puts on every Windows 10 and 11 PC (`Framework64\v4.0.30319\csc.exe`: C# 5, no SDK, no binary in the
   repository) into `<app_dir>/tray`, outside the `app` folder an update swaps, and builds it again whenever its sources
@@ -1088,6 +1100,28 @@ Capacity block's "Next ..." lines.
   there and nowhere else, and while every computer it is pinned to is unavailable its state is **Blocked**, "needs
   lothlaptop, which is paused: it is pinned there (...) and starts by itself when one is back" (`pinnedAway`,
   `shared/workState.ts`). That wait is never a question to a person; `decide_work pin none` lifts the pin.
+- **A pause stops work dispatch, never maintenance (w6873).** Lothsahn, 2026-11-28: "Please update ff factory so it can
+  run updates on paused clients. It just shouldn't dispatch work items". What a paused, online computer still gets, and
+  still is paused afterwards (nothing on these paths reads `Machine.pause` or the pause's hold; `server/w6873PausedMaintenance.test.ts`
+  fails if one starts to):
+  - **the automatic rollout after a verified deploy** (`server/machineRollout.ts`): its daemon update over the link and the
+    agent tools publish. Its only gates are a connected daemon that said hello, a timed run holding the bench, a full disk;
+    measured on 2026-11-28, LothLaptop, paused since w1532, took update job c43d1cd9 to 3a9e6c92 at 16:30:35-07:00 and was
+    unpaused only at 16:44:14;
+  - **ops_worker `machine_update`** (`server/opsWorker.ts` `machineInstall`) with its settings (fences, caps, locks) over
+    the link, or the installer over the portal's ssh where the machine has it, elevated (the firewall groups, the
+    portal's key);
+  - **the daemon's own side**: `self_update` and `daemon_control` take no notice of the pause (`machine/daemon.ts`), the
+    pause's 90 s stop (`machine/pauseStop.ts`) ends worker sessions, sandbox editors and timed runs but spares the update
+    job (its command line names the daemon's folder, `machine/leftovers.ts` protected paths), and the hello, with its
+    baseline probe for the per-OS drift check, is sent paused or not.
+
+  What it still stops: new requests and resumes there (`placement()`: the pause is a hold, and it drops a person's
+  `holdExcept` for that computer), pair legs (`startPairLegs`), moves, timed runs and builds, and the workers already there
+  stop and push (above, "Pausing a machine"). A request pinned there for a step a worker or a person must do at the
+  computer (an installer's administrator prompt on a `-NoSsh` machine, as w6665's helpers on LothLaptop) still waits for the
+  unpause: a worker there would be ended by the pause's stop. A person's machine hold (`hold_machine`, config
+  `placement.hold`) is separate and unchanged; an update needs neither lifted.
 - **A check-in nothing can deliver is said, then resumed (w6768).** A worker's own `wake_me` that comes due while its
   worker is gone (removed with a deleted sandbox) or its computer is away past the grace is reported by the Waker
   (`onLost`, after its last retry) and recorded on the request (`WorkItem.lostCheckIn`): it reads **Stalled**, "its
@@ -1438,6 +1472,17 @@ portal (`unity` and `switch_branch` with a machine alone are refused, and the da
     waits for it.
   A busy holder is still pre-empted by the queue's own turn limit when an equal or higher-priority waiter waits (w1832),
   and keeps the lock while only lower-priority work waits (w1860).
+  **An exclusive ticket never pre-empts higher-priority work** (w6850, lothsahn): it waits for a running build, Unity slot
+  run or player of a higher priority to end instead of stopping it, and an urgent job queued behind a lower-priority
+  exclusive ticket goes first (priority first, then arrival); equal or lower priority keeps the rules above. Each ticket's
+  priority is its worker's in `priorities.json` (`Agents.benchPriorities`): since w6850 the top of the open requests its
+  current turn serves (`servedBy`, shared/workState.ts: the request it was last sent, and any linked after), not of every
+  request it holds; with none of those open, the top of all it holds. On LothDesktop on 2026-11-27 worker 7755bd22 held
+  w6814 (high) and w6778 (urgent, done in substance), so w6814's timed tickets ran as urgent and its exclusive turn
+  stopped the urgent pair run w6535's build twice (20:23Z, 21:18Z). The daemon's turn ranks a build by the session that
+  started it as well as by the workers placed in its sandbox (docs/unity-lifecycle.md, "The exclusive turn"). Only a
+  worker's turn is ranked so: a person's turn (w1894) and a turn with no worker session (a person's own timed run) still
+  close every worker's editor and ask their players to quit, whatever their priority (w6856's review).
 
   **A person stops a worker's bench ticket** (w3730, lothsahn, 2026-11-08: "Make sure that this situation can never happen
   again… get it fixed"). Two ways in, one path (`server/benchStop.ts` `BenchStops.stop`):

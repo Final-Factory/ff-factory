@@ -100,12 +100,17 @@ Known causes, so a future failure can be named at once:
   (`pointerdown`/`mousedown` on the button, `mouseup` on the block, `click` on `body`, no chooser, and Playwright says
   "click action done"), and a local stress of both files lost a click on Send the same way once in 80. The file's owner-tab
   tests run on a login of their own (`attacher`, e2e/server.ts).
-- **Two traps of a new e2e test** (w1831, PR #550):
+- **Traps of a new e2e test** (w1831, PR #550; w6863, PR #1595):
   - `page.goto('/#/x')` on a page already at `/` only changes the hash: no load, so a speech fake or any other
     `addInitScript` added since never runs (w1831: the mic found no fake voice). `page.reload()` after it.
   - Files run in parallel against one server, so a new file that messages the `tester` login from `teammate` sees the
     unread marks and transcript lines of `orchestrators.spec.ts` doing the same: put such a test in that file (its tests
     run in order), or give it logins of its own (e2e/server.ts), and match its own lines by a `uniq()` tag.
+  - The server changes records by itself (w6863, PR #1595): the blocker watch's tick marked every `new` request
+    `undecided` up to 60 s after it was filed, so a test that asserts a request is untouched raced it (reconnectParts on
+    WebKit). Set such derived fields where the record is saved (Store.putWork), not on a later tick. And a fixture that
+    copies a live session (fleet.spec.ts `worker()`) clears what other tests write on it: the fake orchestrator's
+    `lastResult` echoes their messages, and one ending in `?` made a copied worker wait on a person (fleet:623, w1521).
 - **The daily whole-suite Windows run was red every day 2026-10-11..22** (w1758, PR #533), never a flake: POSIX file modes
   and `/` paths asserted on Windows (`appConfig`, `configMigration`, `ask`: what BEAST's run showed), a `.cmd` encoder
   stand-in Node will not spawn (`videoPreview`), the runner's long temp path pushing a brief over its size budget

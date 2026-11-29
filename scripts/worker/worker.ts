@@ -39,7 +39,7 @@ import { REINSTALL_KEEPS, driveRootOf, isHostFile, moveMap, readMoved, rebaseJso
 import { readJsonDurable as readJsonFile } from '../../server/durable.ts';
 import { publishAgentTools } from '../../server/agentTools.ts';
 import { agentGitDir, ensureAgentGit } from '../../server/agentGit.ts';
-import { gitFence, isGit, REFUSED_EXIT, refusedStderr } from '../../server/safeGit.ts';
+import { gitFence, gitFenceEnv, isGit, REFUSED_EXIT, refusedStderr } from '../../server/safeGit.ts';
 import { daemonNodePinLine } from '../../shared/machineBaseline.ts';
 import { NODE_GROUP, agentNodeDir, agentNodeExe, ensureAgentNode, ensureDaemonNode, firewallCheckScript, parseFirewallCheck } from '../../server/agentNode.ts';
 import { ADMIN_PROBE_PS, aclArgs, adminFromProbe, authorizeIn, authorizedKeysFile, fetchPortalKey, hostnameFallback, keyBlob, parseKeyscan, registerSsh, revokeIn, tailnetNameOf, tailscaleCandidates } from './portalSsh.ts';
@@ -135,6 +135,8 @@ export interface Manifest {
   devDrive?: DevDriveRecord;
   /** A play-only computer (w1946, w2004): no game repo clone and no Dev Drive, now and at every update; the tray app stays. */
   playOnly?: boolean;
+  /** Its portal's project is no Unity game (install --no-unity, w57): it may run no Unity editor, now and at every update. */
+  noUnity?: boolean;
 }
 
 export function readManifest(root: string): Manifest | undefined {
@@ -196,6 +198,8 @@ export interface InstallOptions {
    * sandboxes and no Dev Drive; the daemon, its tray app, the player-slot pair and their firewall rules as on any computer.
    */
   playOnly?: boolean;
+  /** The portal's project is no Unity game (w57, join.ps1 and join.sh pass it): maxUnity may be 0, and root.json keeps it. */
+  noUnity?: boolean;
   maxSandboxes: number;
   maxAgentsPerSandbox: number;
   maxUnity: number;
@@ -406,6 +410,16 @@ async function must(what: string, cmd: string, args: string[], o: Parameters<typ
   return r.stdout;
 }
 
+/**
+ * The daemon's code from `src`'s HEAD, unpacked into `dir`: `git archive` piped to tar under the fence's environment. git runs
+ * inside bash here, past exec's own refusal check, so gitFenceEnv fails this step with the fence's reason, starting
+ * neither bash nor git, (w6848; git archive runs a repository's filter smudge command, measured on git 2.56.1).
+ */
+export async function copyDaemonCode(src: string, dir: string): Promise<void> {
+  const what = 'copying the daemon code';
+  await must(what, 'bash', ['-c', `git -C "$1" archive --format=tar HEAD server shared machine scripts/unity-windows.ps1 package.json package-lock.json | tar -xf - -C "$2"`, 'x', src, dir], { env: await gitFenceEnv(['-C', src, 'archive'], what) });
+}
+
 async function ps(what: string, script: string, timeoutMs = 5 * 60_000): Promise<string> {
   const r = await win.psScript(win.LOCAL, script, { timeoutMs });
   if (r.code !== 0) throw new Error(`${what} failed: ${win.failureDetail(r)}`);
@@ -489,7 +503,7 @@ export interface Facts {
 }
 
 /** Every reason the install cannot go ahead, from facts gathered without changing anything. Exported for tests. */
-export function preflightProblems(f: Facts, o: Pick<InstallOptions, 'root' | 'portalUrl' | 'maxSandboxes' | 'maxAgentsPerSandbox' | 'maxUnity'> & { instance?: string; owner?: string; devDrive?: 'on' | 'off'; devDriveMaxGB?: number; moveToDevDrive?: boolean }): string[] {
+export function preflightProblems(f: Facts, o: Pick<InstallOptions, 'root' | 'portalUrl' | 'maxSandboxes' | 'maxAgentsPerSandbox' | 'maxUnity'> & { instance?: string; noUnity?: boolean; owner?: string; devDrive?: 'on' | 'off'; devDriveMaxGB?: number; moveToDevDrive?: boolean }): string[] {
   const p: string[] = [];
   // The Dev Drive (w900): its flags must make sense, and a move starts only when nothing works in the sandboxes.
   if (o.devDrive === 'on' && f.platform !== 'win32') p.push('--dev-drive: a Dev Drive is a Windows feature (this is not Windows)');
@@ -531,8 +545,9 @@ export function preflightProblems(f: Facts, o: Pick<InstallOptions, 'root' | 'po
   for (const [k, v, lo, hi] of [
     ['max-sandboxes', o.maxSandboxes, 1, 20],
     ['max-agents-per-sandbox', o.maxAgentsPerSandbox, 1, 6],
-    // An instance may run no Unity editor at all (w14: a second portal's daemon beside the main one's editors).
-    ['max-unity', o.maxUnity, o.instance ? 0 : 1, 8],
+    // An instance may run no Unity editor at all (w14: a second portal's daemon beside the main one's editors), nor may
+    // the PC of a portal whose project is no Unity game (w57: Lens Scout's join codes give 0).
+    ['max-unity', o.maxUnity, o.instance || o.noUnity ? 0 : 1, 8],
   ] as const) {
     if (!Number.isInteger(v) || v < lo || v > hi) p.push(`--${k} must be a whole number from ${lo} to ${hi} (got ${v})`);
   }
@@ -544,6 +559,9 @@ export function rootState(root: string, machineId?: string): Facts['rootState'] 
   if (!fs.existsSync(root)) return 'missing';
   const entries = fs.readdirSync(root);
   if (!entries.length) return 'empty';
+  // Only what a Dev Drive install keeps in its host folder (driveRoot.ts HOST_FILES), from an install that stopped before its
+  // daemon was set up (w58, cassidy-pc: "E:fw already holds other files"): nothing to keep apart, so an install goes there.
+  if (entries.every(isHostFile) && !fs.existsSync(path.join(root, 'daemon', 'daemon.json'))) return 'empty';
   const m = readManifest(root);
   if (m) return !machineId || m.machineId === machineId ? 'ours' : 'other';
   if (inPlaceRoot(root)) return 'ours';
@@ -809,9 +827,47 @@ export async function cloneRepo(l: Pick<Layout, 'repo'>, url: string, relative =
   // next makes a sandbox. Over ssh a Mac's keychain is out of reach and git fetch fails there (m5, 2026-10-07).
   if (!fetchOrigin) return void say(`Kept the root's clone of the game repo as it is (no fetch: the daemon fetches with your own credentials when it next makes a sandbox).`);
   say('Fetching origin...');
-  if (!seedFrom) return void (await must('git fetch', 'git', ['-C', l.repo, 'fetch', '--prune', '--progress', 'origin'], { live: true }));
+  // With the join's GitHub token too (w58): a private repo's fetch fails without it, as the clone would have.
+  if (!seedFrom) return void (await must('git fetch', 'git', ['-C', l.repo, 'fetch', '--prune', '--progress', 'origin'], { live: true, ...(cloneEnv(process.env) ? { env: cloneEnv(process.env) } : {}) }));
   const r = await exec('git', ['-c', 'credential.interactive=never', '-C', l.repo, 'fetch', '--prune', 'origin'], { env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' }, timeoutMs: 10 * 60_000 });
   if (r.code !== 0) say(`(Could not fetch origin here: ${(r.stderr || r.stdout).trim().split('\n').pop()}. The seed is enough; the daemon fetches with the user's own credentials when it next makes a sandbox.)`);
+}
+
+/**
+ * Whether `url` needs a login to read: git ls-remote with no credential helper, no prompt and no askpass (w58: Lens Scout's
+ * bryding/lens-scout is private, Final Factory's repo is public). One it cannot reach counts as private too. Exported for tests.
+ */
+export async function repoIsPrivate(url: string): Promise<boolean> {
+  const r = await exec('git', [...anonymousGit, 'ls-remote', url, 'HEAD'], { env: anonymousEnv(), timeoutMs: 60_000 });
+  return r.code !== 0;
+}
+
+/**
+ * The clone of a private repo is fetched again after the install (w58): by the daemon when it makes a sandbox
+ * (machine/sandboxes.ts) and by git in the sandboxes. On a computer whose own GitHub login cannot read it (cassidy-pc), each
+ * of those failed "could not read Username", so the token the join brought (FF_INSTALL_GH_TOKEN) is kept owner-only in
+ * <secrets>/github-token, and the clone's own config, which its worktrees share, names a helper that answers it for
+ * github.com. A public repo keeps none: the computer's own login, as before, and an earlier helper is taken away. A
+ * session's own token (the daemon's githubNetEnv) comes after the clone's config in git's order and still wins. With no
+ * token (an update) it changes nothing. Answers whether a helper is kept. Exported for tests.
+ */
+export async function keepRepoAuth(l: Pick<Layout, 'repo' | 'secrets'>, token: string | undefined, isPrivate: boolean): Promise<boolean | undefined> {
+  token = token?.trim();
+  if (!token) return undefined;
+  const file = path.join(l.secrets, 'github-token');
+  const key = 'credential.https://github.com.helper';
+  await exec('git', ['-C', l.repo, 'config', '--unset-all', key]);
+  if (!isPrivate) {
+    fs.rmSync(file, { force: true });
+    return false;
+  }
+  fs.writeFileSync(file, token + '\n', { mode: 0o600 });
+  // Git runs a "!" helper through its shell (Git for Windows' sh too), which reads E:/x/secrets as a path.
+  const sh = file.replace(/\\/g, '/').replace(/'/g, `'\\''`);
+  // The empty one first: it drops the helpers named before (a credential manager that might ask), as cloneEnv's does.
+  await must('git config', 'git', ['-C', l.repo, 'config', '--add', key, '']);
+  await must('git config', 'git', ['-C', l.repo, 'config', '--add', key, `!f() { test "$1" = get && echo username=x-access-token && printf 'password=%s\\n' "$(cat '${sh}')"; }; f`]);
+  return true;
 }
 
 /** The ff-factory checkout the daemon is installed from: a clone of `from` in <root>/daemon/src, updated on a re-run. */
@@ -848,7 +904,7 @@ async function installDaemonMac(o: InstallOptions, l: Layout, id: string, probe:
   const newDir = path.join(l.daemon, 'app.new');
   fs.rmSync(newDir, { recursive: true, force: true });
   fs.mkdirSync(newDir, { recursive: true });
-  await must('copying the daemon code', 'bash', ['-c', `git -C "$1" archive --format=tar HEAD server shared machine scripts/unity-windows.ps1 package.json package-lock.json | tar -xf - -C "$2"`, 'x', l.src, newDir], { env: (await gitFence(['-C', l.src, 'archive'])).env });
+  await copyDaemonCode(l.src, newDir);
   const version = (await must('git rev-parse', 'git', ['-C', l.src, 'rev-parse', '--short', 'HEAD'])).trim();
   fs.writeFileSync(path.join(newDir, 'machine', 'VERSION'), version + '\n');
   say('npm ci for the daemon...');
@@ -881,7 +937,7 @@ async function installDaemonLinux(o: InstallOptions, l: Layout, id: string, prob
   const support = nodeSupport((await must('node --version', probe.node!, ['-p', 'process.versions.node'])).trim());
   // w6434: the code goes to code/app.new and is swapped in inside code/ (scripts/worker/linuxCode.ts).
   const newDir = newLinuxCode(l.daemon);
-  await must('copying the daemon code', 'bash', ['-c', `git -C "$1" archive --format=tar HEAD server shared machine scripts/unity-windows.ps1 package.json package-lock.json | tar -xf - -C "$2"`, 'x', l.src, newDir], { env: (await gitFence(['-C', l.src, 'archive'])).env });
+  await copyDaemonCode(l.src, newDir);
   const version = (await must('git rev-parse', 'git', ['-C', l.src, 'rev-parse', '--short', 'HEAD'])).trim();
   fs.writeFileSync(path.join(newDir, 'machine', 'VERSION'), version + '\n');
   say('npm ci for the daemon...');
@@ -1724,7 +1780,7 @@ async function registerPortalSsh(o: InstallOptions) {
  * The root.json an install or update writes: what is new from the options, and what the root already had (its id, creation time,
  * the list of things outside it, its Dev Drive: w1038). Exported for tests.
  */
-export function manifestFor(prev: Manifest | undefined, o: Pick<InstallOptions, 'portalUrl' | 'service' | 'maxSandboxes' | 'repoUrl' | 'firewallSuffix' | 'playOnly' | 'instance'>, machineId: string, root: string, now: string, platform: NodeJS.Platform = process.platform): Manifest {
+export function manifestFor(prev: Manifest | undefined, o: Pick<InstallOptions, 'portalUrl' | 'service' | 'maxSandboxes' | 'repoUrl' | 'firewallSuffix' | 'playOnly' | 'noUnity' | 'instance'>, machineId: string, root: string, now: string, platform: NodeJS.Platform = process.platform): Manifest {
   const drive = carryDevDrive(prev, root);
   return {
     installId: prev?.installId ?? crypto.randomUUID(),
@@ -1743,6 +1799,7 @@ export function manifestFor(prev: Manifest | undefined, o: Pick<InstallOptions, 
     // The Dev Drive stays on the record: without it the next update takes no drive and resets daemon.json's root and seed.
     ...(drive ? { devDrive: drive } : {}),
     ...(o.playOnly || prev?.playOnly ? { playOnly: true } : {}),
+    ...(o.noUnity || prev?.noUnity ? { noUnity: true } : {}),
   };
 }
 
@@ -1786,6 +1843,8 @@ export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'pre
   say(`FF Factory worker install into ${l.root}`);
   // Play-only (w2004): asked for now, or recorded by the install an update updates. No clone and no Dev Drive; the tray stays.
   if (readManifest(l.root)?.playOnly) o.playOnly = true;
+  // No Unity (w57): asked for now (the portal's project is no Unity game), or recorded by the install an update updates.
+  if (readManifest(l.root)?.noUnity) o.noUnity = true;
   if (o.playOnly) {
     o.devDrive = 'off';
     say('Play-only: this computer plays the timed runs other computers build. No game repo clone, no sandboxes, no Dev Drive; the daemon, its tray app (it pauses on your mouse and keyboard and on its schedule) and one player-slot pair, as on any computer.');
@@ -1815,7 +1874,10 @@ export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'pre
   //    before the drive is attached (driveRoot.ts HOST_FILES), and the root is <letter>:\ffw.
   let fresh: DevDriveRecord | undefined;
   const home = path.resolve(o.driveHome ?? l.root);
-  if (isWin && !o.update && !readManifest(l.root) && !readMoved(l.root) && !readManifest(home) && !readMoved(home)) {
+  // A host folder whose install stopped before its daemon was set up (w58) gets its drive again: devdrive.ps1 ensure attaches
+  // the VHDX there rather than making another.
+  const movedInstall = (d: string) => !!readMoved(d) && fs.existsSync(path.join(d, 'daemon', 'daemon.json'));
+  if (isWin && !o.update && !readManifest(l.root) && !movedInstall(l.root) && !readManifest(home) && !movedInstall(home)) {
     const dec = decideDevDrive({ platform: process.platform, update: false, flag: o.devDrive, hasOne: false, rootFileSystem: f.rootFileSystem });
     if (dec.action === 'ensure') {
       try {
@@ -1844,6 +1906,12 @@ export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'pre
       }
     }
   }
+  // A half-finished host installed in place, with no drive (-NoDevDrive): its moved.json would send every later run to a root
+  // that holds no install (w58).
+  if (!fresh && !o.reinstall && readMoved(l.root) && !movedInstall(l.root)) {
+    fs.rmSync(path.join(l.root, 'moved.json'), { force: true });
+    say(`Removed ${path.join(l.root, 'moved.json')}: it named the root of an install that never finished, and this one is here.`);
+  }
 
   // 1. The root and its manifest.
   // A junction to a Dev Drive that is detached right now dangles (mkdir would refuse it): setupDevDrive attaches the drive and looks after those two.
@@ -1865,6 +1933,10 @@ export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'pre
   // 3. The game repo, bare, and the installer's own checkout. A play-only computer needs no game repo (w2004).
   if (o.playOnly) say('Game repo: none (play-only).');
   else await cloneRepo(l, o.repoUrl, !o.absoluteWorktrees, o.seedFrom, !o.update);
+  if (!o.playOnly && process.env.FF_INSTALL_GH_TOKEN?.trim()) {
+    const kept = await keepRepoAuth(l, process.env.FF_INSTALL_GH_TOKEN, await repoIsPrivate(o.repoUrl));
+    if (kept) say(`${o.repoUrl} is private: the GitHub token the portal sent is kept owner-only in ${path.join(l.secrets, 'github-token')}, for the daemon's and the sandboxes' fetches (not printed).`);
+  }
   if (carry && o.seedFrom && !o.playOnly) {
     // Every local branch of the old clone as well (the seed brings origin's only): a branch whose newest commits never reached
     // origin is kept.
@@ -2348,6 +2420,7 @@ export function planUpdate(root: string, m: Manifest, config: Record<string, unk
     ssh: f.ssh ?? m.outside.some((x) => x.kind === 'authorized-key'),
     ...(m.firewallSuffix ? { firewallSuffix: m.firewallSuffix } : {}),
     ...(m.instance ? { instance: m.instance } : {}),
+    ...(m.noUnity ? { noUnity: true } : {}),
     ...(typeof config.unitySlotsDir === 'string' ? { unitySlotsDir: config.unitySlotsDir } : {}),
     ...(f.absoluteWorktrees ? { absoluteWorktrees: true } : {}),
     ...(f.owner ? { owner: f.owner } : {}),
@@ -3187,6 +3260,7 @@ const USAGE = `node scripts/worker/worker.ts <install|update|reinstall|uninstall
             [--no-ssh] [--ssh-host <name the portal reaches it by>] [--ssh-user <user>] (the portal's ssh, w568)
             [--no-dev-drive] [--dev-drive-max-gb N] [--dev-drive-skip U,T] (Windows: a new install makes a Dev Drive in the root, w900)
             [--play-only] (w2004: no game repo clone, no sandboxes, no Dev Drive; the tray stays)
+            [--no-unity] (w57: the portal's project is no Unity game; --max-unity may be 0)
   update    [--max-sandboxes N] [--max-agents-per-sandbox N] [--max-unity N] (only to change them)
             [--ref portal|main|<commit> (the daemon code; default: the commit the portal runs)] [--source <checkout>]
             [--owner <user> (Windows, elevated: default the user the daemon's task runs as)] [--no-firewall] [--no-ssh]
@@ -3332,6 +3406,7 @@ export async function main(argv = process.argv.slice(2)) {
       ...(opts['voice-whisper'] !== undefined ? { voiceWhisper: opts['voice-whisper'] } : {}),
       ...devDriveFlags(opts, flags),
       ...(flags.has('play-only') ? { playOnly: true } : {}),
+      ...(flags.has('no-unity') ? { noUnity: true } : {}),
       ...(opts.instance ? instanceOptions(opts.instance, path.resolve(opts.root), opts) : {}),
     });
   } else if (cmd === 'update') {
