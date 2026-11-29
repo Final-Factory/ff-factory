@@ -141,10 +141,20 @@ acts only when `machineConfig` is enforce, the worker fence is on and the file r
   after its repair is held (daemon.json kept as it was). Its lines say both: the repair's line, then
   `... held for its writers, not acted on: ..., still after its repair`. A check that could not run is not repaired
   (there is nothing to go on) and holds. With the fence off the file is not acted on, so nothing is repaired.
-- **The way back** needs nobody at the machine: `machine_update machine_config_writers warn` (over the link or by ssh)
-  lifts the hold in that same update, which takes the file's values as in warn and writes `machineConfigWriters: "warn"`
-  into daemon.json. `enforce` goes only over the daemon link, as `machine_config enforce` does: by ssh the portal refuses
-  it and runs nothing.
+  - **The repair does not vouch for the content (review w7109 P2-1, open for lothsahn's call before any enforce).** The
+    update that repairs a file takes what it read before the repair, so values another account wrote while the file was
+    open are taken by that one update. The fence must be on, so that account is another local one, not a worker.
+  - **The repair runs before the prerequisites check (review w7109 P3-1).** A run the prerequisites then refuse has
+    still tightened the file's permissions: the one change made before "nothing changes until they all pass", and it
+    only takes write rights away.
+- **The way back** needs nobody at the machine: `machine_update machine_config_writers warn` lifts the hold in that same
+  update and writes `machineConfigWriters: "warn"` into daemon.json. Over the daemon link that update takes the file's
+  values as in warn. By ssh the portal also sends `machine_config warn` (`sshMachineConfig`), so the hold lifts because
+  the machine config itself drops to warn. `enforce` goes only over the daemon link, as `machine_config enforce` does:
+  by ssh the portal refuses it and runs nothing.
+- **Older code (review w7109 P3-3, P3-4).** A daemon older than this switch runs the link job's flags from its own code
+  and ignores `machineConfigWriters`: the update reports done and the machine stays warn (it fails safe). A portal older
+  than it says a writers hold as "warn only". Deploy the portal and the machine's daemon before switching it to enforce.
 
 list_machines and the update lines keep "warn only: its values are still taken" in warn. Under writers enforce a hold for
 the writers is the machine config line's `the portal takes nothing from the file: others can write the file (w7076): ...`;
