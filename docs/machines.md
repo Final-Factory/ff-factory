@@ -1447,8 +1447,15 @@ portal (`unity` and `switch_branch` with a machine alone are refused, and the da
   with its own work going or stopped but coming back to its sandbox (`holdsSandbox`); when it is the current worker of an
   open request (the latest of the request's workers that still holds it, `holdsOf`), whatever its process does; or when
   it waits on a person. A worker that waits on a person comes first. The rest (finished: idle with nothing pending and no
-  open request; stopped or failed on a closed request) fold behind "+N older", the newest first, which opens them in
-  place. The chat you have open is always listed. Nothing is deleted. The rule is `chatMatters` and `chatLedger` in
+  open request; stopped or failed on a closed request) are not listed at all: w6993 (lothsahn: "We should just display
+  the folder and agents that are doing work or are somehow paused but still have work in the folder") dropped the
+  "+N older" fold, and the portal no longer sends them in the page's state. A sandbox's `sessionIds` there are only the
+  agents at work in it (`Agents.agentIdsAtWork`: live, busy, asking, holding its place, or in a game sandbox
+  `holdsSandbox`; in a light agent folder, stopped but not released with its work not over). A light folder's
+  stopped workers keep `releaseDue` for good (the release pass skips light folders), so `holdsSandbox` alone would list
+  every worker the folder id ever had. The sandbox's own panel still reads its whole history
+  (`GET /api/machines/<id>/sandboxes/<sb>/sessions`), and `agent_transcript` and `search_transcripts` still read every
+  session. The chat you have open is always listed. Nothing is deleted. The rule is `chatMatters` and `chatLedger` in
   `shared/fleet.ts`. On the portal VM, `node scripts/sidebar-chats.ts data --as Ben` prints each sandbox's counts before
   and after it.
 - **"Live view: go" and "Needs you" under a slot** (w1430, Ben: "if there is work waiting for live view workflow, it
