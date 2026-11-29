@@ -29,6 +29,7 @@
 # --live-run-guard off|warn (w6378) sets whether the daemon logs a WARNING when a sandbox trim, release or delete would hit a sandbox where a run of its worker still lives (warn, the default) or looks at nothing (off);
 # --editor-git-packages off|warn|on (w6412) sets how a sandbox editor gets a git package its Packages/manifest.json names that Library/PackageCache lacks (machine/gitPackages.ts): warn (the default) only names the missing packages, on also fetches each into a mirror under <root>/cache-medium/git-packages with the daemon's own git and credential, off looks at nothing (the way back); takes effect at the editor's next start;
 # --helper-heal off|warn|on (w6913) sets daemon.json helperHeal, the helper baseline report (Windows only; accepted here so one update command line serves every OS);
+# --machine-config warn|enforce (w6949, w7007) sets daemon.json machineConfig: whether every update takes this machine's config file over daemon.json (docs/machine-config.md);
 # --slot-fence off|warn|on (w5616) sets the per-slot write and signal fence on macOS and Linux (docs/worker-fence.md "Per-slot fence"): warn logs each change in the root folders the per-slot fence would close to every sandbox worker, whoever made it, and refuses nothing, on is the enforcing fence (not built yet: the daemon runs it as warn), off (the default) stops the watch;
 # --editor-tmpdir on|off (macOS and Linux, w5833) gives each sandbox's Unity editor its own temp folder under the root;
 # --path-fence on|off|warn (macOS and Linux, w5863) sets the watch of the unity-slot shims folder on every agent's PATH (off stops it);
@@ -83,6 +84,7 @@ while [ $# -gt 0 ]; do
     --machine-config-file) [ -n "${2:-}" ] || { echo "--machine-config-file needs a path" >&2; exit 2; }; MCFILE=$2; shift 2 ;;
     --slot-fence) case "${2:-}" in off|warn|on) SLOTFENCE=$2 ;; *) echo "--slot-fence is off, warn or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --helper-heal) case "${2:-}" in off|warn|on) HELPERHEAL=$2 ;; *) echo "--helper-heal is off, warn or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
+    --machine-config) case "${2:-}" in warn|enforce) MCONFIG=$2 ;; *) echo "--machine-config is warn or enforce, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --editor-tmpdir) case "${2:-}" in on|off) ETMP=$2 ;; *) echo "--editor-tmpdir is on or off, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --path-fence) case "${2:-}" in on|off|warn) PFENCE=$2 ;; *) echo "--path-fence is on, warn or off, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --daemon-tmpdir) case "${2:-}" in on|off) DTMP=$2 ;; *) echo "--daemon-tmpdir is on or off, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
@@ -239,6 +241,7 @@ if [ "$UPDATE" = 1 ]; then
   [ -z "${SLOTFENCE:-}" ] || UARGS+=(--slot-fence "$SLOTFENCE")
   [ -z "${MCONFIG:-}" ] || UARGS+=(--machine-config "$MCONFIG")
   [ -z "${HELPERHEAL:-}" ] || UARGS+=(--helper-heal "$HELPERHEAL")
+  [ -z "${MCONFIG:-}" ] || UARGS+=(--machine-config "$MCONFIG")
   [ -z "${ETMP:-}" ] || UARGS+=(--editor-tmpdir "$ETMP")
   [ -z "${PFENCE:-}" ] || UARGS+=(--path-fence "$PFENCE")
   [ -z "${MFOLDERS:-}" ] || UARGS+=(--medium-agent-folders "$MFOLDERS")
