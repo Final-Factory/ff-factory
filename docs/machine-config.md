@@ -162,6 +162,12 @@ its value. The machine's credential stays in `<root>\secrets`, and the vault sta
 - `daemon`: daemon.json's chosen keys (`CONFIG_DAEMON_KEYS`). These are the feature switches (`FEATURE_KEYS`, which the
   baseline already compares) and the per-machine choices `sandboxIdleStopMinutes`, `sessionSweep`, `cleanup`,
   `hostGuard`, `voice` and `ownRunners`. A key left out is unset in daemon.json.
+  `leftovers: false` here is that machine's choice (no leftover reaper) and is carried as it is. It does not make the
+  install a test install: root.json's `testInstall: false`, which an install without `--no-cleanup` writes and its updates
+  keep, rules that out (`isTestInstall`, w7042). A root from before the marker goes by daemon.json's `leftovers` alone, and
+  its first update writes the marker from that reading. So a root installed with an enforcing machine config before w7042
+  (none was: enforce had not been turned on anywhere) would stay a test install. To fix one, set `testInstall: false` in
+  root.json and drop `cleanup` and `tray` from the file.
 - `portal`: the portal's values for the machine (`PORTAL_CONFIG_KEYS`), each as its effective value
   (`MachineManager.configValuesOf`). They are:
   - the record's sizing and pool extras: maxSandboxes, maxAgentsPerSandbox, maxUnity, maxSandboxAgents, the disk
