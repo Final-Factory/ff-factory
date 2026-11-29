@@ -9,7 +9,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { CONFIG_DAEMON_KEYS, SWITCH_DAEMON_KEYS, convergeDaemonConfig, machineConfigAfter, machineConfigFolder, machineConfigMode, seedMachineConfig, workerFenceOf, type MachineConfig } from '../shared/machineConfig.ts';
 import { DAEMON_JSON_BEFORE, dropDaemonJsonBefore, keepDaemonJsonBefore, machineConfigOwnerProblem, readMachineConfigFile, restoreDaemonJsonBefore, windowsOwnerProblem, writeMachineConfigFile } from './machineConfig.ts';
-import { applyWorkerFence, daemonJson, installMachineConfig, isTestInstall, manifestFor, planUpdate, installMachineConfigPutBack, layoutOf, machineConfigBefore, machineConfigBeforeLines, machineConfigFlag, machineConfigWrite, type InstallOptions, type Manifest } from '../scripts/worker/worker.ts';
+import { applyWorkerFence, daemonJson, installMachineConfig, isTestInstall, manifestFor, planUpdate, installMachineConfigPutBack, layoutOf, machineConfigBefore, machineConfigBeforeLines, machineConfigFlag, machineConfigKeepsBefore, machineConfigTurnsOn, machineConfigWrite, type InstallOptions, type Manifest } from '../scripts/worker/worker.ts';
 import { runJob, updateFlagsOf, type JobDeps } from '../scripts/worker/linkJob.ts';
 import { workerUpdateFlags } from '../server/opsWorker.ts';
 import type { UpdateJob } from './selfUpdate.ts';
@@ -229,6 +229,38 @@ test('w7003: turning enforce on over a file left from an earlier enforce keeps a
     assert.equal(next.adopted, undefined);
     assert.deepEqual(next.changed, []);
     assert.equal(next.daemon.runnerEnvHeal, 'enforce');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('w7003 review: which update turns enforce on, keeps the put-back, and warns when the file was not written', async () => {
+  // Every platform (the owner-checked machineConfigBefore leg above runs off Windows only).
+  assert.equal(machineConfigTurnsOn({ machineConfig: 'warn' }, { machineConfig: 'enforce' }), true);
+  assert.equal(machineConfigTurnsOn({}, { machineConfig: 'enforce' }), true, 'no machineConfig is warn');
+  assert.equal(machineConfigTurnsOn({ machineConfig: 'enforce' }, { machineConfig: 'enforce' }), false, 'already on enforce');
+  assert.equal(machineConfigTurnsOn({ machineConfig: 'warn' }, {}), false);
+  assert.equal(machineConfigTurnsOn({ machineConfig: 'enforce' }, {}), false);
+  const dir = tmp('turn-on-keep');
+  try {
+    const file = path.join(dir, 'machine.json');
+    writeMachineConfigFile(file, config({ sandboxIdleStopMinutes: 4 }));
+    const r = read(fs.readFileSync(file, 'utf8'));
+    const d = { ...fenced, machineConfig: 'enforce', runnerEnvHeal: 'enforce' };
+    const on = convergeDaemonConfig({ daemon: d, id: 'm5', platform: 'linux', read: r, turnedOn: true });
+    assert.deepEqual(on.changed, []);
+    assert.equal(machineConfigKeepsBefore(on), true, 'P2: a turn-on keeps the put-back though it changes nothing');
+    assert.equal(machineConfigKeepsBefore(convergeDaemonConfig({ daemon: d, id: 'm5', platform: 'linux', read: r })), true, 'took values from the file');
+    const same = convergeDaemonConfig({ daemon: { ...fenced, machineConfig: 'enforce', sandboxIdleStopMinutes: 4 }, id: 'm5', platform: 'linux', read: r });
+    assert.deepEqual(same.changed, []);
+    assert.equal(machineConfigKeepsBefore(same), false, 'already matching: nothing to put back');
+    const blocker = path.join(dir, 'not-a-folder');
+    fs.writeFileSync(blocker, 'x');
+    const lines = await machineConfigWrite(path.join(blocker, 'machine.json'), on, d);
+    assert.match(lines[0], /^WARNING: .* was not written/);
+    assert.match(lines[1] ?? '', /^WARNING: machine config \(w7003\): enforce is on, but .* still differs from daemon\.json on 2 value\(s\); the next update takes the file/);
+    const plain = await machineConfigWrite(path.join(blocker, 'machine.json'), same, same.daemon);
+    assert.equal(plain.length, 1, 'not a turn-on: the one warning, as before');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

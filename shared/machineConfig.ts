@@ -364,7 +364,8 @@ export interface MachineConfigConverge {
   /** Why the file was not acted on: the update goes on with daemon.json as it was. */
   held?: string;
   /** There was no file: it is seeded, and written even if one with the same bytes appeared since (its owner was never checked, w7038 review F5). */
-  seeded?: boolean;  /**
+  seeded?: boolean;
+  /**
    * w7003: this update turns enforce on, so daemon.json is kept and the file takes it: the file's keys daemon.json differs
    * from, one line each. A file left from an earlier enforce went stale while warn wrote nothing to it (LothDesktop lost a
    * runnerEnvHeal flag set under warn).

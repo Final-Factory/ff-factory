@@ -3156,7 +3156,7 @@ export async function update(root: string, f: UpdateFlags): Promise<boolean> {
   const trusted = await machineConfigTrustedSids(taskSid, owner);
   const mc = await machineConfigBefore(config, f, m.machineId, { trustedSids: trusted });
   for (const line of machineConfigBeforeLines(mc)) say(line);
-  if (mc.converge.changed.length) keepDaemonJsonBefore(configFile);
+  if (machineConfigKeepsBefore(mc.converge)) keepDaemonJsonBefore(configFile);
   const o = planUpdate(l.root, m, mc.converge.daemon, token, { ...f, absoluteWorktrees: rel === 'false', ...(owner ? { owner } : {}) });
   if (f.workerFence) say(workerFenceLine(f.workerFence));
   if (f.workerCaps) say(`worker caps: ${f.workerCaps}`);
@@ -3396,6 +3396,11 @@ function readLogTaskThere(): boolean {
  * acted on) and the converge step (shared/machineConfig.ts convergeDaemonConfig). The run's own --machine-config counts.
  * Exported for tests.
  */
+/** w7003: the update turns enforce on (its flag, over a daemon.json not on enforce): daemon.json is kept and the file takes it. */
+export function machineConfigTurnsOn(config: Record<string, unknown>, f: { machineConfig?: MachineConfigMode }): boolean {
+  return f.machineConfig === 'enforce' && machineConfigMode(config.machineConfig) !== 'enforce';
+}
+
 export async function machineConfigBefore(config: Record<string, unknown>, f: { machineConfig?: MachineConfigMode }, id: string, o: { file?: string; platform?: NodeJS.Platform; trustedSids?: string[] } = {}): Promise<{ file: string; converge: MachineConfigConverge; writers?: string }> {
   const platform = o.platform ?? process.platform;
   const file = o.file ?? machineConfigPath(platform, process.env, os.homedir());
@@ -3406,8 +3411,7 @@ export async function machineConfigBefore(config: Record<string, unknown>, f: { 
   const ownerProblem = acted ? await machineConfigOwnerProblem(file, { platform, trustedSids: o.trustedSids }) : undefined;
   // w7076, warn stage, either mode: who else may write the file is said and holds nothing.
   const writers = read.state === 'read' ? await machineConfigWriters(file, { platform, trustedSids: o.trustedSids }) : undefined;
-  // w7003: the update that turns enforce on (its flag, over a daemon.json not on enforce) keeps daemon.json; the file takes it.
-  const turnedOn = f.machineConfig === 'enforce' && machineConfigMode(config.machineConfig) !== 'enforce';
+  const turnedOn = machineConfigTurnsOn(config, f);
   return { file, converge: convergeDaemonConfig({ daemon, id, platform, read, ownerProblem, turnedOn }), ...(writers ? { writers } : {}) };
 }
 
@@ -3459,6 +3463,15 @@ async function portalSeesIt(o: InstallOptions, id: string): Promise<boolean> {
 }
 
 /** What the update says before it installs: what the file changed, or why it was held. Exported for tests. */
+/**
+ * Whether the update keeps daemon.json.machine-config-before, the put-back of an update not seen through: when it took
+ * values from the file, and when it turns enforce on (w7003 review P2: a failed turn-on goes back to warn, or the next
+ * update, already on enforce, would take the stale file it never wrote). Exported for tests.
+ */
+export function machineConfigKeepsBefore(c: MachineConfigConverge): boolean {
+  return c.changed.length > 0 || c.adopted !== undefined;
+}
+
 export function machineConfigBeforeLines(mc: { file: string; converge: MachineConfigConverge; writers?: string }): string[] {
   const c = mc.converge;
   const writers = mc.writers ? [`WARNING: machine config (w7076, warn only): others can write ${mc.file}: ${mc.writers}. Its values are taken as before; an enforcing update closes it to them when it writes the file.`] : [];
@@ -3491,9 +3504,15 @@ export async function machineConfigWrite(file: string, c: MachineConfigConverge,
   // (writeMachineConfigFile `expect`) and made again from the file as it is, up to three times.
   for (let attempt = 1; ; attempt++) {
     const out = await machineConfigWriteOnce(file, c, after, o);
-    if (out !== 'raced') return out;
-    if (attempt >= 3) return [`WARNING: machine config (w6949, enforce): ${file} was not written: it kept changing while the update wrote it (3 tries); daemon.json stays as the update wrote it.`];
+    if (out !== 'raced') return turnOnUnwritten(c, file, out);
+    if (attempt >= 3) return turnOnUnwritten(c, file, [`WARNING: machine config (w6949, enforce): ${file} was not written: it kept changing while the update wrote it (3 tries); daemon.json stays as the update wrote it.`]);
   }
+}
+
+/** w7003 review P3: a turn-on whose file was not written leaves enforce on over the stale file, which the next update takes. */
+function turnOnUnwritten(c: MachineConfigConverge, file: string, out: string[]): string[] {
+  if (!c.adopted?.length || !out[0]?.startsWith('WARNING')) return out;
+  return [...out, `WARNING: machine config (w7003): enforce is on, but ${file} still differs from daemon.json on ${c.adopted.length} value(s); the next update takes the file as it is and would undo them. Fix the file, or set machine_update machine_config warn and turn enforce on again.`];
 }
 
 async function machineConfigWriteOnce(file: string, c: MachineConfigConverge, after: Record<string, unknown>, o: { platform?: NodeJS.Platform; trustedSids?: string[]; ownerCheck?: (file: string) => Promise<string | undefined>; owner?: string; repair?: (file: string) => Promise<string[]>; beforeRename?: () => void }): Promise<string[] | 'raced'> {

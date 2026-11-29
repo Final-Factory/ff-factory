@@ -121,7 +121,7 @@ async function seenOn(commit: string | undefined, d: JobDeps, restartOnce: boole
  */
 export async function putBack(job: UpdateJob, d: JobDeps): Promise<Outcome> {
   try {
-    if (d.restoreSettings?.()) d.say('\nPut the daemon.json from before this update back (it took values from the machine config file); machineConfig is warn now, so the next update only reports.');
+    if (d.restoreSettings?.()) d.say('\nPut the daemon.json from before this update back (it took values from the machine config file, or turned enforce on); machineConfig is warn now, so the next update only reports.');
   } catch (e) {
     d.say(`FAILED to put the daemon.json from before this update back: ${(e as Error).message.split(/\r?\n/)[0]}`);
   }
