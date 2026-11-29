@@ -9,6 +9,10 @@ Each worker has one `machine.json`. It holds every value chosen for that machine
 read it and bring daemon.json and the machine in line with it. Code: `shared/machineConfig.ts` (schema, path, compare)
 and `machine/machineConfig.ts` (the daemon's read). Tests: `machine/machineConfig.test.ts`.
 
+This file is the only place machines may differ (lothsahn, w6996: "We need to have our workers look as similar as
+possible"): what is not sizing here is the same code on every worker, on every OS
+([worker-install.md](worker-install.md#one-build-for-every-worker-and-every-os-w6996)).
+
 ## Stages (lothsahn's lockout rule)
 
 1. **Warn (built).** The daemon reads the file and compares it. Nothing writes the file, and nothing acts on a
