@@ -86,7 +86,7 @@ interface Rec {
 
 /** The editor side of one sandbox: its MacUnity and hang/crash watch (a fake in tests). */
 export interface SandboxEditor {
-  unity: Pick<MacUnity, 'start' | 'stop' | 'status' | 'editors' | 'logFile'> & Partial<Pick<MacUnity, 'burstNote'>>;
+  unity: Pick<MacUnity, 'start' | 'stop' | 'status' | 'editors' | 'logFile'> & Partial<Pick<MacUnity, 'burstNote' | 'release'>>;
   watch?: Pick<MacUnityWatch, 'tick' | 'expectExit' | 'describe'>;
 }
 
@@ -1041,6 +1041,7 @@ export class SandboxPool {
       note = res.code === 0 ? ` and branch ${r.branch}` : `; deleting branch ${r.branch} failed: ${tail(res.stderr)}`;
     }
     this.recs.delete(id);
+    this.editors.get(id)?.unity.release?.(); // w6991: a boot check still running ends with it
     this.editors.delete(id);
     this.unityState.delete(id);
     this.git.delete(id);
@@ -1095,6 +1096,7 @@ export class SandboxPool {
     if (this.busy.has(id) || r.status === 'creating' || r.status === 'deleting') throw new Error(`sandbox ${id} is ${r.status}; wait until it is done`);
     this.warnLiveRun(id, r.path, 'release');
     this.recs.delete(id);
+    this.editors.get(id)?.unity.release?.(); // w6991: a boot check still running ends with it
     this.editors.delete(id);
     this.unityState.delete(id);
     this.git.delete(id);
