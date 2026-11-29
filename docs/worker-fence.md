@@ -535,6 +535,12 @@ folder and flags it, refusing nothing. It logs paths and the reading program onl
   admin-granted route, a decision for lothsahn (w6599).
 - macOS and Linux are later stages.
 
+**The ops worker is not a fenced worker** (w7015, lothsahn, 2026-11-29: "allow ops workers to always read. The C drive
+... This is just for reads"). The fences and the read log here bind the sandbox workers, whose C: rules are unchanged. The
+portal's ops worker, over ssh, may always read C: on every machine (listings, logs, config, scheduled tasks), and never
+writes, modifies or deletes there ([ops-worker.md](ops-worker.md#c-on-every-machine-read-always-never-write-w7015)). No fence
+code changed for it.
+
 ## Owner secrets: gh login, ~/.ssh, browsers, the Keychain (w5548, w5553, w5560)
 
 Before this, a fenced Mac worker read everything in the owner's home outside the root: measured on m5 (2026-11-25), a

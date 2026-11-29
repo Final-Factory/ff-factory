@@ -84,7 +84,7 @@ export const questionsShape = (bare = false) => {
     const t = z.string().min(min).max(max);
     return what ? t.describe(what) : t;
   };
-  const words = d('ONE plain question, readable without opening anything; no file paths, PR lists or ids. A still: ![what](<absolute path>).');
+  const words = d(`ONE plain question of at most ${CARD_QUESTION_CHARS} characters (its stills aside), readable without opening anything; no file paths, PR lists or ids. A still: ![what](<absolute path>).`);
   const label = d('A full-sentence answer in their voice, sent as their words; never just "Yes". Over 90 characters it is shortened and the full text goes in its description.');
   const desc = d('One line: what it means.');
   const rec = d('true on the ONE you recommend.');
@@ -226,7 +226,7 @@ export const CATALOG = {
     head: z.string().max(64).optional().describe('With a ci: pull request (w907): the commit you just pushed (git rev-parse HEAD). FF Factory refuses the wait when the pull request\'s head is another commit (your push did not land) or the pull request conflicts with its base (CI cannot run).'),
     disk: z.boolean().optional().describe('true when you stop because the disk of your machine is low: resumed once it is back above its warning line (w3338).'),
     deploys: z.array(z.string().max(40)).max(2).optional().describe('Deploys that must happen first (w890): "portal" for a portal deploy, or a machine id for that machine\'s daemon update. It clears when a different commit runs there; you are resumed then, in any free sandbox, for the check that comes after it.'),
-    what: z.string().min(1).max(200).describe('What you wait for, in a line ("w727 PR #1291 and w752 fix merged into master").'),
+    what: z.string().min(1).max(200).describe('What you wait for, in a line of at most 200 characters ("w727 PR #1291 and w752 fix merged into master").'),
     request: z.string().max(16).optional().describe('The request ("w750") that waits, when you serve several; default: the one you are on.'),
     merge_on_green: z.string().max(12000).optional().describe('Only when FF Factory told you your request is in the merge-on-green pilot (w2045), with one ci: pull request and head: the report you would write after the merge, whole (its DONE line, Learned: and the rest). On green CI FF Factory merges at head and files it, and you are not resumed (a draft pull request, or one whose Evidence check fails, is refused at once with the fix, w4498); on red you are resumed as usual. If GitHub refuses the merge as not mergeable (a conflict with main), FF Factory keeps it and resumes you to merge main in and push: then call blocked_on with the new head and no merge_on_green, and it is re-armed with the kept report (w3906).'),
   },
@@ -490,8 +490,11 @@ export const CATALOG = {
   },
   /** w4497 (docs/orchestrators.md "Workers read the ledger"): any session's transcript, read-only; every worker's since w4528. */
   agent_transcript: {
-    session_id: z.string().max(80).describe('The session id (from search_transcripts).'),
+    session_id: z.string().max(80).optional().describe('The session id (from search_transcripts). Required; `session` is taken for it.'),
+    // w7018: 27 calls in a week (2026-11-22..29) failed on "session" or "limit" for these, as search_transcripts names them.
+    session: z.string().max(80).optional().describe('Same as session_id.'),
     last: rangedNumber(5, 400, 'How many events (default 40).').optional(),
+    limit: rangedNumber(5, 400, 'Same as last.').optional(),
     full_text: z.boolean().optional().describe('Longer cuts of each message and tool call (default: assistant text 600 characters, tool input 120).'),
     ...TRANSCRIPT_WINDOW_SCHEMA,
   },
@@ -545,7 +548,7 @@ export const CATALOG = {
     since: z.string().max(40).optional().describe('journal, cleanup and bench_hours: an ISO time with a zone, e.g. 2026-10-10T18:50:00Z. The journal defaults to the last hour.'),
     until: z.string().max(40).optional().describe('journal, cleanup and bench_hours: an ISO time with a zone. Default: now.'),
     grep: z.string().max(200).optional().describe('Only lines containing this text, any case.'),
-    regex: z.string().max(100).optional().describe('Only lines matching this pattern, any case (no quantified group, backreference or lookaround).'),
+    regex: z.string().max(100).optional().describe('Only lines matching this pattern of at most 100 characters, any case (no quantified group, backreference or lookaround).'),
     limit: rangedNumber(1, 2000, 'Lines per page, default 200; a page also stops at 48,000 characters.').optional(),
     offset: rangedNumber(0, undefined, 'Matching lines to skip (the next page: the answer says which offset).').optional(),
   },

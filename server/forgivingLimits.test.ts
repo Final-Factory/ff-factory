@@ -10,6 +10,7 @@ import { MachineManager } from './machines.ts';
 import { Agents } from './agents.ts';
 import { Identity } from './identity.ts';
 import { CATALOG } from './launch.ts';
+import { transcriptArgs } from './agents.ts';
 import { clampArgs, withWarnings } from './forgiving.ts';
 import { fakeQuery } from '../e2e/fakeAgent.ts';
 import type { Config } from './config.ts';
@@ -93,6 +94,24 @@ test('w1869: agent_transcript with last: 1 succeeds, read as 5, and says so; las
   const fine = await env.call('agent_transcript', { session_id: id, last: 5 });
   assert.doesNotMatch(fine.text, /WARNING/);
   assert.doesNotMatch((await env.call('agent_transcript', { session_id: id })).text, /WARNING/);
+});
+
+test('w7018: agent_transcript takes session for session_id and limit for last; with neither id it says what it needs', async (t) => {
+  const env = setup(t);
+  const id = env.ben.info.id;
+  const aliased = await env.call('agent_transcript', { session: id, limit: 1 });
+  assert.equal(aliased.isError, false, aliased.text);
+  assert.match(aliased.text, /WARNING: last was 1, below the least allowed \(5\); used 5\.$/);
+  const both = await env.call('agent_transcript', { session_id: id, session: 'nobody', last: 5, limit: 9999 });
+  assert.equal(both.isError, false, 'session_id and last win over their aliases');
+  assert.doesNotMatch(both.text, /WARNING/);
+  const none = await env.call('agent_transcript', { last: 5 });
+  assert.equal(none.isError, true);
+  assert.match(none.text, /session_id is required: the session id, from search_transcripts/);
+  // A worker's (mcp__machine__) schema takes the aliases too, and the portal folds them in (agentTranscriptFor).
+  assert.ok(z.object(CATALOG.agent_transcript as z.ZodRawShape).safeParse({ session: 'abc', limit: 50 }).success, 'the worker schema takes the aliases');
+  assert.deepEqual(transcriptArgs({ session: 'abc', limit: 50 }), { session_id: 'abc', last: 50 });
+  assert.deepEqual(transcriptArgs({ session_id: 'a', session: 'b', last: 5, limit: 9 }), { session_id: 'a', last: 5 });
 });
 
 test('w1869: search_transcripts, spend_report, cleanup_log, max_activity and ffbox_activity take a limit out of range and warn', async (t) => {
