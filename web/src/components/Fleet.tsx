@@ -241,33 +241,20 @@ function AgentLine({ s, wait, me, now, active, variant, onOpen }: { s: SessionIn
 }
 
 /**
- * A place's chats (w1430): those that matter now (shared/fleet.ts chatMatters), then "+N older" for the rest (finished, or on a
- * closed request), which opens them in place. The open chat is always listed.
+ * A place's chats (w1430): those that matter now (shared/fleet.ts chatMatters), and the open chat. w6993 (lothsahn: "The regular
+ * sandbox slots don't need to show +older"): no finished chats here; the portal sends only the agents at work in each place
+ * (server/index.ts machineView), and a place's own page lists its whole history.
  */
 function Agents({ agents, me, now, sel, variant, open }: { agents: PlaceAgents; me?: UserInfo; now: number; sel: FleetSelection; variant: Variant; open: (s: SessionInfo) => void }) {
-  const [unfolded, setUnfolded] = useState(false);
-  if (!agents.shown.length && !agents.older.length) return null;
   const picked = agents.older.find((s) => s.id === sel.sessionId);
-  const list = unfolded ? [...agents.shown, ...agents.older] : picked ? [...agents.shown, picked] : agents.shown;
-  const folded = agents.older.length - (picked ? 1 : 0);
+  const list = picked ? [...agents.shown, picked] : agents.shown;
+  if (!list.length) return null;
   const waitOf = (s: SessionInfo) => agents.waits.find((x) => x.session.id === s.id);
   return (
     <div className="fl-agents">
       {list.map((s) => (
         <AgentLine key={s.id} s={s} wait={waitOf(s)} me={me} now={now} active={sel.sessionId === s.id} variant={variant} onOpen={() => open(s)} />
       ))}
-      {(unfolded ? agents.older.length > 0 : folded > 0) && (
-        <button
-          type="button"
-          className="fl-stopped fl-older"
-          onClick={() => setUnfolded(!unfolded)}
-          aria-expanded={unfolded}
-          title={unfolded ? 'Fold the older chats again' : 'Finished chats, and chats on closed requests: nothing is deleted'}
-          data-testid="fl-older"
-        >
-          {unfolded ? `Hide ${agents.older.length} older` : `+${folded} older`}
-        </button>
-      )}
     </div>
   );
 }

@@ -271,7 +271,8 @@ test('fleet: the sidebar groups every computer, with its sandboxes and their age
   const play = beast.getByTestId('fl-sandbox-beast/agent-a');
   await expect(play.getByTestId('fl-agent')).toHaveCount(1);
   await expect(play.getByTestId('fl-agent')).toContainText(/Honest co-op: BEAST client\s*busy\s*1m/);
-  await expect(play.getByTestId('fl-older')).toHaveText('+1 older');
+  // w6993: no "+N older" for the finished ones.
+  await expect(play.getByTestId('fl-older')).toHaveCount(0);
   await expect(beast.getByTestId('fl-sandbox-beast/agent-b').locator('.fl-free')).toHaveText('FREE');
 
   const loth = sidebar.getByTestId('fl-group-lothdesktop');
@@ -492,14 +493,14 @@ function waitingInSb2(opts: { live: boolean; on?: string }) {
   };
 }
 
-test('fleet: a slot lists the chats that matter now, folds the rest behind "+N older", and calls you to its Live view (w1430)', async ({ page }) => {
+test('fleet: a slot lists the chats that matter now, no finished ones (w6993), and calls you to its Live view (w1430)', async ({ page }) => {
   await fixedFleet(page, '#/', waitingInSb2({ live: true }));
   const sidebar = await openSidebar(page);
   const sb2 = sidebar.getByTestId('fl-sandbox-lothdesktop/sb2');
   // Only the worker that waits on you; the stopped and finished chats fold.
   await expect(sb2.getByTestId('fl-agent')).toHaveCount(1);
   await expect(sb2.getByTestId('fl-agent')).toContainText(/w1325: Radiators.*asked you/);
-  await expect(sb2.getByTestId('fl-older')).toHaveText('+3 older');
+  await expect(sb2.getByTestId('fl-older')).toHaveCount(0);
   await expect(sb2.getByTestId('fl-call')).toHaveText('Live view: go');
   // The call is the first line under the slot's row, on the row's text edge; the row keeps its name and branch whole, and
   // no FREE chip says the slot is free while its work waits on you.
@@ -518,12 +519,6 @@ test('fleet: a slot lists the chats that matter now, folds the rest behind "+N o
   expect(first.y, 'and above the chats').toBeGreaterThanOrEqual(call.y + call.height - 1);
   expect(Math.abs(call.x - name.x), "the call starts on the row's text edge").toBeLessThan(1.5);
   if (!isMobile(page)) await proof(page, 'sidebar-slot-call');
-  // "+3 older" opens them in place, the newest first, and folds them again.
-  await sb2.getByTestId('fl-older').click();
-  await expect(sb2.getByTestId('fl-agent')).toHaveText([/w1325/, /w1428.*idle/, /w1301.*stopped/, /w1288.*stopped/]);
-  await expect(sb2.getByTestId('fl-older')).toHaveText('Hide 3 older');
-  await sb2.getByTestId('fl-older').click();
-  await expect(sb2.getByTestId('fl-agent')).toHaveCount(1);
   // One click opens the waiting worker's Live view.
   await sb2.getByTestId('fl-call').click();
   await expect(page).toHaveURL(/#\/live\/l-knob$/);
