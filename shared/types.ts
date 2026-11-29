@@ -3073,7 +3073,7 @@ export interface WorkNeedsYou {
   /** Pull requests it names ("Final-Factory/FinalFactory#1799"). */
   prs: string[];
   /**
-   * The questions as the card asks them, one at a time, each with its 2-4 answers, the recommended one first (w1597: the
+   * The questions as the cards ask them, a card each (w6925), each with its 2-4 answers, the recommended one first (w1597: the
    * worker's waiting_on_person questions, or the dispatcher's decide_work ask). Absent on a free-text question: the card shows
    * it cleaned with a free answer box (shared/questionCard.ts).
    */
