@@ -64,6 +64,7 @@ export const FEATURE_KEYS = [
   'freezeWatch',
   'unityMcpScopedHome',
   'pinnedPortalHosts',
+  'pinnedClaude',
 ] as const;
 
 /**
