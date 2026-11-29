@@ -135,8 +135,9 @@ import { editorBenchSession, editorSessions, passedShared, raisedSessions, type 
 import { readBenchWarnings } from './benchWarnings.ts';
 import { BenchRunners, isOpsRunner, readHookCopy, readListenerLog, readRunnersFile, runnerCensus, sendSignal, writeRunnersFile } from './benchRunners.ts';
 import { applyDaemonTmpdir, systemTempDir } from './daemonTemp.ts';
-import { DROPIN_NAME, RunnerUnits, findRunnerUnits, runnerTempDir } from './runnerUnits.ts';
+import { DROPIN_NAME, RunnerUnits, findRunnerUnits, readUnitHeals, runnerTempDir, writeUnitHeals } from './runnerUnits.ts';
 import { RunnerEnv, runnerEnvOps, sameRoot } from './runnerEnv.ts';
+import { type HealMark, runnerHealMode } from './runnerHeal.ts';
 import { RunnerPlace, readRegistration } from './runnerPlace.ts';
 import { LOOK_EVERY_MS as LICENSE_LOOK_EVERY_MS, LicenseHeal, licenseHealMode, realLicenseHealDeps } from './licenseHeal.ts';
 import { HOOK_FILES, HookRefresh, gitBlobId, hookRefreshMode, rawLogBlobs, readText, writeTextAtomic, type HookSource } from './hookRefresh.ts';
@@ -365,6 +366,13 @@ export interface DaemonConfig {
    * before an editor start or a unity-slot grant), so the ops worker's edit over ssh takes effect with no restart.
    */
   licenseClientHeal?: 'off' | 'warn' | 'enforce';
+  /**
+   * w7013: a CI runner whose live environment differs from what this daemon wrote, after its one restart for its temp
+   * folder is used (machine/runnerHeal.ts): "enforce" restarts the idle runner once per value it is seen with (at most 3 a
+   * day), "warn" (unset, unknown or unreadable: stage 1) only logs "would restart it once", "off" does neither. Read at every
+   * look, so the ops worker's edit over ssh takes effect with no restart.
+   */
+  runnerEnvHeal?: 'off' | 'warn' | 'enforce';
   /**
    * w6853: CI runner folders this daemon owns besides those machine/runnerOwner.ts finds by itself (under <root>/ffu-runners,
    * whose bench hook names this worker root, or hookless outside every ffu-runners folder on the main install). Enforced since
@@ -1374,7 +1382,8 @@ export class Daemon {
       now: () => Date.now(),
       platform: process.platform,
     });
-    // w3305: a gated machine's CI runners (LOAD_GATES: LothDesktop's ffu runners) take jobs only while its CPU has room
+    // w3305: a gated machine's CI runners take jobs only while its CPU has room. LOAD_GATES is empty since w7010 (no machine
+    // is gated): this keeps a person's hold (w5916) and resumes what an old gate left suspended.
     this.loadGate = new LoadGate({
       settings: real ? LOAD_GATES[cfg.id.toLowerCase()] : undefined,
       procs: real ? () => pd.procs() : async () => [],
@@ -1426,14 +1435,12 @@ export class Daemon {
         if (t) fs.mkdirSync(t, { recursive: true });
         return t;
       },
-      startedTmpdir: (pid) => {
-        try {
-          const env = fs.readFileSync(`/proc/${pid}/environ`, 'utf8').split('\0');
-          return env.find((e) => e.startsWith('TMPDIR='))?.slice('TMPDIR='.length) ?? null;
-        } catch {
-          return undefined;
-        }
-      },
+      startedTmpdir: (pid) => procEnvValue(pid, 'TMPDIR'),
+      startedDiag: (pid) => procEnvValue(pid, 'DOTNET_EnableDiagnostics'),
+      opsRunner: (root) => real && isOpsRunner(root),
+      healMode: () => runnerEnvHealMode(cfg),
+      held: () => !!this.loadGate.state().hold,
+      ...(real && cfg.root ? { readHeals: () => readUnitHeals(cfg.root!), writeHeals: (h: Record<string, HealMark[]>) => writeUnitHeals(cfg.root!, h) } : {}),
       systemctl: (args) =>
         new Promise((resolve, reject) =>
           execFileOffThread('systemctl', ['--user', ...args], { timeout: 60_000 }, (err, stdout, stderr) => (err ? reject(new Error(`systemctl --user ${args.join(' ')}: ${(stderr || err.message).trim()}`)) : resolve(stdout))),
@@ -1472,6 +1479,7 @@ export class Daemon {
         },
         opsRunner: (root) => isOpsRunner(root),
         owns: (root) => owners.mine(root, 'runner env'),
+        healMode: () => runnerEnvHealMode(cfg),
         census: async () => runnerCensus(await pd.procs()),
         diag: (root) => readListenerLog(root),
         paused: () => new Set([...this.benchRunners.paused(), ...this.loadGate.state().suspended].map((p) => p.pid)),
@@ -6576,4 +6584,20 @@ async function runnerPowerShell(script: string): Promise<string> {
   const r = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { timeoutMs: 60_000 });
   if (r.code !== 0) throw new Error(`powershell exited ${r.code}: ${(r.stderr || r.stdout).trim().slice(0, 200)}`);
   return r.stdout;
+}
+
+/** w5834, w7013: one variable of a Linux process's environment as it started (null unset); undefined when unreadable. */
+function procEnvValue(pid: number, key: string): string | null | undefined {
+  try {
+    const env = fs.readFileSync(`/proc/${pid}/environ`, 'utf8').split('\0');
+    return env.find((e) => e.startsWith(`${key}=`))?.slice(key.length + 1) ?? null;
+  } catch {
+    return undefined;
+  }
+}
+
+/** w7013: daemon.json runnerEnvHeal read now; daemon.json unreadable or broken: warn, never an enforce it may since have dropped. */
+function runnerEnvHealMode(cfg: DaemonConfig): ReturnType<typeof runnerHealMode> {
+  const file = cfg.configFile ? readJsonFile<DaemonConfig>(cfg.configFile) : undefined;
+  return runnerHealMode(file ? file.runnerEnvHeal : cfg.configFile ? 'warn' : cfg.runnerEnvHeal);
 }
