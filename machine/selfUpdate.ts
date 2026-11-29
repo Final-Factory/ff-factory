@@ -233,7 +233,7 @@ export async function downloadBundle(
   b: { sha256: string; size: number },
   dir: string,
   doFetch: typeof fetch = fetch,
-  o: { stallMs?: number; attempts?: number; totalMs?: number; lateMs?: number; lateRow?: number; fromZero?: boolean; log?: (line: string) => void } = {},
+  o: { stallMs?: number; attempts?: number; totalMs?: number; lateMs?: number; lateRow?: number; fromZero?: boolean; log?: (line: string) => void; counted?: (size: number) => void } = {},
 ): Promise<string> {
   const stallMs = o.stallMs ?? DOWNLOAD.stallMs;
   const lateMs = o.lateMs ?? DOWNLOAD.lateMs;
@@ -323,6 +323,7 @@ export async function downloadBundle(
           });
           hash.update(chunk);
           size += chunk.length;
+          o.counted?.(size); // a test's signal that this chunk is written and counted (w6967)
         }
         // The portal sent all it has (a cut connection is an error, not an end): what it said is checked below.
         break;
