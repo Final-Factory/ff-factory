@@ -1374,7 +1374,8 @@ export class Daemon {
       now: () => Date.now(),
       platform: process.platform,
     });
-    // w3305: a gated machine's CI runners (LOAD_GATES: LothDesktop's ffu runners) take jobs only while its CPU has room
+    // w3305: a gated machine's CI runners take jobs only while its CPU has room. LOAD_GATES is empty since w7010 (no machine
+    // is gated): this keeps a person's hold (w5916) and resumes what an old gate left suspended.
     this.loadGate = new LoadGate({
       settings: real ? LOAD_GATES[cfg.id.toLowerCase()] : undefined,
       procs: real ? () => pd.procs() : async () => [],
