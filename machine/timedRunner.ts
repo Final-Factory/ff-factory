@@ -22,13 +22,14 @@ import { priorityRank, type AttachmentRef } from '../shared/types.ts';
 import { fpsCapLine, legArgs, legFpsCap, legOrder, legTimeoutS, perfSummaryOf, refusedArgIn, refusedArgText, summaryTable, timedArgsProblem, timedSettingsOf, variantNameProblem, TIMED_SLOTS, TURN_PLAN_MS, type LegSummary, type Piece, type TimedRunOrder, type TimedRunReport, type TimedVariant } from '../shared/timedRun.ts';
 import { fetchAttachment } from './attachments.ts';
 import { benchLockDir, pidAlive } from './benchLock.ts';
-import { bootedAtMs, bootFor, lockDeadSinceBoot, oursFor } from './pids.ts';
+import { bootedAtMs, bootFor, lockDeadSinceBoot, oursFor, rawBootMs } from './pids.ts';
 import { benchQueueDir, queueTickets, type TicketState } from './benchQueue.ts';
 import { sendChunks } from './review.ts';
 import { PLAYER_EXE } from './timedRunPack.ts';
 import { systemTempEnv } from './daemonTemp.ts';
 import { exeReadsGameDataDir, playerHomeEnv, preparePlayerHome, savesDirsFor } from './gameData.ts';
 import { run as runAsync } from '../server/proc.ts';
+import { processStartTimes } from './playersBroker.ts';
 import { fencedPlayer, playerFenceFor, playerWritable, type PlayerFence } from './playerFence.ts';
 
 
@@ -160,6 +161,8 @@ export interface TimedWorkerDeps {
   ticket: (o: { what: string; session: string; maxMin: number; ownerPid: number; run: string; place?: number }) => { ticket?: RunTicket; why?: string };
   /** The process the ticket and the slot leases follow; ended after the run (default: a small node child of this daemon). */
   owner?: () => { pid: number; end: () => void };
+  /** w7132: when the owner process started (ms), written as its leases' pid_created (default playersBroker.ts processStartTimes). */
+  ownerStarted?: (pid: number) => Promise<number | undefined>;
   /** The slot pool's root (default <root>/players: the folders the firewall step allows). */
   slotsRoot?: string;
   /** The longest a turn is planned for before the ticket is given back and taken again (default TURN_PLAN_MS). */
@@ -224,7 +227,7 @@ export interface BorrowedPair {
  * `ownerPid` as player_slots.py does (so no launch takes it meanwhile) and mark it with a fingerprint no build has, so
  * the sandbox's next launch refills it. Undefined when every pair is in use.
  */
-export function borrowPair(slotsRoot: string, sandboxIds: string[], n: number, o: { ownerPid: number; run: string; session: string }, alive: (pid: number) => boolean = pidAlive, now = Date.now(), boot = bootFor(alive)): BorrowedPair | undefined {
+export function borrowPair(slotsRoot: string, sandboxIds: string[], n: number, o: { ownerPid: number; run: string; session: string; ownerCreated?: number }, alive: (pid: number) => boolean = pidAlive, now = Date.now(), boot = bootFor(alive)): BorrowedPair | undefined {
   for (const sb of sandboxIds) {
     if (!/^slot\d+$/.test(sb)) continue;
     const slots = [0, 1].slice(0, Math.max(1, n)).map((p) => path.join(slotsRoot, `${sb}-${p}`));
@@ -233,7 +236,7 @@ export function borrowPair(slotsRoot: string, sandboxIds: string[], n: number, o
     for (const d of slots) {
       fs.mkdirSync(path.join(d, 'leases'), { recursive: true });
       const f = path.join(d, 'leases', `${HOST()}-${o.ownerPid}-${randomHex()}.json`);
-      fs.writeFileSync(f, JSON.stringify({ pid: o.ownerPid, host: HOST(), sandbox: `timed run ${o.run}`, sha: '', build: `timed-run:${o.run}`, time: now / 1000, when: new Date(now).toISOString().slice(0, 19), session: o.session }));
+      fs.writeFileSync(f, JSON.stringify({ pid: o.ownerPid, host: HOST(), sandbox: `timed run ${o.run}`, sha: '', build: `timed-run:${o.run}`, time: now / 1000, when: new Date(now).toISOString().slice(0, 19), session: o.session, ...(o.ownerCreated !== undefined ? { pid_created: o.ownerCreated / 1000 } : {}) }));
       leases.push(f);
     }
     return { sandbox: sb, slots, leases };
@@ -265,7 +268,7 @@ export function linkInto(src: string, slot: string, files: { path: string }[], k
   } catch {
     m = undefined;
   }
-  const boot = o.boot ?? bootedAtMs();
+  const boot = o.boot ?? bootedAtMs() ?? rawBootMs(); // only ever a refill too many
   if (!o.force && m?.fingerprint === fp && m.state === 'ready' && Number(m.filled) * 1000 >= boot && files.every((f) => stillTheBuilds(path.join(src, f.path), path.join(dst, f.path)))) return 'kept';
   if (fs.existsSync(dst)) {
     const trash = path.join(slot, `trash-${Date.now()}-timed`);
@@ -959,6 +962,8 @@ export class TimedRunner {
     x: { buildOf: Map<string, number>; buildDirs: string[]; buildFiles: Map<number, TimedVariant['files']>; saveName: string; runDir: string; contention: string[]; legs: LegSummary[]; poll: number; cache: string },
   ) {
     const owner = (w.owner ?? spawnOwner)();
+    // w7132: its start, so player_slots.py (holder_alive, w4736) tells a pid reused after a power cut from the owner.
+    const ownerCreated = await (w.ownerStarted ?? ((p: number) => processStartTimes([p]).then((m) => m.get(p))))(owner.pid).catch(() => undefined);
     const plan = w.turnPlanMs ?? TURN_PLAN_MS;
     const slotsRoot = w.slotsRoot ?? path.join(this.d.root, 'players');
     let longest = legTimeoutS(o.settings) * 1000;
@@ -996,7 +1001,7 @@ export class TimedRunner {
           // back and skipped for this turn; the others are tried, then the busy ones again, for 5 minutes.
           const busy = new Set<string>();
           for (let waited = 0; ; waited++) {
-            pair = borrowPair(slotsRoot, w.sandboxIds().filter((id) => !busy.has(id)), x.buildDirs.length, { ownerPid: owner.pid, run: o.id, session: o.session });
+            pair = borrowPair(slotsRoot, w.sandboxIds().filter((id) => !busy.has(id)), x.buildDirs.length, { ownerPid: owner.pid, run: o.id, session: o.session, ownerCreated });
             if (pair) {
               const end = this.d.daemonWrites?.(pair.slots);
               try {

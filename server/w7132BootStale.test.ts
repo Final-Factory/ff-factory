@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { BOOT_CLOCK_SLACK_MS, bootedAtMs, lockDeadSinceBoot, pidAlive, pidState } from '../machine/pids.ts';
+import { BOOT_CLOCK_SLACK_MS, bootedAtMs, initBootAnchor, lockDeadSinceBoot, pidAlive, pidState, resetBootAnchor } from '../machine/pids.ts';
 import { borrowPair, foreignTicket, launchCheck, layOut, linkInto, refillSlot, slotFree } from '../machine/timedRunner.ts';
 import { benchQueueDir, queueTickets } from '../machine/benchQueue.ts';
 import { benchLockDir } from '../machine/benchLock.ts';
@@ -60,7 +60,8 @@ test('w7132: with the system\'s own pid check, a lease from just before boot who
   if (pidState(foreign) !== 'foreign') return t.skip(`pid ${foreign} answers ${pidState(foreign)} here (running as root?)`);
   const root = path.join(tmpDir('w7132real-', t), 'players');
   // The real boot, seen a minute after it (a machine up longer than 12 h has expired such a lease by its age anyway).
-  const boot = bootedAtMs();
+  t.after(resetBootAnchor);
+  const boot = initBootAnchor(undefined);
   const now = boot + 60_000;
   lease(root, 'slot1-0', foreign, boot - 36_000);
   assert.equal(pidAlive(foreign), true, 'EPERM still means a process with that pid runs');
@@ -151,4 +152,39 @@ test('w7132: a slot that fails the launch check (zeroed by a power cut) is laid 
   // a refill that cannot mend it (the build itself is wrong) still refuses
   const bad = { ...w.v, pieces: w.v.pieces.map((p) => ({ ...p, sha256: '0'.repeat(64) })) };
   assert.ok(await launchCheck(bad, dir, async () => {}));
+});
+
+test('w7132 review: the boot is the earliest seen in this boot, so a clock set forward frees no live lock; a restart keeps it, a reboot starts again', (t) => {
+  t.after(resetBootAnchor);
+  const file = path.join(tmpDir('w7132anchor-', t), 'daemon', 'boot-anchor.json');
+  resetBootAnchor();
+  assert.equal(bootedAtMs(), undefined, 'no anchor in this process: the rule is off');
+  const root = path.join(tmpDir('w7132anchorslots-', t), 'players');
+  lease(root, 'slot1-0', 1, Date.now() - 3600_000);
+  assert.equal(slotFree(path.join(root, 'slot1-0'), pidAlive), pidState(1) === 'gone', 'without an anchor a lease whose pid answers holds');
+  // the daemon starts 2 minutes after the boot
+  assert.equal(initBootAnchor(file, BOOT + 120_000, 120), BOOT);
+  const writtenMs = BOOT + 30 * 60_000; // a live lease written half an hour in
+  // the wall clock is set 2 h forward at uptime 40 min: the raw boot reads 2 h later, the anchor does not move
+  const after = { now: BOOT + 40 * 60_000 + 2 * 3600_000, up: 40 * 60 };
+  assert.equal(bootedAtMs(after.now, after.up), BOOT);
+  assert.equal(lockDeadSinceBoot(writtenMs, 4242, bootedAtMs(after.now, after.up), () => true), false, 'still live');
+  assert.equal(lockDeadSinceBoot(writtenMs, 4242, after.now - after.up * 1000, () => true), true, 'what the raw boot would have said');
+  // a restarted daemon (a deploy) after the step reads the anchor back
+  resetBootAnchor();
+  assert.equal(initBootAnchor(file, after.now + 60_000, after.up + 60), BOOT);
+  // a clock set back moves it earlier at once
+  assert.equal(bootedAtMs(BOOT + 50 * 60_000 - 3600_000, 50 * 60), BOOT - 3600_000);
+  // after a reboot (the uptime is less than the one saved) it starts again
+  resetBootAnchor();
+  const reboot = BOOT + 5 * 3600_000;
+  assert.equal(initBootAnchor(file, reboot + 90_000, 90), reboot);
+});
+
+test('w7132 review: a borrowed lease records its owner\'s start as pid_created, so player_slots.py tells a reused pid from it', (t) => {
+  const root = path.join(tmpDir('w7132created-', t), 'players');
+  const p = borrowPair(root, ['slot1'], 1, { ownerPid: 4242, run: 'tr_e', session: 's', ownerCreated: 1_764_455_305_250 }, () => false, Date.now(), undefined)!;
+  assert.equal(JSON.parse(fs.readFileSync(p.leases[0], 'utf8')).pid_created, 1_764_455_305.25, 'epoch seconds, as process_created');
+  const q = borrowPair(root, ['slot2'], 1, { ownerPid: 4242, run: 'tr_f', session: 's' }, () => false, Date.now(), undefined)!;
+  assert.equal('pid_created' in JSON.parse(fs.readFileSync(q.leases[0], 'utf8')), false, 'unknown: left out, as before');
 });

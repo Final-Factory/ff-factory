@@ -2278,9 +2278,12 @@ fewest agent slots. On a worker computer the daemon (`machine/timedRunner.ts` `w
   sandbox's next launch.
 - **A power cut leaves nothing that holds a slot or the bench** (w7132, lothlaptop 2026-11-29: four leases from runs a power
   cut killed held slot1 for 12 h, two of their pids answering EPERM after the reboot). A lease, a bench ticket or a long run's
-  record of this host written before its last boot (`os.uptime`, the clock the daemon's hello sends as `bootedAt`) is dead
-  (`lockDeadSinceBoot` in machine/pids.ts): every holder ended with the boot, so a pid that answers now is another
-  process's. EPERM still means a process with that pid runs (Windows: OpenProcess refused access; macOS and Linux: another
+  record of this host written before its last boot is dead (`lockDeadSinceBoot` in machine/pids.ts): every holder ended
+  with the boot, so a pid that answers now is another process's. The boot is the earliest `wall clock - os.uptime` seen
+  in this boot (`bootedAtMs`), kept in `<root>/daemon/boot-anchor.json` across daemon restarts and sampled each minute:
+  a wall clock set forward moves `os.uptime`'s boot later by the step, and would make a live lock read as older than the
+  boot. A process with no anchor (anything but the daemon) keeps the old answer. The run's leases also carry its owner's
+  start as `pid_created`, so the game repo's `player_slots.py` (w4736) tells a reused pid from the owner too. EPERM still means a process with that pid runs (Windows: OpenProcess refused access; macOS and Linux: another
   user's), so it counts for a lock written after the boot. Only one written within 10 minutes before the boot (a clock
   stepped forward since) is kept, and only while its pid runs as one the daemon may signal. A slot's earlier fill is kept
   only when it finished after the boot and its files are still the build folder's (the same file, or a copy written after
