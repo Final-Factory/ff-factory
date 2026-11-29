@@ -34,6 +34,12 @@ export interface MoveRunner {
 export class JobRunning extends Error {}
 
 export interface MoveOps {
+  /**
+   * Before anything is copied: rejects when the start of `from` could not be pointed at `to` and back (Windows: the task
+   * list unreadable, not exactly one task starting `from`, or one starting `to` already; Linux and macOS: the unit file or
+   * plist unreadable, not naming `from`, or not XML), so a move never begins that its own put-back could not undo.
+   */
+  check(r: MoveRunner, from: string, to: string): Promise<void>;
   /** Copies the runner's folder to `to` (not its job, log or temp folders), with its paths in .env pointed at `to`. */
   copy(r: MoveRunner, to: string): Promise<void>;
   /** Removes a copy that was never started (and its half-made copy beside ffu-runners). */
@@ -50,8 +56,9 @@ export interface MoveOps {
   /** Starts the runner from what starts it (now pointing at the new or, in recovery, the old folder). */
   start(r: MoveRunner, root: string): Promise<string>;
   /**
-   * Windows: points the one Startup file named after the task (what starts the runner at logon; the task itself has no
-   * logon trigger) at `to` when it still starts `from`, the original kept; answers its path, or undefined.
+   * Windows: points the one Startup file that starts `from` (the one named after the task, else the one Startup file
+   * naming `from`: what starts the runner at logon, the task itself has no logon trigger) at `to`, the original kept;
+   * answers its path, or undefined when none starts `from`.
    */
   swapOldStart?(r: MoveRunner, from: string, to: string): Promise<string | undefined>;
 }
@@ -59,7 +66,7 @@ export interface MoveOps {
 /** The top-level folders of a runner that are not copied: its job folder, its logs and its temp folder. */
 export const NOT_COPIED = new Set(['_work', '_diag', '_tmp']);
 /** A runner's registration files: removed from a put-back copy kept for a look, so nothing can run a second listener from it. */
-export const REGISTRATION_FILES = ['.runner', '.credentials', '.credentials_rsaparams'];
+export const REGISTRATION_FILES = ['.runner', '.credentials', '.credentials_rsaparams', '.runner_migrated', '.credentials_migrated'];
 
 const winPath = /^[a-z]:\\[A-Za-z0-9 _.\\-]+$/i;
 const posixPath = /^\/[A-Za-z0-9 _.\/-]+$/;
@@ -89,17 +96,35 @@ export function namesRoot(text: string, root: string, platform: PlacePlatform): 
 }
 
 const psFind = [
-  `$tasks = @(Get-ScheduledTask -ErrorAction Stop)`,
+  // one task this account cannot read does not fail the list; an empty list does
+  `$tasks = @(Get-ScheduledTask -ErrorAction SilentlyContinue -ErrorVariable fe)`,
+  `if (-not $tasks.Count) { [Console]::Error.Write("no scheduled tasks could be read: $fe"); exit 3 }`,
   `$starts = { param($dir) $re = '(?<![\\w.-])' + [regex]::Escape($dir) + '(?![\\w.-])'; @($tasks | Where-Object { (($_.Actions | ForEach-Object { "$($_.Execute) $($_.Arguments) $($_.WorkingDirectory)" }) -join ' ') -match $re }) }`,
 ];
 
-/**
- * A PowerShell script that points the scheduled task starting `from` at `to` (none starts `from` and one starts `to`:
- * done already); it prints the task's name. Its time limit is set to none: schtasks' 72 hours would end a listener.
- */
-export function winRepointScript(from: string, to: string): string {
+/** A PowerShell script that fails (exit 3) unless exactly one scheduled task starts `from` and none starts `to`. */
+export function winCheckScript(from: string, to: string): string {
   const f = checkWin(from);
   const t = checkWin(to);
+  return [
+    `$from = '${f}'; $to = '${t}'`,
+    ...psFind,
+    `$t = & $starts $from`,
+    `if ($t.Count -ne 1) { [Console]::Error.Write("$($t.Count) scheduled tasks start $from"); exit 3 }`,
+    `if ((& $starts $to).Count) { [Console]::Error.Write("a scheduled task starts $to already"); exit 3 }`,
+  ].join('\n');
+}
+
+/**
+ * A PowerShell script that points the scheduled task starting `from` at `to` (none starts `from` and one starts `to`:
+ * done already); it prints the task's name. The task as it was is exported to `keepDir` first (once). Its time limit is
+ * set to none (schtasks' 72 hours would end a listener) and its priority to 4 (Normal, as the installer registers it
+ * now; schtasks' 7 runs the listener BelowNormal, w6163).
+ */
+export function winRepointScript(from: string, to: string, keepDir: string): string {
+  const f = checkWin(from);
+  const t = checkWin(to);
+  const k = checkWin(keepDir);
   return [
     `$from = '${f}'; $to = '${t}'`,
     ...psFind,
@@ -107,6 +132,8 @@ export function winRepointScript(from: string, to: string): string {
     `if ($t.Count -eq 0) { $d = & $starts $to; if ($d.Count -eq 1) { [Console]::Out.Write($d[0].TaskName); exit 0 } }`,
     `if ($t.Count -ne 1) { [Console]::Error.Write("$($t.Count) scheduled tasks start $from"); exit 3 }`,
     `$t = $t[0]`,
+    `$x = Join-Path '${k}' ($t.TaskName + '.task.xml')`,
+    `if (-not (Test-Path -LiteralPath $x)) { Export-ScheduledTask -TaskName $t.TaskName -TaskPath $t.TaskPath -ErrorAction Stop | Set-Content -LiteralPath $x -Encoding Unicode -ErrorAction Stop }`,
     `$re = '(?<![\\w.-])' + [regex]::Escape($from) + '(?![\\w.-])'`,
     // the task's own action objects changed in place (keeps the action's every other property)
     `foreach ($a in $t.Actions) {`,
@@ -115,6 +142,7 @@ export function winRepointScript(from: string, to: string): string {
     `  if ($a.WorkingDirectory) { $a.WorkingDirectory = [regex]::Replace($a.WorkingDirectory, $re, $to, 'IgnoreCase') }`,
     `}`,
     `$t.Settings.ExecutionTimeLimit = 'PT0S'`,
+    `$t.Settings.Priority = 4`,
     `Set-ScheduledTask -InputObject $t -ErrorAction Stop | Out-Null`,
     `[Console]::Out.Write($t.TaskName)`,
   ].join('\n');
@@ -141,8 +169,10 @@ export function winStartScript(root: string): string {
 }
 
 /**
- * A PowerShell script that points the user's Startup\<task>.cmd at `to` when it starts `from` (the task found as the one
- * starting `to`), the original kept in `keepDir`; it prints the file's path, or nothing.
+ * A PowerShell script that points the user's Startup file that starts `from` at `to` (Startup\<task>.cmd, the task found
+ * as the one starting `to`; else the one .cmd there naming `from`), the original kept in `keepDir`, the new text written
+ * beside and moved over it (a power cut leaves the old file or the new one, never half of one). It prints the file's path,
+ * or '-' when no Startup file starts `from`.
  */
 export function winSwapStartupScript(from: string, to: string, keepDir: string, startupDir?: string): string {
   const f = checkWin(from);
@@ -153,27 +183,49 @@ export function winSwapStartupScript(from: string, to: string, keepDir: string, 
   return [
     `$from = '${f}'; $to = '${t}'`,
     ...psFind,
-    `$t = & $starts $to`,
-    `if ($t.Count -ne 1 -or $t[0].TaskName -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$') { exit 0 }`,
-    `$f = Join-Path (${dir}) ($t[0].TaskName + '.cmd')`,
-    `if (-not (Test-Path -LiteralPath $f -PathType Leaf)) { exit 0 }`,
-    `$s = [IO.File]::ReadAllText($f)`,
     `$re = '(?<![\\w.-])' + [regex]::Escape($from) + '(?![\\w.-])'`,
-    `if ($s -notmatch $re) { exit 0 }`,
-    `$k = Join-Path '${k}' ($t[0].TaskName + '.cmd.orig')`,
+    `$t = & $starts $to`,
+    `$f = $null`,
+    `if ($t.Count -eq 1 -and $t[0].TaskName -match '^[A-Za-z0-9][A-Za-z0-9._-]*$') { $f = Join-Path (${dir}) ($t[0].TaskName + '.cmd') }`,
+    `if (-not $f -or -not (Test-Path -LiteralPath $f -PathType Leaf) -or [IO.File]::ReadAllText($f) -notmatch $re) {`,
+    `  $c = @(Get-ChildItem -LiteralPath (${dir}) -Filter *.cmd -File -ErrorAction SilentlyContinue | Where-Object { [IO.File]::ReadAllText($_.FullName) -match $re })`,
+    `  if ($c.Count -ne 1) { [Console]::Out.Write('-'); exit 0 }`,
+    `  $f = $c[0].FullName`,
+    `}`,
+    `$s = [IO.File]::ReadAllText($f)`,
+    `$k = Join-Path '${k}' ((Split-Path -Leaf $f) + '.orig')`,
     `if (-not (Test-Path -LiteralPath $k)) { [IO.File]::WriteAllText($k, $s, [Text.Encoding]::ASCII) }`,
-    `[IO.File]::WriteAllText($f, [regex]::Replace($s, $re, $to, 'IgnoreCase'), [Text.Encoding]::ASCII)`,
+    `[IO.File]::WriteAllText($f + '.ff-tmp', [regex]::Replace($s, $re, $to, 'IgnoreCase'), [Text.Encoding]::ASCII)`,
+    `Move-Item -LiteralPath ($f + '.ff-tmp') -Destination $f -Force -ErrorAction Stop`,
     `[Console]::Out.Write($f)`,
   ].join('\n');
 }
 
-/** The Windows stop: refused (exit 6) while a Runner.Worker runs under the listener, else TerminateProcess with exit code 0. */
-export function winStopScript(pid: number): string {
-  const end = winRelaunchScript(pid, 0);
+/** The listener log's job words (runnerUnits.ts IDLE and BUSY, after the line's [time level source] head). */
+const PS_IDLE = `'\\] (WRITE LINE: .*: Job .* completed with result: |WRITE LINE: .*: Listening for Jobs|Skipping message Job\\.|finish job request for job )'`;
+const PS_BUSY = `'\\] (Acknowledging runner request ''|Job request .* received\\.|WRITE LINE: .*: Running job: |Worker finished for job )'`;
+
+/**
+ * The Windows stop: TerminateProcess with exit code 0 (run-helper.cmd then stops), refused (exit 6, FFW-JOB-RUNNING) while
+ * a Runner.Worker runs under the listener, its newest log's latest job word is not idle, or either cannot be read. The
+ * helper is compiled first, so the checks run just before the end, a few milliseconds from it, not seconds.
+ */
+export function winStopScript(pid: number, root: string): string {
+  const r = checkWin(root);
+  const lines = winRelaunchScript(pid, 0).split('\n');
+  const compiled = lines.indexOf(`'@`) + 1;
+  if (compiled <= 0) throw new Error('the relaunch helper has changed shape');
+  const refuse = (why: string) => `{ [Console]::Error.Write('FFW-JOB-RUNNING: ${why}'); exit 6 }`;
   return [
-    `$w = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=${pid}" -ErrorAction Stop | Where-Object { $_.Name -eq 'Runner.Worker.exe' })`,
-    `if ($w.Count) { [Console]::Error.Write('FFW-JOB-RUNNING'); exit 6 }`,
-    end,
+    ...lines.slice(0, compiled),
+    `try { $w = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=${pid}" -ErrorAction Stop | Where-Object { $_.Name -eq 'Runner.Worker.exe' }) } catch ${refuse('its worker processes could not be read')}`,
+    `if ($w.Count) ${refuse('a Runner.Worker runs under it')}`,
+    `$log = Get-ChildItem -LiteralPath '${r}\\_diag' -Filter 'Runner_*.log' -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTimeUtc | Select-Object -Last 1`,
+    `if (-not $log) ${refuse('its log could not be read')}`,
+    `$word = $null`,
+    `try { $a = [string[]](Get-Content -LiteralPath $log.FullName -Tail 400 -ErrorAction Stop); [Array]::Reverse($a); foreach ($l in $a) { if ($l -match ${PS_IDLE}) { $word = 'idle'; break }; if ($l -match ${PS_BUSY}) { $word = 'busy'; break } } } catch ${refuse('its log could not be read')}`,
+    `if ($word -eq 'busy') ${refuse('its log says it took a job')}`,
+    ...lines.slice(compiled),
   ].join('\n');
 }
 
@@ -250,7 +302,13 @@ export function moveOps(o: MoveOpsInput): MoveOps {
       await fs.promises.rm(`${to}.part`, { recursive: true, force: true }).catch(() => undefined);
       throw e;
     }
-    for (const d of o.dirsFor?.(to) ?? []) fs.mkdirSync(d, { recursive: true });
+    try {
+      for (const d of o.dirsFor?.(to) ?? []) fs.mkdirSync(d, { recursive: true });
+    } catch (e) {
+      // a copy with its registration is never left in ffu-runners by a copy that failed
+      await fs.promises.rm(to, { recursive: true, force: true }).catch(() => undefined);
+      throw e;
+    }
   };
   const discard = async (to: string) => {
     await fs.promises.rm(staged(to), { recursive: true, force: true });
@@ -273,25 +331,45 @@ export function moveOps(o: MoveOpsInput): MoveOps {
     fs.writeFileSync(t, next);
     fs.renameSync(t, file);
   };
-  // Linux and macOS: a stop refused while a Runner.Worker of the folder runs (pgrep exits 1 when none does)
+  // Linux and macOS: a stop refused while a Runner.Worker of the folder runs, or when the process list cannot be read (ps,
+  // not pgrep: BSD's -a means ancestors and prints no command line, and pgrep's "none" is an exit code)
   const posixJobCheck = async (root: string) => {
-    const out = await o.exec('pgrep', ['-af', 'Runner.Worker']).catch(() => '');
-    if (out.split('\n').some((l) => l.includes(`${root}/`))) throw new JobRunning(`a job runs under ${root}`);
+    const out = await o.exec('ps', o.platform === 'darwin' ? ['-axo', 'pid=,command='] : ['-eo', 'pid=,args=']).catch((e: Error) => {
+      throw new JobRunning(`the process list could not be read (${e.message})`);
+    });
+    if (out.split('\n').some((l) => /Runner\.Worker/.test(l) && l.includes(`${root}/`))) throw new JobRunning(`a job runs under ${root}`);
+  };
+  // Linux and macOS: the unit file or plist read, naming `from` (or done: naming `to`), XML on macOS
+  const posixCheck = (r: MoveRunner, from: string) => {
+    const f = r.unitFile;
+    if (!f) throw new Error('no unit file or plist starts it');
+    const text = fs.readFileSync(f, 'utf8');
+    if (o.platform === 'darwin' && !/^\s*<\?xml/.test(text)) throw new Error(`${f} is not an XML plist`);
+    if (!namesRoot(text, from, o.platform)) throw new Error(`${f} does not name ${from}`);
   };
   if (o.platform === 'win32') {
     return {
       copy,
       discard,
       keepFailed,
-      repoint: async (_r, from, to) => `scheduled task ${(await ps(winRepointScript(from, to))).trim()}`,
-      stop: async (_r, pid) => {
+      check: async (_r, from, to) => void (await ps(winCheckScript(from, to))),
+      repoint: async (_r, from, to) => {
+        fs.mkdirSync(keep, { recursive: true });
+        return `scheduled task ${(await ps(winRepointScript(from, to, checkWin(keep)))).trim()}`;
+      },
+      stop: async (r, pid) => {
         if (pid === undefined) return;
-        await ps(winStopScript(pid)).catch((e: Error) => {
-          throw /FFW-JOB-RUNNING/.test(String(e.message)) ? new JobRunning(`a job runs under listener pid ${pid}`) : e;
+        await ps(winStopScript(pid, r.root)).catch((e: Error) => {
+          const m = /FFW-JOB-RUNNING:? ?([^\r\n]*)/.exec(String(e.message));
+          throw m ? new JobRunning(`listener pid ${pid}: ${m[1] || 'a job runs under it'}`) : e;
         });
       },
       start: async (_r, root) => (await ps(winStartScript(root))).trim() || 'started',
-      swapOldStart: async (_r, from, to) => (await ps(winSwapStartupScript(from, to, checkWin(keep)))).trim() || undefined,
+      swapOldStart: async (_r, from, to) => {
+        fs.mkdirSync(keep, { recursive: true });
+        const f = (await ps(winSwapStartupScript(from, to, checkWin(keep)))).trim();
+        return f && f !== '-' ? f : undefined;
+      },
     };
   }
   if (o.platform === 'linux') {
@@ -300,6 +378,7 @@ export function moveOps(o: MoveOpsInput): MoveOps {
       copy,
       discard,
       keepFailed,
+      check: async (r, from) => posixCheck(r, from),
       repoint: async (r, from, to) => {
         const f = r.unitFile!;
         keepOrig(f);
@@ -322,6 +401,7 @@ export function moveOps(o: MoveOpsInput): MoveOps {
     copy,
     discard,
     keepFailed,
+    check: async (r, from) => posixCheck(r, from),
     repoint: async (r, from, to) => {
       const f = r.unitFile!;
       if (!/^\s*<\?xml/.test(fs.readFileSync(f, 'utf8'))) throw new Error(`${f} is not an XML plist`);
@@ -334,6 +414,9 @@ export function moveOps(o: MoveOpsInput): MoveOps {
       await o.exec('launchctl', ['bootout', job(r)]).catch(() => undefined);
     },
     start: async (r) => {
+      // called only when neither folder listens: a job still loaded from the plist as it was is booted out first, so the
+      // bootstrap loads the plist as it is now (a kickstart would restart the old definition)
+      await o.exec('launchctl', ['bootout', job(r)]).catch(() => undefined);
       let last: unknown;
       for (let i = 0; i < 5; i++) {
         try {

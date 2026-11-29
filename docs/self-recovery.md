@@ -427,28 +427,38 @@ unknown, or an unreadable `daemon.json`) is stage 1, `"move"` re-makes the runne
 `machine/runnerMove.ts`):
 
 1. Only while idle: a listener for the folder is running, is not busy, has no worker under it, is not suspended by a bench
-   turn or the load gate, and its log is not mid-job; no load-gate hold and no runner-env restart of it under way; never
+   turn or the load gate, and its log reads and is not mid-job; no load-gate hold and no runner-env restart of it under way; never
    an operations runner, a Windows service, a folder with characters outside a plain path, or a `.runner` with an
    absolute work folder. A busy runner is said once (`busy: moved once it is idle, never mid-job`) and looked at again
-   10 minutes later.
+   10 minutes later. Its start must be one the put-back can point back: Windows the task list read, exactly one task
+   starting the folder and none the target; Linux and macOS the unit file or plist naming the folder (XML on macOS).
+   Otherwise it is said once and not moved.
 2. The folder is copied to `<root>/ffu-runners/<registered name>` (in `<root>/tmp/runner-place/` first, then renamed in;
-   a copy that fails is removed), without `_work`, `_diag` and `_tmp`. The registration goes with it (`.runner`,
+   a copy that fails is removed and tried again 30 minutes later), without `_work`, `_diag` and `_tmp`. The registration goes with it (`.runner`,
    `.credentials`, and on Windows `.credentials_rsaparams`, which DPAPI protects for the user, not the folder), so no
    registration token is needed and GitHub keeps one runner of that name. `.env` paths naming the old folder name the
    new one; on Windows its temp settings become the new folder's `_tmp`, made after the rename.
 3. What starts it is pointed at the copy: Windows its scheduled task's action (`Set-ScheduledTask`; exactly one task may
-   start the folder; its time limit set to none, where schtasks' default of 72 hours would end the listener), Linux its
+   start the folder; the task as it was exported to `<root>/tmp/runner-place/<task>.task.xml` first; its time limit set
+   to none, where schtasks' default of 72 hours would end the listener, and its priority to 4, Normal, as ffu's installer
+   registers it now, where schtasks' 7 runs it BelowNormal, w6163), Linux its
    systemd user unit file (original kept in `<root>/tmp/runner-place/`) and `daemon-reload`, macOS its LaunchAgent plist
    (XML only; original kept). Each is a no-op when it already points there.
-4. A fresh look; then the stop checks once more, itself, that no `Runner.Worker` runs under the listener, just before it
-   ends it. A job found by either points the start back and removes the copy (moved at a later idle look).
+4. A fresh look (a hold or a restart of its own that came meanwhile counts as a job); then the stop checks once more,
+   itself, just before it ends it: no `Runner.Worker` under the listener (Linux and macOS: in `ps`), and on Windows its
+   newest log's latest job word not busy, the helper compiled first so the checks run milliseconds before the end. A
+   check that cannot read counts as a job. A job found points the start back and removes the copy, unless the copy is
+   listening already (then it is checked as in 6); it is tried again 30 minutes later, moved once idle.
 5. The old listener is ended: Windows `TerminateProcess` with exit code 0 (run-helper.cmd then stops, where 2 relaunches),
-   Linux `systemctl --user stop`, macOS `launchctl bootout`. Then the copy is started (the task, the unit, `bootstrap`).
+   Linux `systemctl --user stop`, macOS `launchctl bootout`. Then the copy is started (the task, the unit, `bootout` of
+   what is loaded and `bootstrap`).
    A task still running is waited for 30 s and never stopped.
 6. It counts as moved once it has listened for 6 minutes without a break (past a session conflict's 4 minutes) with the
-   old folder not running. Then, on Windows, the one `Startup\<task>.cmd` that still starts the old folder is pointed at
-   the new one (the original kept in `<root>/tmp/runner-place/`): the installers' task is a one-shot dated 2030 with no
-   logon trigger, so that file is what starts the runner at logon. Line: `runner units: <name> (<old>): is re-made in
+   old folder not running, looked at once more just before it finishes (a reboot meanwhile). Then, on Windows, the
+   Startup file that still starts the old folder (`Startup\<task>.cmd`, else the one `.cmd` there naming it) is pointed at
+   the new one, written beside and moved over it, the original kept in `<root>/tmp/runner-place/`: the installers' task
+   is a one-shot dated 2030 with no logon trigger, so that file is what starts the runner at logon. None found is said in
+   the line. Line: `runner units: <name> (<old>): is re-made in
    <new> and has listened there for 6 min (...)`.
 
 The move writes nothing in the old folder and deletes nothing there: its delete is a person's (BEAST's went to the ops
@@ -459,7 +469,9 @@ that died mid-move whose copy is not listening, puts it back, a step per look un
 while idle (`being put back: its copy ... runs a job: ended once it is idle, never mid-job`), the start pointed back,
 the old folder started and seen listening, the copy moved to `<root>/tmp/runner-place/<name>.failed-<time>` with its
 registration files removed. That runner is then not moved again by this (`failed before ...: not tried again by this`).
-A daemon that died after the repoint, before the stop, with the old listener running, undoes the move instead. Switched
+A daemon that died after the repoint, before the stop, with the old listener running, undoes the move instead. A moved
+runner that no listener runs for, in either folder, at two looks in a row (a logon start that ran before its drive was
+attached) is started from its copy (`no listener ran for it at two looks in a row: started there`). Switched
 on only with lothsahn's go: BEAST first ("Go on BEAST"). Tests: `server/w7019RunnerMove.test.ts`.
 
 ### Unity's licensing client after a /tmp clean-up (w6902)

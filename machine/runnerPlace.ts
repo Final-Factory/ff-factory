@@ -112,6 +112,8 @@ export interface MoveEntry {
   why?: string;
   /** What starts it, as the last step said ("scheduled task ffu-runner"). */
   how?: string;
+  /** done: looks in a row at which neither folder listened (two start the copy again). */
+  down?: number;
 }
 
 export interface PlaceState {
@@ -119,6 +121,8 @@ export interface PlaceState {
 }
 
 /** How long a started copy has to be up and listening (past a session conflict's 4 minutes) before it counts as moved. */
+/** How long a runner whose move was undone for a job, or whose copy failed, is left before it is tried again. */
+export const RETRY_MS = 30 * 60_000;
 export const VERIFY_MS = 6 * 60_000;
 /** How long the old listener has to end in after it was told to. */
 export const STOP_MS = 90_000;
@@ -175,6 +179,8 @@ export class RunnerPlace {
   private ticking = false;
   private said = new Set<string>();
   private last: PlaceFinding[] = [];
+  /** Runner folders (lower case) not tried again before this time: a move undone for a job, a copy that failed. */
+  private retryAt = new Map<string, number>();
 
   constructor(d: RunnerPlaceDeps) {
     this.d = d;
@@ -251,7 +257,9 @@ export class RunnerPlace {
     const p = this.d.platform;
     const l = c.listeners.find((x) => same(x.root, root, p));
     if (!l || l.busy || c.workers.some((w) => same(w.root, root, p)) || mv.paused().has(l.pid)) return undefined;
-    return busySince(mv.diag(root)) === undefined ? { pid: l.pid } : undefined;
+    // a log that cannot be read is not idle
+    const tail = mv.diag(root);
+    return tail !== undefined && busySince(tail) === undefined ? { pid: l.pid } : undefined;
   }
 
   private listening(c: RunnerCensus, root: string) {
@@ -290,6 +298,8 @@ export class RunnerPlace {
       return false;
     }
     if (had) return false;
+    const later = this.retryAt.get(norm(r.root).toLowerCase());
+    if (later !== undefined && mv.now() < later) return false;
     if (mv.opsRunner(r.root)) return this.skip(r, 'ops', 'an operations runner: not moved');
     if (p === 'win32' && fs.existsSync(path.join(r.root, '.service'))) return this.skip(r, 'service', 'runs as a Windows service: not moved by this');
     try {
@@ -306,13 +316,23 @@ export class RunnerPlace {
     const c = await mv.census();
     const l = this.idle(mv, c, r.root);
     if (!l) return this.skip(r, 'busy', this.listening(c, r.root) ? 'busy: moved once it is idle, never mid-job' : 'its listener is not running: moved once it runs idle');
+    try {
+      // what its put-back would need, checked before anything is made
+      await mv.ops.check(r, r.root, to);
+    } catch (err) {
+      return this.skip(r, 'check', `its start cannot be pointed at ${to} and back (${(err as Error).message}): not moved by this`);
+    }
     const e: MoveEntry = { name: r.name, from: r.root, to, ...(r.unitFile ? { unitFile: r.unitFile } : {}), phase: 'copying', at: mv.now() };
     this.save(mv, s, e, 'copying');
     try {
       await mv.ops.copy(r, to);
     } catch (err) {
-      this.save(mv, s, e, 'failed', `copying it failed: ${(err as Error).message}`);
-      this.say(e, `copying it to ${to} failed: ${(err as Error).message}; left running where it is, not tried again by this`);
+      // nothing was changed but the copy, which the copy removes itself: tried again later
+      await mv.ops.discard(to).catch(() => undefined);
+      s.moves = s.moves.filter((x) => x !== e);
+      mv.writeState(s);
+      this.retryAt.set(norm(r.root).toLowerCase(), mv.now() + RETRY_MS);
+      this.say(e, `copying it to ${to} failed: ${(err as Error).message}; left running where it is, tried again in ${RETRY_MS / 60_000} min`);
       return true;
     }
     this.save(mv, s, e, 'repointed');
@@ -323,7 +343,8 @@ export class RunnerPlace {
       await this.putBack(mv, s, e, `pointing its start at ${to} failed: ${(err as Error).message}`);
       return true;
     }
-    // a fresh look just before the stop: the copy took a while, and a job may have come
+    // a fresh look just before the stop: the copy took a while, and a job, a hold or a restart of its own may have come
+    if (mv.held(r.root) || mv.restarting(r.root)) return this.undo(mv, s, e, 'a load-gate hold or a restart of its own came while it was copied');
     const again = this.idle(mv, await mv.census(), r.root);
     if (!again || again.pid !== l.pid) return this.undo(mv, s, e, 'it took a job while it was copied');
     this.save(mv, s, e, 'stopping');
@@ -354,6 +375,14 @@ export class RunnerPlace {
 
   /** Nothing was ended yet: its start points back at the old folder and the copy goes; moved at a later idle look. */
   private async undo(mv: PlaceMove, s: PlaceState, e: MoveEntry, why: string): Promise<true> {
+    if (this.listening(await mv.census(), e.to)) {
+      // something started the copy after its start was pointed at it (a unit restart): it is never deleted under a listener
+      this.say(e, `${why}, but its copy in ${e.to} is listening: checking it stays up instead of undoing it`);
+      this.save(mv, s, e, 'started');
+      await this.verify(mv, s, e);
+      return true;
+    }
+    this.retryAt.set(norm(e.from).toLowerCase(), mv.now() + RETRY_MS);
     try {
       await mv.ops.repoint(this.oldRunner(e), e.to, e.from);
     } catch (err) {
@@ -366,7 +395,7 @@ export class RunnerPlace {
     );
     s.moves = s.moves.filter((x) => x !== e);
     mv.writeState(s);
-    this.say(e, `${why}: its start points at ${e.from} again and ${gone}; moved once it is idle (never mid-job)`);
+    this.say(e, `${why}: its start points at ${e.from} again and ${gone}; tried again in ${RETRY_MS / 60_000} min, moved once it is idle (never mid-job)`);
     return true;
   }
 
@@ -408,6 +437,13 @@ export class RunnerPlace {
 
   /** A verified copy: its Startup file (Windows) pointed at it, then done. A failure is tried again at the next look. */
   private async finish(mv: PlaceMove, s: PlaceState, e: MoveEntry) {
+    // a reboot between the check and this (the Startup file still starting the old folder): looked at again first
+    const c = await mv.census();
+    if (this.listening(c, e.from)) return this.putBack(mv, s, e, `a listener runs in ${e.from} again`);
+    if (!this.listening(c, e.to)) {
+      this.save(mv, s, e, 'started');
+      return this.verify(mv, s, e);
+    }
     let swapped: string | undefined;
     try {
       swapped = await mv.ops.swapOldStart?.(this.newRunner(e), e.from, e.to);
@@ -416,7 +452,12 @@ export class RunnerPlace {
       return;
     }
     this.save(mv, s, e, 'done');
-    this.say(e, `is re-made in ${e.to} and has listened there for ${VERIFY_MS / 60_000} min (${e.how ?? 'started'})${swapped ? `; ${swapped} now starts it there at logon (the original kept in ${path.join(this.d.workerRoot!, 'tmp', 'runner-place')})` : ''}; the old folder is left for its own delete`);
+    const logon = swapped
+      ? `; ${swapped} now starts it there at logon (the original kept in ${path.join(this.d.workerRoot!, 'tmp', 'runner-place')})`
+      : mv.ops.swapOldStart
+        ? '; no Startup file of this account starts the old folder, so nothing was changed for logon'
+        : '';
+    this.say(e, `is re-made in ${e.to} and has listened there for ${VERIFY_MS / 60_000} min (${e.how ?? 'started'})${logon}; the old folder is left for its own delete`);
   }
 
   /**
@@ -463,12 +504,42 @@ export class RunnerPlace {
     this.say(e, `${e.why}: put back, listening in ${e.from} again${kept}; not moved again by this`);
   }
 
+  /**
+   * A moved runner whose listener runs in neither folder at two looks in a row (its logon start ran before its drive was
+   * there, say) is started again from its copy; one listening, or a copy gone, resets the count.
+   */
+  private async keepUp(mv: PlaceMove, s: PlaceState, e: MoveEntry) {
+    const c = await mv.census();
+    if (this.listening(c, e.to) || this.listening(c, e.from) || !(this.d.exists ?? fs.existsSync)(e.to)) {
+      if (e.down) {
+        delete e.down;
+        mv.writeState(s);
+      }
+      return;
+    }
+    e.down = (e.down ?? 0) + 1;
+    mv.writeState(s);
+    if (e.down < 2) return;
+    delete e.down;
+    mv.writeState(s);
+    try {
+      const how = await mv.ops.start(this.newRunner(e), e.to);
+      this.say(e, `re-made in ${e.to}, and no listener ran for it at two looks in a row: started there (${how})`);
+    } catch (err) {
+      this.sayOnce(`keepup/${e.from}/${(err as Error).message}`, `runner units: ${e.name} (${e.from}): re-made in ${e.to}, no listener runs for it, and starting it failed: ${(err as Error).message}; tried again at later looks (w7019)`);
+    }
+  }
+
   /** At every look, whatever the mode: a move under way (a daemon that died in one, a put-back not over) is carried on. */
   private async advance(mv: PlaceMove): Promise<boolean> {
     const s = this.state(mv);
     let open = false;
     for (const e of [...s.moves]) {
-      if (e.phase === 'done' || e.phase === 'failed') continue;
+      if (e.phase === 'done') {
+        await this.keepUp(mv, s, e);
+        continue;
+      }
+      if (e.phase === 'failed') continue;
       open = true;
       if (e.phase === 'putback') {
         await this.putBack(mv, s, e);
@@ -482,15 +553,20 @@ export class RunnerPlace {
       const up = this.listening(c, e.to);
       const old = this.listening(c, e.from);
       if (e.phase === 'copying') {
-        // a copy that was being made: removed, so a later look starts over
-        if (!up) await mv.ops.discard(e.to).catch(() => undefined);
+        // a copy that was being made: removed, so a later look starts over (one listening is put back, never deleted)
+        if (up) {
+          await this.putBack(mv, s, e, `a copy was being made when the daemon stopped, and it is listening`);
+          continue;
+        }
+        await mv.ops.discard(e.to).catch(() => undefined);
         s.moves = s.moves.filter((x) => x !== e);
         mv.writeState(s);
         this.say(e, `a copy was being made when the daemon stopped: removed; moved at a later idle look`);
       } else if (up && !old) {
-        // stopped or started (a reboot after the repoint starts the copy on Linux and macOS too): checked it stays up
+        // stopped or started (a reboot after the repoint starts the copy on Linux and macOS too): checked it stays up, its
+        // check counted from now (the daemon was down meanwhile)
         this.say(e, `a move was under way (${e.phase}) when the daemon stopped and its copy in ${e.to} is listening: checking it stays up`);
-        if (e.phase !== 'started') this.save(mv, s, e, 'started');
+        this.save(mv, s, e, 'started');
         await this.verify(mv, s, e);
       } else if (old && !up && e.phase === 'repointed') await this.undo(mv, s, e, 'a move was under way when the daemon stopped, before its listener was ended');
       else await this.putBack(mv, s, e, `a move was under way (${e.phase}) when the daemon stopped`);

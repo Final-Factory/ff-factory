@@ -4,8 +4,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { RunnerCensus } from '../machine/benchRunners.ts';
-import { JobRunning, REGISTRATION_FILES, checkFolder, moveOps, swapRoot, winRepointScript, winStartScript, winStopScript, winSwapStartupScript, type MoveOps } from '../machine/runnerMove.ts';
-import { RunnerPlace, VERIFY_MS, runnerPlaceMode, type MoveEntry, type PlaceState, type PlacedRunner, type RunnerRegistration } from '../machine/runnerPlace.ts';
+import { JobRunning, REGISTRATION_FILES, checkFolder, moveOps, swapRoot, winRepointScript, winCheckScript, winStartScript, winStopScript, winSwapStartupScript, type MoveOps } from '../machine/runnerMove.ts';
+import { RETRY_MS, RunnerPlace, VERIFY_MS, runnerPlaceMode, type MoveEntry, type PlaceState, type PlacedRunner, type RunnerRegistration } from '../machine/runnerPlace.ts';
 import { runnerEnvTempDir, wantedEnv, withEnv } from '../machine/runnerEnv.ts';
 
 /**
@@ -25,7 +25,22 @@ interface L {
 }
 
 /** A machine with listeners the fake operations start and end, a clock the sleeps move, and the steps taken. */
-function world(o: { busy?: boolean; newComesUp?: boolean; jobDuringCopy?: boolean; jobAtStop?: boolean; state?: PlaceState; listeners?: { pid: number; root: string; busy?: boolean }[] } = {}) {
+const IDLE_LOG = '[2026-11-29 10:00:00Z INFO Runner] WRITE LINE: 2026-11-29 10:00:00Z: Listening for Jobs';
+
+function world(
+  o: {
+    busy?: boolean;
+    newComesUp?: boolean;
+    jobDuringCopy?: boolean;
+    jobAtStop?: boolean;
+    copyFails?: boolean;
+    checkFails?: boolean;
+    diag?: string;
+    exists?: (p: string) => boolean;
+    state?: PlaceState;
+    listeners?: { pid: number; root: string; busy?: boolean }[];
+  } = {},
+) {
   let now = 1_000_000;
   let pid = 100;
   let listeners: L[] = (o.listeners ?? [{ pid: 7, root: OLD }]).map((l) => ({ ...l, busy: l.busy ?? !!o.busy }));
@@ -33,8 +48,12 @@ function world(o: { busy?: boolean; newComesUp?: boolean; jobDuringCopy?: boolea
   const steps: string[] = [];
   const lines: string[] = [];
   const ops: MoveOps = {
+    check: async () => {
+      if (o.checkFails) throw new Error('2 scheduled tasks start it');
+    },
     copy: async (_r, to) => {
       steps.push(`copy ${to}`);
+      if (o.copyFails) throw new Error('EPERM');
       if (o.jobDuringCopy) listeners = listeners.map((l) => ({ ...l, busy: true }));
     },
     discard: async (to) => void steps.push(`discard ${to}`),
@@ -60,13 +79,13 @@ function world(o: { busy?: boolean; newComesUp?: boolean; jobDuringCopy?: boolea
     runners: async () => [{ name: 'ffu-runner', root: OLD } satisfies PlacedRunner],
     owns: () => true,
     registration: () => FFU,
-    exists: () => false,
+    exists: o.exists ?? (() => false),
     log: (l) => lines.push(l),
     mode: () => mode,
     move: {
       ops,
       census,
-      diag: () => undefined,
+      diag: () => ('diag' in o ? o.diag : IDLE_LOG),
       paused: () => new Set(),
       held: () => false,
       opsRunner: () => false,
@@ -89,6 +108,7 @@ function world(o: { busy?: boolean; newComesUp?: boolean; jobDuringCopy?: boolea
     setMode: (m: typeof mode) => (mode = m),
     listeners: () => listeners,
     setBusy: (root: string, busy: boolean) => (listeners = listeners.map((l) => (l.root === root ? { ...l, busy } : l))),
+    later: (ms: number) => (now += ms),
   };
 }
 
@@ -188,6 +208,55 @@ test('a move the daemon died in, under any mode: finished when the copy listens,
   assert.deepEqual(copying.steps.slice(0, 1), [`discard ${NEW}`]);
 });
 
+test('a move undone for a job, or a copy that failed, is tried again after RETRY_MS, not at the next look', async () => {
+  const w = world({ jobDuringCopy: true });
+  await w.place.tick();
+  w.setBusy(OLD, false);
+  w.steps.length = 0;
+  await w.place.tick();
+  assert.deepEqual(w.steps, []);
+  w.later(RETRY_MS);
+  await w.place.tick();
+  assert.equal(w.steps[0], `copy ${NEW}`);
+  const f = world({ copyFails: true });
+  await f.place.tick();
+  assert.deepEqual([f.steps, f.state()?.moves], [[`copy ${NEW}`, `discard ${NEW}`], []]);
+  assert.match(f.lines.at(-1)!, /copying it to .* failed: EPERM; left running where it is, tried again in 30 min/);
+});
+
+test('nothing is copied when its start could not be pointed back, or its log cannot be read', async () => {
+  const c = world({ checkFails: true });
+  await c.place.tick();
+  await c.place.tick();
+  assert.deepEqual(c.steps, []);
+  assert.equal(c.lines.filter((l) => /cannot be pointed at .* and back \(2 scheduled tasks start it\): not moved by this/.test(l)).length, 1);
+  const d = world({ diag: undefined });
+  await d.place.tick();
+  assert.deepEqual(d.steps, []);
+  assert.ok(d.lines.some((l) => /busy: moved once it is idle, never mid-job/.test(l)));
+});
+
+test('a moved runner that no listener runs for at two looks in a row is started from its copy, under any mode', async () => {
+  const w = world({ listeners: [], exists: (p) => p === NEW, state: entry('done') });
+  w.setMode('off');
+  await w.place.tick();
+  assert.deepEqual(w.steps, []);
+  await w.place.tick();
+  assert.deepEqual(w.steps, [`start ${NEW}`]);
+  assert.match(w.lines.at(-1)!, /no listener ran for it at two looks in a row: started there/);
+  w.steps.length = 0;
+  await w.place.tick();
+  await w.place.tick();
+  assert.deepEqual(w.steps, []);
+});
+
+test('a verified move whose old folder runs again (a reboot before its Startup file was pointed) is put back, not finished', async () => {
+  const w = world({ listeners: [{ pid: 7, root: OLD }], state: entry('verified') });
+  await w.place.tick();
+  assert.deepEqual(w.steps, [`repoint ${NEW} -> ${OLD}`]);
+  assert.equal(w.state()?.moves[0].phase, 'failed');
+});
+
 test('swapRoot replaces whole paths only (Windows: any case)', () => {
   assert.equal(swapRoot('cd /d c:\\users\\rydin\\ffu-runner && run.cmd', OLD, NEW, 'win32'), `cd /d ${NEW} && run.cmd`);
   assert.equal(swapRoot(`${OLD}-2\\run.cmd`, OLD, NEW, 'win32'), `${OLD}-2\\run.cmd`);
@@ -196,22 +265,32 @@ test('swapRoot replaces whole paths only (Windows: any case)', () => {
 });
 
 test('the scripts take only plain folder paths; the stop refuses while a job runs; no task is stopped blind', () => {
-  assert.throws(() => winRepointScript("C:\\x'; Remove-Item C:\\", NEW));
+  const KEEP = 'F:\\ffw\\tmp\\runner-place';
+  assert.throws(() => winRepointScript("C:\\x'; Remove-Item C:\\", NEW, KEEP));
   assert.throws(() => winStartScript('\\\\server\\share'));
   assert.throws(() => checkFolder('/Users/a/<x>', 'darwin'));
   assert.equal(checkFolder('/home/b/ffu-runner/', 'linux'), '/home/b/ffu-runner');
-  const re = winRepointScript(OLD, NEW);
+  const re = winRepointScript(OLD, NEW, KEEP);
   assert.match(re, /Set-ScheduledTask -InputObject \$t -ErrorAction Stop/);
+  assert.ok(re.indexOf('Export-ScheduledTask') < re.indexOf('Set-ScheduledTask'));
+  assert.match(re, /Settings\.Priority = 4/);
+  assert.match(re, /Get-ScheduledTask -ErrorAction SilentlyContinue/);
+  assert.match(winCheckScript(OLD, NEW), /starts \$to already"\); exit 3/);
   assert.match(re, /\$t\.Count -ne 1/);
   assert.match(re, /ExecutionTimeLimit = 'PT0S'/);
   assert.match(re, /if \(\$t\.Count -eq 0\) \{ \$d = & \$starts \$to/);
   assert.doesNotMatch(winStartScript(NEW), /Stop-ScheduledTask/);
   assert.match(winStartScript(NEW), /exit 5/);
-  const stop = winStopScript(7);
+  const stop = winStopScript(7, OLD);
   assert.match(stop, /ParentProcessId=7/);
-  assert.ok(stop.indexOf('Runner.Worker.exe') < stop.indexOf('TerminateProcess(h, 0)'));
+  // compiled first, then the worker and log checks, then the end
+  assert.ok(stop.indexOf('Add-Type') < stop.indexOf('Runner.Worker.exe'));
+  assert.ok(stop.indexOf('Runner.Worker.exe') < stop.indexOf('Running job: '));
+  assert.ok(stop.indexOf('Running job: ') < stop.indexOf('[FFRelaunch]::Run(7)'));
+  assert.match(stop, /ffu-runner\\_diag' -Filter 'Runner_\*\.log'/);
   const sw = winSwapStartupScript(OLD, NEW, 'F:\\ffw\\tmp\\runner-place');
-  assert.match(sw, /cmd\.orig/);
+  assert.match(sw, /\.orig'\)/);
+  assert.match(sw, /Move-Item -LiteralPath \(\$f \+ '\.ff-tmp'\) -Destination \$f -Force/);
   assert.match(sw, /GetFolderPath\('Startup'\)\) \(\$t\[0\]\.TaskName \+ '\.cmd'\)/);
 });
 
@@ -239,7 +318,7 @@ test('the copy leaves the job, log and temp folders, points .env at the new fold
       dirsFor: (t) => [tmpOf(t)],
     });
     await ops.copy({ name: 'ffu-x', root: from }, to);
-    assert.deepEqual(fs.readdirSync(to).sort(), ['.credentials', '.credentials_rsaparams', '.env', '.runner', '_tmp', 'bench-hook', 'bin']);
+    assert.deepEqual(fs.readdirSync(to).sort(), ['.credentials', '.credentials_migrated', '.credentials_rsaparams', '.env', '.runner', '.runner_migrated', '_tmp', 'bench-hook', 'bin']);
     const env = fs.readFileSync(path.join(to, '.env'), 'utf8');
     assert.ok(env.includes(`HOOK=${to}${sep}bench-hook${sep}h.sh`), env);
     assert.ok(env.includes(`TMPDIR=${tmpOf(to)}`), env);
