@@ -80,7 +80,7 @@ import { fencedLoginFiles, legacyProjectsDirs, loginClaudeEnv, moveClaudeHome, s
 import { FileTail, defaultEventsFile } from '../server/maxEvents.ts';
 import { OutsideWatch, outsideWatchFile, readOutsideWatch } from './outsideWatch.ts';
 import { copyTree, removeTree, run } from '../server/proc.ts';
-import { agentClaude, pinnedClaude, probeBaseline } from './baseline.ts';
+import { agentClaude, helperReadInFlight, pinnedClaude, probeBaseline } from './baseline.ts';
 import { machineConfigRecheckDelay, machineConfigTrust, readMachineConfigReport, writeMachineConfigPortal } from './machineConfig.ts';
 import { PINNED_TOOLS, type MachineBaseline } from '../shared/machineBaseline.ts';
 import { sanitizePortalWrite } from '../shared/machineConfig.ts';
@@ -137,9 +137,10 @@ import { readBenchWarnings } from './benchWarnings.ts';
 import { BenchRunners, isOpsRunner, readHookCopy, readListenerLog, readRunnersFile, runnerCensus, sendSignal, writeRunnersFile } from './benchRunners.ts';
 import { applyDaemonTmpdir, systemTempDir } from './daemonTemp.ts';
 import { DROPIN_NAME, RunnerUnits, findRunnerUnits, readUnitHeals, runnerTempDir, writeUnitHeals } from './runnerUnits.ts';
-import { RunnerEnv, runnerEnvOps, sameRoot } from './runnerEnv.ts';
+import { RunnerEnv, runnerEnvOps, runnerEnvTempDir, sameRoot, wantedEnv, withEnv } from './runnerEnv.ts';
+import { moveOps } from './runnerMove.ts';
 import { type HealMark, runnerHealMode } from './runnerHeal.ts';
-import { RunnerPlace, readRegistration } from './runnerPlace.ts';
+import { RunnerPlace, readRegistration, runnerPlaceMode, type PlaceState } from './runnerPlace.ts';
 import { LOOK_EVERY_MS as LICENSE_LOOK_EVERY_MS, LicenseHeal, licenseHealMode, realLicenseHealDeps } from './licenseHeal.ts';
 import { HOOK_FILES, HookRefresh, gitBlobId, hookRefreshMode, rawLogBlobs, readText, writeTextAtomic, type HookSource } from './hookRefresh.ts';
 import { RunnerOwnership, ownedUnits, readInstall } from './runnerOwner.ts';
@@ -381,6 +382,12 @@ export interface DaemonConfig {
    * look, so the ops worker's edit over ssh takes effect with no restart.
    */
   runnerEnvHeal?: 'off' | 'warn' | 'enforce';
+  /**
+   * w7019 stage 2: an ffu runner this daemon owns found outside <root>/ffu-runners (machine/runnerPlace.ts): "warn" (unset,
+   * unknown, or daemon.json unreadable) only says it, "move" re-makes it there while it is idle (lothsahn's go, 2026-11-29:
+   * "Go on BEAST"), "off" neither. Read at every look.
+   */
+  runnerPlace?: 'warn' | 'move' | 'off';
   /**
    * w6853: CI runner folders this daemon owns besides those machine/runnerOwner.ts finds by itself (under <root>/ffu-runners,
    * whose bench hook names this worker root, or hookless outside every ffu-runners folder on the main install). Enforced since
@@ -1512,8 +1519,9 @@ export class Daemon {
         now: () => Date.now(),
       });
     }
-    // w7019 stage 1: the ffu runners this install owns that sit outside <root>/ffu-runners, said once each as a "runner
-    // units:" line; nothing is changed (machine/runnerPlace.ts). Found as runnerUnits (Linux) and runnerEnv (macOS, Windows) do.
+    // w7019: the ffu runners this install owns that sit outside <root>/ffu-runners, said once each as a "runner units:" line
+    // (stage 1), and re-made there while idle under daemon.json runnerPlace "move" (stage 2, machine/runnerPlace.ts and
+    // runnerMove.ts). Found as runnerUnits (Linux) and runnerEnv (macOS, Windows) do.
     const placeOps =
       real && (process.platform === 'darwin' || process.platform === 'win32')
         ? runnerEnvOps({ platform: process.platform, workerRoot: cfg.root, home: os.homedir(), uid: process.getuid?.() ?? 0, exec: runnerEnvExec })
@@ -1522,14 +1530,64 @@ export class Daemon {
       platform: process.platform === 'win32' || process.platform === 'darwin' ? process.platform : 'linux',
       workerRoot: real ? cfg.root : undefined,
       runners: async () => {
-        if (placeOps) return (await placeOps.runners(runnerCensus(await pd.procs()))).map((r) => ({ name: r.name, root: r.root }));
+        if (placeOps) return (await placeOps.runners(runnerCensus(await pd.procs()))).map((r) => ({ name: r.name, root: r.root, ...(r.plist ? { unitFile: r.plist } : {}) }));
         if (!real || process.platform !== 'linux') return [];
-        return findRunnerUnits(userUnits).map((u) => ({ name: u.unit.replace(/\.service$/, ''), root: u.root }));
+        return findRunnerUnits(userUnits).map((u) => ({ name: u.unit.replace(/\.service$/, ''), root: u.root, unitFile: path.join(userUnits, u.unit) }));
       },
       // the rule alone, never warn mode's "all of them"; under the caller name whose once-only lines are already said here
       owns: (root) => owners.owns(root, process.platform === 'linux' ? 'runner units' : 'runner env'),
       registration: (root) => readRegistration(root),
       log: (line) => log(line),
+      mode: () => {
+        const file = cfg.configFile ? readJsonFile<DaemonConfig>(cfg.configFile) : undefined;
+        return runnerPlaceMode(file ? file.runnerPlace : cfg.configFile ? 'warn' : cfg.runnerPlace);
+      },
+      ...(real && cfg.root
+        ? {
+            move: (() => {
+              const wr = cfg.root!;
+              const plat = process.platform === 'win32' || process.platform === 'darwin' ? process.platform : 'linux';
+              const stateFile = path.join(wr, 'tmp', 'runner-place.json');
+              return {
+                ops: moveOps({
+                  platform: plat,
+                  workerRoot: wr,
+                  uid: process.getuid?.() ?? 0,
+                  exec: runnerEnvExec,
+                  // Windows: the copy's .env gets the temp folder a runner inside the root has (runnerEnv.ts), so it is not
+                  // restarted once more for it
+                  ...(plat === 'win32'
+                    ? {
+                        envFor: (to: string, text: string | undefined) => {
+                          const tmp = runnerEnvTempDir(to, wr, 'win32');
+                          return tmp ? withEnv(text, wantedEnv(tmp, 'win32'), 'win32') : text;
+                        },
+                        // made once the copy is renamed in (Windows renames no folder onto one that exists)
+                        dirsFor: (to: string) => [runnerEnvTempDir(to, wr, 'win32')].filter((d): d is string => !!d),
+                      }
+                    : {}),
+                }),
+                census: async () => runnerCensus(await pd.procs()),
+                diag: (root: string) => readListenerLog(root),
+                paused: () => new Set([...this.benchRunners.paused(), ...this.loadGate.state().suspended].map((p) => p.pid)),
+                held: (root: string) => {
+                  const st = this.loadGate.state();
+                  return !!st.hold || (st.startOnLift ?? []).some((x) => sameRoot(x, root, plat === 'win32' ? 'win32' : 'darwin'));
+                },
+                opsRunner: (root: string) => isOpsRunner(root),
+                restarting: (root: string) => !!this.runnerEnv?.restarting(root),
+                readState: () => readJsonFile<PlaceState>(stateFile),
+                writeState: (s: PlaceState) => {
+                  fs.mkdirSync(path.dirname(stateFile), { recursive: true });
+                  fs.writeFileSync(`${stateFile}.tmp`, JSON.stringify(s));
+                  fs.renameSync(`${stateFile}.tmp`, stateFile);
+                },
+                now: () => Date.now(),
+                sleep: (ms: number) => new Promise<void>((r) => setTimeout(r, ms)),
+              };
+            })(),
+          }
+        : {}),
     });
     // w6902: the licensing client whose /tmp socket a clean-up removed (machine/licenseHeal.ts); daemon.json read at each look
     this.licenseHeal = new LicenseHeal(
@@ -2529,6 +2587,8 @@ export class Daemon {
     // w4672: a hello that offered no update over the link (root.json unreadable then: its Dev Drive not yet attached) is
     // offered again once the install record is back, without waiting for the next reconnect.
     this.timers.push(setInterval(loopLabel('timer offerSelfUpdate', () => this.offerSelfUpdate()), REOFFER_MS.value));
+    // w7093: the baseline again every hour, so a read taken while an update had the firewall rules down is not shown for days.
+    this.timers.push(setInterval(loopLabel('timer resendBaseline', () => void this.resendBaseline()), BASELINE_RESEND_MS));
     // w5377: the worker fence, set up in the background (Windows labels folders); w5555: sandbox workers wait until it is
     // decided, and are held if it failed, never started unfenced.
     this.fenceReady = this.fenceSetup().catch(() => undefined);
@@ -3203,6 +3263,33 @@ export class Daemon {
     this.send({ type: 'self_reboot', selfReboot });
   }
 
+  private baselineRereading = false;
+  /** w7093 review: the last baseline resendBaseline sent, so a reconnect hello that read its probes before it does not send an older one. */
+  private resentBaseline?: { at: number; baseline: MachineBaseline };
+
+  /**
+   * w7093: read the baseline again and send it as a 'baseline' message. The portal kept the hello's, and a daemon says
+   * hello only when its link opens, so a helper read that came late or ran while an update had the firewall groups
+   * removed was shown until the next reconnect (BEAST "helpers not read yet", LothDesktop "slotRules missing 8 of 8",
+   * 2026-11-29). Warn-only: the portal shows it, nothing acts on it. A pending read again sends nothing. `helpers`: the
+   * late read itself, finished, so it is not read a second time (w7093 review).
+   */
+  private async resendBaseline(helpers?: Record<string, string>): Promise<void> {
+    if (this.baselineRereading || this.ws?.readyState !== WebSocket.OPEN) return;
+    this.baselineRereading = true;
+    try {
+      const baseline = await probeBaseline({ run, cfg: this.cfg as unknown as Record<string, unknown>, root: this.cfg.root, appDir: appDirOfConfig(this.cfg), home: HOME, claude: this.agentClaude(), helperWaitMs: 120_000, helpers });
+      if (baseline.flags['install.helpers'] === 'pending') return;
+      if (this.helloProbes) this.helloProbes = { ...this.helloProbes, baseline };
+      this.resentBaseline = { at: Date.now(), baseline };
+      this.send({ type: 'baseline', baseline });
+    } catch (e) {
+      log(`machine baseline again (w7093): ${(e as Error).message}`);
+    } finally {
+      this.baselineRereading = false;
+    }
+  }
+
   private send(msg: FromDaemon) {
     if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify(msg));
   }
@@ -3430,9 +3517,15 @@ export class Daemon {
       // not finished (w6913: kept, the portal would go an hour without it).
       this.helloProbes = claude.code === 0 && baseline?.flags['install.helpers'] !== 'pending' ? { at: Date.now(), osv, claude, baseline } : undefined;
       probed = { at: Date.now(), osv, claude, baseline };
+      // w7093: the hello went without the helper read (pending, or the last read's), and the hello is sent only on connect:
+      // the read, once done, goes to the portal on its own.
+      const late = helperReadInFlight();
+      if (late) void late.then((h) => this.resendBaseline(h));
     }
     const { osv, claude, baseline } = probed!;
     const labFixtures = await fixtures;
+    // w7093 review: a resend that finished after these probes is the fresher read.
+    const helloBaseline = this.resentBaseline && this.resentBaseline.at > probed!.at ? this.resentBaseline.baseline : baseline;
     const selfUpdate = this.selfUpdate.offered();
     this.selfUpdateOffered = selfUpdate;
     this.send({
@@ -3493,7 +3586,7 @@ export class Daemon {
         daemon: readVersion(),
         platform: machinePlatformOf(process.platform),
         // w6603: its tools' versions and feature keys, for the portal's per-OS drift check.
-        ...(baseline ? { baseline } : {}),
+        ...(helloBaseline ? { baseline: helloBaseline } : {}),
         // w6949 (warn stage): where daemon.json is off its machine config, and the config's portal section to compare.
         machineConfig: this.machineConfigSent(this.machineConfigReport()),
       },
@@ -6667,6 +6760,8 @@ export function keepAwakeCommand(platform: NodeJS.Platform, pid: number): string
 
 /** How long a hello's OS and claude probes are reused by the next one. */
 const HELLO_PROBE_TTL_MS = 60 * 60_000;
+/** w7093: how often the daemon reads its baseline again and sends it, beside the hello's. */
+const BASELINE_RESEND_MS = 60 * 60_000;
 /** How long the first hello waits for the lab fixtures' folder look (w6486). */
 const LAB_FIXTURES_HELLO_WAIT_MS = 15_000;
 

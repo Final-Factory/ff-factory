@@ -3297,6 +3297,14 @@ export class MachineManager {
         if (this.syncMachineConfig(m)) this.links.get(id)?.ws.send(JSON.stringify(this.welcomeOf(m) satisfies ToDaemon));
         return;
       }
+      case 'baseline': {
+        // w7093: its baseline read again (a late helper read, or the hourly one), kept as short strings as the hello's.
+        const baseline = sanitizeBaseline(msg.baseline);
+        if (!m.info || !baseline) return;
+        m.info = { ...m.info, baseline };
+        this.store.putMachine(m);
+        return;
+      }
       case 'self_update_offer': {
         // w4672: the hello offered no update over the link (its root.json unreadable then); the daemon offers it now.
         const h = this.hellos.get(id);

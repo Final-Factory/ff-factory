@@ -327,9 +327,8 @@ await pc.connect(internals.machines);
 // A kept-alive connection is not closed under a request (w1758): Playwright's page.request and route.fetch keep their idle
 // sockets with no time limit (an http.Agent with keepAlive and no timeout, playwright-core), and this server closed an idle
 // one after Node's default 5 s, so a request sent on a socket just as it closed died with "read ECONNRESET" or "socket hang
-// up" (5 CI failures 2026-10-20..22, freshness and scrollKeep specs). No test leaves a context idle for a minute.
-internals.server.keepAliveTimeout = 65_000;
-internals.server.headersTimeout = 66_000;
+// up" (5 CI failures 2026-10-20..22, freshness and scrollKeep specs). The portal itself keeps them 120 s now (w7098, the
+// same race behind Tailscale serve: server/httpKeepAlive.ts), so this harness sets nothing of its own.
 
 // The dispatcher takes no person's message any more (docs/orchestrators.md), so a test that needs its fake model to take
 // a turn (call one of its tools) has this stand-in on <port + 200> (which also patches a request for e2e/ledger.spec.ts): it sends the owner's words straight to the
