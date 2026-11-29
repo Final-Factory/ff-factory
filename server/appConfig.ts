@@ -76,6 +76,10 @@ export const SETTABLE_KEYS = [
   // w6768: a check-in nothing can deliver (server/agents.ts resumeLost): "on" (unset: its work resumes elsewhere with the
   // check-in's note) or "warn" (Stalled and the dispatcher told only: the recovery switch); null puts back "on".
   'lostCheckIns',
+  // w6993: whether a light agent folder's worker that already left it still holds the folder from the light sweep
+  // (server/placeAgain.ts lightSweep): "warn" (unset: holds, journalled), "on" (does not) or "off" (holds, silent: the
+  // recovery switch); null puts back "warn".
+  'lightSweepLeft',
   // The privacy guards (w17, docs/privacy.md), the owner's only: true or false; null puts back the default (on for every
   // factory but Final Factory).
   'privacyGuards',
@@ -218,7 +222,7 @@ export type SettableKey = (typeof SETTABLE_KEYS)[number];
 const NO_HOST = '; "this host" is no place for work any more (w510): name this host\'s own daemon (e.g. "beast")';
 
 /** Keys only an owner may set (docs/identity.md roles): what the intake files and starts by itself. */
-export const OWNER_ONLY_KEYS: ReadonlySet<SettableKey> = new Set(['live.enabled', 'live.idleCloseMinutes', 'intake.ffbox', 'intake.reviewers', 'providers.ffbox.devRequests', 'claudeAccounts.dispatcher', 'machines.githubFromVault', 'vault.unattributed.intake', 'vault.unattributed.ffbox', 'vault.unattributed.nightly', 'orchestrator.timerFilingsPerMessage', 'trustProxy', 'deviceApproval', 'ownerDeviceApproval', 'privacyGuards', 'machineLinkTailnet', 'agentAccount', 'movedAwayWorkers', 'placementAgentCount', 'tmpWriteFence', 'lostCheckIns']);
+export const OWNER_ONLY_KEYS: ReadonlySet<SettableKey> = new Set(['live.enabled', 'live.idleCloseMinutes', 'intake.ffbox', 'intake.reviewers', 'providers.ffbox.devRequests', 'claudeAccounts.dispatcher', 'machines.githubFromVault', 'vault.unattributed.intake', 'vault.unattributed.ffbox', 'vault.unattributed.nightly', 'orchestrator.timerFilingsPerMessage', 'trustProxy', 'deviceApproval', 'ownerDeviceApproval', 'privacyGuards', 'machineLinkTailnet', 'agentAccount', 'movedAwayWorkers', 'placementAgentCount', 'tmpWriteFence', 'lostCheckIns', 'lightSweepLeft']);
 
 const FFBOX_INTAKE_FLAGS = ['enabled', 'branches', 'diagnoses', 'requests', 'boardCheck', 'escalations'] as const;
 const FFBOX_INTAKE_KEYS = [...FFBOX_INTAKE_FLAGS, 'repo', 'dailyCap', 'match', 'autoApprove', 'desync', 'crash'];
@@ -645,6 +649,11 @@ export function normalizeSetting(key: SettableKey, value: unknown, cfg?: Config,
       if (value === undefined || value === null) return undefined;
       if (value === 'on' || value === 'warn' || value === 'off') return value;
       throw new Error('movedAwayWorkers is "warn" (journal and report a worker whose work moved to another computer that its daemon still runs or a resume would wake), "on" (stop it after saving its sandbox\'s work to a side branch, or skip its resume, but only when a started new worker holds each of its requests) or "off" (no check: the recovery switch); null puts back "warn"');
+    }
+    case 'lightSweepLeft': {
+      if (value === undefined || value === null) return undefined;
+      if (value === 'on' || value === 'warn' || value === 'off') return value;
+      throw new Error('lightSweepLeft is "warn" (a light agent folder held only by workers that left it is kept, and journalled once as one "on" would delete), "on" (such a folder is deleted; its daemon still refuses one with unpushed work) or "off" (kept, nothing journalled: the recovery switch); null puts back "warn" (w6993)');
     }
     case 'placementAgentCount': {
       if (value === undefined || value === null) return undefined;
@@ -1156,6 +1165,7 @@ export function setAppConfig(file: string, cfg: Config, key: SettableKey, value:
   else if (key === 'placementAgentCount') cfg.placementAgentCount = v as 'off' | 'on' | undefined;
   else if (key === 'tmpWriteFence') cfg.tmpWriteFence = v as 'warn' | 'on' | undefined;
   else if (key === 'lostCheckIns') cfg.lostCheckIns = v as 'warn' | 'on' | undefined;
+  else if (key === 'lightSweepLeft') cfg.lightSweepLeft = v as 'off' | 'warn' | 'on' | undefined;
   else if (key === 'privacyGuards') {
     if (v === undefined) delete cfg.privacyGuards;
     else cfg.privacyGuards = v as boolean;
