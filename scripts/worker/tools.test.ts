@@ -390,6 +390,7 @@ test('tools.sh pins uv and gh by the same version, archive and SHA-256 as server
   assert.equal(/^FF_GH_VERSION=(\S+)$/m.exec(sh)?.[1], PINNED_GH.version, 'tools.sh FF_GH_VERSION follows server/uvGhPin.ts');
   assert.equal(DAEMON_UV_FOLDER, `uv-${PINNED_UV.version}`);
   assert.equal(DAEMON_GH_FOLDER, `gh-${PINNED_GH.version}`);
+  assert.ok(FENCE_READ_ALLOW.includes(DAEMON_UV_FOLDER) && FENCE_READ_ALLOW.includes(DAEMON_GH_FOLDER), 'workers can read and run them (daemonReads.ts, w7004 step 3a)');
   const unixTargets = ['darwin-arm64', 'darwin-x64', 'linux-x64', 'linux-arm64'] as const;
   for (const t of unixTargets) {
     for (const pin of [PINNED_UV, PINNED_GH]) {

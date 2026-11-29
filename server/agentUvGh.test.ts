@@ -10,7 +10,8 @@ import { tmpDir } from './testTmp.ts';
 /**
  * w7004 step 2: the uv and gh a Windows root keeps at <root>\tools\uv and \gh. These hold their placement with a fake
  * download and a fake tar.exe: a wrong digest is refused, the unpacked program is run once before the swap, a stamped copy
- * is left alone and run by nobody, a failure leaves what was there, and non-Windows skips.
+ * is left alone and run by nobody, a failure leaves what was there, and non-Windows skips. Step 3a: a copy is Medium (no
+ * label step), and a stamped copy whose labels let a Low worker write it or keep a Low agent from running it is replaced.
  */
 
 const tmp = () => tmpDir('agent-uvgh-');
@@ -18,7 +19,30 @@ const bytes = Buffer.from('a release zip');
 const sum = crypto.createHash('sha256').update(bytes).digest('hex');
 const say = (tool: 'uv' | 'gh', version: string) => (tool === 'uv' ? `uv ${version} (abc123 2026-11-25)` : `gh version ${version} (2026-11-25)\nhttps://github.com/cli/cli/releases/tag/v${version}`);
 
+/**
+ * `icacls <dir> /T /C` as Windows prints it (as agentNode.test.ts icaclsTree, the layout of BEAST's live tools\node): each
+ * entry's path, its first access entry on the same line and the rest indented under it, a blank line between entries. Every
+ * entry inherits, save the folder's own Medium label; `own` adds a line to the entries it names ('' is the folder).
+ */
+function icaclsTree(dir: string, own: Record<string, string> = {}): string {
+  const walk = (rel: string): string[] => [rel, ...(fs.statSync(path.join(dir, rel)).isDirectory() ? fs.readdirSync(path.join(dir, rel)).sort().flatMap((n) => walk(rel ? `${rel}/${n}` : n)) : [])];
+  const out: string[] = [];
+  for (const rel of walk('')) {
+    const p = rel ? `${dir}\\${rel.replaceAll('/', '\\')}` : dir;
+    const aces = ['BEAST\\rydin:(I)(F)', 'BUILTIN\\Administrators:(I)(F)', 'NT AUTHORITY\\Authenticated Users:(I)(M)', 'BUILTIN\\Users:(I)(RX)'];
+    aces.push(rel ? 'Mandatory Label\\Medium Mandatory Level:(I)(NW)' : 'Mandatory Label\\Medium Mandatory Level:(OI)(CI)(NW)');
+    if (own[rel]) aces.push(own[rel]);
+    out.push(`${p} ${aces[0]}`, ...aces.slice(1).map((a) => `${' '.repeat(p.length + 1)}${a}`), '');
+  }
+  return `${out.join('\r\n')}\r\nSuccessfully processed ${out.filter((l) => l === '').length} files; Failed processing 0 files\r\n`;
+}
+
 interface Opts {
+  /** The labels the next read of the installed copy finds besides what it inherits, by path in the folder ('' is the folder); a fresh copy inherits alone. */
+  own?: Record<string, string>;
+  /** What icacls prints instead of the tree (output it cannot make sense of). */
+  icaclsOut?: string;
+  icaclsFails?: boolean;
   says?: string;
   unpackFails?: boolean;
   download?: AgentUvGhDeps['download'];
@@ -59,6 +83,12 @@ function fake(tool: 'uv' | 'gh', pin: PinnedTool, o: Opts = {}) {
         }
         return { code: 0, stdout: '', stderr: '' };
       }
+      if (cmd === 'icacls' && args.includes('/T')) {
+        if (o.icaclsFails) return { code: 5, stdout: '', stderr: 'Access is denied.' };
+        const own = o.own;
+        o.own = undefined;
+        return { code: 0, stdout: o.icaclsOut ?? icaclsTree(args[0]!, own), stderr: '' };
+      }
       if (cmd.endsWith('.exe') && args[0] === '--version') return { code: 0, stdout: `${fs.readFileSync(cmd, 'utf8')}\n`, stderr: '' };
       return { code: 0, stdout: '', stderr: '' };
     },
@@ -78,13 +108,12 @@ test('places the pinned uv at <root>\\tools\\uv from its release zip, runs the u
   assert.deepEqual(urls, [`${PINNED_UV.base}/${PINNED_UV.assets['win32-x64'].file}`]);
   for (const f of ['uv.exe', 'uvx.exe']) assert.ok(fs.existsSync(path.join(agentUvDir(root), f)), f);
   assert.deepEqual(fs.readdirSync(path.join(root, 'tools')).sort(), ['uv', 'uv.json'], 'no stage or archive left behind');
-  const stage = path.join(root, 'tools', `uv-${PINNED_UV.version}.part-42`, 'uv');
   assert.ok(ran.includes(`uv.exe --version`));
-  assert.ok(ran.indexOf('uv.exe --version') < ran.indexOf(`icacls ${stage} /setintegritylevel (OI)(CI)low`), 'run, then labelled Low, before the swap');
+  assert.ok(!ran.some((r) => r.startsWith('icacls')), 'a new copy inherits Medium from tools: nothing is labelled, and none is read where there was no copy');
   assert.ok(said.some((l) => l.includes('Agent uv') && l.includes('placed')), said.join('\n'));
   const again = uv();
   assert.deepEqual(await ensureAgentUv(root, again.d), { dir: agentUvDir(root), status: 'current' });
-  assert.deepEqual(again.ran, [], 'a stamped uv is current with nothing downloaded or run');
+  assert.deepEqual(again.ran, [`icacls ${agentUvDir(root)} /T /C`], 'a stamped uv is current with nothing downloaded or run; only its labels are read');
   assert.deepEqual(again.urls, []);
   assert.ok(fs.existsSync(agentUvStamp(root)));
 });
@@ -97,7 +126,7 @@ test('places the pinned gh at <root>\\tools\\gh (bin\\gh.exe, as its zip lays it
   assert.deepEqual(fs.readdirSync(path.join(root, 'tools')).sort(), ['gh', 'gh.json']);
   const again = gh();
   assert.equal((await ensureAgentGh(root, again.d))?.status, 'current');
-  assert.deepEqual(again.ran, []);
+  assert.deepEqual(again.ran, [`icacls ${agentGhDir(root)} /T /C`]);
 });
 
 test('uv and gh sit side by side in tools and neither disturbs the other', async () => {
@@ -122,6 +151,97 @@ test('a program changed since the stamp is replaced from a fresh download, and t
   // A stamp of another build (a re-pin) is a copy to replace too.
   fs.writeFileSync(agentUvStamp(root), JSON.stringify({ version: '0.1.0', archive: sum, files: {} }));
   assert.equal((await ensureAgentUv(root, uv().d))?.status, 'installed');
+});
+
+/** The labels every copy placed before step 3a carries: an explicit Low label on its folder. */
+const LOW_ROOT = { '': 'Mandatory Label\\Low Mandatory Level:(OI)(CI)(NW)' };
+
+test('w7004 step 3a: a stamped copy a Low label lets a Low worker write is replaced from a fresh download, and the new one is current', async () => {
+  const root = tmp();
+  await ensureAgentUv(root, uv().d);
+  const live = agentUvDir(root);
+  fs.writeFileSync(path.join(live, 'planted.txt'), 'a Low worker was here');
+  const { d, said, urls, ran } = uv({ own: LOW_ROOT });
+  assert.equal((await ensureAgentUv(root, d))?.status, 'installed');
+  assert.ok(said.some((l) => l.includes('has labels that let a Low worker write it') && l.includes('Low Mandatory Level') && l.includes('replaced from a fresh download')), said.join('\n'));
+  assert.equal(urls.length, 1);
+  assert.ok(ran.some((r) => r.startsWith('tar.fake')));
+  assert.ok(!fs.existsSync(path.join(live, 'planted.txt')), 'the copy a Low worker could write is gone');
+  assert.deepEqual(fs.readdirSync(path.join(root, 'tools')).sort(), ['uv', 'uv.json']);
+  // The copy that replaced it inherits Medium alone: the next run finds it current.
+  const next = uv();
+  assert.equal((await ensureAgentUv(root, next.d))?.status, 'current');
+  assert.deepEqual(next.urls, []);
+});
+
+test('w7004 step 3a: a stamped copy with only Medium-inherited labels is current, whichever tool', async () => {
+  for (const [tool, ensure, dir, make] of [
+    ['uv', ensureAgentUv, agentUvDir, uv],
+    ['gh', ensureAgentGh, agentGhDir, gh],
+  ] as const) {
+    const root = tmp();
+    await ensure(root, make().d);
+    const { d, said, ran, urls } = make();
+    assert.deepEqual(await ensure(root, d), { dir: dir(root), status: 'current' }, tool);
+    assert.deepEqual(ran, [`icacls ${dir(root)} /T /C`], `${tool}: only its labels are read`);
+    assert.deepEqual(urls, []);
+    assert.ok(said.some((l) => l.includes('(current)')) && !said.some((l) => l.includes('WARNING')), said.join('\n'));
+  }
+});
+
+test('w7004 step 3a: a label on a file of the copy, or one that keeps a Low agent from reading or running it, replaces it too', async () => {
+  for (const [what, own, why] of [
+    ['a Low label on a program', { 'uvx.exe': 'Mandatory Label\\Low Mandatory Level:(NW)' }, /let a Low worker write it: .*uvx\.exe is labelled/],
+    ['an access entry of its own on a program', { 'uv.exe': 'BUILTIN\\Users:(M)' }, /uv\.exe holds an access entry of its own/],
+    ['No-Read-Up on the folder', { '': 'Mandatory Label\\Medium Mandatory Level:(OI)(CI)(NW,NR)' }, /Low agents cannot read or run.*keeps Low agents from reading or running it/],
+    ['No-Execute-Up on a program', { 'uv.exe': 'Mandatory Label\\Medium Mandatory Level:(I)(NW,NX)' }, /Low agents cannot read or run/],
+  ] as const) {
+    const root = tmp();
+    await ensureAgentUv(root, uv().d);
+    const { d, said } = uv({ own });
+    assert.equal((await ensureAgentUv(root, d))?.status, 'installed', what);
+    assert.ok(said.some((l) => why.test(l) && l.includes('replaced from a fresh download')), `${what}: ${said.join('\n')}`);
+  }
+});
+
+test('w7004 step 3a: icacls that fails, or prints what cannot be read, counts against the copy; it is replaced, and a failed replacement keeps the old one', async () => {
+  for (const [what, o, why] of [
+    ['fails', { icaclsFails: true }, /labels that could not be read \(icacls 5: Access is denied/],
+    ['prints nothing', { icaclsOut: '' }, /icacls did not finish/],
+    ['names failures', { icaclsOut: 'Successfully processed 2 files; Failed processing 1 files\r\n' }, /icacls could not read some/],
+  ] as const) {
+    const root = tmp();
+    await ensureAgentUv(root, uv().d);
+    const { d, said } = uv(o);
+    assert.equal((await ensureAgentUv(root, d))?.status, 'installed', what);
+    assert.ok(said.some((l) => why.test(l) && l.includes('replaced from a fresh download')), `${what}: ${said.join('\n')}`);
+    // The replacement fails too (a stamped copy again, so its labels are read again): only a WARNING, never a throw, and the copy there stays.
+    const before = fs.readFileSync(path.join(agentUvDir(root), 'uvx.exe'));
+    const again = uv({ ...o, unpackFails: true });
+    assert.equal(await ensureAgentUv(root, again.d), undefined, what);
+    assert.ok(again.said.some((l) => l.startsWith('WARNING: Agent uv:') && l.includes('did not unpack')), again.said.join('\n'));
+    assert.deepEqual(fs.readFileSync(path.join(agentUvDir(root), 'uvx.exe')), before, `${what}: the copy that was there stays`);
+    assert.deepEqual(fs.readdirSync(path.join(root, 'tools')).sort(), ['uv', 'uv.json'], `${what}: no stage or .old copy left`);
+  }
+});
+
+test('w7004 step 3a: nothing is ever labelled: no /setintegritylevel call on a new copy, a replacement, a current copy or a failure', async () => {
+  const root = tmp();
+  const all: string[] = [];
+  for (const [tool, make, o] of [
+    ['uv', uv, {}],
+    ['gh', gh, {}],
+    ['uv', uv, {}],
+    ['uv', uv, { own: LOW_ROOT }],
+    ['gh', gh, { icaclsFails: true }],
+    ['uv', uv, { own: LOW_ROOT, unpackFails: true }],
+  ] as const) {
+    const f = make(o);
+    await (tool === 'uv' ? ensureAgentUv : ensureAgentGh)(root, f.d);
+    all.push(...f.ran);
+  }
+  assert.ok(all.some((r) => r.startsWith('icacls') && r.endsWith('/T /C')), 'the labels were read');
+  assert.deepEqual(all.filter((r) => /\/setintegritylevel|\/grant|\/inheritance|\/reset/i.test(r)), []);
 });
 
 test('a download with another digest is refused with a WARNING and nothing is placed', async () => {

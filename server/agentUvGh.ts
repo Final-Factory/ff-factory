@@ -2,15 +2,19 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fetchBytes, type AgentGitDeps } from './agentGit.ts';
+import { labelProblem, readProblem } from './agentNode.ts';
 import { PINNED_GH, PINNED_UV, type PinnedTarget, type PinnedTool } from './uvGhPin.ts';
 
 /**
  * The uv and gh on a Windows worker root (w7004 step 2, docs/worker-install.md "The agent tools"): `<root>\tools\uv`
  * (uv.exe, uvx.exe) and `<root>\tools\gh` (bin\gh.exe, as gh's zip lays it out), the pins in uvGhPin.ts. Placed like the agent
  * Git (agentGit.ts) and for the same reasons: `worker.ts tools` puts them there at Medium, each in a stage of this run's own,
- * checked and run once before it replaces the folder, Low-labelled so Low workers can read and run them. Nothing uses them
- * yet (no PATH change); a failure only says WARNING and returns undefined, so the install goes on as it was (lothsahn's
- * lockout rule). It writes only under the root; on C: it only runs Windows' own tar.exe and icacls.
+ * checked and run once before it replaces the folder. Only the daemon and `worker.ts tools` write them (MEDIUM_TOOLS in
+ * machine/lowIntegrity.ts, w7004 step 3a): a copy unpacked in a stage under `tools`, which is Medium, inherits Medium and is
+ * given no label, so Low workers read and run it and write none. A copy a Low worker could write (every one placed before step
+ * 3a was labelled Low) or a Low agent cannot read or run is not current: it is replaced from a fresh download (labelsProblem).
+ * Nothing uses them yet (no PATH change); a failure only says WARNING and returns undefined, so the install goes on as it was
+ * (lothsahn's lockout rule). It writes only under the root; on C: it only runs Windows' own tar.exe and icacls (to read labels).
  */
 
 export interface AgentUvGhDeps extends Pick<AgentGitDeps, 'exec' | 'say' | 'platform' | 'download' | 'now'> {
@@ -97,6 +101,25 @@ function stamped(s: Spec, dir: string, stampFile: string, archive: string): { ok
   }
 }
 
+/**
+ * Why a Low worker could write the copy at `dir`, or a Low agent could not read or run it, from `icacls <dir> /T /C`
+ * (agentNode.ts labelProblem and readProblem, as for the node): a copy labelled Low keeps that label, and its bytes still match
+ * its stamp. Output that cannot be read, or an icacls that fails or throws, counts against the copy: it is put there again,
+ * which needs nobody.
+ */
+async function labelsProblem(dir: string, d: AgentUvGhDeps): Promise<string | undefined> {
+  try {
+    const r = await d.exec('icacls', [dir, '/T', '/C'], { timeoutMs: 5 * 60_000 });
+    if (r.code !== 0) return `labels that could not be read (icacls ${r.code}: ${(r.stderr || r.stdout).trim().slice(-200)})`;
+    const write = labelProblem(r.stdout, dir);
+    if (write) return `labels that let a Low worker write it: ${write}`;
+    const read = readProblem(r.stdout);
+    return read && `labels that Low agents cannot read or run (${read})`;
+  } catch (e) {
+    return `labels that could not be read (${(e as Error).message})`;
+  }
+}
+
 async function ensure(root: string, d: AgentUvGhDeps, s: Spec): Promise<AgentUvGhResult | undefined> {
   if (d.platform !== 'win32') return undefined;
   const dir = path.join(root, 'tools', s.name);
@@ -115,7 +138,12 @@ async function ensure(root: string, d: AgentUvGhDeps, s: Spec): Promise<AgentUvG
   let old: string | undefined;
   try {
     tidyLeftovers(tools, s.name, run);
-    const st = stamped(s, dir, stampFile, want);
+    let st = stamped(s, dir, stampFile, want);
+    // Its bytes are the pinned ones, but who could write them is in its labels, which only a fresh copy resets.
+    if (st.ok) {
+      const bad = await labelsProblem(dir, d);
+      if (bad) st = { ok: false, why: bad };
+    }
     if (st.ok) {
       d.say(`${s.label}: ${s.pin.version} at ${dir} (current).`);
       return { dir, status: 'current' };
@@ -139,8 +167,6 @@ async function ensure(root: string, d: AgentUvGhDeps, s: Spec): Promise<AgentUvG
     const r = await d.exec(path.join(unpacked, s.exes[0]!), ['--version'], { timeoutMs: 30_000 });
     const got = r.code === 0 ? s.says(r.stdout) : undefined;
     if (got !== s.pin.version) throw new Error(`the unpacked ${s.name} says ${got ?? 'nothing'}, not ${s.pin.version}`);
-    const lab = await d.exec('icacls', [unpacked, '/setintegritylevel', '(OI)(CI)low'], { timeoutMs: 30 * 60_000 });
-    if (lab.code !== 0) d.say(`WARNING: ${s.label}: could not label ${unpacked} Low (${(lab.stderr || lab.stdout).trim().slice(-200)}); the daemon labels it at its next start.`);
     if (fs.existsSync(dir)) {
       old = path.join(tools, `${s.name}.old-${run}`);
       try {
