@@ -10,7 +10,7 @@ import { withCoordinators } from '../scripts/coordinatorContext.ts';
 import { updateFlagsOf } from '../scripts/worker/linkJob.ts';
 import { inputSchemaOf, STRICT_TOOLS } from './belts.ts';
 import path from 'node:path';
-import { machineUpdateLinkFlags, machineUpdateSshFlags, OpsWorker, type MachineUpdateSettings } from './opsWorker.ts';
+import { machineUpdateLinkFlags, machineUpdateSshFlags, OpsWorker, sshMachineConfig, type MachineUpdateSettings } from './opsWorker.ts';
 import { SessionManager } from './sessions.ts';
 import { Store } from './store.ts';
 import { tmpDir } from './testTmp.ts';
@@ -238,5 +238,44 @@ test('w7007 review: machine_config enforce goes only over the daemon link, whose
     assert.match(viaLink.machineInstall(ben, { machine: m, workId: 'w7007', machineConfig: 'warn' }), /machineConfig warn/, m);
   }
   assert.equal(asked.length, 6);
+  viaLink.close();
+});
+
+test('w7076: machine_config_writers goes by the daemon link and by ssh as the installers take it; enforce only over the link, warn either way', () => {
+  for (const v of ['warn', 'enforce'] as const) {
+    assert.deepEqual(machineUpdateLinkFlags({ machineConfigWriters: v }), { machineConfigWriters: v });
+    assert.equal((updateFlagsOf('src', { machineConfigWriters: v }) as Record<string, unknown>).machineConfigWriters, v);
+    assert.deepEqual(machineUpdateSshFlags('win32', { machineConfigWriters: v }), [`-MachineConfigWriters ${v}`]);
+    assert.deepEqual(machineUpdateSshFlags('linux', { machineConfigWriters: v }), [`--machine-config-writers ${v}`]);
+  }
+  // The ssh update's own machine_config warn is still added: the writers switch is not machine_config.
+  assert.equal(sshMachineConfig('win32', '-MachineConfigWriters warn'), '-MachineConfigWriters warn -MachineConfig warn');
+  assert.equal(sshMachineConfig('linux', '--machine-config-writers warn'), '--machine-config-writers warn --machine-config warn');
+  assert.ok(/\[ValidateSet\('warn', 'enforce'\)\]\[string\]\$MachineConfigWriters,/.test(ps1));
+  assert.ok(ps1.includes("if ($MachineConfigWriters) { $argv += @('--machine-config-writers', $MachineConfigWriters) }"));
+  assert.ok(/--machine-config-writers\) case "\$\{2:-\}" in warn\|enforce\)/.test(sh));
+  const store = new Store(tmpDir('ffsb-w7076-'));
+  const asked: unknown[] = [];
+  const mk = (link: boolean) =>
+    new OpsWorker({
+      sessions: new SessionManager({} as Config, store),
+      store,
+      options: () => ({}),
+      tellOrchestrator: () => {},
+      personTurn: () => false,
+      file: path.join(tmpDir('ffsb-w7076-ops-'), 'ops-worker.json'),
+      workProblem: () => undefined,
+      machine: (id) => ({ win: { id, root: 'D:\\ffw', platform: 'win32', target: 'win' }, lin: { id, root: '/home/p/ffw', platform: 'linux', target: 'lin' } })[id],
+      ownRequestProblem: () => undefined,
+      ...(link ? { linkUpdate: (_id: string, flags: unknown) => (asked.push(flags), new Promise<never>(() => {})) } : {}),
+    });
+  const ben = { id: 'be', kind: 'orchestrator', orchestratorRole: 'personal', requestedBy: { userId: 'ben', displayName: 'Ben' } } as SessionInfo;
+  const ssh = mk(false);
+  for (const m of ['win', 'lin']) assert.throws(() => ssh.machineInstall(ben, { machine: m, workId: 'w7076', machineConfigWriters: 'enforce' }), /machine_config_writers enforce: only over .*daemon link.*nothing was run/, m);
+  assert.throws(() => ssh.machineInstall(ben, { machine: 'lin', workId: 'w7076', machineConfigWriters: 'on' as 'warn' }), /machine_config_writers: warn or enforce/);
+  ssh.close();
+  const viaLink = mk(true);
+  for (const m of ['win', 'lin']) assert.match(viaLink.machineInstall(ben, { machine: m, workId: 'w7076', machineConfigWriters: 'warn' }), /machineConfigWriters warn/, m);
+  assert.deepEqual(asked, [{ machineConfigWriters: 'warn' }, { machineConfigWriters: 'warn' }]);
   viaLink.close();
 });

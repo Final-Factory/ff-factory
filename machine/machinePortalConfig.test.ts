@@ -191,7 +191,7 @@ test('w7002: the daemon checks the file once and a changed file is not checked y
     assert.match((await machineConfigTrust({ daemon, id: 'm5', home: dir, file: mj, ownerCheck: async () => undefined, writersCheck: async () => undefined })).held ?? '', /for machine "beast", not m5/);
     const off = await machineConfigTrust({ daemon: { id: 'beast', machineConfig: 'enforce' }, id: 'beast', home: dir, file: mj });
     assert.match(off.held ?? '', /worker fence is off/);
-    assert.deepEqual(await machineConfigTrust({ daemon: { id: 'beast' }, id: 'beast', home: dir, file: mj, writersCheck: async () => undefined }), { stamp: `${machineConfigStamp(mj)}|fence null|mode warn` }, 'warn: nothing to check');
+    assert.deepEqual(await machineConfigTrust({ daemon: { id: 'beast' }, id: 'beast', home: dir, file: mj, writersCheck: async () => undefined }), { stamp: `${machineConfigStamp(mj)}|fence null|mode warn|writers warn` }, 'warn: nothing to check');
     // w7084 review: a warn check (the writers only) read under an enforce daemon.json with the same fence is not checked yet,
     // never trusted: the mode is in the stamp.
     const warned = await machineConfigTrust({ daemon: { id: 'beast', ...fenceOn }, id: 'beast', home: dir, file: mj, writersCheck: async () => undefined });
@@ -202,7 +202,7 @@ test('w7002: the daemon checks the file once and a changed file is not checked y
     assert.equal(r.held, other.held);
     // The trusted path, with the owner check answered (it is the w6949 updater's, tested there): trusted, for this stamp.
     const fine = await machineConfigTrust({ daemon, id: 'beast', home: dir, file: mj, ownerCheck: async () => undefined, writersCheck: async () => undefined });
-    assert.deepEqual(fine, { stamp: `${machineConfigStamp(mj)}|fence ${JSON.stringify(Object.values(fenceOn)[0])}|mode enforce` });
+    assert.deepEqual(fine, { stamp: `${machineConfigStamp(mj)}|fence ${JSON.stringify(Object.values(fenceOn)[0])}|mode enforce|writers warn` });
     const trusted = readMachineConfigReport({ daemon, home: dir, file: mj, trust: fine });
     assert.equal(trusted.trusted, true);
     assert.equal(trusted.held, undefined);
