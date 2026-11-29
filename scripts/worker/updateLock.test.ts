@@ -1,0 +1,213 @@
+// w7121: the daemon folder's update lock (scripts/worker/updateLock.ts): two updates on one machine never overlap, a
+// stale lock (its holder gone, or its pid reused) is broken, and warn never keeps an update out past its wait. The
+// overlaps here are real processes synchronized by files, not by timing; scripts/worker/test/link-e2e.ts runs one against
+// a real daemon on Windows, macOS and Linux.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { holderLine, takeUpdateLock, UpdateLockRefused, updateLockFile, withUpdateLock, type LockHolder } from './updateLock.ts';
+
+const scratch = (name: string) => fs.mkdtempSync(path.join(process.env.TMPDIR ?? os.tmpdir(), `w7121-${name}-`));
+const quiet = () => undefined;
+const noStart = async () => new Map<number, number>();
+const writeLock = (dir: string, h: Partial<LockHolder>) => fs.writeFileSync(updateLockFile(dir), JSON.stringify({ pid: 1, what: 'a test holder', at: '2026-11-29T22:09:45Z', host: 'test', nonce: 'n0', ...h }));
+
+/** A child that takes the lock, writes `inside` with an exclusive create (so an overlap throws), waits for `go`, then ends. */
+const CHILD = `
+import fs from 'node:fs';
+import path from 'node:path';
+const [mod, dir, name, go] = process.argv.slice(2);
+const { withUpdateLock } = await import(mod);
+const lines = [];
+await withUpdateLock(dir, name, { mode: 'warn', say: (l) => { lines.push(l); if (/waiting for it to end/.test(l)) fs.writeFileSync(path.join(dir, name + '.waiting'), l); }, pollMs: 20 }, async (lock) => {
+  fs.writeFileSync(path.join(dir, 'inside'), name, { flag: 'wx' });
+  fs.writeFileSync(path.join(dir, name + '.in'), lock.how);
+  if (go) { const until = Date.now() + 60000; while (!fs.existsSync(go) && Date.now() < until) await new Promise((r) => setTimeout(r, 20)); }
+  fs.rmSync(path.join(dir, 'inside'));
+});
+fs.writeFileSync(path.join(dir, name + '.out'), JSON.stringify(lines));
+`;
+
+function child(F: string, dir: string, name: string, go = '') {
+  const file = path.join(F, 'child.mjs');
+  if (!fs.existsSync(file)) fs.writeFileSync(file, CHILD);
+  const mod = new URL('./updateLock.ts', import.meta.url).href;
+  const p = spawn(process.execPath, [...process.execArgv, file, mod, dir, name, go], { stdio: ['ignore', 'pipe', 'pipe'] });
+  let err = '';
+  p.stderr.on('data', (b) => (err += b));
+  return new Promise<{ code: number; err: string }>((resolve) => p.on('close', (code) => resolve({ code: code ?? -1, err })));
+}
+
+async function until(what: string, f: () => boolean, ms = 30_000) {
+  const end = Date.now() + ms;
+  while (!f()) {
+    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
+    await new Promise((r) => setTimeout(r, 20));
+  }
+}
+
+test('w7121: a second updater waits for the first, then goes on; they never overlap', async () => {
+  const F = scratch('overlap');
+  const dir = path.join(F, 'daemon');
+  fs.mkdirSync(dir);
+  const go = path.join(F, 'go');
+  const first = child(F, dir, 'first', go);
+  await until('the first to hold the lock', () => fs.existsSync(path.join(dir, 'first.in')));
+  const second = child(F, dir, 'second');
+  // The second is waiting: its lock line is the first's, and it is not inside.
+  await until('the second to start waiting', () => fs.existsSync(path.join(dir, 'second.waiting')));
+  assert.ok(!fs.existsSync(path.join(dir, 'second.in')), 'the second is not inside while the first holds the lock');
+  assert.match(fs.readFileSync(updateLockFile(dir), 'utf8'), /"what":"first"/);
+  fs.writeFileSync(go, '');
+  const [a, b] = await Promise.all([first, second]);
+  assert.equal(a.code, 0, a.err);
+  assert.equal(b.code, 0, b.err);
+  assert.equal(fs.readFileSync(path.join(dir, 'first.in'), 'utf8'), 'took');
+  assert.equal(fs.readFileSync(path.join(dir, 'second.in'), 'utf8'), 'waited');
+  const said = JSON.parse(fs.readFileSync(path.join(dir, 'second.out'), 'utf8')) as string[];
+  assert.match(said[0] ?? '', /Update lock \(w7121\): first \(pid \d+ on .*\) is updating this daemon; waiting for it to end/);
+  assert.match(said.at(-1) ?? '', /first .* ended; this update goes on/);
+  assert.ok(!fs.existsSync(updateLockFile(dir)), 'the last one out removes the lock');
+  fs.rmSync(F, { recursive: true, force: true });
+});
+
+test('w7121: several updaters racing on one stale lock: one breaks it, each goes in alone', async () => {
+  const F = scratch('race');
+  const dir = path.join(F, 'daemon');
+  fs.mkdirSync(dir);
+  // A holder that is gone: a pid no process has (the child of a finished spawn).
+  const gone = spawn(process.execPath, ['-e', '0']);
+  await new Promise((r) => gone.on('close', r));
+  writeLock(dir, { pid: gone.pid!, what: 'a crashed installer', nonce: 'dead' });
+  const runs = await Promise.all(['r1', 'r2', 'r3', 'r4'].map((n) => child(F, dir, n)));
+  for (const r of runs) assert.equal(r.code, 0, r.err); // an overlap throws EEXIST on "inside"
+  const hows = ['r1', 'r2', 'r3', 'r4'].map((n) => fs.readFileSync(path.join(dir, `${n}.in`), 'utf8'));
+  assert.ok(hows.includes('broke'), `one broke the stale lock: ${hows.join(', ')}`);
+  assert.ok(!fs.existsSync(updateLockFile(dir)));
+  assert.ok(!fs.existsSync(updateLockFile(dir) + '.break'), 'no break guard is left');
+  fs.rmSync(F, { recursive: true, force: true });
+});
+
+test('w7121: a stale lock is broken: its process gone, or its pid now another process (pid reuse)', async () => {
+  const F = scratch('stale');
+  const said: string[] = [];
+  writeLock(F, { pid: 424242, nonce: 'dead' });
+  const a = await takeUpdateLock(F, 'me', { mode: 'enforce', say: (l) => said.push(l), alive: () => false, startTimes: noStart });
+  assert.equal(a.how, 'broke');
+  assert.match(said.join('\n'), /no longer holds it: its process \(pid 424242\) is gone\. Breaking it\./);
+  a.release();
+  // The pid lives, but it started an hour after the holder did: another process has it now.
+  said.length = 0;
+  writeLock(F, { pid: 4242, startedAt: 1_000_000, nonce: 'reused' });
+  const b = await takeUpdateLock(F, 'me', { mode: 'enforce', say: (l) => said.push(l), alive: () => true, startTimes: async (pids) => new Map(pids.map((p) => [p, p === 4242 ? 1_000_000 + 3_600_000 : 5]) as [number, number][]) });
+  assert.equal(b.how, 'broke');
+  assert.match(said.join('\n'), /pid 4242 is another process now/);
+  b.release();
+  // The same pid and a start time within the slack (ps lstart's whole seconds): the holder, so it is waited for.
+  writeLock(F, { pid: 4242, startedAt: 1_000_000, nonce: 'live' });
+  let t = 0;
+  const c = await takeUpdateLock(F, 'me', { mode: 'warn', say: quiet, alive: () => true, startTimes: async () => new Map([[4242, 1_000_900]]), now: () => t, sleep: async (ms) => void (t += ms), waitMs: 10_000 });
+  assert.equal(c.how, 'warned');
+  assert.match(fs.readFileSync(updateLockFile(F), 'utf8'), /"nonce":"live"/, 'a live lock is never broken');
+  fs.rmSync(F, { recursive: true, force: true });
+});
+
+test('w7121: a live holder past the wait: warn says it would refuse and goes on; enforce refuses, naming the holder', async () => {
+  const F = scratch('live');
+  writeLock(F, { pid: 4242, what: 'the installer (install.ps1 -Update)', nonce: 'live' });
+  let t = 0;
+  const clock = { alive: () => true, startTimes: noStart, now: () => t, sleep: async (ms: number) => void (t += ms) };
+  const said: string[] = [];
+  const w = await takeUpdateLock(F, 'the link update job da8039bd', { mode: 'warn', say: (l) => said.push(l), ...clock });
+  assert.equal(w.how, 'warned');
+  assert.equal(w.held, false);
+  assert.ok(w.waitedMs >= 15 * 60_000, `it waited the whole 15 min (${w.waitedMs})`);
+  assert.match(said.at(-1) ?? '', /^WARNING: update lock \(w7121, warn\): this update would be refused under enforce: .*the installer \(install\.ps1 -Update\) \(pid 4242/);
+  assert.equal(said.filter((l) => /waiting for it to end/.test(l)).length, 15, 'one waiting line a minute, so the job log never goes quiet');
+  w.release();
+  assert.match(fs.readFileSync(updateLockFile(F), 'utf8'), /"nonce":"live"/, "a warned release leaves the holder's lock");
+  t = 0;
+  await assert.rejects(takeUpdateLock(F, 'me', { mode: 'enforce', say: quiet, ...clock }), (e: unknown) => {
+    assert.ok(e instanceof UpdateLockRefused);
+    assert.match(e.message, /^Not updating: another update holds this daemon's update lock .*the installer \(install\.ps1 -Update\) \(pid 4242 on test.*Nothing was changed/);
+    assert.equal(e.holder?.pid, 4242);
+    return true;
+  });
+  fs.rmSync(F, { recursive: true, force: true });
+});
+
+test('w7121: a lock file that does not parse is a creator mid-write until 30 s old, then a crashed one', async () => {
+  const F = scratch('torn');
+  fs.writeFileSync(updateLockFile(F), '{"pid": 12');
+  let t = Date.now();
+  const clock = { alive: () => true, startTimes: noStart, now: () => t, sleep: async (ms: number) => void (t += ms) };
+  const fresh = await takeUpdateLock(F, 'me', { mode: 'warn', say: quiet, ...clock, waitMs: 10_000 });
+  assert.equal(fresh.how, 'warned', 'a fresh unreadable lock is waited for');
+  const old = new Date(Date.now() - 60_000);
+  fs.utimesSync(updateLockFile(F), old, old);
+  t = Date.now();
+  const said: string[] = [];
+  const broke = await takeUpdateLock(F, 'me', { mode: 'enforce', say: (l) => said.push(l), ...clock });
+  assert.equal(broke.how, 'broke');
+  assert.match(said.join('\n'), /an updater whose lock file cannot be read no longer holds it: its lock file does not parse/);
+  broke.release();
+  assert.equal(holderLine(undefined), 'an updater whose lock file cannot be read');
+  fs.rmSync(F, { recursive: true, force: true });
+});
+
+test("w7121: a take in the process that holds the lock is its own (the link job's update); a release never removes another's lock", async () => {
+  const F = scratch('nested');
+  const outer = await takeUpdateLock(F, 'the link update job', { mode: 'enforce', say: quiet });
+  assert.equal(outer.how, 'took');
+  await withUpdateLock(F, "the installer's update", { mode: 'enforce', say: quiet }, async (inner) => {
+    assert.equal(inner.how, 'reentrant');
+  });
+  assert.ok(fs.existsSync(updateLockFile(F)), "the nested release leaves the outer take's lock");
+  outer.release();
+  outer.release();
+  assert.ok(!fs.existsSync(updateLockFile(F)));
+  // Ours was broken and another updater holds it now: our release leaves theirs.
+  const mine = await takeUpdateLock(F, 'me', { mode: 'enforce', say: quiet });
+  writeLock(F, { pid: 4242, nonce: 'theirs' });
+  mine.release();
+  assert.match(fs.readFileSync(updateLockFile(F), 'utf8'), /"nonce":"theirs"/);
+  // A lock someone else holds is not ours to re-enter, even in this process.
+  let t = 0;
+  const w = await takeUpdateLock(F, 'me', { mode: 'warn', say: quiet, alive: () => true, startTimes: noStart, now: () => t, sleep: async (ms) => void (t += ms), waitMs: 5_000 });
+  assert.equal(w.how, 'warned');
+  // withUpdateLock releases when its work throws.
+  fs.rmSync(updateLockFile(F));
+  await assert.rejects(withUpdateLock(F, 'me', { mode: 'enforce', say: quiet }, async () => { throw new Error('the update failed'); }), /the update failed/);
+  assert.ok(!fs.existsSync(updateLockFile(F)));
+  fs.rmSync(F, { recursive: true, force: true });
+});
+
+test('w7121: the lock records this process and its start time, so a stale check can tell a reused pid', async () => {
+  const F = scratch('record');
+  const l = await takeUpdateLock(F, 'me', { mode: 'enforce', say: quiet });
+  const h = JSON.parse(fs.readFileSync(updateLockFile(F), 'utf8')) as LockHolder;
+  assert.equal(h.pid, process.pid);
+  assert.equal(h.host, os.hostname());
+  assert.ok(typeof h.startedAt === 'number' && Math.abs(h.startedAt - (Date.now() - process.uptime() * 1000)) < 120_000, `startedAt ${h.startedAt} is this process's start`);
+  l.release();
+  fs.rmSync(F, { recursive: true, force: true });
+});
+
+test("w7121: the link job's nested take is its own when the installer names the daemon folder another way (a junction or link)", async () => {
+  const F = scratch('alias');
+  const dir = path.join(F, 'daemon');
+  fs.mkdirSync(dir);
+  const alias = path.join(F, 'alias');
+  fs.symlinkSync(dir, alias, 'junction');
+  const outer = await takeUpdateLock(dir, 'the link update job', { mode: 'enforce', say: quiet });
+  const inner = await takeUpdateLock(alias, "the installer's update", { mode: 'enforce', say: quiet, waitMs: 0 });
+  assert.equal(inner.how, 'reentrant');
+  inner.release();
+  assert.ok(fs.existsSync(updateLockFile(dir)), "the nested release leaves the outer take's lock");
+  outer.release();
+  assert.ok(!fs.existsSync(updateLockFile(dir)));
+  fs.rmSync(F, { recursive: true, force: true });
+});

@@ -1,0 +1,280 @@
+/**
+ * w7121: the daemon folder's update lock, so two daemon updates on one machine never overlap. On 2026-11-29 LothDesktop's
+ * link update job (da8039bd, 22:09:45Z) and a hand-run `install.ps1 -Update` 15 s later both built `<daemon>/app.new` and
+ * swapped it into `app` with nothing between them: the installer's tar failed ("could not chdir to app.new"), the job's
+ * swap left `app` without its machine/ code, the supervisor died on "Cannot find module ...\app\machine\daemon.ts" and the
+ * daemon was offline for about 10 minutes until a person renamed app.old back.
+ *
+ * Every updater takes it: the installer's update, reinstall and an install over an existing daemon (scripts/worker/worker.ts,
+ * which install.ps1 and install.sh run on every OS), and the link update job around its update and put-back
+ * (scripts/worker/linkJob.ts, which runs that same update in its own process, so a nested take there is the holder's own).
+ *
+ * The lock is a file, `<daemon>/update.lock`, made with an exclusive create (`wx`: one creator wins on NTFS, ReFS, APFS and
+ * ext4 alike), holding its holder's pid, that process's start time, what it is and a nonce. A holder whose pid is gone, or
+ * whose pid now names a process that started at another time (pid reuse), is stale: one breaker at a time (`.break`, an
+ * exclusive create) reads it again and removes it only while it is still the one judged stale (its nonce).
+ *
+ * Modes. warn (what every updater passes until the enforce PR, lothsahn's lockout rule): a live holder is waited for, up to
+ * `waitMs`, and past that the update says it would refuse and goes on without the lock, as every update did before. enforce:
+ * past `waitMs` the update is refused with who holds the lock, and nothing is changed. Neither mode can keep an update out
+ * for longer than `waitMs`.
+ */
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { processStartTimes } from '../../machine/playersBroker.ts';
+
+export type UpdateLockMode = 'warn' | 'enforce';
+
+export const UPDATE_LOCK_FILE = 'update.lock';
+
+export const UPDATE_LOCK = {
+  /**
+   * How long a second updater waits for the first: one installer run over ssh (server/machineRollout.ts ROLLOUT_LIMITS
+   * installMs, 15 min, npm ci on a slow machine included). The longest link update job seen, beast's 977d56f7 on
+   * 2026-11-26, ran 15.5 min (machine/selfUpdate.ts JOB_LIMIT): one that long is waited for, then warn goes on.
+   */
+  waitMs: 15 * 60_000,
+  pollMs: 2_000,
+  /** How often the wait says it still waits. */
+  sayEveryMs: 60_000,
+  /** How far a pid's start time may differ from the one its lock wrote and still be the same process (ps lstart is whole seconds). */
+  startSlackMs: 5_000,
+  /** A lock file that does not parse is a creator between its create and its write; older than this, a crashed one's. */
+  unreadableStaleMs: 30_000,
+};
+
+export interface LockHolder {
+  pid: number;
+  /** The holder process's start time (ms since the epoch), when it could be read: with the pid it names the process. */
+  startedAt?: number;
+  what: string;
+  at: string;
+  host: string;
+  nonce: string;
+}
+
+export interface LockDeps {
+  say: (line: string) => void;
+  mode: UpdateLockMode;
+  pid?: number;
+  alive?: (pid: number) => boolean;
+  startTimes?: (pids: number[]) => Promise<Map<number, number>>;
+  now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
+  waitMs?: number;
+  pollMs?: number;
+}
+
+/** The lock taken (or the wait that gave up in warn): release() is safe to call once or more, and only removes our own. */
+export interface UpdateLock {
+  file: string;
+  held: boolean;
+  /** took: free at once; reentrant: this process holds it already; waited: after a live holder ended; broke: after a stale one; warned: warn went on without it. */
+  how: 'took' | 'reentrant' | 'waited' | 'broke' | 'warned';
+  waitedMs: number;
+  release: () => void;
+}
+
+/** Refused in enforce: who holds the lock, and that nothing was changed. */
+export class UpdateLockRefused extends Error {
+  readonly holder: LockHolder | undefined;
+  constructor(message: string, holder: LockHolder | undefined) {
+    super(message);
+    this.name = 'UpdateLockRefused';
+    this.holder = holder;
+  }
+}
+
+export const updateLockFile = (daemonDir: string) => path.join(daemonDir, UPDATE_LOCK_FILE);
+
+function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+/** One line naming a holder, for the wait, the warning and the refusal. Exported for tests. */
+export function holderLine(h: LockHolder | undefined): string {
+  if (!h) return 'an updater whose lock file cannot be read';
+  return `${h.what} (pid ${h.pid} on ${h.host}, since ${h.at})`;
+}
+
+function readHolder(file: string): { holder?: LockHolder; raw?: string; mtimeMs?: number } {
+  let raw: string;
+  let mtimeMs: number | undefined;
+  try {
+    raw = fs.readFileSync(file, 'utf8');
+    mtimeMs = fs.statSync(file).mtimeMs;
+  } catch {
+    return {};
+  }
+  try {
+    const h = JSON.parse(raw) as LockHolder;
+    if (Number.isInteger(h.pid) && h.pid > 0 && typeof h.nonce === 'string') return { holder: h, raw, mtimeMs };
+  } catch {
+    // a creator between its create and its write, or a torn file
+  }
+  return { raw, mtimeMs };
+}
+
+/** Processes in this one that hold a lock, by its file: a nested take (the link job's update) is the holder's own. */
+const heldHere = new Map<string, { nonce: string; depth: number }>();
+
+const key = (file: string) => (process.platform === 'win32' || process.platform === 'darwin' ? path.resolve(file).toLowerCase() : path.resolve(file));
+
+/**
+ * Why a holder no longer holds the lock, or undefined while it still does. Exported for tests.
+ * - its pid is gone;
+ * - its pid lives but started at another time than the lock says (the pid was reused);
+ * - the lock does not parse and is older than unreadableStaleMs.
+ * A live pid whose start time cannot be read counts as the holder (the wait is bounded anyway).
+ */
+export async function staleReason(read: { holder?: LockHolder; mtimeMs?: number }, d: Required<Pick<LockDeps, 'alive' | 'startTimes' | 'now'>>): Promise<string | undefined> {
+  const h = read.holder;
+  if (!h) return read.mtimeMs !== undefined && d.now() - read.mtimeMs > UPDATE_LOCK.unreadableStaleMs ? 'its lock file does not parse and is older than 30 s' : undefined;
+  if (!d.alive(h.pid)) return `its process (pid ${h.pid}) is gone`;
+  if (h.startedAt === undefined) return undefined;
+  const t = (await d.startTimes([h.pid]).catch(() => new Map<number, number>())).get(h.pid);
+  if (t !== undefined && Math.abs(t - h.startedAt) > UPDATE_LOCK.startSlackMs) return `pid ${h.pid} is another process now (it started ${new Date(t).toISOString()}, the holder at ${new Date(h.startedAt).toISOString()})`;
+  return undefined;
+}
+
+/**
+ * Remove a stale lock without ever removing a live one. Breakers go one at a time, through `<lock>.break` (an exclusive
+ * create, held for milliseconds): inside it the lock is read again and removed only when it is still the one judged stale
+ * (its nonce; for an unparsable one the same text and time). Nothing else can replace it meanwhile: its holder is gone, a
+ * creator cannot create over it, and every other breaker waits outside. A guard left by a breaker that crashed inside is
+ * removed once older than unreadableStaleMs. True: the lock is gone or changed (take or judge again); false: it stays for
+ * now (another breaker is in, or a file this user may not remove, w7121's note for enforce) and the wait goes on.
+ */
+function breakStale(file: string, judged: { holder?: LockHolder; raw?: string; mtimeMs?: number }, say: (l: string) => void, now: () => number): boolean {
+  const guard = `${file}.break`;
+  try {
+    fs.writeFileSync(guard, String(process.pid), { flag: 'wx' });
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== 'EEXIST') {
+      say(`(could not break the stale update lock: ${(e as Error).message})`);
+      return false;
+    }
+    try {
+      if (now() - fs.statSync(guard).mtimeMs > UPDATE_LOCK.unreadableStaleMs) fs.rmSync(guard, { force: true });
+    } catch {
+      // gone already
+    }
+    return false;
+  }
+  try {
+    const got = readHolder(file);
+    if (got.raw === undefined) return true;
+    const same = judged.holder ? got.holder?.nonce === judged.holder.nonce : !got.holder && got.raw === judged.raw && got.mtimeMs === judged.mtimeMs;
+    if (!same) return true;
+    fs.rmSync(file);
+    return true;
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return true;
+    say(`(could not remove the stale update lock: ${(e as Error).message})`);
+    return false;
+  } finally {
+    fs.rmSync(guard, { force: true });
+  }
+}
+
+/**
+ * Take the update lock of the daemon folder `daemonDir` for `what` (a line naming this updater). Waits for a live holder
+ * up to waitMs; breaks a stale one. warn: past waitMs, goes on without it (held: false). enforce: throws UpdateLockRefused.
+ */
+export async function takeUpdateLock(daemonDir: string, what: string, deps: LockDeps): Promise<UpdateLock> {
+  const file = updateLockFile(daemonDir);
+  const d = {
+    alive: deps.alive ?? pidAlive,
+    startTimes: deps.startTimes ?? ((pids: number[]) => processStartTimes(pids)),
+    now: deps.now ?? Date.now,
+    sleep: deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms))),
+  };
+  const pid = deps.pid ?? process.pid;
+  const waitMs = deps.waitMs ?? UPDATE_LOCK.waitMs;
+  const pollMs = deps.pollMs ?? UPDATE_LOCK.pollMs;
+  const k = key(file);
+  // Ours by the lock file's own nonce, not only by its path: the link job names the daemon folder by job.appDir, the
+  // installer's update by its layout, and a junction, a moved root or a short name must not make the job wait for itself.
+  const there = readHolder(file).holder;
+  const ours = there && there.pid === process.pid ? [...heldHere].find(([, v]) => v.nonce === there.nonce) : undefined;
+  if (ours) {
+    const [ok, mine] = ours;
+    mine.depth++;
+    return { file, held: true, how: 'reentrant', waitedMs: 0, release: once(() => release(file, ok, mine.nonce)) };
+  }
+  const startedAt = (await d.startTimes([pid]).catch(() => new Map<number, number>())).get(pid);
+  const me: LockHolder = { pid, ...(startedAt !== undefined ? { startedAt } : {}), what, at: new Date(d.now()).toISOString(), host: os.hostname(), nonce: crypto.randomBytes(8).toString('hex') };
+  fs.mkdirSync(daemonDir, { recursive: true });
+  const start = d.now();
+  let broke = false;
+  let saidAt: number | undefined;
+  let last: LockHolder | undefined;
+  for (;;) {
+    try {
+      fs.writeFileSync(file, JSON.stringify(me), { flag: 'wx' });
+      heldHere.set(k, { nonce: me.nonce, depth: 1 });
+      const waitedMs = d.now() - start;
+      if (saidAt !== undefined) deps.say(`Update lock (w7121): ${holderLine(last)} ended; this update goes on after ${Math.round(waitedMs / 1000)} s.`);
+      return { file, held: true, how: broke ? 'broke' : saidAt !== undefined ? 'waited' : 'took', waitedMs, release: once(() => release(file, k, me.nonce)) };
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
+    }
+    const read = readHolder(file);
+    if (!read.raw && !read.holder) continue; // removed between the create and the read: take it now
+    last = read.holder;
+    const stale = await staleReason(read, d);
+    if (stale) {
+      deps.say(`Update lock (w7121): ${holderLine(read.holder)} no longer holds it: ${stale}. Breaking it.`);
+      if (breakStale(file, read, deps.say, d.now)) {
+        broke = true;
+        continue;
+      }
+    }
+    const waited = d.now() - start;
+    if (waited >= waitMs) {
+      const line = `another update holds this daemon's update lock (${file}): ${holderLine(read.holder)}, and it did not end within ${Math.round(waitMs / 60_000)} min`;
+      if (deps.mode === 'enforce') throw new UpdateLockRefused(`Not updating: ${line}. Nothing was changed; run it again once that one ends (its log: logs/update-job.log, or the installer's own window).`, read.holder);
+      deps.say(`WARNING: update lock (w7121, warn): this update would be refused under enforce: ${line}. It goes on without the lock, as updates did before.`);
+      return { file, held: false, how: 'warned', waitedMs: waited, release: () => undefined };
+    }
+    if (saidAt === undefined || d.now() - saidAt >= UPDATE_LOCK.sayEveryMs) {
+      deps.say(`Update lock (w7121): ${holderLine(read.holder)} is updating this daemon; waiting for it to end (${Math.round(waited / 1000)} s of at most ${Math.round(waitMs / 60_000)} min).`);
+      saidAt = d.now();
+    }
+    await d.sleep(pollMs);
+  }
+}
+
+function once(f: () => void): () => void {
+  let done = false;
+  return () => {
+    if (done) return;
+    done = true;
+    f();
+  };
+}
+
+/** Release a take: a nested one only counts down; the last removes the file when it is still ours. */
+function release(file: string, k: string, nonce: string) {
+  const mine = heldHere.get(k);
+  if (mine && mine.nonce === nonce && --mine.depth > 0) return;
+  if (mine?.nonce === nonce) heldHere.delete(k);
+  if (readHolder(file).holder?.nonce === nonce) fs.rmSync(file, { force: true });
+}
+
+/** Run `fn` holding the update lock (warn or enforce as `deps.mode`), and release it however `fn` ends. */
+export async function withUpdateLock<T>(daemonDir: string, what: string, deps: LockDeps, fn: (lock: UpdateLock) => Promise<T>): Promise<T> {
+  const lock = await takeUpdateLock(daemonDir, what, deps);
+  try {
+    return await fn(lock);
+  } finally {
+    lock.release();
+  }
+}

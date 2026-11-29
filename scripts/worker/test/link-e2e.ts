@@ -184,6 +184,23 @@ const daemonRegistered = () =>
 const registration = isWin ? 'task' : isLinux ? 'systemd unit' : 'LaunchAgent';
 const daemonLog = () => (fs.existsSync(path.join(l.logs, 'daemon.log')) ? fs.readFileSync(path.join(l.logs, 'daemon.log'), 'utf8') : '');
 const jobLog = () => fs.readFileSync(path.join(l.daemon, 'logs', 'update-job.log'), 'utf8');
+/** w7121: a process that takes the daemon's update lock (scripts/worker/updateLock.ts) as another updater would, and holds it until `go`. */
+function holdUpdateLock(what: string) {
+  const dir = fs.mkdtempSync(path.join(scratch, 'lock-holder-'));
+  const file = path.join(dir, 'hold.mjs');
+  const [ready, go] = [path.join(dir, 'ready'), path.join(dir, 'go')];
+  fs.writeFileSync(file, `import fs from 'node:fs';
+const { takeUpdateLock } = await import(process.argv[2]);
+const [daemon, what, ready, go] = process.argv.slice(3);
+const lock = await takeUpdateLock(daemon, what, { mode: 'enforce', say: (l) => console.log(l), waitMs: 60000 });
+fs.writeFileSync(ready, '');
+const until = Date.now() + 600000;
+while (!fs.existsSync(go) && Date.now() < until) await new Promise((r) => setTimeout(r, 200));
+lock.release();
+`);
+  const p = spawn(node[0], [...node.slice(1), file, new URL('../updateLock.ts', import.meta.url).href, l.daemon, what, ready, go], { stdio: 'inherit' });
+  return { ready, go, done: new Promise<number>((resolve) => p.on('close', (c) => resolve(c ?? -1))) };
+}
 
 try {
   if (isLinux) {
@@ -203,9 +220,21 @@ try {
   const cfgFile = path.join(l.daemon, 'daemon.json');
   fs.writeFileSync(cfgFile, JSON.stringify({ ...JSON.parse(fs.readFileSync(cfgFile, 'utf8').replace(/^\uFEFF/, '')), updateOrigin: { url: P, branch: 'main' } }, null, 2));
 
-  // 2. An update to the portal's commit (B), over the link.
+  // 2. An update to the portal's commit (B), over the link, while another updater (a hand-run installer, LothDesktop's
+  // 2026-11-29 overlap) holds the daemon's update lock (w7121): the job waits for it, changing nothing, and the daemon stays up.
   const before = connects();
-  const up = await link('update');
+  const holder = holdUpdateLock('link-e2e: a hand-run installer (w7121)');
+  check(await waitFor('the stand-in installer to hold the update lock', async () => fs.existsSync(holder.ready), 60_000), 'a stand-in installer holds the update lock (w7121)');
+  const upP = link('update');
+  const waiting = await waitFor("the job to wait for the update lock", async () => /Update lock \(w7121\): link-e2e: a hand-run installer \(w7121\) \(pid \d+[^\n]*waiting for it to end/.test(jobLog()), 180_000);
+  check(waiting, 'the update job waits for the update lock another updater holds, naming it (w7121)', (jobLog().match(/Update lock[^\n]*/g) ?? []).join(' | ') || '(no update lock line in the job log)');
+  const held = await linkState();
+  check(held.online && held.daemon?.startsWith(short(INSTALLED)) === true && version().startsWith(short(INSTALLED)), 'while it waits the daemon stays online on its code, and nothing was swapped (w7121)', `online ${held.online}, daemon ${held.daemon}, code ${version()}`);
+  fs.writeFileSync(holder.go, '');
+  check((await holder.done) === 0, 'the stand-in installer released the update lock');
+  const up = await upP;
+  check(/Update lock \(w7121\): link-e2e: a hand-run installer[^\n]* ended; this update goes on/.test((up.report?.log ?? '') + jobLog()), 'then the update goes on (w7121)');
+  check(!fs.existsSync(path.join(l.daemon, 'update.lock')), 'and its job released the update lock when it ended (w7121)');
   toolLines('the update to B', up.report?.log);
   check(up.ok && !!up.report?.ok, 'an update to B over the link', up.error ?? up.report?.note ?? '');
   check(version().startsWith(short(B)), "the daemon's code is B", version());
@@ -253,6 +282,21 @@ try {
   // canLink, not only online (w4926): an unload sent between the reconnect and the daemon's hello was refused ("does not
   // take a uninstall over its link") on a slow macOS runner, run 44784287853.
   check(await waitFor('a new connection', async () => connects() > c0 && (await linkState()).canLink), 'the supervisor started the daemon again and it is back online, offering updates over its link');
+
+  // 4b. w7121: app left without code (the 2026-11-29 overlap) and good code in app.old: the installer's update puts app.old
+  // back first, so the daemon runs again whatever the update meets, then updates. app.old here is a copy of the code in app.
+  const appCode = linuxCodeFolder(l.daemon, 'app');
+  const oldCode = linuxCodeFolder(l.daemon, 'app.old');
+  fs.rmSync(oldCode, { recursive: true, force: true });
+  fs.cpSync(appCode, oldCode, { recursive: true, verbatimSymlinks: true });
+  fs.rmSync(path.join(appCode, 'machine'), { recursive: true, force: true });
+  const healed = spawnSync(node[0], [...node.slice(1), path.join(SRC, 'scripts', 'worker', 'worker.ts'), 'update', '--root', root, ...(elevated ? ['--owner', os.userInfo().username] : [])], { encoding: 'utf8', timeout: 20 * 60_000 });
+  process.stdout.write(healed.stdout ?? '');
+  process.stderr.write(healed.stderr ?? '');
+  check(/holds no code \(no machine\/daemon\.ts or VERSION\), and app\.old holds ff-factory \w+: putting it back/.test(healed.stdout ?? ''), "the installer's update finds app without code and puts app.old back first (w7121)");
+  check(/Put back: ff-factory \w+ is in app again/.test(healed.stdout ?? ''), 'its put-back worked (w7121)');
+  check(healed.status === 0 && fs.existsSync(path.join(appCode, 'machine', 'daemon.ts')), 'then the update ends with good code in app (w7121)', `exit ${healed.status}`);
+  check(await waitFor('the daemon back online after the heal and the update', async () => (await linkState()).canLink), 'and the daemon is online, offering updates over its link (w7121)');
 
   // 5. An unload over the link.
   const un = await link('uninstall');
