@@ -5,7 +5,7 @@
 #
 #   ff_tools ROOT    -> sets FF_NODE (the node to run the installer with: ROOT's pinned one, else the computer's own)
 #                       and places ROOT's pinned Python (the daemon finds it itself, machine/evidenceGate.ts), git-lfs
-#                       (put first on PATH), and uv and gh (put nowhere on PATH, used by nothing yet)
+#                       (put first on PATH), and uv and gh (put nowhere on PATH; the daemon runs the uv, w7004 step 3b)
 #   ff_place_pinned ROOT -> places every pinned tool and never fails (worker.ts runs it on every install and update, w6923)
 #
 # - node: nodejs.org's own build of the pinned version (the same version the Windows install pins, server/agentNodePin.ts
@@ -24,8 +24,10 @@
 #   computer's own, offered through Homebrew on a Mac.
 # - uv (with uvx) and gh (w7004 step 2): astral-sh's and GitHub's own release builds of the pinned versions (server/uvGhPin.ts
 #   PINNED_UV, PINNED_GH), at <root>/daemon/uv-<version> (uv, uvx) and <root>/daemon/gh-<version> (bin/gh), placed and kept the
-#   same way. Not put on PATH and used by nothing yet (findUv, the Unity MCP's uvx and the gh shim still use the computer's
-#   own; step 3 switches them): a failed placement only prints a WARNING and never changes the return code.
+#   same way. Not put on PATH. Since step 3b the daemon runs this uv (the Unity MCP's uvx, the cache warm-up and the prune;
+#   machine/sharedCaches.ts pinnedUv) once both programs are there, decided once per daemon start, and falls back to the
+#   computer's uv until then; the gh shim still uses the computer's gh. A failed placement only prints a WARNING and never
+#   changes the return code.
 # - Claude Code: checked; with a terminal, offered (Claude Code's own installer).
 #
 # Return: 0 all there; 1 node or git missing (nothing can go on); 3 only git-lfs or Claude Code missing (the worker
@@ -330,7 +332,7 @@ ff_check_uv() { # dir -> prints its version; 0 if it is the pinned one, with uvx
   printf '%s' "$v"
   [ "$v" = "$FF_UV_VERSION" ] && [ -x "$1/uvx" ]
 }
-# The pinned uv in ROOT (w7004 step 2): 0 with it at <dir>/uv and <dir>/uvx, 1 when it is not there. Not on PATH: nothing uses it yet.
+# The pinned uv in ROOT (w7004 step 2): 0 with it at <dir>/uv and <dir>/uvx, 1 when it is not there. Not on PATH; the daemon runs it (step 3b).
 ff_place_uv() { # root
   local root=${1%/} asset archive sha base
   asset=$(ff_uv_asset)

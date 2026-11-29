@@ -457,11 +457,24 @@ machines.cleanupFor = (id) => (store.machines.get(id)?.local ? { everyMinutes: 0
 machines.activityFor = (id) => machineActivityPause(cfg, id);
 // A person playing Final Factory on a machine (w1894): config machines.personPlay, on at LothDesktop by default.
 machines.personPlayFor = (id) => machinePersonPlay(cfg, id);
+// w7002: an enforcing machine's config file's personPlay, activityPause or cleanup, field by field (every machine's
+// cleanup.staleOutput stays the portal's).
+machines.setMachineAppConfig = (id, key, value) => {
+  // Only the fields that differ become this machine's own: the rest still follow a change made for every machine (w7002
+  // review 4).
+  const was = (key === 'personPlay' ? machinePersonPlay(cfg, id) : key === 'activityPause' ? machineActivityPause(cfg, id) : machineCleanupSettings(cfg, id)) as unknown as Record<string, unknown>;
+  for (const [field, v] of Object.entries(value)) {
+    if (key === 'cleanup' && field === 'staleOutput') continue;
+    if (JSON.stringify(was[field]) === JSON.stringify(v)) continue;
+    setAppConfig(configPath(), cfg, `machines.${key}.${field}` as Parameters<typeof setAppConfig>[2], v, { machine: id });
+  }
+};
 /** Set machine `id`'s activity pause in config (its own entry) and log who did; the caller pushes it to the daemon. */
 function setActivityPause(id: string, a: { enabled?: boolean; idleMinutes?: number }, by: string) {
   const was = machineActivityPause(cfg, id);
   if (a.enabled !== undefined && a.enabled !== was.enabled) setAppConfig(configPath(), cfg, 'machines.activityPause.enabled', a.enabled, { machine: id });
   if (a.idleMinutes !== undefined && a.idleMinutes !== was.idleMinutes) setAppConfig(configPath(), cfg, 'machines.activityPause.idleMinutes', a.idleMinutes, { machine: id });
+  machines.machineConfigChanged(id);
   const now = machineActivityPause(cfg, id);
   const text = (x: typeof now) => (x.enabled ? `on (${x.idleMinutes} min idle)` : 'off');
   console.log(`app config: machines.activityPause (${id}) ${text(was)} -> ${text(now)}, set by ${by}`);

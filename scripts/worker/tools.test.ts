@@ -383,7 +383,7 @@ for (const zip of [true, false]) {
   });
 }
 
-// w7004 step 2: uv (with uvx) and gh, placed the same way, put on no PATH and used by nothing yet.
+// w7004 step 2: uv (with uvx) and gh, placed the same way, put on no PATH (the daemon runs the uv since step 3b, the gh is used by nothing yet).
 test('tools.sh pins uv and gh by the same version, archive and SHA-256 as server/uvGhPin.ts, for each Mac and Linux build', () => {
   const sh = fs.readFileSync(TOOLS, 'utf8');
   assert.equal(/^FF_UV_VERSION=(\S+)$/m.exec(sh)?.[1], PINNED_UV.version, 'tools.sh FF_UV_VERSION follows server/uvGhPin.ts');
