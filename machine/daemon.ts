@@ -3110,8 +3110,9 @@ export class Daemon {
           return undefined;
         }),
       ]);
-      // A failed probe (claude missing or timed out) is tried again on the next hello.
-      this.helloProbes = claude.code === 0 ? { at: Date.now(), osv, claude, baseline } : undefined;
+      // A failed probe (claude missing or timed out) is tried again on the next hello, and so is a helper read that had
+      // not finished (w6913: kept, the portal would go an hour without it).
+      this.helloProbes = claude.code === 0 && baseline?.flags['install.helpers'] !== 'pending' ? { at: Date.now(), osv, claude, baseline } : undefined;
       probed = { at: Date.now(), osv, claude, baseline };
     }
     const { osv, claude, baseline } = probed!;

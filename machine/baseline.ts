@@ -86,10 +86,14 @@ export async function installFlags(root: string | undefined, platform: NodeJS.Pl
 let helperRead: Promise<Record<string, string>> | undefined;
 let lastHelpers: Record<string, string> | undefined;
 
+/** The flag a hello carries when its helper read had not finished and none had before: shown, never taken as ok. */
+export const HELPERS_PENDING = { 'install.helpers': 'pending' } as const;
+
 /**
  * The install.* flags without holding up the hello (w6913 review): waits at most `waitMs` for the read (a cold
- * Windows Firewall read can take seconds, up to its 60 s cap), else answers the last finished read (or nothing) and lets
- * this one finish in the background for the next hello. Never throws.
+ * Windows Firewall read can take seconds, up to its 60 s cap), else answers the last finished read, or HELPERS_PENDING
+ * when none has finished, and lets this one finish in the background (the daemon then keeps no probe cache, so the next
+ * hello carries it). Never throws.
  */
 export async function helperFlagsFor(read: () => Promise<Record<string, string>>, waitMs: number): Promise<Record<string, string>> {
   const run = (helperRead ??= read()
@@ -103,7 +107,7 @@ export async function helperFlagsFor(read: () => Promise<Record<string, string>>
   });
   const got = await Promise.race([run, late]);
   cancel();
-  return got ?? lastHelpers ?? {};
+  return got ?? lastHelpers ?? { ...HELPERS_PENDING };
 }
 
 /** For tests: forget the helper read in flight and the last one. */
@@ -115,7 +119,7 @@ export function resetHelperFlags(): void {
 /** Runs each tool's --version (in parallel, 15 s each) and reads the daemon's feature keys and the install's helpers. */
 export async function probeBaseline(o: { run: ProbeRun; cfg: Record<string, unknown>; root?: string; appDir?: string; home?: string; claude?: string; platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; exists?: (p: string) => boolean; ps?: (script: string) => Promise<string>; helperWaitMs?: number }): Promise<MachineBaseline> {
   const cmds = toolCommands(o);
-  const helpers = helperFlagsFor(() => installFlags(o.root, o.platform ?? process.platform, o.ps ?? localPs, o.env), o.helperWaitMs ?? 5000);
+  const helpers = helperFlagsFor(() => installFlags(o.root, o.platform ?? process.platform, o.ps ?? localPs, o.env), o.helperWaitMs ?? 15_000);
   const entries = await Promise.all(
     Object.entries(cmds).map(async ([name, [cmd, args]]) => {
       // No command: the tool is known missing without running anything, and its one argument says how (daemonPythonCommand).

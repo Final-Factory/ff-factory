@@ -59,6 +59,8 @@ export interface HelperRead {
   wide: string[];
   /** The tailnet-only programs whose rule addresses were read ("from <path> <addresses>", not "from <path> unread: ..."). */
   addressesRead: string[];
+  /** The "from <path> unread: ..." lines: an address read that failed. */
+  addressesFailed: string[];
   stale: number;
 }
 
@@ -68,7 +70,7 @@ export function parseHelperBaseline(out: string): HelperRead | undefined {
   const lines = out.replace(/\r/g, '').split('\n').map((l) => l.trim());
   const s = /^sshd (\S+)/m.exec(lines.join('\n'));
   const ok = lines.filter((l) => l.startsWith('ok ')).map((l) => l.slice(3));
-  return { sshd: s ? s[1] !== 'none' : undefined, ok, missing: seen.missing, wide: seen.wide, addressesRead: seen.from.filter((f) => !/ unread: /.test(f)), stale: seen.stale };
+  return { sshd: s ? s[1] !== 'none' : undefined, ok, missing: seen.missing, wide: seen.wide, addressesRead: seen.from.filter((f) => !/ unread: /.test(f)), addressesFailed: seen.from.filter((f) => / unread: /.test(f)), stale: seen.stale };
 }
 
 /** The slot config as the machine has it: ok when it points at this root's players folder with this many pairs. */
@@ -96,16 +98,18 @@ export function helperFlags(p: HelperPrograms, read: HelperRead | undefined, key
   const has = (list: string[], e: string) => list.some((m) => m.toLowerCase() === e.toLowerCase());
   // A tailnet-only program is narrow only when its rule's addresses were read and none is outside the tailnet (w5581).
   const narrowRead = (e: string) => !!read && read.addressesRead.some((f) => f.toLowerCase().startsWith(`${e.toLowerCase()} `));
+  // An address read that failed prints "wide" then "from <path> unread: ..." (firewallCheckScript's catch): unread, not open.
+  const addrFailed = (e: string) => !!read && read.addressesFailed.some((f) => f.toLowerCase().startsWith(`${e.toLowerCase()} `));
   const of = (list: string[], tailnet = false) => {
     if (!read) return 'unread';
     const off = list.filter((e) => has(read.missing, e)).length;
     if (off) return `missing ${off} of ${list.length}`;
-    const wide = tailnet ? list.filter((e) => has(read.wide, e)).length : 0;
+    const wide = tailnet ? list.filter((e) => has(read.wide, e) && !addrFailed(e)).length : 0;
     if (wide) return `any address ${wide} of ${list.length}`;
     const unread = list.filter((e) => !has(read.ok, e) || (tailnet && !narrowRead(e))).length;
     return unread ? `unread ${unread} of ${list.length}` : 'ok';
   };
-  const node = !read ? 'unread' : has(read.missing, p.node) ? 'missing' : has(read.wide, p.node) ? 'any address' : has(read.ok, p.node) && narrowRead(p.node) ? 'tailnet' : 'unread';
+  const node = !read ? 'unread' : has(read.missing, p.node) ? 'missing' : addrFailed(p.node) ? 'unread' : has(read.wide, p.node) ? 'any address' : has(read.ok, p.node) && narrowRead(p.node) ? 'tailnet' : 'unread';
   return {
     'install.nodeRule': node,
     'install.slotRules': of(p.slots),
@@ -141,7 +145,10 @@ export function helperDriftLine(drift: string[], heal: HelperHealSetting): strin
 /** The list_machines line (w6913): "helpers off the baseline: nodeRule any address, ..." for a Windows machine, else undefined. */
 export function helperBaselineLine(platform: string | undefined, flags: Record<string, string> | undefined): string | undefined {
   // Only a daemon that reads the machine (install.nodeRule) is judged: an older one's root.json counts say nothing of it.
-  if (platform !== 'win32' || !flags?.['install.nodeRule']) return undefined;
+  if (platform !== 'win32') return undefined;
+  // A hello whose read had not finished says so, never nothing (nothing reads as "all ok").
+  if (flags?.['install.helpers'] === 'pending') return 'helpers not read yet (w6913): the firewall read outlasted the hello; the next hello brings it';
+  if (!flags?.['install.nodeRule']) return undefined;
   const drift = helperDrift(flags);
   return drift.length ? `helpers off the baseline (w6913, warn only): ${drift.join(', ')}` : undefined;
 }

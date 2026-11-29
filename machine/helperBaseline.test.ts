@@ -93,9 +93,12 @@ test('helperFlags: a program the read did not answer for is unread, never ok; a 
   assert.equal(none['install.slotRules'], 'unread 4 of 4');
   assert.equal(none['install.ffuRules'], `unread ${P.ffu.length} of ${P.ffu.length}`);
   assert.equal(helperDriftLine(helperDrift(none).filter((d) => d.includes('unread')), 'warn')!.includes('could not read what the installer gives'), true);
-  // The rules are there, but the node's addresses came back unreadable: not narrow, not wide, unread.
-  const noFrom = answer({ sshd: 'Running' }).replace(new RegExp(`^from ${P.node.replace(/\\/g, '\\\\')} .*$`, 'm'), `from ${P.node} unread: access denied`);
+  // The rules are there, but the node's addresses came back unreadable. The script's catch then prints "wide" and
+  // "from <path> unread: ..." (server/agentNode.ts): unread, not "any address" (the re-review's nit).
+  const noFrom = answer({ sshd: 'Running' }).replace(new RegExp(`^from ${P.node.replace(/\\/g, '\\\\')} .*$`, 'm'), `wide ${P.node}\r\nfrom ${P.node} unread: access denied`);
   assert.equal(helperFlags(P, parseHelperBaseline(noFrom), true, 'ok')['install.nodeRule'], 'unread');
+  const ffuFailed = answer({}).replace(new RegExp(`^from ${P.ffu[0].replace(/\\/g, '\\\\')} .*$`, 'm'), `wide ${P.ffu[0]}\r\nfrom ${P.ffu[0]} unread: x`);
+  assert.equal(helperFlags(P, parseHelperBaseline(ffuFailed), true, 'ok')['install.ffuRules'], `unread 1 of ${P.ffu.length}`);
 });
 
 test('helperFlags: an ffu-server rule open to any address is drift', () => {
@@ -162,7 +165,9 @@ test('helperFlagsFor: the hello waits only so long for the read, then answers th
   let finish: (r: Record<string, string>) => void = () => {};
   const slow = () => new Promise<Record<string, string>>((res) => (finish = res));
   const t0 = Date.now();
-  assert.deepEqual(await helperFlagsFor(slow, 30), {}, 'nothing read yet: no flags rather than a held hello');
+  assert.deepEqual(await helperFlagsFor(slow, 30), { 'install.helpers': 'pending' }, 'nothing read yet: said pending rather than a held hello');
+  assert.match(helperBaselineLine('win32', { 'install.helpers': 'pending' })!, /^helpers not read yet/);
+  assert.equal(helperBaselineLine('darwin', { 'install.helpers': 'pending' }), undefined);
   assert.ok(Date.now() - t0 < 1000);
   finish({ 'install.nodeRule': 'tailnet' });
   await new Promise((r) => setImmediate(r));
@@ -171,6 +176,6 @@ test('helperFlagsFor: the hello waits only so long for the read, then answers th
   resetHelperFlags();
   assert.deepEqual(await helperFlagsFor(async () => ({ 'install.nodeRule': 'missing' }), 1000), { 'install.nodeRule': 'missing' }, 'a quick read is answered at once');
   resetHelperFlags();
-  assert.deepEqual(await helperFlagsFor(async () => Promise.reject(new Error('boom')), 1000), {}, 'a failed read never throws');
+  assert.deepEqual(await helperFlagsFor(async () => Promise.reject(new Error('boom')), 1000), {}, 'a failed read never throws (and an unread machine says so in its flags, not here)');
   resetHelperFlags();
 });

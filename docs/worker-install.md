@@ -781,8 +781,10 @@ reads it, and these say where a machine is off it, **warn only** (nothing is cha
   `unread <n> of <m>`, ffu also `any address <n> of <m>`; `install.slotFile` `ok`, `missing` or `stale`;
   `install.portalSsh` `ok (recorded in root.json)`, `ok (no sshd)` or `missing (sshd runs, no key)`). Only a positive read
   is ok: a program the read has no `ok` line for is `unread`, and the node and ffu-server are `tailnet` only when their
-  rule's addresses were read and are all the tailnet (w5581). The hello waits at most 5 s for the read (a cold firewall
-  read takes seconds) and otherwise sends the last finished one, the slow one landing in the next hello;
+  rule's addresses were read and are all the tailnet (w5581). The hello waits at most 15 s for the read (as long as it
+  already waits for `claude --version`) and otherwise sends the last finished one, or `install.helpers pending`
+  (list_machines: `helpers not read yet`, never silence that reads as ok) until the daemon next says hello (its link opens
+  again or it restarts); it keeps no probe cache meanwhile, so that hello reads again;
   and list_machines' line `helpers off the baseline (w6913, warn only): ...`; baselineDrift compares them across the
   Windows machines like every other flag (docs/machines.md, "Machine baseline");
 - every update, tools run, fresh install and join: `WARNING: helper baseline (w6913, warn only): ...`, or a line saying
