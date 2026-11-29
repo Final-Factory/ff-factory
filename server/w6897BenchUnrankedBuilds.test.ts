@@ -39,6 +39,7 @@ const builds = (): TurnBuild[] => [
   { pid: 905, sandbox: 'slot7' },
   { pid: 906, sandbox: 'slot8', session: 'sFrantic' },
   { pid: 907, sandbox: 'slot9', session: 'sHeld' },
+  { pid: 908, sandbox: 'slot10', session: 'sLow', startPriority: 'frantic' },
 ];
 
 async function turn(h: Holder) {
@@ -54,7 +55,7 @@ async function turn(h: Holder) {
     closePlayer: async () => 'asked',
     builds: () => s.builds,
     // the daemon's own wiring (machine/daemon.ts)
-    exemptSandbox: (id, hs, buildSession, startPriority, ranked) => benchBuildExempt(marks, placed[id] ?? [], hs, buildSession, startPriority, ranked),
+    exemptSandbox: (id, hs, buildSession, startPriority, ranked, keepFrantic) => benchBuildExempt(marks, placed[id] ?? [], hs, buildSession, startPriority, ranked, keepFrantic),
     lowerBuild: (pid) => {
       s.lowered.push(pid);
       return 'dropped to idle';
@@ -77,12 +78,13 @@ async function turn(h: Holder) {
 test("w6897: a person's turn drops every build but the nightly's to idle, whatever its worker's priority, and ends none", async () => {
   const r = await turn(holder({ session: undefined, requests: [], person: { who: 'lothsahn', ends: 'when lothsahn quits the game' } }));
   assert.deepEqual(r.stopped, [], "a person's turn never ends a build (w1894)");
-  assert.deepEqual(r.lowered, [901, 902, 903, 905, 906, 907], 'high, normal, low, a placed high worker, frantic and a held pair leg all yield; the nightly does not');
+  assert.deepEqual(r.lowered, [901, 902, 903, 905, 906, 907, 908], 'high, normal, low, a placed high worker, frantic and a held pair leg all yield; the nightly does not');
 });
 
-test('w6897: a session-less timed run stops every build but the nightly', async () => {
+test('w6897: a session-less timed run stops every build but the nightly and frantic ones', async () => {
   const r = await turn(holder({ session: undefined, requests: [] }));
-  assert.deepEqual(r.stopped, [901, 902, 903, 905, 906, 907]);
+  // lothsahn (w6897): "Keep frantic builds running during my own timed run; stop the rest." 906 (frantic worker), 908 (frantic start)
+  assert.deepEqual(r.stopped, [901, 902, 903, 905, 907]);
   assert.deepEqual(r.lowered, []);
 });
 
@@ -97,6 +99,11 @@ test('w6897: benchBuildExempt in a turn ranked by nobody spares the nightly alon
   for (const s of ['sFrantic', 'sHigh', 'sNormal', 'sHeld', 'sLow']) assert.equal(benchBuildExempt(marks, [], undefined, s, 'urgent', false), false, s);
   assert.equal(benchBuildExempt(marks, ['sHigh'], undefined, undefined, undefined, false), false, 'a placed worker does not count either');
   assert.equal(benchBuildExempt(marks, [], undefined, 'sNightly', undefined, false), true);
+  // keepFrantic (a session-less timed run): frantic by worker, by start or by a placed worker is spared; nothing below it
+  assert.equal(benchBuildExempt(marks, [], undefined, 'sFrantic', undefined, false, true), true);
+  assert.equal(benchBuildExempt(marks, [], undefined, 'sLow', 'frantic', false, true), true);
+  assert.equal(benchBuildExempt(marks, ['sFrantic'], undefined, undefined, undefined, false, true), true);
+  for (const s of ['sHigh', 'sNormal', 'sHeld', 'sLow']) assert.equal(benchBuildExempt(marks, [], undefined, s, 'urgent', false, true), false, s);
   assert.equal(benchBuildExempt(marks, ['sNightly'], undefined, 'sLow', undefined, false), true, 'a nightly placed in the sandbox still spares it');
   // ranked (a worker's turn) is unchanged
   assert.equal(benchBuildExempt(marks, [], 'sTimed', 'sHigh'), true);

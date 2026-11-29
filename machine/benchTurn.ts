@@ -109,7 +109,10 @@ export interface TurnPlayer {
  * `ranked` is false for a person's turn (w1894) and a turn with no worker session (a person's own timed run): those are ranked
  * by nobody and get the quiet machine: only the nightly's build is left there. w6870's two additions (the start priority and
  * the held pair leg's raise) never counted there (w6884), and since w6897 w6850's own term, a worker outranking the holder,
- * does not either (its warn-only stage logged 'would lower' / 'would stop' for those builds first).
+ * does not either (its warn-only stage logged 'would lower' / 'would stop' for those builds first). `keepFrantic` (a timed run
+ * with no worker session, a person's own) still spares a frantic build, one whose worker is marked frantic or that started at
+ * frantic priority: urgent releases run at it (w4620). lothsahn, w6897: "Keep frantic builds running during my own timed run;
+ * stop the rest." A person's turn only lowers builds, so it passes false and lowers frantic ones too.
  */
 export function benchBuildExempt(
   marks: Record<string, BenchPriority | undefined>,
@@ -118,10 +121,13 @@ export function benchBuildExempt(
   buildSession?: string,
   startPriority?: WorkPriority,
   ranked = true,
+  keepFrantic = false,
 ): boolean {
   const who = [...placed, ...(buildSession ? [buildSession] : [])];
+  const frantic = priorityRank('frantic');
   return (
     who.some((s) => marks[s]?.exempt === 'nightly') ||
+    (!ranked && keepFrantic && (startPriority === 'frantic' || who.some((s) => benchRankOf(marks, s) >= frantic))) ||
     (ranked && (benchOutranks(marks, who, holder) || (!!startPriority && priorityRank(startPriority) > benchRankOf(marks, holder))))
   );
 }
@@ -198,7 +204,7 @@ export interface BenchTurnDeps {
    * priority queues"): a lower-priority timed turn never stops a higher-priority build. w6850: `buildSession` is the session
    * that started the build (TurnBuild.session), ranked as well as the workers placed in the sandbox now.
    */
-  exemptSandbox?(id: string, holderSession?: string, buildSession?: string, startPriority?: WorkPriority, ranked?: boolean): boolean;
+  exemptSandbox?(id: string, holderSession?: string, buildSession?: string, startPriority?: WorkPriority, ranked?: boolean, keepFrantic?: boolean): boolean;
   /**
    * w6850: whether an editor (its sandbox) or a player (its sandbox and session) belongs to work of a higher priority than
    * the holder's: it is left running. The bench queue already keeps their life tickets from such a turn (a lower-priority
@@ -413,8 +419,9 @@ export class BenchTurn {
       this.buildsAt = now;
       for (const b of this.d.builds!(procs)) {
         if (holdsSandbox(h, b.sandbox) || holderOwns(b.pid) || this.stopping.has(b.pid)) continue;
-        // w6897: a person's turn (w1894) and one with no worker session are ranked by nobody: only the nightly's build is left.
-        if (this.d.exemptSandbox?.(b.sandbox, h.session, b.session, b.startPriority, !!h.session && !h.person)) continue;
+        // w6897: a person's turn (w1894) and one with no worker session are ranked by nobody: only the nightly's build is left,
+        // and in the session-less run a frantic one too (lothsahn: "Keep frantic builds running during my own timed run").
+        if (this.d.exemptSandbox?.(b.sandbox, h.session, b.session, b.startPriority, !!h.session && !h.person, !h.session && !h.person)) continue;
         if (h.person) {
           // w1894: idle priority, again at each look for what it started since; never ended (it holds its shared ticket)
           const text = this.d.lowerBuild!(b.pid, procs);
