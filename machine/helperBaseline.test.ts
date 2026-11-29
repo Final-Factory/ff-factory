@@ -159,6 +159,12 @@ test('w6913 (fifth review): an open rule is said before a missing one beside it,
   assert.match(warnHoldsFirewall(true, 'warn', helperDrift(slot))!, /slotRules any address 1 of/);
   assert.equal(warnHoldsFirewall(true, 'on', helperDrift(slot)), undefined, 'on (the default) narrows it');
   assert.match(warnHoldsFirewall(true, 'off', ['unityRules unread 1 of 1'])!, /unityRules unread/, 'an editor rule not read holds it too');
+  // The tools run's repair asks the same hold before it reaches its rebuild (w6913 review of the w6948 merge).
+  const src = fs.readFileSync(path.join(import.meta.dirname, '..', 'scripts', 'worker', 'worker.ts'), 'utf8');
+  const repair = src.slice(src.indexOf('export async function firewallRepair('));
+  const at = (s: string) => repair.indexOf(s);
+  assert.ok(at("const held = heal !== 'on' ? warnHoldsFirewall(true, heal, await helperDriftNow(l, m))") > 0, 'firewallRepair asks the hold');
+  assert.ok(at("const held = heal !== 'on'") < at('if (!elevated()) return say(`WARNING: Windows Firewall: ${what}'), 'before the rebuild');
   // Only missing: rebuilt as before (made tailnet only, nothing narrowed).
   assert.equal(warnHoldsFirewall(true, 'warn', helperDrift(helperFlags(P, parseHelperBaseline(answer({ missing: [P.ffu[1], P.node] })), true, 'ok'))), undefined);
 });
