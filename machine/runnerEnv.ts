@@ -35,7 +35,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { RunnerCensus } from './benchRunners.ts';
-import { runnerRestartScript } from './hostGuard.ts';
+import { runnerRestartScript, startedText } from './hostGuard.ts';
 import { pointedRoot } from './runnerPointer.ts';
 import { HEALS_PER_DAY, HEAL_WARN_TAIL, type HealMark, type RunnerHealMode, addMark, healKey, healVerdict } from './runnerHeal.ts';
 import { COOLDOWN_MS, busySince } from './runnerUnits.ts';
@@ -316,7 +316,7 @@ export class RunnerEnv {
       changed = true;
       try {
         const how = await this.d.start(r);
-        this.d.log(`runner env: ${e.name} (${e.root}) was not running after its restart for its temp folder: started (${how}) (w5999)`);
+        this.d.log(`runner env: ${e.name} (${e.root}) was not running after its restart for its temp folder: ${startedText(how)} (w5999)`);
       } catch (err) {
         this.d.log(`runner env: ${e.name} (${e.root}) was not running after its restart for its temp folder; starting it failed: ${(err as Error).message} (w5999)`);
       }

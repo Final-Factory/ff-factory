@@ -553,6 +553,21 @@ an `&` for one) is never pointed, and says why. Discovery (`runnerUnits.ts` `run
 reads a pointed entry's runner folder, so the census, the env files and the runner move (`runnerMove.ts` `swapRoot`) keep
 working on it. Tests: `server/w7115RunnerStart.test.ts`, `server/w7181RunnerStartEnforce.test.ts`.
 
+**A runner that runs is never started again (w7269).** The start file first looks for a `Runner.Listener` or
+`Runner.Worker` whose path is inside the runner folder (Windows: `Get-Process` in Windows PowerShell; macOS and Linux:
+`pgrep -f "<folder>/bin/Runner.(Listener|Worker)"`). If one runs, it exits without starting anything; else it starts the
+runner. Either way it appends one line to `start-runner.log` beside the start file:
+`<time> skip <folder>: its runner already runs (pid 15980), not started again (w7269)` or
+`<time> start <folder>: no listener of it runs (w7269)`. On Windows only a clear yes (exit 7, a code powershell.exe never gives by itself) skips: a check that fails (exit 2,
+PowerShell missing) logs `the listener check answered <n>, so it starts anyway` and starts, so the check can never lock a
+runner out. The daemon's own restart script (`hostGuard.ts` `runnerRestartScript`, used by the host guard, the temp-folder
+fix of w5999 and the CI hold of `loadRunners.ts`) makes the same check first and answers `not started: its runner already
+runs (pid ...)`, which its callers log as is, never as a start. The daemon's stop (`machineDeployWin.ts` `Get-FFKillSet`)
+never walks into a runner: `Runner.Listener.exe`, `Runner.Worker.exe` and a `run.cmd`/`run-helper.cmd` shell are left out
+of the tree it ends, with what they started. Measured cause (2026-11-30): BEAST's two listeners died mid-job at 17:43Z in
+an unclean reboot (Kernel-Power 41, no bugcheck), not by a restart; the logon starts at 17:50 were correct.
+Tests: `server/w7269RunnerBusy.test.ts`, and the real cmd and PowerShell legs in `server/machineDeployWin.test.ts`.
+
 ### Unity's licensing client after a /tmp clean-up (w6902)
 
 Unity Hub, or an editor that finds none running, starts `Unity.Licensing.Client --namedPipe Unity-LicenseClient-<user>`.

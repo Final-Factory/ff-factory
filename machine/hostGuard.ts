@@ -115,6 +115,12 @@ export const sameDrive = (a: string, b: string) => {
 };
 const runnerName = (root: string) => flatLower(root).split('/').pop() ?? root;
 
+/** w7269: how runnerRestartScript's answer begins when the runner already runs and it started nothing. */
+export const RUNNER_ALREADY_RUNS = 'not started: its runner already runs';
+
+/** w7269: a start's answer as a log line's verb: "started (how)", or what runnerRestartScript said when it started nothing. */
+export const startedText = (how: string, verb = 'started') => (how.startsWith(RUNNER_ALREADY_RUNS) ? how : `${verb} (${how})`);
+
 /**
  * Start a runner's listener again, as a PowerShell script (w3721): the scheduled task whose action names the runner's
  * folder (LothDesktop starts ffu-lothdesktop-1 and -2 through tasks of those names, run in the person's own session), else
@@ -126,6 +132,10 @@ export function runnerRestartScript(root: string): string {
   if (!/^[a-z]:\\[A-Za-z0-9 _.\\-]+$/i.test(win)) throw new Error(`${root} is not a runner folder to start`);
   return [
     `$root = '${win}'`,
+    // w7269: never a second listener beside one that runs (it may be running a job): a Runner.Listener or Runner.Worker
+    // whose program is inside the folder ends the script here, started nothing, and says so (RUNNER_ALREADY_RUNS)
+    `$busy = @(Get-Process -Name Runner.Listener,Runner.Worker -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($root + '\\', [StringComparison]::OrdinalIgnoreCase) })`,
+    `if ($busy.Count) { [Console]::Out.Write("${RUNNER_ALREADY_RUNS} (pid $(($busy | ForEach-Object { $_.Id }) -join ', ')), not started again (w7269)"); exit 0 }`,
     `$re = [regex]::Escape($root) + '(?![\\w.-])'`,
     `$t = Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { (($_.Actions | ForEach-Object { "$($_.Execute) $($_.Arguments) $($_.WorkingDirectory)" }) -join ' ') -match $re } | Select-Object -First 1`,
     `if ($t) { Start-ScheduledTask -InputObject $t; [Console]::Out.Write("scheduled task $($t.TaskName)") }`,
@@ -319,7 +329,7 @@ export class MachineGuard {
     let failed = 0;
     for (const root of gone) {
       try {
-        lines.push(`${runnerName(root)}: started again (${await this.fx.restartRunner(root)})`);
+        lines.push(`${runnerName(root)}: ${startedText(await this.fx.restartRunner(root), 'started again')}`);
       } catch (e) {
         failed++;
         lines.push(`${runnerName(root)}: could not start it again (${(e as Error).message.slice(0, 200)})`);
