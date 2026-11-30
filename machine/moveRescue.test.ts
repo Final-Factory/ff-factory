@@ -1,59 +1,15 @@
+// w6998's move rescue tests (machine/moveRescue.ts), part: the first stage and the w7016, second and third reviews' first findings. Split in three by w7160 so each file stays well under
+// the Windows job's per-file cap; their shared helpers are in moveRescueTestKit.ts.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { pathToFileURL } from 'node:url';
 import os from 'node:os';
 import path from 'node:path';
 import { gitSpawnSync } from '../server/safeGit.ts';
-import { clonesIn, packTar, runMoveRescue, tempFiles, RESCUE_SCRATCH, type MoveRescueDeps } from './moveRescue.ts';
-
-const ID = ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', '-c', 'init.defaultBranch=main'];
-
-function git(cwd: string, ...args: string[]): string {
-  const r = gitSpawnSync([...ID, ...args], { cwd, encoding: 'utf8' });
-  if (r.status !== 0) throw new Error(`git ${args.join(' ')}: ${r.stderr}`);
-  return r.stdout.trim();
-}
-
-const runGit: MoveRescueDeps['git'] = async (args, cwd, env) => {
-  const r = gitSpawnSync([...ID, ...args], { cwd, encoding: 'utf8', env: { ...process.env, ...env } });
-  return { code: r.status ?? 1, out: r.stdout ?? '', err: r.stderr ?? '' };
-};
-
-/** A bare origin and a clone of it with one pushed commit on `work`. */
-function setup(): { root: string; origin: string; clone: string } {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'w6998-'));
-  const origin = path.join(root, 'origin.git');
-  const clone = path.join(root, 'clone');
-  fs.mkdirSync(origin);
-  git(origin, 'init', '--bare', '-q');
-  git(root, 'clone', '-q', origin, clone);
-  git(clone, 'checkout', '-q', '-b', 'work');
-  fs.writeFileSync(path.join(clone, 'a.txt'), 'one\n');
-  fs.writeFileSync(path.join(clone, '.gitignore'), 'ignored.log\n');
-  git(clone, 'add', '-A');
-  git(clone, 'commit', '-q', '-m', 'one');
-  git(clone, 'push', '-q', 'origin', 'work');
-  return { root, origin, clone };
-}
-
-function deps(root: string, over: Partial<MoveRescueDeps> = {}): MoveRescueDeps & { published: string[] } {
-  const published: string[] = [];
-  return {
-    session: 'abcdef1234567890',
-    request: 'w9999',
-    save: true,
-    targets: [],
-    scratch: path.join(root, 'scratch'),
-    git: runGit,
-    publish: async (file) => {
-      assert.ok(fs.existsSync(file), `published file ${file} exists`);
-      published.push(file);
-      return `att_${String(published.length).padStart(12, '0')}`;
-    },
-    published,
-    ...over,
-  };
-}
+import { randomBytes } from 'node:crypto';
+import { BUNDLE_MAX_EXCLUDES, clonesIn, packTar, runMoveRescue, tempFiles, RESCUE_SCRATCH, type MoveRescueDeps } from './moveRescue.ts';
+import { git, runGit, setup, deps } from './moveRescueTestKit.ts';
 
 test('w6998: at "on" a dirty checkout is saved on a pushed rescue branch, its worktree, index and HEAD untouched', async () => {
   const { root, origin, clone } = setup();
@@ -63,6 +19,9 @@ test('w6998: at "on" a dirty checkout is saved on a pushed rescue branch, its wo
   git(clone, 'add', 'new.txt');
   const head = git(clone, 'rev-parse', 'HEAD');
   const status = git(clone, 'status', '--porcelain');
+  // Origin's own URL is the file:// one the push names, as on a real checkout, whose origin is the https URL pushed to.
+  git(clone, 'remote', 'set-url', 'origin', pathToFileURL(origin).href);
+  const refs = git(clone, 'for-each-ref');
   const d = deps(root, { targets: [{ dir: clone, label: 'ffu slot3', slot: 'slot3' }] });
   const r = await runMoveRescue(d);
   const c = r.checkouts[0]!;
@@ -74,6 +33,8 @@ test('w6998: at "on" a dirty checkout is saved on a pushed rescue branch, its wo
   assert.equal(git(clone, 'rev-parse', 'HEAD'), head);
   assert.equal(git(clone, 'status', '--porcelain'), status);
   assert.equal(fs.readFileSync(path.join(clone, 'a.txt'), 'utf8'), 'two\n');
+  // No ref of the checkout's is written: from the checkout, git 2.56 would write refs/remotes/origin/rescue/... for the push.
+  assert.equal(git(clone, 'for-each-ref'), refs);
   // On origin, the rescue commit holds both files on top of HEAD, and not the ignored one.
   const sha = git(origin, 'rev-parse', `refs/heads/${c.rescue!.ref}`);
   assert.equal(sha, c.rescue!.sha);
@@ -170,7 +131,8 @@ test('w6998: the temp folder is packed without its clones and caches, as a .tar.
   const out = path.join(root, 'x');
   fs.mkdirSync(out);
   const { spawnSync } = await import('node:child_process');
-  const t = spawnSync('tar', ['-xzf', tgz, '-C', out], { encoding: 'utf8' });
+  // From the archive's folder with relative names: Git Bash's GNU tar reads C:\... as a remote host C (w6998, lothdesktop).
+  const t = spawnSync('tar', ['-xzf', path.relative(root, tgz), '-C', 'x'], { encoding: 'utf8', cwd: root });
   if (!t.error) {
     assert.equal(t.status, 0, t.stderr);
     assert.equal(fs.readFileSync(path.join(out, 'notes.md'), 'utf8'), 'n');
@@ -187,7 +149,7 @@ test('w6998: packTar writes long names a tar reads', async () => {
   const out = path.join(root, 'a.tar.gz');
   await packTar(path.join(root, 'src'), [{ rel }], out);
   const { spawnSync } = await import('node:child_process');
-  const t = spawnSync('tar', ['-tzf', out], { encoding: 'utf8' });
+  const t = spawnSync('tar', ['-tzf', 'a.tar.gz'], { encoding: 'utf8', cwd: root });
   if (!t.error) assert.equal(t.status, 0, t.stderr);
   if (!t.error) assert.ok(t.stdout.split(/\r?\n/).includes(rel), t.stdout);
   fs.rmSync(root, { recursive: true, force: true });
@@ -227,3 +189,184 @@ test('w6998, the w7016 review M2: the temp folder walk stops at its budget and s
   assert.equal(cut.files.length, 0, 'a folder past the cap is not listed');
   fs.rmSync(root, { recursive: true, force: true });
 });
+
+test('w6998, the w7016 review H2: the temp folder is packed under the attachment cap, its oldest files dropped and counted', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'w6998-cap-'));
+  const temp = path.join(root, 'ffa-abcdef12');
+  fs.mkdirSync(temp);
+  for (const [i, n] of ['old', 'mid', 'new'].entries()) {
+    const f = path.join(temp, `${n}.bin`);
+    fs.writeFileSync(f, randomBytes(4000));
+    const t = new Date(Date.now() - (3 - i) * 3600_000);
+    fs.utimesSync(f, t, t);
+  }
+  const d = deps(root, { tempDir: temp, maxBytes: 9000 });
+  const r = await runMoveRescue(d);
+  assert.equal(r.temp?.attachment, 'att_000000000001');
+  assert.equal(r.temp?.files, 2);
+  assert.equal(r.temp?.skipped, 1);
+  assert.deepEqual(r.temp?.sample, ['new.bin', 'mid.bin']);
+  assert.ok(fs.statSync(d.published[0]!).size <= 9000);
+  // Nothing fits: nothing is published, and it says why.
+  const none = deps(root, { tempDir: temp, maxBytes: 1000 });
+  const n = await runMoveRescue(none);
+  assert.equal(n.temp?.attachment, undefined);
+  assert.equal(n.temp?.skipped, 3);
+  assert.match(n.temp?.error ?? '', /fit in one attachment/);
+  assert.deepEqual(none.published, []);
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('w6998, the w7016 review L1: a file the archive cannot hold is counted as skipped, and the exec bit is kept', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'w6998-l1-'));
+  const temp = path.join(root, 'ffa-abcdef12');
+  fs.mkdirSync(temp);
+  fs.writeFileSync(path.join(temp, 'run.sh'), '#!/bin/sh\n');
+  fs.chmodSync(path.join(temp, 'run.sh'), 0o755);
+  fs.writeFileSync(path.join(temp, 'secret.txt'), 'x');
+  fs.chmodSync(path.join(temp, 'secret.txt'), 0o000);
+  // One name part longer than a ustar name field holds (100), which no prefix split can carry.
+  fs.writeFileSync(path.join(temp, `${'n'.repeat(120)}.txt`), 'x');
+  const d = deps(root, { tempDir: temp });
+  const r = await runMoveRescue(d);
+  assert.equal(r.temp?.files, 1);
+  assert.equal(r.temp?.skipped, 2);
+  const { spawnSync } = await import('node:child_process');
+  const t = spawnSync('tar', ['-tvzf', d.published[0]!], { encoding: 'utf8' });
+  if (!t.error) assert.match(t.stdout, /^-rwxr-xr-x.*run\.sh$/m);
+  fs.chmodSync(path.join(temp, 'secret.txt'), 0o644);
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('w6998, the w7016 review L3: a bundle leaves out only what origin still has, never a stale remote-tracking branch', async () => {
+  const { root, origin, clone } = setup();
+  // A branch pushed, fetched, then deleted on origin: origin/old stays in the clone, its commit is gone from origin's refs.
+  git(clone, 'checkout', '-q', '-b', 'old');
+  fs.writeFileSync(path.join(clone, 'old.txt'), 'old\n');
+  git(clone, 'add', 'old.txt');
+  git(clone, 'commit', '-q', '-m', 'old');
+  git(clone, 'push', '-q', 'origin', 'old');
+  git(origin, 'update-ref', '-d', 'refs/heads/old');
+  // Gone from origin altogether, as a deleted branch is once origin collects its garbage.
+  git(origin, 'reflog', 'expire', '--expire=now', '--all');
+  git(origin, 'gc', '-q', '--prune=now');
+  fs.writeFileSync(path.join(clone, 'b.txt'), 'b\n');
+  git(clone, 'add', 'b.txt');
+  git(clone, 'commit', '-q', '-m', 'on top of old');
+  const head = git(clone, 'rev-parse', 'HEAD');
+  // origin refuses rescue branches, so the push fails while origin stays readable.
+  fs.writeFileSync(path.join(origin, 'hooks', 'pre-receive'), '#!/bin/sh\necho no >&2\nexit 1\n');
+  fs.chmodSync(path.join(origin, 'hooks', 'pre-receive'), 0o755);
+  const d = deps(root, { targets: [{ dir: clone, label: 'sandbox agent4' }] });
+  const r = await runMoveRescue(d);
+  const c = r.checkouts[0]!;
+  assert.equal(c.rescue?.pushed, false);
+  assert.equal(c.rescue?.bundle, 'att_000000000001');
+  // A clone that has only what origin's refs reach (--no-local: no hard-linked copy of origin's objects).
+  const fresh = path.join(root, 'fresh');
+  git(root, 'clone', '-q', '--no-local', origin, fresh);
+  assert.notEqual(gitSpawnSync(['cat-file', '-e', `${git(clone, 'rev-parse', 'old')}^{commit}`], { cwd: fresh }).status, 0, 'the fresh clone lacks the stale commit');
+  git(fresh, 'fetch', '-q', d.published[0]!, `${c.rescue!.ref}:got`);
+  assert.equal(git(fresh, 'rev-parse', 'got'), head);
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('w6998, the second review M1: a bundle\'s base names only the stale refs, however many branches origin has', async () => {
+  const { root, origin, clone } = setup();
+  const base = git(clone, 'rev-parse', 'HEAD');
+  // 300 live branches on origin, all fetched, and two stale ones (deleted on origin after the fetch).
+  const lines = Array.from({ length: 302 }, (_, i) => `create refs/heads/b${String(i).padStart(3, '0')}-${'x'.repeat(40)} ${base}`).join('\n');
+  const u = gitSpawnSync(['update-ref', '--stdin'], { cwd: origin, encoding: 'utf8', input: `${lines}\n` });
+  assert.equal(u.status, 0, u.stderr);
+  git(clone, 'fetch', '-q', 'origin');
+  git(origin, 'update-ref', '-d', `refs/heads/b300-${'x'.repeat(40)}`);
+  git(origin, 'update-ref', '-d', `refs/heads/b301-${'x'.repeat(40)}`);
+  fs.writeFileSync(path.join(clone, 'b.txt'), 'b\n');
+  git(clone, 'add', 'b.txt');
+  git(clone, 'commit', '-q', '-m', 'local');
+  fs.writeFileSync(path.join(origin, 'hooks', 'pre-receive'), '#!/bin/sh\nexit 1\n');
+  fs.chmodSync(path.join(origin, 'hooks', 'pre-receive'), 0o755);
+  let longest = 0;
+  const d = deps(root, {
+    targets: [{ dir: clone, label: 'sandbox agent4' }],
+    git: async (args, cwd, env) => {
+      if (args[0] === 'bundle') longest = Math.max(longest, args.join(' ').length);
+      return runGit(args, cwd, env);
+    },
+  });
+  const c = (await runMoveRescue(d)).checkouts[0]!;
+  assert.equal(c.rescue?.bundle, 'att_000000000001', JSON.stringify(c));
+  assert.ok(longest < 2000, `the bundle's command line is ${longest} characters`);
+  const v = gitSpawnSync(['bundle', 'list-heads', d.published[0]!], { cwd: clone, encoding: 'utf8' });
+  assert.equal(v.status, 0, v.stderr);
+  const fresh = path.join(root, 'fresh');
+  git(root, 'clone', '-q', '--no-local', origin, fresh);
+  git(fresh, 'fetch', '-q', d.published[0]!, `${c.rescue!.ref}:got`);
+  assert.equal(git(fresh, 'rev-parse', 'got'), git(clone, 'rev-parse', 'HEAD'));
+  assert.ok(BUNDLE_MAX_EXCLUDES >= 2);
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('w6998, the w7016 review M4: the snapshot keeps what was staged, and the real index is not written', async () => {
+  const { root, origin, clone } = setup();
+  // Staged then changed again: the snapshot holds the worktree's copy, and the index keeps its staged one.
+  fs.writeFileSync(path.join(clone, 'a.txt'), 'staged\n');
+  git(clone, 'add', 'a.txt');
+  fs.writeFileSync(path.join(clone, 'a.txt'), 'worktree\n');
+  fs.writeFileSync(path.join(clone, 'gone.txt'), 'x\n');
+  git(clone, 'add', 'gone.txt');
+  fs.writeFileSync(path.join(clone, 'ignored.log'), 'forced\n');
+  git(clone, 'add', '-f', 'ignored.log');
+  fs.rmSync(path.join(clone, 'gone.txt'));
+  const index = path.join(clone, '.git', 'index');
+  const bytes = fs.readFileSync(index);
+  const mtime = fs.statSync(index).mtimeMs;
+  const r = await runMoveRescue(deps(root, { targets: [{ dir: clone, label: 'sandbox slot2' }] }));
+  const sha = r.checkouts[0]!.rescue!.sha;
+  assert.equal(git(origin, 'show', `${sha}:a.txt`), 'worktree');
+  assert.equal(git(origin, 'show', `${sha}:ignored.log`), 'forced', 'a force-added ignored file is kept');
+  assert.notEqual(gitSpawnSync(['cat-file', '-e', `${sha}:gone.txt`], { cwd: origin }).status, 0);
+  assert.ok(fs.readFileSync(index).equals(bytes), 'the index is byte for byte the same');
+  assert.equal(fs.statSync(index).mtimeMs, mtime);
+  assert.equal(git(clone, 'show', ':a.txt'), 'staged');
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('w6998, the second review H1 and the w7016 review M5: no hook the worker could plant runs, and the push lands', async () => {
+  const { root, origin, clone } = setup();
+  const ran = path.join(root, 'hook-ran');
+  // In the clone's own hooks and in the folders of the scratch space, which sits in the moved worker's temp folder.
+  const scratch = path.join(root, 'ffa-abcdef12', RESCUE_SCRATCH);
+  for (const dir of [path.join(clone, '.git', 'hooks'), path.join(scratch, 'no-hooks'), path.join(scratch, 'hooks')]) {
+    fs.mkdirSync(dir, { recursive: true });
+    for (const h of ['pre-push', 'reference-transaction', 'post-commit', 'pre-commit', 'post-index-change']) {
+      fs.writeFileSync(path.join(dir, h), `#!/bin/sh\necho "${dir} ${h}" >> '${ran}'\nexit 0\n`);
+      fs.chmodSync(path.join(dir, h), 0o755);
+    }
+  }
+  fs.writeFileSync(path.join(clone, 'a.txt'), 'two\n');
+  const r = await runMoveRescue(deps(root, { targets: [{ dir: clone, label: 'sandbox slot2' }], scratch }));
+  const c = r.checkouts[0]!;
+  assert.ok(c.rescue?.pushed, JSON.stringify(c));
+  assert.equal(git(origin, 'rev-parse', `refs/heads/${c.rescue!.ref}`), c.rescue!.sha);
+  assert.equal(fs.existsSync(ran) ? fs.readFileSync(ran, 'utf8') : '', '', 'no planted hook ran');
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('w6998, the second review L4: a checkout another worker took during the rescue is not saved, and one past its time is not either', async () => {
+  const { root, origin, clone } = setup();
+  fs.writeFileSync(path.join(clone, 'a.txt'), 'two\n');
+  const before = git(origin, 'for-each-ref');
+  const ran: string[] = [];
+  const watched: MoveRescueDeps['git'] = (args, cwd, env) => (ran.push(args.join(' ')), runGit(args, cwd, env));
+  const taken = await runMoveRescue(deps(root, { targets: [{ dir: clone, label: 'sandbox slot2' }], git: watched, stillOurs: () => 'sandbox slot2 was not saved: worker 99 took it during the rescue' }));
+  assert.equal(taken.checkouts[0]!.rescue, undefined);
+  assert.ok(!ran.some((a) => / add -A|write-tree/.test(` ${a}`)), `no snapshot of a taken checkout: ${ran.join('; ')}`);
+  assert.match(taken.checkouts[0]!.error ?? '', /worker 99 took it/);
+  const late = await runMoveRescue(deps(root, { targets: [{ dir: clone, label: 'sandbox slot2' }], deadline: Date.now() - 1 }));
+  assert.match(late.checkouts[0]!.error ?? '', /ran out of its time/);
+  assert.equal(git(origin, 'for-each-ref'), before);
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+/** A bare repository the worker made, with a pre-receive hook that writes what it saw to `ran`. */

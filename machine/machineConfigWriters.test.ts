@@ -6,10 +6,10 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { linuxWriters, macWriters, windowsWritersProblem, WRITERS_UNREAD } from './machineConfigWriters.ts';
-import { machineConfigTrust, readMachineConfigReport, writeMachineConfigFile } from './machineConfig.ts';
-import { machineConfigLine, sanitizeMachineConfigReport, workerFenceOf, type MachineConfigReport } from '../shared/machineConfig.ts';
-import { machineConfigBeforeLines } from '../scripts/worker/worker.ts';
+import { inheritedNote, linuxWriters, machineConfigWriters, macWriters, repairMachineConfigWriters, windowsWritersProblem, WRITERS_UNREAD } from './machineConfigWriters.ts';
+import { machineConfigTrust, readMachineConfigReport, writeMachineConfigFile, writeMachineConfigPortal } from './machineConfig.ts';
+import { CONFIG_DAEMON_KEYS, SWITCH_DAEMON_KEYS, convergeDaemonConfig, machineConfigLine, machineConfigWritersMode, sanitizeMachineConfigReport, workerFenceOf, type MachineConfigReport } from '../shared/machineConfig.ts';
+import { machineConfigBefore, machineConfigBeforeLines, machineConfigWritersFlag } from '../scripts/worker/worker.ts';
 
 const me = 'S-1-5-21-1-2-3-1001';
 const task = 'S-1-5-21-1-2-3-1002';
@@ -156,4 +156,231 @@ test('w7076: the write makes a new temp file of its own, so one planted at the o
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// ---------------------------------------------------------------- w7076 enforce (daemon.json machineConfigWriters)
+
+const fileOf = (dir: string, daemon: Record<string, unknown> = {}) => {
+  const file = path.join(dir, 'machine.json');
+  writeMachineConfigFile(file, { version: 1, id: 'm5', daemon: { writeLock: true, ...daemon }, portal: {}, holds: {} });
+  return file;
+};
+const OPEN = 'everyone can write the file (mode 666)';
+
+test('w7076 enforce: machineConfigWriters is a daemon.json switch, warn unless it says enforce, and a file carrying it changes nothing', () => {
+  assert.equal(machineConfigWritersMode(undefined), 'warn');
+  assert.equal(machineConfigWritersMode('on'), 'warn');
+  assert.equal(machineConfigWritersMode('enforce'), 'enforce');
+  assert.ok(SWITCH_DAEMON_KEYS.includes('machineConfigWriters'));
+  assert.ok(!CONFIG_DAEMON_KEYS.includes('machineConfigWriters'), 'the file never turns its own writers check on or off');
+  const daemon = { id: 'm5', writeLock: true, machineConfig: 'enforce' };
+  for (const says of ['enforce', 'warn']) {
+    const text = JSON.stringify({ version: 1, id: 'm5', daemon: { writeLock: true, machineConfigWriters: says }, portal: {}, holds: {} });
+    // As with machineConfig in the file: not a key its daemon section holds, so the file is refused and nothing is taken.
+    const c = convergeDaemonConfig({ daemon, id: 'm5', platform: 'linux', read: { state: 'read', text }, writersProblem: OPEN });
+    assert.match(c.held ?? '', /machineConfigWriters is not a key the daemon section holds/, `a file saying ${says} does not turn the writers hold on`);
+    assert.deepEqual([c.daemon, c.changed], [daemon, []], `nor is ${says} taken into daemon.json`);
+    const on = convergeDaemonConfig({ daemon: { ...daemon, machineConfigWriters: 'enforce' }, id: 'm5', platform: 'linux', read: { state: 'read', text: text.replace(`"machineConfigWriters":"${says}"`, '"machineConfigWriters":"warn"') }, writersProblem: OPEN });
+    assert.equal(on.held, `others can write the file (w7076): ${OPEN}`, 'nor turns it off');
+    assert.equal(on.daemon.machineConfigWriters, 'enforce');
+  }
+  // machineConfig warn: nothing holds, whatever machineConfigWriters says.
+  assert.equal(convergeDaemonConfig({ daemon: { ...daemon, machineConfig: 'warn', machineConfigWriters: 'enforce' }, id: 'm5', platform: 'linux', read: { state: 'read', text: '{}' }, writersProblem: OPEN }).held, undefined);
+});
+
+test('w7076 enforce: the daemon holds a file others can write, an unread answer holds and is retried, and a writers-warn verdict is not trusted under enforce', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'w7076-enforce-'));
+  try {
+    const file = fileOf(dir);
+    const cfgFile = path.join(dir, 'daemon.json');
+    const fence = workerFenceOf(process.platform);
+    const warnD = { id: 'm5', machineConfig: 'enforce', [fence.key]: fence.want };
+    const enfD = { ...warnD, machineConfigWriters: 'enforce' };
+    const ownerCheck = async () => undefined;
+    const open = async () => OPEN;
+    // Writers warn: said, the file trusted (as today).
+    const tWarn = await machineConfigTrust({ daemon: warnD, id: 'm5', home: dir, file, ownerCheck, writersCheck: open });
+    assert.equal(tWarn.held, undefined);
+    assert.equal(readMachineConfigReport({ daemon: warnD, home: dir, file, trust: tWarn }).trusted, true);
+    // That verdict, read under writers enforce: not checked yet, and the portal's write is refused (the file unchanged).
+    fs.writeFileSync(cfgFile, JSON.stringify(enfD));
+    const switched = readMachineConfigReport({ configFile: cfgFile, home: dir, file, trust: tWarn });
+    assert.deepEqual([switched.trusted, switched.held, switched.unchecked], [undefined, 'not checked yet', true]);
+    const bytes = fs.readFileSync(file, 'utf8');
+    assert.match(writeMachineConfigPortal({ configFile: cfgFile, home: dir, file, trust: tWarn, values: { maxUnity: 1 } }) ?? '', /changed since its check/);
+    assert.equal(fs.readFileSync(file, 'utf8'), bytes, 'nothing was written');
+    // Writers enforce: held for its writers, with no retry (a real verdict).
+    const tEnf = await machineConfigTrust({ configFile: cfgFile, id: 'm5', home: dir, file, ownerCheck, writersCheck: open });
+    assert.equal(tEnf.held, `others can write the file (w7076): ${OPEN}`);
+    assert.equal(tEnf.retry, undefined);
+    const r = readMachineConfigReport({ configFile: cfgFile, home: dir, file, trust: tEnf });
+    assert.deepEqual([r.trusted, r.held, r.writersMode], [undefined, tEnf.held, 'enforce']);
+    assert.match(writeMachineConfigPortal({ configFile: cfgFile, home: dir, file, trust: tEnf, values: { maxUnity: 1 } }) ?? '', /others can write the file \(w7076\)/);
+    const line = machineConfigLine(sanitizeMachineConfigReport(r), {}, {}, []) ?? '';
+    assert.match(line, /the portal takes nothing from the file: others can write the file \(w7076\): everyone can write the file \(mode 666\)/);
+    assert.doesNotMatch(line, /warn only: its values are still taken/);
+    // An answer that could not be read holds too (it fails closed), in its own words, and is tried again.
+    for (const writersCheck of [async () => `${WRITERS_UNREAD} (powershell timed out)`, async () => Promise.reject(new Error('powershell timed out'))]) {
+      const u = await machineConfigTrust({ configFile: cfgFile, id: 'm5', home: dir, file, ownerCheck, writersCheck });
+      assert.equal(u.held, 'who else can write the file could not be read (w7076) (powershell timed out)');
+      assert.equal(u.retry, true);
+    }
+    // Nobody else: trusted, and the portal's write goes in.
+    const ok = await machineConfigTrust({ configFile: cfgFile, id: 'm5', home: dir, file, ownerCheck, writersCheck: async () => undefined });
+    assert.equal(ok.held, undefined);
+    assert.equal(readMachineConfigReport({ configFile: cfgFile, home: dir, file, trust: ok }).trusted, true);
+    assert.equal(writeMachineConfigPortal({ configFile: cfgFile, home: dir, file, trust: ok, values: { maxUnity: 1 } }), undefined);
+    assert.notEqual(fs.readFileSync(file, 'utf8'), bytes);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('w7076 enforce: the update repairs the file before it holds it, holds only while others can still write it, and machine_config_writers warn takes its values again', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'w7076-before-'));
+  try {
+    const file = fileOf(dir, { sandboxIdleStopMinutes: 4 });
+    const fenced = { id: 'm5', portalUrl: 'https://p', writeLock: true, machineConfig: 'enforce' };
+    let open = true;
+    let repairs = 0;
+    const hooks = (fixes: boolean) => ({
+      file,
+      platform: 'linux' as const,
+      ownerCheck: async () => undefined,
+      writersCheck: async () => (open ? OPEN : undefined),
+      repair: async () => {
+        repairs++;
+        if (fixes) open = false;
+        return [fixes ? `Machine config (w7076): ${file} was open to other writers (${OPEN}); now only its owner, administrators and SYSTEM (root) can write it.` : `WARNING: machine config (w7076): ${file} can still be written by others after its repair: ${OPEN}.`];
+      },
+    });
+    // Writers warn (unset): said, its values taken, nothing repaired.
+    const warn = await machineConfigBefore(fenced, {}, 'm5', hooks(true));
+    assert.deepEqual([warn.converge.held, warn.converge.daemon.sandboxIdleStopMinutes, repairs], [undefined, 4, 0]);
+    assert.match(machineConfigBeforeLines(warn)[0], /w7076, warn only\): others can write/);
+    // Writers enforce, the repair closes it: checked again, not held, its values taken; the lines say the repair first.
+    const fixed = await machineConfigBefore({ ...fenced, machineConfigWriters: 'enforce' }, {}, 'm5', hooks(true));
+    assert.deepEqual([fixed.converge.held, fixed.writers, fixed.converge.daemon.sandboxIdleStopMinutes, repairs], [undefined, undefined, 4, 1]);
+    const fixedLines = machineConfigBeforeLines(fixed);
+    assert.match(fixedLines[0], /was open to other writers .*now only its owner/);
+    assert.match(fixedLines[1], /daemon.json takes 1 value\(s\)/);
+    // Still open after the repair: held, daemon.json as it was, and the lines say both.
+    open = true;
+    const held = await machineConfigBefore({ ...fenced, machineConfigWriters: 'enforce' }, {}, 'm5', hooks(false));
+    assert.equal(repairs, 2);
+    assert.equal(held.converge.held, `others can write the file (w7076): ${OPEN}`);
+    assert.equal(held.converge.daemon.sandboxIdleStopMinutes, undefined);
+    const heldLines = machineConfigBeforeLines(held);
+    assert.equal(heldLines.length, 2, heldLines.join('\n'));
+    assert.match(heldLines[0], /can still be written by others after its repair/);
+    assert.match(heldLines[1], /^WARNING: machine config \(w7076, enforce\): .* held for its writers, not acted on: others can write the file \(w7076\): everyone can write the file \(mode 666\), still after its repair\. .*machine_config_writers warn/);
+    // The way back: the same file, an update with --machine-config-writers warn: not held, its values taken, and the
+    // daemon.json the update writes holds machineConfigWriters warn. No repair runs in warn.
+    const back = await machineConfigBefore({ ...fenced, machineConfigWriters: 'enforce' }, { machineConfigWriters: 'warn' }, 'm5', hooks(false));
+    assert.equal(repairs, 2);
+    assert.deepEqual([back.converge.held, back.converge.daemon.sandboxIdleStopMinutes, back.converge.daemon.machineConfigWriters], [undefined, 4, 'warn']);
+    assert.match(machineConfigBeforeLines(back)[0], /w7076, warn only\): others can write/);
+    // A check that could not run: no repair (nothing to go on), held in its own words.
+    const unread = await machineConfigBefore({ ...fenced, machineConfigWriters: 'enforce' }, {}, 'm5', { ...hooks(true), writersCheck: async () => `${WRITERS_UNREAD} (x)` });
+    assert.equal(repairs, 2);
+    assert.equal(unread.converge.held, 'who else can write the file could not be read (w7076) (x)');
+    assert.doesNotMatch(machineConfigBeforeLines(unread).join('\n'), /still after its repair|others can write/);
+    // The fence off: held for the fence, no repair (the file is not acted on).
+    const off = await machineConfigBefore({ ...fenced, writeLock: false, machineConfigWriters: 'enforce' }, {}, 'm5', hooks(true));
+    assert.equal(repairs, 2);
+    assert.match(off.converge.held ?? '', /fence is off/);
+    assert.equal(machineConfigWritersFlag('warn'), 'warn');
+    assert.equal(machineConfigWritersFlag(undefined), undefined);
+    assert.throws(() => machineConfigWritersFlag('on'), /--machine-config-writers is warn or enforce, not "on"/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('w7076 (review w7097 P3 #2): a writers check that could not run is said as such, never as others who can write the file', () => {
+  const unread = `${WRITERS_UNREAD} (PowerShell's answer was cut short)`;
+  const r: MachineConfigReport = { path: '/x/machine.json', state: 'ok', daemon: [], unknown: [], writers: unread };
+  const line = machineConfigLine(sanitizeMachineConfigReport(r), {}, {}, []) ?? '';
+  assert.match(line, /who else can write the file could not be read \(w7076, warn only: its values are still taken\) \(PowerShell's answer was cut short\)/);
+  assert.doesNotMatch(line, /others can write/);
+  const lines = machineConfigBeforeLines({ file: '/x/machine.json', converge: { mode: 'warn', daemon: {}, changed: [] }, writers: unread });
+  assert.deepEqual(lines, ["WARNING: machine config (w7076, warn only): who else can write /x/machine.json could not be read (PowerShell's answer was cut short). Its values are taken as before."]);
+});
+
+// ---------------------------------------------------------------- w7076 probe follow-ups (w7140, w7141, w7142)
+
+test('w7076 probes: a missing file is not repaired, and enforce never holds a machine for having none yet', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'w7076-missing-'));
+  try {
+    // As on m5 and biscuit: no file, and on m5 no folder either. The real check runs, no stub.
+    for (const file of [path.join(dir, 'machine.json'), path.join(dir, 'FinalFactory', 'machine.json')]) {
+      // Asked directly, the check fails closed (w7145 P1): its callers never ask it about a file they did not read.
+      assert.ok((await machineConfigWriters(file))?.startsWith(WRITERS_UNREAD), `${file}: could not be read`);
+      assert.deepEqual(await repairMachineConfigWriters(file), [], 'nothing to repair');
+      const fence = workerFenceOf(process.platform);
+      const daemon = { id: 'm5', machineConfig: 'enforce', machineConfigWriters: 'enforce', [fence.key]: fence.want };
+      const t = await machineConfigTrust({ daemon, id: 'm5', home: dir, file, ownerCheck: async () => undefined });
+      assert.doesNotMatch(t.held ?? '', /w7076/, 'the daemon holds nothing for writers');
+      assert.equal(t.writers, undefined);
+      const upd = await machineConfigBefore(daemon, { machineConfig: 'enforce', machineConfigWriters: 'enforce' }, 'm5', { file, ownerCheck: async () => undefined });
+      assert.doesNotMatch(upd.converge.held ?? '', /w7076/, 'nor does the update');
+      assert.deepEqual([upd.writers, upd.repaired], [undefined, undefined]);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('w7076 probes: Windows names an inherited grant as inherited, and the older five-field line still reads', () => {
+  const lines = (ace: string) => ['obj dir', 'owner S-1-5-32-544', 'label ok', 'obj file', `owner ${me}`, 'label ok', ace, `me ${me}`, 'end'].join('\n');
+  assert.match(windowsWritersProblem(lines('ace Allow 1245631 0 True S-1-5-11 NT AUTHORITY\\Authenticated Users')) ?? '',
+    /^NT AUTHORITY\\Authenticated Users \(S-1-5-11\) can .* on the file \(inherited from the folder above, which icacls \/reset keeps\)$/);
+  assert.match(windowsWritersProblem(lines('ace Allow 1245631 0 S-1-5-11 NT AUTHORITY\\Authenticated Users')) ?? '', /^NT AUTHORITY\\Authenticated Users \(S-1-5-11\) can .* on the file$/, 'the older line');
+  assert.doesNotMatch(windowsWritersProblem(lines('ace Allow 1245631 0 False S-1-1-0 Everyone')) ?? '', /inherited/);
+  assert.match(windowsWritersProblem(lines('ace Allow 1245631 0 False S-1-1-0 Everyone')) ?? '', /^Everyone \(S-1-1-0\) can /);
+  assert.equal(windowsWritersProblem(lines(`ace Allow 2032127 0 True ${me} BEAST\worker`)), undefined, 'an inherited grant to this account is fine');
+});
+
+test('w7076 probes: Linux says the real mode when an ACL is there (biscuit: 666 read as 646)', () => {
+  const st = { uid: 1000, gid: 1000, mode: 0o100666 };
+  assert.deepEqual(linuxWriters('the file', 'user::rw-\nuser:1001:rw-\ngroup::rw-\nmask::rw-\nother::rw-\n', st, 1000),
+    ['everyone can write the file (mode 666)', 'user 1001 can write the file (its ACL)', 'group gid 1000 can write the file (its ACL)']);
+});
+
+test('w7076 probes (w7145 P1): a file read and then gone by the writers check is held under enforce, by the daemon and the update', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'w7076-gone-'));
+  try {
+    const fence = workerFenceOf(process.platform);
+    const daemon = { id: 'm5', machineConfig: 'enforce', machineConfigWriters: 'enforce', [fence.key]: fence.want };
+    // The real check, run after the file was moved away (someone who can write the folder, between the read and the check).
+    const gone = (file: string) => async () => {
+      fs.rmSync(file);
+      return machineConfigWriters(file);
+    };
+    const f1 = fileOf(dir, { sandboxIdleStopMinutes: 4 });
+    const t = await machineConfigTrust({ daemon, id: 'm5', home: dir, file: f1, ownerCheck: async () => undefined, writersCheck: gone(f1) });
+    assert.match(t.held ?? '', /^who else can write the file could not be read \(w7076\)/, 'the daemon holds it');
+    assert.equal(t.retry, true);
+    const f2 = fileOf(dir, { sandboxIdleStopMinutes: 4 });
+    // The owner check passes, as it would for the real file put back before it.
+    const u = await machineConfigBefore(daemon, { machineConfig: 'enforce', machineConfigWriters: 'enforce' }, 'm5', { file: f2, ownerCheck: async () => undefined, writersCheck: gone(f2) });
+    assert.match(u.converge.held ?? '', /could not be read \(w7076\)/, 'the update holds it');
+    assert.equal(u.converge.daemon.sandboxIdleStopMinutes, undefined, 'and takes none of its values');
+    assert.equal(u.repaired, undefined, 'an unread answer is not repaired');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('w7076 probes (w7145 P3): a folder\'s own inherited grant says the folder above it', () => {
+  const out = ['obj dir', 'owner S-1-5-32-544', 'label ok', 'ace Allow 1245631 0 True S-1-5-11 NT AUTHORITY\\Authenticated Users', 'obj file', `owner ${me}`, 'label ok', `me ${me}`, 'end'].join('\n');
+  assert.match(windowsWritersProblem(out) ?? '', / on its folder \(inherited from the folder above it, which icacls \/reset keeps\)$/);
+});
+
+test('w7076 (w7146 P3): the repair\'s inherited note reads only the clause at an item\'s end, not an account name', () => {
+  const tail = ' (inherited from the folder above, which icacls /reset keeps)';
+  assert.match(inheritedNote(`Users (S-1-5-32-545) can write data on the file${tail}`), /close them there/);
+  assert.match(inheritedNote(`Everyone (S-1-1-0) can write data on the file; Users (S-1-5-32-545) can write data on its folder (inherited from the folder above it, which icacls /reset keeps)`), /close them there/);
+  assert.equal(inheritedNote(`odd${tail} (S-1-5-21-9) can write data on the file`), '', 'the words inside an account name add nothing');
+  assert.equal(inheritedNote('Everyone (S-1-1-0) can write data on the file'), '');
 });

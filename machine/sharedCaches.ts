@@ -2,8 +2,10 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { agentRustToolchainBin, pinnedRustReady } from '../server/agentRust.ts';
 import { agentGhDir, agentUvDir, pinnedGhReady, pinnedUvReady } from '../server/agentUvGh.ts';
 import { MEDIUM_CACHE_CHILD } from '../server/claudeHome.ts';
+import { DAEMON_RUST_FOLDER, PINNED_RUST, PINNED_RUSTUP, rustToolchainFolder, type RustTarget } from '../server/rustPin.ts';
 import { DAEMON_GH_FOLDER, DAEMON_UV_FOLDER, PINNED_GH, PINNED_UV } from '../server/uvGhPin.ts';
 
 /**
@@ -358,6 +360,47 @@ export function pinnedGh(
   });
   const gh = path.join(appDir, DAEMON_GH_FOLDER, 'bin', 'gh');
   return isFile(gh) ? gh : no(`no file at ${gh}`);
+}
+
+/**
+ * w7004: the rustc and cargo of the pinned Rust toolchain (server/rustPin.ts) the baseline probe runs, as pinnedGh: Windows
+ * <root>/tools/rust (agentRustToolchainBin: rustup/toolchains/<toolchain>-<triple>/bin) only when pinnedRustReady's whole-tree stamp checks, Mac and
+ * Linux the same folder under `<daemon folder>/rust-<toolchain>` (tools.sh ff_rust_dir) when both are files; else undefined, and
+ * `why` says why. Warn-only: nothing runs them but the probe, and no PATH holds them. `arch` is process.arch by default. Never throws.
+ */
+export function pinnedRust(
+  root: string | undefined,
+  appDir: string,
+  platform: NodeJS.Platform = process.platform,
+  d: { ready?: (root: string) => { ok: boolean; why: string }; isFile?: (p: string) => boolean; why?: (why: string) => void; arch?: string } = {},
+): { rustc: string; cargo: string } | undefined {
+  const no = (why: string) => {
+    d.why?.(why);
+    return undefined;
+  };
+  const arch = d.arch ?? process.arch;
+  if (platform === 'win32') {
+    if (!root) return no('no worker root');
+    const r = (d.ready ?? ((x: string) => pinnedRustReady(x, arch)))(root);
+    if (!r.ok) return no(r.why);
+    const bin = agentRustToolchainBin(root, arch);
+    return bin ? { rustc: path.win32.join(bin, 'rustc.exe'), cargo: path.win32.join(bin, 'cargo.exe') } : no(`no pinned rustup ${PINNED_RUSTUP.version} build for win32-${arch}`);
+  }
+  if (platform !== 'darwin' && platform !== 'linux') return no(`no pinned Rust ${PINNED_RUST.toolchain} for ${platform}`);
+  const target = `${platform}-${arch}` as RustTarget;
+  if (!PINNED_RUSTUP.assets[target]) return no(`no pinned rustup ${PINNED_RUSTUP.version} build for ${target}`);
+  const isFile = d.isFile ?? ((p: string) => {
+    try {
+      return fs.statSync(p, { throwIfNoEntry: false })?.isFile() === true;
+    } catch {
+      return false;
+    }
+  });
+  const bin = path.join(appDir, DAEMON_RUST_FOLDER, 'rustup', 'toolchains', rustToolchainFolder(target), 'bin');
+  const rustc = path.join(bin, 'rustc');
+  const cargo = path.join(bin, 'cargo');
+  const missing = [rustc, cargo].filter((p) => !isFile(p));
+  return missing.length ? no(`no file at ${missing.join(' or ')}`) : { rustc, cargo };
 }
 
 /** The bytes `uv cache prune` says it removed ("Removed 67 files (527.2KiB)"), 0 when it removed nothing. */

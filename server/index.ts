@@ -26,7 +26,7 @@ import { MaxManager } from './max.ts';
 import { IntakeManager } from './intake.ts';
 import { BugThreadWatch } from './bugThreads.ts';
 import { FfboxBugThreads } from './ffboxBugThreads.ts';
-import { setAppConfig, toggleNightly } from './appConfig.ts';
+import { setAppConfig, setMachineAppConfigFields, toggleNightly } from './appConfig.ts';
 import { LedgerSweep, slugOf } from './ledgerSweep.ts';
 import { AutoDeploy, ghAutoDeploy, heldLine, sameCommit, type BatchPr } from './autoDeploy.ts';
 import { DEPLOY_NOTICE_LIMITS, DeployNotice, prsInRelease } from './deployNotice.ts';
@@ -460,16 +460,7 @@ machines.activityFor = (id) => machineActivityPause(cfg, id);
 machines.personPlayFor = (id) => machinePersonPlay(cfg, id);
 // w7002: an enforcing machine's config file's personPlay, activityPause or cleanup, field by field (every machine's
 // cleanup.staleOutput stays the portal's).
-machines.setMachineAppConfig = (id, key, value) => {
-  // Only the fields that differ become this machine's own: the rest still follow a change made for every machine (w7002
-  // review 4).
-  const was = (key === 'personPlay' ? machinePersonPlay(cfg, id) : key === 'activityPause' ? machineActivityPause(cfg, id) : machineCleanupSettings(cfg, id)) as unknown as Record<string, unknown>;
-  for (const [field, v] of Object.entries(value)) {
-    if (key === 'cleanup' && field === 'staleOutput') continue;
-    if (JSON.stringify(was[field]) === JSON.stringify(v)) continue;
-    setAppConfig(configPath(), cfg, `machines.${key}.${field}` as Parameters<typeof setAppConfig>[2], v, { machine: id });
-  }
-};
+machines.setMachineAppConfig = (id, key, value) => setMachineAppConfigFields(configPath(), cfg, id, key, value);
 /** Set machine `id`'s activity pause in config (its own entry) and log who did; the caller pushes it to the daemon. */
 function setActivityPause(id: string, a: { enabled?: boolean; idleMinutes?: number }, by: string) {
   const was = machineActivityPause(cfg, id);

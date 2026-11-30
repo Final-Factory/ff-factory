@@ -26,8 +26,9 @@ import { restoreDaemonJsonBefore } from '../../machine/machineConfig.ts';
 import { jobName } from '../../machine/osJob.ts';
 import type { LinkUpdateFlags, LinkUpdateReport } from '../../server/machineProtocol.ts';
 import { linuxControlScript } from '../../server/machineDeployLinux.ts';
-import { linuxCodeFolder, swapBackLinuxCode } from './linuxCode.ts';
 import { macControlScript } from '../../server/machineDeploy.ts';
+import { codeState, putOldCodeBack, restartDaemon, script, shell } from './codeHeal.ts';
+import { UpdateLockRefused, takeUpdateLock, type UpdateLockMode } from './updateLock.ts';
 import * as win from '../../server/machineDeployWin.ts';
 import { jobSection, settingsOfLog } from '../../server/updateLog.ts';
 import { readJson, scrub, updateFiles, writeJson, type UpdateJob } from '../../machine/selfUpdate.ts';
@@ -44,6 +45,10 @@ export interface JobDeps {
   uninstall: (job: UpdateJob) => Promise<void>;
   /** The commit in a daemon code folder (its machine/VERSION): 'app' or 'app.old'. */
   version: (which: 'app' | 'app.old') => string | undefined;
+  /** w7121: whether a code folder holds code the supervisor can start (machine/daemon.ts and VERSION); default: it has a VERSION. */
+  hasCode?: (which: 'app' | 'app.old') => boolean;
+  /** w7121: false when the job went on without the update lock (warn): it then moves no code it did not put in place. */
+  mayHeal?: boolean;
   /** app -> app.failed, app.old -> app, the daemon restarted (its agents run on). */
   swapBack: () => Promise<void>;
   restart: () => Promise<void>;
@@ -121,28 +126,49 @@ async function seenOn(commit: string | undefined, d: JobDeps, restartOnce: boole
  */
 export async function putBack(job: UpdateJob, d: JobDeps): Promise<Outcome> {
   try {
-    if (d.restoreSettings?.()) d.say('\nPut the daemon.json from before this update back (it took values from the machine config file); machineConfig is warn now, so the next update only reports.');
+    if (d.restoreSettings?.()) d.say('\nPut the daemon.json from before this update back (it took values from the machine config file, or turned enforce on); machineConfig is warn now, so the next update only reports.');
   } catch (e) {
     d.say(`FAILED to put the daemon.json from before this update back: ${(e as Error).message.split(/\r?\n/)[0]}`);
   }
   const now = d.version('app');
   const old = d.version('app.old');
-  if (job.commit && sameCommit(now, job.commit) && job.before && sameCommit(old, job.before)) {
-    d.say(`\nPutting ${job.before.slice(0, 12)} back (app.old; the new code goes to app.failed) and restarting the daemon; its agents run on...`);
+  const has = d.hasCode ?? ((which: 'app' | 'app.old') => d.version(which) !== undefined);
+  if (!has('app') && has('app.old') && old && d.mayHeal !== false) {
+    // w7121: app holds no code (two updates overlapped: LothDesktop, 2026-11-29), app.old does: whatever commit it is, it beats none.
+    d.say(`\nThe daemon's app folder holds no code (no machine/daemon.ts or VERSION) and app.old holds ${old.slice(0, 12)}: putting it back (app -> app.failed) and restarting the daemon; its agents run on (w7121)...`);
     try {
       await d.swapBack();
     } catch (e) {
       d.say(`FAILED to put it back: ${(e as Error).message}`);
-      return { ok: false, exit: 1, before: job.before, after: d.version('app'), rollback: 'failed', note: `the new daemon did not come back, and putting ${job.before.slice(0, 9)} back failed: ${(e as Error).message}` };
+      return { ok: false, exit: 1, before: job.before, after: d.version('app'), rollback: 'failed', note: `the daemon's app folder held no code, and putting app.old (${old.slice(0, 9)}) back failed: ${(e as Error).message}` };
     }
-    const back = await seenOn(job.before, d, true);
-    d.say(back ? `Put back: the portal sees the daemon online on ${job.before.slice(0, 12)} again.` : `FAILED: ${job.before.slice(0, 12)} is back on disk, but the portal does not see its daemon online.`);
-    return { ok: false, exit: 1, before: job.before, after: d.version('app'), rollback: back ? 'ok' : 'failed', note: back ? `the new daemon did not come back healthy, so the job put ${job.before.slice(0, 9)} back` : `the new daemon did not come back, and the daemon put back (${job.before.slice(0, 9)}) is not online either: it needs a person (the machine's daemon log)` };
+    const back = await seenOn(old, d, true);
+    d.say(back ? `Put back: the portal sees the daemon online on ${old.slice(0, 12)}.` : `FAILED: ${old.slice(0, 12)} is back on disk, but the portal does not see its daemon online.`);
+    return { ok: false, exit: 1, before: job.before, after: d.version('app'), rollback: back ? 'ok' : 'failed', note: back ? `the daemon's app folder held no code, so the job put app.old (${old.slice(0, 9)}) back and its daemon is online` : `the daemon's app folder held no code; app.old (${old.slice(0, 9)}) is back on disk but its daemon is not online: it needs a person (the machine's daemon log)` };
+  }
+  // w7121: job.before is unknown when the job began on an app without code; its update's swap then kept the code that
+  // ran before (put back by the installer, or found) as app.old, and that is what to put back.
+  const prev = job.before ?? (d.mayHeal !== false && has('app.old') ? old : undefined);
+  if (job.commit && sameCommit(now, job.commit) && prev && sameCommit(old, prev)) {
+    d.say(`\nPutting ${prev.slice(0, 12)} back (app.old; the new code goes to app.failed) and restarting the daemon; its agents run on...`);
+    try {
+      await d.swapBack();
+    } catch (e) {
+      d.say(`FAILED to put it back: ${(e as Error).message}`);
+      return { ok: false, exit: 1, before: job.before ?? prev, after: d.version('app'), rollback: 'failed', note: `the new daemon did not come back, and putting ${prev.slice(0, 9)} back failed: ${(e as Error).message}` };
+    }
+    const back = await seenOn(prev, d, true);
+    d.say(back ? `Put back: the portal sees the daemon online on ${prev.slice(0, 12)} again.` : `FAILED: ${prev.slice(0, 12)} is back on disk, but the portal does not see its daemon online.`);
+    return { ok: false, exit: 1, before: job.before ?? prev, after: d.version('app'), rollback: back ? 'ok' : 'failed', note: back ? `the new daemon did not come back healthy, so the job put ${prev.slice(0, 9)} back` : `the new daemon did not come back, and the daemon put back (${prev.slice(0, 9)}) is not online either: it needs a person (the machine's daemon log)` };
   }
   if (job.before && sameCommit(now, job.before)) {
     // The installer stopped before it swapped the code (a prerequisite, npm ci): the daemon that ran before is the one there.
     const up = await seenOn(job.before, d, true);
     return { ok: false, exit: 1, before: job.before, after: now, note: up ? `the update did not put the new code in place; the daemon on ${job.before.slice(0, 9)} keeps working` : `the update did not put the new code in place, and the daemon on ${job.before.slice(0, 9)} is not online: it needs a person (the machine's daemon log)` };
+  }
+  if (now && has('app') && (await seenOn(now, d, true))) {
+    // w7121: another update (a hand-run installer) put its own good code in place, and its daemon is online: nothing to put back.
+    return { ok: false, exit: 1, before: job.before, after: now, note: `the daemon's code is ${now.slice(0, 9)}, neither the new ${job.commit?.slice(0, 9)} nor the ${job.before?.slice(0, 9) ?? 'unknown'} before (another update or a put-back of app.old put it there), and the daemon on it is online: nothing was put back` };
   }
   return { ok: false, exit: 1, before: job.before, after: now, rollback: 'failed', note: `the daemon's code on disk is ${now ?? 'unknown'}, neither the new ${job.commit?.slice(0, 9)} nor the ${job.before?.slice(0, 9) ?? 'unknown'} before, so nothing was put back: it needs a person` };
 }
@@ -206,23 +232,6 @@ export function jobLog(file: string, id: string): Pick<LinkUpdateReport, 'log' |
 
 // ---------------------------------------------------------------- the real job
 
-const shell = (cmd: string, args: string[], input?: string) =>
-  new Promise<{ code: number; out: string }>((resolve) => {
-    const p = spawn(cmd, args, { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
-    let out = '';
-    p.stdout.on('data', (b) => (out += b));
-    p.stderr.on('data', (b) => (out += b));
-    p.on('error', (e) => resolve({ code: -1, out: e.message }));
-    p.on('close', (code) => resolve({ code: code ?? -1, out }));
-    p.stdin.end(input ?? '');
-  });
-
-async function script(what: string, platform: NodeJS.Platform, text: string): Promise<string> {
-  const r = platform === 'win32' ? await shell('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', Buffer.from(text, 'utf16le').toString('base64')]) : await shell('bash', ['-s'], text);
-  if (r.code !== 0) throw new Error(`${what} failed (${r.code}): ${r.out.trim().slice(-400)}`);
-  return r.out;
-}
-
 /** The settings the portal named over the link, as the installer's update takes them; those it left out are carried. Exported for tests. */
 export function updateFlagsOf(source: string, f: LinkUpdateFlags): UpdateFlags {
   return {
@@ -256,26 +265,18 @@ export function updateFlagsOf(source: string, f: LinkUpdateFlags): UpdateFlags {
     ...(f.slotClaudeHome === 'off' || f.slotClaudeHome === 'warn' || f.slotClaudeHome === 'on' ? { slotClaudeHome: f.slotClaudeHome } : {}),
     ...(f.helperHeal === 'off' || f.helperHeal === 'warn' || f.helperHeal === 'on' ? { helperHeal: f.helperHeal } : {}),
     ...(f.machineConfig === 'warn' || f.machineConfig === 'enforce' ? { machineConfig: f.machineConfig } : {}),
+    ...(f.machineConfigWriters === 'warn' || f.machineConfigWriters === 'enforce' ? { machineConfigWriters: f.machineConfigWriters } : {}),
   };
 }
 
 function realDeps(job: UpdateJob, say: (l: string) => void): JobDeps {
   const platform = process.platform;
   const svc = { task: job.service, only: true };
-  const versionIn = (dir: string) => {
-    try {
-      return fs.readFileSync(path.join(linuxCodeFolder(job.appDir, dir as 'app' | 'app.old'), 'machine', 'VERSION'), 'utf8').trim() || undefined;
-    } catch {
-      return undefined;
-    }
-  };
-  const restart = async () => {
-    if (platform === 'win32') await script('restarting the daemon', platform, win.controlScript('restart', job.appDir, svc));
-    else await script('restarting the daemon', platform, platform === 'linux' ? linuxControlScript('restart', job.service) : macControlScript('restart', job.service));
-  };
+  const restart = () => restartDaemon(job.appDir, job.service, platform);
   return {
     say,
-    version: (which) => versionIn(which),
+    version: (which) => codeState(job.appDir, which).version,
+    hasCode: (which) => codeState(job.appDir, which).good,
     async update(j) {
       const w = await import('./worker.ts');
       return w.update(j.root, updateFlagsOf(updateFiles(j.appDir).src, j.flags ?? {}));
@@ -290,12 +291,8 @@ function realDeps(job: UpdateJob, say: (l: string) => void): JobDeps {
       else say(await script('unloading the daemon', platform, platform === 'linux' ? linuxControlScript('uninstall', j.service, j.appDir) : macControlScript('uninstall', j.service, j.appDir)));
     },
     async swapBack() {
-      if (platform === 'win32') {
-        say((await script('putting the old code back', platform, win.rollbackScript(job.appDir, svc))).trim());
-        return;
-      }
-      swapBackLinuxCode(job.appDir);
-      await restart();
+      const out = await putOldCodeBack(job.appDir, job.service, platform);
+      if (out) say(out);
     },
     restart,
     restoreSettings: () => restoreDaemonJsonBefore(job.appDir),
@@ -308,6 +305,37 @@ function realDeps(job: UpdateJob, say: (l: string) => void): JobDeps {
     },
     save: (j) => writeJson(updateFiles(j.appDir).job, j),
   };
+}
+
+/**
+ * w7121: the mode every link job takes the daemon's update lock in until the enforce PR (lothsahn's lockout rule): a live
+ * holder (a hand-run installer) is waited for up to UPDATE_LOCK.waitMs, then the job says it would refuse and goes on.
+ */
+export const LINK_JOB_LOCK_MODE: UpdateLockMode = 'warn';
+
+/**
+ * Run an update or unload holding the daemon folder's update lock (w7121, scripts/worker/updateLock.ts), across its put-back
+ * too; the installer's update the job runs takes the same lock in this process, as the holder's own. A tools run touches no
+ * daemon code and takes none. Refused (enforce only): the job ends failed with the holder named, and nothing was changed.
+ * Exported for tests.
+ */
+export async function runLocked(job: UpdateJob, say: (l: string) => void, run: (held: boolean) => Promise<Outcome>, lockDeps: Partial<Parameters<typeof takeUpdateLock>[2]> = {}): Promise<Outcome> {
+  if (job.form === 'tools') return run(false);
+  let lock: Awaited<ReturnType<typeof takeUpdateLock>>;
+  try {
+    lock = await takeUpdateLock(job.appDir, `the link update job ${job.id.slice(0, 8)} (${job.form}${job.commit ? ` to ${job.commit.slice(0, 12)}` : ''})`, { say, mode: LINK_JOB_LOCK_MODE, ...lockDeps });
+  } catch (e) {
+    if (e instanceof UpdateLockRefused) {
+      say(e.message);
+      return { ok: false, exit: 1, note: e.message };
+    }
+    throw e;
+  }
+  try {
+    return await run(lock.held);
+  } finally {
+    lock.release();
+  }
 }
 
 export async function main(argv = process.argv.slice(2)): Promise<number> {
@@ -341,7 +369,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
   say(`\n${new Date().toISOString()} FF Factory update job ${job.id}: ${job.form}${job.commit ? ` to ff-factory ${job.commit.slice(0, 12)}` : ''} (w1596, the portal asked over the daemon's link).`);
   Object.assign(job, { phase: 'running', pid: process.pid });
   writeJson(file, job);
-  const out = await runJob(job, realDeps(job, say), resumed).catch((e): Outcome => ({ ok: false, exit: 1, note: `the job failed: ${(e as Error).message}` }));
+  const out = await runLocked(job, say, (held) => runJob(job, { ...realDeps(job, say), mayHeal: held }, resumed)).catch((e): Outcome => ({ ok: false, exit: 1, note: `the job failed: ${(e as Error).message}` }));
   say(`${new Date().toISOString()} job ${job.id}: ${out.ok ? 'done' : 'FAILED'}${out.note ? ` (${out.note})` : ''}.`);
   const report: LinkUpdateReport = { id: job.id, form: job.form === 'tools' ? 'tools' : 'update', commit: job.commit ?? '', ...out, ...jobLog(f.log, job.id), at: new Date().toISOString() };
   writeJson(f.result, report);

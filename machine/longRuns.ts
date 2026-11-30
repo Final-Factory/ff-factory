@@ -45,6 +45,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { RpcRefused, type Caller, type RpcHandler } from './daemonRpc.ts';
 import { capsFor, type CapsMode } from './workerCaps.ts';
+import { bootFor, lockDeadSinceBoot, oursFor, pidAlive } from './pids.ts';
 
 export type LongRunsSetting = 'off' | 'warn' | 'on';
 
@@ -163,14 +164,6 @@ const inside = (dir: string, p: string) => {
   return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
 };
 
-function pidAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    return (e as NodeJS.ErrnoException).code === 'EPERM';
-  }
-}
 
 /** The sandbox's sanctioned script as a plain file of the sandbox (no link out); one answer for every refusal. */
 function scriptOf(sandbox: string): string {
@@ -349,7 +342,7 @@ function joinJobReal(helper: string, pid: number, mode: CapsMode): Promise<boole
 }
 
 /** The runs this daemon started that are still alive, from their records. */
-export function liveRuns(d: Pick<LongRunsDeps, 'dir' | 'alive'>): LongRun[] {
+export function liveRuns(d: Pick<LongRunsDeps, 'dir' | 'alive'>, boot = bootFor(d.alive ?? pidAlive)): LongRun[] {
   const alive = d.alive ?? pidAlive;
   let names: string[] = [];
   try {
@@ -361,7 +354,7 @@ export function liveRuns(d: Pick<LongRunsDeps, 'dir' | 'alive'>): LongRun[] {
   for (const n of names) {
     try {
       const r = JSON.parse(fs.readFileSync(path.join(d.dir, n), 'utf8')) as LongRun;
-      if (alive(r.pid)) out.push(r);
+      if (alive(r.pid) && !lockDeadSinceBoot(Date.parse(r.startedAt), r.pid, boot, oursFor(alive))) out.push(r); // w7132
       else fs.rmSync(path.join(d.dir, n), { force: true });
     } catch {
       // a half-written record: the next look

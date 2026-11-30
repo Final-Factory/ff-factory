@@ -306,9 +306,9 @@ function sharedLockLabels(i: LowTargetsInput, dirs: string[], medium: string[]):
 
 /**
  * The children of `<root>/tools` only the daemon and `worker.ts tools` write, kept Medium (w5717 node; w5838 the rest; w7004 the
- * placed uv and gh, which Low agents read and run: server/agentUvGh.ts).
+ * placed uv and gh, which Low agents read and run: server/agentUvGh.ts; w7004 the pinned rustup and Rust toolchain: server/agentRust.ts).
  */
-export const MEDIUM_TOOLS = ['node', 'low', 'unity-low', 'uv', 'gh'];
+export const MEDIUM_TOOLS = ['node', 'low', 'unity-low', 'uv', 'gh', 'python', 'rust'];
 
 /**
  * w6101: `<root>/tools/shims`, the Windows shims folder from w5838 until the move to `<root>/tools-medium/shims`. Out of
@@ -317,11 +317,11 @@ export const MEDIUM_TOOLS = ['node', 'low', 'unity-low', 'uv', 'gh'];
  */
 export const OLD_TOOLS_SHIMS = 'shims';
 /**
- * w7004: the stages and put-aside copies of the placed uv and gh (server/agentUvGh.ts, `uv-<version>.part-<ts>`,
- * `gh.old-<ts>`), left out of the walk: one it labelled Low mid-placement would carry that label into `tools\uv` with the
+ * w7004: the stages and put-aside copies of the placed uv, gh and rust (server/agentUvGh.ts, `uv-<version>.part-<ts>`,
+ * `gh.old-<ts>`; server/agentRust.ts), left out of the walk: one it labelled Low mid-placement would carry that label into `tools\uv` with the
  * rename. Left alone, they inherit Medium from `tools`.
  */
-const UV_GH_PASSING = /^(?:uv|gh)(?:-\d[\w.]*\.part(?:-\d+)?|\.old-\d+)$/i;
+const UV_GH_PASSING = /^(?:uv|gh|python|rust)(?:-\d[\w.]*\.part(?:-\d+)?|\.old-\d+)$/i;
 /** A tools child the fence keeps Medium: MEDIUM_TOOLS, uv's and gh's stages (w7004), and the old shims folder while it is there (w6101). */
 const keptMediumTool = (name: string) => MEDIUM_TOOLS.includes(name.toLowerCase()) || name.toLowerCase() === OLD_TOOLS_SHIMS || UV_GH_PASSING.test(name);
 

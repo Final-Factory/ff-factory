@@ -278,7 +278,7 @@ test('the scripts take only plain folder paths; the stop refuses while a job run
   assert.match(winCheckScript(OLD, NEW), /starts \$to already"\); exit 3/);
   assert.match(re, /\$t\.Count -ne 1/);
   assert.match(re, /ExecutionTimeLimit = 'PT0S'/);
-  assert.match(re, /if \(\$t\.Count -eq 0\) \{ \$d = & \$starts \$to/);
+  assert.match(re, /if \(\$t\.Count -eq 0\) \{ \$d = @\(& \$starts \$to\)/);
   assert.doesNotMatch(winStartScript(NEW), /Stop-ScheduledTask/);
   assert.match(winStartScript(NEW), /exit 5/);
   const stop = winStopScript(7, OLD);
@@ -332,5 +332,39 @@ test('the copy leaves the job, log and temp folders, points .env at the new fold
     assert.ok(fs.existsSync(path.join(kept, 'bin', 'Runner.Listener')));
   } finally {
     fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+// w7019: on BEAST, Windows PowerShell 5.1 unwrapped the one task found (`$t = & $starts $from`) into one CimInstance
+// whose .Count was not 1, so the check refused (exit 3). Run the scripts under powershell.exe 5.1 with
+// one fake task (a function named Get-ScheduledTask shadows the cmdlet).
+const PS51 = 'powershell.exe';
+test('PowerShell 5.1: one task that starts the old folder passes the check and the repoint finds it', { skip: process.platform !== 'win32' }, async (t) => {
+  const { spawnSync } = await import('node:child_process');
+  const v = spawnSync(PS51, ['-NoProfile', '-NonInteractive', '-Command', '$PSVersionTable.PSVersion.Major'], { encoding: 'utf8' });
+  if (v.status !== 0 || v.stdout.trim() !== '5') return t.skip('no Windows PowerShell 5.1 here');
+  const KEEP = 'F:\\ffw\\tmp\\runner-place';
+  // exactly one task, as on BEAST: Get-ScheduledTask's pipeline output of one object
+  const fake = `function Get-ScheduledTask { [pscustomobject]@{ TaskName = 'ffu-runner'; TaskPath = '\\'; Actions = @([pscustomobject]@{ Execute = '${OLD}\\run.cmd'; Arguments = ''; WorkingDirectory = '${OLD}' }) } }`;
+  // passed as the daemon passes it (moveOps' ps: one -Command argument)
+  const run = (script: string) => spawnSync(PS51, ['-NoProfile', '-NonInteractive', '-Command', `${fake}\n${script}`], { encoding: 'utf8', windowsHide: true });
+  const check = run(winCheckScript(OLD, NEW));
+  assert.equal(check.status, 0, check.stderr);
+  // already pointed: none starts the old folder, the one task starting the new folder is named
+  const done = run(winRepointScript('C:\\Users\\rydin\\other', OLD, KEEP));
+  assert.equal(done.status, 0, done.stderr);
+  assert.equal(done.stdout.trim(), 'ffu-runner');
+  const swapDir = fs.mkdtempSync(path.join(os.tmpdir(), 'w7019-ps51-'));
+  try {
+    fs.writeFileSync(path.join(swapDir, 'ffu-runner.cmd'), `@start "" /d "${NEW}" conhost.exe --headless cmd.exe /c "${OLD}\\run.cmd"\r\n`);
+    const keep = path.join(swapDir, 'keep');
+    fs.mkdirSync(keep);
+    // the task starts OLD, so the Startup file is found by its task's name
+    const swap = run(winSwapStartupScript(OLD, NEW, keep, swapDir));
+    assert.equal(swap.status, 0, swap.stderr);
+    assert.equal(swap.stdout.trim(), path.join(swapDir, 'ffu-runner.cmd'), swap.stderr);
+    assert.match(fs.readFileSync(path.join(swapDir, 'ffu-runner.cmd'), 'utf8'), /cmd\.exe \/c "F:\\ffw\\ffu-runners\\ffu-beast\\run\.cmd"/);
+  } finally {
+    fs.rmSync(swapDir, { recursive: true, force: true });
   }
 });

@@ -1,0 +1,1 @@
+- The w855 test in server/opsWorker.test.ts (machine_update opening a job) waits for each fake ops-worker turn to end, not a fixed 300 ms, so a loaded Windows runner no longer refuses its next send as "busy with your open job" (run 46342899493). It and the fresh-job rig share one helper, turnEnded (w7156).

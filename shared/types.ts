@@ -1392,6 +1392,11 @@ export interface Machine {
    * tells which side changed (shared/machineConfig.ts portalConfigSync). Kept by the portal, never a choice.
    */
   machineConfigBase?: Record<string, unknown>;
+  /**
+   * w7080: the portal's writes to the file its daemon is not done with yet (server/machines.ts mcSent), kept on the record
+   * so a restarted portal still knows them: an older write of its own the file shows is not taken as the file's change.
+   */
+  machineConfigSent?: { seq: number; at: number; values: Record<string, unknown[]> };
   /** Portal URL the daemon connects to. */
   portalUrl: string;
   sessionIds: string[];

@@ -27,6 +27,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { checkMode, MAX_STEPS_BYTES, SUFFIX_RE, type CheckMode, type ElevatedStep } from './elevatedCheck.ts';
 import { newLinuxCode, swapInLinuxCode } from './linuxCode.ts';
+import { healable, healBrokenCode } from './codeHeal.ts';
+import { withUpdateLock, type UpdateLock, type UpdateLockMode } from './updateLock.ts';
 import { LABEL, MIN_NODE, agentPath, bundle, macControlScript, macProbeScript, macReloadLines, nodeSupport, parseMacProbe, parseWinProbe, plist } from '../../server/machineDeploy.ts';
 import { linuxControlScript, linuxReloadLines, parseUnitShow, systemdUnit, unitFile, unitName, unitPathOf, withUnitPath } from '../../server/machineDeployLinux.ts';
 import * as win from '../../server/machineDeployWin.ts';
@@ -34,21 +36,24 @@ import { DISK_CRITICAL_GB_DEFAULT, DISK_WARN_GB_DEFAULT, type SandboxPoolSetting
 import { slotsPointer } from '../../machine/unitySlots.ts';
 import { FFU_SERVER_GROUP, ffuServerExes } from '../../machine/ffuSlots.ts';
 import { rootBackupOf } from '../../machine/selfUpdate.ts';
+import { pinnedClaude } from '../../machine/baseline.ts';
 import { LIGHT_DIR, isLightId, scanRepos } from '../../machine/lightFolders.ts';
 import { cancelledGrow, carryDevDrive, claudeSlug, decideDevDrive, defaultMaxGB, devDriveDirs, devDriveGuard, gbOf, hostDirOf, linkRootFolders, moveSandboxes, parseDevDriveOutput, realMoveDeps, unlinkRootFolder, type DevDriveRecord, type DevDriveState } from './devdrive.ts';
 import { REINSTALL_KEEPS, driveRootOf, isHostFile, moveMap, readMoved, rebaseJson, rebasePath, rebaseText, writeMoved } from './driveRoot.ts';
 import { readJsonDurable as readJsonFile } from '../../server/durable.ts';
 import { publishAgentTools } from '../../server/agentTools.ts';
 import { agentGitDir, ensureAgentGit } from '../../server/agentGit.ts';
+import { ensureAgentRust } from '../../server/agentRust.ts';
 import { ensureAgentGh, ensureAgentUv } from '../../server/agentUvGh.ts';
+import { ensureAgentPython } from '../../server/agentPython.ts';
 import { gitFence, gitFenceEnv, isGit, REFUSED_EXIT, refusedStderr } from '../../server/safeGit.ts';
 import { daemonNodePinLine } from '../../shared/machineBaseline.ts';
 import { pathWithFirst, pinnedLfsDir, pinnedNode, placePinnedTools, toolsOnlyRoot, withoutGonePinned } from './unixTools.ts';
 import { leftoverAside, processesNaming, putOldInstallBack, setOldInstallAside } from './reinstallPosix.ts';
 import { helperDrift, helperDriftLine, helperHealSetting, readHealRecord, readHelperBaseline, readUnixHelpers, unityEditors, type HelperHealSetting } from '../../machine/helperBaseline.ts';
 import { machineConfigWriters, repairMachineConfigWriters } from '../../machine/machineConfigWriters.ts';
-import { dropDaemonJsonBefore, keepDaemonJsonBefore, machineConfigOwnerProblem, readMachineConfigFile, readMachineConfigReport, writeMachineConfigFile } from '../../machine/machineConfig.ts';
-import { convergeDaemonConfig, machineConfigAfter, machineConfigMode, parseMachineConfig, machineConfigPath, machineConfigUpdateLine, workerFenceOf, type MachineConfigConverge, type MachineConfigMode } from '../../shared/machineConfig.ts';
+import { dropDaemonJsonBefore, keepDaemonJsonBefore, MachineConfigRaced, machineConfigOwnerProblem, readMachineConfigFile, readMachineConfigReport, writeMachineConfigFile } from '../../machine/machineConfig.ts';
+import { convergeDaemonConfig, machineConfigAfter, machineConfigMode, machineConfigWritersMode, writersWords, WRITERS_UNREAD, parseMachineConfig, machineConfigPath, machineConfigUpdateLine, workerFenceOf, type MachineConfigConverge, type MachineConfigMode } from '../../shared/machineConfig.ts';
 import { NODE_GROUP, agentNodeDir, agentNodeExe, ensureAgentNode, ensureDaemonNode, firewallCheckScript, parseFirewallCheck } from '../../server/agentNode.ts';
 import { ensureDaemonPython } from '../../server/daemonPython.ts';
 import { ADMIN_PROBE_PS, aclArgs, adminFromProbe, authorizeIn, authorizedKeysFile, fetchPortalKey, hostnameFallback, keyBlob, parseKeyscan, registerSsh, revokeIn, tailnetNameOf, tailscaleCandidates } from './portalSsh.ts';
@@ -57,9 +62,10 @@ import { ELEVATE_PS, ELEVATE_STRICT_PS } from './elevate.ts';
 import { elevatedFromFile, runElevatedSteps } from './elevatedRun.ts';
 import { elevatedPlan, readElevatedLogs, REFUSED_EXIT as ELEVATED_REFUSED, routeMode, sidFromWhoami } from './elevatedRoute.ts';
 import { clearHealRecord, clearHelperAsk, healNote, helperAskDecision, helperHealDecision, noteHealDeclined, noteHelperDeclined, readHelperAsks, warnHoldsFirewall } from './helperAsks.ts';
-import { READ_LOG_TASK } from '../../machine/readLog.ts';
 import { LINUX_READ_LOG_HELPER_DIR, LINUX_READ_LOG_UNIT } from '../../machine/readLogNames.ts';
 import { readLogHelper, readLogUnitState, runReadLogUnit } from './readLogUnit.ts';
+import { MAC_READ_LOG_DIR, MAC_READ_LOG_LABEL, MAC_READ_LOG_PLIST, READ_LOG_TASK } from '../../machine/readLog.ts';
+import { MAC_FDA_NOTE, haveTty, macReadLogCommand, macReadLogThere, runMacReadLogStep } from './readLogDaemon.ts';
 import { elevatedTools, readLogTaskReadPs, readLogTaskVerdict, stepEnv, systemDirectory } from './readLogTask.ts';
 
 export const LAYOUT_VERSION = 1;
@@ -121,7 +127,7 @@ export const anchorOf = (m: Pick<Manifest, 'devDrive'> | undefined) => (m?.devDr
 
 /** What the uninstall removes besides the root, recorded as the install makes it. */
 export interface OutsideItem {
-  kind: 'task' | 'launchagent' | 'systemd-unit' | 'firewall-group' | 'file' | 'authorized-key' | 'dev-drive' | 'read-log-task' | 'read-log-unit';
+  kind: 'task' | 'launchagent' | 'systemd-unit' | 'firewall-group' | 'file' | 'authorized-key' | 'dev-drive' | 'read-log-task' | 'read-log-daemon' | 'read-log-unit';
   name: string;
   /** authorized-key: the key's base64 (the lines the uninstall removes). */
   note?: string;
@@ -259,6 +265,8 @@ export interface InstallOptions {
   workerFence?: 'on' | 'off';
   /** w7001, a fresh install's own --machine-config: written as daemon.json's `machineConfig`; enforce takes the machine config file's chosen keys. */
   machineConfig?: MachineConfigMode;
+  /** w7076, a fresh install's own --machine-config-writers: written as daemon.json's `machineConfigWriters`. */
+  machineConfigWriters?: MachineConfigMode;
   /** w7001: the machine config file a test install reads and writes instead of the OS's (machineConfigPath); never a real worker's. */
   machineConfigFile?: string;
   /** A migration replaces the old daemon's service on purpose (worker.ts migrate). */
@@ -369,6 +377,7 @@ export function parseArgs(argv: string[]): { cmd: string; opts: Record<string, s
 
 const isWin = process.platform === 'win32';
 const isLinux = process.platform === 'linux';
+const isMac = process.platform === 'darwin';
 /** What runs the daemon here, for sentences: "the X task", "the X LaunchAgent", "the X systemd user service". */
 const serviceNoun = (service: string) => (isWin ? `the ${service} task` : isLinux ? `the ${service} systemd user service` : `the ${service} LaunchAgent`);
 const say = (line: string) => console.log(line);
@@ -1823,8 +1832,10 @@ async function elevatedSteps(steps: ElevatedStep[], o: { root?: string; timeoutM
 /**
  * The elevated launch from a process that is not elevated (one UAC prompt). w7036: by default the protected route
  * (elevatedRoute.ts): Windows PowerShell from System32 with its program on its command line copies node.exe and the code
- * into an Administrators-only folder, checks their hashes, and runs them from there. FFW_ELEVATED_ROUTE=old (the
- * recovery, over the portal's ssh) is the launch before w7036; =enforce refuses what warn-only lets through.
+ * into an Administrators-only folder, checks their hashes, and runs them from there. Enforce is the default (w7049): a
+ * folder or copy that fails its check is refused and nothing runs. FFW_ELEVATED_ROUTE=warn falls back with a WARNING;
+ * =old is the launch before w7036. Both are recoveries for a launch that is not elevated; an elevated caller never comes
+ * here (elevatedSteps runs the steps itself).
  * Exported for the Windows job's end-to-end test (elevate.test.ts).
  */
 export async function launchElevated(steps: ElevatedStep[], o: { tag?: string; root?: string; timeoutMs?: number; strict?: boolean; env?: NodeJS.ProcessEnv } = {}): Promise<string> {
@@ -1851,7 +1862,7 @@ export async function launchElevated(steps: ElevatedStep[], o: { tag?: string; r
     // Every log that holds text, the protected folder's first (the account may read it there, not write it).
     const logs = readElevatedLogs(plan.logs);
     const text = [...plan.warnings, logs.text].join('\n');
-    if (code === ELEVATED_REFUSED) throw new Error(`the protected elevated launch refused (w7036, FFW_ELEVATED_ROUTE=enforce): ${(text || out).trim().slice(-600)}`);
+    if (code === ELEVATED_REFUSED) throw new Error(`the protected elevated launch refused (w7036, enforce by default since w7049; FFW_ELEVATED_ROUTE=old or warn is the recovery): ${(text || out).trim().slice(-600)}`);
     if (code !== 0) throw new Error(`the administrator step failed or was declined (${code}): ${(text || out).trim().slice(-600)}`);
     // w6665: every step writes its log; an empty one under strict means the elevated half never ran.
     if (o.strict && !logs.found) throw new Error(`the administrator step did not run (no log): ${out.trim().slice(-600)}`);
@@ -1999,6 +2010,13 @@ async function confirm(question: string, yes: boolean): Promise<boolean> {
 }
 
 export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'prepare' | 'finish' = 'all', facts?: Awaited<ReturnType<typeof gatherFacts>>): Promise<boolean> {
+  // w7121: an install over a daemon that is there takes its update lock (an update's own install holds it already); a
+  // fresh root has no daemon folder yet, and none to overlap with: it is not made early, so the root's checks see it as given.
+  const d = layoutOf(path.resolve(o.root), o.anchor).daemon;
+  return fs.existsSync(d) ? underLock(d, 'install', () => installLocked(o, from, phase, facts)) : installLocked(o, from, phase, facts);
+}
+
+async function installLocked(o: InstallOptions, from = SRC, phase: 'all' | 'prepare' | 'finish' = 'all', facts?: Awaited<ReturnType<typeof gatherFacts>>): Promise<boolean> {
   let l = layoutOf(path.resolve(o.root), o.anchor);
   o.root = l.root;
   say(`FF Factory worker install into ${l.root}`);
@@ -2311,6 +2329,9 @@ export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'pre
     noteOutside(m, { kind: 'file', name: cfg, note: 'the slot root for scripts outside the daemon' });
     writeManifest(l.root, m);
   }
+  // w7024: the read log's root helper, the Mac's one administrator step (sudo), the same on every Mac. One per Mac (its label
+  // and socket are fixed): a second instance or a test install leaves it to the main one.
+  if (isMac && !o.firewallSuffix && !o.noCleanup) macReadLogStep(l, m);
 
   if (o.owner) await giveRoot(l, o.owner);
 
@@ -2341,7 +2362,7 @@ export async function install(o: InstallOptions, from = SRC, phase: 'all' | 'pre
   }
   if (online) {
     // Only an install seen through writes the file (seeding one where there was none), as an update does.
-    if (mc) for (const line of await machineConfigWrite(mc.file, mc.converge, JSON.parse(fs.readFileSync(path.join(l.daemon, 'daemon.json'), 'utf8')), o.owner ? { owner: o.owner } : {})) say(line);
+    if (mc) for (const line of await machineConfigWrite(mc.file, mc.converge, JSON.parse(fs.readFileSync(path.join(l.daemon, 'daemon.json'), 'utf8')), o.owner ? { owner: o.owner, trustedSids: await machineConfigTrustedSids(undefined, o.owner) } : {})) say(line);
     await nightlyTaskCheck(l);
     summary(l, m);
     return true;
@@ -2418,6 +2439,8 @@ export interface UpdateFlags {
   helperHeal?: 'off' | 'warn' | 'on';
   /** w6949: daemon.json machineConfig: warn (unset) reports where daemon.json is off the machine config; enforce has every update take the file's chosen keys (docs/machine-config.md). */
   machineConfig?: MachineConfigMode;
+  /** w7076: daemon.json machineConfigWriters: warn (unset) says who else can write the file; enforce has them hold it under machineConfig enforce, the update repairing first. */
+  machineConfigWriters?: MachineConfigMode;
   /** The Dev Drive (w900): "on" makes one if the install has none; unset keeps the one it has (an update never makes one on its own). */
   devDrive?: 'on' | 'off';
   devDriveMaxGB?: number;
@@ -2676,6 +2699,13 @@ export function machineConfigFlag(v: string | undefined): MachineConfigMode | un
   return v;
 }
 
+/** `--machine-config-writers warn|enforce` (w7076): anything else is refused, never guessed at. Exported for tests. */
+export function machineConfigWritersFlag(v: string | undefined): MachineConfigMode | undefined {
+  if (v === undefined) return undefined;
+  if (v !== 'warn' && v !== 'enforce') throw new Error(`--machine-config-writers is warn or enforce, not "${v}"`);
+  return v;
+}
+
 /** daemon.json with helperHeal set (w6913); every platform writes it, Windows reads it. Exported for tests. */
 export function applyHelperHeal(config: Record<string, unknown>, setting: 'off' | 'warn' | 'on' | undefined): Record<string, unknown> {
   return setting ? { ...config, helperHeal: setting } : config;
@@ -2882,6 +2912,28 @@ async function updateSource(l: Layout, f: UpdateFlags, portalUrl: string): Promi
 }
 
 /** Windows: the user the daemon's task runs as (its principal), as icacls takes it (a SID as *S-1-...), or undefined. */
+/**
+ * w7080: the SID of an --owner account (`*S-1-…`, a bare SID, or an account name translated on Windows), so the machine
+ * config's owner check trusts the file the run gives that account (w7002 re-review P1-A); [] when there is none or it
+ * does not translate (the check then names that owner, which is what it did before). Exported for tests.
+ */
+export async function ownerSids(owner: string | undefined, platform: NodeJS.Platform = process.platform): Promise<string[]> {
+  if (!owner) return [];
+  const bare = owner.replace(/^\*/, '');
+  if (/^S-1-[\d-]+$/.test(bare)) return [bare];
+  if (platform !== 'win32') return [];
+  const out = (await ps('reading the owner\'s SID', `(New-Object System.Security.Principal.NTAccount(${win.psq(owner)})).Translate([System.Security.Principal.SecurityIdentifier]).Value`).catch(() => '')).trim();
+  return /^S-1-[\d-]+$/.test(out) ? [out] : [];
+}
+
+/**
+ * w7080: the SIDs the machine config's owner check trusts besides Administrators and SYSTEM: the task's user an elevated
+ * update gives its files to, else the --owner account's (ownerSids). Exported for tests.
+ */
+export async function machineConfigTrustedSids(taskSid: string | undefined, owner: string | undefined, platform: NodeJS.Platform = process.platform): Promise<string[]> {
+  return taskSid ? [taskSid] : ownerSids(owner, platform);
+}
+
 async function taskUser(service: string): Promise<{ owner: string; sid?: string } | undefined> {
   const out = (await ps('reading the daemon task\'s user', `$t = Get-ScheduledTask -TaskName ${win.psq(win.taskName({ task: service }))} -ErrorAction SilentlyContinue\nif ($t) { [string]$t.Principal.UserId }\n`).catch(() => '')).trim();
   if (!out) return undefined;
@@ -2953,6 +3005,12 @@ export function updateVerdict(target: string, installed: string | undefined, vie
  * install there, as for an update; --dev-drive-max-gb sizes the new drive. Asks nothing (an ssh session has no console).
  */
 export async function reinstall(root: string, f: UpdateFlags): Promise<boolean> {
+  // w7121: the daemon folder's update lock, while that folder is there to make again.
+  const d = layoutOf(path.resolve(root)).daemon;
+  return fs.existsSync(d) ? underLock(d, 'reinstall', () => reinstallLocked(root, f)) : reinstallLocked(root, f);
+}
+
+async function reinstallLocked(root: string, f: UpdateFlags): Promise<boolean> {
   const l = layoutOf(path.resolve(root));
   const m = readManifest(l.root);
   if (!m) throw new Error(`no worker install at ${l.root} (no root.json)${readMoved(l.root) ? `: its root is ${readMoved(l.root)} already` : ''}`);
@@ -3091,7 +3149,30 @@ export function ancestorsRun(psOut: string, pid: number, match: (command: string
   return false;
 }
 
+/**
+ * w7121: the mode the installer takes the daemon folder's update lock in (scripts/worker/updateLock.ts) until the enforce PR
+ * (lothsahn's lockout rule): another update that holds it is waited for up to 15 min, then this one says it would refuse and
+ * goes on as before.
+ */
+export const INSTALLER_LOCK_MODE: UpdateLockMode = 'warn';
+
+/** This process's line in the update lock: which installer form, and what started it. */
+const lockWhat = (form: string) => `the installer's ${form} (worker.ts ${form}${process.env.FF_LINK_JOB_LOG ? ', in a link job' : ''}, node pid ${process.pid})`;
+
+/** Run `fn` holding the daemon folder's update lock (w7121): every updater of this machine's daemon takes it. */
+const underLock = <T>(daemonDir: string, form: string, fn: (lock: UpdateLock) => Promise<T>) => withUpdateLock(daemonDir, lockWhat(form), { say, mode: INSTALLER_LOCK_MODE }, fn);
+
 export async function update(root: string, f: UpdateFlags): Promise<boolean> {
+  // w7121: the lock first, before anything is read to act on; where the daemon is, as updateLocked finds it.
+  const given = path.resolve(root);
+  const moved = !fs.existsSync(path.join(given, 'root.json')) ? readMoved(given) : undefined;
+  const m = readManifest(moved ?? given);
+  if (!m) return updateLocked(root, f, false);
+  // A heal moves the daemon's code: only the updater that holds the lock does it, never one that went on past a warn.
+  return underLock(layoutOf(moved ?? given, anchorOf(m)).daemon, 'update', (lock) => updateLocked(root, f, lock.held));
+}
+
+async function updateLocked(root: string, f: UpdateFlags, mayHeal: boolean): Promise<boolean> {
   // The root moved onto its Dev Drive (w1070): the folder it was installed into says where.
   const given = path.resolve(root);
   const moved = !fs.existsSync(path.join(given, 'root.json')) ? readMoved(given) : undefined;
@@ -3109,6 +3190,12 @@ export async function update(root: string, f: UpdateFlags): Promise<boolean> {
   const before = { version: daemonVersionIn(l), view: await portalView(portalUrl, token) };
   say(`FF Factory worker update of ${l.root} (machine ${m.machineId})`);
   say(`Before: daemon ${before.version ?? 'unknown'}; the portal sees it ${before.view?.online ? 'online' : 'offline'}${before.view?.agents.length ? `, ${before.view.agents.length} live agent(s): ${before.view.agents.map((a) => `${a.id}${a.sandbox ? ` in ${a.sandbox}` : ''}${a.midTurn ? ' (mid-turn)' : ''}`).join(', ')}` : ''}.`);
+  // w7121: an app folder an earlier update left without code, with good code in app.old, is put right first, so the daemon
+  // runs again whatever this update meets, and the swap below keeps good code as app.old.
+  if (!mayHeal) {
+    if (healable(l.daemon)) say(`WARNING: app has no code and app.old holds ff-factory ${healable(l.daemon)}, but this update does not hold the update lock (w7121), so it leaves the put-back to the update that does.`);
+  }
+  else if ((await healBrokenCode(l.daemon, m.service, say)) === 'healed') before.version = daemonVersionIn(l);
   let owner = f.owner;
   let taskSid: string | undefined;
   if (isWin && elevated() && !owner) {
@@ -3126,9 +3213,11 @@ export async function update(root: string, f: UpdateFlags): Promise<boolean> {
   // w6949's enforce stage: the machine config's chosen keys over daemon.json's before the flags (so a flag still wins), or
   // held with daemon.json as it was when the file cannot be trusted. A kept copy is only ever this update's.
   dropDaemonJsonBefore(configFile);
-  const mc = await machineConfigBefore(config, f, m.machineId, { trustedSids: taskSid ? [taskSid] : [] });
+  // w7080: an --owner account is trusted like the task's user it stands for.
+  const trusted = await machineConfigTrustedSids(taskSid, owner);
+  const mc = await machineConfigBefore(config, f, m.machineId, { trustedSids: trusted });
   for (const line of machineConfigBeforeLines(mc)) say(line);
-  if (mc.converge.changed.length) keepDaemonJsonBefore(configFile);
+  if (machineConfigKeepsBefore(mc.converge)) keepDaemonJsonBefore(configFile);
   const o = planUpdate(l.root, m, mc.converge.daemon, token, { ...f, absoluteWorktrees: rel === 'false', ...(owner ? { owner } : {}) });
   if (f.workerFence) say(workerFenceLine(f.workerFence));
   if (f.workerCaps) say(`worker caps: ${f.workerCaps}`);
@@ -3152,6 +3241,7 @@ export async function update(root: string, f: UpdateFlags): Promise<boolean> {
   if (f.slotClaudeHome) say(`slot Claude home: ${f.slotClaudeHome}`);
   if (f.helperHeal) say(`helper heal: ${f.helperHeal}`);
   if (f.machineConfig) say(`machine config: ${f.machineConfig}`);
+  if (f.machineConfigWriters) say(`machine config writers: ${f.machineConfigWriters}`);
   // Every prerequisite first (w629), before anything is fetched, stopped or restarted: m5's update over ssh found no
   // git-lfs, and its refused run still restarted the daemon and then reported the old one as current.
   say('Checking prerequisites (nothing changes until they all pass)...');
@@ -3171,6 +3261,8 @@ export async function update(root: string, f: UpdateFlags): Promise<boolean> {
   if (!sameCommit(onDisk, code.commit)) {
     // The install stopped before it swapped the code: the daemon was not restarted for it, and is not restarted now.
     say(`\nFAILED: the install did not put ff-factory ${code.commit.slice(0, 12)} in place (the daemon's code is ${onDisk ?? 'unknown'}); nothing was restarted for it.`);
+    // w7121: a swap cut off part way (app without code, app.old good) is put right before the update ends.
+    if (mayHeal) await healBrokenCode(l.daemon, m.service, say);
     process.exitCode = 1;
     return false;
   }
@@ -3200,7 +3292,7 @@ export async function update(root: string, f: UpdateFlags): Promise<boolean> {
   await helperBaselineReport(l, readManifest(l.root) ?? m, helperHealSetting(after.helperHeal));
   // Only an update seen through writes the file: one the put-back undoes leaves it as it was, with the daemon.json kept.
   if (ok) {
-    for (const line of await machineConfigWrite(mc.file, mc.converge, after, { trustedSids: taskSid ? [taskSid] : [], ...(owner ? { owner } : {}) })) say(line);
+    for (const line of await machineConfigWrite(mc.file, mc.converge, after, { trustedSids: trusted, ...(owner ? { owner } : {}) })) say(line);
     dropDaemonJsonBefore(configFile);
   }
   machineConfigSay(l);
@@ -3208,6 +3300,14 @@ export async function update(root: string, f: UpdateFlags): Promise<boolean> {
   if (!ok) say(`Its log: ${path.join(l.logs, 'daemon.log')}`);
   process.exitCode = ok ? 0 : 1;
   return ok;
+}
+
+/**
+ * w7004 step 7: the claude `tools` runs the plugin calls with, the one the daemon's agents run (daemon.ts agentClaude): the
+ * pinned one unless daemon.json pinnedClaude is 'off', else daemon.json `claude` (configured), else undefined (the PATH's).
+ */
+export function toolsClaude(configured: string | undefined, pinnedOff: boolean, pinned: () => string | undefined = () => pinnedClaude()): string | undefined {
+  return (pinnedOff ? undefined : pinned()) ?? configured;
 }
 
 /**
@@ -3221,6 +3321,7 @@ export async function tools(root: string, ownerFlag?: string): Promise<number> {
   if (!m) throw new Error(`no worker install at ${moved ?? given} (no root.json): install it first (docs/worker-install.md, "Install")`);
   const l = layoutOf(moved ?? given, anchorOf(m));
   let claude: string | undefined;
+  let pinnedOff = false;
   // No readable daemon.json: warn, and treated as a test install, so an unsuffixed root never makes or narrows rules blind.
   let heal: HelperHealSetting = 'warn';
   let slotHomes: 'off' | 'warn' | 'on' = 'off';
@@ -3228,8 +3329,9 @@ export async function tools(root: string, ownerFlag?: string): Promise<number> {
   // An instance's own Claude Code folder (daemon.json env, w14): its plugins go where its agents look.
   let env: NodeJS.ProcessEnv = process.env;
   try {
-    const j = JSON.parse(fs.readFileSync(path.join(l.daemon, 'daemon.json'), 'utf8')) as { claude?: unknown; env?: unknown; helperHeal?: unknown; leftovers?: unknown; slotClaudeHome?: unknown };
+    const j = JSON.parse(fs.readFileSync(path.join(l.daemon, 'daemon.json'), 'utf8')) as { claude?: unknown; env?: unknown; helperHeal?: unknown; leftovers?: unknown; slotClaudeHome?: unknown; pinnedClaude?: unknown };
     if (typeof j.claude === 'string') claude = j.claude;
+    pinnedOff = j.pinnedClaude === 'off';
     slotHomes = slotHomeMode(j.slotClaudeHome);
     heal = helperHealSetting(j.helperHeal);
     testInstall = isTestInstall(m, j);
@@ -3237,6 +3339,7 @@ export async function tools(root: string, ownerFlag?: string): Promise<number> {
   } catch {
     // no daemon.json: Claude Code from PATH
   }
+  claude = toolsClaude(claude, pinnedOff);
   // w5305: a main install's agents use <root>/claude, as its daemon sets at start (server/claudeHome.ts): the plugins go there,
   // after the legacy settings.json is carried across (once). The person's ~/.claude keeps its own plugins as they are.
   // w5543: and the Medium agents' own folder (<root>/claude-medium, which no worker fence lets a worker write) gets the same
@@ -3269,10 +3372,13 @@ export async function tools(root: string, ownerFlag?: string): Promise<number> {
   if ((await ensureAgentGit(l.root, { exec, say, platform: process.platform })) === 'installed' && owner) {
     await giveTo(owner, [agentGitDir(l.root)]).catch((e) => say(`WARNING: could not give ${agentGitDir(l.root)} to ${owner}: ${(e as Error).message}`));
   }
-  // w7004 step 2: the pinned uv and gh (server/agentUvGh.ts), placed and used by nothing yet; a WARNING when one cannot be.
-  for (const placed of [await ensureAgentUv(l.root, { exec, say, platform: process.platform }), await ensureAgentGh(l.root, { exec, say, platform: process.platform })]) {
+  // w7004 step 2: the pinned uv and gh (server/agentUvGh.ts) and the pinned rustup with its Rust toolchain (server/agentRust.ts, only the baseline reports it); a WARNING when one cannot be placed.
+  for (const placed of [await ensureAgentUv(l.root, { exec, say, platform: process.platform }), await ensureAgentGh(l.root, { exec, say, platform: process.platform }), await ensureAgentRust(l.root, { exec, say, platform: process.platform })]) {
     if (placed?.status === 'installed' && owner) await giveTo(owner, [placed.dir]).catch((e) => say(`WARNING: could not give ${placed.dir} to ${owner}: ${(e as Error).message}`));
   }
+  // w7004 step 6: the agents' python (server/agentPython.ts), through the pinned uv just placed; a WARNING when it cannot be.
+  const py = await ensureAgentPython(l.root, { exec, say, platform: process.platform });
+  if (py?.status === 'installed' && owner) await giveTo(owner, [py.dir]).catch((e) => say(`WARNING: could not give ${py.dir} to ${owner}: ${(e as Error).message}`));
   // w6913: every Windows worker's rules are checked, whatever root.json remembers; a test install (isTestInstall, as
   // planUpdate keeps it) only the groups it made, so a test root never makes a person's PC's live groups.
   if (isWin && (m.outside.some((x) => x.kind === 'firewall-group') || (!m.firewallSuffix && !testInstall && heal === 'on'))) await firewallRepair(l, m, heal);
@@ -3322,6 +3428,34 @@ async function helperDriftNow(l: Layout, m: Manifest, keyPlaced = false, readLog
   } catch {
     return undefined;
   }
+}
+
+/** The note root.json keeps for the Mac's read-log helper (w7024). */
+const MAC_READ_LOG_NOTE = `the read log's root helper (w7024, warn only): the LaunchDaemon ${MAC_READ_LOG_LABEL}, /Library/LaunchDaemons/${MAC_READ_LOG_LABEL}.plist, running ${MAC_READ_LOG_DIR}/bin/ffreadlog-* (a folder only root can write) for this account's daemon`;
+
+/**
+ * w7024: the Mac's read-log helper. Built and registered when this code's build of it is not there yet (an install, or an
+ * update with a new helper), by sudo on this terminal; an update with no terminal (over the daemon's link) says the command
+ * that does it instead, and changes nothing. Never throws: the install goes on without it.
+ */
+function macReadLogStep(l: Layout, m: Manifest): void {
+  const record = () => {
+    noteOutside(m, { kind: 'read-log-daemon', name: MAC_READ_LOG_LABEL, note: MAC_READ_LOG_NOTE });
+    writeManifest(l.root, m);
+  };
+  if (macReadLogThere(m.service)) return record();
+  const cmd = macReadLogCommand(process.execPath, path.join(l.src, 'scripts', 'worker', 'worker.ts'), l.root);
+  if (!haveTty()) return say(`The read log's root helper (w7024, warn only) is not installed or not current; it needs this Mac's administrator password, so run in Terminal: ${cmd}`);
+  say("The read log's root helper (w7024, warn only: it records what workers open outside the root and blocks nothing): building it as root (sudo asks for this Mac's password)...");
+  let why: string | undefined;
+  try {
+    why = runMacReadLogStep('install', m.service);
+  } catch (e) {
+    why = (e as Error).message;
+  }
+  if (why || !macReadLogThere(m.service)) return say(`WARNING: the read log's root helper was not installed (${why ?? 'it is not there after the step'}); the install carries on without it. Run later: ${cmd}`);
+  record();
+  say(`The read log's root helper runs. Once on this Mac, ${MAC_FDA_NOTE}.`);
 }
 
 /**
@@ -3374,22 +3508,49 @@ function readLogTaskThere(): boolean {
   return readLogTaskVerdict(r.stdout ?? '').ok;
 }
 
+/** w7003: the update turns enforce on (its flag, over a daemon.json not on enforce): daemon.json is kept and the file takes it. */
+export function machineConfigTurnsOn(config: Record<string, unknown>, f: { machineConfig?: MachineConfigMode }): boolean {
+  return f.machineConfig === 'enforce' && machineConfigMode(config.machineConfig) !== 'enforce';
+}
+
 /**
  * w6949's enforce stage, before the update writes daemon.json: the file read, its owner checked (only when it would be
  * acted on) and the converge step (shared/machineConfig.ts convergeDaemonConfig). The run's own --machine-config counts.
  * Exported for tests.
  */
-export async function machineConfigBefore(config: Record<string, unknown>, f: { machineConfig?: MachineConfigMode }, id: string, o: { file?: string; platform?: NodeJS.Platform; trustedSids?: string[] } = {}): Promise<{ file: string; converge: MachineConfigConverge; writers?: string }> {
+export async function machineConfigBefore(
+  config: Record<string, unknown>,
+  f: { machineConfig?: MachineConfigMode; machineConfigWriters?: MachineConfigMode },
+  id: string,
+  o: {
+    file?: string;
+    platform?: NodeJS.Platform;
+    trustedSids?: string[];
+    /** Tests: the owner check, the writers check and the writers repair (machineConfigOwnerProblem, machineConfigWriters, repairMachineConfigWriters). */
+    ownerCheck?: (file: string) => Promise<string | undefined>;
+    writersCheck?: (file: string) => Promise<string | undefined>;
+    repair?: (file: string) => Promise<string[]>;
+  } = {},
+): Promise<{ file: string; converge: MachineConfigConverge; writers?: string; repaired?: string[] }> {
   const platform = o.platform ?? process.platform;
   const file = o.file ?? machineConfigPath(platform, process.env, os.homedir());
-  const daemon = f.machineConfig ? { ...config, machineConfig: f.machineConfig } : config;
+  const flags = { ...(f.machineConfig ? { machineConfig: f.machineConfig } : {}), ...(f.machineConfigWriters ? { machineConfigWriters: f.machineConfigWriters } : {}) };
+  const daemon = Object.keys(flags).length ? { ...config, ...flags } : config;
   const read = readMachineConfigFile(file);
   const fence = workerFenceOf(platform);
   const acted = machineConfigMode(daemon.machineConfig) === 'enforce' && read.state === 'read' && daemon[fence.key] === fence.want;
-  const ownerProblem = acted ? await machineConfigOwnerProblem(file, { platform, trustedSids: o.trustedSids }) : undefined;
-  // w7076, warn stage, either mode: who else may write the file is said and holds nothing.
-  const writers = read.state === 'read' ? await machineConfigWriters(file, { platform, trustedSids: o.trustedSids }) : undefined;
-  return { file, converge: convergeDaemonConfig({ daemon, id, platform, read, ownerProblem }), ...(writers ? { writers } : {}) };
+  const writersCheck = o.writersCheck ?? ((p: string) => machineConfigWriters(p, { platform, trustedSids: o.trustedSids }));
+  // w7076, either mode: who else may write the file is said; under machineConfigWriters enforce it holds the file.
+  let writers = read.state === 'read' ? await writersCheck(file) : undefined;
+  // w7076 enforce: the repair runs before the hold, so a hold never blocks its own fix; held only if still open after it.
+  let repaired: string[] | undefined;
+  if (acted && machineConfigWritersMode(daemon.machineConfigWriters) === 'enforce' && writers && !writers.startsWith(WRITERS_UNREAD)) {
+    repaired = await (o.repair ?? ((p: string) => repairMachineConfigWriters(p, { platform, trustedSids: o.trustedSids })))(file);
+    writers = await writersCheck(file);
+  }
+  const ownerProblem = acted ? await (o.ownerCheck ?? ((p: string) => machineConfigOwnerProblem(p, { platform, trustedSids: o.trustedSids })))(file) : undefined;
+  const turnedOn = machineConfigTurnsOn(config, f);
+  return { file, converge: convergeDaemonConfig({ daemon, id, platform, read, ownerProblem, writersProblem: writers, turnedOn }), ...(writers ? { writers } : {}), ...(repaired ? { repaired } : {}) };
 }
 
 /**
@@ -3401,8 +3562,8 @@ export async function machineConfigBefore(config: Record<string, unknown>, f: { 
  */
 export async function installMachineConfig(o: InstallOptions, id: string, x: { platform?: NodeJS.Platform; l: Layout }): Promise<{ file: string; converge: MachineConfigConverge; plain: Record<string, unknown>; plainUnitySlotsDir?: string }> {
   const platform = x.platform ?? process.platform;
-  const plain = applyWorkerFence({ ...(o.carry ?? {}), ...(o.machineConfig ? { machineConfig: o.machineConfig } : {}) }, o.workerFence, platform);
-  const mc = await machineConfigBefore(plain, {}, id, { platform, ...(o.machineConfigFile ? { file: o.machineConfigFile } : {}) });
+  const plain = applyWorkerFence({ ...(o.carry ?? {}), ...(o.machineConfig ? { machineConfig: o.machineConfig } : {}), ...(o.machineConfigWriters ? { machineConfigWriters: o.machineConfigWriters } : {}) }, o.workerFence, platform);
+  const mc = await machineConfigBefore(plain, {}, id, { platform, trustedSids: await machineConfigTrustedSids(undefined, o.owner, platform), ...(o.machineConfigFile ? { file: o.machineConfigFile } : {}) });
   for (const line of machineConfigBeforeLines(mc)) say(line.replace('the daemon.json before is kept until the update is seen through', 'the daemon.json without them comes back if the daemon does not connect'));
   // daemonJson reads voice from the daemon.json in place when the carry has none (existingVoice): the put-back's voice is
   // the one from before the file, so it is kept here, before the install writes daemon.json.
@@ -3439,17 +3600,39 @@ async function portalSeesIt(o: InstallOptions, id: string): Promise<boolean> {
   return false;
 }
 
-/** What the update says before it installs: what the file changed, or why it was held. Exported for tests. */
-export function machineConfigBeforeLines(mc: { file: string; converge: MachineConfigConverge; writers?: string }): string[] {
-  const c = mc.converge;
-  const writers = mc.writers ? [`WARNING: machine config (w7076, warn only): others can write ${mc.file}: ${mc.writers}. Its values are taken as before; an enforcing update closes it to them when it writes the file.`] : [];
-  if (c.mode !== 'enforce') return writers;
-  return [...writers, ...machineConfigActLines(mc)];
+/**
+ * Whether the update keeps daemon.json.machine-config-before, the put-back of an update not seen through: when it took
+ * values from the file, and when it turns enforce on (w7003 review P2: a failed turn-on goes back to warn, or the next
+ * update, already on enforce, would take the stale file it never wrote). Exported for tests.
+ */
+export function machineConfigKeepsBefore(c: MachineConfigConverge): boolean {
+  return c.changed.length > 0 || c.adopted !== undefined;
 }
 
-function machineConfigActLines(mc: { file: string; converge: MachineConfigConverge }): string[] {
+/** What the update says before it installs: what the file changed, or why it was held. Exported for tests. */
+export function machineConfigBeforeLines(mc: { file: string; converge: MachineConfigConverge; writers?: string; repaired?: string[] }): string[] {
   const c = mc.converge;
+  const enforced = c.mode === 'enforce' && machineConfigWritersMode(c.daemon.machineConfigWriters) === 'enforce';
+  const unread = mc.writers?.startsWith(WRITERS_UNREAD);
+  // w7076: warn says them and takes the values; enforce says the repair it ran, then the hold (which names them) or the act.
+  const warnLine = unread
+    ? `WARNING: machine config (w7076, warn only): who else can write ${mc.file} could not be read${mc.writers!.slice(WRITERS_UNREAD.length)}. Its values are taken as before.`
+    : `WARNING: machine config (w7076, warn only): others can write ${mc.file}: ${mc.writers}. Its values are taken as before; an enforcing update closes it to them when it writes the file.`;
+  const writers = !mc.writers ? [] : !enforced ? [warnLine] : c.held === writersWords(mc.writers) ? [] : [`WARNING: machine config (w7076, enforce): ${writersWords(mc.writers).replace('the file', mc.file)}.`];
+  if (c.mode !== 'enforce') return writers;
+  return [...(mc.repaired ?? []), ...writers, ...machineConfigActLines(mc)];
+}
+
+function machineConfigActLines(mc: { file: string; converge: MachineConfigConverge; writers?: string }): string[] {
+  const c = mc.converge;
+  // w7076: a hold for the file's writers names its own way back, machine_config_writers warn (its values then taken as in warn).
+  const forWriters = !!mc.writers && c.held === writersWords(mc.writers);
+  if (c.held && forWriters) return [`WARNING: machine config (w7076, enforce): ${mc.file} held for its writers, not acted on: ${c.held}${mc.writers!.startsWith(WRITERS_UNREAD) ? '' : ', still after its repair'}. daemon.json is kept as it was; fix the file's permissions, or set machine_update machine_config_writers warn (its values are then taken, the writers only said).`];
   if (c.held) return [`WARNING: machine config (w6949, enforce): ${mc.file} not acted on: ${c.held}. daemon.json is kept as it was; fix or remove the file, or set machine_update machine_config warn.`];
+  if (c.adopted) {
+    if (!c.adopted.length) return [`Machine config (w6949, enforce): turned on; daemon.json already matches ${mc.file}.`];
+    return [`Machine config (w6949, enforce): turned on, so daemon.json is kept and ${mc.file} takes its ${c.adopted.length} value(s) the file differs on (w7003):`, ...c.adopted.map((x) => `  ${x}`)];
+  }
   const kept = (c.kept ?? []).map((x) => `Machine config (w6949, enforce): ${x}.`);
   if (!c.changed.length) return [`Machine config (w6949, enforce): daemon.json already matches ${mc.file}${kept.length ? ' but for its fence' : ''}.`, ...kept];
   return [`Machine config (w6949, enforce): daemon.json takes ${c.changed.length} value(s) from ${mc.file} (the daemon.json before is kept until the update is seen through):`, ...c.changed.map((x) => `  ${x}`), ...kept];
@@ -3462,9 +3645,25 @@ function machineConfigActLines(mc: { file: string; converge: MachineConfigConver
  * daemon wrote meanwhile is kept, never the one read before the restart (w7002 review P1-1). A file changed since is
  * checked again first (another account may have written it); one that fails the check is not written. Exported for tests.
  */
-export async function machineConfigWrite(file: string, c: MachineConfigConverge, after: Record<string, unknown>, o: { platform?: NodeJS.Platform; trustedSids?: string[]; ownerCheck?: (file: string) => Promise<string | undefined>; owner?: string; repair?: (file: string) => Promise<string[]> } = {}): Promise<string[]> {
+export async function machineConfigWrite(file: string, c: MachineConfigConverge, after: Record<string, unknown>, o: { platform?: NodeJS.Platform; trustedSids?: string[]; ownerCheck?: (file: string) => Promise<string | undefined>; owner?: string; repair?: (file: string) => Promise<string[]>; beforeRename?: () => void } = {}): Promise<string[]> {
   if (c.mode !== 'enforce' || c.held || !c.base) return [];
-  let base = c.base;
+  // w7080: a portal write the daemon makes between this read and the rename is never lost: the write is refused then
+  // (writeMachineConfigFile `expect`) and made again from the file as it is, up to three times.
+  for (let attempt = 1; ; attempt++) {
+    const out = await machineConfigWriteOnce(file, c, after, o);
+    if (out !== 'raced') return turnOnUnwritten(c, file, out);
+    if (attempt >= 3) return turnOnUnwritten(c, file, [`WARNING: machine config (w6949, enforce): ${file} was not written: it kept changing while the update wrote it (3 tries); daemon.json stays as the update wrote it.`]);
+  }
+}
+
+/** w7003 review P3: a turn-on whose file was not written leaves enforce on over the stale file, which the next update takes. */
+function turnOnUnwritten(c: MachineConfigConverge, file: string, out: string[]): string[] {
+  if (!c.adopted?.length || !out[0]?.startsWith('WARNING')) return out;
+  return [...out, `WARNING: machine config (w7003): enforce is on, but ${file} still differs from daemon.json on ${c.adopted.length} value(s); the next update takes the file as it is and would undo them. Fix the file, or set machine_update machine_config warn and turn enforce on again.`];
+}
+
+async function machineConfigWriteOnce(file: string, c: MachineConfigConverge, after: Record<string, unknown>, o: { platform?: NodeJS.Platform; trustedSids?: string[]; ownerCheck?: (file: string) => Promise<string | undefined>; owner?: string; repair?: (file: string) => Promise<string[]>; beforeRename?: () => void }): Promise<string[] | 'raced'> {
+  let base = c.base!;
   const now = readMachineConfigFile(file);
   if (now.state === 'unreadable') return [`WARNING: machine config (w6949, enforce): ${file} was not written: it could not be read again before the write (${now.reason.split(/\r?\n/)[0]}).`];
   if (now.state === 'read') {
@@ -3479,8 +3678,10 @@ export async function machineConfigWrite(file: string, c: MachineConfigConverge,
   const { config, secretOnly } = machineConfigAfter(base, after);
   let wrote: boolean;
   try {
-    wrote = writeMachineConfigFile(file, config, { always: c.seeded });
+    o.beforeRename?.();
+    wrote = writeMachineConfigFile(file, config, { always: c.seeded, expect: now.state === 'read' ? now.text : null });
   } catch (e) {
+    if (e instanceof MachineConfigRaced) return 'raced';
     return [`WARNING: machine config (w6949, enforce): ${file} was not written (${(e as Error).message.split(/\r?\n/)[0]}); daemon.json stays as the update wrote it.`];
   }
   const out = [wrote ? `Machine config (w6949, enforce): ${file} written from daemon.json as the update left it.` : `Machine config (w6949, enforce): ${file} already holds daemon.json as the update left it; not rewritten.`];
@@ -3843,6 +4044,10 @@ export async function uninstall(o: UninstallOptions): Promise<void> {
     if (code === 0) say(`Removed ${LINUX_READ_LOG_UNIT} and ${LINUX_READ_LOG_HELPER_DIR}.`);
     else say(`WARNING: ${LINUX_READ_LOG_UNIT} was not removed (${code < 0 ? 'no terminal for sudo' : `sudo exit ${code}`}): with nobody's workers left it watches nothing; remove it with: sudo systemctl disable --now ${LINUX_READ_LOG_UNIT} && sudo rm -f /etc/systemd/system/${LINUX_READ_LOG_UNIT} && sudo rm -rf ${LINUX_READ_LOG_HELPER_DIR} && sudo systemctl daemon-reload`);
   }
+  if (isMac && m.outside.some((x) => x.kind === 'read-log-daemon')) {
+    const why = haveTty() ? runMacReadLogStep('remove', m.service) : 'no terminal for sudo';
+    say(why ? `WARNING: the read log's root helper is still there (${why}); remove it in Terminal with: sudo launchctl bootout system/${MAC_READ_LOG_LABEL}; sudo rm -f ${MAC_READ_LOG_PLIST}; sudo rm -rf "${MAC_READ_LOG_DIR}"` : "Removed the read log's root helper.");
+  }
   if (!isWin && slotConfigRoot(macSlotConfig())?.startsWith(l.root)) {
     fs.rmSync(macSlotConfig(), { force: true });
     say(`Removed ${macSlotConfig()}.`);
@@ -3957,6 +4162,8 @@ while ($id -and $mine.Add([int]$id)) { $id = ($all | Where-Object { $_.ProcessId
       { what: `slot config ${macSlotConfig()} pointing into the root`, present: !!slotConfigRoot(macSlotConfig())?.startsWith(l.root), detail: slotConfigRoot(macSlotConfig()) ?? 'none' },
       slotsPointerItem(l.root),
     );
+    // w7024: the read log's root helper, when this install made it
+    if (m?.outside.some((x) => x.kind === 'read-log-daemon')) items.push({ what: `the read log's root helper ${MAC_READ_LOG_PLIST}`, present: fs.existsSync(MAC_READ_LOG_PLIST) });
   }
   // The portal's ssh key (w568): its lines, unless they were there before the install. Windows' admin file cannot be
   // read without administrator rights: the uninstall's elevated step said what it removed.
@@ -4053,7 +4260,7 @@ async function readCredential(): Promise<string> {
   return Buffer.concat(chunks).toString('utf8').split(/\r?\n/)[0].trim();
 }
 
-const USAGE = `node scripts/worker/worker.ts <install|update|reinstall|uninstall|check|tools> --root <folder> [options]
+const USAGE = `node scripts/worker/worker.ts <install|update|reinstall|uninstall|check|tools|read-log-helper> --root <folder> [options]
   install   --portal-url <url> --credential-stdin [--max-sandboxes 3] [--max-agents-per-sandbox 2] [--max-unity 2]
             [--repo-url ${DEFAULT_REPO}] [--service <task or label>] [--no-firewall] [--no-cleanup] [--absolute-worktrees] [--unity-slots-dir <dir> (a test install)]
             [--instance <name> [--claude-config-dir <dir>] (a second instance's daemon beside the main one: docs/instances.md)]
@@ -4067,6 +4274,7 @@ const USAGE = `node scripts/worker/worker.ts <install|update|reinstall|uninstall
             [--no-unity] (w57: the portal's project is no Unity game; --max-unity may be 0)
             [--worker-fence on|off] [--machine-config warn|enforce] [--machine-config-file <test file>] (w7001, docs/machine-config.md:
              enforce with the fence on takes this machine's config file's chosen keys into the new daemon.json)
+            [--machine-config-writers warn|enforce] (w7076: daemon.json machineConfigWriters, as on the update)
   update    [--max-sandboxes N] [--max-agents-per-sandbox N] [--max-unity N] (only to change them)
             [--ref portal|main|<commit> (the daemon code; default: the commit the portal runs)] [--source <checkout>]
             [--owner <user> (Windows, elevated: default the user the daemon's task runs as)] [--no-firewall] [--no-ssh]
@@ -4110,8 +4318,8 @@ const USAGE = `node scripts/worker/worker.ts <install|update|reinstall|uninstall
             [--live-run-guard off|warn] (w6378, every OS: warn, the default, logs a WARNING when a sandbox trim, release or delete would hit
              a sandbox where a run of its worker still lives; off looks at nothing, the way back; daemon.json liveRunGuard;
              default: as daemon.json has it, warn if it has none)
-            [--read-log off|warn] (w6599, Windows machines: warn, the default, logs what workers open outside the work folder and not on its
-             allowlist, refusing nothing; off runs no ETW session, the way back; daemon.json readLog;
+            [--read-log off|warn] (w6599, Windows and macOS (w7024): warn, the default, logs what workers open outside the work folder and not on its
+             allowlist, refusing nothing; off runs no ETW session or Endpoint Security client, the way back; daemon.json readLog;
              default: as daemon.json has it, warn if it has none)
             [--editor-git-packages off|warn|on] (w6412, every OS: how a sandbox editor gets a git package its Packages/manifest.json names that
              Library/PackageCache lacks, machine/gitPackages.ts; warn, the default, only names the missing packages in the start note, unity status
@@ -4139,6 +4347,9 @@ const USAGE = `node scripts/worker/worker.ts <install|update|reinstall|uninstall
              file back from daemon.json, only with the worker fence on and the file owned by an administrator, SYSTEM or the
              task's user; a held file leaves daemon.json as it was; daemon.json machineConfig; send enforce only with a person's go;
              default: as daemon.json has it, warn if it has none; docs/machine-config.md)
+            [--machine-config-writers warn|enforce] (w7076: warn says who else can write this machine's config file; enforce,
+             under --machine-config enforce, repairs its permissions and holds the file if others can still write it; warn is
+             the way back; daemon.json machineConfigWriters; send enforce only with lothsahn's go; default: as daemon.json has it)
             [--runner-priority off|warn|enforce] (w6163, Windows: enforce sets the ffu CI runners' scheduled tasks to priority 4 and raises
              their listeners to Normal, warn only logs what it reads, the recovery, off stops it; daemon.json runnerPriority;
              default: as daemon.json has it, the daemon's own default if it has none)
@@ -4158,6 +4369,8 @@ const USAGE = `node scripts/worker/worker.ts <install|update|reinstall|uninstall
              --anchor, --owner and the Dev Drive flags are Windows only)
   uninstall [--yes] [--force] [--keep-registration]
   check     [--service <task or label>] (lists what of the install exists on this computer)
+  read-log-helper [--remove] (w7024, macOS: builds and registers the read log's root helper, the LaunchDaemon ${MAC_READ_LOG_LABEL},
+            as the install's administrator step does; sudo asks for this Mac's password; --remove takes it away)
   tools     [--owner <user> (Windows, elevated: default the user the daemon's task runs as)]
             (w1476: the latest ff-agents, ff-speckit and ff-discord plugins for Claude Code: <root>/tools/final-factory-agents
              fast-forwarded to origin/master, then its registerAgents.sh; a person's checkout is never touched. Exit 0
@@ -4224,6 +4437,7 @@ export async function main(argv = process.argv.slice(2)) {
     // w7001: a fresh install's own fence and machine config switch (a bare flag is refused, as on the update).
     const workerFence = flags.has('worker-fence') ? workerFenceFlag('') : workerFenceFlag(opts['worker-fence']);
     const machineConfig = flags.has('machine-config') ? machineConfigFlag('') : machineConfigFlag(opts['machine-config']);
+    const machineConfigWriters = flags.has('machine-config-writers') ? machineConfigWritersFlag('') : machineConfigWritersFlag(opts['machine-config-writers']);
     const firewallSuffix = firewallSuffixFlag(opts['firewall-suffix']);
     if (!opts.root || !opts['portal-url'] || !flags.has('credential-stdin')) throw new Error(USAGE);
     await install({
@@ -4254,6 +4468,7 @@ export async function main(argv = process.argv.slice(2)) {
       ...(opts.instance ? instanceOptions(opts.instance, path.resolve(opts.root), opts) : {}),
       ...(workerFence ? { workerFence } : {}),
       ...(machineConfig ? { machineConfig } : {}),
+      ...(machineConfigWriters ? { machineConfigWriters } : {}),
       ...(opts['machine-config-file'] ? { machineConfigFile: path.resolve(opts['machine-config-file']) } : {}),
     });
   } else if (cmd === 'update') {
@@ -4282,6 +4497,7 @@ export async function main(argv = process.argv.slice(2)) {
     const slotClaudeHome = flags.has('slot-claude-home') ? slotClaudeHomeFlag('') : slotClaudeHomeFlag(opts['slot-claude-home']);
     const helperHeal = flags.has('helper-heal') ? helperHealFlag('') : helperHealFlag(opts['helper-heal']);
     const machineConfig = flags.has('machine-config') ? machineConfigFlag('') : machineConfigFlag(opts['machine-config']);
+    const machineConfigWriters = flags.has('machine-config-writers') ? machineConfigWritersFlag('') : machineConfigWritersFlag(opts['machine-config-writers']);
     // w6665: the helpers it adds are Windows' (firewall groups, player-slot file, administrators_authorized_keys).
     await update(opts.root, {
       maxSandboxes: opt('max-sandboxes'),
@@ -4315,6 +4531,7 @@ export async function main(argv = process.argv.slice(2)) {
       ...(slotClaudeHome ? { slotClaudeHome } : {}),
       ...(helperHeal ? { helperHeal } : {}),
       ...(machineConfig ? { machineConfig } : {}),
+      ...(machineConfigWriters ? { machineConfigWriters } : {}),
       ...devDriveFlags(opts, flags),
     });
   } else if (cmd === 'reinstall') {
@@ -4381,6 +4598,22 @@ export async function main(argv = process.argv.slice(2)) {
   } else if (cmd === 'tools') {
     if (!opts.root) throw new Error(USAGE);
     process.exitCode = await tools(opts.root, opts.owner);
+  } else if (cmd === 'read-log-helper') {
+    // w7024: the Mac's read-log helper alone (install_helpers' equivalent): what the install's administrator step does, run
+    // by the person in Terminal when the install or an update could not ask for the password. --remove takes it away.
+    if (!isMac) throw new Error('read-log-helper: macOS only (Windows: the FFFactoryReadLog task, made by the install\'s administrator step)');
+    if (!opts.root) throw new Error(USAGE);
+    const root = path.resolve(opts.root);
+    const m = readManifest(root);
+    const remove = flags.has('remove');
+    if (!m && !remove) throw new Error(`${root} holds no worker install (no root.json)`);
+    const why = runMacReadLogStep(remove ? 'remove' : 'install', m?.service ?? LABEL);
+    if (why) throw new Error(`the read log's root helper: ${why}`);
+    if (m && remove) m.outside = m.outside.filter((x) => x.kind !== 'read-log-daemon');
+    else if (m && macReadLogThere(m.service)) noteOutside(m, { kind: 'read-log-daemon', name: MAC_READ_LOG_LABEL, note: MAC_READ_LOG_NOTE });
+    else if (m) throw new Error("the read log's root helper is not there after the step");
+    if (m) writeManifest(root, m);
+    say(remove ? "Removed the read log's root helper." : `The read log's root helper runs. Once on this Mac, ${MAC_FDA_NOTE}.`);
   } else if (cmd === 'check') {
     if (!opts.root) throw new Error(USAGE);
     const root = path.resolve(opts.root);

@@ -111,6 +111,11 @@
   without them, with warn. warn (the default) reports where daemon.json is off this machine's config file and changes nothing;
   enforce has every update take the file's chosen keys and write the file back, only with the worker fence on and the file
   owned by an administrator, SYSTEM or the task's user. Left out: the install keeps what it has.
+.PARAMETER MachineConfigWriters
+  With -Update, or on a fresh install (w7076, docs/machine-config.md): set daemon.json's machineConfigWriters, as
+  ops_worker machine_update machine_config_writers does. warn (the default) says who else can write this machine's config
+  file and takes its values as before; enforce, under -MachineConfig enforce, repairs the file's permissions first and holds
+  the file (daemon.json kept as it was) if others can still write it. warn is the way back. Left out: the install keeps what it has.
 .PARAMETER DaemonTmpdir
   With -Update (w6000, docs/worker-root.md): set the daemon's own temp folder in daemon.json (daemonTmpdir), as ops_worker
   machine_update daemon_tmpdir does: on (the default) points the daemon's TEMP and TMP at <root>\tmp-daemon, off keeps the
@@ -204,6 +209,7 @@ param(
     [ValidateSet('off', 'warn', 'on')][string]$SlotClaudeHome,
     [ValidateSet('off', 'warn', 'on')][string]$HelperHeal,
     [ValidateSet('warn', 'enforce')][string]$MachineConfig,
+    [ValidateSet('warn', 'enforce')][string]$MachineConfigWriters,
     [ValidateSet('warn', 'on')][string]$MediumAgentFolders,
     [ValidateSet('on', 'off')][string]$DaemonTmpdir,
     [ValidateSet('warn', 'on')][string]$ToolsDiskLock,
@@ -389,6 +395,7 @@ if ($Update) {
     if ($SlotClaudeHome) { $argv += @('--slot-claude-home', $SlotClaudeHome) }
     if ($HelperHeal) { $argv += @('--helper-heal', $HelperHeal) }
     if ($MachineConfig) { $argv += @('--machine-config', $MachineConfig) }
+    if ($MachineConfigWriters) { $argv += @('--machine-config-writers', $MachineConfigWriters) }
     if ($MediumAgentFolders) { $argv += @('--medium-agent-folders', $MediumAgentFolders) }
     if ($DaemonTmpdir) { $argv += @('--daemon-tmpdir', $DaemonTmpdir) }
     if ($ToolsDiskLock) { $argv += @('--tools-disk-lock', $ToolsDiskLock) }
@@ -425,6 +432,7 @@ if ($NoCleanup) { $argv += '--no-cleanup' }
 # w7001 (docs/machine-config.md): a fresh install's own fence and machine config switch.
 if ($WorkerFence) { $argv += @('--worker-fence', $WorkerFence) }
 if ($MachineConfig) { $argv += @('--machine-config', $MachineConfig) }
+if ($MachineConfigWriters) { $argv += @('--machine-config-writers', $MachineConfigWriters) }
 if ($AbsoluteWorktrees) { $argv += '--absolute-worktrees' }
 if ($UnitySlotsDir) { $argv += @('--unity-slots-dir', $UnitySlotsDir) }
 if ($SshHost) { $argv += @('--ssh-host', $SshHost) }

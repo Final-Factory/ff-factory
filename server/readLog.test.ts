@@ -123,7 +123,7 @@ test('w6599: a helper that cannot start is logged and tried again later; off and
   r.stop();
 
   let spawned = 0;
-  for (const o of [{ mode: 'off' as const, platform: 'win32' as const }, { mode: 'off' as const, platform: 'linux' as const }, { mode: 'warn' as const, platform: 'darwin' as const }]) {
+  for (const o of [{ mode: 'off' as const, platform: 'win32' as const }, { mode: 'off' as const, platform: 'linux' as const }, { mode: 'off' as const, platform: 'darwin' as const }, { mode: 'warn' as const, platform: 'freebsd' as const }]) {
     const q = new ReadLog({ appDir, root: 'F:\\ffw', ...o, env: ENV, hosts: () => [], log: () => undefined, helper: () => undefined, start: () => (spawned++, f.child) });
     assert.equal(q.enabled, false);
     q.start();

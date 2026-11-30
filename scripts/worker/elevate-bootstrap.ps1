@@ -11,9 +11,9 @@
 # machine's own variables from HKLM, the folders from Windows APIs, TEMP and TMP inside the folder; nothing of the
 # account's HKCU\Environment). The log is <Tag>\elevated.log, the one file the account may read; the caller reads it back.
 #
-# Warn only (the lockout rule): when the folder cannot be made or checked, it runs the route before w7036 (node and
+# Under FFW_ELEVATED_ROUTE=warn (a recovery; enforce is the default since w7049): when the folder cannot be made or checked, it runs the route before w7036 (node and
 # worker.ts from the checkout, with the environment it was started with, as Start-Process gave it then) with a WARNING
-# in its log; a copy whose hash differs runs with a WARNING. $Enforce ($true from FFW_ELEVATED_ROUTE=enforce) refuses
+# in its log; a copy whose hash differs runs with a WARNING. $Enforce ($true unless FFW_ELEVATED_ROUTE=warn or old; the default since w7049) refuses
 # both instead ($ffwExit 86). It uses .NET only, no cmdlet: a cmdlet loads its module from the module path, which the
 # account's own environment can point elsewhere.
 #
@@ -184,9 +184,19 @@ try {
   # which no account but an administrator can change (w7048 finding 5).
   try {
     if ($D -and [IO.Directory]::Exists($D)) {
+      # Each entry on its own, so one that fails leaves the rest to go. node.exe can still be held for a moment after its
+      # process exits (its image, or a scanner opening the new file): CI saw every copy left when the first delete threw
+      # (w7024, run 46315317038). Tried again for up to 5 s, then left for the day-old sweep.
       foreach ($e in [IO.Directory]::GetFileSystemEntries($D)) {
         if ([IO.Path]::GetFileName($e) -eq 'elevated.log') { continue }
-        if ([IO.Directory]::Exists($e)) { [IO.Directory]::Delete($e, $true) } else { [IO.File]::Delete($e) }
+        for ($try = 0; $try -lt 20; $try++) {
+          try {
+            if ([IO.Directory]::Exists($e)) { [IO.Directory]::Delete($e, $true) } elseif ([IO.File]::Exists($e)) { [IO.File]::Delete($e) }
+            break
+          } catch [IO.IOException], [UnauthorizedAccessException] {
+            Start-Sleep -Milliseconds 250
+          }
+        }
       }
     }
     if ([IO.Directory]::Exists($P)) {

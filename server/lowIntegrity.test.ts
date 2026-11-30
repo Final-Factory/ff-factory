@@ -112,23 +112,23 @@ test("the agents' node stays Medium inside a Low tools folder, and only then (w5
 
 test('w5717: given its children, tools turns Medium, each child folder but node is labelled Low on its own, and node keeps its path', () => {
   const tools = path.join(R, 'tools');
-  const toolsChildren = [...kids('cargo', 'git', 'node', 'NODE-old', 'low', 'unity-low', 'uv', 'gh', 'final-factory-agents'), { name: 'git.json', dir: false }, { name: 'uv.json', dir: false }, { name: 'gh.json', dir: false }];
+  const toolsChildren = [...kids('cargo', 'git', 'node', 'NODE-old', 'low', 'unity-low', 'uv', 'gh', 'python', 'rust', 'final-factory-agents'), { name: 'git.json', dir: false }, { name: 'uv.json', dir: false }, { name: 'gh.json', dir: false }, { name: 'python.json', dir: false }, { name: 'rust.json', dir: false }];
   const t = lowTargets({ root: R, appDir: path.join(R, 'daemon'), children: kids('tools', 'tmp'), toolsChildren, exists: () => true });
   assert.ok(!t.dirs.includes(tools), 'tools is not labelled Low');
   for (const c of ['cargo', 'git', 'NODE-old', 'final-factory-agents']) assert.ok(t.dirs.includes(path.join(tools, c)), `${c} is labelled Low`);
   assert.ok(!t.dirs.includes(path.join(tools, 'node')) && !t.files.includes(path.join(tools, 'git.json')), 'node and the stamp are not');
   // w5838: the folders of programs the daemon runs (the Low copies, the Unity junctions, the shims) stay Medium too.
   // w7004 step 3a: so are the placed uv and gh (server/agentUvGh.ts), which Low agents run and no Low worker may write; their stamps stay Medium files.
-  for (const c of ['low', 'unity-low', 'uv', 'gh']) assert.ok(!t.dirs.includes(path.join(tools, c)), `${c} is not labelled Low`);
-  for (const f of ['uv.json', 'gh.json']) assert.ok(!t.files.includes(path.join(tools, f)), `${f} is not labelled Low`);
+  for (const c of ['low', 'unity-low', 'uv', 'gh', 'python', 'rust']) assert.ok(!t.dirs.includes(path.join(tools, c)), `${c} is not labelled Low`);
+  for (const f of ['uv.json', 'gh.json', 'python.json', 'rust.json']) assert.ok(!t.files.includes(path.join(tools, f)), `${f} is not labelled Low`);
   // A walk during a placement leaves uv's and gh's stages and put-aside copies to inherit Medium; look-alikes are labelled Low.
-  const passing = ['uv-0.13.10.part-1764000000000', 'uv-0.13.10.part', 'gh.old-1764000000000', 'gh-2.106.0.part-5'];
-  const alike = ['uvx-0.13.10.part-1', 'ghost.old-1', 'uv.old-abc', 'git-2.56.1.part'];
+  const passing = ['uv-0.13.10.part-1764000000000', 'uv-0.13.10.part', 'gh.old-1764000000000', 'gh-2.106.0.part-5', 'python-3.13.17.part-1764000000000', 'python.old-1764000000000', 'rust-1.94.0.part-1764000000000', 'rust.old-1764000000000'];
+  const alike = ['uvx-0.13.10.part-1', 'ghost.old-1', 'uv.old-abc', 'git-2.56.1.part', 'pythonw.old-1', 'rustc.old-1'];
   const w = lowTargets({ root: R, appDir: path.join(R, 'daemon'), children: kids('tools'), toolsChildren: kids(...passing, ...alike), exists: () => true });
   for (const c of passing) assert.ok(!w.dirs.includes(path.join(tools, c)) && !w.medium.includes(path.join(tools, c)), `${c} is left to inherit Medium`);
   for (const c of alike) assert.ok(w.dirs.includes(path.join(tools, c)), `${c} is labelled Low`);
   assert.deepEqual(t.medium, [tools, ...MEDIUM_TOOLS.map((c) => path.join(tools, c))]);
-  assert.deepEqual(MEDIUM_TOOLS, ['node', 'low', 'unity-low', 'uv', 'gh'], 'w6101: shims left MEDIUM_TOOLS; the old folder is kept Medium only while it is there; w7004: the placed uv and gh joined it');
+  assert.deepEqual(MEDIUM_TOOLS, ['node', 'low', 'unity-low', 'uv', 'gh', 'python', 'rust'], 'w6101: shims left MEDIUM_TOOLS; the old folder is kept Medium only while it is there; w7004: the placed uv and gh joined it, and step 6 the agents\' python');
   // Without the list (a daemon from before w5717 never passes one): the old layout.
   const old = lowTargets({ root: R, appDir: path.join(R, 'daemon'), children: kids('tools'), exists: () => true });
   assert.ok(old.dirs.includes(tools));

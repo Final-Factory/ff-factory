@@ -29,3 +29,9 @@ export const DAEMON_PYTHON_FOLDER = `python-${DAEMON_PYTHON.version}`;
  */
 export const daemonOwnPythonPath = (appDir: string, platform: NodeJS.Platform, join: (...p: string[]) => string): string =>
   platform === 'win32' ? join(appDir, DAEMON_PYTHON_FOLDER, 'python.exe') : join(appDir, DAEMON_PYTHON_FOLDER, 'bin', 'python3');
+
+/**
+ * w7004 step 6: the agents' python of a Mac or Linux install, beside the daemon's (server/agentPython.ts; tools.sh
+ * ff_place_agent_python places it through the pinned uv): the same version, a copy of its own. The read fence gives it back.
+ */
+export const AGENT_PYTHON_FOLDER = `agent-python-${DAEMON_PYTHON.version}`;

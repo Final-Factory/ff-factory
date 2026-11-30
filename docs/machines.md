@@ -2190,14 +2190,14 @@ functionality needed"), it takes one named operation and nothing else:
    repo's `scripts/bench/probe_ab_win.sh` leg with its fixed arguments (`legArgs`: solo, the save, the perf probe after the
    settle, quit after the dwell, and vsync and the frame cap held off through `-ffFeelProbe -ffFeelVsync 0 -ffFeelFps -1` as
    probe_ab_win.sh does unless CAPPED=1, w6744; a variant that passes its own `-ffFeelVsync 1` measures capped).
-   A machine setting, `playerMaxFps` (w7026; add_machine and machine_update `player_max_fps`, 30 to 1000, 0 clears it,
+   A machine setting, `playerMaxFps` (w7026; add_machine and, since w7114, ops_worker machine_update `player_max_fps`, 30 to 1000, 0 clears it,
    machine.json's `portal.playerMaxFps`; unset: no cap), caps every player its daemon starts for a leg: the daemon ends the
    arguments with `-ffFeelFps <cap>`, after the variant's own (the game takes the last), or with the variant's own fps when
    that is positive and lower. It is for a computer that powers off under uncapped legs (LothLaptop, 2 to 4 minutes into
    a leg). The leg's `launch.txt`, the run's `contention.txt` and log, and the last line of `summary.tsv` then say "frame
    rate capped at N by this machine's playerMaxFps (w7026)", and the leg's `fpsCap` carries N. The cap reaches the
    daemon in the pool settings (`playerMaxFps`); an older daemon ignores it and plays uncapped.
-   A second machine setting, `playerRefusedArgs` (w7026; add_machine and machine_update `player_refused_args`, up to 16 flags
+   A second machine setting, `playerRefusedArgs` (w7026; add_machine and, since w7114, ops_worker machine_update `player_refused_args`, which writes the record only and runs no update, up to 16 flags
    of up to 64 characters each, each starting with "-"; `[]` clears it; machine.json's `portal.playerRefusedArgs`), lists
    launch flags this computer never starts a player with. LothLaptop powered off hard three times, each on a leg started
    with `-force-device-index 1` (its Radeon iGPU); its config sets `["-force-device-index"]`. The portal refuses a
@@ -2276,6 +2276,21 @@ fewest agent slots. On a worker computer the daemon (`machine/timedRunner.ts` `w
   `scripts/nightly/player_slots.py` lease rules), the only folders whose firewall rules exist. The run leases them for its
   turn and marks `slot.json` with a fingerprint no build has (`linkInto`), so `player_slots.py` refills the slot at that
   sandbox's next launch.
+- **A power cut leaves nothing that holds a slot or the bench** (w7132, lothlaptop 2026-11-29: four leases from runs a power
+  cut killed held slot1 for 12 h, two of their pids answering EPERM after the reboot). A lease, a bench ticket or a long run's
+  record of this host written before its last boot is dead (`lockDeadSinceBoot` in machine/pids.ts): every holder ended
+  with the boot, so a pid that answers now is another process's. The boot is the earliest `wall clock - os.uptime` seen
+  in this boot (`bootedAtMs`), kept in `<root>/daemon/boot-anchor.json` across daemon restarts and sampled each minute:
+  a wall clock set forward moves `os.uptime`'s boot later by the step, and would make a live lock read as older than the
+  boot. A process with no anchor (anything but the daemon) keeps the old answer. The run's leases carry no `pid_created`: the
+  daemon reads its owner's start from `ps -o lstart` (local time, so wrong by an hour in the repeated hour of a
+  daylight-saving change, and moved by a Linux clock step), and `player_slots.py` would then free the live lease. EPERM still means a process with that pid runs (Windows: OpenProcess refused access; macOS and Linux: another
+  user's), so it counts for a lock written after the boot. Only one written within 10 minutes before the boot (a clock
+  stepped forward since) is kept, and only while its pid runs as one the daemon may signal. A slot's earlier fill is kept
+  only when it finished after the boot and its files are still the build folder's (the same file, or a copy written after
+  it); a fill from before the boot (that power cut left slot1-0's files the right sizes and all zeros, its marker still
+  `ready`) is laid out again. A player folder that fails the launch check is laid out again from the cache once, then
+  checked again (`launchCheck`, `refillSlot`). Only the build folder and `<slot>/player` are removed for it.
 - **Checked by content before it runs** (w5574, from w5542's audit): those folders and the piece cache are in the worker
   root, so a worker could leave a file of the same size there. A build is kept from an earlier run, and a leg's player
   starts, only while its folder holds exactly the order's files, each piece hashing to the SHA-256 the order names, and
@@ -3317,9 +3332,10 @@ LothDesktop and Beast, not just when BEAST is full").
         is pending, and `Agents.runPendingRescues` runs it 20 s after that computer's next hello and sends the result to
         each moved request's newest worker ("[move rescue, w6998] … is back"), tried at 5 hellos at most.
       - `"off"`: nothing (the recovery switch, needing nobody at any machine).
-      Unset: `"warn"` on lothdesktop, `"off"` elsewhere (lothsahn, 2026-11-29: "Prototype worker changes in LothDesktop for
-      now"). `"on"` is refused by set_app_config and read as `"warn"` until its own PR sets `moveRescueGate.onAllowed`,
-      merged after an independent review and lothsahn's go; then LothDesktop goes `"on"` first, then every computer. No sweep or reset changed: the old worker's temp folder is already kept while a request it was on is open
+      Unset: `"on"` on lothdesktop, `"off"` elsewhere (lothsahn, 2026-11-29: "Prototype worker changes in LothDesktop for
+      now"). `"warn"` came first (PR #1661); `"on"` was allowed (`moveRescueGate.onAllowed`) by its own PR, merged after an
+      independent review and lothsahn's go. Every other computer goes `"on"` with the owner's set_app_config
+      `moveRescue {"default":"on"}`, and `"off"` there or per machine undoes it with nobody at the machine. No sweep or reset changed: the old worker's temp folder is already kept while a request it was on is open
       (w4671, `resumable.ts workersOf`), and a slot taken again saves its holder's work first (w5885 `rescueWork`), which
       the rescue reports (`slotRescues`). After w7016's review (on PR #1661): a released sandbox, or one another worker is
       placed in now, is never read (`Agents.rescueSandbox`; the daemon also skips one a live worker runs in or on another
@@ -3327,9 +3343,144 @@ LothDesktop and Beast, not just when BEAST is full").
       a minute each, and at "warn" it writes nothing, not even its scratch folder; the temp folder walk is async and stops at
       50,000 entries or 20 s (`WALK_BUDGET`); a move waits a minute at most for a "warn" rescue, and the old worker's check-in
       is cancelled before it waits; a push never waits on a credential prompt; a second call for the same session gets the
-      first one's answer. Left for the enforce PR, before `"on"`: the archive and bundles under the portal's attachment cap
-      (H2), the snapshot's index seeded from the real one (M4), pushes without the clone's hooks (M5), a test of publishing
-      through a moved session (M6), and L1, L3 and L5.
+      first one's answer. Fixed in the enforce PR, before `"on"`: the archive is packed under the portal's attachment cap
+      (files picked to 90% of it, the oldest dropped until it fits, and counted as skipped) and a bundle over it stays a local
+      branch, named in the handover (H2); the snapshot's index is a copy of the real one, so what was staged is kept (M4);
+      no hook of the clone's own runs, since every daemon git call has the fence's `core.hooksPath` (`server/gitHooks`,
+      git-lfs's pre-push only), so a push also uploads the LFS files it needs (M5); a
+      rescue's publish_attachment carries its `move_rescue` call id (`rpc.rescue`), and the portal answers it for that call's
+      own session even when it has stopped or moved (M6); a file the archive cannot hold is counted as skipped, and the exec
+      bit is kept (L1); a bundle leaves out only what `git ls-remote origin` still has (L3); and a pending rescue whose
+      requests all closed is dropped, while one older than 7 days or failed 5 times is given up and its new workers are told (L5). The second fresh review (w7037, on PR #1673)
+      failed a first version that pointed `core.hooksPath` at an empty folder in the scratch space, which sits in the moved
+      worker's own temp folder: a hook planted there ran with the GitHub token (H1). The override is gone. Also fixed: the
+      bundle base is `--not --exclude=<stale>... --remotes=origin` (two git calls, a command line that grows with stale refs
+      only, at most `BUNDLE_MAX_EXCLUDES`), since 1639 shas passed one by one came to about 67,000 characters, past Windows'
+      32,767 (M1); "on" saves only with a daemon whose hello offers `moveRescueSave`, which this stage added, and is read
+      as "warn" otherwise, while a pending rescue waits for that daemon's update (M2); a rescue saves and publishes for at most
+      `RESCUE_BUDGET_MS` (3.5 min), inside the portal's five-minute wait (L3); and a checkout another worker took during the
+      rescue is not saved (`stillOurs`, L4). The third fresh review (w7043, on PR #1673) failed that version too. A worker
+      that pointed `origin` or its pushurl at a bare repository of its own got its pre-receive hook run inside the daemon's
+      push, with the token, since git's local transport strips the fence's config (H1). Now the rescue pushes and lists only
+      `origin`'s push URL when it is https on github.com, by the URL itself (so no `remote.origin.*` setting applies), with
+      git's file, ssh, http, git and ext transports shut (`REMOTE_GUARD`); any other origin gets a bundle. Its scratch
+      folder (index copies, bundles, the archive) is the daemon's own (`<appDir>/.ff-move-rescue/<session>`, removed after
+      each rescue), not the worker's temp folder, where a symlink at the archive's name made the daemon overwrite the file it
+      named; it is refused if it or its parent is a link or a junction, and the archive is opened with `wx` (H2). A file is
+      packed only if it is still the one the walk saw: opened without following a link, its real path still under the temp
+      folder, and the same device and inode, so a folder swapped for a link cannot pull outside files in (M1). The stale-ref
+      excludes are also capped at 8,000 characters (L2), and `stillOurs` is asked again after the snapshot, just before the
+      push (L4). Each fix's test fails with that fix taken out (a script that removes each in turn: 19 of 19). The fourth
+      fresh review (w7051, on PR #1673) failed that version too. A checkout's own `http.proxy` with `http.sslVerify=false`
+      sent the token to a listener of the worker's on the push and the ls-remote (H-A); the git fence
+      (`server/safeGit.ts isNetRedirect`, so saveWork and switch too) now refuses any call that reaches a remote while the
+      repository's own config sets a proxy, TLS-check, CA, TLS-backend or curl-resolve key under `http.*` or
+      `remote.<name>.proxy`, and turns lazy fetch and LFS downloads off for its other calls. A remote named by the URL itself
+      (`remote.https://github.com/....pushurl`) took the push by URL elsewhere (M-A): a checkout whose own config names a
+      remote by a URL is not pushed to. On Windows a junction passed every link check (Node's lstat does not call it a link,
+      and the JS realpath does not resolve it): each path is now also compared by `realpathSync.native` against its
+      parent's (`leadsElsewhere`, M-B), and the link tests run on Windows with junctions (the file is in
+      `.github/windows-tests.txt`). File ids are compared as bigints (an NTFS id is past 2^53), and a file with a second
+      hard link is not packed (L-A). Mutation check: 30 of 30 on Linux. The fifth fresh review (w7068, on PR #1673) failed
+      that version as well. A checkout's own `http.cookieFile` with `http.saveCookies` made the daemon's ls-remote write its
+      cookie jar over a file the worker named (N-1, measured on BEAST): the fence now refuses every scanned call while the
+      repository's own config sets either key (`isCookieJar`). `git maintenance` and `git request-pull` count as calls that
+      reach a remote (N-2). A rescue commit holds untracked files no secret scan has read, and ff-factory's origin is public
+      (L-D): the rescue now pushes only to a repository GitHub's API says is private (`privateOnly`, with the run's token),
+      and for any other, or when GitHub does not answer, the work goes only in the bundle, a portal attachment. That is safer
+      than leaving only the untracked files out, since a token pasted into a tracked file would leak the same way; the
+      bundle has no LFS objects, but the game and ffu repositories are private and still get the push. Mutation check for
+      these: 9 of 9. The sixth fresh review (w7074, on PR #1673) failed it again. git takes a repository's own
+      `core.worktree` (and a `.git` file's gitdir) even when it found `.git` by itself, so a worker that pointed its clone's
+      worktree at another folder had the daemon commit that folder's files and push or publish them (S-1, measured on BEAST).
+      Every rescue git call is now pinned with GIT_DIR, GIT_WORK_TREE and GIT_COMMON_DIR to the checkout's git folder as its
+      layout has it (`pinCheckout`, w7089's shared `server/checkoutPin.ts`). A checkout is not read when its `.git` is a link, when its `.git` file is not an ffu
+      slot's own worktree of the shared clone naming it back, when an object folder or pack is a link, or when it borrows
+      objects from anywhere but the main clone. The rescue also wrote its branch, and so a reflog, in the checkout's git
+      folder, where a planted junction sent the reflog elsewhere (S-2). It now writes nothing there: the snapshot's objects,
+      the rescue ref and the bundle are in a bare repository in the daemon's scratch folder that borrows the checkout's
+      objects, the push sends the commit by its id, and a bundle that cannot be published is kept in the daemon's
+      `.ff-move-rescue-kept` folder, named in the handover. The private lookup ends with the rescue's time (S-3). Mutation
+      check for these: 9 of 10; the one missed, a `.git` that is a link, is refused on Linux by the next check too. The
+      seventh (w7101) failed it on git-lfs (M-1, measured on BEAST): `git add -A` runs git-lfs's clean filter, which stores
+      each file in the checkout's `.git/lfs` (through a planted junction there) or in a repo-set `lfs.storage` anywhere, and
+      `git status` runs it too on any file whose stat changed, at "warn" as well (measured). Every rescue call now carries
+      `pinnedConfig`: the reads run no LFS filter (a stat-only change then counts as dirty, and a snapshot whose tree equals
+      HEAD's makes no commit), and the snapshot and the push set `lfs.storage` to the scratch repository's own folder. Since
+      git-lfs's pre-push then finds only what the snapshot made there and refuses the push for the rest ("missing",
+      measured), the LFS objects of the commits origin lacks are first copied there from the checkout's and the main clone's
+      LFS folders, each kept only if its content hashes to its name. `core.splitIndex=false` keeps `add` from writing a
+      sharedindex file in the checkout (L-1; reading one still freshens its mtime, as git does for loose objects), a
+      status or rev-list the fence refuses is the checkout's error rather than "nothing to rescue" (L-3), and the tests
+      push by origin's URL as production does, so no remote-tracking ref is written. Not changed: L-2 (a link earlier in a
+      checkout's path; no such path reaches the rescue, and a whole-path realpath check would refuse macOS's `/var`).
+      Mutation check for these: 5 of 5. Also fixed then: the snapshot's copy of the index had a new mtime, which turned off
+      git's racily-clean check, so a file rewritten at the same size in the same tick as the last index write was left out
+      of the WIP commit (measured, intermittently); the copy now gets an mtime a second before the original's. And CI's git
+      2.56.1 (this machine's 2.53 does not) writes a remote-tracking ref in the pushing repository for a push to a URL that
+      is one of its remotes' (measured with both gits): `refs/remotes/origin/rescue/...` in the checkout, naming a commit
+      only the scratch repository holds. So the rescue commit is pushed from the scratch repository, which has no remotes
+      and reads the checkout's objects through its alternates; `-c remote.origin.fetch=` does not stop the write. It gets a
+      copy of the checkout's `refs/remotes/origin/*` and is pushed by its own remote `origin`, set on the command line to the
+      checked URL: git-lfs's pre-push leaves out only what `--remotes=<the remote it was given>` names, and from a repository
+      with no remote refs it took every LFS object in the branch's history and refused the push for one origin already had
+      (measured on Windows CI, "(missing) a.bin"). The eighth (w7134) failed it on three Mediums. M-1: a bundle carries
+      only an LFS file's pointer, and its content was only in the scratch folder (the snapshot's) or the checkout's
+      `.git/lfs` (an unpushed commit's), so with no push it was lost; now the LFS objects of every saved tip go in a second
+      attachment beside the bundle, a `.tar.gz` of `<xx>/<yy>/<oid>` to unpack into `.git/lfs/objects`, which the handover
+      names (kept in `.ff-move-rescue-kept` like a bundle when it cannot be published). M-2: the survey read only HEAD, so a
+      commit on a branch the worker had switched away from, or a stash, was left behind under "nothing unpushed"; now each
+      local branch whose tip is on no branch of origin's, and each stash (`refs/stash` and its reflog), up to 40, gets a ref
+      of its own beside HEAD's (`<rescue ref stem>-branch-<name>-<sha8>`, `…-stash<N>-<sha8>`), pushed with it in one
+      `--atomic` push or put in the same bundle, and the handover names each. M-3: a scratch folder the daemon could not
+      remove (on Windows, one a process past a git call's timeout still runs in) threw away the whole report after branches
+      were pushed; the remove is now retried and logged, never thrown, and each rescue first sweeps the session folders under
+      `.ff-move-rescue` that are an hour old and not a running rescue's (L-5). Also: unpushed now means on no branch of
+      origin's, not of any remote (L-2), and the bundle base's `ls-remote` runs in the scratch repository like the push
+      (L-3). Not changed, and why: L-1, git freshens (sets the mtime of) an existing `sharedindex.*` and the loose objects or
+      packs `add` finds in the checkout's alternate objects, which is metadata only, as git itself does on every read
+      (contents and names unchanged, measured by the reviewer); a loose object planted as a symlink then makes the push fail,
+      not lose work. L-4, the push goes to whichever private GitHub https URL the checkout's own origin names, not compared
+      with the repository it should belong to; the token is the same person's the worker already holds, so it gains nothing
+      new. `.ff-move-rescue-kept` is never swept: what is in it is the only copy. Mutation check for these: 6 of 6.
+      The ninth (w7147) failed it on a High. H-1: an ffu slot is a worktree of the shared bare clone, whose `refs/heads`
+      and `refs/stash` are every slot's (and the clone's own copy of origin's branches), so M-2's other tips pushed other
+      workers' branches as this one's. Whose branches count, decided here: in an ffu slot (a target with `commonDir`) none,
+      only its HEAD and files; in a checkout of its own (a sandbox, a light folder, a temp clone) every local branch and
+      stash, since that repository is the folder's alone, though a reused game sandbox's may be an earlier worker's (saving
+      it too loses nothing). A `rescue/*` branch is never other work: it is a rescue already. M-1: a checkout the rescue
+      could not read (a pin refusal, a refused `status`) was left out of the handover, which then said "found nothing
+      unpushed"; now it is named as not read and may hold work. M-2: with HEAD at an origin tip and only a stash or another
+      branch to save, HEAD's ref made the bundle carry origin's whole history; it is now left out of the bundle
+      (`headOnOrigin`), and the bundle's base is taken against all its tips. L-1: two branch names that come out the same at
+      one tip (`side.x`, `side-x`) share one ref, as the `--atomic` push refused a ref given twice. L-2: the bundle's size is
+      checked before its LFS archive is made, and the archive of a bundle kept on this computer is kept beside it, not
+      published. Mutation check: 6 of 6.
+      The tenth (w7155) passed it, merged as d226efff on lothsahn's go; its Lows were fixed after the merge (w7160). Low 1,
+      whose branches count in a game sandbox, decided again: a game sandbox's own repository is reused worker after worker
+      (switch_branch never deletes a branch, keepInStore copies it), so there a branch or stash counts only when its newest
+      reflog entry is no older than when the moved worker was placed. The anchor is the daemon's placement record
+      (`move-rescue-placements.json` in its app folder: each session's first turn in each sandbox it runs in, so a resume in
+      another sandbox and back keeps the first; dropped after 30 days; a rename over a file a virus scanner holds open is
+      retried, the temp file removed when it still fails, and the first time kept in memory for the next turn's write).
+      The record alone is the anchor. The fresh review w7163 found the first rule, the switch onto the branch alone, lost a
+      worker's own stash from before its second switch_branch (P2); w7165 found a resume in sandbox B replaced sandbox A's
+      record (P2); w7172 found that taking the earlier of the record and a reflog switch reached back to an earlier worker's
+      switch onto the branch HEAD still stood on, weeks old, and claimed that worker's stashes (P2), so no reflog switch is
+      used. Left as is: a session back in a sandbox another worker used meanwhile counts that worker's work there as its own
+      (saves too much); and a session live across the deploy that brings the record is first recorded at its next turn, so a
+      stash or branch it made in that sandbox before then is named as an earlier worker's, still in the sandbox, not saved
+      (once per machine, at that deploy). Reflog entry times, not commit times: an old commit branched today
+      counts, and a branch or stash with no reflog time counts too. The rest are counted (`othersEarlier`) and named in the
+      handover as left for their own workers. With no placement record (an older daemon, or a write that failed), nothing
+      tells them apart and
+      every branch counts, as before. An ffu slot still counts none; a light folder, a temp clone and a clone inside a sandbox
+      count every one (`sandboxTarget`). Low 2: the bundle is published first, and its LFS archive only once the bundle is an
+      attachment; a bundle kept here keeps its archive beside it. Low 3: a failed read of the other branches (`for-each-ref`,
+      `rev-list --branches`) no longer stops HEAD's own work being saved; it is `othersError`, named in the handover and
+      counted as found work. Info: a partial LFS pack's note is kept beside the keep note. The tests are in three files
+      (`moveRescue`, `moveRescueGuards`, `moveRescueTips`, with `moveRescueTestKit.ts`), each well under the Windows job's
+      180 s per-file cap (w7156). Mutation check: 11 of 11, and 9 of 9 for the placement anchor.
 - **Urgent and frantic work keeps its sandbox between turns, and its resume never sits Queued** (w5260, lothsahn: "A
   worker blocked on CI keeps its sandbox, or at least gets it back first. While a frantic or urgent worker is between turns,
   its sandbox is not given to lower-priority work"). On 2026-11-23 w5186 (frantic, the Build 63 release waited on it) ended

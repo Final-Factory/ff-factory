@@ -59,6 +59,8 @@ const RESCUE_AFTER_HELLO_MS = 20_000;
 const RESCUE_TRIES = 5;
 /** w6998, the w7016 review M3: how long a move waits for a "warn" rescue, which only reads (an "on" one has its five minutes). */
 const RESCUE_WARN_MS = 60_000;
+/** w6998, the w7016 review L5: a rescue still pending after this long is given up (its checkouts have long moved on). */
+const RESCUE_MAX_AGE_MS = 7 * 86_400_000;
 const LIVE_STATE = z.enum(WORK_LIVE_STATES as unknown as [WorkLiveState, ...WorkLiveState[]]);
 import { ROOT, branded, claudeAiConnectorsFor, configPath, privacyGuardsOn, projectBrief, projectOf, connectorEnv, ownerLine, pinnedVaultEntry, publicIdentityLine, publicIdentityOf, type Config, hostSoftFreeGB, type HostGuardConfig } from './config.ts';
 import { dryRun, refuseInDryRun } from './dryRun.ts';
@@ -1307,7 +1309,11 @@ export class Agents {
       // w5616: the agent tools publish after an update that turns slotClaudeHome to warn or on, with the rollout's wait.
       linkTools: (id) => (machines.canLink(id) ? machines.linkUpdate(id, { form: 'tools', timeoutMs: ROLLOUT_LIMITS.toolsLinkMs }) : undefined),
       linkProblem: (id) => machines.sshProblem(id),
-      setRecordLimits: (id, limits) => void machines.deployMachine({ id, ...limits }),
+      setRecordLimits: (id, limits) => {
+        // w7114: a root install's record only (machineInstall refuses any other), so deployMachine changes settings and redeploys nothing.
+        const m = machines.deployMachine({ id, ...limits });
+        return { playerMaxFps: m.playerMaxFps, playerRefusedArgs: m.playerRefusedArgs };
+      },
     });
     // After a verified portal deploy, every worker machine's daemon is updated by FF Factory itself (w887), and its agent tools (w1476).
     this.rollout = new MachineRollout({
@@ -1369,6 +1375,7 @@ export class Agents {
         if (info.machineSandbox) return this.machineSandboxSpec(info, m, machines.requireSandbox(m.id, info.machineSandbox));
         throw new Error('workers run in sandboxes only (w536)');
       },
+      rescuePublish: async (info, m, a) => this.attachmentUploadPlan(m.id, info, a),
       handlersFor: (info, m) => {
         if (info.kind === 'standing') return this.standing.handlers(info.standingId ?? '');
         const sb = info.machineSandbox;
@@ -4452,8 +4459,13 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
   private async rescueForMove(info: SessionInfo, reqs: WorkItem[], to: string, branch: string | undefined): Promise<string | undefined> {
     const m = info.machineId;
     if (!m || !reqs.length) return undefined;
-    const mode = moveRescueMode(this.cfg.moveRescue, m);
+    let mode = moveRescueMode(this.cfg.moveRescue, m);
     if (mode === 'off') return undefined;
+    // The second review, M2: a daemon without the "on" stage's fixes only reads.
+    if (mode === 'on' && this.machines.canMoveRescue(m) && !this.machines.canMoveRescueSave(m)) {
+      console.log(`move rescue (w6998): ${m}'s daemon has no moveRescueSave (it needs its update), so ${info.id}'s rescue only reads`);
+      mode = 'warn';
+    }
     const ids = reqs.map((w) => w.id).join(', ');
     // The w7016 review, H1: a released sandbox may be another worker's now (its work was saved on its branch at the release).
     const sandbox = info.placeReleased ? undefined : info.machineSandbox;
@@ -4469,7 +4481,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       return pendingRescueText(m, info.id, branch);
     }
     try {
-      const r = await this.machines.moveRescue(m, { session: info.id, request: reqs[0]!.id, ...(held.sandbox ? { sandbox: held.sandbox } : {}), ...(branch ? { branch } : {}), save: mode === 'on', ...this.rescueToken(m, info.id) }, mode === 'on' ? undefined : RESCUE_WARN_MS);
+      const r = await this.machines.moveRescue(m, { session: info.id, request: reqs[0]!.id, ...(held.sandbox ? { sandbox: held.sandbox } : {}), ...(branch ? { branch } : {}), save: mode === 'on', ...this.rescueToken(m, info.id), ...this.rescueCap() }, mode === 'on' ? undefined : RESCUE_WARN_MS);
       if (held.note) r.notes = [...(r.notes ?? []), held.note];
       const text = rescueText(r, m);
       console.log(`move rescue (w6998, ${mode}): ${info.id} on ${m} (${ids}) moves to ${to}: ${text}`);
@@ -4492,6 +4504,12 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     return others.length ? { note: `sandbox ${sandbox} was not read: worker ${others.join(', ')} holds it now` } : { sandbox };
   }
 
+  /** w6998, the w7016 review H2: the attachment cap the daemon packs the temp folder under. */
+  private rescueCap(): { maxBytes?: number } {
+    const b = this.attachments?.settings.maxBytes;
+    return b ? { maxBytes: b } : {};
+  }
+
   private rescueToken(machineId: string, sessionId: string): { githubToken?: string } {
     const t = this.githubTokenFor(machineId, sessionId, `the move rescue of ${sessionId}'s work (w6998)`);
     return t ? { githubToken: t } : {};
@@ -4510,12 +4528,28 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     for (const info of this.store.sessions.values()) {
       const p = info.rescuePending;
       if (!p || p.machine.toLowerCase() !== id || this.rescuing.has(info.id)) continue;
+      // The w7016 review, L5: one whose requests have all closed has nobody to tell, and one older than RESCUE_MAX_AGE_MS
+      // would read checkouts that have long moved on: dropped, and the new workers of one given up are told.
+      if (!p.requests.some((rid) => { const w = this.store.work.get(rid.toLowerCase()); return !!w && isOpen(w); })) {
+        delete info.rescuePending;
+        this.store.putSession(info);
+        console.log(`move rescue (w6998): ${info.id}'s pending rescue on ${p.machine} dropped: ${p.requests.join(', ')} closed`);
+        continue;
+      }
+      if (Date.now() - Date.parse(p.at) > RESCUE_MAX_AGE_MS) {
+        delete info.rescuePending;
+        this.store.putSession(info);
+        console.log(`move rescue (w6998): ${info.id}'s pending rescue on ${p.machine} given up: older than ${RESCUE_MAX_AGE_MS / 86_400_000} days`);
+        this.tellRescueHeirs(info, p, `${p.machine} is back, but the rescue of ${info.id}'s work that waited for it since ${p.at} was given up (more than ${RESCUE_MAX_AGE_MS / 86_400_000} days old): start from what its worker pushed, and ask your orchestrator before you redo work it may have left there`);
+        continue;
+      }
       const mode = moveRescueMode(this.cfg.moveRescue, p.machine);
-      if (mode === 'off' || !this.machines.canMoveRescue(p.machine)) continue;
+      // The second review, M2: a daemon without the "on" stage's fixes waits for its update (or RESCUE_MAX_AGE_MS).
+      if (mode === 'off' || !this.machines.canMoveRescue(p.machine) || (mode === 'on' && !this.machines.canMoveRescueSave(p.machine))) continue;
       this.rescuing.add(info.id);
       const held = this.rescueSandbox(info, p.sandbox);
       void this.machines
-        .moveRescue(p.machine, { session: info.id, request: p.requests[0] ?? 'unknown', ...(held.sandbox ? { sandbox: held.sandbox } : {}), ...(p.branch ? { branch: p.branch } : {}), save: mode === 'on', ...this.rescueToken(p.machine, info.id) }, mode === 'on' ? undefined : RESCUE_WARN_MS)
+        .moveRescue(p.machine, { session: info.id, request: p.requests[0] ?? 'unknown', ...(held.sandbox ? { sandbox: held.sandbox } : {}), ...(p.branch ? { branch: p.branch } : {}), save: mode === 'on', ...this.rescueToken(p.machine, info.id), ...this.rescueCap() }, mode === 'on' ? undefined : RESCUE_WARN_MS)
         .then(
           (r) => {
             if (held.note) r.notes = [...(r.notes ?? []), held.note];
@@ -4523,25 +4557,34 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
             this.store.putSession(info);
             const text = rescueText(r, p.machine);
             console.log(`move rescue (w6998, ${mode}): ${info.id}'s pending rescue on ${p.machine} ran: ${text}`);
-            for (const rid of p.requests) {
-              const w = this.store.work.get(rid.toLowerCase());
-              if (!w || !isOpen(w)) continue;
-              // Its newest worker, live or stopped (a message resumes a stopped one with it).
-              const heir = [...w.sessionIds].reverse().find((x) => x !== info.id && onRequest(w, x) && this.store.sessions.get(x)?.kind === 'worker');
-              if (!heir) continue;
-              void this.sendWithAttachments(heir, `[move rescue, w6998] ${p.machine} is back. ${rid} moved off its worker ${info.id} there at ${p.at}, and the rescue that waited for ${p.machine} ran: ${text}.`, 'system').catch((e) =>
-                console.warn(`move rescue (w6998): telling ${heir} about ${info.id}'s rescue failed: ${(e as Error).message}`),
-              );
-            }
+            this.tellRescueHeirs(info, p, `${p.machine} is back, and the rescue that waited for it ran: ${text}`);
           },
           (e) => {
             p.tries = (p.tries ?? 0) + 1;
-            if (p.tries >= RESCUE_TRIES) delete info.rescuePending;
+            const why = (e as Error).message;
+            if (p.tries >= RESCUE_TRIES) {
+              delete info.rescuePending;
+              this.tellRescueHeirs(info, p, `${p.machine} is back, but the rescue of ${info.id}'s work that waited for it failed ${p.tries} times (last: ${why}) and was given up: start from what its worker pushed, and ask your orchestrator before you redo work it may have left there`);
+            }
             this.store.putSession(info);
-            console.warn(`move rescue (w6998): ${info.id}'s pending rescue on ${p.machine} failed (try ${p.tries} of ${RESCUE_TRIES}): ${(e as Error).message}`);
+            console.warn(`move rescue (w6998): ${info.id}'s pending rescue on ${p.machine} failed (try ${p.tries} of ${RESCUE_TRIES}): ${why}`);
           },
         )
         .finally(() => this.rescuing.delete(info.id));
+    }
+  }
+
+  /** w6998: tell the newest worker of each still-open request that moved off `info` what became of its pending rescue. */
+  private tellRescueHeirs(info: SessionInfo, p: NonNullable<SessionInfo['rescuePending']>, what: string): void {
+    for (const rid of p.requests) {
+      const w = this.store.work.get(rid.toLowerCase());
+      if (!w || !isOpen(w)) continue;
+      // Its newest worker, live or stopped (a message resumes a stopped one with it).
+      const heir = [...w.sessionIds].reverse().find((x) => x !== info.id && onRequest(w, x) && this.store.sessions.get(x)?.kind === 'worker');
+      if (!heir) continue;
+      void this.sendWithAttachments(heir, `[move rescue, w6998] ${rid} moved off its worker ${info.id} on ${p.machine} at ${p.at}. ${what}.`, 'system').catch((e) =>
+        console.warn(`move rescue (w6998): telling ${heir} about ${info.id}'s rescue failed: ${(e as Error).message}`),
+      );
     }
   }
 
@@ -8993,6 +9036,8 @@ ${w.repo ?? ''}
             win_ci_first: z.enum(['off', 'warn', 'enforce']).optional().describe("action machine_update: w6110, Windows only: CI jobs go first on a Windows CI-first machine (machine/ciFirstWin.ts): warn (the default, and the recovery) only logs what the agents' processes take beside a CI job; enforce lowers the processes agents' tools start to BelowNormal while a job runs and raises them back when it is off or warn again; off stops it. Written as daemon.json winCiFirst; takes effect at the daemon's next start. Unset leaves it as it is."),
             shared_lock: z.enum(['off', 'warn', 'on']).optional().describe("action machine_update: the shared-cache lock (w5615, docs/worker-root.md \"Per-slot caches and the players broker\"): each sandbox gets its own copy-on-write clone of the tool caches (uv, pip, npm, NuGet, UPM, .NET, Playwright) and players are installed and launched by the daemon; warn changes the env and logs worker writes to the shared caches, players, seed and tools; on makes those read-only to workers. Unset: as daemon.json has it."),
             host_restage: z.enum(['warn', 'on']).optional().describe("action machine_update: w6305: what the daemon does with an idle agent whose host was adopted across a sharedLock switch (w6287, docs/worker-root.md \"After a sharedLock switch\"): warn (the default, and the recovery) logs one line per such host; on ends that agent between turns, never mid-turn, so its next message starts a new host on the new mode's cache paths and FF_PLAYER_BROKER. Written as daemon.json hostRestage; takes effect at the daemon's next start, which this update makes. Send on only with a person's go, after the warn lines of a real switch were read (lothsahn's lockout rule; docs/worker-root.md 4.4); warn needs none."),
+            player_max_fps: z.number().int().min(0).max(1000).optional().describe("action machine_update: w7114 (w7026's setting): the portal record's playerMaxFps, a cap in frames per second (30 to 1000) on every game player this computer's daemon starts for a timed run's legs (-ffFeelFps after the variant's own arguments). 0 clears it. Omitted: kept. Written to the portal's record only (the same check as add_machine's), never by ssh; named alone with player_refused_args, no installer or update runs."),
+            player_refused_args: z.array(z.string().max(64)).max(16).optional().describe('action machine_update: w7114 (w7026\'s setting): the portal record\'s playerRefusedArgs, game launch flags this computer must never start a player with (each starts with "-", up to 64 characters, up to 16), e.g. ["-force-device-index"] on LothLaptop. The portal refuses a timed run whose variant holds one and places none there; its daemon refuses the leg too. [] clears it. Omitted: kept. Written to the portal\'s record only (the same check as add_machine\'s), never by ssh; named alone with player_max_fps, no installer or update runs.'),
             runner_env_heal: z.enum(['off', 'warn', 'enforce']).optional().describe("action machine_update: w7013: the runner environment heal (machine/runnerHeal.ts): enforce restarts an idle runner whose live temp environment (TMPDIR/TEMP/TMP, DOTNET_EnableDiagnostics) differs from what the daemon wrote, once per value, at most 3 a day, never mid-job or under a load-gate hold; warn (the default) only logs it and is the way back; off looks at nothing. Written as daemon.json runnerEnvHeal, read at every look. Send enforce only with a person's go (lothsahn's lockout rule; docs/self-recovery.md); warn and off need none."),
             long_runs: z.enum(['off', 'warn', 'on']).optional().describe("action machine_update: w6367: the long-run route (machine/longRuns.ts) that starts a sanctioned long run (the nightly) outside its worker's agent host; warn (the default) logs and refuses so the caller starts it as before, on starts it, off refuses; warn or off is the way back, though off does not end runs already live (they end at their 20 h limit or by runs/stop). Written as daemon.json longRuns; takes effect at the daemon's next start, which this update makes. Send on only with a person's go (lothsahn's lockout rule; docs/worker-fence.md 'Long runs'); warn and off need none."),
             read_log: z.enum(['off', 'warn']).optional().describe("action machine_update: w6599: the worker read log, Windows only: warn (the default) records what workers open outside the work folder and not on its allowlist, refusing nothing; off runs no ETW session (the way back)."),
@@ -9000,12 +9045,13 @@ ${w.repo ?? ''}
             slot_claude_home: z.enum(['off', 'warn', 'on']).optional().describe("action machine_update: w5616 (stage 3 of w5544): each sandbox slot's own Claude Code home, every OS (docs/worker-fence.md \"Per-slot Claude Code home\"). warn makes each slot's home (<root>/claude/ff-slots/<slot>, its projects a link, a junction on Windows, to the shared transcripts) and has the agent tools publish install the plugins into it, moving no agent; on starts each sandbox agent in its slot's home once that home's plugins match the shared home's, else in the shared home as before; off, the default and the way back, starts every sandbox agent in the shared home. Restarts the daemon."),
             helper_heal: z.enum(['off', 'warn', 'on']).optional().describe("action machine_update: w6913, Windows: whether every update and tools run reports where the PC is off what the installer gives every Windows worker (its firewall rules with the agent node tailnet only, the player-slot config, the portal's ssh key where an sshd runs), read from the machine unelevated; on (the default, lothsahn: \"One admin prompt that fixes everything; if declined, don\'t ask again until something new is missing\") makes an update that finds it off make them again in one administrator prompt, on the PC's desktop over the daemon's link, asked again only when something new is missing; warn reports and changes nothing; off says nothing; warn and off are the way back; daemon.json helperHeal (docs/worker-install.md, \"The helper baseline\")."),
             machine_config: z.enum(['warn', 'enforce']).optional().describe("action machine_update: w6949, any OS: whether every update takes this machine's config file (docs/machine-config.md, outside the worker root) over daemon.json; warn (the default) only reports where daemon.json is off the file; enforce has the update take the file's chosen keys (a flag in the same update still wins) and write the file back, only with the worker fence on and the file owned by an administrator, SYSTEM or the task's user, else it is held and daemon.json stays as it was; send enforce only with a person's go; left out, the machine keeps what it has"),
+            machine_config_writers: z.enum(['warn', 'enforce']).optional().describe("action machine_update: w7076, any OS: whether others who can write this machine's config file hold it (daemon.json machineConfigWriters, docs/machine-config.md); warn (the default) only says who; enforce, under machine_config enforce, has the update repair the file's permissions first and hold the file, daemon.json as it was, if others can still write it; warn is the way back: over the link it takes the file's values again, by ssh it also sets machine_config warn; send enforce only with lothsahn's go, over the daemon link only, to a daemon and portal on this code (an older daemon ignores it and stays warn); left out, the machine keeps what it has"),
             live_run_guard: z.enum(['off', 'warn']).optional().describe("action machine_update: w6378: daemon.json liveRunGuard: warn (the default) logs a WARNING when a sandbox trim, release or delete would hit a sandbox where a run of its worker still lives; off stops the look. The way back with nobody at the machine."),
             editor_git_packages: z.enum(['off', 'warn', 'on']).optional().describe("action machine_update: w6412: daemon.json editorGitPackages: how a sandbox editor gets a git package its Packages/manifest.json names that Library/PackageCache lacks (machine/gitPackages.ts). warn (the default) only names the missing packages in the start note, unity status and the Package Manager dialog notice; on also fetches each into a mirror under <root>/cache-medium/git-packages with the daemon's own git and credential, and gives a Windows Low-integrity editor the workers' Git on PATH and a url.insteadOf to that mirror, so its Package Manager fetches without a credential; off looks at nothing (the way back). Takes effect at the editor's next start. The way back with nobody at the machine."),
             runner_priority: z.enum(['off', 'warn', 'enforce']).optional().describe("action machine_update: w6163, Windows only: the ffu CI runners' scheduled tasks and listeners at Normal priority (machine/runnerPriority.ts): warn only logs what it reads (the default everywhere but the machines in RUNNER_PRIORITY_ENFORCE, and the recovery), enforce sets the tasks to priority 4 and raises the listeners to Normal, off stops it. Written as daemon.json runnerPriority; takes effect at the daemon's next start. Unset leaves it as it is."),
             medium_agent_folders: z.enum(['warn', 'on']).optional().describe("action machine_update: Medium agents' own temp root and cargo home (w5862, w5869; docs/worker-root.md \"Medium agents' temp folders and cargo home\"): on moves Medium agents (outside a sandbox) to <root>/tmp-medium and <root>/cache-medium/cargo; warn only logs the exposure. Written as daemon.json mediumAgentFolders; the daemon restarts with it"),
           },
-          wrap(async ({ action, text, fresh, follow_up, work_ids, machine, max_sandboxes, max_agents_per_sandbox, max_unity, dev_drive, move_to_dev_drive, dev_drive_max_gb, worker_fence, worker_caps, transcript_lock, store_lock, editor_tmpdir, path_fence, medium_agent_folders, daemon_tmpdir, tools_disk_lock, win_ci_first, shared_lock, runner_priority, host_restage, long_runs, live_run_guard, editor_git_packages, read_log, slot_fence, helper_heal, machine_config, slot_claude_home, runner_env_heal, words }) => {
+          wrap(async ({ action, text, fresh, follow_up, work_ids, machine, max_sandboxes, max_agents_per_sandbox, max_unity, dev_drive, move_to_dev_drive, dev_drive_max_gb, worker_fence, worker_caps, transcript_lock, store_lock, editor_tmpdir, path_fence, medium_agent_folders, daemon_tmpdir, tools_disk_lock, win_ci_first, shared_lock, runner_priority, host_restage, long_runs, live_run_guard, editor_git_packages, read_log, slot_fence, helper_heal, machine_config, machine_config_writers, slot_claude_home, runner_env_heal, player_max_fps, player_refused_args, words }) => {
             const caller = ctx.sessionId ? this.store.sessions.get(ctx.sessionId) : undefined;
             if (ctx.role !== 'personal' || !opsAllowedOrchestrator(caller)) throw new Error(OPS_REFUSED);
             if (action === 'send') return this.ops.send(caller, text ?? '', fresh === true, work_ids ?? [], false, follow_up === true, words);
@@ -9013,7 +9059,7 @@ ${w.repo ?? ''}
             if (action === 'restart') return this.ops.restart(caller, text ?? '', work_ids ?? [], words);
             if (action === 'machine_update') {
               if (!machine || (work_ids ?? []).length !== 1) throw new Error('machine_update takes machine and exactly one work_ids entry: the person\'s own open request that asks for the update');
-              return this.ops.machineInstall(caller, { machine, workId: work_ids![0], maxSandboxes: max_sandboxes, maxAgentsPerSandbox: max_agents_per_sandbox, maxUnity: max_unity, devDrive: dev_drive, moveToDevDrive: move_to_dev_drive, devDriveMaxGB: dev_drive_max_gb, workerFence: worker_fence, workerCaps: worker_caps, transcriptLock: transcript_lock, storeLock: store_lock, editorTmpdir: editor_tmpdir, pathFence: path_fence, mediumAgentFolders: medium_agent_folders, daemonTmpdir: daemon_tmpdir, toolsDiskLock: tools_disk_lock, winCiFirst: win_ci_first, sharedLock: shared_lock, runnerPriority: runner_priority, hostRestage: host_restage, longRuns: long_runs, liveRunGuard: live_run_guard, editorGitPackages: editor_git_packages, readLog: read_log, slotFence: slot_fence, helperHeal: helper_heal, machineConfig: machine_config, slotClaudeHome: slot_claude_home, runnerEnvHeal: runner_env_heal });
+              return this.ops.machineInstall(caller, { machine, workId: work_ids![0], maxSandboxes: max_sandboxes, maxAgentsPerSandbox: max_agents_per_sandbox, maxUnity: max_unity, devDrive: dev_drive, moveToDevDrive: move_to_dev_drive, devDriveMaxGB: dev_drive_max_gb, workerFence: worker_fence, workerCaps: worker_caps, transcriptLock: transcript_lock, storeLock: store_lock, editorTmpdir: editor_tmpdir, pathFence: path_fence, mediumAgentFolders: medium_agent_folders, daemonTmpdir: daemon_tmpdir, toolsDiskLock: tools_disk_lock, winCiFirst: win_ci_first, sharedLock: shared_lock, runnerPriority: runner_priority, hostRestage: host_restage, longRuns: long_runs, liveRunGuard: live_run_guard, editorGitPackages: editor_git_packages, readLog: read_log, slotFence: slot_fence, helperHeal: helper_heal, machineConfig: machine_config, machineConfigWriters: machine_config_writers, slotClaudeHome: slot_claude_home, runnerEnvHeal: runner_env_heal, playerMaxFps: player_max_fps, playerRefusedArgs: player_refused_args });
             }
             if (action === 'steam_start') {
               // w6727: the daemon's one named Steam operation, answered by it directly (no ops worker job, no shell).

@@ -7,9 +7,10 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import { agentGitDir, agentGitPathDir } from '../server/agentGit.ts';
 import { agentNodeExe, agentNodePathDir } from '../server/agentNode.ts';
-import { pinnedGh, pinnedUv } from './sharedCaches.ts';
+import { pinnedGh, pinnedRust, pinnedUv } from './sharedCaches.ts';
 import { featureFlags, versionOf, type MachineBaseline, type ToolSource } from '../shared/machineBaseline.ts';
 import { pythonExe } from './benchQueue.ts';
+import { pinnedAgentPython } from '../server/agentPython.ts';
 import { trustedPython } from './evidenceGate.ts';
 import { readHelperBaseline, readUnixHelpers } from './helperBaseline.ts';
 import { installHasSsh, installHelpersOf } from './installSsh.ts';
@@ -42,14 +43,24 @@ export function agentClaude(configured: string | undefined, platform: NodeJS.Pla
 export function pinnedClaude(
   platform: NodeJS.Platform = process.platform,
   arch: string = process.arch,
-  d: { resolve?: (id: string) => string; isFile?: (p: string) => boolean; why?: (why: string) => void } = {},
+  d: { resolve?: (id: string) => string; isFile?: (p: string) => boolean; why?: (why: string) => void; musl?: boolean } = {},
 ): string | undefined {
-  const id = `@anthropic-ai/claude-agent-sdk-${platform}-${arch}`;
-  let exe: string;
-  try {
-    exe = path.join(path.dirname((d.resolve ?? createRequire(import.meta.url).resolve)(`${id}/package.json`)), platform === 'win32' ? 'claude.exe' : 'claude');
-  } catch {
-    d.why?.(`no ${id} installed`);
+  // w7004 step 7: on a musl Linux (Alpine) the SDK's `-musl` package, as the SDK's own picker does; the glibc build cannot
+  // start there. Its glibc one is looked for after it, as before.
+  const base = `@anthropic-ai/claude-agent-sdk-${platform}-${arch}`;
+  const ids = platform === 'linux' && (d.musl ?? isMusl()) ? [`${base}-musl`, base] : [base];
+  const resolve = d.resolve ?? createRequire(import.meta.url).resolve;
+  let exe: string | undefined;
+  for (const c of ids) {
+    try {
+      exe = path.join(path.dirname(resolve(`${c}/package.json`)), platform === 'win32' ? 'claude.exe' : 'claude');
+      break;
+    } catch {
+      // the next one
+    }
+  }
+  if (exe === undefined) {
+    d.why?.(`no ${ids.join(' or ')} installed`);
     return undefined;
   }
   const isFile = d.isFile ?? ((p: string) => {
@@ -64,6 +75,18 @@ export function pinnedClaude(
   return undefined;
 }
 
+/** A Linux whose C library is musl, not glibc: Node's own report names no glibc runtime there (the SDK's test too). */
+export function isMusl(): boolean {
+  if (process.platform !== 'linux') return false;
+  try {
+    // No report at all: not musl, as the SDK's picker answers (w7164).
+    const r = process.report?.getReport?.() as { header?: { glibcVersionRuntime?: string } } | undefined;
+    return r ? !r.header?.glibcVersionRuntime : false;
+  } catch {
+    return false;
+  }
+}
+
 /** The baseline's python when the daemon has no trusted one and only a Microsoft Store alias was found (w6899). */
 export const STORE_ALIAS_ONLY = 'missing (only the Microsoft Store alias)';
 
@@ -73,10 +96,11 @@ export const STORE_ALIAS_ONLY = 'missing (only the Microsoft Store alias)';
  * trustedPython: its own pinned copy, else a python on a PATH with no worker-writable folder), and when there is none the
  * command is empty and its value says why: 'missing', or STORE_ALIAS_ONLY (w6899: LothLaptop's daemon had only that).
  */
-export function toolCommands(o: { root?: string; appDir?: string; claude?: string; platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; exists?: (p: string) => boolean }): Record<string, [string, string[]]> {
+export function toolCommands(o: { root?: string; appDir?: string; claude?: string; agentPython?: string | null; rust?: { rustc: string; cargo: string } | null; platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; exists?: (p: string) => boolean }): Record<string, [string, string[]]> {
   const platform = o.platform ?? process.platform;
   const exists = o.exists ?? fs.existsSync;
   const nodeDir = agentNodePathDir(o.root, platform, exists);
+  const rust = o.rust !== undefined ? (o.rust ?? undefined) : o.root || o.appDir ? pinnedRust(o.root, o.appDir ?? '', platform, { isFile: (p) => exists(p) }) : undefined;
   const gitDir = agentGitPathDir(o.root, platform, exists);
   return {
     agentNode: [nodeDir && o.root ? agentNodeExe(o.root) : 'node', ['--version']],
@@ -86,9 +110,27 @@ export function toolCommands(o: { root?: string; appDir?: string; claude?: strin
     // w7004 step 4: the pinned gh agents and the daemon run, once it is placed (sharedCaches.ts pinnedGh), else PATH's.
     gh: [(o.root || o.appDir ? pinnedGh(o.root, o.appDir ?? '', platform, { isFile: (p) => exists(p) }) : undefined) ?? 'gh', ['--version']],
     python: o.appDir ? daemonPythonCommand(o.appDir, o.root, platform, o.env ?? process.env, o.exists) : [pythonExe(o.env ?? process.env, platform), ['--version']],
+    // w7004 step 6: the python agents run, the pinned one once it is placed (server/agentPython.ts pinnedAgentPython), else
+    // PATH's by its absolute path; a Microsoft Store alias is never run (it opens the Store), and its value says so.
+    // The daemon passes its once-per-start decision (agentPython: its folder, or null for none), so a probe never hashes
+    // the Windows copy's whole tree on the event loop again (w7110 review); without it, the stamp is checked here.
+    agentPython: agentPythonCommand(o.root, o.appDir, platform, o.env ?? process.env, exists, o.agentPython),
     // w7004 step 3b: the pinned uv agents and the daemon run, once its stamp checks (sharedCaches.ts pinnedUv), else PATH's.
     uv: [(o.root || o.appDir ? pinnedUv(o.root, o.appDir ?? '', platform, { isFile: (p) => exists(p) })?.uv : undefined) ?? 'uv', ['--version']],
+    // w7004: the rustc and cargo of the pinned Rust toolchain once it is placed (sharedCaches.ts pinnedRust), else PATH's.
+    // The daemon passes its decision (rust: the two files, or null for none), so a probe never hashes the Windows copy's
+    // whole tree (about 600 MB) on the event loop; without it, the stamp is checked here.
+    rustc: [rust?.rustc ?? 'rustc', ['--version']],
+    cargo: [rust?.cargo ?? 'cargo', ['--version']],
   };
+}
+
+function agentPythonCommand(root: string | undefined, appDir: string | undefined, platform: NodeJS.Platform, env: NodeJS.ProcessEnv, exists: (p: string) => boolean, decided?: string | null): [string, string[]] {
+  const dir = decided !== undefined ? (decided ?? undefined) : root || appDir ? pinnedAgentPython(root, appDir ?? '', platform, { isFile: (p) => exists(p) }) : undefined;
+  if (dir) return [platform === 'win32' ? path.win32.join(dir, 'python.exe') : path.posix.join(dir, 'python3'), ['--version']];
+  const found = resolveTool(pythonExe(env, platform), env, platform, exists);
+  if (!found) return ['', ['missing']];
+  return platform === 'win32' && /[\\/]Microsoft[\\/]WindowsApps[\\/]/i.test(found) ? ['', [STORE_ALIAS_ONLY]] : [found, ['--version']];
 }
 
 function daemonPythonCommand(appDir: string, root: string | undefined, platform: NodeJS.Platform, env: NodeJS.ProcessEnv, exists?: (p: string) => boolean): [string, string[]] {
@@ -195,7 +237,7 @@ export function resetHelperFlags(): void {
 }
 
 /** Runs each tool's --version (in parallel, 15 s each) and reads the daemon's feature keys and the install's helpers. */
-export async function probeBaseline(o: { run: ProbeRun; cfg: Record<string, unknown>; root?: string; appDir?: string; home?: string; claude?: string; platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; exists?: (p: string) => boolean; ps?: (script: string) => Promise<string>; helperWaitMs?: number; daemonExe?: string; helpers?: Record<string, string> }): Promise<MachineBaseline> {
+export async function probeBaseline(o: { run: ProbeRun; cfg: Record<string, unknown>; root?: string; appDir?: string; home?: string; claude?: string; agentPython?: string | null; rust?: { rustc: string; cargo: string } | null; platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; exists?: (p: string) => boolean; ps?: (script: string) => Promise<string>; helperWaitMs?: number; daemonExe?: string; helpers?: Record<string, string> }): Promise<MachineBaseline> {
   const cmds = toolCommands(o);
   // w7093 review: `helpers`, a helper read already finished (the late one a hello went without), is taken as it is, not read again.
   const helpers = o.helpers ? Promise.resolve(o.helpers) : helperFlagsFor(() => installFlags(o.root, o.platform ?? process.platform, o.ps ?? localPs, o.env), o.helperWaitMs ?? 15_000);

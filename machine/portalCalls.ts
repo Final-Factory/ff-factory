@@ -14,7 +14,7 @@ export const HELD_TOOLS: ReadonlySet<string> = new Set(['blocked_on', 'waiting_o
  * health check restarts a hung portal after about 4 to 8 min, and a restart takes under a minute (the journal, w2422). */
 export const HELD_CALL_MS = 15 * 60_000;
 
-export type RpcMessage = { type: 'rpc'; id: string; sessionId: string; method: string; args: Record<string, unknown> };
+export type RpcMessage = { type: 'rpc'; id: string; sessionId: string; method: string; args: Record<string, unknown>; rescue?: string };
 
 /** The words of a call that could not reach the portal: loud, so the worker never ends its turn assuming it took. */
 export function unreachableError(method: string, held: boolean, minutes?: number): Error {

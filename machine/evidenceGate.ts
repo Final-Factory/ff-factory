@@ -99,11 +99,13 @@ export const STALE_EVIDENCE = /this pr_evidence\.py is ff-agents (\S+), but (\S+
  * every gated merge on a machine (w4873, 1.34.382 against 1.34.383). Answers what went wrong, or undefined when it worked.
  * 2.9 to 3.3 s on LothDesktop (measured, 2026-11-20).
  */
-export function updateLocalPlugin(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): string | undefined {
-  const opts = { encoding: 'utf8', windowsHide: true, timeout: 5 * 60_000, env } as const;
+export function updateLocalPlugin(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform, claude?: string, spawn = spawnSync): string | undefined {
+  // w7004 step 7: the pinned claude (the Agent SDK's binary, baseline.ts pinnedClaude) when it is there, with its own updater
+  // off, as the daemon's agents run it; the PATH's claude only when it is not.
+  const opts = { encoding: 'utf8', windowsHide: true, timeout: 5 * 60_000, env: { ...env, DISABLE_AUTOUPDATER: '1' } } as const;
   for (const args of [['plugin', 'marketplace', 'update', 'final-factory-agents'], ['plugin', 'update', 'ff-agents@final-factory-agents']]) {
-    // claude is an npm shim (claude.cmd) on Windows, which spawnSync runs only through a shell; the words are fixed.
-    const r = platform === 'win32' ? spawnSync(`claude ${args.join(' ')}`, { ...opts, shell: true }) : spawnSync('claude', args, opts);
+    // The PATH's claude is an npm shim (claude.cmd) on Windows, which spawnSync runs only through a shell; the words are fixed.
+    const r = claude ? spawn(claude, args, opts) : platform === 'win32' ? spawn(`claude ${args.join(' ')}`, { ...opts, shell: true }) : spawn('claude', args, opts);
     if (r.status !== 0) return `claude ${args.join(' ')}: ${(r.stderr || r.stdout || r.error?.message || `exit ${r.status}`).replace(/\s+/g, ' ').trim().slice(0, 300)}`;
   }
   return undefined;
@@ -497,9 +499,13 @@ function runnable(p: string): boolean {
  * python (biscuit: Ubuntu ships only python3), so the documented `python "$FF_SKILLS/evidence-gate/pr_evidence.py"` and
  * every other `python …` command run there. It runs that python3 by its full path. Removed again once the machine has a
  * python of its own; Windows has none (its python is `python`). Answers what it did. Nothing trusts it: the merge gate
- * resolves its own python3 outside this worker-writable folder (trustedPython).
+ * resolves its own python3 outside this worker-writable folder (trustedPython). w7004 step 6e: whether a shim is wanted is
+ * decided from the computer's PATH alone, never from the agents' pinned python (pinnedDir): the shim it writes runs the
+ * pinned python3 (else its python) when there is one, the computer's python3 otherwise. So a write after the pinned python
+ * is placed (the retry of a failed start-time write) points the shim at it and never removes it: agents started before
+ * have the shim but not the pinned folder on their PATH.
  */
-export function installPythonShim(bin: string, pathVar = process.env.PATH ?? '', platform: NodeJS.Platform = process.platform, canRun = runnable): 'written' | 'removed' | 'none' {
+export function installPythonShim(bin: string, pathVar = process.env.PATH ?? '', platform: NodeJS.Platform = process.platform, canRun = runnable, pinnedDir?: string): 'written' | 'removed' | 'none' {
   if (platform === 'win32') return 'none';
   const shim = path.join(bin, 'python');
   const dirs = pathVar.split(':').filter((d) => d && path.resolve(d) !== path.resolve(bin));
@@ -512,9 +518,42 @@ export function installPythonShim(bin: string, pathVar = process.env.PATH ?? '',
     return 'removed';
   }
   if (fs.existsSync(shim) && !mine) return 'none';
+  const pinned = pinnedDir ? ['python3', 'python'].map((n) => path.posix.join(pinnedDir, n)).find((p) => canRun(p)) : undefined;
+  writePythonShim(bin, pinned ?? python3);
+  return 'written';
+}
+
+function writePythonShim(bin: string, exe: string): void {
+  const shim = path.join(bin, 'python');
   fs.mkdirSync(bin, { recursive: true });
-  fs.writeFileSync(`${shim}.tmp`, `#!/bin/sh\n# FF Factory: python (w5836): this machine has only python3. Written by the machine daemon at start.\nexec "${python3.replace(/(["$`\\])/g, '\\$1')}" "$@"\n`);
+  fs.writeFileSync(`${shim}.tmp`, `#!/bin/sh\n# FF Factory: python (w5836): this machine has only python3. Written by the machine daemon; it runs the agents' pinned python once placed (w7004).\nexec "${exe.replace(/(["$`\\])/g, '\\$1')}" "$@"\n`);
   fs.chmodSync(`${shim}.tmp`, 0o755);
   fs.renameSync(`${shim}.tmp`, shim);
+}
+
+/**
+ * w7004 step 6d: when the agents' pinned python turns up after the daemon wrote its shims, point our python shim in bin
+ * at it (its python3, else its python). Never removed here, even when the pinned folder has a python of its own: agents
+ * started before the late hit have the shim but not the pinned folder on their PATH, and on a python3-only machine
+ * removing it would leave them no python. A shim that is not ours, or none, is left as it is.
+ */
+export function repointPythonShim(bin: string, dir: string, platform: NodeJS.Platform = process.platform, canRun = runnable): 'written' | 'none' {
+  if (platform === 'win32') return 'none';
+  const shim = path.join(bin, 'python');
+  if (!fs.existsSync(shim) || !fs.readFileSync(shim, 'utf8').includes('# FF Factory: python (w5836)')) return 'none';
+  const exe = ['python3', 'python'].map((n) => path.posix.join(dir, n)).find((p) => canRun(p));
+  if (!exe) return 'none';
+  writePythonShim(bin, exe);
   return 'written';
+}
+
+/** w7004 step 6d: repointPythonShim in each folder; one that throws is logged and the folders after it are still done. */
+export function repointPythonShims(bins: Iterable<string>, dir: string, log: (line: string) => void, repoint: (bin: string, dir: string) => unknown = repointPythonShim): void {
+  for (const bin of bins) {
+    try {
+      repoint(bin, dir);
+    } catch (e) {
+      log(`python: the python shim in ${bin} is not pointed at the pinned python (${(e as Error).message}); the next start writes it`);
+    }
+  }
 }

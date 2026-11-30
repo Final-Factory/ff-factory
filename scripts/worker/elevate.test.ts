@@ -98,13 +98,13 @@ test('w7036: the protected launch runs node and the code from an Administrators-
   }
 });
 
-test('w7036: a folder already there runs the old route with a WARNING (warn only); enforce refuses and runs nothing', { skip: !isElevatedWin && 'an elevated Windows runner only' }, async () => {
+test('w7036: a folder already there: FFW_ELEVATED_ROUTE=warn runs the old route with a WARNING; the default (enforce since w7049) refuses and runs nothing', { skip: !isElevatedWin && 'an elevated Windows runner only' }, async () => {
   // Only an administrator can make a folder in the protected parent (the first test made it): as this elevated test does.
   assert.ok(fs.existsSync(protectedParent()), 'the first test made the protected parent');
   const c = keyCase('pre');
   try {
     fs.mkdirSync(protectedDir(c.tag));
-    const text = await launchElevated(c.steps, { tag: c.tag, env: { ...process.env, FFW_ELEVATED_ROUTE: '', FFW_ELEVATED_CHECK: 'warn' } });
+    const text = await launchElevated(c.steps, { tag: c.tag, env: { ...process.env, FFW_ELEVATED_ROUTE: 'warn', FFW_ELEVATED_CHECK: 'warn' } });
     assert.match(text, /WARNING: protected elevated launch \(w7036, warn only\): .* was there before this launch made it; ran the steps from the checkout instead/);
     assert.ok(c.ran(), text);
   } finally {
@@ -113,7 +113,7 @@ test('w7036: a folder already there runs the old route with a WARNING (warn only
   const e = keyCase('pre-enforce');
   try {
     fs.mkdirSync(protectedDir(e.tag));
-    await assert.rejects(launchElevated(e.steps, { tag: e.tag, env: { ...process.env, FFW_ELEVATED_ROUTE: 'enforce', FFW_ELEVATED_CHECK: 'warn' } }), /protected elevated launch refused/);
+    await assert.rejects(launchElevated(e.steps, { tag: e.tag, env: { ...process.env, FFW_ELEVATED_ROUTE: '', FFW_ELEVATED_CHECK: 'warn' } }), /protected elevated launch refused/);
     assert.ok(!e.ran(), 'nothing ran');
   } finally {
     e.done();
