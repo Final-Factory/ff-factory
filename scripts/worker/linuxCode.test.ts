@@ -92,7 +92,8 @@ const landlock = process.platform === 'linux' && spawnSync('python3', [FF_LANDLO
 /** A run under the lock and the read rules reads ghApp.ts, waits for `go`, then reads it again; `swap` runs in between. */
 async function readAcrossSwap(root: string, swap: () => void): Promise<string[]> {
   const appDir = path.join(root, 'daemon');
-  const flag = path.join(path.dirname(root), 'go');
+  // A new flag for each call (w7212): a flag left by an earlier call let the run read "after" at once, before the swap.
+  const flag = path.join(fs.mkdtempSync(path.join(path.dirname(root), 'go-')), 'go');
   const file = path.join(appDir, 'app', 'machine', 'ghApp.ts');
   const script = `r() { if cat "${file}" >/dev/null 2>&1; then echo "$1 ok"; else echo "$1 refused"; fi; }; r before; echo up; while [ ! -e "${flag}" ]; do sleep 0.05; done; r after`;
   const child = spawn('python3', [FF_LANDLOCK, ...writeLockArgs({ root }), ...readLockArgs({ root }), '--', 'bash', '-c', script], { stdio: ['ignore', 'pipe', 'pipe'] });

@@ -84,6 +84,13 @@ Two more rules from flakes (w858, corrected by w906):
   node too when it cuts the output short: PowerShell's `& node ... | Select-Object -First 1` ends node mid-exit; take
   `(& node ...) | Select-Object -First 1` (w906: the probe's `node -p` was every empty file).
 
+One from `linuxCode.test.ts` (w7212):
+
+- **A signal file a test waits on is new for each wait.** `readAcrossSwap` let its run go on once a `go` file existed, and
+  wrote it in a folder two calls shared; the second call's run found the first call's file and read "after" before the
+  swap, so the test passed only while node's swap beat the run's `cat` (CI failed once on #1751). Make the flag in a new
+  folder per call (`fs.mkdtempSync`), or remove it before the run starts.
+
 Three from the Windows supervisor (w6784):
 
 - **On Windows a child left behind holds its parent's pipes open**: a test that waits on `'close'` for a script whose
