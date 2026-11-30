@@ -4973,18 +4973,21 @@ export class Daemon {
    * w7004: on Mac and Linux, the installer's pinned node (agentNode.ts pinnedPosixNode: scripts/worker/tools.sh puts it at
    * <root>/daemon/node-<version>), which goes first on the agents' PATH and which the drift check reads; undefined (Windows,
    * or none placed yet) keeps the computer's node, as before. A miss is looked at again a minute later (an update restarts the
-   * daemon before its tools step places it).
+   * daemon before its tools step places it); one that did not answer in time, 30 minutes later, so a hung node does not hold
+   * the event loop 10 s every minute (w7193). Only where the daemon's configured folder is `<root>/daemon` (pinnedPosixNode).
    */
   private pinnedNodeDecision(): string | undefined {
     if (process.platform === 'win32') return undefined;
     if (this.pinnedNodeMemo === undefined || (this.pinnedNodeMemo === null && performance.now() - this.pinnedNodeMissAt >= 60_000)) {
       let why = 'not found';
+      let hung = false;
       const before = this.pinnedNodeMemo;
-      const found = pinnedPosixNode(this.cfg.root, { why: (w) => (why = w) });
+      const found = pinnedPosixNode(this.cfg.root, { appDir: appDirOfConfig(this.cfg), why: (w, t) => ((why = w), (hung = !!t)) });
       this.pinnedNodeMemo = found ?? null;
-      this.pinnedNodeMissAt = performance.now();
+      // A hung node: the next look is 30 minutes away, not one.
+      this.pinnedNodeMissAt = performance.now() + (hung ? 29 * 60_000 : 0);
       if (found) log(`node: the agents' pinned node at ${found} (w7004)`);
-      else if (before === undefined) log(`node: the pinned node is not placed here yet (${why}); agents keep the node on PATH`);
+      else if (before === undefined || hung) log(`node: the pinned node is not placed here yet (${why}); agents keep the node on PATH${hung ? '; looked at again in 30 minutes' : ''}`);
     }
     return this.pinnedNodeMemo ?? undefined;
   }

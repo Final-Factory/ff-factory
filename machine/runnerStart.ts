@@ -157,8 +157,17 @@ const reEsc = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 export function winStartsOnly(text: string, root: string): boolean {
   const r = reEsc(root);
   const lines = text.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !/^@?echo off$/i.test(l) && !/^(@?rem(\s|$)|::)/i.test(l));
-  const head = `^@?start ""(?: /min)?(?: /d "${r}")? (?:conhost(?:\\.exe)? --headless )?cmd(?:\\.exe)? /c `;
-  const direct = [new RegExp(`${head}(?:call )?"${r}\\\\run\\.cmd"$`, 'i'), new RegExp(`${head}"?cd /d "${r}" && run\\.cmd"?$`, 'i')];
+  // the title may be any quoted name: the ffu installer writes the runner's own (`@start "ffu-lothdesktop-1" /min /d ...`,
+  // measured on LothDesktop after #1743 deployed, which refused it)
+  const title = `"[^"%^&|<>]*"`;
+  const cmd = `(?:conhost(?:\\.exe)? --headless )?cmd(?:\\.exe)? /c `;
+  const head = `^@?start ${title}(?: /min)?(?: /d "${r}")? ${cmd}`;
+  const direct = [
+    new RegExp(`${head}(?:call )?"${r}\\\\run\\.cmd"$`, 'i'),
+    new RegExp(`${head}"?cd /d "${r}" && run\\.cmd"?$`, 'i'),
+    // a bare run.cmd only with /d "<root>", which makes it this runner's
+    new RegExp(`^@?start ${title}(?: /min)? /d "${r}" ${cmd}(?:call )?run\\.cmd$`, 'i'),
+  ];
   if (lines.length === 1 && direct.some((re) => re.test(lines[0]))) return true;
   // a pointer: its last line calls some <host>\runner-start\start-runner.cmd with this root, and the text is exactly ours for it
   const m = /^call "([^"]+\\runner-start\\start-runner\.cmd)" "([^"]+)"$/i.exec(lines[lines.length - 1] ?? '');
