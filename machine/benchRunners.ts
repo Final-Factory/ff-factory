@@ -184,8 +184,8 @@ export interface BenchRunnersDeps {
   procs(): Promise<Proc[]>;
   /**
    * w6837: an uncached process listing for the check right after a pause. procs() is the daemon's listing cached up to
-   * 5 s (machine/sandboxes.ts), so the recheck it feeds can miss a job taken in that instant; warn-only for now: a
-   * disagreement is logged, nothing more.
+   * 5 s (machine/sandboxes.ts), so the recheck it feeds can miss a job taken in that instant. w6846: a listener it shows
+   * busy is continued like one the cached recheck finds busy.
    */
   freshProcs?(): Promise<Proc[]>;
   /** w6837: the runner's ci-park hook copy of bench_queue.py (<root>/bench-hook/bench_queue.py), undefined when absent. */
