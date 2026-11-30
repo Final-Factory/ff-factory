@@ -64,7 +64,7 @@ const TRIES = 120;
 /**
  * w7269: the Windows start file's listener check, one PowerShell line inside cmd's double quotes (so no double quote and no
  * percent sign in it): a Runner.Listener or Runner.Worker whose program is inside the runner folder (FFW_ROOT) means the
- * runner already runs, so it is not started again (exit 1). Each decision is a line in start-runner.log beside the start
+ * runner already runs, so it is not started again (exit 7, a code powershell.exe never gives by itself). Each decision is a line in start-runner.log beside the start
  * file (FFW_LOG). A process whose path cannot be read (another user's, an elevated one) is not seen: the bias is to start.
  */
 export const WIN_CHECK = [
@@ -97,7 +97,7 @@ const WIN_TEXT = [
   'goto wait',
   ':go',
   'set "tries="',
-  // w7269: never a second listener beside one that runs (it may be running a job). The check answers 1 only when one runs;
+  // w7269: never a second listener beside one that runs (it may be running a job). The check answers 7 only when one runs;
   // any other answer (no PowerShell, an error) starts the runner, so the check can never keep a runner off.
   'set "FFW_ROOT=%~1"',
   'set "FFW_LOG=%~dp0start-runner.log"',
