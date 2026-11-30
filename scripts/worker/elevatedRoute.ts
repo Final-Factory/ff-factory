@@ -38,6 +38,9 @@ export const ELEVATED_CODE = [
   'machine/readLogNames.ts',
   'machine/csHelper.ts',
   'machine/winReadLog.cs',
+  // w7248: the baseline runner step (baselineRunner.ts imports only node's modules and readLogTask.ts) and its runner
+  'scripts/worker/baselineRunner.ts',
+  'scripts/worker/baselineRunner.ps1',
   'scripts/worker/firewall.ps1',
   'scripts/worker/devdrive.ps1',
   'scripts/privileged/devdrive-lib.ps1',

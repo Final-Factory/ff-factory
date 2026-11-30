@@ -25,7 +25,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 /** What needs administrator rights on Windows, done in ONE elevated step (one UAC prompt). worker.ts re-exports it. */
-export type ElevatedStep = { kind: 'firewall'; args: string[] } | { kind: 'authorize-key'; file: string; line: string } | { kind: 'revoke-key'; file: string; blob: string } | { kind: 'dev-drive'; args: string[] } | { kind: 'read-log-task'; action: 'add' | 'remove'; sid?: string };
+export type ElevatedStep = { kind: 'firewall'; args: string[] } | { kind: 'authorize-key'; file: string; line: string } | { kind: 'revoke-key'; file: string; blob: string } | { kind: 'dev-drive'; args: string[] } | { kind: 'read-log-task'; action: 'add' | 'remove'; sid?: string } | { kind: 'baseline-runner'; action: 'add' | 'remove'; machine?: string };
 
 /** The largest steps file the elevated half reads (a real one is a few KB: the firewall step's paths). */
 export const MAX_STEPS_BYTES = 64 * 1024;
@@ -196,7 +196,7 @@ export function checkSteps(steps: unknown[], c: CheckContext): string[] {
     if (!s || typeof s !== 'object') return void out.push(`step ${n}: not an object`);
     const st = s as Record<string, unknown>;
     // action and sid are the read log task's alone (w7075 finding 4); its branch refuses the others' fields
-    const extra = Object.keys(st).filter((k) => !['kind', 'args', 'file', 'line', 'blob', ...(st.kind === 'read-log-task' ? ['action', 'sid'] : [])].includes(k));
+    const extra = Object.keys(st).filter((k) => !['kind', 'args', 'file', 'line', 'blob', ...(st.kind === 'read-log-task' ? ['action', 'sid'] : []), ...(st.kind === 'baseline-runner' ? ['action', 'machine'] : [])].includes(k));
     if (extra.length) out.push(`step ${n}: unknown field(s) ${extra.join(', ')}`);
     if (st.kind === 'firewall') {
       if (!c.root) out.push(`step ${n}: a firewall step needs the worker root on the command line (--root)`);
@@ -232,6 +232,12 @@ export function checkSteps(steps: unknown[], c: CheckContext): string[] {
       if (st.action === 'add' && (typeof st.sid !== 'string' || !SID_RE.test(st.sid))) out.push(`step ${n}: the read log task's account is not a SID`);
       if (st.action === 'remove' && st.sid !== undefined) out.push(`step ${n}: a read log task removal takes no account`);
       if (st.args !== undefined || st.file !== undefined || st.line !== undefined || st.blob !== undefined) out.push(`step ${n}: a read log task step takes only action and sid`);
+    } else if (st.kind === 'baseline-runner') {
+      // w7248: the baseline runner's SYSTEM task; its runner is the one beside this code (the checked copy), so only these two fields
+      if (st.action !== 'add' && st.action !== 'remove') out.push(`step ${n}: the baseline runner's action is not add or remove`);
+      if (st.action === 'add' && (typeof st.machine !== 'string' || !/^[a-z0-9][a-z0-9-]{0,62}$/.test(st.machine))) out.push(`step ${n}: the baseline runner's machine is not a machine name`);
+      if (st.action === 'remove' && st.machine !== undefined) out.push(`step ${n}: a baseline runner removal takes no machine`);
+      if (st.args !== undefined || st.file !== undefined || st.line !== undefined || st.blob !== undefined) out.push(`step ${n}: a baseline runner step takes only action and machine`);
     } else out.push(`step ${n}: unknown kind ${JSON.stringify(st.kind).slice(0, 80)}`);
   });
   return out;
