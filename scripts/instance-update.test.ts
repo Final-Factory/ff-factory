@@ -859,6 +859,88 @@ test('w7265: a heal whose enable is refused keeps the marker and the ALERT, and 
   assert.equal(s.rolling, undefined);
 });
 
+test('w7265: a heal that dies in the step it starts in still counts its attempt, so it reverts and then gives up', async () => {
+  for (const step of ['stop', 'rollback'] as const) {
+    let st: State | undefined;
+    const seen: number[] = [];
+    let gaveUp = false;
+    for (let pass = 0; pass < 6 && !gaveUp; pass++) {
+      const w = world(['demo']);
+      w.head.demo = B;
+      w.up.demo = false;
+      w.off.add('ffdemo-portal');
+      const s: State = st ? JSON.parse(JSON.stringify(st)) : { ...stableState(w.root), rolling: { demo: { from: A, to: B, at: '2026-11-14T19:59:00Z', step, tasks: ['ffdemo-portal'], attempts: 1, pid: 1 } } };
+      seen.push(s.rolling?.demo?.attempts ?? -1);
+      // The updater dies (a power loss, the task's 6 h limit) in the step's own work: what is on disk is the last save,
+      // or the state the pass began with when nothing was saved.
+      let left: State | undefined;
+      const atStart = JSON.stringify(s);
+      const die = () => {
+        left ??= JSON.parse(w.saved.length ? JSON.stringify(w.saved.at(-1)) : atStart);
+      };
+      const build = w.d.build;
+      w.d.build = (a) => {
+        if (s.rolling?.demo?.step === 'rollback' || s.rolling?.demo?.step === 'update') die();
+        return build(a);
+      };
+      const stop = w.d.stop;
+      w.d.stop = async (i) => {
+        die();
+        return stop(i);
+      };
+      await tick(w.list, s, w.d);
+      if (!left) {
+        gaveUp = w.log.some((l) => /ALERT: .*died \d+ times/.test(l));
+        break;
+      }
+      st = left;
+    }
+    assert.ok(gaveUp, `${step}: the heal reaches the give-up and its ALERT; attempts on disk at each pass: ${seen.join(',')}`);
+    assert.deepEqual(seen, [1, 2, 3], `${step}: attempts on disk at the start of each pass`);
+  }
+});
+
+test('w7265: a rollback whose portal comes up but whose daemon task stays Disabled keeps the marker and an ALERT until a heal enables it', async () => {
+  const w = world(['demo']);
+  w.list.instances[0].daemonInApp = true;
+  w.list.instances[0].daemonTask = 'ffdemo-daemon';
+  const s = stableState(w.root);
+  const health = w.d.health;
+  w.d.health = async (url) => {
+    const sha = await health(url);
+    return url !== LEAD && sha === B.slice(0, 7) ? undefined : sha; // B never answers
+  };
+  // Like realDeps.start: the portal's task is enabled and started, then the daemon's Enable is refused.
+  const start = w.d.start;
+  w.d.start = (i) => {
+    w.calls.push(`${i.name}: start`);
+    w.off.delete(i.portalTask);
+    w.up[i.name] = true;
+    throw new Error(`Enable ${i.daemonTask}: Access is denied.`);
+  };
+  const enable = w.d.enable;
+  w.d.enable = () => {
+    throw new Error('Access is denied.');
+  };
+  await tick(w.list, s, w.d);
+  assert.equal(w.head.demo, A);
+  assert.deepEqual([...w.off], ['ffdemo-daemon']);
+  assert.equal(s.rolling?.demo.step, 'rollback', 'the roll stays open');
+  assert.match(s.alerts?.demo ?? '', /ffdemo-daemon are still Disabled/);
+  assert.ok(s.failed[B]);
+  assert.ok(w.log.some((l) => /back on aaaa.*ffdemo-daemon are still Disabled.*Access is denied/.test(l)), w.log.join(' | '));
+  await tick(w.list, s, w.d);
+  assert.ok(s.rolling?.demo, 'enable refused again: still open');
+  assert.ok(s.alerts?.demo, 'and still an ALERT');
+  w.d.start = start;
+  w.d.enable = enable;
+  await tick(w.list, s, w.d);
+  assert.deepEqual([...w.off], []);
+  assert.equal(s.rolling, undefined);
+  assert.equal(s.alerts?.demo, undefined);
+  assert.equal(w.head.demo, A, 'B failed here: not rolled again');
+});
+
 test('w7265: the lock is created exclusively; a stale one is taken over once and said, a live one is not', (t) => {
   const dir = tmpDir('w7265-take-', t);
   const lock = path.join(dir, 'update-all.lock');

@@ -400,7 +400,7 @@ export async function tick(l: InstanceList, state: State, d: Deps, o: { dryRun?:
     } catch (e) {
       // A step threw (w7265): the marker says where it was; heal it now rather than leave it to the next pass.
       d.log(`${i.name}: the roll threw at step "${marker.step}": ${(e as Error)?.stack ?? String(e)}; healing it now`);
-      r = (await heal(i, marker, state, l, d, lead)) ?? { ok: false, note: `the roll threw: ${(e as Error)?.message ?? String(e)}; it answers again, not on the target` };
+      r = (await heal(i, marker, state, l, d, lead)) ?? { ok: false, note: `the roll threw: ${(e as Error)?.message ?? String(e)}; the heal found its portal answering` };
       if (!r.ok && !state.last[i.name]?.note.includes(r.note)) state.last[i.name] = { at: new Date(d.now()).toISOString(), from: prev, to: prev, ok: false, note: r.note };
     }
     if (!r.ok) {
@@ -413,7 +413,8 @@ export async function tick(l: InstanceList, state: State, d: Deps, o: { dryRun?:
   return res;
 }
 
-export type RollResult = { ok: boolean; note: string; down?: boolean; targetFailed?: boolean };
+/** off: task(s) still Disabled after a rollback whose portal answers: the marker is kept and an ALERT raised (w7265). */
+export type RollResult = { ok: boolean; note: string; down?: boolean; targetFailed?: boolean; off?: string[] };
 
 /** Moves the marker to each step on disk (w7265); undefined: the roll is over. */
 type Mark = (step: RollMarker['step'] | undefined) => void;
@@ -447,7 +448,9 @@ function finishRoll(i: Resolved, prev: string, target: string, r: RollResult, st
   if (!r.ok && r.targetFailed !== false) state.failed[target] = { instance: i.name, at, error: r.note };
   if (r.down) alert(state, i.name, `${r.note}: it does not answer after the roll; a person must look`, d);
   else if (r.ok) clearAlert(state, i.name, `verified on ${target.slice(0, 9)}`, d);
-  dropMarker(state, i.name);
+  // Back up, but a task stays Disabled (the daemon's Enable refused): kept open, so the next pass's heal enables it.
+  if (r.off?.length) alert(state, i.name, `back on ${prev.slice(0, 9)}, but its task(s) ${r.off.join(', ')} are still Disabled (${r.note}); the roll stays open and the next pass tries to enable them`, d);
+  else dropMarker(state, i.name);
   rollingNow = undefined;
   d.save(state);
 }
@@ -533,6 +536,8 @@ export async function heal(i: Resolved, m: RollMarker, state: State, l: Instance
     return undefined;
   }
   m.attempts += 1;
+  // On disk before any work: a heal that dies in the step it starts in still counts (markerFor skips an unchanged step).
+  d.save(state);
   // The target failed on this computer since, or the lead went back to the old commit: do not finish the roll, revert.
   // A roll that died in its rollback had found the target failing: its failure is written only once the rollback ends.
   const leadBack = !!lead && sameCommit(lead, m.from.slice(0, 12)) && !sameCommit(lead, m.to.slice(0, 12));
@@ -644,8 +649,18 @@ async function revert(i: Resolved, prev: string, target: string, error: string, 
     back = back ? `${back}; ${(e as Error).message}` : (e as Error).message;
   }
   const up = await waitHealth(i, prev, healthMs, d);
-  d.log(`${i.name}: ${up ? `back on ${prev.slice(0, 9)}` : `NOT answering after the rollback${back ? ` (${back})` : ''}: a person must look`}`);
-  return { ok: false, note: error + (up ? '; rolled back' : `; rollback did not come up${back ? ` (${back})` : ''}`), down: !up };
+  // The portal can come up while a task stays Disabled (realDeps.start enables the portal's first; the daemon's Enable
+  // can still be refused): read them, so it is not left Disabled with no marker and no ALERT.
+  let off: string[] = [];
+  if (up) {
+    try {
+      off = d.disabled(i);
+    } catch (e) {
+      back = back ? `${back}; reading its tasks: ${(e as Error).message}` : `reading its tasks: ${(e as Error).message}`;
+    }
+  }
+  d.log(`${i.name}: ${up ? `back on ${prev.slice(0, 9)}${off.length ? `, but its task(s) ${off.join(', ')} are still Disabled` : ''}${back ? ` (${back})` : ''}` : `NOT answering after the rollback${back ? ` (${back})` : ''}: a person must look`}`);
+  return { ok: false, note: error + (up ? '; rolled back' : `; rollback did not come up${back ? ` (${back})` : ''}`), down: !up, ...(off.length ? { off } : {}) };
 }
 
 async function drain(i: Resolved, minutes: number, reason: string, d: Deps) {
