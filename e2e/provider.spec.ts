@@ -3,7 +3,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { appState, expect, expectNoHorizontalOverflow, go, openSidebar, test, uniq, useTool } from './fixtures.ts';
+import { appState, expect, expectNoHorizontalOverflow, expectPaneTitle, go, openSidebar, test, uniq, useTool } from './fixtures.ts';
 import { E2E_PROVIDER_TOKEN, MockConnector, SAMPLE_CLASSES, SAMPLE_CONVERSATION_ANSWER, SAMPLE_CONVERSATIONS, SAMPLE_INTAKE } from './mockConnector.ts';
 
 test('FFBox: the card follows the connector, and its page lists capacity, conversations and intake reports', async ({ authed: page, request }) => {
@@ -106,6 +106,11 @@ test('FFBox: the card follows the connector, and its page lists capacity, conver
   await expect(page.getByTestId('provider-intake').locator('.run-row')).toHaveCount(3);
   sidebar = await openSidebar(page);
   await expect(sidebar.locator('.row.place', { hasText: 'FFBox' })).toContainText('Connector offline');
+});
+
+test("FFBox's page title is drawn like the Orchestrator's (w7259)", async ({ authed: page }) => {
+  await go(page, '#/provider/ffbox');
+  await expectPaneTitle(page, 'provider', page.getByTestId('provider-panel').locator('.sb-head-top h2'));
 });
 
 test('FFBox protocol 2: the handshake, a board_check by thread key, and an ffbox/* PR filed as a review request', async ({ authed: page }) => {
