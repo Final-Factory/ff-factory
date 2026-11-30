@@ -9,7 +9,7 @@ import { AGENT_NODE } from '../server/agentNode.ts';
 import { AGENT_GIT } from '../server/agentGit.ts';
 import { PINNED_GH, PINNED_UV } from '../server/uvGhPin.ts';
 import { DAEMON_PYTHON } from '../server/daemonPythonPin.ts';
-import { FEATURE_KEYS, NON_FEATURE_KEYS, PINNED_DAEMON_NODE, PINNED_TOOLS, ROOT_TOOLS, baselineDrift, daemonNodePinLine, driftLine, pinnedToolsLine, featureFlags, flagValue, portalSettings, sanitizeBaseline, versionOf } from '../shared/machineBaseline.ts';
+import { FEATURE_KEYS, MIN_TOOLS, NON_FEATURE_KEYS, PINNED_DAEMON_NODE, belowMin, PINNED_TOOLS, ROOT_TOOLS, baselineDrift, daemonNodePinLine, driftLine, pinnedToolsLine, featureFlags, flagValue, portalSettings, sanitizeBaseline, versionOf } from '../shared/machineBaseline.ts';
 
 test('w6603: versionOf reads the version from each tool line, past node warnings', () => {
   assert.equal(versionOf('git version 2.56.1.windows.1\n'), '2.56.1.windows.1');
@@ -187,6 +187,16 @@ test("w7004: every pin is the version the repo places: node, python, git, and th
   assert.equal(PINNED_TOOLS.linux.git, undefined);
 });
 
+test('w7004: belowMin compares the first three numbers', () => {
+  assert.equal(belowMin('2.34.1', '2.39.0'), true);
+  assert.equal(belowMin('2.39.5', '2.39.0'), false);
+  assert.equal(belowMin('2.40', '2.39.0'), false);
+  assert.equal(belowMin('2.9.0', '2.39.0'), true, 'numbers, not text');
+  assert.equal(belowMin('3.0.0', '2.39.0'), false);
+  assert.equal(belowMin('failed: x', '2.39.0'), undefined);
+  assert.deepEqual(Object.keys(MIN_TOOLS.win32), [], 'Windows pins its git');
+});
+
 test('w7004: pinnedToolsLine names each tool off its pin or not run from the root, warn only', () => {
   const b = (tools: Record<string, string>) => ({ tools, flags: {} });
   assert.equal(
@@ -202,6 +212,12 @@ test('w7004: pinnedToolsLine names each tool off its pin or not run from the roo
   assert.equal(pinnedToolsLine('linux', b({ gh: '2.106.0', 'gh.from': 'ffw', uv: '0.13.10', 'uv.from': 'ffw' })), undefined, 'gh and uv on their pins, from the root');
   assert.equal(pinnedToolsLine('win32', b({ python: 'missing' })), 'off the pins: python missing, not the pinned 3.13.17');
   assert.equal(pinnedToolsLine(undefined, b({ python: '1' })), undefined);
+  // lothsahn's pick: the system git on a Mac or Linux, named below its minimum.
+  assert.equal(pinnedToolsLine('linux', b({ git: '2.34.1', 'git.from': 'system' })), 'off the pins: git 2.34.1, below the minimum 2.39.0');
+  assert.equal(pinnedToolsLine('darwin', b({ git: '2.39.5', 'git.from': 'system' })), undefined, "Apple's git 2.39.5 is fine");
+  assert.equal(pinnedToolsLine('darwin', b({ git: '2.39.0' })), undefined, 'the minimum itself is fine');
+  assert.equal(pinnedToolsLine('darwin', b({ git: 'missing' })), undefined, 'no version: not named for the minimum');
+  assert.equal(pinnedToolsLine('win32', b({ git: '2.30.0.windows.1', 'git.from': 'ffw' })), 'off the pins: git 2.30.0.windows.1, not the pinned 2.56.1.windows.1', 'Windows: the pin, no minimum');
   assert.equal(pinnedToolsLine('win32', undefined), undefined);
 });
 

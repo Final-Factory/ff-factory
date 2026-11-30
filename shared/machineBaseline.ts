@@ -199,6 +199,28 @@ export const ROOT_TOOLS: Record<MachinePlatform, readonly string[]> = {
   linux: ['daemonNode', 'agentNode', 'claude', 'gh', 'python', 'agentPython', 'uv'],
 };
 
+/**
+ * The oldest version of a system tool each OS's workers may run (w7004; lothsahn, 2026-11-30: "Keep the system's git and
+ * have the drift check warn when a machine is below a minimum"): git on a Mac or Linux, which has no portable build to pin.
+ * 2.39.0: what Apple's Command Line Tools and Debian 12 ship (2.39.5); FF Factory's own git calls need 2.30 (`git
+ * maintenance`). Warn only (pinnedToolsLine).
+ */
+export const MIN_TOOLS: Record<MachinePlatform, Record<string, string>> = {
+  win32: {},
+  darwin: { git: '2.39.0' },
+  linux: { git: '2.39.0' },
+};
+
+/** Whether version `v` is below `min`, by their first three numbers; undefined when `v` has none (missing, failed). */
+export function belowMin(v: string, min: string): boolean | undefined {
+  const nums = (s: string) => /^(\d+)\.(\d+)(?:\.(\d+))?/.exec(s)?.slice(1, 4).map((n) => Number(n ?? 0));
+  const a = nums(v);
+  const b = nums(min)!;
+  if (!a) return undefined;
+  for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return a[i]! < b[i]!;
+  return false;
+}
+
 /** Where a tool's executable is (w7004): in the root or the daemon's folder, the user's profile, or elsewhere. */
 export type ToolSource = 'ffw' | 'profile' | 'system';
 
@@ -222,7 +244,8 @@ export function daemonNodePinLine(platform: MachinePlatform | undefined, baselin
 /**
  * Warn only (w7004): each tool off its OS's pin or not run from the root, in a line ("off the pins: claude 2.1.312, not
  * the pinned 2.1.323, from profile; uv from profile"), else undefined. A tool not reported, or reported missing with no
- * pin, is left out; a daemon before w7004 reports no `.from` and is checked on versions only. Nothing acts on it.
+ * pin, is left out; a daemon before w7004 reports no `.from` and is checked on versions only. A system tool below its
+ * MIN_TOOLS minimum is named too ("git 2.34.1, below the minimum 2.39.0"). Nothing acts on it.
  */
 export function pinnedToolsLine(platform: MachinePlatform | undefined, baseline: MachineBaseline | undefined): string | undefined {
   if (!platform || !baseline?.tools) return undefined;
@@ -238,6 +261,11 @@ export function pinnedToolsLine(platform: MachinePlatform | undefined, baseline:
     if (!off && !away) return [];
     return [off ? `${k} ${v}${off}${away ? `,${away}` : ''}` : `${k}${away}`];
   });
+  const mins = MIN_TOOLS[platform];
+  for (const k of Object.keys(mins)) {
+    const v = tools[k];
+    if (v && belowMin(v, mins[k]!)) parts.push(`${k} ${v}, below the minimum ${mins[k]}`);
+  }
   return parts.length ? `off the pins: ${parts.join('; ')}` : undefined;
 }
 
