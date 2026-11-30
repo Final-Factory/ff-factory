@@ -16,7 +16,9 @@
  *
  * Modes. warn (lothsahn's lockout rule): a live holder is waited for, up to `waitMs`, and past that the update says it
  * would refuse and goes on without the lock, as every update did before. enforce: past `waitMs` the update is refused with
- * who holds the lock, and nothing is changed. Neither mode can keep an update out for longer than `waitMs`. Which mode a
+ * who holds the lock, and nothing is changed. A lock that no live updater is known to hold (one that cannot be read, or a
+ * stale one that this user cannot remove) is waited for the same way, and past `waitMs` it is gone past with a warning in
+ * both modes (w7192). Neither mode can keep an update out for longer than `waitMs`. Which mode a
  * taker uses comes from the machine's daemon.json `updateLock` (w7121), warn when unset (updateLockModeOf).
  */
 import crypto from 'node:crypto';
@@ -68,6 +70,8 @@ export interface LockDeps {
   ticks?: (pid: number) => number | undefined;
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
+  /** How a stale lock is removed (fs.rmSync); tests make it fail as a file this user may not remove does (w7192). */
+  remove?: (file: string) => void;
   waitMs?: number;
   pollMs?: number;
 }
@@ -119,14 +123,15 @@ export function holderLine(h: LockHolder | undefined): string {
   return `${h.what} (pid ${h.pid} on ${h.host}, since ${h.at})`;
 }
 
-function readHolder(file: string): { holder?: LockHolder; raw?: string; mtimeMs?: number } {
+/** gone: the file is not there (ENOENT); error: it is there but cannot be read (EACCES, EISDIR, a delete pending on Windows). */
+function readHolder(file: string): { holder?: LockHolder; raw?: string; mtimeMs?: number; gone?: true; error?: string } {
   let raw: string;
   let mtimeMs: number | undefined;
   try {
     raw = fs.readFileSync(file, 'utf8');
     mtimeMs = fs.statSync(file).mtimeMs;
-  } catch {
-    return {};
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === 'ENOENT' ? { gone: true } : { error: (e as Error).message };
   }
   try {
     const h = JSON.parse(raw) as LockHolder;
@@ -199,36 +204,37 @@ export async function staleReason(read: { holder?: LockHolder; mtimeMs?: number 
  * create, held for milliseconds): inside it the lock is read again and removed only when it is still the one judged stale
  * (its nonce; for an unparsable one the same text and time). Nothing else can replace it meanwhile: its holder is gone, a
  * creator cannot create over it, and every other breaker waits outside. A guard left by a breaker that crashed inside is
- * removed once older than unreadableStaleMs. True: the lock is gone or changed (take or judge again); false: it stays for
- * now (another breaker is in, or a file this user may not remove, w7121's note for enforce) and the wait goes on.
+ * removed once older than unreadableStaleMs. gone: the lock is gone or changed (take or judge again); busy: another
+ * breaker is in, so the wait goes on; cannot: this user may not remove it (EPERM, EACCES), so the wait goes on and, past
+ * it, the take goes on without the lock (w7192), since no live updater holds it.
  */
-function breakStale(file: string, judged: { holder?: LockHolder; raw?: string; mtimeMs?: number }, say: (l: string) => void, now: () => number): boolean {
+function breakStale(file: string, judged: { holder?: LockHolder; raw?: string; mtimeMs?: number }, say: (l: string) => void, now: () => number, remove: (file: string) => void = (f) => fs.rmSync(f)): 'gone' | 'busy' | 'cannot' {
   const guard = `${file}.break`;
   try {
     fs.writeFileSync(guard, String(process.pid), { flag: 'wx' });
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code !== 'EEXIST') {
       say(`(could not break the stale update lock: ${(e as Error).message})`);
-      return false;
+      return 'cannot';
     }
     try {
       if (now() - fs.statSync(guard).mtimeMs > UPDATE_LOCK.unreadableStaleMs) fs.rmSync(guard, { force: true });
     } catch {
       // gone already
     }
-    return false;
+    return 'busy';
   }
   try {
     const got = readHolder(file);
-    if (got.raw === undefined) return true;
+    if (got.raw === undefined) return 'gone';
     const same = judged.holder ? got.holder?.nonce === judged.holder.nonce : !got.holder && got.raw === judged.raw && got.mtimeMs === judged.mtimeMs;
-    if (!same) return true;
-    fs.rmSync(file);
-    return true;
+    if (!same) return 'gone';
+    remove(file);
+    return 'gone';
   } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return true;
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return 'gone';
     say(`(could not remove the stale update lock: ${(e as Error).message})`);
-    return false;
+    return 'cannot';
   } finally {
     fs.rmSync(guard, { force: true });
   }
@@ -286,6 +292,7 @@ export async function takeUpdateLock(daemonDir: string, what: string, deps: Lock
   let broke = false;
   let saidAt: number | undefined;
   let last: LockHolder | undefined;
+  let staleSaid: string | undefined;
   for (;;) {
     try {
       fs.writeFileSync(file, JSON.stringify(me), { flag: 'wx' });
@@ -299,17 +306,35 @@ export async function takeUpdateLock(daemonDir: string, what: string, deps: Lock
     const read = readHolder(file);
     // Removed between the create and the read: take it now. An empty file is a lock, not a gap: a creator between its
     // create and its write, or one that crashed there (power, ENOSPC), judged below like any unparsable one.
-    if (read.raw === undefined) continue;
-    last = read.holder;
-    const stale = await staleReason(read, { ...d, startTimes: startOf });
-    if (stale) {
-      deps.say(`Update lock (w7121): ${holderLine(read.holder)} no longer holds it: ${stale}. Breaking it.`);
-      if (breakStale(file, read, deps.say, d.now)) {
-        broke = true;
-        continue;
+    if (read.gone) continue;
+    // Why the lock stays though no live updater is known to hold it (w7192): it cannot be read, or it was judged stale
+    // and cannot be removed. Either is waited out like a live holder (a delete pending on Windows, an antivirus scan),
+    // never spun on; past the wait the take goes on without the lock in either mode, since refusing would keep every
+    // update out until a person came to the machine.
+    let stuck: string | undefined;
+    if (read.error !== undefined) stuck = `its lock file cannot be read (${read.error})`;
+    else {
+      last = read.holder;
+      const stale = await staleReason(read, { ...d, startTimes: startOf });
+      if (stale) {
+        if (staleSaid !== stale) deps.say(`Update lock (w7121): ${holderLine(read.holder)} no longer holds it: ${stale}. Breaking it.`);
+        staleSaid = stale;
+        const b = breakStale(file, read, deps.say, d.now, deps.remove);
+        if (b === 'gone') {
+          broke = true;
+          staleSaid = undefined;
+          continue;
+        }
+        if (b === 'cannot') stuck = `it was judged stale (${stale}) and could not be removed`;
       }
     }
     const waited = d.now() - start;
+    if (waited >= waitMs && stuck) {
+      deps.say(`WARNING: update lock (w7192, ${deps.mode}): ${holderLine(read.holder)} is in ${file}, but ${stuck}, for ${Math.round(waitMs / 60_000)} min. No live updater is known to hold it, so this update goes on without the lock; remove that file by hand to end this.`);
+      warnedHere.set(k, (warnedHere.get(k) ?? 0) + 1);
+      warnedHolders.set(k, [...(warnedHolders.get(k) ?? []), read.holder?.nonce ?? '']);
+      return { file, held: false, how: 'warned', waitedMs: waited, release: once(() => unwarn(k)) };
+    }
     if (waited >= waitMs) {
       const line = `another update holds this daemon's update lock (${file}): ${holderLine(read.holder)}, and it did not end within ${Math.round(waitMs / 60_000)} min`;
       if (deps.mode === 'enforce') throw new UpdateLockRefused(`Not updating: ${line}. Nothing was changed; run it again once that one ends (its log: logs/update-job.log, or the installer's own window).`, read.holder);
@@ -320,7 +345,11 @@ export async function takeUpdateLock(daemonDir: string, what: string, deps: Lock
       return { file, held: false, how: 'warned', waitedMs: waited, release: once(() => unwarn(k)) };
     }
     if (saidAt === undefined || d.now() - saidAt >= UPDATE_LOCK.sayEveryMs) {
-      deps.say(`Update lock (w7121): ${holderLine(read.holder)} is updating this daemon; waiting for it to end (${Math.round(waited / 1000)} s of at most ${Math.round(waitMs / 60_000)} min).`);
+      deps.say(
+        stuck
+          ? `Update lock (w7192): ${holderLine(read.holder)} is in ${file}, but ${stuck}; waiting for it to go (${Math.round(waited / 1000)} s of at most ${Math.round(waitMs / 60_000)} min).`
+          : `Update lock (w7121): ${holderLine(read.holder)} is updating this daemon; waiting for it to end (${Math.round(waited / 1000)} s of at most ${Math.round(waitMs / 60_000)} min).`,
+      );
       saidAt = d.now();
     }
     await d.sleep(pollMs);

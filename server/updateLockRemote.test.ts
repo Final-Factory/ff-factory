@@ -133,7 +133,7 @@ test('a holder that never answers: the deploy goes on after its answer time and 
   const said: string[] = [];
   const lock = await lockRemote.holdLock({ cmd: process.execPath, args: ['-e', 'setInterval(() => {}, 1000)'], stdin: '', keepOpen: true, release: async () => undefined }, (l) => said.push(l), { answerMs: 300, exitWaitMs: 200 });
   assert.equal(lock.held, false);
-  assert.match(said.join('\n'), /no answer from the lock's holder/);
+  assert.match(said.join('\n'), /no answer and no line from the lock's holder/);
 });
 
 test('hold: lets go at its deadline, so a deploy that never released leaves no lock (nobody at the machine)', async () => {
@@ -348,4 +348,61 @@ test('w7121 enforce: the holder refuses past a live updater, leaves its lock, an
   assert.deepEqual([lock.held, lock.how], [false, 'refused']);
   assert.throws(() => lockRemote.stopIfRefused(lock), /Not deploying: another update holds this machine's update lock/);
   assert.doesNotThrow(() => lockRemote.stopIfRefused({ held: false, how: 'warned', release: async () => undefined }), 'warn goes on');
+});
+
+test('w7192 holdLock: each renewal is timed from the start of the one before, so a slow renewal does not push the next', async () => {
+  const starts: number[] = [];
+  const lock = await lockRemote.holdLock(
+    {
+      cmd: process.execPath,
+      args: ['-e', 'console.log("FFLOCK took held=true"); setTimeout(() => {}, 60_000)'],
+      stdin: '',
+      keepOpen: false,
+      release: async () => undefined,
+      // A renewal that takes most of the period (an ssh that hangs to its timeout, scaled down).
+      renew: async () => {
+        starts.push(Date.now());
+        await new Promise((r) => setTimeout(r, 150));
+      },
+    },
+    () => undefined,
+    { renewMs: 200, exitWaitMs: 100 },
+  );
+  await until(() => starts.length >= 5);
+  await lock.release();
+  const gaps = starts.slice(1).map((t, i) => t - starts[i]!).sort((a, b) => a - b);
+  // From the start: about 200 ms apart. From the end (before w7192): about 350 ms.
+  assert.ok(gaps[Math.floor(gaps.length / 2)]! < 290, `median gap between renewal starts ${gaps.join(', ')} ms`);
+});
+
+test('w7192 holdLock: renewing stops once the holder session closes (it let go by itself), before the deploy releases', async () => {
+  let n = 0;
+  const lock = await lockRemote.holdLock(
+    { cmd: process.execPath, args: ['-e', 'console.log("FFLOCK took held=true"); setTimeout(() => {}, 150)'], stdin: '', keepOpen: false, release: async () => undefined, renew: async () => void n++ },
+    () => undefined,
+    { renewMs: 30, exitWaitMs: 100 },
+  );
+  await new Promise((r) => setTimeout(r, 600));
+  const at = n;
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(n, at, 'no renewals after the holder session closed');
+  await lock.release();
+});
+
+test('w7192 holdLock: a holder that keeps saying it waits is answered for past answerMs (a silent one is gone past: the test above)', async () => {
+  const said: string[] = [];
+  const chatty = await lockRemote.holdLock(
+    {
+      cmd: process.execPath,
+      args: ['-e', 'let i = 0; const t = setInterval(() => { if (++i < 8) console.log("Update lock (w7121): waiting " + i); else { clearInterval(t); console.log("FFLOCK waited held=true"); setTimeout(() => {}, 60_000); } }, 100)'],
+      stdin: '',
+      keepOpen: false,
+      release: async () => undefined,
+    },
+    (l) => said.push(l),
+    { answerMs: 400, exitWaitMs: 100 },
+  );
+  assert.deepEqual([chatty.held, chatty.how], [true, 'waited'], 'answered after 800 ms of lines with a 400 ms answer wait');
+  assert.match(said.join('\n'), /waiting 7/);
+  await chatty.release();
 });

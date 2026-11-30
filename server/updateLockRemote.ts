@@ -25,7 +25,10 @@ export const RELEASE_FILE = 'update-lock.release';
 export const releaseFileFor = (token: string) => `update-lock.${token.replace(/[^A-Za-z0-9-]/g, '')}.release`;
 /** w7189: the file one deploy touches while it lives, so its holder lets go soon after the portal dies. */
 export const renewFileFor = (token: string) => `update-lock.${token.replace(/[^A-Za-z0-9-]/g, '')}.renew`;
-/** How often the deploy touches its renew file, and how old the holder lets it get (three missed renewals and some). */
+/**
+ * How often the deploy touches its renew file, and how old the holder lets it get: three missed renewals and some. Each
+ * renewal is timed from the start of the one before (w7192), so one that hangs to its 60 s timeout does not push the next.
+ */
 export const RENEW_MS = 2 * 60_000;
 export const STALE_MS = 7 * 60_000;
 export const HOLD_MARK = 'FFLOCK';
@@ -34,7 +37,11 @@ export const HOLD_MARK = 'FFLOCK';
  * own 15 min wait first, a holder process lives up to about 55 min). A deploy's own steps take at most 10 + 10 + 3 min.
  */
 export const HOLD_MAX_MS = 40 * 60_000;
-/** How long the deploy waits for the holder's answer: the lock's own 15 min wait, its 60 s lines, and a slow start. */
+/**
+ * How long the deploy waits for the holder's answer with no line from it: the lock's own 15 min wait, a slow start. The
+ * wait starts again at each line the holder prints (w7192): the lock says one every 60 s while it waits, so a holder that
+ * is slow to start and then waits the whole 15 min is still answered for, and not gone past under enforce.
+ */
 export const ANSWER_MS = 20 * 60_000;
 
 const sq = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
@@ -91,7 +98,8 @@ exec ${sq(o.node)}${o.flag ? ' --experimental-strip-types' : ''} --no-warnings "
 
 /** w7189: touch the deploy's renew file, only while it is there (the holder removes it when it lets go). */
 export function macRenewScript(dir: string, renewFile: string): string {
-  return `F=${dir}\nif [ -e "$F/${renewFile}" ]; then touch "$F/${renewFile}"; fi\n`;
+  // touch -c (BSD and GNU) creates no file: a renewal that comes after the holder removed it leaves nothing (w7192).
+  return `F=${dir}\ntouch -c "$F/${renewFile}"\n`;
 }
 
 export function winRenewScript(appDir: string | undefined, renewFile: string): string {
@@ -165,21 +173,24 @@ export function holdLock(s: HoldSession, say: (line: string) => void, o: { answe
     let err = '';
     let answered = false;
     let closed = false;
-    const closedP = new Promise<void>((r) => child.on('close', () => ((closed = true), r())));
+    // Once the holder's session closes (the holder let go: released, stale, its deadline), there is nothing to renew.
+    const closedP = new Promise<void>((r) => child.on('close', () => ((closed = true), (stopped = true), clearTimeout(renewing), r())));
     // w7189: renew while held, one run at a time; a failed run is said and retried at the next tick (the holder lets go
     // only after several missed ones).
     let renewing: NodeJS.Timeout | undefined;
     let stopped = false;
-    const renewLoop = () => {
+    const every = o.renewMs ?? RENEW_MS;
+    const renewLoop = (inMs = every) => {
       if (stopped || !s.renew) return;
       renewing = setTimeout(async () => {
+        const began = Date.now();
         try {
           await s.renew!();
         } catch (e) {
-          if (!stopped) say(`Update lock (w7189): could not renew the lock (${(e as Error).message}); trying again in ${Math.round((o.renewMs ?? RENEW_MS) / 60_000)} min.`);
+          if (!stopped) say(`Update lock (w7189): could not renew the lock (${(e as Error).message}); trying again at the next renewal, every ${Math.round(every / 60_000)} min.`);
         }
-        renewLoop();
-      }, o.renewMs ?? RENEW_MS);
+        renewLoop(Math.max(0, every - (Date.now() - began)));
+      }, inMs);
       renewing.unref();
     };
     const release = async () => {
@@ -206,13 +217,19 @@ export function holdLock(s: HoldSession, say: (line: string) => void, o: { answe
       answer(false, 'none');
       void release();
     };
-    const timer = setTimeout(() => goOn(`no answer from the lock's holder in ${Math.round((o.answerMs ?? ANSWER_MS) / 60_000)} min`), o.answerMs ?? ANSWER_MS);
+    const answerMs = o.answerMs ?? ANSWER_MS;
+    const noAnswer = () => setTimeout(() => goOn(`no answer and no line from the lock's holder in ${Math.round(answerMs / 60_000)} min`), answerMs);
+    let timer = noAnswer();
     child.stdout.on('data', (d) => {
       buf += String(d).replace(/\r\n/g, '\n');
       let i: number;
       while ((i = buf.indexOf('\n')) >= 0) {
         const line = buf.slice(0, i).trim();
         buf = buf.slice(i + 1);
+        if (!answered) {
+          clearTimeout(timer);
+          timer = noAnswer();
+        }
         const m = new RegExp(`^${HOLD_MARK} (\\w+) held=(true|false)$`).exec(line);
         if (m && !answered) answer(m[2] === 'true', m[1]);
         else if (line && !line.startsWith(`${HOLD_MARK} released`)) say(line);
