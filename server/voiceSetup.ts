@@ -133,6 +133,15 @@ export function setupRunning(v: VoiceConfig): boolean {
   }
 }
 
+/**
+ * The tar that unpacks uv: on Windows System32's bsdtar (ships with Windows 10+, reads zips) named by its path, as
+ * server/agentUvGh.ts does, never the PATH's tar: with Git for Windows' tools first on the PATH that is GNU tar, which
+ * reads "F:\..." as a remote host and fails ("Cannot connect to F: resolve failed", w7153 on BEAST).
+ */
+export function uvTar(platform: NodeJS.Platform = process.platform, env: NodeJS.ProcessEnv = process.env): string {
+  return platform === 'win32' ? path.win32.join(env.SystemRoot ?? 'C:\\Windows', 'System32', 'tar.exe') : 'tar';
+}
+
 /** What findUv needs from outside, for its tests. */
 export type FindUvDeps = { run?: typeof run; fetch?: typeof fetch; extract?: (archive: string, dir: string) => Promise<void>; platform?: NodeJS.Platform; arch?: string };
 
@@ -148,7 +157,13 @@ export async function findUv(v: Pick<VoiceConfig, 'uvPath' | 'toolsDir'>, log: (
   const win = platform === 'win32';
   const local = path.join(v.toolsDir, 'uv', win ? 'uv.exe' : 'uv');
   if (fs.existsSync(local)) {
-    const said = /^uv (\S+)/.exec((await runIt(local, ['--version'])).stdout.trim())?.[1];
+    // A copy that cannot even start (a cut-off or corrupt uv.exe: spawn UNKNOWN) is replaced like one on another version.
+    let said: string | undefined;
+    try {
+      said = /^uv (\S+)/.exec((await runIt(local, ['--version'])).stdout.trim())?.[1];
+    } catch {
+      said = undefined;
+    }
     if (said === PINNED_UV.version) return local;
     log(`uv in ${path.dirname(local)} is ${said ?? 'not runnable'}, not the pinned ${PINNED_UV.version}: replacing it`);
   }
@@ -166,8 +181,7 @@ export async function findUv(v: Pick<VoiceConfig, 'uvPath' | 'toolsDir'>, log: (
   const archive = path.join(dir, asset.file);
   fs.writeFileSync(archive, bytes);
   try {
-    // bsdtar ships with Windows 10+ and reads zips too.
-    await (d.extract ?? ((a: string, to: string) => must('tar', ['-xf', a, '-C', to, ...(win ? [] : ['--strip-components=1'])]).then(() => undefined)))(archive, dir);
+    await (d.extract ?? ((a: string, to: string) => must(uvTar(platform), ['-xf', a, '-C', to, ...(win ? [] : ['--strip-components=1'])]).then(() => undefined)))(archive, dir);
   } finally {
     fs.rmSync(archive, { force: true });
   }

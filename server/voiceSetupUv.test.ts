@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { findUv } from './voiceSetup.ts';
+import { findUv, uvTar } from './voiceSetup.ts';
 import { PINNED_UV } from './uvGhPin.ts';
 import { tmpDir } from './testTmp.ts';
 
@@ -62,6 +62,12 @@ test('w7004: the voice setup downloads the pinned uv, checks its SHA-256, and ke
     assert.equal(await findUv({ toolsDir }, log, { ...d, fetch: okFetch }), local);
     assert.equal(urls.length, n + 1);
     assert.ok(logs.some((l) => /is 0\.4\.0, not the pinned/.test(l)), logs.join('\n'));
+
+    // A copy that cannot start (a corrupt uv.exe: spawn UNKNOWN): replaced, never a setup that fails for good.
+    const broken = { ...d, run: (async () => { throw Object.assign(new Error('spawn UNKNOWN'), { code: 'UNKNOWN' }); }) as never };
+    assert.equal(await findUv({ toolsDir }, log, { ...broken, fetch: okFetch }), local);
+    assert.equal(urls.length, n + 2);
+    assert.ok(logs.some((l) => /is not runnable, not the pinned/.test(l)), logs.join('\n'));
   } finally {
     PINNED_UV.assets['linux-x64'] = saved;
   }
@@ -70,4 +76,12 @@ test('w7004: the voice setup downloads the pinned uv, checks its SHA-256, and ke
   assert.equal(await findUv({ toolsDir, uvPath: '/opt/uv' }, log, { ...d, fetch: (() => assert.fail('no download')) as never }), '/opt/uv');
   // A computer with no pinned build: refused plainly.
   await assert.rejects(findUv({ toolsDir: tmpDir('voiceuv2-') }, log, { ...d, arch: 'ia32', fetch: okFetch }), /no pinned uv for linux-ia32/);
+});
+
+test('w7004: the voice setup unpacks uv with System32\'s tar on Windows, never the PATH\'s (GNU tar from Git for Windows)', () => {
+  assert.equal(uvTar('win32', { SystemRoot: 'C:\\Windows' }), 'C:\\Windows\\System32\\tar.exe');
+  assert.equal(uvTar('win32', { SystemRoot: 'D:\\WINNT' }), 'D:\\WINNT\\System32\\tar.exe');
+  assert.equal(uvTar('win32', {}), 'C:\\Windows\\System32\\tar.exe');
+  assert.equal(uvTar('linux', {}), 'tar');
+  assert.equal(uvTar('darwin', {}), 'tar');
 });
