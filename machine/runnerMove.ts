@@ -102,7 +102,40 @@ const psFind = [
   `$starts = { param($dir) $re = '(?<![\\w.-])' + [regex]::Escape($dir) + '(?![\\w.-])'; @($tasks | Where-Object { (($_.Actions | ForEach-Object { "$($_.Execute) $($_.Arguments) $($_.WorkingDirectory)" }) -join ' ') -match $re }) }`,
 ];
 
-/** A PowerShell script that fails (exit 3) unless exactly one scheduled task starts `from` and none starts `to`. */
+/** The prefix of a check that refused because this daemon's user cannot change the task (w7203). */
+export const TASK_READONLY = 'FFW-TASK-READONLY';
+
+/**
+ * PowerShell lines that exit 4 (TASK_READONLY) unless this process's user may change the task `$t[0]`: an allow ACE with
+ * write (FILE_WRITE_DATA, GENERIC_WRITE or GENERIC_ALL) for its user or one of its enabled groups, and no such deny ACE.
+ * w7203: BEAST's \ffu-runner was registered from an elevated ssh session, so Administrators own it and rydin only reads it
+ * (O:BA, (A;;FR;;;rydin)); the non-elevated daemon's Set-ScheduledTask was denied after the copy was made. Read only: the
+ * task's DACL (security information 4: an owner or group such as DU may not parse elsewhere) through the Task Scheduler's COM API; Get-FfwTaskSddl may be given by a test.
+ */
+const psWritable = [
+  `if (-not (Get-Command Get-FfwTaskSddl -ErrorAction SilentlyContinue)) { function Get-FfwTaskSddl($task) { $svc = New-Object -ComObject Schedule.Service; $svc.Connect(); $p = $task.TaskPath.TrimEnd([char]92); if (-not $p) { $p = [string][char]92 }; $svc.GetFolder($p).GetTask($task.TaskName).GetSecurityDescriptor(4) } }`,
+  `$id = [Security.Principal.WindowsIdentity]::GetCurrent()`,
+  `$ok = $false; $no = $false; $sddl = '?'`,
+  // fails closed: a descriptor it cannot read or parse counts as one it may not change
+  `try {`,
+  `$sddl = Get-FfwTaskSddl $t[0]`,
+  `$sd = New-Object Security.AccessControl.RawSecurityDescriptor $sddl`,
+  // Groups holds the enabled groups only, which an allow counts for; a deny counts for the deny-only ones too (a filtered
+  // token's Administrators and S-1-5-114), which only its DenyOnlySid claims name
+  `$mine = @($id.User.Value) + @($id.Groups | ForEach-Object { $_.Value })`,
+  `$denied = $mine + @($id.Claims | Where-Object { $_.Type -like '*/denyonlysid' } | ForEach-Object { $_.Value })`,
+  // [int]: Windows PowerShell 5.1 cannot -band an AceFlags enum (InvalidCastException); 8 is InheritOnly
+  // an allow counts with GENERIC_ALL, GENERIC_WRITE or all of FILE_GENERIC_WRITE (0x120116, which FA holds); a deny of any
+  // write bit refuses
+  `foreach ($a in @($sd.DiscretionaryAcl)) { if (([int]$a.AceFlags) -band 8) { continue }; $m = [int64]$a.AccessMask; $who = $a.SecurityIdentifier.Value; if ("$($a.AceType)" -eq 'AccessAllowed' -and $mine -contains $who -and (($m -band 0x50000000) -or (($m -band 0x120116) -eq 0x120116))) { $ok = $true } elseif ("$($a.AceType)" -eq 'AccessDenied' -and $denied -contains $who -and ($m -band 0x50000116)) { $no = $true } }`,
+  `} catch { $no = $true; $sddl = "$sddl, unreadable: $($_.Exception.Message)" }`,
+  `if (-not $ok -or $no) { [Console]::Error.Write("${TASK_READONLY}: scheduled task $($t[0].TaskPath)$($t[0].TaskName) does not let $($id.Name) change it ($($sddl): no allow with write for it, or a deny; a task registered from an elevated session gives its user read only); it needs an elevated step that gives $($id.Name) full access to that task (ffu tools/ci-runners/grant-runner-task.ps1 -Task $($t[0].TaskName), run as an administrator), and it is moved once it can"); exit 4 }`,
+];
+
+/**
+ * A PowerShell script that fails (exit 3) unless exactly one scheduled task starts `from` and none starts `to`, and (exit
+ * 4, TASK_READONLY) when this process's user may not change that task (w7203).
+ */
 export function winCheckScript(from: string, to: string): string {
   const f = checkWin(from);
   const t = checkWin(to);
@@ -112,6 +145,7 @@ export function winCheckScript(from: string, to: string): string {
     `$t = @(& $starts $from)`,
     `if ($t.Count -ne 1) { [Console]::Error.Write("$($t.Count) scheduled tasks start $from"); exit 3 }`,
     `if (@(& $starts $to).Count) { [Console]::Error.Write("a scheduled task starts $to already"); exit 3 }`,
+    ...psWritable,
   ].join('\n');
 }
 
