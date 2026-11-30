@@ -17,7 +17,7 @@ case $(uname -s) in
 Linux)
   OS=linux
   DIR=/usr/local/libexec/ffw-baseline
-  PARENTS='/ /usr /usr/local /usr/local/libexec /etc /etc/systemd /etc/systemd/system'
+  PARENTS='/ /usr /usr/local /etc /etc/systemd /etc/systemd/system'
   ;;
 Darwin)
   OS=mac
@@ -71,7 +71,9 @@ add)
   case $sha in *[!0-9a-f]*) die "not a SHA-256: $sha" ;; esac
   [ ${#sha} -eq 64 ] || die "not a SHA-256: $sha"
   command -v curl >/dev/null || die "curl is not there: the runner fetches ff-factory with it"
+  # /usr/local/libexec: made when missing (w7275 review N3), and checked like the other parents either way
   if [ $OS = linux ] && [ ! -e /usr/local/libexec ] && [ ! -L /usr/local/libexec ]; then mkdir -m 0755 /usr/local/libexec; fi
+  [ $OS = mac ] || safe_dir /usr/local/libexec || die "/usr/local/libexec is not a folder only root writes"
   if [ -e "$DIR" ] || [ -L "$DIR" ]; then
     safe_dir "$DIR" || die "$DIR is there but not a folder only root writes: refused, and left as it is"
     dir_clean || die "$DIR holds something not root's alone: refused, and left as it is"

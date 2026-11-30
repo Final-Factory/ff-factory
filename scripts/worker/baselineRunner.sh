@@ -86,7 +86,7 @@ got=$(sha256 "$self")
 
 for f in runner.conf runner.log status; do
   if [ -e "$DIR/$f" ] || [ -L "$DIR/$f" ]; then
-    [ -f "$DIR/$f" ] && [ ! -L "$DIR/$f" ] && [ "$(owner "$DIR/$f")" = "$ME" ] || die "$DIR/$f is not $WHO's own file: nothing run"
+    [ -f "$DIR/$f" ] && [ ! -L "$DIR/$f" ] && [ "$(owner "$DIR/$f")" = "$ME" ] && [ $((0$(perms "$DIR/$f") & 022)) -eq 0 ] || die "$DIR/$f is not $WHO's own file, writable by $WHO alone: nothing run"
   fi
 done
 
@@ -191,7 +191,7 @@ if [ ! -f "$CODE/scripts/worker/elevatedRun.ts" ]; then
   trap 'rm -f -- "$tf"; rm -rf -- "$x"' EXIT
   fetch 600 --max-filesize "$MAXTAR" -o "$tf" "$CODELOAD/$REPO/tar.gz/$SHA" || fail "could not download ff-factory $SHA"
   gzip -dc -- "$tf" 2>/dev/null | head -c 2048 | tr -d '\000' | grep -aq "comment=$SHA" || fail "the archive downloaded is not ff-factory $SHA (its pax header names another commit)"
-  tar -xzf "$tf" -C "$x" --strip-components=1 --no-same-owner 2>"$DIR/.tar.err" || { e=$(head -c 300 "$DIR/.tar.err"); rm -f -- "$DIR/.tar.err"; fail "could not extract ff-factory $SHA: $e"; }
+  tar -xzf "$tf" -C "$x" --strip-components=1 --no-same-owner --no-same-permissions 2>"$DIR/.tar.err" || { e=$(head -c 300 "$DIR/.tar.err"); rm -f -- "$DIR/.tar.err"; fail "could not extract ff-factory $SHA: $e"; }
   rm -f -- "$DIR/.tar.err"
   chmod -R go-w -- "$x"
   [ -f "$x/scripts/worker/elevatedRun.ts" ] || fail "ff-factory $SHA has no scripts/worker/elevatedRun.ts"
