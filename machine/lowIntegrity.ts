@@ -661,11 +661,23 @@ export async function lowRunners(root: string, exec: Exec, o: { list?: (dir: str
 }
 
 /**
+ * w7229: the staging folder of a runner move (runnerMove.ts stageDirOf) checked before a copy is made there: throws when
+ * icacls cannot read it or says it is labelled Low, so a Low worker can write it (and plant a file in a staged bin).
+ */
+export async function runnerStageCheck(dir: string, exec: Exec): Promise<void> {
+  const r = await exec('icacls', [dir], { timeoutMs: 60_000 });
+  if (r.code !== 0) throw new Error(`icacls could not read the staging folder ${dir}: ${(r.stderr || r.stdout).trim().slice(-200)}`);
+  if (isLabelledLow(r.stdout)) throw new Error(`the staging folder ${dir} is labelled Low, so a worker could write the copy before it starts: not staged there (w7229)`);
+}
+
+/**
  * w7229: a runner folder just re-made inside `<root>/ffu-runners` (runnerMove.ts copy, before its listener is ever started
- * there) labelled Medium when it came in Low. The move stages its copy in `<root>/tmp/runner-place`, which the fence labels
- * Low, and a rename within one volume keeps the folder's security descriptor, so the copy arrived carrying that Low label
- * as an inherited one (`(I)`) although `ffu-runners` is Medium: BEAST's ffu-beast, 2026-11-30 07:19Z, whose listener then
- * ran at Low and whose every job died in 'Set up runner' (Git Bash 0xC0000022). Labelling the folder `(OI)(CI)medium`
+ * there) labelled Medium when it came in Low: the backstop behind staging in a Medium folder. The move staged its copy in
+ * `<root>/tmp/runner-place` until w7229, which the fence labels Low, and a rename within one volume keeps the folder's
+ * security descriptor, so the copy arrived carrying that Low label as an inherited one (`(I)`) although `ffu-runners` is
+ * Medium: BEAST's ffu-beast, 2026-11-30 07:19Z, whose listener then ran at Low and whose every job died in 'Set up
+ * runner' (Git Bash 0xC0000022). It reads only the two job exes: a file with a Low label of its own would keep it, which
+ * a copy the daemon made in a Medium folder does not have. Labelling the folder `(OI)(CI)medium`
  * reaches the files inside (labelLow, measured w5333); where icacls is denied for want of WRITE_OWNER the account is given
  * Full on the folder first (labelLow, w5402). Throws when a job exe still reads Low afterwards, so the move fails safe: the
  * copy is removed and the runner keeps running where it was. Answers what it did, or undefined when nothing was Low.

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { NO_READ_UP, READ_BACK, currentAccount, ghConfigDirFor, hasLabel, isExplicitLow, isLabelledLow, isLabelledMedium, keepRunnerMedium, labelLow, ownerGameDataLock, lowDiskImageWarning, lowDiskImages, toolsDiskPlan, labelNoReadUp, LowCopies, LOW_COPY_NAME, lowUnityJunctions, MEDIUM_TOOLS, pickEnv, PROBE_ENV_KEYS, isReadOnlyCopy, junctionLeadsTo, lockCopyScript, deleteFilesScript, deleteBatches, readOnlyGrants, type ExecSync, lowEnv, lowRunners, lowTargets, lowUnityDir, NOT_MADE_CHILDREN, WORKER_CHILDREN, noReadUpTargets, onSystemDrive, openNoReadUp, strayLowServers, unlabelNoReadUp, credDeleteScript, deleteGenericCreds, NO_LABEL, type Exec } from '../machine/lowIntegrity.ts';
+import { NO_READ_UP, READ_BACK, currentAccount, ghConfigDirFor, hasLabel, isExplicitLow, isLabelledLow, isLabelledMedium, keepRunnerMedium, runnerStageCheck, labelLow, ownerGameDataLock, lowDiskImageWarning, lowDiskImages, toolsDiskPlan, labelNoReadUp, LowCopies, LOW_COPY_NAME, lowUnityJunctions, MEDIUM_TOOLS, pickEnv, PROBE_ENV_KEYS, isReadOnlyCopy, junctionLeadsTo, lockCopyScript, deleteFilesScript, deleteBatches, readOnlyGrants, type ExecSync, lowEnv, lowRunners, lowTargets, lowUnityDir, NOT_MADE_CHILDREN, WORKER_CHILDREN, noReadUpTargets, onSystemDrive, openNoReadUp, strayLowServers, unlabelNoReadUp, credDeleteScript, deleteGenericCreds, NO_LABEL, type Exec } from '../machine/lowIntegrity.ts';
 import { FENCE_READ_ALLOW } from './daemonReads.ts';
 import { ensureDaemonOnlyDirs } from '../machine/readFence.ts';
 import { probeFence, probeFenceAsync } from '../machine/fenceProbe.ts';
@@ -272,6 +272,13 @@ test("keepRunnerMedium labels a moved runner folder that came in Low Medium, gra
   assert.match((await keepRunnerMedium(dir, denied.exec, 'BEAST\\rydin'))!, /after giving BEAST\\rydin Full/);
   assert.ok(denied.calls.includes('/grant BEAST\\rydin:(OI)(CI)F'));
   await assert.rejects(keepRunnerMedium(dir, world({ low: true, sticks: true }).exec, 'BEAST\\rydin'), /still labelled Low/);
+});
+
+test('runnerStageCheck refuses a runner move staging folder a Low worker can write, or one icacls cannot read (w7229 review)', async () => {
+  const say = (code: number, label: string): Exec => async (_c, args) => ({ code, stdout: `${args[0]} Mandatory Label\\${label} Mandatory Level:(OI)(CI)(NW)`, stderr: code ? 'Access is denied.' : '' });
+  await runnerStageCheck(path.join(R, 'tmp-daemon', 'runner-place'), say(0, 'Medium'));
+  await assert.rejects(runnerStageCheck(path.join(R, 'tmp', 'runner-place'), say(0, 'Low')), /labelled Low/);
+  await assert.rejects(runnerStageCheck(path.join(R, 'tmp-daemon', 'runner-place'), say(5, 'Medium')), /could not read/);
 });
 
 test('labelLow keeps a medium folder Medium only when it inherited Low, and a failure there leaves the fence on (w5377)', async () => {
