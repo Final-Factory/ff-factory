@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -757,6 +758,26 @@ export async function ensureDaemonNode(root: string, d: AgentNodeDeps): Promise<
 export function agentNodePathDir(root: string | undefined, platform: NodeJS.Platform = process.platform, exists: (p: string) => boolean = fs.existsSync): string | undefined {
   if (!root || platform !== 'win32') return undefined;
   return exists(agentNodeExe(root)) ? agentNodeDir(root) : undefined;
+}
+
+/** w7004: the pinned node the Mac and Linux installer places (scripts/worker/tools.sh ff_node_dir): `<root>/daemon/node-<version>/bin/node`. */
+export const posixDaemonNodeExe = (root: string) => path.posix.join(root, 'daemon', DAEMON_NODE_FOLDER, 'bin', 'node');
+
+/**
+ * w7004: on Mac and Linux, the installer's pinned node for the agents' PATH and the drift check: its file, once it is there
+ * and `--version` answers the pinned version (tools.sh checked its download's SHA-256 before it put it there), else
+ * undefined and `why` says why: the agents keep the computer's node, as before. Windows has its own (agentNodePathDir).
+ */
+export function pinnedPosixNode(root: string | undefined, d: { platform?: NodeJS.Platform; exists?: (p: string) => boolean; version?: (exe: string) => string | undefined; why?: (w: string) => void } = {}): string | undefined {
+  const platform = d.platform ?? process.platform;
+  const why = d.why ?? (() => {});
+  if (platform === 'win32') return void why('Windows has its own (tools\\node)');
+  if (!root) return void why('no worker root');
+  const exe = posixDaemonNodeExe(root);
+  if (!(d.exists ?? fs.existsSync)(exe)) return void why(`no file at ${exe}`);
+  const v = (d.version ?? ((e) => { const r = spawnSync(e, ['--version'], { encoding: 'utf8', timeout: 10_000 }); return r.status === 0 ? r.stdout.trim() : undefined; }))(exe);
+  if (v !== AGENT_NODE.version) return void why(v ? `${exe} answers ${v}, not the pinned ${AGENT_NODE.version}` : `${exe} did not run`);
+  return exe;
 }
 
 /**
