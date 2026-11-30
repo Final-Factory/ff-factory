@@ -27,6 +27,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { RunnerCensus } from './benchRunners.ts';
+import { execItems, pointedRoot } from './runnerPointer.ts';
 import { HEALS_PER_DAY, HEAL_WARN_TAIL, type HealMark, type RunnerHealMode, addMark, healKey, healVerdict } from './runnerHeal.ts';
 
 /** The drop-in every runner unit gets (c). */
@@ -93,12 +94,17 @@ function unitValue(text: string, key: string): string | undefined {
   return v;
 }
 
-/** The unit's runner folder: ExecStart is <dir>/run.sh (systemd's -, @, + prefixes allowed) and <dir> holds .runner. */
+/**
+ * The unit's runner folder: ExecStart is <dir>/run.sh, or the standard start file pointed at <dir> (w7181:
+ * <host>/runner-start/start-runner.sh <dir> run.sh, machine/runnerStart.ts), systemd's -, @, + prefixes and quotes allowed,
+ * and <dir> holds .runner.
+ */
 export function runnerRootOf(text: string, exists: (p: string) => boolean = fs.existsSync): string | undefined {
-  const exec = unitValue(text, 'ExecStart')?.replace(/^[-@+!:]+/, '').split(/\s+/)[0];
-  if (!exec || path.posix.basename(exec) !== 'run.sh') return undefined;
-  const root = path.posix.dirname(exec);
-  return exists(path.posix.join(root, '.runner')) ? root : undefined;
+  const value = unitValue(text, 'ExecStart')?.replace(/^[-@+!:]+/, '');
+  if (!value) return undefined;
+  const items = execItems(value);
+  const root = items[0] && path.posix.basename(items[0]) === 'run.sh' ? path.posix.dirname(items[0]) : pointedRoot(items, 'run.sh');
+  return root && exists(path.posix.join(root, '.runner')) ? root : undefined;
 }
 
 /** The runner units among the user unit files in `dir` (~/.config/systemd/user). */

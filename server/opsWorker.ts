@@ -774,7 +774,7 @@ export function linkUpdateMessage(machine: string, workId: string, r: LinkUpdate
 }
 
 /** What ops_worker machine_update may change on a machine (w855 and every daemon.json switch since; docs/ops-worker.md). */
-export type MachineUpdateSettings = { maxSandboxes?: number; maxAgentsPerSandbox?: number; maxUnity?: number; devDrive?: boolean; moveToDevDrive?: boolean; devDriveMaxGB?: number; workerFence?: 'on' | 'off'; workerCaps?: 'off' | 'warn' | 'enforce'; transcriptLock?: 'on' | 'off'; storeLock?: 'off' | 'warn' | 'on'; editorTmpdir?: 'on' | 'off'; pathFence?: 'off' | 'warn' | 'on'; mediumAgentFolders?: 'warn' | 'on'; daemonTmpdir?: 'on' | 'off'; toolsDiskLock?: 'warn' | 'on'; winCiFirst?: 'off' | 'warn' | 'enforce'; sharedLock?: 'off' | 'warn' | 'on'; runnerPriority?: 'off' | 'warn' | 'enforce'; hostRestage?: 'warn' | 'on'; longRuns?: 'off' | 'warn' | 'on'; runnerEnvHeal?: 'off' | 'warn' | 'enforce'; liveRunGuard?: 'off' | 'warn'; editorGitPackages?: 'off' | 'warn' | 'on'; readLog?: 'off' | 'warn'; slotFence?: 'off' | 'warn' | 'on'; helperHeal?: 'off' | 'warn' | 'on'; machineConfig?: 'warn' | 'enforce'; machineConfigWriters?: 'warn' | 'enforce'; slotClaudeHome?: 'off' | 'warn' | 'on'; playerMaxFps?: number; playerRefusedArgs?: string[] };
+export type MachineUpdateSettings = { maxSandboxes?: number; maxAgentsPerSandbox?: number; maxUnity?: number; devDrive?: boolean; moveToDevDrive?: boolean; devDriveMaxGB?: number; workerFence?: 'on' | 'off'; workerCaps?: 'off' | 'warn' | 'enforce'; transcriptLock?: 'on' | 'off'; storeLock?: 'off' | 'warn' | 'on'; updateLock?: 'warn' | 'enforce'; editorTmpdir?: 'on' | 'off'; pathFence?: 'off' | 'warn' | 'on'; mediumAgentFolders?: 'warn' | 'on'; daemonTmpdir?: 'on' | 'off'; toolsDiskLock?: 'warn' | 'on'; winCiFirst?: 'off' | 'warn' | 'enforce'; sharedLock?: 'off' | 'warn' | 'on'; runnerPriority?: 'off' | 'warn' | 'enforce'; hostRestage?: 'warn' | 'on'; longRuns?: 'off' | 'warn' | 'on'; runnerEnvHeal?: 'off' | 'warn' | 'enforce'; liveRunGuard?: 'off' | 'warn'; editorGitPackages?: 'off' | 'warn' | 'on'; readLog?: 'off' | 'warn'; slotFence?: 'off' | 'warn' | 'on'; helperHeal?: 'off' | 'warn' | 'on'; machineConfig?: 'warn' | 'enforce'; machineConfigWriters?: 'warn' | 'enforce'; slotClaudeHome?: 'off' | 'warn' | 'on'; playerMaxFps?: number; playerRefusedArgs?: string[] };
 
 /**
  * w5616: an update that turns slotClaudeHome to warn or on runs the agent tools publish after it. The new daemon makes each
@@ -797,11 +797,11 @@ export function slotHomeToolsMessage(machine: string, workId: string, r: LinkUpd
 
 /** w7007: a machine update's settings as its daemon link's flags (w1596): the ones named, nothing unset or false. */
 export const machineUpdateLinkFlags = (o: MachineUpdateSettings): LinkUpdateFlags =>
-  Object.fromEntries(Object.entries({ maxSandboxes: o.maxSandboxes, maxAgentsPerSandbox: o.maxAgentsPerSandbox, maxUnity: o.maxUnity, devDrive: o.devDrive, moveToDevDrive: o.moveToDevDrive, devDriveMaxGB: o.devDriveMaxGB, workerFence: o.workerFence, workerCaps: o.workerCaps, transcriptLock: o.transcriptLock, storeLock: o.storeLock, editorTmpdir: o.editorTmpdir, pathFence: o.pathFence, mediumAgentFolders: o.mediumAgentFolders, daemonTmpdir: o.daemonTmpdir, toolsDiskLock: o.toolsDiskLock, winCiFirst: o.winCiFirst, sharedLock: o.sharedLock, runnerPriority: o.runnerPriority, hostRestage: o.hostRestage, longRuns: o.longRuns, runnerEnvHeal: o.runnerEnvHeal, liveRunGuard: o.liveRunGuard, editorGitPackages: o.editorGitPackages, readLog: o.readLog, slotFence: o.slotFence, helperHeal: o.helperHeal, machineConfig: o.machineConfig, machineConfigWriters: o.machineConfigWriters, slotClaudeHome: o.slotClaudeHome }).filter(([, v]) => v !== undefined && v !== false));
+  Object.fromEntries(Object.entries({ maxSandboxes: o.maxSandboxes, maxAgentsPerSandbox: o.maxAgentsPerSandbox, maxUnity: o.maxUnity, devDrive: o.devDrive, moveToDevDrive: o.moveToDevDrive, devDriveMaxGB: o.devDriveMaxGB, workerFence: o.workerFence, workerCaps: o.workerCaps, transcriptLock: o.transcriptLock, storeLock: o.storeLock, updateLock: o.updateLock, editorTmpdir: o.editorTmpdir, pathFence: o.pathFence, mediumAgentFolders: o.mediumAgentFolders, daemonTmpdir: o.daemonTmpdir, toolsDiskLock: o.toolsDiskLock, winCiFirst: o.winCiFirst, sharedLock: o.sharedLock, runnerPriority: o.runnerPriority, hostRestage: o.hostRestage, longRuns: o.longRuns, runnerEnvHeal: o.runnerEnvHeal, liveRunGuard: o.liveRunGuard, editorGitPackages: o.editorGitPackages, readLog: o.readLog, slotFence: o.slotFence, helperHeal: o.helperHeal, machineConfig: o.machineConfig, machineConfigWriters: o.machineConfigWriters, slotClaudeHome: o.slotClaudeHome }).filter(([, v]) => v !== undefined && v !== false));
 
 /** w7007: the same settings as the installer's own command-line flags, for the ssh route (install.ps1 -Update, install.sh --update). */
 export const machineUpdateSshFlags = (platform: string | undefined, o: MachineUpdateSettings): string[] =>
-  workerUpdateFlags(platform, { maxSandboxes: o.maxSandboxes, maxAgentsPerSandbox: o.maxAgentsPerSandbox, maxUnity: o.maxUnity }, { devDrive: o.devDrive, moveToDevDrive: o.moveToDevDrive, devDriveMaxGB: o.devDriveMaxGB }, o.workerFence, o.workerCaps, o.transcriptLock, o.storeLock, o.editorTmpdir, o.pathFence, o.mediumAgentFolders, o.daemonTmpdir, o.toolsDiskLock, o.winCiFirst, o.sharedLock, o.runnerPriority, o.hostRestage, o.longRuns, o.liveRunGuard, o.editorGitPackages, o.readLog, o.slotFence, o.helperHeal, o.machineConfig, o.slotClaudeHome, o.runnerEnvHeal, o.machineConfigWriters);
+  workerUpdateFlags(platform, { maxSandboxes: o.maxSandboxes, maxAgentsPerSandbox: o.maxAgentsPerSandbox, maxUnity: o.maxUnity }, { devDrive: o.devDrive, moveToDevDrive: o.moveToDevDrive, devDriveMaxGB: o.devDriveMaxGB }, o.workerFence, o.workerCaps, o.transcriptLock, o.storeLock, o.editorTmpdir, o.pathFence, o.mediumAgentFolders, o.daemonTmpdir, o.toolsDiskLock, o.winCiFirst, o.sharedLock, o.runnerPriority, o.hostRestage, o.longRuns, o.liveRunGuard, o.editorGitPackages, o.readLog, o.slotFence, o.helperHeal, o.machineConfig, o.slotClaudeHome, o.runnerEnvHeal, o.machineConfigWriters, o.updateLock);
 
 /** The settings an installer update may change (w855), as its command-line flags: only those named, whole numbers. */
 export function workerUpdateFlags(
@@ -831,6 +831,7 @@ export function workerUpdateFlags(
   slotClaudeHome?: 'off' | 'warn' | 'on',
   runnerEnvHeal?: 'off' | 'warn' | 'enforce',
   machineConfigWriters?: 'warn' | 'enforce',
+  updateLock?: 'warn' | 'enforce',
 ): string[] {
   const win = platform === 'win32';
   return (
@@ -863,8 +864,9 @@ export function workerUpdateFlags(
           slotClaudeHome && `-SlotClaudeHome ${slotClaudeHome}`,
           runnerEnvHeal && `-RunnerEnvHeal ${runnerEnvHeal}`,
           machineConfigWriters && `-MachineConfigWriters ${machineConfigWriters}`,
+          updateLock && `-UpdateLock ${updateLock}`,
         ]
-      : [nums.maxSandboxes !== undefined && `--max-sandboxes ${nums.maxSandboxes}`, nums.maxAgentsPerSandbox !== undefined && `--max-agents-per-sandbox ${nums.maxAgentsPerSandbox}`, nums.maxUnity !== undefined && `--max-unity ${nums.maxUnity}`, workerFence && `--worker-fence ${workerFence}`, workerCaps && `--worker-caps ${workerCaps}`, transcriptLock && `--transcript-lock ${transcriptLock}`, storeLock && `--store-lock ${storeLock}`, editorTmpdir && `--editor-tmpdir ${editorTmpdir}`, pathFence && `--path-fence ${pathFence}`, mediumAgentFolders && `--medium-agent-folders ${mediumAgentFolders}`, daemonTmpdir && `--daemon-tmpdir ${daemonTmpdir}`, sharedLock && `--shared-lock ${sharedLock}`, hostRestage && `--host-restage ${hostRestage}`, longRuns && `--long-runs ${longRuns}`, liveRunGuard && `--live-run-guard ${liveRunGuard}`, editorGitPackages && `--editor-git-packages ${editorGitPackages}`, readLog && `--read-log ${readLog}`, slotFence && `--slot-fence ${slotFence}`, helperHeal && `--helper-heal ${helperHeal}`, machineConfig && `--machine-config ${machineConfig}`, slotClaudeHome && `--slot-claude-home ${slotClaudeHome}`, runnerEnvHeal && `--runner-env-heal ${runnerEnvHeal}`, machineConfigWriters && `--machine-config-writers ${machineConfigWriters}`]
+      : [nums.maxSandboxes !== undefined && `--max-sandboxes ${nums.maxSandboxes}`, nums.maxAgentsPerSandbox !== undefined && `--max-agents-per-sandbox ${nums.maxAgentsPerSandbox}`, nums.maxUnity !== undefined && `--max-unity ${nums.maxUnity}`, workerFence && `--worker-fence ${workerFence}`, workerCaps && `--worker-caps ${workerCaps}`, transcriptLock && `--transcript-lock ${transcriptLock}`, storeLock && `--store-lock ${storeLock}`, editorTmpdir && `--editor-tmpdir ${editorTmpdir}`, pathFence && `--path-fence ${pathFence}`, mediumAgentFolders && `--medium-agent-folders ${mediumAgentFolders}`, daemonTmpdir && `--daemon-tmpdir ${daemonTmpdir}`, sharedLock && `--shared-lock ${sharedLock}`, hostRestage && `--host-restage ${hostRestage}`, longRuns && `--long-runs ${longRuns}`, liveRunGuard && `--live-run-guard ${liveRunGuard}`, editorGitPackages && `--editor-git-packages ${editorGitPackages}`, readLog && `--read-log ${readLog}`, slotFence && `--slot-fence ${slotFence}`, helperHeal && `--helper-heal ${helperHeal}`, machineConfig && `--machine-config ${machineConfig}`, slotClaudeHome && `--slot-claude-home ${slotClaudeHome}`, runnerEnvHeal && `--runner-env-heal ${runnerEnvHeal}`, machineConfigWriters && `--machine-config-writers ${machineConfigWriters}`, updateLock && `--update-lock ${updateLock}`]
   ).filter((f): f is string => !!f);
 }
 
@@ -1164,6 +1166,8 @@ export class OpsWorker {
     if (o.transcriptLock !== undefined && m.platform !== 'linux') throw new Error(`transcript_lock: Linux only (the macOS fence already does this; docs/transcript-seal.md), and ${m.id} is not a Linux PC`);
     // w5614: the store lock's mode (daemon.json `storeLock`), every OS.
     if (o.storeLock !== undefined && o.storeLock !== 'off' && o.storeLock !== 'warn' && o.storeLock !== 'on') throw new Error('store_lock: off, warn or on');
+    // w7121: the update lock's mode (daemon.json `updateLock`), every OS; takes effect from the update after this one.
+    if (o.updateLock !== undefined && o.updateLock !== 'warn' && o.updateLock !== 'enforce') throw new Error('update_lock: warn or enforce');
     // w5615: the shared-cache lock's mode (daemon.json `sharedLock`), every OS.
     if (o.sharedLock !== undefined && o.sharedLock !== 'off' && o.sharedLock !== 'warn' && o.sharedLock !== 'on') throw new Error('shared_lock: off, warn or on');
     // w5833: the editor temp folder's switch (daemon.json `editorTmpdir`), macOS and Linux only.
@@ -1190,9 +1194,9 @@ export class OpsWorker {
     if (o.runnerEnvHeal !== undefined && o.runnerEnvHeal !== 'off' && o.runnerEnvHeal !== 'warn' && o.runnerEnvHeal !== 'enforce') throw new Error('runner_env_heal: off, warn or enforce');
     // w6378: the live-run guard of a sandbox trim, release or delete (daemon.json `liveRunGuard`), every OS.
     if (o.liveRunGuard !== undefined && o.liveRunGuard !== 'off' && o.liveRunGuard !== 'warn') throw new Error('live_run_guard: off or warn');
-    // w6599, w7024: the worker read log (daemon.json `readLog`), Windows (ETW) and macOS (the root helper's Endpoint Security); Linux has no such source yet.
+    // w6599, w7024, w7025: the worker read log (daemon.json `readLog`): Windows (ETW), macOS (the root helper's Endpoint Security), Linux (the root unit's fanotify).
     if (o.readLog !== undefined && o.readLog !== 'off' && o.readLog !== 'warn') throw new Error('read_log: off or warn');
-    if (o.readLog !== undefined && m.platform !== 'win32' && m.platform !== 'darwin') throw new Error(`read_log: Windows and macOS only, and ${m.id} is neither`);
+    if (o.readLog !== undefined && m.platform !== 'win32' && m.platform !== 'darwin' && m.platform !== 'linux') throw new Error(`read_log: Windows, macOS and Linux only, and ${m.id} is none of them`);
     // w6665: the install's administrator helpers (firewall groups, player-slot file, portal ssh key), Windows only, with one prompt on the PC's desktop.
     // w5616: the per-slot write and signal fence (daemon.json `slotFence`), every OS can write it; its effect is macOS and Linux only.
     if (o.slotFence !== undefined && o.slotFence !== 'off' && o.slotFence !== 'warn' && o.slotFence !== 'on') throw new Error('slot_fence: off, warn or on');

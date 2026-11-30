@@ -17,7 +17,7 @@ import { cloneRepo, credentialId, daemonJson, mergePath, planUpdate, plistPathOf
 import { slotsPointer } from '../machine/unitySlots.ts';
 import { tmpDir } from '../server/testTmp.ts';
 import { adminFromProbe, authorizeIn, authorizedKeysFile, fetchPortalKey, inAdministrators, keyBlob, parseKeyscan, registerSsh, revokeIn, tailnetNameOf, withAuthorizedKey, withoutAuthorizedKey } from './worker/portalSsh.ts';
-import { applyDaemonTmpdirSetting, daemonTmpdirFlag, applyToolsDiskLock, toolsDiskLockFlag, applyWinCiFirst, winCiFirstFlag, applyRunnerPriority, runnerPriorityFlag, applyHostRestage, hostRestageFlag, applyRunnerEnvHeal, runnerEnvHealFlag, applyLongRuns, longRunsFlag, applyLiveRunGuard, liveRunGuardFlag, applyReadLog, applySlotFence, applySlotClaudeHome, applyHelperHeal, helperHealFlag, readLogFlag, slotFenceFlag, slotClaudeHomeFlag, applyEditorGitPackages, editorGitPackagesFlag, applyEditorTmpdir, applyMediumAgentFolders, applyPathFence, applyStoreLock, applySharedLock, applyTranscriptLock, applyWorkerCaps, applyWorkerFence, dropStaleSlotsNote, cloneEnv, keepRepoAuth, repoIsPrivate, rootState, devDriveFailure, editorTmpdirFlag, exec, main, manifestFor, mediumAgentFoldersFlag, pathFenceFlag, runElevatedSteps, storeLockFlag, sharedLockFlag, transcriptLockFlag, workerCapsFlag, workerFenceFlag, workerFenceLine } from './worker/worker.ts';
+import { applyDaemonTmpdirSetting, daemonTmpdirFlag, applyToolsDiskLock, toolsDiskLockFlag, applyWinCiFirst, winCiFirstFlag, applyRunnerPriority, runnerPriorityFlag, applyHostRestage, hostRestageFlag, applyRunnerEnvHeal, runnerEnvHealFlag, applyLongRuns, longRunsFlag, applyLiveRunGuard, liveRunGuardFlag, applyReadLog, applySlotFence, applySlotClaudeHome, applyHelperHeal, helperHealFlag, readLogFlag, slotFenceFlag, slotClaudeHomeFlag, applyEditorGitPackages, editorGitPackagesFlag, applyEditorTmpdir, applyMediumAgentFolders, applyPathFence, applyStoreLock, applyUpdateLock, applySharedLock, applyTranscriptLock, applyWorkerCaps, applyWorkerFence, dropStaleSlotsNote, cloneEnv, keepRepoAuth, repoIsPrivate, rootState, devDriveFailure, editorTmpdirFlag, exec, main, manifestFor, mediumAgentFoldersFlag, pathFenceFlag, runElevatedSteps, storeLockFlag, updateLockFlag, sharedLockFlag, transcriptLockFlag, workerCapsFlag, workerFenceFlag, workerFenceLine } from './worker/worker.ts';
 
 const TOKEN = `ffm_lothdesktop_${'A'.repeat(43)}`;
 const OPTS = { root: 'D:\\work\\ffw', portalUrl: 'https://portal.example', maxSandboxes: 3, maxAgentsPerSandbox: 2, maxUnity: 2 };
@@ -838,6 +838,31 @@ test('w5614: --store-lock takes off, warn or on and refuses anything else, befor
   const none = path.join(os.tmpdir(), `ffw-slock-none-${process.pid}`);
   await assert.rejects(main(['update', '--root', none, '--store-lock', 'maybe']), /--store-lock is off, warn or on, not "maybe"/);
   await assert.rejects(main(['update', '--root', none, '--store-lock']), /--store-lock is off, warn or on/);
+});
+
+test('w7121: worker update --update-lock writes the mode to daemon.json as updateLock on every OS; unset carries it', () => {
+  const root = path.join(os.tmpdir(), `ffw-update-ulock-${process.pid}`);
+  const l = layoutOf(root);
+  const written = (config: Record<string, unknown>, f: { updateLock?: 'warn' | 'enforce' }, platform: NodeJS.Platform = 'linux') => daemonJson(planUpdate(root, BEAST_ROOT, config, BEAST_TOKEN, f, platform), l, 'beast', undefined);
+  assert.equal('updateLock' in written(BEAST_CONFIG, {}), false, 'no key unless asked');
+  for (const p of ['linux', 'darwin', 'win32'] as const) for (const m of ['warn', 'enforce'] as const) assert.equal(written(BEAST_CONFIG, { updateLock: m }, p).updateLock, m, `${p} ${m}`);
+  const had = { ...BEAST_CONFIG, updateLock: 'enforce' };
+  assert.equal(written(had, {}).updateLock, 'enforce', 'unset carries it');
+  assert.equal(written(had, { updateLock: 'warn' }).updateLock, 'warn', 'the switch replaces it');
+  assert.deepEqual(written(had, { updateLock: 'warn' }).protectedPaths, BEAST_CONFIG.protectedPaths, 'the other settings are carried');
+  const cfg = { a: 1 };
+  assert.equal(applyUpdateLock(cfg, undefined), cfg, 'unset: the very config');
+  assert.deepEqual(applyUpdateLock(cfg, 'enforce'), { a: 1, updateLock: 'enforce' });
+});
+
+test('w7121: --update-lock takes warn or enforce and refuses anything else, before the update touches anything', async () => {
+  assert.deepEqual(parseArgs(['update', '--root', '/r', '--update-lock', 'enforce']).opts, { root: '/r', 'update-lock': 'enforce' });
+  assert.equal(updateLockFlag(undefined), undefined);
+  for (const m of ['warn', 'enforce'] as const) assert.equal(updateLockFlag(m), m);
+  for (const bad of ['ENFORCE', 'on', 'off', 'true', '']) assert.throws(() => updateLockFlag(bad), /--update-lock is warn or enforce/);
+  const none = path.join(os.tmpdir(), `ffw-ulock-none-${process.pid}`);
+  await assert.rejects(main(['update', '--root', none, '--update-lock', 'maybe']), /--update-lock is warn or enforce, not "maybe"/);
+  await assert.rejects(main(['update', '--root', none, '--update-lock']), /--update-lock is warn or enforce/);
 });
 
 test('w5615: worker update --shared-lock writes the mode to daemon.json as sharedLock on every OS; unset carries it', () => {

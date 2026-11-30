@@ -14,16 +14,17 @@
  * whose pid now names a process that started at another time (pid reuse), is stale: one breaker at a time (`.break`, an
  * exclusive create) reads it again and removes it only while it is still the one judged stale (its nonce).
  *
- * Modes. warn (what every updater passes until the enforce PR, lothsahn's lockout rule): a live holder is waited for, up to
- * `waitMs`, and past that the update says it would refuse and goes on without the lock, as every update did before. enforce:
- * past `waitMs` the update is refused with who holds the lock, and nothing is changed. Neither mode can keep an update out
- * for longer than `waitMs`.
+ * Modes. warn (lothsahn's lockout rule): a live holder is waited for, up to `waitMs`, and past that the update says it
+ * would refuse and goes on without the lock, as every update did before. enforce: past `waitMs` the update is refused with
+ * who holds the lock, and nothing is changed. Neither mode can keep an update out for longer than `waitMs`. Which mode a
+ * taker uses comes from the machine's daemon.json `updateLock` (w7121), warn when unset (updateLockModeOf).
  */
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { processStartTimes } from '../../machine/playersBroker.ts';
+// w7143: node builtins and processStart.ts only, so the portal's ssh deploy can ship this file to a machine on its own.
+import { processStartTimes } from '../../machine/processStart.ts';
 
 export type UpdateLockMode = 'warn' | 'enforce';
 
@@ -93,6 +94,16 @@ export class UpdateLockRefused extends Error {
 
 export const updateLockFile = (daemonDir: string) => path.join(daemonDir, UPDATE_LOCK_FILE);
 
+/** The machine's mode: enforce only when daemon.json's `updateLock` is exactly "enforce"; warn otherwise, a missing or unreadable file included. */
+export function updateLockModeOf(daemonDir: string): UpdateLockMode {
+  try {
+    const c = JSON.parse(fs.readFileSync(path.join(daemonDir, 'daemon.json'), 'utf8')) as { updateLock?: unknown } | null;
+    return c?.updateLock === 'enforce' ? 'enforce' : 'warn';
+  } catch {
+    return 'warn';
+  }
+}
+
 function pidAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
@@ -129,13 +140,21 @@ function readHolder(file: string): { holder?: LockHolder; raw?: string; mtimeMs?
 /** Processes in this one that hold a lock, by its file: a nested take (the link job's update) is the holder's own. */
 const heldHere = new Map<string, { nonce: string; depth: number }>();
 
-/** Holders this process waited out and went on past (warn), by the lock they hold: a nested take goes on at once. */
+/**
+ * Locks this process waited on and went on past (warn), by their file, with the open takes that did: while one is open, a
+ * nested take of the same lock goes on at once whoever holds it now (w7143: a holder that changed during the outer wait
+ * must not make the job wait a second 15 min; the portal waits 25 min for a job's report).
+ */
 const warnedHere = new Map<string, number>();
-const identity = (r: { holder?: LockHolder; raw?: string; mtimeMs?: number }) => (r.holder ? `nonce:${r.holder.nonce}` : `raw:${r.mtimeMs}:${r.raw}`);
+/** The holders those waits went on past, by lock file: a nested take says so when it meets another one. */
+const warnedHolders = new Map<string, string[]>();
 function unwarn(id: string) {
   const n = (warnedHere.get(id) ?? 1) - 1;
   if (n > 0) warnedHere.set(id, n);
-  else warnedHere.delete(id);
+  else {
+    warnedHere.delete(id);
+    warnedHolders.delete(id);
+  }
 }
 
 /** Linux: a process's start in clock ticks since boot, field 22 of /proc/<pid>/stat; undefined elsewhere or when unreadable. Exported for tests. */
@@ -242,11 +261,12 @@ export async function takeUpdateLock(daemonDir: string, what: string, deps: Lock
     mine.depth++;
     return { file, held: true, how: 'reentrant', waitedMs: 0, release: once(() => release(file, ok, mine.nonce)) };
   }
-  // This process already waited out this very holder and went on without the lock (warn): so does its nested take.
-  if (first.raw !== undefined && warnedHere.has(identity(first))) {
-    const id = identity(first);
-    warnedHere.set(id, (warnedHere.get(id) ?? 0) + 1);
-    return { file, held: false, how: 'warned', waitedMs: 0, release: once(() => unwarn(id)) };
+  // This process already waited on this lock and went on without it (warn): so does its nested take, whoever holds it now.
+  // A lock that is gone by now is taken as usual.
+  if (first.raw !== undefined && warnedHere.has(k)) {
+    if (!first.holder || first.holder.nonce !== [...warnedHolders.get(k) ?? []].at(-1)) deps.say(`Update lock (w7121): ${holderLine(first.holder)} holds it now; this update already waited its ${Math.round(waitMs / 60_000)} min and goes on without it (warn).`);
+    warnedHere.set(k, (warnedHere.get(k) ?? 0) + 1);
+    return { file, held: false, how: 'warned', waitedMs: 0, release: once(() => unwarn(k)) };
   }
   // A live holder's start time is read once per 30 s, not per poll (on Windows each read is a PowerShell CIM query).
   const seen = new Map<number, { at: number; t?: number }>();
@@ -295,9 +315,9 @@ export async function takeUpdateLock(daemonDir: string, what: string, deps: Lock
       if (deps.mode === 'enforce') throw new UpdateLockRefused(`Not updating: ${line}. Nothing was changed; run it again once that one ends (its log: logs/update-job.log, or the installer's own window).`, read.holder);
       deps.say(`WARNING: update lock (w7121, warn): this update would be refused under enforce: ${line}. It goes on without the lock, as updates did before.`);
       // A nested take in this process (the link job's installer update) goes on at once too: one wait, never two.
-      const id = identity(read);
-      warnedHere.set(id, (warnedHere.get(id) ?? 0) + 1);
-      return { file, held: false, how: 'warned', waitedMs: waited, release: once(() => unwarn(id)) };
+      warnedHere.set(k, (warnedHere.get(k) ?? 0) + 1);
+      warnedHolders.set(k, [...(warnedHolders.get(k) ?? []), read.holder?.nonce ?? '']);
+      return { file, held: false, how: 'warned', waitedMs: waited, release: once(() => unwarn(k)) };
     }
     if (saidAt === undefined || d.now() - saidAt >= UPDATE_LOCK.sayEveryMs) {
       deps.say(`Update lock (w7121): ${holderLine(read.holder)} is updating this daemon; waiting for it to end (${Math.round(waited / 1000)} s of at most ${Math.round(waitMs / 60_000)} min).`);

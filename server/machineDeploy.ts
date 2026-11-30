@@ -6,6 +6,7 @@ import path from 'node:path';
 import { run } from './proc.ts';
 import * as win from './machineDeployWin.ts';
 import { linuxControlScript } from './machineDeployLinux.ts';
+import * as lockRemote from './updateLockRemote.ts';
 import { platformNoun, type MachineGuardSettings, type MachinePlatform, type SandboxPoolSettings } from '../shared/types.ts';
 
 /**
@@ -352,6 +353,31 @@ async function deployMac(opts: DeployOptions): Promise<DeployResult> {
   checkDirs(opts.dirs, 'darwin', opts.host);
   const appDir = opts.dirs?.appDir;
 
+  // w7143: the machine's update lock, held from before app.new is built until the swap is done (server/updateLockRemote.ts).
+  step('taking the update lock');
+  const dir = appDir ? sq(appDir) : '"$HOME/.ff-factory"';
+  const lock = await lockRemote.holdLock(
+    {
+      cmd: 'ssh',
+      args: [...SSH, opts.host, 'bash', '-s'],
+      stdin: lockRemote.macHoldScript({ dir, node: p.node, flag: support.flag, what: lockWhat(opts), code: lockRemote.packCode(await lockRemote.lockCode(opts.root)) }),
+      keepOpen: true,
+      release: () => must(opts.host, 'letting go of the update lock', lockRemote.macReleaseScript(dir), 60_000),
+    },
+    step,
+  );
+  lockRemote.stopIfRefused(lock);
+  try {
+    return await macSteps(opts, { ...p, node: p.node }, support, repoPath, appDir, step);
+  } finally {
+    await lock.release();
+  }
+}
+
+/** What a deploy's lock says it is, for the holder line another updater prints while it waits. */
+const lockWhat = (opts: DeployOptions) => `the portal's deploy of ${opts.id} over ssh (server/machineDeploy.ts)`;
+
+async function macSteps(opts: DeployOptions, p: Probe & { node: string }, support: { flag: boolean }, repoPath: string, appDir: string | undefined, step: (what: string) => void): Promise<DeployResult> {
   step('copying code');
   await upload(opts.root, opts.host, appDir);
   const version = (await run('git', ['-C', opts.root, 'rev-parse', '--short', 'HEAD'])).stdout.trim() || 'unknown';
@@ -530,6 +556,28 @@ async function deployWindows(opts: DeployOptions): Promise<DeployResult> {
   checkDirs(opts.dirs, 'win32', opts.host);
   const appDir = opts.dirs?.appDir;
 
+  // w7143: the machine's update lock, held from before app.new is built until the swap is done (server/updateLockRemote.ts).
+  step('taking the update lock');
+  const [cmd, args] = win.scriptCommand(host);
+  const lock = await lockRemote.holdLock(
+    {
+      cmd,
+      args,
+      stdin: win.stdinOf(lockRemote.winHoldScript({ appDir, node: p.node, flag: support.flag, what: lockWhat(opts) }), lockRemote.packCode(await lockRemote.lockCode(opts.root))),
+      keepOpen: false,
+      release: () => mustPs(host, 'letting go of the update lock', lockRemote.winReleaseScript(appDir), { timeoutMs: 60_000 }),
+    },
+    step,
+  );
+  lockRemote.stopIfRefused(lock);
+  try {
+    return await winSteps(opts, host, { ...p, node: p.node }, support, repoPath, appDir, step);
+  } finally {
+    await lock.release();
+  }
+}
+
+async function winSteps(opts: DeployOptions, host: win.Target, p: WinProbe & { node: string }, support: { flag: boolean }, repoPath: string, appDir: string | undefined, step: (what: string) => void): Promise<DeployResult> {
   step('copying code');
   const name = opts.local ? await localBundle(opts.root) : await scpBundle(opts.root, opts.host);
   await mustPs(host, 'copying the code', win.uploadScript(appDir, name), { timeoutMs: 10 * 60_000 });

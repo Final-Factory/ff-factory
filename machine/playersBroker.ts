@@ -23,6 +23,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { RpcRefused, type Caller } from "./daemonRpc.ts";
 import { run } from "../server/proc.ts";
+import { parseStartTimes, startTimePids, startTimesQuery } from "./processStart.ts";
 import { PLAYER_CACHE_ENTRY } from "./playerCache.ts";
 import { isLightId } from "./lightFolders.ts";
 import { okSandboxId } from "./slotCaches.ts";
@@ -135,25 +136,12 @@ export const REUSE_SLACK_MS = 2000;
  * answers EPERM for those). Elsewhere: ps lstart. A pid that is gone, or whose time does not parse, is left out.
  */
 export async function processStartTimes(pids: number[], platform: NodeJS.Platform = process.platform): Promise<Map<number, number>> {
-  const out = new Map<number, number>();
-  const ok = [...new Set(pids)].filter((p) => Number.isInteger(p) && p > 0);
-  if (!ok.length) return out;
-  const r =
-    platform === "win32"
-      ? await run("powershell.exe", [
-          "-NoProfile",
-          "-Command",
-          `@(Get-CimInstance Win32_Process -Filter "${ok.map((p) => `ProcessId=${p}`).join(" OR ")}" -Property ProcessId,CreationDate) | ` +
-            `Where-Object { $_.CreationDate } | ForEach-Object { '{0} {1}' -f $_.ProcessId, ([DateTimeOffset]$_.CreationDate).ToUnixTimeMilliseconds() }`,
-        ], { timeoutMs: 30_000, probe: "player start times" })
-      : await run("ps", ["-o", "pid=,lstart=", "-p", ok.join(",")], { env: { ...process.env, LC_ALL: "C" }, timeoutMs: 30_000 });
-  for (const line of r.stdout.split(/\r?\n/)) {
-    const m = /^\s*(\d+)\s+(.+?)\s*$/.exec(line);
-    if (!m) continue;
-    const t = platform === "win32" ? Number(m[2]) : Date.parse(m[2]);
-    if (Number.isFinite(t) && t > 0) out.set(Number(m[1]), t);
-  }
-  return out;
+  const ok = startTimePids(pids);
+  if (!ok.length) return new Map();
+  // w7143: the query and its parsing are shared with the update lock (machine/processStart.ts); here it runs on the spawn thread.
+  const q = startTimesQuery(ok, platform);
+  const r = await run(q.cmd, q.args, { env: q.env, timeoutMs: 30_000, ...(platform === "win32" ? { probe: "player start times" } : {}) });
+  return parseStartTimes(r.stdout, platform);
 }
 
 /** The folder to mirror, where it lands under player/, and the entry to start (player_slots.py split_player). */

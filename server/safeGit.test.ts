@@ -89,6 +89,8 @@ const NOT_GIT: Record<string, string> = {
   'server/machineDeployWin.ts|cmd': 'powershell or ssh',
   'server/deadMounts.ts|cmd': 'umount',
   'scripts/worker/codeHeal.ts|cmd': 'powershell or bash (the link job and the installer heal, w7121)',
+  'server/updateLockRemote.ts|s.cmd': 'ssh, or PowerShell here (the update lock holder of the ssh deploy, w7143)',
+  'machine/processStart.ts|q.cmd': 'powershell or ps (process start times, w6549 and w7143)',
   'scripts/worker/linkJob.ts|process.execPath': 'node',
   "server/apfsPrivate.ts|o.python ?? '/usr/bin/python3'": 'python',
   'server/guard.ts|evidencePython(all': 'python (pr_evidence.py)',

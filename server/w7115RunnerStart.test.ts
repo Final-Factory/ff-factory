@@ -93,12 +93,6 @@ test('startFileText: the same bytes for any appDir; Windows CRLF ASCII without t
   }
 });
 
-test('pointerText: what a runner logon entry should run', () => {
-  assert.equal(pointerText('win32', FILE, 'V:\\ffw\\ffu-runners\\a'), `@start "" /min conhost.exe --headless cmd.exe /c call "${FILE}" "V:\\ffw\\ffu-runners\\a"\r\n`);
-  assert.equal(pointerText('linux', '/h/runner-start/start-runner.sh', '/h/r'), '/h/runner-start/start-runner.sh /h/r run.sh');
-  assert.equal(pointerText('darwin', '/h/runner-start/start-runner.sh', '/h/r'), '/h/runner-start/start-runner.sh /h/r runsvc.sh');
-});
-
 test('ensureStartFile: written once, same after, drift rewritten, atomic, chmod on POSIX only', () => {
   const f = fakeIo();
   assert.equal(ensureStartFile(LOTH, 'win32', f.io), 'written');
@@ -138,21 +132,28 @@ test('ensureStartFile: a failing write is reported, never thrown', () => {
   assert.equal(ensureStartFile(LOTH, 'win32', g.io), 'failed: boom');
 });
 
-test('classifyStart: standard, direct, none; Windows not case sensitive', () => {
-  assert.equal(classifyStart('win32', undefined, FILE), 'none');
-  assert.equal(classifyStart('win32', `@start "" /min conhost.exe --headless cmd.exe /c call "${FILE}" "V:\\ffw\\ffu-runners\\a"\r\n`, FILE), 'standard');
-  assert.equal(classifyStart('win32', `@start "" /min conhost.exe --headless cmd.exe /c ""${FILE.toLowerCase()}" "V:\\x""`, FILE), 'standard');
-  assert.equal(classifyStart('win32', '@start "" /d "V:\\ffw\\ffu-runners\\a" conhost.exe --headless cmd.exe /c "V:\\ffw\\ffu-runners\\a\\run.cmd"', FILE), 'direct');
+test('classifyStart: standard, stale, direct, none, many; Windows not case sensitive', () => {
+  const A1 = 'V:\\ffw\\ffu-runners\\a';
+  const e = (text: string) => ({ file: 'C:\\S\\a.cmd', text });
+  assert.equal(classifyStart('win32', undefined, FILE, A1), 'none');
+  assert.equal(classifyStart('win32', e(pointerText('win32', FILE, A1)), FILE, A1), 'standard');
+  // w7115's one-line wording names the start file: an older pointer, rewritten by enforce
+  assert.equal(classifyStart('win32', e(`@start "" /min conhost.exe --headless cmd.exe /c ""${FILE.toLowerCase()}" "${A1}""`), FILE, A1), 'stale');
+  assert.equal(classifyStart('win32', e(`@start "" /d "${A1}" conhost.exe --headless cmd.exe /c "${A1}\\run.cmd"`), FILE, A1), 'direct');
+  assert.equal(classifyStart('win32', { many: 2 }, FILE, A1), 'many');
   const sh = '/h/ffw/runner-start/start-runner.sh';
-  assert.equal(classifyStart('linux', `ExecStart=${sh} /h/r run.sh\n`, sh), 'standard');
-  assert.equal(classifyStart('linux', `ExecStart=/h/r/runsvc.sh\n`, sh), 'direct');
-  assert.equal(classifyStart('linux', `ExecStart=${sh.toUpperCase()}\n`, sh), 'direct', 'POSIX paths are case sensitive');
-  assert.equal(classifyStart('darwin', `<string>${sh}</string>`, sh), 'standard');
+  const u = (exec: string) => ({ file: '/u/a.service', text: `[Service]\nExecStart=${exec}\n` });
+  assert.equal(classifyStart('linux', u(`"${sh}" "/h/r" run.sh`), sh, '/h/r'), 'standard');
+  assert.equal(classifyStart('linux', u(`${sh} /h/r run.sh`), sh, '/h/r'), 'stale');
+  assert.equal(classifyStart('linux', u('/h/r/run.sh'), sh, '/h/r'), 'direct');
+  assert.equal(classifyStart('linux', u(`"${sh.toUpperCase()}" "/h/r" run.sh`), sh, '/h/r'), 'direct', 'POSIX paths are case sensitive');
 });
 
-test('runnerStartMode: off as written, anything else warn', () => {
+test('runnerStartMode: off and warn as written, unset or enforce is enforce, anything else warn (w7181 review)', () => {
   assert.equal(runnerStartMode('off'), 'off');
-  for (const v of [undefined, 'warn', 'enforce', 7, null]) assert.equal(runnerStartMode(v), 'warn');
+  assert.equal(runnerStartMode('warn'), 'warn');
+  for (const v of [undefined, 'enforce']) assert.equal(runnerStartMode(v), 'enforce');
+  for (const v of ['on', 7, null]) assert.equal(runnerStartMode(v), 'warn');
 });
 
 test('startupEntryText: the one .cmd that names the runner folder as a whole path; reads only', () => {
@@ -163,12 +164,11 @@ test('startupEntryText: the one .cmd that names the runner folder as a whole pat
     [`${dir}\\notes.txt`]: 'V:\\ffw\\ffu-runners\\a',
   };
   const io = { list: () => Object.keys(files).map((f) => f.slice(dir.length + 1)), read: (p: string) => files[p] };
-  assert.equal(startupEntryText('V:\\ffw\\ffu-runners\\a', dir, io), files[`${dir}\\other.cmd`]);
+  assert.deepEqual(startupEntryText('V:\\ffw\\ffu-runners\\a', dir, io), { file: `${dir}\\other.cmd`, text: files[`${dir}\\other.cmd`] });
   assert.equal(startupEntryText('V:\\ffw\\ffu-runners\\zz', dir, io), undefined);
   // two entries for one runner: neither is taken (runnerMove.ts's swap asks for exactly one too)
   files[`${dir}\\again.cmd`] = files[`${dir}\\other.cmd`]!;
   assert.deepEqual(startupEntryText('V:\\ffw\\ffu-runners\\a', dir, io), { many: 2 });
-  assert.equal(classifyStart('win32', { many: 2 }, FILE), 'many');
 });
 
 function make(over: { runners?: PlacedRunner[]; entries?: Record<string, StartEntry>; mode?: StartMode; files?: Record<string, string>; io?: Partial<StartIo>; owned?: (r: PlacedRunner) => boolean } = {}) {
@@ -190,29 +190,30 @@ function make(over: { runners?: PlacedRunner[]; entries?: Record<string, StartEn
 
 const A: PlacedRunner = { name: 'ffu-a', root: 'V:\\ffw\\ffu-runners\\ffu-a' };
 const B: PlacedRunner = { name: 'ffu-b', root: 'C:\\Users\\u\\ffu-b' };
-const STD = `@start "" /min conhost.exe --headless cmd.exe /c call "${FILE}" "${A.root}"\r\n`;
-const DIRECT = `@start "" /d "${B.root}" conhost.exe --headless cmd.exe /c "${B.root}\\run.cmd"`;
+const STD = { file: 'C:\\S\\ffu-a.cmd', text: pointerText('win32', FILE, A.root) };
+const DIRECT = { file: 'C:\\S\\ffu-b.cmd', text: `@start "" /d "${B.root}" conhost.exe --headless cmd.exe /c "${B.root}\\run.cmd"` };
+const flat = (t: string) => t.trimEnd().replace(/\r?\n/g, ' | ');
 
-test('RunnerStart: each line once, again when a class changes, writes only the start file', async () => {
+test('RunnerStart (warn): each line once, again when a class changes, writes only the start file', async () => {
   const t = make({ runners: [A, B, { name: 'ffu-c', root: 'V:\\ffw\\ffu-runners\\ffu-c' }], entries: { [A.root]: STD, [B.root]: DIRECT } });
   await t.rs.tick();
   assert.deepEqual(t.lines, [
     `runner start: wrote the standard start file ${FILE} (w7115)`,
     `runner start: ffu-a (${A.root}): starts through the standard file (w7115)`,
-    `runner start: ffu-b (${B.root}): its logon start runs it directly, not through ${FILE}; the standard entry would be: @start "" /min conhost.exe --headless cmd.exe /c call "${FILE}" "${B.root}" (w7115, warn: nothing changed)`,
-    `runner start: ffu-c (V:\\ffw\\ffu-runners\\ffu-c): no logon start entry found (w7115, warn: nothing changed)`,
+    `runner start: ffu-b (${B.root}): its logon entry ${DIRECT.file} runs it directly, not through ${FILE}; the standard entry would be: ${flat(pointerText('win32', FILE, B.root))} (w7181, runnerStart "warn": nothing changed)`,
+    `runner start: ffu-c (V:\\ffw\\ffu-runners\\ffu-c): no logon start entry found (w7115, nothing changed)`,
   ]);
   const n = t.lines.length;
   await t.rs.tick();
   assert.equal(t.lines.length, n, 'a second look says nothing new');
 
-  t.state.entries[B.root] = STD.replace(A.root, B.root);
+  t.state.entries[B.root] = { file: DIRECT.file, text: pointerText('win32', FILE, B.root) };
   await t.rs.tick();
   assert.deepEqual(t.lines.slice(n), [`runner start: ffu-b (${B.root}): starts through the standard file (w7115)`]);
 
   t.state.entries[B.root] = { many: 2 };
   await t.rs.tick();
-  assert.deepEqual(t.lines.slice(n + 1), [`runner start: ffu-b (${B.root}): 2 Startup files start it, not one (w7115, warn: nothing changed)`]);
+  assert.deepEqual(t.lines.slice(n + 1), [`runner start: ffu-b (${B.root}): 2 Startup files start it, not one (w7115, nothing changed)`]);
 
   // the only paths written or renamed are the start file and its .tmp
   for (const c of t.f.calls) assert.ok(c.includes('runner-start'), c);
@@ -224,7 +225,7 @@ test('RunnerStart: a write that fails is said once, and the runners are still lo
   await t.rs.tick();
   assert.deepEqual(t.lines, [
     `runner start: could not write the standard start file ${FILE}: EPERM (w7115)`,
-    `runner start: ffu-a (${A.root}): no logon start entry found (w7115, warn: nothing changed)`,
+    `runner start: ffu-a (${A.root}): no logon start entry found (w7115, nothing changed)`,
   ]);
 });
 
@@ -272,7 +273,7 @@ test('RunnerStart: only ffu runners this install owns are looked at; none owned,
   await t.rs.tick();
   assert.deepEqual(t.lines, [
     `runner start: wrote the standard start file ${FILE} (w7115)`,
-    `runner start: ffu-a (${A.root}): no logon start entry found (w7115, warn: nothing changed)`,
+    `runner start: ffu-a (${A.root}): no logon start entry found (w7115, nothing changed)`,
   ]);
   const none = make({ runners: [A, B], owned: () => false });
   await none.rs.tick();

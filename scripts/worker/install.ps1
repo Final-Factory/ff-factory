@@ -52,6 +52,11 @@
   machine_update store_lock does: on makes the main clone read-only to the Low integrity workers once every sandbox is a
   slot repo (held off until then), warn refuses nothing and logs each write the daemon did not make, off opens it again.
   Left out: the install keeps what it has.
+.PARAMETER UpdateLock
+  With -Update (w7121, docs/worker-install.md "The update lock"): set the update lock's mode in daemon.json (updateLock), as
+  ops_worker machine_update update_lock does: enforce refuses an update while another live updater holds the daemon's
+  update lock after its 15 min wait, changing nothing; warn waits the same and then goes on. Takes effect from the update
+  after this one. Left out: the install keeps what it has (warn if it has none).
 .PARAMETER SharedLock
   With -Update (w5615, docs/worker-root.md "Per-slot caches and the players broker"): set the shared-cache lock in
   daemon.json (sharedLock), as ops_worker machine_update shared_lock does: each sandbox gets its own copy-on-write clone of
@@ -198,6 +203,7 @@ param(
     [ValidateSet('on', 'off')][string]$WorkerFence,
     [ValidateSet('off', 'warn', 'enforce')][string]$WorkerCaps,
     [ValidateSet('off', 'warn', 'on')][string]$StoreLock,
+    [ValidateSet('warn', 'enforce')][string]$UpdateLock,
     [ValidateSet('off', 'warn', 'on')][string]$SharedLock,
     [ValidateSet('warn', 'on')][string]$HostRestage,
     [ValidateSet('off', 'warn', 'on')][string]$LongRuns,
@@ -384,6 +390,7 @@ if ($Update) {
     if ($WorkerFence) { $argv += @('--worker-fence', $WorkerFence) }
     if ($WorkerCaps) { $argv += @('--worker-caps', $WorkerCaps) }
     if ($StoreLock) { $argv += @('--store-lock', $StoreLock) }
+    if ($UpdateLock) { $argv += @('--update-lock', $UpdateLock) }
     if ($SharedLock) { $argv += @('--shared-lock', $SharedLock) }
     if ($HostRestage) { $argv += @('--host-restage', $HostRestage) }
     if ($LongRuns) { $argv += @('--long-runs', $LongRuns) }

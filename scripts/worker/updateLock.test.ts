@@ -8,7 +8,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { holderLine, linuxStartTicks, takeUpdateLock, UpdateLockRefused, updateLockFile, withUpdateLock, type LockHolder } from './updateLock.ts';
+import { holderLine, linuxStartTicks, takeUpdateLock, UpdateLockRefused, updateLockFile, updateLockModeOf, withUpdateLock, type LockHolder } from './updateLock.ts';
 
 const scratch = (name: string) => fs.mkdtempSync(path.join(process.env.TMPDIR ?? os.tmpdir(), `w7121-${name}-`));
 const quiet = () => undefined;
@@ -147,6 +147,7 @@ test('w7121: a lock file that does not parse is a creator mid-write until 30 s o
   const clock = { alive: () => true, startTimes: noStart, now: () => t, sleep: async (ms: number) => void (t += ms) };
   const fresh = await takeUpdateLock(F, 'me', { mode: 'warn', say: quiet, ...clock, waitMs: 10_000 });
   assert.equal(fresh.how, 'warned', 'a fresh unreadable lock is waited for');
+  fresh.release();
   const old = new Date(Date.now() - 60_000);
   fs.utimesSync(updateLockFile(F), old, old);
   t = Date.now();
@@ -252,6 +253,33 @@ test("w7121 review: after a warn, the same process's nested take goes on at once
   fs.rmSync(F, { recursive: true, force: true });
 });
 
+test('w7143: a holder that changed during the outer wait does not make the nested take wait a second 15 min', async () => {
+  const F = scratch('nested-warn-changed');
+  writeLock(F, { pid: 4242, nonce: 'first-holder' });
+  let t = 0;
+  const said: string[] = [];
+  const clock = { alive: () => true, startTimes: noStart, now: () => t, sleep: async (ms: number) => void (t += ms) };
+  const outer = await takeUpdateLock(F, 'the link update job', { mode: 'warn', say: quiet, ...clock });
+  assert.equal(outer.how, 'warned');
+  // Another updater has the lock by the time the installer's nested take looks.
+  writeLock(F, { pid: 4343, nonce: 'second-holder' });
+  const at = t;
+  const inner = await takeUpdateLock(F, "the installer's update", { mode: 'warn', say: (l) => said.push(l), ...clock });
+  assert.deepEqual([inner.how, inner.held, t - at], ['warned', false, 0]);
+  assert.match(said.join('\n'), /pid 4343.*holds it now; this update already waited its 15 min and goes on without it/);
+  inner.release();
+  outer.release();
+  // The lock gone by then: the nested take takes it as usual.
+  const outer2 = await takeUpdateLock(F, 'the link update job', { mode: 'warn', say: quiet, ...clock });
+  assert.equal(outer2.how, 'warned');
+  fs.rmSync(updateLockFile(F));
+  const inner2 = await takeUpdateLock(F, "the installer's update", { mode: 'warn', say: quiet, ...clock });
+  assert.deepEqual([inner2.how, inner2.held], ['took', true]);
+  inner2.release();
+  outer2.release();
+  fs.rmSync(F, { recursive: true, force: true });
+});
+
 test("w7121 review: on Linux the start in clock ticks decides, so a wall-clock step never breaks a live holder's lock", async () => {
   const F = scratch('ticks');
   // ps lstart moved by a 10 s clock step, the ticks unchanged: the holder, waited for.
@@ -283,5 +311,68 @@ test("w7121 review: a live holder's start time is read once per 30 s, not on eve
   assert.equal(w.how, 'warned');
   assert.ok(reads >= 4 && reads <= 5, `${reads} reads in 2 min of 2 s looks`);
   w.release();
+  fs.rmSync(F, { recursive: true, force: true });
+});
+
+test("w7121: the machine's mode is daemon.json's updateLock: enforce only when it says exactly enforce, warn for anything else", () => {
+  const F = scratch('mode');
+  const daemonJson = path.join(F, 'daemon.json');
+  assert.equal(updateLockModeOf(F), 'warn', 'no daemon.json');
+  assert.equal(updateLockModeOf(path.join(F, 'nope')), 'warn', 'no daemon folder');
+  for (const [text, want] of [
+    ['{"updateLock":"enforce"}', 'enforce'],
+    ['{"updateLock":"warn"}', 'warn'],
+    ['{"id":"beast"}', 'warn'],
+    ['{"updateLock":"ENFORCE"}', 'warn'],
+    ['{"updateLock":true}', 'warn'],
+    ['{"updateLock":null}', 'warn'],
+    ['null', 'warn'],
+    ['[]', 'warn'],
+    ['{"updateLock":"enforce"', 'warn'],
+    ['not json at all', 'warn'],
+    ['', 'warn'],
+  ] as const) {
+    fs.writeFileSync(daemonJson, text);
+    assert.equal(updateLockModeOf(F), want, text);
+  }
+  fs.rmSync(daemonJson);
+  fs.mkdirSync(daemonJson);
+  assert.equal(updateLockModeOf(F), 'warn', 'a daemon.json that cannot be read');
+  fs.rmSync(F, { recursive: true, force: true });
+});
+
+test("w7121: a taker that uses the machine's mode is refused under enforce and leaves the live holder's lock; warn goes on", async () => {
+  const F = scratch('machine-mode');
+  // A live holder that is not this take: this process's pid under a nonce this process never made.
+  writeLock(F, { pid: process.pid, what: 'a hand-run installer', nonce: 'foreign-live' });
+  const fast = { say: quiet, startTimes: noStart, waitMs: 40, pollMs: 5 };
+  fs.writeFileSync(path.join(F, 'daemon.json'), '{"updateLock":"enforce"}');
+  await assert.rejects(takeUpdateLock(F, 'the link update job', { ...fast, mode: updateLockModeOf(F) }), (e: unknown) => {
+    assert.ok(e instanceof UpdateLockRefused);
+    assert.match(e.message, /^Not updating: another update holds this daemon's update lock .*a hand-run installer \(pid \d+ on test.*Nothing was changed/);
+    assert.equal(e.holder?.nonce, 'foreign-live');
+    return true;
+  });
+  assert.match(fs.readFileSync(updateLockFile(F), 'utf8'), /"nonce":"foreign-live"/, "the holder's lock file is left as it was");
+  // The same machine with its setting gone: warn, the take goes on without the lock and the holder's file stays.
+  fs.rmSync(path.join(F, 'daemon.json'));
+  const w = await takeUpdateLock(F, 'the link update job', { ...fast, mode: updateLockModeOf(F) });
+  assert.equal(w.how, 'warned');
+  assert.equal(w.held, false);
+  w.release();
+  assert.match(fs.readFileSync(updateLockFile(F), 'utf8'), /"nonce":"foreign-live"/);
+  fs.rmSync(F, { recursive: true, force: true });
+});
+
+test('w7121: enforce still breaks a stale lock, so a crashed updater never locks a machine out', async () => {
+  const F = scratch('machine-stale');
+  fs.writeFileSync(path.join(F, 'daemon.json'), '{"updateLock":"enforce"}');
+  writeLock(F, { pid: 424242, nonce: 'dead' });
+  const lines: string[] = [];
+  const l = await takeUpdateLock(F, 'me', { say: (x) => lines.push(x), mode: updateLockModeOf(F), alive: (p) => p !== 424242, startTimes: noStart, waitMs: 40, pollMs: 5 });
+  assert.equal(l.how, 'broke');
+  assert.equal(l.held, true);
+  l.release();
+  assert.ok(!fs.existsSync(updateLockFile(F)));
   fs.rmSync(F, { recursive: true, force: true });
 });

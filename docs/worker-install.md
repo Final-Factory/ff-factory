@@ -618,12 +618,36 @@ without its `machine/` code, the supervisor died on "Cannot find module ...\app\
 which `install.ps1` and `install.sh` run, and the link update job around its update and put-back) takes the daemon folder's
 update lock, `<daemon>/update.lock` (`scripts/worker/updateLock.ts`): an exclusive create holding the holder's pid, its
 start time and what it is. A second updater waits for the first, saying who holds it once a minute, up to 15 min. A lock
-whose process is gone, or whose pid is now another process (its start time differs), is broken. **Warn today**: past the
-15 min an update says "would be refused under enforce" and goes on without the lock, as every update did before; enforce
-(refused, nothing changed) is a separate change and needs lothsahn's go. And an `app` with no good code (no
+whose process is gone, or whose pid is now another process (its start time differs), is broken. **Warn unless the machine
+is set to enforce** ([below](#the-update-locks-mode-is-per-machine-w7121)): past the 15 min an update says "would be
+refused under enforce" and goes on without the lock, as every update did before. And an `app` with no good code (no
 `machine/daemon.ts` or `VERSION`) while `app.old` has it is put back by itself (`scripts/worker/codeHeal.ts`): the
 installer's update does it first and again after a swap that failed, the link job's put-back does it whatever commit
 `app.old` is, and a job that finds another update's good code online reports that instead of "needs a person".
+
+<a id="the-update-locks-mode-is-per-machine-w7121"></a>**The update lock's mode is per machine** (w7121). It is daemon.json's
+`updateLock`, `warn` or `enforce`; unset is warn, so no machine changes until it is set. Set it with `ops_worker
+machine_update update_lock warn|enforce` (the installer's `--update-lock`, `-UpdateLock` on Windows). Under enforce, an
+update that finds a live updater holding the lock after the 15 min wait is refused and changes nothing. A stale lock (dead
+pid, or a pid with another start time) is still broken, so a crashed updater never locks a machine out and nobody needs to
+be at it. The link job's put-back after a failed update stays ungated. The mode is read from daemon.json before the update
+writes its own, so a switch takes effect from the update after the one that sets it. The portal's ssh deploy reads the
+same setting on the machine (`updateLockHold.ts`): under enforce its holder answers `FFLOCK refused` and the deploy stops
+before it copies anything (`stopIfRefused`); a holder that cannot run at all is still gone past with a warning. Switching any
+machine to enforce needs lothsahn's go, LothDesktop first.
+
+**The portal's ssh deploy takes the same lock** (w7143). `server/machineDeploy.ts deploy` (add a machine, or redeploy one,
+on a Mac or a Windows PC) builds `app.new` and swaps it in too, so it holds `<daemon>/update.lock` from before it copies the
+code until the swap is done. The lock is taken on the machine itself, by `scripts/worker/updateLockHold.ts`, which the
+deploy ships with the lock's code into `<daemon>/update-lock-code` and runs in a session of its own for the deploy's length
+(`server/updateLockRemote.ts`). Warn, as above: it waits up to 15 min for another updater, then goes on and says so in the
+deploy's steps; a holder that cannot run (no node, a session that fails) is also gone past with a warning. It lets go when
+the deploy writes `<daemon>/update-lock.release`, and with nobody at the machine when the portal dies mid-deploy (the session
+ends: a Mac's holder gets SIGHUP and its stdin closes) or, where a session's end does not reach it, 40 min after it took the
+lock. Linux PCs are never deployed over ssh (`deploy` sends them to `install.sh`), so the installer's own take covers them.
+The link job's put-back (`linkJob.ts putBack`, its rollback when the portal does not see the update through) still swaps `app.old` back
+after a warn, without the lock: it is the recovery for a machine nobody is at, and skipping it there would leave the failed
+daemon in place.
 
 **To update a worker, run its update** (w613). It is one command. It asks nothing, so it runs the same at the machine and
 over ssh (the orchestration worker's path, [ops-worker.md](ops-worker.md)). It is as safe to re-run as the install:
@@ -1358,7 +1382,7 @@ instead of the D: space for disk. And then cap the vdisk file at 275GB".
 |---|---|
 | `devdrive.vhdx` | the drive itself: a file cannot hold the volume it is the file of |
 | `devdrive.json` | its letter, read by the boot mount (`ffsb-helper-mount`, SYSTEM, 30 s after boot) before the drive is attached |
-| `daemon\` and `secrets\` | the daemon (its code, `daemon.json`, logs, `run-daemon.ps1`, the agent hosts' and the pool's records) and the machine credential. The daemon is what remounts the drive (its host guard runs `ffsb-helper-mount`), so it must not run from it: a dropped `V:` would take the daemon, its agent hosts and its logs with it, and nothing would remount it until the next logon. The `FFFactoryDaemon` task names `D:\work\ffw\daemon\run-daemon.ps1` directly, so it also starts at a logon that comes before the boot mount. BEAST keeps the same three in `C:\ffw-anchor` for the same reason ([worker-root.md](worker-root.md) 2.2); here `daemon.json` names them, with no junctions (`worker.ts` `layoutOf(root, anchor)`) |
+| `daemon\` and `secrets\` | the daemon (its code, `daemon.json`, logs, `run-daemon.ps1`, the agent hosts' and the pool's records) and the machine credential. The daemon is what remounts the drive (its host guard runs `ffsb-helper-mount`), so it must not run from it: a dropped `V:` would take the daemon, its agent hosts and its logs with it, and nothing would remount it until the next logon. The `FFFactoryDaemon` task names `D:\work\ffw\daemon\run-daemon.ps1` directly, so it also starts at a logon that comes before the boot mount. BEAST was planned to keep the same three in `C:\ffw-anchor` ([worker-root.md](worker-root.md) 2.2), but its install made no anchor: its daemon is in `F:\ffw` (measured, w7178). Here `daemon.json` names them, with no junctions (`worker.ts` `layoutOf(root, anchor)`) |
 | `moved.json` | where the root is: `worker.ts update --root D:\work\ffw` and `install.ps1 -Update -Root D:\work\ffw` follow it |
 
 The helper scripts the boot mount runs stay in `%ProgramData%\ffsb-helpers`. A changed letter is followed: the boot mount

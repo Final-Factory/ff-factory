@@ -6,10 +6,12 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
-import { READ_LOG_LINES_A_DAY, READ_LOG_PROTOCOL, READ_LOG_SESSION, READ_LOG_TASK, ReadLog, folderOf, helperEnv, readAllowWin, readLogModeOf } from '../machine/readLog.ts';
+import { createInterface as readlineOf } from 'node:readline';
+import { READ_LOG_LINES_A_DAY, READ_LOG_PROTOCOL, READ_LOG_SESSION, READ_LOG_TASK, LINUX_READ_LOG_UNIT, ReadLog, folderOf, helperEnv, readAllowLinux, readAllowWin, readLogModeOf, socketDirProblem } from '../machine/readLog.ts';
 import { csHelper } from '../machine/workerCaps.ts';
 
 const ENV = { SystemRoot: 'C:\\Windows', ProgramFiles: 'C:\\Program Files', 'ProgramFiles(x86)': 'C:\\Program Files (x86)', ProgramData: 'C:\\ProgramData' };
@@ -121,7 +123,7 @@ test('w6599: a helper that cannot start is logged and tried again later; off and
   r.stop();
 
   let spawned = 0;
-  for (const o of [{ mode: 'off' as const, platform: 'win32' as const }, { mode: 'warn' as const, platform: 'linux' as const }]) {
+  for (const o of [{ mode: 'off' as const, platform: 'win32' as const }, { mode: 'off' as const, platform: 'linux' as const }, { mode: 'off' as const, platform: 'darwin' as const }, { mode: 'warn' as const, platform: 'freebsd' as const }]) {
     const q = new ReadLog({ appDir, root: 'F:\\ffw', ...o, env: ENV, hosts: () => [], log: () => undefined, helper: () => undefined, start: () => (spawned++, f.child) });
     assert.equal(q.enabled, false);
     q.start();
@@ -384,4 +386,163 @@ test('w6599: the elevated helper\'s --serve relays the real helper over its pipe
     spawnSync(exe, [session, 'stop'], { windowsHide: true, timeout: 30_000, stdio: 'ignore' });
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+// ---- Linux (w7025): machine/linuxReadLog.py, the root unit's socket ----------------------------------------------------
+
+test('w7025: the Linux allowlist gives each entry its reason; the home folder, /tmp, /run/user and /dev/shm are not on it; / and the folders above the root are exact', () => {
+  const a = readAllowLinux('/home/ben/ffw');
+  for (const e of a) assert.ok(e.why.length > 20, `${e.path} has a reason`);
+  const folders = a.filter((e) => !e.exact).map((e) => e.path);
+  assert.ok(folders.includes('/home/ben/ffw') && folders.includes('/usr') && folders.includes('/etc'));
+  for (const p of ['/home', '/home/ben', '/tmp', '/run', '/run/user', '/dev/shm', '/var', '/root']) assert.ok(!folders.includes(p), `${p} is not an allowed folder`);
+  assert.deepEqual(a.filter((e) => e.exact).map((e) => e.path).sort(), ['/', '/home', '/home/ben']);
+  assert.equal(folderOf('/home/ben/.ssh/id_ed25519'), '/home/ben/.ssh');
+  assert.equal(folderOf('/tmp/x'), '/tmp/x');
+});
+
+test('w7025: the socket is trusted only in folders root owns and nobody else writes, all the way up, none a link', () => {
+  const st = (uid: number, mode: number, dir = true) => ({ uid, mode, isDirectory: () => dir }) as fs.Stats;
+  const fsOf = (m: Record<string, fs.Stats>) => (p: string) => {
+    const v = m[p];
+    if (!v) throw Object.assign(new Error('gone'), { code: 'ENOENT' });
+    return v;
+  };
+  const ok = { '/': st(0, 0o40755), '/run': st(0, 0o40755), '/run/ffw-readlog': st(0, 0o40755) };
+  assert.equal(socketDirProblem('/run/ffw-readlog/readlog.sock', fsOf(ok)), undefined);
+  assert.match(socketDirProblem('/run/ffw-readlog/readlog.sock', fsOf({ ...ok, '/run/ffw-readlog': st(1000, 0o40755) }))!, /not root's/);
+  assert.match(socketDirProblem('/run/ffw-readlog/readlog.sock', fsOf({ ...ok, '/run/ffw-readlog': st(0, 0o40777) }))!, /writable by others/);
+  assert.match(socketDirProblem('/run/ffw-readlog/readlog.sock', fsOf({ ...ok, '/run': st(0, 0o41777) }))!, /\/run is writable/);
+  assert.match(socketDirProblem('/run/ffw-readlog/readlog.sock', fsOf({ ...ok, '/run/ffw-readlog': st(0, 0o120777, false) }))!, /not a folder/);
+  assert.match(socketDirProblem('/run/ffw-readlog/readlog.sock', fsOf({ '/': ok['/'], '/run': ok['/run'] }))!, /not there \(ENOENT\)/);
+});
+
+/** A fake root helper on a unix socket in a temp folder: says hello (or refused), records what the daemon sends. */
+async function fakeUnit(t: { after: (f: () => void) => void }, first: object = { event: 'hello', protocol: READ_LOG_PROTOCOL }) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rlsock-'));
+  const sock = path.join(dir, 's');
+  const sent: string[] = [];
+  const conns: net.Socket[] = [];
+  const server = net.createServer((c) => {
+    conns.push(c);
+    c.on('data', (b) => sent.push(...b.toString().split('\n').filter(Boolean)));
+    c.on('error', () => undefined);
+    c.write(`${JSON.stringify(first)}\n`);
+  });
+  await new Promise<void>((r) => server.listen({ path: sock }, r));
+  t.after(() => {
+    for (const c of conns) c.destroy();
+    server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const say = (o: object) => conns.at(-1)!.write(`${JSON.stringify(o)}\n`);
+  return { sock, sent, conns, say };
+}
+
+test('w7025: on Linux the daemon speaks to the root unit over its socket: the allowlist, the hosts, each read to the day\'s file and daemon.log', { skip: process.platform === 'win32' }, async (t) => {
+  const u = await fakeUnit(t);
+  const appDir = fs.mkdtempSync(path.join(os.tmpdir(), 'readlog-'));
+  t.after(() => fs.rmSync(appDir, { recursive: true, force: true }));
+  const lines: string[] = [];
+  const r = new ReadLog({
+    appDir, root: '/home/ben/ffw', mode: 'warn', platform: 'linux', hosts: () => [{ session: 'sess-1', pid: 100, startedAt: 1000, sandbox: 'agent1' }],
+    log: (l) => lines.push(l), now: () => new Date('2026-11-29T12:00:00Z'), socket: u.sock, socketProblem: () => undefined,
+  });
+  t.after(() => r.stop());
+  assert.equal(r.enabled, true);
+  r.start();
+  await flush();
+  assert.ok(u.sent.includes('allow /usr') && u.sent.includes('exact /') && u.sent.includes('work /home/ben/ffw'), u.sent.join('\n'));
+  assert.equal(u.sent.at(-1), 'roots 100:1000');
+  u.say({ event: 'ready' });
+  u.say({ event: 'read', root: 100, rootAt: 1000, pid: 101, image: '/usr/bin/cat', path: '/home/ben/.ssh/id_ed25519' });
+  await flush();
+  assert.ok(lines.some((l) => l.includes(`running (the root helper, ${LINUX_READ_LOG_UNIT})`)), lines.join('\n'));
+  assert.ok(lines.includes('read log: sess-1 (agent1): cat read /home/ben/.ssh/id_ed25519, outside the work folder and not on the allowlist (warn only: nothing was refused)'), lines.join('\n'));
+  const file = JSON.parse(fs.readFileSync(path.join(appDir, 'logs', 'read-log-2026-11-29.jsonl'), 'utf8').trim());
+  assert.deepEqual(file, { t: '2026-11-29T12:00:00.000Z', session: 'sess-1', sandbox: 'agent1', pid: 101, image: '/usr/bin/cat', path: '/home/ben/.ssh/id_ed25519' });
+  // the unit restarted (an update): tried again in a minute
+  u.conns.at(-1)!.destroy();
+  await flush();
+  assert.ok(lines.includes(`read log: off for now, ${LINUX_READ_LOG_UNIT} closed its socket; tried again in a minute (warn only: nothing is refused either way)`), lines.join('\n'));
+  // w7106 L1: and loudly, since the helper never hands its socket to another client
+  assert.ok(lines.includes(`read log: WARNING: ${LINUX_READ_LOG_UNIT} closed its socket while it ran (the unit stopped or restarted; journalctl -u ${LINUX_READ_LOG_UNIT} says why)`), lines.join('\n'));
+});
+
+test('w7025: no unit, an untrusted socket folder, a refusal or another protocol: the read log is off for an hour and says why; there is no own child', { skip: process.platform === 'win32' }, async (t) => {
+  const appDir = fs.mkdtempSync(path.join(os.tmpdir(), 'readlog-'));
+  t.after(() => fs.rmSync(appDir, { recursive: true, force: true }));
+  const run = async (o: { socket: string; socketProblem?: () => string | undefined }) => {
+    const lines: string[] = [];
+    const r = new ReadLog({ appDir, root: '/home/ben/ffw', mode: 'warn', platform: 'linux', hosts: () => [], log: (l) => lines.push(l), socketProblem: () => undefined, ...o });
+    r.start();
+    await flush();
+    await flush();
+    r.stop();
+    return lines.join('\n');
+  };
+  assert.match(await run({ socket: path.join(appDir, 'none.sock') }), /ffw-readlog\.service is not serving \(ENOENT\).*tried again in an hour/);
+  assert.match(await run({ socket: '/x', socketProblem: () => '/run/ffw-readlog is not root\'s (uid 1000)' }), /not serving \(\/run\/ffw-readlog is not root's \(uid 1000\)\)/);
+  const refused = await fakeUnit(t, { event: 'refused' });
+  assert.match(await run({ socket: refused.sock }), /refused this daemon.*tried again in an hour/);
+  // w7106 L1: another client of the daemon's unit holds it: asked again in a minute, with a warning
+  const busy = await fakeUnit(t, { event: 'refused', why: 'busy' });
+  assert.match(await run({ socket: busy.sock }), /is serving another client of this account \(WARNING: .*tried again in a minute/);
+  const other = await fakeUnit(t, { event: 'hello', protocol: 99 });
+  assert.match(await run({ socket: other.sock }), /speaks protocol 99, this daemon 1/);
+});
+
+test('w7025: linuxReadLog.py\'s pid rules, peer check and record parser, against made-up tables (no root needed)', { skip: process.platform === 'win32' }, () => {
+  const r = spawnSync('python3', ['-I', '-S', '-B', path.join(import.meta.dirname, '..', 'machine', 'linuxReadLog.py'), '--selftest'], { encoding: 'utf8', timeout: 60_000 });
+  assert.equal(r.status, 0, `${r.stdout}\n${r.stderr}`);
+  assert.deepEqual(JSON.parse(r.stdout.trim()), { event: 'selftest', failed: [] });
+});
+
+// The real helper as root (fanotify needs CAP_SYS_ADMIN): CI's Linux job sets FF_READLOG_ROOT_TEST=1, where sudo needs no
+// password; anywhere else it is skipped (a worker elevates nothing).
+test('w7025: the real Linux helper, as root, reports a file a host\'s child opens outside the allowlist, and nothing on it', { skip: process.platform !== 'linux' || process.env.FF_READLOG_ROOT_TEST !== '1' }, async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rlroot-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const outside = path.join(dir, 'outside');
+  const work = path.join(dir, 'work');
+  fs.mkdirSync(outside);
+  fs.mkdirSync(work);
+  fs.writeFileSync(path.join(outside, 'secret.txt'), 'not read by the helper');
+  fs.writeFileSync(path.join(work, 'mine.txt'), 'x');
+  const helper = spawn('sudo', ['-n', '/usr/bin/python3', '-I', '-S', '-B', path.join(import.meta.dirname, '..', 'machine', 'linuxReadLog.py'), '--stdio', '--uid', String(process.getuid!())], { stdio: ['pipe', 'pipe', 'inherit'] });
+  t.after(() => helper.stdin.end());
+  const got: Record<string, unknown>[] = [];
+  readlineOf(helper.stdout).on('line', (l) => got.push(JSON.parse(l)));
+  const until = async (f: () => boolean, what: string) => {
+    for (let i = 0; i < 200 && !f(); i++) await new Promise((r) => setTimeout(r, 50));
+    assert.ok(f(), `${what}: ${JSON.stringify(got)}`);
+  };
+  await until(() => got.some((m) => m.event === 'ready'), 'ready');
+  for (const a of readAllowLinux(work)) helper.stdin.write(`${a.exact ? 'exact' : 'allow'} ${a.path}\n`);
+  helper.stdin.write(`work ${work}\n`);
+  // the host: a shell that waits for its go, then runs a short cat of each file
+  const host = spawn('sh', ['-c', `read go; cat "${outside}/secret.txt" "${work}/mine.txt" >/dev/null; sleep 1`], { stdio: ['pipe', 'ignore', 'inherit'] });
+  t.after(() => host.kill());
+  const stat = fs.readFileSync(`/proc/${host.pid}/stat`, 'utf8');
+  const ticks = Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19]);
+  const btime = Number(/^btime (\d+)$/m.exec(fs.readFileSync('/proc/stat', 'utf8'))![1]);
+  const clk = Number(spawnSync('getconf', ['CLK_TCK'], { encoding: 'utf8' }).stdout.trim() || 100);
+  const startedAt = btime * 1000 + Math.floor((ticks * 1000) / clk);
+  helper.stdin.write(`roots ${host.pid}:${startedAt}\n`);
+  await new Promise((r) => setTimeout(r, 300));
+  host.stdin!.write('go\n');
+  const sawRead = () => got.some((m) => m.event === 'read' && m.path === `${outside}/secret.txt`);
+  for (let i = 0; i < 100 && !sawRead(); i++) await new Promise((r) => setTimeout(r, 50));
+  if (!sawRead()) {
+    // where it stopped: the helper's counts so far (file opens seen, the followed ones, those with no path, roots, marks)
+    helper.stdin.write('stat\n');
+    await until(() => got.some((m) => m.event === 'stat'), 'the stat line');
+  }
+  assert.ok(sawRead(), `the outside read: ${JSON.stringify(got)}`);
+  const read = got.find((m) => m.event === 'read' && m.path === `${outside}/secret.txt`)!;
+  assert.equal(read.root, host.pid);
+  assert.equal(read.rootAt, startedAt);
+  assert.match(String(read.image), /\/cat$/);
+  assert.ok(!got.some((m) => m.event === 'read' && String(m.path).startsWith(work)), 'the work folder is not reported');
+  assert.ok(!got.some((m) => m.event === 'root-refused'), JSON.stringify(got));
 });
