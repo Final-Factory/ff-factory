@@ -552,7 +552,12 @@ function freshJobRig(opts: { slowStepMs?: number } = {}) {
     now: () => st.clock,
   });
   const h = () => sessions.get(OPS_ID);
-  const settle = () => new Promise((r) => setTimeout(r, 300));
+  // w7156: the turn a send started has ended, not just 300 ms passed. On a loaded Windows CI runner a 300 ms sleep alone
+  // left the fake turn still running, and w5508's next plain send was refused as "busy with your open job" (run 46331055107).
+  const settle = async () => {
+    await new Promise((r) => setTimeout(r, 300));
+    for (const end = Date.now() + 15_000; h() && isMidTurn(h().info) && Date.now() < end; ) await new Promise((r) => setTimeout(r, 20));
+  };
   const newJobLines = () => store.readTranscript(OPS_ID, 200).filter((e) => e.kind === 'system' && /A new job from .*: a fresh conversation/.test(e.text)).length;
   return { ops, sessions, store, st, h, settle, newJobLines };
 }
