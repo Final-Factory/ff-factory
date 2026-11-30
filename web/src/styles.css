@@ -1462,7 +1462,8 @@ select.input {
 
 .orch-name,
 .page-title,
-.sb-head-top h2.pane-title {
+.sb-head-top h2.pane-title,
+.wp-title h2.pane-title {
   font-weight: 650;
   font-size: var(--fs-lg);
   white-space: nowrap;
