@@ -19,7 +19,7 @@ test('w7269: the Windows start file checks for a live listener before it starts,
   const check = lines.findIndex((l) => l.startsWith('powershell.exe -NoProfile -NonInteractive -Command "'));
   const start = lines.findIndex((l) => l.startsWith('start "" /d "%~1"'));
   assert.ok(check > 0 && start > check, 'the check runs before the start');
-  assert.ok(lines.slice(check, start).includes('if "%ffw_check%"=="1" exit /b 0'), 'only exit code 1 (a listener runs) skips');
+  assert.ok(lines.slice(check, start).includes('if "%ffw_check%"=="7" exit /b 0'), 'only exit code 7 (a listener runs) skips: powershell.exe exits 1 by itself on a parse error');
   for (const v of ['FFW_ROOT', 'FFW_LOG', 'ffw_check']) assert.ok(lines.slice(check, start).includes(`set "${v}="`), `${v} stays out of the runner's environment`);
   assert.match(WIN_CHECK, /Get-Process -Name Runner\.Listener,Runner\.Worker/);
   assert.match(WIN_CHECK, /\} catch \{ exit 2 \}$/, 'an error is not a yes');
@@ -48,9 +48,9 @@ test('w7269 (real sh): the POSIX start file skips a runner whose listener runs a
   fs.mkdirSync(path.join(root, 'bin'), { recursive: true });
   const marker = path.join(root, 'started.txt');
   fs.writeFileSync(path.join(root, 'run.sh'), `#!/bin/sh\necho started > "${marker}"\n`, { mode: 0o755 });
-  const sleep = ['/bin/sleep', '/usr/bin/sleep'].find((p) => fs.existsSync(p))!;
+  // A copy of node, not of sleep: uutils' multi-call sleep (Ubuntu 26.04) refuses to run under another name.
   const listener = path.join(root, 'bin', 'Runner.Listener');
-  fs.copyFileSync(sleep, listener);
+  fs.copyFileSync(process.execPath, listener);
   fs.chmodSync(listener, 0o755);
   const startDir = path.join(dir, 'runner-start');
   fs.mkdirSync(startDir);
@@ -58,7 +58,7 @@ test('w7269 (real sh): the POSIX start file skips a runner whose listener runs a
   fs.writeFileSync(file, startFileText('linux'), { mode: 0o755 });
   const log = path.join(startDir, 'start-runner.log');
 
-  const p = spawn(listener, ['60'], { stdio: 'ignore' });
+  const p = spawn(listener, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore' });
   t.after(() => p.kill());
   await new Promise((r) => setTimeout(r, 300));
   execFileSync(file, [root, 'run.sh'], { stdio: 'ignore' });

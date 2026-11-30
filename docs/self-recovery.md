@@ -558,7 +558,7 @@ working on it. Tests: `server/w7115RunnerStart.test.ts`, `server/w7181RunnerStar
 `pgrep -f "<folder>/bin/Runner.(Listener|Worker)"`). If one runs, it exits without starting anything; else it starts the
 runner. Either way it appends one line to `start-runner.log` beside the start file:
 `<time> skip <folder>: its runner already runs (pid 15980), not started again (w7269)` or
-`<time> start <folder>: no listener of it runs (w7269)`. On Windows only a clear yes skips: a check that fails (exit 2,
+`<time> start <folder>: no listener of it runs (w7269)`. On Windows only a clear yes (exit 7, a code powershell.exe never gives by itself) skips: a check that fails (exit 2,
 PowerShell missing) logs `the listener check answered <n>, so it starts anyway` and starts, so the check can never lock a
 runner out. The daemon's own restart script (`hostGuard.ts` `runnerRestartScript`, used by the host guard, the temp-folder
 fix of w5999 and the CI hold of `loadRunners.ts`) makes the same check first and answers `not started: its runner already
