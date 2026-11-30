@@ -391,6 +391,21 @@ test('w1918: root.json gone with a reset drive: the daemon puts it back from its
   assert.match(n.mm.linkProblem('mx') ?? '', /mx's daemon .*is connected but did not offer updates over its link .*root\.json was missing or unreadable .*Not sent over ssh/);
 });
 
+test('w7159: a connected daemon whose hello has not come yet is told to ask again, not that its root.json is missing; one whose hello offered no update still is', async (t) => {
+  // Its hello offered no update (no root.json, no spare copy): the root.json text, as in w1918.
+  const n = await setup(t, { record: 'none' });
+  await until('online, its hello read', () => n.mm.hasHello('mx'));
+  assert.equal(n.mm.canLink('mx'), false);
+  assert.match(n.mm.linkProblem('mx') ?? '', /root\.json was missing or unreadable/);
+  // The window between a reconnect and its hello (15-20 s while the daemon runs its probes): connected, no hello held.
+  const s = await setup(t, { record: 'spare' });
+  await until('online, updates offered', () => s.mm.canLink('mx'));
+  (s.mm as unknown as { hellos: Map<string, unknown> }).hellos.delete('mx');
+  assert.equal(s.mm.isOnline('mx'), true);
+  assert.equal(s.mm.canLink('mx'), false);
+  assert.equal(s.mm.linkProblem('mx'), "mx's daemon has connected but not said hello yet; ask again in a minute");
+});
+
 test('w4672: a daemon that connected with its Dev Drive detached offers updates over its link once the drive is back, without a reconnect', async (t) => {
   const s = await setup(t, { record: 'spare', detached: true });
   await until('online, its hello read', () => s.mm.hasHello('mx'));
