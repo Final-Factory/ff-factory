@@ -78,7 +78,7 @@ export interface MoveRescueCheckout {
   others?: { name: string; sha: string }[];
   /** How many more there were than the rescue takes (machine/moveRescue.ts MAX_OTHER_TIPS). */
   othersLeftOut?: number;
-  /** w7160: branches and stashes origin lacks that are an earlier worker's (a game sandbox's, from before this one's switch). */
+  /** w7160: branches and stashes origin lacks that are an earlier worker's (a game sandbox's, from before this one was placed there). */
   othersEarlier?: number;
   /** w7160: why its other branches and stashes were not read; HEAD's own work is still saved. */
   othersError?: string;

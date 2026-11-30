@@ -451,6 +451,61 @@ test('w7160 (the w7163 review, P2): the daemon keeps when a session was first pl
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+test('w7160 (the w7165 review, P2 and P3): a resume in another sandbox and back keeps the first placement, the first form of the file still reads, and a write that fails leaves no temp file', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'placements-'));
+  const t0 = Date.UTC(2026, 10, 29, 12);
+  assert.equal(notePlacement(dir, 's1', 'A', t0), true);
+  assert.equal(notePlacement(dir, 's1', 'B', t0 + 600_000), true);
+  assert.equal(notePlacement(dir, 's1', 'A', t0 + 1_200_000), false);
+  assert.equal(placedAt(dir, 's1', 'A'), t0 / 1000);
+  assert.equal(placedAt(dir, 's1', 'B'), t0 / 1000 + 600);
+  // The first form of the file (one { sandbox, at } per session) reads as that one sandbox.
+  fs.writeFileSync(path.join(dir, PLACEMENTS_FILE), JSON.stringify({ old: { sandbox: 'C', at: t0 / 1000 } }));
+  assert.equal(placedAt(dir, 'old', 'C'), t0 / 1000);
+  assert.equal(notePlacement(dir, 'old', 'C', t0 + 60_000), false);
+  // A rename that cannot land (the file's place is a folder here; on Windows, a file another process holds open).
+  const held = fs.mkdtempSync(path.join(os.tmpdir(), 'placements-held-'));
+  fs.mkdirSync(path.join(held, PLACEMENTS_FILE, 'x'), { recursive: true });
+  assert.equal(notePlacement(held, 's1', 'A', t0), false);
+  assert.deepEqual(fs.readdirSync(held), [PLACEMENTS_FILE]);
+  fs.rmSync(held, { recursive: true, force: true });
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('w7160 (the w7165 review, P3): an earlier worker\'s switch onto the same branch, which HEAD left before this worker was placed, does not anchor; a late record still keeps the worker\'s own', async () => {
+  const { root, origin, clone } = setup();
+  git(clone, 'remote', 'set-url', 'origin', pathToFileURL(origin).href);
+  const now = Math.floor(Date.now() / 1000) - 600;
+  const then = now - 30 * 86400;
+  // An earlier worker, 30 days ago: onto shared, a stash, then back to work.
+  gitAt(clone, then, 'switch', '-q', '-c', 'shared');
+  fs.writeFileSync(path.join(clone, 'a.txt'), 'their stash\n');
+  gitAt(clone, then + 3600, 'stash', 'push', '-q');
+  gitAt(clone, then + 7200, 'switch', '-q', 'work');
+  // This worker: placed at now, switch_branch onto shared at now+10, a stash at now+20.
+  gitAt(clone, now + 10, 'switch', '-q', 'shared');
+  fs.writeFileSync(path.join(clone, 'a.txt'), 'my stash\n');
+  gitAt(clone, now + 20, 'stash', 'push', '-q');
+  const c = (await runMoveRescue(deps(root, { targets: [{ dir: clone, label: 'sandbox slot1', placedAt: now }], save: false }))).checkouts[0]!;
+  assert.equal(c.branch, 'shared');
+  assert.deepEqual(c.others?.map((o) => o.name), ['stash@{0}'], JSON.stringify(c));
+  assert.equal(c.othersEarlier, 1, JSON.stringify(c));
+  fs.rmSync(root, { recursive: true, force: true });
+  // A placement seen late (at now+10) on a branch this worker came onto at now: a stash at now+5 is its own, though it
+  // left the branch and came back after the record (the newest switch onto it is then after the placement).
+  const two = setup();
+  git(two.clone, 'remote', 'set-url', 'origin', pathToFileURL(two.origin).href);
+  gitAt(two.clone, now, 'switch', '-q', '-c', 'mine');
+  fs.writeFileSync(path.join(two.clone, 'a.txt'), 'my early stash\n');
+  gitAt(two.clone, now + 5, 'stash', 'push', '-q');
+  gitAt(two.clone, now + 15, 'switch', '-q', 'work');
+  gitAt(two.clone, now + 20, 'switch', '-q', 'mine');
+  const l = (await runMoveRescue(deps(two.root, { targets: [{ dir: two.clone, label: 'sandbox slot1', placedAt: now + 10 }], save: false }))).checkouts[0]!;
+  assert.deepEqual(l.others?.map((o) => o.name), ['stash@{0}'], JSON.stringify(l));
+  assert.equal(l.othersEarlier, undefined, JSON.stringify(l));
+  fs.rmSync(two.root, { recursive: true, force: true });
+});
+
 test('w7160 (the tenth review of PR #1673, Low 3): a failed read of the other branches still saves HEAD\'s own work, and says what was not read', async () => {
   const { root, origin, clone } = setup();
   git(clone, 'remote', 'set-url', 'origin', pathToFileURL(origin).href);

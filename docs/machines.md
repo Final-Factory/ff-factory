@@ -3460,11 +3460,15 @@ LothDesktop and Beast, not just when BEAST is full").
       whose branches count in a game sandbox, decided again: a game sandbox's own repository is reused worker after worker
       (switch_branch never deletes a branch, keepInStore copies it), so there a branch or stash counts only when its newest
       reflog entry is no older than when the moved worker was placed. The anchor is the daemon's placement record
-      (`move-rescue-placements.json` in its app folder: each session's first turn in its sandbox, kept while it stays there,
-      started again in a new sandbox, dropped after 30 days), or the oldest "checkout: moving from <x> to <branch>" entry of
-      HEAD's reflog for the branch it is on now, whichever is earlier (a placement first seen late, by a daemon updated
-      mid-placement). The fresh review w7163 found the first rule, the switch alone, lost a worker's own stash from before its
-      second switch_branch (P2); the placement fixes it. Reflog entry times, not commit times: an old commit branched today
+      (`move-rescue-placements.json` in its app folder: each session's first turn in each sandbox it runs in, so a resume in
+      another sandbox and back keeps the first; dropped after 30 days; a rename over a file a virus scanner holds open is
+      retried, and the temp file removed when it still fails), or, when it is earlier, the switch onto the branch it is on
+      now, only when that switch is the newest checkout of any branch at or before the placement (HEAD stayed on the branch
+      until then: a placement first seen late, by a daemon updated mid-placement). The fresh review w7163 found the first
+      rule, the switch alone, lost a worker's own stash from before its second switch_branch (P2); the placement fixes it. The
+      next, w7165, found a resume in sandbox B replaced sandbox A's record (P2), and that the oldest switch onto a shared branch
+      such as master, weeks back, anchored on an earlier worker's (P3); both are fixed. Left as is: a session back in a sandbox
+      another worker used meanwhile still counts that worker's work there as its own, which saves too much and loses nothing. Reflog entry times, not commit times: an old commit branched today
       counts, and a branch or stash with no reflog time counts too. The rest are counted (`othersEarlier`) and named in the
       handover as left for their own workers. With no placement record (an older daemon, or a write that failed), nothing
       tells them apart and
@@ -3474,7 +3478,7 @@ LothDesktop and Beast, not just when BEAST is full").
       `rev-list --branches`) no longer stops HEAD's own work being saved; it is `othersError`, named in the handover and
       counted as found work. Info: a partial LFS pack's note is kept beside the keep note. The tests are in three files
       (`moveRescue`, `moveRescueGuards`, `moveRescueTips`, with `moveRescueTestKit.ts`), each well under the Windows job's
-      180 s per-file cap (w7156). Mutation check: 11 of 11, and 6 of 6 for the placement anchor.
+      180 s per-file cap (w7156). Mutation check: 11 of 11, and 10 of 10 for the placement anchor.
 - **Urgent and frantic work keeps its sandbox between turns, and its resume never sits Queued** (w5260, lothsahn: "A
   worker blocked on CI keeps its sandbox, or at least gets it back first. While a frantic or urgent worker is between turns,
   its sandbox is not given to lower-priority work"). On 2026-11-23 w5186 (frantic, the Build 63 release waited on it) ended

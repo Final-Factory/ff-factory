@@ -399,23 +399,26 @@ export interface OtherTip {
  * branch the worker had switched away from, or a stash, was not rescued, and the handover said "nothing unpushed".
  */
 /**
- * w7160 (the tenth review of PR #1673, Low 1): when this checkout's HEAD first came onto `branch`, by the oldest
+ * w7160 (the tenth review of PR #1673, Low 1): when this checkout's HEAD came onto `branch`, by a
  * "checkout: moving from <x> to <branch>" entry of HEAD's reflog, in the entry's own time (a sandbox's switch_branch is
- * `git switch`, which writes it; a slot repo keeps every reflog, core.logallrefupdates). The oldest, so the worker's own
- * switches between its branches later do not leave its earlier work out. Undefined when there is none (detached, never
- * switched, or the entry expired): then every branch counts.
+ * `git switch`, which writes it; a slot repo keeps every reflog, core.logallrefupdates). Only the newest checkout of any
+ * branch at or before `before` (the placement), and only when it moved onto `branch`: HEAD then stayed on it until the
+ * placement, so a placement the daemon first saw late still keeps the worker's own switch onto this branch. An earlier
+ * worker's switch onto the same branch weeks before, which HEAD left and came back to after the placement, is passed over
+ * (the w7165 review, P3). Undefined otherwise: then the placement alone is the anchor.
  */
-async function switchedAt(git: MoveRescueDeps['git'], dir: string, branch: string | undefined): Promise<number | undefined> {
+async function switchedAt(git: MoveRescueDeps['git'], dir: string, branch: string | undefined, before: number): Promise<number | undefined> {
   if (!branch) return undefined;
   const r = await git(['log', '-g', '--date=unix', '--format=%gd%x09%gs', 'HEAD', '--'], dir, READ_ONLY_GIT);
   if (r.code !== 0) return undefined;
-  let at: number | undefined;
+  // Newest first, so the first checkout at or before `before` is the one HEAD stood on at the placement.
   for (const line of r.out.split('\n')) {
     const [gd, gs] = line.split('\t');
     const t = entryTime(gd);
-    if (t !== undefined && gs?.startsWith('checkout: moving from ') && gs.endsWith(` to ${branch}`)) at = t;
+    if (t === undefined || t > before || !gs?.startsWith('checkout: moving from ')) continue;
+    return gs.endsWith(` to ${branch}`) ? t : undefined;
   }
-  return at;
+  return undefined;
 }
 
 /** A reflog entry's own time from its `%gd` under --date=unix ("HEAD@{1764400000}"), not its commit's. */
@@ -496,9 +499,10 @@ export async function surveyCheckout(git: MoveRescueDeps['git'], dir: string, op
   // w7160 (Low 1): a game sandbox's repository is reused worker after worker, so there only what moved since this worker
   // was placed counts as its own. The w7163 review, P2: the anchor is the placement (the daemon's record), not the switch
   // onto the branch HEAD is on now, after which a worker's own stash from before its second switch_branch was left out. The
-  // earlier of the two, so a placement the daemon first saw late (a daemon updated mid-placement) still keeps what the
-  // worker did since its switch onto this branch. With no placement record, nothing tells the two apart and all count.
-  const switched = opts.placedAt === undefined ? undefined : await switchedAt(git, dir, branch);
+  // earlier of the two (the newest switch onto this branch at or before the placement), so a placement the daemon first saw
+  // late (a daemon updated mid-placement) still keeps what the worker did since its switch onto this branch. With no
+  // placement record, nothing tells the two apart and all count.
+  const switched = opts.placedAt === undefined ? undefined : await switchedAt(git, dir, branch, opts.placedAt);
   const since = opts.placedAt === undefined ? undefined : Math.min(opts.placedAt, switched ?? opts.placedAt);
   const o = await otherTips(git, dir, at.head, branch, since);
   // w7160 (Low 3): a failed read of the other branches is noted for them only; HEAD's own work is still saved.
@@ -730,48 +734,83 @@ export function sandboxTarget(sb: { id: string; path: string; kind?: string }, d
   return { dir, label: own ? `sandbox ${sb.id}` : `${sb.id}/${path.relative(sb.path, dir).split(path.sep).join('/')}`, ...(own && sb.kind !== 'light' && placedAt !== undefined ? { placedAt } : {}) };
 }
 
-/** w7160 (the w7163 review, P2): the daemon's record of when each session was first placed in its sandbox. */
+/** w7160 (the w7163 review, P2): the daemon's record of when each session was first placed in each sandbox. */
 export const PLACEMENTS_FILE = 'move-rescue-placements.json';
 /** A placement record older than this is dropped at the next write (a worker placed that long ago has long moved). */
 export const PLACEMENT_KEEP_MS = 30 * 24 * 3600_000;
-type Placements = Record<string, { sandbox: string; at: number }>;
+/** session -> sandbox -> unix seconds of the first time it was seen there. */
+type Placements = Record<string, Record<string, number>>;
 
 function readPlacements(file: string): Placements {
+  let v: unknown;
   try {
-    const v = JSON.parse(fs.readFileSync(file, 'utf8')) as unknown;
-    return v && typeof v === 'object' && !Array.isArray(v) ? (v as Placements) : {};
+    v = JSON.parse(fs.readFileSync(file, 'utf8')) as unknown;
   } catch {
     return {};
   }
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return {};
+  const all: Placements = {};
+  for (const [session, rec] of Object.entries(v as Record<string, unknown>)) {
+    if (!rec || typeof rec !== 'object' || Array.isArray(rec)) continue;
+    const r = rec as Record<string, unknown>;
+    // The first form of this file (one record per session, { sandbox, at }) reads as that one sandbox.
+    if (typeof r.sandbox === 'string' && typeof r.at === 'number') {
+      all[session] = { [r.sandbox]: r.at };
+      continue;
+    }
+    const by: Record<string, number> = {};
+    for (const [sb, at] of Object.entries(r)) if (typeof at === 'number' && Number.isFinite(at)) by[sb] = at;
+    all[session] = by;
+  }
+  return all;
 }
 
+/** A short wait without a timer (the daemon's send path is synchronous here). */
+const pause = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
 /**
- * Note that `session` runs in `sandbox` now (every turn's start): the first time it is seen there is kept, and a new
- * sandbox starts a new record. Answers whether the file changed. A write that fails is only a missing anchor later, where
- * every branch counts, so it never stops a turn.
+ * Note that `session` runs in `sandbox` now (every turn's start): the first time it is seen in each sandbox is kept, so a
+ * resume in another sandbox and back keeps the first (the w7165 review, P2). Answers whether the file changed. A write
+ * that fails is only a late anchor later, so it never stops a turn; on Windows a rename over a file another process holds
+ * open (a virus scanner) is retried a few times, and the temp file is removed when it still fails (the w7165 review, P3).
  */
 export function notePlacement(appDir: string, session: string, sandbox: string | undefined, now = Date.now()): boolean {
   if (!sandbox) return false;
   const file = path.join(appDir, PLACEMENTS_FILE);
   const all = readPlacements(file);
-  if (all[session]?.sandbox === sandbox) return false;
-  all[session] = { sandbox, at: Math.floor(now / 1000) };
-  for (const [k, v] of Object.entries(all)) if (!v || typeof v.at !== 'number' || now - v.at * 1000 > PLACEMENT_KEEP_MS) delete all[k];
+  if (typeof all[session]?.[sandbox] === 'number') return false;
+  all[session] = { ...all[session], [sandbox]: Math.floor(now / 1000) };
+  for (const [s, by] of Object.entries(all)) {
+    for (const [sb, at] of Object.entries(by)) if (now - at * 1000 > PLACEMENT_KEEP_MS) delete by[sb];
+    if (!Object.keys(by).length) delete all[s];
+  }
+  const tmp = `${file}.${process.pid}.tmp`;
   try {
     fs.mkdirSync(appDir, { recursive: true });
-    const tmp = `${file}.${process.pid}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(all));
-    fs.renameSync(tmp, file);
-    return true;
+    for (let i = 0; ; i++) {
+      try {
+        fs.renameSync(tmp, file);
+        return true;
+      } catch (e) {
+        const code = (e as NodeJS.ErrnoException).code;
+        if (i >= 4 || (code !== 'EPERM' && code !== 'EBUSY' && code !== 'EACCES')) throw e;
+        pause(50);
+      }
+    }
   } catch {
+    try {
+      fs.unlinkSync(tmp);
+    } catch {
+      // already gone
+    }
     return false;
   }
 }
 
 /** When `session` was first placed in `sandbox` (unix seconds), or undefined when the daemon has no record of it. */
 export function placedAt(appDir: string, session: string, sandbox: string): number | undefined {
-  const r = readPlacements(path.join(appDir, PLACEMENTS_FILE))[session];
-  return r && r.sandbox === sandbox && typeof r.at === 'number' && Number.isFinite(r.at) ? r.at : undefined;
+  return readPlacements(path.join(appDir, PLACEMENTS_FILE))[session]?.[sandbox];
 }
 
 /** Read one checkout and, with `save`, keep its work on a rescue branch (pushed, else as a published bundle). */
