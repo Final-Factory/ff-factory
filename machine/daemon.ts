@@ -142,6 +142,7 @@ import { applyDaemonTmpdir, systemTempDir } from './daemonTemp.ts';
 import { DROPIN_NAME, RunnerUnits, findRunnerUnits, readUnitHeals, runnerTempDir, writeUnitHeals } from './runnerUnits.ts';
 import { RunnerEnv, runnerEnvOps, runnerEnvTempDir, sameRoot, wantedEnv, withEnv } from './runnerEnv.ts';
 import { moveOps } from './runnerMove.ts';
+import { RunnerStart, runnerStartMode, startupEntryText } from './runnerStart.ts';
 import { type HealMark, runnerEnvHealLine, runnerHealMode } from './runnerHeal.ts';
 import { RunnerPlace, readRegistration, runnerPlaceMode, type PlaceState } from './runnerPlace.ts';
 import { LOOK_EVERY_MS as LICENSE_LOOK_EVERY_MS, LicenseHeal, licenseHealMode, realLicenseHealDeps } from './licenseHeal.ts';
@@ -391,6 +392,12 @@ export interface DaemonConfig {
    * "Go on BEAST"), "off" neither. Read at every look.
    */
   runnerPlace?: 'warn' | 'move' | 'off';
+  /**
+   * w7115 (warn only): the standard runner start file in the host folder (machine/runnerStart.ts) and what each runner's
+   * logon start runs: "warn" (unset, unknown or daemon.json unreadable) writes the file and says, "off" does neither. No
+   * runner's start entry is changed. Read at every look.
+   */
+  runnerStart?: 'warn' | 'off';
   /**
    * w6853: CI runner folders this daemon owns besides those machine/runnerOwner.ts finds by itself (under <root>/ffu-runners,
    * whose bench hook names this worker root, or hookless outside every ffu-runners folder on the main install). Enforced since
@@ -873,6 +880,8 @@ export class Daemon {
   readonly runnerEnv?: RunnerEnv;
   /** w7019: the ffu runners installed outside <root>/ffu-runners, said (stage 1: warn only). */
   readonly runnerPlace: RunnerPlace;
+  /** w7115: the standard runner start file in the host folder, and what each runner's logon start runs (warn only). */
+  readonly runnerStart: RunnerStart;
   readonly hookRefresh: HookRefresh;
   /** w6902: the orphaned Unity licensing client check (machine/licenseHeal.ts). */
   readonly licenseHeal: LicenseHeal;
@@ -1537,14 +1546,15 @@ export class Daemon {
       real && (process.platform === 'darwin' || process.platform === 'win32')
         ? runnerEnvOps({ platform: process.platform, workerRoot: cfg.root, home: os.homedir(), uid: process.getuid?.() ?? 0, exec: runnerEnvExec })
         : undefined;
+    const placeRunners = async () => {
+      if (placeOps) return (await placeOps.runners(runnerCensus(await pd.procs()))).map((r) => ({ name: r.name, root: r.root, ...(r.plist ? { unitFile: r.plist } : {}) }));
+      if (!real || process.platform !== 'linux') return [];
+      return findRunnerUnits(userUnits).map((u) => ({ name: u.unit.replace(/\.service$/, ''), root: u.root, unitFile: path.join(userUnits, u.unit) }));
+    };
     this.runnerPlace = new RunnerPlace({
       platform: process.platform === 'win32' || process.platform === 'darwin' ? process.platform : 'linux',
       workerRoot: real ? cfg.root : undefined,
-      runners: async () => {
-        if (placeOps) return (await placeOps.runners(runnerCensus(await pd.procs()))).map((r) => ({ name: r.name, root: r.root, ...(r.plist ? { unitFile: r.plist } : {}) }));
-        if (!real || process.platform !== 'linux') return [];
-        return findRunnerUnits(userUnits).map((u) => ({ name: u.unit.replace(/\.service$/, ''), root: u.root, unitFile: path.join(userUnits, u.unit) }));
-      },
+      runners: placeRunners,
       // the rule alone, never warn mode's "all of them"; under the caller name whose once-only lines are already said here
       owns: (root) => owners.owns(root, process.platform === 'linux' ? 'runner units' : 'runner env'),
       registration: (root) => readRegistration(root),
@@ -1599,6 +1609,38 @@ export class Daemon {
             })(),
           }
         : {}),
+    });
+    // w7115 (warn only): the standard start file in the host folder (the parent of the daemon's own folder) and, per runner,
+    // what its logon start entry runs (machine/runnerStart.ts). Reads the runner's entry, writes none; daemon.json read at each look.
+    this.runnerStart = new RunnerStart({
+      platform: process.platform === 'win32' || process.platform === 'darwin' ? process.platform : 'linux',
+      // only an install with a worker root: without one appDirOfConfig falls back to ~/.ff-factory, whose parent is the home folder
+      appDir: real && cfg.root ? appDirOfConfig(cfg) : undefined,
+      runners: placeRunners,
+      entry: (r) => {
+        if (process.platform === 'win32') {
+          const appData = process.env.APPDATA;
+          if (!appData) return undefined;
+          const dir = path.join(appData, 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'Startup');
+          return startupEntryText(r.root, dir, {
+            list: (d) => (fs.existsSync(d) ? fs.readdirSync(d) : []),
+            read: (f) => (fs.existsSync(f) ? fs.readFileSync(f, 'utf8') : undefined),
+          });
+        }
+        return r.unitFile && fs.existsSync(r.unitFile) ? fs.readFileSync(r.unitFile, 'utf8') : undefined;
+      },
+      io: {
+        read: (p) => (fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : undefined),
+        write: (p, text) => fs.writeFileSync(p, text),
+        mkdir: (p) => void fs.mkdirSync(p, { recursive: true }),
+        rename: (a, b) => fs.renameSync(a, b),
+        chmod: (p) => fs.chmodSync(p, 0o755),
+      },
+      log: (line) => log(line),
+      mode: () => {
+        const file = cfg.configFile ? readJsonFile<DaemonConfig>(cfg.configFile) : undefined;
+        return runnerStartMode(file ? file.runnerStart : cfg.configFile ? 'warn' : cfg.runnerStart);
+      },
     });
     // w6902: the licensing client whose /tmp socket a clean-up removed (machine/licenseHeal.ts); daemon.json read at each look
     this.licenseHeal = new LicenseHeal(
@@ -2704,6 +2746,9 @@ export class Daemon {
     // w7019: a first look two minutes after the start, then every 10 minutes (it says each runner once a daemon run)
     this.timers.push(setTimeout(loopLabel('timer runnerPlace.first', () => void this.runnerPlace.tick()), 120_000).unref());
     this.timers.push(setInterval(loopLabel('timer runnerPlace.tick', () => void this.runnerPlace.tick()), 10 * 60_000));
+    // w7115: a first look 150 s after the start, then every 10 minutes (it says each runner once a daemon run)
+    this.timers.push(setTimeout(loopLabel('timer runnerStart.first', () => void this.runnerStart.tick()), 150_000).unref());
+    this.timers.push(setInterval(loopLabel('timer runnerStart.tick', () => void this.runnerStart.tick()), 10 * 60_000));
     this.timers.push(setInterval(loopLabel('timer hookRefresh.tick', () => void this.hookRefresh.tick()), 60_000));
     // w6902: a first look a minute after the start (Windows says once it has nothing to look at), then every 10 minutes
     this.timers.push(setTimeout(loopLabel('timer licenseHeal.first', () => void this.licenseHeal.tick()), 60_000).unref()); // never what keeps a process alive
