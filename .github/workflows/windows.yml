@@ -165,8 +165,9 @@ jobs:
       - if: github.event_name == 'schedule' || inputs.all
         run: npm ci --prefix web --no-audit --no-fund
       - name: The tests that need Windows (.github/windows-tests.txt), or every test once a day
-        # A quarter of the listed files takes about 1.5-3.5 min (w7156), a quarter of the whole suite about 4 (w5810). node
-        # --test-shard deals the files out in turn, in path order. scripts/testEnv.ts first, as
+        # A quarter of the listed files took 1.1-3.6 min on its first run (w7156, run 46329899559: 65, 82, 145 and 213 s), so
+        # its watchdog is 6 min; a quarter of the whole suite about 4 of its 15 (w5810). node --test-shard deals the files
+        # out in turn, in path order. scripts/testEnv.ts first, as
         # `npm test` loads it on a worker's machine (w6273): with it no test's git asks the runner's credential manager.
         timeout-minutes: 17
         shell: bash
@@ -189,7 +190,7 @@ jobs:
           echo "FF_TESTS_TMP=$d" >> "$GITHUB_ENV"
           t="$(cygpath -w "$d")"
           export TEMP="$t" TMP="$t" TMPDIR="$t"
-          node scripts/test-watchdog.ts --minutes $([ "$ALL" = true ] && echo 15 || echo 9) -- node --import ./scripts/testEnv.ts --test --test-timeout=300000 "${shard[@]}" --test-reporter=spec --test-reporter-destination=stdout --test-reporter=./scripts/test-inflight-reporter.ts --test-reporter-destination=stdout --test-reporter=./scripts/test-file-times.ts --test-reporter-destination=stdout "${files[@]}"
+          node scripts/test-watchdog.ts --minutes $([ "$ALL" = true ] && echo 15 || echo 6) -- node --import ./scripts/testEnv.ts --test --test-timeout=300000 "${shard[@]}" --test-reporter=spec --test-reporter-destination=stdout --test-reporter=./scripts/test-inflight-reporter.ts --test-reporter-destination=stdout --test-reporter=./scripts/test-file-times.ts --test-reporter-destination=stdout "${files[@]}"
       - name: Nothing left in the tests' temp folder
         # w6835: a full Windows run with a fresh TEMP leaves 0 entries (w6476 made it so, PR #1498; freezeWatch and the
         # ffbox tests slipped back). Each entry is a test's folder or file that no teardown removed: use server/testTmp.ts.
