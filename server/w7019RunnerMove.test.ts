@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { RunnerCensus } from '../machine/benchRunners.ts';
-import { JobRunning, REGISTRATION_FILES, TASK_READONLY, checkFolder, moveOps, stageDirOf, swapRoot, winRepointScript, winCheckScript, winStartScript, winStopScript, winSwapStartupScript, type MoveOps } from '../machine/runnerMove.ts';
+import { JobRunning, REGISTRATION_FILES, TASK_READONLY, checkFolder, moveOps, placeStateFileOf, placeStateMarkerOf, placeStateStore, stageDirOf, swapRoot, winRepointScript, winCheckScript, winStartScript, winStopScript, winSwapStartupScript, type MoveOps } from '../machine/runnerMove.ts';
 import { RETRY_MS, RunnerPlace, VERIFY_MS, retriable, runnerPlaceMode, type MoveEntry, type PlaceState, type PlacedRunner, type RunnerRegistration } from '../machine/runnerPlace.ts';
 import { runnerEnvTempDir, wantedEnv, withEnv } from '../machine/runnerEnv.ts';
 
@@ -358,6 +358,102 @@ test('a copy whose Medium label cannot be set is removed before anything starts 
     await assert.rejects(refused.copy({ name: 'ffu-x', root: from }, to), /labelled Low/);
     assert.deepEqual(stages, [stageDirOf(wr)]);
     assert.deepEqual([fs.existsSync(to), fs.readdirSync(stageDirOf(wr))], [false, []]);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('the move state file is kept where no worker writes, and one left in <root>/tmp is read once and moved (w7241)', () => {
+  const wr = fs.mkdtempSync(path.join(os.tmpdir(), 'w7241-state-'));
+  try {
+    const said: string[] = [];
+    const store = placeStateStore<{ step: string }>(wr, (l) => said.push(l));
+    const old = path.join(wr, 'tmp', 'runner-place.json');
+    assert.equal(store.file, path.join(wr, 'tmp-daemon', 'runner-place.json'));
+    assert.equal(placeStateFileOf(wr), store.file);
+    // a move under way when the daemon updates: the old file is read once, written to the new place and removed
+    fs.mkdirSync(path.dirname(old), { recursive: true });
+    fs.writeFileSync(old, JSON.stringify({ step: 'repointed' }));
+    assert.deepEqual(store.read(), { step: 'repointed' });
+    assert.deepEqual([fs.existsSync(old), JSON.parse(fs.readFileSync(store.file, 'utf8'))], [false, { step: 'repointed' }]);
+    assert.equal(said.length, 1);
+    assert.match(said[0], /state file moved .*w7241/);
+    // an old file that turns up again is never read once the new one is there
+    fs.writeFileSync(old, JSON.stringify({ step: 'planted' }));
+    assert.deepEqual(store.read(), { step: 'repointed' });
+    // the new file gone (a finished move, the clean-up): the old place is still never read, the marker closes it
+    fs.rmSync(store.file);
+    assert.equal(fs.existsSync(placeStateMarkerOf(wr)), true);
+    assert.equal(store.read(), undefined);
+    store.write({ step: 'copied' });
+    assert.deepEqual(store.read(), { step: 'copied' });
+    assert.equal(JSON.parse(fs.readFileSync(old, 'utf8')).step, 'planted', 'a write goes to tmp-daemon only');
+  } finally {
+    fs.rmSync(wr, { recursive: true, force: true });
+  }
+});
+
+test('the old state file is looked at once per machine: never again after a first read found none (w7241 review)', () => {
+  const wr = fs.mkdtempSync(path.join(os.tmpdir(), 'w7241-once-'));
+  try {
+    const store = placeStateStore<{ step: string }>(wr);
+    const old = path.join(wr, 'tmp', 'runner-place.json');
+    // a machine that never moved a runner: the first read finds nothing and leaves the marker
+    assert.equal(store.read(), undefined);
+    assert.equal(fs.existsSync(placeStateMarkerOf(wr)), true);
+    // a Low worker plants a put-back entry in the old place afterwards: never read
+    fs.mkdirSync(path.dirname(old), { recursive: true });
+    fs.writeFileSync(old, JSON.stringify({ step: 'planted' }));
+    assert.equal(store.read(), undefined);
+    assert.equal(placeStateStore<{ step: string }>(wr).read(), undefined, 'a fresh store (a daemon restart) too');
+    // an old file that does not parse on the first look: no move, left where it is, and closed for good
+    const wr2 = path.join(wr, 'b');
+    fs.mkdirSync(path.join(wr2, 'tmp'), { recursive: true });
+    fs.writeFileSync(path.join(wr2, 'tmp', 'runner-place.json'), '{not json');
+    const s2 = placeStateStore<{ step: string }>(wr2);
+    assert.equal(s2.read(), undefined);
+    assert.equal(fs.existsSync(path.join(wr2, 'tmp', 'runner-place.json')), true);
+    fs.writeFileSync(path.join(wr2, 'tmp', 'runner-place.json'), JSON.stringify({ step: 'planted' }));
+    assert.equal(s2.read(), undefined);
+  } finally {
+    fs.rmSync(wr, { recursive: true, force: true });
+  }
+});
+
+test('kept originals go where no worker writes; put-back copies stay in <root>/tmp (w7241)', async () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'w7241-keep-'));
+  try {
+    const wr = path.join(base, 'ffw');
+    // Linux: the unit file's original
+    const unit = path.join(base, 'ffu-x.service');
+    fs.writeFileSync(unit, 'ExecStart=/home/u/runner/run.sh\n');
+    const ran: string[] = [];
+    const lin = moveOps({ platform: 'linux', workerRoot: wr, uid: 1000, exec: async (c, a) => { ran.push([c, ...a].join(' ')); return ''; } });
+    const r = { name: 'ffu-x', root: '/home/u/runner', unitFile: unit } as Parameters<MoveOps['repoint']>[0];
+    await lin.repoint(r, '/home/u/runner', '/ffw/ffu-runners/ffu-x');
+    assert.equal(fs.readFileSync(path.join(stageDirOf(wr), 'ffu-x.service.orig'), 'utf8'), 'ExecStart=/home/u/runner/run.sh\n');
+    assert.equal(fs.existsSync(path.join(wr, 'tmp', 'runner-place', 'ffu-x.service.orig')), false);
+    assert.match(fs.readFileSync(unit, 'utf8'), /\/ffw\/ffu-runners\/ffu-x\/run\.sh/);
+    assert.deepEqual(ran, ['systemctl --user daemon-reload']);
+    // a failed copy: kept in <root>/tmp/runner-place, its registration files removed
+    const to = path.join(wr, 'ffu-runners', 'ffu-x');
+    fs.mkdirSync(to, { recursive: true });
+    fs.writeFileSync(path.join(to, '.runner'), '{}');
+    const k = await lin.keepFailed(to);
+    assert.equal(path.dirname(k), path.join(wr, 'tmp', 'runner-place'));
+    assert.deepEqual([fs.existsSync(to), fs.existsSync(path.join(k, '.runner'))], [false, false]);
+    // Windows: the task export and the Startup file's original go to the same folder
+    if (process.platform === 'win32') {
+      const scripts: string[] = [];
+      const win = moveOps({ platform: 'win32', workerRoot: wr, uid: 0, exec: async (_c, a) => (scripts.push(a[a.length - 1]), 'ffu-runner') });
+      await win.repoint(r, 'C:\\Users\\u\\ffu-runner', path.join(wr, 'ffu-runners', 'ffu-x'));
+      await win.swapOldStart!(r, 'C:\\Users\\u\\ffu-runner', path.join(wr, 'ffu-runners', 'ffu-x'));
+      assert.equal(scripts.length, 2);
+      for (const s of scripts) {
+        assert.ok(s.includes(stageDirOf(wr)), 'kept in tmp-daemon');
+        assert.ok(!s.includes(path.join(wr, 'tmp', 'runner-place')), 'nothing kept in tmp');
+      }
+    }
   } finally {
     fs.rmSync(base, { recursive: true, force: true });
   }
