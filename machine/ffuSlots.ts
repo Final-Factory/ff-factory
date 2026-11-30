@@ -40,6 +40,7 @@ import { workerCargoHome } from './sharedCaches.ts';
 import { guardRemoteSync } from '../server/remoteGuard.ts';
 import { checkoutPin, readPinEnv } from '../server/checkoutPin.ts';
 import { isMainModule } from './isMain.ts';
+import { PINNED_RUST } from '../server/rustPin.ts';
 
 export const FFU_REMOTE = 'https://github.com/Final-Factory/ffu.git';
 export const FFU_SLOTS_DIR = 'ffu-sandboxes';
@@ -130,6 +131,8 @@ export interface FfuSlotDeps {
   facts?: CleanupFacts;
   /** w5870: MEDIUM_AGENT_VAR, set only for a Medium agent: "warn" or "on". */
   medium?: string;
+  /** w7183: the pinned Rust's toolchain bin the daemon put first on the agent's PATH (FF_PINNED_RUST_BIN), or why it did not (FF_PINNED_RUST_WHY). */
+  rust?: { bin?: string; why?: string };
   /** w6038: the folder the slots' core.hooksPath names; default slotHooksDir's pick (w6062). */
   hooks?: string;
   /** Read cleanup-facts.json again (`take --wait` polls with it); absent: the facts stay as given. */
@@ -213,10 +216,41 @@ const NATIVE_HOOK_SRC = path.join(FFU_SLOT_HOOKS, 'native', 'reference_transacti
 const NATIVE_HOOK_SHELL = ['pre-push', 'pre-rebase', 'slot-guard.sh'];
 export const nativeSlotHooksBase = (root: string) => path.join(slotsBase(root), 'hooks');
 
-/** rustc for the native hook (w6062): on PATH, else in the machine's cargo homes (LothDesktop's `<root>/tools/cargo`, with its rustup beside it as ffu-build-test's ci_local.sh finds it), never the home folder (server/outsideWrites.test.ts). */
+/**
+ * w7183: what `take` and `where` say and export about the pinned Rust (server/rustPin.ts) for the checkout `wt`, warn-only:
+ * the daemon puts its toolchain bin first on every agent's PATH once it is placed and its stamp checks (FF_PINNED_RUST_BIN),
+ * so `cargo` and `rustc` there are 1.94.0 itself, with no rustup proxy, which reads no rust-toolchain.toml. When the
+ * checkout's rust-toolchain.toml asks for another channel (ffu moved before the pin did), the line takes that folder off PATH
+ * again, so the computer's rustup proxy picks the channel ffu asks for, as before w7183, and says so. Not placed: it says
+ * why, and the computer's Rust stays. Nothing is refused.
+ */
+export function pinnedRustLines(rust: FfuSlotDeps['rust'], wt: string, say: (s: string) => void): string[] {
+  const want = PINNED_RUST.toolchain;
+  if (!rust?.bin) {
+    say(`ffu-slot: the pinned Rust ${want} is not on your PATH (${rust?.why || 'your agent started before its daemon put it there'}): cargo is the computer's (w7183, warn-only)\n`);
+    return [];
+  }
+  let channel: string | undefined;
+  try {
+    channel = /^\s*channel\s*=\s*"([^"]+)"/m.exec(fs.readFileSync(path.join(wt, 'rust-toolchain.toml'), 'utf8'))?.[1];
+  } catch {
+    channel = undefined;
+  }
+  if (channel === undefined || channel === want) {
+    say(`ffu-slot: cargo and rustc are the pinned Rust ${want} (${fwd(rust.bin)}${channel ? ', as rust-toolchain.toml asks' : ''}; w7183)\n`);
+    return [];
+  }
+  say(`ffu-slot: WARNING: this checkout's rust-toolchain.toml asks for ${channel}, not the pinned ${want}: the pinned Rust is taken off PATH here, so the computer's rustup picks ${channel} (w7183)\n`);
+  // In the shell that evals it (Git Bash on Windows, whose PATH holds /f/... forms): drop every entry that is the folder.
+  return [`export PATH="$(b=${q(rust.bin)}; command -v cygpath > /dev/null && b=$(cygpath -u "$b"); printf '%s' ":$PATH:" | sed "s#:$b:#:#g; s#^:##; s#:\\$##")"`];
+}
+
+/** rustc for the native hook (w6062): the pinned Rust's (w7183, FF_PINNED_RUST_BIN), else on PATH, else in the machine's cargo homes (LothDesktop's `<root>/tools/cargo`, with its rustup beside it as ffu-build-test's ci_local.sh finds it), never the home folder (server/outsideWrites.test.ts). */
 export function findRustc(env: NodeJS.ProcessEnv, root: string): { cmd: string; env: NodeJS.ProcessEnv } | undefined {
   const exe = process.platform === 'win32' ? 'rustc.exe' : 'rustc';
   const runs = (cmd: string, e: NodeJS.ProcessEnv) => spawnSync(cmd, ['-V'], { env: e, windowsHide: true, timeout: 60_000 }).status === 0;
+  const pinned = env.FF_PINNED_RUST_BIN && path.join(env.FF_PINNED_RUST_BIN, exe);
+  if (pinned && fs.existsSync(pinned) && runs(pinned, env)) return { cmd: pinned, env };
   if (runs('rustc', env)) return { cmd: 'rustc', env };
   const homes = [env.CARGO_HOME, root && path.join(root, 'tools', 'cargo'), root && path.join(root, 'cache', 'cargo')];
   for (const h of homes) {
@@ -758,9 +792,9 @@ const fwd = (p: string) => p.replace(/\\/g, '/');
  * The lines `eval "$(ffu-slot take)"` runs: the slot, its checkout and target, the machine's cargo home inside the root
  * (w5501: a fenced worker can fetch a new crate there, which it could not in the person's ~/.cargo), and a cd into the checkout.
  */
-export function envLines(root: string, id: string, cargoHome?: string): string {
+export function envLines(root: string, id: string, cargoHome?: string, rust: string[] = []): string {
   const wt = fwd(slotCheckout(root, id));
-  return [`export FFU_SLOT=${q(id)}`, `export FFU_DIR=${q(wt)}`, `export CARGO_TARGET_DIR=${q(fwd(slotTarget(root, id)))}`, 'export CARGO_INCREMENTAL=0', ...(cargoHome ? [`export CARGO_HOME=${q(fwd(cargoHome))}`] : []), `cd ${q(wt)}`, ''].join('\n');
+  return [...rust, `export FFU_SLOT=${q(id)}`, `export FFU_DIR=${q(wt)}`, `export CARGO_TARGET_DIR=${q(fwd(slotTarget(root, id)))}`, 'export CARGO_INCREMENTAL=0', ...(cargoHome ? [`export CARGO_HOME=${q(fwd(cargoHome))}`] : []), `cd ${q(wt)}`, ''].join('\n');
 }
 
 export interface TakeOptions {
@@ -1031,7 +1065,7 @@ export function ffuSlotMain(argv: string[], d: FfuSlotDeps): number {
       const wait = opt('--wait');
       if (wait !== undefined && !(Number(wait) >= 0)) throw new Error(`not a number of minutes: ${wait}`);
       const id = wait ? takeSlotWaiting(d, { branch, base: opt('--base') }, Number(wait)) : takeSlot(d, { branch, base: opt('--base') });
-      d.write(envLines(d.root, id, slotCargoHome(d)));
+      d.write(envLines(d.root, id, slotCargoHome(d), pinnedRustLines(d.rust, slotCheckout(d.root, id), d.say)));
       d.say(`ffu-slot: ${id}: ${fwd(slotCheckout(d.root, id))} (target ${fwd(slotTarget(d.root, id))})\n`);
       return 0;
     }
@@ -1047,7 +1081,7 @@ export function ffuSlotMain(argv: string[], d: FfuSlotDeps): number {
         d.say(`ffu-slot: you hold no slot: take one with eval "$(ffu-slot take --branch <your branch>)"\n`);
         return 1;
       }
-      d.write(envLines(d.root, mine.id, slotCargoHome(d)));
+      d.write(envLines(d.root, mine.id, slotCargoHome(d), pinnedRustLines(d.rust, slotCheckout(d.root, mine.id), () => {})));
       return 0;
     }
     if (cmd === 'release') {
@@ -1119,6 +1153,7 @@ export function realFfuSlotDeps(env: NodeJS.ProcessEnv = process.env): FfuSlotDe
     max: Number.isInteger(max) && max >= 0 ? max : FFU_SLOTS_DEFAULT_MAX,
     facts,
     ...(env[MEDIUM_AGENT_VAR] ? { medium: env[MEDIUM_AGENT_VAR] } : {}),
+    rust: { bin: env.FF_PINNED_RUST_BIN || undefined, why: env.FF_PINNED_RUST_WHY || undefined },
     identity: rescueIdentity(env),
     readFacts,
     now: () => Date.now(),
