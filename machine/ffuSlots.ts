@@ -241,9 +241,19 @@ export function pinnedRustLines(rust: FfuSlotDeps['rust'], wt: string, say: (s: 
     return [];
   }
   say(`ffu-slot: WARNING: this checkout's rust-toolchain.toml asks for ${channel}, not the pinned ${want}: the pinned Rust is taken off PATH here, so the computer's rustup picks ${channel} (w7183)\n`);
-  // In the shell that evals it (Git Bash on Windows, whose PATH holds /f/... forms): drop every entry that is the folder.
-  return [`export PATH="$(b=${q(rust.bin)}; command -v cygpath > /dev/null && b=$(cygpath -u "$b"); printf '%s' ":$PATH:" | sed "s#:$b:#:#g; s#^:##; s#:\\$##")"`];
+  // In the shell that evals it (bash, Git Bash on Windows with /f/... forms, or a Mac's zsh): drop every entry that is the
+  // folder, with or without a trailing /, by plain string compare (no sed: a regex character or a # in the folder, two
+  // copies side by side, or a failed sed emptying PATH, w7184's review). A PATH that would end up empty is kept as it was.
+  return [`_ffb=${q(rust.bin)}; ${OFF_PATH}`];
 }
+
+/** The POSIX sh (bash, zsh) that takes the folder in $_ffb off PATH; it leaves no variable of its own behind. */
+const OFF_PATH =
+  'command -v cygpath > /dev/null && _ffc=$(cygpath -u "$_ffb" 2> /dev/null) && [ -n "$_ffc" ] && _ffb=$_ffc; _ffb=${_ffb%/}; ' +
+  '_ffr="$PATH:"; _ffp=; while [ -n "$_ffr" ]; do _ffe=${_ffr%%:*}; _ffr=${_ffr#*:}; ' +
+  '[ "${_ffe%/}" = "$_ffb" ] || _ffp="$_ffp${_ffp:+:}$_ffe"; done; ' +
+  'if [ -n "$_ffp" ]; then export PATH="$_ffp"; else echo "ffu-slot: the pinned Rust is all of PATH: PATH is left as it was" >&2; fi; ' +
+  'unset _ffb _ffc _ffr _ffp _ffe'
 
 /** rustc for the native hook (w6062): the pinned Rust's (w7183, FF_PINNED_RUST_BIN), else on PATH, else in the machine's cargo homes (LothDesktop's `<root>/tools/cargo`, with its rustup beside it as ffu-build-test's ci_local.sh finds it), never the home folder (server/outsideWrites.test.ts). */
 export function findRustc(env: NodeJS.ProcessEnv, root: string): { cmd: string; env: NodeJS.ProcessEnv } | undefined {
@@ -1081,7 +1091,7 @@ export function ffuSlotMain(argv: string[], d: FfuSlotDeps): number {
         d.say(`ffu-slot: you hold no slot: take one with eval "$(ffu-slot take --branch <your branch>)"\n`);
         return 1;
       }
-      d.write(envLines(d.root, mine.id, slotCargoHome(d), pinnedRustLines(d.rust, slotCheckout(d.root, mine.id), () => {})));
+      d.write(envLines(d.root, mine.id, slotCargoHome(d), pinnedRustLines(d.rust, slotCheckout(d.root, mine.id), d.say)));
       return 0;
     }
     if (cmd === 'release') {

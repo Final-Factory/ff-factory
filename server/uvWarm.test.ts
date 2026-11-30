@@ -117,5 +117,5 @@ test('w7004 step 3b: every uv the daemon starts (both pruners, the agents\' serv
   assert.equal(src.split('uv: () => this.pinnedUvDecision()?.uv ?? findUv()').length, 3, 'both pruners');
   assert.equal(src.split('withPinnedUvx(').length - 1, 3, 'the server of the agents and both warm-ups');
   for (const c of src.split('warmUvCache(').slice(1)) assert.match(c.slice(0, c.indexOf('\n')), /pinnedUvx: this\.pinnedUvDecision\(\)\?\.uvx/, 'a warm without the pinned uvx named for the root check');
-  assert.ok(src.includes('const uvDir = this.pinnedUvDecision() && path.dirname(this.pinnedUvDecision()!.uv);') && src.includes('const first = [this.slotBin, agentNodePathDir(this.cfg.root), uvDir, ghExe && path.dirname(ghExe), this.agentPythonDir()]'), "agents' PATH: the same uv as the prune");
+  assert.ok(src.includes('const uvDir = this.pinnedUvDecision() && path.dirname(this.pinnedUvDecision()!.uv);') && src.includes('const first = [this.slotBin, agentNodePathDir(this.cfg.root), uvDir, ghExe && path.dirname(ghExe), this.agentPythonDir(), rustBin]'), "agents' PATH: the same uv as the prune");
 });

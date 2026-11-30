@@ -40,19 +40,40 @@ test('w7183: a checkout that asks for the pinned channel, or for none, keeps the
   assert.ok(!same.said.includes('WARNING'));
 });
 
-test('w7183: a checkout whose rust-toolchain.toml asks for another channel takes the pinned folder off PATH, with a WARNING', { skip: isWin && 'bash: Mac and Linux (measured by hand in Git Bash on BEAST)' }, () => {
+test('w7183: a checkout whose rust-toolchain.toml asks for another channel takes the pinned folder off PATH, with a WARNING', { skip: isWin && 'bash: Mac and Linux, and by hand in Git Bash on BEAST' }, () => {
   const wt = tmp();
   const bin = path.join(wt, 'pin ned', '1.94.0-x86_64-unknown-linux-gnu', 'bin');
   toml(wt, '1.95.0');
   const r = lines({ bin }, wt);
   assert.match(r.said, /WARNING: this checkout's rust-toolchain\.toml asks for 1\.95\.0, not the pinned 1\.94\.0/);
   assert.equal(r.out.length, 1);
-  const PATH = [bin, '/usr/local/bin', bin, '/usr/bin:/bin'].join(':');
-  const sh = spawnSync('bash', ['-c', `${r.out[0]}\nprintf '%s' "$PATH"`], { env: { ...process.env, PATH }, encoding: 'utf8' });
-  assert.equal(sh.status, 0, sh.stderr);
-  assert.equal(sh.stdout, '/usr/local/bin:/usr/bin:/bin', 'every entry that is the folder goes, the rest stay in order');
-  const other = spawnSync('bash', ['-c', `${r.out[0]}\nprintf '%s' "$PATH"`], { env: { ...process.env, PATH: '/usr/bin:/bin' }, encoding: 'utf8' });
-  assert.equal(other.stdout, '/usr/bin:/bin', 'a PATH without it is left as it was');
+  // The shell by its full path: spawnSync looks a bare name up in the PATH it is given, which here may be only the folder.
+  const at = (shell: string) => spawnSync('sh', ['-c', `command -v ${shell}`], { encoding: 'utf8' }).stdout.trim();
+  const run = (PATH: string, shell = 'bash') => spawnSync(at(shell), ['-c', `${r.out[0]}\nprintf '%s|%s' "$PATH" "\${_ffb-}\${_ffp-}\${_ffr-}"`], { env: { ...process.env, PATH }, encoding: 'utf8' });
+  const off = (PATH: string, shell = 'bash') => {
+    const sh = run(PATH, shell);
+    assert.equal(sh.status, 0, sh.stderr);
+    const [got, left] = sh.stdout.split('|');
+    assert.equal(left, '', 'no variable of its own is left behind');
+    return got;
+  };
+  assert.equal(off([bin, '/usr/local/bin', bin, '/usr/bin:/bin'].join(':')), '/usr/local/bin:/usr/bin:/bin', 'every entry that is the folder goes, the rest stay in order');
+  assert.equal(off([bin, bin, '/usr/bin'].join(':')), '/usr/bin', 'two copies side by side both go (w7184)');
+  assert.equal(off(`${bin}/:/usr/bin`), '/usr/bin', 'and one with a trailing / (w7184)');
+  assert.equal(off('/usr/bin:/bin'), '/usr/bin:/bin', 'a PATH without it is left as it was');
+  const sh = run(bin);
+  assert.equal(sh.stdout.split('|')[0], bin, 'a PATH that would end up empty is kept as it was (w7184)');
+  assert.match(sh.stderr, /PATH is left as it was/);
+  // A regex character or a # in the folder is a plain string here (w7184: sed took . as any character, and # broke it).
+  const odd = path.join(wt, 'a#b', '1.94.0', 'bin');
+  const r2 = lines({ bin: odd }, wt);
+  const lookalike = path.join(wt, 'a#b', '1x94y0', 'bin');
+  const sh2 = spawnSync(at('bash'), ['-c', `${r2.out[0]}\nprintf '%s' "$PATH"`], { env: { ...process.env, PATH: [odd, lookalike, '/usr/bin'].join(':') }, encoding: 'utf8' });
+  assert.equal(sh2.status, 0, sh2.stderr);
+  assert.equal(sh2.stdout, `${lookalike}:/usr/bin`);
+  // A Mac's agents' shell is zsh: the same line there, where zsh is installed.
+  if (at('zsh')) assert.equal(off([bin, bin, '/usr/bin'].join(':'), 'zsh'), '/usr/bin', 'zsh too');
+  if (at('sh')) assert.equal(off([bin, '/usr/bin'].join(':'), 'sh'), '/usr/bin', 'and plain sh');
 });
 
 test('w7183: findRustc takes the pinned rustc first, and a missing or broken one falls back to the PATH as before', { skip: isWin && 'a fake rustc is a shell script: Mac and Linux' }, () => {
