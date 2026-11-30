@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { BOOT_CLOCK_SLACK_MS, bootedAtMs, initBootAnchor, lockDeadSinceBoot, pidAlive, pidState, resetBootAnchor } from '../machine/pids.ts';
+import { BOOT_CLOCK_SLACK_MS, anchorFromEarlierBoot, anchorSavedMs, bootAnchorWarning, bootedAtMs, initBootAnchor, lockDeadSinceBoot, pidAlive, pidState, resetBootAnchor } from '../machine/pids.ts';
 import { borrowPair, foreignTicket, launchCheck, layOut, linkInto, refillSlot, slotFree } from '../machine/timedRunner.ts';
 import { benchQueueDir, queueTickets } from '../machine/benchQueue.ts';
 import { benchLockDir } from '../machine/benchLock.ts';
@@ -179,4 +179,81 @@ test('w7132 review: the boot is the earliest seen in this boot, so a clock set f
   resetBootAnchor();
   const reboot = BOOT + 5 * 3600_000;
   assert.equal(initBootAnchor(file, reboot + 90_000, 90), reboot);
+});
+
+test('w7207: an anchor saved before this boot began is an earlier boot\'s (power flapping); warn-only, it is still taken; this boot\'s own anchor is not flagged', (t) => {
+  t.after(resetBootAnchor);
+  const file = path.join(tmpDir('w7207anchor-', t), 'daemon', 'boot-anchor.json');
+  resetBootAnchor();
+  // a long boot, then a cut: the anchor file says boot BOOT, last saved at uptime 3 h
+  initBootAnchor(file, BOOT + 60_000, 60);
+  bootedAtMs(BOOT + 3 * 3600_000, 3 * 3600);
+  // a short boot after it: 20 min, cut again. Its uptime (20 min) is less than the saved 3 h: started again, no warning
+  resetBootAnchor();
+  const short = BOOT + 3 * 3600_000 + 30_000;
+  assert.equal(initBootAnchor(file, short + 60_000, 60), short);
+  assert.equal(bootAnchorWarning, undefined);
+  bootedAtMs(short + 20 * 60_000, 20 * 60);
+  // the next boot comes up 10 s after that cut and its daemon starts at uptime 25 min (longer than the short boot ran):
+  // the uptime test alone takes the short boot's anchor; its last save (the short boot's minute 20) is before this boot began
+  resetBootAnchor();
+  const next = short + 20 * 60_000 + 10_000;
+  const s = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.equal(anchorFromEarlierBoot(s, next), true);
+  assert.equal(initBootAnchor(file, next + 25 * 60_000, 25 * 60), short, 'warn-only: the earlier boot is still taken (fewer locks dead)');
+  assert.match(bootAnchorWarning ?? '', /an earlier boot's \(w7207, warn-only/);
+  // a lease the short boot left (written at its minute 10) is not before this (taken) boot: held, as before; the raw boot frees it
+  const shortLease = short + 10 * 60_000;
+  assert.equal(lockDeadSinceBoot(shortLease, 4242, bootedAtMs(next + 25 * 60_000, 25 * 60), () => true), false);
+  assert.equal(lockDeadSinceBoot(shortLease, 4242, next, () => true), true, 'what enforcing would free');
+  // this boot's own anchor, read back by a restarted daemon (a deploy), is not flagged, even after a 2 h forward clock step
+  assert.equal(anchorFromEarlierBoot(JSON.parse(fs.readFileSync(file, 'utf8')), next), false);
+  // the running daemon saved at its minute 39, after the step (it saves once a minute)
+  bootedAtMs(next + 39 * 60_000 + 2 * 3600_000, 39 * 60);
+  resetBootAnchor();
+  initBootAnchor(file, next + 40 * 60_000 + 2 * 3600_000, 40 * 60);
+  assert.equal(bootAnchorWarning, undefined, 'saved each minute with the stepped clock, so not older than the raw boot');
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).suspect?.boot, short, 'the verdict of the first start is carried on');
+  // the known gap: a restart whose last save came before a step larger than that save's uptime reads this boot's anchor as
+  // older (shown on a file without the verdict); warn-only keeps it, so nothing more is freed
+  const f = JSON.parse(fs.readFileSync(file, 'utf8'));
+  delete f.suspect;
+  fs.writeFileSync(file, JSON.stringify(f));
+  resetBootAnchor();
+  assert.equal(initBootAnchor(file, next + 41 * 60_000 + 50 * 3600_000, 41 * 60), short);
+  assert.match(bootAnchorWarning ?? '', /warn-only/);
+  // a torn save time with no usable fields is an earlier boot's (not this boot's proof)
+  assert.equal(anchorFromEarlierBoot({}, next), true);
+  assert.equal(anchorSavedMs({ boot: 1000, uptime: 2, at: 'x' }), 3000);
+});
+
+test('w7207 review (w7214): the earlier-boot verdict stays in the anchor file across saves and restarts, and goes once the anchor moves; nothing changes the boot taken', (t) => {
+  t.after(resetBootAnchor);
+  const file = path.join(tmpDir('w7214anchor-', t), 'daemon', 'boot-anchor.json');
+  const read = () => JSON.parse(fs.readFileSync(file, 'utf8'));
+  const short = BOOT;
+  const next = BOOT + 20 * 60_000 + 10_000;
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  // the short boot's last save: at its minute 20
+  fs.writeFileSync(file, JSON.stringify({ boot: short, uptime: 1200, at: new Date(short + 1200_000).toISOString() }));
+  resetBootAnchor();
+  assert.equal(initBootAnchor(file, next + 25 * 60_000, 25 * 60), short, 'warn-only: taken');
+  assert.deepEqual(read().suspect, { boot: short, saved: new Date(short + 1200_000).toISOString() }, 'the verdict is in the file');
+  bootedAtMs(next + 26 * 60_000, 26 * 60);
+  assert.equal(read().suspect?.boot, short, 'kept in the once-a-minute save');
+  resetBootAnchor();
+  assert.equal(initBootAnchor(file, next + 30 * 60_000, 30 * 60), short);
+  assert.equal(bootAnchorWarning, undefined, 'a restarted daemon does not log it again');
+  assert.equal(read().suspect?.boot, short, 'but carries it on');
+  // a clock set back far enough that the raw boot is earlier than the suspect one: the anchor moves and the verdict goes
+  bootedAtMs(next + 31 * 60_000 - 3 * 3600_000, 31 * 60);
+  assert.equal(read().suspect, undefined);
+  // the slack's edge: saved exactly ANCHOR_SAVE_SLACK_MS before the raw boot is this boot's; 1 ms more is an earlier boot's
+  assert.equal(anchorFromEarlierBoot({ at: new Date(next - 5_000).toISOString() }, next), false);
+  assert.equal(anchorFromEarlierBoot({ at: new Date(next - 5_001).toISOString() }, next), true);
+  // a corrupt but valid boot (beyond what a Date can print) is still taken as before, never the later raw boot
+  fs.writeFileSync(file, JSON.stringify({ boot: -1e17, uptime: 10, at: '2026-11-01T00:00:00.000Z' }));
+  resetBootAnchor();
+  assert.equal(initBootAnchor(file, next + 3600_000, 3600), -1e17);
+  assert.match(bootAnchorWarning ?? '', /-100000000000000000/);
 });

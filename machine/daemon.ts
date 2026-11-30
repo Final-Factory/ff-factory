@@ -45,7 +45,7 @@ import { DaemonWrites, SlotCaches, asDaemonWrite, idleForRefresh, inFolder, with
 import { makeSharedLockDirs } from './sharedLockPaths.ts';
 import { lockIn } from './lockIn.ts';
 import { playersRpcHandlers, processStartTimes } from './playersBroker.ts';
-import { bootAnchorFile, bootedAtMs, initBootAnchor } from './pids.ts';
+import { bootAnchorFile, bootAnchorWarning, bootedAtMs, initBootAnchor } from './pids.ts';
 import { brokerLauncher } from './playersLaunch.ts';
 import { longRunsRpcHandlers, longRunsSetting } from './longRuns.ts';
 import { playerFenceFor, type PlayerFence } from './playerFence.ts';
@@ -2676,7 +2676,10 @@ export class Daemon {
       log(`agent hosts: could not look for them: ${(e as Error).message}`);
     }
     // w7132: this boot's earliest boot time, kept across daemon restarts, for the before-boot rule of the lock readers (pids.ts).
-    if (this.cfg.root) initBootAnchor(bootAnchorFile(this.cfg.root));
+    if (this.cfg.root) {
+      initBootAnchor(bootAnchorFile(this.cfg.root));
+      if (bootAnchorWarning) log(bootAnchorWarning);
+    }
     this.startGuard();
     this.startSlotFence();
     this.startSlotHomes();
