@@ -49,6 +49,7 @@ export const FEATURE_KEYS = [
   'licenseClientHeal',
   'runnerEnvHeal',
   'runnerPlace',
+  'runnerStart',
   'pathFence',
   'storeLock',
   'sharedLock',
