@@ -193,3 +193,18 @@ test('w4290: a | or ; inside quotes is text, not a separator', () => {
     assert.match(checkPlayerLaunch(cmd, 'slot2') ?? '', /outside a player slot/, cmd);
   }
 });
+
+test('w7175: both player refusals tell a worker on a pre-broker branch to run origin/master\'s player_slots.py from $TMPDIR', () => {
+  const direct = checkPlayerLaunch('V:/ffw/tmp/ffa-1/builds/abc-win/player/finalfactory.exe -x') ?? '';
+  const files: Record<string, string> = { 'V:/ffw/tmp/ffa-1/run_legs.sh': '#!/bin/bash\n"$1" -x &\n' };
+  const script =
+    checkScriptPlayerLaunch('bash "$TMPDIR/run_legs.sh" V:/ffw/tmp/ffa-1/builds/abc-win/player/finalfactory.exe', 'V:/ffw/sandboxes/slot2', { TMPDIR: 'V:/ffw/tmp/ffa-1' }, (p) => files[p.replace(/\\/g, '/')]) ?? '';
+  for (const why of [direct, script]) {
+    assert.match(why, /players broker/);
+    assert.match(why, /PermissionError\(13/);
+    assert.match(why, /git show origin\/master:scripts\/nightly\/player_slots\.py > \$TMPDIR\/ps\/nightly\/player_slots\.py/);
+    assert.match(why, /git show origin\/master:scripts\/bench\/daemon_rpc\.py > \$TMPDIR\/ps\/bench\/daemon_rpc\.py/);
+    assert.match(why, /python \$TMPDIR\/ps\/nightly\/player_slots\.py launch --detach --sha <label> <build folder> -- <args>/);
+    assert.match(why, /'\[CrashReport\]'/);
+  }
+});
