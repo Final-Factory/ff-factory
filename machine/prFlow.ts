@@ -21,6 +21,7 @@ import { slotWriteRefusal } from './ffuSlots.ts';
 import { awayLabels, awayLabelsOf, awayNote, failedNote, mergeRunners, nextRunnerPage, runnerListPaths, settleJobs, type Leg, type Runner as GhRunner } from './awayRunners.ts';
 import { noPrCi } from './ciPaths.ts';
 import { fontAtlasNoise, mayBeDynamicFont } from '../server/editorNoise.ts';
+import { pinnedClaude } from './baseline.ts';
 import { STALE_EVIDENCE, evidenceArgs, evidenceGated, evidencePython, evidenceRefusal, evidenceVerdict, findLocalPrEvidence, noScriptRefusal, updateLocalPlugin } from './evidenceGate.ts';
 import { isMainModule } from './isMain.ts';
 
@@ -650,7 +651,8 @@ export const realPrDeps: PrDeps = {
   write: (s) => void process.stdout.write(s),
   sleep: (ms) => void Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms),
   evidenceScript: () => findLocalPrEvidence(),
-  updatePlugin: () => updateLocalPlugin(),
+  // w7004 step 7: the pinned claude, as the daemon's agents run it.
+  updatePlugin: () => updateLocalPlugin(process.env, process.platform, pinnedClaude()),
   env: process.env,
   cwd: process.cwd(),
 };

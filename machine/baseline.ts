@@ -43,14 +43,24 @@ export function agentClaude(configured: string | undefined, platform: NodeJS.Pla
 export function pinnedClaude(
   platform: NodeJS.Platform = process.platform,
   arch: string = process.arch,
-  d: { resolve?: (id: string) => string; isFile?: (p: string) => boolean; why?: (why: string) => void } = {},
+  d: { resolve?: (id: string) => string; isFile?: (p: string) => boolean; why?: (why: string) => void; musl?: boolean } = {},
 ): string | undefined {
-  const id = `@anthropic-ai/claude-agent-sdk-${platform}-${arch}`;
-  let exe: string;
-  try {
-    exe = path.join(path.dirname((d.resolve ?? createRequire(import.meta.url).resolve)(`${id}/package.json`)), platform === 'win32' ? 'claude.exe' : 'claude');
-  } catch {
-    d.why?.(`no ${id} installed`);
+  // w7004 step 7: on a musl Linux (Alpine) the SDK's `-musl` package, as the SDK's own picker does; the glibc build cannot
+  // start there. Its glibc one is looked for after it, as before.
+  const base = `@anthropic-ai/claude-agent-sdk-${platform}-${arch}`;
+  const ids = platform === 'linux' && (d.musl ?? isMusl()) ? [`${base}-musl`, base] : [base];
+  const resolve = d.resolve ?? createRequire(import.meta.url).resolve;
+  let exe: string | undefined;
+  for (const c of ids) {
+    try {
+      exe = path.join(path.dirname(resolve(`${c}/package.json`)), platform === 'win32' ? 'claude.exe' : 'claude');
+      break;
+    } catch {
+      // the next one
+    }
+  }
+  if (exe === undefined) {
+    d.why?.(`no ${ids.join(' or ')} installed`);
     return undefined;
   }
   const isFile = d.isFile ?? ((p: string) => {
@@ -63,6 +73,16 @@ export function pinnedClaude(
   if (isFile(exe)) return exe;
   d.why?.(`no file at ${exe}`);
   return undefined;
+}
+
+/** A Linux whose C library is musl, not glibc: Node's own report names no glibc runtime there (the SDK's test too). */
+export function isMusl(): boolean {
+  if (process.platform !== 'linux') return false;
+  try {
+    return !(process.report?.getReport() as { header?: { glibcVersionRuntime?: string } } | undefined)?.header?.glibcVersionRuntime;
+  } catch {
+    return false;
+  }
 }
 
 /** The baseline's python when the daemon has no trusted one and only a Microsoft Store alias was found (w6899). */

@@ -99,11 +99,13 @@ export const STALE_EVIDENCE = /this pr_evidence\.py is ff-agents (\S+), but (\S+
  * every gated merge on a machine (w4873, 1.34.382 against 1.34.383). Answers what went wrong, or undefined when it worked.
  * 2.9 to 3.3 s on LothDesktop (measured, 2026-11-20).
  */
-export function updateLocalPlugin(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): string | undefined {
-  const opts = { encoding: 'utf8', windowsHide: true, timeout: 5 * 60_000, env } as const;
+export function updateLocalPlugin(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform, claude?: string, spawn = spawnSync): string | undefined {
+  // w7004 step 7: the pinned claude (the Agent SDK's binary, baseline.ts pinnedClaude) when it is there, with its own updater
+  // off, as the daemon's agents run it; the PATH's claude only when it is not.
+  const opts = { encoding: 'utf8', windowsHide: true, timeout: 5 * 60_000, env: { ...env, DISABLE_AUTOUPDATER: '1' } } as const;
   for (const args of [['plugin', 'marketplace', 'update', 'final-factory-agents'], ['plugin', 'update', 'ff-agents@final-factory-agents']]) {
-    // claude is an npm shim (claude.cmd) on Windows, which spawnSync runs only through a shell; the words are fixed.
-    const r = platform === 'win32' ? spawnSync(`claude ${args.join(' ')}`, { ...opts, shell: true }) : spawnSync('claude', args, opts);
+    // The PATH's claude is an npm shim (claude.cmd) on Windows, which spawnSync runs only through a shell; the words are fixed.
+    const r = claude ? spawn(claude, args, opts) : platform === 'win32' ? spawn(`claude ${args.join(' ')}`, { ...opts, shell: true }) : spawn('claude', args, opts);
     if (r.status !== 0) return `claude ${args.join(' ')}: ${(r.stderr || r.stdout || r.error?.message || `exit ${r.status}`).replace(/\s+/g, ' ').trim().slice(0, 300)}`;
   }
   return undefined;
