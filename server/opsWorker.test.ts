@@ -533,6 +533,15 @@ test("every new job and every change of caller starts a fresh conversation and p
 });
 
 /** w1133 (lothsahn, 2026-10-12: "Every time you call the ops worker with a new request, you should clear its context or use a new session. Same thing with Ben's operator"). */
+// w7156: the turn a send started has ended, not just 300 ms passed. On a loaded Windows CI runner a 300 ms sleep alone left
+// the fake turn still running, and the next send was refused as "busy with your open job": w5508 (run 46331055107) and
+// w855 (run 46342899493).
+async function turnEnded(sessions: SessionManager) {
+  await new Promise((r) => setTimeout(r, 300));
+  const h = () => sessions.get(OPS_ID);
+  for (const end = Date.now() + 15_000; h() && isMidTurn(h()!.info) && Date.now() < end; ) await new Promise((r) => setTimeout(r, 20));
+}
+
 function freshJobRig(opts: { slowStepMs?: number } = {}) {
   setQueryForTesting(fakeQuery({ stepMs: 1, slowStepMs: opts.slowStepMs ?? 1 }) as never);
   const dir = tmpDir('ffsb-ops-n-');
@@ -552,12 +561,7 @@ function freshJobRig(opts: { slowStepMs?: number } = {}) {
     now: () => st.clock,
   });
   const h = () => sessions.get(OPS_ID);
-  // w7156: the turn a send started has ended, not just 300 ms passed. On a loaded Windows CI runner a 300 ms sleep alone
-  // left the fake turn still running, and w5508's next plain send was refused as "busy with your open job" (run 46331055107).
-  const settle = async () => {
-    await new Promise((r) => setTimeout(r, 300));
-    for (const end = Date.now() + 15_000; h() && isMidTurn(h().info) && Date.now() < end; ) await new Promise((r) => setTimeout(r, 20));
-  };
+  const settle = () => turnEnded(sessions);
   const newJobLines = () => store.readTranscript(OPS_ID, 200).filter((e) => e.kind === 'system' && /A new job from .*: a fresh conversation/.test(e.text)).length;
   return { ops, sessions, store, st, h, settle, newJobLines };
 }
@@ -952,14 +956,14 @@ test('w855: machine_update opens a job in a harness turn, for the person\'s own 
   assert.throws(() => ops.machineInstall(ben, { machine: 'biscuit', workId: 'w847', maxSandboxes: 2.5 }), /whole number/);
   assert.throws(() => ops.machineInstall(ben, { machine: 'biscuit', workId: 'w847', maxSandboxes: 99 }), /whole number/);
   assert.match(ops.machineInstall(ben, { machine: 'biscuit', workId: 'w847', maxSandboxes: 3 }), /new job of Ben's/);
-  await new Promise((r) => setTimeout(r, 300));
+  await turnEnded(sessions);
   const sent = store.readTranscript(OPS_ID, 20).find((e) => e.kind === 'user') as { text: string };
   assert.match(sent.text, /^\[machine update for w847, approved by Ben through that request\]/);
   assert.ok(sent.text.includes(`ssh ben-ryding@biscuit 'bash -c "$(curl -fsSL https://raw.githubusercontent.com/Final-Factory/ff-factory/3f1c2a9b8d7e6f5a4b3c2d1e0f9a8b7c6d5e4f3a/scripts/worker/install.sh)" -- --update --ref 3f1c2a9b8d7e6f5a4b3c2d1e0f9a8b7c6d5e4f3a --root /home/ben-ryding/ffw --max-sandboxes 3 --machine-config warn'`), sent.text);
   assert.match(sent.text, /This job is the step left on w847/);
   // Windows, and an update that changes nothing.
   ops.machineInstall(ben, { machine: 'beast', workId: 'w847' });
-  await new Promise((r) => setTimeout(r, 300));
+  await turnEnded(sessions);
   const win = store.readTranscript(OPS_ID, 40).filter((e) => e.kind === 'user').at(-1) as { text: string };
   assert.ok(win.text.includes(`-Update -Ref 3f1c2a9b8d7e6f5a4b3c2d1e0f9a8b7c6d5e4f3a -Root C:\\ffw -MachineConfig warn"'`), win.text);
   assert.match(win.text, /with no setting changed/);
@@ -975,12 +979,12 @@ test('w855: machine_update opens a job in a harness turn, for the person\'s own 
   assert.throws(() => ops.machineInstall(ben, { machine: 'biscuit', workId: 'w847', devDrive: true }), /Windows feature/);
   assert.throws(() => ops.machineInstall(ben, { machine: 'beast', workId: 'w847', devDriveMaxGB: 20 }), /from 50/);
   ops.machineInstall(ben, { machine: 'beast', workId: 'w847', devDrive: true, devDriveMaxGB: 600 });
-  await new Promise((r) => setTimeout(r, 300));
+  await turnEnded(sessions);
   const dd = store.readTranscript(OPS_ID, 60).filter((e) => e.kind === 'user').at(-1) as { text: string };
   assert.ok(dd.text.includes(`-Update -Ref 3f1c2a9b8d7e6f5a4b3c2d1e0f9a8b7c6d5e4f3a -Root C:\\ffw -DevDrive -DevDriveMaxGB 600 -MachineConfig warn"'`), dd.text);
   assert.doesNotMatch(dd.text, /MoveToDevDrive/);
   ops.machineInstall(ben, { machine: 'beast', workId: 'w847', moveToDevDrive: true });
-  await new Promise((r) => setTimeout(r, 300));
+  await turnEnded(sessions);
   const mv = store.readTranscript(OPS_ID, 80).filter((e) => e.kind === 'user').at(-1) as { text: string };
   assert.ok(mv.text.includes(`-Update -Ref 3f1c2a9b8d7e6f5a4b3c2d1e0f9a8b7c6d5e4f3a -Root C:\\ffw -MoveToDevDrive -MachineConfig warn"'`), mv.text);
   assert.match(mv.text, /refuses, naming them, while an agent is in a sandbox/);
@@ -989,12 +993,12 @@ test('w855: machine_update opens a job in a harness turn, for the person\'s own 
   assert.throws(() => ops.machineInstall(ben, { machine: 'beast', workId: 'w847', workerFence: 'maybe' as never }), /worker_fence: on or off/);
   assert.throws(() => ops.machineInstall(ben, { machine: 'biscuit', workId: 'w847', workerFence: '' as never }), /worker_fence: on or off/);
   ops.machineInstall(ben, { machine: 'beast', workId: 'w847', workerFence: 'off' });
-  await new Promise((r) => setTimeout(r, 300));
+  await turnEnded(sessions);
   const wfWin = store.readTranscript(OPS_ID, 100).filter((e) => e.kind === 'user').at(-1) as { text: string };
   assert.ok(wfWin.text.includes(`-Update -Ref 3f1c2a9b8d7e6f5a4b3c2d1e0f9a8b7c6d5e4f3a -Root C:\\ffw -WorkerFence off -MachineConfig warn"'`), wfWin.text);
   assert.match(wfWin.text, /with these settings changed: -WorkerFence off/);
   ops.machineInstall(ben, { machine: 'biscuit', workId: 'w847', maxUnity: 1, workerFence: 'on' });
-  await new Promise((r) => setTimeout(r, 300));
+  await turnEnded(sessions);
   const wfLin = store.readTranscript(OPS_ID, 120).filter((e) => e.kind === 'user').at(-1) as { text: string };
   assert.ok(wfLin.text.includes(`--update --ref 3f1c2a9b8d7e6f5a4b3c2d1e0f9a8b7c6d5e4f3a --root /home/ben-ryding/ffw --max-unity 1 --worker-fence on --machine-config warn'`), wfLin.text);
   assert.deepEqual(workerUpdateFlags('win32', {}, {}, 'on'), ['-WorkerFence on']);
@@ -1004,12 +1008,12 @@ test('w855: machine_update opens a job in a harness turn, for the person\'s own 
   assert.throws(() => ops.machineInstall(ben, { machine: 'beast', workId: 'w847', workerCaps: 'maybe' as never }), /worker_caps: off, warn or enforce/);
   assert.throws(() => ops.machineInstall(ben, { machine: 'biscuit', workId: 'w847', workerCaps: '' as never }), /worker_caps: off, warn or enforce/);
   ops.machineInstall(ben, { machine: 'beast', workId: 'w847', workerCaps: 'off' });
-  await new Promise((r) => setTimeout(r, 300));
+  await turnEnded(sessions);
   const wcWin = store.readTranscript(OPS_ID, 120).filter((e) => e.kind === 'user').at(-1) as { text: string };
   assert.ok(wcWin.text.includes(`-Update -Ref 3f1c2a9b8d7e6f5a4b3c2d1e0f9a8b7c6d5e4f3a -Root C:\\ffw -WorkerCaps off -MachineConfig warn"'`), wcWin.text);
   assert.match(wcWin.text, /with these settings changed: -WorkerCaps off/);
   ops.machineInstall(ben, { machine: 'biscuit', workId: 'w847', workerFence: 'on', workerCaps: 'enforce' });
-  await new Promise((r) => setTimeout(r, 300));
+  await turnEnded(sessions);
   const wcLin = store.readTranscript(OPS_ID, 140).filter((e) => e.kind === 'user').at(-1) as { text: string };
   assert.ok(wcLin.text.includes(`--worker-fence on --worker-caps enforce --machine-config warn'`), wcLin.text);
   assert.deepEqual(workerUpdateFlags('win32', {}, {}, undefined, 'warn'), ['-WorkerCaps warn']);
@@ -1020,7 +1024,7 @@ test('w855: machine_update opens a job in a harness turn, for the person\'s own 
   assert.throws(() => ops.machineInstall(ben, { machine: 'biscuit', workId: 'w847', transcriptLock: '' as never }), /transcript_lock: on or off/);
   assert.throws(() => ops.machineInstall(ben, { machine: 'beast', workId: 'w847', transcriptLock: 'on' }), /transcript_lock: Linux only \(the macOS fence already does this; docs\/transcript-seal\.md\)/);
   ops.machineInstall(ben, { machine: 'biscuit', workId: 'w847', workerFence: 'on', transcriptLock: 'on' });
-  await new Promise((r) => setTimeout(r, 300));
+  await turnEnded(sessions);
   const tlLin = store.readTranscript(OPS_ID, 160).filter((e) => e.kind === 'user').at(-1) as { text: string };
   assert.ok(tlLin.text.includes(`--worker-fence on --transcript-lock on --machine-config warn'`), tlLin.text);
   assert.deepEqual(workerUpdateFlags('linux', {}, {}, undefined, 'warn', 'off'), ['--worker-caps warn', '--transcript-lock off']);
@@ -1030,11 +1034,11 @@ test('w855: machine_update opens a job in a harness turn, for the person\'s own 
   assert.throws(() => ops.machineInstall(ben, { machine: 'beast', workId: 'w847', storeLock: '' as never }), /store_lock: off, warn or on/);
   assert.throws(() => ops.machineInstall(ben, { machine: 'beast', workId: 'w847', storeLock: 'enforce' as never }), /store_lock: off, warn or on/);
   ops.machineInstall(ben, { machine: 'biscuit', workId: 'w847', workerFence: 'on', storeLock: 'warn' });
-  await new Promise((r) => setTimeout(r, 300));
+  await turnEnded(sessions);
   const slLin = store.readTranscript(OPS_ID, 180).filter((e) => e.kind === 'user').at(-1) as { text: string };
   assert.ok(slLin.text.includes(`--worker-fence on --store-lock warn --machine-config warn'`), slLin.text);
   ops.machineInstall(ben, { machine: 'beast', workId: 'w847', storeLock: 'on' });
-  await new Promise((r) => setTimeout(r, 300));
+  await turnEnded(sessions);
   const slWin = store.readTranscript(OPS_ID, 200).filter((e) => e.kind === 'user').at(-1) as { text: string };
   assert.ok(slWin.text.includes(`-StoreLock on -MachineConfig warn"'`), slWin.text);
   assert.deepEqual(workerUpdateFlags('win32', {}, {}, undefined, undefined, undefined, 'off'), ['-StoreLock off']);
@@ -1047,11 +1051,11 @@ test('w855: machine_update opens a job in a harness turn, for the person\'s own 
   // w6287: the reply says the agents the new daemon adopts keep the old mode until their next host start.
   const shReply = ops.machineInstall(ben, { machine: 'biscuit', workId: 'w847', workerFence: 'on', sharedLock: 'warn' });
   assert.ok(shReply.includes(SHARED_LOCK_DELAY_NOTE), shReply);
-  await new Promise((r) => setTimeout(r, 300));
+  await turnEnded(sessions);
   const shLin = store.readTranscript(OPS_ID, 220).filter((e) => e.kind === 'user').at(-1) as { text: string };
   assert.ok(shLin.text.includes(`--worker-fence on --shared-lock warn --machine-config warn'`), shLin.text);
   ops.machineInstall(ben, { machine: 'beast', workId: 'w847', sharedLock: 'on' });
-  await new Promise((r) => setTimeout(r, 300));
+  await turnEnded(sessions);
   const shWin = store.readTranscript(OPS_ID, 240).filter((e) => e.kind === 'user').at(-1) as { text: string };
   assert.ok(shWin.text.includes(`-SharedLock on -MachineConfig warn"'`), shWin.text);
   assert.deepEqual(workerUpdateFlags('win32', {}, {}, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, 'off'), ['-SharedLock off']);
@@ -1062,7 +1066,7 @@ test('w855: machine_update opens a job in a harness turn, for the person\'s own 
   assert.throws(() => ops.machineInstall(ben, { machine: 'biscuit', workId: 'w847', editorTmpdir: '' as never }), /editor_tmpdir: on or off/);
   assert.throws(() => ops.machineInstall(ben, { machine: 'beast', workId: 'w847', editorTmpdir: 'on' }), /editor_tmpdir: macOS and Linux only, and beast is a Windows PC/);
   ops.machineInstall(ben, { machine: 'biscuit', workId: 'w847', workerFence: 'on', editorTmpdir: 'on' });
-  await new Promise((r) => setTimeout(r, 300));
+  await turnEnded(sessions);
   const etLin = store.readTranscript(OPS_ID, 220).filter((e) => e.kind === 'user').at(-1) as { text: string };
   assert.ok(etLin.text.includes(`--worker-fence on --editor-tmpdir on --machine-config warn'`), etLin.text);
   assert.deepEqual(workerUpdateFlags('darwin', {}, {}, undefined, undefined, undefined, undefined, 'off'), ['--editor-tmpdir off']);
@@ -1074,7 +1078,7 @@ test('w855: machine_update opens a job in a harness turn, for the person\'s own 
   assert.throws(() => ops.machineInstall(ben, { machine: 'biscuit', workId: 'w847', pathFence: '' as never }), /path_fence: on, warn or off/);
   assert.throws(() => ops.machineInstall(ben, { machine: 'beast', workId: 'w847', pathFence: 'off' }), /path_fence: macOS and Linux only, and beast is a Windows PC/);
   ops.machineInstall(ben, { machine: 'biscuit', workId: 'w847', workerFence: 'on', pathFence: 'off' });
-  await new Promise((r) => setTimeout(r, 300));
+  await turnEnded(sessions);
   const pfLin = store.readTranscript(OPS_ID, 240).filter((e) => e.kind === 'user').at(-1) as { text: string };
   assert.ok(pfLin.text.includes(`--worker-fence on --path-fence off --machine-config warn'`), pfLin.text);
   assert.deepEqual(workerUpdateFlags('darwin', {}, {}, undefined, undefined, undefined, undefined, undefined, 'warn'), ['--path-fence warn']);
@@ -1084,11 +1088,11 @@ test('w855: machine_update opens a job in a harness turn, for the person\'s own 
   assert.throws(() => ops.machineInstall(ben, { machine: 'biscuit', workId: 'w847', mediumAgentFolders: 'off' as never }), /medium_agent_folders: warn or on/);
   assert.throws(() => ops.machineInstall(ben, { machine: 'beast', workId: 'w847', mediumAgentFolders: '' as never }), /medium_agent_folders: warn or on/);
   ops.machineInstall(ben, { machine: 'biscuit', workId: 'w847', workerFence: 'on', mediumAgentFolders: 'on' });
-  await new Promise((r) => setTimeout(r, 300));
+  await turnEnded(sessions);
   const mfLin = store.readTranscript(OPS_ID, 260).filter((e) => e.kind === 'user').at(-1) as { text: string };
   assert.ok(mfLin.text.includes(`--worker-fence on --medium-agent-folders on --machine-config warn'`), mfLin.text);
   ops.machineInstall(ben, { machine: 'beast', workId: 'w847', mediumAgentFolders: 'warn' });
-  await new Promise((r) => setTimeout(r, 300));
+  await turnEnded(sessions);
   const mfWin = store.readTranscript(OPS_ID, 280).filter((e) => e.kind === 'user').at(-1) as { text: string };
   assert.ok(mfWin.text.includes(`-MediumAgentFolders warn -MachineConfig warn"'`), mfWin.text);
   assert.deepEqual(workerUpdateFlags('win32', {}, {}, undefined, undefined, undefined, undefined, undefined, undefined, 'on'), ['-MediumAgentFolders on']);
@@ -1099,7 +1103,7 @@ test('w855: machine_update opens a job in a harness turn, for the person\'s own 
   assert.throws(() => ops.machineInstall(ben, { machine: 'beast', workId: 'w847', toolsDiskLock: 'off' as never }), /tools_disk_lock: warn or on/);
   assert.throws(() => ops.machineInstall(ben, { machine: 'biscuit', workId: 'w847', toolsDiskLock: 'on' }), /tools_disk_lock: Windows only, and biscuit is not a Windows PC/);
   ops.machineInstall(ben, { machine: 'beast', workId: 'w847', toolsDiskLock: 'warn' });
-  await new Promise((r) => setTimeout(r, 300));
+  await turnEnded(sessions);
   const tdWin = store.readTranscript(OPS_ID, 300).filter((e) => e.kind === 'user').at(-1) as { text: string };
   assert.ok(tdWin.text.includes(`-ToolsDiskLock warn -MachineConfig warn"'`), tdWin.text);
   assert.deepEqual(workerUpdateFlags('win32', {}, {}, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, 'on'), ['-ToolsDiskLock on']);
@@ -1108,7 +1112,7 @@ test('w855: machine_update opens a job in a harness turn, for the person\'s own 
   assert.throws(() => ops.machineInstall(ben, { machine: 'biscuit', workId: 'w847', winCiFirst: 'enforce' }), /win_ci_first: Windows only, and biscuit is not a Windows PC/);
   for (const m of ['off', 'warn', 'enforce'] as const) {
     ops.machineInstall(ben, { machine: 'beast', workId: 'w847', winCiFirst: m });
-    await new Promise((r) => setTimeout(r, 300));
+    await turnEnded(sessions);
     const cfWin = store.readTranscript(OPS_ID, 320).filter((e) => e.kind === 'user').at(-1) as { text: string };
     assert.ok(cfWin.text.includes(`-WinCiFirst ${m} -MachineConfig warn"'`), cfWin.text);
   }
@@ -1120,7 +1124,7 @@ test('w855: machine_update opens a job in a harness turn, for the person\'s own 
   assert.throws(() => ops.machineInstall(ben, { machine: 'beast', workId: 'w847', runnerPriority: 'enforce' }), /runner_priority enforce: not on beast \(Ben's hold on BEAST's system settings/);
   for (const m of ['off', 'warn'] as const) {
     ops.machineInstall(ben, { machine: 'beast', workId: 'w847', runnerPriority: m });
-    await new Promise((r) => setTimeout(r, 300));
+    await turnEnded(sessions);
     const rpWin = store.readTranscript(OPS_ID, 340).filter((e) => e.kind === 'user').at(-1) as { text: string };
     assert.ok(rpWin.text.includes(`-RunnerPriority ${m} -MachineConfig warn"'`), rpWin.text);
   }
@@ -1130,7 +1134,7 @@ test('w855: machine_update opens a job in a harness turn, for the person\'s own 
   for (const bad of ['off', 'enforce', '']) assert.throws(() => ops.machineInstall(ben, { machine: 'beast', workId: 'w847', hostRestage: bad as never }), /host_restage: warn or on/);
   for (const m of ['warn', 'on'] as const) {
     ops.machineInstall(ben, { machine: 'beast', workId: 'w847', hostRestage: m });
-    await new Promise((r) => setTimeout(r, 300));
+    await turnEnded(sessions);
     const hrWin = store.readTranscript(OPS_ID, 340).filter((e) => e.kind === 'user').at(-1) as { text: string };
     assert.ok(hrWin.text.includes(`-HostRestage ${m} -MachineConfig warn"'`), hrWin.text);
   }
@@ -1141,7 +1145,7 @@ test('w855: machine_update opens a job in a harness turn, for the person\'s own 
   for (const bad of ['enforce', 'ON', '']) assert.throws(() => ops.machineInstall(ben, { machine: 'beast', workId: 'w847', longRuns: bad as never }), /long_runs: off, warn or on/);
   for (const m of ['off', 'warn', 'on'] as const) {
     ops.machineInstall(ben, { machine: 'beast', workId: 'w847', longRuns: m });
-    await new Promise((r) => setTimeout(r, 300));
+    await turnEnded(sessions);
     const lrWin = store.readTranscript(OPS_ID, 340).filter((e) => e.kind === 'user').at(-1) as { text: string };
     assert.ok(lrWin.text.includes(`-LongRuns ${m} -MachineConfig warn"'`), lrWin.text);
   }
@@ -1152,7 +1156,7 @@ test('w855: machine_update opens a job in a harness turn, for the person\'s own 
   for (const bad of ['on', 'ENFORCE', '']) assert.throws(() => ops.machineInstall(ben, { machine: 'beast', workId: 'w847', runnerEnvHeal: bad as never }), /runner_env_heal: off, warn or enforce/);
   for (const m of ['off', 'warn', 'enforce'] as const) {
     ops.machineInstall(ben, { machine: 'beast', workId: 'w847', runnerEnvHeal: m });
-    await new Promise((r) => setTimeout(r, 300));
+    await turnEnded(sessions);
     const rhWin = store.readTranscript(OPS_ID, 340).filter((e) => e.kind === 'user').at(-1) as { text: string };
     assert.ok(rhWin.text.includes(`-RunnerEnvHeal ${m}`), rhWin.text);
   }
@@ -1164,7 +1168,7 @@ test('w855: machine_update opens a job in a harness turn, for the person\'s own 
   for (const bad of ['on', 'enforce', '']) assert.throws(() => ops.machineInstall(ben, { machine: 'beast', workId: 'w847', liveRunGuard: bad as never }), /live_run_guard: off or warn/);
   for (const m of ['off', 'warn'] as const) {
     ops.machineInstall(ben, { machine: 'beast', workId: 'w847', liveRunGuard: m });
-    await new Promise((r) => setTimeout(r, 300));
+    await turnEnded(sessions);
     const lrWin = store.readTranscript(OPS_ID, 360).filter((e) => e.kind === 'user').at(-1) as { text: string };
     assert.ok(lrWin.text.includes(`-LiveRunGuard ${m} -MachineConfig warn"'`), lrWin.text);
   }
@@ -1175,7 +1179,7 @@ test('w855: machine_update opens a job in a harness turn, for the person\'s own 
   assert.throws(() => ops.machineInstall(ben, { machine: 'biscuit', workId: 'w847', readLog: 'off' }), /read_log: Windows and macOS only, and biscuit is neither/);
   for (const m of ['off', 'warn'] as const) {
     ops.machineInstall(ben, { machine: 'beast', workId: 'w847', readLog: m });
-    await new Promise((r) => setTimeout(r, 300));
+    await turnEnded(sessions);
     const rlWin = store.readTranscript(OPS_ID, 360).filter((e) => e.kind === 'user').at(-1) as { text: string };
     assert.ok(rlWin.text.includes(`-ReadLog ${m} -MachineConfig warn"'`), rlWin.text);
   }
@@ -1186,7 +1190,7 @@ test('w855: machine_update opens a job in a harness turn, for the person\'s own 
   for (const bad of ['yes', 'enforce', '']) assert.throws(() => ops.machineInstall(ben, { machine: 'beast', workId: 'w847', editorGitPackages: bad as never }), /editor_git_packages: off, warn or on/);
   for (const m of ['off', 'warn', 'on'] as const) {
     ops.machineInstall(ben, { machine: 'beast', workId: 'w847', editorGitPackages: m });
-    await new Promise((r) => setTimeout(r, 300));
+    await turnEnded(sessions);
     const egWin = store.readTranscript(OPS_ID, 360).filter((e) => e.kind === 'user').at(-1) as { text: string };
     assert.ok(egWin.text.includes(`-EditorGitPackages ${m} -MachineConfig warn"'`), egWin.text);
   }
@@ -1196,7 +1200,7 @@ test('w855: machine_update opens a job in a harness turn, for the person\'s own 
   for (const bad of ['yes', 'enforce', '']) assert.throws(() => ops.machineInstall(ben, { machine: 'beast', workId: 'w847', slotFence: bad as never }), /slot_fence: off, warn or on/);
   for (const m of ['off', 'warn', 'on'] as const) {
     ops.machineInstall(ben, { machine: 'beast', workId: 'w847', slotFence: m });
-    await new Promise((r) => setTimeout(r, 300));
+    await turnEnded(sessions);
     const sfWin = store.readTranscript(OPS_ID, 360).filter((e) => e.kind === 'user').at(-1) as { text: string };
     assert.ok(sfWin.text.includes(`-SlotFence ${m} -MachineConfig warn"'`), sfWin.text);
   }
@@ -1205,7 +1209,7 @@ test('w855: machine_update opens a job in a harness turn, for the person\'s own 
   // w5616: each slot's Claude Code home, off, warn or on and nothing else, every OS; the link and ssh routes both carry it.
   for (const bad of ['yes', 'enforce', '']) assert.throws(() => ops.machineInstall(ben, { machine: 'biscuit', workId: 'w847', slotClaudeHome: bad as never }), /slot_claude_home: off, warn or on/);
   ops.machineInstall(ben, { machine: 'beast', workId: 'w847', slotClaudeHome: 'warn' });
-  await new Promise((r) => setTimeout(r, 300));
+  await turnEnded(sessions);
   const schWin = store.readTranscript(OPS_ID, 360).filter((e) => e.kind === 'user').at(-1) as { text: string };
   assert.ok(schWin.text.includes(`-SlotClaudeHome warn -MachineConfig warn"'`), schWin.text);
   // w7070: warn or on is followed by the agent tools publish (the installer's tools form), so the homes the new daemon makes
@@ -1213,7 +1217,7 @@ test('w855: machine_update opens a job in a harness turn, for the person\'s own 
   assert.ok(schWin.text.includes(` -Tools -Ref `), schWin.text);
   for (const m of ['off', 'warn', 'on'] as const) {
     ops.machineInstall(ben, { machine: 'biscuit', workId: 'w847', slotClaudeHome: m });
-    await new Promise((r) => setTimeout(r, 300));
+    await turnEnded(sessions);
     const schLin = store.readTranscript(OPS_ID, 360).filter((e) => e.kind === 'user').at(-1) as { text: string };
     assert.ok(schLin.text.includes(`--slot-claude-home ${m} --machine-config warn'`), schLin.text);
     assert.equal(schLin.text.includes(`-- --tools --ref `), m !== 'off', `${m}: ${schLin.text}`);
@@ -1224,7 +1228,7 @@ test('w855: machine_update opens a job in a harness turn, for the person\'s own 
   // w6913: the helper baseline report, off, warn or on and nothing else; the link and ssh routes both carry it.
   for (const bad of ['yes', 'enforce', '']) assert.throws(() => ops.machineInstall(ben, { machine: 'beast', workId: 'w847', helperHeal: bad as never }), /helper_heal: off, warn or on/);
   ops.machineInstall(ben, { machine: 'beast', workId: 'w847', helperHeal: 'off' });
-  await new Promise((r) => setTimeout(r, 300));
+  await turnEnded(sessions);
   const hhWin = store.readTranscript(OPS_ID, 360).filter((e) => e.kind === 'user').at(-1) as { text: string };
   assert.ok(hhWin.text.includes(`-HelperHeal off -MachineConfig warn"'`), hhWin.text);
   assert.ok(!hhWin.text.includes(' -Tools -Ref '), 'another setting runs no tools publish (w5616)');
