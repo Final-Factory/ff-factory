@@ -51,10 +51,11 @@ export interface RescueTarget {
    */
   commonDir?: string;
   /**
-   * w7160: a game sandbox's own checkout, whose repository earlier workers used too: its other branches and stashes count
-   * only when they moved since this worker's switch onto its branch (surveyCheckout sinceSwitch).
+   * w7160: a game sandbox's own checkout, whose repository earlier workers used too: when this worker was first placed in it
+   * (unix seconds, the daemon's placement record). Its other branches and stashes then count only when they moved since
+   * (surveyCheckout placedAt). Unset: every one counts.
    */
-  sinceSwitch?: boolean;
+  placedAt?: number;
 }
 
 export interface MoveRescueDeps {
@@ -447,9 +448,10 @@ async function otherTips(git: MoveRescueDeps['git'], dir: string, head: string, 
     const lacking = new Set(rl.out.split('\n').map((l) => l.trim()));
     for (const [sha, ref] of heads) {
       if (!lacking.has(sha)) continue;
-      // w7160: in a game sandbox, a branch nobody moved since this worker's switch is an earlier worker's (a slot repo keeps
-      // every branch it was switched through), so it is counted, not saved under this worker's request.
-      if (since !== undefined && ((await refTouched(git, dir, ref)) ?? 0) < since) {
+      // w7160: in a game sandbox, a branch nobody moved since this worker was placed is an earlier worker's (a slot repo
+      // keeps every branch it was switched through), so it is counted, not saved under this worker's request. The w7163
+      // review, P3: one with no reflog to say when counts as this worker's (the rule errs toward saving).
+      if (since !== undefined && ((await refTouched(git, dir, ref)) ?? Infinity) < since) {
         earlier++;
         continue;
       }
@@ -461,8 +463,8 @@ async function otherTips(git: MoveRescueDeps['git'], dir: string, head: string, 
     const st = await git(['log', '-g', '--date=unix', '--format=%H %gd', 'refs/stash', '--'], dir, READ_ONLY_GIT);
     const entries = st.code === 0 ? st.out.split('\n').map((l) => l.trim().split(' ')).filter((p) => /^[0-9a-f]{40,64}$/.test(p[0] ?? '')) : [[has.out.trim()]];
     entries.forEach(([sha, gd], i) => {
-      // w7160: a stash made before this worker's switch is an earlier worker's.
-      if (since !== undefined && (entryTime(gd) ?? 0) < since) earlier++;
+      // w7160: a stash made before this worker was placed is an earlier worker's (one with no entry time counts).
+      if (since !== undefined && (entryTime(gd) ?? Infinity) < since) earlier++;
       else all.push({ name: `stash@{${i}}`, sha: sha! });
     });
   }
@@ -474,7 +476,7 @@ async function otherTips(git: MoveRescueDeps['git'], dir: string, head: string, 
  * review of PR #1673, L-2: of origin's, where the new worker fetches, not of any remote's), and its other branches and
  * stashes that origin lacks (M-2).
  */
-export async function surveyCheckout(git: MoveRescueDeps['git'], dir: string, opts: { others?: boolean; sinceSwitch?: boolean } = {}): Promise<{ branch?: string; head?: string; dirty: number; unpushed: number; others?: OtherTip[]; othersLeftOut?: number; othersEarlier?: number; othersError?: string; error?: string }> {
+export async function surveyCheckout(git: MoveRescueDeps['git'], dir: string, opts: { others?: boolean; placedAt?: number } = {}): Promise<{ branch?: string; head?: string; dirty: number; unpushed: number; others?: OtherTip[]; othersLeftOut?: number; othersEarlier?: number; othersError?: string; error?: string }> {
   const head = await git(['rev-parse', '--verify', '--quiet', 'HEAD'], dir, READ_ONLY_GIT);
   if (head.code !== 0) return { dirty: 0, unpushed: 0, error: short(head.err) || 'no commit checked out' };
   const branch = (await git(['symbolic-ref', '--quiet', '--short', 'HEAD'], dir, READ_ONLY_GIT)).out.trim() || undefined;
@@ -491,9 +493,13 @@ export async function surveyCheckout(git: MoveRescueDeps['git'], dir: string, op
   // its worker's. An ffu slot is a worktree of the shared bare clone, whose refs/heads and refs/stash are every slot's (and
   // the clone's own copy of origin's branches): the slot's work is its HEAD and its files.
   if (opts.others === false) return { ...at, dirty, unpushed };
-  // w7160 (Low 1): a game sandbox's repository is reused worker after worker, so there only what moved since this worker's
-  // switch onto its branch counts as its own; with no such switch in the reflog, nothing tells the two apart and all count.
-  const since = opts.sinceSwitch ? await switchedAt(git, dir, branch) : undefined;
+  // w7160 (Low 1): a game sandbox's repository is reused worker after worker, so there only what moved since this worker
+  // was placed counts as its own. The w7163 review, P2: the anchor is the placement (the daemon's record), not the switch
+  // onto the branch HEAD is on now, after which a worker's own stash from before its second switch_branch was left out. The
+  // earlier of the two, so a placement the daemon first saw late (a daemon updated mid-placement) still keeps what the
+  // worker did since its switch onto this branch. With no placement record, nothing tells the two apart and all count.
+  const switched = opts.placedAt === undefined ? undefined : await switchedAt(git, dir, branch);
+  const since = opts.placedAt === undefined ? undefined : Math.min(opts.placedAt, switched ?? opts.placedAt);
   const o = await otherTips(git, dir, at.head, branch, since);
   // w7160 (Low 3): a failed read of the other branches is noted for them only; HEAD's own work is still saved.
   if ('error' in o) return { ...at, dirty, unpushed, othersError: o.error };
@@ -716,12 +722,56 @@ async function copyChecked(from: string, to: string, oid: string): Promise<boole
 /**
  * The target for checkout `dir` in sandbox `sb` (its own folder, or a clone inside it). w7160 (the tenth review of PR #1673,
  * Low 1): a game sandbox's own repository keeps earlier workers' branches and stashes (switch_branch never deletes a branch,
- * keepInStore copies it), so there only what moved since this worker's switch counts (sinceSwitch); a light folder, and a
- * clone inside a sandbox, are this worker's alone.
+ * keepInStore copies it), so there only what moved since this worker was placed (`placedAt`, unix seconds) counts; a light
+ * folder, and a clone inside a sandbox, are this worker's alone.
  */
-export function sandboxTarget(sb: { id: string; path: string; kind?: string }, dir: string): RescueTarget {
+export function sandboxTarget(sb: { id: string; path: string; kind?: string }, dir: string, placedAt?: number): RescueTarget {
   const own = dir === sb.path;
-  return { dir, label: own ? `sandbox ${sb.id}` : `${sb.id}/${path.relative(sb.path, dir).split(path.sep).join('/')}`, ...(own && sb.kind !== 'light' ? { sinceSwitch: true } : {}) };
+  return { dir, label: own ? `sandbox ${sb.id}` : `${sb.id}/${path.relative(sb.path, dir).split(path.sep).join('/')}`, ...(own && sb.kind !== 'light' && placedAt !== undefined ? { placedAt } : {}) };
+}
+
+/** w7160 (the w7163 review, P2): the daemon's record of when each session was first placed in its sandbox. */
+export const PLACEMENTS_FILE = 'move-rescue-placements.json';
+/** A placement record older than this is dropped at the next write (a worker placed that long ago has long moved). */
+export const PLACEMENT_KEEP_MS = 30 * 24 * 3600_000;
+type Placements = Record<string, { sandbox: string; at: number }>;
+
+function readPlacements(file: string): Placements {
+  try {
+    const v = JSON.parse(fs.readFileSync(file, 'utf8')) as unknown;
+    return v && typeof v === 'object' && !Array.isArray(v) ? (v as Placements) : {};
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Note that `session` runs in `sandbox` now (every turn's start): the first time it is seen there is kept, and a new
+ * sandbox starts a new record. Answers whether the file changed. A write that fails is only a missing anchor later, where
+ * every branch counts, so it never stops a turn.
+ */
+export function notePlacement(appDir: string, session: string, sandbox: string | undefined, now = Date.now()): boolean {
+  if (!sandbox) return false;
+  const file = path.join(appDir, PLACEMENTS_FILE);
+  const all = readPlacements(file);
+  if (all[session]?.sandbox === sandbox) return false;
+  all[session] = { sandbox, at: Math.floor(now / 1000) };
+  for (const [k, v] of Object.entries(all)) if (!v || typeof v.at !== 'number' || now - v.at * 1000 > PLACEMENT_KEEP_MS) delete all[k];
+  try {
+    fs.mkdirSync(appDir, { recursive: true });
+    const tmp = `${file}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(all));
+    fs.renameSync(tmp, file);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** When `session` was first placed in `sandbox` (unix seconds), or undefined when the daemon has no record of it. */
+export function placedAt(appDir: string, session: string, sandbox: string): number | undefined {
+  const r = readPlacements(path.join(appDir, PLACEMENTS_FILE))[session];
+  return r && r.sandbox === sandbox && typeof r.at === 'number' && Number.isFinite(r.at) ? r.at : undefined;
 }
 
 /** Read one checkout and, with `save`, keep its work on a rescue branch (pushed, else as a published bundle). */
@@ -731,7 +781,7 @@ export async function rescueCheckout(d: MoveRescueDeps, t: RescueTarget): Promis
   if ('error' in pin) return { label: t.label, dirty: 0, unpushed: 0, error: pin.error.replace(/^not pinned: /, 'not read: ') };
   // Every call in the checkout is pinned to its own git folder and work tree (S-1).
   const dp: MoveRescueDeps = { ...d, git: (args, cwd, env) => d.git([...pinnedConfig(), ...args], cwd, { ...env, ...pin.env }) };
-  const s = await surveyCheckout(dp.git, t.dir, { others: !t.commonDir, ...(t.sinceSwitch ? { sinceSwitch: true } : {}) });
+  const s = await surveyCheckout(dp.git, t.dir, { others: !t.commonDir, ...(t.placedAt !== undefined ? { placedAt: t.placedAt } : {}) });
   const base: MoveRescueCheckout = { label: t.label, ...(s.branch ? { branch: s.branch } : {}), ...(s.head ? { head: s.head } : {}), dirty: s.dirty, unpushed: s.unpushed, ...(s.others ? { others: s.others } : {}), ...(s.othersLeftOut ? { othersLeftOut: s.othersLeftOut } : {}), ...(s.othersEarlier ? { othersEarlier: s.othersEarlier } : {}), ...(s.othersError ? { othersError: s.othersError } : {}), ...(s.error ? { error: s.error } : {}) };
   if (s.error || !s.head || (!s.dirty && !s.unpushed && !s.others?.length) || !d.save) return base;
   // The second review, L4: a checkout another worker took during the rescue is left to it.

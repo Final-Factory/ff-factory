@@ -146,7 +146,7 @@ export function rescueText(r: MoveRescueReport, machine: string): string {
       continue;
     }
     // w7160: what the rescue left of the checkout's other branches, said after its own work.
-    const left = `${c.othersError ? `; its other branches and stashes could not be read (${c.othersError}), so look there before you redo work` : ''}${c.othersEarlier ? `; ${c.othersEarlier} branch(es) or stash(es) origin lacks there are from before this worker switched it to its branch, so they were left for their own workers` : ''}`;
+    const left = `${c.othersError ? `; its other branches and stashes could not be read (${c.othersError}), so look there before you redo work` : ''}${c.othersEarlier ? `; ${c.othersEarlier} branch(es) or stash(es) origin lacks there are from before this worker was placed there, so they were left for their own workers` : ''}`;
     const others = c.others?.length ? `${c.others.length + (c.othersLeftOut ?? 0)} other branch(es) or stash(es) origin lacks (${c.others.map((o) => o.name).join(', ')}${c.othersLeftOut ? `, and ${c.othersLeftOut} more the rescue left behind` : ''})` : '';
     const what = [c.dirty ? `${c.dirty} uncommitted file(s)` : '', c.unpushed ? `${c.unpushed} commit(s) on no branch of origin's` : '', others].filter(Boolean).join(' and ');
     const on = `${machine} ${c.label}${c.branch ? ` (on ${c.branch})` : ''}`;

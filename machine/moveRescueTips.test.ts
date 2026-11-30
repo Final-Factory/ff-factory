@@ -9,7 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { randomBytes } from 'node:crypto';
-import { lfsArchive, sandboxTarget, removeScratch, runMoveRescue, SCRATCH_SWEEP_AGE_MS, sweepScratch, RESCUE_SCRATCH } from './moveRescue.ts';
+import { lfsArchive, notePlacement, placedAt, PLACEMENT_KEEP_MS, PLACEMENTS_FILE, sandboxTarget, removeScratch, runMoveRescue, SCRATCH_SWEEP_AGE_MS, sweepScratch, RESCUE_SCRATCH } from './moveRescue.ts';
 import { git, runGit, setup, deps, hasLfs, lfsOid, filesIn, ID } from './moveRescueTestKit.ts';
 
 test('w6998, the seventh review of PR #1673, M-1: git-lfs writes nothing in the checkout or its lfs.storage, and the push still carries every LFS object origin lacks', { skip: !hasLfs && 'no git-lfs here' }, async () => {
@@ -358,7 +358,7 @@ function gitAt(cwd: string, at: number, ...args: string[]): string {
   return r.stdout.trim();
 }
 
-test('w7160 (the tenth review of PR #1673, Low 1): a game sandbox saves only the branches and stashes made since its switch to this worker\'s branch', async () => {
+test('w7160 (the tenth review of PR #1673, Low 1): a game sandbox saves only the branches and stashes made since this worker was placed', async () => {
   const { root, origin, clone } = setup();
   git(clone, 'remote', 'set-url', 'origin', pathToFileURL(origin).href);
   const earlier = Math.floor(Date.now() / 1000) - 7200;
@@ -380,7 +380,7 @@ test('w7160 (the tenth review of PR #1673, Low 1): a game sandbox saves only the
   gitAt(clone, now + 5, 'switch', '-q', 'feat');
   fs.writeFileSync(path.join(clone, 'a.txt'), 'my stash\n');
   gitAt(clone, now + 5, 'stash', 'push', '-q');
-  const target = { dir: clone, label: 'sandbox slot1', sinceSwitch: true };
+  const target = { dir: clone, label: 'sandbox slot1', placedAt: now };
   const c = (await runMoveRescue(deps(root, { targets: [target] }))).checkouts[0]!;
   assert.deepEqual(c.others?.map((o) => o.name), ['branch mine', 'stash@{0}'], JSON.stringify(c));
   assert.equal(c.othersEarlier, 2, JSON.stringify(c));
@@ -389,11 +389,66 @@ test('w7160 (the tenth review of PR #1673, Low 1): a game sandbox saves only the
   assert.match(onOrigin, /-branch-mine-/);
   assert.doesNotMatch(onOrigin, /theirs|stash1/);
   const { rescueText } = await import('../server/moveRescue.ts');
-  assert.match(rescueText({ session: 's', request: 'w1', saved: true, at: '', checkouts: [c] }, 'pc'), /2 branch\(es\) or stash\(es\) origin lacks there are from before this worker switched it to its branch/);
-  // A light folder or a temp clone (no sinceSwitch) is its worker's alone: all four count.
+  assert.match(rescueText({ session: 's', request: 'w1', saved: true, at: '', checkouts: [c] }, 'pc'), /2 branch\(es\) or stash\(es\) origin lacks there are from before this worker was placed there/);
+  // A light folder or a temp clone (no placedAt) is its worker's alone: all four count.
   const all = (await runMoveRescue(deps(root, { targets: [{ dir: clone, label: 'light folder agent4' }], save: false }))).checkouts[0]!;
   assert.deepEqual(all.others?.map((o) => o.name), ['branch mine', 'branch theirs', 'stash@{0}', 'stash@{1}']);
   fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('w7160 (the w7163 review, P2): a worker\'s own stash from before its second switch_branch is saved, a placement seen late still keeps its work, and a branch with no reflog counts', async () => {
+  const { root, origin, clone } = setup();
+  git(clone, 'remote', 'set-url', 'origin', pathToFileURL(origin).href);
+  const earlier = Math.floor(Date.now() / 1000) - 7200;
+  const now = earlier + 3600;
+  // An earlier worker's stash, an hour before this worker was placed.
+  fs.writeFileSync(path.join(clone, 'a.txt'), 'their stash\n');
+  gitAt(clone, earlier, 'stash', 'push', '-q');
+  // An earlier worker's branch whose reflog is gone: nothing says when it moved, so it counts.
+  gitAt(clone, earlier, 'branch', 'noreflog');
+  gitAt(clone, earlier, 'switch', '-q', 'noreflog');
+  fs.writeFileSync(path.join(clone, 'n.txt'), 'n\n');
+  gitAt(clone, earlier, 'add', '-A');
+  gitAt(clone, earlier, 'commit', '-q', '-m', 'no reflog');
+  gitAt(clone, earlier, 'switch', '-q', 'work');
+  fs.rmSync(path.join(clone, '.git', 'logs', 'refs', 'heads', 'noreflog'));
+  // This worker: placed on feat at `now`; it stashes its edits at now+20, then switch_branch onto feat2 at now+30.
+  gitAt(clone, now, 'switch', '-q', '-c', 'feat');
+  fs.writeFileSync(path.join(clone, 'a.txt'), 'my stash\n');
+  gitAt(clone, now + 20, 'stash', 'push', '-q');
+  gitAt(clone, now + 30, 'switch', '-q', '-c', 'feat2');
+  fs.writeFileSync(path.join(clone, 'a.txt'), 'my second stash\n');
+  gitAt(clone, now + 35, 'stash', 'push', '-q');
+  const c = (await runMoveRescue(deps(root, { targets: [{ dir: clone, label: 'sandbox slot1', placedAt: now }], save: false }))).checkouts[0]!;
+  assert.equal(c.branch, 'feat2');
+  assert.deepEqual(c.others?.map((o) => o.name), ['branch noreflog', 'stash@{0}', 'stash@{1}'], JSON.stringify(c));
+  assert.equal(c.othersEarlier, 1, JSON.stringify(c));
+  // A placement the daemon first saw late (at now+40, an update mid-placement): the switch onto feat2 (now+30) still
+  // anchors, so the stash made after it counts. (The one from before it is left: the record came too late to tell.)
+  const late = (await runMoveRescue(deps(root, { targets: [{ dir: clone, label: 'sandbox slot1', placedAt: now + 40 }], save: false }))).checkouts[0]!;
+  assert.deepEqual(late.others?.map((o) => o.name), ['branch noreflog', 'stash@{0}'], JSON.stringify(late));
+  assert.equal(late.othersEarlier, 2, JSON.stringify(late));
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('w7160 (the w7163 review, P2): the daemon keeps when a session was first placed in its sandbox, and a new sandbox starts again', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'placements-'));
+  const t0 = Date.UTC(2026, 10, 29, 12);
+  assert.equal(placedAt(dir, 's1', 'slot1'), undefined);
+  assert.equal(notePlacement(dir, 's1', 'slot1', t0), true);
+  assert.equal(notePlacement(dir, 's1', 'slot1', t0 + 60_000), false);
+  assert.equal(placedAt(dir, 's1', 'slot1'), t0 / 1000);
+  assert.equal(placedAt(dir, 's1', 'slot2'), undefined);
+  assert.equal(notePlacement(dir, 's1', 'slot2', t0 + 120_000), true);
+  assert.equal(placedAt(dir, 's1', 'slot2'), t0 / 1000 + 120);
+  assert.equal(notePlacement(dir, 's2', undefined, t0), false);
+  // A record past PLACEMENT_KEEP_MS goes at the next write; a broken file reads as no record.
+  notePlacement(dir, 's3', 'slot3', t0 + PLACEMENT_KEEP_MS + 200_000);
+  assert.equal(placedAt(dir, 's1', 'slot2'), undefined);
+  assert.equal(placedAt(dir, 's3', 'slot3'), Math.floor((t0 + PLACEMENT_KEEP_MS + 200_000) / 1000));
+  fs.writeFileSync(path.join(dir, PLACEMENTS_FILE), '{not json');
+  assert.equal(placedAt(dir, 's3', 'slot3'), undefined);
+  fs.rmSync(dir, { recursive: true, force: true });
 });
 
 test('w7160 (the tenth review of PR #1673, Low 3): a failed read of the other branches still saves HEAD\'s own work, and says what was not read', async () => {
@@ -466,8 +521,9 @@ test('w7160 (the tenth review\'s Info): a partial pack\'s note is kept beside th
 
 test('w7160 (the tenth review of PR #1673, Low 1): only a game sandbox\'s own checkout counts branches since its switch; a light folder and a clone inside are their worker\'s', () => {
   const sb = { id: 'slot1', path: path.join('w', 'slot1'), kind: 'slot' };
-  assert.deepEqual(sandboxTarget(sb, sb.path), { dir: sb.path, label: 'sandbox slot1', sinceSwitch: true });
-  assert.equal(sandboxTarget(sb, path.join(sb.path, 'tools', 'x')).sinceSwitch, undefined);
+  assert.deepEqual(sandboxTarget(sb, sb.path, 1000), { dir: sb.path, label: 'sandbox slot1', placedAt: 1000 });
+  assert.equal(sandboxTarget(sb, sb.path).placedAt, undefined);
+  assert.equal(sandboxTarget(sb, path.join(sb.path, 'tools', 'x'), 1000).placedAt, undefined);
   assert.equal(sandboxTarget(sb, path.join(sb.path, 'tools', 'x')).label, 'slot1/tools/x');
-  assert.equal(sandboxTarget({ ...sb, kind: 'light' }, sb.path).sinceSwitch, undefined);
+  assert.equal(sandboxTarget({ ...sb, kind: 'light' }, sb.path, 1000).placedAt, undefined);
 });
