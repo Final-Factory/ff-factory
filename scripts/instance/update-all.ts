@@ -33,6 +33,7 @@
 
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 
 export interface Instance {
@@ -105,7 +106,7 @@ export interface RollMarker {
   /** When the roll began. */
   at: string;
   /** The step it last began: drain, stop, update (checkout and build), start (start and verify), rollback. */
-  step: 'drain' | 'stop' | 'update' | 'start' | 'rollback';
+  step: 'check' | 'drain' | 'stop' | 'update' | 'start' | 'rollback';
   /** The tasks the roll disables (and must enable again). */
   tasks: string[];
   /** How many runs have worked on this roll: 1 the roll itself, each heal adds one. */
@@ -238,7 +239,8 @@ export interface TickResult {
 }
 
 /** One pass: pick the target, roll each instance that is not on it, one at a time. */
-export async function tick(l: InstanceList, state: State, d: Deps, o: { dryRun?: boolean } = {}): Promise<TickResult> {
+/** listed: every name in the whole list when --only cut it down; a marker of one of those is left for a pass that includes it. */
+export async function tick(l: InstanceList, state: State, d: Deps, o: { dryRun?: boolean; listed?: string[] } = {}): Promise<TickResult> {
   const res: TickResult = { rolled: [], skipped: [] };
   const lead = await d.health(l.leader.url);
   const short = stableTarget(lead, state, d.now(), l.leader.stableMinutes ?? DEFAULTS.stableMinutes);
@@ -271,6 +273,10 @@ export async function tick(l: InstanceList, state: State, d: Deps, o: { dryRun?:
   for (const name of Object.keys(state.rolling ?? {})) {
     const inst = l.instances.find((x) => x.name === name);
     const m = state.rolling![name];
+    if (!inst && o.listed?.includes(name)) {
+      d.log(`${name}: a roll ${m.from.slice(0, 9)} -> ${m.to.slice(0, 9)} did not finish; --only leaves it out, so it is left for a pass that includes it`);
+      continue;
+    }
     if (!inst) {
       alert(state, name, `a roll ${m.from.slice(0, 9)} -> ${m.to.slice(0, 9)} did not finish, and it is no longer in the list: enable its task(s) ${m.tasks.join(', ')} and check it by hand`, d);
       dropMarker(state, name);
@@ -288,7 +294,7 @@ export async function tick(l: InstanceList, state: State, d: Deps, o: { dryRun?:
       d.log(`${name}: would heal a roll ${m.from.slice(0, 9)} -> ${m.to.slice(0, 9)} that did not finish (step ${m.step}) (dry run)`);
       continue;
     }
-    const r = await heal(i, m, state, l, d);
+    const r = await heal(i, m, state, l, d, lead);
     if (r && !r.ok) {
       res.failed = name;
       d.log(`${name}: healing its unfinished roll failed (${r.note}); the batch stops here, the instances after it stay where they are`);
@@ -358,7 +364,12 @@ export async function tick(l: InstanceList, state: State, d: Deps, o: { dryRun?:
     }
     // Before the drain (w4218): on 2026-11-14 the Lens portal drained and stopped, then Disable-ScheduledTask was refused
     // (its tasks were registered from an elevated shell: Administrators own them, the user may only read) and it stayed down.
+    // w7265: the check disables and enables the tasks again at once; a marker covers that second too.
+    const marker: RollMarker = { from: prev, to: full, at: new Date(d.now()).toISOString(), step: 'check', tasks: rollTasks(i), attempts: 1, pid: process.pid };
+    const mark = markerFor(i.name, marker, state, d);
+    if (!o.dryRun) mark('check');
     const blocked = d.control(i);
+    if (blocked && !o.dryRun) mark(undefined);
     if (blocked) {
       if (state.blocked?.[i.name] !== blocked) d.log(`${i.name}: not touched: ${blocked}`);
       (state.blocked ??= {})[i.name] = blocked;
@@ -370,15 +381,14 @@ export async function tick(l: InstanceList, state: State, d: Deps, o: { dryRun?:
       d.log(`${i.name}: would roll ${prev.slice(0, 9)} -> ${full.slice(0, 9)} (dry run)`);
       continue;
     }
-    const marker: RollMarker = { from: prev, to: full, at: new Date(d.now()).toISOString(), step: 'drain', tasks: rollTasks(i), attempts: 1, pid: process.pid };
     let r: RollResult;
     try {
-      r = await roll(i, prev, full, l, d, markerFor(i.name, marker, state, d));
+      r = await roll(i, prev, full, l, d, mark);
       finishRoll(i, prev, full, r, state, d);
     } catch (e) {
       // A step threw (w7265): the marker says where it was; heal it now rather than leave it to the next pass.
       d.log(`${i.name}: the roll threw at step "${marker.step}": ${(e as Error)?.stack ?? String(e)}; healing it now`);
-      r = (await heal(i, marker, state, l, d)) ?? { ok: false, note: `the roll threw: ${(e as Error)?.message ?? String(e)}; it answers again, not on the target` };
+      r = (await heal(i, marker, state, l, d, lead)) ?? { ok: false, note: `the roll threw: ${(e as Error)?.message ?? String(e)}; it answers again, not on the target` };
       if (!r.ok && !state.last[i.name]?.note.includes(r.note)) state.last[i.name] = { at: new Date(d.now()).toISOString(), from: prev, to: prev, ok: false, note: r.note };
     }
     if (!r.ok) {
@@ -451,7 +461,7 @@ function clearAlert(state: State, name: string, why: string, d: Deps) {
  *   - It does not answer: the roll is finished from the stop (no drain: it is down); when a heal already died on it, the
  *     previous commit is put back instead; after that, only the tasks are enabled and a person is alerted.
  */
-export async function heal(i: Resolved, m: RollMarker, state: State, l: InstanceList, d: Deps): Promise<RollResult | undefined> {
+export async function heal(i: Resolved, m: RollMarker, state: State, l: InstanceList, d: Deps, lead?: string): Promise<RollResult | undefined> {
   const desc = `${m.from.slice(0, 9)} -> ${m.to.slice(0, 9)}`;
   d.log(`${i.name}: found a roll ${desc} that did not finish (begun ${m.at} by pid ${m.pid}, it was at step "${m.step}", run ${m.attempts}): the updater died (a crash, a reboot or a kill) before it ended; healing it`);
   // A power loss in the middle of a checkout leaves git's index.lock, and every git command after it fails.
@@ -482,10 +492,28 @@ export async function heal(i: Resolved, m: RollMarker, state: State, l: Instance
       state.last[i.name] = { at: new Date(d.now()).toISOString(), from: m.from, to: m.to, ok: true, note: 'verified after an interrupted roll' };
     }
     dropMarker(state, i.name);
+    rollingNow = undefined;
     d.save(state);
     return onTarget ? { ok: true, note: 'verified' } : undefined;
   }
+  if (m.step === 'check') {
+    // It died between the task check's disable and its enable: nothing else was changed. Bring the tasks back.
+    let start = '';
+    try {
+      d.start(i);
+    } catch (e) {
+      start = (e as Error).message;
+    }
+    d.log(`${i.name}: it died in the task check, before anything changed; its task(s) ${start ? `could NOT be started (${start})` : 'enabled and started'}`);
+    if (start) alert(state, i.name, `its task(s) ${m.tasks.join(', ')} could not be started after an interrupted task check: ${start}`, d);
+    dropMarker(state, i.name);
+    rollingNow = undefined;
+    d.save(state);
+    return undefined;
+  }
   m.attempts += 1;
+  // The target failed on this computer since, or the lead went back to the old commit: do not finish the roll, revert.
+  const goBack = state.failed[m.to] ? `${m.to.slice(0, 9)} failed on this computer since` : lead && sameCommit(lead, m.from.slice(0, 12)) && !sameCommit(lead, m.to.slice(0, 12)) ? `the lead is back on ${lead}` : '';
   if (m.attempts >= HEAL_GIVE_UP_AT) {
     // The roll and every heal died: do not try again; bring the tasks back and tell a person.
     let start = '';
@@ -500,8 +528,9 @@ export async function heal(i: Resolved, m: RollMarker, state: State, l: Instance
     return r;
   }
   const mark = markerFor(i.name, m, state, d);
-  const r = m.attempts >= HEAL_REVERT_AT
-    ? await revert(i, m.from, m.to, `the roll ${desc} was interrupted, and so was its heal`, l, d, mark)
+  if (goBack) d.log(`${i.name}: ${goBack}; putting ${m.from.slice(0, 9)} back rather than finishing the roll`);
+  const r = m.attempts >= HEAL_REVERT_AT || goBack
+    ? await revert(i, m.from, m.to, goBack || `the roll ${desc} was interrupted, and so was its heal`, l, d, mark)
     : await roll(i, m.from, m.to, l, d, mark, { resume: true });
   finishRoll(i, m.from, m.to, r, state, d);
   return r;
@@ -888,6 +917,7 @@ async function main() {
   const l = readList(listFile);
   // --only a,b: roll just these (a first roll by hand, instance by instance, each when its workers are between turns).
   const only = opt('--only')?.split(',').filter(Boolean);
+  const listed = l.instances.map((i) => i.name);
   if (only) {
     const unknown = only.filter((n) => !l.instances.some((i) => i.name === n));
     if (unknown.length) throw new Error(`--only: not in the list: ${unknown.join(', ')}`);
@@ -895,13 +925,18 @@ async function main() {
   }
   const stateFile = path.join(dir, 'update-all.json');
   const lock = path.join(dir, 'update-all.lock');
-  try {
-    fs.writeFileSync(lock, String(process.pid), { flag: 'wx' });
-  } catch {
-    const holder = Number.parseInt(fs.readFileSync(lock, 'utf8'), 10);
-    if (holder > 0 && holder !== process.pid && alive(holder)) return; // another run is rolling
-    fs.writeFileSync(lock, String(process.pid));
+  const held = lockHeld(lock, { now: Date.now(), bootAt: Date.now() - os.uptime() * 1000, alive });
+  if (held) {
+    const line = `updater: not run: ${held}`;
+    console.error(line);
+    fs.appendFileSync(logFile, `${new Date().toISOString()} ${line}
+`);
+    passOver();
+    return;
   }
+  if (fs.existsSync(lock)) fs.appendFileSync(logFile, `${new Date().toISOString()} updater: took over a stale lock (${fs.readFileSync(lock, 'utf8').trim() || 'empty'}: its process is gone, or it predates the last boot or is over ${LOCK_MAX_MS / 3600_000} h old)
+`);
+  fs.writeFileSync(lock, String(process.pid));
   const d = realDeps(l, logFile, stateFile);
   try {
     const state = readState(stateFile);
@@ -919,7 +954,7 @@ async function main() {
         return;
       }
     }
-    const r = await tick(l, state, d, { dryRun: args.includes('--dry-run') });
+    const r = await tick(l, state, d, { dryRun: args.includes('--dry-run'), listed: only ? listed : undefined });
     const result = `rolled ${r.rolled.join(', ') || 'none'}${r.failed ? `; failed ${r.failed}` : ''}${r.skipped.length ? `; skipped ${r.skipped.join(', ')}` : ''}${Object.keys(state.alerts ?? {}).length ? `; ALERT on ${Object.keys(state.alerts!).join(', ')}` : ''}`;
     state.lastPass = { at: new Date().toISOString(), result };
     writeJson(stateFile, state);
@@ -928,6 +963,29 @@ async function main() {
   } finally {
     if (fs.existsSync(lock) && fs.readFileSync(lock, 'utf8') === String(process.pid)) fs.rmSync(lock, { force: true });
   }
+}
+
+/** A lock older than this is stale whoever holds it: the task's own limit is 6 h (register-updater.ps1). */
+export const LOCK_MAX_MS = 7 * 3600_000;
+
+/**
+ * Why another pass holds update-all.lock, or undefined when this one may take it (w7265). A lock written before the last
+ * boot or older than LOCK_MAX_MS is stale even when its pid is alive: Windows reuses pids, and after a power loss the pid
+ * in a lock nobody removed can name any process.
+ */
+export function lockHeld(lock: string, o: { now: number; bootAt: number; alive: (pid: number) => boolean }): string | undefined {
+  let st: fs.Stats;
+  let holder: number;
+  try {
+    st = fs.statSync(lock);
+    holder = Number.parseInt(fs.readFileSync(lock, 'utf8'), 10);
+  } catch {
+    return undefined;
+  }
+  if (!(holder > 0) || holder === process.pid || !o.alive(holder)) return undefined;
+  if (st.mtimeMs < o.bootAt) return undefined;
+  if (o.now - st.mtimeMs > LOCK_MAX_MS) return undefined;
+  return `another pass (pid ${holder}, its lock written ${new Date(st.mtimeMs).toISOString()}) is running`;
 }
 
 if (import.meta.main) await main();

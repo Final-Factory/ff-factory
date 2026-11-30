@@ -5,7 +5,7 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { type Deps, type InstanceList, type State, followSelf, listProblem, logExits, readState, rollTasks, settingsDiff, stableTarget, startScriptProblem, tick, writeJson } from './instance/update-all.ts';
+import { type Deps, type InstanceList, type State, followSelf, listProblem, lockHeld, logExits, readState, rollTasks, settingsDiff, stableTarget, startScriptProblem, tick, writeJson } from './instance/update-all.ts';
 import { tmpDir } from '../server/testTmp.ts';
 
 const A = 'a'.repeat(40);
@@ -437,11 +437,11 @@ test('w7265: an updater killed in the middle of npm ci leaves a roll marker, and
   assert.equal(w.saved.at(-1)?.rolling?.lens, undefined, 'and gone on disk too');
 });
 
-test('w7265: the marker is on disk before the drain and follows each step, and is gone after the roll', async () => {
+test('w7265: the marker is on disk before the task check and follows each step, and is gone after the roll', async () => {
   const w = world(['demo']);
   const s = stableState(w.root);
   await tick(w.list, s, w.d);
-  assert.deepEqual(w.saved.map((x) => x.rolling?.demo?.step ?? 'none'), ['drain', 'stop', 'update', 'start', 'none']);
+  assert.deepEqual(w.saved.map((x) => x.rolling?.demo?.step ?? 'none'), ['check', 'drain', 'stop', 'update', 'start', 'none']);
   assert.deepEqual(w.saved[0].rolling?.demo.tasks, ['ffdemo-portal']);
 });
 
@@ -459,7 +459,7 @@ test('w7265: a health check that fails after the roll puts the old commit back, 
   assert.deepEqual([...w.off], []);
   assert.equal(s.rolling, undefined);
   assert.equal(s.alerts, undefined, 'back on its old commit: nothing for a person');
-  assert.deepEqual(w.saved.map((x) => x.rolling?.demo?.step ?? 'none'), ['drain', 'stop', 'update', 'start', 'rollback', 'none']);
+  assert.deepEqual(w.saved.map((x) => x.rolling?.demo?.step ?? 'none'), ['check', 'drain', 'stop', 'update', 'start', 'rollback', 'none']);
 });
 
 test('w7265: a rollback that does not come up still enables the tasks and raises an ALERT in the log and the state', async () => {
@@ -649,4 +649,91 @@ test('w7265: a real process that throws at the top level logs it before it exits
     assert.notEqual(r.status, 0, what);
     assert.match(fs.readFileSync(logFile, 'utf8'), want, what);
   }
+});
+
+// ---------------------------------------------------------------- w7265 review (w7272): --only, a stale lock, the heal's target
+
+test('w7265: --only leaves the markers of the instances it leaves out, with no alert, for a pass that includes them', async () => {
+  const w = world(['demo', 'lens']);
+  const s = stableState(w.root);
+  s.rolling = { lens: { from: A, to: B, at: '2026-11-14T19:59:00Z', step: 'update', tasks: ['fflens-portal'], attempts: 1, pid: 1 } };
+  const only = { ...w.list, instances: w.list.instances.filter((i) => i.name === 'demo') };
+  await tick(only, s, w.d, { listed: ['demo', 'lens'] });
+  assert.deepEqual(Object.keys(s.rolling ?? {}), ['lens'], 'kept');
+  assert.equal(s.alerts?.lens, undefined);
+  assert.ok(w.log.some((l) => /^lens: .*--only leaves it out/.test(l)));
+  // Not in the whole list either: that one is for a person.
+  await tick(only, s, w.d, { listed: ['demo'] });
+  assert.equal(s.rolling, undefined);
+  assert.match(s.alerts?.lens ?? '', /no longer in the list/);
+});
+
+test('w7265: a lock is held only by a live pid that wrote it since the last boot and within the age limit', (t) => {
+  const dir = tmpDir('w7265-lock-', t);
+  const lock = path.join(dir, 'update-all.lock');
+  const now = Date.now();
+  const alive = () => true;
+  assert.equal(lockHeld(lock, { now, bootAt: now - 3600_000, alive }), undefined, 'no lock');
+  fs.writeFileSync(lock, '4242');
+  assert.match(lockHeld(lock, { now, bootAt: now - 3600_000, alive }) ?? '', /another pass \(pid 4242/);
+  assert.equal(lockHeld(lock, { now, bootAt: now - 3600_000, alive: () => false }), undefined, 'its process is gone');
+  assert.equal(lockHeld(lock, { now, bootAt: now + 1000, alive }), undefined, 'written before the last boot: the pid may be reused');
+  assert.equal(lockHeld(lock, { now: now + 8 * 3600_000, bootAt: now - 3600_000, alive }), undefined, 'older than the task can run');
+  fs.writeFileSync(lock, 'junk');
+  assert.equal(lockHeld(lock, { now, bootAt: now - 3600_000, alive }), undefined, 'unreadable');
+});
+
+test('w7265: a heal whose target failed since, or whose lead went back, puts the old commit back instead of finishing', async () => {
+  for (const why of ['failed', 'lead'] as const) {
+    const w = world(['demo']);
+    w.head.demo = B;
+    const s = stableState(w.root);
+    w.up.demo = false;
+    w.off.add('ffdemo-portal');
+    if (why === 'failed') s.failed[B] = { instance: 'other', at: 'x', error: 'boom' };
+    else {
+      const health = w.d.health;
+      w.d.health = async (url) => (url === LEAD ? A.slice(0, 7) : health(url));
+    }
+    s.rolling = { demo: { from: A, to: B, at: '2026-11-14T19:59:00Z', step: 'update', tasks: ['ffdemo-portal'], attempts: 1, pid: 1 } };
+    await tick(w.list, s, w.d);
+    assert.equal(w.head.demo, A, why);
+    assert.deepEqual([...w.off], [], why);
+    assert.equal(s.rolling, undefined, why);
+    assert.ok(w.log.some((l) => /putting aaaaaaaaa back rather than finishing the roll/.test(l)), why);
+  }
+});
+
+test('w7265: a pass that died in the task check only starts the tasks again', async () => {
+  const w = world(['demo']);
+  const s = stableState(w.root);
+  w.up.demo = false;
+  w.off.add('ffdemo-portal');
+  s.rolling = { demo: { from: A, to: B, at: '2026-11-14T19:59:00Z', step: 'check', tasks: ['ffdemo-portal'], attempts: 1, pid: 1 } };
+  await tick(w.list, s, w.d);
+  assert.equal(w.calls.filter((c) => !c.includes('rev-parse'))[0], 'demo: start');
+  assert.deepEqual([...w.off], []);
+  assert.equal(s.rolling, undefined);
+  assert.equal(s.alerts, undefined);
+});
+
+test('w7265: a task check the account may not do drops its marker', async () => {
+  const w = world(['demo'], { noControl: new Set(['demo']) });
+  const s = stableState(w.root);
+  await tick(w.list, s, w.d);
+  assert.equal(s.rolling, undefined);
+  assert.deepEqual(w.saved.map((x) => x.rolling?.demo?.step ?? 'none'), ['check', 'none']);
+});
+
+test('w7265: a heal that finds the portal answering ends the roll for the exit log too', async () => {
+  const lines: string[] = [];
+  const p = fakeProcess('win32');
+  logExits((l) => lines.push(l), p as unknown as NodeJS.Process);
+  const w = world(['demo']);
+  w.head.demo = B;
+  const s = stableState(w.root);
+  s.rolling = { demo: { from: A, to: B, at: '2026-11-14T19:59:00Z', step: 'start', tasks: ['ffdemo-portal'], attempts: 1, pid: 1 } };
+  await tick(w.list, s, w.d);
+  p.exit(0);
+  assert.deepEqual(lines, [], 'no "in the middle of rolling" line after a clean pass');
 });

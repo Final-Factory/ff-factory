@@ -58,13 +58,19 @@ On 2026-11-30 BEAST lost power (Kernel-Power 41) at 17:43Z while the updater was
 disk said a roll was under way, so the pass after the reboot found its portal down with both tasks disabled, logged "does
 not answer; not touched" and left it so. Now:
 
-- **Roll marker:** before the drain, `update-all.json` gets `rolling.<instance>` (from, to, the step: drain, stop, update,
-  start or rollback, the tasks it disables, the run count and pid), written durably (fsync, then rename) at each step and
+- **Roll marker:** before the task check (which disables and enables the tasks at once), `update-all.json` gets
+  `rolling.<instance>` (from, to, the step: check, drain, stop, update, start or rollback, the tasks it disables, the run count and pid), written durably (fsync, then rename) at each step and
   dropped when the roll ends.
 - **Heal:** a pass first heals every marker it finds, whatever the lead says. It removes a stale `.git/index.lock`; a portal
   that answers gets its tasks enabled (and `update.verified.json` when it is on the target); one that does not is rolled on
   from the stop (no drain, checkout `--force`). The second heal of the same roll puts the previous commit back instead; the
-  third only enables and starts the tasks and raises an ALERT. A heal that fails stops the batch, like a failed roll.
+  third only enables and starts the tasks and raises an ALERT. A heal puts the previous commit back at once when the
+  target has failed on this computer since, or the lead is back on the previous commit. A pass that died in the task check
+  changed nothing: its heal only starts the tasks. A heal that fails stops the batch, like a failed roll. `--only` leaves
+  the markers of the instances it leaves out for a pass that includes them.
+- **Lock:** `update-all.lock` holds the pid of the pass that runs. A lock written before the last boot, older than 7 h
+  (the task's limit is 6 h), or whose pid is gone is stale: the pass takes it over and says so. Windows reuses pids, so
+  after a power loss a live pid alone proves nothing. A pass that finds a live lock logs `updater: not run: ...`.
 - **A step that throws** in the middle of a roll is healed in the same pass.
 - **ALERT** lines (`<instance>: ALERT: ...`, said once per change, kept in `alerts` in the state and named in `lastPass`):
   a rollback that does not answer, a heal that gave up, a marker for an instance no longer listed, tasks it could not
