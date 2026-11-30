@@ -252,6 +252,7 @@ const OFF_PATH =
   'command -v cygpath > /dev/null && _ffc=$(cygpath -u "$_ffb" 2> /dev/null) && [ -n "$_ffc" ] && _ffb=$_ffc; _ffb=${_ffb%/}; ' +
   '_ffr="$PATH:"; _ffp=; while [ -n "$_ffr" ]; do _ffe=${_ffr%%:*}; _ffr=${_ffr#*:}; ' +
   '[ "${_ffe%/}" = "$_ffb" ] || _ffp="$_ffp${_ffp:+:}$_ffe"; done; ' +
+  '[ "$_ffp" = "$PATH" ] && echo "ffu-slot: the pinned Rust folder was not found on PATH ($_ffb): PATH is as it was" >&2; ' +
   'if [ -n "$_ffp" ]; then export PATH="$_ffp"; else echo "ffu-slot: the pinned Rust is all of PATH: PATH is left as it was" >&2; fi; ' +
   'unset _ffb _ffc _ffr _ffp _ffe'
 

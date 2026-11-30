@@ -1047,7 +1047,9 @@ What `worker.ts tools` does (`server/agentTools.ts` `publishAgentTools`):
    with no rustup proxy. `RUSTUP_HOME` is not set (nothing writes the Medium copy) and `CARGO_HOME` stays the agent's own (the
    slots' `<root>/cache/cargo`). ffu's `rust-toolchain.toml` asks for 1.94.0, so a slot needs no second toolchain. `ffu-slot
    take` says which Rust a checkout gets; when the checkout's `rust-toolchain.toml` asks for another channel it takes the folder
-   off PATH again for that shell (the computer's rustup then picks that channel, as before) with a `WARNING`. Not placed:
+   off PATH again for that shell (the computer's rustup then picks that channel, as before) with a `WARNING` (and a note when the folder was not found on PATH, so PATH is as it was). A zsh whose `~/.zshenv` sources
+   rustup's `~/.cargo/env` puts `~/.cargo/bin` ahead of the pinned bin only when the agent's PATH had no `~/.cargo/bin` before
+   (agents' PATH on m5 has it, so the pinned bin stays first there; w7190). Not placed:
    `FF_PINNED_RUST_WHY` says why, `take` says so, and the computer's Rust stays. `findRustc` (the native slot hook) tries
    `FF_PINNED_RUST_BIN` first. Warn-only: nothing refuses the computer's Rust; that needs lothsahn's go. The baseline's `rustc` and `cargo` lines probe its
    `rustup\toolchains\1.94.0-x86_64-pc-windows-msvc\bin` once its stamp checks (the daemon decides at most once a minute, as

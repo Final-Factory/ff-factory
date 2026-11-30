@@ -49,7 +49,7 @@ test('w7183: a checkout whose rust-toolchain.toml asks for another channel takes
   assert.equal(r.out.length, 1);
   // The shell by its full path: spawnSync looks a bare name up in the PATH it is given, which here may be only the folder.
   const at = (shell: string) => spawnSync('sh', ['-c', `command -v ${shell}`], { encoding: 'utf8' }).stdout.trim();
-  const run = (PATH: string, shell = 'bash') => spawnSync(at(shell), ['-c', `${r.out[0]}\nprintf '%s|%s' "$PATH" "\${_ffb-}\${_ffp-}\${_ffr-}"`], { env: { ...process.env, PATH }, encoding: 'utf8' });
+  const run = (PATH: string, shell = 'bash') => spawnSync(at(shell), [...(shell === 'zsh' ? ['-f'] : []), '-c', `${r.out[0]}\nprintf '%s|%s' "$PATH" "\${_ffb-}\${_ffp-}\${_ffr-}"`], { env: { ...process.env, PATH }, encoding: 'utf8' });
   const off = (PATH: string, shell = 'bash') => {
     const sh = run(PATH, shell);
     assert.equal(sh.status, 0, sh.stderr);
@@ -61,6 +61,7 @@ test('w7183: a checkout whose rust-toolchain.toml asks for another channel takes
   assert.equal(off([bin, bin, '/usr/bin'].join(':')), '/usr/bin', 'two copies side by side both go (w7184)');
   assert.equal(off(`${bin}/:/usr/bin`), '/usr/bin', 'and one with a trailing / (w7184)');
   assert.equal(off('/usr/bin:/bin'), '/usr/bin:/bin', 'a PATH without it is left as it was');
+  assert.match(run('/usr/bin:/bin').stderr, /not found on PATH .*: PATH is as it was/, 'and says so, after the WARNING that it is taken off (w7190)');
   const sh = run(bin);
   assert.equal(sh.stdout.split('|')[0], bin, 'a PATH that would end up empty is kept as it was (w7184)');
   assert.match(sh.stderr, /PATH is left as it was/);
@@ -71,7 +72,8 @@ test('w7183: a checkout whose rust-toolchain.toml asks for another channel takes
   const sh2 = spawnSync(at('bash'), ['-c', `${r2.out[0]}\nprintf '%s' "$PATH"`], { env: { ...process.env, PATH: [odd, lookalike, '/usr/bin'].join(':') }, encoding: 'utf8' });
   assert.equal(sh2.status, 0, sh2.stderr);
   assert.equal(sh2.stdout, `${lookalike}:/usr/bin`);
-  // A Mac's agents' shell is zsh: the same line there, where zsh is installed.
+  // A Mac's agents' shell is zsh: the same line there, where zsh is installed (-f: no ~/.zshenv, whose rustup line would put
+  // ~/.cargo/bin ahead of the PATH made up here, w7190).
   if (at('zsh')) assert.equal(off([bin, bin, '/usr/bin'].join(':'), 'zsh'), '/usr/bin', 'zsh too');
   if (at('sh')) assert.equal(off([bin, '/usr/bin'].join(':'), 'sh'), '/usr/bin', 'and plain sh');
 });
