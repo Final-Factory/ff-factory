@@ -448,10 +448,10 @@ unknown, or an unreadable `daemon.json`) is stage 1, `"move"` re-makes the runne
    registration token is needed and GitHub keeps one runner of that name. `.env` paths naming the old folder name the
    new one; on Windows its temp settings become the new folder's `_tmp`, made after the rename.
 3. What starts it is pointed at the copy: Windows its scheduled task's action (`Set-ScheduledTask`; exactly one task may
-   start the folder; the task as it was exported to `<root>/tmp/runner-place/<task>.task.xml` first; its time limit set
+   start the folder; the task as it was exported to `<root>/tmp-daemon/runner-place/<task>.task.xml` first; its time limit set
    to none, where schtasks' default of 72 hours would end the listener, and its priority to 4, Normal, as ffu's installer
    registers it now, where schtasks' 7 runs it BelowNormal, w6163), Linux its
-   systemd user unit file (original kept in `<root>/tmp/runner-place/`) and `daemon-reload`, macOS its LaunchAgent plist
+   systemd user unit file (original kept in `<root>/tmp-daemon/runner-place/`) and `daemon-reload`, macOS its LaunchAgent plist
    (XML only; original kept). Each is a no-op when it already points there.
 4. A fresh look (a hold or a restart of its own that came meanwhile counts as a job); then the stop checks once more,
    itself, just before it ends it: no `Runner.Worker` under the listener (Linux and macOS: in `ps`), and on Windows its
@@ -465,14 +465,15 @@ unknown, or an unreadable `daemon.json`) is stage 1, `"move"` re-makes the runne
 6. It counts as moved once it has listened for 6 minutes without a break (past a session conflict's 4 minutes) with the
    old folder not running, looked at once more just before it finishes (a reboot meanwhile). Then, on Windows, the
    Startup file that still starts the old folder (`Startup\<task>.cmd`, else the one `.cmd` there naming it) is pointed at
-   the new one, written beside and moved over it, the original kept in `<root>/tmp/runner-place/`: the installers' task
+   the new one, written beside and moved over it, the original kept in `<root>/tmp-daemon/runner-place/`: the installers' task
    is a one-shot dated 2030 with no logon trigger, so that file is what starts the runner at logon. None found is said in
    the line. Line: `runner units: <name> (<old>): is re-made in
    <new> and has listened there for 6 min (...)`.
 
 The move writes nothing in the old folder and deletes nothing there: its delete is a person's (BEAST's went to the ops
-worker with lothsahn's words). Recovery needs nobody: each step is kept in `<root>/tmp/runner-place.json` before it is
-taken, and a move under way is carried on at every look, whatever `runnerPlace` says (`"off"` strands none). A copy that
+worker with lothsahn's words). Recovery needs nobody: each step is kept in `<root>/tmp-daemon/runner-place.json` before it is
+taken (w7241: it and the kept originals were in `<root>/tmp`, which workers write, until then; a state file left there
+is read once and moved), and a move under way is carried on at every look, whatever `runnerPlace` says (`"off"` strands none). A copy that
 is not listening 12 minutes after its start, a step that fails, the old folder running again beside the copy, or a daemon
 that died mid-move whose copy is not listening, puts it back, a step per look until it is: the copy's listener ended only
 while idle (`being put back: its copy ... runs a job: ended once it is idle, never mid-job`), the start pointed back,

@@ -11,7 +11,7 @@
 // "move", read at every look, re-makes it there (machine/runnerMove.ts: copied with its registration, what starts it
 // pointed at the copy, the old listener ended and the copy started, all while idle, one runner per look). Unset, unknown or
 // an unreadable daemon.json is "warn" (stage 1); "off" neither looks nor says. Recovery needs nobody (lothsahn's lockout
-// rule): each step is kept in <root>/tmp/runner-place.json before it is taken, and a move under way is carried on at every
+// rule): each step is kept in <root>/tmp-daemon/runner-place.json (w7241) before it is taken, and a move under way is carried on at every
 // look whatever the mode; a copy that is not listening 2 x VERIFY_MS after its start, a step that fails, or a daemon that
 // died in a move whose copy is not running, puts it back (a step per look, a listener ended only while idle): the start
 // pointed back at the old folder and started there, and that runner is not moved again by this (said once). The move
@@ -493,7 +493,7 @@ export class RunnerPlace {
     }
     this.save(mv, s, e, 'done');
     const logon = swapped
-      ? `; ${swapped} now starts it there at logon (the original kept in ${path.join(this.d.workerRoot!, 'tmp', 'runner-place')})`
+      ? `; ${swapped} now starts it there at logon (the original kept in ${path.join(this.d.workerRoot!, 'tmp-daemon', 'runner-place')})`
       : mv.ops.swapOldStart
         ? '; no Startup file of this account starts the old folder, so nothing was changed for logon'
         : '';

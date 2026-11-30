@@ -141,7 +141,7 @@ import { BenchRunners, isOpsRunner, readHookCopy, readListenerLog, readRunnersFi
 import { applyDaemonTmpdir, systemTempDir } from './daemonTemp.ts';
 import { DROPIN_NAME, RunnerUnits, findRunnerUnits, readUnitHeals, runnerTempDir, writeUnitHeals } from './runnerUnits.ts';
 import { RunnerEnv, runnerEnvOps, runnerEnvTempDir, sameRoot, wantedEnv, withEnv } from './runnerEnv.ts';
-import { moveOps } from './runnerMove.ts';
+import { moveOps, placeStateStore } from './runnerMove.ts';
 import { RunnerStart, hostFolderOf, runnerStartMode, startupEntryText } from './runnerStart.ts';
 import { type HealMark, runnerEnvHealLine, runnerHealMode } from './runnerHeal.ts';
 import { RunnerPlace, isFfuRunner, quietRunner, readRegistration, runnerPlaceMode, type PlaceState } from './runnerPlace.ts';
@@ -1581,7 +1581,7 @@ export class Daemon {
             move: (() => {
               const wr = cfg.root!;
               const plat = process.platform === 'win32' || process.platform === 'darwin' ? process.platform : 'linux';
-              const stateFile = path.join(wr, 'tmp', 'runner-place.json');
+              const stateStore = placeStateStore<PlaceState>(wr, (line) => log(line));
               return {
                 ops: moveOps({
                   platform: plat,
@@ -1616,12 +1616,9 @@ export class Daemon {
                 },
                 opsRunner: (root: string) => isOpsRunner(root),
                 restarting: (root: string) => !!this.runnerEnv?.restarting(root),
-                readState: () => readJsonFile<PlaceState>(stateFile),
-                writeState: (s: PlaceState) => {
-                  fs.mkdirSync(path.dirname(stateFile), { recursive: true });
-                  fs.writeFileSync(`${stateFile}.tmp`, JSON.stringify(s));
-                  fs.renameSync(`${stateFile}.tmp`, stateFile);
-                },
+                // w7241: in <root>/tmp-daemon, read once from <root>/tmp where it was before
+                readState: () => stateStore.read(),
+                writeState: (s: PlaceState) => stateStore.write(s),
                 now: () => Date.now(),
                 sleep: (ms: number) => new Promise<void>((r) => setTimeout(r, ms)),
               };
