@@ -112,6 +112,8 @@ export interface RollMarker {
   /** How many runs have worked on this roll: 1 the roll itself, each heal adds one. */
   attempts: number;
   pid: number;
+  /** A heal went back only because the lead did: the target did not fail here, so closing it marks nothing failed. */
+  leadOnly?: boolean;
 }
 
 /** A heal finishes the roll forward once; when that heal dies too it reverts; after that it only enables the tasks. */
@@ -318,7 +320,18 @@ export async function tick(l: InstanceList, state: State, d: Deps, o: { dryRun?:
       continue;
     }
     const cur = await d.health(`http://127.0.0.1:${i.port}`);
-    if (cur) clearAlert(state, i.name, `answers again on ${cur}`, d);
+    if (cur) {
+      // Answering is not enough to end an ALERT: a task left Disabled (a daemon whose Enable was refused in a start that
+      // threw) does not start again after a reboot. Warn only: the updater does not enable a task it did not just roll.
+      let off: string[] = [];
+      try {
+        off = d.disabled(i);
+      } catch {
+        /* unknown: judged by the portal alone */
+      }
+      if (off.length) alert(state, i.name, `its portal answers on ${cur}, but its task(s) ${off.join(', ')} are Disabled: they will not start it after a reboot, and it is not rolled while they are; enable them`, d);
+      else clearAlert(state, i.name, `answers again on ${cur}`, d);
+    }
     if (sameCommit(cur, short)) continue;
     if (!cur) {
       // Warn only (w7265): a portal that is down with its task(s) disabled and no roll of ours under way stays down until
@@ -487,8 +500,17 @@ export async function heal(i: Resolved, m: RollMarker, state: State, l: Instance
     d.log(`${i.name}: removed a stale ${lock} the interrupted roll left`);
   }
   const enableNow = (what: string) => {
+    let wasOff: string[] = [];
     try {
-      d.enable(i);
+      wasOff = d.disabled(i);
+    } catch {
+      /* unknown: enable only */
+    }
+    try {
+      // A task that was Disabled is enabled and started (Start of the running portal's task does nothing): the roll's
+      // stop ended the daemon, and its task starts it only at logon.
+      if (wasOff.length) d.start(i);
+      else d.enable(i);
       return true;
     } catch (e) {
       alert(state, i.name, `${what}, but its task(s) could not be enabled again: ${(e as Error).message}`, d);
@@ -498,7 +520,7 @@ export async function heal(i: Resolved, m: RollMarker, state: State, l: Instance
   const answers = await d.health(`http://127.0.0.1:${i.port}`);
   // Died in the rollback: the target had failed. Only the old commit answering closes it; anything else is put back.
   const cur = m.step === 'rollback' && answers && !sameCommit(answers, m.from.slice(0, 12)) ? undefined : answers;
-  if (cur && m.step === 'rollback') state.failed[m.to] ??= { instance: i.name, at: new Date(d.now()).toISOString(), error: 'it failed, and the updater died putting the old commit back' };
+  if (cur && m.step === 'rollback' && !m.leadOnly) state.failed[m.to] ??= { instance: i.name, at: new Date(d.now()).toISOString(), error: 'it failed, and the updater died putting the old commit back' };
   if (cur) {
     const onTarget = sameCommit(cur, m.to.slice(0, 12));
     if (onTarget && !fs.existsSync(path.join(i.dataDir, 'update.verified.json'))) {
@@ -556,6 +578,7 @@ export async function heal(i: Resolved, m: RollMarker, state: State, l: Instance
     finishRoll(i, m.from, m.to, r, state, d);
     return r;
   }
+  if (forLeadOnly) m.leadOnly = true;
   const mark = markerFor(i.name, m, state, d);
   if (goBack) d.log(`${i.name}: ${goBack}; putting ${m.from.slice(0, 9)} back rather than finishing the roll`);
   const r = m.attempts >= HEAL_REVERT_AT || goBack

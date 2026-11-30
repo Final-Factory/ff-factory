@@ -492,7 +492,7 @@ test('w7265: a heal that finds the portal on the target enables the tasks and ve
     const r = await tick(w.list, s, w.d);
     assert.deepEqual([...w.off], [], 'enabled');
     assert.equal(s.rolling, undefined);
-    assert.ok(w.calls.includes('demo: enable'), w.calls.join(' | '));
+    assert.ok(w.calls.includes('demo: start'), `a Disabled task is enabled and started: ${w.calls.join(' | ')}`);
     assert.deepEqual(r.rolled, ['demo']);
     assert.equal(w.head.demo, B);
     if (on === B) assert.ok(!w.calls.some((c) => c.includes('stop')), 'on the target: nothing rolled again');
@@ -796,7 +796,7 @@ test('w7265: a task check that disables a task and cannot enable it keeps the ma
   assert.ok(!w.calls.includes('demo: stop'));
   w.d.control = () => undefined;
   await tick(w.list, s, w.d);
-  assert.ok(w.calls.includes('demo: enable'), w.calls.join(' | '));
+  assert.ok(w.calls.includes('demo: start'), `a Disabled task is enabled and started: ${w.calls.join(' | ')}`);
   assert.equal(s.alerts?.demo, undefined);
 });
 
@@ -841,7 +841,11 @@ test('w7265: a heal whose enable is refused keeps the marker and the ALERT, and 
   s.rolling = { demo: { from: A, to: B, at: '2026-11-14T19:59:00Z', step: 'check', tasks: ['ffdemo-portal'], attempts: 0, pid: 1 } };
   s.alerts = { demo: 'the task check left ffdemo-portal Disabled' };
   const enable = w.d.enable;
+  const start = w.d.start;
   w.d.enable = () => {
+    throw new Error('Access is denied.');
+  };
+  w.d.start = () => {
     throw new Error('Access is denied.');
   };
   for (let k = 0; k < 2; k++) {
@@ -852,6 +856,7 @@ test('w7265: a heal whose enable is refused keeps the marker and the ALERT, and 
     assert.deepEqual([...w.off], ['ffdemo-portal']);
   }
   w.d.enable = enable;
+  w.d.start = start;
   await tick(w.list, s, w.d);
   assert.deepEqual([...w.off], []);
   assert.equal(s.alerts?.demo, undefined, 'the ALERT ends once the task is enabled');
@@ -939,6 +944,89 @@ test('w7265: a rollback whose portal comes up but whose daemon task stays Disabl
   assert.equal(s.rolling, undefined);
   assert.equal(s.alerts?.demo, undefined);
   assert.equal(w.head.demo, A, 'B failed here: not rolled again');
+});
+
+/** w7278: a daemon task, a start that acts like realDeps.start when the daemon's Enable is refused (the portal's task is
+ *  enabled and started, then it throws), an enable that is refused, and a control like realDeps.control. */
+function refusing() {
+  const w = world(['demo']);
+  w.list.instances[0].daemonInApp = true;
+  w.list.instances[0].daemonTask = 'ffdemo-daemon';
+  w.d.start = (i) => {
+    w.calls.push(`${i.name}: start`);
+    w.off.delete(i.portalTask);
+    w.up[i.name] = true;
+    if (w.off.has(i.daemonTask!)) throw new Error(`Enable ${i.daemonTask}: Access is denied.; Start ${i.daemonTask}: the task is disabled`);
+  };
+  w.d.enable = () => {
+    throw new Error('Access is denied.');
+  };
+  w.d.control = (i) => {
+    const off = w.d.disabled(i);
+    return off.length ? `its task ${off[0]} is disabled; enable it to let it be rolled` : undefined;
+  };
+  return w;
+}
+
+test('w7265: a portal that answers while its daemon task stays Disabled keeps its ALERT, after a give-up, a died check or a stop that threw', async () => {
+  const marker = (step: 'stop' | 'check', attempts: number): State['rolling'] => ({ demo: { from: A, to: B, at: '2026-11-14T19:59:00Z', step, tasks: ['ffdemo-portal', 'ffdemo-daemon'], attempts, pid: 1 } });
+  const cases: [string, () => { w: ReturnType<typeof refusing>; s: State }][] = [
+    ['the heal gave up', () => {
+      const w = refusing();
+      w.up.demo = false;
+      w.off.add('ffdemo-portal').add('ffdemo-daemon');
+      return { w, s: { ...stableState(w.root), rolling: marker('stop', 3) } };
+    }],
+    ['it died in the task check', () => {
+      const w = refusing();
+      w.up.demo = false;
+      w.off.add('ffdemo-portal').add('ffdemo-daemon');
+      return { w, s: { ...stableState(w.root), rolling: marker('check', 1) } };
+    }],
+    ['its stop threw after the disable', () => {
+      const w = refusing();
+      w.d.stop = async (i) => {
+        w.calls.push(`${i.name}: stop`);
+        for (const t of rollTasks(i)) w.off.add(t);
+        throw new Error(`pid 123 still listens on :${i.port}`);
+      };
+      return { w, s: stableState(w.root) };
+    }],
+  ];
+  for (const [what, make] of cases) {
+    const { w, s } = make();
+    for (let pass = 1; pass <= 3; pass++) {
+      await tick(w.list, s, w.d);
+      assert.deepEqual([...w.off], ['ffdemo-daemon'], `${what}, pass ${pass}`);
+      assert.ok(s.alerts?.demo, `${what}, pass ${pass}: a Disabled task with no ALERT: ${w.log.slice(-3).join(' | ')}`);
+    }
+    assert.match(s.alerts?.demo ?? '', /ffdemo-daemon are Disabled/, what);
+  }
+});
+
+test('w7265: the heal that closes a rollback with a Disabled daemon task starts it, not only enables it', async () => {
+  const w = refusing();
+  const s = stableState(w.root);
+  const health = w.d.health;
+  w.d.health = async (url) => {
+    const sha = await health(url);
+    return url !== LEAD && sha === B.slice(0, 7) ? undefined : sha; // B never answers
+  };
+  await tick(w.list, s, w.d);
+  assert.equal(s.rolling?.demo.step, 'rollback');
+  const n = w.calls.length;
+  // Now the account may enable it: a start enables and starts every task.
+  w.d.start = (i) => {
+    w.calls.push(`${i.name}: start`);
+    for (const t of rollTasks(i)) w.off.delete(t);
+    w.up[i.name] = true;
+  };
+  await tick(w.list, s, w.d);
+  assert.ok(w.calls.slice(n).includes('demo: start'), w.calls.slice(n).join(', '));
+  assert.deepEqual([...w.off], []);
+  assert.equal(s.rolling, undefined);
+  assert.equal(s.alerts?.demo, undefined);
+  assert.ok(s.failed[B]);
 });
 
 test('w7265: the lock is created exclusively; a stale one is taken over once and said, a live one is not', (t) => {

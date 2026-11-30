@@ -73,7 +73,9 @@ not answer; not touched" and left it so. Now:
   saved before the stop that comes before it, so an updater that dies in that stop heals backwards. Each heal saves its
   run count before it does anything, so a heal that dies too still counts toward the revert and the give-up. A rollback
   whose portal comes back while a task stays Disabled (the daemon's Enable refused) keeps the marker and raises an ALERT,
-  and a later heal enables it. A pass that died in the task check
+  and a later heal enables and starts it (a heal that finds a task Disabled starts the tasks, since the roll's stop ended
+  the daemon and its task starts it only at logon). A portal that answers while one of its tasks is Disabled keeps an
+  ALERT on every pass (warn only), so a daemon task whose Enable was refused is never left silent. A pass that died in the task check
   changed nothing: its heal only starts the tasks. A heal that fails stops the batch, like a failed roll. `--only` leaves
   the markers of the instances it leaves out for a pass that includes them.
 - **Lock:** `update-all.lock` holds the pid of the pass that runs. A lock written before the last boot, older than 7 h
