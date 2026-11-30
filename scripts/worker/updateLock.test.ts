@@ -376,3 +376,46 @@ test('w7121: enforce still breaks a stale lock, so a crashed updater never locks
   assert.ok(!fs.existsSync(updateLockFile(F)));
   fs.rmSync(F, { recursive: true, force: true });
 });
+
+test('w7192: a lock file that is there but cannot be read is waited for, never spun on, then gone past with a warning in either mode', async () => {
+  const F = scratch('unreadable');
+  // A folder where the lock file goes: the exclusive create says EEXIST and every read fails (EISDIR), on every OS.
+  fs.mkdirSync(updateLockFile(F));
+  for (const mode of ['warn', 'enforce'] as const) {
+    let t = Date.now();
+    let sleeps = 0;
+    const lines: string[] = [];
+    const l = await takeUpdateLock(F, 'me', { mode, say: (x) => lines.push(x), alive: () => true, startTimes: noStart, now: () => t, sleep: async (ms: number) => void ((t += ms), sleeps++), waitMs: 10_000, pollMs: 2_000 });
+    assert.deepEqual([l.held, l.how], [false, 'warned'], mode);
+    assert.ok(sleeps >= 4 && sleeps <= 6, `${mode}: it slept between looks and counted them against the wait (${sleeps})`);
+    assert.match(lines.join('\n'), /cannot be read[\s\S]*waiting for it to go[\s\S]*WARNING: update lock \(w7192[\s\S]*goes on without the lock/, mode);
+    l.release();
+  }
+  fs.rmSync(F, { recursive: true, force: true });
+});
+
+test('w7192: under enforce, a stale lock this user cannot remove is waited for, then gone past with a warning, not refused as if live', async () => {
+  const F = scratch('unremovable');
+  fs.writeFileSync(path.join(F, 'daemon.json'), '{"updateLock":"enforce"}');
+  writeLock(F, { pid: 424242, nonce: 'dead' });
+  let t = Date.now();
+  let removes = 0;
+  const lines: string[] = [];
+  const eperm = () => {
+    removes++;
+    throw Object.assign(new Error('EPERM: operation not permitted, unlink'), { code: 'EPERM' });
+  };
+  const l = await takeUpdateLock(F, 'me', { mode: updateLockModeOf(F), say: (x) => lines.push(x), alive: (p) => p !== 424242, startTimes: noStart, now: () => t, sleep: async (ms: number) => void (t += ms), waitMs: 10_000, pollMs: 2_000, remove: eperm });
+  assert.deepEqual([l.held, l.how], [false, 'warned']);
+  assert.ok(removes >= 5, `it tried again at each look (${removes})`);
+  const said = lines.join('\n');
+  assert.equal(said.match(/Breaking it\./g)?.length, 1, 'the stale holder is named once, not at every look');
+  assert.match(said, /judged stale \(its process \(pid 424242\) is gone\) and could not be removed[\s\S]*goes on without the lock; remove that file by hand/);
+  assert.doesNotMatch(said, /did not end within/, 'not worded as a live holder');
+  l.release();
+  assert.ok(fs.existsSync(updateLockFile(F)), 'the file it could not remove is still there');
+  // A live holder past the wait is still refused under enforce: only a lock no live updater holds is gone past.
+  t = Date.now();
+  await assert.rejects(takeUpdateLock(F, 'me', { mode: 'enforce', say: quiet, alive: () => true, startTimes: noStart, now: () => t, sleep: async (ms: number) => void (t += ms), waitMs: 10_000, remove: eperm }), UpdateLockRefused);
+  fs.rmSync(F, { recursive: true, force: true });
+});

@@ -630,7 +630,11 @@ installer's update does it first and again after a swap that failed, the link jo
 machine_update update_lock warn|enforce` (the installer's `--update-lock`, `-UpdateLock` on Windows). Under enforce, an
 update that finds a live updater holding the lock after the 15 min wait is refused and changes nothing. A stale lock (dead
 pid, or a pid with another start time) is still broken, so a crashed updater never locks a machine out and nobody needs to
-be at it. The link job's put-back after a failed update stays ungated. The mode is read from daemon.json before the update
+be at it. A lock that no live updater is known to hold (a stale one this user cannot remove, or a lock file that cannot be
+read) is waited for the same 15 min and then gone past with a warning naming the file, in both modes (w7192). To leave
+enforce while a live updater is stuck holding the lock: a switch back to warn is an update itself and is refused too, so
+end the stuck process (a hand-run installer has no deadline of its own); its lock is then stale, and the next update
+breaks it. The link job's put-back after a failed update stays ungated. The mode is read from daemon.json before the update
 writes its own, so a switch takes effect from the update after the one that sets it. The portal's ssh deploy reads the
 same setting on the machine (`updateLockHold.ts`): under enforce its holder answers `FFLOCK refused` and the deploy stops
 before it copies anything (`stopIfRefused`); a holder that cannot run at all is still gone past with a warning. Switching any
