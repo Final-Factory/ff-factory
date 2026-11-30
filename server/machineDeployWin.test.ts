@@ -86,7 +86,7 @@ test('windows: scripts are pure ASCII even for a user named Björn (the input ma
 
 test('windows: the stop spares the Unity editor and Hub (the user\'s), and holds the task off while it kills', () => {
   const s = win.controlScript('stop');
-  assert.match(s, /-notmatch '\^Unity\( Hub\)\?\\\.exe\$'/, 'Unity and Unity Hub and their children are left running');
+  assert.match(s, /-notmatch '\^\(Unity\( Hub\)\?\|Runner\\\.\(Listener\|Worker\)\)\\\.exe\$'/, 'Unity and Unity Hub, a CI runner (w7269), and their children are left running');
   assert.ok(s.indexOf('Disable-ScheduledTask') < s.indexOf('Stop-Process -Id') && s.indexOf('Stop-Process -Id') < s.indexOf('Enable-ScheduledTask'), 'disabled while killing, so restart-on-failure cannot bring it back');
   assert.match(s, /'app\\machine\\daemon\.ts'/);
   assert.match(s, /run-daemon\.ps1/);
