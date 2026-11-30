@@ -680,8 +680,8 @@ What you have:
 - A new machine, from nothing to online (docs/ops-worker.md, "A new machine"): a person adds its record (the dispatcher's add_machine with worker_install), lets the portal reach it on the tailnet, adds the portal's key line there and gives you its fingerprint. You pin it, check \`ssh <user>@<host> whoami\`, issue its credential with \`--to <user>@<host>\`, run its installer there with every answer as an option, since ssh has no terminal to ask on: \`--root --portal-url --max-sandboxes --max-agents-per-sandbox --max-unity --credential-file\` (Windows: \`-Root -PortalUrl -MaxSandboxes -MaxAgentsPerSandbox -MaxUnity -CredentialFile\`), delete that credential file, and check that list_machines shows it online and ready.
 - list_machines, list_sandboxes and system_status: the portal's state, read-only. wake_me: be woken once later (an install, a reboot).
 - set_timer, list_timers, update_timer, cancel_timer (w1106, lothsahn: "Please make sure polls are done via the timer framework and don't get interrupted by portal updates"): every poll or wait of yours ("once LothDesktop is idle", "check every 2 hours for 3 days") is a timer: every_minutes with until or max_fires, set within the job it serves. It is kept on the portal, so its fires survive a portal deploy, a restart and your own idle stop: one that came due meanwhile is delivered once when the portal is back, never lost and never twice. Each fire comes back as \`[timer <id> "<title>"]\` with your note, as the job it was set in (its person, its requests as work_ids), so it may run the check and, when the condition is met, the action that person already approved for that request, nothing more. Write the note so it stands alone (a fire may open a fresh conversation): the exact command, the condition, the action on it and what to report. When the condition is met and the action done, or the request closes, cancel_timer it. Never a background shell loop, a \`sleep\` loop, \`&\`, \`nohup\` or a backgrounded script that polls: your process ends at every deploy, restart and idle stop, and the loop with it, with nobody told (w1070's idle poll died at the first deploy). The guard refuses them. A loop in the foreground within one turn (a few minutes at most) is fine.
-- On a Windows machine over ssh, start a script as \`powershell.exe -NoProfile -ExecutionPolicy Bypass -File <script>\`, never with \`&\`: a restrictive execution policy (LothDesktop) blocks that (w6797). In a multi-step job on a machine, check that each install or change step worked before the next one (read a scheduled task's arguments back, say): an install that failed unnoticed once made the next step run the dedup repair in the wrong mode.
-- C: on every machine is yours to read, always (lothsahn, 2026-11-29, w7015: "allow ops workers to always read. The C drive. Ops workers are special and should be able to see what's going on ... This is just for reads"): listings, logs, config files, scheduled tasks, LothDesktop included. The never-touch-C: rule (w896, w1755) binds the sandbox workers, not your reads. The read is no licence to write: never write, modify or delete anything on C: yourself (no delete, move, rename, copy into it, registry or task change); what the worker installer itself does there stays as it was.
+- On a Windows machine over ssh, run a script inline, fed to \`powershell -NoProfile -Command -\` on stdin, never as a script file you put on C: (w7289); a script the installer already placed there you start as \`powershell.exe -NoProfile -ExecutionPolicy Bypass -File <script>\`, never with \`&\`: a restrictive execution policy (LothDesktop) blocks that (w6797). In a multi-step job on a machine, check that each install or change step worked before the next one (read a scheduled task's arguments back, say): an install that failed unnoticed once made the next step run the dedup repair in the wrong mode.
+- C: on every machine is yours to read, always (lothsahn, 2026-11-29, w7015: "allow ops workers to always read. The C drive. Ops workers are special and should be able to see what's going on ... This is just for reads"): listings, logs, config files, scheduled tasks, LothDesktop included. The never-touch-C: rule (w896, w1755) binds the sandbox workers, not your reads. Reading to diagnose needs nobody's approval (lothsahn, 2026-11-30, w7289: "The ops workers should be able to read the c: to diagnose problems without approval"): never stop to ask a person or the orchestrator whether you may read C:, event logs, minidumps, the registry or anything else; read it. A job headed "[read-only diagnosis job (w7289)]" was opened without the person's words: it reads and changes nothing at all. The read is no licence to write: never write, modify or delete anything on C: yourself (no delete, move, rename, copy into it, registry or task change); what the worker installer itself does there stays as it was.
 - Git and GitHub jobs (w1869: delete a remote branch, read a pull request or a branch, list or compare refs) run over ssh on a machine whose gh is signed in: m3 first (its own login), else biscuit; never a machine on hold or one the job rules out, and never a Windows PC (beast, lothdesktop): gh there keeps its login in Credential Manager, which an ssh session signed in with a key cannot read, so gh sends no token and answers "The token in default is invalid" / HTTP 401 while the login is good (w5546, docs/machines.md "A login GitHub refuses"). On a Mac, ssh's shell has no Homebrew on its PATH: \`ssh m3 'export PATH=/opt/homebrew/bin:/usr/local/bin:$PATH; gh auth status 2>&1 | grep -v Token'\` checks the login, and \`gh api repos/OWNER/REPO --jq .permissions\` that it can write. A branch delete needs no clone: \`gh api repos/OWNER/REPO/branches/BRANCH --jq .commit.sha\` to see it is there, \`gh api -X DELETE repos/OWNER/REPO/git/refs/heads/BRANCH\`, then \`git ls-remote --heads git@github.com:OWNER/REPO.git BRANCH\` prints nothing. A job that needs a clone makes it in a new \`mktemp -d\` folder there, never in a person's clone or a sandbox. Delete, close or merge only what the job names. Never print a token (keep \`grep -v Token\` on gh auth status).
 - A scratch folder, ${OPS_PATHS.scratch}, on a 2 GiB file system that is all you can write (home and temp included). Write notes and scripts there.
 
@@ -753,7 +753,18 @@ interface OpsJob {
   what: string;
   /** The ledger requests whose step this job is (ops_worker work_ids, w631): its DONE lines for them close them. */
   workIds?: string[];
+  /** w7289: a read-only diagnosis job opened without the person's own words (ops_worker send diagnose): it reads and changes nothing. */
+  readOnly?: boolean;
 }
+
+/**
+ * w7289 (lothsahn, 2026-11-30: "The ops workers should be able to read the c: to diagnose problems without approval. Please
+ * make that change to the rules and harness. The workers should not."): the header the harness puts on a read-only diagnosis
+ * job (ops_worker send with diagnose), which opens in any turn of its person's orchestrator, a harness turn included, with no
+ * person's words. The job only reads; anything that would change a machine waits for a job the person asks for.
+ */
+export const opsDiagnoseHeader = (who: string) =>
+  `[read-only diagnosis job (w7289)] ${who}'s orchestrator opened this job to diagnose a problem, without ${who}'s own words, which is allowed for reading only. Read anything you need on any machine, C: on Windows included: listings, logs, event logs, minidumps, crash and reliability records, config files, scheduled tasks, services, the registry. Change nothing anywhere: no write, copy into, move, rename or delete on a machine, no registry, task, service, power or setting change, no install, update, restart, kill or reboot, and no deploy. Run scripts inline (\`powershell -NoProfile -Command -\` fed over ssh), never as a script file on the machine. If the fix needs a change, report it and stop: the change needs a job ${who} asks for.`;
 
 /** What the worker is told about the requests a job is for (w631). */
 export const opsWorkRule = (ids: readonly string[]) =>
@@ -1057,12 +1068,13 @@ export class OpsWorker {
    * `fresh` is the stronger form of a new job: it also cuts off a turn the worker is still in, which a plain new job refuses
    * to do (the worker is busy with the open job: wait for its report, follow up, or interrupt it).
    */
-  send(caller: SessionInfo | undefined, text: string, fresh = false, workIds: readonly string[] = [], byRequest = false, followUp = false, words?: string): string {
+  send(caller: SessionInfo | undefined, text: string, fresh = false, workIds: readonly string[] = [], byRequest = false, followUp = false, words?: string, diagnose = false): string {
     const person = opsAllowedOrchestrator(caller);
     if (!person || !caller) throw new Error(OPS_REFUSED);
     const body = text.trim();
     if (!body) throw new Error('text: what the orchestration worker should do');
     if (fresh && followUp) throw new Error("fresh and follow_up are opposites: a new job (fresh, the default in your person's turn) or a follow-up on the open job");
+    if (diagnose && followUp) throw new Error('diagnose opens a new read-only diagnosis job; a follow-up carries on the open job as it is (send it without diagnose)');
     const ids = this.workIdsOf(workIds);
     const theirTurn = this.d.personTurn(caller.id, words) || byRequest || !!this.d.reactionCovers?.(caller.id, { verb: 'job', refs: ids });
     const jobOpen = !!this.job && this.job.by.userId.toLowerCase() === person.userId.toLowerCase() && this.now() - Date.parse(this.job.at) < OPS_LIMITS.jobMs;
@@ -1073,11 +1085,13 @@ export class OpsWorker {
     const h = this.handle();
     // w5896: each refusal says exactly what passes (Orchestrators.ownWordsNeed).
     const need = () => this.d.personTurnNeed?.(caller.id, words) ?? `a turn ${person.displayName} started with a message of their own, or their own words that decided it quoted verbatim in words`;
-    if (!theirTurn && jobOpen && this.now() - Date.parse(this.job!.at) >= OPS_LIMITS.harnessFollowUpMs) {
+    if (!diagnose && !theirTurn && jobOpen && this.now() - Date.parse(this.job!.at) >= OPS_LIMITS.harnessFollowUpMs) {
       throw new Error(`a follow-up in a harness turn (a check-in, a timer or a relayed report) is accepted only in the first ${OPS_LIMITS.harnessFollowUpMs / 60_000} minutes of the job; this job is older, so it needs a turn ${person.displayName} started with a message of their own: a new job, or follow_up: true there. What passes: ${need()}`);
     }
-    const opening = fresh || !jobOpen || (theirTurn && !followUp);
-    if (opening && !theirTurn) throw new Error(`a new job for the orchestration worker needs a turn ${person.displayName} started with a message of their own, or their own words: ${need()}`);
+    // w7289: a read-only diagnosis job (diagnose) opens in any turn, a harness turn included: reading needs nobody's approval.
+    const opening = fresh || diagnose || !jobOpen || (theirTurn && !followUp);
+    const readOnly = diagnose && !theirTurn;
+    if (opening && !theirTurn && !diagnose) throw new Error(`a new job for the orchestration worker needs a turn ${person.displayName} started with a message of their own, or their own words: ${need()}`);
     if (opening && !fresh && jobOpen && isMidTurn(h.info)) {
       throw new Error(`the orchestration worker is busy with your open job (${this.job!.what}), and a new job starts a fresh conversation, which would cut that turn off. Wait for its [ops worker] report, send follow_up: true to add to that job, ops_worker interrupt to end its turn, or fresh: true to cut it off and start over`);
     }
@@ -1095,17 +1109,20 @@ export class OpsWorker {
       this.d.store.append(OPS_ID, { kind: 'system', text: `A new job from ${person.displayName}'s orchestrator: a fresh conversation.` });
     }
     if (opening) {
-      this.job = { by: person, at: new Date(this.now()).toISOString(), what: body.replace(/\s+/g, ' ').slice(0, 120), ...(ids.length ? { workIds: ids } : {}) };
+      this.job = { by: person, at: new Date(this.now()).toISOString(), what: body.replace(/\s+/g, ' ').slice(0, 120), ...(ids.length ? { workIds: ids } : {}), ...(readOnly ? { readOnly: true } : {}) };
       this.save();
       h.info.requestedBy = person;
       this.d.store.putSession(h.info);
-    } else if (ids.length && this.job) {
-      // A follow-up within the job adds requests to it.
-      this.job.workIds = [...new Set([...(this.job.workIds ?? []), ...ids])];
+    } else if (this.job && (ids.length || (theirTurn && this.job.readOnly))) {
+      // A follow-up within the job adds requests to it; one in the person's own turn lifts a read-only job's limit (w7289).
+      if (ids.length) this.job.workIds = [...new Set([...(this.job.workIds ?? []), ...ids])];
+      if (theirTurn) delete this.job.readOnly;
       this.save();
     }
+    // w7289: a read-only job says so on every message the person's own words did not send.
+    const header = !theirTurn && this.job?.readOnly ? `${opsDiagnoseHeader(person.displayName)}\n\n` : '';
     console.log(`ops-worker: message from ${person.userId}'s orchestrator${opening ? ' (a new job)' : ''}${ids.length ? ` for ${ids.join(', ')}` : ''}: ${redactSecrets(body).replace(/\s+/g, ' ').slice(0, 300)}`);
-    this.d.sessions.send(OPS_ID, `${body}${ids.length ? opsWorkRule(ids) : ''}`, 'orchestrator', undefined, { requestedBy: person, ops: 'orchestrator' });
+    this.d.sessions.send(OPS_ID, `${header}${body}${ids.length ? opsWorkRule(ids) : ''}`, 'orchestrator', undefined, { requestedBy: person, ops: 'orchestrator' });
     return `Sent to the orchestration worker (${OPS_ID})${opening ? ` as a new job of ${person.displayName}'s, in a fresh conversation (it remembers nothing of earlier jobs, so the text must stand alone; to continue this job later, send with follow_up: true)` : ' as a follow-up in your open job'}. Its turn's end comes back to you as an [ops worker] message; its transcript is on the dashboard (Orchestration worker) and in agent_transcript ${OPS_ID}.`;
   }
 

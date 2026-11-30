@@ -25,7 +25,7 @@ A person's own orchestrator (Lothsahn's or Ben's) has the `ops_worker` tool:
 
 | action | what it does |
 |---|---|
-| `send` (`text`, `follow_up`, `fresh`) | gives it a job. **Every send in a turn the person started is a new job: a fresh conversation and a fresh process, without asking** (w738, w1133): no context and no token carries over from the last job, whoever it was for, so the text stands alone. `follow_up: true` is the explicit way to carry on the same job (an answer to its question, the next step, a correction): it keeps the conversation, and works only within the caller's own open job (12 hours), else it is refused. The orchestrator's harness turns (a check-in, a timer, its `[ops worker]` report) cannot open a job, so within the first hour of the open job each is a follow-up with no flag and no count (w627); after that hour one is refused, and the job needs the person's own turn (a new job, or `follow_up: true`) (w5508). A new job is refused while the worker is still in a turn of the open job (it would cut that turn off): wait for the report, follow up, `interrupt`, or pass `fresh: true` to cut the turn off and start over. See [A new job, a follow-up](#a-new-job-a-follow-up-w1133) |
+| `send` (`text`, `follow_up`, `fresh`, `diagnose`) | gives it a job. `diagnose: true` is a read-only diagnosis job, which opens in any turn of the orchestrator with no person's words or card (w7289, [below](#c-on-every-machine-read-always-never-write-w7015)). **Every send in a turn the person started is a new job: a fresh conversation and a fresh process, without asking** (w738, w1133): no context and no token carries over from the last job, whoever it was for, so the text stands alone. `follow_up: true` is the explicit way to carry on the same job (an answer to its question, the next step, a correction): it keeps the conversation, and works only within the caller's own open job (12 hours), else it is refused. The orchestrator's harness turns (a check-in, a timer, its `[ops worker]` report) cannot open a job, so within the first hour of the open job each is a follow-up with no flag and no count (w627); after that hour one is refused, and the job needs the person's own turn (a new job, or `follow_up: true`) (w5508). A new job is refused while the worker is still in a turn of the open job (it would cut that turn off): wait for the report, follow up, `interrupt`, or pass `fresh: true` to cut the turn off and start over. See [A new job, a follow-up](#a-new-job-a-follow-up-w1133) |
 | `deploy` (`text`: the person's words) | a portal deploy by hand (`fffctl update`); merged code also deploys by itself, [Automatic deploys](#automatic-deploys-w1634). Only in a turn the person started with their own message: never a check-in, a timer, a relayed report or a job's follow-up. See [Deploys](#deploys) |
 | `status` | its state, the job and whose it is, its limits, and its last 20 steps |
 | `interrupt` | ends its turn |
@@ -355,6 +355,20 @@ It never writes, modifies or deletes there (no delete, move, rename, copy into i
 worker installer itself does there is unchanged. The dispatcher sends a C: read to the requesting person's orchestrator,
 who hands it to the ops worker (`ops_worker`); it does not decline one as "never touch C:" (it did, for w7011). Its brief
 says the same (`server/opsWorker.ts`).
+
+**Reading to diagnose needs no approval (w7289).** lothsahn, 2026-11-30: "The ops workers should be able to read the c: to
+diagnose problems without approval. Please make that change to the rules and harness. The workers should not." A new ops job
+otherwise opens only in a turn its person started (w1133); a read-only diagnosis opens in any turn. `ops_worker send` with
+`diagnose: true` opens one in any turn of Lothsahn's or Ben's own orchestrator, a check-in, a `[dispatch]`, a relayed worker
+report or a timer included, with no card, no "may the ops worker read" question and no person's words. The harness heads
+that job's text, and every later message to it that the person's own words did not send, with `opsDiagnoseHeader`: read
+anything on any machine (C: on Windows included: listings, logs, event logs, minidumps, crash and reliability records,
+config, scheduled tasks, services, the registry), change nothing (no write, copy into, move, rename or delete; no registry,
+task, service, power or setting change; no install, update, restart, kill, reboot or deploy), and run scripts inline
+(`powershell -NoProfile -Command -` on stdin over ssh), never as a script file put on C:. A change the diagnosis finds is
+reported and waits for a job the person asks for; a follow-up in the person's own turn lifts the read-only limit. Deploys,
+restarts and machine updates keep their own gates. The sandbox workers' C: rules, the worker fences and the read log are
+unchanged.
 
 ## How it runs
 

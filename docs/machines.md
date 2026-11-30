@@ -399,7 +399,8 @@ line `probe guard: <mode>` says which is in force.
   That binds the sandbox workers: the ops worker may always read C: on every machine over ssh (listings, logs, config,
   scheduled tasks) and never writes, modifies or deletes there (lothsahn, 2026-11-29, w7015;
   [ops-worker.md](ops-worker.md#c-on-every-machine-read-always-never-write-w7015)); a C: read goes to it through a
-  person's orchestrator.
+  person's orchestrator, as a read-only diagnosis that needs nobody's approval (`ops_worker send` with `diagnose: true`,
+  w7289).
   `machine_cleanup` runs a pass now; the dispatcher's call answers at once and its result comes as a `[clean-up]` message
   (w5278: a pass walks the whole disk, 153 s on m3), other callers wait for it.
 - **Standing agents** run on a machine and need one ([standing-agents.md](standing-agents.md)): their folder is `agents/<id>` in the daemon's folder
