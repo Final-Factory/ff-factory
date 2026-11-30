@@ -279,6 +279,9 @@ test('w7189 Mac script: with its stdin still open, a deploy that stops renewing 
   const r1 = spawnSync('bash', ['-s'], { input: lockRemote.macRenewScript(d, renewFile) });
   assert.equal(r1.status, 0, String(r1.stderr));
   await until(() => !fs.existsSync(updateLockFile(dir)), 15_000);
+  // The holder deletes the lock file and only then prints its release line (scripts/worker/updateLockHold.ts), so wait for
+  // the line too: on a busy CI runner it came after the file was gone (#1382's Windows tests, 2026-11-30).
+  await until(() => /FFLOCK released/.test(out), 15_000);
   assert.match(out, /FFLOCK released renew stale/);
   const r2 = spawnSync('bash', ['-s'], { input: lockRemote.macRenewScript(d, renewFile) });
   assert.equal(r2.status, 0, 'a renewal after the holder let go exits 0');
