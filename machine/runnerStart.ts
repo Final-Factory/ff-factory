@@ -9,8 +9,9 @@
 // Startup .cmd, made a pointer that waits up to 10 minutes for the start file itself (lothsahn, 2026-11-30, on w7019: "Make
 // each runner's own Startup file on C: wait for the start file itself, up to 10…"), so a start file on a drive that attaches
 // after logon (BEAST's F:) still starts it; Linux the systemd user unit's ExecStart (then a daemon-reload); macOS the
-// LaunchAgent plist's ProgramArguments. Only while the runner listens idle (a pointer that still waits is never rewritten
-// under it: cmd reads a batch file by offset), the original kept once in <root>/tmp/runner-start/, the new text written
+// LaunchAgent plist's ProgramArguments. Only while the runner is quiet (runnerPlace.ts quietRunner: its listener idle, or
+// on Windows none of it running), and on Windows only a Startup file that does nothing but start this runner
+// (winStartsOnly); a pointer already standard is never written (cmd reads a batch file by offset), the original kept once in <root>/tmp/runner-start/, the new text written
 // beside and renamed over it. Nothing is restarted: the new entry runs at the next logon. daemon.json runnerStart "warn"
 // only says what it would change, "off" does nothing.
 import path from 'node:path';
@@ -320,7 +321,7 @@ export interface RunnerStartDeps {
   runners(): Promise<PlacedRunner[]>;
   /** The runner's logon start entry (Windows: its Startup .cmd; else its unit or plist), undefined when none. */
   entry(r: PlacedRunner): Promise<StartEntry> | StartEntry;
-  /** Whether its listener runs idle (runnerPlace.ts idleListener): an entry is rewritten only then. */
+  /** Whether the runner is quiet (runnerPlace.ts quietRunner): an entry is rewritten only then. */
   idle?(r: PlacedRunner): Promise<boolean>;
   /** Where an entry's original is kept (<root>/tmp/runner-start); undefined: no entry is rewritten. */
   keepDir?: string;

@@ -398,8 +398,8 @@ export interface DaemonConfig {
   runnerPlace?: 'warn' | 'move' | 'off';
   /**
    * w7115, w7181: the standard runner start file in the host folder (machine/runnerStart.ts) and each runner's logon start
-   * entry: "enforce" (unset or unknown) writes the file and points each entry at it while its runner listens idle; "warn"
-   * (also when daemon.json cannot be read) writes the file and only says what it would change; "off" does neither. Read
+   * entry: "enforce" (unset) writes the file and points each entry at it while its runner is quiet; "warn"
+   * (also for a value it does not know, and when daemon.json cannot be read) writes the file and only says what it would change; "off" does neither. Read
    * at every look.
    */
   runnerStart?: 'enforce' | 'warn' | 'off';

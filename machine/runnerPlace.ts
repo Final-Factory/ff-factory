@@ -160,9 +160,13 @@ export function idleListener(c: RunnerCensus, root: string, p: PlacePlatform, pa
 /**
  * RunnerStart's test before it rewrites a runner's logon entry: its listener runs idle, or no listener and no worker of it
  * runs at all (nothing of it to disturb; a runner whose start failed at boot needs the pointer most, review of #1743).
+ * That second case only on Windows, whose process listing throws when it fails: Linux and macOS list with ps, whose
+ * failure or timeout gives an empty or partial list that would make a runner mid-job look absent (second review of
+ * #1743). Their units and LaunchAgents keep the listener running anyway (runnerUnits.ts restarts a failed unit).
  */
 export function quietRunner(c: RunnerCensus, root: string, p: PlacePlatform, paused: Set<number>, diag: (root: string) => string | undefined): boolean {
   if (idleListener(c, root, p, paused, diag)) return true;
+  if (p !== 'win32') return false;
   return !c.listeners.some((x) => same(x.root, root, p)) && !c.workers.some((w) => same(w.root, root, p));
 }
 

@@ -294,6 +294,11 @@ test('quietRunner: idle listener, or no listener and no worker for that runner; 
   const idleTail = () => 'Listening for Jobs\n';
   const census = (l: RunnerCensus['listeners'], w: RunnerCensus['workers'] = []): RunnerCensus => ({ listeners: l, workers: w, leftovers: [] });
   assert.ok(quietRunner(census([]), root, 'win32', none, idleTail), 'not running at all');
+  // Linux and macOS: a failed ps lists nothing, so nothing seen is never quiet there; only an idle listener is
+  for (const os of ['linux', 'darwin'] as const) {
+    assert.ok(!quietRunner(census([]), '/r', os, none, idleTail), `${os}: an empty list`);
+    assert.ok(quietRunner(census([{ pid: 1, root: '/r', busy: false }]), '/r', os, none, idleTail), `${os}: an idle listener`);
+  }
   assert.ok(quietRunner(census([{ pid: 1, root, busy: false }]), root, 'win32', none, idleTail));
   assert.ok(!quietRunner(census([{ pid: 1, root, busy: true }]), root, 'win32', none, idleTail));
   assert.ok(!quietRunner(census([], [{ pid: 2, root }]), root, 'win32', none, idleTail), 'a worker without its listener');
