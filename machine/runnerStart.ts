@@ -1,6 +1,6 @@
 // w7115: every ffu CI runner starts at logon through one standard start file. It lives in the machine's host folder, the
-// parent of the daemon's own folder (path.dirname(appDir): LothDesktop D:\work\ffw, BEAST F:\ffw), never inside the worker
-// root: on LothDesktop the root V:\ffw is a Dev Drive a startup task attaches about 30 s after boot, so it can be missing
+// folder as the install record names it (root.json: devDrive.host for a root on its Dev Drive, the installer's anchorOf; else
+// the root itself: LothDesktop D:\work\ffw, BEAST F:\ffw), never inside a Dev Drive root: on LothDesktop the root V:\ffw is a Dev Drive a startup task attaches about 30 s after boot, so it can be missing
 // when the logon entry runs. The file waits for the runner's own start script to appear (up to 10 minutes) and then starts it.
 //
 // This is the warn-only stage. The daemon writes the standard file (same bytes on every machine of an OS, no machine path
@@ -17,10 +17,21 @@ export function runnerStartMode(v: unknown): StartMode {
   return v === 'off' ? 'off' : 'warn';
 }
 
-/** The standard start file, in the host folder beside the daemon's own folder. */
-export function startFileOf(appDir: string, platform: PlacePlatform): string {
-  if (platform === 'win32') return path.win32.join(path.win32.dirname(appDir), 'runner-start', 'start-runner.cmd');
-  return path.posix.join(path.posix.dirname(appDir), 'runner-start', 'start-runner.sh');
+/**
+ * The host folder from the install record (<root>/root.json): a root on its Dev Drive keeps the daemon, the credential and
+ * now the start file in devDrive.host, off the drive (scripts/worker/worker.ts anchorOf, w1070); any other root is its own
+ * host. Undefined when root.json cannot be read (a Dev Drive not yet attached): nothing is written then.
+ */
+export function hostFolderOf(root: string, manifest: unknown): string | undefined {
+  if (!manifest || typeof manifest !== 'object') return undefined;
+  const d = (manifest as { devDrive?: { rootOnDrive?: unknown; host?: unknown } }).devDrive;
+  return d?.rootOnDrive && typeof d.host === 'string' && d.host ? d.host : root;
+}
+
+/** The standard start file in the host folder (scripts/worker/driveRoot.ts HOST_FILES lists runner-start). */
+export function startFileOf(host: string, platform: PlacePlatform): string {
+  if (platform === 'win32') return path.win32.join(host, 'runner-start', 'start-runner.cmd');
+  return path.posix.join(host, 'runner-start', 'start-runner.sh');
 }
 
 /** 120 tries of 5 s: the wait for the runner's start script. */
@@ -41,6 +52,8 @@ const WIN_TEXT = [
   'goto wait',
   ':go',
   'start "" /d "%~1" conhost.exe --headless cmd.exe /c "%~1\\run.cmd"',
+  // start leaves the error level a failed ping set (a review measured 1 after a wait)
+  'exit /b 0',
   '',
 ].join('\r\n');
 
@@ -68,7 +81,8 @@ export function startFileText(platform: PlacePlatform): string {
 
 /** What a runner's logon start entry should run (said in the log now, written by the enforce stage later). */
 export function pointerText(platform: PlacePlatform, startFile: string, runnerRoot: string): string {
-  if (platform === 'win32') return `@start "" /min conhost.exe --headless cmd.exe /c ""${startFile}" "${runnerRoot}""\r\n`;
+  // `call`: conhost re-splits the line it is given, so cmd /c ""a" "b"" lost a path with a space (measured in review)
+  if (platform === 'win32') return `@start "" /min conhost.exe --headless cmd.exe /c call "${startFile}" "${runnerRoot}"\r\n`;
   return `${startFile} ${runnerRoot} ${platform === 'darwin' ? 'runsvc.sh' : 'run.sh'}`;
 }
 
@@ -84,9 +98,9 @@ export interface StartIo {
 export type EnsureResult = 'same' | 'written' | `failed: ${string}`;
 
 /** Writes the standard file when it is missing or differs (converging an edit), through <file>.tmp and a rename. Never throws. */
-export function ensureStartFile(appDir: string, platform: PlacePlatform, io: StartIo): EnsureResult {
+export function ensureStartFile(host: string, platform: PlacePlatform, io: StartIo): EnsureResult {
   try {
-    const file = startFileOf(appDir, platform);
+    const file = startFileOf(host, platform);
     const want = startFileText(platform);
     if (io.read(file) === want) return 'same';
     const p = platform === 'win32' ? path.win32 : path.posix;
@@ -114,19 +128,25 @@ export interface StartupIo {
   read(p: string): string | undefined;
 }
 
-/** Windows: the text of the one *.cmd in the user's Startup folder that names the runner folder as a whole path. Reads only. */
+/**
+ * Windows: the text of the one *.cmd in the user's Startup folder that names the runner folder as a whole path; undefined when
+ * none does or more than one does (as runnerMove.ts's swap asks for exactly one). Reads only.
+ */
 export function startupEntryText(root: string, startupDir: string, io: StartupIo): string | undefined {
+  const hits: string[] = [];
   for (const name of io.list(startupDir).filter((n) => /\.cmd$/i.test(n)).sort()) {
     const text = io.read(path.win32.join(startupDir, name));
-    if (text !== undefined && namesRoot(text, root, 'win32')) return text;
+    if (text !== undefined && namesRoot(text, root, 'win32')) hits.push(text);
   }
-  return undefined;
+  return hits.length === 1 ? hits[0] : undefined;
 }
 
 export interface RunnerStartDeps {
   platform: PlacePlatform;
-  /** The daemon's own folder; without one nothing is done. */
-  appDir: string | undefined;
+  /** The host folder from the install record, read at every look (hostFolderOf); undefined: nothing is done this look. */
+  host(): string | undefined;
+  /** Whether this install owns the runner and it is an ffu runner (runnerOwner.ts, runnerPlace.ts isFfuRunner); others are left alone. */
+  owned(r: PlacedRunner): boolean;
   /** The runners on this machine, as RunnerPlace gets them. */
   runners(): Promise<PlacedRunner[]>;
   /** The text of the runner's logon start entry (Windows: its Startup .cmd; else its unit or plist), undefined when none. */
@@ -166,16 +186,21 @@ export class RunnerStart {
   }
 
   private async step() {
-    const { appDir, platform } = this.d;
-    if (!appDir || this.d.mode() === 'off') return;
-    const file = startFileOf(appDir, platform);
-    const out = ensureStartFile(appDir, platform, this.d.io);
+    const { platform } = this.d;
+    if (this.d.mode() === 'off') return;
+    const host = this.d.host();
+    if (!host) return;
+    const runners = (await this.d.runners()).filter((r) => this.d.owned(r));
+    // a machine with no ffu runner of this install gets no file
+    if (!runners.length) return;
+    const file = startFileOf(host, platform);
+    const out = ensureStartFile(host, platform, this.d.io);
     if (out !== this.outcome) {
       this.outcome = out;
       if (out === 'written') this.d.log(`runner start: wrote the standard start file ${file} (w7115)`);
       else if (out !== 'same') this.d.log(`runner start: could not write the standard start file ${file}: ${out.slice('failed: '.length)} (w7115)`);
     }
-    for (const r of await this.d.runners()) {
+    for (const r of runners) {
       const cls = classifyStart(platform, this.d.entry(r), file);
       const key = platform === 'win32' ? r.root.toLowerCase() : r.root;
       if (this.classes.get(key) === cls) continue;

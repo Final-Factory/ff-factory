@@ -142,9 +142,9 @@ import { applyDaemonTmpdir, systemTempDir } from './daemonTemp.ts';
 import { DROPIN_NAME, RunnerUnits, findRunnerUnits, readUnitHeals, runnerTempDir, writeUnitHeals } from './runnerUnits.ts';
 import { RunnerEnv, runnerEnvOps, runnerEnvTempDir, sameRoot, wantedEnv, withEnv } from './runnerEnv.ts';
 import { moveOps } from './runnerMove.ts';
-import { RunnerStart, runnerStartMode, startupEntryText } from './runnerStart.ts';
+import { RunnerStart, hostFolderOf, runnerStartMode, startupEntryText } from './runnerStart.ts';
 import { type HealMark, runnerEnvHealLine, runnerHealMode } from './runnerHeal.ts';
-import { RunnerPlace, readRegistration, runnerPlaceMode, type PlaceState } from './runnerPlace.ts';
+import { RunnerPlace, isFfuRunner, readRegistration, runnerPlaceMode, type PlaceState } from './runnerPlace.ts';
 import { LOOK_EVERY_MS as LICENSE_LOOK_EVERY_MS, LicenseHeal, licenseHealMode, realLicenseHealDeps } from './licenseHeal.ts';
 import { HOOK_FILES, HookRefresh, gitBlobId, hookRefreshMode, rawLogBlobs, readText, writeTextAtomic, type HookSource } from './hookRefresh.ts';
 import { RunnerOwnership, ownedUnits, readInstall } from './runnerOwner.ts';
@@ -1610,12 +1610,15 @@ export class Daemon {
           }
         : {}),
     });
-    // w7115 (warn only): the standard start file in the host folder (the parent of the daemon's own folder) and, per runner,
-    // what its logon start entry runs (machine/runnerStart.ts). Reads the runner's entry, writes none; daemon.json read at each look.
+    // w7115 (warn only): the standard start file in the host folder the install record names (root.json, hostFolderOf) and,
+    // per ffu runner this install owns, what its logon start entry runs (machine/runnerStart.ts). Reads the runner's entry,
+    // writes none; root.json and daemon.json read at each look.
+    const startRoot = real ? cfg.root : undefined;
     this.runnerStart = new RunnerStart({
       platform: process.platform === 'win32' || process.platform === 'darwin' ? process.platform : 'linux',
-      // only an install with a worker root: without one appDirOfConfig falls back to ~/.ff-factory, whose parent is the home folder
-      appDir: real && cfg.root ? appDirOfConfig(cfg) : undefined,
+      // only an install with a worker root; an unreadable root.json (the drive not attached yet) skips the look
+      host: () => (startRoot ? hostFolderOf(startRoot, readJsonFile<unknown>(path.join(startRoot, 'root.json'))) : undefined),
+      owned: (r) => isFfuRunner(readRegistration(r.root)) && owners.owns(r.root, process.platform === 'linux' ? 'runner units' : 'runner env'),
       runners: placeRunners,
       entry: (r) => {
         if (process.platform === 'win32') {
