@@ -616,7 +616,11 @@ test('windows (real PowerShell): probe, unpack, npm ci, install into an app_dir,
     t.diagnostic(`${step}: ${((Date.now() - mark) / 1000).toFixed(1)} s`);
     mark = Date.now();
   };
-  const home = tmpDir('ffwin-hömé-');
+  // w7197: on the runner's work drive (RUNNER_TEMP, D:), not the tests' temp folder on C:. npm ci writes about 6,200 files
+  // here, and on C: unpacking them took 45 of its 46 s (run 46366875041; zod alone 41 s), most of a 167 s run that put this
+  // file over its 180 s limit; the repo's own npm ci on D: takes 10 s. Off the system drive the install folder also gets the
+  // read fence's label, as on our machines' F: and V:. t.after removes it.
+  const home = process.env.RUNNER_TEMP ? fs.mkdtempSync(path.join(process.env.RUNNER_TEMP, 'ffwin-hömé-')) : tmpDir('ffwin-hömé-');
   const env = { USERPROFILE: home };
   // The daemon's folder elsewhere than %USERPROFILE%\.ff-factory (add_machine app_dir, e.g. D:\work\.ff-factory).
   const appDir = path.join(home, 'work drive', '.ff-factory');
