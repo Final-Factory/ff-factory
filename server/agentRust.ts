@@ -1,0 +1,166 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fetchBytes } from './agentGit.ts';
+import { labelsProblem, stamped, tidyLeftovers, tree, type AgentUvGhDeps, type AgentUvGhResult } from './agentUvGh.ts';
+import { PINNED_RUST, PINNED_RUSTUP, rustToolchainFolder, type RustTarget } from './rustPin.ts';
+
+/**
+ * The rustup and Rust toolchain on a Windows worker root (w7004, docs/worker-install.md "The agent tools"): `<root>\tools\rust`
+ * holds bin\rustup.exe and rustup\ (RUSTUP_HOME, with toolchains\<toolchain>-<triple>\bin\rustc.exe and cargo.exe), the pins in
+ * rustPin.ts, stamped in `<root>\tools\rust.json`. Placed as agentUvGh.ts places the uv and gh, and for the same reasons
+ * (Medium, a stage of this run's own, a whole-tree stamp, labels read and never set): `worker.ts tools` puts it there at
+ * Medium, and only the daemon and `worker.ts tools` write it (MEDIUM_TOOLS in machine/lowIntegrity.ts).
+ *
+ * The one difference is what is in the stage: the checked rustup-init.exe is put at bin\rustup.exe and never run in its own
+ * installer mode (that writes an Uninstall entry in HKCU, outside the root); `rustup toolchain install` and `rustup default`
+ * run from it with a RUSTUP_HOME and CARGO_HOME inside the stage, and the stage's cargo, downloads and tmp folders go before
+ * it is stamped. Warn-only: nothing is put on a PATH; the baseline probe reports its rustc and cargo once its stamp checks
+ * (pinnedRustReady). A failure only says WARNING and returns undefined, so the install goes on as it was (lothsahn's lockout
+ * rule). It writes only under the root; on C: it runs the rustup it unpacked and Windows' own icacls (to read labels).
+ */
+
+export interface AgentRustDeps extends Pick<AgentUvGhDeps, 'say' | 'platform' | 'download' | 'now' | 'arch' | 'sha256'> {
+  exec: (cmd: string, args: string[], o?: { cwd?: string; env?: NodeJS.ProcessEnv; timeoutMs?: number }) => Promise<{ code: number | null; stdout: string; stderr: string }>;
+}
+
+const LABEL = 'Agent Rust';
+const NAME = 'rust';
+
+export const agentRustDir = (root: string) => path.join(root, 'tools', NAME);
+export const agentRustStamp = (root: string) => path.join(root, 'tools', `${NAME}.json`);
+
+const targetOf = (platform: string, arch: string) => `${platform}-${arch}` as RustTarget;
+
+/** `<root>\tools\rust\rustup\toolchains\1.94.0-x86_64-pc-windows-msvc\bin`, or undefined when there is no pinned build for the arch. */
+export function agentRustToolchainBin(root: string, arch: string = process.arch): string | undefined {
+  const target = targetOf('win32', arch);
+  return PINNED_RUSTUP.assets[target] ? path.win32.join(agentRustDir(root), 'rustup', 'toolchains', rustToolchainFolder(target), 'bin') : undefined;
+}
+
+/** The programs a copy must hold, relative to its folder: each is in the whole-tree stamp. */
+function exesOf(target: RustTarget): string[] {
+  const bin = path.join('rustup', 'toolchains', rustToolchainFolder(target), 'bin');
+  return [path.join('bin', PINNED_RUSTUP.fileWin.replace('-init', '')), path.join(bin, 'rustc.exe'), path.join(bin, 'cargo.exe')];
+}
+
+type Stamp = { version: string; archive: string; tree?: true; files: Record<string, string> };
+
+/** The environment `rustup` runs in: its home and cargo home in the stage, and no toolchain override from the computer's. */
+function rustupEnv(stage: string): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [k, v] of Object.entries(process.env)) if (!/^(RUSTUP_HOME|CARGO_HOME|RUSTUP_TOOLCHAIN)$/i.test(k)) env[k] = v;
+  env.RUSTUP_HOME = path.join(stage, 'rustup');
+  env.CARGO_HOME = path.join(stage, 'cargo');
+  return env;
+}
+
+/** Put the pinned rustup and Rust toolchain at `<root>\tools\rust`, unless they are there already. Windows only; never throws. */
+export async function ensureAgentRust(root: string, d: AgentRustDeps): Promise<AgentUvGhResult | undefined> {
+  if (d.platform !== 'win32') return undefined;
+  const dir = agentRustDir(root);
+  const stampFile = agentRustStamp(root);
+  const target = targetOf(d.platform, d.arch ?? process.arch);
+  const asset = PINNED_RUSTUP.assets[target];
+  if (!asset) {
+    d.say(`${LABEL}: no pinned rustup ${PINNED_RUSTUP.version} build for ${target}; none is placed.`);
+    return undefined;
+  }
+  const want = d.sha256 ?? asset.sha256;
+  const tools = path.dirname(dir);
+  const run = (d.now ?? Date.now)();
+  const version = PINNED_RUST.toolchain;
+  // This run's own stage (as agentUvGh.ts): two installs at once on one root never remove each other's. It becomes the folder.
+  const stage = path.join(tools, `${NAME}-${version}.part-${run}`);
+  let old: string | undefined;
+  try {
+    tidyLeftovers(tools, NAME, run);
+    let st = stamped({ exes: exesOf(target), pin: { version } }, dir, stampFile, want);
+    // Its bytes are the pinned ones, but who could write them is in its labels, which only a fresh copy resets.
+    if (st.ok) {
+      const bad = await labelsProblem(dir, d);
+      if (bad) st = { ok: false, why: bad };
+    }
+    if (st.ok) {
+      d.say(`${LABEL}: rustup ${PINNED_RUSTUP.version} with Rust ${version} at ${dir} (current).`);
+      return { dir, status: 'current' };
+    }
+    if (st.why !== 'none there') d.say(`${LABEL}: the rust at ${dir} has ${st.why}; it is replaced from a fresh download.`);
+    fs.mkdirSync(path.join(stage, 'bin'), { recursive: true });
+    const bytes = await (d.download ?? fetchBytes)(`${PINNED_RUSTUP.base}/${asset.triple}/${PINNED_RUSTUP.fileWin}`);
+    const sum = crypto.createHash('sha256').update(bytes).digest('hex');
+    if (sum !== want) throw new Error(`${PINNED_RUSTUP.fileWin} has SHA-256 ${sum}, not the pinned ${want}`);
+    const rustup = path.join(stage, exesOf(target)[0]!);
+    fs.writeFileSync(rustup, bytes);
+    // Only the copy this run unpacked is run, in its own folder, never the installed one (w5717).
+    const env = rustupEnv(stage);
+    const install = ['toolchain', 'install', version, '--profile', PINNED_RUST.profile, ...PINNED_RUST.components.flatMap((c) => ['-c', c]), '--no-self-update'];
+    for (const args of [install, ['default', version]]) {
+      const r = await d.exec(rustup, args, { env, timeoutMs: 20 * 60_000 });
+      if (r.code !== 0) throw new Error(`rustup ${args.slice(0, 2).join(' ')} failed (exit ${r.code}): ${(r.stderr || r.stdout).trim().slice(-300)}`);
+    }
+    for (const p of [path.join(stage, 'cargo'), path.join(stage, 'rustup', 'downloads'), path.join(stage, 'rustup', 'tmp')]) fs.rmSync(p, { recursive: true, force: true });
+    const missing = exesOf(target).find((e) => !fs.existsSync(path.join(stage, e)));
+    if (missing) throw new Error(`the installed toolchain holds no ${missing}`);
+    for (const exe of ['rustc', 'cargo']) {
+      const r = await d.exec(path.join(stage, 'rustup', 'toolchains', rustToolchainFolder(target), 'bin', `${exe}.exe`), ['--version'], { timeoutMs: 30_000 });
+      const got = r.code === 0 ? r.stdout.trim() : '';
+      if (!got.startsWith(`${exe} ${version}`)) throw new Error(`the installed ${exe} says ${got.split(/\r?\n/)[0] || 'nothing'}, not ${exe} ${version}`);
+    }
+    if (fs.existsSync(dir)) {
+      old = path.join(tools, `${NAME}.old-${run}`);
+      try {
+        fs.renameSync(dir, old);
+      } catch (e) {
+        d.say(`${LABEL}: the rust at ${dir} is in use (${(e as NodeJS.ErrnoException).code}); it stays until the next rollout.`);
+        fs.rmSync(stage, { recursive: true, force: true });
+        return undefined;
+      }
+    }
+    fs.renameSync(stage, dir);
+    fs.writeFileSync(stampFile, `${JSON.stringify({ version, archive: want, tree: true, files: tree(dir).files } satisfies Stamp)}\n`);
+    if (old) fs.rmSync(old, { recursive: true, force: true });
+    d.say(`${LABEL}: rustup ${PINNED_RUSTUP.version} with Rust ${version} placed at ${dir} (on no PATH; the baseline reports its rustc and cargo, w7004).`);
+    return { dir, status: 'installed' };
+  } catch (e) {
+    // Nothing here may throw (as ensureAgentUv): what cannot be removed stays for tidyLeftovers.
+    const remove = (p: string) => {
+      try {
+        fs.rmSync(p, { recursive: true, force: true });
+      } catch {
+        // left for the next run's tidy
+      }
+    };
+    remove(stage);
+    // The copy put aside comes back when the new one did not get its place: a machine keeps the tool it had.
+    if (old && !fs.existsSync(dir)) {
+      try {
+        fs.renameSync(old, dir);
+      } catch {
+        // left aside: the next run finds none there and places it again
+      }
+    } else if (old) {
+      // The new copy has its place but no stamp: the old one is not kept, and the next run replaces it.
+      remove(old);
+    }
+    d.say(`WARNING: ${LABEL}: could not put rustup ${PINNED_RUSTUP.version} with Rust ${version} at ${dir}: ${(e as Error).message}`);
+    return undefined;
+  }
+}
+
+/**
+ * Whether the rust at `<root>\tools\rust` is the pinned one right now, for the baseline probe to run its rustc and cargo: the
+ * stamp check `ensureAgentRust` starts from (agentUvGh.ts stamped, with the digest it would compute; `arch` is process.arch by
+ * default), and no more: not the label check, which runs `icacls`. Hashes every file of the copy (about 600 MB), so the daemon
+ * asks at most once a minute (machine/daemon.ts pinnedRustDecision). Never throws.
+ */
+export function pinnedRustReady(root: string, arch: string = process.arch): { ok: boolean; why: string } {
+  const target = targetOf('win32', arch);
+  const asset = PINNED_RUSTUP.assets[target];
+  if (!asset) return { ok: false, why: `no pinned rustup ${PINNED_RUSTUP.version} build for ${target}` };
+  try {
+    return stamped({ exes: exesOf(target), pin: { version: PINNED_RUST.toolchain } }, agentRustDir(root), agentRustStamp(root), asset.sha256);
+  } catch (e) {
+    return { ok: false, why: `its stamp could not be checked (${(e as Error).message})` };
+  }
+}

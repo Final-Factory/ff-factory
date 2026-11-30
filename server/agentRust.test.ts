@@ -1,0 +1,384 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { agentRustDir, agentRustStamp, agentRustToolchainBin, ensureAgentRust, pinnedRustReady, type AgentRustDeps } from './agentRust.ts';
+import { LEFTOVER_MS } from './agentUvGh.ts';
+import { DAEMON_RUST_FOLDER, PINNED_RUST, PINNED_RUSTUP, rustToolchainFolder } from './rustPin.ts';
+import { tmpDir } from './testTmp.ts';
+
+/**
+ * w7004: the rustup and Rust toolchain a Windows root keeps at <root>\tools\rust. These hold their placement with a fake
+ * download and a fake rustup: a wrong digest is refused, the unpacked rustup is run from the stage with a RUSTUP_HOME and
+ * CARGO_HOME of its own, the installed rustc and cargo are run once before the swap, a stamped copy is left alone and run by
+ * nobody, a failure leaves what was there (and only says WARNING), and non-Windows skips. As agentUvGh.test.ts.
+ */
+
+const tmp = () => tmpDir('agent-rust-');
+const bytes = Buffer.from('a rustup-init.exe');
+const sum = crypto.createHash('sha256').update(bytes).digest('hex');
+const TARGET = 'win32-x64';
+const TC = rustToolchainFolder(TARGET);
+const sayRustc = (v: string) => `rustc ${v} (4a4ef493e 2026-03-02)`;
+const sayCargo = (v: string) => `cargo ${v} (85eff7c80 2026-01-15)`;
+
+/** `icacls <dir> /T /C` as agentUvGh.test.ts icaclsTree prints it: every entry inherits Medium, `own` adds a line to the entries it names ('' is the folder). */
+function icaclsTree(dir: string, own: Record<string, string> = {}): string {
+  const walk = (rel: string): string[] => [rel, ...(fs.statSync(path.join(dir, rel)).isDirectory() ? fs.readdirSync(path.join(dir, rel)).sort().flatMap((n) => walk(rel ? `${rel}/${n}` : n)) : [])];
+  const out: string[] = [];
+  for (const rel of walk('')) {
+    const p = rel ? `${dir}\\${rel.replaceAll('/', '\\')}` : dir;
+    const aces = ['BEAST\\rydin:(I)(F)', 'BUILTIN\\Administrators:(I)(F)', 'NT AUTHORITY\\Authenticated Users:(I)(M)', 'BUILTIN\\Users:(I)(RX)'];
+    aces.push(rel ? 'Mandatory Label\\Medium Mandatory Level:(I)(NW)' : 'Mandatory Label\\Medium Mandatory Level:(OI)(CI)(NW)');
+    if (own[rel]) aces.push(own[rel]);
+    out.push(`${p} ${aces[0]}`, ...aces.slice(1).map((a) => `${' '.repeat(p.length + 1)}${a}`), '');
+  }
+  return `${out.join('\r\n')}\r\nSuccessfully processed ${out.filter((l) => l === '').length} files; Failed processing 0 files\r\n`;
+}
+
+interface Opts {
+  /** The labels the next read of the installed copy finds besides what it inherits. */
+  own?: Record<string, string>;
+  /** The exit code of `rustup toolchain install` or `rustup default`, when it fails. */
+  failInstall?: number;
+  failDefault?: number;
+  /** The version the unpacked rustc and cargo say. */
+  says?: string;
+  /** The toolchain holds no cargo.exe. */
+  noCargo?: boolean;
+  download?: AgentRustDeps['download'];
+  platform?: NodeJS.Platform;
+  arch?: string;
+}
+
+function fake(o: Opts = {}) {
+  const said: string[] = [];
+  const ran: string[] = [];
+  const urls: string[] = [];
+  const cmds: string[] = [];
+  const envs: NodeJS.ProcessEnv[] = [];
+  const d: AgentRustDeps = {
+    platform: o.platform ?? 'win32',
+    arch: o.arch ?? 'x64',
+    sha256: sum,
+    say: (l) => void said.push(l),
+    download:
+      o.download ??
+      (async (url) => {
+        urls.push(url);
+        return bytes;
+      }),
+    exec: async (cmd, args, opt) => {
+      cmds.push(cmd);
+      ran.push(`${path.basename(cmd)} ${args.join(' ')}`);
+      if (path.basename(cmd) === 'rustup.exe') {
+        const env = opt?.env ?? {};
+        envs.push(env);
+        // What rustup does in its RUSTUP_HOME and CARGO_HOME: the toolchain, and the downloads and tmp it leaves behind.
+        if (args[0] === 'toolchain') {
+          if (o.failInstall) return { code: o.failInstall, stdout: '', stderr: 'error: could not download component' };
+          const home = env.RUSTUP_HOME!;
+          const bin = path.join(home, 'toolchains', TC, 'bin');
+          fs.mkdirSync(bin, { recursive: true });
+          fs.writeFileSync(path.join(bin, 'rustc.exe'), sayRustc(o.says ?? PINNED_RUST.toolchain));
+          if (!o.noCargo) fs.writeFileSync(path.join(bin, 'cargo.exe'), sayCargo(o.says ?? PINNED_RUST.toolchain));
+          for (const p of [path.join(home, 'downloads'), path.join(home, 'tmp'), env.CARGO_HOME!]) {
+            fs.mkdirSync(p, { recursive: true });
+            fs.writeFileSync(path.join(p, 'leftover'), 'x');
+          }
+        } else if (o.failDefault) return { code: o.failDefault, stdout: '', stderr: 'error: no such toolchain' };
+        else fs.writeFileSync(path.join(env.RUSTUP_HOME!, 'settings.toml'), `default_toolchain = "${args[1]}"\n`);
+        return { code: 0, stdout: '', stderr: '' };
+      }
+      if (cmd === 'icacls' && args.includes('/T')) {
+        const own = o.own;
+        o.own = undefined;
+        return { code: 0, stdout: icaclsTree(args[0]!, own), stderr: '' };
+      }
+      if (cmd.endsWith('.exe') && args[0] === '--version') return { code: 0, stdout: `${fs.readFileSync(cmd, 'utf8')}\n`, stderr: '' };
+      return { code: 0, stdout: '', stderr: '' };
+    },
+  };
+  return { d, said, ran, urls, cmds, envs };
+}
+
+const rust = (o?: Opts) => fake(o);
+
+test('places the pinned rustup and toolchain at <root>\\tools\\rust, installing in a stage of its own, and keeps a stamped copy', async () => {
+  const root = tmp();
+  const { d, ran, urls, said, envs } = rust();
+  d.now = () => 42;
+  const stage = path.join(root, 'tools', `rust-${PINNED_RUST.toolchain}.part-42`);
+  const saved = { RUSTUP_TOOLCHAIN: process.env.RUSTUP_TOOLCHAIN, RUSTUP_HOME: process.env.RUSTUP_HOME, CARGO_HOME: process.env.CARGO_HOME };
+  Object.assign(process.env, { RUSTUP_TOOLCHAIN: 'nightly', RUSTUP_HOME: 'X:\\elsewhere', CARGO_HOME: 'X:\\elsewhere' });
+  let r;
+  try {
+    r = await ensureAgentRust(root, d);
+  } finally {
+    for (const [k, v] of Object.entries(saved)) if (v === undefined) delete process.env[k];
+    else process.env[k] = v;
+  }
+  assert.deepEqual(r, { dir: agentRustDir(root), status: 'installed' });
+  assert.deepEqual(urls, [`${PINNED_RUSTUP.base}/${PINNED_RUSTUP.assets[TARGET].triple}/rustup-init.exe`]);
+  assert.deepEqual(ran.filter((r) => r.startsWith('rustup.exe')), [
+    'rustup.exe toolchain install 1.94.0 --profile minimal -c clippy -c rustfmt --no-self-update',
+    'rustup.exe default 1.94.0',
+  ]);
+  for (const env of envs) {
+    assert.equal(env.RUSTUP_HOME, path.join(stage, 'rustup'), 'the stage, not the computer\'s');
+    assert.equal(env.CARGO_HOME, path.join(stage, 'cargo'));
+    assert.ok(!('RUSTUP_TOOLCHAIN' in env), 'no override of the toolchain from the computer');
+  }
+  assert.deepEqual(ran.filter((r) => r.endsWith('--version')), ['rustc.exe --version', 'cargo.exe --version'], 'the stage\'s own rustc and cargo are run before the swap');
+  assert.deepEqual(fs.readFileSync(path.join(agentRustDir(root), 'bin', 'rustup.exe')), bytes, 'the checked download is bin\\rustup.exe');
+  const bin = agentRustToolchainBin(root, 'x64')!;
+  assert.equal(bin, path.win32.join(agentRustDir(root), 'rustup', 'toolchains', '1.94.0-x86_64-pc-windows-msvc', 'bin'));
+  for (const f of ['rustc.exe', 'cargo.exe']) assert.ok(fs.existsSync(path.join(bin, f)), f);
+  for (const gone of ['cargo', path.join('rustup', 'downloads'), path.join('rustup', 'tmp')]) assert.ok(!fs.existsSync(path.join(agentRustDir(root), gone)), `${gone} is tidied`);
+  assert.deepEqual(fs.readdirSync(path.join(root, 'tools')).sort(), ['rust', 'rust.json'], 'no stage left behind');
+  assert.ok(!ran.some((r) => r.startsWith('icacls')), 'a new copy inherits Medium from tools: nothing is labelled, and none is read where there was no copy');
+  assert.ok(said.some((l) => l.includes('Agent Rust') && l.includes('placed') && l.includes('no PATH')), said.join('\n'));
+  const st = JSON.parse(fs.readFileSync(agentRustStamp(root), 'utf8'));
+  assert.deepEqual([st.version, st.archive, st.tree], ['1.94.0', sum, true]);
+  assert.ok(Object.keys(st.files).includes('bin/rustup.exe') && Object.keys(st.files).some((f: string) => f.endsWith('bin/cargo.exe')), 'the stamp names the tree');
+  assert.ok(!Object.keys(st.files).some((f: string) => /^cargo\/|downloads|\/tmp\//.test(f)), 'and none of what was tidied');
+
+  const again = rust();
+  assert.deepEqual(await ensureAgentRust(root, again.d), { dir: agentRustDir(root), status: 'current' });
+  assert.deepEqual(again.ran, [`icacls ${agentRustDir(root)} /T /C`], 'a stamped copy is current with nothing downloaded or run; only its labels are read');
+  assert.deepEqual(again.urls, []);
+  assert.ok(again.said.some((l) => l.includes('(current)')) && !again.said.some((l) => l.includes('WARNING')), again.said.join('\n'));
+});
+
+test('a program changed since the stamp, a stamp of another build, or a file added is replaced from a fresh download, and the installed copy is never run', async () => {
+  const root = tmp();
+  await ensureAgentRust(root, rust().d);
+  const live = agentRustDir(root);
+  fs.writeFileSync(path.join(agentRustToolchainBin(root, 'x64')!, 'cargo.exe'), 'planted by a Low worker');
+  const a = rust();
+  assert.equal((await ensureAgentRust(root, a.d))?.status, 'installed');
+  assert.ok(!a.cmds.some((c) => c.startsWith(live + path.sep)), a.cmds.join('\n'));
+  assert.ok(a.said.some((l) => l.includes('not the ones stamped') && l.includes('cargo.exe')), a.said.join('\n'));
+  assert.equal(fs.readFileSync(path.join(agentRustToolchainBin(root, 'x64')!, 'cargo.exe'), 'utf8'), sayCargo('1.94.0'));
+  assert.deepEqual(fs.readdirSync(path.join(root, 'tools')).sort(), ['rust', 'rust.json'], 'the old copy is gone');
+  // A stamp of another build (a re-pin of the toolchain or of the rustup) is a copy to replace too.
+  for (const other of [{ version: '1.93.0' }, { archive: '0'.repeat(64) }]) {
+    const st = JSON.parse(fs.readFileSync(agentRustStamp(root), 'utf8'));
+    fs.writeFileSync(agentRustStamp(root), JSON.stringify({ ...st, ...other }));
+    const b = rust();
+    assert.equal((await ensureAgentRust(root, b.d))?.status, 'installed', JSON.stringify(other));
+    assert.ok(b.said.some((l) => l.includes('a stamp of another build')), b.said.join('\n'));
+    assert.ok(!b.cmds.some((c) => c.startsWith(live + path.sep)));
+  }
+  // A file beside the programs (a Low worker's dll), and a stamp from before the whole tree was stamped.
+  fs.writeFileSync(path.join(live, 'rustup', 'version.dll'), 'a Low worker was here');
+  const c = rust();
+  assert.equal((await ensureAgentRust(root, c.d))?.status, 'installed');
+  assert.ok(c.said.some((l) => l.includes('version.dll')), c.said.join('\n'));
+  const st = JSON.parse(fs.readFileSync(agentRustStamp(root), 'utf8'));
+  delete st.tree;
+  fs.writeFileSync(agentRustStamp(root), JSON.stringify(st));
+  const e = rust();
+  assert.equal((await ensureAgentRust(root, e.d))?.status, 'installed');
+  assert.ok(e.said.some((l) => l.includes('a stamp from before w7004 step 3a')), e.said.join('\n'));
+  assert.equal((await ensureAgentRust(root, rust().d))?.status, 'current');
+});
+
+test('a stamped copy whose labels let a Low worker write it, or a file with another hard link, is replaced', async () => {
+  const root = tmp();
+  await ensureAgentRust(root, rust().d);
+  const a = rust({ own: { '': 'Mandatory Label\\Low Mandatory Level:(OI)(CI)(NW)' } });
+  assert.equal((await ensureAgentRust(root, a.d))?.status, 'installed');
+  assert.ok(a.said.some((l) => l.includes('has labels that let a Low worker write it') && l.includes('replaced from a fresh download')), a.said.join('\n'));
+  assert.equal((await ensureAgentRust(root, rust().d))?.status, 'current', 'the copy that replaced it inherits Medium alone');
+  fs.linkSync(path.join(agentRustDir(root), 'bin', 'rustup.exe'), path.join(root, 'elsewhere.exe'));
+  const b = rust();
+  assert.equal((await ensureAgentRust(root, b.d))?.status, 'installed');
+  assert.ok(b.said.some((l) => l.includes('another hard link (bin/rustup.exe)')), b.said.join('\n'));
+  assert.ok(!rust().ran.some((r) => /\/setintegritylevel|\/grant|\/inheritance|\/reset/i.test(r)), 'nothing is ever labelled');
+});
+
+test('a download with another digest is refused with a WARNING and nothing is placed or run', async () => {
+  const root = tmp();
+  const { d, said, ran } = rust();
+  assert.equal(await ensureAgentRust(root, { ...d, sha256: '0'.repeat(64) }), undefined);
+  assert.ok(said.some((l) => l.startsWith('WARNING: Agent Rust:') && l.includes('not the pinned')), said.join('\n'));
+  assert.deepEqual(fs.readdirSync(path.join(root, 'tools')), [], 'no folder, stamp or stage');
+  assert.deepEqual(ran, [], 'nothing was run');
+});
+
+test('the pinned digest is the default: a download that is not the release is refused', async () => {
+  const root = tmp();
+  const { d, said } = rust();
+  const { sha256: _off, ...pinned } = d;
+  assert.equal(await ensureAgentRust(root, pinned), undefined);
+  assert.ok(said.some((l) => l.includes(`not the pinned ${PINNED_RUSTUP.assets[TARGET].sha256}`)), said.join('\n'));
+});
+
+test('a download that fails, a rustup that fails, or a toolchain that is not the pinned one fails with a WARNING and leaves the old copy', async () => {
+  const root = tmp();
+  assert.ok(await ensureAgentRust(root, rust().d));
+  fs.writeFileSync(path.join(agentRustDir(root), 'bin', 'note.txt'), 'older');
+  const stampBefore = fs.readFileSync(agentRustStamp(root), 'utf8');
+  fs.writeFileSync(agentRustStamp(root), stampBefore.replace('"version":"1.94.0"', '"version":"1.93.0"'));
+  for (const [what, o] of [
+    ['could not download', { download: async () => Promise.reject(new Error('could not download: ENOTFOUND')) }],
+    ['rustup toolchain install failed (exit 1)', { failInstall: 1 }],
+    ['rustup default 1.94.0 failed (exit 2)', { failDefault: 2 }],
+    ['says rustc 1.93.0', { says: '1.93.0' }],
+    ['holds no', { noCargo: true }],
+  ] as const) {
+    const { d, said } = rust(o);
+    assert.equal(await ensureAgentRust(root, d), undefined, what);
+    assert.ok(said.some((l) => l.startsWith('WARNING: Agent Rust:') && l.includes(what)), `${what}: ${said.join('\n')}`);
+    assert.deepEqual(fs.readdirSync(path.join(root, 'tools')).sort(), ['rust', 'rust.json'], `${what}: no stage left`);
+    assert.equal(fs.readFileSync(path.join(agentRustDir(root), 'bin', 'note.txt'), 'utf8'), 'older', `${what}: the copy that was there stays`);
+  }
+});
+
+test('a copy in use that cannot be put aside stays, and nothing is said as a failure', async () => {
+  const root = tmp();
+  await ensureAgentRust(root, rust().d);
+  fs.writeFileSync(path.join(agentRustDir(root), 'bin', 'rustup.exe'), 'changed');
+  const { d, said } = rust();
+  const orig = fs.renameSync;
+  const live = agentRustDir(root);
+  (fs as { renameSync: typeof fs.renameSync }).renameSync = (a, b) => {
+    if (String(a) === live) throw Object.assign(new Error('busy'), { code: 'EBUSY' });
+    return orig(a, b);
+  };
+  try {
+    assert.equal(await ensureAgentRust(root, d), undefined);
+  } finally {
+    (fs as { renameSync: typeof fs.renameSync }).renameSync = orig;
+  }
+  assert.ok(said.some((l) => l.includes('is in use (EBUSY)')), said.join('\n'));
+  assert.ok(!said.some((l) => l.startsWith('WARNING')), said.join('\n'));
+  assert.equal(fs.readFileSync(path.join(live, 'bin', 'rustup.exe'), 'utf8'), 'changed');
+  assert.deepEqual(fs.readdirSync(path.join(root, 'tools')).sort(), ['rust', 'rust.json']);
+});
+
+test('a stamp that cannot be written leaves no .old-* copy behind and only warns', async () => {
+  const root = tmp();
+  await ensureAgentRust(root, rust().d);
+  fs.writeFileSync(path.join(agentRustDir(root), 'bin', 'rustup.exe'), 'changed');
+  const { d, said } = rust();
+  const orig = fs.writeFileSync;
+  (fs as { writeFileSync: typeof fs.writeFileSync }).writeFileSync = ((p: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
+    if (String(p) === agentRustStamp(root)) throw Object.assign(new Error('denied'), { code: 'EPERM' });
+    return (orig as (...a: unknown[]) => void)(p, ...rest);
+  }) as typeof fs.writeFileSync;
+  try {
+    assert.equal(await ensureAgentRust(root, d), undefined);
+  } finally {
+    (fs as { writeFileSync: typeof fs.writeFileSync }).writeFileSync = orig;
+  }
+  assert.ok(said.some((l) => l.startsWith('WARNING') && l.includes('denied')), said.join('\n'));
+  assert.deepEqual(fs.readdirSync(path.join(root, 'tools')).sort(), ['rust', 'rust.json']);
+});
+
+test('each run stages in its own folder, and removes only its own stages and .old-* copies an hour old by the time in their name', async () => {
+  const root = tmp();
+  const tools = path.join(root, 'tools');
+  fs.mkdirSync(tools, { recursive: true });
+  const now = Date.now();
+  const longAgo = now - LEFTOVER_MS - 60_000;
+  const gone = [`rust-1.94.0.part-${longAgo}`, `rust-1.93.0.part-${longAgo}`, `rust.old-${longAgo}`, `rust.old-${now + LEFTOVER_MS + 60_000}`];
+  // A fresh .old-<ts> keeps the mtime of the copy it was (a rename does): its name says it is fresh. Another tool's are its own.
+  const kept = [`rust.old-${now - 1000}`, `rust-1.94.0.part-${now - 1000}`, `rustc.old-${longAgo}`, `rustup-1.94.0.part-${longAgo}`, 'rust.old-abc', `uv.old-${longAgo}`, 'rust-keep'];
+  for (const n of [...gone, ...kept]) {
+    fs.mkdirSync(path.join(tools, n));
+    fs.utimesSync(path.join(tools, n), new Date(longAgo), new Date(longAgo));
+  }
+  const { d, ran } = rust();
+  d.now = () => now;
+  assert.equal((await ensureAgentRust(root, d))?.status, 'installed');
+  assert.ok(ran.some((r) => r.startsWith('rustup.exe')), ran.join('\n'));
+  assert.deepEqual(fs.readdirSync(tools).sort(), [...kept, 'rust', 'rust.json'].sort());
+});
+
+test('a failure whose clean-up cannot remove the stage still only warns, never throws', async () => {
+  const root = tmp();
+  const { d, said } = rust({ failInstall: 1 });
+  const orig = fs.rmSync;
+  (fs as { rmSync: typeof fs.rmSync }).rmSync = ((p: fs.PathLike, o?: fs.RmOptions) => {
+    if (/\.part-\d+$/.test(String(p))) throw Object.assign(new Error('busy'), { code: 'EBUSY' });
+    return orig(p, o);
+  }) as typeof fs.rmSync;
+  try {
+    assert.equal(await ensureAgentRust(root, d), undefined);
+  } finally {
+    (fs as { rmSync: typeof fs.rmSync }).rmSync = orig;
+  }
+  assert.ok(said.some((l) => l.startsWith('WARNING') && l.includes('rustup toolchain install failed')), said.join('\n'));
+});
+
+test('skips off Windows, and on a CPU with no pinned build, touching nothing', async () => {
+  const root = tmp();
+  const mac = rust({ platform: 'darwin' });
+  assert.equal(await ensureAgentRust(root, mac.d), undefined);
+  const arm = rust({ arch: 'arm64' });
+  assert.equal(await ensureAgentRust(root, arm.d), undefined);
+  assert.ok(arm.said.some((l) => l.includes('no pinned rustup') && l.includes('win32-arm64')), arm.said.join('\n'));
+  assert.deepEqual([mac.ran, mac.urls, arm.ran, arm.urls], [[], [], [], []]);
+  assert.ok(!fs.existsSync(path.join(root, 'tools')));
+});
+
+test('the pins: a digest and a triple for each build, and the toolchain folder rustup lays out', () => {
+  assert.deepEqual(Object.keys(PINNED_RUSTUP.assets).sort(), ['darwin-arm64', 'darwin-x64', 'linux-arm64', 'linux-x64', 'win32-x64']);
+  for (const a of Object.values(PINNED_RUSTUP.assets)) {
+    assert.match(a.sha256, /^[0-9a-f]{64}$/);
+    assert.match(a.triple, /^(x86_64|aarch64)-/);
+  }
+  assert.ok(PINNED_RUSTUP.base.endsWith(`/${PINNED_RUSTUP.version}`));
+  assert.equal(rustToolchainFolder('win32-x64'), '1.94.0-x86_64-pc-windows-msvc');
+  assert.equal(rustToolchainFolder('linux-arm64'), '1.94.0-aarch64-unknown-linux-gnu');
+  assert.equal(DAEMON_RUST_FOLDER, 'rust-1.94.0');
+  assert.equal(agentRustToolchainBin(tmp(), 'ia32'), undefined);
+});
+
+test('pinnedRustReady is ok only for a whole-tree stamp of the pinned rustup that every file of the copy still matches', () => {
+  const root = tmp();
+  const dir = agentRustDir(root);
+  assert.deepEqual(pinnedRustReady(root, 'x64'), { ok: false, why: 'none there' });
+  const bin = path.join('rustup', 'toolchains', TC, 'bin');
+  const files = { 'bin/rustup.exe': 'rustup', [`${bin.replaceAll(path.sep, '/')}/rustc.exe`]: 'rustc', [`${bin.replaceAll(path.sep, '/')}/cargo.exe`]: 'cargo' };
+  for (const [f, c] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(dir, f)), { recursive: true });
+    fs.writeFileSync(path.join(dir, f), c);
+  }
+  assert.equal(pinnedRustReady(root, 'x64').ok, false, 'the folder alone is not enough: no stamp');
+  const hash = (s: string) => crypto.createHash('sha256').update(s).digest('hex');
+  const stamp = (o: object) => fs.writeFileSync(agentRustStamp(root), JSON.stringify({ version: PINNED_RUST.toolchain, archive: PINNED_RUSTUP.assets[TARGET].sha256, tree: true, files: Object.fromEntries(Object.entries(files).map(([f, c]) => [f, hash(c)])), ...o }));
+  stamp({});
+  assert.deepEqual(pinnedRustReady(root, 'x64'), { ok: true, why: 'stamped' });
+  stamp({ archive: sum });
+  assert.match(pinnedRustReady(root, 'x64').why, /a stamp of another build/, 'a stamp of another archive');
+  stamp({ version: '1.93.0' });
+  assert.equal(pinnedRustReady(root, 'x64').ok, false, 'a stamp of another toolchain');
+  stamp({ tree: undefined });
+  assert.match(pinnedRustReady(root, 'x64').why, /before w7004 step 3a/, 'a stamp of the programs only');
+  stamp({});
+  fs.writeFileSync(path.join(dir, bin, 'cargo.exe'), 'changed');
+  assert.match(pinnedRustReady(root, 'x64').why, /not the ones stamped.*cargo\.exe/, 'a changed program');
+  fs.writeFileSync(path.join(dir, bin, 'cargo.exe'), 'cargo');
+  fs.writeFileSync(path.join(dir, bin, 'cargo.dll'), 'planted');
+  assert.match(pinnedRustReady(root, 'x64').why, /cargo\.dll/, 'a file added beside the programs');
+  fs.rmSync(path.join(dir, bin, 'cargo.dll'));
+  assert.equal(pinnedRustReady(root, 'x64').ok, true);
+  fs.writeFileSync(agentRustStamp(root), '{ not json');
+  assert.equal(pinnedRustReady(root, 'x64').ok, false, 'a stamp that cannot be read');
+  assert.match(pinnedRustReady(root, 'ia32').why, /no pinned rustup 1\.29\.3 build for win32-ia32/, 'a CPU with no pinned build');
+});
+
+test('a copy ensureAgentRust placed against the pinned digest is the one pinnedRustReady accepts', async () => {
+  // A fake download cannot meet the pinned digest, so the copy is placed with the test digest and stamped again as the pinned archive.
+  const root = tmp();
+  assert.equal((await ensureAgentRust(root, rust().d))?.status, 'installed');
+  assert.equal(pinnedRustReady(root, 'x64').ok, false, 'a stamp of the test digest is not the pinned archive');
+  const st = JSON.parse(fs.readFileSync(agentRustStamp(root), 'utf8')) as { archive: string };
+  st.archive = PINNED_RUSTUP.assets[TARGET].sha256;
+  fs.writeFileSync(agentRustStamp(root), JSON.stringify(st));
+  assert.deepEqual(pinnedRustReady(root, 'x64'), { ok: true, why: 'stamped' });
+});

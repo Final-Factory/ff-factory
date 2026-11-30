@@ -5,7 +5,7 @@
 #
 #   ff_tools ROOT    -> sets FF_NODE (the node to run the installer with: ROOT's pinned one, else the computer's own)
 #                       and places ROOT's pinned Python (the daemon finds it itself, machine/evidenceGate.ts), git-lfs
-#                       (put first on PATH), and uv and gh (put nowhere on PATH; the daemon runs the uv, w7004 step 3b)
+#                       (put first on PATH), and uv, gh and rustup with its Rust toolchain (put nowhere on PATH; the daemon runs the uv, w7004 step 3b)
 #   ff_place_pinned ROOT -> places every pinned tool and never fails (worker.ts runs it on every install and update, w6923)
 #
 # - node: nodejs.org's own build of the pinned version (the same version the Windows install pins, server/agentNodePin.ts
@@ -28,15 +28,22 @@
 #   machine/sharedCaches.ts pinnedUv) once both programs are there, decided once per daemon start, and falls back to the
 #   computer's uv until then; the gh shim still uses the computer's gh. A failed placement only prints a WARNING and never
 #   changes the return code.
+# - rustup and Rust (w7004): rustup-init 1.29.3 from static.rust-lang.org (server/rustPin.ts PINNED_RUSTUP), put at
+#   <root>/daemon/rust-<toolchain>/bin/rustup and never run in its installer mode; `rustup toolchain install` puts the one pinned
+#   toolchain (PINNED_RUST: 1.94.0, profile minimal, clippy and rustfmt) in <root>/daemon/rust-<toolchain>/rustup, with a
+#   RUSTUP_HOME and CARGO_HOME inside the stage that the stage then drops, and it is placed and kept as the others. On every machine
+#   whether or not it has a rust slot; on no PATH, and nothing runs it but the baseline probe (machine/sharedCaches.ts pinnedRust,
+#   rustc and cargo). A failed placement only prints a WARNING and never changes the return code.
 # - Claude Code: checked; with a terminal, offered (Claude Code's own installer).
 #
 # Return: 0 all there; 1 node or git missing (nothing can go on); 3 only git-lfs or Claude Code missing (the worker
-# installer's own check decides); uv and gh never change it. Environment: FF_TOOLS_DRY=1 changes nothing; FF_TOOLS_YES=1 answers yes to every offer;
+# installer's own check decides); uv, gh and rust never change it. Environment: FF_TOOLS_DRY=1 changes nothing; FF_TOOLS_YES=1 answers yes to every offer;
 # FF_TOOLS_NO_PLACE=1 uses the root's pinned node when it is right but places none (install.sh --tools, or a fresh install
 # into a folder of other files, which worker.ts refuses). Tests: FF_TOOLS_NODE_BASE is a local folder holding the tarball
 # instead of https://nodejs.org/dist/<version>, and FF_TOOLS_NODE_ASSET="<tarball> <sha256>" replaces the pin;
 # FF_TOOLS_PYTHON_BASE and FF_TOOLS_PYTHON_ASSET the same for Python, FF_TOOLS_LFS_BASE and FF_TOOLS_LFS_ASSET for git-lfs,
-# FF_TOOLS_UV_BASE and FF_TOOLS_UV_ASSET for uv, FF_TOOLS_GH_BASE and FF_TOOLS_GH_ASSET for gh.
+# FF_TOOLS_UV_BASE and FF_TOOLS_UV_ASSET for uv, FF_TOOLS_GH_BASE and FF_TOOLS_GH_ASSET for gh, FF_TOOLS_RUSTUP_BASE (a local
+# folder holding <triple>/rustup-init) and FF_TOOLS_RUSTUP_ASSET="<triple> <sha256>" for rustup.
 
 FF_NODE_VERSION=v24.22.1
 # nodejs.org/dist/v24.22.1/SHASUMS256.txt, fetched 2026-11-28 (w6919); its win-x64.zip line is AGENT_NODE.sha256, as pinned.
@@ -113,6 +120,22 @@ ff_gh_asset() { # [os arch] -> "<archive> <sha256>", or nothing on a computer wi
   esac
 }
 ff_gh_dir() { printf '%s/daemon/gh-%s' "${1%/}" "$FF_GH_VERSION"; }
+FF_RUSTUP_VERSION=1.29.3
+FF_RUST_TOOLCHAIN=1.94.0
+# rustup-init 1.29.3 (static.rust-lang.org/rustup/archive/1.29.3/<triple>/rustup-init; server/rustPin.ts PINNED_RUSTUP, the same
+# digests, w7004). It is put at bin/rustup and never run as an installer (no profile edits, no PATH changes), and installs
+# the one pinned toolchain into its own RUSTUP_HOME. Override: FF_TOOLS_RUSTUP_ASSET="<triple> <sha256>" (tests).
+ff_rustup_asset() { # [os arch] -> "<triple> <sha256>", or nothing on a computer with no pinned build
+  local os=${1:-$(uname -s)} arch=${2:-$(uname -m)}
+  if [ -n "${FF_TOOLS_RUSTUP_ASSET:-}" ]; then echo "$FF_TOOLS_RUSTUP_ASSET"; return 0; fi
+  case "$os/$arch" in
+    Darwin/arm64) echo "aarch64-apple-darwin 63752a1919a3a4793173ec70f8f212621a7ce38ba6a246095984482f4de20f9f" ;;
+    Darwin/x86_64) echo "x86_64-apple-darwin bc107f1fb0228de7fa32413c89c1b305cea9cd256e94b01150cd054128145429" ;;
+    Linux/x86_64) echo "x86_64-unknown-linux-gnu b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55" ;;
+    Linux/aarch64 | Linux/arm64) echo "aarch64-unknown-linux-gnu 9f608c142e0e38a78957d0661ba1dfaf0b6fb37184cfaa4b9a0aa57af6184282" ;;
+  esac
+}
+ff_rust_dir() { printf '%s/daemon/rust-%s' "${1%/}" "$FF_RUST_TOOLCHAIN"; }
 ff_node_dir() { printf '%s/daemon/node-%s' "${1%/}" "$FF_NODE_VERSION"; }
 
 ff_sha256() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi; }
@@ -453,6 +476,83 @@ ff_place_agent_python() { # root
   return 0
 }
 
+ff_check_rust() { # dir -> prints its rustc's version line; 0 if rustup, rustc and cargo are there and the toolchain is the pinned one
+  local triple bin r c
+  triple=$(ff_rustup_asset | cut -d' ' -f1)
+  [ -n "$triple" ] || return 1
+  bin="$1/rustup/toolchains/$FF_RUST_TOOLCHAIN-$triple/bin"
+  r=$("$bin/rustc" --version 2>/dev/null) || r=''
+  c=$("$bin/cargo" --version 2>/dev/null) || c=''
+  printf '%s' "$r"
+  [ -x "$1/bin/rustup" ] || return 1
+  case "$r" in "rustc $FF_RUST_TOOLCHAIN" | "rustc $FF_RUST_TOOLCHAIN "*) ;; *) return 1 ;; esac
+  case "$c" in "cargo $FF_RUST_TOOLCHAIN" | "cargo $FF_RUST_TOOLCHAIN "*) ;; *) return 1 ;; esac
+}
+# The pinned rustup and Rust toolchain in ROOT (w7004): rustup-init, checked against the pin, is put at <dir>/bin/rustup and
+# never run in its installer mode; `rustup toolchain install` (profile minimal, clippy and rustfmt) and `rustup default` run
+# from it with a RUSTUP_HOME and CARGO_HOME inside the stage, which then drops its cargo, downloads and tmp folders. 0 with the
+# toolchain at <dir>/rustup/toolchains/<toolchain>-<triple>/bin, 1 when it is not there. Warn-only: on no PATH, and nothing
+# runs it but the baseline probe (machine/sharedCaches.ts pinnedRust). A failure only warns and leaves the copy there as it was.
+ff_place_rust() { # root
+  local root=${1%/} label='Pinned Rust' asset triple sha dir base url now stage aside='' got places=1
+  asset=$(ff_rustup_asset)
+  [ -n "$asset" ] || { ff_say "$label: none for $(uname -s) $(uname -m); the computer's own rustc and cargo are what the baseline reads."; return 1; }
+  triple=${asset% *} sha=${asset#* }
+  dir=$(ff_rust_dir "$root")
+  if [ "${FF_TOOLS_DRY:-0}" = 1 ] || [ "${FF_TOOLS_NO_PLACE:-0}" = 1 ]; then places=0; fi
+  if [ "$places" = 1 ]; then ff_pinned_tidy "$label" "$dir" "$root/daemon/rust-package" "$FF_RUST_TOOLCHAIN"; fi
+  if [ -e "$dir" ] && [ "$(cat "$dir/.ff-pinned" 2>/dev/null)" = "$sha" ] && ff_check_rust "$dir" >/dev/null 2>&1; then
+    ff_say "$label: rustup $FF_RUSTUP_VERSION with Rust $FF_RUST_TOOLCHAIN at $dir (kept)."
+    if [ "$places" = 1 ]; then ff_pinned_prune "$label" "$dir" "$FF_RUST_TOOLCHAIN"; fi
+    return 0
+  fi
+  if [ "${FF_TOOLS_DRY:-0}" = 1 ]; then ff_say "$label: would put rustup $FF_RUSTUP_VERSION with Rust $FF_RUST_TOOLCHAIN at $dir."; return 1; fi
+  if [ "${FF_TOOLS_NO_PLACE:-0}" = 1 ]; then ff_say "$label: none at $dir yet (this run places none)."; return 1; fi
+  base=${FF_TOOLS_RUSTUP_BASE:-https://static.rust-lang.org/rustup/archive/$FF_RUSTUP_VERSION}
+  url="$base/$triple/rustup-init"
+  now=$(date +%s)
+  stage="$dir-$now.part"
+  mkdir -p "$stage/bin" || { ff_say "WARNING: $label: could not make $stage; the next update tries again."; return 1; }
+  if [ -f "$url" ]; then cp "$url" "$stage/bin/rustup"; else curl -fsSL --max-time 600 -o "$stage/bin/rustup" "$url"; fi ||
+    { rm -rf "$stage"; ff_say "WARNING: $label: could not download $url; the next update tries again."; return 1; }
+  got=$(ff_sha256 "$stage/bin/rustup")
+  [ "$got" = "$sha" ] || { rm -rf "$stage"; ff_say "WARNING: $label: rustup-init has SHA-256 $got, not the pinned $sha; not used, and the next update tries again."; return 1; }
+  chmod 755 "$stage/bin/rustup"
+  # Only the copy this run unpacked is run, never an installed one; the computer's own toolchain override is dropped.
+  local args
+  for args in "toolchain install $FF_RUST_TOOLCHAIN --profile minimal -c clippy -c rustfmt --no-self-update" "default $FF_RUST_TOOLCHAIN"; do
+    # shellcheck disable=SC2086
+    if ! env -u RUSTUP_TOOLCHAIN RUSTUP_HOME="$stage/rustup" CARGO_HOME="$stage/cargo" "$stage/bin/rustup" $args >"$stage/rustup.log" 2>&1; then
+      got=$(tail -c 300 "$stage/rustup.log")
+      rm -rf "$stage"
+      ff_say "WARNING: $label: rustup ${args%% --*} failed ($got); the next update tries again."
+      return 1
+    fi
+  done
+  rm -rf "$stage/cargo" "$stage/rustup/downloads" "$stage/rustup/tmp" "$stage/rustup.log"
+  got=$(ff_check_rust "$stage") || {
+    rm -rf "$stage"
+    ff_say "WARNING: $label: the installed toolchain says ${got:-nothing}, not rustc and cargo $FF_RUST_TOOLCHAIN; the next update tries again."
+    return 1
+  }
+  # Marks it as the installer's, so a later re-pin's ff_pinned_prune removes it, and holds the rustup-init it came from.
+  printf '%s\n' "$sha" >"$stage/.ff-pinned"
+  if [ -e "$dir" ] || [ -L "$dir" ]; then
+    aside="$dir.old-$now"
+    mv "$dir" "$aside" || { rm -rf "$stage"; ff_say "WARNING: $label: $dir is not the pinned copy and could not be put aside; it stays as it is."; return 1; }
+  fi
+  if ! mv "$stage" "$dir"; then
+    if [ -n "$aside" ]; then mv "$aside" "$dir"; fi
+    rm -rf "$stage"
+    ff_say "WARNING: $label: could not put rustup $FF_RUSTUP_VERSION with Rust $FF_RUST_TOOLCHAIN at $dir; the next update tries again."
+    return 1
+  fi
+  if [ -n "$aside" ]; then rm -rf "$aside"; fi
+  ff_say "$label: rustup $FF_RUSTUP_VERSION with Rust $FF_RUST_TOOLCHAIN put at $dir."
+  ff_pinned_prune "$label" "$dir" "$FF_RUST_TOOLCHAIN"
+  return 0
+}
+
 # Every pinned tool in ROOT, for worker.ts (an update over the daemon's link runs worker.ts, not this installer): never fails.
 ff_place_pinned() { # root
   ff_place_node "$1" || true
@@ -461,6 +561,7 @@ ff_place_pinned() { # root
   ff_place_uv "$1" || true
   ff_place_gh "$1" || true
   ff_place_agent_python "$1" || true
+  ff_place_rust "$1" || true
 }
 ff_git_ok() {
   local v
@@ -510,6 +611,8 @@ ff_tools() { # root
   ff_place_gh "$root" || true
   # The agents' python (w7004 step 6), through the pinned uv just placed: on agents' PATH, never the daemon's; a failure only warns.
   ff_place_agent_python "$root" || true
+  # rustup and the Rust toolchain (w7004): placed on every machine, on no PATH; the baseline reads its rustc and cargo. A failure only warns.
+  ff_place_rust "$root" || true
   if ! git lfs version >/dev/null 2>&1; then
     if [ "${FF_TOOLS_DRY:-0}" != 1 ] && ff_brew_offer git-lfs git-lfs && git lfs version >/dev/null 2>&1; then ff_say 'git-lfs: installed now.'
     else missing+=("git-lfs ($([ "$linux" = 1 ] && echo 'sudo apt install git-lfs' || echo 'brew install git-lfs'))"); fi
