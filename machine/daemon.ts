@@ -1420,7 +1420,7 @@ export class Daemon {
     this.benchRunners = new BenchRunners({
       holder: () => this.timedHolderHere(),
       procs: real ? () => pd.procs() : async () => [],
-      // w6837: the check right after a pause reads an uncached listing (pd.procs() is cached up to 5 s); warn-only
+      // w6837: the check right after a pause reads an uncached listing (pd.procs() is cached up to 5 s); a listener it shows busy is continued (w6846)
       freshProcs: real ? () => realUnityDeps(platform).procs() : async () => [],
       // w6837: a stale ci-park hook copy is warned about once a ticket (warn-only)
       hook: (root) => (real ? readHookCopy(root) : undefined),

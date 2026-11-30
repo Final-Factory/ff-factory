@@ -184,8 +184,8 @@ export interface BenchRunnersDeps {
   procs(): Promise<Proc[]>;
   /**
    * w6837: an uncached process listing for the check right after a pause. procs() is the daemon's listing cached up to
-   * 5 s (machine/sandboxes.ts), so the recheck it feeds can miss a job taken in that instant; warn-only for now: a
-   * disagreement is logged, nothing more.
+   * 5 s (machine/sandboxes.ts), so the recheck it feeds can miss a job taken in that instant. w6846: a listener it shows
+   * busy is continued like one the cached recheck finds busy.
    */
   freshProcs?(): Promise<Proc[]>;
   /** w6837: the runner's ci-park hook copy of bench_queue.py (<root>/bench-hook/bench_queue.py), undefined when absent. */
@@ -357,16 +357,25 @@ export class BenchRunners {
         changed = true;
         left.push(l);
       }
-      // w6837 warn-only: procs() is cached up to 5 s, so the check above can miss a job taken as the pause landed. An
-      // uncached listing is read only now, after every continue above (w6845: awaiting it first kept a listener that took
-      // a job suspended for the listing, up to 60 s on a slow WMI), and a miss is logged; the enforce step continues it.
+      // w6837: procs() is cached up to 5 s, so the check above can miss a job taken as the pause landed. An uncached
+      // listing is read only now, after every continue above (w6845: awaiting it first kept a listener that took a job
+      // suspended for the listing, up to 60 s on a slow WMI). w6846: a listener it shows busy is treated as busy above:
+      // continued (a suspended listener holds its job's lock unrenewed), and paused once that job ends. Continuing is the
+      // safe direction: the worst a wrong "busy" costs is one more job inside the hold; a wrong pause strands a job.
       if (left.length && this.d.freshProcs) {
         try {
           const fresh = runnerCensus(await this.d.freshProcs(), h.ownerPid);
           for (const l of left) {
-            if (fresh.listeners.find((x) => x.pid === l.pid)?.busy) {
-              this.d.log(`bench runners: warn: runner ${l.root} (listener pid ${l.pid}) runs a job a fresh listing shows and the cached one missed (w6837): left paused (warn-only)`);
+            if (!fresh.listeners.find((x) => x.pid === l.pid)?.busy) continue;
+            const err = await this.d.signal(l.pid, 'SIGCONT');
+            if (err) {
+              // kept on the paused list: the release continues it, as it would any paused listener
+              this.d.log(`bench runners: runner ${l.root} (listener pid ${l.pid}) took a job as it was paused (a fresh listing shows it) but could not be continued: ${err}`);
+              continue;
             }
+            this.st.paused = this.st.paused.filter((p) => p.pid !== l.pid);
+            changed = true;
+            this.d.log(`bench runners: runner ${l.root} (listener pid ${l.pid}) took a job as it was paused (a fresh listing shows it): continued; paused once the job ends`);
           }
         } catch (e) {
           this.d.log(`bench runners: warn: the fresh listing for the check after a pause failed (w6837): ${(e as Error).message ?? e}`);
