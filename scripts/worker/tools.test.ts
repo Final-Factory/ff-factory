@@ -521,7 +521,7 @@ function fakeRustup(dir: string, says: string, triple: string): { base: string; 
     file,
     [
       '#!/bin/sh',
-      'echo "$* RUSTUP_HOME=$RUSTUP_HOME CARGO_HOME=$CARGO_HOME RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN-unset}" >>"$FAKE_RUSTUP_LOG"',
+      'echo "$* RUSTUP_HOME=$RUSTUP_HOME CARGO_HOME=$CARGO_HOME RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN-unset} DIST=${RUSTUP_DIST_SERVER-unset}" >>"$FAKE_RUSTUP_LOG"',
       'if [ "$1 $2" = "toolchain install" ]; then',
       `  d="$RUSTUP_HOME/toolchains/$3-${triple}/bin"; mkdir -p "$d" "$RUSTUP_HOME/downloads" "$RUSTUP_HOME/tmp" "$CARGO_HOME/bin"`,
       `  ${tool('rustc')}; ${tool('cargo')}`,
@@ -543,7 +543,7 @@ test('tools.sh ff_place_rust: places rustup and the toolchain without the instal
   const v = PINNED_RUST.toolchain;
   const good = fakeRustup(tmp, v, triple);
   const log = path.join(tmp, 'rustup.log');
-  const env = { TMPDIR: tmp, FAKE_RUSTUP_LOG: log, RUSTUP_TOOLCHAIN: 'nightly', FF_TOOLS_RUSTUP_BASE: good.base, FF_TOOLS_RUSTUP_ASSET: good.asset };
+  const env = { TMPDIR: tmp, FAKE_RUSTUP_LOG: log, RUSTUP_TOOLCHAIN: 'nightly', RUSTUP_DIST_SERVER: 'http://127.0.0.1:9', FF_TOOLS_RUSTUP_BASE: good.base, FF_TOOLS_RUSTUP_ASSET: good.asset };
   const root = path.join(tmp, 'root');
   const daemon = path.join(root, 'daemon');
   const dir = path.join(daemon, DAEMON_RUST_FOLDER);
@@ -570,8 +570,8 @@ test('tools.sh ff_place_rust: places rustup and the toolchain without the instal
   // The two calls the spec names, in the stage's own RUSTUP_HOME and CARGO_HOME, with the computer's toolchain override dropped.
   const calls = fs.readFileSync(log, 'utf8').trim().split('\n');
   assert.equal(calls.length, 2, calls.join('\n'));
-  assert.match(calls[0]!, new RegExp(`^toolchain install ${v.replace(/\./g, '\\.')} --profile minimal -c clippy -c rustfmt --no-self-update RUSTUP_HOME=\\S+/${DAEMON_RUST_FOLDER}-\\d+\\.part/rustup CARGO_HOME=\\S+/cargo RUSTUP_TOOLCHAIN=unset$`));
-  assert.match(calls[1]!, new RegExp(`^default ${v.replace(/\./g, '\\.')} RUSTUP_HOME=\\S+/rustup CARGO_HOME=\\S+/cargo RUSTUP_TOOLCHAIN=unset$`));
+  assert.match(calls[0]!, new RegExp(`^toolchain install ${v.replace(/\./g, '\\.')} --profile minimal -c clippy -c rustfmt --no-self-update RUSTUP_HOME=\\S+/${DAEMON_RUST_FOLDER}-\\d+\\.part/rustup CARGO_HOME=\\S+/cargo RUSTUP_TOOLCHAIN=unset DIST=unset$`));
+  assert.match(calls[1]!, new RegExp(`^default ${v.replace(/\./g, '\\.')} RUSTUP_HOME=\\S+/rustup CARGO_HOME=\\S+/cargo RUSTUP_TOOLCHAIN=unset DIST=unset$`));
   assert.ok(!calls.some((c) => /^(--|-y)/.test(c)), "rustup-init's installer mode is never run");
 
   const again = place(root, env, 'ff_place_rust');

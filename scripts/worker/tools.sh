@@ -522,7 +522,7 @@ ff_place_rust() { # root
   local args
   for args in "toolchain install $FF_RUST_TOOLCHAIN --profile minimal -c clippy -c rustfmt --no-self-update" "default $FF_RUST_TOOLCHAIN"; do
     # shellcheck disable=SC2086
-    if ! env -u RUSTUP_TOOLCHAIN RUSTUP_HOME="$stage/rustup" CARGO_HOME="$stage/cargo" "$stage/bin/rustup" $args >"$stage/rustup.log" 2>&1; then
+    if ! env -u RUSTUP_TOOLCHAIN -u RUSTUP_DIST_SERVER -u RUSTUP_UPDATE_ROOT RUSTUP_HOME="$stage/rustup" CARGO_HOME="$stage/cargo" "$stage/bin/rustup" $args >"$stage/rustup.log" 2>&1; then
       got=$(tail -c 300 "$stage/rustup.log")
       rm -rf "$stage"
       ff_say "WARNING: $label: rustup ${args%% --*} failed ($got); the next update tries again."

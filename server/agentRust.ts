@@ -35,7 +35,7 @@ const targetOf = (platform: string, arch: string) => `${platform}-${arch}` as Ru
 /** `<root>\tools\rust\rustup\toolchains\1.94.0-x86_64-pc-windows-msvc\bin`, or undefined when there is no pinned build for the arch. */
 export function agentRustToolchainBin(root: string, arch: string = process.arch): string | undefined {
   const target = targetOf('win32', arch);
-  return PINNED_RUSTUP.assets[target] ? path.win32.join(agentRustDir(root), 'rustup', 'toolchains', rustToolchainFolder(target), 'bin') : undefined;
+  return PINNED_RUSTUP.assets[target] ? path.join(agentRustDir(root), 'rustup', 'toolchains', rustToolchainFolder(target), 'bin') : undefined;
 }
 
 /** The programs a copy must hold, relative to its folder: each is in the whole-tree stamp. */
@@ -46,10 +46,11 @@ function exesOf(target: RustTarget): string[] {
 
 type Stamp = { version: string; archive: string; tree?: true; files: Record<string, string> };
 
-/** The environment `rustup` runs in: its home and cargo home in the stage, and no toolchain override from the computer's. */
+/** The environment `rustup` runs in: its home and cargo home in the stage, and no toolchain override or download
+ * source (RUSTUP_DIST_SERVER, RUSTUP_UPDATE_ROOT) from the computer's: the toolchain comes from static.rust-lang.org. */
 function rustupEnv(stage: string): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
-  for (const [k, v] of Object.entries(process.env)) if (!/^(RUSTUP_HOME|CARGO_HOME|RUSTUP_TOOLCHAIN)$/i.test(k)) env[k] = v;
+  for (const [k, v] of Object.entries(process.env)) if (!/^(RUSTUP_HOME|CARGO_HOME|RUSTUP_TOOLCHAIN|RUSTUP_DIST_SERVER|RUSTUP_UPDATE_ROOT)$/i.test(k)) env[k] = v;
   env.RUSTUP_HOME = path.join(stage, 'rustup');
   env.CARGO_HOME = path.join(stage, 'cargo');
   return env;

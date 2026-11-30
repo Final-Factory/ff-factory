@@ -110,8 +110,8 @@ test('places the pinned rustup and toolchain at <root>\\tools\\rust, installing 
   const { d, ran, urls, said, envs } = rust();
   d.now = () => 42;
   const stage = path.join(root, 'tools', `rust-${PINNED_RUST.toolchain}.part-42`);
-  const saved = { RUSTUP_TOOLCHAIN: process.env.RUSTUP_TOOLCHAIN, RUSTUP_HOME: process.env.RUSTUP_HOME, CARGO_HOME: process.env.CARGO_HOME };
-  Object.assign(process.env, { RUSTUP_TOOLCHAIN: 'nightly', RUSTUP_HOME: 'X:\\elsewhere', CARGO_HOME: 'X:\\elsewhere' });
+  const saved = { RUSTUP_TOOLCHAIN: process.env.RUSTUP_TOOLCHAIN, RUSTUP_HOME: process.env.RUSTUP_HOME, CARGO_HOME: process.env.CARGO_HOME, RUSTUP_DIST_SERVER: process.env.RUSTUP_DIST_SERVER, RUSTUP_UPDATE_ROOT: process.env.RUSTUP_UPDATE_ROOT };
+  Object.assign(process.env, { RUSTUP_TOOLCHAIN: 'nightly', RUSTUP_DIST_SERVER: 'http://127.0.0.1:9', RUSTUP_UPDATE_ROOT: 'http://127.0.0.1:9', RUSTUP_HOME: 'X:\\elsewhere', CARGO_HOME: 'X:\\elsewhere' });
   let r;
   try {
     r = await ensureAgentRust(root, d);
@@ -129,11 +129,12 @@ test('places the pinned rustup and toolchain at <root>\\tools\\rust, installing 
     assert.equal(env.RUSTUP_HOME, path.join(stage, 'rustup'), 'the stage, not the computer\'s');
     assert.equal(env.CARGO_HOME, path.join(stage, 'cargo'));
     assert.ok(!('RUSTUP_TOOLCHAIN' in env), 'no override of the toolchain from the computer');
+    assert.ok(!('RUSTUP_DIST_SERVER' in env) && !('RUSTUP_UPDATE_ROOT' in env), 'nor of where it is downloaded from');
   }
   assert.deepEqual(ran.filter((r) => r.endsWith('--version')), ['rustc.exe --version', 'cargo.exe --version'], 'the stage\'s own rustc and cargo are run before the swap');
   assert.deepEqual(fs.readFileSync(path.join(agentRustDir(root), 'bin', 'rustup.exe')), bytes, 'the checked download is bin\\rustup.exe');
   const bin = agentRustToolchainBin(root, 'x64')!;
-  assert.equal(bin, path.win32.join(agentRustDir(root), 'rustup', 'toolchains', '1.94.0-x86_64-pc-windows-msvc', 'bin'));
+  assert.equal(bin, path.join(agentRustDir(root), 'rustup', 'toolchains', '1.94.0-x86_64-pc-windows-msvc', 'bin'));
   for (const f of ['rustc.exe', 'cargo.exe']) assert.ok(fs.existsSync(path.join(bin, f)), f);
   for (const gone of ['cargo', path.join('rustup', 'downloads'), path.join('rustup', 'tmp')]) assert.ok(!fs.existsSync(path.join(agentRustDir(root), gone)), `${gone} is tidied`);
   assert.deepEqual(fs.readdirSync(path.join(root, 'tools')).sort(), ['rust', 'rust.json'], 'no stage left behind');
