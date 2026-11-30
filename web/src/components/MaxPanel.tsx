@@ -88,7 +88,7 @@ export function MaxPanel({ app, max: m, tab, onClose }: { app: AppState; max: Ma
             </button>
           )}
           <Dot tone={g.tone} />
-          <h2 className="ellipsis">Max</h2>
+          <h2 className="ellipsis pane-title">Max</h2>
           <span className={`small tone-${g.tone}`} data-testid="max-state">
             {g.label}
             {g.detail ? ` · ${g.detail}` : ''}

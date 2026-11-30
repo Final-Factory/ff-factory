@@ -177,7 +177,7 @@ export function WaitingPanel({ app, page }: { app: AppState; page?: boolean }) {
             </button>
           )}
           <Icon name="bell" size={16} />
-          <h2>Waiting on you</h2>
+          <h2 className="pane-title">Waiting on you</h2>
           <span className={total ? 'wp-count' : 'wp-count wp-count-none'} data-testid="waiting-panel-count">
             {total}
           </span>
