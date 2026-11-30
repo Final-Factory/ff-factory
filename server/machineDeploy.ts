@@ -366,6 +366,7 @@ async function deployMac(opts: DeployOptions): Promise<DeployResult> {
     },
     step,
   );
+  lockRemote.stopIfRefused(lock);
   try {
     return await macSteps(opts, { ...p, node: p.node }, support, repoPath, appDir, step);
   } finally {
@@ -568,6 +569,7 @@ async function deployWindows(opts: DeployOptions): Promise<DeployResult> {
     },
     step,
   );
+  lockRemote.stopIfRefused(lock);
   try {
     return await winSteps(opts, host, { ...p, node: p.node }, support, repoPath, appDir, step);
   } finally {

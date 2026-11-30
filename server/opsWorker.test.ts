@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { FFFCTL_FORMS, OPS_FFFCTL, OPS_GRANT, OPS_RESTART_GRANT, OPS_GITHUB_ROUTE, OPS_ID, OPS_LIMITS, OPS_PATHS, OpsWorker, SHARED_LOCK_DELAY_NOTE, checkOpsShell, inScratch, opsBrief, opsAllowedOrchestrator, opsGuard, opsHeader, opsSpawner, pollProblem, sdkVersion, installerUrl, workerToolsRemote, workerUpdateFlags, workerUpdateRemote } from './opsWorker.ts';
+import { FFFCTL_FORMS, OPS_FFFCTL, OPS_GRANT, OPS_RESTART_GRANT, OPS_GITHUB_ROUTE, OPS_ID, OPS_LIMITS, OPS_PATHS, OpsWorker, SHARED_LOCK_DELAY_NOTE, checkOpsShell, inScratch, opsBrief, opsAllowedOrchestrator, opsGuard, opsHeader, opsSpawner, pollProblem, sdkVersion, installerUrl, workerToolsRemote, workerUpdateFlags, workerUpdateRemote, machineUpdateSshFlags }from './opsWorker.ts';
 import { query } from '@anthropic-ai/claude-agent-sdk';
 import { isMidTurn, OPS_SEND_REFUSED, SessionManager, setQueryForTesting } from './sessions.ts';
 import { Store } from './store.ts';
@@ -1044,6 +1044,21 @@ test('w855: machine_update opens a job in a harness turn, for the person\'s own 
   assert.deepEqual(workerUpdateFlags('win32', {}, {}, undefined, undefined, undefined, 'off'), ['-StoreLock off']);
   assert.deepEqual(workerUpdateFlags('darwin', {}, {}, undefined, undefined, undefined, 'on'), ['--store-lock on']);
   assert.deepEqual(workerUpdateFlags('linux', {}, {}, undefined, 'warn', 'off', 'warn'), ['--worker-caps warn', '--transcript-lock off', '--store-lock warn']);
+  // w7121: the update lock's mode: warn or enforce and nothing else, on every OS.
+  assert.throws(() => ops.machineInstall(ben, { machine: 'biscuit', workId: 'w847', updateLock: 'maybe' as never }), /update_lock: warn or enforce/);
+  assert.throws(() => ops.machineInstall(ben, { machine: 'beast', workId: 'w847', updateLock: '' as never }), /update_lock: warn or enforce/);
+  assert.throws(() => ops.machineInstall(ben, { machine: 'beast', workId: 'w847', updateLock: 'on' as never }), /update_lock: warn or enforce/);
+  ops.machineInstall(ben, { machine: 'biscuit', workId: 'w847', workerFence: 'on', updateLock: 'enforce' });
+  await new Promise((r) => setTimeout(r, 300));
+  const ulLin = store.readTranscript(OPS_ID, 220).filter((e) => e.kind === 'user').at(-1) as { text: string };
+  assert.ok(ulLin.text.includes(`--worker-fence on --update-lock enforce --machine-config warn'`), ulLin.text);
+  ops.machineInstall(ben, { machine: 'beast', workId: 'w847', updateLock: 'warn' });
+  await new Promise((r) => setTimeout(r, 300));
+  const ulWin = store.readTranscript(OPS_ID, 240).filter((e) => e.kind === 'user').at(-1) as { text: string };
+  assert.ok(ulWin.text.includes(`-UpdateLock warn -MachineConfig warn"'`), ulWin.text);
+  assert.deepEqual(machineUpdateSshFlags('win32', { updateLock: 'enforce' }), ['-UpdateLock enforce']);
+  assert.deepEqual(machineUpdateSshFlags('darwin', { updateLock: 'warn' }), ['--update-lock warn']);
+  assert.deepEqual(machineUpdateSshFlags('linux', {}), [], 'unset: no flag, the install keeps its mode');
   // w5615: the shared-cache lock's mode: off, warn or on and nothing else, on every OS (beast is Windows, biscuit is Linux here).
   assert.throws(() => ops.machineInstall(ben, { machine: 'biscuit', workId: 'w847', sharedLock: 'maybe' as never }), /shared_lock: off, warn or on/);
   assert.throws(() => ops.machineInstall(ben, { machine: 'beast', workId: 'w847', sharedLock: '' as never }), /shared_lock: off, warn or on/);
@@ -1174,9 +1189,13 @@ test('w855: machine_update opens a job in a harness turn, for the person\'s own 
   }
   assert.deepEqual(workerUpdateFlags('win32', {}, {}, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, 'off'), ['-LiveRunGuard off']);
   assert.deepEqual(workerUpdateFlags('linux', {}, {}, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, 'warn'), ['--live-run-guard warn'], 'every OS');
-  // w6599, w7024: read log, off or warn and nothing else, Windows and macOS (Linux has no source yet); the link and ssh routes both carry it.
+  // w6599, w7024, w7025: read log, off or warn and nothing else, Windows, macOS and Linux; the link and ssh routes both carry it.
   for (const bad of ['on', 'enforce', '']) assert.throws(() => ops.machineInstall(ben, { machine: 'beast', workId: 'w847', readLog: bad as never }), /read_log: off or warn/);
-  assert.throws(() => ops.machineInstall(ben, { machine: 'biscuit', workId: 'w847', readLog: 'off' }), /read_log: Windows and macOS only, and biscuit is neither/);
+  ops.machineInstall(ben, { machine: 'biscuit', workId: 'w847', readLog: 'off' });
+  await turnEnded(sessions);
+  const rlLinux = store.readTranscript(OPS_ID, 360).filter((e) => e.kind === 'user').at(-1) as { text: string };
+  assert.ok(rlLinux.text.includes('--read-log off'), rlLinux.text);
+  assert.deepEqual(workerUpdateFlags('linux', {}, {}, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, 'warn'), ['--read-log warn']);
   for (const m of ['off', 'warn'] as const) {
     ops.machineInstall(ben, { machine: 'beast', workId: 'w847', readLog: m });
     await turnEnded(sessions);
@@ -1317,14 +1336,13 @@ test('w1596: machine_update of a machine whose daemon updates over its own link:
   const beforeLrg = asked.length;
   assert.throws(() => ops.machineInstall(ben, { machine: 'coosego', workId: 'w847', liveRunGuard: 'on' as never }), /live_run_guard: off or warn/);
   assert.equal(asked.length, beforeLrg, 'a refused value asks nothing');
-  // w6599: the read log alone is a valid update over the link on Windows; a value off the list, or a non-Windows machine, never goes.
-  for (const m of ['off', 'warn'] as const) {
-    ops.machineInstall(ben, { machine: 'coosego', workId: 'w847', readLog: m });
-    assert.deepEqual(asked.at(-1), { id: 'coosego', flags: { readLog: m } });
+  // w6599: the read log alone is a valid update over the link on Windows, macOS and Linux (w7024, w7025); a value off the list never goes.
+  for (const [id, m] of [['coosego', 'off'], ['coosego', 'warn'], ['penguin', 'off']] as const) {
+    ops.machineInstall(ben, { machine: id, workId: 'w847', readLog: m });
+    assert.deepEqual(asked.at(-1), { id, flags: { readLog: m } });
   }
   const beforeRl = asked.length;
   assert.throws(() => ops.machineInstall(ben, { machine: 'coosego', workId: 'w847', readLog: 'on' as never }), /read_log: off or warn/);
-  assert.throws(() => ops.machineInstall(ben, { machine: 'penguin', workId: 'w847', readLog: 'off' }), /read_log: Windows and macOS only, and penguin is neither/);
   assert.equal(asked.length, beforeRl, 'a refused value asks nothing');
   // w6412: the editor git packages setting alone is a valid update over the link on every OS; a value off the list never goes.
   for (const [id, m] of [['coosego', 'off'], ['penguin', 'warn'], ['coosego', 'on']] as const) {

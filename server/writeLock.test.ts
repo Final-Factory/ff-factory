@@ -22,6 +22,7 @@ test('a locked worker writes only the root folders workers write, and the few me
     '--rw', '/home/u/.ff-factory/unity-slots',
     '--sock', path.join('/run/user/1000', 'cc-socks'),
     '--deny-unix', path.join('/run/user/1000', 'bus'), '--deny-unix', path.join('/run/user/1000', 'systemd'),
+    '--deny-unix', '/run/ffw-readlog',
     '--rw', path.join('/home/u', '.config', 'unity3d'), '--rw', path.join('/home/u', '.local', 'share', 'unity3d'),
     '--create', '/tmp', '--rw-nofollow', path.join('/tmp', '.dotnet'),
   ]);

@@ -36,6 +36,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { RunnerCensus } from './benchRunners.ts';
 import { runnerRestartScript } from './hostGuard.ts';
+import { pointedRoot } from './runnerPointer.ts';
 import { HEALS_PER_DAY, HEAL_WARN_TAIL, type HealMark, type RunnerHealMode, addMark, healKey, healVerdict } from './runnerHeal.ts';
 import { COOLDOWN_MS, busySince } from './runnerUnits.ts';
 
@@ -142,13 +143,18 @@ export function withEnv(text: string | undefined, want: [string, string][], plat
   return out.join(eol) + eol;
 }
 
-/** The runner a LaunchAgent runs (its plist as `plutil -convert json`): ProgramArguments[0] is <dir>/runsvc.sh, <dir> holds .runner. */
+/**
+ * The runner a LaunchAgent runs (its plist as `plutil -convert json`): ProgramArguments[0] is <dir>/runsvc.sh, or the
+ * standard start file pointed at <dir> (w7181: [<host>/runner-start/start-runner.sh, <dir>, runsvc.sh], machine/
+ * runnerStart.ts), and <dir> holds .runner.
+ */
 export function plistRunner(json: unknown, file: string, exists: (p: string) => boolean = fs.existsSync): EnvRunner | undefined {
   const j = json as { Label?: unknown; ProgramArguments?: unknown };
-  const exe = Array.isArray(j?.ProgramArguments) ? j.ProgramArguments[0] : undefined;
-  if (typeof j?.Label !== 'string' || typeof exe !== 'string' || path.posix.basename(exe) !== 'runsvc.sh') return undefined;
-  const root = path.posix.dirname(exe);
-  return exists(path.posix.join(root, '.runner')) ? { name: j.Label, root, plist: file } : undefined;
+  const args: unknown[] = Array.isArray(j?.ProgramArguments) ? j.ProgramArguments : [];
+  const exe = args[0];
+  if (typeof j?.Label !== 'string' || typeof exe !== 'string') return undefined;
+  const root = path.posix.basename(exe) === 'runsvc.sh' ? path.posix.dirname(exe) : pointedRoot(args, 'runsvc.sh');
+  return root && exists(path.posix.join(root, '.runner')) ? { name: j.Label, root, plist: file } : undefined;
 }
 
 /** The plist's EnvironmentVariables (string values only). */

@@ -165,6 +165,14 @@ test('w5614: the store lock goes through to the installer update as named; an un
   assert.deepEqual(updateFlagsOf('/src', { storeLock: 'enforce' as never }), { source: '/src' });
 });
 
+test('w7121: the update lock goes through to the installer update as named; an unnamed one and a value off the wire are not passed', () => {
+  for (const m of ['warn', 'enforce'] as const) assert.deepEqual(updateFlagsOf('/src', { updateLock: m }), { source: '/src', updateLock: m });
+  assert.deepEqual(updateFlagsOf('/src', { workerFence: 'on', updateLock: 'enforce' }), { source: '/src', workerFence: 'on', updateLock: 'enforce' });
+  assert.deepEqual(updateFlagsOf('/src', {}), { source: '/src' }, 'unset: carried');
+  assert.deepEqual(updateFlagsOf('/src', { updateLock: 'on' as never }), { source: '/src' });
+  assert.deepEqual(updateFlagsOf('/src', { updateLock: 'ENFORCE' as never }), { source: '/src' });
+});
+
 test('w5615: the shared-cache lock goes through to the installer update as named; an unnamed one and a value off the wire are not passed', () => {
   for (const m of ['off', 'warn', 'on'] as const) assert.deepEqual(updateFlagsOf('/src', { sharedLock: m }), { source: '/src', sharedLock: m });
   assert.deepEqual(updateFlagsOf('/src', { workerFence: 'on', sharedLock: 'warn' }), { source: '/src', workerFence: 'on', sharedLock: 'warn' });
@@ -364,6 +372,29 @@ test("w7121: the link job holds the daemon's update lock around its update and p
   assert.equal(ran, false);
   assert.deepEqual([no.ok, no.exit], [false, 1]);
   assert.match(no.note ?? '', /^Not updating: .*the installer \(update\) \(pid 4242/);
+  fs.rmSync(F, { recursive: true, force: true });
+});
+
+test("w7121: the link job takes the machine's mode from daemon.json: enforce refuses with the holder named and never runs the update", async () => {
+  const F = fs.mkdtempSync(path.join(process.env.TMPDIR ?? os.tmpdir(), 'w7121-linkmode-'));
+  const j = job({ appDir: F });
+  fs.writeFileSync(updateLockFile(F), JSON.stringify({ pid: 4242, what: 'the installer (update)', at: '', host: 'h', nonce: 'n' }));
+  let t = 0;
+  const clock = { alive: () => true, startTimes: async () => new Map<number, number>(), now: () => t, sleep: async (ms: number) => void (t += ms), waitMs: 1_000, pollMs: 100 };
+  let ran = false;
+  // No updateLock in daemon.json: warn, the update runs after the wait.
+  await runLocked(j, () => undefined, async () => ((ran = true), { ok: true, exit: 0 }), clock);
+  assert.ok(ran, 'unset is warn');
+  ran = false;
+  t = 0;
+  fs.writeFileSync(path.join(F, 'daemon.json'), '{"updateLock":"enforce"}');
+  const said: string[] = [];
+  const no = await runLocked(j, (l) => said.push(l), async () => ((ran = true), { ok: true, exit: 0 }), clock);
+  assert.equal(ran, false, 'the update never ran');
+  assert.deepEqual([no.ok, no.exit], [false, 1]);
+  assert.match(no.note ?? '', /^Not updating: .*the installer \(update\) \(pid 4242 on h.*Nothing was changed/);
+  assert.match(said.at(-1) ?? '', /^Not updating: /);
+  assert.match(fs.readFileSync(updateLockFile(F), 'utf8'), /"nonce":"n"/, "the holder's lock is left");
   fs.rmSync(F, { recursive: true, force: true });
 });
 

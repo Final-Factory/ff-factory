@@ -107,8 +107,8 @@ test('the drive’s record: a root on it names the host folder, and is rebuilt f
 // ---------------------------------------------------------------- the daemon stays off the drive it remounts
 
 test('a root on its drive keeps the daemon, its logs and the credential in the host folder; the task names them there, with no junction', () => {
-  // The daemon's host guard is what remounts the drive (machine/hostGuard.ts): run from the drive, it would go with it (BEAST's
-  // C:\\ffw-anchor, docs/worker-root.md 2.2; review of #331 by e7618560).
+  // The daemon's host guard is what remounts the drive (machine/hostGuard.ts): run from the drive, it would go with it (review of
+  // #331 by e7618560; BEAST's planned C:\\ffw-anchor was never made, w7178).
   const l = layoutOf('V:\\ffw', 'D:\\work\\ffw');
   const P = path;
   assert.equal(l.daemon, P.join('D:\\work\\ffw', 'daemon'));
