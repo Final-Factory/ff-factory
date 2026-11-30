@@ -3428,6 +3428,19 @@ LothDesktop and Beast, not just when BEAST is full").
       not lose work. L-4, the push goes to whichever private GitHub https URL the checkout's own origin names, not compared
       with the repository it should belong to; the token is the same person's the worker already holds, so it gains nothing
       new. `.ff-move-rescue-kept` is never swept: what is in it is the only copy. Mutation check for these: 6 of 6.
+      The ninth (w7147) failed it on a High. H-1: an ffu slot is a worktree of the shared bare clone, whose `refs/heads`
+      and `refs/stash` are every slot's (and the clone's own copy of origin's branches), so M-2's other tips pushed other
+      workers' branches as this one's. Whose branches count, decided here: in an ffu slot (a target with `commonDir`) none,
+      only its HEAD and files; in a checkout of its own (a sandbox, a light folder, a temp clone) every local branch and
+      stash, since that repository is the folder's alone, though a reused game sandbox's may be an earlier worker's (saving
+      it too loses nothing). A `rescue/*` branch is never other work: it is a rescue already. M-1: a checkout the rescue
+      could not read (a pin refusal, a refused `status`) was left out of the handover, which then said "found nothing
+      unpushed"; now it is named as not read and may hold work. M-2: with HEAD at an origin tip and only a stash or another
+      branch to save, HEAD's ref made the bundle carry origin's whole history; it is now left out of the bundle
+      (`headOnOrigin`), and the bundle's base is taken against all its tips. L-1: two branch names that come out the same at
+      one tip (`side.x`, `side-x`) share one ref, as the `--atomic` push refused a ref given twice. L-2: the bundle's size is
+      checked before its LFS archive is made, and the archive of a bundle kept on this computer is kept beside it, not
+      published. Mutation check: 6 of 6.
 - **Urgent and frantic work keeps its sandbox between turns, and its resume never sits Queued** (w5260, lothsahn: "A
   worker blocked on CI keeps its sandbox, or at least gets it back first. While a frantic or urgent worker is between turns,
   its sandbox is not given to lower-priority work"). On 2026-11-23 w5186 (frantic, the Build 63 release waited on it) ended

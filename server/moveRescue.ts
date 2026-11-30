@@ -85,6 +85,8 @@ export interface MoveRescueCheckout {
     /** Each of `others`, saved on a ref of its own beside `ref` (pushed with it, or in the same bundle). */
     extra?: { ref: string; sha: string; of: string }[];
     bundle?: string;
+    /** The ninth review, M-2: HEAD's ref held nothing origin lacks, so the bundle has only `extra`'s refs. */
+    headOnOrigin?: boolean;
     /** The eighth review, M-1: with a bundle, the LFS objects its commits need, as a .tar.gz of .git/lfs/objects. */
     lfs?: { files: number; bytes: number; attachment?: string; error?: string };
     error?: string;
@@ -125,7 +127,7 @@ const mb = (n: number) => (n >= 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(1)} M
 
 /** Whether the report found anything the new worker lacks. */
 export function rescueFoundWork(r: MoveRescueReport): boolean {
-  return r.checkouts.some((c) => c.dirty || c.unpushed || c.others?.length || c.rescue) || !!r.temp?.files || !!r.slotRescues?.length || !!r.notes?.length;
+  return r.checkouts.some((c) => c.dirty || c.unpushed || c.others?.length || c.rescue || c.error) || !!r.temp?.files || !!r.slotRescues?.length || !!r.notes?.length;
 }
 
 /**
@@ -135,7 +137,8 @@ export function rescueFoundWork(r: MoveRescueReport): boolean {
 export function rescueText(r: MoveRescueReport, machine: string): string {
   const parts: string[] = [];
   for (const c of r.checkouts) {
-    if (!c.dirty && !c.unpushed && !c.others?.length && !c.rescue) continue;
+    // The ninth review of PR #1673, M-1: a checkout the rescue could not read is named, never left out as if it held nothing.
+    if (!c.dirty && !c.unpushed && !c.others?.length && !c.rescue && !c.error) continue;
     const others = c.others?.length ? `${c.others.length + (c.othersLeftOut ?? 0)} other branch(es) or stash(es) origin lacks (${c.others.map((o) => o.name).join(', ')}${c.othersLeftOut ? `, and ${c.othersLeftOut} more the rescue left behind` : ''})` : '';
     const what = [c.dirty ? `${c.dirty} uncommitted file(s)` : '', c.unpushed ? `${c.unpushed} commit(s) on no branch of origin's` : '', others].filter(Boolean).join(' and ');
     const on = `${machine} ${c.label}${c.branch ? ` (on ${c.branch})` : ''}`;
@@ -143,8 +146,9 @@ export function rescueText(r: MoveRescueReport, machine: string): string {
     const extra = x.length ? `; its ${x.map((e) => `${e.of} as ${e.ref}`).join(', ')}` : '';
     const lfs = c.rescue?.lfs;
     const lfsText = !lfs ? '' : lfs.attachment ? `; its ${lfs.files} LFS file(s) (${mb(lfs.bytes)}) are in attachment ${lfs.attachment}, a .tar.gz to unpack into .git/lfs/objects (\`tar -xzf <file> -C .git/lfs/objects\`) before you check it out${lfs.error ? ` (${lfs.error})` : ''}` : `; its ${lfs.files} LFS file(s) were not published (${lfs.error ?? 'no reason given'}): the bundle has only their pointers`;
-    if (c.rescue?.pushed) parts.push(`${on} had ${what}: saved and pushed as branch ${c.rescue.ref} (${c.rescue.sha.slice(0, 10)})${extra}; \`git fetch origin ${c.rescue.ref}\` and check it out or cherry-pick it${c.rescue.error ? ` (${c.rescue.error})` : ''}`);
-    else if (c.rescue?.bundle) parts.push(`${on} had ${what}: its push failed (${c.rescue.error ?? 'no reason given'}), so it is in git bundle ${c.rescue.bundle} as ${c.rescue.ref}${extra} (fetch_attachment, then \`git fetch <file> ${c.rescue.ref}\`)${lfsText}`);
+    if (!what && !c.rescue) parts.push(`${on} could not be read by the rescue (${c.error}), so it may hold work: look there before you redo it`);
+    else if (c.rescue?.pushed) parts.push(`${on} had ${what}: saved and pushed as branch ${c.rescue.ref} (${c.rescue.sha.slice(0, 10)})${extra}; \`git fetch origin ${c.rescue.ref}\` and check it out or cherry-pick it${c.rescue.error ? ` (${c.rescue.error})` : ''}`);
+    else if (c.rescue?.bundle) parts.push(`${on} had ${what}: its push failed (${c.rescue.error ?? 'no reason given'}), so it is in git bundle ${c.rescue.bundle}${c.rescue.headOnOrigin ? '' : ` as ${c.rescue.ref}`}${extra} (fetch_attachment, then \`git fetch <file> ${c.rescue.headOnOrigin ? (x[0]?.ref ?? c.rescue.ref) : c.rescue.ref}\`)${lfsText}`);
     else if (c.rescue) parts.push(`${on} had ${what}: saved as ${c.rescue.ref} (${c.rescue.sha.slice(0, 10)})${extra} but neither pushed nor published (${c.rescue.error ?? 'not pushed'})${lfsText}`);
     else if (c.error) parts.push(`${on} had ${what}, and the rescue could not save it (${c.error})`);
     else parts.push(`${on} has ${what}, not saved (the move rescue only reads on ${machine} for now)`);

@@ -65,3 +65,11 @@ test('w6998: at "warn" the line says nothing was saved; with nothing found it sa
   assert.match(rescueText(none, 'm5'), /found nothing unpushed/);
   assert.match(pendingRescueText('beast', 'abcdef12', 'w9999-fix'), /beast is offline.*on w9999-fix is pending/);
 });
+
+test('w6998, the ninth review of PR #1673, M-1: a checkout the rescue could not read is named, not "nothing unpushed"', () => {
+  const r: MoveRescueReport = { session: 's', request: 'w1', saved: true, at: '', checkouts: [{ label: 'sandbox slot1', dirty: 0, unpushed: 0, error: 'not read: its .git is a link' }] };
+  assert.equal(rescueFoundWork(r), true);
+  const text = rescueText(r, 'pc');
+  assert.doesNotMatch(text, /found nothing unpushed/);
+  assert.match(text, /pc sandbox slot1 could not be read by the rescue \(not read: its \.git is a link\), so it may hold work/);
+});

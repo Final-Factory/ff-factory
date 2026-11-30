@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { gitSpawnSync } from '../server/safeGit.ts';
 import zlib from 'node:zlib';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { BUNDLE_MAX_EXCLUDES, bundleBase, githubRepoOf, leadsElsewhere, clonesIn, MOVE_RESCUE_HELLO, packTar, pinnedConfig, REMOTE_GUARD, remoteFor, removeScratch, rescueTimeouts, runMoveRescue, SCRATCH_SWEEP_AGE_MS, sweepScratch, tempFiles, RESCUE_SCRATCH, type MoveRescueDeps } from './moveRescue.ts';
 
 const ID = ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', '-c', 'init.defaultBranch=main'];
@@ -259,7 +259,6 @@ test('w6998, the w7016 review H2: the temp folder is packed under the attachment
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'w6998-cap-'));
   const temp = path.join(root, 'ffa-abcdef12');
   fs.mkdirSync(temp);
-  const { randomBytes } = await import('node:crypto');
   for (const [i, n] of ['old', 'mid', 'new'].entries()) {
     const f = path.join(temp, `${n}.bin`);
     fs.writeFileSync(f, randomBytes(4000));
@@ -1116,5 +1115,111 @@ test('w6998, the eighth review of PR #1673, M-3 and L-5: a scratch folder that w
   const s = sweepScratch(base, new Set(['running']));
   assert.deepEqual(s.removed.sort(), ['old', 'stuck']);
   assert.deepEqual(fs.readdirSync(base).sort(), ['running', 'young']);
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('w6998, the ninth review of PR #1673, H-1: an ffu slot rescues only its own HEAD and files, never the shared clone\'s other branches or stash', async () => {
+  const { root, origin } = setup();
+  const shared = path.join(root, 'repo');
+  git(root, 'clone', '--bare', '-q', origin, shared);
+  const slot1 = path.join(root, 'slot1', 'ffu');
+  const slot2 = path.join(root, 'slot2', 'ffu');
+  git(shared, 'worktree', 'add', '-q', '-b', 'wa', slot1, 'work');
+  git(shared, 'worktree', 'add', '-q', '-b', 'other-workers-branch', slot2, 'work');
+  fs.writeFileSync(path.join(slot2, 'b.txt'), 'worker B\n');
+  git(slot2, 'add', '-A');
+  git(slot2, 'commit', '-q', '-m', 'worker B, never pushed');
+  fs.writeFileSync(path.join(slot2, 'a.txt'), 'B stashed\n');
+  git(slot2, 'stash', 'push', '-q');
+  fs.writeFileSync(path.join(slot1, 'a.txt'), 'worker A\n');
+  const d = deps(root, { targets: [{ dir: slot1, label: 'ffu slot1', slot: 'slot1', commonDir: shared }] });
+  const r = await runMoveRescue(d);
+  const c = r.checkouts[0]!;
+  assert.equal(c.others, undefined, JSON.stringify(c));
+  assert.equal(c.rescue?.extra, undefined, JSON.stringify(c));
+  assert.equal(c.rescue?.pushed, true, JSON.stringify(c));
+  assert.equal(git(origin, 'show', `${c.rescue!.ref}:a.txt`), 'worker A');
+  assert.deepEqual(git(origin, 'for-each-ref', '--format=%(refname)', 'refs/heads/rescue').split('\n'), [`refs/heads/${c.rescue!.ref}`]);
+  const { rescueText } = await import('../server/moveRescue.ts');
+  assert.doesNotMatch(rescueText(r, 'pc'), /other-workers-branch|stash/);
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('w6998, the ninth review of PR #1673, H-1: a rescue/* branch of a checkout of its own is a rescue already, not other work', async () => {
+  const { root, clone } = setup();
+  git(clone, 'checkout', '-q', '-b', 'rescue/ffu-slot/slot1-1234abcd-0123abcd');
+  fs.writeFileSync(path.join(clone, 'r.txt'), 'an earlier rescue\n');
+  git(clone, 'add', '-A');
+  git(clone, 'commit', '-q', '-m', 'w5885 rescue');
+  git(clone, 'checkout', '-q', 'work');
+  const c = (await runMoveRescue(deps(root, { targets: [{ dir: clone, label: 'sandbox agent4' }], save: false }))).checkouts[0]!;
+  assert.equal(c.others, undefined, JSON.stringify(c));
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('w6998, the ninth review of PR #1673, M-2: a stash alone, HEAD at origin\'s tip, gives a bundle of the stash, not of origin\'s history', async () => {
+  const { root, clone } = setup();
+  for (let i = 0; i < 5; i++) {
+    fs.writeFileSync(path.join(clone, 'a.txt'), `history ${i}\n`);
+    git(clone, 'commit', '-q', '-am', `history ${i}`);
+  }
+  git(clone, 'push', '-q', 'origin', 'work');
+  fs.writeFileSync(path.join(clone, 'a.txt'), 'stashed\n');
+  git(clone, 'stash', 'push', '-q');
+  const stash = git(clone, 'rev-parse', 'refs/stash');
+  const d = deps(root, { targets: [{ dir: clone, label: 'sandbox agent4' }], originPrivate: async () => false });
+  const r = await runMoveRescue(d);
+  const c = r.checkouts[0]!;
+  assert.equal(c.rescue?.headOnOrigin, true, JSON.stringify(c));
+  const bundle = d.published.find((f) => f.endsWith('.bundle'))!;
+  // A bundle's header: each "-<sha>" line is a commit it needs and does not hold; one with none holds the whole history.
+  const header = fs.readFileSync(bundle).subarray(0, 4096).toString('latin1').split('\n\n')[0]!.split('\n');
+  assert.ok(header.some((l) => l.startsWith('-')), header.join('\n'));
+  assert.deepEqual(header.filter((l) => /^[0-9a-f]{40}/.test(l)).map((l) => l.split(' ')[1]), [`refs/heads/${c.rescue!.extra![0]!.ref}`]);
+  const fresh = path.join(root, 'fresh');
+  git(root, 'clone', '-q', path.join(root, 'origin.git'), fresh);
+  git(fresh, 'fetch', '-q', bundle, `${c.rescue!.extra![0]!.ref}:got`);
+  assert.equal(git(fresh, 'rev-parse', 'got'), stash);
+  const { rescueText } = await import('../server/moveRescue.ts');
+  const text = rescueText(r, 'pc');
+  assert.ok(text.includes(`git fetch <file> ${c.rescue!.extra![0]!.ref}`), text);
+  assert.ok(!text.includes(` as ${c.rescue!.ref}`), text);
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('w6998, the ninth review of PR #1673, L-1: two branch names that come out the same at one tip share one ref, and the push lands', async () => {
+  const { root, origin, clone } = setup();
+  git(clone, 'remote', 'set-url', 'origin', pathToFileURL(origin).href);
+  git(clone, 'checkout', '-q', '-b', 'side.x');
+  fs.writeFileSync(path.join(clone, 'side.txt'), 'side\n');
+  git(clone, 'add', '-A');
+  git(clone, 'commit', '-q', '-m', 'side');
+  git(clone, 'branch', 'side-x');
+  git(clone, 'checkout', '-q', 'work');
+  const c = (await runMoveRescue(deps(root, { targets: [{ dir: clone, label: 'sandbox agent4' }] }))).checkouts[0]!;
+  assert.equal(c.rescue?.pushed, true, JSON.stringify(c));
+  assert.equal(c.rescue!.extra!.length, 1, JSON.stringify(c));
+  assert.equal(c.rescue!.extra![0]!.of, 'branch side-x, branch side.x');
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('w6998, the ninth review of PR #1673, L-2: a bundle kept for being over the limit keeps its LFS archive with it, unpublished', { skip: !hasLfs && 'no git-lfs here' }, async () => {
+  const { root, clone } = setup();
+  git(clone, 'lfs', 'install', '--local');
+  git(clone, 'lfs', 'track', '*.bin');
+  git(clone, 'add', '-A');
+  git(clone, 'commit', '-q', '-m', 'track');
+  git(clone, 'push', '-q', 'origin', 'work');
+  fs.writeFileSync(path.join(clone, 'new.bin'), 'small lfs file\n');
+  // Incompressible, so the bundle is far over a limit the LFS archive is under.
+  fs.writeFileSync(path.join(clone, 'big.dat'), randomBytes(200_000));
+  const keep = path.join(root, 'kept');
+  const d = deps(root, { targets: [{ dir: clone, label: 'sandbox agent4' }], originPrivate: async () => false, maxBytes: 50_000, keep });
+  const c = (await runMoveRescue(d)).checkouts[0]!;
+  assert.match(c.rescue?.error ?? '', /over the portal's attachment limit, so it is kept/, JSON.stringify(c));
+  assert.deepEqual(d.published, [], JSON.stringify(c));
+  assert.equal(c.rescue?.lfs?.attachment, undefined, JSON.stringify(c));
+  assert.match(c.rescue?.lfs?.error ?? '', /stay with the bundle, so it is kept on this computer only/);
+  assert.deepEqual(fs.readdirSync(keep).map((f) => path.extname(f)).sort(), ['.bundle', '.gz']);
   fs.rmSync(root, { recursive: true, force: true });
 });
