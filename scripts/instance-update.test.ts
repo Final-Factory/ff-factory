@@ -800,6 +800,65 @@ test('w7265: a task check that disables a task and cannot enable it keeps the ma
   assert.equal(s.alerts?.demo, undefined);
 });
 
+test('w7265: the rollback step is on disk before the stop that precedes it, so an updater that dies there heals backwards', async () => {
+  const w = world(['demo']);
+  const s = stableState(w.root);
+  const health = w.d.health;
+  w.d.health = async (url) => {
+    const sha = await health(url);
+    return url !== LEAD && sha === B.slice(0, 7) ? undefined : sha;
+  };
+  // The second stop is the one before the rollback: the state on disk then is what a death during it leaves.
+  const stop = w.d.stop;
+  let stops = 0;
+  let left: State | undefined;
+  w.d.stop = async (i) => {
+    if (++stops === 2) left = JSON.parse(JSON.stringify(w.saved.at(-1)));
+    return stop(i);
+  };
+  await tick(w.list, s, w.d);
+  assert.equal(left?.rolling?.demo.step, 'rollback', 'saved before the stop');
+  // The updater died in that stop: the portal still runs B (or not), its tasks are Disabled. The next pass puts A back.
+  for (const answers of [true, false]) {
+    const v = world(['demo']);
+    v.head.demo = B;
+    v.up.demo = answers;
+    v.off.add('ffdemo-portal');
+    const st: State = { ...stableState(v.root), rolling: JSON.parse(JSON.stringify(left!.rolling)) };
+    await tick(v.list, st, v.d);
+    assert.equal(v.head.demo, A, `answering: ${answers}`);
+    assert.ok(!v.calls.includes(`demo: git checkout ${B}`), 'never rolled forward to the failed target');
+    assert.ok(st.failed[B], 'the target is recorded as failed');
+    assert.equal(st.rolling, undefined);
+    assert.deepEqual([...v.off], []);
+  }
+});
+
+test('w7265: a heal whose enable is refused keeps the marker and the ALERT, and the instance is not rolled, until it can enable', async () => {
+  const w = world(['demo']);
+  const s = stableState(w.root);
+  w.off.add('ffdemo-portal');
+  s.rolling = { demo: { from: A, to: B, at: '2026-11-14T19:59:00Z', step: 'check', tasks: ['ffdemo-portal'], attempts: 0, pid: 1 } };
+  s.alerts = { demo: 'the task check left ffdemo-portal Disabled' };
+  const enable = w.d.enable;
+  w.d.enable = () => {
+    throw new Error('Access is denied.');
+  };
+  for (let k = 0; k < 2; k++) {
+    await tick(w.list, s, w.d);
+    assert.equal(s.rolling?.demo.step, 'check', `pass ${k}: the marker is kept`);
+    assert.match(s.alerts?.demo ?? '', /could not be enabled again: Access is denied/, `pass ${k}: the ALERT is kept`);
+    assert.ok(!w.calls.includes(`demo: git checkout ${B}`), `pass ${k}: not rolled while a task is Disabled`);
+    assert.deepEqual([...w.off], ['ffdemo-portal']);
+  }
+  w.d.enable = enable;
+  await tick(w.list, s, w.d);
+  assert.deepEqual([...w.off], []);
+  assert.equal(s.alerts?.demo, undefined, 'the ALERT ends once the task is enabled');
+  assert.equal(w.head.demo, B, 'then rolled as usual');
+  assert.equal(s.rolling, undefined);
+});
+
 test('w7265: the lock is created exclusively; a stale one is taken over once and said, a live one is not', (t) => {
   const dir = tmpDir('w7265-take-', t);
   const lock = path.join(dir, 'update-all.lock');

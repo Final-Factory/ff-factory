@@ -68,11 +68,14 @@ not answer; not touched" and left it so. Now:
   roll died in its rollback (the target had failed; only the old commit answering closes it, and the target is recorded as
   failed), when the target has failed on this computer since, or when the lead is back on the previous commit (that one
   does not mark the target failed). A task check that disabled a task and could not enable it keeps its marker and
-  raises an ALERT; the next pass enables it. A pass that died in the task check
+  raises an ALERT; the next pass enables it. A heal that cannot enable the tasks keeps the marker and its ALERT, even when
+  the portal answers, and the pass does not roll that instance until a later heal enables them. The rollback step is
+  saved before the stop that comes before it, so an updater that dies in that stop heals backwards. A pass that died in the task check
   changed nothing: its heal only starts the tasks. A heal that fails stops the batch, like a failed roll. `--only` leaves
   the markers of the instances it leaves out for a pass that includes them.
 - **Lock:** `update-all.lock` holds the pid of the pass that runs. A lock written before the last boot, older than 7 h
-  (the task's limit is 6 h), or whose pid is gone is stale: the pass takes it over and says so; the lock is always created exclusively, so two passes cannot both take it. Windows reuses pids, so
+  (the task's limit is 6 h), or whose pid is gone is stale: the pass takes it over and says so; the lock is always created exclusively, so two passes cannot both create it (one can still delete a lock the other
+  has just taken over, between its stale check and its delete: a narrow race, left since one task starts the passes). Windows reuses pids, so
   after a power loss a live pid alone proves nothing. A pass that finds a live lock logs `updater: not run: ...`.
 - **A step that throws** in the middle of a roll is healed in the same pass.
 - **ALERT** lines (`<instance>: ALERT: ...`, said once per change, kept in `alerts` in the state and named in `lastPass`):

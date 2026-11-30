@@ -309,6 +309,14 @@ export async function tick(l: InstanceList, state: State, d: Deps, o: { dryRun?:
   if (!short) return res;
   const branch = l.branch ?? DEFAULTS.branch;
   for (const i of instances) {
+    const open = state.rolling?.[i.name];
+    if (open) {
+      // A roll whose heal could not enable its task(s) again keeps its marker and its ALERT; it is not rolled again, and
+      // the alert is not cleared just because the portal answers (a Disabled task does not restart it after a reboot).
+      d.log(`${i.name}: its roll ${open.from.slice(0, 9)} -> ${open.to.slice(0, 9)} is still open (step ${open.step}); left for the next pass's heal`);
+      res.skipped.push(i.name);
+      continue;
+    }
     const cur = await d.health(`http://127.0.0.1:${i.port}`);
     if (cur) clearAlert(state, i.name, `answers again on ${cur}`, d);
     if (sameCommit(cur, short)) continue;
@@ -419,6 +427,7 @@ function dropMarker(state: State, name: string) {
 
 function markerFor(name: string, m: RollMarker, state: State, d: Deps): Mark {
   return (step) => {
+    if (step && step === m.step && state.rolling?.[name] === m) return; // on disk already
     if (step) {
       m.step = step;
       (state.rolling ??= {})[name] = m;
@@ -493,11 +502,16 @@ export async function heal(i: Resolved, m: RollMarker, state: State, l: Instance
       writeJson(path.join(i.dataDir, 'update.verified.json'), { sha: m.to, previous: m.from, at: new Date(d.now()).toISOString() });
     }
     const enabled = enableNow(`it answers on ${cur}`);
-    d.log(`${i.name}: it answers on ${cur} (${onTarget ? 'the roll\'s target: verified' : `not the target; it is rolled again as usual`}); its task(s) ${enabled ? 'enabled' : 'NOT enabled'}; the unfinished roll is closed`);
-    if (enabled) clearAlert(state, i.name, `answers on ${cur}`, d);
+    d.log(`${i.name}: it answers on ${cur} (${onTarget ? 'the roll\'s target: verified' : `not the target; it is rolled again as usual`}); its task(s) ${enabled ? 'enabled; the unfinished roll is closed' : 'NOT enabled: the roll stays open (its marker and ALERT kept) and the next pass tries again'}`);
     if (onTarget) {
       state.last[i.name] = { at: new Date(d.now()).toISOString(), from: m.from, to: m.to, ok: true, note: 'verified after an interrupted roll' };
     }
+    if (!enabled) {
+      rollingNow = undefined;
+      d.save(state);
+      return undefined;
+    }
+    clearAlert(state, i.name, `answers on ${cur}`, d);
     dropMarker(state, i.name);
     rollingNow = undefined;
     d.save(state);
@@ -603,6 +617,8 @@ export async function roll(i: Resolved, prev: string, target: string, l: Instanc
       return { ok: true, note: 'verified' };
     }
     error = started ? `starting it failed: ${started}` : `its /api/health did not report ${target.slice(0, 9)} within ${Math.round(healthMs / 60_000)} min`;
+    // Saved before the stop (it can take minutes): an updater that dies in it must heal backwards, not finish the roll.
+    mark('rollback');
     await d.stop(i).catch((e: Error) => d.log(`${i.name}: stopping it for the rollback: ${e.message}`));
   }
   return revert(i, prev, target, error, l, d, mark);
@@ -1000,7 +1016,9 @@ export function lockHeld(lock: string, o: { now: number; bootAt: number; alive: 
 
 /**
  * Takes update-all.lock with an exclusive create; a stale one (lockHeld) is removed, said in the log, and created again
- * exclusively, so two passes that both found it stale cannot both hold it. Returns why it is held, or undefined: taken.
+ * exclusively. Two passes that both find it stale cannot both create it, but one can delete a lock the other has just
+ * taken (between its stale check and its delete), and then both run: a narrow race left as is, since one scheduled task
+ * starts the passes. Returns why it is held, or undefined: taken.
  */
 export function takeLock(lock: string, o: { now: number; bootAt: number; alive: (pid: number) => boolean }, log: (line: string) => void): string | undefined {
   for (let k = 0; k < 2; k++) {
