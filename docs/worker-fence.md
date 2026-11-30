@@ -762,7 +762,8 @@ Same records, caps, files and off switch as Windows above; only the helper diffe
 ... This is just for reads"). The fences and the read log here bind the sandbox workers, whose C: rules are unchanged. The
 portal's ops worker, over ssh, may always read C: on every machine (listings, logs, config, scheduled tasks), and never
 writes, modifies or deletes there ([ops-worker.md](ops-worker.md#c-on-every-machine-read-always-never-write-w7015)). No fence
-code changed for it.
+code changed for it. Reading to diagnose needs no approval either (w7289): `ops_worker send` with `diagnose: true` opens a
+read-only diagnosis job in any turn of its person's orchestrator; that changes nothing here.
 
 ## Owner secrets: gh login, ~/.ssh, browsers, the Keychain (w5548, w5553, w5560)
 
