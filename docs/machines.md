@@ -3456,6 +3456,20 @@ LothDesktop and Beast, not just when BEAST is full").
       one tip (`side.x`, `side-x`) share one ref, as the `--atomic` push refused a ref given twice. L-2: the bundle's size is
       checked before its LFS archive is made, and the archive of a bundle kept on this computer is kept beside it, not
       published. Mutation check: 6 of 6.
+      The tenth (w7155) passed it, merged as d226efff on lothsahn's go; its Lows were fixed after the merge (w7160). Low 1,
+      whose branches count in a game sandbox, decided again: a game sandbox's own repository is reused worker after worker
+      (switch_branch never deletes a branch, keepInStore copies it), so there a branch or stash counts only when its newest
+      reflog entry is no older than the oldest "checkout: moving from <x> to <branch>" entry of HEAD's reflog for the moved
+      worker's branch (the switch that placed it there; the oldest, so its own later switches between branches do not leave its
+      earlier work out). Reflog entry times, not commit times: an old commit branched today counts. The rest are counted
+      (`othersEarlier`) and named in the handover as left for their own workers. With no such entry (detached, or expired),
+      every branch counts, as before. An ffu slot still counts none; a light folder, a temp clone and a clone inside a sandbox
+      count every one (`sandboxTarget`). Low 2: the bundle is published first, and its LFS archive only once the bundle is an
+      attachment; a bundle kept here keeps its archive beside it. Low 3: a failed read of the other branches (`for-each-ref`,
+      `rev-list --branches`) no longer stops HEAD's own work being saved; it is `othersError`, named in the handover and
+      counted as found work. Info: a partial LFS pack's note is kept beside the keep note. The tests are in three files
+      (`moveRescue`, `moveRescueGuards`, `moveRescueTips`, with `moveRescueTestKit.ts`), each well under the Windows job's
+      180 s per-file cap (w7156). Mutation check: 11 of 11.
 - **Urgent and frantic work keeps its sandbox between turns, and its resume never sits Queued** (w5260, lothsahn: "A
   worker blocked on CI keeps its sandbox, or at least gets it back first. While a frantic or urgent worker is between turns,
   its sandbox is not given to lower-priority work"). On 2026-11-23 w5186 (frantic, the Build 63 release waited on it) ended
