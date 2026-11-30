@@ -49,9 +49,13 @@ let anchor: { file?: string; boot: number; savedUptime: number; suspect?: Anchor
  * came after its start. `uptime >= saved uptime` alone takes an earlier boot's anchor whenever that boot ran less long
  * than this one has (power flapping: a short boot, a cut, a longer one). A few seconds cover the clocks' rounding (os.uptime
  * is whole seconds on some systems); a clock set back since the save makes an earlier boot's anchor look newer (it is then
- * taken, an earlier boot: fewer locks dead, the safe side), and only a clock set forward by more than the uptime the last
- * save was made at plus this makes this boot's own anchor look older (a read within a save interval, about 1 to 2 min, after
- * such a step).
+ * taken, an earlier boot: fewer locks dead, the safe side). A clock set forward by more than the uptime the last save was
+ * made at plus this makes this boot's own anchor look older to a reader before the next save (about 1 min). And a daemon
+ * that starts again in that gap (an update, a crash: its last save is from before the step) marks this boot's own anchor
+ * `suspect`, and keeps that mark for the rest of the boot, since its saves carry it while the anchor's boot is unchanged
+ * (w7217 review P3 on #1754). Warn-only, so that costs only what the mark costs: player_slots.py frees no before-boot
+ * lease in that boot. Starting the anchor again on that mark (enforce, w7221) would start it at the stepped raw boot,
+ * which a forward step has moved later, so it must not do that for a gap that a clock step could explain.
  * Chosen over a boot id: Linux has /proc/sys/kernel/random/boot_id and macOS kern.bootsessionuuid, but Windows has none a
  * process reads without a subprocess or the registry, and the save time works the same on all three.
  */
