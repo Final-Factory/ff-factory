@@ -107,7 +107,7 @@ export interface StartIo {
   write(p: string, text: string): void;
   mkdir(p: string): void;
   rename(from: string, to: string): void;
-  /** Removes a leftover <file>.tmp after a failed write or rename; never throws. */
+  /** Removes a leftover <file>.tmp after a failed write or rename; an error of its own is ignored. */
   remove?(p: string): void;
   /** POSIX only: makes the file 0755. */
   chmod?(p: string): void;
@@ -135,7 +135,11 @@ export function ensureStartFile(host: string, platform: PlacePlatform, io: Start
       if (platform !== 'win32') io.chmod?.(tmp);
       io.rename(tmp, file);
     } catch (e) {
-      io.remove?.(tmp);
+      try {
+        io.remove?.(tmp);
+      } catch {
+        // the write's own error is the one said
+      }
       throw e;
     }
     return 'written';
