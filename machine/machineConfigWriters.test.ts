@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { linuxWriters, macWriters, windowsWritersProblem, WRITERS_UNREAD } from './machineConfigWriters.ts';
+import { linuxWriters, machineConfigWriters, macWriters, repairMachineConfigWriters, windowsWritersProblem, WRITERS_UNREAD } from './machineConfigWriters.ts';
 import { machineConfigTrust, readMachineConfigReport, writeMachineConfigFile, writeMachineConfigPortal } from './machineConfig.ts';
 import { CONFIG_DAEMON_KEYS, SWITCH_DAEMON_KEYS, convergeDaemonConfig, machineConfigLine, machineConfigWritersMode, sanitizeMachineConfigReport, workerFenceOf, type MachineConfigReport } from '../shared/machineConfig.ts';
 import { machineConfigBefore, machineConfigBeforeLines, machineConfigWritersFlag } from '../scripts/worker/worker.ts';
@@ -305,4 +305,74 @@ test('w7076 (review w7097 P3 #2): a writers check that could not run is said as 
   assert.doesNotMatch(line, /others can write/);
   const lines = machineConfigBeforeLines({ file: '/x/machine.json', converge: { mode: 'warn', daemon: {}, changed: [] }, writers: unread });
   assert.deepEqual(lines, ["WARNING: machine config (w7076, warn only): who else can write /x/machine.json could not be read (PowerShell's answer was cut short). Its values are taken as before."]);
+});
+
+// ---------------------------------------------------------------- w7076 probe follow-ups (w7140, w7141, w7142)
+
+test('w7076 probes: a missing file is not repaired, and enforce never holds a machine for having none yet', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'w7076-missing-'));
+  try {
+    // As on m5 and biscuit: no file, and on m5 no folder either. The real check runs, no stub.
+    for (const file of [path.join(dir, 'machine.json'), path.join(dir, 'FinalFactory', 'machine.json')]) {
+      // Asked directly, the check fails closed (w7145 P1): its callers never ask it about a file they did not read.
+      assert.ok((await machineConfigWriters(file))?.startsWith(WRITERS_UNREAD), `${file}: could not be read`);
+      assert.deepEqual(await repairMachineConfigWriters(file), [], 'nothing to repair');
+      const fence = workerFenceOf(process.platform);
+      const daemon = { id: 'm5', machineConfig: 'enforce', machineConfigWriters: 'enforce', [fence.key]: fence.want };
+      const t = await machineConfigTrust({ daemon, id: 'm5', home: dir, file, ownerCheck: async () => undefined });
+      assert.doesNotMatch(t.held ?? '', /w7076/, 'the daemon holds nothing for writers');
+      assert.equal(t.writers, undefined);
+      const upd = await machineConfigBefore(daemon, { machineConfig: 'enforce', machineConfigWriters: 'enforce' }, 'm5', { file, ownerCheck: async () => undefined });
+      assert.doesNotMatch(upd.converge.held ?? '', /w7076/, 'nor does the update');
+      assert.deepEqual([upd.writers, upd.repaired], [undefined, undefined]);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('w7076 probes: Windows names an inherited grant as inherited, and the older five-field line still reads', () => {
+  const lines = (ace: string) => ['obj dir', 'owner S-1-5-32-544', 'label ok', 'obj file', `owner ${me}`, 'label ok', ace, `me ${me}`, 'end'].join('\n');
+  assert.match(windowsWritersProblem(lines('ace Allow 1245631 0 True S-1-5-11 NT AUTHORITY\\Authenticated Users')) ?? '',
+    /^NT AUTHORITY\\Authenticated Users \(S-1-5-11\) can .* on the file \(inherited from the folder above, which icacls \/reset keeps\)$/);
+  assert.match(windowsWritersProblem(lines('ace Allow 1245631 0 S-1-5-11 NT AUTHORITY\\Authenticated Users')) ?? '', /^NT AUTHORITY\\Authenticated Users \(S-1-5-11\) can .* on the file$/, 'the older line');
+  assert.doesNotMatch(windowsWritersProblem(lines('ace Allow 1245631 0 False S-1-1-0 Everyone')) ?? '', /inherited/);
+  assert.match(windowsWritersProblem(lines('ace Allow 1245631 0 False S-1-1-0 Everyone')) ?? '', /^Everyone \(S-1-1-0\) can /);
+  assert.equal(windowsWritersProblem(lines(`ace Allow 2032127 0 True ${me} BEAST\worker`)), undefined, 'an inherited grant to this account is fine');
+});
+
+test('w7076 probes: Linux says the real mode when an ACL is there (biscuit: 666 read as 646)', () => {
+  const st = { uid: 1000, gid: 1000, mode: 0o100666 };
+  assert.deepEqual(linuxWriters('the file', 'user::rw-\nuser:1001:rw-\ngroup::rw-\nmask::rw-\nother::rw-\n', st, 1000),
+    ['everyone can write the file (mode 666)', 'user 1001 can write the file (its ACL)', 'group gid 1000 can write the file (its ACL)']);
+});
+
+test('w7076 probes (w7145 P1): a file read and then gone by the writers check is held under enforce, by the daemon and the update', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'w7076-gone-'));
+  try {
+    const fence = workerFenceOf(process.platform);
+    const daemon = { id: 'm5', machineConfig: 'enforce', machineConfigWriters: 'enforce', [fence.key]: fence.want };
+    // The real check, run after the file was moved away (someone who can write the folder, between the read and the check).
+    const gone = (file: string) => async () => {
+      fs.rmSync(file);
+      return machineConfigWriters(file);
+    };
+    const f1 = fileOf(dir, { sandboxIdleStopMinutes: 4 });
+    const t = await machineConfigTrust({ daemon, id: 'm5', home: dir, file: f1, ownerCheck: async () => undefined, writersCheck: gone(f1) });
+    assert.match(t.held ?? '', /^who else can write the file could not be read \(w7076\)/, 'the daemon holds it');
+    assert.equal(t.retry, true);
+    const f2 = fileOf(dir, { sandboxIdleStopMinutes: 4 });
+    // The owner check passes, as it would for the real file put back before it.
+    const u = await machineConfigBefore(daemon, { machineConfig: 'enforce', machineConfigWriters: 'enforce' }, 'm5', { file: f2, ownerCheck: async () => undefined, writersCheck: gone(f2) });
+    assert.match(u.converge.held ?? '', /could not be read \(w7076\)/, 'the update holds it');
+    assert.equal(u.converge.daemon.sandboxIdleStopMinutes, undefined, 'and takes none of its values');
+    assert.equal(u.repaired, undefined, 'an unread answer is not repaired');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('w7076 probes (w7145 P3): a folder\'s own inherited grant says the folder above it', () => {
+  const out = ['obj dir', 'owner S-1-5-32-544', 'label ok', 'ace Allow 1245631 0 True S-1-5-11 NT AUTHORITY\\Authenticated Users', 'obj file', `owner ${me}`, 'label ok', `me ${me}`, 'end'].join('\n');
+  assert.match(windowsWritersProblem(out) ?? '', / on its folder \(inherited from the folder above it, which icacls \/reset keeps\)$/);
 });

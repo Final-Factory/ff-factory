@@ -2673,7 +2673,9 @@ export class Daemon {
       // w7004 step 6: it looks in the agents' python's folder first, the one their PATH has before the computer's.
       // w7004 step 6d: each folder it is written in is kept, so a late hit on the agents' python rewrites it there.
       this.pythonShimBins.add(bin);
-      installPythonShim(bin, [this.agentPythonDir(), process.env.PATH].filter(Boolean).join(path.delimiter));
+      // w7004 step 6e: wanted or not from the computer's PATH, pointed at the pinned python when there is one, so the retry
+      // of a failed write (retryShimWrite) after a late hit points it there too and never removes it.
+      installPythonShim(bin, process.env.PATH, undefined, undefined, this.agentPythonDir());
       // ffu-slot (w3764): a worker's ffu checkout with a warm cargo target, leased from <install>/ffu-sandboxes.
       installFfuSlotShim(bin, cleanupFactsFile(appDirOfConfig(this.cfg)), FFU_SLOTS_DEFAULT_MAX, node);
       return bin;
