@@ -22,10 +22,12 @@ export const DRIVE_ROOT_DIR = 'ffw';
  * - devdrive-asks.json: the helper tasks whose administrator prompt was declined, asked again only by an update a person
  *   runs (w6906, helperAsks.ts);
  * - moved.json: where the root is, for an update or a person given the folder the install went into;
- * - .reinstall: only while `install --reinstall` runs, what it carries from the old install to the new root.
+ * - .reinstall: only while `install --reinstall` runs, what it carries from the old install to the new root;
+ * - runner-start\: the standard start file every ffu runner's logon entry runs (w7115, machine/runnerStart.ts), off the drive
+ *   so a logon before the boot mount still finds it.
  * The helper scripts the boot mount runs are not here: they live in %ProgramData%\ffsb-helpers (install-privileged-helpers.ps1).
  */
-export const HOST_FILES = ['devdrive.vhdx', 'devdrive.json', 'devdrive-asks.json', 'daemon', 'secrets', 'moved.json', '.reinstall'];
+export const HOST_FILES = ['devdrive.vhdx', 'devdrive.json', 'devdrive-asks.json', 'daemon', 'secrets', 'moved.json', '.reinstall', 'runner-start'];
 
 /** One of the host folder's own entries. */
 export const isHostFile = (name: string) => HOST_FILES.includes(name.toLowerCase());

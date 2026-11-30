@@ -7,8 +7,11 @@ import { agentClaude, pinnedClaude, probeBaseline, resolveTool, toolCommands, to
 import { installHelpersOf } from './installSsh.ts';
 import { AGENT_NODE } from '../server/agentNode.ts';
 import { AGENT_GIT } from '../server/agentGit.ts';
+import { PINNED_GH, PINNED_UV } from '../server/uvGhPin.ts';
+import { DAEMON_RUST_FOLDER, PINNED_RUST, rustToolchainFolder } from '../server/rustPin.ts';
+import { pinnedRust } from './sharedCaches.ts';
 import { DAEMON_PYTHON } from '../server/daemonPythonPin.ts';
-import { FEATURE_KEYS, NON_FEATURE_KEYS, PINNED_DAEMON_NODE, PINNED_TOOLS, ROOT_TOOLS, baselineDrift, daemonNodePinLine, driftLine, pinnedToolsLine, featureFlags, flagValue, portalSettings, sanitizeBaseline, versionOf } from '../shared/machineBaseline.ts';
+import { BASELINE_TOOLS, FEATURE_KEYS, MIN_TOOLS, NON_FEATURE_KEYS, PINNED_DAEMON_NODE, belowMin, PINNED_TOOLS, ROOT_TOOLS, baselineDrift, daemonNodePinLine, driftLine, pinnedToolsLine, featureFlags, flagValue, portalSettings, sanitizeBaseline, versionOf } from '../shared/machineBaseline.ts';
 
 test('w6603: versionOf reads the version from each tool line, past node warnings', () => {
   assert.equal(versionOf('git version 2.56.1.windows.1\n'), '2.56.1.windows.1');
@@ -177,6 +180,10 @@ test("w7004: every pin is the version the repo places: node, python, git, and th
     assert.equal(pins.python, DAEMON_PYTHON.version, os);
     assert.equal(pins.claude, sdk.claudeCodeVersion, os);
     assert.ok(ROOT_TOOLS[os].includes('uv') && ROOT_TOOLS[os].includes('gh'), os);
+    assert.equal(pins.gh, PINNED_GH.version, os);
+    assert.equal(pins.uv, PINNED_UV.version, os);
+    assert.equal(pins.rustc, PINNED_RUST.toolchain, os);
+    assert.equal(pins.cargo, PINNED_RUST.toolchain, os);
   }
   assert.equal(`v${PINNED_TOOLS.linux.daemonNode}`, shVar('FF_NODE_VERSION'));
   assert.equal(PINNED_TOOLS.linux.python, shVar('FF_PYTHON_VERSION'));
@@ -184,20 +191,37 @@ test("w7004: every pin is the version the repo places: node, python, git, and th
   assert.equal(PINNED_TOOLS.linux.git, undefined);
 });
 
+test('w7004: belowMin compares the first three numbers', () => {
+  assert.equal(belowMin('2.34.1', '2.39.0'), true);
+  assert.equal(belowMin('2.39.5', '2.39.0'), false);
+  assert.equal(belowMin('2.40', '2.39.0'), false);
+  assert.equal(belowMin('2.9.0', '2.39.0'), true, 'numbers, not text');
+  assert.equal(belowMin('3.0.0', '2.39.0'), false);
+  assert.equal(belowMin('failed: x', '2.39.0'), undefined);
+  assert.deepEqual(Object.keys(MIN_TOOLS.win32), [], 'Windows pins its git');
+});
+
 test('w7004: pinnedToolsLine names each tool off its pin or not run from the root, warn only', () => {
   const b = (tools: Record<string, string>) => ({ tools, flags: {} });
   assert.equal(
     pinnedToolsLine('win32', b({ claude: '2.1.312', 'claude.from': 'profile', uv: '0.11.26', 'uv.from': 'profile', gh: '2.102.0', 'gh.from': 'system', python: '3.13.17', 'python.from': 'ffw' })),
-    'off the pins: claude 2.1.312, not the pinned 2.1.323, from profile; gh from system; uv from profile',
+    'off the pins: claude 2.1.312, not the pinned 2.1.323, from profile; gh 2.102.0, not the pinned 2.106.0, from system; uv 0.11.26, not the pinned 0.13.10, from profile',
   );
   assert.equal(pinnedToolsLine('win32', b({ claude: '2.1.323', 'claude.from': 'ffw', git: '2.56.1.windows.1', 'git.from': 'ffw' })), undefined);
   // git and bash from the system are expected on a Mac or Linux, and their version has no pin there.
   assert.equal(pinnedToolsLine('linux', b({ git: '2.43.0', 'git.from': 'system', bash: '5.2', 'bash.from': 'system' })), undefined);
   assert.equal(pinnedToolsLine('darwin', b({ daemonNode: '26.5.0' })), 'off the pins: daemonNode 26.5.0, not the pinned 24.22.1');
   // A daemon before w7004 reports no .from: versions only.
-  assert.equal(pinnedToolsLine('win32', b({ uv: '0.12.3', python: '3.10.11' })), 'off the pins: python 3.10.11, not the pinned 3.13.17');
+  assert.equal(pinnedToolsLine('win32', b({ uv: '0.12.3', python: '3.10.11' })), 'off the pins: python 3.10.11, not the pinned 3.13.17; uv 0.12.3, not the pinned 0.13.10');
+  assert.equal(pinnedToolsLine('linux', b({ gh: '2.106.0', 'gh.from': 'ffw', uv: '0.13.10', 'uv.from': 'ffw' })), undefined, 'gh and uv on their pins, from the root');
   assert.equal(pinnedToolsLine('win32', b({ python: 'missing' })), 'off the pins: python missing, not the pinned 3.13.17');
   assert.equal(pinnedToolsLine(undefined, b({ python: '1' })), undefined);
+  // lothsahn's pick: the system git on a Mac or Linux, named below its minimum.
+  assert.equal(pinnedToolsLine('linux', b({ git: '2.34.1', 'git.from': 'system' })), 'off the pins: git 2.34.1, below the minimum 2.39.0');
+  assert.equal(pinnedToolsLine('darwin', b({ git: '2.39.5', 'git.from': 'system' })), undefined, "Apple's git 2.39.5 is fine");
+  assert.equal(pinnedToolsLine('darwin', b({ git: '2.39.0' })), undefined, 'the minimum itself is fine');
+  assert.equal(pinnedToolsLine('darwin', b({ git: 'missing' })), undefined, 'no version: not named for the minimum');
+  assert.equal(pinnedToolsLine('win32', b({ git: '2.30.0.windows.1', 'git.from': 'ffw' })), 'off the pins: git 2.30.0.windows.1, not the pinned 2.56.1.windows.1', 'Windows: the pin, no minimum');
   assert.equal(pinnedToolsLine('win32', undefined), undefined);
 });
 
@@ -281,9 +305,9 @@ test('w7004 step 5: every claude the daemon picks for its agents (Medium, the Lo
   assert.ok(src.includes('(spec.claudeExecutable ?? this.agentClaude())'), 'Medium agents');
   assert.ok(src.includes('const sdkClaude = this.agentClaude() ?? '), 'the Low copy');
   assert.ok(src.includes('this.probes.usage(this.agentClaude())'), 'the usage probe');
-  assert.ok(src.includes("run(agentClaude(this.agentClaude()), ['--version']") && src.includes('claude: this.agentClaude(), agentPython: this.agentPythonDir() ?? null })'), 'the hello and baseline probes');
+  assert.ok(src.includes("run(agentClaude(this.agentClaude()), ['--version']") && src.includes('claude: this.agentClaude(), agentPython: this.agentPythonDir() ?? null, rust: this.pinnedRustDecision() ?? null })'), 'the hello and baseline probes');
   assert.ok(src.includes("const off = this.cfg.pinnedClaude === 'off';"), 'the emergency switch');
-  assert.ok(src.includes('...NO_CLAUDE_UPDATES, ...lowVars'), "every agent's env");
+  assert.ok(src.includes('...NO_CLAUDE_UPDATES, ...(claudeExecutable ? { [AGENT_CLAUDE_ENV]: claudeExecutable } : {}), ...lowVars'), "every agent's env: no claude updates, and the claude it runs for ff-pr (w7004 step 7)");
 });
 
 test("w7004 step 6 (w7110 review): the baseline's agentPython line uses the daemon's decision, never checking the stamp again", () => {
@@ -296,4 +320,76 @@ test("w7004 step 6 (w7110 review): the baseline's agentPython line uses the daem
   assert.ok(!seen.some((p) => /python\.json$/.test(p)), 'no stamp read');
   const src = fs.readFileSync(path.join(import.meta.dirname, 'daemon.ts'), 'utf8');
   assert.equal(src.split('agentPython: this.agentPythonDir() ?? null').length - 1, 2, 'both daemon probes pass it');
+});
+
+test('w7004: versionOf reads the version from rustc and cargo, past the commit and date', () => {
+  assert.equal(versionOf('rustc 1.94.0 (4a4ef493e 2026-03-02)\n'), '1.94.0');
+  assert.equal(versionOf('cargo 1.94.0 (85eff7c80 2026-01-15)\n'), '1.94.0');
+  assert.equal(versionOf('rustc 1.95.0-nightly (abc123def 2026-04-01)'), '1.95.0-nightly');
+});
+
+test('w7004: rustc and cargo are reported and checked against the pinned toolchain on every OS, from the root', () => {
+  assert.deepEqual(BASELINE_TOOLS.slice(-2), ['rustc', 'cargo']);
+  for (const os of ['win32', 'darwin', 'linux'] as const) {
+    assert.ok(ROOT_TOOLS[os].includes('rustc') && ROOT_TOOLS[os].includes('cargo'), os);
+    assert.equal(PINNED_TOOLS[os].rustc, PINNED_RUST.toolchain, os);
+    assert.equal(PINNED_TOOLS[os].cargo, PINNED_RUST.toolchain, os);
+  }
+  const sh = fs.readFileSync(path.join(import.meta.dirname, '..', 'scripts', 'worker', 'tools.sh'), 'utf8');
+  assert.equal(PINNED_TOOLS.linux.rustc, /^FF_RUST_TOOLCHAIN=(\S+)$/m.exec(sh)?.[1]);
+  const b = (tools: Record<string, string>) => ({ tools, flags: {} });
+  assert.equal(pinnedToolsLine('linux', b({ rustc: '1.94.0', 'rustc.from': 'ffw', cargo: '1.94.0', 'cargo.from': 'ffw' })), undefined, 'on the pin, from the root');
+  assert.equal(
+    pinnedToolsLine('linux', b({ rustc: '1.85.0', 'rustc.from': 'profile', cargo: 'missing' })),
+    'off the pins: rustc 1.85.0, not the pinned 1.94.0, from profile; cargo missing, not the pinned 1.94.0',
+  );
+});
+
+test('w7004: the rustc and cargo probes are the pinned toolchain once it is placed, else the ones on PATH', () => {
+  const app = '/w/daemon';
+  const arch = 'x64';
+  const bin = path.join(app, DAEMON_RUST_FOLDER, 'rustup', 'toolchains', rustToolchainFolder(`linux-${arch}`), 'bin');
+  const both = (p: string) => p === path.join(bin, 'rustc') || p === path.join(bin, 'cargo');
+  assert.deepEqual(pinnedRust('/w', app, 'linux', { isFile: both, arch }), { rustc: path.join(bin, 'rustc'), cargo: path.join(bin, 'cargo') });
+  const whys: string[] = [];
+  assert.equal(pinnedRust('/w', app, 'linux', { isFile: (p) => p === path.join(bin, 'rustc'), arch, why: (w) => whys.push(w) }), undefined, 'no cargo beside rustc');
+  assert.match(whys[0]!, /no file at .*cargo$/);
+  assert.equal(pinnedRust('/w', app, 'linux', { isFile: both, arch: 'riscv64', why: (w) => whys.push(w) }), undefined);
+  assert.match(whys[1]!, /no pinned rustup 1\.29\.3 build for linux-riscv64/);
+  assert.equal(pinnedRust('/w', app, 'freebsd' as NodeJS.Platform, { isFile: both, arch }), undefined);
+  if (process.arch === 'x64') {
+    const c = toolCommands({ root: '/w', appDir: app, platform: 'linux', exists: both });
+    assert.deepEqual([c.rustc, c.cargo], [[path.join(bin, 'rustc'), ['--version']], [path.join(bin, 'cargo'), ['--version']]]);
+    assert.deepEqual([toolCommands({ root: '/w', appDir: app, platform: 'linux', exists: () => false }).rustc[0], toolCommands({ platform: 'linux', exists: both }).cargo[0]], ['rustc', 'cargo'], 'not placed, or no root or daemon folder: PATH');
+  }
+  // Windows: the toolchain's bin only when its whole-tree stamp checks (agentRust.ts pinnedRustReady), here told.
+  const BS = String.fromCharCode(92);
+  const win = (f: string) => ['X:', 'w', 'tools', 'rust', 'rustup', 'toolchains', '1.94.0-x86_64-pc-windows-msvc', 'bin', f].join(BS);
+  assert.deepEqual(pinnedRust('X:/w', 'X:/w/app', 'win32', { ready: () => ({ ok: true, why: 'stamped' }), arch }), { rustc: win('rustc.exe'), cargo: win('cargo.exe') });
+  const not: string[] = [];
+  assert.equal(pinnedRust('X:/w', 'X:/w/app', 'win32', { ready: () => ({ ok: false, why: 'none there' }), arch, why: (w) => not.push(w) }), undefined);
+  assert.deepEqual(not, ['none there']);
+  assert.equal(pinnedRust(undefined, 'X:/w/app', 'win32', { arch }), undefined, 'no root');
+  assert.equal(toolCommands({ root: fs.mkdtempSync(path.join(os.tmpdir(), 'rustprobe-')), appDir: app, platform: 'win32', exists: () => true }).rustc[0], 'rustc', 'Windows: no stamped copy');
+});
+
+test("w7004: the baseline's rustc and cargo lines use the daemon's decision, never checking the Windows tree's stamp again", async () => {
+  const seen: string[] = [];
+  const exists = (p: string) => (seen.push(p), true);
+  const rust = { rustc: 'X:/w/rustc.exe', cargo: 'X:/w/cargo.exe' };
+  const placed = toolCommands({ root: 'X:/w', appDir: 'X:/w/app', platform: 'win32', env: {}, exists, rust });
+  assert.deepEqual([placed.rustc, placed.cargo], [['X:/w/rustc.exe', ['--version']], ['X:/w/cargo.exe', ['--version']]]);
+  const none = toolCommands({ root: 'X:/w', appDir: 'X:/w/app', platform: 'win32', env: {}, exists: () => true, rust: null });
+  assert.deepEqual([none.rustc[0], none.cargo[0]], ['rustc', 'cargo'], 'none placed: PATH');
+  assert.ok(!seen.some((p) => /rust\.json$/.test(p)), 'no stamp read');
+  const ran: string[] = [];
+  const run = async (cmd: string) => {
+    ran.push(cmd);
+    return { code: 0, stdout: cmd.includes('rustc') ? 'rustc 1.94.0 (4a4ef493e 2026-03-02)' : cmd.includes('cargo') ? 'cargo 1.94.0 (85eff7c80 2026-01-15)' : 'tool 1.2.3', stderr: '' };
+  };
+  const b = await probeBaseline({ run, cfg: {}, root: 'X:/w', platform: 'win32', env: {}, exists: () => false, rust });
+  assert.deepEqual([b.tools.rustc, b.tools.cargo], ['1.94.0', '1.94.0']);
+  assert.ok(ran.includes('X:/w/rustc.exe') && ran.includes('X:/w/cargo.exe'));
+  const src = fs.readFileSync(path.join(import.meta.dirname, 'daemon.ts'), 'utf8');
+  assert.equal(src.split('rust: this.pinnedRustDecision() ?? null').length - 1, 2, 'both daemon probes pass it');
 });

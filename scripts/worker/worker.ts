@@ -36,12 +36,14 @@ import { DISK_CRITICAL_GB_DEFAULT, DISK_WARN_GB_DEFAULT, type SandboxPoolSetting
 import { slotsPointer } from '../../machine/unitySlots.ts';
 import { FFU_SERVER_GROUP, ffuServerExes } from '../../machine/ffuSlots.ts';
 import { rootBackupOf } from '../../machine/selfUpdate.ts';
+import { pinnedClaude } from '../../machine/baseline.ts';
 import { LIGHT_DIR, isLightId, scanRepos } from '../../machine/lightFolders.ts';
 import { cancelledGrow, carryDevDrive, claudeSlug, decideDevDrive, defaultMaxGB, devDriveDirs, devDriveGuard, gbOf, hostDirOf, linkRootFolders, moveSandboxes, parseDevDriveOutput, realMoveDeps, unlinkRootFolder, type DevDriveRecord, type DevDriveState } from './devdrive.ts';
 import { REINSTALL_KEEPS, driveRootOf, isHostFile, moveMap, readMoved, rebaseJson, rebasePath, rebaseText, writeMoved } from './driveRoot.ts';
 import { readJsonDurable as readJsonFile } from '../../server/durable.ts';
 import { publishAgentTools } from '../../server/agentTools.ts';
 import { agentGitDir, ensureAgentGit } from '../../server/agentGit.ts';
+import { ensureAgentRust } from '../../server/agentRust.ts';
 import { ensureAgentGh, ensureAgentUv } from '../../server/agentUvGh.ts';
 import { ensureAgentPython } from '../../server/agentPython.ts';
 import { gitFence, gitFenceEnv, isGit, REFUSED_EXIT, refusedStderr } from '../../server/safeGit.ts';
@@ -3309,6 +3311,14 @@ async function updateLocked(root: string, f: UpdateFlags, mayHeal: boolean): Pro
 }
 
 /**
+ * w7004 step 7: the claude `tools` runs the plugin calls with, the one the daemon's agents run (daemon.ts agentClaude): the
+ * pinned one unless daemon.json pinnedClaude is 'off', else daemon.json `claude` (configured), else undefined (the PATH's).
+ */
+export function toolsClaude(configured: string | undefined, pinnedOff: boolean, pinned: () => string | undefined = () => pinnedClaude()): string | undefined {
+  return (pinnedOff ? undefined : pinned()) ?? configured;
+}
+
+/**
  * Publish the latest agent tools on this machine (w1476, server/agentTools.ts). Run by the machine rollout after every
  * verified portal deploy, through the installer's -Tools / --tools form; stops nothing, so running agents carry on.
  */
@@ -3319,6 +3329,7 @@ export async function tools(root: string, ownerFlag?: string): Promise<number> {
   if (!m) throw new Error(`no worker install at ${moved ?? given} (no root.json): install it first (docs/worker-install.md, "Install")`);
   const l = layoutOf(moved ?? given, anchorOf(m));
   let claude: string | undefined;
+  let pinnedOff = false;
   // No readable daemon.json: warn, and treated as a test install, so an unsuffixed root never makes or narrows rules blind.
   let heal: HelperHealSetting = 'warn';
   let slotHomes: 'off' | 'warn' | 'on' = 'off';
@@ -3326,8 +3337,9 @@ export async function tools(root: string, ownerFlag?: string): Promise<number> {
   // An instance's own Claude Code folder (daemon.json env, w14): its plugins go where its agents look.
   let env: NodeJS.ProcessEnv = process.env;
   try {
-    const j = JSON.parse(fs.readFileSync(path.join(l.daemon, 'daemon.json'), 'utf8')) as { claude?: unknown; env?: unknown; helperHeal?: unknown; leftovers?: unknown; slotClaudeHome?: unknown };
+    const j = JSON.parse(fs.readFileSync(path.join(l.daemon, 'daemon.json'), 'utf8')) as { claude?: unknown; env?: unknown; helperHeal?: unknown; leftovers?: unknown; slotClaudeHome?: unknown; pinnedClaude?: unknown };
     if (typeof j.claude === 'string') claude = j.claude;
+    pinnedOff = j.pinnedClaude === 'off';
     slotHomes = slotHomeMode(j.slotClaudeHome);
     heal = helperHealSetting(j.helperHeal);
     testInstall = isTestInstall(m, j);
@@ -3335,6 +3347,7 @@ export async function tools(root: string, ownerFlag?: string): Promise<number> {
   } catch {
     // no daemon.json: Claude Code from PATH
   }
+  claude = toolsClaude(claude, pinnedOff);
   // w5305: a main install's agents use <root>/claude, as its daemon sets at start (server/claudeHome.ts): the plugins go there,
   // after the legacy settings.json is carried across (once). The person's ~/.claude keeps its own plugins as they are.
   // w5543: and the Medium agents' own folder (<root>/claude-medium, which no worker fence lets a worker write) gets the same
@@ -3367,8 +3380,8 @@ export async function tools(root: string, ownerFlag?: string): Promise<number> {
   if ((await ensureAgentGit(l.root, { exec, say, platform: process.platform })) === 'installed' && owner) {
     await giveTo(owner, [agentGitDir(l.root)]).catch((e) => say(`WARNING: could not give ${agentGitDir(l.root)} to ${owner}: ${(e as Error).message}`));
   }
-  // w7004 step 2: the pinned uv and gh (server/agentUvGh.ts), placed and used by nothing yet; a WARNING when one cannot be.
-  for (const placed of [await ensureAgentUv(l.root, { exec, say, platform: process.platform }), await ensureAgentGh(l.root, { exec, say, platform: process.platform })]) {
+  // w7004 step 2: the pinned uv and gh (server/agentUvGh.ts) and the pinned rustup with its Rust toolchain (server/agentRust.ts, only the baseline reports it); a WARNING when one cannot be placed.
+  for (const placed of [await ensureAgentUv(l.root, { exec, say, platform: process.platform }), await ensureAgentGh(l.root, { exec, say, platform: process.platform }), await ensureAgentRust(l.root, { exec, say, platform: process.platform })]) {
     if (placed?.status === 'installed' && owner) await giveTo(owner, [placed.dir]).catch((e) => say(`WARNING: could not give ${placed.dir} to ${owner}: ${(e as Error).message}`));
   }
   // w7004 step 6: the agents' python (server/agentPython.ts), through the pinned uv just placed; a WARNING when it cannot be.

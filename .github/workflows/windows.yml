@@ -71,6 +71,7 @@ on:
       - 'server/machineSandboxesLife.test.ts'
       - 'server/machineSandboxesTestKit.ts'
       - 'server/machineSandboxesTrim.test.ts'
+      - 'server/machineSandboxesSlotRepos.test.ts'
       - 'server/machineUnityMcp.test.ts'
       - 'server/opsWorker.test.ts'
       - 'server/opsWorker.ts'
@@ -143,13 +144,16 @@ jobs:
     # The whole suite in four shards, each on its own runner (w5810). On one runner it took 14.5-14.8 min of its 15 min
     # watchdog on its last green days (2026-11-19, 2026-11-20) and outlived it on 27 of the 30 days to 2026-11-25, on a
     # suite that grew from 339 to 499 files in a month; Linux split the same suite in two for the same reason (w5679).
-    name: Windows tests${{ (github.event_name == 'schedule' || inputs.all) && format(' (the whole suite, {0}/4)', matrix.shard) || '' }}
+    # The listed files in four shards too (w7156): on one runner they took 3.0 min on 2026-11-25 with 20 files and 7.4-8.4
+    # min on 2026-11-29 with 57 (about 20 min of tests, three files at a time on a 4-core runner), and a pull request that
+    # added a 3.5 min file outran the 9 min watchdog with no test failing (run 46326410639).
+    name: Windows tests (${{ (github.event_name == 'schedule' || inputs.all) && 'the whole suite, ' || '' }}${{ matrix.shard }}/4)
     runs-on: windows-latest
     timeout-minutes: 22
     strategy:
       fail-fast: false
       matrix:
-        shard: ${{ fromJSON((github.event_name == 'schedule' || inputs.all) && '[1, 2, 3, 4]' || '[1]') }}
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -165,7 +169,9 @@ jobs:
       - if: github.event_name == 'schedule' || inputs.all
         run: npm ci --prefix web --no-audit --no-fund
       - name: The tests that need Windows (.github/windows-tests.txt), or every test once a day
-        # The listed files take about 2 min; a quarter of the whole suite about 4 (w5810). scripts/testEnv.ts first, as
+        # A quarter of the listed files took 1.1-3.6 min on its first run (w7156, run 46329899559: 65, 82, 145 and 213 s), so
+        # its watchdog is 6 min; a quarter of the whole suite about 4 of its 15 (w5810). node --test-shard deals the files
+        # out in turn, in path order. scripts/testEnv.ts first, as
         # `npm test` loads it on a worker's machine (w6273): with it no test's git asks the runner's credential manager.
         timeout-minutes: 17
         shell: bash
@@ -173,10 +179,9 @@ jobs:
           ALL: ${{ github.event_name == 'schedule' || inputs.all }}
           FF_TEST_FILE_TIMES: ${{ runner.temp }}/file-times.json
         run: |
-          shard=()
+          shard=(--test-shard=${{ matrix.shard }}/4)
           if [ "$ALL" = true ]; then
             files=(server/*.test.ts scripts/*.test.ts scripts/worker/*.test.ts machine/*.test.ts)
-            shard=(--test-shard=${{ matrix.shard }}/4)
           else
             mapfile -t files < <(grep -vE '^\s*(#|$)' .github/windows-tests.txt | cut -d'|' -f1 | tr -d ' ')
           fi
@@ -189,7 +194,7 @@ jobs:
           echo "FF_TESTS_TMP=$d" >> "$GITHUB_ENV"
           t="$(cygpath -w "$d")"
           export TEMP="$t" TMP="$t" TMPDIR="$t"
-          node scripts/test-watchdog.ts --minutes $([ "$ALL" = true ] && echo 15 || echo 9) -- node --import ./scripts/testEnv.ts --test --test-timeout=300000 "${shard[@]}" --test-reporter=spec --test-reporter-destination=stdout --test-reporter=./scripts/test-inflight-reporter.ts --test-reporter-destination=stdout --test-reporter=./scripts/test-file-times.ts --test-reporter-destination=stdout "${files[@]}"
+          node scripts/test-watchdog.ts --minutes $([ "$ALL" = true ] && echo 15 || echo 6) -- node --import ./scripts/testEnv.ts --test --test-timeout=300000 "${shard[@]}" --test-reporter=spec --test-reporter-destination=stdout --test-reporter=./scripts/test-inflight-reporter.ts --test-reporter-destination=stdout --test-reporter=./scripts/test-file-times.ts --test-reporter-destination=stdout "${files[@]}"
       - name: Nothing left in the tests' temp folder
         # w6835: a full Windows run with a fresh TEMP leaves 0 entries (w6476 made it so, PR #1498; freezeWatch and the
         # ffbox tests slipped back). Each entry is a test's folder or file that no teardown removed: use server/testTmp.ts.
@@ -210,12 +215,18 @@ jobs:
           # .gitignore lists /Microsoft/ so no one commits it again; that would hide it here, so it is looked for by name.
           [ ! -e Microsoft ] || left="$left !! Microsoft/ (PowerShell's module cache)"
           [ -z "$left" ] || { echo "$left" | head -50; echo "::error::the tests changed or left files in the repo (w6864)"; exit 1; }
-      - name: Test files' time (the slowest, and a file whose process outlives its tests)
-        if: always() && (github.event_name == 'schedule' || inputs.all)
+      - name: Test files' time (the slowest, a file whose process outlives its tests, and a listed file too long for its shard)
+        # w7156: on the listed run too. A listed file runs its tests one after another, so one long file sets its shard's
+        # time: past 180 s (the longest on 2026-11-29 took 110-148 s, server/machineDeployWin.test.ts), split it.
+        if: always()
         shell: bash
+        env:
+          ALL: ${{ github.event_name == 'schedule' || inputs.all }}
         run: |
           rc=0
-          node scripts/test-file-times.ts --check "$RUNNER_TEMP/file-times.json" > file-times.txt || rc=$?
+          wall=()
+          [ "$ALL" = true ] || wall=(--max-wall 180)
+          node scripts/test-file-times.ts --check "$RUNNER_TEMP/file-times.json" "${wall[@]}" > file-times.txt || rc=$?
           cat file-times.txt
           { echo '### Test files, shard ${{ matrix.shard }}/4'; echo '```'; cat file-times.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           exit $rc

@@ -122,7 +122,7 @@ import { LeftoverReaper, answerProcsAsk, installLeftoversShim, readEnvs, readLea
 import { POLL_MS as PROCS_POLL_MS, ProcsBroker, procsMailbox } from './procsBroker.ts';
 import { installPrShim } from './prFlow.ts';
 import { FFU_SLOTS_DEFAULT_MAX, installFfuSlotShim, readFfuSlotsReport, readSlotState, runFfuSlotSweep, slotCheckout, slotsBase } from './ffuSlots.ts';
-import { clonesIn, githubRepoOf, removeScratch, RESCUE_BUDGET_MS, RESCUE_KEPT, RESCUE_SCRATCH, rescueTimeouts, runMoveRescue, MOVE_RESCUE_HELLO, sweepScratch, type RescueTarget } from './moveRescue.ts';
+import { clonesIn, githubRepoOf, removeScratch, RESCUE_BUDGET_MS, RESCUE_KEPT, RESCUE_SCRATCH, rescueTimeouts, runMoveRescue, MOVE_RESCUE_HELLO, sandboxTarget, sweepScratch, notePlacement, placedAt, type RescueTarget } from './moveRescue.ts';
 import type { MoveRescueReport } from '../server/moveRescue.ts';
 import { FfuSlotAutoSweep } from './ffuSlotAutoSweep.ts';
 import { agentNodePathDir, shimNode } from '../server/agentNode.ts';
@@ -142,8 +142,9 @@ import { applyDaemonTmpdir, systemTempDir } from './daemonTemp.ts';
 import { DROPIN_NAME, RunnerUnits, findRunnerUnits, readUnitHeals, runnerTempDir, writeUnitHeals } from './runnerUnits.ts';
 import { RunnerEnv, runnerEnvOps, runnerEnvTempDir, sameRoot, wantedEnv, withEnv } from './runnerEnv.ts';
 import { moveOps } from './runnerMove.ts';
+import { RunnerStart, hostFolderOf, runnerStartMode, startupEntryText } from './runnerStart.ts';
 import { type HealMark, runnerEnvHealLine, runnerHealMode } from './runnerHeal.ts';
-import { RunnerPlace, readRegistration, runnerPlaceMode, type PlaceState } from './runnerPlace.ts';
+import { RunnerPlace, isFfuRunner, readRegistration, runnerPlaceMode, type PlaceState } from './runnerPlace.ts';
 import { LOOK_EVERY_MS as LICENSE_LOOK_EVERY_MS, LicenseHeal, licenseHealMode, realLicenseHealDeps } from './licenseHeal.ts';
 import { HOOK_FILES, HookRefresh, gitBlobId, hookRefreshMode, rawLogBlobs, readText, writeTextAtomic, type HookSource } from './hookRefresh.ts';
 import { RunnerOwnership, ownedUnits, readInstall } from './runnerOwner.ts';
@@ -175,8 +176,9 @@ import { SteamStarter, realSteamStartDeps, steamStartMsgProblem, type SteamStart
 import { DaemonRpc, RpcRefused, legacyRpcInfoFile, loadRpcKey, makeToken, rpcInfoFile, rpcKeyFile, RPC_ENV, TOKEN_ENV, type RpcHandler } from './daemonRpc.ts';
 import { BenchProxy } from './benchProxy.ts';
 import { MEDIUM_AGENT_VAR, fixUserPath, planMediumCaches, planMediumFolders, type MediumCaches, type MediumCachesMode, type MediumFolders, type MediumFoldersMode } from './mediumFolders.ts';
-import { UvCachePruner, applyMediumUvToolDir, findUv, pinnedGh, pinnedUv, mediumUvCacheDir, mediumUvCacheFor, runQuiet, runQuietEnv, sandboxUvEnv, seedCargoHome, warmUvCache, workerCargoHome, workerCargoHomeDir, workerDeterminismAuditDir, workerToolCacheEnv, workerUvCacheDir } from './sharedCaches.ts';
+import { UvCachePruner, applyMediumUvToolDir, findUv, pinnedGh, pinnedRust, pinnedUv, mediumUvCacheDir, mediumUvCacheFor, runQuiet, runQuietEnv, sandboxUvEnv, seedCargoHome, warmUvCache, workerCargoHome, workerCargoHomeDir, workerDeterminismAuditDir, workerToolCacheEnv, workerUvCacheDir } from './sharedCaches.ts';
 import { PINNED_GH, PINNED_UV } from '../server/uvGhPin.ts';
+import { PINNED_RUST } from '../server/rustPin.ts';
 import { DISK_CRITICAL_GB_DEFAULT, machinePlatformOf, priorityRank, type AttachmentRef, type BenchPriority, type FfuSlotsReport, type CompactionTrigger, type HostHealth, type HostStats, type NoTimedRuns, type TimedAskMark, type PersonPlayReport, type SandboxPoolSettings, type SessionInfo, type TranscriptEvent } from '../shared/types.ts';
 import { isMainModule } from './isMain.ts';
 
@@ -185,6 +187,9 @@ import { isMainModule } from './isMain.ts';
  * one outside the root (~/.local), which the next update does not see; fenced runs had this already (workerFence.ts fenceEnv).
  */
 const NO_CLAUDE_UPDATES = { DISABLE_AUTOUPDATER: '1' } as const;
+/** w7004 step 7: the claude an agent runs, so ff-pr's plugin update runs the same one (prFlow.ts pluginClaude), daemon.json
+ * pinnedClaude 'off' included. */
+const AGENT_CLAUDE_ENV = 'FF_AGENT_CLAUDE';
 
 export interface DaemonConfig {
   /**
@@ -391,6 +396,12 @@ export interface DaemonConfig {
    * "Go on BEAST"), "off" neither. Read at every look.
    */
   runnerPlace?: 'warn' | 'move' | 'off';
+  /**
+   * w7115 (warn only): the standard runner start file in the host folder (machine/runnerStart.ts) and what each runner's
+   * logon start runs: "warn" (unset, unknown or daemon.json unreadable) writes the file and says, "off" does neither. No
+   * runner's start entry is changed. Read at every look.
+   */
+  runnerStart?: 'warn' | 'off';
   /**
    * w6853: CI runner folders this daemon owns besides those machine/runnerOwner.ts finds by itself (under <root>/ffu-runners,
    * whose bench hook names this worker root, or hookless outside every ffu-runners folder on the main install). Enforced since
@@ -880,6 +891,8 @@ export class Daemon {
   readonly runnerEnv?: RunnerEnv;
   /** w7019: the ffu runners installed outside <root>/ffu-runners, said (stage 1: warn only). */
   readonly runnerPlace: RunnerPlace;
+  /** w7115: the standard runner start file in the host folder, and what each runner's logon start runs (warn only). */
+  readonly runnerStart: RunnerStart;
   readonly hookRefresh: HookRefresh;
   /** w6902: the orphaned Unity licensing client check (machine/licenseHeal.ts). */
   readonly licenseHeal: LicenseHeal;
@@ -1415,7 +1428,7 @@ export class Daemon {
     this.benchRunners = new BenchRunners({
       holder: () => this.timedHolderHere(),
       procs: real ? () => pd.procs() : async () => [],
-      // w6837: the check right after a pause reads an uncached listing (pd.procs() is cached up to 5 s); warn-only
+      // w6837: the check right after a pause reads an uncached listing (pd.procs() is cached up to 5 s); a listener it shows busy is continued (w6846)
       freshProcs: real ? () => realUnityDeps(platform).procs() : async () => [],
       // w6837: a stale ci-park hook copy is warned about once a ticket (warn-only)
       hook: (root) => (real ? readHookCopy(root) : undefined),
@@ -1544,14 +1557,15 @@ export class Daemon {
       real && (process.platform === 'darwin' || process.platform === 'win32')
         ? runnerEnvOps({ platform: process.platform, workerRoot: cfg.root, home: os.homedir(), uid: process.getuid?.() ?? 0, exec: runnerEnvExec })
         : undefined;
+    const placeRunners = async () => {
+      if (placeOps) return (await placeOps.runners(runnerCensus(await pd.procs()))).map((r) => ({ name: r.name, root: r.root, ...(r.plist ? { unitFile: r.plist } : {}) }));
+      if (!real || process.platform !== 'linux') return [];
+      return findRunnerUnits(userUnits).map((u) => ({ name: u.unit.replace(/\.service$/, ''), root: u.root, unitFile: path.join(userUnits, u.unit) }));
+    };
     this.runnerPlace = new RunnerPlace({
       platform: process.platform === 'win32' || process.platform === 'darwin' ? process.platform : 'linux',
       workerRoot: real ? cfg.root : undefined,
-      runners: async () => {
-        if (placeOps) return (await placeOps.runners(runnerCensus(await pd.procs()))).map((r) => ({ name: r.name, root: r.root, ...(r.plist ? { unitFile: r.plist } : {}) }));
-        if (!real || process.platform !== 'linux') return [];
-        return findRunnerUnits(userUnits).map((u) => ({ name: u.unit.replace(/\.service$/, ''), root: u.root, unitFile: path.join(userUnits, u.unit) }));
-      },
+      runners: placeRunners,
       // the rule alone, never warn mode's "all of them"; under the caller name whose once-only lines are already said here
       owns: (root) => owners.owns(root, process.platform === 'linux' ? 'runner units' : 'runner env'),
       registration: (root) => readRegistration(root),
@@ -1606,6 +1620,56 @@ export class Daemon {
             })(),
           }
         : {}),
+    });
+    // w7115 (warn only): the standard start file in the host folder, where the daemon's folder really is off a late drive
+    // (hostFolderOf: root.json's devDrive.host, BEAST's C:\ffw-anchor junction target, else the root) and, per ffu runner this
+    // install owns, what its logon start entry runs (machine/runnerStart.ts). Reads the runner's entry, writes none; root.json
+    // and daemon.json read at each look.
+    const startRoot = real ? cfg.root : undefined;
+    // async: a synchronous realpath took 55.8 s on BEAST (w6486). The running daemon's own folder first (LothDesktop
+    // D:\work\ffw\daemon; BEAST C:\ffw-anchor\daemon, or F:\ffw\daemon through its junction), else <root>/daemon
+    const daemonReal = async (root: string) => {
+      for (const p of [...(cfg.appDir ? [cfg.appDir] : []), path.join(root, 'daemon')]) {
+        try {
+          return await fs.promises.realpath(p);
+        } catch {
+          // not there: the next
+        }
+      }
+      return undefined;
+    };
+    this.runnerStart = new RunnerStart({
+      platform: process.platform === 'win32' || process.platform === 'darwin' ? process.platform : 'linux',
+      // only an install with a worker root; an unreadable root.json (the drive not attached yet) skips the look
+      host: async () => (startRoot ? hostFolderOf(startRoot, readJsonFile<unknown>(path.join(startRoot, 'root.json')), await daemonReal(startRoot), process.platform === 'win32' ? 'win32' : 'linux') : undefined),
+      owned: (r) => isFfuRunner(readRegistration(r.root)) && owners.owns(r.root, process.platform === 'linux' ? 'runner units' : 'runner env'),
+      runners: placeRunners,
+      entry: (r) => {
+        if (process.platform === 'win32') {
+          const appData = process.env.APPDATA;
+          if (!appData) return undefined;
+          const dir = path.join(appData, 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'Startup');
+          return startupEntryText(r.root, dir, {
+            list: (d) => (fs.existsSync(d) ? fs.readdirSync(d) : []),
+            read: (f) => (fs.existsSync(f) ? fs.readFileSync(f, 'utf8') : undefined),
+          });
+        }
+        return r.unitFile && fs.existsSync(r.unitFile) ? fs.readFileSync(r.unitFile, 'utf8') : undefined;
+      },
+      io: {
+        read: (p) => (fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : undefined),
+        write: (p, text) => fs.writeFileSync(p, text),
+        mkdir: (p) => void fs.mkdirSync(p, { recursive: true }),
+        rename: (a, b) => fs.renameSync(a, b),
+        remove: (p) => fs.rmSync(p, { force: true }),
+        chmod: (p) => fs.chmodSync(p, 0o755),
+        executable: (p) => (fs.statSync(p).mode & 0o111) !== 0,
+      },
+      log: (line) => log(line),
+      mode: () => {
+        const file = cfg.configFile ? readJsonFile<DaemonConfig>(cfg.configFile) : undefined;
+        return runnerStartMode(file ? file.runnerStart : cfg.configFile ? 'warn' : cfg.runnerStart);
+      },
     });
     // w6902: the licensing client whose /tmp socket a clean-up removed (machine/licenseHeal.ts); daemon.json read at each look
     this.licenseHeal = new LicenseHeal(
@@ -2159,7 +2223,7 @@ export class Daemon {
     const others = sb ? this.placedIn(sb.id).filter((s) => s !== msg.session) : [];
     if (sb && others.length) notes.push(`sandbox ${sb.id} was not read: worker ${others.join(', ')} holds it now`);
     else if (sb && msg.branch && sb.kind !== 'light' && sb.branch && sb.branch !== msg.branch) notes.push(`sandbox ${sb.id} was not read: it is on ${sb.branch} now, not ${msg.branch}`);
-    else if (sb?.path) for (const dir of await clonesIn(sb.path, 2)) targets.push({ dir, label: dir === sb.path ? `sandbox ${sb.id}` : `${sb.id}/${path.relative(sb.path, dir).split(path.sep).join('/')}` });
+    else if (sb?.path) for (const dir of await clonesIn(sb.path, 2)) targets.push(sandboxTarget(sb, dir, placedAt(appDirOfConfig(this.cfg), msg.session, sb.id)));
     const temp = this.sessionTemps(msg.session).find((d) => fs.existsSync(d));
     // The third review, H2: in the daemon's own folder, never the worker's temp folder, where a planted symlink at the
     // archive's name made the daemon overwrite the file it named. Removed once the rescue ends (what it held is published).
@@ -2681,7 +2745,7 @@ export class Daemon {
       // ff-pr (w1478): a worker's push, PR, landed check and merge on green, one command each.
       installPrShim(bin, node);
       // w5836: python where a macOS or Linux machine has only python3, for the documented `python "$FF_SKILLS/…"` commands.
-      // w7004 step 6: it looks in the agents' python's folder first, the one their PATH has before the computer's.
+      // w7004 step 6: it runs the agents' pinned python once placed; whether it is wanted comes from the computer's PATH.
       // w7004 step 6d: each folder it is written in is kept, so a late hit on the agents' python rewrites it there.
       this.pythonShimBins.add(bin);
       // w7004 step 6e: wanted or not from the computer's PATH, pointed at the pinned python when there is one, so the retry
@@ -2764,6 +2828,9 @@ export class Daemon {
     // w7019: a first look two minutes after the start, then every 10 minutes (it says each runner once a daemon run)
     this.timers.push(setTimeout(loopLabel('timer runnerPlace.first', () => void this.runnerPlace.tick()), 120_000).unref());
     this.timers.push(setInterval(loopLabel('timer runnerPlace.tick', () => void this.runnerPlace.tick()), 10 * 60_000));
+    // w7115: a first look 150 s after the start, then every 10 minutes (it says each runner once a daemon run)
+    this.timers.push(setTimeout(loopLabel('timer runnerStart.first', () => void this.runnerStart.tick()), 150_000).unref());
+    this.timers.push(setInterval(loopLabel('timer runnerStart.tick', () => void this.runnerStart.tick()), 10 * 60_000));
     this.timers.push(setInterval(loopLabel('timer hookRefresh.tick', () => void this.hookRefresh.tick()), 60_000));
     // w6902: a first look a minute after the start (Windows says once it has nothing to look at), then every 10 minutes
     this.timers.push(setTimeout(loopLabel('timer licenseHeal.first', () => void this.licenseHeal.tick()), 60_000).unref()); // never what keeps a process alive
@@ -3354,7 +3421,7 @@ export class Daemon {
     if (this.baselineRereading || this.ws?.readyState !== WebSocket.OPEN) return;
     this.baselineRereading = true;
     try {
-      const baseline = await probeBaseline({ run, cfg: this.cfg as unknown as Record<string, unknown>, root: this.cfg.root, appDir: appDirOfConfig(this.cfg), home: HOME, claude: this.agentClaude(), agentPython: this.agentPythonDir() ?? null, helperWaitMs: 120_000, helpers });
+      const baseline = await probeBaseline({ run, cfg: this.cfg as unknown as Record<string, unknown>, root: this.cfg.root, appDir: appDirOfConfig(this.cfg), home: HOME, claude: this.agentClaude(), agentPython: this.agentPythonDir() ?? null, rust: this.pinnedRustDecision() ?? null, helperWaitMs: 120_000, helpers });
       if (baseline.flags['install.helpers'] === 'pending') return;
       if (this.helloProbes) this.helloProbes = { ...this.helloProbes, baseline };
       this.resentBaseline = { at: Date.now(), baseline };
@@ -3586,7 +3653,7 @@ export class Daemon {
       const [osv, claude, baseline] = await Promise.all([
         process.platform === 'darwin' ? run('sw_vers', ['-productVersion'], { timeoutMs: 5000 }) : Promise.resolve({ code: -1, stdout: '', stderr: '' }),
         run(agentClaude(this.agentClaude()), ['--version'], { timeoutMs: 15000 }),
-        probeBaseline({ run, cfg: this.cfg as unknown as Record<string, unknown>, root: this.cfg.root, appDir: appDirOfConfig(this.cfg), home: HOME, claude: this.agentClaude(), agentPython: this.agentPythonDir() ?? null }).catch((e: Error) => {
+        probeBaseline({ run, cfg: this.cfg as unknown as Record<string, unknown>, root: this.cfg.root, appDir: appDirOfConfig(this.cfg), home: HOME, claude: this.agentClaude(), agentPython: this.agentPythonDir() ?? null, rust: this.pinnedRustDecision() ?? null }).catch((e: Error) => {
           log(`machine baseline (w6603): ${e.message}`);
           return undefined;
         }),
@@ -4666,7 +4733,7 @@ export class Daemon {
     const uv = spec.sandbox ? sandboxUvEnv({ ...process.env, ...spec.env }, this.cfg.root) : {};
     // w5615: with the shared lock, its own clones of the tool caches and audit folder, and player_slots.py asks the broker.
     const slotOwn = this.lockEnvFor(spec.sandbox);
-    return { ...spec, ...lock, stdioMcp: this.stdioMcpFor(spec), claudeExecutable, ...(fence ? { fence } : {}), ...(low?.transcripts ? { transcriptLabels: true } : {}), env: { ...withoutMaxEvents(spec.env, !!spec.sandbox), ...ghMachine, ...uv, ...slotOwn, ...this.agentTempEnv(info.id, !!spec.sandbox), ...(maxFile ? { FF_MAX_EVENTS: maxFile } : {}), ...slot, ...this.rpcEnv(info.id, spec.sandbox), ...app, ...(fence ? fenceEnv(fence) : {}), ...NO_CLAUDE_UPDATES, ...lowVars, ...ghOwn, ...groups } };
+    return { ...spec, ...lock, stdioMcp: this.stdioMcpFor(spec), claudeExecutable, ...(fence ? { fence } : {}), ...(low?.transcripts ? { transcriptLabels: true } : {}), env: { ...withoutMaxEvents(spec.env, !!spec.sandbox), ...ghMachine, ...uv, ...slotOwn, ...this.agentTempEnv(info.id, !!spec.sandbox), ...(maxFile ? { FF_MAX_EVENTS: maxFile } : {}), ...slot, ...this.rpcEnv(info.id, spec.sandbox), ...app, ...(fence ? fenceEnv(fence) : {}), ...NO_CLAUDE_UPDATES, ...(claudeExecutable ? { [AGENT_CLAUDE_ENV]: claudeExecutable } : {}), ...lowVars, ...ghOwn, ...groups } };
   }
 
   /**
@@ -4858,6 +4925,8 @@ export class Daemon {
   }
   private pinnedUvMemo?: { uv: string; uvx: string } | null;
   private pinnedGhMemo?: string | null;
+  private pinnedRustMemo?: { rustc: string; cargo: string } | null;
+  private pinnedRustMissAt = 0;
   private pinnedClaudeMemo?: string | null;
   private readonly pythonShimBins = new Set<string>();
   /**
@@ -4904,6 +4973,25 @@ export class Daemon {
     }
     return this.pinnedGhMemo ?? undefined;
   }
+  /**
+   * w7004: the rustc and cargo the baseline probe runs (sharedCaches.ts pinnedRust), decided once and logged: the pinned
+   * toolchain once it is placed, else undefined and the probe asks the PATH. Warn-only: nothing else runs them. The Windows
+   * stamp check hashes the whole copy (about 600 MB), so it is not done per probe. A miss is looked at again a minute later
+   * (an update restarts the daemon before its tools step places the toolchain, as agentPythonDir).
+   */
+  private pinnedRustDecision(): { rustc: string; cargo: string } | undefined {
+    if (this.pinnedRustMemo === undefined || (this.pinnedRustMemo === null && performance.now() - this.pinnedRustMissAt >= 60_000)) {
+      let why = 'not found';
+      const before = this.pinnedRustMemo;
+      const found = pinnedRust(this.cfg.root, appDirOfConfig(this.cfg), process.platform, { why: (w) => (why = w) });
+      this.pinnedRustMemo = found ?? null;
+      this.pinnedRustMissAt = performance.now();
+      if (found) log(`rust: the pinned Rust ${PINNED_RUST.toolchain} at ${found.rustc} (w7004)`);
+      else if (before === undefined) log(`rust: the pinned Rust is not placed here yet (${why}); the baseline asks the PATH`);
+    }
+    return this.pinnedRustMemo ?? undefined;
+  }
+
   /**
    * w7004 step 3b: the pinned uv 0.13.10 (sharedCaches.ts pinnedUv) every use of uv here runs, or undefined for the computer's
    * own (findUv, the server's own uvx). Decided once, at the first use, and kept for the life of the process: the pinned copy
@@ -6561,6 +6649,8 @@ export class Daemon {
             }
             const e = this.entry(msg.info, msg.lastSeq);
             e.spec = msg.spec;
+            // w7160 (the w7163 review, P2): when this worker was first placed in its sandbox, the move rescue's anchor.
+            notePlacement(appDirOfConfig(this.cfg), id, msg.spec.sandbox);
             // The vault's secrets for this run (docs/vault.md): this daemon's log redacts them by value too.
             // Whatever they are called (w1688): the spec's secretEnv names what the vault gave, SECRET_ENV the rest.
             this.learnSecrets(msg.spec.env, msg.spec.secretEnv);

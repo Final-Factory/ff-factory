@@ -14,6 +14,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { ROOT, loadConfig, type VoiceConfig } from './config.ts';
 import { isWindows, must, run } from './proc.ts';
+import { PINNED_UV, type PinnedTarget } from './uvGhPin.ts';
 
 export const REQUIREMENTS = path.join(ROOT, 'server', 'voice', 'requirements.txt');
 export const TTS_REQUIREMENTS = path.join(ROOT, 'server', 'voice', 'requirements-tts.txt');
@@ -132,28 +133,59 @@ export function setupRunning(v: VoiceConfig): boolean {
   }
 }
 
-async function findUv(v: VoiceConfig, log: (s: string) => void): Promise<string> {
+/**
+ * The tar that unpacks uv: on Windows System32's bsdtar (ships with Windows 10+, reads zips) named by its path, as
+ * server/agentUvGh.ts does, never the PATH's tar: with Git for Windows' tools first on the PATH that is GNU tar, which
+ * reads "F:\..." as a remote host and fails ("Cannot connect to F: resolve failed", w7153 on BEAST).
+ */
+export function uvTar(platform: NodeJS.Platform = process.platform, env: NodeJS.ProcessEnv = process.env): string {
+  return platform === 'win32' ? path.win32.join(env.SystemRoot ?? 'C:\\Windows', 'System32', 'tar.exe') : 'tar';
+}
+
+/** What findUv needs from outside, for its tests. */
+export type FindUvDeps = { run?: typeof run; fetch?: typeof fetch; extract?: (archive: string, dir: string) => Promise<void>; platform?: NodeJS.Platform; arch?: string };
+
+/**
+ * The uv the voice setup runs: voice.uvPath when set, else FF Factory's pinned uv (server/uvGhPin.ts PINNED_UV, w7004) in
+ * <toolsDir>/uv, downloaded from its release and checked against its SHA-256 when missing or on another version. Never
+ * the PATH's uv or uv's latest release, which drift from the pin the installer keeps everywhere else.
+ */
+export async function findUv(v: Pick<VoiceConfig, 'uvPath' | 'toolsDir'>, log: (s: string) => void, d: FindUvDeps = {}): Promise<string> {
   if (v.uvPath) return v.uvPath;
-  if ((await run('uv', ['--version'])).code === 0) return 'uv';
-  const local = path.join(v.toolsDir, 'uv', isWindows ? 'uv.exe' : 'uv');
-  if (fs.existsSync(local)) return local;
-  // No uv on this machine: fetch the standalone binary (a zip / tarball from uv's GitHub releases).
-  const asset = isWindows
-    ? 'uv-x86_64-pc-windows-msvc.zip'
-    : process.platform === 'darwin'
-      ? `uv-${process.arch === 'arm64' ? 'aarch64' : 'x86_64'}-apple-darwin.tar.gz`
-      : 'uv-x86_64-unknown-linux-gnu.tar.gz';
-  log(`downloading uv (${asset})`);
-  const res = await fetch(`https://github.com/astral-sh/uv/releases/latest/download/${asset}`);
+  const runIt = d.run ?? run;
+  const platform = d.platform ?? process.platform;
+  const win = platform === 'win32';
+  const local = path.join(v.toolsDir, 'uv', win ? 'uv.exe' : 'uv');
+  if (fs.existsSync(local)) {
+    // A copy that cannot even start (a cut-off or corrupt uv.exe: spawn UNKNOWN) is replaced like one on another version.
+    let said: string | undefined;
+    try {
+      said = /^uv (\S+)/.exec((await runIt(local, ['--version'])).stdout.trim())?.[1];
+    } catch {
+      said = undefined;
+    }
+    if (said === PINNED_UV.version) return local;
+    log(`uv in ${path.dirname(local)} is ${said ?? 'not runnable'}, not the pinned ${PINNED_UV.version}: replacing it`);
+  }
+  const target = `${platform}-${d.arch ?? process.arch}` as PinnedTarget;
+  const asset = PINNED_UV.assets[target];
+  if (!asset) throw new Error(`no pinned uv for ${target}`);
+  log(`downloading the pinned uv ${PINNED_UV.version} (${asset.file})`);
+  const res = await (d.fetch ?? fetch)(`${PINNED_UV.base}/${asset.file}`);
   if (!res.ok) throw new Error(`uv download failed: ${res.status}`);
+  const bytes = Buffer.from(await res.arrayBuffer());
+  const got = crypto.createHash('sha256').update(bytes).digest('hex');
+  if (got !== asset.sha256) throw new Error(`uv download ${asset.file}: SHA-256 ${got}, not the pinned ${asset.sha256}`);
   const dir = path.dirname(local);
   fs.mkdirSync(dir, { recursive: true });
-  const archive = path.join(dir, asset);
-  fs.writeFileSync(archive, Buffer.from(await res.arrayBuffer()));
-  // bsdtar ships with Windows 10+ and reads zips too.
-  await must('tar', ['-xf', archive, '-C', dir, ...(isWindows ? [] : ['--strip-components=1'])]);
-  fs.rmSync(archive, { force: true });
-  if (!fs.existsSync(local)) throw new Error(`uv not found in ${asset}`);
+  const archive = path.join(dir, asset.file);
+  fs.writeFileSync(archive, bytes);
+  try {
+    await (d.extract ?? ((a: string, to: string) => must(uvTar(platform), ['-xf', a, '-C', to, ...(win ? [] : ['--strip-components=1'])]).then(() => undefined)))(archive, dir);
+  } finally {
+    fs.rmSync(archive, { force: true });
+  }
+  if (!fs.existsSync(local)) throw new Error(`uv not found in ${asset.file}`);
   return local;
 }
 
