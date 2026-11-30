@@ -283,7 +283,7 @@ test('w7004 step 5: every claude the daemon picks for its agents (Medium, the Lo
   assert.ok(src.includes('this.probes.usage(this.agentClaude())'), 'the usage probe');
   assert.ok(src.includes("run(agentClaude(this.agentClaude()), ['--version']") && src.includes('claude: this.agentClaude(), agentPython: this.agentPythonDir() ?? null })'), 'the hello and baseline probes');
   assert.ok(src.includes("const off = this.cfg.pinnedClaude === 'off';"), 'the emergency switch');
-  assert.ok(src.includes('...NO_CLAUDE_UPDATES, ...lowVars'), "every agent's env");
+  assert.ok(src.includes('...NO_CLAUDE_UPDATES, ...(claudeExecutable ? { [AGENT_CLAUDE_ENV]: claudeExecutable } : {}), ...lowVars'), "every agent's env: no claude updates, and the claude it runs for ff-pr (w7004 step 7)");
 });
 
 test("w7004 step 6 (w7110 review): the baseline's agentPython line uses the daemon's decision, never checking the stamp again", () => {

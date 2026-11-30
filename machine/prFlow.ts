@@ -21,6 +21,7 @@ import { slotWriteRefusal } from './ffuSlots.ts';
 import { awayLabels, awayLabelsOf, awayNote, failedNote, mergeRunners, nextRunnerPage, runnerListPaths, settleJobs, type Leg, type Runner as GhRunner } from './awayRunners.ts';
 import { noPrCi } from './ciPaths.ts';
 import { fontAtlasNoise, mayBeDynamicFont } from '../server/editorNoise.ts';
+import { pinnedClaude } from './baseline.ts';
 import { STALE_EVIDENCE, evidenceArgs, evidenceGated, evidencePython, evidenceRefusal, evidenceVerdict, findLocalPrEvidence, noScriptRefusal, updateLocalPlugin } from './evidenceGate.ts';
 import { isMainModule } from './isMain.ts';
 
@@ -650,10 +651,18 @@ export const realPrDeps: PrDeps = {
   write: (s) => void process.stdout.write(s),
   sleep: (ms) => void Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms),
   evidenceScript: () => findLocalPrEvidence(),
-  updatePlugin: () => updateLocalPlugin(),
+  updatePlugin: () => updateLocalPlugin(process.env, process.platform, pluginClaude(process.env)),
   env: process.env,
   cwd: process.cwd(),
 };
+
+/**
+ * w7004 step 7: the claude ff-pr's plugin update runs: the one the daemon's agents run (FF_AGENT_CLAUDE, which the daemon sets
+ * from its own choice, so daemon.json pinnedClaude 'off' reaches here), else the pinned one, else undefined (the PATH's).
+ */
+export function pluginClaude(env: NodeJS.ProcessEnv, pinned: () => string | undefined = () => pinnedClaude()): string | undefined {
+  return env.FF_AGENT_CLAUDE || pinned();
+}
 
 /** Write the ff-pr shims (sh for Git Bash and macOS/Linux, .cmd for PowerShell) into the agents' bin folder. */
 export function installPrShim(bin: string, node = process.execPath, nodeArgs = process.execArgv.filter((a) => /strip-types|transform-types/.test(a)), script = import.meta.filename): void {
