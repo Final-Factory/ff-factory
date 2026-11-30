@@ -334,7 +334,7 @@ function literalPathspecs(args: string[], env: Env): boolean {
  * The listing's environment: the scan's, with literal pathspecs off, so `:/` and `:(literal)` keep their meaning, and no lazy
  * fetch (w7291): in a partial clone with a sparse index the listing expands the index and reads the trees outside the cone,
  * fetching a missing one from the promisor remote; the listing gets none of the call's overrides, so it fetches nothing
- * (server/safeGitLazyList.test.ts). The listing then fails as a failed fetch made it fail before (git 2.56.1 on Windows
+ * (server/safeGitLazyList.test.ts). The listing then fails as a failed fetch made it fail before (git 2.56.1 on Windows and Linux
  * crashes, and gitlinkCovered refuses the call). A `--filter=blob:none` clone keeps its trees, so its listing reads no missing
  * object.
  */
