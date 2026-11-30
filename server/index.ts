@@ -2603,7 +2603,7 @@ const server = http.createServer(async (req, res) => {
     if (isMachineLinkPath(url.pathname)) {
       const v = checkMachineLink(req, machineLinkMode(cfg.machineLinkTailnet), `HTTP ${url.pathname.split('/').slice(0, 3).join('/')}`);
       if (v.refuse) {
-        machines.linkRefused(req, v.address, v.why ?? '');
+        if (!v.gone) machines.linkRefused(req, v.address, v.why ?? '');
         return send(res, 403, { error: 'the daemon link is tailnet-only' });
       }
     }
@@ -2844,7 +2844,7 @@ server.on('upgrade', (req, socket, head) => {
   if (linkVerdict?.refuse) {
     // The daemon link from the tailnet only (w5575), refused before its token opens anything; the token only names the
     // machine, so a refused real machine is logged and alerted, not taken for an offline one.
-    machines.linkRefused(req, linkVerdict.address, linkVerdict.why ?? '');
+    if (!linkVerdict.gone) machines.linkRefused(req, linkVerdict.address, linkVerdict.why ?? '');
     socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
     socket.destroy();
     return;
