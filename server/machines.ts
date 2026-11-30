@@ -1614,6 +1614,9 @@ export class MachineManager {
     if (!this.isOnline(id) || this.canLink(id)) return undefined;
     const rec = this.store.machines.get(id);
     if (!rec?.root) return `${id} is not a worker root install (its record names no root folder)`;
+    // w7159: a daemon's hello can come 15-20 s after it connects (it runs its probes first, machine/daemon.ts), and this held no
+    // hello at all yet: LothLaptop's machine_update 9 s after a reconnect was told its root.json was missing, while it was there.
+    if (!this.hellos.has(id)) return `${id}'s daemon has connected but not said hello yet; ask again in a minute`;
     const daemon = this.hellos.get(id)?.daemon;
     const file = (rec.platform === 'win32' ? path.win32 : path.posix).join(rec.root, 'root.json');
     return `${id}'s daemon${daemon ? ` (${daemon.slice(0, 9)})` : ''} is connected but did not offer updates over its link when it connected: its install record ${file} was missing or unreadable then (a reset drive takes it). A daemon from w1918 on puts it back from its spare copy (root-backup.json in its daemon folder) and offers them by itself; for an older one, put the file back and restart the daemon. Not sent over ssh: a connected daemon is updated over its link`;
