@@ -610,7 +610,17 @@ test('remote failures say the exit code, whether the timeout killed it, and both
 
 test('windows (real PowerShell): probe, unpack, npm ci, install into an app_dir, the daemon says hello as win32, stop, uninstall', { skip: !onWindowsCi && 'Windows CI only', timeout: 12 * 60_000 }, async (t) => {
   // A user folder with a non-ASCII name, as a Björn would have.
-  const home = tmpDir('ffwin-hömé-');
+  // w7197: each step's time, said in the log, so a slow run shows which step it was.
+  let mark = Date.now();
+  const took = (step: string) => {
+    t.diagnostic(`${step}: ${((Date.now() - mark) / 1000).toFixed(1)} s`);
+    mark = Date.now();
+  };
+  // w7197: on the runner's work drive (RUNNER_TEMP, D:), not the tests' temp folder on C:. npm ci writes about 6,200 files
+  // here, and on C: unpacking them took 45 of its 46 s (run 46366875041; zod alone 41 s), most of a 167 s run that put this
+  // file over its 180 s limit. On D: the same npm ci takes 8 s and the test 26-27 s (runs 46368514684, 46370036297). Off the
+  // system drive the install folder also gets the read fence's label, as on our machines' F: and V:. t.after removes it.
+  const home = process.env.RUNNER_TEMP ? fs.mkdtempSync(path.join(process.env.RUNNER_TEMP, 'ffwin-hömé-')) : tmpDir('ffwin-hömé-');
   const env = { USERPROFILE: home };
   // The daemon's folder elsewhere than %USERPROFILE%\.ff-factory (add_machine app_dir, e.g. D:\work\.ff-factory).
   const appDir = path.join(home, 'work drive', '.ff-factory');
@@ -635,6 +645,7 @@ test('windows (real PowerShell): probe, unpack, npm ci, install into an app_dir,
   assert.ok(p.git, 'git found');
   assert.equal(p.tar, true);
   assert.deepEqual(p.repos.map(real), [real(clone)]);
+  took('probe');
 
   // The bundle as scp leaves it (a file), unpacked and then deleted.
   const tgz = path.join(home, '.ff-factory-upload-1.tgz');
@@ -654,10 +665,16 @@ test('windows (real PowerShell): probe, unpack, npm ci, install into an app_dir,
     assert.match(lab, /Mandatory Label\\Medium Mandatory Level:\(OI\)\(CI\)\(NW\)/, lab);
   }
   assert.doesNotMatch(up.stdout, /read-back label .* not set/, up.stdout);
+  took('bundle and unpack');
 
-  const npm = await runPs(win.npmScript(p.node!, 'abc1234', appDir), { env, timeoutMs: 8 * 60_000 });
+  // w7197: npm's own timing log, so a slow step says which of npm's phases it was (the cache is warm: C:\\npm\\cache under
+  // the test's home too, run 46364033483).
+  const npmLogs = path.join(home, 'npm-logs');
+  const npm = await runPs(win.npmScript(p.node!, 'abc1234', appDir), { env: { ...env, npm_config_timing: 'true', npm_config_logs_dir: npmLogs }, timeoutMs: 8 * 60_000 });
+  npmTimes(t, npmLogs, path.join(appDir, 'app.new', 'node_modules'));
   assert.equal(npm.code, 0, npm.stderr || npm.stdout);
   assert.equal(fs.readFileSync(path.join(appDir, 'app.new', 'machine', 'VERSION'), 'utf8').trim(), 'abc1234');
+  took('npm ci');
 
   // A stand-in portal: the daemon must connect and say hello as a Windows machine.
   const wss = new WebSocketServer({ host: '127.0.0.1', port: 0, path: '/machine' });
@@ -674,16 +691,20 @@ test('windows (real PowerShell): probe, unpack, npm ci, install into an app_dir,
   assert.match(inst.stdout, /started=(True|False)/);
   assert.ok(fs.existsSync(path.join(appDir, 'app', 'machine', 'daemon.ts')), 'app.new became app');
   assert.ok(!fs.existsSync(path.join(home, '.ff-factory')), 'nothing went to the default folder');
+  took('install');
   assert.equal(execFileSync('powershell.exe', ['-NoProfile', '-Command', `(Get-ScheduledTask -TaskName '${win.TASK_NAME}').Principal.LogonType`], { encoding: 'utf8' }).trim(), 'Interactive');
   // The runner may have no desktop session (started=False), or one the task does not start in: then run the
   // supervisor as the task would.
   const within = <T,>(pr: Promise<T>, ms: number) => Promise.race([pr, new Promise<undefined>((r) => setTimeout(() => r(undefined), ms))]);
+  took('task check');
   let h = /started=True/.test(inst.stdout) ? await within(hello, 30_000) : undefined;
+  took(`hello from the task (${/started=\w+/.exec(inst.stdout)?.[0]}, ${h ? 'came' : 'none'})`);
   if (!h) {
     const sup = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', path.join(appDir, 'run-daemon.ps1')], { detached: true, stdio: 'ignore', windowsHide: true, env: withoutCoverage() });
     sup.unref();
     h = await within(hello, 90_000);
   }
+  took('hello from the supervisor run by hand');
   assert.ok(h, `no hello from the daemon; logs:\n${logs(appDir)}`);
   const info = h.info as { platform?: string; os?: string };
   assert.equal(info.platform, 'win32');
@@ -693,7 +714,34 @@ test('windows (real PowerShell): probe, unpack, npm ci, install into an app_dir,
   assert.equal(stop.code, 0, stop.stderr);
   const n = Number(/stopped=(\d+)/.exec(stop.stdout)?.[1]);
   assert.ok(n >= 2, `the supervisor and the daemon were stopped (${stop.stdout.trim()})`);
+  took('stop');
 });
+
+/** w7197: npm's slowest phases from its debug log, and how many files it wrote, as diagnostics. */
+function npmTimes(t: { diagnostic: (m: string) => void }, logsDir: string, modules: string) {
+  try {
+    const log = fs.readdirSync(logsDir).filter((f) => f.endsWith('-debug-0.log')).map((f) => fs.readFileSync(path.join(logsDir, f), 'utf8')).join('\n');
+    const phases = [...log.matchAll(/timing (\S+) Completed in (\d+)ms/g)].map((m) => [m[1], Number(m[2])] as const).sort((a, b) => b[1] - a[1]);
+    t.diagnostic(`npm phases: ${phases.slice(0, 8).map(([n, ms]) => `${n} ${(ms / 1000).toFixed(1)} s`).join(', ') || '(none logged)'}`);
+  } catch (e) {
+    t.diagnostic(`npm phases: no log (${(e as Error).message})`);
+  }
+  let files = 0;
+  let bytes = 0;
+  const walk = (d: string) => {
+    for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+      if (e.isDirectory()) walk(path.join(d, e.name));
+      else {
+        files++;
+        bytes += fs.statSync(path.join(d, e.name)).size;
+      }
+    }
+  };
+  try {
+    walk(modules);
+  } catch {}
+  t.diagnostic(`npm wrote ${files} files, ${Math.round(bytes / 1e6)} MB, into ${modules}`);
+}
 
 function logs(appDir: string) {
   const dir = path.join(appDir, 'logs');
