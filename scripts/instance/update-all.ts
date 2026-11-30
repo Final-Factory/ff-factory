@@ -324,13 +324,16 @@ export async function tick(l: InstanceList, state: State, d: Deps, o: { dryRun?:
       // Answering is not enough to end an ALERT: a task left Disabled (a daemon whose Enable was refused in a start that
       // threw) does not start again after a reboot. Warn only: the updater does not enable a task it did not just roll.
       let off: string[] = [];
+      let unread = '';
       try {
         off = d.disabled(i);
-      } catch {
-        /* unknown: judged by the portal alone */
+      } catch (e) {
+        // Unknown (PowerShell failed): an ALERT stays until a good read shows every task enabled (w7285).
+        unread = (e as Error).message;
+        d.log(`${i.name}: its tasks' state could not be read (${unread})${state.alerts?.[i.name] ? '; its ALERT is kept' : ''}`);
       }
       if (off.length) alert(state, i.name, `its portal answers on ${cur}, but its task(s) ${off.join(', ')} are Disabled: they will not start it after a reboot, and it is not rolled while they are; enable them`, d);
-      else clearAlert(state, i.name, `answers again on ${cur}`, d);
+      else if (!unread) clearAlert(state, i.name, `answers again on ${cur}`, d);
     }
     if (sameCommit(cur, short)) continue;
     if (!cur) {
@@ -564,7 +567,7 @@ export async function heal(i: Resolved, m: RollMarker, state: State, l: Instance
   // A roll that died in its rollback had found the target failing: its failure is written only once the rollback ends.
   const leadBack = !!lead && sameCommit(lead, m.from.slice(0, 12)) && !sameCommit(lead, m.to.slice(0, 12));
   const forLeadOnly = leadBack && m.step !== 'rollback' && !state.failed[m.to] && m.attempts < HEAL_REVERT_AT;
-  const goBack = m.step === 'rollback' ? `it was putting ${m.from.slice(0, 9)} back when it died (${m.to.slice(0, 9)} had failed)` : state.failed[m.to] ? `${m.to.slice(0, 9)} failed on this computer since` : leadBack ? `the lead is back on ${lead}` : '';
+  const goBack = m.step === 'rollback' ? `it was putting ${m.from.slice(0, 9)} back when it died (${m.leadOnly ? 'the lead had gone back to it' : `${m.to.slice(0, 9)} had failed`})` : state.failed[m.to] ? `${m.to.slice(0, 9)} failed on this computer since` : leadBack ? `the lead is back on ${lead}` : '';
   if (m.attempts >= HEAL_GIVE_UP_AT) {
     // The roll and every heal died: do not try again; bring the tasks back and tell a person.
     let start = '';
@@ -574,7 +577,10 @@ export async function heal(i: Resolved, m: RollMarker, state: State, l: Instance
       start = (e as Error).message;
     }
     const note = `the roll ${desc} and its heals died ${m.attempts - 1} times; its task(s) ${start ? `could NOT be started (${start})` : 'enabled and started'} on whatever its checkout holds`;
-    const r: RollResult = { ok: false, note, down: true, targetFailed: true };
+    // Its start can bring the portal up: the ALERT says which (w7285). A lead-only go-back marks nothing failed.
+    const on = await d.health(`http://127.0.0.1:${i.port}`).catch(() => undefined);
+    const r: RollResult = { ok: false, note: on ? `${note}; it answers on ${on}` : note, down: !on, targetFailed: !m.leadOnly };
+    if (on) alert(state, i.name, `${r.note}: the updater gave up on this roll; a person should check it`, d);
     finishRoll(i, m.from, m.to, r, state, d);
     return r;
   }
@@ -585,7 +591,7 @@ export async function heal(i: Resolved, m: RollMarker, state: State, l: Instance
     ? await revert(i, m.from, m.to, goBack || `the roll ${desc} was interrupted, and so was its heal`, l, d, mark)
     : await roll(i, m.from, m.to, l, d, mark, { resume: true });
   // Gone back only because the lead did: the target did not fail here, so it stays eligible.
-  if (forLeadOnly) r.targetFailed = false;
+  if (forLeadOnly || m.leadOnly) r.targetFailed = false;
   finishRoll(i, m.from, m.to, r, state, d);
   return r;
 }

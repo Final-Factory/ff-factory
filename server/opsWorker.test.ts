@@ -599,6 +599,48 @@ test('w1133: a send in its person\'s turn is a new job in a fresh conversation w
   ops.close();
 });
 
+test('w7289: diagnose opens a read-only diagnosis job in a harness turn, headed with the read-only rule; the person\'s own turn lifts it', async () => {
+  const { ops, st, store, settle, newJobLines } = freshJobRig();
+  const loth = orch('lo', LOTH);
+  const texts = () => store.readTranscript(OPS_ID, 200).map((e) => String((e as { text?: unknown }).text ?? ''));
+  const headed = () => texts().filter((t) => t.startsWith('[read-only diagnosis job (w7289)]')).length;
+  // A harness turn (a check-in, a [dispatch], a relayed report): a plain send still cannot open a job...
+  st.personTurn = false;
+  assert.throws(() => ops.send(loth, 'read BEAST crash records'), /needs a turn Lothsahn started/);
+  // ...but a read-only diagnosis can, with no words and no card.
+  assert.throws(() => ops.send(loth, 'x', false, [], false, true, undefined, true), /diagnose opens a new read-only diagnosis job/);
+  assert.match(ops.send(loth, 'read BEAST crash records', false, [], false, false, undefined, true), /new job of Lothsahn's/);
+  await settle();
+  assert.equal(newJobLines(), 1);
+  assert.equal(headed(), 1);
+  assert.ok(texts().some((t) => t.includes('C: on Windows included') && t.includes('Change nothing anywhere') && t.includes('read BEAST crash records')));
+  // A harness follow-up in the read-only job carries the header too.
+  ops.send(loth, 'also the power plan');
+  await settle();
+  assert.equal(headed(), 2);
+  // Past the first hour a second diagnosis opens a new job, where a plain harness follow-up is refused.
+  st.clock += OPS_LIMITS.harnessFollowUpMs + 1;
+  assert.throws(() => ops.send(loth, 'late check-in'), /first 60 minutes/);
+  assert.match(ops.send(loth, 'read the event log again', false, [], false, false, undefined, true), /new job of Lothsahn's/);
+  await settle();
+  assert.equal(newJobLines(), 2);
+  assert.equal(headed(), 3);
+  // The person's own follow-up lifts the limit: no header on it or after it.
+  st.personTurn = true;
+  ops.send(loth, 'go ahead and fix it', false, [], false, true);
+  await settle();
+  st.personTurn = false;
+  ops.send(loth, 'harness follow-up after the person spoke');
+  await settle();
+  assert.equal(headed(), 3);
+  // In the person's own turn, diagnose is an ordinary new job with no header (their words are the job).
+  st.personTurn = true;
+  ops.send(loth, 'diagnose in person turn', false, [], false, false, undefined, true);
+  await settle();
+  assert.equal(headed(), 3);
+  ops.close();
+});
+
 test('w5508: a harness-turn follow-up is accepted at 59 minutes and refused at 61; a person-turn follow_up still works', async () => {
   const { ops, st, settle } = freshJobRig();
   const loth = orch('lo', LOTH);
