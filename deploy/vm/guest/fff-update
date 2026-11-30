@@ -132,7 +132,7 @@ prepare() {
   t=$(date +%s)
   own_app
   ensure_repo
-  git_root -C "$REPO" fetch --prune --quiet origin >&2 || die "git fetch of $FFF_REPO_URL failed"
+  fetch_repo
   sha=$(git_root -C "$REPO" rev-parse --verify --quiet "$ref^{commit}") || die "no commit $ref in $FFF_REPO_URL"
   # A commit an automatic deploy names (w1634) is only ever one already merged into the branch.
   if [ "$on_branch" = --on-branch ] && ! git_root -C "$REPO" merge-base --is-ancestor "$sha" "origin/$FFF_BRANCH"; then
