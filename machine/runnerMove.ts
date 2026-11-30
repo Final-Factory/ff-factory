@@ -13,7 +13,7 @@
 //   started again, and, once the new listener has stayed up, the one Startup file named after the task is pointed at the
 //   new folder, the original kept: the installers' task is a one-shot with no logon trigger, so that file is what starts the
 //   runner at logon, and left on the old folder a logon would start it there.
-// - Linux: its systemd user unit file (the original kept in <root>/tmp/runner-place/), daemon-reload; the old listener
+// - Linux: its systemd user unit file (the original kept in <root>/tmp-daemon/runner-place/, w7241), daemon-reload; the old listener
 //   ends with `systemctl --user stop` (run.sh stops it cleanly) unless a job runs under it, the unit is started again.
 // - macOS: its LaunchAgent plist (XML; the original kept), the job booted out (SIGTERM) unless a job runs under it, and
 //   bootstrapped again from the plist.
@@ -290,10 +290,52 @@ export interface MoveOpsInput {
  * temp folder (w6000), on the root's volume and outside every worker fence (not in lowIntegrity.ts WORKER_CHILDREN, so
  * Medium on Windows). Before, it was `<root>/tmp/runner-place`, which workers write: a rename keeps the folder's Low label
  * (BEAST's ffu-beast, 2026-11-30, every job at Low), and a Low worker could plant a file in the staged bin before the
- * rename, which the move would then start at Medium (review w7230). Kept originals and put-back copies stay in
- * `<root>/tmp/runner-place`: nothing starts them. Exported for tests.
+ * rename, which the move would then start at Medium (review w7230). w7241: the kept originals (unit files, plists, the
+ * Startup file, the exported task) are kept here too, so no worker can edit the copy a person restores by hand. Put-back
+ * copies (keepFailed) stay in `<root>/tmp/runner-place`: their registration files are deleted, nothing starts them, and
+ * the worker-root clean-up sees them there. Exported for tests.
  */
 export const stageDirOf = (workerRoot: string) => path.join(workerRoot, 'tmp-daemon', 'runner-place');
+
+/** w7241: the move's state file (runnerPlace.ts), in the daemon's own temp folder, which no worker writes. */
+export const placeStateFileOf = (workerRoot: string) => path.join(workerRoot, 'tmp-daemon', 'runner-place.json');
+
+/**
+ * w7241: reads and writes the move's state file. It was `<root>/tmp/runner-place.json` until w7241, which workers write:
+ * a resumed move could read a step a worker changed. When only that old file is there, it is read once, written to the
+ * new place and removed, so a move under way while the daemon updates carries on; one that does not parse is left where it
+ * is and read as no move (as before), and the next step written goes to the new place.
+ */
+export function placeStateStore<T>(workerRoot: string, log?: (line: string) => void) {
+  const file = placeStateFileOf(workerRoot);
+  const old = path.join(workerRoot, 'tmp', 'runner-place.json');
+  const parse = (f: string): T | undefined => {
+    try {
+      return JSON.parse(fs.readFileSync(f, 'utf8')) as T;
+    } catch {
+      return undefined;
+    }
+  };
+  const write = (s: T) => {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(`${file}.tmp`, JSON.stringify(s));
+    fs.renameSync(`${file}.tmp`, file);
+  };
+  return {
+    file,
+    read(): T | undefined {
+      if (fs.existsSync(file)) return parse(file);
+      if (!fs.existsSync(old)) return undefined;
+      const s = parse(old);
+      if (s === undefined) return undefined;
+      write(s);
+      fs.rmSync(old, { force: true });
+      log?.(`runner move: state file moved from ${old} to ${file} (w7241)`);
+      return s;
+    },
+    write,
+  };
+}
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -313,8 +355,10 @@ async function renameRetry(from: string, to: string) {
 
 /** The real operations on this machine. */
 export function moveOps(o: MoveOpsInput): MoveOps {
-  const keep = path.join(o.workerRoot, 'tmp', 'runner-place');
+  // w7241: originals kept where no worker writes (with the staged copy); put-back copies stay in <root>/tmp
+  const failedDir = path.join(o.workerRoot, 'tmp', 'runner-place');
   const stage = stageDirOf(o.workerRoot);
+  const keep = stage;
   const staged = (to: string) => path.join(stage, `${path.basename(to)}.copy`);
   const keepOrig = (file: string) => {
     fs.mkdirSync(keep, { recursive: true });
@@ -373,8 +417,8 @@ export function moveOps(o: MoveOpsInput): MoveOps {
     await fs.promises.rm(to, { recursive: true, force: true });
   };
   const keepFailed = async (to: string) => {
-    const k = path.join(keep, `${path.basename(to)}.failed-${Date.now()}`);
-    fs.mkdirSync(keep, { recursive: true });
+    const k = path.join(failedDir, `${path.basename(to)}.failed-${Date.now()}`);
+    fs.mkdirSync(failedDir, { recursive: true });
     await renameRetry(to, k);
     for (const f of REGISTRATION_FILES) fs.rmSync(path.join(k, f), { force: true });
     return k;
