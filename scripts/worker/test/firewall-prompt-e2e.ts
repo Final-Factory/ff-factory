@@ -1,0 +1,109 @@
+/**
+ * w6948: the slot and editor firewall rules narrowed to the tailnet and the home network keep Windows' "allow this app"
+ * prompt away, on a real Windows. Only on a throwaway GitHub-hosted runner (.github/workflows/firewall-prompt.yml): it
+ * turns the firewall and its notifications on, which a worker never does (firewall.ps1 never touches NotifyOnListen).
+ *
+ *   node scripts/worker/test/firewall-prompt-e2e.ts <scratch folder>
+ *
+ * It runs the real scripts/worker/firewall.ps1 with -GroupSuffix (test groups) for one slot pair and one stand-in Unity
+ * editor, after leaving an "allow access" prompt's rule (inbound, from any address, outside the groups) on slot1-1. Then one
+ * listening exe (TCP, TCP6 and UDP on every address) runs at slot1-0, slot1-1, the editor's path and a control path with no
+ * rule. Each line is PASS or FAIL (exit 1 on any FAIL):
+ * 1. every inbound slot and editor rule reads back as LocalSubnet plus the tailnet, the editor's outbound as Any;
+ * 2. the prompt's any-address rule on slot1-1 is gone;
+ * 3. the install's own unelevated check (agentNode.ts firewallCheckScript, as helperBaseline reads it) finds none missing or wide;
+ * 4. the control drew the prompt's signal (a new rule for its path, Security event 5031, or firewall event 2011), else the
+ *    runner cannot show a prompt and the run proves nothing;
+ * 5. the slots and the editor drew none: no new rule for their paths, no 5031, no 2011.
+ * Last, firewall.ps1 -Remove takes the test groups away.
+ * Leg 1 (hosted run 46232152201) measured the same with hand-made rules; this one makes them with firewall.ps1.
+ */
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { firewallCheckScript, parseFirewallCheck } from '../../../server/agentNode.ts';
+
+const scratch = process.argv[2];
+if (!scratch || process.platform !== 'win32') throw new Error('usage (Windows, elevated): node scripts/worker/test/firewall-prompt-e2e.ts <scratch folder>');
+fs.mkdirSync(scratch, { recursive: true });
+const SUFFIX = 'w6948 e2e';
+const firewall = path.join(import.meta.dirname, '..', 'firewall.ps1');
+const players = path.join(scratch, 'players');
+const slots = [0, 1].map((p) => path.join(players, `slot1-${p}`, 'player', 'finalfactory.exe'));
+const editor = path.join(scratch, 'Unity', 'Hub', 'Editor', '6000.3.0f1', 'Editor', 'Unity.exe');
+const control = path.join(players, 'slot9-0', 'player', 'finalfactory.exe');
+const LISTEN_S = 25;
+let failed = 0;
+const check = (ok: boolean, what: string, detail = '') => {
+  console.log(`${ok ? 'PASS' : 'FAIL'} ${what}${detail ? `: ${detail}` : ''}`);
+  if (!ok) failed++;
+};
+function ps(script: string, timeoutMs = 5 * 60_000): string {
+  const file = path.join(scratch, `step-${Date.now()}.ps1`);
+  fs.writeFileSync(file, `$ErrorActionPreference = 'Stop'\n${script}`);
+  const r = spawnSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', file], { encoding: 'utf8', timeout: timeoutMs });
+  if (r.status !== 0) throw new Error(`powershell exited ${r.status}: ${(r.stderr || r.stdout).trim().slice(-800)}`);
+  return r.stdout;
+}
+const q = (s: string) => `'${s.replace(/'/g, "''")}'`;
+
+console.log(ps(`
+Set-NetFirewallProfile -All -Enabled True -DefaultInboundAction Block -NotifyOnListen True
+auditpol /set /subcategory:"Filtering Platform Connection" /success:disable /failure:enable | Out-Null
+"profiles: $((Get-NetFirewallProfile | ForEach-Object { "$($_.Name) enabled=$($_.Enabled) notify=$($_.NotifyOnListen)" }) -join '; ')"
+$src = @'
+using System; using System.Net; using System.Net.Sockets; using System.Threading;
+public static class P { public static void Main(string[] a) {
+  var t = new TcpListener(IPAddress.Any, 0); t.Start();
+  var t6 = new TcpListener(IPAddress.IPv6Any, 0); t6.Start();
+  var u = new UdpClient(new IPEndPoint(IPAddress.Any, 0));
+  Console.WriteLine("listening tcp " + ((IPEndPoint)t.LocalEndpoint).Port + " udp " + ((IPEndPoint)u.Client.LocalEndPoint).Port);
+  Thread.Sleep(int.Parse(a[0]) * 1000); } }
+'@
+$exe = ${q(path.join(scratch, 'listener.exe'))}
+Add-Type -TypeDefinition $src -OutputAssembly $exe -OutputType ConsoleApplication
+foreach ($p in @(${[...slots, editor, control].map(q).join(', ')})) { New-Item -ItemType Directory -Force -Path (Split-Path -Parent $p) | Out-Null; Copy-Item $exe $p }
+# An "allow access" prompt's rule for slot1-1, as Windows leaves one: inbound, any address, outside the install's groups.
+New-NetFirewallRule -DisplayName 'finalfactory' -Direction Inbound -Program ${q(slots[1])} -Protocol TCP -Action Allow -Profile Any | Out-Null
+`));
+console.log(ps(`& ${q(firewall)} -Root ${q(players)} -Pairs 1 -UnityExe ${q(editor)} -GroupSuffix ${q(SUFFIX)}`).trim());
+
+const rulesOf = (exe: string) =>
+  ps(`@(Get-NetFirewallApplicationFilter -Program ${q(exe)} -ErrorAction SilentlyContinue | Get-NetFirewallRule -ErrorAction SilentlyContinue | ForEach-Object {
+  "$($_.Direction)|$($_.Action)|$((($_ | Get-NetFirewallAddressFilter).RemoteAddress | ForEach-Object { [string]$_ }) -join ',')|$($_.Group)|$($_.DisplayName)" })`)
+    .split(/\r?\n/)
+    .filter(Boolean);
+const HOME = ['100.64.0.0/255.192.0.0', 'LocalSubnet', 'fd7a:115c:a1e0::/48'].sort().join(',');
+const before = new Map([...slots, editor, control].map((e) => [e, rulesOf(e)]));
+for (const e of [...slots, editor]) {
+  const ours = before.get(e)!.filter((r) => r.split('|')[3].endsWith(SUFFIX));
+  const inbound = ours.filter((r) => r.startsWith('Inbound|'));
+  const outbound = ours.filter((r) => r.startsWith('Outbound|'));
+  check(inbound.length === (e === editor ? 2 : 1) && inbound.every((r) => r.split('|')[2].split(',').sort().join(',') === HOME), `1. ${path.basename(path.dirname(path.dirname(e)))} inbound from the tailnet and LocalSubnet`, inbound.join(' ; '));
+  if (e === editor) check(outbound.length === 2 && outbound.every((r) => r.split('|')[2] === 'Any'), '1. the editor\'s outbound from any address', outbound.join(' ; '));
+}
+check(!before.get(slots[1])!.some((r) => r.endsWith('|finalfactory')), "2. the prompt's any-address rule on slot1-1 is gone", before.get(slots[1])!.join(' ; '));
+const seen = parseFirewallCheck(ps(firewallCheckScript([...slots, editor], scratch, [], [...slots, editor])));
+check(!!seen && !seen.missing.length && !seen.wide.length, "3. the install's check finds none missing or wide", JSON.stringify(seen && { missing: seen.missing, wide: seen.wide, from: seen.from }));
+
+const out = ps(`
+$t0 = Get-Date
+$procs = foreach ($p in @(${[...slots, editor, control].map(q).join(', ')})) { Start-Process -FilePath $p -ArgumentList ${LISTEN_S} -PassThru -WindowStyle Hidden }
+$procs | Wait-Process -Timeout ${LISTEN_S + 30}
+Start-Sleep -Seconds 3
+foreach ($p in @(${[...slots, editor, control].map(q).join(', ')})) {
+  $sec = @(Get-WinEvent -FilterHashtable @{ LogName = 'Security'; Id = 5031; StartTime = $t0 } -ErrorAction SilentlyContinue | Where-Object { $_.Message -like "*$p*" }).Count
+  $fw = @(Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-Windows Firewall With Advanced Security/Firewall'; StartTime = $t0 } -ErrorAction SilentlyContinue | Where-Object { $_.Id -eq 2011 -and $_.Message -like "*$p*" }).Count
+  "events|$p|$sec|$fw"
+}`, 3 * 60_000);
+for (const e of [...slots, editor, control]) {
+  const [, , sec, fw] = out.split(/\r?\n/).find((l) => l.startsWith(`events|${e}|`))!.split('|');
+  const added = rulesOf(e).filter((r) => !before.get(e)!.includes(r));
+  const signals = added.length + Number(sec) + Number(fw);
+  const detail = `${added.length} new rule(s)${added.length ? ` (${added.join(' ; ')})` : ''}, Security 5031 ${sec}, firewall 2011 ${fw}`;
+  if (e === control) check(signals > 0, '4. the control (no rule) drew the prompt, so this runner shows one', detail);
+  else check(signals === 0, `5. ${e === editor ? 'the editor' : path.basename(path.dirname(path.dirname(e)))} drew no prompt`, detail);
+}
+console.log(ps(`& ${q(firewall)} -Root ${q(players)} -Pairs 1 -GroupSuffix ${q(SUFFIX)} -Remove`).trim());
+console.log(failed ? `${failed} FAIL` : 'all PASS');
+process.exit(failed ? 1 : 0);

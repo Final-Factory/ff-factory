@@ -122,7 +122,8 @@ const runnerName = (root: string) => flatLower(root).split('/').pop() ?? root;
  */
 export function runnerRestartScript(root: string): string {
   const win = root.replace(/\//g, '\\').replace(/\\+$/, '');
-  if (!/^[a-z]:\\/i.test(win) || /['\r\n]/.test(win)) throw new Error(`${root} is not a runner folder to start`);
+  // a whitelist, not a quote check (w6163's review): PowerShell ends a single-quoted string at U+2018..U+201B as well as at '
+  if (!/^[a-z]:\\[A-Za-z0-9 _.\\-]+$/i.test(win)) throw new Error(`${root} is not a runner folder to start`);
   return [
     `$root = '${win}'`,
     `$re = [regex]::Escape($root) + '(?![\\w.-])'`,
@@ -191,7 +192,7 @@ export class MachineGuard {
   }
 
   /** Why a new agent or editor in a sandbox must wait (the drive is gone or growing, disk space is low), or undefined. */
-  blockReason(kind: 'editor' | 'agent', o: { diskCleanup?: boolean } = {}): string | undefined {
+  blockReason(kind: 'editor' | 'agent', o: { diskCleanup?: boolean; commit?: string } = {}): string | undefined {
     if (this.growing) return `the Dev Drive is being grown to ${this.growing} GB (detached for a minute or two, w1918); try again in a few minutes`;
     return this.monitor.blockReason(kind, o);
   }

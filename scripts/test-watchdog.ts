@@ -38,19 +38,50 @@ export function descendants(procs: Proc[], root: number): Proc[] {
   return out;
 }
 
-/** Each test file still running, and under it its tests still running; a file with none has a process that does not exit. */
-export function inflightLines(tests: InflightTest[], now: number): string[] {
+/** A test file's own entry: node names it by the path it was given (relative on CI), its `file` is the absolute path. */
+export function isFileEntry(t: InflightTest): boolean {
+  if (t.file === undefined) return true;
+  if (t.nesting !== 0) return false;
+  const slash = (s: string) => s.replace(/\\/g, '/');
+  return t.name === t.file || slash(t.file).endsWith(`/${slash(t.name)}`);
+}
+
+/** Whether a process's command line runs this test file: one of its words is the file's path, as given or absolute. */
+export function runsFile(cmd: string, f: InflightTest): boolean {
+  const slash = (s: string) => s.replace(/\\/g, '/');
+  const want = [f.name, f.file].filter((s): s is string => !!s).map(slash);
+  return cmd.split(/\s+/).some((w) => want.includes(slash(w.replace(/^["']|["']$/g, ''))));
+}
+
+/**
+ * Each test file still running, and under it its tests still running; a file with none has a process that does not exit.
+ * With `live` (the processes under the run were listed), a file whose process has ended is no longer running: node reports
+ * each file's results only after every file before it in its sorted list, so a long file holds the ones after it as
+ * "running" (w7031: run 46284224327 listed 1214 tests, and one file, server/supervisorWin.test.ts, was running). Those are
+ * counted on one line, after the files that run.
+ */
+export function inflightLines(tests: InflightTest[], now: number, live?: (f: InflightTest) => boolean): string[] {
   if (!tests.length) return ['no test is running (the runner itself, or a test file that never started, holds the run)'];
   const age = (t: InflightTest) => `running for ${Math.round((now - t.since) / 1000)} s`;
-  const files = tests.filter((t) => t.file === undefined || t.name === t.file).sort((a, b) => a.since - b.since);
+  const files = tests.filter(isFileEntry).sort((a, b) => a.since - b.since);
+  const fileOf = (t: InflightTest) => files.find((f) => f.file === t.file);
   const inside = tests.filter((t) => !files.includes(t)).sort((a, b) => a.since - b.since);
+  const ended = live ? files.filter((f) => !live(f)) : [];
   const out: string[] = [];
-  for (const f of files) {
-    const mine = inside.filter((t) => t.file === f.name);
-    out.push(`${f.name}: ${age(f)}${mine.length ? '' : '; its tests are done and its process has not exited (an open handle: a socket, a timer, a child process)'}`);
+  for (const f of files.filter((f) => !ended.includes(f))) {
+    const mine = inside.filter((t) => fileOf(t) === f);
+    const note = live ? ' (its process is running)' : '';
+    out.push(`${f.name}: ${age(f)}${note}${mine.length ? '' : '; its tests are done and its process has not exited (an open handle: a socket, a timer, a child process)'}`);
     for (const t of mine) out.push(`  ${'  '.repeat(t.nesting)}${t.name}: ${age(t)}`);
   }
-  for (const t of inside.filter((t) => !files.some((f) => f.name === t.file))) out.push(`${t.name}${t.file ? ` (${t.file})` : ''}: ${age(t)}`);
+  if (live && !out.length) out.push('no test file has a process left (the runner itself holds the run)');
+  if (ended.length) {
+    const held = inside.filter((t) => ended.includes(fileOf(t)!)).length;
+    out.push(
+      `${ended.length} more file(s) and ${held} test(s) in them are listed as running but their processes have ended: node reports a file's results only after the files before it, so they wait behind the ones above (w7031)`,
+    );
+  }
+  for (const t of inside.filter((t) => !fileOf(t))) out.push(`${t.name}${t.file ? ` (${t.file})` : ''}: ${age(t)}`);
   return out;
 }
 
@@ -92,7 +123,9 @@ async function main(argv: string[]) {
     console.error('usage: node scripts/test-watchdog.ts --minutes <n> -- <command> [args...]');
     return 2;
   }
-  const inflight = process.env.FF_TEST_INFLIGHT || path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'ff-inflight-')), 'inflight.json');
+  // w6476: a folder made here for the reporter's file goes when the run ends (one was left in the temp folder per run).
+  const own = process.env.FF_TEST_INFLIGHT ? undefined : fs.mkdtempSync(path.join(os.tmpdir(), 'ff-inflight-'));
+  const inflight = process.env.FF_TEST_INFLIGHT || path.join(own!, 'inflight.json');
   const started = Date.now();
   // Its own process group on a Mac or Linux, so the whole tree can be ended; Windows ends a tree by its parent links.
   const child = spawn(cmd[0], cmd.slice(1), { stdio: 'inherit', env: { ...process.env, FF_TEST_INFLIGHT: inflight }, detached: process.platform !== 'win32' });
@@ -100,12 +133,17 @@ async function main(argv: string[]) {
   const timer = setTimeout(() => {
     hung = true;
     const now = Date.now();
-    const lines = [`WATCHDOG: the run is still going after ${Math.round((now - started) / 60_000)} min (deadline ${minutes} min). Tests still running:`, ...inflightLines(readInflight(inflight), now).map((l) => `  ${l}`)];
+    let procs: Proc[] | undefined;
+    let noList = '';
     try {
-      lines.push('Processes under it:', ...descendants(listProcs(), child.pid!).map((p) => `  ${p.pid} (parent ${p.ppid}) ${p.cmd.slice(0, 400)}`));
+      procs = descendants(listProcs(), child.pid!);
     } catch (e) {
-      lines.push(`(no process list: ${(e as Error).message})`);
+      noList = `(no process list: ${(e as Error).message})`;
     }
+    const live = procs && ((f: InflightTest) => procs.some((p) => runsFile(p.cmd, f)));
+    const lines = [`WATCHDOG: the run is still going after ${Math.round((now - started) / 60_000)} min (deadline ${minutes} min). Tests still running:`, ...inflightLines(readInflight(inflight), now, live).map((l) => `  ${l}`)];
+    if (procs) lines.push('Processes under it:', ...procs.map((p) => `  ${p.pid} (parent ${p.ppid}) ${p.cmd.length > 400 ? `${p.cmd.slice(0, 200)} … ${p.cmd.slice(-200)}` : p.cmd}`));
+    else lines.push(noList);
     console.error(lines.join('\n'));
     if (process.env.GITHUB_ACTIONS) console.log(`::error title=Test run hung::${lines.slice(0, 12).join('%0A')}`);
     endTree(child.pid!);
@@ -118,6 +156,7 @@ async function main(argv: string[]) {
     child.on('exit', (c, sig) => resolve(c ?? (sig ? 128 : 1)));
   });
   clearTimeout(timer);
+  if (own) fs.rmSync(own, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   return hung ? 124 : code;
 }
 

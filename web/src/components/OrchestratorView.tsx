@@ -3,10 +3,11 @@ import type { SessionInfo } from '../../../shared/types';
 import { api } from '../api';
 import { attempt, openSession, reloadTranscript, toast, useStore } from '../store';
 import { Composer } from './Composer';
+import { IdLinksOn } from './IdLink';
 import { PeopleMessages } from './PeopleMessages';
 import { ModeSelect } from './SessionView';
 import { Transcript } from './Transcript';
-import { AttentionButton, DrawerButton } from './ShellButtons';
+import { AttentionButton, DrawerButton, WaitingButton } from './ShellButtons';
 import { Confirm, Icon, Menu, ModelChip, StateText } from './ui';
 import { chatOwner, contextGlance, fmtCost, fmtRelative, sessionLabel, sessionTone, useNow } from '../util';
 import { accountOf } from './SystemMeters';
@@ -82,16 +83,18 @@ export const OrchestratorView = memo(function OrchestratorView({ session, compac
           {ctxChip}
           {!compact && <AttentionButton />}
         </header>
-        <Transcript
-          session={session}
-          size={compact ? 'normal' : 'large'}
-          readOnlyFor={owner.displayName}
-          empty={
-            <div className="panel-empty">
-              <p>{owner.displayName} has not written to their orchestrator yet.</p>
-            </div>
-          }
-        />
+        <IdLinksOn.Provider value>
+          <Transcript
+            session={session}
+            size={compact ? 'normal' : 'large'}
+            readOnlyFor={owner.displayName}
+            empty={
+              <div className="panel-empty">
+                <p>{owner.displayName} has not written to their orchestrator yet.</p>
+              </div>
+            }
+          />
+        </IdLinksOn.Provider>
         <p className="orch-readonly-note" data-testid="read-only-note">
           {owner.displayName}’s conversation · only {owner.displayName} writes here
         </p>
@@ -133,6 +136,7 @@ export const OrchestratorView = memo(function OrchestratorView({ session, compac
         <ModelChip session={session} />
         {ctxChip}
         <TimersButton sessionId={session.id} />
+        {!compact && <WaitingButton />}
         {!compact && <AttentionButton />}
         <Menu label="Conversation options" className="orch-menu">
           {(close) => (
@@ -185,7 +189,10 @@ export const OrchestratorView = memo(function OrchestratorView({ session, compac
           )}
         </Menu>
       </header>
-      <Transcript session={session} size={compact ? 'normal' : 'large'} empty={empty} interactive />
+      {/* The ids its messages name open their page in the right panel (w6216, ./IdLink.tsx). */}
+      <IdLinksOn.Provider value>
+        <Transcript session={session} size={compact ? 'normal' : 'large'} empty={empty} interactive />
+      </IdLinksOn.Provider>
       <div className="orch-composer-wrap">
         {/* Messages from other people, unread until cleared here (w1546): right over the box, where you look to write. */}
         <PeopleMessages session={session} />

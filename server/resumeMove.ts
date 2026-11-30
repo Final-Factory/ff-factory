@@ -19,7 +19,7 @@
  * computer that could take it has room (shared/workState.ts).
  */
 import type { WorkPriority } from '../shared/types.ts';
-import { forPriority, holdReason, lowestPriority, pickComputer, placeId, type Computer, type FirstKind, type NeedKind, type PlacementPrefs } from './placement.ts';
+import { forPriority, forWork, holdReason, lowestPriority, pickComputer, placeId, type Computer, type FirstKind, type NeedKind, type PlacementPrefs } from './placement.ts';
 
 /**
  * How long a resume waits for room on its own computer before it moves (a judgment): long enough that a turn ending there
@@ -180,7 +180,8 @@ export function moveDecision(f: MoveFacts): MoveDecision {
   }
   const candidates = f.places.filter((p) => p.id !== here && !unfit.has(p.id));
   const first = f.requests.map((r) => r.first).find(Boolean) ?? false;
-  const prefs = forPriority(f.prefs, priority);
+  // w6876: a hold that lets one of its requests through (holdReason above) does not keep pickComputer off it either.
+  const prefs = forWork(forPriority(f.prefs, priority), ids);
   // w4738: UI-heavy work does not move to a computer with one Unity slot (biscuit) while another fits: w4488's stills leg went
   // there at 15:34Z on 2026-11-17. Off an away computer (w2544) it may, when nothing else has room.
   const ui = kind === 'game' && f.requests.some((r) => r.ui);
@@ -301,12 +302,19 @@ export class MoveGuard {
 
   /** `what` says what was refused (w5976: a move's fresh session that did not start there); a daemon's cap refusal by default. */
   noteRefusal(machine: string, why: string, now: number, what?: string) {
+    // w6047 (the w6056 review): a cap refusal never turns a standing "did not start there" into one a start clears early.
+    const had = this.refused.get(machine);
+    if (!what && had?.what && now - had.at < REFUSED_FOR_MS) return;
     this.refused.set(machine, { at: now, why, ...(what ? { what } : {}) });
   }
 
-  /** A start on `machine` went through: its daemon's count has room again, so it is a move target again. */
+  /**
+   * A start on `machine` went through: its daemon's count has room again, so a cap refusal (w5942) there is over. A moved
+   * session that did not start there (w5976, `what` set) is not a cap count and stays no target for REFUSED_FOR_MS: any other
+   * start on that computer cleared it before (the w5995 review), so the same failing move start was tried again (w6047).
+   */
   startedOn(machine: string) {
-    this.refused.delete(machine);
+    if (!this.refused.get(machine)?.what) this.refused.delete(machine);
   }
 
   /** The computers no room move may go to now, with why (MoveFacts.held). */

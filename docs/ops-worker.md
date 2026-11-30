@@ -75,14 +75,21 @@ To update a machine's worker install, it runs the update there (w613, [worker-in
 daemon; and says what changed and what the portal sees:
 
 ```bash
-ssh m5 'bash -c "$(curl -fsSL https://raw.githubusercontent.com/Final-Factory/ff-factory/<commit>/scripts/worker/install.sh)" -- --update --ref <commit> --root /Users/Shared/ffw'
-ssh beast 'powershell -NoProfile -ExecutionPolicy Bypass -Command "& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Final-Factory/ff-factory/<commit>/scripts/worker/install.ps1))) -Update -Ref <commit> -Root C:\ffw"'
+ssh m5 'bash -c "$(curl -fsSL https://raw.githubusercontent.com/Final-Factory/ff-factory/<commit>/scripts/worker/install.sh)" -- --update --ref <commit> --root /Users/Shared/ffw --machine-config warn'
+ssh beast 'powershell -NoProfile -ExecutionPolicy Bypass -Command "& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Final-Factory/ff-factory/<commit>/scripts/worker/install.ps1))) -Update -Ref <commit> -Root C:\ffw -MachineConfig warn"'
 ```
 
 `<commit>` is the portal's full commit, the `commit` field of `/api/health` (w5516): never `main`, whose head may be code
 nobody verified. `machine_update` writes it in itself ([worker-install.md](worker-install.md), "Updating").
 
 An update needs no new credential: never `fffctl credential issue` for one (issuing cuts the running daemon off).
+
+**A Windows heal after a declined prompt needs the ssh update, not `machine_update`** (w6948, 2026-11-29). `machine_update`
+goes over the daemon's own link whenever it has one (`server/machineRollout.ts` `viaLink`), and that run is not elevated. Once
+the heal's desktop prompt was declined or got no answer (error 1223), such an update skips the heal until something new is off
+(`scripts/worker/helperAsks.ts`, `<root>/helper-heal.json`): w7062's two link updates left BEAST's and LothDesktop's slot and
+editor rules open to any address. Run the installer update over ssh as above: an administrator's ssh session is elevated, so
+it makes the rules with no prompt and clears the record (8d8b80ba, exit 0 on both).
 
 ### Updating and re-running a machine's installer (w855)
 
@@ -91,6 +98,11 @@ instructions.  Stop doing that.  When we say update the machines, do the update,
 It covers a daemon update, a sandbox count on a worker-root install (add_machine refuses `max_sandboxes` there and now
 says so), an agent or editor limit that the installer owns, and a reinstall. w847 (raising biscuit to 3 sandboxes) asked
 Ben to run it; it should have been this.
+
+**A hand fix is a stopgap, not the fix** (lothsahn, 2026-11-29, w6996: "If we run into a problem on one worker and solve
+it, it should be solved for all workers"): what the ops worker does by hand on one machine to get it working is reported, and
+the requester hands up the change that builds it into the shared code, installer or updater for every worker
+([worker-install.md](worker-install.md#one-build-for-every-worker-and-every-os-w6996)).
 
 The route has two halves. The dispatcher makes the settings it can (`add_machine` `max_unity`, `max_agents_per_sandbox`,
 `max_sandbox_agents`) and sends the requester's orchestrator the step in a `decide_work` note, naming the exact action.
@@ -103,6 +115,15 @@ machine, by itself ([After a verified deploy](#after-a-verified-deploy-w887)). "
 such call per machine, with no setting named. An update never needs a drain or a wait (w605): it stops only the daemon, and
 the agents in their agent hosts, mid-turn ones included, run on and are adopted by the new daemon
 ([worker-install.md](worker-install.md), "An update does not stop running work").
+
+Every daemon.json switch the installer's update takes (`worker_fence`, `long_runs`, `slot_fence`, `machine_config`, …) is
+a `machine_update` parameter of the same name in snake case, and the portal passes it on by the daemon link and by ssh on
+Windows, macOS and Linux; `server/w7007MachineUpdateSwitches.test.ts` fails when the installer gains a switch the tool
+lacks, or stops passing one on to worker.ts. `machine_config enforce` goes only over the daemon link: only the link's
+update job puts daemon.json back if the new daemon does not come back (machine-config.md, "The recovery"), so with the
+daemon not connected the portal refuses it and runs nothing; `warn` goes by either route. `machine_config_writers`
+(w7076) goes the same way: `enforce` only over the link, `warn` (the way back) by either. `ops_worker` refuses a parameter it does not know, naming it ("Unrecognized key"), and runs nothing (w7007:
+`machine_config` sent to a portal that did not have it yet was dropped, and the update said "with no setting changed").
 
 **Over the daemon's link first** (w1596, lothsahn: "Yes, move updates and restarts onto the daemon link; drop the SSH
 need"): when the machine's daemon offers it (a worker root install from w1596 on, connected), `machine_update` does not give
@@ -136,6 +157,14 @@ Its `ssh`, `scp`, `sftp`, `fffctl` and `fff-machine-ssh` are wrappers on its PAT
 `list_sandboxes` and `system_status` (read only), its own `wake_me`, and its own timers (`set_timer`, `list_timers`,
 `update_timer`, `cancel_timer`; [Polls and waits](#polls-and-waits-timers-w1106)). `ops_worker status` lists its timers.
 
+### Starting Steam on a Windows PC (w6727)
+
+Action **`steam_start`**, with `machine` and exactly one `work_ids` entry (one of the caller's person's own open requests,
+as for `machine_update`), asks that PC's daemon to start the installed Steam client in the desktop session. It opens no
+job and runs no command of the caller's: the daemon does one named thing and answers in the same call (already running,
+started and signed in as whom, refused and why, or failed and what was up). Windows PCs only. What it does and refuses:
+[machines.md](machines.md), "Starting the Steam client".
+
 ## Git and GitHub jobs (w1869)
 
 lothsahn, 2026-10-23: "Analyze your recent tool failures and make it so they don't happen in the future." The job that
@@ -147,13 +176,18 @@ The VM keeps no git and no GitHub token of its own: its network reaches only Ant
 (`fff-ops@.service` `IPAddressDeny=any`), and a token there would be one more secret in a shell that people's
 orchestrators drive. The route is the machines' own logins, over the ssh the worker already has:
 
-- **Where**: m3 first (its gh login), else beast (Ben's gh login, docs/vault.md section 13); never a machine on hold or
-  one the job rules out. Check first: `ssh m3 'export PATH=/opt/homebrew/bin:/usr/local/bin:$PATH; gh auth status 2>&1 | grep -v Token'`
+- **Where**: m3 first (its gh login), else biscuit; never a machine on hold or one the job rules out, and never a
+  Windows PC (beast, lothdesktop). gh on Windows keeps its login in Credential Manager, which an ssh session signed in
+  with a key cannot read: gh then sends no token and says "The token in default is invalid" (HTTP 401) while the login
+  is good (w5546, 2026-11-26; docs/machines.md, "A login GitHub refuses"). Check first: `ssh m3 'export PATH=/opt/homebrew/bin:/usr/local/bin:$PATH; gh auth status 2>&1 | grep -v Token'`
   and `gh api repos/OWNER/REPO --jq .permissions`. A Mac's non-interactive ssh shell has no Homebrew on its PATH, hence the
   export.
 - **A branch delete** needs no clone: `gh api repos/OWNER/REPO/branches/BRANCH --jq .commit.sha` (it is there),
   `gh api -X DELETE repos/OWNER/REPO/git/refs/heads/BRANCH`, then `git ls-remote --heads git@github.com:OWNER/REPO.git BRANCH`
   prints nothing. This is the sequence the w1788 job ran (the portal's journal, 2026-10-23 15:16Z).
+  Since w6815 (2026-11-28) a sandbox worker deletes a feature branch itself, by the same API call or `git push origin
+  --delete`, so such a job comes here only when no worker holds the request. Master, main and the release branches in
+  `server/protectedBranches.ts` are refused to workers; deleting one is a person's call, made in their words.
 - **A job that needs a clone** makes it in a new `mktemp -d` folder on the machine, never in a person's clone or a sandbox.
 - Only what the job names is deleted, closed or merged; no token is printed (`grep -v Token` on `gh auth status`).
 
@@ -297,10 +331,30 @@ Learned on BEAST, 2026-11-26:
   `WaitForExit(<ms>)`, and kill only that call when it times out. `Restart-Service WSLService -Force` hangs in
   StopPending as well; `Stop-Process -Id <the wslservice pid> -Force` works, and the service starts again by itself
   within seconds (handles back to a few hundred).
+- A script started with `&` over ssh is blocked on a Windows machine with a restrictive execution policy
+  (LothDesktop; w6797). Run it as `powershell.exe -NoProfile -ExecutionPolicy Bypass -File <script>`, the way the
+  ffsb-helper tasks themselves run.
 - Restarting the service does not give back the kernel's paged pool (it stayed at about 19 GB): only a reboot does, and
   that is a person's call.
 - The WSL distros and their disk folders, without `wsl.exe`: `HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss`
   (each key's `DistributionName` and `BasePath`).
+
+## A multi-step job on a machine: check each step (w6797)
+
+Check that each install or change step worked before the next one, for example by reading a scheduled task's arguments
+back after registering it. On LothDesktop's forced test of the nightly dedup self-repair (w6597) an install failed
+unnoticed and the next step ran the repair in the wrong mode. It did no harm, but it could have. Report each check's
+result with the step.
+
+## C: on every machine: read always, never write (w7015)
+
+lothsahn, 2026-11-29: "Please change my never touch C to allow ops workers to always read. The C drive. Ops workers are special and should be able to see what's going on and not be blocked that way. This is just for reads." The never-touch-C: rule
+(w896, w1755, [self-recovery.md](self-recovery.md#windows-the-install-drive-only-w1755)) binds the sandbox workers. The ops
+worker may always read C: on every machine over ssh, LothDesktop included: listings, logs, config files, scheduled tasks.
+It never writes, modifies or deletes there (no delete, move, rename, copy into it, registry or task change); what the
+worker installer itself does there is unchanged. The dispatcher sends a C: read to the requesting person's orchestrator,
+who hands it to the ops worker (`ops_worker`); it does not decline one as "never touch C:" (it did, for w7011). Its brief
+says the same (`server/opsWorker.ts`).
 
 ## How it runs
 
@@ -873,9 +927,10 @@ plugin's version before and after, per machine.
 - **Running agents keep running**: a plugin update leaves their cached copy on disk and they keep the version they
   started with; new sessions load the new one. No drain, no wait.
 - **The report line**, for example: `- beast: updated. 494f867 → 30482ef. Limits unchanged. Agents: 2 of 2 adopted by the
-  new daemon, none ended. Agent tools: ff-agents 1.29.19 → 1.29.20, ff-speckit 1.0.2, ff-discord not installed
-  (final-factory-agents a8449abd8); every installed plugin on master.` ff-discord is installed only where a person asked
-  for it (`registerAgents.sh --plugin ff-discord`); "not installed" there is not a failure.
+  new daemon, none ended. Agent tools: ff-agents 1.29.19 → 1.29.20, ff-speckit 1.0.2, ff-discord 1.17.7
+  (final-factory-agents a8449abd8); every installed plugin on master.` Every machine has all three plugins (w6603;
+  lothsahn, 2026-11-27: "Install the Discord plugin on every machine through the installer"), so a "not installed" is a
+  failure.
 - Off with config `machines.publishAgentToolsAfterDeploy: false` (the daemon updates go on); a rollout state written
   before this change never publishes. Tests: `server/machineRollout.test.ts` (the `w1476:` cases) and
   `server/agentTools.test.ts`.

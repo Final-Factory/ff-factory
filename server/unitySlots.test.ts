@@ -1,7 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import {
@@ -39,6 +38,7 @@ import { fleetOf, unitySlotsLine } from '../shared/fleet.ts';
 import { machineLoadLine } from './system.ts';
 import { capacityLines, type Computer } from './placement.ts';
 import type { Machine, MachineStats, UnitySlotsReport } from '../shared/types.ts';
+import { tmpDir } from './testTmp.ts';
 
 /**
  * Unity slots (w469, docs/unity-lifecycle.md "Unity slots"): every top-level Unity process counts toward a machine's
@@ -269,8 +269,7 @@ test('unity slots: over the limit by processes started outside the gate, or RAM 
 // ---------------------------------------------------------------- the mailbox, the arbiter and the client, on disk
 
 function arbiter(t: { after: (fn: () => void) => void }, over: Partial<ArbiterDeps> & { procs?: () => Promise<Proc[]> } = {}) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-slots-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 }));
+  const dir = tmpDir('ff-slots-', t);
   const events: string[] = [];
   const dead = new Set<number>();
   const slots = new UnitySlots({
@@ -350,6 +349,9 @@ test('unity slots: a crashed holder (process gone) or a silent one (no heartbeat
   })();
   const old = new Date(Date.now() - 120_000);
   fs.utimesSync(reqFile(dir, silent.id!), old, old);
+  // The first may join a look under way that read the mailbox before the aging (w6695: its writes are awaited); the
+  // second is a look begun after it.
+  await slots.tick();
   await slots.tick();
   assert.equal(fs.existsSync(reqFile(dir, silent.id!)), false);
   assert.match(events.at(-1)!, /freed 1 Unity slot\(s\) of "stuck build" .*no heartbeat for \d+ s/);
@@ -383,6 +385,9 @@ test('unity slots: a waiter whose request the arbiter dropped (silent while susp
   one.stop();
   await waiting;
   assert.equal(box.second?.id, id);
+  // The look that granted it may still be finishing (w6695: its writes are awaited, so the client can see its grant file
+  // before the look records it): tick() joins a look under way.
+  await slots.tick();
   assert.deepEqual(slots.report()!.granted.map((g) => g.label), ['warm slot1']);
   box.second!.stop();
 });
@@ -394,8 +399,7 @@ test('unity slots: a refused request ends the client with the reason; no arbiter
   p.catch(() => undefined); // refused before assert.rejects looks
   await assert.rejects(p, (e: Error) => e instanceof SlotRefused && /refused: needs 3 Unity editors at once; this machine allows 2/.test(e.message));
   assert.equal(fs.readdirSync(dir).filter((f) => /^(req|grant|deny)-/.test(f)).length, 0, 'the client removed its files');
-  const empty = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-noarb-'));
-  t.after(() => fs.rmSync(empty, { recursive: true, force: true }));
+  const empty = tmpDir('ff-noarb-', t);
   const said: string[] = [];
   const h = await acquire(client(empty, process.pid, said), { count: 1, label: 'x' });
   assert.match(h.ungated!, /no slot arbiter on this machine/);
@@ -488,8 +492,7 @@ test('unity slots: CLI arguments, the shims and the mailbox folder', () => {
 });
 
 test('unity slots: a worker-root install\'s mailbox is found through its pointer by scripts outside the daemon', (t) => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-slothome-'));
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const home = tmpDir('ff-slothome-', t);
   const rootSlots = path.join(home, 'ff-worker', 'daemon', 'unity-slots');
   fs.mkdirSync(path.dirname(slotsPointer(home)), { recursive: true });
   fs.writeFileSync(slotsPointer(home), JSON.stringify({ dir: rootSlots }));
@@ -533,7 +536,11 @@ test('unity slots: system_status, the Capacity block and the dashboard say "edit
 });
 
 test('unity slots: a second arbiter answering the same mailbox is reported once (a hung test daemon granted BEAST\'s slots, w469)', async (t) => {
-  const { dir, slots, events } = arbiter(t);
+  // Both looked by hand, one at a time, as two daemons' looks on a real machine (the helper's 10 ms timer would run looks
+  // of the first in this process between them; w6695: its arbiter.json write is awaited).
+  const dir = tmpDir('ff-slots-', t);
+  const events: string[] = [];
+  const slots = new UnitySlots({ dir, platform: 'win32', procs: async () => [], alive: () => true, now: () => Date.now(), limit: () => 1, places: () => [], ramPct: () => undefined, onEvent: (e) => void events.push(e) });
   await slots.tick();
   const rogue = new UnitySlots({ dir, platform: 'win32', procs: async () => [], alive: () => true, now: () => Date.now(), limit: () => undefined, places: () => [], ramPct: () => undefined, machine: 'mx' });
   await rogue.tick();
@@ -546,8 +553,7 @@ test('unity slots: a second arbiter answering the same mailbox is reported once 
 });
 
 test("w1918: of two daemons of one machine on one mailbox, the older ends for the newer (LothLaptop had three); another machine's or one that does not say when it started is only reported", async (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-slots-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 }));
+  const dir = tmpDir('ff-slots-', t);
   const yielded: string[] = [];
   const events: string[] = [];
   const mk = (name: string, machine: string, startedAt?: number) =>
@@ -589,15 +595,15 @@ test('w1874: a run records its session in the mailbox, read back by runsIn', asy
   const d = { dir, pid: process.pid, now: () => Date.now(), sleep: async (ms: number) => void (await settle(ms)), say: () => undefined };
   const h = await acquire(d, { count: 1, label: 'w1789 bench build A-dev', session: 'cc1272a4', pollMs: 20 });
   t.after(() => h.stop());
-  assert.deepEqual(runsIn(dir), [{ pid: process.pid, session: 'cc1272a4' }]);
+  assert.deepEqual(runsIn(dir), [{ pid: process.pid, session: 'cc1272a4', priority: 'low' }]);
   const h2 = await acquire({ ...d, pid: process.pid + 1 }, { count: 1, label: 'no session', pollMs: 20 }).catch(() => undefined);
   t.after(() => h2?.stop());
-  assert.deepEqual(runsIn(dir).sort((a, b) => a.pid - b.pid), [{ pid: process.pid, session: 'cc1272a4' }, { pid: process.pid + 1 }]);
+  assert.deepEqual(runsIn(dir).sort((a, b) => a.pid - b.pid), [{ pid: process.pid, session: 'cc1272a4', priority: 'low' }, { pid: process.pid + 1 }]);
   assert.deepEqual(runsIn(path.join(dir, 'missing')), []);
 });
 
 test('w1874: a run whose caller is killed ends its command (the biscuit wrapper that outlived its worker\'s shell; real processes)', { timeout: 60_000, skip: process.platform === 'win32' ? 'Windows ends the tree with the task' : false }, async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-orphan-'));
+  const dir = tmpDir('ff-orphan-');
   const script = path.join(import.meta.dirname, '..', 'machine', 'unitySlots.ts');
   const jobPid = path.join(dir, 'job.pid');
   const callerPid = path.join(dir, 'caller.pid');
@@ -721,4 +727,41 @@ test('w4775: a sandbox run whose Unity lost its parent chain is counted once, no
   // An interactive editor on the place is the place's, as before: a grant with no Unity yet still holds its slot.
   const own = assess({ platform: 'win32', procs: [editorProc(10, 'V:\\ffw\\sandboxes\\slot3'), editorProc(13, 'V:\\ffw\\sandboxes\\slot1')], requests: [player], places, limit: 3, now: T0 + 60_000 });
   assert.equal(own.used, 3, 'slot1 interactive editor, its grant not started yet, slot3');
+});
+
+test('w6414: a grant hook that throws or would refuse changes nothing: the grant is written, and a deny in the same tick too', async (t) => {
+  for (const hook of ['throws', 'would refuse'] as const) {
+    const dir = tmpDir('ff-slots-hook-', t);
+    const logs: string[] = [];
+    const hooked: string[] = [];
+    const slots = new UnitySlots({
+      dir,
+      platform: 'win32',
+      procs: async () => [],
+      alive: () => true,
+      now: () => Date.now(),
+      limit: () => 2,
+      places: () => [],
+      ramPct: () => undefined,
+      ramWords: () => (hook === 'throws' ? assert.fail('words broke') : 'commit 127.8 of 127.8 GB'),
+      log: (l) => logs.push(l),
+      onGrant: (r) => {
+        hooked.push(r.label);
+        // the daemon's hook logs a would-refuse (machine/commitCharge.ts) and returns nothing; a bug in it throws
+        if (hook === 'throws') throw new Error('commit check broke');
+      },
+    });
+    await slots.tick();
+    const now = Date.now();
+    const one = { id: 'r-one', holder: 'sandbox:slot1', count: 1, pid: process.pid, label: 'build', createdAt: now };
+    const three = { id: 'r-three', holder: 'sandbox:slot2', count: 3, pid: process.pid, label: 'three editors', createdAt: now + 1 };
+    for (const r of [one, three]) fs.writeFileSync(reqFile(dir, r.id), JSON.stringify(r));
+    await slots.tick();
+    assert.deepEqual(hooked, ['build'], hook);
+    assert.ok(fs.existsSync(grantFile(dir, 'r-one')), `${hook}: the grant is written`);
+    assert.match(JSON.parse(fs.readFileSync(denyFile(dir, 'r-three'), 'utf8')).why, /needs 3 Unity editors at once; this machine allows 2/, `${hook}: the deny after it is written`);
+    assert.deepEqual(slots.report()!.granted.map((g) => g.label), ['build'], `${hook}: the arbiter's report is updated`);
+    if (hook === 'throws') assert.ok(logs.some((l) => /the grant hook failed, ignored: commit check broke/.test(l)));
+    slots.close();
+  }
 });

@@ -17,8 +17,10 @@ import { DAEMON_ONLY_CHILDREN, MEDIUM_ONLY_CHILDREN } from './claudeHome.ts';
 import type { SpawnOptions, SpawnedProcess } from '@anthropic-ai/claude-agent-sdk';
 import { FENCE_READ_ALLOW, fenceRootReadBack } from './daemonReads.ts';
 import { openChildren } from '../machine/lowIntegrity.ts';
-import { projectSlug } from './claudeHome.ts';
+import { projectSlug, SLOT_HOMES_CHILD, slotProjectsLinked } from './claudeHome.ts';
 import { STORE_CHILD } from '../machine/storeLock.ts';
+import { MAC_READ_LOG_SOCKET } from '../machine/readLogNames.ts';
+import { sharedLockParents, sharedLockRel } from '../machine/sharedLockPaths.ts';
 
 export const SANDBOX_EXEC = '/usr/bin/sandbox-exec';
 
@@ -51,6 +53,17 @@ export interface WorkerFence {
   open?: string[];
   /** w5659: refuse preference writes through cfprefsd too (PREF_RULES); daemon.json `workerPrefFence: true`. */
   prefDeny?: boolean;
+  /**
+   * w5615: the shared lock is on: these paths (resolved; machine/sharedLockPaths.ts) are read-only to workers. Seatbelt
+   * matches paths, so a deny on each covers renaming it away and making a new one in its place.
+   */
+  sharedLocked?: string[];
+  /**
+   * w5615, review w6362: the folders on the way to them (cache, cache/nuget, tools; resolved). Each is denied as itself
+   * only (`literal`): a rename or removal of it is refused, while its other children stay as the root's allow left them.
+   * That a rename of a parent counts as a write to each path under it was never measured, so it is not relied on.
+   */
+  sharedLockParents?: string[];
 }
 
 /**
@@ -134,6 +147,13 @@ export const SIGNAL_RULES = [';; signals: only to this fence\'s own processes (w
  */
 export const PREF_RULES = [";; preferences through cfprefsd are refused too (w5659, with the file deny of ~/Library/Preferences)", '(deny user-preference-write)'];
 
+/**
+ * w7024: a worker never reaches the read log's root helper (machine/macReadLog.c, docs/worker-fence.md "The read log"): its
+ * socket serves the daemon's uid, so without this a fenced worker of that uid could connect and take the one client place,
+ * which stops the log. The helper refuses a sandboxed peer and one below an agent host too; this is the fence's own half.
+ */
+export const READ_LOG_SOCKET_RULES = [';; the read log helper\'s socket is the daemon\'s alone (w7024)', `(deny network-outbound (remote unix-socket (path-literal ${lit(MAC_READ_LOG_SOCKET)})))`];
+
 export function seatbeltProfile(f: WorkerFence, own?: OwnTranscript): string {
   const home = (p: string) => mac.join(f.home, p);
   const extra = (f.extraWritable ?? []).filter((p) => mac.isAbsolute(p));
@@ -174,9 +194,12 @@ export function seatbeltProfile(f: WorkerFence, own?: OwnTranscript): string {
     ...READ_ONLY_IN_ROOT.subpaths.map((p) => `  (subpath ${lit(mac.join(f.root, p))})`),
     ...READ_ONLY_IN_ROOT.files.map((p) => `  (literal ${lit(mac.join(f.root, p))})`),
     ...(f.appDir && f.appDir !== mac.join(f.root, 'daemon') ? [`  (subpath ${lit(f.appDir)})`] : []),
+    ...(f.sharedLocked ?? []).map((p) => `  (subpath ${lit(p)})`),
+    ...(f.sharedLockParents ?? []).map((p) => `  (literal ${lit(p)})`),
     ')',
     ...(f.readOff ? [";; reads: the read fence is switched off on this machine (daemon_control read-fence-off, w5546)"] : readRules(f)),
     ...SIGNAL_RULES,
+    ...READ_LOG_SOCKET_RULES,
     // One preference rule for both switches: w5659's workerPrefFence, or the owner-secret rules under the read fence (w5560).
     ...(f.prefDeny || (f.ownerSecrets && !f.readOff) ? PREF_RULES : []),
   ].join('\n');
@@ -231,7 +254,7 @@ const confstr = (name: string) => execFileSync('/usr/bin/getconf', [name], { enc
  * The fence for this daemon's agents, or undefined when it is off: daemon.json `workerFence` is not "seatbelt", the
  * machine is not a Mac, it has no worker root, or sandbox-exec is missing.
  */
-export function fenceFor(o: { setting?: string; root?: string; platform?: NodeJS.Platform; home: string; extraWritable?: string[]; workFolders?: (string | undefined)[]; prefDeny?: boolean; lockStore?: boolean; exists?: (p: string) => boolean; getconf?: (name: string) => string }): WorkerFence | undefined {
+export function fenceFor(o: { setting?: string; root?: string; platform?: NodeJS.Platform; home: string; extraWritable?: string[]; workFolders?: (string | undefined)[]; prefDeny?: boolean; lockStore?: boolean; sharedLock?: boolean; exists?: (p: string) => boolean; getconf?: (name: string) => string }): WorkerFence | undefined {
   if (o.setting !== 'seatbelt' || (o.platform ?? process.platform) !== 'darwin' || !o.root) return undefined;
   if (!(o.exists ?? fs.existsSync)(SANDBOX_EXEC)) return undefined;
   const get = o.getconf ?? confstr;
@@ -245,6 +268,9 @@ export function fenceFor(o: { setting?: string; root?: string; platform?: NodeJS
     darwinCache: real(get('DARWIN_USER_CACHE_DIR')),
     ...(o.extraWritable?.length ? { extraWritable: o.extraWritable.map(real) } : {}),
     ...(o.prefDeny ? { prefDeny: true } : {}),
+    ...(o.sharedLock
+      ? { sharedLocked: sharedLockRel().map((r) => mac.join(real(o.root!), r)), sharedLockParents: [...sharedLockParents().keys()].map((r) => mac.join(real(o.root!), r)) }
+      : {}),
   };
 }
 
@@ -281,7 +307,12 @@ export function ownTranscriptOf(f: WorkerFence, o: { args: string[]; cwd?: strin
   const sid = sessionIdOf(o.args);
   const home = o.env.CLAUDE_CONFIG_DIR;
   if (!sid || !home || !path.isAbsolute(home)) return undefined;
-  const projects = path.join(real(home), 'projects');
+  // A slot home whose `projects` was swapped for a link elsewhere (between its launch's ensureSlotHome and this spawn) gets
+  // no rule, never one for wherever the link leads (review w7005; Linux: machine/writeLock.ts transcriptRules).
+  if (path.basename(path.dirname(home)) === SLOT_HOMES_CHILD && !slotProjectsLinked(home, path.dirname(path.dirname(home)))) return undefined;
+  // w5616: a slot's own Claude home links `projects` to the shared one's (claudeHome.ts ensureSlotHome); the rules name the
+  // folder it leads to, since Seatbelt matches the path a write resolves to.
+  const projects = real(path.join(real(home), 'projects'));
   if (!projects.startsWith(f.root + path.sep)) return undefined;
   for (const cwd of new Set(o.cwd ? [o.cwd, real(o.cwd)] : [])) {
     try {

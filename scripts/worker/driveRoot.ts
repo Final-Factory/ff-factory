@@ -17,13 +17,17 @@ export const DRIVE_ROOT_DIR = 'ffw';
  * - daemon\ (its code, daemon.json, logs, run-daemon.ps1, the agent hosts' records, the pool's record) and secrets\ (the machine
  *   credential): the daemon is what remounts the drive (its host guard runs ffsb-helper-mount), so it runs from here, where a
  *   dropped drive cannot take it, its agent hosts or its logs away, and the FFFactoryDaemon task, which starts at logon, maybe
- *   before the boot mount, finds its action. BEAST's C:\ffw-anchor, for the same reason (docs/worker-root.md 2.2). daemon.json
+ *   before the boot mount, finds its action. (BEAST's planned C:\ffw-anchor was never made: its daemon is in F:\ffw, w7178). daemon.json
  *   names these paths itself: no junctions;
+ * - devdrive-asks.json: the helper tasks whose administrator prompt was declined, asked again only by an update a person
+ *   runs (w6906, helperAsks.ts);
  * - moved.json: where the root is, for an update or a person given the folder the install went into;
- * - .reinstall: only while `install --reinstall` runs, what it carries from the old install to the new root.
+ * - .reinstall: only while `install --reinstall` runs, what it carries from the old install to the new root;
+ * - runner-start\: the standard start file every ffu runner's logon entry runs (w7115, machine/runnerStart.ts), off the drive
+ *   so a logon before the boot mount still finds it.
  * The helper scripts the boot mount runs are not here: they live in %ProgramData%\ffsb-helpers (install-privileged-helpers.ps1).
  */
-export const HOST_FILES = ['devdrive.vhdx', 'devdrive.json', 'daemon', 'secrets', 'moved.json', '.reinstall'];
+export const HOST_FILES = ['devdrive.vhdx', 'devdrive.json', 'devdrive-asks.json', 'daemon', 'secrets', 'moved.json', '.reinstall', 'runner-start'];
 
 /** One of the host folder's own entries. */
 export const isHostFile = (name: string) => HOST_FILES.includes(name.toLowerCase());

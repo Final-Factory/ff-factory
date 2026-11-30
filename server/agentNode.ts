@@ -1,8 +1,11 @@
+import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { holdersScript, parseHolders, type Holder } from './agentNodeHolders.ts';
 import { currentAccount } from '../machine/lowIntegrity.ts';
+import { AGENT_NODE, DAEMON_NODE_FOLDER } from './agentNodePin.ts';
+import { LOWRUN } from './lowRunTest.ts';
 
 /**
  * The agents' node on a Windows worker root (w1742; lothsahn, 2026-10-22: "we're making random folders under the temp
@@ -19,18 +22,7 @@ import { currentAccount } from '../machine/lowIntegrity.ts';
  * keeps fitting. Windows only: a Mac or Linux worker has no such prompt.
  */
 
-/**
- * The pinned build: nodejs.org's SHASUMS256.txt for v24.22.1 (fetched and checked 2026-10-22, w1742). `exeSha256` is the
- * node.exe inside that zip and `treeSha256` the digest of all its files (`treeDigest`), both from the zip unpacked with
- * Windows' tar.exe (w5839, 2026-11-25: 1994 files; BEAST's tools\node gave the same two digests).
- */
-export const AGENT_NODE = {
-  version: 'v24.22.1',
-  zip: 'node-v24.22.1-win-x64.zip',
-  sha256: 'd2046d28c2c3dcd211ac5145c0bf30e2047ef9dfb306693c8c6e2eccd8b95fa5',
-  exeSha256: 'd702daa815eabbff763c7d3808e235cf031cf2ca70211b56847bc72f51e240e5',
-  treeSha256: '3983141a10f864dbf120545a5bb459883bfff0ce450d8831cb0a1e8caddafa7b',
-} as const;
+export { AGENT_NODE, DAEMON_NODE_FOLDER } from './agentNodePin.ts';
 
 /** The firewall group of the node's rule (scripts/worker/firewall.ps1 $NodeGroup). */
 export const NODE_GROUP = 'Final Factory agent node';
@@ -56,6 +48,8 @@ export interface AgentNodeDeps {
   retryMs?: number;
   /** The account the daemon runs as, as icacls names it (currentAccount by default; tests pass their own). */
   account?: string;
+  /** Tests: why `node.exe --version` run with a worker's Low token failed, or nothing when it ran (LOWRUN by default, w6865). */
+  lowRun?: (exe: string) => Promise<string | undefined>;
 }
 
 export type AgentNodeResult = 'current' | 'installed' | 'busy' | 'skipped' | 'failed';
@@ -266,6 +260,84 @@ async function labelCheck(dir: string, d: AgentNodeDeps): Promise<string | undef
   const r = await d.exec('icacls', [dir, '/T', '/C'], { timeoutMs: 5 * 60_000 });
   const p = r.code === 0 ? labelProblem(r.stdout, dir) : `icacls could not read it (${r.code}: ${(r.stderr || r.stdout).trim().slice(-200)})`;
   return p && `its labels let a Low worker write it: ${p}`;
+}
+
+/**
+ * w6865: what in `icacls <dir> /T` keeps a Low agent from reading or running the node: a label with No-Read-Up or
+ * No-Execute-Up, at any level (`Mandatory Label\Medium Mandatory Level:(OI)(CI)(NW,NR)`). The node is unpacked in the
+ * record's folder, inside the daemon's folder, which the read fence closes, and its walk (machine/lowIntegrity.ts
+ * relabelInside) adds NR to every explicitly labelled path it finds there: on BEAST on 2026-11-28 the walk of the daemon
+ * started at 22:39:25Z ran at 22:40:23..31Z, while the tools job of that rollout staged the node there ("No-Read-Up added
+ * to 2 explicitly labelled path(s)", one more than the run before), and the swap at 22:41:00Z moved that label into
+ * `tools\node`, a rename keeping it: every gh and ff-pr shim then failed with "Access is denied" for the Low agents.
+ * Output this cannot read counts against the folder.
+ */
+export function readProblem(out: string): string | undefined {
+  const sum = /^Successfully processed \d+ files; Failed processing (\d+) files/m.exec(out);
+  if (!sum) return 'icacls did not finish';
+  if (sum[1] !== '0') return `icacls could not read some: ${sum[0].trim()}`;
+  const l = out.split(/\r?\n/).find((x) => /Mandatory Label\\[^:]*:(\([A-Z,]+\))*\([A-Z,]*\bN[RX]\b[A-Z,]*\)/i.test(x));
+  return l ? `a label keeps Low agents from reading or running it: ${l.trim().slice(0, 200)}` : undefined;
+}
+
+/**
+ * w6865: the command line a Low process runs to start `exe` itself, as a shim does. CreateProcessAsUser opens the image
+ * with the CALLER's token, so the launcher (Medium or elevated) starting node.exe directly gets past No-Read-Up (CI run
+ * 46201619998: it printed its version under `(I)(NW,NR)`); a Low cmd.exe starting it is refused, as BEAST's shims were.
+ */
+export function lowProbeCmd(exe: string): string {
+  const sys = process.env.SystemRoot || process.env.windir || 'C:\\Windows';
+  return `"${path.join(sys, 'System32', 'cmd.exe')}" /d /c ""${exe}" --version"`;
+}
+
+/**
+ * w6865: `node.exe --version` started by a Low cmd.exe that runs with a worker's token (server/lowRunTest.ts LOWRUN: Low
+ * label, Administrators deny-only, no privilege but SeChangeNotify), in `tools` so the Low process needs nothing of the
+ * daemon's folder; the launcher's files go in `work`. Answers why a Low agent could not run it, or nothing when it printed `want`.
+ */
+async function lowRunProblem(exe: string, work: string, d: AgentNodeDeps, want: string): Promise<string | undefined> {
+  if (d.lowRun) return d.lowRun(exe);
+  fs.mkdirSync(work, { recursive: true });
+  const launcher = path.join(work, 'lowrun.ps1');
+  const cmd = path.join(work, 'cmd.txt');
+  const out = path.join(work, 'out.txt');
+  fs.writeFileSync(launcher, LOWRUN);
+  fs.writeFileSync(cmd, lowProbeCmd(exe));
+  const r = await d.exec('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', launcher, cmd, out, path.dirname(path.dirname(exe))], { timeoutMs: 3 * 60_000 });
+  const said = fs.existsSync(out) ? fs.readFileSync(out, 'utf8').trim() : '';
+  if (r.code === 0 && said === want) return undefined;
+  const first = (s: string) => s.split(/\r?\n/).map(l => l.trim()).find(Boolean) ?? '';
+  return `run at Low it answered ${r.code}: ${(said || first(r.stderr) || first(r.stdout)).slice(0, 200) || 'nothing'}`;
+}
+
+/**
+ * w6865: why the Low agents (and so every gh and ff-pr shim, which run `tools\node\node.exe`) cannot read or run the node
+ * at `dir` (`problem`). A node a No-Read-Up or No-Execute-Up label shuts them out of is labelled plain Medium first
+ * (No-Write-Up only; measured on BEAST's F:: `icacls /setintegritylevel` replaces `(NW,NR)` with `(NW)` and its children
+ * inherit that) and read again (`repaired` says so). That opens reads only: no Low process can write it at Medium, so it
+ * needs nobody and trusts nothing (lothsahn's lockout rule). `want`: the version it must print (tests run their own node). Exported for tests.
+ */
+export async function agentsCannotRun(dir: string, work: string, d: AgentNodeDeps, want: string = AGENT_NODE.version): Promise<{ problem?: string; repaired?: string }> {
+  const read = async () => {
+    const r = await d.exec('icacls', [dir, '/T', '/C'], { timeoutMs: 5 * 60_000 });
+    return r.code === 0 ? readProblem(r.stdout) : `icacls could not read it (${r.code}: ${(r.stderr || r.stdout).trim().slice(-200)})`;
+  };
+  const lab = await read();
+  let repaired: string | undefined;
+  if (lab) {
+    const r = await d.exec('icacls', [dir, '/setintegritylevel', '(OI)(CI)medium'], { timeoutMs: 30 * 60_000 });
+    const again = await read();
+    if (r.code !== 0 || again) return { problem: `${lab}; labelling it plain Medium did not clear it (${r.code === 0 ? again : (r.stderr || r.stdout).trim().slice(-200)})` };
+    repaired = `${lab}; labelled plain Medium again`;
+  }
+  const run = await lowRunProblem(path.join(dir, 'node.exe'), work, d, want);
+  return run ? { problem: repaired ? `${repaired}, and still ${run}` : run, repaired } : { repaired };
+}
+
+/** w6865: the words a line about the node there ends with: what shut the Low agents out, and whether that was repaired. */
+function agentsLine(r: { problem?: string; repaired?: string }): string {
+  if (r.problem) return `; WARNING: Low agents (and the gh and ff-pr shims) cannot run it: ${r.problem}`;
+  return r.repaired ? `; Low agents could not read it (${r.repaired}), and now run it` : '; Low agents run it';
 }
 
 async function readHolders(dirs: string[], writesOnly: boolean, d: AgentNodeDeps): Promise<Holder[]> {
@@ -505,7 +577,8 @@ export async function ensureAgentNode(root: string, d: AgentNodeDeps): Promise<A
         }
       }
       if (busy) {
-        d.say(`WARNING: Agent node: node not reinstalled (${why}): ${dir} is still in use (${busy}${named ? `; ${named}` : ''}); nothing is ended, and the node there stays until the next rollout.`);
+        const agents = agentsLine(await agentsCannotRun(dir, path.join(stage, 'low-probe'), d));
+        d.say(`WARNING: Agent node: node not reinstalled (${why}): ${dir} is still in use (${busy}${named ? `; ${named}` : ''}); nothing is ended, and the node there stays until the next rollout${agents}.`);
         remove(stage);
         return 'busy';
       }
@@ -529,6 +602,9 @@ export async function ensureAgentNode(root: string, d: AgentNodeDeps): Promise<A
       }
       throw e;
     }
+    // w6865: the node as the Low agents meet it where it now is. One the read fence's walk gave No-Read-Up while it was
+    // staged inside the daemon's folder is labelled plain Medium here, where that walk never reaches, and run at Low.
+    const agents = agentsLine(await agentsCannotRun(dir, path.join(stage, 'low-probe'), d));
     let unrecorded = '';
     try {
       remove(`${stampFile}.part`);
@@ -540,13 +616,141 @@ export async function ensureAgentNode(root: string, d: AgentNodeDeps): Promise<A
     }
     remove(stage);
     const kept = old && !remove(old) ? ` (${path.basename(old)} is still in use by a node that runs from it; a later rollout deletes it)` : '';
-    d.say(`Agent node: node reinstalled (${why}): ${AGENT_NODE.version} at ${dir}; the daemon puts it first on its agents' PATH${kept}${unrecorded}.`);
+    d.say(`Agent node: node reinstalled (${why}): ${AGENT_NODE.version} at ${dir}; the daemon puts it first on its agents' PATH${kept}${unrecorded}${agents}.`);
     return 'installed';
   } catch (e) {
+    const there = fs.existsSync(path.join(dir, 'node.exe')) && !notAFolder(dir);
+    const agents = there ? agentsLine(await agentsCannotRun(dir, path.join(stage, 'low-probe'), d).catch((x: Error) => ({ problem: x.message }))) : '';
     remove(stage);
-    const left = fs.existsSync(path.join(dir, 'node.exe')) ? 'the node there stays' : `${dir} has no node yet; the next rollout tries again`;
-    d.say(`WARNING: Agent node: node not reinstalled (${why}): could not put ${AGENT_NODE.version} at ${dir}: ${(e as Error).message}; ${left}.`);
+    const left = there ? 'the node there stays' : `${dir} has no node yet; the next rollout tries again`;
+    d.say(`WARNING: Agent node: node not reinstalled (${why}): could not put ${AGENT_NODE.version} at ${dir}: ${(e as Error).message}; ${left}${agents}.`);
     return 'failed';
+  }
+}
+
+/**
+ * w6603: the daemon's own copy of the agents' pinned node, `<root>\daemon\node-<version>\node.exe`, so every Windows
+ * worker runs its daemon on the same node as its agents, not whatever newest node the machine has (lothsahn: "every
+ * windows box should be the same"). It lives in the daemon's folder, which no daemon version labels Low (`agentNodeHome`),
+ * not in `tools\node`, which every rollout swaps while the agents run from it. One folder per version: a rollback's
+ * supervisor (run-daemon.ps1.old, machineDeployWin.ts) still finds the node it named, and a new pin never replaces the
+ * folder the running daemon holds open.
+ */
+export const daemonNodeDir = (root: string) => path.join(root, 'daemon', DAEMON_NODE_FOLDER);
+export const daemonNodeExe = (root: string) => path.join(daemonNodeDir(root), 'node.exe');
+
+/** Why the node at `dir` is not the pinned download, read by hashing; undefined when it is. Never runs it. */
+function pinnedTreeProblem(dir: string, pin: Pin): string | undefined {
+  if (notAFolder(dir)) return 'it is a link or a file, not a folder';
+  if (!fs.existsSync(path.join(dir, 'node.exe'))) return 'it has no node.exe';
+  const linked: string[] = [];
+  const files = treeHashes(dir, linked);
+  if (files['node.exe'] !== pin.exeSha256) return `its node.exe has SHA-256 ${files['node.exe']}, not the pinned ${pin.exeSha256}`;
+  if (treeDigest(files) !== pin.treeSha256) return `its ${Object.keys(files).length} files are not the pinned download's (digest ${treeDigest(files)})`;
+  if (linked.length) return `${linked.length} of its files have another hard link (${linked.slice(0, 3).join(', ')})`;
+  return undefined;
+}
+
+/**
+ * The daemon folder's node folders of other versions, and stages a run left, deleted unless a supervisor (run-daemon.ps1
+ * or the rollback's run-daemon.ps1.old) names them. One a running daemon holds stays until a later run (Windows refuses
+ * the delete).
+ */
+function sweepDaemonNodes(daemonDir: string, keep: string, now: number): void {
+  let names: string[];
+  try {
+    names = fs.readdirSync(daemonDir);
+  } catch {
+    return;
+  }
+  const named = ['run-daemon.ps1', 'run-daemon.ps1.old']
+    .map((n) => {
+      try {
+        return fs.readFileSync(path.join(daemonDir, n), 'utf8').toLowerCase();
+      } catch {
+        return '';
+      }
+    })
+    .join('\n');
+  for (const n of names) {
+    const part = /^node-v[\d.]+-(\d+)\.part$/.exec(n);
+    if (part) {
+      if (now - Number(part[1]) >= STAGE_TTL_MS) remove(path.join(daemonDir, n));
+      continue;
+    }
+    if (/^node-v[\d.]+\.old-\d+$/.test(n)) {
+      remove(path.join(daemonDir, n));
+      continue;
+    }
+    if (!/^node-v[\d.]+$/.test(n) || n === keep) continue;
+    if (named.includes(path.join(daemonDir, n, 'node.exe').toLowerCase())) continue;
+    remove(path.join(daemonDir, n));
+  }
+}
+
+/**
+ * Put the pinned node at `daemonNodeDir` for the daemon to run on (w6603), and answer its node.exe; undefined (with a
+ * WARNING line) when it cannot, and then the caller keeps the node the daemon had (lothsahn's lockout rule: never leave
+ * the machine without a node to run its daemon). A folder whose files hash to the pinned download is kept as it is: the
+ * running daemon holds it open, and the daemon's folder is one no Low worker can write. Anything else there goes aside for
+ * a fresh copy, unpacked from the zip `ensureAgentNode` keeps (`pinnedZip`), hashed and run once before it is put there.
+ */
+export async function ensureDaemonNode(root: string, d: AgentNodeDeps): Promise<string | undefined> {
+  if (d.platform !== 'win32') return undefined;
+  const pin = d.pin ?? { exeSha256: AGENT_NODE.exeSha256, treeSha256: AGENT_NODE.treeSha256 };
+  const dir = daemonNodeDir(root);
+  const exe = path.join(dir, 'node.exe');
+  const daemonDir = path.dirname(dir);
+  const now = (d.now ?? Date.now)();
+  sweepDaemonNodes(daemonDir, path.basename(dir), now);
+  let why = 'none there yet';
+  if (fs.existsSync(dir) || notAFolder(dir)) {
+    const bad = pinnedTreeProblem(dir, pin) ?? ((await versionOf(d, exe)) === AGENT_NODE.version ? undefined : `it does not say ${AGENT_NODE.version}`);
+    if (!bad) return exe;
+    why = bad;
+    const aside = path.join(daemonDir, `${path.basename(dir)}.old-${now}`);
+    try {
+      fs.renameSync(dir, aside);
+    } catch (e) {
+      d.say(`WARNING: Daemon node: ${dir} is not the pinned ${AGENT_NODE.version} (${why}) and could not be put aside (${(e as NodeJS.ErrnoException).code ?? (e as Error).message}); the daemon keeps the node it had.`);
+      return undefined;
+    }
+    remove(aside);
+  }
+  const stage = path.join(daemonDir, `node-${AGENT_NODE.version}-${now}.part`);
+  try {
+    fs.mkdirSync(stage, { recursive: true });
+    fs.mkdirSync(agentNodeHome(root), { recursive: true });
+    const zip = path.join(stage, AGENT_NODE.zip);
+    fs.writeFileSync(zip, await pinnedZip(agentNodeHome(root), d));
+    const tar = d.tar ?? path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'tar.exe');
+    const x = await d.exec(tar, ['-xf', zip, '-C', stage], { timeoutMs: 10 * 60_000 });
+    if (x.code !== 0) throw new Error(`tar could not unpack ${zip}: ${(x.stderr || x.stdout).trim().slice(-300)}`);
+    const unpacked = path.join(stage, AGENT_NODE.zip.replace(/\.zip$/, ''));
+    // Its own plain Medium label (No-Write-Up, no No-Read-Up), which a rename keeps: the read fence closes the daemon's
+    // folder to Low reads and gives this folder back (daemonReads.ts FENCE_READ_ALLOW), but only once the restarted daemon's
+    // label pass reaches it, minutes on LothDesktop (w5980); meanwhile the shims Low workers run start this node.exe, and
+    // starting an exe needs read access (w6655's review). The account gets Full on the stage first, as for the agents' node
+    // (w6068: setting a label needs WRITE_OWNER, which a group's Modify lacks).
+    const account = d.account ?? currentAccount();
+    if (account) {
+      const g = await d.exec('icacls', [stage, '/grant', `${account}:(OI)(CI)F`], { timeoutMs: 60_000 });
+      if (g.code !== 0) throw new Error(`could not give ${account} Full on ${stage}, which labelling it needs: ${(g.stderr || g.stdout).trim().slice(-200)}`);
+    }
+    const lab = await d.exec('icacls', [unpacked, '/setintegritylevel', '(OI)(CI)medium'], { timeoutMs: 30 * 60_000 });
+    if (lab.code !== 0) throw new Error(`could not label ${unpacked} readable to Low workers: ${(lab.stderr || lab.stdout).trim().slice(-200)}`);
+    const bad = pinnedTreeProblem(unpacked, pin);
+    if (bad) throw new Error(`the unpacked node is not the pinned download: ${bad}`);
+    const got = await versionOf(d, path.join(unpacked, 'node.exe'));
+    if (got !== AGENT_NODE.version) throw new Error(`the unpacked node says ${got ?? 'nothing'}, not ${AGENT_NODE.version}`);
+    fs.renameSync(unpacked, dir);
+    remove(stage);
+    d.say(`Daemon node: ${AGENT_NODE.version} put at ${dir} (${why}).`);
+    return exe;
+  } catch (e) {
+    remove(stage);
+    d.say(`WARNING: Daemon node: could not put ${AGENT_NODE.version} at ${dir} (${why}): ${(e as Error).message}; the daemon keeps the node it had, and the next update tries again.`);
+    return undefined;
   }
 }
 
@@ -556,8 +760,63 @@ export function agentNodePathDir(root: string | undefined, platform: NodeJS.Plat
   return exists(agentNodeExe(root)) ? agentNodeDir(root) : undefined;
 }
 
+/** w7004: the pinned node the Mac and Linux installer places (scripts/worker/tools.sh ff_node_dir): `<root>/daemon/node-<version>/bin/node`. */
+export const posixDaemonNodeExe = (root: string) => path.posix.join(root, 'daemon', DAEMON_NODE_FOLDER, 'bin', 'node');
+
+/** What a node's `--version` gave: its answer, undefined when it failed, or `timedOut` when it did not answer in 10 s. */
+export type NodeVersionAnswer = string | undefined | { timedOut: true };
+const runNodeVersion = (exe: string): NodeVersionAnswer => {
+  const r = spawnSync(exe, ['--version'], { encoding: 'utf8', timeout: 10_000 });
+  if ((r.error as NodeJS.ErrnoException | undefined)?.code === 'ETIMEDOUT') return { timedOut: true };
+  return r.status === 0 ? r.stdout.trim() : undefined;
+};
+
+/**
+ * w7004: on Mac and Linux, the installer's pinned node for the agents' PATH and the drift check: its file, once it is there
+ * and `--version` answers the pinned version (tools.sh checked its download's SHA-256 before it put it there), else
+ * undefined and `why` says why: the agents keep the computer's node, as before. Windows has its own (agentNodePathDir).
+ * w7193: only where the daemon's configured folder (`appDir`, appDirOfConfig) is `<root>/daemon`, the folder tools.sh
+ * places it in: the worker fences give back reads under the configured folder only, and `<root>/daemon` is otherwise
+ * closed to them (READ_DENIED_IN_ROOT), so a node there on their PATH would not run. `why`'s second argument is true when
+ * the node did not answer in time (the daemon then waits longer before it asks again).
+ */
+export function pinnedPosixNode(root: string | undefined, d: { platform?: NodeJS.Platform; appDir?: string; exists?: (p: string) => boolean; version?: (exe: string) => NodeVersionAnswer; why?: (w: string, timedOut?: boolean) => void } = {}): string | undefined {
+  const platform = d.platform ?? process.platform;
+  const why = d.why ?? (() => {});
+  if (platform === 'win32') return void why('Windows has its own (tools\\node)');
+  if (!root) return void why('no worker root');
+  const exe = posixDaemonNodeExe(root);
+  const placedIn = path.posix.join(root, 'daemon');
+  if (d.appDir !== undefined && path.posix.resolve(d.appDir) !== path.posix.resolve(placedIn)) {
+    return void why(`the daemon's folder is ${d.appDir}, not ${placedIn} where tools.sh places it, so fenced workers could not read ${exe}`);
+  }
+  if (!(d.exists ?? fs.existsSync)(exe)) return void why(`no file at ${exe}`);
+  const v = (d.version ?? runNodeVersion)(exe);
+  if (typeof v === 'object') return void why(`${exe} did not answer --version within 10 s`, true);
+  if (v !== AGENT_NODE.version) return void why(v ? `${exe} answers ${v}, not the pinned ${AGENT_NODE.version}` : `${exe} did not run`);
+  return exe;
+}
+
+/**
+ * The node the workers' shims start (ff-pr, ff-leftovers, ffu-slot, the Unity slot shims, the gh shim and its credential
+ * helper; w6672). On Windows: the root's agent node, the same pinned version, which Low workers already run. Not the
+ * daemon's own copy (`daemonNodeDir`, w6603): that sits in `<root>\daemon`, which the read fence closes to Low reads, and its
+ * read-back (FENCE_READ_ALLOW) is joined to the daemon's code folder, which on LothDesktop is `D:\workfw\daemon`, not
+ * `V:fw\daemon`; there Git Bash answered "node.exe: Is a directory" for every worker. Elsewhere, or before the agent node
+ * is in place: the daemon's own node, as before.
+ */
+export function shimNode(root: string | undefined, platform: NodeJS.Platform = process.platform, exists: (p: string) => boolean = fs.existsSync, execPath: string = process.execPath): string {
+  if (!root || platform !== 'win32') return execPath;
+  // agentNodeExe's path, joined the Windows way on any host, as the tests run Windows layouts on Linux too.
+  const exe = path.win32.join(root, 'tools', 'node', 'node.exe');
+  return exists(exe) ? exe : execPath;
+}
+
 /** How Windows Firewall shows firewall.ps1's tailnet ($Tailnet: 100.64.0.0/10, fd7a:115c:a1e0::/48) in a rule's RemoteAddress. */
 export const TAILNET_FORMS = ['100.64.0.0/255.192.0.0', '100.64.0.0/10', 'fd7a:115c:a1e0::/48'];
+
+/** The tailnet and the home network (w6948: player slots and Unity editors); a hosted runner read 'LocalSubnet' back as that. */
+export const HOME_FORMS = [...TAILNET_FORMS, 'LocalSubnet'];
 
 /**
  * The PowerShell that reads, with no administrator rights, whether Windows Firewall lets each program listen without a
@@ -575,11 +834,15 @@ export const TAILNET_FORMS = ['100.64.0.0/255.192.0.0', '100.64.0.0/10', 'fd7a:1
  * filter for is read again on its own. Then "peer <path> <address>" for each connection that path's running process
  * has from outside loopback and the tailnet: what narrowing the rule would cut off; "peers notrunning <path>" or
  * "peers unread <path>" when that could not be seen, never a silent "none". "read ..." gives the counts read.
+ *
+ * For each path in `homeOk` (w6948: the player slots and the Unity editors, from the tailnet and the home network): the
+ * same "from" and "wide" lines, with LocalSubnet allowed beside the tailnet (HOME_FORMS), and no peers.
  */
-export function firewallCheckScript(exes: string[], tmp: string, tailnetOnly: string[] = []): string {
+export function firewallCheckScript(exes: string[], tmp: string, tailnetOnly: string[] = [], homeOk: string[] = []): string {
   const q = (s: string) => `'${s.replace(/'/g, "''")}'`;
   const under = `${path.win32.resolve(tmp).replace(/\\+$/, '')}\\`.toLowerCase();
   const narrow = tailnetOnly.length ? `@(${tailnetOnly.map(q).join(', ')})` : '@()';
+  const home = homeOk.length ? `@(${homeOk.map(q).join(', ')})` : '@()';
   return `$ErrorActionPreference = 'Stop'
 $progs = @{}
 $apps = @(Get-NetFirewallApplicationFilter)
@@ -635,6 +898,20 @@ foreach ($e in ${narrow}) {
     }
   } catch { "peers unread $e" }
   } catch { if (-not $wideSaid) { "wide $e" }; "from $e unread: $($_.Exception.Message -replace '\\s+', ' ')" }
+}
+$homeNet = @(${HOME_FORMS.map(q).join(', ')})
+foreach ($e in ${home}) {
+  $k = $e.ToLowerInvariant()
+  try {
+    $isWide = $false
+    foreach ($n in @($rules[$k] | Where-Object { $_ })) {
+      $ra = $from[$n]
+      if ($null -eq $ra) { $ra = @(Get-NetFirewallRule -Name $n | Get-NetFirewallAddressFilter | ForEach-Object { $_.RemoteAddress } | ForEach-Object { [string]$_ }) }
+      "from $e $(@($ra) -join ',')"
+      if (-not @($ra).Count -or @($ra | Where-Object { $homeNet -notcontains $_ }).Count) { $isWide = $true }
+    }
+    if ($isWide) { "wide $e" }
+  } catch { "wide $e"; "from $e unread: $($_.Exception.Message -replace '\\s+', ' ')" }
 }
 "stale=$stale"
 `;

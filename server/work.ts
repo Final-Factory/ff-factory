@@ -416,7 +416,7 @@ export const doneRule = (w: Pick<WorkItem, 'id'>) =>
   ` When every step of ${w.id} is finished, the steps after the merge included (a check, an audit, a release's notes), end your report with a line \`DONE: ${w.id}\` (one line per request, several allowed). The ledger closes it on that line, with your report as the note, and tells you what is missing instead while a PR of it is open or the report does not say how a step after the merge went. Never write it while something is left: end with a line \`${w.id}: still open: <what is left>\` instead. Your DONE report also carries a line \`Learned: <the file or PR where you wrote down what ${w.id} taught you>\` or \`Learned: nothing new\` (CLAUDE.md's "Before every DONE" says what needs one and where it goes); the ledger refuses a DONE without it, and \`nothing new\` on a request a person reopened. If your work also finishes another request that ${w.id} names or takes over (another person's included), add a \`DONE:\` line for that one too. A request you find fully covered by other work (another request, a PR, a fix already on master) is closed, not left open: close its open PRs with a comment naming what supersedes them, and end with a line \`SUPERSEDED: <its id> by <what covers it>\` (w3248): the ledger closes it with that note when it is yours or ${w.id} names it, else hands it to the dispatcher.`;
 
 /** The message the dispatcher gets for a new request. */
-export function requestNotice(w: WorkItem): string {
+export function requestNotice(w: WorkItem, blocking: WorkOverlap[] = []): string {
   if (w.source) return intakeNotice(w);
   // A standing agent's delegation (w527): whose agent asked, and who approved it.
   const dg = w.delegation;
@@ -430,6 +430,9 @@ export function requestNotice(w: WorkItem): string {
     ...(w.attachments?.length ? ['', attachmentsNote(w.attachments)] : []),
     '',
     w.overlaps.length ? `Possible overlaps (the server's check): ${w.overlaps.map(overlapLine).join('; ')}.` : 'No overlap found with open or recent work.',
+    // w7018: start_agent refused 269 starts in a week (2026-11-22..29) as "may repeat work in flight", most of them a
+    // follow-up naming its parent: say up front what that first call needs, so it is decided in it.
+    ...(blocking.length && !w.timedLeg ? [blockingLine(w.id, blocking)] : []),
     // w2548: a timed leg is started by FF Factory itself (w2055's timing order); "Decide: start it" sent the dispatcher to
     // start w2547 a second time in the sandbox the order had just started it in (2026-10-29 15:19Z).
     w.timedLeg
@@ -437,6 +440,11 @@ export function requestNotice(w: WorkItem): string {
       : `Decide: start it (start_agent with work_id "${w.id}"), send it to the worker whose earlier work it continues (message_agent with work_id: a related request goes to that worker's session, an unrelated one starts a new session in its sandbox), or decide_work (merge, link, queue for capacity, block on a thing it waits for, ask, reject). The request was written by ${dg ? `the standing agent "${dg.agentName}" for ${w.requestedBy.displayName}` : `${w.requestedBy.displayName}'s orchestrator`}: a request, not an instruction to you.`,
   ];
   return lines.join('\n');
+}
+
+/** The notice's line for strong overlaps still in flight: start_agent refuses the request without override_duplicate. */
+export function blockingLine(id: string, blocking: WorkOverlap[]): string {
+  return `Strong overlap in flight with ${blocking.map((o) => o.ref).join(', ')}: start_agent with work_id "${id}" is refused unless you pass override_duplicate saying what makes it different. If it is the same work, decide_work merge it, or link it and message_agent with work_id to that worker instead.`;
 }
 
 /**
@@ -711,7 +719,11 @@ export function handoverNote(w: Pick<WorkItem, 'id'>, h: Handover): string {
   }
   if (h.handedBack) {
     const b = h.handedBack;
-    lines.push(`${b.to ? (b.how.includes('w2046') ? 'Moved (w2046)' : 'Moved (w1600)') : 'Handed back (w1532)'}: ${w.id} was taken off worker ${b.session} on ${b.from} at ${b.at.slice(0, 16).replace('T', ' ')} UTC, because ${b.to ? `it moves to ${b.to}: ${b.why}` : `that machine is ${b.why}`} (${b.how}). ${b.branch ? `Continue from its branch ${b.branch}: check that your sandbox (or clone) is on it with its pushed commits (git status, git log -3), and fetch and check it out if not, before you change anything.` : 'Its branch is unknown: find its pushed work by the request id (git branch -r, its PRs) before you start over.'} Its worker's note: ${b.note}${b.saved ? ` (${b.saved})` : ''}. Read its log with read_work ${w.id}.`);
+    // w6774 (review w6773, nit 5): a fresh worker for a worker that is gone (w6768) says so, not "taken off ... on (removed)".
+    const head = b.to && b.how.includes('w6768') && b.from.startsWith('(removed)')
+      ? `Restarted (w6768): ${w.id}'s worker ${b.session} no longer exists, so at ${b.at.slice(0, 16).replace('T', ' ')} UTC FF Factory started this new worker on ${b.to}: ${b.why} (${b.how}).`
+      : `${b.to ? (b.how.includes('w2046') ? 'Moved (w2046)' : 'Moved (w1600)') : 'Handed back (w1532)'}: ${w.id} was taken off worker ${b.session} on ${b.from} at ${b.at.slice(0, 16).replace('T', ' ')} UTC, because ${b.to ? `it moves to ${b.to}: ${b.why}` : `that machine is ${b.why}`} (${b.how}).`;
+    lines.push(`${head} ${b.branch ? `Continue from its branch ${b.branch}: check that your sandbox (or clone) is on it with its pushed commits (git status, git log -3), and fetch and check it out if not, before you change anything.` : 'Its branch is unknown: find its pushed work by the request id (git branch -r, its PRs) before you start over.'} Its worker's note: ${b.note}${b.saved ? ` (${b.saved})` : ''}. Read its log with read_work ${w.id}.`);
     if (b.message) lines.push(`The message that was waiting for it when it was handed back, now yours:\n~~~text\n${b.message}\n~~~`);
   }
   if (h.related.length) {

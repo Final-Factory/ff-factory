@@ -21,13 +21,13 @@
 
 .PARAMETER Update
   Update the install that is there (w613, docs/worker-install.md "Updating"), also from an ssh session, elevated or not:
-    & ([scriptblock]::Create((irm https://raw.githubusercontent.com/Final-Factory/ff-factory/main/scripts/worker/install.ps1))) -Update -Root D:\ffw
+    & ([scriptblock]::Create((irm https://raw.githubusercontent.com/Final-Factory/ff-factory/main/scripts/worker/install.ps1))) -Update -Root D:\ffw -MachineConfig warn
   It asks nothing: every setting, the credential and the task's user come from the install. -MaxSandboxes,
   -MaxAgentsPerSandbox, -MaxUnity change those; -WorkerFence on|off sets the worker write fence; -DaemonRef (default: the
   pinned -Ref, else the commit the portal runs).
   -Ref <full commit id> (w5516) pins the installer and the daemon code to that exact commit and refuses when it cannot check
   it out; the portal's rollout fetches this script at its own verified commit and passes it:
-    & ([scriptblock]::Create((irm https://raw.githubusercontent.com/Final-Factory/ff-factory/<commit>/scripts/worker/install.ps1))) -Update -Ref <commit> -Root D:\ffw
+    & ([scriptblock]::Create((irm https://raw.githubusercontent.com/Final-Factory/ff-factory/<commit>/scripts/worker/install.ps1))) -Update -Ref <commit> -Root D:\ffw -MachineConfig warn
 
 .PARAMETER Tools
   Publish the latest agent tools (final-factory-agents' plugins) for Claude Code on this PC, and change nothing else
@@ -40,8 +40,9 @@
   Whisper on this PC's GPU for the portal's mic (w615, docs/voice.md): a model name (large-v3-turbo) turns it on, off
   turns it off. Left out: a re-run keeps what the daemon has (a new install: off).
 .PARAMETER WorkerFence
-  With -Update (w5377): turn the worker write fence on or off, as ops_worker machine_update worker_fence does. On sets this
-  PC's daemon.json key (workerIntegrity: low, Low integrity level), off removes it. Left out: the install keeps what it has.
+  With -Update (w5377), or on a fresh install (w7001): turn the worker write fence on or off, as ops_worker machine_update
+  worker_fence does. On sets this PC's daemon.json key (workerIntegrity: low, Low integrity level), off removes it. Left
+  out: the install keeps what it has (a fresh install: off).
 .PARAMETER WorkerCaps
   With -Update (w5554, docs/worker-caps.md): set the per-worker memory, process and temp-disk caps' mode in daemon.json
   (workerCaps), as ops_worker machine_update worker_caps does: warn (the default when absent: measure and report only),
@@ -51,6 +52,75 @@
   machine_update store_lock does: on makes the main clone read-only to the Low integrity workers once every sandbox is a
   slot repo (held off until then), warn refuses nothing and logs each write the daemon did not make, off opens it again.
   Left out: the install keeps what it has.
+.PARAMETER UpdateLock
+  With -Update (w7121, docs/worker-install.md "The update lock"): set the update lock's mode in daemon.json (updateLock), as
+  ops_worker machine_update update_lock does: enforce refuses an update while another live updater holds the daemon's
+  update lock after its 15 min wait, changing nothing; warn waits the same and then goes on. Takes effect from the update
+  after this one. Left out: the install keeps what it has (warn if it has none).
+.PARAMETER SharedLock
+  With -Update (w5615, docs/worker-root.md "Per-slot caches and the players broker"): set the shared-cache lock in
+  daemon.json (sharedLock), as ops_worker machine_update shared_lock does: each sandbox gets its own copy-on-write clone of
+  the tool caches and players are installed and launched by the daemon; warn logs worker writes to the shared caches,
+  players, seed and tools, on makes those read-only to workers, off opens them again. Left out: the install keeps what it has.
+.PARAMETER HostRestage
+  With -Update (w6305, docs/worker-root.md "After a sharedLock switch"): set what the daemon does with an idle agent
+  adopted across a sharedLock switch in daemon.json (hostRestage), as ops_worker machine_update host_restage does: on
+  ends that agent between turns, never mid-turn, so its next message starts a host on the new mode; warn (the default)
+.PARAMETER LongRuns
+  With -Update (w6367, machine/longRuns.ts): set the long-run route in daemon.json (longRuns), as ops_worker machine_update
+  long_runs does: the route that starts a sanctioned long run (the nightly) outside its worker's agent host; warn (the
+  default) logs and refuses so the caller starts it as before, on starts it, off refuses; warn or off is the way back.
+  Left out: the install keeps what it has.
+  only logs it (the recovery). Left out: the install keeps what it has.
+.PARAMETER RunnerEnvHeal
+  With -Update (w7013, machine/runnerHeal.ts): set daemon.json runnerEnvHeal, as ops_worker machine_update runner_env_heal
+  does: enforce restarts an idle runner whose live temp environment differs from what the daemon wrote, once per value,
+  never mid-job; warn (the default) only logs it, the way back; off looks at nothing. Left out: the install keeps what it has.
+.PARAMETER LiveRunGuard
+  With -Update (w6378): set daemon.json's liveRunGuard, as ops_worker machine_update live_run_guard does: warn (the
+  default) logs a WARNING when a sandbox trim, release or delete would hit a sandbox where a run of its worker still
+  lives; off looks at nothing (the way back). Left out: the install keeps what it has.
+.PARAMETER ReadLog
+  With -Update (w6599): set daemon.json's readLog, as ops_worker machine_update read_log does: warn (the default)
+  records what workers open outside the work folder and not on its allowlist, refusing nothing; off runs no ETW
+  session (the way back). Left out: the install keeps what it has.
+.PARAMETER EditorGitPackages
+  With -Update (w6412): set daemon.json's editorGitPackages, as ops_worker machine_update editor_git_packages does: how a
+  sandbox editor gets a git package its Packages/manifest.json names that Library/PackageCache lacks (machine/gitPackages.ts).
+  warn (the default) only names the missing packages in the start note, unity status and the Package Manager dialog notice;
+  on also fetches each into a mirror under <root>/cache-medium/git-packages with the daemon's own git and credential, and
+  gives a Windows Low-integrity editor the workers' Git on PATH and a url.insteadOf to that mirror, so its Package Manager
+  fetches without a credential; off looks at nothing (the way back). Takes effect at the editor's next start. Left out: the
+  install keeps what it has.
+.PARAMETER SlotFence
+  With -Update (w5616): set daemon.json's slotFence, as ops_worker machine_update slot_fence does: the per-slot write and
+  signal fence on macOS and Linux (docs/worker-fence.md "Per-slot fence"); any OS writes it. warn logs each change in the root
+  folders the per-slot fence would close to every sandbox worker, whoever made it, and refuses nothing; on is the enforcing fence, not built yet (the daemon runs it as
+  warn); off (the default) stops the watch. Takes effect at the daemon's next start. Left out: the install keeps what it has.
+.PARAMETER SlotClaudeHome
+  With -Update (w5616): set daemon.json's slotClaudeHome, as ops_worker machine_update slot_claude_home does: each sandbox
+  slot's own Claude Code home, every OS (docs/worker-fence.md "Per-slot Claude Code home"). warn
+  makes the homes under <root>/claude/ff-slots, which the tools publish fills with the plugins, and moves no agent; on starts
+  each sandbox agent in its slot's home once that is ready; off (the default) keeps every agent in the shared home. Takes
+  effect at the daemon's next start. Left out: the install keeps what it has.
+.PARAMETER HelperHeal
+  With -Update (w6913): set daemon.json's helperHeal, as ops_worker machine_update helper_heal does. on (the default):
+  an update over the daemon's link that finds this PC off what the installer gives every Windows worker (firewall
+  rules with the agent node tailnet only, the player-slot config, the portal's key where an sshd runs) makes them again
+  in one administrator prompt on this PC's desktop, and asks again after a decline only when something new is missing;
+  warn reports and changes nothing; off says nothing. Left out: the install keeps what it has.
+.PARAMETER MachineConfig
+  With -Update (w6949, docs/machine-config.md), or on a fresh install (w7001): set daemon.json's machineConfig, as
+  ops_worker machine_update machine_config does. A fresh install with enforce and -WorkerFence on writes this machine's
+  config file's chosen keys into the new daemon.json; if the daemon then does not connect, it puts daemon.json back
+  without them, with warn. warn (the default) reports where daemon.json is off this machine's config file and changes nothing;
+  enforce has every update take the file's chosen keys and write the file back, only with the worker fence on and the file
+  owned by an administrator, SYSTEM or the task's user. Left out: the install keeps what it has.
+.PARAMETER MachineConfigWriters
+  With -Update, or on a fresh install (w7076, docs/machine-config.md): set daemon.json's machineConfigWriters, as
+  ops_worker machine_update machine_config_writers does. warn (the default) says who else can write this machine's config
+  file and takes its values as before; enforce, under -MachineConfig enforce, repairs the file's permissions first and holds
+  the file (daemon.json kept as it was) if others can still write it. warn is the way back. Left out: the install keeps what it has.
 .PARAMETER DaemonTmpdir
   With -Update (w6000, docs/worker-root.md): set the daemon's own temp folder in daemon.json (daemonTmpdir), as ops_worker
   machine_update daemon_tmpdir does: on (the default) points the daemon's TEMP and TMP at <root>\tmp-daemon, off keeps the
@@ -59,6 +129,16 @@
   With -Update (w5959, docs/worker-root.md): set what the daemon does about a virtual disk (.vhd, .vhdx) in a Low
   <root>\tools child in daemon.json (toolsDiskLock), as ops_worker machine_update tools_disk_lock does: on keeps that
   child Medium, so workers cannot write there; warn only logs it (the recovery). Left out: the install keeps what it has.
+.PARAMETER WinCiFirst
+  With -Update (w6110, machine/ciFirstWin.ts): set what the daemon does about the agents' processes beside a CI job on a
+  Windows CI-first machine in daemon.json (winCiFirst), as ops_worker machine_update win_ci_first does: enforce lowers the
+  processes agents' tools start to BelowNormal while a job runs, warn (the default) only logs what they take (the
+  recovery), off stops it. Left out: the install keeps what it has.
+.PARAMETER RunnerPriority
+  With -Update (w6163, machine/runnerPriority.ts): set what the daemon does about the ffu CI runners' scheduled tasks and
+  listeners (Windows) in daemon.json (runnerPriority), as ops_worker machine_update runner_priority does: enforce sets
+  the tasks to priority 4 and raises the listeners to Normal, warn only logs what it reads (the recovery), off stops it.
+  Left out: the install keeps what it has.
 .PARAMETER MediumAgentFolders
   With -Update (w5862, w5869, docs/worker-root.md "Medium agents' temp folders and cargo home"): set Medium agents' own
   temp root and cargo home in daemon.json (mediumAgentFolders), as ops_worker machine_update medium_agent_folders does:
@@ -67,6 +147,9 @@
 .PARAMETER PlayOnly
   A play-only computer (w1946, w2004): no game repo clone, no sandboxes and no Dev Drive; the daemon, its tray app and one
   player-slot pair as on any computer. join.ps1 passes it when the join code is a play-only one.
+.PARAMETER NoUnity
+  The portal's project is no Unity game (w57, Lens Scout): nothing is asked about Unity editors, -MaxUnity may be 0, and
+  root.json keeps it for every update. join.ps1 passes it when its portal says so (config.json project.unity false).
 .PARAMETER NoDevDrive
   A new install makes a Dev Drive (w900, docs/worker-install.md "The Dev Drive"): a dynamically expanding VHDX in the root,
   formatted as a ReFS Dev Drive and mounted at the first free letter from V: down to A:, holding the sandboxes and the
@@ -120,11 +203,27 @@ param(
     [ValidateSet('on', 'off')][string]$WorkerFence,
     [ValidateSet('off', 'warn', 'enforce')][string]$WorkerCaps,
     [ValidateSet('off', 'warn', 'on')][string]$StoreLock,
+    [ValidateSet('warn', 'enforce')][string]$UpdateLock,
+    [ValidateSet('off', 'warn', 'on')][string]$SharedLock,
+    [ValidateSet('warn', 'on')][string]$HostRestage,
+    [ValidateSet('off', 'warn', 'on')][string]$LongRuns,
+    [ValidateSet('off', 'warn', 'enforce')][string]$RunnerEnvHeal,
+    [ValidateSet('off', 'warn')][string]$LiveRunGuard,
+    [ValidateSet('off', 'warn')][string]$ReadLog,
+    [ValidateSet('off', 'warn', 'on')][string]$EditorGitPackages,
+    [ValidateSet('off', 'warn', 'on')][string]$SlotFence,
+    [ValidateSet('off', 'warn', 'on')][string]$SlotClaudeHome,
+    [ValidateSet('off', 'warn', 'on')][string]$HelperHeal,
+    [ValidateSet('warn', 'enforce')][string]$MachineConfig,
+    [ValidateSet('warn', 'enforce')][string]$MachineConfigWriters,
     [ValidateSet('warn', 'on')][string]$MediumAgentFolders,
     [ValidateSet('on', 'off')][string]$DaemonTmpdir,
     [ValidateSet('warn', 'on')][string]$ToolsDiskLock,
+    [ValidateSet('off', 'warn', 'enforce')][string]$WinCiFirst,
+    [ValidateSet('off', 'warn', 'enforce')][string]$RunnerPriority,
     [switch]$NoDevDrive,
     [switch]$PlayOnly,
+    [switch]$NoUnity,
     [switch]$DevDrive,
     [switch]$MoveToDevDrive,
     [int]$DevDriveMaxGB = 0,
@@ -170,7 +269,8 @@ if (-not $Root) { $Root = Ask 'Root folder (any empty or new folder on a fast dr
 if (-not $PortalUrl) { $PortalUrl = Ask 'Portal URL' 'https://' }
 if (-not $MaxSandboxes) { $MaxSandboxes = [int](Ask 'Sandboxes at once' '3') }
 if (-not $MaxAgentsPerSandbox) { $MaxAgentsPerSandbox = [int](Ask 'Agents per sandbox' '2') }
-if (-not $MaxUnity) { $MaxUnity = [int](Ask 'Unity editors at once' '2') }
+# -NoUnity (w57, from join.ps1): the portal's project is no Unity game, so nothing is asked about Unity editors.
+if (-not $MaxUnity -and -not $NoUnity) { $MaxUnity = [int](Ask 'Unity editors at once' '2') }
 if ($CredentialFile) {
     $credential = (Get-Content -Raw -LiteralPath $CredentialFile).Trim()
 } else {
@@ -290,14 +390,32 @@ if ($Update) {
     if ($WorkerFence) { $argv += @('--worker-fence', $WorkerFence) }
     if ($WorkerCaps) { $argv += @('--worker-caps', $WorkerCaps) }
     if ($StoreLock) { $argv += @('--store-lock', $StoreLock) }
+    if ($UpdateLock) { $argv += @('--update-lock', $UpdateLock) }
+    if ($SharedLock) { $argv += @('--shared-lock', $SharedLock) }
+    if ($HostRestage) { $argv += @('--host-restage', $HostRestage) }
+    if ($LongRuns) { $argv += @('--long-runs', $LongRuns) }
+    if ($RunnerEnvHeal) { $argv += @('--runner-env-heal', $RunnerEnvHeal) }
+    if ($LiveRunGuard) { $argv += @('--live-run-guard', $LiveRunGuard) }
+    if ($ReadLog) { $argv += @('--read-log', $ReadLog) }
+    if ($EditorGitPackages) { $argv += @('--editor-git-packages', $EditorGitPackages) }
+    if ($SlotFence) { $argv += @('--slot-fence', $SlotFence) }
+    if ($SlotClaudeHome) { $argv += @('--slot-claude-home', $SlotClaudeHome) }
+    if ($HelperHeal) { $argv += @('--helper-heal', $HelperHeal) }
+    if ($MachineConfig) { $argv += @('--machine-config', $MachineConfig) }
+    if ($MachineConfigWriters) { $argv += @('--machine-config-writers', $MachineConfigWriters) }
     if ($MediumAgentFolders) { $argv += @('--medium-agent-folders', $MediumAgentFolders) }
     if ($DaemonTmpdir) { $argv += @('--daemon-tmpdir', $DaemonTmpdir) }
     if ($ToolsDiskLock) { $argv += @('--tools-disk-lock', $ToolsDiskLock) }
+    if ($WinCiFirst) { $argv += @('--win-ci-first', $WinCiFirst) }
+    if ($RunnerPriority) { $argv += @('--runner-priority', $RunnerPriority) }
     if ($NoDevDrive) { $argv += '--no-dev-drive' }
     if ($DevDrive) { $argv += '--dev-drive' }
     if ($MoveToDevDrive) { $argv += '--move-to-dev-drive' }
     if ($DevDriveMaxGB) { $argv += @('--dev-drive-max-gb', $DevDriveMaxGB) }
     if ($DevDriveSkip) { $argv += @('--dev-drive-skip', $DevDriveSkip) }
+    # w6913: an update is the install run again, so its opt-outs reach it too.
+    if ($NoFirewall) { $argv += '--no-firewall' }
+    if ($NoSsh) { $argv += '--no-ssh' }
     # A local checkout given with -Source is the daemon code too: no download at all.
     if ($Source -and -not $temp) { $argv += @('--source', $Source) }
     try {
@@ -318,6 +436,10 @@ if ($ClaudeConfigDir) { $argv += @('--claude-config-dir', $ClaudeConfigDir) }
 if ($FirewallSuffix) { $argv += @('--firewall-suffix', $FirewallSuffix) }
 if ($NoFirewall) { $argv += '--no-firewall' }
 if ($NoCleanup) { $argv += '--no-cleanup' }
+# w7001 (docs/machine-config.md): a fresh install's own fence and machine config switch.
+if ($WorkerFence) { $argv += @('--worker-fence', $WorkerFence) }
+if ($MachineConfig) { $argv += @('--machine-config', $MachineConfig) }
+if ($MachineConfigWriters) { $argv += @('--machine-config-writers', $MachineConfigWriters) }
 if ($AbsoluteWorktrees) { $argv += '--absolute-worktrees' }
 if ($UnitySlotsDir) { $argv += @('--unity-slots-dir', $UnitySlotsDir) }
 if ($SshHost) { $argv += @('--ssh-host', $SshHost) }
@@ -326,6 +448,7 @@ if ($Owner) { $argv += @('--owner', $Owner) }
 if ($VoiceWhisper) { $argv += @('--voice-whisper', $VoiceWhisper) }
 if ($NoDevDrive) { $argv += '--no-dev-drive' }
 if ($PlayOnly) { $argv += '--play-only' }
+if ($NoUnity) { $argv += '--no-unity' }
 if ($DevDrive) { $argv += '--dev-drive' }
 if ($MoveToDevDrive) { $argv += '--move-to-dev-drive' }
 if ($DevDriveMaxGB) { $argv += @('--dev-drive-max-gb', $DevDriveMaxGB) }

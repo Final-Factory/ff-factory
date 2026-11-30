@@ -19,7 +19,11 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { DAEMON_ONLY_CHILDREN, MEDIUM_ONLY_CHILDREN, STEAM_CHILD, STEAM_SECRET_FILES } from '../server/claudeHome.ts';
+import { sharedLockParents, sharedLockRel } from './sharedLockPaths.ts';
+import { hasTrickName, isLink as isLinkFs, removeLink } from '../server/fsLink.ts';
+import { execFileOffThread } from '../server/spawnThread.ts';
+import { lowUnityDir } from './compilerServer.ts';
+import { DAEMON_ONLY_CHILDREN, MEDIUM_ONLY_CHILDREN, STEAM_CHILD, STEAM_SECRET_FILES, TOOLS_MEDIUM_CHILD } from '../server/claudeHome.ts';
 
 export const LOW_LABEL = '(OI)(CI)low';
 /** An explicit Medium label, which overrides the Low one a folder inherits (measured, w5377). */
@@ -55,6 +59,14 @@ export const WORKER_CHILDREN = [
 ];
 
 /**
+ * The worker children lowTargets never makes when they are missing (w6947): repo is the bare store worker.ts cloneRepo makes
+ * (an empty one is not labelled), tools the daemon's own layout (w5717: a Low tools folder made ahead would let a worker
+ * plant tools/node), and sandboxes, whose absence is how the host guard sees a sandbox drive gone (writeLock.ts
+ * makeOpenRootChildren leaves it out for the same reason).
+ */
+export const NOT_MADE_CHILDREN = ['repo', 'sandboxes', 'tools'];
+
+/**
  * The root children the Linux Landlock lock and the Mac Seatbelt fence open to workers (w5569): WORKER_CHILDREN, plus the
  * root child that holds each `extra` the config puts in the root (its temp or sandboxes folder elsewhere than tmp and
  * sandboxes), less `closed` (daemon, secrets, the daemon's own folder). Names as written: these file systems match case.
@@ -85,6 +97,8 @@ export interface LowTargetsInput {
   /** Extras the daemon owns that a worker must write although they sit in the daemon's folder (the Unity slots mailbox). */
   allowInAppDir?: (string | undefined)[];
   exists?: (p: string) => boolean;
+  /** A junction or symbolic link (server/fsLink.ts isLink); the shared lock never labels through one (review w6362). */
+  isLink?: (p: string) => boolean;
   /**
    * w5959: the tools children kept Medium because they hold a virtual disk (toolsDiskPlan, daemon.json `toolsDiskLock` "on"),
    * and those disks. Each child leaves the Low list and joins `medium` (after `tools`), its disks after it, so a Low worker
@@ -96,6 +110,15 @@ export interface LowTargetsInput {
    * workers read it (the slot repos' borrowed objects) and cannot write it. Off, it is labelled Low as before.
    */
   lockStore?: boolean;
+  /**
+   * w5615: the shared lock is on (machine/sharedLockPaths.ts): players, seed and the cache seeds are labelled Medium, all
+   * of each (`trees`: a worker's files there carry an explicit Low label of their own, which a folder's label leaves), and
+   * `cache` and `cache/nuget` are kept Medium with each other child Low on its own, as `tools` (w5717). Off or warn: the
+   * same folders go back to Low, all of each, where an earlier "on" left them Medium.
+   */
+  sharedLock?: boolean;
+  /** A folder's entries (tests); fs.readdirSync otherwise. Missing: none. */
+  list?: (dir: string) => { name: string; dir: boolean }[];
 }
 
 const inside = (child: string, parent: string) => {
@@ -104,8 +127,25 @@ const inside = (child: string, parent: string) => {
 };
 const same = (a: string, b: string) => path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase();
 
+/** What labelLow labels (lowTargets). */
+export interface LowTargets {
+  dirs: string[];
+  files: string[];
+  medium?: string[];
+  /** w5615: the locked folders, labelled whole (labelTree). */
+  trees?: string[];
+  /**
+   * Review w6377: the shared lock's folders on the way (cache, cache/nuget) that hold workers' folders. Nothing inside one
+   * is labelled through a link (a worker could swap a child for a junction while its parent is Low). Under "on"
+   * (`guardFirst`) they turn Medium before anything inside them goes Low, from the top; under off one is left Medium while
+   * a locked folder inside it could not be labelled Low.
+   */
+  guard?: string[];
+  guardFirst?: boolean;
+}
+
 /** The folders and files to label Low. Exported for tests. */
-export function lowTargets(i: LowTargetsInput): { dirs: string[]; files: string[]; medium: string[] } {
+export function lowTargets(i: LowTargetsInput): LowTargets & { medium: string[]; trees: string[]; guard: string[] } {
   const exists = i.exists ?? fs.existsSync;
   // The daemon's and the secrets' folders, and the daemon's own where it sits in the root: never labelled, either way.
   const keep = new Set(MEDIUM_CHILDREN.map((c) => c.toLowerCase()));
@@ -137,8 +177,13 @@ export function lowTargets(i: LowTargetsInput): { dirs: string[]; files: string[
     }
     dirs.push(path.join(i.root, c.name));
   }
-  // lowEnv's APPDATA and LOCALAPPDATA live here; labelLow makes it when it is missing.
-  if (!i.children.some((c) => c.name.toLowerCase() === 'home')) dirs.push(path.join(i.root, 'home'));
+  // w6947: every worker child that is missing is made here (labelLow makes and labels it), as home always was (lowEnv's
+  // APPDATA and LOCALAPPDATA live there): the root is Medium, so a Low worker cannot make one, and on a root that started
+  // fenced (LothLaptop's V:\ffw, 2026-11-29) player-cache and gamedata never existed, so player_cache.py and every data
+  // write of a slot player were refused. Not repo, tools or sandboxes (NOT_MADE_CHILDREN), nor a root child an extra names.
+  const made = new Set(i.children.map((c) => c.name.toLowerCase()));
+  for (const e of i.extra ?? []) if (e && inside(e, i.root) && !same(e, i.root)) made.add(path.relative(i.root, e).split(/[\\/]/)[0].toLowerCase());
+  for (const c of WORKER_CHILDREN) if (write.has(c) && !made.has(c) && !NOT_MADE_CHILDREN.includes(c)) dirs.push(path.join(i.root, c));
   for (const e of i.extra ?? []) {
     if (!e || inside(e, i.root) || dirs.some((d) => same(d, e))) continue;
     if (inside(e, i.appDir) && !(i.allowInAppDir ?? []).some((a) => !!a && same(a, e))) continue;
@@ -169,22 +214,249 @@ export function lowTargets(i: LowTargetsInput): { dirs: string[]; files: string[
     if (i.toolsChildren) {
       // w5959: a child that holds a virtual disk, with toolsDiskLock on, stays Medium like MEDIUM_TOOLS (toolsDiskPlan).
       const kept = new Set((i.toolsKeepMedium?.children ?? []).map((c) => c.toLowerCase()));
-      dirs.splice(at, 1, ...i.toolsChildren.filter((c) => c.dir && !MEDIUM_TOOLS.includes(c.name.toLowerCase()) && !kept.has(c.name.toLowerCase())).map((c) => path.join(tools, c.name)));
+      dirs.splice(at, 1, ...i.toolsChildren.filter((c) => c.dir && !keptMediumTool(c.name) && !kept.has(c.name.toLowerCase())).map((c) => path.join(tools, c.name)));
       medium.push(tools, ...MEDIUM_TOOLS.map((c) => path.join(tools, c)));
-      for (const c of i.toolsChildren) if (c.dir && kept.has(c.name.toLowerCase()) && !MEDIUM_TOOLS.includes(c.name.toLowerCase())) medium.push(path.join(tools, c.name));
+      // w6101: the old shims folder, while it is still there (agents started before the move run it), stays Medium.
+      for (const c of i.toolsChildren) if (c.dir && c.name.toLowerCase() === OLD_TOOLS_SHIMS) medium.push(path.join(tools, c.name));
+      for (const c of i.toolsChildren) if (c.dir && kept.has(c.name.toLowerCase()) && !keptMediumTool(c.name)) medium.push(path.join(tools, c.name));
       // Its disks after it: one that inherited Low turned Medium with the folder; one Low on its own is raised itself.
       medium.push(...(i.toolsKeepMedium?.disks ?? []).filter((d) => medium.some((m) => same(path.dirname(d), m))));
     } else medium.push(path.join(tools, 'node'));
   }
   medium.push(...fenced, ...lockedStore);
-  return { dirs, files, medium };
+  // w6101: the shims moved to <root>/tools-medium/shims, first on every agent's PATH, Medium ones included. tools-medium is
+  // never labelled (MEDIUM_ONLY_CHILDREN), but a rollout before w5539 labelled it Low, which nothing undid (w5876's review):
+  // there a Low worker could rename the shims folder away (the parent's FILE_DELETE_CHILD) or plant a command in it. Both
+  // are kept Medium (labelLow relabels only one that reads Low).
+  const tm = i.children.find((c) => c.dir && c.name.toLowerCase() === TOOLS_MEDIUM_CHILD);
+  if (tm) medium.push(path.join(i.root, tm.name), path.join(i.root, tm.name, 'shims'));
+  const { trees, guard } = sharedLockLabels(i, dirs, medium);
+  return { dirs, files, medium, trees, guard, guardFirst: !!i.sharedLock };
 }
 
-/** The children of `<root>/tools` only the daemon and `worker.ts tools` write, kept Medium (w5717 node; w5838 the rest). */
-export const MEDIUM_TOOLS = ['node', 'low', 'unity-low', 'shims'];
+/**
+ * w5615: the shared lock's part of lowTargets (LowTargetsInput.sharedLock): moves its folders between `dirs` and `medium`
+ * and answers the ones labelLow labels all of (`trees`). Only folders under a worker child the fence labels (`dirs`).
+ * tools is left to lowTargets' own rule above: it already keeps node, low, unity-low, uv and gh Medium.
+ */
+function sharedLockLabels(i: LowTargetsInput, dirs: string[], medium: string[]): { trees: string[]; guard: string[] } {
+  const exists = i.exists ?? fs.existsSync;
+  const link = i.isLink ?? isLinkFs;
+  const list = i.list ?? ((d: string) => {
+    try {
+      return fs.readdirSync(d, { withFileTypes: true }).map((e) => ({ name: e.name, dir: e.isDirectory() && !e.isSymbolicLink() }));
+    } catch {
+      return [];
+    }
+  });
+  const abs = (rel: string) => path.join(i.root, ...rel.split('/'));
+  const at = (p: string) => dirs.findIndex((d) => same(d, p));
+  const under = (p: string) => dirs.some((d) => inside(p, d)) || medium.some((m) => same(m, p));
+  // Review w6362: a link a worker planted under off or warn at a folder on the way (cache/nuget a junction to the daemon's
+  // folder) or at a locked one would have icacls label its target, alone or walked. Neither it nor anything under it is
+  // labelled; labelLow's walk skips links inside a locked folder.
+  const viaLink = (p: string) => {
+    for (let q = p; inside(q, i.root) && !same(q, i.root); q = path.dirname(q)) if (link(q)) return true;
+    return false;
+  };
+  const locked = sharedLockRel(false).map(abs).filter((p) => under(p) && !viaLink(p));
+  if (!i.sharedLock) {
+    // Back to Low where "on" left them Medium (labelLow touches one only when it does not read Low). Only the locked folders
+    // are walked whole; the parents are labelled alone (review w6355 H1): workers write the rest of `cache` (cache/slots),
+    // and a walk of it could meet a junction they planted.
+    const back = locked.filter((p) => exists(p));
+    const all = [...sharedLockParents(false).keys()].map(abs);
+    for (const p of all.filter(viaLink)) if (at(p) >= 0) dirs.splice(at(p), 1);
+    const parents = all.filter((p) => (under(p) || at(p) >= 0) && exists(p) && !viaLink(p));
+    // Review w6374: the locked folders first, then the folders on the way, deepest first (cache/nuget before cache). A
+    // parent Low while a locked child is still Medium lets a worker rename that child aside and plant a junction in its
+    // place before the walk reaches it; a child labelled Low under a Medium parent cannot be swapped.
+    for (const p of parents) if (at(p) >= 0) dirs.splice(at(p), 1);
+    for (const p of back) if (at(p) < 0) dirs.push(p);
+    dirs.push(...[...parents].sort((a, b) => b.length - a.length));
+    return { trees: back, guard: parents };
+  }
+  const guard: string[] = [];
+  // Parents first, from the top: each leaves `dirs` for `medium`, its other children join `dirs` on their own.
+  for (const [rel, names] of [...sharedLockParents(false)].sort((a, b) => a[0].length - b[0].length)) {
+    const p = abs(rel);
+    if (!under(p) && !medium.some((m) => same(m, path.dirname(p)))) continue;
+    if (viaLink(p)) {
+      // Neither Low nor Medium: whatever it leads to keeps its label.
+      const k = at(p);
+      if (k >= 0) dirs.splice(k, 1);
+      continue;
+    }
+    const k = at(p);
+    if (k >= 0) dirs.splice(k, 1);
+    medium.push(p);
+    guard.push(p);
+    const kids = list(p).filter((c) => c.dir && !names.has(c.name) && !link(path.join(p, c.name))).map((c) => path.join(p, c.name));
+    // Review w6374: swapped for a link while it was listed, the names came from wherever that leads: none is labelled.
+    if (viaLink(p)) continue;
+    dirs.push(...kids);
+  }
+  for (const p of locked) {
+    const k = at(p);
+    if (k >= 0) dirs.splice(k, 1);
+    medium.push(p);
+  }
+  return { trees: locked, guard };
+}
 
-/** Where the daemon writes the workers' shims on Windows with a root (w5838): a Medium folder, not the Low slots mailbox. */
+/**
+ * The children of `<root>/tools` only the daemon and `worker.ts tools` write, kept Medium (w5717 node; w5838 the rest; w7004 the
+ * placed uv and gh, which Low agents read and run: server/agentUvGh.ts; w7004 the pinned rustup and Rust toolchain: server/agentRust.ts).
+ */
+export const MEDIUM_TOOLS = ['node', 'low', 'unity-low', 'uv', 'gh', 'python', 'rust'];
+
+/**
+ * w6101: `<root>/tools/shims`, the Windows shims folder from w5838 until the move to `<root>/tools-medium/shims`. Out of
+ * MEDIUM_TOOLS, but never labelled Low while it is there: agents started before the move still run it first on their
+ * PATH. The daemon removes it once none does (dropOldToolsShims); `tools` is Medium, so no Low worker makes it again.
+ */
+export const OLD_TOOLS_SHIMS = 'shims';
+/**
+ * w7004: the stages and put-aside copies of the placed uv, gh and rust (server/agentUvGh.ts, `uv-<version>.part-<ts>`,
+ * `gh.old-<ts>`; server/agentRust.ts), left out of the walk: one it labelled Low mid-placement would carry that label into `tools\uv` with the
+ * rename. Left alone, they inherit Medium from `tools`.
+ */
+const UV_GH_PASSING = /^(?:uv|gh|python|rust)(?:-\d[\w.]*\.part(?:-\d+)?|\.old-\d+)$/i;
+/** A tools child the fence keeps Medium: MEDIUM_TOOLS, uv's and gh's stages (w7004), and the old shims folder while it is there (w6101). */
+const keptMediumTool = (name: string) => MEDIUM_TOOLS.includes(name.toLowerCase()) || name.toLowerCase() === OLD_TOOLS_SHIMS || UV_GH_PASSING.test(name);
+
+/**
+ * Where the daemon wrote the workers' shims on Windows from w5838 (a Medium folder, not the Low slots mailbox) until w6101
+ * moved them to `<root>/tools-medium/shims` (pathFence.ts enforcedShimDir), the one name on every OS. Still written, and
+ * Medium (OLD_TOOLS_SHIMS), only while an agent host started before the move has it on its PATH (agentHost.ts
+ * hostsWithPathDir); then removed (dropOldToolsShims).
+ */
 export const toolsShimsDir = (root: string) => path.join(root, 'tools', 'shims');
+
+/**
+ * The files the daemon writes in the shims folder on Windows (w6101): unity-slot, ff-leftovers, ff-pr and ffu-slot, each
+ * a `sh` script and a `.cmd`. installPythonShim writes none on Windows. A test writes them all and compares.
+ */
+export const WINDOWS_SHIM_FILES = ['ff-leftovers', 'ff-leftovers.cmd', 'ff-pr', 'ff-pr.cmd', 'ffu-slot', 'ffu-slot.cmd', 'unity-slot', 'unity-slot.cmd'];
+
+/**
+ * w6101: what sits in a Windows shims folder that the daemon does not write (WINDOWS_SHIM_FILES), by name. Every agent's
+ * PATH starts there, so a `git.cmd` planted while `tools-medium` was still Low (a rollout before w5539) would run for
+ * Medium agents too. The daemon moves each one out (quarantineStrayShims). A folder that cannot be read answers its error.
+ */
+export function strayShimFiles(dir: string, list: (d: string) => string[] = (d) => fs.readdirSync(d)): { strays: string[]; error?: string } {
+  try {
+    const want = new Set(WINDOWS_SHIM_FILES);
+    // The temporary files writeAtomic and the installers leave on a failed write (`….tmp`) run by no bare name.
+    return { strays: list(dir).filter((n) => !want.has(n.toLowerCase()) && !n.toLowerCase().endsWith('.tmp')).sort() };
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === 'ENOENT' ? { strays: [] } : { strays: [], error: (e as Error).message };
+  }
+}
+
+/** w6101: the Windows shims folder, `<root>/tools-medium/shims`: the name macOS and Linux use (pathFence.ts enforcedShimDir). */
+export const windowsShimsDir = (root: string) => path.join(root, TOOLS_MEDIUM_CHILD, 'shims');
+
+/**
+ * w6101: the Windows daemon's shims at start. They are written to `<root>/tools-medium/shims` (windowsShimsDir), first on
+ * new agents' PATH. `<root>/tools/shims` (toolsShimsDir, Medium) is written too only while an agent host started before
+ * the move has it on its PATH (`waits`, hostsWithPathDir); dropOldToolsShims removes it once none does. A failed write in
+ * the new folder falls back to the old one, which is Medium, so recovery needs nobody at the machine; it is a WARNING.
+ * Answers the folder to put first on PATH (undefined if neither could be written) and whether the old one is still needed.
+ */
+export function windowsShims(root: string, o: { write: (dir: string) => void; waits: () => string[]; log: (l: string) => void }): { bin: string | undefined; oldNeeded: boolean } {
+  const dir = windowsShimsDir(root);
+  const old = toolsShimsDir(root);
+  try {
+    o.write(dir);
+  } catch (e) {
+    o.log(`unity slots: WARNING: could not write the shims in ${dir} (${(e as Error).message}); new agents get ${old} first on their PATH instead, which Low workers cannot write either, and the next daemon start tries again (w6101)`);
+    try {
+      o.write(old);
+      return { bin: old, oldNeeded: true };
+    } catch (e2) {
+      o.log(`unity slots: WARNING: could not write the shims in ${old} either: ${(e2 as Error).message} (w6101)`);
+      return { bin: undefined, oldNeeded: false };
+    }
+  }
+  const w = o.waits();
+  if (!w.length) {
+    o.log(`unity slots: the shims are in ${dir}, first on agents' PATH (w6101); no agent host has ${old} on its PATH, so it is not written and goes`);
+    return { bin: dir, oldNeeded: false };
+  }
+  try {
+    o.write(old);
+  } catch (e) {
+    o.log(`unity slots: WARNING: could not write the shims in ${old}: ${(e as Error).message}; agents started before the move to ${dir} run what is left there (w6101)`);
+  }
+  o.log(`unity slots: the shims are in ${dir}, first on new agents' PATH (w6101); ${old} is written too for the ${w.length} agent host(s) started before the move that have it on their PATH (${w.join(', ')}), and goes once they have ended`);
+  return { bin: dir, oldNeeded: true };
+}
+
+/**
+ * w6101: removes `<root>/tools/shims` once no agent host has it on its PATH (`waits`), looked at now and then every
+ * `everyMs`. `tools` is Medium, so no Low worker can make it again or swap it for a link. Answers the timer while it
+ * still waits (cleared by itself once the folder is gone), or undefined.
+ */
+export function dropOldToolsShims(root: string, o: { waits: () => string[]; log: (l: string) => void; everyMs?: number; remove?: (p: string) => void; exists?: (p: string) => boolean }): ReturnType<typeof setInterval> | undefined {
+  const old = toolsShimsDir(root);
+  const remove = o.remove ?? removeEntry;
+  const tryDrop = (): boolean => {
+    let w: string[];
+    try {
+      w = o.waits();
+    } catch {
+      return false;
+    }
+    if (w.length) return false;
+    try {
+      if (!(o.exists ?? fs.existsSync)(old)) return true;
+      remove(old);
+      o.log(`unity slots: removed the old shims folder ${old}: no agent host has it on its PATH (w6101)`);
+    } catch (e) {
+      o.log(`unity slots: WARNING: could not remove the old shims folder ${old}: ${(e as Error).message}; tried again in a minute (w6101)`);
+      return false;
+    }
+    return true;
+  };
+  if (tryDrop()) return undefined;
+  const t = setInterval(() => {
+    if (tryDrop()) clearInterval(t);
+  }, o.everyMs ?? 60_000);
+  t.unref?.();
+  return t;
+}
+
+/**
+ * w6101: moves each file in the Windows shims folder that the daemon does not write (strayShimFiles) into
+ * `<root>/tools-medium/quarantine/shims-<time>-<pid>`, a folder no agent has on its PATH and no worker writes, where a
+ * person can look at it; nothing is deleted. Each move is a WARNING; one that fails says so and leaves the file. At start
+ * and again once the fence has labelled (`tools-medium` may have read Low until then).
+ */
+export function quarantineStrayShims(root: string, o: { log: (l: string) => void; list?: (d: string) => string[]; rename?: (from: string, to: string) => void; mkdir?: (d: string) => void; now?: () => number }): string[] {
+  const dir = windowsShimsDir(root);
+  const s = strayShimFiles(dir, o.list);
+  if (s.error) o.log(`unity slots: WARNING: could not read ${dir} to look for files the daemon does not write there: ${s.error} (w6101)`);
+  if (!s.strays.length) return [];
+  const to = path.join(root, TOOLS_MEDIUM_CHILD, 'quarantine', `shims-${(o.now ?? Date.now)()}-${process.pid}`);
+  const moved: string[] = [];
+  try {
+    (o.mkdir ?? ((d) => fs.mkdirSync(d, { recursive: true })))(to);
+  } catch (e) {
+    o.log(`unity slots: WARNING: could not make ${to} to move ${s.strays.join(', ')} out of ${dir}: ${(e as Error).message}; left in place (w6101)`);
+    return [];
+  }
+  for (const n of s.strays) {
+    try {
+      (o.rename ?? fs.renameSync)(path.join(dir, n), path.join(to, n));
+      moved.push(n);
+      o.log(`unity slots: WARNING: ${path.join(dir, n)} is not a shim the daemon writes, and every agent's PATH starts in this folder; moved to ${to} (w6101)`);
+    } catch (e) {
+      o.log(`unity slots: WARNING: ${path.join(dir, n)} is not a shim the daemon writes, and could not be moved out: ${(e as Error).message}; left in place (w6101)`);
+    }
+  }
+  return moved;
+}
 
 type Ran = { code: number | null; stdout: string; stderr: string };
 export type Exec = (cmd: string, args: string[], o?: { timeoutMs?: number }) => Promise<Ran>;
@@ -193,11 +465,22 @@ export type Exec = (cmd: string, args: string[], o?: { timeoutMs?: number }) => 
 export const isLabelledLow = (icaclsOut: string) => /Mandatory Label\\Low Mandatory Level/i.test(icaclsOut);
 /** Whether icacls says this path carries a Low label of its own, not an inherited one (`(I)`). Exported for tests. */
 export const isExplicitLow = (icaclsOut: string) => /Mandatory Label\\Low Mandatory Level:(?!\(I\))/i.test(icaclsOut);
+/** Whether icacls says this path carries a Medium label of its own (w5615). Exported for tests. */
+export const isExplicitMedium = (icaclsOut: string) => /Mandatory Label\\Medium Mandatory Level:(?!\(I\))/i.test(icaclsOut);
+
+/**
+ * Review w6380: the WARNING for a path labelLow leaves alone because a name in it ends in a dot or a space (fsLink.ts
+ * isTrickName): Windows would open the path without it, perhaps a junction beside it. Quoted, so a trailing space shows.
+ * Exported for tests.
+ */
+export const trickWarning = (p: string) =>
+  `worker integrity: WARNING: ${JSON.stringify(p)} has a name ending in a dot or a space, or a device name such as NUL, skipped: not labelled, since icacls would open another path (perhaps a junction beside it) or fail on it (w6380, w6452)`;
 
 /**
  * Labels each target Low unless it is already, and says what it did. icacls' label on a folder with (OI)(CI) reaches
  * the files already in it (measured, w5333). Never throws: a target it cannot label is reported, and the caller runs its
- * agents unfenced when any failed.
+ * agents unfenced when any failed. A target with a name ending in a dot or a space is skipped with a WARNING, not a
+ * failure (review w6380), as a link is.
  *
  * Setting a mandatory label needs WRITE_OWNER on the path. An owner has only READ_CONTROL and WRITE_DAC by right, so where
  * the account's write comes from a group ACE (BEAST's F:\ffw inherits Authenticated Users:(M) from the drive, and the
@@ -205,9 +488,47 @@ export const isExplicitLow = (icaclsOut: string) => /Mandatory Label\\Low Mandat
  * still change the DACL, so labelLow then grants the account Full on the path and labels it again (measured on BEAST,
  * w5402: denied, then the grant, then the label succeeds and reaches the files inside).
  */
-export async function labelLow(t: { dirs: string[]; files: string[]; medium?: string[] }, exec: Exec, say: (line: string) => void, account = currentAccount()): Promise<boolean> {
+export async function labelLow(t: LowTargets, exec: Exec, say: (line: string) => void, account = currentAccount(), isLink: (p: string) => boolean = isLinkFs): Promise<boolean> {
   let ok = true;
+  // Review w6377: a path inside a guarded folder (cache, cache/nuget), or one on the way to it, that is a link now: icacls
+  // would label where it leads (the daemon's folder, when a worker moved cache/slots aside and planted a junction there).
+  const guard = t.guard ?? [];
+  const tops = guard.filter((g) => !guard.some((h) => !same(h, g) && inside(g, h)));
+  const linkedOnTheWay = (p: string) => {
+    const top = tops.find((g) => inside(p, g));
+    if (!top) return false;
+    for (let q = p; inside(q, top); q = path.dirname(q)) if (isLink(q)) return true;
+    return false;
+  };
+  // Under "on", guarded folders that could not turn Medium first: nothing inside one is labelled Low this pass.
+  const open: string[] = [];
+  // w5615: a shared-lock folder is labelled whole: files a Low worker made there carry a Low label of their own. Never with
+  // icacls /T, which follows junctions with or without /L (review w6355 H1, measured): a junction a worker planted in the
+  // seed before "on" would get its target relabelled. transcriptLabels.ts labelTree walks it and skips every link.
+  const tree = (p: string) => (t.trees ?? []).some((x) => same(x, p));
   const setLabel = async (p: string, label: string) => {
+    if (tree(p)) {
+      // Imported here: transcriptLabels.ts imports this file.
+      const { icaclsOf, labelTree } = await import('../server/transcriptLabels.ts');
+      const found: string[] = [];
+      const odd: string[] = [];
+      const low = label === LOW_LABEL;
+      const links = await labelTree(p, low ? 'low' : 'medium', icaclsOf(exec), account, found, odd);
+      for (const o of odd) say(trickWarning(o));
+      if (!links) return;
+      if (low) {
+        say(`worker integrity: WARNING: ${p} holds ${links} link${links === 1 ? '' : 's'} (a junction or symlink), skipped: not followed, not labelled (w5615)`);
+        return;
+      }
+      // Review w6362: a link a worker planted under off or warn, left in a locked seed, leads every reader of the seed to
+      // wherever it points (a folder the worker writes). The folder holding it is Medium now, so once removed it stays
+      // gone; only the link goes, never what it leads to (fsLink.ts removeLink).
+      for (const l of found) {
+        removeLink(l);
+        say(`worker integrity: removed link ${l} from the locked ${p} (a junction or symlink a worker made before "on"; its target is kept) (w5615)`);
+      }
+      return;
+    }
     let r = await exec('icacls', [p, '/setintegritylevel', label], { timeoutMs: 30 * 60_000 });
     if (r.code !== 0 && account && /access is denied/i.test(r.stderr + r.stdout)) {
       const g = await exec('icacls', [p, '/grant', `${account}:${label.startsWith('(OI)') ? '(OI)(CI)' : ''}F`], { timeoutMs: 30 * 60_000 });
@@ -222,7 +543,33 @@ export async function labelLow(t: { dirs: string[]; files: string[]; medium?: st
   // Medium with its parent.
   const own = (p: string) => (t.medium ?? []).some((m) => same(path.dirname(p), m));
   const failed: string[] = [];
+  const tricked = new Set<string>();
   const one = async (p: string, label: string) => {
+    if (hasTrickName(p)) {
+      // Review w6380: not a failure either, or a worker could turn the fence off by planting such a name. Said once, though
+      // a child of a folder kept Medium comes here twice.
+      if (!tricked.has(p)) say(trickWarning(p));
+      tricked.add(p);
+      return;
+    }
+    if (linkedOnTheWay(p)) {
+      // Not a failure: a worker could otherwise turn the fence off by planting a link. Its own folder is not labelled.
+      say(`worker integrity: WARNING: ${p} is (or lies below) a junction or symlink now, not labelled: icacls would label where it leads (w6377)`);
+      return;
+    }
+    if (open.some((g) => inside(p, g))) {
+      say(`worker integrity: WARNING: left ${p} as it is: the folder above it could not turn Medium first (w6377)`);
+      return;
+    }
+    // Review w6377, off: a folder on the way stays Medium while a locked folder inside it is not Low yet, so the next pass
+    // walks that one under a Medium parent, where no worker can swap it for a junction.
+    if (!t.guardFirst && guard.some((g) => same(g, p))) {
+      const stuck = failed.filter((f) => inside(f, p));
+      if (stuck.length) {
+        say(`worker integrity: WARNING: left ${p} Medium: ${stuck.join(', ')} could not be labelled Low (w6377)`);
+        return;
+      }
+    }
     try {
       if (!fs.existsSync(p)) {
         if (label === LOW_LABEL) fs.mkdirSync(p, { recursive: true });
@@ -238,6 +585,29 @@ export async function labelLow(t: { dirs: string[]; files: string[]; medium?: st
       say(`worker integrity: could not label ${p} Low: ${(e as Error).message}`);
     }
   };
+  // Review w6377: under "on" the folders on the way turn Medium before their children go Low, from the top. While cache is
+  // Low a worker can move a child of it aside and plant a junction in its place; once cache is Medium it cannot, and each
+  // child is read for a link (linkedOnTheWay) just before it is labelled.
+  if (t.guardFirst) {
+    for (const g of [...guard].sort((a, b) => a.length - b.length)) {
+      if (open.some((o) => inside(g, o))) {
+        open.push(g);
+        continue;
+      }
+      try {
+        if (!fs.existsSync(g)) continue;
+        if (hasTrickName(g)) throw new Error('its name, or a name on the way to it, ends in a dot or a space or is a device name such as NUL, so icacls would open another path or fail on it (w6380, w6452)');
+        if (isLink(g) || linkedOnTheWay(path.dirname(g))) throw new Error('it is (or lies below) a junction or symlink now');
+        const now = await exec('icacls', [g], { timeoutMs: 60_000 });
+        if (now.code === 0 && isExplicitMedium(now.stdout)) continue;
+        await setLabel(g, MEDIUM_LABEL);
+        say(`worker integrity: kept ${g} Medium`);
+      } catch (e) {
+        open.push(g);
+        say(`worker integrity: WARNING: could not keep ${g} Medium before its children, so they are left as they are: ${(e as Error).message} (w6377)`);
+      }
+    }
+  }
   for (const d of t.dirs) await one(d, LOW_LABEL);
   for (const f of t.files) await one(f, 'low');
   // Folders kept Medium inside a Low one (lowTargets' medium): only those that exist and inherited Low. A failure here is
@@ -245,9 +615,12 @@ export async function labelLow(t: { dirs: string[]; files: string[]; medium?: st
   // whose LowCopies then sweeps it before every run), the Unity junctions and the shims every agent runs (w5877).
   for (const p of t.medium ?? []) {
     try {
-      if (!fs.existsSync(p)) continue;
+      if (!fs.existsSync(p) || open.some((o) => inside(p, o))) continue;
+      if (hasTrickName(p)) throw new Error('its name, or a name on the way to it, ends in a dot or a space or is a device name such as NUL, so icacls would open another path or fail on it (w6380, w6452)');
+      if (linkedOnTheWay(p)) throw new Error('it is (or lies below) a junction or symlink now (w6377)');
       const now = await exec('icacls', [p], { timeoutMs: 60_000 });
-      if (now.code !== 0 || !isLabelledLow(now.stdout)) continue;
+      // w5615: a shared-lock folder until it carries Medium of its own (its parent's Medium reaches it inherited, not its files).
+      if (now.code !== 0 || (tree(p) ? isExplicitMedium(now.stdout) : !isLabelledLow(now.stdout))) continue;
       // A child that could not get its own Low label would turn Medium with its parent, and workers could no longer write it.
       const stuck = failed.filter((f) => same(path.dirname(f), p));
       if (stuck.length) {
@@ -287,6 +660,56 @@ export async function lowRunners(root: string, exec: Exec, o: { list?: (dir: str
   return low;
 }
 
+/**
+ * w7229: the staging folder of a runner move (runnerMove.ts stageDirOf) checked before a copy is made there: throws when
+ * icacls cannot read it or says it is labelled Low, so a Low worker can write it (and plant a file in a staged bin).
+ */
+export async function runnerStageCheck(dir: string, exec: Exec): Promise<void> {
+  const r = await exec('icacls', [dir], { timeoutMs: 60_000 });
+  if (r.code !== 0) throw new Error(`icacls could not read the staging folder ${dir}: ${(r.stderr || r.stdout).trim().slice(-200)}`);
+  if (isLabelledLow(r.stdout)) throw new Error(`the staging folder ${dir} is labelled Low, so a worker could write the copy before it starts: not staged there (w7229)`);
+}
+
+/**
+ * w7229: a runner folder just re-made inside `<root>/ffu-runners` (runnerMove.ts copy, before its listener is ever started
+ * there) labelled Medium when it came in Low: the backstop behind staging in a Medium folder. The move staged its copy in
+ * `<root>/tmp/runner-place` until w7229, which the fence labels Low, and a rename within one volume keeps the folder's
+ * security descriptor, so the copy arrived carrying that Low label as an inherited one (`(I)`) although `ffu-runners` is
+ * Medium: BEAST's ffu-beast, 2026-11-30 07:19Z, whose listener then ran at Low and whose every job died in 'Set up
+ * runner' (Git Bash 0xC0000022). It reads only the two job exes: a file with a Low label of its own would keep it, which
+ * a copy the daemon made in a Medium folder does not have. Labelling the folder `(OI)(CI)medium`
+ * reaches the files inside (labelLow, measured w5333); where icacls is denied for want of WRITE_OWNER the account is given
+ * Full on the folder first (labelLow, w5402). Throws when a job exe still reads Low afterwards, so the move fails safe: the
+ * copy is removed and the runner keeps running where it was. Answers what it did, or undefined when nothing was Low.
+ */
+export async function keepRunnerMedium(dir: string, exec: Exec, account = currentAccount()): Promise<string | undefined> {
+  const exes = ['Runner.Worker.exe', 'Runner.Listener.exe'].map((e) => path.join(dir, 'bin', e));
+  const low = async () => {
+    const out: string[] = [];
+    for (const exe of exes) {
+      if (!fs.existsSync(exe)) continue;
+      const r = await exec('icacls', [exe], { timeoutMs: 60_000 });
+      if (r.code !== 0) throw new Error(`icacls could not read ${exe}: ${(r.stderr || r.stdout).trim().slice(-200)}`);
+      if (isLabelledLow(r.stdout)) out.push(exe);
+    }
+    return out;
+  };
+  if (!(await low()).length) return undefined;
+  let r = await exec('icacls', [dir, '/setintegritylevel', MEDIUM_LABEL], { timeoutMs: 10 * 60_000 });
+  let granted = false;
+  if (r.code !== 0 && account && /access is denied/i.test(r.stderr + r.stdout)) {
+    const g = await exec('icacls', [dir, '/grant', `${account}:(OI)(CI)F`], { timeoutMs: 10 * 60_000 });
+    if (g.code === 0) {
+      granted = true;
+      r = await exec('icacls', [dir, '/setintegritylevel', MEDIUM_LABEL], { timeoutMs: 10 * 60_000 });
+    }
+  }
+  if (r.code !== 0) throw new Error(`labelling ${dir} Medium failed: ${(r.stderr || r.stdout).trim().slice(-200)}`);
+  const still = await low();
+  if (still.length) throw new Error(`${still.join(', ')} still labelled Low after labelling ${dir} Medium, so its jobs would start at Low`);
+  return `labelled ${dir} Medium (it came in Low from the staging folder)${granted ? `, after giving ${account} Full on it` : ''} (w7229)`;
+}
+
 /** A virtual disk's file name: a WSL distro's `ext4.vhdx`, a Hyper-V or Docker disk. */
 const DISK_IMAGE = /\.vhdx?$/i;
 
@@ -307,7 +730,7 @@ const DISK_IMAGE = /\.vhdx?$/i;
 export function lowDiskImages(root: string, toolsChildren: { name: string; dir: boolean }[] | undefined, list: (dir: string) => string[] = (d) => { try { return fs.readdirSync(d); } catch { return []; } }): string[] {
   const found: string[] = [];
   for (const c of toolsChildren ?? []) {
-    if (!c.dir || MEDIUM_TOOLS.includes(c.name.toLowerCase())) continue;
+    if (!c.dir || keptMediumTool(c.name)) continue;
     const dir = path.join(root, 'tools', c.name);
     for (const f of list(dir)) if (DISK_IMAGE.test(f)) found.push(path.join(dir, f));
   }
@@ -357,6 +780,26 @@ export const execSync: ExecSync = (cmd, args) => {
   const r = spawnSync(cmd, args, { encoding: 'utf8', timeout: 60_000, windowsHide: true });
   return { code: r.status, stdout: r.stdout ?? '', stderr: r.stderr || (r.error ? r.error.message : '') };
 };
+
+export type ExecAsync = (cmd: string, args: string[]) => Promise<Ran>;
+
+/**
+ * w6479: execSync's answer without holding the daemon's event loop: the program starts from the spawn thread
+ * (server/spawnThread.ts) and the loop runs on while it does (PowerShell's lock of a Low copy took 7.8 s of a 14.9 s
+ * block on LothDesktop). The same timeout; a program that did not exit (a timeout, a kill) or could not start answers code
+ * null and the error's message, as spawnSync's does.
+ */
+export const execOffThread: ExecAsync = (cmd, args) =>
+  new Promise((resolve) =>
+    execFileOffThread(cmd, args, { timeout: 60_000, windowsHide: true, maxBuffer: 64 * 1024 * 1024 }, (err, stdout, stderr) => {
+      const code = !err ? 0 : typeof err.code === 'number' ? err.code : null;
+      resolve({ code, stdout: stdout ?? '', stderr: stderr || (err && code === null ? err.message : '') });
+    }),
+  );
+
+/** One program a LowCopies step runs: run by `exec` (make, check) or `execAsync` (makeAsync). */
+type Step = { cmd: string; args: string[] };
+const powershell = (script: string): Step => ({ cmd: 'powershell.exe', args: ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')] });
 
 /** A file's SHA-256, read in 1 MB pieces: about 250 ms for claude.exe's 300 MB (measured on BEAST, w5838). */
 export function fileHash(p: string): string {
@@ -476,7 +919,54 @@ export function lockCopyScript(p: string): string {
   ].join('\n');
 }
 
-const psqLock = (s: string) => `'${s.replace(/'/g, "''")}'`;
+// w6321 review (w6325): PowerShell also ends a single-quoted string at the curly quotes U+2018, U+2019, U+201A and
+// U+201B, so each of them is doubled as well as the ASCII one.
+const psqLock = (s: string) => `'${s.replace(/['‘’‚‛]/g, '$&$&')}'`;
+
+/**
+ * w6321: a PowerShell script that removes these files with .NET's File.Delete (DeleteFileW: DELETE access alone, which the
+ * folder's delete-child right gives where the file's own access list is read and run only), and says `gone <i>` or
+ * `err <i> <why>` for each. Exported for tests.
+ */
+export function deleteFilesScript(paths: readonly string[]): string {
+  // Each path once, in a list a loop walks (w6325: a line a path, with the path in it twice, made about 730 characters of
+  // command line a path, and past about 44 paths Windows refused the call, ENAMETOOLONG).
+  return [
+    "$ErrorActionPreference = 'Stop'",
+    `$p = @(${paths.map(psqLock).join(',')})`,
+    'for ($i = 0; $i -lt $p.Count; $i++) { try { [System.IO.File]::Delete($p[$i]); if ([System.IO.File]::Exists($p[$i])) { "kept $i" } else { "gone $i" } } catch { "err $i " + $_.Exception.GetBaseException().Message } }',
+  ].join('\n');
+}
+
+/**
+ * w6321 review (w6325): the paths in batches of at most DELETE_BATCH, each script at most DELETE_SCRIPT_CHARS long, so its
+ * call (base64 of UTF-16: 8/3 characters a script character, about 21,000) stays well inside Windows' 32,767-character
+ * command line. A single path longer than that still gets a batch of its own (its call then fails alone). Exported for tests.
+ */
+export const DELETE_BATCH = 20;
+export const DELETE_SCRIPT_CHARS = 8_000;
+export function deleteBatches(paths: readonly string[]): string[][] {
+  const out: string[][] = [];
+  let cur: string[] = [];
+  for (const p of paths) {
+    if (cur.length && (cur.length >= DELETE_BATCH || deleteFilesScript([...cur, p]).length > DELETE_SCRIPT_CHARS)) {
+      out.push(cur);
+      cur = [];
+    }
+    cur.push(p);
+  }
+  if (cur.length) out.push(cur);
+  return out;
+}
+
+/**
+ * w6417: whether this daemon makes Low copies at all: Windows, `workerIntegrity: "low"` and a worker root, the same three
+ * lowSetup starts from. The daemon makes its LowCopies the first time a copy is asked for when this holds, so a copy is
+ * there from the daemon's start, never only once the start's labelling (half an hour on LothDesktop) is done.
+ */
+export function lowCopiesWanted(cfg: { workerIntegrity?: string; root?: string }, platform: NodeJS.Platform): boolean {
+  return platform === 'win32' && cfg.workerIntegrity === 'low' && !!cfg.root;
+}
 
 /**
  * The Low-labelled copies of claude, node and gh in `<root>\tools\low` the daemon runs (w5333, w5540, w5430): a process
@@ -504,13 +994,58 @@ export class LowCopies {
   private exec: ExecSync;
   private account: string | undefined;
   private hash: (p: string) => string;
+  private remove: (p: string) => void;
+  /** w6321: the old copies already said kept (still running) in this daemon run. */
+  private keptSaid = new Set<string>();
+  private execAsync: ExecAsync;
+  /**
+   * w6479: the names a make still in flight (makeAsync, awaiting its PowerShell or icacls) has taken for its copy: a make
+   * that runs meanwhile neither picks one, nor removes it or its `.part` as an old copy or a stray. Empty between makes,
+   * so a make that runs alone does exactly what it did before.
+   */
+  private busy = new Set<string>();
 
-  constructor(root: string, say: (line: string) => void, exec: ExecSync = execSync, account: string | undefined = currentAccount(), hash: (p: string) => string = fileHash) {
+  constructor(root: string, say: (line: string) => void, exec: ExecSync = execSync, account: string | undefined = currentAccount(), hash: (p: string) => string = fileHash, remove: (p: string) => void = removeEntry, execAsync?: ExecAsync) {
     this.root = root;
     this.say = say;
     this.exec = exec;
     this.account = account;
     this.hash = hash;
+    this.remove = remove;
+    // A test's own exec answers makeAsync's steps too, so both runs see the same programs.
+    this.execAsync = execAsync ?? (exec === execSync ? execOffThread : async (cmd, args) => exec(cmd, args));
+  }
+
+  /** Runs a step body with `exec`, each program in turn: a throw from it is thrown into the body, where a call was. */
+  private drive<T>(g: Generator<Step, T, Ran>): T {
+    let n = g.next();
+    while (!n.done) {
+      let r: Ran;
+      try {
+        r = this.exec(n.value.cmd, n.value.args);
+      } catch (e) {
+        n = g.throw(e);
+        continue;
+      }
+      n = g.next(r);
+    }
+    return n.value;
+  }
+
+  /** drive's twin for makeAsync: each program runs off the event loop (execAsync), the same programs in the same order. */
+  private async driveAsync<T>(g: Generator<Step, T, Ran>): Promise<T> {
+    let n = g.next();
+    while (!n.done) {
+      let r: Ran;
+      try {
+        r = await this.execAsync(n.value.cmd, n.value.args);
+      } catch (e) {
+        n = g.throw(e);
+        continue;
+      }
+      n = g.next(r);
+    }
+    return n.value;
   }
 
   private sourceHash(exe: string): string {
@@ -531,80 +1066,175 @@ export class LowCopies {
    * be removed, so the copy goes to the next free name (`<base>-<size>-<mtime>-<n>`) instead of holding the fence.
    */
   make(exe: string): string | undefined {
+    return this.drive(this.makeSteps(exe));
+  }
+
+  /**
+   * w6479: make, with its programs (PowerShell's lock and removals, icacls) run off the daemon's event loop: the same
+   * programs in the same order, so the same copy, label and access list. The daemon's start (lowSetup) makes its copies so.
+   */
+  makeAsync(exe: string): Promise<string | undefined> {
+    return this.driveAsync(this.makeSteps(exe));
+  }
+
+  /** make's body: each program it runs is a step (yield), answered by drive or driveAsync. */
+  private *makeSteps(exe: string): Generator<Step, string | undefined, Ran> {
+    // Copies made by another make while this one waits on a program (makeAsync) are that make's: never pruned by this one.
+    const before = new Set(this.copies.keys());
     try {
       const st = fs.statSync(exe);
       const dir = lowToolsDir(this.root);
       fs.mkdirSync(dir, { recursive: true });
-      this.folderCheck(dir);
+      yield* this.folderCheck(dir);
       this.sweep(dir);
       const base = path.basename(exe, path.extname(exe));
       const stem = `${base}-${st.size}-${Math.floor(st.mtimeMs)}`;
       const want = this.sourceHash(exe);
-      let copy: string | undefined;
-      for (let n = 0; n < COPY_SLOTS && !copy; n++) {
-        const p = path.join(dir, `${stem}${n ? `-${n}` : ''}${path.extname(exe)}`);
-        if (!fs.existsSync(p)) {
-          copy = p;
-          break;
-        }
-        const ours = this.copies.get(p)?.source === exe;
-        if (ours && this.sameAs(p, want)) return p;
+      const names = Array.from({ length: COPY_SLOTS }, (_, n) => path.join(dir, `${stem}${n ? `-${n}` : ''}${path.extname(exe)}`));
+      for (const p of names) if (this.copies.get(p)?.source === exe && fs.existsSync(p) && this.sameAs(p, want)) return p;
+      // w6321: every taken name is an earlier run's copy or not its source's bytes, so all of them go in one pass (one
+      // PowerShell call where Node cannot remove them, removeCopies); one still running is kept and its name skipped.
+      const taken = names.filter((p) => fs.existsSync(p) && !this.busy.has(p));
+      for (const p of taken) {
         if (!this.sameAs(p, want)) this.say(`worker integrity: WARNING: the Low copy ${p} is not ${exe} (its bytes differ, or it cannot be read); made again (w5838)`);
         else this.say(`worker integrity: ${p} was made by an earlier daemon run; made again, never taken over (w5838)`);
-        try {
-          removeEntry(p);
-          this.copies.delete(p);
-          copy = p;
-        } catch {
-          /* still running from an earlier daemon run: the next name, and the next start removes it */
-        }
       }
-      if (!copy) throw new Error(`no free name for it in ${dir} (${COPY_SLOTS} copies of it still running?)`);
+      const kept = yield* this.removeCopies(taken);
+      for (const [p, why] of kept) {
+        this.keptSaid.add(p);
+        this.say(`worker integrity: could not remove ${p} (${why}); its name is skipped (w6321)`);
+      }
+      const copy = names.find((p) => !fs.existsSync(p) && !this.busy.has(p));
+      if (!copy) {
+        // w6085 (item 1 of the w5838 reviews): every name is held by a copy still running from an earlier daemon run.
+        // Said loudly: at the daemon's start this turns the Low fence off and holds sandbox runs until the next start;
+        // before a run (check) that run is held and the next one tries again. A name frees as its program exits.
+        const held = names.filter((p) => fs.existsSync(p) || this.busy.has(p)).map((p) => path.basename(p));
+        this.say(`worker integrity: WARNING: no free name for the Low copy of ${exe} in ${dir}: all ${COPY_SLOTS} names are taken by copies still running from earlier daemon runs (${held.join(', ')}); a name frees as its program exits, and nothing of it is run until then (w6085)`);
+      }
+      if (!copy) throw new Error(`no free name for it in ${dir}: ${COPY_SLOTS} copies of it could not be removed; the last said: ${[...kept.values()].pop() ?? 'nothing'} (w6321)`);
+      this.busy.add(copy);
+      try {
+        return yield* this.place(exe, copy, want, dir, before);
+      } finally {
+        this.busy.delete(copy);
+      }
+    } catch (e) {
+      this.say(`worker integrity: WARNING: could not make a Low copy of ${exe}: ${(e as Error).message}`);
+      return undefined;
+    }
+  }
+
+  /** makeSteps' copy, lock and check of `exe` at the free name `copy` (held in busy meanwhile); throws why it could not. */
+  private *place(exe: string, copy: string, want: string, dir: string, before: Set<string>): Generator<Step, string, Ran> {
+    {
       const part = `${copy}.part`;
       fs.rmSync(part, { force: true });
       fs.copyFileSync(exe, part);
       // w5904: the access list and the Low label in one call, while the `.part` is still Medium (no label: a Low worker
       // cannot open it for writing), and only then its name. icacls' two calls are the fallback, with a WARNING.
-      const ps = this.exec('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', Buffer.from(lockCopyScript(part), 'utf16le').toString('base64')]);
+      const ps = yield powershell(lockCopyScript(part));
       const locked = ps.code === 0 && /^ok$/m.test(ps.stdout);
       if (!locked) this.say(`worker integrity: WARNING: could not lock the Low copy ${copy} in one call (${(ps.stderr || ps.stdout).trim().slice(-200) || 'no answer'}); labelled and made read-only in two, so a Low worker may write it in between (w5904)`);
       fs.renameSync(part, copy);
       let g: Ran | undefined;
       if (!locked) {
-        const r = this.exec('icacls', [copy, '/setintegritylevel', 'low']);
+        const r = yield { cmd: 'icacls', args: [copy, '/setintegritylevel', 'low'] };
         if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim().slice(-300));
-        g = this.account ? this.exec('icacls', [copy, ...readOnlyGrants(this.account)]) : undefined;
+        g = this.account ? (yield { cmd: 'icacls', args: [copy, ...readOnlyGrants(this.account)] }) : undefined;
       }
-      const now = this.exec('icacls', [copy]);
+      const now = yield { cmd: 'icacls', args: [copy] };
       if (now.code !== 0 || !isExplicitLow(now.stdout)) throw new Error(`it is not labelled Low (${(now.stderr || now.stdout).trim().slice(-200)})`);
       const readOnly = (locked || g?.code === 0) && isReadOnlyCopy(now.stdout);
       if (!readOnly) this.say(`worker integrity: WARNING: could not make the Low copy ${copy} read-only (${g ? (g.stderr || g.stdout).trim().slice(-200) || 'its access list still lets someone write it' : locked ? 'its access list still lets someone write it' : 'no account name'}); it is hashed in full before every run, as every copy is (w5838)`);
       // Checked once it is labelled and read-only, so nothing written before that is run.
       if (this.hash(copy) !== want) throw new Error(`its bytes differ from ${exe} after copying`);
       this.copies.set(copy, { source: exe, readOnly });
-      for (const old of fs.readdirSync(dir)) {
-        if (old !== path.basename(copy) && old.startsWith(`${base}-`)) {
-          try {
-            fs.rmSync(path.join(dir, old), { force: true });
-            this.copies.delete(path.join(dir, old));
-          } catch {
-            /* still running: the next start removes it */
-          }
-        }
-      }
+      yield* this.prune(dir, copy, before);
       return copy;
-    } catch (e) {
-      this.say(`worker integrity: could not make a Low copy of ${exe}: ${(e as Error).message}`);
-      return undefined;
     }
+  }
+
+  /**
+   * w6321: removes earlier copies (its own older ones and every earlier daemon run's) of claude, node and gh, all but
+   * `keep`: the names and the disk come back by themselves. Windows refuses to remove a file a live process runs (measured
+   * on LothDesktop: Node's rmSync and .NET's File.Delete both, EPERM / access denied), so one still running stays and is
+   * tried again after the next copy is made; it is said once per daemon run, not at every make.
+   */
+  private *prune(dir: string, keep: string, before: Set<string>): Generator<Step, void, Ran> {
+    // This run's copies of other programs stay (each still its program's copy); its own older one of `keep`'s program goes.
+    // w6479: so do the copies another make made or is making while this one waited (not in `before`, or busy).
+    const current = new Set([...this.copies].filter(([p, c]) => p !== keep && (c.source !== this.copies.get(keep)?.source || !before.has(p))).map(([p]) => p));
+    const old = fs.readdirSync(dir).filter((n) => LOW_COPY_NAME.test(n)).map((n) => path.join(dir, n)).filter((p) => p !== keep && !current.has(p) && !this.busy.has(p));
+    for (const [p, why] of yield* this.removeCopies(old)) {
+      if (this.keptSaid.has(p)) continue;
+      this.keptSaid.add(p);
+      this.say(`worker integrity: kept the old Low copy ${p} (${why}); tried again after the next copy is made (w6321)`);
+    }
+  }
+
+  /**
+   * w6321: removes these copies; answers the ones still there, each with why. Node 22's unlink (libuv) opens a file for
+   * FILE_WRITE_ATTRIBUTES as well as DELETE, which a read-only copy's access list (OWNER RIGHTS:(RX)) refuses, so it
+   * answers EPERM (measured on LothDesktop: Node 22.17.1 EPERM, Node 24.22.1 removes it); .NET's File.Delete
+   * (DeleteFileW) asks for DELETE alone, which the folder's delete-child right gives, so those go in one PowerShell call.
+   * A copy a live process runs is refused by Windows either way (measured), so it is never removed.
+   */
+  private *removeCopies(paths: readonly string[]): Generator<Step, Map<string, string>, Ran> {
+    const kept = new Map<string, string>();
+    const retry: { p: string; why: string }[] = [];
+    for (const p of paths) {
+      try {
+        this.remove(p);
+        this.copies.delete(p);
+      } catch (e) {
+        const err = e as NodeJS.ErrnoException;
+        const why = err.code ?? err.message;
+        let file = false;
+        try {
+          file = fs.lstatSync(p).isFile();
+        } catch {
+          /* gone after all */
+        }
+        if (file && (err.code === 'EPERM' || err.code === 'EACCES')) retry.push({ p, why });
+        else if (fs.existsSync(p)) kept.set(p, `${why}: ${err.message}`.slice(0, 300));
+        else this.copies.delete(p);
+      }
+    }
+    if (!retry.length) return kept;
+    const nodeSaid = new Map(retry.map((x) => [x.p, x.why]));
+    // w6325: one call a batch, so a long backlog fits the command line; a batch whose call fails (refused, a timeout, a
+    // throw) keeps only its own paths, each said with that call's own error, and the next batch still runs.
+    for (const batch of deleteBatches(retry.map((x) => x.p))) {
+      let r: Ran;
+      try {
+        r = yield powershell(deleteFilesScript(batch));
+      } catch (e) {
+        r = { code: null, stdout: '', stderr: (e as Error).message };
+      }
+      const said = new Map<number, string>();
+      for (const l of r.stdout.split(/\r?\n/)) {
+        const m = /^(gone|kept|err) (\d+) ?(.*)$/.exec(l.trim());
+        if (m) said.set(Number(m[2]), m[1] === 'err' ? m[3] : m[1]);
+      }
+      batch.forEach((p, i) => {
+        if (!fs.existsSync(p)) {
+          this.copies.delete(p);
+          return;
+        }
+        const ps = said.get(i) ?? ((r.stderr || r.stdout).trim().slice(-200) || `no answer (exit ${r.code})`);
+        kept.set(p, `Node: ${nodeSaid.get(p)}; File.Delete: ${ps}`.slice(0, 300));
+      });
+    }
+    return kept;
   }
 
   /**
    * w5838 re-review (w5877): whether `tools/low` really is Medium. If labelLow could not keep it so, a Low worker can plant
    * a DLL beside the copies at any time, so the folder is swept before every run too, with a WARNING once.
    */
-  private folderCheck(dir: string): void {
-    const r = this.exec('icacls', [dir]);
+  private *folderCheck(dir: string): Generator<Step, void, Ran> {
+    const r = yield { cmd: 'icacls', args: [dir] };
     const open = r.code !== 0 || isLabelledLow(r.stdout);
     if (open && !this.folderOpen) this.say(`worker integrity: WARNING: ${dir} is not labelled Medium, so Low workers may write it; it is swept before every run of a copy (w5838)`);
     this.folderOpen = open;
@@ -627,6 +1257,8 @@ export class LowCopies {
     for (const n of fs.readdirSync(dir)) {
       if (LOW_COPY_NAME.test(n)) continue;
       const p = path.join(dir, n);
+      // w6479: a make still in flight's `.part` (makeAsync) is its copy being made, not a stray.
+      if (n.endsWith('.part') && this.busy.has(p.slice(0, -'.part'.length))) continue;
       try {
         removeEntry(p);
         this.say(`worker integrity: WARNING: removed ${p}: it is not a copy the daemon made (planted while the folder was Low?) (w5838)`);
@@ -698,7 +1330,7 @@ export function ghConfigDirFor(env: NodeJS.ProcessEnv, exists: (p: string) => bo
   return exists(path.join(dir, 'hosts.yml')) ? dir : undefined;
 }
 
-export const lowUnityDir = (root: string) => path.join(root, 'tools', 'unity-low');
+export { lowUnityDir };
 
 /**
  * Junctions `<root>\tools\unity-low\<version>` to each installed editor's `Editor` folder, for FF_UNITY_EDITOR_ROOT
@@ -707,7 +1339,7 @@ export const lowUnityDir = (root: string) => path.join(root, 'tools', 'unity-low
  * gets its own Low server and no Medium editor's compile can reach it (measured, w5347; docs/worker-root.md 4.1). The
  * junctions live in the root; nothing on the install's drive is written. Returns the versions it has.
  */
-export async function lowUnityJunctions(root: string, editors: { version: string; bin: string }[], exec: Exec, say: (line: string) => void): Promise<string[]> {
+export async function lowUnityJunctions(root: string, editors: { version: string; bin: string }[], exec: Exec, say: (line: string) => void, list: (dir: string) => string[] = (d) => fs.readdirSync(d)): Promise<string[]> {
   const dir = lowUnityDir(root);
   const have: string[] = [];
   try {
@@ -747,9 +1379,10 @@ export async function lowUnityJunctions(root: string, editors: { version: string
   // just checked go.
   let names: string[] = [];
   try {
-    names = fs.readdirSync(dir);
-  } catch {
-    /* nothing to sweep */
+    names = list(dir);
+  } catch (err) {
+    // w6085 (item 5 of the w5838 reviews): a folder that cannot be read is not swept, so what was planted there stays; said.
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') say(`worker integrity: WARNING: could not read ${dir} to sweep it, so anything planted there stays: ${(err as Error).message} (w6085)`);
   }
   for (const n of names) {
     if (have.includes(n)) continue;
@@ -777,12 +1410,10 @@ export function junctionLeadsTo(link: string, target: string, readlink: (p: stri
 /**
  * Low-integrity Roslyn compiler servers that run from an install's own path rather than a junction under the root:
  * every Medium compile on the machine would reach them and fail with CS2012 (w5347). The daemon ends them as soon as it
- * sees one; a worker that started Unity by the install's path is told why in its own failed run. Exported for tests.
+ * sees one; a worker that started Unity by the install's path is told why in its own failed run. w6857: the test lives in
+ * compilerServer.ts (isStrayLowServer), shared with that advice.
  */
-export function strayLowServers(servers: { pid: number; rid: number; dll: string }[], root: string): number[] {
-  const under = lowUnityDir(root).toLowerCase();
-  return servers.filter((s) => s.rid > 0 && s.rid < 0x2000 && s.dll && !path.resolve(s.dll).toLowerCase().startsWith(under)).map((s) => s.pid);
-}
+export { strayLowServers } from './compilerServer.ts';
 
 /**
  * w5546 (lothsahn: "workers can't read the secrets and daemon folders on any OS"): the read half of the Windows fence. A
@@ -797,10 +1428,14 @@ export function strayLowServers(servers: { pid: number; rid: number; dll: string
  * which holds only the apps runs on that machine were given; macOS and Linux give each run only its own).
  *
  * Never on the system drive (lothsahn: "Never touch C: on Windows"): a target that is, or resolves through a junction to,
- * the system drive is skipped and said (BEAST's daemon and secrets are junctions into C:\ffw-anchor).
+ * the system drive is skipped and said (a junction out to C:, as the root plan once gave BEAST's daemon and secrets; BEAST has none, w7178).
  */
 export const NO_READ_UP = { dir: 'S:(ML;OICI;NWNR;;;ME)', file: 'S:(ML;;NWNR;;;ME)' };
 export const READ_BACK = { dir: 'S:(ML;OICI;NW;;;ME)', file: 'S:(ML;;NW;;;ME)' };
+/** What a label not set because the read fence changed is said as (w6120). */
+const STOPPED = 'not set: the read fence changed (w6120)';
+/** A label target that gives a path back to workers (no No-Read-Up): setting it only ever opens (w6120). */
+const givenBack = (x: { sddl: string }) => !x.sddl.includes('NWNR');
 
 export interface LabelTarget {
   path: string;
@@ -860,8 +1495,14 @@ export function onSystemDrive(p: string, systemDrive = process.env.SystemDrive |
 
 const psq = (s: string) => `'${s.replace(/'/g, "''")}'`;
 
-/** The PowerShell that sets each label and prints `ok <i>` or `err <i> <win32 error>` per target. Exported for tests. */
-export function labelScript(t: readonly LabelTarget[]): string {
+/**
+ * The PowerShell that sets each label and prints `ok <i>` or `err <i> <win32 error>` per target. With `stop` (w6120), before
+ * each closing (No-Read-Up) target it reads the read fence's mode file, and from the first time that does not hold `want`
+ * on it prints `stopped <i>` for each closing target instead of setting it; a given-back target is always set. Exported
+ * for tests.
+ */
+export function labelScript(t: readonly LabelTarget[], stop?: { file: string; want: string }): string {
+  const set = (x: LabelTarget, i: number) => `$r = [FfLabel]::Set(${psq(x.path)}, ${psq(x.sddl)}); if ($r -eq 0) { 'ok ${i}' } else { 'err ${i} ' + $r }`;
   return [
     "$ErrorActionPreference = 'Stop'",
     'Add-Type -TypeDefinition @"',
@@ -878,7 +1519,8 @@ export function labelScript(t: readonly LabelTarget[]): string {
     '  }',
     '}',
     '"@',
-    ...t.map((x, i) => `$r = [FfLabel]::Set(${psq(x.path)}, ${psq(x.sddl)}); if ($r -eq 0) { 'ok ${i}' } else { 'err ${i} ' + $r }`),
+    ...(stop ? ['$ffStop = $false', `function FfWanted { try { return ([IO.File]::ReadAllText(${psq(stop.file)}).Trim() -eq ${psq(stop.want)}) } catch { return $false } }`] : []),
+    ...t.map((x, i) => (stop && !givenBack(x) ? `if (-not $ffStop -and -not (FfWanted)) { $ffStop = $true }; if ($ffStop) { 'stopped ${i}' } else { ${set(x, i)} }` : set(x, i))),
   ].join('\n');
 }
 
@@ -886,8 +1528,17 @@ export function labelScript(t: readonly LabelTarget[]): string {
  * Sets the No-Read-Up labels (w5546). A target on the system drive is skipped and said; one refused for want of
  * WRITE_OWNER gets the account's Full grant first (as labelLow, w5402) and is tried again. Returns whether every label not
  * skipped was set; never throws.
+ *
+ * `still` (w6120): whether this pass is still wanted (the read fence still `on`). Once it is not, no closing step starts:
+ * the label run does not start, no more grants are made for closed paths, and the retry after the grants sets only the
+ * given-back paths that were refused (a given-back label only opens, and a closed parent set by the first run would
+ * otherwise keep the folder inside it closed until the next pass opens it). Returns false then, said as a stop, so the next
+ * pass (the new mode's) sets what it wants. `stopUnless` (the mode file and the mode wanted) stops a label run between its
+ * Sets too (labelScript); the Set going at that moment runs to its end, as one Set walks a folder inside Windows.
  */
-export async function labelNoReadUp(t: readonly LabelTarget[], exec: Exec, say: (line: string) => void, o: { account?: string; systemDrive?: (p: string) => boolean; grant?: boolean; what?: string } = {}): Promise<boolean> {
+export async function labelNoReadUp(t: readonly LabelTarget[], exec: Exec, say: (line: string) => void, o: { account?: string; systemDrive?: (p: string) => boolean; grant?: boolean; what?: string; still?: () => boolean; stopUnless?: { file: string; want: string; onStop?: () => void } } = {}): Promise<boolean> {
+  let stopped = false;
+  const still = () => !stopped && (o.still ?? (() => true))();
   const sys = o.systemDrive ?? ((p: string) => onSystemDrive(p));
   const todo: LabelTarget[] = [];
   for (const x of t) {
@@ -901,45 +1552,64 @@ export async function labelNoReadUp(t: readonly LabelTarget[], exec: Exec, say: 
     todo.push(x);
   }
   if (!todo.length) return true;
+  if (!still()) {
+    say(`worker integrity: read labels not set on ${todo.length} path(s): the read fence changed before the label run started (${o.what ?? "the daemon's folder, secrets and root.json"}); the next pass sets the new mode's`);
+    return false;
+  }
   // w5980: the given-back paths first. Setting a closed folder's label walks everything inside it, so a given-back folder
   // labelled after its closed parent sat closed until the walk reached its own label: on LothDesktop the gh shim's
   // app\machine\ghApp.ts read as missing to Low workers for minutes (15:54-15:55 UTC, 2026-11-26). A given-back folder that
   // already carries its explicit label keeps it through the parent's walk (the explicit label comes first and wins).
   todo.sort((a, b) => Number(a.sddl.includes('NWNR')) - Number(b.sddl.includes('NWNR')));
   const runOnce = async (list: readonly LabelTarget[]) => {
-    const script = labelScript(list);
+    const script = labelScript(list, o.stopUnless);
     const r = await exec('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], { timeoutMs: 10 * 60_000 });
     const failed = new Map<number, string>();
     const seen = new Set<number>();
     for (const line of r.stdout.split(/\r?\n/)) {
-      const m = /^(ok|err) (\d+)(?: (\d+))?$/.exec(line.trim());
+      const m = /^(ok|err|stopped) (\d+)(?: (\d+))?$/.exec(line.trim());
       if (!m) continue;
       seen.add(Number(m[2]));
       if (m[1] === 'err') failed.set(Number(m[2]), m[3] ?? '?');
+      if (m[1] === 'stopped') {
+        stopped = true;
+        failed.set(Number(m[2]), STOPPED);
+      }
     }
     list.forEach((_, i) => !seen.has(i) && failed.set(i, `no answer (${(r.stderr || r.stdout).trim().slice(-200)})`));
     return failed;
   };
   let failed = await runOnce(todo);
+  if (stopped) say(`worker integrity: the read fence changed during the label run: ${[...failed.values()].filter((c) => c === STOPPED).length} closed path(s) left without their label`);
   const account = o.account ?? currentAccount();
   const denied = [...failed].filter(([, c]) => c === '5').map(([i]) => todo[i]);
   // w5749: the owner's folders on the system drive get their label only (lothsahn's go), never a grant.
   if (denied.length && account && o.grant !== false) {
+    // w6120: once the mode changed, only the given-back paths (which open) are granted and set again, never a closed one.
+    const retry: LabelTarget[] = [];
     for (const x of denied) {
+      if (!givenBack(x) && (stopped || (stopped = !still()))) continue;
       const g = await exec('icacls', [x.path, '/grant', `${account}:${x.sddl.includes('OICI') ? '(OI)(CI)' : ''}F`], { timeoutMs: 30 * 60_000 });
       if (g.code === 0) say(`worker integrity: gave ${account} Full on ${x.path}, which setting its label needs (WRITE_OWNER)`);
+      retry.push(x);
     }
-    const again = await runOnce(denied);
+    if (!stopped && !still()) stopped = true;
+    const list = stopped ? retry.filter(givenBack) : retry;
+    if (stopped) say(`worker integrity: the read fence changed: ${denied.length - list.length} closed path(s) refused for want of WRITE_OWNER get no grant or retry and stay without their label${list.length ? `; setting the ${list.length} given-back one(s) only` : ''}`);
+    const again = list.length ? await runOnce(list) : new Map<number, string>();
     const rest = new Map<number, string>();
     for (const [i, c] of failed) {
-      const j = denied.indexOf(todo[i]);
-      if (j < 0) rest.set(i, c);
-      else if (again.has(j)) rest.set(i, again.get(j)!);
+      const j = list.indexOf(todo[i]);
+      if (j >= 0) {
+        if (again.has(j)) rest.set(i, again.get(j)!);
+      } else if (stopped && denied.includes(todo[i])) rest.set(i, STOPPED);
+      else rest.set(i, c);
     }
     failed = rest;
   }
   for (const [i, c] of failed) say(`worker integrity: could not set ${todo[i].sddl} on ${todo[i].path}: ${c}`);
   say(`worker integrity: read labels set on ${todo.length - failed.size} of ${todo.length} paths (${o.what ?? "No-Read-Up on the daemon's folder, secrets and root.json; their worker reads given back"})`);
+  if (stopped) o.stopUnless?.onStop?.();
   return failed.size === 0;
 }
 
@@ -962,7 +1632,8 @@ export async function openNoReadUp(t: readonly LabelTarget[], exec: Exec, say: (
  * The C# of relabelInside: walks each root, never into a reparse point nor below a skipped (read-back) folder, leaves the
  * label targets themselves alone (but walks into them), and on every other path with an EXPLICIT label at Medium or above
  * adds No-Read-Up (close) or takes it off (open), keeping the label's level, flags and other rights. Prints `set <path>`,
- * `err <code> <path>` and last `done <looked at> <changed> <failed>`. No `$` or backtick inside: it sits in a PowerShell
+ * `err <code> <path>`, `stopped <looked at>` once the stop file no longer holds the wanted mode (w6120; checked every 256
+ * paths, an empty stop file name never), and last `done <looked at> <changed> <failed>`. No `$` or backtick inside: it sits in a PowerShell
  * here-string.
  */
 const RELABEL_CS = String.raw`using System; using System.IO; using System.Collections.Generic; using System.Runtime.InteropServices; using System.Text.RegularExpressions;
@@ -989,13 +1660,18 @@ public static class FfWalk {
     int n; if (l.StartsWith("S-1-16-") && int.TryParse(l.Substring(7), out n)) return n; return -1;
   }
   static bool Inherited(string flags) { for (int i = 0; i + 1 < flags.Length; i += 2) if (flags.Substring(i, 2) == "ID") return true; return false; }
-  public static string[] Run(string[] roots, string[] skip, string[] targets, bool close) {
+  static bool Wanted(string stopFile, string wantMode) {
+    if (stopFile.Length == 0) return true;
+    try { return File.ReadAllText(stopFile).Trim() == wantMode; } catch { return false; }
+  }
+  public static string[] Run(string[] roots, string[] skip, string[] targets, bool close, string stopFile, string wantMode) {
     var o = new List<string>(); var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
     var sk = new HashSet<string>(skip, StringComparer.OrdinalIgnoreCase); var tg = new HashSet<string>(targets, StringComparer.OrdinalIgnoreCase);
     var rx = new Regex(@"\(ML;([A-Z]*);([A-Z]*);;;([A-Z0-9-]+)\)");
     var st = new Stack<KeyValuePair<string, bool>>(); foreach (var r in roots) st.Push(new KeyValuePair<string, bool>(r, true));
-    int looked = 0, changed = 0, failed = 0;
+    int looked = 0, changed = 0, failed = 0, steps = 0;
     while (st.Count > 0) {
+      if (steps++ % 256 == 0 && !Wanted(stopFile, wantMode)) { o.Add("stopped " + looked); break; }
       var e = st.Pop(); string p = e.Key.TrimEnd('\\'); if (!seen.Add(p) || sk.Contains(p)) continue;
       FileAttributes a; try { a = File.GetAttributes(p); } catch { continue; }
       if (!e.Value && (a & FileAttributes.ReparsePoint) != 0) continue;
@@ -1024,9 +1700,9 @@ public static class FfWalk {
 }`;
 
 /** The PowerShell that runs RELABEL_CS on these roots. Exported for tests. */
-export function relabelScript(roots: readonly string[], skip: readonly string[], targets: readonly string[], close: boolean): string {
+export function relabelScript(roots: readonly string[], skip: readonly string[], targets: readonly string[], close: boolean, stop?: { file: string; want: string }): string {
   const arr = (a: readonly string[]) => `@(${a.map(psq).join(', ')})`;
-  return ["$ErrorActionPreference = 'Stop'", 'Add-Type -TypeDefinition @"', RELABEL_CS, '"@', `[FfWalk]::Run([string[]]${arr(roots)}, [string[]]${arr(skip)}, [string[]]${arr(targets)}, $${close})`].join('\n');
+  return ["$ErrorActionPreference = 'Stop'", 'Add-Type -TypeDefinition @"', RELABEL_CS, '"@', `[FfWalk]::Run([string[]]${arr(roots)}, [string[]]${arr(skip)}, [string[]]${arr(targets)}, $${close}, ${psq(stop?.file ?? '')}, ${psq(stop?.want ?? '')})`].join('\n');
 }
 
 /**
@@ -1039,13 +1715,17 @@ export function relabelScript(roots: readonly string[], skip: readonly string[],
  * closed folders gets NR too, keeping its level; `open` takes that NR off again. Read-back folders, the label targets
  * themselves, reparse points and the system drive are never touched. Returns whether every path that needed it was set;
  * never throws.
+ *
+ * `stopUnless` (w6120, close only): the read fence's mode file and the mode this pass sets; the walk stops once the file
+ * holds another (checked every 256 paths), and false is returned, said as a stop. Stopping leaves fewer paths closed,
+ * never more. `open` always walks to the end: it is the way back.
  */
-export async function relabelInside(t: readonly LabelTarget[], mode: 'close' | 'open', exec: Exec, say: (line: string) => void, o: { systemDrive?: (p: string) => boolean } = {}): Promise<boolean> {
+export async function relabelInside(t: readonly LabelTarget[], mode: 'close' | 'open', exec: Exec, say: (line: string) => void, o: { systemDrive?: (p: string) => boolean; stopUnless?: { file: string; want: string; onStop?: () => void } } = {}): Promise<boolean> {
   const sys = o.systemDrive ?? ((p: string) => onSystemDrive(p));
   const roots = t.filter((x) => x.sddl === NO_READ_UP.dir && !sys(x.path)).map((x) => x.path);
   if (!roots.length) return true;
   const skip = t.filter((x) => x.sddl === READ_BACK.dir).map((x) => x.path);
-  const script = relabelScript(roots, skip, t.map((x) => x.path), mode === 'close');
+  const script = relabelScript(roots, skip, t.map((x) => x.path), mode === 'close', mode === 'close' ? o.stopUnless : undefined);
   const r = await exec('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], { timeoutMs: 10 * 60_000 });
   const lines = r.stdout.split(/\r?\n/).map((l) => l.trim());
   const done = lines.map((l) => /^done (\d+) (\d+) (\d+)$/.exec(l)).find(Boolean);
@@ -1056,8 +1736,11 @@ export async function relabelInside(t: readonly LabelTarget[], mode: 'close' | '
   const errs = lines.filter((l) => l.startsWith('err '));
   for (const e of errs.slice(0, 20)) say(`worker integrity: explicit label inside a closed folder: ${e}`);
   const [looked, changed, failed] = done.slice(1).map(Number);
-  if (changed || failed) say(`worker integrity: ${mode === 'close' ? 'No-Read-Up added to' : 'No-Read-Up taken off'} ${changed} explicitly labelled path(s) inside the closed folders (${looked} looked at${failed ? `, ${failed} could not be` : ''})`);
-  return failed === 0;
+  const stopped = lines.some((l) => /^stopped \d+$/.test(l));
+  if (stopped) o.stopUnless?.onStop?.();
+  if (stopped) say(`worker integrity: the read fence changed during the walk inside the closed folders: stopped after ${looked} path(s), ${changed} given No-Read-Up; the next pass sets the new mode's`);
+  else if (changed || failed) say(`worker integrity: ${mode === 'close' ? 'No-Read-Up added to' : 'No-Read-Up taken off'} ${changed} explicitly labelled path(s) inside the closed folders (${looked} looked at${failed ? `, ${failed} could not be` : ''})`);
+  return failed === 0 && !stopped;
 }
 
 /** An empty label SACL: setting it takes a path's explicit label off, so it inherits its parent's again (w5749, measured). */

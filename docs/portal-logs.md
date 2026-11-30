@@ -188,7 +188,14 @@ is back, the same worker session's calls work again with nothing restarted. Read
    their own time and the portal's functions on the stack under them (the minute's totals), then up to three `stall profile:
    block of 1.4 s ending …` lines from the samples taken in each longest block alone (w2044: a once-a-second save sums to
    seconds a minute without ever being the block), and keeps the profile in `<dataDir>/profiles` (the
-   newest six; an ops worker opens one in Chrome DevTools' Performance panel). A window with no stall is dropped.
+   newest six; an ops worker opens one in Chrome DevTools' Performance panel). A window with no stall is dropped. A page's
+   state build of 300 ms or more gets its own line at its window's end, stall or none (w6382): `stall profile: state build
+   of 711 ms ending … Own time: … In the portal's functions: …`, from that build's samples alone (10 ms apart, so a
+   function under 10 ms may be missed); match it to the `page socket open` line whose phases it explains by the time.
+   The windows overlap (w6416): the next one starts before the last one ends, since a start with no profile running makes
+   V8 rebuild its code map by walking the whole heap (1.1-1.7 s on the portal, once a minute, which the loop watch then
+   called a stall the profiler named itself by). A roll of 250 ms or more says where its time went: `stall profile: the
+   window's roll took … ms (next start … ms, end … ms, summaries … ms; N nodes, M samples)`.
 3. `regex: "review:|attachments:"` after that: a worker's publish landing (`publishes N file(s) … from <machine>`) is
    the proof that machine's path works again.
 
@@ -213,10 +220,30 @@ message:
   w5861 it is the only copy the page loads (it no longer fetches `/api/state` first, unless an attempt fails or has not
   opened after 2.5 s). `<n> sessions` (w5907) is how many sessions it carried: on a first open those the page shows
   (live, chats, named by a shown request or a sandbox's newest 12, or active in the last 3 days; the older finished ones
-  stay on the server and a view fetches one from `GET /api/sessions?ids=`), and with `changed` a reconnect within
-  10 minutes that got only the sessions changed since the state it held (the page sends its `sessionsRev` as `have`).
+  stay on the server and a view fetches one from `GET /api/sessions?ids=`), and with `changed` a reconnect that
+  got only the sessions changed since the state it held (the page sends its `sessionsRev` as `have`).
+  Since w6382 that holds across a portal restart too: the revs are saved in `session-revs.json` with a content key per
+  session (server/pageState.ts `SessionRevs`), and the start logs `session revs: <n> kept, <n> changed since the last
+  run`. `(build <ms> [<phase> <ms>, ...] json <ms>)` (w6382) names the build's slowest phases of 5 ms or more
+  (server/index.ts `appStateIn`; `kept` is leaving out the parts the page holds unchanged). `(<n> checked)` (w6382) is
+  how many sessions that build looked at again rather than take from `PageSessionsCache`: about 650 of 13,500 on
+  2026-11-27, the ones the page shows, since only a session that drops off the page is remembered as off. Until w6456 a
+  reconnect after a gap over 10 minutes sent no `have` and got every session again (1.9-4.5 MB that day); since then a
+  page sends it after any gap, and the server takes it while the token's run is this one or one of the last 8 saved
+  (`SessionRevs.since`). A page copy that gains or loses its last report with no change to its session (3 days idle, or
+  a shown request naming it) is a new rev too (`SessionRevs.pageCopy`, saved in `session-revs.json`), so the delta
+  still lands where a fresh load does.
 - `page socket first state sent: <login> via <path>, <ms>ms after the open` (w5861): only when handing the first state to
   the network took a second or more, which on a slow path means the page was still taking it in.
+- `page socket ready: <login> via <via>, <ms>ms: open <ms>, first state <ms>, parse <ms>, render <ms>, server build <ms> <KB>; <ms>ms since the page began loading[, script at <ms>ms][, saved copy on screen at <ms>ms]`
+  (w6336, w6763): the page's own timing of its first connect, sent once a socket's first state is on screen. "since the
+  page began loading" is `performance.now()`, so it counts the HTML and script download too. `script at` is when the
+  page's script began running. `saved copy on screen at` (w6763) is when the page had drawn its saved copy of its last
+  state (IndexedDB `ff-page`, shared/pageCache.ts): a usable page before any socket. That copy is saved at most once a
+  minute while the tab is visible and once more as it is hidden or closed, drawn only by the same web build within 24 h,
+  and cleared at sign-out. The first socket of such a load sends the copy's `have` and `parts` (with `u=<login>`, so the
+  server takes them only for that person), and its `page socket open ... why=first` line shows `changed` with a small
+  size. Before w6763 lothsahn's fresh loads took 1.4-10.3 s to ready (median 3.2 s, 4.3-4.6 MB first state, 2026-11-27/28).
 - `page state sizes: <top fields with KB>; <n> sessions, by field: <session fields with KB>` (w5861): where the first
   state's bytes go, at most once an hour (server/pageState.ts, `stateSizes`). The page's sessions leave out the fields no
   page code reads and, for a session no shown request names and idle 3 days, its last report (`pageSession`); since
@@ -238,6 +265,22 @@ A drop is a close `by ping-timeout` or `by network`, or an open with `why=stale`
 To explain a person's drops: `regex: "page socket .*<login>"` around the time, with `grep: "event loop: blocked"` for
 the same minutes.
 
+**Page socket timing (w6762).** After w6336 a reconnect's server build was 0.1-0.5 s, yet pages waited 3-9 s for the
+socket to open and 3-10 s more for the first state, with no event-loop block of a second. Each connect now says where
+those seconds went, measured, not guessed:
+- On the ready line, `; clocks: upgrade in <ms> after the page began, open seen <ms> after it, in+back <ms>, state sent
+  <ms> after it, at the page <ms> after that`. The page sends its clock (Date.now()) when its attempt begins (the URL's
+  `at`), when the socket opens and when the first state arrives (`openEpoch`, `stateEpoch` in its ready message); the
+  server sets its own beside them (the upgrade's arrival, the first state's hand-off to the kernel). Each step crosses the
+  two clocks and is off by their skew; `in+back` cancels it. A big `upgrade in` with a quick `open seen` is the way in
+  (Funnel or tailscaled, before the portal saw the request); a big `at the page` is the way out after the kernel.
+- In parentheses, on the slow sent line (1 s or more) or else on the ready line: `deflate queued <ms>, ran <ms> in <n>
+  chunks <in>KB to <out>KB` (ws's permessage-deflate of the first state: its zlib limiter, then zlib on libuv's thread
+  pool, one pool job and one loop turn per output buffer, 16 KB until w6762 made it 256 KB (`PAGE_DEFLATE`, server/connectTiming.ts) after the first readings showed 77 chunks of a 22 s handoff; `not deflated` under the 16 KB threshold), `kernel <ms>` (from
+  the deflate's end to the write callback: a full socket buffer, tailscaled reading slowly), `pool lag <ms>, loop turn <ms>`
+  (a no-op fs.stat and a setImmediate at the open: the first minus the second is the wait for a free pool thread), and
+  `cpu{vm <n>% of <c> cores, steal <n>%, node <n>%, tailscaled <n>%}` over that connect's own seconds (/proc; a process's
+  % is of one core, so node at 100% is its one thread flat out).
 
 When every socket closes `by network` in the same second, alongside `machine <id> disconnected` for each machine and
 `provider ffbox: ... closed 1006`, the portal did not drop them: tailscaled restarted underneath. Read source `tailscaled`

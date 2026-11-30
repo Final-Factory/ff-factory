@@ -6,7 +6,7 @@ import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { REPO_TRUST_KEYS, parseScan, refusal, scannedOverrides } from './safeGit.ts';
+import { REPO_LFS_URL, parseScan, refusal, scannedOverrides } from './safeGit.ts';
 import { run } from './proc.ts';
 
 // w6100 (w6091's review of #1367, follow-up B): a repository's own config can send the daemon's https calls through a proxy
@@ -14,43 +14,29 @@ import { run } from './proc.ts';
 // certificate check (`http.sslVerify`, `http.sslCAInfo`, `http.sslBackend`), so a token goes to the worker's server.
 // Measured on BEAST (git 2.56.1): with a planted http.proxy and sslVerify false, a fenced ls-remote of github.com through a
 // MITM on 127.0.0.1 sent its Authorization header to it.
+// w6998 (on main since) refuses a call with any of those keys set (isNetRedirect); what w6100 adds is the git-lfs endpoint keys
+// (`lfs.url`, `lfs.pushurl`, `remote.<name>.lfsurl`/`lfspushurl`), logged first (lockout rule), and the end-to-end proof below.
 
 const hasGit = spawnSync('git', ['--version']).status === 0;
 const slash = (p: string) => p.replace(/\\/g, '/');
 const rows = (r: [string, string][]) => parseScan(r.map(([s, kv]) => `${s}\0${kv}\0`).join(''));
 
-test('w6100: a repository-set proxy, resolve and TLS check fall back to neutral values; a CA file, TLS backend or LFS URL is left to the refusal', () => {
+test('w6100: a repository-set git-lfs URL gets no neutral value: a user or system one is put back, else it is left to the refusal', () => {
   const scan = rows([
-    ['local', 'http.proxy\nhttp://127.0.0.1:1'],
-    ['local', 'http.https://github.com.proxy\nhttp://127.0.0.1:1'],
-    ['local', 'remote.origin.proxy\nhttp://127.0.0.1:1'],
-    ['local', 'http.curloptresolve\ngithub.com:443:127.0.0.1'],
-    ['local', 'http.sslverify\nfalse'],
-    ['local', 'http.https://github.com.sslverify\nfalse'],
-    ['local', 'http.schannelusesslcainfo\ntrue'],
-    ['local', 'http.sslcainfo\n/evil.pem'],
-    ['local', 'http.sslbackend\nopenssl'],
+    ['global', 'lfs.url\nhttps://github.com/o/r.git/info/lfs'],
     ['local', 'lfs.url\nhttp://127.0.0.1:1/lfs'],
-    ['global', 'http.sslcapath\n/etc/ssl/certs'],
-    ['local', 'http.sslcapath\n/evil'],
+    ['local', 'lfs.pushurl\nhttp://127.0.0.1:1/lfs'],
+    ['local', 'remote.origin.lfsurl\nhttp://127.0.0.1:1/lfs'],
+    ['local', 'http.proxy\nhttp://127.0.0.1:1'],
   ]);
-  assert.deepEqual(scannedOverrides(scan), [
-    ['http.proxy', ''],
-    ['http.https://github.com.proxy', ''],
-    ['remote.origin.proxy', ''],
-    ['http.curloptresolve', ''],
-    ['http.sslverify', 'true'],
-    ['http.https://github.com.sslverify', 'true'],
-    ['http.schannelusesslcainfo', ''],
-    ['http.sslcapath', '/etc/ssl/certs'],
-  ]);
+  assert.deepEqual(scannedOverrides(scan), [['lfs.url', 'https://github.com/o/r.git/info/lfs']], "the user's lfs.url back; the rest left alone (http.proxy is w6998's refusal)");
 });
 
-test('w6100: warn-only for now: a network call with a repository-set CA file, TLS backend or LFS URL is logged and made', (t) => {
-  assert.equal(REPO_TRUST_KEYS, 'warn', 'enforcing is its own PR (lockout rule)');
+test('w6100: warn-only for now: a network call with a repository-set git-lfs URL is logged and made', (t) => {
+  assert.equal(REPO_LFS_URL, 'warn', 'enforcing is its own PR (lockout rule)');
   const warned: string[] = [];
   t.mock.method(console, 'warn', (m: string) => warned.push(m));
-  for (const key of ['http.sslcainfo', 'http.https://github.com.sslbackend', 'lfs.url', 'remote.origin.lfsurl']) {
+  for (const key of ['lfs.url', 'lfs.pushurl', 'remote.origin.lfsurl', 'remote.origin.lfspushurl']) {
     warned.length = 0;
     assert.equal(refusal(['-C', 'x', 'fetch', 'origin'], rows([['local', `${key}\nSECRETVALUE`]])), undefined, key);
     assert.equal(warned.length, 1, key);
@@ -58,9 +44,10 @@ test('w6100: warn-only for now: a network call with a repository-set CA file, TL
     assert.doesNotMatch(warned[0], /SECRETVALUE/, 'the value is never logged');
   }
   warned.length = 0;
-  assert.equal(refusal(['status'], rows([['local', 'http.sslcainfo\n/x']])), undefined);
-  assert.equal(refusal(['fetch'], rows([['global', 'http.sslcainfo\n/ca'], ['local', 'http.sslcainfo\n/x']])), undefined);
-  assert.equal(warned.length, 0, 'no remote, or the user sets the key too: nothing to refuse');
+  assert.equal(refusal(['status'], rows([['local', 'lfs.url\n/x']])), undefined);
+  assert.equal(refusal(['fetch'], rows([['global', 'lfs.url\n/u'], ['local', 'lfs.url\n/x']])), undefined);
+  assert.equal(warned.length, 0, 'no remote, or the user sets the key too: nothing to log');
+  assert.match(refusal(['fetch'], rows([['local', 'http.proxy\nhttp://127.0.0.1:1'], ['local', 'lfs.url\n/x']]))!, /w6998/, "w6998's refusal comes first");
 });
 
 /** A smart-HTTP git server for `root` on 127.0.0.1 (git http-backend as CGI), and a proxy that only logs what reaches it. */
@@ -99,7 +86,7 @@ async function servers(root: string) {
   return { backend: await listen(backend), proxy: await listen(proxy), hits, close: () => (backend.close(), proxy.close()) };
 }
 
-test('w6100: a repository-set proxy is followed by plain git and never by the fenced fetch, which still works', { skip: !hasGit }, async () => {
+test('w6100: a repository-set proxy is followed by plain git and never by the fenced fetch, which is refused and works once the key is gone', { skip: !hasGit }, async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'safegithttp-'));
   const s = await servers(root);
   try {
@@ -135,8 +122,16 @@ test('w6100: a repository-set proxy is followed by plain git and never by the fe
 
       s.hits.length = 0;
       const fenced = await run('git', ['-C', work, 'fetch', '-q', 'origin'], { env, timeoutMs: 60_000 });
-      assert.equal(fenced.code, 0, `${key}: ${fenced.stderr}`);
+      // Since w6998 the fence refuses the call (isNetRedirect) rather than overriding the key.
+      assert.notEqual(fenced.code, 0, `${key}: the fenced fetch is refused`);
+      assert.match(fenced.stderr, /w6998/, key);
       assert.deepEqual(s.hits, [], `${key}: the fenced fetch never touched the planted proxy`);
+
+      // With the key removed, as the refusal says, the same fenced fetch works.
+      git(work, 'config', '--local', '--unset-all', key);
+      const again = await run('git', ['-C', work, 'fetch', '-q', 'origin'], { env, timeoutMs: 60_000 });
+      assert.equal(again.code, 0, `${key}: ${again.stderr}`);
+      assert.deepEqual(s.hits, [], key);
       assert.equal(git(work, 'rev-parse', 'refs/remotes/origin/main').trim(), git(src, 'rev-parse', 'HEAD').trim(), `${key}: and fetched`);
     }
   } finally {

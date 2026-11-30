@@ -1,13 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { MachineRollout, ROLLOUT_FILE, VERIFIED_FILE, changedSettings, installerSummary, timedRunText, toolsLine, toolsResult, type RolloutHost, type RolloutMachine } from './machineRollout.ts';
 import { workerToolsRemote, workerUpdateRemote } from './opsWorker.ts';
 import type { BenchState, Requester } from '../shared/types.ts';
 import type { LinkUpdateReport } from './machineProtocol.ts';
 import { UpdateNotReached } from './machineLink.ts';
+import { tmpDir } from './testTmp.ts';
 
 /** The rollout after a verified portal deploy (w887, docs/ops-worker.md "After a verified deploy"). */
 
@@ -56,7 +56,7 @@ const mac = (id: string, over: Partial<FakeMachine> = {}): FakeMachine => ({
 });
 
 function world(machines: FakeMachine[], o: { requester?: Requester; enabled?: boolean; tools?: boolean; limits?: Record<string, number> } = {}) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rollout-'));
+  const dir = tmpDir('rollout-');
   let clock = Date.parse('2026-10-10T18:00:00Z');
   const calls: { target: string; remote: string }[] = [];
   /** The agent tools runs (w1476), apart from the daemon updates in calls. */
@@ -123,9 +123,9 @@ test('a verified deploy updates every online machine with the installer, naming 
   assert.equal(w.calls.length, 2);
   const beast = w.calls.find((c) => c.target === 'rydin@beast')!;
   assert.equal(beast.remote, workerUpdateRemote({ root: 'C:\\ffw', platform: 'win32' }, NEW));
-  assert.match(beast.remote, /-Update -Ref [0-9a-f]{40} -Root C:\\ffw"$/);
+  assert.match(beast.remote, /-Update -Ref [0-9a-f]{40} -Root C:\\ffw -MachineConfig warn"$/);
   const m5 = w.calls.find((c) => c.target === 'ben@m5')!;
-  assert.match(m5.remote, /-- --update --ref [0-9a-f]{40} --root \/Users\/Shared\/ffw-m5$/);
+  assert.match(m5.remote, /-- --update --ref [0-9a-f]{40} --root \/Users\/Shared\/ffw-m5 --machine-config warn$/);
   for (const c of w.calls) assert.doesNotMatch(c.remote, /max-sandboxes|max-agents|max-unity|MaxSandboxes|MaxAgents|MaxUnity/i, 'the limits are not touched');
   assert.equal(w.told.length, 1, 'one message');
   assert.equal(w.told[0].to?.userId, 'lothsahn');
@@ -304,7 +304,7 @@ test('a failed run that leaves the machine offline is put back on the commit it 
   w.verify();
   await w.make().tick();
   assert.equal(w.calls.length, 2);
-  assert.match(w.calls[1].remote, /--daemon-ref 1111111$/, 'the installer at the commit it ran before');
+  assert.match(w.calls[1].remote, /--daemon-ref 1111111 --machine-config warn$/, 'the installer at the commit it ran before');
   assert.match(w.told[0].text, /- m5: FAILED: .*the daemon was offline, so the installer put it back on 1111111\./);
   assert.match(w.told[0].text, /Rollback: ok/);
 });
@@ -573,7 +573,7 @@ test("w1596: over the link, a new daemon that did not come back is put back by i
   w3.verify();
   await w3.make().tick();
   assert.equal(w3.calls.length, 1, 'offline after the job went quiet: the installer put it back over ssh, where the portal can reach it');
-  assert.match(w3.calls[0].remote, /--daemon-ref 1111111$/);
+  assert.match(w3.calls[0].remote, /--daemon-ref 1111111 --machine-config warn$/);
   assert.match(w3.told[0].text, /Rollback: ok\./);
 });
 
@@ -936,7 +936,7 @@ test('w5516: every installer the rollout runs is fetched at the verified commit 
     assert.match(r, new RegExp(`(--ref|-Ref) ${NEW} `), r);
     assert.doesNotMatch(r, /ff-factory\/main\//, r);
   }
-  assert.match(w.calls.find((c) => c.target === 'ben@m5' && /--daemon-ref/.test(c.remote))!.remote, new RegExp(`--ref ${NEW} --root .* --daemon-ref 1111111$`), "the rollback names the commit it goes back to, with the verified commit's installer");
+  assert.match(w.calls.find((c) => c.target === 'ben@m5' && /--daemon-ref/.test(c.remote))!.remote, new RegExp(`--ref ${NEW} --root .* --daemon-ref 1111111 --machine-config warn$`), "the rollback names the commit it goes back to, with the verified commit's installer");
 });
 
 test('w5516: a daemon that comes back on another commit than the verified one is a failure, named, with nothing put back', async () => {

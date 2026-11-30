@@ -12,7 +12,9 @@ import type { AddressInfo } from 'node:net';
 import { Store } from './store.ts';
 import { SessionManager, isMidTurn, type SessionHandle, type TurnEndMeta } from './sessions.ts';
 import { MachineManager, RESUME_DELAY_MS } from './machines.ts';
-import { LineTail, hostAlive, hostFiles, pidAlive } from '../machine/agentHost.ts';
+import { EventEmitter } from 'node:events';
+import { HostedSession, LineTail, hostAlive, hostFiles, offsetText, pidAlive, takeSignalPos } from '../machine/agentHost.ts';
+import type { SignalName, SignalPos } from './machineProtocol.ts';
 import type { Config } from './config.ts';
 import type { CatalogTool, LaunchSpec } from './launch.ts';
 import type { MachineSandbox } from '../shared/types.ts';
@@ -55,7 +57,7 @@ async function setup(o: { env?: Record<string, string>; secretEnv?: string[]; da
   // Nothing of the real computer's: its own slots mailbox, temp folder and no clean-up, no Unity MCP, no Max events.
   fs.writeFileSync(
     configFile,
-    JSON.stringify({ portalUrl: url, id: 'mx', token, repoPath: repo, appDir, tempDir: path.join(tmp, 'agent-tmp'), unitySlotsDir: path.join(tmp, 'slots'), claude: 'no-such-claude', maxEventsFile: null, cleanup: { everyMinutes: 0, softFreeGB: 0 }, unityMcpServer: { command: 'no-such-unity-mcp', args: [] } }),
+    JSON.stringify({ portalUrl: url, id: 'mx', token, repoPath: repo, appDir, tempDir: path.join(tmp, 'agent-tmp'), unitySlotsDir: path.join(tmp, 'slots'), claude: 'no-such-claude', pinnedClaude: 'off', maxEventsFile: null, cleanup: { everyMinutes: 0, softFreeGB: 0 }, unityMcpServer: { command: 'no-such-unity-mcp', args: [] } }),
   );
   const daemons: ChildProcess[] = [];
   let logs = '';
@@ -168,9 +170,11 @@ test('w605: a host that died with its agent is not taken back; the portal resume
   const conversation = s.info.sdkSessionId;
   assert.ok(conversation);
   const pid = hostPid(id);
-  // The machine loses both (a crash, a power cut).
-  process.kill(pid, 'SIGKILL');
+  // The machine loses both (a crash, a power cut). The daemon first: a daemon still up when its host dies tells the portal
+  // so itself ("its agent host stopped unexpectedly", agentHost.ts), which on a loaded machine it did before its own kill
+  // landed (BEAST, w5915). The host runs on without its daemon (the test above), so this order loses both all the same.
   await kill(d1);
+  process.kill(pid, 'SIGKILL');
   await until('the host gone', () => !pidAlive(pid));
   const goneAt = Date.now();
   daemon();
@@ -193,7 +197,7 @@ test("w2625: a host started before a daemon update that added a worker tool: the
   // the next message to the old host, still closing, which started the agent again inside itself, on its own code and the
   // launch spec it was started with. The tool stayed missing, and the worker waited two hours for a restart nobody could do.
   let tools: { name: CatalogTool; description: string }[] = [{ name: 'wake_me', description: 'Come back later.' }];
-  const { sessions, mm, daemon, kill, hostPid, cleanup, logs } = await setup({ mcp: () => ({ server: 'machine', tools }) });
+  const { store, sessions, mm, daemon, kill, hostPid, cleanup, logs } = await setup({ mcp: () => ({ server: 'machine', tools }) });
   t.after(cleanup);
   const turnEnds: string[] = [];
   sessions.events.on('turnEnd', (_s: SessionHandle, text: string) => turnEnds.push(text));
@@ -234,9 +238,128 @@ test("w2625: a host started before a daemon update that added a worker tool: the
   };
   sessions.send(id, '#tools');
   await until('its next turn', () => turnEnds.length === 2, 60_000, logs);
-  assert.ok(moved, `its process was started again (the portal asked: ${asked.join('; ') || 'never'})`);
-  assert.equal(turnEnds[1], 'Tools: list_ffbox_files, wake_me', 'the next turn sees the tool the update added');
-  assert.notEqual(hostPid(id), pid, 'in a new host, on the code the machine runs now');
+  // What the move saw, for any assert below that fails, printed too: Linux CI's log of run 46073307022 kept no assert
+  // text, and its cause (the first turn's end sent twice by the next daemon, w6548) was found from timestamps alone.
+  const saw = () => `moved=${moved}; the portal asked: ${asked.join('; ') || 'never'}; turn ends: ${JSON.stringify(turnEnds)}; host pid ${pid} then ${hostPid(id)}\ntranscript: ${JSON.stringify(store.readTranscript(id).map((e) => `${e.kind}: ${(e as { text?: string }).text ?? ''}`.slice(0, 160)))}\n${logs()}`;
+  if (!moved || turnEnds[1] !== 'Tools: list_ffbox_files, wake_me' || hostPid(id) === pid) console.log(`w2625: what the test saw: ${saw()}`);
+  assert.ok(moved, `its process was started again: ${saw()}`);
+  assert.equal(turnEnds[1], 'Tools: list_ffbox_files, wake_me', `the next turn sees the tool the update added: ${saw()}`);
+  assert.notEqual(hostPid(id), pid, `in a new host, on the code the machine runs now: ${saw()}`);
+});
+
+test("w6548: a daemon killed before its offset save landed: the next daemon reads the host's lines again from that offset, and its turn end reaches the portal once", { timeout: 180_000 }, async (t) => {
+  const { sessions, mm, daemon, kill, hostDir, hostPid, cleanup, logs } = await setup();
+  t.after(cleanup);
+  const turnEnds: string[] = [];
+  sessions.events.on('turnEnd', (_s: SessionHandle, text: string) => turnEnds.push(text));
+  const d1 = daemon();
+  await until('online', () => mm.isOnline('mx') && mm.protocolOf('mx') !== undefined, 60_000, logs);
+  const s = mm.createSession('mx', { kind: 'worker', sandbox: 'sb', title: 'w', permissionMode: 'default' });
+  const id = s.info.id;
+  sessions.send(id, 'hello');
+  await until('its turn', () => turnEnds.includes('Echo: hello'), 60_000, logs);
+  await until('idle', () => s.info.status === 'idle');
+  const pid = hostPid(id);
+  await kill(d1);
+  // The daemon's offset save runs off its loop after each poll (w6486), so a kill can land before it: here the whole of
+  // out.jsonl, its turn end included, was forwarded and none of it saved (Linux CI run 46073307022, the w2625 test).
+  const f = hostFiles(hostDir(id));
+  fs.writeFileSync(f.offset, offsetText(0));
+  fs.rmSync(f.offsetStop, { force: true });
+  daemon();
+  await until('back online', () => mm.isOnline('mx'), 60_000, logs);
+  await until('reported live again', () => s.live, 20_000, logs);
+  assert.equal(hostPid(id), pid, 'the same host, taken back');
+  // The new daemon has read the host's lines again to their end once it saved that offset.
+  const end = fs.statSync(f.out).size;
+  await until('read to the end', () => Number(fs.readFileSync(f.offset, 'utf8')) === end, 20_000, logs);
+  assert.deepEqual(turnEnds, ['Echo: hello'], 'one turn, one turn end');
+  sessions.send(id, 'again');
+  await until('its next turn', () => turnEnds.length === 2, 60_000, logs);
+  assert.deepEqual(turnEnds, ['Echo: hello', 'Echo: again'], 'a turn after it still ends as it should');
+});
+
+test("w7104: a daemon killed between forwarding a turn end and saving daemon.signalled: the next daemon reads that turn end again, and the portal takes it once", { timeout: 180_000 }, async (t) => {
+  const { sessions, mm, daemon, kill, hostDir, hostPid, cleanup, logs } = await setup();
+  t.after(cleanup);
+  const turnEnds: string[] = [];
+  sessions.events.on('turnEnd', (_s: SessionHandle, text: string) => turnEnds.push(text));
+  const d1 = daemon();
+  await until('online', () => mm.isOnline('mx') && mm.protocolOf('mx') !== undefined, 60_000, logs);
+  const s = mm.createSession('mx', { kind: 'worker', sandbox: 'sb', title: 'w', permissionMode: 'default' });
+  const id = s.info.id;
+  sessions.send(id, 'hello');
+  await until('its turn', () => turnEnds.includes('Echo: hello'), 60_000, logs);
+  await until('idle', () => s.info.status === 'idle');
+  const pid = hostPid(id);
+  await kill(d1);
+  // Linux CI run 46308319233 (the w2625 test): the daemon sends a signal, then saves daemon.signalled. The test killed it
+  // the moment the portal had the turn end, between the two. Its daemon.signalled was still at the turn's result signal,
+  // and daemon.offset (saved off the loop, w6486) was short of both.
+  const f = hostFiles(hostDir(id));
+  const out = fs.readFileSync(f.out);
+  const turnEndAt = out.indexOf('{"op":"signal","name":"turnEnd"');
+  assert.ok(turnEndAt > 0, 'its turn end is in out.jsonl');
+  fs.writeFileSync(f.signalled, offsetText(turnEndAt));
+  fs.writeFileSync(f.offset, offsetText(0));
+  fs.rmSync(f.offsetStop, { force: true });
+  daemon();
+  await until('back online', () => mm.isOnline('mx'), 60_000, logs);
+  await until('reported live again', () => s.live, 20_000, logs);
+  assert.equal(hostPid(id), pid, 'the same host, taken back');
+  const end = fs.statSync(f.out).size;
+  await until('read to the end', () => Number(fs.readFileSync(f.offset, 'utf8')) === end, 20_000, logs);
+  assert.deepEqual(turnEnds, ['Echo: hello'], 'one turn, one turn end');
+  sessions.send(id, 'again');
+  await until('its next turn', () => turnEnds.length === 2, 60_000, logs);
+  assert.deepEqual(turnEnds, ['Echo: hello', 'Echo: again'], 'a turn after it still ends as it should');
+});
+
+test("w7104: a signal set off inside another signal's emit (an 'ended' a listener causes) goes without that signal's position, so the portal never drops it as a repeat", async () => {
+  // PR #1713's review: the position rides on the host while its signal is emitted; a listener that ends the agent there
+  // (endNow, 'ended') would have sent its 'ended' with the cap hit's position, and the portal dropped it as a repeat.
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ffsb-w7104-'));
+  const sent: { name: SignalName; pos?: SignalPos }[] = [];
+  const events = new EventEmitter();
+  // The daemon's forwarder (machine/daemon.ts) for these two, then a listener that ends the agent on a cap hit.
+  for (const n of ['workerCap', 'ended'] as SignalName[]) events.on(n, (h: unknown) => sent.push({ name: n, pos: takeSignalPos(h, n) }));
+  let s!: HostedSession;
+  events.on('workerCap', () => void s.endNow('cap'));
+  s = new HostedSession({ id: 'sess', title: 't', kind: 'worker', status: 'idle', pendingPermissions: [], turns: 0 } as never, 0, {
+    root, out: () => {}, events, handlers: () => ({}), spec: () => ({ cwd: root }) as never, editorUp: () => undefined, changed: () => {}, log: () => {},
+    launch: () => process.pid, procs: { alive: () => false, startedAt: async () => undefined, killTree: async () => {}, sleep: async () => {} },
+  } as never);
+  try {
+    s.send('hi');
+    const f = hostFiles(path.join(root, 'sess'));
+    fs.appendFileSync(f.out, JSON.stringify({ op: 'signal', name: 'workerCap', arg: { kind: 'memory' } }) + '\n');
+    (s as unknown as { poll: () => void }).poll();
+    const key = fs.readFileSync(f.key, 'utf8').trim();
+    assert.deepEqual(sent.map((x) => x.name), ['workerCap', 'ended']);
+    assert.deepEqual(sent[0].pos, { host: key, at: fs.statSync(f.out).size }, 'the cap hit goes with its host start and line end');
+    assert.equal(sent[1].pos, undefined, 'the ended it set off goes without one');
+    await s.settled();
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('w6548: LineTail says where each line it hands on ends, in bytes, across reads and a half line', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ffsb-linetail-'));
+  try {
+    const file = path.join(dir, 'out.jsonl');
+    const ends: [string, number][] = [];
+    const tail: LineTail = new LineTail(file, (l) => ends.push([l, tail.lineEnd]));
+    fs.appendFileSync(file, 'one\r\nzwei ü\nhal');
+    tail.poll();
+    fs.appendFileSync(file, 'f\n\nlast\n');
+    tail.poll();
+    // 'ü' is two bytes; the empty line is skipped but counted.
+    assert.deepEqual(ends, [['one', 5], ['zwei ü', 13], ['half', 18], ['last', 24]]);
+    assert.equal(tail.position, fs.statSync(file).size);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('w605: LineTail reads whole lines only, any length, from an offset kept across restarts', () => {

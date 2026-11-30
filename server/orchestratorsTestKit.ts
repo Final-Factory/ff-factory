@@ -91,14 +91,26 @@ export const T0 = '2026-09-28T09:00:00.000Z';
 export const turnEnded = new Set<string>();
 
 /** Waits until the session's turn has fully ended: its idle status and its turnEnd signal both handled (turnEnded above). */
-export async function firstTurn(info: { id: string; status: string }, what = 'its first turn to end') {
-  await until(what, () => info.status === 'idle' && turnEnded.has(info.id));
+export async function firstTurn(info: { id: string; status: string }, what = 'its first turn to end', ms?: number) {
+  await until(what, () => info.status === 'idle' && turnEnded.has(info.id), ms);
 }
 
 export async function until(what: string, cond: () => boolean, ms = 5000) {
   const end = Date.now() + ms;
   while (!cond()) {
     if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
+/**
+ * `until` for work done inside this process (fake turns on timers), counted in loop turns rather than wall-clock time (w6885):
+ * a stall of the machine stops the work and the count alike, so only work that stops coming runs it out. In w6869's run7 on
+ * a loaded BEAST, an 8.5 s block of the loop used up `until`'s 5 s while Lothsahn's queued fake turns still had theirs to run.
+ */
+export async function untilTurns(what: string, cond: () => boolean, turns = 500) {
+  for (let i = 0; !cond(); i++) {
+    if (i >= turns) throw new Error(`timed out waiting for ${what} (${turns} loop turns)`);
     await new Promise((r) => setTimeout(r, 10));
   }
 }
@@ -283,18 +295,22 @@ export function putRequests(store: Store, rows: (Partial<WorkItem> & { id: strin
 
 // ---------------------------------------------------------------- w890: waiting on a deploy or a person frees the sandbox
 
-/** A worker started for request `wid` in pc/alpha, past its first turn. */
-export async function startedFor(env: Awaited<ReturnType<typeof setupOnMachine>>, wid: string, extra: Record<string, unknown> = {}) {
+/** A worker started for request `wid` in pc/alpha, past its first turn (waited for up to `ms`: until's default if not given, w6852). */
+export async function startedFor(env: Awaited<ReturnType<typeof setupOnMachine>>, wid: string, extra: Record<string, unknown> = {}, ms?: number) {
   const { store, machines, dispatcher, call } = env;
   const before = new Set(store.work.get(wid)?.sessionIds ?? []);
   const started = await call(dispatcher().info, 'start_agent', { sandbox: 'pc/alpha', prompt: 'Fix it', title: `${wid}: fix`, work_id: wid, extra_agent: true, ...extra });
   assert.equal(started.isError, false, started.text);
   // w5278: a sandbox handed over first (a released worker's branch) answers at once; the worker starts once it is switched.
   const fresh = () => (store.work.get(wid)?.sessionIds ?? []).find((x) => !before.has(x));
-  if (/^Starting /.test(started.text)) await until(`${wid}'s worker starts after the hand-over`, () => !!fresh());
+  if (/^Starting /.test(started.text)) {
+    // w5915: the hand-over's own end, not a time: it runs some 30 git processes, which outran a 5 s wait on a loaded BEAST.
+    await env.agents.settled();
+    assert.ok(fresh(), `${wid}'s worker did not start after the hand-over (its reason is in the log above)`);
+  }
   const id = /Started agent (\w+)/.exec(started.text)?.[1] ?? fresh()!;
   const info = store.sessions.get(id)!;
-  await firstTurn(info);
+  await firstTurn(info, undefined, ms);
   return { id, info, h: machines.hooks!.handlersFor(info, store.machines.get('pc')!) };
 }
 

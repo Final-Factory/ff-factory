@@ -1,6 +1,10 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { run } from './proc.ts';
+import { checkoutPin, type CheckoutPin } from './checkoutPin.ts';
+import { clearStaleIndexLock, clearStaleLockIn, gitFailure, STATUS_TIMEOUT_MS } from './staleGitLock.ts';
 import { parseStatus } from './gitStatus.ts';
 import { fontAtlasNoise, mayBeDynamicFont, noiseFiles } from './editorNoise.ts';
 import { guardRemote } from './remoteGuard.ts';
@@ -58,6 +62,25 @@ async function skipSpecs(dir: string): Promise<string[]> {
 const ENV = { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' };
 const SHARED = /^(master|main|develop)$/;
 
+/**
+ * w7017: who a save commits as when the sandbox's git names nobody. The daemon runs with the machine's own environment,
+ * and on a machine with no user.name/user.email in any gitconfig (biscuit) git refused the commit ("unable to
+ * auto-detect email address") or, where the host name has a domain, made one up from it. So a save with no configured
+ * identity commits as this fixed one, on every OS, like the ffu-slot and move rescues (RESCUE_GIT_IDENTITY, w6803): a
+ * users.noreply.github.com address, which GitHub's email-privacy rule never refuses. Nobody's gitconfig changes.
+ */
+export const SAVE_GIT_IDENTITY = { name: 'FF Factory save', email: 'ff-factory-save@users.noreply.github.com' } as const;
+
+/** `-c user.name=… -c user.email=…` for the save's commit when `dir`'s git configures no name or no email, else nothing. */
+export async function saveIdentityArgs(dir: string): Promise<string[]> {
+  const set = async (k: string) => {
+    const r = await git(dir, ['config', '--get', k]);
+    return r.code === 0 && r.stdout.trim() !== '';
+  };
+  if ((await set('user.name')) && (await set('user.email'))) return [];
+  return ['-c', `user.name=${SAVE_GIT_IDENTITY.name}`, '-c', `user.email=${SAVE_GIT_IDENTITY.email}`];
+}
+
 export interface SaveResult {
   /** The commit made, or undefined when there was nothing to save. */
   sha?: string;
@@ -73,14 +96,35 @@ export interface SaveResult {
   notes: string[];
 }
 
+/**
+ * w7089: the pin of the checkout a save or a record runs in (server/checkoutPin.ts): every git call of it runs with its
+ * GIT_WORK_TREE (and, on a normal layout, GIT_DIR and GIT_COMMON_DIR), never with the work tree or git folder the checkout's
+ * own config or `.git` file names.
+ */
+const PIN = new AsyncLocalStorage<{ dir: string; pin: CheckoutPin }>();
+
+/** The repository a sandbox is a worktree of, and the object folders it may borrow from (a slot repo's alternates). */
+export interface SaveLayout {
+  commonDir?: string;
+  stores?: string[];
+}
+
+/** Run `fn` with `dir`'s git calls pinned to its own work tree and git folder (w7089). */
+export function withCheckoutPin<T>(dir: string, layout: SaveLayout, fn: (pin: CheckoutPin) => Promise<T>): Promise<T> {
+  const pin = checkoutPin({ dir, ...(layout.commonDir ? { commonDir: layout.commonDir } : {}) }, layout.stores);
+  return PIN.run({ dir, pin }, () => fn(pin));
+}
+
 /** `net`: the environment of a push or fetch (w868: a person's GitHub token from the vault), over ENV. */
 async function git(dir: string, args: string[], timeoutMs = 120_000, net?: NodeJS.ProcessEnv) {
-  return run('git', ['-C', dir, ...args], { timeoutMs, env: net ? { ...ENV, ...net } : ENV });
+  const p = PIN.getStore();
+  const pin = p && p.dir === dir ? p.pin.env : undefined;
+  return run('git', ['-C', dir, ...args], { timeoutMs, env: { ...ENV, ...pin, ...net } });
 }
 
 async function must(dir: string, args: string[], what: string, timeoutMs?: number, net?: NodeJS.ProcessEnv) {
   const r = await git(dir, args, timeoutMs, net);
-  if (r.code !== 0) throw new Error(`${what} failed: ${(r.stderr || r.stdout).trim().split('\n').slice(-3).join(' ')}`);
+  if (r.code !== 0) throw new Error(`${what} failed: ${gitFailure(r, timeoutMs ?? 120_000)}`);
   return r.stdout;
 }
 
@@ -103,7 +147,8 @@ async function foreignPath(dir: string): Promise<string> {
 }
 
 /** Record the untracked files in `dir` as not `branch`'s worker's, just after the sandbox was switched to it; returns them. */
-export async function recordForeign(dir: string, branch: string): Promise<string[]> {
+export async function recordForeign(dir: string, branch: string, layout?: SaveLayout): Promise<string[]> {
+  if (layout && !PIN.getStore()) return withCheckoutPin(dir, layout, () => recordForeign(dir, branch));
   const files = await untrackedFiles(dir);
   const at = await foreignPath(dir);
   if (files.length) fs.writeFileSync(at, JSON.stringify({ branch, files }));
@@ -177,35 +222,61 @@ export const savedBranch = (branch: string, sha: string) => `ff-saved/${branch}-
  * remote-tracking ref, so the next switch away finds nothing unpushed and does not push the branch either, and the PR's
  * head stays where CI runs it. The worker pushes it with its next push, or drops it.
  */
-export async function saveWork(opts: { dir: string; branch: string; message: string; limits?: typeof SAVE_LIMITS; env?: NodeJS.ProcessEnv; holdPush?: string }): Promise<SaveResult> {
+export async function saveWork(opts: { dir: string; branch: string; message: string; limits?: typeof SAVE_LIMITS; env?: NodeJS.ProcessEnv; holdPush?: string } & SaveLayout): Promise<SaveResult> {
+  // w7089 (the warn stage): a layout the pin does not know is said, in the notes or the refusal, and the save goes on.
+  return withCheckoutPin(opts.dir, opts, async (pin) => {
+    try {
+      const res = await savePinned(opts, pin);
+      if (pin.warning) res.notes.unshift(pin.warning);
+      return res;
+    } catch (e) {
+      if (pin.warning && e instanceof Error) e.message += ` (${pin.warning})`;
+      throw e;
+    }
+  });
+}
+
+async function savePinned(opts: { dir: string; branch: string; message: string; limits?: typeof SAVE_LIMITS; env?: NodeJS.ProcessEnv; holdPush?: string }, pin: CheckoutPin): Promise<SaveResult> {
   const { dir, branch } = opts;
-  const st = parseStatus(await must(dir, ['status', '--porcelain=v2', '--branch'], 'git status'));
+  // w6432: a lock a crashed git left would fail the add below, and every retry the same. w7089: looked for in the pinned git folder.
+  const unlocked = pin.gitDir ? clearStaleLockIn(pin.gitDir, Date.now()) : await clearStaleIndexLock(dir);
+  const st = parseStatus(await must(dir, ['status', '--porcelain=v2', '--branch'], 'git status', STATUS_TIMEOUT_MS));
   if (st.branch !== branch) throw new Error(`the sandbox is on ${st.branch}, not the worker's branch ${branch}: nothing was saved`);
   if (SHARED.test(branch)) throw new Error(`its work is on ${branch}, a shared branch: committing there is a decision for a person`);
-  if (!st.dirty && !st.untracked) return { files: 0, pushed: false, notes: ['nothing to save'] };
+  if (!st.dirty && !st.untracked) return { files: 0, pushed: false, notes: [...(unlocked ? [unlocked] : []), 'nothing to save'] };
   const foreign = st.untracked ? await foreignFiles(dir, branch) : new Set<string>();
   const problem = st.untracked ? await untrackedProblem(dir, opts.limits, foreign) : undefined;
   if (problem) throw new Error(problem);
   const restored = st.dirty ? await restoreEditorNoise(dir) : [];
   const noise = restored.length ? [`restored ${restored.length} file(s) the Unity editor only rewrote by itself (re-serialized materials, w2782; a dynamic font atlas that grew, w5067) to HEAD instead of saving them: ${restored.join(', ')}`] : [];
+  if (unlocked) noise.unshift(unlocked);
   const left = foreign.size ? (await untrackedFiles(dir)).filter((f) => foreign.has(f)) : [];
   if (left.length) noise.push(`left ${left.length} untracked file(s) uncommitted that were already in the sandbox when it was switched to ${branch}, so not this worker's (w2988): ${someFiles(left)}`);
-  // w6099: before anything is committed, so a refused save leaves the sandbox as it was.
+  // w6099: read before the commit (the commit cannot change origin); a refused push still leaves the work committed here.
   const no = await guardRemote(async (a) => {
     const g = await git(dir, a);
     return g.code === 0 ? g.stdout : undefined;
   }, `the save's push in ${dir}`);
-  if (no) throw new Error(no);
   const specs = ['.', ...(await skipSpecs(dir)), ...left.map((f) => `:(exclude,literal)${f}`)];
   // From a file: another worker's leftovers can be hundreds of paths, past Windows' command line.
-  const specFile = path.join(path.dirname(await foreignPath(dir)), 'ff-save-pathspec');
-  fs.writeFileSync(specFile, specs.join('\0'));
-  await must(dir, ['add', '-A', `--pathspec-from-file=${specFile}`, '--pathspec-file-nul'], 'git add');
+  // w7089: in the daemon's own temp folder, not in a git folder a worker's `.git` file may have named.
+  const specDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-save-'));
+  const specFile = path.join(specDir, 'ff-save-pathspec');
+  try {
+    fs.writeFileSync(specFile, specs.join('\0'));
+    await must(dir, ['add', '-A', `--pathspec-from-file=${specFile}`, '--pathspec-file-nul'], 'git add');
+  } finally {
+    fs.rmSync(specDir, { recursive: true, force: true });
+  }
   const files = (await must(dir, ['diff', '--cached', '--name-only', '-z'], 'listing what is saved')).split('\0').filter(Boolean).length;
   if (!files) return { files: 0, pushed: false, notes: [...noise, restored.length || left.length ? 'nothing else to save' : `nothing to save (build output in ${SAVE_SKIPS.join(' or ')} stays, uncommitted)`] };
-  await must(dir, ['commit', '-q', '--no-verify', '-m', opts.message], 'git commit');
+  await must(dir, [...(await saveIdentityArgs(dir)), 'commit', '-q', '--no-verify', '-m', opts.message], 'git commit');
   const sha = (await must(dir, ['rev-parse', '--short', 'HEAD'], 'reading the commit')).trim();
   const notes = [...noise, `committed ${files} file(s) on ${branch} as ${sha}`];
+  if (no) {
+    notes.push(`not pushed (${no}): the commit is in this machine's repository`);
+    return { sha, files, pushed: false, notes };
+  }
   if (opts.holdPush) {
     const side = savedBranch(branch, sha);
     const held = await git(dir, ['push', 'origin', `HEAD:refs/heads/${side}`], 5 * 60_000, opts.env);

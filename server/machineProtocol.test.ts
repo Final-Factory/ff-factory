@@ -187,7 +187,38 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // portal drops it and an older daemon never sends it (the portal then warns of no count mismatch for that machine).
 // w6050 (no bump): `tmpWriteFence` ('warn' | 'on') on the launch spec's guard, optional; an older daemon ignores it (its
 // workers then only warn after the run), and an older portal never sends it (launch.ts then reads it as warn).
-const DECIDED = { protocol: 9, fingerprint: '726eb73391f0f973' };
+// w6266 (no bump): the 'junctionRm' signal { line } (a Windows worker's junction rm warning); an older portal re-emits it with no
+// listener, and an older daemon or host never sends it.
+// w6727 (no bump): `steam_start` / `steam_start_result` and `steamStart` in the hello, optional; the portal sends steam_start only
+// to a daemon whose hello offered steamStart, so an older daemon never gets one, and an older portal never sends it (so a
+// daemon never answers it).
+// w6792 (no bump): the 'self_reboot' message { selfReboot } (whether the machine reboots itself when its daemon stays stuck);
+// an older portal drops it (onMessage has no default case), and an older daemon never sends it (the panel then shows none).
+// w7002 (no bump): the 'machine_config' message { machineConfig } (its machine config report again, once the daemon's
+// trust check of the file is done); an older portal drops it (no default case), and an older daemon never sends it (its
+// hello's report then stands, with no mode: read as warn).
+// w6998 (no bump): `move_rescue` / `move_rescue_result` and `moveRescue` in the hello, optional; the portal sends move_rescue
+// only to a daemon whose hello offered moveRescue (canMoveRescue), so an older daemon never gets one (the move then goes on
+// with no rescue, journalled at "warn"), and an older portal never sends it. Its optional `branch` (the w7016 review, H1) came
+// before any daemon ran it. Its enforce stage (no bump): move_rescue's optional `maxBytes` (an older daemon packs under its own
+// caps) and the rpc's optional `rescue` (the move_rescue call a publish serves; an older portal answers it as before, and an
+// older daemon never sends it). The hello's optional `moveRescueSave` (the second review, M2): a daemon without it is read at
+// "warn", and an older portal ignores it.
+// w7038 (no change): the daemon sends w7002's 'machine_config' also when its report changed since the last one sent.
+// w7002 enforce (no bump): `machine_config_portal` { values } to the daemon (the portal's values for its machine config
+// file's portal section); an older daemon drops it (no default case): the portal still takes the file's values, and a person's
+// change stays in its record, shown as not yet in the file. The report's optional `writeError` is dropped by an older portal's sanitizer.
+// w7002 review 4 (no bump): machine_config_portal's optional `seq` and the report's optional `portalSeq` (the last one the
+// daemon is done with); an older daemon sends none, and the portal then counts a write done once the file shows it.
+// w7026: hello's optional bootedAt (an older portal ignores it; an older daemon's hello without it is resent as before).
+// w7093 (no bump): the 'baseline' message { baseline } (its machine baseline again, when a helper read the hello went
+// without finished, and every hour); an older portal drops it (no default case), and an older daemon never sends it (its
+// hello's baseline then stands until the next reconnect, as before).
+// w7104 (no bump): the 'signal' message's optional `pos` { host, at } (which host start sent it, and where its line ends in
+// out.jsonl), so the portal drops a signal a restarted daemon forwards again; an older portal ignores the field (the signal
+// then goes on as before, once or twice), and an older daemon never sends it (the portal then dedupes nothing).
+// w6998 merged with w7002's enforce stage, w7026, w7093 and w7104 (no bump): the optional fields and messages above, together.
+const DECIDED = { protocol: 9, fingerprint: '17eefc8448679991' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {

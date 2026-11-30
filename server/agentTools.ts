@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { TOOLS_MEDIUM_CHILD } from './claudeHome.ts';
+import { slotClaudeDir, slotHomeInPlace, TOOLS_MEDIUM_CHILD } from './claudeHome.ts';
 import { FIXED_GIT_CONFIG, HOOKS, SCANNED_KEYS, parseScan, scannedOverrides, withConfigFirst } from './safeGit.ts';
 
 /**
@@ -41,8 +41,14 @@ import { FIXED_GIT_CONFIG, HOOKS, SCANNED_KEYS, parseScan, scannedOverrides, wit
 export const AGENTS_REPO_URL = 'https://github.com/Final-Factory/final-factory-agents.git';
 export const MARKETPLACE = 'final-factory-agents';
 export const AGENT_PLUGINS = ['ff-agents', 'ff-speckit', 'ff-discord'] as const;
-/** What registerAgents.sh installs on every machine (its DEFAULT_PLUGINS); ff-discord only where a person asked for it. */
-export const DEFAULT_AGENT_PLUGINS: readonly string[] = ['ff-agents', 'ff-speckit'];
+/**
+ * What every machine has (w6603; lothsahn, 2026-11-27: "Install the Discord plugin on every machine through the installer"):
+ * registerAgents.sh's own DEFAULT_PLUGINS (ff-agents, ff-speckit) and ff-discord, which it adds only when asked
+ * (`--plugin`, `REGISTER_EXTRA`), so every machine of an OS loads the same plugins.
+ */
+export const DEFAULT_AGENT_PLUGINS: readonly string[] = AGENT_PLUGINS;
+/** The registerAgents.sh arguments that add the plugins beyond its own defaults (it remembers them for later bare runs). */
+export const REGISTER_EXTRA = ['--plugin', 'ff-discord'] as const;
 export const BRANCH = 'master';
 /** The registerAgents.sh run: a marketplace clone and three plugin installs on a slow link. */
 export const REGISTER_TIMEOUT_MS = 10 * 60_000;
@@ -54,9 +60,10 @@ export const REGISTER_TIMEOUT_MS = 10 * 60_000;
  * sure you have the correct access rights"); m3's key is bryding's, so its fetch goes over SSH. final-factory-agents is
  * public, as FF Factory's own anonymous fetch of it says: HTTPS only on every machine (no person's ssh key in it, and a
  * failure names the real HTTPS error), and five minutes for its git, the value Claude Code's own timeout message suggests.
- * A value the environment already sets is kept.
+ * A value the environment already sets is kept. w7004 step 7: and claude's own updater off, so the pinned claude these
+ * calls run (worker.ts tools) is never moved off its pin by them.
  */
-export const REGISTER_ENV = { CLAUDE_CODE_PLUGIN_PREFER_HTTPS: '1', CLAUDE_CODE_PLUGIN_GIT_TIMEOUT_MS: String(5 * 60_000) } as const;
+export const REGISTER_ENV = { CLAUDE_CODE_PLUGIN_PREFER_HTTPS: '1', CLAUDE_CODE_PLUGIN_GIT_TIMEOUT_MS: String(5 * 60_000), DISABLE_AUTOUPDATER: '1' } as const;
 
 export type Versions = Record<string, string | undefined>;
 
@@ -201,19 +208,40 @@ export function prependPath(env: NodeJS.ProcessEnv, dir: string, platform: NodeJ
 }
 
 /**
+ * The PATH registerAgents.sh's `claude plugin` calls run with: the given claude's folder first (the pinned one, w7004 step 7),
+ * then ~/.local/bin. The script puts ~/.local/bin first when the PATH lacks it (a systemd or launchd run), and that is where
+ * Claude Code's own installer puts its claude on every OS: with it already there, behind the pinned one, the script changes
+ * nothing (w7164). A claude that is not an absolute path changes nothing.
+ */
+export function claudeFirstPath(env: NodeJS.ProcessEnv, claude: string | undefined, home: string, platform: NodeJS.Platform): void {
+  if (!claude) return;
+  const p = platform === 'win32' ? path.win32 : path.posix;
+  if (!p.isAbsolute(claude)) return;
+  // Spelled as the script spells it, "$HOME/.local/bin": a HOME that differs from the profile folder (its case, a trailing
+  // slash) missed the script's match (w7166). On Windows only a HOME with a drive letter, which Git Bash turns into the same
+  // /c/... form as the PATH entry; else the profile folder, as before.
+  const h = env.HOME;
+  const sep = platform === 'win32' ? '\\' : '/';
+  const own = h && (platform === 'win32' ? /^[A-Za-z]:[\\/]/.test(h) : h.startsWith('/')) ? h : undefined;
+  prependPath(env, own ? `${own}${sep}.local${sep}bin` : p.join(home, '.local', 'bin'), platform);
+  prependPath(env, p.dirname(claude), platform);
+}
+
+/**
  * Publish the latest agent tools on this machine. `root`: the worker root; `claude`: the daemon's Claude Code binary
  * (daemon.json `claude`), whose folder goes first on PATH; `medium`: the Medium agents' Claude Code folder (w5543,
  * server/claudeHome.ts), which gets the same plugins from the same checkout in the same run, so the two never drift: the
- * run fails when either is not on master's version. Returns the exit code (EXIT).
+ * run fails when either is not on master's version; `slots`: sandbox slots whose own Claude Code home (w5616) gets them
+ * too, after both, where a failure is a warning (that slot's agents stay in the shared home). Returns the exit code (EXIT).
  */
-export async function publishAgentTools(root: string, d: PublishDeps, o: { claude?: string; medium?: string } = {}): Promise<number> {
+export async function publishAgentTools(root: string, d: PublishDeps, o: { claude?: string; medium?: string; slots?: string[] } = {}): Promise<number> {
   const claudeDir = d.env.CLAUDE_CONFIG_DIR || path.join(d.home, '.claude');
   const installed = path.join(claudeDir, 'plugins', 'installed_plugins.json');
   const before = installedVersions(readJson(installed));
   d.say(`${LINE.before} ${formatVersions(before)}`);
 
   const env: NodeJS.ProcessEnv = { ...d.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' };
-  if (o.claude && path.isAbsolute(o.claude)) prependPath(env, path.dirname(o.claude), d.platform);
+  claudeFirstPath(env, o.claude, d.home, d.platform);
   // final-factory-agents is public: no credential helper, no prompt (an ssh session reaches no keychain, w613).
   const anon = ['-c', 'credential.helper=', '-c', 'credential.interactive=never'];
 
@@ -343,6 +371,22 @@ export async function publishAgentTools(root: string, d: PublishDeps, o: { claud
       if (code === EXIT.ok && m !== EXIT.ok) return m;
     }
     if (code !== EXIT.ok) return code;
+    // w5616: each sandbox slot's own Claude Code home (server/claudeHome.ts slotClaudeDir), from the same clone, after the
+    // shared one. A slot that fails is a warning, not a failed run: its plugins then differ from the shared home's, so
+    // slotHomeReady keeps its agents in the shared home until the next publish.
+    for (const slot of o.slots ?? []) {
+      const dir = slotClaudeDir(claudeDir, slot);
+      if (!dir || !fs.existsSync(dir)) continue;
+      // A home a worker swapped for a link would have this run (outside every fence) install where the link leads.
+      if (!slotHomeInPlace(claudeDir, slot)) {
+        d.say(`WARNING: slot ${slot}'s Claude Code home ${dir} is not a folder of its own (a link?); left as it is, and its agents start in the shared home (w5616).`);
+        continue;
+      }
+      const label = ` (slot ${slot}, ${dir})`;
+      d.say(`${LINE.before.replace(/:$/, label + ':')} ${formatVersions(installedVersions(readJson(path.join(dir, 'plugins', 'installed_plugins.json'))))}`);
+      const s = await registerInto(root, d, { ...x, env: { ...env, CLAUDE_CONFIG_DIR: dir }, claudeDir: dir, label });
+      if (s !== EXIT.ok) d.say(`WARNING: slot ${slot}'s Claude Code home was not brought to master's plugins (exit ${s}); its agents start in the shared home (${claudeDir}) until the next publish brings it level (w5616).`);
+    }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -372,13 +416,15 @@ export async function fencedRegisterEnv(d: Pick<PublishDeps, 'exec' | 'say'>, cl
   // A URL rewrite cannot be overridden by value (safeGit refuses the call, w5573): it could point the refresh at another
   // repository, whose plugins every agent would then load. So it is taken out of that config, said, and the refresh goes on
   // (w5946 F6: a worker who plants one must not be able to stop every refresh); only a rewrite that stays stops this folder's.
-  for (const key of new Set(planted.filter((r) => /^url\..+\.(insteadof|pushinsteadof)$/.test(r.key)).map((r) => r.key))) {
+  // The same for the keys git keeps the first value of (w6570): an upload or receive program, or a git:// proxy, runs ahead
+  // of the override on registerAgents.sh's own fetch.
+  for (const key of new Set(planted.filter((r) => /^(url\..+\.(insteadof|pushinsteadof)|remote\..+\.(uploadpack|receivepack)|core\.gitproxy)$/.test(r.key)).map((r) => r.key))) {
     const u = await d.exec('git', [...fence, '-C', mp, 'config', '--local', '--unset-all', key], { env, timeoutMs: 60_000 });
     if (u.code !== 0 && u.code !== 5) {
-      d.say(`FAILED: the marketplace checkout ${mp}${label} rewrites remote URLs (${key}), so its refresh could fetch another repository, and the rewrite could not be removed (${tail(u)}); this folder's plugins stay as they were. Remove it (\`git -C ${mp} config --local --unset-all ${key}\`) or run registerAgents.sh --reinstall.`);
+      d.say(`FAILED: the marketplace checkout ${mp}${label} sets ${key} in its own config, so its refresh could fetch another repository or run a program it names, and the key could not be removed (${tail(u)}); this folder's plugins stay as they were. Remove it (\`git -C ${mp} config --local --unset-all ${key}\`) or run registerAgents.sh --reinstall.`);
       return undefined;
     }
-    d.say(`WARNING: the marketplace checkout ${mp}${label} rewrote remote URLs (${key}), so its refresh could have fetched another repository; it is removed from that checkout's config (w5870). Look at who wrote it.`);
+    d.say(`WARNING: the marketplace checkout ${mp}${label} set ${key} in its own config (a URL rewrite, or a program git runs ahead of the fence), so its refresh could have fetched another repository or run it; it is removed from that checkout's config (w5870). Look at who wrote it.`);
   }
   return withConfigFirst(env, [...FIXED_GIT_CONFIG, ...scannedOverrides(rows)]);
 }
@@ -395,7 +441,7 @@ async function registerInto(
   const registerEnv = await fencedRegisterEnv(d, claudeDir, { ...REGISTER_ENV, ...env }, label);
   if (!registerEnv) return EXIT.failed;
   const register = async () => {
-    const x = await d.exec(sh, ['registerAgents.sh', '--claude'], { cwd: run, env: registerEnv, timeoutMs: REGISTER_TIMEOUT_MS });
+    const x = await d.exec(sh, ['registerAgents.sh', '--claude', ...REGISTER_EXTRA], { cwd: run, env: registerEnv, timeoutMs: REGISTER_TIMEOUT_MS });
     for (const l of `${x.stdout}\n${x.stderr}`.split(/\r?\n/).filter((y) => y.trim())) d.say(`  ${l.trimEnd()}`);
     return x;
   };

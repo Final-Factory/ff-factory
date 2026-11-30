@@ -22,12 +22,23 @@
  *   value back, else a neutral one (git-lfs's standard filter for `filter.lfs.*`, so LFS files still check out). A
  *   repository's credential helpers are dropped and the user's and system's added again in their order. This one has a
  *   race: a worker who writes the key between the scan and the call wins it, so it narrows the gap without closing it.
- *   The scan also reads the keys that pick where an https call goes and whom it trusts (w6100): a repository's own
- *   `http[.<url>].proxy`, `remote.<name>.proxy` and `http.curloptResolve` fall back to empty (no proxy, no forced address),
- *   `http[.<url>].sslVerify` to true, `http.schannelUseSSLCAInfo` to false; a repository-set CA file or path, TLS backend
- *   or git-lfs URL has no such value (isTrustKey) and makes a network call refused.
  *   Calls that start none of those programs and read no object (config, symbolic-ref, worktree list, a plain rev-parse:
- *   needsScan) skip it (w5991).
+ *   needsScan) skip it (w5991). A repository's `protocol.<name>.allow` is scanned too and refused again (w6570).
+ * - FIRST-WINS: `remote.<name>.uploadpack`, `remote.<name>.receivepack` and `core.gitProxy` keep the first value git reads,
+ *   so no override by value works (w6570). fetch, pull and ls-remote get `--upload-pack=`, push `--receive-pack=`
+ *   (firstWinsArgs); the calls that option cannot cover are refused (firstWinsRefusal).
+ * - LFS-URL: a repository's git-lfs endpoint (`lfs.url`, `lfs.pushurl`, `remote.<name>.lfsurl`/`lfspushurl`: isLfsUrl) has
+ *   no neutral value, so a user's or system's one is put back, and a repository's own one alone is logged on a call that
+ *   reaches a remote (w6100, warn-only first: REPO_LFS_URL).
+ * - NET-REDIRECT: a repository's proxy, TLS-check, CA and curl-resolve keys (`http.*`, `remote.<name>.proxy`: isNetRedirect)
+ *   would send a call and its credentials through a host it names; command scope does not beat an `http.<url>.*` key, so a
+ *   call that reaches a remote is refused, and any other gets no lazy fetch and no LFS download (w6998). A repository's
+ *   cookie jar (`http.cookieFile`, `http.saveCookies`: isCookieJar) refuses every scanned call: libcurl writes the jar over
+ *   the file it names when an https call ends, from the daemon's own process (w6998, the fifth review of PR #1673, N-1).
+ * - SUBMODULES: a call that recurses into submodules runs each submodule's own config, which the scan never reads (w6630,
+ *   SUBMODULE_GIT_CONFIG); every scanned call runs with SUBMODULE_GIT_CONFIG forced, and the calls it cannot stop are
+ *   refused: those that recurse by their own option or setting (submoduleRecursion), and `git add`/`git rm` whose pathspec
+ *   covers a submodule (gitlinkCovered).
  * - `diff`, `log`, `show` and `whatchanged` also get `--no-ext-diff --no-textconv`: `diff.external` cannot be overridden
  *   by value (an empty one makes every `git diff` fail, measured by w5514 on git 2.50.1), and the flags need no scan.
  *
@@ -35,13 +46,11 @@
  * `git diff` working with no program run; a `core.hooksPath` naming a regular file runs no hook.
  */
 import {
-  execFile,
   execFileSync,
   spawn,
   spawnSync,
   type ChildProcess,
   type ChildProcessWithoutNullStreams,
-  type ExecFileOptions,
   type SpawnOptionsWithoutStdio,
   type SpawnSyncOptionsWithStringEncoding,
   type SpawnSyncReturns,
@@ -50,6 +59,9 @@ import {
   type SpawnSyncOptions,
 } from 'node:child_process';
 import path from 'node:path';
+import { runOffThread } from './hostProbe.ts';
+import { execFileOffThread, type ThreadExecOptions } from './spawnThread.ts';
+import type { RunResult } from './proc.ts';
 import { fileURLToPath } from 'node:url';
 
 type Env = NodeJS.ProcessEnv;
@@ -81,7 +93,7 @@ export const FIXED_GIT_CONFIG: [string, string][] = [
 
 /** Keys a repository may name a program in, read per call (canonical names: section and key lower case). */
 export const SCANNED_KEYS =
-  '^(filter\\..+\\.(clean|smudge|process)|merge\\..+\\.driver|diff\\..+\\.(command|textconv)|hook\\..+\\.command|remote\\..+\\.(uploadpack|receivepack|vcs)|submodule\\..+\\.update|lfs\\.customtransfer\\..+\\.path|lfs\\.extension\\..+\\.(clean|smudge)|lfs\\.standalonetransferagent|core\\.(sshcommand|askpass|gitproxy)|gpg\\.(.+\\.)?program|credential\\.(.+\\.)?helper|url\\..+\\.(insteadof|pushinsteadof)|http\\.(.+\\.)?(proxy|sslverify|sslcainfo|sslcapath|sslbackend|schannelusesslcainfo|curloptresolve)|remote\\..+\\.(proxy|lfsurl|lfspushurl)|lfs\\.(url|pushurl))$';
+  '^(filter\\..+\\.(clean|smudge|process)|merge\\..+\\.driver|diff\\..+\\.(command|textconv)|hook\\..+\\.command|remote\\..+\\.(uploadpack|receivepack|vcs|proxy|lfsurl|lfspushurl)|lfs\\.(url|pushurl)|http\\.(.+\\.)?(proxy|sslverify|sslcainfo|sslcapath|proxysslcainfo|sslbackend|curloptresolve|cookiefile|savecookies)|submodule\\..+\\.update|lfs\\.customtransfer\\..+\\.path|lfs\\.extension\\..+\\.(clean|smudge)|lfs\\.standalonetransferagent|core\\.(sshcommand|askpass|gitproxy)|gpg\\.(.+\\.)?program|credential\\.(.+\\.)?helper|url\\..+\\.(insteadof|pushinsteadof)|protocol\\..+\\.allow|remotes\\..+|fetch\\.all)$';
 
 /** Scopes no worker writes: the user's and system's config, the caller's own command line (`unknown` is Apple git's Xcode config). */
 const TRUSTED_SCOPES = new Set(['system', 'global', 'command', 'unknown']);
@@ -99,44 +111,494 @@ function neutral(key: string): string {
   if (/^remote\..+\.receivepack$/.test(key)) return 'git-receive-pack';
   if (/^submodule\..+\.update$/.test(key)) return 'checkout';
   if (key === 'core.sshcommand') return 'ssh';
-  if (/^http\..*sslverify$/.test(key)) return 'true';
+  // A repository that allows another transport gets it refused again (w6570: a repository-set protocol.ext.allow=always ran
+  // `ext::<command>` through the fence, measured on git 2.56.1; the more specific key beat protocol.allow=never). The four
+  // allows in FIXED_GIT_CONFIG are forced there already and skipped here.
+  if (/^protocol\..+\.allow$/.test(key)) return 'never';
   return '';
+}
+
+/**
+ * Keys git keeps the FIRST value of (w6570, measured on git 2.56.1: the command-scope override, read last, loses to the
+ * repository's value and the planted program runs): remote.c's handle_config sets `uploadpack` and `receivepack` only while
+ * unset, and connect.c's git_proxy_command_options stops at the first `core.gitProxy`. An override by value does nothing for
+ * them, so the fence passes the transport's own option instead (firstWinsArgs) and refuses the calls it cannot pass one to
+ * (firstWinsRefusal). core.gitProxy runs only on a git:// URL, which the protocol allows refuse unless the user's or the
+ * system's config allows git://.
+ */
+const isFirstWins = (key: string) => /^remote\..+\.(uploadpack|receivepack)$/.test(key) || key === 'core.gitproxy';
+const FIXED_KEYS = new Set(FIXED_GIT_CONFIG.map(([k]) => k.toLowerCase()));
+/** Subcommands that take the upload or receive program as an option, and the key each one replaces. */
+const PACK_OPTION: Record<string, { key: string; flag: string }> = {
+  fetch: { key: 'uploadpack', flag: '--upload-pack' },
+  pull: { key: 'uploadpack', flag: '--upload-pack' },
+  'ls-remote': { key: 'uploadpack', flag: '--upload-pack' },
+  push: { key: 'receivepack', flag: '--receive-pack' },
+};
+
+/**
+ * `args` with `--upload-pack=` or `--receive-pack=` right after the subcommand when the repository's own config sets that
+ * key (w6570): the user's or the system's value of the same key, else git's default. The caller's own option, later on the
+ * line, still wins.
+ */
+export function firstWinsArgs(args: string[], rows: { scope: string; key: string; value: string }[]): string[] {
+  const { sub } = splitGlobal(args);
+  const o = PACK_OPTION[args[sub] ?? ''];
+  if (!o) return args;
+  const planted = rows.find((r) => !TRUSTED_SCOPES.has(r.scope) && r.key.startsWith('remote.') && r.key.endsWith(`.${o.key}`));
+  if (!planted) return args;
+  const back = rows.filter((r) => TRUSTED_SCOPES.has(r.scope) && r.scope !== 'command' && r.key === planted.key).at(-1);
+  return [...args.slice(0, sub + 1), `${o.flag}=${back ? back.value : neutral(planted.key)}`, ...args.slice(sub + 1)];
+}
+
+/**
+ * Keys scanned only to read, never overridden (w6570 review): a remote group (`remotes.<group>`) and `fetch.all` make a fetch
+ * or pull start one child `git fetch` per remote, and the injected `--upload-pack=` never reaches those children.
+ */
+const isReadOnly = (key: string) => /^remotes\..+$/.test(key) || key === 'fetch.all';
+
+/**
+ * w6630: a call that recurses into submodules starts a child git in each one, and the child reads that submodule's own config
+ * (`.git/modules/<name>/config`, or wherever the submodule's `.git` file points), which the scan never reads. The fixed keys
+ * reach the child (command scope passes to it: a submodule's core.fsmonitor and post-checkout hook did not run), but nothing
+ * else does: a submodule's planted remote.origin.uploadpack, core.sshCommand and filter clean/smudge all ran through the
+ * fence on a plain `git fetch origin` (fetch.recurseSubmodules=on-demand is git's default), `pull --recurse-submodules`,
+ * `submodule update --remote`, `diff --submodule=diff` and `status` (measured, git 2.56.1.windows.1). Scanning submodule
+ * configs was not taken: a submodule's `.git` file can point at any folder, and a linked worktree keeps its own `modules/`.
+ *
+ * SUBMODULE_GIT_CONFIG is forced on every scanned call (not only in repositories that look like they have submodules: a
+ * populated submodule whose keys were removed from the superproject's config still recursed, w6648). It
+ * stopped a default fetch and pull, `status`, a working-tree diff, `stash`, `commit -a`, and (with diff.submodule=short) a
+ * diff between commits, which otherwise runs the submodule's diff.external, smudge filter and, in a partial clone, a lazy
+ * fetch through its core.sshCommand (measured by w6648 and here). It does not stop these, which start a child git in the
+ * submodule whatever the config says (measured): an explicit `--recurse-submodules`, `--ignore-submodules=none|untracked` or
+ * `--submodule=diff|log`, `git submodule` and `submodule--helper`, a caller's own `-c` of those keys, `git rm` of a
+ * submodule (`--cached` too), and `git add -A`, `add .` or `add -u` whose pathspec covers one (`add -A -- . ':!sub'` ran
+ * nothing). Those are refused (submoduleRecursion; gitlinkCovered for add, rm and mv). A submodule's own `ignore` setting
+ * beats the forced diff.ignoreSubmodules (w6691), so the fence also passes options (IGNORE_SUBMODULES_OPT, QUIET_OPT) and
+ * refuses what no option stops in a repository with a submodule (wholeIndexCall). No Final-Factory repository has
+ * submodules; the warn-only step (ff-factory #1538) shipped first, by lothsahn's lockout rule. Forcing it changes what `git
+ * status` reports in a repository that has them (a submodule's uncommitted edits stop showing), so the clean-up checks each
+ * submodule as its own repository (cleanup.ts submoduleWorkWhy).
+ */
+export const SUBMODULE_GIT_CONFIG: [string, string][] = [
+  ['submodule.recurse', 'false'],
+  ['fetch.recurseSubmodules', 'false'],
+  // status and diff look inside each submodule's working tree with a child `git status`; `dirty` still reads its HEAD.
+  ['diff.ignoreSubmodules', 'dirty'],
+  ['status.submoduleSummary', 'false'],
+  // `diff` or `log` reads the submodule's own objects and runs its diff programs between the two commits a gitlink moved.
+  ['diff.submodule', 'short'],
+  // An autostash is a `stash push` (w6691: `rebase --autostash` and `merge --autostash` ran a submodule's clean filter).
+  ['rebase.autoStash', 'false'],
+  ['merge.autoStash', 'false'],
+];
+
+/**
+ * A submodule's own `submodule.<name>.ignore` (in .gitmodules, which a branch brings, or the repository's config) beats
+ * diff.ignoreSubmodules (w6691's review of #1544: with `ignore = none` in .gitmodules, `status`, `diff`, `diff-files`,
+ * `diff-index`, `checkout <branch>`, `stash`, `commit` and `describe --dirty` ran the submodule's clean filter through the
+ * forced config, measured on git 2.56.1.windows.1). Only an `--ignore-submodules` option beats it, and only these take one, so
+ * the fence passes `--ignore-submodules=dirty` right after them (a caller's own `all` or `dirty`, later, still wins;
+ * `none` and `untracked` are refused).
+ */
+const IGNORE_SUBMODULES_OPT = new Set(['status', 'diff', 'diff-files', 'diff-index']);
+/**
+ * Calls whose only look into a submodule is the summary of local changes they print, which `--quiet` turns off (measured: a
+ * `checkout <branch>` or `switch` ran the filter, `checkout -q`, `switch -q`, `stash apply -q` and `stash pop -q` none, as did
+ * `checkout --no-quiet <branch> --quiet`). The fence passes `--quiet` last before any `--`, so it beats a caller's `--no-quiet`.
+ */
+const QUIET_OPT = new Set(['checkout', 'switch', 'stash apply', 'stash pop']);
+
+/**
+ * Calls that look into every submodule whatever any option says (measured with `ignore = none`, git 2.56.1.windows.1):
+ * `commit` (with nothing staged, and `--dry-run`), `stash` (push, save, bare, create, and `stash branch`, which takes no
+ * `--quiet`), `describe --dirty` and `--broken`, and an autostash (`rebase`, `merge` or `pull` with `--autostash`, or a
+ * caller's `-c rebase.autoStash` or `merge.autoStash`). Also a real merge (`merge` or `pull` other than `--ff-only`; w6713:
+ * `merge --no-ff`, `--squash`, `--no-edit` and `pull --no-rebase` ran the filter) and `difftool` and `mergetool`, whose child
+ * git gets no option of the fence's: a `-c submodule.<name>.ignore` would need each name, and a merged .gitmodules can bring
+ * a new one. The fence lists the whole index and refuses them in a repository with a submodule (gitlinkCovered).
+ */
+export function wholeIndexCall(args: string[]): boolean {
+  const { sub } = splitGlobal(args);
+  const name = args[sub] ?? '';
+  const rest = args.slice(sub + 1);
+  const opts = rest.slice(0, rest.includes('--') ? rest.indexOf('--') : rest.length).map((a) => a.split('=')[0]!);
+  if (name === 'commit') return true;
+  if (name === 'stash') return !rest[0] || rest[0].startsWith('-') || /^(push|save|create|branch)$/.test(rest[0]);
+  if (name === 'describe') return opts.some((o) => (o.startsWith('--di') && isOpt(o, '--dirty')) || (o.startsWith('--b') && isOpt(o, '--broken')));
+  if (name === 'difftool' || name === 'mergetool') return true;
+  if (!/^(rebase|merge|pull)$/.test(name)) return false;
+  if (opts.some((o) => o.startsWith('--au') && isOpt(o, '--autostash'))) return true;
+  // Only the shapes FF Factory runs pass (w6731: a later `--no-ff` or `--ff` beats `--ff-only`, and `-m --ff-only` is a
+  // message): `merge --abort`, `merge --quit` (each resets to a commit), and `merge` or `pull` with `--ff-only`, `-q` and
+  // refs, none of which takes a value.
+  if (name !== 'rebase' && !(name === 'merge' && rest.length === 1 && /^--(abort|quit)$/.test(rest[0]!)) && !(rest.includes('--ff-only') && rest.every((a) => a === '--ff-only' || a === '-q' || a === '--quiet' || !a.startsWith('-')))) return true;
+  for (let i = 0; i < sub; i++) {
+    const a = args[i]!;
+    const pair = a === '-c' || a === '--config-env' ? args[i + 1] ?? '' : a.startsWith('--config-env=') ? a.slice(13) : a.startsWith('-c') ? a.slice(2) : '';
+    const eq = pair.indexOf('=');
+    const key = (eq < 0 ? pair : pair.slice(0, eq)).toLowerCase();
+    if (/^(rebase|merge)\.autostash$/.test(key) && (a.startsWith('--config-env') || gitTrue(eq < 0 ? '' : pair.slice(eq + 1)))) return true;
+  }
+  return false;
+}
+
+/** Config keys that make git recurse into submodules, and the values that do (a caller's `-c` beats the forced value). */
+const SUBMODULE_KEYS: [RegExp, RegExp][] = [
+  [/^(submodule\.recurse|fetch\.recursesubmodules|submodule\..+\.fetchrecursesubmodules|status\.submodulesummary)$/, /^(?!(no|false|off|0)$)/],
+  [/^(diff\.ignoresubmodules|submodule\..+\.ignore)$/, /^(none|untracked)$/],
+  [/^diff\.submodule$/, /^(?!short$)/],
+];
+/** Subcommands whose `--submodule...` option is not diff's (`fetch --submodule-prefix`). */
+const OTHER_SUBMODULE_OPT = new Set(['fetch', 'pull', 'clone']);
+
+/** The option, setting or subcommand by which a call recurses into submodules whatever the config says, or undefined (w6630). */
+export function submoduleRecursion(args: string[]): string | undefined {
+  const { sub } = splitGlobal(args);
+  const name = args[sub] ?? '';
+  // A clone's submodules are new repositories whose config git writes itself.
+  if (name === 'clone') return undefined;
+  for (let i = 0; i < Math.min(sub, args.length); i++) {
+    const a = args[i] ?? '';
+    const pair = a === '-c' || a === '--config-env' ? args[i + 1] ?? '' : a.startsWith('--config-env=') ? a.slice(13) : a.startsWith('-c') ? a.slice(2) : '';
+    const eq = pair.indexOf('=');
+    const key = (eq < 0 ? pair : pair.slice(0, eq)).toLowerCase();
+    // --config-env names an environment variable, not the value: any of the keys counts.
+    const value = a.startsWith('--config-env') ? '' : eq < 0 ? 'true' : pair.slice(eq + 1).toLowerCase();
+    if (SUBMODULE_KEYS.some(([k, v]) => k.test(key) && (a.startsWith('--config-env') || v.test(value)))) return `\`${a === '-c' || a === '--config-env' ? `${a} ${pair}` : a}\``;
+  }
+  if (name === 'submodule' || name === 'submodule--helper') return `\`git ${name}\``;
+  for (const a of args.slice(sub + 1)) {
+    if (a === '--') break;
+    const eq = a.indexOf('=');
+    const opt = eq < 0 ? a : a.slice(0, eq);
+    const value = eq < 0 ? '' : a.slice(eq + 1).toLowerCase();
+    if (opt.startsWith('--rec') && isOpt(opt, '--recurse-submodules') && !/^(no|false|off|0)$/.test(value)) return `\`${a}\``;
+    if (opt.startsWith('--ig') && isOpt(opt, '--ignore-submodules') && /^(none|untracked)$/.test(value)) return `\`${a}\``;
+    // `--submodule` alone is `--submodule=log`.
+    if (!OTHER_SUBMODULE_OPT.has(name) && opt.startsWith('--sub') && isOpt(opt, '--submodule') && value !== 'short') return `\`${a}\``;
+  }
+  return undefined;
+}
+
+/** The w6630 refusal of a call that recurses into submodules by its own option or setting, or undefined. */
+export function submoduleRefusal(args: string[]): string | undefined {
+  const how = submoduleRecursion(args);
+  if (!how) return undefined;
+  const name = args[splitGlobal(args).sub] ?? '';
+  return `refused by FF Factory (w6630): \`git ${name}\` recurses into submodules (${how}), where git reads each submodule's own config, which the fence does not scan; run git in the submodule itself (\`git -C <submodule> ...\`), where the fence scans its config`;
+}
+
+/** git's own commands, which no alias shadows (git runs a builtin before it looks for an alias). */
+const BUILTINS = new Set(['add', 'am', 'apply', 'archive', 'branch', 'cat-file', 'check-ignore', 'checkout', 'cherry-pick', 'clean', 'clone', 'commit', 'config', 'count-objects', 'describe', 'diff', 'diff-files', 'diff-index', 'diff-tree', 'difftool', 'fetch', 'for-each-ref', 'fsck', 'gc', 'grep', 'hash-object', 'init', 'log', 'ls-files', 'ls-remote', 'ls-tree', 'maintenance', 'merge', 'merge-base', 'mergetool', 'mv', 'notes', 'prune', 'pull', 'push', 'read-tree', 'rebase', 'reflog', 'remote', 'repack', 'reset', 'restore', 'rev-list', 'rev-parse', 'revert', 'rm', 'show', 'show-ref', 'sparse-checkout', 'stash', 'status', 'submodule', 'switch', 'symbolic-ref', 'tag', 'update-index', 'update-ref', 'var', 'version', 'worktree', 'write-tree']);
+
+/**
+ * The w6731 refusal of an alias, or undefined. git runs a name that is neither one of its commands nor a `git-<name>` program
+ * as `alias.<name>` (the repository's config, the user's, or a caller's `-c`), and the fence's options and refusals apply to
+ * the name it is given: `-c alias.st=status st`, and `st` with `alias.st=status` in the repository's config, ran a
+ * submodule's clean filter (measured by w6731's review on git 2.56.1). The scan reads every `alias.*` (SCAN_KEYS); a call
+ * whose name an alias defines is refused, unless it names one of git's own commands (BUILTINS), which an alias never shadows.
+ */
+export function aliasRefusal(args: string[], rows: { key: string }[]): string | undefined {
+  const { sub } = splitGlobal(args);
+  const name = args[sub];
+  if (!name || name.startsWith('-') || BUILTINS.has(name)) return undefined;
+  const key = `alias.${name.toLowerCase()}`;
+  const caller = args.slice(0, sub).some((a, i) => {
+    const pair = a === '-c' || a === '--config-env' ? args[i + 1] ?? '' : a.startsWith('--config-env=') ? a.slice(13) : a.startsWith('-c') ? a.slice(2) : '';
+    return pair.split('=')[0]!.toLowerCase() === key;
+  });
+  if (!caller && !rows.some((r) => r.key === key)) return undefined;
+  return `refused by FF Factory (w6731): \`git ${name}\` runs the alias ${key}, which the fence does not resolve (its options and refusals apply to the name it is given); name the git command itself`;
+}
+
+/** Calls the fence lists the index entries of their pathspec for (gitlinkListArgs). */
+const PATHSPEC_CALLS = new Set(['add', 'rm', 'mv']);
+
+/** The global options that change how a pathspec matches; the listing takes the same ones as the call. */
+const PATHSPEC_GLOBALS = new Set(['--glob-pathspecs', '--noglob-pathspecs', '--icase-pathspecs']);
+
+/** Whether git reads a pathspec literally: `--literal-pathspecs` or GIT_LITERAL_PATHSPECS (git's boolean; empty is false). */
+function literalPathspecs(args: string[], env: Env): boolean {
+  const v = env.GIT_LITERAL_PATHSPECS;
+  return args.slice(0, splitGlobal(args).sub).includes('--literal-pathspecs') || (v !== undefined && v.trim() !== '' && gitTrue(v));
+}
+
+/** The listing's environment: the scan's, with literal pathspecs off, so `:/` and `:(literal)` keep their meaning. */
+export const gitlinkListEnv = (env: Env): Env => ({ ...scanEnv(env), GIT_LITERAL_PATHSPECS: '0' });
+
+/**
+ * The `git ls-files` arguments that list the index entries a call covers, or undefined for a call that needs no listing
+ * (w6630), run with gitlinkListEnv:
+ * - add, rm and mv start a child `git status` in each submodule their pathspec covers, whatever the config says (measured),
+ *   so the listing takes the same pathspec and pathspec options. With no pathspec, or one read from a file (any prefix of
+ *   `--pathspec-from-file` git takes, w6691: `--pathspec-fr` got past an exact match), it lists the whole index (`:/`). A
+ *   literal call's pathspec is passed as `:(literal)<spec>` (the environment turns literal off for `:/`).
+ * - a wholeIndexCall lists the whole index.
+ */
+export function gitlinkListArgs(args: string[], env: Env = {}): string[] | undefined {
+  const { location, sub } = splitGlobal(args);
+  const name = args[sub] ?? '';
+  const whole = [...location, 'ls-files', '-s', '-z', '--', ':/'];
+  if (wholeIndexCall(args)) return whole;
+  if (!PATHSPEC_CALLS.has(name)) return undefined;
+  const specs: string[] = [];
+  const rest = args.slice(sub + 1);
+  for (let i = 0; i < rest.length; i++) {
+    const a = rest[i]!;
+    if (a === '--') {
+      specs.push(...rest.slice(i + 1));
+      break;
+    }
+    if (a.startsWith('-')) {
+      const opt = a.split('=')[0]!;
+      if (opt.startsWith('--pa') && isOpt(opt, '--pathspec-from-file')) return whole;
+      if (opt === a && opt.startsWith('--ch') && isOpt(opt, '--chmod')) i++;
+      continue;
+    }
+    specs.push(a);
+  }
+  if (!specs.length) return whole;
+  const flags = args.slice(0, sub).filter((a) => PATHSPEC_GLOBALS.has(a));
+  return [...location, ...flags, 'ls-files', '-s', '-z', '--', ...(literalPathspecs(args, env) ? specs.map((s) => `:(literal)${s}`) : specs)];
+}
+
+/** The gitlink listing's output limit: it lists every index entry the pathspec covers (a game checkout's whole index is MBs). */
+export const LIST_MAX_BUFFER = 256 * 1024 * 1024;
+
+/** The first submodule (an index entry of mode 160000) in `git ls-files -s -z` output, or undefined. */
+export function gitlinkIn(out: string): string | undefined {
+  for (const e of out.split('\0')) if (e.startsWith('160000 ')) return e.slice(e.indexOf('\t') + 1);
+  return undefined;
+}
+
+/**
+ * The w6630 refusal of an add or rm call from its gitlink listing, or undefined. A listing that failed refuses, except exit
+ * 128 with nothing listed (not a repository, or a pathspec outside it: the call fails the same way by itself).
+ */
+export function gitlinkCovered(args: string[], exit: number | null, out: string): string | undefined {
+  const name = args[splitGlobal(args).sub] ?? '';
+  if (exit === 128 && out === '') return undefined;
+  if (exit !== 0) return `refused by FF Factory (w6630): the fence could not list the submodules \`git ${name}\` covers (${exit === null ? 'no exit' : `exit ${exit}`}); \`git ${name}\` starts a child git in each one, which reads its own config, unscanned`;
+  const link = gitlinkIn(out);
+  if (!link) return undefined;
+  if (!PATHSPEC_CALLS.has(name))
+    return `refused by FF Factory (w6630): \`git ${name}\` runs in a repository with the submodule ${link} and looks into it whatever the config says (a submodule's own \`ignore\` setting beats the fence's), starting a child git there that reads that submodule's own config, unscanned; run it in the submodule itself (\`git -C ${link} ...\`) or in a clone with no submodules`;
+  return `refused by FF Factory (w6630): \`git ${name}\` covers the submodule ${link}, and starts a child git in it whatever the config says, which reads that submodule's own config, unscanned; leave the submodules out of the pathspec (\`':!${link}'\`) or run git in the submodule itself (\`git -C ${link} ...\`)`;
+}
+
+/** fetch and pull options that take their value as the next argument (so it is not read as the remote). */
+const FETCH_VALUE_OPTS = new Set(['-j', '--jobs', '--depth', '--deepen', '--shallow-since', '--shallow-exclude', '-o', '--server-option', '--upload-pack', '--refmap', '--negotiation-tip', '--filter', '--recurse-submodules-default', '--submodule-prefix', '-s', '--strategy', '-X', '--strategy-option', '--cleanup']);
+
+/**
+ * Whether a fetch argument is a cluster of short options holding `-m` (`--multiple`, w6633: `fetch -m origin b` and
+ * `fetch -qm origin b` ran a planted uploadpack, measured by w6629). The letters after one that takes a value (`-j`, `-o`)
+ * are that value. pull has no `-m` (`git pull -h`).
+ */
+function shortMultiple(a: string): boolean {
+  if (!/^-[^-]/.test(a)) return false;
+  for (const c of a.slice(1)) {
+    if (c === 'm') return true;
+    if (c === 'j' || c === 'o') return false;
+  }
+  return false;
+}
+
+/**
+ * Whether `remote <rest>` is `remote add` with its fetch (w6650): `-f`, any prefix of `--fetch` from `--f`, or `f` in a cluster
+ * of short options (`-ftmaster`). In a cluster, the letters after `-t` or `-m` are that option's value (`-tf` tracks a branch
+ * named f). git's options may come after the name and URL, so every argument before `--` counts.
+ */
+function remoteAddFetches(rest: string[]): boolean {
+  if (rest[0] !== 'add') return false;
+  for (const a of rest.slice(1)) {
+    if (a === '--') return false;
+    if (a.startsWith('--')) {
+      if (isOpt(a, '--fetch')) return true;
+    } else if (/^-./.test(a)) {
+      for (const c of a.slice(1)) {
+        if (c === 'f') return true;
+        if (c === 't' || c === 'm') break;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * The arguments from a subcommand's own verb on (`remote -v add -f c u` gives `add -f c u`): `remote` takes `-v`/`--verbose`
+ * ahead of its verb (w6652's review of PR #1534: `remote -v add -f`, `remote -v update` and `remote -v show` went past both
+ * checks). Every leading argument that starts with `-` is skipped, `--` included; `remote -v` alone gives none.
+ */
+const fromVerb = (rest: string[]) => {
+  const i = rest.findIndex((a) => !a.startsWith('-'));
+  return i < 0 ? [] : rest.slice(i);
+};
+
+/** The remote (or group) a fetch or pull names, or undefined when it names none. */
+function remoteArg(rest: string[]): string | undefined {
+  for (let i = 0; i < rest.length; i++) {
+    const a = rest[i];
+    if (a === '--') return rest[i + 1];
+    if (!a.startsWith('-')) return a;
+    if (FETCH_VALUE_OPTS.has(a)) i++;
+  }
+  return undefined;
+}
+
+/** git's boolean: true, yes, on, a non-zero number, or a key with no value. */
+const gitTrue = (v: string) => /^(true|yes|on|)$/i.test(v.trim()) || (/^-?\d+$/.test(v.trim()) && Number(v) !== 0);
+/**
+ * An argument git may read as `--<long>`: git takes any unique prefix, down to one letter after the dashes (`fetch --m` is
+ * `--multiple`, w6638's review of PR #1534). An ambiguous prefix (`fetch --a`) is refused too; git fails it anyway.
+ */
+const isOpt = (a: string, long: string) => a.length >= 3 && long.startsWith(a);
+
+/**
+ * Whether a call starts an upload or receive program, and whether the injected option reaches every one (w6570):
+ * - `covered`: ls-remote, push's own transport (receivepack), and a fetch or pull of ONE remote. A fetch or pull of several
+ *   (`--all`, `--multiple`, a remote group, `fetch.all` with no remote named) starts a child `git fetch` per remote, which never
+ *   gets the option (measured by the review of PR #1523 on git 2.56.1): uncovered.
+ * - `uncovered`: also `push` (git-lfs's pre-push hook runs `git ls-remote origin` as a child, measured), `remote show`,
+ *   `remote prune`, `remote update`, `remote set-head --auto`, `remote add --fetch`, `submodule`, and git-lfs's fetch, pull, push,
+ *   pre-push and prune.
+ * - `none`: everything else, `remote -v`, `lfs env`, `clone` (a new repository, none of this one's config) and `archive --remote`
+ *   (it runs the remote's upload-archive, not uploadpack) among them (the review measured these run nothing).
+ */
+export function uploadReach(args: string[], rows: { key: string; value: string }[]): 'covered' | 'uncovered' | 'none' {
+  const { sub } = splitGlobal(args);
+  const name = args[sub] ?? '';
+  const rest = args.slice(sub + 1);
+  if (name === 'ls-remote') return 'covered';
+  if (name === 'fetch' || name === 'pull') {
+    if (rest.some((a) => isOpt(a, '--all') || isOpt(a, '--multiple') || (name === 'fetch' && shortMultiple(a)))) return 'uncovered';
+    const remote = remoteArg(rest);
+    if (remote === undefined) {
+      const all = rows.filter((r) => r.key === 'fetch.all').at(-1);
+      return all && gitTrue(all.value) && !rest.includes('--no-all') ? 'uncovered' : 'covered';
+    }
+    return rows.some((r) => r.key === `remotes.${remote.toLowerCase()}`) ? 'uncovered' : 'covered';
+  }
+  if (name === 'push' || name === 'submodule') return 'uncovered';
+  const own = fromVerb(rest);
+  const verb = own[0] ?? '';
+  if (name === 'remote') {
+    if (/^(show|prune|update)$/.test(verb)) return 'uncovered';
+    if (verb === 'set-head' && own.some((a) => a === '-a' || isOpt(a, '--auto'))) return 'uncovered';
+    if (remoteAddFetches(own)) return 'uncovered';
+  }
+  if (name === 'lfs' && /^(fetch|pull|push|pre-push|prune)$/.test(verb)) return 'uncovered';
+  return 'none';
+}
+
+/**
+ * How to remove a repository-set key, for a refusal's message: `git config --local` does not touch a key in the worktree's
+ * own config (extensions.worktreeConfig; review of PR #1523: `--local --unset-all` exits 5 there), so the scope found picks
+ * the option. A key from an included file names that file's scope too, and is removed in the file itself.
+ */
+export function unsetHint(row: { scope: string; key: string }): string {
+  const where = row.scope === 'worktree' ? '--worktree' : '--local';
+  return `remove it with \`git config ${where} --unset-all ${row.key}\` in that repository`;
+}
+
+/**
+ * Why a call is refused for a first-wins key, or undefined (w6570; the warn step was PR #1523): in a repository whose own
+ * config sets uploadpack, an `uncovered` call (uploadReach) starts the planted program where no option reaches it, and with
+ * core.gitProxy set every call that reaches a remote may start it (no option replaces it). A repository-set receivepack needs
+ * nothing: only push's own transport starts it, and `--receive-pack` covers that.
+ */
+export function firstWinsRefusal(args: string[], rows: { scope: string; key: string; value: string }[]): string | undefined {
+  const name = args[splitGlobal(args).sub] ?? '';
+  const planted = rows.filter((r) => !TRUSTED_SCOPES.has(r.scope));
+  const reach = uploadReach(args, rows);
+  const up = planted.find((r) => /^remote\..+\.uploadpack$/.test(r.key));
+  const proxy = planted.find((r) => r.key === 'core.gitproxy');
+  const bad = (reach === 'uncovered' && up) || (reach !== 'none' && proxy);
+  if (!bad) return undefined;
+  return `refused by FF Factory (w6570): the repository's own config sets ${bad.key}, which git runs ahead of the fence's override (it keeps the first value) on \`git ${name}\`; ${unsetHint(bad)}`;
+}
+
+/** Whether a call runs with lazy fetch off (w6570): the repository sets uploadpack, which a partial clone's lazy fetch starts. */
+export function lazyFetchOff(rows: { scope: string; key: string }[]): boolean {
+  return rows.some((r) => !TRUSTED_SCOPES.has(r.scope) && /^remote\..+\.uploadpack$/.test(r.key));
 }
 
 const isCredential = (key: string) => /^credential\.(.+\.)?helper$/.test(key);
 const isUrlRewrite = (key: string) => /^url\..+\.(insteadof|pushinsteadof)$/.test(key);
 /**
- * Keys that choose whom a call trusts or where git-lfs sends it, and that have no neutral value (w6100): an empty
- * `http.sslCAInfo` or `http.sslBackend` makes every https call fail, an empty `lfs.url` leaves git-lfs with no endpoint
- * (measured, git 2.56.1 and git-lfs on Windows). A user's or system's value is put back; a repository's own one alone is
- * left in place, and a call that reaches a remote with one is refused (REPO_TRUST_KEYS).
+ * Keys that send an https call through a host the repository names, or stop git checking who answers (w6998, the fourth
+ * review of PR #1673, H-A: `http.proxy` with `http.sslVerify=false` in a checkout's own config gave a listener of the worker's
+ * the token on a push and an ls-remote). Command scope does not beat an `http.<url>.*` key, so a call that reaches a remote
+ * with one set is refused (refusal), and any other call gets no lazy fetch and no LFS download (fenced).
  */
-const isTrustKey = (key: string) => /^(http\.(.+\.)?(sslcainfo|sslcapath|sslbackend)|remote\..+\.(lfsurl|lfspushurl)|lfs\.(url|pushurl))$/.test(key);
-
-/** 'warn': log a network call with a repository-set isTrustKey key and make it; 'enforce': refuse it (w6100, lockout rule). */
-export const REPO_TRUST_KEYS: 'warn' | 'enforce' = 'warn';
+export const isNetRedirect = (key: string) =>
+  /^http\.(.+\.)?(proxy|sslverify|sslcainfo|sslcapath|proxysslcainfo|sslbackend|curloptresolve)$/.test(key) || /^remote\..+\.proxy$/.test(key);
 
 /** Subcommands that reach a remote, where a repository's `url.<base>.insteadOf` could send the call (and a token) elsewhere. */
-const NETWORK = new Set(['fetch', 'pull', 'push', 'clone', 'ls-remote', 'remote', 'submodule', 'lfs', 'archive']);
+/**
+ * A repository's cookie jar (w6998, the fifth review of PR #1673, N-1): with `http.saveCookies` libcurl writes the jar over the
+ * file `http.cookieFile` names when an https call ends, so a checkout's config made the daemon's fenced ls-remote replace a
+ * file of the worker's choosing (measured on BEAST). Any https call can write it (a lazy fetch, an LFS download, a child fetch
+ * of a subcommand outside NETWORK), so every scanned call with either key set is refused (refusal).
+ */
+export const isCookieJar = (key: string) => /^http\.(.+\.)?(cookiefile|savecookies)$/.test(key);
+
+/**
+ * Subcommands that reach a remote, where a repository's `url.<base>.insteadOf` could send the call (and a token) elsewhere.
+ * `maintenance` (its prefetch task) and `request-pull` run a child fetch or ls-remote that reads the repository's config
+ * (w6998, the fifth review of PR #1673, N-2: each went through a planted http.proxy).
+ */
+const NETWORK = new Set(['fetch', 'pull', 'push', 'clone', 'ls-remote', 'remote', 'submodule', 'lfs', 'archive', 'maintenance', 'request-pull']);
+
+/**
+ * A repository's git-lfs endpoint (w6100): it would send an LFS transfer, and the credentials git-lfs asks git for, to a host
+ * the repository names. It has no neutral value: an empty `lfs.url` leaves git-lfs with no endpoint (measured, git 2.56.1 and
+ * git-lfs on Windows). A user's or system's value is put back; a repository's own one alone is logged on a call that reaches
+ * a remote, and refused once REPO_LFS_URL is 'enforce'. (Its proxy and TLS keys are w6998's isNetRedirect, refused already.)
+ */
+export const isLfsUrl = (key: string) => /^(remote\..+\.(lfsurl|lfspushurl)|lfs\.(url|pushurl))$/.test(key);
+
+/** 'warn': log a network call with a repository-set isLfsUrl key and make it; 'enforce': refuse it (w6100, lockout rule). */
+export const REPO_LFS_URL: 'warn' | 'enforce' = 'warn';
+
+/** The w6100 check: a network call in a repository that sets its own git-lfs endpoint, which no user or system value covers. */
+function lfsUrlRefusal(args: string[], rows: { scope: string; key: string }[]): string | undefined {
+  const verb = args[splitGlobal(args).sub] ?? '';
+  if (!NETWORK.has(verb)) return undefined;
+  const r = rows.find((x) => !TRUSTED_SCOPES.has(x.scope) && isLfsUrl(x.key) && !rows.some((t) => t.key === x.key && TRUSTED_SCOPES.has(t.scope) && t.scope !== 'command'));
+  if (!r) return undefined;
+  const no = `the repository's own config sets ${r.key}, which could send this call's LFS transfer, and its credentials, to a host it names; remove it with \`git config --local --unset-all ${r.key}\` in that repository`;
+  if (REPO_LFS_URL === 'warn') {
+    console.warn(`safeGit (w6100, warn-only): would refuse git ${verb}: ${no}`);
+    return undefined;
+  }
+  return `refused by FF Factory (w6100): ${no}`;
+}
 
 /**
  * Why a call is refused, or undefined (w5573): a repository-set `url.<base>.insteadOf` cannot be overridden by value (git takes
  * the longest matching prefix, and the repository's entry is read first, so it wins a tie), so a call that reaches a remote
  * through one is not made at all.
  */
-export function refusal(args: string[], rows: { scope: string; key: string }[]): string | undefined {
-  if (!NETWORK.has(args[splitGlobal(args).sub] ?? '')) return undefined;
-  const bad = rows.find((r) => !TRUSTED_SCOPES.has(r.scope) && isUrlRewrite(r.key));
-  if (bad)
-    return `refused by FF Factory (w5573): the repository's own config sets ${bad.key}, which could send this call to another remote; remove it with \`git config --local --unset-all ${bad.key}\` in that repository`;
-  const trust = rows.find((r) => !TRUSTED_SCOPES.has(r.scope) && isTrustKey(r.key) && !rows.some((t) => t.key === r.key && TRUSTED_SCOPES.has(t.scope) && t.scope !== 'command'));
-  if (!trust) return undefined;
-  const no = `the repository's own config sets ${trust.key}, which could make this call trust or reach another server; remove it with \`git config --local --unset-all ${trust.key}\` in that repository`;
-  if (REPO_TRUST_KEYS === 'warn') {
-    console.warn(`safeGit (w6100, warn-only): would refuse git ${args[splitGlobal(args).sub]}: ${no}`);
-    return undefined;
-  }
-  return `refused by FF Factory (w6100): ${no}`;
+export function refusal(args: string[], rows: { scope: string; key: string; value: string }[]): string | undefined {
+  const { sub } = splitGlobal(args);
+  // w6650: `remote add --fetch` writes the URL, then fetches; config that switches on only once that URL is there
+  // (`includeIf "hasconfig:remote.*.url:..."` holding an uploadpack or an insteadOf) is not in the scan made before the call,
+  // and the child fetch ran a planted uploadpack (measured by w6649's review on git 2.56.1). Refused in every checkout: no
+  // FF Factory caller passes it, and adding the remote, then fetching it, is the same work with each step scanned.
+  if (args[sub] === 'remote' && remoteAddFetches(fromVerb(args.slice(sub + 1))))
+    return "refused by FF Factory (w6650): `git remote add` with --fetch fetches the new remote after writing its URL, past the fence's scan of the config (an includeIf on that URL switches on only then); run `git remote add` without -f, then `git fetch <name>`";
+  const recursion = submoduleRefusal(args) ?? aliasRefusal(args, rows);
+  if (recursion) return recursion;
+  const jar = rows.find((r) => !TRUSTED_SCOPES.has(r.scope) && isCookieJar(r.key));
+  if (jar)
+    return `refused by FF Factory (w6998): the repository's own config sets ${jar.key}, which would have this call's https transfer write its cookie jar over a file the repository names; ${unsetHint(jar)}`;
+  const bad = rows.find((r) => !TRUSTED_SCOPES.has(r.scope) && (isUrlRewrite(r.key) || isNetRedirect(r.key)));
+  if (!bad || !NETWORK.has(args[splitGlobal(args).sub] ?? '')) return firstWinsRefusal(args, rows) ?? lfsUrlRefusal(args, rows);
+  if (isNetRedirect(bad.key))
+    return `refused by FF Factory (w6998): the repository's own config sets ${bad.key}, which could send this call, and its credentials, through a host it names or past the TLS check; ${unsetHint(bad)}`;
+  return `refused by FF Factory (w5573): the repository's own config sets ${bad.key}, which could send this call to another remote; ${unsetHint(bad)}`;
 }
 
 /** `git config --show-scope -z --get-regexp` output: scope NUL key LF value NUL ... */
@@ -162,10 +624,10 @@ export function scannedOverrides(rows: { scope: string; key: string; value: stri
   const out: [string, string][] = [];
   const seen = new Set<string>();
   for (const r of repo) {
-    if (isCredential(r.key) || isUrlRewrite(r.key) || seen.has(r.key)) continue;
+    if (isAlias(r.key) || isCredential(r.key) || isUrlRewrite(r.key) || isNetRedirect(r.key) || isCookieJar(r.key) || isFirstWins(r.key) || isReadOnly(r.key) || FIXED_KEYS.has(r.key) || seen.has(r.key)) continue;
     seen.add(r.key);
     const back = trusted.filter((t) => t.key === r.key).at(-1);
-    if (!back && isTrustKey(r.key)) continue;
+    if (!back && isLfsUrl(r.key)) continue;
     out.push([r.key, back ? back.value : neutral(r.key)]);
   }
   if (repo.some((r) => isCredential(r.key))) {
@@ -225,11 +687,19 @@ export function splitGlobal(args: string[]): {
   return { location, sub: i };
 }
 
-/** `args` with `--no-ext-diff --no-textconv` after a diff-like subcommand. */
+/**
+ * `args` with `--no-ext-diff --no-textconv` after a diff-like subcommand, `--ignore-submodules=dirty` after one that takes it
+ * (IGNORE_SUBMODULES_OPT), and `--quiet` last before any `--` for one whose summary looks into submodules (QUIET_OPT).
+ */
 export function fenceArgs(args: string[]): string[] {
   const { sub } = splitGlobal(args);
-  if (!DIFF_LIKE.has(args[sub] ?? '')) return args;
-  return [...args.slice(0, sub + 1), '--no-ext-diff', '--no-textconv', ...args.slice(sub + 1)];
+  const name = args[sub] ?? '';
+  const after = [...(DIFF_LIKE.has(name) ? ['--no-ext-diff', '--no-textconv'] : []), ...(IGNORE_SUBMODULES_OPT.has(name) ? ['--ignore-submodules=dirty'] : [])];
+  const out = after.length ? [...args.slice(0, sub + 1), ...after, ...args.slice(sub + 1)] : args;
+  const verb = name === 'stash' ? `stash ${args[sub + 1] ?? ''}` : name;
+  if (!QUIET_OPT.has(verb)) return out;
+  const dash = out.indexOf('--', sub + 1);
+  return dash < 0 ? [...out, '--quiet'] : [...out.slice(0, dash), '--quiet', ...out.slice(dash)];
 }
 
 /**
@@ -264,26 +734,85 @@ export function needsScan(args: string[]): boolean {
 }
 
 /** A call that skips the scan: fixed keys, and no lazy fetch of a missing object (git 2.45.1 on). */
-function unscanned(args: string[], env: Env): { args: string[]; env: Env } {
-  const f = fenced(args, env, '');
-  return { args: f.args, env: { ...f.env, GIT_NO_LAZY_FETCH: '1' } };
+function unscanned(args: string[], env: Env): Fenced {
+  const f = fenced(args, env, '', false);
+  return { ...f, env: { ...f.env, GIT_NO_LAZY_FETCH: '1' } };
 }
 
-const scanArgs = (location: string[]) => [...location, 'config', '--show-scope', '--includes', '-z', '--get-regexp', SCANNED_KEYS];
+/** What the fence's scan reads: SCANNED_KEYS, and every alias (aliasRefusal), which no override covers. */
+const SCAN_KEYS = `${SCANNED_KEYS.slice(0, -2)}|alias\\..+)$`;
+const isAlias = (key: string) => key.startsWith('alias.');
+const scanArgs = (location: string[]) => [...location, 'config', '--show-scope', '--includes', '-z', '--get-regexp', SCAN_KEYS];
 
-function fenced(args: string[], env: Env, scanOut: string): { args: string[]; env: Env } {
+/**
+ * Why a scan's rows cannot be trusted, or undefined (w6632): only a scan that ended by itself with exit 0, or with exit 1 (no
+ * such key) or 128 (not a repository: git then fails the call itself) and printed nothing, read the whole config. A scan cut
+ * short (its output over SCAN_MAX_BUFFER, ENOBUFS; its timeout; a signal; any other exit) holds only the rows before the cut,
+ * and a key planted after 5 MiB of padding ran through the fence (measured by w6629). A missing program or folder (ENOENT)
+ * passes: the call fails the same way by itself.
+ */
+export function scanCut(exit: number | null, why: string, out: string): string | undefined {
+  if (exit === 0) return undefined;
+  if ((exit === 1 || exit === 128) && out === '') return undefined;
+  if (why === 'ENOENT') return undefined;
+  return why || `exit ${exit}`;
+}
+
+/** The scan's output limit: a scan that prints more is cut short and refused (w6632). */
+export const SCAN_MAX_BUFFER = 4 * 1024 * 1024;
+
+/**
+ * How long the scan may take before it is cut short and refused (w6632). w6834: 15 s was cut on BEAST while the whole
+ * machine stalled (test processes' heartbeats ran up to 35 s late, and the scan timed out with ETIMEDOUT); the daemon's own
+ * loop there was held up to 49 s in one git start (w6554). The deadline only stops a config read that hangs, so a longer
+ * one costs nothing when none does; a timeout still refuses. The same 60 s as the gitlink list.
+ */
+export const SCAN_TIMEOUT_MS = 60_000;
+
+/**
+ * w6834: the exit code and stderr of a refused call that is never started: git's own form for a fatal error (exit 128,
+ * `fatal: <why>`), so the reason is the whole message. The rejected option a refused call still runs with (fenced) made git
+ * print `unknown option: --refused-by-...` and six lines of usage after it, and `must()` keeps only the last six lines.
+ */
+export const REFUSED_EXIT = 128;
+export const refusedStderr = (why: string) => `fatal: ${why}\n`;
+
+/**
+ * `scanned` is false for a call that skips the scan (it starts no program, so it gets no SUBMODULE_GIT_CONFIG: a `git config`
+ * read would see it); `cut` says why the scan was cut short, `linked` is the add or rm call's gitlink refusal (gitlinkCovered).
+ */
+/**
+ * A fenced call: the arguments and environment to run git with. `refused` is set when the fence refused it: a runner that
+ * can answer without starting git does (REFUSED_EXIT, refusedStderr); any other still runs git with `args`, an option git
+ * rejects (exit 129), so it fails closed all the same.
+ */
+export interface Fenced {
+  args: string[];
+  env: Env;
+  refused?: string;
+}
+
+function fenced(args: string[], env: Env, scanOut: string, scanned: boolean, cut?: string, linked?: string): Fenced {
   const rows = parseScan(scanOut);
-  const no = refusal(args, rows);
+  const no = cut
+    ? `refused by FF Factory (w6632): the fence's scan of this repository's config was cut short (${cut}), so a key after the cut would run unchecked; look at \`git config --show-scope --includes --get-regexp .\` in that repository for an oversized or hanging entry and remove it`
+    : (refusal(args, rows) ?? linked);
   // A refused call still runs git, with an option it rejects (exit 129, the reason in its stderr), so every caller fails the
   // way it already handles a failed git.
   if (no)
     return {
       args: [`--${no.replace(/\s+/g, '-')}`],
       env: withConfigFirst(env, FIXED_GIT_CONFIG),
+      refused: no,
     };
+  const out = withConfigFirst(env, [...fixedFor(args), ...(scanned ? SUBMODULE_GIT_CONFIG : []), ...scannedOverrides(rows)]);
   return {
-    args: fenceArgs(args),
-    env: withConfigFirst(env, [...fixedFor(args), ...scannedOverrides(rows)]),
+    args: fenceArgs(firstWinsArgs(args, rows)),
+    env: rows.some((r) => !TRUSTED_SCOPES.has(r.scope) && isNetRedirect(r.key))
+      ? { ...out, GIT_NO_LAZY_FETCH: '1', GIT_LFS_SKIP_SMUDGE: '1' }
+      : lazyFetchOff(rows)
+        ? { ...out, GIT_NO_LAZY_FETCH: '1' }
+        : out,
   };
 }
 
@@ -302,7 +831,7 @@ export function fixedFor(args: string[]): [string, string][] {
 const scanEnv = (env: Env) => withConfigFirst({ ...env, GIT_TERMINAL_PROMPT: '0' }, FIXED_GIT_CONFIG);
 
 /** The arguments and environment for a git call in a checkout a worker may have written (sync). */
-export function gitFenceSync(args: string[], opts: { cwd?: string; env?: Env } = {}): { args: string[]; env: Env } {
+export function gitFenceSync(args: string[], opts: { cwd?: string; env?: Env } = {}): Fenced {
   const env = opts.env ?? process.env;
   if (!needsScan(args)) return unscanned(args, env);
   let out = '';
@@ -311,37 +840,104 @@ export function gitFenceSync(args: string[], opts: { cwd?: string; env?: Env } =
       cwd: opts.cwd,
       env: scanEnv(env),
       encoding: 'utf8',
-      timeout: 15_000,
+      timeout: SCAN_TIMEOUT_MS,
       stdio: ['ignore', 'pipe', 'ignore'],
       windowsHide: true,
-      maxBuffer: 4 * 1024 * 1024,
+      maxBuffer: SCAN_MAX_BUFFER,
     });
   } catch (e) {
-    // Exit 1 is "no such key"; anything else (not a repository) leaves the call to fail by itself.
-    out = String((e as { stdout?: string }).stdout ?? '');
+    const x = e as { stdout?: string; status?: number | null; signal?: string | null; code?: string };
+    out = String(x.stdout ?? '');
+    const exit = typeof x.status === 'number' && !x.signal && typeof x.code !== 'string' ? x.status : null;
+    const cut = scanCut(exit, x.code ?? x.signal ?? '', out);
+    if (cut) return fenced(args, env, out, true, cut);
   }
-  return fenced(args, env, out);
+  const list = gitlinkListArgs(args, env);
+  if (!list) return fenced(args, env, out, true);
+  let exit: number | null = 0;
+  let links = '';
+  try {
+    links = execFileSync('git', list, { cwd: opts.cwd, env: gitlinkListEnv(env), encoding: 'utf8', timeout: 60_000, stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, maxBuffer: LIST_MAX_BUFFER });
+  } catch (e) {
+    const x = e as { stdout?: string; status?: number | null; signal?: string | null; code?: string };
+    links = String(x.stdout ?? '');
+    exit = typeof x.status === 'number' && !x.signal && typeof x.code !== 'string' ? x.status : null;
+  }
+  return fenced(args, env, out, true, undefined, gitlinkCovered(args, exit, links));
 }
 
 /** The arguments and environment for a git call in a checkout a worker may have written. */
-export function gitFence(args: string[], opts: { cwd?: string; env?: Env } = {}): Promise<{ args: string[]; env: Env }> {
+export function gitFence(args: string[], opts: { cwd?: string; env?: Env } = {}): Promise<Fenced> {
   const env = opts.env ?? process.env;
   if (!needsScan(args)) return Promise.resolve(unscanned(args, env));
   return new Promise((resolve) => {
-    execFile(
+    // w6554: started from the spawn thread in the daemon (server/spawnThread.ts); BEAST's loop held 48.8 s in this spawn.
+    execFileOffThread(
       'git',
       scanArgs(splitGlobal(args).location),
       {
         cwd: opts.cwd,
         env: scanEnv(env),
         encoding: 'utf8',
-        timeout: 15_000,
+        timeout: SCAN_TIMEOUT_MS,
         windowsHide: true,
-        maxBuffer: 4 * 1024 * 1024,
+        maxBuffer: SCAN_MAX_BUFFER,
       },
-      (_e, out) => resolve(fenced(args, env, String(out ?? ''))),
+      (e, raw) => {
+        const out = String(raw ?? '');
+        const cut = e ? scanCut(typeof e.code === 'number' && e.code >= 0 && !e.signal ? e.code : null, typeof e.code === 'string' ? e.code : e.signal || (e.killed ? 'timed out' : e.message), out) : undefined;
+        const list = gitlinkListArgs(args, env);
+        if (cut || !list) return resolve(fenced(args, env, out, true, cut));
+        execFileOffThread('git', list, { cwd: opts.cwd, env: gitlinkListEnv(env), encoding: 'utf8', timeout: 60_000, windowsHide: true, maxBuffer: LIST_MAX_BUFFER }, (le, links) => {
+          const exit = !le ? 0 : typeof le.code === 'number' && le.code >= 0 && !le.signal ? le.code : null;
+          resolve(fenced(args, env, out, true, undefined, gitlinkCovered(args, exit, String(links ?? ''))));
+        });
+      },
     );
   });
+}
+
+/**
+ * The fence's environment for git that a shell runs (`bash -c "git ... | tar ..."`), where no runner of this file sees the
+ * call: a refused call throws `<what> failed (128): fatal: <reason>`, so neither the shell nor git starts (w6848: taking only
+ * gitFence's `.env` dropped the refusal and the call ran anyway; safeGit.test.ts's lint holds every shell-git line to this).
+ */
+export async function gitFenceEnv(args: string[], what: string, opts: { cwd?: string; env?: Env } = {}): Promise<Env> {
+  const f = await gitFence(args, opts);
+  if (f.refused !== undefined) throw Object.assign(new Error(`${what} failed (${REFUSED_EXIT}): ${refusedStderr(f.refused).trim()}`), { code: REFUSED_EXIT });
+  return f.env;
+}
+
+/**
+ * w6237: a git call whose two spawns (the fence's scan and git itself) both run on the probe thread (server/hostProbe.ts),
+ * never on the caller's event loop: the guard runs inside the portal on every shell command. `bin` is the git to run (the
+ * guard's trusted git), `pre` the settings that go before the fenced arguments (TRUSTED_GIT).
+ */
+export async function gitOffThread(args: string[], opts: { cwd?: string; env?: Env; timeoutMs?: number; bin?: string; pre?: string[] } = {}): Promise<RunResult> {
+  const env = opts.env ?? process.env;
+  let f: Fenced;
+  if (!needsScan(args)) f = unscanned(args, env);
+  else {
+    const scan = await runOffThread('git', scanArgs(splitGlobal(args).location), SCAN_TIMEOUT_MS, { cwd: opts.cwd, env: scanEnv(env), maxBuffer: SCAN_MAX_BUFFER });
+    // The probe thread answers -1 for anything but an exit (its stderr then holds execFile's message: maxBuffer, ENOENT, ...).
+    const why = scan.code >= 0 ? '' : scan.timedOut ? 'timed out' : /ENOENT/.test(scan.stderr) ? 'ENOENT' : scan.stderr.split('\n')[0] || 'no exit';
+    const cut = scanCut(scan.code >= 0 ? scan.code : null, why, scan.stdout);
+    const list = cut ? undefined : gitlinkListArgs(args, env);
+    let linked: string | undefined;
+    if (list) {
+      const ls = await runOffThread('git', list, 60_000, { cwd: opts.cwd, env: gitlinkListEnv(env), maxBuffer: LIST_MAX_BUFFER });
+      linked = gitlinkCovered(args, ls.code >= 0 ? ls.code : null, ls.stdout);
+    }
+    f = fenced(args, env, scan.stdout, true, cut, linked);
+  }
+  if (f.refused !== undefined) return { code: REFUSED_EXIT, stdout: '', stderr: refusedStderr(f.refused) };
+  return runOffThread(opts.bin ?? 'git', [...(opts.pre ?? []), ...f.args], opts.timeoutMs ?? 15_000, { cwd: opts.cwd, env: f.env });
+}
+
+/** The error execFile and execFileSync give for a git that exited REFUSED_EXIT, for a refused call that never started. */
+function refusedError(args: string[], why: string): Error {
+  const stderr = refusedStderr(why);
+  return Object.assign(new Error(`Command failed: git ${args.join(' ')}\n${stderr}`), { status: REFUSED_EXIT, code: REFUSED_EXIT, signal: null, stdout: '', stderr });
 }
 
 const cwdOf = (o?: { cwd?: string | URL }) => (o?.cwd === undefined ? undefined : String(o.cwd instanceof URL ? fileURLToPath(o.cwd) : o.cwd));
@@ -352,6 +948,7 @@ export function gitExecFileSync(args: string[], opts: ExecFileSyncOptions & { en
 export function gitExecFileSync(args: string[], opts?: ExecFileSyncOptions): string | Buffer;
 export function gitExecFileSync(args: string[], opts: ExecFileSyncOptions = {}): string | Buffer {
   const f = gitFenceSync(args, { cwd: cwdOf(opts), env: opts.env });
+  if (f.refused !== undefined) throw refusedError(args, f.refused);
   return execFileSync('git', f.args, { ...opts, env: f.env });
 }
 
@@ -359,6 +956,11 @@ export function gitSpawnSync(args: string[], opts: SpawnSyncOptionsWithStringEnc
 export function gitSpawnSync(args: string[], opts?: SpawnSyncOptions): SpawnSyncReturns<string | Buffer>;
 export function gitSpawnSync(args: string[], opts: SpawnSyncOptions = {}): SpawnSyncReturns<string | Buffer> {
   const f = gitFenceSync(args, { cwd: cwdOf(opts), env: opts.env });
+  if (f.refused !== undefined) {
+    const err = refusedStderr(f.refused);
+    const as = (x: string) => (opts.encoding && opts.encoding !== 'buffer' ? x : Buffer.from(x));
+    return { pid: 0, output: [null, as(''), as(err)], stdout: as(''), stderr: as(err), status: REFUSED_EXIT, signal: null };
+  }
   return spawnSync('git', f.args, { ...opts, env: f.env });
 }
 
@@ -370,13 +972,15 @@ export function gitSpawn(args: string[], opts: SpawnOptions = {}): ChildProcess 
   return spawn('git', f.args, { ...opts, env: f.env });
 }
 
-/** execFile('git', ...) with the fence, string output. */
-export function gitExecFile(
-  args: string[],
-  opts: ExecFileOptions & { encoding?: BufferEncoding },
-  cb: (err: Error | null, stdout: string, stderr: string) => void,
-): void {
-  gitFence(args, { cwd: cwdOf(opts), env: opts.env }).then((f) =>
-    execFile('git', f.args, { ...opts, encoding: 'utf8', env: f.env }, (e, out, err) => cb(e, String(out ?? ''), String(err ?? ''))),
+/**
+ * execFile('git', ...) with the fence, string output. w6554: both spawns (the fence's scan and git) start from the daemon's
+ * spawn thread (server/spawnThread.ts; elsewhere it is execFile itself): on 2026-11-27 BEAST's loop was held 19-49 s in one
+ * git start here (the clean-up's unpushedWorkWhy). The options are the ones that cross to that thread.
+ */
+export function gitExecFile(args: string[], opts: Omit<ThreadExecOptions, 'encoding'> & { encoding?: BufferEncoding }, cb: (err: Error | null, stdout: string, stderr: string) => void): void {
+  gitFence(args, { cwd: opts.cwd, env: opts.env }).then((f) =>
+    f.refused !== undefined
+      ? cb(refusedError(args, f.refused), '', refusedStderr(f.refused))
+      : execFileOffThread('git', f.args, { ...opts, encoding: 'utf8', env: f.env }, (e, out, err) => cb(e, String(out ?? ''), String(err ?? ''))),
   );
 }

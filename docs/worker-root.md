@@ -175,6 +175,7 @@ BEAST `C:\Users\rydin\.ff-factory`, LothDesktop `D:\work\.ff-factory` (its `app_
   runner-tmp/<runner folder>/    temp folder of a CI runner outside the root (w5834, w5999)
   tmp-medium/ffa-<session>/      Medium agents' TMP/TEMP/TMPDIR with daemon.json "mediumAgentFolders": "on" (w5862): read-only to workers
   claude/                        CLAUDE_CONFIG_DIR: settings, plugins, projects (transcripts, memory), .claude.json
+    ff-slots/<slot>/             a sandbox slot's own home (w5616, slotClaudeHome warn/on): its projects links to ../../projects
   claude-medium/                 the Medium agents' CLAUDE_CONFIG_DIR (standing agents, w5543): read-only to workers
   cache-medium/uv/               the daemon's and Medium agents' UV_CACHE_DIR (the Unity MCP server's uvx, w5565): read-only to workers
   cache-medium/uv-tools/         the daemon's and Medium agents' UV_TOOL_DIR (w5693): read-only to workers
@@ -206,8 +207,11 @@ current sandbox before it picks the folder names. A shorter `sb` instead of `san
   root goes on `F:` (`F:\ffw`), where `sandboxes/`, `seed/` and `players/` must share one volume: hard links into
   the slots (`player_slots.py:260`) and block clones need it. The daemon is what remounts `F:` (w466,
   `machine/hostGuard.ts`), so it cannot live there. `F:\ffw\daemon`, `secrets` and `logs` are **directory junctions to
-  `C:\ffw-anchor\…`**. The scheduled task names the `C:` path directly, so the daemon runs while `F:` is gone. The
-  anchor is the one item outside the root on BEAST, and `root.json` lists it.
+  `C:\ffw-anchor\…`** in this plan. *Measured 2026-11-29 (w7178):* BEAST was installed without the anchor. There is no
+  `C:\ffw-anchor`, `F:\ffw\daemon` is a real folder and `root.json` has no `devDrive` record, so the host folder is the
+  root itself and the runners' standard start file is `F:\ffw\runner-start\start-runner.cmd`. Each runner's own Startup
+  file on `C:` waits up to 10 minutes for that file (lothsahn, w7181), since `F:` is a VHDX a SYSTEM task mounts about
+  30 s after boot (docs/self-recovery.md, "One start file for every ffu runner at logon").
 - **A Dev Drive in the root (w900).** Any Windows install can have `<root>\devdrive.vhdx`, a VHDX mounted at the first free
   letter from V: down (`docs/worker-install.md`, "The Dev Drive"). `<root>\sandboxes` and `<root>\seed` are then directory
   junctions to `<letter>:\sandboxes` and `<letter>:\seed`, and `daemon.json` names the drive's paths. `daemon\`, `secrets\`,
@@ -462,6 +466,9 @@ agents to `<root>/claude`, in four parts that landed together:
    `otelHeadersHelper`) or an `env` entry whose name looks like a secret. The Unity MCP entry is read from
    `<root>/claude/.claude.json` first, then the person's `~/.claude.json`, where MCP for Unity registers it
    (`machine/unityMcp.ts`).
+
+Each sandbox slot can have its own home inside it, `claude/ff-slots/<slot>`, with its transcripts still in the shared
+`projects` (w5616, `daemon.json` `slotClaudeHome`): [worker-fence.md](worker-fence.md#per-slot-claude-code-home-w5616-macos-and-linux).
 
 What stays in `~/.claude`, on purpose:
 
@@ -820,7 +827,7 @@ Then trial E on one machine as the stricter variant, if the holes or Low's quirk
   - **The programs the daemon runs from the root stay out of workers' reach** (w5838). Before, `tools\low` and
     `tools\unity-low` were labelled Low, so a Low worker could replace a copy or turn a junction, and the next sandbox agent
     ran its program with that agent's vault tokens, a probe with the daemon's whole environment, an editor through it.
-    - `tools\low`, `tools\unity-low` and `tools\shims` are Medium (`MEDIUM_TOOLS` in `machine/lowIntegrity.ts`): a worker
+    - `tools\low` and `tools\unity-low` are Medium (`MEDIUM_TOOLS` in `machine/lowIntegrity.ts`), and so are `tools-medium\shims` and, while it is there, the old `tools\shims` (w6101, `OLD_TOOLS_SHIMS`): a worker
       cannot add, rename or delete a file in them, so neither a copy nor a DLL beside it can be planted.
     - Each copy is locked in one call before it takes its name (w5904, `lockCopyScript`): SetNamedSecurityInfoW sets its
       read-only access list (read and run for the account and OWNER RIGHTS, Full for SYSTEM and Administrators, nothing
@@ -845,18 +852,43 @@ Then trial E on one machine as the stricter variant, if the holes or Low's quirk
       entry, measured by w5877) or an open write handle. One that still runs, and so cannot be removed, leaves the new
       copy the next name (`<base>-<size>-<mtime>-<n>`). `isReadOnlyCopy` wants every entry but SYSTEM's and
       Administrators' to be read and run only.
-    - If labelLow cannot keep `tools\low`, `tools\unity-low` or `tools\shims` Medium, the log says `WARNING` and the fence
+    - If labelLow cannot keep `tools\low`, `tools\unity-low` or a shims folder Medium, the log says `WARNING` and the fence
       stays on; `tools\low` is then swept before every run of a copy (`LowCopies.folderCheck`).
     - Whatever was planted while the folders were still Low goes at the daemon's start, each with a `WARNING`: in
       `tools\low` everything not named as a copy (`LOW_COPY_NAME`, `claude|node|gh-<size>-<mtime>[-<n>].exe`), so no DLL beside a copy
       is loaded by it; a copy's name that cannot be read (a folder, a locked file) is removed and the copy made; in
       `tools\unity-low` everything but the junctions just checked, since the daemon starts `<that folder>\<version>\Unity.exe`
-      (`fencedEditorBin`). A junction is removed itself, never what it leads to (`removeEntry`).
+      (`fencedEditorBin`). A junction is removed itself, never what it leads to (`removeEntry`). A `tools\unity-low` the
+      sweep cannot read (anything but "not there") says `WARNING ... could not read ... to sweep it` instead of passing
+      in silence (w6085).
+    - A copy has 20 names (`COPY_SLOTS`). When all 20 are held by copies still running from earlier daemon runs, `make`
+      says `WARNING: no free name for the Low copy ... all 20 names are taken` with the names, and nothing of it runs: at
+      the daemon's start the fence fails (`lowFail`, sandbox workers held until a later start finds a free name); in
+      `check` only that run is held. A name frees as its program exits; the copy is not renamed aside, since a running
+      claude, node or gh may start its own `process.execPath` again (w6085).
+    - A copy that could not be made read-only is still run, with its `WARNING`, and hashed before every run like every
+      copy (w6085, item 7 of w5838's reviews, dropped): refusing it would hold every sandbox worker on that machine
+      (`lowFail`) until the lock worked, which only a person at the machine could mend, against a window of milliseconds
+      between the hash and the spawn in a folder no Low worker can add to. No daemon log on LothDesktop showed that
+      `WARNING` (measured 2026-11-26).
     - A junction is made again unless it leads to its Unity (`junctionLeadsTo`) and carries no Low label of its own (w5877:
       a worker could have labelled it while the folder was Low, and turn it later).
-    - On Windows the `unity-slot`, `ff-leftovers`, `ff-pr` and `ffu-slot` commands are written to `<root>\tools\shims`,
-      not the mailbox's `bin` (Low), because every agent's `PATH` starts there, Medium agents included; the old `bin` is
-      removed.
+    - On Windows the `unity-slot`, `ff-leftovers`, `ff-pr` and `ffu-slot` commands are written to
+      `<root>\tools-medium\shims` (w6101; `<root>\tools\shims` from w5838), not the mailbox's `bin` (Low), because every
+      agent's `PATH` starts there, Medium agents included; the old `bin` is removed.
+    - **The one name for the shims folder is `<root>/tools-medium/shims`** on every OS (w6101; `enforcedShimDir` in
+      `machine/pathFence.ts`, `windowsShimsDir` and `windowsShims` in `machine/lowIntegrity.ts`). `tools-medium` is never
+      labelled Low, but a rollout before w5539 labelled it Low and nothing undid that, so `lowTargets` keeps it and its
+      `shims` Medium (labelLow relabels one that reads Low): a Low worker can neither rename the folder away nor plant a
+      command in it. At each start, and again once the fence has labelled, every file there the daemon does not write
+      (`strayShimFiles`, `WINDOWS_SHIM_FILES`) is moved to `<root>\tools-medium\quarantine\shims-<time>-<pid>` with a
+      `WARNING` (`quarantineStrayShims`; nothing is deleted, so a person can look at it). A failed write there falls back
+      to `tools\shims`, which is Medium too, with a `WARNING`, so recovery needs nobody at the machine. Warn first came in
+      ff-factory #1391, enforce in its own change (lothsahn's lockout rule).
+    - `<root>\tools\shims` is written only while an agent host started before the move keeps it first on its `PATH`
+      (`hostsWithPathDir`; the start line names them), and kept Medium while it is there (`OLD_TOOLS_SHIMS`, no longer in
+      `MEDIUM_TOOLS`). Once none has it, `dropOldToolsShims` removes it, looked at each minute; `tools` is Medium, so no Low
+      worker makes it again.
 - A sandbox agent's environment (`runSpec`) gets `APPDATA` and `LOCALAPPDATA` under `<root>\home`, the root's Git first on
   `PATH` with `CLAUDE_CODE_GIT_BASH_PATH`, and `FF_UNITY_EDITOR_ROOT` set to the junction folder. The game repo's batch
   scripts start Windows Unity from `$FF_UNITY_EDITOR_ROOT/<version>/Unity.exe` when it is set (FinalFactory #4285).
@@ -1044,26 +1076,54 @@ Then trial E on one machine as the stricter variant, if the holes or Low's quirk
     with every Low worker; Medium editors wrote there before. The port registry (`unity-mcp-port-<hash>.json`) goes to
     the profile's `.unity-mcp` (`GetFolderPath(UserProfile)` ignores the variable), which a Low editor cannot write: it
     reuses the port of the file left there and the daemon finds it by the status file, so nothing breaks.
-- **The fenced editor's environment: warn-only for now** (w5864, from w5838). `launchFenced` still starts a Low Windows
-  editor with the daemon's whole `process.env` (daemon.json `env` included) under the temp, fence and sandbox variables,
-  and a Low worker can read a Low editor's environment. The minimal one is `fencedEditorEnv` (`machine/editorEnv.ts`):
-  Windows' own variables, the root's folders (`rootEnv`: Unity reads `UPM_CACHE_ROOT` and `ASSETSTORE_CACHE_PATH`),
-  `UNITY_MCP_*`, the switches the game's editor scripts read (`FF_TEST_HISTORY`, `UNITY_JOBS_NATIVE_LEAK_DETECTION_MODE`),
-  then the launch's own variables; any name or value shaped like a credential (`secretEnvNames`) is dropped even where
-  allowed. Licensing needs no variable (`-licensingIpc`). Each fenced start logs `editor env (warn-only, w5864): ... would
-  leave out N variable(s): <names>` with the credential-like ones named apart (names only, never a value).
+- **The fenced editor's environment is the minimal one** (w5864, from w5838; enforced by w5901 after the warn-only stage
+  of #1290, lothsahn's lockout rule). A Low worker can read a Low editor's environment, so `launchFenced` no longer hands
+  it the daemon's whole `process.env` (daemon.json `env` included): it starts the launcher and the editor with
+  `fencedEditorEnv` (`machine/editorEnv.ts`, through `fencedLaunchEnv` in `machine/unity.ts`): Windows' own variables, the
+  root's folders (`rootEnv`: Unity reads `UPM_CACHE_ROOT` and `ASSETSTORE_CACHE_PATH`), the bridge's own switches one by
+  one (w6991: `UNITY_MCP_STATUS_DIR`, `UNITY_MCP_ALLOW_BATCH`, `UNITY_MCP_DISABLE_TELEMETRY`,
+  `UNITY_MCP_STDIO_COMMAND_TIMEOUT_MS`, every one com.coplaydev.unity-mcp v10.3.0 reads; no `UNITY_MCP_` prefix), the switches the
+  game's editor scripts read (`FF_TEST_HISTORY`, `UNITY_JOBS_NATIVE_LEAK_DETECTION_MODE`), then the launch's own
+  variables (a name the launch sets itself, such as `TMPDIR`, is replaced, not reported left out); any name or value
+  shaped like a credential (`secretEnvNames`) is dropped even where allowed. Licensing needs no variable
+  (`-licensingIpc`). Each fenced start logs `editor env (w5864): <project> started at Low with the minimal environment;
+  it left out N variable(s): <names>` with the credential-like ones named apart (names only, never a value).
+  - **The recovery needs nobody** (`MacUnity.bootCheck`): after a minimal-env start the daemon looks every 5 s for the
+    bridge's status file written since the launch (`bridgeUpSince`, `server/unityHang.ts`). A launch that fails, or an
+    editor that exits before it, never shows, keeps its log silent for 10 min, or has no bridge 90 min after its start,
+    is stopped and started again once with the daemon's whole environment, after an `editor env (w5864): WARNING: ... did not come up with the
+    minimal environment (<why>)` line naming what the minimal one left out. That sandbox keeps the whole environment
+    (`fullEnvFallback`, in memory) until the daemon restarts, and its starts log `... with the daemon's whole environment
+    (the full-env fallback, until the daemon restarts)`. Any stop or start while the check runs ends it, so a person's
+    stop is no failed start; so is the pool's release of the sandbox (`MacUnity.release`, w6991). An editor that quit
+    with Unity's own shutdown while it loaded (its log has `Cleanup mono`, `closedCleanly`: a person closed its window,
+    or it quit by itself) is logged `editor env (w6991): ... quit cleanly` and not started again (w6991). A kill from
+    outside (Task Manager) or a crash leaves no such sign and still falls back; the WARNING says it cannot tell them apart.
+    Tests: `server/w5901FencedEditorEnv.test.ts`, `server/editorEnv.test.ts`.
+  - **Warn period** (BEAST's daemon.log, 60 starts 2026-11-26T17:29Z to 11-29T05:28Z): every start left out the same 25
+    names (Chocolatey, NVM, DOTNET_ROOT, OneDrive, PowerShell's, the Claude folders, `FF_DAEMON_RPC`, `FF_UNITY_SLOTS`,
+    `STEAM_USER`, `TMPDIR`; credential-like `FF_DAEMON_TOKEN`). None is read by the editor or the bridge: `STEAM_USER`
+    only by the game's build upload (`BuildCommand2.cs`), `TMPDIR` falls back to `TEMP` and the launch sets it anyway.
   - **Measured** (BEAST slot4, 2026-11-26 00:46Z): the editor started through the Low node launcher with only the minimal
     env (53 names, 79 left out, from a worker's environment): `whoami /groups` inside it said Low Mandatory Level;
     licensing as the daemon's own full-env start of slot4 at 2026-11-25 23:40Z (the -low channel absent, the
     `-6000.3.19` client launched, "Successfully resolved entitlement details" 11 times, "Unity Personal"); the scripts
     compiled; the bridge's status file in `UNITY_MCP_STATUS_DIR` said ready and `execute_code` ran; no name in its
     environment matched TOKEN, SECRET, PASSWORD, API_KEY, CREDENTIAL or AUTH.
-  - **Enforcing is a separate pull request** after the warn period (lothsahn's lockout rule), not a setting here: the warn
-    lines show what each machine's daemon (BEAST, LothDesktop) holds that would go, which a setting flipped blind would
-    not, and the enforce change carries its own recovery that needs nobody: an editor that does not come up with the
-    minimal env is started again with the whole one and a `WARNING` naming what was missing.
 - Every 15 s the daemon ends any Low Roslyn compiler server that runs from an install's own path (`strayLowServers`), so
   a worker that starts Unity by its install path cannot break the machine's Medium compiles (w5347).
+  - **One test for the sweep and the advice** (w6857): `isStrayLowServer` (`machine/compilerServer.ts`) decides both what
+    the sweep ends and what a failed `unity-slot run` warns about. A Low server through a junction under
+    `<root>\tools\unity-low` is harmless (its own pipe: on BEAST the junction's servers ran with `-pipename:Bluj8kns...`,
+    the `C:\Program Files` install's with `-pipename:OY_z+0hm...`) and gets neither; before, the advice named every Low
+    server, junction ones included (LothDesktop pids 58616, 118664, 105248, 70220 on 2026-11-27/28), a false lead.
+    No Medium Unity starts through a junction: `FF_UNITY_EDITOR_ROOT` is set only in a Low sandbox agent's env
+    (`machine/daemon.ts` `lowVars`), and the daemon's own editors use the junction only for a fenced (Low) launch
+    (`machine/unity.ts`, `fencedBin`).
+  - **With Low off, the sweep is warn-only** (w6857, lothsahn's lockout rule): every 60 s it logs each stray Low server
+    once, `worker integrity (Low off, warn-only, w6857): would end ...` or `would spare ...` (spared while a Low or unread
+    Unity of its own install runs, which may be its live build, or when the Unity list could not be read), and ends
+    nothing. Ending them is a separate later pull request after the warn lines have been read on each Windows machine.
 - **macOS: sandbox editors start under the workers' Seatbelt profile** (w5630, stage 2 of w5540). When the workers'
   fence is on (`"workerFence": "seatbelt"`), `MacUnity.start` (`machine/unity.ts`) starts a Mac sandbox editor through
   `launchFenced` as `sandbox-exec -p <profile> <Unity> -projectPath <sandbox>`. The profile is the workers' own
@@ -1089,6 +1149,13 @@ Then trial E on one machine as the stricter variant, if the holes or Low's quirk
     (w5659, PR #1220) and `editorFence: true`: then a fenced editor's EditorPrefs writes are refused, silently to Unity. The daemon's own EditorPrefs (App Nap off, Burst on)
     therefore still apply. That is the cfprefsd hole in docs/worker-fence.md "Known limits": measured on m5, a
     `defaults write` of a new domain from inside the fence created its plist in the real `~/Library/Preferences`.
+    **Measured with both on (m5, 2026-11-27, w6339):** `CFFIXED_USER_HOME=<root>/home` does NOT move EditorPrefs. In
+    a fenced editor, `EditorPrefs.SetInt("w6339probe", 7)` read back 7 in the process (cfprefsd's cache) but
+    reached no plist: not the real `com.unity3d.UnityEditor5.x.plist` and nothing under `<root>/home/Library/Preferences`.
+    The real plist was rewritten only at the editor's start, by the daemon's unfenced `defaults` (`BurstCompilation = 1`,
+    `NSAppSleepDisabled = 1`), and the editor read Burst on. The editor still licensed, compiled, entered play mode and
+    passed `SimulationRateConstantsTest` 31/31. To probe this, use `execute_code` and `defaults read` from outside
+    Unity: `log show` cannot run inside the fence ("log: Cannot run while sandboxed").
   - **Warn-only first** (lothsahn's lockout rule). With `editorFence` unset, the profile's every `(deny ...)` becomes
     `(allow ... (with report))` (`warnOnlyProfile`). Nothing is refused. **On macOS that report is logged nowhere**
     (measured on m5, macOS 26.4, w5659): no `Sandbox:` unified-log line for an allow with report, none for a deny
@@ -1132,6 +1199,70 @@ Then trial E on one machine as the stricter variant, if the holes or Low's quirk
   - A `sandbox-exec` that fails at launch is not retried unfenced: the start reports the pid and the editor never comes
     up (the hang watch then restarts it). The probe at the daemon's start runs the same profile, so it would fail there
     first and the editors would start unfenced.
+- **Linux: sandbox editors start unfenced; `editorFence: true` starts them under the workers' Landlock write rules**
+  (w5631, stage 3 of w5540). Off by default since the live check (biscuit, 2026-11-27): any Landlock domain, warn-only
+  (`--rw /`) too, forbids changing the mount topology ([kernel docs, Current limitations](https://docs.kernel.org/userspace-api/landlock.html#filesystem-topology-modification)),
+  and a windowed editor's GTK loads its icons through glycin 2.1.1, which runs every image loader in
+  `bwrap --unshare-all`; bwrap fails ("Failed to make / slave: Operation not permitted"), GTK aborts ("Gtk:ERROR ...
+  Loader process exited early with status '1'") and the editor exits before the project loads. The batchmode
+  `-nographics` legs below load no GTK and passed, which is why they missed it. Ubuntu's gdk-pixbuf 2.44 here has no
+  PNG loader but glycin's, and glycin 2.1.1 has no switch to run unsandboxed when not in Flatpak, so a fence needs a
+  GTK without glycin, a glycin that falls back, or a fence that is not Landlock. With `editorFence: true` the write
+  lock must be on (`"writeLock": true`), `MacUnity.start` (`machine/unity.ts`) starts a Linux sandbox editor through
+  `launchFenced` as `python3 ff-landlock.py <rules> -- <Unity> -projectPath <sandbox>`, inside its systemd scope as
+  before (`scoped`, `machine/linuxScope.ts`). ff-landlock execs Unity, so the pid is the editor's and its children
+  (compiler server, Burst, shader compiler, UPM, import workers) inherit the rules. The rules are the workers' own
+  (`writeLockArgs`, `machine/writeLock.ts`, through the daemon's `lockRules`) with `<root>/home` as the home
+  (`linuxEditorFenceFor`); the environment adds `HOME=<root>/home` and `UNITY_MCP_STATUS_DIR=<root>/home/.unity-mcp`.
+  - **Why the home moves.** Workers write only inside the root (lothsahn). Unity's Linux editor writes its EditorPrefs to
+    `~/.local/share/unity3d/prefs`, its global prefs, layouts and `upm.log` to `~/.config/unity3d`, and the bridge's port
+    file to `~/.unity-mcp`; all follow HOME. Unity makes a prefs folder without its parents, so the daemon makes
+    `<root>/home/.local/share/unity3d` and `.config/unity3d` before each fenced start, and seeds each `prefs` file it lacks
+    from the person's home once (`seedLinuxEditorHome`): EditorPrefs hold the bridge's tool switches
+    (`MCPForUnity.ToolEnabled.*`) and `BurstCompilation`. Without the folders Unity logged "Editor preferences folder ...
+    does not exist and could not be created. Preferences won't be saved" (measured, biscuit, w5631). The Burst check
+    (`ensureBurstPrefOn`) runs on the moved home's prefs too. Changes a person makes later in their own prefs do not
+    reach the editors' copy; deleting `<root>/home/.local/share/unity3d/prefs` seeds it again at the next start.
+  - **Licensing** goes through the user's running client (the Hub's `Unity.Licensing.Client --namedPipe
+    Unity-LicenseClient-<user>`, socket in `/tmp`). With none running, a fenced editor would start one under the moved
+    home, which holds no licence, so the editor starts unfenced and the start message says "unfenced (no Unity licensing
+    client runs for this user ...)" (`licensingClient`, `linuxLicensingClientRunning`). Unity logs "LicensingClient has
+    failed validation; ignoring" under the rules: Landlock refuses the editor `readlink /proc/<client pid>/exe` of a
+    process outside its domain, and Unity then uses the client anyway ("Successfully resolved entitlement details").
+  - **No warn step any more** (w6371's review of #1448). The lockout rule asked for warn first; on Linux warn is still a
+    Landlock domain (`--rw /`, no `--deny-unix`), which aborts a windowed editor in GTK just as enforce does, so the
+    daemon offers only off (unset or `false`) and enforce (`true`). `linuxEditorFenceFor`'s warn mode and the warn
+    fallback in `MacUnity.start` (a fenced launch that throws starts unfenced, with "unfenced (the fenced launch
+    failed: ...)") stay for a future fence that GTK survives. Enforced, a fenced launch that throws fails the start
+    with the reason, so a planted file cannot buy an unfenced editor. Under `true`, Landlock also scopes signals to the
+    editor's domain (ABI 6+), sets `no_new_privs` and blocks `/proc/<pid>` reads outside it (the licensing readlink
+    below). The choice is read once per daemon run (`linuxEditorMemo`): a change takes a daemon restart.
+  - **The moved home is a folder workers write**, so the daemon never writes there as itself: it makes only `<root>/home`
+    (the root's child) and runs the seeding and the Burst check in a child under `ff-landlock.py --rw <root>/home`
+    (`seedEditorHomeFenced`, `machine/editorHomeSeed.ts`). w6356's review showed why: with path checks alone, a folder
+    swapped for a link (`renameat2` `RENAME_EXCHANGE`) between the lstat and the write sent 8,117 of 40,000 starts'
+    writes outside the home (measured on m5); Landlock resolves each write in the kernel, so a swap reaches nothing past
+    the home. Inside the child, `seedLinuxEditorHome` still follows no link it sees (w6354's review): each folder lstat'ed
+    and made one level at a time, a link or non-folder logged and left (`editor fence: WARNING: left the editor's home
+    as it is ...`), the copy `COPYFILE_EXCL`, the Burst write `O_NOFOLLOW`. `"editorFence":
+    true` enforces; `false` starts editors unfenced. Read once per daemon run; the log says `editor fence: ...`.
+  - **The kernel hold** (w5748/w5562: Linux fences stay warn-only until kernel 7.1) covers the read fence and the
+    owner-socket denies, not the write lock, which agents already run enforced on ABI 8 (biscuit's daemon log,
+    2026-11-27T06:55Z: "write lock: landlock is on for sandbox agents"). The editor's rules are
+    write rules, so enforcing them is not held by it. As for agents, `--deny-unix` is a no-op below ABI 9, so an editor
+    (and `execute_code` in it) could still reach `systemd-run --user` and start a job outside the rules until 7.1. The
+    read rules (`readLockArgs`) are not given to editors yet: agents get them only once the read fence enforces.
+  - **What enforce would refuse, measured with strace** (biscuit, 2026-11-27, Unity 6000.3.19f1, the enforced rules, HOME
+    and TMPDIR moved as the daemon does, `-batchmode -nographics -runTests`, warm Library): EditMode
+    `Tests.Core.SimulationRateConstantsTest` 31 of 31 and PlayMode `SaveLoadFailureReturnsToMenuTest` 5 of 5 passed,
+    licensed, compiled and imported only changed assets. The only refused calls were `access("/etc/localtime", W_OK)`
+    (a check, nothing written) and the licensing readlink above. `/tmp` gained only Unity's own `Unity-Upm-<pid>.sock`
+    and `ilpp.sock-<hash>` (create-only there).
+  - **Recovery, nobody at the machine:** `ops_worker machine_update worker_fence off` (4.3) turns off the agents' write
+    lock and the editors' rules with it; or the ops worker sets `"editorFence": false` in daemon.json over ssh and
+    restarts the daemon. Then `mcp__machine__unity restart` starts the editor unfenced.
+  - **Batch runs and builds** are not started by the daemon: `unity-slot run` from a worker's shell already runs inside
+    the agents' write lock, with the person's home.
 
 **What a Low worker meets** (LothDesktop's trial, w5377, 2026-11-24; all measured from a Low agent):
 - **Works at Low:**
@@ -1155,6 +1286,18 @@ Then trial E on one machine as the stricter variant, if the holes or Low's quirk
   checks every `<runner>\bin\Runner.Worker.exe` (`lowRunners`) and logs `CI runner job exe ... is still labelled Low`
   if one is. A new runner folder inside the root goes in `CI_CHILDREN`. The game repo's Windows runners are not inside
   any worker root.
+- **A folder renamed into the root keeps the label it had** (w7229). The runner move (w7019, `runnerMove.ts`) staged its
+  copy in `<root>\tmp\runner-place`, which is Low, and renamed it into `ffu-runners`: a rename within one volume keeps the
+  security descriptor, so BEAST's `ffu-runners\ffu-beast` arrived on 2026-11-30 07:19Z labelled `Low (I)` under a Medium
+  `ffu-runners`, its listener started at Low from the Low `bin`, and every job died in 'Set up runner' with the same
+  0xC0000022 (run 46378687847). A Low worker could also have planted a file in the staged `bin` before the rename (review
+  w7230). The copy is now staged in `<root>\tmp-daemon\runner-place` (`stageDirOf`), the daemon's own temp folder, which no
+  worker fence opens; on Windows the move refuses a staging folder that reads Low (`runnerStageCheck`), and once the copy
+  is renamed in, before anything starts it, `keepRunnerMedium` labels it `(OI)(CI)medium` if its job exes still read Low
+  (Full granted first if denied, as `labelLow`), or removes it and leaves the runner where it was. Anything else moved
+  into a Medium folder from a Low one needs the same relabel (`lowDiskImages` says it for WSL disks). A listener already
+  running at Low is healed only by labelling its folder Medium while it is stopped (a Low listener cannot write a Medium
+  folder) and starting it again, an idle-only step.
 - **Only the folders workers write are Low; a new root folder is Medium until listed** (w5539, from the w5451 audit).
   Until then every root child but `daemon` and `secrets` was labelled Low, and on BEAST that reached
   `F:\ffw\instances` (its `update-all.ts` runs every 5 minutes at Medium from the scheduled task
@@ -1356,6 +1499,230 @@ agents without one stay at the daemon's level (Medium on Windows) and never wait
 (it fails closed above, holding only sandbox workers), so a daemon that fails after an update failed for another reason, and the fence setting stays
 as the update set it.
 
+### 4.4 Per-slot caches and the players broker (w5615, stage 2 of w5544)
+
+lothsahn approved stages 1-3 of the per-slot isolation design (r384, w5544): "per-slot repos, read-only shared caches and
+tools, Mac/Linux per-slot fences". This is stage 2. One daemon.json setting, `sharedLock` (`ops_worker` `machine_update`
+`shared_lock`: `off`, `warn`, `on`; off when unset; decided once per daemon process, machine/slotCaches.ts):
+
+- **Each sandbox gets its own clones of the tool caches** at `<root>/cache/slots/<sandbox>/<tool>` for uv, pip, npm, nuget,
+  upm, dotnet and ms-playwright (`SLOT_CACHE_TOOLS`). The daemon makes them from the shared seed `<root>/cache/<tool>` with
+  `server/proc.ts` `copyTree`: an APFS clone (`cp -c`) on a Mac, `cp --reflink=auto` on Linux (a full copy where the disk has
+  no reflink), the Windows copy engine on a Dev Drive (block clone on ReFS). A clone is made only while its sandbox is idle
+  (no live agent, no editor), one sandbox per 10-minute tick, under `.ff-new-<tool>` and renamed into place; the marker
+  `.ff-slot-cache.json` is written last. A clone older than a day is merged back into the seed and made again.
+- **A clone counts cache by cache** (w6284): the marker lists the caches whose clone was made, and a sandbox whose marker
+  lacks one, or whose folder for one is gone, is completed at a later tick (`missingSlotCaches`): the caches it lacks are
+  cloned, the ones there kept, and the line says which (`completed ... made uv, npm; already there: ...`). A clone with a
+  failed cache, or whose clone threw before any cache (a junction at its folder), is tried again after an hour, or at once
+  when the Windows daemon makes its Low node copies (`retryNow`, kept for one more pass when a tick is running): on
+  LothDesktop the start's first tick ran before them and slot1's uv, npm, upm and dotnet copies failed with "no Low node
+  copy". The `With "on" it would stay off` list names each sandbox's missing caches too (`sandbox slot1 lacks 4 of its 7
+  cache clones (...)`), so "on" holds off until every cache of every sandbox is cloned.
+- **Every copy runs with a worker's rights, never the daemon's** (machine/workerCopy.ts, review w6212 B1): a worker can
+  plant a link or junction in its build or its cache clone, and `cp -R`, `cp -a` and Copy-Item would follow or keep it with
+  the daemon's reads (Copy-Item follows a junction: measured on BEAST by the reviewer). So the copy runs inside the workers'
+  Seatbelt profile with its read rules on (macOS), under ff-landlock.py with the write lock and its read half (Linux), or in
+  the Low node with a walk that never enters a link (Windows; with no Low node it refuses rather than copy at Medium). A
+  cache copy keeps a link as a link (uv's cache holds 98 symlinks, measured on m5); a player copy refuses one before and
+  after (a built player holds none: measured on m5's `players/slot1-0`).
+- **No write through a link** (w6212 B2): before it writes or deletes in `players/<slot>`, `cache/slots/<sandbox>` or a
+  seed folder, the daemon checks the folder is a plain folder at its own path (`plainDirAt`), makes missing folders one level
+  at a time below checked ones, and writes files by a fresh name and a rename (`writeFileSafe`), never through a link at the
+  name. A link is what lstat or the entry's Dirent in its parent says is one, and a real path is
+  `realpathSync.native`'s: a `mklink /J` junction made in a worker session stores `\??\Global\F:\...`, which lstat and the JS
+  realpath miss (review w6247, measured on BEAST at Low); `machine/workerCopyJunction.test.ts` makes one on Windows.
+- **Merge-back** copies what the slot downloaded and the seed lacks (uv `archive-v*` entries and wheels, pip wheels, npm
+  `_cacache`, nuget package folders with `.nupkg.metadata`, upm files, finished Playwright browsers) into the seed through a
+  `.ff-merge` stage beside the clone and a rename (a folder) or a hard link then unlink (a file, which fails rather than
+  replace one, w6212 L3). It never replaces a seed entry, leaves an entry touched in the last minute, and drops a file that
+  is no longer a single plain file after the copy. Under `on` merge-back stays a path from one slot's downloads into every
+  slot's seed (w6212 M3), on purpose: lothsahn, asked whether `on` should share only what it can check, answered "Keep
+  sharing everything daily, as warn mode does now." What `on` adds there is that the moved entry is the daemon's from then
+  on (`lockIn`, below), so a worker can no longer change a seed entry after it was shared.
+- **The env**: every sandbox agent (machine/daemon.ts `runSpec`) and editor (machine/sandboxes.ts `sandboxEditorEnv`) gets
+  `UV_CACHE_DIR`, `PIP_CACHE_DIR`, `npm_config_cache`, `NUGET_PACKAGES`, `UPM_CACHE_ROOT`, `DOTNET_CLI_HOME` and
+  `PLAYWRIGHT_BROWSERS_PATH` pointing at its clones (under `warn` only once a tool's clone is made; under `on` always), its
+  own `FF_DETERMINISM_AUDIT_DIR` (`cache/slots/<sandbox>/determinism-audit`), and `FF_PLAYER_BROKER=1`.
+- uv can't use the read-only seed as `UV_CACHE_DIR`; use the slot clone. (uv opens its 0-byte cache marker files, such as
+  `sdists-v9/.git`, for writing on every start, so it exits 2 with "Operation not permitted", `--offline` too. Measured on
+  macOS Seatbelt with the lock on, uv 0.11.27, w6424 on m5, 2026-11-27: the slot clone ran warm at 0.070 s min; Windows not
+  checked.)
+- **After a sharedLock switch** (w6287): the switch restarts the daemon, and the new daemon adopts the running agent hosts
+  (w605). A host keeps the environment it started with, so an agent adopted across the switch keeps the old mode's cache
+  paths and `FF_PLAYER_BROKER` until its next host start (a stop, the idle reap after an hour, a code update's restart);
+  agents started after the switch get the new mode at once. Seen on LothDesktop (w6213, 2026-11-27): after off -> warn at
+  03:49:16Z, 12 hosts were adopted, and worker 95c5d71d (slot2) still had `FF_PLAYER_BROKER` unset and `UV_CACHE_DIR` /
+  `npm_config_cache` on the shared `V:\ffw\cache` at 03:53Z. `machine_update shared_lock` says so in its reply.
+  Each host records a hash of the variables the switch decides (`lockenv.sha` in its host folder, machine/agentHost.ts
+  `lockEnvOf`; Daemon `lockEnvFor`: the slot clones, the audit folder and `FF_PLAYER_BROKER`, none when off). When an
+  adopted agent is idle and its hash differs from what the daemon gives now, daemon.json `hostRestage` decides:
+  - `warn` (the default; lothsahn's lockout rule): one daemon log line per host, `agent host <id>: its agent host started on
+    another shared-lock environment ... hostRestage warn: it keeps the old cache paths and FF_PLAYER_BROKER until its next
+    host start`. Nothing is stopped.
+  - `on`: the daemon sends its host a `restage` command. The host ends its agent only if it is idle when it reads the command:
+    a message read before it has started a turn, and then the restage is skipped and asked again at that turn's end. A turn is
+    never cut. The next message starts a new host on the new environment, in the same conversation (the path the idle reap
+    takes). A host from before w6287 has no `lockenv.sha` and is left alone (a code update restarts it anyway).
+  - Not covered: a Unity editor running across the switch keeps its old environment until it is started again, and so does
+    a CI runner's job (neither is ever restarted mid-run).
+  - Setting it (w6305): `ops_worker machine_update host_restage warn|on` writes daemon.json `hostRestage` with nobody at
+    the machine, over the daemon link or the installer (`--host-restage`, `-HostRestage`), and the update restarts the
+    daemon with it. `host_restage warn` is the way back. A sharedLock switch and `host_restage on` can be sent in the
+    same update. The hash also changes, with no switch, when a slot's cache clone is made after its host started (under
+    `warn`, `slotCacheEnv` names a clone only once it exists); `on` then restages that agent once, which picks up the clone.
+    Turning it on, by default or per machine, is a separate change with its own independent review and a person's go,
+    after the warn lines of a real switch were read and named exactly the adopted hosts.
+- **Long runs** (w6367, daemon.json `longRuns` off|warn|on, default warn): the daemon starts a sanctioned long run (the
+  nightly) for a sandbox worker outside that worker's agent host, so a host swap or a stopped claude no longer ends it.
+  [worker-fence.md](worker-fence.md) "Long runs the daemon starts for a worker" covers the design and the fence it keeps.
+  To set it, send `ops_worker machine_update long_runs off|warn|on` over the daemon link, or use the installer
+  (`--long-runs`, `-LongRuns`); the update restarts the daemon with it. `warn` and `off` are the way back, since the game's
+  client then starts the run itself as before. Turning it on is a separate change with its own independent review.
+- **Mailboxes per slot**: the procs broker (machine/procsBroker.ts) reads `unity-slots/procs/<sandbox>/` and the shared
+  mailbox, answering each ask in the folder it came from; `ff-leftovers` writes into its own sandbox's folder. The unity-slots
+  queue itself needs no per-slot folder: it already goes through the daemon's RPC into the daemon's own folder (w5545).
+- **The players broker** (machine/playersBroker.ts, machine/playersLaunch.ts): RPC calls `players/install` {player, sha,
+  peer}, `players/launch` {peer, args, config, share}, `players/release` {lease} and `players/status`. The daemon copies the build
+  into the caller's own `players/<sandbox>-<peer>/player` (a clone, never a hard link, so the slot's files are not the
+  worker's), writes `slot.json` as `player_slots.py` does, and starts the player itself: in the player write fence on Linux and
+  macOS (machine/playerFence.ts), through the Low node copy on Windows (never at the daemon's Medium), with no credential in
+  its environment. The slot comes from the caller's token, never the body. The source must be in the caller's sandbox, its
+  own temp folder (`<tempDir>/ffa-<session>`, not all of `<root>/tmp`: w6212 M1), `<root>/nightly` or the `player/`
+  folder of a ready player-cache entry (`<player cache>/<sha>-<os>[-burstN]/player`, build-manifest.json status ok; w6286),
+  and a `-logFile` folder the player may write must be in that own temp folder. The player cache is worker-written (build_player.sh
+  runs in workers), as nightly is, so it is no more trusted than them: the copy runs with the worker's rights and refuses
+  links (machine/workerCopy.ts), into the caller's own slot only, so a file planted there reaches only a worker that chose
+  that entry, as running it from the cache would. A launch onto a slot whose player still runs is refused (w6212 L1), unless it asks to share the slot (`share: true`, w7116): then a second player starts beside it when every player running there is the caller's own session's, neither it nor the running one has an automation config, and the slot runs fewer than `MAX_SHARED_PLAYERS` (2). lab.py asks for it for a three-peer scenario's second client, so host, a and b run from slotK-0, slotK-1 and slotK-1 as they did before the broker (w577), under the existing per-exe firewall rules; a caller that sends no `share` gets L1 as before.
+- **No player slot for a light folder on Windows** (w6348): a light agent folder (`agentN`, machine/lightFolders.ts) asks
+  for `players/agentN-<peer>`, but Windows Firewall rules name one exact program path and the worker install's firewall step
+  (scripts/worker/firewall.ps1) makes them only for `slotK-0`/`slotK-1`, so `player_slots.py` refuses to start a player
+  there (no inbound rule; seen on LothDesktop in w6294). Light folder ids run to agent999 as agents start, so no fixed rule
+  list covers them, and a new rule per folder would need an elevated step per agent start. So on Windows `players/install`
+  and `players/launch` refuse a light folder up front (409, "... is a light agent folder ... Run the player from a game
+  sandbox"); `players/status` and `players/release` still answer. Linux and macOS have no per-path rule and go on (biscuit's
+  `agent1-0` ran five broker launches in w6294).
+- **What `warn` watches**: the seeds, `players`, `seed` and `tools` (`sharedLockedFolders`), each folder and its first level
+  (not recursive), one daemon log line per entry an hour: `shared lock (warn): <path> changed and the daemon did not write it`.
+- **What `on` adds** (the enforce PR, w5615): the seeds `cache/uv`, `pip`, `npm`, `nuget/packages`, `upm`, `dotnet`,
+  `ms-playwright`, then `players`, `seed` and `tools/node`, `low` and `unity-low` become read-only to sandbox workers
+  (machine/sharedLockPaths.ts `sharedLockRel`, one list for the three fences). `on` with a sandbox that lacks a clone holds
+  to `warn` for that daemon run and logs why (`sharedLockBlockers`); every check below reads the effective mode.
+  - **Windows** (machine/lowIntegrity.ts `lowTargets`, `sharedLockLabels`): each locked folder gets a Medium No-Write-Up
+    label, all of it (a file a Low worker made carries an explicit Low label of its own, which a folder's label never
+    reaches). The walk is server/transcriptLabels.ts `labelTree`, folder by folder, never `icacls /T`: `/T` follows
+    junctions, with or without `/L` (review w6355 H1, measured), so a junction a worker planted in a seed before `on`
+    would get its target relabelled. `labelTree` skips every link, labels a folder Medium before it reads its entries (no
+    worker can add one meanwhile), and the daemon log counts the links it skipped (`worker integrity: WARNING: <path>
+    holds N links ... skipped`). Never an ACE (w5599). A folder on the way (`cache`,
+    `cache/nuget`) is kept Medium too, with each of its other children Low on its own: in a Low `cache` a worker holds
+    FILE_DELETE_CHILD and could rename `cache/uv` aside and write it there. A Medium `cache` also means a worker can no
+    longer make a new child of it, so the daemon makes the ones workers use (`WORKER_CACHE_CHILDREN`: slots, uv-tools,
+    uv-bin, cargo, asset-store, determinism-audit, xdg) at each start before it labels (`makeSharedLockDirs`). `tools`
+    already ran this way (w5717). `off` and `warn` label the locked folders Low again, whole, with the same walk, and
+    `cache` and `cache/nuget` alone: workers write the rest of `cache` (`cache/slots`), and a walk of it could meet a
+    junction they planted (review w6355 H1). Nothing is labelled through a link (review w6362): a folder on the way or a
+    locked one that is a junction or symlink, or sits under one (a worker could plant `cache\nuget` as a junction to the
+    daemon's folder under off or warn), is left out of every list, Low and Medium, and so is a link among `cache`'s
+    children. The walk reads each folder again after labelling it and never walks one that turned into a link (the root
+    too: its parent may be Low). Under `on`, a link the walk finds inside a locked folder is removed (fsLink.ts
+    `removeLink`, the link only, never its target; the log says `worker integrity: removed link <path> from the locked
+    <seed>`): its folder is Medium by then, so it stays gone. `makeSharedLockDirs` makes one folder at a time and stops at a
+    link, read again after each folder it makes. Under off the locked folders go back to Low before the folders on the way,
+    deepest first (review w6374): a Low `cache` over a still-Medium `cache\uv` would let a worker rename the seed aside and
+    plant a junction before the walk reaches it. The walk reads its root again after its first icacls call, in both
+    directions, and `cache\nuget` is read again after it is listed. A locked folder or one on the way that is already a
+    link holds "on" off (`sharedLockBlockers` names it: remove the link and restart the daemon), and no slot clone copies
+    from a seed that is, or lies below, a link. Under "on" `cache` and `cache\nuget` turn Medium before any child of
+    theirs goes Low, from the top (review w6377): while `cache` is Low a worker can move `cache\slots` aside and plant a
+    junction to the daemon's folder in its place. Each path inside them is read for a link just before icacls labels it,
+    and one that is a link is left alone with a WARNING (not a failure, which would turn the fence off). One that cannot
+    turn Medium first leaves its children as they are that pass. Under off a folder on the way stays Medium while a locked
+    folder inside it could not be labelled Low, so the next pass walks that one under a Medium parent. A name ending in a
+    dot or a space (review w6380, w6437: fsLink.ts `isTrickName`) is never handed to icacls: Windows opens `cache\evil.` as
+    `cache\evil`, perhaps a junction beside it, while Node lists `evil.` as a plain folder and every link check passes.
+    labelLow skips any path holding such a name with `worker integrity: WARNING: "<path>" has a name ending in a dot or a
+    space, skipped` (not a failure, as for a link); the walk (transcriptLabels.ts `labelTree`) skips such an entry, never
+    labels its folder with `<dir>\*` (which would open it too), and refuses such a root; the transcript lock skips such
+    project folders and entries with one WARNING. The skipped folder keeps what it inherits; only a `\\?\` path reaches it.
+    A Windows device name counts as one too (review w6452 M1: NUL, CON, PRN, AUX, COM0-9, LPT0-9, COM and LPT with a
+    superscript 1-3, CONIN$, CONOUT$, any case, with or without an extension): icacls on `<dir>\NUL`, or `<dir>\*` with a
+    NUL in it, fails with exit 87, which failed the whole pass under on and off alike, so a worker could hold every worker
+    with one file; skipped, the way back to off still recovers (tested with a fake icacls that fails as the real one).
+    Every walk that skips one says it: the spawner's, a pin taken back to Medium, the lock and the unlock (review w6452 L3).
+    lockIn (machine/lockIn.ts `firstUnplain`) counts such a name in a moved-in entry as bad: labelTree would skip it, so it
+    would keep the worker's own Low label; the entry is removed and said (review w6452 M2). `rd /s /q` answers 0 and leaves
+    `x.`, `y ` and NUL in place with all that is in them (measured on LothDesktop), so proc.ts `removeTree`, which lockIn
+    and every other folder delete use, looks again after rd and goes again by the folder's `\\?\` path, which removes them
+    too, and a junction in them without its target (measured); a folder whose own name is such a name goes by its `\\?\`
+    path at once, since its plain path names another folder (`pkg.` is `pkg`). A folder still there after that is a failed
+    remove, with a line saying so (w6462).
+  - **Linux** (machine/writeLock.ts `writeLockArgs`): `players` and `seed` leave the write set, and `cache`, `cache/nuget`
+    and `tools` are opened child by child (`--rw-children DIR --except NAME`: ff-landlock.py lists DIR at start, so a child
+    made later is not writable until the agent's next start; hence `makeSharedLockDirs` there too, before the args are
+    built, review w6355 M2). A `--rw-children` folder that is, or sits under, a symlink opens none of its children, a
+    symlink child is not granted, and each child is opened `O_NOFOLLOW` (review w6362: the write rule would otherwise land
+    on the link's target). The folder is listed through an `O_DIRECTORY|O_NOFOLLOW` descriptor, and that descriptor and
+    each child's must have landed at the path asked for (`/proc/self/fd`), so a folder above swapped for a symlink in
+    between opens nothing (review w6374). The path asked for is the worker root's real path plus the rest, so a root that
+    sits under a symlinked folder (a symlinked home) still opens its children (review w6377). `/tmp/.dotnet` is granted
+    with `--rw-nofollow` (w6437): /tmp is everyone's, so a process outside the fence may make it a symlink first, and a
+    plain `--rw` follows one. Trailing dots and spaces are plain names on Linux and macOS (no equivalent trick).
+  - **macOS** (server/workerFence.ts `fenceFor` `sharedLocked`): a `(deny file-write* (subpath ...))` per locked path in
+    the read-only block, after the root's allow (later Seatbelt rules win), and a `(deny file-write* (literal ...))` on
+    each folder on the way (`cache`, `cache/nuget`, `tools`; `sharedLockParents`), so a rename or removal of one is
+    refused while its other children stay writable. That Seatbelt would refuse a parent's rename as a write to the paths
+    under it was never measured (review w6362), so it is not relied on. Measured by the live macOS leg in
+    server/sharedLock.test.ts, which runs only on a Mac (no macOS CI runner runs it).
+  - **What the daemon moves in** (machine/lockIn.ts): a merge-back entry and a broker install are copied with a worker's
+    rights into a folder workers write, so the moved entry is the worker's until `lockIn` has run on it. First, on every
+    OS, every entry must be a plain folder or a file with one name (a symlink, a junction or a hard link the worker
+    planted would leave it a way in); then on Windows it is labelled Medium with `labelTree` (never `/T`, review w6355
+    M1) and checked again; otherwise the whole entry is removed again and
+    the daemon log says `shared lock: removed <path> again: ... (w5615)`. Under `on` the broker copies into
+    `cache/slots/<sandbox>/.ff-player-<pid>-<t>`, moves it to `players/<slot>/player` and locks it; a refused lock answers
+    500 and leaves no build. A launch checks the slot again (`players/launch` refuses a file with a second name, 409).
+  - **Residuals**, each known and left:
+    - a write handle a worker opened on a stage file before the move and keeps open still writes it (the label and the
+      denies are checked at open). A seed entry is used by the next agents only, and every merge-back entry has sat
+      untouched for a minute first.
+    - macOS: whether Seatbelt's deny holds for a hard link a worker makes from a folder it writes to a seed file is not
+      settled by reasoning; it is a proof leg on a Mac (a link made before `lockIn` is caught there on every OS).
+    - The game writes `.ff-local-automation-status.json` into its exe folder (LocalMultiplayerAutomationSessionConfig.cs,
+      a temp file and File.Replace). In a Medium player folder the Low player cannot, so it warns and runs on. No broker
+      caller reads it (run_cross_platform_peer.py only leaves it out of its hash); a caller that needs it would read it
+      from a folder the player writes, a game change.
+    - `ff-leftovers remove-slot` on `players/` is refused under `on`; the daemon's broker owns those slots.
+    - timed runs (machine/timedRunner.ts) are unaffected: the daemon fills `players/` itself, and a worker's leg builds
+      into `timing/builds`.
+- **Idle for a refresh** (w6212 L4): a sandbox counts as idle with no live agent, no editor and nothing else holding its
+  tree, as `switch_branch` judges it (`switchHold`: a `unity-slot run` holding slots for it, a batchmode Unity with its
+  project open, a night running in it). The holds are read once per tick (`idleForRefresh`, machine/slotCaches.ts); a read
+  that fails or takes over 90 s counts every sandbox busy (review w6281), and a tick whose sandbox list takes over 120 s
+  gives up until the next one, so a hung read never stops later refreshes. A first clone is made idle or not (its folder is
+  renamed in and named only in the next run's environment).
+- **Light agent folders get their clones too** (w6393): `agent1`, `agent2`, ... are in the tick's list beside the game
+  sandboxes, and a light folder's create makes its clones before it answers (`SlotCaches.ensure`, `lightClones` in
+  machine/daemon.ts), waiting up to 45 s, below the portal's 60 s for the create. Its worker starts as soon as the create
+  answers, and under "on" its env names the slot folder from that first run, so a clone left to a later tick found the
+  worker's own cold cache there and kept it: on LothDesktop `agent5` ran with a 19 MB uv cache built from scratch beside the
+  1005 MB seed (w6393, measured). A cache folder already there when the create comes (a deleted folder's id made again) is
+  merged back and replaced, as an idle refresh does. A clone that takes longer than the wait goes on in the background.
+- **Left shared and writable**: `cache/uv-tools`, `cache/uv-bin`, `cache/xdg` and `cache/cargo` (cargo is the next stage).
+- **Way back**: `shared_lock off` and the daemon restart the update makes (the link job and installer run outside every fence,
+  4.3). The clones stay on disk, unused; the env goes back to the shared caches at each agent's next host start (see "After a
+  sharedLock switch" above).
+- **Measured (m5, 2026-11-26)**: `uv run --with pillow` warm on the shared cache 0.042-0.044 s (first run 0.145 s); an APFS
+  clone of `cache/uv` (331 MB) 1.62 s; from the clone 0.067 s first, then 0.042-0.044 s.
+
+### 4.5 Per-slot write fence (w5616, stage 3 of w5544)
+
+daemon.json `slotFence` (`machine_update slot_fence off|warn|on`; off when unset; macOS and Linux). Each sandbox worker
+writes only its own slot's folders: its sandbox, `tmp/editor-<slot>`, `cache/slots/<slot>`, `gamedata/sandboxes/<slot>`,
+its sessions' `tmp/ffa-<id>` and its transcripts. `warn` (now) logs changes in the folders that would close and refuses
+nothing; `on` comes in a later change. The setting, what the watch can see and the measurements:
+docs/worker-fence.md, "Per-slot fence".
+
 ## 5. Migration
 
 ### 5.1 Per machine
@@ -1393,7 +1760,7 @@ Common to all, in order (w513's tool: `migrate --dry-run`, then `migrate`, then 
 `daemon.json.pre-ffw`), and for each moved sandbox rename it back and restore `.git.pre-ffw`. The old base still holds
 its admin entry, which step 4 never removed. Everything copied was a copy.
 
-**BEAST** (root `F:\ffw`, anchor `C:\ffw-anchor`):
+**BEAST** (root `F:\ffw`, anchor `C:\ffw-anchor` as planned; the install made none, measured in w7178, see 2.2):
 
 - Order: after the portal has left BEAST for the VM (w499 done; `convert_machine beast to: "ssh"`) and after w510's
   removal of the portal's host code, so only the daemon owns `F:\ffsb`.
@@ -1464,7 +1831,7 @@ starts meanwhile with what does not overlap (9, 10, 2, 5, 6, 11, 12), then does 
 
 Each with a recommendation and what it rests on.
 
-1. **The root's location.** BEAST `F:\ffw` with `C:\ffw-anchor` for `daemon/`, `secrets/` and `logs/`; LothDesktop
+1. **The root's location.** BEAST `F:\ffw` with `C:\ffw-anchor` for `daemon/`, `secrets/` and `logs/` (planned; never made, w7178); LothDesktop
    `D:\work\ffw`; the Macs `/Users/Shared/ffw`.
    - *Measured:* BEAST's `F:` is the Dev Drive the sandboxes, seed and slots share.
    - *Sourced:* the daemon remounts it (w466).

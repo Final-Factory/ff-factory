@@ -63,6 +63,7 @@ import { inspectProcs, type ProcFacts } from './unityReaper.ts';
 import { askDaemon, orDaemon, procsMailbox, type ProcsAsk, type ProcsWho } from './procsBroker.ts';
 import { readShellGroups, shellGroupsDir, withShellGroups, type ShellGroup } from './shellGroups.ts';
 import { isLink } from '../server/fsLink.ts';
+import { isMainModule } from './isMain.ts';
 
 const MIN = 60_000;
 
@@ -98,6 +99,15 @@ export const LEFTOVER = {
   TERM_WAIT_MS: 5_000,
   STUCK_RETRY_MS: 60 * MIN,
   LOOK_EVERY_MS: MIN,
+  /**
+   * w6737: on how many looks in a row a game must be no worker's before it counts as a person's (machine/personPlay.ts).
+   * One look is not enough: a dying game (Windows shows an exiting process's name with no command line) and the first
+   * look after a daemon start (nothing remembered yet) cannot be told from a person's. A real game runs for minutes; the
+   * second look, a minute on, still sees it.
+   */
+  PERSON_LOOKS: 2,
+  /** w6737: the same for a game whose program path cannot be read (no command line): a person's only if it stays so this long. */
+  PERSON_PATHLESS_LOOKS: 3,
 } as const;
 
 /** What a process is, for what may end it. */
@@ -120,6 +130,11 @@ export interface ProcEnv {
   run?: string;
   /** FF_UNITY_MCP: the Unity MCP server an agent's claude runs, and its uvx and python (w5766, machine/unityMcp.ts). */
   mcp?: string;
+  /**
+   * w6217: GITHUB_ACTIONS or RUNNER_TRACKING_ID is set: a CI runner's or a CI job's process, whatever FF variables it also
+   * carries (a runner started from a worker's shell inherits its FF_SESSION_ID). Read only when asked (`readEnvs` ci).
+   */
+  ci?: boolean;
 }
 
 /** w4047: a program a worker started for a person (`ff-leftovers launch`): the marker, and no session of its own. */
@@ -316,11 +331,16 @@ export const slotSandbox = (slot: string | undefined) => /^(slot\d+)-[01]$/i.exe
  * orphans are reparented to), and trusts a link only when the parent started before the child (`born`, where known: a
  * dead parent's pid reused on Windows names an unrelated process).
  */
-export function personGames(procs: Proc[], cands: { p: Proc }[], env: Map<number, ProcEnv>, o: { platform: UnityPlatform; self: Set<number>; places: string[]; tempRoot?: string; slotRoots?: string[]; leasePids?: Set<number>; born?: Map<number, number> }): number[] {
+export function personGames(procs: Proc[], cands: { p: Proc }[], env: Map<number, ProcEnv>, o: { platform: UnityPlatform; self: Set<number>; places: string[]; tempRoot?: string; slotRoots?: string[]; leasePids?: Set<number>; born?: Map<number, number>; known?: Set<number> }): number[] {
   const taken = new Set(cands.map((c) => c.p.pid));
   const folders = [...o.places, ...(o.tempRoot ? [o.tempRoot] : [])].filter(Boolean).map((f) => names(key(f, o.platform)));
   return gamePlayers(procs, o.platform)
     .filter((p) => p.pid > 0 && !taken.has(p.pid) && !o.self.has(p.pid) && !env.get(p.pid)?.session)
+    // w6737: a game listed with no readable path (an exiting one on Windows) that a lease on this host names by its own pid
+    // (the players broker's and player_slots.py launch's leases do), or that an earlier look knew as a worker's, is never a
+    // person's. Only then: a game whose path reads is judged by it, so a lease left behind by a dead player, or a remembered
+    // pid that Windows gave to a person's game, never hides that game (w6745's review).
+    .filter((p) => !pathlessGame(p, o.platform) || (!o.leasePids?.has(p.pid) && !o.known?.has(p.pid)))
     .filter((p) => {
       const c = o.platform === 'win32' ? posix(p.cmd).toLowerCase() : p.cmd;
       return !folders.some((re) => re.test(c));
@@ -328,6 +348,27 @@ export function personGames(procs: Proc[], cands: { p: Proc }[], env: Map<number
     .filter((p) => !slotOf(p.cmd, o.slotRoots ?? [], o.platform))
     .filter((p) => !workerAncestor(p, procs, env, { platform: o.platform, self: o.self, leasePids: o.leasePids, born: o.born }))
     .map((p) => p.pid);
+}
+
+/**
+ * w6737: a game whose program path the listing does not show: Windows' Win32_Process gives an exiting process (and one it
+ * may not read) its name and no command line, so neither its slot folder nor its lease can be matched by path.
+ */
+export function pathlessGame(p: Proc, platform: UnityPlatform): boolean {
+  const prog = platform === 'win32' ? (splitArgs(p.cmd)[0] ?? '') : (p.cmd.trim().split(/\s+/)[0] ?? '');
+  return !/[\\/]/.test(prog);
+}
+
+/**
+ * w6737: the person's games of this look, from its candidates (`raw`, personGames) and how many looks in a row each was one
+ * before (`looks`): a game counts once it has been one on LEFTOVER.PERSON_LOOKS looks in a row (PERSON_PATHLESS_LOOKS for
+ * one with no readable path). Answers the counts to keep for the next look; a game missing from a look starts again at one.
+ */
+export function confirmPersons(raw: number[], looks: Map<number, number>, pathless: Set<number>): { persons: number[]; looks: Map<number, number> } {
+  const next = new Map<number, number>();
+  for (const pid of raw) next.set(pid, (looks.get(pid) ?? 0) + 1);
+  const persons = raw.filter((pid) => next.get(pid)! >= (pathless.has(pid) ? LEFTOVER.PERSON_PATHLESS_LOOKS : LEFTOVER.PERSON_LOOKS));
+  return { persons, looks: next };
 }
 
 /** w2994: the first ancestor of `p` a worker runs (FF_SESSION_ID in its environment, or a local lease's holder pid), or undefined. */
@@ -501,6 +542,10 @@ export class LeftoverReaper {
   private players: PlayerLine[] = [];
   /** w1894: the game players of the last look that no worker started (a person's: machine/personPlay.ts). */
   private persons: number[] = [];
+  /** w6737: the game pids a look knew as a worker's (candidate, slot path, FF_SESSION_ID, own lease), kept while they run. */
+  private agentGames = new Set<number>();
+  /** w6737: how many looks in a row each game was no worker's (confirmPersons). */
+  private personLooks = new Map<number, number>();
   private others = 0;
   private lastAt?: number;
   /** w4589: the CPU time of each worker's own job at the last look (by pid and command line), and the busy ones of the last look. */
@@ -525,7 +570,27 @@ export class LeftoverReaper {
   private async personsOf(procs: Proc[], cands: Candidate[], env: Map<number, ProcEnv>, self: Set<number>, roots: string[], leases: PlayerLease[]): Promise<number[]> {
     const d = this.d;
     const leasePids = new Set(leases.filter((l) => String(l.host ?? '').toLowerCase() === d.host.toLowerCase()).map((l) => Number(l.pid)).filter((pid) => pid > 0));
-    const o = { platform: d.platform, self, places: d.places().map((x) => x.path), tempRoot: d.tempRoot(), slotRoots: roots, leasePids };
+    // w6737: remember the games this look knows as a worker's, so a later look that cannot read one (it is exiting) still knows.
+    const games = gamePlayers(procs, d.platform);
+    const live = new Set(games.map((p) => p.pid));
+    for (const pid of [...this.agentGames]) if (!live.has(pid)) this.agentGames.delete(pid);
+    const taken = new Set(cands.map((c) => c.p.pid));
+    // A game whose path reads is (re)judged on every look, so a pid reused by a person's game is dropped from the memory.
+    for (const p of games) {
+      if (pathlessGame(p, d.platform)) continue;
+      if (taken.has(p.pid) || env.get(p.pid)?.session || slotOf(p.cmd, roots, d.platform)) this.agentGames.add(p.pid);
+      else this.agentGames.delete(p.pid);
+    }
+    const o = { platform: d.platform, self, places: d.places().map((x) => x.path), tempRoot: d.tempRoot(), slotRoots: roots, leasePids, known: this.agentGames };
+    const raw = await this.rawPersons(procs, cands, env, o);
+    const pathless = new Set(games.filter((p) => pathlessGame(p, d.platform)).map((p) => p.pid));
+    const c = confirmPersons(raw, this.personLooks, pathless);
+    this.personLooks = c.looks;
+    return c.persons;
+  }
+
+  private async rawPersons(procs: Proc[], cands: Candidate[], env: Map<number, ProcEnv>, o: Parameters<typeof personGames>[3]): Promise<number[]> {
+    const d = this.d;
     const first = personGames(procs, cands, env, o);
     if (!first.length) return first;
     // Start times only for the few games left and their ancestors, so a reused pid is no worker's ancestor.
@@ -809,6 +874,7 @@ export class LeftoverReaper {
     for (const s of [...this.stopped.keys()]) if (!sessions.has(s)) this.stopped.delete(s);
     this.players = players;
     this.others = others;
+    if (!personOn) this.personLooks.clear();
     this.persons = personOn ? await this.personsOf(procs, cands, env, self, roots, leases) : [];
     this.lastAt = now;
     const out: Ended[] = [];
@@ -972,17 +1038,22 @@ public static class FFProcEnv {
   }
 }`;
 
-export function winEnvScript(pids: number[]): string {
+export function winEnvScript(pids: number[], ci = false): string {
   const list = pids.filter((p) => Number.isInteger(p) && p > 4).join(',');
+  const ciTest = ci ? " -or $b.Contains('GITHUB_ACTIONS=') -or $b.Contains('RUNNER_TRACKING_ID=')" : '';
+  const ciField = ci ? "; ci = ($b.Contains('GITHUB_ACTIONS=') -or $b.Contains('RUNNER_TRACKING_ID='))" : '';
   return [
     `Add-Type -TypeDefinition @'\n${WIN_ENV_CS}\n'@`,
-    `$out = foreach ($id in @(${list || '0'})) { $b = $null; try { $b = [FFProcEnv]::Block([int]$id) } catch { }; if ($b -and ($b.Contains('FF_SESSION_ID=') -or $b.Contains('FF_FOR_PERSON='))) { $m = @{}; foreach ($kv in $b.Split([char]0)) { if ($kv -match '^(FF_SESSION_ID|FF_SANDBOX_ID|FF_MACHINE_ID|FF_WORKER_ROOT|FF_FOR_PERSON|FF_TIMED_RUN|FF_UNITY_MCP)=(.*)$') { $m[$matches[1]] = $matches[2] } }; [pscustomobject]@{ pid = [int]$id; session = $m['FF_SESSION_ID']; sandbox = $m['FF_SANDBOX_ID']; machine = $m['FF_MACHINE_ID']; root = $m['FF_WORKER_ROOT']; person = $m['FF_FOR_PERSON']; run = $m['FF_TIMED_RUN']; mcp = $m['FF_UNITY_MCP'] } } }`,
+    `$out = foreach ($id in @(${list || '0'})) { $b = $null; try { $b = [FFProcEnv]::Block([int]$id) } catch { }; if ($b -and ($b.Contains('FF_SESSION_ID=') -or $b.Contains('FF_FOR_PERSON=')${ciTest})) { $m = @{}; foreach ($kv in $b.Split([char]0)) { if ($kv -match '^(FF_SESSION_ID|FF_SANDBOX_ID|FF_MACHINE_ID|FF_WORKER_ROOT|FF_FOR_PERSON|FF_TIMED_RUN|FF_UNITY_MCP)=(.*)$') { $m[$matches[1]] = $matches[2] } }; [pscustomobject]@{ pid = [int]$id; session = $m['FF_SESSION_ID']; sandbox = $m['FF_SANDBOX_ID']; machine = $m['FF_MACHINE_ID']; root = $m['FF_WORKER_ROOT']; person = $m['FF_FOR_PERSON']; run = $m['FF_TIMED_RUN']; mcp = $m['FF_UNITY_MCP']${ciField} } } }`,
     `@($out) | ConvertTo-Json -Compress`,
   ].join('\n');
 }
 
-/** The FF variables of each process, as this platform lets them be read. */
-export async function readEnvs(platform: UnityPlatform, pids: number[]): Promise<Map<number, ProcEnv>> {
+/**
+ * The FF variables of each process, as this platform lets them be read. `ci` (Windows only, w6217): also each process
+ * whose environment holds GITHUB_ACTIONS or RUNNER_TRACKING_ID, marked `ci`, with or without FF variables.
+ */
+export async function readEnvs(platform: UnityPlatform, pids: number[], opts: { ci?: boolean } = {}): Promise<Map<number, ProcEnv>> {
   const out = new Map<number, ProcEnv>();
   if (!pids.length) return out;
   if (platform === 'linux') {
@@ -1005,10 +1076,11 @@ export async function readEnvs(platform: UnityPlatform, pids: number[]): Promise
     }
     return out;
   }
-  const r = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', winEnvScript(pids)], { timeoutMs: 120_000 });
+  const r = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', winEnvScript(pids, !!opts.ci)], { timeoutMs: 120_000 });
   if (r.code !== 0) throw new Error(`reading process environments failed (${r.code}): ${r.stderr.trim().slice(0, 200)}`);
-  for (const x of parsePsJson<{ pid: number; session?: string; sandbox?: string; machine?: string; root?: string; person?: string; run?: string; mcp?: string }>(r.stdout, 'the Windows process environments')) {
-    if (x.session || x.person) out.set(Number(x.pid), { ...(x.session ? { session: x.session } : {}), ...(x.sandbox ? { sandbox: x.sandbox } : {}), ...(x.machine ? { machine: x.machine } : {}), ...(x.root ? { root: x.root } : {}), ...(x.person ? { person: x.person } : {}), ...(x.run ? { run: x.run } : {}), ...(x.mcp ? { mcp: x.mcp } : {}) });
+  for (const x of parsePsJson<{ pid: number; session?: string; sandbox?: string; machine?: string; root?: string; person?: string; run?: string; mcp?: string; ci?: boolean }>(r.stdout, 'the Windows process environments')) {
+    if (opts.ci && x.ci) out.set(Number(x.pid), { ...(x.session ? { session: x.session } : {}), ...(x.root ? { root: x.root } : {}), ci: true });
+    else if (x.session || x.person) out.set(Number(x.pid), { ...(x.session ? { session: x.session } : {}), ...(x.sandbox ? { sandbox: x.sandbox } : {}), ...(x.machine ? { machine: x.machine } : {}), ...(x.root ? { root: x.root } : {}), ...(x.person ? { person: x.person } : {}), ...(x.run ? { run: x.run } : {}), ...(x.mcp ? { mcp: x.mcp } : {}) });
   }
   return out;
 }
@@ -1374,7 +1446,7 @@ export function slotProcList(procs: Proc[], self: number, callers: number[] = []
 /** The player slots' context for `folders`, `check` and `remove-slot` (w2796): this host, live pids and the running processes' command lines. */
 export async function slotContext(o: { procs?: () => Promise<Proc[]>; self?: number; callers?: number[]; session?: string } = {}): Promise<SlotContext> {
   const platform: UnityPlatform = process.platform === 'win32' ? 'win32' : process.platform === 'linux' ? 'linux' : 'darwin';
-  const list = o.procs ?? workerCensus(platform, procsMailbox(slotsDir()));
+  const list = o.procs ?? workerCensus(platform, procsMailbox(slotsDir(), process.env.FF_SANDBOX_ID));
   const all = await list().catch(() => undefined);
   const procList = all && slotProcList(all, o.self ?? process.pid, o.callers ?? callerPids(process.env.FF_LEFTOVERS_CALLERS));
   const procs = procList?.map((p) => p.cmd);
@@ -1726,7 +1798,7 @@ export async function leftoversMain(argv: string[], e: NodeJS.ProcessEnv = proce
   const { realDeps } = await import('./unity.ts');
   const hands = realDeps(platform);
   // w5397: under the worker fence `ps` is refused, and the daemon reads for this worker.
-  const read = t.read ?? workerReaders(platform, procsMailbox(slotsDir(e)), undefined, undefined, whoAsks(e));
+  const read = t.read ?? workerReaders(platform, procsMailbox(slotsDir(e), e.FF_SANDBOX_ID), undefined, undefined, whoAsks(e));
   const send = t.signal ?? ((pid: number, sig: 'SIGTERM' | 'SIGKILL') => hands.kill(pid, sig));
   const wait = t.wait ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const tempRoot = sessionTempRoot(session, e);
@@ -1917,7 +1989,7 @@ export function installLeftoversShim(bin: string, node = process.execPath, nodeA
 }
 
 // Run when started directly (the ff-leftovers shim).
-if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(import.meta.filename)) {
+if (isMainModule(import.meta.filename)) {
   leftoversMain(process.argv.slice(2)).then(
     (code) => process.exit(code),
     (e) => {

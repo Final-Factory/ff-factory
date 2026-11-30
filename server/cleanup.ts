@@ -10,6 +10,7 @@ import { inNeverGames, installDrive, onInstallDrive } from './rootFence.ts';
 import { LIBRARY_CACHES, staleCacheEntries } from './cacheTrim.ts';
 import { renameAway } from './renameAway.ts';
 import { clearDeadMounts } from './deadMounts.ts';
+import { isLink } from './fsLink.ts';
 import { daemonTempDir, systemTempDir, systemTempEnv } from '../machine/daemonTemp.ts';
 
 export { DEFAULT_CLEANUP, type CleanupPolicy } from './config.ts';
@@ -155,10 +156,55 @@ export interface CleanupRun {
 // Windows paths ("C:/x", "\\\\server\\x") are judged as Windows paths and "/x" as POSIX paths on any OS (CI runs
 // on Linux and Windows).
 const P = (p: string) => (/^[a-zA-Z]:[\\/]|^\\\\/.test(p) ? path.win32 : p.startsWith('/') ? path.posix : path);
+const normOf = (p: string) => P(p).resolve(p).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+/**
+ * norm's answers for the absolute paths, which no working folder changes: a drive path, a POSIX path, and a UNC path
+ * with its server and share. w6508: a UNC path with no share (`\\`, `\\server`, `\\\x`) resolves against the working
+ * folder's drive, so it is worked out each time, as a relative one is. w6486: BEAST's daemon spent 13 s of one block in
+ * norm and within, called pairwise by planInstallLeftovers. Emptied when it grows past NORM_CACHE_MAX.
+ */
+const ABSOLUTE = /^[a-zA-Z]:[\\/]|^\\\\[^\\/]+[\\/]+[^\\/]|^\//;
+/** Whether norm keeps its answer for `p` (for the tests). */
+export const normKept = (p: string) => ABSOLUTE.test(p);
+const normCache = new Map<string, string>();
+const NORM_CACHE_MAX = 50_000;
 /** A path as compared: resolved, forward slashes, no trailing slash, lower case. */
-export const norm = (p: string) => P(p).resolve(p).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+export const norm = (p: string) => {
+  if (!ABSOLUTE.test(p)) return normOf(p);
+  let n = normCache.get(p);
+  if (n === undefined) {
+    if (normCache.size >= NORM_CACHE_MAX) normCache.clear();
+    normCache.set(p, (n = normOf(p)));
+  }
+  return n;
+};
 /** Whether `p` is `root` or inside it. */
-export const within = (p: string, root: string) => norm(p) === norm(root) || norm(p).startsWith(norm(root) + '/');
+export const within = (p: string, root: string) => {
+  const n = norm(p);
+  const r = norm(root);
+  return n === r || n.startsWith(r + '/');
+};
+
+/**
+ * Drops each key that is within another key still there, in the map's order: the keys
+ * `for (const p of [...m.keys()]) if ([...m.keys()].some((q) => q !== p && within(p, q))) m.delete(p)` drops (of two keys
+ * that name one path, the first), without comparing every pair (w6486).
+ */
+export function dropNested<T>(m: Map<string, T>): void {
+  const keys = [...m.keys()];
+  const normed = keys.map((k) => norm(k));
+  const alive = new Map<string, number>();
+  for (const n of normed) alive.set(n, (alive.get(n) ?? 0) + 1);
+  keys.forEach((k, i) => {
+    const n = normed[i];
+    let inside = alive.get(n)! > 1;
+    // within(p, q) for another q: q's form is p's cut at one of p's '/' (the empty form, a POSIX root's, included)
+    for (let at = n.indexOf('/'); !inside && at !== -1; at = n.indexOf('/', at + 1)) inside = (alive.get(n.slice(0, at)) ?? 0) > 0;
+    if (!inside) return;
+    m.delete(k);
+    alive.set(n, alive.get(n)! - 1);
+  });
+}
 const glob = (pattern: string) => new RegExp(`^${pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.')}$`, 'i');
 
 /** Folder names that mark what is never removed, wherever they are. */
@@ -352,7 +398,7 @@ export async function hasLocalWork(dir: string, timeoutMs = 15_000): Promise<boo
  * undefined when it holds none. Unknown counts as work. A stash counts (w1387): it is work set aside, and no remote has it.
  * A linked worktree's stashes are its main clone's (refs/stash is shared), so they keep the main clone, not the worktree.
  */
-export async function localWorkWhy(dir: string, timeoutMs = 15_000): Promise<string | undefined> {
+export async function localWorkWhy(dir: string, timeoutMs = 15_000, depth = 0): Promise<string | undefined> {
   const git = (...a: string[]) =>
     new Promise<string>((resolve, reject) =>
       // --no-optional-locks: status must not rewrite .git/index, or the clone looks touched and never ages out.
@@ -375,6 +421,7 @@ export async function localWorkWhy(dir: string, timeoutMs = 15_000): Promise<str
       const stashes = await git('stash', 'list');
       if (stashes) work.push(n(stashes.split('\n').length, 'stash', 'stashes'));
     }
+    work.push(...(await submoduleWorkWhy(dir, localWorkWhy, timeoutMs, depth, false)));
     return work.length ? work.join(', ') : undefined;
   } catch (e) {
     return `its git state could not be read (${String((e as Error).message ?? e).split('\n')[0]!.slice(0, 120)})`;
@@ -388,7 +435,7 @@ export async function localWorkWhy(dir: string, timeoutMs = 15_000): Promise<str
  * that cannot read the clone counts as no work either (a dozen red/green checkout copies on LothDesktop were kept forever
  * as "its git state could not be read"); only a count git gives keeps it.
  */
-export async function unpushedWorkWhy(dir: string, timeoutMs = 15_000): Promise<string | undefined> {
+export async function unpushedWorkWhy(dir: string, timeoutMs = 15_000, depth = 0): Promise<string | undefined> {
   const git = (...a: string[]) =>
     new Promise<string>((resolve, reject) =>
       gitExecFile(['--no-optional-locks', '-C', dir, ...a], { encoding: 'utf8', timeout: timeoutMs, windowsHide: true, maxBuffer: 64 * 1024 * 1024 }, (e, out) => (e ? reject(e) : resolve(String(out).trim()))),
@@ -411,7 +458,142 @@ export async function unpushedWorkWhy(dir: string, timeoutMs = 15_000): Promise<
   } catch {
     // as above
   }
+  try {
+    work.push(...(await submoduleWorkWhy(dir, unpushedWorkWhy, timeoutMs, depth, true)));
+  } catch {
+    // as above
+  }
   return work.length ? work.join(', ') : undefined;
+}
+
+/** How deep submoduleWorkWhy follows submodules of submodules. */
+const SUBMODULE_DEPTH = 4;
+
+/**
+ * The work a clone's submodules hold, one entry per submodule with any (w6630). The fence runs every scanned git call with
+ * SUBMODULE_GIT_CONFIG (safeGit.ts), so the superproject's `status` no longer shows a submodule's uncommitted or untracked
+ * changes, and its `rev-list --not --remotes` and `stash list` never showed a submodule's commits or stashes (w6648). So each
+ * submodule is checked as its own repository, through the fence, which then scans that submodule's own config:
+ * - each populated gitlink in the index (`ls-files -s`, mode 160000) with `which` (localWorkWhy or unpushedWorkWhy), whose
+ *   own submodules are checked in turn;
+ * - each git folder under the common git folder's `modules`, this checkout's own git folder's, and (from a main clone) each
+ *   linked worktree's, that no populated gitlink uses (a deinit'ed submodule keeps its commits and stashes there, with no
+ *   working tree), for commits on no remote and stashes;
+ * - with `untracked` (unpushedWorkWhy, which counts no uncommitted change), each untracked folder holding a clone, up to
+ *   REPOS_IN_DEPTH levels down (localWorkWhy counts such a folder as an uncommitted change already).
+ * Found without `git submodule`, which the fence refuses. A part that cannot be read counts as work for localWorkWhy and as
+ * none for unpushedWorkWhy (`untracked`), as each counts its own clone; it never hides what the other parts found. For
+ * localWorkWhy that takes in (w6691) a git folder whose HEAD git cannot count, a folder under `modules` that cannot be listed
+ * or lies more than 8 folders down, and submodules more than SUBMODULE_DEPTH levels down.
+ */
+async function submoduleWorkWhy(dir: string, which: (d: string, timeoutMs: number, depth: number) => Promise<string | undefined>, timeoutMs: number, depth: number, untracked: boolean): Promise<string[]> {
+  const run = (loc: string[], ...a: string[]) =>
+    new Promise<string>((resolve, reject) =>
+      gitExecFile(['--no-optional-locks', ...loc, ...a], { encoding: 'utf8', timeout: timeoutMs, windowsHide: true, maxBuffer: 256 * 1024 * 1024 }, (e, out) => (e ? reject(e) : resolve(String(out)))),
+    );
+  if (depth >= SUBMODULE_DEPTH) {
+    if (untracked) return [];
+    // Not followed further: what a submodule this deep holds is unknown, which counts as work (w6691).
+    const links = await run(['-C', dir], 'ls-files', '-s', '-z').catch(() => '160000 ');
+    return links.split('\0').some((e) => e.startsWith('160000 ')) ? [`its submodules more than ${SUBMODULE_DEPTH} levels down were not checked`] : [];
+  }
+  const same = (a: string, b: string) => (process.platform === 'win32' ? path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase() : path.resolve(a) === path.resolve(b));
+  const work: string[] = [];
+  const part = async (what: string, f: () => Promise<void>) => {
+    try {
+      await f();
+    } catch (e) {
+      if (!untracked) work.push(`${what}: its git state could not be read (${String((e as Error).message ?? e).split('\n')[0]!.slice(0, 120)})`);
+    }
+  };
+  const used: string[] = [];
+  await part('its submodules', async () => {
+    for (const e of (await run(['-C', dir], 'ls-files', '-s', '-z')).split('\0')) {
+      if (!e.startsWith('160000 ')) continue;
+      const sub = path.join(dir, e.slice(e.indexOf('\t') + 1));
+      const dotGit = path.join(sub, '.git');
+      const st = fs.statSync(dotGit, { throwIfNoEntry: false });
+      if (!st) continue;
+      used.push(st.isFile() ? path.resolve(sub, /^gitdir:\s*(.+?)\s*$/m.exec(fs.readFileSync(dotGit, 'utf8'))?.[1] ?? '.git') : dotGit);
+      const why = await which(sub, timeoutMs, depth + 1);
+      if (why) work.push(`submodule ${path.relative(dir, sub).replace(/\\/g, '/')}: ${why}`);
+    }
+  });
+  let common = '';
+  let gitDir = '';
+  await part('its git folder', async () => {
+    [gitDir = '', common = ''] = (await run(['-C', dir], 'rev-parse', '--path-format=absolute', '--git-dir', '--git-common-dir')).trim().split('\n');
+  });
+  const gitDirs: string[] = [];
+  const unread: string[] = [];
+  const findGitDirs = (d: string, level: number) => {
+    if (level > 8) {
+      unread.push(`${path.relative(dir, d).replace(/\\/g, '/')} (more than 8 folders down)`);
+      return;
+    }
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(d, { withFileTypes: true });
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') unread.push(`${path.relative(dir, d).replace(/\\/g, '/')} (${(e as NodeJS.ErrnoException).code ?? 'unreadable'})`);
+      return;
+    }
+    for (const x of entries) {
+      if (!x.isDirectory()) continue;
+      const p = path.join(d, x.name);
+      if (fs.existsSync(path.join(p, 'HEAD')) && fs.existsSync(path.join(p, 'objects'))) {
+        // A populated submodule's own submodules are checked through it (`which` above).
+        if (!used.some((u) => same(u, p))) {
+          gitDirs.push(p);
+          findGitDirs(path.join(p, 'modules'), level + 1);
+        }
+      } else findGitDirs(p, level + 1);
+    }
+  };
+  // A linked worktree keeps the submodules it checked out in its own git folder (`<common>/worktrees/<name>/modules`), which
+  // goes with the main clone (w6691: a deinit'ed submodule's commits there were missed).
+  const roots = new Set<string>();
+  if (common) roots.add(path.join(common, 'modules'));
+  if (gitDir) roots.add(path.join(gitDir, 'modules'));
+  if (common && gitDir && same(common, gitDir)) {
+    let wts: string[] = [];
+    try {
+      wts = fs.readdirSync(path.join(common, 'worktrees'));
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') unread.push(`its worktrees' git folders (${(e as NodeJS.ErrnoException).code ?? 'unreadable'})`);
+    }
+    for (const w of wts) roots.add(path.join(common, 'worktrees', w, 'modules'));
+  }
+  for (const r of roots) findGitDirs(r, 0);
+  if (unread.length && !untracked) work.push(`submodule git folders could not be read: ${unread.join(', ')}`);
+  for (const gd of gitDirs) {
+    const name = `submodule git folder ${path.relative(dir, gd).replace(/\\/g, '/')}`;
+    await part(name, async () => {
+      const n: string[] = [];
+      const ahead = Number((await run(['--git-dir', gd], 'rev-list', '--count', 'HEAD', '--not', '--remotes').catch((e) => {
+        // A git folder whose HEAD has no commit yet fails here; unpushedWorkWhy counts that as none, localWorkWhy as unknown.
+        if (untracked) return '0';
+        throw e;
+      })).trim());
+      if (ahead > 0) n.push(`${ahead} ${ahead === 1 ? 'commit' : 'commits'} on no remote`);
+      // `stash list` would look for the submodule's working tree (core.worktree), which a deinit'ed one lacks; log does not.
+      const stash = (await run(['--git-dir', gd], 'for-each-ref', '--format=%(refname)', 'refs/stash')).trim();
+      const stashes = stash ? (await run(['--git-dir', gd], 'log', '-g', '--format=%H', 'refs/stash')).trim().split('\n').length : 0;
+      if (stashes) n.push(`${stashes} ${stashes === 1 ? 'stash' : 'stashes'}`);
+      if (n.length) work.push(`${name}: ${n.join(', ')}`);
+    });
+  }
+  if (untracked)
+    await part('its untracked clones', async () => {
+      for (const u of (await run(['-C', dir], 'ls-files', '-o', '--directory', '--exclude-standard', '-z')).split('\0')) {
+        if (!u.endsWith('/')) continue;
+        for (const repo of await reposIn(path.join(dir, u))) {
+          const why = await which(repo, timeoutMs, depth + 1);
+          if (why) work.push(`clone ${path.relative(dir, repo).replace(/\\/g, '/')}: ${why}`);
+        }
+      }
+    });
+  return work;
 }
 
 /**
@@ -625,6 +807,14 @@ export async function touchedSince(p: string, cutoffMs: number, budget = 200_000
 }
 
 /**
+ * A folder's entries, less its links: a walk never goes through one into what it leads to. Their own folder entry says so:
+ * lstat calls a junction a Low-integrity process made (each BEAST worker's) a plain folder (w5915, measured).
+ */
+async function childrenNotLinks(dir: string): Promise<string[]> {
+  return (await fs.promises.readdir(dir, { withFileTypes: true })).filter((d) => !d.isSymbolicLink()).map((d) => path.join(dir, d.name));
+}
+
+/**
  * touchedSince with its reason: 'changed' (something changed after the cutoff, or is unreadable), 'too-big' (more than
  * `budget` entries and none of those changed: unknown), or undefined (nothing changed). w1575: a stopped session's folder of
  * 12 game clones (about 630,000 entries, 139 GB on beast) answered "changed recently" this way and was kept, unlisted, for good.
@@ -644,7 +834,7 @@ export async function touchedWhy(p: string, cutoffMs: number, budget = 200_000):
     if (++seen > budget) return 'too-big';
     if (!st.isDirectory()) continue;
     try {
-      for (const n of await fs.promises.readdir(cur)) stack.push(path.join(cur, n));
+      for (const n of await childrenNotLinks(cur)) stack.push(n);
     } catch {
       return 'changed'; // unreadable inside: not ours to judge
     }
@@ -665,7 +855,7 @@ export async function sizeOf(p: string, budget = 2_000_000, links?: Set<string>)
     const cur = stack.pop()!;
     try {
       const st = await fs.promises.lstat(cur);
-      if (st.isDirectory()) for (const n of await fs.promises.readdir(cur)) stack.push(path.join(cur, n));
+      if (st.isDirectory()) for (const n of await childrenNotLinks(cur)) stack.push(n);
       else if (links && st.nlink > 1) {
         const big = await fs.promises.lstat(cur, { bigint: true });
         const key = `${big.dev}:${big.ino}`;
@@ -711,7 +901,7 @@ export async function freeableBytes(roots: string[], o: { inTotal?: boolean[]; b
       try {
         const st = await fs.promises.lstat(cur, { bigint: true });
         if (st.isDirectory()) {
-          for (const n of await fs.promises.readdir(cur)) stack.push(path.join(cur, n));
+          for (const n of await childrenNotLinks(cur)) stack.push(n);
           continue;
         }
         const size = Number(st.size);
@@ -819,7 +1009,7 @@ export async function staleUnityLibraries(roots: string[], minDays: number, now 
     const lib = path.join(dir, 'Library');
     if (fs.existsSync(path.join(dir, 'ProjectSettings', 'ProjectVersion.txt'))) {
       const st = await fs.promises.lstat(lib).catch(() => undefined);
-      if (!st?.isDirectory() || fs.existsSync(path.join(dir, 'Temp', 'UnityLockfile'))) return;
+      if (!st?.isDirectory() || isLink(lib) || fs.existsSync(path.join(dir, 'Temp', 'UnityLockfile'))) return;
       let newest = Math.max(st.mtimeMs, await mtime(path.join(dir, 'Temp')), await mtime(path.join(dir, 'Logs')), await mtime(path.join(dir, 'UserSettings')));
       for (const n of await fs.promises.readdir(lib).catch(() => [] as string[])) newest = Math.max(newest, await mtime(path.join(lib, n)));
       const days = Math.floor((now - newest) / 86_400_000);
@@ -984,11 +1174,42 @@ export async function runCleanup(items: CleanupItem[], guard: CleanupGuard, busy
   return out;
 }
 
+/** The removals in flight in this process, by normalized path (w6166). */
+const removing = new Map<string, Promise<boolean>>();
+const removalKey = (p: string) => (process.platform === 'win32' ? path.resolve(p).toLowerCase() : path.resolve(p));
+const atOrInside = (p: string, dir: string) => p === dir || p.startsWith(dir.endsWith(path.sep) ? dir : dir + path.sep);
+
 /**
  * Measure `it.path`, rename it to `<name>.ffclean-<n>` (renameAway: one suffix at most) and delete that, adding the outcome to `out`. The rename
  * fails on Windows while a file inside is open, so an entry in use is skipped whole. Returns whether it went.
+ *
+ * One removal of a path at a time in this process (w6166): on Windows, two fs.promises.rename calls of one directory at the same
+ * moment both return ok (measured on BEAST, w6161: 10 of 10 trials), so the w6044 alone step and a pass's later step removing one
+ * released ffu target at once both counted it removed, with its full bytes. A removal of a path that is, or is inside, one in
+ * flight waits for that one and counts nothing (neither removed nor failed); a removal of a folder that holds one in flight waits
+ * for it first. The check and the claim are one synchronous step, so a third removal at the same moment sees the first.
  */
 export async function removeRenamed(it: CleanupItem, out: CleanupRun): Promise<boolean> {
+  const key = removalKey(it.path);
+  for (const [k, p] of removing) {
+    if (!atOrInside(key, k)) continue;
+    await p.catch(() => false);
+    return true;
+  }
+  const below = [...removing].filter(([k]) => atOrInside(k, key)).map(([, p]) => p);
+  const run = (async () => {
+    await Promise.allSettled(below);
+    return removeRenamedNow(it, out);
+  })();
+  removing.set(key, run);
+  try {
+    return await run;
+  } finally {
+    if (removing.get(key) === run) removing.delete(key);
+  }
+}
+
+async function removeRenamedNow(it: CleanupItem, out: CleanupRun): Promise<boolean> {
   if (it.members) return removeMembers(it, out);
   // A dead FUSE mount inside comes off first (EBUSY otherwise); a live one refuses the entry whole (w5276).
   const mounts = await clearDeadMounts(it.path);
@@ -1383,6 +1604,13 @@ export interface CleanupRunnerDeps {
   started?(trigger: CleanupSummary['trigger'], low: boolean): void;
   /** The words for a pass this start found cut off (describeCutOff), said once at construction. */
   cutOff?(text: string, m: PassMarker): void;
+  /**
+   * The released ffu slots' first step alone, at low (w6044 stage 3): run when a low trigger (a low-space tick, an asked or a
+   * critical pass) meets a pass in flight that is not low. That pass's own first step ran at its start with the 7-day idle
+   * rule, and it runs on for an hour or more (BEAST, 2026-11-26: hourly passes of 59 to 72 min back to back, so a low tick
+   * and six asked passes were all dropped, while free space can swing 40 GB in minutes). `trigger` says which. Absent: none.
+   */
+  firstAlone?(trigger: CleanupSummary['trigger']): Promise<unknown>;
 }
 
 /** When to run a pass, and what to say about it. Shared by the host guard and the machine daemons. */
@@ -1392,6 +1620,15 @@ export class CleanupRunner {
   private lastStaleAt: number;
   private noticeAt = 0;
   private running = false;
+  /** The pass in flight is low (its first step took the released ffu slot targets at low already). */
+  private runningLow = false;
+  /** The last firstAlone, and whether one is in flight (w6044): at most one per LOW_PASS_MINUTES from a tick. */
+  private aloneAt = 0;
+  private aloneRunning = false;
+  /** The first step alone in flight, which a new pass waits for before its own first step (w6142 review). */
+  private aloneDone: Promise<void> | undefined;
+  /** The pass in flight has decided whether it is low: before that, nothing runs alone beside it (w6142 review). */
+  private lowDecided = false;
   /** What deferred the last due pass, while it still does (said once). */
   private heldBy?: string;
   last?: CleanupSummary;
@@ -1448,8 +1685,16 @@ export class CleanupRunner {
   }
 
   /** The periodic look (the host guard's tick, the daemon's timer). */
+  /** A pass is running now (w6290: the busy ffu slots' re-check waits for it). */
+  get inPass() {
+    return this.running;
+  }
+
   async tick(): Promise<CleanupSummary | undefined> {
-    if (this.running) return undefined;
+    if (this.running) {
+      await this.midPassLow();
+      return undefined;
+    }
     const v = await this.volumes();
     const trigger = this.due(v.free, undefined, this.d.fitSoftToVolume ? v.total : undefined);
     if (!trigger) return undefined;
@@ -1471,14 +1716,23 @@ export class CleanupRunner {
    * included, remove nothing; its summary is returned and logged, and not reported as the last pass.
    */
   async run(trigger: CleanupSummary['trigger'], opts: { dryRun?: boolean } = {}): Promise<CleanupSummary | undefined> {
-    if (this.running) return undefined;
+    if (this.running) {
+      // w6044: an asked or critical pass that meets a pass in flight that is not low still has the released targets taken.
+      if (!opts.dryRun && (trigger === 'asked' || trigger === 'critical')) await this.alone(trigger);
+      return undefined;
+    }
     this.running = true;
+    this.lowDecided = false;
     try {
+      // w6142 review: a first step alone still in flight ends before this pass plans its own.
+      if (this.aloneDone) await this.aloneDone;
       const s = this.d.settings();
       const dryRun = !!opts.dryRun;
       const first = await this.volumes();
       const before = first.free;
       const low = trigger === 'critical' || trigger === 'asked' || (before !== undefined && before < softFreeBytes(s.softFreeGB, this.d.fitSoftToVolume ? first.total : undefined));
+      if (!dryRun) this.runningLow = low;
+      this.lowDecided = true;
       const st = s.staleOutput;
       const withStale = !!st && st.mode !== 'off' && (dryRun || low || staleDue(this.now(), this.lastStaleAt, st.everyHours, this.d.localHour?.(this.now())));
       if (!dryRun) {
@@ -1489,7 +1743,7 @@ export class CleanupRunner {
         }
       }
       const critical = trigger === 'critical' || (before !== undefined && s.criticalFreeGB !== undefined && before < s.criticalFreeGB * GB);
-      const t0 = Date.now();
+      const t0 = this.now();
       const startedAt = this.now();
       if (!dryRun) {
         this.d.started?.(trigger, low);
@@ -1503,9 +1757,9 @@ export class CleanupRunner {
       // No report-only quick plan first any more (w5795): on LothDesktop it took 21 min of a low pass before anything was
       // removed, and no pass that ran it ever finished to report it. Each step of the pass removes its own plan at once.
       const r = await this.d.pass(low, { stale: withStale, dryRun, ...(critical ? { critical } : {}), ...(step ? { step } : {}) });
-      const passMs = Date.now() - t0;
+      const passMs = this.now() - t0;
       const vols = await this.volumes();
-      const after = vols.free;
+      let after = vols.free;
       const soft = softFreeBytes(s.softFreeGB, this.d.fitSoftToVolume ? vols.total : undefined);
       const belowSoft = after !== undefined && after < soft;
       const summary: CleanupSummary = {
@@ -1528,6 +1782,8 @@ export class CleanupRunner {
         ...(r.media ? { media: r.media } : {}),
         ...(r.phasesMs ? { phasesMs: r.phasesMs } : {}),
         passMs,
+        freeReadAt: new Date(this.now()).toISOString(),
+        ...(s.everyMinutes > 0 && passMs > s.everyMinutes * 60_000 ? { overranMinutes: s.everyMinutes } : {}),
       };
       if (dryRun) {
         this.d.log({ ...summary, freeBeforeBytes: before, plannedAll: r.planned, listedAll: r.listed, heldAll: r.held });
@@ -1536,11 +1792,24 @@ export class CleanupRunner {
       const stale = await this.d.stale?.().catch(() => []);
       if (stale?.length) summary.staleLibraries = stale.sort((a, b) => b.days - a.days).slice(0, 10);
       let notice: string | undefined;
-      if (!belowSoft) this.noticeAt = 0;
+      // w6551: free space is read again when the pass ends, after the slow steps (stale scan, consumers), so a pass of
+      // 52 min never reports the figure it started with.
+      const reread = async () => {
+        const again = await this.volumes();
+        if (again.free === undefined) return;
+        summary.freeBytes = again.free;
+        summary.belowSoft = again.free < softFreeBytes(s.softFreeGB, this.d.fitSoftToVolume ? again.total : undefined);
+        summary.freeReadAt = new Date(this.now()).toISOString();
+      };
+      await reread();
+      if (!summary.belowSoft) this.noticeAt = 0;
       else if (!this.noticeAt || this.now() - this.noticeAt > NOTICE_REPEAT_HOURS * 3_600_000) {
-        this.noticeAt = this.now();
         summary.consumers = await this.d.consumers().catch(() => []);
-        notice = describeShortfall(summary);
+        await reread(); // the consumer scan can be slow too
+        if (summary.belowSoft) {
+          this.noticeAt = this.now();
+          notice = describeShortfall(summary);
+        } else this.noticeAt = 0;
       }
       this.d.log({ ...summary, freeBeforeBytes: before, removedAll: r.removed, failedAll: r.failed.slice(0, 50), plannedAll: r.planned, listedAll: r.listed, heldAll: r.held });
       this.last = summary;
@@ -1549,7 +1818,39 @@ export class CleanupRunner {
     } finally {
       if (!opts.dryRun) this.d.marker?.clear();
       this.running = false;
+      this.runningLow = false;
+      this.lowDecided = false;
     }
+  }
+
+  /** A tick during a pass (w6044): below the soft threshold, a non-low pass in flight, no hold: the first step alone. */
+  private async midPassLow() {
+    if (!this.d.firstAlone || !this.lowDecided || this.runningLow || this.aloneRunning) return;
+    if (this.now() - this.aloneAt < LOW_PASS_MINUTES * 60_000) return;
+    const v = await this.volumes();
+    const s = this.d.settings();
+    if (v.free === undefined || v.free >= softFreeBytes(s.softFreeGB, this.d.fitSoftToVolume ? v.total : undefined)) return;
+    const floor = this.d.holdFloorGB?.();
+    if (this.d.hold?.() && !(floor !== undefined && v.free < floor * GB)) return;
+    await this.alone('low-space');
+  }
+
+  private async alone(trigger: CleanupSummary['trigger']) {
+    if (!this.d.firstAlone || !this.lowDecided || this.runningLow || this.aloneRunning) return;
+    this.aloneRunning = true;
+    this.aloneAt = this.now();
+    const done = (async () => {
+      try {
+        await this.d.firstAlone!(trigger);
+      } catch {
+        // its own log line says it; the pass in flight goes on
+      } finally {
+        this.aloneRunning = false;
+        this.aloneDone = undefined;
+      }
+    })();
+    this.aloneDone = done;
+    await done;
   }
 }
 
@@ -1558,6 +1859,8 @@ const gb = (b: number) => `${(b / GB).toFixed(1)} GB`;
 /** The notice text: what the pass freed, how far below the soft threshold it still is, and what holds the space. */
 export function describeShortfall(s: CleanupSummary): string {
   const free = s.freeBytes === undefined ? '?' : gb(s.freeBytes);
+  const readAt = s.freeReadAt ? ` (read at ${s.freeReadAt.slice(11, 19)}Z, when the pass ended)` : '';
+  const overran = s.overranMinutes !== undefined && s.passMs !== undefined ? ` This pass ran ${(s.passMs / 60_000).toFixed(1)} min, longer than its ${s.overranMinutes} min interval.` : '';
   const root = s.root;
   const tag = (p: string) => (root ? (strictlyWithin(p, root) ? ' [inside the install folder]' : ' [outside it: measure only]') : '');
   // On Windows nothing off the install drive is named (w1755): a C: folder in the notice is a worker's cue to measure it.
@@ -1570,7 +1873,7 @@ export function describeShortfall(s: CleanupSummary): string {
     : installDrive(root)
       ? ` Clean-up work on this computer deletes only inside its worker install folder ${root} (w896), and on Windows it reads, measures and deletes only on the install drive ${root.slice(0, 2).toUpperCase()}, never on C: (lothsahn, 2026-10-22, w1755: "Fix the instructions for Windows boxes to only look at v:"): nothing on C: is measured or named here, and a worker never looks there; it reports what it freed in the folder and what is still short.`
       : ` Clean-up work on this computer deletes only inside its worker install folder ${root} (w896). What is outside it (the home folder, AppData, system temp, caches, the game's data folder) a worker only measures and reports, with sizes, and it lists any setting or script that makes FF Factory write there so it can be moved inside the folder; it deletes nothing outside, whatever the sizes below suggest.`;
-  return `Clean-up freed ${gb(s.freedBytes ?? 0)} (${s.removed} item(s)) but only ${free} is free on disk, below the soft threshold of ${s.softFreeGB} GB. What is left is not on the clean-up's lists: file clean-up work for a worker on that computer to remove FF Factory's own leftovers among it and report what it freed; never ask its owner to free space (w626).${rule}${biggest}${staleLine(s)}`;
+  return `Clean-up freed ${gb(s.freedBytes ?? 0)} (${s.removed} item(s)) but only ${free} is free on disk${readAt}, below the soft threshold of ${s.softFreeGB} GB. What is left is not on the clean-up's lists: file clean-up work for a worker on that computer to remove FF Factory's own leftovers among it and report what it freed; never ask its owner to free space (w626).${overran}${rule}${biggest}${staleLine(s)}`;
 }
 
 /** The stale Unity Libraries, as a sentence (empty without any). */

@@ -70,7 +70,17 @@ ffu-slot sweep                               # free every slot a worker may take
 eval "$(ffu-slot take --branch other-branch)" # a second checkout: its own slot and target beside the first (w5885)
 eval "$(ffu-slot where --branch my-branch)"  # back to the slot on my-branch; plain `where` gives the one used last
 ffu-slot release --branch other-branch       # give one back; plain `release` gives back every slot of yours with no work
+ffu-slot release --slot slot2                # give back slot2 only
+ffu-slot release --help                      # the usage; changes nothing (any subcommand, --help or -h)
 ```
+
+**Help and unknown flags change nothing** (w6977). `--help` or `-h` with any subcommand prints the usage on stderr and exits
+0 before any state is read. A flag a subcommand does not take, a word where none is taken (`release slot2`), a value flag
+with no value or a flag given twice exits 2, says why, and changes nothing. Before w6977 every unknown word was ignored, so
+`ffu-slot release --help` on BEAST ran as a plain `release` and gave back both of a worker's slots (w6868). A plain
+`release` that gives back more than one slot says so: `released slot1, slot2 (every slot you held; --slot <id> gives back
+one)`. The tests (`machine/ffuSlotArgs.test.ts`) run on Linux (ci.yml), on Windows through the sh and .cmd shims
+(windows.yml) and on macOS (worker-update.yml).
 
 **One slot per branch** (w5885, lothsahn's note of 2026-11-26: "A worker with two checkouts may lease a second ffu slot,
 one slot per checkout and per branch, when one is free. The worker's own hold never counts as 'another worker's'"). w5475's
@@ -134,11 +144,61 @@ request CI took 123 min at the median and 190 min at p90 (measured, 92 runs, `gh
 slot last on its branch is picked first. The 2 h is a guess, long beside the ffu loop's slowest step (a cold workspace
 build, 221 to 366 s), so only a worker that moved on to other work loses its slot.
 
+**Who frees a stale slot (w6484).** Until w6484 only the next `take` or a hand-run `ffu-slot sweep` freed one: the rule
+above judged a slot free, but nothing acted on it while no worker needed a slot. So stale holds stayed "held" on the page
+for hours (BEAST slot3 for 5 h on 2026-11-26, w6179; BEAST slot3 and slot4 and m5 slot1 on 2026-11-27, 4 to 16 h), and a
+person filed a request each time to free them by hand. Now the daemon acts on its own slot report (`ffu-slot list --json`,
+every 2 min, `FFU_REPORT_MS`): when it names a stale slot, the stale-output setting `ffuSlotSweep`
+(`machines.cleanup.staleOutput.ffuSlotSweep`) says what happens (`machine/ffuSlotAutoSweep.ts`):
+
+- `on` is the default since the enforce step (w6484, after the warn-only #1500; lothsahn: "Turn it on everywhere: free
+  stale slots by themselves."). The portal's `machines.cleanup.staleOutput.ffuSlotSweep` set to `warn` or `off` takes it
+  back on every machine at its next settings push, with nobody at the machine.
+- `warn`: daemon.log says `ffu slots: auto sweep (warn-only, ffuSlotSweep warn): would free
+  <slot> on <branch>: <why>`, once per slot and holder; nothing is freed.
+- `on`: the daemon runs `ffu-slot sweep` as its own process (`runFfuSlotSweep`, no session), the same rule, lock and rescue
+  as a worker's sweep, and logs each line it printed as `ffu slots: auto sweep: ...`. A failure is one log line
+  (`auto sweep failed: ...`) and never stops the daemon. It is not killed on a timer: killed inside the lock it would leave
+  the lock held for 15 min and its git running in the checkout; its lock wait (10 min) and each git call (20 min) end it.
+
+Both modes act only on a holder that no longer runs (`holderIs` stopped or gone; a sessionless sweep skips running
+holders). A running holder's stale slot (on no open request, or idle past 2 h) is left to the next `take`, which frees it
+and hands it over in one locked step: freed with no take behind it, the holder would go on writing in a released slot, and
+the next take's reset would drop that work with nothing to rescue (w6495's review of #1500, reproduced by a test).
+- `off`: nothing.
+
+A slot a sweep freed remembers its holder (`freedFrom` in slots.json). If that holder resumes (after waiting on CI, say)
+and writes in its old checkout, the slot's verdict becomes "released; ... saved on a rescue branch first", and the next take
+saves that work under the holder's name (and tells it) before it resets the checkout (w6510's review of #1500).
+
+The portal sets it, so turning it back off needs nobody at the machine. `ffu-slot sweep` no longer needs FF_SESSION_ID
+(the daemon's sweep has none; it holds no slot, so every holder is another's).
+
 **Its holder's work is saved first, never dropped** (`rescueWork`). Before a taken slot's checkout is reset, its
 uncommitted changes are committed and its tip is kept as branch `rescue/ffu-slot/<slot>-<holder>-<sha8>` in the shared
 clone (a local branch, which `fetch --prune` never drops), then pushed to origin (ffu's CI runs on pushes to `main` and
-tags only, so the push starts nothing). If the commit fails, the take fails and the checkout stays as it was. A failed
-push leaves the branch in the shared clone. `slots.json` lists each rescue for a fortnight (`ffu-slot list`), and the
+tags only, so the push starts nothing). If the commit fails, the take fails and the checkout stays as it was.
+
+The rescue's git and the take's reset, clean and checkout run pinned to the slot's own folders (w7089,
+`server/checkoutPin.ts`, shared with saveWork): `GIT_WORK_TREE` always, and `GIT_DIR`/`GIT_COMMON_DIR` when the slot's `.git`
+is a worktree entry of `ffu-sandboxes/repo` naming it back. Before w7089 a holder that set `core.worktree` (or pointed its
+`.git` file at a git folder of its own) had the rescue commit, and the next take's `clean -fdq` act on, a folder of the
+holder's choosing (measured on BEAST, `server/checkoutPin.test.ts`). A layout the pin does not know, or a link inside the git
+folder where git writes (a junction at `logs/refs/heads`), is only said for now (`ffu-slot: <slot>: w7089 warn: ...`), and the
+rescue goes on as before with the work tree pinned; refusing it is a separate change.
+
+The rescue commit is made as a GitHub noreply address (w6803, `rescueIdentity`): the run's own command-scope identity
+when it is one (a worker's take carries FF Factory's public identity), else `FF Factory ffu-slot rescue
+<ffu-slot-rescue@users.noreply.github.com>`, passed as `-c user.name/user.email` on that commit only, never by changing a
+machine's gitconfig. Before w6803 the daemon's sweep committed as the machine's own identity, and on m5 that is a private
+address: GitHub refused the push with GH007 (2026-11-28 03:08Z) and the work stayed in the shared clone only. A failed
+push leaves the branch in the shared clone, prints `ffu-slot: rescue push failed: ...` (the daemon logs it as `ffu slots:
+auto sweep failed: rescue push of ...`), and is tried again by every sweep `RESCUE_RETRY_MS` (30 min) apart until it is on
+origin: the slot report's `unpushedRescues` makes the daemon run a sweep for it even when no slot is stale. A push GitHub
+refuses for an email (GH007) on a rescue commit of FF Factory's own (subject `ffu-slot rescue:`) makes that one commit again
+as the noreply identity, same tree and parent, on `<branch>-noreply`, and pushes that; the original branch stays local and
+anyone's own commits are never rewritten. An unpushed rescue stays listed past the fortnight. `slots.json` lists each
+rescue for a fortnight (`ffu-slot list`), and the
 holder is told once, on its next `take`: `your slot slot1 went to another worker ...; your work there is on branch ...`.
 A worker that may lose its slot runs `eval "$(ffu-slot take --branch <b>)"` again at the start of each command rather
 than `cd` into a slot path it remembers: `take` keeps the slot it holds, or gives it another.
@@ -194,7 +254,7 @@ and in `list_sandboxes` and `list_machines` (`server/ffuSlotsView.ts`): for each
 when the portal knows the session), whether it runs, stopped or is gone, its branch and commit, since when it is held and
 when it was last used, its target's size, and whether the hold is **stale**. Stale is `ffu-slot list`'s own judgement: a
 held slot `slotFree` calls free (its holder is gone with its work pushed, or stopped or waiting past `FFU_SLOT_WAIT_GRACE_MS`, or idle
-past `FFU_SLOT_IDLE_MS`, w5885); the next `take` frees it by itself, so the page has no action.
+past `FFU_SLOT_IDLE_MS`, w5885); the next `take`, or the daemon's auto sweep with `ffuSlotSweep` on (w6484), frees it, so the page has no action.
 
 - The daemon runs `ffu-slot list --json` (`slotsReport`) in a child process every 2 minutes (`FFU_REPORT_MS`,
   `readFfuSlotsReport`), so the `git rev-parse` and `git status` in each checkout never block it, and sends the result in its
@@ -210,9 +270,26 @@ clone. Nothing goes while cargo builds in the target, as `cargoTargetBusy` judge
 names the target or runs in the checkout's process tree. A write within the settle time (15 min) in its top three levels
 stops only the incremental trim and the whole removals: the stale-unit sweep still runs and spares every unit written
 within the settle time (w4258: four slots in steady use, 71 GB on LothDesktop, were each written every few minutes, and a
-pass on 2026-11-15 freed nothing). A target kept whole over the cap is named in every pass's kept list. A program that only runs from the target (a long test binary from `debug/deps`, with the
-`cargo test` and the shell that started it) no longer keeps it whole (w4258): `cargoTargetRunners` finds those, and the
-sweep spares the units they run. Otherwise:
+pass on 2026-11-15 freed nothing). A target kept whole over the cap is named in every pass's kept list.
+
+**Anything running from the slot keeps its whole target (w6240).** No sweep, no trim and no whole removal while a process
+runs from the slot, as `runsFromDir` (`server/installLeftovers.ts`) judges it: a command line naming the target or the slot
+(its checkout included), an executable inside the target, or a working folder inside the slot. The executables and working
+folders come from `server/procPlaces.ts`: `/proc/<pid>/exe` and `cwd` on Linux, `lsof -d cwd,txt` on macOS, Win32_Process
+`ExecutablePath` on Windows (which gives no working folder, so there the executable and the command line stand for it). A
+process list or places that cannot be read keep the target, and `ffuSlotBusyNow` checks the same again right before each
+removal, sweeps included. Why: on biscuit, 2026-11-27T00:23:32Z, the sweep took 12.0 GB of slot4's 35.0 GB target at the
+15 min window, 62 of the 257 test binaries among it (`deps/redteam_race-b158fae8531a6a53`, `deps/alarms-bdd02d47710ae4cf`),
+while its holder ran `python3 tools/run_tests_parallel.py` over them in the checkout; the run died with FileNotFoundError.
+The runner's argv named neither the target nor the checkout, so w4258's `cargoTargetRunners` (a command line naming the
+target), which let the sweep run beside a long test binary, did not see it.
+
+**The latest build's executables are roots (w6240).** `cargo test --no-run` rewrites only the units that changed: a test
+binary whose crate did not change keeps its old time and its old fingerprint, so a window measured from the newest build
+(15 min over the cap) left it unreached. The sweep (`server/cargoGraphSweep.ts`) roots the newest executable of each name
+in `deps/` (`<name>-<hash>`, no extension, or `.exe`), however old, and so keeps its fingerprint, its `.d`, `.dSYM` or
+`.pdb` and everything it was built from. An older binary of the same name (another feature set, an older build) still goes.
+Otherwise:
 
 | When | What goes |
 |---|---|
@@ -231,6 +308,31 @@ The rule runs on every hourly pass (the daemon's `cargo-cap` scope), not only on
 21 GB of it idle `debug/incremental`), because the rule ran only in the full plan (`server/installLeftovers.ts`,
 `ffuSlotTargets`).
 
+**A busy target is judged again between passes (w6290).** A pass keeps a slot's whole target while a build or a test runs
+in or from it (`cargoTargetBusy`, `runsFromDir`): a rustc reads the rlibs it links, and a running test executable's
+siblings are files no unit graph sees in use (w6240). It also keeps one written within the settle time. On LothDesktop the
+slots build most of the day, so the next hourly pass often met the same slot busy again: on 2026-11-26/27
+(`cleanup-log.jsonl`) slot1 to slot4 were kept at 16.1 to 20.4 GB on 7 passes, and slot4 stayed kept from 15:48 to 17:59
+UTC before a pass swept 15.6 GB of it. Now every slot a pass keeps for one of those reasons is planned again, alone, every
+`staleOutput.ffuBusyRetryMinutes` (5) until the next pass is due (`machine/ffuBusyRetry.ts`, the `ffu-busy-retry` scope of
+`planInstallLeftovers`). The rule is the same one, so the re-check never takes more than an idle pass would. Still busy, the
+slot is kept again and stays watched. Once idle, the re-check plans what the pass would take then: the stale units, then
+`debug/incremental` over the cap. Each removal still asks `ffuSlotBusyNow` right before its rename.
+
+`staleOutput.ffuBusyRetry` sets the mode. `on` is the default: it removes, and only while the stale-output mode is `on`
+too. It shipped as `warn` first (docs/worker-fence.md): on LothDesktop on 2026-11-27, 05:00 to 21:36 UTC, the warn mode logged
+3 plans (3.1, 4.9 and 10.3 GB), each made after the build had stopped and each the same unit-graph sweep an idle pass makes,
+so zero bad plans. BEAST and biscuit ran warn the same day and logged 5 more plans by the idle-pass rules (read by w6537's
+review); one of them, biscuit slot4 at 08:47, was a whole-target take of 27.5 GB, by the rule that removes a target still
+over the cap after its stale units and incremental cache once nothing was written in it for the settle time. `warn` logs `would remove` lines to the clean-up history (`portal_logs cleanup`, trigger `ffu-busy-retry`)
+and removes nothing. `off` stops the re-check. Planning can take minutes, so right before it removes, the re-check asks again
+whether a pass has started; if one has, it removes nothing and the slot stays watched (w6304's review, point 4). Pruning by age inside a busy target was rejected
+because a running rustc or test run can need any file in `deps/` whatever its age. The age window that is safe is the
+unit-graph sweep's, and a pass already runs it whenever nothing runs in the target.
+
+Recovery needs no person. A unit removed by mistake is one cargo rebuilds on the next build in that slot, as it does after
+any sweep. Setting `ffuBusyRetry` to `off` (portal config `cleanup.staleOutput`) turns the re-check off.
+
 **Released targets first (w6044).** A pass plans and removes the released slots' targets before every slower step (the
 `ffu-slots` scope, `cleanupPass`'s `first` step in `server/staleOutput.ts`): a slot no running or resumable worker holds and
 nothing runs from, taken whole only. On a low pass a settled one goes, with no sweep or size walk; on any other pass one idle
@@ -242,6 +344,16 @@ daemon logs `clean-up: ffu slots first (w6044): N item(s) planned in S s, M remo
 2026-11-26, three released targets held 190.6 GB (49.2, 57.7 and 83.6 GB) while no pass had finished since 2026-11-25
 04:09Z; the 09:10Z low pass was cut off 4 min into its `regular` step, before the ffu rule ran in its `stale` step. Stage 1
 (#1353) only said the plan; stage 2 removes it.
+
+**Alone during a pass that is not low (w6044 stage 3).** A low-space tick, an asked pass or a critical one that meets a
+pass in flight that is not low (an hourly one) runs the first step alone, at low (`CleanupRunner`'s `firstAlone`,
+`server/cleanup.ts`; the daemon's `ffuFirstAlone`, `machine/daemon.ts`): a tick at most every 15 min, a hold (a timed run)
+deferring it as it defers a pass. Before it, the runner dropped both (`if (this.running) return undefined`), and the hourly
+pass's own first step had run with the 7-day idle rule: on BEAST, 2026-11-26, hourly passes ran 59 to 72 min back to back
+(13:22-14:12, 14:13-15:14, 15:16-16:28Z), so six asked passes were refused "already running" (w6115) while a released
+slot2 held a 78 GB target. The daemon logs `clean-up: ffu slots first, alone during a pass that is not low (<trigger>, ...)
+(w6044): ...`. Stage 3a (#1384) only said its plan; stage 3b removes it with the stale-output mode on (dry-run says it,
+off skips it), and writes what it freed to the clean-up history (`cleanup-log.jsonl`, `ffuFirstAlone: true`).
 
 The sweep and the trims that go with one pass are one clean-up item. Before w5503 the incremental trim, an item inside the
 swept target, was dropped from the plan, so a slot swept on every pass kept its cache. Measured on LothDesktop at

@@ -16,10 +16,11 @@
 // It also flags requests queued for capacity while a computer that could take them has room (flagQueuedWithRoom).
 // A deploy blocker the ledger cleanup set itself (a merged request whose only step left is a deploy) is the cleanup's:
 // it closes the request when the deploy runs the merge (server/ledgerSweep.ts), so this watch leaves it alone.
+import fs from 'node:fs';
 import type { Store } from './store.ts';
 import type { Orchestrators } from './orchestrators.ts';
 import { run as runProc, type RunOptions, type RunResult } from './proc.ts';
-import { blockerVerdict, CI_REF, cycleBreak, FULL_SHA, gateSetter, gatesOf, newestFirst, ownsPr, partOfPr, prLabel, RESUME_SWEEP_MS, sameCommit, waitCycles, type BlockerFacts, type PrHealth } from '../shared/blockers.ts';
+import { blockerVerdict, CI_REF, cycleBreak, FULL_SHA, gateSetter, gatesOf, newestFirst, onRequest, followMerged, gateWaitsOn, ownsPr, partOfPr, reviewsPr, prLabel, RESUME_SWEEP_MS, sameCommit, waitCycles, type BlockerFacts, type PrHealth } from '../shared/blockers.ts';
 import { conditionalVerdict } from '../shared/conditional.ts';
 import { ghRunner, isRateLimitText } from './githubTokens.ts';
 import { budgetOf, ghGet, GH_LOW_EVERY_MS, GH_LOW_REMAINING } from './ghBudget.ts';
@@ -27,11 +28,11 @@ import { evidenceArgs, evidenceGated, evidencePython, evidenceRefusal, evidenceV
 import { pairDelivers, partOfIdsIn, reportDelivers, requestIdsIn, stillOpenIn } from './ledgerRules.ts';
 import { isOpen } from './work.ts';
 import { GAME_REPO } from './pairRuns.ts';
-import { diskWaitIn, lastOpenLine, personWaitOn, portalWaitIn, reportAt, requestWaitOf, siblingWaitOf } from '../shared/workState.ts';
+import { diskWaitIn, handUpWaitRef, lastOpenLine, personWaitOn, portalWaitIn, reportAt, requestWaitOf, siblingWaitOf } from '../shared/workState.ts';
 import type { SessionInfo, WorkBlocker, WorkItem } from '../shared/types.ts';
 import type { RoomNow } from './placement.ts';
 import { steamShortIn } from '../shared/capacity.ts';
-import { awayLabelsOf, awayNote, failedNote, isAwayLeg, settleJobs, offlineByMachine, offlineLabels, type Leg } from '../machine/awayRunners.ts';
+import { awayLabels, awayLabelsOf, awayNote, failedNote, isAwayLeg, mergeRunners, nextRunnerPage, runnerListPaths, settleJobs, offlineByMachine, type Leg, type Runner as AwayRunner } from '../machine/awayRunners.ts';
 import { mergeTimeProblem } from './mergeOwner.ts';
 
 const EVERY_MS = 60_000;
@@ -58,7 +59,7 @@ export type PrState = { state: 'open' | 'merged' | 'closed'; text: string; sha?:
 export interface BlockerWatchDeps {
   store: Store;
   orchestrators: Pick<Orchestrators, 'unblock' | 'blockerStuck' | 'blockerDecide' | 'gatesCleared' | 'flagQueuedWithRoom' | 'carryOutConditional' | 'dropConditional'> &
-    Partial<Pick<Orchestrators, 'cutDefaultPairs' | 'tellPrConflict' | 'prWorker' | 'handPrGate' | 'recordReportedWait' | 'retellReportWaits' | 'noticeLongOffline' | 'noteCiRead' | 'noteReadPaused' | 'sweepResumes' | 'requeueCapacityBlocks' | 'requeueBrokenPairs' | 'pairDidNotCompile' | 'replaceNoTimedWaits' | 'timedLegBound' | 'mergedOnGreen' | 'keepMergeReport' | 'undecidedBound' | 'holdSteamPairs' | 'flagDeadWait'>>;
+    Partial<Pick<Orchestrators, 'cutDefaultPairs' | 'tellPrConflict' | 'prWorker' | 'handPrGate' | 'recordReportedWait' | 'retellReportWaits' | 'noticeLongOffline' | 'noteCiRead' | 'noteReadPaused' | 'sweepResumes' | 'requeueCapacityBlocks' | 'requeueBrokenPairs' | 'pairDidNotCompile' | 'replaceNoTimedWaits' | 'timedLegBound' | 'mergedOnGreen' | 'keepMergeReport' | 'undecidedBound' | 'holdSteamPairs' | 'flagDeadWait' | 'auditExclusions'>>;
   /** w1841: tell the workers waiting on a bench lock that is free now (Agents.resumeBenchWaits): request id to what it did. */
   benchResume?: () => [string, string][];
   /** w2544: work waiting on a computer away (offline or paused) past the grace moves elsewhere (Agents.moveAwayWork). */
@@ -108,6 +109,15 @@ export interface BlockerWatchDeps {
   room?: () => string[];
   /** Room for each kind of work and the held computers (w1089, w1098); preferred over `room`. */
   roomFacts?: () => RoomNow;
+  /**
+   * w6769: runs `fn`, the look's last synchronous steps (the exclusion audit, the pair cut, the room and its flag), with places()
+   * and each machine's claims worked out once (Agents.placementRead); placementChanged empties both after a step changed the
+   * ledger. Each step read places afresh: 5 places a look, 0.7-5.0 s blocks (169 s of 653 s blocked, 05-12Z on 2026-11-28).
+   */
+  placementOnce?: <T>(fn: () => T) => T;
+  placementChanged?: () => void;
+  /** w6235: clear the pre-w5297 mark of queued pair runs whose commit reads FF_GAME_DATA_DIR (Agents.recheckLegacyPairs). */
+  legacyPairs?: () => Promise<string[]>;
   now?: () => number;
 }
 
@@ -198,7 +208,8 @@ export class BlockerWatch {
           // ledger infers, whatever else it names: w2443's "waiting on lothsahn to click Pause in FF Factory's tray" became
           // a deploy gate and held lothsahn's answer.
           if (l && personWaitOn(l.line, team)) continue;
-          const ref = l ? requestWaitOf(l.line, w.id) : undefined;
+          // w6397: a wait on its own handed-up follow-up, named by no id (it was never told one): the follow-up filed for it.
+          const ref = l ? (requestWaitOf(l.line, w.id) ?? handUpWaitRef(w, l.line, (id) => this.d.store.work.get(id.toLowerCase()))) : undefined;
           const portal = !!l && portalWaitIn(l.line, team);
           // w3338: a worker that stopped for low disk on its machine ("paused for low disk"), never a disk clean-up's own worker (w3328).
           const disk = !!l && !w.diskCleanup && !!s.machineId && diskWaitIn(l.line, team) ? s.machineId : undefined;
@@ -294,6 +305,8 @@ export class BlockerWatch {
     }
     this.busy = true;
     try {
+      // w6235: a queued pair run marked pre-w5297 whose commit reads FF_GAME_DATA_DIR is placed like any other, before the queue is read.
+      for (const id of await this.d.legacyPairs?.().catch((): string[] => []) ?? []) did.set(id, 'its commit reads FF_GAME_DATA_DIR: no longer a pre-w5297 pair run');
       // w1089: a block that is only a wait for capacity is Queued, not Blocked, whoever set it and whenever.
       for (const id of this.d.orchestrators.requeueCapacityBlocks?.() ?? []) did.set(id, 'requeued: a block that waited only for capacity');
       // w2304: a pair run that lost a leg mid-run starts again whole, Queued, never Stalled.
@@ -431,11 +444,34 @@ export class BlockerWatch {
       for (const id of this.d.orchestrators.timedLegBound?.() ?? []) did.set(id, 'timed leg: started, pre-empted or re-queued (w2055)');
       // A Steam pair run on a fleet short of computers signed in to Steam (w2459): Blocked on that, not Queued.
       for (const id of this.d.orchestrators.holdSteamPairs?.() ?? []) did.set(id, 'blocked: too few computers signed in to Steam for its pair run (w2459)');
-      // w4618: a Queued pair run that one computer runs (no reason to need computers at once) is cut to one leg, once.
-      for (const id of this.d.orchestrators.cutDefaultPairs?.() ?? []) did.set(id, 'cut to one leg: a pair run with no reason to need computers at once (w4618)');
-      // Queued with room (w643): the same room test the page and decide_work queue read, for game work and for agent-slot work (w1098).
-      const room: RoomNow | undefined = this.d.roomFacts?.() ?? (this.d.room ? { game: this.d.room(), agent: [], held: [] } : undefined);
-      if (room && (room.game.length || room.agent.length || room.reserved?.length)) for (const id of this.d.orchestrators.flagQueuedWithRoom(room)) did.set(id, 'flagged: queued while a computer has room');
+      // w6769: the steps below read places() and the claims once between them, again only after one saved or dropped a
+      // request (Store.workRev) or said it changed one. Nothing below awaits.
+      const tail = () => {
+        let rev = this.d.store.workRev;
+        const after = (ids: readonly unknown[]) => {
+          if (ids.length || this.d.store.workRev !== rev) this.d.placementChanged?.();
+          rev = this.d.store.workRev;
+        };
+        // w6687 stage 1: machine exclusions that cite no live hold, config rule, capability or person's words are logged, not dropped.
+        // Its own catch (w6697 review): a throw in the audit must not skip the pair cut and the room flag below.
+        let audited: string[] = [];
+        try {
+          audited = this.d.orchestrators.auditExclusions?.() ?? [];
+          for (const id of audited) did.set(id, 'a machine exclusion that cites no live reason: logged, or dropped under config placement.exclusions enforce (w6687, w6754)');
+        } catch (e) {
+          console.warn(`blocker watch: exclusion audit (w6687): ${(e as Error).message}`);
+        }
+        after(audited);
+        // w4618: a Queued pair run that one computer runs (no reason to need computers at once) is cut to one leg, once.
+        const cut = this.d.orchestrators.cutDefaultPairs?.() ?? [];
+        for (const id of cut) did.set(id, 'cut to one leg: a pair run with no reason to need computers at once (w4618)');
+        after(cut);
+        // Queued with room (w643): the same room test the page and decide_work queue read, for game work and for agent-slot work (w1098).
+        const room: RoomNow | undefined = this.d.roomFacts?.() ?? (this.d.room ? { game: this.d.room(), agent: [], held: [] } : undefined);
+        if (room && (room.game.length || room.agent.length || room.reserved?.length)) for (const id of this.d.orchestrators.flagQueuedWithRoom(room)) did.set(id, 'flagged: queued while a computer has room');
+      };
+      if (this.d.placementOnce) this.d.placementOnce(tail);
+      else tail();
     } catch (e) {
       console.warn(`blocker watch: ${(e as Error).message}`);
     } finally {
@@ -588,6 +624,33 @@ export class BlockerWatch {
    * none while a message to the worker waits in the send queue (it was answered, and waits for capacity), and none once
    * a worker of the request it names finished a turn after that report (it was resumed on it, and blocked again).
    */
+  /**
+   * w6446: request `w` waits on request `on`: through its gates (a request gate, done or report, or a w5845 merge wait on
+   * the request it was handed to), or its idle worker's words (saysWaitsOn), following merged requests and chains of
+   * such waits a few steps. w6077 waited on w6105, which was merged into w6090.
+   */
+  private waitsOn(w: WorkItem, on: string): boolean {
+    const target = (id: string) => followMerged(id, (x) => this.d.store.work.get(x.toLowerCase()))?.id.toLowerCase() ?? id.toLowerCase();
+    const goal = target(on);
+    const seen = new Set<string>();
+    let front = [w];
+    for (let depth = 0; depth < 6 && front.length; depth++) {
+      const next: WorkItem[] = [];
+      for (const x of front) {
+        const ids = x.status === 'blocked' ? gatesOf(x).map(gateWaitsOn).filter((y): y is string => !!y) : x.status === 'active' ? [this.saysWaitsOn(x)].filter((y): y is string => !!y) : [];
+        for (const id of ids.map(target)) {
+          if (id === goal) return true;
+          if (seen.has(id)) continue;
+          seen.add(id);
+          const t = this.d.store.work.get(id);
+          if (t) next.push(t);
+        }
+      }
+      front = next;
+    }
+    return false;
+  }
+
   private saysWaitsOn(w: WorkItem): string | undefined {
     const s = newestFirst(w).map((sid) => this.d.store.sessions.get(sid)).find((x) => x?.kind === 'worker' && x.lastResult);
     if (!s || BUSY.has(s.status) || s.queuedSend) return undefined;
@@ -597,6 +660,7 @@ export class BlockerWatch {
     const said = Date.parse(s.lastResultAt ?? s.lastActivityAt) || 0;
     const t = this.d.store.work.get(on.toLowerCase());
     const actedSince = t?.sessionIds.some((sid) => {
+      if (!onRequest(t, sid)) return false;
       const x = this.d.store.sessions.get(sid);
       return x?.kind === 'worker' && (Date.parse(x.lastResultAt ?? '') || 0) > said;
     });
@@ -608,8 +672,9 @@ export class BlockerWatch {
     return {
       now: this.now(),
       work: (id) => store.work.get(id.toLowerCase()),
+      // w6309 (the w6329 review): only a worker on it (onRequest) reports for it; a merged-back moved-off one clears no gate.
       reportedSince: (w: WorkItem, since: number, o?: { notCheckIn?: boolean }) =>
-        w.sessionIds.some((sid) => {
+        w.sessionIds.filter((sid) => onRequest(w, sid)).some((sid) => {
           const s = store.sessions.get(sid);
           if (o?.notCheckIn && this.d.checkInPending?.(sid)) return false;
           return !!s && !BUSY.has(s.status) && !!s.lastResult && (Date.parse(s.lastActivityAt) || 0) > since;
@@ -621,7 +686,7 @@ export class BlockerWatch {
           const fresh = legs.some((s) => !!s && !BUSY.has(s.status) && (Date.parse(s.lastActivityAt) || 0) > since);
           return fresh && pairDelivers(legs.map((s) => (s && !BUSY.has(s.status) ? s.lastResult : undefined)), w.id, waiter);
         }
-        return w.sessionIds.some((sid) => {
+        return w.sessionIds.filter((sid) => onRequest(w, sid)).some((sid) => {
           const s = store.sessions.get(sid);
           return !!s && !BUSY.has(s.status) && (Date.parse(s.lastActivityAt) || 0) > since && reportDelivers(s.lastResult, w.id, waiter);
         });
@@ -681,7 +746,18 @@ export class BlockerWatch {
       const sorted = [...list].sort((a, b) => Number(owns(b)) - Number(owns(a)) || (Date.parse(b.g.at) || 0) - (Date.parse(a.g.at) || 0));
       const keep = sorted[0];
       const why = owns(keep) ? `${keep.w.id} owns it (its Request: line, ledger link or branch)` : `none of them owns it and ${keep.w.id}'s worker called blocked_on on it last (${keep.g.at})`;
-      const rest = sorted.slice(1);
+      // w6446: a request that reviews the PR is woken with the owner: it reads and reports, never pushes, and the PR merges
+      // only after its report. Nor is a request the owner waits on (directly, or through one merged into it) told to wait
+      // for the merge: the two would wait on each other (w6090 and w6102 sat a day each).
+      const exempt = new Map<string, string>();
+      for (const x of sorted.slice(1)) {
+        if (ownsPr(x.w, ref, h)) continue;
+        if (reviewsPr(x.w, ref, keep.w)) exempt.set(x.w.id, `${x.w.id} reviews ${ref}, which merges only after its review`);
+        else if (this.waitsOn(keep.w, x.w.id)) exempt.set(x.w.id, `${keep.w.id} waits on ${x.w.id}: a wait for the merge would make them wait on each other`);
+      }
+      for (const [id, reason] of exempt) console.log(`blocker watch: ${ref}: ${id} is woken with ${keep.w.id}, not set to wait for it to merge (${reason}) (w6446)`);
+      const rest = sorted.slice(1).filter((x) => !exempt.has(x.w.id));
+      if (!rest.length) continue;
       console.log(`blocker watch: ${ref}: ${list.map((x) => x.w.id).join(', ')} would all be woken; only ${keep.w.id} is (${why}); ${rest.map((x) => x.w.id).join(', ')} now wait for it to merge (w5845)`);
       for (const x of rest) {
         try {
@@ -1140,7 +1216,13 @@ export async function ghEvidenceRefusal(ref: string, run: Runner = runProc, evid
   const hud = await fetchHudData(m[1], m[2], run, opts);
   if (hud && 'error' in hud) return `the Evidence check could not run for ${m[1]}#${m[2]}: ${hud.error}`;
   const env = hud ? { ...opts.env, FF_HUD_DATA: hud.dir } : opts.env;
-  const e = await run(evidencePython(), evidenceArgs(script, m[1], m[2]), { ...opts, env, timeoutMs: 5 * 60_000 });
+  // w6476: the fetched pins' folder goes once the script has read it (it was left in the temp folder on every check).
+  let e: RunResult;
+  try {
+    e = await run(evidencePython(), evidenceArgs(script, m[1], m[2]), { ...opts, env, timeoutMs: 5 * 60_000 });
+  } finally {
+    if (hud) fs.rmSync(hud.dir, { recursive: true, force: true, maxRetries: 5 });
+  }
   const v = evidenceVerdict(e.code, e.stdout, e.stderr);
   return v.ok ? undefined : evidenceRefusal(m[1], m[2], e.code, v);
 }
@@ -1253,8 +1335,9 @@ export async function ghChecks(ref: string, run: Runner = runProc, online?: (mac
     console.warn(`blocker watch: gh cannot read pull requests' checks (${ghSaid(r)}); CI blocks read their GitHub Actions runs instead`);
   }
   const body = JSON.parse(a.stdout) as { workflow_runs?: (GhRun & { id?: number })[] };
-  const settled = await settleAwayRuns(m[1], body.workflow_runs ?? [], away, get);
-  const s = runsState({ workflow_runs: body.workflow_runs }, ref, want ?? pr.headRefOid);
+  const runs = await orUnindexedRuns(m[1], want ?? pr.headRefOid, body.workflow_runs ?? [], get);
+  const settled = await settleAwayRuns(m[1], runs, away, get);
+  const s = runsState({ workflow_runs: runs }, ref, want ?? pr.headRefOid);
   return settled && s.green ? { ...s, text: s.text + awayNote(settled, away) } : s;
 }
 
@@ -1271,7 +1354,7 @@ async function runsAtHead(ref: string, repo: string, head: string, at: string | 
   } catch {
     return notAtHead(ref, head, at);
   }
-  runs = runs.filter((r) => !r.head_sha || sameCommit(r.head_sha, head));
+  runs = (await orUnindexedRuns(repo, head, runs, get)).filter((r) => !r.head_sha || sameCommit(r.head_sha, head));
   if (!runs.length) return { ...notAtHead(ref, head, at), none: true };
   const settled = await settleAwayRuns(repo, runs, away, get);
   const s = runsState({ workflow_runs: runs }, ref, head);
@@ -1294,8 +1377,39 @@ async function queuedRunsOr(none: CiState, ref: string, repo: string, head: stri
   } catch {
     return none;
   }
-  const q = queuedRunsState(runs, ref);
+  const q = queuedRunsState(await orUnindexedRuns(repo, head, runs, get), ref);
   return q ? { ...q, head } : none;
+}
+
+/**
+ * w6158: a commit's runs when the `head_sha` filter gave none of them. GitHub's filtered run search (head_sha, branch,
+ * status, event, created, check_suite_id) can miss a run for a long time while the unfiltered list has it: measured
+ * 2026-11-26 on Final-Factory/ffu#1203, run 45871131161 (pull_request, head b3d2850, created 17:50:46Z, status "queued"
+ * with jobs running) was absent from every filtered list at 18:15 and after, while `actions/runs?per_page=100` and
+ * `commits/<sha>/check-suites` both had it. Two workers were resumed with "no CI run exists" by that miss. So the newest
+ * 100 runs unfiltered are searched for the head, then the commit's GitHub Actions check suites (those with check runs; a
+ * suite with none is an app that never ran here). Runs that cannot be read leave `runs` as they were.
+ */
+export async function orUnindexedRuns(repo: string, head: string, runs: (GhRun & { id?: number })[], get: (path: string) => Promise<RunResult>): Promise<(GhRun & { id?: number })[]> {
+  if (runs.some((r) => !r.head_sha || sameCommit(r.head_sha, head))) return runs;
+  const l = await get(`repos/${repo}/actions/runs?per_page=100`);
+  if (l.code === 0) {
+    try {
+      const found = ((JSON.parse(l.stdout) as { workflow_runs?: (GhRun & { id?: number })[] }).workflow_runs ?? []).filter((r) => !!r.head_sha && sameCommit(r.head_sha, head));
+      if (found.length) return found;
+    } catch {
+      /* unreadable: the check suites next */
+    }
+  }
+  const c = await get(`repos/${repo}/commits/${head}/check-suites?per_page=100`);
+  if (c.code !== 0) return runs;
+  try {
+    const suites = (JSON.parse(c.stdout) as { check_suites?: { id?: number; status?: string; conclusion?: string | null; head_sha?: string; latest_check_runs_count?: number; app?: { slug?: string } }[] }).check_suites ?? [];
+    const actions = suites.filter((x) => x.app?.slug === 'github-actions' && (x.latest_check_runs_count ?? 0) > 0);
+    return actions.length ? actions.map((x) => ({ name: `GitHub Actions check suite ${x.id ?? '?'}`, status: x.status, conclusion: x.conclusion, head_sha: x.head_sha ?? head })) : runs;
+  } catch {
+    return runs;
+  }
 }
 
 /** w3527: what a head's workflow runs say when its pull request has no check runs yet: pending while any is unfinished; undefined when it has none or all finished (the rollup's "no checks" stands). */
@@ -1306,24 +1420,42 @@ export function queuedRunsState(runs: (GhRun & { id?: number })[], ref: string):
   return { done: false, text: `${open.length} of ${runs.length} workflow runs on ${ref} waiting to start, no jobs picked up yet: ${which}` };
 }
 
-/** w3147: the away labels (machine/awayRunners.ts) of `repo` whose runners are all offline now; when the runner list is unreadable, those whose FF Factory machine is offline. */
+/**
+ * w3147: the away labels (machine/awayRunners.ts) of `repo` whose runners are all offline now; when no runner list is
+ * readable, those whose FF Factory machine is offline. w6828: the repository's list and the organization's (w6824 moved the
+ * machines' ffu runners to an organization runner group) are read and merged; a label no listed runner carries goes by
+ * the machine link too (awayLabels). Either list refused or unreadable, the other stands alone.
+ */
 async function awayNow(repo: string, run: Runner, opts: RunOptions, online?: (machineId: string) => boolean | undefined, reads?: CheckReads): Promise<readonly string[]> {
   const labels = awayLabelsOf(repo);
   if (!labels.length) return [];
+  const paths = runnerListPaths(repo);
   // w3758: a runner list this credential was refused is not asked for again until REFUSED_FOR_MS has passed (one REST call a read).
-  const key = `${repo} runners`;
-  if (refusedNow(reads, key)) return offlineByMachine(labels, online);
-  const r = await ghGet(run, `repos/${repo}/actions/runners?per_page=100`, opts, reads?.who);
-  // The runner list needs Administration: read, which the portal's tokens lack: then FF Factory's own link to the machine.
-  if (r.code !== 0) {
-    if (permissionRefusal(r)) noteRefused(reads, key);
-    return offlineByMachine(labels, online);
-  }
-  try {
-    return offlineLabels(JSON.parse(r.stdout) as Parameters<typeof offlineLabels>[0], labels);
-  } catch {
-    return offlineByMachine(labels, online);
-  }
+  // A list cut short (a later page failed) is unreadable, not whole: a runner on the unread page may be online (w6830).
+  const list = async (path: string, key: string): Promise<{ runners?: AwayRunner[] } | undefined> => {
+    if (refusedNow(reads, key)) return undefined;
+    const runners: AwayRunner[] = [];
+    for (let page: number | undefined = 1; page !== undefined; ) {
+      const r = await ghGet(run, `${path}?per_page=100${page > 1 ? `&page=${page}` : ''}`, opts, reads?.who);
+      // The repository's list needs Administration: read, the organization's Self-hosted runners: read (organization).
+      if (r.code !== 0) {
+        if (permissionRefusal(r)) noteRefused(reads, key);
+        return undefined;
+      }
+      let body: { runners?: AwayRunner[]; total_count?: number };
+      try {
+        body = JSON.parse(r.stdout) as typeof body;
+      } catch {
+        return undefined;
+      }
+      runners.push(...(body.runners ?? []));
+      page = nextRunnerPage(page, body, runners.length);
+    }
+    return { runners };
+  };
+  const [own, org] = [await list(paths.repo, `${repo} runners`), await list(paths.org, `${repo.split('/')[0]} org runners`)];
+  if (!own && !org) return offlineByMachine(labels, online);
+  return awayLabels(mergeRunners(own, org), labels, online);
 }
 
 /**

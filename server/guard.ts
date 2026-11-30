@@ -1,5 +1,5 @@
-import { execFileSync, spawnSync } from 'node:child_process';
-import { gitFenceSync } from './safeGit.ts';
+import { gitOffThread } from './safeGit.ts';
+import { runOffThread } from './hostProbe.ts';
 import { STALE_EVIDENCE, TRUSTED_GIT, checkoutScript, evidenceGated, evidenceRefusal, evidenceVerdict, noScriptRefusal, refreshTrustedCheckout, trustedAgentsCheckout, trustedAppDir, trustedEvidenceRun, trustedGh, trustedGit } from '../machine/evidenceGate.ts';
 import { repoIsPublic } from './publicGit.ts';
 import { checkStrayWrite } from './strayWrite.ts';
@@ -8,6 +8,7 @@ import { daemonShell, daemonToolProblem, type DaemonReads } from './daemonReads.
 import { readTargets } from './secretGuard.ts';
 import { checkOffDriveScan, checkOutsideRootDelete } from './rootFence.ts';
 import { checkSystemTempWrite } from './tmpWriteFence.ts';
+import { junctionRmLogLine, junctionRmMessage, junctionRmScan } from './junctionRmWarn.ts';
 import { headBranch, isUrgentBranch } from './releaseHandBack.ts';
 import fs from 'node:fs';
 import { checkMainCloneShell, flatten, normPath, pathSpellings, spellingsRegex, type MainCloneGrant } from './mainCloneGuard.ts';
@@ -21,6 +22,7 @@ import { checkChecksRead, checkTimedSleep } from './waitGuard.ts';
 import { checkFlakyRerun, type MachineDropReader, type RerunReader } from './rerunGuard.ts';
 import { checkSearchTool, checkWholeDiskSearch, type WholeDiskContext } from './wholeDiskSearch.ts';
 import { checkPrivacyRead, checkPrivacyShell, type PrivacyContext } from './privacyGuard.ts';
+import { judgeBranchDelete } from './protectedBranches.ts';
 import os from 'node:os';
 import path from 'node:path';
 import type { HookCallback } from '@anthropic-ai/claude-agent-sdk';
@@ -37,8 +39,12 @@ import type { CrashHoldMark } from '../shared/types.ts';
  * what is still open: docs/worker-fence.md, "What protects a machine, and what does not". Keep the rules simple and legible.
  *
  * Rules:
- *   - git, every repo: no force pushes (--force-with-lease is allowed), no remote branch deletion,
- *     no --mirror/--all, no `gh` calls that rewrite refs/branches.
+ *   - git, every repo: no force pushes (--force-with-lease is allowed), no --mirror/--all, no `gh` calls that rewrite
+ *     refs/branches. A remote FEATURE branch may be deleted (w6815; lothsahn: "It should block deleting master or a release
+ *     branch, but not feature branches"): `git push <remote> --delete <branch>`, `git push <remote> :<branch>` and
+ *     `gh api -X DELETE repos/<owner>/<repo>/git/refs/heads/<branch>`; master, main and the release branches in
+ *     server/protectedBranches.ts (the one list), tags and unclear names are refused. Each delete let through is logged
+ *     with who, repo, branch and sha ("w6815 remote branch delete allowed: ...", read before it runs).
  *   - git, the game repo only (config repo.url / repo.basePath): master is its one trunk (w1137, 2026-10-12; develop is
  *     retired) and takes changes only through a pull request: no pushes to master/main, no pushes to develop and no PRs
  *     into develop, opened, retargeted or merged (w1166: `gh pr merge` and `gh api .../pulls/<n>/merge` read the PR's
@@ -126,6 +132,17 @@ export function sandboxGuard(opts: {
    * hook in server/sessions.ts still warns). Set from the tmpWriteFence config key, whose "warn" is the recovery switch.
    */
   tmpWriteEnforce?: boolean;
+  /**
+   * w6266: on Windows, a Bash `rm -r` whose target folder holds a link (a junction Git Bash's rm deletes through) is logged
+   * and the agent warned; the command still runs (server/junctionRmWarn.ts). Absent: the platform decides (on for win32).
+   */
+  junctionRmWarn?: boolean;
+  /** w6815: reads the sha a remote branch points at for the delete's audit line. Default: branchSha (git ls-remote). */
+  branchSha?: (url: string, branch: string, env?: Record<string, string | undefined>) => Promise<string | undefined>;
+  /** w6815: reads which of some refs a remote has (a plain-name push delete must be a branch, not a tag). Default: lsRemoteRefs. */
+  remoteRefs?: (url: string, refs: string[], env?: Record<string, string | undefined>) => Promise<Map<string, string> | undefined>;
+  /** Where the guard's warn lines go. Default: console.log with a timestamp (the daemon's log). */
+  log?: (line: string) => void;
   /**
    * w3670: the machine daemon's folder (a protected path) and its install root: the worker READS the daemon's diagnostic files
    * there (server/daemonReads.ts DAEMON_READ_ALLOW), every other read there and of the install's secrets folder is refused, and
@@ -217,7 +234,66 @@ export function sandboxGuard(opts: {
       ? checkTiming(tool, args, { project: opts.sandboxPath, cwd, env: opts.env, root: opts.workerRoot, session: opts.session, sandbox: opts.sandboxId, host: opts.host, ownHold: opts.timingHold })
       : undefined;
 
-  return async (input) => {
+  const junctionWarn = opts.junctionRmWarn ?? (opts.platform ?? process.platform) === 'win32';
+  const log = opts.log ?? ((line: string) => console.log(`${new Date().toISOString()} ${line}`));
+  // w6266: the warning rides on a command every other check let through, never on a refusal, and never refuses itself.
+  // w6815: the remote branch deletes each allowed shell command makes, keyed by the tool use, for the audit line.
+  const pendingDeletes = new Map<string, BranchDelete[]>();
+  const audit: HookCallback = async (input, toolUseID, o) => {
+    const key = toolUseID ?? (input as { tool_use_id?: string }).tool_use_id ?? '';
+    try {
+      const r = await warned(input, toolUseID, o);
+      const deletes = pendingDeletes.get(key);
+      if (deletes?.length && !(r as { hookSpecificOutput?: { permissionDecision?: string } }).hookSpecificOutput?.permissionDecision) {
+        await logBranchDeletes(deletes, input.cwd || opts.sandboxPath);
+      }
+      return r;
+    } finally {
+      pendingDeletes.delete(key);
+    }
+  };
+  /** One line per delete: who (session, sandbox), repo, branch and the sha it pointed at, read before the delete runs. */
+  const logBranchDeletes = async (deletes: BranchDelete[], cwd: string) => {
+    const who = `session=${opts.session ?? opts.env?.FF_SESSION_ID ?? 'unknown'} sandbox=${opts.sandboxId}`;
+    // Read in parallel (each read is capped at 10 s), logged in the command's order.
+    const lines = await Promise.all(deletes.map(async (d) => {
+      try {
+        let url: string | undefined;
+        if (d.repo) url = /^[\w.-]+\/[\w.-]+$/.test(d.repo) ? `https://github.com/${d.repo}.git` : d.repo;
+        else {
+          const remotes = await (opts.remotes ?? gitRemotes)(d.dir ?? cwd);
+          const name = d.route === 'git push' ? (d.remote ?? 'origin') : 'origin';
+          url = remotes?.get(name) ?? (/[:/]/.test(name) ? name : undefined);
+        }
+        let sha = d.sha ?? (url ? await (opts.branchSha ?? branchSha)(url, d.branch, opts.env) : undefined);
+        // No answer from the remote: the clone's tracking ref, which a push of the branch left (it may be older than the remote).
+        if (!sha && d.route === 'git push') {
+          const tracked = (await trustedGitOut(['-C', d.dir ?? cwd, 'rev-parse', '--verify', '-q', `refs/remotes/${d.remote ?? 'origin'}/${d.branch}`], 5000))?.trim();
+          if (tracked && /^[0-9a-f]{40}$/.test(tracked)) sha = `${tracked} (tracking ref)`;
+        }
+        return `w6815 remote branch delete allowed: ${who} route=${d.route} repo=${url ? repoKey(url) : 'unknown'} branch=${d.branch} sha=${sha ?? 'unknown'}`;
+      } catch (e) {
+        return `w6815 remote branch delete allowed: ${who} route=${d.route} branch=${d.branch} sha=unknown (audit read failed: ${(e as Error).message})`;
+      }
+    }));
+    for (const l of lines) log(l);
+  };
+  const deletesFor = (toolUseID: string | undefined) => {
+    const list: BranchDelete[] = [];
+    pendingDeletes.set(toolUseID ?? '', list);
+    return list;
+  };
+  const warned: HookCallback = async (input, toolUseID, o) => {
+    const r = await check(input, toolUseID, o);
+    if (!junctionWarn || input.hook_event_name !== 'PreToolUse' || input.tool_name !== 'Bash' || Object.keys(r).length) return r;
+    const args = (input.tool_input ?? {}) as Record<string, unknown>;
+    const scan = junctionRmScan(String(args.command ?? ''), { cwd: input.cwd || opts.sandboxPath, env: opts.env });
+    const line = junctionRmLogLine(opts.session ?? opts.env?.FF_SESSION_ID, scan);
+    if (line) log(line);
+    return scan.found.length ? { hookSpecificOutput: { hookEventName: 'PreToolUse' as const, additionalContext: junctionRmMessage(scan.found) } } : r;
+  };
+
+  const check: HookCallback = async (input, toolUseID) => {
     if (input.hook_event_name !== 'PreToolUse') return {};
     const tool = input.tool_name;
     const args = (input.tool_input ?? {}) as Record<string, unknown>;
@@ -243,7 +319,7 @@ export function sandboxGuard(opts: {
       // first: it may ask the portal whether the runner's machine went down (w4136), which is async.
       const flakyRerun = await checkFlakyRerun(cmd, { cwd: input.cwd || opts.sandboxPath, env: opts.env, reader: opts.rerunJobs, drops: opts.machineDrops });
       const reason =
-        checkShell(cmd, { cwd: input.cwd || opts.sandboxPath, gameRepos: opts.gameRepos ?? [], remotes: opts.remotes ?? gitRemotes, branch: opts.branch ?? ((d) => (fs.existsSync(d) ? repoBranch(d) : undefined)), prBase: opts.prBase ?? ghPrBase, evidence: opts.evidence ?? ghEvidence, publicIdentity: opts.publicIdentity, env: opts.env }) ??
+        (await checkShellAsync(cmd, { deletes: deletesFor(toolUseID ?? input.tool_use_id), remoteRefs: (url, refs) => (opts.remoteRefs ?? lsRemoteRefs)(url, refs, opts.env), cwd: input.cwd || opts.sandboxPath, gameRepos: opts.gameRepos ?? [], remotes: opts.remotes ?? gitRemotes, branch: opts.branch ?? ((d) => (fs.existsSync(d) ? repoBranch(d) : undefined)), prBase: opts.prBase ?? ghPrBase, evidence: opts.evidence ?? ghEvidence, publicIdentity: opts.publicIdentity, env: opts.env })) ??
         (opts.privacy ? checkPrivacyShell(withoutTextArgs(cmd), { ...opts.privacy, cwd: input.cwd || opts.sandboxPath }) : undefined) ??
         (opts.editorRunning?.() ? checkEditorSwitch(cmd, input.cwd || opts.sandboxPath, opts.sandboxPath, opts.env) : undefined) ??
         checkReleaseBranchCommit(cmd, input.cwd || opts.sandboxPath, opts.sandboxPath, repoBranch, opts.env) ??
@@ -349,6 +425,7 @@ export function sandboxGuard(opts: {
     }
     return {};
   };
+  return audit;
 }
 
 const PROTECTED_BRANCH = /^(?:refs\/heads\/)?(?:master|main)$/i;
@@ -388,12 +465,27 @@ const INLINE_CODE = /\b(?:python[0-9.]*|py|node)(?:\.exe)?\s+(?:-\S+\s+)*-[ce]\b
 /** A call in such code that starts a program. */
 const INLINE_START = /Popen|subprocess|os\.(?:system|startfile|spawn|exec)|Start-Process|child_process|execFile|spawn\(/i;
 
+/**
+ * w7175 (lothsahn, lothdesktop/slot1, 2026-11-30): on a branch cut from an old master, scripts/nightly/player_slots.py
+ * predates the players broker (w6699) and ignores FF_PLAYER_BROKER=1, so a fenced (Low integrity) worker's `launch`
+ * fails with "the slot pool failed: PermissionError(13, ...)" and nothing said why (w7162, w6875, w6535, w6645, w6690).
+ * Both player refusals below carry the route that worked, and the '[CrashReport]' trap a wait loop fell into.
+ */
+export const OLD_BRANCH_SLOTS_NOTE =
+  " On a branch cut before the players broker (w6699), its player_slots.py ignores FF_PLAYER_BROKER and a fenced worker's " +
+  '`launch` fails with "the slot pool failed: PermissionError(13, ...)": run origin/master\'s copy from your temp folder instead ' +
+  '(`mkdir -p $TMPDIR/ps/nightly $TMPDIR/ps/bench; git show origin/master:scripts/nightly/player_slots.py > $TMPDIR/ps/nightly/player_slots.py; ' +
+  'git show origin/master:scripts/bench/daemon_rpc.py > $TMPDIR/ps/bench/daemon_rpc.py`, that layout because it imports ../bench/daemon_rpc, then ' +
+  '`python $TMPDIR/ps/nightly/player_slots.py launch --detach --sha <label> <build folder> -- <args>`). A wait loop that greps ' +
+  "player.log for 'Crash' also matches the normal '[CrashReport]' line every player writes at startup: match the crash itself, not that word.";
+
 const playerRefusal = (w: string) =>
   `Refused: ${w} would start a built player outside a player slot. Players run only from the fixed slot paths ` +
   '(<slot root>/slotK/player/), which Windows Firewall allows once per machine; any other path raises the firewall ' +
   'prompt and stalls the run. Start it with `python scripts/nightly/player_slots.py launch <exe or build folder> -- <args>` ' +
   '(`--detach` returns at once), `"${FF_LAUNCH[@]}" <exe> -- <args>` in bash after sourcing scripts/nightly/player_launch.sh, ' +
-  'or slot_path() in Python.';
+  'or slot_path() in Python.' +
+  OLD_BRANCH_SLOTS_NOTE;
 
 /**
  * w513 (lothsahn): a built player runs only from a player slot, never from a build, sandbox, branch, session or temp
@@ -594,7 +686,8 @@ export function checkScriptPlayerLaunch(cmd: string, cwd: string | undefined, en
       'slot pool, so it would run that exe from its build or temp folder, and Windows Firewall prompts for every new exe path ' +
       '(w4167). Have the script start each player with `python scripts/nightly/player_slots.py launch <exe or build folder> -- <args>` ' +
       '(`--detach` returns at once; `--peer 1` for a second build), or `"${FF_LAUNCH[@]}"` after sourcing scripts/nightly/player_launch.sh: ' +
-      'it copies the build into this sandbox\'s slot folder, which the firewall already allows.'
+      'it copies the build into this sandbox\'s slot folder, which the firewall already allows.' +
+      OLD_BRANCH_SLOTS_NOTE
     );
   }
   return undefined;
@@ -899,23 +992,35 @@ export function repoBranch(dir: string): string | undefined {
   }
 }
 
-/** A repo's remotes (name -> push URL), or undefined when `dir` is not a readable git repo. */
-export type RemoteResolver = (dir: string) => Map<string, string> | undefined;
+/** A value now, or one a lookup answers later (w6237: the guard's own lookups spawn off the event loop, so they are async). */
+export type Maybe<T> = T | Promise<T>;
 
-export const gitRemotes: RemoteResolver = (dir) => {
+/** A repo's remotes (name -> push URL), or undefined when `dir` is not a readable git repo. */
+export type RemoteResolver = (dir: string) => Maybe<Map<string, string> | undefined>;
+
+/**
+ * w6237: the trusted git (w5542) behind the fence (server/safeGit.ts, w5541), both spawns on the probe thread: the guard
+ * runs in the portal, and a git started on its loop held every page and API call while it started (w6234). The output,
+ * or undefined on any failure.
+ */
+async function trustedGitOut(args: string[], timeoutMs: number): Promise<string | undefined> {
   try {
-    // w5541: the fence (server/safeGit.ts) on the trusted git (w5542).
-    const f = gitFenceSync(['-C', dir, 'remote', '-v']);
-    const out = execFileSync(trustedGit(), [...TRUSTED_GIT, ...f.args], { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, env: f.env });
-    const m = new Map<string, string>();
-    for (const line of out.split('\n')) {
-      const [name, url, kind] = line.trim().split(/\s+/);
-      if (name && url && kind === '(push)') m.set(name, url);
-    }
-    return m;
+    const r = await gitOffThread(args, { bin: trustedGit(), pre: TRUSTED_GIT, timeoutMs });
+    return r.code === 0 ? r.stdout : undefined;
   } catch {
     return undefined;
   }
+}
+
+export const gitRemotes: RemoteResolver = async (dir) => {
+  const out = await trustedGitOut(['-C', dir, 'remote', '-v'], 5000);
+  if (out === undefined) return undefined;
+  const m = new Map<string, string>();
+  for (const line of out.split('\n')) {
+    const [name, url, kind] = line.trim().split(/\s+/);
+    if (name && url && kind === '(push)') m.set(name, url);
+  }
+  return m;
 };
 
 /** One spelling per repo: "github.com/owner/name" for every GitHub URL form and gh's OWNER/REPO, else the normalised URL or path. */
@@ -931,31 +1036,37 @@ export function repoKey(url: string): string {
  * The base branch of a pull request (`pr`: its number, URL or branch; absent: the current branch's), in `repo` (gh's -R)
  * or the repo of `dir`, or undefined when it cannot be read.
  */
-export type PrBaseResolver = (pr: string | undefined, repo: string | undefined, dir: string | undefined) => string | undefined;
+export type PrBaseResolver = (pr: string | undefined, repo: string | undefined, dir: string | undefined) => Maybe<string | undefined>;
+
+/** The trusted gh's trimmed output, run on the probe thread (w6237), or undefined when it failed or said nothing. */
+async function trustedGhOut(args: string[], dir: string | undefined): Promise<string | undefined> {
+  const r = await runOffThread(trustedGh(), args, 15_000, dir ? { cwd: dir } : {});
+  return r.code === 0 ? r.stdout.trim() || undefined : undefined;
+}
 
 /** PrBaseResolver through gh (`gh pr view --json baseRefName`); a failure (offline, no such PR) reads as unknown. */
-export const ghPrBase: PrBaseResolver = (pr, repo, dir) => {
-  try {
-    const out = execFileSync(trustedGh(), ['pr', 'view', ...(pr ? [pr] : []), ...(repo ? ['-R', repo] : []), '--json', 'baseRefName', '-q', '.baseRefName'], { cwd: dir, encoding: 'utf8', timeout: 15000, stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
-    return out.trim() || undefined;
-  } catch {
-    return undefined;
-  }
-};
+export const ghPrBase: PrBaseResolver = (pr, repo, dir) =>
+  trustedGhOut(['pr', 'view', ...(pr ? [pr] : []), ...(repo ? ['-R', repo] : []), '--json', 'baseRefName', '-q', '.baseRefName'], dir);
 
-export type EvidenceResolver = (pr: string | undefined, repo: string | undefined, dir: string | undefined, env?: Record<string, string | undefined>) => string | undefined;
+export type EvidenceResolver = (pr: string | undefined, repo: string | undefined, dir: string | undefined, env?: Record<string, string | undefined>) => Maybe<string | undefined>;
 
 /** What ghEvidence runs with; tests replace each. */
 export interface GhEvidenceDeps {
   /** The PR's URL (`gh pr view --json url`), or undefined when gh cannot read it. */
-  prUrl?: (pr: string | undefined, repo: string | undefined, dir: string | undefined) => string | undefined;
+  prUrl?: (pr: string | undefined, repo: string | undefined, dir: string | undefined) => Maybe<string | undefined>;
   /** The daemon's folder, where the trusted checkout lives (evidenceGate.ts trustedAppDir). */
   appDir?: string;
   /** Brings the trusted checkout up to date (evidenceGate.ts refreshTrustedCheckout): what failed, or undefined. */
-  refresh?: (co: string, force: boolean) => string | undefined;
-  run?: (cmd: string, args: string[], opts: { cwd: string; env: NodeJS.ProcessEnv }) => { status: number | null; stdout: string; stderr: string; error?: Error };
+  refresh?: (co: string, force: boolean) => Maybe<string | undefined>;
+  run?: (cmd: string, args: string[], opts: { cwd: string; env: NodeJS.ProcessEnv }) => Maybe<{ status: number | null; stdout: string; stderr: string; error?: Error }>;
   exists?: (p: string) => boolean;
   log?: (line: string) => void;
+}
+
+/** w6237: the python check (up to 2 minutes) on the probe thread, never on the portal's loop. */
+async function evidenceRunOffThread(cmd: string, args: string[], o: { cwd: string; env: NodeJS.ProcessEnv }) {
+  const r = await runOffThread(cmd, args, 120_000, o);
+  return { status: r.code < 0 ? null : r.code, stdout: r.stdout, stderr: r.stderr, ...(r.code < 0 ? { error: new Error(r.stderr || `${cmd} did not run`) } : {}) };
 }
 
 /** gh, run by the guard from a trusted PATH and never from the worker's folder (w5542: Windows looks there first). */
@@ -971,15 +1082,9 @@ export interface GhEvidenceDeps {
  * can write: a planted "999" copy there would have run at the host's level. Its python and gh come from a PATH with no
  * worker-writable folder, with no PYTHON* settings, no user site (-s) and the checkout as working directory.
  */
-export function makeGhEvidence(d: GhEvidenceDeps = {}): EvidenceResolver {
-  return (pr, repo, dir, env) => {
-    const url = (d.prUrl ?? ((p, r, w) => {
-      try {
-        return execFileSync(trustedGh(), ['pr', 'view', ...(p ? [p] : []), ...(r ? ['-R', r] : []), '--json', 'url', '-q', '.url'], { cwd: w, encoding: 'utf8', timeout: 15000, stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true }).trim();
-      } catch {
-        return undefined;
-      }
-    }))(pr, repo, dir);
+export function makeGhEvidence(d: GhEvidenceDeps = {}): (...a: Parameters<EvidenceResolver>) => Promise<string | undefined> {
+  return async (pr, repo, dir, env) => {
+    const url = await (d.prUrl ?? ((p, r, w) => trustedGhOut(['pr', 'view', ...(p ? [p] : []), ...(r ? ['-R', r] : []), '--json', 'url', '-q', '.url'], w)))(pr, repo, dir);
     const m = /github\.com\/([^/]+\/[^/]+)\/pull\/(\d+)/.exec(url ?? '');
     if (!m || !evidenceGated(m[1])) return undefined;
     const workerEnv = { ...process.env, ...env } as NodeJS.ProcessEnv;
@@ -990,19 +1095,19 @@ export function makeGhEvidence(d: GhEvidenceDeps = {}): EvidenceResolver {
     const refresh = d.refresh ?? ((c: string, force: boolean) => refreshTrustedCheckout(c, {}, { force }));
     const log = d.log ?? ((line: string) => console.log(`${new Date().toISOString()} ${line}`));
     const why = (s: string) => `Not merged: ${s}. Fix the evidence or the claim (gh pr edit ${m[2]} --body-file <f>), then merge with ff-pr merge.`;
-    const fetched = refresh(co, false);
+    const fetched = await refresh(co, false);
     if (!exists(script)) return why(`${noScriptRefusal(m[1], m[2])}${fetched ? ` (the guard's trusted copy: ${fetched})` : ''}`);
-    const check = () => {
+    const check = async () => {
       const t = trustedEvidenceRun({ script, repo: m[1], pr: m[2], workerEnv, appDir, ...(dir ? { sandboxDir: dir } : {}), exists });
       if ('error' in t) return { code: 127, text: t.error, v: { ok: false, lines: [t.error] } };
-      const r = (d.run ?? ((cmd, args, o) => spawnSync(cmd, args, { ...o, encoding: 'utf8', timeout: 120_000, windowsHide: true })))(t.python, t.args, { cwd: t.cwd, env: t.env });
+      const r = await (d.run ?? evidenceRunOffThread)(t.python, t.args, { cwd: t.cwd, env: t.env });
       const code = r.status ?? (r.error ? 127 : 1);
       log(`w5542 evidence check ${m[1]}#${m[2]}: ${t.python} ${t.args.slice(0, 2).join(' ')}: exit ${code}`);
       return { code, text: `${r.stdout ?? ''}\n${r.stderr ?? ''}`, v: evidenceVerdict(code, r.stdout ?? '', r.stderr ?? (r.error ? r.error.message : '')) };
     };
-    let c = check();
+    let c = await check();
     // w4926: a copy behind the released one refuses for a reason no PR edit fixes: fetch the checkout and check once more.
-    if (!c.v.ok && STALE_EVIDENCE.test(c.text) && !refresh(co, true)) c = check();
+    if (!c.v.ok && STALE_EVIDENCE.test(c.text) && !(await refresh(co, true))) c = await check();
     return c.v.ok ? undefined : why(evidenceRefusal(m[1], m[2], c.code, c.v));
   };
 }
@@ -1011,6 +1116,10 @@ export const ghEvidence: EvidenceResolver = makeGhEvidence();
 
 export interface ShellContext {
   cwd?: string;
+  /** w6815: the remote branch deletes a command this check lets through, for the audit line (sandboxGuard logs them). */
+  deletes?: BranchDelete[];
+  /** w6815: the refs among `refs` a remote URL has, with their shas (lsRemoteRefs). Absent: a plain-name push delete is refused. */
+  remoteRefs?: (url: string, refs: string[]) => Maybe<Map<string, string> | undefined>;
   gameRepos: string[];
   remotes: RemoteResolver;
   /** w3111: the branch checked out in a folder (`git push origin HEAD` pushes it under its own name). Absent: HEAD is not resolved. */
@@ -1024,45 +1133,210 @@ export interface ShellContext {
   env?: Record<string, string | undefined>;
 }
 
+/** w6815: one remote branch delete a shell command makes: by `git push` (its remote, in dir) or the GitHub API (its repo). */
+export interface BranchDelete {
+  route: 'git push' | 'gh api';
+  dir?: string;
+  remote?: string;
+  repo?: string;
+  branch: string;
+  /** The commit the branch pointed at, when the check already read it from the remote. */
+  sha?: string;
+}
+
+/**
+ * w6815: git push's options as git reads them. git takes any unique prefix of a long option (`--dele` is --delete, `--mirr`
+ * --mirror); a prefix several options share is refused by git itself, so refusing it here costs nothing. In a short cluster
+ * `-o` takes the rest of the word as its value (`-od` is `-o d`, not -d), or the next word. `values` are the indexes of the
+ * words that are an option's value, not a refspec.
+ */
+export function readPushArgs(words: readonly string[]): { deleting: boolean; force: boolean; blocked?: string; values: Set<number> } {
+  const out: { deleting: boolean; force: boolean; blocked?: string; values: Set<number> } = { deleting: false, force: false, values: new Set() };
+  const prefix = (w: string, full: string, min: number) => w.length >= min && full.startsWith(w);
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i];
+    if (out.values.has(i)) continue;
+    if (w === '--') break;
+    if (w.startsWith('--')) {
+      const name = w.split('=')[0];
+      if (prefix(name, '--delete', 4)) out.deleting = true;
+      if (prefix(name, '--force', 3)) out.force = true;
+      if (['--mirror', '--all', '--branches', '--prune'].some((o) => prefix(name, o, 3))) out.blocked ??= w;
+      if (!w.includes('=') && ['--push-option', '--repo', '--receive-pack', '--exec', '--recurse-submodules'].some((o) => prefix(name, o, 4))) out.values.add(i + 1);
+    } else if (/^-[^-]/.test(w)) {
+      for (let j = 1; j < w.length; j++) {
+        if (w[j] === 'o') {
+          if (j === w.length - 1) out.values.add(i + 1);
+          break;
+        }
+        if (w[j] === 'd') out.deleting = true;
+        if (w[j] === 'f') out.force = true;
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * w6815: what a `git push` delete of `name` removes on the remote. A full refs/heads/<branch> names that branch. A plain
+ * name is resolved by git on the remote, where it deletes a TAG of that name when no branch has it: so the remote's refs are
+ * read (git ls-remote), and the delete passes only when the name is a branch there and nothing else (no tag, no other ref).
+ * A string is the refusal; otherwise the branch's sha, when read.
+ */
+function remoteBranchOf(ctx: ShellContext | undefined, name: string, remote: string, dir: string | undefined): string | { sha?: string } {
+  if (/^refs\/heads\//i.test(name)) return {};
+  const fix = `Write the full name instead: git push ${remote} --delete refs/heads/${name}.`;
+  const url = (dir && ctx ? now(ctx.remotes(dir))?.get(remote) : undefined) ?? (/[/:\\]/.test(remote) ? remote : undefined);
+  if (!url || !ctx?.remoteRefs) return `Deleting "${name}" is refused: the remote could not be read to check that it is a branch and not a tag. ${fix}`;
+  const want = [`refs/heads/${name}`, `refs/tags/${name}`, `refs/${name}`, `refs/remotes/${name}`];
+  const refs = now(ctx.remoteRefs(url, want));
+  if (!refs) return `Deleting "${name}" is refused: the remote could not be read to check that it is a branch and not a tag. ${fix}`;
+  if (refs.has(want[1])) return `Deleting "${name}" is refused: the remote has a tag of that name, and a push delete would remove the tag. Tags are never deleted from a sandbox.`;
+  if (refs.has(want[2]) || refs.has(want[3])) return `Deleting "${name}" is refused: the name matches another ref on the remote, not only a branch. ${fix}`;
+  const sha = refs.get(want[0]);
+  if (!sha) return `Deleting "${name}" is refused: the remote has no branch of that name (a delete would fail, or match something else). ${fix}`;
+  return { sha };
+}
+
+/**
+ * w6815: the refs among `refs` a remote has, with their shas (`git ls-remote <url> <refs>`, 10 s at most), or undefined when
+ * the remote cannot be read.
+ */
+export async function lsRemoteRefs(url: string, refs: string[], env?: Record<string, string | undefined>): Promise<Map<string, string> | undefined> {
+  try {
+    const r = await gitOffThread(['ls-remote', url, ...refs], { bin: trustedGit(), pre: TRUSTED_GIT, timeoutMs: 10_000, env: { ...process.env, ...env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' } });
+    if (r.code !== 0) return undefined;
+    const out = new Map<string, string>();
+    for (const m of (r.stdout ?? '').matchAll(/^([0-9a-f]{40})\s+(\S+)$/gm)) if (refs.includes(m[2])) out.set(m[2], m[1]);
+    return out;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * w6815: the repo and branch of `gh api -X DELETE repos/<owner>/<repo>/git/refs/heads/<branch>` with no body, or undefined
+ * (another endpoint, or a field or --input that makes it more than a delete). The repo is undefined for {owner}/{repo},
+ * which gh fills from the directory's repo. Exported for tests.
+ */
+export function ghApiBranchDelete(raw: readonly string[], lower: readonly string[]): { repo?: string; branch: string } | undefined {
+  if (lower.some((w) => ['-f', '-F', '--field', '--raw-field', '--input'].includes(w) || w.startsWith('--field=') || w.startsWith('--raw-field=') || w.startsWith('--input=')) || raw.includes('-F')) return undefined;
+  const refs = raw.map((w) => /^(?:https:\/\/api\.github\.com)?\/?repos\/([^/\s]+)\/([^/\s]+)\/git\/refs\/heads\/([^?#\s]+)$/i.exec(w)).filter((m) => !!m);
+  if (refs.length !== 1) return undefined;
+  const [, owner, name, b] = refs[0];
+  let branch: string;
+  try {
+    branch = decodeURIComponent(b);
+  } catch {
+    branch = b;
+  }
+  return { repo: owner.includes('{') || name.includes('{') ? undefined : `${owner}/${name}`, branch };
+}
+
+/**
+ * w6815: the commit a remote branch points at before it is deleted, for the audit line: `git ls-remote <url>
+ * refs/heads/<branch>`, 10 s at most. The URL is the remote's (git remote -v in dir) or https://github.com/<owner>/<repo>.git.
+ * Undefined when it cannot be read; the delete still runs (the audit never refuses).
+ */
+export async function branchSha(url: string, branch: string, env?: Record<string, string | undefined>): Promise<string | undefined> {
+  try {
+    const r = await gitOffThread(['ls-remote', url, `refs/heads/${branch}`], { bin: trustedGit(), pre: TRUSTED_GIT, timeoutMs: 10_000, env: { ...process.env, ...env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' } });
+    return /^([0-9a-f]{40})\s/m.exec(r.stdout ?? '')?.[1];
+  } catch {
+    return undefined;
+  }
+}
+
 /** Repos whose history is public, and the identity commits to them should carry (config publicGitIdentity). */
 export interface PublicIdentity {
   repos: string[];
   name?: string;
   email?: string;
   /** Author and committer emails of the commits a push from `dir` to `remote` would publish. Default: git log. */
-  pushedEmails?: (dir: string, remote: string, srcs: string[]) => string[] | undefined;
+  pushedEmails?: (dir: string, remote: string, srcs: string[]) => Maybe<string[] | undefined>;
   /** Whether GitHub reports a repo ("github.com/owner/name") as public. Default: repoIsPublic (gh, cached). */
-  isPublic?: (key: string) => boolean | undefined;
+  isPublic?: (key: string) => Maybe<boolean | undefined>;
 }
 
 export const isNoreplyEmail = (email: string) => /@users\.noreply\.github\.com$/i.test(email.trim());
 
 /** The emails on commits reachable from `srcs` that `remote` does not have yet (by its tracking refs). */
-export const gitPushedEmails = (dir: string, remote: string, srcs: string[]): string[] | undefined => {
-  try {
-    const not = /[/:\\]/.test(remote) ? '--remotes' : `--remotes=${remote}`;
-    const f = gitFenceSync(['-C', dir, 'log', '--no-show-signature', '--format=%ae%n%ce', ...srcs, '--not', not, '--']);
-    const out = execFileSync(trustedGit(), [...TRUSTED_GIT, ...f.args], { encoding: 'utf8', timeout: 15000, stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, env: f.env });
-    return [...new Set(out.split('\n').map((l) => l.trim()).filter(Boolean))];
-  } catch {
-    return undefined;
-  }
+export const gitPushedEmails = async (dir: string, remote: string, srcs: string[]): Promise<string[] | undefined> => {
+  const not = /[/:\\]/.test(remote) ? '--remotes' : `--remotes=${remote}`;
+  const out = await trustedGitOut(['-C', dir, 'log', '--no-show-signature', '--format=%ae%n%ce', ...srcs, '--not', not, '--'], 15_000);
+  return out === undefined ? undefined : [...new Set(out.split('\n').map((l) => l.trim()).filter(Boolean))];
 };
+
+/** What checkShell throws when a lookup has not answered yet; checkShellAsync waits for it and checks again. */
+class Pending {
+  readonly wait: Promise<unknown>;
+  constructor(wait: Promise<unknown>) {
+    this.wait = wait;
+  }
+}
+
+const isThenable = (v: unknown): v is Promise<unknown> => !!v && typeof (v as { then?: unknown }).then === 'function';
+
+/** A lookup's value, or (still running) a Pending for checkShellAsync. checkShell itself stays synchronous. */
+function now<T>(v: Maybe<T>): T {
+  if (isThenable(v)) throw new Pending(v);
+  return v as T;
+}
+
+/** A lookup that answers each set of arguments once per check: a pending answer, then the value itself once it is in. */
+function settled<A extends unknown[], R>(f: (...a: A) => Maybe<R>, seen: Map<string, unknown>, tag: string): (...a: A) => Maybe<R> {
+  return (...a) => {
+    const k = `${tag}\0${JSON.stringify(a)}`;
+    if (!seen.has(k)) {
+      const r = f(...a);
+      seen.set(k, isThenable(r) ? r.then((v) => (seen.set(k, v), v), () => (seen.set(k, undefined), undefined)) : r);
+    }
+    return seen.get(k) as Maybe<R>;
+  };
+}
+
+/**
+ * w6237: checkShell with lookups that answer later (the guard's own git, gh and python, all on the probe thread). A lookup
+ * not in yet stops the check with a Pending; it is awaited and the check runs again, with every answer so far kept, until
+ * it ends. The portal's loop is never held: the guard runs on every shell command of every agent.
+ */
+export async function checkShellAsync(command: string, ctx?: ShellContext): Promise<string | undefined> {
+  if (!ctx) return checkShell(command);
+  const seen = new Map<string, unknown>();
+  const pub = ctx.publicIdentity;
+  const c: ShellContext = {
+    ...ctx,
+    remotes: settled(ctx.remotes, seen, 'remotes'),
+    ...(ctx.remoteRefs ? { remoteRefs: settled(ctx.remoteRefs, seen, 'remoteRefs') } : {}),
+    ...(ctx.prBase ? { prBase: settled(ctx.prBase, seen, 'prBase') } : {}),
+    ...(ctx.evidence ? { evidence: settled(ctx.evidence, seen, 'evidence') } : {}),
+    ...(pub ? { publicIdentity: { ...pub, pushedEmails: settled(pub.pushedEmails ?? gitPushedEmails, seen, 'emails'), isPublic: settled(pub.isPublic ?? ((k: string) => repoIsPublic(k)), seen, 'public') } } : {}),
+  };
+  for (let round = 0; ; round++) {
+    try {
+      if (c.deletes) c.deletes.length = 0;
+      return checkShell(command, c);
+    } catch (e) {
+      if (!(e instanceof Pending) || round > 100) throw e;
+      await e.wait;
+    }
+  }
+}
 
 /** Why a push to a public repo is refused (a commit with a private email), or undefined. */
 function checkPublicIdentity(ctx: ShellContext | undefined, remote: string, srcs: string[], dir: string | undefined): string | undefined {
   const pub = ctx?.publicIdentity;
   if (!pub || !dir) return undefined;
-  const url = ctx!.remotes(dir)?.get(remote) ?? (/[/:\\]/.test(remote) ? remote : undefined);
+  const url = now(ctx!.remotes(dir))?.get(remote) ?? (/[/:\\]/.test(remote) ? remote : undefined);
   if (!url) return undefined;
   const target = repoKey(url);
   const listed = pub.repos.some((r) => repoKey(r) === target);
   if (!listed && !/^github\.com\/[\w.-]+\/[\w.-]+$/i.test(target)) return undefined;
-  const emails = (pub.pushedEmails ?? gitPushedEmails)(dir, remote, srcs);
+  const emails = now((pub.pushedEmails ?? gitPushedEmails)(dir, remote, srcs));
   const bad = (emails ?? []).filter((e) => !isNoreplyEmail(e) && e.toLowerCase() !== pub.email?.trim().toLowerCase());
   if (!bad.length) return undefined;
   // Only now ask GitHub (cached): most pushes carry no private email at all.
-  if (!listed && (pub.isPublic ?? repoIsPublic)(target) !== true) return undefined;
+  if (!listed && now((pub.isPublic ?? repoIsPublic)(target)) !== true) return undefined;
   const name = pub.name ?? '<your name>';
   const email = pub.email ?? '<id>+<login>@users.noreply.github.com';
   return `This push publishes commits with the email(s) ${bad.join(', ')} to ${target}, whose history is public. Commit as the public identity instead: in this clone run git config user.name "${name}" and git config user.email "${email}", then rewrite your unpushed commits with git rebase -r @{u} --exec "git commit --amend --no-edit --reset-author" and push again.`;
@@ -1113,7 +1387,7 @@ function pushTarget(ctx: ShellContext | undefined, remote: string | undefined, d
     return { game: game.has(key), known: true, saw: `it pushes to ${key}`, key };
   }
   if (!dir) return unknown(`remote ${remote} could not be read: the directory it runs in could not be followed${lost ? ` (\`${lost}\` has a variable the shell does not have, or runs a command)` : ' (no directory is known for it)'}`);
-  const remotes = ctx.remotes(dir);
+  const remotes = now(ctx.remotes(dir));
   if (!remotes) return unknown(`remote ${remote} could not be read: ${dir} is not a git repo`);
   const url = remotes.get(remote);
   if (!url) return unknown(`remote ${remote} could not be read: ${dir} has remotes ${[...remotes].map(([n, u]) => `${n}=${plainUrl(u)}`).join(', ') || '(none)'}`);
@@ -1159,7 +1433,7 @@ function ghIsGameRepo(ctx: ShellContext | undefined, repo: string | undefined, d
   if (!ctx?.gameRepos.length) return true;
   const game = new Set(ctx.gameRepos.map(repoKey));
   if (repo) return game.has(repoKey(repo));
-  const remotes = dir ? ctx.remotes(dir) : undefined;
+  const remotes = dir ? now(ctx.remotes(dir)) : undefined;
   if (!remotes?.size) return true;
   return [...remotes.values()].some((u) => game.has(repoKey(u)));
 }
@@ -1169,7 +1443,7 @@ function ghIsEvidenceRepo(ctx: ShellContext | undefined, repo: string | undefine
   if (ghIsGameRepo(ctx, repo, dir)) return true;
   const gated = (r: string) => evidenceGated(repoKey(r).replace(/^github\.com\//, ''));
   if (repo) return gated(repo);
-  const remotes = dir ? ctx?.remotes(dir) : undefined;
+  const remotes = dir ? now(ctx?.remotes(dir)) : undefined;
   return [...(remotes?.values() ?? [])].some(gated);
 }
 
@@ -1381,20 +1655,39 @@ export function checkShell(command: string, ctx?: ShellContext): string | undefi
           pushLost = raw[i];
         }
       }
-      const positionals = raw.slice(pushAt + 1).filter((w) => !w.startsWith('-'));
+      // w6815: a refspec set in config pushes (or deletes) what the command line does not show.
+      for (let i = 0; i < pushAt; i++) {
+        if (lower[i] === '-c' && /^(?:remote\.[^=]*\.(?:push|mirror)|push\.default|remote\.pushdefault)=/.test(lower[i + 1] ?? '')) {
+          return `git -c ${raw[i + 1]} push is blocked in sandboxes: a push refspec or mode set in config pushes or deletes branches the command does not name. Name the refspecs on the command line.`;
+        }
+      }
+      const args = readPushArgs(lower.slice(pushAt + 1));
+      const positionals = raw.slice(pushAt + 1).filter((w, k) => !w.startsWith('-') && !args.values.has(k));
       const remote = positionals.length >= 2 ? positionals[0] : undefined;
       const srcs = positionals.slice(1).map((r) => (r.includes(':') ? r.slice(0, r.indexOf(':')) : r).replace(/^\+/, '')).filter(Boolean);
       const identity = checkPublicIdentity(ctx, positionals[0] ?? 'origin', srcs.length ? srcs : ['HEAD'], pushDir);
       if (identity) return identity;
-      for (const w of lower.slice(pushAt + 1)) {
-        if (w === '--force' || w.startsWith('--force=') || (/^-[a-z]+$/.test(w) && w.includes('f'))) {
-          return 'Force pushes are blocked in sandboxes. Use --force-with-lease on your own branch if you must rewrite it.';
-        }
-        if (w === '--delete' || (/^-[a-z]+$/.test(w) && w.includes('d')) || w.startsWith(':')) {
-          return 'Deleting remote branches is blocked in sandboxes.';
-        }
-        if (w === '--mirror' || w === '--all' || w === '--prune') return `git push ${w} is blocked in sandboxes; push your own branch.`;
+      if (args.force) return 'Force pushes are blocked in sandboxes. Use --force-with-lease on your own branch if you must rewrite it.';
+      if (args.blocked) return `git push ${args.blocked} is blocked in sandboxes; push your own branch.`;
+      // w6815: a delete (`--delete`/`-d` names branches; a `:<branch>` refspec deletes one) passes for a feature branch and is
+      // refused for master, main and the release branches (server/protectedBranches.ts), on every repo.
+      const deleting = args.deleting;
+      let positional = 0;
+      for (const [k, w] of lower.slice(pushAt + 1).entries()) {
+        const rw = raw[pushAt + 1 + k];
+        if (args.values.has(k)) continue;
         if (w.startsWith('+')) return 'Force pushes (+refspec) are blocked in sandboxes.';
+        if (!w.startsWith('-')) positional++;
+        const deleted = w.startsWith(':') ? rw.slice(1) : deleting && !w.startsWith('-') && positional >= 2 ? rw : undefined;
+        if (deleted !== undefined) {
+          const refused = judgeBranchDelete(deleted);
+          if (refused) return refused;
+          const target = remoteBranchOf(ctx, deleted, positionals[0] ?? 'origin', pushDir);
+          if (typeof target === 'string') return target;
+          ctx?.deletes?.push({ route: 'git push', dir: pushDir, remote: positionals[0] ?? 'origin', branch: deleted.replace(/^refs\/heads\//i, ''), sha: target.sha });
+          continue;
+        }
+        if (deleting && !w.startsWith('-')) continue;
         if (!w.startsWith('-')) {
           const dst = w.includes(':') ? w.slice(w.indexOf(':') + 1) : w;
           // w3111: `git push origin HEAD` pushes the checked-out branch under its own name, so judge that name.
@@ -1423,6 +1716,9 @@ export function checkShell(command: string, ctx?: ShellContext): string | undefi
       const rAt = lower.findIndex((w) => w === '-r' || w === '--repo');
       const repoFlag = rAt >= 0 ? raw[rAt + 1] : (raw.find((w) => w.toLowerCase().startsWith('--repo='))?.slice('--repo='.length) ?? ghRepoEnv);
       if (sub === 'repo delete') return "gh repo delete is blocked: deleting a repository is the user's call, done by hand.";
+      // w6815: the other ways gh deletes or moves a ref: a release's tag, and the GraphQL ref mutations.
+      if (sub === 'release delete' && lower.includes('--cleanup-tag')) return 'gh release delete --cleanup-tag is blocked in sandboxes: it deletes the tag. Tags are never deleted from a sandbox.';
+      if (lower[1] === 'api' && lower.includes('graphql') && /\b(?:deleteref|updateref|updaterefs|createref)\b/.test(command.toLowerCase())) return 'Changing refs through the GitHub GraphQL API is blocked in sandboxes. Deleting a feature branch is allowed: gh api -X DELETE repos/<owner>/<repo>/git/refs/heads/<branch>, or git push origin --delete <branch>.';
       if (['repo rename', 'repo create', 'repo edit', 'repo archive', 'repo unarchive'].includes(sub)) {
         // rename's argument is the NEW name: its target is -R or the directory's repo. create's is the repo it makes.
         const arg = sub === 'repo rename' ? undefined : ghRepoArgument(raw);
@@ -1438,19 +1734,30 @@ export function checkShell(command: string, ctx?: ShellContext): string | undefi
       // w1166: a PR opened into develop before it was retired (or by a session on older code) is not merged there: #1579
       // merged into develop at 23:20 UTC on 2026-10-12, after the last sweep into master, and had to be carried over again.
       if (sub === 'pr merge' && ctx?.prBase && ghIsGameRepo(ctx, repoFlag, dir)) {
-        const base = ctx.prBase(ghPrMergeArgument(seg), repoFlag, dir);
+        const base = now(ctx.prBase(ghPrMergeArgument(seg), repoFlag, dir));
         if (base && RETIRED_BRANCH.test(base)) return retiredMerge(ghPrMergeArgument(seg));
       }
       // w3088: then its Evidence check, as ff-pr merge runs it, on the game repo and ffu (w3098).
       if (sub === 'pr merge' && ctx?.evidence && ghIsEvidenceRepo(ctx, repoFlag, dir)) {
-        const refused = ctx.evidence(ghPrMergeArgument(seg), repoFlag, dir, ctx.env);
+        const refused = now(ctx.evidence(ghPrMergeArgument(seg), repoFlag, dir, ctx.env));
         if (refused) return refused;
       }
       if (lower[1] === 'api') {
-        const method = lower.find((w, i) => (lower[i - 1] === '-x' || lower[i - 1] === '--method') && !!w)?.toUpperCase();
+        // `-X DELETE`, `--method DELETE`, `--method=DELETE` and `-XDELETE` (w6815: the last two were read as no method).
+        const method = lower
+          .map((w, i) => (lower[i - 1] === '-x' || lower[i - 1] === '--method' ? w : w.startsWith('--method=') ? w.slice(9) : /^-x[a-z]+$/.test(w) ? w.slice(2) : undefined))
+          .find((w) => !!w)
+          ?.toUpperCase();
         const writes = (method && method !== 'GET') || lower.some((w) => w === '-f' || w === '--field' || w === '--raw-field' || w === '--input');
-        if (writes && lower.some((w) => /\/git\/refs|\/branches|\/protection|\/merges|\/rulesets/.test(w))) {
-          return 'Rewriting branches or refs through the GitHub API is blocked in sandboxes.';
+        // w6815: DELETE of one branch's ref (repos/<owner>/<repo>/git/refs/heads/<branch>, no body) passes for a feature
+        // branch and is refused for master, main and the release branches (server/protectedBranches.ts).
+        const refDelete = method === 'DELETE' ? ghApiBranchDelete(raw, lower) : undefined;
+        if (refDelete) {
+          const refused = judgeBranchDelete(refDelete.branch);
+          if (refused) return refused;
+          ctx?.deletes?.push({ route: 'gh api', dir, repo: refDelete.repo ?? repoFlag, branch: refDelete.branch });
+        } else if (writes && lower.some((w) => /\/git\/refs|\/branches|\/protection|\/merges|\/rulesets/.test(w))) {
+          return 'Rewriting branches or refs through the GitHub API is blocked in sandboxes. Deleting a feature branch is allowed: gh api -X DELETE repos/<owner>/<repo>/git/refs/heads/<branch>, or git push origin --delete <branch>.';
         }
         // w1166: the API's ways to open, retarget or merge a PR into the retired develop, as gh pr create/edit/merge are.
         const pulls = raw.map((w) => /(?:^|\/)repos\/([^/\s]+\/[^/\s]+)\/pulls(?:\/(\d+)(\/merge)?)?\/?$/i.exec(w)).find(Boolean);
@@ -1460,11 +1767,11 @@ export function checkShell(command: string, ctx?: ShellContext): string | undefi
           const intoDevelop = lower.some((w, i) => ['-f', '--field', '--raw-field'].includes(lower[i - 1] ?? '') && /^base=(?:refs\/heads\/)?develop$/.test(w));
           if (intoDevelop && !pulls[3]) return `PRs into the Final Factory game repo's develop are blocked. ${DEVELOP_RETIRED}`;
           if (pulls[3] && ctx?.prBase) {
-            const base = ctx.prBase(pulls[2], apiRepo, dir);
+            const base = now(ctx.prBase(pulls[2], apiRepo, dir));
             if (base && RETIRED_BRANCH.test(base)) return retiredMerge(pulls[2]);
           }
         }
-        const refused = writes && pulls?.[3] && ghIsEvidenceRepo(ctx, apiRepo, dir) ? ctx?.evidence?.(pulls[2], apiRepo, dir, ctx.env) : undefined;
+        const refused = writes && pulls?.[3] && ghIsEvidenceRepo(ctx, apiRepo, dir) ? now(ctx?.evidence?.(pulls[2], apiRepo, dir, ctx.env)) : undefined;
         if (refused) return refused;
         const pvr = lower.map((w) => /(?:^|\/)repos\/([^/\s]+\/[^/\s]+)\/private-vulnerability-reporting/.exec(w)?.[1]).find(Boolean);
         if (pvr && method && method !== 'GET' && ghIsGameRepo(ctx, pvr, dir)) return "Changing the game repo's security settings is the user's call, not an agent's.";

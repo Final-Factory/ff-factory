@@ -48,3 +48,28 @@ export async function measureAgentIntegrity(argv: string[], exec: Exec): Promise
     return { why: (e as Error).message.slice(0, 200) };
   }
 }
+
+/**
+ * w6883: the post-deploy smoke check. The gh, ff-pr and unity-slot shims (<root>\tools-medium\shims) all exec the agents'
+ * node (<root>\tools\node\node.exe); when that folder is left No-Read-Up (w6865: the daemon's start-up walk labelled the
+ * staged node, and the rename kept it), Git Bash at Low says "node.exe: Is a directory" or "Access is denied" and every
+ * one of them fails. So after each daemon start (every deploy restarts it), once the fence's labelling is done, the daemon
+ * runs `unity-slot status` in the agent Git bash, at Low as an agent does. Any answer from unitySlots.ts (a status line,
+ * or "No slot arbiter" when its file mailbox is idle) exits 0 and proves node runs; a non-zero exit is the failure.
+ */
+export function slotStatusArgv(lowBash: string, shim: string): string[] {
+  return [lowBash, '-c', `"${shim.replace(/\\/g, '/')}" status`];
+}
+
+/** Runs it: ok with the first line it printed, or the failure's first line (a WARNING in the daemon's log). */
+export async function lowSlotStatus(argv: string[], exec: Exec): Promise<{ ok: true; line: string } | { ok: false; why: string }> {
+  const first = (s: string) => s.split(/\r?\n/).map((l) => l.trim()).find(Boolean)?.slice(0, 200) ?? '';
+  try {
+    const r = await exec(argv[0], argv.slice(1), { timeoutMs: 60_000 });
+    const line = first(r.stdout) || first(r.stderr);
+    if (r.code === 0) return { ok: true, line: line || '(no output)' };
+    return { ok: false, why: `exit ${r.code}${line ? `: ${line}` : ''}` };
+  } catch (e) {
+    return { ok: false, why: first((e as Error).message) };
+  }
+}

@@ -1124,6 +1124,14 @@ without one means it is off or failing, worth a person's look.
     filed, the dispatcher is told to file it, once per request (w4225: w4207 sat Stalled 2 h on "ready for the pair run");
     a "wNNN: ready for <leg>, needs a non-<computer> computer" line from a worker with no check-in queues that leg on the
     other game computers (`Orchestrators.queueReadyLeg`), so the request reads Queued, not Stalled (w4225);
+    a `commit` that the game repo does not have is refused before anything is filed or started (w6206: w6187's run was filed
+    with a mistyped full sha, `20786882d8bd…`, whose first 10 characters matched PR #4382's real head `20786882d8c3…`, and
+    only its leg's own `gh pr view` caught it). `request_pair` and `start_agent` ask GitHub for the commit
+    (`server/gameDataDir.ts` `gameCommitAt`, the read the w6189 data-folder check uses). An unknown sha is refused with a
+    message that names it and, when its first 10 (then 7) characters name a real commit, that commit and the branches it
+    heads. A real full or short sha passes. When GitHub cannot be read, the run is placed and the reply carries a WARNING that
+    says the commit was not checked and why. A published player's own commit is not asked. The test runner turns the check
+    off (`FF_COMMIT_CHECK=off`, `scripts/testEnv.ts`); its tests replace `Agents.gameCommitAt`;
   - a worker that waits on the orchestrator for its own work stays Stalled and the line says so, adding "that is its own
     work" for a pair or two-machine check, a build, a test run or its CI (w1685). Such a worker is told at its turn's end,
     once per request (`Agents.ownWorkNudge`), and every worker's prompt says these are its own work.
@@ -1189,14 +1197,15 @@ without one means it is off or failing, worth a person's look.
       call all still apply, and the first refusal stops the rest. It widens nothing: whether to file is the orchestrator's
       call under the same rule as before (its person's words or a standing decision, else ask). The `[follow-ups to file]`
       message names it when the hand-up carries briefs (a report-only hand-up still says request_work) and says to answer
-      a message from the person waiting in that turn first.
+      a message from the person waiting in that turn first. With `drop` it drops them instead (w6581, below).
     - **Handed-up follow-ups never leave a merged request waiting for days** (w4352, lothsahn). On 2026-11-15 about 20
       requests, most of them Ben's, sat 5 h to 8 days with their PRs merged, waiting on an orchestrator: the one reminder
       came at 6 h, and a stalled request was never reminded at all (`followUpStep` skips it). Now the ledger cleanup's
       `Orchestrators.handUpStep` (each full pass, open or stalled, with no busy worker on it) sends `[follow-ups to file]`
       again once 2 h after the hand-up (`HAND_UP_RESEND_MS`), saying what happens at 12 h. Until then the request's live
-      state (`handUpLive` in `shared/workState.ts`) is Waiting on input on "<Name>'s orchestrator" with `backlog` set, and
-      the Waiting tab lists it under "Orchestrators' backlog", not as a wait on a person.
+      state (`handUpLive` in `shared/workState.ts`) is Working on "<Name>'s orchestrator" (`orchestrator` and `backlog`
+      set; w6581): the orchestrator has it, so it is on nobody's Waiting on input tab. Until w6581 it read Waiting on
+      input, and lothsahn asked why w6534's row did when "it's yours".
     - **A hand-up never files itself: after 12 h it is its person's card** (w5577, rogue-worker audit w5451 item 19;
       lothsahn: "File it: after 12 h an unfiled hand-up becomes a card for me, never files itself"). From w4352 until
       w5577, FF Factory filed a hand-up left unfiled 12 h by itself (`autoFileHandUps`), so a hijacked or careless worker
@@ -1209,9 +1218,20 @@ without one means it is off or failing, worth a person's look.
       back as the repeat it is, never twice (a report-only hand-up becomes one request pointing at the report);
       **Drop them**, or a typed reason (`POST /api/work/<id>/handups/drop`, `dropHandUps`), sets `handedUp.dropped`. Either
       way nothing is pending after it and the request closes on its kept DONE (`recheckDone`). Only the person it was
-      handed up to (`handedUp.to`) may click; their orchestrator can still file them (`file_follow_ups`) or close the
-      request meanwhile. Records with `handedUp.autoFiled` from before w5577 still read as settled. Tests: "w5577: unfiled
-      handed-up follow-ups ..." in `orchestrators*.test.ts`, and the w5577 and w4352 tests in `w2969HandUp.test.ts`.
+      handed up to (`handedUp.to`) may click; their orchestrator can still file or drop them (`file_follow_ups`) or close
+      the request meanwhile. Records with `handedUp.autoFiled` from before w5577 still read as settled. Tests: "w5577:
+      unfiled handed-up follow-ups ..." in `orchestrators*.test.ts`, and the w5577 and w4352 tests in `w2969HandUp.test.ts`.
+    - **The orchestrator drops a hand-up its person decided, or one that is outdated** (w6581, lothsahn). Until w6581 the
+      orchestrator could only file them: w6534's `--waive-tests` hand-up, which lothsahn had already decided ("Keep it as
+      it is for master/development"), and others on w5599 and w5562 the same day sat unfiled and would have become
+      lothsahn's card at 12 h. `file_follow_ups` with `drop: true` and a `reason` (the person's words, quoted, or the fact
+      that made them outdated; refused without one) files nothing (`Orchestrators.dropFollowUps`). With no `items`, or
+      every item still open, it sets `handedUp.dropped` (by "<Name>'s orchestrator", the reason as its note) like the
+      card's Drop; with some items it adds them to `handedUp.droppedItems` and the rest stay to file, and a later
+      `file_follow_ups` skips a dropped item. The request's log quotes the reason. Once nothing is pending the card, if it
+      had one, is gone (`handUpCardOf`) and the request closes on its kept DONE (`recheckDone`). Only the orchestrator of
+      the person it was handed up to may drop. The `[follow-ups to file]` message says when to drop. Tests: "w6581: ..."
+      in `orchestratorsAsks.test.ts` and `w2969HandUp.test.ts`.
 - **If the blocker fails, it is flagged.** What it waited on stalled, or did not clear in its time: the request stalls
   (`stalled.kind` `blocked`) with the reason, for its people to close or reopen. What it waited on was declined or
   cancelled without delivering: a person must decide now, so it becomes a question to its requester (Waiting on input).
@@ -3065,7 +3085,7 @@ but the question it labelled ("brighten the lamps after w478?") was kept.
 | `[ledger]` | the dispatcher: after a restart or a fresh conversation, the requests still waiting (what it had not answered died with its process); and when requests are queued and a worker ends a turn, after 30 s of quiet, at least 2 minutes apart and at most 20 an hour (a wake that comes too soon waits) |
 | a failed worker of an open request | the dispatcher, as a `[work update]` |
 | a worker's still-open line handing the dispatcher legs to start ("the dispatcher starts the ten rows above"), with its report; a request running fewer legs than its people's standing "keep N running" (w2956) | the dispatcher, as a `[work update]` |
-| `[follow-ups to file]`: a worker's `hand_up_requests`, or a report saying it could not file the follow-up requests it wrote (w2969) | the orchestrator of the request's requester, once per hand-up, and once more 2 h after it while they are unfiled (w4352) |
+| `[follow-ups to file]`: a worker's `hand_up_requests`, or a report saying it could not file the follow-up requests it wrote (w2969) | the orchestrator of the request's requester, once per hand-up, and once more 2 h after it while they are unfiled (w4352); it files them, or drops them with a reason (`file_follow_ups` drop, w6581) |
 | `[standing agent]`, `[auto-delegation]` | the orchestrator of the agent's owner (the system payer when it has none): a request waiting for a click, or one its auto-approve rules filed (w527) |
 | `[unity blocked]` | the dispatcher, and the people whose workers are in that sandbox |
 | `[app restarted]`, `[machines]`, `[unity]`, `[host]`, the orchestrator inbox | the dispatcher. A person's orchestrator cut off mid-turn by a restart is told to pick its turn up again |
@@ -3240,7 +3260,8 @@ What his card showed (w1588, before): the dispatcher's restatement, the worker's
 orchestrator's `ask_person`):
 
 - **One question per decision**, in a plain sentence a person understands without opening anything. Several decisions are
-  several questions; the card asks them one at a time.
+  several questions; each is a card of its own with its own buttons (w6925), its answer recorded with
+  update_work answers_question <n>, and the wait clears when the last is answered.
 - **2 to 4 answers**, each a full sentence in the person's voice ("Put it in, without the newest step"), the one you recommend
   marked `recommended` (shown first, marked). An action is a question too: "Have you rebooted the m3 and logged in?" with
   "Done: the m3 is back" / "Not today".
@@ -3947,9 +3968,18 @@ orchestrator asks every question to its person with **`ask_person`**, one at a t
   line shows the question alone (`questionOf`), not the options.
 - **Typing still works** as ever: a message of theirs is read by the orchestrator whether or not buttons were shown.
 - **With the rest.** A reaction (w1039) still answers a yes-or-no proposal; `ask_person` is for choosing, and the brief says
-  to propose one action per sentence when a 👍 should do. A `[needs you]` (w1378) is asked with `ask_person` too: the worker's
-  own options, or the orchestrator's, as the buttons with its recommendation first, and the answer (the clicked label or the
-  typed words) is the `update_work` note as before. One question at a time: with two, ask the one that unblocks the other.
+  to propose one action per sentence when a 👍 should do. A `[needs you]` (w1378) that lists its answers is already a card with
+  them as buttons on the person's Waiting tab, so the orchestrator does not ask it again (w6813: its reworded `ask_person`
+  copies were second cards of the same question, w6778's #152099 and w6792's #152081; `cardCopyRefusal` refuses one once,
+  while the request is not blocked). One with no answers listed, or on a blocked request, is asked with `ask_person`: the
+  worker's options, or the orchestrator's, as the buttons with its recommendation first. The answer (the clicked label or the
+  typed words) is the `update_work` note as before, and it closes every open card that asks what the `[needs you]` asked,
+  whatever request the card names (`closeAsksAnsweredBy`, w6813). A reply to a card that only asks back (ends in a question
+  mark, quotes none of its answers: `onlyAsksBack`) leaves the card open (w6813: lothsahn's "What do you mean? …" closed
+  #152055 and "Can check run on any other machines?" closed #150635, and neither was asked again). Every open card shows,
+  whatever its request's state: a stalled or closed request's card says so (`orchestratorAsks`, w6813: six cards about
+  stalled, done and blocked requests were open in the store and on no tab). One question at a time: with two, ask the one
+  that unblocks the other.
 - **Tests:** `server/ask.test.ts` (the question's shape; a click is the person's message, attributed to them, in their own
   turn, and approves what they clicked; the lock after one choice; "chat more" sends nothing and settles nothing; the brief),
   `e2e/ask.spec.ts` (desktop and iPhone-sized: the card, the click and its lock over a reload, "chat more", the API's refusals).
@@ -3989,6 +4019,13 @@ alone (`personMessageView`, w3297). The orchestrator prompt's "How to work" says
 - The Dispatcher page has two tabs. Requests lists everyone's open requests, questions first, with the stalled and the closed ones behind
   links; a row opens to its brief, workers, pull requests, overlaps and log. Conversation is the dispatcher's log, read only. Where the
   composer would be, a line says nobody writes to the dispatcher and links "Talk to your orchestrator" (your own chat).
+- The ids an orchestrator names in its replies are links (w6216): a worker's session id (`b6c73b2b`, or the whole id),
+  a sandbox (`beast/agent4`), a machine (`BEAST`) and a request (`w6215`). A click opens its page in the right panel with
+  the chat beside it (a phone opens the page alone; Back returns to the chat). The renderer links them, not the
+  orchestrators, so past messages and every instance link with no brief change; only ids the page knows link, and an
+  8-character prefix two sessions share, an id in code, a link or a path stays text. Matcher: `shared/idLinks.ts`
+  (tests `server/idLinks.test.ts`); rendering: `web/src/components/IdLink.tsx`, switched on by `OrchestratorView.tsx`
+  for the orchestrators' chats only (e2e `e2e/idLinks.spec.ts`).
 - Decisions arrive in your chat as one-line notices ("Merged into w15: “Belts drop items…”") that open the request.
 - A message from another person arrives in your chat as an amber notice, open, with their name and text ("Lothsahn:
   Could you run the firewall script on BEAST?"); Open goes to their chat. Until you open your chat, the sidebar's

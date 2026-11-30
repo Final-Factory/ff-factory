@@ -1,10 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import { BenchRunners, holdsJob, RELEASE_LOOKS, STALE_JOB_MS, isOpsRunner, listenerLog, OPS_RUNNER_MARK, readListenerLog, runnerCensus, SETTLE_MS, type BenchRunnersDeps, type RunnersState } from '../machine/benchRunners.ts';
+import { BenchRunners, holdsJob, RELEASE_LOOKS, STALE_JOB_MS, isOpsRunner, listenerLog, OPS_RUNNER_MARK, readListenerLog, runnerCensus, SETTLE_MS, staleHook, type BenchRunnersDeps, type RunnersState } from '../machine/benchRunners.ts';
 import type { Proc } from '../machine/unity.ts';
+import { tmpDir } from './testTmp.ts';
 
 /**
  * w3112: on m3 on 2026-11-04 w3108 timed FFU under exclusive ticket t00001116 while the Mac's GitHub Actions runners
@@ -27,7 +27,7 @@ const NOW = Date.parse('2026-11-04T15:35:00Z');
 /** A listener that finished its last job long before the turn and has listened since. */
 const IDLE_LOG = '[2026-11-04 14:00:00Z INFO Terminal] WRITE LINE: 2026-11-04 14:00:00Z: Job check completed with result: Succeeded\n';
 
-function harness(o: { platform?: NodeJS.Platform; state?: RunnersState; opsRunner?: (root: string) => boolean } = {}) {
+function harness(o: { platform?: NodeJS.Platform; state?: RunnersState; opsRunner?: (root: string) => boolean; freshProcs?: () => Promise<Proc[]>; hook?: (root: string) => string | undefined; signalErr?: (pid: number, sig: string) => string | undefined } = {}) {
   const s = {
     holder: undefined as { ticket: string; ownerPid?: number } | undefined,
     procs: [...LISTENERS, ...JOB, LEFTOVER, ...OTHER] as Proc[],
@@ -56,6 +56,7 @@ function harness(o: { platform?: NodeJS.Platform; state?: RunnersState; opsRunne
     },
     signal: (pid, sig) => {
       s.signals.push(`${sig} ${pid}`);
+      return o.signalErr?.(pid, sig);
     },
     diag: (root) => {
       const rel = root.slice(H.length + 1);
@@ -70,6 +71,8 @@ function harness(o: { platform?: NodeJS.Platform; state?: RunnersState; opsRunne
     now: () => s.now,
     platform: o.platform ?? 'darwin',
     opsRunner: o.opsRunner,
+    freshProcs: o.freshProcs,
+    hook: o.hook,
   };
   return { s, r: new BenchRunners(d) };
 }
@@ -255,7 +258,7 @@ test('w3195: a listener whose log cannot be read is not paused (a job it holds c
 });
 
 test('w3195: readListenerLog reads the tail of the newest Runner_*.log in <root>/_diag', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'runner-'));
+  const root = tmpDir('runner-');
   assert.equal(readListenerLog(root), undefined);
   fs.mkdirSync(path.join(root, '_diag'));
   fs.writeFileSync(path.join(root, '_diag', 'Runner_20261104-060908-utc.log'), IDLE_LOG);
@@ -283,7 +286,7 @@ const FFU_RUNNER = [
 ].join('\n');
 
 test('w3195: the log read is the one the live listener writes, not a --version run newer by name', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'runner-'));
+  const root = tmpDir('runner-');
   const diag = path.join(root, '_diag');
   fs.mkdirSync(diag);
   const live = path.join(diag, 'Runner_20261106-084734-utc.log');
@@ -316,7 +319,7 @@ test('w3424: an operations runner (ff-ops-runner in its root) is never paused fo
 });
 
 test('w3424: isOpsRunner reads the mark file in the runner root', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ops-runner-'));
+  const root = tmpDir('ops-runner-');
   assert.equal(isOpsRunner(root), false);
   fs.writeFileSync(path.join(root, OPS_RUNNER_MARK), 'w3424: the shared FFU world deploy only\n');
   assert.equal(isOpsRunner(root), true);
@@ -393,4 +396,129 @@ test('w3698: a look whose listing never came back does not stop the later looks'
   s.now += 3 * 60_000;
   await r.tick();
   assert.deepEqual(s.signals, ['SIGSTOP 501', 'SIGSTOP 502', 'SIGSTOP 503']);
+});
+
+/**
+ * w6837: procs() is the daemon's listing cached up to 5 s (machine/sandboxes.ts), so the check right after a pause read
+ * the same listing the pause was decided on and could not see a job taken in that instant. w6846 (enforce): a listener a
+ * fresh listing shows busy is treated as busy: continued at once, kept off the paused list (so a restarted daemon does not
+ * hold it either), held while its job runs and paused once the job ends, all by the daemon's own looks with nobody at the
+ * machine. Continuing is the safe direction: a wrongly continued listener costs at most one job inside the hold, which the
+ * timing's wait_for_ci_quiet waits for; a wrongly paused one holds a job's lock unrenewed until GitHub drops the job.
+ */
+test('w6846: a job only a fresh listing shows after a pause continues that listener, and it is paused again once the job ends, unattended', async () => {
+  const worker: Proc = { pid: 620, ppid: 501, cmd: `${H}/actions-runner/bin/Runner.Worker spawnclient 1 2` };
+  let freshCalls = 0;
+  const { s, r } = harness({
+    freshProcs: async () => {
+      // the job the cached listing missed shows up here first; from then on the cached listing has it too
+      if (++freshCalls === 1) s.procs = [...LISTENERS, worker, ...OTHER];
+      return s.procs;
+    },
+  });
+  s.procs = [...LISTENERS, ...OTHER];
+  s.holder = { ticket: 't00006846' };
+  await r.tick();
+  assert.equal(freshCalls, 1);
+  assert.deepEqual(s.signals, ['SIGSTOP 501', 'SIGSTOP 502', 'SIGSTOP 503', 'SIGCONT 501']);
+  assert.deepEqual(r.paused().map((p) => p.pid), [502, 503]);
+  assert.deepEqual(s.written.at(-1)?.paused.map((p) => p.pid), [502, 503], 'the kept state does not hold it either');
+  assert.equal(s.log.filter((l) => /actions-runner \(listener pid 501\) took a job as it was paused \(a fresh listing shows it\): continued; paused once the job ends/.test(l)).length, 1);
+  assert.ok(!s.log.some((l) => /warn-only|fresh listing shows and the cached one missed/.test(l)), 'no warn line any more');
+  // its job runs: the next looks leave it running
+  s.now += 60_000;
+  await r.tick();
+  s.now += 60_000;
+  await r.tick();
+  assert.deepEqual(s.signals.slice(4), []);
+  // the job ends: the next look pauses it for the rest of the turn
+  s.procs = [...LISTENERS, ...OTHER];
+  s.now += 60_000;
+  await r.tick();
+  assert.deepEqual(s.signals.slice(4), ['SIGSTOP 501']);
+  assert.equal(freshCalls, 2, 'the second pause is checked against a fresh listing too');
+  assert.deepEqual(r.paused().map((p) => p.pid).sort(), [501, 502, 503]);
+  // the turn ends: all three take CI jobs again
+  s.holder = undefined;
+  await release(r);
+  assert.deepEqual(s.signals.slice(5).sort(), ['SIGCONT 501', 'SIGCONT 502', 'SIGCONT 503']);
+  assert.deepEqual(r.paused(), []);
+});
+
+test('w6846: a fresh-busy listener that cannot be continued stays on the paused list, so the release continues it', async () => {
+  const worker: Proc = { pid: 620, ppid: 501, cmd: `${H}/actions-runner/bin/Runner.Worker spawnclient 1 2` };
+  let refuse = true;
+  const { s, r } = harness({
+    freshProcs: async () => [...LISTENERS, worker, ...OTHER],
+    signalErr: (pid, sig) => (refuse && pid === 501 && sig === 'SIGCONT' ? 'access denied' : undefined),
+  });
+  s.procs = [...LISTENERS, ...OTHER];
+  s.holder = { ticket: 't00006846' };
+  await r.tick();
+  assert.deepEqual(r.paused().map((p) => p.pid), [501, 502, 503]);
+  assert.ok(s.log.some((l) => /listener pid 501\) took a job as it was paused \(a fresh listing shows it\) but could not be continued: access denied/.test(l)));
+  refuse = false;
+  s.holder = undefined;
+  await release(r);
+  assert.ok(s.signals.includes('SIGCONT 501'));
+  assert.deepEqual(r.paused(), []);
+});
+
+test('w6837: a failed fresh listing is logged and the pause goes on as before', async () => {
+  const { s, r } = harness({
+    freshProcs: async () => {
+      throw new Error('powershell timed out');
+    },
+  });
+  s.procs = [...LISTENERS, ...OTHER];
+  s.holder = { ticket: 't00006837' };
+  await r.tick();
+  assert.deepEqual(r.paused().map((p) => p.pid), [501, 502, 503]);
+  assert.ok(s.log.some((l) => /fresh listing for the check after a pause failed \(w6837\): powershell timed out/.test(l)));
+});
+
+/** w6837: BEAST's hook copies from 11-08 read <root>/tmp/bench.lock and parked nothing (w6841). Warn-only, once a ticket. */
+const OLD_HOOK = 'def default_lock():\n    root = os.environ.get("FF_WORKER_ROOT")\n    return os.path.join(root, "tmp", "bench.lock")\n';
+const NEW_HOOK = 'def default_lock():\n    if root and os.path.isdir(os.path.join(root, "daemon", "bench.queue")):\n        return os.path.join(root, "daemon", "bench.lock")\n';
+test('w6837: staleHook tells a pre-w5545 hook copy from a current one, and no hook from either', () => {
+  assert.equal(staleHook(OLD_HOOK), true);
+  assert.equal(staleHook(NEW_HOOK), false);
+  assert.equal(staleHook('moved = (daemon_rpc.info() or {}).get("benchLock")'), false);
+  assert.equal(staleHook(undefined), false);
+});
+
+test('w6837: a runner whose hook copy is stale is warned about once a ticket, and is still paused', async () => {
+  const hooks: Record<string, string | undefined> = { 'actions-runner': OLD_HOOK, 'ffu-runner': NEW_HOOK };
+  const { s, r } = harness({ hook: (root) => hooks[root.slice(H.length + 1)] });
+  s.procs = [...LISTENERS, ...OTHER];
+  s.holder = { ticket: 't00006837' };
+  await r.tick();
+  await r.tick();
+  const warned = s.log.filter((l) => /ci-park hook copy .* predates the moved bench queue/.test(l));
+  assert.equal(warned.length, 1);
+  assert.match(warned[0], /actions-runner's ci-park hook/);
+  // w6840: the third runner (ffw/ffu-runners/ffu-m3-2) has no hook at all: said once a ticket too
+  const missing = s.log.filter((l) => /has no ci-park hook/.test(l));
+  assert.equal(missing.length, 1);
+  assert.match(missing[0], /ffu-m3-2 has no ci-park hook/);
+  assert.deepEqual(r.paused().map((p) => p.pid), [501, 502, 503]);
+  s.holder = { ticket: 't00006838' };
+  await r.tick();
+  assert.equal(s.log.filter((l) => /predates the moved bench queue/.test(l)).length, 2);
+});
+
+test('w6845: the fresh listing is read only after a listener that took a job as it was paused is continued', async () => {
+  const order: string[] = [];
+  const { s, r } = harness({
+    freshProcs: async () => {
+      order.push(`fresh after ${s.signals.join(',')}`);
+      return s.procs;
+    },
+  });
+  s.procs = [...LISTENERS, ...OTHER];
+  s.afterPause = [...LISTENERS, { pid: 620, ppid: 501, cmd: `${H}/actions-runner/bin/Runner.Worker spawnclient 1 2` }];
+  s.holder = { ticket: 't00006845' };
+  await r.tick();
+  assert.deepEqual(order, ['fresh after SIGSTOP 501,SIGSTOP 502,SIGSTOP 503,SIGCONT 501']);
+  assert.deepEqual(r.paused().map((p) => p.pid), [502, 503]);
 });

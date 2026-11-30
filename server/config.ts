@@ -1,3 +1,4 @@
+import type { MoveRescueConfig } from './moveRescue.ts';
 import type { AttachmentConfig } from './attachments.ts';
 import type { ReviewConfig } from './review.ts';
 import type { DevRequestsConfig } from './devRequests.ts';
@@ -7,6 +8,7 @@ import path from 'node:path';
 import type { PermissionMode, ProjectView } from '../shared/types.ts';
 import { CLEANUP_SOFT_GB_DEFAULT } from '../shared/types.ts';
 import type { MinPriority } from '../shared/capacity.ts';
+import type { ExclusionMode } from './placement.ts';
 import { checkObject, dataRecoveries, readJsonDurable, writeFileDurable } from './durable.ts';
 import { staleOutputSettings, type StaleOutputSettings } from './staleOutput.ts';
 import { checkPoolConfig, type PoolConfig } from './tokenPool.ts';
@@ -345,6 +347,37 @@ export interface Config {
    */
   movedAwayWorkers?: 'off' | 'warn' | 'on';
   /**
+   * w6998 (server/moveRescue.ts): the move rescue of a worker whose request moves off its computer, by that computer:
+   * { default?, machines?: { <id>: mode } } of "off" (the recovery switch), "warn" (its daemon reads the worker's checkouts
+   * and temp folder, and the new worker's handover says what is there) or "on" (it also pushes what is not on origin to
+   * rescue branches and publishes the temp folder's files). Unset: lothdesktop "warn", the rest "off". Read live.
+   */
+  moveRescue?: MoveRescueConfig;
+  /**
+   * w6768 (Agents.resumeLost): a request whose worker's own check-in came due with nothing to deliver it (WorkItem.lostCheckIn).
+   * "on" (unset) resumes it elsewhere with the check-in's note: a worker on a computer away past the grace moves as a stopped
+   * worker's work does (w2544), a worker that is gone is replaced by a fresh worker where the work fits; "warn" only shows it
+   * Stalled and tells the dispatcher once (the recovery switch). Read live.
+   */
+  lostCheckIns?: 'warn' | 'on';
+  /**
+   * w6993 (PlaceAgain.lightSweep): whether a light agent folder's worker that already left it (placeReleased: an earlier
+   * folder of the same id was deleted under it, or it moved on; a worker placed in a folder has it cleared) still keeps the
+   * folder from being deleted. "warn" (unset) keeps today's rule (every worker ever recorded under the folder's id stopped
+   * with its work over) and journals once per folder the ones the new rule would delete, with the left workers that hold
+   * them; "on" deletes those (the daemon still refuses a folder with unpushed work, and a left worker that is live, not
+   * stopped, asking, or has a check-in or queued message ahead still holds it); "off" is today's rule without the journal
+   * line (the recovery switch). Read live.
+   */
+  lightSweepLeft?: 'off' | 'warn' | 'on';
+  /**
+   * w5985 (server/agentCensus.ts, placementCountOf): "on" makes placement count a machine's agents as capFull does (turns
+   * sent and not yet reported included, standing agents too) and take the larger of that and its daemon's census while
+   * the census is under 45 s old; "off" (unset) counts reported mid-turn sandbox sessions, as before (the recovery switch).
+   * It never stops or ends an agent. Read live.
+   */
+  placementAgentCount?: 'off' | 'on';
+  /**
    * w6050 (server/tmpWriteFence.ts): a worker's shell write into /tmp, /var/tmp, /private/tmp, /var/folders or a Windows
    * system temp folder outside its own folders. "on" (unset) refuses it in the PreToolUse guard; "warn" only notes it after
    * it ran (the w6008 stage: the recovery switch). Read when a worker's process starts, so a change reaches each worker at its
@@ -394,7 +427,7 @@ export interface Config {
    * (default 5) and when it is busy (default 60); between, it grows with the load.
    */
   timing?: { unavailableIdleMinutes?: number; unavailableBusyMinutes?: number };
-  masterBatch?: { enabled?: boolean; autoApprove?: { enabled?: boolean; maxPerDay?: number }; repo?: string; workflow?: string };
+  masterBatch?: { enabled?: boolean; autoApprove?: { enabled?: boolean; maxPerDay?: number }; repo?: string; workflow?: string; branches?: string[] };
   /** ffu's post-merge revert verdicts, handed to the reverted PR's request (w4930, server/ffuPostMerge.ts): on, Final-Factory/ffu, ci.yml by default. */
   ffuPostMerge?: { enabled?: boolean; repo?: string; workflow?: string };
   /**
@@ -676,9 +709,11 @@ export interface Config {
    * clears, machine ids in order; unset: beast (placement.ts DEFAULT_BUILD). Set with placement.build. `minPriority` (w1643):
    * machine id to the lowest priority of work it takes (high: high and urgent only; urgent: urgent only; a computer left out takes
    * all work). Set with placement.minPriority. `spillAtPercent` (w2054): the load past which new work spills down the list
-   * (placement.ts SPILL_AT_PCT, 50 when unset). Set with placement.spillAtPercent.
+   * (placement.ts SPILL_AT_PCT, 50 when unset). Set with placement.spillAtPercent. `exclusions` (w6754): what FF Factory
+   * does with a machine exclusion that cites no live reason (server/exclusionAudit.ts): warn (log it, the default), enforce
+   * (drop it and re-queue) or off. Set with placement.exclusions.
    */
-  placement?: { prefer?: string[]; avoid?: Record<string, string>; hold?: Record<string, string>; holdExcept?: Record<string, string[]>; live?: string[]; build?: string[]; minPriority?: Record<string, MinPriority>; spillAtPercent?: number };
+  placement?: { prefer?: string[]; avoid?: Record<string, string>; hold?: Record<string, string>; holdExcept?: Record<string, string[]>; live?: string[]; build?: string[]; minPriority?: Record<string, MinPriority>; spillAtPercent?: number; exclusions?: ExclusionMode };
   /** Paths no sandbox agent may write to or mention in a shell command (e.g. the live co-op checkout). */
   protectedPaths: string[];
   limits: {

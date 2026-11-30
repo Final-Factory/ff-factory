@@ -220,8 +220,8 @@ test("a daemon with the guard says so in its hello; its reports and state reach 
   const { fx } = world({ drive: false });
   const daemonFx: MachineGuardEffects = { ...fx, exists: (p) => (p === drive ? false : fs.existsSync(p)) };
   const sandboxes = { root: drive, maxSandboxes: 5, maxAgentsPerSandbox: 6, maxUnity: 2, diskWarnGB: 80, diskCriticalGB: 40 };
-  const d = new Daemon({ portalUrl: url, id: 'beast', token, repoPath: tmp, appDir: tmp, claude: 'no-such-claude', maxSessions: 3, maxEventsFile: null, sandboxes, hostGuard: SETTINGS }, () => ({}) as unknown as SessionHandle, PROBES, undefined, daemonFx);
-  const plain = new Daemon({ portalUrl: url, id: 'beast', token, repoPath: tmp, appDir: tmp, claude: 'no-such-claude', maxSessions: 3, maxEventsFile: null, sandboxes }, () => ({}) as unknown as SessionHandle, PROBES, undefined);
+  const d = new Daemon({ portalUrl: url, id: 'beast', token, repoPath: tmp, appDir: tmp, claude: 'no-such-claude', pinnedClaude: 'off', maxSessions: 3, maxEventsFile: null, sandboxes, hostGuard: SETTINGS }, () => ({}) as unknown as SessionHandle, PROBES, undefined, daemonFx);
+  const plain = new Daemon({ portalUrl: url, id: 'beast', token, repoPath: tmp, appDir: tmp, claude: 'no-such-claude', pinnedClaude: 'off', maxSessions: 3, maxEventsFile: null, sandboxes }, () => ({}) as unknown as SessionHandle, PROBES, undefined);
   t.after(async () => {
     d.shutdown();
     plain.shutdown();
@@ -449,6 +449,7 @@ test('w3721: the runner restart script starts the scheduled task naming the runn
   assert.match(s, /Start-Process -FilePath \(Join-Path \$root 'run\.cmd'\)/);
   assert.throws(() => runnerRestartScript("V:/x'; Write-Host hi"), /not a runner folder/);
   assert.throws(() => runnerRestartScript('/home/x/runner'), /not a runner folder/);
+  assert.throws(() => runnerRestartScript('V:/x\u2019; Write-Host hi'), /not a runner folder/);
 });
 
 test("w3328: below the critical line a disk clean-up request's worker starts on the machine while an ordinary worker is still refused; under the 3 GB floor it waits too", async () => {
@@ -614,7 +615,7 @@ test("w5906: the daemon's own ports: an idle agent with a pending check-in or a 
   fs.mkdirSync(drive);
   const { fx } = world();
   const sandboxes = { root: drive, maxSandboxes: 5, maxAgentsPerSandbox: 6, maxUnity: 2, diskWarnGB: 80, diskCriticalGB: 40 };
-  const d = new Daemon({ portalUrl: 'http://127.0.0.1:9', id: 'lothdesktop', token: 'x', repoPath: tmp, appDir: tmp, claude: 'no-such-claude', maxSessions: 3, maxEventsFile: null, sandboxes, hostGuard: SETTINGS }, () => ({}) as unknown as SessionHandle, PROBES, undefined, { ...fx, exists: (p) => fs.existsSync(p) });
+  const d = new Daemon({ portalUrl: 'http://127.0.0.1:9', id: 'lothdesktop', token: 'x', repoPath: tmp, appDir: tmp, claude: 'no-such-claude', pinnedClaude: 'off', maxSessions: 3, maxEventsFile: null, sandboxes, hostGuard: SETTINGS }, () => ({}) as unknown as SessionHandle, PROBES, undefined, { ...fx, exists: (p) => fs.existsSync(p) });
   t.after(() => {
     d.shutdown();
     fs.rmSync(tmp, { recursive: true, force: true });

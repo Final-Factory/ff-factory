@@ -4,17 +4,17 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
-import os from 'node:os';
 import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { JoinCodes, type JoinLimits, type TailnetDevice } from './machineJoin.ts';
-import { joinPage, machineJoinHttp, windowsInstaller, type MachineJoinDeps } from './machineJoinHttp.ts';
+import { joinPage, machineJoinHttp, windowsInstaller, withProject, type MachineJoinDeps } from './machineJoinHttp.ts';
+import { tmpDir } from './testTmp.ts';
 
 const FAKE_CRED = `ffm_coosego_${'FAKE'.repeat(11)}`;
 const CMD = fs.readFileSync(new URL('../scripts/worker/join.cmd', import.meta.url), 'utf8');
 
 async function serve(over: Partial<MachineJoinDeps> = {}, device: TailnetDevice | null = { name: 'desktop-coosego', tags: [] }) {
-  const codes = new JoinCodes(path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'ffjoinhttp-')), 'machine-joins.json'));
+  const codes = new JoinCodes(path.join(tmpDir('ffjoinhttp-'), 'machine-joins.json'));
   const records = new Map<string, { root?: string; awaitingInstall?: string; playOnly?: string }>();
   const enrolled: { machineId: string; tailnetName: string; limits: Required<JoinLimits>; portalUrl: string; by: string; platform?: string }[] = [];
   const reports: string[] = [];
@@ -232,4 +232,30 @@ test('w5516: the bootstrap is served with the portal\'s full commit written in, 
     t.after(u.close);
     assert.equal(await (await fetch(`${u.base}/join/windows.ps1`)).text(), "$PortalUrl = 'https://fff.tail1234.ts.net'; $PortalCommit = ''\n", String(bad));
   }
+});
+
+test("w57, w58: the bootstraps are served with the portal's own project: its name, Unity or not, and the repo the installer clones", async (t) => {
+  const marks = "$Name = '__FF_PROJECT_NAME__'; $Unity = '__FF_PROJECT_UNITY__'; $Repo = '__FF_PROJECT_REPO__'\n";
+  const script = (kind: string) => (kind === 'cmd' ? undefined : marks);
+  const served = async (over: Partial<MachineJoinDeps>) => {
+    const s = await serve({ script, ...over });
+    t.after(s.close);
+    return [await (await fetch(`${s.base}/join/windows.ps1`)).text(), await (await fetch(`${s.base}/join/unix.sh`)).text()];
+  };
+  // A Final Factory-style config: its repo, with Unity.
+  const ff = "$Name = 'Final Factory'; $Unity = 'true'; $Repo = 'https://github.com/Final-Factory/FinalFactory.git'\n";
+  assert.deepEqual(await served({ project: () => ({ name: 'Final Factory', unity: true, repoUrl: 'https://github.com/Final-Factory/FinalFactory.git' }) }), [ff, ff]);
+  // Lens Scout's: its own repo, no Unity.
+  const lens = "$Name = 'Lens Scout'; $Unity = 'false'; $Repo = 'https://github.com/bryding/lens-scout.git'\n";
+  assert.deepEqual(await served({ project: () => ({ name: 'Lens Scout', unity: false, repoUrl: 'https://github.com/bryding/lens-scout.git' }) }), [lens, lens]);
+  // A portal that says nothing: the installer's own defaults (Unity, and the repo install.ps1 and install.sh default to).
+  const none = "$Name = 'the project'; $Unity = 'true'; $Repo = ''\n";
+  assert.deepEqual(await served({}), [none, none]);
+});
+
+test('w57, w58: a project name or repo that could break out of a quoted string is not written in', () => {
+  const t = "'__FF_PROJECT_NAME__' '__FF_PROJECT_REPO__'";
+  assert.equal(withProject(t, { name: "Ken's $(evil) Game", unity: true, repoUrl: "https://github.com/a/b.git'; rm -rf /" }), "'Kens evil Game' ''");
+  assert.equal(withProject(t, { name: '', unity: false, repoUrl: 'git@github.com:a/b.git' }), "'the project' ''", 'an ssh URL is left to the installer (it clones over https)');
+  assert.equal(withProject(t, { name: 'X', unity: false, repoUrl: 'https://github.com/a/b.git' }), "'X' 'https://github.com/a/b.git'");
 });

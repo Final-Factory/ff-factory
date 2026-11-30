@@ -44,6 +44,12 @@ export interface MachineLinkVerdict {
   why?: string;
   /** Whether to refuse it now (only in "enforce"). */
   refuse: boolean;
+  /**
+   * w7234: the connection had no address when its check ran: it was already closed (Node clears socket.remoteAddress once a
+   * socket is destroyed; a daemon that gave up on a stalled portal leaves one behind). Nothing is served to it, but it says
+   * nothing about where the machine dials from: the callers never take it for a lockout (Machines.linkRefused, its alert).
+   */
+  gone?: boolean;
 }
 
 const WARN_EVERY_MS = 60 * 60_000;
@@ -53,6 +59,12 @@ const warned = new Map<string, number>();
 export function checkMachineLink(req: Req, mode: MachineLinkMode, kind: string, log: (line: string) => void = console.warn, now = Date.now()): MachineLinkVerdict {
   if (mode === 'off') return { address: '', refuse: false };
   const address = clientAddress(req);
+  if (!address) {
+    // w7234: on 2026-11-30 a portal stalled by its event loop logged "refused link /machine from :" for lothdesktop, and
+    // the lockout alert that followed had every daemon taken for locked out while each linked from its tailnet address.
+    log(`machine link: ${kind} closed before the portal read it (no address); not a refusal of its machine`);
+    return { address, why: 'the connection closed before the portal read its address', refuse: mode === 'enforce', gone: true };
+  }
   const why = tailnetOnly(req, 'the daemon link');
   if (!why) return { address, refuse: false };
   if (mode === 'enforce') {

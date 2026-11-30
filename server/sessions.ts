@@ -1795,6 +1795,8 @@ export class SessionManager {
   private queue: QueuedSend[] = [];
   private readonly queueFile?: string;
   private drainTimer?: NodeJS.Timeout;
+  /** Every session was stopped with no filter: the manager is done and drains nothing more (stopAll). */
+  private done = false;
   /**
    * A machine session's place is full of mid-turn agents (its sandbox, or the machine's agent cap): why, or undefined.
    * Set by MachineManager. The portal runs no workers of its own (w510), so only a machine's limits apply.
@@ -1852,6 +1854,8 @@ export class SessionManager {
    * when a pull request of its request merged during its session and the message went to a fresh session in the same
    * sandbox, so it is not delivered here. Checked last, once nothing holds the message. Set by Agents.
    */
+  /** w6381: false when freshStart would answer false and change nothing (read-only; drainOnce asks it inside its memo). */
+  freshStartMaybe?: (s: SessionHandle, m: { images?: ImageInput[] }) => boolean;
   freshStart?: (s: SessionHandle, m: { text: string; from: 'human' | 'orchestrator' | 'system'; images?: ImageInput[]; requestedBy?: Requester; attachments?: DeliveredAttachment[] }) => boolean;
   /**
    * Why a worker's live process must restart on the FF Factory code its machine runs now before its next turn (w1166: an
@@ -2184,6 +2188,7 @@ export class SessionManager {
 
   /** Deliver the queued messages that may go now, in order. Returns how many went. */
   drain(now = Date.now()): number {
+    if (this.done) return 0;
     // w3843: a drain asked during one (a placement that failed at once drains from its finally) runs after it. Run inside,
     // it walked the whole queue again (once per sandbox tried) and the outer pass went on over a queue it had changed.
     if (this.draining) {
@@ -2213,9 +2218,24 @@ export class SessionManager {
   private drainOnce(now: number): number {
     let sent = 0;
     // w3843: what changes placement (a send, a drop, a fresh start) runs without the drain's memo of places and claims.
-    const free = <T>(fn: () => T): T => (this.placementFree ? this.placementFree(fn) : fn());
+    // w6381: one inside another (deliver's drop) runs as it is: the outer one empties the memo as it ends, after both.
+    let freeing = false;
+    const free = <T>(fn: () => T): T => {
+      if (freeing || !this.placementFree) return fn();
+      freeing = true;
+      try {
+        return this.placementFree(fn);
+      } finally {
+        freeing = false;
+      }
+    };
     // A session whose first waiting message cannot go keeps the rest waiting too, so its messages go in order (w496).
     const held = new Set<string>();
+    // w6513: machines a send of this pass found offline (deliver). The next sends there throw the same at once
+    // (MachineManager.dispatchSend's first check) and change no placement, so they run inside the memo: each free() emptied
+    // it, and the next message for an online machine built claims and places again (lothdesktop's 5.0 s block at 15:44Z on
+    // 2026-11-27, its daemon away). The same deliver runs: the same holds, lastError and give-ups.
+    const offline = new Set<string>();
     for (const q of [...this.queue]) {
       if (held.has(q.id)) continue;
       const s = this.sessions.get(q.id);
@@ -2289,7 +2309,10 @@ export class SessionManager {
       const refused = q.capRefusedAt && now - (Date.parse(q.capRefusedAt) || 0) < CAP_REFUSED_HOLD_MS ? q.why : undefined;
       let hold = onHold ?? (restart || this.fullFor(s) || refused);
       // w1532: a paused machine's worker hands its requests back instead of waiting for the unpause; the message goes with them.
-      if (onHold && free(() => this.pauseHeld?.(s, q.text))) {
+      // w6381: the check reads only (MachinePause.heldResume) and runs inside the memo; only the drop empties it. Run in free(),
+      // each message held on a computer (beast's daemon dropping) made the next one build claims and places again (1.1-1.7 s
+      // under drainOnce at 13:52Z and 13:59Z, 2026-11-27, each right after "machine beast disconnected").
+      if (onHold && this.pauseHeld?.(s, q.text)) {
         drop();
         continue;
       }
@@ -2321,17 +2344,25 @@ export class SessionManager {
         continue;
       }
       // w2043: a pilot worker whose pull request merged goes on in a fresh session; the message goes there.
-      if (free(() => this.freshStart?.(s, q))) {
+      // w6381: freshStart's own check first, inside the memo: a free() wipes it, and for each message delivered (most, none
+      // due) the next one's fullFor and roomMove built claims and places again (1.4 s under drainOnce at 12:01Z, 2026-11-27).
+      if ((this.freshStartMaybe?.(s, q) ?? true) && free(() => this.freshStart?.(s, q))) {
         drop();
         continue;
       }
-      if (free(() => this.deliver(s, q, now, held, drop))) sent++;
+      const mid = s.info.machineId;
+      if (mid && offline.has(mid) ? this.deliver(s, q, now, held, drop) : free(() => this.deliver(s, q, now, held, drop))) sent++;
+      else if (mid && OFFLINE.test(this.deliverError ?? '') && this.deliverError!.startsWith(`machine ${mid} `)) offline.add(mid);
     }
     return sent;
   }
 
+  /** w6513: why the last deliver's send failed (drainOnce's offline machines), or undefined once it went. */
+  private deliverError?: string;
+
   /** One queued message nothing holds goes to its session's process (drainOnce): true once sent, else kept or given up. */
   private deliver(s: SessionHandle, q: QueuedSend, now: number, held: Set<string>, drop: () => void): boolean {
+    this.deliverError = undefined;
     try {
       this.lastResumeOf.set(q.id, q.resumeOf);
       s.send(q.text, q.from, q.uuid, q.images, q.requestedBy, q.attachments, !!q.relay);
@@ -2341,6 +2372,7 @@ export class SessionManager {
       // Removed only once delivered (w496: a worker's brief was dropped when LothDesktop's daemon was outdated):
       // tried again on the next pass, given up only after QUEUE_HOLD_MS, or POOL_HOLD_MS while only its pool holds it (w1129).
       const why = (e as Error).message;
+      this.deliverError = why;
       // w5921: the dispatcher waits for its pool's reset like a worker (a weekly reset can be days away), but parks nothing.
       const pool = (s.info.kind === 'worker' || (s.info.kind === 'orchestrator' && s.info.orchestratorRole === 'dispatcher')) && poolHeld(e);
       if (pool !== (q.on === 'pool')) {
@@ -2434,8 +2466,12 @@ export class SessionManager {
         this.parkOnPool(s, e);
         return uuid;
       }
-      if (!opts.hold) throw e;
-      return queue((e as Error).message, 'machine');
+      // w7018: a stopped worker's machine offline is a machine to wait for (as for a released one, w643): the message is
+      // held and goes when the daemon says hello again, or AWAY_RULES moves the worker once the computer is away past the
+      // grace (w2544). Measured 2026-11-22..29: at least 16 message_agent calls refused so, the dispatcher's and people's.
+      const msg = (e as Error).message;
+      if (!opts.hold && !(s.info.kind === 'worker' && !s.live && OFFLINE.test(msg) && msg.startsWith(`machine ${s.info.machineId} `))) throw e;
+      return queue(msg, 'machine');
     }
   }
 
@@ -2491,8 +2527,15 @@ export class SessionManager {
    * The server is stopping: every process goes (all of them, or those `which` picks), but what each was doing is kept
    * for the next server.
    */
-  stopAll(which: (s: SessionHandle) => boolean = () => true) {
-    for (const s of this.sessions.values()) if (which(s)) s.stop(false);
+  /**
+   * Stop the sessions `which` picks. With none named, every session, and the manager is done: its half-minute drain stops
+   * too (w5915: a test's manager drained on after its test ended, into the folder that test had removed, ENOENT).
+   */
+  stopAll(which?: (s: SessionHandle) => boolean) {
+    for (const s of this.sessions.values()) if (!which || which(s)) s.stop(false);
+    if (which) return;
+    this.done = true;
+    clearInterval(this.drainTimer);
   }
 
   /** Save a session's info after a field was set on it from outside (w1749: its owed compaction). */

@@ -43,6 +43,7 @@ import { PR2395_DIFF, W1958_0459, W1958_1632, W2651_0457, W2651_2051 } from './p
 import { startTestMachine, type TestMachineOptions } from './testMachine.ts';
 import { afterMergeReason } from './ledgerRules.ts';
 import { doneIdsIn, legDoneIdsIn } from './ledgerRules.ts';
+import { PAIR_FILED_BY, pairAskWords, type CommitVerdict, type DataDirVerdict } from './gameDataDir.ts';
 import { legacyFit, roomForWork, timedLine, type Computer, type RoomNow } from './placement.ts';
 import type { Occupant } from './timedLegPlace.ts';
 import { decisionsOn } from '../shared/waiting.ts';
@@ -240,6 +241,7 @@ test('w2041: w1976 as it happened: a retry of a spent pair run cancels it and fi
   assert.deepEqual(n.sessionIds, [], 'fresh legs: none of the old run carries over');
   assert.equal(n.pair!.retryOf, first);
   assert.deepEqual(n.pair!.avoid, ['lothlaptop'], 'the offline client computer; the host computer pc is fine');
+  assert.deepEqual(n.pair!.failedOn, ['lothlaptop'], 'w6758: the server records where the leg failed, the audit\'s reason to keep it off (w6754)');
   assert.match(n.constraints ?? '', /not on lothlaptop$/);
   assert.match(n.brief, new RegExp(`This is a retry of ${first}.*no leg goes on lothlaptop`));
   assert.match(unfitWhy(n, 'lothlaptop', undefined) ?? '', /^lothlaptop is where an earlier leg of this pair run failed/);
@@ -385,10 +387,15 @@ test('w4596: request_pair legs 1 files a pair run of 1 leg that no Mac takes, an
 test('w4618: request_pair without legs files one leg on the default lab, and two when it names a reason to need computers at once (cross_os, steam, timed, split, a pair lab, pair_relay); a count passed outright stands', async (t) => {
   const env = await twoComputers(t);
   const { store } = env;
+  // w6852: the ledger's status question, 3 s after each worker's first turn ends without its request's status, is a turn of
+  // that worker's in pc/alpha: a stall on a loaded BEAST let w4571's land as w4707's worker started there, refused as the
+  // sandbox was busy (as w5915 in orchestratorsGates.test.ts). This test is about request_pair, not the question.
+  env.agents.orchestrators.statusAskDelayMs = 3_600_000;
   const ids = ['w4571', 'w4701', 'w4702', 'w4703', 'w4704', 'w4705', 'w4706', 'w4707', 'w4708'];
   putRequests(store, ids.map((id) => ({ id, by: BEN, status: 'active' as const })));
   const file = async (id: string, extra: Record<string, unknown>) => {
-    const a = await startedFor(env, id);
+    // w6852: its first turn given a minute (5 s by default): a stall on a loaded BEAST outran 5 s; the turn is what it waits for.
+    const a = await startedFor(env, id, {}, 60_000);
     const out = String(await a.h.request_pair!({ what: `MP scenarios for ${id}`, brief: 'Play MP-station-drive-join host + client with ffnightly.py run on the default lab; pass: 0 diverged.', ...extra }));
     const p = /^Filed (w\d+)/.exec(out);
     assert.ok(p, out);
@@ -840,14 +847,15 @@ test('w5965: request_pair marks a pair run of a pre-w5297 player from its words 
   env.machines.update('pc', { platform: 'win32', fence: { state: 'off', agentIntegrity: 'medium' } });
   const out = String(await read.h.request_pair!({ what: 'MP-activity-fingerprint on pre-1.0', brief: 'Build the 0.50 line at ac80d7b0 and run MP-activity-fingerprint.' }));
   const p = store.work.get(/^Filed (w\d+)/.exec(out)![1])!;
-  assert.equal(p.pair?.legacyData, LEGACY_READ);
+  // w6189: no commit given, so nothing could be checked for the FF_GAME_DATA_DIR backport: it stays marked, and says why.
+  assert.equal(p.pair?.legacyData, `${LEGACY_READ}; no commit was given, so FF Factory could not check it for the FF_GAME_DATA_DIR backport (pass commit; w6189)`);
   assert.match(out, /only on Windows computers whose sandbox agents were measured at Medium integrity \(or a Mac whose fence is off\), never Linux \(its player predates w5297/);
   // w5988: its brief says how to check the level, with Windows' whoami.exe (Git Bash's is coreutils).
   assert.ok(p.brief.includes(LEGACY_INTEGRITY_CHECK), p.brief);
   assert.match(LEGACY_INTEGRITY_CHECK, /MSYS2_ARG_CONV_EXCL='\*' "\$SYSTEMROOT\/System32\/whoami\.exe" \/groups/);
   const said = await startedFor(env, 'w5945');
   const out2 = String(await said.h.request_pair!({ what: 'MP-activity-fingerprint at ac80d7b0', brief: 'Run it.', legacy_data: 'ac80d7b0 is 0.50.0.47' }));
-  assert.equal(store.work.get(/^Filed (w\d+)/.exec(out2)![1])!.pair?.legacyData, 'ac80d7b0 is 0.50.0.47');
+  assert.match(store.work.get(/^Filed (w\d+)/.exec(out2)![1])!.pair?.legacyData ?? '', /^ac80d7b0 is 0\.50\.0\.47; no commit was given/);
   const none = await startedFor(env, 'w5946');
   const out3 = String(await none.h.request_pair!({ what: 'MP-activity-fingerprint on pre-1.0', brief: 'Run it.', legacy_data: 'none' }));
   assert.equal(store.work.get(/^Filed (w\d+)/.exec(out3)![1])!.pair?.legacyData, undefined);
@@ -921,7 +929,372 @@ test('w6003: legacyFit says "no computer fits", naming each computer and why, an
   assert.deepEqual(ok.fits, ['lab']);
 });
 
+// w6189 (for lothsahn): game PR #4357 backported FF_GAME_DATA_DIR to pre-1.0, and w6122 ran 5 of 5 MP scenarios of such a
+// player at Low integrity on lothdesktop, yet request_pair refused w6187's pair check of PR #4382 (head 20786882d8, which
+// carries #4357) as a pre-w5297 run. The mark is now decided per commit, from GameDataPaths.cs at that commit.
+const W6189_NEW = '20786882d8aa00000000000000000000000000aa';
+const fakeDataDir = (commit: string): Promise<DataDirVerdict> =>
+  Promise.resolve(W6189_NEW.startsWith(commit) ? { reads: true, commit: W6189_NEW }
+    : commit.startsWith('ac80d7b0') ? { reads: false, checked: true, why: 'Assets/Scripts/FFCore/GameData/GameDataPaths.cs at ac80d7b0 does not read FF_GAME_DATA_DIR: it predates the backport (game PR #4357; w6189)' }
+    : { reads: false, checked: false, why: `GitHub knows no commit ${commit.slice(0, 10)} in Final-Factory/FinalFactory, so FF Factory could not check it for the FF_GAME_DATA_DIR backport (w6189)` });
+
+test('w6189: request_pair files a pre-1.0 pair run whose commit has the FF_GAME_DATA_DIR backport for a Low-integrity Windows sandbox, and still refuses an older or uncheckable commit', async (t) => {
+  const env = await setupOnMachine(t);
+  const { store, agents } = env;
+  agentsRoom(agents, []);
+  agents.gameDataDirAt = fakeDataDir;
+  putRequests(store, [{ id: 'w6187', by: LOTH }, { id: 'w6190', by: LOTH }, { id: 'w6191', by: LOTH }]);
+  env.machines.update('pc', { platform: 'win32', fence: { state: 'on', kind: 'low', agentIntegrity: 'low' } });
+  const ask = { what: 'MP determinism check of PR #4382 on pre-1.0', brief: 'Build the 0.50 line at the PR head and run the MP scenarios.' };
+  const withBackport = await startedFor(env, 'w6187');
+  const out = String(await withBackport.h.request_pair!({ ...ask, commit: '20786882d8' }));
+  const p = store.work.get(/^Filed (w\d+)/.exec(out)![1])!;
+  assert.equal(p.pair?.legacyData, undefined, 'not a pre-w5297 run');
+  // w6458: newPair's own text and pairAskWords share PAIR_FILED_BY, so the stored run gives the worker's words back.
+  assert.deepEqual(pairAskWords(p), { what: ask.what, brief: ask.brief });
+  assert.match(p.pair?.dataDirChecked ?? '', /^its player at 20786882d8 reads FF_GAME_DATA_DIR \(Assets\/Scripts\/FFCore\/GameData\/GameDataPaths\.cs, the backport of game PR #4357\)/);
+  assert.match(out, /Not a pre-w5297 run: its player at 20786882d8 reads FF_GAME_DATA_DIR/);
+  // Placement lets its leg on the Low-integrity Windows computer.
+  assert.equal(unfitWhy(p, 'pc', { pc: { platform: 'win32', fence: 'on', agentIntegrity: 'low' } }), undefined);
+  // Its words alone say nothing either way about a commit legacy_data names: the commit decides.
+  const said = await startedFor(env, 'w6190');
+  const before = store.work.size;
+  await assert.rejects(
+    async () => said.h.request_pair!({ ...ask, commit: 'ac80d7b0', legacy_data: 'ac80d7b0 is 0.50.0.47' }),
+    /^Error: Nothing filed: no computer fits a pair run of a pre-w5297 player \(ac80d7b0 is 0\.50\.0\.47; Assets\/Scripts\/FFCore\/GameData\/GameDataPaths\.cs at ac80d7b0 does not read FF_GAME_DATA_DIR: it predates the backport/,
+  );
+  const unknown = await startedFor(env, 'w6191');
+  await assert.rejects(
+    async () => unknown.h.request_pair!({ ...ask, commit: 'deadbeef12' }),
+    /^Error: Nothing filed: no computer fits a pair run of a pre-w5297 player \(read from its words.*; GitHub knows no commit deadbeef12 in Final-Factory\/FinalFactory, so FF Factory could not check it/,
+  );
+  // A check that throws fails closed too.
+  agents.gameDataDirAt = () => Promise.reject(new Error('gh: command not found'));
+  await assert.rejects(async () => unknown.h.request_pair!({ ...ask, commit: '20786882d8' }), /FF Factory could not check 20786882d8 for the FF_GAME_DATA_DIR backport \(gh: command not found/);
+  assert.equal(store.work.size, before, 'nothing filed for the refused ones');
+});
+
+test('w6189: start_agent decides a marked pair run per commit too: the backport starts on a Low-integrity Windows sandbox, an older or uncheckable commit is refused', async (t) => {
+  const env = await setupOnMachine(t);
+  const { store, dispatcher, call, machines, agents } = env;
+  agents.gameDataDirAt = fakeDataDir;
+  putRequests(store, [
+    { id: 'w6188', by: LOTH, status: 'queued', queuedFor: { at: T0 }, pair: { legs: 1, legacyData: LEGACY_READ, commit: '20786882d8' } },
+    { id: 'w6192', by: LOTH, status: 'queued', queuedFor: { at: T0 }, pair: { legs: 1, legacyData: 'ac80d7b0 is 0.50', commit: 'ac80d7b0' } },
+    { id: 'w6193', by: LOTH, status: 'queued', queuedFor: { at: T0 }, pair: { legs: 1, legacyData: LEGACY_READ, commit: 'deadbeef12' } },
+  ]);
+  machines.update('pc', { platform: 'win32', fence: { state: 'on', kind: 'low', agentIntegrity: 'low' } });
+  const start = (id: string) => call(dispatcher().info, 'start_agent', { work_id: id, prompt: 'Run the MP scenarios on the 0.50 line.', title: 'pair', sandbox: 'pc/alpha' });
+  for (const id of ['w6192', 'w6193']) {
+    const r = await start(id);
+    assert.equal(r.isError, true, id);
+    assert.match(r.text, /leg 1 \(the host\) on pc\/alpha: pc: its sandbox agents were measured at Low integrity.*Nothing was started\./, id);
+    assert.deepEqual(store.work.get(id)!.sessionIds, [], id);
+  }
+  const ok = await start('w6188');
+  assert.equal(ok.isError, false, ok.text);
+  const w = store.work.get('w6188')!;
+  assert.equal(w.sessionIds.length, 1);
+  assert.equal(w.pair?.legacyData, undefined);
+  assert.match(w.pair?.dataDirChecked ?? '', /reads FF_GAME_DATA_DIR/);
+  assert.ok(w.log.some((l) => /start_agent: its player at 20786882d8 reads FF_GAME_DATA_DIR/.test(l)), w.log.join('\n'));
+});
+
+// w6235 (w6192's review of PR #1402): nit 1, nothing failed with the sameCommit guard in filePair removed; and its
+// should-fix-later point, legacy_data about another player than `commit` (a Steam 0.50 build) was cleared by that commit's file.
+const W6235_OTHER = 'ac80d7b0bb00000000000000000000000000000b';
+test('w6235: request_pair keeps the mark when the verdict is for another commit, or legacy_data names another player', async (t) => {
+  const env = await setupOnMachine(t);
+  const { store, agents } = env;
+  agentsRoom(agents, []);
+  putRequests(store, [{ id: 'w6236', by: LOTH }, { id: 'w6237', by: LOTH }]);
+  env.machines.update('pc', { platform: 'win32', fence: { state: 'on', kind: 'low', agentIntegrity: 'low' } });
+  const ask = { what: 'MP determinism check of PR #4382 on pre-1.0', brief: 'Build the 0.50 line at the PR head and run the MP scenarios.', commit: '20786882d8' };
+  const before = store.work.size;
+  // A positive read, but of another commit than the pair's: the pair's own commit was never checked.
+  agents.gameDataDirAt = () => Promise.resolve({ reads: true, commit: W6235_OTHER });
+  const wrong = await startedFor(env, 'w6236');
+  await assert.rejects(
+    async () => wrong.h.request_pair!(ask),
+    /^Error: Nothing filed: no computer fits a pair run of a pre-w5297 player \(read from its words.*; FF Factory's check answered for ac80d7b0bb, not 20786882d8, so 20786882d8 was not checked/,
+  );
+  // The commit reads FF_GAME_DATA_DIR, but legacy_data says the host runs a Steam 0.50 build: that player was not checked.
+  agents.gameDataDirAt = fakeDataDir;
+  const steam = await startedFor(env, 'w6237');
+  await assert.rejects(
+    async () => steam.h.request_pair!({ ...ask, legacy_data: 'the host runs the Steam pre-1.0 0.50.0.47 build' }),
+    /^Error: Nothing filed: no computer fits a pair run of a pre-w5297 player \(the host runs the Steam pre-1\.0 0\.50\.0\.47 build; its legacy_data names build 0\.50\.0\.47, but FF Factory checked only 20786882d8/,
+  );
+  assert.equal(store.work.size, before, 'nothing filed');
+});
+
+test('w6235: start_agent keeps the mark when the verdict is for another commit, or the mark names another player', async (t) => {
+  const env = await setupOnMachine(t);
+  const { store, dispatcher, call, machines, agents } = env;
+  putRequests(store, [
+    { id: 'w6238', by: LOTH, status: 'queued', queuedFor: { at: T0 }, pair: { legs: 1, legacyData: LEGACY_READ, commit: '20786882d8' } },
+    { id: 'w6239', by: LOTH, status: 'queued', queuedFor: { at: T0 }, pair: { legs: 1, legacyData: 'the client runs ac80d7b0bb, the Steam 0.50.0.47 build', commit: '20786882d8' } },
+  ]);
+  machines.update('pc', { platform: 'win32', fence: { state: 'on', kind: 'low', agentIntegrity: 'low' } });
+  const start = (id: string) => call(dispatcher().info, 'start_agent', { work_id: id, prompt: 'Run the MP scenarios on the 0.50 line.', title: 'pair', sandbox: 'pc/alpha' });
+  for (const [id, dataDir] of [['w6238', () => Promise.resolve({ reads: true, commit: W6235_OTHER })], ['w6239', fakeDataDir]] as const) {
+    agents.gameDataDirAt = dataDir as (c: string) => Promise<DataDirVerdict>;
+    const r = await start(id);
+    assert.equal(r.isError, true, id);
+    assert.match(r.text, /leg 1 \(the host\) on pc\/alpha: pc: its sandbox agents were measured at Low integrity.*Nothing was started\./, id);
+    assert.ok(store.work.get(id)!.pair?.legacyData, id);
+    assert.equal(store.work.get(id)!.pair?.dataDirChecked, undefined, id);
+  }
+});
+
+test('w6235: the queue re-check clears a queued marked pair run whose commit reads FF_GAME_DATA_DIR, once per 10 minutes', async (t) => {
+  const env = await setupOnMachine(t);
+  const { store, agents } = env;
+  const asked: string[] = [];
+  agents.gameDataDirAt = (c) => (asked.push(c), fakeDataDir(c));
+  putRequests(store, [
+    { id: 'w6240', by: LOTH, status: 'queued', queuedFor: { at: T0 }, pair: { legs: 1, legacyData: LEGACY_READ, commit: '20786882d8' } },
+    { id: 'w6241', by: LOTH, status: 'queued', queuedFor: { at: T0 }, pair: { legs: 1, legacyData: 'ac80d7b0 is 0.50', commit: 'ac80d7b0' } },
+    { id: 'w6242', by: LOTH, status: 'queued', queuedFor: { at: T0 }, pair: { legs: 1, legacyData: 'the host runs the Steam 0.50.0.47 build', commit: '20786882d8' } },
+    { id: 'w6243', by: LOTH, status: 'done', pair: { legs: 1, legacyData: LEGACY_READ, commit: '20786882d8' } },
+  ]);
+  const t0 = Date.parse(T0);
+  assert.deepEqual(await agents.recheckLegacyPairs(t0), ['w6240']);
+  assert.equal(store.work.get('w6240')!.pair?.legacyData, undefined);
+  assert.match(store.work.get('w6240')!.pair?.dataDirChecked ?? '', /^its player at 20786882d8 reads FF_GAME_DATA_DIR/);
+  assert.ok(store.work.get('w6240')!.log.some((l) => /the queue re-check: its player at 20786882d8 reads FF_GAME_DATA_DIR/.test(l)));
+  assert.ok(store.work.get('w6241')!.pair?.legacyData, 'an older commit stays marked');
+  assert.ok(store.work.get('w6242')!.pair?.legacyData, 'words about another player stay marked, and GitHub is not asked');
+  assert.ok(store.work.get('w6243')!.pair?.legacyData, 'a closed run is left alone');
+  assert.deepEqual(asked, ['20786882d8', 'ac80d7b0']);
+  // Within 10 minutes the still-marked one is not read again; after them it is.
+  assert.deepEqual(await agents.recheckLegacyPairs(t0 + 60_000), []);
+  assert.equal(asked.length, 2);
+  await agents.recheckLegacyPairs(t0 + 11 * 60_000);
+  assert.deepEqual(asked, ['20786882d8', 'ac80d7b0', 'ac80d7b0']);
+});
+
+// w6451 (w6442's review of PR #1477): a run marked from its what or brief (no legacy_data) whose words name another player
+// was cleared by its commit's file at request_pair, start_agent and the queue re-check, which read only legacy_data.
+test('w6451: what and brief that name another player keep the mark at request_pair, start_agent and the queue re-check', async (t) => {
+  const env = await setupOnMachine(t);
+  const { store, agents, dispatcher, call, machines } = env;
+  agentsRoom(agents, []);
+  putRequests(store, [{ id: 'w6452', by: LOTH }]);
+  machines.update('pc', { platform: 'win32', fence: { state: 'on', kind: 'low', agentIntegrity: 'low' } });
+  agents.gameDataDirAt = fakeDataDir;
+  const before = store.work.size;
+  const s = await startedFor(env, 'w6452');
+  await assert.rejects(
+    async () => s.h.request_pair!({ what: 'MP determinism check of PR #4382', brief: 'The host runs the Steam pre-1.0 0.50.0.47 build; the client runs the PR head.', commit: '20786882d8' }),
+    /^Error: Nothing filed: no computer fits a pair run of a pre-w5297 player \(read from its words.*its brief names build 0\.50\.0\.47, but FF Factory checked only 20786882d8/,
+  );
+  // When another reason leads (the read failed), the other player's reason is kept in the mark too.
+  putRequests(store, [{ id: 'w6457', by: LOTH }]);
+  const s2 = await startedFor(env, 'w6457');
+  await assert.rejects(
+    async () => s2.h.request_pair!({ what: 'MP determinism check of PR #4382', brief: 'The host runs the Steam pre-1.0 0.50.0.47 build.', commit: 'cafef00d12' }),
+    /GitHub knows no commit cafef00d12.*; its brief names build 0\.50\.0\.47/,
+  );
+  assert.equal(store.work.size, before + 1, 'nothing filed (w6457 is the request, put above)');
+  // Runs marked from their words before this fix: the mark is the plain LEGACY_READ, the other player is only in the brief
+  // (newPair's shape: the worker's brief, then FF Factory's own words, whose session id is hex and must not count).
+  const filed = (id: string, what: string, brief: string) => ({ id, by: LOTH, status: 'queued' as const, queuedFor: { at: T0 }, title: `Pair run for w6452: ${what}`, brief: `${brief}\n\nFF Factory filed this for worker e425e43b on w6452 (w1945, request_pair): 1 leg.`, pair: { legs: 1, legacyData: LEGACY_READ, commit: '20786882d8' } });
+  putRequests(store, [
+    filed('w6453', 'MP check of PR #4382 on pre-1.0', 'The client runs ac80d7b0bb, the Steam build.'),
+    filed('w6454', 'MP check of PR #4382 on pre-1.0', 'Run the MP scenarios at the PR head.'),
+    filed('w6455', 'MP check of 0.50.0.47 against PR #4382', 'Run the MP scenarios.'),
+  ]);
+  const r = await call(dispatcher().info, 'start_agent', { work_id: 'w6453', prompt: 'Run the MP scenarios on the 0.50 line.', title: 'pair', sandbox: 'pc/alpha' });
+  assert.equal(r.isError, true);
+  assert.ok(store.work.get('w6453')!.pair?.legacyData, 'start_agent: the brief names another commit');
+  assert.deepEqual(await agents.recheckLegacyPairs(Date.parse(T0)), ['w6454'], 'only the run whose words name no other player is cleared; the session id in FF Factory\'s words does not count');
+  assert.ok(store.work.get('w6455')!.pair?.legacyData, 'the re-check: the what names another build');
+});
+
+test('w6451: the queue re-check forgets runs that are no longer queued and marked', async (t) => {
+  const env = await setupOnMachine(t);
+  const { store, agents } = env;
+  const asked: string[] = [];
+  agents.gameDataDirAt = (c) => (asked.push(c), fakeDataDir(c));
+  putRequests(store, [{ id: 'w6456', by: LOTH, status: 'queued', queuedFor: { at: T0 }, pair: { legs: 1, legacyData: 'ac80d7b0 is 0.50', commit: 'ac80d7b0' } }]);
+  const t0 = Date.parse(T0);
+  await agents.recheckLegacyPairs(t0);
+  const map = (agents as unknown as { legacyRechecked: Map<string, number> }).legacyRechecked;
+  assert.deepEqual([...map.keys()], ['w6456 ac80d7b0']);
+  store.work.get('w6456')!.status = 'done';
+  await agents.recheckLegacyPairs(t0 + 60_000);
+  assert.deepEqual([...map.keys()], [], 'a closed run is dropped');
+  assert.deepEqual(asked, ['ac80d7b0']);
+});
+
+// w6680 (for lothsahn): w6678, a pair run of A at the pre-1.0 tip dc4643b4c2 and B at PR #4463's head 718a14689a, kept its
+// pre-w5297 mark because its legacy_data named dc4643b4c2 and only the pair's commit 718a14689a was read; both carry the
+// FF_GAME_DATA_DIR backport (w6679), so the run waited for a Medium-integrity computer none had. The mark and words are w6678's.
+const W6680_A = 'dc4643b4c204739e37b9cb024446053598441c7f';
+const W6680_B = '718a14689a4e05d4b23f391f9bddd5e4e45db3e4';
+const W6680_MARK = 'run A is a pre-1.0 player at dc4643b4c2 (0.50.0.120), which predates w5297; its legacy_data names commit dc4643b4c2, but FF Factory checked only 718a14689a for the FF_GAME_DATA_DIR backport, so the mark stays (w6235)';
+const W6680_BRIEF = `For w6673: the pre-1.0 port. A) origin/pre-1.0 at ${W6680_A}, without the fix. B) the PR head ${W6680_B}, with the fix. Both runs: python scripts/nightly/ffnightly.py run --sha <that commit> --scenarios-from ${W6680_B} --no-retry.`;
+const w6680Reads = (lacks: string[], asked: string[]) => (c: string): Promise<DataDirVerdict> => {
+  asked.push(c);
+  const full = [W6680_A, W6680_B].find((k) => k.startsWith(c));
+  return Promise.resolve(!full ? { reads: false, checked: false, why: `GitHub knows no commit ${c.slice(0, 10)}` }
+    : lacks.includes(full) ? { reads: false, checked: true, why: `Assets/Scripts/FFCore/GameData/GameDataPaths.cs at ${full.slice(0, 10)} does not read FF_GAME_DATA_DIR: it predates the backport (game PR #4357; w6189)` }
+    : { reads: true, commit: full });
+};
+const w6680Run = (id: string) => ({ id, by: LOTH, status: 'queued' as const, queuedFor: { at: T0 }, title: 'Pair run for w6673: MP-W6673-guardian-midfight-join, red on pre-1.0 vs green on PR #4463', brief: `${W6680_BRIEF}\n\nFF Factory filed this for worker d2f77c4f on w6673 (w1945, request_pair): a pair run of 1 leg.`, pair: { legs: 1, legacyData: W6680_MARK, commit: W6680_B } });
+
+test('w6680: the queue re-check and start_agent read every player commit of a two-commit pair, and clear it when both have the backport', async (t) => {
+  const env = await setupOnMachine(t);
+  const { store, agents, dispatcher, call, machines } = env;
+  const asked: string[] = [];
+  agents.gameDataDirAt = w6680Reads([], asked);
+  putRequests(store, [w6680Run('w6678'), w6680Run('w6681')]);
+  // w6678 queued with the stale mark: the minute re-check reads dc4643b4c2 as well as the pair's own 718a14689a, and clears it.
+  assert.deepEqual(await agents.recheckLegacyPairs(Date.parse(T0)), ['w6678', 'w6681']);
+  const w = store.work.get('w6678')!;
+  assert.equal(w.pair?.legacyData, undefined);
+  assert.match(w.pair?.dataDirChecked ?? '', /^its players at 718a14689a and dc4643b4c2 all read FF_GAME_DATA_DIR/);
+  assert.ok(w.log.some((l) => /the queue re-check: its players at 718a14689a and dc4643b4c2 all read FF_GAME_DATA_DIR/.test(l)), w.log.join('\n'));
+  assert.ok(asked.some((c) => W6680_A.startsWith(c)), `the non-head commit was read: ${asked.join(', ')}`);
+  // Placement then lets its leg on a fenced (Low-integrity) Windows sandbox; start_agent agrees on a fresh marked copy.
+  assert.equal(unfitWhy(w, 'pc', { pc: { platform: 'win32', fence: 'on', agentIntegrity: 'low' } }), undefined);
+  for (const id of ['w6678', 'w6681']) store.work.get(id)!.status = 'done';
+  putRequests(store, [w6680Run('w6682')]);
+  machines.update('pc', { platform: 'win32', fence: { state: 'on', kind: 'low', agentIntegrity: 'low' } });
+  const r = await call(dispatcher().info, 'start_agent', { work_id: 'w6682', prompt: 'Run the pair.', title: 'pair', sandbox: 'pc/alpha' });
+  assert.equal(r.isError, false, r.text);
+  assert.equal(store.work.get('w6682')!.pair?.legacyData, undefined);
+});
+
+test('w6680: a two-commit pair where one commit lacks the backport keeps the mark at the re-check, start_agent and request_pair', async (t) => {
+  const env = await setupOnMachine(t);
+  const { store, agents, dispatcher, call, machines } = env;
+  agentsRoom(agents, []);
+  const asked: string[] = [];
+  agents.gameDataDirAt = w6680Reads([W6680_A], asked);
+  putRequests(store, [w6680Run('w6683'), w6680Run('w6684'), { id: 'w6685', by: LOTH }]);
+  assert.deepEqual(await agents.recheckLegacyPairs(Date.parse(T0)), []);
+  assert.equal(store.work.get('w6683')!.pair?.legacyData, W6680_MARK, 'the head reads it, but A does not: the mark stays');
+  assert.ok(asked.some((c) => W6680_A.startsWith(c)), `A was read: ${asked.join(', ')}`);
+  machines.update('pc', { platform: 'win32', fence: { state: 'on', kind: 'low', agentIntegrity: 'low' } });
+  const r = await call(dispatcher().info, 'start_agent', { work_id: 'w6684', prompt: 'Run the pair.', title: 'pair', sandbox: 'pc/alpha' });
+  assert.equal(r.isError, true);
+  assert.match(r.text, /leg 1 \(the host\) on pc\/alpha: pc: its sandbox agents were measured at Low integrity/);
+  const s = await startedFor(env, 'w6685');
+  const before = store.work.size;
+  await assert.rejects(
+    async () => s.h.request_pair!({ what: 'MP-W6673-guardian-midfight-join, red on pre-1.0 vs green on PR #4463', brief: W6680_BRIEF, commit: W6680_B, legacy_data: 'run A is a pre-1.0 player at dc4643b4c2 (0.50.0.120), which predates w5297' }),
+    /^Error: Nothing filed: no computer fits a pair run of a pre-w5297 player \(run A is .*GameDataPaths\.cs at dc4643b4c2 does not read FF_GAME_DATA_DIR.*one of the 2 player commits the run names \(718a14689a, dc4643b4c2\)/,
+  );
+  assert.equal(store.work.size, before, 'nothing filed');
+  // Both with the backport: request_pair files it unmarked, naming both commits (the queued copies dropped first, since a
+  // pair run of the same PR and commit answers a new filing).
+  for (const id of ['w6683', 'w6684']) store.work.delete(id);
+  agents.gameDataDirAt = w6680Reads([], asked);
+  const out = String(await s.h.request_pair!({ what: 'MP-W6673-guardian-midfight-join, red on pre-1.0 vs green on PR #4463', brief: W6680_BRIEF, commit: W6680_B, legacy_data: 'run A is a pre-1.0 player at dc4643b4c2 (0.50.0.120), which predates w5297' }));
+  const p = store.work.get(/^Filed (w\d+)/.exec(out)?.[1] ?? '')!;
+  assert.ok(p, out);
+  assert.equal(p.pair?.legacyData, undefined);
+  assert.match(out, /Not a pre-w5297 run: its players at 718a14689a and dc4643b4c2 all read FF_GAME_DATA_DIR/);
+});
+
+test('w6451: pairAskWords keeps the worker\'s own words of a filed pair run', () => {
+  assert.deepEqual(pairAskWords({ title: 'Pair run for w12: MP check', brief: `Run it.${PAIR_FILED_BY}e425e43b on w12.` }), { what: 'MP check', brief: 'Run it.' });
+});
+
+// w6458 (w6454's review of PR #1484): words that name a build without a number ("the host runs the Steam pre-1.0 build")
+// named no sha or 0.50.x.y, so the commit's file cleared the mark though that player is not the commit.
+test('w6458: a build named without a number keeps the mark at request_pair, start_agent and the queue re-check', async (t) => {
+  const env = await setupOnMachine(t);
+  const { store, agents, dispatcher, call, machines } = env;
+  agentsRoom(agents, []);
+  putRequests(store, [{ id: 'w6459', by: LOTH }]);
+  machines.update('pc', { platform: 'win32', fence: { state: 'on', kind: 'low', agentIntegrity: 'low' } });
+  agents.gameDataDirAt = fakeDataDir;
+  const before = store.work.size;
+  const s = await startedFor(env, 'w6459');
+  await assert.rejects(
+    async () => s.h.request_pair!({ what: 'MP determinism check of PR #4382', brief: 'The host runs the Steam pre-1.0 build; the client runs the PR head.', commit: '20786882d8' }),
+    /^Error: Nothing filed: no computer fits a pair run of a pre-w5297 player \(read from its words.*its brief names a build no commit is \("Steam pre-1\.0 build"\), but FF Factory checked only 20786882d8/,
+  );
+  assert.equal(store.work.size, before, 'nothing filed');
+  const filed = (id: string, what: string, brief: string) => ({ id, by: LOTH, status: 'queued' as const, queuedFor: { at: T0 }, title: `Pair run for w6459: ${what}`, brief: `${brief}${PAIR_FILED_BY}e425e43b on w6459 (w1945, request_pair): 1 leg.`, pair: { legs: 1, legacyData: LEGACY_READ, commit: '20786882d8' } });
+  putRequests(store, [
+    filed('w6460', 'MP check of PR #4382 on pre-1.0', 'The client runs the installed Steam copy.'),
+    filed('w6461', 'MP check of PR #4382 on pre-1.0', 'Build the 0.50 line at the PR head and run the MP scenarios.'),
+    filed('w6462', 'MP check of the published pre-1.0 player against PR #4382', 'Run the MP scenarios.'),
+  ]);
+  const r = await call(dispatcher().info, 'start_agent', { work_id: 'w6460', prompt: 'Run the MP scenarios on the 0.50 line.', title: 'pair', sandbox: 'pc/alpha' });
+  assert.equal(r.isError, true);
+  assert.ok(store.work.get('w6460')!.pair?.legacyData, 'start_agent: the brief names the installed Steam copy');
+  assert.deepEqual(await agents.recheckLegacyPairs(Date.parse(T0)), ['w6461'], 'only the run whose words name no other player is cleared');
+  assert.ok(store.work.get('w6462')!.pair?.legacyData, 'the re-check: the what names the published player');
+});
+
 test('w5965: the words that mark a pre-w5297 player', () => {
   for (const t of ['MP-activity-fingerprint on pre-1.0', 'the 0.50 line at ac80d7b0', 'build 0.50.0.47', 'its player predates w5297']) assert.equal(mentionsLegacyPlayer(t), true, t);
   for (const t of ['a 0.50 s wait', 'MP-activity-fingerprint on master', 'pre-1.05 notes', 'version 10.50.1']) assert.equal(mentionsLegacyPlayer(t), false, t);
+});
+
+// w6206 (for lothsahn): w6187's pair run was filed with a mistyped full sha (20786882d8bd6c1a…) whose first 10 characters
+// matched the real head of game PR #4382 (20786882d8c3f540…); only its leg's own `gh pr view` caught it.
+const W6206_HEAD = '20786882d8c3f54012a49c63c5073eb7c2b1f0dc';
+const W6206_TYPO = '20786882d8bd6c1a00000000000000000000beef';
+const fakeCommit = (commit: string): Promise<CommitVerdict> =>
+  Promise.resolve(W6206_HEAD.startsWith(commit) ? { known: true, full: W6206_HEAD }
+    : commit === 'cafef00d12' ? { known: undefined, why: 'FF Factory could not read commit cafef00d12 from GitHub to check that it exists in Final-Factory/FinalFactory (HTTP 502; w6206)' }
+    : { known: false, why: `commit ${commit} is not in Final-Factory/FinalFactory: GitHub has no such commit; it looks like ${W6206_HEAD}, the head of w6129-port, which shares its first 10 characters. Pass the sha the legs must run (git rev-parse HEAD on the pushed branch; w6206)` });
+
+test('w6206: request_pair refuses a commit the game repo does not have, naming the head it looks like; a real full or short sha is filed; a failed read files with a warning', async (t) => {
+  const env = await setupOnMachine(t);
+  const { store, agents } = env;
+  agentsRoom(agents, []);
+  agents.gameCommitAt = fakeCommit;
+  putRequests(store, [{ id: 'w6187', by: LOTH }, { id: 'w6207', by: LOTH }, { id: 'w6208', by: LOTH }]);
+  const ask = { what: 'MP determinism check of PR #4382', brief: 'Build the PR head and run the MP scenarios.' };
+  const typo = await startedFor(env, 'w6187');
+  const before = store.work.size;
+  await assert.rejects(async () => typo.h.request_pair!({ ...ask, commit: W6206_TYPO }),
+    new RegExp(`^Error: Nothing filed: commit ${W6206_TYPO} is not in Final-Factory/FinalFactory: GitHub has no such commit; it looks like ${W6206_HEAD}, the head of w6129-port`));
+  assert.equal(store.work.size, before, 'nothing filed');
+  const full = String(await typo.h.request_pair!({ ...ask, commit: W6206_HEAD }));
+  assert.match(full, /^Filed w\d+/);
+  assert.doesNotMatch(full, /WARNING/);
+  const short = await startedFor(env, 'w6207');
+  assert.match(String(await short.h.request_pair!({ ...ask, what: 'MP check of PR #4383', commit: '20786882d8' })), /^Filed w\d+/);
+  const down = await startedFor(env, 'w6208');
+  const warned = String(await down.h.request_pair!({ ...ask, what: 'MP check of PR #4384', commit: 'cafef00d12' }));
+  assert.match(warned, /^Filed w\d+.* WARNING: FF Factory could not read commit cafef00d12 from GitHub to check that it exists .*HTTP 502.*placed unchecked/);
+});
+
+test('w6206: start_agent refuses a pair run whose commit the game repo does not have, and starts one whose short sha is real', async (t) => {
+  const env = await setupOnMachine(t);
+  const { store, dispatcher, call, agents } = env;
+  agents.gameCommitAt = fakeCommit;
+  putRequests(store, [
+    { id: 'w6188', by: LOTH, status: 'queued', queuedFor: { at: T0 }, pair: { legs: 1, commit: W6206_TYPO } },
+    { id: 'w6209', by: LOTH, status: 'queued', queuedFor: { at: T0 }, pair: { legs: 1, commit: '20786882d8' } },
+  ]);
+  const start = (id: string) => call(dispatcher().info, 'start_agent', { work_id: id, prompt: 'Run the MP scenarios.', title: 'pair', sandbox: 'pc/alpha' });
+  const typo = await start('w6188');
+  assert.equal(typo.isError, true);
+  assert.match(typo.text, new RegExp(`w6188's commit ${W6206_TYPO} is not in Final-Factory/FinalFactory.*it looks like ${W6206_HEAD}.*Nothing was started\\.`));
+  assert.deepEqual(store.work.get('w6188')!.sessionIds, []);
+  // Its requester refiles it with the right sha: the refused run no longer holds the computer for itself (w3530).
+  store.putWork({ ...store.work.get('w6188')!, status: 'cancelled' });
+  const ok = await start('w6209');
+  assert.equal(ok.isError, false, ok.text);
+  assert.doesNotMatch(ok.text, /WARNING/);
+});
+
+test('w6206: start_agent starts a pair run whose commit GitHub could not be read, with a warning that says so', async (t) => {
+  const env = await setupOnMachine(t);
+  const { store, dispatcher, call, agents } = env;
+  agents.gameCommitAt = fakeCommit;
+  putRequests(store, [{ id: 'w6210', by: LOTH, status: 'queued', queuedFor: { at: T0 }, pair: { legs: 1, commit: 'cafef00d12' } }]);
+  const down = await call(dispatcher().info, 'start_agent', { work_id: 'w6210', prompt: 'Run the MP scenarios.', title: 'pair', sandbox: 'pc/alpha' });
+  assert.equal(down.isError, false, down.text);
+  assert.match(down.text, /WARNING: FF Factory could not read commit cafef00d12 .*placed unchecked/);
+  assert.equal(store.work.get('w6210')!.sessionIds.length, 1);
 });

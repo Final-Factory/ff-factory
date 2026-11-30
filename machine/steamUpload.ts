@@ -14,7 +14,7 @@ import { spawn } from 'node:child_process';
 import type { FromDaemon, ToDaemon } from '../server/machineProtocol.ts';
 import { addSecretValues, redactSecrets } from '../server/secrets.ts';
 import { STEAM_CHILD } from '../server/claudeHome.ts';
-import { gitFence, isGit } from '../server/safeGit.ts';
+import { gitFence, isGit, REFUSED_EXIT, refusedStderr } from '../server/safeGit.ts';
 
 export type SteamUploadMsg = Extract<ToDaemon, { type: 'steam_upload' }>;
 type StateMsg = Extract<FromDaemon, { type: 'steam_upload_state' }>;
@@ -39,8 +39,10 @@ export type Runner = (cmd: string, args: string[], o: { env: NodeJS.ProcessEnv; 
 
 export const FFBOX_URL = 'https://github.com/Final-Factory/ffbox.git';
 const PLATFORM_FLAG = { windows: 'windows', mac: 'mac', linux: 'linux' } as const;
-/** The only Steam branch an agent's upload sets live (ffbox release_lane.SETLIVE, Release-Lanes.md "Development only"). */
-export const LIVE_ALLOWED = ['development'];
+/** The only Steam branches an agent's upload sets live (ffbox release_lane.SETLIVE, Release-Lanes.md "Development only"):
+ * development, and pre-release for a 0.50.x version only (LIVE_VERSIONS, ffbox release_lane.SETLIVE_VERSIONS; w6534). */
+export const LIVE_ALLOWED = ['development', 'pre-release'];
+export const LIVE_VERSIONS: Record<string, string> = { 'pre-release': '0.50.' };
 const UPLOAD_TIMEOUT_MS = 2 * 60 * 60_000;
 const CHECK_TIMEOUT_MS = 400_000;
 /** A lock older than this was left by a daemon that died mid-job. */
@@ -133,7 +135,8 @@ let busy = false;
 
 // The ffbox clone's git goes through server/safeGit.ts (w5541): a worker could have written a config it would read.
 const defaultRun: Runner = async (cmd, args, o) => {
-  const g = isGit(cmd) ? await gitFence(args, { cwd: o.cwd, env: o.env }) : { args, env: o.env };
+  const g: { args: string[]; env?: NodeJS.ProcessEnv; refused?: string } = isGit(cmd) ? await gitFence(args, { cwd: o.cwd, env: o.env }) : { args, env: o.env };
+  if (g.refused !== undefined) return { code: REFUSED_EXIT, out: refusedStderr(g.refused) };
   return new Promise((resolve) => {
     const p = spawn(cmd, g.args, { env: g.env, cwd: o.cwd, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
     let out = '';
@@ -323,6 +326,7 @@ export async function runSteamJob(msg: SteamUploadMsg, d: SteamRunDeps): Promise
     const { version, app, runs } = msg;
     if (!version || !/^\d+\.\d+\.\d+\.\d+$/.test(version) || (app !== 'main' && app !== 'demo') || !runs) throw new Error('an upload needs version, app and runs');
     if (msg.live && (app !== 'main' || !LIVE_ALLOWED.includes(msg.live))) throw new Error(`refusing to set ${msg.live} live for ${app}`);
+    if (msg.live && !version.startsWith(LIVE_VERSIONS[msg.live] ?? '')) throw new Error(`refusing to set ${msg.live} live for ${version}: it takes ${LIVE_VERSIONS[msg.live]}x versions only`);
     if (msg.live && msg.preview) throw new Error('a preview sets nothing live');
     if (!msg.preview && readUploads(d.root).some((u) => u.version === version && u.app === app)) throw new Error(`${app} ${version} was uploaded from this computer already (${uploadsFile(d.root)})`);
     const real = checkRuns(runs, d.allowedRoots);

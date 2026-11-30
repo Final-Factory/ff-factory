@@ -4,14 +4,23 @@ import { api, connectSocket, setUnauthorizedHandler, UnauthorizedError, type WsS
 import { noteServedBuild } from './freshness';
 import { initNotifications, onNotice } from './notify';
 import { noteMachineStats } from './util';
-import { SOCKET_FAILURE_CHECK_MS } from '../../shared/socketPolicy';
-import { mergeSessions, sessionsHave } from '../../shared/pageSessions';
+import { SOCKET_FAILURE_CHECK_MS, SOCKET_STATE_REFRESH_MS } from '../../shared/socketPolicy';
+import { sessionsHave } from '../../shared/pageSessions';
+import { partsHave } from '../../shared/pageParts';
+import { applyState, bootFrom, bootQuery, cacheRecord, PAGE_CACHE_READ_WAIT_MS, PAGE_CACHE_SAVE_EVERY_MS, type PageBoot } from '../../shared/pageCache';
+import { BUILD_META } from '../../shared/freshness';
+import { clearPageCache, readPageCache, writePageCache } from './pageCache';
+
+/** w6763: when this script began, in ms since the page began loading (the ready report says it). */
+const SCRIPT_AT = performance.now();
 
 export type AuthState = 'unknown' | 'needed' | 'ok';
 
 export interface StoreState {
   auth: AuthState;
   app: AppState | null;
+  /** w6763: `app` is the copy saved at this time (Date.now()), drawn while the first live state is on its way; null once live. */
+  shell: number | null;
   ws: WsStatus;
   /** Persisted transcript per session id, ordered by seq, de-duplicated. */
   transcripts: Record<string, TranscriptEvent[]>;
@@ -43,6 +52,21 @@ export interface StoreState {
    * fetched, `none` when the server has no such session. A fetched one joins app.sessions.
    */
   sessionLookups: Record<string, 'loading' | 'none'>;
+  /**
+   * w6825: the question cards this page answered, by card id (QuestionCard's id: `wait.w12`, `ask.<session>.<seq>`, ...): what
+   * was asked and what the person answered. Kept here, not in the card, so the Waiting on you panel's receipt ("You answered:
+   * ...") and a card's "Sent" line survive the panel giving way to another page and coming back.
+   */
+  answered: Record<string, AnsweredCard>;
+  /** w6825: the Waiting on you list's open card (an OnYouItem key); null opens the first one not yet answered. */
+  waitOpen: string | null;
+}
+
+export interface AnsweredCard {
+  question: string;
+  text: string;
+  /** When it was answered (ms). */
+  at: number;
 }
 
 /** A message being replied to: its seq (the server quotes it from the transcript), and how the page labels it. */
@@ -70,6 +94,7 @@ export interface Toast {
 let state: StoreState = {
   auth: 'unknown',
   app: null,
+  shell: null,
   ws: 'closed',
   transcripts: {},
   streaming: {},
@@ -85,6 +110,8 @@ let state: StoreState = {
   showLatest: {},
   clearing: {},
   sessionLookups: {},
+  answered: {},
+  waitOpen: null,
 };
 
 const listeners = new Set<() => void>();
@@ -389,6 +416,8 @@ export function openSession(sessionId: string): () => void {
 // ---------- lifecycle ----------
 
 let disconnect: (() => void) | null = null;
+/** When the page last took a whole state (Date.now()): a socket that keeps failing still refreshes it now and then. */
+let stateAt = 0;
 
 function startSocket() {
   if (disconnect) return;
@@ -401,10 +430,17 @@ function startSocket() {
       for (const id of openSessions.keys()) void loadTranscript(id);
     },
     have: (gapMs) => sessionsHave(state.app ?? undefined, gapMs),
+    parts: () => partsHave(state.app),
+    boot: () => (pageBoot ? bootQuery(pageBoot) : undefined),
+    timing: () => ({ script: SCRIPT_AT, ...(shellDrawnAt !== undefined ? { shell: shellDrawnAt } : {}) }),
     onFailure: async () => {
       try {
-        // Bounded: a path that hangs (w5318) must not hold the next attempt.
-        gotState(await api.state(SOCKET_FAILURE_CHECK_MS));
+        // Bounded: a path that hangs (w5318) must not hold the next attempt. w6336: a page whose state is fresh only asks
+        // whether its login is still good (/api/me, bytes): the whole state (megabytes) on every failed attempt, now every
+        // 2 s, cost the portal a full build each time it was slowest. A page whose socket keeps failing while the portal
+        // answers (a path that refuses /ws) still takes the whole state, at most every SOCKET_STATE_REFRESH_MS.
+        if (state.app && Date.now() - stateAt < SOCKET_STATE_REFRESH_MS) await api.me(SOCKET_FAILURE_CHECK_MS);
+        else gotState(await api.state(SOCKET_FAILURE_CHECK_MS));
         return true;
       } catch (e) {
         return !(e instanceof UnauthorizedError);
@@ -420,27 +456,80 @@ function stopSocket() {
 
 setUnauthorizedHandler(() => {
   stopSocket();
-  set({ auth: 'needed' });
+  forgetPageCache();
+  set({ auth: 'needed', shell: null });
 });
 
 /**
  * A whole state, from the socket or a fetch: the page is signed in. The first one starts its notifications. Not after a
  * logout: a state still on its way from the old socket does not sign the page back in.
  */
-function gotState(app: AppState) {
+function gotState(next: AppState) {
   if (state.auth === 'needed') return;
-  if (app.sessionsDelta && !state.app) {
-    // Only what changed, and nothing to lay it on (cannot happen: the page sends its rev only with a state): fetch it all.
+  // w6336: the parts a reconnect left out as unchanged come from the page's own copy (shared/pageParts.ts); w5907: a
+  // delta lays the changed sessions on the page's own, and the older ones views fetched stay. w6763: a first connect's
+  // delta lands on the saved copy (shared/pageCache.ts), drawn or not.
+  const base = state.shell === null && state.app ? state.app : (pageBoot?.base ?? state.app);
+  const got = applyState(base, next, fetchedSessions);
+  if (!got) {
+    // Only what changed, and nothing to lay it on (cannot happen: the page sends its rev and hashes only with a state): fetch it all.
+    pageBoot = undefined;
     void api.state(SOCKET_FAILURE_CHECK_MS).then(gotState, () => {});
     return;
   }
-  const first = state.auth !== 'ok';
-  // w5907: a delta (a reconnect) lays the changed sessions on the page's own; either way the older ones views fetched stay.
-  const { sessions, missing } = mergeSessions(state.app?.sessions, app, fetchedSessions);
-  set({ app: { ...app, sessions, sessionsDelta: undefined }, auth: 'ok' });
-  if (missing.length) void fetchSessions(missing, false);
-  if (first) void initNotifications();
+  pageBoot = undefined;
+  stateAt = Date.now();
+  set({ app: got.app, auth: 'ok', shell: null });
+  if (got.missing.length) void fetchSessions(got.missing, false);
+  if (!notificationsStarted) {
+    notificationsStarted = true;
+    void initNotifications();
+  }
+  savePageSoon();
 }
+
+let notificationsStarted = false;
+
+// ---------- the saved copy (w6763) ----------
+
+/** The saved copy this page booted with, until its first live state has landed on it. */
+let pageBoot: PageBoot | undefined;
+/** When the saved copy was on screen (performance.now()), for the ready report. */
+let shellDrawnAt: number | undefined;
+const pageBuild = document.querySelector<HTMLMetaElement>(`meta[name="${BUILD_META}"]`)?.content || undefined;
+let savedAt = 0;
+let saveTimer: ReturnType<typeof setTimeout> | undefined;
+let unsaved = false;
+
+/** Save the live state: at once when the copy is older than PAGE_CACHE_SAVE_EVERY_MS, else then. A hidden tab waits for its next look. */
+function savePageSoon() {
+  unsaved = true;
+  if (saveTimer || document.visibilityState === 'hidden') return;
+  saveTimer = setTimeout(savePageNow, Math.max(0, savedAt + PAGE_CACHE_SAVE_EVERY_MS - Date.now()));
+}
+
+function savePageNow() {
+  clearTimeout(saveTimer);
+  saveTimer = undefined;
+  if (!unsaved || state.auth !== 'ok' || state.shell !== null || !state.app) return;
+  const rec = cacheRecord(state.app, pageBuild, Date.now());
+  if (!rec) return;
+  unsaved = false;
+  savedAt = rec.savedAt;
+  writePageCache(rec);
+}
+
+function forgetPageCache() {
+  pageBoot = undefined;
+  unsaved = false;
+  clearTimeout(saveTimer);
+  saveTimer = undefined;
+  clearPageCache();
+}
+
+// A tab being hidden or closed saves what it shows now (the next load then lays the least on it); one coming back saves as it changes.
+document.addEventListener('visibilitychange', () => (document.visibilityState === 'hidden' ? savePageNow() : unsaved && savePageSoon()));
+addEventListener('pagehide', savePageNow);
 
 /** Older sessions views fetched by id (wantSession): kept across new states until the page reloads. */
 const fetchedSessions = new Set<string>();
@@ -497,13 +586,22 @@ export async function boot() {
   // fetch /api/state first as well: two copies before the page was connected, 5-10 s over Funnel. Now the socket's is
   // the one. A failed attempt fetches the state (onFailure: signed out shows the login), and so does an attempt that
   // has not opened after BOOT_FETCH_AFTER_MS; an open socket is already sending it.
+  // w6763: the saved copy first (tens of ms): drawn at once when it is this build's, and either way the first socket
+  // sends its rev and hashes, so the first state is only what changed since it was saved.
+  if (!state.app && state.auth === 'unknown') {
+    pageBoot = bootFrom(await readPageCache(PAGE_CACHE_READ_WAIT_MS), pageBuild, Date.now());
+    if (pageBoot?.show && !state.app && state.auth === 'unknown') {
+      set({ app: pageBoot.base, auth: 'ok', shell: pageBoot.savedAt });
+      requestAnimationFrame(() => setTimeout(() => (shellDrawnAt ??= performance.now()), 0));
+    }
+  }
   stopSocket();
   startSocket();
   await new Promise((r) => setTimeout(r, BOOT_FETCH_AFTER_MS));
-  if (state.app || state.auth !== 'unknown' || state.ws === 'open') return;
+  if ((state.app && state.shell === null) || (state.auth !== 'unknown' && state.shell === null) || state.ws === 'open') return;
   try {
     const app = await api.state(SOCKET_FAILURE_CHECK_MS);
-    if (!state.app) gotState(app);
+    if (!state.app || state.shell !== null) gotState(app);
   } catch (e) {
     // Signed out: the unauthorized handler showed the login. Unreachable: the socket loop keeps trying.
     if (!(e instanceof UnauthorizedError)) toastError(e);
@@ -514,7 +612,8 @@ export async function logout() {
   try {
     await api.logout();
   } finally {
-    set({ auth: 'needed', transcripts: {}, loaded: {}, streaming: {} });
+    forgetPageCache();
+    set({ auth: 'needed', shell: null, transcripts: {}, loaded: {}, streaming: {} });
   }
 }
 
@@ -536,6 +635,16 @@ export function focusPermission(requestId: string | null) {
 /** The request whose card the "Waiting on input" tab scrolls to when it shows (null: done). */
 export function focusWait(id: string | null) {
   set({ focusWaitId: id });
+}
+
+/** w6825: a question card's answer went through: its receipt and its "Sent" line read this. */
+export function noteAnswered(cardId: string, question: string, text: string) {
+  set((s) => ({ answered: { ...s.answered, [cardId]: { question, text, at: Date.now() } } }));
+}
+
+/** w6825: open this item's card in the Waiting on you list (null: the first one not answered). */
+export function openWait(key: string | null) {
+  set({ waitOpen: key });
 }
 
 /** Open the details of this sandbox or machine when its page shows (null: done). */

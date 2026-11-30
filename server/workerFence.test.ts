@@ -6,8 +6,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { buildOptions, type LaunchSpec } from './launch.ts';
 import { SANDBOX_EXEC, fenceEnv, fenceFor, fencedArgv, ownTranscriptOf, seatbeltProfile, sessionIdOf, type WorkerFence } from './workerFence.ts';
-import { ensureReadBackDirs, LOGIN_LABEL_ON_SYSTEM_DRIVE, loginFenceFiles, judgeReadProbe, READ_PROBE_SCRIPT, readFenceMode, readFenceModeFile, readFenceOnRefusal, readFenceProbeTargets, secretsDirs, writeInPlace, writeReadFenceMode } from '../machine/readFence.ts';
-import { projectSlug } from './claudeHome.ts';
+import { ensureReadBackDirs, LOGIN_LABEL_ON_SYSTEM_DRIVE, loginFenceFiles, judgeReadProbe, READ_PROBE_SCRIPT, readFenceMode, readFenceModeFile, readFenceOnHeld, readFenceProbeTargets, readRulesForNewRun, secretsDirs, writeInPlace, writeReadFenceMode } from '../machine/readFence.ts';
+import { ensureSlotHome, projectSlug } from './claudeHome.ts';
+import { tmpDir } from './testTmp.ts';
 
 const F: WorkerFence = { kind: 'seatbelt', root: '/Users/p/ffw', home: '/Users/p', darwinTemp: '/private/var/folders/xx/T', darwinCache: '/private/var/folders/xx/C' };
 
@@ -132,7 +133,7 @@ test('w5546: the profile closes the daemon folder, secrets and root.json to read
   const denied = p.slice(deny, allow);
   for (const s of ['(subpath "/Users/p/ffw/daemon")', '(subpath "/Users/p/ffw/secrets")', '(literal "/Users/p/ffw/root.json")']) assert.ok(denied.includes(s), s);
   const back = p.slice(allow);
-  for (const s of ['(subpath "/Users/p/ffw/daemon/logs")', '(subpath "/Users/p/ffw/daemon/src")', '(subpath "/Users/p/ffw/daemon/gh-app/bin")', '(subpath "/Users/p/ffw/daemon/unity-mcp")', '(literal "/Users/p/ffw/daemon/sandboxes.json")', '(subpath "/Users/p/ffw/daemon/gh-app/sessions/s1")'])
+  for (const s of ['(subpath "/Users/p/ffw/daemon/logs")', '(subpath "/Users/p/ffw/daemon/src")', '(subpath "/Users/p/ffw/daemon/gh-app/bin")', '(subpath "/Users/p/ffw/daemon/unity-mcp")', '(literal "/Users/p/ffw/daemon/sandboxes.json")', '(subpath "/Users/p/ffw/daemon/gh-app/sessions/s1")', '(subpath "/Users/p/ffw/daemon/rust-1.94.0")'])
     assert.ok(back.includes(s), s);
   for (const s of ['tokens.json', 'daemon.json', '"/Users/p/ffw/daemon/hosts', 'root.json', 'root-backup.json', 'secrets']) assert.ok(!back.includes(s), `never given back: ${s}`);
   // Only file contents: stat and realpath of the closed paths still work (file-read-metadata is not denied).
@@ -170,8 +171,7 @@ test('w5546: with the read fence switched off the profile has no read rules; the
 });
 
 test('w5546: writeInPlace keeps the file (same inode), so a Landlock grant or a Windows label on it holds; the marker and the given-back folders', (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ffrf-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const dir = tmpDir('ffrf-', t);
   const f = path.join(dir, 'cleanup-facts.json');
   writeInPlace(f, '{"a":"long contents here"}');
   const ino = fs.statSync(f).ino;
@@ -179,10 +179,10 @@ test('w5546: writeInPlace keeps the file (same inode), so a Landlock grant or a 
   assert.equal(fs.statSync(f).ino, ino, 'the same file');
   assert.equal(fs.readFileSync(f, 'utf8'), '{"b":1}', 'cut to the new length');
   assert.equal(readFenceMode(dir), 'off', 'off by default');
-  // Lockout re-review B4 of #1193: no `on` on Linux while a self-update swaps the code folder by rename.
-  assert.match(readFenceOnRefusal('linux') ?? '', /refused on Linux/);
-  assert.equal(readFenceOnRefusal('darwin'), undefined);
-  assert.equal(readFenceOnRefusal('win32'), undefined);
+  // w6434 (B4 of #1193): Linux holds `on` at warn until `app` is the code link (the next test); the other OSes never hold it.
+  assert.match(readFenceOnHeld(dir, 'linux') ?? '', /not the code link yet/);
+  assert.equal(readFenceOnHeld(dir, 'darwin'), undefined);
+  assert.equal(readFenceOnHeld(dir, 'win32'), undefined);
   writeReadFenceMode(dir, 'warn');
   assert.equal(readFenceMode(dir), 'warn');
   writeReadFenceMode(dir, 'on');
@@ -193,6 +193,32 @@ test('w5546: writeInPlace keeps the file (same inode), so a Landlock grant or a 
   assert.equal(fs.existsSync(readFenceModeFile(dir)), false);
   ensureReadBackDirs(dir);
   for (const d of ['logs', 'rpc', 'unity-mcp', 'unity-slots', 'gh-app/bin', 'gh-app/sessions']) assert.ok(fs.statSync(path.join(dir, d)).isDirectory(), d);
+});
+
+test('w6434: Linux enforces on only behind the code link; read-fence-off takes the rules off the next run, with nobody at the machine', { skip: process.platform === 'win32' && 'needs symlinks (the code link is Linux only)' }, (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'w6434-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  writeReadFenceMode(dir, 'on');
+  assert.equal(readRulesForNewRun(dir, true, 'linux'), false, 'no app at all: held');
+  fs.mkdirSync(path.join(dir, 'app'));
+  assert.match(readFenceOnHeld(dir, 'linux') ?? '', /not the code link yet/, 'a real app folder (the old layout): held');
+  assert.equal(readRulesForNewRun(dir, true, 'linux'), false);
+  assert.equal(readRulesForNewRun(dir, true, 'darwin'), true, 'macOS has no such hold');
+  fs.rmSync(path.join(dir, 'app'), { recursive: true });
+  fs.mkdirSync(path.join(dir, 'code', 'app'), { recursive: true });
+  fs.mkdirSync(path.join(dir, 'elsewhere'));
+  fs.symlinkSync('elsewhere', path.join(dir, 'app'));
+  assert.match(readFenceOnHeld(dir, 'linux') ?? '', /not the code link yet/, 'a link to anything but code/app: held (w6443)');
+  fs.rmSync(path.join(dir, 'app'));
+  fs.symlinkSync(path.join('code', 'app'), path.join(dir, 'app'));
+  assert.equal(readFenceOnHeld(dir, 'linux'), undefined, 'the code link: not held');
+  assert.equal(readRulesForNewRun(dir, true, 'linux'), true, 'on, the link and a passing probe: the next run gets the read rules');
+  assert.equal(readRulesForNewRun(dir, false, 'linux'), false, 'a probe that has not passed: warn');
+  // The way back is only the mode file, as daemon_control read-fence-off writes it: read at each run's start, no restart.
+  writeReadFenceMode(dir, 'off');
+  assert.equal(readRulesForNewRun(dir, true, 'linux'), false, 'read-fence-off: the next run has no read rules');
+  writeReadFenceMode(dir, 'warn');
+  assert.equal(readRulesForNewRun(dir, true, 'linux'), false);
 });
 
 test('w5563: sessionIdOf reads the conversation a claude argv runs', () => {
@@ -221,8 +247,7 @@ test("w5563: the profile takes the Claude home's transcripts back after the root
 });
 
 test("w5563: ownTranscriptOf names the conversation in a Claude home inside the root, and makes the cwd's project folder first", (t) => {
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'fence-own-')));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const root = fs.realpathSync(tmpDir('fence-own-', t));
   const f: WorkerFence = { ...F, root };
   const cwd = path.join(root, 'sandboxes', 's1');
   const env = { CLAUDE_CONFIG_DIR: path.join(root, 'claude') };
@@ -231,6 +256,34 @@ test("w5563: ownTranscriptOf names the conversation in a Claude home inside the 
   assert.ok(fs.statSync(path.join(root, 'claude', 'projects', projectSlug(cwd))).isDirectory());
   assert.equal(ownTranscriptOf(f, { args: ['--session-id', 'abcdef12-3456'], cwd, env: { CLAUDE_CONFIG_DIR: '/elsewhere/claude' } }), undefined, 'a home outside the root is refused whole already');
   assert.equal(ownTranscriptOf(f, { args: [], cwd, env }), undefined);
+});
+
+test("w5616: ownTranscriptOf in a slot's own Claude home names the shared projects folder its link leads to", { skip: process.platform === 'win32' && 'the write lock is macOS and Linux; on Windows the transcript lock labels it (transcriptLabels.test.ts)' }, (t) => {
+  const root = fs.realpathSync(tmpDir('fence-own-slot-', t));
+  const f: WorkerFence = { ...F, root };
+  const cwd = path.join(root, 'sandboxes', 's1');
+  const shared = path.join(root, 'claude');
+  const slot = ensureSlotHome(shared, 'slot1', undefined)!.dir;
+  const args = ['--session-id', 'abcdef12-3456'];
+  const own = ownTranscriptOf(f, { args, cwd, env: { CLAUDE_CONFIG_DIR: slot } });
+  assert.deepEqual(own, { projects: path.join(shared, 'projects'), sid: 'abcdef12-3456' }, 'not <slot>/projects, which is only a link');
+  assert.ok(fs.statSync(path.join(shared, 'projects', projectSlug(cwd))).isDirectory(), "the cwd's project folder is made in the shared transcripts");
+  assert.deepEqual(ownTranscriptOf(f, { args, cwd, env: { CLAUDE_CONFIG_DIR: shared } }), own, 'the same rule as the shared home gives');
+  // a projects link that leads outside the root is refused whole, as a home outside it is
+  const outside = fs.realpathSync(tmpDir('fence-own-out-', t));
+  const evil = path.join(shared, 'ff-slots', 'evil');
+  fs.mkdirSync(evil);
+  fs.symlinkSync(outside, path.join(evil, 'projects'), 'dir');
+  assert.equal(ownTranscriptOf(f, { args, cwd, env: { CLAUDE_CONFIG_DIR: evil } }), undefined);
+  assert.deepEqual(fs.readdirSync(outside), [], 'nothing made where the link leads');
+  // review w7005: a link to elsewhere in the root gives no rule either, as on Linux (machine/writeLock.ts transcriptRules)
+  const inRoot = path.join(root, 'cache');
+  fs.mkdirSync(inRoot);
+  const swapped = path.join(shared, 'ff-slots', 'swapped');
+  fs.mkdirSync(swapped);
+  fs.symlinkSync(inRoot, path.join(swapped, 'projects'), 'dir');
+  assert.equal(ownTranscriptOf(f, { args, cwd, env: { CLAUDE_CONFIG_DIR: swapped } }), undefined);
+  assert.deepEqual(fs.readdirSync(inRoot), [], 'nothing made where the link leads');
 });
 
 test("live w5563: a fenced process writes its own conversation's transcript and folder, and no other's", { skip: (!mac && 'needs macOS sandbox-exec') || (nested && 'already inside a sandbox (a fenced worker): sandbox-exec cannot nest') }, () => {
@@ -402,8 +455,8 @@ test('w5639: <root>/steam (steamcmd\'s cached login, the upload config) is read-
   }
 });
 
-test('w5546 lockout review B1: the probe opens each path without reading it and says what would lock workers out', () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ffprobe-'));
+test('w5546 lockout review B1: the probe opens each path without reading it and says what would lock workers out', (tc) => {
+  const dir = tmpDir('ffprobe-', tc);
   const root = path.join(dir, 'ffw');
   const app = path.join(root, 'daemon');
   for (const d of ['secrets', 'daemon/logs', 'daemon/gh-app', 'daemon/app/machine']) fs.mkdirSync(path.join(root, d), { recursive: true });

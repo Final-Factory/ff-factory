@@ -37,7 +37,12 @@ const PEOPLE: UserInfo[] = [
 ];
 const T0 = '2026-10-02T09:00:00.000Z';
 
-async function until(what: string, cond: () => boolean, ms = 8000) {
+/**
+ * w6852: a minute, not 8 s. Each wait here is for a step the test then checks (a reply, a brief with its copies in Inbox), so a
+ * longer deadline changes no assertion and a passing test takes no longer; on a loaded BEAST the event loop stalled 8.4 s
+ * between start_agent and the worker's brief ("event loop: blocked for 8.4 s ... last ran: link send", w6834 run 4).
+ */
+async function until(what: string, cond: () => boolean, ms = 60_000) {
   const end = Date.now() + ms;
   while (!cond()) {
     if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
@@ -85,6 +90,7 @@ function setup(t: { after: (fn: () => void | Promise<void>) => void }, opts: { h
   t.after(async () => {
     for (const c of closers) await c();
     agents.orchestrators.close();
+    agents.close(); // w6152: Agents' timers stop before the folder goes (w5915: a release pass wrote into a removed transcript, ENOENT).
     sessions.stopAll();
     await new Promise((r) => setTimeout(r, 60));
     store.flush();

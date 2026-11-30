@@ -1,6 +1,11 @@
 import os from 'node:os';
 import path from 'node:path';
 import { flatten, normPath, pathSpellings, shellWords, spellingsRegex, splitShell, GIT_READ_ONLY } from './mainCloneGuard.ts';
+import { DAEMON_NODE_FOLDER } from './agentNodePin.ts';
+import { AGENT_PYTHON_FOLDER, DAEMON_PYTHON_FOLDER } from './daemonPythonPin.ts';
+import { DAEMON_GIT_LFS_FOLDER } from './gitLfsPin.ts';
+import { DAEMON_GH_FOLDER, DAEMON_UV_FOLDER } from './uvGhPin.ts';
+import { DAEMON_RUST_FOLDER } from './rustPin.ts';
 import { globBase, mayList, readProblem, realReadFs, type ReadCtx, type ReadFs, type SecretRules } from './secretGuard.ts';
 
 /**
@@ -32,6 +37,9 @@ export const DAEMON_READ_ALLOW = [
   // The code that ran: the worker install's checkout (src) and the older deploys' copy (app) (server/machineDeploy*.ts).
   'src',
   'app',
+  // On Linux, the folder `app` links to (scripts/worker/linuxCode.ts, w6434): given back whole, so the code an update renames
+  // in stays readable to runs already going under Landlock.
+  'code',
   // The last self-update's job and result (machine/selfUpdate.ts UpdateJob: ids, commits, phases, no secret).
   'update/job.json',
   'update/result.json',
@@ -59,8 +67,21 @@ export const HOST_READ_ALLOW = ['devdrive.json', 'moved.json'];
  * folder (w5546): the guard's list above, plus what workers run or their tools read there: the gh shim's folder
  * (gh-app/bin; never gh-app/tokens.json, w5547) and the Unity MCP server's status files (unity-mcp, machine/unityMcp.ts).
  * root.json and its spare (root-backup.json) are closed since w5546 (lothsahn: "...and root.json").
+ * The daemon's node (w6603, agentNode.ts daemonNodeDir): the shims workers run (ff-pr, ff-leftovers, ffu-slot, the Unity slot
+ * shims, the gh shim and its credential helper) start the daemon's own process.execPath, and Windows needs read access to
+ * start an exe (w6655's review, measured on BEAST). Its older version's folder, kept for a rollback, is given back by the
+ * older code that runs on it.
+ * The daemon's Python (w6899, server/daemonPython.ts daemonPythonDir): the guard, which runs in a worker's Low process tree,
+ * starts it for pr_evidence.py (machine/evidenceGate.ts trustedPython), for the same reason.
+ * The pinned git-lfs of a Mac or Linux install (w6924, server/gitLfsPin.ts): first on the daemon's PATH, so a worker's git
+ * runs it for every LFS file.
+ * The pinned uv and gh of a Mac or Linux install (w7004, server/uvGhPin.ts), and the agents' python (w7004 step 6,
+ * server/agentPython.ts): agents run them.
+ * The pinned Rust toolchain of a Mac or Linux install (w7224, server/rustPin.ts DAEMON_RUST_FOLDER): w7183 puts its bin first
+ * on every agent's PATH (FF_PINNED_RUST_BIN), and rustc loads librustc_driver from its lib folder, so without it `rustc -V`
+ * aborted in every fenced agent on m5 (dyld: file system sandbox blocked open()). Code only, no secret; read and run only.
  */
-export const FENCE_READ_ALLOW = [...DAEMON_READ_ALLOW.filter((p) => !p.startsWith('update/')), 'update', 'gh-app/bin', 'unity-mcp', 'rpc'];
+export const FENCE_READ_ALLOW = [...DAEMON_READ_ALLOW.filter((p) => !p.startsWith('update/')), 'update', 'gh-app/bin', 'unity-mcp', 'rpc', DAEMON_NODE_FOLDER, DAEMON_PYTHON_FOLDER, DAEMON_GIT_LFS_FOLDER, DAEMON_UV_FOLDER, DAEMON_GH_FOLDER, AGENT_PYTHON_FOLDER, DAEMON_RUST_FOLDER];
 
 /**
  * w5957 (N5): the files in FENCE_READ_ALLOW must keep their give-back when the daemon rewrites them. A Landlock grant is by

@@ -2,11 +2,11 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import os from 'node:os';
+import { tmpDir } from './testTmp.ts';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { parseHolders, holdersScript, type Holder } from './agentNodeHolders.ts';
-import { AGENT_NODE, agentNodeDir, agentNodeExe, agentNodeHome, agentNodePathDir, agentNodeStamp, ensureAgentNode, labelProblem, treeDiff, treeDigest, firewallCheckScript, parseFirewallCheck, type AgentNodeDeps } from './agentNode.ts';
+import { AGENT_NODE, HOME_FORMS, TAILNET_FORMS, agentNodeDir, agentNodeExe, agentNodeHome, agentNodePathDir, agentNodeStamp, daemonNodeDir, daemonNodeExe, ensureAgentNode, ensureDaemonNode, labelProblem, readProblem, agentsCannotRun, treeDiff, treeDigest, firewallCheckScript, parseFirewallCheck, type AgentNodeDeps } from './agentNode.ts';
 
 /**
  * w1742: the agents' node lives at one fixed path per Windows worker root, so no worker unpacks its own into a session temp
@@ -16,7 +16,7 @@ import { AGENT_NODE, agentNodeDir, agentNodeExe, agentNodeHome, agentNodePathDir
  * running the installed node.exe.
  */
 
-const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'agent-node-'));
+const tmp = () => tmpDir('agent-node-');
 const unpackedName = AGENT_NODE.zip.replace(/\.zip$/, '');
 const shaOf = (s: string) => crypto.createHash('sha256').update(s).digest('hex');
 
@@ -45,7 +45,7 @@ function icaclsTree(dir: string, own: Record<string, string> = {}): string {
   return `${out.join('\r\n')}\r\nSuccessfully processed ${out.filter((l) => l === '').length} files; Failed processing 0 files\r\n`;
 }
 
-function fake(zipBytes: Buffer, o: { tarFails?: boolean; version?: string; pinVersion?: string; icaclsFails?: boolean; own?: Record<string, string>; homeOwn?: Record<string, string>; readOut?: string; held?: (Holder[] | Error)[] } = {}) {
+function fake(zipBytes: Buffer, o: { tarFails?: boolean; version?: string; pinVersion?: string; icaclsFails?: boolean; own?: Record<string, string>; homeOwn?: Record<string, string>; readOut?: string; nr?: number; lowFails?: string; held?: (Holder[] | Error)[] } = {}) {
   const said: string[] = [];
   const reads: string[][] = [];
   // Per read: whether only write access counted (the check before trust) or any handle (a refused swap).
@@ -68,6 +68,8 @@ function fake(zipBytes: Buffer, o: { tarFails?: boolean; version?: string; pinVe
       if (next instanceof Error) throw next;
       return next ?? [];
     },
+    // w6865: the node run with a Low token: what failed, or nothing when it printed its version.
+    lowRun: async (exe) => o.lowFails ?? (fs.existsSync(exe) ? undefined : 'no node.exe'),
     exec: async (cmd, args) => {
       ran.push(cmd);
       if (cmd === 'icacls' && args.includes('/T')) {
@@ -75,7 +77,13 @@ function fake(zipBytes: Buffer, o: { tarFails?: boolean; version?: string; pinVe
         const key = path.basename(args[0]) === 'node' ? 'own' : 'homeOwn';
         const own = o[key];
         o[key] = undefined;
-        return { code: 0, stdout: key === 'own' && o.readOut !== undefined ? o.readOut : icaclsTree(args[0], own), stderr: '' };
+        let out = key === 'own' && o.readOut !== undefined ? o.readOut : icaclsTree(args[0], own);
+        // w6865: the next `nr` reads of the node find the No-Read-Up the daemon's walk left on BEAST's tools\node.
+        if (key === 'own' && o.nr) {
+          o.nr--;
+          out = out.replace('(OI)(CI)(NW)', '(OI)(CI)(NW,NR)');
+        }
+        return { code: 0, stdout: out, stderr: '' };
       }
       if (cmd === 'icacls') return o.icaclsFails && args[1] === '/setintegritylevel' ? { code: 5, stdout: '', stderr: 'Access is denied.' } : { code: 0, stdout: '', stderr: '' };
       if (cmd === 'tar') {
@@ -255,7 +263,7 @@ test('w5839: a fresh folder that cannot be labelled Medium is not put in place, 
   await pinned(zip, async () => {
     const f = fake(zip, { icaclsFails: true });
     assert.equal(await ensureAgentNode(root, f.d), 'failed');
-    assert.match(f.said.at(-1)!, /^WARNING: Agent node: node not reinstalled .*could not label .* Medium.*the node there stays\.$/);
+    assert.match(f.said.at(-1)!, /^WARNING: Agent node: node not reinstalled .*could not label .* Medium.*the node there stays; Low agents run it.$/);
   });
   assert.equal(fs.readFileSync(agentNodeExe(root), 'utf8'), 'v22.0.0');
   assert.deepEqual(fs.readdirSync(path.join(root, 'tools')), ['node']);
@@ -306,7 +314,7 @@ test("w6068: a stage the account cannot be given Full on is not unpacked, and th
     f.d.account = 'BEAST\\rydin';
     f.d.exec = async (cmd, args, o) => (cmd === 'icacls' && args[1] === '/grant' ? { code: 5, stdout: '', stderr: 'Access is denied.' } : exec(cmd, args, o));
     assert.equal(await ensureAgentNode(root, f.d), 'failed');
-    assert.match(f.said.at(-1)!, /^WARNING: Agent node: node not reinstalled .*could not give BEAST\\rydin Full on .*\.part, which labelling it Medium needs: Access is denied\.; the node there stays\.$/);
+    assert.match(f.said.at(-1)!, /^WARNING: Agent node: node not reinstalled .*could not give BEAST\\rydin Full on .*\.part, which labelling it Medium needs: Access is denied\.; the node there stays; Low agents run it.$/);
     assert.deepEqual(f.tarInto, []);
   });
   assert.equal(fs.readFileSync(agentNodeExe(root), 'utf8'), 'v22.0.0');
@@ -319,7 +327,7 @@ test('a download with the wrong SHA-256, a failed unpack or a wrong node.exe lea
   fs.writeFileSync(agentNodeExe(root), 'v22.0.0');
   const bad = fake(Buffer.from('not the pinned zip'));
   assert.equal(await ensureAgentNode(root, bad.d), 'failed');
-  assert.match(bad.said.at(-1)!, /^WARNING: Agent node: node not reinstalled \(no record of its install .*SHA-256.*the node there stays\.$/);
+  assert.match(bad.said.at(-1)!, /^WARNING: Agent node: node not reinstalled \(no record of its install .*SHA-256.*the node there stays; Low agents run it.$/);
   const zip = Buffer.from('a zip');
   await pinned(zip, async () => {
     assert.equal(await ensureAgentNode(root, fake(zip, { tarFails: true }).d), 'failed');
@@ -559,7 +567,7 @@ test("w5839: a planted node a Low process holds open is named once the rename is
       assert.equal(await ensureAgentNode(root, f.d), 'busy');
       assert.deepEqual(f.modes, [true, false], 'any handle counts once the swap was refused, read once');
       assert.match(f.said.at(-2)!, /^WARNING: Agent node: processes below Medium integrity hold the node's folder open, so the swap cannot pass: .*claude \(777\).*; they are not ended\.$/);
-      assert.match(f.said.at(-1)!, /^WARNING: Agent node: node not reinstalled \(no record of its install.*is still in use \((EBUSY|EPERM).*Low processes held it open: claude \(777\)\); nothing is ended, and the node there stays until the next rollout\.$/);
+      assert.match(f.said.at(-1)!, /^WARNING: Agent node: node not reinstalled \(no record of its install.*is still in use \((EBUSY|EPERM).*Low processes held it open: claude \(777\)\); nothing is ended, and the node there stays until the next rollout; Low agents run it.$/);
       assert.equal(fs.readFileSync(agentNodeExe(root), 'utf8'), 'planted');
     } finally {
       fs.closeSync(fd);
@@ -636,6 +644,8 @@ test("w5839: the holder read, run: before trust it names only a Low process that
     });
     return Object.assign(p, { out: () => out });
   };
+  // w6476: the folder is removed at exit; a killed node.exe still holds its file until it has ended.
+  const stop = (p: ReturnType<typeof run> extends Promise<infer P> ? P : never) => new Promise<void>((res) => (p.exitCode !== null || p.signalCode ? res() : (p.once('exit', () => res()), p.kill())));
   const hold = (file: string, flags: string) => run(`open ${file}`, `require('fs').openSync(${JSON.stringify(path.join(dir, file))}, '${flags}')`);
   // A legitimate Low worker: its working folder there and a file open for reading.
   const reader = await hold('f.js', 'r');
@@ -658,7 +668,7 @@ test("w5839: the holder read, run: before trust it names only a Low process that
       assert.deepEqual(w?.map((h) => h.pid), [writer.pid], `a writer is named on a check: ${last}`);
       assert.equal(w![0].path.toLowerCase(), path.join(real, 'g.js').toLowerCase());
     } finally {
-      writer.kill();
+      await stop(writer);
     }
     // A write handle opened through a second hard link that was deleted since (w5951's review, B1): the file is back to one
     // name, so the nlink check passes, and Windows gives no path for the handle. It is matched by its file id. Write-only
@@ -672,10 +682,10 @@ test("w5839: the holder read, run: before trust it names only a Low process that
       assert.ok(!fs.existsSync(path.join(side, 'x.js')));
       assert.deepEqual(read(true)?.map((h) => h.pid), [sneak.pid], `a writer through a deleted link is named on a check: ${last}`);
     } finally {
-      sneak.kill();
+      await stop(sneak);
     }
   } finally {
-    reader.kill();
+    await stop(reader);
   }
 });
 
@@ -739,7 +749,7 @@ test('w5581: the firewall read lists the tailnet-only paths an allow rule does n
  * values BEAST's real ones gave (the ops worker's elevated read, 2026-11-25: RemoteAddress the string 'Any'). The earlier
  * tests only matched the script's text, and the check it held said "tailnet only" for BEAST's wide rule on every run.
  */
-function runCheck(node: string, remote: string[], opts: { inBulk?: boolean; peers?: string[]; running?: boolean; procsThrow?: boolean; reReadThrows?: boolean } = {}): string {
+function runCheck(node: string, remote: string[], opts: { inBulk?: boolean; peers?: string[]; running?: boolean; procsThrow?: boolean; reReadThrows?: boolean; home?: boolean } = {}): string {
   const rule = '{a7aa1dbe-357d-42e0-9480-e0ae525264e7}';
   const arr = (xs: string[]) => `@(${xs.map((x) => `'${x}'`).join(',')})`;
   const mocks = `
@@ -749,8 +759,8 @@ function Get-NetFirewallRule { param($Direction, $Name) [pscustomobject]@{ Name 
 function Get-Process { param($ErrorAction) ${opts.procsThrow ? "throw 'Access is denied';" : ''} ${opts.running === false ? '' : `[pscustomobject]@{ Id = 42; Path = '${node}' };`} [pscustomobject]@{ Id = 4; Path = $null } }
 function Get-NetTCPConnection { param($State, $OwningProcess, $ErrorAction) if ($State -eq 'Listen') { [pscustomobject]@{ LocalPort = 8891 } } else { foreach ($p in ${arr(opts.peers ?? ['127.0.0.1', '100.86.157.116'])}) { [pscustomobject]@{ LocalPort = 8891; RemoteAddress = $p } }; [pscustomobject]@{ LocalPort = 50000; RemoteAddress = '8.8.8.8' } } }
 `;
-  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'fwcheck-')), 'check.ps1');
-  fs.writeFileSync(file, mocks + firewallCheckScript([node], 'F:\\ffw\\tmp', [node]));
+  const file = path.join(tmpDir('fwcheck-'), 'check.ps1');
+  fs.writeFileSync(file, mocks + (opts.home ? firewallCheckScript([node], 'F:\\ffw\\tmp', [], [node]) : firewallCheckScript([node], 'F:\\ffw\\tmp', [node])));
   const r = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', file], { encoding: 'utf8' });
   fs.rmSync(path.dirname(file), { recursive: true, force: true });
   assert.equal(r.status, 0, r.stderr);
@@ -777,23 +787,174 @@ test('w5581: the firewall read, run, finds BEAST\'s wide node rule and passes a 
   assert.deepEqual([noProcs?.wide, noProcs?.peersUnknown], [[node], [`unread ${node}`]]);
 });
 
-test('w5581: firewall.ps1 makes the agent node\'s rule from the tailnet only, any protocol, and firewallRepair warns of a wide one', () => {
+test('w6948: the firewall read, run, passes a slot rule from the tailnet and LocalSubnet and finds a wider one', { skip: process.platform !== 'win32' && 'needs Windows PowerShell' }, () => {
+  const slot = 'F:\\ffw\\players\\slot1-0\\player\\finalfactory.exe';
+  // As a hosted runner read the narrowed rule back (w6948 leg 1): LocalSubnet first, the tailnet's mask form.
+  const home = parseFirewallCheck(runCheck(slot, ['LocalSubnet', '100.64.0.0/255.192.0.0', 'fd7a:115c:a1e0::/48'], { home: true }));
+  assert.deepEqual([home?.missing, home?.wide, home?.from], [[], [], [`${slot} LocalSubnet,100.64.0.0/255.192.0.0,fd7a:115c:a1e0::/48`]]);
+  assert.deepEqual([home?.peers, home?.peersUnknown], [[], []], 'no peers read for the slots and editors');
+  assert.deepEqual(parseFirewallCheck(runCheck(slot, ['Any'], { home: true }))?.wide, [slot], 'every Windows worker today: from any address');
+  assert.deepEqual(parseFirewallCheck(runCheck(slot, ['192.168.1.0/255.255.255.0', '100.64.0.0/255.192.0.0'], { home: true }))?.wide, [slot], 'a LAN range is not LocalSubnet');
+  assert.deepEqual(parseFirewallCheck(runCheck(slot, ['Any'], { home: true, inBulk: false }))?.wide, [slot], 'a rule missing from the bulk read is read on its own');
+});
+
+test('w6948: firewall.ps1 makes the slot and editor rules inbound from the tailnet and the home network, the editors\' outbound from any address', () => {
+  const ps = fs.readFileSync(path.join(import.meta.dirname, '..', 'scripts', 'worker', 'firewall.ps1'), 'utf8');
+  assert.match(ps, /\$HomeNet = @\(\$Tailnet \+ 'LocalSubnet'\)/);
+  const forms = /\$Tailnet = @\(([^)]*)\)/.exec(ps)![1].split(',').map((x) => x.trim().replace(/'/g, ''));
+  assert.deepEqual([...forms, 'LocalSubnet'].every((f) => HOME_FORMS.includes(f)), true, "firewall.ps1's home network is what the check passes (agentNode.ts HOME_FORMS)");
+  assert.match(ps, /Add-Allow \(Join-Path \$Root "slot\$k-\$p\\player\\finalfactory\.exe"\) [^\n]* -One -HomeNet/, 'every slot');
+  assert.match(ps, /Add-Allow \$exe "Unity editor [^\n]* -HomeNet/, 'every editor');
+  assert.match(ps, /-RemoteAddress \$\(if \(\$HomeNet\) \{ \$script:HomeNet \} else \{ 'Any' \}\)/, "the slot's one inbound rule");
+  assert.match(ps, /-RemoteAddress \$\(if \(\$HomeNet -and \$dir -eq 'Inbound'\) \{ \$script:HomeNet \} else \{ 'Any' \}\)/, "the editor's inbound narrowed, its outbound any address");
+  assert.match(ps, /\(\(\$Tailnet -or \$HomeNet\) -and \$_\.Action -eq 'Allow' -and \[string\]\$_\.Direction -eq 'Inbound'\)/, "a prompt's inbound allow for those paths goes");
+});
+
+test('w5581, w6913: firewall.ps1 makes the agent node\'s rule from the tailnet only, any protocol, always, and firewallRepair makes a wide one again', () => {
   const ps = fs.readFileSync(path.join(import.meta.dirname, '..', 'scripts', 'worker', 'firewall.ps1'), 'utf8');
   assert.match(ps, /Add-Allow \$AgentNode 'Final Factory agent node' \$NodeGroup "[^"]*" -Tailnet -Protocol Any/, 'the node: tailnet only, any protocol');
-  assert.match(ps, /-Program \$exe -Protocol \$Protocol `\s*-RemoteAddress \$\(if \(\$AnyAddress\) \{ 'Any' \} else \{ \$script:Tailnet \}\)/, 'the tailnet branch passes the protocol, and -AgentNodeAnyAddress keeps it from any address');
-  assert.match(ps, /-Tailnet -Protocol Any -AnyAddress:\$AgentNodeAnyAddress/);
-  assert.match(ps, /Set-NetFirewallRule -RemoteAddress Any/, 'the header documents the revert');
+  assert.match(ps, /-Program \$exe -Protocol \$Protocol `\s*-RemoteAddress \$script:Tailnet /, 'the tailnet branch passes the protocol and the tailnet only');
+  // w6913 (lothsahn: "Close it to tailscale on all workers now. Do not wait"): no flag keeps it from any address any more,
+  // so every install, update and repair makes it tailnet only, and nothing reads the old rule to keep it wide.
+  assert.doesNotMatch(ps, /AgentNodeAnyAddress|Test-NodeRuleWide|nodeWasWide|AnyAddress/);
+  assert.doesNotMatch(ps, /'Final Factory agent node' \| Set-NetFirewallRule -RemoteAddress Any/, "no node revert the next update would undo is documented (w6948's slot and editor one says to revert the PR first)");
   const worker = fs.readFileSync(path.join(import.meta.dirname, '..', 'scripts', 'worker', 'worker.ts'), 'utf8');
-  assert.match(worker, /WARNING: tailnet-only rule \(w5581, warn only\)/, 'a wide rule is warned of');
-  assert.doesNotMatch(worker.match(/WARNING: tailnet-only rule[^`]*`/)![0], /Windows Firewall/, 'the warn stage leaves out the words that make the rollout rerun the tools elevated (machineRollout.publishTools)');
-  // Review of #1265: a repair for a missing or stale rule re-makes every group, the node's too; while the node's rule is
-  // wide that repair keeps it wide (firewall.ps1 -AgentNodeAnyAddress), so nothing narrows before the enforce stage.
-  assert.match(worker, /firewallArgs\('add', l, m\.slots, unityEditors\(\), m\.firewallSuffix, seen\.wide\.includes\(node\)\)/);
-  assert.match(worker, /nodeAnyAddress \? \['-AgentNodeAnyAddress'\] : \[\]/);
-  // Second review of #1265: an elevated update re-makes the groups too, so it reads the node's rule first and keeps a wide one.
-  assert.match(worker, /const nodeWide = o\.update && fs\.existsSync\(node\) \? await agentNodeRuleWide\(l, node\) : false;/);
-  assert.match(worker, /firewallArgs\('add', l, o\.maxSandboxes, editors, o\.firewallSuffix, nodeWide\)/);
-  assert.match(worker, /return !seen \|\| seen\.wide\.includes\(node\);/, 'an unread rule is kept as it is, never narrowed');
+  assert.doesNotMatch(worker, /agentNodeRuleWide|nodeAnyAddress|AgentNodeAnyAddress/);
+  assert.match(worker, /firewallArgs\('add', l, o\.maxSandboxes, editors, o\.firewallSuffix\)/, 'install and update: the node rule tailnet only');
+  assert.match(worker, /firewallArgs\('add', l, m\.slots, editors, m\.firewallSuffix\)/, 'the repair too');
+  // The repair counts a wide node rule as drift to make again, and names the connections from outside the tailnet it cuts.
+  assert.match(worker, /reachable from outside the tailnet \(connections from outside it now: /);
   assert.match(worker, /could not read the rules, so they were not checked \(\$\{raw\.trim\(\)/, 'a failed read says why (the error or its last lines)');
-  assert.match(worker, /seen\.peersUnknown\.filter\(\(p\) => seen\.wide\.some/, 'only the wide paths\' unseen peers are listed, not every idle ffu-server');
+  assert.match(worker, /seen\.peersUnknown\.filter\(\(p\) => wide\.some/, 'only the wide paths\' unseen peers are listed, not every idle ffu-server');
+});
+
+test("w6603: the daemon's node goes to <root>/daemon/node-<version> from the agents' kept zip, and a pinned copy there is kept as it is", async () => {
+  const root = tmp();
+  const zip = Buffer.from('a zip');
+  await pinned(zip, async () => {
+    const f = fake(zip);
+    const exe = await ensureDaemonNode(root, f.d);
+    assert.equal(exe, daemonNodeExe(root));
+    assert.equal(exe, path.join(root, 'daemon', `node-${AGENT_NODE.version}`, 'node.exe'));
+    assert.equal(fs.readFileSync(exe!, 'utf8'), AGENT_NODE.version);
+    assert.match(f.said.at(-1)!, /^Daemon node: v[\d.]+ put at .* \(none there yet\)\.$/);
+    assert.ok(fs.existsSync(path.join(agentNodeHome(root), AGENT_NODE.zip)), "the zip is kept where the agents' node finds it");
+    // A second run (the next update) keeps the folder the running daemon holds: no unpack, no line.
+    const again = fake(zip);
+    assert.equal(await ensureDaemonNode(root, again.d), exe);
+    assert.deepEqual(again.tarInto, []);
+    assert.deepEqual(again.said, []);
+    assert.deepEqual(fs.readdirSync(path.join(root, 'daemon')).filter((n) => n.startsWith('node-')), [`node-${AGENT_NODE.version}`]);
+  });
+});
+
+test("w6603: a daemon node changed, added to or of another version is replaced; folders of other versions go unless a supervisor names them", async () => {
+  const root = tmp();
+  const zip = Buffer.from('a zip');
+  await pinned(zip, async () => {
+    const f = fake(zip);
+    const exe = (await ensureDaemonNode(root, f.d))!;
+    fs.writeFileSync(path.join(path.dirname(exe), 'evil.dll'), 'x');
+    assert.equal(await ensureDaemonNode(root, f.d), exe);
+    assert.match(f.said.at(-1)!, /^Daemon node: .* \(its 4 files are not the pinned download's/);
+    assert.ok(!fs.existsSync(path.join(path.dirname(exe), 'evil.dll')));
+    fs.writeFileSync(exe, 'v1.0.0');
+    assert.equal(await ensureDaemonNode(root, f.d), exe);
+    assert.match(f.said.at(-1)!, /its node\.exe has SHA-256/);
+    assert.equal(fs.readFileSync(exe, 'utf8'), AGENT_NODE.version);
+    // An older pin's folder: kept while the rollback's supervisor names it, gone once nothing does.
+    const daemon = path.join(root, 'daemon');
+    const older = path.join(daemon, 'node-v22.17.0');
+    fs.mkdirSync(older);
+    fs.writeFileSync(path.join(older, 'node.exe'), 'v22.17.0');
+    fs.mkdirSync(path.join(daemon, 'node-v24.22.1-1.part'));
+    fs.writeFileSync(path.join(daemon, 'run-daemon.ps1.old'), `$node = '${path.join(older, 'node.exe').toUpperCase()}'\n`);
+    await ensureDaemonNode(root, f.d);
+    assert.ok(fs.existsSync(older), 'run-daemon.ps1.old still names it');
+    assert.ok(!fs.existsSync(path.join(daemon, 'node-v24.22.1-1.part')), "an old stage goes");
+    fs.rmSync(path.join(daemon, 'run-daemon.ps1.old'));
+    await ensureDaemonNode(root, f.d);
+    assert.ok(!fs.existsSync(older));
+    assert.ok(fs.existsSync(path.join(daemon, 'agent-node')), "the agents' record folder is not a node folder");
+  });
+});
+
+test("w6603: when the daemon's node cannot be placed the answer is none, the caller keeps the node it had, and no stage is left (lothsahn's lockout rule)", async () => {
+  const root = tmp();
+  const bad = fake(Buffer.from('not the pinned zip'));
+  assert.equal(await ensureDaemonNode(root, bad.d), undefined);
+  assert.match(bad.said.at(-1)!, /^WARNING: Daemon node: could not put .*SHA-256.*the daemon keeps the node it had, and the next update tries again\.$/);
+  const zip = Buffer.from('a zip');
+  await pinned(zip, async () => {
+    assert.equal(await ensureDaemonNode(root, fake(zip, { tarFails: true }).d), undefined);
+    const wrong = fake(zip, { version: 'v1.0.0' });
+    assert.equal(await ensureDaemonNode(root, wrong.d), undefined);
+    assert.match(wrong.said.at(-1)!, /not the pinned download: its node\.exe has SHA-256/);
+    assert.equal(await ensureDaemonNode(root, fake(zip, { version: 'v1.0.0', pinVersion: 'v1.0.0' }).d), undefined, 'its hash is right but it says another version');
+  });
+  assert.deepEqual(fs.readdirSync(path.join(root, 'daemon')).filter((n) => n.startsWith('node-')), []);
+  const f = fake(Buffer.from('x'));
+  assert.equal(await ensureDaemonNode(root, { ...f.d, platform: 'darwin' }), undefined, 'Windows only for now');
+  assert.deepEqual(f.said, []);
+});
+
+test("w6603 (w6655's review): the daemon's node gets its own plain Medium label before it is moved into place, so Low workers' shims can start it before the daemon's label pass; a refused label keeps the node it had", async () => {
+  const root = tmp();
+  const zip = Buffer.from('a zip');
+  await pinned(zip, async () => {
+    const f = fake(zip);
+    const calls: string[][] = [];
+    const exec = f.d.exec;
+    const d: AgentNodeDeps = { ...f.d, exec: async (cmd, args, o) => (cmd === 'icacls' && calls.push(args), exec(cmd, args, o)) };
+    const exe = (await ensureDaemonNode(root, d))!;
+    const grant = calls.findIndex((a) => a[1] === '/grant');
+    const label = calls.findIndex((a) => a[1] === '/setintegritylevel');
+    assert.ok(grant >= 0 && label > grant, 'the account gets Full (WRITE_OWNER) before the label is set');
+    assert.equal(calls[grant][2], 'TEST\\worker:(OI)(CI)F');
+    assert.deepEqual(calls[label].slice(1), ['/setintegritylevel', '(OI)(CI)medium']);
+    assert.equal(path.basename(calls[label][0]), unpackedName, 'set on the unpacked folder, which the rename carries into place');
+    assert.equal(path.dirname(exe), daemonNodeDir(root));
+    const other = tmp();
+    const refused = fake(zip, { icaclsFails: true });
+    assert.equal(await ensureDaemonNode(other, refused.d), undefined);
+    assert.match(refused.said.at(-1)!, /^WARNING: Daemon node: .*could not label .* readable to Low workers: Access is denied\..*the daemon keeps the node it had/);
+    assert.deepEqual(fs.readdirSync(path.join(other, 'daemon')).filter((n) => n.startsWith('node-')), [], 'nothing unlabelled is left in place');
+  });
+});
+
+test("w6865: a node the daemon's walk left No-Read-Up on (BEAST, 2026-11-28) is labelled plain Medium again after the swap, and the line says Low agents now run it", async () => {
+  const root = tmp();
+  const zip = Buffer.from('a zip');
+  await pinned(zip, async () => {
+    const f = fake(zip, { nr: 1 });
+    assert.equal(await ensureAgentNode(root, f.d), 'installed');
+    assert.match(f.said.at(-1)!, /^Agent node: node reinstalled .*; Low agents could not read it \(a label keeps Low agents from reading or running it: .*\(NW,NR\)\; labelled plain Medium again\), and now run it/);
+    const healthy = fake(zip);
+    assert.equal(await ensureAgentNode(root, healthy.d), 'installed');
+    assert.match(healthy.said.at(-1)!, /; Low agents run it/);
+    assert.doesNotMatch(healthy.said.at(-1)!, /WARNING/);
+  });
+});
+
+test('w6865: a No-Read-Up label that will not clear, or a node a Low token cannot run, is a WARNING naming the shims', async () => {
+  const zip = Buffer.from('a zip');
+  await pinned(zip, async () => {
+    const stuck = fake(zip, { nr: 99 });
+    await ensureAgentNode(tmp(), stuck.d);
+    assert.match(stuck.said.at(-1)!, /; WARNING: Low agents \(and the gh and ff-pr shims\) cannot run it: .*\(NW,NR\).*labelling it plain Medium did not clear it/);
+    const refused = fake(zip, { lowFails: 'run at Low it answered 0: CreateProcessAsUser failed: 5' });
+    await ensureAgentNode(tmp(), refused.d);
+    assert.match(refused.said.at(-1)!, /; WARNING: Low agents \(and the gh and ff-pr shims\) cannot run it: run at Low it answered 0: CreateProcessAsUser failed: 5/);
+  });
+});
+
+test("w6865: readProblem finds No-Read-Up or No-Execute-Up in any of icacls's label layouts, and an unread entry", () => {
+  const line = (dir: string, label: string, failed = 0) => `${dir} BEAST\\rydin:(OI)(CI)(F)\r\n${' '.repeat(dir.length + 1)}Mandatory Label\\Medium Mandatory Level:${label}\r\n\r\nSuccessfully processed 1 files; Failed processing ${failed} files\r\n`;
+  assert.equal(readProblem(line('F:\\ffw\\tools\\node', '(OI)(CI)(NW)')), undefined);
+  assert.equal(readProblem(line('F:\\ffw\\tools\\node', '(I)(NW)')), undefined);
+  assert.match(readProblem(line('F:\\ffw\\tools\\node', '(OI)(CI)(NW,NR)'))!, /a label keeps Low agents from reading or running it: .*\(NW,NR\)/);
+  assert.match(readProblem(line('F:\\ffw\\tools\\node\\node.exe', '(I)(NW,NR)'))!, /\(I\)\(NW,NR\)/);
+  assert.match(readProblem(line('F:\\ffw\\tools\\node', '(OI)(CI)(NW,NX)'))!, /NX/);
+  assert.match(readProblem(line('F:\\ffw\\tools\\node', '(OI)(CI)(NR)'))!, /\(NR\)/);
+  assert.ok(readProblem(line('F:\\ffw\\tools\\node', '(OI)(CI)(NW)', 1)));
 });

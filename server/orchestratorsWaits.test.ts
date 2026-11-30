@@ -506,6 +506,7 @@ test('w2870: a worker waiting on its orchestrator for a step workers have no too
   const { store, sessions, dispatcher, chat, call, heard } = await setupOnMachine(t);
   const loth = chat(LOTH).info;
   await call(loth, 'request_work', { title: 'FFBox run-file view', brief: "Let orchestrators read a run's files." });
+  store.putWork({ ...store.work.get('w1')!, needs: 'game' }); // w6931: an agent-only request named to a free game sandbox is refused
   const started = await call(dispatcher().info, 'start_agent', { sandbox: 'pc/alpha', prompt: 'Do it', title: 'w1: FFBox run-file view', work_id: 'w1' });
   assert.equal(started.isError, false, started.text);
   const id = /Started agent (\w+)/.exec(started.text)![1];
@@ -774,7 +775,7 @@ test('w2478: a worker\'s waiting_on_person and decide_work ask on a request with
 });
 
 test('w1597: a worker asks with questions: refused with a path, a PR list or no answers; kept on the wait and the record, listed in [needs you]; the answer a click sends, recorded, resumes the worker', async (t) => {
-  const { store, machines, agents, sessions, dispatcher, chat, call, heard } = await setupOnMachine(t);
+  const { store, machines, agents, sessions, o, dispatcher, chat, call, heard } = await setupOnMachine(t);
   const ben = chat(BEN).info;
   await call(ben, 'request_work', { title: 'Pre-1.0 release picks', brief: 'Which fixes go in.' });
   const started = await call(dispatcher().info, 'start_agent', { sandbox: 'pc/alpha', prompt: 'Do it', title: 'w1: Pre-1.0 release picks', work_id: 'w1' });
@@ -801,7 +802,7 @@ test('w1597: a worker asks with questions: refused with a path, a PR list or no 
   assert.equal(r.asks?.length, 2, 'the record carries the questions for the card');
   assert.ok(r.previews.includes('/srv/fff/review/w1/notes.png'), "a question's still is among the previews");
   const msg = heard(ben.id, '[needs you]')[0].text;
-  assert.match(msg, /Ask these 2 one at a time with ask_person[\s\S]*Q1\. When should the update go live\?\n1\. As soon as it is built, with a Steam event \(Recommended\) - Ten builds reach players at once\.\n2\. Hold it: I pick the day\n\nQ2\. Should the vision speed-up go in\?\n1\. Put it in \(Recommended\)/);
+  assert.match(msg, /It asks these 2, one card each on the Waiting tab[\s\S]*Card 1 of 2: When should the update go live\?\n1\. As soon as it is built, with a Steam event \(Recommended\) - Ten builds reach players at once\.\n2\. Hold it: I pick the day\n\nCard 2 of 2: Should the vision speed-up go in\?\n1\. Put it in \(Recommended\)/);
   // A click on the card sends the answer as typed words would (shared/questionCard.ts answerMessage); the orchestrator records
   // it with update_work in Ben's turn, and the worker resumes with it.
   const answer = answersText(r.asks!, ['As soon as it is built, with a Steam event', 'Put it in']);
@@ -809,8 +810,26 @@ test('w1597: a worker asks with questions: refused with a path, a PR list or no 
   await until('that turn ends', () => chat(BEN).info.status === 'idle');
   await new Promise((r) => setTimeout(r, 300));
   chat(BEN).lastFrom = 'human';
+  // w6813: the orchestrator's reworded ask_person copy of the card's question is refused once (lothsahn: "I've answered all
+  // the cards but many were duplicates"); the same call again goes through, for a question that really is another.
+  const reworded = { question: 'w1 asks: do you want the vision change shipped with this update?', options: [{ label: 'Put it in', description: '', recommended: true }, { label: 'Leave it out', description: '' }], request: 'w1', no_previews: 'a yes or no on code' };
+  const copy = await call(ben, 'ask_person', reworded);
+  assert.equal(copy.isError, true, copy.text);
+  assert.match(copy.text, /Not asked: Ben already has this as a card\. w1's \[needs you\] \(raised \d\d:\d\d UTC\) shows on their Waiting tab/);
+  // A copy that got through anyway (filed under another request, as #151470 was under w6786 beside w6781's own) is closed by
+  // the answer on the card, whatever request it names; one about something else stays.
+  store.onEvent = (sid, e) => o.observeAsk(sid, e);
+  const shown = (input: Record<string, unknown>, toolUseId: string) => {
+    const ev = store.append(ben.id, { kind: 'tool_use', toolUseId, name: 'mcp__sandboxes__ask_person', input });
+    store.append(ben.id, { kind: 'tool_result', toolUseId, isError: false, text: 'Shown' });
+    return ev.seq;
+  };
+  shown({ ...reworded, request: 'w9' }, 'twin');
+  const other = shown({ question: 'Should the release notes name the testers?', options: [{ label: 'Name them', description: '', recommended: true }, { label: 'Leave names out', description: '' }] }, 'other');
+  assert.equal(o.personalOf('ben')!.info.openAsks?.length, 2);
   const done = await call(ben, 'update_work', { id: 'w1', note: answer });
   assert.match(done.text, new RegExp(`answers the \\[needs you\\] question: sent to its worker ${id}, which resumes with it`));
+  assert.deepEqual(o.personalOf('ben')!.info.openAsks?.map((a) => a.seq), [other], 'the copy of the answered question closed with it');
   const pending = (agents as unknown as { waker: { pending(id: string): { note: string } | undefined } }).waker.pending(id);
   assert.match(pending!.note, /^\[answer\] Ben answered on w1 "Pre-1\.0 release picks", in their own words: 1\. When should the update go live\?\n   As soon as it is built, with a Steam event\n2\. Should the vision speed-up go in\?\n   Put it in\n/);
   assert.equal(store.work.get('w1')!.needsYou!.answered!.by, 'Ben');
@@ -914,6 +933,56 @@ test('w1868: two questions on one request, the first answered: the second can st
   agents.cancelWake(id);
 });
 
+test('w6925: two questions, a card each: a short "Yes" on card 2 answers question 2 alone, card 2 again answers nothing, a copy of card 2 is refused, and the worker resumes on the last answer with both', async (t) => {
+  const env = await setupOnMachine(t);
+  const { store, sessions, agents, dispatcher, chat, call, heard } = env;
+  const loth = chat(LOTH).info;
+  await call(loth, 'request_work', { title: 'Stacked windows show the back text', brief: 'Fix the see-through frames and the covered Hide button.' });
+  const started = await call(dispatcher().info, 'start_agent', { sandbox: 'pc/alpha', prompt: 'Do it', title: 'w1: frames', work_id: 'w1' });
+  const id = /Started agent (\w+)/.exec(started.text)![1];
+  const info = store.sessions.get(id)!;
+  await firstTurn(info);
+  const h = env.machines.hooks!.handlersFor(info, store.machines.get('pc')!);
+  await h.waiting_on_person!({ who: 'Lothsahn', what: 'Pick the frame look and what comes up over the strip', questions: [FRAME_Q, STRIP_Q], after: 'I build the picked look.' });
+  sessions.events.emit('turnEnd', sessions.get(id), 'Stills published.\n\nw1: still open: waiting on Lothsahn to pick the frame look and the strip');
+  await until('Lothsahn hears it', () => heard(loth.id, '[needs you]').length >= 1);
+  // The relay lists them one card each and says how to record each answer.
+  const msg = heard(loth.id, '[needs you]')[0].text;
+  assert.match(msg, /It asks these 2, one card each on the Waiting tab/);
+  assert.match(msg, /Card 1 of 2: How solid should a window frame be[\s\S]*Card 2 of 2: When a window covers the Station strip/);
+  assert.match(msg, /the card's number as answers_question \(w6925\)/);
+
+  // A copy of card 2 with ask_person is refused (w6813 holds across the split cards): the card is on the tab already.
+  await until('that turn ends', () => chat(LOTH).info.status === 'idle');
+  const copy = await call(loth, 'ask_person', { ...STRIP_Q, request: 'w1' });
+  assert.match(copy.text, /Not asked: Lothsahn already has this as a card/);
+
+  // "Yes" quotes no answer: without the number it would answer both. With it, question 2 alone.
+  chat(LOTH).lastFrom = 'human';
+  const first = await call(loth, 'update_work', { id: 'w1', note: 'Yes', answers_question: 2 });
+  assert.match(first.text, /answers question 2 of the 2 in its \[needs you\] \(w1868\); question 1 still waits/);
+  assert.deepEqual(store.work.get('w1')!.needsYou!.answeredAsks, [1]);
+  assert.equal(store.work.get('w1')!.needsYou!.answered, undefined);
+  assert.equal(agents.workLive().get('w1')?.state, 'waiting', 'still Waiting on input');
+  assert.equal(wakeOf(agents, id), undefined);
+
+  // Card 2 again: nothing more is answered, and nothing resumes.
+  chat(LOTH).lastFrom = 'human';
+  const again = await call(loth, 'update_work', { id: 'w1', note: 'No', answers_question: 2 });
+  assert.match(again.text, /answers nothing more: question 2 of the 2 in its \[needs you\] was already answered \(w6925\); question 1 still waits on its card/);
+  assert.equal(store.work.get('w1')!.needsYou!.answered, undefined);
+  assert.equal(agents.workLive().get('w1')?.state, 'waiting');
+
+  // The last card: the wait clears, and the worker resumes with every answer.
+  chat(LOTH).lastFrom = 'human';
+  const last = await call(loth, 'update_work', { id: 'w1', note: 'Yes', answers_question: 1 });
+  assert.match(last.text, /answers the \[needs you\] question/);
+  assert.ok(store.work.get('w1')!.needsYou!.answered);
+  assert.notEqual(agents.workLive().get('w1')?.state, 'waiting');
+  assert.match(wakeOf(agents, id)!.note, /Yes[\s\S]*No[\s\S]*Yes/);
+  agents.cancelWake(id);
+});
+
 test('w2051: a person’s list_work list shows their own waiting card brief and another person’s in one line; list_work id and the dispatcher keep the whole card', async (t) => {
   const env = await setupOnMachine(t, {}, { sandboxes: ['alpha', 'beta'] });
   const { store, dispatcher, chat, call, heard } = env;
@@ -989,6 +1058,30 @@ test('w1868: every ask_person question is an open card until it is answered, ask
   assert.deepEqual(open(), [seqs[3], seqs[4], again]);
   const listed = await call(loth.info, 'close_question', { why: 'list' });
   assert.match(listed.text, new RegExp(`${seqs[3]}: Question 4 about w14`));
+});
+
+test('w6813: a reply that only asks back leaves its card open; one that picks an answer, or says it in words, closes it', async (t) => {
+  const env = setup(t);
+  const { store, o, chat } = env;
+  store.onEvent = (sid, e) => o.observeAsk(sid, e);
+  const loth = chat(LOTH);
+  const asked = (toolUseId: string) => {
+    const ev = store.append(loth.info.id, { kind: 'tool_use', toolUseId, name: 'mcp__sandboxes__ask_person', input: { question: 'How should w6778 close now that the static map costs nothing?', options: [{ label: 'Close it and hand up the off-screen animator follow-up', description: '', recommended: true }, { label: 'Merge the skip anyway', description: '' }], request: 'w6778' } });
+    store.append(loth.info.id, { kind: 'tool_result', toolUseId, isError: false, text: 'Shown' });
+    return ev.seq;
+  };
+  const open = () => (o.personalOf('lothsahn')!.info.openAsks ?? []).map((a) => a.seq);
+  const card = asked('a1');
+  // 17:29:45: lothsahn's reply to #152055, which closed it before.
+  const back = "What do you mean? The planets and stars and camps and stuff should not be moving. How is there nothing that doesn't move?";
+  store.append(loth.info.id, { kind: 'user', from: 'human', text: o.replyWords(loth.info.id, back, card), requestedBy: LOTH });
+  assert.deepEqual(open(), [card], 'a question back answers nothing: the card stays');
+  // A question that quotes an answer picks it.
+  store.append(loth.info.id, { kind: 'user', from: 'human', text: o.replyWords(loth.info.id, 'Merge the skip anyway, why not?', card), requestedBy: LOTH });
+  assert.deepEqual(open(), [], 'quoting an answer closes it');
+  const second = asked('a2');
+  store.append(loth.info.id, { kind: 'user', from: 'human', text: o.replyWords(loth.info.id, 'Close it and pause animations that are off screen.', second), requestedBy: LOTH });
+  assert.deepEqual(open(), [], 'an answer in words closes it');
 });
 
 test('w1955: a card answered in typed words stays open, and request_work and update_work list it so the orchestrator closes it', async (t) => {
@@ -1774,4 +1867,49 @@ test('w3758: ffu#518 (23:39Z) and FinalFactory#3469 (00:00Z) as it happened: CI 
   assert.equal(reads, before, 'nothing is read while the budget is spent');
   assert.equal(store.work.get('w1')!.status, 'blocked');
   assert.equal(store.work.get('w2')!.status, 'blocked');
+});
+
+test('w6872: a worker\'s [needs you] card stays on the Waiting tab however many requests changed since, and the w6813 guard refuses a copy only while the tab shows it', async (t) => {
+  const { store, machines, agents, sessions, o, dispatcher, chat, call, heard } = await setupOnMachine(t);
+  const ben = chat(BEN).info;
+  await call(ben, 'request_work', { title: 'Oracle shop panel design', brief: 'Pick a layout.' });
+  const started = await call(dispatcher().info, 'start_agent', { sandbox: 'pc/alpha', prompt: 'Do it', title: 'w1: Oracle shop panel design', work_id: 'w1' });
+  const id = /Started agent (\w+)/.exec(started.text)![1];
+  const info = store.sessions.get(id)!;
+  await firstTurn(info);
+  const h = machines.hooks!.handlersFor(info, store.machines.get('pc')!);
+  const what = 'Pick the Oracle shop panel layout';
+  const questions = [{ question: 'Which layout should the Oracle shop panel use?', options: [{ label: 'A list', recommended: true }, { label: 'A tile grid' }] }];
+  await h.waiting_on_person!({ who: 'Ben', what, questions, request: 'w1', no_previews: 'a test' });
+  sessions.events.emit('turnEnd', sessions.get(id), `w1: still open: waiting on Ben to ${what}`);
+  await until('Ben’s orchestrator hears it', () => heard(ben.id, '[needs you]').length === 1);
+  const w1 = store.work.get('w1')!;
+  assert.equal(agents.workLive().get('w1')?.state, 'waiting');
+  assert.equal(o.onWaitingTab(w1, BEN), true, 'the card is on his tab');
+
+  // 150 newer open requests and 150 newer closed ones (w6706 and w6708 waited 17 h while more than 100 others changed): the
+  // page still gets w1, and every open one; at most 100 closed.
+  const later = new Date(Date.parse(w1.updatedAt) + 60_000).toISOString();
+  for (let i = 0; i < 300; i++) store.putWork({ ...structuredClone(w1), id: `w${1000 + i}`, needsYou: undefined, sessionIds: [], status: i < 150 ? 'new' : 'done', updatedAt: later });
+  const page = o.forPage();
+  assert.ok(page.includes(w1), 'w1 is still on the page');
+  assert.equal(page.filter((w) => isOpen(w)).length, [...store.work.values()].filter((w) => isOpen(w)).length, 'every open request');
+  assert.equal(page.filter((w) => w.status === 'done').length, 100, 'the newest 100 closed');
+  assert.equal(o.onWaitingTab(w1, BEN), true, 'and its card with it');
+
+  await until('that turn ends', () => chat(BEN).info.status === 'idle');
+  chat(BEN).lastFrom = 'human';
+  const copyOf = { question: 'w1: list or tiles for the Oracle shop?', options: [{ label: 'A list', description: '', recommended: true }, { label: 'A tile grid', description: '' }], request: 'w1', no_previews: 'a test' };
+  // The guard and the tab agree: while the tab would not draw the card (here its live state is not known), the copy goes through.
+  const deps = (o as unknown as { d: { workLive?: () => ReadonlyMap<string, unknown> } }).d;
+  const real = deps.workLive;
+  deps.workLive = () => new Map();
+  assert.equal(o.onWaitingTab(w1, BEN), false);
+  const through = await call(ben, 'ask_person', copyOf);
+  assert.equal(through.isError, false, `no card on the tab, so not a copy: ${through.text}`);
+  // While it does, the copy is refused.
+  deps.workLive = real;
+  const refused = await call(ben, 'ask_person', { ...copyOf, question: 'w1: which Oracle shop layout?' });
+  assert.equal(refused.isError, true, refused.text);
+  assert.match(refused.text, /Not asked: Ben already has this as a card/);
 });

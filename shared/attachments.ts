@@ -101,6 +101,22 @@ export function fmtBytes(n: number): string {
   return `${v >= 100 || i === 0 ? Math.round(v) : v.toFixed(1)} ${units[i]}`;
 }
 
+/**
+ * What a session's status says while its machine's daemon fetches a message's attachments, before it delivers the message and
+ * the agent's turn starts (w61): "fetching 2 attachments (359 MB) before its first turn". Until w61 nothing was said: the
+ * 377 MB Lens Scout demo took about 5 minutes to reach cassidy-pc on 2026-11-28, the portal showed worker edec9db8 Stopped
+ * with 0 turns all the while, and the ledger called its request Stalled, so a request was filed to debug a fault that was not there.
+ */
+export function fetchingDetail(list: readonly Pick<AttachmentRef, 'size'>[], firstTurn: boolean): string {
+  const total = list.reduce((n, a) => n + (Number.isFinite(a.size) && a.size > 0 ? a.size : 0), 0);
+  return `fetching ${list.length} attachment${list.length === 1 ? '' : 's'} (${fmtBytes(total)}) before its ${firstTurn ? 'first' : 'next'} turn`;
+}
+
+/** Whether a status detail is fetchingDetail's: the daemon still fetches that message's files and has not started its turn. */
+export function isFetchingDetail(detail: string | undefined): boolean {
+  return !!detail && /^fetching \d+ attachments? \(/.test(detail);
+}
+
 /** One attachment as an agent reads it: id, name, size, type, sha256, and where it is (or why it is not there). */
 export function attachmentLine(a: DeliveredAttachment): string {
   const head = `- ${a.id} "${a.name}": ${a.kind}, ${fmtBytes(a.size)} (${a.size.toLocaleString('en-US')} bytes), ${a.mediaType}, sha256 ${a.sha256}`;

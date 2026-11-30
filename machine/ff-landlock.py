@@ -31,8 +31,15 @@ systemd user bus and manager sockets, through which `systemd-run --user` starts 
 anywhere else stays free, granted per sibling as --except does, so a socket an outside server makes later directly in
 one of PATH's parent folders is refused too; sockets this command's own processes make stay reachable. On an older
 kernel the option is a no-op and says so on stderr.
+
+--scope-abstract-unix (w5616, ABI 6+): the command and its children may connect to abstract UNIX sockets (the ones
+named `@...`, no file) only when a process of their own Landlock domain (or one nested in it) made them, so a worker
+cannot reach another worker's, an editor's or the desktop session's abstract sockets (X11's `@/tmp/.X11-unix/X0`, D-Bus
+on some systems). libxcb does not fall back to the path socket when the abstract one is refused, so a run with this
+option needs DISPLAY in the path form (`unix:/tmp/.X11-unix/X0`; w5601, biscuit, 2026-11-25). On an older kernel the
+option is a no-op and says so on stderr.
 """
-import ctypes, os, struct, sys
+import ctypes, os, stat, struct, sys
 
 SYS_CREATE, SYS_ADD, SYS_RESTRICT = 444, 445, 446  # x86_64 and aarch64 share these numbers
 PR_SET_NO_NEW_PRIVS = 38
@@ -40,7 +47,7 @@ WRITE_FILE, REMOVE_DIR, REMOVE_FILE, MAKE_CHAR, MAKE_DIR, MAKE_REG, MAKE_SOCK, M
     1 << 1, 1 << 4, 1 << 5, 1 << 6, 1 << 7, 1 << 8, 1 << 9, 1 << 10, 1 << 11, 1 << 12)
 EXECUTE, READ_FILE, READ_DIR = 1 << 0, 1 << 2, 1 << 3
 REFER, TRUNCATE, RESOLVE_UNIX = 1 << 13, 1 << 14, 1 << 16
-SCOPE_SIGNAL = 1 << 1
+SCOPE_ABSTRACT_UNIX, SCOPE_SIGNAL = 1 << 0, 1 << 1
 FILE_ONLY = WRITE_FILE | TRUNCATE
 
 libc = ctypes.CDLL(None, use_errno=True)
@@ -127,16 +134,21 @@ def die(msg):
 
 def main(argv):
     if '--' not in argv:
-        die('usage: ff-landlock.py [--rw PATH]... [--rw-children DIR [--except NAME]...]... [--sock DIR]... [--create DIR]... -- CMD [ARGS]')
+        die('usage: ff-landlock.py [--rw PATH]... [--rw-nofollow PATH]... [--rw-children DIR [--except NAME]...]... [--sock DIR]... [--create DIR]... [--scope-abstract-unix] -- CMD [ARGS]')
     i = argv.index('--')
     opts, cmd = argv[:i], argv[i + 1:]
     if not cmd:
         die('no command')
-    rw, socks, creates, children, cur, log, deny_unix, no_read, back = [], [], [], [], None, False, [], [], []
+    rw, socks, creates, children, cur, log, deny_unix, no_read, back, nofollow_rw = [], [], [], [], None, False, [], [], [], []
+    scope_abstract = False
     it = iter(opts)
     for a in it:
         if a == '--rw':
             rw.append(next(it))
+        elif a == '--rw-nofollow':
+            # w6437: a --rw that is never granted where a symlink leads (/tmp/.dotnet: anyone unfenced may make it first).
+            rw.append(next(it))
+            nofollow_rw.append(rw[-1])
         elif a == '--rw-children':
             cur = [next(it), set()]
             children.append(cur)
@@ -150,16 +162,71 @@ def main(argv):
             back.append(next(it))
         elif a == '--deny-unix':
             deny_unix.append(next(it))
+        elif a == '--scope-abstract-unix':
+            scope_abstract = True
         elif a == '--log':
             log = True  # audit-log refused writes of every program it starts (ABI 7+): journalctl -k | grep landlock
         elif a == '--except' and cur:
             cur[1].add(next(it))
         else:
             die(f'unknown option {a}')
+    # Review w6362: a symlink a worker planted under off or warn, at a --rw-children folder (cache) or among its children,
+    # must not carry the write rule to where it leads. Neither is granted, and a child is opened O_NOFOLLOW.
+    nofollow = set(nofollow_rw)
+
+    tops = [d for d, _ in children]
+
+    def expected(p):
+        # Review w6377 (C): the path p should land at. The folder above the outermost --rw-children folder holding p (the
+        # worker root) is resolved, since it may itself sit under a symlink (a symlinked home); below it nothing may be one.
+        p = os.path.abspath(p)
+        outer = [t for t in tops if is_under(p, os.path.abspath(t).rstrip('/'))]
+        if not outer:
+            return os.path.realpath(p)
+        top = min((os.path.abspath(t).rstrip('/') for t in outer), key=len)
+        base = os.path.dirname(top)
+        return os.path.join(os.path.realpath(base), os.path.relpath(p, base))
+
+    def landed_at(fd, p):
+        # Where the open of p landed: /proc/self/fd/<fd> names the real path, so a symlink on the way shows as a difference.
+        try:
+            return os.readlink(f'/proc/self/fd/{fd}') == expected(p)
+        except OSError:
+            return False
+
+    def via_link(d):
+        # d, or a folder above it that is (or is under) another --rw-children folder: cache/nuget through a symlinked cache.
+        q = d.rstrip('/')
+        while q and any(is_under(q, t.rstrip('/')) for t in tops):
+            if os.path.islink(q):
+                return True
+            q = os.path.dirname(q)
+        return False
+
     for d, skip in children:
-        for name in sorted(os.listdir(d)):
-            if name not in skip:
-                rw.append(os.path.join(d, name))
+        if via_link(d):
+            sys.stderr.write(f'ff-landlock: {d} is (or is under) a symlink; none of its children are writable\n')
+            continue
+        # Review w6374: listed through the folder itself, not its name: O_NOFOLLOW refuses d swapped for a symlink since
+        # via_link, and the fd's own path shows a folder above it swapped (/proc/self/fd names where the open landed).
+        try:
+            dfd = os.open(d, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except OSError:
+            continue
+        try:
+            if not landed_at(dfd, d):
+                sys.stderr.write(f'ff-landlock: {d} turned into (or under) a symlink; none of its children are writable\n')
+                continue
+            names = sorted(os.listdir(dfd))
+        except OSError:
+            continue
+        finally:
+            os.close(dfd)
+        for name in names:
+            full = os.path.join(d, name)
+            if name not in skip and not os.path.islink(full):
+                rw.append(full)
+                nofollow.add(full)
 
     abi = libc.syscall(SYS_CREATE, None, 0, 1)  # LANDLOCK_CREATE_RULESET_VERSION
     if abi < 1:
@@ -180,14 +247,22 @@ def main(argv):
     if no_read:
         handled |= READ_FILE | READ_DIR | EXECUTE
         grants = read_grants(no_read, back)
-    attr = RulesetAttrV6(handled, 0, SCOPE_SIGNAL) if abi >= 6 else RulesetAttr(handled)
+    if scope_abstract and abi < 6:
+        sys.stderr.write(f'ff-landlock: --scope-abstract-unix needs Landlock ABI 6 (Linux 6.12); this kernel has ABI {abi}, so abstract UNIX sockets stay reachable\n')
+    scoped = SCOPE_SIGNAL | (SCOPE_ABSTRACT_UNIX if scope_abstract else 0)
+    attr = RulesetAttrV6(handled, 0, scoped) if abi >= 6 else RulesetAttr(handled)
     rfd = libc.syscall(SYS_CREATE, ctypes.byref(attr), ctypes.sizeof(attr), 0)
     if rfd < 0:
         die(f'create_ruleset failed (errno {ctypes.get_errno()})')
     for p, kind in [(p, 'rw') for p in rw] + [(p, 'sock') for p in socks] + [(p, 'create') for p in creates] + [(p, 'unix') for p in unix]:
         try:
-            fd = os.open(p, os.O_PATH | os.O_CLOEXEC)
+            fd = os.open(p, os.O_PATH | os.O_CLOEXEC | (os.O_NOFOLLOW if p in nofollow else 0))
         except (FileNotFoundError, PermissionError):
+            continue
+        if p in nofollow and (stat.S_ISLNK(os.fstat(fd).st_mode) or not landed_at(fd, p)):
+            # Swapped for a symlink since the listing (O_PATH|O_NOFOLLOW opened the link itself), or a folder above it was
+            # (review w6374): the rule would land wherever that leads.
+            os.close(fd)
             continue
         if kind == 'unix':
             allowed = RESOLVE_UNIX

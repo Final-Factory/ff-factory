@@ -13,10 +13,11 @@ import { installScript, taskName, taskXml, uninstallScript } from '../server/mac
 import { adoptLayout, leaveRoot, poolSettingsOf } from '../server/machines.ts';
 import type { Machine } from '../shared/types.ts';
 import { carryExclude, claudeSlug, plan, rehome, sameVolume, stopOldScript, type OldLayout } from './worker/migrate.ts';
-import { cloneRepo, credentialId, daemonJson, mergePath, planUpdate, plistPathOf, settingsDiff, update, updateVerdict, withPlistPath, withStandardPaths, gitVersion, holdRedeploys, layoutOf, writeMacSlotConfig, nightlyTaskProblem, playerFolders, supervisorProblems, syncPlayerFolders, noteOutside, parseArgs, preflightProblems, removeSlotsPointer, writeSlotsPointer, type Facts, type InstallOptions, type Manifest } from './worker/worker.ts';
+import { cloneRepo, credentialId, daemonJson, mergePath, planUpdate, plistPathOf, settingsDiff, update, updateVerdict, withPlistPath, withStandardPaths, gitVersion, holdRedeploys, layoutOf, writeMacSlotConfig, nightlyTaskProblem, playerFolders, supervisorProblems, parseWinSupervisorFacts, supervisorSeen, winSupervisorScript, syncPlayerFolders, noteOutside, parseArgs, preflightProblems, preflightWarnings, removeSlotsPointer, writeSlotsPointer, installOnlyGroups, type Facts, type InstallOptions, type Manifest } from './worker/worker.ts';
 import { slotsPointer } from '../machine/unitySlots.ts';
+import { tmpDir } from '../server/testTmp.ts';
 import { adminFromProbe, authorizeIn, authorizedKeysFile, fetchPortalKey, inAdministrators, keyBlob, parseKeyscan, registerSsh, revokeIn, tailnetNameOf, withAuthorizedKey, withoutAuthorizedKey } from './worker/portalSsh.ts';
-import { applyDaemonTmpdirSetting, daemonTmpdirFlag, applyToolsDiskLock, toolsDiskLockFlag, applyEditorTmpdir, applyMediumAgentFolders, applyPathFence, applyStoreLock, applyTranscriptLock, applyWorkerCaps, applyWorkerFence, dropStaleSlotsNote, cloneEnv, devDriveFailure, editorTmpdirFlag, exec, main, manifestFor, mediumAgentFoldersFlag, pathFenceFlag, runElevatedSteps, storeLockFlag, transcriptLockFlag, workerCapsFlag, workerFenceFlag, workerFenceLine } from './worker/worker.ts';
+import { applyDaemonTmpdirSetting, daemonTmpdirFlag, applyToolsDiskLock, toolsDiskLockFlag, applyWinCiFirst, winCiFirstFlag, applyRunnerPriority, runnerPriorityFlag, applyHostRestage, hostRestageFlag, applyRunnerEnvHeal, runnerEnvHealFlag, applyLongRuns, longRunsFlag, applyLiveRunGuard, liveRunGuardFlag, applyReadLog, applySlotFence, applySlotClaudeHome, applyHelperHeal, helperHealFlag, readLogFlag, slotFenceFlag, slotClaudeHomeFlag, applyEditorGitPackages, editorGitPackagesFlag, applyEditorTmpdir, applyMediumAgentFolders, applyPathFence, applyStoreLock, applyUpdateLock, applySharedLock, applyTranscriptLock, applyWorkerCaps, applyWorkerFence, dropStaleSlotsNote, cloneEnv, keepRepoAuth, repoIsPrivate, rootState, devDriveFailure, editorTmpdirFlag, exec, main, manifestFor, mediumAgentFoldersFlag, pathFenceFlag, runElevatedSteps, storeLockFlag, updateLockFlag, sharedLockFlag, transcriptLockFlag, workerCapsFlag, workerFenceFlag, workerFenceLine } from './worker/worker.ts';
 
 const TOKEN = `ffm_lothdesktop_${'A'.repeat(43)}`;
 const OPTS = { root: 'D:\\work\\ffw', portalUrl: 'https://portal.example', maxSandboxes: 3, maxAgentsPerSandbox: 2, maxUnity: 2 };
@@ -68,6 +69,14 @@ test('worker install: every missing prerequisite is named before anything change
   assert.match(bad({ rootState: 'other' }), /already holds other files/);
   assert.match(bad({ rootParentExists: false }), /does not exist/);
   assert.match(bad({ freeGB: 12 }), /only 12 GB free/);
+  // w6936: an update of a root with its clone fetches nothing into it, so the new-install floor only warns there.
+  assert.match(preflightProblems({ ...GOOD, freeGB: 17, cloneThere: false }, { ...OPTS, update: true }).join(' '), /only 17 GB free/, 'an update with no clone still clones it');
+  assert.doesNotMatch(preflightProblems({ ...GOOD, freeGB: 17, cloneThere: true }, { ...OPTS, update: true }).join(' '), /GB free/, 'an update that keeps its clone is not refused');
+  assert.match(bad({ freeGB: 17, cloneThere: true }), /only 17 GB free/, 'a new install over a clone is still refused');
+  assert.match(preflightWarnings({ ...GOOD, freeGB: 17, cloneThere: true }, { update: true }).join(' '), /only 17 GB free where the root goes: the update goes ahead/);
+  assert.match(preflightWarnings({ ...GOOD, freeGB: 17, cloneThere: true, daemonFreeGB: 1 }, { update: true }).join(' '), /only 1 GB free where the daemon's code goes/);
+  assert.deepEqual(preflightWarnings({ ...GOOD, cloneThere: true, daemonFreeGB: 50 }, { update: true }), [], 'room enough: no warning');
+  assert.deepEqual(preflightWarnings({ ...GOOD, freeGB: 12 }, {}), [], 'an install is refused instead (above), not warned');
   assert.match(bad({}, { portalUrl: 'https://p/x' }), /no path/);
   assert.match(bad({ portal: { ok: false, error: 'the portal does not accept this credential' } }), /does not accept/);
   assert.match(bad({ portal: { ok: true, me: { id: 'm5', online: false, agents: [], sandboxes: [] } } }), /machine m5, not lothdesktop/);
@@ -480,6 +489,39 @@ test("worker install: each sandbox owns two player folders, and a new count adds
   }
 });
 
+test('worker install: a supervisor this session cannot read is counted from the task, and the check says what it saw (w6662)', () => {
+  // CI run 46095625045: the update job ran on the daemon's Medium-labelled node, so at Medium, under a supervisor the
+  // UAC-off runner ran High; every powershell.exe command line came back empty and the count read 0 for 30 s.
+  const out = ['installed=True', 'here=True', 'restarts=True', 'script=True', 'taskState=Running', 'enginePids=7040', 'level=8192', 'running=0', 'unreadable=1', 'taskProcs=1', 'seen=pid 7044 (parent 7040): (command line not readable)'].join('\r\n');
+  const f = parseWinSupervisorFacts(out);
+  assert.deepEqual({ running: f.running, unreadable: f.unreadable, taskProcs: f.taskProcs, enginePids: f.enginePids, level: f.level, taskState: f.taskState }, { running: 0, unreadable: 1, taskProcs: 1, enginePids: [7040], level: '8192', taskState: 'Running' });
+  const winL = { daemon: String.raw`D:\work\ffw\daemon` };
+  assert.deepEqual(supervisorProblems(f, winL, 'FFFactoryDaemon', true, 'win32'), []);
+  // Neither by command line nor under the task's instance: still refused, and the refusal says why it could not tell.
+  const none = parseWinSupervisorFacts(out.replace('taskProcs=1', 'taskProcs=0').replace('enginePids=7040', 'enginePids='));
+  assert.deepEqual(supervisorProblems(none, winL, 'FFFactoryDaemon', true, 'win32'), [String.raw`no supervisor runs from D:\work\ffw\daemon\run-daemon.ps1`]);
+  const seen = supervisorSeen(none);
+  assert.match(seen, /this session runs at Medium/);
+  assert.match(seen, /0 powershell\.exe ran it by command line, 1 other powershell\.exe had a command line this session could not read/);
+  assert.match(seen, /the task is Running, with no running instance/);
+  assert.match(seen, /pid 7044 \(parent 7040\): \(command line not readable\)/);
+  // A failed process query is said as such, never read as none running.
+  const failed = parseWinSupervisorFacts('installed=True\nhere=True\nrestarts=True\nscript=True\nlevel=12288\nrunning=0\ncimError=Access denied');
+  assert.equal(failed.unreadable, undefined);
+  assert.match(supervisorSeen(failed), /High; the process query failed: Access denied/);
+  // An older daemon's script printed only the first five lines: nothing new is assumed.
+  assert.deepEqual(parseWinSupervisorFacts('installed=True\nhere=True\nrestarts=True\nscript=True\nrunning=1').taskProcs, undefined);
+  // The script itself: read-only, pure ASCII (machineDeployWin.ts psq), the query fails loudly into cimError, and no
+  // command line but a supervisor's own form is printed (w6669's review).
+  const script = winSupervisorScript(String.raw`D:\work\ffw\daemon`, 'FFFactoryDaemon');
+  assert.match(script, /-ErrorAction Stop/);
+  assert.match(script, /GetRunningTasks\(1\)/);
+  assert.match(script, /\(another command line, not shown\)/);
+  assert.doesNotMatch(script, /"seen=[^\n]*\$c\b/);
+  assert.ok(/^[\x00-\x7f]*$/.test(script));
+  assert.doesNotMatch(script, /Stop-|Remove-|Set-|Register-|Start-/);
+});
+
 test('worker install: the supervisor is required, and what the installer writes passes its check (w576)', () => {
   const ok = { installed: true, here: true, restarts: true, script: true, running: 1 };
   const winL = { daemon: String.raw`D:\work\ffw\daemon` };
@@ -603,12 +645,31 @@ test('worker update (w613): every tuned setting is carried unless a flag changes
   assert.ok(diff.includes('~ sandboxes.maxSandboxes: 3 -> 4'), diff.join('\n'));
   assert.ok(!diff.some((d) => /maxAgents\b|protectedPaths|librarySeed|editorPriority|blockClone|hostGuard/.test(d)), diff.join('\n'));
   assert.deepEqual(settingsDiff({ token: 'a', x: 1 }, { token: 'b', x: 1 }), [], 'a token is never shown, not even as changed');
-  // The firewall rules and the portal's ssh as the install made them (root.json's outside list), or as a flag says.
-  assert.deepEqual([o.firewall, o.ssh], [false, false], 'a test install with --no-firewall --no-ssh stays without them');
+  // w6913: every update takes the firewall and key steps an install takes, whatever root.json remembers; a flag still wins.
+  assert.deepEqual([o.firewall, o.ssh], [true, true], 'an update that remembers no helpers makes them (one install path)');
   const made = { ...BEAST_ROOT, outside: [{ kind: 'firewall-group', name: 'Final Factory player slots' }, { kind: 'authorized-key', name: 'C:\\ProgramData\\ssh\\administrators_authorized_keys' }] } as Manifest;
   const real = planUpdate(root, made, BEAST_CONFIG, BEAST_TOKEN, {});
   assert.deepEqual([real.firewall, real.ssh], [true, true], 'a real install keeps its rules and its key');
   assert.equal(planUpdate(root, made, BEAST_CONFIG, BEAST_TOKEN, { ssh: false }).ssh, false);
+  // w6913: a machine that joined without the helpers (a join with -NoSsh, root.json lists only its task) gets them on a
+  // normal update, with no flag: install_helpers is gone. An explicit --no-firewall or --no-ssh still wins.
+  const bare = { ...BEAST_ROOT, outside: [{ kind: 'task', name: 'FFFactoryDaemon' }] } as Manifest;
+  const plainBare = planUpdate(root, bare, BEAST_CONFIG, BEAST_TOKEN, {});
+  assert.deepEqual([plainBare.firewall, plainBare.ssh], [true, true], 'a normal update makes the helpers a join left out');
+  assert.equal('installHelpers' in plainBare, false, 'no install_helpers flavour');
+  const noSsh = planUpdate(root, bare, BEAST_CONFIG, BEAST_TOKEN, { ssh: false });
+  assert.deepEqual([noSsh.firewall, noSsh.ssh], [true, false]);
+  // A test install (daemon.json leftovers false, --no-cleanup) keeps only what it made: no firewall or key it skipped.
+  const test = planUpdate(root, bare, { ...BEAST_CONFIG, leftovers: false }, BEAST_TOKEN, {});
+  assert.deepEqual([test.firewall, test.ssh], [false, false], 'a test install stays without them');
+  const testMade = planUpdate(root, made, { ...BEAST_CONFIG, leftovers: false }, BEAST_TOKEN, {});
+  assert.deepEqual([testMade.firewall, testMade.ssh], [true, true], 'a test install keeps the ones it made');
+  // helper_heal warn or off (BEAST under Ben's hold): an update keeps to what root.json remembers, elevated or not.
+  const warn = planUpdate(root, bare, { ...BEAST_CONFIG, helperHeal: 'warn' }, BEAST_TOKEN, {});
+  assert.deepEqual([warn.firewall, warn.ssh], [false, false], 'helper_heal warn: nothing new');
+  assert.deepEqual([planUpdate(root, made, { ...BEAST_CONFIG, helperHeal: 'off' }, BEAST_TOKEN, {}).firewall, planUpdate(root, bare, BEAST_CONFIG, BEAST_TOKEN, { helperHeal: 'warn' }).firewall], [true, false], 'kept rules stay kept; the flag of this update counts');
+  // w6919: a key whose fetch failed is tried again even on a test install.
+  assert.equal(planUpdate(root, { ...bare, portalKeyPending: { at: '2026-11-28T00:00:00Z', error: 'offline' } } as Manifest, { ...BEAST_CONFIG, leftovers: false }, BEAST_TOKEN, {}).ssh, true);
   // Elevated on Windows: the task's user gets what it makes.
   assert.equal(planUpdate(root, BEAST_ROOT, BEAST_CONFIG, BEAST_TOKEN, { owner: '*S-1-5-21-1' }).owner, '*S-1-5-21-1');
   assert.deepEqual(
@@ -779,6 +840,56 @@ test('w5614: --store-lock takes off, warn or on and refuses anything else, befor
   await assert.rejects(main(['update', '--root', none, '--store-lock']), /--store-lock is off, warn or on/);
 });
 
+test('w7121: worker update --update-lock writes the mode to daemon.json as updateLock on every OS; unset carries it', () => {
+  const root = path.join(os.tmpdir(), `ffw-update-ulock-${process.pid}`);
+  const l = layoutOf(root);
+  const written = (config: Record<string, unknown>, f: { updateLock?: 'warn' | 'enforce' }, platform: NodeJS.Platform = 'linux') => daemonJson(planUpdate(root, BEAST_ROOT, config, BEAST_TOKEN, f, platform), l, 'beast', undefined);
+  assert.equal('updateLock' in written(BEAST_CONFIG, {}), false, 'no key unless asked');
+  for (const p of ['linux', 'darwin', 'win32'] as const) for (const m of ['warn', 'enforce'] as const) assert.equal(written(BEAST_CONFIG, { updateLock: m }, p).updateLock, m, `${p} ${m}`);
+  const had = { ...BEAST_CONFIG, updateLock: 'enforce' };
+  assert.equal(written(had, {}).updateLock, 'enforce', 'unset carries it');
+  assert.equal(written(had, { updateLock: 'warn' }).updateLock, 'warn', 'the switch replaces it');
+  assert.deepEqual(written(had, { updateLock: 'warn' }).protectedPaths, BEAST_CONFIG.protectedPaths, 'the other settings are carried');
+  const cfg = { a: 1 };
+  assert.equal(applyUpdateLock(cfg, undefined), cfg, 'unset: the very config');
+  assert.deepEqual(applyUpdateLock(cfg, 'enforce'), { a: 1, updateLock: 'enforce' });
+});
+
+test('w7121: --update-lock takes warn or enforce and refuses anything else, before the update touches anything', async () => {
+  assert.deepEqual(parseArgs(['update', '--root', '/r', '--update-lock', 'enforce']).opts, { root: '/r', 'update-lock': 'enforce' });
+  assert.equal(updateLockFlag(undefined), undefined);
+  for (const m of ['warn', 'enforce'] as const) assert.equal(updateLockFlag(m), m);
+  for (const bad of ['ENFORCE', 'on', 'off', 'true', '']) assert.throws(() => updateLockFlag(bad), /--update-lock is warn or enforce/);
+  const none = path.join(os.tmpdir(), `ffw-ulock-none-${process.pid}`);
+  await assert.rejects(main(['update', '--root', none, '--update-lock', 'maybe']), /--update-lock is warn or enforce, not "maybe"/);
+  await assert.rejects(main(['update', '--root', none, '--update-lock']), /--update-lock is warn or enforce/);
+});
+
+test('w5615: worker update --shared-lock writes the mode to daemon.json as sharedLock on every OS; unset carries it', () => {
+  const root = path.join(os.tmpdir(), `ffw-update-shlock-${process.pid}`);
+  const l = layoutOf(root);
+  const written = (config: Record<string, unknown>, f: { sharedLock?: 'off' | 'warn' | 'on' }, platform: NodeJS.Platform = 'linux') => daemonJson(planUpdate(root, BEAST_ROOT, config, BEAST_TOKEN, f, platform), l, 'beast', undefined);
+  assert.equal('sharedLock' in written(BEAST_CONFIG, {}), false, 'no key unless asked');
+  for (const p of ['linux', 'darwin', 'win32'] as const) for (const m of ['off', 'warn', 'on'] as const) assert.equal(written(BEAST_CONFIG, { sharedLock: m }, p).sharedLock, m, `${p} ${m}`);
+  const had = { ...BEAST_CONFIG, sharedLock: 'on' };
+  assert.equal(written(had, {}).sharedLock, 'on', 'unset carries it');
+  assert.equal(written(had, { sharedLock: 'off' }).sharedLock, 'off', 'the switch replaces it');
+  assert.deepEqual(written(had, { sharedLock: 'warn' }).protectedPaths, BEAST_CONFIG.protectedPaths, 'the other settings are carried');
+  const cfg = { a: 1 };
+  assert.equal(applySharedLock(cfg, undefined), cfg, 'unset: the very config');
+  assert.deepEqual(applySharedLock(cfg, 'warn'), { a: 1, sharedLock: 'warn' });
+});
+
+test('w5615: --shared-lock takes off, warn or on and refuses anything else, before the update touches anything', async () => {
+  assert.deepEqual(parseArgs(['update', '--root', '/r', '--shared-lock', 'warn']).opts, { root: '/r', 'shared-lock': 'warn' });
+  assert.equal(sharedLockFlag(undefined), undefined);
+  for (const m of ['off', 'warn', 'on'] as const) assert.equal(sharedLockFlag(m), m);
+  for (const bad of ['ON', 'true', 'enforce', '']) assert.throws(() => sharedLockFlag(bad), /--shared-lock is off, warn or on/);
+  const none = path.join(os.tmpdir(), `ffw-shlock-none-${process.pid}`);
+  await assert.rejects(main(['update', '--root', none, '--shared-lock', 'maybe']), /--shared-lock is off, warn or on, not "maybe"/);
+  await assert.rejects(main(['update', '--root', none, '--shared-lock']), /--shared-lock is off, warn or on/);
+});
+
 test('w5862: worker update --medium-agent-folders writes the mode to daemon.json as mediumAgentFolders on every OS; unset carries it', () => {
   const root = path.join(os.tmpdir(), `ffw-update-mfold-${process.pid}`);
   const l = layoutOf(root);
@@ -833,12 +944,12 @@ test('w5833: --editor-tmpdir takes on or off and refuses anything else, before t
   assert.equal(fs.existsSync(none), false);
 });
 
-test('w5863: worker update --path-fence writes off or warn to daemon.json as pathFence on macOS and Linux; unset carries it', () => {
+test('w5863: worker update --path-fence writes on, warn or off to daemon.json as pathFence on macOS and Linux; unset carries it', () => {
   const root = path.join(os.tmpdir(), `ffw-update-pfence-${process.pid}`);
   const l = layoutOf(root);
-  const written = (config: Record<string, unknown>, f: { pathFence?: 'off' | 'warn' }, platform: NodeJS.Platform = 'linux') => daemonJson(planUpdate(root, BEAST_ROOT, config, BEAST_TOKEN, f, platform), l, 'beast', undefined);
+  const written = (config: Record<string, unknown>, f: { pathFence?: 'off' | 'warn' | 'on' }, platform: NodeJS.Platform = 'linux') => daemonJson(planUpdate(root, BEAST_ROOT, config, BEAST_TOKEN, f, platform), l, 'beast', undefined);
   assert.equal('pathFence' in written(BEAST_CONFIG, {}), false, 'no key unless asked');
-  for (const p of ['linux', 'darwin'] as const) for (const m of ['off', 'warn'] as const) assert.equal(written(BEAST_CONFIG, { pathFence: m }, p).pathFence, m, `${p} ${m}`);
+  for (const p of ['linux', 'darwin'] as const) for (const m of ['off', 'warn', 'on'] as const) assert.equal(written(BEAST_CONFIG, { pathFence: m }, p).pathFence, m, `${p} ${m}`);
   const had = { ...BEAST_CONFIG, pathFence: 'off' };
   assert.equal(written(had, {}).pathFence, 'off', 'unset carries it');
   assert.equal(written(had, { pathFence: 'warn' }).pathFence, 'warn', 'the switch replaces it');
@@ -851,14 +962,14 @@ test('w5863: worker update --path-fence writes off or warn to daemon.json as pat
   assert.throws(() => written(BEAST_CONFIG, { pathFence: 'off' }, 'win32'), /macOS and Linux only/);
 });
 
-test('w5863: --path-fence takes off or warn and refuses anything else, before the update touches anything', async () => {
+test('w5863: --path-fence takes on, warn or off and refuses anything else, before the update touches anything', async () => {
   assert.deepEqual(parseArgs(['update', '--root', '/r', '--path-fence', 'warn']).opts, { root: '/r', 'path-fence': 'warn' });
   assert.equal(pathFenceFlag(undefined), undefined);
-  for (const m of ['off', 'warn'] as const) assert.equal(pathFenceFlag(m), m);
-  for (const bad of ['on', 'OFF', 'enforce', '']) assert.throws(() => pathFenceFlag(bad), /--path-fence is off or warn/);
+  for (const m of ['off', 'warn', 'on'] as const) assert.equal(pathFenceFlag(m), m);
+  for (const bad of ['OFF', 'enforce', '']) assert.throws(() => pathFenceFlag(bad), /--path-fence is on, warn or off/);
   const none = path.join(os.tmpdir(), `ffw-pfence-none-${process.pid}`);
-  await assert.rejects(main(['update', '--root', none, '--path-fence', 'maybe']), /--path-fence is off or warn, not "maybe"/);
-  await assert.rejects(main(['update', '--root', none, '--path-fence']), /--path-fence is off or warn/);
+  await assert.rejects(main(['update', '--root', none, '--path-fence', 'maybe']), /--path-fence is on, warn or off, not "maybe"/);
+  await assert.rejects(main(['update', '--root', none, '--path-fence']), /--path-fence is on, warn or off/);
   assert.equal(fs.existsSync(none), false);
 });
 
@@ -936,8 +1047,8 @@ test("w1596: the installer's Mac probe searches the home folder for clones only 
   assert.equal(planUpdate(l.root, m, { ...cfg, leftovers: undefined }, 'ffm_t_x', {}).noCleanup, undefined, 'a real install is never made one');
 });
 
-test('exec: lines come as they are printed, and a run past its limit is answered even when its child holds the output (w1993)', async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ffexec-'));
+test('exec: lines come as they are printed, and a run past its limit is answered even when its child holds the output (w1993)', async (t) => {
+  const dir = tmpDir('ffexec-', t);
   const js = (name: string, body: string) => {
     fs.writeFileSync(path.join(dir, name), body);
     return path.join(dir, name);
@@ -976,12 +1087,77 @@ test('worker install: the clone uses the token the join brought, through a helpe
   assert.ok(!Object.entries(e).some(([k, v]) => k !== 'GH_TOKEN' && k !== 'FF_INSTALL_GH_TOKEN' && String(v).includes('ghp_FAKE')), 'the token is in GH_TOKEN only, not in a config value');
 });
 
+test("worker install (w58): a private repo's clone keeps the join's token for the daemon's and the sandboxes' fetches; a public one keeps none", async () => {
+  const tmp = tmpDir('ffw-repoauth-');
+  const l = { repo: path.join(tmp, 'repo'), secrets: path.join(tmp, 'secrets') };
+  fs.mkdirSync(l.secrets);
+  execFileSync('git', ['init', '--bare', '--quiet', l.repo]);
+  const helpers = () => { try { return execFileSync('git', ['-C', l.repo, 'config', '--local', '--get-all', 'credential.https://github.com.helper'], { encoding: 'utf8' }).split('\n').filter((x, i, a) => i < a.length - 1); } catch { return []; } };
+  // What git fetch asks its helpers for github.com (git-credential(1)), in the clone, with no prompt, as the daemon's git runs
+  // (no session token: a worker running this test may carry one in GIT_CONFIG_* and GH_TOKEN).
+  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(GIT_CONFIG_|GH_TOKEN$)/.test(k)));
+  const fill = () => execFileSync('git', ['-C', l.repo, 'credential', 'fill'], { input: 'protocol=https\nhost=github.com\n\n', encoding: 'utf8', env: { ...env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' } });
+
+  assert.equal(await keepRepoAuth(l, undefined, true), undefined, 'no token (an update): nothing changes');
+  assert.deepEqual(helpers(), []);
+  assert.equal(await keepRepoAuth(l, ' github_pat_FAKE ', true), true);
+  assert.equal(fs.readFileSync(path.join(l.secrets, 'github-token'), 'utf8'), 'github_pat_FAKE\n');
+  const h = helpers();
+  assert.equal(h.length, 2);
+  assert.equal(h[0], '', "the computer's other helpers are dropped first");
+  assert.ok(!h.join('\n').includes('github_pat_FAKE'), 'the token is in the secrets file, not in the config');
+  const got = fill();
+  assert.match(got, /^username=x-access-token$/m);
+  assert.match(got, /^password=github_pat_FAKE$/m, 'git gets the token for github.com');
+  assert.equal(await keepRepoAuth(l, 'github_pat_FAKE2', true), true, 'again: the helper is replaced, not added twice');
+  assert.equal(helpers().length, 2);
+  assert.match(fill(), /^password=github_pat_FAKE2$/m);
+
+  assert.equal(await keepRepoAuth(l, 'github_pat_FAKE', false), false, "a public repo (Final Factory's) keeps none");
+  assert.deepEqual(helpers(), []);
+  assert.ok(!fs.existsSync(path.join(l.secrets, 'github-token')));
+
+  assert.equal(await repoIsPrivate(l.repo), false, 'a repo git reads with no login');
+  assert.equal(await repoIsPrivate(path.join(tmp, 'nothing-here')), true, 'one it cannot read');
+});
+
+test('worker install (w58): a folder holding only what a Dev Drive install keeps in its host, from an install that never set up its daemon, takes a new install', () => {
+  const tmp = tmpDir('ffw-hostonly-');
+  const host = path.join(tmp, 'ffw');
+  fs.mkdirSync(path.join(host, 'daemon'), { recursive: true });
+  for (const f of ['devdrive.vhdx', 'devdrive.json']) fs.writeFileSync(path.join(host, f), '');
+  fs.writeFileSync(path.join(host, 'moved.json'), JSON.stringify({ root: 'V:\ffw' }));
+  assert.equal(rootState(host, 'cassidy-pc'), 'empty', "cassidy-pc's E:\ffw after its first install stopped");
+  assert.deepEqual(preflightProblems({ ...GOOD, rootState: rootState(host, 'cassidy-pc') }, OPTS), []);
+  fs.writeFileSync(path.join(host, 'daemon', 'daemon.json'), '{}');
+  assert.equal(rootState(host, 'cassidy-pc'), 'other', 'the host of a working install (its daemon is there) is not taken');
+  fs.rmSync(path.join(host, 'daemon', 'daemon.json'));
+  fs.writeFileSync(path.join(host, 'notes.txt'), 'mine');
+  assert.equal(rootState(host, 'cassidy-pc'), 'other', "a person's own file keeps it refused");
+});
+
 test('worker install: play-only stays on the record, so an update clones nothing either (w2004)', () => {
   const o = { portalUrl: 'https://p', service: 's', maxSandboxes: 1, repoUrl: 'https://github.com/x/y.git' };
   const m = manifestFor(undefined, { ...o, playOnly: true }, 'desktop-coosego', 'D:\\ffw', '2026-10-24T00:00:00Z', 'win32');
   assert.equal(m.playOnly, true);
   assert.equal(manifestFor(m, o, 'desktop-coosego', 'D:\\ffw', '2026-10-25T00:00:00Z', 'win32').playOnly, true, 'kept by an update that does not say it');
   assert.equal(manifestFor(undefined, o, 'beast', 'F:\\ffw', '2026-10-24T00:00:00Z', 'win32').playOnly, undefined);
+});
+
+test('worker install: a portal whose project is no Unity game installs with no Unity editor, and its updates keep that (w57)', () => {
+  // Lens Scout's join codes give maxUnity 0; without --no-unity the preflight still asks for at least one editor.
+  assert.match(preflightProblems(GOOD, { ...OPTS, maxUnity: 0 }).join('\n'), /--max-unity must be a whole number from 1 to 8 \(got 0\)/);
+  assert.deepEqual(preflightProblems(GOOD, { ...OPTS, maxUnity: 0, noUnity: true }), []);
+  assert.match(preflightProblems(GOOD, { ...OPTS, maxUnity: 9, noUnity: true }).join('\n'), /from 0 to 8/);
+  const o = { portalUrl: 'https://p', service: 's', maxSandboxes: 1, repoUrl: 'https://github.com/bryding/lens-scout.git' };
+  const m = manifestFor(undefined, { ...o, noUnity: true }, 'cassidy-pc', 'V:\ffw', '2026-11-28T00:00:00Z', 'win32');
+  assert.equal(m.noUnity, true);
+  assert.equal(m.repoUrl, 'https://github.com/bryding/lens-scout.git');
+  assert.equal(manifestFor(m, o, 'cassidy-pc', 'V:\ffw', '2026-11-29T00:00:00Z', 'win32').noUnity, true, 'kept by an update that does not say it');
+  assert.equal(manifestFor(undefined, o, 'beast', 'F:\ffw', '2026-11-28T00:00:00Z', 'win32').noUnity, undefined, "Final Factory's installs: unchanged");
+  const root = path.join(os.tmpdir(), `ffw-nounity-${process.pid}`);
+  assert.equal(planUpdate(root, { ...BEAST_ROOT, noUnity: true }, BEAST_CONFIG, BEAST_TOKEN, {}).noUnity, true);
+  assert.equal(planUpdate(root, BEAST_ROOT, BEAST_CONFIG, BEAST_TOKEN, {}).noUnity, undefined);
 });
 
 test("an update drops an older install's home mailbox note from root.json, keeping one inside the root or one the install names (w5402)", () => {
@@ -1013,6 +1189,196 @@ test('w5959: worker update --tools-disk-lock writes toolsDiskLock to daemon.json
   for (const bad of ['off', 'ON', '']) assert.throws(() => toolsDiskLockFlag(bad), /--tools-disk-lock is warn or on/);
 });
 
+test('w6110: worker update --win-ci-first writes winCiFirst to daemon.json on Windows only; unset carries it; anything but off, warn or enforce is refused', () => {
+  const root = path.join(os.tmpdir(), `ffw-update-wcf-${process.pid}`);
+  const l = layoutOf(root);
+  const written = (config: Record<string, unknown>, f: { winCiFirst?: 'off' | 'warn' | 'enforce' }, platform: NodeJS.Platform = 'win32') => daemonJson(planUpdate(root, BEAST_ROOT, config, BEAST_TOKEN, f, platform), l, 'beast', undefined);
+  assert.equal('winCiFirst' in written(BEAST_CONFIG, {}), false, 'no key unless asked (absent: warn)');
+  for (const m of ['off', 'warn', 'enforce'] as const) assert.equal(written(BEAST_CONFIG, { winCiFirst: m }).winCiFirst, m, m);
+  const had = { ...BEAST_CONFIG, winCiFirst: 'enforce' };
+  assert.equal(written(had, {}).winCiFirst, 'enforce', 'unset carries it');
+  assert.equal(written(had, { winCiFirst: 'warn' }).winCiFirst, 'warn', 'the way back replaces it');
+  for (const p of ['linux', 'darwin'] as const) assert.throws(() => written(BEAST_CONFIG, { winCiFirst: 'enforce' }, p), /--win-ci-first: Windows only/);
+  const cfg = { a: 1 };
+  assert.equal(applyWinCiFirst(cfg, undefined, 'linux'), cfg, 'unset: the very config, any OS');
+  assert.deepEqual(applyWinCiFirst(cfg, 'enforce', 'win32'), { a: 1, winCiFirst: 'enforce' });
+  assert.equal(winCiFirstFlag(undefined), undefined);
+  for (const m of ['off', 'warn', 'enforce']) assert.equal(winCiFirstFlag(m), m);
+  for (const bad of ['on', 'ENFORCE', '']) assert.throws(() => winCiFirstFlag(bad), /--win-ci-first is off, warn or enforce/);
+});
+
+test('w6163: worker update --runner-priority writes runnerPriority to daemon.json on Windows only; unset carries it; anything but off, warn or enforce is refused', () => {
+  const root = path.join(os.tmpdir(), `ffw-update-rp-${process.pid}`);
+  const l = layoutOf(root);
+  const written = (config: Record<string, unknown>, f: { runnerPriority?: 'off' | 'warn' | 'enforce' }, platform: NodeJS.Platform = 'win32') => daemonJson(planUpdate(root, BEAST_ROOT, config, BEAST_TOKEN, f, platform), l, 'beast', undefined);
+  assert.equal('runnerPriority' in written(BEAST_CONFIG, {}), false, 'no key unless asked');
+  for (const m of ['off', 'warn', 'enforce'] as const) assert.equal(written(BEAST_CONFIG, { runnerPriority: m }).runnerPriority, m, m);
+  const had = { ...BEAST_CONFIG, runnerPriority: 'enforce' };
+  assert.equal(written(had, {}).runnerPriority, 'enforce', 'unset carries it');
+  assert.equal(written(had, { runnerPriority: 'warn' }).runnerPriority, 'warn', 'the way back replaces it');
+  for (const p of ['linux', 'darwin'] as const) assert.throws(() => written(BEAST_CONFIG, { runnerPriority: 'enforce' }, p), /--runner-priority: Windows only/);
+  const cfg = { a: 1 };
+  assert.equal(applyRunnerPriority(cfg, undefined, 'linux'), cfg, 'unset: the very config, any OS');
+  assert.deepEqual(applyRunnerPriority(cfg, 'enforce', 'win32'), { a: 1, runnerPriority: 'enforce' });
+  assert.equal(runnerPriorityFlag(undefined), undefined);
+  for (const m of ['off', 'warn', 'enforce']) assert.equal(runnerPriorityFlag(m), m);
+  for (const bad of ['on', 'ENFORCE', '']) assert.throws(() => runnerPriorityFlag(bad), /--runner-priority is off, warn or enforce/);
+});
+
+test('w6305: worker update --host-restage writes hostRestage to daemon.json on every OS; unset carries it; anything but warn or on is refused', () => {
+  const root = path.join(os.tmpdir(), `ffw-update-hr-${process.pid}`);
+  const l = layoutOf(root);
+  const written = (config: Record<string, unknown>, f: { hostRestage?: 'warn' | 'on' }, platform: NodeJS.Platform = 'win32') => daemonJson(planUpdate(root, BEAST_ROOT, config, BEAST_TOKEN, f, platform), l, 'beast', undefined);
+  assert.equal('hostRestage' in written(BEAST_CONFIG, {}), false, 'no key unless asked');
+  for (const p of ['win32', 'linux', 'darwin'] as const) for (const m of ['warn', 'on'] as const) assert.equal(written(BEAST_CONFIG, { hostRestage: m }, p).hostRestage, m, `${p} ${m}`);
+  const had = { ...BEAST_CONFIG, hostRestage: 'on' };
+  assert.equal(written(had, {}).hostRestage, 'on', 'unset carries it');
+  assert.equal(written(had, { hostRestage: 'warn' }).hostRestage, 'warn', 'the way back replaces it');
+  const cfg = { a: 1 };
+  assert.equal(applyHostRestage(cfg, undefined), cfg, 'unset: the very config');
+  assert.deepEqual(applyHostRestage(cfg, 'on'), { a: 1, hostRestage: 'on' });
+  assert.equal(hostRestageFlag(undefined), undefined);
+  for (const m of ['warn', 'on']) assert.equal(hostRestageFlag(m), m);
+  for (const bad of ['off', 'ON', 'enforce', '']) assert.throws(() => hostRestageFlag(bad), /--host-restage is warn or on/);
+});
+
+test('w7013: worker update --runner-env-heal writes runnerEnvHeal to daemon.json on every OS; unset carries it; anything but off, warn or enforce is refused', () => {
+  const root = path.join(os.tmpdir(), `ffw-update-reh-${process.pid}`);
+  const l = layoutOf(root);
+  const written = (config: Record<string, unknown>, f: { runnerEnvHeal?: 'off' | 'warn' | 'enforce' }, platform: NodeJS.Platform = 'win32') => daemonJson(planUpdate(root, BEAST_ROOT, config, BEAST_TOKEN, f, platform), l, 'beast', undefined);
+  assert.equal('runnerEnvHeal' in written(BEAST_CONFIG, {}), false, 'no key unless asked');
+  for (const p of ['win32', 'linux', 'darwin'] as const) for (const m of ['off', 'warn', 'enforce'] as const) assert.equal(written(BEAST_CONFIG, { runnerEnvHeal: m }, p).runnerEnvHeal, m, `${p} ${m}`);
+  const had = { ...BEAST_CONFIG, runnerEnvHeal: 'enforce' };
+  assert.equal(written(had, {}).runnerEnvHeal, 'enforce', 'unset carries it');
+  assert.equal(written(had, { runnerEnvHeal: 'warn' }).runnerEnvHeal, 'warn', 'the way back replaces it');
+  const cfg = { a: 1 };
+  assert.equal(applyRunnerEnvHeal(cfg, undefined), cfg, 'unset: the very config');
+  assert.deepEqual(applyRunnerEnvHeal(cfg, 'enforce'), { a: 1, runnerEnvHeal: 'enforce' });
+  assert.equal(runnerEnvHealFlag(undefined), undefined);
+  for (const m of ['off', 'warn', 'enforce']) assert.equal(runnerEnvHealFlag(m), m);
+  for (const bad of ['on', 'ENFORCE', '']) assert.throws(() => runnerEnvHealFlag(bad), /--runner-env-heal is off, warn or enforce/);
+});
+
+test('w6367: worker update --long-runs writes longRuns to daemon.json on every OS; unset carries it; anything but off, warn or on is refused', () => {
+  const root = path.join(os.tmpdir(), `ffw-update-lr-${process.pid}`);
+  const l = layoutOf(root);
+  const written = (config: Record<string, unknown>, f: { longRuns?: 'off' | 'warn' | 'on' }, platform: NodeJS.Platform = 'win32') => daemonJson(planUpdate(root, BEAST_ROOT, config, BEAST_TOKEN, f, platform), l, 'beast', undefined);
+  assert.equal('longRuns' in written(BEAST_CONFIG, {}), false, 'no key unless asked');
+  for (const p of ['win32', 'linux', 'darwin'] as const) for (const m of ['off', 'warn', 'on'] as const) assert.equal(written(BEAST_CONFIG, { longRuns: m }, p).longRuns, m, `${p} ${m}`);
+  const had = { ...BEAST_CONFIG, longRuns: 'on' };
+  assert.equal(written(had, {}).longRuns, 'on', 'unset carries it');
+  assert.equal(written(had, { longRuns: 'warn' }).longRuns, 'warn', 'the way back replaces it');
+  assert.equal(written(had, { longRuns: 'off' }).longRuns, 'off', 'off replaces it too');
+  const cfg = { a: 1 };
+  assert.equal(applyLongRuns(cfg, undefined), cfg, 'unset: the very config');
+  assert.deepEqual(applyLongRuns(cfg, 'on'), { a: 1, longRuns: 'on' });
+  assert.equal(longRunsFlag(undefined), undefined);
+  for (const m of ['off', 'warn', 'on']) assert.equal(longRunsFlag(m), m);
+  for (const bad of ['enforce', 'ON', '']) assert.throws(() => longRunsFlag(bad), /--long-runs is off, warn or on/);
+});
+
+test('w6378: worker update --live-run-guard writes liveRunGuard to daemon.json on every OS; unset carries it; anything but off or warn is refused', () => {
+  const root = path.join(os.tmpdir(), `ffw-update-lrg-${process.pid}`);
+  const l = layoutOf(root);
+  const written = (config: Record<string, unknown>, f: { liveRunGuard?: 'off' | 'warn' }, platform: NodeJS.Platform = 'win32') => daemonJson(planUpdate(root, BEAST_ROOT, config, BEAST_TOKEN, f, platform), l, 'beast', undefined);
+  assert.equal('liveRunGuard' in written(BEAST_CONFIG, {}), false, 'no key unless asked (absent: warn)');
+  for (const p of ['win32', 'linux', 'darwin'] as const) for (const m of ['off', 'warn'] as const) assert.equal(written(BEAST_CONFIG, { liveRunGuard: m }, p).liveRunGuard, m, `${p} ${m}`);
+  const had = { ...BEAST_CONFIG, liveRunGuard: 'off' };
+  assert.equal(written(had, {}).liveRunGuard, 'off', 'unset carries it');
+  assert.equal(written(had, { liveRunGuard: 'warn' }).liveRunGuard, 'warn', 'the way back replaces it');
+  const cfg = { a: 1 };
+  assert.equal(applyLiveRunGuard(cfg, undefined), cfg, 'unset: the very config');
+  assert.deepEqual(applyLiveRunGuard(cfg, 'off'), { a: 1, liveRunGuard: 'off' });
+  assert.equal(liveRunGuardFlag(undefined), undefined);
+  for (const m of ['off', 'warn']) assert.equal(liveRunGuardFlag(m), m);
+  for (const bad of ['on', 'OFF', 'enforce', '']) assert.throws(() => liveRunGuardFlag(bad), /--live-run-guard is off or warn/);
+});
+
+test('w6599: worker update --read-log writes readLog to daemon.json on every OS; unset carries it; anything but off or warn is refused', () => {
+  const root = path.join(os.tmpdir(), `ffw-update-rl-${process.pid}`);
+  const l = layoutOf(root);
+  const written = (config: Record<string, unknown>, f: { readLog?: 'off' | 'warn' }, platform: NodeJS.Platform = 'win32') => daemonJson(planUpdate(root, BEAST_ROOT, config, BEAST_TOKEN, f, platform), l, 'beast', undefined);
+  assert.equal('readLog' in written(BEAST_CONFIG, {}), false, 'no key unless asked (absent: warn)');
+  for (const p of ['win32', 'linux', 'darwin'] as const) for (const m of ['off', 'warn'] as const) assert.equal(written(BEAST_CONFIG, { readLog: m }, p).readLog, m, `${p} ${m}`);
+  const had = { ...BEAST_CONFIG, readLog: 'off' };
+  assert.equal(written(had, {}).readLog, 'off', 'unset carries it');
+  assert.equal(written(had, { readLog: 'warn' }).readLog, 'warn', 'the way back replaces it');
+  const cfg = { a: 1 };
+  assert.equal(applyReadLog(cfg, undefined), cfg, 'unset: the very config');
+  assert.deepEqual(applyReadLog(cfg, 'off'), { a: 1, readLog: 'off' });
+  assert.equal(readLogFlag(undefined), undefined);
+  for (const m of ['off', 'warn']) assert.equal(readLogFlag(m), m);
+  for (const bad of ['on', 'OFF', 'enforce', '']) assert.throws(() => readLogFlag(bad), /--read-log is off or warn/);
+});
+
+test('w6412: worker update --editor-git-packages writes editorGitPackages to daemon.json on every OS; unset carries it; anything but off, warn or on is refused', () => {
+  const root = path.join(os.tmpdir(), `ffw-update-egp-${process.pid}`);
+  const l = layoutOf(root);
+  const written = (config: Record<string, unknown>, f: { editorGitPackages?: 'off' | 'warn' | 'on' }, platform: NodeJS.Platform = 'win32') => daemonJson(planUpdate(root, BEAST_ROOT, config, BEAST_TOKEN, f, platform), l, 'beast', undefined);
+  assert.equal('editorGitPackages' in written(BEAST_CONFIG, {}), false, 'no key unless asked (absent: warn)');
+  for (const p of ['win32', 'linux', 'darwin'] as const) for (const m of ['off', 'warn', 'on'] as const) assert.equal(written(BEAST_CONFIG, { editorGitPackages: m }, p).editorGitPackages, m, `${p} ${m}`);
+  const had = { ...BEAST_CONFIG, editorGitPackages: 'off' };
+  assert.equal(written(had, {}).editorGitPackages, 'off', 'unset carries it');
+  assert.equal(written(had, { editorGitPackages: 'warn' }).editorGitPackages, 'warn', 'the way back replaces it');
+  const cfg = { a: 1 };
+  assert.equal(applyEditorGitPackages(cfg, undefined), cfg, 'unset: the very config');
+  assert.deepEqual(applyEditorGitPackages(cfg, 'off'), { a: 1, editorGitPackages: 'off' });
+  assert.equal(editorGitPackagesFlag(undefined), undefined);
+  for (const m of ['off', 'warn', 'on']) assert.equal(editorGitPackagesFlag(m), m);
+  for (const bad of ['yes', 'OFF', 'enforce', '']) assert.throws(() => editorGitPackagesFlag(bad), /--editor-git-packages is off, warn or on/);
+});
+
+test('w5616: worker update --slot-fence writes slotFence to daemon.json on every OS; unset carries it; anything but off, warn or on is refused', () => {
+  const root = path.join(os.tmpdir(), `ffw-update-sf-${process.pid}`);
+  const l = layoutOf(root);
+  const written = (config: Record<string, unknown>, f: { slotFence?: 'off' | 'warn' | 'on' }, platform: NodeJS.Platform = 'win32') => daemonJson(planUpdate(root, BEAST_ROOT, config, BEAST_TOKEN, f, platform), l, 'beast', undefined);
+  assert.equal('slotFence' in written(BEAST_CONFIG, {}), false, 'no key unless asked (absent: off)');
+  for (const p of ['win32', 'linux', 'darwin'] as const) for (const m of ['off', 'warn', 'on'] as const) assert.equal(written(BEAST_CONFIG, { slotFence: m }, p).slotFence, m, `${p} ${m}`);
+  const had = { ...BEAST_CONFIG, slotFence: 'warn' };
+  assert.equal(written(had, {}).slotFence, 'warn', 'unset carries it');
+  assert.equal(written(had, { slotFence: 'off' }).slotFence, 'off', 'the way back replaces it');
+  const cfg = { a: 1 };
+  assert.equal(applySlotFence(cfg, undefined), cfg, 'unset: the very config');
+  assert.deepEqual(applySlotFence(cfg, 'warn'), { a: 1, slotFence: 'warn' });
+  assert.equal(slotFenceFlag(undefined), undefined);
+  for (const m of ['off', 'warn', 'on']) assert.equal(slotFenceFlag(m), m);
+  for (const bad of ['yes', 'WARN', 'enforce', '']) assert.throws(() => slotFenceFlag(bad), /--slot-fence is off, warn or on/);
+});
+
+test('w5616: worker update --slot-claude-home writes slotClaudeHome to daemon.json on every OS; unset carries it; anything but off, warn or on is refused', () => {
+  const root = path.join(os.tmpdir(), `ffw-update-sch-${process.pid}`);
+  const l = layoutOf(root);
+  const written = (config: Record<string, unknown>, f: { slotClaudeHome?: 'off' | 'warn' | 'on' }, platform: NodeJS.Platform = 'win32') => daemonJson(planUpdate(root, BEAST_ROOT, config, BEAST_TOKEN, f, platform), l, 'beast', undefined);
+  assert.equal('slotClaudeHome' in written(BEAST_CONFIG, {}), false, 'no key unless asked (absent: off)');
+  for (const p of ['win32', 'linux', 'darwin'] as const) for (const m of ['off', 'warn', 'on'] as const) assert.equal(written(BEAST_CONFIG, { slotClaudeHome: m }, p).slotClaudeHome, m, `${p} ${m}`);
+  const had = { ...BEAST_CONFIG, slotClaudeHome: 'warn' };
+  assert.equal(written(had, {}).slotClaudeHome, 'warn', 'unset carries it');
+  assert.equal(written(had, { slotClaudeHome: 'off' }).slotClaudeHome, 'off', 'the way back replaces it');
+  const cfg = { a: 1 };
+  assert.equal(applySlotClaudeHome(cfg, undefined), cfg, 'unset: the very config');
+  assert.deepEqual(applySlotClaudeHome(cfg, 'warn'), { a: 1, slotClaudeHome: 'warn' });
+  assert.equal(slotClaudeHomeFlag(undefined), undefined);
+  for (const m of ['off', 'warn', 'on']) assert.equal(slotClaudeHomeFlag(m), m);
+  for (const bad of ['yes', 'WARN', 'enforce', '']) assert.throws(() => slotClaudeHomeFlag(bad), /--slot-claude-home is off, warn or on/);
+});
+
+test('w6913: worker update --helper-heal writes helperHeal to daemon.json on every OS; unset carries it; anything but off, warn or on is refused', () => {
+  const root = path.join(os.tmpdir(), `ffw-update-hh-${process.pid}`);
+  const l = layoutOf(root);
+  const written = (config: Record<string, unknown>, f: { helperHeal?: 'off' | 'warn' | 'on' }, platform: NodeJS.Platform = 'win32') => daemonJson(planUpdate(root, BEAST_ROOT, config, BEAST_TOKEN, f, platform), l, 'beast', undefined);
+  assert.equal('helperHeal' in written(BEAST_CONFIG, {}), false, 'no key unless asked (absent: warn)');
+  for (const p of ['win32', 'linux', 'darwin'] as const) for (const m of ['off', 'warn', 'on'] as const) assert.equal(written(BEAST_CONFIG, { helperHeal: m }, p).helperHeal, m, `${p} ${m}`);
+  const had = { ...BEAST_CONFIG, helperHeal: 'off' };
+  assert.equal(written(had, {}).helperHeal, 'off', 'unset carries it');
+  assert.equal(written(had, { helperHeal: 'warn' }).helperHeal, 'warn', 'the way back replaces it');
+  const cfg = { a: 1 };
+  assert.equal(applyHelperHeal(cfg, undefined), cfg, 'unset: the very config');
+  assert.deepEqual(applyHelperHeal(cfg, 'on'), { a: 1, helperHeal: 'on' });
+  assert.equal(helperHealFlag(undefined), undefined);
+  for (const m of ['off', 'warn', 'on']) assert.equal(helperHealFlag(m), m);
+  for (const bad of ['yes', 'WARN', 'enforce', '']) assert.throws(() => helperHealFlag(bad), /--helper-heal is off, warn or on/);
+});
+
 test('w6000: worker update --daemon-tmpdir writes daemonTmpdir to daemon.json on every OS; unset carries it; anything but on or off is refused', () => {
   const root = path.join(os.tmpdir(), `ffw-update-dtmp-${process.pid}`);
   const l = layoutOf(root);
@@ -1029,4 +1395,37 @@ test('w6000: worker update --daemon-tmpdir writes daemonTmpdir to daemon.json on
   assert.equal(daemonTmpdirFlag('off'), 'off');
   assert.throws(() => daemonTmpdirFlag('yes'), /--daemon-tmpdir is on or off/);
   assert.throws(() => daemonTmpdirFlag(''), /--daemon-tmpdir is on or off/);
+});
+
+test('w6919: a failed portal-key fetch is recorded in root.json, and the next install or update tries again', async () => {
+  const { keyPending } = await import('./worker/worker.ts');
+  const now = '2026-11-28T00:00:00Z';
+  const failed = keyPending(undefined, { skip: 'the portal did not answer', failed: true }, false, now);
+  assert.deepEqual(failed, { at: now, error: 'the portal did not answer' });
+  assert.equal(keyPending(failed, { skip: 'the portal did not answer', failed: true }, true, now), undefined, '--no-ssh asks for no key');
+  assert.equal(keyPending(undefined, { skip: 'no sshd here' }, false, now), undefined, 'a skip that is not a failure records nothing');
+  assert.equal(keyPending(failed, { file: '/Users/u/.ssh/authorized_keys' }, false, now), failed, 'the install step deletes it once the key is placed');
+  const root = path.join(os.tmpdir(), `ffw-keypending-${process.pid}`);
+  assert.equal(planUpdate(root, BEAST_ROOT, { ...BEAST_CONFIG, leftovers: false }, BEAST_TOKEN, {}).ssh, false, 'a test install with no key, none pending: none asked');
+  assert.equal(planUpdate(root, BEAST_ROOT, BEAST_CONFIG, BEAST_TOKEN, {}).ssh, true, 'w6913: a real one asks every update (placed only where an sshd answers)');
+  assert.equal(keyPending(failed, { skip: 'no sshd answers', noSshd: true }, false, now), undefined, 'w6913: no sshd is no failure, and drops an old record');
+  assert.equal(planUpdate(root, { ...BEAST_ROOT, portalKeyPending: failed }, BEAST_CONFIG, BEAST_TOKEN, {}).ssh, true, 'a pending key: the update fetches it again');
+  assert.equal(planUpdate(root, { ...BEAST_ROOT, portalKeyPending: failed }, BEAST_CONFIG, BEAST_TOKEN, { ssh: false }).ssh, false, '--no-ssh still wins');
+  const m = manifestFor({ ...BEAST_ROOT, portalKeyPending: failed }, planUpdate(root, BEAST_ROOT, BEAST_CONFIG, BEAST_TOKEN, {}), 'beast', root, now);
+  assert.deepEqual(m.portalKeyPending, failed, 'an update keeps the record until the key is placed');
+});
+
+test('w6919: a Mac or Linux root holding only the pinned node tools.sh placed is still empty for the first install', { skip: process.platform === 'win32' && 'the pinned node is placed by tools.sh on Mac and Linux' }, () => {
+  const root = tmpDir('ffw-toolsonly-');
+  fs.mkdirSync(path.join(root, 'daemon', 'node-v24.22.1', 'bin'), { recursive: true });
+  fs.mkdirSync(path.join(root, 'daemon', 'node-package'));
+  assert.equal(rootState(root), 'empty');
+  fs.writeFileSync(path.join(root, 'notes.txt'), '');
+  assert.notEqual(rootState(root), 'empty');
+});
+
+test('w6913 (sixth review): only the node and ffu-server groups show the install made rules, never the slot group the lab script shares', () => {
+  assert.deepEqual(installOnlyGroups(undefined), ['Final Factory agent node', 'Final Factory ffu-server']);
+  assert.deepEqual(installOnlyGroups('t1'), ['Final Factory agent node t1', 'Final Factory ffu-server t1']);
+  assert.ok(!installOnlyGroups(undefined).some((g) => /player slot|Unity/i.test(g)));
 });

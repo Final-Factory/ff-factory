@@ -43,9 +43,11 @@
 import { needsAwayText } from './availability.ts';
 import { asWorkPriority, questionFor, type BenchLock, type BuildHold, type Requester, type SessionInfo, type WorkItem } from './types.ts';
 import { agentState, holdsSandbox, hostFailureText } from './agentState.ts';
-import { gatesName, gatesOf } from './blockers.ts';
-import { admitsPriority, needsOf, pairRoom, pairText, reservedText, ROOM_STAND_MS, unfitWhy, type ReservedRoom, type RoomFit } from './capacity.ts';
+import { isFetchingDetail } from './attachments.ts';
+import { gatesName, gatesOf, onRequest } from './blockers.ts';
+import { admitsPriority, holdLetsThrough, needsOf, pairRoom, pairText, reservedText, ROOM_STAND_MS, unfitWhy, type ReservedRoom, type RoomFit } from './capacity.ts';
 import type { QueueWait } from './queueWaits.ts';
+import { lostLine, lostStands } from './lostCheckIn.ts';
 
 export type WorkLiveState = 'working' | 'sleeping' | 'waiting' | 'queued' | 'blocked' | 'paused' | 'followup' | 'stalled';
 export const WORK_LIVE_STATES: readonly WorkLiveState[] = ['working', 'sleeping', 'waiting', 'queued', 'blocked', 'paused', 'followup', 'stalled'];
@@ -88,9 +90,10 @@ export interface WorkLive {
    */
   orchestrator?: boolean;
   /**
-   * w4352: what it waits on is follow-up requests its worker handed up, for its requester's orchestrator to file: that
-   * orchestrator's backlog, shown apart from waits on a person on the Waiting on input tab. FF Factory re-sends them at
-   * 2 h, and at 12 h they become a card for that person (handUpCard, w5577; Orchestrators.handUpStep).
+   * w4352: what it waits on is follow-up requests its worker handed up, for its requester's orchestrator to file or drop:
+   * that orchestrator's backlog. w6581: Working, since the orchestrator has it, so it is not on any person's Waiting on
+   * input tab. FF Factory re-sends them at 2 h, and at 12 h they become a card for that person (handUpCard, w5577;
+   * Orchestrators.handUpStep).
    */
   backlog?: boolean;
   /** w5577: the hand-up's card: its person files or drops the follow-ups with one click (WorkHandedUp.card). */
@@ -129,8 +132,11 @@ export interface WorkLiveFacts {
   agentRoom?: readonly string[];
   /** Computers that take no work now (shared/availability.ts): offline past the blip grace, or paused. */
   away?: Readonly<Record<string, 'offline' | 'paused'>>;
-  /** Computers with room that a placement hold keeps work off (w1089), with who and why: a Queued request says so. */
-  heldRoom?: readonly { id: string; why: string; for: readonly ('game' | 'agent')[] }[];
+  /**
+   * Computers with room that a placement hold keeps work off (w1089), with who and why: a Queued request says so. `except`
+   * (w6876): the requests the hold lets through, for which that computer is room.
+   */
+  heldRoom?: readonly { id: string; why: string; for: readonly ('game' | 'agent')[]; except?: readonly string[] }[];
   /** Computers with room that placement.minPriority reserves for higher work (w1643): room only for a request at that level now. */
   reservedRoom?: readonly ReservedRoom[];
   /** Each computer with room, id to its platform and no-timed-runs reason (w1944, RoomNow.fit): work it cannot run is not WRONG beside it. */
@@ -184,7 +190,7 @@ function linkOf(w: WorkItem, sessionId: string): { at: number; how: 'sent' | 'li
  * who a request waits on (stillOn) read this one.
  */
 export function servedBy(sessionId: string, items: readonly WorkItem[]): Set<string> {
-  const mine = items.filter((w) => live(w) && w.sessionIds.includes(sessionId)).map((w) => ({ w, l: linkOf(w, sessionId) }));
+  const mine = items.filter((w) => live(w) && onRequest(w, sessionId)).map((w) => ({ w, l: linkOf(w, sessionId) }));
   const lastSent = Math.max(-1, ...mine.filter((x) => x.l.how === 'sent').map((x) => x.l.at));
   return new Set(mine.filter((x) => (x.l.how === 'sent' ? x.l.at === lastSent : x.l.at >= lastSent)).map((x) => x.w.id));
 }
@@ -215,7 +221,7 @@ export function holdsOf(sessionId: string, items: readonly WorkItem[], byId?: Re
   const paused = new Map<string, string>();
   let all = byId;
   for (const w of items) {
-    if (served.has(w.id) || !live(w) || !w.sessionIds.includes(sessionId) || w.done?.[sessionId]) continue;
+    if (served.has(w.id) || !live(w) || !onRequest(w, sessionId) || w.done?.[sessionId]) continue;
     const a = w.setAside?.[sessionId];
     if (a && (Date.parse(a.at) || 0) > linkOf(w, sessionId).at) {
       if (a.kind === 'released') continue;
@@ -358,6 +364,44 @@ export function requestWaitOf(line: string, selfId: string): string | undefined 
     if (id && id !== selfId.toLowerCase()) return id;
   }
   return undefined;
+}
+
+/**
+ * w6397: a wait on a follow-up the worker handed up (hand_up_requests, w2969), which has no id in the line because the worker
+ * was never told one: cc0f9074 on w6096 wrote "w6096: still open: blocked on a fix for the flaky ffu-server gateway_standby
+ * test (handed up), then CI on Final-Factory/ffu#1213" at 01:29 UTC on 2026-11-27, its follow-up was filed as w6254 that
+ * minute, and w6096 sat Stalled 8 h after w6254 closed as done. Only a stated wait counts ("blocked on", "waiting for/on",
+ * "waits for/on"; not "needs" or "until", which also describe work), and not a negated one ("not blocked on", "no longer
+ * waiting on"). Its own clause, cut at a , ; . or "then", "and", "but", "not", must name the hand-up or follow-up. A bracket
+ * counts only when it says nothing else ("(handed up)"): "blocked on CI (the follow-up is handed up separately)" is a wait
+ * on CI. w6401 (the review of PR #1459) gated requests on such lines, and they showed Blocked, not Stalled.
+ */
+const HANDED_UP = /\bhand(?:ed)?[- ]?ups?\b|\bfollow[- ]?ups?\b/i;
+const HAND_UP_WAIT = /\b(?:blocked on|waiting (?:for|on)|waits (?:for|on))\b([^;.]{0,140})/gi;
+const HAND_UP_BRACKET = /^\s*(?:handed[- ]up|hand[- ]?up|(?:an?|the|my)?\s*follow[- ]?up(?: request)?(?: I handed up)?)\s*$/i;
+const NEGATED = /(?:\b(?:not|never|no longer|nothing|none)|n't)\s+(?:(?:be|been|being|is|am|are|was|currently|yet|really)\s+)*$/i;
+export function handUpWaitIn(line: string): boolean {
+  const body = line
+    .replace(/^\s*w\d+\s*[:—–-]\s*(?:still open|not done)\s*:?/i, '')
+    .replace(QUOTED, ' ')
+    .replace(/\(([^()]*)\)/g, (_, inner: string) => (HAND_UP_BRACKET.test(inner) ? ` ${inner} ` : ' '));
+  for (const m of body.matchAll(HAND_UP_WAIT)) {
+    if (NEGATED.test(body.slice(0, m.index))) continue;
+    if (HANDED_UP.test(m[1].split(/,|\b(?:then|and|but|not)\b/i)[0])) return true;
+  }
+  return false;
+}
+
+/**
+ * w6397: the follow-up a line waits on (handUpWaitIn) among those filed for `w`'s hand-up: the newest still open, or undefined
+ * (none filed yet, all closed, or the line names no hand-up).
+ */
+export function handUpWaitRef(w: Pick<WorkItem, 'id' | 'handedUp'>, line: string, work: (id: string) => Pick<WorkItem, 'status'> | undefined): string | undefined {
+  if (!w.handedUp?.filed.length || !handUpWaitIn(line)) return undefined;
+  return [...w.handedUp.filed].reverse().find((id) => {
+    const t = work(id);
+    return !!t && id.toLowerCase() !== w.id.toLowerCase() && !['done', 'rejected', 'cancelled'].includes(t.status);
+  });
 }
 
 /**
@@ -549,7 +593,7 @@ export const HAND_UP_CARD_MS = 12 * 3_600_000;
 export function handUpsPending(w: Pick<WorkItem, 'handedUp'>): number {
   const h = w.handedUp;
   if (!h || h.autoFiled || h.dropped) return 0;
-  return Math.max(0, h.count - h.filed.length);
+  return Math.max(0, h.count - h.filed.length - (h.droppedItems?.length ?? 0));
 }
 
 /**
@@ -777,7 +821,9 @@ const orchestratorLive = (w: Pick<WorkItem, 'requestedBy'>, worker: string, line
 
 /**
  * w4352: the hand-up's wait (WorkItem.handedUp), on the orchestrator of the person it was sent to, and from 12 h on (w5577)
- * on that person, as their card to file or drop them; undefined when none is pending.
+ * on that person, as their card to file or drop them; undefined when none is pending. w6581: until the card, Working, not
+ * Waiting on input: the orchestrator has it (file_follow_ups files or drops it), and lothsahn asked why w6534's row read
+ * "waiting on input" when "it's yours".
  */
 export function handUpLive(w: Pick<WorkItem, 'handedUp' | 'requestedBy' | 'requesters'>, now: number): WorkLive | undefined {
   const left = handUpsPending(w);
@@ -798,8 +844,8 @@ export function handUpLive(w: Pick<WorkItem, 'handedUp' | 'requestedBy' | 'reque
   const at = Date.parse(h.at) || now;
   const cardAt = new Date(at + HAND_UP_CARD_MS).toISOString();
   return {
-    state: 'waiting',
-    why: `${what} wait${left === 1 ? 's' : ''} for ${to.displayName}'s orchestrator to file ${them}; left unfiled, ${left === 1 ? 'it becomes' : 'they become'} a card for ${to.displayName} to file or drop at ${cardAt.slice(11, 16)} UTC${cardAt.slice(0, 10) !== new Date(now).toISOString().slice(0, 10) ? ` on ${cardAt.slice(0, 10)}` : ''} (w5577)`,
+    state: 'working',
+    why: `${what}: ${to.displayName}'s orchestrator has ${them} to file or drop; left unfiled, ${left === 1 ? 'it becomes' : 'they become'} a card for ${to.displayName} to file or drop at ${cardAt.slice(11, 16)} UTC${cardAt.slice(0, 10) !== new Date(now).toISOString().slice(0, 10) ? ` on ${cardAt.slice(0, 10)}` : ''} (w5577)`,
     waitsOn: [`${to.displayName}'s orchestrator`],
     worker: h.worker,
     orchestrator: true,
@@ -879,7 +925,7 @@ function queueLive(s: SessionInfo, q: QueueWait): WorkLive {
 }
 
 /** The computers with room for `w` (of `wanted`, when named): those it can run on (`fits`), and those it cannot, with why. */
-type RoomFacts = Pick<WorkLiveFacts, 'room' | 'agentRoom' | 'reservedRoom' | 'roomFit' | 'roomSlots' | 'roomHeld'>;
+type RoomFacts = Pick<WorkLiveFacts, 'room' | 'agentRoom' | 'heldRoom' | 'reservedRoom' | 'roomFit' | 'roomSlots' | 'roomHeld'>;
 
 /**
  * The computers a Queued request waits for: its queuedFor.needs, except for a pair run not yet started (w4468), whose room is
@@ -895,10 +941,12 @@ export function queuedNeeds(w: Pick<WorkItem, 'pair' | 'queuedFor'>): string[] |
 function roomFor(w: WorkItem, f: RoomFacts, wanted: readonly string[] | undefined) {
   const needs = wanted?.map((n) => n.toLowerCase());
   const kind = needsOf(w);
+  // w6876: a held computer whose hold lets this request through (holdLetsThrough) is room for it.
+  const through = (f.heldRoom ?? []).filter((h) => h.for.includes(kind) && holdLetsThrough(h.except, w.id)).map((h) => h.id);
   const known = kind === 'game' ? f.room : f.agentRoom;
   // A computer reserved for higher work (w1643) is room only for a request whose priority now reaches its level.
   const reserved = (f.reservedRoom ?? []).filter((r) => r.for.includes(kind) && (!needs?.length || needs.includes(r.id.toLowerCase())));
-  const room = [...(known ?? []), ...reserved.filter((r) => admitsPriority(r.min, w.priority)).map((r) => r.id)].filter((id) => !needs?.length || needs.includes(id.toLowerCase()));
+  const room = [...(known ?? []), ...through, ...reserved.filter((r) => admitsPriority(r.min, w.priority)).map((r) => r.id)].filter((id) => !needs?.length || needs.includes(id.toLowerCase()));
   // w1944: a computer it cannot run on (a Mac for an MP scenario, the m5 for timed work) is no room for it, and says why.
   const unfit = room.map((id) => ({ id, why: unfitWhy(w, id, f.roomFit, needs) })).filter((x): x is { id: string; why: string } => !!x.why);
   // w2358: nor is room start_agent refuses it (a sandbox held for an older pair run or for timed work): w2363 read "beast has
@@ -997,7 +1045,7 @@ function queuedLive(w: WorkItem, f: WorkLiveFacts, wanted: readonly string[] | u
     const mins = (w.pair ? Math.min : Math.max)(...fits.map((id) => Math.floor(age(id) / 60_000)));
     return { state: 'queued', why: `${head} ${what}; ${have(fits)} since ${mins} min ago: the capacity ping brings it to the dispatcher` };
   }
-  const held = (f.heldRoom ?? []).filter((h) => h.for.includes(kind) && (!needs?.length || needs.includes(h.id.toLowerCase())));
+  const held = (f.heldRoom ?? []).filter((h) => h.for.includes(kind) && (!needs?.length || needs.includes(h.id.toLowerCase())) && !holdLetsThrough(h.except, w.id));
   const reservedWhy = reservedText(reserved, kind, w.priority, slot);
   const heldWhy = `${held.length ? `; ${held.map((h) => `${h.id} has ${slot} but is held (${h.why})`).join('; ')}` : ''}${reservedWhy ? `; ${reservedWhy}` : ''}${unfit.length ? `; ${unfit.map((u) => `${u.id} has ${slot} but cannot take it: ${u.why}`).join('; ')}` : ''}`;
   // w3507: the sandbox FF Factory frees for it from lower-priority work, or why none may be taken (server/priorityReclaim.ts).
@@ -1047,7 +1095,8 @@ export function workLive(w: WorkItem, f: WorkLiveFacts, holdsFor?: (sessionId: s
 function workLiveOf(w: WorkItem, f: WorkLiveFacts, holdsFor?: (sessionId: string) => Holds): WorkLive | undefined {
   if (!live(w)) return undefined;
   const holds = holdsFor ?? ((sid: string) => holdsOf(sid, f.items));
-  const workers = w.sessionIds.map((id) => f.session(id)).filter((s): s is SessionInfo => !!s);
+  // w6309: its workers are the ones on it (onRequest), not one moved off it that a merge listed again.
+  const workers = w.sessionIds.filter((id) => onRequest(w, id)).map((id) => f.session(id)).filter((s): s is SessionInfo => !!s);
   // Mine: the workers that hold it, serving it now or not (w915). Only the report- and message-based signals below read
   // `serving`: what a worker said last, and what waits to be sent it, is about the request it is on now.
   const mine = workers.filter((s) => holds(s.id).held.has(w.id));
@@ -1068,7 +1117,9 @@ function workLiveOf(w: WorkItem, f: WorkLiveFacts, holdsFor?: (sessionId: string
     const queued = busy.map((s) => ({ s, q: queueWaitOf(s, f, false) }));
     if (queued.every((x) => x.q)) return queueLive(queued[0].s, queued[0].q!);
     const tool = busy.find((s) => s.activeTool)?.activeTool;
-    return withMachines({ state: 'working', why: `${busy.map((s) => s.id).join(', ')} ${busy[0].status === 'starting' ? 'starting' : 'mid-turn'}${tool ? `, in ${tool.name} since ${ago(tool.since, f.now)}` : ''}${sharedWith(busy)}` }, busy);
+    // w61: a worker whose daemon still fetches its message's attachments says so, with how much.
+    const fetching = busy[0].status === 'starting' && isFetchingDetail(busy[0].statusDetail) ? ` (${busy[0].statusDetail})` : '';
+    return withMachines({ state: 'working', why: `${busy.map((s) => s.id).join(', ')} ${busy[0].status === 'starting' ? `starting${fetching}` : 'mid-turn'}${tool ? `, in ${tool.name} since ${ago(tool.since, f.now)}` : ''}${sharedWith(busy)}` }, busy);
   }
   if (w.ffbox && (w.ffbox.state === 'sent' || w.ffbox.state === 'accepted')) return { state: 'working', why: `on FFBox${w.ffbox.conversation ? ` (conversation ${w.ffbox.conversation})` : ''}` };
 
@@ -1086,8 +1137,9 @@ function workLiveOf(w: WorkItem, f: WorkLiveFacts, holdsFor?: (sessionId: string
     return { state: 'waiting', why: `${asking.id} waits for permission${p ? ` to use ${p.toolName}` : ''}`, waitsOn: names(asking.requestedBy ? [asking.requestedBy] : w.requesters), worker: asking.id };
   }
 
-  // w4352: follow-up requests its worker handed up wait for the requester's orchestrator to file them (w2969): Waiting, on
-  // that orchestrator, as its backlog, not on a person; 12 h after the hand-up they become that person's card (w5577).
+  // w4352: follow-up requests its worker handed up wait for the requester's orchestrator to file or drop them (w2969):
+  // Working, on that orchestrator, as its backlog, not on a person (w6581); 12 h after the hand-up they become that
+  // person's card (w5577), Waiting on input on them.
   const handUp = handUpLive(w, f.now);
   if (handUp) return handUp;
 
@@ -1106,7 +1158,7 @@ function workLiveOf(w: WorkItem, f: WorkLiveFacts, holdsFor?: (sessionId: string
   // w1841: another worker of the request reported after a time and this one did not: what came then went to that one.
   const waiting = (s: SessionInfo): WaitingWorker => ({ id: s.id, elsewhere: (t) => reportAt(s) <= t && workers.some((o) => o.id !== s.id && reportAt(o) > t) });
   const team = [...new Set([w.requestedBy, ...w.requesters].map((r) => r.displayName))];
-  const heldWith = (s: SessionInfo) => f.items.filter((x) => x.id !== w.id && live(x) && x.sessionIds.includes(s.id) && !x.done?.[s.id]);
+  const heldWith = (s: SessionInfo) => f.items.filter((x) => x.id !== w.id && live(x) && onRequest(x, s.id) && !x.done?.[s.id]);
 
   // Waiting on a person, declared (w691): the worker says only a person can move it on, and who. A check-in it set as
   // well does not make it Working: no wake-up moves a person.
@@ -1205,6 +1257,11 @@ function workLiveOf(w: WorkItem, f: WorkLiveFacts, holdsFor?: (sessionId: string
   // worker left behind (w750 showed "Working" for an hour while its worker polled gh every 20 minutes). Nothing a worker
   // polls moves a gate. A job it runs meanwhile (CI, a build) is still work.
   if (w.status === 'blocked' && gates.length && !(coming && coming.a.kind === 'job')) return blockedLive(gates, f.now);
+
+  // w6768: its worker's own check-in came due and nothing could deliver it (the worker gone, or its computer away past the
+  // grace): Stalled with that reason, not Sleeping, "stopped until its check-in" or "Merged, follow-up pending", until a
+  // worker on it takes a turn again. Another worker on it that comes back by itself (its own check-in, a job) wins (w6771 B1).
+  if (lostStands(w, workers) && !(coming && coming.s.id !== w.lostCheckIn.worker)) return withMachines({ state: 'stalled', why: `${lostLine(w.lostCheckIn)}: nothing resumes it (w6768)` }, workers);
 
   // w1863: a leg waiting for its computer is Queued, also while the request's own worker is between turns elsewhere.
   if (leg) return leg;

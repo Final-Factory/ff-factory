@@ -13,12 +13,13 @@
   1. finds the portal over the tailnet and checks the code with it (the code works only from the tailnet device it was
      made for, once, within its hour);
   2. checks node 22.6+, git 2.48+, git-lfs and Claude Code, and installs the missing ones with winget (or Claude Code's
-     own installer) on your yes; reports Unity Hub and editors, and installs none;
+     own installer) on your yes; reports Unity Hub and editors, and installs none (only for a Unity project);
   3. redeems the code: the portal makes the machine's record and answers its credential, which goes straight into a
-     file only you can read, never onto the screen; runs the worker installer (install.ps1 -NoSsh: the Dev Drive, the
-     daemon) with that file, and deletes the file;
+     file only you can read, never onto the screen; runs the worker installer (install.ps1, the same steps as any install, w6913: the firewall
+     rules, the Dev Drive, the clone of the portal's project repo, the daemon, the portal's key where an sshd already
+     runs) with that file, and deletes the file;
   4. shows what the portal sees.
-  No OpenSSH Server, firewall rule or tailnet tag (w1596): the portal updates, restarts and unloads this PC over its
+  It turns on no OpenSSH Server and adds no tailnet tag (w1596): the portal updates, restarts and unloads this PC over its
   daemon's own link to the portal (docs/worker-install.md, "Updates over the daemon's link").
   Run again on a PC that is already installed, it updates the install instead and needs no code; one that joined with
   ssh keeps it as it is.
@@ -56,6 +57,15 @@ if ($script:PortalCommit -cmatch '^[0-9a-f]{40}$') {
     $script:InstallUrl = "https://raw.githubusercontent.com/Final-Factory/ff-factory/$($script:PortalCommit)/scripts/worker/install.ps1"
     $script:RefArgs = @('-Ref', $script:PortalCommit)
 }
+# The portal writes its project here (w57, w58): its name, whether it is a Unity game, and its repo, which the installer
+# clones (unset, it clones Final Factory's: Lens Scout's PCs did). Unset (run from a clone): Final Factory's, with Unity.
+$script:ProjectName = '__FF_PROJECT_NAME__'
+$script:Unity = '__FF_PROJECT_UNITY__' -ne 'false'
+$script:ProjectRepo = '__FF_PROJECT_REPO__'
+$script:ProjectArgs = @()
+if ($script:ProjectRepo -match '^https://') { $script:ProjectArgs += @('-RepoUrl', $script:ProjectRepo) }
+if (-not $script:Unity) { $script:ProjectArgs += '-NoUnity' }
+$script:RepoWords = $(if ($script:Unity) { 'the game repo' } else { "the $($script:ProjectName) repo" })
 $script:OnWindows = ($PSVersionTable.PSEdition -eq 'Desktop') -or $IsWindows
 
 # The run's log (w1603): every line this script and the installer print, never the code or the credential (neither is
@@ -173,7 +183,7 @@ function Get-MachineFacts([string]$root) {
 function Find-ExistingInstall([string]$root) {
     $marks = @('root.json', 'moved.json', 'root-move.json')
     if ($root) {
-        foreach ($m in $marks) { if (Test-Path -LiteralPath (Join-Path $root $m)) { return $root } }
+        foreach ($m in $marks) { if (Test-Path -LiteralPath (Join-Path $root $m)) { return (Get-InstalledRoot $root) } }
         return $null
     }
     if (-not $script:OnWindows) { return $null }
@@ -181,7 +191,21 @@ function Find-ExistingInstall([string]$root) {
     if (-not $t) { return $null }
     $found = Get-RootFromTaskArguments ([string]$t.Actions[0].Arguments)
     if (-not $found) { return $null }
-    foreach ($m in $marks) { if (Test-Path -LiteralPath (Join-Path $found $m)) { return $found } }
+    foreach ($m in $marks) { if (Test-Path -LiteralPath (Join-Path $found $m)) { return (Get-InstalledRoot $found) } }
+    return $null
+}
+
+# A root whose install stopped before its daemon was set up (w58, cassidy-pc: the clone failed) has no daemon.json, so an
+# update of it can only fail ("this root's daemon was never installed"): a new join installs over it instead. The daemon is
+# in the root, or in the host folder that keeps it beside a Dev Drive (root.json's devDrive.host). A move under way
+# (root-move.json) stays an install.
+function Get-InstalledRoot([string]$root) {
+    if (Test-Path -LiteralPath (Join-Path $root 'root-move.json')) { return $root }
+    if (Test-Path -LiteralPath (Join-Path $root 'daemon\daemon.json')) { return $root }
+    $hostDir = ''
+    try { $hostDir = [string]((Get-Content -Raw -LiteralPath (Join-Path $root 'root.json') | ConvertFrom-Json).devDrive.host) } catch { }
+    if ($hostDir -and (Test-Path -LiteralPath (Join-Path $hostDir 'daemon\daemon.json'))) { return $root }
+    Say "$root holds an install that never finished (no daemon set up there): joining afresh, which installs over it."
     return $null
 }
 
@@ -261,6 +285,7 @@ function Install-Tools {
 
 # Unity Hub and its editors: reported, never installed (a multi-GB download whose licence needs your own sign-in).
 function Show-Unity {
+    if (-not $script:Unity) { return }
     $hub = Join-Path $env:ProgramFiles 'Unity Hub\Unity Hub.exe'
     $editors = @(Get-ChildItem -Directory -Path (Join-Path $env:ProgramFiles 'Unity\Hub\Editor') -ErrorAction SilentlyContinue | Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'Editor\Unity.exe') } | ForEach-Object { $_.Name })
     $hubText = $(if (Test-Path -LiteralPath $hub) { 'Unity Hub is installed' } else { 'Unity Hub is not installed (winget install --id Unity.UnityHub -e)' })
@@ -397,10 +422,15 @@ function Invoke-NewJoin([string]$tsExe, $self, [string]$work) {
     $playOnly = [bool]$c.playOnly
     Say "The code is good: this PC joins as '$($c.machineId)' (code valid until $($c.expiresAt))."
     $from = $(if ($MaxSandboxes -or $MaxAgentsPerSandbox -or $MaxUnity) { 'as given here' } elseif ($c.limitsFrom -eq 'code') { "the owner's, with the code" } else { "from this PC: $($c.defaultsWhy)" })
-    if ($playOnly) { Say 'Play-only: no sandboxes, no agents and no Unity editor here; one player-slot pair for the timed runs.' }
+    if (-not $script:Unity) {
+        # w57: a project with no Unity (Lens Scout) is asked nothing about Unity editors.
+        if ($playOnly) { Say 'Play-only: no sandboxes and no agents here; one player-slot pair for the timed runs.' }
+        else { Say "Limits: $($limits.maxSandboxes) sandboxes, $($limits.maxAgentsPerSandbox) agents per sandbox ($from)." }
+    }
+    elseif ($playOnly) { Say 'Play-only: no sandboxes, no agents and no Unity editor here; one player-slot pair for the timed runs.' }
     else { Say "Limits: $($limits.maxSandboxes) sandboxes, $($limits.maxAgentsPerSandbox) agents per sandbox, $($limits.maxUnity) Unity editors at once ($from)." }
     $root = $(if ($Root) { $Root } else { Ask 'Root folder (an empty or new folder on a fast drive with 200+ GB free)' $rootGuess })
-    Say "Root: $root ($(Get-FreeGB $root) GB free on its drive). $(if ($playOnly) { 'Play-only: it plays the timed runs other computers build, so install.ps1 makes no Dev Drive, no sandboxes and no game repo clone; the tray app comes as on any computer.' } else { 'install.ps1 also makes a Dev Drive there for the sandboxes (one administrator prompt).' })"
+    Say "Root: $root ($(Get-FreeGB $root) GB free on its drive). $(if ($playOnly) { "Play-only: it plays the timed runs other computers build, so install.ps1 makes no Dev Drive, no sandboxes and no $($script:RepoWords -replace '^the ') clone; the tray app comes as on any computer." } else { 'install.ps1 also makes a Dev Drive there for the sandboxes (one administrator prompt).' })"
 
     Step 'Tools'
     if ($DryRun) {
@@ -432,12 +462,13 @@ function Invoke-NewJoin([string]$tsExe, $self, [string]$work) {
     # given to the installer's process only, never written or printed. A play-only join clones nothing and gets none.
     $ghToken = [string]$r.Body.githubToken
     if ($ghToken) { $r.Body.githubToken = $null }
-    if ($ghToken) { Say 'The portal also sent a GitHub token for the game repo''s clone (used by the installer only, not kept).' }
+    if ($ghToken) { Say "The portal also sent a GitHub token for $($script:RepoWords)'s clone (used by the installer only, not kept)." }
 
     Step 'Installing (install.ps1)'
-    $a = @('-Root', $root, '-PortalUrl', $script:Portal, '-MaxSandboxes', $limits.maxSandboxes, '-MaxAgentsPerSandbox', $limits.maxAgentsPerSandbox, '-MaxUnity', $limits.maxUnity, '-CredentialFile', $credFile, '-NoSsh') + $script:RefArgs
+    $a = @('-Root', $root, '-PortalUrl', $script:Portal, '-MaxSandboxes', $limits.maxSandboxes, '-MaxAgentsPerSandbox', $limits.maxAgentsPerSandbox, '-MaxUnity', $limits.maxUnity, '-CredentialFile', $credFile) + $script:RefArgs
     if ($script:Owner) { $a += @('-Owner', $script:Owner) }
     if ($playOnly) { $a += @('-NoDevDrive', '-PlayOnly') }
+    $a += $script:ProjectArgs
     try {
         if ($ghToken) { $env:FF_INSTALL_GH_TOKEN = $ghToken }
         $exit = Invoke-Installer $a $work
@@ -458,7 +489,7 @@ function Invoke-NewJoin([string]$tsExe, $self, [string]$work) {
     Say "- Installer: $(if ($exit -eq 0) { 'finished' } else { "stopped (exit $exit); its report is above. Fix that and run this again: it updates what is there, or asks for a new code if nothing was installed" })."
     if ($who.Ok) { Say "- The portal sees it: $(if ($who.Body.online) { 'online' } else { 'not online yet' })$(if ($who.Body.daemon) { ", daemon $($who.Body.daemon)" })$(if ($who.Body.root) { ", root $($who.Body.root)" }). list_machines shows it." }
     else { Say "- The portal's view: $($who.Error)" }
-    Say "- Updates: the portal updates, restarts and unloads this PC over its daemon's own link; no ssh, firewall rule or tailnet tag is needed."
+    Say "- Updates: the portal updates, restarts and unloads this PC over its daemon's own link (outbound); the firewall rules and the portal's key the installer made are for the players and the portal's ssh, not for that link."
     Say '- No credential was shown or kept outside the install (its own secrets folder).'
     return $exit
 }

@@ -8,7 +8,6 @@ import { Worker } from 'node:worker_threads';
 import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
-import os from 'node:os';
 import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { Store } from './store.ts';
@@ -20,16 +19,25 @@ import { Daemon, RECONNECT_MS, REOFFER_MS, type DaemonConfig, type Probes } from
 import { ANSWERS, SelfUpdater, alive, checkPublished, checkoutFromBundle, downloadBundle, fetchError, inFlightRefusal, JOB_LIMIT, jobToEnd, keepRootJson, processCommand, readJson, rootBackupOf, selfUpdateProblem, updateFiles, writeJson, type UpdateJob } from '../machine/selfUpdate.ts';
 import type { JobSpec } from '../machine/osJob.ts';
 import type { Config } from './config.ts';
+import { tmpDir } from './testTmp.ts';
 
 const PROBES: Probes = {
   stats: async () => ({ hostname: 'mx', platform: 'darwin', cpuCount: 1, cpuModel: 'x', loadPct: 0, memTotalBytes: 2 ** 30, memFreeBytes: 2 ** 30 }),
   usage: async () => ({ account: {}, reply: { rate_limits_available: false } }),
 };
 
-const until = async (what: string, cond: () => boolean, ms = 20_000) => {
+// w6852: 60 s, not 20: each wait is for a step the daemon takes by itself, and BEAST's machine-wide stalls run 25-50 s
+// (w6834 run 5: "the heartbeat ran 25 s late" while this file waited for 'online'). A stall past the deadline also wakes
+// this poll's timer before the link's messages that came meanwhile are read (node runs timers before I/O), so they are
+// read (setImmediate runs after the I/O phase) and the condition looked at once more before it gives up.
+const until = async (what: string, cond: () => boolean, ms = 60_000) => {
   const end = Date.now() + ms;
   while (!cond()) {
-    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
+    if (Date.now() > end) {
+      await new Promise((r) => setImmediate(r));
+      if (cond()) return;
+      throw new Error(`timed out waiting for ${what}`);
+    }
     await new Promise((r) => setTimeout(r, 25));
   }
 };
@@ -47,7 +55,7 @@ function portalRepo(dir: string, text = 'one'): { root: string; commit: string }
 }
 
 async function setup(t: { after: (fn: () => unknown) => void }, o: { root?: boolean; record?: 'file' | 'spare' | 'none'; outside?: { kind: string; name: string }[]; detached?: boolean } = {}) {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ffsb-link-'));
+  const tmp = tmpDir('ffsb-link-');
   const cfg = { dataDir: path.join(tmp, 'data'), limits: { maxSessions: 6 }, repo: { url: 'x' }, worker: { effort: 'high' } } as unknown as Config;
   fs.mkdirSync(cfg.dataDir);
   const store = new Store(cfg.dataDir);
@@ -83,7 +91,7 @@ async function setup(t: { after: (fn: () => unknown) => void }, o: { root?: bool
     fs.rmSync(root, { recursive: true });
     fs.writeFileSync(root, 'not a drive');
   }
-  const config: DaemonConfig = { portalUrl: url, id: 'mx', token, repoPath: tmp, ...(o.root !== false ? { root } : {}), appDir, claude: 'no-such-claude', maxEventsFile: null, cleanup: { everyMinutes: 0 }, updateOrigin: { url: repo.root, branch: git(repo.root, 'branch', '--show-current') } } as DaemonConfig;
+  const config: DaemonConfig = { portalUrl: url, id: 'mx', token, repoPath: tmp, ...(o.root !== false ? { root } : {}), appDir, claude: 'no-such-claude', pinnedClaude: 'off', maxEventsFile: null, cleanup: { everyMinutes: 0 }, updateOrigin: { url: repo.root, branch: git(repo.root, 'branch', '--show-current') } } as DaemonConfig;
   RECONNECT_MS.value = 200;
   REOFFER_MS.value = 200;
   const d = new Daemon(config, undefined, PROBES);
@@ -234,7 +242,7 @@ test('w5593: any other refusal (a job still running) is not mended by the full b
 });
 
 test('w5593: the incremental base: a merge HEAD leaves out every parent; a short id is resolved; a bad, unknown or diverged one, or a root HEAD, gets none', async () => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ffsb-thin-'));
+  const tmp = tmpDir('ffsb-thin-');
   try {
     const repo = path.join(tmp, 'repo');
     fs.mkdirSync(repo);
@@ -328,7 +336,8 @@ test('w1596: a restart over the link answers, then the daemon exits for its supe
   const s = await setup(t);
   await until('online', () => s.mm.canLink('mx'));
   await s.mm.linkControl('mx', 'restart');
-  await until('the daemon exits', () => s.exits.length === 1, 3000);
+  // w6852: the file's deadline, not 3 s: the exit is a 300 ms timer after the answer (selfUpdate.ts), which a stall holds.
+  await until('the daemon exits', () => s.exits.length === 1);
 
   s.d.selfUpdate.deps.launch = async (spec) => {
     s.launched.push(spec);
@@ -382,6 +391,21 @@ test('w1918: root.json gone with a reset drive: the daemon puts it back from its
   assert.match(n.mm.linkProblem('mx') ?? '', /mx's daemon .*is connected but did not offer updates over its link .*root\.json was missing or unreadable .*Not sent over ssh/);
 });
 
+test('w7159: a connected daemon whose hello has not come yet is told to ask again, not that its root.json is missing; one whose hello offered no update still is', async (t) => {
+  // Its hello offered no update (no root.json, no spare copy): the root.json text, as in w1918.
+  const n = await setup(t, { record: 'none' });
+  await until('online, its hello read', () => n.mm.hasHello('mx'));
+  assert.equal(n.mm.canLink('mx'), false);
+  assert.match(n.mm.linkProblem('mx') ?? '', /root\.json was missing or unreadable/);
+  // The window between a reconnect and its hello (15-20 s while the daemon runs its probes): connected, no hello held.
+  const s = await setup(t, { record: 'spare' });
+  await until('online, updates offered', () => s.mm.canLink('mx'));
+  (s.mm as unknown as { hellos: Map<string, unknown> }).hellos.delete('mx');
+  assert.equal(s.mm.isOnline('mx'), true);
+  assert.equal(s.mm.canLink('mx'), false);
+  assert.equal(s.mm.linkProblem('mx'), "mx's daemon has connected but not said hello yet; ask again in a minute");
+});
+
 test('w4672: a daemon that connected with its Dev Drive detached offers updates over its link once the drive is back, without a reconnect', async (t) => {
   const s = await setup(t, { record: 'spare', detached: true });
   await until('online, its hello read', () => s.mm.hasHello('mx'));
@@ -418,7 +442,7 @@ test("w4674: a daemon whose install joined with -NoSsh says so in its hello: the
 });
 
 test('w1918: keepRootJson keeps the spare copy fresh and puts root.json back only for a root on its Dev Drive, never throwing', () => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ffsb-rootjson-'));
+  const tmp = tmpDir('ffsb-rootjson-');
   try {
     const root = path.join(tmp, 'V', 'ffw');
     const appDir = path.join(tmp, 'D', 'daemon');
@@ -515,8 +539,7 @@ async function bundleServer(t: { after: (f: () => void) => void }, body: Buffer,
 test('w1641: a bundle download that stalls or is cut resumes where it stopped, each retry logged with its reason', async (t) => {
   const body = Buffer.from(Array.from({ length: 200_000 }, (_, i) => (i * 7) % 251));
   const b = { sha256: createHash('sha256').update(body).digest('hex'), size: body.length };
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ffdl-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const dir = tmpDir('ffdl-', t);
 
   // beast's case: the stream stops sending and stays open. Before w1641 nothing noticed for 300 s (undici's body timeout).
   const stall = await bundleServer(t, body, (n) => (n === 1 ? 'stall' : 'serve'));
@@ -554,8 +577,7 @@ test('w1641: a bundle download that stalls or is cut resumes where it stopped, e
 test('w5898: a cut download keeps its part and the next call resumes it; a bad part falls back to a full download from 0', async (t) => {
   const body = Buffer.from(Array.from({ length: 200_000 }, (_, i) => (i * 13) % 251));
   const b = { sha256: createHash('sha256').update(body).digest('hex'), size: body.length };
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ffdl-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const dir = tmpDir('ffdl-', t);
   const name = `${b.sha256.slice(0, 16)}.bundle.part`;
 
   // beast's case: one call runs out (here: its one attempt stalls at half); the next call asks only for the rest.
@@ -625,7 +647,7 @@ test('w5898: a cut download keeps its part and the next call resumes it; a bad p
 test('w5938: a stall check that comes late (the daemon blocked its own loop) is not a stall; the bytes that came meanwhile are read', async (t) => {
   const body = Buffer.from(Array.from({ length: 20_000 }, (_, i) => (i * 11) % 251));
   const b = { sha256: createHash('sha256').update(body).digest('hex'), size: body.length };
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ffdl-'));
+  const dir = tmpDir('ffdl-');
   // The portal in a thread of its own, so it sends while this thread's loop is blocked. w6057: the order is set by these
   // flags, not by timers, which a loaded machine (biscuit at load 55-70) ran late enough to make a real stall or a retry:
   // flag[1] = 1 holds the next request at 1000 bytes until this thread says 'send' (from inside its block), and flag[0]
@@ -700,14 +722,18 @@ test('w5938: a stall check that comes late (the daemon blocked its own loop) is 
 test('w5987: on a loop that keeps blocking, totalMs still ends the download, and late checks in a row with nothing read are a stall', async (t) => {
   const body = Buffer.from(Array.from({ length: 200_000 }, (_, i) => (i * 7) % 251));
   const b = { sha256: createHash('sha256').update(body).digest('hex'), size: body.length };
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ffdl-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const dir = tmpDir('ffdl-', t);
   // Half the bundle, then nothing (the w1641 stall), served while this thread's loop blocks 300 ms at a time outside a
   // timer, so every 100 ms stall check comes about 200 ms late.
+  // w6869: the next block is an immediate, not a 5 ms timer, so the loop never waits idle between blocks. With a timer, a
+  // thread the loaded machine left unscheduled 100 ms or more in that idle wait ran the stall check on time (BEAST's run0 of
+  // w6852: "did not finish in 2 s" with no late note; a 150 ms gap gives "stalled (no byte in 0 s)"). Now a check is due
+  // inside a block and runs only after it, at least 200 ms late however long the machine stalls; the socket is still read
+  // between blocks (the poll phase does not wait while an immediate is queued, but reads what is ready).
   const held = await bundleServer(t, body, () => 'stall');
   const blocking = (ms: number) => {
     let on = true;
-    const block = () => on && setImmediate(() => (Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms), on && setTimeout(block, 5)));
+    const block = (): unknown => on && setImmediate(() => (Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms), block()));
     block();
     return () => (on = false);
   };
@@ -734,53 +760,58 @@ test('w5987: on a loop that keeps blocking, totalMs still ends the download, and
   const checks = total.lines.filter((l) => !/kept the \d+ of 200000 bytes .*bundle\.part/.test(l));
   assert.ok(total.lines.length - checks.length <= 1, total.lines.join('\n'));
   assert.ok(checks.every((l) => /stall check came \d+ s late .*not a stall/.test(l)), total.lines.join('\n'));
-  // With the cap (here 3), the stall shows after 3 late checks in a row, long before totalMs.
-  const capped = await run('capped', { totalMs: 60_000, lateRow: 3 });
-  assert.match(capped.error, /the bundle's download stalled \(its stall check came late 3 times in a row with nothing read between\) at \d+ of 200000 bytes, after 1 attempt\(s\)/);
-  // The 2 late checks before the third are the 2 lines before the kept part. Under load others may come earlier (at 0
-  // bytes, before the answer; or one during the last chunk's write, still at its old size), so their count is not checked.
+  // With the cap (here 8), the stall shows after 8 late checks in a row, long before totalMs. w6869: 8, not 3, because each
+  // turn of this loop now blocks, so the answer comes one I/O step per turn: 4 late checks at 0 bytes before it on BEAST (3
+  // runs of 3), and a cap of 3 ended the download before a byte was read. 8 is a count of turns, so no stall can change it.
+  const capped = await run('capped', { totalMs: 60_000, lateRow: 8 });
+  assert.match(capped.error, /the bundle's download stalled \(its stall check came late 8 times in a row with nothing read between\) at \d+ of 200000 bytes, after 1 attempt\(s\)/);
+  // The 7 late checks before the eighth are the 7 lines before the kept part. Others come earlier (at 0 bytes, before the
+  // answer; or one during the last chunk's write, still at its old size), so their count is not checked.
   // The bundle server runs on this blocked loop too, so under load it may not have sent all 100000 bytes when the cap ends it.
   assert.match(capped.lines.at(-1)!, /kept the \d+ of 200000 bytes .*bundle\.part/);
-  assert.ok(capped.lines.length >= 3 && capped.lines.slice(-3, -1).every((l) => /stall check came \d+ s late .*not a stall/.test(l)), capped.lines.join('\n'));
+  assert.ok(capped.lines.length >= 8 && capped.lines.slice(-8, -1).every((l) => /stall check came \d+ s late .*not a stall/.test(l)), capped.lines.join('\n'));
   assert.ok(capped.ms < 30_000, `ended at ${capped.ms} ms (totalMs is 60 s)`);
 });
 
 test('w5987: a chunk read between late checks starts their count again, so more than lateRow late checks in all are no stall', async (t) => {
   const body = Buffer.from(Array.from({ length: 5000 }, (_, i) => (i * 13) % 251));
   const b = { sha256: createHash('sha256').update(body).digest('hex'), size: body.length };
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ffdl-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const dir = tmpDir('ffdl-', t);
   const part = path.join(dir, `${b.sha256.slice(0, 16)}.bundle.part`);
-  // The order is set by the part on disk, not by timers (w6057): 1000 bytes, then 4 times over the loop blocks 1.2 s
-  // outside a timer, so the 500 ms check comes late with nothing new read, and the next 1000 bytes come only after it (a
-  // timer due after the check's). Each wait for a chunk on disk follows its read, which re-armed the check.
+  // The order is set by the bytes downloadBundle has counted, not by timers (w6057) or the part's size on disk (w6967:
+  // the write lands on disk before its completion is handled and counted, so a check due in the block reported the count
+  // before): 1000 bytes, then 4 times over the loop blocks 1.2 s outside a timer, so the 500 ms check comes late with
+  // nothing new read, and the next 1000 bytes come only after it (a timer due after the check's). Each wait for a chunk
+  // counted follows its read, which re-armed the check.
   let ctl!: ReadableStreamDefaultController<Uint8Array>;
   const stream = new ReadableStream<Uint8Array>({ start: (c) => void (ctl = c) }, { highWaterMark: 0 });
   // As fetch does, an abort (the stall check's) errors the body; then the drive below stops.
   let aborted = false;
+  let wake = () => {};
   const doFetch = (async (_url: string, init: RequestInit) => {
-    init.signal?.addEventListener('abort', () => ((aborted = true), ctl.error(new Error('aborted'))));
+    init.signal?.addEventListener('abort', () => ((aborted = true), ctl.error(new Error('aborted')), wake()));
     return new Response(stream, { status: 200 });
   }) as unknown as typeof fetch;
-  const onDisk = (n: number) => new Promise<void>((r) => {
-    const look = () => (aborted || (fs.statSync(part, { throwIfNoEntry: false })?.size ?? 0) >= n ? r() : setImmediate(look));
+  let counted = 0;
+  const onCounted = (n: number) => new Promise<void>((r) => {
+    const look = () => (aborted || counted >= n ? r() : void (wake = look));
     look();
   });
   const drive = (async () => {
     ctl.enqueue(body.subarray(0, 1000));
     for (let i = 1; i < 5; i++) {
-      await onDisk(i * 1000);
+      await onCounted(i * 1000);
       await new Promise<void>((r) => setImmediate(() => {
         Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1200);
         setTimeout(() => (aborted || ctl.enqueue(body.subarray(i * 1000, (i + 1) * 1000)), r()), 1);
       }));
     }
-    await onDisk(5000);
+    await onCounted(5000);
     if (!aborted) ctl.close();
   })();
   const lines: string[] = [];
   // lateRow 2: without the count starting again on each chunk, the second late check would end it as a stall.
-  const file = await downloadBundle('http://portal.invalid', 'tok', b, dir, doFetch, { stallMs: 500, lateMs: 100, lateRow: 2, attempts: 1, log: (l) => lines.push(l) }).finally(() => drive);
+  const file = await downloadBundle('http://portal.invalid', 'tok', b, dir, doFetch, { stallMs: 500, lateMs: 100, lateRow: 2, attempts: 1, log: (l) => lines.push(l), counted: (n) => ((counted = n), wake()) }).finally(() => drive);
   assert.equal(createHash('sha256').update(fs.readFileSync(file)).digest('hex'), b.sha256);
   const late = lines.filter((l) => /stall check came \d+ s late .*not a stall/.test(l));
   assert.equal(late.length, 4, lines.join('\n'));
@@ -823,8 +854,7 @@ function overdueFixture(
   job: Partial<UpdateJob>,
   o: { command?: (pid: number) => Promise<string | undefined>; stop?: (pid: number, sig: NodeJS.Signals) => void } = {},
 ) {
-  const appDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ffjob-'));
-  t.after(() => fs.rmSync(appDir, { recursive: true, force: true }));
+  const appDir = tmpDir('ffjob-', t);
   const f = updateFiles(appDir);
   const full = { id: '977d56f7-1030-442b-bcad-bd6ac62ab798', form: 'update', root: 'r', appDir, service: 's', createdAt: new Date().toISOString(), phase: 'running', commit: 'c'.repeat(40), before: 'b'.repeat(40), ...job } as UpdateJob;
   writeJson(f.job, full);
@@ -860,13 +890,34 @@ const writeLog = (file: string) => {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.appendFileSync(file, `${new Date().toISOString()} FF Factory update job 977d56f7-1030-442b-bcad-bd6ac62ab798: update to ff-factory cccccccccccc (w1596).\nRunning the installer...\n`);
 };
-/** A stand-in job process: its command line names linkJob.ts, and it runs until it is stopped. */
-const standIn = (t: { after: (fn: () => unknown) => void }) => {
+/**
+ * A stand-in job process: its command line names linkJob.ts, and it runs until it is stopped. It is up once that command
+ * line reads as its own, not once its pid answers: spawn() can return while the child is still in its exec (libuv waits for
+ * a close-on-exec pipe, and when this process closes its own end last that wait ends at once), and until the kernel has set
+ * the new argv, /proc/<pid>/cmdline reads empty. A daemon look then saw another program, kept that for its 5 min, and the
+ * tick's one warning said so (CI run 45999031753). The read that names linkJob.ts is kept for linuxCommand.
+ */
+const standIn = async (t: { after: (fn: () => unknown) => void }) => {
   const p = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', 'linkJob.ts'], { stdio: 'ignore' });
   t.after(() => void p.kill('SIGKILL'));
-  return p;
+  for (const end = Date.now() + 20_000; ; await new Promise((r) => setTimeout(r, 25))) {
+    const c = await processCommand(p.pid!);
+    if (c && /linkJob\.ts/.test(c)) {
+      readOnce.set(p.pid!, c);
+      return p;
+    }
+    if (Date.now() > end) throw new Error(`timed out waiting for the stand-in up: pid ${p.pid}, its command line ${JSON.stringify(c)}`);
+  }
 };
-const linuxCommand = (pid: number) => processCommand(pid);
+// The stand-in's real command line, read once per pid: on Windows each read is a PowerShell CIM query (about 0.45 s idle
+// on BEAST), and the daemon's 5 min cache of it lapses about 20 times in a test's watched hours on the fake clock; under
+// a full run's load one of those reads failed (w5915). A failed read is not kept, so the next look reads it again.
+const readOnce = new Map<number, string>();
+const linuxCommand = async (pid: number) => {
+  const c = readOnce.get(pid) ?? (await processCommand(pid));
+  if (c) readOnce.set(pid, c);
+  return c;
+};
 
 test('w5938: a staged job past 10 min is ended by the tick once watched 5 min: failed with the reason in update-job.log and the daemon log, reported, and taken off the machine', async (t) => {
   const x = overdueFixture(t, { phase: 'staged', createdAt: ago(JOB_LIMIT.stagedMs + 60_000) });
@@ -900,8 +951,7 @@ test('w5938: a job whose process is gone is ended only past 45 min and once watc
   await old.u.tick();
   assert.equal(readJson<UpdateJob>(old.f.job)?.phase, 'running', "first look: the job's logon task may resume it");
   // Its logon task takes it over meanwhile (a new pid, its own): the daemon's watch starts again and nothing is ended.
-  const resumed = standIn(t);
-  await until('the stand-in up', () => alive(resumed.pid));
+  const resumed = await standIn(t);
   writeJson(old.f.job, { ...old.job, pid: resumed.pid });
   writeLog(old.f.log);
   await old.watch(JOB_LIMIT.watchMs + 60_000);
@@ -921,8 +971,7 @@ test('w5938: a job whose process is gone is ended only past 45 min and once watc
 });
 
 test('w5938: a live job process past 45 min is stopped and ended only when its log has been quiet 15 min while the daemon watched; one still writing, or frozen by sleep, is never touched', async (t) => {
-  const busy = standIn(t);
-  await until('the stand-in up', () => alive(busy.pid));
+  const busy = await standIn(t);
   const live = overdueFixture(t, { pid: busy.pid, createdAt: ago(3 * 60 * 60_000) }, { command: linuxCommand });
   writeLog(live.f.log);
   for (let i = 0; i < 4; i++) {
@@ -935,8 +984,7 @@ test('w5938: a live job process past 45 min is stopped and ended only when its l
   assert.equal(live.logs.filter((l) => /WARNING job 977d56f7 .* past its 45 min limit; its process is alive and still writing its log/.test(l)).length, 1, live.logs.join('\n'));
 
   // w5983's review, probe A: a job 40 min in wrote its log, then the computer slept 20 min. Waking is no quiet log.
-  const sleeper = standIn(t);
-  await until('the stand-in up', () => alive(sleeper.pid));
+  const sleeper = await standIn(t);
   const slept = overdueFixture(t, { pid: sleeper.pid, createdAt: ago(40 * 60_000) }, { command: linuxCommand });
   writeLog(slept.f.log);
   await slept.u.tick();
@@ -971,16 +1019,14 @@ test('w5938: a hung job that ignores TERM gets KILL; one that will not end is le
     await x.watch(JOB_LIMIT.quietMs + 60_000);
   };
   // TERM ignored, KILL ends it.
-  const deaf = standIn(t);
-  await until('the stand-in up', () => alive(deaf.pid));
+  const deaf = await standIn(t);
   const a = overdueFixture(t, { pid: deaf.pid, createdAt: ago(JOB_LIMIT.inFlightMs + 60_000) }, { command: linuxCommand, stop: (p, s) => void (s === 'SIGKILL' && process.kill(p, s)) });
   await quietFor(a);
   assert.deepEqual(a.stopped, [`${deaf.pid} SIGTERM`, `${deaf.pid} SIGKILL`]);
   assert.equal(readJson<UpdateJob>(a.f.job)?.phase, 'done');
 
   // Neither ends it: left in flight, warned once, and a new update's refusal says why.
-  const stubborn = standIn(t);
-  await until('the stand-in up', () => alive(stubborn.pid));
+  const stubborn = await standIn(t);
   const b = overdueFixture(t, { pid: stubborn.pid, createdAt: ago(JOB_LIMIT.inFlightMs + 60_000) }, { command: linuxCommand, stop: () => undefined });
   await quietFor(b);
   await b.watch(60_000);
@@ -992,10 +1038,8 @@ test('w5938: a hung job that ignores TERM gets KILL; one that will not end is le
   assert.equal(b.stopped.length, 4, 'and again 5 min later');
 
   // Its process takes the job back while it is being stopped (a new pid): the job as it was seen is not ended.
-  const old = standIn(t);
-  await until('the stand-in up', () => alive(old.pid));
-  const fresh = standIn(t);
-  await until('the stand-in up', () => alive(fresh.pid));
+  const old = await standIn(t);
+  const fresh = await standIn(t);
   const c = overdueFixture(t, { pid: old.pid, createdAt: ago(JOB_LIMIT.inFlightMs + 60_000) }, {
     command: linuxCommand,
     stop: (p, s) => {
@@ -1043,7 +1087,7 @@ test('w1641: an answer the link could not carry goes again when it is back; one 
   const sent: { id: string; ok: boolean }[] = [];
   const logs: string[] = [];
   const u = new SelfUpdater({
-    appDir: fs.mkdtempSync(path.join(os.tmpdir(), 'ffans-')),
+    appDir: tmpDir('ffans-'),
     portalUrl: () => 'http://127.0.0.1:1',
     token: 'tok',
     send: (m) => {
@@ -1113,14 +1157,9 @@ test('w5546: the read fence goes to warn, on and off again over the link with no
   await s.mm.controlDaemon('mx', 'read-fence-warn');
   assert.equal(fs.readFileSync(marker, 'utf8').trim(), 'warn');
   assert.equal(s.exits.length, 0, 'no restart');
-  if (process.platform === 'linux') {
-    // Lockout re-review B4 of #1193: on is refused on Linux, with the reason, and the mode stays as it was.
-    await assert.rejects(s.mm.controlDaemon('mx', 'read-fence-on'), /refused on Linux/);
-    assert.equal(fs.readFileSync(marker, 'utf8').trim(), 'warn');
-  } else {
-    await s.mm.controlDaemon('mx', 'read-fence-on');
-    assert.equal(fs.readFileSync(marker, 'utf8').trim(), 'on');
-  }
+  // w6434: Linux takes on too (before, B4 of #1193 refused it there); the off switch below is the unattended way back.
+  await s.mm.controlDaemon('mx', 'read-fence-on');
+  assert.equal(fs.readFileSync(marker, 'utf8').trim(), 'on');
   await s.mm.controlDaemon('mx', 'read-fence-off');
   assert.equal(fs.existsSync(marker), false, 'off: the file is gone, so runs start with no read rules');
   // A daemon from before the switch said no readFenceSwitch in its hello: its onControl took any other action as an unload.
@@ -1129,7 +1168,7 @@ test('w5546: the read fence goes to warn, on and off again over the link with no
   assert.equal(s.launched.length, 0, 'nothing was unloaded');
   // This daemon's own answer to an action it does not know.
   const sent: { ok: boolean; error?: string }[] = [];
-  const u = new SelfUpdater({ appDir: fs.mkdtempSync(path.join(os.tmpdir(), 'ffrf-')), portalUrl: () => 'http://127.0.0.1:1', token: 'tok', send: (m) => (sent.push(m as { ok: boolean }), true), exit: () => assert.fail('no exit'), log: () => undefined });
+  const u = new SelfUpdater({ appDir: tmpDir('ffrf-'), portalUrl: () => 'http://127.0.0.1:1', token: 'tok', send: (m) => (sent.push(m as { ok: boolean }), true), exit: () => assert.fail('no exit'), log: () => undefined });
   await u.onControl({ type: 'daemon_control', id: 'c1', action: 'something-new' as 'restart' });
   await u.onControl({ type: 'daemon_control', id: 'c2', action: 'read-fence-off' });
   assert.deepEqual(sent.map((m) => m.ok), [false, false]);

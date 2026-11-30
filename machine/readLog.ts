@@ -1,0 +1,696 @@
+/**
+ * The worker read log (w6599; docs/worker-fence.md "The read log"). lothsahn's answer, 2026-11-27: "Keep today's fence and add read
+ * logging only": no change to the fences and none to any system drive; the daemon records what workers read outside the work
+ * folder and flags it, but blocks nothing; it logs only paths and the reading process, never file contents or credentials.
+ *
+ * Windows, macOS and Linux. machine/winReadLog.cs runs on Windows' own Kernel-Process and Kernel-File providers;
+ * machine/linuxReadLog.py on fanotify and the proc connector (w7025). The helper follows every process below the
+ * live agent hosts and reports each file one of them opens (Kernel-File's Create, which a stat or a directory listing also
+ * makes, so "read" here means "opened") outside READ_ALLOW_WIN. The daemon writes each to `<appDir>/logs/read-log-<UTC
+ * date>.jsonl` and flags it once a day per worker and folder in daemon.log, `read log: ...`.
+ *
+ * daemon.json `readLog`: "warn" (unset: the default) logs; "off" starts no session and stops one an earlier daemon left behind:
+ * the way back with nobody at the machine (`ops_worker machine_update read_log off`, or the installer's --read-log / -ReadLog).
+ * A helper that cannot start (no rights, no compiler) logs why, retries hourly and stops nothing else.
+ *
+ * Enabling the kernel providers takes an elevated token, which the daemon's (its logon task runs at LeastPrivilege) is not:
+ * refused on LothDesktop and BEAST for a day (w6989, w6990). lothsahn, 2026-11-29: "Run only the read-log helper elevated, as
+ * its own task, from a folder only admins can write". So the installer's admin step (scripts/worker/readLogTask.ts) puts the
+ * helper in an admin-only folder and registers the FFFactoryReadLog task, which runs it as SYSTEM with `--serve`: it serves
+ * \\.\pipe\ffw-readlog, which only this account may open, and the daemon speaks to it there the lines it would speak to its
+ * own child. Without that task (not installed yet) the daemon starts its own child, as before, which an elevated daemon can run.
+ *
+ * macOS (w7024): machine/macReadLog.c, run as root by the LaunchDaemon com.finalfactory.readlog that the installer's one admin
+ * step registers (scripts/worker/readLogDaemon.ts), from /Library/Application Support/FFFactoryReadLog, which only root can
+ * write. It serves a Unix socket there to the daemon's uid only (never a sandboxed process, never one below an agent host), and
+ * runs /usr/bin/eslogger (Endpoint Security) on fork, exec, exit and open only while the daemon is connected: `readLog: off`
+ * (the daemon never connects) leaves no Endpoint Security client running. The lines it speaks are the Windows helper's.
+ *
+ * Linux (w7025): fanotify's file-system marks take root, so the installer's one sudo step (scripts/worker/readLogUnit.sh)
+ * puts the helper in a root-owned folder and enables ffw-readlog.service, which serves LINUX_READ_LOG_SOCKET to the daemon alone
+ * (its uid, no no_new_privs, its own unit's cgroup). The daemon speaks the same lines there. There is no own child: an
+ * unprivileged daemon cannot mark a file system, so without the unit the read log is off and says so, hourly.
+ */
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import fs from 'node:fs';
+import net from 'node:net';
+import path from 'node:path';
+import readline from 'node:readline';
+import { csHelper } from './csHelper.ts';
+import { LINUX_READ_LOG_SOCKET, LINUX_READ_LOG_UNIT, MAC_READ_LOG_DIR, MAC_READ_LOG_LABEL, MAC_READ_LOG_PLIST, MAC_READ_LOG_SOCKET, READ_LOG_PROTOCOL, READ_LOG_SESSION, READ_LOG_TASK } from './readLogNames.ts';
+
+export { LINUX_READ_LOG_SOCKET, LINUX_READ_LOG_UNIT, MAC_READ_LOG_DIR, MAC_READ_LOG_LABEL, MAC_READ_LOG_PLIST, MAC_READ_LOG_SOCKET, READ_LOG_PROTOCOL, READ_LOG_SESSION, READ_LOG_TASK };
+
+export type ReadLogMode = 'off' | 'warn';
+
+/** daemon.json `readLog`: off, or warn (unset or anything else: warn, the default, which only logs). */
+export function readLogModeOf(v: unknown): ReadLogMode {
+  return v === 'off' ? 'off' : 'warn';
+}
+
+export interface AllowEntry {
+  /** The folder (everything at or under it is allowed) or, with `exact`, the one path. */
+  path: string;
+  exact?: true;
+  /** Why workers may read it: every entry carries its reason (lothsahn: "Workers should have to justify allowlists"). */
+  why: string;
+}
+
+/**
+ * What workers may read outside the work folder without a log line, each with its reason. A new entry is added by a harness PR
+ * with its reason, never granted ad hoc. Profiles (C:\Users\...) and Public are not here: a read there is what the log is for.
+ */
+export function readAllowWin(env: NodeJS.ProcessEnv, root: string): AllowEntry[] {
+  const out: AllowEntry[] = [{ path: root, why: 'the work folder: sandboxes, temp folders, tools, the workers\' own home' }];
+  const add = (p: string | undefined, why: string, exact?: true) => {
+    if (p) out.push({ path: p, why, ...(exact ? { exact } : {}) });
+  };
+  add(env.SystemRoot, 'Windows itself: every program loads its DLLs, fonts, locale and certificate stores from here');
+  add(env.ProgramFiles, 'installed programs and runtimes workers\' tools load: PowerShell, .NET, the Visual C++ runtime, GPU drivers\' user parts');
+  add(env['ProgramFiles(x86)'], 'the 32-bit side of Program Files, for the same reason');
+  add(env.ProgramData, 'machine-wide settings programs need: the Unity licence, the keys and certificates TLS uses (lothsahn, w6599 card: "ProgramData stays readable")');
+  // A drive's root and the folders above the work folder, as paths only: resolving a path or listing its parent opens them.
+  const drives = new Set<string>();
+  for (const p of [root, env.SystemRoot]) if (p && /^[A-Za-z]:/.test(p)) drives.add(`${p.slice(0, 2).toUpperCase()}\\`);
+  for (const d of drives) add(d, 'a drive\'s root, opened by path resolution (the folder, not what is in it)', true);
+  for (let p = path.win32.dirname(root); p.length > 3 && p !== path.win32.dirname(p); p = path.win32.dirname(p)) {
+    add(p, 'a folder above the work folder, opened by path resolution (the folder, not what is in it)', true);
+  }
+  return out;
+}
+
+/**
+ * macOS's allowlist (w7024), by the real paths Endpoint Security reports (/etc is /private/etc). Every user's home but the work
+ * folder, /Users/Shared, /private/tmp and /private/var/folders (every account's temp folders) are not on it: a read there is
+ * what the log is for. /System is listed by its parts, never whole: /System/Volumes/Data is every user's files.
+ */
+export function readAllowMac(root: string): AllowEntry[] {
+  const out: AllowEntry[] = [{ path: root, why: 'the work folder: sandboxes, temp folders, tools, the workers\' own Claude and Codex homes' }];
+  const add = (p: string, why: string, exact?: true) => out.push({ path: p, why, ...(exact ? { exact } : {}) });
+  add('/System/Library', 'macOS itself: frameworks, fonts, locales, the dyld shared cache');
+  add('/System/Applications', 'the apps macOS ships (Terminal, Utilities) and their resources');
+  add('/System/Cryptexes', 'the shared cache and Safari\'s parts on the cryptex volumes, which every program maps');
+  add('/System/iOSSupport', 'Mac Catalyst frameworks some system tools load');
+  add('/System/DriverKit', 'driver frameworks the system loads');
+  add('/usr', 'the system\'s programs, libraries, headers and man pages (git, clang, python3, ssh)');
+  add('/bin', 'the shells and core programs');
+  add('/sbin', 'system programs workers run (ping, ifconfig, mount listings)');
+  add('/Library', 'machine-wide settings, fonts, frameworks and the developer tools: the Unity licence, the system keychain\'s certificates TLS uses, Command Line Tools');
+  add('/Applications', 'installed apps workers run: Unity, Xcode, Steam\'s tools');
+  add('/opt/homebrew', 'Homebrew\'s programs and libraries (node, gh, ffmpeg)');
+  add('/usr/local', 'programs installed outside Homebrew\'s prefix');
+  add('/dev', 'devices every program opens: /dev/null, /dev/tty, /dev/urandom');
+  add('/private/etc', 'system settings every program reads: hosts, resolv.conf, ssl certificates, the zsh and ssh defaults');
+  add('/private/var/db/timezone', 'the time zone data');
+  add('/private/var/select', 'which shell /bin/sh runs');
+  add('/private/var/run', 'resolv.conf and the system daemons\' sockets');
+  add('/Volumes', 'mounted volumes by their names, opened by path resolution of mounted disk images (Unity\'s, Xcode\'s)', true);
+  // the root, /private and the folders above the work folder, as paths only: resolving a path or listing its parent opens them
+  for (const p of ['/', '/private', '/private/var', '/System', '/System/Volumes', '/System/Volumes/Data', '/Users']) add(p, 'a folder opened by path resolution (the folder, not what is in it)', true);
+  for (let p = path.posix.dirname(root); p !== '/' && p !== path.posix.dirname(p); p = path.posix.dirname(p)) {
+    if (!out.some((e) => e.path === p)) add(p, 'a folder above the work folder, opened by path resolution (the folder, not what is in it)', true);
+  }
+  return out;
+}
+
+/**
+ * Linux's allowlist (w7025), each entry with its reason as on Windows. The person's home (but the work folder), /tmp, /run/user
+ * (the session bus, the keyring's socket folder) and /dev/shm (other programs' shared memory) are not here: a read there is
+ * what the log is for. /proc, /sys and /dev are not watched at all (linuxReadLog.py's SKIP_FS: the kernel's own state).
+ */
+export function readAllowLinux(root: string): AllowEntry[] {
+  const out: AllowEntry[] = [{ path: root, why: 'the work folder: sandboxes, temp folders, tools, the workers\' own home' }];
+  const add = (p: string, why: string, exact?: true) => out.push({ path: p, why, ...(exact ? { exact } : {}) });
+  add('/usr', 'installed programs, their libraries and shared data: every program loads its libraries, locale, fonts and the CA certificates from here');
+  for (const p of ['/bin', '/sbin', '/lib', '/lib64', '/lib32', '/libx32']) add(p, 'the system\'s programs and libraries (on a merged-/usr system links into /usr)');
+  add('/etc', 'machine-wide settings every program reads: the loader\'s cache, name service and DNS settings, TLS certificates, account names (no secret: /etc/shadow is root\'s alone)');
+  add('/opt', 'installed programs workers\' tools run (Unity Hub, editors, vendor SDKs)');
+  add('/snap', 'snap packages\' read-only program images');
+  add('/var/lib/snapd/snap', 'the same snap images under their real path');
+  add('/run/systemd/resolve', 'the DNS stub\'s resolv.conf, which /etc/resolv.conf links to');
+  add('/var/cache/fontconfig', 'the font cache every program that draws text reads');
+  add('/', 'the root folder, opened by path resolution (the folder, not what is in it)', true);
+  for (let p = path.posix.dirname(root); p !== '/' && p !== path.posix.dirname(p); p = path.posix.dirname(p)) {
+    add(p, 'a folder above the work folder, opened by path resolution (the folder, not what is in it)', true);
+  }
+  return out;
+}
+
+/** The allowlist the helper gets on this platform. */
+export function readAllowFor(platform: NodeJS.Platform, env: NodeJS.ProcessEnv, root: string): AllowEntry[] {
+  return platform === 'darwin' ? readAllowMac(root) : platform === 'linux' ? readAllowLinux(root) : readAllowWin(env, root);
+}
+
+/**
+ * Why the Linux helper's socket is not to be trusted, or undefined (w7025): node cannot read a unix socket's peer
+ * credentials, so the folder stands in. Its folder and every one above it must be root's, written by nobody else, and no
+ * link: then only root made the socket in it, and a worker cannot put one of its own there (w7008 F4, the squatter).
+ */
+export function socketDirProblem(sock: string, lstat: (p: string) => fs.Stats = fs.lstatSync): string | undefined {
+  for (let d = path.posix.dirname(sock); ; d = path.posix.dirname(d)) {
+    let st: fs.Stats;
+    try {
+      st = lstat(d);
+    } catch (e) {
+      return `${d} is not there (${(e as NodeJS.ErrnoException).code ?? (e as Error).message})`;
+    }
+    if (!st.isDirectory()) return `${d} is not a folder`;
+    if (st.uid !== 0) return `${d} is not root's (uid ${st.uid})`;
+    if (st.mode & 0o022) return `${d} is writable by others than root`;
+    if (d === '/') return undefined;
+  }
+}
+
+export interface ReadLine {
+  root: number;
+  /** The host record's start time (Unix ms) the daemon sent with the root, so a reused root pid names no other session. */
+  rootAt?: number;
+  pid: number;
+  image: string;
+  path: string;
+}
+
+/** The helper's environment: the daemon's, without FFREADLOG_TRACE unless a test asks for it (review w6750). */
+export function helperEnv(env: NodeJS.ProcessEnv, trace?: string): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = {};
+  for (const [k, v] of Object.entries(env)) if (k.toUpperCase() !== 'FFREADLOG_TRACE') out[k] = v;
+  if (trace) out.FFREADLOG_TRACE = trace;
+  return out;
+}
+
+export interface ReadStat {
+  fileEvents: number;
+  procEvents: number;
+  tracked: number;
+  reported: number;
+  dropped: number;
+  /** Events dropped because one gone or pending process already held its cap of waiting events (absent from older helpers). */
+  overflow?: number;
+  lost: number;
+}
+
+export interface ReadLogDeps {
+  appDir: string;
+  /** The worker root; unset (a daemon without one) logs nothing. */
+  root?: string;
+  mode: ReadLogMode;
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
+  /** The live agent hosts: their processes' descendants are the workers whose reads are logged. */
+  hosts: () => { session: string; pid: number; startedAt?: number; sandbox?: string }[];
+  log: (line: string) => void;
+  now?: () => Date;
+  /** The helper's exe; csHelper by default. */
+  helper?: () => string | undefined;
+  /** Starts the helper; node's spawn by default. */
+  start?: (exe: string, args: string[]) => ChildProcess;
+  /** Tests only: FFREADLOG_TRACE for the helper (its decisions, and opens by unfollowed pids of paths containing this). The
+   *  daemon never sets it, and the helper is started without the variable whatever the daemon's own environment holds. */
+  trace?: string;
+  /** The ETW session's name, for tests only: a test on the live name would stop a running daemon's session by name (its start
+   * stops a session it finds), which may be BEAST's one 4201 (w6990). Default READ_LOG_SESSION. */
+  session?: string;
+  /** Tries the elevated helper first (`exe --client`, through `start`): the daemon's way; off by default when a test gives
+   *  `start`, so its fake child is the helper's own. */
+  elevated?: boolean;
+  /** macOS, tests only: the root helper's socket (default MAC_READ_LOG_SOCKET) and the check that it is root's alone. */
+  macSocket?: string;
+  macTrust?: (sock: string) => string | undefined;
+  /** Linux: the root helper's socket; LINUX_READ_LOG_SOCKET by default. */
+  socket?: string;
+  /** Linux: connects to it; node's net by default. */
+  connect?: (sock: string) => net.Socket;
+  /** Linux: why the socket's folder is not to be trusted (socketDirProblem by default). */
+  socketProblem?: (sock: string) => string | undefined;
+}
+
+
+/** The helper as the daemon speaks to it: its own child, or the `--client` relay to the elevated helper's pipe. */
+interface Helper {
+  stdin: NodeJS.WritableStream | null;
+  on(ev: 'exit', f: (code: number | null) => void): unknown;
+  on(ev: 'error', f: (e: Error) => void): unknown;
+}
+
+/** A day's read-log file over this is not written further that day (the count still goes into the daily line). */
+export const READ_LOG_MAX_BYTES = 50 * 1024 * 1024;
+/** Days a read-log file is kept. */
+export const READ_LOG_KEEP_DAYS = 14;
+/** daemon.log lines a day (one per worker and folder); past it, only the count. */
+export const READ_LOG_LINES_A_DAY = 300;
+/** A host's name is kept this long after it was last live, for the reads of its orphaned tools (they stay followed). */
+const NAME_KEEP_MS = 24 * 60 * 60_000;
+const RETRY_MS = 60 * 60_000;
+const PIPE_RETRY_MS = 60_000;
+/** Elevated pipe drops in a row, none of them after a steady run, before the retry backs off to an hour (w7008 L4, w7029). */
+const PIPE_DROPS = 3;
+/** An elevated helper that ran this long after its `ready` dropped for a reason of its own, and starts the count again. */
+const PIPE_STEADY_MS = 10 * 60_000;
+
+/** The folder a path's log line is grouped by: the path's first three parts (`C:\Users\rydin`), the file for a shorter one. */
+export function folderOf(p: string): string {
+  const parts = p.split(/[\\/]+/).filter(Boolean);
+  if (p.startsWith('/')) return `/${parts.slice(0, 3).join('/')}`;
+  if (p.startsWith('\\\\')) return `\\\\${parts.slice(0, 3).join('\\')}`;
+  return parts.slice(0, 3).join('\\');
+}
+
+export class ReadLog {
+  private child?: Helper;
+  /** The elevated helper's pipe is being tried (so start does not try twice). */
+  private trying = false;
+  private stopped = false;
+  private retry?: NodeJS.Timeout;
+  private rootsSent = '';
+  /** The helper now is the elevated one's pipe. */
+  private elevated = false;
+  /** Why the elevated helper was not used, the last time. */
+  private noPipe?: string;
+  /** Elevated pipe drops in a row, each within PIPE_STEADY_MS of its `ready` (or before one). */
+  private drops = 0;
+  private readyAt = 0;
+  private firstStat = true;
+  private day = '';
+  private flagged = new Set<string>();
+  private lines = 0;
+  private unflagged = 0;
+  private bytes = 0;
+  /** By `<pid>:<startedAt>`, as the helper names a read's host. */
+  private readonly sessions = new Map<string, { session: string; sandbox?: string; seen: number }>();
+  private readonly now: () => Date;
+  private readonly platform: NodeJS.Platform;
+
+  private readonly d: ReadLogDeps;
+
+  constructor(d: ReadLogDeps) {
+    this.d = d;
+    this.now = d.now ?? (() => new Date());
+    this.platform = d.platform ?? process.platform;
+  }
+
+  get enabled(): boolean {
+    return (this.platform === 'win32' || this.platform === 'darwin' || this.platform === 'linux') && this.d.mode !== 'off' && !!this.d.root;
+  }
+
+  /** Starts the helper (warn), or stops a session an earlier daemon left behind (off). Never throws. */
+  start(): void {
+    if (this.platform === 'darwin') return this.startMac();
+    if (this.platform === 'linux') return this.startLinux();
+    if (this.platform !== 'win32') return;
+    try {
+      this.prune();
+      const exe = (this.d.helper ?? (() => csHelper(this.d.appDir, path.join(import.meta.dirname, 'winReadLog.cs'), 'ffreadlog', 'read log: the helper', this.d.log)))();
+      if (this.d.mode === 'off' || !this.d.root) {
+        if (exe) spawnSync(exe, [this.d.session ?? READ_LOG_SESSION, 'stop'], { windowsHide: true, timeout: 30_000, stdio: 'ignore' });
+        return;
+      }
+      // the elevated helper first (w6599): only it may enable the kernel providers for an unelevated daemon
+      if (!exe) return this.later('the helper could not be built');
+      if (this.d.elevated ?? !this.d.start) return this.tryPipe(exe);
+      this.launch(exe);
+    } catch (e) {
+      this.later(`it failed to start: ${(e as Error).message}`);
+    }
+  }
+
+  /**
+   * macOS: the root helper's socket, used only when it and every folder above it are root's alone (a socket any other account
+   * could have made would let that account feed the log or hear it). Off: nothing to stop, the helper runs eslogger only while
+   * a daemon is connected.
+   */
+  private startMac(): void {
+    if (this.trying || this.child) return;
+    try {
+      this.prune();
+      if (this.d.mode === 'off' || !this.d.root) return;
+      const sock = this.d.macSocket ?? MAC_READ_LOG_SOCKET;
+      const untrusted = (this.d.macTrust ?? macSocketTrust)(sock);
+      if (untrusted) return this.later(`the root helper is not installed (${untrusted}; an install or update adds it in its administrator prompt)`);
+      this.trying = true;
+      const conn = net.createConnection(sock);
+      let done = false;
+      const rl = readline.createInterface({ input: conn });
+      rl.on('error', () => undefined);
+      const give = (why: string, ms = RETRY_MS, warn = false) => {
+        if (done) return;
+        done = true;
+        this.trying = false;
+        clearTimeout(timer);
+        rl.close();
+        conn.destroy();
+        this.later(why, ms, warn);
+      };
+      const timer = setTimeout(() => give('the root helper did not answer in 10 s'), 10_000);
+      timer.unref?.();
+      conn.on('error', (e) => give(`the root helper's socket: ${e.message}`));
+      // review w7103 F1: a refusal (another client holds the one place, or this daemon is not the job it serves) is a WARNING
+      // and tried again in a minute: something else on this Mac may be holding the log off
+      conn.on('close', () => give(`the root helper closed the socket before its hello (${MAC_READ_LOG_DIR}/helper.log says why)`, PIPE_RETRY_MS, true));
+      rl.once('line', (line) => {
+        let m: { event?: string; protocol?: number; why?: string } = {};
+        try {
+          m = JSON.parse(line);
+        } catch {
+          // not a hello
+        }
+        if (m.event === 'refused') return give(`the root helper refused this daemon: ${String(m.why ?? '?').slice(0, 300)}`, PIPE_RETRY_MS, true);
+        if (m.event !== 'hello' || m.protocol !== READ_LOG_PROTOCOL) return give(`the root helper speaks protocol ${m.protocol ?? '?'}, this daemon ${READ_LOG_PROTOCOL} (the next install or update refreshes it)`);
+        if (done) return;
+        done = true;
+        this.trying = false;
+        clearTimeout(timer);
+        conn.removeAllListeners('close');
+        conn.removeAllListeners('error');
+        if (this.stopped) return void conn.destroy();
+        this.elevated = true;
+        const helper: Helper = {
+          stdin: conn,
+          on: (ev: 'exit' | 'error', f: (x: never) => void) => (ev === 'exit' ? conn.on('close', () => (f as (c: number | null) => void)(null)) : conn.on('error', f as (e: Error) => void)),
+        };
+        this.attach(helper, rl);
+      });
+    } catch (e) {
+      this.trying = false;
+      this.later(`it failed to start: ${(e as Error).message}`);
+    }
+  }
+
+  /** Linux (w7025): the root helper's socket or nothing; `off` connects to nothing, and the helper then watches nothing. */
+  private startLinux(): void {
+    if (this.trying || this.child) return;
+    try {
+      this.prune();
+      if (this.d.mode === 'off' || !this.d.root) return;
+      const sock = this.d.socket ?? LINUX_READ_LOG_SOCKET;
+      const bad = (this.d.socketProblem ?? socketDirProblem)(sock);
+      if (bad) return this.later(`${LINUX_READ_LOG_UNIT} is not serving (${bad}): an install or update run at a terminal adds it in its sudo step`);
+      this.trying = true;
+      const conn = (this.d.connect ?? ((p) => net.createConnection(p)))(sock);
+      let done = false;
+      const fail = (why: string, ms?: number) => {
+        if (done) return;
+        done = true;
+        this.trying = false;
+        clearTimeout(timer);
+        conn.destroy();
+        this.later(why, ms);
+      };
+      const timer = setTimeout(() => fail(`${LINUX_READ_LOG_UNIT} did not answer in 10 s`), 10_000);
+      timer.unref?.();
+      conn.on('error', (e: NodeJS.ErrnoException) => fail(`${LINUX_READ_LOG_UNIT} is not serving (${e.code ?? e.message}): an install or update run at a terminal adds it in its sudo step`));
+      conn.on('close', () => fail(`${LINUX_READ_LOG_UNIT} closed before its hello`));
+      const rl = readline.createInterface({ input: conn });
+      rl.on('error', () => undefined);
+      rl.once('line', (line) => {
+        let m: { event?: string; protocol?: number; why?: string } = {};
+        try {
+          m = JSON.parse(line);
+        } catch {
+          // not a hello
+        }
+        // w7106 L1: the helper serves one client and refuses the next while it runs; this daemon's own last connection may
+        // not have closed yet, so it is asked again in a minute, loudly: another process of this account may hold it
+        if (m.event === 'refused' && m.why === 'busy') return fail(`${LINUX_READ_LOG_UNIT} is serving another client of this account (WARNING: if this repeats, a process in this daemon's unit holds the read log; journalctl -u ${LINUX_READ_LOG_UNIT} names its pid)`, PIPE_RETRY_MS);
+        if (m.event === 'refused') return fail(`${LINUX_READ_LOG_UNIT} refused this daemon (its uid, no_new_privs or unit did not match the installed one)`);
+        if (m.event !== 'hello' || m.protocol !== READ_LOG_PROTOCOL) return fail(`${LINUX_READ_LOG_UNIT} speaks protocol ${m.protocol ?? '?'}, this daemon ${READ_LOG_PROTOCOL} (the next install or update at a terminal refreshes it)`);
+        if (done) return;
+        done = true;
+        this.trying = false;
+        clearTimeout(timer);
+        conn.removeAllListeners('error');
+        conn.removeAllListeners('close');
+        if (this.stopped) return void conn.destroy();
+        this.elevated = true;
+        this.attach(socketHelper(conn), rl);
+      });
+    } catch (e) {
+      this.trying = false;
+      this.later(`it failed to start: ${(e as Error).message}`);
+    }
+  }
+
+
+  private later(why: string, ms = RETRY_MS, warn = false): void {
+    // w6599: an unelevated daemon's own child is refused the kernel providers; say what would make it run
+    const hint = !this.elevated && this.noPipe && /access denied/.test(why) ? ` (${this.noPipe}: an install or update adds it in its administrator prompt)` : '';
+    this.d.log(`${warn ? 'WARNING: ' : ''}read log: off for now, ${why}${hint}; tried again in ${ms === RETRY_MS ? 'an hour' : 'a minute'} (warn only: nothing is refused either way)`);
+    if (this.stopped) return;
+    clearTimeout(this.retry);
+    this.retry = setTimeout(() => this.start(), ms);
+    this.retry.unref?.();
+  }
+
+  /**
+   * The elevated helper, through `exe --client`, which opens its pipe and relays it only when SYSTEM or Administrators serve
+   * it (a squatter of the name is refused, w7008 F4); when there is none (the task not installed or not running), the
+   * daemon's own child.
+   */
+  private tryPipe(exe: string): void {
+    if (this.trying) return;
+    this.trying = true;
+    const name = this.d.session ?? READ_LOG_SESSION;
+    let child: ChildProcess;
+    try {
+      child = this.spawnHelper(exe, ['--client', name]);
+    } catch (e) {
+      this.trying = false;
+      return this.ownChild(exe, (e as Error).message);
+    }
+    let done = false;
+    const rl = readline.createInterface({ input: child.stdout! });
+    rl.on('error', () => undefined);
+    child.stdin?.on('error', () => undefined);
+    const give = (why: string) => {
+      if (done) return;
+      done = true;
+      this.trying = false;
+      clearTimeout(timer);
+      rl.close();
+      unhook();
+      child.on('error', () => undefined);
+      child.kill();
+      this.ownChild(exe, why);
+    };
+    // a server that never says hello (a stuck helper) is let go
+    const timer = setTimeout(() => give('the elevated helper did not answer in 10 s'), 10_000);
+    timer.unref?.();
+    const onError = (e: Error) => give(`its client: ${e.message}`);
+    // 'close', not 'exit': its no-pipe line is read before its end is heard
+    const onClose = (code: number | null) => give(`the elevated helper's client ended before its hello (exit ${code})`);
+    const unhook = () => {
+      child.off('error', onError);
+      child.off('close', onClose);
+    };
+    child.on('error', onError);
+    child.on('close', onClose);
+    rl.once('line', (line) => {
+      let m: { event?: string; protocol?: number; why?: string } = {};
+      try {
+        m = JSON.parse(line);
+      } catch {
+        // not a hello
+      }
+      if (m.event === 'no-pipe') return give(String(m.why));
+      if (m.event !== 'hello' || m.protocol !== READ_LOG_PROTOCOL) return give(`the elevated helper speaks protocol ${m.protocol ?? '?'}, this daemon ${READ_LOG_PROTOCOL} (the next install or elevated update refreshes it)`);
+      if (done) return;
+      done = true;
+      this.trying = false;
+      clearTimeout(timer);
+      unhook();
+      if (this.stopped) return void child.kill();
+      this.elevated = true;
+      this.attach(child, rl);
+    });
+  }
+
+  private spawnHelper(exe: string, args: string[]): ChildProcess {
+    return (this.d.start ?? ((e, a) => spawn(e, a, { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true, env: helperEnv(process.env, this.d.trace) })))(exe, args);
+  }
+
+  /** The daemon's own child: what an elevated daemon (UAC off) can run, and an unelevated one is refused (w6989). */
+  private ownChild(exe: string, noPipe: string): void {
+    if (this.stopped) return;
+    this.noPipe = noPipe;
+    this.launch(exe);
+  }
+
+  private launch(exe: string): void {
+    const child = this.spawnHelper(exe, [this.d.session ?? READ_LOG_SESSION]);
+    this.elevated = false;
+    this.attach(child, readline.createInterface({ input: child.stdout! }));
+  }
+
+  private attach(child: Helper, rl: readline.Interface): void {
+    this.child = child;
+    rl.on('error', () => undefined);
+    this.rootsSent = '';
+    this.firstStat = true;
+    let error: string | undefined;
+    child.stdin?.on('error', () => undefined);
+    child.on('error', (e) => (error = e.message));
+    const allow = readAllowFor(this.platform, this.d.env ?? process.env, this.d.root!);
+    for (const a of allow) child.stdin?.write(`${a.exact ? 'exact' : 'allow'} ${a.path}\n`);
+    // w6715: an orphaned Low process counts as a worker's only when it runs a program from here or carries FF_SESSION_ID
+    child.stdin?.write(`work ${this.d.root}\n`);
+    this.tick();
+    rl.on('line', (line) => {
+      let m: Record<string, unknown>;
+      try {
+        m = JSON.parse(line);
+      } catch {
+        return;
+      }
+      if (m.event === 'ready') this.readyAt = this.now().getTime();
+      // w7029: a fallback says why, or a test (and a person) cannot tell what kept the elevated helper out
+      if (m.event === 'ready') this.d.log(`read log: running${this.elevated ? (this.platform === 'darwin' ? ` (the root helper, ${MAC_READ_LOG_LABEL})` : this.platform === 'linux' ? ` (the root helper, ${LINUX_READ_LOG_UNIT})` : ` (the elevated helper, ${READ_LOG_TASK})`) : this.noPipe ? ` (its own helper: ${this.noPipe})` : ''} (warn only: it records what workers open outside ${this.d.root} and refuses nothing)`);
+      else if (m.event === 'error') error = String(m.why);
+      else if (m.event === 'read') this.onRead(m as unknown as ReadLine);
+      else if (m.event === 'stat') this.onStat(m as unknown as ReadStat);
+      else if (m.event === 'trace') this.d.log(`read log trace: ${String(m.msg)}`);
+      else if (m.event === 'root-refused') this.d.log(`read log: agent host ${String(m.root)} not followed: ${String(m.why)}`);
+    });
+    child.on('exit', (code) => {
+      if (this.child === child) this.child = undefined;
+      if (this.stopped) return;
+      // the elevated helper's pipe dropped (its task restarted, a new helper installed): tried again in a minute, not an hour,
+      // unless it keeps dropping before it is ready (w7008 L4: a helper that fails at once is not retried every minute)
+      if (this.readyAt && this.now().getTime() - this.readyAt >= PIPE_STEADY_MS) this.drops = 0;
+      // w7106 L1: on Linux the helper ends a client only when it stops or restarts (it never hands the socket to another)
+      if (this.platform === 'linux' && this.elevated && this.readyAt && !error) this.d.log(`read log: WARNING: ${LINUX_READ_LOG_UNIT} closed its socket while it ran (the unit stopped or restarted; journalctl -u ${LINUX_READ_LOG_UNIT} says why)`);
+      this.readyAt = 0;
+      const soon = this.elevated && ++this.drops < PIPE_DROPS;
+      this.later(error ?? (this.elevated ? `${this.platform === 'linux' ? `${LINUX_READ_LOG_UNIT} closed its socket` : 'the elevated helper closed its pipe'}${soon ? '' : ` ${this.drops} times in a row within ten minutes of starting`}` : `its helper ended (exit ${code})`), soon ? PIPE_RETRY_MS : RETRY_MS);
+    });
+  }
+
+  /** Sends the live hosts to the helper when they changed; the daemon calls it every few seconds. */
+  tick(): void {
+    const child = this.child;
+    if (!child?.stdin || this.stopped) return;
+    // w6728: a host without a start time is not sent: the helper takes a pid only for the process that started with its host
+    const hosts = this.d.hosts().filter((h) => h.pid > 0 && h.startedAt);
+    const now = this.now().getTime();
+    for (const h of hosts) this.sessions.set(`${h.pid}:${h.startedAt}`, { session: h.session, ...(h.sandbox ? { sandbox: h.sandbox } : {}), seen: now });
+    // a host gone keeps its name a day: its orphaned tools stay followed, each by its own creation time
+    for (const [k, s] of this.sessions) if (now - s.seen > NAME_KEEP_MS) this.sessions.delete(k);
+    const roots = hosts.map((h) => `${h.pid}:${h.startedAt}`).sort().join(' ');
+    if (roots === this.rootsSent) return;
+    this.rootsSent = roots;
+    child.stdin.write(`roots ${roots}\n`);
+  }
+
+  stop(): void {
+    this.stopped = true;
+    clearTimeout(this.retry);
+    // its stdin closed, the helper stops its session and exits
+    this.child?.stdin?.end();
+  }
+
+  private file(t: Date): string {
+    return path.join(this.d.appDir, 'logs', `read-log-${t.toISOString().slice(0, 10)}.jsonl`);
+  }
+
+  private onRead(r: ReadLine): void {
+    const t = this.now();
+    const day = t.toISOString().slice(0, 10);
+    if (day !== this.day) {
+      if (this.day && this.unflagged) this.d.log(`read log: ${this.unflagged} more reads outside the work folder on ${this.day}, past ${READ_LOG_LINES_A_DAY} lines (in ${this.file(new Date(`${this.day}T00:00:00Z`))})`);
+      this.day = day;
+      this.flagged.clear();
+      this.lines = 0;
+      this.unflagged = 0;
+      try {
+        this.bytes = fs.statSync(this.file(t)).size;
+      } catch {
+        this.bytes = 0;
+      }
+    }
+    const who = this.sessions.get(`${r.root}:${r.rootAt}`);
+    const entry = JSON.stringify({ t: t.toISOString(), session: who?.session ?? null, ...(who?.sandbox ? { sandbox: who.sandbox } : {}), pid: r.pid, image: r.image, path: r.path });
+    if (this.bytes < READ_LOG_MAX_BYTES) {
+      try {
+        fs.mkdirSync(path.dirname(this.file(t)), { recursive: true });
+        fs.appendFileSync(this.file(t), `${entry}\n`);
+        this.bytes += entry.length + 1;
+      } catch {
+        // a full disk or a locked file: the line is lost, the daemon goes on
+      }
+    }
+    const folder = folderOf(r.path);
+    const key = `${who?.session ?? r.root}|${folder.toLowerCase()}`;
+    if (this.flagged.has(key)) return;
+    // past the day's lines only the count goes on, and the set stops growing (w6728 N3): a read counted twice is fine
+    if (this.lines >= READ_LOG_LINES_A_DAY) {
+      this.unflagged++;
+      return;
+    }
+    this.flagged.add(key);
+    this.lines++;
+    // root 0: a Low process found at the helper's start with no living parent (a tool whose shell exited)
+    // (on Linux: one of the daemon's account in an agent's scope, ffw-agent-*.scope)
+    const orphan = this.platform === 'darwin' ? 'an orphaned worker process' : this.platform === 'linux' ? 'a worker process in an agent scope' : 'a Low worker process';
+    const name = who ? `${who.session}${who.sandbox ? ` (${who.sandbox})` : ''}` : r.root === 0 ? orphan : `agent host ${r.root}`;
+    this.d.log(`read log: ${name}: ${(this.platform === 'win32' ? path.win32 : path.posix).basename(r.image) || `pid ${r.pid}`} read ${r.path}, outside the work folder and not on the allowlist (warn only: nothing was refused)`);
+  }
+
+  private onStat(s: ReadStat): void {
+    if (this.firstStat) {
+      this.firstStat = false;
+      const source = this.platform === 'darwin' ? 'eslogger' : this.platform === 'linux' ? 'fanotify' : 'Kernel-File';
+      this.d.log(`read log: its first minute saw ${s.fileEvents} file opens on the machine and ${s.procEvents} process events, followed ${s.tracked} worker processes, reported ${s.reported}${s.fileEvents === 0 ? `. WARNING: no file opens at all: the session runs but ${source} gives it nothing` : ''}`);
+    }
+    const overflow = s.overflow ?? 0;
+    const lostBy = this.platform === 'darwin' ? 'Endpoint Security' : this.platform === 'linux' ? 'the kernel (fanotify or proc connector overflows)' : 'ETW';
+    if (s.dropped || s.lost || overflow) this.d.log(`read log: ${s.dropped} reads over the helper's cap, ${overflow} events over a process's waiting cap and ${s.lost} events ${lostBy} lost in the last minute (not in the file)`);
+  }
+
+  /** Read-log files older than READ_LOG_KEEP_DAYS go. */
+  private prune(): void {
+    const dir = path.join(this.d.appDir, 'logs');
+    const cutoff = new Date(this.now().getTime() - READ_LOG_KEEP_DAYS * 86_400_000).toISOString().slice(0, 10);
+    let names: string[];
+    try {
+      names = fs.readdirSync(dir);
+    } catch {
+      return;
+    }
+    for (const n of names) {
+      const m = /^read-log-(\d{4}-\d{2}-\d{2})\.jsonl$/.exec(n);
+      if (m && m[1]! < cutoff) fs.rmSync(path.join(dir, n), { force: true });
+    }
+  }
+}
+
+/** Why the root helper's socket is not to be trusted, or undefined: it and every folder above it must be root's, no link, and
+ *  writable by nobody else, so no other account can have put it there. */
+export function macSocketTrust(sock: string): string | undefined {
+  let st: fs.Stats;
+  try {
+    st = fs.lstatSync(sock);
+  } catch {
+    return `no socket at ${sock}`;
+  }
+  if (!st.isSocket() || st.uid !== 0) return `${sock} is not root's socket`;
+  for (let p = path.posix.dirname(sock); ; p = path.posix.dirname(p)) {
+    let d: fs.Stats;
+    try {
+      d = fs.lstatSync(p);
+    } catch {
+      return `${p} is missing`;
+    }
+    if (!d.isDirectory() || d.isSymbolicLink() || d.uid !== 0 || d.mode & 0o022) return `${p} is not root's alone`;
+    if (p === '/') return undefined;
+  }
+}
+
+/** The root helper's socket as the daemon's Helper: its writes go to the socket, its end is the socket's close. */
+function socketHelper(conn: net.Socket): Helper {
+  return {
+    stdin: conn,
+    on(ev: 'exit' | 'error', f: (x: never) => void) {
+      if (ev === 'exit') conn.on('close', () => (f as (c: number | null) => void)(null));
+      else conn.on('error', f as (e: Error) => void);
+      return this;
+    },
+  } as Helper;
+}

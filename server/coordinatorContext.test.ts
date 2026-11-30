@@ -174,7 +174,11 @@ test('w1158: what a coordinator carries in every call stays within its budget', 
   // w5197 (lothsahn: "Let FFU look requests run at once; each merges main before pushing, and the later PR fixes conflicts")
   // added one line that an ffu file overlap never holds a row (trimmed from 520 characters to 121; the rule is in
   // docs/orchestrators.md and the start_agent reply): the dispatcher's measured 29,691, so the cap moved to 29,700.
-  const PROMPT_MAX = 29_700;
+  // w7018 (lothsahn: "fix the tools to make them easier to use") added one line that a portal tool is called by its full
+  // name and a built-in never prefixed: 69 of the orchestrators' failed calls in a week (2026-11-22..29) were a bare
+  // list_work or a mcp__sandboxes__Read (trimmed from 300 characters to 162): the dispatcher's measured 29,823, so the cap
+  // moved to 29,850.
+  const PROMPT_MAX = 29_850;
   // w1163: the always-loaded sets now follow measured use (docs/tool-manifest.md); the dispatcher's is 23,436 characters
   // since w1159 gave list_work, list_sandboxes, list_machines and agent_transcript their output options. w1597 gave decide_work
   // its questions (one plain question per decision with its answers, as the person's card asks them; Ben, 2026-10-19: "just ask

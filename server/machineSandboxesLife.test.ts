@@ -1,7 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import http from 'node:http';
@@ -27,6 +26,7 @@ import { testRepos } from './testMachine.ts';
 import type { Config } from './config.ts';
 import type { GitStatus, ImageInput, PermissionMode, SandboxPoolSettings, SessionInfo, WorkItem } from '../shared/types.ts';
 import { pairRoom, warmText } from '../shared/capacity.ts';
+import { tmpDir } from './testTmp.ts';
 import {
   GB,
   until,
@@ -293,7 +293,7 @@ test('machine sandboxes: create, run agents (per-sandbox limit), drive the edito
   const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   const { token } = mm.register({ id: 'pc', host: 'pc', purpose: 'unused', status: 'ready', repoPath: r.main, home: r.root, portalUrl: url, sandboxRoot: r.sbRoot, maxSandboxes: 2, maxAgentsPerSandbox: 1, maxUnity: 1 });
   const { d: poolDeps, running } = deps(r.main);
-  const daemon = new Daemon({ portalUrl: url, id: 'pc', token, repoPath: r.main, appDir: path.join(r.root, 'app'), claude: 'no-such-claude', maxSessions: 1, maxEventsFile: null, sandboxCacheTrim: false }, (i, s, o, e) => new FakeAgent(i, s, o, e), PROBES, poolDeps);
+  const daemon = new Daemon({ portalUrl: url, id: 'pc', token, repoPath: r.main, appDir: path.join(r.root, 'app'), claude: 'no-such-claude', pinnedClaude: 'off', maxSessions: 1, maxEventsFile: null, sandboxCacheTrim: false }, (i, s, o, e) => new FakeAgent(i, s, o, e), PROBES, poolDeps);
   t.after(async () => {
     daemon.shutdown();
     server.close();
@@ -415,7 +415,7 @@ test('switch_branch on a machine sandbox: the calling worker alone switches, thr
   const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   const { token } = mm.register({ id: 'pc', host: 'pc', purpose: 'unused', status: 'ready', repoPath: r.main, home: r.root, portalUrl: url, sandboxRoot: r.sbRoot, maxSandboxes: 2, maxAgentsPerSandbox: 3, maxUnity: 1 });
   const { d: poolDeps } = deps(r.main);
-  const daemon = new Daemon({ portalUrl: url, id: 'pc', token, repoPath: r.main, appDir: path.join(r.root, 'app'), claude: 'no-such-claude', maxSessions: 3, maxEventsFile: null, sandboxCacheTrim: false }, (i, s, o, e) => new FakeAgent(i, s, o, e), PROBES, poolDeps);
+  const daemon = new Daemon({ portalUrl: url, id: 'pc', token, repoPath: r.main, appDir: path.join(r.root, 'app'), claude: 'no-such-claude', pinnedClaude: 'off', maxSessions: 3, maxEventsFile: null, sandboxCacheTrim: false }, (i, s, o, e) => new FakeAgent(i, s, o, e), PROBES, poolDeps);
   t.after(async () => {
     agents.orchestrators.close();
     clearInterval(agents.placeAgainTick);
@@ -429,8 +429,16 @@ test('switch_branch on a machine sandbox: the calling worker alone switches, thr
   });
   daemon.start();
   await until('online with hello', () => mm.isOnline('pc') && !!store.machines.get('pc')?.info);
-  await mm.createSandbox('pc', { name: 'sb1' });
-  await until('sb1 ready', () => store.machines.get('pc')?.sandboxes?.find((s) => s.id === 'sb1')?.status === 'ready');
+  // w6885: no Library copy, which this test never uses (twoSandboxes makes none either): in w6869's run7 on a loaded BEAST
+  // this sandbox took 39 s to its LFS step (the next test's took 9 s), and the copy, its measure and a git call still lay
+  // between that and ready when the wait ran out. A sandbox that errors fails here at once with its detail: the old wait
+  // said "timed out" for an error and for slowness alike.
+  await mm.createSandbox('pc', { name: 'sb1', seedLibrary: false });
+  const sb1 = () => store.machines.get('pc')?.sandboxes?.find((s) => s.id === 'sb1');
+  await until('sb1 ready', () => {
+    assert.notEqual(sb1()?.status, 'error', `sb1 failed: ${sb1()?.statusDetail}`);
+    return sb1()?.status === 'ready';
+  });
 
   const worker = (title: string) => {
     const s = mm.createSession('pc', { kind: 'worker', title, permissionMode: 'default', sandbox: 'sb1' });
@@ -522,7 +530,7 @@ test('stale output on a machine: the portal sends the ledger facts, a dry run co
   const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   const { token } = mm.register({ id: 'pc', host: 'pc', purpose: 'unused', status: 'ready', repoPath: r.main, home: r.root, portalUrl: url, sandboxRoot: r.sbRoot, maxSandboxes: 2, maxAgentsPerSandbox: 1, maxUnity: 1 });
   const { d: poolDeps } = deps(r.main);
-  const daemon = new Daemon({ portalUrl: url, id: 'pc', token, repoPath: r.main, appDir: path.join(r.root, 'app'), claude: 'no-such-claude', maxSessions: 1, maxEventsFile: null, sandboxCacheTrim: false }, (i, s, o, e) => new FakeAgent(i, s, o, e), PROBES, poolDeps);
+  const daemon = new Daemon({ portalUrl: url, id: 'pc', token, repoPath: r.main, appDir: path.join(r.root, 'app'), claude: 'no-such-claude', pinnedClaude: 'off', maxSessions: 1, maxEventsFile: null, sandboxCacheTrim: false }, (i, s, o, e) => new FakeAgent(i, s, o, e), PROBES, poolDeps);
   t.after(async () => {
     daemon.shutdown();
     server.close();
@@ -570,8 +578,7 @@ test('stale output on a machine: the portal sends the ledger facts, a dry run co
 test('machine sandboxes: an editor start takes a Unity slot: batch builds started outside the gate count, a restart keeps its slot (w469)', async (t) => {
   const r = repos();
   t.after(r.cleanup);
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-msb-slots-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const dir = tmpDir('ff-msb-slots-', t);
   const HUB = 'C:\\Program Files\\Unity\\Hub\\Editor\\6000.3.19f1\\Editor\\Unity.exe';
   const build = (pid: number, project: string) => ({ pid, ppid: 77, name: 'Unity.exe', cmd: `"${HUB}" -batchmode -quit -projectPath ${project} -executeMethod BuildScript.Build` });
   let procs = [build(501, 'D:\\work\\ffsb\\pr-fix'), build(502, 'D:\\work\\ffsb\\ui-fix')];
@@ -595,8 +602,7 @@ test('machine sandboxes: an editor start takes a Unity slot: batch builds starte
 test('w4775: editor starts at the same moment take the free Unity slots one at a time: with one free, one starts and the rest are refused (lothdesktop, 2026-11-19 11:50Z: three starts with two free, "Unity editors 4 of 3")', async (t) => {
   const r = repos();
   t.after(r.cleanup);
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-msb-slots-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const dir = tmpDir('ff-msb-slots-', t);
   const HUB = 'C:\\Program Files\\Unity\\Hub\\Editor\\6000.3.19f1\\Editor\\Unity.exe';
   const procs = [{ pid: 501, ppid: 77, name: 'Unity.exe', cmd: `"${HUB}" -batchmode -quit -projectPath D:\\work\\ffsb\\pr-fix -executeMethod BuildScript.Build` }];
   let slots: UnitySlots | undefined;
@@ -617,8 +623,7 @@ test('w4775: editor starts at the same moment take the free Unity slots one at a
 test('w1962: queued editor starts that fill the Unity slots each start at their turn, never refused for the slot they hold (LothDesktop, 2026-10-23: "needs 1, 0 free (3 of 3 in use) ... 3 granted not started yet")', async (t) => {
   const r = repos();
   t.after(r.cleanup);
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-msb-slots-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const dir = tmpDir('ff-msb-slots-', t);
   const tickets: ReturnType<typeof fakeTicket>[] = [];
   let slots: UnitySlots | undefined;
   const { p, events, running } = pool(r, { settings: { maxUnity: 2, maxSandboxes: 3 }, slots: () => slots!, bootTicket: () => {

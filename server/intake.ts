@@ -155,9 +155,11 @@ export interface IntakeDeps {
   pushReportFixed?: (fix: ReportFix) => boolean;
   /**
    * Mint the nightly run's API key (w864): `--scope nightly`, under one name, so each mint revokes the night before's.
-   * server/index.ts: Auth.createApiKey("nightly-run", undefined, "nightly"). Unset, the run gets no key.
+   * server/index.ts: Auth.createApiKey("nightly-run", undefined, "nightly"). Unset, the run gets no key. `extra` (w6761):
+   * a second key for the same night after a portal restart lost the first from memory, under a name of its own, so the
+   * first stays valid for the night that holds it; the next night's plain mint revokes every extra one too.
    */
-  mintNightlyKey?: () => string;
+  mintNightlyKey?: (extra?: boolean) => string;
   /** Tell FFBox a player's report is obsolete, or no longer (server/providers.ts pushReportObsolete); false when it could not go. */
   pushReportObsolete?: (o: ReportObsolete & { withdrawn?: true }) => boolean;
   /**
@@ -1506,11 +1508,14 @@ export class IntakeManager {
     this.changed();
   }
 
-  /** A new key for the night, replacing the night before's (one name); false when there is no minter or it failed. */
-  private mintRunKey(date: string): boolean {
+  /**
+   * A new key for the night, replacing the night before's (one name); false when there is no minter or it failed. `extra`:
+   * one more for the same night, beside the key its worker was given before a portal restart (w6761).
+   */
+  private mintRunKey(date: string, extra = false): boolean {
     if (!this.d.mintNightlyKey) return false;
     try {
-      this.runKey = { date, key: this.d.mintNightlyKey() };
+      this.runKey = { date, key: this.d.mintNightlyKey(extra) };
       return true;
     } catch (e) {
       this.data.error = `nightly key: ${cleanLine((e as Error).message, 160)}`;
@@ -1523,14 +1528,16 @@ export class IntakeManager {
    * The environment of a worker on a nightly run request (w864; server/agents.ts machineSandboxSpec): FF Factory's URL as
    * that machine reaches it, and the night's nightly-scoped key, which the lab's `ffnightly.py deliver` reads
    * (FF_FACTORY_URL, FF_FACTORY_NIGHTLY_KEY) and passes on to nothing else, and when the night was fired (FF_NIGHTLY_FIRED_AT, w1099). Only for a night fired in the last day. After a
-   * portal restart the key is gone from memory: a night whose worker already got it keeps it in the lab's running
-   * process (the stored key is still valid), and one whose worker never did gets a fresh one now.
+   * portal restart the key is gone from memory: a night whose worker never got it gets a fresh one now, and one whose
+   * worker already did gets an extra key beside it, so the night that holds the first keeps it (w6761: on 2026-11-28 the
+   * portal restarted at 08:14 and 09:06 UTC, each worker that FF Factory started after that got no key, and the night's
+   * report and its resend said "NOT DELIVERED: no portal configured on this lab").
    */
   nightlyRunEnv(workIds: readonly string[], portalUrl: string): Record<string, string> | undefined {
     const now = this.now();
     const n = this.nights().find((x) => x.workId && workIds.includes(x.workId) && x.firedAt && now - Date.parse(x.firedAt) < 86_400_000);
     if (!n || !/^https?:\/\/[^\s]+$/.test(portalUrl)) return undefined;
-    if (this.runKey?.date !== n.date && (n.keyGivenAt || !this.mintRunKey(n.date))) return undefined;
+    if (this.runKey?.date !== n.date && !this.mintRunKey(n.date, !!n.keyGivenAt)) return undefined;
     if (!n.keyGivenAt) {
       n.keyGivenAt = iso(now);
       this.changed();
@@ -1571,6 +1578,8 @@ export class IntakeManager {
       const closed = w && !isOpen(w) && now - Date.parse(w.updatedAt) > NIGHTLY_CLOSED_GRACE_MS;
       const stale = x.firedAt && now - Date.parse(x.firedAt) > 20 * 3_600_000;
       if (!closed && !stale && w) continue;
+      // w6767: the line may sit in an earlier report of the request (a closing report sent after it left it out).
+      if (w && this.recoverReviewedThrough(x, w)) continue;
       x.status = 'missing';
       x.cause = !w ? 'its request is gone' : closed ? `its request ${w.id} ended (${w.status}) without a REVIEWED-THROUGH line` : `${w.id} has not reviewed anything 20 hours after the fire`;
       this.reviewAlarm(x, `The nightly merge review of ${x.date}${x.workId ? ` (${x.workId})` : ''}: ${x.cause}. The merges since ${x.since ? x.since.slice(0, 9) : 'the last review'} have no regression check yet.`);
@@ -1613,7 +1622,7 @@ export class IntakeManager {
    */
   onNightlyWorkerTurn(workIds: readonly string[], text: string): void {
     const x = this.reviews().find((r) => r.workId && workIds.includes(r.workId));
-    if (!x || !/NIGHTLY-JOB:|REVIEWED-THROUGH/.test(text)) return;
+    if (!x || (!/NIGHTLY-JOB:|REVIEWED-THROUGH/.test(text) && x.status !== 'running')) return;
     const { jobs, reviewedThrough } = parseNightlyJobs(text);
     const owner = this.d.identity.requester(unattributedPerson(this.d.cfg, 'nightly')) ?? this.d.identity.systemPayer();
     const filed: string[] = [];
@@ -1636,8 +1645,9 @@ export class IntakeManager {
         if (x.workId) this.d.orchestrators.noteIntake(x.workId, `nightly review: job "${cleanLine(j.title, 80)}" not filed: ${cleanLine((e as Error).message, 160)}`);
       }
     });
-    if (reviewedThrough) {
-      x.reviewedThrough = reviewedThrough;
+    const kept = reviewedThrough ?? (x.reviewedThrough ? undefined : this.keptReviewedThrough(x));
+    if (kept) {
+      x.reviewedThrough = kept;
       x.status = 'done';
       x.cause = undefined;
     }
@@ -1646,6 +1656,29 @@ export class IntakeManager {
     }
     for (const id of filed) this.record({ source: 'nightly-review', action: 'filed', title: this.d.store.work.get(id)?.title ?? id, workId: id, why: `the nightly merge review of ${x.date}` });
     this.changed();
+  }
+
+  /** w6767: the newest REVIEWED-THROUGH sha in a request's reports (Findings / outcome record) or its outcome. */
+  private keptReviewedThrough(x: NightlyReview): string | undefined {
+    const w = x.workId ? this.d.store.work.get(x.workId) : undefined;
+    if (!w) return undefined;
+    const texts = [...(w.findings ?? []).map((f) => f.text).reverse(), w.outcome ?? ''];
+    for (const t of texts) {
+      const sha = /REVIEWED-THROUGH/.test(t) ? parseNightlyJobs(t).reviewedThrough : undefined;
+      if (sha) return sha;
+    }
+    return undefined;
+  }
+
+  private recoverReviewedThrough(x: NightlyReview, _w: unknown): boolean {
+    const sha = this.keptReviewedThrough(x);
+    if (!sha) return false;
+    x.reviewedThrough = sha;
+    x.status = 'done';
+    x.cause = undefined;
+    if (x.workId) this.d.orchestrators.noteIntake(x.workId, `nightly review: reviewed through master ${sha.slice(0, 9)} (read from an earlier report)`);
+    this.changed();
+    return true;
   }
 
   private reviews(): NightlyReview[] {

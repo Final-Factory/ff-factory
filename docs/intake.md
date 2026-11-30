@@ -241,8 +241,8 @@ work is a desync, a crash or a hang is filed **urgent** by itself (`server/failu
   orchestrator (the message endpoint) with the question quoted; it records them on the request with `update_work`, in your
   turn, as it would if you had typed them; the card goes once it has. No new endpoint, no new power. The sidebar's
   "Needs you" list and the phone's bell count the decisions on you, one item each (`decisionsOn`, w1356; w1228 made them
-  one item, "6 requests wait on you", which opened the top of the tab): a click opens this tab scrolled to that request's
-  card, its Approve / Decline or answer box in view (`focusWait`, `WaitingTab`). The tab lists every such decision
+  one item, "6 requests wait on you", which opened the top of the tab): a click opens that card in the Waiting on you list
+  (w6825, "What people see"; before it, this tab scrolled to the card: `focusWait`, `WaitingTab`). The tab lists every such decision
   whatever the request is doing meanwhile: a worker mid-turn on a request makes its live state Working, which `workLive`
   checks first, so the first tab left out a question the sidebar counted (w1356, measured: 10 counted, 8 cards). The
   Dispatcher row opens this tab while any wait, and the Requests tab opens with a "Go through them" link. In the list,
@@ -718,7 +718,14 @@ merge, on master, in batches (`.github/workflows/master-batch.yml`, job `Master 
 breaks the suite is therefore found after it merged, and this watch (`server/masterBatch.ts`, `MasterBatchWatch`) hands it
 back to its request.
 
-- **The source.** Every 3 minutes the watch lists the workflow's newest 10 runs on master (`gh api
+- **Every branch on its own** (w6457). The game repo's `master-batch.yml` runs on a push to `pre-1.0` too since w6444
+  (FinalFactory PR #4425), so the watch reads each branch in `masterBatch.branches` (default `["master", "pre-1.0"]`,
+  config.json only) apart: a branch's first read records its runs without filing, "a later run passed" counts only that
+  branch's runs, and the one open hung note is per branch (identity key `master-batch:hung` for master,
+  `master-batch:hung:<branch>` for another). A red `pre-1.0` batch files `pre-1.0 batch red: ...` with its revert from
+  `origin/pre-1.0` and its PR into `pre-1.0`, its source carries `masterBatch.branch`, and the culprit's request is told
+  "broke pre-1.0's batch ... into pre-1.0". Master's requests carry no branch and read as before.
+- **The source.** Every 3 minutes the watch lists the workflow's newest 10 runs on each branch (`gh api
   repos/<repo>/actions/workflows/<workflow>/runs`, on the system payer's GitHub token: the portal's own login lacks
   "Actions: read", portal-on-ffbox-host.md D7). For each run that finished since it last looked it reads the job's log
   and takes the **last** `MASTER_BATCH_VERDICT {json}` line (`parseVerdict`: version 1; `verdict` red, green, flaky,
@@ -851,8 +858,10 @@ shouldn't assume silence means a successful (or failed) run." The Windows tasks 
   first. The night inherits them from the worker's start command in either mode (w1099). Like every `*_KEY` of a launch spec it is redacted from transcripts and logs (`secrets.ts` `SECRET_ENV`; the
   portal registers it too), and it never appears in a brief, a file on the machine or the Intake tab. The worker is found
   by its title (`w901: ...`) as well as by link, because its first process starts before the ledger links it. After a
-  portal restart a worker that already had the key gets none (the lab's running night keeps the valid one), and a night
-  whose worker never had it gets a fresh one. No person or ops worker handles the key, and no daemon update is needed:
+  portal restart (the key lives only in the portal's memory) a worker that already had the key gets an extra one,
+  `nightly-run.<time>`, beside it, so the night that holds the first keeps it valid; the next fire's key (`nightly-run`)
+  revokes every extra one. A night whose worker never had it gets a fresh one. (w6761: until 2026-11-28 such a worker got
+  none, so a worker FF Factory started again after a restart had no key and the night printed "NOT DELIVERED".) No person or ops worker handles the key, and no daemon update is needed:
   the daemons already pass a launch spec's environment on. A key in `~/.config/ffnightly/ffactory.json` on a lab still
   works for nights run by hand.
 - **Every night reports** (`POST /api/intake/nightly`): a green night too, with `status` passed, failed or broken, `counts`, a
@@ -997,6 +1006,25 @@ Ben's goal (2026-09-29) is that the ledger shows all dev work. Besides people's 
   - **Every item shows its request number, on a phone too** (w2143). A row's number has a column of its own above its age
     (it used to end the one-line state, which a phone cut off); a waiting card names it in its info line, linked to the
     request (`#/dispatcher/<id>`).
+- **Waiting on you** (w6825, layout B of report r228; Ben: "the intake more front and center in the experience instead of me
+  having to click dispatcher -> waiting on input"): everything a person can act on, as one list in one order
+  (`shared/waiting.ts` `onYou`, worked out once per state by `OnYouProvider` in `web/src/attention.tsx`): permission
+  prompts, then standing agents' requests for a worker, then requests that hold up a worker, then the rest, oldest first
+  inside each. Your orchestrator's own questions and a worker's declared `[needs you]` wait are in it; `[for you]` messages
+  are not (they stay in the bubble over the reply box).
+  - **Where it shows.** On a window 1280 px or wider the orchestrator page's right panel is the list, with no click
+    (`WaitingPanel`); another page (Dispatcher, a computer, an agent) takes the panel and its Close returns to the list.
+    Between 861 and 1279 px a "N waiting on you" button in the chat's header opens it as a page (`#/waiting`); on a phone
+    the bell does, full screen.
+  - **One open card.** Permission prompts sit on top in full. Every other item is a folded row (its question in two lines,
+    what it is, how long it has waited, a "A worker waits" chip), with no answer buttons on it: a mis-click would be sent
+    as the person's message. One card is open in full, the same card the tab shows; answering it leaves a one-line receipt
+    ("You answered: ...", kept 15 minutes) and opens the next. A click sends exactly what the same click on the tab sends
+    (`e2e/waitingPanel.spec.ts`).
+  - **One count.** The panel's header, the sidebar's Needs you block (the list's first four rows, then "N more"), the
+    Waiting on input tab's "Waiting on you" section, the phone's bell, the header button and the browser title ("(N)
+    FF Factory") all read the same list. The tab stays the view of everyone's waits; the panel links to it and lists waits
+    on someone else in a line (rows when nothing waits on you).
 - **`list_work`**: `source: intake | discord | ffbox | people`, `status: needs_human`; one request shows its source,
   triage, approval, design question and delivery.
 - **The heartbeat**: an Intake line with what needs a human, design questions for that person, FFBox branches to
@@ -1042,7 +1070,7 @@ setting under the same guard as `intake.ffbox`, and it applies at once, with no 
   "lookbackDays": 14
 },
 "providers": { "ffbox": { "enabled": false, "sendWork": false, "devRequests": { "enabled": true, "perHour": 20, "maxFiles": 10, "maxRequestMB": 500 } } },
-"masterBatch": { "enabled": true, "autoApprove": { "enabled": true, "maxPerDay": 10 }, "repo": "Final-Factory/FinalFactory", "workflow": "master-batch.yml" }
+"masterBatch": { "enabled": true, "autoApprove": { "enabled": true, "maxPerDay": 10 }, "repo": "Final-Factory/FinalFactory", "workflow": "master-batch.yml", "branches": ["master", "pre-1.0"] }
 "ffuPostMerge": { "enabled": true, "repo": "Final-Factory/ffu", "workflow": "ci.yml" }
 ```
 

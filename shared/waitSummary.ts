@@ -132,7 +132,7 @@ export function intakeWhat(w: Pick<WorkItem, 'title' | 'source'>): string | unde
       return 'The nightly review of what merged into master.';
     case 'master-batch':
       if (s.masterBatch?.kind === 'gate-miss') return `The daily merge-gate tuning of ${s.masterBatch.tip}: tests the master batch caught that the merge gate missed.`;
-      return `A red test batch on master${s.masterBatch?.pr ? `, blamed on pull request #${s.masterBatch.pr}` : ''}.`;
+      return `A red test batch on ${s.masterBatch?.branch ?? 'master'}${s.masterBatch?.pr ? `, blamed on pull request #${s.masterBatch.pr}` : ''}.`;
     case 'harness-route':
       return 'A route for workers that FF Factory filed itself: a worker said no other route does a shell command it needed (w5914).';
   }
@@ -281,7 +281,9 @@ export function waitSummary(item: { w: WorkItem; live: WorkLive; ask: WaitingAsk
       ? 'its worker resumes with your answer within a minute'
       : 'its worker resumes with your answer at the next free sandbox'
     : 'the dispatcher reads your answer and decides what happens to the request';
-  const after = r?.after ? r.after : `Your answer goes to your orchestrator, which records it on the request; ${resumes}.`;
+  // w6925: of several open questions, each its own card, the worker waits for the last one's answer.
+  const waits = asks.length > 1 ? (worker ? `its worker resumes once all ${asks.length} of its open questions are answered, each on its own card` : `the dispatcher decides once all ${asks.length} of its open questions are answered, each on its own card`) : resumes;
+  const after = r?.after ? r.after : `Your answer goes to your orchestrator, which records it on the request; ${waits}.`;
   return {
     kind: 'question',
     what,
@@ -327,8 +329,43 @@ export function asksAnsweredBy(asks: readonly Ask[], note: string): number[] {
   return asks.flatMap((a, i) => (a.options.some((o) => askWords(o.label).length >= 8 && words.includes(` ${askWords(o.label)} `)) ? [i] : []));
 }
 
+/**
+ * Which of [needs you] record `r`'s open questions a note answers (w6925): the one its card named (`question`, 1-based:
+ * update_work answers_question), none when that one is already answered, else those whose answers it quotes
+ * (asksAnsweredBy), else all of them (a note that quotes none, a short "Yes", answers the whole wait as before). `left` is
+ * what stays open after it: the request still waits on its person while any is.
+ */
+export function asksANoteAnswers(r: { asks?: Ask[]; answeredAsks?: number[] }, note: string, question?: number): { hit: number[]; open: number[]; left: number[] } {
+  const asks = r.asks ?? [];
+  const open = asks.map((_, i) => i).filter((i) => !(r.answeredAsks ?? []).includes(i));
+  const named = question !== undefined && question >= 1 && question <= asks.length ? question - 1 : undefined;
+  const quoted = asksAnsweredBy(asks, note).filter((i) => open.includes(i));
+  const hit = named !== undefined ? (open.includes(named) ? [named] : []) : quoted.length ? quoted : open;
+  return { hit, open, left: open.filter((i) => !hit.includes(i)) };
+}
+
 /** The questions of a [needs you] record still open: those no note answered yet (w1868, answeredAsks). */
 export const openAsksOf = (r: { asks?: Ask[]; answeredAsks?: number[] }) => (r.asks ?? []).filter((_, i) => !(r.answeredAsks ?? []).includes(i));
+
+/**
+ * Whether question card `ask` asks what [needs you] record `r` still asks (w6813): one of its open questions, or its one
+ * question when it has no list. The orchestrator is told to ask a [needs you] with ask_person (needsYou.ts), so its card and
+ * the record are one question: the page shows it once, and an answer to either closes both.
+ */
+export function asksWhatItAsks(ask: Pick<Ask, 'question'> & { options?: readonly { label: string }[] }, r: { question: string; asks?: Ask[]; answeredAsks?: number[] }): boolean {
+  return openAsksOf(r).some((q) => sameAsk(ask, q)) || (!r.asks?.length && sameWords(ask.question, r.question));
+}
+
+/**
+ * Whether a person's reply to question card `ask` only asks back (w6813): its words end in a question mark and quote none of
+ * its answers. Such a reply leaves the card open. lothsahn's "What do you mean? The planets and stars and camps and stuff
+ * should not be moving. How is there nothing that doesn't move?" closed w6778's card #152055 at 17:29, and "Can check run on
+ * any other machines?" closed #150635 at 14:00, while the orchestrator told him both stayed open; neither was asked again.
+ */
+export function onlyAsksBack(words: string, ask: Pick<Ask, 'options'>): boolean {
+  const said = splitMedia(words).text.trim();
+  return /\?["')\]]*$/.test(said) && !asksAnsweredBy([{ question: '', options: ask.options } as Ask], said).length && !ask.options.some((o) => askWords(o.label) && askWords(said) === askWords(o.label));
+}
 
 /** How long ago, in words ("5 min", "3 h", "2 days"). */
 export function waitedFor(since: string, now: number): string {

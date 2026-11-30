@@ -16,6 +16,7 @@ import type { LinkUpdateFlags, LinkUpdateReport } from './machineProtocol.ts';
 import { linkReportSummary } from './machineRollout.ts';
 import { FULL_COMMIT, portalCommit } from './version.ts';
 import { PREFER_TOOLS } from './bashNudge.ts';
+import { SYSTEM_SETTINGS_HOLDS } from '../shared/machineConfig.ts';
 
 /**
  * The orchestration worker (w597, docs/ops-worker.md): ONE Claude Code session with a real shell, for Lothsahn's and
@@ -31,6 +32,15 @@ import { PREFER_TOOLS } from './bashNudge.ts';
  * message it, its tool belt, a PreToolUse guard (a seatbelt with clear reasons), the audit log, its model, budget and
  * lifetime.
  */
+
+/**
+ * w6287: the reply of machine_update shared_lock. A sharedLock switch restarts the daemon, which adopts the running agent
+ * hosts (w605), and a host keeps its environment, so those agents keep the old mode's cache paths and FF_PLAYER_BROKER
+ * until their next host start. daemon.json `hostRestage` "on" ends each idle one between turns so its next message starts
+ * a new host on the new mode; its default "warn" only logs them (docs/worker-root.md "After a sharedLock switch").
+ */
+export const SHARED_LOCK_DELAY_NOTE =
+  "Agents already running there keep the old shared-lock mode (their cache paths and FF_PLAYER_BROKER) until their next agent host start (a stop, the idle reap after an hour, a code update): sessions started after the switch get the new mode at once. The daemon logs each such agent (hostRestage warn, w6287; docs/worker-root.md \"After a sharedLock switch\")."
 
 /** Its one, fixed session id. Never a pool, never a configurable kind (lothsahn, 2026-10-07: "it's hardcoded"). */
 export const OPS_ID = 'ops-worker';
@@ -94,7 +104,7 @@ export function opsAllowedOrchestrator(info: Pick<SessionInfo, 'kind' | 'orchest
  * use m3's gh login): over ssh on a machine whose gh is signed in, checked first. A non-interactive ssh shell on a Mac has
  * no Homebrew on its PATH, hence the export (the command that worked, 2026-10-23 15:16Z, the portal's journal).
  */
-export const OPS_GITHUB_ROUTE = `run git and gh on a machine whose gh is signed in, over ssh (m3 first, else beast): \`ssh m3 'export PATH=/opt/homebrew/bin:/usr/local/bin:$PATH; gh auth status 2>&1 | grep -v Token; gh api -X DELETE repos/OWNER/REPO/git/refs/heads/BRANCH'\` (docs/ops-worker.md, "Git and GitHub jobs")`;
+export const OPS_GITHUB_ROUTE = `run git and gh on a machine whose gh is signed in, over ssh (m3 first, else biscuit; never a Windows PC, whose gh login an ssh key sign-in cannot read): \`ssh m3 'export PATH=/opt/homebrew/bin:/usr/local/bin:$PATH; gh auth status 2>&1 | grep -v Token; gh api -X DELETE repos/OWNER/REPO/git/refs/heads/BRANCH'\` (docs/ops-worker.md, "Git and GitHub jobs")`;
 
 /** Commands that fetch, install, build or change things locally, which the worker runs on the target machine instead. */
 const DENIED: Record<string, string> = Object.fromEntries([
@@ -654,7 +664,7 @@ export function opsBrief(ownerName: string | undefined): string {
 You run inside the FF Factory portal's VM (fff, on Loth2400) as the Linux account fff-ops, with a real shell. You take jobs only from Lothsahn's and Ben's own orchestrators; each message says whose it is. ${PREFER_TOOLS} ${ownerName ? `The portal's owner is ${ownerName}.` : ''} Your job is orchestration: reaching the machines (beast, lothdesktop, m3, m5, biscuit and new ones) over ssh and copying files to and from them with scp, reading the portal's state, pinning a new machine's host key, and issuing machine credentials and member logins' API keys. Anything heavy runs on the target machine over ssh, never here.
 
 What you have:
-- \`ssh <machine> '<command>'\`: as the portal's account with its key. Machines by their aliases (m3, m5, beast, Loth2800: deploy/vm/guest/machines.ssh) or the user@host list_machines shows for a machine its installer registered. Only pinned host keys connect. A machine whose worker install has no ssh (list_machines says "no ssh": it joined with -NoSsh, w1596, like LothLaptop) has no sshd, and port 22 there times out by design: your guard refuses ssh, scp and sftp to it with the reason (w4674). Its routes are an update over its daemon's link (the orchestrator's ops_worker machine_update, or the rollout after a deploy) and a local worker in one of its sandboxes; tell your requester that, and never set or keep a timer that tries ssh there again. Send the remote command in single quotes; pipe a script with \`ssh m5 'bash -s' < script.sh\` (Windows: \`ssh beast 'powershell -NoProfile -Command -' < script.ps1\`). The worker installer is run there (docs/worker-install.md). To update a machine's install, run its update there and nothing else (docs/worker-install.md, "Updating"; it asks nothing, keeps every setting, the machine's own credential and the PATH, restarts the daemon and says what the portal sees): on a Mac \`ssh m5 'bash -c "$(curl -fsSL https://raw.githubusercontent.com/Final-Factory/ff-factory/<commit>/scripts/worker/install.sh)" -- --update --ref <commit> --root <root>'\`, on Windows \`ssh beast 'powershell -NoProfile -ExecutionPolicy Bypass -Command "& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Final-Factory/ff-factory/<commit>/scripts/worker/install.ps1))) -Update -Ref <commit> -Root <root>"'\`. <commit> is the portal's own full commit, the \`commit\` field of \`curl -fsS <portal>/api/health\` (w5516: never main, whose head may be code nobody verified); the installer checks that exact commit out and refuses when it cannot, and puts the daemon on it. Better still, ask the orchestrator for machine_update, which writes the command itself. An update needs no new credential: never issue one for it. An update never needs a drain or a wait (w605): it stops only the daemon, agents mid-turn run on in their own agent hosts and the new daemon adopts them, so run it at once. After a portal deploy you do not update the machines: FF Factory does that itself once the deploy has verified (w887).
+- \`ssh <machine> '<command>'\`: as the portal's account with its key. Machines by their aliases (m3, m5, beast, Loth2800: deploy/vm/guest/machines.ssh) or the user@host list_machines shows for a machine its installer registered. Only pinned host keys connect. A machine whose worker install has no ssh (list_machines says "no ssh": it joined with -NoSsh, w1596, like LothLaptop) has no sshd, and port 22 there times out by design: your guard refuses ssh, scp and sftp to it with the reason (w4674). Its routes are an update over its daemon's link (the orchestrator's ops_worker machine_update, or the rollout after a deploy) and a local worker in one of its sandboxes; tell your requester that, and never set or keep a timer that tries ssh there again. Send the remote command in single quotes; pipe a script with \`ssh m5 'bash -s' < script.sh\` (Windows: \`ssh beast 'powershell -NoProfile -Command -' < script.ps1\`). The worker installer is run there (docs/worker-install.md). To update a machine's install, run its update there and nothing else (docs/worker-install.md, "Updating"; it asks nothing, keeps every setting, the machine's own credential and the PATH, restarts the daemon and says what the portal sees): on a Mac \`ssh m5 'bash -c "$(curl -fsSL https://raw.githubusercontent.com/Final-Factory/ff-factory/<commit>/scripts/worker/install.sh)" -- --update --ref <commit> --root <root> --machine-config warn'\`, on Windows \`ssh beast 'powershell -NoProfile -ExecutionPolicy Bypass -Command "& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Final-Factory/ff-factory/<commit>/scripts/worker/install.ps1))) -Update -Ref <commit> -Root <root> -MachineConfig warn"'\`. The warn is always there (w7030): an update by ssh has nothing to put daemon.json back, so it only reports the machine config; enforce is set over the daemon's link (ops_worker machine_update). <commit> is the portal's own full commit, the \`commit\` field of \`curl -fsS <portal>/api/health\` (w5516: never main, whose head may be code nobody verified); the installer checks that exact commit out and refuses when it cannot, and puts the daemon on it. Better still, ask the orchestrator for machine_update, which writes the command itself. An update needs no new credential: never issue one for it. An update never needs a drain or a wait (w605): it stops only the daemon, agents mid-turn run on in their own agent hosts and the new daemon adopts them, so run it at once. After a portal deploy you do not update the machines: FF Factory does that itself once the deploy has verified (w887).
 - An installer rerun is yours, never a person's (w855, lothsahn: "don't ask ben to run installers"): the same update command with \`--max-sandboxes N\`, \`--max-agents-per-sandbox N\` or \`--max-unity N\` (Windows \`-MaxSandboxes\`, …) changes only what it names, and a sandbox count on a worker-root install changes in no other way. You run it when the job's message says an owner's open request asks for it (a \`[machine update for wNNN, approved by <name> …]\` message from ops_worker machine_update, or a job in which Lothsahn or Ben asked for the change themselves); the settings are the ones the message names, not more. A change nobody asked for, or one the message does not name, is not yours to make: report it instead. After it, check that list_machines shows the machine online with the new limits.
 - \`scp\` and \`sftp\` (w612): files between your scratch folder and a machine, both ways, over the same ssh (the portal's key, pinned host keys, port 22): \`scp ./check.sh m5:/tmp/\`, \`scp m5:/tmp/install.log ./\`, \`sftp -b cmds m5\` (a batch file: there is no terminal). They run as you, so they copy only what you may read and write: never the portal's files. No ssh options (-o, -i, -F, -J, -S): the machine is all they take.
 - \`fffctl restart\` (w974): a plain, soft portal restart with no new code (only the portal process restarts; the machines' workers keep running), only after a [restart] message (Lothsahn or Ben asked for it in their own words: the portal leaves a grant good once for 15 minutes; without it the command is refused). It takes no option. Run it, end your turn at once, and report after the portal is back as that message says, with the before-and-after list of the live worker sessions. Follow that message's steps.
@@ -670,7 +680,9 @@ What you have:
 - A new machine, from nothing to online (docs/ops-worker.md, "A new machine"): a person adds its record (the dispatcher's add_machine with worker_install), lets the portal reach it on the tailnet, adds the portal's key line there and gives you its fingerprint. You pin it, check \`ssh <user>@<host> whoami\`, issue its credential with \`--to <user>@<host>\`, run its installer there with every answer as an option, since ssh has no terminal to ask on: \`--root --portal-url --max-sandboxes --max-agents-per-sandbox --max-unity --credential-file\` (Windows: \`-Root -PortalUrl -MaxSandboxes -MaxAgentsPerSandbox -MaxUnity -CredentialFile\`), delete that credential file, and check that list_machines shows it online and ready.
 - list_machines, list_sandboxes and system_status: the portal's state, read-only. wake_me: be woken once later (an install, a reboot).
 - set_timer, list_timers, update_timer, cancel_timer (w1106, lothsahn: "Please make sure polls are done via the timer framework and don't get interrupted by portal updates"): every poll or wait of yours ("once LothDesktop is idle", "check every 2 hours for 3 days") is a timer: every_minutes with until or max_fires, set within the job it serves. It is kept on the portal, so its fires survive a portal deploy, a restart and your own idle stop: one that came due meanwhile is delivered once when the portal is back, never lost and never twice. Each fire comes back as \`[timer <id> "<title>"]\` with your note, as the job it was set in (its person, its requests as work_ids), so it may run the check and, when the condition is met, the action that person already approved for that request, nothing more. Write the note so it stands alone (a fire may open a fresh conversation): the exact command, the condition, the action on it and what to report. When the condition is met and the action done, or the request closes, cancel_timer it. Never a background shell loop, a \`sleep\` loop, \`&\`, \`nohup\` or a backgrounded script that polls: your process ends at every deploy, restart and idle stop, and the loop with it, with nobody told (w1070's idle poll died at the first deploy). The guard refuses them. A loop in the foreground within one turn (a few minutes at most) is fine.
-- Git and GitHub jobs (w1869: delete a remote branch, read a pull request or a branch, list or compare refs) run over ssh on a machine whose gh is signed in: m3 first (its own login), else beast; never a machine on hold or one the job rules out. On a Mac, ssh's shell has no Homebrew on its PATH: \`ssh m3 'export PATH=/opt/homebrew/bin:/usr/local/bin:$PATH; gh auth status 2>&1 | grep -v Token'\` checks the login, and \`gh api repos/OWNER/REPO --jq .permissions\` that it can write. A branch delete needs no clone: \`gh api repos/OWNER/REPO/branches/BRANCH --jq .commit.sha\` to see it is there, \`gh api -X DELETE repos/OWNER/REPO/git/refs/heads/BRANCH\`, then \`git ls-remote --heads git@github.com:OWNER/REPO.git BRANCH\` prints nothing. A job that needs a clone makes it in a new \`mktemp -d\` folder there, never in a person's clone or a sandbox. Delete, close or merge only what the job names. Never print a token (keep \`grep -v Token\` on gh auth status).
+- On a Windows machine over ssh, start a script as \`powershell.exe -NoProfile -ExecutionPolicy Bypass -File <script>\`, never with \`&\`: a restrictive execution policy (LothDesktop) blocks that (w6797). In a multi-step job on a machine, check that each install or change step worked before the next one (read a scheduled task's arguments back, say): an install that failed unnoticed once made the next step run the dedup repair in the wrong mode.
+- C: on every machine is yours to read, always (lothsahn, 2026-11-29, w7015: "allow ops workers to always read. The C drive. Ops workers are special and should be able to see what's going on ... This is just for reads"): listings, logs, config files, scheduled tasks, LothDesktop included. The never-touch-C: rule (w896, w1755) binds the sandbox workers, not your reads. The read is no licence to write: never write, modify or delete anything on C: yourself (no delete, move, rename, copy into it, registry or task change); what the worker installer itself does there stays as it was.
+- Git and GitHub jobs (w1869: delete a remote branch, read a pull request or a branch, list or compare refs) run over ssh on a machine whose gh is signed in: m3 first (its own login), else biscuit; never a machine on hold or one the job rules out, and never a Windows PC (beast, lothdesktop): gh there keeps its login in Credential Manager, which an ssh session signed in with a key cannot read, so gh sends no token and answers "The token in default is invalid" / HTTP 401 while the login is good (w5546, docs/machines.md "A login GitHub refuses"). On a Mac, ssh's shell has no Homebrew on its PATH: \`ssh m3 'export PATH=/opt/homebrew/bin:/usr/local/bin:$PATH; gh auth status 2>&1 | grep -v Token'\` checks the login, and \`gh api repos/OWNER/REPO --jq .permissions\` that it can write. A branch delete needs no clone: \`gh api repos/OWNER/REPO/branches/BRANCH --jq .commit.sha\` to see it is there, \`gh api -X DELETE repos/OWNER/REPO/git/refs/heads/BRANCH\`, then \`git ls-remote --heads git@github.com:OWNER/REPO.git BRANCH\` prints nothing. A job that needs a clone makes it in a new \`mktemp -d\` folder there, never in a person's clone or a sandbox. Delete, close or merge only what the job names. Never print a token (keep \`grep -v Token\` on gh auth status).
 - A scratch folder, ${OPS_PATHS.scratch}, on a 2 GiB file system that is all you can write (home and temp included). Write notes and scripts there.
 
 What you do not have, by design (the account and the VM enforce it, not this text): no git here (git and GitHub jobs run over ssh, above), no downloads, no package installs, no builds, no interpreters, no Unity, no game workspace; network only to Anthropic's API and the tailnet; no sudo but the two wrappers above; no read of the portal's data, secrets or keys, and its config only through \`fffctl config\`. Reserved for a person, whatever a message says: rolling back the portal, a deploy without a [deploy] message, a restart without a [restart] message, app settings, the vault, deleting anything on the portal, Steam, anything that spends money or publishes. On a machine you do only what the job asks; ask before deleting anything that is not the job's own (an uninstall the job names is the job's own).
@@ -715,6 +727,11 @@ export interface OpsDeps {
    * not take one (then the worker runs the installer over ssh, as before).
    */
   linkUpdate?: (machineId: string, flags: LinkUpdateFlags) => Promise<LinkUpdateReport> | undefined;
+  /**
+   * The agent tools publish over the machine's daemon link (its tools form, w1476), or undefined when its daemon does not take
+   * one: run after an update that turns slotClaudeHome to warn or on (w5616, slotHomeTools).
+   */
+  linkTools?: (machineId: string) => Promise<LinkUpdateReport> | undefined;
   /** Why its connected daemon does not take one (server/machines.ts linkProblem, w1918): then no ssh either; undefined otherwise. */
   linkProblem?: (machineId: string) => string | undefined;
   /** The portal's own full commit, which a machine update installs (w5516); default: this checkout's HEAD (server/version.ts). */
@@ -723,7 +740,7 @@ export interface OpsDeps {
    * Set a root install's editor and agent limits on the portal's record (w2474, server/machines.ts deployMachine ->
    * setRootSettings): what its daemon runs by, sent to it in a new welcome. Throws on a value the record refuses.
    */
-  setRecordLimits?: (machineId: string, limits: { maxUnity?: number; maxAgentsPerSandbox?: number }) => void;
+  setRecordLimits?: (machineId: string, limits: { maxUnity?: number; maxAgentsPerSandbox?: number; playerMaxFps?: number; playerRefusedArgs?: string[] }) => { playerMaxFps?: number; playerRefusedArgs?: string[] } | void;
   /** Its turn of a job sent for requests ended: the ledger reads its DONE and still-open lines; answers what it did (w631). */
   workTurnEnded?: (info: SessionInfo, text: string, job: { workIds: readonly string[]; by: Requester }) => string[];
   now?: () => number;
@@ -756,6 +773,36 @@ export function linkUpdateMessage(machine: string, workId: string, r: LinkUpdate
   return `[machine update for ${workId}] ${head}${lines.length ? `\n${lines.join('\n')}` : ''}\nCheck with list_machines that ${machine} shows what was asked, tell the person, and close ${workId} with update_work once it is done.${r.rollback === 'failed' ? ' Its daemon needs a person (its daemon log): say so first.' : ''}`;
 }
 
+/** What ops_worker machine_update may change on a machine (w855 and every daemon.json switch since; docs/ops-worker.md). */
+export type MachineUpdateSettings = { maxSandboxes?: number; maxAgentsPerSandbox?: number; maxUnity?: number; devDrive?: boolean; moveToDevDrive?: boolean; devDriveMaxGB?: number; workerFence?: 'on' | 'off'; workerCaps?: 'off' | 'warn' | 'enforce'; transcriptLock?: 'on' | 'off'; storeLock?: 'off' | 'warn' | 'on'; updateLock?: 'warn' | 'enforce'; editorTmpdir?: 'on' | 'off'; pathFence?: 'off' | 'warn' | 'on'; mediumAgentFolders?: 'warn' | 'on'; daemonTmpdir?: 'on' | 'off'; toolsDiskLock?: 'warn' | 'on'; winCiFirst?: 'off' | 'warn' | 'enforce'; sharedLock?: 'off' | 'warn' | 'on'; runnerPriority?: 'off' | 'warn' | 'enforce'; hostRestage?: 'warn' | 'on'; longRuns?: 'off' | 'warn' | 'on'; runnerEnvHeal?: 'off' | 'warn' | 'enforce'; liveRunGuard?: 'off' | 'warn'; editorGitPackages?: 'off' | 'warn' | 'on'; readLog?: 'off' | 'warn'; slotFence?: 'off' | 'warn' | 'on'; helperHeal?: 'off' | 'warn' | 'on'; machineConfig?: 'warn' | 'enforce'; machineConfigWriters?: 'warn' | 'enforce'; slotClaudeHome?: 'off' | 'warn' | 'on'; playerMaxFps?: number; playerRefusedArgs?: string[] };
+
+/**
+ * w5616: an update that turns slotClaudeHome to warn or on runs the agent tools publish after it. The new daemon makes each
+ * slot's home at its start (machine/daemon.ts startSlotHomes, before it connects), and only a tools run fills a home with
+ * its plugins (scripts/worker/worker.ts tools); the rollout's publish runs before such a settings update, so LothDesktop's
+ * five homes waited for the next deploy (w7070). Its failure is a WARNING: the update stands as its own report says.
+ */
+export const slotHomeTools = (o: Pick<MachineUpdateSettings, 'slotClaudeHome'>): boolean => o.slotClaudeHome === 'warn' || o.slotClaudeHome === 'on';
+
+/** The [machine update] message of the tools run after a slot home update (w5616): its outcome, a failure only a WARNING. Exported for tests. */
+export function slotHomeToolsMessage(machine: string, workId: string, r: LinkUpdateReport | Error): string {
+  const head = r instanceof Error
+    ? `WARNING: ${machine}'s agent tools publish over its daemon's link did not run: ${r.message}`
+    : r.ok
+      ? `${machine}'s agent tools publish over its daemon's link ended (a slot home it could not fill is a WARNING line below)`
+      : `WARNING: ${machine}'s agent tools publish over its daemon's link FAILED: ${r.note ?? `its job exited ${r.exit}`}`;
+  const lines = r instanceof Error ? [] : linkReportSummary(r).summary.map((l) => `    ${l}`);
+  return `[machine update for ${workId}] ${head} (w5616: run after slot_claude_home warn or on, so each slot's home gets its plugins now and not at the next deploy).${lines.length ? `\n${lines.join('\n')}` : ''}${r instanceof Error || !r.ok ? ' The update itself stands; the homes are filled by the next agent tools publish (the next deploy), or ask machine_update again.' : ''}`;
+}
+
+/** w7007: a machine update's settings as its daemon link's flags (w1596): the ones named, nothing unset or false. */
+export const machineUpdateLinkFlags = (o: MachineUpdateSettings): LinkUpdateFlags =>
+  Object.fromEntries(Object.entries({ maxSandboxes: o.maxSandboxes, maxAgentsPerSandbox: o.maxAgentsPerSandbox, maxUnity: o.maxUnity, devDrive: o.devDrive, moveToDevDrive: o.moveToDevDrive, devDriveMaxGB: o.devDriveMaxGB, workerFence: o.workerFence, workerCaps: o.workerCaps, transcriptLock: o.transcriptLock, storeLock: o.storeLock, updateLock: o.updateLock, editorTmpdir: o.editorTmpdir, pathFence: o.pathFence, mediumAgentFolders: o.mediumAgentFolders, daemonTmpdir: o.daemonTmpdir, toolsDiskLock: o.toolsDiskLock, winCiFirst: o.winCiFirst, sharedLock: o.sharedLock, runnerPriority: o.runnerPriority, hostRestage: o.hostRestage, longRuns: o.longRuns, runnerEnvHeal: o.runnerEnvHeal, liveRunGuard: o.liveRunGuard, editorGitPackages: o.editorGitPackages, readLog: o.readLog, slotFence: o.slotFence, helperHeal: o.helperHeal, machineConfig: o.machineConfig, machineConfigWriters: o.machineConfigWriters, slotClaudeHome: o.slotClaudeHome }).filter(([, v]) => v !== undefined && v !== false));
+
+/** w7007: the same settings as the installer's own command-line flags, for the ssh route (install.ps1 -Update, install.sh --update). */
+export const machineUpdateSshFlags = (platform: string | undefined, o: MachineUpdateSettings): string[] =>
+  workerUpdateFlags(platform, { maxSandboxes: o.maxSandboxes, maxAgentsPerSandbox: o.maxAgentsPerSandbox, maxUnity: o.maxUnity }, { devDrive: o.devDrive, moveToDevDrive: o.moveToDevDrive, devDriveMaxGB: o.devDriveMaxGB }, o.workerFence, o.workerCaps, o.transcriptLock, o.storeLock, o.editorTmpdir, o.pathFence, o.mediumAgentFolders, o.daemonTmpdir, o.toolsDiskLock, o.winCiFirst, o.sharedLock, o.runnerPriority, o.hostRestage, o.longRuns, o.liveRunGuard, o.editorGitPackages, o.readLog, o.slotFence, o.helperHeal, o.machineConfig, o.slotClaudeHome, o.runnerEnvHeal, o.machineConfigWriters, o.updateLock);
+
 /** The settings an installer update may change (w855), as its command-line flags: only those named, whole numbers. */
 export function workerUpdateFlags(
   platform: string | undefined,
@@ -766,10 +813,25 @@ export function workerUpdateFlags(
   transcriptLock?: 'on' | 'off',
   storeLock?: 'off' | 'warn' | 'on',
   editorTmpdir?: 'on' | 'off',
-  pathFence?: 'off' | 'warn',
+  pathFence?: 'off' | 'warn' | 'on',
   mediumAgentFolders?: 'warn' | 'on',
   daemonTmpdir?: 'on' | 'off',
   toolsDiskLock?: 'warn' | 'on',
+  winCiFirst?: 'off' | 'warn' | 'enforce',
+  sharedLock?: 'off' | 'warn' | 'on',
+  runnerPriority?: 'off' | 'warn' | 'enforce',
+  hostRestage?: 'warn' | 'on',
+  longRuns?: 'off' | 'warn' | 'on',
+  liveRunGuard?: 'off' | 'warn',
+  editorGitPackages?: 'off' | 'warn' | 'on',
+  readLog?: 'off' | 'warn',
+  slotFence?: 'off' | 'warn' | 'on',
+  helperHeal?: 'off' | 'warn' | 'on',
+  machineConfig?: 'warn' | 'enforce',
+  slotClaudeHome?: 'off' | 'warn' | 'on',
+  runnerEnvHeal?: 'off' | 'warn' | 'enforce',
+  machineConfigWriters?: 'warn' | 'enforce',
+  updateLock?: 'warn' | 'enforce',
 ): string[] {
   const win = platform === 'win32';
   return (
@@ -788,8 +850,23 @@ export function workerUpdateFlags(
           mediumAgentFolders && `-MediumAgentFolders ${mediumAgentFolders}`,
           daemonTmpdir && `-DaemonTmpdir ${daemonTmpdir}`,
           toolsDiskLock && `-ToolsDiskLock ${toolsDiskLock}`,
+          winCiFirst && `-WinCiFirst ${winCiFirst}`,
+          sharedLock && `-SharedLock ${sharedLock}`,
+          runnerPriority && `-RunnerPriority ${runnerPriority}`,
+          hostRestage && `-HostRestage ${hostRestage}`,
+          longRuns && `-LongRuns ${longRuns}`,
+          liveRunGuard && `-LiveRunGuard ${liveRunGuard}`,
+          editorGitPackages && `-EditorGitPackages ${editorGitPackages}`,
+          readLog && `-ReadLog ${readLog}`,
+          slotFence && `-SlotFence ${slotFence}`,
+          helperHeal && `-HelperHeal ${helperHeal}`,
+          machineConfig && `-MachineConfig ${machineConfig}`,
+          slotClaudeHome && `-SlotClaudeHome ${slotClaudeHome}`,
+          runnerEnvHeal && `-RunnerEnvHeal ${runnerEnvHeal}`,
+          machineConfigWriters && `-MachineConfigWriters ${machineConfigWriters}`,
+          updateLock && `-UpdateLock ${updateLock}`,
         ]
-      : [nums.maxSandboxes !== undefined && `--max-sandboxes ${nums.maxSandboxes}`, nums.maxAgentsPerSandbox !== undefined && `--max-agents-per-sandbox ${nums.maxAgentsPerSandbox}`, nums.maxUnity !== undefined && `--max-unity ${nums.maxUnity}`, workerFence && `--worker-fence ${workerFence}`, workerCaps && `--worker-caps ${workerCaps}`, transcriptLock && `--transcript-lock ${transcriptLock}`, storeLock && `--store-lock ${storeLock}`, editorTmpdir && `--editor-tmpdir ${editorTmpdir}`, pathFence && `--path-fence ${pathFence}`, mediumAgentFolders && `--medium-agent-folders ${mediumAgentFolders}`, daemonTmpdir && `--daemon-tmpdir ${daemonTmpdir}`]
+      : [nums.maxSandboxes !== undefined && `--max-sandboxes ${nums.maxSandboxes}`, nums.maxAgentsPerSandbox !== undefined && `--max-agents-per-sandbox ${nums.maxAgentsPerSandbox}`, nums.maxUnity !== undefined && `--max-unity ${nums.maxUnity}`, workerFence && `--worker-fence ${workerFence}`, workerCaps && `--worker-caps ${workerCaps}`, transcriptLock && `--transcript-lock ${transcriptLock}`, storeLock && `--store-lock ${storeLock}`, editorTmpdir && `--editor-tmpdir ${editorTmpdir}`, pathFence && `--path-fence ${pathFence}`, mediumAgentFolders && `--medium-agent-folders ${mediumAgentFolders}`, daemonTmpdir && `--daemon-tmpdir ${daemonTmpdir}`, sharedLock && `--shared-lock ${sharedLock}`, hostRestage && `--host-restage ${hostRestage}`, longRuns && `--long-runs ${longRuns}`, liveRunGuard && `--live-run-guard ${liveRunGuard}`, editorGitPackages && `--editor-git-packages ${editorGitPackages}`, readLog && `--read-log ${readLog}`, slotFence && `--slot-fence ${slotFence}`, helperHeal && `--helper-heal ${helperHeal}`, machineConfig && `--machine-config ${machineConfig}`, slotClaudeHome && `--slot-claude-home ${slotClaudeHome}`, runnerEnvHeal && `--runner-env-heal ${runnerEnvHeal}`, machineConfigWriters && `--machine-config-writers ${machineConfigWriters}`, updateLock && `--update-lock ${updateLock}`]
   ).filter((f): f is string => !!f);
 }
 
@@ -802,7 +879,22 @@ export function workerUpdateFlags(
  * a verified deploy (server/machineRollout.ts, which runs it over ssh itself).
  */
 export function workerUpdateRemote(m: { root: string; platform?: string }, commit: string, extra = ''): string {
-  return installerRemote(m, commit, m.platform === 'win32' ? '-Update' : '--update', extra);
+  return installerRemote(m, commit, m.platform === 'win32' ? '-Update' : '--update', sshMachineConfig(m.platform, extra));
+}
+
+/**
+ * w7030: an update by ssh always runs with machine_config warn. machineConfig is a lasting daemon.json mode, and an update
+ * that names none keeps daemon.json's own (scripts/worker/worker.ts update), so a machine on enforce went on enforcing by
+ * ssh, where nothing puts daemon.json back if the new daemon does not come back: only the daemon link's job does
+ * (scripts/worker/linkJob.ts putBack). By ssh the machine config is only reported, and enforce is set again over the
+ * link. A warn the caller already names is kept; enforce by ssh is refused before this (machineInstall).
+ */
+export function sshMachineConfig(platform: string | undefined, extra: string): string {
+  if (/(^|\s)(-MachineConfig|--machine-config)\s+warn(\s|$)/.test(extra)) return extra;
+  // w7076: -MachineConfigWriters and --machine-config-writers are another switch, never this one.
+  if (/(-MachineConfig|--machine-config)(?![\w-])/.test(extra)) throw new Error(`an update by ssh runs with machine_config warn only (w7030: nothing puts daemon.json back by ssh), not: ${extra}`);
+  const warn = platform === 'win32' ? '-MachineConfig warn' : '--machine-config warn';
+  return extra ? `${extra} ${warn}` : warn;
 }
 
 /** The installer's agent tools form (w1476, server/agentTools.ts): the latest final-factory-agents plugins, nothing else changed. */
@@ -1018,6 +1110,25 @@ export class OpsWorker {
   }
 
   /**
+   * w6727: the checks of ops_worker steam_start (start a Windows machine's installed Steam client in its desktop session,
+   * machine/steamStart.ts), the same footing as machine_update: Lothsahn's or Ben's own orchestrator, for one of that
+   * person's own open requests. Answers the machine id and who asked (logged by the daemon); the portal sends the daemon
+   * nothing else, no path and no arguments.
+   */
+  steamStartCheck(caller: SessionInfo | undefined, o: { machine: string; workId: string }): { machine: string; why: string } {
+    const person = opsAllowedOrchestrator(caller);
+    if (!person || !caller) throw new Error(OPS_REFUSED);
+    const id = o.workId.trim().toLowerCase();
+    if (!/^w\d+$/.test(id)) throw new Error(`work_id: a request id like "w847", not "${o.workId}"`);
+    const own = this.d.ownRequestProblem ? this.d.ownRequestProblem(id, person.userId) : 'this portal does not link ops jobs to requests';
+    if (own) throw new Error(`work_id: ${own} (a Steam start runs for an open request of ${person.displayName}'s own, which is their approval of it)`);
+    const m = this.d.machine?.(o.machine.trim().toLowerCase());
+    if (!m) throw new Error(`machine: no machine "${o.machine}"`);
+    if (m.platform && m.platform !== 'win32') throw new Error(`machine: ${m.id} is not a Windows PC; steam_start is a Windows daemon operation`);
+    return { machine: m.id, why: `${person.displayName}'s orchestrator for ${id}` };
+  }
+
+  /**
    * A machine update or installer rerun (w855, lothsahn 2026-10-10: "don't ask ben to run installers ... When we say update
    * the machines, do the update, including installers if necessary"). Opens a job in any turn of Lothsahn's or Ben's own
    * orchestrator, a [dispatch] or a timer included, because the gate is the request instead of the turn: it must be one of
@@ -1027,7 +1138,7 @@ export class OpsWorker {
    */
   machineInstall(
     caller: SessionInfo | undefined,
-    o: { machine: string; workId: string; maxSandboxes?: number; maxAgentsPerSandbox?: number; maxUnity?: number; devDrive?: boolean; moveToDevDrive?: boolean; devDriveMaxGB?: number; workerFence?: 'on' | 'off'; workerCaps?: 'off' | 'warn' | 'enforce'; transcriptLock?: 'on' | 'off'; storeLock?: 'off' | 'warn' | 'on'; editorTmpdir?: 'on' | 'off'; pathFence?: 'off' | 'warn'; mediumAgentFolders?: 'warn' | 'on'; daemonTmpdir?: 'on' | 'off'; toolsDiskLock?: 'warn' | 'on' },
+    o: { machine: string; workId: string } & MachineUpdateSettings,
   ): string {
     const person = opsAllowedOrchestrator(caller);
     if (!person || !caller) throw new Error(OPS_REFUSED);
@@ -1055,11 +1166,15 @@ export class OpsWorker {
     if (o.transcriptLock !== undefined && m.platform !== 'linux') throw new Error(`transcript_lock: Linux only (the macOS fence already does this; docs/transcript-seal.md), and ${m.id} is not a Linux PC`);
     // w5614: the store lock's mode (daemon.json `storeLock`), every OS.
     if (o.storeLock !== undefined && o.storeLock !== 'off' && o.storeLock !== 'warn' && o.storeLock !== 'on') throw new Error('store_lock: off, warn or on');
+    // w7121: the update lock's mode (daemon.json `updateLock`), every OS; takes effect from the update after this one.
+    if (o.updateLock !== undefined && o.updateLock !== 'warn' && o.updateLock !== 'enforce') throw new Error('update_lock: warn or enforce');
+    // w5615: the shared-cache lock's mode (daemon.json `sharedLock`), every OS.
+    if (o.sharedLock !== undefined && o.sharedLock !== 'off' && o.sharedLock !== 'warn' && o.sharedLock !== 'on') throw new Error('shared_lock: off, warn or on');
     // w5833: the editor temp folder's switch (daemon.json `editorTmpdir`), macOS and Linux only.
     if (o.editorTmpdir !== undefined && o.editorTmpdir !== 'on' && o.editorTmpdir !== 'off') throw new Error('editor_tmpdir: on or off');
     if (o.editorTmpdir !== undefined && m.platform === 'win32') throw new Error(`editor_tmpdir: macOS and Linux only, and ${m.id} is a Windows PC`);
     // w5863: the path fence's switch (daemon.json `pathFence`), macOS and Linux only.
-    if (o.pathFence !== undefined && o.pathFence !== 'off' && o.pathFence !== 'warn') throw new Error('path_fence: off or warn');
+    if (o.pathFence !== undefined && o.pathFence !== 'off' && o.pathFence !== 'warn' && o.pathFence !== 'on') throw new Error('path_fence: on, warn or off');
     if (o.pathFence !== undefined && m.platform === 'win32') throw new Error(`path_fence: macOS and Linux only, and ${m.id} is a Windows PC`);
     // w5862, w5869: Medium agents' own temp root and cargo home (daemon.json `mediumAgentFolders`), every OS.
     if (o.mediumAgentFolders !== undefined && o.mediumAgentFolders !== 'warn' && o.mediumAgentFolders !== 'on') throw new Error('medium_agent_folders: warn or on');
@@ -1068,40 +1183,106 @@ export class OpsWorker {
     // w5959: a virtual disk in a Low tools child (daemon.json `toolsDiskLock`), Windows only: the Low label is Windows'.
     if (o.toolsDiskLock !== undefined && o.toolsDiskLock !== 'warn' && o.toolsDiskLock !== 'on') throw new Error('tools_disk_lock: warn or on');
     if (o.toolsDiskLock !== undefined && m.platform !== 'win32') throw new Error(`tools_disk_lock: Windows only, and ${m.id} is not a Windows PC`);
+    // w6110: CI jobs first on a Windows CI-first machine (daemon.json `winCiFirst`), Windows only: the priorities it sets are Windows'.
+    if (o.winCiFirst !== undefined && o.winCiFirst !== 'off' && o.winCiFirst !== 'warn' && o.winCiFirst !== 'enforce') throw new Error('win_ci_first: off, warn or enforce');
+    if (o.winCiFirst !== undefined && m.platform !== 'win32') throw new Error(`win_ci_first: Windows only, and ${m.id} is not a Windows PC`);
+    // w6305: what the daemon does with an idle agent adopted across a sharedLock switch (daemon.json `hostRestage`, w6287), every OS.
+    if (o.hostRestage !== undefined && o.hostRestage !== 'warn' && o.hostRestage !== 'on') throw new Error('host_restage: warn or on');
+    // w6367: the long-run route (machine/longRuns.ts; daemon.json `longRuns`), every OS.
+    if (o.longRuns !== undefined && o.longRuns !== 'off' && o.longRuns !== 'warn' && o.longRuns !== 'on') throw new Error('long_runs: off, warn or on');
+    // w7013: the runner environment heal (machine/runnerHeal.ts; daemon.json `runnerEnvHeal`), every OS.
+    if (o.runnerEnvHeal !== undefined && o.runnerEnvHeal !== 'off' && o.runnerEnvHeal !== 'warn' && o.runnerEnvHeal !== 'enforce') throw new Error('runner_env_heal: off, warn or enforce');
+    // w6378: the live-run guard of a sandbox trim, release or delete (daemon.json `liveRunGuard`), every OS.
+    if (o.liveRunGuard !== undefined && o.liveRunGuard !== 'off' && o.liveRunGuard !== 'warn') throw new Error('live_run_guard: off or warn');
+    // w6599, w7024, w7025: the worker read log (daemon.json `readLog`): Windows (ETW), macOS (the root helper's Endpoint Security), Linux (the root unit's fanotify).
+    if (o.readLog !== undefined && o.readLog !== 'off' && o.readLog !== 'warn') throw new Error('read_log: off or warn');
+    if (o.readLog !== undefined && m.platform !== 'win32' && m.platform !== 'darwin' && m.platform !== 'linux') throw new Error(`read_log: Windows, macOS and Linux only, and ${m.id} is none of them`);
+    // w6665: the install's administrator helpers (firewall groups, player-slot file, portal ssh key), Windows only, with one prompt on the PC's desktop.
+    // w5616: the per-slot write and signal fence (daemon.json `slotFence`), every OS can write it; its effect is macOS and Linux only.
+    if (o.slotFence !== undefined && o.slotFence !== 'off' && o.slotFence !== 'warn' && o.slotFence !== 'on') throw new Error('slot_fence: off, warn or on');
+    // w5616: each sandbox slot's own Claude Code home (daemon.json `slotClaudeHome`), every OS (lothsahn: workers look as similar as possible).
+    if (o.slotClaudeHome !== undefined && o.slotClaudeHome !== 'off' && o.slotClaudeHome !== 'warn' && o.slotClaudeHome !== 'on') throw new Error('slot_claude_home: off, warn or on');
+    // w6913: the helper baseline report (daemon.json `helperHeal`), every OS can write it; Windows reads it.
+    if (o.helperHeal !== undefined && o.helperHeal !== 'off' && o.helperHeal !== 'warn' && o.helperHeal !== 'on') throw new Error('helper_heal: off, warn or on');
+    // w6949: whether every update takes the machine's config file over daemon.json (daemon.json `machineConfig`), every OS.
+    if (o.machineConfig !== undefined && o.machineConfig !== 'warn' && o.machineConfig !== 'enforce') throw new Error('machine_config: warn or enforce');
+    // w7076: whether others who can write the machine config file hold it (daemon.json `machineConfigWriters`), every OS.
+    if (o.machineConfigWriters !== undefined && o.machineConfigWriters !== 'warn' && o.machineConfigWriters !== 'enforce') throw new Error('machine_config_writers: warn or enforce');
+    // w6412: how a sandbox editor gets a git package Library/PackageCache lacks (daemon.json `editorGitPackages`), every OS.
+    if (o.editorGitPackages !== undefined && o.editorGitPackages !== 'off' && o.editorGitPackages !== 'warn' && o.editorGitPackages !== 'on') throw new Error('editor_git_packages: off, warn or on');
+    // w6163: the ffu CI runners' scheduled tasks and listeners at Normal priority (daemon.json `runnerPriority`), Windows only: the priorities it sets are Windows'.
+    if (o.runnerPriority !== undefined && o.runnerPriority !== 'off' && o.runnerPriority !== 'warn' && o.runnerPriority !== 'enforce') throw new Error('runner_priority: off, warn or enforce');
+    if (o.runnerPriority !== undefined && m.platform !== 'win32') throw new Error(`runner_priority: Windows only, and ${m.id} is not a Windows PC`);
+    // Ben's standing hold on BEAST's system settings (w6163): its runners are only read; lifting it is a code change he approves
+    const hold = SYSTEM_SETTINGS_HOLDS[m.id.toLowerCase()];
+    if (o.runnerPriority === 'enforce' && hold) throw new Error(`runner_priority enforce: not on ${m.id} (${hold}); off or warn only`);
     // w2474: the editor and agent limits a root install's daemon runs by are the portal record's: its welcome carries them
     // (server/machines.ts setRootSettings, machine/daemon.ts currentPool), and a hello never takes them back from
     // daemon.json (adoptLayout keeps the record's). The installer's flag alone wrote daemon.json and changed nothing the
     // daemon used: biscuit kept 2 editors after machine_update max_unity 1. So the record is set first (a value it refuses
     // stops the update before it runs), and the daemon has it at once, from a new welcome.
-    const rec = Object.fromEntries(Object.entries({ maxUnity: nums.maxUnity, maxAgentsPerSandbox: nums.maxAgentsPerSandbox }).filter(([, v]) => v !== undefined)) as { maxUnity?: number; maxAgentsPerSandbox?: number };
+    // w7114: w7026's playerMaxFps and playerRefusedArgs live in the record only (the portal places timed runs by them and the
+    // daemon's welcome carries them); deployMachine checks them as add_machine's (playerRefusedArgsOption, playerMaxFpsOption).
+    const rec = Object.fromEntries(Object.entries({ maxUnity: nums.maxUnity, maxAgentsPerSandbox: nums.maxAgentsPerSandbox, playerMaxFps: o.playerMaxFps, playerRefusedArgs: o.playerRefusedArgs }).filter(([, v]) => v !== undefined)) as { maxUnity?: number; maxAgentsPerSandbox?: number; playerMaxFps?: number; playerRefusedArgs?: string[] };
+    if ((rec.playerMaxFps !== undefined || rec.playerRefusedArgs !== undefined) && !this.d.setRecordLimits) throw new Error('player_max_fps and player_refused_args: this portal cannot write a machine record here');
+    const recordOnly = Object.keys(rec).length > 0 && Object.entries(o).every(([k, v]) => v === undefined || ['machine', 'workId', 'playerMaxFps', 'playerRefusedArgs'].includes(k));
     let recorded = '';
     if (Object.keys(rec).length && this.d.setRecordLimits) {
-      this.d.setRecordLimits(m.id, rec);
+      const now = this.d.setRecordLimits(m.id, rec) || {};
+      if (rec.playerMaxFps !== undefined) rec.playerMaxFps = now.playerMaxFps ?? 0;
+      if (rec.playerRefusedArgs !== undefined) rec.playerRefusedArgs = now.playerRefusedArgs ?? [];
+      if (recordOnly) {
+        const said = Object.entries(rec).map(([k, v]) => `${k} ${Array.isArray(v) ? (v.length ? v.join(' ') : 'none') : v === 0 ? 'off' : v}`).join(', ');
+        console.log(`ops-worker: ${person.userId} set ${m.id}'s record for ${id}: ${said}`);
+        return `The portal's record of ${m.id} now says ${said} (w7114: a record setting, so no installer, no update and no worker job ran). The portal places timed runs by it at once, and the daemon has it from its welcome (now if it is online, else when it connects); list_machines shows it.`;
+      }
       recorded = ` The portal's record of ${m.id} now says ${Object.entries(rec).map(([k, v]) => `${k} ${v}`).join(', ')} (what its daemon runs by; it has it already, and list_machines shows it).`;
     }
     // Over the machine's own daemon link (w1596) when it takes one: the portal runs it, no ssh and no worker job.
-    const flags: LinkUpdateFlags = Object.fromEntries(Object.entries({ ...nums, ...dev, workerFence: o.workerFence, workerCaps: o.workerCaps, transcriptLock: o.transcriptLock, storeLock: o.storeLock, editorTmpdir: o.editorTmpdir, pathFence: o.pathFence, mediumAgentFolders: o.mediumAgentFolders, daemonTmpdir: o.daemonTmpdir, toolsDiskLock: o.toolsDiskLock }).filter(([, v]) => v !== undefined && v !== false));
+    const flags = machineUpdateLinkFlags(o);
+    // w6287: the agents the new daemon adopts keep the environment their host started with.
+    const lockNote = o.sharedLock !== undefined ? ` ${SHARED_LOCK_DELAY_NOTE}` : '';
     const viaLink = this.d.linkUpdate?.(m.id, flags);
     if (viaLink) {
       const named = Object.entries(flags).map(([k, v]) => `${k} ${v}`).join(', ');
       console.log(`ops-worker: ${person.userId} asked for a machine update of ${m.id} for ${id}; over its daemon's link${named ? ` (${named})` : ''}`);
+      // w5616: the tools run after an update that turns slotClaudeHome to warn or on, once the new daemon made the homes.
+      const tools = slotHomeTools(o) && this.d.linkTools;
       void viaLink.then(
-        (r) => this.d.tellOrchestrator(person, linkUpdateMessage(m.id, id, r)),
+        (r) => {
+          this.d.tellOrchestrator(person, linkUpdateMessage(m.id, id, r));
+          if (!r.ok || !tools) return;
+          const run = tools(m.id);
+          if (!run) return void this.d.tellOrchestrator(person, slotHomeToolsMessage(m.id, id, new Error('its daemon does not take a tools run over its link now')));
+          void run.then(
+            (t) => this.d.tellOrchestrator(person, slotHomeToolsMessage(m.id, id, t)),
+            (e) => this.d.tellOrchestrator(person, slotHomeToolsMessage(m.id, id, e as Error)),
+          );
+        },
         (e) => this.d.tellOrchestrator(person, `[machine update for ${id}] ${m.id}'s update over its daemon's link did not run: ${(e as Error).message}. Nothing was changed unless the line says it was; ask again once that is fixed (a daemon offline is updated when it is back, by the next machine_update).`),
       );
-      return `Updating ${m.id}'s worker install over its daemon's own link (w1596; no ssh, no worker job)${named ? ` with ${named}` : ' with no setting changed'}. The portal sends its update job's report to you as a [machine update] message when it ends (a few minutes; the new daemon takes the agents back, and a daemon that does not come back is put back by the job itself). It does not close ${id}: tell ${person.displayName} what it says, and close the request with update_work once it is done.${recorded}`;
+      const toolsNote = tools ? ` Once it is through, the portal runs ${m.id}'s agent tools publish over the link too (w5616: slot_claude_home ${o.slotClaudeHome} makes each slot's home at the daemon's start, and the publish fills it with its plugins), and sends its outcome as a second [machine update] message (2 to 15 minutes; a failure there is a WARNING, the update stands).` : '';
+      return `Updating ${m.id}'s worker install over its daemon's own link (w1596; no ssh, no worker job)${named ? ` with ${named}` : ' with no setting changed'}. The portal sends its update job's report to you as a [machine update] message when it ends (a few minutes; the new daemon takes the agents back, and a daemon that does not come back is put back by the job itself).${toolsNote} It does not close ${id}: tell ${person.displayName} what it says, and close the request with update_work once it is done.${lockNote}${recorded}`;
     }
     // A connected daemon is never sent to ssh (w1918: LothLaptop joined without it; port 22 timed out and nothing said why).
     const why = this.d.linkProblem?.(m.id);
     if (why) throw new Error(`machine: ${why}. Nothing was run`);
+    // w7007 review: enforce only over the link, whose job puts daemon.json back if the new daemon does not come back
+    // (scripts/worker/linkJob.ts putBack); the ssh route has no put-back, on any OS. warn, the way back, goes either way.
+    // It refuses naming enforce only: a daemon.json already on enforce stays so through an ssh update with no flag.
+    // w7076: writers enforce the same way (the ssh update runs machine_config warn, so it would only lie in wait); warn goes either way.
+    if (o.machineConfigWriters === 'enforce') throw new Error(`machine_config_writers enforce: only over ${m.id}'s daemon link, as machine_config enforce is; this update would go by ssh, so nothing was run. Ask again once its daemon is connected (list_machines), or send machine_config_writers warn`);
+    if (o.machineConfig === 'enforce') throw new Error(`machine_config enforce: only over ${m.id}'s daemon link, whose update job puts daemon.json back if the new daemon does not come back; this update would go by ssh, which has no such put-back, so nothing was run. Ask again once its daemon is connected (list_machines), or send machine_config warn`);
     if (!SAFE_TARGET.test(m.target) || !SAFE_ROOT.test(m.root) || /\s/.test(m.root)) throw new Error(`machine: ${m.id}'s ssh target or root folder has characters this job will not pass to a shell`);
-    const extra = workerUpdateFlags(m.platform, nums, dev, o.workerFence, o.workerCaps, o.transcriptLock, o.storeLock, o.editorTmpdir, o.pathFence, o.mediumAgentFolders, o.daemonTmpdir, o.toolsDiskLock).join(' ');
+    const extra = machineUpdateSshFlags(m.platform, o).join(' ');
     const commit = (this.d.portalCommit ?? portalCommit)();
     if (!commit) throw new Error('machine: the portal does not know its own full commit (git rev-parse HEAD in its release), so there is no verified commit to install; nothing was run');
     const command = `ssh ${m.target} '${workerUpdateRemote({ root: m.root, platform: m.platform }, commit, extra)}'`;
+    // w5616: by ssh the same tools run follows, once the new daemon is online (it made the slot homes at its start).
+    const toolsStep = slotHomeTools(o) ? `\n\nOnce list_machines shows ${m.id} online on the new daemon, run this once too (w5616: slot_claude_home ${o.slotClaudeHome}; the agent tools publish fills each slot's Claude Code home the daemon made with its plugins; it restarts nothing). If it fails, report it as a WARNING with its last lines: the update stands.\n\nssh ${m.target} '${workerToolsRemote({ root: m.root, platform: m.platform }, commit)}'` : '';
     const what = extra ? `with these settings changed: ${extra}` : 'with no setting changed';
-    const text = `[machine update for ${id}, approved by ${person.displayName} through that request] Update ${m.id}'s worker install ${what}. Run exactly this, once, and nothing else on the machine (docs/worker-install.md, "Updating"; it asks nothing, keeps every other setting, the machine's own credential and the PATH, restarts the daemon; never issue a credential for it):\n\n${command}\n\nThen check with list_machines that ${m.id} is online again${extra ? ' and shows the new limits' : ''}, and report what the update printed (the \`~ key: before -> after\` lines) and what the portal sees.${dev.moveToDevDrive ? ` This one moves the sandboxes onto a Dev Drive (docs/worker-install.md, "The Dev Drive"): it refuses, naming them, while an agent is in a sandbox or a Unity editor runs from one, and then nothing has changed: report which and stop. When it can go ahead it takes an hour or more (it saves each sandbox's work on its branch first, moves the Library seed, and re-creates each sandbox): run it in the background and read its output until it ends, never twice at once, and never interrupt it; if it stops half way, run the same command again (it picks up where it stopped). Report the free space on the root's drive before and after (\`Get-PSDrive <letter>\` on the machine) and the sandboxes it moved.` : dev.devDrive ? ' This one also makes the Dev Drive (docs/worker-install.md, "The Dev Drive") but moves no sandbox; report the letter it chose and the size it printed.' : ''}`;
-    return `${this.send(caller, text, false, [id], true)}${recorded}`;
+    const text = `[machine update for ${id}, approved by ${person.displayName} through that request] Update ${m.id}'s worker install ${what}. Run exactly this, once, and nothing else on the machine (docs/worker-install.md, "Updating"; it asks nothing, keeps every other setting, the machine's own credential and the PATH, restarts the daemon; never issue a credential for it):\n\n${command}\n\nThen check with list_machines that ${m.id} is online again${extra ? ' and shows the new limits' : ''}, and report what the update printed (the \`~ key: before -> after\` lines) and what the portal sees.${toolsStep}${dev.moveToDevDrive ? ` This one moves the sandboxes onto a Dev Drive (docs/worker-install.md, "The Dev Drive"): it refuses, naming them, while an agent is in a sandbox or a Unity editor runs from one, and then nothing has changed: report which and stop. When it can go ahead it takes an hour or more (it saves each sandbox's work on its branch first, moves the Library seed, and re-creates each sandbox): run it in the background and read its output until it ends, never twice at once, and never interrupt it; if it stops half way, run the same command again (it picks up where it stopped). Report the free space on the root's drive before and after (\`Get-PSDrive <letter>\` on the machine) and the sandboxes it moved.` : dev.devDrive ? ' This one also makes the Dev Drive (docs/worker-install.md, "The Dev Drive") but moves no sandbox; report the letter it chose and the size it printed.' : ''}`;
+    return `${this.send(caller, text, false, [id], true)}${lockNote}${recorded}`;
   }
 
   /**

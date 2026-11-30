@@ -40,6 +40,21 @@ export interface StaleOutputSettings {
   nightlyKeep: number;
   /** The nightly lab's roots; default FF_NIGHTLY_ROOT, else the worker root's nightly/ (defaultNightlyRoots). */
   nightlyRoots?: string[];
+  /**
+   * w6290: an ffu slot's cargo target a pass kept over ffuSlotTargetCapGB because a build or a test ran from it is judged again
+   * every ffuBusyRetryMinutes until the next pass (machine/ffuBusyRetry.ts), by the same rule, so the trim lands in the first idle
+   * gap between builds. on (the default since w6290's enforce step, after a day of warn lines with zero bad plans): remove (with
+   * the stale-output mode on too); warn: plan and log what it would trim, remove nothing; off: no re-check.
+   */
+  ffuBusyRetry: 'off' | 'warn' | 'on';
+  ffuBusyRetryMinutes: number;
+  /**
+   * w6484: a stale ffu slot (its holder finished, stopped or idle past its limit; machine/ffuSlots.ts slotFree) is freed by the
+   * daemon's own `ffu-slot sweep` after the slot report names it (machine/ffuSlotAutoSweep.ts), not only by the next take.
+   * on (the default since w6484's enforce step; lothsahn: "Turn it on everywhere: free stale slots by themselves."): sweep;
+   * warn: log what it would free, free nothing; off: nothing.
+   */
+  ffuSlotSweep: 'off' | 'warn' | 'on';
 }
 
 export const STALE_OUTPUT_DEFAULTS: StaleOutputSettings = {
@@ -51,6 +66,9 @@ export const STALE_OUTPUT_DEFAULTS: StaleOutputSettings = {
   logRetentionDays: 14,
   tempHours: 6,
   nightlyKeep: 2,
+  ffuBusyRetry: 'on',
+  ffuBusyRetryMinutes: 5,
+  ffuSlotSweep: 'on',
 };
 
 /** The settings in force: the defaults under whatever config gave (unknown or ill-typed values ignored). */
@@ -66,6 +84,9 @@ export function staleOutputSettings(raw: unknown): StaleOutputSettings {
     logRetentionDays: n('logRetentionDays', 1, 365),
     tempHours: n('tempHours', 1, 24 * 30),
     nightlyKeep: n('nightlyKeep', 1, 20),
+    ffuBusyRetry: r.ffuBusyRetry === 'off' || r.ffuBusyRetry === 'warn' || r.ffuBusyRetry === 'on' ? r.ffuBusyRetry : STALE_OUTPUT_DEFAULTS.ffuBusyRetry,
+    ffuBusyRetryMinutes: n('ffuBusyRetryMinutes', 1, 60),
+    ffuSlotSweep: r.ffuSlotSweep === 'off' || r.ffuSlotSweep === 'warn' || r.ffuSlotSweep === 'on' ? r.ffuSlotSweep : STALE_OUTPUT_DEFAULTS.ffuSlotSweep,
     ...(Array.isArray(r.nightlyRoots) ? { nightlyRoots: r.nightlyRoots.filter((x): x is string => typeof x === 'string' && x.trim() !== '') } : {}),
   };
 }
@@ -291,6 +312,31 @@ export function withoutOverlap<A extends { path: string }, B extends { path: str
   return { first: kept, own: own.items.filter((i) => !kept.some((r) => within(i.path, r.path))) };
 }
 
+/**
+ * w6044 stage 3: the released ffu slots' first step alone, at low, while a pass that is not low runs (CleanupRunner firstAlone;
+ * the daemon's ffuFirstAlone). Mode off: nothing, so recovery needs nobody at the machine. Mode on removes (stage 3b; 3a, #1384,
+ * only said it), each slot re-checked by busyNow right before its rename; dry-run says the plan.
+ */
+export async function firstAlonePass(o: {
+  mode: StaleOutputSettings['mode'];
+  root?: string[];
+  guard: CleanupGuard;
+  first: NonNullable<Parameters<typeof cleanupPass>[0]['first']>;
+  busyNow?: (it: CleanupItem) => Promise<string | undefined>;
+}): Promise<CleanupRun | undefined> {
+  if (o.mode === 'off' || !o.root?.[0]) return undefined;
+  return cleanupPass({
+    opts: { stale: false, dryRun: false },
+    guard: o.guard,
+    mode: o.mode,
+    regular: async () => [],
+    stale: async () => ({ items: [], listed: [] }),
+    first: o.first,
+    busyNow: o.busyNow,
+    root: o.root,
+  });
+}
+
 export async function cleanupPass(o: {
   opts: PassOptions;
   guard: CleanupGuard;
@@ -315,6 +361,8 @@ export async function cleanupPass(o: {
   /** Ends the plan's strays, before its items go (a deleted file's space comes back only when its writer ends); not in a dry run. */
   /** Asked right before an item's removal: a reason to keep it now, or undefined (w5502: a runner's job started since the plan). */
   busyNow?: (it: CleanupItem) => Promise<string | undefined>;
+  /** Wraps each removal (w6314: the daemon counts one inside the shared-lock folders as its own write). */
+  removing?: <T>(items: CleanupItem[], f: () => Promise<T>) => Promise<T>;
   endStrays?: (strays: NonNullable<StalePlan['strays']>) => Promise<void>;
   /**
    * The machine's worker install folder (root.json's root; w896, lothsahn: "in general we should only be clearing data in the
@@ -351,6 +399,7 @@ export async function cleanupPass(o: {
     }
   };
   const none: OwnLeftoverPlan = { items: [], listed: [] };
+  const remove = (items: CleanupItem[]) => (o.removing ? o.removing(items, () => runCleanup(items, o.guard, o.busyNow)) : runCleanup(items, o.guard, o.busyNow));
   // What a step's removal has tried so far: own's removal keeps clear of it (withoutOverlap).
   const attempted: CleanupItem[] = [];
   // The first step's items: removed before own was planned, so an own item inside one is dropped outright (withoutOverlap
@@ -367,7 +416,7 @@ export async function cleanupPass(o: {
     if (o.mode === 'on' && items.length) {
       attempted.push(...items);
       firstTaken.push(...items);
-      run = await timed('ffu firstRemove', () => runCleanup(items, o.guard, o.busyNow).catch((e) => ({ removed: [], failed: items.map((i) => ({ path: i.path, why: (e as Error).message })), bytes: 0 }) as CleanupRun));
+      run = await timed('ffu firstRemove', () => remove(items).catch((e) => ({ removed: [], failed: items.map((i) => ({ path: i.path, why: (e as Error).message })), bytes: 0 }) as CleanupRun));
       add(run);
     }
     try {
@@ -388,7 +437,7 @@ export async function cleanupPass(o: {
     if (dry || !items.length) return;
     const { first } = withoutOverlap(items, own);
     attempted.push(...first);
-    if (first.length) add(await timed(name, () => runCleanup(first, o.guard, o.busyNow)));
+    if (first.length) add(await timed(name, () => remove(first)));
   };
   const regular = fence(await timed('regular', o.regular));
   await removeNow('remove', regular);

@@ -1,7 +1,6 @@
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import {
   TestHistory,
@@ -25,13 +24,29 @@ import {
 import { BATCH_ARTIFACT, EDITMODE_ARTIFACT, TestHistoryCi, prDiffFrom, sourceOf, type ArtifactRef, type TestHistoryGh } from './testHistoryCi.ts';
 import { DatabaseSync } from 'node:sqlite';
 import { ROOT_SPOOL_DIR, STALE_MS, TestHistorySpool, SPOOL_DIR, sandboxOfProject } from '../machine/testHistorySpool.ts';
+import { tmpDir } from './testTmp.ts';
 
 // The per-test history (w4922, docs/test-history.md): what goes in, how failures are labelled, the queries.
 
 const T0 = Date.parse('2026-11-20T12:00:00Z');
 const iso = (minutes: number) => new Date(T0 + minutes * 60_000).toISOString();
-const tmp = (what: string) => fs.mkdtempSync(path.join(os.tmpdir(), `test-history-${what}-`));
-const history = (now = T0 + 3 * 86_400_000) => new TestHistory({ dataDir: tmp('db'), now: () => now });
+const tmp = (what: string) => tmpDir(`test-history-${what}-`);
+// w6476: an open database holds its folder on Windows; every one is closed when the file's tests are done, before the folder goes.
+const opened: TestHistory[] = [];
+const history = (now = T0 + 3 * 86_400_000) => {
+  const h = new TestHistory({ dataDir: tmp('db'), now: () => now });
+  opened.push(h);
+  return h;
+};
+after(() => {
+  for (const h of opened) {
+    try {
+      h.close();
+    } catch {
+      // closed by its test
+    }
+  }
+});
 const tc = (name: string, outcome: TestCase['outcome'], ms = 10, extra: Partial<TestCase> = {}): TestCase => ({ name, outcome, ms, ...extra });
 const labelOf = (h: TestHistory, test: string) => h.all('SELECT f.label, f.reason FROM failures f JOIN tests t ON t.id = f.test_id WHERE t.name = ? ORDER BY f.id', test);
 
@@ -295,13 +310,13 @@ test('the ready-made queries: slowest, false positives, detections and never_cau
   h.applyBatchVerdict(2, { culprits: [{ sha: 'c', pr: 5, tests: ['A.Catch.it'] }] });
   h.setCoverage('t5', { 'A.Slow': ['Belt', 'Splitter'] });
   const now = T0 + 86_400_000;
-  assert.equal(readyQuery(h, { query: 'slowest', limit: 1 }, now).rows[0]!.test, 'A.Slow.big');
-  assert.equal(readyQuery(h, { query: 'slowest', limit: 1, performance: true }, now).rows[0]!.test, 'A.Perf.timed');
-  const fp = readyQuery(h, { query: 'false_positives', byRate: true, minRuns: 5 }, now).rows;
+  assert.equal((await readyQuery(h, { query: 'slowest', limit: 1 }, now)).rows[0]!.test, 'A.Slow.big');
+  assert.equal((await readyQuery(h, { query: 'slowest', limit: 1, performance: true }, now)).rows[0]!.test, 'A.Perf.timed');
+  const fp = (await readyQuery(h, { query: 'false_positives', byRate: true, minRuns: 5 }, now)).rows;
   assert.equal(fp[0]!.test, 'A.Fast.small');
   assert.equal(fp[0]!.runs, 6);
-  assert.equal(readyQuery(h, { query: 'detections' }, now).rows[0]!.test, 'A.Catch.it');
-  const never = readyQuery(h, { query: 'never_caught' }, now).rows;
+  assert.equal((await readyQuery(h, { query: 'detections' }, now)).rows[0]!.test, 'A.Catch.it');
+  const never = (await readyQuery(h, { query: 'never_caught' }, now)).rows;
   assert.deepEqual(never.map((r) => r.test), ['A.Slow.big', 'A.Fast.small']);
   assert.equal(never[0]!.covers, 'Belt Splitter');
   assert.match(await queryTestHistory(h, { query: 'summary' }, now), /master-batch \| 6/);
@@ -433,7 +448,7 @@ test('hand labels are recorded as whose they are: a worker replaces the labeller
       ['A.T.two', 'detect', 'person:lothsahn (personal 1234abcd)'],
     ],
   );
-  const det = readyQuery(h, { query: 'detections' }, T0 + 86_400_000).rows;
+  const det = (await readyQuery(h, { query: 'detections' }, T0 + 86_400_000)).rows;
   assert.deepEqual(
     det.map((r) => [r.test, r.by_worker, r.by_person]),
     [
@@ -469,7 +484,7 @@ test("a local run is tagged by the session in its record, else by its sandbox's 
   const h = history(T0 + 86_400_000);
   h.addRun({ ...running.info, source: 'local', key: 'local:beast/slot4/a.json', machine: 'beast', sandbox: 'slot4', ...localRunTags(src, 'beast', 'slot4', running.session) }, running.tests);
   h.addRun({ source: 'local', key: 'local:beast//b.json', machine: 'beast', finished: iso(6), ...localRunTags(src, 'beast', '') }, []);
-  const all = readyQuery(h, { query: 'local_runs' }, T0 + 86_400_000).rows;
+  const all = (await readyQuery(h, { query: 'local_runs' }, T0 + 86_400_000)).rows;
   assert.deepEqual(
     all.map((r) => [r.tagged, r.requests, r.tests]),
     [
@@ -477,9 +492,9 @@ test("a local run is tagged by the session in its record, else by its sandbox's 
       ['session', 'w4922', 1],
     ],
   );
-  assert.equal(readyQuery(h, { query: 'local_runs', untagged: true }, T0 + 86_400_000).rows.length, 1);
+  assert.equal((await readyQuery(h, { query: 'local_runs', untagged: true }, T0 + 86_400_000)).rows.length, 1);
   assert.deepEqual(
-    readyQuery(h, { query: 'local_runs', request: 'w4922' }, T0 + 86_400_000).rows.map((r) => r.verdict),
+    (await readyQuery(h, { query: 'local_runs', request: 'w4922' }, T0 + 86_400_000)).rows.map((r) => r.verdict),
     [running.info.verdict],
   );
 });

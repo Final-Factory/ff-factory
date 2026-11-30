@@ -1,0 +1,1 @@
+- Machine config enforce (w7002): on a machine whose daemon.json says `machineConfig: enforce` and whose daemon trusts its `machine.json`, the portal takes the file's portal values (within its own bounds), and a person's change on the portal goes back into the file, written by the daemon. Warn machines are reported only, as before.

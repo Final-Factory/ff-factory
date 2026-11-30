@@ -1,8 +1,10 @@
-import { execFile, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import os from 'node:os';
 import fs from 'node:fs';
 import path from 'node:path';
-import { gitFence, isGit } from './safeGit.ts';
+import { gitFence, isGit, REFUSED_EXIT, refusedStderr } from './safeGit.ts';
+import { execFileOffThread } from './spawnThread.ts';
+import { hasTrickName, presentAt } from './fsLink.ts';
 
 export const isWindows = process.platform === 'win32';
 
@@ -23,16 +25,21 @@ export interface RunOptions {
   env?: NodeJS.ProcessEnv;
   /** Aborting kills the child; the result then has a non-zero code. */
   signal?: AbortSignal;
+  /** w6784: the probe guard's kind for a timed run (server/probeGuard.ts); default: its program, arguments and folder. */
+  probe?: string;
 }
 
 export async function run(cmd: string, args: string[], opts: RunOptions = {}): Promise<RunResult> {
   // w5541: git runs no program the checkout's own config names (server/safeGit.ts).
-  const f = isGit(cmd) ? await gitFence(args, { cwd: opts.cwd, env: opts.env }) : { args, env: opts.env ?? process.env };
+  const f: { args: string[]; env: NodeJS.ProcessEnv; refused?: string } = isGit(cmd) ? await gitFence(args, { cwd: opts.cwd, env: opts.env }) : { args, env: opts.env ?? process.env };
+  // w6834: a refused call is answered as git's fatal error, the reason its whole stderr, and git never starts.
+  if (f.refused !== undefined) return { code: REFUSED_EXIT, stdout: '', stderr: refusedStderr(f.refused) };
   return new Promise((resolve) => {
-    execFile(
+    // w6077: the daemon starts programs from its spawn thread (server/spawnThread.ts); elsewhere this is execFile itself.
+    execFileOffThread(
       cmd,
       f.args,
-      { cwd: opts.cwd, timeout: opts.timeoutMs ?? 0, maxBuffer: 64 * 1024 * 1024, env: f.env, windowsHide: true, signal: opts.signal },
+      { cwd: opts.cwd, timeout: opts.timeoutMs ?? 0, maxBuffer: 64 * 1024 * 1024, env: f.env, windowsHide: true, signal: opts.signal, ...(opts.probe ? { probe: opts.probe } : {}) },
       (err, stdout, stderr) => {
         // err.code is the exit status for a program that ran, or a string like ENOENT when it could not start.
         const raw = (err as { code?: unknown } | null)?.code;
@@ -227,11 +234,30 @@ export async function copyTree(src: string, dst: string, opts: { signal?: AbortS
   if (!(isWindows && opts.mode !== 'clone')) for (const n of opts.exclude ?? []) fs.rmSync(path.join(dst, n), { recursive: true, force: true });
 }
 
-/** Recursively delete a directory. Returns the command's result; callers check whether the directory is gone. */
-export async function removeTree(dir: string): Promise<RunResult> {
-  if (isWindows) {
-    // rd copes with long paths and read-only files far better than a recursive unlink of Library/.
-    return run('cmd.exe', ['/c', 'rd', '/s', '/q', dir]);
-  }
-  return run('rm', ['-rf', dir]);
+/**
+ * Recursively delete a directory. Returns the command's result: a failure (code 1 at least, with a line on stderr) when the
+ * directory is still there afterwards, whatever the command answered.
+ *
+ * Windows (w6462, from w6437): `rd /s /q <dir>` answers 0 and leaves entries named `x.`, `y ` or `NUL` (fsLink.ts
+ * isTrickName) with all that is in them, since Windows drops a trailing dot or space and opens a device name as the device;
+ * by its `\\?\` path rd removes them too, and a junction in them without its target (both measured on LothDesktop). So an
+ * absolute drive path still there after rd goes again by its `\\?\` path; a path holding such a name goes by it at once, since
+ * the plain path would name another folder (`x.` is `x`). A Low worker can make these names. `o` is for tests.
+ */
+export async function removeTree(dir: string, o: { run?: typeof run; platform?: NodeJS.Platform } = {}): Promise<RunResult> {
+  const exec = o.run ?? run;
+  if ((o.platform ?? process.platform) !== 'win32') return goneOr(dir, await exec('rm', ['-rf', dir]));
+  // rd copes with long paths and read-only files far better than a recursive unlink of Library/.
+  const rd = (p: string) => exec('cmd.exe', ['/c', 'rd', '/s', '/q', p]);
+  const exact = path.isAbsolute(dir) && !dir.startsWith('\\\\') ? `\\\\?\\${path.resolve(dir)}` : undefined;
+  if (exact && hasTrickName(dir)) return goneOr(dir, await rd(exact), 'by its \\\\?\\ path');
+  const r = await rd(dir);
+  if (!exact || !presentAt(dir)) return goneOr(dir, r);
+  return goneOr(dir, await rd(exact), 'by its plain path and by its \\\\?\\ path');
+}
+
+function goneOr(dir: string, r: RunResult, how = ''): RunResult {
+  if (!presentAt(dir)) return r;
+  const line = `${dir} is still there after removing it${how ? ` ${how}` : ''} (w6462)`;
+  return { ...r, code: r.code || 1, stderr: r.stderr ? `${r.stderr.trimEnd()}\n${line}` : line };
 }

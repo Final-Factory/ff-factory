@@ -5,9 +5,13 @@ import type { TurnUsage } from './spend.ts';
 import type { GithubPermissionId } from './githubRequirements.ts';
 import type { GhLogin } from './ghLogin.ts';
 import type { SteamClient } from './steam.ts';
+import type { SelfRebootInfo } from './selfReboot.ts';
 import type { DesktopSession } from './desktop.ts';
+import type { MachineBaseline } from './machineBaseline.ts';
+import type { MachineConfigReport } from './machineConfig.ts';
 import type { Answered } from './replies.ts';
 import type { Ask } from './ask.ts';
+import type { LostCheckIn } from './lostCheckIn.ts';
 
 /** 'blocked': the editor is alive but stuck on a modal dialog, or silent for too long while starting (see unity.blocked). */
 /** A working tree's real state, read from git (docs: server/gitStatus.ts). */
@@ -359,7 +363,21 @@ export interface SessionInfo {
    * in that machine's queue are marked away there (Agents.benchPriorities) for BENCH_MOVED_AWAY_MS, so they hold nobody
    * back while its old processes wind down.
    */
-  movedAway?: { machine: string; to: string; at: string };
+  movedAway?: {
+    machine: string;
+    to: string;
+    at: string;
+    /**
+     * w6047: when w5950's enforcing retired it (Agents.retireMovedAway: saved, its new workers told). A later hello or resume
+     * check only stops a process of it still live; it is never saved or its new workers told a second time.
+     */
+    retired?: string;
+  };
+  /**
+   * w6998 (server/moveRescue.ts): a move rescue of this worker that waits for its computer, offline when its requests moved
+   * at the "on" stage: run when that computer's daemon says hello again, and its result sent to the requests' new workers.
+   */
+  rescuePending?: { machine: string; requests: string[]; at: string; to: string; branch?: string; sandbox?: string; tries?: number };
   /**
    * Machine sessions (w613): its process ended because its daemon went away (a worker update, a restart, a crash) and
    * not on purpose, at this time. Its sandbox stays its (holdsSandbox, shared/agentState.ts) until it is messaged, stopped
@@ -611,6 +629,8 @@ export interface HostStats {
   memUsedBytes?: number;
   /** macOS memory pressure (kern.memorystatus_vm_pressure_level). */
   memPressure?: 'normal' | 'warn' | 'critical';
+  /** Windows' commit charge (w6411, server/system.ts WIN_COMMIT_SCRIPT): committed and limit bytes, read at `at` (epoch ms). */
+  commit?: { committedBytes: number; limitBytes: number; at: number };
   diskTotalBytes?: number;
   diskFreeBytes?: number;
   /**
@@ -741,6 +761,12 @@ export interface FfuSlotsReport {
   /** The slots a machine may make (FF_FFU_SLOTS_MAX). */
   max: number;
   slots: FfuSlotView[];
+  /**
+   * w6803: work a sweep saved on a rescue branch that is not on origin yet (machine/ffuSlots.ts pushRescue): kept in the
+   * shared clone, and tried again by a later sweep when `due` (RESCUE_RETRY_MS after the last try). `error` is why the last
+   * push failed.
+   */
+  unpushedRescues?: { branch: string; holder: string; slot: string; at: string; due: boolean; error?: string }[];
 }
 
 /**
@@ -777,8 +803,9 @@ export interface PersonPlayReport {
  */
 /**
  * A worker's place in its machine's bench queue by priority (w1628). lothsahn, 2026-10-20: "Yes, the queue should first
- * sort by priority, using the logic the worker is working on within each priority group": the highest priority of its
- * open requests, and those requests.
+ * sort by priority, using the logic the worker is working on within each priority group": the highest priority of the
+ * open requests its current turn serves (w6850, servedBy: a request it holds but no longer serves lends no priority), else
+ * of all its open requests; and those requests.
  */
 export interface BenchPriority {
   priority: WorkPriority;
@@ -1322,11 +1349,27 @@ export interface Machine {
   /** Its sandbox editors run at below-normal priority, so a game the user plays there wins every contest for the CPU. */
   unityBelowNormal?: boolean;
   /**
+   * w7026: a cap on the frame rate of every game player its daemon starts for a timed run's legs (30 to 1000; unset: none).
+   * LothLaptop hard-powered off 2 to 4 minutes into uncapped legs. The daemon appends `-ffFeelFps <cap>` after a variant's own arguments.
+   */
+  playerMaxFps?: number;
+  /**
+   * w7026: game launch flags this computer must never start a player with (up to 16, each "-" and at most 64 characters;
+   * unset: none). LothLaptop powered off hard three times, each on a timed leg started with `-force-device-index 1` (its
+   * Radeon iGPU). The portal refuses a timed run whose variant holds one and places no run there; the daemon refuses the leg.
+   */
+  playerRefusedArgs?: string[];
+  /**
    * New sandboxes are their own git repos that borrow the main clone's objects (objects/info/alternates), not worktrees of
    * it (w5614, docs/machines.md "Slot repos"): a commit there writes nothing into the clone. 'new': new sandboxes only;
    * 'all': also each free, idle worktree sandbox, one at a time. Unset or 'off': worktrees.
    */
   slotRepos?: 'new' | 'all' | 'off';
+  /**
+   * w6411 (machine/commitCharge.ts): its daemon's commit-charge check before an editor start or a unity-slot grant on
+   * Windows. Unset or 'warn': it logs what it would refuse and refuses nothing; 'off': no check, no log line.
+   */
+  commitCheck?: 'warn' | 'off';
   /**
    * Why it takes no timed runs (w1861, add_machine no_timed_runs; server/machines.ts noTimedRunsOf): its bench queue refuses
    * a timing ticket and placement sends timed work elsewhere. Unset: the default (NO_TIMED_RUNS: m5); "" clears it.
@@ -1344,15 +1387,28 @@ export interface Machine {
    * under its own exclusive bench ticket. Unset or "": an ordinary computer.
    */
   playOnly?: string;
+  /**
+   * w7002 (enforce): the portal values its machine config file and the portal last agreed on, by key, so the next report
+   * tells which side changed (shared/machineConfig.ts portalConfigSync). Kept by the portal, never a choice.
+   */
+  machineConfigBase?: Record<string, unknown>;
+  /**
+   * w7080: the portal's writes to the file its daemon is not done with yet (server/machines.ts mcSent), kept on the record
+   * so a restarted portal still knows them: an older write of its own the file shows is not taken as the file's change.
+   */
+  machineConfigSent?: { seq: number; at: number; values: Record<string, unknown[]> };
   /** Portal URL the daemon connects to. */
   portalUrl: string;
   sessionIds: string[];
   /** Reported by the daemon. */
-  info?: { hostname: string; os: string; node: string; claude?: string; daemon: string; platform?: MachinePlatform };
+  /** baseline (w6603, shared/machineBaseline.ts): its tools' versions and feature keys, for the per-OS drift check. */
+  info?: { hostname: string; os: string; node: string; claude?: string; daemon: string; platform?: MachinePlatform; baseline?: MachineBaseline; machineConfig?: MachineConfigReport };
   /** Its own gh login as its daemon last read it (w1463, shared/ghLogin.ts): the account and scope names, never the token. */
   gh?: GhLogin;
   /** Its Steam client as its daemon last read it (w2459, shared/steam.ts): installed, running, the signed-in account id and name. */
   steam?: SteamClient;
+  /** Whether it reboots itself when its daemon stays stuck, and when it last did or (warn only) would have (w6792, shared/selfReboot.ts). */
+  selfReboot?: SelfRebootInfo;
   /** Its desktop session as its daemon last read it (w2459, shared/desktop.ts): a locked screen takes no menu clicks. */
   desktop?: DesktopSession;
   git?: GitStatus;
@@ -1454,10 +1510,16 @@ export interface SandboxPoolSettings {
   librarySeedGB?: number;
   /** Protocol 6: start sandbox editors at below-normal priority. */
   belowNormal?: boolean;
+  /** w7026: cap on a timed leg's player frame rate (Machine.playerMaxFps); an older daemon ignores it. */
+  playerMaxFps?: number;
+  /** w7026: launch flags no timed leg's player on this computer starts with (Machine.playerRefusedArgs); an older daemon ignores it. */
+  playerRefusedArgs?: string[];
   /** w5614: sandboxes are slot repos (Machine.slotRepos). An older daemon ignores it and makes worktrees. */
   slotRepos?: 'new' | 'all';
   /** Protocol 6: folders clean-up never deletes (a live game), besides the clone, the sandboxes and the daemon's folder. */
   protectedPaths?: string[];
+  /** w6411: the commit-charge check (Machine.commitCheck): "off" turns it off; unset: warn-only. An older daemon ignores it. */
+  commitCheck?: 'warn' | 'off';
 }
 
 // ---- providers (docs/ffbox-integration.md): FFBox, reached through the connector it runs ----
@@ -2186,6 +2248,10 @@ export interface CleanupSummary {
   phasesMs?: Record<string, number>;
   /** The whole pass, in ms. */
   passMs?: number;
+  /** When freeBytes was read (ISO): the end of the pass, re-read just before the notice (w6551). */
+  freeReadAt?: string;
+  /** The pass's interval in minutes, set when the pass ran longer than it (w6551). */
+  overranMinutes?: number;
 }
 
 export interface DrainStatus {
@@ -2469,6 +2535,15 @@ export interface WorkPair {
    */
   retryOf?: string;
   avoid?: string[];
+  /** w6687: what the asker cited for each computer on `avoid` (request_pair avoid_why), by id; kept for the audit's log, never trusted. */
+  avoidWhy?: Record<string, string>;
+  /**
+   * w6754 (the w6697 review, 1): the computers where a leg of the run this one retries failed, as the server saw it
+   * (pairFailedOn: offline, its worker errored, or no DONE while another leg said DONE). Set only by the server, so the audit
+   * counts it as a reason to keep them on `avoid`; an asker's avoid_why never does. Every retry filed since w6758 carries it
+   * (empty when no leg failed), so a retry without it was filed before (w6758, the w6756 review, 3).
+   */
+  failedOn?: string[];
   /**
    * w4925: a person's words (decide_work block's override_gate) asking this unstarted pair run to wait on a computer or an
    * hour while others have room; without them such a block is refused, and the ledger flags one that stands beside room.
@@ -2498,9 +2573,13 @@ export interface WorkPair {
    * player never reads FF_GAME_DATA_DIR and writes the per-OS data folder in the owner's profile (LocalLow on Windows), which
    * a fenced worker cannot write (w5944: lothdesktop's Low-integrity worker, 'no host-ready within 420s'). Its legs then go
    * only on computers whose worker fence is off (shared/capacity.ts unfitWhy), and never on Linux (pre-1.0 has no Linux
-   * multiplayer build).
+   * multiplayer build). w6189: request_pair and start_agent read the player's GameDataPaths.cs at the pair's commit
+   * (server/gameDataDir.ts); a commit that reads FF_GAME_DATA_DIR (game PR #4357's backport) gets no legacyData, and a
+   * commit that does not, or could not be checked, keeps it with that reason appended.
    */
   legacyData?: string;
+  /** w6189: why a pair run that its words or legacy_data called pre-w5297 is not one (its commit reads FF_GAME_DATA_DIR). */
+  dataDirChecked?: string;
   /** The requests its finished result was sent to (w2057, Orchestrators.pairFinished): each told once. */
   told?: string[];
   /**
@@ -2718,6 +2797,11 @@ export interface WorkItem {
   /** What happened, oldest first: "10:02 filed by Lothsahn", "10:03 merged into w11: same fix". */
   log: string[];
   /**
+   * w6758 (the w6756 review, 5): the machine exclusions the audit logged as citing no live reason ("source|machine"), so a
+   * restart does not log them again however long the log has grown since. Pruned of marks no longer carried.
+   */
+  exclusionsLogged?: string[];
+  /**
    * Recorded, not filed: a worker that started outside the ledger (the dispatcher's direct start, the dashboard, /mcp,
    * a delegation) and is listed so the ledger shows all work. It does not count against its person's filing limits.
    */
@@ -2856,6 +2940,11 @@ export interface WorkItem {
   /** w2544: it names `machine` (its pin), so it waited for that computer instead of moving: its orchestrator was told once. */
   awayKept?: { machine: string; at: string };
   /**
+   * w6768: a worker's own check-in came due and nothing could deliver it (its worker gone, or its computer away past the
+   * grace): Stalled with that reason until a worker on it takes a turn again (shared/lostCheckIn.ts).
+   */
+  lostCheckIn?: LostCheckIn;
+  /**
    * w2358: the dispatcher's brief (start_agent's prompt) that made this timed work, or named its OS, when start_agent refused
    * it for that: needsTimed reads it as a note of that time, so decide_work queue and the room shares read the request as
    * start_agent did (the m5's room is no room for it; nor is beast's for one the brief puts on the Mac), and a later note
@@ -2978,8 +3067,13 @@ export interface WorkHandedUp {
    * request_work limit included) or Drop them. Nothing files them by itself.
    */
   card?: string;
-  /** w5577: the person dropped them (the card's Drop, Orchestrators.dropHandUps): nothing is pending after it. */
+  /**
+   * w5577: the person dropped them (the card's Drop, Orchestrators.dropHandUps), or w6581 their orchestrator did
+   * (file_follow_ups drop, with a reason quoting the person or naming what made them outdated): nothing is pending after it.
+   */
   dropped?: { at: string; by: string; note?: string };
+  /** w6581: single items (by their number) their person's orchestrator dropped with file_follow_ups drop, the rest still to file. */
+  droppedItems?: { n: number; at: string; by: string; why: string }[];
 }
 
 /** One pull request linked to a request: where it is, and what it did. */
@@ -3010,7 +3104,7 @@ export interface WorkNeedsYou {
   /** Pull requests it names ("Final-Factory/FinalFactory#1799"). */
   prs: string[];
   /**
-   * The questions as the card asks them, one at a time, each with its 2-4 answers, the recommended one first (w1597: the
+   * The questions as the cards ask them, a card each (w6925), each with its 2-4 answers, the recommended one first (w1597: the
    * worker's waiting_on_person questions, or the dispatcher's decide_work ask). Absent on a free-text question: the card shows
    * it cleaned with a free answer box (shared/questionCard.ts).
    */
@@ -3120,7 +3214,7 @@ export interface WorkBlocker {
   ref?: string;
   /** request (and a lock some request holds): clears when that request closes as done (`done`, default) or reports. */
   on?: 'done' | 'report';
-  /** lock: the request holding it, whose close or report frees it. */
+  /** lock: the request holding it, whose close or report frees it. pr set by the blocker watch (w5845, w6446): the request it was handed to, which works on the PR. */
   holder?: string;
   /** time: when it clears. lock: when to look again at the latest. */
   until?: string;
@@ -3369,8 +3463,9 @@ export interface WorkSource {
    * `sha` of PR `pr`), `no-results` (nothing ran at the tip: a compile error or a crash) or `unbisected` (failing tests no
    * merge in the window explains). Not `pr` or `branch` above: those would make the merge watch close it when the culprit's PR merged.
    * `gate-miss` (w4928, server/gateTuning.ts): the daily merge-gate tuning's tests to pull into the gate; run `gate-tuning`, tip the day.
+   * `branch` (w6457): the branch whose batch went red when it is not master (pre-1.0); absent is master.
    */
-  masterBatch?: { run: string; tip: string; kind: 'culprit' | 'no-results' | 'unbisected' | 'hung' | 'gate-miss'; sha?: string; pr?: number };
+  masterBatch?: { run: string; tip: string; kind: 'culprit' | 'no-results' | 'unbisected' | 'hung' | 'gate-miss'; sha?: string; pr?: number; branch?: string };
 }
 
 /** An intake request's plain-words summary (w3602, shared/intakeDigest.ts): whose words, and each part found in them. */
@@ -3663,6 +3758,13 @@ export interface AppState {
    * (it drops the others and asks for any it lacks). Absent: `sessions` is the whole list.
    */
   sessionsDelta?: { since: number; ids: string[] };
+  /**
+   * w6336 (shared/pageParts.ts): the whole parts a reconnecting page said it holds unchanged, left out of this state; the
+   * page keeps its own. Absent: every part is here.
+   */
+  partsKept?: ('reports' | 'machines' | 'delegations' | 'accounts' | 'standingAgents')[];
+  /** w6336: set when `work` holds only the requests changed since the page's copy; `ids` are all of them, in order. */
+  workDelta?: { ids: string[] };
   /** How many finished sessions older than the page's window the server left out (a view asks for one by id). */
   olderSessions?: number;
   standingAgents: StandingAgent[];
@@ -3696,7 +3798,7 @@ export interface AppState {
   /** The computers with an agent slot for work that needs no editor (w1098); the same RoomNow as `room` (server/placement.ts). */
   agentRoom?: string[];
   /** Computers with room that a placement hold keeps work off, with who and why (w1089); a Queued request says so. */
-  heldRoom?: { id: string; why: string; for: ('game' | 'agent')[] }[];
+  heldRoom?: { id: string; why: string; for: ('game' | 'agent')[]; except?: string[] }[];
   /** Computers with room that placement.minPriority reserves for higher work (w1643), with their lowest priority: a request at that level may use them. */
   reservedRoom?: { id: string; min: 'normal' | 'high' | 'urgent'; for: readonly ('game' | 'agent')[] }[];
   /** Each computer with room, id to its platform and no-timed-runs reason (w1944): work it cannot run is not Queued wrongly beside it. */

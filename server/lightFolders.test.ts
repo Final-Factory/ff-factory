@@ -21,6 +21,7 @@ import { MachineManager } from './machines.ts';
 import { Daemon } from '../machine/daemon.ts';
 import { until, repos, deps, FakeAgent, PROBES } from './machineSandboxesTestKit.ts';
 import type { Config } from './config.ts';
+import { noLightFolderRefusal } from './agents.ts';
 
 const NOW = Date.parse('2026-11-26T12:00:00Z');
 const iso = (ms: number) => new Date(ms).toISOString();
@@ -136,6 +137,16 @@ const sandbox = (id: string, over: Partial<MachineSandbox> = {}): MachineSandbox
 });
 const light = (id: string, over: Partial<MachineSandbox> = {}): MachineSandbox => ({ ...sandbox(id), kind: 'light', branch: '', base: '', path: `/sb/agent-work/${id}`, git: undefined, ...over });
 
+test('w7018: start_agent with machine alone where the daemon makes no light folders says so, and names a free sandbox and the computers that do', () => {
+  // 2026-11-29: lothdesktop's older daemon refused it as "runs workers in sandboxes only" while the same call worked on beast.
+  const old = noLightFolderRefusal('lothdesktop', true, ['lothdesktop/slot2', 'lothdesktop/slot5'], ['beast', 'm5'], 'w7001');
+  assert.match(old, /^start_agent with machine "lothdesktop" alone for w7001 needs a new light agent folder there, and lothdesktop's daemon makes no light agent folders yet/);
+  assert.match(old, /name a FREE sandbox there \(sandbox "lothdesktop\/slot2"; free: lothdesktop\/slot2, lothdesktop\/slot5\), or start it with machine "beast", "m5"/);
+  assert.doesNotMatch(old, /sandboxes only/);
+  const off = noLightFolderRefusal('lothlaptop', false, [], []);
+  assert.equal(off, 'start_agent with machine "lothlaptop" alone needs a new light agent folder there, and lothlaptop is offline, so no light agent folder can be made there: name a sandbox there once one is FREE (none is now).');
+});
+
 test('w5924: light folders are counted apart from game sandboxes, and said so', () => {
   const list = [sandbox('slot1'), light('agent1'), sandbox('slot2'), light('agent2')];
   assert.deepEqual(gameSandboxes(list).map((s) => s.id), ['slot1', 'slot2']);
@@ -173,7 +184,7 @@ const worker = (id: string, over: Partial<SessionInfo> = {}): SessionInfo => ({
   ...over,
 });
 
-function kit(sessions: SessionInfo[], sandboxes: MachineSandbox[], o: { workOver?: (s: SessionInfo) => string | undefined; dropLight?: (m: string, id: string) => Promise<unknown>; light?: boolean } = {}) {
+function kit(sessions: SessionInfo[], sandboxes: MachineSandbox[], o: { workOver?: (s: SessionInfo) => string | undefined; dropLight?: (m: string, id: string) => Promise<unknown>; light?: boolean; lightSweepLeft?: () => unknown } = {}) {
   const machine = { id: 'pc', online: true, sandboxes } as unknown as Machine;
   const made: string[] = [];
   const notes: string[] = [];
@@ -208,6 +219,7 @@ function kit(sessions: SessionInfo[], sandboxes: MachineSandbox[], o: { workOver
       return sb;
     },
     ...(o.dropLight ? { dropLight: o.dropLight } : {}),
+    ...(o.lightSweepLeft ? { lightSweepLeft: o.lightSweepLeft } : {}),
   });
   return { p, machine, made, notes, reports, drained: () => drained };
 }
@@ -285,6 +297,38 @@ test('w5924: the release pass never releases a light folder; it deletes an empty
   assert.equal(k.reports.filter((t) => /agent4/.test(t)).length, 1);
 });
 
+test('w6769: the light sweep reads the sessions once per pass, not once per folder, with the same verdicts', async () => {
+  const run = async (folders: number) => {
+    const sessions: SessionInfo[] = [];
+    const sbs: MachineSandbox[] = [sandbox('slot1')];
+    for (let i = 1; i <= folders; i++) {
+      sbs.push(light(`agent${i}`));
+      // Odd folders: their worker's work is over. Even ones: open work. Every third: a second worker that still runs there.
+      sessions.push(worker(`s${i}`, { machineSandbox: `agent${i}`, wakeAt: iso(NOW + 9 * 3600_000) }));
+      if (i % 3 === 0) sessions.push(worker(`r${i}`, { machineSandbox: `agent${i}`, status: 'running' }));
+      // The same folder name on another computer, running: never counted for this one's folder.
+      sessions.push(worker(`x${i}`, { machineId: 'pc2', machineSandbox: `agent${i}`, status: 'running' }));
+    }
+    const k = kit(sessions, sbs, { workOver: (s) => (Number(s.id.slice(1)) % 2 ? 'its request is closed' : undefined), dropLight: async () => undefined });
+    let reads = 0;
+    (k.p as unknown as { d: { sessions: () => Iterable<SessionInfo> } }).d.sessions = () => {
+      reads++;
+      return sessions;
+    };
+    const did = k.p.tick().filter((l) => /light agent folder/.test(l));
+    await new Promise((r) => setTimeout(r, 10));
+    return { did, reads };
+  };
+  const few = await run(3);
+  const many = await run(30);
+  // Odd folders with no running second worker are deleted: 1, 5, 7, 11, ... (3, 9, 15, ... hold a running one).
+  const want = Array.from({ length: 30 }, (_, k) => k + 1).filter((i) => i % 2 === 1 && i % 3 !== 0);
+  assert.deepEqual(many.did.map((l) => Number(/pc\/agent(\d+)/.exec(l)?.[1])), want);
+  assert.ok(many.did.every((l) => /its worker s\d+ stopped with its work over/.test(l)));
+  assert.deepEqual(few.did.map((l) => /pc\/agent(\d+)/.exec(l)?.[1]), ['1']);
+  assert.equal(many.reads, few.reads, `the sessions are read as often for 30 folders as for 3 (${few.reads} and ${many.reads})`);
+});
+
 // ---------------------------------------------------------------- the portal and a real daemon (machineSandboxesTestKit)
 
 test('w5924: through a real daemon: its hello offers light folders; the portal makes one, sees it apart from the game sandboxes, and deletes it', async (t) => {
@@ -302,7 +346,7 @@ test('w5924: through a real daemon: its hello offers light folders; the portal m
   const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   const { token } = mm.register({ id: 'pc', host: 'pc', purpose: 'unused', status: 'ready', repoPath: r.main, home: r.root, portalUrl: url, sandboxRoot: r.sbRoot, maxSandboxes: 1, maxAgentsPerSandbox: 1, maxUnity: 1 });
   const { d: poolDeps } = deps(r.main);
-  const daemon = new Daemon({ portalUrl: url, id: 'pc', token, repoPath: r.main, appDir: path.join(r.root, 'app'), claude: 'no-such-claude', maxSessions: 1, maxEventsFile: null, sandboxCacheTrim: false }, (i, s, o, e) => new FakeAgent(i, s, o, e), PROBES, poolDeps);
+  const daemon = new Daemon({ portalUrl: url, id: 'pc', token, repoPath: r.main, appDir: path.join(r.root, 'app'), claude: 'no-such-claude', pinnedClaude: 'off', maxSessions: 1, maxEventsFile: null, sandboxCacheTrim: false }, (i, s, o, e) => new FakeAgent(i, s, o, e), PROBES, poolDeps);
   t.after(async () => {
     daemon.shutdown();
     server.close();
@@ -345,4 +389,83 @@ test('w5924: through a real daemon: its hello offers light folders; the portal m
   assert.ok(!fs.existsSync(a.path));
   await until('agent1 gone from the store', () => !store.machines.get('pc')!.sandboxes!.some((s) => s.id === 'agent1'));
   assert.deepEqual(gameSandboxes(store.machines.get('pc')!.sandboxes).map((s) => s.id), ['sb1'], 'the game sandbox untouched');
+});
+
+test('w6993: lightSweepLeft: a worker that left an earlier folder of the same id holds it only under "off" and "warn" (which journals it once); "on" and unset (w7077) delete it', async () => {
+  const left = { at: iso(NOW - 120 * MIN), sandbox: 'agent2', branch: '', why: 'its work is over and its light agent folder was deleted (w5924)' };
+  const mk = () => {
+    // Its request reopened after it left (no message yet); the folder's own worker finished.
+    const gone = worker('gone', { machineSandbox: 'agent2', placeReleased: left });
+    const cur = worker('cur', { machineSandbox: 'agent2' });
+    // A left worker due a check-in still holds its folder under "on".
+    const waking = worker('waking', { machineSandbox: 'agent3', placeReleased: left, wakeAt: iso(NOW + 10 * MIN) });
+    return [gone, cur, waking];
+  };
+  const run = async (mode: unknown) => {
+    const sessions = mk();
+    const sbs = [light('agent2', { sessionIds: ['gone', 'cur'] }), light('agent3', { sessionIds: ['waking'] })];
+    const dropped: string[] = [];
+    const logged: string[] = [];
+    const log = console.log;
+    console.log = (...a: unknown[]) => void logged.push(a.join(' '));
+    try {
+      const k = kit(sessions, sbs, { workOver: (s) => (s.id === 'cur' ? 'its request is closed (w2 done)' : undefined), lightSweepLeft: () => mode, dropLight: async (_m, id) => void dropped.push(id) });
+      const did = [...k.p.tick(), ...k.p.tick()];
+      await new Promise((r) => setTimeout(r, 10));
+      return { did, dropped, logged: logged.filter((l) => /would delete the light agent folder/.test(l)), cur: sessions[1] };
+    } finally {
+      console.log = log;
+    }
+  };
+  for (const mode of ['warn', 'bogus']) {
+    const r = await run(mode);
+    assert.deepEqual(r.dropped, [], `${String(mode)}: today's rule keeps it`);
+    assert.deepEqual(r.logged, ['place again: would delete the light agent folder pc/agent2 (lightSweepLeft "warn", w6993): only workers that left it hold it: gone'], `${String(mode)}: said once, agent3 not`);
+    assert.equal(r.cur.placeReleased, undefined);
+  }
+  const off = await run('off');
+  assert.deepEqual([off.dropped, off.logged], [[], []], 'off: today\'s rule, nothing journalled');
+  for (const mode of ['on', undefined, null]) {
+    const r = await run(mode);
+    assert.deepEqual(r.dropped, ['agent2'], `${String(mode)}: deleted; the one due a check-in keeps agent3`);
+    assert.deepEqual(r.logged, [], `${String(mode)}: no warn line`);
+  }
+  const on = await run('on');
+  assert.ok(on.did.some((l) => /deleting the light agent folder pc\/agent2: .*or left it earlier with work open elsewhere \(gone; lightSweepLeft "on", w6993\)/.test(l)));
+  assert.match(on.cur.placeReleased?.why ?? '', /light agent folder was deleted/);
+});
+
+test('w6993: a released worker resumes in its own light folder only while that folder is the one it left: not one being deleted, not a reused id made after it left', async () => {
+  // Being deleted: the sweep marks its worker released and starts the delete; a message before the delete ends places it
+  // in a new folder, not in the one going away.
+  const d = worker('d', { machineSandbox: 'agent1' });
+  let finish!: () => void;
+  const sbs = [light('agent1', { sessionIds: ['d'] })];
+  const k = kit([d], sbs, {
+    workOver: () => 'its request is closed (w1 done)',
+    dropLight: () => new Promise<void>((res) => (finish = res)),
+  });
+  assert.ok(k.p.tick().some((l) => /deleting the light agent folder pc\/agent1/.test(l)));
+  assert.match(d.placeReleased?.why ?? '', /light agent folder was deleted/);
+  assert.match(k.p.answer(d) ?? '', /being placed in a new light agent folder on pc/, 'not back in agent1 while it is deleted');
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(d.machineSandbox, 'agent2');
+  assert.equal(d.placeReleased, undefined);
+  finish();
+  await new Promise((r) => setTimeout(r, 10));
+  // A reused id: it left agent3 two hours ago; the agent3 there now was made an hour ago for another worker.
+  const r = worker('r', { machineSandbox: 'agent3', placeReleased: { at: iso(NOW - 120 * MIN), sandbox: 'agent3', branch: '', why: 'its work is over and its light agent folder was deleted (w5924)' } });
+  const other = worker('o', { machineSandbox: 'agent3', status: 'running' });
+  const sbs2 = [light('agent1'), light('agent2'), light('agent3', { createdAt: iso(NOW - 60 * MIN), sessionIds: ['r', 'o'] })];
+  const k2 = kit([r, other], sbs2);
+  assert.match(k2.p.answer(r) ?? '', /being placed in a new light agent folder on pc/, 'not into another worker\'s folder');
+  await new Promise((res) => setTimeout(res, 10));
+  assert.equal(r.machineSandbox, 'agent4');
+  assert.deepEqual(sbs2.find((s) => s.id === 'agent3')!.sessionIds, ['o'], 'its record left the reused folder');
+  // Its own folder, made before it left (a delete refused over unpushed work): it resumes there, as before.
+  const back = worker('b', { machineSandbox: 'agent1', placeReleased: { at: iso(NOW - 10 * MIN), sandbox: 'agent1', branch: '', why: 'its work is over and its light agent folder was deleted (w5924)' } });
+  const k3 = kit([back], [light('agent1', { sessionIds: ['b'] })]);
+  assert.equal(k3.p.answer(back), undefined);
+  assert.equal(back.machineSandbox, 'agent1');
+  assert.equal(k3.made.length, 0);
 });

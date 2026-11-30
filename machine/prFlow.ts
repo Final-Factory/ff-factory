@@ -16,12 +16,14 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { ghEnvFor, readGhAppTokens, remotesOf } from './ghApp.ts';
-import { gitFenceSync, isGit } from '../server/safeGit.ts';
+import { gitFenceSync, isGit, REFUSED_EXIT, refusedStderr } from '../server/safeGit.ts';
 import { slotWriteRefusal } from './ffuSlots.ts';
-import { awayLabelsOf, awayNote, failedNote, offlineLabels, settleJobs, type Leg } from './awayRunners.ts';
+import { awayLabels, awayLabelsOf, awayNote, failedNote, mergeRunners, nextRunnerPage, runnerListPaths, settleJobs, type Leg, type Runner as GhRunner } from './awayRunners.ts';
 import { noPrCi } from './ciPaths.ts';
 import { fontAtlasNoise, mayBeDynamicFont } from '../server/editorNoise.ts';
+import { pinnedClaude } from './baseline.ts';
 import { STALE_EVIDENCE, evidenceArgs, evidenceGated, evidencePython, evidenceRefusal, evidenceVerdict, findLocalPrEvidence, noScriptRefusal, updateLocalPlugin } from './evidenceGate.ts';
+import { isMainModule } from './isMain.ts';
 
 export interface Ran {
   code: number;
@@ -230,13 +232,28 @@ function headRuns(d: PrDeps, sha: string, repo?: string): WorkflowRun[] | string
 export function settleAwayRuns(d: Pick<PrDeps, 'run'>, repo: string, runs: WorkflowRun[]): number {
   const labels = awayLabelsOf(repo);
   if (!labels.length || runs.every((w) => w.status === 'completed')) return 0;
-  const rr = d.run('gh', ['api', `repos/${repo}/actions/runners?per_page=100`]);
-  let away: string[] = [];
-  try {
-    if (rr.code === 0) away = offlineLabels(JSON.parse(rr.out) as Parameters<typeof offlineLabels>[0], labels);
-  } catch {
-    away = [];
-  }
+  // w6828: the repository's runner list and the organization's, merged (w6824 moved the machines' ffu runners to an
+  // organization runner group); either refused, the other stands alone. ff-pr has no link to FF Factory's machines, so a
+  // label no listed runner carries is not away here (the portal's CI wait asks the machine link for it).
+  // A list cut short (a later page failed) is unreadable, not whole: a runner on the unread page may be online (w6830).
+  const list = (path: string): { runners?: GhRunner[] } | undefined => {
+    const runners: GhRunner[] = [];
+    for (let page: number | undefined = 1; page !== undefined; ) {
+      const rr = d.run('gh', ['api', `${path}?per_page=100${page > 1 ? `&page=${page}` : ''}`]);
+      if (rr.code !== 0) return undefined;
+      let body: { runners?: GhRunner[]; total_count?: number };
+      try {
+        body = JSON.parse(rr.out) as typeof body;
+      } catch {
+        return undefined;
+      }
+      runners.push(...(body.runners ?? []));
+      page = nextRunnerPage(page, body, runners.length);
+    }
+    return { runners };
+  };
+  const paths = runnerListPaths(repo);
+  const away = awayLabels(mergeRunners(list(paths.repo), list(paths.org)), labels);
   let legs = 0;
   for (const w of runs) {
     if (w.status === 'completed') continue;
@@ -626,17 +643,26 @@ export const realPrDeps: PrDeps = {
     // gh shim (a .cmd), so ff-pr asks machine/ghApp.ts directly; elsewhere the shim would do the same.
     const env = cmd === 'gh' && process.env.FF_GH_APP_NAMES ? (ghEnvFor(args, process.env, readGhAppTokens(process.env.FF_GH_APP_SESSION_FILE), remotesOf(process.cwd()), Date.now()) as NodeJS.ProcessEnv) : undefined;
     // w5541: git runs no program the checkout's own config names (server/safeGit.ts).
-    const f = isGit(cmd) ? gitFenceSync(args, { env }) : { args, env };
+    const f: { args: string[]; env?: NodeJS.ProcessEnv; refused?: string } = isGit(cmd) ? gitFenceSync(args, { env }) : { args, env };
+    if (f.refused !== undefined) return { code: REFUSED_EXIT, out: '', err: refusedStderr(f.refused) };
     const r = spawnSync(cmd, f.args, { encoding: 'utf8', windowsHide: true, maxBuffer: 32 * 1024 * 1024, timeout: 10 * 60_000, ...(f.env ? { env: f.env } : {}) });
     return { code: r.status ?? (r.error ? 127 : 1), out: r.stdout ?? '', err: r.stderr ?? (r.error ? r.error.message : '') };
   },
   write: (s) => void process.stdout.write(s),
   sleep: (ms) => void Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms),
   evidenceScript: () => findLocalPrEvidence(),
-  updatePlugin: () => updateLocalPlugin(),
+  updatePlugin: () => updateLocalPlugin(process.env, process.platform, pluginClaude(process.env)),
   env: process.env,
   cwd: process.cwd(),
 };
+
+/**
+ * w7004 step 7: the claude ff-pr's plugin update runs: the one the daemon's agents run (FF_AGENT_CLAUDE, which the daemon sets
+ * from its own choice, so daemon.json pinnedClaude 'off' reaches here), else the pinned one, else undefined (the PATH's).
+ */
+export function pluginClaude(env: NodeJS.ProcessEnv, pinned: () => string | undefined = () => pinnedClaude()): string | undefined {
+  return env.FF_AGENT_CLAUDE || pinned();
+}
 
 /** Write the ff-pr shims (sh for Git Bash and macOS/Linux, .cmd for PowerShell) into the agents' bin folder. */
 export function installPrShim(bin: string, node = process.execPath, nodeArgs = process.execArgv.filter((a) => /strip-types|transform-types/.test(a)), script = import.meta.filename): void {
@@ -651,7 +677,7 @@ export function installPrShim(bin: string, node = process.execPath, nodeArgs = p
 }
 
 // Run when started directly (the ff-pr shim).
-if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(import.meta.filename)) {
+if (isMainModule(import.meta.filename)) {
   try {
     process.exit(prMain(process.argv.slice(2), realPrDeps));
   } catch (e) {

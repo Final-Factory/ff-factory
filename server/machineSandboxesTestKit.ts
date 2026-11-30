@@ -3,7 +3,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import http from 'node:http';
@@ -26,13 +25,14 @@ import { copyTree, removeTree, run } from './proc.ts';
 import { readGitStatus } from './gitStatus.ts';
 import { borrowsFrom, configText, finishConversion, gitPathForm, isSlotRepo, isWorktree, keptStashPrefix, worktreeRecordOf } from '../machine/slotRepo.ts';
 import { testRepos } from './testMachine.ts';
+import { tmpDir } from './testTmp.ts';
 import type { Config } from './config.ts';
 import type { GitStatus, ImageInput, PermissionMode, SandboxPoolSettings, SessionInfo, WorkItem } from '../shared/types.ts';
 import { pairRoom, warmText } from '../shared/capacity.ts';
 
 
 // Daemons started here keep their Unity slots mailbox in a folder of their own, not the real one in the home folder.
-process.env.FF_UNITY_SLOTS = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-slots-'));
+process.env.FF_UNITY_SLOTS = tmpDir('ff-slots-');
 
 export const GB = 1024 ** 3;
 
@@ -46,6 +46,9 @@ export const until = async (what: string, cond: () => boolean, ms = 60_000) => {
 
 /** A bare origin and the machine's main clone of it (on master), with a warm Library the clone never commits. */
 export const repos = () => testRepos();
+
+/** w6991: the projects whose editor object the pool released (SandboxEditor.unity.release). */
+export const releasedEditors = new Set<string>();
 
 /** Real git, copy and delete; a stand-in editor (no Unity), and free space the test sets. */
 export function deps(repoPath: string, o: { free?: () => number | undefined; copyBytes?: number; bridge?: (project: string, since: number | undefined, running: Set<string>) => boolean } = {}) {
@@ -70,6 +73,7 @@ export function deps(repoPath: string, o: { free?: () => number | undefined; cop
         },
         status: async () => (running.has(sb.path) ? 'running: pid 4242' : 'not running'),
         editors: () => (running.has(sb.path) ? [{ pid: 4242, ppid: 1, cmd: `Unity -projectPath ${sb.path}` }] : []),
+        release: () => void releasedEditors.add(sb.path),
       },
     }),
     bridgeUp: (p, since) => (o.bridge ? o.bridge(p, since, running) : running.has(p)),
@@ -81,7 +85,7 @@ export function deps(repoPath: string, o: { free?: () => number | undefined; cop
 
 export const SETTINGS = (root: string, over: Partial<SandboxPoolSettings> = {}): SandboxPoolSettings => ({ root, maxSandboxes: 2, maxAgentsPerSandbox: 2, maxUnity: 1, diskWarnGB: 50, diskCriticalGB: 20, ...over });
 
-export function pool(r: ReturnType<typeof repos>, o: { free?: () => number | undefined; copyBytes?: number; settings?: Partial<SandboxPoolSettings>; activity?: (id: string) => { busy: boolean; lastActivityMs: number }; idle?: number; slots?: () => UnitySlots; liveAgents?: (id: string) => number; trim?: PoolOptions['trim']; trimmer?: PoolOptions['trimmer']; releaseSweep?: PoolOptions['releaseSweep']; log?: (l: string) => void; reseedIdleDays?: number; bootTicket?: PoolOptions['bootTicket']; warm?: string[]; bridge?: (project: string, since: number | undefined, running: Set<string>) => boolean; awaitConfigure?: boolean; storeLocked?: () => boolean } = {}) {
+export function pool(r: ReturnType<typeof repos>, o: { free?: () => number | undefined; copyBytes?: number; settings?: Partial<SandboxPoolSettings>; activity?: (id: string) => { busy: boolean; lastActivityMs: number }; idle?: number; slots?: () => UnitySlots; liveAgents?: (id: string) => number; trim?: PoolOptions['trim']; trimmer?: PoolOptions['trimmer']; releaseSweep?: PoolOptions['releaseSweep']; log?: (l: string) => void; reseedIdleDays?: number; bootTicket?: PoolOptions['bootTicket']; warm?: string[]; bridge?: (project: string, since: number | undefined, running: Set<string>) => boolean; awaitConfigure?: boolean; storeLocked?: () => boolean; liveRun?: PoolOptions['liveRun'] } = {}) {
   const events: { text: string; checkpoint?: boolean }[] = [];
   /** The status of each sandbox at every change the portal would be sent, consecutive repeats dropped (w898: the cleanup state's order). */
   const statuses: string[] = [];
@@ -103,6 +107,7 @@ export function pool(r: ReturnType<typeof repos>, o: { free?: () => number | und
       ...(o.trim !== undefined ? { trim: o.trim } : {}),
       ...(o.trimmer ? { trimmer: o.trimmer } : {}),
       ...(o.releaseSweep ? { releaseSweep: o.releaseSweep } : {}),
+      ...(o.liveRun ? { liveRun: o.liveRun } : {}),
       ...(o.log ? { log: o.log } : {}),
       ...(o.reseedIdleDays !== undefined ? { reseedIdleDays: o.reseedIdleDays } : {}),
       ...(o.warm ? { warm: o.warm } : {}),
@@ -228,7 +233,7 @@ export async function twoSandboxes(t: { after: (fn: () => void | Promise<void>) 
   const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   const { token } = mm.register({ id: 'pc', host: 'pc', purpose: 'unused', status: 'ready', repoPath: r.main, home: r.root, portalUrl: url, sandboxRoot: r.sbRoot, maxSandboxes: 2, maxAgentsPerSandbox: 2, maxUnity: 1 });
   const { d: poolDeps } = deps(r.main);
-  const daemon = new Daemon({ portalUrl: url, id: 'pc', token, repoPath: r.main, appDir: path.join(r.root, 'app'), claude: 'no-such-claude', maxSessions: 4, maxEventsFile: null, sandboxCacheTrim: false }, (i, s, o, e) => new FakeAgent(i, s, o, e), PROBES, poolDeps);
+  const daemon = new Daemon({ portalUrl: url, id: 'pc', token, repoPath: r.main, appDir: path.join(r.root, 'app'), claude: 'no-such-claude', pinnedClaude: 'off', maxSessions: 4, maxEventsFile: null, sandboxCacheTrim: false }, (i, s, o, e) => new FakeAgent(i, s, o, e), PROBES, poolDeps);
   t.after(async () => {
     agents.orchestrators.close();
     clearInterval(agents.placeAgainTick);
@@ -246,7 +251,9 @@ export async function twoSandboxes(t: { after: (fn: () => void | Promise<void>) 
   await mm.createSandbox('pc', { name: 'sb1', branch: 'feature/w1' });
   await mm.createSandbox('pc', { name: 'sb2' });
   const sbOf = (id: string) => store.machines.get('pc')?.sandboxes?.find((s) => s.id === id);
-  await until('both ready', () => sbOf('sb1')?.status === 'ready' && sbOf('sb2')?.status === 'ready');
+  // w6852: 5 minutes. Making the two covers some ten git calls (each allowed 120 s, deps()) and a Library copy, and on a loaded
+  // BEAST a 36 s machine-wide stall in that window ran it past the old 60 s (w6834's run 5, w2067's test).
+  await until('both ready', () => sbOf('sb1')?.status === 'ready' && sbOf('sb2')?.status === 'ready', 300_000);
   const path1 = sbOf('sb1')!.path;
   const path2 = sbOf('sb2')!.path;
   // A sandbox's git state read now, as the daemon's own look reads it (every 30 s), and reported to the portal. Not the

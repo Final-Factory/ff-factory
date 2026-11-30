@@ -11,7 +11,9 @@
  * A failed `unity-slot run` names that cause instead of a bare compile failure.
  */
 import fs from 'node:fs';
-import { execFile, spawnSync } from 'node:child_process';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { execFileOffThread } from '../server/spawnThread.ts';
 
 /** A Unity log's CS2012 under Library/Bee: the path it could not write, or undefined. */
 export function beeAccessDenied(log: string): string | undefined {
@@ -34,8 +36,8 @@ export interface CompilerServer {
   dll: string;
 }
 
-/** Each running VBCSCompiler server with its integrity level (Windows; PowerShell reads each process's token). */
-const LIST_SERVERS = String.raw`
+/** A type that reads a process's integrity level's RID from its token (0 when it cannot). */
+const FF_IL = String.raw`
 Add-Type -TypeDefinition @'
 using System; using System.Runtime.InteropServices;
 public static class FfIl {
@@ -54,9 +56,24 @@ public static class FfIl {
   }
 }
 '@
+`;
+
+/** Each running VBCSCompiler server with its integrity level (Windows; PowerShell reads each process's token). */
+const LIST_SERVERS =
+  FF_IL +
+  String.raw`
 @(Get-CimInstance Win32_Process -Filter "Name='dotnet.exe' or Name='VBCSCompiler.exe'" | Where-Object { $_.CommandLine -match 'VBCSCompiler' } | ForEach-Object {
   $dll = if ($_.CommandLine -match '([^"]*VBCSCompiler\.(dll|exe))') { $matches[1].Trim() } else { '' }
   [pscustomobject]@{ pid = [int]$_.ProcessId; rid = [FfIl]::Rid([int]$_.ProcessId); started = $_.CreationDate.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ'); dll = $dll }
+}) | ConvertTo-Json -Compress
+`;
+
+/** Each running Unity.exe with its integrity level and path (Windows), for strayPlan (w6857). Reads only. */
+const LIST_UNITY =
+  FF_IL +
+  String.raw`
+@(Get-CimInstance Win32_Process -Filter "Name='Unity.exe'" | ForEach-Object {
+  [pscustomobject]@{ pid = [int]$_.ProcessId; rid = [FfIl]::Rid([int]$_.ProcessId); exe = [string]$_.ExecutablePath }
 }) | ConvertTo-Json -Compress
 `;
 
@@ -89,23 +106,127 @@ export function compilerServers(platform: NodeJS.Platform = process.platform): C
  * thread, and from beast's Low switch-on (2026-11-24 11:30 UTC) its LoopWatch logged a blocked loop 90-230 times an hour
  * (about 5 before), up to 72 s, until its link heartbeat and the update download's stall check fired late (w5938).
  */
-export function compilerServersAsync(platform: NodeJS.Platform = process.platform): Promise<CompilerServer[]> {
+export async function compilerServersAsync(platform: NodeJS.Platform = process.platform): Promise<CompilerServer[]> {
+  return (await compilerServersLookAsync(platform)) ?? [];
+}
+
+/** The same, but undefined when the look failed (a PowerShell error or its 30 s timeout), so a caller can tell it from none (w6857). */
+export function compilerServersLookAsync(platform: NodeJS.Platform = process.platform): Promise<CompilerServer[] | undefined> {
   if (platform !== 'win32') return Promise.resolve([]);
   return new Promise((resolve) =>
-    execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(LIST_SERVERS, 'utf16le').toString('base64')], { encoding: 'utf8', timeout: 30_000, windowsHide: true }, (err, stdout) =>
-      resolve(err ? [] : parseCompilerServers(stdout)),
+    // w6077: started from the daemon's spawn thread: the PowerShell start itself held BEAST's loop up to 35.5 s.
+    execFileOffThread('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(LIST_SERVERS, 'utf16le').toString('base64')], { encoding: 'utf8', timeout: 30_000, windowsHide: true }, (err, stdout) =>
+      resolve(err ? undefined : parseCompilerServers(stdout)),
     ),
   );
 }
 
-const LOW = (s: CompilerServer) => s.rid > 0 && s.rid < 0x2000;
+/** A running Unity.exe: its integrity level's RID (0 unread) and its path ('' unread). */
+export interface UnityProcess {
+  pid: number;
+  rid: number;
+  exe: string;
+}
+
+/** Parses LIST_UNITY's JSON (one object or an array); undefined when it is not JSON, so the caller spares every server. */
+export function parseUnityProcesses(json: string): UnityProcess[] | undefined {
+  try {
+    const v: unknown = JSON.parse(json.trim() || '[]');
+    const list = Array.isArray(v) ? v : v && typeof v === 'object' ? [v] : [];
+    return list
+      .filter((s): s is Record<string, unknown> => !!s && typeof s === 'object' && Number.isInteger((s as { pid?: unknown }).pid))
+      .map((s) => ({ pid: s.pid as number, rid: Number(s.rid) || 0, exe: String(s.exe ?? '') }));
+  } catch {
+    return undefined;
+  }
+}
+
+/** The running Unity.exe processes, off the event loop (Windows; [] elsewhere); undefined when PowerShell fails. */
+export function unityProcessesAsync(platform: NodeJS.Platform = process.platform): Promise<UnityProcess[] | undefined> {
+  if (platform !== 'win32') return Promise.resolve([]);
+  return new Promise((resolve) =>
+    execFileOffThread('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(LIST_UNITY, 'utf16le').toString('base64')], { encoding: 'utf8', timeout: 30_000, windowsHide: true }, (err, stdout) =>
+      resolve(err ? undefined : parseUnityProcesses(stdout)),
+    ),
+  );
+}
+
+const LOW = (s: { rid: number }) => s.rid > 0 && s.rid < 0x2000;
+
+/** The folder of the Low Unity junctions, one `<version>` junction per install's Editor folder (lowIntegrity.ts lowUnityJunctions). */
+export const lowUnityDir = (root: string) => path.join(root, 'tools', 'unity-low');
 
 /**
- * What to tell the worker after a failed run: a Low-integrity compiler server is running (the cause, whether or not the log
- * shows it yet), or the log's CS2012 under Library/Bee with no such server left. Undefined when neither.
+ * w6857: the one test of a harmful Low compiler server, shared by a failed run's advice and the daemon's sweep. Roslyn names
+ * the pipe by user, elevation and the compiler's folder (w5347), so a Low server that runs through a junction under
+ * `<root>\tools\unity-low` has a pipe of its own that no Medium Unity of the install reaches (from transcripts on BEAST: the
+ * junction's servers ran with `-pipename:Bluj8kns...`, the C:\Program Files install's with `-pipename:OY_z+0hm...`; on
+ * LothDesktop w6814's build compiled at 15:12Z beside junction server 118664). Only a Low server on an install's own path
+ * is stray. One whose dll could not be read names no install and is left alone. With no root known (a shell the daemon did
+ * not start), a path through a `tools\unity-low` folder counts as the junction.
  */
-export function compilerServerAdvice(denied: string | undefined, servers: CompilerServer[]): string | undefined {
-  const low = servers.filter(LOW);
+export function isStrayLowServer(s: { rid: number; dll: string }, root?: string): boolean {
+  if (!LOW(s) || !s.dll) return false;
+  if (!root) return !/[\\/]tools[\\/]unity-low[\\/]/i.test(s.dll);
+  return !path.resolve(s.dll).toLowerCase().startsWith((lowUnityDir(root) + path.sep).toLowerCase());
+}
+
+/** The pids of the stray Low servers (isStrayLowServer). */
+export function strayLowServers(servers: { pid: number; rid: number; dll: string }[], root: string): number[] {
+  return servers.filter((s) => isStrayLowServer(s, root)).map((s) => s.pid);
+}
+
+/** The Editor folder of a server's `...\Editor\Data\DotNetSdkRoslyn\VBCSCompiler.dll` (up 3) or a `...\Editor\Unity.exe` (up 1). */
+function editorFolder(p: string, up: number): string {
+  let d = path.resolve(p).replace(/[\\/]+$/, '');
+  for (let i = 0; i < up; i++) d = d.replace(/[\\/][^\\/]*$/, '');
+  return d.toLowerCase();
+}
+
+/**
+ * w6857: what the sweep may end. A stray server (isStrayLowServer) is spared while a Low Unity of its own install runs, or
+ * a Unity whose integrity or path could not be read: it may be serving that Unity's live build. With no Unity list at all
+ * (PowerShell failed) every stray one is spared. Medium and junction servers are never in either list.
+ */
+export function strayPlan(servers: CompilerServer[], unity: UnityProcess[] | undefined, root?: string): { end: CompilerServer[]; spare: { server: CompilerServer; by?: number }[] } {
+  const end: CompilerServer[] = [];
+  const spare: { server: CompilerServer; by?: number }[] = [];
+  for (const s of servers.filter((x) => isStrayLowServer(x, root))) {
+    if (!unity) {
+      spare.push({ server: s });
+      continue;
+    }
+    const home = editorFolder(s.dll, 3);
+    const live = unity.find((u) => (u.rid === 0 || LOW(u)) && (!u.exe || editorFolder(u.exe, 1) === home));
+    if (live) spare.push({ server: s, by: live.pid });
+    else end.push(s);
+  }
+  return { end, spare };
+}
+
+/**
+ * w6857: the warn-only sweep's log lines that are new. `said` holds each server's last logged line by pid; pids no longer
+ * running (not in `running`) are dropped, and a line already logged for its pid is not logged again. Call it only after a
+ * look that worked: a failed look reads as no servers and would make every line new again.
+ */
+export function newStrayLines(said: Map<number, string>, running: number[], lines: (readonly [number, string])[]): string[] {
+  for (const pid of [...said.keys()]) if (!running.includes(pid)) said.delete(pid);
+  const out: string[] = [];
+  for (const [pid, line] of lines) {
+    if (said.get(pid) === line) continue;
+    said.set(pid, line);
+    out.push(line);
+  }
+  return out;
+}
+
+/**
+ * What to tell the worker after a failed run: a stray Low-integrity compiler server is running (isStrayLowServer: the cause,
+ * whether or not the log shows it yet), or the log's CS2012 under Library/Bee with no such server left. Undefined when
+ * neither. `root` is the worker root, whose junction servers are harmless (w6857).
+ */
+export function compilerServerAdvice(denied: string | undefined, servers: CompilerServer[], root?: string): string | undefined {
+  const low = servers.filter((s) => isStrayLowServer(s, root));
   if (low.length) {
     const list = low.map((s) => `pid ${s.pid} (started ${s.started}, ${s.dll || 'VBCSCompiler'})`).join(', ');
     return (

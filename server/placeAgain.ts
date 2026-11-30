@@ -22,6 +22,7 @@
  * moved worker resumes its own conversation (Claude Code finds a session by its id in any project folder: measured on
  * 2026-10-07 with the CLI 2.1.292 and the Agent SDK's 2.1.284) and its next message says where it is now.
  */
+import { newCost, timedCost, type Cost } from './placeCost.ts';
 import { gameSandboxes, isLight } from '../shared/sandboxKind.ts';
 import { agentState, holdsSandbox, HOLD_PLACE_MS, OVERDUE_MS, utcTime } from '../shared/agentState.ts';
 
@@ -30,7 +31,7 @@ import type { Machine, MachineSandbox, SessionInfo, WorkItem } from '../shared/t
 import type { SaveResult } from './saveWork.ts';
 import { unityInstanceName } from '../shared/unityInstance.ts';
 import type { WorkPriority } from '../shared/types.ts';
-import { PREEMPT_STANDS_MS, RECLAIM_STANDS_MS, pickReclaim, preemptNotice, preemptResume, protectedUntil, rankOf, topPriority, type Pressure, type SandboxHolders } from './priorityReclaim.ts';
+import { PREEMPT_STANDS_MS, RECLAIM_STANDS_MS, outrankedOn, pickReclaim, preemptNotice, preemptResume, protectedUntil, rankOf, topPriority, type Pressure, type SandboxHolders } from './priorityReclaim.ts';
 
 /**
  * A stopped worker's check-in further away than this releases its sandbox. Moving it costs a few minutes when it comes
@@ -64,6 +65,31 @@ const span = (ms: number) => {
 export const LIGHT_GRACE_MS = 15 * 60_000;
 /** w5924: a light folder whose delete was refused (unpushed work in it) is tried again after this. */
 export const LIGHT_RETRY_MS = 6 * 3_600_000;
+
+/**
+ * w6993: config lightSweepLeft as read. Unset is "on" (w7077, lothsahn's go: "turn the light folder sweep on"); a value it
+ * does not know (a hand-edited config) is "warn", the side that deletes nothing.
+ */
+export function lightSweepLeftMode(v: unknown): 'off' | 'warn' | 'on' {
+  if (v === undefined || v === null) return 'on';
+  return v === 'off' || v === 'on' ? v : 'warn';
+}
+
+/**
+ * w6993: a worker recorded under a light folder's id that left it (released from an earlier folder of that id, or moved on)
+ * and is not live, running, asking, or due a check-in or a queued message: its open work does not hold this folder.
+ */
+/** w6993: the folder was made after `at` (a worker released then left an earlier folder of this id). Unknown times: no. */
+export function madeAfter(sb: MachineSandbox, at: string): boolean {
+  const made = Date.parse(sb.createdAt);
+  const left = Date.parse(at);
+  return Number.isFinite(made) && Number.isFinite(left) && made > left;
+}
+
+export function leftLightFolder(s: SessionInfo, live: boolean, now: number): boolean {
+  if (!s.placeReleased || live || s.status !== 'stopped' || s.pendingPermissions.length > 0 || s.queuedSend) return false;
+  return !(s.wakeAt && Date.parse(s.wakeAt) > now);
+}
 
 /** A worker created this recently that has not run a turn yet is about to start (its brief waits for its sandbox). */
 const STARTING_MS = 60 * 60_000;
@@ -469,6 +495,8 @@ export interface PlaceAgainDeps {
   makeLight?: (machineId: string, why: string) => Promise<MachineSandbox>;
   /** w5924: delete an empty light folder (MachineManager.deleteLightFolder); its daemon refuses one that holds unpushed work. */
   dropLight?: (machineId: string, id: string) => Promise<unknown>;
+  /** w6993: config lightSweepLeft, read live (lightSweepLeftMode; unset is "on", w7077). */
+  lightSweepLeft?: () => unknown;
   /** Run the release pass again soon (a worker was just stopped to release its sandbox: w890 frees it within a minute of its turn's end). */
   soon?: () => void;
   /** Runs a release pass (w2026): AgentManager indexes the requests by worker for its length, so workOver, ciWait and waitOn read a worker's own requests, not all of them. */
@@ -508,6 +536,8 @@ export interface PlaceAgainDeps {
    * Read once a pass: claims() and answer() read the pass's copy, since computing it reads free(), which reads claims().
    */
   pressure?: () => readonly Pressure[];
+  /** w6432: requests whose start failed a moment ago (Agents.failedStartPressure), as pressure on the computer they were started on. */
+  failedStarts?: () => readonly Pressure[];
   /**
    * w3588: each Queued pair run (Agents.pairPlan) with the computers where one free sandbox lets it start, read once a pass
    * as pressure is. A released worker of no higher priority yields such a computer to it: it neither claims it nor holds it
@@ -578,6 +608,8 @@ export class PlaceAgain {
   /** w5924: light agent folders being deleted, and when a delete was refused (unpushed work), by "<machine>/<folder>". */
   private readonly dropping = new Set<string>();
   private readonly dropRefused = new Map<string, number>();
+  /** w6993: the light folders (machine/id@createdAt) lightSweepLeft "warn" has journalled as ones "on" would delete. */
+  private readonly leftWarned = new Set<string>();
   /** "<machine>/<sandbox>" to when and why its last save failed. */
   private readonly saveFailed = new Map<string, { at: number; why: string }>();
   /** Saves under way, for tests to wait on. */
@@ -611,13 +643,54 @@ export class PlaceAgain {
     this.d = d;
   }
 
+  /** w6432: when each warn-only line (warnOnce) was last logged, by its key. */
+  private readonly warned = new Map<string, number>();
+
+  /**
+   * w6432: the queued game work (or a start that just failed) of strictly higher rank than `mine` that a free game sandbox
+   * on `machineId` is for (priorityReclaim.ts outrankedOn), from the pass's pressure. Undefined: none.
+   */
+  outranking(mine: number, machineId: string): Pressure | undefined {
+    const failed = this.d.failedStarts?.() ?? [];
+    if (!this.pressureNow.length && !failed.length) return undefined;
+    return outrankedOn([...this.pressureNow, ...failed], mine, machineId);
+  }
+
+  /** w6432: log a warn-only line once per key in 10 minutes, so a decision taken every pass is not logged every pass. */
+  warnOnce(key: string, line: string): void {
+    const now = this.now();
+    const was = this.warned.get(key);
+    if (was !== undefined && now - was < 10 * 60_000) return;
+    if (this.warned.size > 500) for (const [k, at] of this.warned) if (now - at >= 10 * 60_000) this.warned.delete(k);
+    this.warned.set(key, now);
+    console.warn(line);
+  }
+
   private now() {
     return (this.d.now ?? Date.now)();
   }
 
+  /**
+   * w6381: facts() by its sessions list: within a claims memo that list is the memo's own (sessionsOn), so a machine's facts are
+   * made once until claimsChanged; outside one every call filters afresh and gets a new list. describeAllSandboxes asked facts
+   * per agent line, 0.7 s of its 1.8 s block at 10:44Z on 2026-11-27 (stall profile: facts, inSandbox).
+   */
+  private readonly factsMemo = new WeakMap<SessionInfo[], PlaceFacts>();
+  /** w6381: how many times claims() worked a machine's claims out (not a memo hit), for the tests. */
+  claimsMade = 0;
+
   private facts(machineId: string): PlaceFacts {
+    const sessions = this.sessionsOn(machineId);
+    const kept = this.claimsMemo && this.factsMemo.get(sessions);
+    if (kept) return kept;
+    const made = this.factsOf(machineId, sessions);
+    if (this.claimsMemo) this.factsMemo.set(sessions, made);
+    return made;
+  }
+
+  private factsOf(machineId: string, sessions: SessionInfo[]): PlaceFacts {
     return {
-      sessions: this.sessionsOn(machineId),
+      sessions,
       live: this.d.isLive,
       unityHolders: this.d.unityHolders(machineId),
       now: this.now(),
@@ -686,6 +759,14 @@ export class PlaceAgain {
   claims(machineId: string): Map<string, string> {
     const memo = this.claimsMemo?.get(machineId);
     if (memo) return memo;
+    this.claimsMade++;
+    return timedCost(this.claimsCost, () => this.claimsWork(machineId));
+  }
+
+  /** w6428: time spent in claims() work, outermost calls only (the page's 'place' line). */
+  readonly claimsCost: Cost = newCost();
+
+  private claimsWork(machineId: string): Map<string, string> {
     const m = this.d.machine(machineId);
     const out = new Map<string, string>();
     if (!m) return out;
@@ -709,8 +790,14 @@ export class PlaceAgain {
    * higher priority that a free sandbox there would make room for. Its resume claims no sandbox there meanwhile.
    */
   private yieldsTo(s: SessionInfo, machineId: string): Pressure | PairWant | undefined {
-    if ((!this.pressureNow.length && !this.pairsNow.length) || !this.d.priorityOf) return undefined;
+    if (!this.d.priorityOf) return undefined;
     const mine = rankOf(this.d.priorityOf(s));
+    // w6432: urgent and frantic work that lacks a seat there too (preemptOn), and a start that just failed there, count as
+    // well: w3507 read only the computers where a free sandbox is all the queued work lacks, and fa2c6212 (w6430, normal)
+    // resumed into lothdesktop/slot2 at about 15:28Z on 2026-11-27, the sandbox it had given up for w6431 (frantic).
+    const outranked = this.outranking(mine, machineId);
+    if (outranked) return outranked;
+    if (!this.pressureNow.length && !this.pairsNow.length) return undefined;
     // w3588: a pair run the sandbox would start goes first from its own priority up, as its hold does against single work
     // (w1945). Live on 2026-11-08: beast/slot1 was released at 05:34:53Z with w3562 (high) holding biscuit for one leg and
     // fitting beast for the other, and at 05:35:15Z d3f81fb1 held it again for its check-in; pairs were never in pressure.
@@ -1111,21 +1198,50 @@ export class PlaceAgain {
   private lightSweep(did: string[]) {
     if (!this.d.dropLight || !this.d.machines) return;
     const now = this.now();
+    // w6769: the store's sessions grouped by machine and folder once, in store order: a copy and filter of every session per
+    // light folder was the release pass's largest own time (lightSweep 21 s of its 267 s of blocks, 05-12Z on 2026-11-28).
+    // Nothing below moves a session to another machine or folder, so the groups hold for the whole sweep.
+    let byFolder: Map<string, SessionInfo[]> | undefined;
+    const sessionsIn = (machineId: string, sandbox: string): SessionInfo[] => {
+      if (!byFolder) {
+        byFolder = new Map();
+        for (const s of this.d.sessions()) if (s.machineId && s.machineSandbox) (byFolder.get(`${s.machineId}\0${s.machineSandbox}`) ?? byFolder.set(`${s.machineId}\0${s.machineSandbox}`, []).get(`${s.machineId}\0${s.machineSandbox}`)!).push(s);
+      }
+      return byFolder.get(`${machineId}\0${sandbox}`) ?? [];
+    };
     for (const m of this.d.machines()) {
       if (!this.d.online(m.id) || !this.d.light?.(m.id)) continue;
       for (const sb of m.sandboxes ?? []) {
         if (!isLight(sb) || sb.status !== 'ready') continue;
         const key = `${m.id}/${sb.id}`;
         if (this.dropping.has(key) || now - Date.parse(sb.createdAt) < LIGHT_GRACE_MS || now - (this.dropRefused.get(key) ?? -Infinity) < LIGHT_RETRY_MS) continue;
-        const here = [...this.d.sessions()].filter((s) => s.machineId === m.id && s.machineSandbox === sb.id);
-        if (here.some((s) => this.d.isLive(s.id) || s.status !== 'stopped' || s.pendingPermissions.length > 0 || !this.d.workOver(s))) continue;
+        const here = sessionsIn(m.id, sb.id);
+        const holders = here.filter((s) => this.d.isLive(s.id) || s.status !== 'stopped' || s.pendingPermissions.length > 0 || !this.d.workOver(s));
+        let left: SessionInfo[] = [];
+        if (holders.length) {
+          // w6993: a folder id is reused (the first free one), and the store keeps every worker it ever had under it. One
+          // released from an earlier folder of this id (placeReleased; a worker placed in a folder has it cleared) left it:
+          // its open work resumes in a new folder (toLight), so it holds this one only while it is live, running, asking, or
+          // has a check-in or queued message ahead.
+          left = holders.filter((s) => leftLightFolder(s, this.d.isLive(s.id), now));
+          const mode = lightSweepLeftMode(this.d.lightSweepLeft?.());
+          if (mode === 'off' || left.length < holders.length) continue;
+          if (mode === 'warn') {
+            const seen = `${key}@${sb.createdAt}`;
+            if (!this.leftWarned.has(seen)) {
+              this.leftWarned.add(seen);
+              console.log(`place again: would delete the light agent folder ${key} (lightSweepLeft "warn", w6993): only workers that left it hold it: ${left.map((s) => s.id).join(', ')}`);
+            }
+            continue;
+          }
+        }
         for (const s of here) {
           if (s.placeReleased) continue;
           s.placeReleased = { at: new Date(now).toISOString(), sandbox: sb.id, branch: '', why: 'its work is over and its light agent folder was deleted (w5924)' };
           this.d.save(s);
         }
         this.dropping.add(key);
-        did.push(`deleting the light agent folder ${key}: ${here.length ? `its worker${here.length > 1 ? 's' : ''} ${here.map((s) => s.id).join(', ')} stopped with ${here.length > 1 ? 'their' : 'its'} work over` : 'no worker is in it'} (w5924)`);
+        did.push(`deleting the light agent folder ${key}: ${here.length ? `its worker${here.length > 1 ? 's' : ''} ${here.map((s) => s.id).join(', ')} stopped with ${here.length > 1 ? 'their' : 'its'} work over` : 'no worker is in it'}${left.length ? `, or left it earlier with work open elsewhere (${left.map((s) => s.id).join(', ')}; lightSweepLeft "on", w6993)` : ''} (w5924)`);
         const p = this.d
           .dropLight(m.id, sb.id)
           .then(() => {
@@ -1277,7 +1393,9 @@ export class PlaceAgain {
     // w5924: where its daemon makes light folders, back in its own one, else into a new one of its own.
     if (this.d.light?.(m.id) && this.d.makeLight) {
       const own = m.sandboxes?.find((x) => x.id === info.machineSandbox);
-      if (isLight(own) && own!.status === 'ready') {
+      // w6993: not a folder the light sweep is deleting (its work would go with it), and not a folder made after it left:
+      // lightName reuses the first free id, so that one is another worker's, not the one it left.
+      if (isLight(own) && own!.status === 'ready' && !this.dropping.has(`${m.id}/${own!.id}`) && !madeAfter(own!, r.at)) {
         // Its own folder is still there: it resumes in it, as it left it.
         this.changes++;
         delete info.placeReleased;

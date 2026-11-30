@@ -9,10 +9,11 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { DAEMON_ONLY_CHILDREN, MEDIUM_ONLY_CHILDREN } from '../server/claudeHome.ts';
+import { DAEMON_ONLY_CHILDREN, MEDIUM_ONLY_CHILDREN, SLOT_HOMES_CHILD, slotProjectsLinked } from '../server/claudeHome.ts';
 import type { SpawnedProcess, SpawnOptions } from '@anthropic-ai/claude-agent-sdk';
 import { FENCE_READ_ALLOW, fenceRootReadBack } from '../server/daemonReads.ts';
 import { openChildren } from './lowIntegrity.ts';
+import { sharedLockParents } from './sharedLockPaths.ts';
 import { STORE_CHILD } from './storeLock.ts';
 import { sessionIdOf } from '../server/workerFence.ts';
 import { TRANSCRIPTS, finishNewTranscripts, linkTranscripts, ownTranscriptArgs } from './transcriptLock.ts';
@@ -48,8 +49,14 @@ export interface WriteLockPaths {
   home?: string;
   /** The system temp folder Unity writes whatever TMPDIR says (default /tmp): create-only, its .dotnet writable. */
   tmp?: string;
-  /** More writable folders, each with its reason in daemon.json (`writeLockExtra`). */
+  /**
+   * More writable folders, each with its reason in daemon.json (`writeLockExtra`). One that holds a folder kept read-only
+   * (the root, one of the locked children such as tools-medium, or a folder in one, the shims among them) is left out, told through `dropped`:
+   * Landlock grants add up and cannot be denied back (w5899, w5872's review).
+   */
   extra?: string[];
+  /** Told of each `extra` or `extraRoots` folder left out, and why. */
+  dropped?: (folder: string, why: string) => void;
   /** The configured temp and sandboxes folders: one in the root opens its root child too (w5569). */
   workFolders?: (string | undefined)[];
   /**
@@ -59,6 +66,13 @@ export interface WriteLockPaths {
   transcriptLock?: boolean;
   /** w5614: the store lock holds (machine/storeLock.ts): the main clone (`repo`) stays read-only. */
   lockStore?: boolean;
+  /**
+   * w5615: the shared lock is on (machine/sharedLockPaths.ts): players and seed stay closed, and cache and tools are opened
+   * child by child (ff-landlock.py --rw-children), less the locked seeds and tools children, so a worker can neither write
+   * them nor rename them out of their folder. Their children are listed when each locked worker starts; one made later is
+   * not writable (the daemon makes the workers' own beforehand, makeSharedLockDirs).
+   */
+  sharedLock?: boolean;
 }
 
 /**
@@ -81,21 +95,40 @@ export function writeLockArgs(p: WriteLockPaths): string[] {
   const except = new Set<string>(LOCKED_CHILDREN);
   if (path.dirname(app) === root) except.add(path.basename(app));
   if (p.lockStore) except.add(STORE_CHILD);
+  const parents = p.sharedLock ? sharedLockParents() : new Map<string, Set<string>>();
+  if (p.sharedLock) for (const c of ['players', 'seed', ...[...parents.keys()].filter((k) => !k.includes('/'))]) except.add(c);
   // /dev: null, tty, shm, the GPU. /proc: a process's own oom_score_adj (Unity sets it); file modes still decide the rest.
   const args = ['--rw', '/dev', '--rw', '/proc'];
   // Only the root's folders workers write (w5569, as Windows since w5539): a portal, an instances folder or any new root
   // folder stays read-only until listed. A listed folder missing at start is skipped by ff-landlock.py (read-only), so
   // the daemon makes the missing ones before each locked worker starts (makeOpenRootChildren, w5676).
   for (const c of openChildren(root, p.workFolders ?? [], except)) args.push('--rw', path.join(root, c));
+  // w5615: a folder on the way to a locked one opens its other children only; one on the way below it (cache/nuget) the same.
+  for (const [dir, locked] of parents) {
+    if (!dir.includes('/') && !openChildren(root, p.workFolders ?? [], LOCKED_CHILDREN).includes(dir)) continue;
+    args.push('--rw-children', path.join(root, ...dir.split('/')));
+    for (const n of [...locked].sort()) args.push('--except', n);
+  }
   // w5702: off, the transcripts folder is open whole, and made ahead (makeOpenRootChildren) even before any `on`, so a
   // claude locked before the switch keeps its own transcript once the switch moves them there (w5718's review).
   if (!p.transcriptLock) args.push('--rw', path.join(root, TRANSCRIPTS));
-  for (const r of p.extraRoots ?? []) args.push('--rw', r);
+  // w5899: a grant over a locked folder would open it (tools-medium/shims is first on every agent's PATH).
+  const locked = [...except].map((c) => path.join(root, c));
+  const opens = (e: string) => locked.find((l) => l === path.resolve(e) || l.startsWith(path.resolve(e) + path.sep) || path.resolve(e).startsWith(l + path.sep));
+  const keep = (e: string) => {
+    const l = opens(e);
+    if (l) p.dropped?.(e, `it holds or is inside ${l}, which workers must not write`);
+    return !l;
+  };
+  for (const r of (p.extraRoots ?? []).filter(keep)) args.push('--rw', r);
   if (p.unitySlots) args.push('--rw', p.unitySlots);
   if (p.runtimeDir) args.push('--sock', path.join(p.runtimeDir, 'cc-socks'));
   // w5562: the user bus and the systemd user manager's own sockets, through which `systemd-run --user` starts a job
   // outside the lock (measured escaping on biscuit, w5463). Needs Landlock ABI 9 (Linux 7.1); a no-op before it.
   if (p.runtimeDir) args.push('--deny-unix', path.join(p.runtimeDir, 'bus'), '--deny-unix', path.join(p.runtimeDir, 'systemd'));
+  // w7025: the read log's root helper's socket folder. Its peer check (no no_new_privs) refuses a worker already; this keeps
+  // workers from even connecting once Landlock can (ABI 9).
+  if (p.runtimeDir) args.push('--deny-unix', '/run/ffw-readlog');
   if (p.home) args.push('--rw', path.join(p.home, '.config', 'unity3d'), '--rw', path.join(p.home, '.local', 'share', 'unity3d'));
   // Unity ignores TMPDIR for its sockets (/tmp/Unity-Upm-<pid>.sock, Unity-ShaderCompilerIPC-*.sock, ilpp.sock-<hash>)
   // and its shader compiler's lock (/tmp/Unity-ShaderCompilerIPC-*.lock, opened O_RDONLY|O_CREAT and flock'd), and its
@@ -107,9 +140,11 @@ export function writeLockArgs(p: WriteLockPaths): string[] {
   // without it.
   if (p.home) {
     const tmp = p.tmp ?? '/tmp';
-    args.push('--create', tmp, '--rw', path.join(tmp, DOTNET_DIR));
+    // w6437: never through a link. /tmp is everyone's: a process outside the fence (another account, a worker under off or
+    // warn) may make /tmp/.dotnet a symlink first, and a plain --rw would follow it and grant the write where it leads.
+    args.push('--create', tmp, '--rw-nofollow', path.join(tmp, DOTNET_DIR));
   }
-  for (const e of p.extra ?? []) args.push('--rw', e);
+  for (const e of (p.extra ?? []).filter(keep)) args.push('--rw', e);
   return args;
 }
 
@@ -126,7 +161,7 @@ export function writeLockSpawner(args: string[], o: { python?: string; script?: 
     for (let i = 0; i < args.length - 1; i++) {
       try {
         if (args[i] === '--sock') fs.mkdirSync(args[i + 1], { recursive: true, mode: 0o700 });
-        else if (args[i] === '--rw' && path.basename(args[i + 1]) === DOTNET_DIR) makeDotnetShm(args[i + 1]);
+        else if ((args[i] === '--rw' || args[i] === '--rw-nofollow') && path.basename(args[i + 1]) === DOTNET_DIR) makeDotnetShm(args[i + 1]);
       } catch {
         /* the rule is skipped and the write refused: the agent says so */
       }
@@ -159,10 +194,17 @@ export function writeLockSpawner(args: string[], o: { python?: string; script?: 
 function transcriptRules(t: string, s: SpawnOptions, log: (line: string) => void): { args: string[]; sid?: string } {
   const sid = sessionIdOf(s.args);
   const home = s.env.CLAUDE_CONFIG_DIR;
-  // Only the root's own Claude home (w5718's review): another home's `projects` would be hidden from its resumes.
-  if (!sid || !home || path.resolve(home) !== path.join(path.dirname(t), 'claude')) return { args: [] };
+  // Only the root's own Claude home (w5718's review): another home's `projects` would be hidden from its resumes. w5616: or a
+  // slot's own home in it (claudeHome.ts ensureSlotHome), whose `projects` leads through the root's own home's.
+  const shared = path.join(path.dirname(t), 'claude');
+  const slotHome = !!home && path.dirname(path.resolve(home)) === path.join(shared, SLOT_HOMES_CHILD);
+  if (!sid || !home || (path.resolve(home) !== shared && !slotHome)) return { args: [] };
+  if (slotHome && !slotProjectsLinked(home, shared)) {
+    log(`transcript lock: ${home}'s projects does not lead to ${path.join(shared, 'projects')}; ${sid} starts with no transcript rule and its transcript writes are refused`);
+    return { args: [], sid };
+  }
   try {
-    const did = linkTranscripts(path.dirname(t), home);
+    const did = linkTranscripts(path.dirname(t), shared);
     if (did) log(`transcript lock: ${did}`);
     return { args: ownTranscriptArgs(t, sid, s.cwd), sid };
   } catch (e) {
@@ -200,11 +242,39 @@ export function makeOpenRootChildren(root: string, args: string[], appDir?: stri
   return made;
 }
 
-/** /tmp/.dotnet and its shm, world-writable and sticky like the .NET runtime makes them (pal/src/sharedmemory). */
+/**
+ * /tmp/.dotnet and its shm, world-writable and sticky like the .NET runtime makes them (pal/src/sharedmemory). Workers
+ * write both, and the daemon makes them unfenced, as the person, so nothing here follows a link (w6358's review of
+ * w5631: a worker that swapped the new folder for a link to ~/.ssh between the mkdir and a path chmod got that folder
+ * chmod 1777, 1 in 70,000 starts on m5). Each folder is opened O_NOFOLLOW|O_DIRECTORY and chmodded through that handle;
+ * shm is made through the handle of the folder above it (/proc/self/fd), so a swap of /tmp/.dotnet cannot move it.
+ */
 export function makeDotnetShm(dir: string): void {
-  for (const d of [dir, path.join(dir, 'shm')]) {
-    if (fs.existsSync(d)) continue;
-    fs.mkdirSync(d);
-    fs.chmodSync(d, 0o1777);
+  const top = stickyDir(dir);
+  if (top === undefined) return;
+  try {
+    const shm = stickyDir(`/proc/self/fd/${top}/shm`);
+    if (shm !== undefined) fs.closeSync(shm);
+  } finally {
+    fs.closeSync(top);
   }
+}
+
+/** Makes `p` (one level), opens it without following a link, and makes it 1777 through the handle if this call made it; undefined when `p` is a link or not a folder. */
+function stickyDir(p: string): number | undefined {
+  let made = false;
+  try {
+    fs.mkdirSync(p);
+    made = true;
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
+  }
+  let fd: number;
+  try {
+    fd = fs.openSync(p, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+  } catch {
+    return undefined; // a link (ELOOP) or a file (ENOTDIR) a worker put there: left alone
+  }
+  if (made) fs.fchmodSync(fd, 0o1777);
+  return fd;
 }

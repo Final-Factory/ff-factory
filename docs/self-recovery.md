@@ -57,7 +57,10 @@ version: it copies the current helper script and registers new actions (it is id
 starts at logon (the `ffsb-server` task). After a reboot without automatic logon nothing comes back
 until someone logs in, so the helper refuses. To allow reboots as a last resort, set up automatic
 logon with Sysinternals Autologon, which stores the password as an LSA secret, not in plain text.
-Prefer to leave it off and fix what makes reboots necessary.
+Prefer to leave it off and fix what makes reboots necessary. The daemon's supervisor reads the same setup (w6792) to tell a
+machine that comes back by itself after a reboot: on such a machine a daemon still stuck 15 minutes after the stuck state
+began, with no working daemon brought back, reboots the machine, and the portal shows when and why ([machines.md](machines.md),
+"A machine that reboots itself").
 
 ## 2. The host guard (`server/hostHealth.ts`)
 
@@ -239,6 +242,41 @@ paused listener is in SIGSTOP, so it does not poll at all. After SIGCONT it open
 `status=Busy` only if it was already stuck before the pause. What the pause can do is hide a stuck listener for as long
 as a bench turn lasts. Rule (b) picks it up 10 minutes after the turn ends.
 
+### Windows CI runners at Normal priority (w6163)
+
+A Windows runner started through its scheduled task (`Start-ScheduledTask`, which the daemon uses to start one again) runs
+at the task's priority. The default is 7: BelowNormal class, I/O Low and memory priority 2, and its jobs inherit all
+three. At logon it starts from the Startup folder's `.cmd` at Normal. Of the task priorities, only 4 starts a process at
+Normal in all three; 5 and 6 lower the memory priority.
+
+`machine/runnerPriority.ts` runs once a minute from `machine/daemon.ts` and looks only at ffu- runners.
+- **The task.** It reads each running listener's scheduled task at the first tick, for a runner folder not seen before,
+  and every hour.
+- **The processes.** It reads the class, I/O and memory priority of the listener and of the cmd.exe and conhost.exe it
+  runs under, when the listener is new. Under enforce it looks again 30 minutes after a raise that failed or stayed low,
+  or whose class reads below Normal again. run.cmd starts a relaunched listener (a new pid) under the same cmd. Each pid
+  is checked to be the runner's own image (Runner.Listener.exe, then cmd.exe or conhost.exe) and no younger than its
+  child before anything is read or set.
+
+Under `enforce` (the machines `RUNNER_PRIORITY_ENFORCE` lists):
+- It sets a task above 4 to 4 with `Set-ScheduledTask`. That is the user's own task, so no elevation is needed; the
+  Schedule service rewrites its own copy of the task.
+- It raises each of those processes below Normal to Normal in all three priorities (SetPriorityClass, ProcessIoPriority,
+  ProcessMemoryPriority) and reads them back, so the jobs started after that run at Normal.
+- Nothing is restarted, a job already running keeps its priority, and a process above Normal is left alone.
+- A runner running a job has its task set at the first tick it is between jobs.
+- A "parent" that started after its child is a stranger with a reused pid: the chain ends there and it is left alone.
+- A raise that fails or does not hold is tried again after 30 minutes, not every minute.
+
+The first step listed no machine and only logged (lothsahn's lockout rule). Its lines on LothDesktop (2026-11-26 20:22Z)
+showed both tasks at 7 and both listeners at BelowNormal, I/O 1, memory 2, read at the daemon's Medium integrity. The
+second step lists LothDesktop. BEAST stays log-only in code: `enforce` in its daemon.json is read as `warn`, and
+`ops_worker runner_priority enforce` is refused for it, under Ben's standing hold on its
+system settings. daemon.json `runnerPriority` (`off`, `warn` or `enforce`) overrides the default at the daemon's start;
+`ops_worker machine_update runner_priority warn` sets it with nobody at the machine, and is the recovery. A failure is
+logged once and changes nothing else. ffu's
+`install-ffu-runner.ps1` registers new tasks at 4 with no 72-hour limit (ffu #1204).
+
 ### Runner temp folders on macOS and Windows (w5999)
 
 On Linux each runner unit's `ff-runner-tmpdir.conf` drop-in (w5834) puts its temp files inside the worker root. The
@@ -271,6 +309,292 @@ up to 24 hours, then said and dropped. One seen back 6 minutes after its restart
 for that temp folder, across daemon restarts too. Every action is a `runner env:` line in the daemon log; nothing here
 ever stops an agent from starting. Tests: `server/w5999RunnerEnv.test.ts`.
 
+### A runner whose live environment drifted is healed (w7013)
+
+The one restart above, and Linux's (w5834), used to be the last word: a listener still without the values after it was
+left running for good. On m5 on 2026-11-29 (w7012) that kept the lens-scout runner on another install's temp folder: its
+plist held ffw's `TMPDIR`, but `launchctl print` showed the job loaded with ben-factory's, from a relaunch while the two
+installs were still rewriting the plist in turn. Now a later mismatch is a heal (`machine/runnerHeal.ts`), on every OS:
+the daemon reads what the running listener has (macOS: `launchctl print`'s loaded values of the keys that differ; Linux:
+`/proc/<pid>/environ`, `TMPDIR` and `DOTNET_EnableDiagnostics`; Windows: the `.env` changed after the listener started) and,
+while the listener is idle, restarts it once for that value. A value it was already restarted for is said once and left
+running; a different one earns one more restart; at most 3 restarts for its environment per runner in 24 hours, the
+first one included, on every OS. On Linux the first restart is still for `TMPDIR` alone (w5834): a listener with the right
+`TMPDIR` but `DOTNET_EnableDiagnostics` on is a heal, so it obeys the setting below. The restarts are kept in
+`<root>/tmp/runner-env.json` (macOS, Windows) or `<root>/tmp/runner-units.json` (Linux, w7046), so a daemon restart never
+repeats one and the 3 a day hold across it; Linux's w5834 first restart may come once per daemon run, but never for a value
+a kept restart was already for. Only the owning install heals (w6853), never under a load-gate hold (a just-started or
+reconnecting listener is neither paused nor busy, w7046), and never a busy, paused or operations runner (`ff-ops-runner`,
+w3424; Linux's first TMPDIR restart is as w5834 made it).
+
+`daemon.json` `runnerEnvHeal` sets it, read at every look: `"warn"` (unset, unknown or an unreadable `daemon.json`: stage 1)
+only logs `would restart it once`, `"enforce"` restarts, `"off"` does neither. Every heal line starts `runner units:` in
+the daemon log. Tests: `server/w5999RunnerEnv.test.ts`, `server/w5263RunnerUnits.test.ts`.
+
+Set it with `ops_worker machine_update runner_env_heal off|warn|enforce` (installer `--runner-env-heal`, install.ps1
+`-RunnerEnvHeal`), every OS; unset carries what daemon.json has. `enforce` only with lothsahn's go; `warn` is the way back.
+The daemon says the mode at start, on every OS: `runner env heal: enforce (w7013)` (or `off`, `warn`; an unset or unknown
+value is named and counts as `warn`), beside `runner ownership:`. The heal still reads daemon.json at every look.
+
+### The runners' ci-park hook copies stay fresh (w6847)
+
+The game repo's job-started hook (`scripts/bench/install_ci_runner_hook.sh`) runs copies of `bench_queue.py` and
+`ci_runner_hook.sh` in `<runner>/bench-hook/`, and nothing refreshed them: copies from before w5545 (game repo
+f64dd40a91, 2026-11-25) read `<root>/tmp/bench.lock`, not the daemon's `<root>/daemon/bench.queue`, and parked no job
+during an exclusive timing (biscuit's ffu-biscuit-2, w6839; BEAST's two runners, w6841/w6849). Every 10 minutes
+`machine/hookRefresh.ts` reads both files at origin/master in the main clone (`git cat-file` with `GIT_OPTIONAL_LOCKS=0`,
+the clone is not changed), with every earlier blob each had there (`git log --raw`), and rewrites each installed copy
+that differs (beside it, then renamed over it, its mode kept), in every running runner this instance owns that is not an
+operations runner. Two fences no setting opens (review of #1611, w6891): only a runner folder inside this install's worker
+root is written (`insideRoot`: realpath, case and drive folded on Windows, so `C:\Users\rydin\ffu-runner` on BEAST, m3's
+`~/ffu-runner` and a link out of the root stay the installer's or an ops job's, and a second instance on BEAST never writes
+Final Factory's runners), and only a copy that is one of the file's earlier blobs on origin/master is replaced (a copy
+from a newer master than a clone nobody fetched, or edited by hand, is said once and left alone). A hook is read as each
+job starts, so no runner restarts. A runner with no hook is left to the installer (its `.env` line is read only at the
+listener's start); the bench pause warns about it once a ticket. `daemon.json` `ciHookRefresh`: unset or `enforce`
+refreshes (the default since w6898; #1611 shipped it warn-only first by lothsahn's lockout rule), `warn` only logs
+`would refresh`, `off` stops it, and any other value is read as `warn`. Enforce writes only while runner ownership is
+enforced (w6853, w6861): under `daemon.json` `runnerOwnership: "warn"` every runner answers as this instance's, and BEAST's
+worker root `F:\ffw` holds the other instances' roots, so the root fence alone would let one daemon write another's
+runners (re-review w6894); then it logs `would refresh ... runner ownership is warn-only here` instead. Recovery with
+nobody at the machine: `ciHookRefresh: "warn"` (or `"off"`) and a daemon restart. Its lines start `ci hook refresh:`; a
+failure is said once per runner, file and reason, and a refresh says `refreshed from the game repo's origin/master`.
+
+### Each daemon changes only its own instance's runners (w6853, enforced since w6861)
+
+A machine can run several FF Factory instances, each with its own daemon and worker root (BEAST: Final Factory at
+`F:\ffw`, light-tree at `F:\ffw\ben-factory\worker`, left-to-solve at `F:\ffw\math-factory\worker`, lens-scout at
+`F:\ffw\lens-factory\worker`; a demos instance at `F:\ffw\demos\audiology-demo\worker` too, w6880). Every daemon
+takes every `Runner.Listener` in the process census as its own, so on 2026-11-28 the light-tree and left-to-solve
+daemons rewrote TEMP/TMP/TMPDIR in Final Factory's runners' `.env` every minute. The runner temp folders above, the
+bench pause and its CI-leftover ends, and the Linux runner units each ask `machine/runnerOwner.ts` first. A daemon owns a
+runner that:
+- is under its own `<root>/ffu-runners`;
+- has a bench hook naming its worker root (`<runner>/bench-hook/worker-root`, written by the game repo's
+  `scripts/bench/install_ci_runner_hook.sh`);
+- is listed in its `daemon.json` `ownRunners`; or
+- has no bench hook, lies in no instance's `ffu-runners` folder (a folder of that name counts only when its parent holds
+  a `root.json` or a `daemon` folder, so a second instance mid-install keeps its own), and the daemon is the computer's main install (`<root>/root.json` reads and names no `instance`). A
+  runner set up by hand outside ffw then stays the main install's with nobody at the machine, and a second instance
+  (`worker.ts install --instance`) never takes it. This guess is said once per caller as
+  `<caller>: runner <folder> taken as this instance's (<why>) (w6853)`.
+
+**The main-install rule fails closed (w6861, w6860's review):** a missing, unreadable or malformed `root.json` is no main
+install, so such a daemon takes no runner by that rule (its own `ffu-runners`, a hook and `ownRunners` still hold).
+`root.json` is read again at each look, so a Dev Drive attached after the daemon started (LothLaptop, w4672) ends it with
+nobody at the machine. Each reading is said once at start and again when it changes: `runner owner: <root>/root.json names
+no instance: the computer's main install ...`, `... names instance <name>: a second instance ...`, or `runner owner:
+<root>/root.json: <why>: taking no runner by the main-install rule until it reads (w6861, fails closed)`.
+
+**Enforced (w6861), after a warn-only stage (lothsahn's lockout rule; the reviews in w6855, w6860, w6879):** a runner
+that is not the daemon's is left alone, said once per caller as `<caller>: runner <folder> is not this instance's (<why>):
+left alone (w6853)`. Stage 1 (#1591) and the fail-closed rule (#1604) ran warn-only first; on 2026-11-29 BEAST's Final
+Factory daemon read `F:\ffw\root.json names no instance: the computer's main install` and named none of its runners on its
+would-leave list (w6880). Recovery with nobody at the machine: daemon.json `runnerOwnership: "warn"` (read at the daemon's
+start) manages every runner as before and only says `... would leave it alone, still managed (w6853, warn-only)`; a
+runner folder a daemon must own whatever the rule says goes in its `ownRunners`. A runner a daemon paused for a bench
+turn is continued at the turn's end even if its answer turned to no meanwhile (`machine/benchRunners.ts` walks its own
+paused list, never the owner rule). The
+answer is looked at again every 10 minutes, so a hook installed later is seen. A future hook refresh (w6847) uses the same
+check (`RunnerOwnership.mine`). Not covered: a person's hold and the load gate (`machine/loadRunners.ts`) still drain
+every runner on the machine, the runner priority (`machine/runnerPriority.ts`) only raises ffu runners to Normal, and the
+Dev Drive grow restart (`machine/hostGuard.ts`) starts the runners a grow of its own drive ended. Tests:
+`server/w6853RunnerOwner.test.ts`.
+
+### Every ffu runner lives in `<root>/ffu-runners` (w7019)
+
+lothsahn (2026-11-29, on BEAST's ffu runner in `C:\Users\rydin\ffu-runner`, run by the scheduled task `\ffu-runner`
+beside `F:\ffw\ffu-runners\ffu-beast-2`): "Yes move it and cleanup the c:". Every ffu CI runner on every machine and OS
+is installed and run from `<root>/ffu-runners/<name>`. Stage 1 (`machine/runnerPlace.ts`) only looks: two minutes after the
+daemon starts and every 10 minutes after, each daemon lists the runners it owns (the rule above) the way the modules
+above find them (Linux: its systemd user units; macOS: its `actions.runner.*` LaunchAgents; Windows: the running
+listeners and `<root>\ffu-runners`), keeps the ffu ones (`.runner` names the org runner group `ffu-machines` or the
+`Final-Factory/ffu` repository; the game repo's runners are not looked at), and says once a daemon run each one whose
+folder is not `<root>/ffu-runners/<one folder>`:
+
+`runner units: ffu-runner (C:\Users\rydin\ffu-runner, registered as ffu-beast) is installed outside F:\ffw\ffu-runners:
+left where it is and running (warn only); a re-place would re-make it in F:\ffw\ffu-runners\ffu-beast while it is idle (w7019)`
+
+A target that already exists is said (`... already exists: a re-place would need another name`). Ownership is the rule
+alone (`RunnerOwnership.owns`), so under daemon.json `runnerOwnership: "warn"` no instance judges another's runner. Nothing is written, stopped or started, so there is nothing to
+recover: a person can ignore the line. The re-place is stage 2, below. Not covered here: a Windows runner outside `<root>\ffu-runners` whose listener is not running is not seen
+(Windows finds runners by their listeners). Tests: `server/w7019RunnerPlace.test.ts`.
+
+#### Stage 2: the re-place, under `runnerPlace: "move"`
+
+lothsahn (2026-11-29, answering how BEAST's runner moves with no registration token available to FF Factory): "1. Yes
+move it. 2. Yes can delete one file 3. Go on BEAST". `daemon.json` `runnerPlace`, read at every look: `"warn"` (unset,
+unknown, or an unreadable `daemon.json`) is stage 1, `"move"` re-makes the runner, `"off"` neither looks nor says. Under
+`"move"`, one runner per look, none while another move is under way (`machine/runnerPlace.ts`, operations in
+`machine/runnerMove.ts`):
+
+1. Only while idle: a listener for the folder is running, is not busy, has no worker under it, is not suspended by a bench
+   turn or the load gate, and its log reads and is not mid-job; no load-gate hold and no runner-env restart of it under way; never
+   an operations runner, a Windows service, a folder with characters outside a plain path, or a `.runner` with an
+   absolute work folder. A busy runner is said once (`busy: moved once it is idle, never mid-job`) and looked at again
+   10 minutes later. Its start must be one the put-back can point back: Windows the task list read, exactly one task
+   starting the folder and none the target, and a task this daemon's user may change (an allow with write for it or an
+   enabled group of it in the task's security descriptor, read through the Task Scheduler's COM API, and no deny; one
+   it cannot read counts as one it may not change; w7203: BEAST's `\ffu-runner`, registered from an elevated session, is
+   owned by Administrators and only readable by rydin, so `Set-ScheduledTask` was denied after the copy was made); Linux
+   and macOS the unit file or plist naming the folder (XML on macOS). Otherwise it is said once and not moved; a task it
+   may not change says `FFW-TASK-READONLY` and the elevated step that fixes it (ffu's
+   `tools/ci-runners/grant-runner-task.ps1 -Task <name>`, run as an administrator, gives the task's user full access).
+2. The folder is copied to `<root>/ffu-runners/<registered name>` (in `<root>/tmp-daemon/runner-place/` first, a folder
+   no worker writes, then renamed in; w7229: until then it was `<root>/tmp/runner-place/`, which is Low on Windows, and the
+   rename kept that label, so the runner and its every job ran at Low. On Windows the move refuses a staging folder that
+   reads Low, and `keepRunnerMedium` labels the copy Medium if it still came in Low, before anything starts it); a copy that fails is removed and tried again 30 minutes later), without `_work`, `_diag` and `_tmp`. The registration goes with it (`.runner`,
+   `.credentials`, and on Windows `.credentials_rsaparams`, which DPAPI protects for the user, not the folder), so no
+   registration token is needed and GitHub keeps one runner of that name. `.env` paths naming the old folder name the
+   new one; on Windows its temp settings become the new folder's `_tmp`, made after the rename.
+3. What starts it is pointed at the copy: Windows its scheduled task's action (`Set-ScheduledTask`; exactly one task may
+   start the folder; the task as it was exported to `<root>/tmp/runner-place/<task>.task.xml` first; its time limit set
+   to none, where schtasks' default of 72 hours would end the listener, and its priority to 4, Normal, as ffu's installer
+   registers it now, where schtasks' 7 runs it BelowNormal, w6163), Linux its
+   systemd user unit file (original kept in `<root>/tmp/runner-place/`) and `daemon-reload`, macOS its LaunchAgent plist
+   (XML only; original kept). Each is a no-op when it already points there.
+4. A fresh look (a hold or a restart of its own that came meanwhile counts as a job); then the stop checks once more,
+   itself, just before it ends it: no `Runner.Worker` under the listener (Linux and macOS: in `ps`), and on Windows its
+   newest log's latest job word not busy, the helper compiled first so the checks run milliseconds before the end. A
+   check that cannot read counts as a job. A job found points the start back and removes the copy, unless the copy is
+   listening already (then it is checked as in 6); it is tried again 30 minutes later, moved once idle.
+5. The old listener is ended: Windows `TerminateProcess` with exit code 0 (run-helper.cmd then stops, where 2 relaunches),
+   Linux `systemctl --user stop`, macOS `launchctl bootout`. Then the copy is started (the task, the unit, `bootout` of
+   what is loaded and `bootstrap`).
+   A task still running is waited for 30 s and never stopped.
+6. It counts as moved once it has listened for 6 minutes without a break (past a session conflict's 4 minutes) with the
+   old folder not running, looked at once more just before it finishes (a reboot meanwhile). Then, on Windows, the
+   Startup file that still starts the old folder (`Startup\<task>.cmd`, else the one `.cmd` there naming it) is pointed at
+   the new one, written beside and moved over it, the original kept in `<root>/tmp/runner-place/`: the installers' task
+   is a one-shot dated 2030 with no logon trigger, so that file is what starts the runner at logon. None found is said in
+   the line. Line: `runner units: <name> (<old>): is re-made in
+   <new> and has listened there for 6 min (...)`.
+
+The move writes nothing in the old folder and deletes nothing there: its delete is a person's (BEAST's went to the ops
+worker with lothsahn's words). Recovery needs nobody: each step is kept in `<root>/tmp/runner-place.json` before it is
+taken, and a move under way is carried on at every look, whatever `runnerPlace` says (`"off"` strands none). A copy that
+is not listening 12 minutes after its start, a step that fails, the old folder running again beside the copy, or a daemon
+that died mid-move whose copy is not listening, puts it back, a step per look until it is: the copy's listener ended only
+while idle (`being put back: its copy ... runs a job: ended once it is idle, never mid-job`), the start pointed back,
+the old folder started and seen listening, the copy moved to `<root>/tmp/runner-place/<name>.failed-<time>` with its
+registration files removed. That runner is then not moved again by this (`failed before ...: not tried again by this`),
+with one exception (w7203): a Windows move that failed pointing its start at the copy with `Access is denied` is tried
+once more when the check in 1 passes (its task can be changed now: `failed before (...); its start can be changed now,
+so it is tried once more`), its old entry replaced by one marked `retried` and its folder kept in the state file's `retried`
+list, so a later failure of that runner, however its move ended, is never tried again.
+A daemon that died after the repoint, before the stop, with the old listener running, undoes the move instead. A moved
+runner that no listener runs for, in either folder, at two looks in a row (a logon start that ran before its drive was
+attached) is started from its copy (`no listener ran for it at two looks in a row: started there`). Switched
+on only with lothsahn's go: BEAST first ("Go on BEAST"). Tests: `server/w7019RunnerMove.test.ts`.
+
+### One start file for every ffu runner at logon (w7115)
+
+Every ffu CI runner should start at logon through one standard start file, not through a Startup file of its own that
+names the runner's folder. The file lives in the machine's host folder, where the daemon's own folder really is, off any
+drive that attaches after boot (`hostFolderOf`, read at every look): `devDrive.host` in `<root>/root.json` for a root on its
+own Dev Drive (the installer's `anchorOf`); else the parent of `<root>/daemon`'s real path when that is a junction out of the
+root; else the root. That gives `D:\work\ffw\runner-start\start-runner.cmd` on LothDesktop,
+`F:\ffw\runner-start\start-runner.cmd` on BEAST (no anchor, `F:\ffw\daemon` is a real folder and `root.json` has no
+`devDrive` record, measured in w7178), and `<root>/runner-start/start-runner.sh` on macOS and Linux. No
+drive is written in the code, and `runner-start` is one of
+the host folder's own entries (`scripts/worker/driveRoot.ts` `HOST_FILES`), so an uninstall removes it and a reinstall
+into the host folder accepts it. When `root.json` cannot be read the look does nothing. It is not inside the worker root because
+LothDesktop's root `V:\ffw` is a Dev Drive a startup task attaches about 30 s after boot: at logon `V:` can still be missing,
+and the host folder is on a drive that is there. The file waits up to 10 minutes for the runner's `run.cmd` (macOS and
+Linux: `runsvc.sh` and `run.sh`) to exist, then starts it, so a runner whose drive is late still starts.
+
+**Enforced (w7181)**, after the warn-only stage of w7115 (`machine/runnerStart.ts`, `daemon.json` `runnerStart`: unset is
+`"enforce"`, `"warn"` only logs, and so does a value it does not know (a typo never turns rewriting on), and so does an unreadable `daemon.json`; `"off"` does nothing; read at every
+look). 150 s after the daemon starts and every 10 minutes after, it writes the standard file
+when it is missing or differs (written beside and renamed over, so an edit is put back; the same bytes on every machine
+of an OS), and says once per change:
+
+`runner start: wrote the standard start file D:\work\ffw\runner-start\start-runner.cmd (w7115)`
+
+and, for each ffu runner this install owns (its registration's labels, as `runnerPlace.ts` `isFfuRunner`, and
+`runnerOwner.ts`; a machine with none gets no file), whether the logon start entry (Windows: the one `*.cmd` in the user's Startup folder that names
+the runner's folder, said as "N Startup files start it" when more than one does; Linux and macOS: its unit file or plist) runs it through the standard file, runs it directly (with the
+entry it should have), or was not found.
+
+An entry that runs the runner directly is rewritten to the pointer, on lothsahn's approval on w7115 ("Yes: rewrite each
+runner's own Startup file on C: on every Windows machine, LothDesktop...") and the answer lothsahn gave on w7019 (the pointer waits for the
+start file itself, up to 10 minutes). Only while the runner is quiet (`runnerPlace.ts` `quietRunner`: its listener runs idle, with no job and
+not paused by the bench or load gate, or, on Windows only, neither its listener nor a job of it runs at all: a failed `ps`
+on Linux or macOS gives an empty list that must not read as a runner with no job); a busy runner is said `... pointed at the standard file once its listener runs idle,
+never mid-job (w7181)` and tried at the next look. Nothing is restarted: the new entry takes effect at the next logon. The
+entry is read again right before the write and left for the next look if it changed meanwhile (a runner move or
+RunnerEnv may have written it). The original is kept once in `<root>/tmp/runner-start/<entry name>.orig` (read and
+kept as UTF-8 text), and both are written beside and renamed over:
+
+`runner start: ffu-1 pointed its logon entry C:\Users\...\Startup\ffu-1.cmd at D:\work\ffw\runner-start\start-runner.cmd, the original kept in ...; it takes effect at the next logon, nothing was restarted (w7181)`
+
+and the same look then says `starts through the standard file (w7115)` for it. Only the first original is kept: a later
+direct entry, put back by hand and pointed again, is not kept over it. The pointer per OS:
+
+- **Windows**, the runner's own Startup `.cmd` (the folder from `[Environment]::GetFolderPath('Startup')`), replaced whole,
+  so only one that does nothing but start this runner (`winStartsOnly`): one command line, the installers' direct start
+  (`start "" [/min] [/d "<root>"] [conhost.exe --headless] cmd.exe /c "<root>\run.cmd"`, or `cd /d "<root>" && run.cmd`),
+  or a pointer of ours for this root. A file that starts several runners or runs anything else is left for a person and
+  said once, and so is one whose own path is not a plain drive path of letters, digits, space, `_`, `.` and `-` (the
+  pointer calls itself by it: a UNC path, `^`, `%`, `&`, brackets, a quote or a non-ASCII user name all leave it alone). The pointer starts a
+  headless copy of itself (`start "" /min conhost.exe --headless cmd.exe /c call "%~f0" ffw-wait`) and returns, and that copy
+  waits up to 10 minutes (120 tries 5 s apart) for the start file, then `call "<start file>" "<runner folder>"`. The wait is
+  for BEAST, whose `F:` a SYSTEM task mounts about 30 s after boot; it also covers a reinstall that removed `runner-start`
+  until the daemon writes it again 150 s after it starts. Tried on LothDesktop with paths with spaces: the start file
+  present, and put in place 13 s late (the runner started 4 s after it appeared).
+- **Linux**, the systemd user unit: `ExecStart=` keeps its prefix and becomes `"<start file>" "<runner folder>" run.sh`,
+  then `systemctl --user daemon-reload` (a failed reload is tried again at each look).
+- **macOS**, the launchd plist: only `ProgramArguments` changes, to `<start file>`, `<runner folder>`, `runsvc.sh`.
+
+A runner folder the pointer cannot quote safely (anything beyond letters, digits, space, `_`, `.`, `-` and the separators,
+an `&` for one) is never pointed, and says why. Discovery (`runnerUnits.ts` `runnerRootOf`, `runnerEnv.ts` `plistRunner`)
+reads a pointed entry's runner folder, so the census, the env files and the runner move (`runnerMove.ts` `swapRoot`) keep
+working on it. Tests: `server/w7115RunnerStart.test.ts`, `server/w7181RunnerStartEnforce.test.ts`.
+
+### Unity's licensing client after a /tmp clean-up (w6902)
+
+Unity Hub, or an editor that finds none running, starts `Unity.Licensing.Client --namedPipe Unity-LicenseClient-<user>`.
+On Linux and macOS it listens on the Unix sockets `/tmp/Unity-LicenseClient-<user>.sock` and `-notifications.sock` (it
+ignores TMPDIR); every editor and batch build reaches its licence through them. systemd-tmpfiles' daily clean-up (`q /tmp
+1777 root root 10d`, systemd's stock `tmpfiles.d/tmp.conf`) removes files in `/tmp` unused for 10 days, sockets included.
+On biscuit it removed both, 15 days after Hub started the client; the client went on listening on the unlinked sockets,
+no editor could reach it, and every Unity build failed until the ops worker ended the client by hand (w6892,
+2026-11-29 01:07Z). Hub, its parent, started a fresh client at once with both sockets back, and a batch editor licensed.
+
+`machine/licenseHeal.ts` looks for that orphan a minute after the daemon starts, every 10 minutes, and before the daemon
+starts a sandbox editor or grants unity slots to a batch build. A licensing client of the daemon's user is an orphan when
+all of these hold, on Linux:
+- its `--namedPipe` socket (`/tmp/<name>.sock`) is gone (`lstat`: nothing there);
+- `ss -xapn` shows that very process listening on that path (an unlinked socket still shows there, as on biscuit);
+- it has run for 5 minutes or more;
+- no process but itself and Unity Hub has a connection to it (an editor that connected before the clean-up still talks to
+  it, and is never cut off mid-work: the client is left until that editor ends). Only Hub is exempt: an editor that
+  started its own client is counted though it is the client's parent, and a connection whose peer `ss` cannot tie to a
+  process (another user's) holds the client too.
+
+Then, in enforce mode, it is ended with SIGTERM (never SIGKILL; a client that outlives it is said and left), after one more
+look that its socket is still gone and that the pid's command line still names that socket, and the log says whether a fresh client bound the socket within 30 s. Anything it cannot
+settle (no `--namedPipe`, `ss` missing or failing, not seen listening there, something other than a socket at the path) is
+said and left alone. Unity Hub and the editors are never signalled. A daemon.json that cannot be read or parsed counts as
+`warn`, whatever the daemon started with.
+
+- **macOS:** the same socket names in `/private/tmp`, but the stock daily clean-up (periodic's `110.clean-tmps`, from
+  FreeBSD's) deletes regular files only (`find -x -d . -type f ...`), so the socket stays. A missing socket is still said,
+  but the client is never ended there: there is no `ss` or `/proc` to confirm it still listens on that path.
+- **Windows:** the client's channel is a named pipe (`\.\pipe\Unity-LicenseClient-<user>`) in the kernel's pipe file
+  system, which lasts as long as the client holds it; no clean-up can remove it. A no-op, said once at the start.
+
+**Enforce by default (since w6902's second change):** `daemon.json` `licenseClientHeal`: unset or `enforce` ends the
+orphan, `warn` only logs `license heal: would restart Unity licensing client pid <pid> (<when>): it listens on
+/tmp/...sock, which is gone ...`, `off` stops the check, and a value it does not know counts as `warn`. The first change
+shipped warn-only by lothsahn's lockout rule; biscuit's first look after that deploy read `license heal: looked
+(periodic): pid 3152450 healthy (/tmp/Unity-LicenseClient-ben-ryding.sock) (w6902, warn)` (2026-11-29T04:04:58Z, w6933),
+the client and both sockets as `ps` and `ss` showed them. The setting is read again at every look, so the ops worker's
+edit over ssh takes effect with no daemon restart or person at the machine (`warn` or `off` is the recovery). Each look's
+result is logged when it changes and every 6 hours (`license heal: looked (periodic): pid <pid> healthy
+(/tmp/Unity-LicenseClient-<user>.sock) (w6902, enforce)`); the same finding about the same client at most
+once an hour. Tests: `server/w6902LicenseHeal.test.ts`.
+
 ### CI jobs go first on biscuit (w5322)
 
 lothsahn, 2026-11-23: "Also make check runs urgent priority on biscuit by the framework so they go first." biscuit's ffu
@@ -288,6 +612,83 @@ else wants the CPU, so with no CI job running the agents still get the whole mac
 priority. When a CI job starts or ends the daemon logs a `ci first:` line with both sides: the job's worker nice and cgroup
 `cpu.weight`, and FF Factory's scopes' `cpu.weight` and highest thread priority (`-` means the cpu controller is off
 there, so nice decides). GPU and memory are not shared out by either. Tests: `server/w5322CiFirst.test.ts`.
+
+### CI jobs go first on LothDesktop (w6110)
+
+On 2026-11-26 from 12:54 to 14:53 UTC a worker's planted CPU hogs (64 to 96 busy loops for w6066's failover test) ran at
+Normal priority on LothDesktop's 16 threads beside its two ffu runners, and their steps ran 10 to 25 times slower: a
+crosscheck of 1 to 4 min took 56 min and was cancelled at its timeout, clippy's build of 6.5 min took 50 min. Neither
+guard covered it: the CI load gate (w3305) only stops an idle runner from taking a job, and the biscuit section above is
+Linux only. Windows has no scopes or nice; it has priority classes, which a child process inherits.
+
+`machine/ciFirstWin.ts` (`WIN_CI_FIRST`: lothdesktop only, ticked once a minute from `machine/daemon.ts`) finds, while a
+CI job runs, each agent host's processes by walking down from the host's own process. The walk never enters the host
+(its heartbeat), another host, the daemon or a runner's tree, and keeps a child only when its parent started before it
+(Windows reuses pids and does not reparent orphans). With daemon.json `winCiFirst` unset or `warn` it sets nothing. It logs a `ci first:` line when a job
+starts or ends, and at most every 5 min while the agents' processes use 4 cores or more: the cores the machine, the jobs,
+each agent and the rest (editors, orphans, processes that ended) used over the last tick, and how many of the agents'
+tools' processes run above Idle. Editors the daemon starts are not under a host and count as the rest (the pool's
+`belowNormal` setting runs them BelowNormal where it is on); batch builds go to Idle.
+
+With `winCiFirst` `enforce` (set by `ops_worker machine_update win_ci_first enforce`, Windows only; read at the daemon's
+start) the same tick lowers those tools' processes to Idle while a job runs, and what they start inherits it. Idle, not
+BelowNormal: the runners run their jobs at BelowNormal themselves (the daemon restarts a runner with its scheduled task,
+whose default priority 7 is BelowNormal; measured 2026-11-26, both workers at BelowNormal), so on the morning of
+2026-11-26 Normal-priority busy loops beside them did not share the CPU with the jobs but went ahead of them. Below the
+jobs means Idle:
+- **What is lowered**: an agent's tools only, what its claude starts (shells, cargo, rustc, python, players). The host and
+  its direct children (claude) keep their priority, so the agent's own loop and its heartbeat are not starved. No Unity
+  editor or what it started is lowered (one a lowered tool starts later inherits Idle), nor the daemon, another
+  host or a runner's tree. Windows reuses pids, so each tick reads every candidate's start time: a process started after
+  the listing could have been taken is left alone, and a host whose pid started after the host wrote its own record is no
+  host (a job's process that got it stays the job's). Between that read and the lowering a pid could still change hands
+  (milliseconds, against a listing at most 6 s old); that gap is accepted: the worst case is one process at Idle
+  until the job ends.
+- **The hang watch** (w3673) reads exactly those tools' CPU; a silent agent with a tool at Idle beside a job at the
+  last tick is kept and looked at again (`toolsLowered`), since starved tools say little about a hang.
+- **Only with a record**: what a tick is about to lower is written to `<root>/tmp/ci-first-lowered.json` first; if that
+  write fails nothing is lowered (said once per streak), so nothing is ever lowered that a restart could not undo. No
+  worker root, no record: enforce lowers nothing.
+- **Turns are acted on within 5 s**: a bench or a person's turn that begins or ends ticks at once (a 5 s check), not at
+  the next minute's tick; a tick asked for while one runs runs once more after it.
+- **The record**: each lowered process, by pid and start time, with the priority it had, in
+  `<root>/tmp/ci-first-lowered.json`; each lowering is a `ci first: lowered N ...` line naming the pids and images.
+- **Raised back**: once no CI job runs; while a bench or a person's play turn holds the machine (nothing is lowered then,
+  so a timed run measures what it always did); and by a daemon started with `warn` or `off` while the record holds
+  anything. Each recorded process still running with the same start time goes back to the priority it had, and so does
+  what it started since it was lowered that still runs at Idle, even once it ended (Windows gives an orphan no new
+  parent, so its parent pid still names the recorded one); a pid Windows gave to another process, and what that one
+  started, are left alone. A raised entry stays in the record (`raisedAt`, the time the raise was done) for one more
+  raise, which catches what it started before that the first raise's listing could not show yet (and only that: what it
+  started after its raise, or a priority it set itself since, is its own). A raise that fails is tried again for 3 ticks,
+  then given up with a line in the log. An entry whose process was gone from the listing too, with nothing listed under
+  its pid, is dropped.
+- **Orphaned tools** (w6217): a tool whose starter exited (Windows does not reparent it) is outside every walk from a
+  host; on 2026-11-26 from 21:54 UTC a `cargo test` under a `bash /tmp/bugchecks.sh` whose parent was gone stayed at
+  Normal beside both jobs for at least 9 minutes. Each tick also takes every listed process outside the known trees
+  whose parent is gone or started after it, walks its tree, and reads each member's environment once (`readEnvs` with
+  `ci`, as the leftovers sweep reads them; cached by pid and start): a member with FF_SESSION_ID of a live host here,
+  under this daemon's FF_WORKER_ROOT, is that host's tool, and so is what is below it (a Git Bash shell shows no
+  environment, the cargo it starts does). They are lowered, recorded (with their host) and raised back with the rest,
+  under the same cutoff and holds. Never one of them:
+  - a Unity process or what it started;
+  - a CI process (GITHUB_ACTIONS or RUNNER_TRACKING_ID in its environment: a job step's orphan carries the runner's
+    environment, and with it any FF_SESSION_ID a runner started from a worker's shell inherited), what it started, or
+    what is above it;
+  - a process with a listener, a job or a host below it, and what is above that: an orphaned `cmd.exe /c run.cmd`
+    starts the listener again after a runner update, and would hand it Idle (the w6222 review of step 1).
+  - a runner's shell (a cmd.exe or conhost.exe whose command line names run.cmd, run-helper.cmd or a runner's folder),
+    even between two listeners when nothing below it is fenced (the w6225 review of step 2);
+  - Unity's helpers: its licensing client (a batch Unity leaves it running and every editor asks it), Unity Hub, and
+    anything run from a Unity Editor install.
+  A tree with a member whose environment could not be read is left alone; a failed read is tried again after 5 ticks.
+  Each newly found one is named once in a `ci first: N more of the agents' tools' process(es) run above Idle ... with
+  the process that started them gone, found by their session's environment` line (with how many orphan trees and
+  processes were looked at), and the job lines count them (`N of them with the process that started them gone`).
+- **Recovery**: `ops_worker machine_update win_ci_first warn` (or `off`, which also stops the logging); the daemon restarts
+  with it and raises everything back, needing nobody at the machine.
+
+Tests: `server/w6110CiFirstWin.test.ts`.
 
 ## 3. The VHDX policy
 
@@ -746,8 +1147,9 @@ the daemon do a nightly cleanup for anything the worker missed"):
 | the nightly lab | `<root>/nightly`: `builds/*` beyond the newest 2, `runs/*` but the newest, `rehearsals/*`, `logs/*` | idle 6 h / 3 days / 2 days / 3 days |
 | the timed runner's folders (w3502) | `<root>/timing/builds/*` (the builds a timed run lays out) and, **only while free space is below the soft threshold**, `<root>/timing/cache/*` (its build pieces; machine/timedRunner.ts trims them to 8 GB after a run). `timing/runs` stays (the runner keeps 10). Only while no bench ticket with reason `timing` (or `timed_run`) is held or waiting in `<root>/tmp/bench.queue` with its helper alive, and the daemon's TimedRunner is not busy (`timingHeld`); otherwise a low pass logs them as `kept` with the ticket. On LothDesktop on 2026-11-07 they held 8.9 + 3.6 GB of a V: at 14.2 GB free, freed by hand (w3482). The next run fetches or lays them out again | builds untouched 24 h (`timingBuildHours`), or 15 min (`lowCacheSettleMinutes`) in a low pass; cache pieces untouched 15 min in a low pass. Rules `timing-build`, `timing-cache` |
 | FFU runners' job folders (w3502) | `<root>/ffu-runners/<runner>/_work/*` but `_tool` and `_actions` (the `actions-work` rule of server/cleanup.ts matches only `actions-runner*` under home or a drive root, and has no job check). Only while that runner runs no job (`runnerJobWhy`): no Runner.Worker of it, no process run from its `_work`, and its listener's `_diag` log does not say it was just handed a job (machine/benchRunners.ts `holdsJob`, the check that pauses the runners for timed runs); an unreadable process list keeps every runner. A CI checkout's repo does not keep it (the job recreates it). The next job rebuilds its cargo target cold. `ff-leftovers check` and `folders` judge a job folder the same way at the 15 min settle, so a low-disk clean-up can take an idle runner's between two passes (w5235, `judgeRunnerWorkPath`) | untouched 14 days (`runnerWorkDays`), or 15 min in a low pass; `machine_cleanup`'s asked pass is a low one, so it takes the folder at once on a disk that is not low (w5929: a fenced Windows worker cannot delete it, and on a disk clean-up request of its machine runs `machine_cleanup` itself). Rule `ffu-runner-work` |
+| FFU runners' cargo targets (w6291, **off**) | `<root>/ffu-runners/<runner>/_work/<entry>/target` and `_work/<entry>/<child>/target` (CI's checkout is `_work/ffu/ffu/target`). A busy runner is never idle 14 days, so before w6291 its target had no cap until a low pass took the whole job folder (ffu-lothdesktop-1's target: 19.2 GB on disk, 2026-11-27, measured; 8.4 GB of it debug `.pdb` files). Same job check as the row above, re-checked just before removal (`runnerBusyNow`), and never in a low pass (that pass keeps the whole-folder rule above). Never through a link or junction (review w6301 of #1427, which made the removal delete outside the install folder): `linkOnPath` refuses a target whose real path is not the install folder's real path plus the same relative path, or that has a link or junction anywhere under it (each folder's real path is compared, since lstat calls a Low-made junction a plain folder, w5915). `runnerTargetLinksNow` runs the same check again right before the removal, over the whole target or each member. The stale-unit mark and sweep of the ffu slots (`server/cargoGraphSweep.ts`): units no workspace build of the last `runnerTargetKeepHours` uses, the window narrowing (24, 6, 1, 0.25 h) only while over `runnerTargetCapGB`, then the whole target once still over the cap and nothing in it was written for 15 min. Measured on that target: 48 h frees 0 GB (2049 of 2049 units live), 6 h 0.5 GB, 1 h 4.5 GB; so today's warm CI target is all live, and the cap is a backstop against variant growth | 48 h (`runnerTargetKeepHours`), cap 24 GB (`runnerTargetCapGB`; above the 19 GB a warm target holds, so a warm target stays warm). Mode `runnerTargetMode`, default `off` since 2026-11-28 (lothsahn: "Drop FF Factory's sweep; the CI's own cap is enough."): ffu's `tools/ci-runners/keep_target.sh` already trims the runner's target at every job's end (units unused 3 days, a 20 GB cap, `cargo clean` under 30 GB free), and in warn this rule listed nothing on LothDesktop, since CI makes `target/` before cargo does, so it has no `CACHEDIR.TAG` and `isCargoTarget` skips it. `warn` lists `warn-only (runnerTargetMode warn, w6291): would take …` and removes nothing, and the stale step counts misses (units it would have swept that a later build used again) in `<daemon dir>/ffu-runner-sweep-warn.json`. `on` (rule `ffu-runner-target`) comes in a separate PR after the warn period measures zero misses, with a daemon.json switch back to `warn` as its recovery |
 | The shared player cache (w5235) | `<root>/player-cache/<40 hex>-<os>[-burstN]`, the game repo's `scripts/nightly/player_cache.py` entries (it evicts to 8 entries or 24 GB after each build). The daemon's sweep never takes one; `ff-leftovers folders`, `check` and `remove` do (`judgePlayerCachePath`). Kept: a running process naming the entry or its commit (a build holding its lock), a live pin (`<entry>.pins/<pid>`), a `last-used` under 60 min old, no ready manifest within 6 h, a player slot filled from it that a lease, fill or process holds, a worker that built or used it (`cache.log` `built-ok`/`hit` lines) and still runs or has a request not closed, and the 2 newest ready builds (`PLAYER_CACHE_KEEP_NEWEST`: a before/after leg needs two commits' players). The cache folder itself is never removed whole | a clean-up worker's `ff-leftovers remove` only |
-| ffu slots' cargo targets (w3764) | `<root>/ffu-sandboxes/slot<N>/target`, the warm targets `ffu-slot` leases ([ffu-sandboxes.md](ffu-sandboxes.md)); never a slot's checkout or the shared `repo`. Kept while cargo builds in it (`cargoTargetBusy`: a cargo, rustc or linker process naming the target or in the checkout's tree, a write within the settle time); a program only running from it (a test binary, `cargoTargetRunners`, w4258) does not keep it. The whole target of a slot no running or resumable worker holds and nothing runs from, untouched `ffuSlotIdleDays` (7); on every pass the stale units no workspace build within `ffuSlotKeepHours` (48) uses and superseded `.rcgu.o` files (`server/cargoGraphSweep.ts`, w4258, one item with `members`), the window narrowing to 24/6/1 h over `ffuSlotTargetCapGB` (16 GB) or on a low pass; still over the cap, `debug/incremental`, and the whole target only when unheld and nothing runs from it; a low pass takes unheld slots' targets whole and held ones' `debug/incremental`. A worker holding a slot gets cap 0 on its temp-folder cargo targets (`capCargo`, w4258). `ff-leftovers check` and `folders` judge a slot's target, and a stray `slot<N>/ffu/target` with cargo's `CACHEDIR.TAG`, the same way (w4422, `judgeFfuSlotPath`) | rule `ffu-slot-target` (`cargo-target-cap` for the temp targets) |
+| ffu slots' cargo targets (w3764) | `<root>/ffu-sandboxes/slot<N>/target`, the warm targets `ffu-slot` leases ([ffu-sandboxes.md](ffu-sandboxes.md)); never a slot's checkout or the shared `repo`. Kept while cargo builds in it (`cargoTargetBusy`: a cargo, rustc or linker process naming the target or in the checkout's tree, a write within the settle time); anything running from the slot keeps it whole (`runsFromDir`, w6240: a command line naming the target or slot, an executable in the target, a working folder in the slot, read by `server/procPlaces.ts`; unreadable processes keep it), and the sweep roots the newest test binary and bin of each name in `deps/` however old (w6240). The whole target of a slot no running or resumable worker holds and nothing runs from, untouched `ffuSlotIdleDays` (7); on every pass the stale units no workspace build within `ffuSlotKeepHours` (48) uses and superseded `.rcgu.o` files (`server/cargoGraphSweep.ts`, w4258, one item with `members`), the window narrowing to 24/6/1 h over `ffuSlotTargetCapGB` (16 GB) or on a low pass; still over the cap, `debug/incremental`, and the whole target only when unheld and nothing runs from it; a low pass takes unheld slots' targets whole and held ones' `debug/incremental`. A worker holding a slot gets cap 0 on its temp-folder cargo targets (`capCargo`, w4258). `ff-leftovers check` and `folders` judge a slot's target, and a stray `slot<N>/ffu/target` with cargo's `CACHEDIR.TAG`, the same way (w4422, `judgeFfuSlotPath`) | rule `ffu-slot-target` (`cargo-target-cap` for the temp targets) |
 | stale scratch | `<root>/scratch/*` | untouched 3 days and no open request (ledger context) named in it |
 | stopped sessions' temp | `<temp root>/ffa-<session>` | the session is not live (the guard's inUse) nor resumable (which since w1575 includes a request closed less than 7 days ago: see below), untouched 2 h. One that cannot go whole is taken entry by entry, three levels down, never inside a repo (w1575): a clone with unpushed work stays and is listed, what changed in the last 2 h stays, the rest goes; a folder of more than 200,000 entries is judged by its entries (beast's 139 GB folder of 12 game clones answered "changed recently" and was kept, unlisted, for days). Test fixture repos do not hold anything back: `ffbox-test-*`, `ffsb-e2e-*` (`e2e/server.ts`), the game repo's `build-player-restore-*`, `w<N>-lostlines-*`, `w<N>-lines-*` (Windows leaves those half deleted: `rmtree(ignore_errors=True)` skips git's read-only objects) |
 | old player builds | any folder under `<temp root>/ffa-<session>`, six levels down (w1813: an urgent release's Mac player sits at `urgent-<v>/workers/osx-<edition>/release/player/finalfactory.app`), holding `UnityPlayer.dll`/`.so` (or an `.app` with `UnityPlayer.dylib`), **live and resumed sessions too** | beyond that session's newest 2, untouched 6 h, and no process names it (w1575: 24 builds of about 2 GB in LothDesktop's open requests' folders). The item carries `inSession`, so the last check before removal lifts that one folder's inUse/resumable guard for it alone |
@@ -1209,6 +1611,10 @@ on the drive of the worker install folder, and never on C:. The drive is the ins
 whose install folder is on C: may be looked at only inside that folder. macOS and Linux keep the w896 rule above (measure and
 report outside the folder).
 
+**The ops worker reads C: always** (lothsahn, 2026-11-29, w7015: "Please change my never touch C to allow ops workers to always read. The C drive. Ops workers are special and should be able to see what's going on and not be blocked that way. This is just for reads."): the rule above binds the sandbox workers. The
+portal's ops worker may read C: on every machine over ssh (listings, logs, config, scheduled tasks), and never writes,
+modifies or deletes there. A C: read reaches it through a person's orchestrator ([ops-worker.md](ops-worker.md#c-on-every-machine-read-always-never-write-w7015)).
+
 **The one exception: the game's data folders under AppData, read-only** (lothsahn, 2026-10-22: "Let's let it scan the never
 games folder, but not the rest of C.  And it shouldn't modify it.", then "By never games I mean in appdata"). A worker may
 read and measure `AppData\LocalLow\Never Games` (the game's saves, settings and logs), and a `Never Games` folder in
@@ -1343,6 +1749,20 @@ batchmode build); a release with the editor up waits (`pendingTrim`) and trims a
 two files when a lock file appears. **Failure**: a hung, failing or slow trim is cut off after `timeoutMs`, the sandbox goes
 back to `ready` and the pool logs why (and tells the orchestrator when it stopped early); a daemon restart reads `cleanup` back
 as `ready`. `daemon.json` `sandboxCacheTrim` sets the limits or `false` for never.
+
+**A run of its worker still there** (w6378, `machine/liveRunGuard.ts`): "no live agent" is the trim's only test of the
+worker, and a run the worker started in the background (a nightly e2e, `nohup ... & disown`; a unity-slot batch build; a
+loose batchmode Unity) is no agent. On 2026-11-27 the nightly of w6357 waited for its bench turn in lothdesktop/slot2 when its
+worker's check-in came at 10:00:56Z: the portal restarted the idle worker on the machine's new code (w1166 codeMove), the old
+host closed, and the next look trimmed slot2 (`cleanup`, the new host refused at 10:00:59Z) and its release sweep removed
+`Builds/cache/b19302c0...-win`, the night's own player build, at 10:01:57Z. Now every trim, pool release and delete first looks
+for such runs (`Daemon.liveRunIn`: `nightsIn`, `slotRunsFor`, `batchUnityIn`, the same looks as a branch switch's refusal,
+`machine/switchHolds.ts`) and logs `WARNING sandbox <id>: <what> while a run of its worker still lives there: <runs>.
+liveRunGuard warn: it goes ahead as before`. Warn only (lothsahn's lockout rule): nothing waits for the look (it is cut off
+after 30 s; a failed look is logged) and the trim, sweep and release go ahead unchanged. `daemon.json` `liveRunGuard`: `warn`
+(unset: the default) or `off` (no look; the way back, set remotely with `ops_worker machine_update live_run_guard off` or the
+installer's `--live-run-guard` / `-LiveRunGuard`). The later, separately reviewed step keeps the sandbox (no trim, sweep or
+release, the trim kept pending) while a run lives there.
 
 **Backstop** (`cleanupRules`, for sandboxes nobody releases): `sandbox-lib-cache-stale` takes the same stale entries in every
 pass, once nothing in the two caches was written for an hour, no `Temp/UnityLockfile` is there and no agent uses the sandbox.

@@ -17,6 +17,11 @@ import { ensureReadBackDirs, readFenceProbeTargets } from './readFence.ts';
 import { NO_READ_UP, READ_BACK, noReadUpTargets, relabelInside, relabelScript, type LabelTarget } from './lowIntegrity.ts';
 import { buildMirror, mirrorPath, precheckPlan, probeReadFenceWin, realVerdict, windowsReadVerdict } from './readFenceWin.ts';
 import { personFile } from './personPlay.ts';
+import { DAEMON_NODE_FOLDER, daemonNodeExe, shimNode } from '../server/agentNode.ts';
+import { AGENT_PYTHON_FOLDER, DAEMON_PYTHON_FOLDER } from '../server/daemonPythonPin.ts';
+import { DAEMON_GIT_LFS_FOLDER } from '../server/gitLfsPin.ts';
+import { DAEMON_GH_FOLDER, DAEMON_UV_FOLDER } from '../server/uvGhPin.ts';
+import { DAEMON_RUST_FOLDER } from '../server/rustPin.ts';
 
 const tmp = (n: string) => fs.mkdtempSync(path.join(os.tmpdir(), `w5957-${n}-`));
 const ino = (p: string) => fs.statSync(p, { bigint: true }).ino;
@@ -25,7 +30,10 @@ const src = (f: string) => fs.readFileSync(path.join(import.meta.dirname, '..', 
 // ------------------------------------------------------------------------------------------------ N5
 
 test('w5957 N5: every file the fences give back in the daemon folder names how it is written, and none is written by rename', () => {
-  const files = FENCE_READ_ALLOW.filter((p) => /\.[a-z0-9]+$/i.test(p));
+  // The daemon's node folder (node-v24.22.1, w6603) ends in what looks like an extension; it is a folder, made by rename
+  // before the daemon starts, and the daemon's start labels it. So does its python's (python-3.13.17, w6899), and the uv's and gh's (w7004).
+  const folders = [DAEMON_NODE_FOLDER, DAEMON_PYTHON_FOLDER, DAEMON_GIT_LFS_FOLDER, DAEMON_UV_FOLDER, DAEMON_GH_FOLDER, AGENT_PYTHON_FOLDER, DAEMON_RUST_FOLDER];
+  const files = FENCE_READ_ALLOW.filter((p) => /\.[a-z0-9]+$/i.test(p) && !folders.includes(p));
   assert.deepEqual(files.filter((f) => !FENCE_FILE_WRITERS[f]), [], 'a given-back file with no writer listed in FENCE_FILE_WRITERS');
   assert.deepEqual(Object.keys(FENCE_FILE_WRITERS).filter((f) => !files.includes(f)), [], 'FENCE_FILE_WRITERS names a file that is not given back');
   // update/job.json and result.json are written by rename (machine/selfUpdate.ts writeJson): their folder is given back.
@@ -96,6 +104,8 @@ test('w5957 N6: the bench queue (the person-play hold) is given back on all thre
   const a = readLockArgs({ root, appDir: path.resolve('/opt/ffd') });
   const of = (flag: string) => a.flatMap((x, i) => (a[i - 1] === flag ? [x] : []));
   assert.ok(of('--no-read').includes(path.join(root, 'daemon')) && of('--read').includes(queue));
+  // w7224: the pinned Rust toolchain agents run from PATH (w7183) is read and run back, as the uv and gh are.
+  assert.ok(of('--read').includes(path.join(path.resolve('/opt/ffd'), DAEMON_RUST_FOLDER)), 'Landlock gives the Rust toolchain back');
   // macOS: the Seatbelt allow, after the deny of <root>/daemon.
   const F: WorkerFence = { kind: 'seatbelt', root: '/Users/p/ffw', home: '/Users/p', darwinTemp: '/private/var/folders/xx/T', darwinCache: '/private/var/folders/xx/C' };
   const p = seatbeltProfile({ ...F, appDir: '/Users/p/.ff-factory' });
@@ -234,7 +244,7 @@ test('w5968: relabelInside walks only the closed folders off the system drive, s
   const sys = (p: string) => p.startsWith('C:');
   // The script: the walk's arguments in PowerShell, and no `$` in the C# (it sits in an expanding here-string).
   const s = relabelScript(['D:\\w\\daemon'], ['D:\\w\\daemon\\logs'], t.map((x) => x.path), true);
-  assert.ok(s.endsWith("[FfWalk]::Run([string[]]@('D:\\w\\daemon'), [string[]]@('D:\\w\\daemon\\logs'), [string[]]@('D:\\w\\daemon', 'C:\\anchor\\secrets', 'D:\\w\\root.json', 'D:\\w\\daemon\\logs', 'D:\\w\\daemon\\sandboxes.json'), $true)"), s.slice(-300));
+  assert.ok(s.endsWith("[FfWalk]::Run([string[]]@('D:\\w\\daemon'), [string[]]@('D:\\w\\daemon\\logs'), [string[]]@('D:\\w\\daemon', 'C:\\anchor\\secrets', 'D:\\w\\root.json', 'D:\\w\\daemon\\logs', 'D:\\w\\daemon\\sandboxes.json'), $true, '', '')"), s.slice(-300));
   const cs = s.slice(s.indexOf('@"') + 2, s.indexOf('"@'));
   assert.ok(!cs.includes('$') && !cs.includes('`'), 'nothing in the C# that PowerShell would expand');
   assert.ok(!/^"@/m.test(cs.slice(1)), 'nothing that ends the here-string early');
@@ -245,7 +255,7 @@ test('w5968: relabelInside walks only the closed folders off the system drive, s
   assert.ok(script.includes("Run([string[]]@('D:\\w\\daemon'), [string[]]@('D:\\w\\daemon\\logs'),"), 'roots: the closed folders off the system drive; skipped: the read-back folders');
   assert.match(said.at(-1)!, /No-Read-Up added to 1 explicitly labelled path\(s\) inside the closed folders \(9 looked at\)/);
   assert.equal(await relabelInside(t, 'open', fake('err 5 D:\\w\\daemon\\y.json\r\ndone 9 0 1\r\n'), (l) => void said.push(l), { systemDrive: sys }), false);
-  assert.ok(script.endsWith('$false)'));
+  assert.ok(script.endsWith("$false, '', '')"), 'open never takes a stop file (w6120)');
   assert.ok(said.some((l) => l.includes('err 5 D:\\w\\daemon\\y.json')));
   // No answer from PowerShell: not done.
   assert.equal(await relabelInside(t, 'close', fake(''), (l) => void said.push(l), { systemDrive: sys }), false);
@@ -330,4 +340,79 @@ test('w5957 N7 (Windows): a Low child is refused a No-Read-Up folder and reads a
     // Labels at Medium do not stop the test (Medium) removing its own folder.
     fs.rmSync(d, { recursive: true, force: true });
   }
+});
+
+// w6120: the walk's stop file for real (the C# compiled by Add-Type in Windows PowerShell 5.1): a mode file that does not
+// hold the wanted mode stops the walk at its first path; one that does lets it walk to the end. It only reads labels here
+// (nothing inside carries an explicit label to change), so it runs at any integrity level.
+test('w6120 (Windows): relabelInside stops its walk when the mode file changes, and walks whole while it holds the mode', { skip: process.platform !== 'win32' ? 'not Windows' : false }, async () => {
+  const d = tmp('stop');
+  try {
+    const closed = path.join(d, 'closed');
+    fs.mkdirSync(path.join(closed, 'sub'), { recursive: true });
+    fs.writeFileSync(path.join(closed, 'sub', 'a.txt'), 'x');
+    const file = path.join(d, 'read-fence');
+    const exec = async (cmd: string, args: string[], o?: { timeoutMs?: number }) => {
+      const r = spawnSync(cmd, args, { encoding: 'utf8', timeout: o?.timeoutMs ?? 120_000 });
+      return { code: r.status, stdout: r.stdout ?? '', stderr: r.stderr ?? '' };
+    };
+    const t: LabelTarget[] = [{ path: closed, sddl: NO_READ_UP.dir }];
+    let stops = 0;
+    const said: string[] = [];
+    fs.writeFileSync(file, 'warn\n');
+    assert.equal(await relabelInside(t, 'close', exec, (l) => void said.push(l), { systemDrive: () => false, stopUnless: { file, want: 'on', onStop: () => void stops++ } }), false, said.join('\n'));
+    assert.equal(stops, 1);
+    assert.ok(said.some((l) => /stopped after 0 path\(s\)/.test(l)), said.join('\n'));
+    said.length = 0;
+    fs.writeFileSync(file, 'on\n');
+    assert.equal(await relabelInside(t, 'close', exec, (l) => void said.push(l), { systemDrive: () => false, stopUnless: { file, want: 'on', onStop: () => void stops++ } }), true, said.join('\n'));
+    assert.equal(stops, 1, 'a walk while the file holds the mode does not stop');
+  } finally {
+    fs.rmSync(d, { recursive: true, force: true });
+  }
+});
+
+test("w6603 (w6655's review): every node the workers' shims start stays readable under the Windows read fence, the daemon's own pinned copy included", () => {
+  // ff-pr (prFlow.ts), ff-leftovers (leftovers.ts), ffu-slot (ffuSlots.ts), the Unity slot shims (unitySlots.ts) and the gh
+  // shim and its credential helper (ghApp.ts) start the daemon's process.execPath; Windows needs read access to start an exe.
+  const R = 'F:\\ffw';
+  const app = path.win32.join(R, 'daemon');
+  const daemonNode = path.win32.join(app, DAEMON_NODE_FOLDER, 'node.exe');
+  const there = new Set([app, path.win32.join(R, 'secrets'), path.win32.join(app, DAEMON_NODE_FOLDER), path.win32.join(app, 'gh-app', 'bin')]);
+  const t = noReadUpTargets({ root: R, appDir: app, allowBack: FENCE_READ_ALLOW, stat: (x) => (there.has(x) ? 'dir' : undefined), path: path.win32 });
+  // The label that reaches a path: the nearest labelled folder above it (or the path itself); none means the fence leaves it be.
+  const labelOf = (p: string) =>
+    t.filter((x) => p.toLowerCase() === x.path.toLowerCase() || p.toLowerCase().startsWith(`${x.path.toLowerCase()}\\`)).sort((a, b) => b.path.length - a.path.length)[0]?.sddl;
+  assert.equal(labelOf(path.win32.join(app, 'daemon.json')), NO_READ_UP.dir, 'the daemon folder itself is closed');
+  for (const exe of [daemonNode, path.win32.join(R, 'tools', 'node', 'node.exe'), 'C:\\Program Files\\nodejs\\node.exe']) {
+    const l = labelOf(exe);
+    assert.ok(l === undefined || l === READ_BACK.dir || l === READ_BACK.file, `${exe} is readable to Low workers (got ${l})`);
+  }
+  assert.equal(labelOf(daemonNode), READ_BACK.dir);
+  assert.equal(DAEMON_NODE_FOLDER, path.basename(path.dirname(daemonNodeExe('/r'))), "the folder given back is the one ensureDaemonNode fills");
+});
+
+test("w6672: the shims' node stays readable when the daemon's code folder is not the root's daemon folder (LothDesktop's layout)", () => {
+  // LothDesktop: root V:\ffw, the daemon's code in D:\work\ffw\daemon. FENCE_READ_ALLOW is joined to the code folder, so
+  // V:\ffw\daemon\node-v<version> stays closed, and Git Bash answered "node.exe: Is a directory" for every gh and ff-leftovers.
+  for (const [R, app] of [['V:\\ffw', 'D:\\work\\ffw\\daemon'], ['F:\\ffw', 'F:\\ffw\\daemon']]) {
+    const daemonNode = path.win32.join(R, 'daemon', DAEMON_NODE_FOLDER, 'node.exe');
+    const agentNode = path.win32.join(R, 'tools', 'node', 'node.exe');
+    const there = new Set([app, path.win32.join(R, 'daemon'), path.win32.join(R, 'secrets'), path.win32.join(R, 'daemon', DAEMON_NODE_FOLDER), path.win32.join(app, DAEMON_NODE_FOLDER), path.win32.join(app, 'gh-app', 'bin')]);
+    const t = noReadUpTargets({ root: R, appDir: app, allowBack: FENCE_READ_ALLOW, extraBack: fenceRootReadBack(R, path.win32.join), stat: (x) => (there.has(x) ? 'dir' : undefined), path: path.win32 });
+    const labelOf = (p: string) =>
+      t.filter((x) => p.toLowerCase() === x.path.toLowerCase() || p.toLowerCase().startsWith(`${x.path.toLowerCase()}\\`)).sort((a, b) => b.path.length - a.path.length)[0]?.sddl;
+    const node = shimNode(R, 'win32', (p) => p.toLowerCase() === agentNode.toLowerCase(), daemonNode);
+    assert.equal(node, agentNode, `${R}: the shims start the root's agent node`);
+    const l = labelOf(node);
+    assert.ok(l === undefined || l === READ_BACK.dir || l === READ_BACK.file, `${R} with code in ${app}: ${node} is readable to Low workers (got ${l})`);
+    if (app !== path.win32.join(R, 'daemon')) assert.equal(labelOf(daemonNode), NO_READ_UP.dir, "the daemon's own copy is closed there, which is why the shims must not start it");
+  }
+});
+
+test('w6672: every shim the daemon writes is given shimNode, never the default process.execPath', () => {
+  const d = src('machine/daemon.ts');
+  const calls = d.split('\n').filter((l) => /\b(installLeftoversShim|installPrShim|installFfuSlotShim|installGhAppShims|writeShims|installShims)\(/.test(l));
+  assert.ok(calls.length >= 6, `found ${calls.length} shim writes`);
+  for (const l of calls) assert.ok(/[(,] ?node\)|, node,|shimNode\(this\.cfg\.root\)/.test(l), `${l.trim()} passes the shims' node`);
 });

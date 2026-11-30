@@ -2,7 +2,6 @@ import { z } from 'zod';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { Store } from './store.ts';
 import { promptText, reportClip, SessionManager, setQueryForTesting, type SessionHandle } from './sessions.ts';
@@ -115,6 +114,7 @@ import {
   toldPeople,
   relayAsCard,
 } from './orchestratorsTestKit.ts';
+import { tmpDir } from './testTmp.ts';
 
 /**
  * The orchestrator tests (docs/orchestrators.md), end to end on a real Agents with the scripted agent: Claude pool holds, usage gates, two accounts, queued and timed work, the bench.
@@ -371,12 +371,96 @@ test("w2231: a worker whose Claude pool is held is Blocked on that pool, gives u
   assert.equal(store.work.get('w1')!.status, 'active');
   assert.match(agents.waker.pending(a.id)?.note ?? '', /^w1 is unblocked: /);
   (agents.waker as unknown as { fire(id: string, tries: number): void }).fire(a.id, 0);
-  await until('the parked message and the resume reach it', () => {
-    const tx = store.readTranscript(a.id);
-    return tx.some((e) => e.kind === 'user' && e.text.includes('Fix the Test Runner failure on #1552.')) && tx.some((e) => e.kind === 'user' && e.text.includes('w1 is unblocked: '));
-  });
+  // Its placement on beta is the test machine's real sandbox switch (about 30 git processes, none of it work Agents began
+  // and settled() waits for): 1.7 s on an idle BEAST (w5915, git p50 57 ms), past the kit's 5 s under a full run's load.
+  await until(
+    'the parked message and the resume reach it',
+    () => {
+      const tx = store.readTranscript(a.id);
+      return tx.some((e) => e.kind === 'user' && e.text.includes('Fix the Test Runner failure on #1552.')) && tx.some((e) => e.kind === 'user' && e.text.includes('w1 is unblocked: '));
+    },
+    30_000,
+  );
   assert.equal(sessions.parked(a.id).length, 0);
   assert.equal(store.sessions.get(a.id)!.machineSandbox, 'beta', 'placed again on a free sandbox');
+});
+
+test("w6092: a dispatcher's message_agent naming a request, parked on a held pool, is linked as its send returns, so a 'running' drain holds it, never drops it", async (t) => {
+  const env = await setupOnMachine(t, {}, { sandboxes: ['alpha', 'beta'] });
+  const held = heldVault(t);
+  const { store, agents, o, dispatcher, call, sessions } = env;
+  agentsRoom(agents, ['pc']);
+  putRequests(store, [{ id: 'w1' }, { id: 'w2' }, { id: 'w3' }]);
+  const { pool, pools, usageClear } = lothPool();
+  (agents as unknown as { usageRef: (ref: string) => unknown }).usageRef = (ref) => poolForRef(ref, pools());
+  const watch = new BlockerWatch({ store, orchestrators: o, usageClear, now: () => Date.parse('2026-10-12T12:35:00Z') });
+  const a = await startedFor(env, 'w1', { extra_agent: false });
+  // The dispatcher sends it the next request (as w6092 came to w5937's worker) while its pool is held: the message parks.
+  held.on = true;
+  const sent = await call(dispatcher().info, 'message_agent', { session_id: a.id, work_id: 'w2', title: 'follow-up', session: 'same', session_reason: 'a fix for what it shipped', text: 'A follow-up for you.' });
+  assert.equal(sent.isError, false, sent.text);
+  assert.equal(sessions.parked(a.id).length, 1, 'parked on its pool');
+  assert.equal(store.work.get('w2')!.blocked?.kind, 'usage', 'w2 is Blocked on the pool with the rest of what the worker holds (w6180), not Working');
+  // Its own request closes while the message waits, and a drain that lets only its running workers finish is set on pc meanwhile.
+  store.putWork({ ...store.work.get('w1')!, status: 'done' });
+  store.putWork({ ...store.work.get('w3')!, humanAsked: true });
+  const drain = await call(dispatcher().info, 'hold_machine', { machine: 'pc', action: 'hold', words: 'Hold new work on pc and let the running workers finish', who: 'Lothsahn', work_id: 'w3' });
+  assert.ok(!drain.isError, drain.text);
+  assert.equal(store.machines.get('pc')!.drain?.resumes, 'running');
+  // The pool frees: the parked message is unparked, and the drain holds it (w2 open, on it), never drops it.
+  held.on = false;
+  pool.serving = true;
+  await watch.tick();
+  sessions.drain();
+  await new Promise((res) => setImmediate(res));
+  assert.ok(!store.readTranscript(a.id).some((e) => e.kind === 'system' && /was not delivered/.test(e.text)), store.readTranscript(a.id).filter((e) => e.kind === 'system').map((e) => e.text).join(' | '));
+  assert.ok(sessions.queued().some((q) => q.id === a.id && q.text.includes('A follow-up for you.')), 'held on the drain until it is lifted');
+  // w2 was linked to its worker before the send, not left for a resume that never links it (another worker could be started on it).
+  assert.ok(store.work.get('w2')!.sessionIds.includes(a.id));
+});
+
+test("w6180: a message_agent whose send is refused links nothing: no notice, no card closed, no other session released", async (t) => {
+  const env = await setupOnMachine(t, {}, { sandboxes: ['alpha', 'beta'] });
+  const { store, agents, o, dispatcher, call, sessions } = env;
+  agentsRoom(agents, ['pc']);
+  putRequests(store, [{ id: 'w1' }, { id: 'w2' }]);
+  const a = await startedFor(env, 'w1', { extra_agent: false });
+  const before = structuredClone(store.work.get('w2')!);
+  const told: unknown[] = [];
+  const released: unknown[] = [];
+  const settled: unknown[] = [];
+  const oo = o as unknown as { toPeople: (...x: unknown[]) => void; releaseStoppedAway: (...x: unknown[]) => string[]; settleQuestion: (...x: unknown[]) => unknown };
+  const settle = oo.settleQuestion.bind(o);
+  oo.settleQuestion = (...x) => {
+    settled.push(x);
+    return settle(...x);
+  };
+  const toPeople = oo.toPeople.bind(o);
+  const release = oo.releaseStoppedAway.bind(o);
+  oo.toPeople = (...x) => {
+    told.push(x);
+    toPeople(...x);
+  };
+  oo.releaseStoppedAway = (...x) => {
+    released.push(x);
+    return release(...x);
+  };
+  // Its start is refused outright when the message would start it (a dry-run refusal, as checkStart throws).
+  const check = sessions.checkStart.bind(sessions);
+  sessions.checkStart = (id, ...rest) => {
+    if (id === a.id) throw new Error('not started: refused for the test');
+    return check(id, ...rest);
+  };
+  const r = await call(dispatcher().info, 'message_agent', { session_id: a.id, work_id: 'w2', title: 'follow-up', session: 'same', session_reason: 'a fix for what it shipped', text: 'A follow-up for you.' });
+  assert.equal(r.isError, true, r.text);
+  assert.match(r.text, /refused for the test/);
+  assert.deepEqual(told, [], 'no notice went to its people');
+  assert.deepEqual(released, [], 'no other session was taken off it');
+  assert.deepEqual(settled, [], 'no question card was closed');
+  const after = store.work.get('w2')!;
+  assert.ok(!after.sessionIds.includes(a.id), 'not linked');
+  assert.equal(after.status, before.status, 'not marked active');
+  assert.ok(!(after.log ?? []).some((l) => /dispatcher: sent to /.test(l)), `no link stamp: ${(after.log ?? []).join(' | ')}`);
 });
 
 test("w1463: a machine's gh login reaches list_machines, the Capacity block, start_agent's note and the worker's brief, as names only", async (t) => {
@@ -473,7 +557,7 @@ test('w1600: a Live view marks its request; a bench lock holds its editor; stop_
   const move = (extra: Record<string, unknown> = {}) => call(dispatcher().info, 'stop_agent', { session_id: a.id, move_to: 'BEAST', why: 'its Live view streams faster on beast (w1600)', ...extra });
   const was = a.info.status;
   a.info.status = 'running';
-  assert.match((await move()).text, /is mid-turn: move it once its turn ends/);
+  assert.match((await move()).text, /is mid-turn, and a move waits for its turn to end by design.*call stop_agent with move_to again after its turn-end \[worker update\]/);
   a.info.status = was;
   cfg.placement = { hold: { beast: 'Ben testing' } };
   assert.match((await move()).text, /beast is on hold \(Ben testing\).*stays on pc\/alpha/);
@@ -621,7 +705,7 @@ test('w2446: a timed run sent to an xlarge computer carries "here" in its bench 
   assert.equal(p[local.id].timed?.verdict, 'here', 'a worker of this computer with a run here and no verdict: here too');
   assert.deepEqual(agents.benchPriorities('elsewhere'), {}, 'no run there: nothing');
   // what the daemon writes and the guard reads back (machine/benchLock.ts), on a computer that asks first (timed_ask)
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'w2446-'));
+  const root = tmpDir('w2446-', t);
   writeBenchPriorities(root, p, new Date(), false, undefined, { required: true, why: 'lothdesktop is a xlarge computer (10 agent slots)' });
   assert.equal(readTimedAsk(root, 'sess-on-m3')?.verdict?.verdict, 'here');
   runs.length = 0;

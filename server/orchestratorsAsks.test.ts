@@ -405,7 +405,9 @@ test('w2867: a question its requester hands to another person ("Ask ben") waits 
   assert.equal(heard(loth.id, '[needs you]').length, 1, 'lothsahn never hears it again');
   assert.match(await live(), /Waiting on input on Ben/);
 
-  // Ben answers in his own words: the question clears.
+  // Ben answers in his own words, in a turn of his: the question clears. The turn the second [needs you] opened ends first
+  // (w5915: answered inside it, the note was FF Factory's turn, not his, and the question stayed open).
+  await until("Ben's orchestrator ends the second ask's turn", () => chat(BEN).info.status === 'idle');
   chat(BEN).lastFrom = 'human';
   const answered = await call(ben, 'update_work', { id: 'w1', note: 'Add asteroids' });
   assert.equal(answered.isError, false, answered.text);
@@ -1258,6 +1260,9 @@ test('w4306: a pair run or timed leg of other nobody\'s work keeps its kind (int
 
 test('w5577: unfiled handed-up follow-ups are sent again at 2 h, become one card for their person at 12 h and are never filed by FF Factory; File files them once, Drop drops them', async (t) => {
   const { store, machines, sessions, dispatcher, chat, call, heard, o } = await setupOnMachine(t, {}, { sandboxes: ['alpha', 'beta'] });
+  // w6852: the ledger's status question, 3 s after the worker's first turn ends without its request's status, is a turn of
+  // its own as well: landing at File or Drop it keeps the request open, as the refusal's turn did (below). Not what this tests.
+  o.statusAskDelayMs = 3_600_000;
   const ben = chat(BEN).info;
   const clock = o as unknown as { now: () => Date };
   const m = store.machines.get('pc')!;
@@ -1269,7 +1274,9 @@ test('w5577: unfiled handed-up follow-ups are sent again at 2 h, become one card
     assert.equal(s.isError, false, s.text);
     const wid = /Started agent (\w+)/.exec(s.text)![1];
     const info = store.sessions.get(wid)!;
-    await until('its first turn', () => info.status === 'idle');
+    // w6852: its turnEnd too, not only its idle status (firstTurn), so that turn's end is not taken for the refusal's below.
+    // Each wait here is for a step the test proves, given a minute: a stall on a loaded BEAST outran 5 s.
+    await until('its first turn', () => info.status === 'idle' && turnEnded.has(wid), 60_000);
     const told = heard(ben.id, '[follow-ups to file]').length;
     await machines.hooks!.handlersFor(info, m).hand_up_requests!({
       items: [
@@ -1277,9 +1284,20 @@ test('w5577: unfiled handed-up follow-ups are sent again at 2 h, become one card
         { title: `Record the ${name} roar set`, brief: `Record and mix twelve roar variations for the ${name}.` },
       ],
     });
-    await until('Ben’s orchestrator hears the briefs', () => heard(ben.id, '[follow-ups to file]').length === told + 1);
+    await until('Ben’s orchestrator hears the briefs', () => heard(ben.id, '[follow-ups to file]').length === told + 1, 60_000);
     sessions.events.emit('turnEnd', sessions.get(wid), `Design done, PR merged.\n\nDONE: ${id}\nLearned: nothing new`);
-    await new Promise((r) => setTimeout(r, 200));
+    // w6852: the DONE is kept but refused while its follow-ups are unfiled, and the worker is told so, which is a turn of its
+    // own. File or Drop while that turn runs finds the worker busy (Orchestrators.recheckDone), and the request stays open
+    // until the ledger sweep (ledgerSweep.ts), which this test does not run: a stall on a loaded BEAST kept that turn running
+    // past the click. So the clicks come once that turn has ended (its turnEnd, counted from here on, and its idle status).
+    let answered = 0;
+    const count = (x: SessionHandle) => void (x.info.id === wid && answered++);
+    sessions.events.on('turnEnd', count);
+    try {
+      await until('the worker’s turn on its refused DONE to end', () => heard(wid, '[ledger] Your DONE was not accepted').length === 1 && answered > 0 && info.status === 'idle', 60_000);
+    } finally {
+      sessions.events.off('turnEnd', count);
+    }
     assert.notEqual(store.work.get(id)!.status, 'done');
     return id;
   };
@@ -1292,7 +1310,7 @@ test('w5577: unfiled handed-up follow-ups are sent again at 2 h, become one card
   assert.equal(o.handUpStep(w()), undefined);
   clock.now = () => new Date(at + 3 * 3_600_000);
   assert.equal(o.handUpStep(w()), 'resent');
-  await until('sent again', () => heard(ben.id, '[follow-ups to file]').length === 2);
+  await until('sent again', () => heard(ben.id, '[follow-ups to file]').length === 2, 60_000);
   const again = heard(ben.id, '[follow-ups to file]')[1].text;
   assert.match(again, /Sent again: 2 of them are still not filed, 3 h after the hand-up\. .*become a card for Ben .*FF Factory never files them by itself/s);
   assert.equal(o.handUpStep(w()), undefined, 'sent again once');
@@ -1331,7 +1349,7 @@ test('w5577: unfiled handed-up follow-ups are sent again at 2 h, become one card
   }
   assert.equal(handUpsPending(w()), 0);
   assert.equal(handUpLive(w(), clock.now().getTime()), undefined, 'the card is gone');
-  await until('the request closes on its kept DONE', () => w().status === 'done');
+  await until('the request closes on its kept DONE', () => w().status === 'done', 60_000);
   assert.throws(() => o.fileHandUps(id, BEN), /no handed-up follow-ups waiting/, 'File again files nothing');
   assert.equal([...store.work.values()].filter((x) => !before.has(x.id)).length, 2, 'filed once');
 
@@ -1346,8 +1364,96 @@ test('w5577: unfiled handed-up follow-ups are sent again at 2 h, become one card
   assert.equal(handUpsPending(w2()), 0);
   assert.deepEqual(w2().handedUp!.dropped && { by: w2().handedUp!.dropped!.by, note: w2().handedUp!.dropped!.note }, { by: 'Ben', note: 'not wanted after all' });
   assert.deepEqual([...store.work.keys()].filter((k) => !before2.has(k)), [], 'Drop files nothing');
-  await until('the dropped request closes on its kept DONE', () => w2().status === 'done');
+  await until('the dropped request closes on its kept DONE', () => w2().status === 'done', 60_000);
   assert.equal(o.handUpStep(w2()), undefined);
+});
+
+test('w6581: the person’s orchestrator drops handed-up follow-ups with file_follow_ups drop and a reason: one item, then the rest, or all at once after the card', async (t) => {
+  const { store, machines, sessions, dispatcher, chat, call, heard, o } = await setupOnMachine(t, {}, { sandboxes: ['alpha', 'beta'] });
+  // w6885: as in w5577 (w6852), the ledger's status question is a turn of its own; landing at the last drop or file, it
+  // keeps the request open. Not what this tests.
+  o.statusAskDelayMs = 3_600_000;
+  const ben = chat(BEN).info;
+  const clock = o as unknown as { now: () => Date };
+  const m = store.machines.get('pc')!;
+  const handedUp = async (name: string, sandbox: string) => {
+    const f = await call(ben, 'request_work', { title: `${name} design`, brief: `Design the ${name}.` });
+    const id = /Filed (w\d+)/.exec(f.text)![1];
+    const s = await call(dispatcher().info, 'start_agent', { sandbox, prompt: 'Design it', title: `${id}: ${name}`, work_id: id });
+    assert.equal(s.isError, false, s.text);
+    const wid = /Started agent (\w+)/.exec(s.text)![1];
+    const info = store.sessions.get(wid)!;
+    // w6885: its turnEnd too, so that turn's end is not taken for the refusal's below.
+    await until('its first turn', () => info.status === 'idle' && turnEnded.has(wid), 60_000);
+    const told = heard(ben.id, '[follow-ups to file]').length;
+    await machines.hooks!.handlersFor(info, m).hand_up_requests!({
+      items: [
+        { title: `Compose the ${name} loop`, brief: `Compose the looping section of the ${name}, the part that repeats through the fight.` },
+        { title: `Record the ${name} roar set`, brief: `Record and mix twelve roar variations for the ${name}.` },
+      ],
+    });
+    await until('Ben’s orchestrator hears the briefs', () => heard(ben.id, '[follow-ups to file]').length === told + 1, 60_000);
+    sessions.events.emit('turnEnd', sessions.get(wid), `Design done, PR merged.\n\nDONE: ${id}\nLearned: nothing new`);
+    // w6885: the refused DONE is told to the worker, a turn of its own. A drop or file while it runs finds the worker busy
+    // (Orchestrators.recheckDone), and nothing here tries again (the ledger sweep does not run): in w6869's run7 on a loaded
+    // BEAST that worker answered after the first drop, and the request never closed. So the drops come once that turn has
+    // ended (its turnEnd, counted from here on, and its idle status), as in w5577.
+    let answered = 0;
+    const count = (x: SessionHandle) => void (x.info.id === wid && answered++);
+    sessions.events.on('turnEnd', count);
+    try {
+      await until('the worker’s turn on its refused DONE to end', () => heard(wid, '[ledger] Your DONE was not accepted').length === 1 && answered > 0 && info.status === 'idle', 60_000);
+    } finally {
+      sessions.events.off('turnEnd', count);
+    }
+    assert.notEqual(store.work.get(id)!.status, 'done');
+    return id;
+  };
+  const id = await handedUp('boss music', 'pc/alpha');
+  const w = () => store.work.get(id)!;
+  assert.match(heard(ben.id, '[follow-ups to file]').at(-1)!.text, /drop them: file_follow_ups request "w\d+" drop true, reason quoting Ben's words/);
+  assert.equal(handUpLive(w(), clock.now().getTime())!.state, 'working', 'its orchestrator has it, not Ben');
+
+  // A drop needs a reason, and only the person's own orchestrator drops.
+  const bare = await call(ben, 'file_follow_ups', { request: id, drop: true });
+  assert.equal(bare.isError, true);
+  assert.match(bare.text, /say why they are dropped in reason/);
+  const lothChat = chat(LOTH).info;
+  const theirs = await call(lothChat, 'file_follow_ups', { request: id, drop: true, reason: 'Lothsahn: "not wanted"' });
+  assert.equal(theirs.isError, true);
+  assert.equal(handUpsPending(w()), 2);
+
+  // One item dropped: the other is still to file, and filing all files only that one.
+  const before = new Set(store.work.keys());
+  const one = await call(ben, 'file_follow_ups', { request: id, drop: true, items: [2], reason: 'Ben: "skip the roars, we keep the old set"' });
+  assert.equal(one.isError, false, one.text);
+  assert.match(one.text, /dropped 1 handed-up follow-up .*1 still to file or drop/);
+  assert.equal(handUpsPending(w()), 1);
+  assert.ok(w().log.some((l) => /Ben's orchestrator dropped handed-up follow-up 2 "Record the boss music roar set": "Ben: \"skip the roars, we keep the old set\""/.test(l)), w().log.join('\n'));
+  const again = await call(ben, 'file_follow_ups', { request: id, drop: true, items: [2], reason: 'Ben: "skip the roars"' });
+  assert.equal(again.isError, true, 'dropped already');
+  const filed = await call(ben, 'file_follow_ups', { request: id });
+  assert.match(filed.text, /2\. "Record the boss music roar set": dropped already, not filed/);
+  const made = [...store.work.values()].filter((x) => !before.has(x.id));
+  assert.deepEqual(made.map((x) => x.title), ['Compose the boss music loop']);
+  assert.equal(handUpsPending(w()), 0);
+  await until('the request closes on its kept DONE', () => w().status === 'done');
+
+  // After the card (12 h): drop all of them at once; the card goes, nothing is filed, the request closes.
+  const id2 = await handedUp('dragon roar', 'pc/beta');
+  const w2 = () => store.work.get(id2)!;
+  clock.now = () => new Date(Date.parse(w2().handedUp!.at) + 13 * 3_600_000);
+  assert.equal(o.handUpStep(w2()), 'card');
+  assert.equal(handUpLive(w2(), clock.now().getTime())!.state, 'waiting', 'at 12 h it is Ben’s card');
+  const before2 = new Set(store.work.keys());
+  const all = await call(ben, 'file_follow_ups', { request: id2, drop: true, reason: 'outdated: w6600 already composed the dragon roar' });
+  assert.equal(all.isError, false, all.text);
+  assert.match(all.text, /dropped 2 handed-up follow-ups .*none left/);
+  assert.equal(handUpsPending(w2()), 0);
+  assert.equal(handUpLive(w2(), clock.now().getTime()), undefined, 'the card is gone');
+  assert.deepEqual({ by: w2().handedUp!.dropped!.by, note: w2().handedUp!.dropped!.note }, { by: "Ben's orchestrator", note: 'outdated: w6600 already composed the dragon roar' });
+  assert.deepEqual([...store.work.keys()].filter((k) => !before2.has(k)), [], 'a drop files nothing');
+  await until('the dropped request closes on its kept DONE', () => w2().status === 'done');
 });
 
 test('w4468: request_pair split lets a Mac host with no w3697 sentence in the brief; decide_work pair_allow and pair_split widen a queued pair and re-place it; a pair\'s named needs never hide room; a person\'s game ending pings capacity', async (t) => {
@@ -1633,4 +1739,33 @@ test('w5341: a pair leg here is sent one level up while its other leg holds a Un
   // leg2's editor stops: the raise goes with it.
   store.putMachine({ ...store.machines.get('other')!, sandboxes: [{ ...beta, unity: { ...beta.unity, state: 'stopped' } }] });
   assert.deepEqual(agents.benchPriorities('pc')[a.id], { priority: 'normal', requests: ['w1'] });
+});
+
+test('w6925: the dispatcher\'s two questions are a card each: the first answer keeps the request a question, Waiting on input; the last clears it', async (t) => {
+  const { store, dispatcher, chat, call, heard } = setup(t);
+  const loth = chat(LOTH).info;
+  await call(loth, 'request_work', { title: 'Far space past 20k', brief: 'Investigate what far space contains.' });
+  await until('the dispatcher hears it', () => heard(dispatcher().info.id, '[work request] w1').length === 1);
+  const questions = [
+    { question: 'What should far space contain?', options: [{ label: 'Add asteroids to Deep Space', recommended: true }, { label: 'Leave it as it is' }] },
+    { question: 'Push the map edge out too?', options: [{ label: 'Yes', recommended: true }, { label: 'No' }] },
+  ];
+  const asked = await call(dispatcher().info, 'decide_work', { id: 'w1', action: 'ask', note: 'Two picks for far space.', questions });
+  assert.equal(asked.isError, false, asked.text);
+  await until('lothsahn has it', () => heard(loth.id, '[needs you]').length === 1);
+  await until('that turn ends', () => chat(LOTH).info.status === 'idle');
+  chat(LOTH).lastFrom = 'human';
+  const first = await call(loth, 'update_work', { id: 'w1', note: 'No', answers_question: 2 });
+  assert.equal(first.isError, false, first.text);
+  const w = store.work.get('w1')!;
+  assert.equal(w.status, 'question', 'still a question: one card is open');
+  assert.equal(w.question?.text, 'Two picks for far space.');
+  assert.deepEqual(w.needsYou?.answeredAsks, [1]);
+  assert.match((await call(dispatcher().info, 'list_work', { id: 'w1' })).text, /Waiting on input on Lothsahn/);
+  chat(LOTH).lastFrom = 'human';
+  await call(loth, 'update_work', { id: 'w1', note: 'Add asteroids to Deep Space', answers_question: 1 });
+  const done = store.work.get('w1')!;
+  assert.notEqual(done.status, 'question');
+  assert.equal(done.question, undefined);
+  assert.ok(done.needsYou?.answered);
 });

@@ -241,6 +241,15 @@ export const MIN_PRIORITIES: readonly MinPriority[] = ['normal', 'high', 'urgent
 const LEVEL: Record<string, number> = { low: 0, normal: 0, high: 1, urgent: 2, frantic: 3, release: 3 }; // release: frantic's name before w4710
 
 /** Whether a computer whose lowest priority is `min` takes work of `priority` (a request's priority now; unknown is normal). */
+/**
+ * Whether a hold's exceptions (placement.holdExcept w1863, a drain's except w5878; lower-case request ids) let a worker for
+ * one of `ids` through (w6876): the one test behind holdReason, list_machines' hold view, placement, the room a request
+ * fits, the capacity ping and the Queued WRONG flag. Before w6876 only holdReason and the hold view read the list, so
+ * lothlaptop, drained except for w6665, w5403, w5603 and w6342, started none of them by itself.
+ */
+export const holdLetsThrough = (except: readonly string[] | undefined, ids: string | readonly string[] | undefined): boolean =>
+  !!except?.length && (typeof ids === 'string' ? [ids] : ids ?? []).some((id) => except.includes(id.trim().toLowerCase()));
+
 export const admitsPriority = (min: MinPriority | undefined, priority: string | undefined): boolean => (LEVEL[priority ?? 'normal'] ?? 0) >= (LEVEL[min ?? 'normal'] ?? 0);
 
 /** "high and urgent work only", "urgent work only": what a reserved computer takes. */
@@ -718,3 +727,13 @@ export const warmText = (warm: NonNullable<WorkPair['warm']>): string =>
 const refMachine = (ref: string): string => ref.split('/')[0];
 
 export const pairText = (p: WorkPair): string => `a pair run of ${p.legs} ${p.legs === 1 ? 'leg' : 'legs'}${p.crossOs ? `, cross-OS (${p.crossOs})` : `, ${PAIR_ANY_OS}`}${p.steam ? `, ${PAIR_STEAM} (${p.steam})` : ''}${p.menus && !p.steam ? `, only on computers whose screen is unlocked (it clicks the game's menus: ${p.menus})` : ''}${p.timed ? ', timed (exclusive tickets: not on a computer that takes no timed runs)' : ''}${p.split ? `, its peers spread (a Mac may host: ${p.split})` : ''}${p.legacyData ? `, ${PAIR_LEGACY} (${p.legacyData})` : ''}${p.avoid?.length ? `, not on ${p.avoid.join(' or ')}` : ''}`;
+
+/**
+ * w6931: a requester's note that says outright the work needs a game sandbox ("needs game", "re-mark it needs game",
+ * "it needs a game sandbox", "needs the game sandbox lothlaptop/slot1"). Only this direction is read from words: game is
+ * the stricter need, so a misread note costs a game sandbox, never an editor a worker cannot open. A plain "not" or "no"
+ * just before it ("does not need a game sandbox") reads as nothing.
+ */
+const NOTE_NEEDS_GAME = /\b(?:needs?|requires?)\s+(?:a\s+|the\s+)?game(?:\s+sandbox)?\b/i;
+const NOTE_NOT_GAME = /\b(?:not|no|never|doesn't|does\s+not|don't|do\s+not)\s+(?:\w+\s+)?(?:needs?|requires?)\s+(?:a\s+|the\s+)?game\b/i;
+export const noteAsksGame = (text: string | undefined): boolean => !!text && NOTE_NEEDS_GAME.test(text) && !NOTE_NOT_GAME.test(text);

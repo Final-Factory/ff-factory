@@ -115,6 +115,14 @@ open, else to nobody (started outside the gate: a person's own editor among them
 more; a sandbox counts its editor from the moment it is starting; each process outside the gate counts one. So
 "editors 4 of 3: 1 interactive, 3 batch" is the real load, and nothing more is granted while it is over.
 
+**Reading a kernel OOM report** (w6994). The kernel's process list names every Unity binary `Unity`, AssetImportWorkers
+included, and shows no command line, so three `Unity` rows are not three editors. An editor brings its own
+Unity.ILPP.Runner and UnityAutoQuitter; an AssetImportWorker is a smaller `Unity` (about 0.8 to 1.2 GB) with only its own
+UnityAutoQuitter, started after the editor. Count editors by the `ffw-unity-<sandbox>-*.scope` units the journal shows
+started and not yet ended, and the editor log's `Starting new worker id: N` lines. biscuit's OOM kill at 2026-11-26
+22:12Z listed three `Unity` rows (12.6 GB with swap): slot1's one editor and its two import workers, while its cap of 1
+was refusing slot2's editor ("editors 1 of 1: 1 interactive, 0 batch").
+
 **The gate.** An interactive editor goes through `unity start` as before; a start is refused while the machine is full
 or launches wait ahead of it, with the counts and who holds the slots (a restart keeps the slot its editor had, so a
 hung editor always comes back). Every other launch takes a slot through a mailbox the daemon arbitrates, the
@@ -491,6 +499,13 @@ w1832), the daemon:
   touched. Looked for at the grant, then every 30 s (`BUILD_LOOK_MS`: the process listing costs CPU the run measures).
   Left: the holder's sandbox and its owner's tree, an exempt worker's sandbox (the urgent release builder, the nightly:
   `BenchPriority.exempt`), and a Unity whose project is no sandbox (the main clone, a person's own).
+  **Never a higher-priority build** (w4620; w6850, lothsahn: an exclusive ticket never stops running work of a higher
+  priority than its own, it waits for it): a build is left when a worker placed in its sandbox, or the session whose
+  `unity-slot run` started it (its `req-*.json` in the slots mailbox, `UnityReaper.runSession`: a detached job, a worker
+  that moved on), outranks the holder (`benchBuildExempt` in `machine/benchTurn.ts`; no mark counts low). One of equal or
+  lower priority is stopped as above. The bench queue already keeps such a build's ticket: a lower-priority waiter sets no
+  turn limit on it (game repo `bench_queue.py` `_enforce_limits`), and an urgent ticket is granted ahead of a high
+  exclusive one that waited first.
 - **pauses this machine's idle CI runners and ends CI leftovers** (w3112; on m3 on 2026-11-04 GitHub Actions jobs ran
   from 15:35 to 16:09 beside exclusive ticket t00001116, the 1-minute load average up to 24.1, about 2 idle, and debug
   `ffu-server` processes the jobs left ran on afterwards): `machine/benchRunners.ts` `BenchRunners`, every 5 s. A
@@ -543,7 +558,16 @@ machine (one exclusive ticket, then the waiting shared group, within a priority;
 Tests: `server/benchTurn.test.ts`, `server/benchBuilds.test.ts` (w1860), the w1829 cases in
 `server/machineSandboxes*.test.ts` and `server/macUnity.test.ts`.
 
-## CI runners on a loaded machine (w3305)
+## CI runners on a loaded machine (w3305, off since w7010)
+
+**Off on every machine since w7010** (lothsahn, 2026-11-29: "Get rid of that rule. They should only be paused when the
+exclusive lock is held."). `LOAD_GATES` is empty, so no runner is paused for CPU load: a runner is paused only by the
+exclusive bench turn above or a person's hold (w5916, docs/machines.md). Why (measured, 2026-11-29): the gate held
+LothDesktop's `ffu-lothdesktop-1` suspended about 9.2 h and `-2` about 6.7 h of the day's first 16.6 h (the daemon log's
+`ci load gate:` lines), GitHub listed both offline, and agents' builds kept the CPU at 100% so it stayed closed; meanwhile
+CI-first (`machine/ciFirstWin.ts`, w6110) gives a running job the CPU over agents' tools, which it could not while the
+gate kept every job off. The daemon's first look after the deploy resumes what the gate left suspended
+(`<root>/tmp/ci-load-gate.json`). The code below stays, for a machine a person gates again by name. What it did:
 
 LothDesktop's ffu runners (`V:/ffw/ffu-runners/ffu-lothdesktop-1` and `-2`, label `ffu-windows`) take jobs only while
 the machine has room (Ben, 2026-11-06: "Keep LothDesktop's runners, but have them take ffu jobs only while the machine is
@@ -555,9 +579,17 @@ SIGSTOP elsewhere), with the same checks as the exclusive turn's pause above (ne
 whose log is taking a job or has not listened for 10 s, resumed at once when its log took a job as the suspend landed).
 A suspended listener does not poll GitHub, so the job goes to another `ffu-windows` runner (BEAST's). The gate opens
 when the mean over two minutes is under 55%, and every suspended listener is resumed. Nothing is ended, and nothing on
-GitHub changes. The machines and thresholds are `LOAD_GATES` (only `lothdesktop`); state is in
+GitHub changes. The machines and thresholds are `LOAD_GATES` (none since w7010); state is in
 `<root>/tmp/ci-load-gate.json`, so a restarted daemon resumes what it suspended. The daemon's log says each close, open,
 suspend and resume (`ci load gate:`).
+
+**A resume that fails is tried again (w7060).** When a resume fails (on Windows the suspend script: PowerShell did not
+start, its 60 s ran out, or OpenProcess failed), the listener's entry stays in `ci-load-gate.json` and the resume is tried
+again after 30 s, then 1, 2, 4 and 8 minutes, then every 10 minutes (`RESUME_RETRY_MS`, `RESUME_RETRY_MAX_MS`), until it
+lands. The looks in between make no call. An entry whose pid is gone, or is no longer that runner's listener (a reused
+pid), is dropped without a call, so a retry only ever resumes the recorded listener and never suspends anything. A
+listener that took a job as it was suspended and could not be resumed is marked `mustResume` and retried whatever the gate
+says. The log line reads `could not be resumed: <why>; it stays on the list and is tried again in <n> s`.
 
 ## A person's game: the agents yield while a person plays (w1894)
 
@@ -634,12 +666,26 @@ the holder pid of a lease on this host. The walk stops at init/systemd/launchd a
 link only when the parent started before the child (a dead parent's pid reused on Windows). A slot player with no lease
 of its own is then judged as an orphan, as with the look off (w1196).
 
+**A game exiting, and the first look after a start (w6737).** On LothDesktop, 2026-11-28, two agents' slot players counted
+as lothsahn playing and held the machine 10+ min each: w6684's (`V:\ffw\players\slot1-0\player\finalfactory.exe`, pid
+53744) at 05:57:51Z, while `ff-leftovers end` was ending it and just after a daemon restart, and the players broker's
+(`V:\ffw\players\slot3-0\player\finalfactory.exe`, pid 100716) at 06:10:00Z, which was gone by 06:10:52Z. Windows'
+Win32_Process lists an exiting process by its name with no command line, so the slot path, and the lease (matched by slot),
+were both lost. So three more rules: a game listed with no command line that a lease on this host names by its own pid
+(the broker's and `player_slots.py launch`'s leases do) is never a person's; nor is one with no command line that an earlier
+look knew as a worker's (`agentGames`). A game whose path reads is judged by its path on every look and is never hidden by
+those two: a lease left behind by a dead player (BEAST kept such leases 6-9 h) or a remembered pid Windows gave to a
+person's game would otherwise hide that game for as long as it ran (w6745's review). And a game counts as a person's only once two looks in a row (`LEFTOVER.PERSON_LOOKS`, a minute apart) found it so, three for
+one listed with no command line (`PERSON_PATHLESS_LOOKS`). The first look after a daemon start holds nothing new; a person's
+game is found a minute later, and a hold kept from before the restart stays (it goes into its grace on that look and back
+to playing on the next).
+
 **Checking it without a person.** Start a game from outside the player pool with no worker in it or above it: no
 `FF_SESSION_ID`, `FF_SANDBOX_ID` or `FF_MACHINE_ID` in its environment or its parents', and no temp folder or sandbox in
 its command line. On Windows, `explorer.exe <exe>` makes Explorer its parent and its environment the desktop's; a new exe
 path raises the Windows Firewall prompt, so use a path whose rule exists (the Steam install's).
 
-Tests: `server/personPlay.test.ts`, the w1894 and w2994 cases in `server/leftovers.test.ts`.
+Tests: `server/personPlay.test.ts`, the w1894, w2994 and w6737 cases in `server/leftovers.test.ts`.
 
 ## Orphaned and hung batch builds are ended (w791)
 

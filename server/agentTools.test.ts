@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { EXIT, checkoutProblem, formatVersions, installedVersions, marketplaceVersions, parseVersions, legacyToolsCheckout, prependPath, publishAgentTools, REPAIR_AFTER, checkoutBackup, checkoutStaging, repairStateFile, readableToolsCheckout, staleAfter, toolsCheckout, type Ran } from './agentTools.ts';
 import { toolsResult } from './machineRollout.ts';
+import { tmpDir } from './testTmp.ts';
 
 /** The agent tools publish on a machine (w1476, server/agentTools.ts; docs/worker-install.md "The agent tools"). */
 
@@ -48,12 +49,14 @@ interface Machine {
   /** w5543: the Medium agents' folder the run also installs into; registerAgents.sh fails there with this code. */
   medium?: boolean;
   mediumShCode?: number;
+  /** w5616: registerAgents.sh fails with this code in each of these slots' homes (<claude>/ff-slots/<slot>). */
+  slotShFails?: Record<string, number>;
   /** w5776: the faults above hold only while the checkout carries the planted mark (.git/PLANTED); a clone has none. */
   plantedOnly?: boolean;
 }
 
 function machine(o: Machine = {}) {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-tools-'));
+  const base = tmpDir('agent-tools-');
   const home = path.join(base, 'home');
   const root = path.join(base, 'ffw');
   const claudeDir = o.claudeConfigDir ? path.join(root, 'claude') : path.join(home, '.claude');
@@ -106,10 +109,12 @@ function machine(o: Machine = {}) {
       fs.writeFileSync(marker, `${x.cwd}\n`);
       const into = x.env?.CLAUDE_CONFIG_DIR || path.join(home, '.claude');
       const mediumRun = into === mediumDir;
+      const slotFail = o.slotShFails?.[path.basename(into)] !== undefined && path.dirname(into) === path.join(claudeDir, 'ff-slots') ? o.slotShFails[path.basename(into)] : undefined;
+      if (slotFail !== undefined) return { code: slotFail, stdout: '', stderr: 'claude CLI not on PATH — skipping Claude Code' };
       const fails = mediumRun ? o.mediumShCode !== undefined : o.shCode !== undefined && (o.shFails === undefined || calls.filter((c) => c.cmd === 'sh').length <= o.shFails);
       if (!fails) {
         fs.mkdirSync(path.join(into, 'plugins'), { recursive: true });
-        fs.writeFileSync(path.join(into, 'plugins', 'installed_plugins.json'), JSON.stringify(installedJson(o.installs ?? { 'ff-agents': '1.29.20', 'ff-speckit': '1.0.2' })));
+        fs.writeFileSync(path.join(into, 'plugins', 'installed_plugins.json'), JSON.stringify(installedJson(o.installs ?? { 'ff-agents': '1.29.20', 'ff-speckit': '1.0.2', ...(args.join(' ').includes('--plugin ff-discord') ? { 'ff-discord': '1.17.7' } : {}) })));
       }
       const code = fails ? (mediumRun ? o.mediumShCode! : o.shCode!) : 0;
       return { code, stdout: "== Claude Code ==\nmarketplace 'final-factory-agents' already registered — refreshing from GitHub\nchecking 'ff-agents@final-factory-agents' for updates\n", stderr: code ? 'claude CLI not on PATH — skipping Claude Code' : '' };
@@ -119,16 +124,16 @@ function machine(o: Machine = {}) {
   const env: NodeJS.ProcessEnv = { PATH: '/usr/bin', HOME: home, ...(o.claudeConfigDir ? { CLAUDE_CONFIG_DIR: claudeDir } : {}), ...o.env };
   const tmpdir = path.join(base, 'tmp');
   fs.mkdirSync(tmpdir);
-  const run = (claude?: string) => publishAgentTools(root, { exec, say: (l) => lines.push(l), env, home, platform: 'linux', tmpdir }, { claude, ...(o.medium ? { medium: mediumDir } : {}) });
+  const run = (claude?: string, slots?: string[]) => publishAgentTools(root, { exec, say: (l) => lines.push(l), env, home, platform: 'linux', tmpdir }, { claude, ...(o.medium ? { medium: mediumDir } : {}), ...(slots ? { slots } : {}) });
   const read = (p: string) => (fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : undefined);
-  return { root, co, tmpdir, calls, lines, run, mediumDir, marker: () => read(marker), installed: () => installedVersions(JSON.parse(read(path.join(claudeDir, 'plugins', 'installed_plugins.json'))!)) };
+  return { root, co, tmpdir, calls, lines, run, mediumDir, claudeDir, marker: () => read(marker), installed: () => installedVersions(JSON.parse(read(path.join(claudeDir, 'plugins', 'installed_plugins.json'))!)) };
 }
 
 const ran = (m: ReturnType<typeof machine>, what: string) => m.calls.filter((c) => [c.cmd, ...c.args].join(' ').includes(what));
 
 /** A person's own final-factory-agents checkout (BEAST's ~/final-factory-agents), which the marker may name. */
 function personCheckout(): string {
-  const dir = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'person-')), 'final-factory-agents');
+  const dir = path.join(tmpDir('person-'), 'final-factory-agents');
   fs.mkdirSync(path.join(dir, '.claude-plugin'), { recursive: true });
   fs.writeFileSync(path.join(dir, '.claude-plugin', 'marketplace.json'), JSON.stringify(marketplaceJson(LATEST)));
   return dir;
@@ -158,7 +163,7 @@ test("a first run clones FF Factory's own checkout in the root, runs registerAge
   assert.deepEqual(clone.args.slice(0, 4), ['-c', 'credential.helper=', '-c', 'credential.interactive=never'], 'anonymous: an ssh session reaches no keychain');
   assert.equal(clone.env?.GIT_TERMINAL_PROMPT, '0');
   const sh = m.calls.find((c) => c.cmd === 'sh')!;
-  assert.deepEqual(sh.args, ['registerAgents.sh', '--claude']);
+  assert.deepEqual(sh.args, ['registerAgents.sh', '--claude', '--plugin', 'ff-discord'], 'w6603: ff-discord on every machine');
   assert.notEqual(sh.cwd, m.co, 'w5573: not from the checkout a worker can write');
   assert.equal(path.dirname(path.dirname(sh.cwd!)), m.tmpdir);
   assert.equal(fs.existsSync(sh.cwd!), false, 'the fresh clone is removed after the run');
@@ -168,7 +173,7 @@ test("a first run clones FF Factory's own checkout in the root, runs registerAge
     'Agent tools before: ff-agents 1.29.19, ff-speckit 1.0.2, ff-discord not installed',
     'Agent tools latest: final-factory-agents a8449abd8457: ff-agents 1.29.20, ff-speckit 1.0.2, ff-discord 1.17.7',
     `Agent tools checkout: ${m.co} at a8449abd8457`,
-    'Agent tools after: ff-agents 1.29.20, ff-speckit 1.0.2, ff-discord not installed',
+    'Agent tools after: ff-agents 1.29.20, ff-speckit 1.0.2, ff-discord 1.17.7',
     'Agent tools published: every installed plugin is on master. Running agents keep the version they started with; new sessions load these.',
   ]);
   assert.ok(m.lines.includes('  == Claude Code =='), "registerAgents.sh's own output is passed on");
@@ -194,7 +199,7 @@ test('w5597: its checkout dirty, on another branch, from another repo or diverge
     assert.equal(await m.run(), EXIT.ok);
     assert.match(m.lines.find((l) => l.startsWith('WARNING:'))!, why);
     assert.match(m.lines.find((l) => l.startsWith('WARNING:'))!, /nothing in it was overwritten; this run publishes from a fresh clone/);
-    assert.ok(m.lines.includes('Agent tools after: ff-agents 1.29.20, ff-speckit 1.0.2, ff-discord not installed'));
+    assert.ok(m.lines.includes('Agent tools after: ff-agents 1.29.20, ff-speckit 1.0.2, ff-discord 1.17.7'));
     assert.equal(m.calls.filter((c) => c.cmd === 'sh').length, 1);
     assert.equal(toolsResult(0, m.lines.join('\n')).warnings?.length, 1, 'the rollout report carries the warning');
     assert.equal(ran(m, 'reset').length + ran(m, 'stash').length + ran(m, 'checkout').length + ran(m, 'clean').length, 0);
@@ -310,7 +315,7 @@ test('w5776 follow-up: a backup that is a link (a junction on Windows) is remove
   // w5787's review measured this on beast; the test holds the line on NTFS, APFS and ext4 (Node's rmSync went native in 23).
   const m = machine({ existing: true, plantedOnly: true, branch: 'leg' });
   fs.writeFileSync(path.join(m.co, '.git', 'PLANTED'), '');
-  const target = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-tools-target-'));
+  const target = tmpDir('agent-tools-target-');
   fs.writeFileSync(path.join(target, 'precious.txt'), 'x');
   fs.symlinkSync(target, checkoutBackup(m.root), process.platform === 'win32' ? 'junction' : 'dir');
   for (let i = 0; i < REPAIR_AFTER; i++) assert.equal(await m.run(), EXIT.ok);
@@ -392,8 +397,8 @@ test('the version helpers', () => {
   assert.equal(formatVersions(v), 'ff-agents 1.29.20, ff-speckit 1.0.2, ff-discord not installed');
   assert.deepEqual(parseVersions(formatVersions(v)), v);
   assert.deepEqual(parseVersions(' ff-agents 1.29.19, ff-speckit 1.0.2, ff-discord 1.17.7 (unchanged)'), { 'ff-agents': '1.29.19', 'ff-speckit': '1.0.2', 'ff-discord': '1.17.7' });
-  assert.deepEqual(staleAfter(v, LATEST), [], 'ff-discord only where a person asked for it: not installed is fine');
-  assert.deepEqual(staleAfter({ 'ff-speckit': '1.0.2' }, LATEST), ['ff-agents not installed (master: 1.29.20)']);
+  assert.deepEqual(staleAfter(v, LATEST), ['ff-discord not installed (master: 1.17.7)'], 'w6603: ff-discord is on every machine, so a missing one is behind');
+  assert.deepEqual(staleAfter({ 'ff-speckit': '1.0.2', 'ff-discord': '1.17.7' }, LATEST), ['ff-agents not installed (master: 1.29.20)']);
   assert.equal(checkoutProblem({ porcelain: '', branch: 'master', origin: 'git@github.com:Final-Factory/final-factory-agents.git' }), undefined);
   assert.equal(checkoutProblem({ porcelain: '', branch: '', origin: 'https://github.com/Final-Factory/final-factory-agents' }), 'is on a detached HEAD, not master');
 });
@@ -428,7 +433,7 @@ test("w5543: one run installs the plugins into the workers' folder and the Mediu
   assert.equal(new Set(sh.map((c) => c.cwd)).size, 1);
   assert.notEqual(sh[0].cwd, m.co);
   assert.equal(ran(m, '--depth').length, 1, 'one fresh clone for both folders');
-  assert.deepEqual(installedVersions(JSON.parse(fs.readFileSync(path.join(m.mediumDir, 'plugins', 'installed_plugins.json'), 'utf8'))), { 'ff-agents': '1.29.20', 'ff-speckit': '1.0.2', 'ff-discord': undefined });
+  assert.deepEqual(installedVersions(JSON.parse(fs.readFileSync(path.join(m.mediumDir, 'plugins', 'installed_plugins.json'), 'utf8'))), { 'ff-agents': '1.29.20', 'ff-speckit': '1.0.2', 'ff-discord': '1.17.7' });
   assert.ok(m.lines.includes(`Agent tools before (Medium agents, ${m.mediumDir}): ff-agents not installed, ff-speckit not installed, ff-discord not installed`));
   assert.equal(m.lines.filter((l) => l.startsWith('Agent tools after:')).length, 1, "the rollout reads the workers' folder's line");
   const bad = machine({ claudeConfigDir: true, medium: true, mediumShCode: 1 });
@@ -495,4 +500,42 @@ test('w5597: readers take the new checkout, else the old one until it moves', ()
   assert.equal(readableToolsCheckout(root, rel, has(toolsCheckout(root), legacyToolsCheckout(root))), toolsCheckout(root));
   assert.equal(readableToolsCheckout(root, rel, has(legacyToolsCheckout(root))), legacyToolsCheckout(root));
   assert.equal(readableToolsCheckout(root, rel, has()), undefined);
+});
+
+test("w5616: each slot's own Claude Code home gets the plugins from the same clone; a slot that fails is a warning, a missing one is skipped", async () => {
+  const m = machine({ claudeConfigDir: true, slotShFails: { slot2: 1 } });
+  for (const s of ['slot1', 'slot2']) fs.mkdirSync(path.join(m.claudeDir, 'ff-slots', s), { recursive: true });
+  assert.equal(await m.run(undefined, ['slot1', 'slot2', 'slot3', '../x']), EXIT.ok, 'a failed slot does not fail the run');
+  const sh = m.calls.filter((c) => c.cmd === 'sh');
+  assert.deepEqual(sh.map((c) => c.env?.CLAUDE_CONFIG_DIR), [m.claudeDir, path.join(m.claudeDir, 'ff-slots', 'slot1'), path.join(m.claudeDir, 'ff-slots', 'slot2'), path.join(m.claudeDir, 'ff-slots', 'slot2')], 'the workers\' folder first; a failed run is repeated once (w1895); slot3 (no folder) and ../x are not run');
+  assert.equal(new Set(sh.map((c) => c.cwd)).size, 1, 'one clone for all');
+  const slot1 = path.join(m.claudeDir, 'ff-slots', 'slot1');
+  assert.ok(m.lines.includes(`Agent tools before (slot slot1, ${slot1}): ff-agents not installed, ff-speckit not installed, ff-discord not installed`), m.lines.join('\n'));
+  assert.deepEqual(installedVersions(JSON.parse(fs.readFileSync(path.join(slot1, 'plugins', 'installed_plugins.json'), 'utf8')))['ff-agents'], '1.29.20');
+  assert.ok(m.lines.some((l) => l.startsWith("FAILED (slot slot2, ") && l.includes('registerAgents.sh exited 1')), m.lines.join('\n'));
+  assert.equal(m.lines.filter((l) => l.startsWith("WARNING: slot ")).length, 1);
+  assert.ok(m.lines.some((l) => l.startsWith("WARNING: slot slot2's Claude Code home was not brought to master's plugins (exit 1)")));
+  assert.ok(!m.lines.some((l) => l.includes('slot3') || l.includes('../x')));
+  assert.equal(m.lines.at(-1)?.startsWith('Agent tools published'), true);
+});
+
+test('w5616: a slot home that is a link, or under a linked ff-slots, is skipped with a warning and registerAgents.sh never runs there', async () => {
+  const m = machine({ claudeConfigDir: true });
+  const elsewhere = path.join(m.root, '..', 'elsewhere');
+  fs.mkdirSync(elsewhere);
+  fs.mkdirSync(path.join(m.claudeDir, 'ff-slots', 'slot1'), { recursive: true });
+  fs.symlinkSync(elsewhere, path.join(m.claudeDir, 'ff-slots', 'slot2'), process.platform === 'win32' ? 'junction' : 'dir');
+  assert.equal(await m.run(undefined, ['slot1', 'slot2']), EXIT.ok);
+  assert.deepEqual(m.calls.filter((c) => c.cmd === 'sh').map((c) => c.env?.CLAUDE_CONFIG_DIR), [m.claudeDir, path.join(m.claudeDir, 'ff-slots', 'slot1')]);
+  assert.ok(m.lines.some((l) => l.startsWith("WARNING: slot slot2's Claude Code home ") && l.includes('is not a folder of its own')), m.lines.join('\n'));
+  assert.deepEqual(fs.readdirSync(elsewhere), [], 'nothing installed where the link leads');
+
+  const all = machine({ claudeConfigDir: true });
+  const target = path.join(all.root, '..', 'target');
+  fs.mkdirSync(path.join(target, 'slot1'), { recursive: true });
+  fs.symlinkSync(target, path.join(all.claudeDir, 'ff-slots'), process.platform === 'win32' ? 'junction' : 'dir');
+  assert.equal(await all.run(undefined, ['slot1']), EXIT.ok);
+  assert.deepEqual(all.calls.filter((c) => c.cmd === 'sh').map((c) => c.env?.CLAUDE_CONFIG_DIR), [all.claudeDir]);
+  assert.ok(all.lines.some((l) => l.startsWith("WARNING: slot slot1's Claude Code home ") && l.includes('is not a folder of its own')));
+  assert.deepEqual(fs.readdirSync(path.join(target, 'slot1')), []);
 });

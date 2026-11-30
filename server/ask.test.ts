@@ -76,6 +76,7 @@ function setup(t: { after: (fn: () => void | Promise<void>) => void }) {
   const o = agents.orchestrators;
   t.after(async () => {
     o.close();
+    agents.close(); // w6152: Agents' timers stop before the folder goes (w5915: a release pass wrote into a removed transcript, ENOENT).
     sessions.stopAll();
     await new Promise((r) => setTimeout(r, 60));
     store.flush();
@@ -265,7 +266,8 @@ test('w1397: the brief tells the orchestrator to ask every question this way, an
   const prompt = (env.agents.orchestratorOptions(ben.info) as { systemPrompt: { append: string } }).systemPrompt.append;
   assert.match(prompt, /Ask every question to Ben with ask_person/);
   assert.match(prompt, /one recommended option/);
-  assert.ok(prompt.includes('Ask it with ask_person, one question at a time, its answers as buttons'));
+  assert.ok(prompt.includes('never copy it with ask_person (w6813)'), 'w6813: a [needs you] that lists its answers is its own card');
+  assert.ok(prompt.includes('or on a blocked request, with ask_person;'));
 });
 
 test('w1419: a question’s and an option’s stills and clips are kept whole, apart from the words the limits count', () => {

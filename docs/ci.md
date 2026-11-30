@@ -16,6 +16,11 @@ once its push runs and its pull request's runs have finished green. Still on `ma
 run and the daily whole Windows suite (schedules). The whole suite on `main` by hand: `gh workflow run ci.yml --ref
 main` (likewise `vm-scripts.yml`, `windows.yml -f all=true`, `worker-update.yml`, `dev-drive.yml`).
 
+**CI scripts and runner tooling run on every OS** (lothsahn, 2026-11-29, w6996): a change to a workflow's scripts, a
+runner's tooling or a gate on the runners is built for the Windows, macOS and Linux runners together, an OS left out only
+for a missing capability the PR shows, and a fix found on one runner goes into the shared scripts
+([worker-install.md](worker-install.md#one-build-for-every-worker-and-every-os-w6996)).
+
 ## What failed, 2026-09-26..10-10 (w922, measured)
 
 373 failed or timed-out jobs (concurrency cancels left out): 37% real bugs, 36% flaky tests, 6% runner or mirror hangs,
@@ -100,12 +105,17 @@ Known causes, so a future failure can be named at once:
   (`pointerdown`/`mousedown` on the button, `mouseup` on the block, `click` on `body`, no chooser, and Playwright says
   "click action done"), and a local stress of both files lost a click on Send the same way once in 80. The file's owner-tab
   tests run on a login of their own (`attacher`, e2e/server.ts).
-- **Two traps of a new e2e test** (w1831, PR #550):
+- **Traps of a new e2e test** (w1831, PR #550; w6863, PR #1595):
   - `page.goto('/#/x')` on a page already at `/` only changes the hash: no load, so a speech fake or any other
     `addInitScript` added since never runs (w1831: the mic found no fake voice). `page.reload()` after it.
   - Files run in parallel against one server, so a new file that messages the `tester` login from `teammate` sees the
     unread marks and transcript lines of `orchestrators.spec.ts` doing the same: put such a test in that file (its tests
     run in order), or give it logins of its own (e2e/server.ts), and match its own lines by a `uniq()` tag.
+  - The server changes records by itself (w6863, PR #1595): the blocker watch's tick marked every `new` request
+    `undecided` up to 60 s after it was filed, so a test that asserts a request is untouched raced it (reconnectParts on
+    WebKit). Set such derived fields where the record is saved (Store.putWork), not on a later tick. And a fixture that
+    copies a live session (fleet.spec.ts `worker()`) clears what other tests write on it: the fake orchestrator's
+    `lastResult` echoes their messages, and one ending in `?` made a copied worker wait on a person (fleet:623, w1521).
 - **The daily whole-suite Windows run was red every day 2026-10-11..22** (w1758, PR #533), never a flake: POSIX file modes
   and `/` paths asserted on Windows (`appConfig`, `configMigration`, `ask`: what BEAST's run showed), a `.cmd` encoder
   stand-in Node will not spawn (`videoPreview`), the runner's long temp path pushing a brief over its size budget
@@ -161,6 +171,13 @@ main (w5519, finding 13 of the w5452 security audit; lothsahn: "npm audit fix pl
 fails on any high or critical advisory in a production dependency. An advisory's own severity counts: a package npm marks
 high only because it depends on a vulnerable one is reported once, under the advisory itself. Dev dependencies are not
 gated. Run it locally with `node scripts/audit-gate.ts`.
+
+**When npm's audit service is down** (a 5xx from the registry, or no answer at all), the gate tries that project again
+after 10, 30 and 60 seconds. If it is still down, the project is reported `NOT CHECKED` with a WARNING line and a
+`::warning` annotation on the run, and the step passes (w7083): an outage on npm's side is not a finding about our
+dependencies, and a red check there would hold every pull request, since a rerun of the job is refused. The next pull
+request or push to main audits the whole tree again, so a skipped check is caught there. Any other npm error (a 4xx, no
+lockfile, output it cannot parse) still fails the step.
 
 When it fails, fix the dependency: `npm audit fix` in that folder, or bump the package by hand when the fix is a new
 major (`npm install <pkg>@^<fixed>`), then run the tests the package touches. A transitive one that its parent pins

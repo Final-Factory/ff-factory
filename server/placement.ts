@@ -1,7 +1,7 @@
 import { WORK_PRIORITIES, type AgentIntegrity, type BenchLock, type BenchQueueReport, type PlayerCacheReport, type WorkItem, type WorkPair, type WorkPriority } from '../shared/types.ts';
 import type { SteamClient } from '../shared/steam.ts';
 import { windowLacks, type DesktopSession } from '../shared/desktop.ts';
-import { admitsPriority, minPriorityText, MIN_PRIORITIES, reservedText, pairRoom, ROOM_STAND_MS, unfitWhy, legacyUnfitWhy, type MinPriority, type ReservedRoom, type RoomFit } from '../shared/capacity.ts';
+import { admitsPriority, holdLetsThrough, minPriorityText, MIN_PRIORITIES, reservedText, pairRoom, ROOM_STAND_MS, unfitWhy, legacyUnfitWhy, type MinPriority, type ReservedRoom, type RoomFit } from '../shared/capacity.ts';
 
 /**
  * Where new work has room (w416, Lothsahn: "make sure jobs are getting scheduled on LothDesktop", then "Game work should
@@ -173,7 +173,16 @@ export interface PlacementPrefs {
    * it, and only when every one is at it or over to placement.prefer's order up to real capacity. 100 turns the tiers off.
    */
   spillAtPercent?: number;
+  /**
+   * w6754: what the minute audit does with a machine exclusion that cites no live reason (server/exclusionAudit.ts): 'warn'
+   * logs it (the default), 'enforce' drops it and re-queues the request, 'off' does nothing. Config placement.exclusions.
+   */
+  exclusions?: ExclusionMode;
 }
+
+/** w6754: config placement.exclusions. */
+export const EXCLUSION_MODES = ['warn', 'enforce', 'off'] as const;
+export type ExclusionMode = (typeof EXCLUSION_MODES)[number];
 
 const ORDER: readonly WorkPriority[] = WORK_PRIORITIES;
 
@@ -183,6 +192,16 @@ export const lowestPriority = (work: readonly { priority: WorkPriority }[]): Wor
 
 /** The placement settings for work of `priority` (w1643): the same, with the priority minPriority is read against. */
 export const forPriority = (prefs: PlacementPrefs, priority: WorkPriority | undefined): PlacementPrefs => (priority ? { ...prefs, priority } : prefs);
+
+/**
+ * `prefs` for placing a worker of `ids` (w6876): without the holds whose exceptions let one of them through (holdLetsThrough),
+ * as holdReason reads them, so pickComputer, holdOf and the timed placement may pick that computer for it and for nothing else.
+ */
+export function forWork(prefs: PlacementPrefs, ids: string | readonly string[] | undefined): PlacementPrefs {
+  const lifted = Object.keys(prefs.hold ?? {}).filter((k) => holdLetsThrough(exceptOf(prefs, k), ids));
+  if (!lifted.length) return prefs;
+  return { ...prefs, hold: Object.fromEntries(Object.entries(prefs.hold!).filter(([k]) => !lifted.includes(k))) };
+}
 
 /** The computers reserved for higher work (placement.minPriority above normal), id to its lowest priority. */
 export const minOf = (prefs: PlacementPrefs) =>
@@ -409,7 +428,8 @@ export const hasRoomFor = (p: Computer, kind: NeedKind) => (kind === 'game' ? ha
 export interface RoomNow {
   game: string[];
   agent: string[];
-  held: { id: string; why: string; for: NeedKind[] }[];
+  /** `except` (w6876): the requests the hold lets through (holdLetsThrough); for them that computer is room (roomIds). */
+  held: { id: string; why: string; for: NeedKind[]; except?: string[] }[];
   /**
    * Computers with room that placement.minPriority reserves for higher work (w1643), with their lowest priority: not in `game`
    * or `agent`, which are for low and normal work; roomIds adds those a request's priority reaches.
@@ -524,7 +544,7 @@ export function pairNoPlacement(places: readonly Computer[], prefs: PlacementPre
   const out: string[] = [];
   for (const p of places) {
     const held = hold.get(p.id);
-    const why = !p.online ? 'offline' : held !== undefined && !exceptOf(prefs, p.id).includes(w.id.toLowerCase()) ? `held (${held})` : unfitWhy(one, p.id, fit, undefined);
+    const why = !p.online ? 'offline' : held !== undefined && !holdLetsThrough(exceptOf(prefs, p.id), w.id) ? `held (${held})` : unfitWhy(one, p.id, fit, undefined);
     if (why) out.push(`${p.id}: ${why}`);
     else ok.push(p.id);
   }
@@ -546,7 +566,8 @@ export function roomNow(places: readonly Computer[], prefs: PlacementPrefs = {})
     out.fit![p.id] = fitOf(p);
     const why = hold.get(p.id);
     if (why !== undefined) {
-      out.held.push({ id: p.id, why, for: kinds });
+      const except = exceptOf(prefs, p.id);
+      out.held.push({ id: p.id, why, for: kinds, ...(except.length ? { except } : {}) });
       continue;
     }
     const m = min.get(p.id);
@@ -568,8 +589,7 @@ export function holdReason(id: string, prefs: PlacementPrefs = {}, requests: rea
   const why = holdOnly(prefs).get(placeId(id));
   if (why === undefined) return undefined;
   // w1863: a worker on a request the hold lets through resumes (w1785's own worker, held at 15:15 by the hold kept for it).
-  const except = exceptOf(prefs, id);
-  if (except.length && requests.some((r) => except.includes(r.toLowerCase()))) return undefined;
+  if (holdLetsThrough(exceptOf(prefs, id), requests)) return undefined;
   // A machine paused from its tray app (w1532, server/machinePause.ts) is held the same way until it runs again.
   // w4673: the hold names only the routes that release it (machinePause.ts pauseHold), never a blanket "90 minutes without input".
   if (why.startsWith('paused from its tray app')) return `${id} is ${why.includes('; it runs again ') ? why.replace('; it runs again ', ': nothing resumes there until it runs again, ') : `${why}: nothing resumes there until it runs again`}`;
@@ -578,8 +598,8 @@ export function holdReason(id: string, prefs: PlacementPrefs = {}, requests: rea
   return `${id} is on hold (${why}): nothing resumes there until the hold is lifted (placement.hold)`;
 }
 
-/** "m5 has room but is held (Ben testing)": how a Queued reason says a computer with room is not usable. */
-export const heldText = (held: RoomNow['held'], kind?: NeedKind) => held.filter((h) => !kind || h.for.includes(kind)).map((h) => `${h.id} has room but is held (${h.why})`).join('; ');
+/** "m5 has room but is held (Ben testing)": how a Queued reason says a computer with room is not usable (by `work`, w6876). */
+export const heldText = (held: RoomNow['held'], kind?: NeedKind, work?: string) => held.filter((h) => (!kind || h.for.includes(kind)) && !holdLetsThrough(h.except, work)).map((h) => `${h.id} has room but is held (${h.why})`).join('; ');
 
 /**
  * How much room a computer has relative to its own limits, 0 to 1: the mean of its free shares of agent slots, sandboxes
@@ -952,19 +972,23 @@ export function placementHint(target: string, places: readonly Computer[], last?
   return ` Note: ${state}; the next new ${live && kind === 'game' ? (live === 'build' ? 'urgent release' : live === true || live === 'live' ? 'Live view' : 'timed') : kind === 'game' ? 'game-repo' : 'non-game'} work goes to ${p.pick.id} (${p.why}; ${loadPart(p.pick)}). Unless this work needs ${target} (${pinnedWork(reviewRoot)}, or a worker going on in its own sandbox), put it there.`;
 }
 
-/** The computers with room for `kind` of work in a RoomNow: the one place the two kinds are told apart. */
-export const roomIds = (r: RoomNow, kind: NeedKind, priority?: WorkPriority): string[] => [
+/**
+ * The computers with room for `kind` of work in a RoomNow: the one place the two kinds are told apart. `work` (w6876): the
+ * request it is for, whose held computers that let it through (RoomNow.held except) are room for it too.
+ */
+export const roomIds = (r: RoomNow, kind: NeedKind, priority?: WorkPriority, work?: string): string[] => [
   ...(kind === 'game' ? r.game : r.agent),
+  ...r.held.filter((h) => h.for.includes(kind) && holdLetsThrough(h.except, work)).map((h) => h.id),
   // The reserved computers (w1643) the request's priority now reaches.
   ...(r.reserved ?? []).filter((x) => x.for.includes(kind) && admitsPriority(x.min, priority)).map((x) => x.id),
 ];
 
 /** The computers with room that `w` can take (w1944): roomIds for its kind and priority, within `needs`, less those it cannot run on, each with why. */
-export function roomForWork(r: RoomNow, w: Pick<WorkItem, 'needs' | 'title' | 'brief' | 'notes' | 'priority' | 'pair'>, needs?: readonly string[]): { ids: string[]; unfit: { id: string; why: string }[]; short?: string } {
+export function roomForWork(r: RoomNow, w: Pick<WorkItem, 'needs' | 'title' | 'brief' | 'notes' | 'priority' | 'pair'> & { id?: string }, needs?: readonly string[]): { ids: string[]; unfit: { id: string; why: string }[]; short?: string } {
   const want = needs?.map((n) => n.toLowerCase());
   const ids: string[] = [];
   const unfit: { id: string; why: string }[] = [];
-  for (const id of roomIds(r, w.needs ?? 'game', w.priority)) {
+  for (const id of roomIds(r, w.needs ?? 'game', w.priority, w.id)) {
     if (want?.length && !want.includes(id.toLowerCase())) continue;
     const why = unfitWhy(w, id, r.fit, needs);
     if (why) unfit.push({ id, why });
@@ -985,5 +1009,5 @@ export const roomStood = (r: Pick<RoomNow, 'since'>, kind: NeedKind, ids: readon
   r.since ? ids.filter((id) => now - (r.since![`${kind}:${id}`] ?? now) >= ROOM_STAND_MS) : [...ids];
 
 /** The held and reserved computers with room that work of `kind` and `priority` may not use, as a Queued reason says them. */
-export const unusableText = (r: RoomNow, kind: NeedKind, priority?: WorkPriority): string =>
-  [heldText(r.held, kind), reservedText(r.reserved, kind, priority, kind === 'agent' ? 'an agent slot' : 'room')].filter(Boolean).join('; ');
+export const unusableText = (r: RoomNow, kind: NeedKind, priority?: WorkPriority, work?: string): string =>
+  [heldText(r.held, kind, work), reservedText(r.reserved, kind, priority, kind === 'agent' ? 'an agent slot' : 'room')].filter(Boolean).join('; ');

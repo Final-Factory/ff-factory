@@ -3,11 +3,13 @@
 // the scripted fake SDK a test installs with setQueryForTesting (e2e/fakeAgent.ts) answers them as it answers host ones.
 // Test-only: no production code imports it. Nothing here touches the real home folder: the daemon's folder, Unity slots,
 // agents' temp folders and its clean-up settings are all inside the machine's own temp root, and its clean-up never runs.
+import './testLocalRemotes.ts'; // w6099: these checkouts' origins are bare repositories in a temp folder
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import { gitExecFileSync } from './safeGit.ts';
+import { removeTmp, tmpDir } from './testTmp.ts';
 import type { AddressInfo } from 'node:net';
 import { Daemon, type Probes, type SessionFactory } from '../machine/daemon.ts';
 import type { LiveDeps } from '../machine/live.ts';
@@ -48,7 +50,7 @@ const gitIn = (dir: string, ...a: string[]) => gitExecFileSync(['-C', dir, '-c',
 let template: string | undefined;
 function repoTemplate(): string {
   if (template && fs.existsSync(template)) return template;
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-msb-template-'));
+  const root = tmpDir('ff-msb-template-');
   const origin = path.join(root, 'origin.git');
   const main = path.join(root, 'FinalFactory');
   gitExecFileSync(['init', '-q', '--bare', '-b', 'master', origin], { windowsHide: true });
@@ -61,7 +63,6 @@ function repoTemplate(): string {
   gitIn(main, 'push', '-q', '-u', 'origin', 'master');
   fs.mkdirSync(path.join(main, 'Library', 'Artifacts'), { recursive: true });
   fs.writeFileSync(path.join(main, 'Library', 'Artifacts', 'warm.bin'), 'imported');
-  process.on('exit', () => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
   return (template = root);
 }
 
@@ -69,14 +70,32 @@ function repoTemplate(): string {
 export function testRepos(prefix = 'ff-msb-', parent = os.tmpdir()): TestRepos {
   fs.mkdirSync(parent, { recursive: true });
   const from = repoTemplate();
-  const root = fs.mkdtempSync(path.join(parent, prefix));
+  // w6476: a test that fails before stop() leaves its repos to the process's exit.
+  const root = parent === os.tmpdir() ? tmpDir(prefix) : fs.mkdtempSync(path.join(parent, prefix));
   const origin = path.join(root, 'origin.git');
   const main = path.join(root, 'FinalFactory');
   fs.cpSync(path.join(from, 'origin.git'), origin, { recursive: true });
   fs.cpSync(path.join(from, 'FinalFactory'), main, { recursive: true });
   gitIn(main, 'remote', 'set-url', 'origin', origin);
   const sbRoot = path.join(root, 'ffsb');
-  return { root, origin, main, sbRoot, git: gitIn, cleanup: () => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }) };
+  return { root, origin, main, sbRoot, git: gitIn, cleanup: () => removeTmp(root) };
+}
+
+/**
+ * w6885: a git call whose origin, a bare repo testRepos copied a moment before, git could not open although it is there:
+ * w6869's run7 on a loaded BEAST failed w6235's first fetch so ("does not appear to be a git repository"). It is what
+ * git says while another process holds a file of that repo unshared (measured with its HEAD held), so it is tried again
+ * after 10, 100 and 1000 ms, as driveRoot.test.ts tries git's refused object rename. Any other failure is git's answer.
+ */
+export async function gitTriedAgain(call: () => Promise<RunResult>): Promise<RunResult> {
+  let r = await call();
+  for (const ms of [10, 100, 1000]) {
+    const unopened = /fatal: '([^']+)' does not appear to be a git repository/.exec(r.stderr)?.[1];
+    if (r.code === 0 || !unopened || !path.isAbsolute(unopened) || !fs.existsSync(unopened)) return r;
+    await new Promise((res) => setTimeout(res, ms));
+    r = await call();
+  }
+  return r;
 }
 
 /**
@@ -104,7 +123,7 @@ export function fakePoolDeps(repoPath: string, o: { free?: () => number | undefi
   };
   const stopped: RunResult = { code: 1, stdout: '', stderr: 'the test machine is stopping' };
   const d: PoolDeps = {
-    git: (args, opts = {}) => track(() => run('git', ['-C', repoPath, ...args], { timeoutMs: opts.timeoutMs ?? 120_000, signal: opts.signal, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } }), async () => stopped),
+    git: (args, opts = {}) => track(() => gitTriedAgain(() => run('git', ['-C', repoPath, ...args], { timeoutMs: opts.timeoutMs ?? 120_000, signal: opts.signal, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } })), async () => stopped),
     copyTree: (src, dst, signal) => track(() => copyTree(src, dst, { signal }), () => Promise.reject(new Error(stopped.stderr))),
     removeTree: (dir) => track(() => removeTree(dir), async () => stopped),
     freeBytes: async () => (o.free ? o.free() : 500 * GB),
@@ -295,7 +314,7 @@ export async function createTestMachine(o: TestMachineOptions = {}): Promise<Tes
       // Never this computer's own Unity MCP entry from ~/.claude.json: a command nothing runs (the fake SDK starts no stdio server).
       const busBefore = new Set(bus.listeners('event'));
       daemon = new Daemon(
-        { portalUrl: url, id, token, agentHosts: false, repoPath: repos.main, appDir, tempDir: path.join(repos.root, 'tmp'), unitySlotsDir: path.join(repos.root, 'slots'), claude: 'no-such-claude', maxEventsFile: null, ...(o.tray ? { tray: true } : {}), sandboxes: settings, sandboxIdleStopMinutes: 0, sandboxCacheTrim: o.cacheTrim ?? false, cleanup: NO_CLEANUP, unityMcpServer: { command: 'no-such-unity-mcp', args: [] } },
+        { portalUrl: url, id, token, agentHosts: false, repoPath: repos.main, appDir, tempDir: path.join(repos.root, 'tmp'), unitySlotsDir: path.join(repos.root, 'slots'), claude: 'no-such-claude', pinnedClaude: 'off', maxEventsFile: null, ...(o.tray ? { tray: true } : {}), sandboxes: settings, sandboxIdleStopMinutes: 0, sandboxCacheTrim: o.cacheTrim ?? false, cleanup: NO_CLEANUP, unityMcpServer: { command: 'no-such-unity-mcp', args: [] } },
         o.makeSession,
         o.gh ? { ...FAKE_PROBES, gh: o.gh } : FAKE_PROBES,
         poolDeps,
@@ -324,7 +343,11 @@ export async function createTestMachine(o: TestMachineOptions = {}): Promise<Tes
       daemon?.shutdown();
       server?.close();
       // The last session and machine updates have landed once the portal has the link's close: they came before it.
-      if (portal) await until(`machine ${id} offline`, () => !portal!.isOnline(id), 5000, 10).catch(() => undefined);
+      // A link still open after 5 s is said, not swallowed: what it was still sending lands after the folders go (w6152).
+      if (portal)
+        await until(`machine ${id} offline`, () => !portal!.isOnline(id), 5000, 10).catch((e: unknown) =>
+          console.warn(`testMachine ${id} stop: the portal still had the machine's link open after 5 s; removing its folders anyway (${e instanceof Error ? e.message : String(e)})`),
+        );
       // No git still running in a sandbox when its folder goes (fakePoolDeps).
       await closePoolDeps();
       repos.cleanup();

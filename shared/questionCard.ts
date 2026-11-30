@@ -11,7 +11,7 @@
 import { checkAsk, splitMedia, type Ask } from './ask.ts';
 import type { WorkItem } from './types.ts';
 
-/** At most this many questions in one wait: a card with several shows them one at a time. */
+/** At most this many questions in one wait: each is a card of its own on the Waiting tab (w6925, cardParts). */
 export const MAX_ASKS = 6;
 /** The words of a card's question, at most: one sentence a person reads without opening anything. */
 export const CARD_QUESTION_CHARS = 300;
@@ -105,8 +105,10 @@ export function legacySteps(q: string): Ask[] | undefined {
 
 /** Which questions a waiting request's card asks: the structured ones it was given, or its free-text question cleaned. */
 export interface CardQuestions {
-  /** Structured questions with answers, shown one at a time. Empty: `text` is the question, answered in words. */
+  /** Structured questions with answers. Empty: `text` is the question, answered in words. */
   asks: Ask[];
+  /** Where each of `asks` stands in the wait's whole list (its answer names it: update_work answers_question, w6925). */
+  index: number[];
   /** The question, cleaned, when there are no structured ones. */
   text: string;
   /** Who asks (the worker that resumes with the answer), for the Details line. */
@@ -117,13 +119,48 @@ export interface CardQuestions {
 export function cardQuestions(w: Pick<WorkItem, 'needsYou' | 'question' | 'flag'>): CardQuestions {
   const r = w.needsYou && !w.needsYou.answered ? w.needsYou : undefined;
   // w1868: of several questions, the ones a note answered already are not asked again.
-  const open = (r?.asks ?? []).filter((_, i) => !(r?.answeredAsks ?? []).includes(i));
-  if (open.length) return { asks: open, text: '', ...(r?.worker ? { worker: r.worker } : {}) };
-  if (w.question?.asks?.length && (!r || r.kind === 'question')) return { asks: w.question.asks, text: '' };
+  const index = (r?.asks ?? []).map((_, i) => i).filter((i) => !(r?.answeredAsks ?? []).includes(i));
+  if (index.length) return { asks: index.map((i) => r!.asks![i]), index, text: '', ...(r?.worker ? { worker: r.worker } : {}) };
+  if (w.question?.asks?.length && (!r || r.kind === 'question')) return { asks: w.question.asks, index: w.question.asks.map((_, i) => i), text: '' };
   // A worker's own words come first: the dispatcher's question folded into it is its restatement (Details).
   const raw = r && r.kind !== 'question' ? r.question : (w.question?.text ?? w.flag?.text ?? r?.question ?? '');
-  return { asks: [], text: plainQuestion(raw), ...(r?.worker ? { worker: r.worker } : {}) };
+  return { asks: [], index: [], text: plainQuestion(raw), ...(r?.worker ? { worker: r.worker } : {}) };
 }
+
+/** How many questions a waiting request's wait asks in all, answered ones included (the "of" in "question 2 of 3"). */
+export function asksInAll(w: Pick<WorkItem, 'needsYou' | 'question'>): number {
+  const r = w.needsYou && !w.needsYou.answered ? w.needsYou : undefined;
+  return r?.asks?.length || w.question?.asks?.length || 0;
+}
+
+/** One question's own card of a wait that asks several (w6925): where it stands in the wait's list, and of how many. */
+export interface CardPart {
+  /** 0-based, in the wait's whole list (WorkNeedsYou.asks, else WorkItem.question.asks). */
+  index: number;
+  /** How many the wait asks in all. */
+  of: number;
+}
+
+/**
+ * w6925 (lothsahn, about a worker's five-question card: "Those don't appear easily as options. Do one option per card, for all
+ * my cards please"): a wait that asks two or more questions is one card per question, each with its own buttons, all tied to
+ * the request. The parts still open, in order; empty for a wait of one question (or a free-text one), which is one card as
+ * before. A wait whose other questions are answered already keeps its last one a part ("question 3 of 3"), so its answer
+ * still names its question. The server keeps one record per wait (WorkNeedsYou.answeredAsks): each answer is recorded on it
+ * as it comes, and the worker resumes, with every answer, once the last card is answered (orchestrators.ts answerNeedsYou).
+ */
+export function cardParts(w: Pick<WorkItem, 'needsYou' | 'question' | 'flag'>): CardPart[] {
+  const of = asksInAll(w);
+  if (of < 2) return [];
+  const cq = cardQuestions(w);
+  return cq.asks.length ? cq.index.map((index) => ({ index, of })) : [];
+}
+
+/** The card's own key for one part (what the page keeps across a reload, and its "Sent" receipt). */
+export const partCardId = (id: string, part?: CardPart) => (part ? `wait.${id}.q${part.index + 1}` : `wait.${id}`);
+
+/** The part's test id: the first open part keeps the request's own (`wait-w123`, which a "Needs you" click scrolls to). */
+export const partTestId = (id: string, part: CardPart | undefined, first: boolean) => (part && !first ? `wait-${id}-q${part.index + 1}` : `wait-${id}`);
 
 /**
  * The answers to a card's questions as one message's words: the label of the one picked (or what was typed) for a single
@@ -142,8 +179,13 @@ export function answersText(asks: readonly Ask[], answers: readonly string[]): s
  * owner, and asks for the answers quoted as written (server/orchestrators.ts answerNeedsYou matches a note to the questions
  * by their answers' words, so the rest stay open on the card).
  */
-export function ownerAnswerMessage(w: Pick<WorkItem, 'id' | 'title' | 'question' | 'flag' | 'needsYou'>, text: string, forWhom: readonly string[], left: readonly number[] = []): string {
+export function ownerAnswerMessage(w: Pick<WorkItem, 'id' | 'title' | 'question' | 'flag' | 'needsYou'>, text: string, forWhom: readonly string[], left: readonly number[] = [], part?: CardPart): string {
   const whom = forWhom.join(' and ') || 'the other owner';
+  if (part) {
+    const n = part.index + 1;
+    const head = answerMessage(w, text, part).replace(/\n\nPlease put this on [^\n]*$/, '');
+    return `${head}\n\nThis is ${whom}'s question; I answer it for ${whom} as an owner (w3606), from the Waiting on input tab. Its other questions stay on their own cards for ${whom}. Please put this on ${w.id} as my answer to question ${n} (update_work note, answers_question ${n}).`;
+  }
   const head = answerMessage(w, text).replace(/\n\nPlease put this on [^\n]*$/, '');
   const rest = left.length ? ` I leave question${left.length > 1 ? 's' : ''} ${left.join(' and ')} to ${whom}: quote my answers as written, so those stay open for ${whom}.` : '';
   return `${head}\n\nThis is ${whom}'s question; I answer it for ${whom} as an owner (w3606), from the Waiting on input tab.${rest} Please put this on ${w.id} as my answer (update_work note).`;
@@ -154,7 +196,14 @@ export function ownerAnswerMessage(w: Pick<WorkItem, 'id' | 'title' | 'question'
  * FF Factory then resumes the worker that waits on it (server/orchestrators.ts answerNeedsYou). A click on an answer and a
  * typed answer send this same message (w1597).
  */
-export function answerMessage(w: Pick<WorkItem, 'id' | 'title' | 'question' | 'flag' | 'needsYou'>, text: string): string {
+export function answerMessage(w: Pick<WorkItem, 'id' | 'title' | 'question' | 'flag' | 'needsYou'>, text: string, part?: CardPart): string {
+  // w6925: one card of several answers its own question only, by its number, which update_work's answers_question records.
+  const list = w.needsYou?.asks?.length ? w.needsYou.asks : (w.question?.asks ?? []);
+  const one = part ? list[part.index] : undefined;
+  if (part && one) {
+    const n = part.index + 1;
+    return `Answer on ${w.id} (${w.title}) to question ${n} of ${part.of}. It asked: “${splitMedia(one.question).text.slice(0, 300)}”\n\n${text}\n\nPlease put this on ${w.id} as my answer to question ${n} (update_work note, answers_question ${n}). Its other questions are cards of their own: each answer is recorded as it comes, and its worker resumes once the last is answered.`;
+  }
   const asked = w.needsYou?.asks?.length
     ? w.needsYou.asks.filter((_, i) => !(w.needsYou?.answeredAsks ?? []).includes(i)).map((a) => splitMedia(a.question).text).join(' / ')
     : w.question?.asks?.length

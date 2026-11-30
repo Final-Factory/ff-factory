@@ -27,8 +27,46 @@ export function awayLabelsOf(repo: string): readonly string[] {
 }
 
 export interface Runner {
+  id?: number;
+  name?: string;
   status?: string;
   labels?: { name?: string }[];
+}
+
+/**
+ * w6828: where the runners of `repo` are listed. w6824 moves the machines' ffu runners from the repository to the
+ * organization's runner group ffu-machines, where `repos/.../actions/runners` no longer shows them (it lists only the
+ * repository's own), so both lists are read and merged (mergeRunners). The organization list needs the token's
+ * organization permission Self-hosted runners: read (shared/githubRequirements.ts).
+ */
+export function runnerListPaths(repo: string): { repo: string; org: string } {
+  return { repo: `repos/${repo}/actions/runners`, org: `orgs/${repo.split('/')[0]}/actions/runners` };
+}
+
+/** How many pages of 100 runners a runner list is read to (a list longer than that is cut short). */
+export const RUNNER_PAGES = 5;
+
+/** The page after `page` of a runner list (per_page=100) whose page `page` answered `body`, or undefined at its end. */
+export function nextRunnerPage(page: number, body: { runners?: Runner[]; total_count?: number }, seen: number): number | undefined {
+  const n = body.runners?.length ?? 0;
+  if (n < 100 || page >= RUNNER_PAGES) return undefined;
+  return typeof body.total_count === 'number' && seen >= body.total_count ? undefined : page + 1;
+}
+
+/** The runners of several lists (the repository's, the organization's), each runner once (by id, else by name). */
+export function mergeRunners(...bodies: ({ runners?: Runner[] } | undefined)[]): { runners: Runner[] } {
+  const seen = new Set<string>();
+  const runners: Runner[] = [];
+  for (const r of bodies.flatMap((b) => b?.runners ?? [])) {
+    const k = r.id !== undefined ? `id ${r.id}` : r.name !== undefined ? `name ${r.name}` : undefined;
+    if (k !== undefined) {
+      if (seen.has(k)) continue;
+      seen.add(k);
+      if (r.id !== undefined && r.name !== undefined) seen.add(`name ${r.name}`);
+    }
+    runners.push(r);
+  }
+  return { runners };
 }
 
 /** The labels of `labels` that some runner carries and every runner carrying them is offline (GET .../actions/runners). */
@@ -38,6 +76,19 @@ export function offlineLabels(body: { runners?: Runner[] }, labels: readonly str
     const with_ = runners.filter((r) => (r.labels ?? []).some((x) => x.name === l));
     return with_.length > 0 && with_.every((r) => (r.status ?? '').toLowerCase() === 'offline');
   });
+}
+
+/**
+ * w6828: the labels of `labels` that are away: those some runner in `body` carries, every one of them offline
+ * (offlineLabels), and those no runner in it carries whose FF Factory machine is offline (offlineByMachine). A label no
+ * listed runner carries says nothing of its runners (they moved where this list does not look, or were removed), so
+ * FF Factory's own link to the machine answers for it instead of "not away".
+ */
+export function awayLabels(body: { runners?: Runner[] }, labels: readonly string[], online?: (machineId: string) => boolean | undefined): string[] {
+  const runners = body.runners ?? [];
+  const unlisted = labels.filter((l) => !runners.some((r) => (r.labels ?? []).some((x) => x.name === l)));
+  const away = new Set([...offlineLabels(body, labels), ...offlineByMachine(unlisted, online)]);
+  return labels.filter((l) => away.has(l));
 }
 
 export interface Leg {

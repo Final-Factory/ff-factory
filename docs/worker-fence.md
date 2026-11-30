@@ -90,6 +90,122 @@ anywhere the user could. Now `machine/playerFence.ts` wraps it on Linux and macO
   Such a pair run goes on Windows only where Medium or above was measured: never by the fence setting, and never where
   nothing was measured (`shared/capacity.ts` `legacyUnfitWhy`, enforced at `request_pair`, placement and `start_agent`, w6003).
   With every Windows computer fenced, none fits, and `request_pair` says so and files nothing.
+- **Decided per commit** (w6189). Game PR #4357 (merge `6fcc274a`, on pre-1.0 since 2026-11-26) backported
+  `FF_GAME_DATA_DIR` to the 0.50 line, so a pre-1.0 commit is not by itself a pre-w5297 player: w6122 ran 5 of 5 MP
+  scenarios of one at Low integrity on lothdesktop. When a pair run's words or `legacy_data` would mark it, `request_pair`
+  reads `Assets/Scripts/FFCore/GameData/GameDataPaths.cs` at its `commit` (or its published player's) through GitHub
+  (`server/gameDataDir.ts`): a file that reads the variable (the `"FF_GAME_DATA_DIR"` literal and an environment read) clears
+  the mark, the pair says why (`WorkPair.dataDirChecked`), and its legs go where any game pair goes, Low-integrity Windows
+  sandboxes included. The file decides rather than "is #4357's merge an ancestor", since a branch that carries the backport
+  without that merge (a cherry-pick, or #4357's own head `48f1fbab`, the commit w6122 ran) builds the same player. It fails
+  closed: no commit given, a commit GitHub does not know, a failed read, or a file without the read keeps the mark, with that
+  reason added to it, so the refusal says which. `start_agent` makes the same check for a marked pair run that has a commit
+  (one filed before w6189, or by hand) and clears the mark on the request before its legs are checked.
+  Only `commit` is read (w6235, from w6192's review of PR #1402), so `legacy_data` that names another player, a sha that
+  is not `commit` or a `0.50.x.y` build ("the host runs the Steam 0.50.0.47 build"), keeps the mark and says so
+  (`server/gameDataDir.ts` `otherPlayerIn`), and a verdict for another commit than the pair's clears nothing. A queued
+  pair run still marked (filed before w6189, or by hand) is re-checked each minute by BlockerWatch before the queue is
+  read (`Agents.recheckLegacyPairs`, at most once per 10 minutes per run and commit), so it no longer waits for a
+  `start_agent` call to be placed. The run's own `what` and `brief` are read the same way (w6451, from w6442's review of
+  PR #1477), since a run with no `legacy_data` is marked from them: "the host runs Steam 0.50.0.47" in the brief keeps
+  the mark at all three points (`otherPlayerInWords`; start_agent and the re-check take the worker's part of a filed
+  run's brief, `pairAskWords`, so FF Factory's own words and their hex session id do not count). A sha in a brief that
+  is only context keeps the mark too, failing closed: pass `legacy_data` "none" when no leg runs a pre-w5297 player.
+  Since w6680 every sha the run names is read, not only `commit` (`pairDataDirAt`, `pairPlayerShas`; at request_pair,
+  start_agent and the minute re-check alike): w6678 ran A at the pre-1.0 tip `dc4643b4c2` and B at PR #4463's head
+  `718a14689a`, its `legacy_data` named `dc4643b4c2`, and only `718a14689a` was read, so a run whose both players carry the
+  backport waited for a Medium computer none had. The mark goes only when every named commit's `GameDataPaths.cs` reads
+  the variable (at most 8 commits); one that lacks it, cannot be read, or answers for another commit keeps it, and so does
+  any `0.50.x.y` build or Steam/installed player, except a version written in parentheses right after a sha that was read,
+  "dc4643b4c2 (0.50.0.120)", which is that commit's own version (`versionOfChecked`). Only that bare shape (w6686, from
+  w6682's review of PR #1543): the bracket closes right after the version ("dc4643b4c2 (0.50.0.47 installed)" keeps the
+  mark), the sha sits at most three spaces before the "(", no published, installed, downloaded, Steam, release,
+  shipped, live, retail or public word sits up to two words before the sha ("the published
+  dc4643b4c2 (0.50.0.47)" keeps it), and "v0.50.0.47" is a version too.
+  A build named without a number counts as another player too (w6458, from w6454's review of PR #1484): "the Steam
+  pre-1.0 build", "installed from Steam", "the published 0.50 player", "the pre-1.0 release" (`INSTALLED_BUILD`). Its
+  words are read only after the pre-1.0 or 0.50 words marked the run, and "a Steam lobby" or "the release branch" are no
+  build; a false match keeps the mark, and `legacy_data` "none" is the way out. newPair joins the worker's brief to its
+  own words with `PAIR_FILED_BY`, the same text `pairAskWords` cuts at.
+  "Steam" followed by pre-1.0 or a short 0.50 version ("the client runs Steam 0.50") counts too (w6467, from w6463's review
+  of PR #1487). A match is no other player when it is the PR's own build (up to two build nouns, then of, at, from, for
+  or on the PR head or build: "a release player of the PR head") or when "release" is the build config ("debug or release",
+  or "build a release player" with no pre-1.0 or 0.50 after it; `excusedBuild`). Never excused (w6469's review of PR
+  #1492): Steam with a version, a match with an installed-type word in it or just before it (published, shipped, live),
+  and a joining word or role before the PR head ("Steam 0.50 and clients on the PR head"). A Steam or a pre-1.0/0.50 release is never the build config either ("the
+  Steam release or debug build", "a debug or pre-1.0 release": w6474's review).
+  Plurals count ("Steam builds and the clients on the PR head"), and so does the version named before Steam or as
+  "v0.50" or "(pre-1.0)" after it ("0.50 from Steam", "the 0.50 Steam client", "Steam v0.50"); a match holding both
+  Steam and a version is never excused (w6485, from 497345e4's reviews of PR #1492). Every build pattern takes
+  plurals ("the published builds", "pre-1.0 releases"), a build word, "the" or any punctuation may stand between the version
+  and Steam ("0.50 build from the Steam store", "0.50-Steam", "Steam [0.50]", "Steam ver 0.50"), and "Steam’s" may take any
+  apostrophe; any run of punctuation or underscores is a separator (w6488's, w6497's and w6516's reviews of PR #1499),
+  and each word after it starts with a letter or digit, so a long run of punctuation still matches in linear time.
+  Anything else keeps the mark.
+
+## Long runs the daemon starts for a worker (w6367, Windows)
+
+The nightly e2e worker starts the night and stops between check-ins, while the night runs for hours. On LothDesktop, the
+nights of 2026-11-26 and 11-27 died within a second of the daemon replacing their worker's agent host for a code update
+(w2625, the daemon log line "agent host 0e4d75cd: a message for FF Factory code ..."). Neither night ran its exit trap
+(w6360).
+
+The worker job (winJob.cs) has no kill-on-close, so the job itself does not kill the night. What kills it is this:
+
+- Claude Code's Bash tool runs each command inside the kill-on-close job that Node's libuv makes for its children.
+- A `nohup ... & disown` night survived that only while Git Bash could break it away.
+- Since w5554 (a1db8f04) the worker caps' job allows no breakaway.
+
+So the night ended with claude, whatever ended claude: a host swap, a usage limit, a stop to move the worker, or a
+paused machine's deadline. That is why holding the swap back (option c of w6367) would not have been enough.
+
+The route (`machine/longRuns.ts`, RPC `runs/start`, `runs/stop` and `runs/status`) leaves that fence closed. The **daemon**
+starts the run, so the run is not a process of the worker's host, its claude or their jobs. It is still fenced like its
+worker:
+
+- **Low integrity**, through the Low node copy, as the players broker's players are. With no Low copy the call is refused;
+  the run is never started at the daemon's Medium integrity.
+- **Always a job of its own**: no breakaway, and under workerCaps `enforce` the commit and process limits (a `warn` job
+  otherwise, `off` included). A keeper node joins that job (ffjob.exe says ready) before it gets "go" and starts the run
+  as its child, so everything the run starts lands in the job. With no job helper, or a job that cannot be made, there is
+  no run: the keeper is killed before "go".
+- **A bare keeper**: the keeper starts with only the daemon's basics (SystemRoot, Path and the like), never a variable the
+  worker chose, such as NODE_OPTIONS. The run's own environment reaches the keeper over stdin with "go".
+- **No FF_SESSION_ID or FF_FOR_PERSON**, so the leftovers sweep and the worker's own `ff-leftovers end` leave it alone.
+  `FF_LONG_RUN=<id>` names it instead. The record of each run is in `<appDir>/long-runs/<id>.json`, and the daemon log has
+  "long runs: started <id> ..." and, when the keeper exits, "long runs: <id> (nightly) of <sandbox> ended: keeper pid <pid>
+  exit <code>" (124 for its time limit, 143 for `runs/stop`). No sweep ends a run by `FF_LONG_RUN` yet.
+- **Bounded**: the keeper ends the run's whole tree (taskkill /T /F) after 20 hours and exits 124. `runs/stop {id}` ends a
+  live run of the caller's own sandbox sooner: the daemon writes "stop" to that keeper's stdin, which only the daemon
+  process that started it holds, so a stop never reaches a process that reused the pid (review w6379 finding 7). A run
+  from before the daemon's last start can no longer be stopped this way and ends at its limit.
+- **Only one route**, a sandbox worker's only, at most 2 live per sandbox: `nightly` runs the game repo's
+  `scripts/nightly/nightly_run.sh` in the caller's own sandbox, as a plain file there (no link out; junctions included, through
+  `fs.realpathSync.native`, since the JS realpath leaves a Windows junction unresolved, review w6379 finding 6). It is allowed only for
+  a session the portal marks exempt "nightly", meaning it works an open nightly-run request. The mark reaches the daemon
+  with the bench priorities, which go each minute and, for a nightly-run request, also at once when its worker is linked
+  (w6966: on 2026-11-29 LothDesktop's night called runs/start 16 s after its worker started, before the minute's push, and
+  was refused). Nothing else a worker names is run. (A `probe` route open to any sandbox worker was dropped in review w6376; the proof on a machine belongs to the
+  change that turns the route on.)
+- **The env file** carries the worker's daemon token, so it must be `long-run-env-<digits>.json` directly in the caller's
+  own sandbox folder: a plain file with one link (no symbolic or hard link), opened and checked through its handle. Only
+  then does the daemon read it and remove that name, and drop the variables above from it. Any other path is refused with
+  the same answer, whether or not it exists, and is never read or removed (review w6376 found the first version deleting
+  `secrets/daemon-rpc.key`). Neither the answer nor the log says what the file held or how much.
+
+daemon.json `longRuns` (`ops_worker machine_update long_runs off|warn|on`):
+
+- `warn` is the default (lothsahn's lockout rule). Every check is made and the daemon logs "long runs (warn): would start
+  ... ready" (or "could not now: <why>"). It then answers `started: false`, and the caller starts the run itself as before.
+- `on` starts the run. Send it only with a person's go (lothsahn's lockout rule).
+- `off` refuses at once. It does not end runs already live: they end at their limit or by `runs/stop`.
+
+The game's client falls back to its old start on any refusal or error, so `warn` or `off` is the way back, with nobody at the
+machine. On macOS and Linux the route refuses for now and the caller starts the run itself (only the Windows case was
+measured).
+
+Not covered: a run started this way still ends if the daemon's own job is ended. The daemon is not restarted by a worker's
+host swap, so that limit does not affect the case above.
 
 ## How it works
 
@@ -203,8 +319,24 @@ closed under `warn`. Now each switch's pass
 (`applyReadLabelsInTurn`, machine/daemon.ts) waits for the one before, sets the mode the `read-fence` file says when it
 starts, and an `on` pass stops between its steps once the file says otherwise; the next pass then sets the new mode. A
 switch sent during a long pass answers only when the passes before it are done, so the portal's wait may run out: read
-`daemon.log` for `the read fence is <mode>` rather than sending it again. on's probe undoing its own labels and the login watcher still label outside this
-queue, and a pass stops only between its steps, so an `off` during a first `on` waits for the label run under way. And the given-back paths get their labels
+`daemon.log` for `the read fence is <mode>` rather than sending it again.
+
+An `on` pass also stops inside its long steps (w6120): its label run reads the `read-fence` file before each closing
+label and sets no more of them once it says otherwise (the given-back labels are always set, and the one Set under way
+runs to its end, as one Set walks a folder inside Windows); a closed path refused for want of WRITE_OWNER gets no grant
+and no retry once the mode changed, while a given-back one still does; and the walk inside the closed folders checks the
+file every 256 paths and stops. A closed path left unlabelled that way stays open, which only ever lets a worker read
+more, never less, and the next pass (the new mode's) sets everything it wants. Once a pass has seen the mode change it
+stays stopped, even if the file says `on` again (`on`, `warn`, `on`): the later switch has queued a pass of its own.
+`warn` and `off` passes only open, so they always run to the end. So an `off` sent during a first `on` waits only for the step
+already running, not the whole label run: one Set's walk, or one `icacls /grant (OI)(CI)` of WRITE_OWNER, which also
+walks the folder (its timeout is 30 minutes, `labelNoReadUp`).
+
+The login watcher's minute tick (w5559, No-Read-Up on new Claude login files) runs in the same queue, and only while
+the file says `on` when its turn comes: beside a pass it could label a login file after an `off` pass had opened it. A
+tick already waiting is not queued twice. on's probe undoing its own labels (readFenceWin.ts) stays outside the queue
+on purpose: it only opens, so beside any pass it leaves nothing closed that a mode does not want, and in the queue it
+would wait behind a slow pass while workers are locked out. And the given-back paths get their labels
 before the closed folders that hold them (`labelNoReadUp`): labelled after, `app\machine` sat closed under the
 daemon folder's walk, and the gh shim's `ghApp.ts` read as missing to Low workers for minutes (15:54-15:55 UTC).
 
@@ -214,11 +346,12 @@ daemon folder's walk, and the gh shim's `ghApp.ts` read as missing to Low worker
 | `warn` | no read rules | as `off` | yes, logged |
 | `on` | the read rules, once a probe has passed | No-Read-Up set at each start and at the switch | yes; a probe that finds a path workers need refused, or cannot judge one, leaves runs without read rules until one passes |
 
-**`on` is refused on Linux for now** (lockout re-review B4 of #1193, machine/readFence.ts `readFenceOnRefusal`): the switch
-answers with the reason, and a `read-fence` file that says `on` there is read as `warn`. See "Linux, a self-update" below:
-until the code folder survives an update, `on` would cost every running worker git push, gh, ff-pr and unity-slot at each
-update. macOS and Linux: switching to `off` or `warn` covers runs started afterwards only; Seatbelt and Landlock cannot be
-lifted from a running process, so runs already going keep the read rules they started with until they end.
+**`on` on Linux needs the code link** (w6434, machine/readFence.ts `readFenceOnHeld`; before it, lockout re-review B4 of
+#1193 refused `on` there outright). Until `<daemon>/app` is the link to `code/app` (see "Linux, a self-update" below),
+`on` is held at warn and the probe logs `read fence (on): not enforced here, warn only: ... not the code link yet`. The
+first daemon update that runs w6434's installer moves the folder over by itself. macOS and Linux: switching to `off` or
+`warn` covers runs started afterwards only; Seatbelt and Landlock cannot be lifted from a running process, so runs already
+going keep the read rules they started with until they end.
 
 The probe (`probeReadFence`, machine/daemon.ts) runs at daemon start and at each switch, in a child of the daemon's own
 under the same fence a run gets (macOS Seatbelt, Linux Landlock with the read rules): node opens each closed path (the
@@ -291,11 +424,16 @@ Limits:
   update's `job.json`) stays readable: on Windows it inherits the folder's read-back label, and on Linux a folder grant
   covers what is made in it later. What remains is a writer added later that renames a given-back file: the
   `FENCE_FILE_WRITERS` test fails on a given-back file with no writer named, and checks that the two durable writers pass `inPlace`.
-- **Linux, a self-update** (in `on` mode): the update puts the new code in a new `app` folder (scripts/worker/linkJob.ts),
-  which a run that outlives the update was never granted, so until that run ends its gh helper, git credential helper and
-  `unity-slot` (all `node <daemon>/app/machine/...`) are refused. New runs are fine. This is why `on` is refused on Linux
-  until the code moves to a folder that survives the swap (a given-back `code/{app,app.old,app.new}`, or shims at a fixed
-  path). Related: `~/.gitconfig` rewritten by rename after a run started (`git config --global`, `gh auth setup-git`) is
+- **Linux, a self-update** (w6434, closed): Landlock grants by inode when a run starts, and the daemon's folder is closed
+  with its children given back one by one, so a new `app` renamed into it after a run started was unreadable to that run
+  (B4 of #1193: its gh helper, git credential helper, ff-pr and `unity-slot`, all `node <daemon>/app/machine/...`). Now
+  the code lives in `<daemon>/code/` (`app`, `app.old`, `app.new`, `app.failed`), `<daemon>/app` is a relative link to
+  `code/app` that an update never touches, and `code` is given back as a folder (server/daemonReads.ts), so what an update
+  renames inside it stays readable (scripts/worker/linuxCode.ts; the installer `installDaemonLinux` and the rollback
+  `swapBack` in scripts/worker/linkJob.ts). Landlock checks the file a link leads to, not the link. A real `app` folder
+  (the old layout, or one a downgrade's installer put back) becomes `code/app.old` at the next update.
+  `live w6434` (scripts/worker/linuxCode.test.ts) runs a locked reader across both swaps: the link keeps the new code
+  readable, the old layout's swap is refused. Related, still open: `~/.gitconfig` rewritten by rename after a run started (`git config --global`, `gh auth setup-git`) is
   unreadable to that run, and git treats that as fatal; a per-run `GIT_CONFIG_GLOBAL` in a given-back folder would avoid it. Windows has the same window until the
   restarted daemon's start sets the labels again (about a minute on LothDesktop).
 
@@ -310,8 +448,8 @@ Limits:
   (`FF_GH_APP_DEPTH`). A run still gets `FF_GH_APP_FILE`, naming `gh-app/tokens.moved`, which is never written: a helper from
   before w5547 (a rollback by linkJob, a revert of #1193) then skips `gh-app/bin` and reads no token, falling back to
   `GH_TOKEN`, instead of running the shim again without end.
-- **Windows, BEAST**: its `daemon` and `secrets` are junctions into `C:\ffw-anchor`, which the fence does not touch, so they
-  stay readable there until a person decides otherwise.
+- **Windows, BEAST**: its `daemon` and `secrets` are real folders under `F:\ffw` (measured 2026-11-29, w7178; the
+  `C:\ffw-anchor` junctions the root plan named were never made), so the fence covers them as on any root.
 - **The machine's own Claude login** (w5559, lothsahn: "fenced workers can't read the machine's own Claude login anywhere,
   and keep LothDesktop's C: off limits"): its `.credentials.json` files (`~/.claude`, the legacy folder, the Medium agents'
   folder; `server/claudeHome.ts` `fencedLoginFiles`) are closed with the secrets, through the daemon's `secretsDirs`, so all
@@ -324,6 +462,307 @@ Limits:
   sets a missing one again, since a token refresh by a Medium reader (the usage probe) may write the file anew.
 - Same as the write half: the guard (server/daemonReads.ts) still decides what a worker's own tools may read; the fence
   is what holds for every process the worker starts.
+
+## The read log: what workers open outside the work folder (w6599 Windows, w7024 macOS, w7025 Linux)
+
+lothsahn, 2026-11-27, choosing after w6599's research (r398: every Windows route that refuses reads by default and keeps Git
+Bash, node, editors and players working needs a third-party driver): "Keep today's fence and add read logging only". So the
+fences above stay as they are, nothing changes on any system drive, and the daemon records what workers read outside the work
+folder and flags it, refusing nothing. It logs paths and the reading program only, never a file's contents or a credential.
+
+- `machine/winReadLog.cs`, built by the .NET Framework's own `csc.exe` (w7218; Add-Type before) into `<appDir>/bin/ffreadlog-<hash>.exe` like the job helper, runs one
+  real-time ETW session a machine, `ffw-readlog`, on Windows' own Kernel-Process (process start and stop) and Kernel-File
+  (event 12, Create) providers. Only an elevated token may enable those two providers (w6989, below), so it runs as SYSTEM,
+  in a task the installer registers (next item); a daemon that is itself elevated may still run it as its own child. A Low
+  worker may do neither (measured on BEAST: "Access is denied").
+- The elevated helper (lothsahn, 2026-11-29: "Run only the read-log helper elevated, as its own task, from a folder only
+  admins can write"). The installer's one administrator prompt (`scripts/worker/readLogTask.ts`), the same on every Windows
+  PC, makes `%ProgramData%\FFFactoryReadLog` (owner Administrators, inheritance cut: SYSTEM and Administrators full control,
+  Users read and run only; ProgramData is the machine's, read from HKLM's ProfileList and the system directory's drive,
+  never the environment's, which `HKCU\Environment` could point at a folder the account owns: w7033 N3; every folder above
+  it must be SYSTEM's, Administrators' or TrustedInstaller's and no link, and the uninstall deletes that same folder only),
+  builds the helper there as `bin\ffreadlog-<hash>.exe`, and registers the SYSTEM task
+  `FFFactoryReadLog` (at boot and hourly, one instance, restarted on failure). It runs `ffreadlog --serve ffw-readlog <the
+  daemon account's SID>`: a named pipe, `\\.\pipe\ffw-readlog`, local clients only, that SYSTEM and that account alone may
+  open, the account only to read and write it, never to make an instance of the name; its Medium label keeps every Low
+  process out (no read, write or run up). The server makes its next instance as a client connects, so the name is never
+  free while it runs. It says `{"event":"hello","protocol":1}` and then relays a SYSTEM `ffreadlog ffw-readlog --owner
+  <SID>` child, the same line protocol the daemon speaks to its own child; `--owner` makes that child follow only
+  processes of the daemon's account: the roots it is sent, the children it follows below them, and the orphans it sweeps
+  at start (w7029: a live process it cannot read the owner of is left out, at seed and in the sweep alike (w7033 L5); a child
+  seen only by its start event after it exited counts as its parent's account). A process may set its own token's rights
+  so that SYSTEM cannot read it and so leave itself out (w7033 I2): that hides it from a warn-only log, the residual class
+  below, and never lets SYSTEM watch another account. The daemon reaches it through `ffreadlog --client ffw-readlog`, which uses the pipe only
+  when its owner is SYSTEM or Administrators (the pipe is made `O:BA`, so it is Administrators' whether SYSTEM or an
+  elevated test makes it; anyone may make a pipe of a free name, but only they can own one so), with an
+  identification-only token, and otherwise says `no-pipe` and why (a squatter by its pid and image); the daemon then runs
+  its own child (`read log: running (the elevated helper, FFFactoryReadLog)` says which, and `running (its own helper:
+  <why>)` the fallback). A pipe that drops is tried again in a minute, and in an hour after three drops in a row each
+  within ten minutes of its start; a helper that ran ten minutes before dropping starts the count again. Workers can neither change nor start the task (a SYSTEM task
+  whose own rights let only SYSTEM and Administrators change or run it, an admin-only folder), and the daemon only reads what
+  it serves; nothing is written outside the folder but the task.
+- The folder has no moment in which another user may write it (w7008's review): a new one is made with its rights on, and
+  one already there must be Administrators' or SYSTEM's and no link before it is locked, then everything in it is checked and
+  given the folder's rights (w7218: what is in it, `icacls <dir>\* /reset /T`; the folder itself is never reset, since
+  `icacls <dir> /reset /T` hands it ProgramData's rights, "Users create files" included, which is how LothDesktop's folder
+  came to inherit them after its build, measured). Last the folder is read back, and the step stops before the task when it
+  is not admin-only: protected, owned by Administrators or SYSTEM throughout, no link, and nobody else allowed more than read
+  and run (`FFW-NOTLOCKED`). Anything a non-administrator owns, or a link (ProgramData lets any user make a folder, which
+  could hold a planted helper of the very name the build reuses), is refused, not trusted or deleted. The build's temp files
+  (`tmp`) and the task's XML (`task.xml`, kept) are inside it, not the person's `%TEMP%`, and it is checked again after the
+  build, before the task names the helper. A file with a second name (a hard link, which has its target's owner and so
+  passes the owner check while a user may still write it elsewhere) is refused then too (w7029). The elevated step takes
+  nothing from the person's environment that picks code. An elevated process of a split-token administrator takes the
+  account's `HKCU\Environment`, which any Medium process of the account writes. So the step:
+  - starts PowerShell and schtasks by their full System32 paths, the folder of the kernel32.dll Node loaded (w7044 N4);
+  - gives each of them, and the build, a whole environment made from that folder alone (`stepEnv`: SystemRoot,
+    PATH of System32's folders, `PSModulePath` of System32's modules, TEMP in the locked folder for the build), never its
+    own. Inherited, the account's `COR_PROFILER_PATH` loaded a planted DLL into the step's PowerShell (measured on BEAST,
+    w7075), and the account's `PSModulePath`, or its Documents modules when unset, handed it a fake `Add-Type`
+    (measured, w7044);
+  - calls .NET in its scripts (`[IO.Path]::Combine`, `[IO.DirectoryInfo]`) rather than cmdlets such as `Join-Path`.
+
+  The step runs in the installer's protected elevated half (w7036, `scripts/worker/elevatedRun.ts`). That half is node and
+  the code from an administrator-only copy whose hashes are checked (`ELEVATED_CODE`, which lists the read log's
+  `readLogTask.ts`, `readLogNames.ts`, `csHelper.ts` and `winReadLog.cs`), with node's own environment allowlisted
+  (`elevate-bootstrap.ps1`). So the helper's source is the checked copy, not the account's checkout. On the warn-only
+  fallback (`FFW_ELEVATED_ROUTE=old`, or a copy that could not be made) it is the checkout's, as before w7036; the step's
+  children still get only `stepEnv`. Every install and
+  update re-makes the task in its one administrator prompt (a new helper beside the old one: an update deletes nothing); an
+  unattended update asks for that prompt when the task is missing (`readLogTask missing`, the helper heal of w6913) or is not the
+  installer's: a task of that name counts only when it runs as SYSTEM with its one action `<the machine's ProgramData>\FFFactoryReadLog\bin\ffreadlog-<hash>.exe`
+  (w7091; any account may register a task of the name, but only an administrator one as SYSTEM), or when its folder is not
+  admin-only (w7218: `readLogTask folder-not-admin-only`, a drift of its own, so a machine that was asked before is asked
+  again; the read runs unelevated, since Users may read the folder). A step that fails says why in the update's log, the
+  build's own words included, and the elevated command exits 4 (`READ_LOG_FAILED_EXIT`) rather than 0, with
+  `read-log-task=failed` in its log: the installer counts the other steps done and says the helper FAILED (warn only), and
+  `worker.ts elevated` run by hand shows it failed. The build is `csc.exe` from the Windows folder System32 is in
+  (`/noconfig`, System and System.Core, as Add-Type gave it), not Add-Type: in an administrator's process Add-Type's
+  compiler makes its temp folder with a High mandatory label (.NET's CodeDom `TempFiles`), which BEAST's elevated OpenSSH
+  session refused, "A required privilege is not held by the client" (w7218; sourced from the reference source, the ssh
+  token's own label not yet read). The exe names hash the source alone, so the helpers already built stay current. An
+  uninstall removes the task and the folder. One a PC: a second
+  instance (a firewall suffix) leaves it to the main one.
+  What stays open (warn only, so it refuses nothing either way): a Medium process of the daemon's account (a person's, or an
+  agent's tool not lowered) may hold the pipe's one client place while the daemon has not, and so feed or hide lines, or
+  while the task is down make the daemon fall back to its own child, which is refused the kernel providers and logs `off for
+  now`; it cannot serve the name as SYSTEM or Administrators, so it never passes as the helper. A Low process cannot open
+  the pipe, but while the task is down (between its restarts, or before it first runs) it may make a pipe of the free name
+  itself (w7029 N2): the client then refuses it, names its pid and image in the running line, and the daemon falls back as
+  above, so the read log goes off loudly, never quietly fed. The steps file the installer hands its elevated half is
+  checked against its hash, field by field (w7032).
+- It follows every process below a live agent host (the daemon sends the hosts every 15 s; the host's own opens are not
+  counted) and reports each file one of them opens outside the allowlist, `readAllowWin` in `machine/readLog.ts`. An open is
+  what Kernel-File sees: a stat, a directory listing and an open for writing count as well as a read.
+- A worker's tool whose shell exited, or one that ran on through a daemon restart, has no living host above it. At start the
+  helper therefore also follows a Low process with no tracked parent, but only one that is a worker's: its environment
+  carries FF_SESSION_ID (read from the process as `machine/leftovers.ts` does), or it runs a program from the work folder (a
+  Git Bash tool shows no environment, w1575). Low alone is not enough: a person's Firefox, Slack, Discord, Signal, Spotify
+  and Steam run Low processes too (found by w6715's review on BEAST), and their paths stay out of the log.
+- Windows hands a dead process's pid out again, and a process keeps naming its dead parent's pid (61 of BEAST's 132
+  processes did, Discord, Slack and Firefox among them, w6723's review). And ETW may lose a stop event, so a followed pid's
+  entry can outlive its process while Windows gives the pid to a person's (w6728's review). So no pid is trusted on its own
+  anywhere in the helper; every followed process is known by its pid and its creation time:
+  - a root: the daemon sends each host as `<pid>:<startedAt>`, the start time its host record gives, and the helper takes
+    the pid only if its process started within the daemon's own window of that time (90 s before to 5 s after, as
+    `machine/hostWatch.ts` checks a host). Else it says `root-refused`, logged as `read log: agent host <pid> not followed`.
+    A host that exits is dropped at its stop event and is never taken back under a reused pid. A read names its host by both
+    numbers, so a reused host pid never names another session;
+  - an event (an open, or a followed process's start of a child) counts only if it is the process's own: stamped by the
+    session's clock within the process's span, from its start event (or the moment it was found running) to its own stop
+    event. Before that stop, a running process with the entry's creation time on the pid makes it so. A pid with no running
+    process, or another one, is never trusted on its own (w6734's review: ETW may lose a stop event, count a loss late, or
+    deliver its per-CPU buffers out of order): the event waits for the process's own stop, matched by the creation time the
+    stop event carries, and counts only if stamped before it. A stop of another process on the pid (the followed one's stop
+    lost, the pid given out again) drops the entry and what waited. The session delivers about a second late, so a short tool
+    has always exited by the time its opens are handled; that wait is what lets them through (w6599's CI);
+  - a child (at its start event, and in the walk when a root is named): followed only when its creation time is at or after
+    its parent's, and the start is its parent's own as above. At a start event the time comes from the event alone: one
+    without it is not followed, since the process on the pid now may be a later holder's;
+  - an insert after the walk's checks: each process is checked again under the lock it is inserted under, so one whose stop
+    was handled between its check and its insert is not inserted (no stop event would ever remove it);
+  - a Low orphan: its creation time is read before and after its checks and must be the same, and a person's process is
+    remembered as not a worker's by pid and creation time, so a worker's process given the pid later is looked at afresh;
+  - every minute, each followed pid whose process is gone or has another creation time is dropped, with what waited, at the
+    second check that finds it so (its stop may still be on its way at the first).
+
+  `ffreadlog --selftest` runs these rules against a made-up process table (a lost stop then a reused pid, a short tool whose
+  opens are handled after it exited, a stop handled before a late open, a later holder's stop in place of the tool's, a
+  process exiting between its check and its insert, a start event without its creation time); the
+  Windows CI job runs it. A host that dies leaves its descendants followed (its orphaned tools are a worker's still, each
+  checked by its own creation time) until they exit; the daemon keeps the host's name a day for their reads.
+- Each report goes to `<appDir>/logs/read-log-<UTC date>.jsonl` (`t`, `session`, `sandbox`, `pid`, `image`, `path`; at most
+  50 MB a day, kept 14 days) and, once a day per worker and folder (a path's first three parts), to daemon.log as
+  `read log: <session> (<sandbox>): <program> read <path>, outside the work folder and not on the allowlist (warn only:
+  nothing was refused)`, at most 300 such lines a day. Its first minute says how many file opens it saw, so a session that
+  sees nothing shows. Past the 300 lines only a count goes on (`read log: <n> more reads outside the work folder on <date>`).
+- The allowlist: the work folder; `%SystemRoot%`, `%ProgramFiles%`, `%ProgramFiles(x86)%` and `%ProgramData%` (lothsahn's
+  w6599 answer kept ProgramData readable); a drive's root and the folders above the work folder, as paths only. Each entry
+  carries its reason in the code. Profiles (`C:\Users\...`) and Public are not on it: a read there is what the log is for. A
+  new entry comes by a harness PR with its reason (lothsahn: "Workers should have to justify allowlists for files or folders
+  they can access--then have those added to the harness as needed"), never granted ad hoc.
+- daemon.json `readLog`: `warn` (unset: the default) or `off`, which starts no session and stops one an earlier daemon left
+  behind (with the elevated helper, the daemon then never opens its pipe, and the helper starts no session without a client);
+  the way back with nobody at the machine is `ops_worker machine_update read_log off`, or the installer's
+  `--read-log` / `-ReadLog`. A helper that cannot start (no rights, no compiler) logs `read log: off for now, <why>` and is
+  tried again hourly.
+- Measured on LothDesktop (w6989, 2026-11-28 09:12Z to 11-29 14:55Z): it never ran there. Every try logged
+  `EnableTraceEx2 failed: access denied (5)`: the session started (StartTrace passed), and enabling the kernel providers was
+  refused, which is their own access list against the daemon's unelevated token (the logon task runs at `LeastPrivilege`),
+  not group membership as the old message said. The message now names the provider that refused. BEAST was the same (w6990:
+  43 of 44 tries denied; one `4201`, the instance gone before its providers were enabled, which a test sharing the live
+  session's name may have caused, a guess: tests now use their own). The elevated helper above is the fix.
+- macOS and Linux are below (w7024, w7025).
+
+### The read log on macOS (w7024)
+
+The same log on every Mac, with Endpoint Security as its source: Apple's `/usr/bin/eslogger`, which only root may run and
+which needs Full Disk Access (eslogger(1)). So, as on Windows, only a small helper runs as root, and the daemon reads it.
+
+- `machine/macReadLog.c` is the helper. The installer's one administrator step (`scripts/worker/readLogDaemon.ts`, sudo
+  with the person's own password, the same on every Mac) builds it into `/Library/Application Support/FFFactoryReadLog`:
+  - That folder is root:wheel 0755. Before anything is written, every folder above it, and `/Library/LaunchDaemons`, must be
+    root's, no link, and writable by nobody else. A file in it that is another account's, a link, a hard link, or writable
+    by others (other than the socket) stops the step.
+  - The helper is rebuilt on every run, never reused. Its source is written into the folder's own `tmp` (0700) from the
+    script sudo reads on stdin (never a command line, which sudo logs), and its SHA-256 is checked.
+  - It is compiled only by the Command Line Tools' clang, with the environment emptied. `/Library/Developer` and every file
+    of the tools must be root's alone; `/Applications` is the admin group's to write (775, measured on m5), so Xcode's
+    toolchain is never used.
+  - The helper runs its selftest and is moved to `bin/ffreadlog-<hash>`.
+  - The plist is written in that `tmp`, checked by plutil, and moved into `/Library/LaunchDaemons` as root's 0644. Then
+    `launchctl bootstrap system` starts `com.finalfactory.readlog`, which runs
+    `ffreadlog --serve <socket> <daemon uid> <daemon label>` (the label is the daemon's LaunchAgent, `com.fffactory.daemon`).
+  - The uninstall (`--remove`) boots it out and deletes the plist and the folder.
+  - The step runs at install, and at an update that has a terminal. An update with no terminal only says the command:
+    `node <appDir>/src/scripts/worker/worker.ts read-log-helper --root <root>`.
+- The socket is `run/ffw-readlog.sock` in that folder. It is mode 0666, but the helper serves the daemon process alone
+  (review w7103 F1, F3): a peer is served only when
+  - its uid (getpeereid) and its audit token's effective uid (`LOCAL_PEERTOKEN`) are the daemon's;
+  - its pid is the pid launchd gives for the daemon's job (`launchctl print gui/<uid>/<label>`, else `user/<uid>/<label>`,
+    run with an emptied environment, cached for 10 seconds);
+  - its pid version matches that live process's audit token (`task_info(TASK_AUDIT_TOKEN)`), so a reused pid is refused;
+  - and it is not sandboxed (`sandbox_check_by_audit_token`).
+  A worker of the same account is therefore refused even unfenced: it is never the daemon's job. One client is served at
+  a time. A refused peer is told `{"event":"refused"}` and closed; the refusal goes to `helper.log` at most once a minute
+  (with a count of the rest), and `helper.log` is cut back once it passes 1 MB (F2). The daemon logs a refusal, or a
+  close before the hello, as a WARNING and tries again in a minute. A write to the daemon that fails or times out closes
+  it and stops eslogger, so no half line is ever followed by more (F4). `ffreadlog --daemon-pid <uid> <label>` prints the
+  pid the helper would take, for a check by anyone. A fenced worker's Seatbelt profile also denies a connect to the
+  socket (`READ_LOG_SOCKET_RULES`). The daemon trusts the socket only when it is root's and every folder up to `/` is
+  root's and writable by nobody else (`macSocketTrust`).
+- The helper starts eslogger (`fork exec exit open`) only while the daemon is connected, and stops it when the daemon goes.
+  It starts it with responsibility disclaimed, so the Full Disk Access grant goes to `/usr/bin/eslogger` itself, which only
+  a person gives: System Settings > Privacy & Security > Full Disk Access. Until then the daemon logs `eslogger ended ...
+  needs Full Disk Access` each hour, and nothing else changes.
+- What it follows is the Windows rule, by pid and start time:
+  - each live agent host the daemon names, and every fork below it with the same real and effective uid;
+  - an exec to another uid drops the process, and so does an exit;
+  - at the first roots, orphaned workers (sandboxed, same uid, with `FF_SESSION_ID` or an image under the work folder) and
+    the children of each host.
+  Every open outside `readAllowMac` goes to `<appDir>/logs/read-log-<date>.jsonl` and daemon.log with the same caps as
+  on Windows: the path and the program, never contents. Lost events (eslogger's `global_seq_num` gaps) are counted in the
+  minute line.
+- `readAllowMac` covers:
+  - the work folder;
+  - `/System/Library`, `/System/Applications`, `/System/Cryptexes`, `/System/iOSSupport` and `/System/DriverKit`;
+  - `/usr`, `/bin`, `/sbin`, `/Library`, `/Applications`, `/opt/homebrew`, `/usr/local` and `/dev`;
+  - `/private/etc`, the timezone database, `/private/var/select` and `/private/var/run`;
+  - as paths only: `/`, `/Users`, `/Volumes`, the `/System/Volumes/Data` chain, and the folders above the work folder.
+  Each entry carries its reason in the code. Homes, `/Users/Shared`, `/private/tmp` and `/private/var/folders` are not on
+  it.
+- The way back with nobody at the machine: daemon.json `readLog` `off`, set by `ops_worker machine_update read_log off`
+  or the installer's `--read-log off`. The daemon then never connects, and the helper runs no Endpoint Security client.
+- Open points, until the first root run on m5 and m3:
+  - eslogger's JSON keys are taken from its documented schema, not yet from a root run;
+  - the disclaimed spawn is unverified;
+  - eslogger's CPU cost is unmeasured;
+  - an `open` event counts any open, writes too;
+  - a person's own unsandboxed process of the daemon's uid could take the one client place, which stops the log (it
+    refuses nothing, so no harm beyond that);
+  - the step runs the installed daemon's own code as root, the same trust as the installer itself.
+- Linux is a later stage.
+
+### The read log on Linux (w7025)
+
+Same records, caps, files and off switch as Windows above; only the helper differs.
+
+- **The helper** is `machine/linuxReadLog.py` (Python's standard library only, run as `/usr/bin/python3 -I -S -B`). Root
+  serves it as `ffw-readlog.service`. It puts a fanotify notification mark (`FAN_OPEN`, `FAN_OPEN_EXEC`, by file handle
+  and name) on each real file system, and skips proc, sysfs, cgroup and the other pseudo ones. It also skips FUSE file
+  systems: their server, which may be the account's own, answers root's open of the mount's folder and could stall the
+  helper there, so reads on a FUSE mount are not logged. Each handle becomes a path by `open_by_handle_at` against a
+  read-only open of the mount's folder (the kernel refuses an `O_PATH` one with EBADF), and the path is read from that
+  `O_PATH` result's `/proc/self/fd` link: no file is read. It follows processes with
+  the kernel's proc connector (fork, exec, uid change, exit). The daemon sends its agent hosts as `pid:start time`, and a
+  host is taken only when it is the daemon's uid and started within 90 s before to 5 s after the time given. A child is
+  followed only when it has the daemon's uid and did not start before its parent; children of children are followed the
+  same way. An orphan left in an `ffw-agent-*.scope` is root 0, `a worker process in an agent scope`. A lost netlink
+  batch (ENOBUFS) or a fanotify overflow is counted in the hourly stat line and followed by a walk of /proc. It records
+  paths and process images, never contents. It blocks nothing: the group is FAN_CLASS_NOTIF, which cannot refuse an
+  open.
+- **The socket** is `/run/ffw-readlog/readlog.sock`. Its folder is the unit's RuntimeDirectory, root's and 0755; the
+  socket is bound under umask 077 and given to the daemon's uid. The helper checks each client's peer credentials
+  (SO_PEERCRED) and serves only a process that has the daemon's uid, has `no_new_privs` off and runs in a cgroup whose
+  leaf is the daemon's unit (`com.fffactory.daemon.service`). The cgroup leaf is no barrier on its own: the user's
+  systemd delegates its tree to the account, so any process of the account can move itself into the daemon's unit
+  (w7106 L1). The barrier is `no_new_privs`, which every fenced worker has (Landlock needs it). So while the write lock
+  is on (`writeLock`), no worker can open the channel or switch logging off; one that tries gets `{"event":"refused"}`
+  and is closed. With the fence off, a worker is an unfenced process of the account and can do this, as it can already
+  edit daemon.json or stop the daemon. The helper serves one client at a time and refuses every other while it runs
+  (`{"event":"refused","why":"busy"}`, and a journal line), so even a client that passes the check cannot push the
+  daemon off its socket. A daemon that restarts gets in because its old connection closes when it exits. The daemon
+  logs a `WARNING` when the helper closes its socket while it runs, and when it is refused as busy. The pid in the
+  peer credentials is read in `/proc` after accept. Where the kernel gives `SO_PEERPIDFD` (6.5+), the helper then
+  checks through the pidfd that the connecting process still lives, so its pid was not handed to another process in
+  between (w7106 L2). Where Landlock has ABI 9, the fence also denies a worker any connect under `/run/ffw-readlog`
+  (`--deny-unix`; biscuit has ABI 8, so there the peer check alone holds). Node cannot read peer credentials, so the
+  daemon trusts the socket only when the socket's folder and every folder above it are root's, written by nobody
+  else, and not links (`socketDirProblem`). There is no own-child fallback, since fanotify needs root. Without the
+  unit the daemon logs `read log: off for now, ffw-readlog.service is not serving (...)` and tries again hourly.
+- **The install** (`scripts/worker/readLogUnit.sh`, run by `readLogUnit.ts`) is part of the installer's one sudo
+  prompt, and only at a terminal: an unattended update, or a run with no terminal or inside an agent, never runs
+  sudo. It reports the unit as helper drift, `readLogUnit missing`, which the next install at a terminal puts right.
+  The step's text goes on sudo's command line, read from this install's own code, and the helper's source goes on its
+  stdin, checked against the SHA-256 given there. Every path is fixed. The design answers each finding of w7008's
+  review of the Windows helper (#1658):
+  - **The helper's folder.** `/usr/local/libexec/ffw-readlog` is made with `mkdir -m 0755` under parents checked to be
+    root's alone, so it is never writable by anyone else, even for a moment. A folder that is already there but not
+    root's alone, or that holds anything other than root's own single-link files, is refused and left as it is: never
+    trusted, never deleted (F1).
+  - **No reuse.** The helper is always a fresh copy, written in that folder, checked and moved into place as
+    `ffreadlog-<sha>.py`; earlier copies are deleted (F1).
+  - **The unit file.** Its text is written with mktemp inside `/etc/systemd/system` and moved over, so no temp folder
+    another account writes is involved (F2).
+  - **The unit's limits.** Capabilities are bounded to SYS_ADMIN, DAC_READ_SEARCH, SYS_PTRACE, NET_ADMIN and CHOWN, with
+    `ProtectSystem=strict`, `NoNewPrivileges`, `RestrictNamespaces`, `RestrictSUIDSGID`, `ProtectKernelLogs`,
+    `ProtectHostname` and only AF_UNIX and AF_NETLINK sockets. `PrivateTmp` and `ProtectHome` are left out on purpose:
+    both give the helper its own view of mounts, and it resolves the paths of opens through its view.
+
+  The uninstall removes the unit and the folder, under the same checks. Without a terminal it prints the sudo
+  commands to run, chained in one line.
+- **What is left (by design):** the installer's own process is the trust root at its sudo prompt, as on every OS. A
+  process of the account without `no_new_privs` (a worker with the fence off, or one that escaped it, for example with
+  `systemd-run --user`) can pass the peer check, since it can move into the daemon's unit. It still cannot take the
+  socket from a running daemon (busy), only connect while no daemon does. That is the same reach as editing
+  daemon.json. pid reuse for the roots within the 90 s window is negligible (pid_max is 4194304 on biscuit). For the
+  peer check, the pidfd test above closes it on 6.5+ kernels. On older kernels a short race remains, and each try
+  leaves a journal line.
+- **The allowlist** is `readAllowLinux`, and each entry carries its reason in the code. On it: the work root, /usr,
+  /bin, /sbin and the lib folders, /etc, /opt, /snap and its real path, the DNS stub's folder, the font cache, and `/`
+  plus each folder above the work root as exact entries (the folder itself, not what is in it). Not on it: home
+  folders, /tmp, /run/user and /dev/shm, since a read there is what the log is for.
+- **The off switch** is daemon.json `readLog: off`, or `ops_worker machine_update read_log off` (Windows and Linux),
+  or the installer's `--read-log off`. With it off, the daemon never connects, and the helper marks nothing without a
+  client.
+- CI's `Read log as root (Linux)` job runs the real helper and the real unit as root
+  (`FF_READLOG_ROOT_TEST=1`); everywhere else those tests are skipped.
+
+**The ops worker is not a fenced worker** (w7015, lothsahn, 2026-11-29: "allow ops workers to always read. The C drive
+... This is just for reads"). The fences and the read log here bind the sandbox workers, whose C: rules are unchanged. The
+portal's ops worker, over ssh, may always read C: on every machine (listings, logs, config, scheduled tasks), and never
+writes, modifies or deletes there ([ops-worker.md](ops-worker.md#c-on-every-machine-read-always-never-write-w7015)). No fence
+code changed for it.
 
 ## Owner secrets: gh login, ~/.ssh, browsers, the Keychain (w5548, w5553, w5560)
 
@@ -396,6 +835,17 @@ fenced worker's `env -u GH_TOKEN gh auth status` said "Logged in to github.com a
     back needs nobody at the machine: set the read fence to `warn` (or `off`). To revert this code, set `warn` first and
     let the daemon start once: a build without `applyOwnerLabels` leaves the labels and the login where they are (gh
     still works from `hosts.yml`; only Low workers lose the folders).
+  - **BEAST's go** (w6569; lothsahn, 2026-11-27: "File it: move BEAST's gh login out of Credential Manager, as w5749 did
+    on LothDesktop"; "Write only inside F:\ffw, except for the gh login move itself"). Measured from a Low sandbox worker
+    on BEAST (w5932, again by w6569): `GH_CONFIG_DIR` at an empty folder whose `hosts.yml` names bryding with no token,
+    `GH_TOKEN` unset, `gh auth status` said `bryding (keyring)` and `gh api user` answered. BEAST is in
+    `OWNER_LABEL_GH_ONLY`: its plan is the gh folder alone (`~\.ssh` left open as outside the go, never looked at; browsers
+    never looked at). Warn stage: BEAST's fence is already `on`, so it sits in `OWNER_LABEL_WARN_ONLY`, where
+    `ownerLabelMode` holds `on` at `warn` for the owner labels only: the probe line says `would label (warn only: no label
+    set (held at warn on this machine ...))` and `applyOwnerLabels` runs the warn branch (the way back, a no-op with no
+    label and no note). The enforce stage (w6569's second PR) moved `beast` into `OWNER_LABEL_ON_SYSTEM_DRIVE` and emptied
+    `OWNER_LABEL_WARN_ONLY`: in `on` BEAST runs w5749's move on its gh folder alone. Its way back is the same:
+    the read fence to `warn`, or a revert of the enforce change (BEAST back in the warn-only set runs the way back).
   - Runs with no vault token get the machine login's token as `GH_TOKEN` (`machineGh`, read by the Medium daemon from
     `hosts.yml` once moved), never the labelled folder. `lowGhSelfTest` now tests that same route at Low.
   - **Browser profiles stay open, even on LothDesktop**: Chrome and Edge grant their network service's AppContainer
@@ -441,16 +891,18 @@ rules, so `read-fence-off` takes them off live. While a socket answers, `on` log
 | Option | Closes | Cost |
 |---|---|---|
 | Deny the sockets to fenced runs | All of them, where the kernel can: only Landlock ABI 9 | On ABI 8 nothing unprivileged can. seccomp cannot tell one socket path from another. A mount namespace to hide them is refused (`unshare -Urm true`: "write failed /proc/self/uid_map: Operation not permitted"; `kernel.apparmor_restrict_unprivileged_userns = 1`). Unsetting `DBUS_SESSION_BUS_ADDRESS` is no fence: the worker sets it back, and `systemd-run --user` reaches `$XDG_RUNTIME_DIR/systemd/private` without it. Where it works, workers lose nothing they need. With the bus pointed at nothing and `SSH_AUTH_SOCK` empty, these all passed: `gh api user` (token and an empty gh folder, as fenced runs get), `git ls-remote` over HTTPS, Node and Python HTTPS, and `claude --version`. The bus deny has shipped in `writeLockArgs` since w5562. |
-| Refuse to enforce owner secrets below ABI 9 | Nothing on biscuit. It stops `on` from claiming the gh login is closed while the keyring hands it out | No worker loses anything; Linux below 7.1 keeps no read rules (it already has none: B4 refuses `on` on Linux) |
+| Refuse to enforce owner secrets below ABI 9 | Nothing on biscuit. It stops `on` from claiming the gh login is closed while the keyring hands it out | No worker loses anything; Linux below 7.1 keeps no read rules (the pick) |
 | Move the daemon's gh login off the keyring (`gh auth login --insecure-storage`, into `~/.config/gh/hosts.yml`, which the fence closes) | The gh token only | Changes the machine's own setup (a person's step). Leaves 8 other keyring items, the ssh and gpg agents and the systemd escape open, so the route to `org.freedesktop.secrets` stays |
 
-**The pick: deny the sockets where the kernel can, and refuse `on` where it cannot.** A run in `on` mode denies the
-bus, keyring and agent sockets (`--deny-unix`; the bus and systemd were already denied to every locked run since w5562),
-and `on` takes effect on Linux only once this probe finds every owner socket refused. A kernel below ABI 9 never passes, so biscuit stays unenforced until it runs Linux 7.1 or
-newer. That is the kernel's limit, not a setting. Lothsahn's call (w5562, 2026-11-25: "Leave it until Ubuntu's normal updates bring
-7.1"): no kernel upgrade by hand (not the 7.3 OEM kernel the archive offers, not unprivileged user namespaces), so Linux
-stays warn-only until Ubuntu's normal kernel reaches 7.1. Moving the gh login alone would not meet "cannot reach
-org.freedesktop.secrets", so it is not handed up.
+**The pick: deny the sockets where the kernel can, and refuse `on` where it cannot** (w5748, kept by w6443's review of
+#1478). A run in `on` mode denies the bus, keyring and agent sockets (`--deny-unix`; the bus and systemd's were already
+denied to every locked run since w5562), which takes effect from ABI 9. Below it `on` enforces nothing and logs `read
+fence (on): not enforced here, warn only: a fenced run still reaches N owner socket(s) ...`. w6434 first lifted this so
+biscuit would enforce the file rules alone; the review found that an empty claim. `systemd-run --user` starts a job
+outside the lock and every read rule (w5463), from which `~/.claude/.credentials.json`, `~/.config/gh/hosts.yml` and the
+daemon's secrets are one `cat` away, against lothsahn's w5559 rule ("fenced workers can't read the machine's own Claude
+login anywhere"). The probe now counts systemd's folder too (`ownerSocketPaths`), so the line names that route.
+lothsahn's call (w5562, 2026-11-25: "Leave it until Ubuntu's normal updates bring 7.1") holds: no upgrade by hand.
 
 **The READ_DIR limit** (#1193's documented limit, kept): Landlock rights are inherited down the tree, and every parent on
 the chain to a closed path keeps READ_DIR so its other children stay listable. That READ_DIR reaches the closed folder
@@ -537,16 +989,200 @@ Before the switch, w6050 replayed 13 real temp writes from workers' transcripts 
 commands that read a temp folder through the parser. All 13 writes were seen and none of the 28 reads was refused
 (server/tmpWriteFence.test.ts, "real temp writes").
 
+## Remote branch deletes: feature branches yes, master and release branches no (w6815)
+
+lothsahn, 2026-11-28: "It should block deleting master or a release branch, but not feature branches." Until then the
+sandbox guard refused every remote branch delete, so a worker that had pushed a probe or diagnostic branch handed its
+deletion up and an orchestrator had to find a machine with a working gh login (w6812 found none).
+
+- **Allowed, on every repo**: `git push <remote> --delete <branch>...`, `git push -d <remote> <branch>`,
+  `git push <remote> :<branch>` (or `:refs/heads/<branch>`), and `gh api -X DELETE
+  repos/<owner>/<repo>/git/refs/heads/<branch>` (also `--method DELETE`, `--method=DELETE`, `{owner}/{repo}`, a
+  percent-encoded name) with no body.
+- **Refused**: a name in `server/protectedBranches.ts` (`PROTECTED_BRANCHES`, the one list both routes read: master,
+  main, develop, pre-1.0, Steam branch names, `release/*`, `release-*`, `urgent/*`, `hotfix/*`, `ffbox/release-*`,
+  `ci/*`, version lines such as `0.16.1`, and safety copies under `backup/`, `ff-backup/`, `ff-saved/`, `rescue/`;
+  the file says where each comes from), and any name that is not clearly a branch: HEAD, a tag or other ref outside
+  `refs/heads/`, a variable or glob, and git's short ref names (`heads/main` is main, `tags/v1` a tag). Force pushes,
+  `+refspec`, `--mirror`/`--all`/`--branches`/`--prune`, other ref rewrites through the API (PATCH, POST, protection,
+  merges, rulesets, the GraphQL ref mutations), `gh release delete --cleanup-tag`, a push refspec set with
+  `git -c remote.<r>.push=` and pushes to master stay refused.
+- **Tags**: `git push origin --delete <name>` deletes a TAG when the remote has a tag of that name and no branch (the
+  game repo's `mode2-manual-*` tags, ffu's `play`). So for a plain name the guard reads the remote first (`git ls-remote`,
+  10 s at most) and lets the delete through only when the name is a branch there and nothing else. A remote it cannot
+  read refuses a plain name; the full name, `git push origin --delete refs/heads/<branch>`, never reaches a tag and needs
+  no read.
+- **Options as git reads them**: git takes any unique prefix of a long option, so `--de`, `--dele` are `--delete` and
+  `--mirr`, `--pru`, `--forc` are read as what they abbreviate. In a short cluster `-o` takes the rest as its value, so
+  `-od` is a push option, not `-d` (w6817's review found each of these, and the tag hole, in the first version).
+- **Audit**: each delete the guard lets through writes one line to the daemon's log before the command runs:
+  `w6815 remote branch delete allowed: session=<id> sandbox=<name> route=<git push|gh api> repo=<github.com/owner/repo>
+  branch=<name> sha=<40 hex|unknown>`. The sha is the one the tag check read, or read with `git ls-remote` (10 s at most,
+  all the command's deletes at once); an unreadable sha is logged
+  as unknown and never refuses the delete. A deleted branch can be made again at that sha from any clone that has the
+  commit: `git push origin <sha>:refs/heads/<branch>`.
+- **Server side**: GitHub's own rulesets refuse deleting the game repo's master, develop and pre-1.0 ("Protect master and
+  develop from rewrites", "Protect pre-1.0 from rewrites", read 2026-11-28); `release/*` and the other repos' default
+  branches have no such rule, so the guard is their one layer.
+- **A mistaken refusal** (a feature branch matched by a pattern) is fixed with no one at a machine: any worker edits
+  `server/protectedBranches.ts` and its cases in `server/branchDelete.test.ts` in its own clone of FF Factory, merges on
+  green CI, and the deploy reaches the machines by itself. Meanwhile the ops worker's route (docs/ops-worker.md, "Git and
+  GitHub jobs") deletes it from a machine's own gh login, which this guard does not run on.
+
+Code: `checkShell` and `ghApiBranchDelete` in `server/guard.ts`, the list in `server/protectedBranches.ts`. Tests:
+`server/branchDelete.test.ts`.
+
+## Per-slot fence (w5616, stage 3 of w5544, macOS and Linux)
+
+Today the fence keeps a sandbox worker inside the worker root, but inside it the worker may write every folder workers
+write (`openChildren` in `machine/lowIntegrity.ts`): one sandbox can write another's checkout, temp and cache clones,
+and the shared folders. The per-slot fence narrows that to the slot's own folders. It goes out in two changes, warn
+first (lothsahn's lockout rule: log the denials and block nothing, test a recovery route that needs nobody at the
+machine, then enforce in a later change once the warn logs are clean).
+
+**Setting.** daemon.json `slotFence`, sent with `ops_worker machine_update slot_fence off|warn|on` (installer:
+`--slot-fence`, `-SlotFence`). Every OS writes it; macOS and Linux act on it, and Windows is stage 4.
+
+- `off`: unset, and the recovery. Nothing runs.
+- `warn` (this change): nothing is refused, and the daemon watches. See below.
+- `on`: the enforcing fence, a later change of w5616. Until it lands the daemon runs `on` as `warn` and its start line
+  says so.
+
+**The way back** is `machine_update slot_fence off`. The update restarts the daemon, and the next start runs no watch
+and no fence. It needs nobody at the machine. Before `on` ships, that route is tried on a machine that has `on`.
+
+**One slot's write set** (`slotWriteSet` in `machine/slotFence.ts`):
+
+- its sandbox
+- its editor's temp, `tmp/editor-<slot>`
+- its cache clones, `cache/slots/<slot>` (w5615)
+- its game data, `gamedata/sandboxes/<slot>`
+- each of its sessions' temp folders, `tmp/ffa-<id>`
+- its transcripts, under the transcript lock's rules
+- the devices and the named exceptions outside the root, as today
+
+On Linux, TMPDIR stays in the session's own temp folder and `/dev` stays writable.
+
+**What `warn` logs** (`watchSlotFence`). The daemon watches every root folder the per-slot fence would close to every
+sandbox worker that workers may write today. That is `slotFenceWatched`:
+
+- It takes every `openChildren` folder.
+- It skips the sandboxes folder, the folders locked already (the daemon's, secrets, transcripts, `repo` under the store
+  lock), and, with `shared_lock` warn or on, the shared lock's folders (stage 2 watches those itself).
+- Inside a folder it skips a first-level entry that belongs to one slot or session (`slotOwnedTop`): `tmp/ffa-*`,
+  `tmp/editor-*`, `cache/slots`, `gamedata/sandboxes`, `claude/projects`.
+- A changed folder below a watched one gives one line an hour: `slot fence (warn): <file> changed; ...`. At a watched
+  folder's top each changed name gives one line an hour, at most 20 names an hour per folder; past that, one line says
+  the rest are not logged until the hour is over (w6851's review).
+- Writes the daemon marks as its own (`sharedWrites`) are left out.
+
+Linux names no writer for a file event to an unprivileged reader: inotify gives no pid, and fanotify needs
+CAP_SYS_ADMIN. So a line means only that a file changed. A worker, an editor (Linux editors start unfenced:
+`editorFence`) or the daemon may have written it. Writes into a peer slot's own folders are not watched. The enforcing
+fence refuses those, and that is measured: w5600 on m5, w5601 on biscuit. macOS has the same limit in this change.
+Whether a `(with report)` allow rule can name the writer on macOS is being tested on m5 (w6844, "w5616 m5 leg").
+
+Measured on biscuit (Ubuntu, Linux 7.0.0-38, Landlock ABI 8), 2026-11-28: the warn watch ran read-only on the live
+root for 10 minutes, across 19 folders. It logged one line: `tmp/bench.queue/timed.*.json` (the bench queue). Before
+`on`, the bench queue, the unity-slot arbiter's folder, `claude/` (Claude Code's home: `.claude.json`, sessions,
+shell snapshots, plugins) and `gamedata-home` each need a route that is not a shared write.
+
+Biscuit's first warn day, 2026-11-29 00:08 to 12:09 UTC (`slot_fence warn` sent by lothsahn's orchestrator; the
+daemon started 13 more times after that and every start logged warn): 342 lines, 4 of them the 20-names cap.
+
+| Folder | Lines | What writes it | Route needed before `on` |
+|---|---|---|---|
+| `claude/` top: `.claude.json`, `policy-limits.json*`, `remote-settings.json*`, `.last-cleanup` | 87, plus 128 of their atomic temps | every Claude Code session | a Claude home per slot, or these files allowed |
+| `claude/` `sessions`, `shell-snapshots`, `backups`, `session-env`, `plugins` | 63 | every Claude Code session | as above |
+| `repo/config` | 14 | git in a worktree sandbox (biscuit's are worktrees of the clone: `git rev-parse --git-common-dir` is `<root>/repo`) | slot repos and `store_lock on` first; until then `repo` stays in the set |
+| `player-cache/` | 20 | player builds and their pins | the player slot pool's own route |
+| `test-history/`, `nightly-history/` | 19 | test and nightly runs | the daemon writes them, or a per-slot folder |
+| `tmp/bench.queue`, `unity-slots/jobs`, `tmp/lic-check.log` | 7 | the bench queue, `unity-slot run`, the licence check | the daemon's rpc (`bench/*`, `runs/*`) |
+
+The watch sees two levels, so a worktree's writes deeper in `repo` (objects, refs, `worktrees/<slot>`) are not
+counted. Atomic temps (`<name>.tmp.<random>`) used up `claude/`'s 20 names an hour four times that day. Since
+`ATOMIC_TMP` (`machine/slotCaches.ts`) they key and log as the file they become.
+
+**Signals and abstract sockets on Linux.** Every Landlock run is scoped for signals at ABI 6+ (`SCOPE_SIGNAL`), and
+each worker is its own domain. So a worker's signal to the daemon or to a peer slot's processes is already refused:
+`kill -0` of the daemon from a worker gave "Operation not permitted" (biscuit, 2026-11-28). `ff-landlock.py
+--scope-abstract-unix` adds `LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET`. This change does not pass the option yet. Measured on
+biscuit:
+
+- Without it, an abstract socket made outside the domain is reachable, and so is `@/tmp/.X11-unix/X0` (the X server).
+- With it, both are refused (errno 1).
+- A socket made inside the same domain still connects (`machine/slotFence.test.ts`).
+- A run under the option reaches X only through its path socket, so its DISPLAY must be in path form,
+  `unix:/tmp/.X11-unix/X0`. libxcb does not fall back from the abstract name.
+
+## Per-slot Claude Code home (w5616, every OS)
+
+The warn day's biggest groups (table above) are Claude Code's own writes in `claude/`: `.claude.json`, `policy-limits.json`,
+`sessions`, `shell-snapshots`, `backups`, `session-env`, `plugins`. Every session writes them, so the per-slot fence cannot
+close `claude/` while every slot shares one home. lothsahn chose a home per slot (w5616, on r406: "Give each sandbox slot
+its own Claude Code home; transcripts stay where the portal reads…"), rolled out warn first. It is one code path on every
+OS (lothsahn, w5616: "Make sure every worker change applies to all architectures and except for a slow rollout for safety,
+should eventually be on for all workers"): the rollout ends with `on` for every worker on macOS, Linux and Windows.
+
+- **Where.** `<root>/claude/ff-slots/<slot>` (`slotClaudeDir`, `server/claudeHome.ts`), a slot id being a plain folder
+  name. It sits inside `claude/`, so every fence today already lets a worker write it; the enforce change narrows that to
+  the slot's own.
+- **Transcripts stay where the portal reads them.** The home's `projects` is a relative link to `../../projects`, the
+  shared home's (on a machine with the transcript lock, itself a link to `<root>/transcripts`); on Windows a junction,
+  which needs no privilege and takes an absolute target. The portal, resume, the
+  scrubber and `cliTranscriptPath` read the same folder as before. Landlock and Seatbelt match the resolved path, so
+  `transcriptRules` (`machine/writeLock.ts`) and `ownTranscriptOf` (`server/workerFence.ts`) resolve the link first; a slot
+  home whose link leads elsewhere gets no transcript rules and a log line.
+- **Windows.** A slot home inherits the `(OI)(CI)low` label of `claude` (`machine/lowIntegrity.ts`), as the shared home's
+  files do, so its Low worker writes it. The shared `projects` keeps its own Medium label (the transcript lock,
+  `server/transcriptLabels.ts`), which a junction does not undo. The agent host labels a slot agent's own conversation Low
+  at the shared folder's own path (`ownFiles`), never through the junction, which the Low worker could swap. Proven by
+  `server/transcriptLabels.test.ts` "Windows: a slot's own home" on the Windows CI.
+- **Made by** `ensureSlotHome`: at the daemon's start for every sandbox (`startSlotHomes`, one `slot Claude homes (<mode>):`
+  line naming each slot's state), and before each sandbox agent's launch (`server/launch.ts`), so a slot added later or a
+  link a worker broke is repaired. It carries `settings.json` once (as `carrySettings`: never `enabledPlugins`,
+  `extraKnownMarketplaces` or credential helpers) and relinks `projects`: a link that leads elsewhere (a junction left on
+  a root that moved, or one a worker swapped) is removed without following it, an empty folder is removed, anything else
+  is renamed to `projects.replaced-<time>`, never deleted.
+- **A link is never followed.** The daemon, the agent host and the tools publish run outside every fence, so a slot home
+  (or `ff-slots`) whose real path is not its own place (`slotHomeInPlace`: a link a worker made) is left as it is, logged,
+  never written or filled, and that slot's agents start in the shared home.
+- **Plugins.** The agent tools publish (`worker.ts tools`, `publishAgentTools` `slots`) runs `registerAgents.sh` into each
+  slot home from the same clone, after the shared and Medium folders: about 25 MB a slot (measured on biscuit: ff-agents
+  8.4 MB, the marketplace 13 MB, the directory cache 2.8 MB). Each home gets its own install, not a link to the shared
+  `plugins`, because Claude Code writes there at run time (`known_marketplaces.json`, the directory cache), which a
+  read-only link would refuse once enforced. A slot that fails is a WARNING, not a failed publish.
+- **Who moves.** `agentClaudeEnv` starts a sandbox agent in its slot's home only with `on` and `slotHomeReady`: its plugins
+  installed, every plugin on the shared home's version, and `projects` leading to the shared one. Otherwise the agent
+  starts in the shared home, as before. Medium agents stay in `claude-medium`; the daemon and the usage probe are
+  unchanged.
+- **The switch.** `daemon.json` `slotClaudeHome` (`ops_worker machine_update slot_claude_home`, `install.sh
+  --slot-claude-home`, `install.ps1 -SlotClaudeHome`), read at the daemon's start, which sets `FF_CLAUDE_SLOT_HOMES` for
+  its agent hosts. `warn` makes and fills the homes and moves no agent; `on` moves them; `off` (the default) makes nothing
+  and moves nobody. Every OS takes it.
+- **Filled at once.** The daemon makes the homes at its start, but only an agent tools publish puts their plugins in, and
+  the rollout's publish runs before a settings update: LothDesktop's five homes were made at 19:37:23Z with none (w7070).
+  So `machine_update` with `slot_claude_home warn` or `on` runs the tools publish after a good update
+  (`server/opsWorker.ts` `slotHomeTools`): over the daemon's link the portal sends the tools job and a second
+  `[machine update]` message with its outcome; by ssh the worker's job names the installer's tools form to run once the
+  daemon is online. A tools run that fails is a WARNING; the update stands and the next deploy's publish fills them.
+- **Rollout.** LothDesktop first (lothsahn: "Prototype worker changes in LothDesktop for now."): warn there, then `on`
+  once the warn lines and the homes' plugins were read, by a daemon update and never a restart of LothDesktop itself;
+  then warn and `on` on every other machine, macOS, Linux and Windows alike, until every worker runs `on`. The enforce change (each slot's
+  fence closed to the other slots' homes) is a separate PR with an unattended recovery and lothsahn's go.
+- **Way back.** `slot_claude_home off` and a daemon restart: new agents start in the shared home. The slot homes stay on
+  disk (about 25 MB each) and their transcripts were never in them.
+
 ## Known limits
 
-- **Linux is warn-only until its kernel has Landlock ABI 9 (Linux 7.1)** (w5748; lothsahn: "Leave it until Ubuntu's
-  normal updates bring 7.1"). Below it a fenced run still reaches the session bus (the Secret Service, where the gh login
-  is kept), GNOME keyring and the ssh and gpg agents, and `on` keeps no read rules: biscuit (Ubuntu 26.04, 7.0.0-38, ABI 8)
-  measured all 12 owner sockets reachable. A newer kernel alone does not turn `on` on: `readFenceOnRefusal`
-  (machine/readFence.ts) still refuses `read-fence-on` on every Linux kernel for the self-update lockout (B4 of #1193).
-  Once Ubuntu ships 7.1, the owner-socket probe can pass by itself; `on` then still needs B4 fixed and a person's switch.
-  `live w5748 enforce` (server/w5748OwnerSockets.test.ts) is the check to run there first: it skips below ABI 9 and has
-  never run.
+- **Linux is warn-only until its kernel has Landlock ABI 9 (Linux 7.1)** (w5748, w6443). Below it a fenced run reaches
+  systemd's own sockets (`systemd-run --user` runs a job outside the lock), the session bus (the Secret Service, where
+  the gh login is kept), GNOME keyring and the ssh and gpg agents: biscuit (Ubuntu 26.04, 7.0.0-38, ABI 8) measured all
+  12 reachable. So `on` enforces nothing there and says why. Once Ubuntu ships 7.1 the denies take effect and `on` with
+  them. `live w5748 enforce` (server/w5748OwnerSockets.test.ts) is the check to run there first: it skips below ABI 9
+  and has never run.
+- **Linux without Landlock**: the write lock's probe fails and sandbox workers are held (w5555), and the read probe has
+  no fence to run under, so it logs `no worker fence runs here ...` and `on` enforces nothing (a warn, never a lockout).
 - **Preferences through cfprefsd** (EditorPrefs, PlayerPrefs, `defaults write`) are written by cfprefsd, outside the
   sandbox, so the file rules never see them: from inside the fence a `defaults write` of a new domain made its plist in
   `~/Library/Preferences` (measured on m5). daemon.json `"workerPrefFence": true` adds `(deny user-preference-write)`
@@ -628,27 +1264,77 @@ determined forger. The broker runs only on macOS: elsewhere there is no worker f
 zsh writes heredocs under `TMPPREFIX` (default `/tmp/zsh`), refused by the fence ("can't create temp file for here
 document"); the fence's environment sets `TMPPREFIX=<root>/tmp/zsh`.
 
-## The agents' PATH folders (w5863, macOS and Linux)
+## The agents' PATH folders (w5863, w5899, macOS and Linux)
 
 Every agent the daemon starts, fenced or not, finds the daemon's shims first on its PATH (`machine/daemon.ts` slotEnv):
-unity-slot, ff-pr, ff-leftovers, ffu-slot and the python shim. Off Windows they live in the Unity slots mailbox's `bin`
+unity-slot, ff-pr, ff-leftovers, ffu-slot and the python shim. Off Windows they lived in the Unity slots mailbox's `bin`
 (`machine/unitySlots.ts` installShims), and both fences let a worker write the whole mailbox (Landlock `--rw <mailbox>`
 in `machine/writeLock.ts`, Seatbelt's extraWritable in `server/workerFence.ts`): a fenced worker could replace `ff-pr`
-and have it run outside the fence in the next unfenced agent. Windows moved its shims to `<root>/tools/shims` (w5838).
+and have it run outside the fence in the next unfenced agent. Windows moved its shims to `<root>/tools/shims` (w5838), then to `<root>/tools-medium/shims`, the name used here too (w6101).
 
-The fix moves them to `<root>/tools-medium/shims` (`enforcedShimDir` in `machine/pathFence.ts`), a folder both fences
-already keep read-only (`LOCKED_CHILDREN`, `READ_ONLY_IN_ROOT`), so no fence rule changes. A deny of `bin` alone is not
+With the path fence **on** (w5899, the default) the shims live in `<root>/tools-medium/shims` (`enforcedShimDir` in
+`machine/pathFence.ts`), a folder both fences already keep read-only (`LOCKED_CHILDREN`, `READ_ONLY_IN_ROOT`), so no
+fence rule changes, and every agent started from then on has it first on its PATH. A deny of `bin` alone is not
 possible on Linux: Landlock only grants, and workers make `req-*` files directly in the mailbox, so it cannot be granted
 child by child. `<root>/tools/node` is not part of it off Windows: no agent runs it there (`server/agentNode.ts`
 agentNodePathDir is Windows only).
 
-It comes in two stages (lothsahn's lockout rule). Now, **warn**: the shims stay in the mailbox, and the daemon logs each
-change in their folder it did not make, `path fence (warn): <path> changed and the daemon did not write it ...`, once per
-name per hour; nothing is refused. Later, a separate pull request moves the shims (enforce). The switch is the daemon
-setting `pathFence` (`off` or `warn`; unset is `warn`), set from anywhere with `ops_worker machine_update path_fence off`,
-so recovery needs nobody at the machine.
+Two more holes, from w5872's review:
 
-Proof (`server/pathFence.test.ts`, live on Linux with Landlock): under the lock a sandbox worker runs with today, a write
-to `<root>/unity-slots/bin/ff-pr` succeeds and is logged; in `<root>/tools-medium/shims` the shim runs from PATH while an
-overwrite, append, truncate, new file, remove, rename in or out, or a move of the folder is refused. On macOS the
-Seatbelt deny of `tools-medium` is checked in the profile text; a live run on a Mac is still to do.
+- **Agents started before the move.** Agent hosts outlive a daemon restart, each with the PATH it started with, so
+  they still run the mailbox's `bin` first, which a worker can still write or make again, with any name (`git`,
+  `node`). Each host now records its PATH in its `place.json` (`machine/agentHost.ts` hostsWithPathDir; a host with no
+  record is older, and counts). While one runs, `guardOldShimBin` makes that folder one symbolic link to
+  `<root>/tools-medium/shims` (w6063's review), so those agents run the daemon's own shims and a write through the
+  link is refused by the fence. On every change it sees at `bin` in the mailbox, and every minute, anything else there
+  (a folder, a planted file, a link elsewhere, there before the daemon started or made since) is renamed into
+  `<root>/tools-medium/quarantine`, which workers cannot write, and removed there, then the link is made again;
+  `path fence: undid a change ...` in the daemon's log. It never deletes through a path a worker can swap: a `bin`
+  swapped for a link to another folder moves as the link, and the folder it named is left alone. When none runs, the
+  link goes the same way (`path fence: removed the old shims folder ...`). A worker that swaps the link for its own
+  folder wins until it is undone: a narrow race, for those older agents only.
+- **chmod is not a write to Landlock** (w6074's review, measured on biscuit). A fenced worker can change modes where
+  it cannot write. Two holes followed, both closed in `machine/pathFence.ts`:
+  - **A folder at `bin` set to 555.** Moving a folder to another parent needs write on the folder itself (its `..`), so
+    the rename into the quarantine failed for good, and older agents ran the planted `ff-pr`. The guard now opens the
+    folder without following a link and `fchmod`s it to 0700 before each rename (`ownFolderMode`), retrying a few
+    times, and makes folders in the quarantine writable before removing them. A failure is logged once an hour by its
+    error code, not its message, which names a new quarantine path each try.
+  - **The real shims.** `chmod 000 ff-pr` in `tools-medium/shims` took ff-pr from every agent, and `chmod 500` on the
+    folder made the daemon's next `writeShims` fail, and so fall back to warn. Before writing them the daemon gives the
+    folder 0755 and each file in it owner read and write again (`readyShimDir`). While it runs, `guardShimModes` puts
+    back the modes it wrote, on every change it sees there and every minute, logged as `path fence: put back the mode
+    ...`. A worker still wins the moment before that.
+  - **One folder up** (w6080's review, measured on biscuit). `chmod 500` of `tools-medium/quarantine` stopped every
+    rename into it, so a worker's folder stayed at `bin` (P12). `chmod 000` of `tools-medium`, or 555 before the shims
+    folder exists (a first deploy), made `writeShims` fail at start (P13r, P15), and the fallback to warn then wrote the
+    shims into the mailbox's `bin`, which workers write, so their own `ff-pr` ran. Now each eviction gives the mailbox
+    owner rwx, `tools-medium` 0755 and the quarantine 0700 first; `readyShimDir` and `guardShimModes` cover
+    `tools-medium` as well as the shims folder; and in `on` there is no fallback into the mailbox at all (below). A
+    folder whose owner may not read it cannot be opened, even by its owner: then a real folder gets owner rwx back by
+    path, and the handle opened after is refused if it is not the folder looked at.
+  - **After w6103's review** (w6144). That chmod by path follows a link a worker swaps in after the look; on macOS,
+    where Seatbelt refuses a worker's own chmod, it is `/bin/chmod -h` (fchmodat with AT_SYMLINK_NOFOLLOW), since no
+    open of a folder at 000 succeeds there (O_EVTONLY and O_SYMLINK included, measured on m5) and Node's `lchmodSync`
+    opens for writing (EISDIR on a folder). Linux has no such call for a folder, and Landlock lets the worker chmod
+    the target itself anyway. Each eviction gives the root and the mailbox owner rwx before it looks at `bin`: in a
+    mailbox at 000 the look itself failed and `bin` was never mended. When the start write failed and the minute's
+    retry writes the shims later (`retryShimWrite`), `guardShimModes` learns their modes then; it had none to guard.
+  - Other locked folders (`secrets`, the daemon's) can be made unreadable the same way: a denial of service, not a way
+    to run code, and not covered here.
+- **Grants add up.** A `writeLockExtra` (or `extraRoots`) folder that holds a locked one, or sits in one (the root,
+  `tools-medium`, the shims), would open it again on Linux; `writeLockArgs` leaves it out and the daemon logs `write
+  lock: left out the extra writable folder ...`. On macOS Seatbelt's later deny already wins.
+
+The switch is the daemon setting `pathFence`: `on` (unset is `on`), `warn` (w5863's stage: the shims stay in the
+mailbox, and each change there the daemon did not make is logged, `path fence (warn): ...`, once per name per hour) or
+`off` (in the mailbox, unwatched). Set it from anywhere with `ops_worker machine_update path_fence off`, so recovery
+needs nobody at the machine: the daemon then writes the shims to the mailbox again, and new agents get that on their
+PATH. If the daemon cannot write `tools-medium/shims`, it stays in `on`: agents run whatever shims are there, the guards run, the write is tried again each minute, and the log line names `path_fence off` as the recovery. It never falls back to the mailbox's `bin`, which fenced workers write (w6080). In off and warn, a link the guard left at `bin` is taken away before the shims are written there, so they go into a real folder.
+
+Proof (`server/pathFence.test.ts`, live on Linux with Landlock): under the lock a sandbox worker runs with, in
+`<root>/tools-medium/shims` the shim runs from PATH while an overwrite, append, truncate, new file, remove, rename in or
+out, or a move of the folder is refused, also with an extra writable folder over the root; the old folder's guard
+undoes a planted name, a changed shim or mode, a hard link, the folder made again and a link in its place, then
+removes the folder once no older agent runs. On macOS the Seatbelt deny of `tools-medium` is checked in the profile
+text.
