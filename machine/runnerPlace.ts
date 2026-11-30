@@ -157,6 +157,15 @@ export function idleListener(c: RunnerCensus, root: string, p: PlacePlatform, pa
   return tail !== undefined && busySince(tail) === undefined ? { pid: l.pid } : undefined;
 }
 
+/**
+ * RunnerStart's test before it rewrites a runner's logon entry: its listener runs idle, or no listener and no worker of it
+ * runs at all (nothing of it to disturb; a runner whose start failed at boot needs the pointer most, review of #1743).
+ */
+export function quietRunner(c: RunnerCensus, root: string, p: PlacePlatform, paused: Set<number>, diag: (root: string) => string | undefined): boolean {
+  if (idleListener(c, root, p, paused, diag)) return true;
+  return !c.listeners.some((x) => same(x.root, root, p)) && !c.workers.some((w) => same(w.root, root, p));
+}
+
 export interface RunnerPlaceDeps {
   platform: PlacePlatform;
   /** The worker root; without one nothing is looked at. */

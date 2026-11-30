@@ -20,9 +20,13 @@ import type { PlacePlatform, PlacedRunner } from './runnerPlace.ts';
 
 export type StartMode = 'enforce' | 'warn' | 'off';
 
-/** daemon.json runnerStart: "off" and "warn" as written, anything else (unset, unknown, unreadable) "enforce". */
+/**
+ * daemon.json runnerStart: unset is "enforce"; "off", "warn" and "enforce" as written; any other value "warn", so a typo never
+ * turns writing on (review of #1743, as the other modes). The daemon passes "warn" itself for an unreadable daemon.json.
+ */
 export function runnerStartMode(v: unknown): StartMode {
-  return v === 'off' || v === 'warn' ? v : 'enforce';
+  if (v === undefined) return 'enforce';
+  return v === 'off' || v === 'warn' || v === 'enforce' ? v : 'warn';
 }
 
 /**
@@ -142,6 +146,25 @@ export function pointerText(platform: PlacePlatform, startFile: string, runnerRo
 
 export type Pointed = { next: string } | { cannot: string };
 
+const reEsc = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/**
+ * Windows: whether a Startup .cmd only starts the runner in root: one command line (blank, @echo off and rem lines aside)
+ * that is the installer's direct start (`@start "" [/min] [/d "<root>"] [conhost.exe --headless] cmd.exe /c "<root>\run.cmd"`,
+ * or `... /c cd /d "<root>" && run.cmd`), or a pointer of ours for this root, whatever start file it names. Case-insensitive.
+ */
+export function winStartsOnly(text: string, root: string): boolean {
+  const r = reEsc(root);
+  const lines = text.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !/^@?echo off$/i.test(l) && !/^(@?rem(\s|$)|::)/i.test(l));
+  const head = `^@?start ""(?: /min)?(?: /d "${r}")? (?:conhost(?:\\.exe)? --headless )?cmd(?:\\.exe)? /c `;
+  const direct = [new RegExp(`${head}(?:call )?"${r}\\\\run\\.cmd"$`, 'i'), new RegExp(`${head}"?cd /d "${r}" && run\\.cmd"?$`, 'i')];
+  if (lines.length === 1 && direct.some((re) => re.test(lines[0]))) return true;
+  // a pointer: its last line calls some <host>\runner-start\start-runner.cmd with this root, and the text is exactly ours for it
+  const m = /^call "([^"]+\\runner-start\\start-runner\.cmd)" "([^"]+)"$/i.exec(lines[lines.length - 1] ?? '');
+  if (!m || m[2].toLowerCase() !== root.toLowerCase()) return false;
+  return text === pointerText('win32', m[1], m[2]);
+}
+
 /**
  * The entry's whole text pointed at the start file: the same text when it already is (the class is then "standard"), else
  * the text to write, or why it cannot be pointed (left as it is, said once). Windows replaces the whole .cmd; Linux only the
@@ -158,7 +181,14 @@ export function pointEntry(platform: PlacePlatform, text: string, startFile: str
     return { cannot: `a path has characters a logon entry cannot quote (${runnerRoot}, ${startFile})` };
   }
   const want = pointerText(platform, file, root);
-  if (platform === 'win32') return { next: text === want ? text : want };
+  if (platform === 'win32') {
+    if (text === want) return { next: text };
+    // the whole .cmd is replaced, so only one that starts this runner and nothing else: the installer's direct start, or a
+    // pointer of ours for this runner (another start file); a file that starts two runners, or does more, is left as it is
+    // (review of #1743: a shared Startup file lost its second runner)
+    if (!winStartsOnly(text, root)) return { cannot: 'its Startup file does more than start this runner (several runners, or other commands); it is left for a person' };
+    return { next: want };
+  }
   if (platform === 'linux') {
     const lines = text.split('\n');
     const at = lines.flatMap((l, i) => (/^\s*ExecStart\s*=/.test(l) ? [i] : []));
@@ -376,7 +406,9 @@ export class RunnerStart {
       }
       const e = entry as Entry;
       const runs = cls === 'stale' ? `its logon entry ${e.file} names ${file} in an older wording` : `its logon entry ${e.file} runs it directly, not through ${file}`;
-      const p = pointEntry(platform, e.text, file, r.root);
+      let p = pointEntry(platform, e.text, file, r.root);
+      // Windows: the pointer calls itself by its own path (%~f0), which cmd cannot take with ^ or % in it
+      if (platform === 'win32' && !('cannot' in p) && !/^[a-z]:\\[A-Za-z0-9 _.\\-]+$/i.test(e.file)) p = { cannot: `its own path ${e.file} has characters the pointer cannot call itself by` };
       if ('cannot' in p) {
         this.sayOnce(key, `runner start: ${who}: ${runs}, and is left as it is: ${p.cannot} (w7181)`);
         continue;
@@ -394,9 +426,16 @@ export class RunnerStart {
         continue;
       }
       try {
+        // read again after the awaits above: another look (a runner move's repoint, RunnerEnv's plist edit) may have
+        // written it meanwhile, and its change is not undone; this look is skipped (review of #1743)
+        if (this.d.io.read(e.file) !== e.text) {
+          this.sayOnce(key, `runner start: ${who}: its logon entry ${e.file} changed while this look ran; looked at again next time (w7181)`);
+          continue;
+        }
         const keep = this.keep(e.file);
         this.d.io.mkdir(this.dirOf(keep));
-        if (this.d.io.read(keep) === undefined) this.d.io.write(keep, e.text);
+        // the keep through a .tmp and a rename too, so a half-written one never stands for the original
+        if (this.d.io.read(keep) === undefined) writeOver(this.d.io, keep, e.text, false);
         writeOver(this.d.io, e.file, p.next, false);
       } catch (err) {
         this.sayOnce(key, `runner start: ${who}: ${runs}; pointing it at the standard file failed: ${(err as Error).message}; tried again at the next look (w7181)`);

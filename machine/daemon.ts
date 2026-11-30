@@ -144,7 +144,7 @@ import { RunnerEnv, runnerEnvOps, runnerEnvTempDir, sameRoot, wantedEnv, withEnv
 import { moveOps } from './runnerMove.ts';
 import { RunnerStart, hostFolderOf, runnerStartMode, startupEntryText } from './runnerStart.ts';
 import { type HealMark, runnerEnvHealLine, runnerHealMode } from './runnerHeal.ts';
-import { RunnerPlace, idleListener, isFfuRunner, readRegistration, runnerPlaceMode, type PlaceState } from './runnerPlace.ts';
+import { RunnerPlace, isFfuRunner, quietRunner, readRegistration, runnerPlaceMode, type PlaceState } from './runnerPlace.ts';
 import { LOOK_EVERY_MS as LICENSE_LOOK_EVERY_MS, LicenseHeal, licenseHealMode, realLicenseHealDeps } from './licenseHeal.ts';
 import { HOOK_FILES, HookRefresh, gitBlobId, hookRefreshMode, rawLogBlobs, readText, writeTextAtomic, type HookSource } from './hookRefresh.ts';
 import { RunnerOwnership, ownedUnits, readInstall } from './runnerOwner.ts';
@@ -1636,7 +1636,11 @@ export class Daemon {
     const startupFolder = () =>
       (startupDir ??= runnerEnvExec('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', "[Console]::Out.Write([Environment]::GetFolderPath('Startup'))"])
         .then((out) => out.trim() || undefined)
-        .catch(() => undefined)
+        // a failed lookup is not kept: the next look asks again (review of #1743)
+        .catch(() => {
+          startupDir = undefined;
+          return undefined;
+        })
         .then((dir) => dir ?? ((a) => (a ? path.join(a, 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'Startup') : undefined))(process.env.APPDATA)));
     this.runnerStart = new RunnerStart({
       platform: process.platform === 'win32' || process.platform === 'darwin' ? process.platform : 'linux',
@@ -1656,7 +1660,7 @@ export class Daemon {
         return r.unitFile && fs.existsSync(r.unitFile) ? { file: r.unitFile, text: fs.readFileSync(r.unitFile, 'utf8') } : undefined;
       },
       idle: async (r) =>
-        !!idleListener(
+        quietRunner(
           runnerCensus(await pd.procs()),
           r.root,
           process.platform === 'win32' || process.platform === 'darwin' ? process.platform : 'linux',

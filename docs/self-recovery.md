@@ -492,8 +492,8 @@ LothDesktop's root `V:\ffw` is a Dev Drive a startup task attaches about 30 s af
 and the host folder is on a drive that is there. The file waits up to 10 minutes for the runner's `run.cmd` (macOS and
 Linux: `runsvc.sh` and `run.sh`) to exist, then starts it, so a runner whose drive is late still starts.
 
-**Enforced (w7181)**, after the warn-only stage of w7115 (`machine/runnerStart.ts`, `daemon.json` `runnerStart`: unset or
-unknown is `"enforce"`, `"warn"` only logs, and so does an unreadable `daemon.json`; `"off"` does nothing; read at every
+**Enforced (w7181)**, after the warn-only stage of w7115 (`machine/runnerStart.ts`, `daemon.json` `runnerStart`: unset is
+`"enforce"`, `"warn"` only logs, and so does a value it does not know (a typo never turns rewriting on), and so does an unreadable `daemon.json`; `"off"` does nothing; read at every
 look). 150 s after the daemon starts and every 10 minutes after, it writes the standard file
 when it is missing or differs (written beside and renamed over, so an edit is put back; the same bytes on every machine
 of an OS), and says once per change:
@@ -507,16 +507,22 @@ entry it should have), or was not found.
 
 An entry that runs the runner directly is rewritten to the pointer, on lothsahn's approval on w7115 ("Yes: rewrite each
 runner's own Startup file on C: on every Windows machine, LothDesktop...") and the answer lothsahn gave on w7019 (the pointer waits for the
-start file itself, up to 10 minutes). Only while the runner's listener runs idle (`runnerPlace.ts` `idleListener`: no job,
-not paused by the bench or load gate); a busy runner is said `... pointed at the standard file once its listener runs idle,
+start file itself, up to 10 minutes). Only while the runner is quiet (`runnerPlace.ts` `quietRunner`: its listener runs idle, with no job and
+not paused by the bench or load gate, or neither its listener nor a job of it runs at all); a busy runner is said `... pointed at the standard file once its listener runs idle,
 never mid-job (w7181)` and tried at the next look. Nothing is restarted: the new entry takes effect at the next logon. The
-original is kept once in `<root>/tmp/runner-start/<entry name>.orig`, and the entry is written beside and renamed over:
+entry is read again right before the write and left for the next look if it changed meanwhile (a runner move or
+RunnerEnv may have written it). The original is kept once in `<root>/tmp/runner-start/<entry name>.orig` (read and
+kept as UTF-8 text), and both are written beside and renamed over:
 
 `runner start: ffu-1 pointed its logon entry C:\Users\...\Startup\ffu-1.cmd at D:\work\ffw\runner-start\start-runner.cmd, the original kept in ...; it takes effect at the next logon, nothing was restarted (w7181)`
 
 and the next look says `starts through the standard file (w7115)` for it. The pointer per OS:
 
-- **Windows**, the runner's own Startup `.cmd` (the folder from `[Environment]::GetFolderPath('Startup')`): it starts a
+- **Windows**, the runner's own Startup `.cmd` (the folder from `[Environment]::GetFolderPath('Startup')`), replaced whole,
+  so only one that does nothing but start this runner (`winStartsOnly`): one command line, the installers' direct start
+  (`start "" [/min] [/d "<root>"] [conhost.exe --headless] cmd.exe /c "<root>\run.cmd"`, or `cd /d "<root>" && run.cmd`),
+  or a pointer of ours for this root. A file that starts several runners or runs anything else is left for a person and
+  said once, and so is one whose own path cmd could not call it by (a `^` or `%` in it). The pointer starts a
   headless copy of itself (`start "" /min conhost.exe --headless cmd.exe /c call "%~f0" ffw-wait`) and returns, and that copy
   waits up to 10 minutes (120 tries 5 s apart) for the start file, then `call "<start file>" "<runner folder>"`. The wait is
   for BEAST, whose `F:` a SYSTEM task mounts about 30 s after boot; it also covers a reinstall that removed `runner-start`

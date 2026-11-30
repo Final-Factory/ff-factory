@@ -149,10 +149,11 @@ test('classifyStart: standard, stale, direct, none, many; Windows not case sensi
   assert.equal(classifyStart('linux', u(`"${sh.toUpperCase()}" "/h/r" run.sh`), sh, '/h/r'), 'direct', 'POSIX paths are case sensitive');
 });
 
-test('runnerStartMode: off and warn as written, anything else enforce', () => {
+test('runnerStartMode: off and warn as written, unset or enforce is enforce, anything else warn (w7181 review)', () => {
   assert.equal(runnerStartMode('off'), 'off');
   assert.equal(runnerStartMode('warn'), 'warn');
-  for (const v of [undefined, 'enforce', 'on', 7, null]) assert.equal(runnerStartMode(v), 'enforce');
+  for (const v of [undefined, 'enforce']) assert.equal(runnerStartMode(v), 'enforce');
+  for (const v of ['on', 7, null]) assert.equal(runnerStartMode(v), 'warn');
 });
 
 test('startupEntryText: the one .cmd that names the runner folder as a whole path; reads only', () => {

@@ -1,12 +1,13 @@
 // w7181: each ffu runner's logon entry pointed at the standard start file (machine/runnerStart.ts, enforce).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import type { PlacedRunner } from '../machine/runnerPlace.ts';
+import { quietRunner, type PlacedRunner } from '../machine/runnerPlace.ts';
+import type { RunnerCensus } from '../machine/benchRunners.ts';
 import { swapRoot } from '../machine/runnerMove.ts';
 import { plistRunner } from '../machine/runnerEnv.ts';
 import { runnerRootOf } from '../machine/runnerUnits.ts';
 import { execItems, pointedRoot } from '../machine/runnerPointer.ts';
-import { RunnerStart, classifyStart, pointEntry, pointerText, type RunnerStartDeps, type StartEntry, type StartIo } from '../machine/runnerStart.ts';
+import { RunnerStart, classifyStart, pointEntry, pointerText, runnerStartMode, winStartsOnly, type RunnerStartDeps, type StartEntry, type StartIo } from '../machine/runnerStart.ts';
 
 const WFILE = 'F:\\ffw\\runner-start\\start-runner.cmd';
 const SH = '/home/b/ffw/runner-start/start-runner.sh';
@@ -150,7 +151,7 @@ test('RunnerStart (enforce): a busy runner is pointed once idle; the original ke
   await t.rs.tick();
   assert.equal(t.f.files[ENTRY], pointerText('win32', WFILE, BEAST_R.root));
   assert.equal(t.f.files[`${KEEP}\\ffu-runner.cmd.orig`], DIRECT);
-  assert.deepEqual(t.f.calls, [`mkdir ${KEEP}`, `write ${KEEP}\\ffu-runner.cmd.orig`, `write ${ENTRY}.tmp`, `rename ${ENTRY}.tmp ${ENTRY}`]);
+  assert.deepEqual(t.f.calls, [`mkdir ${KEEP}`, `write ${KEEP}\\ffu-runner.cmd.orig.tmp`, `rename ${KEEP}\\ffu-runner.cmd.orig.tmp ${KEEP}\\ffu-runner.cmd.orig`, `write ${ENTRY}.tmp`, `rename ${ENTRY}.tmp ${ENTRY}`]);
   assert.deepEqual(t.lines.slice(2), [
     `runner start: ffu-runner (${BEAST_R.root}): pointed its logon entry ${ENTRY} at ${WFILE}, the original kept in ${KEEP}\\ffu-runner.cmd.orig; it takes effect at the next logon, nothing was restarted (w7181)`,
     `runner start: ffu-runner (${BEAST_R.root}): starts through the standard file (w7115)`,
@@ -236,4 +237,73 @@ test('RunnerStart (warn): says the pointer it would write, changes nothing, neve
   assert.equal(t.f.files[ENTRY], DIRECT);
   assert.equal(t.state.idleAsked, 0);
   assert.ok(t.lines.at(-1)!.endsWith('(w7181, runnerStart "warn": nothing changed)'));
+});
+
+test('winStartsOnly (Windows): only one direct start of this runner, or a pointer; anything more is left for a person (review of #1743)', () => {
+  const root = BEAST_R.root;
+  const other = 'C:\\Users\\rydin\\ffu-runner-2';
+  assert.ok(winStartsOnly(DIRECT, root));
+  assert.ok(winStartsOnly(`@echo off\r\nrem mine\r\n:: note\r\n\r\nstart "" /min cmd /c call "${root}\\run.cmd"\r\n`, root));
+  assert.ok(winStartsOnly(`start "" cmd.exe /c "cd /d "${root}" && run.cmd"\r\n`, root), 'the cd /d form');
+  assert.ok(winStartsOnly(DIRECT.toUpperCase(), root), 'case does not matter');
+  assert.ok(winStartsOnly(pointerText('win32', 'D:\\work\\ffw\\runner-start\\start-runner.cmd', root), root), 'a pointer at another start file');
+  assert.ok(!winStartsOnly(`${DIRECT}@start "" /d "${other}" conhost.exe --headless cmd.exe /c "${other}\\run.cmd"\r\n`, root), 'two runners in one file');
+  assert.ok(!winStartsOnly(`${DIRECT}net use Z: X:\\share\r\n`, root), 'another command');
+  assert.ok(!winStartsOnly(`@start "" /d "${other}" cmd /c "${other}\\run.cmd"\r\n`, root), 'another runner');
+  assert.ok(!winStartsOnly(`${pointerText('win32', WFILE, root)}echo more\r\n`, root), 'a pointer with more added');
+  assert.ok(!winStartsOnly('', root));
+  // pointEntry and RunnerStart leave such a file as it is
+  const shared = `${DIRECT}@start "" /d "${other}" conhost.exe --headless cmd.exe /c "${other}\\run.cmd"\r\n`;
+  assert.ok('cannot' in pointEntry('win32', shared, WFILE, root));
+});
+
+test('RunnerStart (enforce): a shared Startup file, an entry changed during the look, and an entry path with ^ are not written (review of #1743)', async () => {
+  const other = 'C:\\Users\\rydin\\ffu-runner-2';
+  const shared = `${DIRECT}@start "" /d "${other}" conhost.exe --headless cmd.exe /c "${other}\\run.cmd"\r\n`;
+  const s = make({ files: { [ENTRY]: shared } });
+  await s.rs.tick();
+  assert.equal(s.f.files[ENTRY], shared);
+  assert.deepEqual(s.f.calls.filter((c) => c.includes('Startup') || c.includes(KEEP)), []);
+  assert.ok(s.lines.some((l) => l.includes('does more than start this runner')));
+
+  const files: Record<string, string> = { [ENTRY]: DIRECT };
+  const edited = DIRECT.replace('@start', '@START');
+  const c = make({
+    files,
+    idle: async () => {
+      files[ENTRY] = edited;
+      return true;
+    },
+  });
+  await c.rs.tick();
+  assert.equal(c.f.files[ENTRY], edited, 'the other change is kept');
+  assert.equal(c.f.files[`${KEEP}\\ffu-runner.cmd.orig`], undefined);
+  assert.ok(c.lines.some((l) => l.includes('changed while this look ran')));
+
+  const caret = 'C:\\Users\\a^b\\Startup\\ffu-runner.cmd';
+  const cf: Record<string, string> = { [caret]: DIRECT };
+  const k = make({ files: cf, entry: async () => ({ file: caret, text: cf[caret]! }) });
+  await k.rs.tick();
+  assert.equal(cf[caret], DIRECT);
+  assert.ok(k.lines.some((l) => l.includes('has characters the pointer cannot call itself by')));
+});
+
+test('quietRunner: idle listener, or no listener and no worker for that runner; never one with a job (review of #1743)', () => {
+  const root = BEAST_R.root;
+  const none = new Set<number>();
+  const idleTail = () => 'Listening for Jobs\n';
+  const census = (l: RunnerCensus['listeners'], w: RunnerCensus['workers'] = []): RunnerCensus => ({ listeners: l, workers: w, leftovers: [] });
+  assert.ok(quietRunner(census([]), root, 'win32', none, idleTail), 'not running at all');
+  assert.ok(quietRunner(census([{ pid: 1, root, busy: false }]), root, 'win32', none, idleTail));
+  assert.ok(!quietRunner(census([{ pid: 1, root, busy: true }]), root, 'win32', none, idleTail));
+  assert.ok(!quietRunner(census([], [{ pid: 2, root }]), root, 'win32', none, idleTail), 'a worker without its listener');
+  assert.ok(!quietRunner(census([{ pid: 1, root, busy: false }]), root, 'win32', none, () => undefined), 'a listener whose log cannot be read');
+  assert.ok(quietRunner(census([{ pid: 1, root: 'C:\\x', busy: true }]), root, 'win32', none, idleTail), "another runner's job");
+});
+
+test('runnerStartMode: unset is enforce; a value it does not know is warn, never enforce (review of #1743)', () => {
+  assert.equal(runnerStartMode(undefined), 'enforce');
+  assert.equal(runnerStartMode('enforce'), 'enforce');
+  assert.equal(runnerStartMode('off'), 'off');
+  for (const v of ['bogus', 'on', 7, null]) assert.equal(runnerStartMode(v), 'warn');
 });
