@@ -465,12 +465,27 @@ const INLINE_CODE = /\b(?:python[0-9.]*|py|node)(?:\.exe)?\s+(?:-\S+\s+)*-[ce]\b
 /** A call in such code that starts a program. */
 const INLINE_START = /Popen|subprocess|os\.(?:system|startfile|spawn|exec)|Start-Process|child_process|execFile|spawn\(/i;
 
+/**
+ * w7175 (lothsahn, lothdesktop/slot1, 2026-11-30): on a branch cut from an old master, scripts/nightly/player_slots.py
+ * predates the players broker (w6699) and ignores FF_PLAYER_BROKER=1, so a fenced (Low integrity) worker's `launch`
+ * fails with "the slot pool failed: PermissionError(13, ...)" and nothing said why (w7162, w6875, w6535, w6645, w6690).
+ * Both player refusals below carry the route that worked, and the '[CrashReport]' trap a wait loop fell into.
+ */
+export const OLD_BRANCH_SLOTS_NOTE =
+  " On a branch cut before the players broker (w6699), its player_slots.py ignores FF_PLAYER_BROKER and a fenced worker's " +
+  '`launch` fails with "the slot pool failed: PermissionError(13, ...)": run origin/master\'s copy from your temp folder instead ' +
+  '(`mkdir -p $TMPDIR/ps/nightly $TMPDIR/ps/bench; git show origin/master:scripts/nightly/player_slots.py > $TMPDIR/ps/nightly/player_slots.py; ' +
+  'git show origin/master:scripts/bench/daemon_rpc.py > $TMPDIR/ps/bench/daemon_rpc.py`, that layout because it imports ../bench/daemon_rpc, then ' +
+  '`python $TMPDIR/ps/nightly/player_slots.py launch --detach --sha <label> <build folder> -- <args>`). A wait loop that greps ' +
+  "player.log for 'Crash' also matches the normal '[CrashReport]' line every player writes at startup: match the crash itself, not that word.";
+
 const playerRefusal = (w: string) =>
   `Refused: ${w} would start a built player outside a player slot. Players run only from the fixed slot paths ` +
   '(<slot root>/slotK/player/), which Windows Firewall allows once per machine; any other path raises the firewall ' +
   'prompt and stalls the run. Start it with `python scripts/nightly/player_slots.py launch <exe or build folder> -- <args>` ' +
   '(`--detach` returns at once), `"${FF_LAUNCH[@]}" <exe> -- <args>` in bash after sourcing scripts/nightly/player_launch.sh, ' +
-  'or slot_path() in Python.';
+  'or slot_path() in Python.' +
+  OLD_BRANCH_SLOTS_NOTE;
 
 /**
  * w513 (lothsahn): a built player runs only from a player slot, never from a build, sandbox, branch, session or temp
@@ -671,7 +686,8 @@ export function checkScriptPlayerLaunch(cmd: string, cwd: string | undefined, en
       'slot pool, so it would run that exe from its build or temp folder, and Windows Firewall prompts for every new exe path ' +
       '(w4167). Have the script start each player with `python scripts/nightly/player_slots.py launch <exe or build folder> -- <args>` ' +
       '(`--detach` returns at once; `--peer 1` for a second build), or `"${FF_LAUNCH[@]}"` after sourcing scripts/nightly/player_launch.sh: ' +
-      'it copies the build into this sandbox\'s slot folder, which the firewall already allows.'
+      'it copies the build into this sandbox\'s slot folder, which the firewall already allows.' +
+      OLD_BRANCH_SLOTS_NOTE
     );
   }
   return undefined;
