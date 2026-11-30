@@ -508,7 +508,7 @@ test('tools.sh pins rustup and the Rust toolchain as server/rustPin.ts does, for
   }
   assert.equal(sh.match(/^ {4}(Darwin|Linux)\/[A-Za-z0-9_ |/]+\) echo "(aarch64|x86_64)-/gm)?.length, 4, 'tools.sh pins exactly those four builds');
   assert.ok(!sh.includes(PINNED_RUSTUP.assets['win32-x64'].sha256), "the Windows digest is server/agentRust.ts's alone");
-  assert.ok(!FENCE_READ_ALLOW.includes(DAEMON_RUST_FOLDER), 'nothing but the daemon reads it: workers are not given it back');
+  assert.ok(FENCE_READ_ALLOW.includes(DAEMON_RUST_FOLDER), 'agents run it from PATH (w7183), so the fences give it back to reads (w7224)');
 });
 
 /** A rustup-init like the real one's: `toolchain install <v> ...` leaves toolchains/<v>-<triple>/bin/{rustc,cargo} saying `says`, and every call is logged to $FAKE_RUSTUP_LOG. */

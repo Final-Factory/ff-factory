@@ -21,6 +21,7 @@ import { DAEMON_NODE_FOLDER, daemonNodeExe, shimNode } from '../server/agentNode
 import { AGENT_PYTHON_FOLDER, DAEMON_PYTHON_FOLDER } from '../server/daemonPythonPin.ts';
 import { DAEMON_GIT_LFS_FOLDER } from '../server/gitLfsPin.ts';
 import { DAEMON_GH_FOLDER, DAEMON_UV_FOLDER } from '../server/uvGhPin.ts';
+import { DAEMON_RUST_FOLDER } from '../server/rustPin.ts';
 
 const tmp = (n: string) => fs.mkdtempSync(path.join(os.tmpdir(), `w5957-${n}-`));
 const ino = (p: string) => fs.statSync(p, { bigint: true }).ino;
@@ -31,7 +32,7 @@ const src = (f: string) => fs.readFileSync(path.join(import.meta.dirname, '..', 
 test('w5957 N5: every file the fences give back in the daemon folder names how it is written, and none is written by rename', () => {
   // The daemon's node folder (node-v24.22.1, w6603) ends in what looks like an extension; it is a folder, made by rename
   // before the daemon starts, and the daemon's start labels it. So does its python's (python-3.13.17, w6899), and the uv's and gh's (w7004).
-  const folders = [DAEMON_NODE_FOLDER, DAEMON_PYTHON_FOLDER, DAEMON_GIT_LFS_FOLDER, DAEMON_UV_FOLDER, DAEMON_GH_FOLDER, AGENT_PYTHON_FOLDER];
+  const folders = [DAEMON_NODE_FOLDER, DAEMON_PYTHON_FOLDER, DAEMON_GIT_LFS_FOLDER, DAEMON_UV_FOLDER, DAEMON_GH_FOLDER, AGENT_PYTHON_FOLDER, DAEMON_RUST_FOLDER];
   const files = FENCE_READ_ALLOW.filter((p) => /\.[a-z0-9]+$/i.test(p) && !folders.includes(p));
   assert.deepEqual(files.filter((f) => !FENCE_FILE_WRITERS[f]), [], 'a given-back file with no writer listed in FENCE_FILE_WRITERS');
   assert.deepEqual(Object.keys(FENCE_FILE_WRITERS).filter((f) => !files.includes(f)), [], 'FENCE_FILE_WRITERS names a file that is not given back');
@@ -103,6 +104,8 @@ test('w5957 N6: the bench queue (the person-play hold) is given back on all thre
   const a = readLockArgs({ root, appDir: path.resolve('/opt/ffd') });
   const of = (flag: string) => a.flatMap((x, i) => (a[i - 1] === flag ? [x] : []));
   assert.ok(of('--no-read').includes(path.join(root, 'daemon')) && of('--read').includes(queue));
+  // w7224: the pinned Rust toolchain agents run from PATH (w7183) is read and run back, as the uv and gh are.
+  assert.ok(of('--read').includes(path.join(path.resolve('/opt/ffd'), DAEMON_RUST_FOLDER)), 'Landlock gives the Rust toolchain back');
   // macOS: the Seatbelt allow, after the deny of <root>/daemon.
   const F: WorkerFence = { kind: 'seatbelt', root: '/Users/p/ffw', home: '/Users/p', darwinTemp: '/private/var/folders/xx/T', darwinCache: '/private/var/folders/xx/C' };
   const p = seatbeltProfile({ ...F, appDir: '/Users/p/.ff-factory' });
