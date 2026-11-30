@@ -304,11 +304,16 @@ export const placeStateFileOf = (workerRoot: string) => path.join(workerRoot, 't
  * w7241: reads and writes the move's state file. It was `<root>/tmp/runner-place.json` until w7241, which workers write:
  * a resumed move could read a step a worker changed. When only that old file is there, it is read once, written to the
  * new place and removed, so a move under way while the daemon updates carries on; one that does not parse is left where it
- * is and read as no move (as before), and the next step written goes to the new place.
+ * is and read as no move (as before), and the next step written goes to the new place. That look at the old place happens
+ * once: a marker beside the state file (placeStateMarkerOf) closes it for good.
  */
+/** w7241 review: once there, the old state file is never read. Kept out of the clean-up's temp-old rule like the state file. */
+export const placeStateMarkerOf = (workerRoot: string) => path.join(workerRoot, 'tmp-daemon', 'runner-place.migrated');
+
 export function placeStateStore<T>(workerRoot: string, log?: (line: string) => void) {
   const file = placeStateFileOf(workerRoot);
   const old = path.join(workerRoot, 'tmp', 'runner-place.json');
+  const marker = placeStateMarkerOf(workerRoot);
   const parse = (f: string): T | undefined => {
     try {
       return JSON.parse(fs.readFileSync(f, 'utf8')) as T;
@@ -321,19 +326,36 @@ export function placeStateStore<T>(workerRoot: string, log?: (line: string) => v
     fs.writeFileSync(`${file}.tmp`, JSON.stringify(s));
     fs.renameSync(`${file}.tmp`, file);
   };
+  const mark = () => {
+    try {
+      if (fs.existsSync(marker)) return;
+      fs.mkdirSync(path.dirname(marker), { recursive: true });
+      fs.writeFileSync(marker, 'the old <root>/tmp/runner-place.json is never read again (w7241)\n');
+    } catch {
+      // not written: the old place is looked at again on the next read, as before
+    }
+  };
   return {
     file,
+    marker,
     read(): T | undefined {
       if (fs.existsSync(file)) return parse(file);
-      if (!fs.existsSync(old)) return undefined;
-      const s = parse(old);
-      if (s === undefined) return undefined;
-      write(s);
-      fs.rmSync(old, { force: true });
-      log?.(`runner move: state file moved from ${old} to ${file} (w7241)`);
+      // w7241 review: the old place is looked at once per machine, then never again, not when no move ever ran
+      // here and not after the clean-up ages the new file out (cleanup.ts keeps both out of temp-old, but be sure)
+      if (fs.existsSync(marker)) return undefined;
+      const s = fs.existsSync(old) ? parse(old) : undefined;
+      if (s !== undefined) {
+        write(s);
+        fs.rmSync(old, { force: true });
+        log?.(`runner move: state file moved from ${old} to ${file} (w7241)`);
+      }
+      mark();
       return s;
     },
-    write,
+    write: (s: T) => {
+      write(s);
+      mark();
+    },
   };
 }
 
