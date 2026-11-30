@@ -273,7 +273,27 @@ export interface MoveOpsInput {
   envFor?(to: string, text: string | undefined): string | undefined;
   /** Folders the copy needs once it is in place (its temp folder), made after it is renamed in. */
   dirsFor?(to: string): string[];
+  /**
+   * w7229 (Windows): run on the staging folder before the copy is made there; throws when a worker could write it (it reads
+   * Low), so no copy is staged where a Low worker could plant a file in its bin.
+   */
+  stageCheck?(dir: string): Promise<void>;
+  /**
+   * w7229 (Windows): the backstop, run once the copy is renamed in, before anything starts it there: labels it Medium if it
+   * came in Low anyway (lowIntegrity.ts keepRunnerMedium). A throw fails the copy, which then removes itself.
+   */
+  mediumFor?(to: string): Promise<void>;
 }
+
+/**
+ * w7229: where a copy is made before it is renamed into ffu-runners: `<root>/tmp-daemon/runner-place`, the daemon's own
+ * temp folder (w6000), on the root's volume and outside every worker fence (not in lowIntegrity.ts WORKER_CHILDREN, so
+ * Medium on Windows). Before, it was `<root>/tmp/runner-place`, which workers write: a rename keeps the folder's Low label
+ * (BEAST's ffu-beast, 2026-11-30, every job at Low), and a Low worker could plant a file in the staged bin before the
+ * rename, which the move would then start at Medium (review w7230). Kept originals and put-back copies stay in
+ * `<root>/tmp/runner-place`: nothing starts them. Exported for tests.
+ */
+export const stageDirOf = (workerRoot: string) => path.join(workerRoot, 'tmp-daemon', 'runner-place');
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -294,7 +314,8 @@ async function renameRetry(from: string, to: string) {
 /** The real operations on this machine. */
 export function moveOps(o: MoveOpsInput): MoveOps {
   const keep = path.join(o.workerRoot, 'tmp', 'runner-place');
-  const staged = (to: string) => path.join(keep, `${path.basename(to)}.copy`);
+  const stage = stageDirOf(o.workerRoot);
+  const staged = (to: string) => path.join(stage, `${path.basename(to)}.copy`);
   const keepOrig = (file: string) => {
     fs.mkdirSync(keep, { recursive: true });
     const k = path.join(keep, `${path.basename(file)}.orig`);
@@ -308,7 +329,8 @@ export function moveOps(o: MoveOpsInput): MoveOps {
     checkFolder(to, o.platform);
     if (fs.existsSync(to)) throw new Error(`${to} already exists`);
     // copied beside, then renamed in: a half copy in ffu-runners would look like a runner to the other modules
-    fs.mkdirSync(keep, { recursive: true });
+    fs.mkdirSync(stage, { recursive: true });
+    await o.stageCheck?.(stage);
     const tmp = staged(to);
     await fs.promises.rm(tmp, { recursive: true, force: true });
     try {
@@ -338,6 +360,7 @@ export function moveOps(o: MoveOpsInput): MoveOps {
     }
     try {
       for (const d of o.dirsFor?.(to) ?? []) fs.mkdirSync(d, { recursive: true });
+      await o.mediumFor?.(to);
     } catch (e) {
       // a copy with its registration is never left in ffu-runners by a copy that failed
       await fs.promises.rm(to, { recursive: true, force: true }).catch(() => undefined);

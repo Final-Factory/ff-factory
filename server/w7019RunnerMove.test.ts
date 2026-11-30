@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { RunnerCensus } from '../machine/benchRunners.ts';
-import { JobRunning, REGISTRATION_FILES, TASK_READONLY, checkFolder, moveOps, swapRoot, winRepointScript, winCheckScript, winStartScript, winStopScript, winSwapStartupScript, type MoveOps } from '../machine/runnerMove.ts';
+import { JobRunning, REGISTRATION_FILES, TASK_READONLY, checkFolder, moveOps, stageDirOf, swapRoot, winRepointScript, winCheckScript, winStartScript, winStopScript, winSwapStartupScript, type MoveOps } from '../machine/runnerMove.ts';
 import { RETRY_MS, RunnerPlace, VERIFY_MS, retriable, runnerPlaceMode, type MoveEntry, type PlaceState, type PlacedRunner, type RunnerRegistration } from '../machine/runnerPlace.ts';
 import { runnerEnvTempDir, wantedEnv, withEnv } from '../machine/runnerEnv.ts';
 
@@ -337,6 +337,32 @@ test('the scripts take only plain folder paths; the stop refuses while a job run
   assert.match(sw, /GetFolderPath\('Startup'\)\) \(\$t\[0\]\.TaskName \+ '\.cmd'\)/);
 });
 
+test('a copy whose Medium label cannot be set is removed before anything starts it there (w7229)', async () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'w7229-move-'));
+  const plat = process.platform === 'win32' ? 'win32' : process.platform === 'darwin' ? 'darwin' : 'linux';
+  try {
+    const from = path.join(base, 'old');
+    const wr = path.join(base, 'ffw');
+    const to = path.join(wr, 'ffu-runners', 'ffu-x');
+    fs.mkdirSync(path.join(from, 'bin'), { recursive: true });
+    fs.writeFileSync(path.join(from, 'bin', 'Runner.Listener'), 'x');
+    const seen: string[] = [];
+    const ops = moveOps({ platform: plat, workerRoot: wr, uid: 0, exec: async () => '', mediumFor: async (t) => { seen.push(t); throw new Error('still labelled Low'); } });
+    await assert.rejects(ops.copy({ name: 'ffu-x', root: from }, to), /still labelled Low/);
+    assert.deepEqual(seen, [to]);
+    assert.equal(fs.existsSync(to), false);
+    assert.ok(fs.existsSync(path.join(from, 'bin', 'Runner.Listener')), 'the runner where it was is untouched');
+    // a staging folder that reads Low: nothing is copied there at all
+    const stages: string[] = [];
+    const refused = moveOps({ platform: plat, workerRoot: wr, uid: 0, exec: async () => '', stageCheck: async (d) => { stages.push(d); throw new Error('the staging folder is labelled Low'); } });
+    await assert.rejects(refused.copy({ name: 'ffu-x', root: from }, to), /labelled Low/);
+    assert.deepEqual(stages, [stageDirOf(wr)]);
+    assert.deepEqual([fs.existsSync(to), fs.readdirSync(stageDirOf(wr))], [false, []]);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
 test('the copy leaves the job, log and temp folders, points .env at the new folder, makes its temp folder after the rename', async () => {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'w7019-move-'));
   const plat = process.platform === 'win32' ? 'win32' : process.platform === 'darwin' ? 'darwin' : 'linux';
@@ -366,6 +392,9 @@ test('the copy leaves the job, log and temp folders, points .env at the new fold
     assert.ok(env.includes(`HOOK=${to}${sep}bench-hook${sep}h.sh`), env);
     assert.ok(env.includes(`TMPDIR=${tmpOf(to)}`), env);
     assert.equal(fs.readFileSync(path.join(from, '.env'), 'utf8'), `HOOK=${from}${sep}bench-hook${sep}h.sh\nOTHER=/elsewhere\n`);
+    assert.equal(fs.existsSync(path.join(wr, 'tmp-daemon', 'runner-place', 'ffu-x.copy')), false);
+    // w7229: staged in the daemon's own temp folder, never in <root>/tmp, which workers write
+    assert.equal(stageDirOf(wr), path.join(wr, 'tmp-daemon', 'runner-place'));
     assert.equal(fs.existsSync(path.join(wr, 'tmp', 'runner-place', 'ffu-x.copy')), false);
     await assert.rejects(ops.copy({ name: 'ffu-x', root: from }, to), /already exists/);
     // a put-back copy kept for a look has no registration to run a second listener from

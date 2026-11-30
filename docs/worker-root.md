@@ -1286,6 +1286,18 @@ Then trial E on one machine as the stricter variant, if the holes or Low's quirk
   checks every `<runner>\bin\Runner.Worker.exe` (`lowRunners`) and logs `CI runner job exe ... is still labelled Low`
   if one is. A new runner folder inside the root goes in `CI_CHILDREN`. The game repo's Windows runners are not inside
   any worker root.
+- **A folder renamed into the root keeps the label it had** (w7229). The runner move (w7019, `runnerMove.ts`) staged its
+  copy in `<root>\tmp\runner-place`, which is Low, and renamed it into `ffu-runners`: a rename within one volume keeps the
+  security descriptor, so BEAST's `ffu-runners\ffu-beast` arrived on 2026-11-30 07:19Z labelled `Low (I)` under a Medium
+  `ffu-runners`, its listener started at Low from the Low `bin`, and every job died in 'Set up runner' with the same
+  0xC0000022 (run 46378687847). A Low worker could also have planted a file in the staged `bin` before the rename (review
+  w7230). The copy is now staged in `<root>\tmp-daemon\runner-place` (`stageDirOf`), the daemon's own temp folder, which no
+  worker fence opens; on Windows the move refuses a staging folder that reads Low (`runnerStageCheck`), and once the copy
+  is renamed in, before anything starts it, `keepRunnerMedium` labels it `(OI)(CI)medium` if its job exes still read Low
+  (Full granted first if denied, as `labelLow`), or removes it and leaves the runner where it was. Anything else moved
+  into a Medium folder from a Low one needs the same relabel (`lowDiskImages` says it for WSL disks). A listener already
+  running at Low is healed only by labelling its folder Medium while it is stopped (a Low listener cannot write a Medium
+  folder) and starting it again, an idle-only step.
 - **Only the folders workers write are Low; a new root folder is Medium until listed** (w5539, from the w5451 audit).
   Until then every root child but `daemon` and `secrets` was labelled Low, and on BEAST that reached
   `F:\ffw\instances` (its `update-all.ts` runs every 5 minutes at Medium from the scheduled task
