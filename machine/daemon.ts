@@ -125,7 +125,7 @@ import { FFU_SLOTS_DEFAULT_MAX, installFfuSlotShim, readFfuSlotsReport, readSlot
 import { clonesIn, githubRepoOf, removeScratch, RESCUE_BUDGET_MS, RESCUE_KEPT, RESCUE_SCRATCH, rescueTimeouts, runMoveRescue, MOVE_RESCUE_HELLO, sandboxTarget, sweepScratch, notePlacement, placedAt, type RescueTarget } from './moveRescue.ts';
 import type { MoveRescueReport } from '../server/moveRescue.ts';
 import { FfuSlotAutoSweep } from './ffuSlotAutoSweep.ts';
-import { agentNodePathDir, shimNode } from '../server/agentNode.ts';
+import { agentNodePathDir, pinnedPosixNode, shimNode } from '../server/agentNode.ts';
 import { hasOwnGithub, holdKeychainLeg, judgeToolLeg, KEYCHAIN_MACH_SERVICES, keychainHeld, keychainHoldFile, machineGhEnv, machineGhToken, ownerReadDenied, ownerRunWiring, ownerSocketDenyArgs, ownerSocketPaths, ownerSocketProbeTargets, ownerToolLegs, PROBE_KEYCHAIN_ITEM, sayOwnerRules, sayOwnerLabels, ownerLabelTargets, ownerLabelMode, ghLoginStorage, machineGhStatusEnv, ghLoginToFile, ghLoginToKeyring, realGhRun, OWNER_GH_MOVED_NOTE, workerGhConfigDir, type ToolLegVerdict } from './ownerSecrets.ts';
 import { installPythonShim, repointPythonShims, trustedGh, useDaemonGh } from './evidenceGate.ts';
 import { ghAppPaths, ghAppRunEnv, ghAppSessionSetup, installGhAppShims, refreshSessionTokens, sessionTokensDir, writeGhAppTokens, type GhAppSetup } from './ghApp.ts';
@@ -3414,7 +3414,7 @@ export class Daemon {
     if (this.baselineRereading || this.ws?.readyState !== WebSocket.OPEN) return;
     this.baselineRereading = true;
     try {
-      const baseline = await probeBaseline({ run, cfg: this.cfg as unknown as Record<string, unknown>, root: this.cfg.root, appDir: appDirOfConfig(this.cfg), home: HOME, claude: this.agentClaude(), agentPython: this.agentPythonDir() ?? null, rust: this.pinnedRustDecision() ?? null, helperWaitMs: 120_000, helpers });
+      const baseline = await probeBaseline({ run, cfg: this.cfg as unknown as Record<string, unknown>, root: this.cfg.root, appDir: appDirOfConfig(this.cfg), home: HOME, claude: this.agentClaude(), agentPython: this.agentPythonDir() ?? null, rust: this.pinnedRustDecision() ?? null, node: this.pinnedNodeDecision() ?? null, helperWaitMs: 120_000, helpers });
       if (baseline.flags['install.helpers'] === 'pending') return;
       if (this.helloProbes) this.helloProbes = { ...this.helloProbes, baseline };
       this.resentBaseline = { at: Date.now(), baseline };
@@ -3646,7 +3646,7 @@ export class Daemon {
       const [osv, claude, baseline] = await Promise.all([
         process.platform === 'darwin' ? run('sw_vers', ['-productVersion'], { timeoutMs: 5000 }) : Promise.resolve({ code: -1, stdout: '', stderr: '' }),
         run(agentClaude(this.agentClaude()), ['--version'], { timeoutMs: 15000 }),
-        probeBaseline({ run, cfg: this.cfg as unknown as Record<string, unknown>, root: this.cfg.root, appDir: appDirOfConfig(this.cfg), home: HOME, claude: this.agentClaude(), agentPython: this.agentPythonDir() ?? null, rust: this.pinnedRustDecision() ?? null }).catch((e: Error) => {
+        probeBaseline({ run, cfg: this.cfg as unknown as Record<string, unknown>, root: this.cfg.root, appDir: appDirOfConfig(this.cfg), home: HOME, claude: this.agentClaude(), agentPython: this.agentPythonDir() ?? null, rust: this.pinnedRustDecision() ?? null, node: this.pinnedNodeDecision() ?? null }).catch((e: Error) => {
           log(`machine baseline (w6603): ${e.message}`);
           return undefined;
         }),
@@ -3913,7 +3913,9 @@ export class Daemon {
     const ghExe = this.pinnedGhDecision();
     // w7004 step 6: and the agents' python's folder, so `python` (and on Mac and Linux `python3`) and uv's own interpreter
     // search find it first. With none placed yet, the python on PATH, as before.
-    const first = [this.slotBin, agentNodePathDir(this.cfg.root), uvDir, ghExe && path.dirname(ghExe), this.agentPythonDir()].filter((d): d is string => !!d);
+    // w7004: on Mac and Linux, the installer's pinned node's bin (pinnedNodeDecision), so `node` and `npm` are 24.22.1 there too.
+    const posixNode = this.pinnedNodeDecision();
+    const first = [this.slotBin, agentNodePathDir(this.cfg.root) ?? (posixNode && path.dirname(posixNode)), uvDir, ghExe && path.dirname(ghExe), this.agentPythonDir()].filter((d): d is string => !!d);
     if (first.length) {
       // Windows keeps it as "Path": the same key, or the agent would get two.
       const key = Object.keys(process.env).find((k) => k.toUpperCase() === 'PATH') ?? 'PATH';
@@ -4920,6 +4922,27 @@ export class Daemon {
   private pinnedGhMemo?: string | null;
   private pinnedRustMemo?: { rustc: string; cargo: string } | null;
   private pinnedRustMissAt = 0;
+  private pinnedNodeMemo?: string | null;
+  private pinnedNodeMissAt = 0;
+  /**
+   * w7004: on Mac and Linux, the installer's pinned node (agentNode.ts pinnedPosixNode: scripts/worker/tools.sh puts it at
+   * <root>/daemon/node-<version>), which goes first on the agents' PATH and which the drift check reads; undefined (Windows,
+   * or none placed yet) keeps the computer's node, as before. A miss is looked at again a minute later (an update restarts the
+   * daemon before its tools step places it).
+   */
+  private pinnedNodeDecision(): string | undefined {
+    if (process.platform === 'win32') return undefined;
+    if (this.pinnedNodeMemo === undefined || (this.pinnedNodeMemo === null && performance.now() - this.pinnedNodeMissAt >= 60_000)) {
+      let why = 'not found';
+      const before = this.pinnedNodeMemo;
+      const found = pinnedPosixNode(this.cfg.root, { why: (w) => (why = w) });
+      this.pinnedNodeMemo = found ?? null;
+      this.pinnedNodeMissAt = performance.now();
+      if (found) log(`node: the agents' pinned node at ${found} (w7004)`);
+      else if (before === undefined) log(`node: the pinned node is not placed here yet (${why}); agents keep the node on PATH`);
+    }
+    return this.pinnedNodeMemo ?? undefined;
+  }
   private pinnedClaudeMemo?: string | null;
   private readonly pythonShimBins = new Set<string>();
   /**

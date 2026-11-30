@@ -96,14 +96,16 @@ export const STORE_ALIAS_ONLY = 'missing (only the Microsoft Store alias)';
  * trustedPython: its own pinned copy, else a python on a PATH with no worker-writable folder), and when there is none the
  * command is empty and its value says why: 'missing', or STORE_ALIAS_ONLY (w6899: LothLaptop's daemon had only that).
  */
-export function toolCommands(o: { root?: string; appDir?: string; claude?: string; agentPython?: string | null; rust?: { rustc: string; cargo: string } | null; platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; exists?: (p: string) => boolean }): Record<string, [string, string[]]> {
+export function toolCommands(o: { root?: string; appDir?: string; claude?: string; agentPython?: string | null; rust?: { rustc: string; cargo: string } | null; node?: string | null; platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; exists?: (p: string) => boolean }): Record<string, [string, string[]]> {
   const platform = o.platform ?? process.platform;
   const exists = o.exists ?? fs.existsSync;
   const nodeDir = agentNodePathDir(o.root, platform, exists);
   const rust = o.rust !== undefined ? (o.rust ?? undefined) : o.root || o.appDir ? pinnedRust(o.root, o.appDir ?? '', platform, { isFile: (p) => exists(p) }) : undefined;
   const gitDir = agentGitPathDir(o.root, platform, exists);
   return {
-    agentNode: [nodeDir && o.root ? agentNodeExe(o.root) : 'node', ['--version']],
+    // w7004: on Mac and Linux, the installer's pinned node once the daemon found it (o.node, its decision: the file, or null
+    // for none; pinnedPosixNode), the one it puts first on the agents' PATH; else PATH's, as before.
+    agentNode: [nodeDir && o.root ? agentNodeExe(o.root) : (platform !== 'win32' && o.node) || 'node', ['--version']],
     claude: [agentClaude(o.claude, platform), ['--version']],
     git: [gitDir && o.root ? path.join(agentGitDir(o.root), 'cmd', 'git.exe') : 'git', ['--version']],
     bash: [gitDir && o.root ? path.join(agentGitDir(o.root), 'bin', 'bash.exe') : 'bash', ['--version']],
@@ -237,7 +239,7 @@ export function resetHelperFlags(): void {
 }
 
 /** Runs each tool's --version (in parallel, 15 s each) and reads the daemon's feature keys and the install's helpers. */
-export async function probeBaseline(o: { run: ProbeRun; cfg: Record<string, unknown>; root?: string; appDir?: string; home?: string; claude?: string; agentPython?: string | null; rust?: { rustc: string; cargo: string } | null; platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; exists?: (p: string) => boolean; ps?: (script: string) => Promise<string>; helperWaitMs?: number; daemonExe?: string; helpers?: Record<string, string> }): Promise<MachineBaseline> {
+export async function probeBaseline(o: { run: ProbeRun; cfg: Record<string, unknown>; root?: string; appDir?: string; home?: string; claude?: string; agentPython?: string | null; rust?: { rustc: string; cargo: string } | null; node?: string | null; platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; exists?: (p: string) => boolean; ps?: (script: string) => Promise<string>; helperWaitMs?: number; daemonExe?: string; helpers?: Record<string, string> }): Promise<MachineBaseline> {
   const cmds = toolCommands(o);
   // w7093 review: `helpers`, a helper read already finished (the late one a hello went without), is taken as it is, not read again.
   const helpers = o.helpers ? Promise.resolve(o.helpers) : helperFlagsFor(() => installFlags(o.root, o.platform ?? process.platform, o.ps ?? localPs, o.env), o.helperWaitMs ?? 15_000);
