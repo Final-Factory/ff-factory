@@ -107,6 +107,8 @@ export interface StartIo {
   write(p: string, text: string): void;
   mkdir(p: string): void;
   rename(from: string, to: string): void;
+  /** Removes a leftover <file>.tmp after a failed write or rename; never throws. */
+  remove?(p: string): void;
   /** POSIX only: makes the file 0755. */
   chmod?(p: string): void;
   /** POSIX only: whether the file has its execute bit; a file with the right bytes but no bit gets chmod again. */
@@ -128,9 +130,14 @@ export function ensureStartFile(host: string, platform: PlacePlatform, io: Start
     const p = platform === 'win32' ? path.win32 : path.posix;
     io.mkdir(p.dirname(file));
     const tmp = `${file}.tmp`;
-    io.write(tmp, want);
-    if (platform !== 'win32') io.chmod?.(tmp);
-    io.rename(tmp, file);
+    try {
+      io.write(tmp, want);
+      if (platform !== 'win32') io.chmod?.(tmp);
+      io.rename(tmp, file);
+    } catch (e) {
+      io.remove?.(tmp);
+      throw e;
+    }
     return 'written';
   } catch (e) {
     return `failed: ${(e as Error).message}`;

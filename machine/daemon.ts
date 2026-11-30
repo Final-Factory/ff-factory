@@ -1615,13 +1615,14 @@ export class Daemon {
     // install owns, what its logon start entry runs (machine/runnerStart.ts). Reads the runner's entry, writes none; root.json
     // and daemon.json read at each look.
     const startRoot = real ? cfg.root : undefined;
-    // async: a synchronous realpath took 55.8 s on BEAST (w6486); <root>/daemon first (BEAST's junction), else the daemon's folder
+    // async: a synchronous realpath took 55.8 s on BEAST (w6486). The running daemon's own folder first (LothDesktop
+    // D:\work\ffw\daemon; BEAST C:\ffw-anchor\daemon, or F:\ffw\daemon through its junction), else <root>/daemon
     const daemonReal = async (root: string) => {
-      for (const p of [path.join(root, 'daemon'), appDirOfConfig(cfg)]) {
+      for (const p of [...(cfg.appDir ? [cfg.appDir] : []), path.join(root, 'daemon')]) {
         try {
           return await fs.promises.realpath(p);
         } catch {
-          // not there (LothDesktop's V:\ffw\daemon): the next
+          // not there: the next
         }
       }
       return undefined;
@@ -1649,6 +1650,7 @@ export class Daemon {
         write: (p, text) => fs.writeFileSync(p, text),
         mkdir: (p) => void fs.mkdirSync(p, { recursive: true }),
         rename: (a, b) => fs.renameSync(a, b),
+        remove: (p) => fs.rmSync(p, { force: true }),
         chmod: (p) => fs.chmodSync(p, 0o755),
         executable: (p) => (fs.statSync(p).mode & 0o111) !== 0,
       },

@@ -130,6 +130,10 @@ test('ensureStartFile: written once, same after, drift rewritten, atomic, chmod 
 test('ensureStartFile: a failing write is reported, never thrown', () => {
   const f = fakeIo({}, { write: () => { throw new Error('EACCES: denied'); } });
   assert.equal(ensureStartFile(LOTH, 'win32', f.io), 'failed: EACCES: denied');
+  const removed: string[] = [];
+  const r = fakeIo({}, { rename: () => { throw new Error('EBUSY'); }, remove: (p) => void removed.push(p) });
+  assert.equal(ensureStartFile(LOTH, 'win32', r.io), 'failed: EBUSY');
+  assert.deepEqual(removed, [`${FILE}.tmp`], 'the leftover .tmp is removed');
   const g = fakeIo({}, { read: () => { throw new Error('boom'); } });
   assert.equal(ensureStartFile(LOTH, 'win32', g.io), 'failed: boom');
 });
