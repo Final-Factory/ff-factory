@@ -61,6 +61,24 @@ export function startFileOf(host: string, platform: PlacePlatform): string {
 /** 120 tries of 5 s: the wait for the runner's start script, and the pointer's wait for the start file. */
 const TRIES = 120;
 
+/**
+ * w7269: the Windows start file's listener check, one PowerShell line inside cmd's double quotes (so no double quote and no
+ * percent sign in it): a Runner.Listener or Runner.Worker whose program is inside the runner folder (FFW_ROOT) means the
+ * runner already runs, so it is not started again (exit 1). Each decision is a line in start-runner.log beside the start
+ * file (FFW_LOG). A process whose path cannot be read (another user's, an elevated one) is not seen: the bias is to start.
+ */
+export const WIN_CHECK = [
+  'try {',
+  "$r = $env:FFW_ROOT.TrimEnd('\\') + '\\';",
+  '$p = @(Get-Process -Name Runner.Listener,Runner.Worker -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($r, [StringComparison]::OrdinalIgnoreCase) });',
+  "$t = [DateTime]::UtcNow.ToString('o');",
+  "if ($p.Count) { $l = $t + ' skip ' + $env:FFW_ROOT + ': its runner already runs (pid ' + (($p | ForEach-Object { $_.Id }) -join ', ') + '), not started again (w7269)'; $c = 1 }",
+  "else { $l = $t + ' start ' + $env:FFW_ROOT + ': no listener of it runs (w7269)'; $c = 0 };",
+  'try { Add-Content -LiteralPath $env:FFW_LOG -Value $l } catch { };',
+  'exit $c',
+  '} catch { exit 2 }',
+].join(' ');
+
 // The pause is a ping: the console-less start at logon has no stdin for the system's wait command, which fails there.
 const WIN_TEXT = [
   '@echo off',
@@ -79,6 +97,17 @@ const WIN_TEXT = [
   'goto wait',
   ':go',
   'set "tries="',
+  // w7269: never a second listener beside one that runs (it may be running a job). The check answers 1 only when one runs;
+  // any other answer (no PowerShell, an error) starts the runner, so the check can never keep a runner off.
+  'set "FFW_ROOT=%~1"',
+  'set "FFW_LOG=%~dp0start-runner.log"',
+  `powershell.exe -NoProfile -NonInteractive -Command "${WIN_CHECK}"`,
+  'set "ffw_check=%errorlevel%"',
+  'set "FFW_ROOT="',
+  'set "FFW_LOG="',
+  'if "%ffw_check%"=="1" exit /b 0',
+  'if not "%ffw_check%"=="0" >>"%~dp0start-runner.log" echo %date% %time% start %~1: the listener check answered %ffw_check%, so it starts anyway (w7269)',
+  'set "ffw_check="',
   'start "" /d "%~1" conhost.exe --headless cmd.exe /c "%~1\\run.cmd"',
   // start leaves the error level a failed ping set (a review measured 1 after a wait)
   'exit /b 0',
@@ -98,6 +127,13 @@ const POSIX_TEXT = [
   '  tries=$((tries + 1))',
   '  sleep 5',
   'done',
+  // w7269: never a second listener beside one that runs (it may be running a job); each decision a line in start-runner.log
+  'log="$(dirname "$0")/start-runner.log"',
+  'if pgrep -f "$1/bin/Runner[.](Listener|Worker)" >/dev/null 2>&1; then',
+  '  echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) skip $1: its runner already runs, not started again (w7269)" 2>/dev/null >>"$log"',
+  '  exit 0',
+  'fi',
+  'echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) start $1: no listener of it runs (w7269)" 2>/dev/null >>"$log"',
   'cd "$1" && exec "./$script"',
   '',
 ].join('\n');
