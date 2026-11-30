@@ -133,7 +133,7 @@ grant is named `... (inherited from the folder above, which icacls /reset keeps)
 inherited grants must be closed on the folder above (LothDesktop's `V:\ffw` passes down Authenticated Users Modify and a
 Low label the same way, w7140). No file yet (m5 and biscuit, w7141 and w7142): the daemon and an update check only a file
 they read, so nothing is held for writers and the repair does nothing; the check itself, asked about a missing file,
-answers `could not be read (ENOENT ...)`, so a file read and then gone by the check is held under enforce (w7145 P1;
+answers `could not be read (...)` (on macOS and Linux `ENOENT ...`, on Windows Get-Acl's `Cannot find path ...`), so a file read and then gone by the check is held under enforce (w7145 P1;
 tests "w7076 probes: ..."). On Linux the mode said is the file's real one even where an ACL
 makes its group bits the mask (biscuit's 666 file was said as 646 before, w7142).
 
@@ -154,9 +154,11 @@ acts only when `machineConfig` is enforce, the worker fence is on and the file r
   after its repair is held (daemon.json kept as it was). Its lines say both: the repair's line, then
   `... held for its writers, not acted on: ..., still after its repair`. A check that could not run is not repaired
   (there is nothing to go on) and holds. With the fence off the file is not acted on, so nothing is repaired.
-  - **The repair does not vouch for the content (review w7109 P2-1, open for lothsahn's call before any enforce).** The
-    update that repairs a file takes what it read before the repair, so values another account wrote while the file was
-    open are taken by that one update. The fence must be on, so that account is another local one, not a worker.
+  - **The repair does not vouch for the content (review w7109 P2-1; kept so by lothsahn's call, 2026-11-29: "you can
+    trust what was written on disk. We're not that paranoid").** The update that repairs a file takes what it read
+    before the repair, so values another account wrote while the file was open are taken by that one update. The fence
+    must be on, so that account is another local one, not a worker. From that update on, only the owner, administrators
+    and SYSTEM (root) can write the file.
   - **The repair runs before the prerequisites check (review w7109 P3-1).** A run the prerequisites then refuse has
     still tightened the file's permissions: the one change made before "nothing changes until they all pass", and it
     only takes write rights away.
