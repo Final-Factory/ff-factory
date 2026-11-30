@@ -25,6 +25,7 @@
 # enforce, repairs the file's permissions first and holds the file if others can still write it; warn is the way back;
 # --transcript-lock on|off (Linux, w5702) lets each locked worker write only its own conversation's transcript;
 # --store-lock off|warn|on (w5614) makes the main clone read-only to fenced workers once every sandbox is a slot repo;
+# --update-lock warn|enforce (w7121) sets the update lock's mode: enforce refuses an update while another live updater holds the daemon's lock; takes effect from the next update;
 # --shared-lock off|warn|on (w5615) clones the tool caches per slot and has the daemon install and launch players; on makes the shared ones read-only to workers;
 # --host-restage warn|on (w6305) has the daemon end an idle agent adopted across a sharedLock switch between turns (on) or only log it (warn);
 # --long-runs off|warn|on (w6367) sets the long-run route (machine/longRuns.ts) that starts a sanctioned long run (the nightly) outside its worker's agent host: on starts it, warn (the default) logs and refuses, off refuses;
@@ -80,6 +81,7 @@ while [ $# -gt 0 ]; do
     --worker-caps) case "${2:-}" in off|warn|enforce) WCAPS=$2 ;; *) echo "--worker-caps is off, warn or enforce, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --transcript-lock) case "${2:-}" in on|off) TLOCK=$2 ;; *) echo "--transcript-lock is on or off, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --store-lock) case "${2:-}" in off|warn|on) SLOCK=$2 ;; *) echo "--store-lock is off, warn or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
+    --update-lock) case "${2:-}" in warn|enforce) ULOCK=$2 ;; *) echo "--update-lock is warn or enforce, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --shared-lock) case "${2:-}" in off|warn|on) SHLOCK=$2 ;; *) echo "--shared-lock is off, warn or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --host-restage) case "${2:-}" in warn|on) HRESTAGE=$2 ;; *) echo "--host-restage is warn or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --long-runs) case "${2:-}" in off|warn|on) LRUNS=$2 ;; *) echo "--long-runs is off, warn or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
@@ -241,6 +243,7 @@ if [ "$UPDATE" = 1 ]; then
   [ -z "${WCAPS:-}" ] || UARGS+=(--worker-caps "$WCAPS")
   [ -z "${TLOCK:-}" ] || UARGS+=(--transcript-lock "$TLOCK")
   [ -z "${SLOCK:-}" ] || UARGS+=(--store-lock "$SLOCK")
+  [ -z "${ULOCK:-}" ] || UARGS+=(--update-lock "$ULOCK")
   [ -z "${SHLOCK:-}" ] || UARGS+=(--shared-lock "$SHLOCK")
   [ -z "${HRESTAGE:-}" ] || UARGS+=(--host-restage "$HRESTAGE")
   [ -z "${LRUNS:-}" ] || UARGS+=(--long-runs "$LRUNS")

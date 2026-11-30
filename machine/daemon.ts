@@ -423,6 +423,13 @@ export interface DaemonConfig {
    */
   storeLock?: 'off' | 'warn' | 'on';
   /**
+   * w7121: the mode every updater of this daemon takes its update lock in (scripts/worker/updateLock.ts): "warn" (the default
+   * when unset) waits up to 15 min for another live updater and then goes on; "enforce" refuses the update after that wait and
+   * changes nothing. Read by the updater, not the daemon, before it writes its own flags; set remotely by
+   * `ops_worker machine_update update_lock`.
+   */
+  updateLock?: 'warn' | 'enforce';
+  /**
    * w5615: the shared lock (machine/slotCaches.ts, docs/worker-root.md "Per-slot caches and the players broker"): "warn"
    * gives each sandbox its own clones of the tool caches, a determinism-audit folder of its own and the players broker, and
    * logs worker writes to the shared caches, players, seed and tools; "on" also makes those read-only to workers. Off when

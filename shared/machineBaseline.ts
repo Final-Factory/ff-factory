@@ -51,6 +51,7 @@ export const FEATURE_KEYS = [
   'runnerPlace',
   'pathFence',
   'storeLock',
+  'updateLock',
   'sharedLock',
   'hostRestage',
   'liveRunGuard',
