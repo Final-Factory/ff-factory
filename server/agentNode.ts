@@ -763,19 +763,36 @@ export function agentNodePathDir(root: string | undefined, platform: NodeJS.Plat
 /** w7004: the pinned node the Mac and Linux installer places (scripts/worker/tools.sh ff_node_dir): `<root>/daemon/node-<version>/bin/node`. */
 export const posixDaemonNodeExe = (root: string) => path.posix.join(root, 'daemon', DAEMON_NODE_FOLDER, 'bin', 'node');
 
+/** What a node's `--version` gave: its answer, undefined when it failed, or `timedOut` when it did not answer in 10 s. */
+export type NodeVersionAnswer = string | undefined | { timedOut: true };
+const runNodeVersion = (exe: string): NodeVersionAnswer => {
+  const r = spawnSync(exe, ['--version'], { encoding: 'utf8', timeout: 10_000 });
+  if ((r.error as NodeJS.ErrnoException | undefined)?.code === 'ETIMEDOUT') return { timedOut: true };
+  return r.status === 0 ? r.stdout.trim() : undefined;
+};
+
 /**
  * w7004: on Mac and Linux, the installer's pinned node for the agents' PATH and the drift check: its file, once it is there
  * and `--version` answers the pinned version (tools.sh checked its download's SHA-256 before it put it there), else
  * undefined and `why` says why: the agents keep the computer's node, as before. Windows has its own (agentNodePathDir).
+ * w7193: only where the daemon's configured folder (`appDir`, appDirOfConfig) is `<root>/daemon`, the folder tools.sh
+ * places it in: the worker fences give back reads under the configured folder only, and `<root>/daemon` is otherwise
+ * closed to them (READ_DENIED_IN_ROOT), so a node there on their PATH would not run. `why`'s second argument is true when
+ * the node did not answer in time (the daemon then waits longer before it asks again).
  */
-export function pinnedPosixNode(root: string | undefined, d: { platform?: NodeJS.Platform; exists?: (p: string) => boolean; version?: (exe: string) => string | undefined; why?: (w: string) => void } = {}): string | undefined {
+export function pinnedPosixNode(root: string | undefined, d: { platform?: NodeJS.Platform; appDir?: string; exists?: (p: string) => boolean; version?: (exe: string) => NodeVersionAnswer; why?: (w: string, timedOut?: boolean) => void } = {}): string | undefined {
   const platform = d.platform ?? process.platform;
   const why = d.why ?? (() => {});
   if (platform === 'win32') return void why('Windows has its own (tools\\node)');
   if (!root) return void why('no worker root');
   const exe = posixDaemonNodeExe(root);
+  const placedIn = path.posix.join(root, 'daemon');
+  if (d.appDir !== undefined && path.posix.resolve(d.appDir) !== path.posix.resolve(placedIn)) {
+    return void why(`the daemon's folder is ${d.appDir}, not ${placedIn} where tools.sh places it, so fenced workers could not read ${exe}`);
+  }
   if (!(d.exists ?? fs.existsSync)(exe)) return void why(`no file at ${exe}`);
-  const v = (d.version ?? ((e) => { const r = spawnSync(e, ['--version'], { encoding: 'utf8', timeout: 10_000 }); return r.status === 0 ? r.stdout.trim() : undefined; }))(exe);
+  const v = (d.version ?? runNodeVersion)(exe);
+  if (typeof v === 'object') return void why(`${exe} did not answer --version within 10 s`, true);
   if (v !== AGENT_NODE.version) return void why(v ? `${exe} answers ${v}, not the pinned ${AGENT_NODE.version}` : `${exe} did not run`);
   return exe;
 }

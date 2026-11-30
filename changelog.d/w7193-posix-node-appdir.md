@@ -1,0 +1,1 @@
+- On Mac and Linux, the agents' pinned node is used only where the daemon's configured folder is `<root>/daemon`, which fenced workers can read; a node that hangs on `--version` is asked again after 30 minutes, not every minute (w7193).
