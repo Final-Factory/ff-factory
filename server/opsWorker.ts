@@ -1194,9 +1194,9 @@ export class OpsWorker {
     if (o.runnerEnvHeal !== undefined && o.runnerEnvHeal !== 'off' && o.runnerEnvHeal !== 'warn' && o.runnerEnvHeal !== 'enforce') throw new Error('runner_env_heal: off, warn or enforce');
     // w6378: the live-run guard of a sandbox trim, release or delete (daemon.json `liveRunGuard`), every OS.
     if (o.liveRunGuard !== undefined && o.liveRunGuard !== 'off' && o.liveRunGuard !== 'warn') throw new Error('live_run_guard: off or warn');
-    // w6599, w7024: the worker read log (daemon.json `readLog`), Windows (ETW) and macOS (the root helper's Endpoint Security); Linux has no such source yet.
+    // w6599, w7024, w7025: the worker read log (daemon.json `readLog`): Windows (ETW), macOS (the root helper's Endpoint Security), Linux (the root unit's fanotify).
     if (o.readLog !== undefined && o.readLog !== 'off' && o.readLog !== 'warn') throw new Error('read_log: off or warn');
-    if (o.readLog !== undefined && m.platform !== 'win32' && m.platform !== 'darwin') throw new Error(`read_log: Windows and macOS only, and ${m.id} is neither`);
+    if (o.readLog !== undefined && m.platform !== 'win32' && m.platform !== 'darwin' && m.platform !== 'linux') throw new Error(`read_log: Windows, macOS and Linux only, and ${m.id} is none of them`);
     // w6665: the install's administrator helpers (firewall groups, player-slot file, portal ssh key), Windows only, with one prompt on the PC's desktop.
     // w5616: the per-slot write and signal fence (daemon.json `slotFence`), every OS can write it; its effect is macOS and Linux only.
     if (o.slotFence !== undefined && o.slotFence !== 'off' && o.slotFence !== 'warn' && o.slotFence !== 'on') throw new Error('slot_fence: off, warn or on');
