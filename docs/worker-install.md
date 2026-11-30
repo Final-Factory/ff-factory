@@ -1151,6 +1151,67 @@ Measured before the heal (registry read-backs, unelevated): BEAST (w6915), LothD
 all had the agent node's rule open to any address; lothsahn closed it to the tailnet on every worker on 2026-11-28
 ("Close it to tailscale on all workers now.  Do not wait").
 
+### The baseline runner (w7248)
+
+lothsahn: "Build a small root/SYSTEM baseline runner on every OS, installed once, that fetches ff-factory main itself and
+takes no input from workers." An update over the daemon's link runs unelevated (Windows: an InteractiveToken task; macOS:
+a gui LaunchAgent; Linux: `systemd-run --user`), so whatever it must do as an administrator asks a person: the UAC prompt
+of elevate.ts, or sudo at a terminal. The baseline runner is the way to stop asking: a program of the machine's own,
+SYSTEM's or root's, that makes those steps itself from ff-factory main. This PR ships it **warn only**: it fetches main and
+records what it would run and that an update would skip the prompt; it runs nothing elevated. Turning it on (enforce) is
+its own PR, on lothsahn's go.
+
+Where it is:
+
+| OS | Runner | Started by | Folder (only administrators or root write) |
+| --- | --- | --- | --- |
+| Windows | `runner-<sha12>.ps1` (scripts/worker/baselineRunner.ps1) | the SYSTEM task `FFFactoryBaseline`: 5 min after boot and every hour | `%ProgramData%\FFFactoryBaseline` (the machine's ProgramData from HKLM), with the read log's protected ACL: SYSTEM and Administrators full, Authenticated Users read |
+| Linux | `runner-<sha12>.sh` (scripts/worker/baselineRunner.sh) | `ffw-baseline.timer` → `ffw-baseline.service` (root, ProtectSystem=strict, writes only its folder) | `/usr/local/libexec/ffw-baseline` |
+| macOS | `runner-<sha12>.sh` | the LaunchDaemon `com.finalfactory.baseline` (RunAtLoad, every hour) | `/Library/Application Support/FFFactoryBaseline` |
+
+What it takes from a worker: nothing. No arguments (the task and units name a fixed file), no file a worker can write:
+
+- its folder is checked on every run: owned by root, SYSTEM or Administrators, not a link or junction, and (Windows) a
+  protected ACL granting nobody else more than read; the runner checks that its own file's SHA-256 starts with the 12
+  hex digits in its name, so a changed runner refuses to run;
+- `runner.conf` beside it holds the machine's name and the mode set at the machine (`mode=off|warn|enforce`; a new one is
+  `warn`, and the installer keeps what an administrator set);
+- the rest comes from GitHub over https only: main's commit (api.github.com, a 40-hex sha), `deploy/baseline-runner.conf`
+  at that commit (raw.githubusercontent.com; no file is off), and that commit's archive (codeload.github.com), taken only
+  when the pax header git archive writes names that same commit (lothsahn: "On main is enough"; no signature), extracted
+  into `<folder>/code/<sha>` as the runner's own files, nothing writable by others. Only the current and previous commit's
+  code are kept.
+
+It writes `status` (`at`, `os`, `machine`, `sha`, `local`, `repo`, `effective`, `result`, `would`) and `runner.log` (the
+last 400 to 800 lines) in its folder; both are readable by every account, so an unelevated update reads them.
+
+The mode it acts on is the lower of `runner.conf`'s and the repo's (`deploy/baseline-runner.conf`: `default <mode>` and
+`machine <machine id> <mode>` lines). `enforce` is not built: a runner given it acts as warn and says so.
+
+**The way back with nobody at the machine**: a commit to main setting the machine (or the default) to `off` or `warn`.
+Every runner reads the mode before it fetches any code, within the hour. Removing it: the uninstall's elevated step
+(Windows) or sudo step (Linux, macOS), or `worker.ts baseline-runner --remove --root <root>` at a terminal.
+
+How it goes in:
+
+- **Windows**: the installer's one administrator step (elevatedRun.ts, step `baseline-runner add <machine>`) on every
+  install and elevated update of the main instance, never on a second instance (`-FirewallSuffix`). It needs no prompt of
+  its own: it rides the prompt the update already has, and a link update with nothing else to do as an administrator does
+  not ask for it. A failure is a warning (`baseline-runner=failed`) and changes nothing else. root.json lists it
+  (`outside`, kind `baseline-runner`).
+- **Linux and macOS**: one sudo step (scripts/worker/baselineStep.sh, the runner on its stdin taken only with its
+  SHA-256) when the install or update runs at a terminal; an update over the daemon's link has no terminal, so it says the
+  command instead and changes nothing: once per machine, at a terminal,
+  `node scripts/worker/worker.ts baseline-runner --root <root>` (sudo asks for the password once). On Linux it goes in
+  with the main service (the read log's unit, w7025, is in the same run); on macOS with the main instance.
+
+Every update then says one line, `Baseline runner (w7248, warn only): ...`: installed or not (or an older runner), its
+last run's time, commit and result, and, when this update had administrator steps to do, that with enforce on the runner
+would make them itself as SYSTEM or root and this update would need no administrator prompt for them.
+
+What it does not change: macOS privacy (TCC) is not root's to grant. The read log's eslogger (w7024) still needs Full
+Disk Access granted once by a person at the Mac, runner or not.
+
 ### The agent node's firewall rule (w5581)
 
 The rule "Final Factory agent node" lets `<root>\tools\node\node.exe` accept inbound connections, any protocol and any

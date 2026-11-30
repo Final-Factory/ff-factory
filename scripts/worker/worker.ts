@@ -59,14 +59,15 @@ import { ensureDaemonPython } from '../../server/daemonPython.ts';
 import { ADMIN_PROBE_PS, aclArgs, adminFromProbe, authorizeIn, authorizedKeysFile, fetchPortalKey, hostnameFallback, keyBlob, parseKeyscan, registerSsh, revokeIn, tailnetNameOf, tailscaleCandidates } from './portalSsh.ts';
 import { isLink, removeLink } from '../../server/fsLink.ts';
 import { ELEVATE_PS, ELEVATE_STRICT_PS } from './elevate.ts';
-import { elevatedFromFile, runElevatedSteps, READ_LOG_FAILED_EXIT, READ_LOG_FAILED_LINE } from './elevatedRun.ts';
+import { elevatedFromFile, runElevatedSteps, BASELINE_FAILED_LINE, READ_LOG_FAILED_EXIT, READ_LOG_FAILED_LINE } from './elevatedRun.ts';
+import { BASELINE_TASK, LINUX_BASELINE_TIMER, MAC_BASELINE_LABEL, MACHINE_RE, baselineDir, baselineDirWin, baselineLine, baselineRunnerState, readBaselineStatus, runBaselineStep } from './baselineRunner.ts';
 import { elevatedPlan, readElevatedLogs, REFUSED_EXIT as ELEVATED_REFUSED, routeMode, sidFromWhoami } from './elevatedRoute.ts';
 import { clearHealRecord, clearHelperAsk, healNote, helperAskDecision, helperHealDecision, noteHealDeclined, noteHelperDeclined, readHelperAsks, warnHoldsFirewall } from './helperAsks.ts';
 import { LINUX_READ_LOG_HELPER_DIR, LINUX_READ_LOG_UNIT } from '../../machine/readLogNames.ts';
 import { readLogHelper, readLogUnitState, runReadLogUnit } from './readLogUnit.ts';
 import { MAC_READ_LOG_DIR, MAC_READ_LOG_LABEL, MAC_READ_LOG_PLIST, READ_LOG_TASK } from '../../machine/readLog.ts';
 import { MAC_FDA_NOTE, haveTty, macReadLogCommand, macReadLogThere, runMacReadLogStep } from './readLogDaemon.ts';
-import { elevatedTools, readLogTaskReadPs, readLogTaskVerdict, stepEnv, systemDirectory, type ReadLogVerdict } from './readLogTask.ts';
+import { READ_LOG_RESOLVE_PS, elevatedTools, readLogTaskReadPs, readLogTaskVerdict, stepEnv, systemDirectory, type ReadLogVerdict } from './readLogTask.ts';
 
 export const LAYOUT_VERSION = 1;
 export const DEFAULT_REPO = 'https://github.com/Final-Factory/FinalFactory.git';
@@ -127,7 +128,7 @@ export const anchorOf = (m: Pick<Manifest, 'devDrive'> | undefined) => (m?.devDr
 
 /** What the uninstall removes besides the root, recorded as the install makes it. */
 export interface OutsideItem {
-  kind: 'task' | 'launchagent' | 'systemd-unit' | 'firewall-group' | 'file' | 'authorized-key' | 'dev-drive' | 'read-log-task' | 'read-log-daemon' | 'read-log-unit';
+  kind: 'task' | 'launchagent' | 'systemd-unit' | 'firewall-group' | 'file' | 'authorized-key' | 'dev-drive' | 'read-log-task' | 'read-log-daemon' | 'read-log-unit' | 'baseline-runner';
   name: string;
   /** authorized-key: the key's base64 (the lines the uninstall removes). */
   note?: string;
@@ -1803,6 +1804,7 @@ export type { ElevatedStep } from './elevatedCheck.ts';
 function stepWhat(s: ElevatedStep, doing = false): string {
   if (s.kind === 'firewall') return doing ? 'Windows Firewall: making the rules' : 'the firewall rules';
   if (s.kind === 'read-log-task') return "the read log's elevated helper (the FFFactoryReadLog task)";
+  if (s.kind === 'baseline-runner') return `the baseline runner (the ${BASELINE_TASK} task, w7248, warn only)`;
   return doing ? "the portal's ssh key into administrators_authorized_keys" : "the portal's ssh key in administrators_authorized_keys";
 }
 
@@ -2251,6 +2253,17 @@ async function installLocked(o: InstallOptions, from = SRC, phase: 'all' | 'prep
   // and task names are fixed, so a second instance (a firewall suffix) leaves it to the main one. root.json lists it once made.
   const readLog = isWin && !o.firewallSuffix && !!f.probe.sid;
   if (readLog) steps.push({ kind: 'read-log-task', action: 'add', sid: f.probe.sid });
+  // w7248: the baseline runner (lothsahn: "a small root/SYSTEM baseline runner on every OS, installed once, that fetches
+  // ff-factory main itself and takes no input from workers"), warn only, in the same one prompt, on every Windows PC but a
+  // second instance. Never counted as drift: it never brings a prompt of its own. `baselineAsks`: what this run needs an
+  // administrator for, which the runner would make itself once enforce is on (the update's baseline line says so).
+  const baselineAsks = isWin && steps.length && !elevated() ? steps.map((s) => stepWhat(s)).join(' and ') : undefined;
+  const baseline = isWin && !o.firewallSuffix && MACHINE_RE.test(m.machineId);
+  if (baseline) steps.push({ kind: 'baseline-runner', action: 'add', machine: m.machineId });
+  const recordBaseline = () => {
+    noteOutside(m, { kind: 'baseline-runner', name: BASELINE_TASK, note: 'the baseline runner (w7248, warn only): a SYSTEM task running %ProgramData%\\FFFactoryBaseline\\runner-*.ps1 at boot and every hour (a folder only administrators can write); it fetches ff-factory main and records what it would run' });
+    writeManifest(l.root, m);
+  };
   const recordReadLog = () => {
     noteOutside(m, { kind: 'read-log-task', name: READ_LOG_TASK, note: "the read log's helper (w6599, warn only): a SYSTEM task running %ProgramData%\\FFFactoryReadLog\\bin\\ffreadlog-*.exe (the machine's ProgramData, never the environment's) for this account's daemon; that folder only administrators can write" });
     writeManifest(l.root, m);
@@ -2295,7 +2308,10 @@ async function installLocked(o: InstallOptions, from = SRC, phase: 'all' | 'prep
         if (existed) keyExisted = existed === 'true';
         // w7218: a read log helper that was not set up says so as failed (warn only: the other steps are done)
         if (new RegExp(`^${READ_LOG_FAILED_LINE}$`, 'm').test(text)) say("WARNING: the read log's elevated helper (the FFFactoryReadLog task) FAILED to set up (warn only; the reason is above). The next update asks again only when something new is off.");
-        say(text.replace(/^key-existed=.*\n?/m, '').replace(new RegExp(`^${READ_LOG_FAILED_LINE}\\n?`, 'm'), '').trim());
+        // w7248: the baseline runner, warn only: listed once set up; a failure is said and changes nothing else
+        if (baseline && new RegExp(`^${BASELINE_FAILED_LINE}$`, 'm').test(text)) say(`WARNING: the baseline runner (the ${BASELINE_TASK} task, w7248, warn only) FAILED to set up (the reason is above); the next elevated update tries again.`);
+        else if (baseline) recordBaseline();
+        say(text.replace(/^key-existed=.*\n?/m, '').replace(new RegExp(`^${READ_LOG_FAILED_LINE}\\n?`, 'm'), '').replace(new RegExp(`^${BASELINE_FAILED_LINE}\\n?`, 'm'), '').trim());
       } catch (e) {
         const why = (e as Error).message;
         if (readLog && readLogTaskThere().drift !== 'missing') recordReadLog();
@@ -2318,6 +2334,8 @@ async function installLocked(o: InstallOptions, from = SRC, phase: 'all' | 'prep
   }
   // w7025: Linux's read log takes a root unit (scripts/worker/readLogUnit.ts), added in this run's one sudo prompt
   if (isLinux && o.service === LABEL) await linuxReadLogUnit(l, m, o.service, !!o.update);
+  // w7248: where the baseline runner is and what it would have run (warn only)
+  if (isWin && !o.firewallSuffix) sayBaseline(baselineAsks);
   if (!('skip' in key) && keyExisted !== undefined) {
     const blob = keyBlob(key.line)!;
     if (!m.outside.some((x) => x.kind === 'authorized-key' && x.name.toLowerCase() === key.file.toLowerCase())) m.outside.push({ kind: 'authorized-key', name: key.file, note: blob, ...(keyExisted ? { existed: true } : {}) });
@@ -2335,6 +2353,11 @@ async function installLocked(o: InstallOptions, from = SRC, phase: 'all' | 'prep
   // w7024: the read log's root helper, the Mac's one administrator step (sudo), the same on every Mac. One per Mac (its label
   // and socket are fixed): a second instance or a test install leaves it to the main one.
   if (isMac && !o.firewallSuffix && !o.noCleanup) macReadLogStep(l, m);
+  // w7248: the baseline runner, root's, once per Linux PC or Mac (the main instance's), in its own sudo step at a terminal
+  if ((isLinux && o.service === LABEL) || (isMac && !o.firewallSuffix && !o.noCleanup)) {
+    await posixBaselineRunner(l, m, !!o.update);
+    sayBaseline(process.getuid?.() === 0 ? undefined : isMac ? "the read log's root helper" : "the read log's root unit");
+  }
 
   if (o.owner) await giveRoot(l, o.owner);
 
@@ -3476,6 +3499,55 @@ function macReadLogStep(l: Layout, m: Manifest): void {
 }
 
 /**
+ * w7248: the baseline runner on Linux and macOS: root's, put in once by sudo at a terminal (baselineStep.sh, the runner on
+ * its stdin, checked by its SHA-256); an update with no terminal (the daemon's link) says the command and changes nothing.
+ * Listed in root.json once it is current. Never throws: the install goes on without it.
+ */
+async function posixBaselineRunner(l: Layout, m: Manifest, update: boolean): Promise<void> {
+  if (!MACHINE_RE.test(m.machineId)) return say(`Baseline runner (w7248): not installed: the machine id ${m.machineId} is not a name it takes.`);
+  const dir = baselineDir(process.platform);
+  const record = () => {
+    noteOutside(m, { kind: 'baseline-runner', name: isMac ? MAC_BASELINE_LABEL : LINUX_BASELINE_TIMER, note: `the baseline runner (w7248, warn only): root runs ${dir}/runner-*.sh at boot and every hour (a folder only root writes); it fetches ff-factory main and records what it would run` });
+    writeManifest(l.root, m);
+  };
+  const state = baselineRunnerState(process.platform, dir);
+  if (state === 'current') return record();
+  const cmd = `"${process.execPath}" "${path.join(l.src, 'scripts', 'worker', 'worker.ts')}" baseline-runner --root "${l.root}"`;
+  if (process.getuid?.() !== 0 && !sudoAtTerminal()) return say(`Baseline runner (w7248, warn only) is ${state === 'missing' ? 'not installed' : "not this install's"}: this ${update ? 'update' : 'install'} has no terminal and runs no sudo. Once, at a terminal on this computer: ${cmd}`);
+  say('Baseline runner (w7248, warn only: root fetches ff-factory main every hour and records what it would run; nothing else changes), in one sudo prompt...');
+  let code = -1;
+  try {
+    code = await runBaselineStep('add', { machine: m.machineId });
+  } catch (e) {
+    say(`WARNING: the baseline runner's step: ${(e as Error).message}`);
+  }
+  if (code === 0 && baselineRunnerState(process.platform, dir) === 'current') return record();
+  say(`WARNING: the baseline runner was not installed (sudo exit ${code}); the ${update ? 'update' : 'install'} carries on without it. Run later: ${cmd}`);
+}
+
+/** w7248: the machine's ProgramData folder, read unelevated from HKLM by System32's PowerShell (READ_LOG_RESOLVE_PS). */
+function machineProgramDataHere(): string | undefined {
+  const sys = systemDirectory();
+  if (!sys) return undefined;
+  const r = spawnSync(elevatedTools(sys).powershell, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', READ_LOG_RESOLVE_PS], { encoding: 'utf8', windowsHide: true, timeout: 60_000, env: stepEnv(sys) });
+  return /^FFW-DIR (.+)$/m.exec(r.stdout ?? '')?.[1]?.trim();
+}
+
+/** w7248: the update's baseline runner line (warn only): where it is, what it last did, what it would have run. Never throws. */
+function sayBaseline(asks: string | undefined): void {
+  try {
+    let dir: string | undefined;
+    if (isWin) {
+      const pd = machineProgramDataHere();
+      dir = pd ? baselineDirWin(pd) : undefined;
+    } else dir = baselineDir(process.platform);
+    say(baselineLine(baselineRunnerState(process.platform, dir), readBaselineStatus(dir), asks));
+  } catch (e) {
+    say(`Baseline runner (w7248, warn only): could not be read (${(e as Error).message}).`);
+  }
+}
+
+/**
  * w7025: whether this run can ask for sudo: a terminal of its own (install.sh runs node with no stdin, so the controlling
  * terminal is what sudo would prompt on) and not a worker's shell (an agent elevates nothing). The daemon's link and an ssh
  * update without -t have none.
@@ -4054,6 +4126,7 @@ export async function uninstall(o: UninstallOptions): Promise<void> {
     steps.push({ kind: 'dev-drive', args: devDrivePsArgs(['-Action', 'remove', '-Root', hostDirOf(m.devDrive, l.root)]) });
   }
   if (isWin && m.outside.some((x) => x.kind === 'read-log-task')) steps.push({ kind: 'read-log-task', action: 'remove' });
+  if (isWin && m.outside.some((x) => x.kind === 'baseline-runner')) steps.push({ kind: 'baseline-runner', action: 'remove' });
   const stepsRun = await uninstallElevated(steps, l.root);
   if (stepsRun.text) say(stepsRun.text);
   // w7025: the read log's root unit, in the uninstall's one sudo prompt (at a terminal; without one, the command to run)
@@ -4061,6 +4134,12 @@ export async function uninstall(o: UninstallOptions): Promise<void> {
     const code = sudoAtTerminal() ? await runReadLogUnit('remove') : -1;
     if (code === 0) say(`Removed ${LINUX_READ_LOG_UNIT} and ${LINUX_READ_LOG_HELPER_DIR}.`);
     else say(`WARNING: ${LINUX_READ_LOG_UNIT} was not removed (${code < 0 ? 'no terminal for sudo' : `sudo exit ${code}`}): with nobody's workers left it watches nothing; remove it with: sudo systemctl disable --now ${LINUX_READ_LOG_UNIT} && sudo rm -f /etc/systemd/system/${LINUX_READ_LOG_UNIT} && sudo rm -rf ${LINUX_READ_LOG_HELPER_DIR} && sudo systemctl daemon-reload`);
+  }
+  // w7248: the baseline runner, in its own sudo step at a terminal (without one, the command to run)
+  if (!isWin && m.outside.some((x) => x.kind === 'baseline-runner')) {
+    const code = process.getuid?.() === 0 || sudoAtTerminal() ? await runBaselineStep('remove') : -1;
+    if (code === 0) say('Removed the baseline runner.');
+    else say(`WARNING: the baseline runner was not removed (${code < 0 ? 'no terminal for sudo' : `sudo exit ${code}`}); remove it with: "${process.execPath}" "${path.join(l.src, 'scripts', 'worker', 'worker.ts')}" baseline-runner --remove --root "${l.root}"`);
   }
   if (isMac && m.outside.some((x) => x.kind === 'read-log-daemon')) {
     const why = haveTty() ? runMacReadLogStep('remove', m.service) : 'no terminal for sudo';
@@ -4278,7 +4357,7 @@ async function readCredential(): Promise<string> {
   return Buffer.concat(chunks).toString('utf8').split(/\r?\n/)[0].trim();
 }
 
-const USAGE = `node scripts/worker/worker.ts <install|update|reinstall|uninstall|check|tools|read-log-helper> --root <folder> [options]
+const USAGE = `node scripts/worker/worker.ts <install|update|reinstall|uninstall|check|tools|read-log-helper|baseline-runner> --root <folder> [options]
   install   --portal-url <url> --credential-stdin [--max-sandboxes 3] [--max-agents-per-sandbox 2] [--max-unity 2]
             [--repo-url ${DEFAULT_REPO}] [--service <task or label>] [--no-firewall] [--no-cleanup] [--absolute-worktrees] [--unity-slots-dir <dir> (a test install)]
             [--instance <name> [--claude-config-dir <dir>] (a second instance's daemon beside the main one: docs/instances.md)]
@@ -4390,6 +4469,8 @@ const USAGE = `node scripts/worker/worker.ts <install|update|reinstall|uninstall
              --anchor, --owner and the Dev Drive flags are Windows only)
   uninstall [--yes] [--force] [--keep-registration]
   check     [--service <task or label>] (lists what of the install exists on this computer)
+  baseline-runner [--remove] (w7248, Linux and macOS: puts in the baseline runner, root's, as the install's sudo step does;
+            sudo asks for this computer's password; --remove takes it away)
   read-log-helper [--remove] (w7024, macOS: builds and registers the read log's root helper, the LaunchDaemon ${MAC_READ_LOG_LABEL},
             as the install's administrator step does; sudo asks for this Mac's password; --remove takes it away)
   tools     [--owner <user> (Windows, elevated: default the user the daemon's task runs as)]
@@ -4621,6 +4702,24 @@ export async function main(argv = process.argv.slice(2)) {
   } else if (cmd === 'tools') {
     if (!opts.root) throw new Error(USAGE);
     process.exitCode = await tools(opts.root, opts.owner);
+  } else if (cmd === 'baseline-runner') {
+    // w7248: the baseline runner alone on Linux or macOS: what the install's sudo step does, run by a person at a terminal
+    // when an update could not ask for the password. --remove takes it away. Windows: the install's administrator step.
+    if (isWin) throw new Error("baseline-runner: Linux and macOS only (Windows: the FFFactoryBaseline task, made by the install's administrator step)");
+    if (!opts.root) throw new Error(USAGE);
+    const root = path.resolve(opts.root);
+    const m = readManifest(root);
+    const remove = flags.has('remove');
+    if (!m && !remove) throw new Error(`${root} holds no worker install (no root.json)`);
+    if (m && !remove && !MACHINE_RE.test(m.machineId)) throw new Error(`the machine id ${m.machineId} is not a name the baseline runner takes`);
+    const code = await runBaselineStep(remove ? 'remove' : 'add', m && !remove ? { machine: m.machineId } : {});
+    if (code !== 0) throw new Error(`the baseline runner's step: sudo exit ${code}`);
+    const dir = baselineDir(process.platform);
+    if (m && remove) m.outside = m.outside.filter((x) => x.kind !== 'baseline-runner');
+    else if (m && baselineRunnerState(process.platform, dir) === 'current') noteOutside(m, { kind: 'baseline-runner', name: isMac ? MAC_BASELINE_LABEL : LINUX_BASELINE_TIMER, note: `the baseline runner (w7248, warn only): root runs ${dir}/runner-*.sh at boot and every hour (a folder only root writes); it fetches ff-factory main and records what it would run` });
+    else if (m) throw new Error('the baseline runner is not there after the step');
+    if (m) writeManifest(root, m);
+    say(remove ? 'Removed the baseline runner.' : 'The baseline runner is in (warn only): it runs as root at boot and every hour.');
   } else if (cmd === 'read-log-helper') {
     // w7024: the Mac's read-log helper alone (install_helpers' equivalent): what the install's administrator step does, run
     // by the person in Terminal when the install or an update could not ask for the password. --remove takes it away.
