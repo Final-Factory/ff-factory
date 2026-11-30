@@ -16,6 +16,7 @@ import { checkMode, checkSteps, readStepsFile, stepsFromBytes, type CheckMode, t
 import { aclArgs, authorizeIn, authorizedKeysFile, revokeIn } from './portalSsh.ts';
 import { csHelper } from '../../machine/csHelper.ts';
 import { elevatedTools, installReadLogTask, removeReadLogTask, stepEnv, systemDirectory, systemRun } from './readLogTask.ts';
+import { installBaselineRunner, removeBaselineRunner } from './baselineRunner.ts';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
@@ -64,7 +65,7 @@ export const READ_LOG_FAILED_EXIT = 4;
 export const READ_LOG_FAILED_LINE = 'read-log-task=failed';
 
 /** Each step in order, its words appended to `log`. Returns an exit code: 0, READ_LOG_FAILED_EXIT, or 1 when a step failed. */
-export async function runElevatedSteps(steps: ElevatedStep[], log: string, o: { root?: string; check?: CheckMode; warnings?: string[]; readLog?: typeof readLogStep } = {}): Promise<number> {
+export async function runElevatedSteps(steps: ElevatedStep[], log: string, o: { root?: string; check?: CheckMode; warnings?: string[]; readLog?: typeof readLogStep; baseline?: typeof baselineStep } = {}): Promise<number> {
   const note = (line: string) => fs.appendFileSync(log, `${line}\n`);
   let readLogFailed = false;
   try {
@@ -90,6 +91,8 @@ export async function runElevatedSteps(steps: ElevatedStep[], log: string, o: { 
         if (r.code !== 0) throw new Error(`devdrive.ps1 exited ${r.code}: ${((r.stdout.split('\n').find((x) => x.startsWith('FAILED:')) ?? r.stderr) || r.stdout).trim().slice(-500)}`);
       } else if (s.kind === 'read-log-task') {
         if (!(await (o.readLog ?? readLogStep)(s, note)).ok) readLogFailed = true;
+      } else if (s.kind === 'baseline-runner') {
+        if (!(await (o.baseline ?? baselineStep)(s, note)).ok) note(BASELINE_FAILED_LINE);
       } else {
         note(`The portal's ssh key: removed ${revokeIn(s.file, s.blob)} line(s) from ${s.file}.`);
       }
@@ -133,6 +136,34 @@ export async function readLogStep(s: Extract<ElevatedStep, { kind: 'read-log-tas
   } catch (e) {
     const why = (e as Error).message;
     note(`WARNING: the read log's elevated helper (w6599) was not set up: ${why}. The read log stays warn only; the daemon tries its own helper, and the next install or elevated update tries this again.`);
+    return { ok: false, why };
+  }
+}
+
+/** w7248: the line the log carries when the baseline runner (warn only) was not set up; the other steps still count done. */
+export const BASELINE_FAILED_LINE = 'baseline-runner=failed';
+
+/**
+ * w7248: the baseline runner's SYSTEM task (baselineRunner.ts), warn only, so never fatal: a step that fails says so and the
+ * install or update carries on; the next elevated update tries again. PowerShell and schtasks by their System32 paths with
+ * stepEnv's environment, as the read log's step (w7044, w7075). The runner is the one beside this file: in the protected
+ * copy (w7036), the checked copy. `d` is for tests.
+ */
+export async function baselineStep(s: Extract<ElevatedStep, { kind: 'baseline-runner' }>, note: (line: string) => void, d: { here?: string; sys?: string; spawnRun?: typeof run; dir?: string } = {}): Promise<{ ok: boolean; why: string }> {
+  const here = d.here ?? HERE;
+  const spawnRun = d.spawnRun ?? run;
+  try {
+    const sys = d.sys ?? systemDirectory();
+    if (!sys) throw new Error('could not find the System32 folder Windows loaded kernel32.dll from');
+    const tools = elevatedTools(sys);
+    const env = stepEnv(sys);
+    const exec = systemRun(sys, (cmd, args) => spawnRun(cmd, args, 300_000, env));
+    const lines = s.action === 'add' ? await installBaselineRunner({ machine: s.machine!, powershell: tools.powershell, run: exec, source: path.join(here, 'baselineRunner.ps1'), ...(d.dir ? { dir: d.dir } : {}) }) : await removeBaselineRunner({ run: exec, ...(d.dir ? { dir: d.dir } : {}) });
+    for (const x of lines) note(x);
+    return { ok: true, why: '' };
+  } catch (e) {
+    const why = (e as Error).message;
+    note(`WARNING: the baseline runner (w7248, warn only) was not set up: ${why}. Nothing else changes; the next install or elevated update tries this again.`);
     return { ok: false, why };
   }
 }
