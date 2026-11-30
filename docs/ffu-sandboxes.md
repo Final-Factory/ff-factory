@@ -134,6 +134,13 @@ A slot is free when (`machine/ffuSlots.ts` `slotFree`):
   `FFU_SLOT_WAIT_GRACE_MS` (30 min), or
 - the slot went unused for `FFU_SLOT_IDLE_MS` (2 h), whatever its holder does.
 
+**The holder is the session, not its process** (w7295). A holder that does not run now but that a request still waits for
+(`resumable`) while that request is open and not waiting (Working: stopped on a wake_me check-in, or between its process's
+stop and start on an FF Factory update) keeps its slot however long the stop, dirty or clean; the grace and idle limits
+above do not apply to it. On biscuit, 2026-11-30, the daemon's sweep freed w7254's session dfb35944 from slot3 during its
+90 min check-in; it resumed on the new code, wrote its docs in the released checkout, the hook refused its commit, and its
+own `take` saved them onto `rescue/ffu-slot/slot3-dfb35944-20dbcdf2` and reset the tree to origin/main.
+
 If the facts file is older than 15 minutes, every other holder counts as running.
 
 "Unused" is the newest of the slot's last `take`, its checkout's git files (the index, which `git status` refreshes, HEAD
@@ -169,7 +176,9 @@ the next take's reset would drop that work with nothing to rescue (w6495's revie
 
 A slot a sweep freed remembers its holder (`freedFrom` in slots.json). If that holder resumes (after waiting on CI, say)
 and writes in its old checkout, the slot's verdict becomes "released; ... saved on a rescue branch first", and the next take
-saves that work under the holder's name (and tells it) before it resets the checkout (w6510's review of #1500).
+saves that work under the holder's name (and tells it) before it resets the checkout (w6510's review of #1500). If the holder
+itself takes again first (its branch, or no branch), it gets the slot back as it left it, changes in place, with no reset
+and no rescue (w7295).
 
 The portal sets it, so turning it back off needs nobody at the machine. `ffu-slot sweep` no longer needs FF_SESSION_ID
 (the daemon's sweep has none; it holds no slot, so every holder is another's).
@@ -177,7 +186,10 @@ The portal sets it, so turning it back off needs nobody at the machine. `ffu-slo
 **Its holder's work is saved first, never dropped** (`rescueWork`). Before a taken slot's checkout is reset, its
 uncommitted changes are committed and its tip is kept as branch `rescue/ffu-slot/<slot>-<holder>-<sha8>` in the shared
 clone (a local branch, which `fetch --prune` never drops), then pushed to origin (ffu's CI runs on pushes to `main` and
-tags only, so the push starts nothing). If the commit fails, the take fails and the checkout stays as it was.
+tags only, so the push starts nothing). If the commit fails, the take fails and the checkout stays as it was. A take
+never resets or cleans a checkout that still holds uncommitted or untracked changes (w7295): changes in a slot someone
+released (and wrote in after) are saved the same way, as `rescue/ffu-slot/<slot>-released-<sha8>`, and `prepare` itself
+refuses the reset while `git status` shows any change or cannot be read.
 
 The rescue's git and the take's reset, clean and checkout run pinned to the slot's own folders (w7089,
 `server/checkoutPin.ts`, shared with saveWork): `GIT_WORK_TREE` always, and `GIT_DIR`/`GIT_COMMON_DIR` when the slot's `.git`

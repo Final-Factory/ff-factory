@@ -1032,3 +1032,87 @@ test('w6803: rescueIdentity takes the run\'s own noreply identity (a worker\'s t
   assert.deepEqual(rescueIdentity({}), { ...RESCUE_GIT_IDENTITY }, "the daemon's sweep: no identity of its own");
   assert.match(RESCUE_GIT_IDENTITY.email, /@users\.noreply\.github\.com$/);
 });
+
+// ---- w7295: the holder is the session, not its process; a take never resets a dirty tree
+
+test("w7295: a holder stopped on a check-in (or restarting on an FF Factory update) with its request open keeps its slot, dirty or clean, however long the stop; it resumes with its changes in place", (t) => {
+  const { root, remote } = world(t);
+  const OLD = NOW - 255 * 60_000;
+  // biscuit, 2026-11-30: dfb35944 (w7254) held slot3 and stopped on a 90 min wake_me; its request stayed open (Working)
+  assert.equal(takeSlot(at(root, 'aaaa1111', OLD, { max: 2 }), { branch: 'feat', remote }), 'slot1');
+  fs.writeFileSync(path.join(slotCheckout(root, 'slot1'), 'notes.md'), '# not committed\n');
+  age(root, 'slot1', OLD);
+  const owners = { aaaa1111: own('active'), bbbb2222: own('active') };
+  const sweeper = at(root, '', NOW, { live: ['bbbb2222'], owners, max: 2 });
+  Object.assign(sweeper.facts!, { resumable: ['aaaa1111'] });
+  assert.deepEqual(sweepSlots(sweeper), [], "the daemon's sweep leaves it: before w7295 it freed it (stopped, unused 255 min)");
+  const report = slotsReport(sweeper);
+  assert.deepEqual(report.slots.map((s) => [s.id, s.free, s.stale]), [['slot1', false, false]], JSON.stringify(report.slots.map((s) => s.why)));
+  assert.match(report.slots[0].why ?? '', /held by aaaa1111, stopped until its check-in or restart with its request open/);
+  const other = at(root, 'bbbb2222', NOW, { live: ['bbbb2222'], owners, max: 1 });
+  Object.assign(other.facts!, { resumable: ['aaaa1111'] });
+  assert.throws(() => takeSlot(other, { branch: 'feat', remote }), /all 1 ffu slots are held .*stopped until its check-in or restart/, "and another worker's take leaves it too");
+  assert.deepEqual(readSlotState(root).slots.map((s) => s.holder), ['aaaa1111']);
+  // it resumes (live again) on the new code and takes its branch again: the same checkout, the change still there
+  const back = at(root, 'aaaa1111', NOW + 60_000, { live: ['aaaa1111', 'bbbb2222'], owners, max: 2 });
+  assert.equal(takeSlot(back, { branch: 'feat', remote }), 'slot1');
+  assert.equal(fs.readFileSync(path.join(slotCheckout(root, 'slot1'), 'notes.md'), 'utf8'), '# not committed\n');
+  assert.deepEqual(readSlotState(root).rescues ?? [], []);
+  // a waiting holder (blocked on CI or a person) still gives a slot up past the grace, its work rescued (w5885, unchanged)
+  const waiting = at(root, '', NOW, { live: ['bbbb2222'], owners: { aaaa1111: own('blocked'), bbbb2222: own('active') }, max: 2 });
+  Object.assign(waiting.facts!, { resumable: ['aaaa1111'] });
+  age(root, 'slot1', OLD);
+  assert.deepEqual(sweepSlots(waiting), ['slot1']);
+  assert.equal(readSlotState(root).rescues?.[0]?.holder, 'aaaa1111');
+});
+
+test('w7295: the session a sweep freed gets its slot back as it left it, with what it wrote there since; never reset onto a rescue branch', (t) => {
+  const { root, remote } = world(t);
+  const OLD = NOW - 255 * 60_000;
+  assert.equal(takeSlot(at(root, 'aaaa1111', OLD, { max: 2 }), { branch: 'feat', remote }), 'slot1');
+  age(root, 'slot1', OLD);
+  const owners = { aaaa1111: own('blocked'), bbbb2222: own('active') };
+  const sweeper = at(root, '', NOW, { live: ['bbbb2222'], owners, max: 2 });
+  Object.assign(sweeper.facts!, { resumable: ['aaaa1111'] });
+  assert.deepEqual(sweepSlots(sweeper), ['slot1'], 'a waiting holder past the grace, its work pushed');
+  // w7254 resumed and wrote its docs in the released checkout; the hook refused its commit, and it took its branch again
+  const wt = slotCheckout(root, 'slot1');
+  fs.mkdirSync(path.join(wt, 'docs'));
+  fs.writeFileSync(path.join(wt, 'docs', 'G6i.md'), '# measured\n');
+  fs.appendFileSync(path.join(wt, 'Cargo.toml'), '# edited\n');
+  const a = at(root, 'aaaa1111', NOW + 60_000, { live: ['aaaa1111', 'bbbb2222'], owners: { aaaa1111: own('active'), bbbb2222: own('active') }, max: 2 });
+  assert.equal(takeSlot(a, { branch: 'feat', remote }), 'slot1');
+  assert.match(a.said.join(''), /gave you back slot1 on feat, which a sweep freed while you were stopped; its checkout is as you left it/);
+  assert.equal(fs.readFileSync(path.join(wt, 'docs', 'G6i.md'), 'utf8'), '# measured\n', 'the untracked file stays');
+  assert.match(fs.readFileSync(path.join(wt, 'Cargo.toml'), 'utf8'), /# edited/, 'and the uncommitted edit');
+  assert.equal(git(['rev-parse', '--abbrev-ref', 'HEAD'], wt), 'feat');
+  assert.deepEqual(readSlotState(root).rescues ?? [], [], 'nothing moved to a rescue branch');
+  const s = readSlotState(root).slots[0];
+  assert.ok(s.holder === 'aaaa1111' && s.freedFrom === undefined, JSON.stringify(s));
+});
+
+test('w7295: a take never resets a dirty released checkout: its changes become a WIP commit on a pushed rescue branch, and when that commit fails the take is refused with the tree as it was', (t) => {
+  const { root, remote } = world(t);
+  const owners = { aaaa1111: own('active'), bbbb2222: own('active') };
+  assert.equal(takeSlot(at(root, 'aaaa1111', NOW, { max: 1 }), { branch: 'feat', remote }), 'slot1');
+  assert.deepEqual(releaseSlot(at(root, 'aaaa1111', NOW, { max: 1 })), ['slot1']);
+  // written after the release (a process that went on in its old cd): before w7295 the next take's reset and clean deleted it
+  const wt = slotCheckout(root, 'slot1');
+  fs.writeFileSync(path.join(wt, 'late.rs'), '// after the release\n');
+  // the WIP commit fails: the take is refused, the file and the slot's state stay
+  const refused = at(root, 'bbbb2222', NOW, { live: ['bbbb2222'], owners, max: 1 });
+  const real = refused.git;
+  refused.git = (args, cwd, env) => (args.includes('commit') ? { code: 1, out: '', err: 'fatal: unable to write new index file' } : real(args, cwd, env));
+  assert.throws(() => takeSlot(refused, { remote }), /git commit/);
+  assert.equal(fs.readFileSync(path.join(wt, 'late.rs'), 'utf8'), '// after the release\n', 'refused: the checkout is untouched');
+  assert.equal(readSlotState(root).slots[0].holder, undefined);
+  // the commit works: saved first, then reset for the new holder
+  const b = at(root, 'bbbb2222', NOW, { live: ['bbbb2222'], owners, max: 1 });
+  assert.equal(takeSlot(b, { remote }), 'slot1');
+  const r = readSlotState(root).rescues ?? [];
+  assert.equal(r.length, 1, JSON.stringify(r));
+  assert.ok(r[0].pushed && r[0].from === 'feat', JSON.stringify(r[0]));
+  assert.equal(git(['show', `${r[0].branch}:late.rs`], remote), '// after the release');
+  assert.match(b.said.join(''), /saved released's work in slot1 \([0-9a-f]{8}\) on branch rescue\/ffu-slot\/slot1-released-/);
+  assert.ok(!fs.existsSync(path.join(wt, 'late.rs')), 'reset only once saved');
+});

@@ -442,6 +442,19 @@ export function checkoutWork(d: FfuSlotDeps, id: string): string | undefined {
 }
 
 /**
+ * w7295: why a slot's checkout holds changes a reset or a clean would lose (uncommitted or untracked files), or why its status
+ * cannot be read; undefined when it holds none (or has no checkout yet). Commits are not counted: a reset keeps them in the reflog
+ * and on the branch, and rescueWork keeps a tip no branch of origin has.
+ */
+export function uncommitted(d: FfuSlotDeps, id: string): string | undefined {
+  const wt = slotCheckout(d.root, id);
+  if (!fs.existsSync(path.join(wt, '.git'))) return undefined;
+  const st = d.git(['--no-optional-locks', 'status', '--porcelain', '--untracked-files=normal'], wt, readPinEnv({ dir: wt, commonDir: repoDir(d.root) }));
+  if (st.code !== 0) return `its checkout cannot be read (git status: ${st.err.trim().slice(0, 160)})`;
+  return st.out.trim() ? `its checkout has ${st.out.trim().split('\n').length} uncommitted change(s)` : undefined;
+}
+
+/**
  * When the slot was last used (ms): the newest of its take, its checkout's git files (the index git status refreshes, HEAD,
  * the reflog) and its target's profile folders (cargo adds files there on a build). A proxy: an edit no command has looked
  * at yet does not count, so the limits above are long.
@@ -500,6 +513,11 @@ export function slotFree(d: FfuSlotDeps, s: FfuSlot): { free: boolean; why: stri
   const work = checkoutWork(d, s.id);
   const free = (why: string) => (work ? { free: true, why: `${why}; ${work}, saved on a rescue branch first`, rescue: work } : { free: true, why: `${why}, and its work is pushed` });
   if (state === 'finished') return free(`held by ${s.holder}, which is on no open request`);
+  // w7295: the holder is the session, not its process. One stopped on a wake_me check-in, or between its process's stop and
+  // start on an FF Factory update, is resumable with its request open (Working, as the portal said): it keeps its slot however long the stop. On
+  // biscuit (2026-11-30) the daemon's sweep freed w7254's dfb35944 from slot3 during a 90 min check-in, and the take it made on
+  // resuming reset the docs it had written there since. A waiting holder (blocked, a question, queued) keeps the grace below.
+  if (!live && state === 'working' && f.resumable?.includes(s.holder)) return { free: false, why: `held by ${s.holder}, stopped until its check-in or restart with its request open, used ${mins(idle)} ago` };
   if (!live && !work) return { free: true, why: `held by ${s.holder}, which no longer runs, and its work is pushed` };
   if ((!live || state === 'waiting') && idle > FFU_SLOT_WAIT_GRACE_MS) return free(`held by ${s.holder}, ${live ? 'which waits' : 'which no longer runs'}, unused for ${mins(idle)}`);
   if (idle > FFU_SLOT_IDLE_MS) return free(`held by ${s.holder}, unused for ${mins(idle)}`);
@@ -767,6 +785,10 @@ function prepare(d: FfuSlotDeps, id: string, branch: string | undefined, base: s
   } else {
     // w7089: a reset and a clean in a work tree the checkout's config names would overwrite and delete files there.
     const old = readPinEnv({ dir: wt, commonDir: repo });
+    // w7295: never reset or clean a tree that holds uncommitted or untracked changes: takeSlot saves them first (keepDirtyWork),
+    // and anything still there (or a status that cannot be read) refuses the take with the checkout as it was.
+    const dirty = uncommitted(d, id);
+    if (dirty) throw new Error(`${id}: refused to reset its checkout: ${dirty}, not saved. Commit it there (git add -A && git commit -m WIP), then take again`);
     must(d.git(['reset', '--hard', '--quiet'], wt, old), 'git reset');
     must(d.git(['clean', '-fdq'], wt, old), 'git clean');
   }
@@ -839,7 +861,11 @@ export function takeSlot(d: FfuSlotDeps, o: TakeOptions = {}): string {
     // switches, as before.
     const held = heldSlots(st, d.session);
     const mine = o.branch ? held.find((s) => s.branch === o.branch) : held[0];
-    let pick = mine;
+    // w7295: a slot a sweep freed from this session and nobody took since is given back as it was left, with the changes written
+    // there since (w7254 wrote its docs into slot3 after a sweep freed it, and its own take reset them onto a rescue branch).
+    const back = mine || held.length >= FFU_SLOTS_PER_WORKER ? undefined : st.slots.find((s) => !s.holder && s.freedFrom === d.session && (!o.branch || s.branch === o.branch));
+    if (back) d.say(`ffu-slot: gave you back ${back.id}${back.branch ? ` on ${back.branch}` : ''}, which a sweep freed while you were stopped; its checkout is as you left it\n`);
+    let pick = mine ?? back;
     if (!pick) {
       const verdict = new Map(st.slots.map((s) => [s, slotFree(d, s)]));
       const free = held.length < FFU_SLOTS_PER_WORKER ? st.slots.filter((s) => s.holder !== d.session && verdict.get(s)?.free) : [];
@@ -885,11 +911,15 @@ export function takeSlot(d: FfuSlotDeps, o: TakeOptions = {}): string {
       d.say(`ffu-slot: made ${pick.id}: its first build is cold\n`);
     }
     // Your own slot keeps its checkout as you left it, unless you ask for another branch.
-    if (pick.holder !== d.session || (o.branch && o.branch !== pick.branch) || !fs.existsSync(path.join(slotCheckout(d.root, pick.id), '.git'))) {
-      if (pick.holder === d.session) {
+    const yours = pick.holder === d.session || pick === back;
+    if (!yours || (o.branch && o.branch !== pick.branch) || !fs.existsSync(path.join(slotCheckout(d.root, pick.id), '.git'))) {
+      if (yours) {
         const work = checkoutWork(d, pick.id);
         if (work) throw new Error(`${pick.id}: ${work}: commit and push it before switching the slot to ${o.branch}`);
       }
+      // w7295: changes still in another's (or a released) checkout are kept as a WIP commit on a rescue branch before the reset;
+      // when that cannot be done, rescueWork throws and the take is refused with the checkout untouched.
+      if (uncommitted(d, pick.id)) (st.rescues ??= []).push(rescueWork(d, pick.holder || pick.freedFrom ? pick : { ...pick, freedFrom: 'released' }));
       prepare(d, pick.id, o.branch, base);
       pick.branch = o.branch;
     }
