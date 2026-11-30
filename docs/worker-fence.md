@@ -448,8 +448,8 @@ Limits:
   (`FF_GH_APP_DEPTH`). A run still gets `FF_GH_APP_FILE`, naming `gh-app/tokens.moved`, which is never written: a helper from
   before w5547 (a rollback by linkJob, a revert of #1193) then skips `gh-app/bin` and reads no token, falling back to
   `GH_TOKEN`, instead of running the shim again without end.
-- **Windows, BEAST**: its `daemon` and `secrets` are junctions into `C:\ffw-anchor`, which the fence does not touch, so they
-  stay readable there until a person decides otherwise.
+- **Windows, BEAST**: its `daemon` and `secrets` are real folders under `F:\ffw` (measured 2026-11-29, w7178; the
+  `C:\ffw-anchor` junctions the root plan named were never made), so the fence covers them as on any root.
 - **The machine's own Claude login** (w5559, lothsahn: "fenced workers can't read the machine's own Claude login anywhere,
   and keep LothDesktop's C: off limits"): its `.credentials.json` files (`~/.claude`, the legacy folder, the Medium agents'
   folder; `server/claudeHome.ts` `fencedLoginFiles`) are closed with the secrets, through the daemon's `secretsDirs`, so all

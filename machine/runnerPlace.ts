@@ -146,6 +146,30 @@ export interface PlaceMove {
   sleep(ms: number): Promise<void>;
 }
 
+/**
+ * The idle listener of a runner folder: there, no job, no worker under it, not suspended, its log not mid-job (a log that
+ * cannot be read is not idle). RunnerPlace moves only such a runner, runnerStart.ts rewrites only its logon entry.
+ */
+export function idleListener(c: RunnerCensus, root: string, p: PlacePlatform, paused: Set<number>, diag: (root: string) => string | undefined): { pid: number } | undefined {
+  const l = c.listeners.find((x) => same(x.root, root, p));
+  if (!l || l.busy || c.workers.some((w) => same(w.root, root, p)) || paused.has(l.pid)) return undefined;
+  const tail = diag(root);
+  return tail !== undefined && busySince(tail) === undefined ? { pid: l.pid } : undefined;
+}
+
+/**
+ * RunnerStart's test before it rewrites a runner's logon entry: its listener runs idle, or no listener and no worker of it
+ * runs at all (nothing of it to disturb; a runner whose start failed at boot needs the pointer most, review of #1743).
+ * That second case only on Windows, whose process listing throws when it fails: Linux and macOS list with ps, whose
+ * failure or timeout gives an empty or partial list that would make a runner mid-job look absent (second review of
+ * #1743). Their units and LaunchAgents keep the listener running anyway (runnerUnits.ts restarts a failed unit).
+ */
+export function quietRunner(c: RunnerCensus, root: string, p: PlacePlatform, paused: Set<number>, diag: (root: string) => string | undefined): boolean {
+  if (idleListener(c, root, p, paused, diag)) return true;
+  if (p !== 'win32') return false;
+  return !c.listeners.some((x) => same(x.root, root, p)) && !c.workers.some((w) => same(w.root, root, p));
+}
+
 export interface RunnerPlaceDeps {
   platform: PlacePlatform;
   /** The worker root; without one nothing is looked at. */
@@ -254,12 +278,7 @@ export class RunnerPlace {
 
   /** The idle listener of a runner folder: there, no job, no worker under it, not suspended, its log not mid-job. */
   private idle(mv: PlaceMove, c: RunnerCensus, root: string): { pid: number } | undefined {
-    const p = this.d.platform;
-    const l = c.listeners.find((x) => same(x.root, root, p));
-    if (!l || l.busy || c.workers.some((w) => same(w.root, root, p)) || mv.paused().has(l.pid)) return undefined;
-    // a log that cannot be read is not idle
-    const tail = mv.diag(root);
-    return tail !== undefined && busySince(tail) === undefined ? { pid: l.pid } : undefined;
+    return idleListener(c, root, this.d.platform, mv.paused(), (r) => mv.diag(r));
   }
 
   private listening(c: RunnerCensus, root: string) {
