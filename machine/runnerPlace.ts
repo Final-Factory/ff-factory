@@ -146,6 +146,17 @@ export interface PlaceMove {
   sleep(ms: number): Promise<void>;
 }
 
+/**
+ * The idle listener of a runner folder: there, no job, no worker under it, not suspended, its log not mid-job (a log that
+ * cannot be read is not idle). RunnerPlace moves only such a runner, runnerStart.ts rewrites only its logon entry.
+ */
+export function idleListener(c: RunnerCensus, root: string, p: PlacePlatform, paused: Set<number>, diag: (root: string) => string | undefined): { pid: number } | undefined {
+  const l = c.listeners.find((x) => same(x.root, root, p));
+  if (!l || l.busy || c.workers.some((w) => same(w.root, root, p)) || paused.has(l.pid)) return undefined;
+  const tail = diag(root);
+  return tail !== undefined && busySince(tail) === undefined ? { pid: l.pid } : undefined;
+}
+
 export interface RunnerPlaceDeps {
   platform: PlacePlatform;
   /** The worker root; without one nothing is looked at. */
@@ -254,12 +265,7 @@ export class RunnerPlace {
 
   /** The idle listener of a runner folder: there, no job, no worker under it, not suspended, its log not mid-job. */
   private idle(mv: PlaceMove, c: RunnerCensus, root: string): { pid: number } | undefined {
-    const p = this.d.platform;
-    const l = c.listeners.find((x) => same(x.root, root, p));
-    if (!l || l.busy || c.workers.some((w) => same(w.root, root, p)) || mv.paused().has(l.pid)) return undefined;
-    // a log that cannot be read is not idle
-    const tail = mv.diag(root);
-    return tail !== undefined && busySince(tail) === undefined ? { pid: l.pid } : undefined;
+    return idleListener(c, root, this.d.platform, mv.paused(), (r) => mv.diag(r));
   }
 
   private listening(c: RunnerCensus, root: string) {

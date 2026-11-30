@@ -207,8 +207,11 @@ current sandbox before it picks the folder names. A shorter `sb` instead of `san
   root goes on `F:` (`F:\ffw`), where `sandboxes/`, `seed/` and `players/` must share one volume: hard links into
   the slots (`player_slots.py:260`) and block clones need it. The daemon is what remounts `F:` (w466,
   `machine/hostGuard.ts`), so it cannot live there. `F:\ffw\daemon`, `secrets` and `logs` are **directory junctions to
-  `C:\ffw-anchor\…`**. The scheduled task names the `C:` path directly, so the daemon runs while `F:` is gone. The
-  anchor is the one item outside the root on BEAST, and `root.json` lists it.
+  `C:\ffw-anchor\…`** in this plan. *Measured 2026-11-29 (w7178):* BEAST was installed without the anchor. There is no
+  `C:\ffw-anchor`, `F:\ffw\daemon` is a real folder and `root.json` has no `devDrive` record, so the host folder is the
+  root itself and the runners' standard start file is `F:\ffw\runner-start\start-runner.cmd`. Each runner's own Startup
+  file on `C:` waits up to 10 minutes for that file (lothsahn, w7181), since `F:` is a VHDX a SYSTEM task mounts about
+  30 s after boot (docs/self-recovery.md, "One start file for every ffu runner at logon").
 - **A Dev Drive in the root (w900).** Any Windows install can have `<root>\devdrive.vhdx`, a VHDX mounted at the first free
   letter from V: down (`docs/worker-install.md`, "The Dev Drive"). `<root>\sandboxes` and `<root>\seed` are then directory
   junctions to `<letter>:\sandboxes` and `<letter>:\seed`, and `daemon.json` names the drive's paths. `daemon\`, `secrets\`,
@@ -1745,7 +1748,7 @@ Common to all, in order (w513's tool: `migrate --dry-run`, then `migrate`, then 
 `daemon.json.pre-ffw`), and for each moved sandbox rename it back and restore `.git.pre-ffw`. The old base still holds
 its admin entry, which step 4 never removed. Everything copied was a copy.
 
-**BEAST** (root `F:\ffw`, anchor `C:\ffw-anchor`):
+**BEAST** (root `F:\ffw`, anchor `C:\ffw-anchor` as planned; the install made none, measured in w7178, see 2.2):
 
 - Order: after the portal has left BEAST for the VM (w499 done; `convert_machine beast to: "ssh"`) and after w510's
   removal of the portal's host code, so only the daemon owns `F:\ffsb`.
@@ -1816,7 +1819,7 @@ starts meanwhile with what does not overlap (9, 10, 2, 5, 6, 11, 12), then does 
 
 Each with a recommendation and what it rests on.
 
-1. **The root's location.** BEAST `F:\ffw` with `C:\ffw-anchor` for `daemon/`, `secrets/` and `logs/`; LothDesktop
+1. **The root's location.** BEAST `F:\ffw` with `C:\ffw-anchor` for `daemon/`, `secrets/` and `logs/` (planned; never made, w7178); LothDesktop
    `D:\work\ffw`; the Macs `/Users/Shared/ffw`.
    - *Measured:* BEAST's `F:` is the Dev Drive the sandboxes, seed and slots share.
    - *Sourced:* the daemon remounts it (w466).

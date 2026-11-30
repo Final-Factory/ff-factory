@@ -1,28 +1,35 @@
-// w7115: every ffu CI runner starts at logon through one standard start file. It lives in the machine's host folder, where
-// the daemon's own folder really is, off any drive that attaches after boot (hostFolderOf): LothDesktop D:\work\ffw (root
-// V:\ffw is a Dev Drive a startup task attaches about 30 s after boot), BEAST C:\ffw-anchor (F:\ffw\daemon is a junction
-// there: F: is a Dev Drive the same task remounts, docs/worker-root.md 2.2), a macOS or Linux root itself. A start file on
-// the late drive would be missing when the logon entry runs. The file waits for the runner's own start script to appear (up to 10 minutes) and then starts it.
+// w7115: every ffu CI runner starts at logon through one standard start file. It lives in the machine's host folder
+// (hostFolderOf): the Dev Drive install's host folder when the root is on its own Dev Drive (LothDesktop D:\work\ffw: its root
+// V:\ffw is a Dev Drive a startup task attaches about 30 s after boot), else the root itself (BEAST F:\ffw, macOS and Linux).
+// BEAST's F: is a Dev Drive too (C:\ffsb-devdrive.vhdx, mounted by the same kind of task, scripts/install-privileged-
+// helpers.ps1), but its root.json has no devDrive record and F:\ffw\daemon is a real folder, so its start file is on F:
+// (measured 2026-11-30, w7178). The start file waits for the runner's own start script to appear (up to 10 minutes).
 //
-// This is the warn-only stage. The daemon writes the standard file (same bytes on every machine of an OS, no machine path
-// inside; an edit is put back) and says once, per runner, what its logon start entry runs. It never writes a runner's start
-// entry: no Startup .cmd, plist or unit. The enforce stage is a later pull request.
+// w7181 (enforce): each runner's logon entry is rewritten to run the start file (pointerEntry): Windows the runner's own
+// Startup .cmd, made a pointer that waits up to 10 minutes for the start file itself (lothsahn, 2026-11-30, on w7019: "Make
+// each runner's own Startup file on C: wait for the start file itself, up to 10…"), so a start file on a drive that attaches
+// after logon (BEAST's F:) still starts it; Linux the systemd user unit's ExecStart (then a daemon-reload); macOS the
+// LaunchAgent plist's ProgramArguments. Only while the runner listens idle (a pointer that still waits is never rewritten
+// under it: cmd reads a batch file by offset), the original kept once in <root>/tmp/runner-start/, the new text written
+// beside and renamed over it. Nothing is restarted: the new entry runs at the next logon. daemon.json runnerStart "warn"
+// only says what it would change, "off" does nothing.
 import path from 'node:path';
-import { namesRoot } from './runnerMove.ts';
+import { checkFolder, namesRoot } from './runnerMove.ts';
+import { execItems, pointedRoot } from './runnerPointer.ts';
 import type { PlacePlatform, PlacedRunner } from './runnerPlace.ts';
 
-export type StartMode = 'warn' | 'off';
+export type StartMode = 'enforce' | 'warn' | 'off';
 
-/** daemon.json runnerStart: "off" as written, anything else (unset, unknown, unreadable) "warn". */
+/** daemon.json runnerStart: "off" and "warn" as written, anything else (unset, unknown, unreadable) "enforce". */
 export function runnerStartMode(v: unknown): StartMode {
-  return v === 'off' ? 'off' : 'warn';
+  return v === 'off' || v === 'warn' ? v : 'enforce';
 }
 
 /**
  * The host folder: where the daemon's folder is kept off a drive that attaches after boot.
  * - a root on its own Dev Drive: the install record's devDrive.host (<root>/root.json, scripts/worker/worker.ts anchorOf, w1070);
- * - a root whose daemon folder is a junction out of it (BEAST: F:\ffw\daemon into C:\ffw-anchor, docs/worker-root.md 2.2): the
- *   parent of the junction's target, the anchor root.json lists as outside the root;
+ * - a root whose daemon folder is a junction out of it: the parent of the junction's target (no machine has one now: BEAST's
+ *   F:\ffw\daemon is a real folder, measured 2026-11-30, w7178);
  * - any other root: the root itself.
  * Undefined when root.json cannot be read (a drive not yet attached): nothing is written then. `daemonReal` is the real path of
  * <root>/daemon (fs.realpathSync), undefined when it cannot be resolved.
@@ -46,7 +53,7 @@ export function startFileOf(host: string, platform: PlacePlatform): string {
   return path.posix.join(host, 'runner-start', 'start-runner.sh');
 }
 
-/** 120 tries of 5 s: the wait for the runner's start script. */
+/** 120 tries of 5 s: the wait for the runner's start script, and the pointer's wait for the start file. */
 const TRIES = 120;
 
 // The pause is a ping: the console-less start at logon has no stdin for the system's wait command, which fails there.
@@ -95,11 +102,88 @@ export function startFileText(platform: PlacePlatform): string {
   return platform === 'win32' ? WIN_TEXT : POSIX_TEXT;
 }
 
-/** What a runner's logon start entry should run (said in the log now, written by the enforce stage later). */
+/** The runner's own script the start file runs: Windows run.cmd, macOS runsvc.sh (svc.sh's plist), Linux run.sh. */
+const scriptOf = (platform: PlacePlatform) => (platform === 'win32' ? 'run.cmd' : platform === 'darwin' ? 'runsvc.sh' : 'run.sh');
+
+/**
+ * What a runner's logon entry runs. Windows: the whole Startup .cmd. It starts itself again with no window (conhost
+ * --headless; the logon's own console closes at once), that copy waits up to 10 minutes for the start file (BEAST's F:
+ * attaches after logon) and calls it. Linux: the ExecStart value (systemd's double quotes wrap each item); macOS: the
+ * ProgramArguments, one per line. `call` because conhost re-splits the line it is given (cmd /c ""a" "b"" lost a path with
+ * a space, measured in review). Both paths must pass checkFolder: a folder with & ( ) % ! or quotes is never written here.
+ */
 export function pointerText(platform: PlacePlatform, startFile: string, runnerRoot: string): string {
-  // `call`: conhost re-splits the line it is given, so cmd /c ""a" "b"" lost a path with a space (measured in review)
-  if (platform === 'win32') return `@start "" /min conhost.exe --headless cmd.exe /c call "${startFile}" "${runnerRoot}"\r\n`;
-  return `${startFile} ${runnerRoot} ${platform === 'darwin' ? 'runsvc.sh' : 'run.sh'}`;
+  if (platform === 'win32') {
+    return [
+      '@echo off',
+      `rem FF Factory (w7181): starts the ffu CI runner in ${runnerRoot} at logon through this machine's standard start file.`,
+      'rem The daemon writes it; the original is kept in the worker root\'s tmp\\runner-start.',
+      'if not "%~1"=="ffw-wait" (',
+      '  start "" /min conhost.exe --headless cmd.exe /c call "%~f0" ffw-wait',
+      '  exit /b 0',
+      ')',
+      'setlocal',
+      'set /a tries=0',
+      ':wait',
+      `if exist "${startFile}" goto go`,
+      `if %tries% geq ${TRIES} exit /b 3`,
+      'set /a tries+=1',
+      'ping -n 6 127.0.0.1 >nul',
+      'goto wait',
+      ':go',
+      'set "tries="',
+      `call "${startFile}" "${runnerRoot}"`,
+      '',
+    ].join('\r\n');
+  }
+  if (platform === 'linux') return `"${startFile}" "${runnerRoot}" ${scriptOf(platform)}`;
+  return [startFile, runnerRoot, scriptOf(platform)].join('\n');
+}
+
+export type Pointed = { next: string } | { cannot: string };
+
+/**
+ * The entry's whole text pointed at the start file: the same text when it already is (the class is then "standard"), else
+ * the text to write, or why it cannot be pointed (left as it is, said once). Windows replaces the whole .cmd; Linux only the
+ * ExecStart line (its systemd prefixes kept), when it runs <root>/run.sh with no arguments; macOS only ProgramArguments,
+ * when it is <root>/runsvc.sh alone (an XML plist, as svc.sh writes it).
+ */
+export function pointEntry(platform: PlacePlatform, text: string, startFile: string, runnerRoot: string): Pointed {
+  let file: string;
+  let root: string;
+  try {
+    file = checkFolder(startFile, platform);
+    root = checkFolder(runnerRoot, platform);
+  } catch {
+    return { cannot: `a path has characters a logon entry cannot quote (${runnerRoot}, ${startFile})` };
+  }
+  const want = pointerText(platform, file, root);
+  if (platform === 'win32') return { next: text === want ? text : want };
+  if (platform === 'linux') {
+    const lines = text.split('\n');
+    const at = lines.flatMap((l, i) => (/^\s*ExecStart\s*=/.test(l) ? [i] : []));
+    if (at.length !== 1) return { cannot: `its unit has ${at.length} ExecStart lines, not one` };
+    const m = /^(\s*ExecStart\s*=\s*)([-@+!:]*)(.*?)\s*$/.exec(lines[at[0]].replace(/\r$/, ''))!;
+    const cr = lines[at[0]].endsWith('\r') ? '\r' : '';
+    const value = `${m[1]}${m[2]}${want}${cr}`;
+    if (lines[at[0]] === value) return { next: text };
+    const items = execItems(m[3]);
+    const pointed = pointedRoot(items, 'run.sh') === root;
+    if (!pointed && !(items.length === 1 && items[0] === `${root}/run.sh`)) return { cannot: `its ExecStart runs ${m[3]}, not ${root}/run.sh alone` };
+    lines[at[0]] = value;
+    return { next: lines.join('\n') };
+  }
+  const re = /(<key>ProgramArguments<\/key>\s*<array>)([\s\S]*?)(\s*<\/array>)/;
+  const m = re.exec(text);
+  if (!m) return { cannot: 'its plist has no ProgramArguments array in XML' };
+  const args = [...m[2].matchAll(/<string>([^<]*)<\/string>/g)].map((x) => x[1]);
+  const strings = want.split('\n');
+  if (args.length === strings.length && args.every((a, i) => a === strings[i])) return { next: text };
+  if (!(args.length === 1 && args[0] === `${root}/runsvc.sh`) && pointedRoot(args, 'runsvc.sh') !== root) return { cannot: `its ProgramArguments are ${args.join(' ')}, not ${root}/runsvc.sh alone` };
+  // each item indented as the plist's own (svc.sh: two spaces a level), else a tab below the key
+  const indent = /\n([ \t]*)<string>/.exec(m[2])?.[1] ?? `${/\n([ \t]*)<key>ProgramArguments/.exec(text)?.[1] ?? ''}\t`;
+  const inner = strings.map((s) => `\n${indent}<string>${s}</string>`).join('');
+  return { next: text.replace(re, (_a, open: string, _b, close: string) => `${open}${inner}${close}`) };
 }
 
 export interface StartIo {
@@ -117,6 +201,23 @@ export interface StartIo {
 
 export type EnsureResult = 'same' | 'written' | `failed: ${string}`;
 
+/** Writes `text` to `file` through <file>.tmp and a rename (a power cut leaves the old file or the new one); throws. */
+function writeOver(io: StartIo, file: string, text: string, exec: boolean) {
+  const tmp = `${file}.tmp`;
+  try {
+    io.write(tmp, text);
+    if (exec) io.chmod?.(tmp);
+    io.rename(tmp, file);
+  } catch (e) {
+    try {
+      io.remove?.(tmp);
+    } catch {
+      // the write's own error is the one said
+    }
+    throw e;
+  }
+}
+
 /** Writes the standard file when it is missing or differs (converging an edit), through <file>.tmp and a rename. Never throws. */
 export function ensureStartFile(host: string, platform: PlacePlatform, io: StartIo): EnsureResult {
   try {
@@ -129,38 +230,34 @@ export function ensureStartFile(host: string, platform: PlacePlatform, io: Start
     }
     const p = platform === 'win32' ? path.win32 : path.posix;
     io.mkdir(p.dirname(file));
-    const tmp = `${file}.tmp`;
-    try {
-      io.write(tmp, want);
-      if (platform !== 'win32') io.chmod?.(tmp);
-      io.rename(tmp, file);
-    } catch (e) {
-      try {
-        io.remove?.(tmp);
-      } catch {
-        // the write's own error is the one said
-      }
-      throw e;
-    }
+    writeOver(io, file, want, platform !== 'win32');
     return 'written';
   } catch (e) {
     return `failed: ${(e as Error).message}`;
   }
 }
 
-export type StartClass = 'standard' | 'direct' | 'none' | 'many';
+/** standard: the entry is the pointer; stale: it names the start file, worded otherwise; direct: it runs the runner itself. */
+export type StartClass = 'standard' | 'stale' | 'direct' | 'none' | 'many';
 
 /** More than one Windows Startup .cmd names the runner folder. */
 export interface ManyEntries {
   many: number;
 }
-export type StartEntry = string | undefined | ManyEntries;
+/** A logon entry: its file (Windows: the Startup .cmd; Linux: the unit; macOS: the plist) and text. */
+export interface Entry {
+  file: string;
+  text: string;
+}
+export type StartEntry = Entry | undefined | ManyEntries;
 
-/** Whether a logon start entry runs through the standard file (names it), runs a runner directly, there is none, or several. */
-export function classifyStart(platform: PlacePlatform, entry: StartEntry, startFile: string): StartClass {
+/** What a logon start entry runs: the pointer, an older pointer, the runner directly, none, or several. */
+export function classifyStart(platform: PlacePlatform, entry: StartEntry, startFile: string, runnerRoot: string): StartClass {
   if (entry === undefined) return 'none';
-  if (typeof entry !== 'string') return 'many';
-  return namesRoot(entry, startFile, platform) ? 'standard' : 'direct';
+  if (!('text' in entry)) return 'many';
+  const p = pointEntry(platform, entry.text, startFile, runnerRoot);
+  if ('next' in p && p.next === entry.text) return 'standard';
+  return namesRoot(entry.text, startFile, platform) ? 'stale' : 'direct';
 }
 
 export interface StartupIo {
@@ -169,14 +266,15 @@ export interface StartupIo {
 }
 
 /**
- * Windows: the text of the one *.cmd in the user's Startup folder that names the runner folder as a whole path; undefined when
- * none does, { many } when more than one does (runnerMove.ts's swap asks for exactly one too). Reads only.
+ * Windows: the one *.cmd in the user's Startup folder that names the runner folder as a whole path; undefined when none
+ * does, { many } when more than one does (runnerMove.ts's swap asks for exactly one too). Reads only.
  */
 export function startupEntryText(root: string, startupDir: string, io: StartupIo): StartEntry {
-  const hits: string[] = [];
+  const hits: Entry[] = [];
   for (const name of io.list(startupDir).filter((n) => /\.cmd$/i.test(n)).sort()) {
-    const text = io.read(path.win32.join(startupDir, name));
-    if (text !== undefined && namesRoot(text, root, 'win32')) hits.push(text);
+    const file = path.win32.join(startupDir, name);
+    const text = io.read(file);
+    if (text !== undefined && namesRoot(text, root, 'win32')) hits.push({ file, text });
   }
   if (hits.length > 1) return { many: hits.length };
   return hits[0];
@@ -190,21 +288,28 @@ export interface RunnerStartDeps {
   owned(r: PlacedRunner): boolean;
   /** The runners on this machine, as RunnerPlace gets them. */
   runners(): Promise<PlacedRunner[]>;
-  /** The text of the runner's logon start entry (Windows: its Startup .cmd; else its unit or plist), undefined when none. */
-  entry(r: PlacedRunner): StartEntry;
+  /** The runner's logon start entry (Windows: its Startup .cmd; else its unit or plist), undefined when none. */
+  entry(r: PlacedRunner): Promise<StartEntry> | StartEntry;
+  /** Whether its listener runs idle (runnerPlace.ts idleListener): an entry is rewritten only then. */
+  idle?(r: PlacedRunner): Promise<boolean>;
+  /** Where an entry's original is kept (<root>/tmp/runner-start); undefined: no entry is rewritten. */
+  keepDir?: string;
+  /** Linux: systemctl --user daemon-reload after a unit is rewritten. */
+  reload?(): Promise<void>;
   io: StartIo;
   log(text: string): void;
   /** daemon.json runnerStart, read at every look. */
   mode(): StartMode;
 }
 
-/** Writes the standard start file and says once per change what each runner's logon start runs. Changes no runner's start. */
+/** Writes the standard start file, says once per change what each runner's logon start runs, and (enforce) points it there. */
 export class RunnerStart {
   private readonly d: RunnerStartDeps;
   private ticking = false;
   private outcome: string | undefined;
-  private classes = new Map<string, StartClass>();
+  private said = new Map<string, string>();
   private errorSaid: string | undefined;
+  private reloadOwed = false;
 
   constructor(d: RunnerStartDeps) {
     this.d = d;
@@ -226,9 +331,17 @@ export class RunnerStart {
     }
   }
 
+  /** Says `text` for the runner once, again when it changes. */
+  private sayOnce(key: string, text: string) {
+    if (this.said.get(key) === text) return;
+    this.said.set(key, text);
+    this.d.log(text);
+  }
+
   private async step() {
     const { platform } = this.d;
-    if (this.d.mode() === 'off') return;
+    const mode = this.d.mode();
+    if (mode === 'off') return;
     const host = await this.d.host();
     if (!host) return;
     const runners = (await this.d.runners()).filter((r) => this.d.owned(r));
@@ -242,17 +355,77 @@ export class RunnerStart {
       this.outcome = out;
       if (out !== 'written' && out !== 'same') this.d.log(`runner start: could not write the standard start file ${file}: ${out.slice('failed: '.length)} (w7115)`);
     }
+    // no entry is pointed at a start file that is not there
+    const fileOk = out === 'same' || out === 'written';
     for (const r of runners) {
-      const entry = this.d.entry(r);
-      const cls = classifyStart(platform, entry, file);
+      const entry = await this.d.entry(r);
+      const cls = classifyStart(platform, entry, file, r.root);
       const key = platform === 'win32' ? r.root.toLowerCase() : r.root;
-      if (this.classes.get(key) === cls) continue;
-      this.classes.set(key, cls);
       const who = `${r.name} (${r.root})`;
-      if (cls === 'direct') this.d.log(`runner start: ${who}: its logon start runs it directly, not through ${file}; the standard entry would be: ${pointerText(platform, file, r.root).trimEnd()} (w7115, warn: nothing changed)`);
-      else if (cls === 'none') this.d.log(`runner start: ${who}: no logon start entry found (w7115, warn: nothing changed)`);
-      else if (cls === 'many') this.d.log(`runner start: ${who}: ${(entry as ManyEntries).many} Startup files start it, not one (w7115, warn: nothing changed)`);
-      else this.d.log(`runner start: ${who}: starts through the standard file (w7115)`);
+      if (cls === 'standard') {
+        this.sayOnce(key, `runner start: ${who}: starts through the standard file (w7115)`);
+        continue;
+      }
+      if (cls === 'none') {
+        this.sayOnce(key, `runner start: ${who}: no logon start entry found (w7115, nothing changed)`);
+        continue;
+      }
+      if (cls === 'many') {
+        this.sayOnce(key, `runner start: ${who}: ${(entry as ManyEntries).many} Startup files start it, not one (w7115, nothing changed)`);
+        continue;
+      }
+      const e = entry as Entry;
+      const runs = cls === 'stale' ? `its logon entry ${e.file} names ${file} in an older wording` : `its logon entry ${e.file} runs it directly, not through ${file}`;
+      const p = pointEntry(platform, e.text, file, r.root);
+      if ('cannot' in p) {
+        this.sayOnce(key, `runner start: ${who}: ${runs}, and is left as it is: ${p.cannot} (w7181)`);
+        continue;
+      }
+      if (mode === 'warn' || !this.d.keepDir) {
+        this.sayOnce(key, `runner start: ${who}: ${runs}; the standard entry would be: ${pointerText(platform, file, r.root).trimEnd().replace(/\r?\n/g, ' | ')} (w7181, ${mode === 'warn' ? 'runnerStart "warn"' : 'no worker root'}: nothing changed)`);
+        continue;
+      }
+      if (!fileOk) {
+        this.sayOnce(key, `runner start: ${who}: ${runs}; pointed at the standard file once it is written (w7181)`);
+        continue;
+      }
+      if (!this.d.idle || !(await this.d.idle(r))) {
+        this.sayOnce(key, `runner start: ${who}: ${runs}; pointed at the standard file once its listener runs idle, never mid-job (w7181)`);
+        continue;
+      }
+      try {
+        const keep = this.keep(e.file);
+        this.d.io.mkdir(this.dirOf(keep));
+        if (this.d.io.read(keep) === undefined) this.d.io.write(keep, e.text);
+        writeOver(this.d.io, e.file, p.next, false);
+      } catch (err) {
+        this.sayOnce(key, `runner start: ${who}: ${runs}; pointing it at the standard file failed: ${(err as Error).message}; tried again at the next look (w7181)`);
+        continue;
+      }
+      this.d.log(`runner start: ${who}: pointed its logon entry ${e.file} at ${file}, the original kept in ${this.keep(e.file)}; it takes effect at the next logon, nothing was restarted (w7181)`);
+      this.sayOnce(key, `runner start: ${who}: starts through the standard file (w7115)`);
+      if (platform === 'linux') this.reloadOwed = true;
     }
+    // Linux: one daemon-reload after the units this look rewrote (systemd reads a unit file again only then); a failed one
+    // is owed and tried again at each look until it is done
+    if (this.reloadOwed && this.d.reload) {
+      try {
+        await this.d.reload();
+        this.reloadOwed = false;
+        this.said.delete('reload');
+      } catch (err) {
+        this.sayOnce('reload', `runner start: a unit was pointed at the standard file, but its daemon-reload failed: ${(err as Error).message}; tried again at the next look (w7181)`);
+      }
+    }
+  }
+
+  private dirOf(p: string) {
+    return this.d.platform === 'win32' ? path.win32.dirname(p) : path.posix.dirname(p);
+  }
+
+  /** <keepDir>/<entry file name>.orig */
+  private keep(file: string) {
+    const p = this.d.platform === 'win32' ? path.win32 : path.posix;
+    return p.join(this.d.keepDir!, `${p.basename(file)}.orig`);
   }
 }

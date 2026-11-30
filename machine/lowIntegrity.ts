@@ -1378,7 +1378,7 @@ export { strayLowServers } from './compilerServer.ts';
  * which holds only the apps runs on that machine were given; macOS and Linux give each run only its own).
  *
  * Never on the system drive (lothsahn: "Never touch C: on Windows"): a target that is, or resolves through a junction to,
- * the system drive is skipped and said (BEAST's daemon and secrets are junctions into C:\ffw-anchor).
+ * the system drive is skipped and said (a junction out to C:, as the root plan once gave BEAST's daemon and secrets; BEAST has none, w7178).
  */
 export const NO_READ_UP = { dir: 'S:(ML;OICI;NWNR;;;ME)', file: 'S:(ML;;NWNR;;;ME)' };
 export const READ_BACK = { dir: 'S:(ML;OICI;NW;;;ME)', file: 'S:(ML;;NW;;;ME)' };

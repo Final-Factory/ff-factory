@@ -144,7 +144,7 @@ import { RunnerEnv, runnerEnvOps, runnerEnvTempDir, sameRoot, wantedEnv, withEnv
 import { moveOps } from './runnerMove.ts';
 import { RunnerStart, hostFolderOf, runnerStartMode, startupEntryText } from './runnerStart.ts';
 import { type HealMark, runnerEnvHealLine, runnerHealMode } from './runnerHeal.ts';
-import { RunnerPlace, isFfuRunner, readRegistration, runnerPlaceMode, type PlaceState } from './runnerPlace.ts';
+import { RunnerPlace, idleListener, isFfuRunner, readRegistration, runnerPlaceMode, type PlaceState } from './runnerPlace.ts';
 import { LOOK_EVERY_MS as LICENSE_LOOK_EVERY_MS, LicenseHeal, licenseHealMode, realLicenseHealDeps } from './licenseHeal.ts';
 import { HOOK_FILES, HookRefresh, gitBlobId, hookRefreshMode, rawLogBlobs, readText, writeTextAtomic, type HookSource } from './hookRefresh.ts';
 import { RunnerOwnership, ownedUnits, readInstall } from './runnerOwner.ts';
@@ -396,11 +396,12 @@ export interface DaemonConfig {
    */
   runnerPlace?: 'warn' | 'move' | 'off';
   /**
-   * w7115 (warn only): the standard runner start file in the host folder (machine/runnerStart.ts) and what each runner's
-   * logon start runs: "warn" (unset, unknown or daemon.json unreadable) writes the file and says, "off" does neither. No
-   * runner's start entry is changed. Read at every look.
+   * w7115, w7181: the standard runner start file in the host folder (machine/runnerStart.ts) and each runner's logon start
+   * entry: "enforce" (unset or unknown) writes the file and points each entry at it while its runner listens idle; "warn"
+   * (also when daemon.json cannot be read) writes the file and only says what it would change; "off" does neither. Read
+   * at every look.
    */
-  runnerStart?: 'warn' | 'off';
+  runnerStart?: 'enforce' | 'warn' | 'off';
   /**
    * w6853: CI runner folders this daemon owns besides those machine/runnerOwner.ts finds by itself (under <root>/ffu-runners,
    * whose bench hook names this worker root, or hookless outside every ffu-runners folder on the main install). Enforced since
@@ -1613,13 +1614,12 @@ export class Daemon {
           }
         : {}),
     });
-    // w7115 (warn only): the standard start file in the host folder, where the daemon's folder really is off a late drive
-    // (hostFolderOf: root.json's devDrive.host, BEAST's C:\ffw-anchor junction target, else the root) and, per ffu runner this
-    // install owns, what its logon start entry runs (machine/runnerStart.ts). Reads the runner's entry, writes none; root.json
-    // and daemon.json read at each look.
+    // w7115, w7181: the standard start file in the host folder (hostFolderOf: root.json's devDrive.host, else the root, BEAST
+    // F:\ffw) and, per ffu runner this install owns, its logon start entry pointed at it while the runner listens idle
+    // (machine/runnerStart.ts), the original kept in <root>/tmp/runner-start; root.json and daemon.json read at each look.
     const startRoot = real ? cfg.root : undefined;
     // async: a synchronous realpath took 55.8 s on BEAST (w6486). The running daemon's own folder first (LothDesktop
-    // D:\work\ffw\daemon; BEAST C:\ffw-anchor\daemon, or F:\ffw\daemon through its junction), else <root>/daemon
+    // D:\work\ffw\daemon, BEAST F:\ffw\daemon), else <root>/daemon
     const daemonReal = async (root: string) => {
       for (const p of [...(cfg.appDir ? [cfg.appDir] : []), path.join(root, 'daemon')]) {
         try {
@@ -1630,24 +1630,48 @@ export class Daemon {
       }
       return undefined;
     };
+    // Windows: the user's Startup folder as Windows names it (a redirected profile moves it), as runnerMove.ts's swap finds
+    // it; asked once, %APPDATA%'s default when PowerShell cannot answer
+    let startupDir: Promise<string | undefined> | undefined;
+    const startupFolder = () =>
+      (startupDir ??= runnerEnvExec('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', "[Console]::Out.Write([Environment]::GetFolderPath('Startup'))"])
+        .then((out) => out.trim() || undefined)
+        .catch(() => undefined)
+        .then((dir) => dir ?? ((a) => (a ? path.join(a, 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'Startup') : undefined))(process.env.APPDATA)));
     this.runnerStart = new RunnerStart({
       platform: process.platform === 'win32' || process.platform === 'darwin' ? process.platform : 'linux',
       // only an install with a worker root; an unreadable root.json (the drive not attached yet) skips the look
       host: async () => (startRoot ? hostFolderOf(startRoot, readJsonFile<unknown>(path.join(startRoot, 'root.json')), await daemonReal(startRoot), process.platform === 'win32' ? 'win32' : 'linux') : undefined),
       owned: (r) => isFfuRunner(readRegistration(r.root)) && owners.owns(r.root, process.platform === 'linux' ? 'runner units' : 'runner env'),
       runners: placeRunners,
-      entry: (r) => {
+      entry: async (r) => {
         if (process.platform === 'win32') {
-          const appData = process.env.APPDATA;
-          if (!appData) return undefined;
-          const dir = path.join(appData, 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'Startup');
+          const dir = await startupFolder();
+          if (!dir) return undefined;
           return startupEntryText(r.root, dir, {
             list: (d) => (fs.existsSync(d) ? fs.readdirSync(d) : []),
             read: (f) => (fs.existsSync(f) ? fs.readFileSync(f, 'utf8') : undefined),
           });
         }
-        return r.unitFile && fs.existsSync(r.unitFile) ? fs.readFileSync(r.unitFile, 'utf8') : undefined;
+        return r.unitFile && fs.existsSync(r.unitFile) ? { file: r.unitFile, text: fs.readFileSync(r.unitFile, 'utf8') } : undefined;
       },
+      idle: async (r) =>
+        !!idleListener(
+          runnerCensus(await pd.procs()),
+          r.root,
+          process.platform === 'win32' || process.platform === 'darwin' ? process.platform : 'linux',
+          new Set([...this.benchRunners.paused(), ...this.loadGate.state().suspended].map((p) => p.pid)),
+          (root) => readListenerLog(root),
+        ),
+      ...(startRoot ? { keepDir: path.join(startRoot, 'tmp', 'runner-start') } : {}),
+      ...(process.platform === 'linux'
+        ? {
+            reload: () =>
+              new Promise<void>((resolve, reject) =>
+                execFileOffThread('systemctl', ['--user', 'daemon-reload'], { timeout: 60_000 }, (err, _o, stderr) => (err ? reject(new Error(`systemctl --user daemon-reload: ${(stderr || err.message).trim()}`)) : resolve())),
+              ),
+          }
+        : {}),
       io: {
         read: (p) => (fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : undefined),
         write: (p, text) => fs.writeFileSync(p, text),
