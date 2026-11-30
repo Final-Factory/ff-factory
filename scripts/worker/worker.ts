@@ -43,6 +43,7 @@ import { REINSTALL_KEEPS, driveRootOf, isHostFile, moveMap, readMoved, rebaseJso
 import { readJsonDurable as readJsonFile } from '../../server/durable.ts';
 import { publishAgentTools } from '../../server/agentTools.ts';
 import { agentGitDir, ensureAgentGit } from '../../server/agentGit.ts';
+import { ensureAgentRust } from '../../server/agentRust.ts';
 import { ensureAgentGh, ensureAgentUv } from '../../server/agentUvGh.ts';
 import { ensureAgentPython } from '../../server/agentPython.ts';
 import { gitFence, gitFenceEnv, isGit, REFUSED_EXIT, refusedStderr } from '../../server/safeGit.ts';
@@ -3367,8 +3368,8 @@ export async function tools(root: string, ownerFlag?: string): Promise<number> {
   if ((await ensureAgentGit(l.root, { exec, say, platform: process.platform })) === 'installed' && owner) {
     await giveTo(owner, [agentGitDir(l.root)]).catch((e) => say(`WARNING: could not give ${agentGitDir(l.root)} to ${owner}: ${(e as Error).message}`));
   }
-  // w7004 step 2: the pinned uv and gh (server/agentUvGh.ts), placed and used by nothing yet; a WARNING when one cannot be.
-  for (const placed of [await ensureAgentUv(l.root, { exec, say, platform: process.platform }), await ensureAgentGh(l.root, { exec, say, platform: process.platform })]) {
+  // w7004 step 2: the pinned uv and gh (server/agentUvGh.ts) and the pinned rustup with its Rust toolchain (server/agentRust.ts, only the baseline reports it); a WARNING when one cannot be placed.
+  for (const placed of [await ensureAgentUv(l.root, { exec, say, platform: process.platform }), await ensureAgentGh(l.root, { exec, say, platform: process.platform }), await ensureAgentRust(l.root, { exec, say, platform: process.platform })]) {
     if (placed?.status === 'installed' && owner) await giveTo(owner, [placed.dir]).catch((e) => say(`WARNING: could not give ${placed.dir} to ${owner}: ${(e as Error).message}`));
   }
   // w7004 step 6: the agents' python (server/agentPython.ts), through the pinned uv just placed; a WARNING when it cannot be.

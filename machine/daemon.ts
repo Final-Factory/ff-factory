@@ -176,8 +176,9 @@ import { SteamStarter, realSteamStartDeps, steamStartMsgProblem, type SteamStart
 import { DaemonRpc, RpcRefused, legacyRpcInfoFile, loadRpcKey, makeToken, rpcInfoFile, rpcKeyFile, RPC_ENV, TOKEN_ENV, type RpcHandler } from './daemonRpc.ts';
 import { BenchProxy } from './benchProxy.ts';
 import { MEDIUM_AGENT_VAR, fixUserPath, planMediumCaches, planMediumFolders, type MediumCaches, type MediumCachesMode, type MediumFolders, type MediumFoldersMode } from './mediumFolders.ts';
-import { UvCachePruner, applyMediumUvToolDir, findUv, pinnedGh, pinnedUv, mediumUvCacheDir, mediumUvCacheFor, runQuiet, runQuietEnv, sandboxUvEnv, seedCargoHome, warmUvCache, workerCargoHome, workerCargoHomeDir, workerDeterminismAuditDir, workerToolCacheEnv, workerUvCacheDir } from './sharedCaches.ts';
+import { UvCachePruner, applyMediumUvToolDir, findUv, pinnedGh, pinnedRust, pinnedUv, mediumUvCacheDir, mediumUvCacheFor, runQuiet, runQuietEnv, sandboxUvEnv, seedCargoHome, warmUvCache, workerCargoHome, workerCargoHomeDir, workerDeterminismAuditDir, workerToolCacheEnv, workerUvCacheDir } from './sharedCaches.ts';
 import { PINNED_GH, PINNED_UV } from '../server/uvGhPin.ts';
+import { PINNED_RUST } from '../server/rustPin.ts';
 import { DISK_CRITICAL_GB_DEFAULT, machinePlatformOf, priorityRank, type AttachmentRef, type BenchPriority, type FfuSlotsReport, type CompactionTrigger, type HostHealth, type HostStats, type NoTimedRuns, type TimedAskMark, type PersonPlayReport, type SandboxPoolSettings, type SessionInfo, type TranscriptEvent } from '../shared/types.ts';
 import { isMainModule } from './isMain.ts';
 
@@ -3441,7 +3442,7 @@ export class Daemon {
     if (this.baselineRereading || this.ws?.readyState !== WebSocket.OPEN) return;
     this.baselineRereading = true;
     try {
-      const baseline = await probeBaseline({ run, cfg: this.cfg as unknown as Record<string, unknown>, root: this.cfg.root, appDir: appDirOfConfig(this.cfg), home: HOME, claude: this.agentClaude(), agentPython: this.agentPythonDir() ?? null, helperWaitMs: 120_000, helpers });
+      const baseline = await probeBaseline({ run, cfg: this.cfg as unknown as Record<string, unknown>, root: this.cfg.root, appDir: appDirOfConfig(this.cfg), home: HOME, claude: this.agentClaude(), agentPython: this.agentPythonDir() ?? null, rust: this.pinnedRustDecision() ?? null, helperWaitMs: 120_000, helpers });
       if (baseline.flags['install.helpers'] === 'pending') return;
       if (this.helloProbes) this.helloProbes = { ...this.helloProbes, baseline };
       this.resentBaseline = { at: Date.now(), baseline };
@@ -3673,7 +3674,7 @@ export class Daemon {
       const [osv, claude, baseline] = await Promise.all([
         process.platform === 'darwin' ? run('sw_vers', ['-productVersion'], { timeoutMs: 5000 }) : Promise.resolve({ code: -1, stdout: '', stderr: '' }),
         run(agentClaude(this.agentClaude()), ['--version'], { timeoutMs: 15000 }),
-        probeBaseline({ run, cfg: this.cfg as unknown as Record<string, unknown>, root: this.cfg.root, appDir: appDirOfConfig(this.cfg), home: HOME, claude: this.agentClaude(), agentPython: this.agentPythonDir() ?? null }).catch((e: Error) => {
+        probeBaseline({ run, cfg: this.cfg as unknown as Record<string, unknown>, root: this.cfg.root, appDir: appDirOfConfig(this.cfg), home: HOME, claude: this.agentClaude(), agentPython: this.agentPythonDir() ?? null, rust: this.pinnedRustDecision() ?? null }).catch((e: Error) => {
           log(`machine baseline (w6603): ${e.message}`);
           return undefined;
         }),
@@ -4945,6 +4946,8 @@ export class Daemon {
   }
   private pinnedUvMemo?: { uv: string; uvx: string } | null;
   private pinnedGhMemo?: string | null;
+  private pinnedRustMemo?: { rustc: string; cargo: string } | null;
+  private pinnedRustMissAt = 0;
   private pinnedClaudeMemo?: string | null;
   private readonly pythonShimBins = new Set<string>();
   /**
@@ -4991,6 +4994,25 @@ export class Daemon {
     }
     return this.pinnedGhMemo ?? undefined;
   }
+  /**
+   * w7004: the rustc and cargo the baseline probe runs (sharedCaches.ts pinnedRust), decided once and logged: the pinned
+   * toolchain once it is placed, else undefined and the probe asks the PATH. Warn-only: nothing else runs them. The Windows
+   * stamp check hashes the whole copy (about 600 MB), so it is not done per probe. A miss is looked at again a minute later
+   * (an update restarts the daemon before its tools step places the toolchain, as agentPythonDir).
+   */
+  private pinnedRustDecision(): { rustc: string; cargo: string } | undefined {
+    if (this.pinnedRustMemo === undefined || (this.pinnedRustMemo === null && performance.now() - this.pinnedRustMissAt >= 60_000)) {
+      let why = 'not found';
+      const before = this.pinnedRustMemo;
+      const found = pinnedRust(this.cfg.root, appDirOfConfig(this.cfg), process.platform, { why: (w) => (why = w) });
+      this.pinnedRustMemo = found ?? null;
+      this.pinnedRustMissAt = performance.now();
+      if (found) log(`rust: the pinned Rust ${PINNED_RUST.toolchain} at ${found.rustc} (w7004)`);
+      else if (before === undefined) log(`rust: the pinned Rust is not placed here yet (${why}); the baseline asks the PATH`);
+    }
+    return this.pinnedRustMemo ?? undefined;
+  }
+
   /**
    * w7004 step 3b: the pinned uv 0.13.10 (sharedCaches.ts pinnedUv) every use of uv here runs, or undefined for the computer's
    * own (findUv, the server's own uvx). Decided once, at the first use, and kept for the life of the process: the pinned copy

@@ -88,7 +88,7 @@ export const NON_FEATURE_KEYS = [
 const ON_OFF_KEYS: ReadonlySet<string> = new Set(['sandboxCacheTrim']);
 
 /** The tools a daemon reports, in the order list_machines shows them. */
-export const BASELINE_TOOLS = ['daemonNode', 'agentNode', 'claude', 'git', 'bash', 'gh', 'python', 'agentPython', 'uv'] as const;
+export const BASELINE_TOOLS = ['daemonNode', 'agentNode', 'claude', 'git', 'bash', 'gh', 'python', 'agentPython', 'uv', 'rustc', 'cargo'] as const;
 
 const MAX_VALUE = 160;
 
@@ -177,11 +177,12 @@ export function baselineDrift(machines: BaselineMachine[]): Map<MachinePlatform,
  * scripts/worker/tools.sh), the daemon's python (`DAEMON_PYTHON`, server/daemonPythonPin.ts; FF_PYTHON_VERSION) and the agents' (`agentPython`, the same
  * version, server/agentPython.ts, w7004 step 6), the
  * agents' git on Windows (`AGENT_GIT`, server/agentGit.ts) and claude, the Agent SDK's own binary that package-lock.json
- * fixes, and gh and uv (`PINNED_GH`, `PINNED_UV`, server/uvGhPin.ts, which the installer and the daemon place). Tests keep
+ * fixes, gh and uv (`PINNED_GH`, `PINNED_UV`, server/uvGhPin.ts, which the installer and the daemon place), and rustc and cargo
+ * (the toolchain `PINNED_RUST`, server/rustPin.ts, which the installer's pinned rustup installs). Tests keep
  * each equal to its source. A tool with no pin here (git and bash on a Mac or Linux) is compared with its peers only
  * (`baselineDrift`).
  */
-const UNIX_PINS = { daemonNode: '24.22.1', agentNode: '24.22.1', python: '3.13.17', agentPython: '3.13.17', claude: '2.1.323', gh: '2.106.0', uv: '0.13.10' };
+const UNIX_PINS = { daemonNode: '24.22.1', agentNode: '24.22.1', python: '3.13.17', agentPython: '3.13.17', claude: '2.1.323', gh: '2.106.0', uv: '0.13.10', rustc: '1.94.0', cargo: '1.94.0' };
 export const PINNED_TOOLS: Record<MachinePlatform, Record<string, string>> = {
   win32: { ...UNIX_PINS, git: '2.56.1.windows.1' },
   darwin: UNIX_PINS,
@@ -194,10 +195,32 @@ export const PINNED_TOOLS: Record<MachinePlatform, Record<string, string>> = {
  * the system.
  */
 export const ROOT_TOOLS: Record<MachinePlatform, readonly string[]> = {
-  win32: ['daemonNode', 'agentNode', 'claude', 'git', 'bash', 'gh', 'python', 'agentPython', 'uv'],
-  darwin: ['daemonNode', 'agentNode', 'claude', 'gh', 'python', 'agentPython', 'uv'],
-  linux: ['daemonNode', 'agentNode', 'claude', 'gh', 'python', 'agentPython', 'uv'],
+  win32: ['daemonNode', 'agentNode', 'claude', 'git', 'bash', 'gh', 'python', 'agentPython', 'uv', 'rustc', 'cargo'],
+  darwin: ['daemonNode', 'agentNode', 'claude', 'gh', 'python', 'agentPython', 'uv', 'rustc', 'cargo'],
+  linux: ['daemonNode', 'agentNode', 'claude', 'gh', 'python', 'agentPython', 'uv', 'rustc', 'cargo'],
 };
+
+/**
+ * The oldest version of a system tool each OS's workers may run (w7004; lothsahn, 2026-11-30: "Keep the system's git and
+ * have the drift check warn when a machine is below a minimum"): git on a Mac or Linux, which has no portable build to pin.
+ * 2.39.0: what Apple's Command Line Tools and Debian 12 ship (2.39.5); FF Factory's own git calls need 2.30 (`git
+ * maintenance`). Warn only (pinnedToolsLine).
+ */
+export const MIN_TOOLS: Record<MachinePlatform, Record<string, string>> = {
+  win32: {},
+  darwin: { git: '2.39.0' },
+  linux: { git: '2.39.0' },
+};
+
+/** Whether version `v` is below `min`, by their first three numbers; undefined when `v` has none (missing, failed). */
+export function belowMin(v: string, min: string): boolean | undefined {
+  const nums = (s: string) => /^(\d+)\.(\d+)(?:\.(\d+))?/.exec(s)?.slice(1, 4).map((n) => Number(n ?? 0));
+  const a = nums(v);
+  const b = nums(min)!;
+  if (!a) return undefined;
+  for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return a[i]! < b[i]!;
+  return false;
+}
 
 /** Where a tool's executable is (w7004): in the root or the daemon's folder, the user's profile, or elsewhere. */
 export type ToolSource = 'ffw' | 'profile' | 'system';
@@ -222,7 +245,8 @@ export function daemonNodePinLine(platform: MachinePlatform | undefined, baselin
 /**
  * Warn only (w7004): each tool off its OS's pin or not run from the root, in a line ("off the pins: claude 2.1.312, not
  * the pinned 2.1.323, from profile; uv from profile"), else undefined. A tool not reported, or reported missing with no
- * pin, is left out; a daemon before w7004 reports no `.from` and is checked on versions only. Nothing acts on it.
+ * pin, is left out; a daemon before w7004 reports no `.from` and is checked on versions only. A system tool below its
+ * MIN_TOOLS minimum is named too ("git 2.34.1, below the minimum 2.39.0"). Nothing acts on it.
  */
 export function pinnedToolsLine(platform: MachinePlatform | undefined, baseline: MachineBaseline | undefined): string | undefined {
   if (!platform || !baseline?.tools) return undefined;
@@ -238,6 +262,11 @@ export function pinnedToolsLine(platform: MachinePlatform | undefined, baseline:
     if (!off && !away) return [];
     return [off ? `${k} ${v}${off}${away ? `,${away}` : ''}` : `${k}${away}`];
   });
+  const mins = MIN_TOOLS[platform];
+  for (const k of Object.keys(mins)) {
+    const v = tools[k];
+    if (v && belowMin(v, mins[k]!)) parts.push(`${k} ${v}, below the minimum ${mins[k]}`);
+  }
   return parts.length ? `off the pins: ${parts.join('; ')}` : undefined;
 }
 

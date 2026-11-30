@@ -9,6 +9,7 @@ import { test } from 'node:test';
 import { AGENT_NODE, DAEMON_NODE_FOLDER } from '../../server/agentNodePin.ts';
 import { DAEMON_PYTHON, DAEMON_PYTHON_FOLDER } from '../../server/daemonPythonPin.ts';
 import { DAEMON_GIT_LFS_FOLDER, GIT_LFS } from '../../server/gitLfsPin.ts';
+import { DAEMON_RUST_FOLDER, PINNED_RUST, PINNED_RUSTUP } from '../../server/rustPin.ts';
 import { DAEMON_GH_FOLDER, DAEMON_UV_FOLDER, PINNED_GH, PINNED_UV } from '../../server/uvGhPin.ts';
 import { FENCE_READ_ALLOW } from '../../server/daemonReads.ts';
 import { tmpDir } from '../../server/testTmp.ts';
@@ -173,7 +174,7 @@ test('tools.sh places the pinned Python in the root, keeps a right one, and keep
   assert.ok(fs.existsSync(path.join(dir, 'bin', 'python3')), 'the copy that was there stays');
 
   // ff_place_pinned (what worker.ts runs) never fails, even when nothing can be placed.
-  const all = place(path.join(tmp, 'root2'), { ...env, FF_TOOLS_NODE_BASE: path.join(tmp, 'nowhere'), FF_TOOLS_NODE_ASSET: 'x.tar.gz 00', FF_TOOLS_PYTHON_BASE: path.join(tmp, 'nowhere'), FF_TOOLS_UV_BASE: path.join(tmp, 'nowhere'), FF_TOOLS_GH_BASE: path.join(tmp, 'nowhere') }, 'ff_place_pinned');
+  const all = place(path.join(tmp, 'root2'), { ...env, FF_TOOLS_NODE_BASE: path.join(tmp, 'nowhere'), FF_TOOLS_NODE_ASSET: 'x.tar.gz 00', FF_TOOLS_PYTHON_BASE: path.join(tmp, 'nowhere'), FF_TOOLS_UV_BASE: path.join(tmp, 'nowhere'), FF_TOOLS_GH_BASE: path.join(tmp, 'nowhere'), FF_TOOLS_RUSTUP_BASE: path.join(tmp, 'nowhere') }, 'ff_place_pinned');
   assert.equal(all.rc, 0, all.out);
   assert.match(all.out, /WARNING/);
 });
@@ -479,7 +480,7 @@ test('tools.sh ff_place_pinned places uv and gh with node, Python and git-lfs, a
   const gh = fakeUvGh(tmp, 'gh', PINNED_GH.version, true);
   const nowhere = path.join(tmp, 'nowhere');
   // Node, Python and git-lfs cannot be fetched here, as in the test above; uv and gh can.
-  const env = { TMPDIR: tmp, FF_TOOLS_NODE_BASE: nowhere, FF_TOOLS_NODE_ASSET: 'x.tar.gz 00', FF_TOOLS_PYTHON_BASE: nowhere, FF_TOOLS_PYTHON_ASSET: 'x.tar.gz 00', FF_TOOLS_LFS_BASE: nowhere, FF_TOOLS_LFS_ASSET: 'x.tar.gz 00' };
+  const env = { TMPDIR: tmp, FF_TOOLS_NODE_BASE: nowhere, FF_TOOLS_NODE_ASSET: 'x.tar.gz 00', FF_TOOLS_PYTHON_BASE: nowhere, FF_TOOLS_PYTHON_ASSET: 'x.tar.gz 00', FF_TOOLS_LFS_BASE: nowhere, FF_TOOLS_LFS_ASSET: 'x.tar.gz 00', FF_TOOLS_RUSTUP_BASE: nowhere };
   const ok = place(path.join(tmp, 'root'), { ...env, FF_TOOLS_UV_BASE: uv.base, FF_TOOLS_UV_ASSET: `${uv.name} ${uv.sha}`, FF_TOOLS_GH_BASE: gh.base, FF_TOOLS_GH_ASSET: `${gh.name} ${gh.sha}` }, 'ff_place_pinned');
   assert.equal(ok.rc, 0, ok.out);
   assert.ok(fs.existsSync(path.join(tmp, 'root', 'daemon', DAEMON_UV_FOLDER, 'uvx')));
@@ -489,6 +490,152 @@ test('tools.sh ff_place_pinned places uv and gh with node, Python and git-lfs, a
   assert.match(refused.out, /WARNING: Pinned uv: could not download/);
   assert.match(refused.out, /WARNING: Pinned gh: could not download/);
   assert.ok(!fs.existsSync(path.join(tmp, 'root2', 'daemon', DAEMON_UV_FOLDER)) && !fs.existsSync(path.join(tmp, 'root2', 'daemon', DAEMON_GH_FOLDER)));
+});
+
+// w7004: rustup and one Rust toolchain, placed as uv and gh are (tools.sh ff_place_rust), on no PATH.
+test('tools.sh pins rustup and the Rust toolchain as server/rustPin.ts does, for each Mac and Linux build', () => {
+  const sh = fs.readFileSync(TOOLS, 'utf8');
+  assert.equal(/^FF_RUSTUP_VERSION=(\S+)$/m.exec(sh)?.[1], PINNED_RUSTUP.version, 'tools.sh FF_RUSTUP_VERSION follows server/rustPin.ts');
+  assert.equal(/^FF_RUST_TOOLCHAIN=(\S+)$/m.exec(sh)?.[1], PINNED_RUST.toolchain, 'tools.sh FF_RUST_TOOLCHAIN follows server/rustPin.ts');
+  assert.equal(DAEMON_RUST_FOLDER, `rust-${PINNED_RUST.toolchain}`);
+  assert.ok(sh.includes(PINNED_RUSTUP.base.replace(PINNED_RUSTUP.version, '$FF_RUSTUP_VERSION')), 'the download folder is the pin\'s');
+  assert.equal(PINNED_RUSTUP.file, 'rustup-init');
+  assert.ok(sh.includes(`toolchain install $FF_RUST_TOOLCHAIN --profile ${PINNED_RUST.profile} ${PINNED_RUST.components.map((c) => `-c ${c}`).join(' ')} --no-self-update`), 'the install line follows the pin');
+  for (const t of ['darwin-arm64', 'darwin-x64', 'linux-x64', 'linux-arm64'] as const) {
+    const a = PINNED_RUSTUP.assets[t];
+    assert.match(a.sha256, /^[0-9a-f]{64}$/);
+    assert.ok(sh.includes(`"${a.triple} ${a.sha256}"`), `${a.triple} ${a.sha256} (${t}) is pinned in tools.sh`);
+  }
+  assert.equal(sh.match(/^ {4}(Darwin|Linux)\/[A-Za-z0-9_ |/]+\) echo "(aarch64|x86_64)-/gm)?.length, 4, 'tools.sh pins exactly those four builds');
+  assert.ok(!sh.includes(PINNED_RUSTUP.assets['win32-x64'].sha256), "the Windows digest is server/agentRust.ts's alone");
+  assert.ok(!FENCE_READ_ALLOW.includes(DAEMON_RUST_FOLDER), 'nothing but the daemon reads it: workers are not given it back');
+});
+
+/** A rustup-init like the real one's: `toolchain install <v> ...` leaves toolchains/<v>-<triple>/bin/{rustc,cargo} saying `says`, and every call is logged to $FAKE_RUSTUP_LOG. */
+function fakeRustup(dir: string, says: string, triple: string): { base: string; sha: string; asset: string } {
+  const base = path.join(dir, `rustup-${says}-base`);
+  fs.mkdirSync(path.join(base, triple), { recursive: true });
+  const file = path.join(base, triple, 'rustup-init');
+  const tool = (name: string) => `printf '#!/bin/sh\\necho "${name} ${says} (4a4ef493e 2026-03-02)"\\n' >"$d/${name}"; chmod 755 "$d/${name}"`;
+  fs.writeFileSync(
+    file,
+    [
+      '#!/bin/sh',
+      'echo "$* RUSTUP_HOME=$RUSTUP_HOME CARGO_HOME=$CARGO_HOME RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN-unset} DIST=${RUSTUP_DIST_SERVER-unset}" >>"$FAKE_RUSTUP_LOG"',
+      'if [ "$1 $2" = "toolchain install" ]; then',
+      `  d="$RUSTUP_HOME/toolchains/$3-${triple}/bin"; mkdir -p "$d" "$RUSTUP_HOME/downloads" "$RUSTUP_HOME/tmp" "$CARGO_HOME/bin"`,
+      `  ${tool('rustc')}; ${tool('cargo')}`,
+      '  exit 0',
+      'fi',
+      'if [ "$1" = default ]; then echo "default_toolchain = \\"$2\\"" >"$RUSTUP_HOME/settings.toml"; exit 0; fi',
+      'exit 2',
+      '',
+    ].join('\n'),
+  );
+  fs.chmodSync(file, 0o755);
+  const sha = crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+  return { base, sha, asset: `${triple} ${sha}` };
+}
+
+test('tools.sh ff_place_rust: places rustup and the toolchain without the installer mode, keeps a right copy, and a wrong download or a failed install leaves the old copy and a WARNING', { skip: isWin && 'bash: Mac and Linux' }, () => {
+  const tmp = tmpDir('fftoolsrust-');
+  const triple = 'x86_64-unknown-linux-gnu';
+  const v = PINNED_RUST.toolchain;
+  const good = fakeRustup(tmp, v, triple);
+  const log = path.join(tmp, 'rustup.log');
+  const env = { TMPDIR: tmp, FAKE_RUSTUP_LOG: log, RUSTUP_TOOLCHAIN: 'nightly', RUSTUP_DIST_SERVER: 'http://127.0.0.1:9', FF_TOOLS_RUSTUP_BASE: good.base, FF_TOOLS_RUSTUP_ASSET: good.asset };
+  const root = path.join(tmp, 'root');
+  const daemon = path.join(root, 'daemon');
+  const dir = path.join(daemon, DAEMON_RUST_FOLDER);
+  const bin = path.join(dir, 'rustup', 'toolchains', `${v}-${triple}`, 'bin');
+
+  // A dry or no-place run moves and removes nothing.
+  for (const flag of ['FF_TOOLS_DRY', 'FF_TOOLS_NO_PLACE']) {
+    const r = place(root, { ...env, [flag]: '1' }, 'ff_place_rust');
+    assert.equal(r.rc, 1, r.out);
+    assert.ok(!fs.existsSync(root), `${flag} places nothing`);
+  }
+
+  const first = place(root, env, 'ff_place_rust');
+  assert.equal(first.rc, 0, first.out);
+  assert.match(first.out, new RegExp(`Pinned Rust: rustup ${PINNED_RUSTUP.version.replace(/\./g, '\\.')} with Rust ${v.replace(/\./g, '\\.')} put at`));
+  const rustup = path.join(dir, 'bin', 'rustup');
+  fs.accessSync(rustup, fs.constants.X_OK);
+  assert.ok(fs.existsSync(path.join(bin, 'rustc')) && fs.existsSync(path.join(bin, 'cargo')));
+  assert.equal(fs.readFileSync(path.join(dir, '.ff-pinned'), 'utf8').trim(), good.sha, 'stamped with the rustup-init SHA-256');
+  assert.deepEqual(fs.readdirSync(dir).sort(), ['.ff-pinned', 'bin', 'rustup'], 'the stage dropped its cargo folder and log');
+  assert.deepEqual(fs.readdirSync(path.join(dir, 'rustup')).sort(), ['settings.toml', 'toolchains'], 'and its downloads and tmp folders');
+  assert.deepEqual(fs.readdirSync(daemon), [DAEMON_RUST_FOLDER], 'no stage left');
+  assert.ok(toolsOnlyRoot(root, fs.readdirSync(root)), 'a root holding only the pinned rust counts as empty for the first install');
+  // The two calls the spec names, in the stage's own RUSTUP_HOME and CARGO_HOME, with the computer's toolchain override dropped.
+  const calls = fs.readFileSync(log, 'utf8').trim().split('\n');
+  assert.equal(calls.length, 2, calls.join('\n'));
+  assert.match(calls[0]!, new RegExp(`^toolchain install ${v.replace(/\./g, '\\.')} --profile minimal -c clippy -c rustfmt --no-self-update RUSTUP_HOME=\\S+/${DAEMON_RUST_FOLDER}-\\d+\\.part/rustup CARGO_HOME=\\S+/cargo RUSTUP_TOOLCHAIN=unset DIST=unset$`));
+  assert.match(calls[1]!, new RegExp(`^default ${v.replace(/\./g, '\\.')} RUSTUP_HOME=\\S+/rustup CARGO_HOME=\\S+/cargo RUSTUP_TOOLCHAIN=unset DIST=unset$`));
+  assert.ok(!calls.some((c) => /^(--|-y)/.test(c)), "rustup-init's installer mode is never run");
+
+  const again = place(root, env, 'ff_place_rust');
+  assert.match(again.out, /\(kept\)/);
+  assert.equal(fs.readFileSync(log, 'utf8').trim().split('\n').length, 2, 'a kept copy runs nothing');
+
+  // Stage and put-aside leftovers an hour old go; a younger one stays (a live placement's).
+  const old = Math.floor(Date.now() / 1000) - 7200;
+  const young = Math.floor(Date.now() / 1000) - 60;
+  const left = [`${DAEMON_RUST_FOLDER}-${old}.part`, `${DAEMON_RUST_FOLDER}.old-${old}`];
+  for (const n of [...left, `${DAEMON_RUST_FOLDER}-${young}.part`]) fs.mkdirSync(path.join(daemon, n), { recursive: true });
+  place(root, env, 'ff_place_rust');
+  assert.deepEqual(fs.readdirSync(daemon).sort(), [DAEMON_RUST_FOLDER, `${DAEMON_RUST_FOLDER}-${young}.part`].sort());
+  fs.rmSync(path.join(daemon, `${DAEMON_RUST_FOLDER}-${young}.part`), { recursive: true });
+
+  // A wrong SHA-256 on a fresh root: a WARNING, rc 1, and nothing left (no stage, no folder).
+  const fresh = path.join(tmp, 'fresh');
+  const wrongFresh = place(fresh, { ...env, FF_TOOLS_RUSTUP_ASSET: `${triple} ${'0'.repeat(64)}` }, 'ff_place_rust');
+  assert.equal(wrongFresh.rc, 1, wrongFresh.out);
+  assert.match(wrongFresh.out, /WARNING: Pinned Rust: rustup-init has SHA-256 .* not the pinned/);
+  assert.deepEqual(fs.readdirSync(path.join(fresh, 'daemon')), [], 'nothing placed');
+
+  // Over a copy that is not the pinned one's stamp: the old one stays when the new one cannot be had or is wrong.
+  fs.writeFileSync(path.join(dir, '.ff-pinned'), 'other\n');
+  const wrongSha = place(root, { ...env, FF_TOOLS_RUSTUP_ASSET: `${triple} ${'0'.repeat(64)}` }, 'ff_place_rust');
+  assert.equal(wrongSha.rc, 1, wrongSha.out);
+  assert.match(wrongSha.out, /WARNING/);
+  const refused = place(root, { ...env, FF_TOOLS_RUSTUP_BASE: path.join(tmp, 'nowhere') }, 'ff_place_rust');
+  assert.equal(refused.rc, 1, refused.out);
+  assert.match(refused.out, /WARNING: Pinned Rust: could not download/);
+  const bad = fakeRustup(tmp, '1.0.0', triple);
+  const wrongVersion = place(root, { ...env, FF_TOOLS_RUSTUP_BASE: bad.base, FF_TOOLS_RUSTUP_ASSET: bad.asset }, 'ff_place_rust');
+  assert.equal(wrongVersion.rc, 1, wrongVersion.out);
+  assert.match(wrongVersion.out, /WARNING: Pinned Rust: the installed toolchain says rustc 1\.0\.0/);
+  const failing = path.join(tmp, 'failing-base', triple);
+  fs.mkdirSync(failing, { recursive: true });
+  fs.writeFileSync(path.join(failing, 'rustup-init'), '#!/bin/sh\necho "error: no network" >&2\nexit 1\n', { mode: 0o755 });
+  const failed = place(root, { ...env, FF_TOOLS_RUSTUP_BASE: path.dirname(failing), FF_TOOLS_RUSTUP_ASSET: `${triple} ${crypto.createHash('sha256').update(fs.readFileSync(path.join(failing, 'rustup-init'))).digest('hex')}` }, 'ff_place_rust');
+  assert.equal(failed.rc, 1, failed.out);
+  assert.match(failed.out, /WARNING: Pinned Rust: rustup toolchain install .*failed \(error: no network\)/);
+  assert.ok(fs.existsSync(path.join(bin, 'rustc')), 'the copy that was there stays');
+  assert.deepEqual(fs.readdirSync(daemon), [DAEMON_RUST_FOLDER], 'and no stage is left');
+
+  // A good download over the other stamp replaces the copy, and the old one goes.
+  const replaced = place(root, env, 'ff_place_rust');
+  assert.equal(replaced.rc, 0, replaced.out);
+  assert.equal(fs.readFileSync(path.join(dir, '.ff-pinned'), 'utf8').trim(), good.sha);
+  assert.deepEqual(fs.readdirSync(daemon), [DAEMON_RUST_FOLDER]);
+});
+
+test('tools.sh ff_place_pinned places the rust with the other tools, and a refused rustup is only a WARNING', { skip: isWin && 'bash: Mac and Linux' }, () => {
+  const tmp = tmpDir('fftoolsrustall-');
+  const triple = 'x86_64-unknown-linux-gnu';
+  const good = fakeRustup(tmp, PINNED_RUST.toolchain, triple);
+  const nowhere = path.join(tmp, 'nowhere');
+  // Node, Python, git-lfs, uv and gh cannot be fetched here; rustup can.
+  const env = { TMPDIR: tmp, FAKE_RUSTUP_LOG: path.join(tmp, 'rustup.log'), FF_TOOLS_NODE_BASE: nowhere, FF_TOOLS_NODE_ASSET: 'x.tar.gz 00', FF_TOOLS_PYTHON_BASE: nowhere, FF_TOOLS_PYTHON_ASSET: 'x.tar.gz 00', FF_TOOLS_LFS_BASE: nowhere, FF_TOOLS_LFS_ASSET: 'x.tar.gz 00', FF_TOOLS_UV_BASE: nowhere, FF_TOOLS_UV_ASSET: 'x.tar.gz 00', FF_TOOLS_GH_BASE: nowhere, FF_TOOLS_GH_ASSET: 'x.tar.gz 00' };
+  const ok = place(path.join(tmp, 'root'), { ...env, FF_TOOLS_RUSTUP_BASE: good.base, FF_TOOLS_RUSTUP_ASSET: good.asset }, 'ff_place_pinned');
+  assert.equal(ok.rc, 0, ok.out);
+  assert.ok(fs.existsSync(path.join(tmp, 'root', 'daemon', DAEMON_RUST_FOLDER, 'rustup', 'toolchains', `${PINNED_RUST.toolchain}-${triple}`, 'bin', 'cargo')));
+  const refused = place(path.join(tmp, 'root2'), { ...env, FF_TOOLS_RUSTUP_BASE: nowhere, FF_TOOLS_RUSTUP_ASSET: good.asset }, 'ff_place_pinned');
+  assert.equal(refused.rc, 0, refused.out);
+  assert.match(refused.out, /WARNING: Pinned Rust: could not download/);
+  assert.ok(!fs.existsSync(path.join(tmp, 'root2', 'daemon', DAEMON_RUST_FOLDER)));
 });
 
 test('pathWithFirst: the pinned git-lfs goes first and appears once; with none, the PATH is unchanged', () => {

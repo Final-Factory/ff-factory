@@ -86,7 +86,7 @@ export const LEFTOVER_MS = 60 * 60_000;
  * one with a time in its name is that time, never its mtime: a rename keeps the mtime of the copy put aside (w7047 review),
  * so a fresh `.old-<ts>` can carry a months-old one. Never throws; one it cannot remove stays for the next run.
  */
-function tidyLeftovers(tools: string, name: string, now: number): void {
+export function tidyLeftovers(tools: string, name: string, now: number): void {
   let entries: string[];
   try {
     entries = fs.readdirSync(tools);
@@ -112,7 +112,7 @@ function tidyLeftovers(tools: string, name: string, now: number): void {
  * Whether the copy at `dir` is the pinned one, from its stamp: it names the pinned archive, it is a whole-tree stamp (w7064
  * review), and the files there are exactly the stamped ones, none with another hard link; else false and why. As agentGit.ts: a Low worker writes here, so a program is never run to ask (w5717).
  */
-function stamped(s: Spec, dir: string, stampFile: string, archive: string): { ok: boolean; why: string } {
+export function stamped(s: Pick<Spec, 'exes'> & { pin: Pick<PinnedTool, 'version'> }, dir: string, stampFile: string, archive: string): { ok: boolean; why: string } {
   if (!s.exes.every((e) => fs.existsSync(path.join(dir, e)))) return { ok: false, why: 'none there' };
   try {
     const st = JSON.parse(fs.readFileSync(stampFile, 'utf8')) as Stamp;

@@ -7,7 +7,7 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import { agentGitDir, agentGitPathDir } from '../server/agentGit.ts';
 import { agentNodeExe, agentNodePathDir } from '../server/agentNode.ts';
-import { pinnedGh, pinnedUv } from './sharedCaches.ts';
+import { pinnedGh, pinnedRust, pinnedUv } from './sharedCaches.ts';
 import { featureFlags, versionOf, type MachineBaseline, type ToolSource } from '../shared/machineBaseline.ts';
 import { pythonExe } from './benchQueue.ts';
 import { pinnedAgentPython } from '../server/agentPython.ts';
@@ -96,10 +96,11 @@ export const STORE_ALIAS_ONLY = 'missing (only the Microsoft Store alias)';
  * trustedPython: its own pinned copy, else a python on a PATH with no worker-writable folder), and when there is none the
  * command is empty and its value says why: 'missing', or STORE_ALIAS_ONLY (w6899: LothLaptop's daemon had only that).
  */
-export function toolCommands(o: { root?: string; appDir?: string; claude?: string; agentPython?: string | null; platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; exists?: (p: string) => boolean }): Record<string, [string, string[]]> {
+export function toolCommands(o: { root?: string; appDir?: string; claude?: string; agentPython?: string | null; rust?: { rustc: string; cargo: string } | null; platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; exists?: (p: string) => boolean }): Record<string, [string, string[]]> {
   const platform = o.platform ?? process.platform;
   const exists = o.exists ?? fs.existsSync;
   const nodeDir = agentNodePathDir(o.root, platform, exists);
+  const rust = o.rust !== undefined ? (o.rust ?? undefined) : o.root || o.appDir ? pinnedRust(o.root, o.appDir ?? '', platform, { isFile: (p) => exists(p) }) : undefined;
   const gitDir = agentGitPathDir(o.root, platform, exists);
   return {
     agentNode: [nodeDir && o.root ? agentNodeExe(o.root) : 'node', ['--version']],
@@ -116,6 +117,11 @@ export function toolCommands(o: { root?: string; appDir?: string; claude?: strin
     agentPython: agentPythonCommand(o.root, o.appDir, platform, o.env ?? process.env, exists, o.agentPython),
     // w7004 step 3b: the pinned uv agents and the daemon run, once its stamp checks (sharedCaches.ts pinnedUv), else PATH's.
     uv: [(o.root || o.appDir ? pinnedUv(o.root, o.appDir ?? '', platform, { isFile: (p) => exists(p) })?.uv : undefined) ?? 'uv', ['--version']],
+    // w7004: the rustc and cargo of the pinned Rust toolchain once it is placed (sharedCaches.ts pinnedRust), else PATH's.
+    // The daemon passes its decision (rust: the two files, or null for none), so a probe never hashes the Windows copy's
+    // whole tree (about 600 MB) on the event loop; without it, the stamp is checked here.
+    rustc: [rust?.rustc ?? 'rustc', ['--version']],
+    cargo: [rust?.cargo ?? 'cargo', ['--version']],
   };
 }
 
@@ -231,7 +237,7 @@ export function resetHelperFlags(): void {
 }
 
 /** Runs each tool's --version (in parallel, 15 s each) and reads the daemon's feature keys and the install's helpers. */
-export async function probeBaseline(o: { run: ProbeRun; cfg: Record<string, unknown>; root?: string; appDir?: string; home?: string; claude?: string; agentPython?: string | null; platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; exists?: (p: string) => boolean; ps?: (script: string) => Promise<string>; helperWaitMs?: number; daemonExe?: string; helpers?: Record<string, string> }): Promise<MachineBaseline> {
+export async function probeBaseline(o: { run: ProbeRun; cfg: Record<string, unknown>; root?: string; appDir?: string; home?: string; claude?: string; agentPython?: string | null; rust?: { rustc: string; cargo: string } | null; platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; exists?: (p: string) => boolean; ps?: (script: string) => Promise<string>; helperWaitMs?: number; daemonExe?: string; helpers?: Record<string, string> }): Promise<MachineBaseline> {
   const cmds = toolCommands(o);
   // w7093 review: `helpers`, a helper read already finished (the late one a hello went without), is taken as it is, not read again.
   const helpers = o.helpers ? Promise.resolve(o.helpers) : helperFlagsFor(() => installFlags(o.root, o.platform ?? process.platform, o.ps ?? localPs, o.env), o.helperWaitMs ?? 15_000);
