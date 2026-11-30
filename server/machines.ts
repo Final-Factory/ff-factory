@@ -514,6 +514,8 @@ export interface MachineHooks {
   specFor: (info: SessionInfo, m: Machine) => LaunchSpec;
   /** Answers for the MCP tools a session's spec lists. */
   handlersFor: (info: SessionInfo, m: Machine) => Partial<Record<CatalogTool, ToolHandler>>;
+  /** w6998: a move rescue's publish_attachment for worker `info` (stopped or moved), opened by its move_rescue call (M6). */
+  rescuePublish?: (info: SessionInfo, m: Machine, args: Record<string, unknown>) => Promise<string>;
   /** The Claude account the last spec built for a session names, in words safe to show (w1031): kept as SessionInfo.ranAs when a process starts. */
   accountOf?: (sessionId: string) => string | undefined;
   /** Whose own Claude tokens that spec gives (w1076), absent for the machine's account: kept as SessionInfo.ranFor. */
@@ -1478,7 +1480,7 @@ export class MachineManager {
   // ---------------------------------------------------------------- daemon versions
 
   /** What each connected daemon said in its hello. */
-  private readonly hellos = new Map<string, { protocol: number; oldestPortal?: number; daemon?: string; catalog?: string[]; guard?: boolean; agentHosts?: boolean; saveWork?: boolean; moveRescue?: boolean; liveView?: boolean; liveIdleClose?: boolean; liveRestage?: boolean; liveKeep?: boolean; compact?: boolean; ghApp?: boolean; selfUpdate?: number; timedRuns?: boolean; labFixtures?: boolean; steamUpload?: boolean; steamInstall?: boolean; steamStart?: boolean; portalPin?: PortalPinStatus; readFenceSwitch?: boolean; lightFolders?: boolean }>();
+  private readonly hellos = new Map<string, { protocol: number; oldestPortal?: number; daemon?: string; catalog?: string[]; guard?: boolean; agentHosts?: boolean; saveWork?: boolean; moveRescue?: boolean; moveRescueSave?: boolean; liveView?: boolean; liveIdleClose?: boolean; liveRestage?: boolean; liveKeep?: boolean; compact?: boolean; ghApp?: boolean; selfUpdate?: number; timedRuns?: boolean; labFixtures?: boolean; steamUpload?: boolean; steamInstall?: boolean; steamStart?: boolean; portalPin?: PortalPinStatus; readFenceSwitch?: boolean; lightFolders?: boolean }>();
 
   /** Each connected daemon's GPU Whisper (w615), from its hello and its `voice` messages. */
   private readonly voices = new Map<string, RemoteVoiceStatus>();
@@ -3023,7 +3025,7 @@ export class MachineManager {
     if (!m) return;
     switch (msg.type) {
       case 'hello': {
-        this.hellos.set(id, { protocol: msg.protocol, ...(msg.oldestPortal !== undefined ? { oldestPortal: msg.oldestPortal } : {}), daemon: msg.info?.daemon, catalog: msg.catalog, ...(msg.guard ? { guard: true } : {}), ...(msg.agentHosts ? { agentHosts: true } : {}), ...(msg.saveWork ? { saveWork: true } : {}), ...(msg.moveRescue ? { moveRescue: true } : {}), ...(msg.liveView ? { liveView: true } : {}), ...(msg.liveIdleClose ? { liveIdleClose: true } : {}), ...(msg.liveRestage ? { liveRestage: true } : {}), ...(msg.liveKeep ? { liveKeep: true } : {}), ...(msg.compact ? { compact: true } : {}), ...(msg.timedRuns ? { timedRuns: true } : {}), ...(msg.labFixtures ? { labFixtures: true } : {}), ...(msg.steamUpload ? { steamUpload: true } : {}), ...(msg.steamInstall ? { steamInstall: true } : {}), ...(msg.steamStart ? { steamStart: true } : {}), ...(msg.ghApp ? { ghApp: true } : {}), ...(typeof msg.selfUpdate === 'number' ? { selfUpdate: msg.selfUpdate } : {}), ...(msg.portalPin && typeof msg.portalPin === 'object' ? { portalPin: msg.portalPin } : {}), ...(msg.readFenceSwitch ? { readFenceSwitch: true } : {}), ...(msg.lightFolders ? { lightFolders: true } : {}) });
+        this.hellos.set(id, { protocol: msg.protocol, ...(msg.oldestPortal !== undefined ? { oldestPortal: msg.oldestPortal } : {}), daemon: msg.info?.daemon, catalog: msg.catalog, ...(msg.guard ? { guard: true } : {}), ...(msg.agentHosts ? { agentHosts: true } : {}), ...(msg.saveWork ? { saveWork: true } : {}), ...(msg.moveRescue ? { moveRescue: true } : {}), ...(msg.moveRescueSave ? { moveRescueSave: true } : {}), ...(msg.liveView ? { liveView: true } : {}), ...(msg.liveIdleClose ? { liveIdleClose: true } : {}), ...(msg.liveRestage ? { liveRestage: true } : {}), ...(msg.liveKeep ? { liveKeep: true } : {}), ...(msg.compact ? { compact: true } : {}), ...(msg.timedRuns ? { timedRuns: true } : {}), ...(msg.labFixtures ? { labFixtures: true } : {}), ...(msg.steamUpload ? { steamUpload: true } : {}), ...(msg.steamInstall ? { steamInstall: true } : {}), ...(msg.steamStart ? { steamStart: true } : {}), ...(msg.ghApp ? { ghApp: true } : {}), ...(typeof msg.selfUpdate === 'number' ? { selfUpdate: msg.selfUpdate } : {}), ...(msg.portalPin && typeof msg.portalPin === 'object' ? { portalPin: msg.portalPin } : {}), ...(msg.readFenceSwitch ? { readFenceSwitch: true } : {}), ...(msg.lightFolders ? { lightFolders: true } : {}) });
         // GitHub App tokens (w1519): a daemon that keeps them gets the current set at once.
         if (msg.ghApp) this.pushGhAppTokens(id);
         // w1946: a play-only machine's timed runs: what it holds now, so the portal sends again what a restart lost.
@@ -3997,15 +3999,23 @@ export class MachineManager {
     });
   }
 
-  private readonly rescueCalls = new Map<string, { machine: string; sandbox: string; resolve: (r: MoveRescueReport) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
+  private readonly rescueCalls = new Map<string, { machine: string; session: string; sandbox: string; resolve: (r: MoveRescueReport) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
 
   /** Whether a machine's daemon is online and runs the move rescue (w6998: its hello offered `moveRescue`). */
   canMoveRescue(machineId: string): boolean {
     return this.isOnline(machineId) && !!this.hellos.get(machineId)?.moveRescue;
   }
 
+  /**
+   * Whether its daemon's "on" stage has the w7016 review's fixes (hello `moveRescueSave`; w6998, the second review M2). One
+   * that has only the warn stage's code (PR #1661) is read at "warn", so "on" never runs code without them.
+   */
+  canMoveRescueSave(machineId: string): boolean {
+    return this.canMoveRescue(machineId) && !!this.hellos.get(machineId)?.moveRescueSave;
+  }
+
   /** The move rescue of worker `session` on the machine (w6998, machine/moveRescue.ts): what it found, and with `save` kept. */
-  moveRescue(machineId: string, a: { session: string; request: string; sandbox?: string; branch?: string; save: boolean; githubToken?: string }, timeoutMs = 5 * 60_000): Promise<MoveRescueReport> {
+  moveRescue(machineId: string, a: { session: string; request: string; sandbox?: string; branch?: string; save: boolean; githubToken?: string; maxBytes?: number }, timeoutMs = 5 * 60_000): Promise<MoveRescueReport> {
     if (!this.canMoveRescue(machineId)) return Promise.reject(new Error(`${machineId}'s daemon does not run the move rescue now (offline, or it needs a daemon update)`));
     return new Promise<MoveRescueReport>((resolve, reject) => {
       const id = randomUUID();
@@ -4013,9 +4023,9 @@ export class MachineManager {
         this.rescueCalls.delete(id);
         reject(new Error(`machine ${machineId} did not finish the move rescue in ${Math.round(timeoutMs / 60_000)} minutes`));
       }, timeoutMs);
-      this.rescueCalls.set(id, { machine: machineId, sandbox: `${a.session}'s work`, resolve, reject, timer });
+      this.rescueCalls.set(id, { machine: machineId, session: a.session, sandbox: `${a.session}'s work`, resolve, reject, timer });
       try {
-        this.post(machineId, { type: 'move_rescue', id, session: a.session, request: a.request, ...(a.sandbox ? { sandbox: a.sandbox } : {}), ...(a.branch ? { branch: a.branch } : {}), save: a.save, ...(a.githubToken ? { githubToken: a.githubToken } : {}) });
+        this.post(machineId, { type: 'move_rescue', id, session: a.session, request: a.request, ...(a.sandbox ? { sandbox: a.sandbox } : {}), ...(a.branch ? { branch: a.branch } : {}), save: a.save, ...(a.githubToken ? { githubToken: a.githubToken } : {}), ...(a.maxBytes ? { maxBytes: a.maxBytes } : {}) });
       } catch (e) {
         clearTimeout(timer);
         this.rescueCalls.delete(id);
@@ -4093,6 +4103,11 @@ export class MachineManager {
   private async reply(id: string, msg: Extract<FromDaemon, { type: 'rpc' }>): Promise<ToDaemon> {
     let reply: ToDaemon;
     try {
+      // w6998, the w7016 review M6: a move rescue's publish is answered on the strength of its own open move_rescue call to
+      // this machine for this session, whether or not that session still runs (it has usually stopped, and has moved).
+      const rc = msg.rescue && msg.method === 'publish_attachment' ? this.rescueCalls.get(msg.rescue) : undefined;
+      const ri = rc && rc.machine === id && rc.session === msg.sessionId ? this.store.sessions.get(msg.sessionId) : undefined;
+      if (ri && this.hooks?.rescuePublish) return { type: 'rpc_result', id: msg.id, ok: true, text: await this.hooks.rescuePublish(ri, this.require(id), msg.args) };
       const s = this.handle(msg.sessionId);
       if (!s || s.info.machineId !== id) throw new Error('unknown session');
       const h = this.hooks?.handlersFor(s.info, this.require(id))[msg.method];

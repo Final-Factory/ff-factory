@@ -1,7 +1,7 @@
 // w7143: the ssh deploy's remote update lock (server/updateLockRemote.ts, scripts/worker/updateLockHold.ts), run for real in
 // scratch folders on this computer: the Windows holder through the same PowerShell bootstrap the deploy uses (win.LOCAL),
 // the Mac holder through `bash -s`, and two deploys that overlap.
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -13,7 +13,16 @@ import { hold } from '../scripts/worker/updateLockHold.ts';
 import { updateLockFile } from '../scripts/worker/updateLock.ts';
 import { ROOT } from './config.ts';
 
-const scratch = () => fs.mkdtempSync(path.join(os.tmpdir(), 'w7143-'));
+const made: string[] = [];
+const scratch = () => {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'w7143-'));
+  made.push(d);
+  return d;
+};
+// The tests' temp folder must be empty after them (w6835); a holder just ended may still hold a file for a moment on Windows.
+after(() => {
+  for (const d of made) fs.rmSync(d, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+});
 /** The code as the deploy ships it, read from this working tree (lockCode reads HEAD, which a test of uncommitted code lacks). */
 const code = () => {
   const files: Record<string, string> = { 'package.json': '{ "type": "module" }\n' };

@@ -121,8 +121,8 @@ import { movedRequestsOf, type SessionOwner } from '../server/resumable.ts';
 import { LeftoverReaper, answerProcsAsk, installLeftoversShim, readEnvs, readLeases, realInspect, type LeftoverDeps } from './leftovers.ts';
 import { POLL_MS as PROCS_POLL_MS, ProcsBroker, procsMailbox } from './procsBroker.ts';
 import { installPrShim } from './prFlow.ts';
-import { FFU_SLOTS_DEFAULT_MAX, installFfuSlotShim, readFfuSlotsReport, readSlotState, runFfuSlotSweep, slotCheckout } from './ffuSlots.ts';
-import { clonesIn, RESCUE_SCRATCH, runMoveRescue, type RescueTarget } from './moveRescue.ts';
+import { FFU_SLOTS_DEFAULT_MAX, installFfuSlotShim, readFfuSlotsReport, readSlotState, runFfuSlotSweep, slotCheckout, slotsBase } from './ffuSlots.ts';
+import { clonesIn, githubRepoOf, removeScratch, RESCUE_BUDGET_MS, RESCUE_KEPT, RESCUE_SCRATCH, rescueTimeouts, runMoveRescue, MOVE_RESCUE_HELLO, sweepScratch, type RescueTarget } from './moveRescue.ts';
 import type { MoveRescueReport } from '../server/moveRescue.ts';
 import { FfuSlotAutoSweep } from './ffuSlotAutoSweep.ts';
 import { agentNodePathDir, shimNode } from '../server/agentNode.ts';
@@ -2152,7 +2152,7 @@ export class Daemon {
     const targets: RescueTarget[] = [];
     const notes: string[] = [];
     const state = root ? readSlotState(root) : { slots: [] };
-    if (root) for (const s of state.slots) if (s.holder === msg.session || s.freedFrom === msg.session) targets.push({ dir: slotCheckout(root, s.id), label: `ffu ${s.id}`, slot: s.id });
+    if (root) for (const s of state.slots) if (s.holder === msg.session || s.freedFrom === msg.session) targets.push({ dir: slotCheckout(root, s.id), label: `ffu ${s.id}`, slot: s.id, commonDir: path.join(slotsBase(root), 'repo') });
     const sb = msg.sandbox ? this.pool.list().find((x) => x.id === msg.sandbox) : undefined;
     // The w7016 review, H1: a sandbox another worker runs in now, or one on another branch than the moved worker's, is not
     // this worker's to read: its files are that worker's. (The portal sends no sandbox another worker holds, running or not.)
@@ -2161,7 +2161,22 @@ export class Daemon {
     else if (sb && msg.branch && sb.kind !== 'light' && sb.branch && sb.branch !== msg.branch) notes.push(`sandbox ${sb.id} was not read: it is on ${sb.branch} now, not ${msg.branch}`);
     else if (sb?.path) for (const dir of await clonesIn(sb.path, 2)) targets.push({ dir, label: dir === sb.path ? `sandbox ${sb.id}` : `${sb.id}/${path.relative(sb.path, dir).split(path.sep).join('/')}` });
     const temp = this.sessionTemps(msg.session).find((d) => fs.existsSync(d));
-    const scratch = path.join(temp ?? this.sessionTemp(msg.session), RESCUE_SCRATCH);
+    // The third review, H2: in the daemon's own folder, never the worker's temp folder, where a planted symlink at the
+    // archive's name made the daemon overwrite the file it named. Removed once the rescue ends (what it held is published).
+    const scratchName = (s: string) => s.replace(/[^A-Za-z0-9_-]/g, '-').slice(0, 64);
+    const scratch = path.join(appDirOfConfig(this.cfg), RESCUE_SCRATCH, scratchName(msg.session));
+    // The eighth review of PR #1673, L-5: what a crash, a restart or a remove that failed left of earlier rescues (an hour
+    // old, and not a running one's) goes now.
+    try {
+      const swept = sweepScratch(path.dirname(scratch), new Set([...this.moveRescues.keys()].map(scratchName)));
+      if (swept.removed.length || swept.failed.length) log(`move rescue (w6998): swept ${swept.removed.length} old scratch folder(s)${swept.failed.length ? `; ${swept.failed.join(', ')} would not go` : ''}`);
+    } catch (e) {
+      log(`move rescue (w6998): the scratch sweep failed: ${(e as Error).message}`);
+    }
+    // The second review, L3: every step ends inside the portal's five-minute wait at "on", so a publish never comes after
+    // the call it serves has closed.
+    const deadline = Date.now() + RESCUE_BUDGET_MS;
+    const time = rescueTimeouts(deadline);
     const report = await runMoveRescue({
       session: msg.session,
       request: msg.request,
@@ -2169,25 +2184,59 @@ export class Daemon {
       targets,
       ...(temp ? { tempDir: temp } : {}),
       scratch,
-      // A read (READ_ONLY_GIT) gets a minute; a snapshot or a push its five (the w7016 review, M3).
+      deadline,
+      // The sixth review of PR #1673, S-1: a game sandbox borrows the main clone's objects, and no other's.
+      objectStores: [path.join(this.cfg.repoPath, '.git', 'objects'), path.join(this.cfg.repoPath, 'objects')],
+      // S-2: a bundle that could not be published is kept here, since nothing is left in the checkout.
+      keep: path.join(appDirOfConfig(this.cfg), RESCUE_KEPT),
+      // The second review, L4: a sandbox or slot another worker took during the rescue is not saved as this one's.
+      stillOurs: (t) => {
+        if (t.slot && root) {
+          const h = readSlotState(root).slots.find((s) => s.id === t.slot)?.holder;
+          return h && h !== msg.session ? `${t.label} was not saved: worker ${h} took it during the rescue` : undefined;
+        }
+        const inSb = !!sb?.path && (path.resolve(t.dir) + path.sep).startsWith(path.resolve(sb.path) + path.sep);
+        const now = inSb && sb ? this.placedIn(sb.id).filter((s) => s !== msg.session) : [];
+        return now.length ? `${t.label} was not saved: worker ${now.join(', ')} took it during the rescue` : undefined;
+      },
+      // A read (READ_ONLY_GIT) gets a minute; a snapshot or a push what is left of the rescue's time (the w7016 review, M3).
       git: (args, cwd, env) =>
         new Promise((resolve) =>
-          gitExecFile(args, { cwd, env: { ...process.env, ...env }, timeout: env?.GIT_OPTIONAL_LOCKS === '0' ? 60_000 : 5 * 60_000, maxBuffer: 16 * 1024 * 1024, windowsHide: true }, (err, out, e) =>
+          gitExecFile(args, { cwd, env: { ...process.env, ...env }, timeout: time.git(env?.GIT_OPTIONAL_LOCKS === '0'), maxBuffer: 16 * 1024 * 1024, windowsHide: true }, (err, out, e) =>
             resolve({ code: err ? (typeof (err as unknown as { code?: unknown }).code === 'number' ? ((err as unknown as { code: number }).code) : 1) : 0, out, err: e || (err ? err.message : '') }),
           ),
         ),
       // Published as the old session's own file (the portal answers its publish_attachment while it is known there).
       publish: async (file) => {
         const text = await publishAttachmentFromMachine(this.cfg.portalUrl, this.cfg.token, path.dirname(file), [path.dirname(file)], { file }, (a) =>
-          this.calls.call({ type: 'rpc', id: randomUUID(), sessionId: msg.session, method: 'publish_attachment', args: a }, 120_000),
+          // `rescue`: the move_rescue call it serves, which lets the portal answer it for a session that has stopped or moved
+          // (the w7016 review, M6).
+          this.calls.call({ type: 'rpc', id: randomUUID(), sessionId: msg.session, method: 'publish_attachment', args: a, rescue: msg.id }, time.publish()),
         );
         const id = /att_[a-z0-9]{12}/.exec(text)?.[0];
         if (!id) throw new Error(`the publish answered no attachment id: ${text.slice(0, 120)}`);
         return id;
       },
       ...(msg.githubToken ? { pushEnv: githubNetEnv(msg.githubToken) } : {}),
+      ...(msg.maxBytes ? { maxBytes: msg.maxBytes } : {}),
+      // The fifth review of PR #1673, L-D: only a repository GitHub says is private is pushed to (moveRescue.ts privateOnly).
+      originPrivate: async (url, timeoutMs) => {
+        const r = githubRepoOf(url);
+        if (!r) return undefined;
+        const res = await fetch(`https://api.github.com/repos/${r.owner}/${r.repo}`, {
+          headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'ff-factory-move-rescue', ...(msg.githubToken ? { Authorization: `Bearer ${msg.githubToken}` } : {}) },
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+        if (!res.ok) return undefined;
+        const p = ((await res.json()) as { private?: unknown }).private;
+        return typeof p === 'boolean' ? p : undefined;
+      },
+    }).finally(() => {
+      // The eighth review, M-3: a remove that fails is logged, never the report's end (sweepScratch takes the folder later).
+      const left = removeScratch(scratch);
+      if (left) log(`move rescue (w6998): ${scratch} was not removed (${left}); a later rescue sweeps it`);
     });
-    if (notes.length) report.notes = notes;
+    if (notes.length) report.notes = [...notes, ...(report.notes ?? [])];
     const earlier = (state.rescues ?? []).filter((r) => r.holder === msg.session || r.holder === msg.session.slice(0, 8));
     if (earlier.length) report.slotRescues = earlier.map((r) => ({ branch: r.pushedAs ?? r.branch, pushed: r.pushed, slot: r.slot }));
     log(`move rescue (w6998): ${msg.session} (${msg.request}), ${msg.save ? 'saved' : 'read only'}: ${report.checkouts.map((c) => `${c.label} ${c.dirty}/${c.unpushed}${c.rescue ? ` -> ${c.rescue.ref}${c.rescue.pushed ? ' pushed' : ''}` : ''}`).join(', ') || 'no checkouts'}; temp ${report.temp ? `${report.temp.files} file(s)${report.temp.attachment ? ` -> ${report.temp.attachment}` : ''}` : 'none'}`);
@@ -3571,8 +3620,9 @@ export class Daemon {
       ...(this.voice ? { voice: this.voice.status() } : {}),
       // It saves a sandbox's uncommitted work before the portal releases it (w656).
       saveWork: true,
-      // It reads, and at the "on" stage pushes and publishes, a worker's work before a move takes its request (w6998).
-      moveRescue: true,
+      // It reads, and at the "on" stage pushes and publishes, a worker's work before a move takes its request (w6998), with
+      // the reviews' fixes (moveRescueSave: the portal saves only with this one).
+      ...MOVE_RESCUE_HELLO,
       // It keeps GitHub App installation tokens for its runs (w1519, gh_app_tokens).
       ...(this.ghApp ? { ghApp: true } : {}),
       // It streams a sandbox's running game for a live view (w1398, docs/live-view.md), and says which views run (w1509).
