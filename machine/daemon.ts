@@ -2625,7 +2625,7 @@ export class Daemon {
       // ff-pr (w1478): a worker's push, PR, landed check and merge on green, one command each.
       installPrShim(bin, node);
       // w5836: python where a macOS or Linux machine has only python3, for the documented `python "$FF_SKILLS/…"` commands.
-      // w7004 step 6: it looks in the agents' python's folder first, the one their PATH has before the computer's.
+      // w7004 step 6: it runs the agents' pinned python once placed; whether it is wanted comes from the computer's PATH.
       // w7004 step 6d: each folder it is written in is kept, so a late hit on the agents' python rewrites it there.
       this.pythonShimBins.add(bin);
       // w7004 step 6e: wanted or not from the computer's PATH, pointed at the pinned python when there is one, so the retry
