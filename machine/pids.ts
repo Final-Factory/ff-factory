@@ -41,22 +41,65 @@ export const rawBootMs = (now = Date.now(), uptimeS = os.uptime()): number => no
  */
 let anchor: { file?: string; boot: number; savedUptime: number } | undefined;
 
+/**
+ * w7207 (review of game PR #4534): how far the anchor's last save may lie before this boot's raw start and still be this
+ * boot's. Every save of an earlier boot happened before that boot ended, so before this boot began; a save of this boot
+ * came after its start. `uptime >= saved uptime` alone takes an earlier boot's anchor whenever that boot ran less long
+ * than this one has (power flapping: a short boot, a cut, a longer one). A few seconds cover the clocks' rounding (os.uptime
+ * is whole seconds on some systems); a clock set back since the save makes an earlier boot's anchor look newer (it is then
+ * taken, an earlier boot: fewer locks dead, the safe side), and only a clock set forward by more than the uptime the last
+ * save was made at plus this makes this boot's own anchor look older (a daemon restarted in the minute after such a step).
+ * Chosen over a boot id: Linux has /proc/sys/kernel/random/boot_id and macOS kern.bootsessionuuid, but Windows has none a
+ * process reads without a subprocess or the registry, and the save time works the same on all three.
+ */
+export const ANCHOR_SAVE_SLACK_MS = 5_000;
+
+/** The anchor file's last save (ms): its `at`, or its boot plus its uptime when that is later or `at` is unreadable. */
+export function anchorSavedMs(s: { boot?: unknown; uptime?: unknown; at?: unknown }): number | undefined {
+  const at = typeof s.at === 'string' ? Date.parse(s.at) : NaN;
+  const sum = typeof s.boot === 'number' && typeof s.uptime === 'number' ? s.boot + s.uptime * 1000 : NaN;
+  const best = Math.max(Number.isFinite(at) ? at : -Infinity, Number.isFinite(sum) ? sum : -Infinity);
+  return Number.isFinite(best) ? best : undefined;
+}
+
+/** Whether an anchor file read back is an earlier boot's by its last save (w7207): saved before this boot's raw start. */
+export const anchorFromEarlierBoot = (s: { boot?: unknown; uptime?: unknown; at?: unknown }, rawBoot: number): boolean => {
+  const saved = anchorSavedMs(s);
+  return saved === undefined || saved < rawBoot - ANCHOR_SAVE_SLACK_MS;
+};
+
+/**
+ * w7207 warn-only (lothsahn's lockout rule: a change in what gets freed ships warn-only first): an anchor that passes the
+ * uptime test but was saved before this boot began is still taken, as before, and initBootAnchor says so here for the
+ * daemon to log. Taking it keeps the earlier boot, so fewer locks read as dead: the old answer. Turning it on (start the
+ * anchor again instead) is a later stage, once those lines have shown only earlier boots' anchors.
+ */
+export let bootAnchorWarning: string | undefined;
+
 export function initBootAnchor(file: string | undefined, now = Date.now(), uptimeS = os.uptime()): number {
   let boot = rawBootMs(now, uptimeS);
+  bootAnchorWarning = undefined;
   if (file) {
     try {
-      const s = JSON.parse(fs.readFileSync(file, 'utf8')) as { boot?: number; uptime?: number };
-      if (typeof s.boot === 'number' && typeof s.uptime === 'number' && uptimeS >= s.uptime) boot = Math.min(boot, s.boot);
+      const s = JSON.parse(fs.readFileSync(file, 'utf8')) as { boot?: number; uptime?: number; at?: string };
+      if (typeof s.boot === 'number' && typeof s.uptime === 'number' && uptimeS >= s.uptime) {
+        if (anchorFromEarlierBoot(s, boot)) {
+          bootAnchorWarning =
+            `boot anchor: ${file} was last saved ${s.at ?? '?'} (uptime ${s.uptime} s), before this boot began ` +
+            `${new Date(boot).toISOString()}: an earlier boot's (w7207, warn-only: kept, so its boot ${new Date(s.boot).toISOString()} is used)`;
+        }
+        boot = Math.min(boot, s.boot);
+      }
     } catch {
       // none yet, or unreadable: this boot starts its anchor here
     }
   }
   anchor = { file, boot, savedUptime: -1 };
-  save(uptimeS);
+  save(uptimeS, now);
   return boot;
 }
 
-function save(uptimeS: number) {
+function save(uptimeS: number, now = Date.now()) {
   if (!anchor?.file) return;
   try {
     // w7132 review: written to a temp file, flushed, then renamed over the old one, so a daemon killed mid-write leaves
@@ -65,7 +108,7 @@ function save(uptimeS: number) {
     const tmp = `${anchor.file}.${process.pid}.tmp`;
     const fd = fs.openSync(tmp, 'w');
     try {
-      fs.writeSync(fd, JSON.stringify({ boot: anchor.boot, uptime: uptimeS, at: new Date().toISOString() }));
+      fs.writeSync(fd, JSON.stringify({ boot: anchor.boot, uptime: uptimeS, at: new Date(now).toISOString() }));
       fs.fsyncSync(fd);
     } finally {
       fs.closeSync(fd);
@@ -83,13 +126,14 @@ export function bootedAtMs(now = Date.now(), uptimeS = os.uptime()): number | un
   const raw = rawBootMs(now, uptimeS);
   const moved = raw < anchor.boot;
   if (moved) anchor.boot = raw;
-  if (moved || uptimeS - anchor.savedUptime >= 60) save(uptimeS);
+  if (moved || uptimeS - anchor.savedUptime >= 60) save(uptimeS, now);
   return anchor.boot;
 }
 
 /** Tests: forget this process's anchor. */
 export const resetBootAnchor = () => {
   anchor = undefined;
+  bootAnchorWarning = undefined;
 };
 
 /**
@@ -106,6 +150,10 @@ export const BOOT_CLOCK_SLACK_MS = 10 * 60_000;
  * Written within the slack before it: dead unless the pid runs as ours (a holder we may signal: the daemon's own owner
  * process, a worker's player_slots.py or bench_queue.py helper); a foreign (EPERM) pid there is a system process that took
  * the number. Written after the boot, or `boot` unknown (undefined: a test's injected world), it says nothing (false).
+ * Known gap (w7206 review P3): the anchor is the earliest boot the daemon has seen, so a wall clock set forward by more than
+ * the slack BEFORE the daemon first starts in a boot moves the anchor too; a lock written before that step (by a process
+ * the daemon did not start, in those first minutes) can then read as before the boot. Rare: a step that large comes from a
+ * wrong hardware clock, corrected within the first minute online, before most locks are written.
  */
 export function lockDeadSinceBoot(writtenMs: number, pid: number, boot: number | undefined, ours: (pid: number) => boolean = (p) => pidState(p) === 'ours'): boolean {
   if (boot === undefined || !Number.isFinite(writtenMs) || !Number.isFinite(boot) || writtenMs >= boot) return false;
