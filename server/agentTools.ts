@@ -217,7 +217,13 @@ export function claudeFirstPath(env: NodeJS.ProcessEnv, claude: string | undefin
   if (!claude) return;
   const p = platform === 'win32' ? path.win32 : path.posix;
   if (!p.isAbsolute(claude)) return;
-  prependPath(env, p.join(home, '.local', 'bin'), platform);
+  // Spelled as the script spells it, "$HOME/.local/bin": a HOME that differs from the profile folder (its case, a trailing
+  // slash) missed the script's match (w7166). On Windows only a HOME with a drive letter, which Git Bash turns into the same
+  // /c/... form as the PATH entry; else the profile folder, as before.
+  const h = env.HOME;
+  const sep = platform === 'win32' ? '\\' : '/';
+  const own = h && (platform === 'win32' ? /^[A-Za-z]:[\\/]/.test(h) : h.startsWith('/')) ? h : undefined;
+  prependPath(env, own ? `${own}${sep}.local${sep}bin` : p.join(home, '.local', 'bin'), platform);
   prependPath(env, p.dirname(claude), platform);
 }
 

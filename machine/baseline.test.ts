@@ -7,6 +7,7 @@ import { agentClaude, pinnedClaude, probeBaseline, resolveTool, toolCommands, to
 import { installHelpersOf } from './installSsh.ts';
 import { AGENT_NODE } from '../server/agentNode.ts';
 import { AGENT_GIT } from '../server/agentGit.ts';
+import { PINNED_GH, PINNED_UV } from '../server/uvGhPin.ts';
 import { DAEMON_PYTHON } from '../server/daemonPythonPin.ts';
 import { FEATURE_KEYS, NON_FEATURE_KEYS, PINNED_DAEMON_NODE, PINNED_TOOLS, ROOT_TOOLS, baselineDrift, daemonNodePinLine, driftLine, pinnedToolsLine, featureFlags, flagValue, portalSettings, sanitizeBaseline, versionOf } from '../shared/machineBaseline.ts';
 
@@ -177,6 +178,8 @@ test("w7004: every pin is the version the repo places: node, python, git, and th
     assert.equal(pins.python, DAEMON_PYTHON.version, os);
     assert.equal(pins.claude, sdk.claudeCodeVersion, os);
     assert.ok(ROOT_TOOLS[os].includes('uv') && ROOT_TOOLS[os].includes('gh'), os);
+    assert.equal(pins.gh, PINNED_GH.version, os);
+    assert.equal(pins.uv, PINNED_UV.version, os);
   }
   assert.equal(`v${PINNED_TOOLS.linux.daemonNode}`, shVar('FF_NODE_VERSION'));
   assert.equal(PINNED_TOOLS.linux.python, shVar('FF_PYTHON_VERSION'));
@@ -188,14 +191,15 @@ test('w7004: pinnedToolsLine names each tool off its pin or not run from the roo
   const b = (tools: Record<string, string>) => ({ tools, flags: {} });
   assert.equal(
     pinnedToolsLine('win32', b({ claude: '2.1.312', 'claude.from': 'profile', uv: '0.11.26', 'uv.from': 'profile', gh: '2.102.0', 'gh.from': 'system', python: '3.13.17', 'python.from': 'ffw' })),
-    'off the pins: claude 2.1.312, not the pinned 2.1.323, from profile; gh from system; uv from profile',
+    'off the pins: claude 2.1.312, not the pinned 2.1.323, from profile; gh 2.102.0, not the pinned 2.106.0, from system; uv 0.11.26, not the pinned 0.13.10, from profile',
   );
   assert.equal(pinnedToolsLine('win32', b({ claude: '2.1.323', 'claude.from': 'ffw', git: '2.56.1.windows.1', 'git.from': 'ffw' })), undefined);
   // git and bash from the system are expected on a Mac or Linux, and their version has no pin there.
   assert.equal(pinnedToolsLine('linux', b({ git: '2.43.0', 'git.from': 'system', bash: '5.2', 'bash.from': 'system' })), undefined);
   assert.equal(pinnedToolsLine('darwin', b({ daemonNode: '26.5.0' })), 'off the pins: daemonNode 26.5.0, not the pinned 24.22.1');
   // A daemon before w7004 reports no .from: versions only.
-  assert.equal(pinnedToolsLine('win32', b({ uv: '0.12.3', python: '3.10.11' })), 'off the pins: python 3.10.11, not the pinned 3.13.17');
+  assert.equal(pinnedToolsLine('win32', b({ uv: '0.12.3', python: '3.10.11' })), 'off the pins: python 3.10.11, not the pinned 3.13.17; uv 0.12.3, not the pinned 0.13.10');
+  assert.equal(pinnedToolsLine('linux', b({ gh: '2.106.0', 'gh.from': 'ffw', uv: '0.13.10', 'uv.from': 'ffw' })), undefined, 'gh and uv on their pins, from the root');
   assert.equal(pinnedToolsLine('win32', b({ python: 'missing' })), 'off the pins: python missing, not the pinned 3.13.17');
   assert.equal(pinnedToolsLine(undefined, b({ python: '1' })), undefined);
   assert.equal(pinnedToolsLine('win32', undefined), undefined);
