@@ -463,7 +463,7 @@ Limits:
 - Same as the write half: the guard (server/daemonReads.ts) still decides what a worker's own tools may read; the fence
   is what holds for every process the worker starts.
 
-## The read log: what workers open outside the work folder (w6599 Windows, w7024 macOS)
+## The read log: what workers open outside the work folder (w6599 Windows, w7024 macOS, w7025 Linux)
 
 lothsahn, 2026-11-27, choosing after w6599's research (r398: every Windows route that refuses reads by default and keeps Git
 Bash, node, editors and players working needs a third-party driver): "Keep today's fence and add read logging only". So the
@@ -599,7 +599,7 @@ folder and flags it, refusing nothing. It logs paths and the reading program onl
   not group membership as the old message said. The message now names the provider that refused. BEAST was the same (w6990:
   43 of 44 tries denied; one `4201`, the instance gone before its providers were enabled, which a test sharing the live
   session's name may have caused, a guess: tests now use their own). The elevated helper above is the fix.
-- macOS is below (w7024); Linux is a later stage.
+- macOS and Linux are below (w7024, w7025).
 
 ### The read log on macOS (w7024)
 
@@ -669,6 +669,81 @@ which needs Full Disk Access (eslogger(1)). So, as on Windows, only a small help
     refuses nothing, so no harm beyond that);
   - the step runs the installed daemon's own code as root, the same trust as the installer itself.
 - Linux is a later stage.
+
+### The read log on Linux (w7025)
+
+Same records, caps, files and off switch as Windows above; only the helper differs.
+
+- **The helper** is `machine/linuxReadLog.py` (Python's standard library only, run as `/usr/bin/python3 -I -S -B`). Root
+  serves it as `ffw-readlog.service`. It puts a fanotify notification mark (`FAN_OPEN`, `FAN_OPEN_EXEC`, by file handle
+  and name) on each real file system, and skips proc, sysfs, cgroup and the other pseudo ones. It also skips FUSE file
+  systems: their server, which may be the account's own, answers root's open of the mount's folder and could stall the
+  helper there, so reads on a FUSE mount are not logged. Each handle becomes a path by `open_by_handle_at` against a
+  read-only open of the mount's folder (the kernel refuses an `O_PATH` one with EBADF), and the path is read from that
+  `O_PATH` result's `/proc/self/fd` link: no file is read. It follows processes with
+  the kernel's proc connector (fork, exec, uid change, exit). The daemon sends its agent hosts as `pid:start time`, and a
+  host is taken only when it is the daemon's uid and started within 90 s before to 5 s after the time given. A child is
+  followed only when it has the daemon's uid and did not start before its parent; children of children are followed the
+  same way. An orphan left in an `ffw-agent-*.scope` is root 0, `a worker process in an agent scope`. A lost netlink
+  batch (ENOBUFS) or a fanotify overflow is counted in the hourly stat line and followed by a walk of /proc. It records
+  paths and process images, never contents. It blocks nothing: the group is FAN_CLASS_NOTIF, which cannot refuse an
+  open.
+- **The socket** is `/run/ffw-readlog/readlog.sock`. Its folder is the unit's RuntimeDirectory, root's and 0755; the
+  socket is bound under umask 077 and given to the daemon's uid. The helper checks each client's peer credentials
+  (SO_PEERCRED) and serves only a process that has the daemon's uid, has `no_new_privs` off and runs in a cgroup whose
+  leaf is the daemon's unit (`com.fffactory.daemon.service`). The cgroup leaf is no barrier on its own: the user's
+  systemd delegates its tree to the account, so any process of the account can move itself into the daemon's unit
+  (w7106 L1). The barrier is `no_new_privs`, which every fenced worker has (Landlock needs it). So while the write lock
+  is on (`writeLock`), no worker can open the channel or switch logging off; one that tries gets `{"event":"refused"}`
+  and is closed. With the fence off, a worker is an unfenced process of the account and can do this, as it can already
+  edit daemon.json or stop the daemon. The helper serves one client at a time and refuses every other while it runs
+  (`{"event":"refused","why":"busy"}`, and a journal line), so even a client that passes the check cannot push the
+  daemon off its socket. A daemon that restarts gets in because its old connection closes when it exits. The daemon
+  logs a `WARNING` when the helper closes its socket while it runs, and when it is refused as busy. The pid in the
+  peer credentials is read in `/proc` after accept. Where the kernel gives `SO_PEERPIDFD` (6.5+), the helper then
+  checks through the pidfd that the connecting process still lives, so its pid was not handed to another process in
+  between (w7106 L2). Where Landlock has ABI 9, the fence also denies a worker any connect under `/run/ffw-readlog`
+  (`--deny-unix`; biscuit has ABI 8, so there the peer check alone holds). Node cannot read peer credentials, so the
+  daemon trusts the socket only when the socket's folder and every folder above it are root's, written by nobody
+  else, and not links (`socketDirProblem`). There is no own-child fallback, since fanotify needs root. Without the
+  unit the daemon logs `read log: off for now, ffw-readlog.service is not serving (...)` and tries again hourly.
+- **The install** (`scripts/worker/readLogUnit.sh`, run by `readLogUnit.ts`) is part of the installer's one sudo
+  prompt, and only at a terminal: an unattended update, or a run with no terminal or inside an agent, never runs
+  sudo. It reports the unit as helper drift, `readLogUnit missing`, which the next install at a terminal puts right.
+  The step's text goes on sudo's command line, read from this install's own code, and the helper's source goes on its
+  stdin, checked against the SHA-256 given there. Every path is fixed. The design answers each finding of w7008's
+  review of the Windows helper (#1658):
+  - **The helper's folder.** `/usr/local/libexec/ffw-readlog` is made with `mkdir -m 0755` under parents checked to be
+    root's alone, so it is never writable by anyone else, even for a moment. A folder that is already there but not
+    root's alone, or that holds anything other than root's own single-link files, is refused and left as it is: never
+    trusted, never deleted (F1).
+  - **No reuse.** The helper is always a fresh copy, written in that folder, checked and moved into place as
+    `ffreadlog-<sha>.py`; earlier copies are deleted (F1).
+  - **The unit file.** Its text is written with mktemp inside `/etc/systemd/system` and moved over, so no temp folder
+    another account writes is involved (F2).
+  - **The unit's limits.** Capabilities are bounded to SYS_ADMIN, DAC_READ_SEARCH, SYS_PTRACE, NET_ADMIN and CHOWN, with
+    `ProtectSystem=strict`, `NoNewPrivileges`, `RestrictNamespaces`, `RestrictSUIDSGID`, `ProtectKernelLogs`,
+    `ProtectHostname` and only AF_UNIX and AF_NETLINK sockets. `PrivateTmp` and `ProtectHome` are left out on purpose:
+    both give the helper its own view of mounts, and it resolves the paths of opens through its view.
+
+  The uninstall removes the unit and the folder, under the same checks. Without a terminal it prints the sudo
+  commands to run, chained in one line.
+- **What is left (by design):** the installer's own process is the trust root at its sudo prompt, as on every OS. A
+  process of the account without `no_new_privs` (a worker with the fence off, or one that escaped it, for example with
+  `systemd-run --user`) can pass the peer check, since it can move into the daemon's unit. It still cannot take the
+  socket from a running daemon (busy), only connect while no daemon does. That is the same reach as editing
+  daemon.json. pid reuse for the roots within the 90 s window is negligible (pid_max is 4194304 on biscuit). For the
+  peer check, the pidfd test above closes it on 6.5+ kernels. On older kernels a short race remains, and each try
+  leaves a journal line.
+- **The allowlist** is `readAllowLinux`, and each entry carries its reason in the code. On it: the work root, /usr,
+  /bin, /sbin and the lib folders, /etc, /opt, /snap and its real path, the DNS stub's folder, the font cache, and `/`
+  plus each folder above the work root as exact entries (the folder itself, not what is in it). Not on it: home
+  folders, /tmp, /run/user and /dev/shm, since a read there is what the log is for.
+- **The off switch** is daemon.json `readLog: off`, or `ops_worker machine_update read_log off` (Windows and Linux),
+  or the installer's `--read-log off`. With it off, the daemon never connects, and the helper marks nothing without a
+  client.
+- CI's `Read log as root (Linux)` job runs the real helper and the real unit as root
+  (`FF_READLOG_ROOT_TEST=1`); everywhere else those tests are skipped.
 
 **The ops worker is not a fenced worker** (w7015, lothsahn, 2026-11-29: "allow ops workers to always read. The C drive
 ... This is just for reads"). The fences and the read log here bind the sandbox workers, whose C: rules are unchanged. The

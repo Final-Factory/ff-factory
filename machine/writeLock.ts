@@ -126,6 +126,9 @@ export function writeLockArgs(p: WriteLockPaths): string[] {
   // w5562: the user bus and the systemd user manager's own sockets, through which `systemd-run --user` starts a job
   // outside the lock (measured escaping on biscuit, w5463). Needs Landlock ABI 9 (Linux 7.1); a no-op before it.
   if (p.runtimeDir) args.push('--deny-unix', path.join(p.runtimeDir, 'bus'), '--deny-unix', path.join(p.runtimeDir, 'systemd'));
+  // w7025: the read log's root helper's socket folder. Its peer check (no no_new_privs) refuses a worker already; this keeps
+  // workers from even connecting once Landlock can (ABI 9).
+  if (p.runtimeDir) args.push('--deny-unix', '/run/ffw-readlog');
   if (p.home) args.push('--rw', path.join(p.home, '.config', 'unity3d'), '--rw', path.join(p.home, '.local', 'share', 'unity3d'));
   // Unity ignores TMPDIR for its sockets (/tmp/Unity-Upm-<pid>.sock, Unity-ShaderCompilerIPC-*.sock, ilpp.sock-<hash>)
   // and its shader compiler's lock (/tmp/Unity-ShaderCompilerIPC-*.lock, opened O_RDONLY|O_CREAT and flock'd), and its
