@@ -4,7 +4,7 @@
  */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
+import { tmpDir } from '../server/testTmp.ts';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { gitSpawnSync } from '../server/safeGit.ts';
@@ -41,7 +41,7 @@ export function fileLink(target: string, at: string): boolean {
 
 /** A bare origin and a clone of it with one pushed commit on `work`. */
 export function setup(): { root: string; origin: string; clone: string } {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'w6998-'));
+  const root = tmpDir('w6998-');
   const origin = path.join(root, 'origin.git');
   const clone = path.join(root, 'clone');
   fs.mkdirSync(origin);
