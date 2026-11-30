@@ -75,7 +75,8 @@ test('startFileText: the same bytes for any appDir; Windows CRLF ASCII without t
   assert.ok(!win.includes('D:\\') && !win.includes('F:\\') && !win.includes('V:\\'), 'no machine path inside');
   assert.ok(/^[\x00-\x7f]*$/.test(win), 'ASCII only');
   assert.ok(win.startsWith('@echo off\r\n'));
-  assert.ok(win.includes('\r\nsetlocal\r\n') && win.includes(':go\r\nset "tries="\r\nstart '), 'the counter stays out of the runner');
+  assert.ok(win.includes('\r\nsetlocal\r\n') && win.includes(':go\r\nset "tries="\r\n'), 'the counter stays out of the runner');
+  assert.ok(win.indexOf('set "tries="') < win.indexOf('start "" /d'), 'cleared before the start (w7269 put its listener check between)');
   assert.ok(win.includes('w7115') && win.includes('FF Factory'));
   assert.equal(win.replace(/\r\n/g, '').includes('\n'), false, 'no LF-only line');
   assert.ok(win.endsWith('\r\n'));
