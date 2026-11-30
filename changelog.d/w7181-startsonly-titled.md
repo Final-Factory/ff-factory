@@ -1,0 +1,1 @@
+- The daemon now points the ffu installer's own Windows Startup line (`@start "<runner>" /min /d "<root>" cmd /c run.cmd`) at the standard start file; #1743 had refused it as "does more than start this runner" on LothDesktop (w7181).

@@ -252,6 +252,14 @@ test('winStartsOnly (Windows): only one direct start of this runner, or a pointe
   assert.ok(!winStartsOnly(`@start "" /d "${other}" cmd /c "${other}\\run.cmd"\r\n`, root), 'another runner');
   assert.ok(!winStartsOnly(`${pointerText('win32', WFILE, root)}echo more\r\n`, root), 'a pointer with more added');
   assert.ok(!winStartsOnly('', root));
+  // the ffu installer's own line, as found on LothDesktop after #1743 deployed: a titled start, a bare run.cmd under /d
+  const ld = 'V:\\ffw\\ffu-runners\\ffu-lothdesktop-1';
+  const installed = `@start "ffu-lothdesktop-1" /min /d "${ld}" cmd /c run.cmd\r\n`;
+  assert.ok(winStartsOnly(installed, ld), 'the installer line');
+  assert.ok('next' in pointEntry('win32', installed, WFILE, ld));
+  assert.ok(!winStartsOnly(`@start "ffu-lothdesktop-1" /min cmd /c run.cmd\r\n`, ld), 'a bare run.cmd with no /d is not known to be this runner');
+  assert.ok(!winStartsOnly(`@start "x" /min /d "${other}" cmd /c run.cmd\r\n`, ld), 'a bare run.cmd under another runner');
+  assert.ok(!winStartsOnly(`@start "x" /min /d "${ld}" cmd /c run.cmd & calc\r\n`, ld), 'more after run.cmd');
   // pointEntry and RunnerStart leave such a file as it is
   const shared = `${DIRECT}@start "" /d "${other}" conhost.exe --headless cmd.exe /c "${other}\\run.cmd"\r\n`;
   assert.ok('cannot' in pointEntry('win32', shared, WFILE, root));
