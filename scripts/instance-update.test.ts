@@ -1,8 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
-import { type Deps, type InstanceList, followSelf, listProblem, readState, settingsDiff, stableTarget, startScriptProblem, tick } from './instance/update-all.ts';
+import { pathToFileURL } from 'node:url';
+import { type Deps, type InstanceList, type State, followSelf, listProblem, logExits, readState, rollTasks, settingsDiff, stableTarget, startScriptProblem, tick, writeJson } from './instance/update-all.ts';
 import { tmpDir } from '../server/testTmp.ts';
 
 const A = 'a'.repeat(40);
@@ -17,6 +20,9 @@ function world(names: string[], o: { headOf?: Record<string, string>; failBuild?
   const up: Record<string, boolean> = {};
   const calls: string[] = [];
   const log: string[] = [];
+  /** Tasks now Disabled, and each state the updater saved to disk (a copy). */
+  const off = new Set<string>();
+  const saved: State[] = [];
   let now = Date.parse('2026-11-14T20:00:00Z');
   let lead: string | undefined = B.slice(0, 7);
   const list: InstanceList = { version: 1, leader: { url: LEAD, stableMinutes: 5 }, drainMinutes: 1, healthMinutes: 1, instances: [] };
@@ -58,13 +64,23 @@ function world(names: string[], o: { headOf?: Record<string, string>; failBuild?
     },
     async stop(i) {
       calls.push(`${i.name}: stop`);
-      assert.equal(fs.readFileSync(path.join(i.dataDir, 'restart.request'), 'utf8'), '', 'stopped only after the plain request');
+      // After a drain, only once the plain request is there; a heal of a portal that is down stops it with no request (w7265).
+      const req = path.join(i.dataDir, 'restart.request');
+      if (fs.existsSync(req)) assert.equal(fs.readFileSync(req, 'utf8'), '', 'stopped only after the plain request');
       up[i.name] = false;
+      for (const t of rollTasks(i)) off.add(t);
     },
     start(i) {
       calls.push(`${i.name}: start`);
+      for (const t of rollTasks(i)) off.delete(t);
       up[i.name] = true;
     },
+    enable(i) {
+      calls.push(`${i.name}: enable`);
+      for (const t of rollTasks(i)) off.delete(t);
+    },
+    disabled: (i) => rollTasks(i).filter((t) => off.has(t)),
+    save: (st) => saved.push(JSON.parse(JSON.stringify(st))),
     control(i) {
       calls.push(`${i.name}: control`);
       return o.noControl?.has(i.name) ? `this user cannot disable its task ${i.portalTask} (Access is denied.)` : undefined;
@@ -81,7 +97,7 @@ function world(names: string[], o: { headOf?: Record<string, string>; failBuild?
     log: (l) => log.push(l),
   };
   return {
-    root, list, d, calls, log, head, port,
+    root, list, d, calls, log, head, port, off, saved, up,
     setLead: (s: string | undefined) => (lead = s),
     advance: (min: number) => (now += min * 60_000),
     data: (n: string) => path.join(root, n, 'data'),
@@ -309,4 +325,328 @@ test('w6603: the updater logs a start-portal.sh that lacks the current raise onc
   assert.equal(fs.readFileSync(path.join(w.root, 'lens', 'start-portal.sh'), 'utf8'), old);
   assert.equal(s.scripts?.ben, '');
   assert.match(s.scripts?.lens ?? '', /^has the one-shot priority raise/);
+});
+
+// ---------------------------------------------------------------- w7265: a roll that dies or fails heals
+
+/** A pass whose lead commit B has held long enough: the next tick rolls. */
+function stableState(root: string): State {
+  const s = readState(path.join(root, 'none.json'));
+  s.leader = { sha: B.slice(0, 7), since: '2026-11-14T19:00:00Z' };
+  return s;
+}
+
+/**
+ * The updater in a process of its own, killed in the middle of its dependency install: its build starts a stand-in for
+ * `npm ci` (a node that sleeps) and the test kills the updater from outside once that has started, as BEAST's power loss
+ * did on 2026-11-30 (Kernel-Power 41 at 17:43Z, in the middle of Lens Scout's web `npm ci`). Only the files survive.
+ */
+const CRASH_CHILD = String.raw`
+import fs from 'node:fs';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { spawnSync } from 'node:child_process';
+const cfg = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
+const { tick, readState, rollTasks } = await import(cfg.module);
+const w = { head: cfg.A, off: [], up: true };
+const keep = () => fs.writeFileSync(cfg.worldFile, JSON.stringify(w));
+let now = Date.parse('2026-11-14T20:00:00Z');
+const d = {
+  now: () => now,
+  async health(url) { return url === cfg.lead ? cfg.B.slice(0, 7) : w.up ? w.head.slice(0, 7) : undefined; },
+  git(cwd, args) {
+    if (args[0] === 'rev-parse' && args[1] === 'HEAD') return { code: 0, out: w.head };
+    if (args[0] === 'rev-parse') return { code: 0, out: cfg.B };
+    if (args.includes('checkout')) { w.head = args[args.length - 1]; keep(); }
+    return { code: 0, out: '' };
+  },
+  build() {
+    // The stand-in for npm ci: says it started, then sleeps until the test kills this process (and it).
+    spawnSync(process.execPath, ['-e', 'require("fs").writeFileSync(process.argv[1], String(process.pid)); setTimeout(() => {}, 20000)', cfg.installingFile], { stdio: 'ignore' });
+  },
+  async stop(i) { w.up = false; w.off = rollTasks(i); keep(); },
+  start(i) { w.up = true; w.off = []; keep(); },
+  enable() { w.off = []; keep(); },
+  disabled: (i) => rollTasks(i).filter((t) => w.off.includes(t)),
+  control: () => undefined,
+  save: (s) => fs.writeFileSync(cfg.stateFile, JSON.stringify(s)),
+  async sleep(ms) {
+    now += ms;
+    const req = path.join(cfg.data, 'restart.request');
+    if (fs.existsSync(req) && fs.readFileSync(req, 'utf8').includes('"drain"')) fs.writeFileSync(path.join(cfg.data, 'drain.done'), '');
+  },
+  log: (l) => fs.appendFileSync(cfg.logFile, l + '\n'),
+};
+const s = readState(cfg.stateFile);
+s.leader = { sha: cfg.B.slice(0, 7), since: '2026-11-14T19:00:00Z' };
+await tick(cfg.list, s, d);
+fs.appendFileSync(cfg.logFile, 'the pass ended (it should have been killed)\n');
+`;
+
+test('w7265: an updater killed in the middle of npm ci leaves a roll marker, and the next pass finishes the roll and enables the tasks', async (t) => {
+  const w = world(['lens']);
+  w.list.instances[0].daemonTask = 'fflens-daemon';
+  w.list.instances[0].daemonInApp = true;
+  const tmp = tmpDir('w7265-', t);
+  const cfg = {
+    module: pathToFileURL(path.resolve(import.meta.dirname, 'instance', 'update-all.ts')).href,
+    list: w.list, A, B, lead: LEAD, data: w.data('lens'),
+    stateFile: path.join(tmp, 'update-all.json'), worldFile: path.join(tmp, 'world.json'),
+    logFile: path.join(tmp, 'update-all.log'), installingFile: path.join(tmp, 'installing'),
+  };
+  fs.writeFileSync(path.join(tmp, 'cfg.json'), JSON.stringify(cfg));
+  fs.writeFileSync(path.join(tmp, 'child.mjs'), CRASH_CHILD);
+  const child = spawn(process.execPath, [path.join(tmp, 'child.mjs'), path.join(tmp, 'cfg.json')], { stdio: 'ignore' });
+  const exited = new Promise<number | null>((r) => child.on('exit', (code) => r(code)));
+  for (let k = 0; k < 300 && !fs.existsSync(cfg.installingFile); k++) await new Promise((r) => setTimeout(r, 50));
+  assert.ok(fs.existsSync(cfg.installingFile), 'the stand-in npm ci started');
+  // Killed from outside, as a power loss or a task kill would: no handler of its own runs.
+  child.kill('SIGKILL');
+  await exited;
+  for (let k = 0; k < 20; k++) {
+    try {
+      process.kill(Number(fs.readFileSync(cfg.installingFile, 'utf8')), 'SIGKILL');
+      break;
+    } catch {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+  }
+  const log = fs.existsSync(cfg.logFile) ? fs.readFileSync(cfg.logFile, 'utf8') : '';
+  assert.ok(!log.includes('the pass ended'), log);
+  assert.ok(!log.includes('verified'), 'it died before it could say anything: the 2026-11-30 Lens Scout case');
+  const after = JSON.parse(fs.readFileSync(cfg.worldFile, 'utf8'));
+  assert.deepEqual(after.off, ['fflens-portal', 'fflens-daemon'], 'both tasks left disabled');
+  assert.equal(after.head, B, 'the new code checked out');
+  const s = readState(cfg.stateFile);
+  assert.equal(s.rolling?.lens.step, 'update', 'the marker on disk names the step it died in');
+  assert.deepEqual([s.rolling?.lens.from, s.rolling?.lens.to, s.rolling?.lens.attempts], [A, B, 1]);
+
+  // The next pass: the same computer after the crash (the portal down, its tasks disabled, B half installed).
+  w.head.lens = after.head;
+  w.up.lens = false;
+  for (const x of after.off) w.off.add(x);
+  const r = await tick(w.list, s, w.d);
+  assert.deepEqual(r.rolled, ['lens']);
+  assert.equal(r.failed, undefined);
+  assert.match(w.log.join('\n'), /lens: found a roll aaaaaaaaa -> bbbbbbbbb that did not finish .* step "update", run 1/);
+  assert.deepEqual(w.calls.filter((c) => !c.includes('rev-parse') && !c.includes('merge-base')), ['lens: stop', `lens: git checkout ${B}`, 'lens: build b', 'lens: start']);
+  assert.deepEqual([...w.off], [], 'both tasks enabled again');
+  assert.equal(s.rolling, undefined, 'the marker is gone');
+  assert.ok(s.last.lens.ok);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(w.data('lens'), 'update.verified.json'), 'utf8')).sha, B);
+  assert.equal(w.saved.at(-1)?.rolling?.lens, undefined, 'and gone on disk too');
+});
+
+test('w7265: the marker is on disk before the drain and follows each step, and is gone after the roll', async () => {
+  const w = world(['demo']);
+  const s = stableState(w.root);
+  await tick(w.list, s, w.d);
+  assert.deepEqual(w.saved.map((x) => x.rolling?.demo?.step ?? 'none'), ['drain', 'stop', 'update', 'start', 'none']);
+  assert.deepEqual(w.saved[0].rolling?.demo.tasks, ['ffdemo-portal']);
+});
+
+test('w7265: a health check that fails after the roll puts the old commit back, enables the tasks and clears the marker', async () => {
+  const w = world(['demo']);
+  const s = stableState(w.root);
+  const health = w.d.health;
+  w.d.health = async (url) => {
+    const sha = await health(url);
+    return url !== LEAD && sha === B.slice(0, 7) ? undefined : sha;
+  };
+  const r = await tick(w.list, s, w.d);
+  assert.equal(r.failed, 'demo');
+  assert.equal(w.head.demo, A);
+  assert.deepEqual([...w.off], []);
+  assert.equal(s.rolling, undefined);
+  assert.equal(s.alerts, undefined, 'back on its old commit: nothing for a person');
+  assert.deepEqual(w.saved.map((x) => x.rolling?.demo?.step ?? 'none'), ['drain', 'stop', 'update', 'start', 'rollback', 'none']);
+});
+
+test('w7265: a rollback that does not come up still enables the tasks and raises an ALERT in the log and the state', async () => {
+  const w = world(['demo']);
+  const s = stableState(w.root);
+  // It answers before the roll, then never again.
+  let rolled = false;
+  const health = w.d.health;
+  w.d.health = async (url) => (url !== LEAD && rolled ? undefined : health(url));
+  const stop = w.d.stop;
+  w.d.stop = async (i) => {
+    rolled = true;
+    return stop(i);
+  };
+  const r = await tick(w.list, s, w.d);
+  assert.equal(r.failed, 'demo');
+  assert.deepEqual([...w.off], [], 'tasks enabled even so');
+  assert.match(s.alerts?.demo ?? '', /rollback did not come up/);
+  assert.equal(w.log.filter((l) => l.startsWith('demo: ALERT:')).length, 1);
+  assert.equal(s.rolling, undefined);
+});
+
+test('w7265: a heal that finds the portal on the target enables the tasks and verifies it; on the old commit, it rolls again', async () => {
+  for (const on of [B, A]) {
+    const w = world(['demo']);
+    w.head.demo = on;
+    const s = stableState(w.root);
+    w.off.add('ffdemo-portal');
+    s.rolling = { demo: { from: A, to: B, at: '2026-11-14T19:59:00Z', step: 'start', tasks: ['ffdemo-portal'], attempts: 1, pid: 1 } };
+    const r = await tick(w.list, s, w.d);
+    assert.deepEqual([...w.off], [], 'enabled');
+    assert.equal(s.rolling, undefined);
+    assert.ok(w.calls.includes('demo: enable'), w.calls.join(' | '));
+    assert.deepEqual(r.rolled, ['demo']);
+    assert.equal(w.head.demo, B);
+    if (on === B) assert.ok(!w.calls.some((c) => c.includes('stop')), 'on the target: nothing rolled again');
+    else assert.ok(w.calls.includes('demo: stop'), 'on the old commit: rolled as usual');
+  }
+});
+
+test('w7265: a heal that died too reverts; after that it only starts the tasks and raises an ALERT', async () => {
+  const w = world(['demo']);
+  w.head.demo = B;
+  const s = stableState(w.root);
+  w.up.demo = false;
+  w.off.add('ffdemo-portal');
+  s.rolling = { demo: { from: A, to: B, at: '2026-11-14T19:59:00Z', step: 'update', tasks: ['ffdemo-portal'], attempts: 2, pid: 1 } };
+  const r = await tick(w.list, s, w.d);
+  assert.equal(r.failed, 'demo');
+  assert.equal(w.head.demo, A, 'the previous commit put back');
+  assert.deepEqual([...w.off], []);
+  assert.ok(s.failed[B], 'a commit whose roll died twice is not tried again');
+  assert.equal(s.rolling, undefined);
+
+  const w2 = world(['demo']);
+  w2.head.demo = B;
+  const s2 = stableState(w2.root);
+  w2.up.demo = false;
+  w2.off.add('ffdemo-portal');
+  s2.rolling = { demo: { from: A, to: B, at: '2026-11-14T19:59:00Z', step: 'rollback', tasks: ['ffdemo-portal'], attempts: 3, pid: 1 } };
+  await tick(w2.list, s2, w2.d);
+  assert.deepEqual(w2.calls.filter((c) => !c.includes('rev-parse')), ['demo: start'], 'no more building: the tasks only');
+  assert.deepEqual([...w2.off], []);
+  assert.match(s2.alerts?.demo ?? '', /died 3 times/);
+  assert.equal(s2.rolling, undefined);
+});
+
+test('w7265: a heal removes the index.lock a crash in the middle of a checkout left', async () => {
+  const w = world(['demo']);
+  w.head.demo = B;
+  const s = stableState(w.root);
+  w.up.demo = false;
+  const lock = path.join(w.root, 'demo', 'app', '.git', 'index.lock');
+  fs.mkdirSync(path.dirname(lock), { recursive: true });
+  fs.writeFileSync(lock, '');
+  s.rolling = { demo: { from: A, to: B, at: '2026-11-14T19:59:00Z', step: 'update', tasks: ['ffdemo-portal'], attempts: 1, pid: 1 } };
+  await tick(w.list, s, w.d);
+  assert.equal(fs.existsSync(lock), false);
+  assert.ok(s.last.demo.ok, w.log.join(' | '));
+});
+
+test('w7265: a step that throws in the middle of a roll is healed at once, not left for the next pass', async () => {
+  const w = world(['demo']);
+  const s = stableState(w.root);
+  const health = w.d.health;
+  let threw = false;
+  w.d.health = async (url) => {
+    if (url !== LEAD && w.head.demo === B && !threw) {
+      threw = true;
+      throw new Error('fetch blew up');
+    }
+    return health(url);
+  };
+  const r = await tick(w.list, s, w.d);
+  assert.ok(w.log.some((l) => /demo: the roll threw at step "start": Error: fetch blew up/.test(l)), w.log.join(' | '));
+  assert.deepEqual(r.rolled, ['demo'], 'the heal found it on the target');
+  assert.deepEqual([...w.off], []);
+  assert.equal(s.rolling, undefined);
+});
+
+test('w7265: a portal that is down with its tasks disabled and no roll of ours is an ALERT, said once, and left alone', async () => {
+  const w = world(['lens']);
+  const s = stableState(w.root);
+  w.up.lens = false;
+  w.off.add('fflens-portal');
+  await tick(w.list, s, w.d);
+  await tick(w.list, s, w.d);
+  assert.equal(w.log.filter((l) => /^lens: ALERT: its portal on :\d+ does not answer and its task\(s\) fflens-portal are Disabled/.test(l)).length, 1, w.log.join(' | '));
+  assert.ok(!w.calls.some((c) => /enable|start|stop|build/.test(c)), 'warn only: a person brings it back');
+  w.up.lens = true;
+  w.off.clear();
+  await tick(w.list, s, w.d);
+  assert.ok(w.log.some((l) => l.startsWith('lens: alert over')));
+  assert.equal(s.alerts?.lens, undefined);
+});
+
+test('w7265: readState keeps the marker, the alerts and the last pass', (t) => {
+  const dir = tmpDir('w7265-state-', t);
+  const f = path.join(dir, 'update-all.json');
+  const s = stableState(dir);
+  s.rolling = { demo: { from: A, to: B, at: 'x', step: 'update', tasks: ['t'], attempts: 1, pid: 1 } };
+  s.alerts = { demo: 'down' };
+  s.lastPass = { at: 'y', result: 'rolled none' };
+  writeJson(f, s);
+  assert.deepEqual(readState(f), s);
+});
+
+/** A process stand-in: logExits only needs on, exit and platform. */
+function fakeProcess(platform: string) {
+  const e = new EventEmitter() as EventEmitter & { platform: string; exit: (code?: number) => void; exited?: number };
+  e.platform = platform;
+  e.exit = (code = 0) => {
+    e.exited = code;
+    e.emit('exit', code);
+  };
+  return e;
+}
+
+test('w7265: every exit the process can see leaves one line: exceptions, rejections, signals, a bad exit code', () => {
+  for (const platform of ['win32', 'linux', 'darwin']) {
+    const lines: string[] = [];
+    const p = fakeProcess(platform);
+    logExits((l) => lines.push(l), p as unknown as NodeJS.Process);
+    p.emit('uncaughtException', new Error('boom'));
+    assert.equal(p.exited, 1);
+    assert.match(lines[0], /^updater: ended by an exception nobody caught: Error: boom/);
+    assert.equal(lines.length, 1, 'the exit after it adds no second line');
+  }
+  const lines: string[] = [];
+  const p = fakeProcess('linux');
+  logExits((l) => lines.push(l), p as unknown as NodeJS.Process);
+  p.emit('unhandledRejection', new Error('nope'));
+  assert.match(lines[0], /promise rejection nobody caught: Error: nope/);
+  for (const [platform, sig, code] of [['linux', 'SIGTERM', 143], ['darwin', 'SIGHUP', 129], ['win32', 'SIGBREAK', 149], ['win32', 'SIGHUP', 129]] as const) {
+    const l2: string[] = [];
+    const q = fakeProcess(platform);
+    logExits((l) => l2.push(l), q as unknown as NodeJS.Process);
+    q.emit(sig);
+    assert.deepEqual([l2, q.exited], [[`updater: ended by ${sig}`], code]);
+  }
+  const l3: string[] = [];
+  const q = fakeProcess('win32');
+  logExits((l) => l3.push(l), q as unknown as NodeJS.Process);
+  q.exit(3);
+  assert.deepEqual(l3, ['updater: exited with code 3']);
+  const l4: string[] = [];
+  const ok = fakeProcess('win32');
+  const done = logExits((l) => l4.push(l), ok as unknown as NodeJS.Process);
+  done();
+  ok.exit(0);
+  assert.deepEqual(l4, [], 'a normal end adds nothing');
+});
+
+test('w7265: a real process that throws at the top level logs it before it exits', (t) => {
+  const tmp = tmpDir('w7265-exit-', t);
+  const logFile = path.join(tmp, 'log');
+  const mod = pathToFileURL(path.resolve(import.meta.dirname, 'instance', 'update-all.ts')).href;
+  for (const [what, body, want] of [
+    ['throw', `throw new Error('top-level boom');`, /exception nobody caught: Error: top-level boom/],
+    ['await', `await Promise.reject(new Error('awaited boom'));`, /nobody caught.*awaited boom/],
+    ['exit', `process.exit(7);`, /exited with code 7/],
+  ] as const) {
+    const f = path.join(tmp, `${what}.mjs`);
+    fs.writeFileSync(f, `import fs from 'node:fs';\nconst { logExits } = await import(${JSON.stringify(mod)});\nlogExits((l) => fs.appendFileSync(${JSON.stringify(logFile)}, l + '\\n'));\n${body}\n`);
+    fs.rmSync(logFile, { force: true });
+    const r = spawnSync(process.execPath, [f], { encoding: 'utf8' });
+    assert.notEqual(r.status, 0, what);
+    assert.match(fs.readFileSync(logFile, 'utf8'), want, what);
+  }
 });

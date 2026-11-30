@@ -88,7 +88,34 @@ export interface State {
   blocked?: Record<string, string>;
   /** What each instance's start-portal.sh lacks (startScriptProblem), "" when nothing: said when it changes (w6603). */
   scripts?: Record<string, string>;
+  /** Rolls under way (w7265), written to disk before the drain and at each step, removed when the roll ends. A pass that
+   *  finds one left by an updater that died (a crash, a reboot, a kill) finishes or reverts it: see heal(). */
+  rolling?: Record<string, RollMarker>;
+  /** Instances left down or unverified that a person must look at (w7265), with why: logged as ALERT when set or changed,
+   *  removed once the instance answers again. */
+  alerts?: Record<string, string>;
+  /** How the last pass ended (w7265): a pass that rolls nothing logs no line, so this says it ran. */
+  lastPass?: { at: string; result: string };
 }
+
+/** A roll under way (w7265): enough for the next pass to finish or revert it after this process dies. */
+export interface RollMarker {
+  from: string;
+  to: string;
+  /** When the roll began. */
+  at: string;
+  /** The step it last began: drain, stop, update (checkout and build), start (start and verify), rollback. */
+  step: 'drain' | 'stop' | 'update' | 'start' | 'rollback';
+  /** The tasks the roll disables (and must enable again). */
+  tasks: string[];
+  /** How many runs have worked on this roll: 1 the roll itself, each heal adds one. */
+  attempts: number;
+  pid: number;
+}
+
+/** A heal finishes the roll forward once; when that heal dies too it reverts; after that it only enables the tasks. */
+export const HEAL_REVERT_AT = 3;
+export const HEAL_GIVE_UP_AT = 4;
 
 /** What the updater does to the world: injected, so the tests drive it with fakes. */
 export interface Deps {
@@ -105,9 +132,21 @@ export interface Deps {
   /** Why this user cannot disable and enable the instance's task(s), or undefined when it can. Checked before the drain
    *  (w4218): a portal told to stop whose task the roll then cannot disable stays stopped. */
   control(i: Resolved): string | undefined;
+  /** Enable the instance's task(s) without starting them. Throws naming each task that could not be enabled. */
+  enable(i: Resolved): void;
+  /** Which of the instance's task(s) are Disabled now ([] where this platform has none to read). */
+  disabled(i: Resolved): string[];
+  /** Write the state to disk now and durably (the roll marker must outlive a power loss). */
+  save(state: State): void;
   sleep(ms: number): Promise<void>;
   log(line: string): void;
 }
+
+/** The task(s) a roll disables: the portal's, and the daemon's with daemonInApp. */
+export const rollTasks = (i: Instance) => [i.portalTask, ...(i.daemonInApp && i.daemonTask ? [i.daemonTask] : [])];
+
+/** The instance a roll of this process is working on, for the exit log (w7265). */
+let rollingNow: string | undefined;
 
 export interface Resolved extends Instance {
   app: string;
@@ -226,6 +265,37 @@ export async function tick(l: InstanceList, state: State, d: Deps, o: { dryRun?:
       d.log(`${i.name}: cannot read ${i.config}: ${(e as Error).message}`);
     }
   }
+  // w7265: a roll an earlier run began and never ended (on 2026-11-30 BEAST lost power in the middle of Lens Scout's
+  // `npm ci`, and the pass after the reboot found its tasks disabled and skipped "a portal that does not answer"). Healed
+  // first, whatever the lead says: its tasks are disabled and its code may be half installed.
+  for (const name of Object.keys(state.rolling ?? {})) {
+    const inst = l.instances.find((x) => x.name === name);
+    const m = state.rolling![name];
+    if (!inst) {
+      alert(state, name, `a roll ${m.from.slice(0, 9)} -> ${m.to.slice(0, 9)} did not finish, and it is no longer in the list: enable its task(s) ${m.tasks.join(', ')} and check it by hand`, d);
+      dropMarker(state, name);
+      d.save(state);
+      continue;
+    }
+    let i: Resolved;
+    try {
+      i = resolve(inst);
+    } catch (e) {
+      alert(state, name, `a roll ${m.from.slice(0, 9)} -> ${m.to.slice(0, 9)} did not finish, and its config cannot be read (${(e as Error).message}); left for a person`, d);
+      continue;
+    }
+    if (o.dryRun) {
+      d.log(`${name}: would heal a roll ${m.from.slice(0, 9)} -> ${m.to.slice(0, 9)} that did not finish (step ${m.step}) (dry run)`);
+      continue;
+    }
+    const r = await heal(i, m, state, l, d);
+    if (r && !r.ok) {
+      res.failed = name;
+      d.log(`${name}: healing its unfinished roll failed (${r.note}); the batch stops here, the instances after it stay where they are`);
+      return res;
+    }
+    if (r?.ok) res.rolled.push(name);
+  }
   if (!lead) {
     d.log(`the lead portal ${l.leader.url} does not answer; nothing to follow`);
     return res;
@@ -234,9 +304,19 @@ export async function tick(l: InstanceList, state: State, d: Deps, o: { dryRun?:
   const branch = l.branch ?? DEFAULTS.branch;
   for (const i of instances) {
     const cur = await d.health(`http://127.0.0.1:${i.port}`);
+    if (cur) clearAlert(state, i.name, `answers again on ${cur}`, d);
     if (sameCommit(cur, short)) continue;
     if (!cur) {
-      d.log(`${i.name}: its portal on :${i.port} does not answer; not touched (it may be starting)`);
+      // Warn only (w7265): a portal that is down with its task(s) disabled and no roll of ours under way stays down until
+      // someone enables them. Bringing it back is a person's call here (the Lens Scout case); the updater says so loudly.
+      let off: string[] = [];
+      try {
+        off = d.disabled(i);
+      } catch {
+        /* unknown: the plain line below */
+      }
+      if (off.length) alert(state, i.name, `its portal on :${i.port} does not answer and its task(s) ${off.join(', ')} are Disabled, with no roll of this updater under way to heal it: it stays down until someone enables them`, d);
+      else d.log(`${i.name}: its portal on :${i.port} does not answer; not touched (it may be starting)`);
       res.skipped.push(i.name);
       continue;
     }
@@ -290,10 +370,18 @@ export async function tick(l: InstanceList, state: State, d: Deps, o: { dryRun?:
       d.log(`${i.name}: would roll ${prev.slice(0, 9)} -> ${full.slice(0, 9)} (dry run)`);
       continue;
     }
-    const r = await roll(i, prev, full, l, d);
-    state.last[i.name] = { at: new Date(d.now()).toISOString(), from: prev, to: r.ok ? full : prev, ok: r.ok, note: r.note };
+    const marker: RollMarker = { from: prev, to: full, at: new Date(d.now()).toISOString(), step: 'drain', tasks: rollTasks(i), attempts: 1, pid: process.pid };
+    let r: RollResult;
+    try {
+      r = await roll(i, prev, full, l, d, markerFor(i.name, marker, state, d));
+      finishRoll(i, prev, full, r, state, d);
+    } catch (e) {
+      // A step threw (w7265): the marker says where it was; heal it now rather than leave it to the next pass.
+      d.log(`${i.name}: the roll threw at step "${marker.step}": ${(e as Error)?.stack ?? String(e)}; healing it now`);
+      r = (await heal(i, marker, state, l, d)) ?? { ok: false, note: `the roll threw: ${(e as Error)?.message ?? String(e)}; it answers again, not on the target` };
+      if (!r.ok && !state.last[i.name]?.note.includes(r.note)) state.last[i.name] = { at: new Date(d.now()).toISOString(), from: prev, to: prev, ok: false, note: r.note };
+    }
     if (!r.ok) {
-      state.failed[full] = { instance: i.name, at: new Date(d.now()).toISOString(), error: r.note };
       res.failed = i.name;
       d.log(`${i.name}: ${full.slice(0, 9)} failed (${r.note}); the batch stops here, the instances after it stay where they are`);
       return res;
@@ -303,35 +391,165 @@ export async function tick(l: InstanceList, state: State, d: Deps, o: { dryRun?:
   return res;
 }
 
-/** Drain, stop, update, start, verify; put the old commit back when the new one does not answer. */
-export async function roll(i: Resolved, prev: string, target: string, l: InstanceList, d: Deps): Promise<{ ok: boolean; note: string }> {
+export type RollResult = { ok: boolean; note: string; down?: boolean; targetFailed?: boolean };
+
+/** Moves the marker to each step on disk (w7265); undefined: the roll is over. */
+type Mark = (step: RollMarker['step'] | undefined) => void;
+
+/** Drops an instance's roll marker, and the map with the last one. */
+function dropMarker(state: State, name: string) {
+  if (!state.rolling) return;
+  delete state.rolling[name];
+  if (!Object.keys(state.rolling).length) delete state.rolling;
+}
+
+function markerFor(name: string, m: RollMarker, state: State, d: Deps): Mark {
+  return (step) => {
+    if (step) {
+      m.step = step;
+      (state.rolling ??= {})[name] = m;
+      rollingNow = name;
+    } else {
+      dropMarker(state, name);
+      rollingNow = undefined;
+    }
+    d.save(state);
+  };
+}
+
+/** Records a roll's end: the last result, a failed target, an alert when it is left down; drops the marker. */
+function finishRoll(i: Resolved, prev: string, target: string, r: RollResult, state: State, d: Deps) {
+  const at = new Date(d.now()).toISOString();
+  state.last[i.name] = { at, from: prev, to: r.ok ? target : prev, ok: r.ok, note: r.note };
+  if (!r.ok && r.targetFailed !== false) state.failed[target] = { instance: i.name, at, error: r.note };
+  if (r.down) alert(state, i.name, `${r.note}: it does not answer after the roll; a person must look`, d);
+  else if (r.ok) clearAlert(state, i.name, `verified on ${target.slice(0, 9)}`, d);
+  dropMarker(state, i.name);
+  rollingNow = undefined;
+  d.save(state);
+}
+
+/** Says a problem a person must act on, as ALERT in the log once per change, and keeps it in the state (w7265). */
+function alert(state: State, name: string, why: string, d: Deps) {
+  if ((state.alerts ??= {})[name] !== why) d.log(`${name}: ALERT: ${why}`);
+  state.alerts[name] = why;
+}
+
+function clearAlert(state: State, name: string, why: string, d: Deps) {
+  if (!state.alerts?.[name]) return;
+  d.log(`${name}: alert over (${why})`);
+  delete state.alerts[name];
+}
+
+/**
+ * A roll an earlier run left unfinished (w7265): its process died (a power loss or crash, a kill, an exception) between
+ * the drain and the end, so its task(s) may be disabled and its checkout and node_modules half changed. Never leaves the
+ * tasks disabled. Undefined when there was nothing to roll (the portal answers): the marker is dropped and the normal
+ * pass goes on.
+ *   - It answers on the target: the roll got that far; tasks enabled, verified.
+ *   - It answers on another commit (started by hand): tasks enabled, marker dropped; the pass rolls it as usual.
+ *   - It does not answer: the roll is finished from the stop (no drain: it is down); when a heal already died on it, the
+ *     previous commit is put back instead; after that, only the tasks are enabled and a person is alerted.
+ */
+export async function heal(i: Resolved, m: RollMarker, state: State, l: InstanceList, d: Deps): Promise<RollResult | undefined> {
+  const desc = `${m.from.slice(0, 9)} -> ${m.to.slice(0, 9)}`;
+  d.log(`${i.name}: found a roll ${desc} that did not finish (begun ${m.at} by pid ${m.pid}, it was at step "${m.step}", run ${m.attempts}): the updater died (a crash, a reboot or a kill) before it ended; healing it`);
+  // A power loss in the middle of a checkout leaves git's index.lock, and every git command after it fails.
+  const lock = path.join(i.app, '.git', 'index.lock');
+  if (fs.existsSync(lock)) {
+    fs.rmSync(lock, { force: true });
+    d.log(`${i.name}: removed a stale ${lock} the interrupted roll left`);
+  }
+  const enableNow = (what: string) => {
+    try {
+      d.enable(i);
+      return true;
+    } catch (e) {
+      alert(state, i.name, `${what}, but its task(s) could not be enabled again: ${(e as Error).message}`, d);
+      return false;
+    }
+  };
+  const cur = await d.health(`http://127.0.0.1:${i.port}`);
+  if (cur) {
+    const onTarget = sameCommit(cur, m.to.slice(0, 12));
+    if (onTarget && !fs.existsSync(path.join(i.dataDir, 'update.verified.json'))) {
+      writeJson(path.join(i.dataDir, 'update.verified.json'), { sha: m.to, previous: m.from, at: new Date(d.now()).toISOString() });
+    }
+    const enabled = enableNow(`it answers on ${cur}`);
+    d.log(`${i.name}: it answers on ${cur} (${onTarget ? 'the roll\'s target: verified' : `not the target; it is rolled again as usual`}); its task(s) ${enabled ? 'enabled' : 'NOT enabled'}; the unfinished roll is closed`);
+    if (enabled) clearAlert(state, i.name, `answers on ${cur}`, d);
+    if (onTarget) {
+      state.last[i.name] = { at: new Date(d.now()).toISOString(), from: m.from, to: m.to, ok: true, note: 'verified after an interrupted roll' };
+    }
+    dropMarker(state, i.name);
+    d.save(state);
+    return onTarget ? { ok: true, note: 'verified' } : undefined;
+  }
+  m.attempts += 1;
+  if (m.attempts >= HEAL_GIVE_UP_AT) {
+    // The roll and every heal died: do not try again; bring the tasks back and tell a person.
+    let start = '';
+    try {
+      d.start(i);
+    } catch (e) {
+      start = (e as Error).message;
+    }
+    const note = `the roll ${desc} and its heals died ${m.attempts - 1} times; its task(s) ${start ? `could NOT be started (${start})` : 'enabled and started'} on whatever its checkout holds`;
+    const r: RollResult = { ok: false, note, down: true, targetFailed: true };
+    finishRoll(i, m.from, m.to, r, state, d);
+    return r;
+  }
+  const mark = markerFor(i.name, m, state, d);
+  const r = m.attempts >= HEAL_REVERT_AT
+    ? await revert(i, m.from, m.to, `the roll ${desc} was interrupted, and so was its heal`, l, d, mark)
+    : await roll(i, m.from, m.to, l, d, mark, { resume: true });
+  finishRoll(i, m.from, m.to, r, state, d);
+  return r;
+}
+
+/** Drain, stop, update, start, verify; put the old commit back when the new one does not answer. With resume (a heal),
+ *  the portal is down already: no drain. */
+export async function roll(i: Resolved, prev: string, target: string, l: InstanceList, d: Deps, mark: Mark = () => {}, o: { resume?: boolean } = {}): Promise<RollResult> {
   const drainMinutes = l.drainMinutes ?? DEFAULTS.drainMinutes;
   const healthMs = (l.healthMinutes ?? DEFAULTS.healthMinutes) * 60_000;
   const at = () => new Date(d.now()).toISOString();
-  d.log(`${i.name}: rolling ${prev.slice(0, 9)} -> ${target.slice(0, 9)}; draining (at most ${drainMinutes} min)`);
-  await drain(i, drainMinutes, `update to ${target.slice(0, 9)}, the commit the lead portal verified (update-all)`, d);
+  if (o.resume) d.log(`${i.name}: finishing the roll ${prev.slice(0, 9)} -> ${target.slice(0, 9)} (no drain: it is down)`);
+  else {
+    mark('drain');
+    d.log(`${i.name}: rolling ${prev.slice(0, 9)} -> ${target.slice(0, 9)}; draining (at most ${drainMinutes} min)`);
+    await drain(i, drainMinutes, `update to ${target.slice(0, 9)}, the commit the lead portal verified (update-all)`, d);
+  }
+  mark('stop');
   try {
     await d.stop(i);
   } catch (e) {
-    // Nothing was changed yet: let it run on as it is.
+    // Nothing was changed yet (in a heal: the checkout may be half changed, so it is put back).
     const note = `could not stop it: ${(e as Error).message}`;
+    if (o.resume) {
+      d.log(`${i.name}: ${note}`);
+      return revert(i, prev, target, note, l, d, mark);
+    }
     d.log(`${i.name}: ${note}; left on ${prev.slice(0, 9)}`);
+    let start = '';
     try {
       d.start(i);
     } catch (e2) {
-      d.log(`${i.name}: starting its task again failed too: ${(e2 as Error).message}: a person must look`);
+      start = (e2 as Error).message;
+      d.log(`${i.name}: starting its task again failed too: ${start}: a person must look`);
     }
-    return { ok: false, note };
+    return { ok: false, note: start ? `${note}; starting it again failed: ${start}` : note, down: !!start };
   }
+  mark('update');
   let error = '';
   try {
-    if (d.git(i.app, ['-c', 'advice.detachedHead=false', 'checkout', '--quiet', '--detach', target]).code !== 0) throw new Error('git checkout failed');
+    if (d.git(i.app, ['-c', 'advice.detachedHead=false', 'checkout', '--quiet', ...(o.resume ? ['--force'] : []), '--detach', target]).code !== 0) throw new Error('git checkout failed');
     d.build(i.app);
   } catch (e) {
     error = (e as Error).message;
   }
   if (!error) {
     writeJson(path.join(i.dataDir, 'update.result.json'), { ok: true, at: at(), headBefore: prev, headAfter: target });
+    mark('start');
     let started = '';
     try {
       d.start(i);
@@ -346,6 +564,13 @@ export async function roll(i: Resolved, prev: string, target: string, l: Instanc
     error = started ? `starting it failed: ${started}` : `its /api/health did not report ${target.slice(0, 9)} within ${Math.round(healthMs / 60_000)} min`;
     await d.stop(i).catch((e: Error) => d.log(`${i.name}: stopping it for the rollback: ${e.message}`));
   }
+  return revert(i, prev, target, error, l, d, mark);
+}
+
+/** Puts the previous commit back (checkout, npm ci, build), enables and starts the task(s) and checks its health. */
+async function revert(i: Resolved, prev: string, target: string, error: string, l: InstanceList, d: Deps, mark: Mark): Promise<RollResult> {
+  const healthMs = (l.healthMinutes ?? DEFAULTS.healthMinutes) * 60_000;
+  mark('rollback');
   d.log(`${i.name}: ${error}; putting ${prev.slice(0, 9)} back`);
   let back = '';
   try {
@@ -354,15 +579,16 @@ export async function roll(i: Resolved, prev: string, target: string, l: Instanc
   } catch (e) {
     back = (e as Error).message;
   }
-  writeJson(path.join(i.dataDir, 'update.result.json'), { ok: false, at: at(), error: `update to ${target.slice(0, 9)} rolled back: ${error}`, headBefore: prev, headAfter: prev });
+  writeJson(path.join(i.dataDir, 'update.result.json'), { ok: false, at: new Date(d.now()).toISOString(), error: `update to ${target.slice(0, 9)} rolled back: ${error}`, headBefore: prev, headAfter: prev });
+  // Always: the task(s) enabled and started, even after a failed checkout or build (w7265).
   try {
     d.start(i);
   } catch (e) {
-    back ||= (e as Error).message;
+    back = back ? `${back}; ${(e as Error).message}` : (e as Error).message;
   }
   const up = await waitHealth(i, prev, healthMs, d);
   d.log(`${i.name}: ${up ? `back on ${prev.slice(0, 9)}` : `NOT answering after the rollback${back ? ` (${back})` : ''}: a person must look`}`);
-  return { ok: false, note: error + (up ? '; rolled back' : '; rollback did not come up') };
+  return { ok: false, note: error + (up ? '; rolled back' : `; rollback did not come up${back ? ` (${back})` : ''}`), down: !up };
 }
 
 async function drain(i: Resolved, minutes: number, reason: string, d: Deps) {
@@ -389,15 +615,33 @@ async function waitHealth(i: Resolved, sha: string, ms: number, d: Deps): Promis
 export function readState(file: string): State {
   try {
     const s = JSON.parse(stripBom(fs.readFileSync(file, 'utf8'))) as Partial<State>;
-    return { failed: s.failed ?? {}, last: s.last ?? {}, settings: s.settings ?? {}, ...(s.leader ? { leader: s.leader } : {}), ...(s.ahead ? { ahead: s.ahead } : {}), ...(s.blocked ? { blocked: s.blocked } : {}) };
+    return {
+      failed: s.failed ?? {},
+      last: s.last ?? {},
+      settings: s.settings ?? {},
+      ...(s.leader ? { leader: s.leader } : {}),
+      ...(s.ahead ? { ahead: s.ahead } : {}),
+      ...(s.blocked ? { blocked: s.blocked } : {}),
+      ...(s.scripts ? { scripts: s.scripts } : {}),
+      ...(s.rolling && Object.keys(s.rolling).length ? { rolling: s.rolling } : {}),
+      ...(s.alerts && Object.keys(s.alerts).length ? { alerts: s.alerts } : {}),
+      ...(s.lastPass ? { lastPass: s.lastPass } : {}),
+    };
   } catch {
     return { failed: {}, last: {}, settings: {} };
   }
 }
 
-function writeJson(file: string, v: unknown) {
+/** Written whole and flushed to disk before the rename (w7265: the roll marker must survive a power loss). */
+export function writeJson(file: string, v: unknown) {
   const tmp = `${file}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(v, null, 2) + '\n');
+  const fd = fs.openSync(tmp, 'w');
+  try {
+    fs.writeFileSync(fd, JSON.stringify(v, null, 2) + '\n');
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
   fs.renameSync(tmp, file);
 }
 
@@ -466,7 +710,7 @@ function task(name: string, verb: 'Disable' | 'Enable' | 'Start') {
   if (r.code !== 0) throw new Error(`${verb}-ScheduledTask ${name}: ${r.out.trim()}`);
 }
 
-export function realDeps(l: InstanceList, logFile: string): Deps {
+export function realDeps(l: InstanceList, logFile: string, stateFile?: string): Deps {
   const env = { ...process.env, ...(l.nodeDir ? { PATH: `${l.nodeDir}${path.delimiter}${process.env.PATH ?? ''}` } : {}) };
   const npm = (cwd: string, args: string[]) => (isWin ? sh('cmd.exe', ['/d', '/s', '/c', `npm ${args.join(' ')}`], cwd, env) : sh('npm', args, cwd, env));
   const log = (line: string) => {
@@ -543,8 +787,68 @@ export function realDeps(l: InstanceList, logFile: string): Deps {
       }
       return undefined;
     },
+    enable(i) {
+      const bad: string[] = [];
+      for (const t of rollTasks(i)) {
+        try {
+          task(t, 'Enable');
+        } catch (e) {
+          bad.push((e as Error).message.split(/\r?\n/)[0]);
+        }
+      }
+      if (bad.length) throw new Error(bad.join('; '));
+    },
+    disabled(i) {
+      if (!isWin) return [];
+      return rollTasks(i).filter((t) => ps(`(Get-ScheduledTask -TaskName '${t.replace(/'/g, "''")}' -ErrorAction Stop).State`).out.trim() === 'Disabled');
+    },
+    save(state) {
+      if (stateFile) writeJson(stateFile, state);
+    },
     sleep,
     log,
+  };
+}
+
+/**
+ * Every way this process ends leaves a line in the log (w7265): an exception or a rejection nobody caught, a signal it can
+ * catch (Ctrl+C, Ctrl+Break and a closed console on Windows; SIGTERM, SIGHUP, SIGINT elsewhere), and any exit with a code
+ * other than 0 or in the middle of a roll. A kill it cannot catch (TerminateProcess, SIGKILL, a power loss) leaves the
+ * roll marker instead, which the next pass heals. Returns `done`, to call when the pass ended normally.
+ */
+export function logExits(log: (line: string) => void, proc: NodeJS.Process = process): () => void {
+  let ended = false;
+  const mid = () => (rollingNow ? ` in the middle of rolling ${rollingNow} (its roll marker stays in update-all.json; the next pass heals it)` : '');
+  const safe = (line: string) => {
+    try {
+      log(line);
+    } catch {
+      /* the log itself failed: nothing left to tell */
+    }
+  };
+  proc.on('uncaughtException', (e) => {
+    safe(`updater: ended by an exception nobody caught${mid()}: ${(e as Error)?.stack ?? String(e)}`);
+    ended = true;
+    proc.exit(1);
+  });
+  proc.on('unhandledRejection', (e) => {
+    safe(`updater: ended by a promise rejection nobody caught${mid()}: ${(e as Error)?.stack ?? String(e)}`);
+    ended = true;
+    proc.exit(1);
+  });
+  const signals: NodeJS.Signals[] = proc.platform === 'win32' ? ['SIGINT', 'SIGBREAK', 'SIGHUP'] : ['SIGINT', 'SIGTERM', 'SIGHUP'];
+  for (const sig of signals) {
+    proc.on(sig, () => {
+      safe(`updater: ended by ${sig}${mid()}`);
+      ended = true;
+      proc.exit(128 + (({ SIGHUP: 1, SIGINT: 2, SIGTERM: 15, SIGBREAK: 21 }) as Record<string, number>)[sig]);
+    });
+  }
+  proc.on('exit', (code) => {
+    if (!ended && (code !== 0 || rollingNow)) safe(`updater: exited with code ${code}${mid()}`);
+  });
+  return () => {
+    ended = true;
   };
 }
 
@@ -573,6 +877,14 @@ async function main() {
     console.error('usage: node scripts/instance/update-all.ts --list <instances.json> [--only a,b] [--dry-run] [--no-self]');
     process.exit(2);
   }
+  const dir = path.dirname(path.resolve(listFile));
+  const logFile = path.join(dir, 'update-all.log');
+  // w7265: from here on every exit leaves a line in the log, even one before the list is read.
+  const passOver = logExits((line) => {
+    const s = `${new Date().toISOString()} ${line}`;
+    console.error(s);
+    fs.appendFileSync(logFile, s + '\n');
+  });
   const l = readList(listFile);
   // --only a,b: roll just these (a first roll by hand, instance by instance, each when its workers are between turns).
   const only = opt('--only')?.split(',').filter(Boolean);
@@ -581,7 +893,6 @@ async function main() {
     if (unknown.length) throw new Error(`--only: not in the list: ${unknown.join(', ')}`);
     l.instances = l.instances.filter((i) => only.includes(i.name));
   }
-  const dir = path.dirname(path.resolve(listFile));
   const stateFile = path.join(dir, 'update-all.json');
   const lock = path.join(dir, 'update-all.lock');
   try {
@@ -591,7 +902,7 @@ async function main() {
     if (holder > 0 && holder !== process.pid && alive(holder)) return; // another run is rolling
     fs.writeFileSync(lock, String(process.pid));
   }
-  const d = realDeps(l, path.join(dir, 'update-all.log'));
+  const d = realDeps(l, logFile, stateFile);
   try {
     const state = readState(stateFile);
     const selfDir = l.self ?? path.resolve(import.meta.dirname, '..', '..');
@@ -601,13 +912,19 @@ async function main() {
       if (short && followSelf(selfDir, short, d, l.branch ?? DEFAULTS.branch)) {
         fs.rmSync(lock, { force: true });
         const r = spawnSync(process.execPath, [...process.execArgv, path.join(selfDir, 'scripts', 'instance', 'update-all.ts'), ...args, '--no-self'], { stdio: 'inherit' });
+        // The pass from the new checkout logs its own end; this says how it ended when it could not (w7265).
+        if (r.error || r.signal || r.status !== 0) d.log(`updater: the pass from the new checkout ended ${r.error ? `with an error: ${r.error.message}` : r.signal ? `by ${r.signal}` : `with code ${r.status}`}`);
         process.exitCode = r.status ?? 1;
+        passOver();
         return;
       }
     }
     const r = await tick(l, state, d, { dryRun: args.includes('--dry-run') });
+    const result = `rolled ${r.rolled.join(', ') || 'none'}${r.failed ? `; failed ${r.failed}` : ''}${r.skipped.length ? `; skipped ${r.skipped.join(', ')}` : ''}${Object.keys(state.alerts ?? {}).length ? `; ALERT on ${Object.keys(state.alerts!).join(', ')}` : ''}`;
+    state.lastPass = { at: new Date().toISOString(), result };
     writeJson(stateFile, state);
-    if (r.rolled.length || r.failed) d.log(`pass done: rolled ${r.rolled.join(', ') || 'none'}${r.failed ? `; failed ${r.failed}` : ''}`);
+    if (r.rolled.length || r.failed) d.log(`pass done: ${result}`);
+    passOver();
   } finally {
     if (fs.existsSync(lock) && fs.readFileSync(lock, 'utf8') === String(process.pid)) fs.rmSync(lock, { force: true });
   }

@@ -40,7 +40,8 @@ node scripts/instance/update-all.ts --list F:/ffw/instances/instances.json
      updates its own machines' daemons over their links (self_update; docs/worker-install.md), one machine at a time.
    - **Not verified,** or the build failed: the previous commit goes back (checkout, npm ci, build, start, verify), the
      commit is recorded as failed on this computer and the batch stops, so the instances after it keep code that works. A
-     failed commit is not tried again; the next one the lead verifies is.
+     failed commit is not tried again; the next one the lead verifies is. The tasks are enabled and started whatever the
+     rollback finds; a rollback that does not answer either raises an ALERT (below).
 4. **Settings:** each instance's `config.json` is compared with its `expect` (settings a shared feature needs switched on per
    portal: `deviceApproval`, `trustProxy`, `machines.keepAgentsOnRestart`) and the differences are logged each time they
    change. The updater never edits a config.
@@ -50,6 +51,33 @@ node scripts/instance/update-all.ts --list F:/ffw/instances/instances.json
    portal. It never changes the script; a later stage rewrites it.
 
 State and log: `update-all.json` and `update-all.log` beside the list; a lock file there keeps two passes from overlapping.
+
+## A roll that dies in the middle (w7265)
+
+On 2026-11-30 BEAST lost power (Kernel-Power 41) at 17:43Z while the updater was in Lens Scout's web `npm ci`. Nothing on
+disk said a roll was under way, so the pass after the reboot found its portal down with both tasks disabled, logged "does
+not answer; not touched" and left it so. Now:
+
+- **Roll marker:** before the drain, `update-all.json` gets `rolling.<instance>` (from, to, the step: drain, stop, update,
+  start or rollback, the tasks it disables, the run count and pid), written durably (fsync, then rename) at each step and
+  dropped when the roll ends.
+- **Heal:** a pass first heals every marker it finds, whatever the lead says. It removes a stale `.git/index.lock`; a portal
+  that answers gets its tasks enabled (and `update.verified.json` when it is on the target); one that does not is rolled on
+  from the stop (no drain, checkout `--force`). The second heal of the same roll puts the previous commit back instead; the
+  third only enables and starts the tasks and raises an ALERT. A heal that fails stops the batch, like a failed roll.
+- **A step that throws** in the middle of a roll is healed in the same pass.
+- **ALERT** lines (`<instance>: ALERT: ...`, said once per change, kept in `alerts` in the state and named in `lastPass`):
+  a rollback that does not answer, a heal that gave up, a marker for an instance no longer listed, tasks it could not
+  enable, and a portal that does not answer while its tasks are Disabled with no roll of the updater's (warn only: the
+  updater does not start it; a person does). `<instance>: alert over` when it answers again.
+- **Every exit says so** in `update-all.log`: an exception or a promise rejection nobody caught, SIGINT, SIGTERM and SIGHUP
+  (and SIGBREAK on Windows), and an exit with a code other than 0 or in the middle of a roll. A power loss or a kill (Task
+  Scheduler's "End", `taskkill /F`, SIGKILL) runs no handler: the roll marker is what the next pass sees. `lastPass` in
+  the state records when each pass ended and what it did.
+
+Operating systems: the heal, the marker and the exit lines are the same code everywhere. Disabling, enabling, starting and
+reading tasks is Windows only (portals are Windows only, above): on Linux and macOS the updater refuses to roll, so those
+paths are covered by the unit tests with fakes and not by a run there.
 `--dry-run` says what it would roll and changes nothing; `--only a,b` rolls just those instances (a roll by hand).
 
 ## What it does not change
