@@ -2,8 +2,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { moveRescueConfigError, moveRescueGate, moveRescueMode, pendingRescueText, rescueFoundWork, rescueText, type MoveRescueReport } from './moveRescue.ts';
 
-test('w6998: until the enforce PR, "on" is refused and read as "warn"', () => {
-  assert.equal(moveRescueGate.onAllowed, false);
+test('w6998: with its gate shut, "on" is refused and read as "warn"', (t) => {
+  assert.equal(moveRescueGate.onAllowed, true, 'the enforce PR opened it');
+  moveRescueGate.onAllowed = false;
+  t.after(() => (moveRescueGate.onAllowed = true));
   assert.equal(moveRescueMode({ default: 'on' }, 'beast'), 'warn');
   assert.equal(moveRescueMode({ machines: { lothdesktop: 'on' } }, 'lothdesktop'), 'warn');
   assert.match(moveRescueConfigError({ default: 'on' })!, /its own PR/);
@@ -11,11 +13,9 @@ test('w6998: until the enforce PR, "on" is refused and read as "warn"', () => {
   assert.equal(moveRescueConfigError({ default: 'warn', machines: { m5: 'off' } }), undefined);
 });
 
-test('w6998: unset, the move rescue warns on LothDesktop only; a machine entry wins over the default', (t) => {
-  moveRescueGate.onAllowed = true;
-  t.after(() => (moveRescueGate.onAllowed = false));
-  assert.equal(moveRescueMode(undefined, 'lothdesktop'), 'warn');
-  assert.equal(moveRescueMode(undefined, 'LothDesktop'), 'warn');
+test('w6998: unset, the move rescue is on for LothDesktop only; a machine entry wins over the default', () => {
+  assert.equal(moveRescueMode(undefined, 'lothdesktop'), 'on');
+  assert.equal(moveRescueMode(undefined, 'LothDesktop'), 'on');
   assert.equal(moveRescueMode(undefined, 'beast'), 'off');
   assert.equal(moveRescueMode(undefined, undefined), 'off');
   assert.equal(moveRescueMode({ default: 'warn' }, 'beast'), 'warn');
@@ -24,9 +24,7 @@ test('w6998: unset, the move rescue warns on LothDesktop only; a machine entry w
   assert.equal(moveRescueMode({ machines: { beast: 'bogus' } }, 'beast'), 'off');
 });
 
-test('w6998: moveRescue config is checked', (t) => {
-  moveRescueGate.onAllowed = true;
-  t.after(() => (moveRescueGate.onAllowed = false));
+test('w6998: moveRescue config is checked', () => {
   assert.equal(moveRescueConfigError({ default: 'warn', machines: { m5: 'on' } }), undefined);
   assert.equal(moveRescueConfigError({}), undefined);
   assert.match(moveRescueConfigError('on')!, /must be an object/);
@@ -49,7 +47,7 @@ test('w6998: the handover line names each rescue branch, bundle and attachment',
   });
   assert.ok(rescueFoundWork(r));
   const t = rescueText(r, 'beast');
-  assert.match(t, /beast ffu slot3 \(on w9999-fix\) had 2 uncommitted file\(s\) and 1 commit\(s\) on no remote branch: saved and pushed as branch rescue\/ffu-slot\/slot3-abcdef12-0123abcd/);
+  assert.match(t, /beast ffu slot3 \(on w9999-fix\) had 2 uncommitted file\(s\) and 1 commit\(s\) on no branch of origin's: saved and pushed as branch rescue\/ffu-slot\/slot3-abcdef12-0123abcd/);
   assert.match(t, /git fetch origin rescue\/ffu-slot\/slot3/);
   assert.match(t, /its push failed \(denied\), so it is in git bundle att_000000000002/);
   assert.match(t, /earlier take of beast ffu slot2 saved this worker's work as branch rescue\/ffu-slot\/slot2-abcdef12-x \(on origin\)/);
@@ -66,4 +64,12 @@ test('w6998: at "warn" the line says nothing was saved; with nothing found it sa
   assert.equal(rescueFoundWork(none), false);
   assert.match(rescueText(none, 'm5'), /found nothing unpushed/);
   assert.match(pendingRescueText('beast', 'abcdef12', 'w9999-fix'), /beast is offline.*on w9999-fix is pending/);
+});
+
+test('w6998, the ninth review of PR #1673, M-1: a checkout the rescue could not read is named, not "nothing unpushed"', () => {
+  const r: MoveRescueReport = { session: 's', request: 'w1', saved: true, at: '', checkouts: [{ label: 'sandbox slot1', dirty: 0, unpushed: 0, error: 'not read: its .git is a link' }] };
+  assert.equal(rescueFoundWork(r), true);
+  const text = rescueText(r, 'pc');
+  assert.doesNotMatch(text, /found nothing unpushed/);
+  assert.match(text, /pc sandbox slot1 could not be read by the rescue \(not read: its \.git is a link\), so it may hold work/);
 });

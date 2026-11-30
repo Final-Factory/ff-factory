@@ -115,6 +115,15 @@ export function windowsWritersProblem(out: string, trustedSids: string[] = []): 
   return found.length ? [...new Set(found)].join('; ') : undefined;
 }
 
+/**
+ * The repair WARNING's note for a grant inherited from above (w7140). It reads only the clause windowsWritersProblem puts
+ * at the end of an item ("on the file (inherited ...)" before "; " or the end), so an account name that holds the words
+ * adds nothing (w7146 P3). Exported for tests.
+ */
+export function inheritedNote(after: string): string {
+  return /on (?:the file|its folder) \(inherited from the folder above(?: it)?, which icacls \/reset keeps\)(?=; |$)/.test(after) ? ' The inherited grants come from a folder above it: close them there.' : '';
+}
+
 /** macOS ACL rights (ls -le) that change the file or replace it, on the file or its folder. */
 const MAC_RIGHTS = new Set(['write', 'append', 'delete', 'delete_child', 'add_file', 'add_subdirectory', 'writesecurity', 'chown']);
 
@@ -247,7 +256,6 @@ export async function repairMachineConfigWriters(file: string, o: { platform?: N
     }
   }
   const after = await machineConfigWriters(file, o);
-  const inheritedNote = after && /\(inherited from the folder above/.test(after) ? ' The inherited grants come from a folder above it: close them there.' : '';
-  out.unshift(after ? `WARNING: machine config (w7076): ${file} can still be written by others after its repair: ${after}.${inheritedNote}` : `Machine config (w7076): ${file} was open to other writers (${before}); now only its owner, administrators and SYSTEM (root) can write it.`);
+  out.unshift(after ? `WARNING: machine config (w7076): ${file} can still be written by others after its repair: ${after}.${inheritedNote(after)}` : `Machine config (w7076): ${file} was open to other writers (${before}); now only its owner, administrators and SYSTEM (root) can write it.`);
   return out;
 }
