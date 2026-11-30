@@ -9,7 +9,7 @@
  *   Users read and run only. Directly under ProgramData (owned by SYSTEM; HKLM's, never the environment's, and every folder above it checked: w7033 N3), not under a folder a user may own and so rename
  *   (`ProgramData\FinalFactory` may be one, and the worker root is the person's own): the task's program stays the one the
  *   installer put there. A reparse point in its place is refused, never followed.
- * - the helper built there (machine/winReadLog.cs, Add-Type, `bin\ffreadlog-<source hash>.exe`): a new source is a new file,
+ * - the helper built there (machine/winReadLog.cs, by the .NET Framework's csc.exe since w7218, `bin\ffreadlog-<source hash>.exe`): a new source is a new file,
  *   so an update writes beside the running one, and deletes nothing (BEAST: "nothing deleted on C:").
  * - the FFFactoryReadLog task: SYSTEM, at boot and hourly (a server that died comes back), one instance, no time limit,
  *   restarted on failure; it runs `ffreadlog --serve ffw-readlog <the daemon account's SID>`. Workers can neither change it
@@ -39,8 +39,17 @@ export function systemDirectory(objects: string[] = ((process.report?.getReport(
  * itself). With PSModulePath unset, Windows PowerShell 5.1 puts the account's own Documents\WindowsPowerShell\Modules
  * first, whose Microsoft.PowerShell.Utility would replace Add-Type (measured, w7044).
  */
-export function elevatedTools(sys: string): { powershell: string; schtasks: string; modules: string } {
-  return { powershell: path.win32.join(sys, 'WindowsPowerShell', 'v1.0', 'powershell.exe'), schtasks: path.win32.join(sys, 'schtasks.exe'), modules: path.win32.join(sys, 'WindowsPowerShell', 'v1.0', 'Modules') };
+export function elevatedTools(sys: string): { powershell: string; schtasks: string; modules: string; csc: string } {
+  return { powershell: path.win32.join(sys, 'WindowsPowerShell', 'v1.0', 'powershell.exe'), schtasks: path.win32.join(sys, 'schtasks.exe'), modules: path.win32.join(sys, 'WindowsPowerShell', 'v1.0', 'Modules'), csc: frameworkCsc(path.win32.dirname(sys)) };
+}
+
+/**
+ * w7218: the .NET Framework 4 C# compiler under the Windows folder given (the one Add-Type itself starts), which every
+ * Windows 10 and 11 PC has in the box: Framework64's on a 64-bit Windows, else Framework's. TrustedInstaller's, like System32.
+ */
+export function frameworkCsc(windows: string, exists: (f: string) => boolean = fs.existsSync): string {
+  const at = (fw: string) => path.win32.join(windows, 'Microsoft.NET', fw, 'v4.0.30319', 'csc.exe');
+  return exists(at('Framework64')) ? at('Framework64') : at('Framework');
 }
 
 /**
@@ -125,7 +134,11 @@ export async function machineProgramData(run: Run): Promise<string> {
  */
 export function readLogTaskReadPs(task = READ_LOG_TASK): string {
   if (!/^[A-Za-z0-9._-]+$/.test(task)) throw new Error(`"${task}" is not a task name`);
-  return `${READ_LOG_RESOLVE_PS}$ErrorActionPreference = 'Continue'
+  // w7218: the folder's rights too, read unelevated (Users may read it): a folder that inherits ProgramData's "Users create
+  // files" is drift, so the heal asks for its prompt again and the step locks it
+  return `${READ_LOG_RESOLVE_PS}${readLogLockPs()}$ErrorActionPreference = 'Continue'
+try { $why = FfwLocked ([IO.Path]::Combine($p, 'FFFactoryReadLog')) } catch { $why = "could not be read: $($_.Exception.Message)" }
+if ($why) { 'FFW-UNLOCKED ' + ($why -replace '\\s+', ' ') } else { 'FFW-LOCKED' }
 $x = & ([IO.Path]::Combine([Environment]::SystemDirectory, 'schtasks.exe')) /query /tn '${task}' /xml ONE
 if ($LASTEXITCODE -ne 0 -or -not $x) { 'FFW-NOTASK'; exit 0 }
 'FFW-TASK ' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($x -join "\`n")))
@@ -133,27 +146,31 @@ if ($LASTEXITCODE -ne 0 -or -not $x) { 'FFW-NOTASK'; exit 0 }
 }
 
 const SYSTEM_PRINCIPALS = new Set(['s-1-5-18', 'system', 'nt authority\\system']);
+/** What the helper heal reads of the task: the installer's in its locked folder, or the drift it names (w7218). */
+export type ReadLogVerdict = { ok: boolean; why: string; drift?: 'missing' | 'folder-not-admin-only' };
 /**
  * w7091 (w7085 L3): whether the task registered as FFFactoryReadLog is the installer's: it runs as SYSTEM (which only an
  * administrator may register, so an account's own task of that name fails here) and its one action is
  * `<the machine's ProgramData>\FFFactoryReadLog\bin\ffreadlog-<12 hex>.exe`, the admin-only folder. Anything else, or a read
  * that did not finish, is not the installer's task: the helper heal counts it as drift and asks for its prompt again.
  */
-export function readLogTaskVerdict(stdout: string): { ok: boolean; why: string } {
+export function readLogTaskVerdict(stdout: string): ReadLogVerdict {
   const dir = /^FFW-DIR (.+)$/m.exec(stdout)?.[1]?.trim();
-  if (/^FFW-NOTASK\b/m.test(stdout)) return { ok: false, why: 'not registered' };
+  if (/^FFW-NOTASK\b/m.test(stdout)) return { ok: false, why: 'not registered', drift: 'missing' };
   const b64 = /^FFW-TASK (\S*)$/m.exec(stdout)?.[1];
-  if (!dir || !/^[A-Za-z]:\\/.test(dir) || b64 === undefined) return { ok: false, why: 'could not be read' };
+  if (!dir || !/^[A-Za-z]:\\/.test(dir) || b64 === undefined) return { ok: false, why: 'could not be read', drift: 'missing' };
   const x = Buffer.from(b64, 'base64').toString('utf8');
   const users = [...x.matchAll(/<UserId>\s*([^<]*?)\s*<\/UserId>/g)].map((m) => m[1]!.toLowerCase());
-  if (!users.length || users.some((u) => !SYSTEM_PRINCIPALS.has(u))) return { ok: false, why: `runs as ${users.join(', ') || 'no named account'}, not SYSTEM` };
-  if (/<GroupId>/.test(x)) return { ok: false, why: 'runs as a group, not SYSTEM' };
+  if (!users.length || users.some((u) => !SYSTEM_PRINCIPALS.has(u))) return { ok: false, why: `runs as ${users.join(', ') || 'no named account'}, not SYSTEM`, drift: 'missing' };
+  if (/<GroupId>/.test(x)) return { ok: false, why: 'runs as a group, not SYSTEM', drift: 'missing' };
   const actions = /<Actions\b[^>]*>([\s\S]*)<\/Actions>/.exec(x)?.[1] ?? '';
   const kinds = [...actions.matchAll(/<(Exec|ComHandler|SendEmail|ShowMessage)\b/g)].map((m) => m[1]);
   const cmds = [...actions.matchAll(/<Command>\s*([^<]*?)\s*<\/Command>/g)].map((m) => m[1]!.replace(/&quot;/g, '"').replace(/^"(.*)"$/, '$1'));
   const bin = `${readLogTaskDir(dir)}\\bin\\`.toLowerCase();
   const ok = kinds.length === 1 && kinds[0] === 'Exec' && cmds.length === 1 && cmds[0]!.toLowerCase().startsWith(bin) && /^ffreadlog-[0-9a-f]{12}\.exe$/i.test(cmds[0]!.slice(bin.length));
-  if (!ok) return { ok: false, why: `its action is ${cmds.join(', ') || kinds.join(', ') || 'missing'}, not ${bin}ffreadlog-<hash>.exe` };
+  if (!ok) return { ok: false, why: `its action is ${cmds.join(', ') || kinds.join(', ') || 'missing'}, not ${bin}ffreadlog-<hash>.exe`, drift: 'missing' };
+  // w7218: and its folder admin-only (LothDesktop's inherited ProgramData's rights): a read with no lock line counts as off
+  if (!/^FFW-LOCKED$/m.test(stdout)) return { ok: false, why: `its folder is not admin-only: ${/^FFW-UNLOCKED (.*)$/m.exec(stdout)?.[1]?.trim() ?? 'not read'}`, drift: 'folder-not-admin-only' };
   return { ok: true, why: 'the installer\'s' };
 }
 
@@ -219,21 +236,57 @@ export const READ_LOG_TASK_SDDL = 'D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;AU)';
 export const READ_LOG_DIR_SDDL = 'O:BAG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)';
 
 /**
+ * w7218: PowerShell defining `FfwLocked <dir>`: '' when the folder is admin-only, else why not. Admin-only: the folder's own
+ * rights are protected (not inherited from ProgramData), and it and everything in it is owned by Administrators or SYSTEM,
+ * is no link, and grants nobody else more than read and run (0x1200a9; generic rights count as more). Read unelevated by
+ * the helper heal, and elevated at the end of the prep. `alsoOwners`: SIDs counted with those two (a test's own account).
+ */
+export function readLogLockPs(alsoOwners: string[] = []): string {
+  for (const s of alsoOwners) if (!/^S-1-\d+(-\d+)+$/.test(s)) throw new Error(`"${s}" is not a Windows SID`);
+  const ok = ['S-1-5-32-544', 'S-1-5-18', ...alsoOwners].map((s) => `'${s}'`).join(', ');
+  return `function FfwLocked([string]$dir) {
+  $okSids = @(${ok})
+  $st = [Security.Principal.SecurityIdentifier]
+  $root = [IO.DirectoryInfo]::new($dir)
+  if (-not $root.Exists) { return "$dir is not there" }
+  if (-not $root.GetAccessControl().AreAccessRulesProtected) { return "$dir inherits its parent's rights" }
+  foreach ($i in @($root) + @($root.GetFileSystemInfos('*', [IO.SearchOption]::AllDirectories))) {
+    if ($i.Attributes -band [IO.FileAttributes]::ReparsePoint) { return "$($i.FullName) is a link" }
+    $acl = $i.GetAccessControl()
+    $o = $acl.GetOwner($st).Value
+    if ($okSids -notcontains $o) { return "$($i.FullName) is owned by $o" }
+    foreach ($r in $acl.GetAccessRules($true, $true, $st)) {
+      $id = $r.IdentityReference.Value
+      if ($r.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow -or $okSids -contains $id) { continue }
+      if (([int64][int]$r.FileSystemRights -band (-bnot [int64]0x1200a9)) -ne 0) { return "$($i.FullName) lets $id do more than read and run" }
+    }
+  }
+  return ''
+}
+`;
+}
+
+/** w7218: the prep's reset of what is in the folder, never of the folder itself: `icacls <dir> /reset /T` gave it its parent's rights (measured). */
+export const READ_LOG_RESET_PS = "[void](& ([IO.Path]::Combine([Environment]::SystemDirectory, 'icacls.exe')) ([IO.Path]::Combine($d, '*')) /reset /T /C /Q)";
+
+/**
  * PowerShell, run elevated, that makes the folder admin-only, or refuses. ProgramData lets any user make a folder, and its
  * maker owns it: a folder or file there that a non-administrator made (or a link) could hold a planted helper of the very
  * name the build would reuse, so anything in it not owned by Administrators or SYSTEM is refused, never trusted, followed or
  * deleted. No moment in which another user may write it (w7008 F1): a new folder is made with READ_LOG_DIR_SDDL already on
  * it; one already there is refused unless it is Administrators' or SYSTEM's and no link, then locked with READ_LOG_DIR_SDDL
  * first, so nothing more may be added, and only then is everything in it checked, and given the folder's rights (icacls
- * /reset). Its `tmp` folder (the build's temp files) is made inside. Run again after the build, it checks what was built.
- * Exit 3 and an `FFW-REFUSED <why>` line when refused.
+ * /reset of what is in it; w7218: never of the folder itself, which that left inheriting ProgramData's rights on
+ * LothDesktop, measured). Its `tmp` folder (the build's temp files) is made inside. Run again after the build, it checks
+ * what was built. Last, the folder is read back (FfwLocked) and must be admin-only. Exit 3 and an `FFW-REFUSED <why>` line
+ * when refused; exit 4 and `FFW-NOTLOCKED <why>` when it is not admin-only after all that.
  */
 export function readLogTaskPrepPs(dir: string): string {
   const q = dir.replace(/'/g, "''");
   // .NET only, no cmdlet: Windows PowerShell started from a pwsh 7 session inherits its PSModulePath and cannot load
   // Microsoft.PowerShell.Security or .Management (measured, w6599's Windows CI: "Set-Acl ... CouldNotAutoloadMatchingModule").
   return `$ErrorActionPreference = 'Stop'
-$d = '${q}'
+${readLogLockPs()}$d = '${q}'
 $ok = @('S-1-5-32-544', 'S-1-5-18')
 $sidType = [Security.Principal.SecurityIdentifier]
 # w7033 N3: every folder above it SYSTEM's, Administrators' or TrustedInstaller's and no link, so no user may rename it away
@@ -254,8 +307,8 @@ function Check([IO.FileSystemInfo]$i) {
   Own $i
   if ($i -is [IO.DirectoryInfo]) { foreach ($c in $i.GetFileSystemInfos()) { Check $c } }
 }
-$a = [Security.AccessControl.DirectorySecurity]::new()
-$a.SetSecurityDescriptorSddlForm('${READ_LOG_DIR_SDDL}')
+function DirAcl { $x = [Security.AccessControl.DirectorySecurity]::new(); $x.SetSecurityDescriptorSddlForm('${READ_LOG_DIR_SDDL}'); $x }
+$a = DirAcl
 if ([IO.File]::Exists($d)) { "FFW-REFUSED $d is a file"; exit 3 }
 $di = [IO.DirectoryInfo]::new($d)
 if (-not $di.Exists) { [void][IO.Directory]::CreateDirectory($d, $a) }
@@ -263,23 +316,28 @@ $di.Refresh()
 Own $di
 $di.SetAccessControl($a)
 Check $di
-if ($di.GetFileSystemInfos().Count -gt 0) { [void](& ([IO.Path]::Combine([Environment]::SystemDirectory, 'icacls.exe')) $d /reset /T /C /Q) }
+if ($di.GetFileSystemInfos().Count -gt 0) { ${READ_LOG_RESET_PS} }
+$di.SetAccessControl((DirAcl))
 $t = [IO.DirectoryInfo]::new([IO.Path]::Combine($d, 'tmp'))
 if (-not $t.Exists) { [void][IO.Directory]::CreateDirectory($t.FullName, $a) }
 $t.Refresh()
 Own $t
+$why = FfwLocked $d
+if ($why) { "FFW-NOTLOCKED $why"; exit 4 }
 "FFW-READY $d"
 `;
 }
 
 /** Runs elevated: the folder, the helper built in it, the task registered and (re)started. Returns its log lines. */
-export async function installReadLogTask(o: { source: string; sid: string; dir?: string; run: Run; build: (dir: string, source: string) => string | undefined; env?: Record<string, string | undefined> }): Promise<string[]> {
+export async function installReadLogTask(o: { source: string; sid: string; dir?: string; run: Run; build: (dir: string, source: string) => string | undefined; env?: Record<string, string | undefined>; buildWhy?: string[] }): Promise<string[]> {
   const dir = o.dir ?? readLogTaskDir(await machineProgramData(o.run));
   const out: string[] = [];
   const prep = async (when: string) => {
     const r = await o.run('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', readLogTaskPrepPs(dir)]);
     const refused = /^FFW-REFUSED (.*)$/m.exec(r.stdout)?.[1];
     if (refused) throw new Error(`the read log's folder${when}: ${refused.trim()}; refused (nothing followed, nothing deleted): an administrator looks at it`);
+    const notLocked = /^FFW-NOTLOCKED (.*)$/m.exec(r.stdout)?.[1];
+    if (notLocked) throw new Error(`the read log's folder${when} is not admin-only after it was locked: ${notLocked.trim()}; nothing registered, nothing deleted`);
     if (r.code !== 0 || !/^FFW-READY /m.test(r.stdout)) throw new Error(`making ${dir} admin-only${when} exited ${r.code}: ${(r.stderr || r.stdout).trim().slice(-300)}`);
   };
   // the folder's rights first, so the helper is built inside an admin-only folder
@@ -298,7 +356,7 @@ export async function installReadLogTask(o: { source: string; sid: string; dir?:
       else target[k] = v;
     }
   }
-  if (!exe) throw new Error(`the read log's helper could not be built in ${dir}`);
+  if (!exe) throw new Error(`the read log's helper could not be built in ${dir}${o.buildWhy?.length ? `: ${o.buildWhy.join('; ')}` : ''}`);
   // the task's XML in the locked folder too, kept (it is what was registered), so nobody swaps it before schtasks reads it
   const file = path.join(dir, 'task.xml');
   fs.writeFileSync(file, `\ufeff${readLogTaskXml(exe, o.sid)}`, 'utf16le');

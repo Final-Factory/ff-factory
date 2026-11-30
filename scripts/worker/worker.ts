@@ -59,14 +59,14 @@ import { ensureDaemonPython } from '../../server/daemonPython.ts';
 import { ADMIN_PROBE_PS, aclArgs, adminFromProbe, authorizeIn, authorizedKeysFile, fetchPortalKey, hostnameFallback, keyBlob, parseKeyscan, registerSsh, revokeIn, tailnetNameOf, tailscaleCandidates } from './portalSsh.ts';
 import { isLink, removeLink } from '../../server/fsLink.ts';
 import { ELEVATE_PS, ELEVATE_STRICT_PS } from './elevate.ts';
-import { elevatedFromFile, runElevatedSteps } from './elevatedRun.ts';
+import { elevatedFromFile, runElevatedSteps, READ_LOG_FAILED_EXIT, READ_LOG_FAILED_LINE } from './elevatedRun.ts';
 import { elevatedPlan, readElevatedLogs, REFUSED_EXIT as ELEVATED_REFUSED, routeMode, sidFromWhoami } from './elevatedRoute.ts';
 import { clearHealRecord, clearHelperAsk, healNote, helperAskDecision, helperHealDecision, noteHealDeclined, noteHelperDeclined, readHelperAsks, warnHoldsFirewall } from './helperAsks.ts';
 import { LINUX_READ_LOG_HELPER_DIR, LINUX_READ_LOG_UNIT } from '../../machine/readLogNames.ts';
 import { readLogHelper, readLogUnitState, runReadLogUnit } from './readLogUnit.ts';
 import { MAC_READ_LOG_DIR, MAC_READ_LOG_LABEL, MAC_READ_LOG_PLIST, READ_LOG_TASK } from '../../machine/readLog.ts';
 import { MAC_FDA_NOTE, haveTty, macReadLogCommand, macReadLogThere, runMacReadLogStep } from './readLogDaemon.ts';
-import { elevatedTools, readLogTaskReadPs, readLogTaskVerdict, stepEnv, systemDirectory } from './readLogTask.ts';
+import { elevatedTools, readLogTaskReadPs, readLogTaskVerdict, stepEnv, systemDirectory, type ReadLogVerdict } from './readLogTask.ts';
 
 export const LAYOUT_VERSION = 1;
 export const DEFAULT_REPO = 'https://github.com/Final-Factory/FinalFactory.git';
@@ -1820,7 +1820,8 @@ async function elevatedSteps(steps: ElevatedStep[], o: { root?: string; timeoutM
     try {
       const code = await runElevatedSteps(steps, log, { ...(root ? { root } : {}), check: callerCheckMode() });
       const text = fs.existsSync(log) ? fs.readFileSync(log, 'utf8') : '';
-      if (code !== 0) throw new Error(`the administrator step failed (${code}): ${text.trim().slice(-600)}`);
+      // w7218: READ_LOG_FAILED_EXIT is every step done but the read log's helper, which is warn only: the caller says it failed
+      if (code !== 0 && code !== READ_LOG_FAILED_EXIT) throw new Error(`the administrator step failed (${code}): ${text.trim().slice(-600)}`);
       return text.trim();
     } finally {
       fs.rmSync(log, { force: true });
@@ -1863,7 +1864,7 @@ export async function launchElevated(steps: ElevatedStep[], o: { tag?: string; r
     const logs = readElevatedLogs(plan.logs);
     const text = [...plan.warnings, logs.text].join('\n');
     if (code === ELEVATED_REFUSED) throw new Error(`the protected elevated launch refused (w7036, enforce by default since w7049; FFW_ELEVATED_ROUTE=old or warn is the recovery): ${(text || out).trim().slice(-600)}`);
-    if (code !== 0) throw new Error(`the administrator step failed or was declined (${code}): ${(text || out).trim().slice(-600)}`);
+    if (code !== 0 && code !== READ_LOG_FAILED_EXIT) throw new Error(`the administrator step failed or was declined (${code}): ${(text || out).trim().slice(-600)}`);
     // w6665: every step writes its log; an empty one under strict means the elevated half never ran.
     if (o.strict && !logs.found) throw new Error(`the administrator step did not run (no log): ${out.trim().slice(-600)}`);
     return text.trim();
@@ -2283,7 +2284,7 @@ async function installLocked(o: InstallOptions, from = SRC, phase: 'all' | 'prep
         // A read that fails or reads nothing for sure notes what was asked for, so it is not asked again blind; the
         // report at the update's end clears the note once a sure read finds nothing off.
         // Only what this run's steps addressed is noted (w6913 fifth review): a helper left out on purpose was never asked for.
-        if (readLog && readLogTaskThere()) recordReadLog();
+        if (readLog && readLogTaskThere().drift !== 'missing') recordReadLog();
         const after = (await helperDriftNow(l, m, true, readLog))?.filter(addressed);
         if (after && !after.length) clearHealRecord(l.root);
         else {
@@ -2292,10 +2293,12 @@ async function installLocked(o: InstallOptions, from = SRC, phase: 'all' | 'prep
         }
         const existed = /^key-existed=(true|false)$/m.exec(text)?.[1];
         if (existed) keyExisted = existed === 'true';
-        say(text.replace(/^key-existed=.*\n?/m, '').trim());
+        // w7218: a read log helper that was not set up says so as failed (warn only: the other steps are done)
+        if (new RegExp(`^${READ_LOG_FAILED_LINE}$`, 'm').test(text)) say("WARNING: the read log's elevated helper (the FFFactoryReadLog task) FAILED to set up (warn only; the reason is above). The next update asks again only when something new is off.");
+        say(text.replace(/^key-existed=.*\n?/m, '').replace(new RegExp(`^${READ_LOG_FAILED_LINE}\\n?`, 'm'), '').trim());
       } catch (e) {
         const why = (e as Error).message;
-        if (readLog && readLogTaskThere()) recordReadLog();
+        if (readLog && readLogTaskThere().drift !== 'missing') recordReadLog();
         const now = (await helperDriftNow(l, m, keyExisted !== undefined, readLog))?.filter(addressed);
         // w6913 review: firewall.ps1 runs first, so a later step's failure (the key), or a run stopped midway, can leave
         // rules made. The groups only it makes are read back (installOnlyGroups: never the slot group the lab script shares,
@@ -3435,7 +3438,9 @@ async function helperDriftNow(l: Layout, m: Manifest, keyPlaced = false, readLog
     const flags = await readHelperBaseline({ root: l.root, pairs: m.slots, key: keyPlaced || m.outside.some((x) => x.kind === 'authorized-key'), ps: (script) => ps('reading the helper baseline', script, 60_000), ...(m.firewallSuffix ? { suffix: m.firewallSuffix } : {}) });
     const drift = helperDrift(flags);
     // w6599: the read log's task, readable unelevated (its rights give Authenticated Users read)
-    if (readLog && !readLogTaskThere()) drift.push('readLogTask missing');
+    // w7218: and its folder admin-only, else `readLogTask folder-not-admin-only`, a drift of its own, so it is asked for again
+    const v = readLog ? readLogTaskThere() : undefined;
+    if (v && !v.ok) drift.push(`readLogTask ${v.drift ?? 'missing'}`);
     return drift;
   } catch {
     return undefined;
@@ -3511,13 +3516,14 @@ async function linuxReadLogUnit(l: Layout, m: Manifest, service: string, update:
  * w6599: whether the installer's FFFactoryReadLog task is registered. w7091 (w7085 L3): not by its name alone, which any
  * account may register a task of: it must run as SYSTEM from the admin-only folder (readLogTaskVerdict). Read unelevated
  * by System32's PowerShell with stepEnv's environment; a read that fails counts as not there (the heal asks again).
+ * w7218: and its folder must be admin-only (LothDesktop's inherited ProgramData's rights): drift says which is off.
  */
-function readLogTaskThere(): boolean {
-  if (!isWin) return false;
+function readLogTaskThere(): ReadLogVerdict {
+  if (!isWin) return { ok: false, why: 'not Windows', drift: 'missing' };
   const sys = systemDirectory();
-  if (!sys) return false;
+  if (!sys) return { ok: false, why: 'no System32 folder found', drift: 'missing' };
   const r = spawnSync(elevatedTools(sys).powershell, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', readLogTaskReadPs(READ_LOG_TASK)], { encoding: 'utf8', windowsHide: true, timeout: 60_000, env: stepEnv(sys) });
-  return readLogTaskVerdict(r.stdout ?? '').ok;
+  return readLogTaskVerdict(r.stdout ?? '');
 }
 
 /** w7003: the update turns enforce on (its flag, over a daemon.json not on enforce): daemon.json is kept and the file takes it. */
