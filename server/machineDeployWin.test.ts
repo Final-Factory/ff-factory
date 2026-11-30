@@ -670,7 +670,13 @@ test('windows (real PowerShell): probe, unpack, npm ci, install into an app_dir,
 
   // w7197: without the 351 MB Claude program (44 of this test's 67 s on a runner, and most of the 167 s of a slow one); the
   // daemon needs it only to run agents, which this test does not.
-  const npm = await runPs(win.npmScript(p.node!, 'abc1234', appDir, { omitOptional: true }), { env, timeoutMs: 8 * 60_000 });
+  // w7197: npm's cache is the runner's warm one (setup-node restores it), which the throwaway USERPROFILE would hide, and
+  // npm takes what it has there without asking the registry again.
+  const npmCache = (e?: NodeJS.ProcessEnv) => execFileSync('cmd.exe', ['/d', '/c', 'npm config get cache'], { env: withoutCoverage(e), encoding: 'utf8' }).trim();
+  const cache = npmCache();
+  t.diagnostic(`npm cache: ${cache}; under the test's home npm alone would use ${npmCache(env)}`);
+  const npmEnv = { ...env, npm_config_cache: cache, npm_config_prefer_offline: 'true' };
+  const npm = await runPs(win.npmScript(p.node!, 'abc1234', appDir, { omitOptional: true }), { env: npmEnv, timeoutMs: 8 * 60_000 });
   assert.ok(!fs.existsSync(path.join(appDir, 'app.new', 'node_modules', '@anthropic-ai', 'claude-agent-sdk-win32-x64')), 'the Claude program is left out');
   assert.equal(npm.code, 0, npm.stderr || npm.stdout);
   assert.equal(fs.readFileSync(path.join(appDir, 'app.new', 'machine', 'VERSION'), 'utf8').trim(), 'abc1234');
