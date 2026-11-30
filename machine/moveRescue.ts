@@ -398,29 +398,6 @@ export interface OtherTip {
  * (refs/remotes/origin/*), and each stash (refs/stash and its reflog). The eighth review of PR #1673, M-2: a commit on a
  * branch the worker had switched away from, or a stash, was not rescued, and the handover said "nothing unpushed".
  */
-/**
- * w7160 (the tenth review of PR #1673, Low 1): when this checkout's HEAD came onto `branch`, by a
- * "checkout: moving from <x> to <branch>" entry of HEAD's reflog, in the entry's own time (a sandbox's switch_branch is
- * `git switch`, which writes it; a slot repo keeps every reflog, core.logallrefupdates). Only the newest checkout of any
- * branch at or before `before` (the placement), and only when it moved onto `branch`: HEAD then stayed on it until the
- * placement, so a placement the daemon first saw late still keeps the worker's own switch onto this branch. An earlier
- * worker's switch onto the same branch weeks before, which HEAD left and came back to after the placement, is passed over
- * (the w7165 review, P3). Undefined otherwise: then the placement alone is the anchor.
- */
-async function switchedAt(git: MoveRescueDeps['git'], dir: string, branch: string | undefined, before: number): Promise<number | undefined> {
-  if (!branch) return undefined;
-  const r = await git(['log', '-g', '--date=unix', '--format=%gd%x09%gs', 'HEAD', '--'], dir, READ_ONLY_GIT);
-  if (r.code !== 0) return undefined;
-  // Newest first, so the first checkout at or before `before` is the one HEAD stood on at the placement.
-  for (const line of r.out.split('\n')) {
-    const [gd, gs] = line.split('\t');
-    const t = entryTime(gd);
-    if (t === undefined || t > before || !gs?.startsWith('checkout: moving from ')) continue;
-    return gs.endsWith(` to ${branch}`) ? t : undefined;
-  }
-  return undefined;
-}
-
 /** A reflog entry's own time from its `%gd` under --date=unix ("HEAD@{1764400000}"), not its commit's. */
 const entryTime = (gd: string | undefined): number | undefined => {
   const m = /@\{(\d+)\}$/.exec(gd?.trim() ?? '');
@@ -497,13 +474,11 @@ export async function surveyCheckout(git: MoveRescueDeps['git'], dir: string, op
   // the clone's own copy of origin's branches): the slot's work is its HEAD and its files.
   if (opts.others === false) return { ...at, dirty, unpushed };
   // w7160 (Low 1): a game sandbox's repository is reused worker after worker, so there only what moved since this worker
-  // was placed counts as its own. The w7163 review, P2: the anchor is the placement (the daemon's record), not the switch
-  // onto the branch HEAD is on now, after which a worker's own stash from before its second switch_branch was left out. The
-  // earlier of the two (the newest switch onto this branch at or before the placement), so a placement the daemon first saw
-  // late (a daemon updated mid-placement) still keeps what the worker did since its switch onto this branch. With no
-  // placement record, nothing tells the two apart and all count.
-  const switched = opts.placedAt === undefined ? undefined : await switchedAt(git, dir, branch, opts.placedAt);
-  const since = opts.placedAt === undefined ? undefined : Math.min(opts.placedAt, switched ?? opts.placedAt);
+  // was placed counts as its own. The anchor is the daemon's placement record alone. The w7163 review (P2): not the switch
+  // onto the branch HEAD is on now, which left a worker's own stash from before its second switch_branch out. The w7172
+  // review (P2): no reflog switch at all, since an earlier worker's switch onto the branch HEAD still stands on reached
+  // back weeks and claimed that worker's stashes. With no placement record, nothing tells them apart and all count.
+  const since = opts.placedAt;
   const o = await otherTips(git, dir, at.head, branch, since);
   // w7160 (Low 3): a failed read of the other branches is noted for them only; HEAD's own work is still saved.
   if ('error' in o) return { ...at, dirty, unpushed, othersError: o.error };
@@ -765,6 +740,9 @@ function readPlacements(file: string): Placements {
   return all;
 }
 
+/** Placements whose write failed, by "session\nsandbox": their first time, for the next try (this daemon's life only). */
+const unsaved = new Map<string, number>();
+
 /** A short wait without a timer (the daemon's send path is synchronous here). */
 const pause = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 
@@ -778,8 +756,14 @@ export function notePlacement(appDir: string, session: string, sandbox: string |
   if (!sandbox) return false;
   const file = path.join(appDir, PLACEMENTS_FILE);
   const all = readPlacements(file);
-  if (typeof all[session]?.[sandbox] === 'number') return false;
-  all[session] = { ...all[session], [sandbox]: Math.floor(now / 1000) };
+  if (typeof all[session]?.[sandbox] === 'number') {
+    unsaved.delete(`${session}\n${sandbox}`);
+    return false;
+  }
+  // A write that failed keeps its first time here, so the next turn's write is not a late record (the w7172 review, P3).
+  const key = `${session}\n${sandbox}`;
+  const first = unsaved.get(key) ?? Math.floor(now / 1000);
+  all[session] = { ...all[session], [sandbox]: first };
   for (const [s, by] of Object.entries(all)) {
     for (const [sb, at] of Object.entries(by)) if (now - at * 1000 > PLACEMENT_KEEP_MS) delete by[sb];
     if (!Object.keys(by).length) delete all[s];
@@ -791,6 +775,7 @@ export function notePlacement(appDir: string, session: string, sandbox: string |
     for (let i = 0; ; i++) {
       try {
         fs.renameSync(tmp, file);
+        unsaved.delete(key);
         return true;
       } catch (e) {
         const code = (e as NodeJS.ErrnoException).code;
@@ -799,6 +784,7 @@ export function notePlacement(appDir: string, session: string, sandbox: string |
       }
     }
   } catch {
+    unsaved.set(key, first);
     try {
       fs.unlinkSync(tmp);
     } catch {

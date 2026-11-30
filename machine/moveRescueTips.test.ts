@@ -423,11 +423,11 @@ test('w7160 (the w7163 review, P2): a worker\'s own stash from before its second
   assert.equal(c.branch, 'feat2');
   assert.deepEqual(c.others?.map((o) => o.name), ['branch noreflog', 'stash@{0}', 'stash@{1}'], JSON.stringify(c));
   assert.equal(c.othersEarlier, 1, JSON.stringify(c));
-  // A placement the daemon first saw late (at now+40, an update mid-placement): the switch onto feat2 (now+30) still
-  // anchors, so the stash made after it counts. (The one from before it is left: the record came too late to tell.)
+  // A record the daemon first made late (at now+40: a session live across the deploy that brings the record): only what
+  // moved after it counts; the worker's stashes before it are named as earlier, never deleted (docs/machines.md).
   const late = (await runMoveRescue(deps(root, { targets: [{ dir: clone, label: 'sandbox slot1', placedAt: now + 40 }], save: false }))).checkouts[0]!;
-  assert.deepEqual(late.others?.map((o) => o.name), ['branch noreflog', 'stash@{0}'], JSON.stringify(late));
-  assert.equal(late.othersEarlier, 2, JSON.stringify(late));
+  assert.deepEqual(late.others?.map((o) => o.name), ['branch noreflog'], JSON.stringify(late));
+  assert.equal(late.othersEarlier, 3, JSON.stringify(late));
   fs.rmSync(root, { recursive: true, force: true });
 });
 
@@ -468,11 +468,15 @@ test('w7160 (the w7165 review, P2 and P3): a resume in another sandbox and back 
   fs.mkdirSync(path.join(held, PLACEMENTS_FILE, 'x'), { recursive: true });
   assert.equal(notePlacement(held, 's1', 'A', t0), false);
   assert.deepEqual(fs.readdirSync(held), [PLACEMENTS_FILE]);
+  // The next turn's write keeps the first time, not its own (the w7172 review, P3).
+  fs.rmSync(path.join(held, PLACEMENTS_FILE), { recursive: true });
+  assert.equal(notePlacement(held, 's1', 'A', t0 + 3_600_000), true);
+  assert.equal(placedAt(held, 's1', 'A'), t0 / 1000);
   fs.rmSync(held, { recursive: true, force: true });
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test('w7160 (the w7165 review, P3): an earlier worker\'s switch onto the same branch, which HEAD left before this worker was placed, does not anchor; a late record still keeps the worker\'s own', async () => {
+test('w7160 (the w7165 review, P3): an earlier worker\'s switch onto the same branch, which HEAD left before this worker was placed, nor does one HEAD never left (w7172)', async () => {
   const { root, origin, clone } = setup();
   git(clone, 'remote', 'set-url', 'origin', pathToFileURL(origin).href);
   const now = Math.floor(Date.now() / 1000) - 600;
@@ -491,18 +495,17 @@ test('w7160 (the w7165 review, P3): an earlier worker\'s switch onto the same br
   assert.deepEqual(c.others?.map((o) => o.name), ['stash@{0}'], JSON.stringify(c));
   assert.equal(c.othersEarlier, 1, JSON.stringify(c));
   fs.rmSync(root, { recursive: true, force: true });
-  // A placement seen late (at now+10) on a branch this worker came onto at now: a stash at now+5 is its own, though it
-  // left the branch and came back after the record (the newest switch onto it is then after the placement).
+  // The w7172 review, P2: an earlier worker switched onto feat 20 days ago, stashed, and left HEAD on feat; this worker is
+  // placed on feat without a switch. Its stash is that worker's, not this one's.
   const two = setup();
   git(two.clone, 'remote', 'set-url', 'origin', pathToFileURL(two.origin).href);
-  gitAt(two.clone, now, 'switch', '-q', '-c', 'mine');
-  fs.writeFileSync(path.join(two.clone, 'a.txt'), 'my early stash\n');
-  gitAt(two.clone, now + 5, 'stash', 'push', '-q');
-  gitAt(two.clone, now + 15, 'switch', '-q', 'work');
-  gitAt(two.clone, now + 20, 'switch', '-q', 'mine');
-  const l = (await runMoveRescue(deps(two.root, { targets: [{ dir: two.clone, label: 'sandbox slot1', placedAt: now + 10 }], save: false }))).checkouts[0]!;
-  assert.deepEqual(l.others?.map((o) => o.name), ['stash@{0}'], JSON.stringify(l));
-  assert.equal(l.othersEarlier, undefined, JSON.stringify(l));
+  gitAt(two.clone, now - 20 * 86400, 'switch', '-q', '-c', 'feat');
+  fs.writeFileSync(path.join(two.clone, 'a.txt'), 'their stash on feat\n');
+  gitAt(two.clone, now - 20 * 86400 + 3600, 'stash', 'push', '-q');
+  const l = (await runMoveRescue(deps(two.root, { targets: [{ dir: two.clone, label: 'sandbox slot1', placedAt: now }], save: false }))).checkouts[0]!;
+  assert.equal(l.branch, 'feat');
+  assert.equal(l.others, undefined, JSON.stringify(l));
+  assert.equal(l.othersEarlier, 1, JSON.stringify(l));
   fs.rmSync(two.root, { recursive: true, force: true });
 });
 
