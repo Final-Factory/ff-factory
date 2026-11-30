@@ -6,7 +6,7 @@ import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { LFSCONFIG_SCOPE, REPO_LFS_URL, lfsConfigArgs, lfsConfigRows, lfsSkipSmudge, parseScan, refusal, repoLfs, scannedOverrides } from './safeGit.ts';
+import { LFSCONFIG_SCOPE, REPO_LFS_URL, gitFence, gitFenceSync, gitOffThread, lfsConfigArgs, lfsConfigEnv, lfsConfigRows, lfsConfigSync, lfsSkipSmudge, parseScan, refusal, repoLfs, scannedOverrides } from './safeGit.ts';
 import { run } from './proc.ts';
 
 // w6100 (w6091's review of #1367, follow-up B): a repository's own config can send the daemon's https calls through a proxy
@@ -256,6 +256,81 @@ test('w6100: a repository-set proxy is followed by plain git and never by the fe
     }
   } finally {
     s.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("w7268's review: cat-file --filters and apply can smudge, GIT_DIR and GIT_WORK_TREE are followed, and a listing that fails is logged", (t) => {
+  const warned: string[] = [];
+  t.mock.method(console, 'warn', (m: string) => warned.push(m));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'safegitlfsenv-'));
+  try {
+    const work = path.join(root, 'work');
+    const elsewhere = path.join(root, 'elsewhere');
+    fs.mkdirSync(path.join(work, '.git'), { recursive: true });
+    fs.mkdirSync(elsewhere);
+    fs.writeFileSync(path.join(work, '.lfsconfig'), '[lfs]\n\turl = http://127.0.0.1:1/x\n');
+    // P3a: the two verbs the review measured smudging, and cat-file only when it runs the filters.
+    assert.ok(lfsConfigArgs(['cat-file', '--filters', 'HEAD:f.bin'], work));
+    assert.ok(lfsConfigArgs(['apply', 'x.patch'], work));
+    assert.equal(lfsConfigArgs(['cat-file', '-p', 'HEAD:f.bin'], work), undefined);
+    assert.equal(lfsSkipSmudge(['cat-file', '--filters', 'HEAD:f.bin'], parseScan('local\0lfs.url\nx\0'), 'warn'), false);
+    assert.match(warned.pop() ?? '', /would skip the LFS download of git cat-file/);
+    // P3b: a call started from another folder, with the repository named in the environment.
+    const file = ['config', '-z', '--file', path.join(work, '.lfsconfig')];
+    assert.deepEqual(lfsConfigArgs(['checkout', '--', 'f.bin'], elsewhere, { GIT_DIR: path.join(work, '.git'), GIT_WORK_TREE: work })?.slice(0, 4), file);
+    assert.deepEqual(lfsConfigArgs(['checkout', '--', 'f.bin'], work, { GIT_DIR: path.join(work, '.git') })?.slice(0, 4), file, 'GIT_DIR alone: the worktree is where the call starts');
+    assert.equal(lfsConfigArgs(['checkout', '--', 'f.bin'], elsewhere, {})?.[0], 'ls-files', 'with neither, the folder the call starts in');
+    // P3c: a listing that never finished, or failed, is logged; an unborn HEAD is not.
+    warned.length = 0;
+    const steps = (index: number | null, head: number | null) =>
+      lfsConfigSync(['checkout', '--', 'f.bin'], elsewhere, (a) => ({ exit: a.includes('ls-files') ? index : head, out: '' }), {});
+    assert.equal(steps(null, 0), '');
+    assert.equal(steps(128, 0), '');
+    assert.equal(steps(0, null), '');
+    assert.equal(steps(0, 128), '');
+    assert.equal(warned.length, 3, warned.join(' | '));
+    assert.ok(warned.every((w) => /^safeGit \(w6100\): could not look for a \.lfsconfig for git checkout: listing (the index|HEAD)/.test(w)));
+    assert.equal(lfsConfigEnv({}).GIT_NO_LAZY_FETCH, '1');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("w7268's review, P1: reading a .lfsconfig blob a partial clone lacks never runs the repository's transport command", { skip: !hasGit }, async (t) => {
+  t.mock.method(console, 'warn', () => {});
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'safegitlazy-'));
+  try {
+    const git = (cwd: string, ...a: string[]) => {
+      const r = spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@users.noreply.github.com', ...a], { cwd, encoding: 'utf8' });
+      assert.equal(r.status, 0, `git ${a.join(' ')}: ${r.stderr}`);
+      return r.stdout;
+    };
+    const work = path.join(root, 'work');
+    const marker = path.join(root, 'ran').replace(/\\/g, '/');
+    git(root, 'init', '-q', '-b', 'main', work);
+    fs.writeFileSync(path.join(work, 'f.txt'), 'x\n');
+    git(work, 'add', '.');
+    git(work, 'commit', '-qm', 'init');
+    // A promisor remote over ssh whose planted transport command leaves a mark, and an index .lfsconfig whose blob is absent.
+    git(work, 'config', 'core.repositoryformatversion', '1');
+    git(work, 'config', 'extensions.partialclone', 'origin');
+    git(work, 'config', 'remote.origin.url', 'ssh://example.invalid/x.git');
+    git(work, 'config', 'remote.origin.promisor', 'true');
+    git(work, 'config', 'core.sshCommand', `echo ran >> '${marker}'; false`);
+    const missing = 'c0ffee'.repeat(6) + 'c0ff';
+    git(work, 'update-index', '--add', '--info-only', '--cacheinfo', `100644,${missing},.lfsconfig`);
+    // The control: without the guard, git lazy-fetches the blob and runs the planted command.
+    const plain = { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_NO_LAZY_FETCH: undefined };
+    spawnSync('git', ['config', '--blob', missing, '--list'], { cwd: work, env: plain, encoding: 'utf8' });
+    assert.ok(fs.existsSync(marker), 'the control: a plain read of the missing blob runs the planted command');
+    fs.rmSync(marker);
+    const args = ['checkout', '--', 'f.txt'];
+    gitFenceSync(args, { cwd: work, env: plain });
+    await gitFence(args, { cwd: work, env: plain });
+    await gitOffThread(args, { cwd: work, env: plain });
+    assert.equal(fs.existsSync(marker), false, 'no fenced path ran the planted command');
+  } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });

@@ -585,7 +585,14 @@ const LFSCONFIG_KEYS = '^(remote\\..+\\.(lfsurl|lfspushurl)|lfs\\.(url|pushurl)|
  * worktree, whose smudge filter downloads LFS objects from the endpoint (measured by w7262: a fenced `git checkout -- f.bin`
  * posted twice to a repository-set lfs.url). Only these read `.lfsconfig` and log the w6100 warning.
  */
-const LFS_VERBS = new Set([...NETWORK, 'checkout', 'switch', 'reset', 'restore', 'merge', 'rebase', 'cherry-pick', 'revert', 'stash', 'worktree', 'read-tree', 'checkout-index', 'am', 'sparse-checkout', 'bisect']);
+const LFS_VERBS = new Set([...NETWORK, 'checkout', 'switch', 'reset', 'restore', 'merge', 'rebase', 'cherry-pick', 'revert', 'stash', 'worktree', 'read-tree', 'checkout-index', 'am', 'sparse-checkout', 'bisect', 'apply']);
+
+/** Whether a call can start git-lfs's smudge: an LFS_VERBS verb, or `cat-file --filters` (w7268's review). */
+function mayRunLfs(args: string[]): boolean {
+  const { sub } = splitGlobal(args);
+  const verb = args[sub] ?? '';
+  return LFS_VERBS.has(verb) || (verb === 'cat-file' && args.slice(sub + 1).some((a) => a === '--filters' || a.startsWith('--filters=')));
+}
 
 /** The first repository-set git-lfs endpoint no user or system value covers (from `.git/config` or `.lfsconfig`), or undefined. */
 export function repoLfs(rows: { scope: string; key: string }[]): { scope: string; key: string } | undefined {
@@ -623,16 +630,18 @@ export function lfsSkipSmudge(args: string[], rows: { scope: string; key: string
   const r = repoLfs(rows);
   if (!r) return false;
   if (mode === 'enforce') return true;
-  if (LFS_VERBS.has(verb)) console.warn(`safeGit (w6100, warn-only): would skip the LFS download of git ${verb}: ${lfsWhy(r)}`);
+  if (mayRunLfs(args)) console.warn(`safeGit (w6100, warn-only): would skip the LFS download of git ${verb}: ${lfsWhy(r)}`);
   return false;
 }
 
 /** The checkout's worktree top for `args` run in `cwd`, found on the disk (no git started), or undefined. */
-function worktreeTop(args: string[], cwd: string | undefined): string | undefined {
+function worktreeTop(args: string[], cwd: string | undefined, env: Env = process.env): string | undefined {
   const { location } = splitGlobal(args);
   let dir = path.resolve(cwd ?? process.cwd());
-  let tree: string | undefined;
-  let gitDir = false;
+  // The environment's GIT_DIR and GIT_WORK_TREE count as git counts them: relative to where the call starts, and an option
+  // on the command line wins.
+  let tree: string | undefined = env.GIT_WORK_TREE ? path.resolve(dir, env.GIT_WORK_TREE) : undefined;
+  let gitDir = !!env.GIT_DIR;
   for (let i = 0; i < location.length; i++) {
     const a = location[i];
     const eq = a.indexOf('=');
@@ -655,10 +664,10 @@ function worktreeTop(args: string[], cwd: string | undefined): string | undefine
  * The first git call that reads `.lfsconfig` for this call, or undefined when the call cannot start git-lfs: the worktree's
  * file if there is one, else `ls-files` of the index entry (git-lfs reads the index's copy, else HEAD's: lfsConfigSteps).
  */
-export function lfsConfigArgs(args: string[], cwd: string | undefined): string[] | undefined {
-  const { location, sub } = splitGlobal(args);
-  if (!LFS_VERBS.has(args[sub] ?? '')) return undefined;
-  const top = worktreeTop(args, cwd);
+export function lfsConfigArgs(args: string[], cwd: string | undefined, env: Env = process.env): string[] | undefined {
+  const { location } = splitGlobal(args);
+  if (!mayRunLfs(args)) return undefined;
+  const top = worktreeTop(args, cwd, env);
   const file = top && path.join(top, '.lfsconfig');
   if (file && fs.existsSync(file)) return ['config', '-z', '--file', file, '--get-regexp', LFSCONFIG_KEYS];
   return [...location, 'ls-files', '-s', '--', ':(top).lfsconfig'];
@@ -682,15 +691,22 @@ type GitResult = { exit: number | null; out: string };
  * generator both runners drive: it yields each call's arguments, takes its result, and returns the scan rows. A call no
  * git-lfs can start costs nothing; with no `.lfsconfig` anywhere it costs two listings.
  */
-function* lfsConfigSteps(args: string[], cwd: string | undefined): Generator<string[], string, GitResult> {
-  const first = lfsConfigArgs(args, cwd);
+function* lfsConfigSteps(args: string[], cwd: string | undefined, env: Env): Generator<string[], string, GitResult> {
+  const first = lfsConfigArgs(args, cwd, env);
   if (!first) return '';
   const r = yield first;
   if (first[0] === 'config') return lfsConfigRows(r.exit, r.out);
-  if (r.exit !== 0) return '';
+  const verb = args[splitGlobal(args).sub] ?? '';
+  const unread = (how: string) => console.warn(`safeGit (w6100): could not look for a .lfsconfig for git ${verb}: ${how}`);
+  if (r.exit !== 0) {
+    unread(r.exit === null ? 'listing the index timed out or failed to start' : `listing the index exited ${r.exit}`);
+    return '';
+  }
   let blob = lfsConfigBlobArgs(args, r.out);
   if (!blob) {
     const h = yield [...splitGlobal(args).location, 'ls-tree', '--full-tree', 'HEAD', '--', '.lfsconfig'];
+    // An unborn HEAD exits 128 and has no .lfsconfig; only a listing that never finished is logged.
+    if (h.exit === null) unread('listing HEAD timed out or failed to start');
     blob = h.exit === 0 ? lfsConfigBlobArgs(args, h.out) : undefined;
   }
   if (!blob) return '';
@@ -712,16 +728,16 @@ export function lfsConfigRows(exit: number | null, out: string): string {
 }
 
 /** The `.lfsconfig` rows for a call, read with `git` (a sync runner: exit code and stdout). */
-export function lfsConfigSync(args: string[], cwd: string | undefined, git: (a: string[]) => GitResult): string {
-  const steps = lfsConfigSteps(args, cwd);
+export function lfsConfigSync(args: string[], cwd: string | undefined, git: (a: string[]) => GitResult, env: Env = process.env): string {
+  const steps = lfsConfigSteps(args, cwd, env);
   let step = steps.next();
   while (!step.done) step = steps.next(git(step.value));
   return step.value;
 }
 
 /** lfsConfigSync for an async runner. */
-export async function lfsConfigAsync(args: string[], cwd: string | undefined, git: (a: string[]) => Promise<GitResult>): Promise<string> {
-  const steps = lfsConfigSteps(args, cwd);
+export async function lfsConfigAsync(args: string[], cwd: string | undefined, git: (a: string[]) => Promise<GitResult>, env: Env = process.env): Promise<string> {
+  const steps = lfsConfigSteps(args, cwd, env);
   let step = steps.next();
   while (!step.done) step = steps.next(await git(step.value));
   return step.value;
@@ -982,6 +998,11 @@ export function fixedFor(args: string[]): [string, string][] {
 
 /** The scan runs with the fixed keys in force too, so nothing it reads can start a program. */
 const scanEnv = (env: Env) => withConfigFirst({ ...env, GIT_TERMINAL_PROMPT: '0' }, FIXED_GIT_CONFIG);
+/**
+ * The env of the `.lfsconfig` reads (w7268's review, P1): they name blobs by sha, and a blob missing from a partial clone
+ * would be lazy-fetched by a child git that runs the repository's own transport config, so they never lazy-fetch.
+ */
+export const lfsConfigEnv = (env: Env): Env => ({ ...scanEnv(env), GIT_NO_LAZY_FETCH: '1' });
 
 /** The arguments and environment for a git call in a checkout a worker may have written (sync). */
 export function gitFenceSync(args: string[], opts: { cwd?: string; env?: Env } = {}): Fenced {
@@ -1006,9 +1027,9 @@ export function gitFenceSync(args: string[], opts: { cwd?: string; env?: Env } =
     if (cut) return fenced(args, env, out, true, cut);
   }
   out += lfsConfigSync(args, opts.cwd, (a) => {
-    const r = spawnSync('git', a, { cwd: opts.cwd, env: scanEnv(env), encoding: 'utf8', timeout: SCAN_TIMEOUT_MS, stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, maxBuffer: SCAN_MAX_BUFFER });
+    const r = spawnSync('git', a, { cwd: opts.cwd, env: lfsConfigEnv(env), encoding: 'utf8', timeout: SCAN_TIMEOUT_MS, stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, maxBuffer: SCAN_MAX_BUFFER });
     return { exit: r.error || r.signal ? null : r.status, out: String(r.stdout ?? '') };
-  });
+  }, env);
   const list = gitlinkListArgs(args, env);
   if (!list) return fenced(args, env, out, true);
   let exit: number | null = 0;
@@ -1049,10 +1070,11 @@ export function gitFence(args: string[], opts: { cwd?: string; env?: Env } = {})
             opts.cwd,
             (a) =>
               new Promise((done) =>
-                execFileOffThread('git', a, { cwd: opts.cwd, env: scanEnv(env), encoding: 'utf8', timeout: SCAN_TIMEOUT_MS, windowsHide: true, maxBuffer: SCAN_MAX_BUFFER }, (le, lo) =>
+                execFileOffThread('git', a, { cwd: opts.cwd, env: lfsConfigEnv(env), encoding: 'utf8', timeout: SCAN_TIMEOUT_MS, windowsHide: true, maxBuffer: SCAN_MAX_BUFFER }, (le, lo) =>
                   done({ exit: !le ? 0 : typeof le.code === 'number' && le.code >= 0 && !le.signal ? le.code : null, out: String(lo ?? '') }),
                 ),
               ),
+            env,
           );
         const list = gitlinkListArgs(args, env);
         if (cut || !list) return resolve(fenced(args, env, out, true, cut));
@@ -1099,9 +1121,9 @@ export async function gitOffThread(args: string[], opts: { cwd?: string; env?: E
     const lfs = cut
       ? ''
       : await lfsConfigAsync(args, opts.cwd, async (a) => {
-          const r = await runOffThread('git', a, SCAN_TIMEOUT_MS, { cwd: opts.cwd, env: scanEnv(env), maxBuffer: SCAN_MAX_BUFFER });
+          const r = await runOffThread('git', a, SCAN_TIMEOUT_MS, { cwd: opts.cwd, env: lfsConfigEnv(env), maxBuffer: SCAN_MAX_BUFFER });
           return { exit: r.code >= 0 ? r.code : null, out: r.stdout };
-        });
+        }, env);
     f = fenced(args, env, scan.stdout + lfs, true, cut, linked);
   }
   if (f.refused !== undefined) return { code: REFUSED_EXIT, stdout: '', stderr: refusedStderr(f.refused) };
