@@ -337,6 +337,26 @@ test('the scripts take only plain folder paths; the stop refuses while a job run
   assert.match(sw, /GetFolderPath\('Startup'\)\) \(\$t\[0\]\.TaskName \+ '\.cmd'\)/);
 });
 
+test('a copy whose Medium label cannot be set is removed before anything starts it there (w7229)', async () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'w7229-move-'));
+  const plat = process.platform === 'win32' ? 'win32' : process.platform === 'darwin' ? 'darwin' : 'linux';
+  try {
+    const from = path.join(base, 'old');
+    const wr = path.join(base, 'ffw');
+    const to = path.join(wr, 'ffu-runners', 'ffu-x');
+    fs.mkdirSync(path.join(from, 'bin'), { recursive: true });
+    fs.writeFileSync(path.join(from, 'bin', 'Runner.Listener'), 'x');
+    const seen: string[] = [];
+    const ops = moveOps({ platform: plat, workerRoot: wr, uid: 0, exec: async () => '', mediumFor: async (t) => { seen.push(t); throw new Error('still labelled Low'); } });
+    await assert.rejects(ops.copy({ name: 'ffu-x', root: from }, to), /still labelled Low/);
+    assert.deepEqual(seen, [to]);
+    assert.equal(fs.existsSync(to), false);
+    assert.ok(fs.existsSync(path.join(from, 'bin', 'Runner.Listener')), 'the runner where it was is untouched');
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
 test('the copy leaves the job, log and temp folders, points .env at the new folder, makes its temp folder after the rename', async () => {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'w7019-move-'));
   const plat = process.platform === 'win32' ? 'win32' : process.platform === 'darwin' ? 'darwin' : 'linux';

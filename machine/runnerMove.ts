@@ -273,6 +273,11 @@ export interface MoveOpsInput {
   envFor?(to: string, text: string | undefined): string | undefined;
   /** Folders the copy needs once it is in place (its temp folder), made after it is renamed in. */
   dirsFor?(to: string): string[];
+  /**
+   * w7229 (Windows): run once the copy is renamed in, before anything starts it there: labels it Medium when it came in Low
+   * from the Low staging folder (lowIntegrity.ts keepRunnerMedium). A throw fails the copy, which then removes itself.
+   */
+  mediumFor?(to: string): Promise<void>;
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -338,6 +343,7 @@ export function moveOps(o: MoveOpsInput): MoveOps {
     }
     try {
       for (const d of o.dirsFor?.(to) ?? []) fs.mkdirSync(d, { recursive: true });
+      await o.mediumFor?.(to);
     } catch (e) {
       // a copy with its registration is never left in ffu-runners by a copy that failed
       await fs.promises.rm(to, { recursive: true, force: true }).catch(() => undefined);

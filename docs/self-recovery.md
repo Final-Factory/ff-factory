@@ -440,8 +440,9 @@ unknown, or an unreadable `daemon.json`) is stage 1, `"move"` re-makes the runne
    and macOS the unit file or plist naming the folder (XML on macOS). Otherwise it is said once and not moved; a task it
    may not change says `FFW-TASK-READONLY` and the elevated step that fixes it (ffu's
    `tools/ci-runners/grant-runner-task.ps1 -Task <name>`, run as an administrator, gives the task's user full access).
-2. The folder is copied to `<root>/ffu-runners/<registered name>` (in `<root>/tmp/runner-place/` first, then renamed in;
-   a copy that fails is removed and tried again 30 minutes later), without `_work`, `_diag` and `_tmp`. The registration goes with it (`.runner`,
+2. The folder is copied to `<root>/ffu-runners/<registered name>` (in `<root>/tmp/runner-place/` first, then renamed in,
+   and on Windows labelled Medium if it came in Low (w7229, `keepRunnerMedium`: the rename keeps the staging folder's Low
+   label, and a Low `bin` runs every job at Low); a copy that fails is removed and tried again 30 minutes later), without `_work`, `_diag` and `_tmp`. The registration goes with it (`.runner`,
    `.credentials`, and on Windows `.credentials_rsaparams`, which DPAPI protects for the user, not the folder), so no
    registration token is needed and GitHub keeps one runner of that name. `.env` paths naming the old folder name the
    new one; on Windows its temp settings become the new folder's `_tmp`, made after the rename.

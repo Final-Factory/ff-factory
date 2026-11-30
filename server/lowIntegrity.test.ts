@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { NO_READ_UP, READ_BACK, currentAccount, ghConfigDirFor, hasLabel, isExplicitLow, isLabelledLow, isLabelledMedium, labelLow, ownerGameDataLock, lowDiskImageWarning, lowDiskImages, toolsDiskPlan, labelNoReadUp, LowCopies, LOW_COPY_NAME, lowUnityJunctions, MEDIUM_TOOLS, pickEnv, PROBE_ENV_KEYS, isReadOnlyCopy, junctionLeadsTo, lockCopyScript, deleteFilesScript, deleteBatches, readOnlyGrants, type ExecSync, lowEnv, lowRunners, lowTargets, lowUnityDir, NOT_MADE_CHILDREN, WORKER_CHILDREN, noReadUpTargets, onSystemDrive, openNoReadUp, strayLowServers, unlabelNoReadUp, credDeleteScript, deleteGenericCreds, NO_LABEL, type Exec } from '../machine/lowIntegrity.ts';
+import { NO_READ_UP, READ_BACK, currentAccount, ghConfigDirFor, hasLabel, isExplicitLow, isLabelledLow, isLabelledMedium, keepRunnerMedium, labelLow, ownerGameDataLock, lowDiskImageWarning, lowDiskImages, toolsDiskPlan, labelNoReadUp, LowCopies, LOW_COPY_NAME, lowUnityJunctions, MEDIUM_TOOLS, pickEnv, PROBE_ENV_KEYS, isReadOnlyCopy, junctionLeadsTo, lockCopyScript, deleteFilesScript, deleteBatches, readOnlyGrants, type ExecSync, lowEnv, lowRunners, lowTargets, lowUnityDir, NOT_MADE_CHILDREN, WORKER_CHILDREN, noReadUpTargets, onSystemDrive, openNoReadUp, strayLowServers, unlabelNoReadUp, credDeleteScript, deleteGenericCreds, NO_LABEL, type Exec } from '../machine/lowIntegrity.ts';
 import { FENCE_READ_ALLOW } from './daemonReads.ts';
 import { ensureDaemonOnlyDirs } from '../machine/readFence.ts';
 import { probeFence, probeFenceAsync } from '../machine/fenceProbe.ts';
@@ -237,6 +237,41 @@ test("lowRunners names each runner whose Runner.Worker.exe is labelled Low (BEAS
   const list = (d: string) => (d === path.join(R, 'ffu-runners') ? ['cargo', 'ffu-beast-3', 'ffu-beast-4'] : []);
   const exists = (p: string) => p === worker('ffu-beast-3') || p === worker('ffu-beast-4');
   assert.deepEqual(await lowRunners(R, exec, { list, exists }), [worker('ffu-beast-4')]);
+});
+
+test("keepRunnerMedium labels a moved runner folder that came in Low Medium, granting Full first when denied, and throws when it stays Low (BEAST's ffu-beast, w7229)", async () => {
+  const dir = tmpDir('runner-medium-');
+  fs.mkdirSync(path.join(dir, 'bin'));
+  for (const e of ['Runner.Worker.exe', 'Runner.Listener.exe']) fs.writeFileSync(path.join(dir, 'bin', e), 'x');
+  const world = (o: { low: boolean; deny?: boolean; sticks?: boolean }) => {
+    let low = o.low;
+    let denied = !!o.deny;
+    const calls: string[] = [];
+    const exec: Exec = async (_c, args) => {
+      calls.push(args.slice(1).join(' ') || 'read');
+      if (args[1] === '/grant') {
+        denied = false;
+        return { code: 0, stdout: '', stderr: '' };
+      }
+      if (args[1] === '/setintegritylevel') {
+        if (denied) return { code: 5, stdout: '', stderr: `${args[0]}: Access is denied.` };
+        if (!o.sticks) low = false;
+        return { code: 0, stdout: '', stderr: '' };
+      }
+      return { code: 0, stdout: `${args[0]} Mandatory Label\\${low ? 'Low' : 'Medium'} Mandatory Level:(I)(NW)`, stderr: '' };
+    };
+    return { exec, calls };
+  };
+  const medium = world({ low: false });
+  assert.equal(await keepRunnerMedium(dir, medium.exec, 'BEAST\\rydin'), undefined);
+  assert.deepEqual(medium.calls, ['read', 'read']);
+  const low = world({ low: true });
+  assert.match((await keepRunnerMedium(dir, low.exec, 'BEAST\\rydin'))!, /labelled .* Medium/);
+  assert.deepEqual(low.calls, ['read', 'read', '/setintegritylevel (OI)(CI)medium', 'read', 'read']);
+  const denied = world({ low: true, deny: true });
+  assert.match((await keepRunnerMedium(dir, denied.exec, 'BEAST\\rydin'))!, /after giving BEAST\\rydin Full/);
+  assert.ok(denied.calls.includes('/grant BEAST\\rydin:(OI)(CI)F'));
+  await assert.rejects(keepRunnerMedium(dir, world({ low: true, sticks: true }).exec, 'BEAST\\rydin'), /still labelled Low/);
 });
 
 test('labelLow keeps a medium folder Medium only when it inherited Low, and a failure there leaves the fence on (w5377)', async () => {
