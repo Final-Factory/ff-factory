@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { RunnerCensus } from '../machine/benchRunners.ts';
-import { JobRunning, REGISTRATION_FILES, TASK_READONLY, checkFolder, moveOps, placeStateFileOf, placeStateStore, stageDirOf, swapRoot, winRepointScript, winCheckScript, winStartScript, winStopScript, winSwapStartupScript, type MoveOps } from '../machine/runnerMove.ts';
+import { JobRunning, REGISTRATION_FILES, TASK_READONLY, checkFolder, moveOps, placeStateFileOf, placeStateMarkerOf, placeStateStore, stageDirOf, swapRoot, winRepointScript, winCheckScript, winStartScript, winStopScript, winSwapStartupScript, type MoveOps } from '../machine/runnerMove.ts';
 import { RETRY_MS, RunnerPlace, VERIFY_MS, retriable, runnerPlaceMode, type MoveEntry, type PlaceState, type PlacedRunner, type RunnerRegistration } from '../machine/runnerPlace.ts';
 import { runnerEnvTempDir, wantedEnv, withEnv } from '../machine/runnerEnv.ts';
 
@@ -371,13 +371,6 @@ test('the move state file is kept where no worker writes, and one left in <root>
     const old = path.join(wr, 'tmp', 'runner-place.json');
     assert.equal(store.file, path.join(wr, 'tmp-daemon', 'runner-place.json'));
     assert.equal(placeStateFileOf(wr), store.file);
-    // nothing anywhere: no move
-    assert.equal(store.read(), undefined);
-    // a write goes to tmp-daemon only
-    store.write({ step: 'copied' });
-    assert.deepEqual([fs.existsSync(store.file), fs.existsSync(old)], [true, false]);
-    assert.deepEqual(store.read(), { step: 'copied' });
-    fs.rmSync(store.file);
     // a move under way when the daemon updates: the old file is read once, written to the new place and removed
     fs.mkdirSync(path.dirname(old), { recursive: true });
     fs.writeFileSync(old, JSON.stringify({ step: 'repointed' }));
@@ -388,13 +381,40 @@ test('the move state file is kept where no worker writes, and one left in <root>
     // an old file that turns up again is never read once the new one is there
     fs.writeFileSync(old, JSON.stringify({ step: 'planted' }));
     assert.deepEqual(store.read(), { step: 'repointed' });
-    // an old file that does not parse is no move, left where it is, and the next write goes to the new place
+    // the new file gone (a finished move, the clean-up): the old place is still never read, the marker closes it
     fs.rmSync(store.file);
-    fs.writeFileSync(old, '{not json');
+    assert.equal(fs.existsSync(placeStateMarkerOf(wr)), true);
     assert.equal(store.read(), undefined);
-    assert.equal(fs.existsSync(old), true);
     store.write({ step: 'copied' });
     assert.deepEqual(store.read(), { step: 'copied' });
+    assert.equal(JSON.parse(fs.readFileSync(old, 'utf8')).step, 'planted', 'a write goes to tmp-daemon only');
+  } finally {
+    fs.rmSync(wr, { recursive: true, force: true });
+  }
+});
+
+test('the old state file is looked at once per machine: never again after a first read found none (w7241 review)', () => {
+  const wr = fs.mkdtempSync(path.join(os.tmpdir(), 'w7241-once-'));
+  try {
+    const store = placeStateStore<{ step: string }>(wr);
+    const old = path.join(wr, 'tmp', 'runner-place.json');
+    // a machine that never moved a runner: the first read finds nothing and leaves the marker
+    assert.equal(store.read(), undefined);
+    assert.equal(fs.existsSync(placeStateMarkerOf(wr)), true);
+    // a Low worker plants a put-back entry in the old place afterwards: never read
+    fs.mkdirSync(path.dirname(old), { recursive: true });
+    fs.writeFileSync(old, JSON.stringify({ step: 'planted' }));
+    assert.equal(store.read(), undefined);
+    assert.equal(placeStateStore<{ step: string }>(wr).read(), undefined, 'a fresh store (a daemon restart) too');
+    // an old file that does not parse on the first look: no move, left where it is, and closed for good
+    const wr2 = path.join(wr, 'b');
+    fs.mkdirSync(path.join(wr2, 'tmp'), { recursive: true });
+    fs.writeFileSync(path.join(wr2, 'tmp', 'runner-place.json'), '{not json');
+    const s2 = placeStateStore<{ step: string }>(wr2);
+    assert.equal(s2.read(), undefined);
+    assert.equal(fs.existsSync(path.join(wr2, 'tmp', 'runner-place.json')), true);
+    fs.writeFileSync(path.join(wr2, 'tmp', 'runner-place.json'), JSON.stringify({ step: 'planted' }));
+    assert.equal(s2.read(), undefined);
   } finally {
     fs.rmSync(wr, { recursive: true, force: true });
   }
