@@ -1,0 +1,1 @@
+- Boot anchor (w7221): the ANCHOR_SAVE_SLACK_MS docstring now says that a daemon restart after a forward clock step marks this boot's own anchor suspect for the rest of the boot, and that enforce must not restart the anchor on such a gap. Docs only.
