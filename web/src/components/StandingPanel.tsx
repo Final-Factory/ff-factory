@@ -63,7 +63,7 @@ export function StandingPanel({ app, agent, tab, onClose }: { app: AppState; age
             </button>
           )}
           <Dot tone={standingTone(agent)} pulse={active} />
-          <h2 className="ellipsis">{agent.name}</h2>
+          <h2 className="ellipsis pane-title">{agent.name}</h2>
           <span className="dim small hide-sm">standing agent</span>
           <div className="spacer" />
           <button className="btn btn-ghost btn-icon" title="Edit" aria-label="Edit" onClick={() => setEdit(true)}>
