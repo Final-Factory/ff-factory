@@ -435,7 +435,7 @@ unknown, or an unreadable `daemon.json`) is stage 1, `"move"` re-makes the runne
    10 minutes later. Its start must be one the put-back can point back: Windows the task list read, exactly one task
    starting the folder and none the target, and a task this daemon's user may change (an allow with write for it or an
    enabled group of it in the task's security descriptor, read through the Task Scheduler's COM API, and no deny; one
-   it cannot read counts as one it may not change; w7203: BEAST's `fu-runner`, registered from an elevated session, is
+   it cannot read counts as one it may not change; w7203: BEAST's `\ffu-runner`, registered from an elevated session, is
    owned by Administrators and only readable by rydin, so `Set-ScheduledTask` was denied after the copy was made); Linux
    and macOS the unit file or plist naming the folder (XML on macOS). Otherwise it is said once and not moved; a task it
    may not change says `FFW-TASK-READONLY` and the elevated step that fixes it (ffu's
@@ -478,7 +478,8 @@ the old folder started and seen listening, the copy moved to `<root>/tmp/runner-
 registration files removed. That runner is then not moved again by this (`failed before ...: not tried again by this`),
 with one exception (w7203): a Windows move that failed pointing its start at the copy with `Access is denied` is tried
 once more when the check in 1 passes (its task can be changed now: `failed before (...); its start can be changed now,
-so it is tried once more`), its old entry replaced by one marked `retried`; a second failure stays.
+so it is tried once more`), its old entry replaced by one marked `retried` and its folder kept in the state file's `retried`
+list, so a later failure of that runner, however its move ended, is never tried again.
 A daemon that died after the repoint, before the stop, with the old listener running, undoes the move instead. A moved
 runner that no listener runs for, in either folder, at two looks in a row (a logon start that ran before its drive was
 attached) is started from its copy (`no listener ran for it at two looks in a row: started there`). Switched

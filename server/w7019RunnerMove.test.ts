@@ -205,6 +205,12 @@ test('w7203: a move failed on a denied task waits while the check still refuses,
   again.steps.length = 0;
   await again.place.tick();
   assert.deepEqual(again.steps, []);
+  // the retry undone for a job during its copy drops its entry, never its mark: a later denial of it is not tried again
+  const undone = world({ jobDuringCopy: true, state: entry('failed', DENIED) });
+  await undone.place.tick();
+  assert.deepEqual(undone.state()?.moves, []);
+  assert.equal(undone.state()?.retried?.length, 1);
+  assert.equal(retriable({ ...entry('failed', DENIED).moves[0] }, 'win32', undone.state()?.retried), false);
   // any other failure is never tried again
   const other = world({ state: entry('failed', 'the copy in F: was not up') });
   await other.place.tick();
@@ -392,8 +398,10 @@ test('PowerShell 5.1: one task that starts the old folder passes the check and t
   const check = run(winCheckScript(OLD, NEW));
   assert.equal(check.status, 0, check.stderr);
   // w7203: as on BEAST, a task its user only reads (registered elevated) is refused before anything is copied, and so is one
-  // that denies it write
-  for (const dacl of [`(A;;FA;;;SY)(A;;FR;;;${me})`, `(A;;FA;;;SY)(D;;GW;;;${me})(A;;FA;;;${me})`]) {
+  // that denies it write (any write bit) or gives it only part of write; a generic write alone is enough
+  const gw = run(winCheckScript(OLD, NEW), `${task}\n${sddl(`(A;;GW;;;${me})`)}`);
+  assert.equal(gw.status, 0, gw.stderr);
+  for (const dacl of [`(A;;FA;;;SY)(A;;FR;;;${me})`, `(A;;FA;;;SY)(D;;GW;;;${me})(A;;FA;;;${me})`, `(D;;0x2;;;${me})(A;;FA;;;${me})`, `(A;;0x2;;;${me})`]) {
     const ro = run(winCheckScript(OLD, NEW), `${task}\n${sddl(dacl)}`);
     assert.equal(ro.status, 4, `${dacl}: ${ro.stderr}`);
     assert.match(ro.stderr, new RegExp(`^${TASK_READONLY}: scheduled task \\\\ffu-runner does not let .* change it .*grant-runner-task\\.ps1 -Task ffu-runner`));

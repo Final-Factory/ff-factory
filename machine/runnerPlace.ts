@@ -120,6 +120,8 @@ export interface MoveEntry {
 
 export interface PlaceState {
   moves: MoveEntry[];
+  /** w7203: the folders (lower case, normalised) whose failed move was tried once more: never again, however it ended. */
+  retried?: string[];
 }
 
 /** How long a started copy has to be up and listening (past a session conflict's 4 minutes) before it counts as moved. */
@@ -200,10 +202,11 @@ export interface PlaceFinding {
 /**
  * w7203: a failed move is tried once more (never twice) when it failed only because its Windows scheduled task could not be
  * changed (Set-ScheduledTask denied: nothing was ended, the put-back was a no-op on the task) and the check before a move
- * now passes, which it does once the task lets this daemon's user change it. Any other failure stays failed.
+ * now passes, which it does once the task lets this daemon's user change it. Any other failure stays failed. `done` is the
+ * state's `retried` list: a copy that failed, an undo for a job or a restart mid-copy drops the entry, never that mark.
  */
-export function retriable(e: MoveEntry, p: PlacePlatform): boolean {
-  return p === 'win32' && !e.retried && /^pointing its start at /.test(e.why ?? '') && /Access is denied|0x80070005/i.test(e.why ?? '');
+export function retriable(e: MoveEntry, p: PlacePlatform, done: readonly string[] = []): boolean {
+  return p === 'win32' && !e.retried && !done.includes(norm(e.from).toLowerCase()) && /^pointing its start at /.test(e.why ?? '') && /Access is denied|0x80070005/i.test(e.why ?? '');
 }
 
 const same = (a: string, b: string, p: PlacePlatform) => (p === 'win32' ? norm(a).toLowerCase() === norm(b).toLowerCase() : norm(a) === norm(b));
@@ -275,7 +278,7 @@ export class RunnerPlace {
 
   private state(mv: PlaceMove): PlaceState {
     const s = mv.readState();
-    return { moves: Array.isArray(s?.moves) ? s.moves : [] };
+    return { moves: Array.isArray(s?.moves) ? s.moves : [], ...(Array.isArray(s?.retried) ? { retried: s.retried.filter((x) => typeof x === 'string') } : {}) };
   }
 
   private save(mv: PlaceMove, s: PlaceState, e: MoveEntry, phase: MoveEntry['phase'], why?: string) {
@@ -318,7 +321,7 @@ export class RunnerPlace {
     const p = this.d.platform;
     const s = this.state(mv);
     const had = s.moves.find((e) => same(e.from, r.root, p));
-    const retry = had?.phase === 'failed' && retriable(had, p);
+    const retry = had?.phase === 'failed' && retriable(had, p, s.retried);
     if (had?.phase === 'failed' && !retry) {
       return this.skip(r, 'failed', `its re-place in ${had.to} failed before (${had.why ?? 'see the earlier line'}): not tried again by this; it runs where it is`);
     }
@@ -357,6 +360,7 @@ export class RunnerPlace {
     if (retry) {
       // w7203: the check passed, so what failed it before is gone (its task can be changed now): tried this once more
       s.moves = s.moves.filter((x) => x !== had);
+      s.retried = [...(s.retried ?? []), norm(r.root).toLowerCase()];
       this.say(e, `its re-place in ${had!.to} failed before (${had!.why}); its start can be changed now, so it is tried once more`);
     }
     this.save(mv, s, e, 'copying');

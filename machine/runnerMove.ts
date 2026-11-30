@@ -120,12 +120,16 @@ const psWritable = [
   `try {`,
   `$sddl = Get-FfwTaskSddl $t[0]`,
   `$sd = New-Object Security.AccessControl.RawSecurityDescriptor $sddl`,
-  // Groups holds the enabled groups only (not deny-only ones such as a filtered token's Administrators)
+  // Groups holds the enabled groups only, which an allow counts for; a deny counts for the deny-only ones too (a filtered
+  // token's Administrators and S-1-5-114), which only its DenyOnlySid claims name
   `$mine = @($id.User.Value) + @($id.Groups | ForEach-Object { $_.Value })`,
+  `$denied = $mine + @($id.Claims | Where-Object { $_.Type -like '*/denyonlysid' } | ForEach-Object { $_.Value })`,
   // [int]: Windows PowerShell 5.1 cannot -band an AceFlags enum (InvalidCastException); 8 is InheritOnly
-  `foreach ($a in @($sd.DiscretionaryAcl)) { if ((([int]$a.AceFlags) -band 8) -or ($mine -notcontains $a.SecurityIdentifier.Value) -or -not (([int64]$a.AccessMask) -band 0x50000002)) { continue }; if ("$($a.AceType)" -eq 'AccessAllowed') { $ok = $true } elseif ("$($a.AceType)" -eq 'AccessDenied') { $no = $true } }`,
+  // an allow counts with GENERIC_ALL, GENERIC_WRITE or all of FILE_GENERIC_WRITE (0x120116, which FA holds); a deny of any
+  // write bit refuses
+  `foreach ($a in @($sd.DiscretionaryAcl)) { if (([int]$a.AceFlags) -band 8) { continue }; $m = [int64]$a.AccessMask; $who = $a.SecurityIdentifier.Value; if ("$($a.AceType)" -eq 'AccessAllowed' -and $mine -contains $who -and (($m -band 0x50000000) -or (($m -band 0x120116) -eq 0x120116))) { $ok = $true } elseif ("$($a.AceType)" -eq 'AccessDenied' -and $denied -contains $who -and ($m -band 0x50000116)) { $no = $true } }`,
   `} catch { $no = $true; $sddl = "$sddl, unreadable: $($_.Exception.Message)" }`,
-  `if (-not $ok -or $no) { [Console]::Error.Write("${TASK_READONLY}: scheduled task $($t[0].TaskPath)$($t[0].TaskName) does not let $($id.Name) change it ($sddl; registered from an elevated session, it is owned by its owner there); it needs an elevated step that gives $($id.Name) full access to that task (ffu tools/ci-runners/grant-runner-task.ps1 -Task $($t[0].TaskName), run as an administrator), and it is moved once it can"); exit 4 }`,
+  `if (-not $ok -or $no) { [Console]::Error.Write("${TASK_READONLY}: scheduled task $($t[0].TaskPath)$($t[0].TaskName) does not let $($id.Name) change it ($($sddl): no allow with write for it, or a deny; a task registered from an elevated session gives its user read only); it needs an elevated step that gives $($id.Name) full access to that task (ffu tools/ci-runners/grant-runner-task.ps1 -Task $($t[0].TaskName), run as an administrator), and it is moved once it can"); exit 4 }`,
 ];
 
 /**
