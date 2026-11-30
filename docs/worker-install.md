@@ -642,9 +642,15 @@ code until the swap is done. The lock is taken on the machine itself, by `script
 deploy ships with the lock's code into `<daemon>/update-lock-code` and runs in a session of its own for the deploy's length
 (`server/updateLockRemote.ts`). Warn, as above: it waits up to 15 min for another updater, then goes on and says so in the
 deploy's steps; a holder that cannot run (no node, a session that fails) is also gone past with a warning. It lets go when
-the deploy writes `<daemon>/update-lock.release`, and with nobody at the machine when the portal dies mid-deploy (the session
-ends: a Mac's holder gets SIGHUP and its stdin closes) or, where a session's end does not reach it, 40 min after it took the
-lock. Linux PCs are never deployed over ssh (`deploy` sends them to `install.sh`), so the installer's own take covers them.
+the deploy writes its own release file, `<daemon>/update-lock.<deploy>.release` (one per deploy, so two overlapping deploys
+cannot remove each other's), and with nobody at the machine when the portal dies mid-deploy (the session ends: a Mac's
+holder gets SIGHUP and its stdin closes) or, where a session's end does not reach it (a Windows PC: measured, the holder
+outlives its PowerShell session), when the deploy stops renewing (w7189): the deploy touches its own
+`<daemon>/update-lock.<deploy>.renew` every 2 min while it runs, on the Mac and Windows alike, and the holder lets go once
+that file is 7 min old, so a portal that dies mid-deploy holds a machine's lock at most 7 min after the take. A failed
+renewal is said in the deploy's steps and tried again at the next one. The last stop is 40 min after the take (with the
+15 min wait first, a holder lives up to about 55 min). A lock code that cannot be read is gone past with a warning like a holder that
+cannot run. Linux PCs are never deployed over ssh (`deploy` sends them to `install.sh`), so the installer's own take covers them.
 The link job's put-back (`linkJob.ts putBack`, its rollback when the portal does not see the update through) still swaps `app.old` back
 after a warn, without the lock: it is the recovery for a machine nobody is at, and skipping it there would leave the failed
 daemon in place.
