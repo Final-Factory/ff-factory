@@ -14,10 +14,10 @@
  * whose pid now names a process that started at another time (pid reuse), is stale: one breaker at a time (`.break`, an
  * exclusive create) reads it again and removes it only while it is still the one judged stale (its nonce).
  *
- * Modes. warn (what every updater passes until the enforce PR, lothsahn's lockout rule): a live holder is waited for, up to
- * `waitMs`, and past that the update says it would refuse and goes on without the lock, as every update did before. enforce:
- * past `waitMs` the update is refused with who holds the lock, and nothing is changed. Neither mode can keep an update out
- * for longer than `waitMs`.
+ * Modes. warn (lothsahn's lockout rule): a live holder is waited for, up to `waitMs`, and past that the update says it
+ * would refuse and goes on without the lock, as every update did before. enforce: past `waitMs` the update is refused with
+ * who holds the lock, and nothing is changed. Neither mode can keep an update out for longer than `waitMs`. Which mode a
+ * taker uses comes from the machine's daemon.json `updateLock` (w7121), warn when unset (updateLockModeOf).
  */
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -93,6 +93,16 @@ export class UpdateLockRefused extends Error {
 }
 
 export const updateLockFile = (daemonDir: string) => path.join(daemonDir, UPDATE_LOCK_FILE);
+
+/** The machine's mode: enforce only when daemon.json's `updateLock` is exactly "enforce"; warn otherwise, a missing or unreadable file included. */
+export function updateLockModeOf(daemonDir: string): UpdateLockMode {
+  try {
+    const c = JSON.parse(fs.readFileSync(path.join(daemonDir, 'daemon.json'), 'utf8')) as { updateLock?: unknown } | null;
+    return c?.updateLock === 'enforce' ? 'enforce' : 'warn';
+  } catch {
+    return 'warn';
+  }
+}
 
 function pidAlive(pid: number): boolean {
   try {

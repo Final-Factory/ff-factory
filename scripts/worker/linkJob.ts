@@ -28,7 +28,7 @@ import type { LinkUpdateFlags, LinkUpdateReport } from '../../server/machineProt
 import { linuxControlScript } from '../../server/machineDeployLinux.ts';
 import { macControlScript } from '../../server/machineDeploy.ts';
 import { codeState, putOldCodeBack, restartDaemon, script, shell } from './codeHeal.ts';
-import { UpdateLockRefused, takeUpdateLock, type UpdateLockMode } from './updateLock.ts';
+import { UpdateLockRefused, takeUpdateLock, updateLockModeOf } from './updateLock.ts';
 import * as win from '../../server/machineDeployWin.ts';
 import { jobSection, settingsOfLog } from '../../server/updateLog.ts';
 import { readJson, scrub, updateFiles, writeJson, type UpdateJob } from '../../machine/selfUpdate.ts';
@@ -266,6 +266,7 @@ export function updateFlagsOf(source: string, f: LinkUpdateFlags): UpdateFlags {
     ...(f.helperHeal === 'off' || f.helperHeal === 'warn' || f.helperHeal === 'on' ? { helperHeal: f.helperHeal } : {}),
     ...(f.machineConfig === 'warn' || f.machineConfig === 'enforce' ? { machineConfig: f.machineConfig } : {}),
     ...(f.machineConfigWriters === 'warn' || f.machineConfigWriters === 'enforce' ? { machineConfigWriters: f.machineConfigWriters } : {}),
+    ...(f.updateLock === 'warn' || f.updateLock === 'enforce' ? { updateLock: f.updateLock } : {}),
   };
 }
 
@@ -308,22 +309,17 @@ function realDeps(job: UpdateJob, say: (l: string) => void): JobDeps {
 }
 
 /**
- * w7121: the mode every link job takes the daemon's update lock in until the enforce PR (lothsahn's lockout rule): a live
- * holder (a hand-run installer) is waited for up to UPDATE_LOCK.waitMs, then the job says it would refuse and goes on.
- */
-export const LINK_JOB_LOCK_MODE: UpdateLockMode = 'warn';
-
-/**
  * Run an update or unload holding the daemon folder's update lock (w7121, scripts/worker/updateLock.ts), across its put-back
  * too; the installer's update the job runs takes the same lock in this process, as the holder's own. A tools run touches no
- * daemon code and takes none. Refused (enforce only): the job ends failed with the holder named, and nothing was changed.
+ * daemon code and takes none. The mode is the machine's (daemon.json `updateLock`, warn when unset), read before this
+ * update writes its own. Refused (enforce only): the job ends failed with the holder named, and nothing was changed.
  * Exported for tests.
  */
 export async function runLocked(job: UpdateJob, say: (l: string) => void, run: (held: boolean) => Promise<Outcome>, lockDeps: Partial<Parameters<typeof takeUpdateLock>[2]> = {}): Promise<Outcome> {
   if (job.form === 'tools') return run(false);
   let lock: Awaited<ReturnType<typeof takeUpdateLock>>;
   try {
-    lock = await takeUpdateLock(job.appDir, `the link update job ${job.id.slice(0, 8)} (${job.form}${job.commit ? ` to ${job.commit.slice(0, 12)}` : ''})`, { say, mode: LINK_JOB_LOCK_MODE, ...lockDeps });
+    lock = await takeUpdateLock(job.appDir, `the link update job ${job.id.slice(0, 8)} (${job.form}${job.commit ? ` to ${job.commit.slice(0, 12)}` : ''})`, { say, mode: updateLockModeOf(job.appDir), ...lockDeps });
   } catch (e) {
     if (e instanceof UpdateLockRefused) {
       say(e.message);

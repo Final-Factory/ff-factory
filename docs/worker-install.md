@@ -618,12 +618,23 @@ without its `machine/` code, the supervisor died on "Cannot find module ...\app\
 which `install.ps1` and `install.sh` run, and the link update job around its update and put-back) takes the daemon folder's
 update lock, `<daemon>/update.lock` (`scripts/worker/updateLock.ts`): an exclusive create holding the holder's pid, its
 start time and what it is. A second updater waits for the first, saying who holds it once a minute, up to 15 min. A lock
-whose process is gone, or whose pid is now another process (its start time differs), is broken. **Warn today**: past the
-15 min an update says "would be refused under enforce" and goes on without the lock, as every update did before; enforce
-(refused, nothing changed) is a separate change and needs lothsahn's go. And an `app` with no good code (no
+whose process is gone, or whose pid is now another process (its start time differs), is broken. **Warn unless the machine
+is set to enforce** ([below](#the-update-locks-mode-is-per-machine-w7121)): past the 15 min an update says "would be
+refused under enforce" and goes on without the lock, as every update did before. And an `app` with no good code (no
 `machine/daemon.ts` or `VERSION`) while `app.old` has it is put back by itself (`scripts/worker/codeHeal.ts`): the
 installer's update does it first and again after a swap that failed, the link job's put-back does it whatever commit
 `app.old` is, and a job that finds another update's good code online reports that instead of "needs a person".
+
+<a id="the-update-locks-mode-is-per-machine-w7121"></a>**The update lock's mode is per machine** (w7121). It is daemon.json's
+`updateLock`, `warn` or `enforce`; unset is warn, so no machine changes until it is set. Set it with `ops_worker
+machine_update update_lock warn|enforce` (the installer's `--update-lock`, `-UpdateLock` on Windows). Under enforce, an
+update that finds a live updater holding the lock after the 15 min wait is refused and changes nothing. A stale lock (dead
+pid, or a pid with another start time) is still broken, so a crashed updater never locks a machine out and nobody needs to
+be at it. The link job's put-back after a failed update stays ungated. The mode is read from daemon.json before the update
+writes its own, so a switch takes effect from the update after the one that sets it. The portal's ssh deploy reads the
+same setting on the machine (`updateLockHold.ts`): under enforce its holder answers `FFLOCK refused` and the deploy stops
+before it copies anything (`stopIfRefused`); a holder that cannot run at all is still gone past with a warning. Switching any
+machine to enforce needs lothsahn's go, LothDesktop first.
 
 **The portal's ssh deploy takes the same lock** (w7143). `server/machineDeploy.ts deploy` (add a machine, or redeploy one,
 on a Mac or a Windows PC) builds `app.new` and swaps it in too, so it holds `<daemon>/update.lock` from before it copies the

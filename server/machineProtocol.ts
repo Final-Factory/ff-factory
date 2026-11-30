@@ -141,6 +141,8 @@ export interface LinkUpdateFlags {
   transcriptLock?: 'on' | 'off';
   /** The store lock's mode (w5614, docs/machines.md "Slot repos"), any OS: daemon.json `storeLock`; unset: carried. A daemon that predates it ignores it. */
   storeLock?: 'off' | 'warn' | 'on';
+  /** The update lock's mode (w7121, docs/worker-install.md "The update lock"), any OS: daemon.json `updateLock`; unset: carried. A daemon that predates it ignores it. */
+  updateLock?: 'warn' | 'enforce';
   /** The editor temp folder on or off (w5833), macOS and Linux only: daemon.json `editorTmpdir`; unset: carried. A daemon that predates it ignores it. */
   editorTmpdir?: 'on' | 'off';
   /** The path fence on, warn or off (w5863, w5899), macOS and Linux only: daemon.json `pathFence`; unset: carried. A daemon that predates it ignores it. */

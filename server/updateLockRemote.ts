@@ -128,6 +128,14 @@ export function winReleaseScript(appDir?: string, releaseFile = RELEASE_FILE): s
   return `$F = ${win.appDirExpr(appDir)}\n$null = New-Item -ItemType Directory -Force -Path $F\n[IO.File]::WriteAllText((Join-Path $F '${releaseFile}'), '')\n`;
 }
 
+/**
+ * w7121 enforce: the deploy stops when the machine's holder refused (its daemon.json `updateLock` is enforce and another
+ * live updater still held the lock after the wait). Nothing was changed on the machine; the holder's lines said who holds it.
+ */
+export function stopIfRefused(lock: RemoteLock): void {
+  if (lock.how === 'refused') throw new Error("Not deploying: another update holds this machine's update lock (updateLock enforce, w7121). Nothing was changed; deploy again once it ends.");
+}
+
 /** A remote lock the deploy holds: `held` false when warn went on without it or no holder could run. */
 export interface RemoteLock {
   held: boolean;
