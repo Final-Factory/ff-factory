@@ -4,8 +4,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { RunnerCensus } from '../machine/benchRunners.ts';
-import { JobRunning, REGISTRATION_FILES, checkFolder, moveOps, swapRoot, winRepointScript, winCheckScript, winStartScript, winStopScript, winSwapStartupScript, type MoveOps } from '../machine/runnerMove.ts';
-import { RETRY_MS, RunnerPlace, VERIFY_MS, runnerPlaceMode, type MoveEntry, type PlaceState, type PlacedRunner, type RunnerRegistration } from '../machine/runnerPlace.ts';
+import { JobRunning, REGISTRATION_FILES, TASK_READONLY, checkFolder, moveOps, swapRoot, winRepointScript, winCheckScript, winStartScript, winStopScript, winSwapStartupScript, type MoveOps } from '../machine/runnerMove.ts';
+import { RETRY_MS, RunnerPlace, VERIFY_MS, retriable, runnerPlaceMode, type MoveEntry, type PlaceState, type PlacedRunner, type RunnerRegistration } from '../machine/runnerPlace.ts';
 import { runnerEnvTempDir, wantedEnv, withEnv } from '../machine/runnerEnv.ts';
 
 /**
@@ -172,6 +172,43 @@ test('a copy that does not come up is put back: the old folder started again, an
   await w.place.tick();
   assert.deepEqual(w.steps, []);
   assert.equal(w.lines.filter((l) => /failed before .*not tried again by this/.test(l)).length, 1);
+});
+
+// w7203: BEAST's move at 00:52:20Z, as its state file holds it
+const DENIED = `pointing its start at ${NEW} failed: Set-ScheduledTask : Access is denied. (Exception from HRESULT: 0x80070005 (E_ACCESSDENIED))`;
+
+test('retriable: only a Windows move whose task was denied, and only once', () => {
+  const e = (why: string, retried?: boolean): MoveEntry => ({ name: 'ffu-runner', from: OLD, to: NEW, phase: 'failed', at: 1, why, ...(retried ? { retried } : {}) });
+  assert.equal(retriable(e(DENIED), 'win32'), true);
+  assert.equal(retriable(e(DENIED, true), 'win32'), false);
+  assert.equal(retriable(e(DENIED), 'linux'), false);
+  assert.equal(retriable(e('the copy in F: was not up'), 'win32'), false);
+  assert.equal(retriable(e(`pointing its start at ${NEW} failed: 2 scheduled tasks start it`), 'win32'), false);
+});
+
+test('w7203: a move failed on a denied task waits while the check still refuses, then is tried once more, and a second failure stays', async () => {
+  // still read-only: the check refuses, nothing is copied, the failed entry stays
+  const ro = world({ checkFails: true, state: entry('failed', DENIED) });
+  await ro.place.tick();
+  assert.deepEqual(ro.steps, []);
+  assert.equal(ro.state()?.moves[0].phase, 'failed');
+  // the task can be changed now: moved, its old entry replaced
+  const w = world({ state: entry('failed', DENIED) });
+  await w.place.tick();
+  assert.deepEqual(w.steps, [`copy ${NEW}`, `repoint ${OLD} -> ${NEW}`, 'stop 7', `start ${NEW}`, `swap startup ${OLD}`]);
+  assert.deepEqual(w.state()?.moves.map((m) => [m.phase, m.retried]), [['done', true]]);
+  assert.ok(w.lines.some((l) => /failed before .*Access is denied.*tried once more/.test(l)));
+  // tried once more and failed again: never a third time
+  const again = world({ newComesUp: false, state: entry('failed', DENIED) });
+  await again.place.tick();
+  assert.deepEqual(again.state()?.moves.map((m) => [m.phase, m.retried]), [['failed', true]]);
+  again.steps.length = 0;
+  await again.place.tick();
+  assert.deepEqual(again.steps, []);
+  // any other failure is never tried again
+  const other = world({ state: entry('failed', 'the copy in F: was not up') });
+  await other.place.tick();
+  assert.deepEqual(other.steps, []);
 });
 
 test('a put-back never ends a copy that runs a job: it waits for idle, and no new move starts meanwhile', async () => {
@@ -345,11 +382,22 @@ test('PowerShell 5.1: one task that starts the old folder passes the check and t
   if (v.status !== 0 || v.stdout.trim() !== '5') return t.skip('no Windows PowerShell 5.1 here');
   const KEEP = 'F:\\ffw\\tmp\\runner-place';
   // exactly one task, as on BEAST: Get-ScheduledTask's pipeline output of one object
-  const fake = `function Get-ScheduledTask { [pscustomobject]@{ TaskName = 'ffu-runner'; TaskPath = '\\'; Actions = @([pscustomobject]@{ Execute = '${OLD}\\run.cmd'; Arguments = ''; WorkingDirectory = '${OLD}' }) } }`;
+  const task = `function Get-ScheduledTask { [pscustomobject]@{ TaskName = 'ffu-runner'; TaskPath = '\\'; Actions = @([pscustomobject]@{ Execute = '${OLD}\\run.cmd'; Arguments = ''; WorkingDirectory = '${OLD}' }) } }`;
+  // w7203: its security descriptor, as the Task Scheduler's COM API gives it; the current user (never BA: CI runs elevated)
+  const me = '$([Security.Principal.WindowsIdentity]::GetCurrent().User.Value)';
+  const sddl = (dacl: string) => `function Get-FfwTaskSddl($task) { "D:${dacl}" }`;
+  const fake = `${task}\n${sddl(`(A;;FA;;;SY)(A;;FA;;;${me})`)}`;
   // passed as the daemon passes it (moveOps' ps: one -Command argument)
-  const run = (script: string) => spawnSync(PS51, ['-NoProfile', '-NonInteractive', '-Command', `${fake}\n${script}`], { encoding: 'utf8', windowsHide: true });
+  const run = (script: string, f = fake) => spawnSync(PS51, ['-NoProfile', '-NonInteractive', '-Command', `${f}\n${script}`], { encoding: 'utf8', windowsHide: true });
   const check = run(winCheckScript(OLD, NEW));
   assert.equal(check.status, 0, check.stderr);
+  // w7203: as on BEAST, a task its user only reads (registered elevated) is refused before anything is copied, and so is one
+  // that denies it write
+  for (const dacl of [`(A;;FA;;;SY)(A;;FR;;;${me})`, `(A;;FA;;;SY)(D;;GW;;;${me})(A;;FA;;;${me})`]) {
+    const ro = run(winCheckScript(OLD, NEW), `${task}\n${sddl(dacl)}`);
+    assert.equal(ro.status, 4, `${dacl}: ${ro.stderr}`);
+    assert.match(ro.stderr, new RegExp(`^${TASK_READONLY}: scheduled task \\\\ffu-runner does not let .* change it .*grant-runner-task\\.ps1 -Task ffu-runner`));
+  }
   // already pointed: none starts the old folder, the one task starting the new folder is named
   const done = run(winRepointScript('C:\\Users\\rydin\\other', OLD, KEEP));
   assert.equal(done.status, 0, done.stderr);

@@ -433,8 +433,13 @@ unknown, or an unreadable `daemon.json`) is stage 1, `"move"` re-makes the runne
    an operations runner, a Windows service, a folder with characters outside a plain path, or a `.runner` with an
    absolute work folder. A busy runner is said once (`busy: moved once it is idle, never mid-job`) and looked at again
    10 minutes later. Its start must be one the put-back can point back: Windows the task list read, exactly one task
-   starting the folder and none the target; Linux and macOS the unit file or plist naming the folder (XML on macOS).
-   Otherwise it is said once and not moved.
+   starting the folder and none the target, and a task this daemon's user may change (an allow with write for it or an
+   enabled group of it in the task's security descriptor, read through the Task Scheduler's COM API, and no deny; one
+   it cannot read counts as one it may not change; w7203: BEAST's `fu-runner`, registered from an elevated session, is
+   owned by Administrators and only readable by rydin, so `Set-ScheduledTask` was denied after the copy was made); Linux
+   and macOS the unit file or plist naming the folder (XML on macOS). Otherwise it is said once and not moved; a task it
+   may not change says `FFW-TASK-READONLY` and the elevated step that fixes it (ffu's
+   `tools/ci-runners/grant-runner-task.ps1 -Task <name>`, run as an administrator, gives the task's user full access).
 2. The folder is copied to `<root>/ffu-runners/<registered name>` (in `<root>/tmp/runner-place/` first, then renamed in;
    a copy that fails is removed and tried again 30 minutes later), without `_work`, `_diag` and `_tmp`. The registration goes with it (`.runner`,
    `.credentials`, and on Windows `.credentials_rsaparams`, which DPAPI protects for the user, not the folder), so no
@@ -470,7 +475,10 @@ is not listening 12 minutes after its start, a step that fails, the old folder r
 that died mid-move whose copy is not listening, puts it back, a step per look until it is: the copy's listener ended only
 while idle (`being put back: its copy ... runs a job: ended once it is idle, never mid-job`), the start pointed back,
 the old folder started and seen listening, the copy moved to `<root>/tmp/runner-place/<name>.failed-<time>` with its
-registration files removed. That runner is then not moved again by this (`failed before ...: not tried again by this`).
+registration files removed. That runner is then not moved again by this (`failed before ...: not tried again by this`),
+with one exception (w7203): a Windows move that failed pointing its start at the copy with `Access is denied` is tried
+once more when the check in 1 passes (its task can be changed now: `failed before (...); its start can be changed now,
+so it is tried once more`), its old entry replaced by one marked `retried`; a second failure stays.
 A daemon that died after the repoint, before the stop, with the old listener running, undoes the move instead. A moved
 runner that no listener runs for, in either folder, at two looks in a row (a logon start that ran before its drive was
 attached) is started from its copy (`no listener ran for it at two looks in a row: started there`). Switched
