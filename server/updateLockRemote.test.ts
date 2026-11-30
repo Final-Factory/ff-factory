@@ -177,3 +177,19 @@ test('the shipped code imports nothing outside itself and node builtins', () => 
     }
   }
 });
+
+test('w7121 enforce: the holder refuses past a live updater, leaves its lock, and the deploy stops', async () => {
+  const dir = scratch();
+  fs.writeFileSync(path.join(dir, 'daemon.json'), JSON.stringify({ updateLock: 'enforce' }));
+  fs.writeFileSync(updateLockFile(dir), JSON.stringify({ pid: process.pid, what: 'the installer', at: new Date().toISOString(), host: os.hostname(), nonce: 'someone-else' }));
+  const said: string[] = [];
+  const why = await hold(dir, 'deploy R', path.join(dir, lockRemote.RELEASE_FILE), 60_000, { say: (l) => said.push(l), pollMs: 20, waitMs: 200 });
+  assert.equal(why, 'refused');
+  assert.match(said.join('\n'), /Not updating:[\s\S]*FFLOCK refused held=false/);
+  assert.equal(JSON.parse(fs.readFileSync(updateLockFile(dir), 'utf8')).nonce, 'someone-else', 'the other updater\'s lock is left alone');
+
+  const lock = await lockRemote.holdLock({ cmd: process.execPath, args: ['-e', 'console.log("Not updating: the installer is updating this daemon"); console.log("FFLOCK refused held=false")'], stdin: '', keepOpen: false, release: async () => undefined }, () => undefined);
+  assert.deepEqual([lock.held, lock.how], [false, 'refused']);
+  assert.throws(() => lockRemote.stopIfRefused(lock), /Not deploying: another update holds this machine's update lock/);
+  assert.doesNotThrow(() => lockRemote.stopIfRefused({ held: false, how: 'warned', release: async () => undefined }), 'warn goes on');
+});

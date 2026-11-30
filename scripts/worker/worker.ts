@@ -28,7 +28,7 @@ import { fileURLToPath } from 'node:url';
 import { checkMode, MAX_STEPS_BYTES, SUFFIX_RE, type CheckMode, type ElevatedStep } from './elevatedCheck.ts';
 import { newLinuxCode, swapInLinuxCode } from './linuxCode.ts';
 import { healable, healBrokenCode } from './codeHeal.ts';
-import { withUpdateLock, type UpdateLock, type UpdateLockMode } from './updateLock.ts';
+import { updateLockModeOf, withUpdateLock, type UpdateLock } from './updateLock.ts';
 import { LABEL, MIN_NODE, agentPath, bundle, macControlScript, macProbeScript, macReloadLines, nodeSupport, parseMacProbe, parseWinProbe, plist } from '../../server/machineDeploy.ts';
 import { linuxControlScript, linuxReloadLines, parseUnitShow, systemdUnit, unitFile, unitName, unitPathOf, withUnitPath } from '../../server/machineDeployLinux.ts';
 import * as win from '../../server/machineDeployWin.ts';
@@ -2399,6 +2399,8 @@ export interface UpdateFlags {
   transcriptLock?: 'on' | 'off';
   /** The store lock (w5614, docs/machines.md "Slot repos"), every OS: written as daemon.json's `storeLock`; unset carries daemon.json's. */
   storeLock?: 'off' | 'warn' | 'on';
+  /** w7121: the update lock's mode (scripts/worker/updateLock.ts), every OS: written as daemon.json's `updateLock`; unset carries daemon.json's (warn when it has none). Read by the updates after this one. */
+  updateLock?: 'warn' | 'enforce';
   /** The editor temp folder (w5833), macOS and Linux only: written as daemon.json's `editorTmpdir`; unset carries daemon.json's (absent: off). */
   editorTmpdir?: 'on' | 'off';
   /** The path fence (w5863), macOS and Linux only: written as daemon.json's `pathFence`; unset carries daemon.json's (absent: on). */
@@ -2514,6 +2516,18 @@ export function storeLockFlag(v: string | undefined): 'off' | 'warn' | 'on' | un
 /** daemon.json with the store lock set, "off" written as "off" like the caps' modes (w5614); every platform. Exported for tests. */
 export function applyStoreLock(config: Record<string, unknown>, setting: 'off' | 'warn' | 'on' | undefined): Record<string, unknown> {
   return setting ? { ...config, storeLock: setting } : config;
+}
+
+/** `--update-lock warn|enforce` (w7121): anything else is refused, never guessed at. Exported for tests. */
+export function updateLockFlag(v: string | undefined): 'warn' | 'enforce' | undefined {
+  if (v === undefined) return undefined;
+  if (v !== 'warn' && v !== 'enforce') throw new Error(`--update-lock is warn or enforce, not "${v}"`);
+  return v;
+}
+
+/** daemon.json with the update lock's mode set (w7121); every platform. Exported for tests. */
+export function applyUpdateLock(config: Record<string, unknown>, setting: 'warn' | 'enforce' | undefined): Record<string, unknown> {
+  return setting ? { ...config, updateLock: setting } : config;
 }
 
 /** `--editor-tmpdir on|off` (w5833): anything else is refused, never guessed at. Exported for tests. */
@@ -2795,7 +2809,7 @@ export function planUpdate(root: string, m: Manifest, config: Record<string, unk
     ...(f.devDriveMaxGB !== undefined ? { devDriveMaxGB: f.devDriveMaxGB } : {}),
     ...(f.devDriveSkip ? { devDriveSkip: f.devDriveSkip } : {}),
     ...(f.moveToDevDrive ? { moveToDevDrive: true, devDrive: 'on' as const } : {}),
-    carry: { ...applyRunnerEnvHeal(applyHelperHeal(applySlotClaudeHome(applySlotFence(applyReadLog(applyEditorGitPackages(applyLiveRunGuard(applyLongRuns(applyHostRestage(applySharedLock(applyRunnerPriority(applyWinCiFirst(applyToolsDiskLock(applyDaemonTmpdirSetting(applyMediumAgentFolders(applyPathFence(applyEditorTmpdir(applyStoreLock(applyTranscriptLock(applyWorkerCaps(applyWorkerFence(config, f.workerFence, platform), f.workerCaps), f.transcriptLock, platform), f.storeLock), f.editorTmpdir, platform), f.pathFence, platform), f.mediumAgentFolders), f.daemonTmpdir), f.toolsDiskLock, platform), f.winCiFirst, platform), f.runnerPriority, platform), f.sharedLock), f.hostRestage), f.longRuns), f.liveRunGuard), f.editorGitPackages), f.readLog), f.slotFence), f.slotClaudeHome), f.helperHeal), f.runnerEnvHeal), sandboxes: { ...pool, maxSandboxes, maxAgentsPerSandbox, maxUnity } },
+    carry: { ...applyRunnerEnvHeal(applyHelperHeal(applySlotClaudeHome(applySlotFence(applyReadLog(applyEditorGitPackages(applyLiveRunGuard(applyLongRuns(applyHostRestage(applySharedLock(applyRunnerPriority(applyWinCiFirst(applyToolsDiskLock(applyDaemonTmpdirSetting(applyMediumAgentFolders(applyPathFence(applyEditorTmpdir(applyUpdateLock(applyStoreLock(applyTranscriptLock(applyWorkerCaps(applyWorkerFence(config, f.workerFence, platform), f.workerCaps), f.transcriptLock, platform), f.storeLock), f.updateLock), f.editorTmpdir, platform), f.pathFence, platform), f.mediumAgentFolders), f.daemonTmpdir), f.toolsDiskLock, platform), f.winCiFirst, platform), f.runnerPriority, platform), f.sharedLock), f.hostRestage), f.longRuns), f.liveRunGuard), f.editorGitPackages), f.readLog), f.slotFence), f.slotClaudeHome), f.helperHeal), f.runnerEnvHeal), sandboxes: { ...pool, maxSandboxes, maxAgentsPerSandbox, maxUnity } },
     // A test install stays one through its updates (w1596), by root.json's marker (w7042): a `leftovers: false` the machine
     // config file put in daemon.json is that machine's choice, carried as it is, and turns no clean-up off.
     ...(testInstall ? { noCleanup: true } : {}),
@@ -3145,18 +3159,15 @@ export function ancestorsRun(psOut: string, pid: number, match: (command: string
   return false;
 }
 
-/**
- * w7121: the mode the installer takes the daemon folder's update lock in (scripts/worker/updateLock.ts) until the enforce PR
- * (lothsahn's lockout rule): another update that holds it is waited for up to 15 min, then this one says it would refuse and
- * goes on as before.
- */
-export const INSTALLER_LOCK_MODE: UpdateLockMode = 'warn';
-
 /** This process's line in the update lock: which installer form, and what started it. */
 const lockWhat = (form: string) => `the installer's ${form} (worker.ts ${form}${process.env.FF_LINK_JOB_LOG ? ', in a link job' : ''}, node pid ${process.pid})`;
 
-/** Run `fn` holding the daemon folder's update lock (w7121): every updater of this machine's daemon takes it. */
-const underLock = <T>(daemonDir: string, form: string, fn: (lock: UpdateLock) => Promise<T>) => withUpdateLock(daemonDir, lockWhat(form), { say, mode: INSTALLER_LOCK_MODE }, fn);
+/**
+ * Run `fn` holding the daemon folder's update lock (w7121): every updater of this machine's daemon takes it, in the mode
+ * daemon.json's `updateLock` names (warn when unset). That is the daemon.json as it is before this update writes its own
+ * flags, so a switch takes effect from the update after the one that sets it.
+ */
+const underLock = <T>(daemonDir: string, form: string, fn: (lock: UpdateLock) => Promise<T>) => withUpdateLock(daemonDir, lockWhat(form), { say, mode: updateLockModeOf(daemonDir) }, fn);
 
 export async function update(root: string, f: UpdateFlags): Promise<boolean> {
   // w7121: the lock first, before anything is read to act on; where the daemon is, as updateLocked finds it.
@@ -3219,6 +3230,7 @@ async function updateLocked(root: string, f: UpdateFlags, mayHeal: boolean): Pro
   if (f.workerCaps) say(`worker caps: ${f.workerCaps}`);
   if (f.transcriptLock) say(`transcript lock: ${f.transcriptLock}`);
   if (f.storeLock) say(`store lock: ${f.storeLock}`);
+  if (f.updateLock) say(`update lock: ${f.updateLock} (takes effect from the next update)`);
   if (f.editorTmpdir) say(`editor tmpdir: ${f.editorTmpdir}`);
   if (f.pathFence) say(`path fence: ${f.pathFence}`);
   if (f.mediumAgentFolders) say(`medium agent folders: ${f.mediumAgentFolders}`);
@@ -4237,6 +4249,9 @@ const USAGE = `node scripts/worker/worker.ts <install|update|reinstall|uninstall
              transcriptLock; default: as daemon.json has it; docs/transcript-seal.md)
             [--store-lock off|warn|on] (w5614, every OS: the main clone read-only to fenced workers once every sandbox is a slot
              repo, daemon.json storeLock; default: as daemon.json has it; docs/machines.md "Slot repos")
+            [--update-lock warn|enforce] (w7121, every OS: enforce refuses an update while another live updater holds the daemon's
+             update lock after its 15 min wait, changing nothing; warn goes on past the wait; daemon.json updateLock; takes effect
+             from the update after this one; default: as daemon.json has it, warn if it has none; docs/worker-install.md)
             [--editor-tmpdir on|off] (w5833, macOS and Linux: each sandbox's Unity editor gets its own TMPDIR under <root>/tmp, daemon.json
              editorTmpdir; default: as daemon.json has it, off if it has none)
             [--path-fence on|warn|off] (w5863, w5899, macOS and Linux: on moves the unity-slot shims folder on every agent's PATH to <root>/tools-medium/shims, which fenced workers cannot write; warn leaves it in the mailbox and logs each write the daemon did not make; off leaves it unwatched, the recovery; daemon.json pathFence; default: as daemon.json has it, on if it has none)
@@ -4427,6 +4442,7 @@ export async function main(argv = process.argv.slice(2)) {
     const workerCaps = flags.has('worker-caps') ? workerCapsFlag('') : workerCapsFlag(opts['worker-caps']);
     const transcriptLock = flags.has('transcript-lock') ? transcriptLockFlag('') : transcriptLockFlag(opts['transcript-lock']);
     const storeLock = flags.has('store-lock') ? storeLockFlag('') : storeLockFlag(opts['store-lock']);
+    const updateLock = flags.has('update-lock') ? updateLockFlag('') : updateLockFlag(opts['update-lock']);
     const editorTmpdir = flags.has('editor-tmpdir') ? editorTmpdirFlag('') : editorTmpdirFlag(opts['editor-tmpdir']);
     const pathFence = flags.has('path-fence') ? pathFenceFlag('') : pathFenceFlag(opts['path-fence']);
     const mediumAgentFolders = flags.has('medium-agent-folders') ? mediumAgentFoldersFlag('') : mediumAgentFoldersFlag(opts['medium-agent-folders']);
@@ -4461,6 +4477,7 @@ export async function main(argv = process.argv.slice(2)) {
       ...(workerCaps ? { workerCaps } : {}),
       ...(transcriptLock ? { transcriptLock } : {}),
       ...(storeLock ? { storeLock } : {}),
+      ...(updateLock ? { updateLock } : {}),
       ...(editorTmpdir ? { editorTmpdir } : {}),
       ...(pathFence ? { pathFence } : {}),
       ...(mediumAgentFolders ? { mediumAgentFolders } : {}),

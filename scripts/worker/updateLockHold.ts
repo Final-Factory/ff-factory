@@ -5,14 +5,15 @@
 //
 //   node updateLockHold.ts <daemon folder> <what> <release file> <max ms> [stdin]
 //
-// It takes the lock in warn mode (wait at most 15 min, then go on without it and say so), prints one line
+// It takes the lock in the machine's mode (daemon.json `updateLock`, warn when unset: wait at most 15 min, then go on
+// without it and say so; enforce: refuse and exit non-zero, changing nothing), prints one line
 // `FFLOCK <how> held=<true|false>` once it has an answer, then holds until the release file appears, the session ends
 // (SIGHUP, SIGTERM, SIGINT, or with `stdin` its stdin closing: the Mac session's, where ssh's channel is it) or <max ms> passes, whichever is first; then it releases and exits 0.
 // A portal that dies mid-deploy so leaves no lock behind: the session drops and its pid is gone (stale), and on a
 // machine where the session's end does not reach this process, the deadline ends it. Nobody has to be at the machine.
 import fs from 'node:fs';
 import path from 'node:path';
-import { takeUpdateLock, type UpdateLockMode } from './updateLock.ts';
+import { UpdateLockRefused, takeUpdateLock, updateLockModeOf, type UpdateLockMode } from './updateLock.ts';
 
 export const HOLD_MARK = 'FFLOCK';
 
@@ -39,7 +40,16 @@ export async function hold(daemonDir: string, what: string, releaseFile: string,
   } catch {
     /* a release file left by an earlier deploy that cannot go: the first poll lets go at once, which is no worse than before w7143 */
   }
-  const lock = await takeUpdateLock(daemonDir, what, { mode: d.mode ?? 'warn', say, waitMs: d.waitMs });
+  let lock: Awaited<ReturnType<typeof takeUpdateLock>>;
+  try {
+    lock = await takeUpdateLock(daemonDir, what, { mode: d.mode ?? updateLockModeOf(daemonDir), say, waitMs: d.waitMs });
+  } catch (e) {
+    if (!(e instanceof UpdateLockRefused)) throw e;
+    // w7121 enforce: another live updater still holds the lock after the wait. Say so and let the deploy stop.
+    say(e.message);
+    say(`${HOLD_MARK} refused held=false`);
+    return 'refused';
+  }
   say(`${HOLD_MARK} ${lock.how} held=${lock.held}`);
   const until = now() + maxMs;
   let why = 'deadline';
