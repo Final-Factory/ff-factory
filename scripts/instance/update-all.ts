@@ -367,9 +367,13 @@ export async function tick(l: InstanceList, state: State, d: Deps, o: { dryRun?:
     // w7265: the check disables and enables the tasks again at once; a marker covers that second too.
     const marker: RollMarker = { from: prev, to: full, at: new Date(d.now()).toISOString(), step: 'check', tasks: rollTasks(i), attempts: 1, pid: process.pid };
     const mark = markerFor(i.name, marker, state, d);
+    const before = o.dryRun ? [] : d.disabled(i);
     if (!o.dryRun) mark('check');
     const blocked = d.control(i);
-    if (blocked && !o.dryRun) mark(undefined);
+    // A check that disabled a task and then could not enable it: keep the marker (the next pass heals it) and alert.
+    const leftOff = blocked && !o.dryRun ? d.disabled(i).filter((t) => !before.includes(t)) : [];
+    if (leftOff.length) alert(state, i.name, `the task check left ${leftOff.join(', ')} Disabled (${blocked}); the next pass tries to enable it again`, d);
+    else if (blocked && !o.dryRun) mark(undefined);
     if (blocked) {
       if (state.blocked?.[i.name] !== blocked) d.log(`${i.name}: not touched: ${blocked}`);
       (state.blocked ??= {})[i.name] = blocked;
@@ -479,7 +483,10 @@ export async function heal(i: Resolved, m: RollMarker, state: State, l: Instance
       return false;
     }
   };
-  const cur = await d.health(`http://127.0.0.1:${i.port}`);
+  const answers = await d.health(`http://127.0.0.1:${i.port}`);
+  // Died in the rollback: the target had failed. Only the old commit answering closes it; anything else is put back.
+  const cur = m.step === 'rollback' && answers && !sameCommit(answers, m.from.slice(0, 12)) ? undefined : answers;
+  if (cur && m.step === 'rollback') state.failed[m.to] ??= { instance: i.name, at: new Date(d.now()).toISOString(), error: 'it failed, and the updater died putting the old commit back' };
   if (cur) {
     const onTarget = sameCommit(cur, m.to.slice(0, 12));
     if (onTarget && !fs.existsSync(path.join(i.dataDir, 'update.verified.json'))) {
@@ -513,7 +520,10 @@ export async function heal(i: Resolved, m: RollMarker, state: State, l: Instance
   }
   m.attempts += 1;
   // The target failed on this computer since, or the lead went back to the old commit: do not finish the roll, revert.
-  const goBack = state.failed[m.to] ? `${m.to.slice(0, 9)} failed on this computer since` : lead && sameCommit(lead, m.from.slice(0, 12)) && !sameCommit(lead, m.to.slice(0, 12)) ? `the lead is back on ${lead}` : '';
+  // A roll that died in its rollback had found the target failing: its failure is written only once the rollback ends.
+  const leadBack = !!lead && sameCommit(lead, m.from.slice(0, 12)) && !sameCommit(lead, m.to.slice(0, 12));
+  const forLeadOnly = leadBack && m.step !== 'rollback' && !state.failed[m.to] && m.attempts < HEAL_REVERT_AT;
+  const goBack = m.step === 'rollback' ? `it was putting ${m.from.slice(0, 9)} back when it died (${m.to.slice(0, 9)} had failed)` : state.failed[m.to] ? `${m.to.slice(0, 9)} failed on this computer since` : leadBack ? `the lead is back on ${lead}` : '';
   if (m.attempts >= HEAL_GIVE_UP_AT) {
     // The roll and every heal died: do not try again; bring the tasks back and tell a person.
     let start = '';
@@ -532,6 +542,8 @@ export async function heal(i: Resolved, m: RollMarker, state: State, l: Instance
   const r = m.attempts >= HEAL_REVERT_AT || goBack
     ? await revert(i, m.from, m.to, goBack || `the roll ${desc} was interrupted, and so was its heal`, l, d, mark)
     : await roll(i, m.from, m.to, l, d, mark, { resume: true });
+  // Gone back only because the lead did: the target did not fail here, so it stays eligible.
+  if (forLeadOnly) r.targetFailed = false;
   finishRoll(i, m.from, m.to, r, state, d);
   return r;
 }
@@ -925,7 +937,8 @@ async function main() {
   }
   const stateFile = path.join(dir, 'update-all.json');
   const lock = path.join(dir, 'update-all.lock');
-  const held = lockHeld(lock, { now: Date.now(), bootAt: Date.now() - os.uptime() * 1000, alive });
+  const held = takeLock(lock, { now: Date.now(), bootAt: Date.now() - os.uptime() * 1000, alive }, (line) => fs.appendFileSync(logFile, `${new Date().toISOString()} ${line}
+`));
   if (held) {
     const line = `updater: not run: ${held}`;
     console.error(line);
@@ -934,9 +947,6 @@ async function main() {
     passOver();
     return;
   }
-  if (fs.existsSync(lock)) fs.appendFileSync(logFile, `${new Date().toISOString()} updater: took over a stale lock (${fs.readFileSync(lock, 'utf8').trim() || 'empty'}: its process is gone, or it predates the last boot or is over ${LOCK_MAX_MS / 3600_000} h old)
-`);
-  fs.writeFileSync(lock, String(process.pid));
   const d = realDeps(l, logFile, stateFile);
   try {
     const state = readState(stateFile);
@@ -986,6 +996,31 @@ export function lockHeld(lock: string, o: { now: number; bootAt: number; alive: 
   if (st.mtimeMs < o.bootAt) return undefined;
   if (o.now - st.mtimeMs > LOCK_MAX_MS) return undefined;
   return `another pass (pid ${holder}, its lock written ${new Date(st.mtimeMs).toISOString()}) is running`;
+}
+
+/**
+ * Takes update-all.lock with an exclusive create; a stale one (lockHeld) is removed, said in the log, and created again
+ * exclusively, so two passes that both found it stale cannot both hold it. Returns why it is held, or undefined: taken.
+ */
+export function takeLock(lock: string, o: { now: number; bootAt: number; alive: (pid: number) => boolean }, log: (line: string) => void): string | undefined {
+  for (let k = 0; k < 2; k++) {
+    try {
+      fs.writeFileSync(lock, String(process.pid), { flag: 'wx' });
+      return undefined;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
+    }
+    const held = lockHeld(lock, o);
+    if (held) return held;
+    if (k > 0) break;
+    let was = '';
+    try {
+      was = fs.readFileSync(lock, 'utf8').trim();
+    } catch {}
+    log(`updater: took over a stale lock (${was || 'empty'}: its process is gone, or it predates the last boot or is over ${LOCK_MAX_MS / 3600_000} h old)`);
+    fs.rmSync(lock, { force: true });
+  }
+  return 'another pass took the lock at the same moment';
 }
 
 if (import.meta.main) await main();

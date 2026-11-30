@@ -5,7 +5,7 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { type Deps, type InstanceList, type State, followSelf, listProblem, lockHeld, logExits, readState, rollTasks, settingsDiff, stableTarget, startScriptProblem, tick, writeJson } from './instance/update-all.ts';
+import { type Deps, type InstanceList, type State, followSelf, listProblem, lockHeld, logExits, takeLock, readState, rollTasks, settingsDiff, stableTarget, startScriptProblem, tick, writeJson } from './instance/update-all.ts';
 import { tmpDir } from '../server/testTmp.ts';
 
 const A = 'a'.repeat(40);
@@ -701,6 +701,7 @@ test('w7265: a heal whose target failed since, or whose lead went back, puts the
     assert.deepEqual([...w.off], [], why);
     assert.equal(s.rolling, undefined, why);
     assert.ok(w.log.some((l) => /putting aaaaaaaaa back rather than finishing the roll/.test(l)), why);
+    if (why === 'lead') assert.equal(s.failed[B], undefined, 'gone back for the lead only: the target is not marked failed');
   }
 });
 
@@ -736,4 +737,83 @@ test('w7265: a heal that finds the portal answering ends the roll for the exit l
   await tick(w.list, s, w.d);
   p.exit(0);
   assert.deepEqual(lines, [], 'no "in the middle of rolling" line after a clean pass');
+});
+
+// ---------------------------------------------------------------- w7265 re-review (w7273): a heal never rolls forward to a target that failed
+
+test('w7265: an updater that died in the middle of a rollback is put back on the next pass, never rolled forward', async () => {
+  for (const [head, answers] of [[B, false], [B, true], [A, false]] as const) {
+    const w = world(['demo']);
+    w.head.demo = head;
+    const s = stableState(w.root);
+    w.up.demo = answers;
+    w.off.add('ffdemo-portal');
+    s.rolling = { demo: { from: A, to: B, at: '2026-11-14T19:59:00Z', step: 'rollback', tasks: ['ffdemo-portal'], attempts: 1, pid: 1 } };
+    await tick(w.list, s, w.d);
+    const what = `on ${head.slice(0, 1)}, ${answers ? 'answering' : 'down'}`;
+    assert.equal(w.head.demo, A, what);
+    assert.ok(!w.calls.includes(`demo: git checkout ${B}`), `${what}: never checked out the failed target`);
+    assert.ok(s.failed[B], `${what}: the target is recorded as failed`);
+    assert.deepEqual([...w.off], [], what);
+    assert.equal(s.rolling, undefined, what);
+  }
+});
+
+test('w7265: a rollback that throws in the same pass is healed back, not forward', async () => {
+  const w = world(['demo']);
+  const s = stableState(w.root);
+  let thrown = false;
+  const health = w.d.health;
+  w.d.health = async (url) => {
+    // In the rollback: its health wait throws once.
+    if (url !== LEAD && !thrown && w.saved.at(-1)?.rolling?.demo?.step === 'rollback') {
+      thrown = true;
+      throw new Error('fetch blew up');
+    }
+    const sha = await health(url);
+    return url !== LEAD && sha === B.slice(0, 7) ? undefined : sha;
+  };
+  const r = await tick(w.list, s, w.d);
+  assert.equal(r.failed, 'demo');
+  assert.ok(w.log.some((l) => /the roll threw at step "rollback"/.test(l)), w.log.join(' | '));
+  assert.equal(w.head.demo, A);
+  assert.equal(w.calls.filter((c) => c === `demo: git checkout ${B}`).length, 1, 'B checked out once, by the roll itself');
+  assert.ok(s.failed[B]);
+  assert.deepEqual([...w.off], []);
+  assert.equal(s.rolling, undefined);
+});
+
+test('w7265: a task check that disables a task and cannot enable it keeps the marker and alerts; the next pass enables it', async () => {
+  const w = world(['demo']);
+  const s = stableState(w.root);
+  w.d.control = (i) => {
+    w.off.add(i.portalTask);
+    return `could not enable ${i.portalTask} (Access is denied.)`;
+  };
+  await tick(w.list, s, w.d);
+  assert.equal(s.rolling?.demo.step, 'check');
+  assert.match(s.alerts?.demo ?? '', /left ffdemo-portal Disabled/);
+  assert.ok(!w.calls.includes('demo: stop'));
+  w.d.control = () => undefined;
+  await tick(w.list, s, w.d);
+  assert.ok(w.calls.includes('demo: enable'), w.calls.join(' | '));
+  assert.equal(s.alerts?.demo, undefined);
+});
+
+test('w7265: the lock is created exclusively; a stale one is taken over once and said, a live one is not', (t) => {
+  const dir = tmpDir('w7265-take-', t);
+  const lock = path.join(dir, 'update-all.lock');
+  const now = Date.now();
+  const lines: string[] = [];
+  const o = { now, bootAt: now - 3600_000, alive: (pid: number) => pid === 4242 };
+  assert.equal(takeLock(lock, o, (l) => lines.push(l)), undefined);
+  assert.equal(fs.readFileSync(lock, 'utf8'), String(process.pid));
+  assert.equal(lines.length, 0);
+  fs.writeFileSync(lock, '4242');
+  assert.match(takeLock(lock, o, (l) => lines.push(l)) ?? '', /pid 4242/);
+  assert.equal(fs.readFileSync(lock, 'utf8'), '4242', 'a live lock stays');
+  fs.writeFileSync(lock, '999999');
+  assert.equal(takeLock(lock, o, (l) => lines.push(l)), undefined);
+  assert.equal(fs.readFileSync(lock, 'utf8'), String(process.pid));
+  assert.match(lines.join(' | '), /took over a stale lock \(999999/);
 });
