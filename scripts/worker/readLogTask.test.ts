@@ -5,8 +5,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { readLogStep } from './elevatedRun.ts';
-import { elevatedTools, stepEnv, systemDirectory, systemRun, READ_LOG_DIR_SDDL, READ_LOG_RESOLVE_PS, READ_LOG_TASK_SDDL, TRUSTED_INSTALLER, installReadLogTask, machineProgramData, removeReadLogTask, shared, readLogTaskDir, readLogTaskPrepPs, readLogTaskReadPs, readLogTaskVerdict, readLogTaskXml } from './readLogTask.ts';
+import { readLogStep, runElevatedSteps, READ_LOG_FAILED_EXIT, READ_LOG_FAILED_LINE } from './elevatedRun.ts';
+import { csHelper, defaultCsc } from '../../machine/csHelper.ts';
+import { frameworkCsc, readLogLockPs, READ_LOG_RESET_PS, elevatedTools, stepEnv, systemDirectory, systemRun, READ_LOG_DIR_SDDL, READ_LOG_RESOLVE_PS, READ_LOG_TASK_SDDL, TRUSTED_INSTALLER, installReadLogTask, machineProgramData, removeReadLogTask, shared, readLogTaskDir, readLogTaskPrepPs, readLogTaskReadPs, readLogTaskVerdict, readLogTaskXml } from './readLogTask.ts';
 
 const SID = 'S-1-5-21-111-222-333-1001';
 
@@ -40,7 +41,13 @@ test('w6599: the folder is refused when anything in it is a link or owned by a n
   const at = (re: RegExp) => ps.search(re);
   assert.ok(at(/^Own \$di$/m) > 0 && at(/^Own \$di$/m) < at(/^\$di\.SetAccessControl\(\$a\)$/m), 'the folder\'s own owner first');
   assert.ok(at(/^\$di\.SetAccessControl\(\$a\)$/m) < at(/^Check \$di$/m), 'locked before its contents are checked');
-  assert.ok(at(/^Check \$di$/m) < at(/'icacls\.exe'\)\) \$d \/reset/), 'checked before they take its rights');
+  assert.ok(at(/^Check \$di$/m) < at(/'icacls\.exe'\)\) \(\[IO\.Path\]::Combine\(\$d, '\*'\)\) \/reset/), 'checked before they take its rights');
+  // w7218: what is in it is reset, never the folder itself (that gave it ProgramData's rights on LothDesktop), then it is
+  // locked again and read back
+  assert.doesNotMatch(ps, /'icacls\.exe'\)\) \$d /, 'no reset of the folder itself');
+  // a fresh ACL object: the same one again writes nothing (.NET persists only what changed since its last write; measured)
+  assert.ok(ps.indexOf('\n$di.SetAccessControl((DirAcl))\n', at(/\/reset \/T/)) > 0, 'locked again after the reset');
+  assert.match(ps, /\$why = FfwLocked \$d\nif \(\$why\) \{ "FFW-NOTLOCKED \$why"; exit 4 \}\n"FFW-READY \$d"/);
   assert.match(ps, /CreateDirectory\(\$t\.FullName, \$a\)/, 'the build\'s temp folder inside, locked');
   assert.equal(READ_LOG_DIR_SDDL, 'O:BAG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)');
 });
@@ -149,7 +156,11 @@ test('w7044 N4: the step runs PowerShell and schtasks by the System32 path Windo
   assert.equal(systemDirectory(['\\\\server\\share\\kernel32.dll', 'C:\\x\\node.exe']), undefined, 'a share is no System32');
   assert.equal(systemDirectory([]), undefined);
   const t = elevatedTools('C:\\Windows\\System32');
-  assert.deepEqual(t, { powershell: 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe', schtasks: 'C:\\Windows\\System32\\schtasks.exe', modules: 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\Modules' });
+  assert.deepEqual(t, { powershell: 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe', schtasks: 'C:\\Windows\\System32\\schtasks.exe', modules: 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\Modules', csc: frameworkCsc('C:\\Windows') });
+  // w7218: the compiler under the same Windows folder, Framework64's when there
+  assert.equal(frameworkCsc('C:\\Windows', () => true), 'C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe');
+  assert.equal(frameworkCsc('C:\\Windows', () => false), 'C:\\Windows\\Microsoft.NET\\Framework\\v4.0.30319\\csc.exe');
+  assert.equal(defaultCsc('C:\\Windows', () => true), frameworkCsc('C:\\Windows', () => true));
   const ran: string[] = [];
   const run = systemRun('C:\\Windows\\System32', async (cmd) => (ran.push(cmd), { code: 0, stdout: '', stderr: '' }));
   await run('powershell.exe', []);
@@ -198,7 +209,7 @@ test('w7075 finding 1: the step\'s programs get an environment made from System3
   try {
     const seen: { cmd: string; env: NodeJS.ProcessEnv | undefined }[] = [];
     const notes: string[] = [];
-    await readLogStep({ kind: 'read-log-task', action: 'add', sid: SID }, (l) => notes.push(l), {
+    const got = await readLogStep({ kind: 'read-log-task', action: 'add', sid: SID }, (l) => notes.push(l), {
       sys,
       here: path.join(os.tmpdir(), 'nowhere', 'scripts', 'worker'),
       // the first program is the resolve; its answer is a refusal, so nothing more runs
@@ -208,6 +219,8 @@ test('w7075 finding 1: the step\'s programs get an environment made from System3
     assert.equal(seen[0]!.cmd, 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe');
     assert.deepEqual(seen[0]!.env, env);
     assert.match(notes.join('\n'), /WARNING: the read log's elevated helper \(w6599\) was not set up: .*stop here/);
+    assert.equal(got.ok, false, 'w7218: the step says it failed');
+    assert.match(got.why, /stop here/);
   } finally {
     for (const [k, v] of Object.entries(saved)) {
       if (v === undefined) delete process.env[k];
@@ -257,7 +270,7 @@ test('w7075 finding 1, on Windows: a COR_PROFILER planted in the caller\'s envir
 // w7091 (w7085 L3): the helper heal counts the task there only when it is the installer's, never by its name alone.
 const PD = 'C:\\ProgramData';
 const EXE = `${PD}\\FFFactoryReadLog\\bin\\ffreadlog-0123456789ab.exe`;
-const said = (taskXml: string, dir = PD) => `FFW-DIR ${dir}\nFFW-TASK ${Buffer.from(taskXml, 'utf8').toString('base64')}\n`;
+const said = (taskXml: string, dir = PD, lock = 'FFW-LOCKED') => `${lock}\nFFW-DIR ${dir}\nFFW-TASK ${Buffer.from(taskXml, 'utf8').toString('base64')}\n`;
 const installers = readLogTaskXml(EXE, SID);
 
 test('w7091 L3: the installer\'s own task counts as there', () => {
@@ -278,7 +291,7 @@ test('w7091 L3: a task of that name an account registered, or one running anythi
   assert.equal(readLogTaskVerdict(said(installers.replace('</Exec>', '</Exec><Exec><Command>C:\\x.exe</Command></Exec>'))).ok, false);
   assert.equal(readLogTaskVerdict(said(installers.replace(/<Exec>[\s\S]*<\/Exec>/, '<ComHandler><ClassId>{0}</ClassId></ComHandler>'))).ok, false);
   // not registered, or a read that did not finish
-  assert.deepEqual(readLogTaskVerdict(`FFW-DIR ${PD}\nFFW-NOTASK\n`), { ok: false, why: 'not registered' });
+  assert.deepEqual(readLogTaskVerdict(`FFW-DIR ${PD}\nFFW-NOTASK\n`), { ok: false, why: 'not registered', drift: 'missing' });
   assert.equal(readLogTaskVerdict('').ok, false);
   assert.equal(readLogTaskVerdict(`FFW-TASK ${Buffer.from(installers).toString('base64')}\n`).ok, false);
   assert.throws(() => readLogTaskReadPs("x'; evil"), /not a task name/);
@@ -289,7 +302,120 @@ test('w7091 L3, on Windows: the unelevated read finds the machine\'s ProgramData
   assert.ok(sys);
   const r = spawnSync(elevatedTools(sys).powershell, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', readLogTaskReadPs('FFW-w7091-no-such-task')], { encoding: 'utf8', windowsHide: true, timeout: 60_000, env: stepEnv(sys) });
   assert.match(r.stdout, /^FFW-DIR [A-Za-z]:\\/m, r.stderr);
-  assert.deepEqual(readLogTaskVerdict(r.stdout), { ok: false, why: 'not registered' }, r.stdout + r.stderr);
+  assert.deepEqual(readLogTaskVerdict(r.stdout), { ok: false, why: 'not registered', drift: 'missing' }, r.stdout + r.stderr);
+});
+
+test('w7218: the installer\'s task in a folder that is not admin-only is drift of its own, so the heal asks again', () => {
+  assert.deepEqual(readLogTaskVerdict(said(installers, PD, `FFW-UNLOCKED ${PD}\\FFFactoryReadLog inherits its parent's rights`)), { ok: false, why: `its folder is not admin-only: ${PD}\\FFFactoryReadLog inherits its parent's rights`, drift: 'folder-not-admin-only' });
+  assert.deepEqual(readLogTaskVerdict(said(installers, PD, '')), { ok: false, why: 'its folder is not admin-only: not read', drift: 'folder-not-admin-only' }, 'no lock line counts as off');
+  assert.equal(readLogTaskVerdict(said(installers.replace('<UserId>S-1-5-18</UserId>', `<UserId>${SID}</UserId>`), PD, 'FFW-LOCKED')).drift, 'missing');
+  // the read script reads the folder with the same check the prep ends with
+  assert.match(readLogTaskReadPs(), /function FfwLocked/);
+  assert.match(readLogTaskReadPs(), /FfwLocked \(\[IO\.Path\]::Combine\(\$p, 'FFFactoryReadLog'\)\)/);
+  assert.throws(() => readLogLockPs(['S-1-5-21-1; calc']), /not a Windows SID/);
+  // worker.ts: the drift names it, and `readLogTask ` is what the read log step addresses
+  const src = fs.readFileSync(path.join(import.meta.dirname, 'worker.ts'), 'utf8');
+  assert.match(src, /drift\.push\(`readLogTask \$\{v\.drift \?\? 'missing'\}`\)/);
+  assert.match(src, /\/\^readLogTask \/\.test\(d\) \? readLog/);
+});
+
+test('w7218: a prep that finds the folder not admin-only after locking it registers nothing; a failed build says why', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'readlogtask-'));
+  try {
+    const calls: string[] = [];
+    const run = async (cmd: string) => (calls.push(cmd), cmd === 'powershell.exe' ? { code: 4, stdout: `FFW-NOTLOCKED ${dir} inherits its parent's rights\n`, stderr: '' } : { code: 0, stdout: '', stderr: '' });
+    await assert.rejects(installReadLogTask({ source: 's.cs', sid: SID, dir, run, build: () => undefined }), /is not admin-only after it was locked: .*inherits its parent's rights; nothing registered/);
+    assert.deepEqual(calls, ['powershell.exe']);
+    const ready = async (cmd: string) => ({ code: 0, stdout: cmd === 'powershell.exe' ? `FFW-READY ${dir}\n` : '', stderr: '' });
+    await assert.rejects(installReadLogTask({ source: 's.cs', sid: SID, dir, run: ready, build: () => undefined, buildWhy: ['could not build: A required privilege is not held by the client'] }), /could not be built in .*: could not build: A required privilege is not held by the client$/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('w7218: every step done but the read log helper exits READ_LOG_FAILED_EXIT, with its reason and a marker in the log; a set-up one exits 0', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rlt-exit-'));
+  try {
+    const log = path.join(dir, 'log');
+    const step = { kind: 'read-log-task' as const, action: 'add' as const, sid: SID };
+    const failed = async (_s: unknown, note: (l: string) => void) => (note('WARNING: the read log\'s elevated helper (w6599) was not set up: could not build'), { ok: false, why: 'could not build' });
+    assert.equal(await runElevatedSteps([step], log, { readLog: failed }), READ_LOG_FAILED_EXIT);
+    const text = fs.readFileSync(log, 'utf8');
+    assert.match(text, /was not set up: could not build/);
+    assert.match(text, new RegExp(`^${READ_LOG_FAILED_LINE}$`, 'm'));
+    assert.notEqual(READ_LOG_FAILED_EXIT, 0);
+    assert.notEqual(READ_LOG_FAILED_EXIT, 1);
+    fs.rmSync(log);
+    assert.equal(await runElevatedSteps([step], log, { readLog: async () => ({ ok: true, why: '' }) }), 0);
+    assert.doesNotMatch(fs.existsSync(log) ? fs.readFileSync(log, 'utf8') : '', new RegExp(READ_LOG_FAILED_LINE));
+    // the installer's callers count it done (warn only), and say it failed
+    const src = fs.readFileSync(path.join(import.meta.dirname, 'worker.ts'), 'utf8');
+    assert.equal(src.match(/code !== 0 && code !== READ_LOG_FAILED_EXIT\) throw/g)?.length, 2);
+    assert.match(src, /FAILED to set up \(warn only/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// w7218, on Windows: the folder check on a real folder (the test's own account counted with Administrators and SYSTEM)
+test('w7218, on Windows: a protected folder is admin-only; `icacls <dir> /reset /T` unlocks it, the prep\'s reset of what is in it does not, and a file others may write is caught', { skip: process.platform !== 'win32' }, () => {
+  const sys = systemDirectory();
+  assert.ok(sys);
+  const ps = (script: string) => spawnSync(elevatedTools(sys).powershell, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script], { encoding: 'utf8', windowsHide: true, timeout: 120_000 });
+  const me = ps('[Security.Principal.WindowsIdentity]::GetCurrent().User.Value').stdout.trim();
+  assert.match(me, /^S-1-5-/);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'w7218-lock-'));
+  try {
+    const q = dir.replace(/'/g, "''");
+    const script = `${readLogLockPs([me])}$ErrorActionPreference = 'Stop'
+$d = '${q}'
+$di = [IO.DirectoryInfo]::new($d)
+$a = [Security.AccessControl.DirectorySecurity]::new()
+$a.SetAccessRuleProtection($true, $false)
+foreach ($s in @('S-1-5-18', 'S-1-5-32-544', '${me}')) { $a.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]::new($s), 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')) }
+$a.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]::new('S-1-5-32-545'), 'ReadAndExecute', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
+$di.SetAccessControl($a)
+[void][IO.Directory]::CreateDirectory([IO.Path]::Combine($d, 'bin'))
+[IO.File]::WriteAllText([IO.Path]::Combine($d, 'bin', 'x.exe'), 'x')
+$icacls = [IO.Path]::Combine([Environment]::SystemDirectory, 'icacls.exe')
+'A=' + (FfwLocked $d)
+[void](& $icacls $d /reset /T /C /Q)
+'B=' + (FfwLocked $d)
+$b = [Security.AccessControl.DirectorySecurity]::new()
+$b.SetSecurityDescriptorSddlForm($a.GetSecurityDescriptorSddlForm('Access'), 'Access')
+$di.SetAccessControl($b)
+${READ_LOG_RESET_PS}
+'C=' + (FfwLocked $d)
+[void](& $icacls ([IO.Path]::Combine($d, 'bin', 'x.exe')) /grant '*S-1-5-32-545:(M)')
+'D=' + (FfwLocked $d)
+`;
+    const r = ps(script);
+    const at = (k: string) => new RegExp(`^${k}=(.*)$`, 'm').exec(r.stdout)?.[1]?.trim();
+    assert.equal(at('A'), '', r.stdout + r.stderr);
+    assert.match(at('B') ?? '', /inherits its parent's rights/, 'the old reset of the folder itself: LothDesktop\'s folder (measured)');
+    assert.equal(at('C'), '', `the prep's reset of what is in it keeps the folder locked: ${r.stdout}${r.stderr}`);
+    assert.match(at('D') ?? '', /x\.exe lets S-1-5-32-545 do more than read and run/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('w7218, on Windows: csc.exe builds the read log helper without Add-Type', { skip: process.platform !== 'win32' }, () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'w7218-csc-'));
+  try {
+    const logs: string[] = [];
+    const exe = csHelper(dir, path.join(import.meta.dirname, '..', '..', 'machine', 'winReadLog.cs'), 'ffreadlog', 'w7218 test', (l) => logs.push(l));
+    assert.ok(exe && fs.existsSync(exe), logs.join('\n'));
+    assert.match(path.basename(exe), /^ffreadlog-[0-9a-f]{12}\.exe$/);
+    assert.deepEqual(fs.readdirSync(path.join(dir, 'bin')), [path.basename(exe)], 'no part or source left');
+    assert.equal(fs.readFileSync(exe).subarray(0, 2).toString('latin1'), 'MZ');
+    // a bad source says the compiler's words
+    fs.writeFileSync(path.join(dir, 'bad.cs'), 'class {');
+    assert.equal(csHelper(dir, path.join(dir, 'bad.cs'), 'ffbad', 'w7218 bad', (l) => logs.push(l)), undefined);
+    assert.match(logs.join('\n'), /w7218 bad: could not build: .*error CS/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('w7091 L3: the helper heal reads the task through readLogTaskVerdict, not by its name alone', () => {

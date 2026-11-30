@@ -55,9 +55,18 @@ export const elevatedCheckContext = (root?: string, here = HERE) => ({
   adminKeysFile: authorizedKeysFile('win32', os.homedir(), true),
 });
 
-/** Each step in order, its words appended to `log`. Returns an exit code. */
-export async function runElevatedSteps(steps: ElevatedStep[], log: string, o: { root?: string; check?: CheckMode; warnings?: string[] } = {}): Promise<number> {
+/**
+ * w7218: the exit code when every step ran but the read log's helper (warn only) was not set up: not 0, so `worker.ts
+ * elevated` run by hand (the ops worker's ssh) shows it failed, while the installer's own callers count the other steps
+ * done and carry on (worker.ts elevatedSteps). The log holds the reason and a READ_LOG_FAILED_LINE.
+ */
+export const READ_LOG_FAILED_EXIT = 4;
+export const READ_LOG_FAILED_LINE = 'read-log-task=failed';
+
+/** Each step in order, its words appended to `log`. Returns an exit code: 0, READ_LOG_FAILED_EXIT, or 1 when a step failed. */
+export async function runElevatedSteps(steps: ElevatedStep[], log: string, o: { root?: string; check?: CheckMode; warnings?: string[]; readLog?: typeof readLogStep } = {}): Promise<number> {
   const note = (line: string) => fs.appendFileSync(log, `${line}\n`);
+  let readLogFailed = false;
   try {
     for (const w of o.warnings ?? []) note(w);
     // w7032: every step's fields, checked before any runs. --check enforce (the installer's default since w7035) refuses; warn notes them and runs.
@@ -80,12 +89,13 @@ export async function runElevatedSteps(steps: ElevatedStep[], log: string, o: { 
         note((r.stdout || '').trim());
         if (r.code !== 0) throw new Error(`devdrive.ps1 exited ${r.code}: ${((r.stdout.split('\n').find((x) => x.startsWith('FAILED:')) ?? r.stderr) || r.stdout).trim().slice(-500)}`);
       } else if (s.kind === 'read-log-task') {
-        await readLogStep(s, note);
+        if (!(await (o.readLog ?? readLogStep)(s, note)).ok) readLogFailed = true;
       } else {
         note(`The portal's ssh key: removed ${revokeIn(s.file, s.blob)} line(s) from ${s.file}.`);
       }
     }
-    return 0;
+    if (readLogFailed) note(READ_LOG_FAILED_LINE);
+    return readLogFailed ? READ_LOG_FAILED_EXIT : 0;
   } catch (e) {
     note(`FAILED: ${(e as Error).message}`);
     return 1;
@@ -99,8 +109,10 @@ export async function runElevatedSteps(steps: ElevatedStep[], log: string, o: { 
  * (w7044 N4), each with stepEnv's environment, made from that folder alone, never this process's (w7075: the account's
  * HKCU\Environment reaches an elevated process, and its COR_PROFILER_PATH loaded a DLL into PowerShell). The helper's
  * source is the one beside this file (w7008 F2): in the protected copy (w7036), the checked copy. `d` is for tests.
+ * w7218: says whether it was set up, and why not, with the build's own words: runElevatedSteps exits READ_LOG_FAILED_EXIT.
+ * Its helper is built by csc.exe (machine/csHelper.ts), by its path in the Windows folder System32 is in.
  */
-export async function readLogStep(s: Extract<ElevatedStep, { kind: 'read-log-task' }>, note: (line: string) => void, d: { here?: string; sys?: string; spawnRun?: typeof run } = {}): Promise<void> {
+export async function readLogStep(s: Extract<ElevatedStep, { kind: 'read-log-task' }>, note: (line: string) => void, d: { here?: string; sys?: string; spawnRun?: typeof run } = {}): Promise<{ ok: boolean; why: string }> {
   const here = d.here ?? HERE;
   const spawnRun = d.spawnRun ?? run;
   try {
@@ -109,13 +121,19 @@ export async function readLogStep(s: Extract<ElevatedStep, { kind: 'read-log-tas
     const tools = elevatedTools(sys);
     const env = stepEnv(sys);
     const exec = systemRun(sys, (cmd, args) => spawnRun(cmd, args, 120_000, env));
-    const lines =
-      s.action === 'add'
-        ? await installReadLogTask({ source: path.join(here, '..', '..', 'machine', 'winReadLog.cs'), sid: s.sid!, run: exec, env, build: (dir, source) => csHelper(dir, source, 'ffreadlog', "the read log's elevated helper", note, tools.powershell, env) })
-        : await removeReadLogTask({ run: exec });
+    const buildWhy: string[] = [];
+    const build = (dir: string, source: string) =>
+      csHelper(dir, source, 'ffreadlog', "the read log's elevated helper", (l) => {
+        buildWhy.push(l.replace(/\s+/g, ' ').trim());
+        note(l);
+      }, tools.csc, env);
+    const lines = s.action === 'add' ? await installReadLogTask({ source: path.join(here, '..', '..', 'machine', 'winReadLog.cs'), sid: s.sid!, run: exec, env, build, buildWhy }) : await removeReadLogTask({ run: exec });
     for (const x of lines) note(x);
+    return { ok: true, why: '' };
   } catch (e) {
-    note(`WARNING: the read log's elevated helper (w6599) was not set up: ${(e as Error).message}. The read log stays warn only; the daemon tries its own helper, and the next install or elevated update tries this again.`);
+    const why = (e as Error).message;
+    note(`WARNING: the read log's elevated helper (w6599) was not set up: ${why}. The read log stays warn only; the daemon tries its own helper, and the next install or elevated update tries this again.`);
+    return { ok: false, why };
   }
 }
 

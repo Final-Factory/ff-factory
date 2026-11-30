@@ -470,7 +470,7 @@ Bash, node, editors and players working needs a third-party driver): "Keep today
 fences above stay as they are, nothing changes on any system drive, and the daemon records what workers read outside the work
 folder and flags it, refusing nothing. It logs paths and the reading program only, never a file's contents or a credential.
 
-- `machine/winReadLog.cs`, built with Add-Type into `<appDir>/bin/ffreadlog-<hash>.exe` like the job helper, runs one
+- `machine/winReadLog.cs`, built by the .NET Framework's own `csc.exe` (w7218; Add-Type before) into `<appDir>/bin/ffreadlog-<hash>.exe` like the job helper, runs one
   real-time ETW session a machine, `ffw-readlog`, on Windows' own Kernel-Process (process start and stop) and Kernel-File
   (event 12, Create) providers. Only an elevated token may enable those two providers (w6989, below), so it runs as SYSTEM,
   in a task the installer registers (next item); a daemon that is itself elevated may still run it as its own child. A Low
@@ -503,7 +503,11 @@ folder and flags it, refusing nothing. It logs paths and the reading program onl
   it serves; nothing is written outside the folder but the task.
 - The folder has no moment in which another user may write it (w7008's review): a new one is made with its rights on, and
   one already there must be Administrators' or SYSTEM's and no link before it is locked, then everything in it is checked and
-  given the folder's rights. Anything a non-administrator owns, or a link (ProgramData lets any user make a folder, which
+  given the folder's rights (w7218: what is in it, `icacls <dir>\* /reset /T`; the folder itself is never reset, since
+  `icacls <dir> /reset /T` hands it ProgramData's rights, "Users create files" included, which is how LothDesktop's folder
+  came to inherit them after its build, measured). Last the folder is read back, and the step stops before the task when it
+  is not admin-only: protected, owned by Administrators or SYSTEM throughout, no link, and nobody else allowed more than read
+  and run (`FFW-NOTLOCKED`). Anything a non-administrator owns, or a link (ProgramData lets any user make a folder, which
   could hold a planted helper of the very name the build reuses), is refused, not trusted or deleted. The build's temp files
   (`tmp`) and the task's XML (`task.xml`, kept) are inside it, not the person's `%TEMP%`, and it is checked again after the
   build, before the task names the helper. A file with a second name (a hard link, which has its target's owner and so
@@ -511,7 +515,7 @@ folder and flags it, refusing nothing. It logs paths and the reading program onl
   nothing from the person's environment that picks code. An elevated process of a split-token administrator takes the
   account's `HKCU\Environment`, which any Medium process of the account writes. So the step:
   - starts PowerShell and schtasks by their full System32 paths, the folder of the kernel32.dll Node loaded (w7044 N4);
-  - gives each of them, and the `Add-Type` build, a whole environment made from that folder alone (`stepEnv`: SystemRoot,
+  - gives each of them, and the build, a whole environment made from that folder alone (`stepEnv`: SystemRoot,
     PATH of System32's folders, `PSModulePath` of System32's modules, TEMP in the locked folder for the build), never its
     own. Inherited, the account's `COR_PROFILER_PATH` loaded a planted DLL into the step's PowerShell (measured on BEAST,
     w7075), and the account's `PSModulePath`, or its Documents modules when unset, handed it a fake `Add-Type`
@@ -527,7 +531,16 @@ folder and flags it, refusing nothing. It logs paths and the reading program onl
   update re-makes the task in its one administrator prompt (a new helper beside the old one: an update deletes nothing); an
   unattended update asks for that prompt when the task is missing (`readLogTask missing`, the helper heal of w6913) or is not the
   installer's: a task of that name counts only when it runs as SYSTEM with its one action `<the machine's ProgramData>\FFFactoryReadLog\bin\ffreadlog-<hash>.exe`
-  (w7091; any account may register a task of the name, but only an administrator one as SYSTEM), and an
+  (w7091; any account may register a task of the name, but only an administrator one as SYSTEM), or when its folder is not
+  admin-only (w7218: `readLogTask folder-not-admin-only`, a drift of its own, so a machine that was asked before is asked
+  again; the read runs unelevated, since Users may read the folder). A step that fails says why in the update's log, the
+  build's own words included, and the elevated command exits 4 (`READ_LOG_FAILED_EXIT`) rather than 0, with
+  `read-log-task=failed` in its log: the installer counts the other steps done and says the helper FAILED (warn only), and
+  `worker.ts elevated` run by hand shows it failed. The build is `csc.exe` from the Windows folder System32 is in
+  (`/noconfig`, System and System.Core, as Add-Type gave it), not Add-Type: in an administrator's process Add-Type's
+  compiler makes its temp folder with a High mandatory label (.NET's CodeDom `TempFiles`), which BEAST's elevated OpenSSH
+  session refused, "A required privilege is not held by the client" (w7218; sourced from the reference source, the ssh
+  token's own label not yet read). The exe names hash the source alone, so the helpers already built stay current. An
   uninstall removes the task and the folder. One a PC: a second
   instance (a firewall suffix) leaves it to the main one.
   What stays open (warn only, so it refuses nothing either way): a Medium process of the daemon's account (a person's, or an
