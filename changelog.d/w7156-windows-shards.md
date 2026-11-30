@@ -5,7 +5,7 @@
   slot repo tests now in `server/machineSandboxesSlotRepos.test.ts`, and the listed run fails a file over 180 s, so one
   long file cannot set its shard's time. Each shard took 1.1-3.6 min on its first run, so its watchdog is now 6 min, not 9.
 - **`machine/moveRescue.test.ts` is three files** (w7156): at 180 s on Windows CI it failed the listed run's new 180 s cap
-  the day it merged (run 46331055107). Its tests are now in `moveRescue`, `moveRescueRemotes` and `moveRescueCheckouts`.
+  the day it merged (run 46331055107). Its tests are now in `moveRescue`, `moveRescueGuards` and `moveRescueTips` (w7160's split, which this one met at the merge).
 - **`server/opsWorker.test.ts`'s fresh-job rig waits for the turn a send started to end** (w7156), not a fixed 300 ms: on
   a loaded Windows runner the w5508 test's next send found the fake turn still running and was refused as busy (run
   46331055107).

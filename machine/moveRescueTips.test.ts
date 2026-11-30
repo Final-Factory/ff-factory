@@ -1,255 +1,16 @@
+// w6998's move rescue tests (machine/moveRescue.ts), part: the seventh review on: LFS, other branches and stashes, bundles, the scratch sweep. Split in three by w7160 so each file stays well under
+// the Windows job's per-file cap; their shared helpers are in moveRescueTestKit.ts.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { gitSpawnSync } from '../server/safeGit.ts';
 import { pathToFileURL } from 'node:url';
 import os from 'node:os';
 import path from 'node:path';
-import { gitSpawnSync } from '../server/safeGit.ts';
 import zlib from 'node:zlib';
-import { createHash, randomBytes } from 'node:crypto';
-import { BUNDLE_MAX_EXCLUDES, bundleBase, githubRepoOf, leadsElsewhere, clonesIn, MOVE_RESCUE_HELLO, packTar, pinnedConfig, REMOTE_GUARD, remoteFor, removeScratch, rescueTimeouts, runMoveRescue, SCRATCH_SWEEP_AGE_MS, sweepScratch, tempFiles, RESCUE_SCRATCH, type MoveRescueDeps } from './moveRescue.ts';
-
-const ID = ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', '-c', 'init.defaultBranch=main'];
-
-function git(cwd: string, ...args: string[]): string {
-  const r = gitSpawnSync([...ID, ...args], { cwd, encoding: 'utf8' });
-  if (r.status !== 0) throw new Error(`git ${args.join(' ')}: ${r.stderr}`);
-  return r.stdout.trim();
-}
-
-const runGit: MoveRescueDeps['git'] = async (args, cwd, env) => {
-  const r = gitSpawnSync([...ID, ...args], { cwd, encoding: 'utf8', env: { ...process.env, ...env } });
-  return { code: r.status ?? 1, out: r.stdout ?? '', err: r.stderr ?? '' };
-};
-
-/** A folder link: a junction on Windows (which a worker there may make), a symlink elsewhere. */
-function dirLink(target: string, at: string): void {
-  fs.symlinkSync(target, at, process.platform === 'win32' ? 'junction' : 'dir');
-}
-
-/** A file symlink, or false where the OS refuses this process one (Windows without the privilege or developer mode). */
-function fileLink(target: string, at: string): boolean {
-  try {
-    fs.symlinkSync(target, at, 'file');
-    return true;
-  } catch (e) {
-    if (process.platform === 'win32' && (e as NodeJS.ErrnoException).code === 'EPERM') return false;
-    throw e;
-  }
-}
-
-/** A bare origin and a clone of it with one pushed commit on `work`. */
-function setup(): { root: string; origin: string; clone: string } {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'w6998-'));
-  const origin = path.join(root, 'origin.git');
-  const clone = path.join(root, 'clone');
-  fs.mkdirSync(origin);
-  git(origin, 'init', '--bare', '-q');
-  git(root, 'clone', '-q', origin, clone);
-  git(clone, 'checkout', '-q', '-b', 'work');
-  fs.writeFileSync(path.join(clone, 'a.txt'), 'one\n');
-  fs.writeFileSync(path.join(clone, '.gitignore'), 'ignored.log\n');
-  git(clone, 'add', '-A');
-  git(clone, 'commit', '-q', '-m', 'one');
-  git(clone, 'push', '-q', 'origin', 'work');
-  return { root, origin, clone };
-}
-
-function deps(root: string, over: Partial<MoveRescueDeps> = {}): MoveRescueDeps & { published: string[] } {
-  const published: string[] = [];
-  return {
-    session: 'abcdef1234567890',
-    request: 'w9999',
-    save: true,
-    targets: [],
-    scratch: path.join(root, 'scratch'),
-    git: runGit,
-    // Their origins are folders; the third review H1 test turns this off.
-    localOrigin: true,
-    publish: async (file) => {
-      assert.ok(fs.existsSync(file), `published file ${file} exists`);
-      published.push(file);
-      return `att_${String(published.length).padStart(12, '0')}`;
-    },
-    published,
-    ...over,
-  };
-}
-
-
-// w7156: the move rescue tests are in three files, so none sets its Windows CI shard's time alone (the one file took 180 s
-// there): machine/moveRescue.test.ts, machine/moveRescueRemotes.test.ts (the third to fifth reviews' remotes and links) and machine/moveRescueCheckouts.test.ts (the sixth review on: checkouts, LFS, other tips).
-
-test('w6998, the sixth review of PR #1673, S-1: a checkout\'s own core.worktree does not point the rescue at another folder', async () => {
-  const { root, origin, clone } = setup();
-  const outside = path.join(root, 'daemon-secrets');
-  fs.mkdirSync(outside);
-  fs.writeFileSync(path.join(outside, 'token.json'), 'FAKE-SECRET-w6998\n');
-  git(clone, 'config', 'core.worktree', outside);
-  fs.writeFileSync(path.join(clone, 'a.txt'), 'two\n');
-  for (const over of [{}, { localOrigin: false, originPrivate: async () => false }] as Partial<MoveRescueDeps>[]) {
-    const d = deps(root, { targets: [{ dir: clone, label: 'sandbox agent4' }], ...over, scratch: path.join(root, `scratch-${Object.keys(over).length}`) });
-    const c = (await runMoveRescue(d)).checkouts[0]!;
-    assert.equal(c.dirty, 1, 'only the checkout\'s own a.txt');
-    const sha = c.rescue!.sha;
-    const from = c.rescue?.pushed ? origin : (() => {
-      const fresh = path.join(root, 'fresh');
-      git(root, 'init', '-q', fresh);
-      git(fresh, 'fetch', '-q', d.published[0]!, `${c.rescue!.ref}:got`);
-      return fresh;
-    })();
-    const files = git(from, 'ls-tree', '-r', '--name-only', sha).split('\n');
-    assert.deepEqual(files.sort(), ['.gitignore', 'a.txt']);
-    assert.equal(git(from, 'show', `${sha}:a.txt`), 'two');
-  }
-  fs.rmSync(root, { recursive: true, force: true });
-});
-
-test('w6998, the sixth review of PR #1673, S-1: a .git file naming another repository is not read, and that repository gets nothing', async () => {
-  const { root, clone: victim } = setup();
-  fs.writeFileSync(path.join(victim, 'b.txt'), 'victim\n');
-  git(victim, 'add', 'b.txt');
-  git(victim, 'commit', '-q', '-m', 'victim only');
-  const evil = path.join(root, 'evil');
-  fs.mkdirSync(evil);
-  fs.writeFileSync(path.join(evil, '.git'), `gitdir: ${path.join(victim, '.git')}\n`);
-  fs.writeFileSync(path.join(evil, 'x.txt'), 'x\n');
-  const evil2 = path.join(root, 'evil2');
-  fs.mkdirSync(evil2);
-  dirLink(path.join(victim, '.git'), path.join(evil2, '.git'));
-  fs.writeFileSync(path.join(evil2, 'x.txt'), 'x\n');
-  const refs = git(victim, 'for-each-ref');
-  const objs = git(victim, 'count-objects', '-v');
-  // Not even with a commonDir: the victim's .git is no worktree of it.
-  for (const t of [{ dir: evil, label: 'sandbox evil' }, { dir: evil, label: 'ffu slot3', slot: 'slot3', commonDir: path.join(victim, '.git') }, { dir: evil2, label: 'sandbox evil2' }]) {
-    const d = deps(root, { targets: [t] });
-    const c = (await runMoveRescue(d)).checkouts[0]!;
-    assert.match(c.error ?? '', /^not read: /, t.label);
-    assert.equal(c.rescue, undefined);
-    assert.deepEqual(d.published, []);
-  }
-  assert.equal(git(victim, 'for-each-ref'), refs);
-  assert.equal(git(victim, 'count-objects', '-v'), objs);
-  fs.rmSync(root, { recursive: true, force: true });
-});
-
-test('w6998, the sixth review of PR #1673, S-1: an ffu slot\'s worktree of its shared clone is read; one of another clone is not', async () => {
-  const { root, origin } = setup();
-  const shared = path.join(root, 'repo');
-  git(root, 'clone', '--bare', '-q', origin, shared);
-  const wt = path.join(root, 'slot3', 'ffu');
-  git(shared, 'worktree', 'add', '-q', '--detach', wt, 'work');
-  fs.writeFileSync(path.join(wt, 'a.txt'), 'slot\n');
-  const other = path.join(root, 'other.git');
-  git(root, 'clone', '--bare', '-q', origin, other);
-  const bad = deps(root, { targets: [{ dir: wt, label: 'ffu slot3', slot: 'slot3', commonDir: other }] });
-  assert.match((await runMoveRescue(bad)).checkouts[0]!.error ?? '', /^not read: its \.git file names .*not a worktree of/);
-  const none = deps(root, { targets: [{ dir: wt, label: 'ffu slot3', slot: 'slot3' }] });
-  assert.match((await runMoveRescue(none)).checkouts[0]!.error ?? '', /^not read: .*no repository it should be a worktree of was named/);
-  const d = deps(root, { targets: [{ dir: wt, label: 'ffu slot3', slot: 'slot3', commonDir: shared }] });
-  const c = (await runMoveRescue(d)).checkouts[0]!;
-  assert.equal(c.error, undefined);
-  assert.equal(c.rescue?.pushed, true);
-  assert.match(c.rescue!.ref, /^rescue\/ffu-slot\/slot3-abcdef12-/);
-  assert.equal(git(origin, 'show', `${c.rescue!.ref}:a.txt`), 'slot');
-  // Nothing written in the shared clone either (S-2).
-  assert.equal(git(shared, 'for-each-ref', 'refs/heads/rescue'), '');
-  fs.rmSync(root, { recursive: true, force: true });
-});
-
-test('w6998, the sixth review of PR #1673, S-1: alternates other than the main clone\'s, and linked object folders, are refused', async () => {
-  const { root, clone } = setup();
-  const { root: root2, clone: store } = setup();
-  fs.writeFileSync(path.join(clone, 'a.txt'), 'two\n');
-  fs.writeFileSync(path.join(clone, '.git', 'objects', 'info', 'alternates'), `${path.join(store, '.git', 'objects').replace(/\\/g, '/')}\n`);
-  const refused = deps(root, { targets: [{ dir: clone, label: 'sandbox slot2' }] });
-  assert.match((await runMoveRescue(refused)).checkouts[0]!.error ?? '', /^not read: it borrows objects from .*not from this machine's main clone/);
-  const allowed = deps(root, { targets: [{ dir: clone, label: 'sandbox slot2' }], objectStores: [path.join(store, '.git', 'objects')], scratch: path.join(root, 'scratch2') });
-  const c = (await runMoveRescue(allowed)).checkouts[0]!;
-  assert.equal(c.error, undefined);
-  assert.equal(c.rescue?.pushed, true);
-  fs.rmSync(path.join(clone, '.git', 'objects', 'info', 'alternates'));
-  // A loose-object folder linked to another repository's.
-  const name = fs.readdirSync(path.join(store, '.git', 'objects')).find((n) => /^[0-9a-f]{2}$/.test(n))!;
-  fs.rmSync(path.join(clone, '.git', 'objects', name), { recursive: true, force: true });
-  dirLink(path.join(store, '.git', 'objects', name), path.join(clone, '.git', 'objects', name));
-  const linked = deps(root, { targets: [{ dir: clone, label: 'sandbox slot2' }], scratch: path.join(root, 'scratch3') });
-  assert.match((await runMoveRescue(linked)).checkouts[0]!.error ?? '', new RegExp(`^not read: its objects/${name} is a link`));
-  fs.rmSync(root, { recursive: true, force: true });
-  fs.rmSync(root2, { recursive: true, force: true });
-});
-
-test('w6998, the sixth review of PR #1673, S-2: nothing is written in the checkout\'s git folder, even through a planted link', async () => {
-  const { root, clone } = setup();
-  fs.writeFileSync(path.join(clone, 'b.txt'), 'b\n');
-  git(clone, 'add', 'b.txt');
-  git(clone, 'commit', '-q', '-m', 'local only');
-  fs.writeFileSync(path.join(clone, 'c.txt'), 'uncommitted\n');
-  git(clone, 'remote', 'set-url', 'origin', path.join(root, 'missing.git'));
-  const elsewhere = path.join(root, 'elsewhere');
-  fs.mkdirSync(elsewhere);
-  fs.mkdirSync(path.join(clone, '.git', 'logs', 'refs', 'heads'), { recursive: true });
-  dirLink(elsewhere, path.join(clone, '.git', 'logs', 'refs', 'heads', 'rescue'));
-  const objs = git(clone, 'count-objects', '-v');
-  const refs = git(clone, 'for-each-ref');
-  const d = deps(root, { targets: [{ dir: clone, label: 'sandbox agent4' }] });
-  const c = (await runMoveRescue(d)).checkouts[0]!;
-  assert.equal(c.rescue?.pushed, false);
-  assert.equal(c.rescue?.bundle, 'att_000000000001');
-  assert.deepEqual(fs.readdirSync(elsewhere), [], 'no reflog through the link');
-  assert.equal(git(clone, 'for-each-ref'), refs, 'no rescue ref in the checkout');
-  assert.equal(git(clone, 'count-objects', '-v'), objs, 'no object written in the checkout');
-  // The bundle still carries the commit and the uncommitted file.
-  const fresh = path.join(root, 'fresh');
-  git(root, 'clone', '-q', path.join(root, 'origin.git'), fresh);
-  git(fresh, 'fetch', '-q', d.published[0]!, `${c.rescue!.ref}:got`);
-  assert.equal(git(fresh, 'show', 'got:c.txt'), 'uncommitted');
-  assert.equal(git(fresh, 'show', 'got~1:b.txt'), 'b');
-  fs.rmSync(root, { recursive: true, force: true });
-});
-
-test('w6998, the sixth review of PR #1673, S-2: a bundle over the portal\'s limit is kept in the daemon\'s folder and named', async () => {
-  const { root, clone } = setup();
-  fs.writeFileSync(path.join(clone, 'a.txt'), 'two\n');
-  git(clone, 'remote', 'set-url', 'origin', path.join(root, 'missing.git'));
-  const keep = path.join(root, 'kept');
-  const d = deps(root, { targets: [{ dir: clone, label: 'sandbox agent4' }], maxBytes: 1, keep });
-  const c = (await runMoveRescue(d)).checkouts[0]!;
-  assert.equal(c.rescue?.bundle, undefined);
-  assert.match(c.rescue?.error ?? '', /over the portal's attachment limit, so it is kept on this computer only, at /);
-  const kept = fs.readdirSync(keep);
-  assert.equal(kept.length, 1);
-  assert.ok(c.rescue!.error!.includes(path.join(keep, kept[0]!)));
-  fs.rmSync(root, { recursive: true, force: true });
-});
-
-test('w6998, the sixth review of PR #1673, S-3: the private lookup ends with the rescue\'s time', async () => {
-  const { root, clone } = setup();
-  fs.writeFileSync(path.join(clone, 'a.txt'), 'two\n');
-  git(clone, 'remote', 'set-url', 'origin', 'https://github.com/Final-Factory/ff-factory.git');
-  const asked: number[] = [];
-  const d = deps(root, {
-    targets: [{ dir: clone, label: 'sandbox agent4' }],
-    localOrigin: false,
-    deadline: Date.now() + 8000,
-    originPrivate: async (_url, ms) => (asked.push(ms), false),
-    git: async (args, cwd, env) => (args.includes('ls-remote') ? { code: 1, out: '', err: '' } : runGit(args, cwd, env)),
-  });
-  await runMoveRescue(d);
-  assert.equal(asked.length, 1);
-  assert.ok(asked[0]! <= 8000 && asked[0]! > 1000, String(asked[0]));
-  fs.rmSync(root, { recursive: true, force: true });
-});
-
-const hasLfs = (() => {
-  try {
-    return gitSpawnSync(['lfs', 'version'], { encoding: 'utf8' }).status === 0;
-  } catch {
-    return false;
-  }
-})();
-const lfsOid = (s: string) => createHash('sha256').update(s).digest('hex');
-const filesIn = (dir: string): string[] => (fs.existsSync(dir) ? (fs.readdirSync(dir, { recursive: true }) as string[]).filter((f) => fs.statSync(path.join(dir, f)).isFile()).sort() : []);
+import { randomBytes } from 'node:crypto';
+import { lfsArchive, notePlacement, placedAt, PLACEMENT_KEEP_MS, PLACEMENTS_FILE, sandboxTarget, removeScratch, runMoveRescue, SCRATCH_SWEEP_AGE_MS, sweepScratch, RESCUE_SCRATCH } from './moveRescue.ts';
+import { git, runGit, setup, deps, hasLfs, lfsOid, filesIn, ID } from './moveRescueTestKit.ts';
 
 test('w6998, the seventh review of PR #1673, M-1: git-lfs writes nothing in the checkout or its lfs.storage, and the push still carries every LFS object origin lacks', { skip: !hasLfs && 'no git-lfs here' }, async () => {
   const { root, clone } = setup();
@@ -587,4 +348,240 @@ test('w6998, the ninth review of PR #1673, L-2: a bundle kept for being over the
   assert.match(c.rescue?.lfs?.error ?? '', /stay with the bundle, so it is kept on this computer only/);
   assert.deepEqual(fs.readdirSync(keep).map((f) => path.extname(f)).sort(), ['.bundle', '.gz']);
   fs.rmSync(root, { recursive: true, force: true });
+});
+
+/** git with both dates set (seconds since the epoch), so a reflog entry or a stash is as old as the test says. */
+function gitAt(cwd: string, at: number, ...args: string[]): string {
+  const date = `@${at} +0000`;
+  const r = gitSpawnSync([...ID, ...args], { cwd, encoding: 'utf8', env: { ...process.env, GIT_COMMITTER_DATE: date, GIT_AUTHOR_DATE: date } });
+  if (r.status !== 0) throw new Error(`git ${args.join(' ')}: ${r.stderr}`);
+  return r.stdout.trim();
+}
+
+test('w7160 (the tenth review of PR #1673, Low 1): a game sandbox saves only the branches and stashes made since this worker was placed', async () => {
+  const { root, origin, clone } = setup();
+  git(clone, 'remote', 'set-url', 'origin', pathToFileURL(origin).href);
+  const earlier = Math.floor(Date.now() / 1000) - 7200;
+  const now = earlier + 3600;
+  // An earlier worker's: a branch with a commit origin lacks, and a stash, an hour before the switch.
+  gitAt(clone, earlier, 'switch', '-q', '-c', 'theirs');
+  fs.writeFileSync(path.join(clone, 'theirs.txt'), 'theirs\n');
+  gitAt(clone, earlier, 'add', '-A');
+  gitAt(clone, earlier, 'commit', '-q', '-m', 'an earlier worker, never pushed');
+  gitAt(clone, earlier, 'switch', '-q', 'work');
+  fs.writeFileSync(path.join(clone, 'a.txt'), 'their stash\n');
+  gitAt(clone, earlier, 'stash', 'push', '-q');
+  // This worker's: switched onto its branch (as switch_branch does), then a side branch and a stash of its own.
+  gitAt(clone, now, 'switch', '-q', '-c', 'feat');
+  gitAt(clone, now, 'switch', '-q', '-c', 'mine');
+  fs.writeFileSync(path.join(clone, 'mine.txt'), 'mine\n');
+  gitAt(clone, now, 'add', '-A');
+  gitAt(clone, now, 'commit', '-q', '-m', 'this worker, never pushed');
+  gitAt(clone, now + 5, 'switch', '-q', 'feat');
+  fs.writeFileSync(path.join(clone, 'a.txt'), 'my stash\n');
+  gitAt(clone, now + 5, 'stash', 'push', '-q');
+  const target = { dir: clone, label: 'sandbox slot1', placedAt: now };
+  const c = (await runMoveRescue(deps(root, { targets: [target] }))).checkouts[0]!;
+  assert.deepEqual(c.others?.map((o) => o.name), ['branch mine', 'stash@{0}'], JSON.stringify(c));
+  assert.equal(c.othersEarlier, 2, JSON.stringify(c));
+  assert.equal(c.rescue?.pushed, true, JSON.stringify(c));
+  const onOrigin = git(origin, 'for-each-ref', '--format=%(refname)', 'refs/heads/rescue');
+  assert.match(onOrigin, /-branch-mine-/);
+  assert.doesNotMatch(onOrigin, /theirs|stash1/);
+  const { rescueText } = await import('../server/moveRescue.ts');
+  assert.match(rescueText({ session: 's', request: 'w1', saved: true, at: '', checkouts: [c] }, 'pc'), /2 branch\(es\) or stash\(es\) origin lacks there are from before this worker was placed there/);
+  // A light folder or a temp clone (no placedAt) is its worker's alone: all four count.
+  const all = (await runMoveRescue(deps(root, { targets: [{ dir: clone, label: 'light folder agent4' }], save: false }))).checkouts[0]!;
+  assert.deepEqual(all.others?.map((o) => o.name), ['branch mine', 'branch theirs', 'stash@{0}', 'stash@{1}']);
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('w7160 (the w7163 review, P2): a worker\'s own stash from before its second switch_branch is saved, a placement seen late still keeps its work, and a branch with no reflog counts', async () => {
+  const { root, origin, clone } = setup();
+  git(clone, 'remote', 'set-url', 'origin', pathToFileURL(origin).href);
+  const earlier = Math.floor(Date.now() / 1000) - 7200;
+  const now = earlier + 3600;
+  // An earlier worker's stash, an hour before this worker was placed.
+  fs.writeFileSync(path.join(clone, 'a.txt'), 'their stash\n');
+  gitAt(clone, earlier, 'stash', 'push', '-q');
+  // An earlier worker's branch whose reflog is gone: nothing says when it moved, so it counts.
+  gitAt(clone, earlier, 'branch', 'noreflog');
+  gitAt(clone, earlier, 'switch', '-q', 'noreflog');
+  fs.writeFileSync(path.join(clone, 'n.txt'), 'n\n');
+  gitAt(clone, earlier, 'add', '-A');
+  gitAt(clone, earlier, 'commit', '-q', '-m', 'no reflog');
+  gitAt(clone, earlier, 'switch', '-q', 'work');
+  fs.rmSync(path.join(clone, '.git', 'logs', 'refs', 'heads', 'noreflog'));
+  // This worker: placed on feat at `now`; it stashes its edits at now+20, then switch_branch onto feat2 at now+30.
+  gitAt(clone, now, 'switch', '-q', '-c', 'feat');
+  fs.writeFileSync(path.join(clone, 'a.txt'), 'my stash\n');
+  gitAt(clone, now + 20, 'stash', 'push', '-q');
+  gitAt(clone, now + 30, 'switch', '-q', '-c', 'feat2');
+  fs.writeFileSync(path.join(clone, 'a.txt'), 'my second stash\n');
+  gitAt(clone, now + 35, 'stash', 'push', '-q');
+  const c = (await runMoveRescue(deps(root, { targets: [{ dir: clone, label: 'sandbox slot1', placedAt: now }], save: false }))).checkouts[0]!;
+  assert.equal(c.branch, 'feat2');
+  assert.deepEqual(c.others?.map((o) => o.name), ['branch noreflog', 'stash@{0}', 'stash@{1}'], JSON.stringify(c));
+  assert.equal(c.othersEarlier, 1, JSON.stringify(c));
+  // A record the daemon first made late (at now+40: a session live across the deploy that brings the record): only what
+  // moved after it counts; the worker's stashes before it are named as earlier, never deleted (docs/machines.md).
+  const late = (await runMoveRescue(deps(root, { targets: [{ dir: clone, label: 'sandbox slot1', placedAt: now + 40 }], save: false }))).checkouts[0]!;
+  assert.deepEqual(late.others?.map((o) => o.name), ['branch noreflog'], JSON.stringify(late));
+  assert.equal(late.othersEarlier, 3, JSON.stringify(late));
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('w7160 (the w7163 review, P2): the daemon keeps when a session was first placed in its sandbox, and a new sandbox starts again', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'placements-'));
+  const t0 = Date.UTC(2026, 10, 29, 12);
+  assert.equal(placedAt(dir, 's1', 'slot1'), undefined);
+  assert.equal(notePlacement(dir, 's1', 'slot1', t0), true);
+  assert.equal(notePlacement(dir, 's1', 'slot1', t0 + 60_000), false);
+  assert.equal(placedAt(dir, 's1', 'slot1'), t0 / 1000);
+  assert.equal(placedAt(dir, 's1', 'slot2'), undefined);
+  assert.equal(notePlacement(dir, 's1', 'slot2', t0 + 120_000), true);
+  assert.equal(placedAt(dir, 's1', 'slot2'), t0 / 1000 + 120);
+  assert.equal(notePlacement(dir, 's2', undefined, t0), false);
+  // A record past PLACEMENT_KEEP_MS goes at the next write; a broken file reads as no record.
+  notePlacement(dir, 's3', 'slot3', t0 + PLACEMENT_KEEP_MS + 200_000);
+  assert.equal(placedAt(dir, 's1', 'slot2'), undefined);
+  assert.equal(placedAt(dir, 's3', 'slot3'), Math.floor((t0 + PLACEMENT_KEEP_MS + 200_000) / 1000));
+  fs.writeFileSync(path.join(dir, PLACEMENTS_FILE), '{not json');
+  assert.equal(placedAt(dir, 's3', 'slot3'), undefined);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('w7160 (the w7165 review, P2 and P3): a resume in another sandbox and back keeps the first placement, the first form of the file still reads, and a write that fails leaves no temp file', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'placements-'));
+  const t0 = Date.UTC(2026, 10, 29, 12);
+  assert.equal(notePlacement(dir, 's1', 'A', t0), true);
+  assert.equal(notePlacement(dir, 's1', 'B', t0 + 600_000), true);
+  assert.equal(notePlacement(dir, 's1', 'A', t0 + 1_200_000), false);
+  assert.equal(placedAt(dir, 's1', 'A'), t0 / 1000);
+  assert.equal(placedAt(dir, 's1', 'B'), t0 / 1000 + 600);
+  // The first form of the file (one { sandbox, at } per session) reads as that one sandbox.
+  fs.writeFileSync(path.join(dir, PLACEMENTS_FILE), JSON.stringify({ old: { sandbox: 'C', at: t0 / 1000 } }));
+  assert.equal(placedAt(dir, 'old', 'C'), t0 / 1000);
+  assert.equal(notePlacement(dir, 'old', 'C', t0 + 60_000), false);
+  // A rename that cannot land (the file's place is a folder here; on Windows, a file another process holds open).
+  const held = fs.mkdtempSync(path.join(os.tmpdir(), 'placements-held-'));
+  fs.mkdirSync(path.join(held, PLACEMENTS_FILE, 'x'), { recursive: true });
+  assert.equal(notePlacement(held, 's1', 'A', t0), false);
+  assert.deepEqual(fs.readdirSync(held), [PLACEMENTS_FILE]);
+  // The next turn's write keeps the first time, not its own (the w7172 review, P3).
+  fs.rmSync(path.join(held, PLACEMENTS_FILE), { recursive: true });
+  assert.equal(notePlacement(held, 's1', 'A', t0 + 3_600_000), true);
+  assert.equal(placedAt(held, 's1', 'A'), t0 / 1000);
+  fs.rmSync(held, { recursive: true, force: true });
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('w7160 (the w7165 review, P3): an earlier worker\'s switch onto the same branch, which HEAD left before this worker was placed, nor does one HEAD never left (w7172)', async () => {
+  const { root, origin, clone } = setup();
+  git(clone, 'remote', 'set-url', 'origin', pathToFileURL(origin).href);
+  const now = Math.floor(Date.now() / 1000) - 600;
+  const then = now - 30 * 86400;
+  // An earlier worker, 30 days ago: onto shared, a stash, then back to work.
+  gitAt(clone, then, 'switch', '-q', '-c', 'shared');
+  fs.writeFileSync(path.join(clone, 'a.txt'), 'their stash\n');
+  gitAt(clone, then + 3600, 'stash', 'push', '-q');
+  gitAt(clone, then + 7200, 'switch', '-q', 'work');
+  // This worker: placed at now, switch_branch onto shared at now+10, a stash at now+20.
+  gitAt(clone, now + 10, 'switch', '-q', 'shared');
+  fs.writeFileSync(path.join(clone, 'a.txt'), 'my stash\n');
+  gitAt(clone, now + 20, 'stash', 'push', '-q');
+  const c = (await runMoveRescue(deps(root, { targets: [{ dir: clone, label: 'sandbox slot1', placedAt: now }], save: false }))).checkouts[0]!;
+  assert.equal(c.branch, 'shared');
+  assert.deepEqual(c.others?.map((o) => o.name), ['stash@{0}'], JSON.stringify(c));
+  assert.equal(c.othersEarlier, 1, JSON.stringify(c));
+  fs.rmSync(root, { recursive: true, force: true });
+  // The w7172 review, P2: an earlier worker switched onto feat 20 days ago, stashed, and left HEAD on feat; this worker is
+  // placed on feat without a switch. Its stash is that worker's, not this one's.
+  const two = setup();
+  git(two.clone, 'remote', 'set-url', 'origin', pathToFileURL(two.origin).href);
+  gitAt(two.clone, now - 20 * 86400, 'switch', '-q', '-c', 'feat');
+  fs.writeFileSync(path.join(two.clone, 'a.txt'), 'their stash on feat\n');
+  gitAt(two.clone, now - 20 * 86400 + 3600, 'stash', 'push', '-q');
+  const l = (await runMoveRescue(deps(two.root, { targets: [{ dir: two.clone, label: 'sandbox slot1', placedAt: now }], save: false }))).checkouts[0]!;
+  assert.equal(l.branch, 'feat');
+  assert.equal(l.others, undefined, JSON.stringify(l));
+  assert.equal(l.othersEarlier, 1, JSON.stringify(l));
+  fs.rmSync(two.root, { recursive: true, force: true });
+});
+
+test('w7160 (the tenth review of PR #1673, Low 3): a failed read of the other branches still saves HEAD\'s own work, and says what was not read', async () => {
+  const { root, origin, clone } = setup();
+  git(clone, 'remote', 'set-url', 'origin', pathToFileURL(origin).href);
+  fs.writeFileSync(path.join(clone, 'a.txt'), 'dirty\n');
+  const broken: typeof runGit = async (args, cwd, env) => (args.includes('for-each-ref') ? { code: 1, out: '', err: 'fatal: planted failure' } : runGit(args, cwd, env));
+  const c = (await runMoveRescue(deps(root, { targets: [{ dir: clone, label: 'light folder agent4' }], git: broken }))).checkouts[0]!;
+  assert.equal(c.error, undefined, JSON.stringify(c));
+  assert.match(c.othersError ?? '', /for-each-ref: fatal: planted failure/);
+  assert.equal(c.rescue?.pushed, true, JSON.stringify(c));
+  assert.equal(git(origin, 'show', `${c.rescue!.sha}:a.txt`), 'dirty');
+  const { rescueText, rescueFoundWork } = await import('../server/moveRescue.ts');
+  const r = { session: 's', request: 'w1', saved: true, at: '', checkouts: [c] };
+  assert.match(rescueText(r, 'pc'), /saved and pushed as branch .*; its other branches and stashes could not be read \(not read: git for-each-ref/);
+  // Nothing else to say: the unread branches alone still make a line, and count as found work.
+  const alone = { ...r, checkouts: [{ label: 'light folder agent4', dirty: 0, unpushed: 0, othersError: 'not read: git rev-list --branches: exit 1' }] };
+  assert.ok(rescueFoundWork(alone));
+  assert.match(rescueText(alone, 'pc'), /pc light folder agent4 had nothing of its own to save; its other branches and stashes could not be read/);
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('w7160 (the tenth review of PR #1673, Low 2): the bundle is published before its LFS archive, and a failed bundle publish keeps the archive with it', { skip: !hasLfs && 'no git-lfs here' }, async () => {
+  const { root, clone } = setup();
+  git(clone, 'lfs', 'install', '--local');
+  git(clone, 'lfs', 'track', '*.bin');
+  git(clone, 'add', '-A');
+  git(clone, 'commit', '-q', '-m', 'track');
+  git(clone, 'push', '-q', 'origin', 'work');
+  fs.writeFileSync(path.join(clone, 'new.bin'), 'small lfs file\n');
+  // Published: the bundle first, then its archive.
+  const ok = deps(root, { targets: [{ dir: clone, label: 'sandbox agent4' }], originPrivate: async () => false });
+  const c = (await runMoveRescue(ok)).checkouts[0]!;
+  assert.ok(c.rescue?.bundle && c.rescue.lfs?.attachment, JSON.stringify(c));
+  assert.deepEqual(ok.published.map((f) => path.basename(f).replace(/^.*?(\.bundle|\.lfs\.tar\.gz)$/, '$1')), ['.bundle', '.lfs.tar.gz']);
+  // The bundle's publish fails: the archive is not published either, and both are kept here.
+  const keep = path.join(root, 'kept');
+  const tried: string[] = [];
+  const failing = deps(root, { targets: [{ dir: clone, label: 'sandbox agent4' }], originPrivate: async () => false, keep, scratch: path.join(root, 'scratch2') });
+  failing.publish = async (file) => {
+    tried.push(path.basename(file));
+    throw new Error('the portal said no');
+  };
+  const f = (await runMoveRescue(failing)).checkouts[0]!;
+  assert.match(f.rescue?.error ?? '', /publishing its bundle failed: the portal said no/, JSON.stringify(f));
+  assert.ok(!tried.some((t) => t.endsWith('.lfs.tar.gz')), tried.join(', '));
+  assert.equal(f.rescue?.lfs?.attachment, undefined);
+  assert.match(f.rescue?.lfs?.error ?? '', /stay with the bundle/);
+  assert.deepEqual(fs.readdirSync(keep).map((x) => path.extname(x)).sort(), ['.bundle', '.gz']);
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('w7160 (the tenth review\'s Info): a partial pack\'s note is kept beside the keep note, not overwritten', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'w7160-'));
+  const objects = path.join(root, 'objects');
+  const a = lfsOid('one');
+  const b = lfsOid('two');
+  fs.mkdirSync(path.join(objects, a.slice(0, 2), a.slice(2, 4)), { recursive: true });
+  fs.mkdirSync(path.join(objects, b.slice(0, 2), b.slice(2, 4)), { recursive: true });
+  fs.writeFileSync(path.join(objects, a.slice(0, 2), a.slice(2, 4), a), 'one');
+  fs.writeFileSync(path.join(objects, b.slice(0, 2), b.slice(2, 4), b), 'two');
+  // A second hard link: the walk will not pack it (the fourth review, L-A), so the archive is partial.
+  fs.linkSync(path.join(objects, b.slice(0, 2), b.slice(2, 4), b), path.join(root, 'second-link'));
+  fs.mkdirSync(path.join(root, 'scratch'));
+  const d = deps(root, { keep: path.join(root, 'kept') });
+  const r = await lfsArchive(d, objects, path.join(root, 'scratch', 'x.lfs.tar.gz'), true);
+  assert.match(r?.error ?? '', /only 1 of its LFS objects could be packed; its LFS objects stay with the bundle/, JSON.stringify(r));
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('w7160 (the tenth review of PR #1673, Low 1): only a game sandbox\'s own checkout counts branches since its switch; a light folder and a clone inside are their worker\'s', () => {
+  const sb = { id: 'slot1', path: path.join('w', 'slot1'), kind: 'slot' };
+  assert.deepEqual(sandboxTarget(sb, sb.path, 1000), { dir: sb.path, label: 'sandbox slot1', placedAt: 1000 });
+  assert.equal(sandboxTarget(sb, sb.path).placedAt, undefined);
+  assert.equal(sandboxTarget(sb, path.join(sb.path, 'tools', 'x'), 1000).placedAt, undefined);
+  assert.equal(sandboxTarget(sb, path.join(sb.path, 'tools', 'x')).label, 'slot1/tools/x');
+  assert.equal(sandboxTarget({ ...sb, kind: 'light' }, sb.path, 1000).placedAt, undefined);
 });

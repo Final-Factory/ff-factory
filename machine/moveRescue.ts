@@ -50,6 +50,12 @@ export interface RescueTarget {
    * is a file is read only when it is that clone's own worktrees/<id>, naming this checkout back.
    */
   commonDir?: string;
+  /**
+   * w7160: a game sandbox's own checkout, whose repository earlier workers used too: when this worker was first placed in it
+   * (unix seconds, the daemon's placement record). Its other branches and stashes then count only when they moved since
+   * (surveyCheckout placedAt). Unset: every one counts.
+   */
+  placedAt?: number;
 }
 
 export interface MoveRescueDeps {
@@ -392,7 +398,19 @@ export interface OtherTip {
  * (refs/remotes/origin/*), and each stash (refs/stash and its reflog). The eighth review of PR #1673, M-2: a commit on a
  * branch the worker had switched away from, or a stash, was not rescued, and the handover said "nothing unpushed".
  */
-async function otherTips(git: MoveRescueDeps['git'], dir: string, head: string, branch: string | undefined): Promise<{ tips: OtherTip[]; leftOut: number } | { error: string }> {
+/** A reflog entry's own time from its `%gd` under --date=unix ("HEAD@{1764400000}"), not its commit's. */
+const entryTime = (gd: string | undefined): number | undefined => {
+  const m = /@\{(\d+)\}$/.exec(gd?.trim() ?? '');
+  return m ? Number(m[1]) : undefined;
+};
+
+/** The newest reflog entry's time of `ref` (seconds), or undefined when it has no reflog. */
+async function refTouched(git: MoveRescueDeps['git'], dir: string, ref: string): Promise<number | undefined> {
+  const r = await git(['log', '-g', '-1', '--date=unix', '--format=%gd', ref, '--'], dir, READ_ONLY_GIT);
+  return r.code === 0 ? entryTime(r.out) : undefined;
+}
+
+async function otherTips(git: MoveRescueDeps['git'], dir: string, head: string, branch: string | undefined, since?: number): Promise<{ tips: OtherTip[]; leftOut: number; earlier: number } | { error: string }> {
   const fe = await git(['for-each-ref', '--format=%(objectname) %(refname)', 'refs/heads'], dir, READ_ONLY_GIT);
   if (fe.code !== 0) return { error: `not read: git for-each-ref: ${short(fe.err) || `exit ${fe.code}`}` };
   const heads = fe.out
@@ -402,20 +420,35 @@ async function otherTips(git: MoveRescueDeps['git'], dir: string, head: string, 
     // A rescue/* branch is a rescue already (w5885's, or this one's): it is named by its own report, not rescued again.
     .filter(([sha, ref]) => sha !== head && ref !== `refs/heads/${branch ?? ''}` && !ref.startsWith('refs/heads/rescue/'));
   const all: OtherTip[] = [];
+  let earlier = 0;
   if (heads.length) {
     // One call for every branch: a tip origin has is not listed, and a tip it lacks always is (it is reachable from itself).
     const rl = await git(['rev-list', '--branches', '--not', '--remotes=origin'], dir, READ_ONLY_GIT);
     if (rl.code !== 0) return { error: `not read: git rev-list --branches: ${short(rl.err) || `exit ${rl.code}`}` };
     const lacking = new Set(rl.out.split('\n').map((l) => l.trim()));
-    for (const [sha, ref] of heads) if (lacking.has(sha)) all.push({ name: `branch ${ref.slice('refs/heads/'.length)}`, sha });
+    for (const [sha, ref] of heads) {
+      if (!lacking.has(sha)) continue;
+      // w7160: in a game sandbox, a branch nobody moved since this worker was placed is an earlier worker's (a slot repo
+      // keeps every branch it was switched through), so it is counted, not saved under this worker's request. The w7163
+      // review, P3: one with no reflog to say when counts as this worker's (the rule errs toward saving).
+      if (since !== undefined && ((await refTouched(git, dir, ref)) ?? Infinity) < since) {
+        earlier++;
+        continue;
+      }
+      all.push({ name: `branch ${ref.slice('refs/heads/'.length)}`, sha });
+    }
   }
   const has = await git(['rev-parse', '--verify', '--quiet', 'refs/stash'], dir, READ_ONLY_GIT);
   if (has.code === 0 && has.out.trim()) {
-    const st = await git(['log', '-g', '--format=%H', 'refs/stash', '--'], dir, READ_ONLY_GIT);
-    const shas = st.code === 0 ? st.out.split('\n').map((l) => l.trim()).filter((s) => /^[0-9a-f]{40,64}$/.test(s)) : [has.out.trim()];
-    shas.forEach((sha, i) => all.push({ name: `stash@{${i}}`, sha }));
+    const st = await git(['log', '-g', '--date=unix', '--format=%H %gd', 'refs/stash', '--'], dir, READ_ONLY_GIT);
+    const entries = st.code === 0 ? st.out.split('\n').map((l) => l.trim().split(' ')).filter((p) => /^[0-9a-f]{40,64}$/.test(p[0] ?? '')) : [[has.out.trim()]];
+    entries.forEach(([sha, gd], i) => {
+      // w7160: a stash made before this worker was placed is an earlier worker's (one with no entry time counts).
+      if (since !== undefined && (entryTime(gd) ?? Infinity) < since) earlier++;
+      else all.push({ name: `stash@{${i}}`, sha: sha! });
+    });
   }
-  return { tips: all.slice(0, MAX_OTHER_TIPS), leftOut: Math.max(0, all.length - MAX_OTHER_TIPS) };
+  return { tips: all.slice(0, MAX_OTHER_TIPS), leftOut: Math.max(0, all.length - MAX_OTHER_TIPS), earlier };
 }
 
 /**
@@ -423,7 +456,7 @@ async function otherTips(git: MoveRescueDeps['git'], dir: string, head: string, 
  * review of PR #1673, L-2: of origin's, where the new worker fetches, not of any remote's), and its other branches and
  * stashes that origin lacks (M-2).
  */
-export async function surveyCheckout(git: MoveRescueDeps['git'], dir: string, opts: { others?: boolean } = {}): Promise<{ branch?: string; head?: string; dirty: number; unpushed: number; others?: OtherTip[]; othersLeftOut?: number; error?: string }> {
+export async function surveyCheckout(git: MoveRescueDeps['git'], dir: string, opts: { others?: boolean; placedAt?: number } = {}): Promise<{ branch?: string; head?: string; dirty: number; unpushed: number; others?: OtherTip[]; othersLeftOut?: number; othersEarlier?: number; othersError?: string; error?: string }> {
   const head = await git(['rev-parse', '--verify', '--quiet', 'HEAD'], dir, READ_ONLY_GIT);
   if (head.code !== 0) return { dirty: 0, unpushed: 0, error: short(head.err) || 'no commit checked out' };
   const branch = (await git(['symbolic-ref', '--quiet', '--short', 'HEAD'], dir, READ_ONLY_GIT)).out.trim() || undefined;
@@ -440,9 +473,16 @@ export async function surveyCheckout(git: MoveRescueDeps['git'], dir: string, op
   // its worker's. An ffu slot is a worktree of the shared bare clone, whose refs/heads and refs/stash are every slot's (and
   // the clone's own copy of origin's branches): the slot's work is its HEAD and its files.
   if (opts.others === false) return { ...at, dirty, unpushed };
-  const o = await otherTips(git, dir, at.head, branch);
-  if ('error' in o) return { ...at, dirty, unpushed, error: o.error };
-  return { ...at, dirty, unpushed, ...(o.tips.length ? { others: o.tips } : {}), ...(o.leftOut ? { othersLeftOut: o.leftOut } : {}) };
+  // w7160 (Low 1): a game sandbox's repository is reused worker after worker, so there only what moved since this worker
+  // was placed counts as its own. The anchor is the daemon's placement record alone. The w7163 review (P2): not the switch
+  // onto the branch HEAD is on now, which left a worker's own stash from before its second switch_branch out. The w7172
+  // review (P2): no reflog switch at all, since an earlier worker's switch onto the branch HEAD still stands on reached
+  // back weeks and claimed that worker's stashes. With no placement record, nothing tells them apart and all count.
+  const since = opts.placedAt;
+  const o = await otherTips(git, dir, at.head, branch, since);
+  // w7160 (Low 3): a failed read of the other branches is noted for them only; HEAD's own work is still saved.
+  if ('error' in o) return { ...at, dirty, unpushed, othersError: o.error };
+  return { ...at, dirty, unpushed, ...(o.tips.length ? { others: o.tips } : {}), ...(o.leftOut ? { othersLeftOut: o.leftOut } : {}), ...(o.earlier ? { othersEarlier: o.earlier } : {}) };
 }
 
 const safeName = (s: string) => s.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '') || 'x';
@@ -658,6 +698,107 @@ async function copyChecked(from: string, to: string, oid: string): Promise<boole
   }
 }
 
+/**
+ * The target for checkout `dir` in sandbox `sb` (its own folder, or a clone inside it). w7160 (the tenth review of PR #1673,
+ * Low 1): a game sandbox's own repository keeps earlier workers' branches and stashes (switch_branch never deletes a branch,
+ * keepInStore copies it), so there only what moved since this worker was placed (`placedAt`, unix seconds) counts; a light
+ * folder, and a clone inside a sandbox, are this worker's alone.
+ */
+export function sandboxTarget(sb: { id: string; path: string; kind?: string }, dir: string, placedAt?: number): RescueTarget {
+  const own = dir === sb.path;
+  return { dir, label: own ? `sandbox ${sb.id}` : `${sb.id}/${path.relative(sb.path, dir).split(path.sep).join('/')}`, ...(own && sb.kind !== 'light' && placedAt !== undefined ? { placedAt } : {}) };
+}
+
+/** w7160 (the w7163 review, P2): the daemon's record of when each session was first placed in each sandbox. */
+export const PLACEMENTS_FILE = 'move-rescue-placements.json';
+/** A placement record older than this is dropped at the next write (a worker placed that long ago has long moved). */
+export const PLACEMENT_KEEP_MS = 30 * 24 * 3600_000;
+/** session -> sandbox -> unix seconds of the first time it was seen there. */
+type Placements = Record<string, Record<string, number>>;
+
+function readPlacements(file: string): Placements {
+  let v: unknown;
+  try {
+    v = JSON.parse(fs.readFileSync(file, 'utf8')) as unknown;
+  } catch {
+    return {};
+  }
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return {};
+  const all: Placements = {};
+  for (const [session, rec] of Object.entries(v as Record<string, unknown>)) {
+    if (!rec || typeof rec !== 'object' || Array.isArray(rec)) continue;
+    const r = rec as Record<string, unknown>;
+    // The first form of this file (one record per session, { sandbox, at }) reads as that one sandbox.
+    if (typeof r.sandbox === 'string' && typeof r.at === 'number') {
+      all[session] = { [r.sandbox]: r.at };
+      continue;
+    }
+    const by: Record<string, number> = {};
+    for (const [sb, at] of Object.entries(r)) if (typeof at === 'number' && Number.isFinite(at)) by[sb] = at;
+    all[session] = by;
+  }
+  return all;
+}
+
+/** Placements whose write failed, by "session\nsandbox": their first time, for the next try (this daemon's life only). */
+const unsaved = new Map<string, number>();
+
+/** A short wait without a timer (the daemon's send path is synchronous here). */
+const pause = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
+/**
+ * Note that `session` runs in `sandbox` now (every turn's start): the first time it is seen in each sandbox is kept, so a
+ * resume in another sandbox and back keeps the first (the w7165 review, P2). Answers whether the file changed. A write
+ * that fails is only a late anchor later, so it never stops a turn; on Windows a rename over a file another process holds
+ * open (a virus scanner) is retried a few times, and the temp file is removed when it still fails (the w7165 review, P3).
+ */
+export function notePlacement(appDir: string, session: string, sandbox: string | undefined, now = Date.now()): boolean {
+  if (!sandbox) return false;
+  const file = path.join(appDir, PLACEMENTS_FILE);
+  const all = readPlacements(file);
+  if (typeof all[session]?.[sandbox] === 'number') {
+    unsaved.delete(`${session}\n${sandbox}`);
+    return false;
+  }
+  // A write that failed keeps its first time here, so the next turn's write is not a late record (the w7172 review, P3).
+  const key = `${session}\n${sandbox}`;
+  const first = unsaved.get(key) ?? Math.floor(now / 1000);
+  all[session] = { ...all[session], [sandbox]: first };
+  for (const [s, by] of Object.entries(all)) {
+    for (const [sb, at] of Object.entries(by)) if (now - at * 1000 > PLACEMENT_KEEP_MS) delete by[sb];
+    if (!Object.keys(by).length) delete all[s];
+  }
+  const tmp = `${file}.${process.pid}.tmp`;
+  try {
+    fs.mkdirSync(appDir, { recursive: true });
+    fs.writeFileSync(tmp, JSON.stringify(all));
+    for (let i = 0; ; i++) {
+      try {
+        fs.renameSync(tmp, file);
+        unsaved.delete(key);
+        return true;
+      } catch (e) {
+        const code = (e as NodeJS.ErrnoException).code;
+        if (i >= 4 || (code !== 'EPERM' && code !== 'EBUSY' && code !== 'EACCES')) throw e;
+        pause(50);
+      }
+    }
+  } catch {
+    unsaved.set(key, first);
+    try {
+      fs.unlinkSync(tmp);
+    } catch {
+      // already gone
+    }
+    return false;
+  }
+}
+
+/** When `session` was first placed in `sandbox` (unix seconds), or undefined when the daemon has no record of it. */
+export function placedAt(appDir: string, session: string, sandbox: string): number | undefined {
+  return readPlacements(path.join(appDir, PLACEMENTS_FILE))[session]?.[sandbox];
+}
+
 /** Read one checkout and, with `save`, keep its work on a rescue branch (pushed, else as a published bundle). */
 export async function rescueCheckout(d: MoveRescueDeps, t: RescueTarget): Promise<MoveRescueCheckout> {
   const pin = pinCheckout(t, d.objectStores);
@@ -665,8 +806,8 @@ export async function rescueCheckout(d: MoveRescueDeps, t: RescueTarget): Promis
   if ('error' in pin) return { label: t.label, dirty: 0, unpushed: 0, error: pin.error.replace(/^not pinned: /, 'not read: ') };
   // Every call in the checkout is pinned to its own git folder and work tree (S-1).
   const dp: MoveRescueDeps = { ...d, git: (args, cwd, env) => d.git([...pinnedConfig(), ...args], cwd, { ...env, ...pin.env }) };
-  const s = await surveyCheckout(dp.git, t.dir, { others: !t.commonDir });
-  const base: MoveRescueCheckout = { label: t.label, ...(s.branch ? { branch: s.branch } : {}), ...(s.head ? { head: s.head } : {}), dirty: s.dirty, unpushed: s.unpushed, ...(s.others ? { others: s.others } : {}), ...(s.othersLeftOut ? { othersLeftOut: s.othersLeftOut } : {}), ...(s.error ? { error: s.error } : {}) };
+  const s = await surveyCheckout(dp.git, t.dir, { others: !t.commonDir, ...(t.placedAt !== undefined ? { placedAt: t.placedAt } : {}) });
+  const base: MoveRescueCheckout = { label: t.label, ...(s.branch ? { branch: s.branch } : {}), ...(s.head ? { head: s.head } : {}), dirty: s.dirty, unpushed: s.unpushed, ...(s.others ? { others: s.others } : {}), ...(s.othersLeftOut ? { othersLeftOut: s.othersLeftOut } : {}), ...(s.othersEarlier ? { othersEarlier: s.othersEarlier } : {}), ...(s.othersError ? { othersError: s.othersError } : {}), ...(s.error ? { error: s.error } : {}) };
   if (s.error || !s.head || (!s.dirty && !s.unpushed && !s.others?.length) || !d.save) return base;
   // The second review, L4: a checkout another worker took during the rescue is left to it.
   const taken = d.stillOurs?.(t);
@@ -758,16 +899,20 @@ export async function rescueCheckout(d: MoveRescueDeps, t: RescueTarget): Promis
     // The ninth review, L-2: the bundle's size is checked first. A bundle kept on this computer keeps its LFS objects beside
     // it rather than publishing them, where nobody could use them without the bundle.
     const size = fs.statSync(file).size;
-    const over = !!d.maxBytes && size > d.maxBytes;
-    if (over) out.rescue!.error += `; its bundle (${Math.round(size / 1024 / 1024)} MB) is over the portal's attachment limit${keepBundle(d, file)}`;
-    const lfsFiles = await lfsArchive(d, path.join(lfs, 'objects'), path.join(d.scratch, `${safeName(ref)}.lfs.tar.gz`), over);
-    if (lfsFiles) out.rescue!.lfs = lfsFiles;
-    if (over) return out;
-    try {
-      out.rescue!.bundle = await d.publish(file, `${safeName(ref)}.bundle`);
-    } catch (e) {
-      out.rescue!.error += `; publishing its bundle failed: ${short((e as Error).message)}${keepBundle(d, file)}`;
+    let kept = !!d.maxBytes && size > d.maxBytes;
+    if (kept) out.rescue!.error += `; its bundle (${Math.round(size / 1024 / 1024)} MB) is over the portal's attachment limit${keepBundle(d, file)}`;
+    else {
+      // w7160 (Low 2): the bundle is published first, and its LFS archive only once the bundle is an attachment: a bundle whose
+      // publish failed is kept on this computer, and its LFS objects stay beside it.
+      try {
+        out.rescue!.bundle = await d.publish(file, `${safeName(ref)}.bundle`);
+      } catch (e) {
+        out.rescue!.error += `; publishing its bundle failed: ${short((e as Error).message)}${keepBundle(d, file)}`;
+        kept = true;
+      }
     }
+    const lfsFiles = await lfsArchive(d, path.join(lfs, 'objects'), path.join(d.scratch, `${safeName(ref)}.lfs.tar.gz`), kept);
+    if (lfsFiles) out.rescue!.lfs = lfsFiles;
     return out;
   } catch (e) {
     return { ...base, error: short((e as Error).message) };
@@ -780,7 +925,7 @@ export async function rescueCheckout(d: MoveRescueDeps, t: RescueTarget): Promis
  * unpack into .git/lfs/objects, and publish it; one over the portal's limit, or whose publish failed, is kept as a bundle is.
  * Answers undefined when there are none.
  */
-async function lfsArchive(d: MoveRescueDeps, objects: string, file: string, keepOnly = false): Promise<{ files: number; bytes: number; attachment?: string; error?: string } | undefined> {
+export async function lfsArchive(d: MoveRescueDeps, objects: string, file: string, keepOnly = false): Promise<{ files: number; bytes: number; attachment?: string; error?: string } | undefined> {
   if (!fs.existsSync(objects)) return undefined;
   const { files, skipped, stopped } = await tempFiles(objects, { files: 100_000, fileBytes: Number.MAX_SAFE_INTEGER, totalBytes: Number.MAX_SAFE_INTEGER });
   const objs = files.filter((f) => /^[0-9a-f]{2}\/[0-9a-f]{2}\/[0-9a-f]{64}$/.test(f.rel));
@@ -789,20 +934,22 @@ async function lfsArchive(d: MoveRescueDeps, objects: string, file: string, keep
   const r: { files: number; bytes: number; attachment?: string; error?: string } = { files: objs.length, bytes };
   try {
     const packed = await packTar(objects, objs, file);
-    if (packed.packed < objs.length || skipped || stopped) r.error = `only ${packed.packed} of its LFS objects could be packed`;
+    // w7160 (the tenth review's Info): a partial pack's note is kept beside a later one, not overwritten by it.
+    const note = (m: string) => (r.error = r.error ? `${r.error}; ${m}` : m);
+    if (packed.packed < objs.length || skipped || stopped) note(`only ${packed.packed} of its LFS objects could be packed`);
     const size = fs.statSync(file).size;
     if (keepOnly) {
-      r.error = `its LFS objects stay with the bundle${keepBundle(d, file)}`;
+      note(`its LFS objects stay with the bundle${keepBundle(d, file)}`);
       return r;
     }
     if (d.maxBytes && size > d.maxBytes) {
-      r.error = `its LFS objects (${Math.round(size / 1024 / 1024)} MB) are over the portal's attachment limit${keepBundle(d, file)}`;
+      note(`its LFS objects (${Math.round(size / 1024 / 1024)} MB) are over the portal's attachment limit${keepBundle(d, file)}`);
       return r;
     }
     try {
       r.attachment = await d.publish(file, path.basename(file));
     } catch (e) {
-      r.error = `publishing its LFS objects failed: ${short((e as Error).message)}${keepBundle(d, file)}`;
+      note(`publishing its LFS objects failed: ${short((e as Error).message)}${keepBundle(d, file)}`);
     }
   } catch (e) {
     r.error = `its LFS objects could not be packed: ${short((e as Error).message)}`;

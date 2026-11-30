@@ -122,7 +122,7 @@ import { LeftoverReaper, answerProcsAsk, installLeftoversShim, readEnvs, readLea
 import { POLL_MS as PROCS_POLL_MS, ProcsBroker, procsMailbox } from './procsBroker.ts';
 import { installPrShim } from './prFlow.ts';
 import { FFU_SLOTS_DEFAULT_MAX, installFfuSlotShim, readFfuSlotsReport, readSlotState, runFfuSlotSweep, slotCheckout, slotsBase } from './ffuSlots.ts';
-import { clonesIn, githubRepoOf, removeScratch, RESCUE_BUDGET_MS, RESCUE_KEPT, RESCUE_SCRATCH, rescueTimeouts, runMoveRescue, MOVE_RESCUE_HELLO, sweepScratch, type RescueTarget } from './moveRescue.ts';
+import { clonesIn, githubRepoOf, removeScratch, RESCUE_BUDGET_MS, RESCUE_KEPT, RESCUE_SCRATCH, rescueTimeouts, runMoveRescue, MOVE_RESCUE_HELLO, sandboxTarget, sweepScratch, notePlacement, placedAt, type RescueTarget } from './moveRescue.ts';
 import type { MoveRescueReport } from '../server/moveRescue.ts';
 import { FfuSlotAutoSweep } from './ffuSlotAutoSweep.ts';
 import { agentNodePathDir, shimNode } from '../server/agentNode.ts';
@@ -2155,7 +2155,7 @@ export class Daemon {
     const others = sb ? this.placedIn(sb.id).filter((s) => s !== msg.session) : [];
     if (sb && others.length) notes.push(`sandbox ${sb.id} was not read: worker ${others.join(', ')} holds it now`);
     else if (sb && msg.branch && sb.kind !== 'light' && sb.branch && sb.branch !== msg.branch) notes.push(`sandbox ${sb.id} was not read: it is on ${sb.branch} now, not ${msg.branch}`);
-    else if (sb?.path) for (const dir of await clonesIn(sb.path, 2)) targets.push({ dir, label: dir === sb.path ? `sandbox ${sb.id}` : `${sb.id}/${path.relative(sb.path, dir).split(path.sep).join('/')}` });
+    else if (sb?.path) for (const dir of await clonesIn(sb.path, 2)) targets.push(sandboxTarget(sb, dir, placedAt(appDirOfConfig(this.cfg), msg.session, sb.id)));
     const temp = this.sessionTemps(msg.session).find((d) => fs.existsSync(d));
     // The third review, H2: in the daemon's own folder, never the worker's temp folder, where a planted symlink at the
     // archive's name made the daemon overwrite the file it named. Removed once the rescue ends (what it held is published).
@@ -6557,6 +6557,8 @@ export class Daemon {
             }
             const e = this.entry(msg.info, msg.lastSeq);
             e.spec = msg.spec;
+            // w7160 (the w7163 review, P2): when this worker was first placed in its sandbox, the move rescue's anchor.
+            notePlacement(appDirOfConfig(this.cfg), id, msg.spec.sandbox);
             // The vault's secrets for this run (docs/vault.md): this daemon's log redacts them by value too.
             // Whatever they are called (w1688): the spec's secretEnv names what the vault gave, SECRET_ENV the rest.
             this.learnSecrets(msg.spec.env, msg.spec.secretEnv);

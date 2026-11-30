@@ -1,94 +1,13 @@
+// w6998's move rescue tests (machine/moveRescue.ts), part: the third to the sixth reviews: remotes, links, hooks and the git folder. Split in three by w7160 so each file stays well under
+// the Windows job's per-file cap; their shared helpers are in moveRescueTestKit.ts.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { pathToFileURL } from 'node:url';
 import os from 'node:os';
 import path from 'node:path';
-import { gitSpawnSync } from '../server/safeGit.ts';
 import zlib from 'node:zlib';
-import { createHash, randomBytes } from 'node:crypto';
-import { BUNDLE_MAX_EXCLUDES, bundleBase, githubRepoOf, leadsElsewhere, clonesIn, MOVE_RESCUE_HELLO, packTar, pinnedConfig, REMOTE_GUARD, remoteFor, removeScratch, rescueTimeouts, runMoveRescue, SCRATCH_SWEEP_AGE_MS, sweepScratch, tempFiles, RESCUE_SCRATCH, type MoveRescueDeps } from './moveRescue.ts';
-
-const ID = ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', '-c', 'init.defaultBranch=main'];
-
-function git(cwd: string, ...args: string[]): string {
-  const r = gitSpawnSync([...ID, ...args], { cwd, encoding: 'utf8' });
-  if (r.status !== 0) throw new Error(`git ${args.join(' ')}: ${r.stderr}`);
-  return r.stdout.trim();
-}
-
-const runGit: MoveRescueDeps['git'] = async (args, cwd, env) => {
-  const r = gitSpawnSync([...ID, ...args], { cwd, encoding: 'utf8', env: { ...process.env, ...env } });
-  return { code: r.status ?? 1, out: r.stdout ?? '', err: r.stderr ?? '' };
-};
-
-/** A folder link: a junction on Windows (which a worker there may make), a symlink elsewhere. */
-function dirLink(target: string, at: string): void {
-  fs.symlinkSync(target, at, process.platform === 'win32' ? 'junction' : 'dir');
-}
-
-/** A file symlink, or false where the OS refuses this process one (Windows without the privilege or developer mode). */
-function fileLink(target: string, at: string): boolean {
-  try {
-    fs.symlinkSync(target, at, 'file');
-    return true;
-  } catch (e) {
-    if (process.platform === 'win32' && (e as NodeJS.ErrnoException).code === 'EPERM') return false;
-    throw e;
-  }
-}
-
-/** A bare origin and a clone of it with one pushed commit on `work`. */
-function setup(): { root: string; origin: string; clone: string } {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'w6998-'));
-  const origin = path.join(root, 'origin.git');
-  const clone = path.join(root, 'clone');
-  fs.mkdirSync(origin);
-  git(origin, 'init', '--bare', '-q');
-  git(root, 'clone', '-q', origin, clone);
-  git(clone, 'checkout', '-q', '-b', 'work');
-  fs.writeFileSync(path.join(clone, 'a.txt'), 'one\n');
-  fs.writeFileSync(path.join(clone, '.gitignore'), 'ignored.log\n');
-  git(clone, 'add', '-A');
-  git(clone, 'commit', '-q', '-m', 'one');
-  git(clone, 'push', '-q', 'origin', 'work');
-  return { root, origin, clone };
-}
-
-function deps(root: string, over: Partial<MoveRescueDeps> = {}): MoveRescueDeps & { published: string[] } {
-  const published: string[] = [];
-  return {
-    session: 'abcdef1234567890',
-    request: 'w9999',
-    save: true,
-    targets: [],
-    scratch: path.join(root, 'scratch'),
-    git: runGit,
-    // Their origins are folders; the third review H1 test turns this off.
-    localOrigin: true,
-    publish: async (file) => {
-      assert.ok(fs.existsSync(file), `published file ${file} exists`);
-      published.push(file);
-      return `att_${String(published.length).padStart(12, '0')}`;
-    },
-    published,
-    ...over,
-  };
-}
-
-
-// w7156: the move rescue tests are in three files, so none sets its Windows CI shard's time alone (the one file took 180 s
-// there): machine/moveRescue.test.ts, machine/moveRescueRemotes.test.ts (the third to fifth reviews' remotes and links) and machine/moveRescueCheckouts.test.ts (the sixth review on: checkouts, LFS, other tips).
-
-/** A bare repository the worker made, with a pre-receive hook that writes what it saw to `ran`. */
-function plantedOrigin(root: string, ran: string): string {
-  const bare = path.join(root, 'mine.git');
-  fs.mkdirSync(bare);
-  git(bare, 'init', '--bare', '-q');
-  fs.writeFileSync(path.join(bare, 'hooks', 'pre-receive'), `#!/bin/sh\necho "ran token=$GH_TOKEN" >> '${ran}'\nexit 0\n`);
-  fs.chmodSync(path.join(bare, 'hooks', 'pre-receive'), 0o755);
-  return bare;
-}
+import { BUNDLE_MAX_EXCLUDES, bundleBase, githubRepoOf, leadsElsewhere, MOVE_RESCUE_HELLO, packTar, pinnedConfig, REMOTE_GUARD, remoteFor, rescueTimeouts, runMoveRescue, tempFiles, type MoveRescueDeps } from './moveRescue.ts';
+import { git, runGit, dirLink, fileLink, setup, deps, plantedOrigin } from './moveRescueTestKit.ts';
 
 test('w6998, the third review H1: an origin or pushurl the worker pointed at a repository of its own is not pushed to, and its hooks never run', async () => {
   for (const how of ['url', 'pushurl'] as const) {
@@ -358,5 +277,166 @@ test('w6998, the fifth review L-D: only an origin GitHub says is private is push
   const c = (await runMoveRescue(d)).checkouts[0]!;
   assert.equal(c.rescue?.pushed, false);
   assert.deepEqual(pushes, []);
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('w6998, the sixth review of PR #1673, S-1: a checkout\'s own core.worktree does not point the rescue at another folder', async () => {
+  const { root, origin, clone } = setup();
+  const outside = path.join(root, 'daemon-secrets');
+  fs.mkdirSync(outside);
+  fs.writeFileSync(path.join(outside, 'token.json'), 'FAKE-SECRET-w6998\n');
+  git(clone, 'config', 'core.worktree', outside);
+  fs.writeFileSync(path.join(clone, 'a.txt'), 'two\n');
+  for (const over of [{}, { localOrigin: false, originPrivate: async () => false }] as Partial<MoveRescueDeps>[]) {
+    const d = deps(root, { targets: [{ dir: clone, label: 'sandbox agent4' }], ...over, scratch: path.join(root, `scratch-${Object.keys(over).length}`) });
+    const c = (await runMoveRescue(d)).checkouts[0]!;
+    assert.equal(c.dirty, 1, 'only the checkout\'s own a.txt');
+    const sha = c.rescue!.sha;
+    const from = c.rescue?.pushed ? origin : (() => {
+      const fresh = path.join(root, 'fresh');
+      git(root, 'init', '-q', fresh);
+      git(fresh, 'fetch', '-q', d.published[0]!, `${c.rescue!.ref}:got`);
+      return fresh;
+    })();
+    const files = git(from, 'ls-tree', '-r', '--name-only', sha).split('\n');
+    assert.deepEqual(files.sort(), ['.gitignore', 'a.txt']);
+    assert.equal(git(from, 'show', `${sha}:a.txt`), 'two');
+  }
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('w6998, the sixth review of PR #1673, S-1: a .git file naming another repository is not read, and that repository gets nothing', async () => {
+  const { root, clone: victim } = setup();
+  fs.writeFileSync(path.join(victim, 'b.txt'), 'victim\n');
+  git(victim, 'add', 'b.txt');
+  git(victim, 'commit', '-q', '-m', 'victim only');
+  const evil = path.join(root, 'evil');
+  fs.mkdirSync(evil);
+  fs.writeFileSync(path.join(evil, '.git'), `gitdir: ${path.join(victim, '.git')}\n`);
+  fs.writeFileSync(path.join(evil, 'x.txt'), 'x\n');
+  const evil2 = path.join(root, 'evil2');
+  fs.mkdirSync(evil2);
+  dirLink(path.join(victim, '.git'), path.join(evil2, '.git'));
+  fs.writeFileSync(path.join(evil2, 'x.txt'), 'x\n');
+  const refs = git(victim, 'for-each-ref');
+  const objs = git(victim, 'count-objects', '-v');
+  // Not even with a commonDir: the victim's .git is no worktree of it.
+  for (const t of [{ dir: evil, label: 'sandbox evil' }, { dir: evil, label: 'ffu slot3', slot: 'slot3', commonDir: path.join(victim, '.git') }, { dir: evil2, label: 'sandbox evil2' }]) {
+    const d = deps(root, { targets: [t] });
+    const c = (await runMoveRescue(d)).checkouts[0]!;
+    assert.match(c.error ?? '', /^not read: /, t.label);
+    assert.equal(c.rescue, undefined);
+    assert.deepEqual(d.published, []);
+  }
+  assert.equal(git(victim, 'for-each-ref'), refs);
+  assert.equal(git(victim, 'count-objects', '-v'), objs);
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('w6998, the sixth review of PR #1673, S-1: an ffu slot\'s worktree of its shared clone is read; one of another clone is not', async () => {
+  const { root, origin } = setup();
+  const shared = path.join(root, 'repo');
+  git(root, 'clone', '--bare', '-q', origin, shared);
+  const wt = path.join(root, 'slot3', 'ffu');
+  git(shared, 'worktree', 'add', '-q', '--detach', wt, 'work');
+  fs.writeFileSync(path.join(wt, 'a.txt'), 'slot\n');
+  const other = path.join(root, 'other.git');
+  git(root, 'clone', '--bare', '-q', origin, other);
+  const bad = deps(root, { targets: [{ dir: wt, label: 'ffu slot3', slot: 'slot3', commonDir: other }] });
+  assert.match((await runMoveRescue(bad)).checkouts[0]!.error ?? '', /^not read: its \.git file names .*not a worktree of/);
+  const none = deps(root, { targets: [{ dir: wt, label: 'ffu slot3', slot: 'slot3' }] });
+  assert.match((await runMoveRescue(none)).checkouts[0]!.error ?? '', /^not read: .*no repository it should be a worktree of was named/);
+  const d = deps(root, { targets: [{ dir: wt, label: 'ffu slot3', slot: 'slot3', commonDir: shared }] });
+  const c = (await runMoveRescue(d)).checkouts[0]!;
+  assert.equal(c.error, undefined);
+  assert.equal(c.rescue?.pushed, true);
+  assert.match(c.rescue!.ref, /^rescue\/ffu-slot\/slot3-abcdef12-/);
+  assert.equal(git(origin, 'show', `${c.rescue!.ref}:a.txt`), 'slot');
+  // Nothing written in the shared clone either (S-2).
+  assert.equal(git(shared, 'for-each-ref', 'refs/heads/rescue'), '');
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('w6998, the sixth review of PR #1673, S-1: alternates other than the main clone\'s, and linked object folders, are refused', async () => {
+  const { root, clone } = setup();
+  const { root: root2, clone: store } = setup();
+  fs.writeFileSync(path.join(clone, 'a.txt'), 'two\n');
+  fs.writeFileSync(path.join(clone, '.git', 'objects', 'info', 'alternates'), `${path.join(store, '.git', 'objects').replace(/\\/g, '/')}\n`);
+  const refused = deps(root, { targets: [{ dir: clone, label: 'sandbox slot2' }] });
+  assert.match((await runMoveRescue(refused)).checkouts[0]!.error ?? '', /^not read: it borrows objects from .*not from this machine's main clone/);
+  const allowed = deps(root, { targets: [{ dir: clone, label: 'sandbox slot2' }], objectStores: [path.join(store, '.git', 'objects')], scratch: path.join(root, 'scratch2') });
+  const c = (await runMoveRescue(allowed)).checkouts[0]!;
+  assert.equal(c.error, undefined);
+  assert.equal(c.rescue?.pushed, true);
+  fs.rmSync(path.join(clone, '.git', 'objects', 'info', 'alternates'));
+  // A loose-object folder linked to another repository's.
+  const name = fs.readdirSync(path.join(store, '.git', 'objects')).find((n) => /^[0-9a-f]{2}$/.test(n))!;
+  fs.rmSync(path.join(clone, '.git', 'objects', name), { recursive: true, force: true });
+  dirLink(path.join(store, '.git', 'objects', name), path.join(clone, '.git', 'objects', name));
+  const linked = deps(root, { targets: [{ dir: clone, label: 'sandbox slot2' }], scratch: path.join(root, 'scratch3') });
+  assert.match((await runMoveRescue(linked)).checkouts[0]!.error ?? '', new RegExp(`^not read: its objects/${name} is a link`));
+  fs.rmSync(root, { recursive: true, force: true });
+  fs.rmSync(root2, { recursive: true, force: true });
+});
+
+test('w6998, the sixth review of PR #1673, S-2: nothing is written in the checkout\'s git folder, even through a planted link', async () => {
+  const { root, clone } = setup();
+  fs.writeFileSync(path.join(clone, 'b.txt'), 'b\n');
+  git(clone, 'add', 'b.txt');
+  git(clone, 'commit', '-q', '-m', 'local only');
+  fs.writeFileSync(path.join(clone, 'c.txt'), 'uncommitted\n');
+  git(clone, 'remote', 'set-url', 'origin', path.join(root, 'missing.git'));
+  const elsewhere = path.join(root, 'elsewhere');
+  fs.mkdirSync(elsewhere);
+  fs.mkdirSync(path.join(clone, '.git', 'logs', 'refs', 'heads'), { recursive: true });
+  dirLink(elsewhere, path.join(clone, '.git', 'logs', 'refs', 'heads', 'rescue'));
+  const objs = git(clone, 'count-objects', '-v');
+  const refs = git(clone, 'for-each-ref');
+  const d = deps(root, { targets: [{ dir: clone, label: 'sandbox agent4' }] });
+  const c = (await runMoveRescue(d)).checkouts[0]!;
+  assert.equal(c.rescue?.pushed, false);
+  assert.equal(c.rescue?.bundle, 'att_000000000001');
+  assert.deepEqual(fs.readdirSync(elsewhere), [], 'no reflog through the link');
+  assert.equal(git(clone, 'for-each-ref'), refs, 'no rescue ref in the checkout');
+  assert.equal(git(clone, 'count-objects', '-v'), objs, 'no object written in the checkout');
+  // The bundle still carries the commit and the uncommitted file.
+  const fresh = path.join(root, 'fresh');
+  git(root, 'clone', '-q', path.join(root, 'origin.git'), fresh);
+  git(fresh, 'fetch', '-q', d.published[0]!, `${c.rescue!.ref}:got`);
+  assert.equal(git(fresh, 'show', 'got:c.txt'), 'uncommitted');
+  assert.equal(git(fresh, 'show', 'got~1:b.txt'), 'b');
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('w6998, the sixth review of PR #1673, S-2: a bundle over the portal\'s limit is kept in the daemon\'s folder and named', async () => {
+  const { root, clone } = setup();
+  fs.writeFileSync(path.join(clone, 'a.txt'), 'two\n');
+  git(clone, 'remote', 'set-url', 'origin', path.join(root, 'missing.git'));
+  const keep = path.join(root, 'kept');
+  const d = deps(root, { targets: [{ dir: clone, label: 'sandbox agent4' }], maxBytes: 1, keep });
+  const c = (await runMoveRescue(d)).checkouts[0]!;
+  assert.equal(c.rescue?.bundle, undefined);
+  assert.match(c.rescue?.error ?? '', /over the portal's attachment limit, so it is kept on this computer only, at /);
+  const kept = fs.readdirSync(keep);
+  assert.equal(kept.length, 1);
+  assert.ok(c.rescue!.error!.includes(path.join(keep, kept[0]!)));
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('w6998, the sixth review of PR #1673, S-3: the private lookup ends with the rescue\'s time', async () => {
+  const { root, clone } = setup();
+  fs.writeFileSync(path.join(clone, 'a.txt'), 'two\n');
+  git(clone, 'remote', 'set-url', 'origin', 'https://github.com/Final-Factory/ff-factory.git');
+  const asked: number[] = [];
+  const d = deps(root, {
+    targets: [{ dir: clone, label: 'sandbox agent4' }],
+    localOrigin: false,
+    deadline: Date.now() + 8000,
+    originPrivate: async (_url, ms) => (asked.push(ms), false),
+    git: async (args, cwd, env) => (args.includes('ls-remote') ? { code: 1, out: '', err: '' } : runGit(args, cwd, env)),
+  });
+  await runMoveRescue(d);
+  assert.equal(asked.length, 1);
+  assert.ok(asked[0]! <= 8000 && asked[0]! > 1000, String(asked[0]));
   fs.rmSync(root, { recursive: true, force: true });
 });

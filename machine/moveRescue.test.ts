@@ -1,3 +1,5 @@
+// w6998's move rescue tests (machine/moveRescue.ts), part: the first stage and the w7016, second and third reviews' first findings. Split in three by w7160 so each file stays well under
+// the Windows job's per-file cap; their shared helpers are in moveRescueTestKit.ts.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -5,80 +7,10 @@ import { pathToFileURL } from 'node:url';
 import os from 'node:os';
 import path from 'node:path';
 import { gitSpawnSync } from '../server/safeGit.ts';
-import zlib from 'node:zlib';
-import { createHash, randomBytes } from 'node:crypto';
-import { BUNDLE_MAX_EXCLUDES, bundleBase, githubRepoOf, leadsElsewhere, clonesIn, MOVE_RESCUE_HELLO, packTar, pinnedConfig, REMOTE_GUARD, remoteFor, removeScratch, rescueTimeouts, runMoveRescue, SCRATCH_SWEEP_AGE_MS, sweepScratch, tempFiles, RESCUE_SCRATCH, type MoveRescueDeps } from './moveRescue.ts';
+import { randomBytes } from 'node:crypto';
+import { BUNDLE_MAX_EXCLUDES, clonesIn, packTar, runMoveRescue, tempFiles, RESCUE_SCRATCH, type MoveRescueDeps } from './moveRescue.ts';
+import { git, runGit, setup, deps } from './moveRescueTestKit.ts';
 
-const ID = ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', '-c', 'init.defaultBranch=main'];
-
-function git(cwd: string, ...args: string[]): string {
-  const r = gitSpawnSync([...ID, ...args], { cwd, encoding: 'utf8' });
-  if (r.status !== 0) throw new Error(`git ${args.join(' ')}: ${r.stderr}`);
-  return r.stdout.trim();
-}
-
-const runGit: MoveRescueDeps['git'] = async (args, cwd, env) => {
-  const r = gitSpawnSync([...ID, ...args], { cwd, encoding: 'utf8', env: { ...process.env, ...env } });
-  return { code: r.status ?? 1, out: r.stdout ?? '', err: r.stderr ?? '' };
-};
-
-/** A folder link: a junction on Windows (which a worker there may make), a symlink elsewhere. */
-function dirLink(target: string, at: string): void {
-  fs.symlinkSync(target, at, process.platform === 'win32' ? 'junction' : 'dir');
-}
-
-/** A file symlink, or false where the OS refuses this process one (Windows without the privilege or developer mode). */
-function fileLink(target: string, at: string): boolean {
-  try {
-    fs.symlinkSync(target, at, 'file');
-    return true;
-  } catch (e) {
-    if (process.platform === 'win32' && (e as NodeJS.ErrnoException).code === 'EPERM') return false;
-    throw e;
-  }
-}
-
-/** A bare origin and a clone of it with one pushed commit on `work`. */
-function setup(): { root: string; origin: string; clone: string } {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'w6998-'));
-  const origin = path.join(root, 'origin.git');
-  const clone = path.join(root, 'clone');
-  fs.mkdirSync(origin);
-  git(origin, 'init', '--bare', '-q');
-  git(root, 'clone', '-q', origin, clone);
-  git(clone, 'checkout', '-q', '-b', 'work');
-  fs.writeFileSync(path.join(clone, 'a.txt'), 'one\n');
-  fs.writeFileSync(path.join(clone, '.gitignore'), 'ignored.log\n');
-  git(clone, 'add', '-A');
-  git(clone, 'commit', '-q', '-m', 'one');
-  git(clone, 'push', '-q', 'origin', 'work');
-  return { root, origin, clone };
-}
-
-function deps(root: string, over: Partial<MoveRescueDeps> = {}): MoveRescueDeps & { published: string[] } {
-  const published: string[] = [];
-  return {
-    session: 'abcdef1234567890',
-    request: 'w9999',
-    save: true,
-    targets: [],
-    scratch: path.join(root, 'scratch'),
-    git: runGit,
-    // Their origins are folders; the third review H1 test turns this off.
-    localOrigin: true,
-    publish: async (file) => {
-      assert.ok(fs.existsSync(file), `published file ${file} exists`);
-      published.push(file);
-      return `att_${String(published.length).padStart(12, '0')}`;
-    },
-    published,
-    ...over,
-  };
-}
-
-
-// w7156: the move rescue tests are in three files, so none sets its Windows CI shard's time alone (the one file took 180 s
-// there): machine/moveRescue.test.ts, machine/moveRescueRemotes.test.ts (the third to fifth reviews' remotes and links) and machine/moveRescueCheckouts.test.ts (the sixth review on: checkouts, LFS, other tips).
 test('w6998: at "on" a dirty checkout is saved on a pushed rescue branch, its worktree, index and HEAD untouched', async () => {
   const { root, origin, clone } = setup();
   fs.writeFileSync(path.join(clone, 'a.txt'), 'two\n');
@@ -436,3 +368,5 @@ test('w6998, the second review L4: a checkout another worker took during the res
   assert.equal(git(origin, 'for-each-ref'), before);
   fs.rmSync(root, { recursive: true, force: true });
 });
+
+/** A bare repository the worker made, with a pre-receive hook that writes what it saw to `ran`. */

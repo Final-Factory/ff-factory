@@ -78,6 +78,10 @@ export interface MoveRescueCheckout {
   others?: { name: string; sha: string }[];
   /** How many more there were than the rescue takes (machine/moveRescue.ts MAX_OTHER_TIPS). */
   othersLeftOut?: number;
+  /** w7160: branches and stashes origin lacks that are an earlier worker's (a game sandbox's, from before this one was placed there). */
+  othersEarlier?: number;
+  /** w7160: why its other branches and stashes were not read; HEAD's own work is still saved. */
+  othersError?: string;
   rescue?: {
     ref: string;
     sha: string;
@@ -127,7 +131,7 @@ const mb = (n: number) => (n >= 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(1)} M
 
 /** Whether the report found anything the new worker lacks. */
 export function rescueFoundWork(r: MoveRescueReport): boolean {
-  return r.checkouts.some((c) => c.dirty || c.unpushed || c.others?.length || c.rescue || c.error) || !!r.temp?.files || !!r.slotRescues?.length || !!r.notes?.length;
+  return r.checkouts.some((c) => c.dirty || c.unpushed || c.others?.length || c.rescue || c.error || c.othersError) || !!r.temp?.files || !!r.slotRescues?.length || !!r.notes?.length;
 }
 
 /**
@@ -138,20 +142,31 @@ export function rescueText(r: MoveRescueReport, machine: string): string {
   const parts: string[] = [];
   for (const c of r.checkouts) {
     // The ninth review of PR #1673, M-1: a checkout the rescue could not read is named, never left out as if it held nothing.
-    if (!c.dirty && !c.unpushed && !c.others?.length && !c.rescue && !c.error) continue;
+    if (!c.dirty && !c.unpushed && !c.others?.length && !c.rescue && !c.error && !c.othersError && !c.othersEarlier) {
+      continue;
+    }
+    // w7160: what the rescue left of the checkout's other branches, said after its own work.
+    const left = `${c.othersError ? `; its other branches and stashes could not be read (${c.othersError}), so look there before you redo work` : ''}${c.othersEarlier ? `; ${c.othersEarlier} branch(es) or stash(es) origin lacks there are from before this worker was placed there, so they were left for their own workers` : ''}`;
     const others = c.others?.length ? `${c.others.length + (c.othersLeftOut ?? 0)} other branch(es) or stash(es) origin lacks (${c.others.map((o) => o.name).join(', ')}${c.othersLeftOut ? `, and ${c.othersLeftOut} more the rescue left behind` : ''})` : '';
     const what = [c.dirty ? `${c.dirty} uncommitted file(s)` : '', c.unpushed ? `${c.unpushed} commit(s) on no branch of origin's` : '', others].filter(Boolean).join(' and ');
     const on = `${machine} ${c.label}${c.branch ? ` (on ${c.branch})` : ''}`;
+    const at = parts.length;
     const x = c.rescue?.extra ?? [];
     const extra = x.length ? `; its ${x.map((e) => `${e.of} as ${e.ref}`).join(', ')}` : '';
     const lfs = c.rescue?.lfs;
     const lfsText = !lfs ? '' : lfs.attachment ? `; its ${lfs.files} LFS file(s) (${mb(lfs.bytes)}) are in attachment ${lfs.attachment}, a .tar.gz to unpack into .git/lfs/objects (\`tar -xzf <file> -C .git/lfs/objects\`) before you check it out${lfs.error ? ` (${lfs.error})` : ''}` : `; its ${lfs.files} LFS file(s) were not published (${lfs.error ?? 'no reason given'}): the bundle has only their pointers`;
-    if (!what && !c.rescue) parts.push(`${on} could not be read by the rescue (${c.error}), so it may hold work: look there before you redo it`);
-    else if (c.rescue?.pushed) parts.push(`${on} had ${what}: saved and pushed as branch ${c.rescue.ref} (${c.rescue.sha.slice(0, 10)})${extra}; \`git fetch origin ${c.rescue.ref}\` and check it out or cherry-pick it${c.rescue.error ? ` (${c.rescue.error})` : ''}`);
+    if (!what && !c.rescue && c.error) parts.push(`${on} could not be read by the rescue (${c.error}), so it may hold work: look there before you redo it`);
+    else if (!what && !c.rescue) {
+      // Only `left` to say (w7160).
+    } else if (c.rescue?.pushed) parts.push(`${on} had ${what}: saved and pushed as branch ${c.rescue.ref} (${c.rescue.sha.slice(0, 10)})${extra}; \`git fetch origin ${c.rescue.ref}\` and check it out or cherry-pick it${c.rescue.error ? ` (${c.rescue.error})` : ''}`);
     else if (c.rescue?.bundle) parts.push(`${on} had ${what}: its push failed (${c.rescue.error ?? 'no reason given'}), so it is in git bundle ${c.rescue.bundle}${c.rescue.headOnOrigin ? '' : ` as ${c.rescue.ref}`}${extra} (fetch_attachment, then \`git fetch <file> ${c.rescue.headOnOrigin ? (x[0]?.ref ?? c.rescue.ref) : c.rescue.ref}\`)${lfsText}`);
     else if (c.rescue) parts.push(`${on} had ${what}: saved as ${c.rescue.ref} (${c.rescue.sha.slice(0, 10)})${extra} but neither pushed nor published (${c.rescue.error ?? 'not pushed'})${lfsText}`);
     else if (c.error) parts.push(`${on} had ${what}, and the rescue could not save it (${c.error})`);
-    else parts.push(`${on} has ${what}, not saved (the move rescue only reads on ${machine} for now)`);
+    else if (what) parts.push(`${on} has ${what}, not saved (the move rescue only reads on ${machine} for now)`);
+    if (left) {
+      if (parts.length > at) parts[at] += left;
+      else parts.push(`${on} had nothing of its own to save${left}`);
+    }
   }
   for (const s of r.slotRescues ?? []) parts.push(`an earlier take of ${machine} ffu ${s.slot} saved this worker's work as branch ${s.branch}${s.pushed ? ' (on origin)' : ` (on ${machine} only, not pushed yet)`}`);
   const t = r.temp;
