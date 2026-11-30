@@ -87,7 +87,7 @@ const NOT_GIT: Record<string, string> = {
   'server/voice.ts|c.python': 'python',
   'server/machineDeployWin.ts|cmd': 'powershell or ssh',
   'server/deadMounts.ts|cmd': 'umount',
-  'scripts/worker/linkJob.ts|cmd': 'powershell or bash',
+  'scripts/worker/codeHeal.ts|cmd': 'powershell or bash (the link job and the installer heal, w7121)',
   'scripts/worker/linkJob.ts|process.execPath': 'node',
   "server/apfsPrivate.ts|o.python ?? '/usr/bin/python3'": 'python',
   'server/guard.ts|evidencePython(all': 'python (pr_evidence.py)',

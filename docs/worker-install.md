@@ -611,6 +611,20 @@ today) shows "update available" and keeps taking, starting and resuming agents (
 [Updates over the daemon's link](#updates-over-the-daemons-link-w1596); everything below is the ssh path, which stays for a
 daemon from before w1596 and one that is not connected. **The ops worker runs the update, and any installer rerun; a person never does** (lothsahn, 2026-10-10, w855: "don't ask ben to run installers.  Update your instructions.  Stop doing that.  When we say update the machines, do the update, including installers if necessary"). The commands below are what [the ops worker](ops-worker.md#updating-and-re-running-a-machines-installer-w855) types over ssh. A request that needs one (a daemon update, a sandbox count, an agent or editor limit, a reinstall) is sent to it by the requester's orchestrator, with `ops_worker machine_update` (`machine`, `max_sandboxes`, `max_agents_per_sandbox`, `max_unity`, and the `work_id` of the person's own open request that asks for it). The dispatcher and the orchestrators never ask a person to run these. **After a verified portal deploy the portal runs this update itself on every worker-root machine** (w887, [ops-worker.md](ops-worker.md#after-a-verified-deploy-w887)): no request, no `machine_update` call, no setting named, and the machines that were offline follow when they come back. The same rollout then publishes the latest agent tools on each of them ([The agent tools](#the-agent-tools-w1476), w1476).
 
+**One update at a time, and a broken app put right by the next one** (w7121). On 2026-11-29 LothDesktop's link update job
+and a hand-run `install.ps1 -Update` 15 s later both built `<daemon>/app.new` and swapped it into `app`: `app` was left
+without its `machine/` code, the supervisor died on "Cannot find module ...\app\machine\daemon.ts", and a person renamed
+`app.old` back. Now every updater on every OS (the installer's update, reinstall and an install over an existing daemon,
+which `install.ps1` and `install.sh` run, and the link update job around its update and put-back) takes the daemon folder's
+update lock, `<daemon>/update.lock` (`scripts/worker/updateLock.ts`): an exclusive create holding the holder's pid, its
+start time and what it is. A second updater waits for the first, saying who holds it once a minute, up to 15 min. A lock
+whose process is gone, or whose pid is now another process (its start time differs), is broken. **Warn today**: past the
+15 min an update says "would be refused under enforce" and goes on without the lock, as every update did before; enforce
+(refused, nothing changed) is a separate change and needs lothsahn's go. And an `app` with no good code (no
+`machine/daemon.ts` or `VERSION`) while `app.old` has it is put back by itself (`scripts/worker/codeHeal.ts`): the
+installer's update does it first and again after a swap that failed, the link job's put-back does it whatever commit
+`app.old` is, and a job that finds another update's good code online reports that instead of "needs a person".
+
 **To update a worker, run its update** (w613). It is one command. It asks nothing, so it runs the same at the machine and
 over ssh (the orchestration worker's path, [ops-worker.md](ops-worker.md)). It is as safe to re-run as the install:
 

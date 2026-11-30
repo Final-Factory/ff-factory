@@ -214,8 +214,11 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // w7093 (no bump): the 'baseline' message { baseline } (its machine baseline again, when a helper read the hello went
 // without finished, and every hour); an older portal drops it (no default case), and an older daemon never sends it (its
 // hello's baseline then stands until the next reconnect, as before).
-// w6998 merged with w7002's enforce stage, w7026 and w7093 (no bump): the optional fields and message above, together.
-const DECIDED = { protocol: 9, fingerprint: '03f51dba9a247f36' };
+// w7104 (no bump): the 'signal' message's optional `pos` { host, at } (which host start sent it, and where its line ends in
+// out.jsonl), so the portal drops a signal a restarted daemon forwards again; an older portal ignores the field (the signal
+// then goes on as before, once or twice), and an older daemon never sends it (the portal then dedupes nothing).
+// w6998 merged with w7002's enforce stage, w7026, w7093 and w7104 (no bump): the optional fields and messages above, together.
+const DECIDED = { protocol: 9, fingerprint: '17eefc8448679991' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {

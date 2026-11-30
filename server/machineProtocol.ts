@@ -175,6 +175,8 @@ export interface LinkUpdateFlags {
   helperHeal?: 'off' | 'warn' | 'on';
   /** w6949: daemon.json `machineConfig`, warn (the default) or enforce: whether every update takes this machine's config file's chosen keys over daemon.json (docs/machine-config.md); enforce only with a person's go; unset: carried. */
   machineConfig?: 'warn' | 'enforce';
+  /** w7076: daemon.json `machineConfigWriters`, warn (the default) or enforce: whether others who can write the machine config file hold it under machineConfig enforce (docs/machine-config.md); enforce only with lothsahn's go; unset: carried. */
+  machineConfigWriters?: 'warn' | 'enforce';
   /** w5616: daemon.json `slotClaudeHome`, off (the default), warn or on: each sandbox slot's own Claude Code home, every OS; warn makes the homes and fills them, moving no agent; on starts each sandbox agent in its slot's home once it is ready; unset: carried. A daemon that predates it ignores it. */
   slotClaudeHome?: 'off' | 'warn' | 'on';
 }
@@ -222,6 +224,9 @@ export type DaemonSandbox = Omit<MachineSandbox, 'purpose' | 'sessionIds'>;
  * the host (whose host.log goes with its folder). An older daemon or portal drops it.
  */
 export type SignalName = 'turnEnd' | 'permission' | 'result' | 'ended' | 'rateLimit' | 'tempSize' | 'workerCap' | 'junctionRm';
+
+/** Where a forwarded signal came from (w7104): the host start's key and its line's end in out.jsonl, in bytes. */
+export type SignalPos = { host: string; at: number };
 
 /** The refusal of unity and switch on a machine's main clone, by the portal and by the daemon (w536). */
 export const MAIN_CLONE_NO_AGENTS = "a machine's main clone takes no agents (w536): give a sandbox";
@@ -532,7 +537,13 @@ export type FromDaemon =
   | { type: 'event'; sessionId: string; event: TranscriptEvent }
   | { type: 'amend'; sessionId: string; seq: number; patch: Partial<TranscriptEvent> }
   | { type: 'delta'; sessionId: string; text: string }
-  | { type: 'signal'; name: SignalName; sessionId: string; arg?: unknown; meta?: { compaction?: CompactionTrigger } }
+  /**
+   * `pos` (w7104): which host start sent it (`host`, the daemon's key for that start, kept in its folder's daemon.key) and
+   * where its line ends in that host's out.jsonl (`at`). A daemon killed between forwarding a signal and saving
+   * daemon.signalled leaves the next daemon to read it again; the portal drops a signal at or before the last one it took
+   * from the same host start. An older daemon, or a host folder from before it, sends none, and nothing is dropped.
+   */
+  | { type: 'signal'; name: SignalName; sessionId: string; arg?: unknown; meta?: { compaction?: CompactionTrigger }; pos?: SignalPos }
   /** A send the daemon could not carry out (limit, bad spec). `host_start` (w691): no agent host could be started for it. */
   | { type: 'failed'; sessionId: string; error: string; reason?: 'host_start' }
   /** An MCP tool call to be answered by the portal. */

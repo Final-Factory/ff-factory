@@ -512,9 +512,41 @@ export function installPythonShim(bin: string, pathVar = process.env.PATH ?? '',
     return 'removed';
   }
   if (fs.existsSync(shim) && !mine) return 'none';
+  writePythonShim(bin, python3);
+  return 'written';
+}
+
+function writePythonShim(bin: string, exe: string): void {
+  const shim = path.join(bin, 'python');
   fs.mkdirSync(bin, { recursive: true });
-  fs.writeFileSync(`${shim}.tmp`, `#!/bin/sh\n# FF Factory: python (w5836): this machine has only python3. Written by the machine daemon at start.\nexec "${python3.replace(/(["$`\\])/g, '\\$1')}" "$@"\n`);
+  fs.writeFileSync(`${shim}.tmp`, `#!/bin/sh\n# FF Factory: python (w5836): this machine has only python3. Written by the machine daemon at start.\nexec "${exe.replace(/(["$`\\])/g, '\\$1')}" "$@"\n`);
   fs.chmodSync(`${shim}.tmp`, 0o755);
   fs.renameSync(`${shim}.tmp`, shim);
+}
+
+/**
+ * w7004 step 6d: when the agents' pinned python turns up after the daemon wrote its shims, point our python shim in bin
+ * at it (its python3, else its python). Never removed here, even when the pinned folder has a python of its own: agents
+ * started before the late hit have the shim but not the pinned folder on their PATH, and on a python3-only machine
+ * removing it would leave them no python. A shim that is not ours, or none, is left as it is.
+ */
+export function repointPythonShim(bin: string, dir: string, platform: NodeJS.Platform = process.platform, canRun = runnable): 'written' | 'none' {
+  if (platform === 'win32') return 'none';
+  const shim = path.join(bin, 'python');
+  if (!fs.existsSync(shim) || !fs.readFileSync(shim, 'utf8').includes('# FF Factory: python (w5836)')) return 'none';
+  const exe = ['python3', 'python'].map((n) => path.posix.join(dir, n)).find((p) => canRun(p));
+  if (!exe) return 'none';
+  writePythonShim(bin, exe);
   return 'written';
+}
+
+/** w7004 step 6d: repointPythonShim in each folder; one that throws is logged and the folders after it are still done. */
+export function repointPythonShims(bins: Iterable<string>, dir: string, log: (line: string) => void, repoint: (bin: string, dir: string) => unknown = repointPythonShim): void {
+  for (const bin of bins) {
+    try {
+      repoint(bin, dir);
+    } catch (e) {
+      log(`python: the python shim in ${bin} is not pointed at the pinned python (${(e as Error).message}); the next start writes it`);
+    }
+  }
 }

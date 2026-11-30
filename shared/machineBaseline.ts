@@ -59,6 +59,7 @@ export const FEATURE_KEYS = [
   'slotClaudeHome',
   'helperHeal',
   'machineConfig',
+  'machineConfigWriters',
   'editorGitPackages',
   'longRuns',
   'sandboxCacheTrim',
