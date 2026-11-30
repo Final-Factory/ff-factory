@@ -177,3 +177,33 @@ test('the shipped code imports nothing outside itself and node builtins', () => 
     }
   }
 });
+
+test('w7143 review: a second deploy\'s holder starting cannot remove the release the first deploy just wrote', async () => {
+  const dir = scratch();
+  const a = lockRemote.releaseFileFor('deploy-a');
+  const b = lockRemote.releaseFileFor('deploy-b');
+  assert.notEqual(a, b);
+  const aP = hold(dir, 'deploy A', path.join(dir, a), 60_000, { say: () => undefined, pollMs: 200 });
+  await until(() => fs.existsSync(updateLockFile(dir)));
+  fs.writeFileSync(path.join(dir, a), ''); // deploy A lets go...
+  const bP = hold(dir, 'deploy B', path.join(dir, b), 100, { say: () => undefined, pollMs: 20, waitMs: 60_000 }); // ...as B's holder starts
+  assert.equal(await aP, 'released', 'A saw its own release');
+  assert.equal(await bP, 'deadline');
+  assert.equal(fs.existsSync(updateLockFile(dir)), false);
+});
+
+test('w7143 review: lock code that cannot be read is gone past with a warning, like a holder that cannot run', async () => {
+  const said: string[] = [];
+  const code = await lockRemote.packedLockCode('/nowhere', (l) => said.push(l), async () => { throw new Error('not in HEAD'); });
+  assert.equal(code, undefined);
+  assert.match(said.join('\n'), /WARNING: update lock \(w7143, warn\): could not read the lock's code \(not in HEAD\); the deploy goes on without the lock/);
+  assert.deepEqual([lockRemote.NO_LOCK.held, lockRemote.NO_LOCK.how], [false, 'none']);
+  assert.ok((await lockRemote.packedLockCode(ROOT, () => undefined))?.length, 'this checkout\'s HEAD has the code');
+});
+
+test('w7143 review: the release file names stay plain file names', () => {
+  assert.equal(lockRemote.releaseFileFor('1a2b-3c'), 'update-lock.1a2b-3c.release');
+  assert.equal(lockRemote.releaseFileFor("x/../'y"), 'update-lock.xy.release');
+  assert.match(lockRemote.macReleaseScript("'/d'", 'update-lock.q.release'), /\$F\/update-lock\.q\.release/);
+  assert.match(lockRemote.winReleaseScript('C:\d', 'update-lock.q.release'), /'update-lock\.q\.release'/);
+});

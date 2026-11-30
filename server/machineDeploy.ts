@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import { gitSpawn } from './safeGit.ts';
 import fs from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { run } from './proc.ts';
@@ -356,16 +357,20 @@ async function deployMac(opts: DeployOptions): Promise<DeployResult> {
   // w7143: the machine's update lock, held from before app.new is built until the swap is done (server/updateLockRemote.ts).
   step('taking the update lock');
   const dir = appDir ? sq(appDir) : '"$HOME/.ff-factory"';
-  const lock = await lockRemote.holdLock(
-    {
-      cmd: 'ssh',
-      args: [...SSH, opts.host, 'bash', '-s'],
-      stdin: lockRemote.macHoldScript({ dir, node: p.node, flag: support.flag, what: lockWhat(opts), code: lockRemote.packCode(await lockRemote.lockCode(opts.root)) }),
-      keepOpen: true,
-      release: () => must(opts.host, 'letting go of the update lock', lockRemote.macReleaseScript(dir), 60_000),
-    },
-    step,
-  );
+  const releaseFile = lockRemote.releaseFileFor(randomUUID());
+  const code = await lockRemote.packedLockCode(opts.root, step);
+  const lock = !code
+    ? lockRemote.NO_LOCK
+    : await lockRemote.holdLock(
+        {
+          cmd: 'ssh',
+          args: [...SSH, opts.host, 'bash', '-s'],
+          stdin: lockRemote.macHoldScript({ dir, node: p.node, flag: support.flag, what: lockWhat(opts), code, releaseFile }),
+          keepOpen: true,
+          release: () => must(opts.host, 'letting go of the update lock', lockRemote.macReleaseScript(dir, releaseFile), 60_000),
+        },
+        step,
+      );
   try {
     return await macSteps(opts, { ...p, node: p.node }, support, repoPath, appDir, step);
   } finally {
@@ -558,16 +563,20 @@ async function deployWindows(opts: DeployOptions): Promise<DeployResult> {
   // w7143: the machine's update lock, held from before app.new is built until the swap is done (server/updateLockRemote.ts).
   step('taking the update lock');
   const [cmd, args] = win.scriptCommand(host);
-  const lock = await lockRemote.holdLock(
-    {
-      cmd,
-      args,
-      stdin: win.stdinOf(lockRemote.winHoldScript({ appDir, node: p.node, flag: support.flag, what: lockWhat(opts) }), lockRemote.packCode(await lockRemote.lockCode(opts.root))),
-      keepOpen: false,
-      release: () => mustPs(host, 'letting go of the update lock', lockRemote.winReleaseScript(appDir), { timeoutMs: 60_000 }),
-    },
-    step,
-  );
+  const releaseFile = lockRemote.releaseFileFor(randomUUID());
+  const code = await lockRemote.packedLockCode(opts.root, step);
+  const lock = !code
+    ? lockRemote.NO_LOCK
+    : await lockRemote.holdLock(
+        {
+          cmd,
+          args,
+          stdin: win.stdinOf(lockRemote.winHoldScript({ appDir, node: p.node, flag: support.flag, what: lockWhat(opts), releaseFile }), code),
+          keepOpen: false,
+          release: () => mustPs(host, 'letting go of the update lock', lockRemote.winReleaseScript(appDir, releaseFile), { timeoutMs: 60_000 }),
+        },
+        step,
+      );
   try {
     return await winSteps(opts, host, { ...p, node: p.node }, support, repoPath, appDir, step);
   } finally {
