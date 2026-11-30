@@ -110,6 +110,8 @@ export interface MoveEntry {
   phase: 'copying' | 'repointed' | 'stopping' | 'started' | 'verified' | 'done' | 'putback' | 'failed';
   at: number;
   why?: string;
+  /** w7203: a move tried again once after it failed only because its start could not be changed (see retriable). */
+  retried?: boolean;
   /** What starts it, as the last step said ("scheduled task ffu-runner"). */
   how?: string;
   /** done: looks in a row at which neither folder listened (two start the copy again). */
@@ -118,6 +120,8 @@ export interface MoveEntry {
 
 export interface PlaceState {
   moves: MoveEntry[];
+  /** w7203: the folders (lower case, normalised) whose failed move was tried once more: never again, however it ended. */
+  retried?: string[];
 }
 
 /** How long a started copy has to be up and listening (past a session conflict's 4 minutes) before it counts as moved. */
@@ -195,6 +199,16 @@ export interface PlaceFinding {
   target?: string;
 }
 
+/**
+ * w7203: a failed move is tried once more (never twice) when it failed only because its Windows scheduled task could not be
+ * changed (Set-ScheduledTask denied: nothing was ended, the put-back was a no-op on the task) and the check before a move
+ * now passes, which it does once the task lets this daemon's user change it. Any other failure stays failed. `done` is the
+ * state's `retried` list: a copy that failed, an undo for a job or a restart mid-copy drops the entry, never that mark.
+ */
+export function retriable(e: MoveEntry, p: PlacePlatform, done: readonly string[] = []): boolean {
+  return p === 'win32' && !e.retried && !done.includes(norm(e.from).toLowerCase()) && /^pointing its start at /.test(e.why ?? '') && /Access is denied|0x80070005/i.test(e.why ?? '');
+}
+
 const same = (a: string, b: string, p: PlacePlatform) => (p === 'win32' ? norm(a).toLowerCase() === norm(b).toLowerCase() : norm(a) === norm(b));
 
 /** Finds the owned ffu runners outside <root>/ffu-runners and says each once; under runnerPlace "move" re-makes one inside. */
@@ -264,7 +278,7 @@ export class RunnerPlace {
 
   private state(mv: PlaceMove): PlaceState {
     const s = mv.readState();
-    return { moves: Array.isArray(s?.moves) ? s.moves : [] };
+    return { moves: Array.isArray(s?.moves) ? s.moves : [], ...(Array.isArray(s?.retried) ? { retried: s.retried.filter((x) => typeof x === 'string') } : {}) };
   }
 
   private save(mv: PlaceMove, s: PlaceState, e: MoveEntry, phase: MoveEntry['phase'], why?: string) {
@@ -307,7 +321,8 @@ export class RunnerPlace {
     const p = this.d.platform;
     const s = this.state(mv);
     const had = s.moves.find((e) => same(e.from, r.root, p));
-    if (had?.phase === 'failed') {
+    const retry = had?.phase === 'failed' && retriable(had, p, s.retried);
+    if (had?.phase === 'failed' && !retry) {
       return this.skip(r, 'failed', `its re-place in ${had.to} failed before (${had.why ?? 'see the earlier line'}): not tried again by this; it runs where it is`);
     }
     if (had?.phase === 'done') {
@@ -316,7 +331,7 @@ export class RunnerPlace {
       }
       return false;
     }
-    if (had) return false;
+    if (had && !retry) return false;
     const later = this.retryAt.get(norm(r.root).toLowerCase());
     if (later !== undefined && mv.now() < later) return false;
     if (mv.opsRunner(r.root)) return this.skip(r, 'ops', 'an operations runner: not moved');
@@ -341,7 +356,13 @@ export class RunnerPlace {
     } catch (err) {
       return this.skip(r, 'check', `its start cannot be pointed at ${to} and back (${(err as Error).message}): not moved by this`);
     }
-    const e: MoveEntry = { name: r.name, from: r.root, to, ...(r.unitFile ? { unitFile: r.unitFile } : {}), phase: 'copying', at: mv.now() };
+    const e: MoveEntry = { name: r.name, from: r.root, to, ...(r.unitFile ? { unitFile: r.unitFile } : {}), phase: 'copying', at: mv.now(), ...(retry ? { retried: true } : {}) };
+    if (retry) {
+      // w7203: the check passed, so what failed it before is gone (its task can be changed now): tried this once more
+      s.moves = s.moves.filter((x) => x !== had);
+      s.retried = [...(s.retried ?? []), norm(r.root).toLowerCase()];
+      this.say(e, `its re-place in ${had!.to} failed before (${had!.why}); its start can be changed now, so it is tried once more`);
+    }
     this.save(mv, s, e, 'copying');
     try {
       await mv.ops.copy(r, to);
