@@ -10,7 +10,9 @@ import { createHash } from 'node:crypto';
 import { gitSpawnSync } from '../server/safeGit.ts';
 import type { MoveRescueDeps } from './moveRescue.ts';
 
-export const ID = ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', '-c', 'init.defaultBranch=main'];
+// No auto gc or maintenance: a fetch of hundreds of refs started a detached `git gc --auto` that still wrote in the clone
+// while the test removed its folder (ENOTEMPTY on CI, PR #1769's run 46492138836).
+export const ID = ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', '-c', 'init.defaultBranch=main', '-c', 'gc.auto=0', '-c', 'maintenance.auto=false'];
 
 export function git(cwd: string, ...args: string[]): string {
   const r = gitSpawnSync([...ID, ...args], { cwd, encoding: 'utf8' });
