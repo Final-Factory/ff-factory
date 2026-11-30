@@ -60,9 +60,10 @@ export const REGISTER_TIMEOUT_MS = 10 * 60_000;
  * sure you have the correct access rights"); m3's key is bryding's, so its fetch goes over SSH. final-factory-agents is
  * public, as FF Factory's own anonymous fetch of it says: HTTPS only on every machine (no person's ssh key in it, and a
  * failure names the real HTTPS error), and five minutes for its git, the value Claude Code's own timeout message suggests.
- * A value the environment already sets is kept.
+ * A value the environment already sets is kept. w7004 step 7: and claude's own updater off, so the pinned claude these
+ * calls run (worker.ts tools) is never moved off its pin by them.
  */
-export const REGISTER_ENV = { CLAUDE_CODE_PLUGIN_PREFER_HTTPS: '1', CLAUDE_CODE_PLUGIN_GIT_TIMEOUT_MS: String(5 * 60_000) } as const;
+export const REGISTER_ENV = { CLAUDE_CODE_PLUGIN_PREFER_HTTPS: '1', CLAUDE_CODE_PLUGIN_GIT_TIMEOUT_MS: String(5 * 60_000), DISABLE_AUTOUPDATER: '1' } as const;
 
 export type Versions = Record<string, string | undefined>;
 
@@ -207,6 +208,20 @@ export function prependPath(env: NodeJS.ProcessEnv, dir: string, platform: NodeJ
 }
 
 /**
+ * The PATH registerAgents.sh's `claude plugin` calls run with: the given claude's folder first (the pinned one, w7004 step 7),
+ * then ~/.local/bin. The script puts ~/.local/bin first when the PATH lacks it (a systemd or launchd run), and that is where
+ * Claude Code's own installer puts its claude on every OS: with it already there, behind the pinned one, the script changes
+ * nothing (w7164). A claude that is not an absolute path changes nothing.
+ */
+export function claudeFirstPath(env: NodeJS.ProcessEnv, claude: string | undefined, home: string, platform: NodeJS.Platform): void {
+  if (!claude) return;
+  const p = platform === 'win32' ? path.win32 : path.posix;
+  if (!p.isAbsolute(claude)) return;
+  prependPath(env, p.join(home, '.local', 'bin'), platform);
+  prependPath(env, p.dirname(claude), platform);
+}
+
+/**
  * Publish the latest agent tools on this machine. `root`: the worker root; `claude`: the daemon's Claude Code binary
  * (daemon.json `claude`), whose folder goes first on PATH; `medium`: the Medium agents' Claude Code folder (w5543,
  * server/claudeHome.ts), which gets the same plugins from the same checkout in the same run, so the two never drift: the
@@ -220,7 +235,7 @@ export async function publishAgentTools(root: string, d: PublishDeps, o: { claud
   d.say(`${LINE.before} ${formatVersions(before)}`);
 
   const env: NodeJS.ProcessEnv = { ...d.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' };
-  if (o.claude && path.isAbsolute(o.claude)) prependPath(env, path.dirname(o.claude), d.platform);
+  claudeFirstPath(env, o.claude, d.home, d.platform);
   // final-factory-agents is public: no credential helper, no prompt (an ssh session reaches no keychain, w613).
   const anon = ['-c', 'credential.helper=', '-c', 'credential.interactive=never'];
 
