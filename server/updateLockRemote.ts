@@ -23,6 +23,11 @@ export const RELEASE_FILE = 'update-lock.release';
  * which removes its own file as it starts, can never remove a release the first deploy has just written.
  */
 export const releaseFileFor = (token: string) => `update-lock.${token.replace(/[^A-Za-z0-9-]/g, '')}.release`;
+/** w7189: the file one deploy touches while it lives, so its holder lets go soon after the portal dies. */
+export const renewFileFor = (token: string) => `update-lock.${token.replace(/[^A-Za-z0-9-]/g, '')}.renew`;
+/** How often the deploy touches its renew file, and how old the holder lets it get (three missed renewals and some). */
+export const RENEW_MS = 2 * 60_000;
+export const STALE_MS = 7 * 60_000;
 export const HOLD_MARK = 'FFLOCK';
 /**
  * The holder lets go by itself this long after it took the lock (counted from the take, not from its start: with the lock's
@@ -72,7 +77,7 @@ const UNPACK_JS =
  * A Mac's holder session (bash -s): unpack the code, then exec the holder, whose stdin is then the session's own (it lets go
  * when it closes). `dir` is the daemon's folder as a shell word (machineDeploy.ts: '"$HOME/.ff-factory"' or a quoted path).
  */
-export function macHoldScript(o: { dir: string; node: string; flag: boolean; what: string; code: string; maxMs?: number; releaseFile?: string }): string {
+export function macHoldScript(o: { dir: string; node: string; flag: boolean; what: string; code: string; maxMs?: number; releaseFile?: string; renewFile?: string; staleMs?: number }): string {
   return `set -e
 F=${o.dir}
 D="$F/${LOCK_CODE_DIR}"
@@ -80,8 +85,17 @@ rm -rf "$D" && mkdir -p "$D"
 ${sq(o.node)} -e '${UNPACK_JS}' "$D" <<'FFLOCKCODE'
 ${o.code}
 FFLOCKCODE
-exec ${sq(o.node)}${o.flag ? ' --experimental-strip-types' : ''} --no-warnings "$D/scripts/worker/updateLockHold.ts" "$F" ${sq(o.what)} "$F/${o.releaseFile ?? RELEASE_FILE}" ${o.maxMs ?? HOLD_MAX_MS} stdin
+exec ${sq(o.node)}${o.flag ? ' --experimental-strip-types' : ''} --no-warnings "$D/scripts/worker/updateLockHold.ts" "$F" ${sq(o.what)} "$F/${o.releaseFile ?? RELEASE_FILE}" ${o.maxMs ?? HOLD_MAX_MS} stdin${o.renewFile ? ` "$F/${o.renewFile}" ${o.staleMs ?? STALE_MS}` : ''}
 `;
+}
+
+/** w7189: touch the deploy's renew file, only while it is there (the holder removes it when it lets go). */
+export function macRenewScript(dir: string, renewFile: string): string {
+  return `F=${dir}\nif [ -e "$F/${renewFile}" ]; then touch "$F/${renewFile}"; fi\n`;
+}
+
+export function winRenewScript(appDir: string | undefined, renewFile: string): string {
+  return `$F = ${win.appDirExpr(appDir)}\n$p = Join-Path $F '${renewFile}'\nif (Test-Path -LiteralPath $p) { [IO.File]::SetLastWriteTimeUtc($p, [DateTime]::UtcNow) }\n`;
 }
 
 export function macReleaseScript(dir: string, releaseFile = RELEASE_FILE): string {
@@ -93,7 +107,7 @@ export function macReleaseScript(dir: string, releaseFile = RELEASE_FILE): strin
  * holder with each line of its output passed on as it comes. Not under machineDeployWin's head: its Stop preference would
  * turn the holder's stderr into a thrown error.
  */
-export function winHoldScript(o: { appDir?: string; node: string; flag: boolean; what: string; maxMs?: number; releaseFile?: string }): string {
+export function winHoldScript(o: { appDir?: string; node: string; flag: boolean; what: string; maxMs?: number; releaseFile?: string; renewFile?: string; staleMs?: number }): string {
   return `$F = ${win.appDirExpr(o.appDir)}
 $D = Join-Path $F '${LOCK_CODE_DIR}'
 if (Test-Path -LiteralPath $D) { Remove-Item -LiteralPath $D -Recurse -Force }
@@ -104,7 +118,7 @@ foreach ($q in $m.PSObject.Properties) {
   $null = New-Item -ItemType Directory -Force -Path (Split-Path -Parent $file)
   [IO.File]::WriteAllText($file, [string]$q.Value, $utf8)
 }
-$argv = @(${o.flag ? "'--experimental-strip-types', " : ''}'--no-warnings', (Join-Path $D 'scripts\\worker\\updateLockHold.ts'), $F, ${win.psq(o.what)}, (Join-Path $F '${o.releaseFile ?? RELEASE_FILE}'), '${o.maxMs ?? HOLD_MAX_MS}')
+$argv = @(${o.flag ? "'--experimental-strip-types', " : ''}'--no-warnings', (Join-Path $D 'scripts\\worker\\updateLockHold.ts'), $F, ${win.psq(o.what)}, (Join-Path $F '${o.releaseFile ?? RELEASE_FILE}'), '${o.maxMs ?? HOLD_MAX_MS}'${o.renewFile ? `, '-', (Join-Path $F '${o.renewFile}'), '${o.staleMs ?? STALE_MS}'` : ''})
 & ${win.psq(o.node)} @argv | ForEach-Object { [Console]::Out.WriteLine([string]$_); [Console]::Out.Flush() }
 exit $LASTEXITCODE
 `;
@@ -128,13 +142,15 @@ export interface HoldSession {
   stdin: string;
   keepOpen: boolean;
   release: () => Promise<unknown>;
+  /** w7189: touch the holder's renew file; run every `renewMs` while the lock is held, until release. */
+  renew?: () => Promise<unknown>;
 }
 
 /**
  * Start the holder session and wait for its answer. Every line before it goes to `say` (the lock's waits); an answer that
  * never comes (no node, a session that fails) goes on without the lock, as warn does, and says why. Never throws.
  */
-export function holdLock(s: HoldSession, say: (line: string) => void, o: { answerMs?: number; exitWaitMs?: number } = {}): Promise<RemoteLock> {
+export function holdLock(s: HoldSession, say: (line: string) => void, o: { answerMs?: number; exitWaitMs?: number; renewMs?: number } = {}): Promise<RemoteLock> {
   return new Promise((resolve) => {
     const child = spawn(s.cmd, s.args, { windowsHide: true });
     let buf = '';
@@ -142,7 +158,25 @@ export function holdLock(s: HoldSession, say: (line: string) => void, o: { answe
     let answered = false;
     let closed = false;
     const closedP = new Promise<void>((r) => child.on('close', () => ((closed = true), r())));
+    // w7189: renew while held, one run at a time; a failed run is said and retried at the next tick (the holder lets go
+    // only after several missed ones).
+    let renewing: NodeJS.Timeout | undefined;
+    let stopped = false;
+    const renewLoop = () => {
+      if (stopped || !s.renew) return;
+      renewing = setTimeout(async () => {
+        try {
+          await s.renew!();
+        } catch (e) {
+          if (!stopped) say(`Update lock (w7189): could not renew the lock (${(e as Error).message}); trying again in ${Math.round((o.renewMs ?? RENEW_MS) / 60_000)} min.`);
+        }
+        renewLoop();
+      }, o.renewMs ?? RENEW_MS);
+      renewing.unref();
+    };
     const release = async () => {
+      stopped = true;
+      clearTimeout(renewing);
       if (closed) return;
       try {
         await s.release();
@@ -156,6 +190,7 @@ export function holdLock(s: HoldSession, say: (line: string) => void, o: { answe
       if (answered) return;
       answered = true;
       clearTimeout(timer);
+      if (held) renewLoop();
       resolve({ held, how, release });
     };
     const goOn = (why: string) => {

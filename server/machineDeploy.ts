@@ -357,7 +357,9 @@ async function deployMac(opts: DeployOptions): Promise<DeployResult> {
   // w7143: the machine's update lock, held from before app.new is built until the swap is done (server/updateLockRemote.ts).
   step('taking the update lock');
   const dir = appDir ? sq(appDir) : '"$HOME/.ff-factory"';
-  const releaseFile = lockRemote.releaseFileFor(randomUUID());
+  const token = randomUUID();
+  const releaseFile = lockRemote.releaseFileFor(token);
+  const renewFile = lockRemote.renewFileFor(token);
   const code = await lockRemote.packedLockCode(opts.root, step);
   const lock = !code
     ? lockRemote.NO_LOCK
@@ -365,9 +367,10 @@ async function deployMac(opts: DeployOptions): Promise<DeployResult> {
         {
           cmd: 'ssh',
           args: [...SSH, opts.host, 'bash', '-s'],
-          stdin: lockRemote.macHoldScript({ dir, node: p.node, flag: support.flag, what: lockWhat(opts), code, releaseFile }),
+          stdin: lockRemote.macHoldScript({ dir, node: p.node, flag: support.flag, what: lockWhat(opts), code, releaseFile, renewFile }),
           keepOpen: true,
           release: () => must(opts.host, 'letting go of the update lock', lockRemote.macReleaseScript(dir, releaseFile), 60_000),
+          renew: () => must(opts.host, 'renewing the update lock', lockRemote.macRenewScript(dir, renewFile), 60_000),
         },
         step,
       );
@@ -563,7 +566,9 @@ async function deployWindows(opts: DeployOptions): Promise<DeployResult> {
   // w7143: the machine's update lock, held from before app.new is built until the swap is done (server/updateLockRemote.ts).
   step('taking the update lock');
   const [cmd, args] = win.scriptCommand(host);
-  const releaseFile = lockRemote.releaseFileFor(randomUUID());
+  const token = randomUUID();
+  const releaseFile = lockRemote.releaseFileFor(token);
+  const renewFile = lockRemote.renewFileFor(token);
   const code = await lockRemote.packedLockCode(opts.root, step);
   const lock = !code
     ? lockRemote.NO_LOCK
@@ -571,9 +576,10 @@ async function deployWindows(opts: DeployOptions): Promise<DeployResult> {
         {
           cmd,
           args,
-          stdin: win.stdinOf(lockRemote.winHoldScript({ appDir, node: p.node, flag: support.flag, what: lockWhat(opts), releaseFile }), code),
+          stdin: win.stdinOf(lockRemote.winHoldScript({ appDir, node: p.node, flag: support.flag, what: lockWhat(opts), releaseFile, renewFile }), code),
           keepOpen: false,
           release: () => mustPs(host, 'letting go of the update lock', lockRemote.winReleaseScript(appDir, releaseFile), { timeoutMs: 60_000 }),
+          renew: () => mustPs(host, 'renewing the update lock', lockRemote.winRenewScript(appDir, renewFile), { timeoutMs: 60_000 }),
         },
         step,
       );
