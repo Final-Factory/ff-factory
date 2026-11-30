@@ -19,6 +19,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { holdsJob, listenerLog, runnerCensus, type ListenerLog, type RunnerCensus } from './benchRunners.ts';
+import { startedText } from './hostGuard.ts';
 import type { Proc } from './unity.ts';
 import type { RunnerHoldReport } from '../shared/runnerHold.ts';
 
@@ -318,7 +319,7 @@ export class LoadGate {
         continue;
       }
       try {
-        this.d.log(`ci hold: runner ${root}: started again after the hold (${await this.d.start(root)})`);
+        this.d.log(`ci hold: runner ${root}: ${startedText(await this.d.start(root), 'started again after the hold')}`);
       } catch (e) {
         left.push(root);
         this.d.log(`ci hold: runner ${root} could not be started again: ${(e as Error).message.slice(0, 200)}; tried again at the next look`);

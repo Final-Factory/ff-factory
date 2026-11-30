@@ -17,6 +17,8 @@ import { powershell } from './testPowershell.ts';
 import { listArchives, maintainLogs } from '../machine/logRetention.ts';
 import { DAEMON_ENDING_MARKER } from '../machine/freezeWatch.ts';
 import { tmpDir } from './testTmp.ts';
+import { startFileText } from '../machine/runnerStart.ts';
+import { RUNNER_ALREADY_RUNS, runnerRestartScript } from '../machine/hostGuard.ts';
 
 // Windows machines (docs/machines.md, "Windows machines"): the scripts the portal sends over ssh, the platform
 // branching, and (on a Windows CI runner only) the scripts run for real by Windows PowerShell.
@@ -84,7 +86,7 @@ test('windows: scripts are pure ASCII even for a user named Björn (the input ma
 
 test('windows: the stop spares the Unity editor and Hub (the user\'s), and holds the task off while it kills', () => {
   const s = win.controlScript('stop');
-  assert.match(s, /-notmatch '\^Unity\( Hub\)\?\\\.exe\$'/, 'Unity and Unity Hub and their children are left running');
+  assert.match(s, /-notmatch '\^\(Unity\( Hub\)\?\|Runner\\\.\(Listener\|Worker\)\)\\\.exe\$'/, 'Unity and Unity Hub, a CI runner (w7269), and their children are left running');
   assert.ok(s.indexOf('Disable-ScheduledTask') < s.indexOf('Stop-Process -Id') && s.indexOf('Stop-Process -Id') < s.indexOf('Enable-ScheduledTask'), 'disabled while killing, so restart-on-failure cannot bring it back');
   assert.match(s, /'app\\machine\\daemon\.ts'/);
   assert.match(s, /run-daemon\.ps1/);
@@ -1009,4 +1011,79 @@ test('w5980 (Windows): app.new labelled before tar keeps its files given back un
   } finally {
     fs.rmSync(d, { recursive: true, force: true });
   }
+});
+
+// w7269: a runner whose listener runs (it may be running a job) is never started again, by the logon start file or by the
+// daemon's restart script; one with no listener is started. A copy of node named Runner.Listener.exe inside the runner's bin
+// stands in for the listener.
+function w7269Runner(t: { after: (fn: () => void) => void }) {
+  const dir = fs.realpathSync.native(tmpDir('ffw7269-', t));
+  const root = path.join(dir, 'ffu-test');
+  fs.mkdirSync(path.join(root, 'bin'), { recursive: true });
+  const marker = path.join(root, 'started.txt');
+  fs.writeFileSync(path.join(root, 'run.cmd'), '@echo started>"%~dp0started.txt"\r\n');
+  const listener = path.join(root, 'bin', 'Runner.Listener.exe');
+  fs.copyFileSync(process.execPath, listener);
+  const listen = () => {
+    const p = spawn(listener, ['-e', 'setTimeout(() => {}, 120000)'], { stdio: 'ignore' });
+    t.after(() => p.kill());
+    return p;
+  };
+  const started = async () => {
+    for (let i = 0; i < 100 && !fs.existsSync(marker); i++) await new Promise((r) => setTimeout(r, 100));
+    return fs.existsSync(marker);
+  };
+  return { dir, root, marker, listen, started };
+}
+
+test('w7269 (real cmd and PowerShell): the start file skips a runner whose listener runs, starts one with none, logs each', { skip: process.platform !== 'win32' && 'needs cmd.exe' }, async (t) => {
+  const r = w7269Runner(t);
+  const startDir = path.join(r.dir, 'runner-start');
+  fs.mkdirSync(startDir);
+  const file = path.join(startDir, 'start-runner.cmd');
+  fs.writeFileSync(file, startFileText('win32'));
+  const log = path.join(startDir, 'start-runner.log');
+  const p = r.listen();
+  await new Promise((res) => setTimeout(res, 500));
+  execFileSync('cmd.exe', ['/d', '/c', 'call', file, r.root], { stdio: 'ignore' });
+  assert.equal(await new Promise((res) => setTimeout(() => res(fs.existsSync(r.marker)), 2000)), false, 'run.cmd must not run beside a live listener');
+  assert.match(fs.readFileSync(log, 'utf8'), new RegExp(`skip .*ffu-test: its runner already runs \\(pid ${p.pid}\\), not started again \\(w7269\\)`));
+  p.kill();
+  await new Promise((res) => p.once('exit', res));
+  execFileSync('cmd.exe', ['/d', '/c', 'call', file, r.root], { stdio: 'ignore' });
+  assert.equal(await r.started(), true, 'with no listener the start file starts run.cmd');
+  assert.match(fs.readFileSync(log, 'utf8'), /start .*ffu-test: no listener of it runs \(w7269\)/);
+});
+
+// The start with no listener (a scheduled task, else Start-Process run.cmd) is w3721's, unchanged; it is not run here, as
+// Start-Process of a .cmd never returns in a sandboxed worker's session (measured on BEAST for w7269).
+test('w7269 (real PowerShell): the restart script starts nothing while the runner\'s listener runs, and says so', { skip: process.platform !== 'win32' && 'needs Windows processes' }, async (t) => {
+  const r = w7269Runner(t);
+  const p = r.listen();
+  await new Promise((res) => setTimeout(res, 500));
+  const busy = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', runnerRestartScript(r.root)], { encoding: 'utf8', timeout: 60_000 }).trim();
+  assert.ok(busy.startsWith(RUNNER_ALREADY_RUNS), busy);
+  assert.ok(busy.includes(`pid ${p.pid}`), busy);
+  await new Promise((res) => setTimeout(res, 1000));
+  assert.equal(fs.existsSync(r.marker), false, 'run.cmd did not run');
+  p.kill();
+  await new Promise((res) => p.once('exit', res));
+});
+
+test('w7269 (real PowerShell): the daemon stop leaves a CI runner the daemon started, and what it runs, alone', { skip: !powershell && 'no PowerShell here' }, () => {
+  const procs = [
+    { ProcessId: 748, ParentProcessId: 600, Name: 'node.exe', CommandLine: 'node C:\\ff\\app\\machine\\daemon.ts', At: 1791655210 },
+    { ProcessId: 760, ParentProcessId: 748, Name: 'powershell.exe', CommandLine: 'powershell.exe -Command start', At: 1791655211 },
+    { ProcessId: 770, ParentProcessId: 760, Name: 'cmd.exe', CommandLine: 'cmd.exe /c "F:\\ffw\\ffu-runners\\ffu-beast\\run.cmd"', At: 1791655212 },
+    { ProcessId: 771, ParentProcessId: 770, Name: 'cmd.exe', CommandLine: 'cmd.exe /c ""F:\\ffw\\ffu-runners\\ffu-beast\\run-helper.cmd""', At: 1791655212 },
+    { ProcessId: 772, ParentProcessId: 771, Name: 'Runner.Listener.exe', CommandLine: '"F:\\ffw\\ffu-runners\\ffu-beast\\bin\\Runner.Listener.exe" run', At: 1791655213 },
+    { ProcessId: 780, ParentProcessId: 748, Name: 'Runner.Worker.exe', CommandLine: '"F:\\ffw\\ffu-runners\\ffu-beast\\bin\\Runner.Worker.exe" spawnclient 1 2', At: 1791655214 },
+    { ProcessId: 781, ParentProcessId: 780, Name: 'cargo.exe', CommandLine: 'cargo test', At: 1791655215 },
+  ];
+  const script = `${win.KILL_SET}
+$procs = ConvertFrom-Json $env:FF_PROCS
+$all = @($procs | ForEach-Object { [pscustomobject]@{ ProcessId = $_.ProcessId; ParentProcessId = $_.ParentProcessId; Name = $_.Name; CommandLine = $_.CommandLine; CreationDate = [DateTimeOffset]::FromUnixTimeSeconds($_.At).UtcDateTime } })
+(Get-FFKillSet $all @('C:\\ff\\app\\machine\\daemon.ts') @('C:\\ff\\app\\machine\\agentHost.ts') $false) -join ','`;
+  const out = execFileSync(powershell!, ['-NoProfile', '-NonInteractive', '-Command', script], { env: { ...process.env, FF_PROCS: JSON.stringify(procs) }, encoding: 'utf8' }).trim();
+  assert.equal(out, '748,760', 'the daemon and its shell; not the runner\'s run.cmd, run-helper.cmd, listener, worker, nor the job\'s cargo');
 });

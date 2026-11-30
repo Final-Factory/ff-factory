@@ -174,7 +174,9 @@ function Invoke-Native([string]$Exe, [string[]]$Argv) {
 
 /**
  * The processes Stop-FFDaemon ends: those whose command line names a mark, and everything below them, except this
- * PowerShell, the kept agent hosts, and a Unity editor or Hub and what those started. A child is a process whose
+ * PowerShell, the kept agent hosts, a Unity editor or Hub and what those started, and a CI runner and what it started
+ * (w7269: its run.cmd or run-helper.cmd shell, its Runner.Listener or Runner.Worker: a runner the daemon started again would
+ * otherwise end with the daemon, and a job it runs with it). A child is a process whose
  * ParentProcessId is the parent's id AND that started no earlier than the parent: Windows never clears a dead parent's
  * id and reuses ids. On a GitHub runner wininit.exe's parent id names no process (w906, measured), so a process of ours
  * that drew that id would "have" wininit as a child, and the walk would end services.exe's tree with the runner's own
@@ -198,7 +200,7 @@ function Get-FFKillSet($all, $marks, $hosts, [bool]$Agents) {
     $kill.Add($id)
     foreach ($p in $all) {
       $older = $born[$id] -and (-not $p.CreationDate -or $p.CreationDate -lt $born[$id])
-      if ([int]$p.ParentProcessId -eq $id -and -not $older -and [string]$p.Name -notmatch '^Unity( Hub)?\\.exe$') { $queue.Enqueue([int]$p.ProcessId) }
+      if ([int]$p.ParentProcessId -eq $id -and -not $older -and [string]$p.Name -notmatch '^(Unity( Hub)?|Runner\\.(Listener|Worker))\\.exe$' -and [string]$p.CommandLine -notmatch '\\\\run(-helper)?\\.cmd') { $queue.Enqueue([int]$p.ProcessId) }
     }
   }
   ,$kill
