@@ -147,6 +147,7 @@ test('w7121: a lock file that does not parse is a creator mid-write until 30 s o
   const clock = { alive: () => true, startTimes: noStart, now: () => t, sleep: async (ms: number) => void (t += ms) };
   const fresh = await takeUpdateLock(F, 'me', { mode: 'warn', say: quiet, ...clock, waitMs: 10_000 });
   assert.equal(fresh.how, 'warned', 'a fresh unreadable lock is waited for');
+  fresh.release();
   const old = new Date(Date.now() - 60_000);
   fs.utimesSync(updateLockFile(F), old, old);
   t = Date.now();
@@ -249,6 +250,33 @@ test("w7121 review: after a warn, the same process's nested take goes on at once
   const again = await takeUpdateLock(F, 'me', { mode: 'warn', say: quiet, ...clock, waitMs: 4_000 });
   assert.ok(again.waitedMs >= 4_000);
   again.release();
+  fs.rmSync(F, { recursive: true, force: true });
+});
+
+test('w7143: a holder that changed during the outer wait does not make the nested take wait a second 15 min', async () => {
+  const F = scratch('nested-warn-changed');
+  writeLock(F, { pid: 4242, nonce: 'first-holder' });
+  let t = 0;
+  const said: string[] = [];
+  const clock = { alive: () => true, startTimes: noStart, now: () => t, sleep: async (ms: number) => void (t += ms) };
+  const outer = await takeUpdateLock(F, 'the link update job', { mode: 'warn', say: quiet, ...clock });
+  assert.equal(outer.how, 'warned');
+  // Another updater has the lock by the time the installer's nested take looks.
+  writeLock(F, { pid: 4343, nonce: 'second-holder' });
+  const at = t;
+  const inner = await takeUpdateLock(F, "the installer's update", { mode: 'warn', say: (l) => said.push(l), ...clock });
+  assert.deepEqual([inner.how, inner.held, t - at], ['warned', false, 0]);
+  assert.match(said.join('\n'), /pid 4343.*holds it now; this update already waited its 15 min and goes on without it/);
+  inner.release();
+  outer.release();
+  // The lock gone by then: the nested take takes it as usual.
+  const outer2 = await takeUpdateLock(F, 'the link update job', { mode: 'warn', say: quiet, ...clock });
+  assert.equal(outer2.how, 'warned');
+  fs.rmSync(updateLockFile(F));
+  const inner2 = await takeUpdateLock(F, "the installer's update", { mode: 'warn', say: quiet, ...clock });
+  assert.deepEqual([inner2.how, inner2.held], ['took', true]);
+  inner2.release();
+  outer2.release();
   fs.rmSync(F, { recursive: true, force: true });
 });
 

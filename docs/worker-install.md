@@ -625,6 +625,19 @@ whose process is gone, or whose pid is now another process (its start time diffe
 installer's update does it first and again after a swap that failed, the link job's put-back does it whatever commit
 `app.old` is, and a job that finds another update's good code online reports that instead of "needs a person".
 
+**The portal's ssh deploy takes the same lock** (w7143). `server/machineDeploy.ts deploy` (add a machine, or redeploy one,
+on a Mac or a Windows PC) builds `app.new` and swaps it in too, so it holds `<daemon>/update.lock` from before it copies the
+code until the swap is done. The lock is taken on the machine itself, by `scripts/worker/updateLockHold.ts`, which the
+deploy ships with the lock's code into `<daemon>/update-lock-code` and runs in a session of its own for the deploy's length
+(`server/updateLockRemote.ts`). Warn, as above: it waits up to 15 min for another updater, then goes on and says so in the
+deploy's steps; a holder that cannot run (no node, a session that fails) is also gone past with a warning. It lets go when
+the deploy writes `<daemon>/update-lock.release`, and with nobody at the machine when the portal dies mid-deploy (the session
+ends: a Mac's holder gets SIGHUP and its stdin closes) or, where a session's end does not reach it, 40 min after it took the
+lock. Linux PCs are never deployed over ssh (`deploy` sends them to `install.sh`), so the installer's own take covers them.
+The link job's put-back (`linkJob.ts putBack`, its rollback when the portal does not see the update through) still swaps `app.old` back
+after a warn, without the lock: it is the recovery for a machine nobody is at, and skipping it there would leave the failed
+daemon in place.
+
 **To update a worker, run its update** (w613). It is one command. It asks nothing, so it runs the same at the machine and
 over ssh (the orchestration worker's path, [ops-worker.md](ops-worker.md)). It is as safe to re-run as the install:
 
