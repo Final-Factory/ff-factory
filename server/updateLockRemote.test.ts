@@ -406,3 +406,23 @@ test('w7192 holdLock: a holder that keeps saying it waits is answered for past a
   assert.match(said.join('\n'), /waiting 7/);
   await chatty.release();
 });
+
+test('w7198 holdLock: lines restart the answer wait only up to its cap, and empty lines restart nothing', async () => {
+  const forever = (line: string) => ({ cmd: process.execPath, args: ['-e', `setInterval(() => console.log(${JSON.stringify(line)}), 50)`], stdin: '', keepOpen: true, release: async () => undefined });
+  const said: string[] = [];
+  const began = Date.now();
+  const chatty = await lockRemote.holdLock(forever('Update lock (w7121): waiting'), (l) => said.push(l), { answerMs: 200, answerCapMs: 700, exitWaitMs: 100 });
+  const took = Date.now() - began;
+  assert.deepEqual([chatty.held, chatty.how], [false, 'none']);
+  assert.ok(took >= 650, `a holder that prints forever is answered for until the cap (${took} ms)`);
+  assert.match(said.join('\n'), /no answer from the lock's holder in \d+ min, the most the deploy waits/);
+  await chatty.release();
+  const said2: string[] = [];
+  const began2 = Date.now();
+  const blank = await lockRemote.holdLock(forever(''), (l) => said2.push(l), { answerMs: 200, answerCapMs: 5_000, exitWaitMs: 100 });
+  const took2 = Date.now() - began2;
+  assert.deepEqual([blank.held, blank.how], [false, 'none']);
+  assert.ok(took2 < 2_000, `empty lines did not restart the answer wait (${took2} ms)`);
+  assert.match(said2.join('\n'), /no answer and no line from the lock's holder/);
+  await blank.release();
+});

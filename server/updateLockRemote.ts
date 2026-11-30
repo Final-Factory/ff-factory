@@ -43,6 +43,12 @@ export const HOLD_MAX_MS = 40 * 60_000;
  * is slow to start and then waits the whole 15 min is still answered for, and not gone past under enforce.
  */
 export const ANSWER_MS = 20 * 60_000;
+/**
+ * The most the deploy ever waits for the holder's answer, lines or not (w7198): a silent start (ANSWER_MS), the lock's own
+ * 15 min wait (UPDATE_LOCK.waitMs) and 5 min more. This one never starts again, so a holder that prints forever cannot
+ * hold the deploy forever.
+ */
+export const ANSWER_CAP_MS = ANSWER_MS + 15 * 60_000 + 5 * 60_000;
 
 const sq = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 
@@ -166,7 +172,7 @@ export interface HoldSession {
  * Start the holder session and wait for its answer. Every line before it goes to `say` (the lock's waits); an answer that
  * never comes (no node, a session that fails) goes on without the lock, as warn does, and says why. Never throws.
  */
-export function holdLock(s: HoldSession, say: (line: string) => void, o: { answerMs?: number; exitWaitMs?: number; renewMs?: number } = {}): Promise<RemoteLock> {
+export function holdLock(s: HoldSession, say: (line: string) => void, o: { answerMs?: number; answerCapMs?: number; exitWaitMs?: number; renewMs?: number } = {}): Promise<RemoteLock> {
   return new Promise((resolve) => {
     const child = spawn(s.cmd, s.args, { windowsHide: true });
     let buf = '';
@@ -209,6 +215,7 @@ export function holdLock(s: HoldSession, say: (line: string) => void, o: { answe
       if (answered) return;
       answered = true;
       clearTimeout(timer);
+      clearTimeout(cap);
       if (held) renewLoop();
       resolve({ held, how, release });
     };
@@ -220,13 +227,16 @@ export function holdLock(s: HoldSession, say: (line: string) => void, o: { answe
     const answerMs = o.answerMs ?? ANSWER_MS;
     const noAnswer = () => setTimeout(() => goOn(`no answer and no line from the lock's holder in ${Math.round(answerMs / 60_000)} min`), answerMs);
     let timer = noAnswer();
+    const capMs = o.answerCapMs ?? ANSWER_CAP_MS;
+    const cap = setTimeout(() => goOn(`no answer from the lock's holder in ${Math.round(capMs / 60_000)} min, the most the deploy waits for one`), capMs);
     child.stdout.on('data', (d) => {
       buf += String(d).replace(/\r\n/g, '\n');
       let i: number;
       while ((i = buf.indexOf('\n')) >= 0) {
         const line = buf.slice(0, i).trim();
         buf = buf.slice(i + 1);
-        if (!answered) {
+        // Only a line with something in it shows the holder is alive (w7198): empty ones restart nothing.
+        if (!answered && line) {
           clearTimeout(timer);
           timer = noAnswer();
         }

@@ -631,7 +631,10 @@ machine_update update_lock warn|enforce` (the installer's `--update-lock`, `-Upd
 update that finds a live updater holding the lock after the 15 min wait is refused and changes nothing. A stale lock (dead
 pid, or a pid with another start time) is still broken, so a crashed updater never locks a machine out and nobody needs to
 be at it. A lock that no live updater is known to hold (a stale one this user cannot remove, or a lock file that cannot be
-read) is waited for the same 15 min and then gone past with a warning naming the file, in both modes (w7192). To leave
+read) is waited for the same 15 min and then gone past with a warning naming the file, in both modes (w7192); so is a
+stale one whose crashed breaker left a `.break` guard this user cannot remove, the warning naming the guard (w7198). A
+lock file that cannot be read only now is judged by the last holder read from it: while that process still runs, enforce
+refuses as for any live holder (w7198). To leave
 enforce while a live updater is stuck holding the lock: a switch back to warn is an update itself and is refused too, so
 end the stuck process (a hand-run installer has no deadline of its own); its lock is then stale, and the next update
 breaks it. The link job's put-back after a failed update stays ungated. The mode is read from daemon.json before the update
