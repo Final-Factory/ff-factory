@@ -77,3 +77,28 @@ test('w6993: a light folder lists the workers still at work there, not every sto
   const slot = { id: 'slot1', sessionIds: ['done1', 'left1'] } as unknown as MachineSandbox;
   assert.deepEqual(agents.agentIdsAtWork(slot), ['done1']);
 });
+
+test('w7234: a light folder reads the ledger once per call, not once per agent, and sees a request closed since', (t) => {
+  const { store, agents } = setup(t);
+  const due = { at: T, why: 'stopped while idle: test' };
+  const ids: string[] = [];
+  for (let i = 0; i < 40; i++) {
+    const id = `old${i}`;
+    ids.push(id);
+    store.putSession(s(id, { machineSandbox: 'agent3', releaseDue: due }));
+    store.putWork(work(`w${100 + i}`, i === 0 ? 'active' : 'done', [id]));
+  }
+  const folder = { id: 'agent3', kind: 'light', sessionIds: ids } as unknown as MachineSandbox;
+  const values = store.work.values.bind(store.work);
+  let reads = 0;
+  store.work.values = () => {
+    reads++;
+    return values();
+  };
+  assert.deepEqual(agents.agentIdsAtWork(folder), ['old0']);
+  // Before w7234 every stopped worker's workOver walked the whole ledger: 40 reads here, one per agent.
+  assert.ok(reads <= 1, `the ledger was read ${reads} times for one folder`);
+  // The index is built again once a request is saved (Store.workRev): old0's request closing drops it at once.
+  store.putWork(work('w100', 'done', ['old0']));
+  assert.deepEqual(agents.agentIdsAtWork(folder), []);
+});

@@ -7226,10 +7226,16 @@ A report is for a person who asked for one, and people want very few. File one w
    */
   agentIdsAtWork(sb: Pick<MachineSandbox, 'kind' | 'sessionIds'>): string[] {
     const light = isLight(sb);
-    return sb.sessionIds.filter((id) => {
-      const s = this.store.sessions.get(id);
-      return !!s && this.agentAtWork(s, light);
-    });
+    // w7234: within withPlacesOnce, so a light folder's workOver reads the requests by worker (workOf), built once per
+    // Store.workRev, not the whole ledger once per agent it ever had. Outside one, every session event (index.ts agentsAtWork)
+    // and every machine broadcast scanned the ledger per agent: on 2026-11-30 the stall profile showed workOver and its filter
+    // 21 s of a minute's 64 s CPU, the event loop blocked 3-6 s at a time, /api/health unanswered and the daemons dropped.
+    return this.withPlacesOnce(() =>
+      sb.sessionIds.filter((id) => {
+        const s = this.store.sessions.get(id);
+        return !!s && this.agentAtWork(s, light);
+      }),
+    );
   }
 
   /** Live agents of a place (agentAtWork), and how many earlier ones there were. */
