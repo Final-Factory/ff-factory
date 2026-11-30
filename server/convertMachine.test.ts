@@ -248,6 +248,7 @@ n=$(ls '${scripts}' | wc -l | tr -d ' ')
 cat > '${scripts}'/$n.ps1
 if grep -q "Emit 'platform' 'win32'" '${scripts}'/$n.ps1; then cat '${path.join(dir, 'probe.txt')}'; exit 0; fi
 if grep -q 'Register-ScheduledTask' '${scripts}'/$n.ps1; then echo started=True; exit 0; fi
+if grep -q 'updateLockHold' '${scripts}'/$n.ps1; then echo 'FFLOCK took held=true'; exit 0; fi
 echo ok
 `,
     { mode: 0o755 },
@@ -273,18 +274,22 @@ echo ok
   });
   const head = execFileSync('git', ['-C', ROOT, 'rev-parse', '--short', 'HEAD'], { encoding: 'utf8' }).trim();
   assert.deepEqual({ ...r }, { platform: 'win32', home: 'C:\\Users\\rydin', repoPath: 'C:\\ffsb\\_base', node: 'C:\\nvm4w\\nodejs\\node.exe', nodeVersion: '23.7.0', claude: 'C:\\Users\\rydin\\.local\\bin\\claude.exe', version: head, started: true });
-  assert.deepEqual(steps, ['checking the OS', 'probing', 'copying code', 'npm ci', 'installing']);
+  assert.deepEqual(steps, ['checking the OS', 'probing', 'taking the update lock', 'copying code', 'npm ci', 'installing']);
 
   const lines = fs.readFileSync(log, 'utf8').trim().split('\n');
   assert.match(lines[0], /^SSH -o BatchMode=yes -o ConnectTimeout=15 beast uname -s$/, 'the OS first');
   const ps = lines.filter((l) => l.startsWith('SSH ') && !l.endsWith('uname -s'));
-  assert.equal(ps.length, 4, 'probe, unpack, npm ci, install');
+  assert.equal(ps.length, 5, 'probe, the update lock (w7143), unpack, npm ci, install');
   for (const l of ps) assert.match(l, /^SSH -o BatchMode=yes -o ConnectTimeout=15 beast powershell\.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand [A-Za-z0-9+/=]+$/);
   const scp = lines.find((l) => l.startsWith('SCP '))!;
   assert.match(scp, /^SCP -o BatchMode=yes -o ConnectTimeout=15 -q (\.ff-factory-upload-\d+\.tgz) beast:\1$/, 'the bundle by a bare name into its home');
 
   const sent = fs.readdirSync(scripts).sort((a, b) => parseInt(a) - parseInt(b)).map((f) => fs.readFileSync(path.join(scripts, f), 'utf8'));
-  assert.equal(sent.length, 4);
+  assert.equal(sent.length, 5);
+  // w7143: the update lock's holder runs on BEAST before the code is copied (this fake ends its session once it answers,
+  // so the deploy asks no release of a holder already gone).
+  const [holdScript] = sent.splice(1, 1);
+  assert.match(holdScript, /updateLockHold\.ts/, 'the lock is taken by the shipped holder');
   for (const s of sent) assert.ok(s.trimEnd().endsWith('#FFEND'), 'each script with its end mark');
   assert.match(sent[0], /\$slug = ''/, 'the probe does not search for the clone it was given');
   assert.match(sent[1], /\.ff-factory-upload-\d+\.tgz/, 'the unpack names the bundle scp copied');
