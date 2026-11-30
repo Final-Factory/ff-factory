@@ -4,7 +4,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { isMusl, pinnedClaude } from './baseline.ts';
 import { updateLocalPlugin } from './evidenceGate.ts';
-import { REGISTER_ENV } from '../server/agentTools.ts';
+import { REGISTER_ENV, claudeFirstPath } from '../server/agentTools.ts';
+import { pluginClaude } from './prFlow.ts';
+import { toolsClaude } from '../scripts/worker/worker.ts';
 
 // w7004 step 7: every claude FF Factory runs on a computer is the pinned one, the Agent SDK's binary, with its updater off.
 
@@ -55,13 +57,33 @@ test('w7004 step 7: the plugin update runs the pinned claude straight, with its 
   assert.equal(calls[0]!.cmd, 'claude plugin marketplace update final-factory-agents', 'no pinned claude: the PATH one, as before');
   assert.equal(calls[0]!.shell, true);
   assert.equal(calls[0]!.env?.DISABLE_AUTOUPDATER, '1');
-  const flow = fs.readFileSync(path.join(import.meta.dirname, 'prFlow.ts'), 'utf8');
-  assert.ok(flow.includes('updateLocalPlugin(process.env, process.platform, pinnedClaude())'), 'ff-pr passes the pinned claude');
+  // What ff-pr passes: the claude the daemon's agents run (its choice, pinnedClaude 'off' included), else the pinned one.
+  assert.equal(pluginClaude({ FF_AGENT_CLAUDE: '/opt/person/claude' }, () => '/pin/claude'), '/opt/person/claude', "daemon.json 'off': the daemon's own pick");
+  assert.equal(pluginClaude({ FF_AGENT_CLAUDE: '/pin/claude' }, () => assert.fail('not asked')), '/pin/claude');
+  assert.equal(pluginClaude({}, () => '/pin/claude'), '/pin/claude', 'no daemon (an older one, or a run outside it): the pinned one');
+  assert.equal(pluginClaude({ FF_AGENT_CLAUDE: '' }, () => undefined), undefined, 'neither: the PATH claude');
 });
 
-test('w7004 step 7: worker.ts tools publishes the plugins with the pinned claude unless daemon.json turns it off, its updater off', () => {
+test('w7004 step 7: worker.ts tools publishes the plugins with the claude the daemon\'s agents run, its updater off, ~/.local/bin behind it', () => {
   assert.equal(REGISTER_ENV.DISABLE_AUTOUPDATER, '1');
-  const src = fs.readFileSync(path.join(import.meta.dirname, '..', 'scripts', 'worker', 'worker.ts'), 'utf8');
-  assert.ok(src.includes("pinnedOff = j.pinnedClaude === 'off';") && src.includes('if (!pinnedOff) claude = pinnedClaude() ?? claude;'));
-  assert.ok(src.indexOf('if (!pinnedOff) claude = pinnedClaude() ?? claude;') < src.indexOf('await publishAgentTools(l.root'), 'before the publish');
+  const pin = () => '/ffw/daemon/app/node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/claude';
+  assert.equal(toolsClaude('/home/u/.local/bin/claude', false, pin), pin(), 'the pinned one over daemon.json claude');
+  assert.equal(toolsClaude('/home/u/.local/bin/claude', true, () => assert.fail('off: not asked')), '/home/u/.local/bin/claude', "'off': daemon.json claude");
+  assert.equal(toolsClaude(undefined, true, pin), undefined, "'off' and no daemon.json claude: the PATH's");
+  assert.equal(toolsClaude('/home/u/.local/bin/claude', false, () => undefined), '/home/u/.local/bin/claude', 'no pinned claude: daemon.json claude, as before');
+  assert.equal(toolsClaude(undefined, false, () => undefined), undefined);
+
+  // The PATH registerAgents.sh gets: the pinned claude's folder, then ~/.local/bin (so the script's own "add ~/.local/bin
+  // first when missing" finds it there and changes nothing), then the rest.
+  const env: NodeJS.ProcessEnv = { PATH: '/usr/bin:/bin' };
+  claudeFirstPath(env, pin(), '/home/u', 'linux');
+  assert.equal(env.PATH, '/ffw/daemon/app/node_modules/@anthropic-ai/claude-agent-sdk-linux-x64:/home/u/.local/bin:/usr/bin:/bin');
+  const w: NodeJS.ProcessEnv = { Path: 'C:\\Windows' };
+  claudeFirstPath(w, 'F:\\ffw\\daemon\\app\\node_modules\\@anthropic-ai\\claude-agent-sdk-win32-x64\\claude.exe', 'C:\\Users\\u', 'win32');
+  assert.equal(w.Path, 'F:\\ffw\\daemon\\app\\node_modules\\@anthropic-ai\\claude-agent-sdk-win32-x64;C:\\Users\\u\\.local\\bin;C:\\Windows');
+  assert.equal(w.PATH, undefined, 'the PATH key keeps its case');
+  const none: NodeJS.ProcessEnv = { PATH: '/usr/bin' };
+  claudeFirstPath(none, undefined, '/home/u', 'linux');
+  claudeFirstPath(none, 'claude', '/home/u', 'linux');
+  assert.equal(none.PATH, '/usr/bin', 'no claude, or a bare name: the PATH as it was');
 });

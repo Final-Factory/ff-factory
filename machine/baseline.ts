@@ -79,7 +79,9 @@ export function pinnedClaude(
 export function isMusl(): boolean {
   if (process.platform !== 'linux') return false;
   try {
-    return !(process.report?.getReport() as { header?: { glibcVersionRuntime?: string } } | undefined)?.header?.glibcVersionRuntime;
+    // No report at all: not musl, as the SDK's picker answers (w7164).
+    const r = process.report?.getReport?.() as { header?: { glibcVersionRuntime?: string } } | undefined;
+    return r ? !r.header?.glibcVersionRuntime : false;
   } catch {
     return false;
   }

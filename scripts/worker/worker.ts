@@ -3298,6 +3298,14 @@ async function updateLocked(root: string, f: UpdateFlags, mayHeal: boolean): Pro
 }
 
 /**
+ * w7004 step 7: the claude `tools` runs the plugin calls with, the one the daemon's agents run (daemon.ts agentClaude): the
+ * pinned one unless daemon.json pinnedClaude is 'off', else daemon.json `claude` (configured), else undefined (the PATH's).
+ */
+export function toolsClaude(configured: string | undefined, pinnedOff: boolean, pinned: () => string | undefined = () => pinnedClaude()): string | undefined {
+  return (pinnedOff ? undefined : pinned()) ?? configured;
+}
+
+/**
  * Publish the latest agent tools on this machine (w1476, server/agentTools.ts). Run by the machine rollout after every
  * verified portal deploy, through the installer's -Tools / --tools form; stops nothing, so running agents carry on.
  */
@@ -3326,8 +3334,7 @@ export async function tools(root: string, ownerFlag?: string): Promise<number> {
   } catch {
     // no daemon.json: Claude Code from PATH
   }
-  // w7004 step 7: the plugin calls run the pinned claude, the one the daemon's agents run, unless daemon.json turns it off.
-  if (!pinnedOff) claude = pinnedClaude() ?? claude;
+  claude = toolsClaude(claude, pinnedOff);
   // w5305: a main install's agents use <root>/claude, as its daemon sets at start (server/claudeHome.ts): the plugins go there,
   // after the legacy settings.json is carried across (once). The person's ~/.claude keeps its own plugins as they are.
   // w5543: and the Medium agents' own folder (<root>/claude-medium, which no worker fence lets a worker write) gets the same
