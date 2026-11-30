@@ -479,13 +479,8 @@ if ($r.Code -ne 0) { throw "tar failed ($($r.Code)): $($r.Out)" }
 `;
 }
 
-/**
- * Stamp the version and install the production dependencies with the chosen node's own npm. `omitOptional` (the install
- * end-to-end test only, w7197) also leaves out the optional ones: the Claude program the SDK brings for this platform
- * (@anthropic-ai/claude-agent-sdk-win32-x64, 351 of the install's 390 MB): 44 s of the test's 67 s on a GitHub Windows runner,
- * and by the other steps' times most of a 167 s run. A real deploy keeps it: the daemon's agents run it.
- */
-export function npmScript(node: string, version: string, appDir?: string, opts: { omitOptional?: boolean } = {}): string {
+/** Stamp the version and install the production dependencies with the chosen node's own npm. */
+export function npmScript(node: string, version: string, appDir?: string): string {
   return `${head({ appDir })}
 $app = Join-Path $F 'app.new'
 Set-Location -LiteralPath $app
@@ -494,7 +489,7 @@ $nodeDir = Split-Path -Parent ${psq(node)}
 $env:Path = $nodeDir + ';' + $env:Path
 $npm = Join-Path $nodeDir 'npm.cmd'
 if (-not (Test-Path -LiteralPath $npm)) { $npm = 'npm.cmd' }
-$r = Invoke-Native $npm @('ci', '--omit=dev',${opts.omitOptional ? " '--omit=optional'," : ''} '--no-audit', '--no-fund', '--loglevel=error')
+$r = Invoke-Native $npm @('ci', '--omit=dev', '--no-audit', '--no-fund', '--loglevel=error')
 if ($r.Code -ne 0) { throw "npm ci failed ($($r.Code)): $($r.Out)" }
 `;
 }

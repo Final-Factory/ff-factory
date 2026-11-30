@@ -608,11 +608,6 @@ test('remote failures say the exit code, whether the timeout killed it, and both
   assert.equal(win.failureDetail({ code: 1, stdout: 'a\nb\n', stderr: 'boom\n' }), 'exit code 1; stderr: boom; stdout: a | b');
 });
 
-test('w7197: a deploy installs the Claude program its agents run; only the install end-to-end test leaves the optional packages out', () => {
-  assert.doesNotMatch(win.npmScript('C:\\n\\node.exe', 'v'), /--omit=optional/);
-  assert.match(win.npmScript('C:\\n\\node.exe', 'v', undefined, { omitOptional: true }), /@\('ci', '--omit=dev', '--omit=optional', '--no-audit'/);
-});
-
 test('windows (real PowerShell): probe, unpack, npm ci, install into an app_dir, the daemon says hello as win32, stop, uninstall', { skip: !onWindowsCi && 'Windows CI only', timeout: 12 * 60_000 }, async (t) => {
   // A user folder with a non-ASCII name, as a Björn would have.
   // w7197: each step's time, said in the log, so a slow run shows which step it was.
@@ -668,16 +663,11 @@ test('windows (real PowerShell): probe, unpack, npm ci, install into an app_dir,
   assert.doesNotMatch(up.stdout, /read-back label .* not set/, up.stdout);
   took('bundle and unpack');
 
-  // w7197: without the 351 MB Claude program (44 of this test's 67 s on a runner, and most of the 167 s of a slow one); the
-  // daemon needs it only to run agents, which this test does not.
-  // w7197: npm's cache is the runner's warm one (setup-node restores it), which the throwaway USERPROFILE would hide, and
-  // npm takes what it has there without asking the registry again.
-  const npmCache = (e?: NodeJS.ProcessEnv) => execFileSync('cmd.exe', ['/d', '/c', 'npm config get cache'], { env: withoutCoverage(e), encoding: 'utf8' }).trim();
-  const cache = npmCache();
-  t.diagnostic(`npm cache: ${cache}; under the test's home npm alone would use ${npmCache(env)}`);
-  const npmEnv = { ...env, npm_config_cache: cache, npm_config_prefer_offline: 'true' };
-  const npm = await runPs(win.npmScript(p.node!, 'abc1234', appDir, { omitOptional: true }), { env: npmEnv, timeoutMs: 8 * 60_000 });
-  assert.ok(!fs.existsSync(path.join(appDir, 'app.new', 'node_modules', '@anthropic-ai', 'claude-agent-sdk-win32-x64')), 'the Claude program is left out');
+  // w7197: npm's own timing log, so a slow step says which of npm's phases it was (the cache is warm: C:\\npm\\cache under
+  // the test's home too, run 46364033483).
+  const npmLogs = path.join(home, 'npm-logs');
+  const npm = await runPs(win.npmScript(p.node!, 'abc1234', appDir), { env: { ...env, npm_config_timing: 'true', npm_config_logs_dir: npmLogs }, timeoutMs: 8 * 60_000 });
+  npmTimes(t, npmLogs, path.join(appDir, 'app.new', 'node_modules'));
   assert.equal(npm.code, 0, npm.stderr || npm.stdout);
   assert.equal(fs.readFileSync(path.join(appDir, 'app.new', 'machine', 'VERSION'), 'utf8').trim(), 'abc1234');
   took('npm ci');
@@ -722,6 +712,32 @@ test('windows (real PowerShell): probe, unpack, npm ci, install into an app_dir,
   assert.ok(n >= 2, `the supervisor and the daemon were stopped (${stop.stdout.trim()})`);
   took('stop');
 });
+
+/** w7197: npm's slowest phases from its debug log, and how many files it wrote, as diagnostics. */
+function npmTimes(t: { diagnostic: (m: string) => void }, logsDir: string, modules: string) {
+  try {
+    const log = fs.readdirSync(logsDir).filter((f) => f.endsWith('-debug-0.log')).map((f) => fs.readFileSync(path.join(logsDir, f), 'utf8')).join('\n');
+    const phases = [...log.matchAll(/timing (\S+) Completed in (\d+)ms/g)].map((m) => [m[1], Number(m[2])] as const).sort((a, b) => b[1] - a[1]);
+    t.diagnostic(`npm phases: ${phases.slice(0, 8).map(([n, ms]) => `${n} ${(ms / 1000).toFixed(1)} s`).join(', ') || '(none logged)'}`);
+  } catch (e) {
+    t.diagnostic(`npm phases: no log (${(e as Error).message})`);
+  }
+  let files = 0;
+  let bytes = 0;
+  const walk = (d: string) => {
+    for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+      if (e.isDirectory()) walk(path.join(d, e.name));
+      else {
+        files++;
+        bytes += fs.statSync(path.join(d, e.name)).size;
+      }
+    }
+  };
+  try {
+    walk(modules);
+  } catch {}
+  t.diagnostic(`npm wrote ${files} files, ${Math.round(bytes / 1e6)} MB, into ${modules}`);
+}
 
 function logs(appDir: string) {
   const dir = path.join(appDir, 'logs');
