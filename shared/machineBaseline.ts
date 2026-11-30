@@ -176,10 +176,11 @@ export function baselineDrift(machines: BaselineMachine[]): Map<MachinePlatform,
  * scripts/worker/tools.sh), the daemon's python (`DAEMON_PYTHON`, server/daemonPythonPin.ts; FF_PYTHON_VERSION) and the agents' (`agentPython`, the same
  * version, server/agentPython.ts, w7004 step 6), the
  * agents' git on Windows (`AGENT_GIT`, server/agentGit.ts) and claude, the Agent SDK's own binary that package-lock.json
- * fixes. Tests keep each equal to its source. A tool with no pin here (gh, uv; git and bash on a Mac or Linux) is
- * compared with its peers only (`baselineDrift`).
+ * fixes, and gh and uv (`PINNED_GH`, `PINNED_UV`, server/uvGhPin.ts, which the installer and the daemon place). Tests keep
+ * each equal to its source. A tool with no pin here (git and bash on a Mac or Linux) is compared with its peers only
+ * (`baselineDrift`).
  */
-const UNIX_PINS = { daemonNode: '24.22.1', agentNode: '24.22.1', python: '3.13.17', agentPython: '3.13.17', claude: '2.1.323' };
+const UNIX_PINS = { daemonNode: '24.22.1', agentNode: '24.22.1', python: '3.13.17', agentPython: '3.13.17', claude: '2.1.323', gh: '2.106.0', uv: '0.13.10' };
 export const PINNED_TOOLS: Record<MachinePlatform, Record<string, string>> = {
   win32: { ...UNIX_PINS, git: '2.56.1.windows.1' },
   darwin: UNIX_PINS,

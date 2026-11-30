@@ -86,4 +86,15 @@ test('w7004 step 7: worker.ts tools publishes the plugins with the claude the da
   claudeFirstPath(none, undefined, '/home/u', 'linux');
   claudeFirstPath(none, 'claude', '/home/u', 'linux');
   assert.equal(none.PATH, '/usr/bin', 'no claude, or a bare name: the PATH as it was');
+
+  // w7166: ~/.local/bin spelled from $HOME as the script spells it, a trailing slash or another case included.
+  const slash: NodeJS.ProcessEnv = { PATH: '/usr/bin', HOME: '/home/u/' };
+  claudeFirstPath(slash, '/pin/claude', '/home/u', 'linux');
+  assert.equal(slash.PATH, '/pin:/home/u//.local/bin:/usr/bin');
+  const cased: NodeJS.ProcessEnv = { Path: 'C:\\Windows', HOME: 'c:/users/u' };
+  claudeFirstPath(cased, 'F:\\pin\\claude.exe', 'C:\\Users\\u', 'win32');
+  assert.equal(cased.Path, 'F:\\pin;c:/users/u\\.local\\bin;C:\\Windows');
+  const posixHome: NodeJS.ProcessEnv = { Path: 'C:\\Windows', HOME: '/c/Users/u' };
+  claudeFirstPath(posixHome, 'F:\\pin\\claude.exe', 'C:\\Users\\u', 'win32');
+  assert.equal(posixHome.Path, 'F:\\pin;C:\\Users\\u\\.local\\bin;C:\\Windows', 'a HOME with no drive letter on Windows: the profile folder');
 });
