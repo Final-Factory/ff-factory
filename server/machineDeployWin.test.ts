@@ -608,6 +608,11 @@ test('remote failures say the exit code, whether the timeout killed it, and both
   assert.equal(win.failureDetail({ code: 1, stdout: 'a\nb\n', stderr: 'boom\n' }), 'exit code 1; stderr: boom; stdout: a | b');
 });
 
+test('w7197: a deploy installs the Claude program its agents run; only the install end-to-end test leaves the optional packages out', () => {
+  assert.doesNotMatch(win.npmScript('C:\\n\\node.exe', 'v'), /--omit=optional/);
+  assert.match(win.npmScript('C:\\n\\node.exe', 'v', undefined, { omitOptional: true }), /@\('ci', '--omit=dev', '--omit=optional', '--no-audit'/);
+});
+
 test('windows (real PowerShell): probe, unpack, npm ci, install into an app_dir, the daemon says hello as win32, stop, uninstall', { skip: !onWindowsCi && 'Windows CI only', timeout: 12 * 60_000 }, async (t) => {
   // A user folder with a non-ASCII name, as a Björn would have.
   // w7197: each step's time, said in the log, so a slow run shows which step it was.
@@ -663,7 +668,10 @@ test('windows (real PowerShell): probe, unpack, npm ci, install into an app_dir,
   assert.doesNotMatch(up.stdout, /read-back label .* not set/, up.stdout);
   took('bundle and unpack');
 
-  const npm = await runPs(win.npmScript(p.node!, 'abc1234', appDir), { env, timeoutMs: 8 * 60_000 });
+  // w7197: without the 351 MB Claude program (44 of this test's 67 s on a runner, and most of the 167 s of a slow one); the
+  // daemon needs it only to run agents, which this test does not.
+  const npm = await runPs(win.npmScript(p.node!, 'abc1234', appDir, { omitOptional: true }), { env, timeoutMs: 8 * 60_000 });
+  assert.ok(!fs.existsSync(path.join(appDir, 'app.new', 'node_modules', '@anthropic-ai', 'claude-agent-sdk-win32-x64')), 'the Claude program is left out');
   assert.equal(npm.code, 0, npm.stderr || npm.stdout);
   assert.equal(fs.readFileSync(path.join(appDir, 'app.new', 'machine', 'VERSION'), 'utf8').trim(), 'abc1234');
   took('npm ci');

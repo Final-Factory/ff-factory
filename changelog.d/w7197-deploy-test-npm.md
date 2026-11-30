@@ -1,0 +1,1 @@
+- The Windows install end-to-end test (server/machineDeployWin.test.ts) leaves the SDK's 351 MB Claude program out of its npm ci, which took 44 s of its 67 s on a GitHub runner and most of a 167 s run that put the file over the 180 s per-file limit; each of its steps now says its time in the log. Real deploys still install it (w7197).
