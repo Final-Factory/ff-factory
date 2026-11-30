@@ -497,9 +497,13 @@ function runnable(p: string): boolean {
  * python (biscuit: Ubuntu ships only python3), so the documented `python "$FF_SKILLS/evidence-gate/pr_evidence.py"` and
  * every other `python …` command run there. It runs that python3 by its full path. Removed again once the machine has a
  * python of its own; Windows has none (its python is `python`). Answers what it did. Nothing trusts it: the merge gate
- * resolves its own python3 outside this worker-writable folder (trustedPython).
+ * resolves its own python3 outside this worker-writable folder (trustedPython). w7004 step 6e: whether a shim is wanted is
+ * decided from the computer's PATH alone, never from the agents' pinned python (pinnedDir): the shim it writes runs the
+ * pinned python3 (else its python) when there is one, the computer's python3 otherwise. So a write after the pinned python
+ * is placed (the retry of a failed start-time write) points the shim at it and never removes it: agents started before
+ * have the shim but not the pinned folder on their PATH.
  */
-export function installPythonShim(bin: string, pathVar = process.env.PATH ?? '', platform: NodeJS.Platform = process.platform, canRun = runnable): 'written' | 'removed' | 'none' {
+export function installPythonShim(bin: string, pathVar = process.env.PATH ?? '', platform: NodeJS.Platform = process.platform, canRun = runnable, pinnedDir?: string): 'written' | 'removed' | 'none' {
   if (platform === 'win32') return 'none';
   const shim = path.join(bin, 'python');
   const dirs = pathVar.split(':').filter((d) => d && path.resolve(d) !== path.resolve(bin));
@@ -512,14 +516,15 @@ export function installPythonShim(bin: string, pathVar = process.env.PATH ?? '',
     return 'removed';
   }
   if (fs.existsSync(shim) && !mine) return 'none';
-  writePythonShim(bin, python3);
+  const pinned = pinnedDir ? ['python3', 'python'].map((n) => path.posix.join(pinnedDir, n)).find((p) => canRun(p)) : undefined;
+  writePythonShim(bin, pinned ?? python3);
   return 'written';
 }
 
 function writePythonShim(bin: string, exe: string): void {
   const shim = path.join(bin, 'python');
   fs.mkdirSync(bin, { recursive: true });
-  fs.writeFileSync(`${shim}.tmp`, `#!/bin/sh\n# FF Factory: python (w5836): this machine has only python3. Written by the machine daemon at start.\nexec "${exe.replace(/(["$`\\])/g, '\\$1')}" "$@"\n`);
+  fs.writeFileSync(`${shim}.tmp`, `#!/bin/sh\n# FF Factory: python (w5836): this machine has only python3. Written by the machine daemon; it runs the agents' pinned python once placed (w7004).\nexec "${exe.replace(/(["$`\\])/g, '\\$1')}" "$@"\n`);
   fs.chmodSync(`${shim}.tmp`, 0o755);
   fs.renameSync(`${shim}.tmp`, shim);
 }

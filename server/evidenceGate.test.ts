@@ -497,3 +497,33 @@ test('w7004 step 6d: a late hit points our python shim at the pinned python, nev
   assert.equal(logs.length, 1);
   assert.match(logs[0], /shim in b .*EACCES/);
 });
+
+test('w7004 step 6e: a shim write after the pinned python is placed (the retry of a failed start write) points the shim at it and never removes it', () => {
+  const bin = path.join(tmpDir('ffpyretry-'), 'shims');
+  const usr = '/usr/bin';
+  const pinned = '/ffw/daemon/agent-python-3.13.17/bin';
+  let runs = new Set([`${usr}/python3`, `${pinned}/python3`, `${pinned}/python`]);
+  const can = (p: string) => runs.has(p);
+  const shim = path.join(bin, 'python');
+  const read = () => fs.readFileSync(shim, 'utf8');
+  // A python3-only computer, the pinned python placed with a python of its own: wanted, and it runs the pinned python3.
+  assert.equal(installPythonShim(bin, usr, 'linux', can, pinned), 'written');
+  assert.ok(read().includes(`exec "${pinned}/python3"`), read());
+  assert.match(read(), /pinned python once placed \(w7004\)/, 'the comment says what it runs');
+  // Written again (the retry each minute): still there, still the pinned one. Before, the pinned folder's python on the
+  // PATH it was given removed it.
+  assert.equal(installPythonShim(bin, usr, 'linux', can, pinned), 'written');
+  assert.ok(read().includes(`exec "${pinned}/python3"`));
+  // No pinned python yet: the computer's python3.
+  assert.equal(installPythonShim(bin, usr, 'linux', can, undefined), 'written');
+  assert.match(read(), /exec "\/usr\/bin\/python3"/);
+  // Pinned folder with nothing runnable: the computer's python3.
+  runs = new Set([`${usr}/python3`]);
+  assert.equal(installPythonShim(bin, usr, 'linux', can, pinned), 'written');
+  assert.match(read(), /exec "\/usr\/bin\/python3"/);
+  // The computer gets a python of its own: removed, as before (the pinned folder comes before it on new agents' PATH).
+  runs = new Set([`${usr}/python3`, `${usr}/python`, `${pinned}/python3`]);
+  assert.equal(installPythonShim(bin, usr, 'linux', can, pinned), 'removed');
+  assert.ok(!fs.existsSync(shim));
+  assert.equal(installPythonShim(bin, usr, 'win32', can, pinned), 'none');
+});
