@@ -3211,7 +3211,7 @@ async function updateLocked(root: string, f: UpdateFlags, mayHeal: boolean): Pro
   const trusted = await machineConfigTrustedSids(taskSid, owner);
   const mc = await machineConfigBefore(config, f, m.machineId, { trustedSids: trusted });
   for (const line of machineConfigBeforeLines(mc)) say(line);
-  if (mc.converge.changed.length) keepDaemonJsonBefore(configFile);
+  if (machineConfigKeepsBefore(mc.converge)) keepDaemonJsonBefore(configFile);
   const o = planUpdate(l.root, m, mc.converge.daemon, token, { ...f, absoluteWorktrees: rel === 'false', ...(owner ? { owner } : {}) });
   if (f.workerFence) say(workerFenceLine(f.workerFence));
   if (f.workerCaps) say(`worker caps: ${f.workerCaps}`);
@@ -3449,6 +3449,11 @@ function readLogTaskThere(): boolean {
   return readLogTaskVerdict(r.stdout ?? '').ok;
 }
 
+/** w7003: the update turns enforce on (its flag, over a daemon.json not on enforce): daemon.json is kept and the file takes it. */
+export function machineConfigTurnsOn(config: Record<string, unknown>, f: { machineConfig?: MachineConfigMode }): boolean {
+  return f.machineConfig === 'enforce' && machineConfigMode(config.machineConfig) !== 'enforce';
+}
+
 /**
  * w6949's enforce stage, before the update writes daemon.json: the file read, its owner checked (only when it would be
  * acted on) and the converge step (shared/machineConfig.ts convergeDaemonConfig). The run's own --machine-config counts.
@@ -3485,7 +3490,8 @@ export async function machineConfigBefore(
     writers = await writersCheck(file);
   }
   const ownerProblem = acted ? await (o.ownerCheck ?? ((p: string) => machineConfigOwnerProblem(p, { platform, trustedSids: o.trustedSids })))(file) : undefined;
-  return { file, converge: convergeDaemonConfig({ daemon, id, platform, read, ownerProblem, writersProblem: writers }), ...(writers ? { writers } : {}), ...(repaired ? { repaired } : {}) };
+  const turnedOn = machineConfigTurnsOn(config, f);
+  return { file, converge: convergeDaemonConfig({ daemon, id, platform, read, ownerProblem, writersProblem: writers, turnedOn }), ...(writers ? { writers } : {}), ...(repaired ? { repaired } : {}) };
 }
 
 /**
@@ -3535,6 +3541,15 @@ async function portalSeesIt(o: InstallOptions, id: string): Promise<boolean> {
   return false;
 }
 
+/**
+ * Whether the update keeps daemon.json.machine-config-before, the put-back of an update not seen through: when it took
+ * values from the file, and when it turns enforce on (w7003 review P2: a failed turn-on goes back to warn, or the next
+ * update, already on enforce, would take the stale file it never wrote). Exported for tests.
+ */
+export function machineConfigKeepsBefore(c: MachineConfigConverge): boolean {
+  return c.changed.length > 0 || c.adopted !== undefined;
+}
+
 /** What the update says before it installs: what the file changed, or why it was held. Exported for tests. */
 export function machineConfigBeforeLines(mc: { file: string; converge: MachineConfigConverge; writers?: string; repaired?: string[] }): string[] {
   const c = mc.converge;
@@ -3555,6 +3570,10 @@ function machineConfigActLines(mc: { file: string; converge: MachineConfigConver
   const forWriters = !!mc.writers && c.held === writersWords(mc.writers);
   if (c.held && forWriters) return [`WARNING: machine config (w7076, enforce): ${mc.file} held for its writers, not acted on: ${c.held}${mc.writers!.startsWith(WRITERS_UNREAD) ? '' : ', still after its repair'}. daemon.json is kept as it was; fix the file's permissions, or set machine_update machine_config_writers warn (its values are then taken, the writers only said).`];
   if (c.held) return [`WARNING: machine config (w6949, enforce): ${mc.file} not acted on: ${c.held}. daemon.json is kept as it was; fix or remove the file, or set machine_update machine_config warn.`];
+  if (c.adopted) {
+    if (!c.adopted.length) return [`Machine config (w6949, enforce): turned on; daemon.json already matches ${mc.file}.`];
+    return [`Machine config (w6949, enforce): turned on, so daemon.json is kept and ${mc.file} takes its ${c.adopted.length} value(s) the file differs on (w7003):`, ...c.adopted.map((x) => `  ${x}`)];
+  }
   const kept = (c.kept ?? []).map((x) => `Machine config (w6949, enforce): ${x}.`);
   if (!c.changed.length) return [`Machine config (w6949, enforce): daemon.json already matches ${mc.file}${kept.length ? ' but for its fence' : ''}.`, ...kept];
   return [`Machine config (w6949, enforce): daemon.json takes ${c.changed.length} value(s) from ${mc.file} (the daemon.json before is kept until the update is seen through):`, ...c.changed.map((x) => `  ${x}`), ...kept];
@@ -3573,9 +3592,15 @@ export async function machineConfigWrite(file: string, c: MachineConfigConverge,
   // (writeMachineConfigFile `expect`) and made again from the file as it is, up to three times.
   for (let attempt = 1; ; attempt++) {
     const out = await machineConfigWriteOnce(file, c, after, o);
-    if (out !== 'raced') return out;
-    if (attempt >= 3) return [`WARNING: machine config (w6949, enforce): ${file} was not written: it kept changing while the update wrote it (3 tries); daemon.json stays as the update wrote it.`];
+    if (out !== 'raced') return turnOnUnwritten(c, file, out);
+    if (attempt >= 3) return turnOnUnwritten(c, file, [`WARNING: machine config (w6949, enforce): ${file} was not written: it kept changing while the update wrote it (3 tries); daemon.json stays as the update wrote it.`]);
   }
+}
+
+/** w7003 review P3: a turn-on whose file was not written leaves enforce on over the stale file, which the next update takes. */
+function turnOnUnwritten(c: MachineConfigConverge, file: string, out: string[]): string[] {
+  if (!c.adopted?.length || !out[0]?.startsWith('WARNING')) return out;
+  return [...out, `WARNING: machine config (w7003): enforce is on, but ${file} still differs from daemon.json on ${c.adopted.length} value(s); the next update takes the file as it is and would undo them. Fix the file, or set machine_update machine_config warn and turn enforce on again.`];
 }
 
 async function machineConfigWriteOnce(file: string, c: MachineConfigConverge, after: Record<string, unknown>, o: { platform?: NodeJS.Platform; trustedSids?: string[]; ownerCheck?: (file: string) => Promise<string | undefined>; owner?: string; repair?: (file: string) => Promise<string[]>; beforeRename?: () => void }): Promise<string[] | 'raced'> {

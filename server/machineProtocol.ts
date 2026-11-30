@@ -225,6 +225,9 @@ export type DaemonSandbox = Omit<MachineSandbox, 'purpose' | 'sessionIds'>;
  */
 export type SignalName = 'turnEnd' | 'permission' | 'result' | 'ended' | 'rateLimit' | 'tempSize' | 'workerCap' | 'junctionRm';
 
+/** Where a forwarded signal came from (w7104): the host start's key and its line's end in out.jsonl, in bytes. */
+export type SignalPos = { host: string; at: number };
+
 /** The refusal of unity and switch on a machine's main clone, by the portal and by the daemon (w536). */
 export const MAIN_CLONE_NO_AGENTS = "a machine's main clone takes no agents (w536): give a sandbox";
 
@@ -532,7 +535,13 @@ export type FromDaemon =
   | { type: 'event'; sessionId: string; event: TranscriptEvent }
   | { type: 'amend'; sessionId: string; seq: number; patch: Partial<TranscriptEvent> }
   | { type: 'delta'; sessionId: string; text: string }
-  | { type: 'signal'; name: SignalName; sessionId: string; arg?: unknown; meta?: { compaction?: CompactionTrigger } }
+  /**
+   * `pos` (w7104): which host start sent it (`host`, the daemon's key for that start, kept in its folder's daemon.key) and
+   * where its line ends in that host's out.jsonl (`at`). A daemon killed between forwarding a signal and saving
+   * daemon.signalled leaves the next daemon to read it again; the portal drops a signal at or before the last one it took
+   * from the same host start. An older daemon, or a host folder from before it, sends none, and nothing is dropped.
+   */
+  | { type: 'signal'; name: SignalName; sessionId: string; arg?: unknown; meta?: { compaction?: CompactionTrigger }; pos?: SignalPos }
   /** A send the daemon could not carry out (limit, bad spec). `host_start` (w691): no agent host could be started for it. */
   | { type: 'failed'; sessionId: string; error: string; reason?: 'host_start' }
   /** An MCP tool call to be answered by the portal. */

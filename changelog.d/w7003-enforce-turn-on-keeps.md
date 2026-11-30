@@ -1,0 +1,1 @@
+- **Turning machine config enforce on keeps daemon.json (w7003):** the update that turns `machine_config enforce` on no longer takes a file left from an earlier enforce, which went stale while the machine was on warn: daemon.json is kept and the file takes it, each difference printed. LothDesktop had lost a `runnerEnvHeal` flag set under warn.

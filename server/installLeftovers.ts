@@ -9,6 +9,7 @@ import { isPublished, type PublishedRecord } from './published.ts';
 import { gitExecFile } from './safeGit.ts';
 import { benchQueueDir } from '../machine/benchQueue.ts';
 import { benchLockDir, pidAlive } from '../machine/benchLock.ts';
+import { bootFor, lockDeadSinceBoot, oursFor } from '../machine/pids.ts';
 import { holdsJob, listenerLog, readListenerLog, runnerCensus } from '../machine/benchRunners.ts';
 import { FFU_SLOTS_DIR, readSlotState } from '../machine/ffuSlots.ts';
 import { cargoUnitHashes, planCargoSweep, sweptUnits, type CargoSweep } from './cargoGraphSweep.ts';
@@ -257,7 +258,7 @@ export interface ProcLite {
  * this install's queue (`<install>/daemon/bench.queue/t*`, w5545, its helper alive): every timing measurement takes one, the timed
  * runner's own (timedRunner.ts takeTicket) and bench_queue.py's `timed` alike.
  */
-export function timingHeld(root: string, inFlight?: string, alive: (pid: number) => boolean = pidAlive): string | undefined {
+export function timingHeld(root: string, inFlight?: string, alive: (pid: number) => boolean = pidAlive, boot = bootFor(alive)): string | undefined {
   if (inFlight) return inFlight;
   const dir = benchQueueDir(benchLockDir(root));
   let names: string[];
@@ -275,6 +276,7 @@ export function timingHeld(root: string, inFlight?: string, alive: (pid: number)
     }
     if (!info || (info.reason !== 'timing' && info.timed_run !== true)) continue;
     if (Number.isInteger(info.pid) && !alive(info.pid as number)) continue;
+    if (Number.isInteger(info.pid) && lockDeadSinceBoot(Date.parse(String(info.created ?? '')), info.pid as number, boot, oursFor(alive))) continue; // w7132
     return `bench ticket ${n} (reason timing${info.what ? `: ${String(info.what).slice(0, 80)}` : ''}) is held or waiting`;
   }
   return undefined;

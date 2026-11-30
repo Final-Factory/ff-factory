@@ -45,12 +45,13 @@ import { DaemonWrites, SlotCaches, asDaemonWrite, idleForRefresh, inFolder, with
 import { makeSharedLockDirs } from './sharedLockPaths.ts';
 import { lockIn } from './lockIn.ts';
 import { playersRpcHandlers, processStartTimes } from './playersBroker.ts';
+import { bootAnchorFile, bootedAtMs, initBootAnchor } from './pids.ts';
 import { brokerLauncher } from './playersLaunch.ts';
 import { longRunsRpcHandlers, longRunsSetting } from './longRuns.ts';
 import { playerFenceFor, type PlayerFence } from './playerFence.ts';
 import { enforcedShimDir, guardOldShimBin, guardShimModes, pathFenceLine, pathFenceMode, readyShimDir, shimDirFor, shimQuarantineDir, unlinkShimBinLink, watchShimBin, retryShimWrite, type ShimModeGuard } from './pathFence.ts';
 import { isSlotRepo } from './slotRepo.ts';
-import { HANG_WATCH, HOST_PROTOCOL, HostedSession, hostFolders, hostStartedAt, hostStartedAtAsync, hostLook, hostNodeArgs, hostPlace, hostsDir, hostsWithPathDir, hostsWithoutTranscripts, pidAlive, readHostState, restageModeOf } from './agentHost.ts';
+import { HANG_WATCH, HOST_PROTOCOL, HostedSession, hostFolders, hostStartedAt, hostStartedAtAsync, hostLook, hostNodeArgs, hostPlace, hostsDir, hostsWithPathDir, hostsWithoutTranscripts, pidAlive, readHostState, restageModeOf, takeSignalPos } from './agentHost.ts';
 import { capsModeOf, jobHelper } from './workerCaps.ts';
 import { junctionRmSignalLine } from '../server/junctionRmWarn.ts';
 import { SelfUpdater, readJson as readJsonFile, type PublishedOrigin } from './selfUpdate.ts';
@@ -81,7 +82,7 @@ import { FileTail, defaultEventsFile } from '../server/maxEvents.ts';
 import { OutsideWatch, outsideWatchFile, readOutsideWatch } from './outsideWatch.ts';
 import { copyTree, removeTree, run } from '../server/proc.ts';
 import { agentClaude, helperReadInFlight, pinnedClaude, probeBaseline } from './baseline.ts';
-import { pinnedAgentPython } from '../server/agentPython.ts';
+import { agentPythonLookup, pinnedAgentPython } from '../server/agentPython.ts';
 import { DAEMON_PYTHON } from '../server/daemonPythonPin.ts';
 import { machineConfigRecheckDelay, machineConfigTrust, readMachineConfigReport, writeMachineConfigPortal } from './machineConfig.ts';
 import { PINNED_TOOLS, type MachineBaseline } from '../shared/machineBaseline.ts';
@@ -126,7 +127,7 @@ import type { MoveRescueReport } from '../server/moveRescue.ts';
 import { FfuSlotAutoSweep } from './ffuSlotAutoSweep.ts';
 import { agentNodePathDir, shimNode } from '../server/agentNode.ts';
 import { hasOwnGithub, holdKeychainLeg, judgeToolLeg, KEYCHAIN_MACH_SERVICES, keychainHeld, keychainHoldFile, machineGhEnv, machineGhToken, ownerReadDenied, ownerRunWiring, ownerSocketDenyArgs, ownerSocketPaths, ownerSocketProbeTargets, ownerToolLegs, PROBE_KEYCHAIN_ITEM, sayOwnerRules, sayOwnerLabels, ownerLabelTargets, ownerLabelMode, ghLoginStorage, machineGhStatusEnv, ghLoginToFile, ghLoginToKeyring, realGhRun, OWNER_GH_MOVED_NOTE, workerGhConfigDir, type ToolLegVerdict } from './ownerSecrets.ts';
-import { installPythonShim, trustedGh, useDaemonGh } from './evidenceGate.ts';
+import { installPythonShim, repointPythonShims, trustedGh, useDaemonGh } from './evidenceGate.ts';
 import { ghAppPaths, ghAppRunEnv, ghAppSessionSetup, installGhAppShims, refreshSessionTokens, sessionTokensDir, writeGhAppTokens, type GhAppSetup } from './ghApp.ts';
 import { fetchAttachment, fetchAttachments, publishAttachmentFromMachine } from './attachments.ts';
 import { prepareInbox } from '../server/attachments.ts';
@@ -1770,7 +1771,9 @@ export class Daemon {
         // w6266: the junction rm warning's line is kept in daemon.log (the host's own log goes with its folder).
         const jl = name === 'junctionRm' ? junctionRmSignalLine(arg) : undefined;
         if (jl) log(jl);
-        this.out({ type: 'signal', name, sessionId: s.info.id, arg: name === 'permission' ? undefined : arg, ...(meta?.compaction ? { meta: { compaction: meta.compaction } } : {}) });
+        // w7104: where an agent host's signal came from, so the portal drops one the next daemon reads again.
+        const pos = takeSignalPos(s, name);
+        this.out({ type: 'signal', name, sessionId: s.info.id, arg: name === 'permission' ? undefined : arg, ...(meta?.compaction ? { meta: { compaction: meta.compaction } } : {}), ...(pos ? { pos } : {}) });
         this.awake();
       });
     }
@@ -2522,6 +2525,8 @@ export class Daemon {
     } catch (e) {
       log(`agent hosts: could not look for them: ${(e as Error).message}`);
     }
+    // w7132: this boot's earliest boot time, kept across daemon restarts, for the before-boot rule of the lock readers (pids.ts).
+    if (this.cfg.root) initBootAnchor(bootAnchorFile(this.cfg.root));
     this.startGuard();
     this.startSlotFence();
     this.startSlotHomes();
@@ -2591,6 +2596,8 @@ export class Daemon {
     // The sandboxes' editors (state, hang/crash watch), their git status, the disk guard and the idle-editor stop.
     // A first look at once: until it, the portal shows every sandbox's git as "not read yet" (and its editor stopped).
     this.timers.push(setInterval(loopLabel('timer pool.tick', () => void this.pool.tick()), 30_000));
+    // w7132: sample the boot each minute, so a clock step between lock reads cannot move the anchor later (pids.ts bootedAtMs).
+    this.timers.push(setInterval(loopLabel('timer bootAnchor', () => void bootedAtMs()), 60_000));
     void this.pool.tick();
     // w4672: a hello that offered no update over the link (root.json unreadable then: its Dev Drive not yet attached) is
     // offered again once the install record is back, without waiting for the next reconnect.
@@ -2619,6 +2626,8 @@ export class Daemon {
       installPrShim(bin, node);
       // w5836: python where a macOS or Linux machine has only python3, for the documented `python "$FF_SKILLS/…"` commands.
       // w7004 step 6: it looks in the agents' python's folder first, the one their PATH has before the computer's.
+      // w7004 step 6d: each folder it is written in is kept, so a late hit on the agents' python rewrites it there.
+      this.pythonShimBins.add(bin);
       installPythonShim(bin, [this.agentPythonDir(), process.env.PATH].filter(Boolean).join(path.delimiter));
       // ffu-slot (w3764): a worker's ffu checkout with a warm cargo target, leased from <install>/ffu-sandboxes.
       installFfuSlotShim(bin, cleanupFactsFile(appDirOfConfig(this.cfg)), FFU_SLOTS_DEFAULT_MAX, node);
@@ -4791,21 +4800,20 @@ export class Daemon {
   private pinnedUvMemo?: { uv: string; uvx: string } | null;
   private pinnedGhMemo?: string | null;
   private pinnedClaudeMemo?: string | null;
-  private pinnedPythonMemo?: string | null;
+  private readonly pythonShimBins = new Set<string>();
   /**
    * w7004 step 6: the folder of the agents' python (server/agentPython.ts pinnedAgentPython: Windows `<root>\tools\python`
    * once its stamp checks, Mac and Linux `<daemon folder>/agent-python-<version>/bin`), decided once and logged; undefined
-   * keeps the python on PATH, as before. Never the daemon's own python (the trusted one the guard runs).
+   * keeps the python on PATH, as before. Never the daemon's own python (the trusted one the guard runs). A miss is looked
+   * at again a minute later: an update restarts the daemon before its tools step places the python (BEAST, 23:09 then
+   * 23:13), and a miss kept for the daemon's life left agents on the PATH's python until the next update (w7004 step 6d).
    */
-  private agentPythonDir(): string | undefined {
-    if (this.pinnedPythonMemo === undefined) {
-      let why = 'not found';
-      const found = pinnedAgentPython(this.cfg.root, appDirOfConfig(this.cfg), process.platform, { why: (w) => (why = w) });
-      this.pinnedPythonMemo = found ?? null;
-      log(found ? `python: agents run the pinned python ${DAEMON_PYTHON.version} in ${found} (w7004)` : `python: the agents' pinned python is not placed here yet (${why}); keeping the python on PATH`);
-    }
-    return this.pinnedPythonMemo ?? undefined;
-  }
+  private readonly agentPythonDir = agentPythonLookup((why) => pinnedAgentPython(this.cfg.root, appDirOfConfig(this.cfg), process.platform, { why }), {
+    log,
+    // The Mac and Linux python shim was written from the miss, with the computer's python3: point it at the pinned one,
+    // in every folder it was written in (one that fails is logged and the rest still are).
+    lateHit: (dir) => repointPythonShims(this.pythonShimBins, dir, log),
+  });
   /**
    * w7004 step 5: the claude this daemon's agents run (and its Low copy, its usage probe and its baseline's `claude`),
    * decided once and logged: the pinned one (baseline.ts pinnedClaude) unless daemon.json `pinnedClaude` is 'off', else
