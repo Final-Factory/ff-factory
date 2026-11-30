@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { linuxWriters, machineConfigWriters, macWriters, repairMachineConfigWriters, windowsWritersProblem, WRITERS_UNREAD } from './machineConfigWriters.ts';
+import { inheritedNote, linuxWriters, machineConfigWriters, macWriters, repairMachineConfigWriters, windowsWritersProblem, WRITERS_UNREAD } from './machineConfigWriters.ts';
 import { machineConfigTrust, readMachineConfigReport, writeMachineConfigFile, writeMachineConfigPortal } from './machineConfig.ts';
 import { CONFIG_DAEMON_KEYS, SWITCH_DAEMON_KEYS, convergeDaemonConfig, machineConfigLine, machineConfigWritersMode, sanitizeMachineConfigReport, workerFenceOf, type MachineConfigReport } from '../shared/machineConfig.ts';
 import { machineConfigBefore, machineConfigBeforeLines, machineConfigWritersFlag } from '../scripts/worker/worker.ts';
@@ -375,4 +375,12 @@ test('w7076 probes (w7145 P1): a file read and then gone by the writers check is
 test('w7076 probes (w7145 P3): a folder\'s own inherited grant says the folder above it', () => {
   const out = ['obj dir', 'owner S-1-5-32-544', 'label ok', 'ace Allow 1245631 0 True S-1-5-11 NT AUTHORITY\\Authenticated Users', 'obj file', `owner ${me}`, 'label ok', `me ${me}`, 'end'].join('\n');
   assert.match(windowsWritersProblem(out) ?? '', / on its folder \(inherited from the folder above it, which icacls \/reset keeps\)$/);
+});
+
+test('w7076 (w7146 P3): the repair\'s inherited note reads only the clause at an item\'s end, not an account name', () => {
+  const tail = ' (inherited from the folder above, which icacls /reset keeps)';
+  assert.match(inheritedNote(`Users (S-1-5-32-545) can write data on the file${tail}`), /close them there/);
+  assert.match(inheritedNote(`Everyone (S-1-1-0) can write data on the file; Users (S-1-5-32-545) can write data on its folder (inherited from the folder above it, which icacls /reset keeps)`), /close them there/);
+  assert.equal(inheritedNote(`odd${tail} (S-1-5-21-9) can write data on the file`), '', 'the words inside an account name add nothing');
+  assert.equal(inheritedNote('Everyone (S-1-1-0) can write data on the file'), '');
 });
