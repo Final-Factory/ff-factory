@@ -1029,6 +1029,76 @@ test('w7265: the heal that closes a rollback with a Disabled daemon task starts 
   assert.ok(s.failed[B]);
 });
 
+test('w7285: a lead-only revert that dies in its rollback does not mark the target failed, so the instance follows it again', async () => {
+  const w = world(['demo']);
+  const s = stableState(w.root);
+  w.up.demo = false;
+  w.off.add('ffdemo-portal');
+  w.head.demo = B;
+  s.rolling = { demo: { from: A, to: B, at: '2026-11-14T19:59:00Z', step: 'update', tasks: ['ffdemo-portal'], attempts: 1, pid: 1 } };
+  w.setLead(A.slice(0, 7));
+  const health = w.d.health;
+  // Pass 1: the heal goes back because the lead did, and dies while it waits for A's health.
+  w.d.health = async (url) => {
+    if (url !== LEAD && w.head.demo === A) throw new Error('killed while it waited for health');
+    return health(url);
+  };
+  await tick(w.list, s, w.d).catch(() => undefined);
+  const disk = JSON.parse(JSON.stringify(w.saved.at(-1))) as State;
+  assert.equal(disk.rolling?.demo.step, 'rollback');
+  assert.equal(disk.rolling?.demo.leadOnly, true);
+  // Pass 2, from what is on disk: the next heal finishes going back.
+  w.d.health = health;
+  w.up.demo = false;
+  w.off.add('ffdemo-portal');
+  await tick(w.list, disk, w.d);
+  assert.equal(w.head.demo, A);
+  assert.equal(disk.rolling, undefined);
+  assert.equal(disk.failed[B], undefined, 'the target did not fail here');
+  assert.ok(w.log.some((l) => /the lead had gone back to it/.test(l)), w.log.join(' | '));
+  // Pass 3: the lead is on B again; the instance follows it.
+  w.setLead(B.slice(0, 7));
+  disk.leader = { sha: B.slice(0, 7), since: '2026-11-14T19:00:00Z' };
+  const r = await tick(w.list, disk, w.d);
+  assert.deepEqual(r.rolled, ['demo']);
+  assert.equal(w.head.demo, B);
+});
+
+test('w7285: a lead-only go-back that reaches the give-up marks nothing failed, and its ALERT says the portal answers', async () => {
+  const w = world(['demo']);
+  const s = stableState(w.root);
+  w.up.demo = false;
+  w.off.add('ffdemo-portal');
+  s.rolling = { demo: { from: A, to: B, at: '2026-11-14T19:59:00Z', step: 'rollback', tasks: ['ffdemo-portal'], attempts: 3, pid: 1, leadOnly: true } };
+  await tick(w.list, s, w.d);
+  assert.equal(s.failed[B], undefined);
+  assert.deepEqual([...w.off], []);
+  assert.match(s.alerts?.demo ?? '', /it answers on aaaaaaa.*gave up/);
+  assert.doesNotMatch(s.alerts?.demo ?? '', /does not answer/);
+});
+
+test('w7285: a task-state read that fails keeps the ALERT of an answering portal whose daemon task is Disabled, and says so', async () => {
+  const w = world(['demo']);
+  w.list.instances[0].daemonInApp = true;
+  w.list.instances[0].daemonTask = 'ffdemo-daemon';
+  w.head.demo = B;
+  w.off.add('ffdemo-daemon');
+  const s = stableState(w.root);
+  await tick(w.list, s, w.d);
+  assert.match(s.alerts?.demo ?? '', /ffdemo-daemon are Disabled/);
+  const disabled = w.d.disabled;
+  w.d.disabled = () => {
+    throw new Error('powershell timed out');
+  };
+  await tick(w.list, s, w.d);
+  assert.match(s.alerts?.demo ?? '', /ffdemo-daemon are Disabled/, 'kept while the read fails');
+  assert.ok(w.log.some((l) => /could not be read \(powershell timed out\); its ALERT is kept/.test(l)), w.log.join(' | '));
+  w.d.disabled = disabled;
+  w.off.delete('ffdemo-daemon');
+  await tick(w.list, s, w.d);
+  assert.equal(s.alerts?.demo, undefined, 'a good read with every task enabled ends it');
+});
+
 test('w7265: the lock is created exclusively; a stale one is taken over once and said, a live one is not', (t) => {
   const dir = tmpDir('w7265-take-', t);
   const lock = path.join(dir, 'update-all.lock');
