@@ -11,6 +11,7 @@ import {
   startFileOf,
   startFileText,
   startupEntryText,
+  type StartEntry,
   type StartIo,
   type StartMode,
 } from '../machine/runnerStart.ts';
@@ -52,16 +53,20 @@ test('startFileOf: runner-start in the host folder, on each OS', () => {
   assert.equal(startFileOf('/home/x/ffw', 'linux'), '/home/x/ffw/runner-start/start-runner.sh');
 });
 
-test('hostFolderOf: the install record, never a drive in the code', () => {
+test('hostFolderOf: where the daemon folder really is, off a late drive; never a drive in the code', () => {
   // LothDesktop: root V:\ffw on its Dev Drive, host D:\work\ffw (worker.ts anchorOf)
-  assert.equal(hostFolderOf('V:\\ffw', { devDrive: { rootOnDrive: true, host: LOTH } }), LOTH);
-  // BEAST and any root not on its own Dev Drive: the root is the host
-  assert.equal(hostFolderOf(BEAST, { devDrive: { rootOnDrive: false, host: 'C:\\x' } }), BEAST);
-  assert.equal(hostFolderOf(BEAST, {}), BEAST);
-  assert.equal(hostFolderOf('/home/x/ffw', { platform: 'linux' }), '/home/x/ffw');
-  assert.equal(hostFolderOf('V:\\ffw', { devDrive: { rootOnDrive: true } }), 'V:\\ffw');
+  assert.equal(hostFolderOf('V:\\ffw', { devDrive: { rootOnDrive: true, host: LOTH } }, undefined, 'win32'), LOTH);
+  // the same root with no devDrive record: the daemon folder's parent still says D:\work\ffw
+  assert.equal(hostFolderOf('V:\\ffw', {}, 'D:\\work\\ffw\\daemon', 'win32'), LOTH);
+  // BEAST: F:\ffw\daemon is a junction into C:\ffw-anchor (docs/worker-root.md 2.2), F: is a Dev Drive remounted after boot
+  assert.equal(hostFolderOf('F:\\ffw', { outside: [] }, 'C:\\ffw-anchor\\daemon', 'win32'), 'C:\\ffw-anchor');
+  // a root that holds its own daemon folder is its own host; Windows paths are not case sensitive
+  assert.equal(hostFolderOf('F:\\ffw', {}, 'f:\\FFW\\daemon', 'win32'), 'F:\\ffw');
+  assert.equal(hostFolderOf('F:\\ffw', {}, undefined, 'win32'), 'F:\\ffw');
+  assert.equal(hostFolderOf('/home/x/ffw', { platform: 'linux' }, '/home/x/ffw/daemon', 'linux'), '/home/x/ffw');
+  assert.equal(hostFolderOf('/home/x/ffw', {}, '/home/x/FFW/daemon', 'linux'), '/home/x/FFW', 'POSIX paths are case sensitive');
   // unreadable root.json: nothing this look
-  assert.equal(hostFolderOf('V:\\ffw', undefined), undefined);
+  assert.equal(hostFolderOf('V:\\ffw', undefined, 'D:\\work\\ffw\\daemon', 'win32'), undefined);
 });
 
 test('startFileText: the same bytes for any appDir; Windows CRLF ASCII without timeout, POSIX LF with a shebang', () => {
@@ -70,6 +75,7 @@ test('startFileText: the same bytes for any appDir; Windows CRLF ASCII without t
   assert.ok(!win.includes('D:\\') && !win.includes('F:\\') && !win.includes('V:\\'), 'no machine path inside');
   assert.ok(/^[\x00-\x7f]*$/.test(win), 'ASCII only');
   assert.ok(win.startsWith('@echo off\r\n'));
+  assert.ok(win.includes('\r\nsetlocal\r\n') && win.includes(':go\r\nset "tries="\r\nstart '), 'the counter stays out of the runner');
   assert.ok(win.includes('w7115') && win.includes('FF Factory'));
   assert.equal(win.replace(/\r\n/g, '').includes('\n'), false, 'no LF-only line');
   assert.ok(win.endsWith('\r\n'));
@@ -109,6 +115,16 @@ test('ensureStartFile: written once, same after, drift rewritten, atomic, chmod 
   const sh = '/h/ffw/runner-start/start-runner.sh';
   assert.equal(ensureStartFile('/h/ffw', 'linux', px.io), 'written');
   assert.deepEqual(px.calls, ['mkdir /h/ffw/runner-start', `write ${sh}.tmp`, `chmod ${sh}.tmp`, `rename ${sh}.tmp ${sh}`]);
+
+  // the right bytes but the execute bit lost: chmod again, nothing rewritten
+  let exec = false;
+  const bit = fakeIo({ [sh]: startFileText('linux') }, { executable: () => exec });
+  assert.equal(ensureStartFile('/h/ffw', 'linux', bit.io), 'written');
+  assert.deepEqual(bit.calls, [`chmod ${sh}`]);
+  exec = true;
+  bit.calls.length = 0;
+  assert.equal(ensureStartFile('/h/ffw', 'linux', bit.io), 'same');
+  assert.deepEqual(bit.calls, []);
 });
 
 test('ensureStartFile: a failing write is reported, never thrown', () => {
@@ -147,10 +163,11 @@ test('startupEntryText: the one .cmd that names the runner folder as a whole pat
   assert.equal(startupEntryText('V:\\ffw\\ffu-runners\\zz', dir, io), undefined);
   // two entries for one runner: neither is taken (runnerMove.ts's swap asks for exactly one too)
   files[`${dir}\\again.cmd`] = files[`${dir}\\other.cmd`]!;
-  assert.equal(startupEntryText('V:\\ffw\\ffu-runners\\a', dir, io), undefined);
+  assert.deepEqual(startupEntryText('V:\\ffw\\ffu-runners\\a', dir, io), { many: 2 });
+  assert.equal(classifyStart('win32', { many: 2 }, FILE), 'many');
 });
 
-function make(over: { runners?: PlacedRunner[]; entries?: Record<string, string | undefined>; mode?: StartMode; files?: Record<string, string>; io?: Partial<StartIo>; owned?: (r: PlacedRunner) => boolean } = {}) {
+function make(over: { runners?: PlacedRunner[]; entries?: Record<string, StartEntry>; mode?: StartMode; files?: Record<string, string>; io?: Partial<StartIo>; owned?: (r: PlacedRunner) => boolean } = {}) {
   const lines: string[] = [];
   const f = fakeIo(over.files ?? {}, over.io);
   const state = { runners: over.runners ?? [], entries: over.entries ?? {}, mode: over.mode ?? 'warn' };
@@ -189,6 +206,10 @@ test('RunnerStart: each line once, again when a class changes, writes only the s
   await t.rs.tick();
   assert.deepEqual(t.lines.slice(n), [`runner start: ffu-b (${B.root}): starts through the standard file (w7115)`]);
 
+  t.state.entries[B.root] = { many: 2 };
+  await t.rs.tick();
+  assert.deepEqual(t.lines.slice(n + 1), [`runner start: ffu-b (${B.root}): 2 Startup files start it, not one (w7115, warn: nothing changed)`]);
+
   // the only paths written or renamed are the start file and its .tmp
   for (const c of t.f.calls) assert.ok(c.includes('runner-start'), c);
 });
@@ -213,6 +234,10 @@ test('RunnerStart: a file edited back is put right and said again; same says not
   await t.rs.tick();
   assert.equal(wrote(), 2);
   assert.equal(t.lines.length, 3, 'the runner line is not said again');
+  // deleted again after a write: the next write is said too
+  delete t.f.files[FILE];
+  await t.rs.tick();
+  assert.equal(wrote(), 3);
   assert.equal(t.f.files[FILE], startFileText('win32'));
 });
 

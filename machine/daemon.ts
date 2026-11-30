@@ -1610,14 +1610,26 @@ export class Daemon {
           }
         : {}),
     });
-    // w7115 (warn only): the standard start file in the host folder the install record names (root.json, hostFolderOf) and,
-    // per ffu runner this install owns, what its logon start entry runs (machine/runnerStart.ts). Reads the runner's entry,
-    // writes none; root.json and daemon.json read at each look.
+    // w7115 (warn only): the standard start file in the host folder, where the daemon's folder really is off a late drive
+    // (hostFolderOf: root.json's devDrive.host, BEAST's C:\ffw-anchor junction target, else the root) and, per ffu runner this
+    // install owns, what its logon start entry runs (machine/runnerStart.ts). Reads the runner's entry, writes none; root.json
+    // and daemon.json read at each look.
     const startRoot = real ? cfg.root : undefined;
+    // async: a synchronous realpath took 55.8 s on BEAST (w6486); <root>/daemon first (BEAST's junction), else the daemon's folder
+    const daemonReal = async (root: string) => {
+      for (const p of [path.join(root, 'daemon'), appDirOfConfig(cfg)]) {
+        try {
+          return await fs.promises.realpath(p);
+        } catch {
+          // not there (LothDesktop's V:\ffw\daemon): the next
+        }
+      }
+      return undefined;
+    };
     this.runnerStart = new RunnerStart({
       platform: process.platform === 'win32' || process.platform === 'darwin' ? process.platform : 'linux',
       // only an install with a worker root; an unreadable root.json (the drive not attached yet) skips the look
-      host: () => (startRoot ? hostFolderOf(startRoot, readJsonFile<unknown>(path.join(startRoot, 'root.json'))) : undefined),
+      host: async () => (startRoot ? hostFolderOf(startRoot, readJsonFile<unknown>(path.join(startRoot, 'root.json')), await daemonReal(startRoot), process.platform === 'win32' ? 'win32' : 'linux') : undefined),
       owned: (r) => isFfuRunner(readRegistration(r.root)) && owners.owns(r.root, process.platform === 'linux' ? 'runner units' : 'runner env'),
       runners: placeRunners,
       entry: (r) => {
@@ -1638,6 +1650,7 @@ export class Daemon {
         mkdir: (p) => void fs.mkdirSync(p, { recursive: true }),
         rename: (a, b) => fs.renameSync(a, b),
         chmod: (p) => fs.chmodSync(p, 0o755),
+        executable: (p) => (fs.statSync(p).mode & 0o111) !== 0,
       },
       log: (line) => log(line),
       mode: () => {

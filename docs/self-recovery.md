@@ -479,10 +479,13 @@ on only with lothsahn's go: BEAST first ("Go on BEAST"). Tests: `server/w7019Run
 ### One start file for every ffu runner at logon (w7115)
 
 Every ffu CI runner should start at logon through one standard start file, not through a Startup file of its own that
-names the runner's folder. The file lives in the machine's host folder as its install record names it (`<root>/root.json`,
-read at every look: `devDrive.host` for a root on its own Dev Drive, as the installer's `anchorOf`; otherwise the root
-itself): `D:\work\ffw\runner-start\start-runner.cmd` on LothDesktop, `F:\ffw\runner-start\start-runner.cmd` on BEAST,
-`<root>/runner-start/start-runner.sh` on macOS and Linux. No drive is written in the code, and `runner-start` is one of
+names the runner's folder. The file lives in the machine's host folder, where the daemon's own folder really is, off any
+drive that attaches after boot (`hostFolderOf`, read at every look): `devDrive.host` in `<root>/root.json` for a root on its
+own Dev Drive (the installer's `anchorOf`); else the parent of `<root>/daemon`'s real path when that is a junction out of the
+root (BEAST: `F:\ffw\daemon` into `C:\ffw-anchor`, docs/worker-root.md 2.2, since `F:` is itself a Dev Drive the boot mount
+reattaches); else the root. That gives `D:\work\ffw\runner-start\start-runner.cmd` on LothDesktop,
+`C:\ffw-anchor\runner-start\start-runner.cmd` on BEAST, and `<root>/runner-start/start-runner.sh` on macOS and Linux. No
+drive is written in the code, and `runner-start` is one of
 the host folder's own entries (`scripts/worker/driveRoot.ts` `HOST_FILES`), so an uninstall removes it and a reinstall
 into the host folder accepts it. When `root.json` cannot be read the look does nothing. It is not inside the worker root because
 LothDesktop's root `V:\ffw` is a Dev Drive a startup task attaches about 30 s after boot: at logon `V:` can still be missing,
@@ -498,7 +501,7 @@ of an OS), and says once per change:
 
 and, for each ffu runner this install owns (its registration's labels, as `runnerPlace.ts` `isFfuRunner`, and
 `runnerOwner.ts`; a machine with none gets no file), whether the logon start entry (Windows: the one `*.cmd` in the user's Startup folder that names
-the runner's folder, none when two do; Linux and macOS: its unit file or plist) runs it through the standard file, runs it directly (with the
+the runner's folder, said as "N Startup files start it" when more than one does; Linux and macOS: its unit file or plist) runs it through the standard file, runs it directly (with the
 entry it should have), or was not found. Nothing else is written: no Startup `.cmd`, plist or unit is changed.
 
 The enforce stage is a later pull request, on lothsahn's approval ("Yes: rewrite each runner's own Startup file on C: on every
