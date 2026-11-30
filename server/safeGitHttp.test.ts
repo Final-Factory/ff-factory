@@ -6,7 +6,7 @@ import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { REPO_LFS_URL, parseScan, refusal, scannedOverrides } from './safeGit.ts';
+import { LFSCONFIG_SCOPE, REPO_LFS_URL, lfsConfigArgs, lfsConfigRows, lfsSkipSmudge, parseScan, refusal, repoLfs, scannedOverrides } from './safeGit.ts';
 import { run } from './proc.ts';
 
 // w6100 (w6091's review of #1367, follow-up B): a repository's own config can send the daemon's https calls through a proxy
@@ -48,6 +48,126 @@ test('w6100: warn-only for now: a network call with a repository-set git-lfs URL
   assert.equal(refusal(['fetch'], rows([['global', 'lfs.url\n/u'], ['local', 'lfs.url\n/x']])), undefined);
   assert.equal(warned.length, 0, 'no remote, or the user sets the key too: nothing to log');
   assert.match(refusal(['fetch'], rows([['local', 'http.proxy\nhttp://127.0.0.1:1'], ['local', 'lfs.url\n/x']]))!, /w6998/, "w6998's refusal comes first");
+});
+
+test("w7262's review: a repository-set endpoint off the network, .lfsconfig rows, and the LFS default remote", (t) => {
+  const warned: string[] = [];
+  t.mock.method(console, 'warn', (m: string) => warned.push(m));
+  const local = rows([['local', 'lfs.url\nSECRETVALUE']]);
+  // Finding 1: a call that can smudge is logged in warn mode, and gets no LFS download once enforced.
+  assert.equal(lfsSkipSmudge(['-C', 'x', 'checkout', '--', 'f.bin'], local, 'warn'), false);
+  assert.equal(warned.length, 1);
+  assert.match(warned[0], /^safeGit \(w6100, warn-only\): would skip the LFS download of git checkout: the repository's own config sets lfs\.url/);
+  assert.doesNotMatch(warned[0], /SECRETVALUE/);
+  assert.equal(lfsSkipSmudge(['checkout', '--', 'f.bin'], local, 'enforce'), true);
+  assert.equal(lfsSkipSmudge(['status'], local, 'enforce'), true, 'enforced, no call of that checkout downloads');
+  warned.length = 0;
+  assert.equal(lfsSkipSmudge(['status'], local, 'warn'), false);
+  assert.equal(lfsSkipSmudge(['fetch'], local, 'enforce'), false, "a network call is lfsUrlRefusal's");
+  assert.equal(lfsSkipSmudge(['checkout'], rows([['global', 'lfs.url\n/u'], ['local', 'lfs.url\n/x']]), 'enforce'), false, 'the user sets it too');
+  assert.equal(warned.length, 0, 'status never smudges, so it is not logged');
+  // Finding 3: the default LFS remote counts; git-lfs's own access mode in .git/config does not.
+  assert.equal(repoLfs(rows([['local', 'remote.lfsdefault\nplanted']]))?.key, 'remote.lfsdefault');
+  assert.equal(repoLfs(rows([['local', 'remote.lfspushdefault\nplanted']]))?.key, 'remote.lfspushdefault');
+  assert.equal(repoLfs(rows([['local', 'lfs.https://github.com/o/r.git/info/lfs.access\nbasic']])), undefined);
+  // Finding 2: anything read from .lfsconfig counts, its access mode too, and a file git cannot read counts as set.
+  assert.equal(repoLfs(parseScan(lfsConfigRows(0, 'lfs.http://127.0.0.1:1/x.access\nbasic\0')))?.scope, LFSCONFIG_SCOPE);
+  assert.equal(repoLfs(parseScan(lfsConfigRows(1, ''))), undefined);
+  assert.match(repoLfs(parseScan(lfsConfigRows(128, '')))!.key, /unreadable/);
+  assert.deepEqual(scannedOverrides(parseScan(lfsConfigRows(0, 'lfs.url\nhttp://127.0.0.1:1/x\0'))), [], 'nothing of .lfsconfig is overridden');
+  assert.equal(lfsConfigArgs(['status'], undefined), undefined, 'status starts no git-lfs, so .lfsconfig is not read');
+});
+
+/** A git-lfs endpoint on 127.0.0.1 that only counts the batch requests reaching it. */
+async function lfsEndpoint() {
+  const hits: string[] = [];
+  const server = http.createServer((req, res) => {
+    hits.push(`${req.method} ${req.url}`);
+    req.resume();
+    res.statusCode = 404;
+    res.end();
+  });
+  const port = await new Promise<number>((r) => server.listen(0, '127.0.0.1', () => r((server.address() as net.AddressInfo).port)));
+  return { url: `http://127.0.0.1:${port}/x/info/lfs`, hits, close: () => server.close() };
+}
+
+const hasLfs = hasGit && spawnSync('git', ['lfs', 'version']).status === 0;
+
+test("w7262's review: a fenced checkout's smudge with a repository-set lfs.url or .lfsconfig is logged", { skip: !hasLfs }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'safegitlfs-'));
+  const ep = await lfsEndpoint();
+  const warned: string[] = [];
+  t.mock.method(console, 'warn', (m: string) => warned.push(m));
+  try {
+    const git = (cwd: string, ...a: string[]) => {
+      const r = spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@users.noreply.github.com', ...a], { cwd, encoding: 'utf8' });
+      assert.equal(r.status, 0, `git ${a.join(' ')}: ${r.stderr}`);
+      return r.stdout;
+    };
+    const work = path.join(root, 'work');
+    git(root, 'init', '-q', '-b', 'main', work);
+    fs.writeFileSync(path.join(work, '.gitattributes'), '*.bin filter=lfs diff=lfs merge=lfs -text\n');
+    // A pointer to an object this machine does not have, so the smudge must download it.
+    fs.writeFileSync(path.join(work, 'f.bin'), `version https://git-lfs.github.com/spec/v1\noid sha256:${'ab'.repeat(32)}\nsize 3\n`);
+    git(work, 'add', '.');
+    git(work, 'commit', '-qm', 'init');
+    const env: NodeJS.ProcessEnv = { ...process.env, GIT_TERMINAL_PROMPT: '0' };
+    for (const k of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy']) delete env[k];
+    const leg = async (what: string, plant: () => void, unplant: () => void, says: RegExp) => {
+      plant();
+      fs.rmSync(path.join(work, 'f.bin'), { force: true });
+      ep.hits.length = 0;
+      warned.length = 0;
+      await run('git', ['-C', work, 'checkout', '--', 'f.bin'], { env, timeoutMs: 60_000 });
+      assert.match(ep.hits.join('\n'), /POST \/x\/info\/lfs\/objects\/batch/, `${what}: the smudge reached the endpoint (warn-only still makes the call)`);
+      assert.equal(warned.filter((w) => says.test(w)).length, 1, `${what}: logged once: ${warned.join(' | ')}`);
+      unplant();
+    };
+    await leg(
+      'local lfs.url',
+      () => git(work, 'config', 'lfs.url', ep.url),
+      () => git(work, 'config', '--unset', 'lfs.url'),
+      /would skip the LFS download of git checkout: the repository's own config sets lfs\.url/,
+    );
+    const lfsconfig = path.join(work, '.lfsconfig');
+    await leg(
+      '.lfsconfig in the worktree',
+      () => fs.writeFileSync(lfsconfig, `[lfs]\n\turl = ${ep.url}\n`),
+      () => fs.rmSync(lfsconfig),
+      /would skip the LFS download of git checkout: the repository's \.lfsconfig sets lfs\.url/,
+    );
+    await leg(
+      '.lfsconfig only in the index',
+      () => {
+        fs.writeFileSync(lfsconfig, `[lfs]\n\turl = ${ep.url}\n`);
+        git(work, 'add', '.lfsconfig');
+        fs.rmSync(lfsconfig);
+      },
+      () => git(work, 'rm', '-q', '--cached', '.lfsconfig'),
+      /the repository's \.lfsconfig sets lfs\.url/,
+    );
+    await leg(
+      '.lfsconfig only in HEAD',
+      () => {
+        fs.writeFileSync(lfsconfig, `[lfs]\n\turl = ${ep.url}\n`);
+        git(work, 'add', '.lfsconfig');
+        git(work, 'commit', '-qm', 'lfsconfig');
+        git(work, 'rm', '-q', '--cached', '.lfsconfig');
+        fs.rmSync(lfsconfig);
+      },
+      () => git(work, 'commit', '-qm', 'no lfsconfig'),
+      /the repository's \.lfsconfig sets lfs\.url/,
+    );
+    warned.length = 0;
+    fs.rmSync(path.join(work, 'f.bin'), { force: true });
+    ep.hits.length = 0;
+    await run('git', ['-C', work, 'checkout', '--', 'f.bin'], { env, timeoutMs: 60_000 });
+    assert.deepEqual(ep.hits, [], 'with nothing planted the endpoint is never asked');
+    assert.equal(warned.filter((w) => /w6100/.test(w)).length, 0);
+  } finally {
+    ep.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
 
 /** A smart-HTTP git server for `root` on 127.0.0.1 (git http-backend as CGI), and a proxy that only logs what reaches it. */
