@@ -175,7 +175,7 @@ test('w7004 step 6: pinnedAgentPython is tools\\python on Windows once its stamp
 
 test('w7004 step 6: the daemon puts the agents\' python on their PATH and the python shim\'s search from one logged decision, never the daemon\'s own python', () => {
   const src = fs.readFileSync(path.join(import.meta.dirname, '..', 'machine', 'daemon.ts'), 'utf8');
-  assert.ok(src.includes('ghExe && path.dirname(ghExe), this.agentPythonDir()].filter('), "agents' PATH");
+  assert.ok(src.includes('ghExe && path.dirname(ghExe), this.agentPythonDir(), rustBin].filter('), "agents' PATH");
   assert.ok(src.includes('installPythonShim(bin, process.env.PATH, undefined, undefined, this.agentPythonDir())'), 'the Mac and Linux python shim');
   assert.ok(src.includes('pinnedAgentPython(this.cfg.root, appDirOfConfig(this.cfg), process.platform'), 'one decision');
   const tools = fs.readFileSync(path.join(import.meta.dirname, '..', 'scripts', 'worker', 'tools.sh'), 'utf8');

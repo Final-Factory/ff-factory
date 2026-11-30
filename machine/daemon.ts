@@ -3950,9 +3950,16 @@ export class Daemon {
     const ghExe = this.pinnedGhDecision();
     // w7004 step 6: and the agents' python's folder, so `python` (and on Mac and Linux `python3`) and uv's own interpreter
     // search find it first. With none placed yet, the python on PATH, as before.
+    // w7183: and the pinned Rust's toolchain bin (rustc, cargo, clippy, rustfmt 1.94.0 themselves, no rustup proxy), named in
+    // FF_PINNED_RUST_BIN for ffu-slot, which takes it off PATH again in a checkout that asks for another channel. With none
+    // placed yet, FF_PINNED_RUST_WHY says why and the computer's Rust stays (warn-only).
+    const rust = this.pinnedRustDecision();
+    const rustBin = rust && path.dirname(rust.rustc);
+    if (rustBin) env.FF_PINNED_RUST_BIN = rustBin;
+    else if (this.cfg.root) env.FF_PINNED_RUST_WHY = this.pinnedRustWhy;
     // w7004: on Mac and Linux, the installer's pinned node's bin (pinnedNodeDecision), so `node` and `npm` are 24.22.1 there too.
     const posixNode = this.pinnedNodeDecision();
-    const first = [this.slotBin, agentNodePathDir(this.cfg.root) ?? (posixNode && path.dirname(posixNode)), uvDir, ghExe && path.dirname(ghExe), this.agentPythonDir()].filter((d): d is string => !!d);
+    const first = [this.slotBin, agentNodePathDir(this.cfg.root) ?? (posixNode && path.dirname(posixNode)), uvDir, ghExe && path.dirname(ghExe), this.agentPythonDir(), rustBin].filter((d): d is string => !!d);
     if (first.length) {
       // Windows keeps it as "Path": the same key, or the agent would get two.
       const key = Object.keys(process.env).find((k) => k.toUpperCase() === 'PATH') ?? 'PATH';
@@ -4959,6 +4966,7 @@ export class Daemon {
   private pinnedGhMemo?: string | null;
   private pinnedRustMemo?: { rustc: string; cargo: string } | null;
   private pinnedRustMissAt = 0;
+  private pinnedRustWhy = 'not looked for yet';
   private pinnedNodeMemo?: string | null;
   private pinnedNodeMissAt = 0;
   /**
@@ -5039,6 +5047,7 @@ export class Daemon {
       const found = pinnedRust(this.cfg.root, appDirOfConfig(this.cfg), process.platform, { why: (w) => (why = w) });
       this.pinnedRustMemo = found ?? null;
       this.pinnedRustMissAt = performance.now();
+      this.pinnedRustWhy = found ? '' : why;
       if (found) log(`rust: the pinned Rust ${PINNED_RUST.toolchain} at ${found.rustc} (w7004)`);
       else if (before === undefined) log(`rust: the pinned Rust is not placed here yet (${why}); the baseline asks the PATH`);
     }
