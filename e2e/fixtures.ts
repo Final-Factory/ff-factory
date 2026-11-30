@@ -302,3 +302,28 @@ export function moveViewport(page: Page, inset: number, pan = 0, quiet = false) 
 
 /** A phone's or tablet's own keyboard, over the bottom of the screen (height as on an iPhone). */
 export const ON_SCREEN_KEYBOARD = 336;
+
+/**
+ * A pane's title is drawn like the Orchestrator's beside it (15 px, 650; w6907, w7259). With PANE_STILLS=<folder> it also
+ * saves the page and its header line (the whole width on a desktop, so the Orchestrator's title shows beside the pane's).
+ */
+export async function expectPaneTitle(page: Page, name: string, title: Locator) {
+  const style = (el: Locator) =>
+    el.evaluate((e) => {
+      const s = getComputedStyle(e);
+      return { size: s.fontSize, weight: s.fontWeight, spacing: s.letterSpacing };
+    });
+  await expect(title).toBeVisible();
+  await settle(page);
+  const folder = process.env.PANE_STILLS;
+  if (folder) {
+    await page.waitForFunction(() => document.getAnimations().every((a) => a.playState !== 'running' || a.effect?.getTiming().iterations === Infinity));
+    const project = test.info().project.name;
+    await page.screenshot({ path: `${folder}/${project}-${name}.png` });
+    const head = await title.boundingBox();
+    if (head) await page.screenshot({ path: `${folder}/${project}-${name}-header.png`, clip: { x: 0, y: Math.max(0, head.y - 16), width: page.viewportSize()!.width, height: head.height + 32 } });
+  }
+  expect.soft(await style(title), `${name}'s title`).toEqual({ size: '15px', weight: '650', spacing: 'normal' });
+  const orch = page.locator('.orch-compact .orch-name');
+  if (!isMobile(page) && (await orch.count())) expect.soft(await style(title)).toEqual(await style(orch.first()));
+}

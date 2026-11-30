@@ -73,7 +73,7 @@ export function ProviderPanel({ provider: p, tab, item, onClose }: { provider: P
             </button>
           )}
           <Dot tone={g.tone} pulse={g.tone === 'blue'} />
-          <h2 className="ellipsis">{p.name}</h2>
+          <h2 className="ellipsis pane-title">{p.name}</h2>
           <span className={`small tone-${g.tone}`} data-testid="provider-state">
             {g.label}
             {g.detail ? ` · ${g.detail}` : ''}

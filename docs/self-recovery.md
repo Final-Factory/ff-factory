@@ -473,7 +473,8 @@ unknown, or an unreadable `daemon.json`) is stage 1, `"move"` re-makes the runne
 The move writes nothing in the old folder and deletes nothing there: its delete is a person's (BEAST's went to the ops
 worker with lothsahn's words). Recovery needs nobody: each step is kept in `<root>/tmp-daemon/runner-place.json` before it is
 taken (w7241: it and the kept originals were in `<root>/tmp`, which workers write, until then; a state file left there
-is read once and moved), and a move under way is carried on at every look, whatever `runnerPlace` says (`"off"` strands none). A copy that
+is read once and moved; that first look leaves `<root>/tmp-daemon/runner-place.migrated`, after which the old place is
+never read, and the clean-up's temp-old rule ages neither file out), and a move under way is carried on at every look, whatever `runnerPlace` says (`"off"` strands none). A copy that
 is not listening 12 minutes after its start, a step that fails, the old folder running again beside the copy, or a daemon
 that died mid-move whose copy is not listening, puts it back, a step per look until it is: the copy's listener ended only
 while idle (`being put back: its copy ... runs a job: ended once it is idle, never mid-job`), the start pointed back,
