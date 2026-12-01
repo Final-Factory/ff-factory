@@ -1,7 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { moveAsideNotOwnSettings, slotClaudeDir, slotHomeInPlace, TOOLS_MEDIUM_CHILD } from './claudeHome.ts';
-import { isLink, removeLink } from './fsLink.ts';
+import { ensureSlotHome, slotClaudeDir, slotHomeReady, TOOLS_MEDIUM_CHILD } from './claudeHome.ts';
 import { FIXED_GIT_CONFIG, HOOKS, SCANNED_KEYS, parseScan, scannedOverrides, withConfigFirst } from './safeGit.ts';
 
 /**
@@ -166,6 +165,8 @@ export interface PublishDeps {
   platform: NodeJS.Platform;
   /** Windows, an elevated session (BEAST's ssh, w613): hand what the run made to the daemon task's user, so its non-elevated git does not refuse it. */
   giveTo?: (paths: string[]) => Promise<void>;
+  /** The account giveTo gives to: the slot homes' plugins are given to it while they are staged (w7408, seedSlotPlugins). */
+  owner?: string;
 }
 
 /** Exit codes of `worker.ts tools`: 0 published and verified, 1 failed, 3 not published (its checkout is not FF Factory's to move). */
@@ -372,31 +373,32 @@ export async function publishAgentTools(root: string, d: PublishDeps, o: { claud
       if (code === EXIT.ok && m !== EXIT.ok) return m;
     }
     if (code !== EXIT.ok) return code;
-    // w5616: each sandbox slot's own Claude Code home (server/claudeHome.ts slotClaudeDir), from the same clone, after the
-    // shared one. A slot that fails is a warning, not a failed run: its plugins then differ from the shared home's, so
-    // slotHomeReady keeps its agents in the shared home until the next publish.
+    // w5616: each sandbox slot's own Claude Code home (server/claudeHome.ts slotClaudeDir), after the shared one. A slot that
+    // fails is a warning, not a failed run: its plugins then differ from the shared home's, so slotHomeReady keeps its agents
+    // in the shared home until the next publish.
+    // w7408 (review w7400): never by running registerAgents.sh with the slot home as CLAUDE_CONFIG_DIR. A worker can write
+    // ff-slots, so it could swap the home (or a folder in it) for a link while that install ran for minutes, outside every
+    // fence, and have it write plugins and settings where the link leads. The slot is filled from the Medium agents' folder
+    // this run just brought to master instead (claudeHome.ts seedSlotPlugins): built in tools-medium, which no worker can
+    // write, and put in by one rename in a child process held in the home (ensureSlotHome, inSlotHome).
     for (const slot of o.slots ?? []) {
       const dir = slotClaudeDir(claudeDir, slot);
       if (!dir || !fs.existsSync(dir)) continue;
-      // A home a worker swapped for a link would have this run (outside every fence) install where the link leads.
-      if (!slotHomeInPlace(claudeDir, slot)) {
-        d.say(`WARNING: slot ${slot}'s Claude Code home ${dir} is not a folder of its own (a link?); left as it is, and its agents start in the shared home (w5616).`);
+      const label = ` (slot ${slot}, ${dir})`;
+      if (!medium) {
+        d.say(`WARNING: slot ${slot}'s Claude Code home was not brought to master's plugins: there is no Medium agents' folder to fill it from (w7408); its agents start in the shared home (${claudeDir}).`);
         continue;
       }
-      // Review w7394 (P2): the same for what the install writes in it: a plugins link would have it install where the link
-      // leads, and a settings.json link or second hard link would have Claude Code read a fenced file and write it back
-      // here. The link is taken away (never what it leads to), the settings name moved aside; the install makes both anew.
-      const plugins = path.join(dir, 'plugins');
-      if (isLink(plugins)) {
-        removeLink(plugins);
-        d.say(`slot ${slot}'s ${plugins} was a link: taken away (what it led to is untouched), and the plugins are installed anew (w7394).`);
-      }
-      const settingsMoved = moveAsideNotOwnSettings(dir, new Date().toISOString().replace(/[:.]/g, '-'));
-      if (settingsMoved) d.say(`slot ${slot}'s settings.json: ${settingsMoved} (w7394).`);
-      const label = ` (slot ${slot}, ${dir})`;
       d.say(`${LINE.before.replace(/:$/, label + ':')} ${formatVersions(installedVersions(readJson(path.join(dir, 'plugins', 'installed_plugins.json'))))}`);
-      const s = await registerInto(root, d, { ...x, env: { ...env, CLAUDE_CONFIG_DIR: dir }, claudeDir: dir, label });
-      if (s !== EXIT.ok) d.say(`WARNING: slot ${slot}'s Claude Code home was not brought to master's plugins (exit ${s}); its agents start in the shared home (${claudeDir}) until the next publish brings it level (w5616).`);
+      try {
+        const r = ensureSlotHome(claudeDir, slot, undefined, Date.now(), medium, d.owner);
+        for (const did of r?.did ?? []) d.say(`slot ${slot}: ${did}`);
+      } catch (e) {
+        d.say(`WARNING: slot ${slot}'s Claude Code home: ${(e as Error).message} (w7408).`);
+        continue;
+      }
+      d.say(`${LINE.after.replace(/:$/, label + ':')} ${formatVersions(installedVersions(readJson(path.join(dir, 'plugins', 'installed_plugins.json'))))}`);
+      if (!slotHomeReady(dir, claudeDir)) d.say(`WARNING: slot ${slot}'s Claude Code home was not brought to master's plugins; its agents start in the shared home (${claudeDir}) until the next publish brings it level (w5616).`);
     }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });

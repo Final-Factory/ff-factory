@@ -2011,3 +2011,66 @@ test('machine: the offline backstop (w6784) warns, then enforced restarts, a dae
   await mm.watchOffline(t0 + 300 * 60_000, async () => false);
   assert.deepEqual(restarts, ['mx restart']);
 });
+
+test('w6806: the offline backstop leaves alone a daemon that still dials, keeps its 30 min across a portal restart, skips a noSsh install, and never reaches a machine the redeploy owns', async (t) => {
+  const { mm, store, sessions, daemon, token, cleanup } = await setup();
+  t.after(cleanup);
+  const reports: string[] = [];
+  mm.report = (text) => reports.push(text);
+  const d = daemon();
+  await until('online', () => mm.isOnline('mx'));
+  mm.update('mx', { root: 'F:/ffw' } as never);
+  d.shutdown();
+  await until('offline', () => !mm.isOnline('mx'));
+  const restarts: string[] = [];
+  mm.controlDaemon = (async (id: string, action: string) => (restarts.push(`${id} ${action}`), 'restarted')) as typeof mm.controlDaemon;
+  mm.deployMachine = (() => assert.fail('a root install is never redeployed')) as never;
+  let probes = 0;
+  const ssh = async () => (probes++, true);
+  const warns = () => reports.filter((r) => r.includes('backstop (w6784, warn-only)'));
+  const t0 = Date.now();
+  await mm.watchOffline(t0, ssh);
+  // 2026-11-30: the portal's stalled loop dropped every link 2 to 3 s after it opened; the daemons dialled again every ~30 s.
+  const dial = (at: number) => (mm as unknown as { lastDial: Map<string, number> }).lastDial.set('mx', at);
+  dial(t0 + 9 * 60_000);
+  await mm.watchOffline(t0 + 11 * 60_000, ssh);
+  assert.equal(warns().length, 0, 'a daemon that dialled 2 min ago runs: no restart would help');
+  assert.equal(probes, 0);
+  // A daemon locked out by the tailnet gate dials too.
+  mm.linkRefused({ headers: { authorization: `Bearer ${token}` } }, '1.2.3.4', 'outside the tailnet', t0 + 12 * 60_000);
+  // Silent for 5 min after its last dial: it warns, and the record keeps when.
+  await mm.watchOffline(t0 + 15 * 60_000, ssh);
+  assert.equal(warns().length, 0, 'refused 3 min ago');
+  await mm.watchOffline(t0 + 18 * 60_000, ssh);
+  assert.equal(warns().length, 1, reports.join('\n'));
+  assert.equal(store.machines.get('mx')!.backstopAt, new Date(t0 + 18 * 60_000).toISOString());
+  // A portal restart: a new manager on the same records; offline counts again from its start, the 30 min from the record.
+  const cfg = (mm as unknown as { cfg: Config }).cfg;
+  const mm2 = new MachineManager(cfg, store, sessions);
+  mm2.report = (text) => reports.push(text);
+  mm2.controlDaemon = mm.controlDaemon;
+  mm2.deployMachine = mm.deployMachine;
+  await mm2.watchOffline(t0 + 19 * 60_000, ssh);
+  await mm2.watchOffline(t0 + 30 * 60_000, ssh);
+  assert.equal(warns().length, 1, 'still within 30 min of the last one, across the restart');
+  await mm2.watchOffline(t0 + 49 * 60_000, ssh);
+  assert.equal(warns().length, 2, reports.join('\n'));
+  // No sshd by design (w4674): never probed.
+  mm2.update('mx', { noSsh: true });
+  const before = probes;
+  await mm2.watchOffline(t0 + 200 * 60_000, ssh);
+  assert.equal(probes, before);
+  assert.equal(warns().length, 2);
+  // An ordinary ssh install between redeploy tries is the redeploy's, never the backstop's (w6801's finding).
+  mm2.update('mx', { noSsh: undefined, root: undefined });
+  const deploys: string[] = [];
+  mm2.deployMachine = ((a: { id: string }) => (deploys.push(a.id), undefined)) as never;
+  const was = DAEMON_BACKSTOP.mode;
+  DAEMON_BACKSTOP.mode = 'enforce';
+  t.after(() => (DAEMON_BACKSTOP.mode = was));
+  assert.deepEqual(await mm2.watchOffline(t0 + 300 * 60_000, ssh), ['mx']);
+  assert.deepEqual(await mm2.watchOffline(t0 + 312 * 60_000, ssh), [], 'between tries: nothing');
+  assert.deepEqual(deploys, ['mx']);
+  assert.deepEqual(restarts, []);
+  assert.equal(warns().length, 2);
+});
