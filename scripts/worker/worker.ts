@@ -62,7 +62,7 @@ import { ELEVATE_PS, ELEVATE_STRICT_PS } from './elevate.ts';
 import { elevatedFromFile, runElevatedSteps, BASELINE_FAILED_LINE, READ_LOG_FAILED_EXIT, READ_LOG_FAILED_LINE } from './elevatedRun.ts';
 import { BASELINE_TASK, LINUX_BASELINE_TIMER, MAC_BASELINE_LABEL, MACHINE_RE, baselineDir, baselineDirWin, baselineLine, baselineRunnerDrift, baselineRunnerState, localRunnerMode, readBaselineStatus, runBaselineStep, runnerFile } from './baselineRunner.ts';
 import { elevatedPlan, readElevatedLogs, REFUSED_EXIT as ELEVATED_REFUSED, routeMode, sidFromWhoami } from './elevatedRoute.ts';
-import { clearHealRecord, clearHelperAsk, healNote, helperAskDecision, helperHealDecision, noteHealDeclined, noteHelperDeclined, readHelperAsks, warnHoldsFirewall } from './helperAsks.ts';
+import { clearHealRecord, clearHelperAsk, healNote, helperAskDecision, helperHealDecision, helperReadFlags, noteHealDeclined, reportClearsHealRecord, noteHelperDeclined, readHelperAsks, warnHoldsFirewall } from './helperAsks.ts';
 import { LINUX_READ_LOG_HELPER_DIR, LINUX_READ_LOG_UNIT } from '../../machine/readLogNames.ts';
 import { readLogHelper, readLogUnitState, runReadLogUnit } from './readLogUnit.ts';
 import { MAC_READ_LOG_DIR, MAC_READ_LOG_LABEL, MAC_READ_LOG_PLIST, READ_LOG_TASK } from '../../machine/readLog.ts';
@@ -2251,7 +2251,8 @@ async function installLocked(o: InstallOptions, from = SRC, phase: 'all' | 'prep
   // only admins can write"), in the same one prompt, on every Windows PC: every install and update makes it (a new helper
   // beside the old one, nothing deleted), and an unattended update heals it when the task is missing. One per PC: its pipe
   // and task names are fixed, so a second instance (a firewall suffix) leaves it to the main one. root.json lists it once made.
-  const readLog = isWin && !o.firewallSuffix && !!f.probe.sid;
+  const reads = helperReadFlags(isWin, o.firewallSuffix, MACHINE_RE.test(m.machineId), !!f.probe.sid);
+  const readLog = reads.readLog;
   if (readLog) steps.push({ kind: 'read-log-task', action: 'add', sid: f.probe.sid });
   // w7248: the baseline runner (lothsahn: "a small root/SYSTEM baseline runner on every OS, installed once, that fetches
   // ff-factory main itself and takes no input from workers"), warn only, in the same one prompt, on every Windows PC but a
@@ -2259,7 +2260,7 @@ async function installLocked(o: InstallOptions, from = SRC, phase: 'all' | 'prep
   // caps it at enforce (it replaces itself) or off, so an unattended update asks for it as for the other helpers. `baselineAsks`: what this run needs an
   // administrator for, which the runner would make itself once enforce is on (the update's baseline line says so).
   const baselineAsks = isWin && steps.length && !elevated() ? steps.map((s) => stepWhat(s)).join(' and ') : undefined;
-  const baseline = isWin && !o.firewallSuffix && MACHINE_RE.test(m.machineId);
+  const baseline = reads.baseline;
   if (baseline) steps.push({ kind: 'baseline-runner', action: 'add', machine: m.machineId });
   const recordBaseline = () => {
     noteOutside(m, { kind: 'baseline-runner', name: BASELINE_TASK, note: 'the baseline runner (w7248, warn only): a SYSTEM task running %ProgramData%\\FFFactoryBaseline\\runner-*.ps1 at boot and every hour (a folder only administrators can write); it fetches ff-factory main and records what it would run' });
@@ -3436,11 +3437,14 @@ async function helperBaselineReport(l: Layout, m: Manifest, heal: HelperHealSett
   if (heal === 'off') return;
   // A report, never a verdict: whatever it meets, the update, tools run or install goes on as it would without it (a
   // throw here would fail a link update and put the old daemon back, w6913 review).
-  const drift = await helperDriftNow(l, m);
+  // w7327 (review w7348): read what the install's heal reads (the read log's task, the baseline runner), else a prompt
+  // declined for one of them reads as nothing off here, its record is cleared, and the next update asks again.
+  const f = helperReadFlags(isWin, m.firewallSuffix, MACHINE_RE.test(m.machineId));
+  const drift = await helperDriftNow(l, m, false, f.readLog, f.baseline);
   if (!drift) return say('Helper baseline (w6913): not read; nothing was changed.');
   const declined = readHealRecord(l.root);
   // Nothing off any more: a declined heal's record goes, so a later loss asks again.
-  if (!drift.length && declined) clearHealRecord(l.root);
+  if (reportClearsHealRecord(drift, declined)) clearHealRecord(l.root);
   const after = declined && drift.length ? `The heal's administrator prompt was declined or failed on ${declined.at.slice(0, 10)} (${declined.why.slice(0, 160)}); updates (over the daemon's link, or install.ps1 -Update not elevated) ask again only when something new is missing; one from an administrator PowerShell makes them now.` : undefined;
   say(helperDriftLine(drift, heal, after) ?? `Helper baseline (w6913): ${isWin ? 'the firewall rules (the agent node tailnet only), ' : ''}the slot config and the portal key where an sshd runs are as the installer gives them.`);
 }
@@ -3471,7 +3475,7 @@ async function helperDriftNow(l: Layout, m: Manifest, keyPlaced = false, readLog
       if (!pd) drift.push('baselineRunner unread');
       else {
         const dir = baselineDirWin(pd);
-        const b = baselineRunnerDrift(baselineRunnerState('win32', dir), localRunnerMode(dir), runnerFile('win32').name);
+        const b = baselineRunnerDrift(baselineRunnerState('win32', dir), localRunnerMode(dir), runnerFile('win32').name, readBaselineStatus(dir)?.effective);
         if (b) drift.push(b);
       }
     }

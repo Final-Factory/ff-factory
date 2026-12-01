@@ -280,12 +280,15 @@ export function localRunnerMode(dir: string | undefined, read: (p: string) => st
  * w7327: the helper heal's drift entry for a Windows runner that is not this install's, so an unattended update raises
  * its one administrator prompt for it (an update over the daemon's link once made nothing for a stale runner: LothDesktop,
  * 2026-12-01). It names the runner this install would place, so a prompt declined for one runner is asked again for the
- * next one only. None while the local cap is enforce (the runner replaces itself with main's, which an update's own older
- * code would undo) or off (a person stopped it).
+ * next one only (a missing runner too). None while the runner replaces itself with main's (an update's own older code
+ * would undo that): local enforce and, by its last status, effective enforce (review w7348: main capping it at warn
+ * stops the self-refresh, so then it is drift); an unread status with local enforce counts as replacing itself. None
+ * either while the local cap is off (a person stopped it).
  */
-export function baselineRunnerDrift(state: 'current' | 'stale' | 'missing', local: 'off' | 'warn' | 'enforce' | undefined, name: string): string | undefined {
-  if (state === 'current' || local === 'enforce' || local === 'off') return undefined;
-  return state === 'missing' ? 'baselineRunner missing' : `baselineRunner stale ${name}`;
+export function baselineRunnerDrift(state: 'current' | 'stale' | 'missing', local: 'off' | 'warn' | 'enforce' | undefined, name: string, effective?: string): string | undefined {
+  if (state === 'current' || local === 'off') return undefined;
+  if (local === 'enforce' && (effective === undefined || effective === 'enforce')) return undefined;
+  return `baselineRunner ${state} ${name}`;
 }
 
 /** w7327: `enforce` (ok, nothing-needed or failed: <why>), `made`, `skipped`, `failed` and `node` come from the Windows runner under enforce; empty otherwise. */

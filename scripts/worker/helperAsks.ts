@@ -96,6 +96,21 @@ export function clearHealRecord(root: string) {
   }
 }
 
+/**
+ * w7327 (review w7348): which optional helpers a drift read covers, the same for the install's heal and the report at an
+ * update's end. A report that read fewer than the heal noted would find nothing off and clear a declined prompt's record,
+ * so the next update asked again for the same thing. `sid`: the account's SID was read (the read log's task needs it).
+ */
+export function helperReadFlags(win: boolean, suffix: string | undefined, machineOk: boolean, sid = true): { readLog: boolean; baseline: boolean } {
+  const main = win && !suffix;
+  return { readLog: main && sid, baseline: main && machineOk };
+}
+
+/** Whether the update's closing report clears a declined heal's record: only a sure read, with helperReadFlags, that finds nothing off. */
+export function reportClearsHealRecord(drift: string[] | undefined, declined: HealRecord | undefined): boolean {
+  return !!declined && !!drift && !drift.length;
+}
+
 export interface HealInput {
   /** An update (not an install or a join, which always take their one step). */
   update: boolean;

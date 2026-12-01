@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { readHealRecord } from '../../machine/helperBaseline.ts';
-import { clearHealRecord, clearHelperAsk, healNote, helperAskDecision, helperAsksFile, helperHealDecision, isNewlyMissing, noteHealDeclined, noteHelperDeclined, readHelperAsks, warnHoldsFirewall, type HealInput } from './helperAsks.ts';
+import { clearHealRecord, clearHelperAsk, healNote, helperAskDecision, helperAsksFile, helperHealDecision, helperReadFlags, isNewlyMissing, noteHealDeclined, noteHelperDeclined, readHelperAsks, reportClearsHealRecord, warnHoldsFirewall, type HealInput } from './helperAsks.ts';
 
 const tmpHost = () => fs.mkdtempSync(path.join(os.tmpdir(), 'ffw-w6906-'));
 
@@ -160,4 +160,31 @@ test('w7327: a stale baseline runner alone raises the unattended update\'s one p
   assert.equal(helperHealDecision({ ...base, declined, drift: ['baselineRunner stale runner-bbbbbbbbbbbb.ps1'] }).run, true, 'the next runner is');
   assert.equal(helperHealDecision({ ...base, drift: ['baselineRunner unread'] }).run, false, 'unread alone never prompts');
   assert.equal(isNewlyMissing('baselineRunner stale runner-bbbbbbbbbbbb.ps1', declined.items), true);
+});
+
+test('w7327 (review w7348): decline, then the update\'s closing report, then the next update: the same runner is not asked for again', () => {
+  const root = tmpHost();
+  const entry = 'baselineRunner stale runner-aaaaaaaaaaaa.ps1';
+  // The report reads what the install's heal reads, on the main instance of a Windows PC.
+  const install = helperReadFlags(true, undefined, true, true);
+  assert.deepEqual(helperReadFlags(true, undefined, true), install, 'the report reads the read log and the runner, as the install does');
+  assert.deepEqual(install, { readLog: true, baseline: true });
+  assert.deepEqual(helperReadFlags(true, '-2', true), { readLog: false, baseline: false }, 'a second instance reads neither');
+  assert.deepEqual(helperReadFlags(false, undefined, true), { readLog: false, baseline: false });
+  // 1. The unattended update's prompt is declined: the heal notes the runner.
+  noteHealDeclined(root, [entry], 'declined');
+  // 2. Its closing report reads with those flags and still sees the runner off: the record stays.
+  const reportRead = install.baseline ? [entry] : [];
+  if (reportClearsHealRecord(reportRead, readHealRecord(root))) clearHealRecord(root);
+  assert.ok(readHealRecord(root), 'the report keeps the record while the runner is still off');
+  // 3. The next unattended update does not ask again for the same runner.
+  const next: HealInput = { update: true, elevated: false, console: false, desktop: true, heal: 'on', drift: [entry], declined: readHealRecord(root) };
+  assert.equal(helperHealDecision(next).run, false);
+  // Before the fix the report read without the runner ([]), cleared the record, and the next update asked again.
+  assert.equal(reportClearsHealRecord([], readHealRecord(root)), true, 'a read that leaves the runner out would have cleared it');
+  assert.equal(helperHealDecision({ ...next, declined: undefined }).run, true);
+  // Nothing off, or nothing declined: an unread report never clears.
+  assert.equal(reportClearsHealRecord(undefined, readHealRecord(root)), false);
+  assert.equal(reportClearsHealRecord([], undefined), false);
+  fs.rmSync(root, { recursive: true, force: true });
 });

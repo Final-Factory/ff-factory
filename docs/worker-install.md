@@ -1213,14 +1213,20 @@ drift. So an update over the daemon's link (unattended, unelevated) raised no pr
 LothDesktop, 2026-12-01: the 4dcec136 → fba3cbbc update left the runner from before w7327 in place. Now the helper heal
 counts it as drift:
 
-- `baselineRunner missing`, or `baselineRunner stale runner-<sha12>.ps1` (naming the runner this install would place);
+- `baselineRunner missing runner-<sha12>.ps1` or `baselineRunner stale runner-<sha12>.ps1` (naming the runner this
+  install would place);
 - so an unattended update with `helper_heal on`, at a desktop, asks its one prompt for it as it does for the read log task;
-- a declined prompt is asked again only for the next runner;
+- a declined prompt is asked again only for the next runner: the report at the update's end reads the runner (and the
+  read log's task) as the heal does (`helperReadFlags`), so it does not clear the declined record while the runner is
+  still off (review w7348);
 - an elevated update, or one run at the PC, places it without that prompt.
 
-It is not drift while `runner.conf` says `mode=enforce`: that runner replaces itself with main's, which an update's own
-older code would undo. It is not drift under `mode=off` either: a person stopped it. Nothing places it with no person at
-all: the first runner able to enforce needs one administrator yes per machine.
+It is not drift while the runner replaces itself with main's (which an update's own older code would undo): `runner.conf`
+says `mode=enforce` and its last `status` says `effective=enforce` (or has no status yet). Local enforce capped lower by
+`deploy/baseline-runner.conf` does not replace itself, so it is drift (review w7348). It is not drift under `mode=off`
+either: a person stopped it. With nobody at the PC, only an update over an administrator's ssh (elevated, so it always
+runs the step, from the update's own code rather than the protected copy) places it; otherwise the first runner able to
+enforce needs one administrator yes per machine.
 
 The mode it acts on is the lower of `runner.conf`'s and the repo's (`deploy/baseline-runner.conf`: `default <mode>` and
 `machine <machine id> <mode>` lines, and an `all <mode>` line that caps every machine whatever its name, w7327). On Linux

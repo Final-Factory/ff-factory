@@ -126,10 +126,14 @@ test('w7327: a Windows runner that is not this install\'s is drift the update as
   const name = 'runner-0123456789ab.ps1';
   assert.equal(baselineRunnerDrift('current', 'warn', name), undefined);
   assert.equal(baselineRunnerDrift('stale', 'warn', name), `baselineRunner stale ${name}`, 'LothDesktop, 2026-12-01: a warn runner from before w7327');
-  assert.equal(baselineRunnerDrift('missing', undefined, name), 'baselineRunner missing');
+  assert.equal(baselineRunnerDrift('missing', undefined, name), `baselineRunner missing ${name}`, 'review w7348: named, so a declined prompt is asked again for the next runner');
   assert.equal(baselineRunnerDrift('stale', undefined, name), `baselineRunner stale ${name}`, 'an unreadable runner.conf still asks');
   assert.equal(baselineRunnerDrift('stale', 'enforce', name), undefined, 'enforce replaces itself with main\'s; the update\'s older code would undo it');
   assert.equal(baselineRunnerDrift('missing', 'off', name), undefined, 'a person set it off');
+  assert.equal(baselineRunnerDrift('stale', 'enforce', name, 'enforce'), undefined, 'effective enforce: it replaces itself');
+  assert.equal(baselineRunnerDrift('stale', 'enforce', name, 'warn'), `baselineRunner stale ${name}`, 'review w7348: main caps it at warn, so it never replaces itself');
+  assert.equal(baselineRunnerDrift('stale', 'enforce', name, 'off'), `baselineRunner stale ${name}`, 'main caps it at off');
+  assert.equal(baselineRunnerDrift('stale', 'warn', name, 'warn'), `baselineRunner stale ${name}`);
 });
 
 test('w7248: the update\'s line says what the runner last did and that, with enforce on, this update\'s administrator steps would need no prompt', () => {
