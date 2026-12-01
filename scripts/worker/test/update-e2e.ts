@@ -11,7 +11,11 @@
  *   (install.sh --update / install.ps1 -Update); on Windows it also runs elevated when this process is (CI's runner is);
  * - it fetches nothing of the game repo: the root clone's origin points nowhere and no credential helper answers;
  * - every setting tuned in daemon.json by hand is carried, and the credential file is the same bytes, never printed;
- * - a Mac's LaunchAgent PATH, or a Linux systemd user unit's (w5727), keeps its order;
+ * - a Mac's LaunchAgent PATH, or a Linux systemd user unit's (w5727), keeps its order, the pinned git-lfs folder aside, which
+ *   goes first whenever it is placed (w6924, w7325);
+ * - (w7325) with FF_E2E_FIRST_LFS=fail (a Mac's default), the first install's git-lfs download fails (its URL points at
+ *   a closed port), as GitHub failing it did in CI run 46551919390: the update then places it and puts it first, the rest
+ *   still in order.
  * - the daemon restarted (a new connection in its log) and the portal sees it online with the new code;
  * - (w629) it runs with an ssh session's minimal PATH, with no Homebrew or Git folder on it: the installer finds git,
  *   git-lfs and node in their standard places itself (m5's ssh PATH had no /opt/homebrew/bin);
@@ -27,11 +31,15 @@ import { fileURLToPath } from 'node:url';
 import { layoutOf } from '../worker.ts';
 import { plistPathOf, withPlistPath } from '../worker.ts';
 import { unitFile, unitPathOf, withUnitPath } from '../../../server/machineDeployLinux.ts';
+import { DAEMON_GIT_LFS_FOLDER } from '../../../server/gitLfsPin.ts';
 
 const [scratchArg, portArg = '8797'] = process.argv.slice(2);
 if (!scratchArg) throw new Error('usage: node scripts/worker/test/update-e2e.ts <scratch folder> [port]');
 const scratch = path.resolve(scratchArg);
 const port = Number(portArg);
+// w7325: FF_E2E_FIRST_LFS=fail makes the first install's pinned git-lfs download fail (the update downloads it as usual),
+// =ok lets it succeed; unset, a Mac fails it (CI's macOS job, the case of run 46551919390) and Linux lets it succeed.
+const firstLfsFails = (process.env.FF_E2E_FIRST_LFS || (process.platform === 'darwin' ? 'fail' : 'ok')) === 'fail';
 const SRC = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
 const isWin = process.platform === 'win32';
 const isLinux = process.platform === 'linux';
@@ -120,8 +128,11 @@ try {
   fs.writeFileSync(mcFile, JSON.stringify({ version: 1, id: 'wupd', daemon: { sandboxIdleStopMinutes: 17, longRuns: 2 }, portal: {}, holds: {} }, null, 2), { mode: 0o644 });
   const fence = isWin ? ['workerIntegrity', 'low'] : isLinux ? ['writeLock', true] : ['workerFence', 'seatbelt'];
   const installArgs = [...node, path.join(SRC, 'scripts', 'worker', 'worker.ts'), 'install', '--root', root, '--portal-url', portalUrl, '--credential-stdin', '--max-sandboxes', '2', '--max-agents-per-sandbox', '1', '--max-unity', '1', '--service', service, '--repo-url', game, '--no-firewall', '--no-cleanup', '--no-ssh', '--no-dev-drive', '--unity-slots-dir', path.join(scratch, 'slots'), '--machine-config', 'enforce', '--worker-fence', 'on', '--machine-config-file', mcFile, ...(elevated ? ['--owner', os.userInfo().username] : [])];
-  const inst = run(installArgs, credential + '\n');
+  // w7325: a closed port stands for GitHub failing the download (curl 618 in run 46551919390); the install goes on with
+  // the computer's own git-lfs. Only the install has it: the update below runs with this process's own environment.
+  const inst = run(installArgs, credential + '\n', firstLfsFails ? { FF_TOOLS_LFS_BASE: 'http://127.0.0.1:9/w7325-unreachable' } : {});
   check(inst.code === 0, 'the test install', `exit ${inst.code}`);
+  if (firstLfsFails) check(/Pinned git-lfs: could not download/.test(inst.out), "w7325: the first install's git-lfs download failed, as forced");
   if (inst.code !== 0) throw new Error('the install failed; nothing to update');
   {
     const j = JSON.parse(fs.readFileSync(path.join(l.daemon, 'daemon.json'), 'utf8')) as Record<string, unknown>;
@@ -197,8 +208,19 @@ try {
   check([after.sandboxes?.maxSandboxes, after.sandboxes?.maxAgentsPerSandbox, after.sandboxes?.maxUnity].join() === '2,1,1', 'the one-root limits kept');
   check(crypto.createHash('sha256').update(fs.readFileSync(l.token)).digest('hex') === tokenHash, 'the credential file is the same bytes');
   if (!isWin) {
-    const now = (isLinux ? unitPathOf : plistPathOf)(fs.readFileSync(plistFile, 'utf8'));
-    check((now ?? '').startsWith(oldPath), `the ${isLinux ? 'systemd unit' : 'LaunchAgent'}'s PATH keeps its order`, now);
+    // The promise (docs/worker-install.md, "the PATH keeps its order"): the old entries first, in their order, new folders
+    // after them; the one exception is the pinned git-lfs folder, which goes first whenever it is placed so it wins over
+    // the computer's own (w6924). Its folder is set aside on both sides before the order is compared (w7325).
+    const now = (isLinux ? unitPathOf : plistPathOf)(fs.readFileSync(plistFile, 'utf8')) ?? '';
+    const lfsDir = path.join(l.daemon, DAEMON_GIT_LFS_FOLDER);
+    const lfsPlaced = fs.existsSync(path.join(lfsDir, 'git-lfs'));
+    const aside = (p: string) => p.split(':').filter((d) => d && d !== lfsDir).join(':');
+    check(aside(now).startsWith(aside(oldPath)), `the ${isLinux ? 'systemd unit' : 'LaunchAgent'}'s PATH keeps its order (the pinned git-lfs aside)`, now);
+    check(!lfsPlaced || now.split(':')[0] === lfsDir, `the pinned git-lfs, ${lfsPlaced ? 'placed' : 'not placed'}, is first on that PATH when placed`, now);
+    if (firstLfsFails) {
+      check(!oldPath.split(':').includes(lfsDir), 'w7325: the PATH the first install wrote had no pinned git-lfs folder', oldPath);
+      if (!lfsPlaced) console.log("NOTE: the update's own git-lfs download failed too; the pinned-first check had nothing to check");
+    }
   }
 
   // 5. Restarted and seen.
