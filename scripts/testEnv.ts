@@ -106,7 +106,7 @@ export const TEST_GIT_ENV: Record<string, string> = {
   GIT_TERMINAL_PROMPT: '0',
   GCM_INTERACTIVE: 'never',
 };
-const SESSION_ENV = /^(GIT_CONFIG_(COUNT|PARAMETERS|KEY_\d+|VALUE_\d+)|CLAUDECODE|CLAUDE_PID|CLAUDE_EFFORT|CLAUDE_AGENT_SDK_VERSION|CLAUDE_CODE_(?!GIT_BASH_PATH$)[A-Z_]+)$/;
+const SESSION_ENV = /^(GIT_CONFIG_(COUNT|PARAMETERS|KEY_\d+|VALUE_\d+)|GIT_SSH(_COMMAND|_VARIANT)?|CLAUDECODE|CLAUDE_PID|CLAUDE_EFFORT|CLAUDE_AGENT_SDK_VERSION|CLAUDE_CODE_(?!GIT_BASH_PATH$)[A-Z_]+)$/;
 export function sessionEnvNames(env: Record<string, string | undefined>): string[] {
   return Object.keys(env).filter((k) => (k.startsWith('FF_') && !KEPT_FF_ENV.has(k)) || SESSION_ENV.test(k));
 }
@@ -123,6 +123,13 @@ if (!process.env.FF_TEST_ENV_CLEAN) {
   // credential.c), and with no terminal prompt a call that needs a login fails at once. A test that wants a helper sets one
   // in its own GIT_CONFIG_* entries or `-c`, which come after this one.
   Object.assign(process.env, TEST_GIT_ENV);
-  for (const name of ['GIT_ASKPASS', 'SSH_ASKPASS']) delete process.env[name];
+  for (const name of ['GIT_ASKPASS', 'SSH_ASKPASS', 'SSH_AUTH_SOCK']) delete process.env[name];
+  // w7344: no git a test starts runs the machine's ssh, which reads the person's ~/.ssh (keys and config: LothDesktop's
+  // read log counted 72 ssh.exe reads there from one safeGit.test.ts run, 2026-12-01). The session's own GIT_SSH_COMMAND
+  // (a worker's refusing one, server/workerSsh.ts) went above with the other session git settings, since it outranks a
+  // test's planted core.sshCommand; GIT_SSH ranks below core.sshCommand, so a plant still runs, and any other ssh URL
+  // gets testNoSsh.sh, which fails at once. Variant `ssh`: git passes it OpenSSH's options and never probes it.
+  process.env.GIT_SSH = path.join(import.meta.dirname, 'testNoSsh.sh').replace(/\\/g, '/');
+  process.env.GIT_SSH_VARIANT = 'ssh';
   process.env.FF_TEST_ENV_CLEAN = '1';
 }

@@ -22,6 +22,7 @@ import { checkChecksRead, checkTimedSleep } from './waitGuard.ts';
 import { checkFlakyRerun, type MachineDropReader, type RerunReader } from './rerunGuard.ts';
 import { checkSearchTool, checkWholeDiskSearch, type WholeDiskContext } from './wholeDiskSearch.ts';
 import { checkPrivacyRead, checkPrivacyShell, type PrivacyContext } from './privacyGuard.ts';
+import { checkWorkerSsh } from './workerSsh.ts';
 import { judgeBranchDelete } from './protectedBranches.ts';
 import os from 'node:os';
 import path from 'node:path';
@@ -180,6 +181,11 @@ export function sandboxGuard(opts: {
    */
   privacy?: Omit<PrivacyContext, 'cwd'>;
   /**
+   * w7344: only the ops worker uses ssh (server/workerSsh.ts): ssh, scp, sftp, git over ssh and setting git's ssh program are
+   * refused, with the route. Set from daemon.json workerSsh "refuse" (server/launch.ts). Absent or false: not checked.
+   */
+  workerSsh?: boolean;
+  /**
    * w3740: while this worker's request is held off game players here after the machine dropped under its player or timed
    * leg, the hold (machine/benchLock.ts readCrashHold), else undefined. A game player started by any route is refused then
    * (checkCrashHoldLaunch). Absent: not checked.
@@ -313,6 +319,11 @@ export function sandboxGuard(opts: {
       if (personal) return deny(personal);
     }
 
+    // w7344 (review of w7363): the Monitor tool's command runs in a shell too, so a worker's ssh is judged there as well.
+    if (tool === 'Monitor' && opts.workerSsh) {
+      const sshMonitor = checkWorkerSsh(withoutTextArgs(String(args.command ?? '')), 0, String(args.command ?? ''));
+      if (sshMonitor) return deny(sshMonitor);
+    }
     if (tool === 'Bash' || tool === 'PowerShell') {
       const cmd = String(args.command ?? '');
       // w3784: no rerun of a CI job that failed in a step (a flaky test gets its cause fixed; server/rerunGuard.ts). Read
@@ -321,6 +332,7 @@ export function sandboxGuard(opts: {
       const reason =
         (await checkShellAsync(cmd, { deletes: deletesFor(toolUseID ?? input.tool_use_id), remoteRefs: (url, refs) => (opts.remoteRefs ?? lsRemoteRefs)(url, refs, opts.env), cwd: input.cwd || opts.sandboxPath, gameRepos: opts.gameRepos ?? [], remotes: opts.remotes ?? gitRemotes, branch: opts.branch ?? ((d) => (fs.existsSync(d) ? repoBranch(d) : undefined)), prBase: opts.prBase ?? ghPrBase, evidence: opts.evidence ?? ghEvidence, publicIdentity: opts.publicIdentity, env: opts.env })) ??
         (opts.privacy ? checkPrivacyShell(withoutTextArgs(cmd), { ...opts.privacy, cwd: input.cwd || opts.sandboxPath }) : undefined) ??
+        (opts.workerSsh ? checkWorkerSsh(withoutTextArgs(cmd), 0, cmd) : undefined) ??
         (opts.editorRunning?.() ? checkEditorSwitch(cmd, input.cwd || opts.sandboxPath, opts.sandboxPath, opts.env) : undefined) ??
         checkReleaseBranchCommit(cmd, input.cwd || opts.sandboxPath, opts.sandboxPath, repoBranch, opts.env) ??
         checkPlayerLaunch(cmd, opts.sandboxId) ??
