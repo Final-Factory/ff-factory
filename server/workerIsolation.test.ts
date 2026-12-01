@@ -211,7 +211,7 @@ test('home with the pinned Rust on Windows: RUSTUP_HOME is its home in the root,
   assert.equal(out.FF_RUSTUP_HOME_BEFORE, 'C:\\Users\\loth\\.rustup');
   assert.equal(out.CARGO_HOME, undefined, "CARGO_HOME is the daemon's <root>/cache/cargo already");
   assert.equal(out.Path, `${PIN_WIN};V:\\ffw\\tools\\rust\\bin;C:\\Windows;C:\\Users\\loth\\.cargo\\bin`);
-  assert.deepEqual(warned, []);
+  assert.deepEqual(warned, ['worker isolation: RUSTUP_HOME -> V:\\ffw\\tools\\rust\\rustup (was C:\\Users\\loth\\.rustup) (w7393)'], 'w7464: the move is said at every launch');
   // home only, no PATH part: the pinned rustup still goes right after the toolchain, the rest as it was
   const homeOnly = isolationEnv({ parts: isolationParts('home'), env, root: 'V:\\ffw', home: HOME_WIN, identity: true, personHome: 'C:\\Users\\loth', platform: 'win32', exists: (p) => have.has(p) });
   assert.equal(homeOnly.Path, `${PIN_WIN};V:\\ffw\\tools\\rust\\bin;C:\\Users\\loth\\.cargo\\bin;C:\\Windows`);
@@ -227,8 +227,13 @@ test('home with the pinned Rust on Windows: RUSTUP_HOME is its home in the root,
   const fresh = isolationEnv({ parts: isolationParts('home'), env, root: 'V:\\ffw', home: HOME_WIN, identity: true, personHome: 'C:\\Users\\loth', platform: 'win32', exists: (p) => p !== 'C:\\Users\\loth\\.rustup' && have.has(p) });
   assert.equal(fresh.RUSTUP_HOME, 'V:\\ffw\\tools\\rust\\rustup');
   assert.equal(fresh.FF_RUSTUP_HOME_BEFORE, undefined);
+  const freshSaid: string[] = [];
+  isolationEnv({ parts: isolationParts('home'), env, root: 'V:\\ffw', home: HOME_WIN, identity: true, personHome: 'C:\\Users\\loth', platform: 'win32', exists: (p) => p !== 'C:\\Users\\loth\\.rustup' && have.has(p), warn: (l) => freshSaid.push(l) });
+  assert.deepEqual(freshSaid, ['worker isolation: RUSTUP_HOME -> V:\\ffw\\tools\\rust\\rustup (was unset, no ~/.rustup) (w7393)']);
   // isolation's home part off (the recovery, worker_isolation configs+path): rustup is not touched
-  assert.equal(isolationEnv({ parts: isolationParts('configs+path'), env, root: 'V:\\ffw', home: HOME_WIN, identity: true, personHome: 'C:\\Users\\loth', platform: 'win32', exists: (p) => have.has(p) }).RUSTUP_HOME, undefined);
+  const offSaid: string[] = [];
+  assert.equal(isolationEnv({ parts: isolationParts('configs+path'), env, root: 'V:\\ffw', home: HOME_WIN, identity: true, personHome: 'C:\\Users\\loth', platform: 'win32', exists: (p) => have.has(p), warn: (l) => offSaid.push(l) }).RUSTUP_HOME, undefined);
+  assert.deepEqual(offSaid, [], 'home part off: no move, no line');
 });
 
 test('home with the pinned Rust on macOS and Linux: RUSTUP_HOME in the root, the other tool homes as before', () => {
