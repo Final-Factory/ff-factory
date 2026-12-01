@@ -20,6 +20,7 @@ import {
   grantFile,
   isUnityBinary,
   isUnityHubHelper,
+  main as unitySlotMain,
   parseCli,
   reqFile,
   runsIn,
@@ -651,6 +652,9 @@ test('w4740: run --detach survives its task being killed while it queues; wait g
   const log = path.join(dir, 'run.log');
   const env: NodeJS.ProcessEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('FF_')));
   env.FF_BENCH_TICKETS = 'off';
+  // w5616: a session's TMPDIR (ffa-<id>) holds its job files, whatever TMPDIR the test runner has.
+  env.TMPDIR = path.join(dir, 'ffa-w4740');
+  fs.mkdirSync(env.TMPDIR, { recursive: true });
   const cli = (args: string[]) =>
     new Promise<{ code: number | null; out: string }>((resolve) => {
       const c = spawn(process.execPath, [script, ...args], { env, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -682,13 +686,14 @@ test('w4740: run --detach survives its task being killed while it queues; wait g
     }
     const id = fs.readFileSync(path.join(dir, 'id.txt'), 'utf8').trim();
     assert.match(id, JOB_ID);
-    const job = JSON.parse(fs.readFileSync(jobFile(dir, id), 'utf8'));
+    const job = JSON.parse(fs.readFileSync(jobFile(dir, id, env), 'utf8'));
+    assert.equal(path.dirname(jobFile(dir, id, env)), path.join(env.TMPDIR, 'unity-slot-jobs'));
     await settle(500);
     assert.ok(alive(job.pid), 'the job waits in the queue');
     process.kill(-task.pid!, 'SIGKILL'); // the 2 h limit: the task's whole group, hard
     await settle(2 * CALLER_WATCH_MS + 500);
     assert.ok(alive(job.pid), 'the queued run outlives its task');
-    assert.ok(!fs.existsSync(jobExitFile(dir, id)), 'and has not run yet');
+    assert.ok(!fs.existsSync(jobExitFile(dir, id, env)), 'and has not run yet');
     holder.stop(); // the slot frees: the run goes
     const first = await cli(['wait', id, '--dir', dir]);
     assert.equal(first.code, 3, first.out);
@@ -704,6 +709,85 @@ test('w4740: run --detach survives its task being killed while it queues; wait g
       /* gone */
     }
   }
+});
+
+// w5616: job files of `run --detach` are in the session's own temp (a folder the slot owns), else in <slots>/jobs.
+const jobsEnv = (tmp: string | undefined): NodeJS.ProcessEnv => {
+  const env: NodeJS.ProcessEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('FF_') && !/^(TMPDIR|TEMP|TMP)$/.test(k)));
+  env.FF_BENCH_TICKETS = 'off';
+  if (tmp) Object.assign(env, { TMPDIR: tmp, TEMP: tmp, TMP: tmp });
+  return env;
+};
+
+async function detachedJob(t: { after: (fn: () => void) => void }, dir: string, env: NodeJS.ProcessEnv): Promise<void> {
+  const log = path.join(dir, 'detached.log');
+  const out = process.stdout.write.bind(process.stdout);
+  process.stdout.write = (() => true) as typeof process.stdout.write; // the job id it prints
+  try {
+    assert.equal(await unitySlotMain(['run', '--detach', '--log', log, '--dir', dir, '--', process.execPath, '-e', 'setTimeout(()=>{},1000)'], env), 0);
+  } finally {
+    process.stdout.write = out;
+  }
+  t.after(() => {
+    for (const d of [path.join(env.TMPDIR ?? '', 'unity-slot-jobs'), path.join(dir, 'jobs')])
+      for (const f of fs.existsSync(d) ? fs.readdirSync(d).filter((n) => /^job-.*\.json$/.test(n) && !n.includes('.exit.')) : []) {
+        try {
+          process.kill(JSON.parse(fs.readFileSync(path.join(d, f), 'utf8')).pid, 'SIGKILL');
+        } catch {
+          /* gone */
+        }
+      }
+  });
+}
+
+test('w5616: run --detach writes its job file in the session temp (ffa-<id>), and in <slots>/jobs with no session temp', async (t) => {
+  const dir = tmpDir('ff-slots-jobs-', t);
+  const own = path.join(dir, 'temp', 'ffa-abc12345');
+  fs.mkdirSync(own, { recursive: true });
+  await detachedJob(t, dir, jobsEnv(own));
+  const mine = fs.readdirSync(path.join(own, 'unity-slot-jobs'));
+  assert.equal(mine.filter((n) => /^job-.*-j-[0-9a-f]{6}\.json$/.test(n)).length, 1, mine.join());
+  assert.ok(!fs.existsSync(path.join(dir, 'jobs')), 'nothing in the folder every slot wrote');
+
+  const shared = path.join(dir, 'temp', 'shared');
+  fs.mkdirSync(shared, { recursive: true });
+  await detachedJob(t, dir, jobsEnv(shared));
+  assert.equal(fs.readdirSync(path.join(dir, 'jobs')).filter((n) => /\.json$/.test(n)).length, 1);
+  assert.ok(!fs.existsSync(path.join(shared, 'unity-slot-jobs')), 'a shared temp folder is no session folder');
+});
+
+test('w5616: wait finds a job the session folder lacks in <slots>/jobs (started before the update), prefers the session folder, and names both folders when it finds none', async (t) => {
+  const dir = tmpDir('ff-slots-wait-', t);
+  const own = path.join(dir, 'temp', 'ffa-abc12345');
+  fs.mkdirSync(own, { recursive: true });
+  const env = jobsEnv(own);
+  const log = path.join(dir, 'job.log');
+  fs.writeFileSync(log, 'built\n');
+  const put = (where: string, id: string, code: number) => {
+    fs.mkdirSync(where, { recursive: true });
+    fs.writeFileSync(path.join(where, `job-${id}.json`), JSON.stringify({ id, pid: 999999, label: 'x', log, started: new Date().toISOString() }));
+    fs.writeFileSync(path.join(where, `job-${id}.exit.json`), JSON.stringify({ code, ended: new Date().toISOString() }));
+  };
+  const legacy = 'abcdef-j-aaaaaa';
+  const both = 'abcdef-j-bbbbbb';
+  put(path.join(dir, 'jobs'), legacy, 7);
+  put(path.join(dir, 'jobs'), both, 7);
+  put(path.join(own, 'unity-slot-jobs'), both, 5);
+  const quiet = async (id: string) => {
+    const err = process.stderr.write.bind(process.stderr);
+    const out = process.stdout.write.bind(process.stdout);
+    process.stderr.write = (() => true) as typeof process.stderr.write;
+    process.stdout.write = (() => true) as typeof process.stdout.write;
+    try {
+      return await unitySlotMain(['wait', id, '--dir', dir], env);
+    } finally {
+      process.stderr.write = err;
+      process.stdout.write = out;
+    }
+  };
+  assert.equal(await quiet(legacy), 7, 'a legacy job');
+  assert.equal(await quiet(both), 5, 'the session folder first');
+  await assert.rejects(quiet('abcdef-j-cccccc'), (e: Error) => e.message.includes(path.join(own, 'unity-slot-jobs')) && e.message.includes(path.join(dir, 'jobs')));
 });
 
 test('w4775: a sandbox run whose Unity lost its parent chain is counted once, not as its grant and its place both (lothdesktop, 2026-11-19 11:29:55Z: "editors 4 of 3: 1 interactive, 2 batch, 1 granted not started yet")', () => {

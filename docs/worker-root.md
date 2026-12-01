@@ -1583,6 +1583,10 @@ tools, Mac/Linux per-slot fences". This is stage 2. One daemon.json setting, `sh
 - **Mailboxes per slot**: the procs broker (machine/procsBroker.ts) reads `unity-slots/procs/<sandbox>/` and the shared
   mailbox, answering each ask in the folder it came from; `ff-leftovers` writes into its own sandbox's folder. The unity-slots
   queue itself needs no per-slot folder: it already goes through the daemon's RPC into the daemon's own folder (w5545).
+  w5616: the two other shared folders have their own routes. Each worker's zsh writes `unity-slots/shell-groups/<sandbox>/<session>.tsv`
+  when the daemon made that folder (`shellGroupsSlotDir`; else the top folder as before), and `readShellGroups` reads the top
+  folder and every sandbox folder. `unity-slot run --detach` keeps its job files in the session's own temp folder
+  (`<TMPDIR>/unity-slot-jobs` when `TMPDIR` is `ffa-<session>`), else in `unity-slots/jobs`; `unity-slot wait` looks in both.
 - **The players broker** (machine/playersBroker.ts, machine/playersLaunch.ts): RPC calls `players/install` {player, sha,
   peer}, `players/launch` {peer, args, config, share}, `players/release` {lease} and `players/status`. The daemon copies the build
   into the caller's own `players/<sandbox>-<peer>/player` (a clone, never a hard link, so the slot's files are not the

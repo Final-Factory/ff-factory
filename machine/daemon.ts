@@ -18,7 +18,7 @@ import { probeFence, probeFenceAsync } from './fenceProbe.ts';
 import { integrityArgv, lowSlotStatus, measureAgentIntegrity, slotStatusArgv } from './agentIntegrity.ts';
 import { bareEnv, maxProbeArgv, probeMaxEvents } from './maxEventsFence.ts';
 import { FenceGate, fenceKindFor, fenceWanted } from './fenceGate.ts';
-import { installShellGroups, readShellGroups, shellGroupEnv, shellGroupsDir } from './shellGroups.ts';
+import { installShellGroups, readShellGroups, shellGroupEnv, shellGroupsDir, shellGroupsSlotDir } from './shellGroups.ts';
 import { liveSessionIds, lockTranscripts, probeTranscriptLockAsync, unlockTranscripts } from '../server/transcriptLabels.ts';
 import { deleteGenericCreds, keepRunnerMedium, runnerStageCheck, ghConfigDirFor, isLabelledMedium, labelLow, labelNoReadUp, unlabelNoReadUp, noReadUpTargets, onSystemDrive, openNoReadUp, relabelInside, NO_READ_UP, type Exec, LowCopies, lowCopiesWanted, ownerGameDataLock, lowDiskImages, toolsDiskPlan, type ToolsDiskLockMode, pickEnv, PROBE_ENV_KEYS, removeEntry, toolsShimsDir, windowsShims, windowsShimsDir, dropOldToolsShims, lowToolsDir, quarantineStrayShims, lowEnv, lowRunners, lowTargets, lowUnityDir, lowUnityJunctions, strayLowServers } from './lowIntegrity.ts';
 import { compilerServersAsync, compilerServersLookAsync, isStrayLowServer, newStrayLines, strayPlan, unityProcessesAsync } from './compilerServer.ts';
@@ -4855,6 +4855,14 @@ export class Daemon {
     const lowVars = low && this.cfg.root ? { ...lowEnv(this.cfg.root, low.git, pathKey, lowPath, ghDir), ...(low.unity ? { FF_UNITY_EDITOR_ROOT: low.unity } : {}) } : {};
     const claudeExecutable = low ? this.checkedLowClaude(low) : (spec.claudeExecutable ?? this.agentClaude());
     const groups = spec.sandbox && this.shellGroupsOn ? shellGroupEnv(this.slotMailbox, { ...process.env, ...spec.env }) : {};
+    // w5616: the sandbox's own shell-groups subfolder, which the worker's zsh writes in when it exists (shellGroups.ts zshenvText). Best effort: without it the shell writes to the top folder.
+    if (spec.sandbox && this.shellGroupsOn) {
+      try {
+        fs.mkdirSync(shellGroupsSlotDir(this.slotMailbox, spec.sandbox), { recursive: true });
+      } catch {
+        /* the top folder still takes the shell's lines */
+      }
+    }
     // w5565: a sandbox agent keeps the workers' uv cache; the daemon's own (Medium) one is read-only to it. w5693: and its uv tool folder.
     const uv = spec.sandbox ? sandboxUvEnv({ ...process.env, ...spec.env }, this.cfg.root) : {};
     // w5615: with the shared lock, its own clones of the tool caches and audit folder, and player_slots.py asks the broker.
