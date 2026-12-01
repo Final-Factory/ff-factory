@@ -465,3 +465,83 @@ test("w7198: a crashed breaker's guard that cannot be removed is gone past under
   l.release();
   fs.rmSync(F, { recursive: true, force: true });
 });
+
+/** w7331: a child that takes the lock, says it holds it, then ends as `how` says without reaching withUpdateLock's finally. */
+const DIES = `
+import fs from 'node:fs';
+import path from 'node:path';
+const [mod, dir, how] = process.argv.slice(2);
+const { withUpdateLock } = await import(mod);
+await withUpdateLock(dir, 'a dying updater', { mode: 'enforce', say: () => {} }, async () => {
+  fs.writeFileSync(path.join(dir, 'held'), String(process.pid));
+  if (how === 'crash') setTimeout(() => { throw Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }); }, 50);
+  await new Promise(() => setInterval(() => {}, 1000));
+});
+`;
+
+function dying(F: string, dir: string, how: string) {
+  const file = path.join(F, 'dies.mjs');
+  if (!fs.existsSync(file)) fs.writeFileSync(file, DIES);
+  const mod = new URL('./updateLock.ts', import.meta.url).href;
+  const p = spawn(process.execPath, [...process.execArgv, file, mod, dir, how], { stdio: ['ignore', 'pipe', 'pipe'] });
+  return { p, done: new Promise<number>((resolve) => p.on('close', (code, sig) => resolve(code ?? (sig ? 128 : -1)))) };
+}
+
+test('w7331: an updater that crashes past its finally (an unhandled EPIPE) still removes its lock as it exits', async () => {
+  const F = scratch('crash');
+  const dir = path.join(F, 'daemon');
+  fs.mkdirSync(dir);
+  const { done } = dying(F, dir, 'crash');
+  const code = await done;
+  assert.notEqual(code, 0, 'the child crashed');
+  assert.ok(fs.existsSync(path.join(dir, 'held')), 'it held the lock before it crashed');
+  assert.ok(!fs.existsSync(updateLockFile(dir)), 'no lock is left behind');
+  fs.rmSync(F, { recursive: true, force: true });
+});
+
+test('w7333 P2: on macOS and Linux node resets a SIGHUP its parent ignored (nohup), so a SIGHUP ends the updater; its lock goes with it', { skip: process.platform === 'win32' && 'POSIX signal dispositions only' }, async () => {
+  const F = scratch('nohup');
+  const dir = path.join(F, 'daemon');
+  fs.mkdirSync(dir);
+  const file = path.join(F, 'dies.mjs');
+  fs.writeFileSync(file, DIES);
+  const mod = new URL('./updateLock.ts', import.meta.url).href;
+  const q = (x: string) => `'${x.replace(/'/g, `'\\''`)}'`;
+  const argv = [process.execPath, ...process.execArgv, file, mod, dir, 'hang'].map(q).join(' ');
+  const p = spawn('sh', ['-c', `trap '' HUP; exec ${argv}`], { stdio: ['ignore', 'pipe', 'pipe'] });
+  const done = new Promise<void>((resolve) => p.on('close', () => resolve()));
+  await until('the child to hold the lock', () => fs.existsSync(path.join(dir, 'held')));
+  p.kill('SIGHUP');
+  await done;
+  // Measured on CI before the hook was on POSIX: node dies of this SIGHUP even with it ignored at exec.
+  assert.equal(p.signalCode, 'SIGHUP', 'the SIGHUP ended it, as node resets an ignored SIGHUP at startup');
+  assert.equal(fs.existsSync(updateLockFile(dir)), false, 'its lock went with it');
+  fs.rmSync(F, { recursive: true, force: true });
+});
+
+test('w7331: the exit and signal hooks are there only while a lock is held', async () => {
+  const F = scratch('hooks');
+  const before = process.listenerCount('exit');
+  await withUpdateLock(F, 'me', { say: quiet, mode: 'enforce' }, async () => {
+    assert.equal(process.listenerCount('exit'), before + 1);
+    await withUpdateLock(F, 'me again', { say: quiet, mode: 'enforce' }, async () => assert.equal(process.listenerCount('exit'), before + 1));
+    assert.equal(process.listenerCount('exit'), before + 1, 'a nested release keeps them');
+  });
+  assert.equal(process.listenerCount('exit'), before);
+  assert.equal(process.listenerCount('SIGHUP'), 0);
+  fs.rmSync(F, { recursive: true, force: true });
+});
+
+test('w7333 P2: the lock hooks SIGHUP and SIGINT on every OS, and never SIGTERM', async () => {
+  const F = scratch('which-signals');
+  const sigs = ['SIGHUP', 'SIGINT', 'SIGTERM'] as const;
+  const before = sigs.map((x) => process.listenerCount(x));
+  await withUpdateLock(F, 'me', { say: quiet, mode: 'enforce' }, async () => {
+    assert.deepEqual(
+      sigs.map((x) => process.listenerCount(x)),
+      [before[0]! + 1, before[1]! + 1, before[2]!],
+    );
+  });
+  assert.deepEqual(sigs.map((x) => process.listenerCount(x)), before);
+  fs.rmSync(F, { recursive: true, force: true });
+});

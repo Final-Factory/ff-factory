@@ -643,6 +643,24 @@ same setting on the machine (`updateLockHold.ts`): under enforce its holder answ
 before it copies anything (`stopIfRefused`); a holder that cannot run at all is still gone past with a warning. Switching any
 machine to enforce needs lothsahn's go, LothDesktop first.
 
+**An updater that ends leaves no lock** (w7331). On 2026-11-30 an elevated ssh update of LothDesktop, run by the ops
+worker as a background job of its turn (`ssh <machine> 'powershell ... install.ps1 -Update ...'`), was ended mid-run
+when the ops worker's next job began: its ssh client closed the session at 20:55:12 UTC (LothDesktop's OpenSSH/Operational
+log, "disconnected by user", the same second the portal journal shows the new job), 13 minutes after the update's last
+line (the second `giveRoot` pass prints nothing). Its `finally` never ran, so `update.lock` named its dead pid until the next
+update broke it as stale at 01:15 UTC: no update was held or refused, under enforce. Now, while a process holds the lock,
+its own ends release it too: `exit` (a normal end, `process.exit`, or a crash on an unhandled error such as EPIPE on a
+closed session), and SIGINT (Ctrl-C) or SIGHUP (its console or terminal closed) unless the process's own code handles
+that signal (the reinstall's, review r401, which then decides; otherwise the signal is raised again and the process ends
+as before), on every OS. `nohup` does not keep a node updater alive on macOS or Linux: node resets a SIGHUP its parent
+ignored to the default at startup (measured on CI, node 24, review w7333), so detach it with `setsid` or a service
+instead. A kill that no process sees (TerminateProcess on Windows, SIGKILL) still leaves the file, and the next take
+breaks it as stale, as here. Whether LothDesktop's updater crashed on its next write
+(which the `exit` release now covers) or was ended by Windows with its ssh session (which it cannot) is not known: it
+printed nothing in its last 13 minutes, and either way the stale-lock break is what cleared it. Run a
+hand or ops update over ssh in the foreground of one call, or detached from the session (a scheduled task, `setsid`), never
+as a background job of a turn that can end: ending the client ends the update partway.
+
 **The portal's ssh deploy takes the same lock** (w7143). `server/machineDeploy.ts deploy` (add a machine, or redeploy one,
 on a Mac or a Windows PC) builds `app.new` and swaps it in too, so it holds `<daemon>/update.lock` from before it copies the
 code until the swap is done. The lock is taken on the machine itself, by `scripts/worker/updateLockHold.ts`, which the
