@@ -280,7 +280,9 @@ export function fenceFor(o: { setting?: string; root?: string; platform?: NodeJS
  * What a fenced agent's environment adds: Claude Code's own temp (task output, its /tmp/cc-socks messaging socket) moves
  * into the root, and the auto-updater, which writes ~/.local/share/claude, is off. TMPPREFIX: zsh writes each here-document
  * to /tmp/zshXXXXXX, which the fence refuses (w5397, m5: "can't create temp file for here document: operation not
- * permitted"); its files go to <root>/tmp/zshXXXXXX instead, and zsh removes each once read. uv's folders
+ * permitted"); its files go to <root>/tmp/zshXXXXXX instead, and zsh removes each once read. Both are the fallback only
+ * (w5616): an agent's own temp folder sets them for itself (cleanup.ts sessionTempEnv), and the daemon spreads this env
+ * before it, so one slot's here-documents and sockets are not in a folder every slot writes. uv's folders
  * (w5693, w5745) are not set here: machine/sharedCaches.ts sandboxUvEnv gives every sandbox agent, fenced or not, and its
  * editor the workers' ones, by one rule.
  */
@@ -333,7 +335,7 @@ export function ownTranscriptOf(f: WorkerFence, o: { args: string[]; cwd?: strin
  */
 export function fenceSpawner(f: WorkerFence, run: typeof spawn = spawn, log: (line: string) => void = (l) => console.warn(l)) {
   return (o: SpawnOptions): SpawnedProcess => {
-    fs.mkdirSync(fenceEnv(f).CLAUDE_CODE_TMPDIR, { recursive: true });
+    fs.mkdirSync(o.env.CLAUDE_CODE_TMPDIR ?? fenceEnv(f).CLAUDE_CODE_TMPDIR, { recursive: true });
     const [cmd, ...args] = fencedArgv(f, o.command, o.args, ownTranscriptOf(f, o));
     const child: ChildProcess = run(cmd, args, { cwd: o.cwd, env: o.env as NodeJS.ProcessEnv, signal: o.signal, stdio: ['pipe', 'pipe', 'pipe'] });
     let tail = '';
