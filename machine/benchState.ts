@@ -145,48 +145,59 @@ export const UNTIMED_WINDOW_MS = 60 * 60_000;
 const UNTIMED_TAIL_BYTES = 256 * 1024;
 
 /**
- * w1923: the timing calls of the last hour made outside an exclusive ticket, newest first: lines of the queue's
+ * w1923: the timing calls of the last hour made outside an exclusive ticket, newest first: lines of one queue's
  * timing.jsonl (the game repo's scripts/bench/timing_gate.py log and server/timingGuard.ts logTiming) whose outcome is
  * `refused` or `not-timing`.
  */
 export function readUntimed(qdir: string, now: number = Date.now()): UntimedTiming[] {
-  let text = '';
-  try {
-    const f = path.join(qdir, 'timing.jsonl');
-    const size = fs.statSync(f).size;
-    const fd = fs.openSync(f, 'r');
+  return readUntimedAll([qdir], now);
+}
+
+/** The same over several queues' logs, merged newest first (w5616: the daemon's, and the one an older daemon's workers wrote). */
+export function readUntimedAll(qdirs: string[], now: number = Date.now()): UntimedTiming[] {
+  const out: { ts: number; item: UntimedTiming }[] = [];
+  for (const qdir of qdirs) {
+    let text = '';
     try {
-      const n = Math.min(size, UNTIMED_TAIL_BYTES);
-      const buf = Buffer.alloc(n);
-      fs.readSync(fd, buf, 0, n, size - n);
-      text = buf.toString('utf8');
-    } finally {
-      fs.closeSync(fd);
-    }
-  } catch {
-    return [];
-  }
-  const out: UntimedTiming[] = [];
-  for (const line of text.split(/\r?\n/)) {
-    let r: Record<string, unknown>;
-    try {
-      r = JSON.parse(line);
+      const f = path.join(qdir, 'timing.jsonl');
+      const size = fs.statSync(f).size;
+      const fd = fs.openSync(f, 'r');
+      try {
+        const n = Math.min(size, UNTIMED_TAIL_BYTES);
+        const buf = Buffer.alloc(n);
+        fs.readSync(fd, buf, 0, n, size - n);
+        text = buf.toString('utf8');
+      } finally {
+        fs.closeSync(fd);
+      }
     } catch {
       continue;
     }
-    const ts = Number(r.ts) * 1000;
-    if (!(now - ts <= UNTIMED_WINDOW_MS) || (r.outcome !== 'refused' && r.outcome !== 'not-timing')) continue;
-    out.push({
-      at: new Date(ts).toISOString().slice(0, 19) + 'Z',
-      via: String(r.via ?? '').slice(0, 120),
-      outcome: r.outcome,
-      ...(r.session ? { session: String(r.session) } : {}),
-      ...(r.sandbox ? { sandbox: String(r.sandbox) } : {}),
-      ...(Array.isArray(r.markers) && r.markers.length ? { markers: r.markers.slice(0, 4).map(String) } : {}),
-      ...(r.why ? { why: String(r.why).slice(0, 160) } : {}),
-    });
+    for (const line of text.split(/\r?\n/)) {
+      let r: Record<string, unknown>;
+      try {
+        r = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      const ts = Number(r.ts) * 1000;
+      if (!(now - ts <= UNTIMED_WINDOW_MS) || (r.outcome !== 'refused' && r.outcome !== 'not-timing')) continue;
+      out.push({
+        ts,
+        item: {
+          at: new Date(ts).toISOString().slice(0, 19) + 'Z',
+          via: String(r.via ?? '').slice(0, 120),
+          outcome: r.outcome,
+          ...(r.session ? { session: String(r.session) } : {}),
+          ...(r.sandbox ? { sandbox: String(r.sandbox) } : {}),
+          ...(Array.isArray(r.markers) && r.markers.length ? { markers: r.markers.slice(0, 4).map(String) } : {}),
+          ...(r.why ? { why: String(r.why).slice(0, 160) } : {}),
+        },
+      });
+    }
   }
-  return out.reverse();
+  // Each file is in time order, so one file keeps its order (a stable sort on equal times, then reversed) as before.
+  return out.sort((a, b) => a.ts - b.ts).reverse().map((x) => x.item);
 }
 
 /** The sandboxes an exclusive turn keeps closed (w1829: its guard's file, machine/benchTurn.ts writeClosedFile). */
@@ -222,8 +233,9 @@ export function readBenchState(root: string | undefined, now: number = Date.now(
   const editors = mode === 'exclusive' ? closedEditors(root) : [];
   const players = mode === 'exclusive' ? playersClosed : 0;
   const g = (t: QueueTicket) => glance(t, m, waiters);
-  // w5545: timing.jsonl stays where workers write it (the game repo's timing_gate.py, server/timingGuard.ts logTiming)
-  const untimed = readUntimed(benchQueueDir(legacyBenchLockDir(root)), now);
+  // w5616: timing lines go to the daemon's bench/timing call and into its own queue folder; the legacy tmp/bench.queue
+  // file is still read for what an older daemon's workers (the game repo's timing_gate.py, server/timingGuard.ts logTiming) append there.
+  const untimed = readUntimedAll([qdir, benchQueueDir(legacyBenchLockDir(root))], now);
   // w1949: every waiter with its place, so the ledger can show a request Blocked on the lock while its worker's ticket waits.
   const inQueue = waiting.slice(0, BENCH_STATE_MAX_WAITERS).map((t, ahead) => ({ ...g(t), ahead }));
   return {
