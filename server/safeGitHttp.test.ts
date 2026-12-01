@@ -6,7 +6,7 @@ import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { LFSCONFIG_SCOPE, REPO_LFS_URL, gitFence, gitFenceSync, gitOffThread, lfsConfigArgs, lfsConfigEnv, lfsConfigRows, lfsConfigSync, lfsSkipSmudge, parseScan, refusal, repoLfs, scannedOverrides } from './safeGit.ts';
+import { LFSCONFIG_SCOPE, REPO_LFS_URL, gitFence, gitFenceSync, gitOffThread, lfsConfigArgs, lfsConfigEnv, lfsConfigRows, lfsConfigSync, lfsSkipSmudge, parseScan, refusal, repoLfs, scannedOverrides, shownKey } from './safeGit.ts';
 import { run } from './proc.ts';
 
 // w6100 (w6091's review of #1367, follow-up B): a repository's own config can send the daemon's https calls through a proxy
@@ -75,7 +75,7 @@ test("w7262's review: a repository-set endpoint off the network, .lfsconfig rows
   assert.equal(repoLfs(parseScan(lfsConfigRows(1, ''))), undefined);
   assert.match(repoLfs(parseScan(lfsConfigRows(128, '')))!.key, /unreadable/);
   assert.deepEqual(scannedOverrides(parseScan(lfsConfigRows(0, 'lfs.url\nhttp://127.0.0.1:1/x\0'))), [], 'nothing of .lfsconfig is overridden');
-  assert.equal(lfsConfigArgs(['status'], undefined), undefined, 'status starts no git-lfs, so .lfsconfig is not read');
+  assert.equal(lfsConfigArgs(['status']), undefined, 'status starts no git-lfs, so .lfsconfig is not read');
 });
 
 /** A git-lfs endpoint on 127.0.0.1 that only counts the batch requests reaching it. */
@@ -260,38 +260,82 @@ test('w6100: a repository-set proxy is followed by plain git and never by the fe
   }
 });
 
-test("w7268's review: cat-file --filters and apply can smudge, GIT_DIR and GIT_WORK_TREE are followed, and a listing that fails is logged", (t) => {
+test("w7268's review and w7311: which calls read .lfsconfig, and a listing that fails is logged", (t) => {
   const warned: string[] = [];
   t.mock.method(console, 'warn', (m: string) => warned.push(m));
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'safegitlfsenv-'));
+  // The verbs the review measured smudging (w7268 P3a, w7311 P3a), cat-file only when it runs the filters, and the read-only
+  // listings that write no file (w7311: the clean-up's `stash list` was logged on every clone it checked).
+  for (const a of [['cat-file', '--filters', 'HEAD:f.bin'], ['apply', 'x.patch'], ['difftool', 'HEAD'], ['mergetool'], ['stash'], ['stash', 'pop'], ['worktree', 'add', 'x']])
+    assert.deepEqual(lfsConfigArgs(a), ['rev-parse', '--show-toplevel'], a.join(' '));
+  for (const a of [['cat-file', '-p', 'HEAD:f.bin'], ['stash', 'list'], ['stash', 'show', '-p'], ['worktree', 'list'], ['sparse-checkout', 'list']])
+    assert.equal(lfsConfigArgs(a), undefined, a.join(' '));
+  assert.deepEqual(lfsConfigArgs(['-C', 'sub', 'checkout', 'x']), ['-C', 'sub', 'rev-parse', '--show-toplevel']);
+  assert.equal(lfsSkipSmudge(['cat-file', '--filters', 'HEAD:f.bin'], parseScan('local\0lfs.url\nx\0'), 'warn'), false);
+  assert.match(warned.pop() ?? '', /would skip the LFS download of git cat-file/);
+  assert.equal(lfsSkipSmudge(['stash', 'list'], parseScan('local\0lfs.url\nx\0'), 'warn'), false);
+  assert.equal(warned.length, 0, 'stash list is not logged');
+  // w7311 P3c: the URL in a key name is not printed; the key's form, and a remote's name, are.
+  assert.equal(shownKey('lfs.https://u:secret@h.example/x.git/info/lfs.access'), 'lfs.<url>.access');
+  assert.equal(shownKey('remote.origin.lfsurl'), 'remote.origin.lfsurl');
+  assert.equal(shownKey('lfs.url'), 'lfs.url');
+  lfsSkipSmudge(['checkout', 'x'], parseScan(lfsConfigRows(0, 'lfs.https://u:secret@h.example/x.access\nbasic\0')), 'warn');
+  const w = warned.pop() ?? '';
+  assert.match(w, /\.lfsconfig sets lfs\.<url>\.access/);
+  assert.doesNotMatch(w, /secret|h\.example/);
+  // A listing that never finished, or failed, is logged; an unborn HEAD, and a call outside any worktree, are not.
+  const steps = (top: number | null, index: number | null, head: number | null) =>
+    lfsConfigSync(['checkout', '--', 'f.bin'], os.tmpdir(), (a) => ({
+      exit: a.includes('rev-parse') ? top : a.includes('ls-files') ? index : head,
+      out: a.includes('rev-parse') ? path.join(os.tmpdir(), 'no-such-worktree-w7311') : '',
+    }));
+  warned.length = 0;
+  assert.equal(steps(null, 0, 0), '');
+  assert.equal(steps(0, null, 0), '');
+  assert.equal(steps(0, 128, 0), '');
+  assert.equal(steps(0, 0, null), '');
+  assert.equal(steps(0, 0, 128), '');
+  assert.equal(steps(128, 0, 128), '');
+  assert.equal(warned.length, 4, warned.join(' | '));
+  assert.ok(warned.every((m) => /^safeGit \(w6100\): could not look for a \.lfsconfig for git checkout: (finding the worktree|listing (the index|HEAD))/.test(m)));
+  assert.equal(lfsConfigEnv({}).GIT_NO_LAZY_FETCH, '1');
+});
+
+test("w7311 (w7280's review, P3b): the worktree whose .lfsconfig is read is git's own, through core.worktree and relative -C", { skip: !hasGit }, (t) => {
+  t.mock.method(console, 'warn', () => {});
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'safegitlfswt-'));
   try {
-    const work = path.join(root, 'work');
+    const git = (cwd: string, ...a: string[]) => {
+      const r = spawnSync('git', a, { cwd, encoding: 'utf8' });
+      assert.equal(r.status, 0, `git ${a.join(' ')}: ${r.stderr}`);
+      return r.stdout;
+    };
+    const runner = (cwd: string, env: NodeJS.ProcessEnv = process.env) => (a: string[]) => {
+      const r = spawnSync('git', a, { cwd, env: lfsConfigEnv(env), encoding: 'utf8' });
+      return { exit: r.status, out: r.stdout };
+    };
+    const repo = path.join(root, 'repo');
+    const wt = path.join(root, 'wt');
     const elsewhere = path.join(root, 'elsewhere');
-    fs.mkdirSync(path.join(work, '.git'), { recursive: true });
+    git(root, 'init', '-q', repo);
+    fs.mkdirSync(wt);
     fs.mkdirSync(elsewhere);
-    fs.writeFileSync(path.join(work, '.lfsconfig'), '[lfs]\n\turl = http://127.0.0.1:1/x\n');
-    // P3a: the two verbs the review measured smudging, and cat-file only when it runs the filters.
-    assert.ok(lfsConfigArgs(['cat-file', '--filters', 'HEAD:f.bin'], work));
-    assert.ok(lfsConfigArgs(['apply', 'x.patch'], work));
-    assert.equal(lfsConfigArgs(['cat-file', '-p', 'HEAD:f.bin'], work), undefined);
-    assert.equal(lfsSkipSmudge(['cat-file', '--filters', 'HEAD:f.bin'], parseScan('local\0lfs.url\nx\0'), 'warn'), false);
-    assert.match(warned.pop() ?? '', /would skip the LFS download of git cat-file/);
-    // P3b: a call started from another folder, with the repository named in the environment.
-    const file = ['config', '-z', '--file', path.join(work, '.lfsconfig')];
-    assert.deepEqual(lfsConfigArgs(['checkout', '--', 'f.bin'], elsewhere, { GIT_DIR: path.join(work, '.git'), GIT_WORK_TREE: work })?.slice(0, 4), file);
-    assert.deepEqual(lfsConfigArgs(['checkout', '--', 'f.bin'], work, { GIT_DIR: path.join(work, '.git') })?.slice(0, 4), file, 'GIT_DIR alone: the worktree is where the call starts');
-    assert.equal(lfsConfigArgs(['checkout', '--', 'f.bin'], elsewhere, {})?.[0], 'ls-files', 'with neither, the folder the call starts in');
-    // P3c: a listing that never finished, or failed, is logged; an unborn HEAD is not.
-    warned.length = 0;
-    const steps = (index: number | null, head: number | null) =>
-      lfsConfigSync(['checkout', '--', 'f.bin'], elsewhere, (a) => ({ exit: a.includes('ls-files') ? index : head, out: '' }), {});
-    assert.equal(steps(null, 0), '');
-    assert.equal(steps(128, 0), '');
-    assert.equal(steps(0, null), '');
-    assert.equal(steps(0, 128), '');
-    assert.equal(warned.length, 3, warned.join(' | '));
-    assert.ok(warned.every((w) => /^safeGit \(w6100\): could not look for a \.lfsconfig for git checkout: listing (the index|HEAD)/.test(w)));
-    assert.equal(lfsConfigEnv({}).GIT_NO_LAZY_FETCH, '1');
+    fs.writeFileSync(path.join(wt, '.lfsconfig'), '[lfs]\n\turl = http://127.0.0.1:1/x\n');
+    const found = (rows: string) => repoLfs(parseScan(rows))?.scope === LFSCONFIG_SCOPE;
+    const checkout = ['checkout', '--', 'f.bin'];
+    // Control: the repository's own folder has no .lfsconfig, so a reader that walked up to `.git` found nothing.
+    assert.ok(!found(lfsConfigSync(checkout, repo, runner(repo))), 'control: no core.worktree, no .lfsconfig');
+    git(repo, 'config', 'core.worktree', wt);
+    assert.ok(found(lfsConfigSync(checkout, repo, runner(repo))), 'core.worktree names the worktree');
+    git(repo, 'config', '--unset', 'core.worktree');
+    // Relative -C, then a --work-tree relative to it (git resolves the second from the first).
+    const rel = ['-C', 'repo', '--work-tree', '../wt', ...checkout];
+    assert.ok(found(lfsConfigSync(rel, root, runner(root))), '-C repo --work-tree ../wt');
+    assert.ok(!found(lfsConfigSync(['-C', 'repo', ...checkout], root, runner(root))), 'control: -C repo alone');
+    // The environment's GIT_DIR and GIT_WORK_TREE, from another folder.
+    const env = { ...process.env, GIT_DIR: path.join(repo, '.git'), GIT_WORK_TREE: wt };
+    assert.ok(found(lfsConfigSync(checkout, elsewhere, runner(elsewhere, env))), 'GIT_DIR and GIT_WORK_TREE');
+    // Outside any repository: nothing read, nothing logged.
+    assert.equal(lfsConfigSync(checkout, elsewhere, runner(elsewhere, { ...process.env, GIT_CEILING_DIRECTORIES: root })), '');
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
