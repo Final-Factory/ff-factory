@@ -13,7 +13,9 @@ import {
   readShellGroups,
   shellGroupEnv,
   shellGroupsDir,
+  shellGroupsSlotDir,
   shellZdotdir,
+  zshenvText,
   withShellGroups,
   type ShellGroup,
 } from '../machine/shellGroups.ts';
@@ -240,6 +242,81 @@ test('a zsh started with the ZDOTDIR writes its start and end lines and hands ba
     const quiet = execFileSync(zsh, ['-c', 'true'], { env: { PATH: process.env.PATH, HOME: home, ...shellGroupEnv(slots, {}) }, encoding: 'utf8' });
     assert.equal(quiet, '');
     assert.deepEqual(fs.readdirSync(shellGroupsDir(slots)), ['s1.tsv']);
+  } finally {
+    fs.rmSync(slots, { recursive: true, force: true });
+  }
+});
+
+// w5616: each slot writes its own subfolder of the shell-groups folder, so the per-slot write fence can close the rest.
+const zshOnPath = (() => {
+  for (const d of (process.env.PATH ?? '').split(path.delimiter)) if (d && fs.existsSync(path.join(d, 'zsh'))) return path.join(d, 'zsh');
+  return zsh;
+})();
+const line = (pid: number, session: string, sandbox = '') => `s\t${pid}\t1800000000\t${session}\t${sandbox}\tm5\t\n`;
+
+test('w5616: shellGroupsSlotDir is <slots>/shell-groups/<sandbox> for a valid id, else the top folder', () => {
+  assert.equal(shellGroupsSlotDir('/s', 'slot2'), path.join('/s', 'shell-groups', 'slot2'));
+  assert.equal(shellGroupsSlotDir('/s', 'mp-r2.x_1'), path.join('/s', 'shell-groups', 'mp-r2.x_1'));
+  for (const bad of [undefined, '', '../x', 'a..b', '.hidden', 'a/b', 'a'.repeat(65), 'a b']) assert.equal(shellGroupsSlotDir('/s', bad), shellGroupsDir('/s'), String(bad));
+});
+
+test('w5616: the .zshenv picks the sandbox folder with a [[ -d ]] test only: no subprocess, no mkdir', () => {
+  const text = zshenvText('/s/shell-groups');
+  assert.match(text, /\[\[ -n \$\{FF_SANDBOX_ID-\} .*-d \$_ff_groups_dir\/\$FF_SANDBOX_ID \]\]/);
+  assert.match(text, /\^\[A-Za-z0-9\]\[A-Za-z0-9_\.-\]\{0,63\}\$/);
+  assert.doesNotMatch(text, /mkdir|\$\(|`/);
+});
+
+test('w5616: a zsh writes into <groups>/<sandbox> when that folder exists, else into the top folder (an invalid FF_SANDBOX_ID too)', { skip: !zshOnPath && 'no zsh on PATH' }, () => {
+  const slots = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'shell-groups-'));
+  try {
+    installShellGroups(slots);
+    const top = shellGroupsDir(slots);
+    const home = path.join(slots, 'home');
+    fs.mkdirSync(home);
+    fs.mkdirSync(path.join(top, 'slot2'));
+    const sh = (session: string, sandbox: string | undefined) =>
+      execFileSync(zshOnPath, ['-c', 'true'], { env: { PATH: process.env.PATH, HOME: home, FF_SESSION_ID: session, ...(sandbox === undefined ? {} : { FF_SANDBOX_ID: sandbox }), ...shellGroupEnv(slots, {}) }, encoding: 'utf8' });
+    sh('own', 'slot2'); // its folder exists
+    sh('nofolder', 'slot9'); // none made yet: the top folder
+    sh('traversal', '../x');
+    sh('nosandbox', undefined);
+    assert.deepEqual(fs.readdirSync(path.join(top, 'slot2')), ['own.tsv']);
+    assert.deepEqual(fs.readdirSync(top).filter((n) => n.endsWith('.tsv')).sort(), ['nofolder.tsv', 'nosandbox.tsv', 'traversal.tsv']);
+    assert.ok(!fs.existsSync(path.join(slots, 'x')) && !fs.existsSync(path.join(top, 'slot9')), 'the shell makes no folder');
+    // The daemon's reader finds all four, with their end lines.
+    assert.deepEqual(readShellGroups(top).map((g) => g.env.session).sort(), ['nofolder', 'nosandbox', 'own', 'traversal']);
+    assert.ok(readShellGroups(top, { session: 'own' }).every((g) => g.end !== undefined));
+  } finally {
+    fs.rmSync(slots, { recursive: true, force: true });
+  }
+});
+
+test('w5616: readShellGroups reads the top folder and every sandbox subfolder; a session that moved has shells in several', () => {
+  const slots = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'shell-groups-'));
+  try {
+    const top = shellGroupsDir(slots);
+    for (const d of ['slot1', 'slot2', '..bad', 'has space']) fs.mkdirSync(path.join(top, d), { recursive: true });
+    fs.writeFileSync(path.join(top, 'old.tsv'), line(100, 'old')); // a worker of a daemon before the update
+    fs.writeFileSync(path.join(top, 'mover.tsv'), line(110, 'mover'));
+    fs.writeFileSync(path.join(top, 'slot1', 'mover.tsv'), line(200, 'mover', 'slot1'));
+    fs.writeFileSync(path.join(top, 'slot2', 'mover.tsv'), line(300, 'mover', 'slot2'));
+    fs.writeFileSync(path.join(top, 'slot2', 'other.tsv'), line(310, 'other', 'slot2') + line(311, 'someone-else', 'slot2'));
+    fs.writeFileSync(path.join(top, '..bad', 'ghost.tsv'), line(900, 'ghost'));
+    fs.writeFileSync(path.join(top, 'has space', 'ghost.tsv'), line(901, 'ghost'));
+    const leaders = (o: Parameters<typeof readShellGroups>[1]) => readShellGroups(top, o).map((g) => g.leader).sort((a, b) => a - b);
+    assert.deepEqual(leaders({}), [100, 110, 200, 300, 310], 'every valid folder; a line naming another session is dropped');
+    assert.deepEqual(leaders({ session: 'mover' }), [110, 200, 300]);
+    assert.deepEqual(leaders({ session: 'other' }), [310]);
+    assert.deepEqual(leaders({ session: 'ghost' }), [], 'an invalid folder name is not read');
+    assert.deepEqual(leaders({ session: '../x' }), []);
+    // prune applies in each folder.
+    const long = new Date(Date.now() - 8 * 24 * 60 * 60_000);
+    fs.utimesSync(path.join(top, 'slot1', 'mover.tsv'), long, long);
+    fs.utimesSync(path.join(top, 'old.tsv'), long, long);
+    assert.deepEqual(leaders({ prune: true }), [110, 300, 310]);
+    assert.ok(!fs.existsSync(path.join(top, 'slot1', 'mover.tsv')) && !fs.existsSync(path.join(top, 'old.tsv')));
+    assert.deepEqual(readShellGroups(path.join(slots, 'missing')), []);
   } finally {
     fs.rmSync(slots, { recursive: true, force: true });
   }

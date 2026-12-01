@@ -20,7 +20,9 @@ import { SLOT_HOMES_CHILD } from '../server/claudeHome.ts';
 import { sessionTempDir } from '../server/cleanup.ts';
 import { sandboxGameDataDir } from './gameData.ts';
 import { openChildren } from './lowIntegrity.ts';
+import { procsMailbox } from './procsBroker.ts';
 import { sharedLockParents } from './sharedLockPaths.ts';
+import { shellGroupsDir, shellGroupsSlotDir } from './shellGroups.ts';
 import { sharedLockedFolders, slotCacheDir, SLOTS_CHILD, watchShared, type SharedWatchOptions } from './slotCaches.ts';
 import { STORE_CHILD } from './storeLock.ts';
 import { LOCKED_CHILDREN } from './writeLock.ts';
@@ -57,6 +59,8 @@ export interface SlotWriteSetInput {
   gameDataBase?: string;
   /** The sessions running in the slot: each has its own temp folder (`ffa-<id>`). */
   sessions?: string[];
+  /** The Unity slots mailbox (FF_UNITY_SLOTS, `<root>/unity-slots`); with it the set holds the slot's folders in it. */
+  slotsDir?: string;
 }
 
 /**
@@ -64,16 +68,24 @@ export interface SlotWriteSetInput {
  * editorTmpdirEnv), its cache clones (`cache/slots/<slot>`, w5615), its game data (`gamedata/sandboxes/<slot>`,
  * gameData.ts) and each of its sessions' temp folders. Its own transcripts are the transcript lock's rules
  * (transcriptLock.ts), which the per-slot fence keeps as they are.
+ *
+ * w5616 route 6: with `slotsDir`, also the slot's own subfolders of the two folders every slot wrote in the Unity slots
+ * mailbox, `procs/<slot>` (procsBroker.ts procsMailbox) and `shell-groups/<slot>` (shellGroups.ts shellGroupsSlotDir). The
+ * detached runs' job files are not here: they sit in the session's own temp (unitySlots.ts jobsDir).
  */
 export function slotWriteSet(i: SlotWriteSetInput): string[] {
   const root = path.resolve(i.root);
   const tmp = path.resolve(i.tempDir ?? path.join(root, 'tmp'));
+  const slots = i.slotsDir ? path.resolve(i.slotsDir) : undefined;
+  // Both helpers give the shared top folder for a name that is no valid sandbox id: never part of one slot's set.
+  const mailboxes = slots ? [procsMailbox(slots, i.sandbox), shellGroupsSlotDir(slots, i.sandbox)].filter((d) => d !== path.join(slots, 'procs') && d !== shellGroupsDir(slots)) : [];
   return [
     path.join(path.resolve(i.sandboxRoot ?? path.join(root, 'sandboxes')), i.sandbox),
     path.join(root, 'tmp', `editor-${i.sandbox}`),
     slotCacheDir(root, i.sandbox),
     sandboxGameDataDir(path.resolve(i.gameDataBase ?? path.join(root, 'gamedata')), i.sandbox),
     ...(i.sessions ?? []).map((s) => sessionTempDir(tmp, s)),
+    ...mailboxes,
   ];
 }
 

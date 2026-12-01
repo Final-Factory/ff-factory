@@ -55,6 +55,18 @@ test("slotWriteSet: the slot's sandbox, editor temp, cache clones, game data and
   for (const p of slotWriteSet({ root, sandbox: 'slot2', sessions: ['x'] })) assert.ok(p.includes('slot2') || p.endsWith('ffa-x'), p);
 });
 
+test("slotWriteSet: with slotsDir, the slot's own procs and shell-groups subfolders of the Unity slots mailbox (w5616 route 6), never the shared top folders", () => {
+  const root = '/w';
+  const own = ['/w/unity-slots/procs/slot2', '/w/unity-slots/shell-groups/slot2'].map((p) => path.resolve(p));
+  const withSlots = slotWriteSet({ root, sandbox: 'slot2', slotsDir: '/w/unity-slots' });
+  assert.deepEqual(withSlots.slice(-2), own);
+  assert.ok(!slotWriteSet({ root, sandbox: 'slot2' }).some((p) => p.includes('unity-slots')), 'without slotsDir the set is as before');
+  assert.equal(withSlots.length, slotWriteSet({ root, sandbox: 'slot2' }).length + 2);
+  // A name that is no sandbox id would give the shared top folders: those are never one slot's.
+  const bad = slotWriteSet({ root, sandbox: '../x', slotsDir: '/w/unity-slots' });
+  assert.ok(!bad.some((p) => p === path.resolve('/w/unity-slots/procs') || p === path.resolve('/w/unity-slots/shell-groups')));
+});
+
 test('slotFenceWatched: every open root folder but the sandboxes and those locked already', () => {
   const root = '/w';
   const all = slotFenceWatched({ root, appDir: '/w/daemon' }).map((d) => path.basename(d));
