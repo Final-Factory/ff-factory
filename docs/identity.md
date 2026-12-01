@@ -107,16 +107,22 @@ worker then runs on that person's Claude account when FF Factory holds one for t
     same is `GET /api/devices` `log`, and `data/device-log.json` on the portal (no cookie or hash in it; the same
     browser's repeat within 30 minutes is one line).
   - **Turning enforce on** (an owner's decision; nothing turns it on by itself). First, in **Devices**: approve every
-    browser you use (or sign in once on each over the tailnet), and **Deny** each waiting one you do not recognise
-    (that also ends its sessions: a session opened under advisory from an unapproved browser otherwise stays signed in
-    until it expires). Then call set_app_config `ownerDeviceApproval` `"enforce"` (portal chat, or an owner's Claude Code
-    over `/mcp`). Check it from a browser outside the tailnet that is not approved: the sign-in page should say it waits
-    for an owner, and another owner's approval should let it in.
+    browser you use (or sign in once on each over the tailnet), and **Deny** each waiting one you do not recognise.
+    Then call set_app_config `ownerDeviceApproval` `"enforce"` (portal chat, or an owner's Claude Code over `/mcp`).
+    Setting it ends every owner session that was not opened over the tailnet and whose browser is not approved
+    (sessions opened under advisory from an unapproved browser, and those opened while it was off, which carry no
+    browser), and its answer says how many (w7474); a portal that starts with config.json reading enforce does the same.
+    Those owners sign in again: over the tailnet, or from an approved browser. A session opened before w7474 carries no
+    tailnet mark, so it stays only if its browser is approved. Members' sessions are untouched. The journal line
+    `ownerDeviceApproval enforce (...): ended N owner session(s)` has the count (no ids or cookies). Check it from a
+    browser outside the tailnet that is not approved: the sign-in page should say it waits for an owner, and another
+    owner's approval should let it in.
   - **Turning it back** (or the way back in if it locks anyone out). Any one of these, none of which needs the gated
     sign-in page:
     1. set_app_config `ownerDeviceApproval` `"advisory"` (or `"off"`) over `/mcp` with an owner's API key: an owner's
        Claude Code on the tailnet, or the ops worker. API keys do not pass through the device check, and it applies at
-       once.
+       once. `ownerDeviceApproval` is in `OWNER_ONLY_KEYS` (server/appConfig.ts): the ops worker sets it only with an
+       owner's own words for it (the request names the owner who asked), so ask the ops worker in your own words.
     2. On the VM: set `"ownerDeviceApproval": "advisory"` in the portal's config.json (where `sudo fffctl config` reads
        it; deleting the key also gives advisory) and `sudo fffctl restart`.
     3. Sign in over the tailnet (the portal's `https://<host>.<tailnet>.ts.net` address from a device on the tailnet,
