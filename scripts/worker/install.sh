@@ -30,6 +30,7 @@
 # --host-restage warn|on (w6305) has the daemon end an idle agent adopted across a sharedLock switch between turns (on) or only log it (warn);
 # --long-runs off|warn|on (w6367) sets the long-run route (machine/longRuns.ts) that starts a sanctioned long run (the nightly) outside its worker's agent host: on starts it, warn (the default) logs and refuses, off refuses;
 # --runner-env-heal off|warn|enforce (w7013) sets daemon.json runnerEnvHeal: enforce restarts an idle runner whose live temp environment differs from what the daemon wrote, once per value; warn (the default) only logs it; off looks at nothing;
+# --worker-isolation off|<parts> (w7343) sets daemon.json workerIsolation: off, configs, home, path, configs+path or home+path (each sandbox worker's own gitconfig, gh, npm and temp; its own HOME; the profile's PATH entries last);
 # --worker-ssh off|refuse (w7344) sets daemon.json workerSsh: refuse has this machine's worker sessions refused ssh, scp, sftp and ssh git remotes, and their git's ssh program refuses (GitHub ssh URLs go over https); off (the default) is the way back;
 # --live-run-guard off|warn (w6378) sets whether the daemon logs a WARNING when a sandbox trim, release or delete would hit a sandbox where a run of its worker still lives (warn, the default) or looks at nothing (off);
 # --read-log off|warn (w6599, w7024) sets daemon.json readLog: warn (the default) logs what workers open outside the work folder (Windows: ETW; macOS: the root helper the installer's administrator step adds), blocking nothing; off connects to nothing, the way back;
@@ -88,6 +89,7 @@ while [ $# -gt 0 ]; do
     --host-restage) case "${2:-}" in warn|on) HRESTAGE=$2 ;; *) echo "--host-restage is warn or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --long-runs) case "${2:-}" in off|warn|on) LRUNS=$2 ;; *) echo "--long-runs is off, warn or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --runner-env-heal) case "${2:-}" in off|warn|enforce) RENVHEAL=$2 ;; *) echo "--runner-env-heal is off, warn or enforce, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
+    --worker-isolation) case "${2:-}" in off|configs|home|path|configs+path|home+path) WISO=$2 ;; *) echo "--worker-isolation is off, configs, home, path, configs+path or home+path, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --worker-ssh) case "${2:-}" in off|refuse) WSSH=$2 ;; *) echo "--worker-ssh is off or refuse, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --live-run-guard) case "${2:-}" in off|warn) LRGUARD=$2 ;; *) echo "--live-run-guard is off or warn, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --read-log) case "${2:-}" in off|warn) READLOG=$2 ;; *) echo "--read-log is off or warn, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
@@ -254,6 +256,7 @@ if [ "$UPDATE" = 1 ]; then
   [ -z "${RENVHEAL:-}" ] || UARGS+=(--runner-env-heal "$RENVHEAL")
   [ -z "${WSSH:-}" ] || UARGS+=(--worker-ssh "$WSSH")
   [ -z "${LRGUARD:-}" ] || UARGS+=(--live-run-guard "$LRGUARD")
+  [ -z "${WISO:-}" ] || UARGS+=(--worker-isolation "$WISO")
   [ -z "${EDGITPKG:-}" ] || UARGS+=(--editor-git-packages "$EDGITPKG")
   [ -z "${READLOG:-}" ] || UARGS+=(--read-log "$READLOG")
   [ -z "${SLOTFENCE:-}" ] || UARGS+=(--slot-fence "$SLOTFENCE")

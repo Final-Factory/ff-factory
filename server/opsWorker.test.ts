@@ -1229,7 +1229,7 @@ test('w855: machine_update opens a job in a harness turn, for the person\'s own 
     const wsWin = store.readTranscript(OPS_ID, 340).filter((e) => e.kind === 'user').at(-1) as { text: string };
     assert.ok(wsWin.text.includes(`-WorkerSsh ${m}`), wsWin.text);
   }
-  const atSsh = (platform: NodeJS.Platform, v: 'off' | 'refuse' | undefined) => (workerUpdateFlags as (...a: unknown[]) => string[])(platform, {}, {}, ...Array(24).fill(undefined), v);
+  const atSsh = (platform: NodeJS.Platform, v: 'off' | 'refuse' | undefined) => (workerUpdateFlags as (...a: unknown[]) => string[])(platform, {}, {}, ...Array(25).fill(undefined), v);
   assert.deepEqual(atSsh('win32', 'refuse'), ['-WorkerSsh refuse']);
   assert.deepEqual(atSsh('linux', 'off'), ['--worker-ssh off'], 'every OS');
   assert.deepEqual(atSsh('darwin', undefined), [], 'unset: no flag');
@@ -1243,6 +1243,10 @@ test('w855: machine_update opens a job in a harness turn, for the person\'s own 
   }
   assert.deepEqual(workerUpdateFlags('win32', {}, {}, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, 'off'), ['-LiveRunGuard off']);
   assert.deepEqual(workerUpdateFlags('linux', {}, {}, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, 'warn'), ['--live-run-guard warn'], 'every OS');
+  // w7343: worker isolation, one of off, configs, home, path, configs+path, home+path, every OS; one word, unquoted on Windows.
+  for (const bad of ['on', 'configs home', "configs';x", 'configs,home', '']) assert.throws(() => ops.machineInstall(ben, { machine: 'beast', workId: 'w847', workerIsolation: bad }), /worker_isolation: off, configs, home/);
+  assert.deepEqual(workerUpdateFlags('win32', {}, {}, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, 'home+path'), ['-WorkerIsolation home+path']);
+  assert.deepEqual(workerUpdateFlags('darwin', {}, {}, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, 'off'), ['--worker-isolation off']);
   // w6599, w7024, w7025: read log, off or warn and nothing else, Windows, macOS and Linux; the link and ssh routes both carry it.
   for (const bad of ['on', 'enforce', '']) assert.throws(() => ops.machineInstall(ben, { machine: 'beast', workId: 'w847', readLog: bad as never }), /read_log: off or warn/);
   ops.machineInstall(ben, { machine: 'biscuit', workId: 'w847', readLog: 'off' });

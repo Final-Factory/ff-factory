@@ -1222,6 +1222,63 @@ should eventually be on for all workers"): the rollout ends with `on` for every 
 - **Way back.** `slot_claude_home off` and a daemon restart: new agents start in the shared home. The slot homes stay on
   disk (about 25 MB each) and their transcripts were never in them.
 
+## A worker's own home and configs (w7343, every OS)
+
+r411 (the LothDesktop read-log tally for w6599) found sandbox workers reading the person's profile on every command:
+`.netrc`/`_netrc` on each https fetch, `.npmrc`, `.gitconfig`, gh's config, the user Temp folder, PATH probes of the
+profile's folders. `daemon.json` `workerIsolation` moves those into the worker root, per sandbox. Its value names
+parts joined by `+`, each its own switch (server/workerIsolation.ts):
+
+- **configs.** The agent host makes `<root>/home/workers/<sandbox>/` before the agent starts (outside every fence). It makes
+  each folder one level at a time and looks at each part first: a link or a file where a folder goes stops it before
+  anything is made, so a junction a worker plants in its home never gets the host to make a folder elsewhere. It writes a fresh `.gitconfig` there: the portal's commit identity, `safe.directory`
+  under the root and the LFS filters. It also makes an empty `.npmrc` (kept if the worker edits it) and a `.config/gh`
+  folder. The agent gets `GIT_CONFIG_GLOBAL`, `NPM_CONFIG_USERCONFIG`, `GH_CONFIG_DIR` (only when a vault token or the
+  GitHub App answers gh, and not when the launch already names the machine login's folder), `GIT_CEILING_DIRECTORIES` at the root, `FF_SYSTEM_TMPDIR` at its own temp folder, and
+  `VSCMD_SKIP_SENDTELEMETRY=1` on Windows (MSVC's vctip opened the user certificate store). With no identity from the
+  portal, `GIT_CONFIG_GLOBAL` is left unset, so commits keep an author. Stdio MCP servers get the agent's TMP, TEMP and
+  TMPDIR, and their own env still wins (the Unity MCP server sets its own home). Nothing of the person's is copied.
+- **home.** This part includes configs. It sets `HOME` (and `USERPROFILE`, `HOMEDRIVE` and `HOMEPATH` on Windows) to that
+  folder, so curl, git-lfs and the rest stop looking for a netrc in the person's profile. Tool folders that default
+  under HOME and exist in the person's home stay where they are, named outright: `RUSTUP_HOME`, plus `PYENV_ROOT`,
+  `NVM_DIR` and `UV_PYTHON_INSTALL_DIR` on macOS and Linux. A launch with no `CLAUDE_CONFIG_DIR` (the legacy `~/.claude`)
+  keeps its HOME, since Claude Code would otherwise lose its plugins and login. So does a launch with no commit identity
+  from the portal: git would read the generated gitconfig, which then has no `[user]`. The person's shell startup files
+  (`.bashrc`, `.zshrc`) are not read under the new HOME, so PATH that only they set (brew's shellenv, `pyenv init`,
+  `nvm.sh`) is missing unless the daemon's own PATH has it: the rollout checks `which python3 node uv cargo` (and `brew`
+  on macOS) in a worker's Bash tool. ssh is not moved (out of scope; OpenSSH
+  reads the account's home). Unity's per-user caches are not moved either: the editor's own launch sets its home
+  (machine/unity.ts).
+- **path.** PATH entries under the person's home move to the end, once each, and duplicates go. Nothing is dropped:
+  python3 (WindowsApps), claude (Roaming\npm), ffdiscord (.local\bin) and ffmpeg (WinGet) still come from there on
+  LothDesktop, so a command found in the worker root or the system is found there first.
+
+Claude Code itself: `slotClaudeHome on` (above) gives each slot its own `CLAUDE_CONFIG_DIR`. Every launch already runs with
+`<root>/claude` instead of `~/.claude` once its plugins are in (w5305).
+
+PowerShell: Claude Code's PowerShell tool and every FF Factory spawn already pass `-NoProfile` (measured in Claude Code's
+bundle and in this repo). Windows PowerShell 5.1 always puts the person's `Documents\WindowsPowerShell\Modules` first on
+the module path, even when `PSModulePath` is set and USERPROFILE is moved (measured on LothDesktop, 2026-12-01). Module
+lookups there cannot be moved by an environment variable.
+
+Searches: the Grep and Glob tools are refused inside any home folder's application data: `C:\Users\*\AppData` on
+Windows, and `~/Library`, `~/.config`, `~/.local` and `~/.cache` of any user on macOS and Linux
+(server/wholeDiskSearch.ts, always on, like the whole-disk refusal). The game's data (`Never Games`), Unity's and the
+player's logs and crash reports (`AppData\Local\Temp\Never Games`), a Steam install's `steamapps` on macOS and Linux,
+the worker root, the sandbox and the temp folder stay searchable.
+
+- **The switch.** `daemon.json` `workerIsolation`: `off` (the default), `configs`, `home`, `path`, `configs+path`
+  or `home+path` (`home` carries configs). One word each, so the installers and the ssh route carry it unquoted, as they
+  carry every other switch. Set it with `ops_worker machine_update worker_isolation`, `install.ps1 -Update
+  -WorkerIsolation home` or `install.sh --worker-isolation home`. The daemon passes it to its agent hosts at start
+  (FF_WORKER_ISOLATION), and new launches read it; running agents keep theirs.
+- **Rollout.** LothDesktop first: configs, then home, then path, each checked with a real worker session (Claude auth,
+  gh, git push, npm, python) and a read-log tally. Then every other machine.
+- **Way back.** `worker_isolation off` (or the parts without the one that broke) and a daemon update: the next launch
+  runs as before. The homes stay on disk (a few KB each). An agent host already running keeps the setting it inherited when
+  it started (it reads FF_WORKER_ISOLATION from its own environment), and a daemon update adopts running hosts: the
+  launches they still make keep the old setting until those hosts end, so a revert reaches only agents started after it.
+
 ## Known limits
 
 - **Linux is warn-only until its kernel has Landlock ABI 9 (Linux 7.1)** (w5748, w6443). Below it a fenced run reaches

@@ -76,6 +76,10 @@
   With -Update (w7013, machine/runnerHeal.ts): set daemon.json runnerEnvHeal, as ops_worker machine_update runner_env_heal
   does: enforce restarts an idle runner whose live temp environment differs from what the daemon wrote, once per value,
   never mid-job; warn (the default) only logs it, the way back; off looks at nothing. Left out: the install keeps what it has.
+.PARAMETER WorkerIsolation
+  With -Update (w7343): set daemon.json's workerIsolation, as ops_worker machine_update worker_isolation does: off (the
+  default), configs, home, path, configs+path or home+path (home carries configs): each sandbox worker's own gitconfig, gh, npm and
+  temp (configs), HOME and USERPROFILE (home), the profile's PATH entries last (path). Left out: the install keeps what it has.
 .PARAMETER WorkerSsh
   With -Update (w7344, server/workerSsh.ts): set daemon.json workerSsh, as ops_worker machine_update worker_ssh does:
   refuse has this machine's worker sessions refused ssh, scp, sftp and ssh git remotes, and their git's ssh program
@@ -214,6 +218,7 @@ param(
     [ValidateSet('off', 'warn', 'enforce')][string]$RunnerEnvHeal,
     [ValidateSet('off', 'refuse')][string]$WorkerSsh,
     [ValidateSet('off', 'warn')][string]$LiveRunGuard,
+    [ValidateSet('off', 'configs', 'home', 'path', 'configs+path', 'home+path')][string]$WorkerIsolation,
     [ValidateSet('off', 'warn')][string]$ReadLog,
     [ValidateSet('off', 'warn', 'on')][string]$EditorGitPackages,
     [ValidateSet('off', 'warn', 'on')][string]$SlotFence,
@@ -402,6 +407,7 @@ if ($Update) {
     if ($RunnerEnvHeal) { $argv += @('--runner-env-heal', $RunnerEnvHeal) }
     if ($WorkerSsh) { $argv += @('--worker-ssh', $WorkerSsh) }
     if ($LiveRunGuard) { $argv += @('--live-run-guard', $LiveRunGuard) }
+    if ($WorkerIsolation) { $argv += @('--worker-isolation', $WorkerIsolation) }
     if ($ReadLog) { $argv += @('--read-log', $ReadLog) }
     if ($EditorGitPackages) { $argv += @('--editor-git-packages', $EditorGitPackages) }
     if ($SlotFence) { $argv += @('--slot-fence', $SlotFence) }
