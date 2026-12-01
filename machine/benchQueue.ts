@@ -158,11 +158,16 @@ export function sweepBenchStatus(dir: string, o: { selfPid?: number; alive?: (pi
  * tickets it never released). A folder that cannot be made falls back to the OS temp folder and says why, so a ticket, and
  * the editor or run waiting on it, is never refused for it: the reason is only warned, never returned as a ticket's `why`
  * (unity-slot run reads any `why` as a refusal).
+ *
+ * w5616 (the per-slot fence): a worker (`unity-slot run` in an agent's shell) keeps it in its own session temp folder,
+ * `<root>/tmp/ffa-<id>/bench-status` (or under daemon.json `tempDir`), a folder its slot owns: <root>/tmp/bench-status is one folder every slot wrote (m5's
+ * warn day, 2026-11-29). The daemon, with no session temp, keeps <root>/tmp/bench-status.
  */
-export function benchStatusDir(root: string | undefined, mkdir: (p: string) => void = (p) => void fs.mkdirSync(p, { recursive: true })): { dir: string; why?: string } {
+export function benchStatusDir(root: string | undefined, mkdir: (p: string) => void = (p) => void fs.mkdirSync(p, { recursive: true }), env: NodeJS.ProcessEnv = process.env): { dir: string; why?: string } {
   let why = 'no worker root: the bench status file goes to the OS temp folder';
   if (root) {
-    const dir = path.join(root, 'tmp', 'bench-status');
+    const own = sessionTempOf(env);
+    const dir = own ? path.join(own, 'bench-status') : path.join(root, 'tmp', 'bench-status');
     try {
       mkdir(dir);
       return { dir };
@@ -173,14 +178,26 @@ export function benchStatusDir(root: string | undefined, mkdir: (p: string) => v
   return { dir: os.tmpdir(), why };
 }
 
+/**
+ * The caller's own session temp folder (w5616): its TMPDIR when that is a `ffa-<id>` folder (server/cleanup.ts
+ * sessionTempDir, which the daemon gives every agent, in `<root>/tmp` or daemon.json `tempDir`), else undefined (the
+ * daemon, a person's shell).
+ */
+export function sessionTempOf(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const t = env.TMPDIR;
+  if (!t) return undefined;
+  const d = path.resolve(t);
+  return path.basename(d).startsWith('ffa-') ? d : undefined;
+}
+
 const swept = new Set<string>();
 /**
  * A ticket's status folder: the caller's, else benchStatusDir's (its fallback warned). A folder inside the root is swept of
  * gone holders' files once per process (w5905).
  */
-function statusDirFor(tempDir: string | undefined, root: string | undefined): string {
+function statusDirFor(tempDir: string | undefined, root: string | undefined, env: NodeJS.ProcessEnv = process.env): string {
   if (tempDir) return tempDir;
-  const st = benchStatusDir(root);
+  const st = benchStatusDir(root, undefined, env);
   if (st.why) console.warn(`bench queue (w5834): ${st.why}`);
   else if (!swept.has(st.dir)) {
     swept.add(st.dir);
@@ -367,7 +384,7 @@ export function benchTicketFor(o: Omit<BenchTicketOptions, 'script' | 'lock'> & 
   if (!script) return { why: 'no scripts/bench/bench_queue.py in this checkout (a branch from before w1615) or in any sandbox here' };
   const lock = benchLockPath(root, env);
   if (!lock) return { why: 'no worker root to keep the bench queue under' };
-  const oo = { ...o, tempDir: statusDirFor(o.tempDir, root) };
+  const oo = { ...o, tempDir: statusDirFor(o.tempDir, root, env) };
   if (o.place !== undefined) {
     const s = placeScript(script, o.checkouts, root);
     if (!s) return { ticket: new BenchTicket({ ...oo, place: undefined, script, lock }).take(), why: 'no queue script here takes --place yet (w4624): queued without its earlier place' };
@@ -717,7 +734,7 @@ function trustedBenchTicket(o: Omit<BenchTicketOptions, 'script' | 'lock'> & { r
   const tr = trustedBenchRun(t, root, env);
   if ('why' in tr) return { why: tr.why };
   const { script } = tr;
-  const run = { ...o, ...tr, lock, tempDir: statusDirFor(o.tempDir, root) };
+  const run = { ...o, ...tr, lock, tempDir: statusDirFor(o.tempDir, root, env) };
   if (o.place !== undefined && !supportsPlace(script)) return { ticket: new BenchTicket({ ...run, place: undefined }).take(), why: 'the trusted queue script takes no --place: queued without its earlier place' };
   return { ticket: new BenchTicket(run).take() };
 }
