@@ -259,6 +259,7 @@ test('w1419: a question with buttons (ask_person) shows the stills and clips its
   const me = await appState(page.request);
   const q = {
     question: `Where should Save New Blueprint go (${tag})? ![Today](<${review}/option-a-1280.png>)`,
+    about: 'The blueprint bar is getting a Save New Blueprint button, and its place on screen is the one thing left to pick',
     options: [
       { label: `Option A, left of the item rows (${tag})`, description: `Left of the hotbar. ![Option A at 1280](<${review}/option-a-1280.png>)`, recommended: true },
       { label: `Option B, above the hint (${tag})`, description: `Above the held-blueprint hint. ![Option B clip](<${review}/clip.webm>)` },
@@ -301,9 +302,10 @@ test("w1602: the Warden question's shape: a message with its clips, then a card 
   if (browserName === 'chromium') await expect(message.locator('.md-video video')).toHaveCount(1);
   const bare = {
     question: `Is the Warden halo of w000 right as it is (${tag})?`,
+    about: 'The Warden boss got a glowing halo, and the clip of it is recorded; it ships once you say it looks right',
     options: [
-      { label: `OK as is (${tag})`, description: 'Ship it.', recommended: true },
-      { label: `Add beads to the halo (${tag})`, description: 'Re-record w000.' },
+      { label: `OK as is (${tag})`, description: 'Ship it as it is.', recommended: true },
+      { label: `Add beads to the halo (${tag})`, description: 'I add beads and record the halo again.' },
     ],
   };
   const refused = await useTool(page.request, me.orchestratorId!, 'ask_person', bare);
@@ -313,7 +315,7 @@ test("w1602: the Warden question's shape: a message with its clips, then a card 
   const withMedia = {
     ...bare,
     question: `${bare.question} ![Halo today](<${review}/option-a-1280.png>)`,
-    options: [{ ...bare.options[0], description: `Ship it. ![Halo clip](<${review}/clip.webm>)` }, bare.options[1]],
+    options: [{ ...bare.options[0], description: `Ship it as it is. ![Halo clip](<${review}/clip.webm>)` }, bare.options[1]],
   };
   expect(await useTool(page.request, me.orchestratorId!, 'ask_person', withMedia)).not.toMatch(/Not shown|^ERROR/);
   const card = page.getByTestId('ask').filter({ hasText: tag });

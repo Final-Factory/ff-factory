@@ -233,7 +233,7 @@ test('w4739: the w3031 replay: a design request closing with no open questions h
   assert.match(msg, /Ask Lothsahn the go now: ask_person, request w1: "File the build of multi-select mobile stations and move them together now\?", options "Yes, file the build now" \(recommended\)/);
   assert.match(store.work.get('w1')!.log.at(-1)!, /a design closed: Lothsahn's orchestrator told to ask the go to build on a card \(w4739\)/);
   // The card it asks is one ask_person accepts as written.
-  const card = await call(loth, 'ask_person', { question: 'File the build of multi-select mobile stations and move them together now?', options: [{ label: 'Yes, file the build now', recommended: true }, { label: "Not yet, I'll say when" }, { label: 'Change the design first' }], request: 'w1' });
+  const card = await call(loth, 'ask_person', { question: 'File the build of multi-select mobile stations and move them together now?', about: 'The design for moving several mobile stations at once is finished and every open question is answered; building it is the next step and needs your go', options: [{ label: 'Yes, file the build now', description: 'The build is filed and a worker starts on it.', recommended: true }, { label: "Not yet, I'll say when", description: 'Nothing is filed until you tell me.' }, { label: 'Change the design first', description: 'I reopen the design with what you want changed.' }], request: 'w1' });
   assert.equal(card.isError, false, card.text);
   assert.match(card.text, /Shown to Lothsahn as 3 buttons, Yes, file the build now recommended/);
 });

@@ -27,6 +27,8 @@ export const LABEL_CHARS = 90;
 /** The most a label may be when given (w1869): one over LABEL_CHARS is shortened and its full text moved to its description. */
 export const LABEL_INPUT_CHARS = 600;
 export const DESCRIPTION_CHARS = 220;
+/** The longest `about` line (w7369, shared/cardContext.ts): what the request is and why it asks now. */
+export const ABOUT_CHARS = 300;
 /**
  * Room for stills and clips on top of the words (w1419): a question or an option may name its media as
  * `![what it shows](<absolute path>)`, which the card shows (AskCard); the limits above count the words only.
@@ -78,6 +80,11 @@ export interface AskOption {
 
 export interface Ask {
   question: string;
+  /**
+   * What the request is and why it asks now, in plain words (w7369): shown right under the question, above the answers.
+   * Checked when it is asked (shared/cardContext.ts aboutProblem); a question asked before w7369 has none.
+   */
+  about?: string;
   /** Recommended first; the rest in the order given. */
   options: AskOption[];
 }
@@ -109,7 +116,7 @@ const tooMuchMedia = (where: string, n: number) =>
   `${where}: ${n} stills or clips, and a card shows at most ${MAX_MEDIA} per question and ${MAX_MEDIA} per option (the rest would not show). Keep the ones that decide it; put the others in the option they belong to.`;
 
 export function checkAsk(input: unknown): { ask: Ask; warnings: string[] } | { problem: string } {
-  const o = (input ?? {}) as { question?: unknown; options?: unknown };
+  const o = (input ?? {}) as { question?: unknown; options?: unknown; about?: unknown };
   const question = typeof o.question === 'string' ? o.question.trim() : '';
   if (!splitMedia(question).text) return { problem: 'question: the question, in a sentence' };
   if (splitMedia(question).text.length > QUESTION_CHARS) return { problem: `question: at most ${QUESTION_CHARS} characters of words (put the detail in your message above it)` };
@@ -133,7 +140,8 @@ export function checkAsk(input: unknown): { ask: Ask; warnings: string[] } | { p
   const picks = options.filter((x) => x.recommended);
   if (picks.length > 1) return { problem: 'mark ONE option recommended: the one you most prefer' };
   if (picks.length === 1) options.unshift(...options.splice(options.indexOf(picks[0]), 1));
-  return { ask: { question, options }, warnings };
+  const about = oneLine(o.about, ABOUT_CHARS);
+  return { ask: { question, ...(about ? { about } : {}), options }, warnings };
 }
 
 /** The question as the quote of an answer shows it: the question, then its options (recommended marked). */

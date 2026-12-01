@@ -8,6 +8,7 @@
 // anything. The person's answer, given in their own turn, is a note on the request (update_work); FF Factory resumes the
 // waiting worker with it (Orchestrators.updateNow). The pure parts are here; docs/orchestrators.md, "Questions for a person".
 import { askExcerpt, splitMedia, type Ask } from '../shared/ask.ts';
+import { aboutProblem } from '../shared/cardContext.ts';
 import { sameAsk, sameWords } from '../shared/waitSummary.ts';
 import type { Requester, UserInfo, WorkItem, WorkNeedsYou } from '../shared/types.ts';
 import { requestMedia } from './visualAsk.ts';
@@ -212,6 +213,9 @@ function block(w: Pick<WorkItem, 'id' | 'title'>, r: WorkNeedsYou, opts: { repor
   // Paragraphs apart: the page shows the message as Markdown, where single line breaks run together.
   // w1868: what the request is first, so the question is answered without opening anything; what follows the answer last.
   const parts = [...(r.about ? [`What it is: ${r.about}`] : []), `Question (${asker(r)} ${r.who.join(', ')}):\n\n${r.question}`, ...priorLines(w, r)];
+  // w7369 (lothsahn: "What is this question about?"): flagged when it came with no plain line on what the request is.
+  const thin = r.about ? aboutProblem(r.about, { title: w.title }) : 'none came with it';
+  if (thin) parts.push(`No plain line on what ${w.id} is came with this question (w7369: ${thin.length > 140 ? `${thin.slice(0, 139)}…` : thin}). Whenever you speak of it to ${r.who.join(' or ')}, first say in plain words what the request does and why it asks now (read_work ${w.id} for its brief), never its id or title alone.`);
   const also = alsoLine(w, r, opts.titles ?? (() => undefined));
   if (also) parts.push(also);
   // The questions as the card asks them (w1597). w6813: the card is on the person's tab already; no ask_person copy of it.
