@@ -136,6 +136,8 @@ export interface FfuSlotDeps {
    * "enforce" refuses the rescue and the reset of a checkout whose layout the pin does not know; unset "warn" (w7089).
    */
   pinMode?: CheckoutPinMode;
+  /** w7324's L4: the mode read again, so `take --wait` sees a flip between its looks (the daemon's file, machine/daemon.ts). */
+  readPinMode?: () => CheckoutPinMode;
   /** w7183: the pinned Rust's toolchain bin the daemon put first on the agent's PATH (FF_PINNED_RUST_BIN), or why it did not (FF_PINNED_RUST_WHY). */
   rust?: { bin?: string; why?: string };
   /** w6038: the folder the slots' core.hooksPath names; default slotHooksDir's pick (w6062). */
@@ -984,6 +986,7 @@ export function takeSlotWaiting(d: FfuSlotDeps, o: TakeOptions, minutes: number)
       told = true;
       d.sleep(WAIT_POLL_MS);
       if (d.readFacts) d.facts = d.readFacts() ?? d.facts;
+      if (d.readPinMode) d.pinMode = d.readPinMode();
     }
   }
 }
@@ -1234,6 +1237,7 @@ export function realFfuSlotDeps(env: NodeJS.ProcessEnv = process.env): FfuSlotDe
     facts,
     ...(env[MEDIUM_AGENT_VAR] ? { medium: env[MEDIUM_AGENT_VAR] } : {}),
     pinMode: liveCheckoutPinMode(root, env), // w7100: the daemon's file first, so a flip back to warn reaches a running agent
+    readPinMode: () => liveCheckoutPinMode(root, env),
     rust: { bin: env.FF_PINNED_RUST_BIN || undefined, why: env.FF_PINNED_RUST_WHY || undefined },
     identity: rescueIdentity(env),
     readFacts,
