@@ -47,7 +47,8 @@ export function leadsElsewhere(p: string): boolean {
   if (parent === abs) return false;
   const want = path.join(fs.realpathSync.native(parent), path.basename(abs));
   const got = fs.realpathSync.native(abs);
-  return process.platform === 'win32' ? got.toLowerCase() !== want.toLowerCase() : got !== want;
+  // w7100 (w7099's L1): case-blind on macOS too, as samePath, so a default (case-blind) APFS volume is not read as a link.
+  return !samePath(got, want);
 }
 
 export function isLink(p: string): boolean {
@@ -131,11 +132,14 @@ export function pinCheckout(t: PinTarget, stores: string[] = []): Pinned | { err
   }
 }
 
+/** The record of a sandbox's untracked files that are not its worker's (server/saveWork.ts recordForeign), in its git folder. */
+export const FOREIGN_FILE = 'ff-foreign-untracked.json';
+
 /** How much of a git folder's refs and logs one look reads: a main clone's are a few thousand entries. */
 const LINK_WALK_MAX = 50_000;
 
 /** The files git writes in place (not through a lock file and a rename), so a hard link there writes through to another file. */
-const IN_PLACE = new Set(['COMMIT_EDITMSG', 'FETCH_HEAD']);
+const IN_PLACE = new Set(['COMMIT_EDITMSG', 'FETCH_HEAD', FOREIGN_FILE]);
 
 /** The top of a git folder where a commit, a branch move, a checkout or a reset writes (an lfs/ store another tool linked is not git's). */
 const WRITTEN = new Set(['refs', 'logs', 'objects', 'HEAD', 'ORIG_HEAD', 'index', 'packed-refs', ...IN_PLACE]);
@@ -206,4 +210,72 @@ export function checkoutPin(t: PinTarget, stores: string[] = []): CheckoutPin {
 export function readPinEnv(t: PinTarget, stores: string[] = []): NodeJS.ProcessEnv {
   const pin = pinCheckout(t, stores);
   return 'error' in pin ? { GIT_WORK_TREE: path.resolve(t.dir) } : pin.env;
+}
+
+/**
+ * w7100, the enforce stage: what a warning does. "warn" says it and goes on (w7089); "enforce" refuses the save or the rescue
+ * before git writes anything, so the work stays uncommitted where it is (a save) or the slot stays as it was (an ffu slot's
+ * rescue). Set from the portal per machine (set_app_config checkoutPin): no one has to be at the machine to put "warn" back.
+ */
+export type CheckoutPinMode = 'warn' | 'enforce';
+
+/** The environment variable that carries the mode to ffu-slot (machine/ffuSlots.ts), which the daemon sets on its agents and its sweep. */
+export const CHECKOUT_PIN_VAR = 'FF_CHECKOUT_PIN';
+
+/** A mode as written (the env var, a pushed config): "enforce" only when exactly that, anything else "warn". */
+export const checkoutPinModeOf = (v: unknown): CheckoutPinMode => (v === 'enforce' ? 'enforce' : 'warn');
+
+export interface CheckoutPinConfig {
+  default?: CheckoutPinMode;
+  machines?: Record<string, CheckoutPinMode>;
+}
+
+/** The modes unset config means: LothDesktop first, the rest once LothDesktop runs it cleanly (lothsahn's go on w7100). */
+export const DEFAULT_CHECKOUT_PIN: Required<CheckoutPinConfig> = { default: 'warn', machines: { lothdesktop: 'enforce' } };
+
+const isPinMode = (v: unknown): v is CheckoutPinMode => v === 'warn' || v === 'enforce';
+
+/** The mode of machine `machine` under config `c` (the portal's checkoutPin setting); a machine's own entry wins. */
+export function checkoutPinMode(c: unknown, machine: string | undefined): CheckoutPinMode {
+  const cfg = c && typeof c === 'object' ? (c as CheckoutPinConfig) : {};
+  const m = (machine ?? '').toLowerCase();
+  const own = cfg.machines && typeof cfg.machines === 'object' ? Object.entries(cfg.machines).find(([k]) => k.toLowerCase() === m)?.[1] : undefined;
+  if (isPinMode(own)) return own;
+  if (isPinMode(cfg.default)) return cfg.default;
+  return DEFAULT_CHECKOUT_PIN.machines[m] ?? DEFAULT_CHECKOUT_PIN.default;
+}
+
+/** Whether `v` is a valid checkoutPin setting (set_app_config); a string is the reason it is not. */
+export function checkoutPinConfigError(v: unknown): string | undefined {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return 'checkoutPin must be an object: { default?: "warn"|"enforce", machines?: { <machine id>: "warn"|"enforce" } }';
+  const c = v as Record<string, unknown>;
+  for (const k of Object.keys(c)) if (k !== 'default' && k !== 'machines') return `checkoutPin has no key "${k}" (default, machines)`;
+  if (c.default !== undefined && !isPinMode(c.default)) return 'checkoutPin.default must be "warn" or "enforce"';
+  if (c.machines !== undefined) {
+    if (!c.machines || typeof c.machines !== 'object' || Array.isArray(c.machines)) return 'checkoutPin.machines must be an object of machine id to "warn" or "enforce"';
+    for (const [k, m] of Object.entries(c.machines)) if (!isPinMode(m)) return `checkoutPin.machines.${k} must be "warn" or "enforce"`;
+  }
+  return undefined;
+}
+
+/** The refusal under enforce: the warning, what was not done, and the way back. */
+export function pinRefusal(warning: string, what: string): string {
+  return `refused (w7100 checkoutPin enforce): ${warning.replace(/^w7089 warn: /, '')}; ${what}. The way back without anyone at the machine: set_app_config checkoutPin with this machine "warn"`;
+}
+
+/**
+ * Write `file` (in a git folder the pin read) without following a link at its name (w7099's M1): a new file beside it, then
+ * a rename over it, which replaces a symlink or a hard link instead of writing through it. Refused when its folder leads
+ * elsewhere.
+ */
+export function writeBeside(file: string, data: string): void {
+  if (isLink(path.dirname(file))) throw new Error(`${path.dirname(file)} is a link: ${path.basename(file)} was not written`);
+  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmp, data, { flag: 'wx' });
+  try {
+    fs.renameSync(tmp, file);
+  } catch (e) {
+    fs.rmSync(tmp, { force: true });
+    throw e;
+  }
 }

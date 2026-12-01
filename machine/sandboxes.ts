@@ -8,6 +8,7 @@ import path from 'node:path';
 import { branchProblem, pickEditorLog, pruneEditorLogs, slugify, withBaseRepoLock } from '../server/sandboxes.ts';
 import { switchBranch } from '../server/switchBranch.ts';
 import { restoreCommittedBytes } from '../server/committedBytes.ts';
+import type { CheckoutPinMode } from '../server/checkoutPin.ts';
 import { recordForeign, saveWork, someFiles, type SaveLayout, type SaveResult } from '../server/saveWork.ts';
 import { readGitStatus } from '../server/gitStatus.ts';
 import { diskLevel } from '../server/hostHealth.ts';
@@ -131,6 +132,8 @@ export interface PoolOptions {
   onChange(): void;
   /** w5614: the store lock holds (machine/storeLock.ts): new sandboxes are slot repos even with slot_repos off. */
   storeLocked?: () => boolean;
+  /** w7100: what a save's or a record's pin warning does here (server/checkoutPin.ts), from the portal's checkoutPin setting; unset "warn". */
+  checkoutPin?: () => CheckoutPinMode;
   /** For the orchestrator: an editor restarted or given up on, the disk guard, an idle editor stopped. */
   onEvent(e: { text: string; sandbox?: string; restarted?: boolean; unity?: boolean; checkpoint?: boolean }): void;
   idleStopMinutes?: number;
@@ -1659,7 +1662,11 @@ export class SandboxPool {
     });
     // What was untracked before this branch's worker came is not its work: a save of this branch leaves it (w2988).
     if (res.from !== res.to) {
-      const foreign = await recordForeign(r.path, res.to, await this.saveLayout()).catch(() => []);
+      const foreign = await recordForeign(r.path, res.to, await this.saveLayout(), (l) => this.o.log?.(`sandbox ${id}: ${l}`)).catch((e: Error) => {
+        // w7100: a record refused under enforce (or that failed) is said; the switch itself is done.
+        this.o.log?.(`sandbox ${id}: ${e.message}`);
+        return [] as string[];
+      });
       if (foreign.length) res.notes.push(`${foreign.length} untracked file(s) were already here from before, not yours, and a save of ${res.to} leaves them uncommitted (w2988): ${someFiles(foreign)}`);
     }
     if (took) res.notes.unshift(took);
@@ -1687,7 +1694,8 @@ export class SandboxPool {
    */
   private async saveLayout(): Promise<SaveLayout> {
     const store = await storeGitDir(this.d.git).catch(() => undefined);
-    return store ? { commonDir: store, stores: [path.join(store, 'objects')] } : {};
+    const pinMode = this.o.checkoutPin?.() ?? 'warn';
+    return store ? { commonDir: store, stores: [path.join(store, 'objects')], pinMode } : { pinMode };
   }
 
   /**

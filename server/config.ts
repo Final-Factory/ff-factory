@@ -1,4 +1,5 @@
 import type { MoveRescueConfig } from './moveRescue.ts';
+import type { CheckoutPinConfig } from './checkoutPin.ts';
 import type { AttachmentConfig } from './attachments.ts';
 import type { ReviewConfig } from './review.ts';
 import type { DevRequestsConfig } from './devRequests.ts';
@@ -353,6 +354,12 @@ export interface Config {
    * rescue branches and publishes the temp folder's files). Unset: lothdesktop "warn", the rest "off". Read live.
    */
   moveRescue?: MoveRescueConfig;
+  /**
+   * w7100 (server/checkoutPin.ts): what a checkout pin's warning does in a daemon's save or ffu slot rescue, by machine:
+   * { default?, machines?: { <id>: mode } } of "warn" (said, and the save or rescue goes on: the recovery switch) or "enforce"
+   * (refused, the work left where it is). Unset: lothdesktop "enforce", the rest "warn". Pushed with the clean-up config.
+   */
+  checkoutPin?: CheckoutPinConfig;
   /**
    * w6768 (Agents.resumeLost): a request whose worker's own check-in came due with nothing to deliver it (WorkItem.lostCheckIn).
    * "on" (unset) resumes it elsewhere with the check-in's note: a worker on a computer away past the grace moves as a stopped

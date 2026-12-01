@@ -175,6 +175,7 @@ import { READ_EVERY_MS as STEAM_READ_EVERY_MS, SteamClientWatch, realSteamDeps, 
 import { SteamStarter, realSteamStartDeps, steamStartMsgProblem, type SteamStartDeps } from './steamStart.ts';
 import { DaemonRpc, RpcRefused, legacyRpcInfoFile, loadRpcKey, makeToken, rpcInfoFile, rpcKeyFile, RPC_ENV, TOKEN_ENV, type RpcHandler } from './daemonRpc.ts';
 import { BenchProxy } from './benchProxy.ts';
+import { CHECKOUT_PIN_VAR, checkoutPinModeOf, type CheckoutPinMode } from '../server/checkoutPin.ts';
 import { MEDIUM_AGENT_VAR, fixUserPath, planMediumCaches, planMediumFolders, type MediumCaches, type MediumCachesMode, type MediumFolders, type MediumFoldersMode } from './mediumFolders.ts';
 import { UvCachePruner, applyMediumUvToolDir, findUv, pinnedGh, pinnedRust, pinnedUv, mediumUvCacheDir, mediumUvCacheFor, runQuiet, runQuietEnv, sandboxUvEnv, seedCargoHome, warmUvCache, workerCargoHome, workerCargoHomeDir, workerDeterminismAuditDir, workerToolCacheEnv, workerUvCacheDir } from './sharedCaches.ts';
 import { PINNED_GH, PINNED_UV } from '../server/uvGhPin.ts';
@@ -1015,7 +1016,7 @@ export class Daemon {
   /** w6484: frees the stale slots each report names (staleOutput.ffuSlotSweep: on by default, warn or off from the portal). */
   private readonly ffuAutoSweep = new FfuSlotAutoSweep({
     mode: () => staleOutputSettings(this.cleanupSettings.staleOutput).ffuSlotSweep,
-    sweep: () => runFfuSlotSweep({ root: this.cfg.root!, factsFile: cleanupFactsFile(appDirOfConfig(this.cfg)), max: FFU_SLOTS_DEFAULT_MAX }),
+    sweep: () => runFfuSlotSweep({ root: this.cfg.root!, factsFile: cleanupFactsFile(appDirOfConfig(this.cfg)), max: FFU_SLOTS_DEFAULT_MAX, checkoutPin: this.checkoutPinMode() }),
     log,
   });
   /** The machine's continuous clean-up (server/cleanup.ts), with the settings the portal sent. */
@@ -1033,7 +1034,15 @@ export class Daemon {
   private resumable = new Set<string>();
   /** Every session here with a request not closed, and its requests, as the portal last said (w1379); undefined: it never did. */
   private owners?: Record<string, SessionOwner>;
-  private cleanupSettings: { everyMinutes: number; softFreeGB: number; staleOutput?: unknown } = { ...MACHINE_CLEANUP_DEFAULTS };
+  private cleanupSettings: { everyMinutes: number; softFreeGB: number; staleOutput?: unknown; checkoutPin?: unknown } = { ...MACHINE_CLEANUP_DEFAULTS };
+
+  /**
+   * w7100: what a checkout pin's warning does on this machine (server/checkoutPin.ts): the portal's checkoutPin setting, pushed
+   * with the clean-up config. Before a portal that sends it: "warn", as w7089. Kept across restarts with the rest of it.
+   */
+  private checkoutPinMode(): CheckoutPinMode {
+    return checkoutPinModeOf(this.cleanupSettings.checkoutPin);
+  }
   /** The ledger's facts for the stale-output rules (w459), as the portal last sent them; kept in memory only. */
   private staleCtx?: StaleContext;
   /** Each place's Unity MCP status folder, kept holding only its own editor (machine/unityMcp.ts). */
@@ -1819,6 +1828,7 @@ export class Daemon {
         liveAgents: (id) => this.liveIn(id),
         // w5614: while the store lock holds, a new sandbox is a slot repo whatever slot_repos says (a worktree's git data is in the store).
         storeLocked: () => this.storeLockMemo?.locked === true,
+        checkoutPin: () => this.checkoutPinMode(),
         trim: cfg.sandboxCacheTrim,
         // w1668: urgent releases build in slot1 of a build computer (placement.build's default list): its caches stay warm.
         warm: DEFAULT_BUILD.includes(cfg.id.toLowerCase()) ? [RELEASE_SANDBOX] : [],
@@ -2372,7 +2382,8 @@ export class Daemon {
     const own = want && made.TMP === want ? made : {};
     if (m.tempRoot && !own.TMP) log(`WARNING medium agent folders: could not make ${sessionTempDir(m.tempRoot, id)}; ${id} uses the shared temp root (w5862)`);
     const caches = sandbox || !this.cfg.root || !fenceWanted(this.cfg, process.platform) ? {} : { ...this.mediumCaches().env, [MEDIUM_AGENT_VAR]: this.cfg.mediumAgentCaches === 'on' && own.TMP ? 'on' : 'warn' };
-    return { ...(own.TMP ? own : sessionTempEnv(agentTempRoot(this.cfg.tempDir), id)), ...(m.cargoHome ? { CARGO_HOME: m.cargoHome } : {}), ...caches };
+    // w7100: ffu-slot's rescue of another holder's work refuses on a pin warning under enforce (machine/ffuSlots.ts rescueWork).
+    return { ...(own.TMP ? own : sessionTempEnv(agentTempRoot(this.cfg.tempDir), id)), ...(m.cargoHome ? { CARGO_HOME: m.cargoHome } : {}), ...caches, [CHECKOUT_PIN_VAR]: this.checkoutPinMode() };
   }
 
   private sandboxRoot(): string | undefined {

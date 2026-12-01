@@ -3087,6 +3087,12 @@ LothDesktop and Beast, not just when BEAST is full").
     held with the reason in `list_sandboxes` ("its uncommitted work could not be saved: …", tried again after 10
     minutes), when the worktree is not on the worker's branch, the branch is master, main or develop, an agent there
     has a process, or the untracked files pass `SAVE_LIMITS`: more than 500 files, one over 10 MB, or 50 MB in all.
+    The save's git is pinned to the sandbox's own work tree and git folder (w7089, `server/checkoutPin.ts`); a layout the
+    pin does not know, or a link where git writes in its git folder, is said in the save's notes (`w7089 warn: ...`) on a
+    machine in warn, and refused before any git call on one in enforce (w7100: "refused (w7100 checkoutPin enforce): ...",
+    the work left uncommitted where it is). The owner's or an admin's `checkoutPin` setting (set_app_config,
+    `{ default?, machines?: { <id>: "warn"|"enforce" } }`; unset: lothdesktop "enforce", the rest "warn") reaches each
+    daemon with its clean-up config, at connect and on every change, so "warn" puts a machine back with no one at it.
     Untracked files in the sandbox's build folders (`SAVE_SKIPS`: `.nightly-builds/` and `Builds/`, top level, any case)
     are neither saved nor counted: they stay, uncommitted, for the release sweep (w1983: an 80 MB
     `.nightly-builds/…/UnityPlayer.dll` held lothdesktop/slot6 from 03:27Z on 2026-10-24, since the game repo does not
