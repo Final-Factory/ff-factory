@@ -1301,10 +1301,11 @@ before node runs. Not verified: whether `schtasks /create /f` ends a running ins
 
 **The old runner's code cache** (w7327, LothDesktop 2026-12-01): a runner from before review w7275 N5 kept the archive's
 links in `code\<sha>` (AGENTS.md, a link to CLAUDE.md), and the install step's folder check refuses any link, so no update
-could replace that runner. The install step now empties `code` first (`baselineClearCodePs`), only when the folder and
-`code` pass the runner's own rule (no link, owned by Administrators or SYSTEM, nobody else granted more than read and run).
-It never follows a link: each entry is looked at first and a link is removed as itself. Otherwise it leaves everything, and
-the folder check refuses as before. Linux and macOS need none of this: their step refuses links only at the folder's top,
+could replace that runner. The install step now removes the links in `code` first (`baselineClearCodePs`), and nothing
+else, only when the folder and `code` pass the runner's own rule (no link, owned by Administrators or SYSTEM, nobody else
+granted more than read and run). It never follows a link: each entry is looked at first, a link is removed as itself, and
+only a folder that is no link is walked into. Every file stays, since the keep check of w7354 reads main's runner from
+`code\<sha>`. Otherwise it leaves everything, and the folder check refuses as before. Linux and macOS need none of this: their step refuses links only at the folder's top,
 and their runner always removed the archive's links.
 
 *Not done here:* the update does not know that the runner owns a step (no "ownership"): an update's own administrator steps

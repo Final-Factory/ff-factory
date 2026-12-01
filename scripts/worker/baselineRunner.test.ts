@@ -801,7 +801,7 @@ test('w7374: the runner writes its log best-effort, so a write that throws reach
   assert.match(ps, /  try \{\n    if \(\[IO\.File\]::Exists\(\$lp\)\)[\s\S]*?\n  \} catch \{ \}/, 'the trim is best-effort too');
 });
 
-test('w7327 (LothDesktop): the install step empties the old runner\'s code cache, links removed as links and never followed, and only from a locked folder', { skip: process.platform !== 'win32' }, () => {
+test('w7327 (LothDesktop): the install step removes the links in the old runner\'s code cache, as links and never followed, and no file, and only from a locked folder', { skip: process.platform !== 'win32' }, () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ffw-clear-'));
   const ps = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
   const clear = (dir: string) => spawnSync(ps, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', baselineClearCodePs(dir)], { encoding: 'utf8' });
@@ -824,6 +824,7 @@ test('w7327 (LothDesktop): the install step empties the old runner\'s code cache
       fileLink = false;
     }
     fs.symlinkSync(outside, path.join(sha, 'junction'), 'junction');
+    fs.symlinkSync(outside, path.join(sha, 'scripts', 'deep'), 'junction');
     fs.mkdirSync(path.join(r.dir, 'code', 'b'.repeat(40)));
 
     // the folder lets Users write: left as it is, nothing deleted
@@ -836,16 +837,20 @@ test('w7327 (LothDesktop): the install step empties the old runner\'s code cache
     const rm = spawnSync(sys32('icacls.exe'), [r.dir, '/remove:g', '*S-1-5-32-545'], { encoding: 'utf8' });
     assert.equal(rm.status, 0, rm.stdout + rm.stderr);
 
-    // locked: emptied; the links went as links, and what they point at is untouched
+    // locked: only the links go, as links, at any depth; every file stays, and what a link points at is untouched
     o = clear(r.dir);
     assert.equal(o.status, 0, o.stdout + o.stderr);
-    assert.match(o.stdout, new RegExp(`^FFW-CLEARED 2 ${fileLink ? 2 : 1}$`, 'm'));
-    assert.deepEqual(fs.readdirSync(path.join(r.dir, 'code')), []);
+    assert.match(o.stdout, new RegExp(`^FFW-UNLINKED ${fileLink ? 3 : 2}$`, 'm'));
+    assert.deepEqual(fs.readdirSync(sha).sort(), ['CLAUDE.md', 'scripts']);
+    assert.deepEqual(fs.readdirSync(path.join(sha, 'scripts')), ['ro.ts'], 'a link deeper down goes too; the files stay');
+    assert.ok(fs.existsSync(path.join(r.dir, 'code', 'b'.repeat(40))), 'no folder deleted');
     assert.equal(fs.readFileSync(path.join(outside, 'keep.txt'), 'utf8'), 'not the cache', 'a link is never followed');
-    assert.ok(fs.existsSync(r.file) && fs.existsSync(path.join(r.dir, 'runner.conf')), 'only the code cache goes');
+    assert.ok(fs.existsSync(r.file) && fs.existsSync(path.join(r.dir, 'runner.conf')));
+    assert.match(clear(r.dir).stdout, /^FFW-UNLINKED 0$/m, 'again: nothing left to remove');
 
     // `code` itself a link: left as it is
-    fs.rmdirSync(path.join(r.dir, 'code'));
+    fs.chmodSync(path.join(sha, 'scripts', 'ro.ts'), 0o666);
+    fs.rmSync(path.join(r.dir, 'code'), { recursive: true });
     fs.symlinkSync(outside, path.join(r.dir, 'code'), 'junction');
     o = clear(r.dir);
     assert.match(o.stdout, /^FFW-KEPT .*code is a link/m);
@@ -860,9 +865,9 @@ test('w7327 (LothDesktop): the install step empties the old runner\'s code cache
   }
 });
 
-test('w7327 (LothDesktop): the install step empties the code cache before its folder check, and says why when it could not', () => {
+test('w7327 (LothDesktop): the install step removes the links in the code cache before its folder check, and says why when it could not', () => {
   const src = fs.readFileSync(path.join(import.meta.dirname, 'baselineRunner.ts'), 'utf8').replace(/\r\n/g, '\n');
   const at = (s: string) => { const i = src.indexOf(s); assert.ok(i > 0, s); return i; };
-  assert.ok(at("'-Command', baselineClearCodePs(dir)]);") < at("    await prep('');\n"), 'emptied before the first folder check');
-  assert.match(src, /its code cache was not emptied: \$\{kept\}/);
+  assert.ok(at("'-Command', baselineClearCodePs(dir)]);") < at("    await prep('');\n"), 'unlinked before the first folder check');
+  assert.match(src, /the links in its code cache were not removed: \$\{kept\}/);
 });
