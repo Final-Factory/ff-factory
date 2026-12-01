@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { removeLink } from './fsLink.ts';
-import { ensureWorkerHome, gitconfigText, isolationEnv, isolationParts, isolationSetting, orderedPath, workerHomeDir, type WorkerHome } from './workerIsolation.ts';
+import { ensureWorkerHome, gitconfigText, isolationEnv, isolationParts, isolationSetting, orderedPath, pinnedRustupHome, workerHomeDir, type WorkerHome } from './workerIsolation.ts';
 
 // w7343: each sandbox worker's own home and configs (r411), on every OS.
 
@@ -148,9 +148,12 @@ test('configs on Windows: the gitconfig, npm, gh, the system temp, git\'s ceilin
   assert.deepEqual(Object.keys(isolationEnv({ parts: isolationParts('configs'), env, root: 'V:\\ffw', identity: true, personHome: 'C:\\Users\\loth', platform: 'win32' })).sort(), ['FF_SYSTEM_TMPDIR', 'GIT_CEILING_DIRECTORIES', 'VSCMD_SKIP_SENDTELEMETRY']);
 });
 
-test('home on Windows: HOME, USERPROFILE, HOMEDRIVE and HOMEPATH, and configs with it; rustup stays where it is', () => {
-  const env = { TEMP: 'V:\\ffw\\tmp\\ffa-1', CLAUDE_CONFIG_DIR: 'V:\\ffw\\claude' };
-  const out = isolationEnv({ parts: isolationParts('home'), env, root: 'V:\\ffw', home: HOME_WIN, identity: true, personHome: 'C:\\Users\\loth', platform: 'win32', exists: (p) => p === 'C:\\Users\\loth\\.rustup' || p === 'C:\\Users\\loth\\.pyenv' });
+test('home on Windows: HOME, USERPROFILE, HOMEDRIVE and HOMEPATH, and configs with it; with no pinned Rust rustup stays where it is, with a warning', () => {
+  const env = { TEMP: 'V:\\ffw\\tmp\\ffa-1', CLAUDE_CONFIG_DIR: 'V:\\ffw\\claude', FF_PINNED_RUST_WHY: 'not placed yet' };
+  const warned: string[] = [];
+  const out = isolationEnv({ parts: isolationParts('home'), env, root: 'V:\\ffw', home: HOME_WIN, identity: true, personHome: 'C:\\Users\\loth', platform: 'win32', exists: (p) => p === 'C:\\Users\\loth\\.rustup' || p === 'C:\\Users\\loth\\.pyenv', warn: (l) => warned.push(l) });
+  assert.deepEqual(warned, ["worker isolation: RUSTUP_HOME stays at the person's C:\\Users\\loth\\.rustup: no pinned Rust in V:\\ffw (not placed yet) (w7393)"]);
+  assert.equal(out.FF_RUSTUP_HOME_BEFORE, undefined);
   assert.equal(out.HOME, HOME_WIN.dir);
   assert.equal(out.USERPROFILE, HOME_WIN.dir);
   assert.equal(out.HOMEDRIVE, 'V:');
@@ -179,6 +182,67 @@ test('home on macOS and Linux: HOME only, the tool homes that exist pinned, one 
   const linuxId = isolationEnv({ parts: isolationParts('home'), env: { CLAUDE_CONFIG_DIR: '/home/ff/ffw/claude' }, root: '/home/ff/ffw', home: { ...HOME_MAC, dir: '/home/ff/ffw/home/workers/slot1' }, identity: true, personHome: '/home/ff', platform: 'linux', exists: () => false });
   assert.equal(linuxId.HOME, '/home/ff/ffw/home/workers/slot1');
   assert.equal(linuxId.RUSTUP_HOME, undefined);
+});
+
+// w7393: the installer's pinned Rust (w7004, w7183) as the daemon puts its toolchain bin first on PATH.
+const PIN_WIN = 'V:\\ffw\\tools\\rust\\rustup\\toolchains\\1.94.0-x86_64-pc-windows-msvc\\bin';
+const PIN_MAC = '/Users/ben/ffw/daemon/rust-1.94.0/rustup/toolchains/1.94.0-aarch64-apple-darwin/bin';
+const PIN_LINUX = '/home/ff/ffw/daemon/rust-1.94.0/rustup/toolchains/1.94.0-x86_64-unknown-linux-gnu/bin';
+
+test('pinnedRustupHome: the home three folders above the toolchain bin, inside the root, with its rustup when there', () => {
+  const win = new Set(['V:\\ffw\\tools\\rust\\rustup\\toolchains', 'V:\\ffw\\tools\\rust\\bin\\rustup.exe']);
+  assert.deepEqual(pinnedRustupHome(PIN_WIN, 'V:\\ffw', 'win32', (p) => win.has(p)), { home: 'V:\\ffw\\tools\\rust\\rustup', rustupBin: 'V:\\ffw\\tools\\rust\\bin' });
+  assert.deepEqual(pinnedRustupHome(PIN_WIN, 'v:\\FFW\\', 'win32', (p) => p === 'V:\\ffw\\tools\\rust\\rustup\\toolchains'), { home: 'V:\\ffw\\tools\\rust\\rustup' }, 'no rustup beside it: the home alone');
+  const mac = new Set(['/Users/ben/ffw/daemon/rust-1.94.0/rustup/toolchains', '/Users/ben/ffw/daemon/rust-1.94.0/bin/rustup']);
+  assert.deepEqual(pinnedRustupHome(PIN_MAC, '/Users/ben/ffw', 'darwin', (p) => mac.has(p)), { home: '/Users/ben/ffw/daemon/rust-1.94.0/rustup', rustupBin: '/Users/ben/ffw/daemon/rust-1.94.0/bin' });
+  assert.deepEqual(pinnedRustupHome(PIN_LINUX, '/home/ff/ffw', 'linux', (p) => p.endsWith('/toolchains')), { home: '/home/ff/ffw/daemon/rust-1.94.0/rustup' });
+  assert.equal(pinnedRustupHome(undefined, 'V:\\ffw', 'win32', () => true), undefined);
+  assert.equal(pinnedRustupHome(PIN_WIN, 'V:\\ffw', 'win32', () => false), undefined, 'no toolchains folder');
+  assert.equal(pinnedRustupHome('V:\\ffw\\tools\\other\\x\\bin', 'V:\\ffw', 'win32', () => true), undefined, 'not a toolchain bin');
+  assert.equal(pinnedRustupHome('C:\\Users\\loth\\.rustup\\toolchains\\1.94.0-x86_64-pc-windows-msvc\\bin', 'V:\\ffw', 'win32', () => true), undefined, 'outside the root');
+});
+
+test('home with the pinned Rust on Windows: RUSTUP_HOME is its home in the root, the old one kept aside, CARGO_HOME untouched, rustup after the toolchain on PATH', () => {
+  const have = new Set(['V:\\ffw\\tools\\rust\\rustup\\toolchains', 'V:\\ffw\\tools\\rust\\bin\\rustup.exe', 'C:\\Users\\loth\\.rustup']);
+  const env = { CLAUDE_CONFIG_DIR: 'V:\\ffw\\claude', FF_PINNED_RUST_BIN: PIN_WIN, CARGO_HOME: 'V:\\ffw\\cache\\cargo', Path: `${PIN_WIN};C:\\Users\\loth\\.cargo\\bin;C:\\Windows` };
+  const warned: string[] = [];
+  const out = isolationEnv({ parts: isolationParts('home+path'), env, root: 'V:\\ffw', home: HOME_WIN, identity: true, personHome: 'C:\\Users\\loth', platform: 'win32', exists: (p) => have.has(p), warn: (l) => warned.push(l) });
+  assert.equal(out.RUSTUP_HOME, 'V:\\ffw\\tools\\rust\\rustup');
+  assert.equal(out.FF_RUSTUP_HOME_BEFORE, 'C:\\Users\\loth\\.rustup');
+  assert.equal(out.CARGO_HOME, undefined, "CARGO_HOME is the daemon's <root>/cache/cargo already");
+  assert.equal(out.Path, `${PIN_WIN};V:\\ffw\\tools\\rust\\bin;C:\\Windows;C:\\Users\\loth\\.cargo\\bin`);
+  assert.deepEqual(warned, []);
+  // home only, no PATH part: the pinned rustup still goes right after the toolchain, the rest as it was
+  const homeOnly = isolationEnv({ parts: isolationParts('home'), env, root: 'V:\\ffw', home: HOME_WIN, identity: true, personHome: 'C:\\Users\\loth', platform: 'win32', exists: (p) => have.has(p) });
+  assert.equal(homeOnly.Path, `${PIN_WIN};V:\\ffw\\tools\\rust\\bin;C:\\Users\\loth\\.cargo\\bin;C:\\Windows`);
+  // a RUSTUP_HOME the computer sets for everyone (outside the root) is moved too, and kept aside
+  const set = isolationEnv({ parts: isolationParts('home'), env: { ...env, RUSTUP_HOME: 'D:\\rust\\rustup' }, root: 'V:\\ffw', home: HOME_WIN, identity: true, personHome: 'C:\\Users\\loth', platform: 'win32', exists: (p) => have.has(p) });
+  assert.equal(set.RUSTUP_HOME, 'V:\\ffw\\tools\\rust\\rustup');
+  assert.equal(set.FF_RUSTUP_HOME_BEFORE, 'D:\\rust\\rustup');
+  // one already inside the root is left alone
+  const inside = isolationEnv({ parts: isolationParts('home'), env: { ...env, RUSTUP_HOME: 'V:\\ffw\\cache\\rustup' }, root: 'V:\\ffw', home: HOME_WIN, identity: true, personHome: 'C:\\Users\\loth', platform: 'win32', exists: (p) => have.has(p) });
+  assert.equal(inside.RUSTUP_HOME, undefined);
+  assert.equal(inside.FF_RUSTUP_HOME_BEFORE, undefined);
+  // no person's ~/.rustup: nothing to keep aside
+  const fresh = isolationEnv({ parts: isolationParts('home'), env, root: 'V:\\ffw', home: HOME_WIN, identity: true, personHome: 'C:\\Users\\loth', platform: 'win32', exists: (p) => p !== 'C:\\Users\\loth\\.rustup' && have.has(p) });
+  assert.equal(fresh.RUSTUP_HOME, 'V:\\ffw\\tools\\rust\\rustup');
+  assert.equal(fresh.FF_RUSTUP_HOME_BEFORE, undefined);
+  // isolation's home part off (the recovery, worker_isolation configs+path): rustup is not touched
+  assert.equal(isolationEnv({ parts: isolationParts('configs+path'), env, root: 'V:\\ffw', home: HOME_WIN, identity: true, personHome: 'C:\\Users\\loth', platform: 'win32', exists: (p) => have.has(p) }).RUSTUP_HOME, undefined);
+});
+
+test('home with the pinned Rust on macOS and Linux: RUSTUP_HOME in the root, the other tool homes as before', () => {
+  const have = new Set(['/Users/ben/ffw/daemon/rust-1.94.0/rustup/toolchains', '/Users/ben/ffw/daemon/rust-1.94.0/bin/rustup', '/Users/ben/.rustup', '/Users/ben/.local/share/uv/python']);
+  const env = { CLAUDE_CONFIG_DIR: '/Users/ben/ffw/claude', FF_PINNED_RUST_BIN: PIN_MAC, PATH: `${PIN_MAC}:/Users/ben/.cargo/bin:/usr/bin` };
+  const mac = isolationEnv({ parts: isolationParts('home+path'), env, root: '/Users/ben/ffw', home: HOME_MAC, identity: true, personHome: '/Users/ben', platform: 'darwin', exists: (p) => have.has(p) });
+  assert.equal(mac.RUSTUP_HOME, '/Users/ben/ffw/daemon/rust-1.94.0/rustup');
+  assert.equal(mac.FF_RUSTUP_HOME_BEFORE, '/Users/ben/.rustup');
+  assert.equal(mac.UV_PYTHON_INSTALL_DIR, '/Users/ben/.local/share/uv/python', "no copy of uv's Pythons in the root: kept");
+  assert.equal(mac.PATH, `${PIN_MAC}:/Users/ben/ffw/daemon/rust-1.94.0/bin:/usr/bin:/Users/ben/.cargo/bin`);
+  const linux = isolationEnv({ parts: isolationParts('home'), env: { CLAUDE_CONFIG_DIR: '/home/ff/ffw/claude', FF_PINNED_RUST_BIN: PIN_LINUX }, root: '/home/ff/ffw', home: { ...HOME_MAC, dir: '/home/ff/ffw/home/workers/slot1' }, identity: true, personHome: '/home/ff', platform: 'linux', exists: (p) => p.endsWith('/toolchains') });
+  assert.equal(linux.RUSTUP_HOME, '/home/ff/ffw/daemon/rust-1.94.0/rustup');
+  assert.equal(linux.FF_RUSTUP_HOME_BEFORE, undefined);
+  assert.equal(linux.PATH, undefined, 'no rustup beside it and no PATH part: PATH as it was');
 });
 
 test('home keeps HOME where Claude Code would read its plugins and login from it (no CLAUDE_CONFIG_DIR)', () => {

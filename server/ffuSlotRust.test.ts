@@ -78,6 +78,29 @@ test('w7183: a checkout whose rust-toolchain.toml asks for another channel takes
   if (at('sh')) assert.equal(off([bin, '/usr/bin'].join(':'), 'sh'), '/usr/bin', 'and plain sh');
 });
 
+test('w7393: another channel under worker isolation gives the computer\'s rustup its RUSTUP_HOME back, or its own default', () => {
+  const wt = tmp();
+  toml(wt, '1.95.0');
+  const home = path.join(wt, 'rust', 'rustup');
+  const bin = path.join(home, 'toolchains', '1.94.0-x86_64-unknown-linux-gnu', 'bin');
+  const before = path.join(wt, "the person's", '.rustup');
+  const back = lines({ bin, home, before }, wt);
+  assert.equal(back.out.length, 2);
+  assert.equal(back.out[1], `export RUSTUP_HOME='${before.replace(/'/g, `'\\''`)}'`);
+  assert.match(back.said, /WARNING: RUSTUP_HOME is .*\.rustup again here, the computer's rustup's own, outside the worker root \(w7393, warn-only\)\n$/);
+  const own = lines({ bin, home }, wt);
+  assert.deepEqual(own.out.slice(1), ['unset RUSTUP_HOME'], 'the pinned home, none before: rustup\'s default under the worker\'s own home');
+  assert.match(own.said, /RUSTUP_HOME is unset here, so the computer's rustup keeps 1\.95\.0 under your own home \(w7393\)/);
+  assert.equal(lines({ bin, home: path.join(wt, 'elsewhere') }, wt).out.length, 1, 'a RUSTUP_HOME of its own is left as it was');
+  assert.equal(lines({ bin }, wt).out.length, 1, 'no isolation: as w7183');
+  toml(wt, PINNED_RUST.toolchain);
+  assert.deepEqual(lines({ bin, home, before }, wt).out, [], 'the pinned channel: RUSTUP_HOME stays the pinned one');
+  if (isWin) return;
+  const sh = spawnSync('bash', ['-c', `${back.out.join('\n')}\nprintf '%s' "$RUSTUP_HOME"`], { env: { ...process.env, RUSTUP_HOME: home, PATH: `${bin}:/usr/bin:/bin` }, encoding: 'utf8' });
+  assert.equal(sh.status, 0, sh.stderr);
+  assert.equal(sh.stdout, before);
+});
+
 test('w7183: findRustc takes the pinned rustc first, and a missing or broken one falls back to the PATH as before', { skip: isWin && 'a fake rustc is a shell script: Mac and Linux' }, () => {
   const dir = tmp();
   const bin = path.join(dir, 'bin');
