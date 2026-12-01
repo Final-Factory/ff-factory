@@ -1196,14 +1196,17 @@ is not built: a runner given it acts as warn and says so.
 `all off`, which stops every runner whatever name it has. Runners installed before w7327 ignore `all`: for them, `default
 off` with every `machine` line removed. Every runner reads the mode before it fetches any code, within the hour.
 
-**Review w7275's notes (w7327)**, settled:
+**Review w7275's notes (w7327)**: N2 to N7 settled, N1 open:
 
-- **N1, the POSIX step's code.** `baselineStep.sh` and the runner it installs are read from the checkout of the account
-  that runs sudo, as w7036's sudo steps are: sudo shows the step's text on its own command line, the runner goes in only
-  with the SHA-256 given beside it, and the person typing the password is the check. Windows has a protected copy
-  (ELEVATED_CODE) because its elevated step runs with no person watching; the POSIX step never does (an update over the
-  link says the command and changes nothing). After the first install the checkout is no longer trusted: enforce's
-  self-refresh (its own PR) replaces the runner with main's.
+- **N1, the POSIX step's code: open.** `baselineStep.sh` and the runner it installs are read from the checkout of the
+  account that runs sudo, as every sudo step of a terminal install is (w7036). The person sees only sudo's password
+  prompt, not the code, and the SHA-256 beside the runner is taken from the same checkout, so it checks transport only. A
+  worker that can write the checkout can change the runner, and the next terminal install or update (which reinstalls a
+  runner that differs from the checkout's, worker.ts `stale`) puts that code in as root, run every hour. Windows has no
+  such gap: its step runs from the protected copy (ELEVATED_CODE). The command the person runs (`node
+  scripts/worker/worker.ts ...`) is in the checkout too, so no check inside it can settle N1: that needs a sudo command
+  that takes the step and the runner from main itself, not from the checkout. Until then **Linux and macOS stay warn**,
+  and enforce there is not turned on.
 - **N2, the machine's name.** The name comes from root.json, which a worker can write. The install now names only a new
   runner: an elevated step keeps the `machine=` already in `runner.conf` (`runnerConf`, baselineStep.sh), so a worker
   cannot rename a machine to dodge a `machine <id> off` line. `all off` stops a runner whatever its name.
@@ -1217,8 +1220,12 @@ off` with every `machine` line removed. Every runner reads the mode before it fe
 - **N7, hardening.** The Linux unit adds `CapabilityBoundingSet=` (none), `RestrictAddressFamilies=AF_UNIX AF_INET
   AF_INET6`, `PrivateDevices`, `ProtectKernelLogs`, `ProtectClock`, `ProtectHostname`, `RestrictNamespaces` and
   `SystemCallArchitectures=native`; warn needs none of what they take away. macOS's `runner.err` (launchd's stderr file)
-  is checked like the runner's other files and cut to its last 64 KB once it passes 256 KB. Removing it: the uninstall's elevated step
-(Windows) or sudo step (Linux, macOS), or `worker.ts baseline-runner --remove --root <root>` at a terminal.
+  is checked like the runner's other files and cut to its last 64 KB once it passes 256 KB. The empty
+  `CapabilityBoundingSet=` and the read-only system are right for warn and would make every administrator step fail:
+  Linux enforce must give the unit the capabilities and write paths its steps need (review w7330).
+
+Removing it: the uninstall's elevated step (Windows) or sudo step (Linux, macOS), or `worker.ts baseline-runner --remove
+--root <root>` at a terminal.
 
 How it goes in:
 

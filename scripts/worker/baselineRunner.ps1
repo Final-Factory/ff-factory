@@ -213,16 +213,19 @@ if (-not [IO.File]::Exists([IO.Path]::Combine($Code, 'scripts\worker\elevatedRun
     if ([IO.Directory]::Exists($x)) { [IO.Directory]::Delete($x, $true) }
     [void][IO.Directory]::CreateDirectory($x)
     # the archive's links are left out (w7327, review w7275 N5): listed first, each excluded by its own name; the walk
-    # below removes any that still comes through
+    # below removes any that still comes through. The type is the long list's first character and the name the plain
+    # list's line at the same place (review w7330: no reading of dates, which a locale may print otherwise)
     $tar = [IO.Path]::Combine($Sys, 'tar.exe')
-    $list = & $tar -tvzf $tf 2>$null
+    $long = @(& $tar -tvzf $tf 2>$null)
     if ($LASTEXITCODE -ne 0) { Fail "could not list ff-factory $Sha's archive" }
+    $names = @(& $tar -tzf $tf 2>$null)
+    if ($LASTEXITCODE -ne 0) { Fail "could not list ff-factory $Sha's archive" }
+    if ($long.Count -ne $names.Count) { Fail "ff-factory $Sha's archive lists $($long.Count) entries long and $($names.Count) plain" }
     $skip = @()
-    foreach ($l in $list) {
-      if ($l -notmatch '^[lh]') { continue }
-      if ($l -notmatch '^\S+\s+\d+\s+\S+\s+\S+\s+\d+\s+\w{3}\s+\d+\s+[\d:]+\s+(.+?) (->|link to) ') { Fail "could not read a link in ff-factory $Sha's archive: $l" }
+    for ($i = 0; $i -lt $long.Count; $i++) {
+      if ($long[$i] -notmatch '^[lh]') { continue }
       $skip += '--exclude'
-      $skip += ($Matches[1] -replace '([\\*?\[])', '\$1')
+      $skip += ($names[$i] -replace '([\\*?\[])', '\$1')
     }
     $out = & $tar -xzf $tf -C $x --strip-components=1 @skip 2>&1
     if ($LASTEXITCODE -ne 0) { Fail "could not extract ff-factory $Sha`: $((($out | Out-String).Trim() -replace '\s+', ' ').Substring(0, [Math]::Min(300, (($out | Out-String).Trim() -replace '\s+', ' ').Length)))" }

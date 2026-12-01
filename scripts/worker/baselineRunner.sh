@@ -206,12 +206,13 @@ if [ ! -f "$CODE/scripts/worker/elevatedRun.ts" ]; then
   gzip -dc -- "$tf" 2>/dev/null | head -c 2048 | tr -d '\000' | grep -aq "comment=$SHA" || fail "the archive downloaded is not ff-factory $SHA (its pax header names another commit)"
   tar -xzf "$tf" -C "$x" --strip-components=1 --no-same-owner --no-same-permissions 2>"$DIR/.tar.err" || { e=$(head -c 300 "$DIR/.tar.err"); rm -f -- "$DIR/.tar.err"; fail "could not extract ff-factory $SHA: $e"; }
   rm -f -- "$DIR/.tar.err"
-  chmod -R go-w -- "$x"
   # no link is kept (w7327, review w7275 N5): a link could point an elevated run at a file another account writes; the code
-  # needs none (AGENTS.md is the repo's one). Then nothing but files and folders may be left.
+  # needs none (AGENTS.md is the repo's one). Then nothing but files and folders may be left, before anything walks the
+  # tree (review w7330).
   find "$x" -type l -exec rm -f -- {} + || fail "could not remove the links in ff-factory $SHA"
   odd=$(find "$x" ! -type f ! -type d | head -n 1)
   [ -z "$odd" ] || fail "ff-factory $SHA holds something that is neither a file nor a folder: ${odd#"$x"/}"
+  chmod -R go-w -- "$x"
   [ -f "$x/scripts/worker/elevatedRun.ts" ] || fail "ff-factory $SHA has no scripts/worker/elevatedRun.ts"
   rm -rf -- "$CODE"
   mv -- "$x" "$CODE"
