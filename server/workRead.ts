@@ -3,7 +3,7 @@
 // ledger-read grant on one of its open requests (request_work or update_work ledger_read, from that request's person's
 // orchestrator) it also lists and reads every open and stalled request. Nothing here writes: the answer is built from a
 // copy of what the store holds, and the tool takes no argument that changes anything.
-import { WORK_LIVE_LABEL, WORK_LIVE_STATES, type WorkLive, type WorkLiveState } from '../shared/workState.ts';
+import { handUpsPending, WORK_LIVE_LABEL, WORK_LIVE_STATES, type WorkLive, type WorkLiveState } from '../shared/workState.ts';
 import { latestLine } from '../shared/latestLine.ts';
 import { WORK_OPEN, type WorkItem } from '../shared/types.ts';
 import { cleanBlock, cleanLine, sourceTag, UNTRUSTED_HEADER } from './intakeRules.ts';
@@ -71,6 +71,8 @@ export function readScope(items: readonly WorkItem[], sessionId: string): ReadSc
   const exists = new Set(items.map((w) => w.id.toLowerCase()));
   const named = new Set<string>();
   for (const w of own) for (const id of namedIds(w)) named.add(id);
+  // w7433: the follow-ups its own requests handed up and had filed (w5616's worker could not read w7406, its own review).
+  for (const w of own) for (const id of w.handedUp?.filed ?? []) named.add(id.toLowerCase());
   // A request merged into one of its own is part of it.
   for (const w of items) if (w.mergedInto && ownIds.has(w.mergedInto.toLowerCase())) named.add(w.id.toLowerCase());
   // w2417 (2f4319fd was refused read_work w2403, the timed leg it waited on): what its own requests wait or waited on.
@@ -112,7 +114,7 @@ export function readWork(items: readonly WorkItem[], sessionId: string, a: ReadW
     const files = published(w);
     // w3105: a hand-off's newest report whole (a timed leg's run table), next, so no clip of a long entry cuts it.
     const report = w.handoff ? `\n\n${lastReport(w)}` : '';
-    return clipAnswer(`${HEADER}${files ? `\n\n${files}` : ''}${report}\n\n${full(w, live.get(w.id), cost(w.id), declined(w))}`);
+    return clipAnswer(`${HEADER}${files ? `\n\n${files}` : ''}${report}\n\n${full(w, live.get(w.id), cost(w.id), declined(w), (x) => byId.get(x))}`);
   }
   const statuses = statusFilter(a.status ?? (a.all ? 'open_and_stalled' : 'any'));
   const states = a.state === undefined ? undefined : new Set(Array.isArray(a.state) ? a.state : [a.state]);
@@ -144,7 +146,7 @@ export function readWork(items: readonly WorkItem[], sessionId: string, a: ReadW
   const blocks: string[] = [];
   let size = head.length;
   for (const w of matching.slice(offset, offset + limit)) {
-    const b = brief(w, live.get(w.id), cost(w.id));
+    const b = brief(w, live.get(w.id), cost(w.id), (x) => byId.get(x));
     if (blocks.length && size + b.length + 2 > READ_MAX_CHARS - 200) break;
     blocks.push(b);
     size += b.length + 2;
@@ -193,7 +195,26 @@ function prLines(w: WorkItem, max: number): string[] {
   return (w.prs ?? []).slice(-max).map((p) => `  ${p.repo}#${p.number} ${p.state}${p.at ? ` ${p.at.slice(0, 16).replace('T', ' ')}` : ''}${p.sha ? ` (${p.sha.slice(0, 12)})` : ''}${p.partOf ? ', Part of' : ''}: "${cleanLine(p.title, 160)}"${p.url ? ` ${p.url}` : ''}`);
 }
 
-function facts(w: WorkItem): string[] {
+type Lookup = (id: string) => WorkItem | undefined;
+
+/**
+ * w7433: the follow-ups its worker handed up (hand_up_requests, w2969), each with its id and state once filed: w5616's worker
+ * 2e0b7acb said its review "isn't in the ledger yet" at 09:34 UTC on 2026-12-01, though it was filed as w7406 at 09:20 and
+ * closed as done at 09:30, and waited on it 2 h. Undefined when it handed up none.
+ */
+export function handedUpLine(w: WorkItem, work: Lookup): string | undefined {
+  const h = w.handedUp;
+  if (!h) return undefined;
+  const filed = h.filed.map((id) => {
+    const t = work(id.toLowerCase());
+    return t ? `${t.id} [${t.status}] "${cleanLine(t.title, 100)}"` : `${id} (not in the ledger)`;
+  });
+  const left = handUpsPending(w);
+  const settled = h.dropped ? `; the rest dropped by ${cleanLine(h.dropped.by, 60)}` : '';
+  return `Handed-up follow-ups (w2969; read_work each by id): ${filed.length ? `filed ${filed.join(', ')}` : 'none filed yet'}${left ? `; ${left} still to file (handed up ${h.at.slice(0, 16).replace('T', ' ')})` : ''}${settled}.`;
+}
+
+function facts(w: WorkItem, work: Lookup = () => undefined): string[] {
   const tag = sourceTag(w);
   return [
     `For ${names(w.requesters)}; filed ${w.createdAt.slice(0, 16).replace('T', ' ')}, updated ${w.updatedAt.slice(0, 16).replace('T', ' ')}.`,
@@ -203,6 +224,7 @@ function facts(w: WorkItem): string[] {
     w.delegation ? `From standing agent "${cleanLine(w.delegation.agentName, 80)}" (delegation ${w.delegation.id}).` : '',
     w.sessionIds.length ? `Workers: ${w.sessionIds.join(', ')}` : 'Workers: none yet',
     w.relatedIds?.length ? `Related: ${w.relatedIds.map((r) => cleanLine(r, 60)).join(', ')}` : '',
+    handedUpLine(w, work) ?? '',
     w.ledgerRead ? `Grants ledger reading to its workers (set by ${w.ledgerRead.by} ${w.ledgerRead.at.slice(0, 16).replace('T', ' ')}).` : '',
     w.report ? (w.report.asked === false ? `Marked ${w.report.kind} by ${w.report.by} with no person asking: no report for people; findings go in the final message.` : `Its result is a ${w.report.kind} report (marked by ${w.report.by}): file it with file_report.`) : '',
     w.reports?.length ? `Reports: ${w.reports.map((r) => `${r.id} "${r.title}"`).join(', ')} (read_report).` : '',
@@ -212,13 +234,13 @@ function facts(w: WorkItem): string[] {
 }
 
 /** One request in full: its facts, PRs, brief, constraints, notes, latest report and log. */
-function full(w: WorkItem, now?: WorkLive, cost = '', declined: readonly string[] = []): string {
+function full(w: WorkItem, now?: WorkLive, cost = '', declined: readonly string[] = [], work?: Lookup): string {
   const notes = (w.notes ?? []).map((n) => `${n.at.slice(0, 16).replace('T', ' ')} ${n.by}: ${n.text}`).join('\n');
   const done = Object.entries(w.done ?? {}).map(([sid, d]) => `${sid} said DONE ${d.at.slice(0, 16).replace('T', ' ')}: ${d.report}`).join('\n');
   const decided = [...new Set([...(w.declined ?? []), ...declined])];
   return [
     headLine(w, now),
-    ...facts(w),
+    ...facts(w, work),
     // w7316: what a person decided against that its title matches, with their words: check before proposing or building it.
     ...(decided.length ? ["Decided against earlier (people's words; check before you propose or build it):", fence(w, decided.join('\n'), 3_000, 10)] : []),
     ...(w.declineOverride ? [`Filed anyway with its person's words: ${cleanLine(w.declineOverride, 300)}`] : []),
@@ -240,10 +262,10 @@ function full(w: WorkItem, now?: WorkLive, cost = '', declined: readonly string[
 }
 
 /** One request in a list: its facts, the start of its brief, its latest report and its last log lines. */
-function brief(w: WorkItem, now?: WorkLive, cost = ''): string {
+function brief(w: WorkItem, now?: WorkLive, cost = '', work?: Lookup): string {
   return [
     `- ${headLine(w, now)}`,
-    ...facts(w),
+    ...facts(w, work),
     ...(cost ? [cost.trim()] : []),
     ...(w.prs?.length ? ['PRs:', ...prLines(w, 5)] : []),
     'Brief (start):',

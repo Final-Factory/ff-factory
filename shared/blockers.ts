@@ -380,6 +380,20 @@ export type BlockerVerdict = { state: 'open' | 'clear' | 'stuck' | 'decide'; why
 
 const STATUS_DONE_WORDS: Partial<Record<WorkItem['status'], string>> = { rejected: 'declined', cancelled: 'cancelled' };
 
+/** Whether a request is closed (done, declined or cancelled): a wait on it has nothing left to wait for. */
+export const workClosed = (t: Pick<WorkItem, 'status'>): boolean => t.status === 'done' || t.status === 'rejected' || t.status === 'cancelled';
+
+/**
+ * w7433: how a closed request ended, for a worker that waits on it: "w7406 closed as done: <its outcome, cut>", the words a
+ * refused blocked_on and the resume of a wait on it carry, so the worker goes on with the result instead of waiting.
+ */
+export function closedOutcome(t: Pick<WorkItem, 'id' | 'status' | 'outcome'>, max = 600): string {
+  const how = t.status === 'done' ? 'closed as done' : `was ${STATUS_DONE_WORDS[t.status] ?? t.status}`;
+  const text = (t.outcome ?? '').trim().replace(/\s+/g, ' ');
+  const cut = text.length > max ? `${text.slice(0, max - 1)}…` : text;
+  return `${t.id} ${how}${cut ? `: "${cut}"` : ' (no report recorded)'}`;
+}
+
 /** The request a merged one continues as (merges are followed a few steps). */
 function follow(id: string, f: BlockerFacts): WorkItem | undefined {
   return followMerged(id, f.work);
@@ -689,7 +703,8 @@ export function blockerProblem(b: Pick<WorkBlocker, 'kind' | 'ref' | 'until' | '
     const t = follow(id, f as BlockerFacts);
     if (!t) return `no request "${id}"`;
     if (t.id.toLowerCase() === self.toLowerCase()) return `${id} is merged into ${self}: a wait on it is a wait on ${self} itself, which never clears (w2610)`;
-    if (t.status === 'done' || t.status === 'rejected' || t.status === 'cancelled') return `${id} is ${t.status} already: start this one, or say what else it waits for`;
+    // w7433: refused with how it ended, so whoever asked goes on with its result (w5616's worker waited 2 h on w7406, closed).
+    if (workClosed(t)) return `${id} is ${t.status} already, nothing to wait for: ${closedOutcome(t)} (read_work ${t.id} for its whole result). Go on with that result (start this one), or say what else it waits for`;
     if (gatesOf(t).some((g) => g.kind === 'request' && g.ref?.toLowerCase() === self.toLowerCase())) return `${id} is itself blocked on ${self}: they would wait on each other`;
     return undefined;
   };
