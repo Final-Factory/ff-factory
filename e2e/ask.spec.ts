@@ -21,6 +21,7 @@ async function transcript(request: APIRequestContext, id: string): Promise<Trans
 
 const questionFor = (tag: string) => ({
   question: `Merge the belt fix for ${tag} now, or wait for the nightly?`,
+  about: "The fix that stops items piling up where two belts merge passed its tests; merging today gets it into tonight's build",
   options: [
     { label: `Wait for the nightly (${tag})`, description: 'The fix stays on its branch until tomorrow morning.' },
     { label: `Merge ${tag} on green CI`, description: 'It reaches the development branch within the hour.', recommended: true },
@@ -50,6 +51,8 @@ test('ask: the card shows the question, the recommended option first and marked,
   const { q, card } = await ask(page, uniq('look'));
   const options = card.getByTestId('ask-option');
   await expect(options).toHaveCount(3);
+  // What the request is and why it asks now, right under the question (w7369).
+  await expect(card.getByTestId('ask-about')).toHaveText(q.about);
   // The orchestrator listed its pick second; the card shows it first.
   await expect(options.nth(0)).toContainText(q.options[1].label);
   await expect(options.nth(0)).toContainText('Recommended');
@@ -249,6 +252,7 @@ test('w2664: a 4-option design pick with 2 stills each shows all 10 stills and a
   const me = await appState(page.request);
   await useTool(page.request, me.orchestratorId, 'ask_person', {
     question: `Which Station Info design should I build? ${tag} ${p('q-desk')} ${p('q-dock')}`,
+    about: 'The station info panel is being redesigned, and four layouts are drawn; the build starts once one is picked',
     options: [{ ...opt('A Strip', 'strip'), recommended: true }, opt('B Card', 'card'), opt('C Tiles', 'tiles'), opt('D Banner', 'banner')],
     request: 'w9580',
   });
@@ -264,4 +268,36 @@ test('w2664: a 4-option design pick with 2 stills each shows all 10 stills and a
       await expect.poll(() => imgs.nth(i).evaluate((e: HTMLImageElement) => e.complete && e.naturalWidth > 0), { message: `${where}: still ${i + 1} of 10 drawn`, timeout: 10_000 }).toBe(true);
     }
   }
+});
+
+// w7369 (lothsahn, 2026-12-01: "What is this question about?"): a card stands on its own. One with no plain line on what the
+// request is and why it asks now is refused, saying what to add; the line shows under the question, above the answers, in the
+// chat and on the Waiting tab.
+test('w7369: a card with no line on what it is about is refused; the line shows under the question, above the answers', async ({ authed: page }) => {
+  const tag = uniq('w7369');
+  const me = await appState(page.request);
+  const bare = {
+    question: `Post the review of w7355 (${tag})?`,
+    options: [
+      { label: `Post it from my account (${tag})`, description: 'I post the review comment under your name today.', recommended: true },
+      { label: `Skip it (${tag})`, description: 'Nothing is posted; the review stays in my report.' },
+    ],
+    request: 'w7355',
+  };
+  const refused = await useTool(page.request, me.orchestratorId, 'ask_person', bare);
+  expect(refused).toMatch(/about: missing\. about is the card's context/);
+  await expect(page.getByTestId('ask').filter({ hasText: tag })).toHaveCount(0);
+  const about = 'A second review of the change that lets workers read more folders without a warning; it passed, and the comment must be posted from one GitHub account';
+  expect(await useTool(page.request, me.orchestratorId, 'ask_person', { ...bare, about })).not.toMatch(/^ERROR|about:/);
+  const card = page.getByTestId('ask').filter({ hasText: tag });
+  await card.scrollIntoViewIfNeeded();
+  await expect(card.getByTestId('ask-about')).toHaveText(about);
+  const y = async (l: ReturnType<Page['getByTestId']>) => (await l.boundingBox())!.y;
+  expect(await y(card.getByTestId('ask-about'))).toBeLessThan(await y(card.getByTestId('ask-option').first()));
+  await shot(page, 'w7369-chat', card);
+  await page.goto('/#/dispatcher/waiting');
+  const wait = page.getByTestId('waiting-tab').locator('.qc').filter({ hasText: tag });
+  await expect(wait.getByTestId('qc-what')).toHaveText(about);
+  expect(await y(wait.getByTestId('qc-what'))).toBeLessThan(await y(wait.getByTestId('qc-option').first()));
+  await shot(page, 'w7369-waiting', wait);
 });

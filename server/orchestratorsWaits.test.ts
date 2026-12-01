@@ -76,10 +76,10 @@ import {
   investigations,
   agentsRoom,
   twoRequestsOneWorker,
-  CIRCUIT_QUESTIONS,
+  CIRCUIT_QUESTIONS as CIRCUIT_QUESTIONS_BARE,
   sleep,
-  FRAME_Q,
-  STRIP_Q,
+  FRAME_Q as FRAME_Q_BARE,
+  STRIP_Q as STRIP_Q_BARE,
   wakeOf,
   firstSaid,
   setupTwoAccounts,
@@ -115,6 +115,13 @@ import {
   toldPeople,
   relayAsCard,
 } from './orchestratorsTestKit.ts';
+
+// w7369: a card carries its plain line, and each answer says what happens if it is picked (shared/cardContext.ts).
+const ABOUT = 'The belt splitter fix that stops items piling up at the merge; it needs your go now';
+const withDescriptions = <Q extends { options: { label: string }[] }>(q: Q) => ({ ...q, options: q.options.map((o) => ({ ...o, description: 'It is built that way and shown to you next.' })) });
+const CIRCUIT_QUESTIONS = CIRCUIT_QUESTIONS_BARE.map(withDescriptions);
+const FRAME_Q = withDescriptions(FRAME_Q_BARE);
+const STRIP_Q = withDescriptions(STRIP_Q_BARE);
 
 /**
  * The orchestrator tests (docs/orchestrators.md), end to end on a real Agents with the scripted agent: blockers and waits on a person: decide_work block, waiting_on_person, [needs you], question cards, a worker's second request.
@@ -432,7 +439,7 @@ test('w691: a worker that needs a person declares it (waiting_on_person) and its
   assert.doesNotMatch(wake, /Waiting on input/);
   const h = machines.hooks!.handlersFor(info, m);
   await assert.rejects(h.waiting_on_person!({ who: '', what: 'x' }), /say whose action you wait on/);
-  const said = await h.waiting_on_person!({ who: 'Ben', what: 'reboot the m3 and log in (FileVault)', request: 'W1' });
+  const said = await h.waiting_on_person!({ about: ABOUT, who: 'Ben', what: 'reboot the m3 and log in (FileVault)', request: 'W1' });
   assert.match(String(said), /Recorded: w1 wait on Ben \(reboot the m3 and log in \(FileVault\)\); the ledger shows Waiting on input\. End your turn now/);
   assert.deepEqual({ who: info.waitingOn?.who, what: info.waitingOn?.what, request: info.waitingOn?.request }, { who: 'Ben', what: 'reboot the m3 and log in (FileVault)', request: 'w1' });
   assert.equal(store.sessions.get(id)?.waitingOn?.who, 'Ben', 'kept with the session');
@@ -632,13 +639,13 @@ test('w1378: a worker waiting on a person reaches that person’s orchestrator o
 
   // It stops for Ben's OK of a look (w1360's words, 2026-10-15) and ends its turn saying so.
   const h = machines.hooks!.handlersFor(info, m);
-  await h.waiting_on_person!({ who: 'Ben', what: 'OK the circuit button look (stills in /srv/fff/review/w1-icon/w1b-*.png) so PR #1799 can merge on green CI', request: 'w1' });
+  await h.waiting_on_person!({ about: ABOUT, who: 'Ben', what: 'OK the circuit button look (stills in /srv/fff/review/w1-icon/w1b-*.png) so PR #1799 can merge on green CI', request: 'w1' });
   const report = 'Stills published: ![main](/srv/fff/review/w1-icon/main.png)\n\nw1: still open: waiting on Ben to OK the look';
   const handle = sessions.get(id);
   sessions.events.emit('turnEnd', handle, report);
   await until('Ben’s orchestrator hears it', () => heard(ben.id, '[needs you]').length === 1);
   const msg = heard(ben.id, '[needs you]')[0].text;
-  assert.match(msg, new RegExp(`^\\[needs you\\] w1 "Circuit icon button"\\nQuestion \\(its worker ${id} stopped and waits on Ben\\):\\n\\nOK the circuit button look \\(stills in /srv/fff/review/w1-icon/w1b-\\*\\.png\\) so PR #1799 can merge on green CI\\n`));
+  assert.match(msg, new RegExp(`^\\[needs you\\] w1 "Circuit icon button"\\nWhat it is: ${ABOUT}\\n\\nQuestion \\(its worker ${id} stopped and waits on Ben\\):\\n\\nOK the circuit button look \\(stills in /srv/fff/review/w1-icon/w1b-\\*\\.png\\) so PR #1799 can merge on green CI\\n`));
   // (This harness has no review root on disk: files are kept as written, a wildcard as code, after them. w1384's test has one.)
   assert.match(msg, /Look at:\n\n- !\[main\.png\]\(<\/srv\/fff\/review\/w1-icon\/main\.png>\)\n- `\/srv\/fff\/review\/w1-icon\/w1b-\*\.png`/);
   assert.match(msg, /Pull requests: #1799/);
@@ -707,7 +714,7 @@ test('w3117: on a request with two workers, a note goes to the worker it names, 
   const m = store.machines.get('pc')!;
   // The strips worker (w2895's b4440e1e) waits on Ben about ffu #149: its question is the request's open [needs you].
   const h = machines.hooks!.handlersFor(store.sessions.get(strips)!, m);
-  await h.waiting_on_person!({ who: 'Ben', what: 'say whether ffu #149 merges without an in-game comparison', request: 'w1' });
+  await h.waiting_on_person!({ about: ABOUT, who: 'Ben', what: 'say whether ffu #149 merges without an in-game comparison', request: 'w1' });
   sessions.events.emit('turnEnd', sessions.get(strips), 'w1: still open: waiting on Ben to say whether ffu #149 merges');
   // The trails worker (aa60d124) has ffu #202 open.
   sessions.events.emit('turnEnd', sessions.get(trails), 'Engine trails are up for review on ffu #202.');
@@ -749,20 +756,20 @@ test('w2478: a worker\'s waiting_on_person and decide_work ask on a request with
   await firstTurn(info);
   const h = machines.hooks!.handlersFor(info, store.machines.get('pc')!);
   const what = 'pick the circuit button look';
-  const question = (q: string) => [{ question: q, options: [{ label: 'The blue one', recommended: true }, { label: 'The grey one' }] }];
+  const question = (q: string) => [{ question: q, options: [{ label: 'The blue one', description: 'The button is built in blue.', recommended: true }, { label: 'The grey one', description: 'The button is built in grey.' }] }];
   // A non-visual request asks as before.
-  assert.match(String(await h.waiting_on_person!({ who: 'Ben', what, questions: question('Which look should the button have?'), request: 'w1' })), /buttons on Ben's card/);
+  assert.match(String(await h.waiting_on_person!({ about: ABOUT, who: 'Ben', what, questions: question('Which look should the button have?'), request: 'w1' })), /buttons on Ben's card/);
   // Its worker publishes stills (here under a topic not named after the request): now the question must show one.
   const topic = path.join(dir, '_review', 'circuit-icon');
   fs.mkdirSync(topic, { recursive: true });
   const still = path.join(topic, 'blue.png');
   fs.writeFileSync(still, 'x');
   store.putWork({ ...store.work.get('w1')!, reviewTopics: ['circuit-icon'] });
-  await assert.rejects(h.waiting_on_person!({ who: 'Ben', what, questions: question('Is the button colour right?'), request: 'w1' }), /Not shown: this question is about w1[\s\S]*blue\.png[\s\S]*Nothing was recorded/);
-  assert.match(String(await h.waiting_on_person!({ who: 'Ben', what, questions: question(`Is the button colour right? ![the blue one](<${still}>)`), request: 'w1' })), /buttons on Ben's card/);
+  await assert.rejects(h.waiting_on_person!({ about: ABOUT, who: 'Ben', what, questions: question('Is the button colour right?'), request: 'w1' }), /Not shown: this question is about w1[\s\S]*blue\.png[\s\S]*Nothing was recorded/);
+  assert.match(String(await h.waiting_on_person!({ about: ABOUT, who: 'Ben', what, questions: question(`Is the button colour right? ![the blue one](<${still}>)`), request: 'w1' })), /buttons on Ben's card/);
   // w2664: a pick between designs needs each design's own still; one in the question stands for none.
-  await assert.rejects(h.waiting_on_person!({ who: 'Ben', what, questions: question(`Which look should the button have? ![the blue one](<${still}>)`), request: 'w1' }), /picks between designs[\s\S]*"The blue one", "The grey one"/);
-  await h.waiting_on_person!({ who: 'Ben', what: 'say when the release goes out', questions: question('Should it ship today?'), request: 'w1', no_previews: 'asks a date; nothing to look at' });
+  await assert.rejects(h.waiting_on_person!({ about: ABOUT, who: 'Ben', what, questions: question(`Which look should the button have? ![the blue one](<${still}>)`), request: 'w1' }), /picks between designs[\s\S]*"The blue one", "The grey one"/);
+  await h.waiting_on_person!({ about: ABOUT, who: 'Ben', what: 'say when the release goes out', questions: question('Should it ship today?'), request: 'w1', no_previews: 'asks a date; nothing to look at' });
   assert.ok(store.work.get('w1')!.log.some((l) => /waiting_on_person from worker \w+ without previews, though w1 has review media \(no_previews, w2478\): "asks a date; nothing to look at"/.test(l)), store.work.get('w1')!.log.join('\n'));
   // The dispatcher's decide_work ask passes the same check.
   await call(ben, 'request_work', { title: 'Circuit button, second pass', brief: 'Another look.' });
@@ -772,6 +779,25 @@ test('w2478: a worker\'s waiting_on_person and decide_work ask on a request with
   assert.match(refused.text, /Not shown: this question is about w2/);
   const shown = await call(dispatcher().info, 'decide_work', { id: 'w2', action: 'ask', note: 'Ben: which look?', questions: question(`Is the button colour right? ![the blue one](<${still}>)`) });
   assert.equal(shown.isError, false, shown.text);
+});
+
+test('w7369: a worker\'s waiting_on_person with an about of only ids is refused and records nothing; with a plain about it is recorded', async (t) => {
+  const { store, machines, dispatcher, chat, call } = await setupOnMachine(t);
+  const ben = chat(BEN).info;
+  await call(ben, 'request_work', { title: 'Read-log allowlist review', brief: 'A second review of the allowlist change.' });
+  const started = await call(dispatcher().info, 'start_agent', { sandbox: 'pc/alpha', prompt: 'Do it', title: 'w1: Read-log allowlist review', work_id: 'w1' });
+  const id = /Started agent (\w+)/.exec(started.text)![1];
+  const info = store.sessions.get(id)!;
+  await firstTurn(info);
+  const h = machines.hooks!.handlersFor(info, store.machines.get('pc')!);
+  const what = 'say whether the review comment goes out';
+  assert.equal(info.waitingOn, undefined);
+  await assert.rejects(h.waiting_on_person!({ who: 'Ben', what, about: 'w7355: PR #1785 review', request: 'w1' }), /about: .* has \d plain words?/);
+  assert.equal(info.waitingOn, undefined, 'nothing recorded by the refused call');
+  assert.equal(store.sessions.get(id)!.waitingOn, undefined, 'nor kept with the session');
+  assert.match(String(await h.waiting_on_person!({ who: 'Ben', what, about: ABOUT, request: 'w1' })), /Recorded: w1 wait on Ben/);
+  const kept = store.sessions.get(id)!.waitingOn; // a fresh read: the strict asserts above narrowed info.waitingOn to undefined
+  assert.deepEqual({ who: kept?.who, what: kept?.what, about: kept?.about }, { who: 'Ben', what, about: ABOUT });
 });
 
 test('w1597: a worker asks with questions: refused with a path, a PR list or no answers; kept on the wait and the record, listed in [needs you]; the answer a click sends, recorded, resumes the worker', async (t) => {
@@ -785,15 +811,15 @@ test('w1597: a worker asks with questions: refused with a path, a PR list or no 
   const h = machines.hooks!.handlersFor(info, store.machines.get('pc')!);
   const what = 'Decide the go-live moment and the vision speed-up from /srv/fff/review/w1/REPORT.md';
   // Ben, w1597: "I'm never going to look at files at the /srv/ path ... theres so much information like pull request that i dont care about".
-  await assert.rejects(h.waiting_on_person!({ who: 'Ben', what, questions: [{ question: 'Decide from /srv/fff/review/w1/REPORT.md', options: [{ label: 'A' }, { label: 'B' }] }] }), /no file paths in the words/);
-  await assert.rejects(h.waiting_on_person!({ who: 'Ben', what, questions: [{ question: 'Include #1873, #1880 and #1909?', options: [{ label: 'Yes' }, { label: 'No' }] }] }), /no lists of pull requests/);
-  await assert.rejects(h.waiting_on_person!({ who: 'Ben', what, questions: [{ question: 'Go live now?', options: [{ label: 'Yes' }] }] }), /options: 2 to 4/);
+  await assert.rejects(h.waiting_on_person!({ about: ABOUT, who: 'Ben', what, questions: [{ question: 'Decide from /srv/fff/review/w1/REPORT.md', options: [{ label: 'A' }, { label: 'B' }] }] }), /no file paths in the words/);
+  await assert.rejects(h.waiting_on_person!({ about: ABOUT, who: 'Ben', what, questions: [{ question: 'Include #1873, #1880 and #1909?', options: [{ label: 'Yes' }, { label: 'No' }] }] }), /no lists of pull requests/);
+  await assert.rejects(h.waiting_on_person!({ about: ABOUT, who: 'Ben', what, questions: [{ question: 'Go live now?', options: [{ label: 'Yes' }] }] }), /options: 2 to 4/);
   assert.equal(info.waitingOn, undefined, 'nothing recorded by a refused call');
   const questions = [
-    { question: 'When should the update go live? ![the release notes draft](</srv/fff/review/w1/notes.png>)', options: [{ label: 'Hold it: I pick the day' }, { label: 'As soon as it is built, with a Steam event', description: 'Ten builds reach players at once.', recommended: true }] },
-    { question: 'Should the vision speed-up go in?', options: [{ label: 'Put it in', recommended: true }, { label: 'Leave it out' }] },
+    { question: 'When should the update go live? ![the release notes draft](</srv/fff/review/w1/notes.png>)', options: [{ label: 'Hold it: I pick the day', description: 'Nothing goes live until you name a day.' }, { label: 'As soon as it is built, with a Steam event', description: 'Ten builds reach players at once.', recommended: true }] },
+    { question: 'Should the vision speed-up go in?', options: [{ label: 'Put it in', description: 'The speed-up ships with this update.', recommended: true }, { label: 'Leave it out', description: 'The speed-up waits for a later update.' }] },
   ];
-  assert.match(String(await h.waiting_on_person!({ who: 'Ben', what, questions, request: 'w1' })), /with 2 questions as buttons on Ben's card/);
+  assert.match(String(await h.waiting_on_person!({ about: ABOUT, who: 'Ben', what, questions, request: 'w1' })), /with 2 questions as buttons on Ben's card/);
   // The recommended answer first (shared/ask.ts checkAsk), on the declaration.
   assert.deepEqual(info.waitingOn!.asks!.map((a) => a.options[0].label), ['As soon as it is built, with a Steam event', 'Put it in']);
   sessions.events.emit('turnEnd', sessions.get(id), `w1: still open: waiting on Ben to ${what}`);
@@ -802,7 +828,7 @@ test('w1597: a worker asks with questions: refused with a path, a PR list or no 
   assert.equal(r.asks?.length, 2, 'the record carries the questions for the card');
   assert.ok(r.previews.includes('/srv/fff/review/w1/notes.png'), "a question's still is among the previews");
   const msg = heard(ben.id, '[needs you]')[0].text;
-  assert.match(msg, /It asks these 2, one card each on the Waiting tab[\s\S]*Card 1 of 2: When should the update go live\?\n1\. As soon as it is built, with a Steam event \(Recommended\) - Ten builds reach players at once\.\n2\. Hold it: I pick the day\n\nCard 2 of 2: Should the vision speed-up go in\?\n1\. Put it in \(Recommended\)/);
+  assert.match(msg, /It asks these 2, one card each on the Waiting tab[\s\S]*Card 1 of 2: When should the update go live\?\n1\. As soon as it is built, with a Steam event \(Recommended\) - Ten builds reach players at once\.\n2\. Hold it: I pick the day - Nothing goes live until you name a day\.\n\nCard 2 of 2: Should the vision speed-up go in\?\n1\. Put it in \(Recommended\)/);
   // A click on the card sends the answer as typed words would (shared/questionCard.ts answerMessage); the orchestrator records
   // it with update_work in Ben's turn, and the worker resumes with it.
   const answer = answersText(r.asks!, ['As soon as it is built, with a Steam event', 'Put it in']);
@@ -812,8 +838,8 @@ test('w1597: a worker asks with questions: refused with a path, a PR list or no 
   chat(BEN).lastFrom = 'human';
   // w6813: the orchestrator's reworded ask_person copy of the card's question is refused once (lothsahn: "I've answered all
   // the cards but many were duplicates"); the same call again goes through, for a question that really is another.
-  const reworded = { question: 'w1 asks: do you want the vision change shipped with this update?', options: [{ label: 'Put it in', description: '', recommended: true }, { label: 'Leave it out', description: '' }], request: 'w1', no_previews: 'a yes or no on code' };
-  const copy = await call(ben, 'ask_person', reworded);
+  const reworded = { question: 'w1 asks: do you want the vision change shipped with this update?', options: [{ label: 'Put it in', description: 'The speed-up ships with this update.', recommended: true }, { label: 'Leave it out', description: 'The speed-up waits for a later update.' }], request: 'w1', no_previews: 'a yes or no on code' };
+  const copy = await call(ben, 'ask_person', { about: ABOUT, ...reworded });
   assert.equal(copy.isError, true, copy.text);
   assert.match(copy.text, /Not asked: Ben already has this as a card\. w1's \[needs you\] \(raised \d\d:\d\d UTC\) shows on their Waiting tab/);
   // A copy that got through anyway (filed under another request, as #151470 was under w6786 beside w6781's own) is closed by
@@ -837,7 +863,7 @@ test('w1597: a worker asks with questions: refused with a path, a PR list or no 
 
 test('w1812: one question from one worker on two requests is ONE [needs you]; the answer on either answers both, and nothing asks Ben again', async (t) => {
   const { store, sessions, agents, dispatcher, chat, call, heard, ben, id, h } = await twoRequestsOneWorker(t);
-  await h.waiting_on_person!({ who: 'Ben', what: 'Pick a direction for marking circuit structures, and one for the circuit view', questions: CIRCUIT_QUESTIONS });
+  await h.waiting_on_person!({ about: ABOUT, who: 'Ben', what: 'Pick a direction for marking circuit structures, and one for the circuit view', questions: CIRCUIT_QUESTIONS });
   const report = 'Mocks published.\n\nw1: still open: waiting on Ben to pick the circuit view direction\nw2: still open: waiting on Ben to pick the circuit view direction';
   sessions.events.emit('turnEnd', sessions.get(id), report);
   await until('Ben hears it', () => heard(ben.id, '[needs you]').length >= 1);
@@ -870,10 +896,10 @@ test('w1812: one question from one worker on two requests is ONE [needs you]; th
   assert.ok(['w1', 'w2'].every((x) => agents.workLive().get(x)?.state !== 'waiting'), 'neither waits on input');
 
   // Ben's orchestrator asks it again anyway (w1182's re-ask): refused once, with his answer; the same call again goes through.
-  const again = await call(ben, 'ask_person', CIRCUIT_QUESTIONS[0]);
+  const again = await call(ben, 'ask_person', { about: ABOUT, ...CIRCUIT_QUESTIONS[0] });
   assert.equal(again.isError, true);
   assert.match(again.text, /Not asked: Ben already answered this question on w2 \(the same question from the same worker as w1\) at [\d-]+ [\d:]+ UTC, in their words: "1\. Go with B/);
-  assert.equal((await call(ben, 'ask_person', CIRCUIT_QUESTIONS[0])).isError, false, 'a new question that only looks the same goes through on a repeat');
+  assert.equal((await call(ben, 'ask_person', { about: ABOUT, ...CIRCUIT_QUESTIONS[0] })).isError, false, 'a new question that only looks the same goes through on a repeat');
   // And the dispatcher's question: refused the same way, nothing recorded.
   Object.assign(store.work.get('w1')!, { status: 'new' });
   const asked = await call(dispatcher().info, 'decide_work', { id: 'w1', action: 'ask', note: 'Ben, which key?', questions: [CIRCUIT_QUESTIONS[1]] });
@@ -917,9 +943,9 @@ test('w1868: two questions on one request, the first answered: the second can st
   assert.equal(wakeOf(agents, id), undefined, 'the worker waits for both');
 
   // The strip question goes through (it was refused twice on 2026-10-23); the frame one again is refused, with his words.
-  const strip = await call(loth, 'ask_person', STRIP_Q);
+  const strip = await call(loth, 'ask_person', { about: ABOUT, ...STRIP_Q });
   assert.equal(strip.isError, false, strip.text);
-  const frame = await call(loth, 'ask_person', FRAME_Q);
+  const frame = await call(loth, 'ask_person', { about: ABOUT, ...FRAME_Q });
   assert.equal(frame.isError, true);
   assert.match(frame.text, /Not asked: Lothsahn already answered this question on w1 .*in their words: "Frame look, verbatim/);
 
@@ -943,7 +969,7 @@ test('w6925: two questions, a card each: a short "Yes" on card 2 answers questio
   const info = store.sessions.get(id)!;
   await firstTurn(info);
   const h = env.machines.hooks!.handlersFor(info, store.machines.get('pc')!);
-  await h.waiting_on_person!({ who: 'Lothsahn', what: 'Pick the frame look and what comes up over the strip', questions: [FRAME_Q, STRIP_Q], after: 'I build the picked look.' });
+  await h.waiting_on_person!({ about: ABOUT, who: 'Lothsahn', what: 'Pick the frame look and what comes up over the strip', questions: [FRAME_Q, STRIP_Q], after: 'I build the picked look.' });
   sessions.events.emit('turnEnd', sessions.get(id), 'Stills published.\n\nw1: still open: waiting on Lothsahn to pick the frame look and the strip');
   await until('Lothsahn hears it', () => heard(loth.id, '[needs you]').length >= 1);
   // The relay lists them one card each and says how to record each answer.
@@ -954,7 +980,7 @@ test('w6925: two questions, a card each: a short "Yes" on card 2 answers questio
 
   // A copy of card 2 with ask_person is refused (w6813 holds across the split cards): the card is on the tab already.
   await until('that turn ends', () => chat(LOTH).info.status === 'idle');
-  const copy = await call(loth, 'ask_person', { ...STRIP_Q, request: 'w1' });
+  const copy = await call(loth, 'ask_person', { about: ABOUT, ...STRIP_Q, request: 'w1' });
   assert.match(copy.text, /Not asked: Lothsahn already has this as a card/);
 
   // "Yes" quotes no answer: without the number it would answer both. With it, question 2 alone.
@@ -1292,7 +1318,7 @@ test('w1868: waiting_on_person refuses a still on the worker’s own machine; th
 
 test('w1812: no [needs you] when the answer is already logged after the question was raised, on its request or on another its worker holds; a new question still goes', async (t) => {
   const { store, sessions, agents, chat, call, heard, ben, id, h } = await twoRequestsOneWorker(t);
-  await h.waiting_on_person!({ who: 'Ben', what: 'Pick a direction for marking circuit structures, and one for the circuit view', questions: CIRCUIT_QUESTIONS });
+  await h.waiting_on_person!({ about: ABOUT, who: 'Ben', what: 'Pick a direction for marking circuit structures, and one for the circuit view', questions: CIRCUIT_QUESTIONS });
   await sleep(5);
   // Ben answers on w1 before the worker's turn has ended (he read its report in the Live view): his note is in w1's log.
   chat(BEN).lastFrom = 'human';
@@ -1307,7 +1333,7 @@ test('w1812: no [needs you] when the answer is already logged after the question
 
   // A different question later, for w2 alone, is asked: an answer given before it was raised does not answer it.
   await sleep(5);
-  await h.waiting_on_person!({ who: 'Ben', what: 'OK the built-game clip of the circuit view', request: 'w2', questions: [{ question: 'Does the circuit view clip look right?', options: [{ label: 'Yes, build it', recommended: true }, { label: 'No, calmer lines first' }] }] });
+  await h.waiting_on_person!({ about: ABOUT, who: 'Ben', what: 'OK the built-game clip of the circuit view', request: 'w2', questions: [{ question: 'Does the circuit view clip look right?', options: [{ label: 'Yes, build it', description: 'The circuit view is built as it looks.', recommended: true }, { label: 'No, calmer lines first', description: 'The lines are redrawn calmer and shown again.' }] }] });
   sessions.events.emit('turnEnd', sessions.get(id), 'Clip published.');
   await until('the new question goes', () => heard(ben.id, '[needs you]').length === 1);
   assert.match(heard(ben.id, '[needs you]')[0].text, /^\[needs you\] w2 "Circuit alt mode"/);
@@ -1879,8 +1905,8 @@ test('w6872: a worker\'s [needs you] card stays on the Waiting tab however many 
   await firstTurn(info);
   const h = machines.hooks!.handlersFor(info, store.machines.get('pc')!);
   const what = 'Pick the Oracle shop panel layout';
-  const questions = [{ question: 'Which layout should the Oracle shop panel use?', options: [{ label: 'A list', recommended: true }, { label: 'A tile grid' }] }];
-  await h.waiting_on_person!({ who: 'Ben', what, questions, request: 'w1', no_previews: 'a test' });
+  const questions = [{ question: 'Which layout should the Oracle shop panel use?', options: [{ label: 'A list', description: 'The shop shows a plain list.', recommended: true }, { label: 'A tile grid', description: 'The shop shows a tile grid.' }] }];
+  await h.waiting_on_person!({ about: ABOUT, who: 'Ben', what, questions, request: 'w1', no_previews: 'a test' });
   sessions.events.emit('turnEnd', sessions.get(id), `w1: still open: waiting on Ben to ${what}`);
   await until('Ben’s orchestrator hears it', () => heard(ben.id, '[needs you]').length === 1);
   const w1 = store.work.get('w1')!;
@@ -1899,17 +1925,17 @@ test('w6872: a worker\'s [needs you] card stays on the Waiting tab however many 
 
   await until('that turn ends', () => chat(BEN).info.status === 'idle');
   chat(BEN).lastFrom = 'human';
-  const copyOf = { question: 'w1: list or tiles for the Oracle shop?', options: [{ label: 'A list', description: '', recommended: true }, { label: 'A tile grid', description: '' }], request: 'w1', no_previews: 'a test' };
+  const copyOf = { question: 'w1: list or tiles for the Oracle shop?', options: [{ label: 'A list', description: 'The shop shows a plain list.', recommended: true }, { label: 'A tile grid', description: 'The shop shows a tile grid.' }], request: 'w1', no_previews: 'a test' };
   // The guard and the tab agree: while the tab would not draw the card (here its live state is not known), the copy goes through.
   const deps = (o as unknown as { d: { workLive?: () => ReadonlyMap<string, unknown> } }).d;
   const real = deps.workLive;
   deps.workLive = () => new Map();
   assert.equal(o.onWaitingTab(w1, BEN), false);
-  const through = await call(ben, 'ask_person', copyOf);
+  const through = await call(ben, 'ask_person', { about: ABOUT, ...copyOf });
   assert.equal(through.isError, false, `no card on the tab, so not a copy: ${through.text}`);
   // While it does, the copy is refused.
   deps.workLive = real;
-  const refused = await call(ben, 'ask_person', { ...copyOf, question: 'w1: which Oracle shop layout?' });
+  const refused = await call(ben, 'ask_person', { about: ABOUT, ...copyOf, question: 'w1: which Oracle shop layout?' });
   assert.equal(refused.isError, true, refused.text);
   assert.match(refused.text, /Not asked: Ben already has this as a card/);
 });

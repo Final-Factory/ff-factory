@@ -335,6 +335,7 @@ test("w1868: every open question of your orchestrator is a card: three requests 
   const me = await appState(page.request);
   const q = (n: number, request: string) => ({
     question: `Question ${n} on ${request} ${tag}: go ahead now?`,
+    about: "The belt fix that stops items piling up where two belts merge is ready, and it needs a decision now",
     options: [
       {
         label: `Go ahead (${n} ${tag})`,
