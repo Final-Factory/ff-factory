@@ -72,8 +72,8 @@ test('w7315: enforce installs the hook on a configured runner with none: both fi
   assert.equal(d.lines.length, 1);
 });
 
-test('w7315: warn (the default) only says "would install" once; off and an absent setting do nothing', async () => {
-  assert.equal(hookInstallMode(true), 'warn');
+test('w7315: enforce is the default; warn only says "would install" once; off and an absent dep do nothing', async () => {
+  assert.equal(hookInstallMode(true), 'enforce', 'unset installs (the enforce default)');
   assert.equal(hookInstallMode(true, 'nonsense'), 'warn');
   assert.equal(hookInstallMode(true, 'enforce'), 'enforce');
   assert.equal(hookInstallMode(true, 'off'), 'off');

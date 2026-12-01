@@ -362,7 +362,8 @@ restarts an idle one that started before `.env` changed, under `runnerEnvHeal: "
 restarts it yet, so its jobs are not parked until the runner next starts. The hook files go first, `bench_queue.py` last
 of them, and `.env` last of all; "installed" means the copy is there and `.env` names a job-started hook, so an install
 cut short is done again, and a `.env` that names another hook is left alone. `daemon.json` `ciHookInstall`, read at
-each look: `enforce` installs, unset or `warn` logs `ci hook install: would install ...`, `off` neither; both need runner
+each look: unset or `enforce` installs (the default since its second change; the first shipped warn-only), `warn` (or
+any other value) logs `ci hook install: would install ...`, `off` neither; both need runner
 ownership enforced and the refresh not `off` (`ciHookRefresh: "off"` stops the install too). A runner it will not give a
 hook is said once with why (`... is not given one: <why>`). The bench pause still warns once a ticket about a runner
 whose copy is missing or whose `.env` names no hook (it reads the files, not the running listener). `daemon.json` `ciHookRefresh`: unset or `enforce`
