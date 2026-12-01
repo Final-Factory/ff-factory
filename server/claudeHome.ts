@@ -28,6 +28,7 @@
 // folders in one run (agentTools.ts). Until the Medium folder's plugins are in, a Medium agent starts on the legacy folder,
 // never on the workers' one (agentClaudeEnv).
 import fs from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { isLink, removeLink } from './fsLink.ts';
 
@@ -143,10 +144,19 @@ export function slotProjectsLinked(dir: string, workerDir: string): boolean {
  * a folder. Its settings.json is carried from the legacy folder once (carrySettings, as the shared and Medium homes'), and its
  * `projects` is a link to the shared home's, so every transcript stays where the portal, the scrubber and a resume in
  * another slot read it. Whatever else stands at `projects` (a folder a worker made, a link elsewhere) is moved aside to
- * `projects.replaced-<time>` and the link made again. Plugins are the tools publish's (server/agentTools.ts). Run outside
- * every fence: by the daemon at start and by the agent host before a sandbox agent starts. Safe to repeat.
+ * `projects.replaced-<time>` and the link made again. Plugins are the tools publish's (server/agentTools.ts); a home that
+ * has none ready yet is seeded from the Medium agents' folder `medium` when that is on the shared home's versions
+ * (seedSlotPlugins, w7392). Run outside every fence: by the daemon at start and by the agent host before a sandbox or
+ * light folder agent starts. Safe to repeat.
+ *
+ * Review w7400 (P1): a worker can write `ff-slots`, so it could swap the home for a link to a folder outside the fence after
+ * the check here and have every write below land there. So the writes are done by fillSlotHome in a child process whose
+ * working folder is the home (inSlotHome), after it checks where `.` really is, with names relative to it: on macOS and Linux
+ * a working folder is the folder itself, wherever it is moved; on Windows a process's working folder, and every folder above
+ * it, cannot be renamed while it runs (measured on LothDesktop: EBUSY, and EPERM for ff-slots). Never a chdir of this
+ * process: its threads spawn programs, and those would start in the worker's folder.
  */
-export function ensureSlotHome(workerDir: string, slot: string, legacy: string | undefined, now = Date.now()): { dir: string; did: string[] } | undefined {
+export function ensureSlotHome(workerDir: string, slot: string, legacy: string | undefined, now = Date.now(), medium?: string): { dir: string; did: string[] } | undefined {
   const dir = slotClaudeDir(workerDir, slot);
   if (!dir) return undefined;
   const did: string[] = [];
@@ -159,11 +169,53 @@ export function ensureSlotHome(workerDir: string, slot: string, legacy: string |
     did.push('made');
   }
   if (!slotHomeInPlace(workerDir, slot)) throw new Error(`${dir} is not a folder of its own (a link, or ${SLOT_HOMES_CHILD} is one): left as it is, and the slot stays on the shared home`);
-  if (legacy && !fs.existsSync(path.join(dir, CARRIED_MARKER))) did.push(`settings.json ${carrySettings(legacy, dir)}`);
   const shared = path.join(workerDir, 'projects');
   if (!fs.existsSync(shared)) fs.mkdirSync(shared, { recursive: true });
-  if (!slotProjectsLinked(dir, workerDir)) {
-    const l = path.join(dir, 'projects');
+  // Only when there is something to do: a child process per launch costs about 0.1 s.
+  const work = (legacy && !fs.existsSync(path.join(dir, CARRIED_MARKER))) || !slotProjectsLinked(dir, workerDir) || (medium && pluginVersions(workerDir, (p) => fs.readFileSync(p, 'utf8')) && !slotHomeReady(dir, workerDir));
+  if (work) did.push(...inSlotHome({ abs: dir, workerDir, legacy, medium, now }));
+  return { dir, did };
+}
+
+/** What fillSlotHome is given. */
+export interface SlotHomeWork {
+  /** the home's own path, <workerDir>/ff-slots/<slot> */
+  abs: string;
+  workerDir: string;
+  legacy?: string;
+  medium?: string;
+  now: number;
+}
+
+/** The child process that runs fillSlotHome in the home (slotHomeChild.ts), as the agent host is started (agentHost.ts). */
+export function inSlotHome(o: SlotHomeWork): string[] {
+  const args = process.execArgv.filter((a) => /^--(experimental-strip-types|experimental-transform-types|disable-warning|no-warnings)/.test(a));
+  const r = spawnSync(process.execPath, [...args, path.join(import.meta.dirname, 'slotHomeChild.ts'), JSON.stringify(o)], { cwd: o.abs, encoding: 'utf8', timeout: 120_000, windowsHide: true });
+  const line = (r.stdout ?? '').trim().split('\n').pop() ?? '';
+  let got: { did?: string[]; error?: string } = {};
+  try {
+    got = JSON.parse(line) as typeof got;
+  } catch {
+    throw new Error(`${o.abs}: the slot home step did not answer (${r.error?.message ?? `exit ${r.status}`}${r.stderr ? `: ${r.stderr.trim().split('\n').slice(-2).join(' ')}` : ''})`);
+  }
+  if (got.error) throw new Error(got.error);
+  return got.did ?? [];
+}
+
+/**
+ * ensureSlotHome's writes, run with the home `o.abs` as this process's working folder (slotHomeChild.ts), every name
+ * relative to it. Refuses unless `.` really is <real workerDir>/ff-slots/<slot>: a link swapped in before the child started
+ * leads elsewhere, and nothing is written there.
+ */
+export function fillSlotHome(o: SlotHomeWork): string[] {
+  const base = realOf(o.workerDir);
+  const here = realOf('.');
+  if (!base || here !== keyOf(path.join(base, SLOT_HOMES_CHILD, path.basename(o.abs)))) throw new Error(`${o.abs} is not a folder of its own (a link swapped in?): left as it is, and the slot stays on the shared home`);
+  const did: string[] = [];
+  if (o.legacy && !fs.existsSync(CARRIED_MARKER)) did.push(`settings.json ${carrySettings(o.legacy, '.')}`);
+  const shared = path.join(o.workerDir, 'projects');
+  if (!slotProjectsLinked('.', o.workerDir)) {
+    const l = 'projects';
     let st: fs.Stats | undefined;
     try {
       st = fs.lstatSync(l);
@@ -178,17 +230,208 @@ export function ensureSlotHome(workerDir: string, slot: string, legacy: string |
       did.push('removed a projects link that pointed elsewhere');
     } else if (st?.isDirectory() && fs.readdirSync(l).length === 0) fs.rmdirSync(l);
     else if (st) {
-      const aside = `${l}.replaced-${new Date(now).toISOString().replace(/[:.]/g, '-')}`;
+      const aside = `${l}.replaced-${new Date(o.now).toISOString().replace(/[:.]/g, '-')}`;
       fs.renameSync(l, aside);
       did.push(`moved what stood at projects to ${path.basename(aside)}`);
     }
     // A junction on Windows (no privilege needed; it takes an absolute target), a relative link elsewhere, so a root that
     // moves keeps its links.
     if (process.platform === 'win32') fs.symlinkSync(shared, l, 'junction');
-    else fs.symlinkSync(path.relative(dir, shared), l);
+    else fs.symlinkSync(path.relative(o.abs, shared), l);
     did.push('projects linked to the shared transcripts');
   }
-  return { dir, did };
+  const seeded = seedSlotPlugins('.', o.workerDir, o.medium, o.now, o.abs);
+  if (seeded) did.push(seeded);
+  return did;
+}
+
+/** Whether `p` lies inside `base` (never `base` itself, never through `..`). */
+const inside = (base: string, p: string): string | undefined => {
+  const rel = path.relative(base, p);
+  return rel && !rel.startsWith('..') && !path.isAbsolute(rel) ? rel : undefined;
+};
+
+/** `v` with every string that names a path inside `from` moved to the same place inside `to`. */
+function movePaths(v: unknown, from: string, to: string): unknown {
+  if (typeof v === 'string') {
+    const rel = inside(from, v);
+    return rel ? path.join(to, rel) : v;
+  }
+  if (Array.isArray(v)) return v.map((x) => movePaths(x, from, to));
+  if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, movePaths(x, from, to)]));
+  return v;
+}
+
+/** A home's settings.json that is not a plain file of its own: never read, never written through (review w7394, P1). */
+export class NotOwnFile extends Error {}
+
+/**
+ * Review w7394 (P1): a JSON file in a home a worker can write (its settings.json), read only when it is a plain file with one
+ * name. The agent host reads it outside every fence and writes it back into the home, so a link (`ln -s <daemon>/daemon.json
+ * settings.json`), a second hard link, a folder or a pipe there would hand the worker a fenced file: those throw NotOwnFile.
+ * Opened with O_NOFOLLOW (macOS, Linux: a link is refused by the open itself, so it cannot be swapped in after a check) and
+ * non-blocking (a pipe never hangs it); the checks are on the open file. Windows has no O_NOFOLLOW: a link is refused by name
+ * (a Low process cannot make a file symlink there, EPERM measured by w7394; a junction is a folder). Missing: undefined.
+ */
+export function readOwnJson(file: string): Record<string, unknown> | undefined {
+  let fd: number;
+  try {
+    fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    if (isLink(file) || code === 'ELOOP' || code === 'EMLINK') throw new NotOwnFile(`${file} is a link`);
+    if (code === 'ENOENT') return undefined;
+    if (code === 'EISDIR' || code === 'EPERM' || code === 'EACCES') throw new NotOwnFile(`${file} is not a file of its own (${code})`);
+    throw e;
+  }
+  try {
+    const st = fs.fstatSync(fd);
+    if (!st.isFile()) throw new NotOwnFile(`${file} is not a file`);
+    if (st.nlink > 1) throw new NotOwnFile(`${file} has ${st.nlink} hard links`);
+    if (isLink(file)) throw new NotOwnFile(`${file} is a link`);
+    const j = JSON.parse(fs.readFileSync(fd, 'utf8').replace(/^﻿/, '')) as unknown;
+    if (!j || typeof j !== 'object' || Array.isArray(j)) throw new Error(`${file} is not a JSON object`);
+    return j as Record<string, unknown>;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/** `content` written to `file` by a new name beside it ('wx': never through a link a worker planted there) renamed in. */
+function writeBeside(file: string, content: string, stamp: string): void {
+  const tmp = `${file}.writing-${process.pid}-${stamp}`;
+  try {
+    fs.writeFileSync(tmp, content, { flag: 'wx' });
+    // A rename replaces the name only: a link standing at `file` goes, what it led to is never touched.
+    fs.renameSync(tmp, file);
+  } finally {
+    fs.rmSync(tmp, { force: true });
+  }
+}
+
+/**
+ * Review w7394: a slot home's settings.json that is not a plain file of its own (a link, a second hard link, a folder) moved
+ * to `settings.json.replaced-<stamp>` (the name moves; what a link leads to is never touched). Answers what it did.
+ */
+export function moveAsideNotOwnSettings(dir: string, stamp: string): string | undefined {
+  const file = path.join(dir, 'settings.json');
+  try {
+    readOwnJson(file);
+    return undefined;
+  } catch (e) {
+    if (!(e instanceof NotOwnFile)) return undefined;
+    const aside = `${file}.replaced-${stamp}`;
+    fs.renameSync(file, aside);
+    return `${e.message}: moved to ${path.basename(aside)}`;
+  }
+}
+
+/**
+ * w7392: the slot home's settings.json given the Medium folder's `enabledPlugins` entries for `plugins` and its
+ * `extraKnownMarketplaces` entries for `marketplaces`; every other key stays as it is. Written beside and renamed in. One
+ * that is not a plain file of its own is moved aside first and never read (review w7394); answers that, for the log.
+ */
+function enablePlugins(dir: string, medium: string, plugins: string[], marketplaces: string[], stamp: string): string | undefined {
+  type Settings = Record<string, unknown> & { enabledPlugins?: Record<string, unknown>; extraKnownMarketplaces?: Record<string, unknown> };
+  // The Medium folder is the publish's own (no worker writes it); read the same careful way all the same.
+  const src = (readOwnJson(path.join(medium, 'settings.json')) ?? {}) as Settings;
+  const file = path.join(dir, 'settings.json');
+  const moved = moveAsideNotOwnSettings(dir, stamp);
+  const out = (readOwnJson(file) ?? {}) as Settings;
+  const pick = (from: Record<string, unknown> | undefined, keys: string[]) => Object.fromEntries(keys.filter((k) => from && k in from).map((k) => [k, from![k]]));
+  const on = pick(src.enabledPlugins, plugins);
+  const mps = pick(src.extraKnownMarketplaces, marketplaces);
+  if (Object.keys(on).length) out.enabledPlugins = { ...(out.enabledPlugins && typeof out.enabledPlugins === 'object' ? out.enabledPlugins : {}), ...on };
+  if (Object.keys(mps).length) out.extraKnownMarketplaces = { ...(out.extraKnownMarketplaces && typeof out.extraKnownMarketplaces === 'object' ? out.extraKnownMarketplaces : {}), ...mps };
+  writeBeside(file, JSON.stringify(out, null, 2), stamp);
+  return moved;
+}
+
+/**
+ * w7392: a slot home made after the last agent tools publish (a light folder's agentN home, made at its first launch, which
+ * the daemon's start never lists) gets its plugins at once, from the Medium agents' folder `medium` (<root>/claude-medium),
+ * so its agent need not wait for the next deploy's publish. That folder is written only by the publish, from a fresh clone,
+ * and no worker fence lets a worker write it; the publish fails when its versions differ from the shared home's. Copied:
+ * the cache folders installed_plugins.json names and the marketplace checkout known_marketplaces.json names, both lists
+ * with their paths moved into the slot's `plugins`. It is built beside it and renamed in, so a home is never half-filled;
+ * what stood at `plugins` before is moved to `plugins.replaced-<time>`. Nothing is done for a home that is ready, or when
+ * the Medium folder is not on the shared home's versions (the publish then fills it). Answers what it did, for the log.
+ * Windows: the copies are new files in the slot home and inherit its Low label, as the publish's own installs do.
+ * `dir` is the name every file is reached by (`.` in fillSlotHome's child, whose working folder is the home: review w7400),
+ * `abs` the home's own path, which the lists name.
+ */
+export function seedSlotPlugins(dir: string, workerDir: string, medium: string | undefined, now = Date.now(), abs = dir): string | undefined {
+  if (!medium || slotHomeReady(abs, workerDir)) return undefined;
+  const read = (p: string) => fs.readFileSync(p, 'utf8');
+  try {
+    const want = pluginVersions(workerDir, read);
+    // The shared home has no plugins yet either: nothing to match, and nothing to say.
+    if (!want) return undefined;
+    const have = pluginVersions(medium, read);
+    if (!have || !pluginsReady(medium) || want.size !== have.size || [...want].some(([k, v]) => have.get(k) !== v)) {
+      return `plugins not seeded: the Medium agents' folder ${medium} is not on the shared home's plugins (the agent tools publish fills this home)`;
+    }
+    const from = path.join(medium, 'plugins');
+    const to = path.join(dir, 'plugins');
+    const toAbs = path.join(abs, 'plugins');
+    const installed = JSON.parse(read(path.join(from, 'installed_plugins.json'))) as { plugins?: Record<string, { installPath?: unknown }[]> };
+    const knownFile = path.join(from, 'known_marketplaces.json');
+    const known = fs.existsSync(knownFile) ? (JSON.parse(read(knownFile)) as Record<string, { installLocation?: unknown }>) : undefined;
+    const folders = new Set<string>();
+    for (const list of Object.values(installed.plugins ?? {})) for (const e of Array.isArray(list) ? list : []) if (typeof e?.installPath === 'string') folders.add(e.installPath);
+    for (const m of Object.values(known ?? {})) if (typeof m?.installLocation === 'string') folders.add(m.installLocation);
+    const stamp = new Date(now).toISOString().replace(/[:.]/g, '-');
+    const build = path.join(dir, `plugins.seeding-${process.pid}-${stamp}`);
+    // Review w7394 (P2): the build folder is in the slot home, which its worker can write (on Windows it inherits the Low
+    // label), so the worker could swap it for a link while it fills. Checked before each copy, before it goes in and after.
+    const realDir = realOf(dir);
+    if (!realDir) return `plugins not seeded: ${dir} cannot be resolved`;
+    const own = (p: string, name: string) => !isLink(p) && realOf(p) === keyOf(path.join(realDir, name));
+    const swapped = (p: string) => `plugins not seeded: ${p} is no longer a folder of its own (a link?); the agent tools publish fills this home`;
+    try {
+      fs.mkdirSync(build);
+    } catch (e) {
+      // Something already stands at that name: never ours to remove.
+      return `plugins not seeded (${(e as Error).message}); the agent tools publish fills this home`;
+    }
+    try {
+      for (const f of folders) {
+        const rel = inside(from, f);
+        // A path outside the Medium folder's plugins is never copied (nor followed); the home then is not ready, and the
+        // publish fills it.
+        if (!rel) return `plugins not seeded: ${f} is outside ${from}`;
+        if (!own(build, path.basename(build))) return swapped(build);
+        fs.cpSync(f, path.join(build, rel), { recursive: true, verbatimSymlinks: true, errorOnExist: true, force: false });
+      }
+      fs.writeFileSync(path.join(build, 'installed_plugins.json'), JSON.stringify(movePaths(installed, from, toAbs), null, 2), { flag: 'wx' });
+      if (known) fs.writeFileSync(path.join(build, 'known_marketplaces.json'), JSON.stringify(movePaths(known, from, toAbs), null, 2), { flag: 'wx' });
+      if (!own(build, path.basename(build))) return swapped(build);
+      // `claude plugin install` also turns each plugin on in the home's settings.json (enabledPlugins, and the marketplace in
+      // extraKnownMarketplaces), which carrySettings never carries: without them the copied plugins load disabled
+      // (measured on LothDesktop, Claude Code `plugin list`). Only those entries, the Medium folder's values, before the
+      // plugins go in, so a home that reads ready has them on.
+      const settingsMoved = enablePlugins(dir, medium, Object.keys(installed.plugins ?? {}), Object.keys(known ?? {}), stamp);
+      let aside = '';
+      if (fs.existsSync(to) || isLink(to)) {
+        aside = `${to}.replaced-${stamp}`;
+        fs.renameSync(to, aside);
+      }
+      fs.renameSync(build, to);
+      if (!own(to, 'plugins')) {
+        // A link renamed in at the last moment: taken away (never what it leads to); the home is not ready.
+        if (isLink(to)) removeLink(to);
+        return swapped(to);
+      }
+      const notes = [settingsMoved, aside ? `what stood at plugins moved to ${path.basename(aside)}` : ''].filter(Boolean);
+      return `plugins seeded from ${medium}${notes.length ? ` (${notes.join('; ')})` : ''}`;
+    } finally {
+      // A link standing at the build's name is taken away, never followed.
+      if (isLink(build)) removeLink(build);
+      else fs.rmSync(build, { recursive: true, force: true, maxRetries: 3 });
+    }
+  } catch (e) {
+    return `plugins not seeded (${(e as Error).message}); the agent tools publish fills this home`;
+  }
 }
 
 /** installed_plugins.json's versions of each plugin, `name@marketplace` -> sorted versions; undefined when unreadable. */
@@ -243,7 +486,7 @@ export function startSlotHomes(env: Env, mode: 'off' | 'warn' | 'on', slots: str
   env[SLOT_HOME_VAR] = mode;
   const each = slots.map((s) => {
     try {
-      const made = ensureSlotHome(worker, s, env[LEGACY_VAR]);
+      const made = ensureSlotHome(worker, s, env[LEGACY_VAR], Date.now(), env[MEDIUM_VAR]);
       if (!made) return `${s} (not a folder name, stays shared)`;
       const did = made.did.length ? `; ${made.did.join(', ')}` : '';
       return `${s} ${slotHomeReady(made.dir, worker) ? 'ready' : 'waits on the agent tools publish for its plugins'}${did}`;
@@ -427,7 +670,7 @@ export function carrySettings(legacy: string, dir: string): string {
   } catch {
     // none, or not JSON: nothing to carry; the marker still goes, so a later one of the person's is not taken
     try {
-      fs.writeFileSync(marker, `${new Date().toISOString()} no legacy settings.json\n`);
+      fs.writeFileSync(marker, `${new Date().toISOString()} no legacy settings.json\n`, { flag: 'wx' });
     } catch {
       // read-only: tried again next start
     }
@@ -435,9 +678,12 @@ export function carrySettings(legacy: string, dir: string): string {
   }
   let dst: Record<string, unknown> = {};
   try {
-    dst = JSON.parse(fs.readFileSync(to, 'utf8').replace(/^﻿/, '')) as Record<string, unknown>;
-  } catch {
-    // none yet
+    dst = readOwnJson(to) ?? {};
+  } catch (e) {
+    // Review w7394 (P1): a link or a second hard link at a home's settings.json is never read nor written through (a
+    // worker's planted link to a fenced file would come back to it as a real file). No marker: tried again next start.
+    if (e instanceof NotOwnFile) return `not carried (${e.message})`;
+    // not JSON: replaced by what is carried, as before
   }
   const keys: string[] = [];
   for (const [k, v] of Object.entries(src)) {
@@ -450,8 +696,8 @@ export function carrySettings(legacy: string, dir: string): string {
     keys.push(k);
   }
   try {
-    if (keys.length) fs.writeFileSync(to, JSON.stringify(dst, null, 2) + '\n');
-    fs.writeFileSync(marker, `${new Date().toISOString()} carried from ${from}: ${keys.join(', ') || 'nothing new'}\n`);
+    if (keys.length) writeBeside(to, JSON.stringify(dst, null, 2) + '\n', String(Date.now()));
+    fs.writeFileSync(marker, `${new Date().toISOString()} carried from ${from}: ${keys.join(', ') || 'nothing new'}\n`, { flag: 'wx' });
   } catch (e) {
     return `not carried (${(e as Error).message})`;
   }

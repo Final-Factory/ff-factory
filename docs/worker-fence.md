@@ -1334,9 +1334,9 @@ should eventually be on for all workers"): the rollout ends with `on` for every 
   `server/transcriptLabels.ts`), which a junction does not undo. The agent host labels a slot agent's own conversation Low
   at the shared folder's own path (`ownFiles`), never through the junction, which the Low worker could swap. Proven by
   `server/transcriptLabels.test.ts` "Windows: a slot's own home" on the Windows CI.
-- **Made by** `ensureSlotHome`: at the daemon's start for every sandbox (`startSlotHomes`, one `slot Claude homes (<mode>):`
-  line naming each slot's state), and before each sandbox agent's launch (`server/launch.ts`), so a slot added later or a
-  link a worker broke is repaired. It carries `settings.json` once (as `carrySettings`: never `enabledPlugins`,
+- **Made by** `ensureSlotHome`: at the daemon's start for every sandbox and every light folder (`agentN`, w7392)
+  (`startSlotHomes`, one `slot Claude homes (<mode>):` line naming each slot's state), and before each sandbox or light
+  folder agent's launch (`server/launch.ts`), so a slot added later or a link a worker broke is repaired. It carries `settings.json` once (as `carrySettings`: never `enabledPlugins`,
   `extraKnownMarketplaces` or credential helpers) and relinks `projects`: a link that leads elsewhere (a junction left on
   a root that moved, or one a worker swapped) is removed without following it, an empty folder is removed, anything else
   is renamed to `projects.replaced-<time>`, never deleted.
@@ -1348,6 +1348,40 @@ should eventually be on for all workers"): the rollout ends with `on` for every 
   8.4 MB, the marketplace 13 MB, the directory cache 2.8 MB). Each home gets its own install, not a link to the shared
   `plugins`, because Claude Code writes there at run time (`known_marketplaces.json`, the directory cache), which a
   read-only link would refuse once enforced. A slot that fails is a WARNING, not a failed publish.
+- **Seeded at once (w7392).** A light folder (`agentN`, `machine/lightFolders.ts`, w5924) is made when a request needs one, so its
+  home is made at its first launch, after the last publish: BEAST's `agent1` home was made at 08:29Z with no plugins and
+  its agent started in the shared home (w7385). So `ensureSlotHome` (warn or on) seeds a home that is not ready
+  (`seedSlotPlugins`): it copies the plugins from the Medium agents' folder `claude-medium`, which only the publish writes
+  (from a fresh clone, no worker can write it) and which the publish keeps on the shared home's versions. It copies the
+  cache folders `installed_plugins.json` names and the marketplace checkout `known_marketplaces.json` names, moves their
+  paths into the slot's `plugins`, and turns those plugins on in the slot's `settings.json` (`enabledPlugins` and the
+  marketplace's `extraKnownMarketplaces` entry, as `claude plugin install` does; without them they load disabled, measured
+  with `claude plugin list`). It is built beside `plugins` and renamed in; what stood there goes to
+  `plugins.replaced-<time>`. About 21 MB and 0.6 s on LothDesktop (measured). Nothing is seeded when the Medium folder is
+  not on the shared home's versions, or names a path outside its `plugins`: the home then waits for the publish, and its
+  agent starts in the shared home, as before. On Windows the copies are new files in the slot home and inherit its Low
+  label (measured with icacls). Every later publish refreshes a seeded home like any other (`slotHomesIn`).
+- **Never through a worker's link (review w7394).** The worker can write its slot home, and the seed, carrySettings and the
+  publish run outside every fence. So a slot's `settings.json` is read only when it is a plain file with one name
+  (`readOwnJson`: opened with O_NOFOLLOW and non-blocking on macOS and Linux, checked on the open file); a link, a second
+  hard link, a folder or a pipe there is moved to `settings.json.replaced-<time>` by the seed and the publish, and makes
+  carrySettings say "not carried". Each write goes to a new name ('wx') and is renamed in, so a planted link is replaced,
+  never written through; the carried marker is written 'wx' too. The seed checks its build folder is still its own
+  before each copy, before it goes in and after (a link at its name is taken away, never followed or emptied; one
+  standing there already stays and nothing is seeded). The publish takes away a slot's `plugins` that is a link before
+  it installs. Left open: a swap in the moment between a check and the copy can still have Medium's plugin files copied
+  where the link leads (never over a file: `errorOnExist`); the seed then says not seeded.
+- **Never through a swapped slot folder (review w7400).** `ff-slots` is inside `claude/`, which every fence lets a worker
+  write, so a worker could rename its slot folder and put a link to a folder outside the fence (the person's `~/.claude`)
+  in its place after `ensureSlotHome`'s in-place check; every write after it (the carried settings, the `projects` link,
+  the seed) would land there, with plugin paths back into the worker's folder. So those writes run in a child process
+  whose working folder is the home (`inSlotHome`, `server/slotHomeChild.ts`, `fillSlotHome`), only when the home needs
+  one of them (about 0.1 s). It first checks that `.` really is `<real claude>/ff-slots/<slot>` and refuses otherwise, then
+  names every file relative to `.`. On macOS and Linux a working folder is the folder itself, wherever it is moved; on
+  Windows a process's working folder and every folder above it cannot be renamed while it runs (measured on LothDesktop,
+  ReFS, Node 24: EBUSY for the folder, EPERM for `ff-slots`). Never a chdir of the daemon or agent host itself: their
+  threads spawn programs, which would start in the worker's folder. Left open, from w5616: the agent tools publish runs
+  `claude plugin install` into a slot home for minutes after its own in-place check (handed up as its own request).
 - **Who moves.** `agentClaudeEnv` starts a sandbox agent in its slot's home only with `on` and `slotHomeReady`: its plugins
   installed, every plugin on the shared home's version, and `projects` leading to the shared one. Otherwise the agent
   starts in the shared home, as before. Medium agents stay in `claude-medium`; the daemon and the usage probe are
@@ -1366,7 +1400,8 @@ should eventually be on for all workers"): the rollout ends with `on` for every 
   once the warn lines and the homes' plugins were read, by a daemon update and never a restart of LothDesktop itself;
   then warn and `on` on every other machine, macOS, Linux and Windows alike, until every worker runs `on`. The enforce change (each slot's
   fence closed to the other slots' homes) is a separate PR with an unattended recovery and lothsahn's go.
-- **Way back.** `slot_claude_home off` and a daemon restart: new agents start in the shared home. The slot homes stay on
+- **Way back.** `slot_claude_home off` and a daemon restart: new agents start in the shared home, and no home is made
+  or seeded (`server/w7392SlotSeed.test.ts` "off (the way back"). The slot homes stay on
   disk (about 25 MB each) and their transcripts were never in them.
 
 ## A worker's own home and configs (w7343, every OS)

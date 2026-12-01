@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { slotClaudeDir, slotHomeInPlace, TOOLS_MEDIUM_CHILD } from './claudeHome.ts';
+import { moveAsideNotOwnSettings, slotClaudeDir, slotHomeInPlace, TOOLS_MEDIUM_CHILD } from './claudeHome.ts';
+import { isLink, removeLink } from './fsLink.ts';
 import { FIXED_GIT_CONFIG, HOOKS, SCANNED_KEYS, parseScan, scannedOverrides, withConfigFirst } from './safeGit.ts';
 
 /**
@@ -382,6 +383,16 @@ export async function publishAgentTools(root: string, d: PublishDeps, o: { claud
         d.say(`WARNING: slot ${slot}'s Claude Code home ${dir} is not a folder of its own (a link?); left as it is, and its agents start in the shared home (w5616).`);
         continue;
       }
+      // Review w7394 (P2): the same for what the install writes in it: a plugins link would have it install where the link
+      // leads, and a settings.json link or second hard link would have Claude Code read a fenced file and write it back
+      // here. The link is taken away (never what it leads to), the settings name moved aside; the install makes both anew.
+      const plugins = path.join(dir, 'plugins');
+      if (isLink(plugins)) {
+        removeLink(plugins);
+        d.say(`slot ${slot}'s ${plugins} was a link: taken away (what it led to is untouched), and the plugins are installed anew (w7394).`);
+      }
+      const settingsMoved = moveAsideNotOwnSettings(dir, new Date().toISOString().replace(/[:.]/g, '-'));
+      if (settingsMoved) d.say(`slot ${slot}'s settings.json: ${settingsMoved} (w7394).`);
       const label = ` (slot ${slot}, ${dir})`;
       d.say(`${LINE.before.replace(/:$/, label + ':')} ${formatVersions(installedVersions(readJson(path.join(dir, 'plugins', 'installed_plugins.json'))))}`);
       const s = await registerInto(root, d, { ...x, env: { ...env, CLAUDE_CONFIG_DIR: dir }, claudeDir: dir, label });
