@@ -12,6 +12,23 @@ import { ensureWorkerHome, linkUnityLicenses, unityLicenseDirParts } from './wor
  * (exit 198). With the person's UnityEntitlementLicense.xml linked into the worker home it licensed (exit 0), and the
  * person's file kept its inode and mtime.
  */
+/** w7441 follow-up (w7448 on LothDesktop): Windows makes a symlink only with Developer Mode or admin (EPERM otherwise).
+ * The product links nothing on Windows (unityLicenseDirParts('win32') is undefined); the cases that make links here
+ * run only where this process may make one. */
+function canSymlink(): boolean {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'w7441-probe-'));
+  try {
+    fs.writeFileSync(path.join(dir, 'a'), '');
+    fs.symlinkSync(path.join(dir, 'a'), path.join(dir, 'b'));
+    return true;
+  } catch {
+    return false;
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+const noLinks = !canSymlink() && 'no symlinks here (Windows without Developer Mode or admin)';
+
 function tree(t: { after: (f: () => void) => void }) {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'w7441-')));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -36,7 +53,7 @@ test('w7441: where the licenses are: macOS ~/Library/Unity/licenses, Linux ~/.co
 });
 
 for (const platform of ['darwin', 'linux'] as const) {
-  test(`w7441: ensureWorkerHome links the person's Unity license into a fresh worker home (${platform}), and repeats safely`, (t) => {
+  test(`w7441: ensureWorkerHome links the person's Unity license into a fresh worker home (${platform}), and repeats safely`, { skip: noLinks }, (t) => {
     const { root, person } = tree(t);
     const lic = personLicense(person, platform);
     const before = fs.statSync(lic);
@@ -53,7 +70,7 @@ for (const platform of ['darwin', 'linux'] as const) {
   });
 }
 
-test('w7441: a stale link or a file a worker\'s Unity left is replaced; a folder is left alone; nothing to link, nothing made', (t) => {
+test('w7441: a stale link or a file a worker\'s Unity left is replaced; a folder is left alone; nothing to link, nothing made', { skip: noLinks }, (t) => {
   const { root, person } = tree(t);
   const home = path.join(root, 'home', 'workers', 'slot2');
   fs.mkdirSync(home, { recursive: true });
@@ -74,7 +91,7 @@ test('w7441: a stale link or a file a worker\'s Unity left is replaced; a folder
   assert.equal(linkUnityLicenses(root, home, person, 'win32').length, 0, 'Windows: nothing');
 });
 
-test('w7441: a licenses folder in the worker home that is a link stops it; ensureWorkerHome still makes the home and warns', (t) => {
+test('w7441: a licenses folder in the worker home that is a link stops it; ensureWorkerHome still makes the home and warns', { skip: noLinks }, (t) => {
   const { root, person } = tree(t);
   personLicense(person, 'darwin');
   const home = path.join(root, 'home', 'workers', 'slot3');
