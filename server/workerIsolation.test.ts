@@ -1,0 +1,177 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { ensureWorkerHome, gitconfigText, isolationEnv, isolationParts, isolationSetting, orderedPath, workerHomeDir, type WorkerHome } from './workerIsolation.ts';
+
+// w7343: each sandbox worker's own home and configs (r411), on every OS.
+
+test('the setting: off, or the parts in a fixed order; anything else is not a setting', () => {
+  assert.equal(isolationSetting('off'), 'off');
+  assert.equal(isolationSetting('path,configs'), 'configs,path');
+  assert.equal(isolationSetting(' home , configs '), 'configs,home');
+  assert.equal(isolationSetting('configs,configs'), 'configs');
+  assert.equal(isolationSetting('configs,homes'), undefined);
+  assert.equal(isolationSetting(''), undefined);
+  assert.equal(isolationSetting(undefined), undefined);
+  assert.deepEqual([...isolationParts('home,path')].sort(), ['home', 'path']);
+  assert.equal(isolationParts('off').size, 0);
+  assert.equal(isolationParts('bogus').size, 0);
+  assert.equal(isolationParts(undefined).size, 0);
+});
+
+test('a worker home sits under <root>/home/workers; an id that cannot name a folder has none', () => {
+  assert.equal(workerHomeDir('/w', 'slot1'), path.join('/w', 'home', 'workers', 'slot1'));
+  assert.equal(workerHomeDir('/w', 'agent5'), path.join('/w', 'home', 'workers', 'agent5'));
+  for (const bad of ['', '..', '../x', 'a/b', 'a\\b', 'con', 'NUL', 'com1', '-x', 'x'.repeat(65)]) assert.equal(workerHomeDir('/w', bad), undefined, bad);
+});
+
+test('the gitconfig: the identity when there is one, safe.directory under the root, the LFS filters', () => {
+  const t = gitconfigText({ identity: { name: 'Final Factory', email: '481770+bryding@users.noreply.github.com' }, root: 'V:\\ffw\\' });
+  assert.match(t, /\[user\]\n\tname = "Final Factory"\n\temail = "481770\+bryding@users\.noreply\.github\.com"\n/);
+  assert.match(t, /\[safe\]\n\tdirectory = "V:\/ffw\/\*"\n/);
+  assert.match(t, /\[filter "lfs"\]\n\tclean = git-lfs clean -- %f\n\tsmudge = git-lfs smudge -- %f\n\tprocess = git-lfs filter-process\n\trequired = true\n/);
+  assert.doesNotMatch(gitconfigText({ root: '/home/ff/ffw' }), /\[user\]/);
+  // a quote or a line break in a value cannot start a new key
+  const odd = gitconfigText({ identity: { name: 'a"b\n[core]', email: 'e@x' }, root: '/r' });
+  assert.match(odd, /\tname = "a\\"b \[core\]"\n/);
+});
+
+test('ensureWorkerHome makes the home, its gh folder, the gitconfig and an empty .npmrc, and repeats safely', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'w7343-'));
+  try {
+    const h = ensureWorkerHome(root, 'slot1', { name: 'Final Factory', email: 'f@x' });
+    assert.equal(h.dir, path.join(root, 'home', 'workers', 'slot1'));
+    assert.ok(fs.statSync(h.ghDir).isDirectory());
+    assert.equal(fs.readFileSync(h.gitconfig, 'utf8'), gitconfigText({ identity: { name: 'Final Factory', email: 'f@x' }, root }));
+    assert.equal(fs.readFileSync(h.npmrc, 'utf8'), '');
+    // a worker's own .npmrc edits stay; the gitconfig is made again from what the portal says
+    fs.writeFileSync(h.npmrc, 'fund=false\n');
+    fs.writeFileSync(h.gitconfig, '[user]\n\tname = someone else\n');
+    const again = ensureWorkerHome(root, 'slot1');
+    assert.deepEqual(again, h);
+    assert.equal(fs.readFileSync(h.npmrc, 'utf8'), 'fund=false\n');
+    assert.equal(fs.readFileSync(h.gitconfig, 'utf8'), gitconfigText({ root }));
+    // a folder where the gitconfig goes is left as it is, and the launch keeps today's environment
+    fs.rmSync(h.gitconfig);
+    fs.mkdirSync(h.gitconfig);
+    assert.throws(() => ensureWorkerHome(root, 'slot1'), /is a folder/);
+    assert.throws(() => ensureWorkerHome(root, '../x'), /cannot name a folder/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('ensureWorkerHome never follows a link where the home or its gitconfig should be', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'w7343-'));
+  const elsewhere = fs.mkdtempSync(path.join(os.tmpdir(), 'w7343-out-'));
+  try {
+    fs.mkdirSync(path.join(root, 'home', 'workers'), { recursive: true });
+    try {
+      fs.symlinkSync(elsewhere, path.join(root, 'home', 'workers', 'slot2'), 'junction');
+    } catch {
+      t.skip('no links on this machine');
+      return;
+    }
+    assert.throws(() => ensureWorkerHome(root, 'slot2'), /not a folder of its own/);
+    assert.deepEqual(fs.readdirSync(elsewhere), []);
+    const h = ensureWorkerHome(root, 'slot3');
+    const target = path.join(elsewhere, 'victim');
+    fs.writeFileSync(target, 'keep');
+    fs.rmSync(h.gitconfig);
+    try {
+      fs.symlinkSync(target, h.gitconfig, 'file');
+    } catch {
+      return; // file links need a privilege on Windows: the folder case above is the one a worker can make there
+    }
+    ensureWorkerHome(root, 'slot3');
+    assert.equal(fs.readFileSync(target, 'utf8'), 'keep');
+    assert.equal(fs.lstatSync(h.gitconfig).isSymbolicLink(), false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(elsewhere, { recursive: true, force: true });
+  }
+});
+
+test('PATH: the person\'s home entries move to the end, once each; nothing is dropped', () => {
+  const win = 'C:\\Users\\loth\\AppData\\Local\\Microsoft\\WindowsApps;V:\\ffw\\tools\\node;C:\\Windows\\system32;c:\\users\\loth\\.local\\bin\\;V:\\ffw\\tools\\node\\;C:\\Users\\loth\\AppData\\Roaming\\npm';
+  assert.equal(
+    orderedPath(win, 'C:\\Users\\loth', 'V:\\ffw', 'win32'),
+    'V:\\ffw\\tools\\node;C:\\Windows\\system32;C:\\Users\\loth\\AppData\\Local\\Microsoft\\WindowsApps;c:\\users\\loth\\.local\\bin\\;C:\\Users\\loth\\AppData\\Roaming\\npm',
+  );
+  // a worker root inside the person's home (macOS, Linux) stays in front
+  assert.equal(
+    orderedPath('/Users/ben/.cargo/bin:/Users/ben/ffw/tools/node/bin:/opt/homebrew/bin:/usr/bin::/usr/bin/', '/Users/ben', '/Users/ben/ffw', 'darwin'),
+    '/Users/ben/ffw/tools/node/bin:/opt/homebrew/bin:/usr/bin:/Users/ben/.cargo/bin',
+  );
+  // a prefix that is not a folder boundary is not inside it
+  assert.equal(orderedPath('/home/ff2/bin:/usr/bin', '/home/ff', '/home/ff/ffw', 'linux'), '/home/ff2/bin:/usr/bin');
+});
+
+const HOME_WIN: WorkerHome = { dir: 'V:\\ffw\\home\\workers\\slot1', gitconfig: 'V:\\ffw\\home\\workers\\slot1\\.gitconfig', npmrc: 'V:\\ffw\\home\\workers\\slot1\\.npmrc', ghDir: 'V:\\ffw\\home\\workers\\slot1\\.config\\gh' };
+const HOME_MAC: WorkerHome = { dir: '/Users/ben/ffw/home/workers/slot1', gitconfig: '/Users/ben/ffw/home/workers/slot1/.gitconfig', npmrc: '/Users/ben/ffw/home/workers/slot1/.npmrc', ghDir: '/Users/ben/ffw/home/workers/slot1/.config/gh' };
+
+test('configs on Windows: the gitconfig, npm, gh, the system temp, git\'s ceiling and no MSVC telemetry; HOME stays', () => {
+  const env = { TMP: 'V:\\ffw\\tmp\\ffa-1', TEMP: 'V:\\ffw\\tmp\\ffa-1', TMPDIR: 'V:/ffw/tmp/ffa-1', CLAUDE_CONFIG_DIR: 'V:\\ffw\\claude', Path: 'C:\\Users\\loth\\x;C:\\Windows' };
+  const out = isolationEnv({ parts: isolationParts('configs'), env, root: 'V:\\ffw', home: HOME_WIN, identity: true, personHome: 'C:\\Users\\loth', platform: 'win32' });
+  assert.deepEqual(out, {
+    FF_SYSTEM_TMPDIR: 'V:/ffw/tmp/ffa-1',
+    GIT_CEILING_DIRECTORIES: 'V:\\ffw',
+    VSCMD_SKIP_SENDTELEMETRY: '1',
+    GIT_CONFIG_GLOBAL: HOME_WIN.gitconfig,
+    NPM_CONFIG_USERCONFIG: HOME_WIN.npmrc,
+    GH_CONFIG_DIR: HOME_WIN.ghDir,
+  });
+  // no identity: git keeps the person's global config (its commits would have no author otherwise); a gh login folder stays
+  const kept = isolationEnv({ parts: isolationParts('configs'), env: { ...env, GH_CONFIG_DIR: 'V:\\ffw\\gh-login', GIT_CEILING_DIRECTORIES: 'D:\\x' }, root: 'V:\\ffw', home: HOME_WIN, identity: false, personHome: 'C:\\Users\\loth', platform: 'win32' });
+  assert.equal(kept.GIT_CONFIG_GLOBAL, undefined);
+  assert.equal(kept.GH_CONFIG_DIR, undefined);
+  assert.equal(kept.GIT_CEILING_DIRECTORIES, 'D:\\x;V:\\ffw');
+  // no home could be made: only what needs no folder
+  assert.deepEqual(Object.keys(isolationEnv({ parts: isolationParts('configs'), env, root: 'V:\\ffw', identity: true, personHome: 'C:\\Users\\loth', platform: 'win32' })).sort(), ['FF_SYSTEM_TMPDIR', 'GIT_CEILING_DIRECTORIES', 'VSCMD_SKIP_SENDTELEMETRY']);
+});
+
+test('home on Windows: HOME, USERPROFILE, HOMEDRIVE and HOMEPATH, and configs with it; rustup stays where it is', () => {
+  const env = { TEMP: 'V:\\ffw\\tmp\\ffa-1', CLAUDE_CONFIG_DIR: 'V:\\ffw\\claude' };
+  const out = isolationEnv({ parts: isolationParts('home'), env, root: 'V:\\ffw', home: HOME_WIN, identity: true, personHome: 'C:\\Users\\loth', platform: 'win32', exists: (p) => p === 'C:\\Users\\loth\\.rustup' || p === 'C:\\Users\\loth\\.pyenv' });
+  assert.equal(out.HOME, HOME_WIN.dir);
+  assert.equal(out.USERPROFILE, HOME_WIN.dir);
+  assert.equal(out.HOMEDRIVE, 'V:');
+  assert.equal(out.HOMEPATH, '\\ffw\\home\\workers\\slot1');
+  assert.equal(out.RUSTUP_HOME, 'C:\\Users\\loth\\.rustup');
+  assert.equal(out.PYENV_ROOT, undefined, 'pyenv is pinned on macOS and Linux only');
+  assert.equal(out.GIT_CONFIG_GLOBAL, HOME_WIN.gitconfig);
+  assert.equal(out.FF_SYSTEM_TMPDIR, 'V:\\ffw\\tmp\\ffa-1');
+});
+
+test('home on macOS and Linux: HOME only, the tool homes that exist pinned, one already set kept', () => {
+  const env = { TMPDIR: '/Users/ben/ffw/tmp/ffa-1/', CLAUDE_CONFIG_DIR: '/Users/ben/ffw/claude', NVM_DIR: '/opt/nvm' };
+  const have = new Set(['/Users/ben/.rustup', '/Users/ben/.pyenv', '/Users/ben/.nvm', '/Users/ben/.local/share/uv/python']);
+  const out = isolationEnv({ parts: isolationParts('home'), env, root: '/Users/ben/ffw', home: HOME_MAC, identity: true, personHome: '/Users/ben', platform: 'darwin', exists: (p) => have.has(p) });
+  assert.equal(out.HOME, HOME_MAC.dir);
+  assert.equal(out.USERPROFILE, undefined);
+  assert.equal(out.VSCMD_SKIP_SENDTELEMETRY, undefined);
+  assert.equal(out.RUSTUP_HOME, '/Users/ben/.rustup');
+  assert.equal(out.PYENV_ROOT, '/Users/ben/.pyenv');
+  assert.equal(out.NVM_DIR, undefined, 'already set: left to the environment');
+  assert.equal(out.UV_PYTHON_INSTALL_DIR, '/Users/ben/.local/share/uv/python');
+  assert.equal(out.GIT_CEILING_DIRECTORIES, '/Users/ben/ffw');
+  const linux = isolationEnv({ parts: isolationParts('home'), env: { CLAUDE_CONFIG_DIR: '/home/ff/ffw/claude' }, root: '/home/ff/ffw', home: { ...HOME_MAC, dir: '/home/ff/ffw/home/workers/slot1' }, identity: false, personHome: '/home/ff', platform: 'linux', exists: () => false });
+  assert.equal(linux.HOME, '/home/ff/ffw/home/workers/slot1');
+  assert.equal(linux.RUSTUP_HOME, undefined);
+});
+
+test('home keeps HOME where Claude Code would read its plugins and login from it (no CLAUDE_CONFIG_DIR)', () => {
+  const out = isolationEnv({ parts: isolationParts('home'), env: { TEMP: 'V:\\t' }, root: 'V:\\ffw', home: HOME_WIN, identity: true, personHome: 'C:\\Users\\loth', platform: 'win32' });
+  assert.equal(out.HOME, undefined);
+  assert.equal(out.USERPROFILE, undefined);
+  assert.equal(out.GIT_CONFIG_GLOBAL, HOME_WIN.gitconfig, 'the configs still move');
+});
+
+test('path: every spelling of PATH is reordered; off sets nothing', () => {
+  const env = { Path: 'C:\\Users\\loth\\bin;C:\\Windows', PATH: 'C:\\Users\\loth\\bin;V:\\ffw\\tools\\git', CLAUDE_CONFIG_DIR: 'V:\\ffw\\claude' };
+  const out = isolationEnv({ parts: isolationParts('path'), env, root: 'V:\\ffw', identity: true, personHome: 'C:\\Users\\loth', platform: 'win32' });
+  assert.deepEqual(out, { Path: 'C:\\Windows;C:\\Users\\loth\\bin', PATH: 'V:\\ffw\\tools\\git;C:\\Users\\loth\\bin' });
+  assert.deepEqual(isolationEnv({ parts: isolationParts('off'), env, root: 'V:\\ffw', home: HOME_WIN, identity: true, personHome: 'C:\\Users\\loth', platform: 'win32' }), {});
+});

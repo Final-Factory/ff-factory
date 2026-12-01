@@ -18,6 +18,7 @@
 // The machine credential (the `ffm_<id>_…` token the portal issued for this machine) is read from stdin, kept only in
 // <root>/secrets/machine-token (owner-only) and never printed or put on a command line.
 
+import { isolationSetting } from '../../server/workerIsolation.ts';
 import { carrySettings, mediumClaudeDir, movesClaudeHome, SLOT_HOMES_CHILD, slotHomeMode, slotHomesIn, workerClaudeDir } from '../../server/claudeHome.ts';
 import { spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -2455,6 +2456,8 @@ export interface UpdateFlags {
   runnerEnvHeal?: 'off' | 'warn' | 'enforce';
   /** w6378: daemon.json liveRunGuard: warn (the default) logs a WARNING when a sandbox trim, release or delete would hit a sandbox where a run of its worker still lives; off looks at nothing (the way back). Unset carries daemon.json's. */
   liveRunGuard?: 'off' | 'warn';
+  /** w7343: daemon.json workerIsolation (server/workerIsolation.ts): off, or a comma list of configs, home and path. */
+  workerIsolation?: string;
   /** w6599: daemon.json readLog: warn (the default) logs what workers open outside the work folder, Windows only; off stops it (machine/readLog.ts). */
   readLog?: 'off' | 'warn';
   /** w6412: daemon.json editorGitPackages: how a sandbox editor gets a git package its Packages/manifest.json names that Library/PackageCache lacks (machine/gitPackages.ts). warn (the default) only names the missing packages in the start note, unity status and the Package Manager dialog notice; on also fetches each into a mirror under <root>/cache-medium/git-packages with the daemon's own git and credential, and gives a Windows Low-integrity editor the workers' Git on PATH and a url.insteadOf to that mirror, so its Package Manager fetches without a credential; off looks at nothing (the way back). Takes effect at the editor's next start. Unset carries daemon.json's. */
@@ -2685,6 +2688,14 @@ export function liveRunGuardFlag(v: string | undefined): 'off' | 'warn' | undefi
   return v;
 }
 
+/** `--worker-isolation off|<parts>` (w7343): off or a comma list of configs, home and path; anything else is refused. Exported for tests. */
+export function workerIsolationFlag(v: string | undefined): string | undefined {
+  if (v === undefined) return undefined;
+  const s = isolationSetting(v);
+  if (!s || !/^[a-z]+(?:,[a-z]+)*$/.test(v)) throw new Error(`--worker-isolation is off or a comma list of configs, home and path, not "${v}"`);
+  return s;
+}
+
 /** `--read-log off|warn` (w6599): anything else is refused, never guessed at. Exported for tests. */
 export function readLogFlag(v: string | undefined): 'off' | 'warn' | undefined {
   if (v === undefined) return undefined;
@@ -2701,6 +2712,10 @@ export function editorGitPackagesFlag(v: string | undefined): 'off' | 'warn' | '
 /** daemon.json with editorGitPackages set (w6412); every platform. Exported for tests. */
 export function applyEditorGitPackages(config: Record<string, unknown>, setting: 'off' | 'warn' | 'on' | undefined): Record<string, unknown> {
   return setting ? { ...config, editorGitPackages: setting } : config;
+}
+/** daemon.json with workerIsolation set (w7343); every platform. Exported for tests. */
+export function applyWorkerIsolation(config: Record<string, unknown>, setting: string | undefined): Record<string, unknown> {
+  return setting ? { ...config, workerIsolation: setting } : config;
 }
 /** daemon.json with liveRunGuard set (w6378); every platform. Exported for tests. */
 export function applyLiveRunGuard(config: Record<string, unknown>, setting: 'off' | 'warn' | undefined): Record<string, unknown> {
@@ -2839,7 +2854,7 @@ export function planUpdate(root: string, m: Manifest, config: Record<string, unk
     ...(f.devDriveMaxGB !== undefined ? { devDriveMaxGB: f.devDriveMaxGB } : {}),
     ...(f.devDriveSkip ? { devDriveSkip: f.devDriveSkip } : {}),
     ...(f.moveToDevDrive ? { moveToDevDrive: true, devDrive: 'on' as const } : {}),
-    carry: { ...applyRunnerEnvHeal(applyHelperHeal(applySlotClaudeHome(applySlotFence(applyReadLog(applyEditorGitPackages(applyLiveRunGuard(applyLongRuns(applyHostRestage(applySharedLock(applyRunnerPriority(applyWinCiFirst(applyToolsDiskLock(applyDaemonTmpdirSetting(applyMediumAgentFolders(applyPathFence(applyEditorTmpdir(applyUpdateLock(applyStoreLock(applyTranscriptLock(applyWorkerCaps(applyWorkerFence(config, f.workerFence, platform), f.workerCaps), f.transcriptLock, platform), f.storeLock), f.updateLock), f.editorTmpdir, platform), f.pathFence, platform), f.mediumAgentFolders), f.daemonTmpdir), f.toolsDiskLock, platform), f.winCiFirst, platform), f.runnerPriority, platform), f.sharedLock), f.hostRestage), f.longRuns), f.liveRunGuard), f.editorGitPackages), f.readLog), f.slotFence), f.slotClaudeHome), f.helperHeal), f.runnerEnvHeal), sandboxes: { ...pool, maxSandboxes, maxAgentsPerSandbox, maxUnity } },
+    carry: { ...applyWorkerIsolation(applyRunnerEnvHeal(applyHelperHeal(applySlotClaudeHome(applySlotFence(applyReadLog(applyEditorGitPackages(applyLiveRunGuard(applyLongRuns(applyHostRestage(applySharedLock(applyRunnerPriority(applyWinCiFirst(applyToolsDiskLock(applyDaemonTmpdirSetting(applyMediumAgentFolders(applyPathFence(applyEditorTmpdir(applyUpdateLock(applyStoreLock(applyTranscriptLock(applyWorkerCaps(applyWorkerFence(config, f.workerFence, platform), f.workerCaps), f.transcriptLock, platform), f.storeLock), f.updateLock), f.editorTmpdir, platform), f.pathFence, platform), f.mediumAgentFolders), f.daemonTmpdir), f.toolsDiskLock, platform), f.winCiFirst, platform), f.runnerPriority, platform), f.sharedLock), f.hostRestage), f.longRuns), f.liveRunGuard), f.editorGitPackages), f.readLog), f.slotFence), f.slotClaudeHome), f.helperHeal), f.runnerEnvHeal), f.workerIsolation), sandboxes: { ...pool, maxSandboxes, maxAgentsPerSandbox, maxUnity } },
     // A test install stays one through its updates (w1596), by root.json's marker (w7042): a `leftovers: false` the machine
     // config file put in daemon.json is that machine's choice, carried as it is, and turns no clean-up off.
     ...(testInstall ? { noCleanup: true } : {}),
@@ -3273,6 +3288,7 @@ async function updateLocked(root: string, f: UpdateFlags, mayHeal: boolean): Pro
   if (f.longRuns) say(`long runs: ${f.longRuns}`);
   if (f.runnerEnvHeal) say(`runner env heal: ${f.runnerEnvHeal}`);
   if (f.liveRunGuard) say(`live-run guard: ${f.liveRunGuard}`);
+  if (f.workerIsolation) say(`worker isolation: ${f.workerIsolation}`);
   if (f.readLog) say(`read log: ${f.readLog}`);
   if (f.editorGitPackages) say(`editor git packages: ${f.editorGitPackages}`);
   if (f.slotFence) say(`slot fence: ${f.slotFence}`);
@@ -4418,6 +4434,9 @@ const USAGE = `node scripts/worker/worker.ts <install|update|reinstall|uninstall
             [--live-run-guard off|warn] (w6378, every OS: warn, the default, logs a WARNING when a sandbox trim, release or delete would hit
              a sandbox where a run of its worker still lives; off looks at nothing, the way back; daemon.json liveRunGuard;
              default: as daemon.json has it, warn if it has none)
+            [--worker-isolation off|configs,home,path] (w7343, every OS: each sandbox worker's own gitconfig, gh, npm and temp
+             (configs), its own HOME and USERPROFILE (home), the profile's PATH entries last (path); off, the default, the way back;
+             daemon.json workerIsolation; default: as daemon.json has it)
             [--read-log off|warn] (w6599, Windows and macOS (w7024): warn, the default, logs what workers open outside the work folder and not on its
              allowlist, refusing nothing; off runs no ETW session or Endpoint Security client, the way back; daemon.json readLog;
              default: as daemon.json has it, warn if it has none)
@@ -4594,6 +4613,7 @@ export async function main(argv = process.argv.slice(2)) {
     const longRuns = flags.has('long-runs') ? longRunsFlag('') : longRunsFlag(opts['long-runs']);
     const runnerEnvHeal = flags.has('runner-env-heal') ? runnerEnvHealFlag('') : runnerEnvHealFlag(opts['runner-env-heal']);
     const liveRunGuard = flags.has('live-run-guard') ? liveRunGuardFlag('') : liveRunGuardFlag(opts['live-run-guard']);
+    const workerIsolation = flags.has('worker-isolation') ? workerIsolationFlag('') : workerIsolationFlag(opts['worker-isolation']);
     const readLog = flags.has('read-log') ? readLogFlag('') : readLogFlag(opts['read-log']);
     const editorGitPackages = flags.has('editor-git-packages') ? editorGitPackagesFlag('') : editorGitPackagesFlag(opts['editor-git-packages']);
     const slotFence = flags.has('slot-fence') ? slotFenceFlag('') : slotFenceFlag(opts['slot-fence']);
@@ -4629,6 +4649,7 @@ export async function main(argv = process.argv.slice(2)) {
       ...(longRuns ? { longRuns } : {}),
       ...(runnerEnvHeal ? { runnerEnvHeal } : {}),
       ...(liveRunGuard ? { liveRunGuard } : {}),
+      ...(workerIsolation ? { workerIsolation } : {}),
       ...(readLog ? { readLog } : {}),
       ...(editorGitPackages ? { editorGitPackages } : {}),
       ...(slotFence ? { slotFence } : {}),

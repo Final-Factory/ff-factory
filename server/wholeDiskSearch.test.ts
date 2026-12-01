@@ -165,3 +165,33 @@ test('pluginEnv names the ff-agents plugin Claude Code installed, else FF Factor
   // An installPath whose folder is gone, and no checkout: nothing.
   assert.deepEqual(pluginEnv({ env: {}, home, root: '/w', readFile: read, exists: () => false }), {});
 });
+
+test('w7343: a Grep or Glob into any home folder\'s application data is refused; the game\'s data and Unity\'s logs pass', () => {
+  const no = (tool: string, args: Record<string, unknown>, ctx: WholeDiskContext) => assert.match(checkSearchTool(tool, args, ctx) ?? '', /^Refused: .*application data/, JSON.stringify(args));
+  const ok = (tool: string, args: Record<string, unknown>, ctx: WholeDiskContext) => assert.equal(checkSearchTool(tool, args, ctx), undefined, JSON.stringify(args));
+  // Windows: the person's AppData, another user's, every spelling.
+  no('Grep', { pattern: 'token', path: String.raw`C:\Users\loth\AppData\Roaming` }, WIN);
+  no('Grep', { pattern: 'token', path: 'c:/users/rydin/appdata' }, WIN);
+  no('Glob', { pattern: 'C:/Users/loth/AppData/Local/**/*.json' }, WIN);
+  no('Glob', { pattern: '**/*.json', path: String.raw`C:\Users\loth\AppData\Local\Microsoft` }, WIN);
+  no('Grep', { pattern: 'x' }, { ...WIN, cwd: String.raw`C:\Users\loth\AppData\Roaming\npm` });
+  ok('Grep', { pattern: 'x', path: String.raw`C:\Users\loth\AppData\LocalLow\Never Games\Final Factory` }, WIN);
+  ok('Grep', { pattern: 'x', path: String.raw`C:\Users\loth\AppData\Local\Unity\Editor` }, WIN);
+  ok('Grep', { pattern: 'x', path: String.raw`C:\Users\loth\Documents` }, WIN);
+  ok('Grep', { pattern: 'x' }, WIN);
+  // macOS: Library, .config, .local, .cache, any user.
+  no('Grep', { pattern: 'x', path: '/Users/ben/Library/Application Support/Code' }, MAC);
+  no('Glob', { pattern: '/Users/loth/.config/**/hosts.yml' }, MAC);
+  no('Grep', { pattern: 'x', path: '/Users/ben/.cache' }, MAC);
+  ok('Grep', { pattern: 'x', path: '/Users/ben/Library/Logs/Unity' }, MAC);
+  ok('Grep', { pattern: 'x', path: '/Users/ben/Library/Application Support/Never Games/Final Factory' }, MAC);
+  ok('Grep', { pattern: 'x', path: '/Users/ben/ffw/home/workers/slot1/.config/gh' }, MAC);
+  // Linux: .config, .local, .cache; the game's unity3d folder passes.
+  no('Grep', { pattern: 'x', path: '/home/ff/.local/share' }, LINUX);
+  no('Glob', { pattern: '**/*', path: '/home/ff/.config' }, LINUX);
+  ok('Grep', { pattern: 'x', path: '/home/ff/.config/unity3d/Never Games' }, LINUX);
+  // A folder the guard allows (the temp folder) passes even where it sits in a profile.
+  ok('Grep', { pattern: 'x', path: '/home/ff/.cache/ffa-1/logs' }, { ...LINUX, allow: ['/home/ff/.cache/ffa-1'] });
+  ok('Grep', { pattern: 'x', path: String.raw`C:\Users\loth\AppData\Local\Temp\ffa-2` }, { ...WIN, allow: [String.raw`C:\Users\loth\AppData\Local\Temp\ffa-2`] });
+  no('Grep', { pattern: 'x', path: String.raw`C:\Users\loth\AppData\Local\Temp\ffa-23` }, { ...WIN, allow: [String.raw`C:\Users\loth\AppData\Local\Temp\ffa-2`] });
+});

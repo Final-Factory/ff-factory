@@ -144,6 +144,10 @@ export interface PlaceMove {
   opsRunner(root: string): boolean;
   /** A restart of the folder by runner env (machine/runnerEnv.ts) is under way: it would start the old folder again. */
   restarting(root: string): boolean;
+  /** Whether the runner runs as a Windows service (its .service file); unset: read on disk. Tests stub it (w7343: they named a real profile folder). */
+  service?(root: string): boolean;
+  /** The work folder its .runner names; unset: read on disk. */
+  workFolder?(root: string): string | undefined;
   readState(): PlaceState | undefined;
   writeState(s: PlaceState): void;
   now(): number;
@@ -335,7 +339,7 @@ export class RunnerPlace {
     const later = this.retryAt.get(norm(r.root).toLowerCase());
     if (later !== undefined && mv.now() < later) return false;
     if (mv.opsRunner(r.root)) return this.skip(r, 'ops', 'an operations runner: not moved');
-    if (p === 'win32' && fs.existsSync(path.join(r.root, '.service'))) return this.skip(r, 'service', 'runs as a Windows service: not moved by this');
+    if (p === 'win32' && (mv.service ? mv.service(r.root) : fs.existsSync(path.join(r.root, '.service')))) return this.skip(r, 'service', 'runs as a Windows service: not moved by this');
     try {
       checkFolder(r.root, p);
       checkFolder(to, p);
@@ -343,7 +347,7 @@ export class RunnerPlace {
       return this.skip(r, 'path', `${(err as Error).message}: not moved by this`);
     }
     if ((p === 'linux' || p === 'darwin') && !r.unitFile) return this.skip(r, 'unit', 'no unit file or plist found that starts it: not moved by this');
-    const work = workFolderOf(r.root);
+    const work = mv.workFolder ? mv.workFolder(r.root) : workFolderOf(r.root);
     if (work && path.isAbsolute(work)) return this.skip(r, 'work', `its .runner names an absolute work folder (${work}): not moved by this`);
     if (mv.held(r.root)) return this.skip(r, 'held', "a load-gate hold has this machine's runners: moved once it lifts");
     if (mv.restarting(r.root)) return this.skip(r, 'restarting', 'a restart of its own is under way (runner env): moved once it is over');
