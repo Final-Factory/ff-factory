@@ -1,3 +1,3 @@
-- **Baseline runner: live test of the way back on LothDesktop** (w7327). `deploy/baseline-runner.conf` appends
-  `machine lothdesktop off`, the recovery route, to check that LothDesktop's enforce runner reads it within the hour and
-  fetches no code. A later commit removes the line again.
+- **Baseline runner: the way back is tested live on LothDesktop** (w7327). With `machine lothdesktop off` appended at
+  main, LothDesktop's enforce runner read it at its next hourly run and stopped with "nothing fetched". The line is removed
+  again, so LothDesktop is back on enforce at main.

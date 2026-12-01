@@ -22,8 +22,7 @@ const REPO_CONF = fs.readFileSync(path.join(import.meta.dirname, '..', '..', 'de
 
 test('w7248: the repo\'s mode for a machine: its own line, else the default, else off; anything unknown is off', () => {
   // w7327: enforce on LothDesktop alone, on lothsahn's go; every other machine stays warn until its own PR
-  // enforce at main, or (w7327's live recovery test) taken back by a later line for it: off or warn, never anything else
-  assert.ok(['enforce', 'off', 'warn'].includes(repoMode(REPO_CONF, 'lothdesktop')));
+  assert.equal(repoMode(REPO_CONF, 'lothdesktop'), 'enforce');
   for (const other of ['beast', 'biscuit', 'm3', 'm5', 'lothlaptop', 'ffbox']) assert.equal(repoMode(REPO_CONF, other), 'warn', other);
   assert.doesNotMatch(REPO_CONF, /^default\s+enforce\s*$/m, 'enforce is never the default');
   assert.deepEqual(REPO_CONF.match(/^machine[ \t]+\S+[ \t]+enforce(?=[ \t\r]*$)/gm), ['machine lothdesktop enforce'], 'one machine at a time, each its own PR on lothsahn\'s go');
