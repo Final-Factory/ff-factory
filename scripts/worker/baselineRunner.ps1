@@ -362,7 +362,12 @@ function RunNode([string]$exe) {
   try {
     $so = $p.StandardOutput.ReadToEndAsync()
     $se = $p.StandardError.ReadToEndAsync()
-    if (-not $p.WaitForExit(1800000)) { try { $p.Kill() } catch { }; throw 'node ran out of its 30 minutes' }
+    if (-not $p.WaitForExit(1800000)) {
+      # the whole tree: node's own SYSTEM children (powershell, schtasks, csc) go with it (review w7339)
+      try { & ([IO.Path]::Combine($Sys, 'taskkill.exe')) /T /F /PID $p.Id 2>&1 | Out-Null } catch { }
+      try { $p.Kill() } catch { }
+      throw 'node ran out of its 30 minutes'
+    }
     $p.WaitForExit()
     if ($p.ExitCode -ne 0) { $t = (($se.Result + ' ' + $so.Result) -replace '\s+', ' ').Trim(); throw "node exited $($p.ExitCode): $($t.Substring([Math]::Max(0, $t.Length - 300)))" }
     return $so.Result

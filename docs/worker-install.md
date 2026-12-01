@@ -1233,6 +1233,10 @@ still ask as before, and its line says which ones enforce does not make. Turning
 **The way back with nobody at the machine**: a commit to main setting the machine (or the default) to `off` or `warn`, or
 `all off`, which stops every runner whatever name it has. Runners installed before w7327 ignore `all`: for them, `default
 off` with every `machine` line removed. Every runner reads the mode before it fetches any code, within the hour.
+One exception (review w7339): under enforce a runner replaces itself with main's once main's parses. A runner on main
+that parses but fails when it runs reaches every enforcing Windows machine within the hour and cannot read main again to
+mend itself. It fails closed (nothing runs elevated, so off holds in effect), and the way back is the update's prompted
+`baseline-runner add`, as before enforce.
 
 **Review w7275's notes (w7327)**: N2 to N7 settled, N1 open:
 
