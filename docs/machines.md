@@ -1764,7 +1764,7 @@ older daemon ignores it and keeps making worktrees.
 - **Medium agents' folders** (w5862, w5869; `machine/mediumFolders.ts`): `ops_worker` `machine_update` `medium_agent_folders`
   (`warn` or `on`, every OS) writes daemon.json `mediumAgentFolders`; the daemon restarts with it. `on` moves Medium agents
   to `<root>/tmp-medium` and `<root>/cache-medium/cargo`, `warn` only logs the exposure (docs/worker-root.md, "Medium
-  agents' temp folders and cargo home"). There is no `off`: unset is `warn`.
+  agents' temp folders and cargo home"). There is no `off`: unset is `on` since w5869, and `warn` is the off switch.
 - **A virtual disk in a Low tools child** (w5959; docs/worker-root.md "The enforce switch"): `ops_worker` `machine_update`
   `tools_disk_lock` (`warn` or `on`, Windows only) writes daemon.json `toolsDiskLock`; the daemon restarts with it. `on`
   keeps a `<root>\tools` child that holds a `.vhd`/`.vhdx` Medium, so workers cannot write there; `warn` (unset) only logs it

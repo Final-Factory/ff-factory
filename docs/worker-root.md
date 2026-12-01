@@ -173,13 +173,13 @@ BEAST `C:\Users\rydin\.ff-factory`, LothDesktop `D:\work\.ff-factory` (its `app_
   tmp/runner-env.json            CI runners restarted for their temp folder, until seen back (w5999)
   tmp/runner-env/                each macOS plist's and Windows .env's original, kept once (w5999)
   runner-tmp/<runner folder>/    temp folder of a CI runner outside the root (w5834, w5999)
-  tmp-medium/ffa-<session>/      Medium agents' TMP/TEMP/TMPDIR with daemon.json "mediumAgentFolders": "on" (w5862): read-only to workers
+  tmp-medium/ffa-<session>/      Medium agents' TMP/TEMP/TMPDIR unless daemon.json "mediumAgentFolders" is "warn" (w5862, w5869): read-only to workers
   claude/                        CLAUDE_CONFIG_DIR: settings, plugins, projects (transcripts, memory), .claude.json
     ff-slots/<slot>/             a sandbox slot's own home (w5616, slotClaudeHome warn/on): its projects links to ../../projects
   claude-medium/                 the Medium agents' CLAUDE_CONFIG_DIR (standing agents, w5543): read-only to workers
   cache-medium/uv/               the daemon's and Medium agents' UV_CACHE_DIR (the Unity MCP server's uvx, w5565): read-only to workers
   cache-medium/uv-tools/         the daemon's and Medium agents' UV_TOOL_DIR (w5693): read-only to workers
-  cache-medium/cargo/            Medium agents' CARGO_HOME with "mediumAgentFolders": "on" (w5862): read-only to workers
+  cache-medium/cargo/            Medium agents' CARGO_HOME unless "mediumAgentFolders" is "warn" (w5862, w5869): read-only to workers
   cache-medium/<tool>/           Medium agents' pip, npm, upm, asset-store, nuget, dotnet, ms-playwright (and xdg) caches with "mediumAgentCaches": "on" (w5870)
   cache/uv-tools/                sandbox agents' and editors' UV_TOOL_DIR (uvx's temp files, w5693, w5745)
   cache/uv-bin/                  sandbox agents' and editors' UV_TOOL_BIN_DIR (`uv tool install`'s commands, w5745)
@@ -519,9 +519,10 @@ the fences (Windows: at Medium), but its TMP, TEMP and TMPDIR were `<temp root>/
 config's temp folder is always a fence extra). A fenced worker could plant a script or DLL there, or a cargo `config.toml`
 (`runner`, `linker`) or a crate's build script, that the Medium agent then runs. `machine/mediumFolders.ts`
 `planMediumFolders` decides once at start, under daemon.json `mediumAgentFolders`:
-- absent or `"warn"` (today, lothsahn's warn-only-first rule): nothing moves; `logs/daemon.log` carries one line
+- `"warn"` (the off switch; the default until w5869 under lothsahn's warn-only-first rule): nothing moves; `logs/daemon.log` carries one line
   `WARNING medium agent folders: Medium agents' TMP/TEMP root ... and CARGO_HOME ... are in folders workers write; ...`.
-- `"on"`: Medium agents get `<root>/tmp-medium/ffa-<session>` and `<root>/cache-medium/cargo` (`Daemon.agentTempEnv` in
+- absent or `"on"` (the default since w5869, once BEAST, LothDesktop and biscuit ran with it on): Medium agents get
+  `<root>/tmp-medium/ffa-<session>` and `<root>/cache-medium/cargo` (`Daemon.agentTempEnv` in
   `runSpec`); sandbox agents keep theirs. The cargo home is seeded in the background from the person's `~/.cargo`
   (`CARGO_SEED_PIECES` in `machine/sharedCaches.ts`: its config, `registry/index`, `registry/cache` and `git/db`), always
   from `~/.cargo` and never from `cache/cargo`; an agent that starts during the seed sees part of it, which costs only

@@ -8,8 +8,8 @@
  * the cargo home, that the Medium agent then runs outside the fence: cargo itself is the person's (`~/.cargo/bin`, Medium).
  *
  * daemon.json `mediumAgentFolders`:
- * - absent or "warn" (the default): nothing moves; the daemon logs a WARNING at start that names each exposed folder.
- * - "on": Medium agents get `<root>/tmp-medium/ffa-<session>` and `<root>/cache-medium/cargo`, root children only Medium
+ * - "warn" (the off switch): nothing moves; the daemon logs a WARNING at start that names each exposed folder.
+ * - absent or "on" (the default since w5869, after BEAST, LothDesktop and biscuit ran with it on): Medium agents get `<root>/tmp-medium/ffa-<session>` and `<root>/cache-medium/cargo`, root children only Medium
  *   writes (claudeHome.ts MEDIUM_ONLY_CHILDREN: kept Medium on Windows, read-only under Landlock and Seatbelt). Sandbox
  *   agents keep theirs. A folder that cannot be made, or one a worker could still write, keeps today's folder with a
  *   WARNING, so the switch never stops a Medium agent from starting and needs nobody at the machine.
@@ -54,7 +54,7 @@ export interface MediumFoldersInput {
   root?: string;
   /** Whether this OS's worker fence is wanted (fenceGate.ts fenceWanted). */
   fenced: boolean;
-  /** daemon.json `mediumAgentFolders`. */
+  /** daemon.json `mediumAgentFolders`: absent or "on" moves, "warn" only logs (w5869). */
   mode?: string;
   /** The agents' temp root today (daemon.ts agentTempRoot). */
   tempRoot: string;
@@ -88,7 +88,7 @@ export function planMediumFolders(i: MediumFoldersInput): MediumFolders {
   if (i.cargoHome && workerWritable(i.cargoHome, root, extra, opened)) exposed.push({ what: 'CARGO_HOME', now: i.cargoHome, to: mediumCargoHomeDir(root), key: 'cargoHome' });
   if (!exposed.length) return { lines: [] };
   const why = 'a fenced worker could plant a script, DLL or cargo config.toml there that a Medium agent then runs outside the fence';
-  if (i.mode !== 'on') {
+  if (i.mode === 'warn') {
     const list = exposed.map((e) => `${e.what} ${e.now}`).join(' and ');
     const to = exposed.map((e) => e.to).join(' and ');
     return { lines: [`WARNING medium agent folders: Medium agents' ${list} ${exposed.length > 1 ? 'are' : 'is'} in folders workers write; ${why}. daemon.json "mediumAgentFolders": "on" moves them to ${to} (w5862)`] };
