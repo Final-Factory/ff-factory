@@ -430,6 +430,8 @@ export function requestNotice(w: WorkItem, blocking: WorkOverlap[] = []): string
     ...(w.attachments?.length ? ['', attachmentsNote(w.attachments)] : []),
     '',
     w.overlaps.length ? `Possible overlaps (the server's check): ${w.overlaps.map(overlapLine).join('; ')}.` : 'No overlap found with open or recent work.',
+    // w7316: work a person decided against that its title matches, with their words.
+    ...(w.declined?.length ? [`DECIDED AGAINST EARLIER: ${w.declined.join(' ')}${w.declineOverride ? ` Filed anyway with the person's words: "${w.declineOverride}".` : ' Ask its person before starting it.'}`] : []),
     // w7018: start_agent refused 269 starts in a week (2026-11-22..29) as "may repeat work in flight", most of them a
     // follow-up naming its parent: say up front what that first call needs, so it is decided in it.
     ...(blocking.length && !w.timedLeg ? [blockingLine(w.id, blocking)] : []),

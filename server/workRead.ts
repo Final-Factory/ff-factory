@@ -98,7 +98,7 @@ const byNumber = (a: string, b: string) => Number(a.slice(1)) - Number(b.slice(1
  * read_work for worker session `sessionId`: one request in full (`id`), the worker's own and named requests, or, with a
  * grant, the open and stalled ones (`all`), filtered and paged. Throws the refusal for anything outside its scope.
  */
-export function readWork(items: readonly WorkItem[], sessionId: string, a: ReadWorkArgs, live: ReadonlyMap<string, WorkLive>, cost: (id: string) => string = () => '', published: (w: WorkItem) => string = () => ''): string {
+export function readWork(items: readonly WorkItem[], sessionId: string, a: ReadWorkArgs, live: ReadonlyMap<string, WorkLive>, cost: (id: string) => string = () => '', published: (w: WorkItem) => string = () => '', declined: (w: WorkItem) => string[] = () => []): string {
   const scope = readScope(items, sessionId);
   const byId = new Map(items.map((w) => [w.id.toLowerCase(), w]));
   if (a.id !== undefined) {
@@ -112,7 +112,7 @@ export function readWork(items: readonly WorkItem[], sessionId: string, a: ReadW
     const files = published(w);
     // w3105: a hand-off's newest report whole (a timed leg's run table), next, so no clip of a long entry cuts it.
     const report = w.handoff ? `\n\n${lastReport(w)}` : '';
-    return clipAnswer(`${HEADER}${files ? `\n\n${files}` : ''}${report}\n\n${full(w, live.get(w.id), cost(w.id))}`);
+    return clipAnswer(`${HEADER}${files ? `\n\n${files}` : ''}${report}\n\n${full(w, live.get(w.id), cost(w.id), declined(w))}`);
   }
   const statuses = statusFilter(a.status ?? (a.all ? 'open_and_stalled' : 'any'));
   const states = a.state === undefined ? undefined : new Set(Array.isArray(a.state) ? a.state : [a.state]);
@@ -212,12 +212,16 @@ function facts(w: WorkItem): string[] {
 }
 
 /** One request in full: its facts, PRs, brief, constraints, notes, latest report and log. */
-function full(w: WorkItem, now?: WorkLive, cost = ''): string {
+function full(w: WorkItem, now?: WorkLive, cost = '', declined: readonly string[] = []): string {
   const notes = (w.notes ?? []).map((n) => `${n.at.slice(0, 16).replace('T', ' ')} ${n.by}: ${n.text}`).join('\n');
   const done = Object.entries(w.done ?? {}).map(([sid, d]) => `${sid} said DONE ${d.at.slice(0, 16).replace('T', ' ')}: ${d.report}`).join('\n');
+  const decided = [...new Set([...(w.declined ?? []), ...declined])];
   return [
     headLine(w, now),
     ...facts(w),
+    // w7316: what a person decided against that its title matches, with their words: check before proposing or building it.
+    ...(decided.length ? ["Decided against earlier (people's words; check before you propose or build it):", fence(w, decided.join('\n'), 3_000, 10)] : []),
+    ...(w.declineOverride ? [`Filed anyway with its person's words: ${cleanLine(w.declineOverride, 300)}`] : []),
     ...(cost ? [cost.trim()] : []),
     ...(w.prs?.length ? ['PRs:', ...prLines(w, 20)] : ['PRs: none']),
     // Its card's summary (w3602): FFBox's or the player's words, cut at filing, fenced as they are.

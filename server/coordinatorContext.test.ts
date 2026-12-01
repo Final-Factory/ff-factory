@@ -214,7 +214,10 @@ test('w1158: what a coordinator carries in every call stays within its budget', 
   // decide_work window and pin, the explicit fields placement checks for work that draws a window and work only one
   // computer can run (trimmed from 480 characters of text to 120; the rules are in docs/machines.md): the dispatcher's
   // measured 26,623, so the cap moved to 26,650.
-  const ALWAYS_LOADED_MAX = 26_650;
+  // w7316 (lothsahn: "I thought we decided not to do w7302.  Doesn't that add a lot of complexity?") gave request_work
+  // override_decline, a person's words that file what they declined before (trimmed from 150 characters of text to 55; the
+  // rule is in the hold's own reply and docs/orchestrators.md): the owner's measured 26,770, so the cap moved to 26,775.
+  const ALWAYS_LOADED_MAX = 26_775;
   await withCoordinators((agents, kinds) => {
     for (const [kind, info] of kinds) {
       const prompt = asOnLinuxCi(promptOf(agents, info)).length;

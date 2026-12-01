@@ -38,6 +38,7 @@ import { GAME_REPO, otherComputerOf, pairStepLine, pairWaitLine, pairWaitNotice 
 import { applyPairRaises, type PairState } from './pairRaise.ts';
 import { WORK_LIVE_LABEL, queuedNeeds, WORK_LIVE_STATES, asksAPerson, benchWaitOf, lastOpenLine, liveCounts, otherWorkWait, outsideDeclared, outsideWaitOf, ownWorkWait, noTimedWaitOf, orchestratorAskIn, restartWait, personWaitIn, reportWaitKey, holdsIndex, holdsOf, servedBy, workLiveAll, type WorkLive, type WorkLiveState } from '../shared/workState.ts';
 import { prsIn, reportTail, whoOf, type NeedsYouWait } from './needsYou.ts';
+import { declineMatches, declineNotes } from './declines.ts';
 import { addedLines, asksLookOk, decidedRefusal, notesSettle, personNotes, quoteCovered, quotedPhrases, relatedRequests, settledRefusal } from './priorDecisions.ts';
 import { statusLinesIn, stillOpenIn } from './ledgerRules.ts';
 import { inlineReviewMedia, MEDIA_FILE, outsideReview, publishedCopy, reviewRootOf } from './reviewMedia.ts';
@@ -2720,7 +2721,7 @@ export class Agents {
 
   readWorkFor(sessionId: string, raw: Record<string, unknown>): string {
     const { args: a, warnings } = clampArgs(raw, { limit: [1, 50], offset: [0] });
-    return withWarnings(readWork([...this.store.work.values()], sessionId, a as ReadWorkArgs, this.workLive(), (id) => costLine(this.spend, id), (w) => this.publishedFilesOf(w)), warnings);
+    return withWarnings(readWork([...this.store.work.values()], sessionId, a as ReadWorkArgs, this.workLive(), (id) => costLine(this.spend, id), (w) => this.publishedFilesOf(w), (w) => declineNotes(declineMatches(this.store.declines.list(), w.title, w.relatedIds ?? []).filter((m) => m.d.from !== w.id))), warnings);
   }
 
   /**
@@ -10288,6 +10289,7 @@ ${w.repo ?? ''}
           report: z.enum(REPORT_KINDS).optional().describe('w5223: only when your person asked for a report or a design to review, or a cost estimate; never for a question or an investigation. Its worker files it (file_report); its DONE waits for one.'),
           spend_read: z.literal(true).optional().describe('A spend analysis: its workers may use spend_export.'),
           words: OWN_WORDS,
+          override_decline: z.string().max(500).optional().describe("After a w7316 hold: your person's words asking for it."),
           ledger_read: z.literal(true).optional().describe('A ledger task (e.g. "list the finished requests"): its workers may list and read every open and stalled request with read_work, not only theirs and the ones they name. Only when the task is about the ledger itself.'),
           repo: z.string().max(120).optional().describe('The repository the work is in, "owner/name" ("Final-Factory/ff-factory", "Final-Factory/ffbox", "Final-Factory/final-factory-agents", "Final-Factory/FinalFactory" for the game). Set it whenever the brief names one: work on any repository that is not the game repo itself needs only an agent slot, no Unity editor and no free game sandbox (w1098), so it is placed on any computer with a free agent slot. Left out, FF Factory guesses once from the title and brief and logs the guess.'),
           needs: z.enum(['game', 'agent']).optional().describe('What the work needs of a computer when repo does not say: "game" (a game sandbox with an editor: the game repo, playing, builds) or "agent" (only an agent slot: FF Factory, FFBox, the plugin, any non-Unity repo). Decides where it may run and what counts as capacity for it (w1098).'),
@@ -10473,6 +10475,16 @@ ${w.repo ?? ''}
           reason: z.string().max(300).optional().describe('With drop: your person’s words, quoted, or the fact that makes them outdated.'),
         },
         wrap(async (a) => o.fileFollowUps(chat(), a)),
+      ),
+      tool(
+        'record_decline',
+        `Record that your person decided against an idea (w7316), said in chat or an ask_person answer ("don't file that"), so request_work holds a later filing of it with their words. Drops, cancels and declined intakes with a note record one by themselves. Its request may be closed. No arguments: lists them.`,
+        {
+          what: z.string().max(300).optional().describe('The idea as a request title would say it: the match is on its words.'),
+          request: z.string().max(16).optional().describe('The request it came from ("w6780"), open or closed.'),
+          words: z.string().max(500).optional().describe("Your person's own words declining it, quoted from their message."),
+        },
+        wrap(async (a) => o.recordDeclineTool(chat(), a)),
       ),
       tool(
         'close_question',
