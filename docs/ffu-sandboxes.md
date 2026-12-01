@@ -199,10 +199,12 @@ holder's choosing (measured on BEAST, `server/checkoutPin.test.ts`). A layout th
 folder where git writes (a junction at `logs/refs/heads`), is said in warn (`ffu-slot: <slot>: w7089 warn: ...`), and the
 rescue goes on as before with the work tree pinned.
 
-Under enforce (w7100, the portal's `checkoutPin` setting per machine, carried to ffu-slot as `FF_CHECKOUT_PIN`, which the
-daemon sets on its agents and its sweep) such a slot is refused instead, before git runs: a take that would rescue it or reset
-it fails with `refused (w7100 checkoutPin enforce): ...`, and the daemon's sweep says `kept <slot> held by <holder>` and goes
-on to the next slot. Either way the slot keeps its holder and its uncommitted work; nothing resets or cleans it. A rescue that
+Under enforce (w7100, the portal's `checkoutPin` setting per machine) such a slot is refused instead, before git runs. ffu-slot
+reads the mode from `<worker root>/checkout-pin.json`, which the daemon rewrites at start and whenever the setting arrives, so a
+flip reaches agents already running; `FF_CHECKOUT_PIN` in the agent's environment only counts when that file is missing. A take
+skips a free slot the pin refuses (`ffu-slot: skipped <slot>: refused (w7100 checkoutPin enforce): ...`) and takes or makes
+another, so one bad slot does not stop every take; with no other slot, the take fails as "all held". A rescue itself refuses the
+same way, and the daemon's sweep says `kept <slot> held by <holder>` and goes on to the next slot. Either way the slot keeps its holder and its uncommitted work; nothing resets or cleans it. A rescue that
 fails for any other reason is also kept held by the sweep now (before w7100 it threw out of the sweep). LothDesktop enforces by
 default, every other machine warns; `set_app_config checkoutPin { machines: { <id>: "warn" } }` puts a machine back with no
 one at it (its daemon gets it with its clean-up config at once).

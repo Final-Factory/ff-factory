@@ -225,6 +225,27 @@ export const CHECKOUT_PIN_VAR = 'FF_CHECKOUT_PIN';
 /** A mode as written (the env var, a pushed config): "enforce" only when exactly that, anything else "warn". */
 export const checkoutPinModeOf = (v: unknown): CheckoutPinMode => (v === 'enforce' ? 'enforce' : 'warn');
 
+/**
+ * w7100 (w7321's M1): the mode as the daemon last heard it, in a file under the worker install folder that it rewrites at
+ * start and on every cleanup_config. An agent's environment is fixed when its host starts, so FF_CHECKOUT_PIN alone kept a
+ * running agent on "enforce" after the portal flipped its machine back to "warn"; every ffu-slot run reads this file first.
+ * A safety rail, not a lock: an agent that wants to can write either, as it could run git itself.
+ */
+export const checkoutPinFile = (root: string) => path.join(root, 'checkout-pin.json');
+
+export function writeCheckoutPinFile(root: string, mode: CheckoutPinMode): void {
+  writeBeside(checkoutPinFile(root), `${JSON.stringify({ mode })}\n`);
+}
+
+/** The live mode: the daemon's file when it can be read, else the environment's (a daemon from before this writes no file). */
+export function liveCheckoutPinMode(root: string, env: Record<string, string | undefined>): CheckoutPinMode {
+  try {
+    return checkoutPinModeOf((JSON.parse(fs.readFileSync(checkoutPinFile(root), 'utf8')) as { mode?: unknown }).mode);
+  } catch {
+    return checkoutPinModeOf(env[CHECKOUT_PIN_VAR]);
+  }
+}
+
 export interface CheckoutPinConfig {
   default?: CheckoutPinMode;
   machines?: Record<string, CheckoutPinMode>;

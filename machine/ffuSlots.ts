@@ -38,7 +38,7 @@ import { MEDIUM_AGENT_VAR } from './mediumFolders.ts';
 import type { FfuSlotsReport, FfuSlotView } from '../shared/types.ts';
 import { workerCargoHome } from './sharedCaches.ts';
 import { guardRemoteSync } from '../server/remoteGuard.ts';
-import { CHECKOUT_PIN_VAR, checkoutPin, checkoutPinModeOf, pinRefusal, readPinEnv, type CheckoutPinMode } from '../server/checkoutPin.ts';
+import { CHECKOUT_PIN_VAR, checkoutPin, liveCheckoutPinMode, pinRefusal, readPinEnv, type CheckoutPinMode } from '../server/checkoutPin.ts';
 import { isMainModule } from './isMain.ts';
 import { PINNED_RUST } from '../server/rustPin.ts';
 
@@ -781,6 +781,15 @@ export function writeSlotCargoConfig(root: string, id: string): void {
 }
 
 /** Put a slot's checkout on `branch` (or detached at origin/main), discarding what a stopped holder left only when it held no work. */
+/** w7100: under enforce, why a slot's checkout may be neither rescued nor reset (the pin warns about it), else undefined. */
+function pinBarred(d: FfuSlotDeps, id: string): string | undefined {
+  if (d.pinMode !== 'enforce') return undefined;
+  const wt = slotCheckout(d.root, id);
+  if (!fs.existsSync(path.join(wt, '.git'))) return undefined;
+  const { warning } = checkoutPin({ dir: wt, commonDir: repoDir(d.root) });
+  return warning ? pinRefusal(warning, 'it was skipped, its checkout neither rescued nor reset') : undefined;
+}
+
 function prepare(d: FfuSlotDeps, id: string, branch: string | undefined, base: string): void {
   const repo = repoDir(d.root);
   const wt = slotCheckout(d.root, id);
@@ -879,7 +888,18 @@ export function takeSlot(d: FfuSlotDeps, o: TakeOptions = {}): string {
     let pick = mine ?? back;
     if (!pick) {
       const verdict = new Map(st.slots.map((s) => [s, slotFree(d, s)]));
-      const free = held.length < FFU_SLOTS_PER_WORKER ? st.slots.filter((s) => s.holder !== d.session && verdict.get(s)?.free) : [];
+      // w7100 (w7321's M2): under enforce a free slot whose checkout the pin refuses is skipped, not picked: picked, its rescue or
+      // reset would be refused and every take on this machine would fail on that one slot. It stays as it is, work and all.
+      const barred = (s: FfuSlot): boolean => {
+        const why = pinBarred(d, s.id);
+        if (why) {
+          verdict.set(s, { free: false, why });
+          d.say(`ffu-slot: skipped ${s.id}: ${why}
+`);
+        }
+        return !!why;
+      };
+      const free = held.length < FFU_SLOTS_PER_WORKER ? st.slots.filter((s) => s.holder !== d.session && verdict.get(s)?.free && !barred(s)) : [];
       const used = (s: FfuSlot) => Date.parse(s.usedAt ?? '') || 0;
       const onBranch = o.branch ? free.filter((s) => s.branch === o.branch) : [];
       // A slot with no work to save goes before one whose holder's work must be rescued first.
@@ -1213,7 +1233,7 @@ export function realFfuSlotDeps(env: NodeJS.ProcessEnv = process.env): FfuSlotDe
     max: Number.isInteger(max) && max >= 0 ? max : FFU_SLOTS_DEFAULT_MAX,
     facts,
     ...(env[MEDIUM_AGENT_VAR] ? { medium: env[MEDIUM_AGENT_VAR] } : {}),
-    pinMode: checkoutPinModeOf(env[CHECKOUT_PIN_VAR]),
+    pinMode: liveCheckoutPinMode(root, env), // w7100: the daemon's file first, so a flip back to warn reaches a running agent
     rust: { bin: env.FF_PINNED_RUST_BIN || undefined, why: env.FF_PINNED_RUST_WHY || undefined },
     identity: rescueIdentity(env),
     readFacts,

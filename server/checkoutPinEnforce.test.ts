@@ -6,8 +6,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { recordForeign, saveWork } from './saveWork.ts';
-import { CHECKOUT_PIN_VAR, checkoutPinConfigError, checkoutPinMode, checkoutPinModeOf, FOREIGN_FILE, type CheckoutPinMode } from './checkoutPin.ts';
-import { readSlotState, realFfuSlotDeps, slotCheckout, sweepSlots, takeSlot, type FfuSlotDeps } from '../machine/ffuSlots.ts';
+import { CHECKOUT_PIN_VAR, checkoutPinConfigError, checkoutPinFile, checkoutPinMode, checkoutPinModeOf, FOREIGN_FILE, liveCheckoutPinMode, type CheckoutPinMode } from './checkoutPin.ts';
+import { Daemon } from '../machine/daemon.ts';
+import { readSlotState, realFfuSlotDeps, rescueWork, slotCheckout, sweepSlots, takeSlot, type FfuSlotDeps } from '../machine/ffuSlots.ts';
 
 /**
  * w7100, the enforce stage of w7089's checkout pin (server/checkoutPin.ts): under "enforce" a pin warning refuses the save or
@@ -207,7 +208,11 @@ test('w7100: under enforce a take whose rescue the pin refuses fails, and the ho
   const b = at(w.root, 'bbbb2222', ['bbbb2222'], 'enforce');
   assert.equal(b.pinMode, 'enforce', 'ffu-slot reads the mode from the environment the daemon sets');
   const err = take(b, w.remote);
-  assert.match(err, /slot1: refused \(w7100 checkoutPin enforce\): not pinned: its \.git file names .*aaaa1111's work there was not rescued, and the slot was not reset/);
+  // w7321 M2: the take skips the slot (at most 1 here, so none other to take) rather than trying its rescue: no reset either way.
+  assert.match(err, /all 1 ffu slots are held \(slot1: refused \(w7100 checkoutPin enforce\): not pinned: its \.git file names .*it was skipped, its checkout neither rescued nor reset/);
+  // The rescue itself refuses too, before any git call (the sweep's path and a take's own last guard).
+  const slot = readSlotState(w.root).slots.find((s) => s.id === 'slot1')!;
+  assert.throws(() => rescueWork(b, slot), /slot1: refused \(w7100 checkoutPin enforce\): not pinned: .*aaaa1111's work there was not rescued, and the slot was not reset/);
   assert.equal(fs.readFileSync(path.join(w.wt, 'wip.rs'), 'utf8'), '// not committed\n', 'the holder\'s work is where it was');
   const st = readSlotState(w.root);
   assert.equal(st.slots.find((s) => s.id === 'slot1')?.holder, 'aaaa1111', 'still the holder\'s');
@@ -249,4 +254,38 @@ test('w7100: a sweep with a normal slot under enforce frees it with its work res
   assert.deepEqual(sweepSlots(d), ['slot1'], d.said.join(''));
   assert.doesNotMatch(d.said.join(''), /w7089 warn|refused .w7100/);
   assert.equal(readSlotState(w.root).rescues?.length, 1);
+});
+
+test('w7100 (w7321 M2): under enforce a take skips a free slot whose checkout the pin refuses and takes another, leaving that slot and its work as they were', (t) => {
+  const w = plantedSlot(t);
+  const b = { ...at(w.root, 'bbbb2222', ['bbbb2222'], 'enforce'), max: 2 };
+  const err = take(b, w.remote);
+  assert.equal(err, '', `the take got a slot: ${err} | ${b.said.join('')}`);
+  const st = readSlotState(w.root);
+  assert.equal(st.slots.find((s) => s.holder === 'bbbb2222')?.id, 'slot2', 'a new slot, not the refused one');
+  assert.equal(st.slots.find((s) => s.id === 'slot1')?.holder, 'aaaa1111', 'slot1 is still the holder\'s');
+  assert.equal(fs.readFileSync(path.join(w.wt, 'wip.rs'), 'utf8'), '// not committed\n');
+  assert.deepEqual(st.rescues ?? [], []);
+  assert.match(b.said.join(''), /ffu-slot: skipped slot1: refused \(w7100 checkoutPin enforce\)/);
+});
+
+test('w7100 (w7321 M1): a flip back to warn reaches an agent already running: the daemon writes the mode file, and ffu-slot reads it over the agent\'s old FF_CHECKOUT_PIN', (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'w7100-daemon-'));
+  const d = new Daemon({ portalUrl: 'http://127.0.0.1:1', id: 'w7100-box', token: 't', repoPath: tmp, appDir: tmp, root: tmp, claude: 'definitely-not-a-claude-binary', maxEventsFile: null });
+  t.after(() => {
+    d.shutdown();
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 3 });
+  });
+  const dd = d as unknown as { onMessage(m: unknown): void };
+  // The agent started while its machine enforced: its environment says so, and keeps saying so.
+  const agentEnv = { FF_WORKER_ROOT: tmp, FF_SESSION_ID: 'aaaa1111', [CHECKOUT_PIN_VAR]: 'enforce' };
+  dd.onMessage({ type: 'cleanup_config', config: { checkoutPin: 'enforce' } });
+  assert.equal(realFfuSlotDeps(agentEnv).pinMode, 'enforce');
+  // The portal flips the machine back (set_app_config checkoutPin, pushed as cleanup_config): the same agent's next ffu-slot warns.
+  dd.onMessage({ type: 'cleanup_config', config: { checkoutPin: 'warn' } });
+  assert.equal(realFfuSlotDeps(agentEnv).pinMode, 'warn');
+  assert.equal(liveCheckoutPinMode(tmp, agentEnv), 'warn');
+  // A daemon from before this wrote no file: the environment's mode stands.
+  fs.rmSync(checkoutPinFile(tmp));
+  assert.equal(liveCheckoutPinMode(tmp, agentEnv), 'enforce');
 });

@@ -175,7 +175,7 @@ import { READ_EVERY_MS as STEAM_READ_EVERY_MS, SteamClientWatch, realSteamDeps, 
 import { SteamStarter, realSteamStartDeps, steamStartMsgProblem, type SteamStartDeps } from './steamStart.ts';
 import { DaemonRpc, RpcRefused, legacyRpcInfoFile, loadRpcKey, makeToken, rpcInfoFile, rpcKeyFile, RPC_ENV, TOKEN_ENV, type RpcHandler } from './daemonRpc.ts';
 import { BenchProxy } from './benchProxy.ts';
-import { CHECKOUT_PIN_VAR, checkoutPinModeOf, type CheckoutPinMode } from '../server/checkoutPin.ts';
+import { CHECKOUT_PIN_VAR, checkoutPinModeOf, writeCheckoutPinFile, type CheckoutPinMode } from '../server/checkoutPin.ts';
 import { MEDIUM_AGENT_VAR, fixUserPath, planMediumCaches, planMediumFolders, type MediumCaches, type MediumCachesMode, type MediumFolders, type MediumFoldersMode } from './mediumFolders.ts';
 import { UvCachePruner, applyMediumUvToolDir, findUv, pinnedGh, pinnedRust, pinnedUv, mediumUvCacheDir, mediumUvCacheFor, runQuiet, runQuietEnv, sandboxUvEnv, seedCargoHome, warmUvCache, workerCargoHome, workerCargoHomeDir, workerDeterminismAuditDir, workerToolCacheEnv, workerUvCacheDir } from './sharedCaches.ts';
 import { PINNED_GH, PINNED_UV } from '../server/uvGhPin.ts';
@@ -1043,6 +1043,16 @@ export class Daemon {
   private checkoutPinMode(): CheckoutPinMode {
     return checkoutPinModeOf(this.cleanupSettings.checkoutPin);
   }
+
+  /** w7100 (w7321's M1): write the mode where ffu-slot reads it on every run, so a flip reaches agents already running. */
+  private keepCheckoutPin(): void {
+    if (!this.cfg.root) return;
+    try {
+      writeCheckoutPinFile(this.cfg.root, this.checkoutPinMode());
+    } catch (e) {
+      log(`checkout pin: could not write its mode file: ${(e as Error).message}`);
+    }
+  }
   /** The ledger's facts for the stale-output rules (w459), as the portal last sent them; kept in memory only. */
   private staleCtx?: StaleContext;
   /** Each place's Unity MCP status folder, kept holding only its own editor (machine/unityMcp.ts). */
@@ -1900,6 +1910,7 @@ export class Daemon {
     } catch {
       // never sent yet: the defaults
     }
+    this.keepCheckoutPin();
     const env = hostCleanupEnv(cfg.tempDir, cfg.root);
     this.sweeper = new SessionSweeper({
       root: cfg.root,
@@ -6555,6 +6566,7 @@ export class Daemon {
         return;
       case 'cleanup_config': {
         this.cleanupSettings = { ...msg.config };
+        this.keepCheckoutPin();
         try {
           fs.mkdirSync(appDirOfConfig(this.cfg), { recursive: true });
           fs.writeFileSync(cleanupConfigFile(appDirOfConfig(this.cfg)), JSON.stringify(msg.config, null, 2));
