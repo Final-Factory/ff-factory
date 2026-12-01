@@ -143,7 +143,66 @@ function readHolder(file: string): { holder?: LockHolder; raw?: string; mtimeMs?
 }
 
 /** Processes in this one that hold a lock, by its file: a nested take (the link job's update) is the holder's own. */
-const heldHere = new Map<string, { nonce: string; depth: number }>();
+const heldHere = new Map<string, { nonce: string; depth: number; file: string }>();
+
+/**
+ * w7331: an updater that ends without reaching its `finally` left its lock behind (LothDesktop, 2026-11-30: an elevated ssh
+ * update whose ssh client was ended mid-run; the next update broke the lock as stale). While this process holds a lock, its
+ * own ends release it: 'exit' (a normal end, process.exit, or a crash on an unhandled error such as EPIPE on a closed
+ * session), and SIGHUP, SIGINT or SIGTERM when nothing else in this process handles that signal (it is then raised again,
+ * so the process still ends as it would have; the reinstall's own handlers, review r401, keep their say). A kill no process
+ * sees (TerminateProcess, SIGKILL) still leaves the file, and the next take breaks it (staleReason).
+ */
+export const LOCK_EXIT_SIGNALS: readonly NodeJS.Signals[] = ['SIGHUP', 'SIGINT', 'SIGTERM'];
+
+/** Remove every lock file this process holds that is still its own; how many it removed. */
+export function releaseHeldLocks(): number {
+  let n = 0;
+  for (const [k, v] of heldHere) {
+    heldHere.delete(k);
+    try {
+      if (readHolder(v.file).holder?.nonce === v.nonce) {
+        fs.rmSync(v.file, { force: true });
+        n++;
+      }
+    } catch {
+      // an end of the process: nothing more to do
+    }
+  }
+  unhookExit();
+  return n;
+}
+
+let hooked = false;
+const onExit = () => void releaseHeldLocks();
+const onSignal = new Map(
+  LOCK_EXIT_SIGNALS.map((sig) => [
+    sig,
+    () => {
+      if (process.listenerCount(sig) > 1) return;
+      releaseHeldLocks();
+      try {
+        process.kill(process.pid, sig);
+      } catch {
+        process.exit(128 + (os.constants.signals[sig] ?? 1));
+      }
+    },
+  ]),
+);
+
+function hookExit() {
+  if (hooked) return;
+  hooked = true;
+  process.on('exit', onExit);
+  for (const [sig, f] of onSignal) process.on(sig, f);
+}
+
+function unhookExit() {
+  if (!hooked) return;
+  hooked = false;
+  process.off('exit', onExit);
+  for (const [sig, f] of onSignal) process.off(sig, f);
+}
 
 /**
  * Locks this process waited on and went on past (warn), by their file, with the open takes that did: while one is open, a
@@ -307,7 +366,8 @@ export async function takeUpdateLock(daemonDir: string, what: string, deps: Lock
   for (;;) {
     try {
       fs.writeFileSync(file, JSON.stringify(me), { flag: 'wx' });
-      heldHere.set(k, { nonce: me.nonce, depth: 1 });
+      heldHere.set(k, { nonce: me.nonce, depth: 1, file });
+      hookExit();
       const waitedMs = d.now() - start;
       if (saidAt !== undefined) deps.say(`Update lock (w7121): ${holderLine(last)} ended; this update goes on after ${Math.round(waitedMs / 1000)} s.`);
       return { file, held: true, how: broke ? 'broke' : saidAt !== undefined ? 'waited' : 'took', waitedMs, release: once(() => release(file, k, me.nonce)) };
@@ -390,6 +450,7 @@ function release(file: string, k: string, nonce: string) {
   const mine = heldHere.get(k);
   if (mine && mine.nonce === nonce && --mine.depth > 0) return;
   if (mine?.nonce === nonce) heldHere.delete(k);
+  if (heldHere.size === 0) unhookExit();
   if (readHolder(file).holder?.nonce === nonce) fs.rmSync(file, { force: true });
 }
 

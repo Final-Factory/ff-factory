@@ -465,3 +465,80 @@ test("w7198: a crashed breaker's guard that cannot be removed is gone past under
   l.release();
   fs.rmSync(F, { recursive: true, force: true });
 });
+
+/** w7331: a child that takes the lock, says it holds it, then ends as `how` says without reaching withUpdateLock's finally. */
+const DIES = `
+import fs from 'node:fs';
+import path from 'node:path';
+const [mod, dir, how] = process.argv.slice(2);
+const { withUpdateLock } = await import(mod);
+await withUpdateLock(dir, 'a dying updater', { mode: 'enforce', say: () => {} }, async () => {
+  if (how === 'owned') process.on('SIGTERM', () => fs.writeFileSync(path.join(dir, 'owned'), 'said'));
+  fs.writeFileSync(path.join(dir, 'held'), String(process.pid));
+  if (how === 'crash') setTimeout(() => { throw Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }); }, 50);
+  if (how === 'owned') setTimeout(() => process.exit(0), 3000);
+  await new Promise(() => setInterval(() => {}, 1000));
+});
+`;
+
+function dying(F: string, dir: string, how: string) {
+  const file = path.join(F, 'dies.mjs');
+  if (!fs.existsSync(file)) fs.writeFileSync(file, DIES);
+  const mod = new URL('./updateLock.ts', import.meta.url).href;
+  const p = spawn(process.execPath, [...process.execArgv, file, mod, dir, how], { stdio: ['ignore', 'pipe', 'pipe'] });
+  return { p, done: new Promise<number>((resolve) => p.on('close', (code, sig) => resolve(code ?? (sig ? 128 : -1)))) };
+}
+
+test('w7331: an updater that crashes past its finally (an unhandled EPIPE) still removes its lock as it exits', async () => {
+  const F = scratch('crash');
+  const dir = path.join(F, 'daemon');
+  fs.mkdirSync(dir);
+  const { done } = dying(F, dir, 'crash');
+  const code = await done;
+  assert.notEqual(code, 0, 'the child crashed');
+  assert.ok(fs.existsSync(path.join(dir, 'held')), 'it held the lock before it crashed');
+  assert.ok(!fs.existsSync(updateLockFile(dir)), 'no lock is left behind');
+  fs.rmSync(F, { recursive: true, force: true });
+});
+
+test('w7331: a SIGTERM or SIGHUP (a closed ssh session) removes the lock and still ends the updater', { skip: process.platform === 'win32' && 'Windows has no signal a parent can send that the child sees' }, async () => {
+  for (const sig of ['SIGTERM', 'SIGHUP'] as const) {
+    const F = scratch(`signal-${sig}`);
+    const dir = path.join(F, 'daemon');
+    fs.mkdirSync(dir);
+    const { p, done } = dying(F, dir, 'hang');
+    await until('the child to hold the lock', () => fs.existsSync(path.join(dir, 'held')));
+    p.kill(sig);
+    await done;
+    assert.equal(p.signalCode, sig, `it still ends on ${sig}`);
+    assert.ok(!fs.existsSync(updateLockFile(dir)), `no lock is left behind after ${sig}`);
+    fs.rmSync(F, { recursive: true, force: true });
+  }
+});
+
+test("w7331: a signal this process's own code handles (the reinstall's, review r401) is left to it: the lock stays held", { skip: process.platform === 'win32' && 'Windows has no signal a parent can send that the child sees' }, async () => {
+  const F = scratch('owned');
+  const dir = path.join(F, 'daemon');
+  fs.mkdirSync(dir);
+  const { p, done } = dying(F, dir, 'owned');
+  await until('the child to hold the lock', () => fs.existsSync(path.join(dir, 'held')));
+  p.kill('SIGTERM');
+  await until('its own handler to say it', () => fs.existsSync(path.join(dir, 'owned')));
+  assert.ok(fs.existsSync(updateLockFile(dir)), 'the lock is still held while the updater goes on');
+  assert.equal(await done, 0);
+  assert.ok(!fs.existsSync(updateLockFile(dir)), 'and it is gone once it ends');
+  fs.rmSync(F, { recursive: true, force: true });
+});
+
+test('w7331: the exit and signal hooks are there only while a lock is held', async () => {
+  const F = scratch('hooks');
+  const before = process.listenerCount('exit');
+  await withUpdateLock(F, 'me', { say: quiet, mode: 'enforce' }, async () => {
+    assert.equal(process.listenerCount('exit'), before + 1);
+    await withUpdateLock(F, 'me again', { say: quiet, mode: 'enforce' }, async () => assert.equal(process.listenerCount('exit'), before + 1));
+    assert.equal(process.listenerCount('exit'), before + 1, 'a nested release keeps them');
+  });
+  assert.equal(process.listenerCount('exit'), before);
+  assert.equal(process.listenerCount('SIGHUP'), 0);
+  fs.rmSync(F, { recursive: true, force: true });
+});
