@@ -1,6 +1,7 @@
 // w7248: the baseline runner (lothsahn: "a small root/SYSTEM baseline runner on every OS, installed once, that fetches
-// ff-factory main itself and takes no input from workers"), warn only. The pure parts everywhere; the runner itself run for
-// real against a local server standing in for GitHub: the PowerShell runner on Windows, the sh runner on Linux and macOS.
+// ff-factory main itself and takes no input from workers"), warn only; w7327 adds enforce on Windows. The pure parts
+// everywhere; the runner itself run for real against a local server standing in for GitHub: the PowerShell runner on
+// Windows (warn, and enforce with a stub baselineEnforce.ts and a zip of this test's own node), the sh runner on Linux and macOS.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
@@ -13,7 +14,8 @@ import type { AddressInfo } from 'node:net';
 import { checkSteps, type CheckContext } from './elevatedCheck.ts';
 import { ELEVATED_CODE } from './elevatedRoute.ts';
 import { BASELINE_FAILED_LINE, baselineStep, runElevatedSteps } from './elevatedRun.ts';
-import { BASELINE_STEP_SRC, MACHINE_RE, RUNNER_PS1_SRC, RUNNER_SH_SRC, baselineDir, baselineLine, baselineRunnerState, baselineStepArgs, baselineTaskXml, lowerMode, parseBaselineStatus, repoMode, runnerConf, runnerFile } from './baselineRunner.ts';
+import { AGENT_NODE } from '../../server/agentNodePin.ts';
+import { BASELINE_STEP_SRC, MACHINE_RE, NODE_PIN_RE, RUNNER_PS1_SRC, RUNNER_SH_SRC, baselineDir, baselineLine, baselineRunnerState, baselineStepArgs, baselineTaskXml, lowerMode, parseBaselineStatus, repoMode, runnerConf, runnerFile } from './baselineRunner.ts';
 import { READ_LOG_TASK_SDDL } from './readLogTask.ts';
 
 const REPO_CONF = fs.readFileSync(path.join(import.meta.dirname, '..', '..', 'deploy', 'baseline-runner.conf'), 'utf8');
@@ -165,12 +167,30 @@ test('w7248: a baseline step that fails is a warning line, never a failed admini
 
 // ---- the runner itself, against a local stand-in for GitHub ----
 
-type Site = { sha: string; conf: string | undefined; tar: Buffer; hits: string[] };
+type Site = { sha: string; conf: string | undefined; tar: Buffer; hits: string[]; nodeZip?: { path: string; body: Buffer } };
 
-function tinyRepo(tmp: string): { sha: string; tar: Buffer; otherTar: Buffer } {
-  const repo = path.join(tmp, 'repo');
+/** w7327: the stand-in for scripts/worker/baselineEnforce.ts: it records its arguments and environment and prints what the test left in stub.say. */
+const STUB_ENFORCE = `import fs from 'node:fs';
+import path from 'node:path';
+const a = process.argv.slice(2);
+const dir = a[a.indexOf('--dir') + 1]!;
+fs.writeFileSync(path.join(dir, 'stub.out'), JSON.stringify({ argv: process.argv.slice(1), env: process.env, cwd: process.cwd() }));
+process.stdout.write(fs.readFileSync(path.join(dir, 'stub.say'), 'utf8'));
+`;
+
+const pinText = (p: { version: string; zip: string; sha256: string; exeSha256: string }) =>
+  `export const AGENT_NODE = {\n  version: '${p.version}',\n  zip: '${p.zip}',\n  sha256: '${p.sha256}',\n  exeSha256: '${p.exeSha256}',\n  treeSha256: '${'0'.repeat(64)}',\n} as const;\n`;
+
+let repoCount = 0;
+function tinyRepo(tmp: string, pin?: string): { sha: string; tar: Buffer; otherTar: Buffer } {
+  const repo = path.join(tmp, `repo${repoCount++}`);
   fs.mkdirSync(path.join(repo, 'scripts', 'worker'), { recursive: true });
   fs.writeFileSync(path.join(repo, 'scripts', 'worker', 'elevatedRun.ts'), '// the elevated steps\n');
+  fs.writeFileSync(path.join(repo, 'scripts', 'worker', 'baselineEnforce.ts'), STUB_ENFORCE);
+  if (pin !== undefined) {
+    fs.mkdirSync(path.join(repo, 'server'));
+    fs.writeFileSync(path.join(repo, 'server', 'agentNodePin.ts'), pin);
+  }
   const git = (...a: string[]) => {
     const r = spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false', '-c', 'core.autocrlf=false', ...a], { cwd: repo, encoding: 'buffer' });
     assert.equal(r.status, 0, r.stderr.toString());
@@ -208,6 +228,7 @@ async function serve(site: Site): Promise<{ base: string; close: () => Promise<v
       return res.writeHead(200).end(site.conf);
     }
     if (u === `/codeload/Final-Factory/ff-factory/tar.gz/${site.sha}`) return res.writeHead(200, { 'content-type': 'application/x-gzip' }).end(site.tar);
+    if (site.nodeZip && u === site.nodeZip.path) return res.writeHead(200, { 'content-type': 'application/zip' }).end(site.nodeZip.body);
     res.writeHead(404).end();
   });
   await new Promise<void>((r) => s.listen(0, '127.0.0.1', r));
@@ -284,13 +305,15 @@ test('w7248: the runner, run for real: warn fetches main\'s archive and records 
     assert.ok(site.hits.some((h) => h.startsWith('/codeload/')));
     assert.match(fs.readFileSync(path.join(r.dir, 'runner.log'), 'utf8'), /fetched ff-factory|warn only/);
 
-    // enforce in the repo: not built, acts as warn and says so
-    site.conf = 'default warn\nmachine lothdesktop enforce\n';
-    fs.writeFileSync(path.join(r.dir, 'runner.conf'), runnerConf('lothdesktop', 'mode=enforce\n'));
-    o = await r.go(srv.base);
-    assert.equal(o.code, 0, o.out);
-    assert.match(status(r.dir)!.result, /^enforce is not built yet \(w7248\): acted as warn/);
-    fs.writeFileSync(path.join(r.dir, 'runner.conf'), runnerConf('lothdesktop'));
+    // w7327: enforce on Linux and macOS is not on (review w7275 N1): acts as warn and says so. Windows enforce is the tests below.
+    if (process.platform !== 'win32') {
+      site.conf = 'default warn\nmachine lothdesktop enforce\n';
+      fs.writeFileSync(path.join(r.dir, 'runner.conf'), runnerConf('lothdesktop', 'mode=enforce\n'));
+      o = await r.go(srv.base);
+      assert.equal(o.code, 0, o.out);
+      assert.match(status(r.dir)!.result, /^enforce is not on for Linux and macOS until review w7275 N1 is settled \(docs\/worker-install\.md\): acted as warn; would run/);
+      fs.writeFileSync(path.join(r.dir, 'runner.conf'), runnerConf('lothdesktop'));
+    }
 
     // the way back with nobody at the machine: main sets the machine off; nothing is downloaded
     site.conf = 'default warn\nmachine lothdesktop off\n';
@@ -385,4 +408,254 @@ test('w7248, on Windows: the runner refuses a folder that inherits its rights or
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+// ---- w7327: enforce on Windows: the runner gets the commit's pinned node, runs the commit's baselineEnforce.ts with it, and puts its line in status ----
+
+const sha256 = (b: Buffer) => crypto.createHash('sha256').update(b).digest('hex');
+
+type NodeZip = { version: string; zip: string; body: Buffer; sha256: string; exeSha256: string };
+let nodeZipMemo: NodeZip | undefined;
+
+/** This test's own node.exe in a zip laid out as nodejs.org's (node-<version>-win-x64/node.exe), made by System32's tar.exe. Once per run. */
+function nodeZip(): NodeZip {
+  if (nodeZipMemo) return nodeZipMemo;
+  const version = 'v24.99.0';
+  const zip = `node-${version}-win-x64.zip`;
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), 'ffw-nodezip-'));
+  try {
+    const top = zip.slice(0, -4);
+    fs.mkdirSync(path.join(work, 'stage', top), { recursive: true });
+    fs.copyFileSync(process.execPath, path.join(work, 'stage', top, 'node.exe'));
+    const t = spawnSync(sys32('tar.exe'), ['-a', '-cf', path.join(work, zip), '-C', path.join(work, 'stage'), top], { encoding: 'utf8' });
+    assert.equal(t.status, 0, t.stdout + t.stderr);
+    const body = fs.readFileSync(path.join(work, zip));
+    nodeZipMemo = { version, zip, body, sha256: sha256(body), exeSha256: sha256(fs.readFileSync(process.execPath)) };
+    return nodeZipMemo;
+  } finally {
+    fs.rmSync(work, { recursive: true, force: true });
+  }
+}
+
+const pinOf = (z: NodeZip, over: Partial<Parameters<typeof pinText>[0]> = {}) => pinText({ version: z.version, zip: z.zip, sha256: z.sha256, exeSha256: z.exeSha256, ...over });
+const say = (r: Runner, text: string) => fs.writeFileSync(path.join(r.dir, 'stub.say'), text);
+const nodeHits = (s: Site) => s.hits.filter((h) => h.startsWith('/nodejs/')).length;
+const stubRan = (r: Runner) => fs.existsSync(path.join(r.dir, 'stub.out'));
+
+/** A Windows runner (local mode `local`) against a site whose archive has the stub baselineEnforce.ts and a pin of this test's node zip. */
+async function enforceSite(tmp: string, conf: string, local: 'warn' | 'enforce') {
+  const z = nodeZip();
+  const { sha, tar } = tinyRepo(tmp, pinOf(z));
+  const site: Site = { sha, conf, tar, hits: [], nodeZip: { path: `/nodejs/dist/${z.version}/${z.zip}`, body: z.body } };
+  const srv = await serve(site);
+  const r = windowsRunner(tmp);
+  fs.writeFileSync(path.join(r.dir, 'runner.conf'), runnerConf('lothdesktop', `mode=${local}\n`));
+  say(r, 'FFW-ENFORCE nothing-needed\n');
+  return { z, site, srv, r };
+}
+
+test('w7327, on Windows: enforce downloads the pinned node once, runs the commit\'s baselineEnforce.ts with it in a clean environment, and records its line', { skip: process.platform !== 'win32' }, async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ffw-baseline-'));
+  const { z, site, srv, r } = await enforceSite(tmp, 'default warn\nmachine lothdesktop enforce\n', 'enforce');
+  const leak = { NODE_OPTIONS: process.env.NODE_OPTIONS, FFW_LEAK: process.env.FFW_LEAK };
+  try {
+    process.env.NODE_OPTIONS = '--max-old-space-size=64';
+    process.env.FFW_LEAK = '1';
+    const made = 'read-log-task:ffreadlog-0123456789ab; baseline-runner:runner-aaaaaaaaaaaa';
+    say(r, `FFW-ENFORCE made=${made} skipped= failed=\n`);
+
+    // T1: the first run
+    let o = await r.go(srv.base);
+    assert.equal(o.code, 0, o.out);
+    const out = JSON.parse(fs.readFileSync(path.join(r.dir, 'stub.out'), 'utf8')) as { argv: string[]; env: Record<string, string>; cwd: string };
+    const script = path.join(r.dir, 'code', site.sha, 'scripts', 'worker', 'baselineEnforce.ts');
+    assert.deepEqual(out.argv.map((a) => a.toLowerCase()), [script, '--dir', r.dir, '--sha', site.sha, '--log', path.join(r.dir, 'enforce.log')].map((a) => a.toLowerCase()), 'the arguments are the fixed ones');
+    const env = Object.fromEntries(Object.entries(out.env).map(([k, v]) => [k.toLowerCase(), v]));
+    assert.deepEqual(Object.keys(env).sort(), ['path', 'systemroot', 'temp', 'tmp', 'windir'], 'nothing of the runner\'s own environment');
+    assert.equal(env.path!.toLowerCase(), path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32').toLowerCase());
+    assert.equal(env.temp!.toLowerCase(), path.join(r.dir, 'tmp').toLowerCase());
+    assert.ok(fs.statSync(path.join(r.dir, 'node', z.version, 'node.exe')).isFile());
+    assert.ok(!fs.existsSync(path.join(r.dir, '.node.zip')), 'the zip is not kept');
+    assert.equal(nodeHits(site), 1);
+    let st = status(r.dir)!;
+    assert.equal(st.effective, 'enforce');
+    assert.equal(st.enforce, 'ok');
+    assert.equal(st.made, made);
+    assert.equal(st.skipped, '');
+    assert.equal(st.failed, '');
+    assert.equal(st.node, z.version);
+    assert.match(st.result, new RegExp(`^enforce: made ${made}`));
+
+    // T2: the second run uses the cached node (and the archive's code is already there: one api hit)
+    fs.rmSync(path.join(r.dir, 'stub.out'));
+    site.hits.length = 0;
+    o = await r.go(srv.base);
+    assert.equal(o.code, 0, o.out);
+    assert.equal(nodeHits(site), 0, site.hits.join(' '));
+    assert.equal(site.hits.filter((h) => h.startsWith('/api/')).length, 1);
+    assert.ok(stubRan(r));
+
+    // a cached node.exe that is not the pin's is dropped and fetched again
+    fs.appendFileSync(path.join(r.dir, 'node', z.version, 'node.exe'), 'x');
+    site.hits.length = 0;
+    o = await r.go(srv.base);
+    assert.equal(o.code, 0, o.out);
+    assert.equal(nodeHits(site), 1);
+    assert.equal(sha256(fs.readFileSync(path.join(r.dir, 'node', z.version, 'node.exe'))), z.exeSha256);
+
+    // nothing needed
+    say(r, 'FFW-ENFORCE nothing-needed\n');
+    o = await r.go(srv.base);
+    assert.equal(o.code, 0, o.out);
+    st = status(r.dir)!;
+    assert.equal(st.enforce, 'nothing-needed');
+    assert.equal(st.made, '');
+    assert.match(st.result, /^enforce: nothing needed/);
+
+    // a step that failed: exit 1, what was made still said
+    say(r, 'FFW-ENFORCE made=baseline-runner:runner-aaaaaaaaaaaa skipped= failed=read-log-task:csc.exe failed\n');
+    o = await r.go(srv.base);
+    assert.equal(o.code, 1, o.out);
+    st = status(r.dir)!;
+    assert.equal(st.enforce, 'failed: read-log-task:csc.exe failed');
+    assert.equal(st.made, 'baseline-runner:runner-aaaaaaaaaaaa');
+    assert.match(st.result, /^enforce failed: read-log-task:csc\.exe failed/);
+
+    // no line, or one the runner does not read, or a script that fails: failed, never a guess
+    for (const [text, why] of [['', /printed no FFW-ENFORCE line/], ['FFW-ENFORCE hello\n', /not one this runner reads/], ['nothing here\n', /printed no FFW-ENFORCE line/]] as const) {
+      say(r, text);
+      o = await r.go(srv.base);
+      assert.equal(o.code, 1, o.out);
+      assert.match(status(r.dir)!.enforce, why);
+    }
+    fs.rmSync(path.join(r.dir, 'stub.say'));
+    o = await r.go(srv.base);
+    assert.equal(o.code, 1, o.out);
+    assert.match(status(r.dir)!.enforce, /^failed: node exited/);
+  } finally {
+    for (const [k, v] of Object.entries(leak)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    await srv.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('w7327, on Windows: a node zip or a node.exe that is not the pin\'s runs nothing and leaves no node behind', { skip: process.platform !== 'win32' }, async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ffw-baseline-'));
+  const { z, site, srv, r } = await enforceSite(tmp, 'default enforce\n', 'enforce');
+  const nothingLeft = () => {
+    assert.ok(!stubRan(r), 'baselineEnforce.ts did not run');
+    const nodeDir = path.join(r.dir, 'node');
+    assert.deepEqual(fs.existsSync(nodeDir) ? fs.readdirSync(nodeDir, { recursive: true }) : [], []);
+    assert.ok(!fs.existsSync(path.join(r.dir, '.node.zip')));
+  };
+  try {
+    // other bytes than the pin's sha256 (what a hijacked mirror would send)
+    site.nodeZip!.body = Buffer.concat([z.body, Buffer.from('x')]);
+    let o = await r.go(srv.base);
+    assert.equal(o.code, 1, o.out);
+    assert.match(status(r.dir)!.enforce, /^failed: the node zip downloaded is not the one the pin names/);
+    nothingLeft();
+
+    // not a zip at all, with the pin naming it: refused at the entry, not run
+    const junk = Buffer.from('not a zip');
+    const j = tinyRepo(tmp, pinOf(z, { sha256: sha256(junk) }));
+    site.sha = j.sha;
+    site.tar = j.tar;
+    site.nodeZip!.body = junk;
+    o = await r.go(srv.base);
+    assert.equal(o.code, 1, o.out);
+    assert.match(status(r.dir)!.enforce, /^failed: /);
+    nothingLeft();
+
+    // the right zip, a pin whose exeSha256 is not its node.exe's
+    const w = tinyRepo(tmp, pinOf(z, { exeSha256: 'f'.repeat(64) }));
+    site.sha = w.sha;
+    site.tar = w.tar;
+    site.nodeZip!.body = z.body;
+    o = await r.go(srv.base);
+    assert.equal(o.code, 1, o.out);
+    assert.match(status(r.dir)!.enforce, /^failed: node\.exe from the zip is not the one the pin names/);
+    nothingLeft();
+
+    // a pin the runner does not read (two version lines, or a zip name that is not the version's)
+    for (const bad of [`${pinOf(z)}export const X = {\n  version: 'v1.2.3',\n};\n`, pinOf(z, { zip: 'node-v1.2.3-win-x64.zip' }), pinOf(z, { version: 'v24.99.0 ' })]) {
+      const b = tinyRepo(tmp, bad);
+      site.sha = b.sha;
+      site.tar = b.tar;
+      o = await r.go(srv.base);
+      assert.equal(o.code, 1, o.out);
+      assert.match(status(r.dir)!.enforce, /^failed: .*(lines, not one|is not node-|has no)/);
+      nothingLeft();
+    }
+    assert.equal(site.hits.filter((h) => h.startsWith('/nodejs/') && !h.endsWith(z.zip)).length, 0);
+  } finally {
+    await srv.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('w7327, on Windows: enforce needs both the machine and the repo; warn at either, or off at the repo, fetches no node and runs nothing', { skip: process.platform !== 'win32' }, async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ffw-baseline-'));
+  const { site, srv, r } = await enforceSite(tmp, 'default enforce\nmachine lothdesktop enforce\n', 'warn');
+  const none = (effective: string) => {
+    assert.equal(status(r.dir)!.effective, effective);
+    assert.equal(status(r.dir)!.enforce, '');
+    assert.equal(nodeHits(site), 0, site.hits.join(' '));
+    assert.ok(!stubRan(r), 'baselineEnforce.ts did not run');
+  };
+  try {
+    // T5: warn at the machine, enforce at the repo; and the other way round
+    let o = await r.go(srv.base);
+    assert.equal(o.code, 0, o.out);
+    none('warn');
+    assert.match(status(r.dir)!.result, /^warn only: would run/);
+    fs.writeFileSync(path.join(r.dir, 'runner.conf'), runnerConf('lothdesktop', 'mode=enforce\n'));
+    site.conf = 'default warn\n';
+    o = await r.go(srv.base);
+    assert.equal(o.code, 0, o.out);
+    none('warn');
+
+    // T6: the way back with nobody at the machine: the repo says off, by machine, default or all; nothing at all is downloaded
+    for (const conf of ['default warn\nmachine lothdesktop off\n', 'default off\n', 'default enforce\nmachine lothdesktop enforce\nall off\n']) {
+      site.conf = conf;
+      site.hits.length = 0;
+      o = await r.go(srv.base);
+      assert.equal(o.code, 0, `${conf}\n${o.out}`);
+      none('off');
+      assert.ok(!site.hits.some((h) => h.startsWith('/codeload/')), `${conf}: ${site.hits.join(' ')}`);
+    }
+  } finally {
+    await srv.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('w7327: the runner reads the node pin with the expressions NODE_PIN_RE holds, once each, and they give the real AGENT_NODE', () => {
+  const text = fs.readFileSync(path.join(import.meta.dirname, '..', '..', 'server', 'agentNodePin.ts'), 'utf8');
+  const ps = fs.readFileSync(RUNNER_PS1_SRC, 'utf8');
+  for (const k of ['version', 'zip', 'sha256', 'exeSha256'] as const) {
+    assert.equal(text.match(new RegExp(NODE_PIN_RE[k].source, 'gm'))!.length, 1, k);
+    assert.equal(NODE_PIN_RE[k].exec(text)![1], AGENT_NODE[k], k);
+    assert.equal(NODE_PIN_RE[k].exec(text.replace(/\n/g, '\r\n'))![1], AGENT_NODE[k], `${k}, CRLF checkout`);
+    assert.ok(ps.includes(NODE_PIN_RE[k].source.replace(/'/g, "''")), `baselineRunner.ps1 holds the ${k} expression`);
+  }
+  assert.equal(AGENT_NODE.zip, `node-${AGENT_NODE.version}-win-x64.zip`, 'the runner builds the download from the version and checks the zip name against it');
+});
+
+test('w7327: under enforce the update\'s line says what the runner made and which steps still ask; a warn status reads as before', () => {
+  const sha = 'b'.repeat(40);
+  const e = parseBaselineStatus(`at=2026-11-30T10:17:00Z\nos=windows\nmachine=lothdesktop\nsha=${sha}\nlocal=enforce\nrepo=enforce\neffective=enforce\nresult=enforce: made x\nenforce=ok\nmade=read-log-task:ffreadlog-0123456789ab\nskipped=baseline-runner:the fetched runner does not parse\nfailed=\nnode=v24.22.1\n`);
+  assert.ok(e);
+  assert.deepEqual([e.enforce, e.made, e.skipped, e.failed, e.node], ['ok', 'read-log-task:ffreadlog-0123456789ab', 'baseline-runner:the fetched runner does not parse', '', 'v24.22.1']);
+  const l = baselineLine('current', e, 'the firewall rules', 'win32');
+  assert.match(l, /^Baseline runner \(w7327, enforce\): last ran 2026-11-30T10:17:00Z, ff-factory bbbbbbbbbbbb, mode enforce \(this machine enforce, main enforce\)/);
+  assert.match(l, /Enforce: ok, made read-log-task:ffreadlog-0123456789ab, skipped baseline-runner:the fetched runner does not parse\./);
+  assert.match(l, /every other administrator step this update takes \(the firewall rules\) still asks\.$/);
+  assert.doesNotMatch(l, /would need no administrator prompt/);
+  const w = parseBaselineStatus(`at=x\nsha=${sha}\neffective=warn\nresult=warn only: would run X\nwould=X\n`)!;
+  assert.deepEqual([w.enforce, w.made, w.skipped, w.failed, w.node], ['', '', '', '', ''], 'a status from before w7327');
+  assert.match(baselineLine('current', w, 'the firewall rules', 'win32'), /^Baseline runner \(w7248, warn only\)/);
 });

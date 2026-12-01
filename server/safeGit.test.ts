@@ -44,6 +44,7 @@ const NOT_GIT: Record<string, string> = {
   'scripts/worker/unixTools.ts|exe': "the root's pinned node (<root>/daemon/node-<version>/bin/node), asked only its version (pinnedNode, w6919)",
   'server/agentNode.ts|exe': "the root's pinned node (<root>/daemon/node-<version>/bin/node), asked only its version (pinnedPosixNode, w7004)",
   'scripts/worker/elevatedRun.ts|cmd': 'System32 powershell.exe and icacls.exe by full path (systemExe), for the elevated steps\' protected route (w7036)',
+  'scripts/worker/baselineEnforce.ts|psExe': 'System32 powershell.exe by full path (elevatedTools), for the baseline runner\'s enforce reads as SYSTEM (w7327)',
   'server/spawnThread.ts|m.cmd': 'whatever execFileOffThread is given: its callers fence git (proc.run), and the lint checks each caller as a spawner (w6077)',
   'server/spawnThread.ts|cmd': 'the same, on the main thread when the spawn thread is off: its callers fence git (proc.run; w6077)',
   'server/spawnThread.ts|s.cmd': 'an agent host (node and its script), started detached by launchDetached for machine/agentHost.ts launchHost, never git (w6639)',

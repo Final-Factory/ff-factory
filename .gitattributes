@@ -5,3 +5,7 @@ server/gitHooks/* text eol=lf
 # (SC1017) there. Their test fixtures are compared byte for byte, so they stay LF as well.
 *.sh text eol=lf
 deploy/vm/** text eol=lf
+# w7327 (review w7339): the Windows baseline runner hashes these as main's archive serves them (LF); a CRLF checkout would
+# name another runner and helper, and the runner and the update would swap them back and forth every hour.
+scripts/worker/baselineRunner.ps1 text eol=lf
+machine/winReadLog.cs text eol=lf

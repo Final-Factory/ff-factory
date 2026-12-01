@@ -1178,9 +1178,9 @@ lothsahn: "Build a small root/SYSTEM baseline runner on every OS, installed once
 takes no input from workers." An update over the daemon's link runs unelevated (Windows: an InteractiveToken task; macOS:
 a gui LaunchAgent; Linux: `systemd-run --user`), so whatever it must do as an administrator asks a person: the UAC prompt
 of elevate.ts, or sudo at a terminal. The baseline runner is the way to stop asking: a program of the machine's own,
-SYSTEM's or root's, that makes those steps itself from ff-factory main. This PR ships it **warn only**: it fetches main and
-records what it would run and that an update would skip the prompt; it runs nothing elevated. Turning it on (enforce) is
-its own PR, on lothsahn's go.
+SYSTEM's or root's, that makes those steps itself from ff-factory main. w7248 shipped it **warn only**: it fetches main and
+records what it would run and that an update would skip the prompt; it runs nothing elevated. w7327 builds **enforce for
+Windows only** (below); no machine has it on until a PR to `deploy/baseline-runner.conf` says so, on lothsahn's go.
 
 Where it is:
 
@@ -1203,16 +1203,58 @@ What it takes from a worker: nothing. No arguments (the task and units name a fi
   into `<folder>/code/<sha>` as the runner's own files, nothing writable by others. Only the current and previous commit's
   code are kept.
 
-It writes `status` (`at`, `os`, `machine`, `sha`, `local`, `repo`, `effective`, `result`, `would`) and `runner.log` (the
-last 400 to 800 lines) in its folder; both are readable by every account, so an unelevated update reads them.
+It writes `status` (`at`, `os`, `machine`, `sha`, `local`, `repo`, `effective`, `result`, `would`; under enforce on Windows
+also `enforce`, `made`, `skipped`, `failed`, `node`) and `runner.log` (the last 400 to 800 lines) in its folder; both are
+readable by every account, so an unelevated update reads them.
 
 The mode it acts on is the lower of `runner.conf`'s and the repo's (`deploy/baseline-runner.conf`: `default <mode>` and
-`machine <machine id> <mode>` lines, and an `all <mode>` line that caps every machine whatever its name, w7327). `enforce`
-is not built: a runner given it acts as warn and says so.
+`machine <machine id> <mode>` lines, and an `all <mode>` line that caps every machine whatever its name, w7327). On Linux
+and macOS `enforce` is not on (review w7275 N1, below): a runner given it acts as warn and says so.
+
+**Enforce on Windows (w7327).** Under effective `enforce` the runner, once it has checked and extracted the commit's code,
+runs that commit's own `scripts/worker/baselineEnforce.ts` as SYSTEM, with the node that commit's `server/agentNodePin.ts`
+pins. The runner reads the pin with anchored regexes (one `version`, `zip`, `sha256` and `exeSha256` line each; a test
+holds them equal to `NODE_PIN_RE` and to the real file), downloads the zip from nodejs.org over https (at most 64 MB,
+SHA-256 checked), reads only the entry `node-<version>-win-x64/node.exe` out of it (no path the zip gives, at most 256 MB),
+checks that file's SHA-256 against `exeSha256`, and caches it at `<folder>\node\<version>\node.exe` (re-checked every run;
+the newest other version is kept, older ones deleted). Node runs with an environment the runner makes from System32 alone
+(`SystemRoot`, `windir`, `PATH`, and `TEMP` and `TMP` in `<folder>\tmp`), and only these arguments: `--dir`, `--sha`,
+`--log`.
+
+`baselineEnforce.ts` makes at most two of the installer's existing administrator steps, in this order, each only when the
+machine is off the fetched code, from inputs a worker cannot write (the folder, or the SYSTEM task's registration after
+`readLogTaskVerdict` has passed it):
+
+- `read-log-task add <SID>`: the registered read log task, when it runs as SYSTEM from its admin-only folder and either its
+  helper differs from the one the fetched `machine/winReadLog.cs` builds or its folder is no longer admin-only. The SID is
+  the one in the task's own `--serve ffw-readlog <SID>` argument, checked as a SID. A missing task, or one a user runs, is
+  the update's prompt's, never this step's. Nothing needed runs nothing: the step restarts the read log's server, so it is
+  never run when current.
+- `baseline-runner add <machine>`: the runner itself, when the fetched `baselineRunner.ps1`'s hash differs from the
+  installed one and the file parses as PowerShell (checked by Windows PowerShell's own parser, on the file, before the
+  step). `<machine>` is `runner.conf`'s. It goes last, so the run's words are written before the task is re-registered.
+
+It makes no firewall, key, dev-drive or removal step: those keep their prompt. It prints one line, `FFW-ENFORCE
+nothing-needed` or `FFW-ENFORCE made=<kind:name; ...> skipped=<kind:why; ...> failed=<kind:why; ...>`, which the runner
+copies into `status`. A failure (no node, a pin it does not read, a step that failed, no line) is `enforce=failed: <why>`
+and exit 1; nothing else on the machine changes. Because `baselineEnforce.ts` and the node both come from the commit the
+runner has just checked, the trust is the same as warn's: main on GitHub over https (lothsahn: "On main is enough").
+
+*Status timing.* The runner writes `status` after node returns. A run whose refresh re-registers this very task (the
+runner's own) may be ended before that; the next hour's runner, now the new one, writes it, and `runner.log` has a line
+before node runs. Not verified: whether `schtasks /create /f` ends a running instance of the task it replaces.
+
+*Not done here:* the update does not know that the runner owns a step (no "ownership"): an update's own administrator steps
+still ask as before, and its line says which ones enforce does not make. Turning enforce on for a machine is a PR of its own
+(a `machine <name> enforce` line plus `mode=enforce` in that machine's `runner.conf`, set by an administrator).
 
 **The way back with nobody at the machine**: a commit to main setting the machine (or the default) to `off` or `warn`, or
 `all off`, which stops every runner whatever name it has. Runners installed before w7327 ignore `all`: for them, `default
 off` with every `machine` line removed. Every runner reads the mode before it fetches any code, within the hour.
+One exception (review w7339): under enforce a runner replaces itself with main's once main's parses. A runner on main
+that parses but fails when it runs reaches every enforcing Windows machine within the hour and cannot read main again to
+mend itself. It fails closed (nothing runs elevated, so off holds in effect), and the way back is the update's prompted
+`baseline-runner add`, as before enforce.
 
 **Review w7275's notes (w7327)**: N2 to N7 settled, N1 open:
 
@@ -1224,14 +1266,17 @@ off` with every `machine` line removed. Every runner reads the mode before it fe
   such gap: its step runs from the protected copy (ELEVATED_CODE). The command the person runs (`node
   scripts/worker/worker.ts ...`) is in the checkout too, so no check inside it can settle N1: that needs a sudo command
   that takes the step and the runner from main itself, not from the checkout. Until then **Linux and macOS stay warn**,
-  and enforce there is not turned on.
+  and enforce there is not turned on: the sh runner given `enforce` acts as warn and says why, and the Linux unit is not
+  widened (w7327).
 - **N2, the machine's name.** The name comes from root.json, which a worker can write. The install now names only a new
   runner: an elevated step keeps the `machine=` already in `runner.conf` (`runnerConf`, baselineStep.sh), so a worker
   cannot rename a machine to dodge a `machine <id> off` line. `all off` stops a runner whatever its name.
 - **N5, links in the archive.** The code has one (`AGENTS.md`); none is kept. Windows lists the archive's links and leaves
   each out by name (tar.exe would follow or fail on them), then removes any reparse point left, never following it;
   Linux and macOS remove every link after extracting and refuse a tree holding anything but files and folders. A
-  link that leaves the tree is tested (baselineRunner.test.ts).
+  link that leaves the tree is tested (baselineRunner.test.ts). On Windows the `--exclude` of links is best effort (bsdtar
+  escapes some names), so the reparse-point walk is the guard, and node's stderr never reaches PowerShell 5.1 as an error
+  record (the tar calls run with `$ErrorActionPreference = 'Continue'`, the node run is a `Process`).
 - **N6, the archive's check.** The pax `comment=<sha>` names the commit; it is not a hash of the content. A content check
   against the API's tree sha would come from the same GitHub over the same TLS, so it adds no trust (lothsahn: "On main
   is enough"); left as is.
@@ -1241,6 +1286,8 @@ off` with every `machine` line removed. Every runner reads the mode before it fe
   is checked like the runner's other files and cut to its last 64 KB once it passes 256 KB. The empty
   `CapabilityBoundingSet=` and the read-only system are right for warn and would make every administrator step fail:
   Linux enforce must give the unit the capabilities and write paths its steps need (review w7330).
+
+Also: N3 is fixed in #1767; N4's mode check is done, its macOS ACL check is left (only root can set an ACL).
 
 Removing it: the uninstall's elevated step (Windows) or sudo step (Linux, macOS), or `worker.ts baseline-runner --remove
 --root <root>` at a terminal.
@@ -1261,6 +1308,8 @@ How it goes in:
 Every update then says one line, `Baseline runner (w7248, warn only): ...`: installed or not (or an older runner), its
 last run's time, commit and result, and, when this update had administrator steps to do, that with enforce on the runner
 would make them itself as SYSTEM or root and this update would need no administrator prompt for them.
+Where the Windows runner has enforced, the line is `Baseline runner (w7327, enforce): ...` and says what it made and
+skipped, and that every other administrator step of the update still asks.
 
 What it does not change: macOS privacy (TCC) is not root's to grant. The read log's eslogger (w7024) still needs Full
 Disk Access granted once by a person at the Mac, runner or not.
