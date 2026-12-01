@@ -161,7 +161,8 @@ import { benchTicketFor, pythonExe, queueTickets, refreshTrustedBenchAsync, type
 import { runSteamJob } from './steamUpload.ts';
 import { holdsOwnTicket, resumeRevokes, revokeTicket } from './benchRevoke.ts';
 import { readBenchHours } from './benchHours.ts';
-import { TestHistorySpool } from './testHistorySpool.ts';
+import { TestHistorySpool, testHistoryEnv } from './testHistorySpool.ts';
+import { ensureOwnDir } from './ownDir.ts';
 import { TimedRunner, timedRunEnv } from './timedRunner.ts';
 import { GAME_DATA_VARIABLE, PLAYER_HOME_VARIABLE, legacyGameDataRoot, sandboxGameDataDirs, sandboxGameDataEnv, workerGameDataDir, workerPlayerHomeDir } from './gameData.ts';
 import { findFixtures, listFixtures, offeredDir, sendFixture } from './labFixtures.ts';
@@ -4858,16 +4859,26 @@ export class Daemon {
     // w5616: the sandbox's own shell-groups subfolder, which the worker's zsh writes in when it exists (shellGroups.ts zshenvText). Best effort: without it the shell writes to the top folder.
     if (spec.sandbox && this.shellGroupsOn) {
       try {
-        fs.mkdirSync(shellGroupsSlotDir(this.slotMailbox, spec.sandbox), { recursive: true });
+        // ensureOwnDir: a link a worker planted there (it can write the top folder) is replaced by a real folder (review P3 on #1807).
+        ensureOwnDir(shellGroupsSlotDir(this.slotMailbox, spec.sandbox));
       } catch {
         /* the top folder still takes the shell's lines */
+      }
+    }
+    // w5616: the sandbox's own test-history spool folder, which the game's editor recorder writes in (FF_TEST_HISTORY_DIR); the daemon reads every sandbox's folder (testHistorySpool.ts). Best effort: without it the recorder keeps to the shared folder.
+    const history = spec.sandbox ? testHistoryEnv(this.cfg.root, spec.sandbox) : {};
+    for (const [name, dir] of Object.entries(history)) {
+      try {
+        ensureOwnDir(dir);
+      } catch {
+        delete history[name]; // not made: the recorder keeps to the shared folder
       }
     }
     // w5565: a sandbox agent keeps the workers' uv cache; the daemon's own (Medium) one is read-only to it. w5693: and its uv tool folder.
     const uv = spec.sandbox ? sandboxUvEnv({ ...process.env, ...spec.env }, this.cfg.root) : {};
     // w5615: with the shared lock, its own clones of the tool caches and audit folder, and player_slots.py asks the broker.
     const slotOwn = this.lockEnvFor(spec.sandbox);
-    return { ...spec, ...lock, stdioMcp: this.stdioMcpFor(spec), claudeExecutable, ...(fence ? { fence } : {}), ...(low?.transcripts ? { transcriptLabels: true } : {}), env: { ...withoutMaxEvents(spec.env, !!spec.sandbox), ...ghMachine, ...uv, ...slotOwn, ...(fence ? fenceEnv(fence) : {}), ...this.agentTempEnv(info.id, !!spec.sandbox), ...(maxFile ? { FF_MAX_EVENTS: maxFile } : {}), ...slot, ...this.rpcEnv(info.id, spec.sandbox), ...app, ...NO_CLAUDE_UPDATES, ...(claudeExecutable ? { [AGENT_CLAUDE_ENV]: claudeExecutable } : {}), ...lowVars, ...ghOwn, ...groups, ...workerSshSpecEnv(this.cfg.workerSsh) } };
+    return { ...spec, ...lock, stdioMcp: this.stdioMcpFor(spec), claudeExecutable, ...(fence ? { fence } : {}), ...(low?.transcripts ? { transcriptLabels: true } : {}), env: { ...withoutMaxEvents(spec.env, !!spec.sandbox), ...ghMachine, ...uv, ...slotOwn, ...(fence ? fenceEnv(fence) : {}), ...this.agentTempEnv(info.id, !!spec.sandbox), ...(maxFile ? { FF_MAX_EVENTS: maxFile } : {}), ...slot, ...this.rpcEnv(info.id, spec.sandbox), ...app, ...NO_CLAUDE_UPDATES, ...(claudeExecutable ? { [AGENT_CLAUDE_ENV]: claudeExecutable } : {}), ...lowVars, ...ghOwn, ...groups, ...history, ...workerSshSpecEnv(this.cfg.workerSsh) } };
   }
 
   /**

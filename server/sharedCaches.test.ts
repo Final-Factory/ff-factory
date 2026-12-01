@@ -161,7 +161,8 @@ test("w5745: one rule gives a sandbox agent and its editor the workers' uv folde
   for (const v of Object.values(want)) assert.ok(v.startsWith(path.join(r, 'cache') + path.sep) && !v.includes('cache-medium'), v);
   // (b) the editor of a sandbox gets the same, with its game data folder kept
   const ed = sandboxEditorEnv({ ...daemon, [GAME_DATA_VARIABLE]: path.resolve('/data') }, 'slot1', r);
-  assert.deepEqual({ ...ed, [GAME_DATA_VARIABLE]: undefined }, { ...want, [GAME_DATA_VARIABLE]: undefined });
+  assert.deepEqual({ ...ed, [GAME_DATA_VARIABLE]: undefined, FF_TEST_HISTORY_DIR: undefined }, { ...want, [GAME_DATA_VARIABLE]: undefined, FF_TEST_HISTORY_DIR: undefined });
+  assert.ok(ed.FF_TEST_HISTORY_DIR?.endsWith(path.join('test-history', 'slot1')), 'w5616: and its own test-history spool folder');
   assert.ok(ed[GAME_DATA_VARIABLE]?.includes('slot1'));
   assert.deepEqual(sandboxEditorEnv(daemon, 'slot1', undefined), {}, 'no root: nothing moves');
   // (a) the Seatbelt fence's env sets no uv folder of its own, so it cannot disagree with sandboxUvEnv

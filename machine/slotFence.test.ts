@@ -46,11 +46,12 @@ test("slotWriteSet: the slot's sandbox, editor temp, cache clones, game data and
     '/w/gamedata/sandboxes/slot2',
     '/w/tmp/ffa-2e0b7acb',
     '/w/tmp/ffa-abc',
+    '/w/test-history/slot2',
   ].map((p) => path.resolve(p)));
   // Folders elsewhere than the root's defaults follow the config.
   assert.deepEqual(
     slotWriteSet({ root, sandbox: 's1', sandboxRoot: '/d/sb', tempDir: '/d/t', gameDataBase: '/g' }),
-    ['/d/sb/s1', '/w/tmp/editor-s1', '/w/cache/slots/s1', '/g/sandboxes/s1'].map((p) => path.resolve(p)),
+    ['/d/sb/s1', '/w/tmp/editor-s1', '/w/cache/slots/s1', '/g/sandboxes/s1', '/w/test-history/s1'].map((p) => path.resolve(p)),
   );
   for (const p of slotWriteSet({ root, sandbox: 'slot2', sessions: ['x'] })) assert.ok(p.includes('slot2') || p.endsWith('ffa-x'), p);
 });
@@ -65,6 +66,14 @@ test("slotWriteSet: with slotsDir, the slot's own procs and shell-groups subfold
   // A name that is no sandbox id would give the shared top folders: those are never one slot's.
   const bad = slotWriteSet({ root, sandbox: '../x', slotsDir: '/w/unity-slots' });
   assert.ok(!bad.some((p) => p === path.resolve('/w/unity-slots/procs') || p === path.resolve('/w/unity-slots/shell-groups')));
+});
+
+test("slotWriteSet: the slot's own test-history spool folder (w5616), never the shared top folder", () => {
+  const root = '/w';
+  assert.ok(slotWriteSet({ root, sandbox: 'slot2' }).includes(path.resolve('/w/test-history/slot2')));
+  assert.ok(slotWriteSet({ root, sandbox: 'slot2', slotsDir: '/w/unity-slots' }).includes(path.resolve('/w/test-history/slot2')));
+  // A name that is no sandbox id would give the shared top folder (or a path outside it): never one slot's.
+  for (const bad of ['../x', '', 'a/b', '.hidden']) assert.ok(!slotWriteSet({ root, sandbox: bad }).some((p) => p.includes('test-history')), bad);
 });
 
 test('slotFenceWatched: every open root folder but the sandboxes and those locked already', () => {
@@ -100,6 +109,14 @@ test("slotOwnedTop: a slot's or a session's own entry in a shared folder is skip
   assert.ok(!own('/w/claude', '.claude.json'));
   assert.ok(!own('/w/home', 'ffa-x'), 'only in the temp root');
   assert.ok(!slotOwnedTop({ root: '/w' })('/w/cache', 'uv'), 'shared lock off: the caches close with the per-slot fence');
+});
+
+test("slotOwnedTop: each slot's folder in the test-history spool is skipped; a spool file or another name written at its top is not (w5616)", () => {
+  const own = slotOwnedTop({ root: '/w' });
+  assert.ok(own('/w/test-history', 'slot2'));
+  assert.ok(!own('/w/test-history', '20261120T120000000-0000000a.json'), 'a record at the top (an older recorder) stays logged');
+  assert.ok(!own('/w/test-history', '..x') && !own('/w/test-history', '.hidden'));
+  assert.ok(!own('/w/other', 'slot2'));
 });
 
 test("slotOwnedTop: with tempDir moved, editor temps in <root>/tmp are still a slot's own (w6851)", () => {
