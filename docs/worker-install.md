@@ -1304,9 +1304,12 @@ links in `code\<sha>` (AGENTS.md, a link to CLAUDE.md), and the install step's f
 could replace that runner. The install step now removes the links in `code` first (`baselineClearCodePs`), and nothing
 else, only when the folder and `code` pass the runner's own rule (no link, owned by Administrators or SYSTEM, nobody else
 granted more than read and run). It never follows a link: each entry is looked at first, a link is removed as itself, and
-only a folder that is no link is walked into. Every file stays, since the keep check of w7354 reads main's runner from
-`code\<sha>`. Otherwise it leaves everything, and the folder check refuses as before. Linux and macOS need none of this: their step refuses links only at the folder's top,
-and their runner always removed the archive's links.
+only a folder that is no link and passes the same rule is walked into, so nobody but an administrator can swap it for a
+link mid-walk (review w7387 P2); one that fails stops the walk with `FFW-KEPT`. Every file stays, since the keep check of
+w7354 reads main's runner from `code\<sha>`. Otherwise it leaves everything, and the folder check refuses as before.
+Linux and macOS need none of this: their step (`baselineStep.sh`) refuses links only at the folder's top (`-maxdepth 1`),
+so a deeper root-owned link from an old runner passes it, and git archives carry no hard links for its `-links +1` check.
+(Their runner removes the archive's links only since e473283b; the first one, 3437aeef, kept them, and that is still fine.)
 
 *Not done here:* the update does not know that the runner owns a step (no "ownership"): an update's own administrator steps
 still ask as before, and its line says which ones enforce does not make. Turning enforce on for a machine is a PR of its own

@@ -175,7 +175,8 @@ export function baselineDirWin(programData: string): string {
  * Administrators or SYSTEM (or the account running this), and nobody else granted more than read and run; the folder's
  * rights its own. Anything else is left as it is (FFW-KEPT), and the folder check refuses as before. Nothing is
  * followed: each entry is looked at first, a link (a symbolic link or a junction, file or folder) is removed as itself, and
- * only a folder that is no link is walked into. No file is deleted. No argument comes from a worker: the folder is the install's own.
+ * only a folder that is no link and passes the same rule is walked into (review w7387 P2: then nobody but an
+ * administrator can swap it for a link mid-walk; one that fails stops the walk, FFW-KEPT). No file is deleted. No argument comes from a worker: the folder is the install's own.
  */
 export function baselineClearCodePs(dir: string): string {
   const q = dir.replace(/'/g, "''");
@@ -203,7 +204,12 @@ function Unlink([IO.FileSystemInfo]$i) {
     $script:links++
     return
   }
-  if ($i -is [IO.DirectoryInfo]) { foreach ($c in $i.GetFileSystemInfos()) { Unlink $c } }
+  if ($i -is [IO.DirectoryInfo]) {
+    # review w7387 P2: walk into a folder only once it passes the same rule, so nobody but an administrator can swap it
+    $why = Locked $i $false
+    if ($why) { throw "FFW-KEPT $why" }
+    foreach ($c in $i.GetFileSystemInfos()) { Unlink $c }
+  }
 }
 $d = [IO.DirectoryInfo]::new('${q}')
 $c = [IO.DirectoryInfo]::new([IO.Path]::Combine($d.FullName, 'code'))
@@ -212,7 +218,13 @@ $why = Locked $d $true
 if (-not $why) { $why = Locked $c $false }
 if ($why) { "FFW-KEPT $why"; exit 0 }
 $script:links = 0
-foreach ($e in $c.GetFileSystemInfos()) { Unlink $e }
+try {
+  foreach ($e in $c.GetFileSystemInfos()) { Unlink $e }
+} catch {
+  $m = "$($_.Exception.Message)"
+  if ($m -like 'FFW-KEPT *') { "$m (after $script:links link(s) removed)"; exit 0 }
+  throw
+}
 "FFW-UNLINKED $script:links"
 `;
 }

@@ -801,7 +801,7 @@ test('w7374: the runner writes its log best-effort, so a write that throws reach
   assert.match(ps, /  try \{\n    if \(\[IO\.File\]::Exists\(\$lp\)\)[\s\S]*?\n  \} catch \{ \}/, 'the trim is best-effort too');
 });
 
-test('w7327 (LothDesktop): the install step removes the links in the old runner\'s code cache, as links and never followed, and no file, and only from a locked folder', { skip: process.platform !== 'win32' }, () => {
+test('w7327 (LothDesktop): the install step removes the links in the old runner\'s code cache, as links and never followed, and no file, and only from a locked folder', { skip: process.platform !== 'win32' }, (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ffw-clear-'));
   const ps = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
   const clear = (dir: string) => spawnSync(ps, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', baselineClearCodePs(dir)], { encoding: 'utf8' });
@@ -823,6 +823,8 @@ test('w7327 (LothDesktop): the install step removes the links in the old runner\
     } catch {
       fileLink = false;
     }
+    // review w7387 P3.5: say which leg ran
+    t.diagnostic(fileLink ? 'the file symbolic link leg ran' : 'no file symbolic link here (EPERM): junctions only');
     fs.symlinkSync(outside, path.join(sha, 'junction'), 'junction');
     fs.symlinkSync(outside, path.join(sha, 'scripts', 'deep'), 'junction');
     fs.mkdirSync(path.join(r.dir, 'code', 'b'.repeat(40)));
@@ -847,6 +849,19 @@ test('w7327 (LothDesktop): the install step removes the links in the old runner\
     assert.equal(fs.readFileSync(path.join(outside, 'keep.txt'), 'utf8'), 'not the cache', 'a link is never followed');
     assert.ok(fs.existsSync(r.file) && fs.existsSync(path.join(r.dir, 'runner.conf')));
     assert.match(clear(r.dir).stdout, /^FFW-UNLINKED 0$/m, 'again: nothing left to remove');
+
+    // review w7387 P2: a folder below `code` that others may write is never walked into (it could be swapped for a link)
+    const sub = path.join(sha, 'scripts');
+    fs.symlinkSync(outside, path.join(sub, 'deep'), 'junction');
+    const gs = spawnSync(sys32('icacls.exe'), [sub, '/grant', '*S-1-5-32-545:(OI)(CI)M'], { encoding: 'utf8' });
+    assert.equal(gs.status, 0, gs.stdout + gs.stderr);
+    o = clear(r.dir);
+    assert.equal(o.status, 0, o.stdout + o.stderr);
+    assert.match(o.stdout, /^FFW-KEPT .*scripts lets .* do more than read and run/m);
+    assert.ok(fs.existsSync(path.join(sub, 'deep')), 'nothing removed inside a folder others may write');
+    const rs = spawnSync(sys32('icacls.exe'), [sub, '/remove:g', '*S-1-5-32-545'], { encoding: 'utf8' });
+    assert.equal(rs.status, 0, rs.stdout + rs.stderr);
+    assert.match(clear(r.dir).stdout, /^FFW-UNLINKED 1$/m);
 
     // `code` itself a link: left as it is
     fs.chmodSync(path.join(sha, 'scripts', 'ro.ts'), 0o666);
