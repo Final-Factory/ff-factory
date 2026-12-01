@@ -165,6 +165,62 @@ export function baselineDirWin(programData: string): string {
 }
 
 /**
+ * w7354 (review w7348 finding 4): what the install's step does with a runner that, under enforce, replaced itself with
+ * main's. `warn` (now): it says it would keep it and places this install's as before; `enforce`: it keeps it (writes,
+ * re-registers and deletes nothing). A constant in the code, never an argument or an environment variable a worker sets.
+ */
+export const KEEP_ENFORCE_RUNNER: 'warn' | 'enforce' = 'warn';
+
+/** The mode runner.conf's text sets at the machine, or undefined. */
+export function localRunnerModeOf(conf: string | undefined): 'off' | 'warn' | 'enforce' | undefined {
+  return /^mode=(off|warn|enforce)\s*$/m.exec(conf ?? '')?.[1] as 'off' | 'warn' | 'enforce' | undefined;
+}
+
+/** A status older than this says the runner is not running each hour, so a self-refresh is not counted on. */
+export const KEEP_STATUS_MAX_AGE_MS = 3 * 3600_000;
+
+/**
+ * w7354: the runner to keep rather than overwrite, or undefined to place this install's. Kept only when all hold, each
+ * read from the admin-only folder: runner.conf says `mode=enforce`; the last status (newer than KEEP_STATUS_MAX_AGE_MS)
+ * says `effective=enforce` and a commit; that commit's fetched `baselineRunner.ps1` (`mainName`, from <dir>\code\<sha>)
+ * names a runner that is in the folder; and it is not this install's (then it is the same runner: nothing to keep).
+ * A missing runner, warn, off, a stale or unread status, or main's runner not in the folder: placed as before. Never kept
+ * when this step runs from fetched code (`fromFetched`): that is the runner's own refresh to main's newer commit (E1,
+ * baselineEnforce.ts), whose status still names the commit before.
+ */
+export function enforceKeepsRunner(i: { conf: string | undefined; status: BaselineStatus | undefined; now: Date; installName: string; mainName: string | undefined; present: string[]; fromFetched: boolean }): string | undefined {
+  if (i.fromFetched || localRunnerModeOf(i.conf) !== 'enforce') return undefined;
+  const st = i.status;
+  if (!st || st.effective !== 'enforce' || !/^[0-9a-f]{40}$/.test(st.sha)) return undefined;
+  const at = Date.parse(st.at);
+  if (!Number.isFinite(at) || i.now.getTime() - at > KEEP_STATUS_MAX_AGE_MS || at - i.now.getTime() > 10 * 60_000) return undefined;
+  if (!i.mainName || i.mainName === i.installName || !i.present.includes(i.mainName)) return undefined;
+  return i.mainName;
+}
+
+/**
+ * w7354: whether `source` (the runner this step would place, beside the running code) lies in <dir>\code: the runner's
+ * own enforce run, from the commit it fetched into the admin-only folder. Elevated updates run from the daemon's checkout
+ * or the protected copy, never from there, and only administrators and SYSTEM write there.
+ */
+export function runsFromFetched(dir: string, source: string): boolean {
+  const norm = (p: string) => path.win32.resolve(p).replace(/[\\/]+$/, '').toLowerCase();
+  return norm(source).startsWith(`${norm(path.win32.join(dir, 'code'))}\\`);
+}
+
+/** w7354: the runner name main's fetched code gives (<dir>\code\<sha>\scripts\worker\baselineRunner.ps1), or undefined. */
+export function fetchedRunnerName(dir: string, sha: string): string | undefined {
+  if (!/^[0-9a-f]{40}$/.test(sha)) return undefined;
+  const p = path.win32.join(dir, 'code', sha, 'scripts', 'worker', 'baselineRunner.ps1');
+  try {
+    if (!fs.lstatSync(p).isFile()) return undefined;
+    return runnerFile('win32', p).name;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
  * Runs elevated (Windows): the folder made admin-only (the read log's prep, readLogTaskPrepPs), the runner copied in from
  * this code (in the protected copy, the checked copy, w7036) and checked by its hash after the write, runner.conf written
  * (the machine's mode kept), the task registered and started. `powershell` is System32's (elevatedTools).
@@ -180,6 +236,12 @@ export async function installBaselineRunner(o: { machine: string; powershell: st
     if (p.code !== 0 || !/^FFW-READY /m.test(p.stdout)) throw new Error(`making ${dir} admin-only${when} exited ${p.code}: ${(p.stderr || p.stdout).trim().slice(-300)}`);
   };
   await prep('');
+  // w7354: a runner that replaced itself with main's under enforce is kept, not overwritten by this (maybe older) code.
+  // Read only from the folder just checked admin-only: runner.conf, status and the commit the runner fetched.
+  const status = readBaselineStatus(dir);
+  const keep = enforceKeepsRunner({ conf: readOrUndefined(path.win32.join(dir, 'runner.conf')), status, now: new Date(), installName: r.name, mainName: status ? fetchedRunnerName(dir, status.sha) : undefined, present: fs.readdirSync(dir).filter((f) => /^runner-[0-9a-f]{12}\.ps1$/.test(f)), fromFetched: runsFromFetched(dir, o.source ?? RUNNER_PS1_SRC) });
+  if (keep && KEEP_ENFORCE_RUNNER === 'enforce') return [`The baseline runner (w7354): kept ${keep}, main's, which the runner placed itself under enforce; this install's ${r.name} is not main's, so nothing was written, registered or deleted.`];
+  const keepLine = keep ? `The baseline runner (w7354, warn only): under enforce it would keep ${keep} (main's, placed by the runner itself) rather than this install's ${r.name}; this install's is placed as before, and the runner puts main's back at its next hourly run.` : undefined;
   const runner = path.win32.join(dir, r.name);
   fs.writeFileSync(runner, r.source);
   const back = crypto.createHash('sha256').update(fs.readFileSync(runner)).digest('hex');
@@ -201,7 +263,7 @@ export async function installBaselineRunner(o: { machine: string; powershell: st
   if (c.code !== 0) throw new Error(`registering the ${BASELINE_TASK} task exited ${c.code}: ${(c.stderr || c.stdout).trim().slice(-300)}`);
   for (const f of fs.readdirSync(dir)) if (/^runner-[0-9a-f]{12}\.ps1$/.test(f) && f !== r.name) fs.rmSync(path.win32.join(dir, f), { force: true });
   const st = await o.run('schtasks.exe', ['/run', '/tn', BASELINE_TASK]);
-  const out = [`The baseline runner (w7248, warn only): the ${BASELINE_TASK} task runs ${runner} as SYSTEM at boot and every hour, from a folder only administrators can write; it fetches ff-factory main and records what it would run.`];
+  const out = [...(keepLine ? [keepLine] : []), `The baseline runner (w7248, warn only): the ${BASELINE_TASK} task runs ${runner} as SYSTEM at boot and every hour, from a folder only administrators can write; it fetches ff-factory main and records what it would run.`];
   if (st.code !== 0) out.push(`WARNING: the ${BASELINE_TASK} task is registered but did not start now (${(st.stderr || st.stdout).trim().slice(-200)}); it runs at the next hour.`);
   return out;
 }
