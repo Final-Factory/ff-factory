@@ -721,7 +721,7 @@ which needs Full Disk Access (eslogger(1)). So, as on Windows, only a small help
 `.lens-scout`), and the helper's peer check binds each helper to one daemon's launchd job. So each daemon gets its own
 helper instance, named from its service (`readLogInstance`, `machine/readLogNames.ts`). The main service keeps today's
 names: label `com.finalfactory.readlog`, socket `run/ffw-readlog.sock`. `com.fffactory.daemon.<x>` (`<x>` is
-`[a-z0-9][a-z0-9-]{0,39}`; any other name has no instance and the install says so) gets label
+`[a-z0-9][a-z0-9-]{0,31}`; any other name has no instance and the install says so) gets label
 `com.finalfactory.readlog.<x>`, plist `/Library/LaunchDaemons/com.finalfactory.readlog.<x>.plist` and socket
 `run/ffw-readlog-<x>.sock`. The folder, its `bin/` and `helper.log` are shared; each plist names its own `bin/ffreadlog-<hash>`,
 and an install keeps the builds another plist names. `remove` takes only its own plist and socket, and the folder only with

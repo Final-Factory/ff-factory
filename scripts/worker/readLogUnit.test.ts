@@ -59,7 +59,7 @@ test('w7367: readLogUnit.sh names the same instance, RuntimeDirectory and --sock
   const fn = script.slice(script.indexOf('instance_of() {'), script.indexOf('\naction='));
   const sh = (code: string, ...args: string[]) => spawnSync('/bin/sh', ['-c', `die() { echo "$*" >&2; exit 1; }\n${fn}\n${code}`, 'x', ...args], { encoding: 'utf8' });
   const line = script.split('\n').find((l) => l.startsWith('ExecStart='))!;
-  for (const unit of ['com.fffactory.daemon.service', 'com.fffactory.daemon.light-tree.service', 'com.fffactory.daemon.lens-scout.service', 'com.fffactory.daemon.a.service', `com.fffactory.daemon.${'a'.repeat(40)}.service`]) {
+  for (const unit of ['com.fffactory.daemon.service', 'com.fffactory.daemon.light-tree.service', 'com.fffactory.daemon.lens-scout.service', 'com.fffactory.daemon.a.service', `com.fffactory.daemon.${'a'.repeat(32)}.service`]) {
     const inst = readLogInstance(unit);
     const r = sh('instance_of "$1"; echo "$inst|$UNIT|$sockarg"', unit);
     assert.equal(r.stdout.trim(), `${inst.linuxRuntimeDir}|/etc/systemd/system/${inst.linuxUnit}|${inst.suffix ? ` --socket ${inst.linuxSocket}` : ''}`, r.stderr);
@@ -67,7 +67,7 @@ test('w7367: readLogUnit.sh names the same instance, RuntimeDirectory and --sock
     const e = sh(`DIR=${LINUX_READ_LOG_HELPER_DIR} sha=${SHA} uid=1000 unit=$1; instance_of "$1"; cat <<EOF\n${line}\nRuntimeDirectory=$inst\nEOF`, unit);
     assert.equal(e.stdout, `${readLogExecStart(1000, unit, SHA)}\nRuntimeDirectory=${inst.linuxRuntimeDir}\n`, e.stderr);
   }
-  for (const bad of ['d.service', 'ffw-readlog-test.service', 'com.fffactory.daemon..service', 'com.fffactory.daemon.-x.service', 'com.fffactory.daemon.X.service', 'com.fffactory.daemon.a.b.service', `com.fffactory.daemon.${'a'.repeat(41)}.service`]) {
+  for (const bad of ['d.service', 'ffw-readlog-test.service', 'com.fffactory.daemon..service', 'com.fffactory.daemon.-x.service', 'com.fffactory.daemon.X.service', 'com.fffactory.daemon.a.b.service', `com.fffactory.daemon.${'a'.repeat(33)}.service`]) {
     assert.match(sh('instance_of "$1"', bad).stderr, /not a daemon unit with a read log instance/, bad);
     assert.throws(() => readLogInstance(bad), /no read log instance/, bad);
   }

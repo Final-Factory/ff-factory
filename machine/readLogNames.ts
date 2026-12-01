@@ -31,8 +31,8 @@ export const MAC_READ_LOG_PLIST = `/Library/LaunchDaemons/${MAC_READ_LOG_LABEL}.
  * instance is the names above, so an install made before w7367 needs no migration; the helper's folders stay shared.
  */
 export const MAIN_DAEMON_SERVICE = 'com.fffactory.daemon';
-/** What follows the main service's name in another daemon's: lower-case letters, digits and hyphens, at most 40. Also in readLogUnit.sh and linuxReadLog.py. */
-export const READ_LOG_INSTANCE_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
+/** What follows the main service's name in another daemon's: lower-case letters, digits and hyphens, at most 32 (the Mac socket path stays under sun_path's 104 bytes, review w7380). Also in readLogUnit.sh and linuxReadLog.py. */
+export const READ_LOG_INSTANCE_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
 
 export interface ReadLogInstance {
   /** '' for the main daemon, else the part of its service after `com.fffactory.daemon.`. */

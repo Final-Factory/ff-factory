@@ -3,7 +3,7 @@
 # text as `sudo -- /bin/sh -c "<this>" ffw-readlog-step add <uid> <unit> <sha256>`, the helper's source on stdin, or
 # `... remove [<unit>]`. Several daemons of one account (w7367) each have their own instance, named from the daemon's unit:
 # com.fffactory.daemon.service is ffw-readlog (the names before w7367), com.fffactory.daemon.<x>.service is ffw-readlog-<x>
-# (<x>: lower-case letters, digits and hyphens, at most 40). The helper's folder is shared by the instances. Root reads no path the account chose: the helper comes on stdin and is taken only with the SHA-256 given
+# (<x>: lower-case letters, digits and hyphens, at most 32). The helper's folder is shared by the instances. Root reads no path the account chose: the helper comes on stdin and is taken only with the SHA-256 given
 # on the command line; every path here is fixed. The lessons of w7008's review of the Windows helper (ff-factory #1658):
 #   - the helper's folder is root's from the moment it is made (mkdir -m 0755 under root-owned parents), and one that is
 #     there but not root's alone, or holds anything root did not put there, is refused, never trusted nor deleted (F1);
@@ -45,7 +45,7 @@ instance_of() {
     x=${1#com.fffactory.daemon.}
     x=${x%.service}
     case $x in '' | -* | *[!a-z0-9-]*) die "not a daemon unit with a read log instance: $1" ;; esac
-    [ ${#x} -le 40 ] || die "not a daemon unit with a read log instance: $1"
+    [ ${#x} -le 32 ] || die "not a daemon unit with a read log instance: $1"
     inst=ffw-readlog-$x
     sockarg=" --socket /run/$inst/readlog.sock"
     ;;

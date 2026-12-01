@@ -693,9 +693,12 @@ test('w7367: the main daemon\'s instance is today\'s names; another daemon\'s ar
   assert.deepEqual(readLogInstance('com.fffactory.daemon.light-tree.service'), lt, 'the unit of the same daemon');
   assert.equal(readLogInstance('com.fffactory.daemon.lens-scout').macSocket, `${MAC_READ_LOG_DIR}/run/ffw-readlog-lens-scout.sock`);
   assert.equal(readLogInstance('com.fffactory.daemon.0').suffix, '0');
-  assert.equal(readLogInstance(`com.fffactory.daemon.${'a'.repeat(40)}`).suffix.length, 40);
+  const longest = readLogInstance(`com.fffactory.daemon.${'a'.repeat(32)}`);
+  assert.equal(longest.suffix.length, 32);
+  // w7380: a Mac socket path fits sun_path's 104 bytes with its NUL
+  assert.ok(Buffer.byteLength(longest.macSocket) <= 103, longest.macSocket);
   for (const bad of ['', 'x', 'com.fffactory.agent', 'com.fffactory.daemon.', 'com.fffactory.daemon.-x', 'com.fffactory.daemon.X', 'com.fffactory.daemon.a_b', 'com.fffactory.daemon.a.b', 'com.fffactory.daemon.a/b',
-    'com.fffactory.daemon.a b', 'com.fffactory.daemon..x', `com.fffactory.daemon.${'a'.repeat(41)}`, 'com.fffactory.daemonx', 'com.fffactory.daemon.x\n']) {
+    'com.fffactory.daemon.a b', 'com.fffactory.daemon..x', `com.fffactory.daemon.${'a'.repeat(33)}`, 'com.fffactory.daemonx', 'com.fffactory.daemon.x\n']) {
     assert.throws(() => readLogInstance(bad), /has no read log instance/, JSON.stringify(bad));
   }
 });

@@ -49,7 +49,7 @@ GRACE_S = 3.0
 PATH_CACHE = 50000
 SOCKET = '/run/ffw-readlog/readlog.sock'
 # w7367: one instance a daemon of the account: /run/ffw-readlog-<x>/readlog.sock (<x> as machine/readLogNames.ts READ_LOG_INSTANCE_RE)
-SOCKET_RE = re.compile(r'/run/ffw-readlog(-[a-z0-9][a-z0-9-]{0,39})?/readlog\.sock')
+SOCKET_RE = re.compile(r'/run/ffw-readlog(-[a-z0-9][a-z0-9-]{0,31})?/readlog\.sock')
 
 # fanotify(7)
 FAN_CLASS_NOTIF = 0x0
@@ -1068,8 +1068,8 @@ def selftest():
     evs = list(Fanotify.events(None, memoryview(meta + info)))
     check(evs == [(4242, b'F' * 8, rec_handle, 'a.txt', False)], f'the fanotify record parses: {evs}')
     # w7367: the instance's socket (--socket) is one of ffw-readlog's own folders and nothing else
-    check(all(SOCKET_RE.fullmatch(p) for p in (SOCKET, '/run/ffw-readlog-light-tree/readlog.sock', '/run/ffw-readlog-a/readlog.sock', '/run/ffw-readlog-' + 'a' * 40 + '/readlog.sock')), 'the main and the instances\' sockets are accepted')
-    check(not any(SOCKET_RE.fullmatch(p) for p in ('/run/ffw-readlog-/readlog.sock', '/run/ffw-readlog--x/readlog.sock', '/run/ffw-readlog-X/readlog.sock', '/run/ffw-readlog-' + 'a' * 41 + '/readlog.sock',
+    check(all(SOCKET_RE.fullmatch(p) for p in (SOCKET, '/run/ffw-readlog-light-tree/readlog.sock', '/run/ffw-readlog-a/readlog.sock', '/run/ffw-readlog-' + 'a' * 32 + '/readlog.sock')), 'the main and the instances\' sockets are accepted')
+    check(not any(SOCKET_RE.fullmatch(p) for p in ('/run/ffw-readlog-/readlog.sock', '/run/ffw-readlog--x/readlog.sock', '/run/ffw-readlog-X/readlog.sock', '/run/ffw-readlog-' + 'a' * 33 + '/readlog.sock',
                                                '/run/ffw-readlog-a/b/readlog.sock', '/run/ffw-readlog-a/../x/readlog.sock', '/run/ffw-readlog/other.sock', '/run/other/readlog.sock',
                                                '/tmp/ffw-readlog/readlog.sock', '/run/ffw-readlog-a.b/readlog.sock', '/run/ffw-readlog-a/readlog.sock\n', '')), 'any other path is refused')
     print(json.dumps({'event': 'selftest', 'failed': fails}))
