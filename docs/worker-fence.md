@@ -911,10 +911,13 @@ reviewers, standing agents, and the subagents and forks inside them; `server/lau
     review, measured on BEAST); the `bash` a worker's PATH finds is `usr\bin\bash.exe`, which is refused;
   - `ssh-keygen`, `ssh-add` and `ssh-keyscan` by name, which have no stub (the guard refuses them by text); none of them
     logs in to another machine.
-
-  Git started from PowerShell or cmd (`Git\cmd\git.exe`, whose launcher puts Git's `/usr/bin` first for git's
-  children) is not a gap: with GIT_SSH_COMMAND removed, git finds the refusing `ssh.exe` first (w7381's review on BEAST,
-  and measured on LothDesktop: `git ls-remote ssh://…` from both shells printed the refusal).
+  - git started from PowerShell or cmd (`Git\cmd\git.exe`) with GIT_SSH_COMMAND removed: its launcher puts Git's
+    `/usr/bin` first for git's children, so git runs Git's own ssh, not the refusing one (measured live on LothDesktop
+    on 2026-12-01 with workerSsh refuse, `V:\ffw\tools\git`: `git ls-remote ssh://m5/...` reached m5 and stopped at
+    "Host key verification failed"; from Git Bash the same command printed the refusal). That ssh is Git Bash's, which
+    under isolation looks for `~/.ssh` in the worker's own home, so it holds none of the person's keys: the read log
+    showed no reads of `C:\Users\<person>\.ssh` after the switch (measured). An earlier note here called this case
+    covered; the live check showed otherwise.
 
   What covers them: the guard rule, where the command it reads shows the ssh word (an `ssh.exe` at any path is a client
   word), and GIT_SSH_COMMAND for git while it stays set; nothing covers them hidden from the guard (built in a variable,
