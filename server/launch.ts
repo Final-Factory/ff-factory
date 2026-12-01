@@ -587,7 +587,7 @@ export function workerIsolationFor(sandbox: string, processEnv: NodeJS.ProcessEn
       console.warn(`worker isolation: no home of its own for ${sandbox} (${(e as Error).message}): its gitconfig, gh, npm and HOME stay as before for this launch (w7343)`);
     }
   }
-  return isolationEnv({ parts, env, root, ...(home ? { home } : {}), identity: !!(identity?.name && identity.email), personHome });
+  return isolationEnv({ parts, env, root, ...(home ? { home } : {}), identity: !!(identity?.name && identity.email), personHome, warn: (line) => console.warn(line) });
 }
 
 /** The temp folder variables of an environment (TMP, TEMP, TMPDIR, FF_SYSTEM_TMPDIR), those that are set. */
