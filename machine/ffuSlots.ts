@@ -18,6 +18,8 @@
  * branch (rescueWork), never dropped. A worker that finds every slot held waits (`take --wait`, or wake_me) and never builds
  * elsewhere. The cargo registry is the machine's, inside the install folder (w5501): every
  * slot shares one CARGO_HOME, `<root>/cache/cargo` unless one already sits inside the root (sharedCaches.ts workerCargoHome).
+ * w5616: under daemon.json `sharedLock` warn or on, a sandbox worker's CARGO_HOME is its slot's own clone
+ * (`cache/slots/<sandbox>/cargo`, slotCaches.ts), which sits inside the root, so `take` keeps it.
  * Measured design: docs/ffu-sandboxes.md.
  *
  * w5870: the slots are in a folder workers write (Low on Windows), so a build there runs build scripts, target binaries and a

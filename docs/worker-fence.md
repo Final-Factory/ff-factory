@@ -1292,7 +1292,7 @@ m5's warn day, 2026-11-29 00:07:58 to 18:00:22 UTC (macOS; read by w5616's secon
 | `unity-slots/shell-groups` | 20 | each worker's shell (`machine/shellGroups.ts`) | done: each slot's own subfolder `shell-groups/<sandbox>` (below) |
 | `repo/config`, `FETCH_HEAD`, `objects` | 24 | git in a worktree sandbox | slot repos and `store_lock on` |
 | `test-history/` | 14 | the game repo's test recorder | done: each slot's own subfolder `test-history/<sandbox>` (below) |
-| `ffu-sandboxes`, `cache/cargo`, `tmp/bench-status`, `home/.unity-mcp` | 9 | ffu-slot, cargo, the bench queue client, the editor's HOME | `tmp/bench-status`: done, a worker's ticket keeps it in its own temp folder (`benchStatusDir`); the rest each its own route |
+| `ffu-sandboxes`, `cache/cargo`, `tmp/bench-status`, `home/.unity-mcp` | 9 | ffu-slot, cargo, the bench queue client, the editor's HOME | `tmp/bench-status`: done, a worker's ticket keeps it in its own temp folder (`benchStatusDir`); `cache/cargo`: done, each slot's own clone ("Cargo home" below); the rest each its own route |
 
 **Unity slots mailbox** (w5616). Two folders in `<root>/unity-slots` were written by every slot, and each now has a route that
 is a folder of the writer's own. `unity-slot run --detach` writes `job-<id>.json` and `job-<id>.exit.json` to
@@ -1333,6 +1333,16 @@ folder throws, and the caller drops the variable.
 **Agent home** (w5616). With worker isolation on (w7343), a sandbox agent's HOME is `<root>/home/workers/<sandbox>`
 (`workerHomeDir`, `server/workerIsolation.ts`). `slotWriteSet` always holds it, and the warn watch skips `home/workers` as
 slot-owned (`slotOwnedTop`). The editors' entries beside it in `home` (`.config`, `.local`, `.unity-mcp`) stay watched.
+
+**Cargo home** (w5616). With `sharedLock` warn or on, a sandbox worker's CARGO_HOME is its slot's own clone,
+`cache/slots/<sandbox>/cargo`, made from `cache/cargo` like the other slot caches (`machine/slotCaches.ts` `SLOT_CACHE_TOOLS`),
+and `cache/cargo` becomes a seed: watched under warn, read-only under on (`machine/sharedLockPaths.ts` `SHARED_SEED_DIRS`).
+`ffu-slot take` keeps it, because `workerCargoHome` keeps a CARGO_HOME inside the root. Unlike uv, pip or npm, nothing is
+merged back into the seed: cargo trusts what sits in its home (`registry/src` is unpacked source it builds as is, and a
+`.crate` already in `registry/cache` is not checked again), so one slot's entry must never reach another. A crate the seed
+lacks is downloaded once per slot. The cost is one copy of the seed per sandbox: 619 MB on biscuit (measured 2026-12-01,
+`du -sh cache/cargo`). Where the daemon's CARGO_HOME sits elsewhere in the root (LothDesktop's `tools/cargo`), `cache/cargo`
+may be empty, and each slot then downloads its crates once.
 
 biscuit's warn lines from 2026-12-01 08:00 to 13:00 UTC, after the slot Claude homes, read by w5616 from the daemon's log:
 `test-history/` top 20 (each slot's own folder since #1813), `repo/config` 6 (the store lock's route), `claude/plugins/

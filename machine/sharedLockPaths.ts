@@ -9,7 +9,8 @@
  * folders Windows already keeps Medium (lowIntegrity.ts MEDIUM_TOOLS): node, low, unity-low, uv, gh, python and rust. The last four are
  * placed in `tools` on Windows only; on Mac and Linux they are paths that do not exist, which neither fence minds (Seatbelt
  * matches paths, and Landlock only skips the names it is given). Workers still write
- * cache/slots, cache/uv-tools, cache/uv-bin, cache/cargo, cache/xdg and the other tools children.
+ * cache/slots, cache/uv-tools, cache/uv-bin, cache/xdg and the other tools children; cache/cargo is a seed (w5616), each slot's
+ * CARGO_HOME its own clone.
  *
  * A folder on the way to a locked one (cache, cache/nuget, tools) is not locked, but its own entries are: a worker could
  * otherwise rename the locked folder out of it (a Low parent's FILE_DELETE_CHILD on Windows; Landlock's REMOVE right on the
@@ -21,7 +22,7 @@ import path from 'node:path';
 import { isLink } from '../server/fsLink.ts';
 
 /** The seeds of the cloned caches, under `<root>/cache` ('/'-separated). */
-export const SHARED_SEED_DIRS = ['uv', 'pip', 'npm', 'nuget/packages', 'upm', 'dotnet', 'ms-playwright'] as const;
+export const SHARED_SEED_DIRS = ['uv', 'pip', 'npm', 'nuget/packages', 'upm', 'dotnet', 'ms-playwright', 'cargo'] as const;
 /** The tools children the lock keeps from workers on every OS (lowIntegrity.ts MEDIUM_TOOLS, checked equal by its test). */
 export const SHARED_LOCK_TOOLS = ['node', 'low', 'unity-low', 'uv', 'gh', 'python', 'rust'] as const;
 /**
@@ -29,7 +30,7 @@ export const SHARED_LOCK_TOOLS = ['node', 'low', 'unity-low', 'uv', 'gh', 'pytho
  * rest; slotCaches.ts slotCacheDir). On Windows `cache` turns Medium, so a missing one could no longer be made by a worker:
  * the daemon makes them before it labels.
  */
-export const WORKER_CACHE_CHILDREN = ['slots', 'uv-tools', 'uv-bin', 'cargo', 'asset-store', 'determinism-audit', 'xdg'] as const;
+export const WORKER_CACHE_CHILDREN = ['slots', 'uv-tools', 'uv-bin', 'asset-store', 'determinism-audit', 'xdg'] as const;
 
 /** The locked paths relative to the root, '/'-separated. `withTools`: and the tools children (Windows keeps those already). */
 export function sharedLockRel(withTools = true): string[] {

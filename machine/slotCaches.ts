@@ -88,7 +88,10 @@ export interface SlotCacheTool {
  * pip: its http cache and built wheels are named by a hash. npm: _cacache is content-addressed (content-v2, index-v5).
  * NuGet: `<id>/<version>` with `.nupkg.metadata`, which NuGet writes last. Playwright: one folder per browser revision with
  * INSTALLATION_COMPLETE. UPM's cache is a registry mirror, named by package and version. .NET's CLI home holds a
- * first-run sentinel and tool shims: the slot's own.
+ * first-run sentinel and tool shims: the slot's own. cargo (w5616): CARGO_HOME, the slot's own and never merged back,
+ * because cargo trusts what sits in it (`registry/src` is unpacked source it builds as is, and a `.crate` already in
+ * `registry/cache` is not checked again), so one slot's entry must never reach another; a crate the seed lacks is
+ * downloaded once per slot. ffu-slot `take` keeps it (sharedCaches.ts workerCargoHome keeps a home inside the root).
  */
 export const SLOT_CACHE_TOOLS: readonly SlotCacheTool[] = [
   {
@@ -119,6 +122,7 @@ export const SLOT_CACHE_TOOLS: readonly SlotCacheTool[] = [
       dirs: [{ top: /^[^.]/, depth: 0, done: "INSTALLATION_COMPLETE" }],
     },
   },
+  { dir: "cargo", env: "CARGO_HOME" },
 ];
 
 /** The determinism audit's own folder per slot (FF_DETERMINISM_AUDIT_DIR): made empty, never cloned or merged. */
@@ -637,7 +641,7 @@ export class SlotCaches {
 /**
  * The folders "warn" watches for writes the daemon did not make, and "on" makes read-only to workers: the seeds of the cloned
  * caches, players (the broker installs and launches; machine/playersBroker.ts), the Library seed and tools. cache/slots,
- * cache/uv-tools, cache/uv-bin, cache/xdg and cache/cargo stay worker-writable (docs/worker-root.md: cargo is the next stage).
+ * cache/uv-tools, cache/uv-bin and cache/xdg stay worker-writable; cache/cargo is a seed since w5616 (each slot's CARGO_HOME is its own).
  */
 export function sharedLockedFolders(root: string): string[] {
   const c = sharedCacheDir(root);
