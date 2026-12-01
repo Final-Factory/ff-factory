@@ -261,11 +261,17 @@ function Stop-FFDaemon([switch]$Agents) {
   if ($Agents) { $marks += $hosts }
   $all = @(Get-CimInstance Win32_Process -Property ProcessId, ParentProcessId, Name, CommandLine, CreationDate)
   $kill = Get-FFKillSet $all $marks $hosts $Agents.IsPresent
+  # w7382: each process in the set is followed as the one the list saw (its id AND its start), never by id alone: an agent ends
+  # with its host (node puts a plain child in a job that ends it when its parent goes), so its id is free before the kill
+  # reaches it, and Windows reuses ids (w906). By id alone a newcomer that drew one would be killed, or waited on and named.
+  $born = @{}
+  foreach ($p in $all) { if ($kill.Contains([int]$p.ProcessId) -and $p.CreationDate) { $born[[int]$p.ProcessId] = $p.CreationDate.ToUniversalTime() } }
+  $runs = { param([int]$Id) $q = Get-Process -Id $Id -ErrorAction SilentlyContinue; if (-not $q) { return $false }; if (-not $born.ContainsKey($Id)) { return $true }; try { $s = $q.StartTime.ToUniversalTime() } catch { return $true }; [math]::Abs(($s - $born[$Id]).TotalMilliseconds) -lt 1 }
   $refused = New-Object System.Collections.Generic.HashSet[int]
-  foreach ($id in $kill) { try { Stop-Process -Id $id -Force -ErrorAction Stop } catch { if (Get-Process -Id $id -ErrorAction SilentlyContinue) { $null = $refused.Add($id) } } }
+  foreach ($id in $kill) { if (& $runs $id) { try { Stop-Process -Id $id -Force -ErrorAction Stop } catch { if (& $runs $id) { $null = $refused.Add($id) } } } }
   for ($i = 0; $i -lt 30; $i++) {
-    if (-not @($kill | Where-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue }).Count) { break }
-    if ($i -eq 10) { foreach ($id in $kill) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue } }
+    if (-not @($kill | Where-Object { & $runs $_ }).Count) { break }
+    if ($i -eq 10) { foreach ($id in $kill) { if (& $runs $id) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue } } }
     Start-Sleep -Milliseconds 500
   }
   # Asked only after every step that can hang in WMI (w6784) has returned: a hang before it leaves the old daemon up (w6866).
@@ -275,7 +281,7 @@ function Stop-FFDaemon([switch]$Agents) {
   # A survivor would answer beside the daemon started next (w1918: three daemons on LothLaptop): fail, naming it, instead.
   # w6784: except one that took its TerminateProcess and is still there 15 s later: it is stuck mid-exit in the kernel and runs
   # no code of its own again (BEAST, 2026-11-28: pid 16100 for hours), so it cannot answer; it is named and passed.
-  $left = @($kill | Where-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue })
+  $left = @($kill | Where-Object { & $runs $_ })
   $script:FFStuck = @($left | Where-Object { -not $refused.Contains($_) })
   $left = @($left | Where-Object { $refused.Contains($_) })
   if ($left.Count) { throw "the old daemon did not stop: pid(s) $($left -join ', ') refused Stop-Process and still run 15 s later; nothing new was started beside them" }

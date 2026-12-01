@@ -1933,7 +1933,14 @@ export const sessionTempDir = (root: string, sessionId: string) => path.join(roo
 /** The session whose temp folder (`ffa-<id>`, sessionTempDir) holds a file, from its path alone; undefined outside one. */
 export const tempFolderSession = (file: string): string | undefined => /[\\/]ffa-([\w-]{1,40})[\\/]/.exec(file)?.[1];
 
-/** The per-session temp folder as TMP, TEMP and TMPDIR, made if missing (called as the process starts). */
+/**
+ * The per-session temp folder as TMP, TEMP and TMPDIR, made if missing (called as the process starts). zsh's here-document
+ * files (TMPPREFIX, default /tmp/zsh) and Claude Code's own temp (CLAUDE_CODE_TMPDIR: its task output and its cc-socks
+ * messaging socket) go there too, on every OS (w5616): set only by the macOS fence before, at <root>/tmp/zsh and
+ * <root>/tmp/claude-code, they were one folder for every slot (m5's warn day, 2026-11-29: 278 of its 640 lines). Claude Code
+ * falls back to /tmp/cc-socks-<uid> for a socket path over 103 bytes; `<root>/tmp/ffa-<36-char id>/cc-socks/<pid>.sock`
+ * under /Users/<name>/ffw is about 90.
+ */
 export function sessionTempEnv(root: string, sessionId: string): Record<string, string> {
   const d = sessionTempDir(root, sessionId);
   try {
@@ -1943,5 +1950,5 @@ export function sessionTempEnv(root: string, sessionId: string): Record<string, 
     // which a fenced agent can neither write nor read.
     return systemTempEnv();
   }
-  return { TMP: d, TEMP: d, TMPDIR: d };
+  return { TMP: d, TEMP: d, TMPDIR: d, TMPPREFIX: path.join(d, 'zsh'), CLAUDE_CODE_TMPDIR: d };
 }

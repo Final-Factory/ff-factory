@@ -15,7 +15,7 @@ import { checkSteps, type CheckContext } from './elevatedCheck.ts';
 import { ELEVATED_CODE } from './elevatedRoute.ts';
 import { BASELINE_FAILED_LINE, baselineStep, runElevatedSteps } from './elevatedRun.ts';
 import { AGENT_NODE } from '../../server/agentNodePin.ts';
-import { BASELINE_STEP_SRC, MACHINE_RE, NODE_PIN_RE, RUNNER_PS1_SRC, RUNNER_SH_SRC, baselineDir, baselineLine, baselineFolderPs, baselineFolderVerdict, baselineRunnerDrift, baselineRunnerState, baselineStatusFresh, BASELINE_FETCH_FAILED, BaselineUnreadable, baselineReadPresent, readBaselineStatus, BASELINE_STATUS_MAX_AGE_MS, localRunnerMode, localRunnerModeOf, baselineStepArgs, baselineTaskXml, lowerMode, parseBaselineStatus, repoMode, runnerConf, runnerFile } from './baselineRunner.ts';
+import { BASELINE_STEP_SRC, baselineClearCodePs, MACHINE_RE, NODE_PIN_RE, RUNNER_PS1_SRC, RUNNER_SH_SRC, baselineDir, baselineLine, baselineFolderPs, baselineFolderVerdict, baselineRunnerDrift, baselineRunnerState, baselineStatusFresh, BASELINE_FETCH_FAILED, BaselineUnreadable, baselineReadPresent, readBaselineStatus, BASELINE_STATUS_MAX_AGE_MS, localRunnerMode, localRunnerModeOf, baselineStepArgs, baselineTaskXml, lowerMode, parseBaselineStatus, repoMode, runnerConf, runnerFile } from './baselineRunner.ts';
 import { READ_LOG_TASK_SDDL } from './readLogTask.ts';
 
 const REPO_CONF = fs.readFileSync(path.join(import.meta.dirname, '..', '..', 'deploy', 'baseline-runner.conf'), 'utf8');
@@ -799,4 +799,103 @@ test('w7374: the runner writes its log best-effort, so a write that throws reach
   const ps = fs.readFileSync(RUNNER_PS1_SRC, 'utf8').replace(/\r\n/g, '\n');
   assert.match(ps, /function Log\(\[string\]\$line\) \{\n  \$p = [^\n]*\n  for \([^\n]*\n    try \{ \[IO\.File\]::AppendAllText\(\$p, [^\n]*; return \} catch \{ Start-Sleep -Milliseconds 200 \}/);
   assert.match(ps, /  try \{\n    if \(\[IO\.File\]::Exists\(\$lp\)\)[\s\S]*?\n  \} catch \{ \}/, 'the trim is best-effort too');
+});
+
+test('w7327 (LothDesktop): the install step removes the links in the old runner\'s code cache, as links and never followed, and no file, and only from a locked folder', { skip: process.platform !== 'win32' }, (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ffw-clear-'));
+  const ps = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  // the test runs unelevated and owns its tree, so it trusts its own account (testOnlySid); the install step never does
+  const me = spawnSync(sys32('whoami.exe'), ['/user', '/fo', 'csv', '/nh'], { encoding: 'utf8' }).stdout.trim().split(',')[1]!.replace(/"/g, '');
+  const run = (dir: string, sid?: string) => spawnSync(ps, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', baselineClearCodePs(dir, sid)], { encoding: 'utf8' });
+  const clear = (dir: string) => run(dir, me);
+  try {
+    // outside the folder: what a link points at, which must survive
+    const outside = path.join(tmp, 'outside');
+    fs.mkdirSync(outside);
+    fs.writeFileSync(path.join(outside, 'keep.txt'), 'not the cache');
+    const r = windowsRunner(tmp);
+    const sha = path.join(r.dir, 'code', 'a'.repeat(40));
+    fs.mkdirSync(path.join(sha, 'scripts'), { recursive: true });
+    fs.writeFileSync(path.join(sha, 'CLAUDE.md'), 'x');
+    fs.writeFileSync(path.join(sha, 'scripts', 'ro.ts'), 'x');
+    fs.chmodSync(path.join(sha, 'scripts', 'ro.ts'), 0o444);
+    // as the old runner left it: AGENTS.md a link to CLAUDE.md (a file symbolic link needs a right a test may lack)
+    let fileLink = true;
+    try {
+      fs.symlinkSync(path.join(outside, 'keep.txt'), path.join(sha, 'AGENTS.md'), 'file');
+    } catch {
+      fileLink = false;
+    }
+    // review w7387 P3.5: say which leg ran
+    t.diagnostic(fileLink ? 'the file symbolic link leg ran' : 'no file symbolic link here (EPERM): junctions only');
+    fs.symlinkSync(outside, path.join(sha, 'junction'), 'junction');
+    fs.symlinkSync(outside, path.join(sha, 'scripts', 'deep'), 'junction');
+    fs.mkdirSync(path.join(r.dir, 'code', 'b'.repeat(40)));
+
+    // review w7388 P1: the account running the step is not trusted (elevated, it is the person's, which workers may share)
+    let o = run(r.dir);
+    assert.equal(o.status, 0, o.stdout + o.stderr);
+    assert.match(o.stdout, new RegExp(`^FFW-KEPT .*(is owned by|lets) ${me}`, 'm'));
+    assert.ok(fs.existsSync(path.join(sha, 'junction')), 'a folder the running account owns or may change is not walked');
+    assert.throws(() => baselineClearCodePs(r.dir, "x'); Remove-Item C:\\"), /not an account SID/);
+
+    // the folder lets Users write: left as it is, nothing deleted
+    const g = spawnSync(sys32('icacls.exe'), [r.dir, '/grant', '*S-1-5-32-545:(OI)(CI)M'], { encoding: 'utf8' });
+    assert.equal(g.status, 0, g.stdout + g.stderr);
+    o = clear(r.dir);
+    assert.equal(o.status, 0, o.stdout + o.stderr);
+    assert.match(o.stdout, /^FFW-KEPT .* lets .* do more than read and run/m);
+    assert.ok(fs.existsSync(path.join(sha, 'CLAUDE.md')), 'nothing deleted from a folder others may write');
+    const rm = spawnSync(sys32('icacls.exe'), [r.dir, '/remove:g', '*S-1-5-32-545'], { encoding: 'utf8' });
+    assert.equal(rm.status, 0, rm.stdout + rm.stderr);
+
+    // locked: only the links go, as links, at any depth; every file stays, and what a link points at is untouched
+    o = clear(r.dir);
+    assert.equal(o.status, 0, o.stdout + o.stderr);
+    assert.match(o.stdout, new RegExp(`^FFW-UNLINKED ${fileLink ? 3 : 2}$`, 'm'));
+    assert.deepEqual(fs.readdirSync(sha).sort(), ['CLAUDE.md', 'scripts']);
+    assert.deepEqual(fs.readdirSync(path.join(sha, 'scripts')), ['ro.ts'], 'a link deeper down goes too; the files stay');
+    assert.ok(fs.existsSync(path.join(r.dir, 'code', 'b'.repeat(40))), 'no folder deleted');
+    assert.equal(fs.readFileSync(path.join(outside, 'keep.txt'), 'utf8'), 'not the cache', 'a link is never followed');
+    assert.ok(fs.existsSync(r.file) && fs.existsSync(path.join(r.dir, 'runner.conf')));
+    assert.match(clear(r.dir).stdout, /^FFW-UNLINKED 0$/m, 'again: nothing left to remove');
+
+    // review w7387 P2: a folder below `code` that others may write is never walked into (it could be swapped for a link)
+    const sub = path.join(sha, 'scripts');
+    fs.symlinkSync(outside, path.join(sub, 'deep'), 'junction');
+    const gs = spawnSync(sys32('icacls.exe'), [sub, '/grant', '*S-1-5-32-545:(OI)(CI)M'], { encoding: 'utf8' });
+    assert.equal(gs.status, 0, gs.stdout + gs.stderr);
+    o = clear(r.dir);
+    assert.equal(o.status, 0, o.stdout + o.stderr);
+    assert.match(o.stdout, /^FFW-KEPT .*scripts lets .* do more than read and run/m);
+    assert.ok(fs.existsSync(path.join(sub, 'deep')), 'nothing removed inside a folder others may write');
+    const rs = spawnSync(sys32('icacls.exe'), [sub, '/remove:g', '*S-1-5-32-545'], { encoding: 'utf8' });
+    assert.equal(rs.status, 0, rs.stdout + rs.stderr);
+    assert.match(clear(r.dir).stdout, /^FFW-UNLINKED 1$/m);
+
+    // `code` itself a link: left as it is
+    fs.chmodSync(path.join(sha, 'scripts', 'ro.ts'), 0o666);
+    fs.rmSync(path.join(r.dir, 'code'), { recursive: true });
+    fs.symlinkSync(outside, path.join(r.dir, 'code'), 'junction');
+    o = clear(r.dir);
+    assert.match(o.stdout, /^FFW-KEPT .*code is a link/m);
+    assert.ok(fs.existsSync(path.join(outside, 'keep.txt')));
+    fs.rmdirSync(path.join(r.dir, 'code'));
+
+    // no cache, or no folder: nothing to do
+    assert.match(clear(r.dir).stdout, /^FFW-NOCODE$/m);
+    assert.match(clear(path.join(tmp, 'none')).stdout, /^FFW-NOCODE$/m);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('w7327 (LothDesktop): the install step removes the links in the code cache before its folder check, and says why when it could not', () => {
+  const src = fs.readFileSync(path.join(import.meta.dirname, 'baselineRunner.ts'), 'utf8').replace(/\r\n/g, '\n');
+  const at = (s: string) => { const i = src.indexOf(s); assert.ok(i > 0, s); return i; };
+  assert.ok(at("'-Command', baselineClearCodePs(dir)]);") < at("    await prep('');\n"), 'unlinked before the first folder check');
+  assert.match(src, /the links in its code cache were not removed: \$\{kept\}/);
+  // review w7388 P1: as the install step calls it, only Administrators and SYSTEM are trusted, never the running account
+  assert.match(baselineClearCodePs('X'), /^\$okSids = @\('S-1-5-32-544', 'S-1-5-18'\)$/m);
+  assert.doesNotMatch(baselineClearCodePs('X'), /GetCurrent/);
 });
