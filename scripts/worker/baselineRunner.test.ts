@@ -15,7 +15,7 @@ import { checkSteps, type CheckContext } from './elevatedCheck.ts';
 import { ELEVATED_CODE } from './elevatedRoute.ts';
 import { BASELINE_FAILED_LINE, baselineStep, runElevatedSteps } from './elevatedRun.ts';
 import { AGENT_NODE } from '../../server/agentNodePin.ts';
-import { BASELINE_STEP_SRC, baselineClearCodePs, MACHINE_RE, NODE_PIN_RE, RUNNER_PS1_SRC, RUNNER_SH_SRC, baselineDir, baselineLine, baselineFolderPs, baselineFolderVerdict, baselineRunnerDrift, baselineRunnerState, baselineStatusFresh, BASELINE_FETCH_FAILED, BaselineUnreadable, baselineReadPresent, readBaselineStatus, BASELINE_STATUS_MAX_AGE_MS, localRunnerMode, localRunnerModeOf, baselineStepArgs, baselineTaskXml, lowerMode, parseBaselineStatus, repoMode, runnerConf, runnerFile } from './baselineRunner.ts';
+import { BASELINE_STEP_SRC, baselineClearCodePs, MACHINE_RE, NODE_PIN_RE, RUNNER_PS1_SRC, RUNNER_SH_SRC, baselineDir, baselineLine, baselineFolderPs, baselineFolderVerdict, baselineRunnerDrift, baselineRunnerState, baselineStatusFresh, BASELINE_FETCH_FAILED, BaselineUnreadable, baselineReadPresent, readBaselineStatus, BASELINE_STATUS_MAX_AGE_MS, localRunnerMode, localRunnerModeOf, baselineStepArgs, baselineTaskXml, lowerMode, parseBaselineStatus, repoMode, runnerConf, runnerFile, KEEP_ENFORCE_RUNNER, KEEP_STATUS_MAX_AGE_MS, enforceKeepsRunner, fetchedRunnerName, runsFromFetched } from './baselineRunner.ts';
 import { READ_LOG_TASK_SDDL } from './readLogTask.ts';
 
 const REPO_CONF = fs.readFileSync(path.join(import.meta.dirname, '..', '..', 'deploy', 'baseline-runner.conf'), 'utf8');
@@ -738,6 +738,55 @@ test('w7327: under enforce the update\'s line says what the runner made and whic
   const w = parseBaselineStatus(`at=x\nsha=${sha}\neffective=warn\nresult=warn only: would run X\nwould=X\n`)!;
   assert.deepEqual([w.enforce, w.made, w.skipped, w.failed, w.node], ['', '', '', '', ''], 'a status from before w7327');
   assert.match(baselineLine('current', w, 'the firewall rules', 'win32'), /^Baseline runner \(w7248, warn only\)/);
+});
+
+test('w7354: under enforce the install step keeps a runner that replaced itself with main\'s; anything else is placed as before', () => {
+  const now = new Date('2026-12-02T10:00:00Z');
+  const sha = 'a'.repeat(40);
+  const st = (o: Record<string, string> = {}) => parseBaselineStatus(Object.entries({ at: '2026-12-02T09:17:01Z', sha, local: 'enforce', repo: 'enforce', effective: 'enforce', result: 'ok', ...o }).map(([k, v]) => `${k}=${v}`).join('\n') + '\n');
+  const base = { conf: 'machine=lothdesktop\nmode=enforce\n', status: st(), now, installName: 'runner-111111111111.ps1', mainName: 'runner-222222222222.ps1', present: ['runner-222222222222.ps1'], fromFetched: false };
+  assert.equal(KEEP_ENFORCE_RUNNER, 'warn', 'warn first: the step only says what it would keep');
+  assert.equal(enforceKeepsRunner(base), 'runner-222222222222.ps1', 'an older daemon\'s elevated step would overwrite main\'s runner');
+  assert.equal(enforceKeepsRunner({ ...base, fromFetched: true }), undefined, 'the runner\'s own refresh (E1) to main\'s newer commit is never held back');
+  assert.equal(enforceKeepsRunner({ ...base, conf: 'machine=lothdesktop\nmode=warn\n' }), undefined, 'warn at the machine');
+  assert.equal(enforceKeepsRunner({ ...base, conf: undefined }), undefined, 'no runner.conf (a new install)');
+  assert.equal(enforceKeepsRunner({ ...base, status: st({ effective: 'warn' }) }), undefined, 'main caps it at warn: it does not replace itself');
+  assert.equal(enforceKeepsRunner({ ...base, status: undefined }), undefined, 'no status yet');
+  assert.equal(enforceKeepsRunner({ ...base, status: st({ at: new Date(now.getTime() - KEEP_STATUS_MAX_AGE_MS - 1000).toISOString() }) }), undefined, 'a status hours old: the runner is not running');
+  assert.equal(enforceKeepsRunner({ ...base, status: st({ at: '2026-12-03T10:00:00Z' }) }), undefined, 'a status from the future');
+  assert.equal(enforceKeepsRunner({ ...base, status: st({ sha: '' }) }), undefined, 'no commit fetched');
+  assert.equal(enforceKeepsRunner({ ...base, present: [] }), undefined, 'a missing runner is placed');
+  assert.equal(enforceKeepsRunner({ ...base, present: ['runner-333333333333.ps1'] }), undefined, 'the runner there is not main\'s');
+  assert.equal(enforceKeepsRunner({ ...base, mainName: undefined }), undefined, 'main\'s runner unread');
+  assert.equal(enforceKeepsRunner({ ...base, mainName: base.installName, present: [base.installName] }), undefined, 'the install\'s runner is main\'s: nothing to keep');
+  assert.equal(localRunnerModeOf('machine=x\nmode=enforce\r\n'), 'enforce');
+  assert.equal(localRunnerModeOf('mode=enforced\n'), 'off', 'the runner reads another word as off');
+});
+
+test('w7354: the runner\'s own refresh is told apart by where its code lies, and main\'s runner name is read from the fetched commit', () => {
+  const w32 = path.win32.join;
+  const dir = w32('C:', 'ProgramData', 'FFFactoryBaseline');
+  assert.equal(runsFromFetched(dir, w32(dir, 'code', 'a'.repeat(40), 'scripts', 'worker', 'baselineRunner.ps1')), true);
+  assert.equal(runsFromFetched(dir, w32('c:', 'programdata', 'ffFactoryBaseline', 'CODE', 'x', 'baselineRunner.ps1')), true, 'case-insensitive');
+  assert.equal(runsFromFetched(dir, w32('V:', 'ffw', 'daemon', 'src', 'scripts', 'worker', 'baselineRunner.ps1')), false, 'the daemon\'s checkout');
+  assert.equal(runsFromFetched(dir, w32(dir, 'codex', 'baselineRunner.ps1')), false, 'a sibling whose name starts with code');
+  assert.equal(runsFromFetched(dir, `${dir}${path.win32.sep}code${path.win32.sep}..${path.win32.sep}runner.ps1`), false, 'no way out with ..');
+  assert.equal(runsFromFetched(dir, w32(dir, 'code')), false, 'the code folder itself is no runner');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ffw-w7354-'));
+  try {
+    const sha = 'b'.repeat(40);
+    const w = path.join(tmp, 'code', sha, 'scripts', 'worker');
+    fs.mkdirSync(w, { recursive: true });
+    fs.writeFileSync(path.join(w, 'baselineRunner.ps1'), 'main\'s runner\n');
+    const want = `runner-${crypto.createHash('sha256').update('main\'s runner\n').digest('hex').slice(0, 12)}.ps1`;
+    if (process.platform === 'win32') {
+      assert.equal(fetchedRunnerName(tmp, sha), want);
+      assert.equal(fetchedRunnerName(tmp, 'c'.repeat(40)), undefined, 'no such commit fetched');
+    }
+    assert.equal(fetchedRunnerName(tmp, path.win32.join('..', '..', 'x')), undefined, 'only a commit id names a folder');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });
 
 test('w7327 (review w7364): a runner file that is there but cannot be read throws, not "no file"', () => {
