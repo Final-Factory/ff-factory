@@ -190,6 +190,12 @@ test('w7343: a Grep or Glob into any home folder\'s application data is refused;
   no('Grep', { pattern: 'x', path: '/home/ff/.local/share' }, LINUX);
   no('Glob', { pattern: '**/*', path: '/home/ff/.config' }, LINUX);
   ok('Grep', { pattern: 'x', path: '/home/ff/.config/unity3d/Never Games' }, LINUX);
+  // The game a person installed through Steam, and a person's game's crash reports (w7350's review); Steam's own data does not.
+  ok('Grep', { pattern: 'x', path: '/Users/ben/Library/Application Support/Steam/steamapps/common/Final Factory' }, MAC);
+  ok('Grep', { pattern: 'x', path: '/home/ff/.local/share/Steam/steamapps/common' }, LINUX);
+  ok('Grep', { pattern: 'x', path: String.raw`C:\Users\loth\AppData\Local\Temp\Never Games\Final Factory\Crashes` }, WIN);
+  no('Grep', { pattern: 'x', path: '/Users/ben/Library/Application Support/Steam/config' }, MAC);
+  no('Grep', { pattern: 'x', path: String.raw`C:\Users\loth\AppData\Local\Temp` }, WIN);
   // A folder the guard allows (the temp folder) passes even where it sits in a profile.
   ok('Grep', { pattern: 'x', path: '/home/ff/.cache/ffa-1/logs' }, { ...LINUX, allow: ['/home/ff/.cache/ffa-1'] });
   ok('Grep', { pattern: 'x', path: String.raw`C:\Users\loth\AppData\Local\Temp\ffa-2` }, { ...WIN, allow: [String.raw`C:\Users\loth\AppData\Local\Temp\ffa-2`] });

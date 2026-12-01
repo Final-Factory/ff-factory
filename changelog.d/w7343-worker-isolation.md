@@ -3,13 +3,14 @@
   - `configs`: a generated gitconfig (the portal's identity, safe.directory, LFS), an empty `.npmrc` and a gh folder under
     `<root>/home/workers/<sandbox>`, plus `GIT_CEILING_DIRECTORIES` at the root, the system temp variable at the
     worker's own temp folder, MSVC telemetry off, and temp folders for stdio MCP servers.
-  - `home`: HOME and USERPROFILE moved there, so netrc lookups stop. Rustup, pyenv, nvm and uv pythons stay pinned.
+  - `home`: HOME and USERPROFILE moved there, so netrc lookups stop. Rustup, pyenv, nvm and uv pythons stay pinned. A
+    launch with no commit identity keeps its HOME.
   - `path`: the profile's PATH entries go last.
 
   Set it with `machine_update worker_isolation`, `install.ps1 -WorkerIsolation` or `install.sh --worker-isolation`.
 
   The Grep and Glob tools now refuse searches into any home folder's AppData, Library, .config, .local and .cache. The
-  game's data and Unity's logs stay searchable.
+  game's data, its crash reports, a Steam install's games and Unity's logs stay searchable.
 
   The ffu runner move tests no longer probe `C:\Users\rydin\ffu-runner` on the machine running them.
 

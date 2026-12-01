@@ -250,6 +250,10 @@ const PROFILE_DATA_KEPT = [
   /\/appdata\/local\/unity\/editor(?:\/|$)/,
   /\/library\/(?:logs\/(?:unity|never games)|application support\/never games)(?:\/|$)/,
   /\/\.config\/unity3d(?:\/|$)/,
+  // the game a person installed through Steam, and the crash reports of a game a person started (w7350's review)
+  /\/library\/application support\/steam\/steamapps(?:\/|$)/,
+  /\/\.local\/share\/steam\/steamapps(?:\/|$)/,
+  /\/appdata\/local\/temp\/never games(?:\/|$)/,
 ];
 function profileSearchOf(n: string | 'home' | undefined, ctx: WholeDiskContext): string | undefined {
   if (n === undefined || n === 'home') return undefined;

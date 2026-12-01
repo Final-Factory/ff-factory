@@ -75,10 +75,32 @@ const realKey = (p: string) => {
   return process.platform === 'win32' ? r.toLowerCase() : r;
 };
 
-/** Makes `dir` (and its parents) and checks it is the folder it names, with no link anywhere under `base`. */
+/**
+ * Makes `dir` under `base` one level at a time and checks it is the folder it names. Each part is looked at with lstat
+ * first: a link (a worker can write its home, and plant a junction there) or a file stops it before anything is made, so
+ * the host, which runs outside every fence, never makes a folder through a link (w7350's review). `base` must exist.
+ */
 function ownFolder(base: string, dir: string): void {
-  fs.mkdirSync(dir, { recursive: true });
-  const want = path.join(realKey(base), path.relative(base, dir));
+  const rel = path.relative(base, dir);
+  if (rel.startsWith('..') || path.isAbsolute(rel)) throw new Error(`${dir} is not under ${base}`);
+  let at = base;
+  for (const part of rel.split(path.sep).filter(Boolean)) {
+    at = path.join(at, part);
+    let st: fs.Stats | undefined;
+    try {
+      st = fs.lstatSync(at);
+    } catch {
+      st = undefined;
+    }
+    if (st === undefined) {
+      // not recursive: a name made meanwhile (a link included) fails with EEXIST, never followed
+      fs.mkdirSync(at);
+      continue;
+    }
+    if (isLink(at) || st.isSymbolicLink()) throw new Error(`${at} is a link: left as it is`);
+    if (!st.isDirectory()) throw new Error(`${at} is not a folder: left as it is`);
+  }
+  const want = path.join(realKey(base), rel);
   if (realKey(dir) !== (process.platform === 'win32' ? want.toLowerCase() : want)) throw new Error(`${dir} is not a folder of its own (a link?): left as it is`);
 }
 
@@ -188,7 +210,7 @@ export interface IsolationInput {
   root: string;
   /** The worker's own home, made by ensureWorkerHome; without one only the parts that need no folder apply. */
   home?: WorkerHome;
-  /** Whether the gitconfig carries a commit identity: without one GIT_CONFIG_GLOBAL is left unset (git keeps the person's). */
+  /** Whether the gitconfig carries a commit identity: without one GIT_CONFIG_GLOBAL is left unset and HOME stays (git keeps the person's). */
   identity: boolean;
   /** The person's home (os.homedir() of the host, which runs as them). */
   personHome: string;
@@ -212,13 +234,16 @@ export function isolationEnv(o: IsolationInput): Record<string, string> {
     if (o.home) {
       if (o.identity) out.GIT_CONFIG_GLOBAL = o.home.gitconfig;
       out.NPM_CONFIG_USERCONFIG = o.home.npmrc;
-      // the machine login's folder (lowEnv, a run with no token and no GitHub App) stays: gh has nothing else to answer with
-      if (!o.env.GH_CONFIG_DIR) out.GH_CONFIG_DIR = o.home.ghDir;
+      // Only when a vault token or the GitHub App answers gh: a run with neither keeps the machine's login folder (lowEnv's
+      // GH_CONFIG_DIR, or gh's default), or gh and git push through gh would have no login at all (w7350's review).
+      if (!o.env.GH_CONFIG_DIR && (o.env.GH_TOKEN || o.env.FF_GH_APP_HELPER)) out.GH_CONFIG_DIR = o.home.ghDir;
     }
   }
   // Claude Code finds its settings, plugins and login under CLAUDE_CONFIG_DIR, else under the home folder: a launch on the
   // legacy ~/.claude (no CLAUDE_CONFIG_DIR, server/claudeHome.ts) keeps its HOME, or it would start with no plugins or login.
-  if (o.parts.has('home') && o.home && o.env.CLAUDE_CONFIG_DIR) {
+  // With no commit identity the home stays too: git would read the generated <home>/.gitconfig, which then has no [user],
+  // and commits would fail or lose their author (w7350's review); configs still apply.
+  if (o.parts.has('home') && o.home && o.env.CLAUDE_CONFIG_DIR && o.identity) {
     for (const t of PINNED_TOOL_HOMES) {
       if (o.env[t.key] || (t.platforms && !t.platforms.includes(platform))) continue;
       const p = lib.join(o.personHome, ...t.under);

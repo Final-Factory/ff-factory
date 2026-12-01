@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { removeLink } from './fsLink.ts';
 import { ensureWorkerHome, gitconfigText, isolationEnv, isolationParts, isolationSetting, orderedPath, workerHomeDir, type WorkerHome } from './workerIsolation.ts';
 
 // w7343: each sandbox worker's own home and configs (r411), on every OS.
@@ -74,8 +75,18 @@ test('ensureWorkerHome never follows a link where the home or its gitconfig shou
       t.skip('no links on this machine');
       return;
     }
-    assert.throws(() => ensureWorkerHome(root, 'slot2'), /not a folder of its own/);
+    assert.throws(() => ensureWorkerHome(root, 'slot2'), /is a link/);
     assert.deepEqual(fs.readdirSync(elsewhere), []);
+    // a junction a worker plants inside its own home (w7350's review): nothing is made through it, not even an empty folder
+    const own = ensureWorkerHome(root, 'slot4');
+    fs.rmSync(path.join(own.dir, '.config'), { recursive: true, force: true });
+    fs.symlinkSync(elsewhere, path.join(own.dir, '.config'), 'junction');
+    assert.throws(() => ensureWorkerHome(root, 'slot4'), /is a link/);
+    assert.deepEqual(fs.readdirSync(elsewhere), []);
+    // a file where a folder goes stops it too
+    removeLink(path.join(own.dir, '.config'));
+    fs.writeFileSync(path.join(own.dir, '.config'), '');
+    assert.throws(() => ensureWorkerHome(root, 'slot4'), /is not a folder/);
     const h = ensureWorkerHome(root, 'slot3');
     const target = path.join(elsewhere, 'victim');
     fs.writeFileSync(target, 'keep');
@@ -113,7 +124,7 @@ const HOME_WIN: WorkerHome = { dir: 'V:\\ffw\\home\\workers\\slot1', gitconfig: 
 const HOME_MAC: WorkerHome = { dir: '/Users/ben/ffw/home/workers/slot1', gitconfig: '/Users/ben/ffw/home/workers/slot1/.gitconfig', npmrc: '/Users/ben/ffw/home/workers/slot1/.npmrc', ghDir: '/Users/ben/ffw/home/workers/slot1/.config/gh' };
 
 test('configs on Windows: the gitconfig, npm, gh, the system temp, git\'s ceiling and no MSVC telemetry; HOME stays', () => {
-  const env = { TMP: 'V:\\ffw\\tmp\\ffa-1', TEMP: 'V:\\ffw\\tmp\\ffa-1', TMPDIR: 'V:/ffw/tmp/ffa-1', CLAUDE_CONFIG_DIR: 'V:\\ffw\\claude', Path: 'C:\\Users\\loth\\x;C:\\Windows' };
+  const env = { TMP: 'V:\\ffw\\tmp\\ffa-1', TEMP: 'V:\\ffw\\tmp\\ffa-1', TMPDIR: 'V:/ffw/tmp/ffa-1', CLAUDE_CONFIG_DIR: 'V:\\ffw\\claude', Path: 'C:\\Users\\loth\\x;C:\\Windows', FF_GH_APP_HELPER: 'helper' };
   const out = isolationEnv({ parts: isolationParts('configs'), env, root: 'V:\\ffw', home: HOME_WIN, identity: true, personHome: 'C:\\Users\\loth', platform: 'win32' });
   assert.deepEqual(out, {
     FF_SYSTEM_TMPDIR: 'V:/ffw/tmp/ffa-1',
@@ -128,6 +139,10 @@ test('configs on Windows: the gitconfig, npm, gh, the system temp, git\'s ceilin
   assert.equal(kept.GIT_CONFIG_GLOBAL, undefined);
   assert.equal(kept.GH_CONFIG_DIR, undefined);
   assert.equal(kept.GIT_CEILING_DIRECTORIES, 'D:\\x;V:\\ffw');
+  // no token and no GitHub App: gh keeps the machine's login folder (w7350's review)
+  const { FF_GH_APP_HELPER: _app, ...noGh } = env;
+  assert.equal(isolationEnv({ parts: isolationParts('configs'), env: noGh, root: 'V:\\ffw', home: HOME_WIN, identity: true, personHome: 'C:\\Users\\loth', platform: 'win32' }).GH_CONFIG_DIR, undefined);
+  assert.equal(isolationEnv({ parts: isolationParts('configs'), env: { ...noGh, GH_TOKEN: 'vault' }, root: 'V:\\ffw', home: HOME_WIN, identity: true, personHome: 'C:\\Users\\loth', platform: 'win32' }).GH_CONFIG_DIR, HOME_WIN.ghDir);
   // no home could be made: only what needs no folder
   assert.deepEqual(Object.keys(isolationEnv({ parts: isolationParts('configs'), env, root: 'V:\\ffw', identity: true, personHome: 'C:\\Users\\loth', platform: 'win32' })).sort(), ['FF_SYSTEM_TMPDIR', 'GIT_CEILING_DIRECTORIES', 'VSCMD_SKIP_SENDTELEMETRY']);
 });
@@ -158,8 +173,11 @@ test('home on macOS and Linux: HOME only, the tool homes that exist pinned, one 
   assert.equal(out.UV_PYTHON_INSTALL_DIR, '/Users/ben/.local/share/uv/python');
   assert.equal(out.GIT_CEILING_DIRECTORIES, '/Users/ben/ffw');
   const linux = isolationEnv({ parts: isolationParts('home'), env: { CLAUDE_CONFIG_DIR: '/home/ff/ffw/claude' }, root: '/home/ff/ffw', home: { ...HOME_MAC, dir: '/home/ff/ffw/home/workers/slot1' }, identity: false, personHome: '/home/ff', platform: 'linux', exists: () => false });
-  assert.equal(linux.HOME, '/home/ff/ffw/home/workers/slot1');
-  assert.equal(linux.RUSTUP_HOME, undefined);
+  assert.equal(linux.HOME, undefined, 'no commit identity: HOME stays, or git would read a gitconfig with no [user] (w7350)');
+  assert.equal(linux.GIT_CONFIG_GLOBAL, undefined);
+  const linuxId = isolationEnv({ parts: isolationParts('home'), env: { CLAUDE_CONFIG_DIR: '/home/ff/ffw/claude' }, root: '/home/ff/ffw', home: { ...HOME_MAC, dir: '/home/ff/ffw/home/workers/slot1' }, identity: true, personHome: '/home/ff', platform: 'linux', exists: () => false });
+  assert.equal(linuxId.HOME, '/home/ff/ffw/home/workers/slot1');
+  assert.equal(linuxId.RUSTUP_HOME, undefined);
 });
 
 test('home keeps HOME where Claude Code would read its plugins and login from it (no CLAUDE_CONFIG_DIR)', () => {
