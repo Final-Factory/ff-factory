@@ -60,7 +60,7 @@ import { ADMIN_PROBE_PS, aclArgs, adminFromProbe, authorizeIn, authorizedKeysFil
 import { isLink, removeLink } from '../../server/fsLink.ts';
 import { ELEVATE_PS, ELEVATE_STRICT_PS } from './elevate.ts';
 import { elevatedFromFile, runElevatedSteps, BASELINE_FAILED_LINE, READ_LOG_FAILED_EXIT, READ_LOG_FAILED_LINE } from './elevatedRun.ts';
-import { BASELINE_TASK, LINUX_BASELINE_TIMER, MAC_BASELINE_LABEL, MACHINE_RE, baselineDir, baselineDirWin, baselineLine, baselineRunnerState, readBaselineStatus, runBaselineStep } from './baselineRunner.ts';
+import { BASELINE_TASK, LINUX_BASELINE_TIMER, MAC_BASELINE_LABEL, MACHINE_RE, baselineDir, baselineDirWin, baselineLine, baselineRunnerDrift, baselineRunnerState, localRunnerMode, readBaselineStatus, runBaselineStep, runnerFile } from './baselineRunner.ts';
 import { elevatedPlan, readElevatedLogs, REFUSED_EXIT as ELEVATED_REFUSED, routeMode, sidFromWhoami } from './elevatedRoute.ts';
 import { clearHealRecord, clearHelperAsk, healNote, helperAskDecision, helperHealDecision, noteHealDeclined, noteHelperDeclined, readHelperAsks, warnHoldsFirewall } from './helperAsks.ts';
 import { LINUX_READ_LOG_HELPER_DIR, LINUX_READ_LOG_UNIT } from '../../machine/readLogNames.ts';
@@ -2255,7 +2255,8 @@ async function installLocked(o: InstallOptions, from = SRC, phase: 'all' | 'prep
   if (readLog) steps.push({ kind: 'read-log-task', action: 'add', sid: f.probe.sid });
   // w7248: the baseline runner (lothsahn: "a small root/SYSTEM baseline runner on every OS, installed once, that fetches
   // ff-factory main itself and takes no input from workers"), warn only, in the same one prompt, on every Windows PC but a
-  // second instance. Never counted as drift: it never brings a prompt of its own. `baselineAsks`: what this run needs an
+  // second instance. A runner that is not this install's counts as drift (`baselineRunner ...`, w7327) unless runner.conf
+  // caps it at enforce (it replaces itself) or off, so an unattended update asks for it as for the other helpers. `baselineAsks`: what this run needs an
   // administrator for, which the runner would make itself once enforce is on (the update's baseline line says so).
   const baselineAsks = isWin && steps.length && !elevated() ? steps.map((s) => stepWhat(s)).join(' and ') : undefined;
   const baseline = isWin && !o.firewallSuffix && MACHINE_RE.test(m.machineId);
@@ -2276,8 +2277,8 @@ async function installLocked(o: InstallOptions, from = SRC, phase: 'all' | 'prep
     // Only what this run's steps can put right counts (w6913 review): the key only with a key step (the installer writes it
     // only where an sshd answers its keyscan, which a Running service on another port does not), the rules only with the
     // firewall step. Else an accepted prompt that fixes nothing would be asked again at every update.
-    const addressed = (d: string) => (/^portalSsh /.test(d) ? steps.some((s) => s.kind === 'authorize-key') : /^readLogTask /.test(d) ? readLog : steps.some((s) => s.kind === 'firewall'));
-    const read = unattended ? await helperDriftNow(l, m, keyExisted !== undefined, readLog) : undefined;
+    const addressed = (d: string) => (/^portalSsh /.test(d) ? steps.some((s) => s.kind === 'authorize-key') : /^readLogTask /.test(d) ? readLog : /^baselineRunner /.test(d) ? baseline : steps.some((s) => s.kind === 'firewall'));
+    const read = unattended ? await helperDriftNow(l, m, keyExisted !== undefined, readLog, baseline) : undefined;
     const drift = read?.filter(addressed);
     const decision = helperHealDecision({ update: !!o.update, elevated: elevated(), console: !!process.stdin.isTTY, desktop: unattended && (await hasDesktop()), heal, drift, declined: readHealRecord(l.root) });
     const what = steps.map((s) => stepWhat(s, true)).join(', and ');
@@ -2298,7 +2299,7 @@ async function installLocked(o: InstallOptions, from = SRC, phase: 'all' | 'prep
         // report at the update's end clears the note once a sure read finds nothing off.
         // Only what this run's steps addressed is noted (w6913 fifth review): a helper left out on purpose was never asked for.
         if (readLog && readLogTaskThere().drift !== 'missing') recordReadLog();
-        const after = (await helperDriftNow(l, m, true, readLog))?.filter(addressed);
+        const after = (await helperDriftNow(l, m, true, readLog, baseline))?.filter(addressed);
         if (after && !after.length) clearHealRecord(l.root);
         else {
           const note = healNote(drift, after);
@@ -2315,7 +2316,7 @@ async function installLocked(o: InstallOptions, from = SRC, phase: 'all' | 'prep
       } catch (e) {
         const why = (e as Error).message;
         if (readLog && readLogTaskThere().drift !== 'missing') recordReadLog();
-        const now = (await helperDriftNow(l, m, keyExisted !== undefined, readLog))?.filter(addressed);
+        const now = (await helperDriftNow(l, m, keyExisted !== undefined, readLog, baseline))?.filter(addressed);
         // w6913 review: firewall.ps1 runs first, so a later step's failure (the key), or a run stopped midway, can leave
         // rules made. The groups only it makes are read back (installOnlyGroups: never the slot group the lab script shares,
         // nor a rule an "allow access" prompt made, which is in no group): any rule there and root.json lists them all.
@@ -3449,7 +3450,7 @@ async function helperBaselineReport(l: Layout, m: Manifest, heal: HelperHealSett
  * undefined when the read itself threw. `keyPlaced`: the portal's key was just written to the account's own file, which
  * root.json lists only after the step. Never throws.
  */
-async function helperDriftNow(l: Layout, m: Manifest, keyPlaced = false, readLog = false): Promise<string[] | undefined> {
+async function helperDriftNow(l: Layout, m: Manifest, keyPlaced = false, readLog = false, baseline = false): Promise<string[] | undefined> {
   try {
     // A Mac or Linux PC: its slot config and the portal's key where an sshd runs (no firewall rules are made there).
     if (!isWin) {
@@ -3464,6 +3465,16 @@ async function helperDriftNow(l: Layout, m: Manifest, keyPlaced = false, readLog
     // w7218: and its folder admin-only, else `readLogTask folder-not-admin-only`, a drift of its own, so it is asked for again
     const v = readLog ? readLogTaskThere() : undefined;
     if (v && !v.ok) drift.push(`readLogTask ${v.drift ?? 'missing'}`);
+    // w7327: the baseline runner, read unelevated (its folder and runner.conf are readable): not this install's is drift
+    if (baseline) {
+      const pd = machineProgramDataHere();
+      if (!pd) drift.push('baselineRunner unread');
+      else {
+        const dir = baselineDirWin(pd);
+        const b = baselineRunnerDrift(baselineRunnerState('win32', dir), localRunnerMode(dir), runnerFile('win32').name);
+        if (b) drift.push(b);
+      }
+    }
     return drift;
   } catch {
     return undefined;

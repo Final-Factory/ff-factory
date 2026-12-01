@@ -15,7 +15,7 @@ import { checkSteps, type CheckContext } from './elevatedCheck.ts';
 import { ELEVATED_CODE } from './elevatedRoute.ts';
 import { BASELINE_FAILED_LINE, baselineStep, runElevatedSteps } from './elevatedRun.ts';
 import { AGENT_NODE } from '../../server/agentNodePin.ts';
-import { BASELINE_STEP_SRC, MACHINE_RE, NODE_PIN_RE, RUNNER_PS1_SRC, RUNNER_SH_SRC, baselineDir, baselineLine, baselineRunnerState, baselineStepArgs, baselineTaskXml, lowerMode, parseBaselineStatus, repoMode, runnerConf, runnerFile } from './baselineRunner.ts';
+import { BASELINE_STEP_SRC, MACHINE_RE, NODE_PIN_RE, RUNNER_PS1_SRC, RUNNER_SH_SRC, baselineDir, baselineLine, baselineRunnerDrift, baselineRunnerState, localRunnerMode, baselineStepArgs, baselineTaskXml, lowerMode, parseBaselineStatus, repoMode, runnerConf, runnerFile } from './baselineRunner.ts';
 import { READ_LOG_TASK_SDDL } from './readLogTask.ts';
 
 const REPO_CONF = fs.readFileSync(path.join(import.meta.dirname, '..', '..', 'deploy', 'baseline-runner.conf'), 'utf8');
@@ -113,6 +113,23 @@ test('w7248: the runner is current only when its unit (or the Windows runner.con
   w.add(`${wd}\\runner-0123456789ab.ps1`);
   assert.equal(baselineRunnerState('win32', wd, 'runner-0123456789ab.ps1', () => undefined, (p) => w.has(p)), 'current');
   assert.equal(baselineRunnerState('win32', undefined, 'x'), 'missing');
+});
+
+test('w7327: a Windows runner that is not this install\'s is drift the update asks for, named by the runner it would place, unless runner.conf caps it at enforce or off', () => {
+  const wd = 'C:\\ProgramData\\FFFactoryBaseline';
+  const conf = (mode?: string) => (p: string) => (p === `${wd}\\runner.conf` && mode !== undefined ? `# x\nmachine=lothdesktop\nmode=${mode}\n` : undefined);
+  assert.equal(localRunnerMode(wd, conf('warn')), 'warn');
+  assert.equal(localRunnerMode(wd, conf('enforce')), 'enforce');
+  assert.equal(localRunnerMode(wd, conf('loud')), undefined);
+  assert.equal(localRunnerMode(wd, conf()), undefined);
+  assert.equal(localRunnerMode(undefined, conf('warn')), undefined);
+  const name = 'runner-0123456789ab.ps1';
+  assert.equal(baselineRunnerDrift('current', 'warn', name), undefined);
+  assert.equal(baselineRunnerDrift('stale', 'warn', name), `baselineRunner stale ${name}`, 'LothDesktop, 2026-12-01: a warn runner from before w7327');
+  assert.equal(baselineRunnerDrift('missing', undefined, name), 'baselineRunner missing');
+  assert.equal(baselineRunnerDrift('stale', undefined, name), `baselineRunner stale ${name}`, 'an unreadable runner.conf still asks');
+  assert.equal(baselineRunnerDrift('stale', 'enforce', name), undefined, 'enforce replaces itself with main\'s; the update\'s older code would undo it');
+  assert.equal(baselineRunnerDrift('missing', 'off', name), undefined, 'a person set it off');
 });
 
 test('w7248: the update\'s line says what the runner last did and that, with enforce on, this update\'s administrator steps would need no prompt', () => {

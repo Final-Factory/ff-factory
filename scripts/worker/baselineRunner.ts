@@ -269,6 +269,25 @@ export function baselineRunnerState(platform: NodeJS.Platform, dir: string | und
   return platform === 'win32' || unit!.includes(runner) ? 'current' : 'stale';
 }
 
+/** w7327: the most this machine's runner may do, from its runner.conf (readable without administrator rights), or undefined. */
+export function localRunnerMode(dir: string | undefined, read: (p: string) => string | undefined = readOrUndefined): 'off' | 'warn' | 'enforce' | undefined {
+  if (!dir) return undefined;
+  const text = read(dir.includes('\\') ? path.win32.join(dir, 'runner.conf') : path.posix.join(dir, 'runner.conf'));
+  return /^mode=(off|warn|enforce)\s*$/m.exec(text ?? '')?.[1] as 'off' | 'warn' | 'enforce' | undefined;
+}
+
+/**
+ * w7327: the helper heal's drift entry for a Windows runner that is not this install's, so an unattended update raises
+ * its one administrator prompt for it (an update over the daemon's link once made nothing for a stale runner: LothDesktop,
+ * 2026-12-01). It names the runner this install would place, so a prompt declined for one runner is asked again for the
+ * next one only. None while the local cap is enforce (the runner replaces itself with main's, which an update's own older
+ * code would undo) or off (a person stopped it).
+ */
+export function baselineRunnerDrift(state: 'current' | 'stale' | 'missing', local: 'off' | 'warn' | 'enforce' | undefined, name: string): string | undefined {
+  if (state === 'current' || local === 'enforce' || local === 'off') return undefined;
+  return state === 'missing' ? 'baselineRunner missing' : `baselineRunner stale ${name}`;
+}
+
 /** w7327: `enforce` (ok, nothing-needed or failed: <why>), `made`, `skipped`, `failed` and `node` come from the Windows runner under enforce; empty otherwise. */
 export type BaselineStatus = { at: string; os: string; machine: string; sha: string; local: string; repo: string; effective: string; result: string; would: string; enforce: string; made: string; skipped: string; failed: string; node: string };
 

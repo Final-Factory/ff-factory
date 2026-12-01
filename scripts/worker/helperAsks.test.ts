@@ -149,3 +149,15 @@ test('w6913 (fourth review): warn or off never rebuilds the rules beside an open
   assert.equal(warnHoldsFirewall(true, 'warn', []), undefined);
   assert.doesNotMatch(warnHoldsFirewall(true, 'warn', ['nodeRule any address'])!, /Windows Firewall/, 'the rollout never reruns the tools elevated for it');
 });
+
+test('w7327: a stale baseline runner alone raises the unattended update\'s one prompt; declined, it is asked again only for the next runner', () => {
+  const base: HealInput = { update: true, elevated: false, console: false, desktop: true, heal: 'on', drift: ['baselineRunner stale runner-aaaaaaaaaaaa.ps1'], declined: undefined };
+  const d = helperHealDecision(base);
+  assert.equal(d.run, true);
+  assert.equal(d.onDesktop, true);
+  const declined = { at: '2026-12-01T05:00:00Z', why: 'declined', items: ['baselineRunner stale runner-aaaaaaaaaaaa.ps1'] };
+  assert.equal(helperHealDecision({ ...base, declined }).run, false, 'the same runner is not asked for again');
+  assert.equal(helperHealDecision({ ...base, declined, drift: ['baselineRunner stale runner-bbbbbbbbbbbb.ps1'] }).run, true, 'the next runner is');
+  assert.equal(helperHealDecision({ ...base, drift: ['baselineRunner unread'] }).run, false, 'unread alone never prompts');
+  assert.equal(isNewlyMissing('baselineRunner stale runner-bbbbbbbbbbbb.ps1', declined.items), true);
+});
