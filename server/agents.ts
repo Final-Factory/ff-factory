@@ -67,6 +67,7 @@ import { ROOT, branded, claudeAiConnectorsFor, configPath, privacyGuardsOn, proj
 import { dryRun, refuseInDryRun } from './dryRun.ts';
 import { MachineRollout, ROLLOUT_LIMITS, timedRunText } from './machineRollout.ts';
 import { OWNER_ONLY_KEYS, SETTABLE_KEYS, readBackSetting, setAppConfig } from './appConfig.ts';
+import { ownerDeviceApprovalAnswer } from './devices.ts';
 import { bus, type Store } from './store.ts';
 import { branchProblem, slugify, withBaseRepoLock } from './sandboxes.ts';
 import { gameSandboxes, isLight, lightFolders, lightUseText } from '../shared/sandboxKind.ts';
@@ -9404,9 +9405,9 @@ ${w.repo ?? ''}
             if (key.startsWith('machines.cleanup.') || key === 'checkoutPin') this.machines.pushCleanupConfig();
             if (key.startsWith('machines.activityPause.')) this.machines.pushActivityConfig(machine);
             if (key === 'usagePollMinutes') this.usagePollChanged?.();
-            if (key === 'ownerDeviceApproval' && after === 'enforce') {
-              const ended = this.ownerDeviceEnforced?.() ?? 0;
-              return `${key}: ${JSON.stringify(before ?? null)} → "enforce". Written to config.json and applied to the running server (read back: it is in effect). Ended ${ended} owner session(s) that were not opened over the tailnet on a browser no owner approved (w7474); those owners sign in again, over the tailnet or from an approved browser. To undo: set it to "advisory" (docs/identity.md, "Owner device approval").`;
+            if (key === 'ownerDeviceApproval') {
+              const answer = ownerDeviceApprovalAnswer(before, after, () => this.ownerDeviceEnforced?.() ?? 0);
+              if (answer) return answer;
             }
             // w5921: the dispatcher restarts on the token or pool it names now, between turns (never mid-turn).
             if (key === 'claudeAccounts.dispatcher') {

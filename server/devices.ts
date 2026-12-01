@@ -23,6 +23,17 @@ export type OwnerDeviceApproval = 'off' | 'advisory' | 'enforce';
 export const OWNER_DEVICE_APPROVALS: readonly OwnerDeviceApproval[] = ['off', 'advisory', 'enforce'];
 /** The route an owner approves, denies or revokes a device by (index.ts; w7474: the test matches its path against it). */
 export const DEVICE_DECISION_PATH = '/api/devices/(d[A-Za-z0-9_-]{8})/(approve|deny|revoke)';
+/**
+ * set_app_config's answer when ownerDeviceApproval is set to "enforce" (server/agents.ts, w7474): it ends the owner
+ * sessions enforce would not have let in (endSessions: index.ts's agents.ownerDeviceEnforced, Auth's sweep) and says how
+ * many. Undefined for any other value: the usual answer.
+ */
+export function ownerDeviceApprovalAnswer(before: unknown, after: unknown, endSessions: () => number): string | undefined {
+  if (after !== 'enforce') return undefined;
+  const ended = endSessions();
+  return `ownerDeviceApproval: ${JSON.stringify(before ?? null)} → "enforce". Written to config.json and applied to the running server (read back: it is in effect). Ended ${ended} owner session(s) that were not opened over the tailnet on a browser no owner approved (w7474); those owners sign in again, over the tailnet or from an approved browser. To undo: set it to "advisory" (docs/identity.md, "Owner device approval").`;
+}
+
 export const OWNER_DEVICE_APPROVAL_DEFAULT: OwnerDeviceApproval = 'advisory';
 export const DEVICE_COOKIE = 'ffsb_device';
 /** Browsers cap a cookie's life at 400 days. */

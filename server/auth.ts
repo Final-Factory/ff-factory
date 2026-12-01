@@ -231,13 +231,18 @@ export class Auth {
     this.persistSessions();
   }
 
-  /** Change a login's display name or role, keeping its password and sessions. */
+  /**
+   * Change a login's display name or role, keeping its password and sessions. A member made an owner under
+   * ownerDeviceApproval "enforce" loses the sessions enforce would not have let an owner keep (w7486: not opened over the
+   * tailnet, on a browser not approved); the log has the count only.
+   */
   setProfile(username: string, profile: UserProfile) {
     const all = this.users();
     const old = all.find((u) => u.username === username);
     if (!old) throw new Error(`no login "${username}"`);
     const p = checkProfile(profile);
     this.writeUsers(all.map((u) => (u === old ? { ...u, ...p } : u)));
+    if (p.role === 'owner' && (old.role ?? 'owner') !== 'owner') this.endUnapprovedOwnerSessions('a member made an owner', username);
   }
 
   /**
@@ -604,14 +609,15 @@ export class Auth {
    * no device binding), so turning enforce on leaves no session enforce would not have let in. Off and advisory: nothing.
    * Called when the setting changes to "enforce" (set_app_config) and at the portal's start. Logs and answers the count
    * only, never an id or a cookie. A session opened before w7474 carries no tailnet mark: it stays only if its browser
-   * is approved (a tailnet login approves its browser in advisory and enforce).
+   * is approved (a tailnet login approves its browser in advisory and enforce). `only`: that login's sessions alone (w7486:
+   * a member made an owner under enforce, setProfile).
    */
-  endUnapprovedOwnerSessions(why: string): number {
+  endUnapprovedOwnerSessions(why: string, only?: string): number {
     if (this.ownerMode() !== 'enforce') return 0;
     const now = Date.now();
     let n = 0;
     for (const [k, s] of this.sessions) {
-      if (s.expires <= now || s.tailnet) continue;
+      if (s.expires <= now || s.tailnet || (only !== undefined && s.username !== only)) continue;
       const role = this.userInfo(s.username)?.role;
       if (role !== 'owner') continue;
       let approved = false;

@@ -3346,8 +3346,9 @@ agents.usageLines = () => {
     ...accountLines(accountsNow(), store.sessions, new Date()),
   ];
 };
-// usagePollMinutes changed (set_app_config): this host's next poll moves, and the daemons hear the new interval.
+// w7474: ownerDeviceApproval set to "enforce" (set_app_config) ends the owner sessions enforce would not have let in.
 agents.ownerDeviceEnforced = () => auth.endUnapprovedOwnerSessions('set_app_config');
+// usagePollMinutes changed (set_app_config): this host's next poll moves, and the daemons hear the new interval.
 agents.usagePollChanged = () => {
   usage.reschedule();
   machines.pushUsageConfig();
