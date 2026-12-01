@@ -755,3 +755,48 @@ test('w7327 (review w7364): a runner file that is there but cannot be read throw
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('w7374, on Windows: a runner.log held open with no sharing does not stop the runner: it still writes its status', { skip: process.platform !== 'win32' }, async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ffw-baseline-'));
+  const { sha, tar } = tinyRepo(tmp);
+  const site: Site = { sha, conf: 'default warn\n', tar, hits: [] };
+  const srv = await serve(site);
+  const r = windowsRunner(tmp);
+  const log = path.join(r.dir, 'runner.log');
+  fs.writeFileSync(log, 'earlier line\r\n');
+  // node opens files sharing read and write, so a second PowerShell holds the log the way any user could: FileShare None
+  const ps = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  const hold = `$f = [IO.File]::Open('${log.replace(/'/g, "''")}', 'Open', 'Read', 'None'); 'held'; [Console]::In.ReadLine() | Out-Null; $f.Close()`;
+  const holder = spawn(ps, ['-NoProfile', '-NonInteractive', '-Command', hold], { windowsHide: true });
+  const ended = new Promise((res) => holder.on('close', res));
+  try {
+    await new Promise<void>((res, rej) => {
+      holder.stdout.on('data', (d) => { if (String(d).includes('held')) res(); });
+      holder.on('close', (c) => rej(new Error(`the holder ended (${c}) before it held the log`)));
+    });
+    assert.throws(() => fs.appendFileSync(log, 'x'), /EBUSY|EPERM/, 'the log is held: a write to it fails');
+    const o = await r.go(srv.base);
+    assert.equal(o.code, 0, o.out);
+    const st = status(r.dir);
+    assert.ok(st, 'a status file, though the log could not be written');
+    assert.equal(st.effective, 'warn');
+    assert.equal(st.sha, sha);
+    assert.match(st.result, /^warn only: would run the administrator steps of ff-factory/);
+    holder.stdin.end('\n');
+    await ended;
+    // released: the next run logs again
+    const again = await r.go(srv.base);
+    assert.equal(again.code, 0, again.out);
+    assert.match(fs.readFileSync(log, 'utf8'), /^earlier line\r\n[\s\S]*warn only: would run/);
+  } finally {
+    if (holder.exitCode === null) holder.kill();
+    await srv.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('w7374: the runner writes its log best-effort, so a write that throws reaches neither Status nor enforce', () => {
+  const ps = fs.readFileSync(RUNNER_PS1_SRC, 'utf8').replace(/\r\n/g, '\n');
+  assert.match(ps, /function Log\(\[string\]\$line\) \{\n  \$p = [^\n]*\n  for \([^\n]*\n    try \{ \[IO\.File\]::AppendAllText\(\$p, [^\n]*; return \} catch \{ Start-Sleep -Milliseconds 200 \}/);
+  assert.match(ps, /  try \{\n    if \(\[IO\.File\]::Exists\(\$lp\)\)[\s\S]*?\n  \} catch \{ \}/, 'the trim is best-effort too');
+});

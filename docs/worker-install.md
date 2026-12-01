@@ -1205,7 +1205,9 @@ What it takes from a worker: nothing. No arguments (the task and units name a fi
 
 It writes `status` (`at`, `os`, `machine`, `sha`, `local`, `repo`, `effective`, `result`, `would`; under enforce on Windows
 also `enforce`, `made`, `skipped`, `failed`, `node`) and `runner.log` (the last 400 to 800 lines) in its folder; both are
-readable by every account, so an unelevated update reads them.
+readable by every account, so an unelevated update reads them. Because any account may hold `runner.log` open, the
+log is best-effort (w7374): a line that cannot be written in three tries is dropped, and the run goes on to its status
+and to enforce; trimming the log is skipped the same way.
 
 **How an update places it (Windows, w7327).** The runner goes in only through the update's one administrator step,
 alongside the other helpers. Until w7327 a runner that was not the install's (`stale`) or not there was never counted as
@@ -1249,8 +1251,8 @@ What the read believes (review w7353):
   `BASELINE_FETCH_FAILED`, written with `effective=off`) says nothing of main's cap, so under local enforce it still counts
   as replacing itself rather than raising a prompt. Any other failure stays from hour to hour and never replaces the
   runner, so it is drift (review w7356). A step that has just set the runner up started its task, so the read straight
-  after it notes `not-running` as started, not as declined. It is still noted: a runner that never writes its status (a
-  worker holding `runner.log` open stops it) is then not asked for at every update, and the update's report clears the
+  after it notes `not-running` as started, not as declined. It is still noted: a runner that never writes its status (one
+  stopped on purpose; before w7374, a worker holding `runner.log` open stopped it too) is then not asked for at every update, and the update's report clears the
   note once a sure read finds it running (review w7364).
 - **A file that is there is read, or it is an entry.** Users may read `runner.conf` and `status`, so any user may hold one
   open with no sharing. A read that fails on a file that is there (not "no such file") is `baselineRunner locked

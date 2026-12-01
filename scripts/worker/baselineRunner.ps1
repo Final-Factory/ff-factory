@@ -106,7 +106,14 @@ $RepoMode = ''
 $Result = ''
 $Would = ''
 $Enforce = ''; $Made = ''; $Skipped = ''; $Failed = ''; $NodeVer = ''
-function Log([string]$line) { [IO.File]::AppendAllText([IO.Path]::Combine($Dir, 'runner.log'), "$(Now) $line`r`n") }
+# w7374: the log is best-effort. Users may read runner.log, so any of them may hold it open with no sharing; a write that
+# throws must not stop Status or enforce. Three tries a moment apart, then the line is dropped (status still says the result).
+function Log([string]$line) {
+  $p = [IO.Path]::Combine($Dir, 'runner.log')
+  for ($i = 0; $i -lt 3; $i++) {
+    try { [IO.File]::AppendAllText($p, "$(Now) $line`r`n"); return } catch { Start-Sleep -Milliseconds 200 }
+  }
+}
 function Status([string]$eff) {
   $text = "at=$At`nos=windows`nmachine=$Machine`nsha=$Sha`nlocal=$Local`nrepo=$RepoMode`neffective=$eff`nresult=$Result`nwould=$Would`n"
   if ($Enforce) { $text += "enforce=$Enforce`nmade=$Made`nskipped=$Skipped`nfailed=$Failed`nnode=$NodeVer`n" }
@@ -115,10 +122,13 @@ function Status([string]$eff) {
   [IO.File]::Copy($t, [IO.Path]::Combine($Dir, 'status'), $true)
   [IO.File]::Delete($t)
   $lp = [IO.Path]::Combine($Dir, 'runner.log')
-  if ([IO.File]::Exists($lp)) {
-    $lines = [IO.File]::ReadAllLines($lp)
-    if ($lines.Count -gt $LogLines * 2) { [IO.File]::WriteAllLines($lp, $lines[($lines.Count - $LogLines)..($lines.Count - 1)]) }
-  }
+  # w7374: trimming the log is best-effort too (a held runner.log is trimmed on a later run)
+  try {
+    if ([IO.File]::Exists($lp)) {
+      $lines = [IO.File]::ReadAllLines($lp)
+      if ($lines.Count -gt $LogLines * 2) { [IO.File]::WriteAllLines($lp, $lines[($lines.Count - $LogLines)..($lines.Count - 1)]) }
+    }
+  } catch { }
 }
 function Fail([string]$why) {
   $script:Result = "failed: $why"
