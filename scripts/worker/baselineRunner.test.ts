@@ -21,8 +21,15 @@ import { READ_LOG_TASK_SDDL } from './readLogTask.ts';
 const REPO_CONF = fs.readFileSync(path.join(import.meta.dirname, '..', '..', 'deploy', 'baseline-runner.conf'), 'utf8');
 
 test('w7248: the repo\'s mode for a machine: its own line, else the default, else off; anything unknown is off', () => {
-  assert.equal(repoMode(REPO_CONF, 'lothdesktop'), 'warn', 'main ships warn for every machine');
-  assert.doesNotMatch(REPO_CONF, /^(default|machine\s+\S+)\s+enforce\s*$/m, 'enforce is its own PR, on lothsahn\'s go');
+  // w7327: enforce on LothDesktop alone, on lothsahn's go; every other machine stays warn until its own PR
+  assert.equal(repoMode(REPO_CONF, 'lothdesktop'), 'enforce');
+  for (const other of ['beast', 'biscuit', 'm3', 'm5', 'lothlaptop', 'ffbox']) assert.equal(repoMode(REPO_CONF, other), 'warn', other);
+  assert.doesNotMatch(REPO_CONF, /^default\s+enforce\s*$/m, 'enforce is never the default');
+  assert.deepEqual(REPO_CONF.match(/^machine[ \t]+\S+[ \t]+enforce(?=[ \t\r]*$)/gm), ['machine lothdesktop enforce'], 'one machine at a time, each its own PR on lothsahn\'s go');
+  // the way back with nobody at the machine is one line appended at main (the last line for a machine wins), or `all off`
+  assert.equal(repoMode(`${REPO_CONF}machine lothdesktop off\n`, 'lothdesktop'), 'off');
+  assert.equal(repoMode(`${REPO_CONF}machine lothdesktop warn\n`, 'lothdesktop'), 'warn');
+  assert.equal(repoMode(`${REPO_CONF}all off\n`, 'lothdesktop'), 'off');
   const t = 'default warn\nmachine m5 off\nmachine biscuit enforce\nmachine beast bogus\n';
   assert.equal(repoMode(t, 'm5'), 'off');
   assert.equal(repoMode(t, 'biscuit'), 'enforce');

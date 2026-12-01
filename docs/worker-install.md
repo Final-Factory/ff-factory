@@ -1300,6 +1300,8 @@ before node runs. Not verified: whether `schtasks /create /f` ends a running ins
 *Not done here:* the update does not know that the runner owns a step (no "ownership"): an update's own administrator steps
 still ask as before, and its line says which ones enforce does not make. Turning enforce on for a machine is a PR of its own
 (a `machine <name> enforce` line plus `mode=enforce` in that machine's `runner.conf`, set by an administrator).
+Main's `deploy/baseline-runner.conf` turns it on for LothDesktop alone (w7327, on lothsahn's go); the other machines
+follow after a clean day there, each in its own PR (m5 and biscuit once w7287 installs their runners).
 
 **The way back with nobody at the machine**: a commit to main setting the machine (or the default) to `off` or `warn`, or
 `all off`, which stops every runner whatever name it has. Runners installed before w7327 ignore `all`: for them, `default
