@@ -1,0 +1,277 @@
+// w7343 (lothsahn, r411's (b) verdicts, follow-up of w6599): a sandbox worker stops reading the person's own profile (their
+// logins, configs and temp folder) and uses folders of its own inside the worker root. daemon.json `workerIsolation`, a list of
+// parts, each its own switch, so a part that breaks something is turned off alone (`ops_worker machine_update
+// worker_isolation`, the installer's --worker-isolation / -WorkerIsolation); unset or "off": nothing changes.
+//
+// - configs: a per-worker gitconfig the agent host writes at each start (the commit identity, safe.directory, the LFS
+//   filters) as GIT_CONFIG_GLOBAL, so git and git-lfs never read ~/.gitconfig or ~/.config/git; GIT_CEILING_DIRECTORIES at
+//   the worker root; GH_CONFIG_DIR an empty folder of the worker's own once a vault token or the GitHub App answers gh (the
+//   machine's gh login folder stays the route of a run with neither, w5430); NPM_CONFIG_USERCONFIG an empty .npmrc of its own;
+//   FF_SYSTEM_TMPDIR its own temp folder (the person's Temp was walked by the cleanup and reaper code a worker's tests run,
+//   r411: 1,812 reads); VSCMD_SKIP_SENDTELEMETRY=1 on Windows (vctip, MSVC's telemetry, which reads the profile's
+//   certificate store).
+// - home: HOME (and USERPROFILE, HOMEDRIVE, HOMEPATH on Windows) its own folder, <root>/home/workers/<sandbox>, so curl, git
+//   and git-lfs stop looking up .netrc/_netrc, Claude Code's reads of the home folder's .claude go there, and PowerShell's profile and
+//   Documents modules are the empty ones there (the effect of -NoProfile for every PowerShell a worker starts). It writes the
+//   gitconfig too (a new HOME has no ~/.gitconfig with the LFS filters). Tool folders that default under HOME and exist in
+//   the person's home (rustup's, pyenv's, nvm's, uv's pythons) stay where they are, named outright, so a toolchain still runs.
+//   ssh is not moved (it reads the account's home, not HOME: measured on LothDesktop), nor are Unity's per-user caches.
+// - path: the PATH entries under the person's home move to its end, once each, so a command found in the worker root or
+//   the system's folders never probes them first; nothing is dropped (python3, ffmpeg, Unity's bin and ffdiscord live there
+//   on LothDesktop).
+//
+// Only for a sandbox agent (a launch with spec.sandbox), never a Medium launch, and only with a worker root.
+
+import fs from 'node:fs';
+import path from 'node:path';
+import { isLink, removeLink } from './fsLink.ts';
+
+/** The agent hosts read the daemon's setting here (the daemon puts it on its own environment at start; hosts inherit it). */
+export const ISOLATION_VAR = 'FF_WORKER_ISOLATION';
+export const ISOLATION_PARTS = ['configs', 'home', 'path'] as const;
+export type IsolationPart = (typeof ISOLATION_PARTS)[number];
+/** The child of <root>/home that holds every worker's own home. */
+export const WORKER_HOMES_CHILD = 'workers';
+
+/**
+ * Every value the switch takes, in its written form: one word each, so the installers, machine_update's enum and the ssh
+ * route (unquoted) carry it as they carry every other switch (w7007's test). `home` carries configs, so "configs+home" is
+ * written "home".
+ */
+export const ISOLATION_VALUES = ['off', 'configs', 'home', 'path', 'configs+path', 'home+path'] as const;
+export type IsolationValue = (typeof ISOLATION_VALUES)[number];
+
+/**
+ * daemon.json `workerIsolation` in its one written form (one of ISOLATION_VALUES): its parts joined by "+" in a fixed order,
+ * configs left out when home is there. A "," or a space between parts is read too. Undefined for anything else (a typo is
+ * refused by the installer and machine_update, and read as off).
+ */
+export function isolationSetting(v: unknown): IsolationValue | undefined {
+  if (v === undefined || v === null) return undefined;
+  if (typeof v !== 'string') return undefined;
+  const words = v.split(/[\s,+]+/).map((w) => w.trim().toLowerCase()).filter(Boolean);
+  if (words.length === 0) return undefined;
+  if (words.length === 1 && words[0] === 'off') return 'off';
+  if (words.some((w) => !(ISOLATION_PARTS as readonly string[]).includes(w))) return undefined;
+  return ISOLATION_PARTS.filter((p) => words.includes(p) && !(p === 'configs' && words.includes('home'))).join('+') as IsolationValue;
+}
+
+/** The parts a setting turns on: none for off, unset or a value that is not a setting. */
+export function isolationParts(v: unknown): Set<IsolationPart> {
+  const s = isolationSetting(v);
+  return new Set(s && s !== 'off' ? (s.split('+') as IsolationPart[]) : []);
+}
+
+/** A sandbox id that can name a folder of its own (no separator, no dot-dot, no device name). */
+const SANDBOX_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+const DEVICE = /^(con|prn|aux|nul|com\d|lpt\d)$/i;
+
+/** <root>/home/workers/<sandbox>, or undefined for an id that cannot name a folder. */
+export function workerHomeDir(root: string, sandbox: string): string | undefined {
+  if (!SANDBOX_ID.test(sandbox) || DEVICE.test(sandbox)) return undefined;
+  return path.join(root, 'home', WORKER_HOMES_CHILD, sandbox);
+}
+
+export interface WorkerHome {
+  dir: string;
+  gitconfig: string;
+  npmrc: string;
+  ghDir: string;
+}
+
+const realKey = (p: string) => {
+  const r = fs.realpathSync.native(p);
+  return process.platform === 'win32' ? r.toLowerCase() : r;
+};
+
+/**
+ * Makes `dir` under `base` one level at a time and checks it is the folder it names. Each part is looked at with lstat
+ * first: a link (a worker can write its home, and plant a junction there) or a file stops it before anything is made, so
+ * the host, which runs outside every fence, never makes a folder through a link (w7350's review). `base` must exist.
+ */
+function ownFolder(base: string, dir: string): void {
+  const rel = path.relative(base, dir);
+  if (rel.startsWith('..') || path.isAbsolute(rel)) throw new Error(`${dir} is not under ${base}`);
+  let at = base;
+  for (const part of rel.split(path.sep).filter(Boolean)) {
+    at = path.join(at, part);
+    let st: fs.Stats | undefined;
+    try {
+      st = fs.lstatSync(at);
+    } catch {
+      st = undefined;
+    }
+    if (st === undefined) {
+      // not recursive: a name made meanwhile (a link included) fails with EEXIST, never followed
+      fs.mkdirSync(at);
+      continue;
+    }
+    if (isLink(at) || st.isSymbolicLink()) throw new Error(`${at} is a link: left as it is`);
+    if (!st.isDirectory()) throw new Error(`${at} is not a folder: left as it is`);
+  }
+  const want = path.join(realKey(base), rel);
+  if (realKey(dir) !== (process.platform === 'win32' ? want.toLowerCase() : want)) throw new Error(`${dir} is not a folder of its own (a link?): left as it is`);
+}
+
+/**
+ * Writes `text` to `file` unless it holds that already. A link standing there (a worker can write its home) is removed, never
+ * followed; the file is made new ('wx'), so the host, which runs outside every fence, writes nowhere else.
+ */
+function writeOwn(file: string, text: string): boolean {
+  let st: fs.Stats | undefined;
+  try {
+    st = fs.lstatSync(file);
+  } catch {
+    st = undefined;
+  }
+  if (isLink(file)) removeLink(file);
+  else if (st?.isDirectory()) throw new Error(`${file} is a folder: left as it is`);
+  else if (st) {
+    if (fs.readFileSync(file, 'utf8') === text) return false;
+    fs.unlinkSync(file);
+  }
+  fs.writeFileSync(file, text, { flag: 'wx' });
+  return true;
+}
+
+/** A git config value, quoted. */
+const gitValue = (v: string) => `"${v.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/[\r\n]/g, ' ')}"`;
+
+/** The worker's gitconfig: the commit identity (when the portal has one), safe.directory under the root, the LFS filters. */
+export function gitconfigText(o: { identity?: { name: string; email: string }; root: string }): string {
+  const root = o.root.replace(/\\/g, '/').replace(/\/+$/, '');
+  return [
+    '# Made by FF Factory at each start of this worker (w7343): git reads this, never the person\'s own ~/.gitconfig.',
+    '# Edits here are lost at the next start.',
+    ...(o.identity?.name && o.identity.email ? ['[user]', `\tname = ${gitValue(o.identity.name)}`, `\temail = ${gitValue(o.identity.email)}`] : []),
+    '[safe]',
+    `\tdirectory = ${gitValue(`${root}/*`)}`,
+    '[filter "lfs"]',
+    '\tclean = git-lfs clean -- %f',
+    '\tsmudge = git-lfs smudge -- %f',
+    '\tprocess = git-lfs filter-process',
+    '\trequired = true',
+    '',
+  ].join('\n');
+}
+
+/**
+ * Makes a worker's own home and its config files (outside every fence: the agent host, before the agent starts). Safe to
+ * repeat; throws when the folder is not its own (a link) or cannot be made, and the launch then keeps today's environment.
+ */
+export function ensureWorkerHome(root: string, sandbox: string, identity?: { name: string; email: string }): WorkerHome {
+  const dir = workerHomeDir(root, sandbox);
+  if (!dir) throw new Error(`"${sandbox}" cannot name a folder`);
+  ownFolder(root, dir);
+  const ghDir = path.join(dir, '.config', 'gh');
+  ownFolder(root, ghDir);
+  const gitconfig = path.join(dir, '.gitconfig');
+  writeOwn(gitconfig, gitconfigText({ ...(identity ? { identity } : {}), root }));
+  const npmrc = path.join(dir, '.npmrc');
+  if (isLink(npmrc) || !fs.existsSync(npmrc)) writeOwn(npmrc, '');
+  return { dir, gitconfig, npmrc, ghDir };
+}
+
+/** Tool folders that default under HOME: named outright when they exist in the person's home, so moving HOME keeps them. */
+const PINNED_TOOL_HOMES: { key: string; under: string[]; platforms?: NodeJS.Platform[] }[] = [
+  { key: 'RUSTUP_HOME', under: ['.rustup'] },
+  { key: 'PYENV_ROOT', under: ['.pyenv'], platforms: ['darwin', 'linux'] },
+  { key: 'NVM_DIR', under: ['.nvm'], platforms: ['darwin', 'linux'] },
+  { key: 'UV_PYTHON_INSTALL_DIR', under: ['.local', 'share', 'uv', 'python'], platforms: ['darwin', 'linux'] },
+];
+
+/** Whether `p` is `dir` or inside it. */
+function under(p: string, dir: string, platform: NodeJS.Platform): boolean {
+  const lib = platform === 'win32' ? path.win32 : path.posix;
+  const norm = (x: string) => {
+    const n = lib.resolve(platform === 'win32' ? x.replace(/^\/([a-zA-Z])(\/|$)/, '$1:/') : x);
+    return platform === 'win32' ? n.toLowerCase() : n;
+  };
+  const a = norm(p);
+  const b = norm(dir);
+  return a === b || a.startsWith(b.endsWith(lib.sep) ? b : b + lib.sep);
+}
+
+/**
+ * PATH with the person's home's entries (not those inside the worker root) moved to its end, once each, the rest in their
+ * order, duplicates once. Nothing is dropped.
+ */
+export function orderedPath(value: string, personHome: string | undefined, root: string, platform: NodeJS.Platform = process.platform): string {
+  const sep = platform === 'win32' ? ';' : ':';
+  const seen = new Set<string>();
+  const front: string[] = [];
+  const back: string[] = [];
+  for (const e of value.split(sep)) {
+    if (!e) continue;
+    const k = platform === 'win32' ? e.toLowerCase().replace(/[\\/]+$/, '') : e.replace(/\/+$/, '');
+    if (seen.has(k)) continue;
+    seen.add(k);
+    if (personHome && under(e, personHome, platform) && !under(e, root, platform)) back.push(e);
+    else front.push(e);
+  }
+  return [...front, ...back].join(sep);
+}
+
+export interface IsolationInput {
+  parts: Set<IsolationPart>;
+  /** The agent's environment so far (its temp folder, GH_TOKEN, GH_CONFIG_DIR, PATH). */
+  env: Record<string, string | undefined>;
+  root: string;
+  /** The worker's own home, made by ensureWorkerHome; without one only the parts that need no folder apply. */
+  home?: WorkerHome;
+  /** Whether the gitconfig carries a commit identity: without one GIT_CONFIG_GLOBAL is left unset and HOME stays (git keeps the person's). */
+  identity: boolean;
+  /** The person's home (the host's own home folder: it runs as them). */
+  personHome: string;
+  platform?: NodeJS.Platform;
+  exists?: (p: string) => boolean;
+}
+
+/** The variables a worker's isolation sets (the caller spreads them over the agent's environment). */
+export function isolationEnv(o: IsolationInput): Record<string, string> {
+  const platform = o.platform ?? process.platform;
+  const exists = o.exists ?? ((p: string) => fs.existsSync(p));
+  const lib = platform === 'win32' ? path.win32 : path.posix;
+  const out: Record<string, string> = {};
+  const configs = o.parts.has('configs') || o.parts.has('home');
+  if (configs) {
+    const temp = o.env.TMPDIR || o.env.TEMP || o.env.TMP;
+    if (temp) out.FF_SYSTEM_TMPDIR = temp;
+    const ceiling = o.env.GIT_CEILING_DIRECTORIES;
+    out.GIT_CEILING_DIRECTORIES = ceiling ? `${ceiling}${platform === 'win32' ? ';' : ':'}${o.root}` : o.root;
+    if (platform === 'win32') out.VSCMD_SKIP_SENDTELEMETRY = '1';
+    if (o.home) {
+      if (o.identity) out.GIT_CONFIG_GLOBAL = o.home.gitconfig;
+      out.NPM_CONFIG_USERCONFIG = o.home.npmrc;
+      // Only when a vault token or the GitHub App answers gh: a run with neither keeps the machine's login folder (lowEnv's
+      // GH_CONFIG_DIR, or gh's default), or gh and git push through gh would have no login at all (w7350's review).
+      if (!o.env.GH_CONFIG_DIR && (o.env.GH_TOKEN || o.env.FF_GH_APP_HELPER)) out.GH_CONFIG_DIR = o.home.ghDir;
+    }
+  }
+  // Claude Code finds its settings, plugins and login under CLAUDE_CONFIG_DIR, else under the home folder: a launch on the
+  // legacy ~/.claude (no CLAUDE_CONFIG_DIR, server/claudeHome.ts) keeps its HOME, or it would start with no plugins or login.
+  // With no commit identity the home stays too: git would read the generated <home>/.gitconfig, which then has no [user],
+  // and commits would fail or lose their author (w7350's review); configs still apply.
+  if (o.parts.has('home') && o.home && o.env.CLAUDE_CONFIG_DIR && o.identity) {
+    for (const t of PINNED_TOOL_HOMES) {
+      if (o.env[t.key] || (t.platforms && !t.platforms.includes(platform))) continue;
+      const p = lib.join(o.personHome, ...t.under);
+      if (exists(p)) out[t.key] = p;
+    }
+    out.HOME = o.home.dir;
+    if (platform === 'win32') {
+      out.USERPROFILE = o.home.dir;
+      const { root: drive } = path.win32.parse(o.home.dir);
+      out.HOMEDRIVE = drive.replace(/[\\/]+$/, '');
+      out.HOMEPATH = o.home.dir.slice(out.HOMEDRIVE.length) || '\\';
+    }
+  }
+  if (o.parts.has('path')) {
+    // every spelling of it (a Windows environment may carry Path and PATH both)
+    for (const key of Object.keys(o.env).filter((k) => k.toUpperCase() === 'PATH')) {
+      const now = o.env[key];
+      if (now) out[key] = orderedPath(now, o.personHome, o.root, platform);
+    }
+  }
+  return out;
+}

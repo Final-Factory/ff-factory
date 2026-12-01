@@ -32,6 +32,7 @@
  * unprivileged daemon cannot mark a file system, so without the unit the read log is off and says so, hourly.
  */
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
@@ -304,7 +305,26 @@ export interface ReadLine {
   pid: number;
   image: string;
   path: string;
+  /** A worker's orphan's FF_SESSION_ID, read from its environment by the Windows helper (w7351); absent from older helpers. */
+  session?: string;
 }
+
+/**
+ * The reads past the helper's minute cap, one line per root, program and folder (w7351): counted, with one sample path, so a
+ * flood (BEAST, 2026-11-30: 57,976 reads in ten minutes) is in the file rather than lost. Windows' helper only, so far.
+ */
+export interface ReadOver {
+  root: number;
+  rootAt?: number;
+  session?: string;
+  image: string;
+  dir: string;
+  n: number;
+  sample: string;
+}
+
+/** A session id as FF Factory makes them; anything else a helper passes on names nobody. */
+const SESSION_ID = /^[A-Za-z0-9._-]{1,64}$/;
 
 /** The helper's environment: the daemon's, without FFREADLOG_TRACE unless a test asks for it (review w6750). */
 export function helperEnv(env: NodeJS.ProcessEnv, trace?: string): NodeJS.ProcessEnv {
@@ -319,6 +339,8 @@ export interface ReadStat {
   procEvents: number;
   tracked: number;
   reported: number;
+  /** Reads past the minute cap, counted in the minute's over lines (w7351; absent from older helpers). */
+  counted?: number;
   dropped: number;
   /** Events dropped because one gone or pending process already held its cap of waiting events (absent from older helpers). */
   overflow?: number;
@@ -336,6 +358,8 @@ export interface ReadLogDeps {
   hosts: () => { session: string; pid: number; startedAt?: number; sandbox?: string }[];
   log: (line: string) => void;
   now?: () => Date;
+  /** Tests: how long the elevated helper has after its hello to say ready (READY_MS). */
+  readyMs?: number;
   /** The helper's exe; csHelper by default. */
   helper?: () => string | undefined;
   /** Starts the helper; node's spawn by default. */
@@ -366,6 +390,8 @@ interface Helper {
   stdin: NodeJS.WritableStream | null;
   on(ev: 'exit', f: (code: number | null) => void): unknown;
   on(ev: 'error', f: (e: Error) => void): unknown;
+  /** Ends it (w7351: a helper that never says ready); 'exit' follows. */
+  kill(): unknown;
 }
 
 /** A day's read-log file over this is not written further that day (the count still goes into the daily line). */
@@ -382,6 +408,15 @@ const PIPE_RETRY_MS = 60_000;
 const PIPE_DROPS = 3;
 /** An elevated helper that ran this long after its `ready` dropped for a reason of its own, and starts the count again. */
 const PIPE_STEADY_MS = 10 * 60_000;
+/**
+ * w7351: a pipe that is there but taken (busy, silent, its client ended before a hello, or all its places served) is tried
+ * again this often, not hourly: BEAST's was busy for eleven hours (2026-11-30 17:44Z on: another of its five daemons held
+ * it) and an hourly retry hid it behind the fallback's "access denied".
+ */
+const STUCK_RETRY_MS = 10 * 60_000;
+/** w7351: after its hello, the elevated helper says ready within this, or its client is let go and tried again. */
+const READY_MS = 60_000;
+const STUCK = /stayed busy|did not answer|ended before its hello|serves \d+ clients already/;
 
 /** The folder a path's log line is grouped by: the path's first three parts (`C:\Users\rydin`), the file for a shorter one. */
 export function folderOf(p: string): string {
@@ -438,7 +473,7 @@ export class ReadLog {
       this.prune();
       const exe = (this.d.helper ?? (() => csHelper(this.d.appDir, path.join(import.meta.dirname, 'winReadLog.cs'), 'ffreadlog', 'read log: the helper', this.d.log)))();
       if (this.d.mode === 'off' || !this.d.root) {
-        if (exe) spawnSync(exe, [this.d.session ?? READ_LOG_SESSION, 'stop'], { windowsHide: true, timeout: 30_000, stdio: 'ignore' });
+        if (exe) spawnSync(exe, [this.ownSession(), 'stop'], { windowsHide: true, timeout: 30_000, stdio: 'ignore' });
         return;
       }
       // the elevated helper first (w6599): only it may enable the kernel providers for an unelevated daemon
@@ -502,6 +537,7 @@ export class ReadLog {
         this.elevated = true;
         const helper: Helper = {
           stdin: conn,
+          kill: () => conn.destroy(),
           on: (ev: 'exit' | 'error', f: (x: never) => void) => (ev === 'exit' ? conn.on('close', () => (f as (c: number | null) => void)(null)) : conn.on('error', f as (e: Error) => void)),
         };
         this.attach(helper, rl);
@@ -569,8 +605,15 @@ export class ReadLog {
 
   private later(why: string, ms = RETRY_MS, warn = false): void {
     // w6599: an unelevated daemon's own child is refused the kernel providers; say what would make it run
-    const hint = !this.elevated && this.noPipe && /access denied/.test(why) ? ` (${this.noPipe}: an install or update adds it in its administrator prompt)` : '';
-    this.d.log(`${warn ? 'WARNING: ' : ''}read log: off for now, ${why}${hint}; tried again in ${ms === RETRY_MS ? 'an hour' : 'a minute'} (warn only: nothing is refused either way)`);
+    const stuck = !this.elevated && !!this.noPipe && STUCK.test(this.noPipe) && ms === RETRY_MS;
+    if (stuck) {
+      // w7351: the pipe's trouble first: the fallback's own refusal is only what follows from it
+      ms = STUCK_RETRY_MS;
+      why = `the elevated helper (${READ_LOG_TASK}) is installed but ${this.noPipe}, and the daemon's own helper then failed: ${why}`;
+      warn = true;
+    }
+    const hint = stuck ? ' (a helper from before w7351 serves one daemon of this account at a time, and another daemon on this machine may hold it; the next install or elevated update replaces it)' : !this.elevated && this.noPipe && /access denied/.test(why) ? ` (${this.noPipe}: an install or update adds it in its administrator prompt)` : '';
+    this.d.log(`${warn ? 'WARNING: ' : ''}read log: off for now, ${why}${hint}; tried again in ${ms === RETRY_MS ? 'an hour' : ms === STUCK_RETRY_MS ? 'ten minutes' : 'a minute'} (warn only: nothing is refused either way)`);
     if (this.stopped) return;
     clearTimeout(this.retry);
     this.retry = setTimeout(() => this.start(), ms);
@@ -651,8 +694,17 @@ export class ReadLog {
     this.launch(exe);
   }
 
+  /**
+   * The ETW session of the daemon's own child (w7351, review w7362): its own name per daemon (`<name>-own-<its folder's hash>`),
+   * so several daemons of one machine (BEAST runs five) never stop each other's by name, and the elevated helper's start, which
+   * stops `<name>` and `<name>-<slot>`, never stops it either.
+   */
+  ownSession(): string {
+    return `${this.d.session ?? READ_LOG_SESSION}-own-${createHash('sha256').update(path.resolve(this.d.appDir).toLowerCase()).digest('hex').slice(0, 8)}`;
+  }
+
   private launch(exe: string): void {
-    const child = this.spawnHelper(exe, [this.d.session ?? READ_LOG_SESSION]);
+    const child = this.spawnHelper(exe, [this.ownSession()]);
     this.elevated = false;
     this.attach(child, readline.createInterface({ input: child.stdout! }));
   }
@@ -679,6 +731,15 @@ export class ReadLog {
     for (const a of allow) child.stdin?.write(`${a.exact ? 'exact' : 'allow'} ${a.path}\n`);
     // w6715: an orphaned Low process counts as a worker's only when it runs a program from here or carries FF_SESSION_ID
     child.stdin?.write(`work ${this.d.root}\n`);
+    // w7351: a helper that said hello but never ready (its child stuck starting its trace) is let go and tried again
+    const ready = this.elevated
+      ? setTimeout(() => {
+          if (this.child !== child || this.readyAt || this.stopped) return;
+          error = `${this.platform === 'darwin' || this.platform === 'linux' ? 'the root helper' : 'the elevated helper'} said hello but not ready in ${(this.d.readyMs ?? READY_MS) / 1000} s`;
+          child.kill();
+        }, this.d.readyMs ?? READY_MS)
+      : undefined;
+    ready?.unref?.();
     this.tick();
     rl.on('line', (line) => {
       let m: Record<string, unknown>;
@@ -692,11 +753,13 @@ export class ReadLog {
       if (m.event === 'ready') this.d.log(`read log: running${this.elevated ? (this.platform === 'darwin' ? ` (the root helper, ${MAC_READ_LOG_LABEL})` : this.platform === 'linux' ? ` (the root helper, ${LINUX_READ_LOG_UNIT})` : ` (the elevated helper, ${READ_LOG_TASK})`) : this.noPipe ? ` (its own helper: ${this.noPipe})` : ''} (warn only: it records what workers open outside ${this.d.root} and refuses nothing)`);
       else if (m.event === 'error') error = String(m.why);
       else if (m.event === 'read') this.onRead(m as unknown as ReadLine);
+      else if (m.event === 'over') this.onOver(m as unknown as ReadOver);
       else if (m.event === 'stat') this.onStat(m as unknown as ReadStat);
       else if (m.event === 'trace') this.d.log(`read log trace: ${String(m.msg)}`);
       else if (m.event === 'root-refused') this.d.log(`read log: agent host ${String(m.root)} not followed: ${String(m.why)}`);
     });
     child.on('exit', (code) => {
+      clearTimeout(ready);
       if (this.child === child) this.child = undefined;
       if (this.stopped) return;
       // the elevated helper's pipe dropped (its task restarted, a new helper installed): tried again in a minute, not an hour,
@@ -739,6 +802,15 @@ export class ReadLog {
 
   private onRead(r: ReadLine): void {
     const t = this.now();
+    this.rollDay(t);
+    const who = this.whose(r);
+    // r411 (a) entries the helper cannot say: a PATH folder's program lookup, a run's own gh-app session folder
+    if (readAllowedFor(this.rules, r.path, who?.session)) return;
+    this.append(t, JSON.stringify({ t: t.toISOString(), session: who?.session ?? null, ...(who?.sandbox ? { sandbox: who.sandbox } : {}), pid: r.pid, image: r.image, path: r.path }));
+    this.flag(r, who);
+  }
+
+  private rollDay(t: Date): void {
     const day = t.toISOString().slice(0, 10);
     if (day !== this.day) {
       if (this.day && this.unflagged) this.d.log(`read log: ${this.unflagged} more reads outside the work folder on ${this.day}, past ${READ_LOG_LINES_A_DAY} lines (in ${this.file(new Date(`${this.day}T00:00:00Z`))})`);
@@ -752,19 +824,9 @@ export class ReadLog {
         this.bytes = 0;
       }
     }
-    const who = this.sessions.get(`${r.root}:${r.rootAt}`);
-    // r411 (a) entries the helper cannot say: a PATH folder's program lookup, a run's own gh-app session folder
-    if (readAllowedFor(this.rules, r.path, who?.session)) return;
-    const entry = JSON.stringify({ t: t.toISOString(), session: who?.session ?? null, ...(who?.sandbox ? { sandbox: who.sandbox } : {}), pid: r.pid, image: r.image, path: r.path });
-    if (this.bytes < READ_LOG_MAX_BYTES) {
-      try {
-        fs.mkdirSync(path.dirname(this.file(t)), { recursive: true });
-        fs.appendFileSync(this.file(t), `${entry}\n`);
-        this.bytes += entry.length + 1;
-      } catch {
-        // a full disk or a locked file: the line is lost, the daemon goes on
-      }
-    }
+  }
+
+  private flag(r: ReadLine, who: { session: string; sandbox?: string } | undefined): void {
     const folder = folderOf(r.path);
     const key = `${who?.session ?? r.root}|${folder.toLowerCase()}`;
     if (this.flagged.has(key)) return;
@@ -782,6 +844,37 @@ export class ReadLog {
     this.d.log(`read log: ${name}: ${(this.platform === 'win32' ? path.win32 : path.posix).basename(r.image) || `pid ${r.pid}`} read ${r.path}, outside the work folder and not on the allowlist (warn only: nothing was refused)`);
   }
 
+  /**
+   * Whose a read is: its host's session, or (w7351) a worker's orphan's own FF_SESSION_ID, with the sandbox of the host that
+   * session had, when the daemon still knows it.
+   */
+  private whose(r: { root: number; rootAt?: number; session?: string }): { session: string; sandbox?: string } | undefined {
+    const who = this.sessions.get(`${r.root}:${r.rootAt}`);
+    if (who) return who;
+    if (r.root !== 0 || typeof r.session !== 'string' || !SESSION_ID.test(r.session)) return undefined;
+    for (const s of this.sessions.values()) if (s.session === r.session) return { session: s.session, ...(s.sandbox ? { sandbox: s.sandbox } : {}) };
+    return { session: r.session };
+  }
+
+  private append(t: Date, entry: string): void {
+    if (this.bytes >= READ_LOG_MAX_BYTES) return;
+    try {
+      fs.mkdirSync(path.dirname(this.file(t)), { recursive: true });
+      fs.appendFileSync(this.file(t), `${entry}\n`);
+      this.bytes += entry.length + 1;
+    } catch {
+      // a full disk or a locked file: the line is lost, the daemon goes on
+    }
+  }
+
+  /** w7351: the reads past the helper's minute cap, counted by folder, go to the file (not to daemon.log: the stat line says how many). */
+  private onOver(o: ReadOver): void {
+    const t = this.now();
+    this.rollDay(t);
+    const who = this.whose(o);
+    this.append(t, JSON.stringify({ t: t.toISOString(), session: who?.session ?? null, ...(who?.sandbox ? { sandbox: who.sandbox } : {}), image: o.image, over: { dir: o.dir, n: o.n, sample: o.sample } }));
+  }
+
   private onStat(s: ReadStat): void {
     if (this.firstStat) {
       this.firstStat = false;
@@ -790,7 +883,8 @@ export class ReadLog {
     }
     const overflow = s.overflow ?? 0;
     const lostBy = this.platform === 'darwin' ? 'Endpoint Security' : this.platform === 'linux' ? 'the kernel (fanotify or proc connector overflows)' : 'ETW';
-    if (s.dropped || s.lost || overflow) this.d.log(`read log: ${s.dropped} reads over the helper's cap, ${overflow} events over a process's waiting cap and ${s.lost} events ${lostBy} lost in the last minute (not in the file)`);
+    if (s.counted) this.d.log(`read log: ${s.counted} reads past the helper's minute cap, counted by folder in ${this.file(this.now())} ("over" lines)`);
+    if (s.dropped || s.lost || overflow) this.d.log(`read log: ${s.dropped} reads over the helper's cap${s.counted === undefined ? '' : ' (past its folders a minute)'}, ${overflow} events over a process's waiting cap and ${s.lost} events ${lostBy} lost in the last minute (not in the file)`);
   }
 
   /** Read-log files older than READ_LOG_KEEP_DAYS go. */
@@ -836,6 +930,7 @@ export function macSocketTrust(sock: string): string | undefined {
 function socketHelper(conn: net.Socket): Helper {
   return {
     stdin: conn,
+    kill: () => conn.destroy(),
     on(ev: 'exit' | 'error', f: (x: never) => void) {
       if (ev === 'exit') conn.on('close', () => (f as (c: number | null) => void)(null));
       else conn.on('error', f as (e: Error) => void);

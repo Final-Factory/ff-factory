@@ -1,3 +1,4 @@
+import { ISOLATION_VAR, type WorkerHome, ensureWorkerHome, isolationEnv, isolationParts } from './workerIsolation.ts';
 import { LEGACY_VAR, SLOT_HOME_VAR, WORKER_VAR, agentClaudeEnv, ensureSlotHome, slotHomeMode, withoutLoginPaths } from './claudeHome.ts';
 import { createSdkMcpServer, tool, type Options } from '@anthropic-ai/claude-agent-sdk';
 import { POST_TARGETS } from '../shared/ffboxPost.ts';
@@ -288,7 +289,7 @@ export const CATALOG = {
     who: z.string().min(1).max(120).describe('Whose action it waits on: a name ("Ben"), several separated by commas, or "a reviewer".'),
     what: z.string().min(1).max(400).describe('What they must do, in a line ("reboot the m3 and log in: FileVault asks for a password").'),
     questions: questionsShape().describe(`What their card on the dashboard asks: ONE question per decision (several decisions: one each, at most ${MAX_ASKS}, a card each, w6925), each with 2 to 4 full-sentence answers as buttons, your pick marked recommended, each answer's description saying what it does and costs (time, spend, risk). An action ("reboot the m3") is a question too: "Have you rebooted the m3 and logged in?" with "Done: the m3 is back" / "Not today". Stills and clips go in as ![what](<path>) previews, by the path publish_review answers (a path on your own machine shows on no card); pull requests, ids and report text stay in your report.`),
-    about: z.string().min(1).max(WAIT_LINE_CHARS).describe('What the request is, in ONE plain line for someone who has read nothing about it ("The station brakes to a stop after Disable Transit, where today it stops dead"); not the title, no ids or paths.'),
+    about: z.string().min(1).max(WAIT_LINE_CHARS).describe('What the request is and why you ask now, in ONE plain line for someone who has read nothing about it ("The station brakes to a stop after Disable Transit, where today it stops dead; the fix is ready and needs your go"); shown under the question, above the answers. Not the title again; an id or a PR number is no word (w7369: at least 8 plain words).'),
     after: z.string().min(1).max(WAIT_LINE_CHARS).describe('What happens once they answer ("I merge the fix and it ships in the next dev build"; "I build the picked look and bring you its clip").'),
     request: z.string().max(16).optional().describe('The request ("w665") it is about, when you serve several; default: all of them.'),
     decided_override: z.string().max(300).optional().describe('Only after a refusal that their note already decided it (w2085), or that their own notes on the request may settle a question (w2756): what those notes leave open, for each question. Logged on the request.'),
@@ -569,6 +570,30 @@ function privacyContext(g: LaunchSpec['guard'], env: Record<string, string | und
   return { win: process.platform === 'win32', home, allow: allow.filter((x): x is string => !!x), installs: factoryInstalls({ home, ...(g.workerRoot ? { workerRoot: g.workerRoot } : {}) }) };
 }
 
+/**
+ * w7343: the isolation variables of a sandbox agent (server/workerIsolation.ts) under the daemon's workerIsolation
+ * (ISOLATION_VAR): its own home and configs are made here, outside every fence; one that cannot be made leaves the parts
+ * that need it off for this launch, with a line on the host's log.
+ */
+export function workerIsolationFor(sandbox: string, processEnv: NodeJS.ProcessEnv, env: Record<string, string | undefined>, root: string, identity?: { name: string; email: string }, personHome = os.homedir()): Record<string, string> {
+  const parts = isolationParts(processEnv[ISOLATION_VAR]);
+  if (!parts.size) return {};
+  let home: WorkerHome | undefined;
+  if (parts.has('configs') || parts.has('home')) {
+    try {
+      home = ensureWorkerHome(root, sandbox, identity);
+    } catch (e) {
+      console.warn(`worker isolation: no home of its own for ${sandbox} (${(e as Error).message}): its gitconfig, gh, npm and HOME stay as before for this launch (w7343)`);
+    }
+  }
+  return isolationEnv({ parts, env, root, ...(home ? { home } : {}), identity: !!(identity?.name && identity.email), personHome });
+}
+
+/** The temp folder variables of an environment (TMP, TEMP, TMPDIR, FF_SYSTEM_TMPDIR), those that are set. */
+function tempVarsOf(env: Record<string, string | undefined>): Record<string, string> {
+  return Object.fromEntries(['TMP', 'TEMP', 'TMPDIR', 'FF_SYSTEM_TMPDIR'].flatMap((k) => (env[k] ? [[k, env[k]!]] : [])));
+}
+
 function publicGitEnvFor(spec: LaunchSpec, baseEnv: NodeJS.ProcessEnv): Record<string, string> {
   return spec.publicGit ? gitIdentityEnv(spec.publicGit, baseEnv) : {};
 }
@@ -672,6 +697,8 @@ export function buildOptions(spec: LaunchSpec, handlers: Partial<Record<CatalogT
     // w5870: a launch that is not a sandbox's never falls back to the old checkout workers write.
     const plugins = localPluginEnv(baseEnv, g.workerRoot, !spec.sandbox);
     const env: Record<string, string | undefined> = { MCP_TIMEOUT: '120000', ...baseEnv, ...plugins, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never', ...publicGitEnvFor(spec, baseEnv), ...spec.env };
+    // w7343: a sandbox worker's own home and configs, not the person's profile (daemon.json workerIsolation).
+    if (spec.sandbox && g.workerRoot) Object.assign(env, workerIsolationFor(spec.sandbox, processEnv, env, g.workerRoot, spec.publicGit));
     // A vault GitHub token (GH_TOKEN): gh reads it itself; git gets a helper that reads it (githubCredentialEnv).
     // w5430: a Low worker's gh login (GH_CONFIG_DIR from lowEnv); a GitHub App run keeps its own helper.
     const cred = spec.env?.GH_TOKEN ? { ...env, ...githubCredentialEnv(env) } : spec.env?.GH_CONFIG_DIR && !env.FF_GH_APP_HELPER ? { ...env, ...ghLoginCredentialEnv(env) } : env;
@@ -723,7 +750,12 @@ export function buildOptions(spec: LaunchSpec, handlers: Partial<Record<CatalogT
   // carry the worker's session, so they queue at its request's priority (w1628).
   const editorGate = editorRunning && g.workerRoot ? editorBenchGateFor({ sandboxId: g.id, sandboxPath: g.ownPath, root: g.workerRoot, ...(agentEnv.FF_SESSION_ID ? { env: { ...process.env, FF_SESSION_ID: agentEnv.FF_SESSION_ID } } : {}) }) : undefined;
   const mcpServers: NonNullable<Options['mcpServers']> = {};
-  for (const [name, srv] of Object.entries(spec.stdioMcp ?? {})) mcpServers[name] = { type: 'stdio', command: srv.command, args: srv.args, ...(srv.env ? { env: srv.env } : {}) };
+  // w7343: with worker isolation on, every stdio MCP server gets the agent's own temp folders too (its own env wins).
+  const mcpTemp = spec.sandbox && isolationParts(processEnv[ISOLATION_VAR]).size ? tempVarsOf(agentEnv) : {};
+  for (const [name, srv] of Object.entries(spec.stdioMcp ?? {})) {
+    const env = srv.env || Object.keys(mcpTemp).length ? { ...mcpTemp, ...srv.env } : undefined;
+    mcpServers[name] = { type: 'stdio', command: srv.command, args: srv.args, ...(env ? { env } : {}) };
+  }
   if (spec.mcp) {
     mcpServers[spec.mcp.server] = createSdkMcpServer({
       name: spec.mcp.server,

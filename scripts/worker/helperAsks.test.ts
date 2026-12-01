@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { readHealRecord } from '../../machine/helperBaseline.ts';
-import { clearHealRecord, clearHelperAsk, healNote, helperAskDecision, helperAsksFile, helperHealDecision, isNewlyMissing, noteHealDeclined, noteHelperDeclined, readHelperAsks, warnHoldsFirewall, type HealInput } from './helperAsks.ts';
+import { clearHealRecord, clearHelperAsk, healNote, helperAskDecision, helperAsksFile, helperHealDecision, helperReadFlags, isNewlyMissing, noteHealDeclined, noteHelperDeclined, readHelperAsks, reportClearsHealRecord, warnHoldsFirewall, type HealInput } from './helperAsks.ts';
 
 const tmpHost = () => fs.mkdtempSync(path.join(os.tmpdir(), 'ffw-w6906-'));
 
@@ -148,4 +148,72 @@ test('w6913 (fourth review): warn or off never rebuilds the rules beside an open
   assert.equal(warnHoldsFirewall(true, 'warn', ['nodeRule missing', 'slotRules missing 1 of 2']), undefined, 'a missing rule is made again tailnet only, as before');
   assert.equal(warnHoldsFirewall(true, 'warn', []), undefined);
   assert.doesNotMatch(warnHoldsFirewall(true, 'warn', ['nodeRule any address'])!, /Windows Firewall/, 'the rollout never reruns the tools elevated for it');
+});
+
+test('w7327: a stale baseline runner alone raises the unattended update\'s one prompt; declined, it is asked again only for the next runner', () => {
+  const base: HealInput = { update: true, elevated: false, console: false, desktop: true, heal: 'on', drift: ['baselineRunner stale runner-aaaaaaaaaaaa.ps1'], declined: undefined };
+  const d = helperHealDecision(base);
+  assert.equal(d.run, true);
+  assert.equal(d.onDesktop, true);
+  const declined = { at: '2026-12-01T05:00:00Z', why: 'declined', items: ['baselineRunner stale runner-aaaaaaaaaaaa.ps1'] };
+  assert.equal(helperHealDecision({ ...base, declined }).run, false, 'the same runner is not asked for again');
+  assert.equal(helperHealDecision({ ...base, declined, drift: ['baselineRunner stale runner-bbbbbbbbbbbb.ps1'] }).run, true, 'the next runner is');
+  assert.equal(helperHealDecision({ ...base, drift: ['baselineRunner unread'] }).run, false, 'unread alone never prompts');
+  assert.equal(isNewlyMissing('baselineRunner stale runner-bbbbbbbbbbbb.ps1', declined.items), true);
+});
+
+test('w7327 (review w7353): worker.ts\'s closing report reads with helperReadFlags and clears only through reportClearsHealRecord', () => {
+  const src = fs.readFileSync(path.join(import.meta.dirname, 'worker.ts'), 'utf8');
+  const fn = src.slice(src.indexOf('async function helperBaselineReport('), src.indexOf('async function helperDriftNow('));
+  assert.ok(fn.length > 0, 'helperBaselineReport is before helperDriftNow');
+  assert.match(fn, /const f = helperReadFlags\(isWin, m\.firewallSuffix, MACHINE_RE\.test\(m\.machineId\)\);/);
+  assert.match(fn, /helperDriftNow\(l, m, false, f\.readLog, f\.baseline\)/);
+  assert.match(fn, /if \(reportClearsHealRecord\(drift, declined\)\) clearHealRecord\(l\.root\);/);
+  assert.equal((fn.match(/clearHealRecord\(/g) ?? []).length, 1, 'no other clear');
+  assert.match(src, /const after = \(await helperDriftNow\(l, m, true, readLog, baseline\)\)\?\.filter\(addressed\);\r?\n/, 'review w7364: nothing is dropped from the read after, so a runner that never writes its status is noted, not asked for again');
+  assert.match(src, /started \? "the administrator step ran and started the baseline runner/, 'review w7356: a runner the step just set up is noted as started');
+  assert.match(src, /if \(!\(e instanceof BaselineUnreadable\)\) throw e;\r?\n\s*drift\.push\(`baselineRunner locked \$\{name\}`\);/, 'review w7364: a runner file that cannot be read is a sure entry (review w7373: named locked, not unread-like)');
+  assert.match(src, /else if \(folder\.v === 'nodir'\) drift\.push\(baselineRunnerDrift\('missing', undefined, runnerFile\('win32'\)\.name\)!\);/, 'review w7356: no folder reads nothing from the path');
+  assert.match(src, /const reads = helperReadFlags\(isWin, o\.firewallSuffix, MACHINE_RE\.test\(m\.machineId\), !!f\.probe\.sid\)/, 'the heal reads with the same flags');
+});
+
+test('w7327 (review w7348): decline, then the update\'s closing report, then the next update: the same runner is not asked for again', () => {
+  const root = tmpHost();
+  const entry = 'baselineRunner stale runner-aaaaaaaaaaaa.ps1';
+  // The report reads what the install's heal reads, on the main instance of a Windows PC.
+  const install = helperReadFlags(true, undefined, true, true);
+  assert.deepEqual(helperReadFlags(true, undefined, true), install, 'the report reads the read log and the runner, as the install does');
+  assert.deepEqual(install, { readLog: true, baseline: true });
+  assert.deepEqual(helperReadFlags(true, '-2', true), { readLog: false, baseline: false }, 'a second instance reads neither');
+  assert.deepEqual(helperReadFlags(false, undefined, true), { readLog: false, baseline: false });
+  // 1. The unattended update's prompt is declined: the heal notes the runner.
+  noteHealDeclined(root, [entry], 'declined');
+  // 2. Its closing report reads with those flags and still sees the runner off: the record stays.
+  const reportRead = install.baseline ? [entry] : [];
+  if (reportClearsHealRecord(reportRead, readHealRecord(root))) clearHealRecord(root);
+  assert.ok(readHealRecord(root), 'the report keeps the record while the runner is still off');
+  // 3. The next unattended update does not ask again for the same runner.
+  const next: HealInput = { update: true, elevated: false, console: false, desktop: true, heal: 'on', drift: [entry], declined: readHealRecord(root) };
+  assert.equal(helperHealDecision(next).run, false);
+  // Before the fix the report read without the runner ([]), cleared the record, and the next update asked again.
+  assert.equal(reportClearsHealRecord([], readHealRecord(root)), true, 'a read that leaves the runner out would have cleared it');
+  assert.equal(helperHealDecision({ ...next, declined: undefined }).run, true);
+  // Nothing off, or nothing declined: an unread report never clears.
+  assert.equal(reportClearsHealRecord(undefined, readHealRecord(root)), false);
+  assert.equal(reportClearsHealRecord([], undefined), false);
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('w7327 (review w7373): every sure baselineRunner entry raises the prompt; only `baselineRunner unread` does not', () => {
+  const name = 'runner-0123456789ab.ps1';
+  for (const kind of ['locked', 'stale', 'missing', 'not-running', 'foreign-folder']) {
+    const d = `baselineRunner ${kind} ${name}`;
+    assert.equal(helperHealDecision({ ...unattended, drift: [d] }).run, true, `${d} prompts`);
+    assert.deepEqual(healNote([d], [d]), [d], `${d} is noted as itself`);
+  }
+  assert.equal(helperHealDecision({ ...unattended, drift: ['baselineRunner unread'] }).run, false);
+  const src = fs.readFileSync(path.join(import.meta.dirname, 'worker.ts'), 'utf8');
+  const kinds = [...src.matchAll(/`baselineRunner (\S+) \$\{/g)].map((x) => x[1]);
+  assert.ok(kinds.includes('locked'), 'the locked entry is made in worker.ts');
+  for (const k of kinds) assert.doesNotMatch(` ${k}`, / unread/, `worker.ts makes no sure entry named like unread (${k})`);
 });

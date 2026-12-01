@@ -18,8 +18,11 @@
 #
 # The lines are winReadLog.cs's: in "allow <folder>", "exact <path>", "work <folder>", "roots <pid>:<started ms> ..." (the
 # whole set each time); out {"event":"ready"}, {"event":"error","why":...}, {"event":"read","root":R,"rootAt":MS,"pid":P,
-# "image":"/usr/bin/cat","path":"/home/..."} (each root, program and path once an hour, at most MAX_PER_MINUTE a minute),
-# {"event":"root-refused","root":"R","why":...} (once an hour) and each minute {"event":"stat",...}.
+# "image":"/usr/bin/cat","path":"/home/..."} (each root, program and path once an hour, at most MAX_PER_MINUTE a minute; "session"
+# after rootAt only for an orphaned worker's process, root 0, whose environment names one, and its descendants, w7351), each
+# minute {"event":"over","root":R,"rootAt":MS,"session":"S","image":"...","dir":"...","n":N,"sample":"..."} for the reads past that
+# cap, one line per root, program and folder (at most OVER_KEYS a minute, w7351), {"event":"root-refused","root":"R","why":...}
+# (once an hour) and each minute {"event":"stat",...} (counted: reads in the minute's over lines; dropped: reads past OVER_KEYS).
 #
 # Processes are known by pid AND start time (/proc/<pid>/stat field 22), never by pid alone: the proc connector (netlink,
 # CN_IDX_PROC) says each fork, exit and uid change, so a short tool is followed from its fork even when it exits before its
@@ -29,6 +32,7 @@ import ctypes
 import errno
 import json
 import os
+import re
 import select
 import signal
 import socket
@@ -38,6 +42,7 @@ import time
 
 PROTOCOL = 1
 MAX_PER_MINUTE = 600
+OVER_KEYS = 300
 SEEN_CAP = 200000
 GRACE_S = 3.0
 PATH_CACHE = 50000
@@ -153,6 +158,14 @@ class Proc:
             pass
         return ''
 
+    def environ(self, pid):
+        """The environment block, or None (root reads it; the helper runs as root)."""
+        try:
+            with open(f'{self.root}/{pid}/environ', 'rb') as f:
+                return f.read(1 << 20)
+        except OSError:
+            return None
+
     def image(self, pid):
         try:
             return os.readlink(f'{self.root}/{pid}/exe')
@@ -170,12 +183,23 @@ class Proc:
             return []
 
 
-class Entry:
-    __slots__ = ('root', 'root_at', 'start', 'image', 'gone')
+def session_in(env):
+    """w7351: the FF_SESSION_ID in an environment block, when it is a plausible one (letters, digits, '.', '_' and '-', 1 to 64),
+    else None."""
+    for kv in (env or b'').split(b'\0'):
+        if kv.startswith(b'FF_SESSION_ID='):
+            v = kv[14:].decode('utf-8', 'replace')
+            return v if re.fullmatch(r'[A-Za-z0-9._-]{1,64}', v) else None
+    return None
 
-    def __init__(self, root, root_at, start, image):
+
+class Entry:
+    __slots__ = ('root', 'root_at', 'start', 'image', 'gone', 'session')
+
+    def __init__(self, root, root_at, start, image, session=None):
         self.root = root
         self.root_at = root_at
+        self.session = session  # an orphan's FF_SESSION_ID (w7351), inherited by its descendants; None under a live host
         # start ticks, or None for a child that exited before its fork was handled (followed until its exit's grace ends)
         self.start = start
         self.image = image
@@ -204,7 +228,9 @@ class Tracker:
         self.seen = set()
         self.refused = set()
         self.minute = 0
-        self.counts = dict(fileEvents=0, procEvents=0, followedOpens=0, unresolved=0, reported=0, dropped=0, overflow=0, lost=0)
+        self.counts = dict(fileEvents=0, procEvents=0, followedOpens=0, unresolved=0, reported=0, counted=0, dropped=0, overflow=0, lost=0)
+        # w7351: reads past the minute's cap by (root, rootAt, session, image, folder): {root, rootAt, session, image, dir, sample, n}
+        self.overs = {}
 
     # -- the daemon's lines
     def command(self, line):
@@ -289,7 +315,7 @@ class Tracker:
                 # a child starts at or after its parent; one that seems older holds a pid given out again
                 if cs < (pe.start or 0) or self.proc.uid(c) != self.uid:
                     continue
-                self.tracked[c] = Entry(pe.root, pe.root_at, cs, self.proc.image(c))
+                self.tracked[c] = Entry(pe.root, pe.root_at, cs, self.proc.image(c), pe.session)
                 todo.append(c)
         if orphans:
             # a worker's tool whose host is gone (its shell exited, or it ran on through a daemon restart): one of the daemon's
@@ -299,7 +325,7 @@ class Tracker:
                     continue
                 if self.proc.stat(pid) != table[pid]:
                     continue
-                self.tracked[pid] = Entry(0, 0, st, self.proc.image(pid))
+                self.tracked[pid] = Entry(0, 0, st, self.proc.image(pid), session_in(self.proc.environ(pid)))
 
     # -- the proc connector
     def on_fork(self, ptgid, ctgid):
@@ -316,7 +342,7 @@ class Tracker:
             st = None  # a later holder's already: follow it by pid until its exit, by the fork's own word
         if st is not None and self.proc.uid(ctgid) not in (None, self.uid):
             return
-        self.tracked[ctgid] = Entry(pe.root, pe.root_at, st[1] if st else None, self.proc.image(ctgid) if st else pe.image)
+        self.tracked[ctgid] = Entry(pe.root, pe.root_at, st[1] if st else None, self.proc.image(ctgid) if st else pe.image, pe.session)
 
     def on_exec(self, tgid):
         self.counts['procEvents'] += 1
@@ -377,18 +403,39 @@ class Tracker:
         key = (e.root, e.root_at, e.image, p)
         if key in self.seen:
             return
-        if self.minute >= MAX_PER_MINUTE:
-            self.counts['dropped'] += 1
-            return
         if len(self.seen) >= SEEN_CAP:
             self.seen.clear()
-        self.seen.add(key)
+        self.seen.add(key)  # before the cap, so a path past it is counted once, like a said one (w7351)
+        if self.minute >= MAX_PER_MINUTE:
+            self.count_over(e, p)
+            return
         self.minute += 1
         self.counts['reported'] += 1
-        say(self.out, {'event': 'read', 'root': e.root, 'rootAt': e.root_at, 'pid': pid, 'image': e.image, 'path': p})
+        say(self.out, {'event': 'read', 'root': e.root, 'rootAt': e.root_at, **self.session_of(e), 'pid': pid, 'image': e.image, 'path': p})
+
+    @staticmethod
+    def session_of(e):
+        return {'session': e.session} if e.session else {}
+
+    def count_over(self, e, p):
+        d = os.path.dirname(p) or p
+        k = (e.root, e.root_at, e.session, e.image, d)
+        o = self.overs.get(k)
+        if o is None:
+            if len(self.overs) >= OVER_KEYS:
+                self.counts['dropped'] += 1
+                return
+            o = self.overs[k] = {'event': 'over', 'root': e.root, 'rootAt': e.root_at, **self.session_of(e), 'image': e.image,
+                                 'dir': d, 'n': 0, 'sample': p}
+        o['n'] += 1
+        self.counts['counted'] += 1
 
     def stat_line(self, reset=True):
         c = self.counts
+        if reset:
+            for o in self.overs.values():
+                say(self.out, o)
+            self.overs.clear()
         say(self.out, {'event': 'stat', **c, 'tracked': sum(1 for e in self.tracked.values() if not e.gone),
                        'roots': len(self.roots), 'marked': self.marked})
         if not reset:
@@ -834,6 +881,10 @@ class FakeProc(Proc):
         p = self.t.get(pid)
         return p[3] if p else ''
 
+    def environ(self, pid):
+        p = self.t.get(pid)
+        return p[5] if p and len(p) > 5 else None
+
     def cgroup(self, pid):
         p = self.t.get(pid)
         return p[4] if p and len(p) > 4 else ''
@@ -949,8 +1000,46 @@ def selftest():
     check(40 in tr.tracked and tr.tracked[40].root == 0 and 41 not in tr.tracked, "only an agent scope's orphan is followed")
     # the cap
     tr.minute = MAX_PER_MINUTE
-    tr.on_open(32, '/home/w/other')
-    check(tr.counts['dropped'] == 1, 'past the minute cap a read is counted, not said')
+    n = len(out.lines)
+    tr.on_open(32, '/home/w/flood/1.bin')
+    tr.on_open(32, '/home/w/flood/2.bin')
+    tr.on_open(32, '/home/w/flood/2.bin')
+    tr.on_open(32, '/home/w/other/3.bin')
+    check(len(out.lines) == n and tr.counts['counted'] == 3 and tr.counts['dropped'] == 0, 'past the minute cap a read is counted once, not said (w7351)')
+    tr.stat_line()
+    overs = [m for m in out.lines[n:] if m.get('event') == 'over']
+    check(len(overs) == 2 and out.lines[-1]['event'] == 'stat', 'the minute says one over line a folder, before its stat line')
+    check({'dir': '/home/w/flood', 'n': 2, 'sample': '/home/w/flood/1.bin', 'root': tr.tracked[32].root, 'rootAt': tr.tracked[32].root_at, 'image': '/usr/bin/python3'}.items() <= overs[0].items()
+          and 'session' not in overs[0], "two reads in one folder are n 2 with the first path as sample, and a live host's reads carry no session")
+    check(overs[1]['dir'] == '/home/w/other' and overs[1]['n'] == 1, 'a read in another folder is its own over line')
+    check(out.lines[-1]['counted'] == 3 and tr.minute == 0 and not tr.overs and tr.counts['counted'] == 0, "the stat counts them and the minute starts its cap again")
+    n = len(out.lines)
+    tr.on_open(32, '/home/w/after')
+    check(len(out.lines) == n + 1 and out.lines[-1]['event'] == 'read', 'the cap is reset after the minute')
+    tr.minute = MAX_PER_MINUTE
+    for i in range(OVER_KEYS + 2):
+        tr.on_open(32, f'/home/w/d{i}/x')
+    check(len(tr.overs) == OVER_KEYS and tr.counts['counted'] == OVER_KEYS and tr.counts['dropped'] == 2, 'past OVER_KEYS folders a read is only counted as dropped')
+    tr.stat_line()
+    tr.minute = 0
+    # w7351: an orphan's FF_SESSION_ID (its environment's, when plausible) is its descendants' too, and names the session in its lines
+    P.t[50] = [1, 820, 1000, '/usr/bin/git', '/user.slice/user-1000.slice/user@1000.service/app.slice/ffw-agent-abc-x.scope', b'A=1\0FF_SESSION_ID=sess-x\0B=2\0']
+    P.t[51] = [50, 830, 1000, '/bin/cat']
+    P.t[52] = [1, 840, 1000, '/usr/bin/odd', '/user.slice/user-1000.slice/user@1000.service/app.slice/ffw-agent-abc-x.scope', b'FF_SESSION_ID=a b\0']
+    tr.walk(orphans=True)
+    tr.on_fork(50, 51)
+    check(tr.tracked[50].session == 'sess-x' and tr.tracked[51].session == 'sess-x', "an orphan carries its FF_SESSION_ID and its child inherits it")
+    check(tr.tracked[52].session is None and tr.tracked[40].session is None, 'an odd or missing FF_SESSION_ID names no session')
+    tr.on_open(50, '/home/w/orphan.txt')
+    tr.on_open(51, '/home/w/child.txt')
+    check(any(m.get('path') == '/home/w/orphan.txt' and m.get('root') == 0 and m.get('session') == 'sess-x' and list(m)[:4] == ['event', 'root', 'rootAt', 'session'] for m in out.lines), "an orphan's read line carries its session after rootAt")
+    check(any(m.get('path') == '/home/w/child.txt' and m.get('session') == 'sess-x' for m in out.lines), "and its child's")
+    tr.minute = MAX_PER_MINUTE
+    tr.on_open(51, '/home/w/flood/c.txt')
+    tr.stat_line()
+    check(any(m.get('event') == 'over' and m.get('session') == 'sess-x' and m.get('dir') == '/home/w/flood' for m in out.lines), "an orphan's over line carries its session")
+    check(session_in(b'FF_SESSION_ID=x.y_z\0') == 'x.y_z' and session_in(b'XFF_SESSION_ID=a\0') is None and session_in(b'FF_SESSION_ID=\0') is None
+          and session_in(b'FF_SESSION_ID=' + b'a' * 65) is None and session_in(None) is None, 'FF_SESSION_ID is 1 to 64 of letters, digits, ".", "_" and "-"')
     # the socket's peer check: the daemon's uid, no no_new_privs, the daemon's unit in that uid's manager
     class PeerProc:
         def __init__(self, nnp, cg):

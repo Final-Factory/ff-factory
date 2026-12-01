@@ -5,7 +5,7 @@
 // park those runners' jobs until they next started (biscuit's ffu-biscuit, 2026-12-01). These helpers let both restart such
 // a listener once while idle, through their own restart paths and guards (not busy, no worker, not paused by a bench turn or
 // the load gate, no load-gate hold, not an operations runner, the cooldown, HEALS_PER_DAY), keyed by the .env change so it is
-// never restarted twice for one. daemon.json ciHookRestart: "warn" (unset: logs "would restart" only), "enforce", "off".
+// never restarted twice for one. daemon.json ciHookRestart: "enforce" (unset), "warn" (logs "would restart" only), "off".
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -15,9 +15,13 @@ export const HOOK_RESTART_SLACK_MS = 2_000;
 
 export type HookRestartMode = 'off' | 'warn' | 'enforce';
 
-/** daemon.json ciHookRestart: "enforce" restarts, "off" does nothing, unset or anything else only logs (warn-first). */
+/**
+ * daemon.json ciHookRestart: unset or "enforce" restarts (enforce by default since biscuit's warn line read right, w7320),
+ * "off" does nothing, "warn" or anything else only logs.
+ */
 export function hookRestartMode(real: boolean, configured?: unknown): HookRestartMode {
   if (!real) return 'off';
+  if (configured === undefined) return 'enforce';
   return configured === 'off' || configured === 'enforce' ? configured : 'warn';
 }
 

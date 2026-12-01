@@ -35,7 +35,7 @@ const winParams = (() => {
   return new Map([...block.matchAll(/^\s*(?:\[ValidateSet\(([^)]*)\)\])?\[(\w+)\]\$(\w+)/gm)].map((m) => [m[3], m[1] ? [...m[1].matchAll(/'([^']*)'/g)].map((v) => v[1]) : m[2]] as const));
 })();
 /** install.sh's options: name -> the values its case takes, or 'other'. */
-const shOptions = new Map([...sh.matchAll(/^\s+(--[a-z0-9-]+)\)\s*(?:case "\$\{2:-\}" in ([a-z|]+)\))?/gm)].map((m) => [m[1], m[2] ? m[2].split('|') : 'other'] as const));
+const shOptions = new Map([...sh.matchAll(/^\s+(--[a-z0-9-]+)\)\s*(?:case "\$\{2:-\}" in ([a-z|+]+)\))?/gm)].map((m) => [m[1], m[2] ? m[2].split('|') : 'other'] as const));
 
 /** Installer parameters that are not a setting of a machine update (where to install, what to run, one-off install choices). */
 const WIN_NOT_SETTINGS = ['Root', 'PortalUrl', 'Slots', 'Service', 'Instance', 'ClaudeConfigDir', 'FirewallSuffix', 'Source', 'Ref', 'RepoUrl', 'CredentialFile', 'NoFirewall', 'NoCleanup', 'AbsoluteWorktrees', 'UnitySlotsDir', 'SshHost', 'NoSsh', 'Update', 'Tools', 'DaemonRef', 'Owner', 'VoiceWhisper', 'NoDevDrive', 'PlayOnly', 'NoUnity', 'DevDriveSkip', 'Reinstall', 'Anchor'];
@@ -137,7 +137,7 @@ test('w7007: ops_worker machine_update carries every daemon.json switch the upda
     for (const [k, v] of s.win32) {
       const p = [...winParams.keys()].find((n) => snakeOfWin(n) === k)!;
       const want = Array.isArray(v) || v === 'int' ? `-${p} ${o[camel(k) as keyof MachineUpdateSettings]}` : `-${p}`;
-      assert.ok(new RegExp(`(^| )${want}( |$)`).test(winFlags), `Windows: ${want} in "${winFlags}"`);
+      assert.ok(new RegExp(`(^| )${want.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}( |$)`).test(winFlags), `Windows: ${want} in "${winFlags}"`);
     }
     for (const f of winFlags.match(/(?<=(^| )-)[A-Za-z]+/g)!) assert.ok(winParams.has(f), `Windows: install.ps1 takes -${f}`);
     for (const platform of ['darwin', 'linux']) {
