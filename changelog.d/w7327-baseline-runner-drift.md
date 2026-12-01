@@ -9,3 +9,6 @@
   (any user may, in ProgramData) is `baselineRunner foreign-folder runner-<sha12>.ps1`, so a planted `mode=off` cannot
   silence the prompt (review w7353). `runner.conf`'s mode is read as the runner reads it, and a status older than 26
   hours neither counts as replacing itself nor, for this install's runner, as running (`baselineRunner not-running`).
+  A folder or file whose rights cannot be read counts as foreign too, as do `runner.log`'s and the files' rights; no
+  folder reads `missing` without a second look; under local enforce only a failed fetch counts as replacing itself; and
+  the read straight after a step that set the runner up does not note it not-running (review w7356).
