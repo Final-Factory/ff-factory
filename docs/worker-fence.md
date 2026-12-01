@@ -483,10 +483,13 @@ folder and flags it, refusing nothing. It logs paths and the reading program onl
   it must be SYSTEM's, Administrators' or TrustedInstaller's and no link, and the uninstall deletes that same folder only),
   builds the helper there as `bin\ffreadlog-<hash>.exe`, and registers the SYSTEM task
   `FFFactoryReadLog` (at boot and hourly, one instance, restarted on failure). It runs `ffreadlog --serve ffw-readlog <the
-  daemon account's SID>`: a named pipe, `\\.\pipe\ffw-readlog`, local clients only, that SYSTEM and that account alone may
-  open, the account only to read and write it, never to make an instance of the name; its Medium label keeps every Low
-  process out (no read, write or run up). The server makes its next instance as a client connects, so the name is never
-  free while it runs. It says `{"event":"hello","protocol":1}` and then relays a SYSTEM `ffreadlog ffw-readlog --owner
+  daemon account's SID>`: a named pipe, `\\.\pipe\ffw-readlog`, local clients only, that SYSTEM, elevated Administrators
+  and that account alone may open, the account only to read and write it, never to make an instance of the name; its
+  Medium label keeps every Low process out (no read, write or run up). Administrators hold all rights so that a server
+  an elevated administrator runs (CI's runner) can make more than one instance (w7362: Windows checks a new instance
+  against the name's first); an unelevated token holds Administrators deny-only, so neither the daemon's nor a worker's
+  matches it. The server makes its next instance as soon as a client connects, before it relays or refuses that client,
+  so the name is never free while it runs. It says `{"event":"hello","protocol":1}` and then relays a SYSTEM `ffreadlog ffw-readlog --owner
   <SID>` child, the same line protocol the daemon speaks to its own child; `--owner` makes that child follow only
   processes of the daemon's account: the roots it is sent, the children it follows below them, and the orphans it sweeps
   at start (w7029: a live process it cannot read the owner of is left out, at seed and in the sweep alike (w7033 L5); a child
@@ -498,7 +501,27 @@ folder and flags it, refusing nothing. It logs paths and the reading program onl
   identification-only token, and otherwise says `no-pipe` and why (a squatter by its pid and image); the daemon then runs
   its own child (`read log: running (the elevated helper, FFFactoryReadLog)` says which, and `running (its own helper:
   <why>)` the fallback). A pipe that drops is tried again in a minute, and in an hour after three drops in a row each
-  within ten minutes of its start; a helper that ran ten minutes before dropping starts the count again. Workers can neither change nor start the task (a SYSTEM task
+  within ten minutes of its start; a helper that ran ten minutes before dropping starts the count again. A helper that says
+  hello but not `ready` within a minute is let go and tried again (w7351, every OS).
+  **Every client at once (w7351).** BEAST runs five daemons of one account (`F:\ffw` and four factories), each a client of
+  the one task. The server used to relay one client at a time: from 2026-11-30 17:44Z, the first try after an unclean reboot,
+  another daemon held the pipe and BEAST's own was told it was busy, and logged `off for now, EnableTraceEx2 ... access
+  denied` every hour (its fallback's refusal, not the cause). A relay whose client stopped reading also waited for good. Now
+  the server serves up to 8 clients at once, each with its own child and its own ETW session, `ffw-readlog-<slot>` (stopped
+  by the server when that relay ends, and all of them when the server starts), and a client that does not read for a
+  minute ends only its own relay. A ninth client is told `the elevated helper serves 8 clients already` (given 5 s to
+  read it, two such at once; a third is closed without it, which its daemon reads as `ended before its hello`). Windows
+  lets a provider be enabled in at most 8 sessions at once, and another tool may hold one, so a relay past that says
+  `1450, ERROR_NO_SYSTEM_RESOURCES` and its daemon tries again. Each session sees every file open on the machine, so five
+  daemons cost five sessions' work (BEAST: up to about 330,000 opens a minute each). A daemon's own child (the fallback)
+  names its session `ffw-readlog-own-<8 hex of the daemon's folder>`, so daemons never stop each other's, and the server
+  never stops one.
+  Before w7351 every child had the one name `ffw-readlog`, and a child that ended stopped the session by name under the
+  next one, which then ran with no session at all (BEAST, 2026-12-01: a child relaying, and no `ffw-readlog` session in
+  `logman query -ets`); a child whose session ends under it now says so and exits, and its daemon tries again. A taken
+  pipe (`stayed busy`, `did not answer in 10 s`, `ended before its hello`, `serves 8 clients already`) is a `WARNING` that
+  leads with the pipe's trouble and is tried again every ten minutes, not hourly, until the next install or elevated update
+  replaces a helper from before w7351. Workers can neither change nor start the task (a SYSTEM task
   whose own rights let only SYSTEM and Administrators change or run it, an admin-only folder), and the daemon only reads what
   it serves; nothing is written outside the folder but the task.
 - The folder has no moment in which another user may write it (w7008's review): a new one is made with its rights on, and
@@ -544,7 +567,8 @@ folder and flags it, refusing nothing. It logs paths and the reading program onl
   uninstall removes the task and the folder. One a PC: a second
   instance (a firewall suffix) leaves it to the main one.
   What stays open (warn only, so it refuses nothing either way): a Medium process of the daemon's account (a person's, or an
-  agent's tool not lowered) may hold the pipe's one client place while the daemon has not, and so feed or hide lines, or
+  agent's tool not lowered) may open the pipe as one more client (since w7351 every client is served, so it no longer keeps the
+  daemon out unless it takes all 8 places), and so feed its own lines to a child of its own, or
   while the task is down make the daemon fall back to its own child, which is refused the kernel providers and logs `off for
   now`; it cannot serve the name as SYSTEM or Administrators, so it never passes as the helper. A Low process cannot open
   the pipe, but while the task is down (between its restarts, or before it first runs) it may make a pipe of the free name
@@ -596,6 +620,16 @@ folder and flags it, refusing nothing. It logs paths and the reading program onl
   `read log: <session> (<sandbox>): <program> read <path>, outside the work folder and not on the allowlist (warn only:
   nothing was refused)`, at most 300 such lines a day. Its first minute says how many file opens it saw, so a session that
   sees nothing shows. Past the 300 lines only a count goes on (`read log: <n> more reads outside the work folder on <date>`).
+- Reads past the helper's cap (600 new paths a minute) are counted, not lost (w7351; BEAST lost 57,976 in ten minutes on
+  2026-11-30): each minute the helper says one `over` line per root, program and folder, with its count and one sample path,
+  and the daemon writes it to the same file as `{"t", "session", "sandbox", "image", "over": {"dir", "n", "sample"}}`;
+  daemon.log says only how many (`read log: <n> reads past the helper's minute cap, counted by folder in <file>`). Past 300
+  folders a minute only the count in the stat line grows.
+- An orphan (a worker's tool whose host has exited, root 0) is named by its own `FF_SESSION_ID` when its environment
+  carries one (w7351: BEAST had 1,416 `a Low worker process` lines with no session on 2026-11-30), and its children by
+  the same; the sandbox is the one that session's host had, while the daemon still knows it. A value that is not a session
+  id (letters, digits, `.`, `_` and `-`, at most 64) names nobody, and a process below a live host is always named by its
+  host, never by its environment.
 - The allowlist: the work folder; `%SystemRoot%`, `%ProgramFiles%`, `%ProgramFiles(x86)%` and `%ProgramData%` (lothsahn's
   w6599 answer kept ProgramData readable); a drive's root and the folders above the work folder, as paths only. Each entry
   carries its reason in the code. Profiles (`C:\Users\...`) and Public are not on it: a read there is what the log is for. A
