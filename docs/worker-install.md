@@ -1253,8 +1253,8 @@ What the read believes (review w7353):
   worker holding `runner.log` open stops it) is then not asked for at every update, and the update's report clears the
   note once a sure read finds it running (review w7364).
 - **A file that is there is read, or it is an entry.** Users may read `runner.conf` and `status`, so any user may hold one
-  open with no sharing. A read that fails on a file that is there (not "no such file") is `baselineRunner unreadable
-  runner-<sha12>.ps1`, sure, never "no status" or "no conf" (review w7364; a status held open measured on LothDesktop).
+  open with no sharing. A read that fails on a file that is there (not "no such file") is `baselineRunner locked
+  runner-<sha12>.ps1`, sure (its name holds no " unread", which would read as unread: review w7373), never "no status" or "no conf" (review w7364; a status held open measured on LothDesktop).
 
 With nobody at the PC, only an update over an administrator's ssh (elevated, so it always
 runs the step, from the update's own code rather than the protected copy) places it; otherwise the first runner able to

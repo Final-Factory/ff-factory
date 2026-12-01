@@ -3502,13 +3502,14 @@ async function helperDriftNow(l: Layout, m: Manifest, keyPlaced = false, readLog
       else {
         const foreign = folder.v === 'foreign' ? folder.why : undefined;
         const name = runnerFile('win32').name;
-        // review w7364: a runner.conf or status that is there but cannot be read (any user may hold one open) is a sure entry
+        // review w7364: a runner.conf or status that is there but cannot be read (any user may hold one open) is a sure entry;
+        // review w7373: named locked, as no sure entry may hold " unread" (helperHealDecision and healNote take that for unread)
         try {
           const b = baselineRunnerDrift(baselineRunnerState('win32', dir), foreign ? undefined : localRunnerMode(dir, baselineReadPresent), name, foreign ? undefined : readBaselineStatus(dir, baselineReadPresent), Date.now(), foreign);
           if (b) drift.push(b);
         } catch (e) {
           if (!(e instanceof BaselineUnreadable)) throw e;
-          drift.push(`baselineRunner unreadable ${name}`);
+          drift.push(`baselineRunner locked ${name}`);
         }
       }
     }
