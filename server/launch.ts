@@ -713,14 +713,16 @@ export function buildOptions(spec: LaunchSpec, handlers: Partial<Record<CatalogT
     for (const k of WORKER_SSH_DROPPED) delete out[k];
     // The PATH barrier (server/workerSsh.ts ensureSshRefuse): a refusing ssh, scp and sftp first on PATH and, after the
     // Bash tool's login profile, again from CLAUDE_ENV_FILE. Made by this host, outside every fence, in a folder workers
-    // cannot write. A folder that cannot be made leaves the guard rule and the git environment, and says so.
+    // cannot write. A folder that cannot be made starts no worker (fails closed, w7375's review): the way back is
+    // ops_worker machine_update worker_ssh off.
     if (g.workerRoot) {
+      let made: { dir: string; envFile: string };
       try {
-        const { dir, envFile } = ensureSshRefuse(g.workerRoot, out.CLAUDE_ENV_FILE);
-        Object.assign(out, sshRefusePathEnv(out, dir, envFile));
+        made = ensureSshRefuse(g.workerRoot, out.CLAUDE_ENV_FILE);
       } catch (e) {
-        console.error(`worker ssh (w7344): the refusing ssh folder could not be made: ${(e as Error).message}`);
+        throw new Error(`worker ssh (w7344, daemon.json workerSsh refuse): the refusing ssh folder could not be made, so no worker starts: ${(e as Error).message}. The way back: ops_worker machine_update worker_ssh off`);
       }
+      Object.assign(out, sshRefusePathEnv(out, made.dir, made.envFile));
     }
     return out;
   })());

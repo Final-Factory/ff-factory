@@ -805,19 +805,28 @@ reviewers, standing agents, and the subagents and forks inside them; `server/lau
   below covers them. Three review rounds (w7363, w7365, w7372) each found new shapes, so the rule is the early message
   and the PATH barrier is the control.
 - **The PATH barrier** (`ensureSshRefuse`, `sshRefusePathEnv`; w7366's proposal, made part of w7344 in round 4): the agent
-  host writes `<root>/tools-medium/ssh-refuse` before the agent starts, with a refusing `ssh`, `scp` and `sftp` (a POSIX
-  sh script each, and on Windows an `ssh.cmd`, `scp.cmd` and `sftp.cmd` beside them) that print the route and exit 255.
-  Both worker fences keep `tools-medium` read-only (the daemon's own shims sit beside it, `machine/pathFence.ts`). The
-  folder goes first on every spelling of the agent's PATH, which PowerShell, cmd and node's child processes search in
-  order (measured on LothDesktop: `Get-Command ssh` names the shim, ahead of `System32\OpenSSH\ssh.exe`, exit 255). A
-  login shell's profile puts `/usr/bin` back in front (Git Bash's `/etc/profile`; macOS `path_helper`): measured, the Bash
-  tool's snapshot PATH on LothDesktop has `/usr/bin` before the inherited PATH. So `CLAUDE_ENV_FILE` (a script Claude Code
-  runs before each Bash command, after the snapshot) puts the folder first again; a `CLAUDE_ENV_FILE` the agent already
-  had runs first from it. Any ssh started by name, however a command spells it (`bash -xc "ssh m5"`,
-  `& (Get-Command ssh) m5`, `watch -t "ssh m5"`, a script, rsync's own ssh, git with no GIT_SSH_COMMAND), runs the
-  refusal (`workerSsh.test.ts`, "the PATH barrier on this OS", runs each in real bash, PowerShell and cmd). Side effect:
-  PowerShell commands no longer get variables from SessionStart hooks' `CLAUDE_ENV_FILE` lines (Claude Code copies them
-  only when every line is a plain assignment, and ours reads `$PATH`); no FF plugin writes one.
+  host writes `<root>/tools-medium/ssh-refuse` before the agent starts, with a refusing `ssh`, `scp` and `sftp` that print
+  the route and exit 255: a POSIX sh script each, and on Windows an `ssh.cmd`, `scp.cmd` and `sftp.cmd` and an `ssh.exe`,
+  `scp.exe` and `sftp.exe` beside them. The `.exe` programs are needed because CreateProcess (python's `subprocess`,
+  node's `spawn` without a shell, .NET `Process.Start`, `ssh.exe` typed by name) searches PATH for `ssh.exe` and never
+  tries `.cmd` (w7375's review, measured on BEAST). They are built from `REFUSE_CS` by the C# compiler of .NET Framework 4,
+  which every Windows 10 and 11 carries (3.5 KB, 0.3 s on LothDesktop), and built again only when it changes. Both worker
+  fences keep `tools-medium` read-only (the daemon's own shims sit beside it, `machine/pathFence.ts`). On macOS and Linux
+  a fenced worker can still chmod there (Landlock has no right for a mode), so each launch mends the folder's and shims'
+  modes, and the daemon puts them back while it runs (`guardShimModes`, as for its own shims). A folder that cannot be
+  made starts no worker (fails closed; the way back is `machine_update worker_ssh off`). The folder goes first on every
+  spelling of the agent's PATH, which PowerShell, cmd and CreateProcess search in order (measured on LothDesktop:
+  `Get-Command ssh` names the shim, ahead of `System32\OpenSSH\ssh.exe`, exit 255). A login shell's profile puts
+  `/usr/bin` back in front (Git Bash's `/etc/profile`; macOS `path_helper`): measured, the Bash tool's snapshot PATH on
+  LothDesktop has `/usr/bin` before the inherited PATH. So `CLAUDE_ENV_FILE` (a script Claude Code runs before each Bash
+  command, after the snapshot) puts the folder first again; a `CLAUDE_ENV_FILE` the agent already had runs first from it.
+  Any ssh started by name, however a command spells it (`bash -xc "ssh m5"`, `& (Get-Command ssh) m5`, `watch -t "ssh
+  m5"`, a script, `subprocess.run(['ssh', ...])`, rsync's own ssh, Git Bash's git with no GIT_SSH_COMMAND), runs the
+  refusal (`workerSsh.test.ts`, "the PATH barrier on this OS", runs each in real bash, PowerShell, cmd, node and .NET).
+  Side effect: PowerShell commands no longer get variables from SessionStart hooks' `CLAUDE_ENV_FILE` lines (Claude Code
+  copies them only when every line is a plain assignment, and ours reads `$PATH`); no FF plugin writes one. Not
+  measured: whether a Monitor command runs `CLAUDE_ENV_FILE` first; if it does not, its shell has the login profile's PATH
+  (`/usr/bin` first in Git Bash and macOS), and only the guard's text check stands there.
 - **What worker isolation adds** (w7343's `workerIsolation` `home`, on LothDesktop since 2026-12-01 06:08Z; measured there
   with `ssh -v -G`, which reads config and names the files without connecting): Git Bash's `/usr/bin/ssh` takes its home
   from HOME (Git for Windows' `db_home: env`), so a worker's finds `~/.ssh` in its own home, which has none: no keys,
@@ -825,12 +834,20 @@ reviewers, standing agents, and the subagents and forks inside them; `server/lau
   account's profile (`C:\Users\<person>\.ssh\known_hosts`, measured with both set to a probe folder), and OpenSSH on
   macOS and Linux takes the home from the account database (`getpwuid`), not HOME. So isolation alone stops only Git
   Bash's ssh; the barrier is what stops `ssh` by name everywhere.
-- **The gap left**: a program named by its full path (`C:\Windows\System32\OpenSSH\ssh.exe`, `/usr/bin/ssh`), or a
-  command that rebuilds its own PATH, skips the barrier and, but for Git Bash's ssh under isolation, reads the person's
-  `~/.ssh`. The guard rule names those words where a command shows them (`ssh.exe` at any path is a client word), and
-  GIT_SSH_COMMAND covers git; nothing covers a path hidden from the guard (built in a variable, written in a script
-  file). Closing it needs the OS to say no (a worker account of its own without read access to the person's `.ssh`),
-  which is outside w7344.
+- **The gap left**: these skip the barrier and, but for Git Bash's ssh under isolation, read the person's `~/.ssh`:
+  - a program named by its full path (`C:\Windows\System32\OpenSSH\ssh.exe`, `/usr/bin/ssh`), or a command that
+    rebuilds its own PATH;
+  - a login shell started inside a command (`bash -l -c`, a `#!/bin/bash -l` script, `zsh -l` on macOS), whose profile
+    puts `/usr/bin` first again (measured in Git Bash; on Debian `/etc/profile` sets PATH outright), and `command -p
+    ssh`, which uses the system's default PATH (measured in Git Bash);
+  - git started from PowerShell or cmd (`Git\cmd\git.exe`), whose launcher puts Git's `/usr/bin` ahead of the barrier
+    for git's children (w7375's review, measured on BEAST): while GIT_SSH_COMMAND is set git's ssh still refuses, but a
+    script that clears it gets Git's `/usr/bin/ssh`.
+
+  What covers them: the guard rule, where the command it reads shows the ssh word (an `ssh.exe` at any path is a client
+  word), and GIT_SSH_COMMAND for git while it stays set; nothing covers them hidden from the guard (built in a variable,
+  written in a script file). Closing it needs the OS to say no (a worker account of its own without read access to the
+  person's `.ssh`), which is outside w7344.
 - **The worker's git never falls back to ssh** (`workerSshGitEnv`): command-scope config (GIT_CONFIG_COUNT, appended
   after the gh shim's credential entries) rewrites GitHub's ssh spellings (`git@github.com:`, `ssh://git@github.com/`,
   `git+ssh://git@github.com/`, `ssh://github.com/`) to `https://github.com/`; GIT_SSH_COMMAND is a command that prints
@@ -848,8 +865,8 @@ Orchestrators and the dispatcher run there too and are not workers.
 
 Known limits: a program named through a variable (`$SSH host`) or run from a script file (`bash x.sh`, a Python
 script) is not followed by the guard, though git's ssh still refuses; a program a worker builds itself that opens ssh is
-not caught by the guard; the read log (above) shows it. A refusing `ssh` early on a worker's PATH would catch scripts
-too (a follow-up of w7344).
+not caught by the guard; the read log (above) shows it. The PATH barrier (above) catches ssh by name from scripts too;
+"The gap left" says what it does not catch.
 
 ## Owner secrets: gh login, ~/.ssh, browsers, the Keychain (w5548, w5553, w5560)
 

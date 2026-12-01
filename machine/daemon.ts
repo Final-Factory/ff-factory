@@ -145,7 +145,7 @@ import { RunnerEnv, runnerEnvOps, runnerEnvTempDir, sameRoot, wantedEnv, withEnv
 import { moveOps, placeStateStore } from './runnerMove.ts';
 import { RunnerStart, hostFolderOf, runnerStartMode, startupEntryText } from './runnerStart.ts';
 import { type HealMark, runnerEnvHealLine, runnerHealMode } from './runnerHeal.ts';
-import { workerSshLine, workerSshSpecEnv } from '../server/workerSsh.ts';
+import { ensureSshRefuse, sshRefuseDir, workerSshLine, workerSshMode, workerSshSpecEnv } from '../server/workerSsh.ts';
 import { RunnerPlace, isFfuRunner, quietRunner, readRegistration, runnerPlaceMode, type PlaceState } from './runnerPlace.ts';
 import { LOOK_EVERY_MS as LICENSE_LOOK_EVERY_MS, LicenseHeal, licenseHealMode, realLicenseHealDeps } from './licenseHeal.ts';
 import { darwinStartedAt, hookRestartMode, linuxStartedAt, readHookEnv } from './hookRestart.ts';
@@ -1464,6 +1464,16 @@ export class Daemon {
     log(runnerEnvHealLine(cfg.runnerEnvHeal));
     // w7344: daemon.json workerSsh's mode, said at start (each run's spec carries it: runSpec, server/workerSsh.ts)
     log(workerSshLine(cfg.workerSsh));
+    // w7375's review: on macOS and Linux a fenced worker can chmod what it cannot write (Landlock has no right for a mode),
+    // so the refusing ssh folder's modes are put back while the daemon runs, as the daemon's own shims' are (w6074 E).
+    if (workerSshMode(cfg.workerSsh) === 'refuse' && process.platform !== 'win32' && cfg.root) {
+      try {
+        ensureSshRefuse(cfg.root);
+        guardShimModes(sshRefuseDir(cfg.root), { log });
+      } catch (e) {
+        log(`worker ssh: the refusing ssh folder could not be made (${(e as Error).message}); each worker launch makes it again or fails closed`);
+      }
+    }
     log(`runner ownership: ${ownerMode === 'warn' ? 'warn (daemon.json runnerOwnership)' : 'enforce'}${ownerMode !== undefined && ownerMode !== 'warn' && ownerMode !== 'enforce' ? ` (daemon.json runnerOwnership ${JSON.stringify(ownerMode)} is neither "warn" nor "enforce")` : ''} (w6861)`);
     const owners = new RunnerOwnership(
       { workerRoot: cfg.root, platform: process.platform, listed: Array.isArray(cfg.ownRunners) ? cfg.ownRunners.filter((x): x is string => typeof x === 'string') : [], mainInstall: () => readInstall(cfg.root) },

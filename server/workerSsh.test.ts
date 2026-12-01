@@ -405,6 +405,28 @@ test('the PATH barrier on this OS: ssh, scp and sftp by name run the refusal in 
       assert.match(ps.stderr, /only the ops worker uses ssh/);
       const cmd = spawnSync('cmd.exe', ['/d', '/c', 'ssh m5 hostname'], { env, encoding: 'utf8' });
       assert.equal(cmd.status, 255, cmd.stderr);
+      // w7375's review: CreateProcess (node's spawn without a shell, python's subprocess, .NET Process.Start, `ssh.exe` by
+      // name) searches PATH for ssh.exe only: the refusing ssh.exe, scp.exe and sftp.exe win there
+      for (const prog of ['ssh', 'scp', 'sftp', 'ssh.exe']) {
+        const r = spawnSync(prog, ['-V'], { env, encoding: 'utf8' });
+        assert.equal(r.status, 255, `${prog}: ${r.stderr} ${String(r.error ?? '')}`);
+        assert.match(r.stderr, /only the ops worker uses ssh/);
+      }
+      const net = spawnSync('powershell.exe', ['-NoProfile', '-Command', "$p = [Diagnostics.Process]::Start((New-Object Diagnostics.ProcessStartInfo -Property @{ FileName = 'ssh'; Arguments = '-V'; UseShellExecute = $false })); $p.WaitForExit(); exit $p.ExitCode"], { env, encoding: 'utf8' });
+      assert.equal(net.status, 255, net.stderr);
+      const exeByName = spawnSync('powershell.exe', ['-NoProfile', '-Command', 'ssh.exe -V; exit $LASTEXITCODE'], { env, encoding: 'utf8' });
+      assert.equal(exeByName.status, 255, exeByName.stderr);
+      // built once: a second launch keeps the programs (no rebuild while one may be running)
+      const before = fs.statSync(path.join(dir, 'ssh.exe')).mtimeMs;
+      ensureSshRefuse(root);
+      assert.equal(fs.statSync(path.join(dir, 'ssh.exe')).mtimeMs, before);
+    } else {
+      // w7375's review: a fenced worker can chmod what it cannot write; the next launch mends the modes
+      fs.chmodSync(path.join(dir, 'ssh'), 0o644);
+      fs.chmodSync(dir, 0o000);
+      ensureSshRefuse(root);
+      assert.equal(fs.statSync(dir).mode & 0o777, 0o755);
+      assert.equal(fs.statSync(path.join(dir, 'ssh')).mode & 0o777, 0o755);
     }
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
@@ -424,6 +446,15 @@ test('buildOptions: under refuse a worker gets the barrier first on PATH and CLA
     const off = buildOptions(withRoot({}), {}, daemonEnv).env ?? {};
     assert.equal(off.CLAUDE_ENV_FILE, undefined);
     assert.ok(!Object.values(off).some((v) => String(v).includes('ssh-refuse')));
+    // fails closed: a refusing ssh folder that cannot be made starts no worker
+    const bad = fs.mkdtempSync(path.join(os.tmpdir(), 'w7344-bad-'));
+    try {
+      fs.writeFileSync(path.join(bad, 'tools-medium'), 'a file where the folder goes');
+      const badSpec: LaunchSpec = { ...spec({ [WORKER_SSH_VAR]: 'refuse' }), guard: { ...spec({}).guard, workerRoot: bad } };
+      assert.throws(() => buildOptions(badSpec, {}, daemonEnv), /no worker starts/);
+    } finally {
+      fs.rmSync(bad, { recursive: true, force: true });
+    }
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

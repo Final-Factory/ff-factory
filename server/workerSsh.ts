@@ -1,4 +1,5 @@
 import { statements, unquote, verbOf, words } from './rootFence.ts';
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -430,9 +431,9 @@ export function workerSshGitEnv(prior: Record<string, string | undefined>): Reco
  * ssh), runs the refusal instead. The guard rule above stays as the early message.
  *
  * Where the folder goes first:
- *   - the agent's PATH (every spelling of the key): PowerShell, cmd and node's child processes look it up in PATH order,
- *     and an `ssh.cmd` found first wins over System32\OpenSSH\ssh.exe (measured on LothDesktop: Get-Command ssh names the
- *     shim, exit 255);
+ *   - the agent's PATH (every spelling of the key): PowerShell, cmd and CreateProcess look it up in PATH order; on Windows
+ *     an `ssh.cmd` found first wins in PowerShell and cmd (measured on LothDesktop: Get-Command ssh names the shim, exit
+ *     255), and the refusing `ssh.exe` beside it wins for programs started without a shell (ensureRefusingExes);
  *   - CLAUDE_ENV_FILE, a script Claude Code runs before each Bash command, after its shell snapshot: a login shell's own
  *     profile puts /usr/bin first (Git Bash's /etc/profile, macOS path_helper), ahead of anything in the inherited PATH
  *     (measured: Git Bash's snapshot PATH has /usr/bin before the Windows PATH), so the Bash tool's PATH gets the folder
@@ -498,17 +499,86 @@ function writeKept(file: string, text: string, mode?: number): void {
 }
 
 /**
- * Makes <root>/tools-medium/ssh-refuse with its shims, and the env script for this agent (one per CLAUDE_ENV_FILE the
- * agent already had, named by its hash, so two agents with different ones never share a script). Safe at every launch.
+ * On Windows a program that starts `ssh` without a shell (python's subprocess, node's spawn and execFile, .NET
+ * Process.Start, or `ssh.exe` typed by name) goes through CreateProcess, which searches PATH for `ssh.exe` and never tries
+ * `.cmd` (w7375's review, measured on BEAST). So the folder holds refusing `ssh.exe`, `scp.exe` and `sftp.exe` too, built
+ * from REFUSE_CS by the C# compiler of .NET Framework 4, which every Windows 10 and 11 carries (a 3.5 KB program, built
+ * in 0.3 s on LothDesktop, measured). Built again only when REFUSE_CS changes (`refuse.cs` beside them is the marker).
+ */
+export const REFUSE_CS = `// FF Factory w7344 (server/workerSsh.ts): the refusing ssh, scp and sftp of a worker's PATH.\nclass Refuse { static int Main() { System.Console.Error.WriteLine(${JSON.stringify(SSH_REFUSE_MESSAGE)}); return 255; } }\n`;
+
+/** csc.exe of .NET Framework 4 (64-bit first). */
+export function windowsCsc(windir = process.env.WINDIR ?? process.env.SystemRoot ?? 'C:\\Windows'): string | undefined {
+  for (const fw of ['Framework64', 'Framework']) {
+    const p = path.win32.join(windir, 'Microsoft.NET', fw, 'v4.0.30319', 'csc.exe');
+    if (fs.existsSync(p)) return p;
+  }
+  return undefined;
+}
+
+/** Puts `from` at `to` by a rename; a program in use there (Windows) keeps the old one, which refuses too. */
+function replaceFile(from: string, to: string): void {
+  try {
+    if (isLink(to)) removeLink(to);
+    fs.renameSync(from, to);
+  } catch (e) {
+    fs.rmSync(from, { force: true });
+    if (!fs.existsSync(to)) throw e;
+  }
+}
+
+function ensureRefusingExes(dir: string): void {
+  const marker = path.join(dir, 'refuse.cs');
+  const exes = SSH_REFUSED_PROGRAMS.map((p) => path.join(dir, `${p}.exe`));
+  let had: string | undefined;
+  try {
+    had = fs.readFileSync(marker, 'utf8');
+  } catch {
+    had = undefined;
+  }
+  if (had === REFUSE_CS && exes.every((e) => fs.existsSync(e) && !isLink(e))) return;
+  const csc = windowsCsc();
+  if (!csc) throw new Error('no csc.exe of .NET Framework 4 to build the refusing ssh.exe');
+  const tag = `${process.pid}-${Date.now()}`;
+  const src = path.join(dir, `refuse-${tag}.cs`);
+  const built = path.join(dir, `ssh-${tag}.exe`);
+  fs.writeFileSync(src, REFUSE_CS);
+  try {
+    const r = spawnSync(csc, ['-nologo', '-optimize', `-out:${built}`, src], { encoding: 'utf8', windowsHide: true, timeout: 60_000 });
+    if (r.status !== 0 || !fs.existsSync(built)) throw new Error(`csc failed (${r.status}): ${(r.stdout || r.stderr || String(r.error ?? '')).trim().slice(0, 300)}`);
+    for (const exe of exes.slice(1)) {
+      const copy = `${exe}-${tag}`;
+      fs.copyFileSync(built, copy);
+      replaceFile(copy, exe);
+    }
+    replaceFile(built, exes[0]);
+    writeKept(marker, REFUSE_CS);
+  } finally {
+    fs.rmSync(src, { force: true });
+    fs.rmSync(built, { force: true });
+  }
+}
+
+/**
+ * Makes <root>/tools-medium/ssh-refuse with its shims (and on Windows its refusing .exe programs), and the env script for
+ * this agent (one per CLAUDE_ENV_FILE the agent already had, named by its hash). Safe at every launch. On macOS and Linux
+ * the modes are mended first (w7375's review: Landlock has no right for a file's mode, so a fenced worker could
+ * `chmod 000` the folder or `chmod -x` a shim; machine/pathFence.ts readyShimDir does the same for the daemon's shims),
+ * and the daemon puts them back while it runs (guardShimModes, machine/daemon.ts). Throws when the folder cannot be
+ * made: the caller then starts no worker (fails closed).
  */
 export function ensureSshRefuse(root: string, priorEnvFile?: string, platform: NodeJS.Platform = process.platform): { dir: string; envFile: string } {
   const dir = sshRefuseDir(root, platform);
   if (isLink(dir)) removeLink(dir);
+  if (platform !== 'win32') {
+    for (const d of [path.dirname(dir), dir]) if (fs.existsSync(d) && !isLink(d)) fs.chmodSync(d, 0o755);
+  }
   fs.mkdirSync(dir, { recursive: true });
   for (const [name, text] of Object.entries(sshRefuseFiles(platform))) writeKept(path.join(dir, name), text, name.endsWith('.cmd') ? undefined : 0o755);
+  if (platform === 'win32') ensureRefusingExes(dir);
   const tag = priorEnvFile ? `-${createHash('sha256').update(priorEnvFile).digest('hex').slice(0, 12)}` : '';
   const envFile = path.join(dir, `env${tag}.sh`);
-  writeKept(envFile, sshRefuseEnvScript(dir, platform, priorEnvFile));
+  writeKept(envFile, sshRefuseEnvScript(dir, platform, priorEnvFile), platform === 'win32' ? undefined : 0o644);
   return { dir, envFile };
 }
 
