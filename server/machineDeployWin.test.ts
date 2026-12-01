@@ -265,8 +265,11 @@ require('fs').writeFileSync(out, JSON.stringify({ daemon: process.pid, shell: sh
   spawn(process.execPath, ['-e', daemon, daemonMark, out], { stdio: 'ignore', windowsHide: true, env: withoutCoverage() }).unref();
   const pids: number[] = [];
   t.after(() => {
-    // Only real ids: on Windows node's kill of pid 0 ends this very process (libuv takes 0 as the current one).
-    for (const p of pids.filter((x) => x > 0)) {
+    // Only real ids: on Windows node's kill of pid 0 ends this very process (libuv takes 0 as the current one). And only the
+    // stand-ins themselves (w7382): an id whose process ended may already be a newcomer's.
+    const ids = pids.filter((x) => x > 0);
+    const now = ids.length ? starts(ids) : [];
+    for (const p of ids.filter((x, i) => now[i] !== '0' && now[i] === born.get(x))) {
       try {
         process.kill(p, 'SIGKILL');
       } catch {
@@ -275,14 +278,16 @@ require('fs').writeFileSync(out, JSON.stringify({ daemon: process.pid, shell: sh
     }
     fs.rmSync(appDir, { recursive: true, force: true });
   });
-  const alive = (p: number) => {
-    try {
-      process.kill(p, 0);
-      return true;
-    } catch {
-      return false;
-    }
-  };
+  // w7382: a stand-in runs while a process with its id AND its start runs, never by its id alone: the agent ends with its host
+  // (node puts a plain child in a job that ends it when its parent goes), so its id is free for the rest of the stop, and
+  // Windows reuses ids (w906). A newcomer that drew it read as the agent "still alive" (run 46592605145: [false, true]).
+  // StartTime ticks as text (they pass 2^53), '0' for no such process.
+  const starts = (ids: number[]): string[] =>
+    execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `(@(${ids.join(',')}) | ForEach-Object { $q = Get-Process -Id $_ -ErrorAction SilentlyContinue; if ($q) { [string]$q.StartTime.ToUniversalTime().Ticks } else { '0' } }) -join ','`], { encoding: 'utf8', env: withoutCoverage(), windowsHide: true })
+      .trim()
+      .split(',');
+  const born = new Map<number, string>();
+  const alive = (...ids: number[]) => starts(ids).map((s, i) => s !== '0' && s === born.get(ids[i]));
   // Until both files hold their ids, not merely exist: one read between its creation and its write gave agent pid 0, and
   // alive(0) and a kill of 0 are this test's own process (w906: the whole file died silently, exit 1).
   const read = () => {
@@ -304,20 +309,22 @@ require('fs').writeFileSync(out, JSON.stringify({ daemon: process.pid, shell: sh
   const p = got;
   const agent = got.agent;
   pids.push(p.daemon, p.shell, p.host, agent);
+  starts(pids).forEach((s, i) => born.set(pids[i], s));
+  assert.ok([...born.values()].every((s) => s !== '0'), `the stand-ins run: ${JSON.stringify([...born])}`);
 
   const restart = await runPs(win.stopScript(false, appDir, service), { timeoutMs: 60_000 });
   assert.equal(restart.code, 0, restart.stderr);
   // The daemon and its shell, and the console hosts Windows gives console programs.
   assert.ok(Number(/stopped=(\d+)/.exec(restart.stdout)?.[1]) >= 2, restart.stdout);
-  assert.deepEqual([alive(p.daemon), alive(p.shell)], [false, false], 'the daemon and its shell are stopped');
+  assert.deepEqual(alive(p.daemon, p.shell), [false, false], 'the daemon and its shell are stopped');
   // Gone, so out of the clean-up's list: Windows reuses ids, and a kill by a stale one ends a stranger (w906).
   pids.splice(0, 2);
-  assert.deepEqual([alive(p.host), alive(agent)], [true, true], 'the agent host and its agent run on');
+  assert.deepEqual(alive(p.host, agent), [true, true], 'the agent host and its agent run on');
 
   // A stop (or the uninstall): the host too, though its daemon is gone and it is nobody's child any more.
   const stop = await runPs(win.stopScript(true, appDir, service), { timeoutMs: 60_000 });
   assert.equal(stop.code, 0, stop.stderr);
-  assert.deepEqual([alive(p.host), alive(agent)], [false, false], 'a stop ends the host and its agent');
+  assert.deepEqual(alive(p.host, agent), [false, false], `a stop ends the host and its agent: ${stop.stdout.trim()}`);
   pids.length = 0;
   assert.match(win.controlScript('stop'), /Stop-FFDaemon -Agents/);
   assert.match(win.uninstallScript(), /Stop-FFDaemon -Agents/);
