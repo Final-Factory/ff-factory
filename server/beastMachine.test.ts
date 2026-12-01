@@ -434,6 +434,8 @@ test('w469: a daemon gives its agents the Unity slots mailbox, their holder and 
   try {
     const slots = path.join(dir, 'slots');
     const d = new Daemon({ portalUrl: 'http://127.0.0.1:1', id: 'lothdesktop', token: 't', repoPath: path.join(dir, 'FinalFactory'), appDir: dir, maxEventsFile: null, unitySlotsDir: slots }, (i, s, o, e) => new FakeAgent(i, s, o, e), PROBES);
+    // No pinned claude (w7462 puts its folder on PATH otherwise; its own test is below).
+    (d as unknown as { pinnedClaudeDirMemo: null }).pinnedClaudeDirMemo = null;
     assert.deepEqual(d.slotEnv({ sandbox: 'sb1', cwd: path.join(dir, 'ffsb', 'sb1') }, {}), { FF_UNITY_SLOTS: slots, FF_UNITY_HOLDER: 'sandbox:sb1', UNITY_MCP_STATUS_DIR: path.join(dir, 'unity-mcp', 'sb1') }, 'before start wrote the commands: no PATH change (w5650: its own Unity MCP status folder)');
     // w5557: under a data root override, a sandbox agent gets its sandbox's own folder; no sandbox, the root stays as it is.
     const gd = path.join(dir, 'gamedata');
@@ -452,6 +454,46 @@ test('w469: a daemon gives its agents the Unity slots mailbox, their holder and 
     const plain = new Daemon({ portalUrl: 'http://127.0.0.1:1', id: 'mx', token: 't', repoPath: path.join(dir, 'FinalFactory'), appDir: path.join(dir, 'mx'), maxEventsFile: null }, (i, s, o, e) => new FakeAgent(i, s, o, e), PROBES);
     assert.equal((plain as unknown as { slotMailbox: string }).slotMailbox, path.join(dir, 'mx', 'unity-slots'));
     assert.equal(plain.slots.dir, path.join(dir, 'mx', 'slot-queue'));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('w7462: the pinned claude\'s folder goes on the agents\' PATH ahead of the profile\'s; a missing pin leaves PATH as it was and logs why', (t) => {
+  const dir = tmpDir('ff-dclaude-');
+  const lines: string[] = [];
+  t.mock.method(console, 'log', (...a: unknown[]) => void lines.push(a.map(String).join(' ')));
+  try {
+    const key = Object.keys(process.env).find((k) => k.toUpperCase() === 'PATH')!;
+    const make = (pin: string | null) => {
+      const d = new Daemon({ portalUrl: 'http://127.0.0.1:1', id: 'mx', token: 't', repoPath: path.join(dir, 'FinalFactory'), appDir: path.join(dir, 'mx'), maxEventsFile: null }, (i, s, o, e) => new FakeAgent(i, s, o, e), PROBES);
+      // The claude decision as agentClaude makes it: the pinned file, or null for none.
+      (d as unknown as { pinnedClaudeMemo: string | null }).pinnedClaudeMemo = pin;
+      return d;
+    };
+    const exe = process.platform === 'win32' ? 'claude.exe' : 'claude';
+    // The SDK's package as npm places it: claude and its metadata.
+    const sdk = path.join(dir, 'node_modules', '@anthropic-ai', 'claude-agent-sdk-x');
+    fs.mkdirSync(sdk, { recursive: true });
+    for (const f of [exe, 'package.json', 'README.md', 'LICENSE.md']) fs.writeFileSync(path.join(sdk, f), '');
+    const on = make(path.join(sdk, exe)).slotEnv({ cwd: path.join(dir, 'agents', 'nightly') }, {});
+    const parts = on[key].split(path.delimiter);
+    assert.equal(parts[0], sdk, 'first of the front, ahead of every profile folder on the PATH it had');
+    assert.equal(on[key], [sdk, process.env[key]].filter(Boolean).join(path.delimiter), 'the PATH it had kept whole behind it (warn-only)');
+    assert.ok(lines.some((l) => l.includes(`a plain \`claude\` in agents' shells is the pinned one, ${sdk}`)), 'logged');
+    // Recovery, unattended: a pin that is gone (deleted after the decision) or never there leaves PATH as it was.
+    lines.length = 0;
+    const gone = make(path.join(dir, 'gone', exe)).slotEnv({ cwd: path.join(dir, 'agents', 'nightly') }, {});
+    assert.equal(gone[key], undefined, 'no PATH change');
+    assert.ok(lines.some((l) => l.includes("claude: agents' PATH left as it was for claude: cannot read") && l.includes('(w7462)')), lines.join('\n'));
+    lines.length = 0;
+    assert.equal(make(null).slotEnv({ cwd: path.join(dir, 'agents', 'nightly') }, {})[key], undefined, 'no pinned claude: no PATH change');
+    assert.ok(lines.some((l) => l.includes("claude: agents' PATH left as it was for claude: no pinned claude (w7462)")), lines.join('\n'));
+    // A folder holding another command would shadow it: left off PATH.
+    lines.length = 0;
+    fs.writeFileSync(path.join(sdk, process.platform === 'win32' ? 'node.exe' : 'node'), '');
+    assert.equal(make(path.join(sdk, exe)).slotEnv({ cwd: path.join(dir, 'agents', 'nightly') }, {})[key], undefined, 'a folder with more than claude: no PATH change');
+    assert.ok(lines.some((l) => l.includes('also holds node') && l.includes("which would shadow the agents' own")), lines.join('\n'));
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -480,6 +522,7 @@ test('w536: a daemon manages nothing in its main clone: unity and switch there a
     assert.deepEqual(inside.slots.d.places().map((p) => p.holder), [], "no 'main' slot place");
     // A standing agent: no holder and no UnityMCP, but the slots mailbox like every agent.
     const standing = { cwd: path.join(dir, 'agents', 'nightly') };
+    (d as unknown as { pinnedClaudeDirMemo: null }).pinnedClaudeDirMemo = null; // no pinned claude on PATH here (w7462)
     assert.deepEqual(d.slotEnv(standing), { FF_UNITY_SLOTS: path.join(dir, 'slots') });
     assert.equal(d.stdioMcpFor({ unityMcp: true }), undefined);
     assert.ok(d.stdioMcpFor({ unityMcp: true, sandbox: 'sb1' })?.UnityMCP, 'a sandbox agent still gets its bridge');

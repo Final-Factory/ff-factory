@@ -223,7 +223,7 @@ test('w7004 step 4: every gh the daemon picks (agents\' PATH, its login watch, t
   assert.ok(src.includes('useDaemonGh(found);'), 'trustedGh gets the decision');
   assert.ok(src.includes("probe(cmd === 'gh' && pinnedGhExe ? pinnedGhExe : cmd, args, o)"), 'the gh login watch');
   assert.ok(src.includes("const where = pinned ? undefined : await exec('where.exe', ['gh']"), 'the Low self-test');
-  assert.ok(src.includes('uvDir, ghExe && path.dirname(ghExe), this.agentPythonDir(), rustBin]'), "agents' PATH");
+  assert.ok(src.includes('uvDir, ghExe && path.dirname(ghExe), this.agentPythonDir(), rustBin, this.pinnedClaudeDir()]'), "agents' PATH");
   // w7183: the pinned Rust's bin is on it from the same decision the baseline probes, and named for ffu-slot.
   assert.ok(src.includes('const rust = this.pinnedRustDecision();') && src.includes('if (rustBin) env.FF_PINNED_RUST_BIN = rustBin;'), 'FF_PINNED_RUST_BIN');
 });
