@@ -114,7 +114,7 @@ import { FfuBusyRetry } from './ffuBusyRetry.ts';
 import { cleanupPass, firstAlonePass, defaultNightlyRoots, planStaleOutput, staleOutputSettings, type StaleContext, type StalePlace } from '../server/staleOutput.ts';
 import { MACHINE_CLEANUP_DEFAULTS } from '../server/config.ts';
 import { editorFolderOf, ownRecheck, planOwnLeftovers, playerSlotRoots, runOwnLeftovers, type OwnLeftoverInputs } from '../server/ownLeftovers.ts';
-import { hubEditorDirs, hubListedEditors, linuxEditorFenceFor, listWinDialogs, macEditorFenceFor, macEditorStatusDir, realDeps as realUnityDeps, type EditorFence, type LandlockEditorFence, type LowEditorFence, type SeatbeltEditorFence } from './unity.ts';
+import { hubEditorDirs, hubListedEditors, linuxEditorFenceFor, listWinDialogs, lowEditorFenceIn, macEditorFenceFor, macEditorStatusDir, realDeps as realUnityDeps, type EditorFence, type LandlockEditorFence, type LowEditorFence, type SeatbeltEditorFence } from './unity.ts';
 import { listMacDialogs } from './macDialogs.ts';
 import { UnityReaper, inspectProcs, realReaperDeps, type ReaperDeps } from './unityReaper.ts';
 import type { CleanupFacts } from '../server/cleanupFolders.ts';
@@ -163,6 +163,7 @@ import { holdsOwnTicket, resumeRevokes, revokeTicket } from './benchRevoke.ts';
 import { readBenchHours } from './benchHours.ts';
 import { TestHistorySpool, testHistoryEnv } from './testHistorySpool.ts';
 import { ensureOwnDir } from './ownDir.ts';
+import { ensureEditorHome, existingEditorStatusDirs, editorStatusDir } from './editorHome.ts';
 import { TimedRunner, timedRunEnv } from './timedRunner.ts';
 import { GAME_DATA_VARIABLE, PLAYER_HOME_VARIABLE, legacyGameDataRoot, sandboxGameDataDirs, sandboxGameDataEnv, workerGameDataDir, workerPlayerHomeDir } from './gameData.ts';
 import { findFixtures, listFixtures, offeredDir, sendFixture } from './labFixtures.ts';
@@ -1197,7 +1198,7 @@ export class Daemon {
     const platform = machinePlatformOf(process.platform);
     const where = { editorRoot: cfg.unityEditorRoot, unityPath: cfg.unityPath };
     // One process listing (cached a few seconds) serves the sandboxes' watches and the Unity count.
-    const pd = poolDeps ?? realPoolDeps(platform, cfg.repoPath, where, (line) => log(line), () => this.editorFence(), cfg.root, cfg.editorTmpdir === 'on', () => this.sharedLock, () => gitPackagesModeOf(this.cfg.editorGitPackages));
+    const pd = poolDeps ?? realPoolDeps(platform, cfg.repoPath, where, (line) => log(line), (sandbox) => this.editorFence(sandbox), cfg.root, cfg.editorTmpdir === 'on', () => this.sharedLock, () => gitPackagesModeOf(this.cfg.editorGitPackages));
     this.procs = () => pd.procs();
     this.selfUpdate = new SelfUpdater({
       root: cfg.root,
@@ -5403,7 +5404,13 @@ export class Daemon {
       // w5630: a fenced editor that ran through this daemon's restart writes its bridge status only under <root>/home; read
       // that folder from the start, whatever the fence switches say now (an extra folder is harmless: the newest status wins).
       // w5631: so does a fenced Linux editor.
-      if (process.platform !== 'win32' && this.cfg.root) addMcpStatusDir(macEditorStatusDir(this.cfg.root));
+      if (process.platform !== 'win32' && this.cfg.root) {
+        addMcpStatusDir(macEditorStatusDir(this.cfg.root));
+        // w5616 (review of #1816, P1): and each sandbox's own editor home already there, from the start too: a fenced
+        // editor that kept running writes only its own <root>/home/editors/<sandbox>/.unity-mcp, and the fence builders
+        // that read them run only when an editor starts.
+        for (const dir of existingEditorStatusDirs(this.cfg.root)) addMcpStatusDir(dir);
+      }
       if (this.fence.state.state !== 'setting_up') return;
       if (process.platform === 'win32') {
         if (this.low) this.fence.on();
@@ -5412,6 +5419,7 @@ export class Daemon {
         if (this.workerFence) {
           this.fence.on();
           addMcpStatusDir(macEditorStatusDir(this.workerFence.root)); // the root as the fence resolved it
+          for (const dir of existingEditorStatusDirs(this.workerFence.root)) addMcpStatusDir(dir); // w5616, as above
         } else this.fence.failed(this.fenceMemo?.why ?? 'seatbelt could not apply');
       } else if (process.platform === 'linux') {
         if (this.writeLock) this.fence.on();
@@ -5459,11 +5467,15 @@ export class Daemon {
     }
   }
 
-  /** w5540: the fence sandbox editors start in (Windows Low, macOS Seatbelt), while the agents' fence is on and editors may join it. */
-  private editorFence(): EditorFence | undefined {
+  /**
+   * w5540: the fence sandbox editors start in (Windows Low, macOS Seatbelt, Linux Landlock), while the agents' fence is on
+   * and editors may join it. w5616: with `sandbox`, one with the sandbox's own editor home (editorHome.ts), made here with
+   * ensureOwnDir; a sandbox id that has none, or a home that cannot be made, keeps the shared `<root>/home` for that start.
+   */
+  private editorFence(sandbox?: string): EditorFence | undefined {
     if (this.cfg.editorFence === false) return undefined;
-    if (process.platform === 'darwin') return this.macEditorFence();
-    if (process.platform === 'linux') return this.linuxEditorFence();
+    if (process.platform === 'darwin') return this.macEditorFence(sandbox);
+    if (process.platform === 'linux') return this.linuxEditorFence(sandbox);
     const ed = this.low?.editor;
     if (!ed) return undefined;
     // w5838: the launcher is checked against the daemon's node before each editor start; one that cannot be checked or made
@@ -5474,7 +5486,24 @@ export class Daemon {
       return undefined;
     }
     ed.launcher = launcher;
-    return ed;
+    const home = this.cfg.root ? this.ownEditorHome(this.cfg.root, sandbox) : undefined;
+    return home ? lowEditorFenceIn(ed, home) : ed;
+  }
+
+  private editorHomeLogged = new Map<string, string>();
+  /**
+   * w5616: the sandbox's own editor home, made (ensureOwnDir), and its status folder read from now on; undefined (the
+   * shared home) for no sandbox, an id that cannot name a folder or a home that cannot be made, the last said once per reason.
+   */
+  private ownEditorHome(root: string, sandbox: string | undefined): string | undefined {
+    const home = ensureEditorHome(root, sandbox, (line) => {
+      if (this.editorHomeLogged.get(sandbox ?? '') !== line) {
+        this.editorHomeLogged.set(sandbox ?? '', line);
+        log(line);
+      }
+    });
+    if (home) addMcpStatusDir(editorStatusDir(home));
+    return home;
   }
 
   private macEditorMemo?: { fence?: SeatbeltEditorFence };
@@ -5484,7 +5513,20 @@ export class Daemon {
    * unless daemon.json says `editorFence: true`. Probed with a no-op first: a profile the kernel refuses leaves editors
    * unfenced, as before, and says so in the log.
    */
-  private macEditorFence(): SeatbeltEditorFence | undefined {
+  private macEditorFence(sandbox?: string): SeatbeltEditorFence | undefined {
+    const base = this.macEditorBase();
+    const worker = this.workerFence;
+    if (!base || !worker) return base;
+    // w5616: the same profile (probed above) naming this sandbox's own home, built once per home.
+    const home = this.ownEditorHome(worker.root, sandbox);
+    if (!home) return base;
+    let own = this.macSlotFences.get(home);
+    if (!own) this.macSlotFences.set(home, (own = macEditorFenceFor(worker, this.cfg.editorFence === true ? 'enforce' : 'warn', home)!));
+    return own;
+  }
+
+  private macSlotFences = new Map<string, SeatbeltEditorFence>();
+  private macEditorBase(): SeatbeltEditorFence | undefined {
     if (this.macEditorMemo) return this.macEditorMemo.fence;
     let fence: SeatbeltEditorFence | undefined;
     try {
@@ -5493,7 +5535,8 @@ export class Daemon {
       else {
         const probe = probeFence([SANDBOX_EXEC, '-p', fence.profile, '/usr/bin/true']);
         if (probe.ok) addMcpStatusDir(fence.env.UNITY_MCP_STATUS_DIR);
-        if (probe.ok) log(`editor fence: sandbox editors start under the workers' Seatbelt profile${fence.warn ? ', warn-only (it refuses nothing and macOS logs nothing; editorFence true enforces)' : ''}, home <root>/home, from their next start`);
+        if (probe.ok && this.workerFence) for (const d of existingEditorStatusDirs(this.workerFence.root)) addMcpStatusDir(d);
+        if (probe.ok) log(`editor fence: sandbox editors start under the workers' Seatbelt profile${fence.warn ? ', warn-only (it refuses nothing and macOS logs nothing; editorFence true enforces)' : ''}, each with its own home <root>/home/editors/<sandbox> (w5616), from their next start`);
         else {
           log(`editor fence: the editor profile could not run a no-op (${probe.why}); sandbox editors start unfenced`);
           fence = undefined;
@@ -5514,7 +5557,20 @@ export class Daemon {
    * daemon.json says `editorFence: true`, which enforces. Probed with a no-op first: rules the kernel refuses leave editors unfenced, as
    * before, and say so in the log.
    */
-  private linuxEditorFence(): LandlockEditorFence | undefined {
+  private linuxEditorFence(sandbox?: string): LandlockEditorFence | undefined {
+    const base = this.linuxEditorBase();
+    const root = this.cfg.root;
+    if (!base || !root) return base;
+    // w5616: the same rules (probed above) for this sandbox's own home, built once per home.
+    const home = this.ownEditorHome(root, sandbox);
+    if (!home) return base;
+    let own = this.linuxSlotFences.get(home);
+    if (!own) this.linuxSlotFences.set(home, (own = linuxEditorFenceFor(this.lockRules(root, home, !!this.lockMemo?.transcripts), root, 'enforce', home)!));
+    return own;
+  }
+
+  private linuxSlotFences = new Map<string, LandlockEditorFence>();
+  private linuxEditorBase(): LandlockEditorFence | undefined {
     if (this.linuxEditorMemo) return this.linuxEditorMemo.fence;
     let fence: LandlockEditorFence | undefined;
     try {
@@ -5530,6 +5586,7 @@ export class Daemon {
         const probe = probeFence(['python3', FF_LANDLOCK, ...fence.args, '--', '/bin/true']);
         if (probe.ok) {
           addMcpStatusDir(fence.env.UNITY_MCP_STATUS_DIR);
+          for (const d of existingEditorStatusDirs(root)) addMcpStatusDir(d);
           log(`editor fence: sandbox editors start under the workers' Landlock write rules${fence.warn ? ', warn-only (it refuses no write: Landlock has no report-only mode; still applied: its signal scope, no_new_privs, so setuid helpers run without their rights, and its block on /proc of processes outside the editor; editorFence true enforces)' : ''}, home <root>/home, from their next start`);
         } else {
           log(`editor fence: the editor's Landlock rules could not run a no-op (${probe.why}); sandbox editors start unfenced`);
@@ -5773,7 +5830,8 @@ export class Daemon {
   /**
    * w5540: the fence for sandbox editors: a Low copy of the daemon's node as the launcher (lowCopy), checked to run, and the
    * editor's environment (machine/unity.ts EditorFence). Undefined, and editors stay Medium, when the copy cannot be made or
-   * run. Its bridge status folder is read by the daemon from now on (addMcpStatusDir).
+   * run. Its bridge status folder is read by the daemon from now on (addMcpStatusDir), the shared one and (w5616) each sandbox's own
+   * (ownEditorHome, at each start; the ones already there now).
    */
   private async lowEditorFence(root: string, exec: (cmd: string, args: string[], o?: { timeoutMs?: number }) => Promise<{ code: number | null; stdout: string; stderr: string }>, say: (l: string) => void): Promise<LowEditorFence | undefined> {
     const launcher = await this.lowMakeAsync(process.execPath);
@@ -5787,6 +5845,7 @@ export class Daemon {
     const status = path.join(root, 'home', '.unity-mcp');
     fs.mkdirSync(status, { recursive: true });
     addMcpStatusDir(status);
+    for (const d of existingEditorStatusDirs(root)) addMcpStatusDir(d); // w5616: each sandbox's own, for an editor that kept running through a restart
     const user = process.env.USERNAME || process.env.USER || 'worker';
     // w6412: the workers' Git, for a Package Manager fetch from the daemon's git-package mirrors (machine/gitPackages.ts).
     const gitDir = agentGitPathDir(root);

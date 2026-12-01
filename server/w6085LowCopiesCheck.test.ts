@@ -81,7 +81,7 @@ test('w6085: editorFence checks the Low node launcher before each editor start; 
   assert.equal(checked.length, 2, 'checked at every start, not once');
   // The pool asks the getter at each start, never a value taken once (daemon.ts realPoolDeps; unity.ts start).
   const daemonSrc = fs.readFileSync(new URL('../machine/daemon.ts', import.meta.url), 'utf8');
-  assert.match(daemonSrc, /realPoolDeps\([^;]*\(\) => this\.editorFence\(\)/);
+  assert.match(daemonSrc, /realPoolDeps\([^;]*\(sandbox\) => this\.editorFence\(sandbox\)/);
   const unitySrc = fs.readFileSync(new URL('../machine/unity.ts', import.meta.url), 'utf8');
   const start = unitySrc.indexOf('const wanted = this.fence?.();');
   assert.ok(start > 0 && start < unitySrc.indexOf('fencedEditorBin(bin, fence.unityDir', start), 'the start asks the fence just before it starts the editor');

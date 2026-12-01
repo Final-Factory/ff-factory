@@ -6,6 +6,7 @@ import { run } from '../server/proc.ts';
 import { DEFAULT_HANG, bridgeInfo, bridgePing, bridgeUpSince, editorVerdict, restartAllowed, type HangThresholds } from '../server/unityHang.ts';
 import { closeWindow, decide, decideClose, describeDialog, findClosable, findDialogs, listWindows, mainWindow, parsePsJson, pressButton, sceneFilesUnchanged, type Dialog } from '../server/watchdog.ts';
 import { ensureBurstPrefOn, linuxPrefsPath, realBurstPrefDeps } from './burstPref.ts';
+import { editorStatusDir } from './editorHome.ts';
 import { scoped } from './linuxScope.ts';
 import { DOTNET_DIR, FF_LANDLOCK, makeDotnetShm } from './writeLock.ts';
 import { fencedEditorEnv, fencedEditorEnvLine, fencedEditorFallbackWarning, fencedEditorFullEnvLine, fullEnvFallback, type FencedEditorEnv } from './editorEnv.ts';
@@ -144,7 +145,9 @@ export function fencedLaunchEnv(base: NodeJS.ProcessEnv, project: string, opts: 
  *   Low Unity (w5427).
  * - `env`: APPDATA and LOCALAPPDATA in the root (Unity's Roaming preferences on C: are refused at Low and it stops on a
  *   modal "Moving file failed"), and UNITY_MCP_STATUS_DIR in the root: a Low editor cannot write `~/.unity-mcp`, so its
- *   bridge status goes there and the daemon reads both (server/unityHang.ts mcpStatusDirs).
+ *   bridge status goes there and the daemon reads both (server/unityHang.ts mcpStatusDirs). w5616: per sandbox, under
+ *   `<root>\home\editors\<sandbox>` (editorHome.ts, lowEditorFenceIn); `<root>\home` is a Low-labelled root child
+ *   (lowIntegrity.ts WORKER_CHILDREN, labelled (OI)(CI)), so a folder the daemon makes inside it is Low too.
  */
 export interface LowEditorFence {
   kind?: 'low';
@@ -166,7 +169,8 @@ export interface LowEditorFence {
  *   macOS 26.4 that report reaches no log: no "Sandbox:" line for an allow with report, nor for a deny, and `(trace ...)`
  *   writes no file (measured on m5, w5659), so warn mode proves the launch path only, not which writes it would refuse.
  *   daemon.json `editorFence: true` enforces it.
- * - `env`: HOME and CFFIXED_USER_HOME at `<root>/home`: Unity saves its window layouts in
+ * - `env`: HOME and CFFIXED_USER_HOME at `<root>/home` (w5616: `<root>/home/editors/<sandbox>`, editorHome.ts, one per
+ *   sandbox; the shared one only for an id that has none): Unity saves its window layouts in
  *   ~/Library/Preferences/Unity/Editor-5.x, and a fenced editor refused there stops on a modal "Moving file failed" with
  *   its bridge never up (measured on m5, w5630); Foundation's home follows CFFIXED_USER_HOME, Mono's HOME. Its EditorPrefs
  *   still go through cfprefsd to the real ~/Library/Preferences plist, so the daemon's App Nap and Burst prefs still apply.
@@ -198,13 +202,16 @@ export interface SeatbeltEditorFence {
  * - `env`: HOME at `<root>/home`: Unity's EditorPrefs (`~/.local/share/unity3d/prefs`, the bridge's tool switches among
  *   them), its global prefs and window layouts (`~/.config/unity3d`) and the bridge's port file (`~/.unity-mcp`) follow
  *   HOME. The prefs files are seeded once from the real home before the start (seedLinuxEditorHome).
- *   UNITY_MCP_STATUS_DIR is `<root>/home/.unity-mcp`, read by the daemon as on macOS (addMcpStatusDir).
+ *   UNITY_MCP_STATUS_DIR is `<home>/.unity-mcp`, read by the daemon as on macOS (addMcpStatusDir).
+ *   w5616: `<home>` is the sandbox's own `<root>/home/editors/<sandbox>` (editorHome.ts), not the shared `<root>/home`.
  */
 export interface LandlockEditorFence {
   kind: 'landlock';
   args: string[];
   warn: boolean;
   env: Record<string, string>;
+  /** w5616: with a per-sandbox home, the shared `<root>/home`, whose prefs seed a home with none before the real home's do. */
+  seedFrom?: string;
 }
 
 export type EditorFence = LowEditorFence | SeatbeltEditorFence | LandlockEditorFence;
@@ -223,13 +230,15 @@ export const isLandlockFence = (f: EditorFence | undefined): f is LandlockEditor
 export const isLowFence = (f: EditorFence | undefined): f is LowEditorFence => !!f && (f.kind === undefined || f.kind === 'low');
 
 /**
- * w5631: the Linux editor fence from the workers' write rules for `<root>/home` (writeLockArgs), or undefined when the
- * workers' lock is off. Warn-only unless `mode` is enforce (LandlockEditorFence).
+ * w5631: the Linux editor fence from the workers' write rules for the editor's home (writeLockArgs), or undefined when the
+ * workers' lock is off. Warn-only unless `mode` is enforce (LandlockEditorFence). w5616: `home` is the sandbox's own
+ * (editorHome.ts ensureEditorHome, which the `write` rules were made for); unset, the shared `<root>/home`.
  */
-export function linuxEditorFenceFor(write: string[] | undefined, root: string, mode: 'warn' | 'enforce'): LandlockEditorFence | undefined {
+export function linuxEditorFenceFor(write: string[] | undefined, root: string, mode: 'warn' | 'enforce', home?: string): LandlockEditorFence | undefined {
   if (!write) return undefined;
   const args = mode === 'enforce' ? write : [...write.filter((a, i) => a !== '--deny-unix' && write[i - 1] !== '--deny-unix'), '--rw', '/'];
-  return { kind: 'landlock', args, warn: mode === 'warn', env: { HOME: path.posix.join(root, 'home'), UNITY_MCP_STATUS_DIR: macEditorStatusDir(root) } };
+  const shared = path.posix.join(root, 'home');
+  return { kind: 'landlock', args, warn: mode === 'warn', env: { HOME: home ?? shared, UNITY_MCP_STATUS_DIR: path.posix.join(home ?? shared, '.unity-mcp') }, ...(home ? { seedFrom: shared } : {}) };
 }
 
 /** w5631: the folders, under a home, of Unity's EditorPrefs and of its global prefs (each holds a `prefs` file). */
@@ -265,7 +274,28 @@ function plainDirs(home: string, rel: string[], f: SeedFs): string | undefined {
   return undefined;
 }
 
-export function seedLinuxEditorHome(home: string, realHome: string, f: SeedFs = fs): SeedResult {
+/**
+ * w5616: the contents of `p` when it is a plain file of a sane size, read without following a link (a worker writes the
+ * shared home, so it could plant a link there to a file only the person reads); undefined otherwise.
+ */
+function plainFileContents(p: string): Buffer | undefined {
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(p, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    const st = fs.fstatSync(fd);
+    return st.isFile() && st.size <= 16 * 1024 * 1024 ? fs.readFileSync(fd) : undefined;
+  } catch {
+    return undefined;
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+}
+
+/**
+ * `preferHome` (w5616): a home whose prefs seed this one before the real home's do, the shared `<root>/home` the editors
+ * used before each had its own; its file is copied only when it is a plain file (plainFileContents), never through a link.
+ */
+export function seedLinuxEditorHome(home: string, realHome: string, f: SeedFs = fs, preferHome?: string): SeedResult {
   const r: SeedResult = { seeded: [], refused: [], safe: [] };
   for (const rel of LINUX_PREFS_DIRS) {
     const why = plainDirs(home, rel, f);
@@ -281,7 +311,11 @@ export function seedLinuxEditorHome(home: string, realHome: string, f: SeedFs = 
       r.refused.push(`${to} is ${st.isSymbolicLink() ? 'a link' : 'not a file'}`);
       continue;
     }
-    if (!st && f.existsSync(from)) {
+    const kept = !st && preferHome ? plainFileContents(path.posix.join(preferHome, ...rel, 'prefs')) : undefined;
+    if (kept) {
+      fs.writeFileSync(to, kept, { flag: 'wx' });
+      r.seeded.push(to);
+    } else if (!st && f.existsSync(from)) {
       f.copyFileSync(from, to, fs.constants.COPYFILE_EXCL);
       r.seeded.push(to);
     }
@@ -301,12 +335,12 @@ export const EDITOR_HOME_SEED = path.join(import.meta.dirname, 'editorHomeSeed.t
  * write outside; Landlock resolves every write in the kernel). The daemon makes only the home itself, whose parent is
  * the root, which workers do not write. Throws with the child's error when it fails.
  */
-export async function seedEditorHomeFenced(home: string, realHome: string, runner: typeof run = run): Promise<SeedResult & { burst?: string }> {
+export async function seedEditorHomeFenced(home: string, realHome: string, runner: typeof run = run, preferHome?: string): Promise<SeedResult & { burst?: string }> {
   fs.mkdirSync(home, { recursive: true });
   // w6358: a worker can chmod the shared home (it writes it) to fail every fenced start; the owner's rights come back first.
   fs.chmodSync(home, (fs.statSync(home).mode & 0o7777) | 0o700);
   const node = process.execArgv.filter((a) => /^--(experimental-strip-types|experimental-transform-types|disable-warning|no-warnings)/.test(a));
-  const r = await runner('python3', [FF_LANDLOCK, '--rw', home, '--', process.execPath, ...node, EDITOR_HOME_SEED, home, realHome], { timeoutMs: 60_000 });
+  const r = await runner('python3', [FF_LANDLOCK, '--rw', home, '--', process.execPath, ...node, EDITOR_HOME_SEED, home, realHome, ...(preferHome ? [preferHome] : [])], { timeoutMs: 60_000 });
   const line = r.stdout.trim().split('\n').pop() ?? '';
   if (r.code !== 0 || !line.startsWith('{')) throw new Error(`seeding the editor's home failed (exit ${r.code}): ${(r.stderr || r.stdout).trim().slice(0, 300)}`);
   return JSON.parse(line) as SeedResult & { burst?: string };
@@ -329,16 +363,26 @@ export const linuxLicensingClientRunning = (psCommands: string) =>
  */
 export const macEditorStatusDir = (root: string) => path.posix.join(root, 'home', '.unity-mcp');
 
-export function macEditorFenceFor(worker: WorkerFence | undefined, mode: 'warn' | 'enforce'): SeatbeltEditorFence | undefined {
+/** w5616: `ownHome` is the sandbox's own editor home (editorHome.ts ensureEditorHome), named in its profile; unset, the shared `<root>/home`. */
+export function macEditorFenceFor(worker: WorkerFence | undefined, mode: 'warn' | 'enforce', ownHome?: string): SeatbeltEditorFence | undefined {
   if (!worker) return undefined;
-  const home = path.posix.join(worker.root, 'home');
+  const home = ownHome ?? path.posix.join(worker.root, 'home');
   const enforced = seatbeltProfile({ ...worker, extraWritable: [...(worker.extraWritable ?? []), home] });
   return {
     kind: 'seatbelt',
     profile: mode === 'warn' ? warnOnlyProfile(enforced) : enforced,
     warn: mode === 'warn',
-    env: { HOME: home, CFFIXED_USER_HOME: home, UNITY_MCP_STATUS_DIR: macEditorStatusDir(worker.root) },
+    env: { HOME: home, CFFIXED_USER_HOME: home, UNITY_MCP_STATUS_DIR: path.posix.join(home, '.unity-mcp') },
   };
+}
+
+/**
+ * w5616: a Windows Low fence with the editor's APPDATA, LOCALAPPDATA, USERPROFILE and UNITY_MCP_STATUS_DIR in `home`
+ * (lowEnv's spelling: `<home>\AppData\Roaming` and `\Local`). `home` is the sandbox's own editor home, a folder of the
+ * Low-labelled `<root>\home`.
+ */
+export function lowEditorFenceIn(fence: LowEditorFence, home: string): LowEditorFence {
+  return { ...fence, env: { ...fence.env, APPDATA: path.join(home, 'AppData', 'Roaming'), LOCALAPPDATA: path.join(home, 'AppData', 'Local'), USERPROFILE: home, UNITY_MCP_STATUS_DIR: editorStatusDir(home) } };
 }
 
 /** A Seatbelt profile that refuses nothing and reports what `profile` would refuse: each `(deny <op>` becomes `(allow <op> (with report)` (w5630, warn-only). */
@@ -979,7 +1023,7 @@ export function realDeps(platform: UnityPlatform = 'darwin', log: (line: string)
         if (!isLandlockFence(fence)) throw new Error('only a Landlock fence applies on Linux');
         const home = fence.env.HOME;
         if (home) {
-          const seed = await seedEditorHomeFenced(home, os.homedir());
+          const seed = await seedEditorHomeFenced(home, os.homedir(), undefined, fence.seedFrom);
           if (seed.seeded.length) log(`editor fence: seeded ${seed.seeded.join(', ')} from the person's home before the first fenced start (w5631)`);
           if (seed.refused.length) log(`editor fence: WARNING: left the editor's home as it is where it holds a link or a non-folder: ${seed.refused.join('; ')} (w5631)`);
           if (seed.burst) log(seed.burst);

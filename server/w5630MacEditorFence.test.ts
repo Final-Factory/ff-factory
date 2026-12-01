@@ -6,6 +6,7 @@ import { spawnSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
 import { bridgeInfo } from './unityHang.ts';
+import { existingEditorStatusDirs } from '../machine/editorHome.ts';
 import { MacUnity, licensingClientRunning, macEditorFenceFor, macEditorStatusDir, macLicensingClientBin, warnOnlyProfile, type EditorFence, type Proc, type UnityDeps } from '../machine/unity.ts';
 import { SANDBOX_EXEC, seatbeltProfile, type WorkerFence } from './workerFence.ts';
 
@@ -146,10 +147,22 @@ test('w5630 (w5712 review): after a daemon restart, a running fenced editor\'s b
   assert.equal(bridgeInfo(project, [realHome]).port, 6403);
   // The daemon's start (fenceSetup) adds the fenced folder before any editor starts: the live port.
   assert.equal(bridgeInfo(project, [realHome, fenced]).port, 6402);
+  // w5616 (review of #1816, P1): a sandbox editor in its own home writes only <root>/home/editors/<sandbox>/.unity-mcp; the
+  // start reads every one already there (existingEditorStatusDirs), so it is found before any editor starts.
+  const own = path.join(root, 'home', 'editors', 'slot3', '.unity-mcp');
+  const project3 = path.join(root, 'sandboxes', 'slot3');
+  fs.mkdirSync(own, { recursive: true });
+  fs.writeFileSync(path.join(own, 'unity-mcp-status-b.json'), JSON.stringify({ project_path: project3, unity_port: 6404, reloading: false }));
+  assert.equal(bridgeInfo(project3, [realHome, fenced]).port, undefined, 'the shared folders alone miss it (the bug)');
+  assert.deepEqual(existingEditorStatusDirs(root), [own]);
+  assert.equal(bridgeInfo(project3, [realHome, fenced, ...existingEditorStatusDirs(root)]).port, 6404);
   // fenceSetup adds it on macOS before its early return, so with every switch off (or a fence that failed) too.
-  const src = fs.readFileSync(new URL('../machine/daemon.ts', import.meta.url), 'utf8');
-  const setup = src.slice(src.indexOf('private async fenceSetup()'), src.indexOf('private editorFence()'));
-  const add = setup.indexOf("if (process.platform !== 'win32' && this.cfg.root) addMcpStatusDir(macEditorStatusDir(this.cfg.root));");
+  const src = fs.readFileSync(new URL('../machine/daemon.ts', import.meta.url), 'utf8').replace(/\r\n/g, '\n'); // CRLF on a Windows checkout (w6475)
+  const setup = src.slice(src.indexOf('private async fenceSetup()'), src.indexOf('private editorFence(sandbox?: string)'));
+  const add = setup.indexOf("if (process.platform !== 'win32' && this.cfg.root) {\n        addMcpStatusDir(macEditorStatusDir(this.cfg.root));");
+  // w5616 (review of #1816, P1): every sandbox's own editor home already there is read from the start as well.
+  const slots = setup.indexOf('for (const dir of existingEditorStatusDirs(this.cfg.root)) addMcpStatusDir(dir);');
+  assert.ok(slots > add, 'each slot\'s status folder is added with the shared one');
   assert.ok(add > 0 && add < setup.indexOf("if (this.fence.state.state !== 'setting_up') return;"), 'read from the daemon\'s start, before the gate can return');
   fs.rmSync(tmp, { recursive: true, force: true });
 });
