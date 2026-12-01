@@ -1207,6 +1207,59 @@ It writes `status` (`at`, `os`, `machine`, `sha`, `local`, `repo`, `effective`, 
 also `enforce`, `made`, `skipped`, `failed`, `node`) and `runner.log` (the last 400 to 800 lines) in its folder; both are
 readable by every account, so an unelevated update reads them.
 
+**How an update places it (Windows, w7327).** The runner goes in only through the update's one administrator step,
+alongside the other helpers. Until w7327 a runner that was not the install's (`stale`) or not there was never counted as
+drift. So an update over the daemon's link (unattended, unelevated) raised no prompt for it, and nothing replaced it.
+LothDesktop, 2026-12-01: the 4dcec136 → fba3cbbc update left the runner from before w7327 in place. Now the helper heal
+counts it as drift:
+
+- `baselineRunner missing runner-<sha12>.ps1` or `baselineRunner stale runner-<sha12>.ps1` (naming the runner this
+  install would place);
+- so an unattended update with `helper_heal on`, at a desktop, asks its one prompt for it as it does for the read log task;
+- a declined prompt is asked again only for the next runner: the report at the update's end reads the runner (and the
+  read log's task) as the heal does (`helperReadFlags`), so it does not clear the declined record while the runner is
+  still off (review w7348);
+- an elevated update, or one run at the PC, places it without that prompt.
+
+It is not drift while the runner replaces itself with main's (which an update's own older code would undo): `runner.conf`
+says `mode=enforce` and its last `status` says `effective=enforce` (or has no status yet). Local enforce capped lower by
+`deploy/baseline-runner.conf` does not replace itself, so it is drift (review w7348). It is not drift under `mode=off`
+either: a person stopped it. Main's kill switch (`all off`, `machine <id> off`) is not that: a runner that is not the
+install's still gets its prompt, so it is current when main turns it back on.
+
+What the read believes (review w7353):
+
+- **Only an admin-only folder.** Any user may make `FFFactoryBaseline` in ProgramData and own it, so a worker could write
+  `mode=off` there and silence the prompt. Before it reads `runner.conf` or `status`, the update checks unelevated
+  (`baselineFolderPs`, as the runner's own `Locked` does) that the folder is no link, does not inherit its rights, is owned
+  by Administrators or SYSTEM and lets nobody else write, and that `runner.conf`, `status` and `runner.log` are no links,
+  owned by those two and writable by nobody else. A folder or file whose rights cannot be read counts as not admin-only
+  (the installer's folder is readable unelevated; review w7356). Otherwise the entry is `baselineRunner foreign-folder
+  runner-<sha12>.ps1`, sure, so one prompt is raised; the elevated step refuses that folder where the person sees it, and
+  the declined record stops a repeat. No folder reads `missing`, with nothing read from that path after the check. Only a
+  check that prints no verdict at all (no System32, a timeout) is `baselineRunner unread`, which raises no prompt by itself.
+- **`runner.conf` as the runner reads it:** the first line that starts `mode=`, trimmed and taken in any case; any other
+  value, or no such line, is off.
+- **A status no older than 26 hours.** An unelevated read cannot see the task itself (schtasks from an administrator's
+  unelevated session finds neither FFFactoryBaseline nor FFFactoryReadLog on LothDesktop, 2026-12-01, measured), so the
+  status's age stands for it. The task runs the runner at boot and every hour, and runs a missed hour on waking. This
+  install's runner with a status older than that reads `baselineRunner not-running runner-<sha12>.ps1` (its task is gone,
+  disabled or failing; the step registers it again). An older status never counts as "replaces itself" under enforce.
+  An hour whose fetch from GitHub failed (its status `result=failed: could not read main's commit ...` and the like,
+  `BASELINE_FETCH_FAILED`, written with `effective=off`) says nothing of main's cap, so under local enforce it still counts
+  as replacing itself rather than raising a prompt. Any other failure stays from hour to hour and never replaces the
+  runner, so it is drift (review w7356). A step that has just set the runner up started its task, so the read straight
+  after it notes `not-running` as started, not as declined. It is still noted: a runner that never writes its status (a
+  worker holding `runner.log` open stops it) is then not asked for at every update, and the update's report clears the
+  note once a sure read finds it running (review w7364).
+- **A file that is there is read, or it is an entry.** Users may read `runner.conf` and `status`, so any user may hold one
+  open with no sharing. A read that fails on a file that is there (not "no such file") is `baselineRunner locked
+  runner-<sha12>.ps1`, sure (its name holds no " unread", which would read as unread: review w7373), never "no status" or "no conf" (review w7364; a status held open measured on LothDesktop).
+
+With nobody at the PC, only an update over an administrator's ssh (elevated, so it always
+runs the step, from the update's own code rather than the protected copy) places it; otherwise the first runner able to
+enforce needs one administrator yes per machine.
+
 The mode it acts on is the lower of `runner.conf`'s and the repo's (`deploy/baseline-runner.conf`: `default <mode>` and
 `machine <machine id> <mode>` lines, and an `all <mode>` line that caps every machine whatever its name, w7327). On Linux
 and macOS `enforce` is not on (review w7275 N1, below): a runner given it acts as warn and says so.
