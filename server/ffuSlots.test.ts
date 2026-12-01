@@ -1153,16 +1153,62 @@ test("w5616 (review w7454): a same-home slot whose last holder left work is not 
   assert.match(c.said.join(''), /built with another CARGO_HOME, so its dependencies rebuild once/);
 });
 
-test("w5616 (review w7454): a take by a Medium agent records an inherited CARGO_HOME, so the next sandbox taker is told its dependencies rebuild", (t) => {
+test("w5616 (reviews w7454, w7455): a Medium agent's take records the CARGO_HOME it keeps: a non-sandbox worker with the same one is told of no rebuild, a sandbox taker is", (t) => {
   const { root, remote } = world(t);
-  const m = { ...deps(root, 'aaaa1111', { live: ['aaaa1111'] }), cargoHome: path.join(root, 'cache', 'slots', 'slotA', 'cargo'), medium: '1' };
+  const shared = path.join(root, 'cache', 'cargo');
+  const fwd = (p: string) => p.split(path.sep).join('/');
+  const m = { ...deps(root, 'aaaa1111', { live: ['aaaa1111'] }), cargoHome: shared, medium: '1', keptCargoHome: shared };
   assert.equal(takeSlot(m, { remote }), 'slot1');
-  assert.equal(readSlotState(root).slots[0].cargoHome, '(inherited)');
+  assert.ok(!m.out.join('').includes('CARGO_HOME'), 'take still exports no CARGO_HOME to a Medium agent (w5947)');
+  assert.equal(readSlotState(root).slots[0].cargoHome, fwd(shared));
   assert.deepEqual(releaseSlot(m), ['slot1']);
-  const s = { ...deps(root, 'bbbb2222', { live: ['bbbb2222'] }), cargoHome: path.join(root, 'cache', 'slots', 'slotA', 'cargo') };
+  const w = { ...deps(root, 'bbbb2222', { live: ['bbbb2222'] }), cargoHome: shared };
+  assert.equal(takeSlot(w, { remote }), 'slot1');
+  assert.doesNotMatch(w.said.join(''), /another CARGO_HOME/, 'the same folder: nothing rebuilds');
+  assert.deepEqual(releaseSlot(w), ['slot1']);
+  const m2 = { ...deps(root, 'cccc3333', { live: ['cccc3333'] }), medium: '1', keptCargoHome: undefined };
+  assert.equal(takeSlot(m2, { remote }), 'slot1');
+  assert.equal(readSlotState(root).slots[0].cargoHome, '(inherited)', 'a Medium home that is not known');
+  assert.deepEqual(releaseSlot(m2), ['slot1']);
+  const s = { ...deps(root, 'dddd4444', { live: ['dddd4444'] }), cargoHome: path.join(root, 'cache', 'slots', 'slotA', 'cargo') };
   assert.equal(takeSlot(s, { remote }), 'slot1');
   assert.match(s.said.join(''), /built with another CARGO_HOME, so its dependencies rebuild once/);
 });
+
+test("w5616 (review w7455): a RELEASED same-home slot written to after its release is not taken before a clean slot; the clean one goes, and nothing is rescued", (t) => {
+  const { root, remote } = world(t);
+  const home = (sb: string) => path.join(root, 'cache', 'slots', sb, 'cargo');
+  const a = { ...at(root, 'aaaa1111', NOW, { live: ['aaaa1111', 'bbbb2222'], max: 2 }), cargoHome: home('slotA') };
+  const b = { ...at(root, 'bbbb2222', NOW + 60_000, { live: ['aaaa1111', 'bbbb2222'], max: 2 }), cargoHome: home('slotB') };
+  assert.equal(takeSlot(a, { remote }), 'slot1');
+  assert.equal(takeSlot(b, { remote }), 'slot2');
+  assert.deepEqual(releaseSlot(a), ['slot1']);
+  assert.deepEqual(releaseSlot(b), ['slot2']);
+  fs.writeFileSync(path.join(slotCheckout(root, 'slot1'), 'wip.rs'), '// written after the release\n');
+  const c = { ...at(root, 'cccc3333', NOW + 120_000, { live: ['cccc3333'], max: 2 }), cargoHome: home('slotA') };
+  assert.equal(takeSlot(c, { remote }), 'slot2', "slot1 was built with slotA's home, but what is in it would have to be rescued");
+  assert.deepEqual(readSlotState(root).rescues ?? [], [], 'no rescue');
+  assert.ok(fs.existsSync(path.join(slotCheckout(root, 'slot1'), 'wip.rs')), 'the work stays where it was');
+});
+
+for (const left of ['held by a finished holder', 'released'] as const) {
+  test(`w5616 (review w7455): the branch's only slot needs a rescue (${left}) and was built with another home: a clean slot built with the taker's home is taken instead, with no rescue`, (t) => {
+    const { root, remote } = world(t);
+    const home = (sb: string) => path.join(root, 'cache', 'slots', sb, 'cargo');
+    const a = { ...at(root, 'aaaa1111', NOW, { live: ['aaaa1111', 'bbbb2222'], max: 2 }), cargoHome: home('slotB') };
+    const b = { ...at(root, 'bbbb2222', NOW + 60_000, { live: ['aaaa1111', 'bbbb2222'], max: 2 }), cargoHome: home('slotA') };
+    assert.equal(takeSlot(a, { branch: 'feat', remote }), 'slot1');
+    assert.equal(takeSlot(b, { branch: 'other', remote }), 'slot2');
+    assert.deepEqual(releaseSlot(b), ['slot2']);
+    if (left === 'released') assert.deepEqual(releaseSlot(a), ['slot1']);
+    fs.writeFileSync(path.join(slotCheckout(root, 'slot1'), 'wip.rs'), '// not committed\n');
+    const c = { ...at(root, 'cccc3333', NOW + 120_000, { live: ['aaaa1111', 'cccc3333'], owners: { cccc3333: own('active') }, max: 2 }), cargoHome: home('slotA') };
+    assert.equal(takeSlot(c, { branch: 'feat', remote }), 'slot2', 'slot1 is on feat, but it needs a rescue and was built with slotB\'s home');
+    assert.deepEqual(readSlotState(root).rescues ?? [], [], 'no rescue');
+    assert.ok(fs.existsSync(path.join(slotCheckout(root, 'slot1'), 'wip.rs')));
+    assert.doesNotMatch(c.said.join(''), /another CARGO_HOME/);
+  });
+}
 
 test("w5616 (review w7454): when no slot on the branch was built with the taker's home, a clean one built with it is taken instead", (t) => {
   const { root, remote } = world(t);

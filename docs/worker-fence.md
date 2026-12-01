@@ -1356,11 +1356,13 @@ Two costs of this, from review w7445:
   path, so a target built with one sandbox's CARGO_HOME rebuilds every dependency when a worker from another sandbox builds
   in it (w7445 measured it on m5 with cargo 1.94.0: `Dirty itoa v1.0.11: the path to the source changed`). A cold ffu build
   took 221 to 366 s (docs/ffu-sandboxes.md). So `ffu-slot take` records the CARGO_HOME each slot was last built with
-  (`slots.json` `cargoHome`; `(inherited)` for a Medium agent, which keeps the home it was given). Among the slots the usual
-  order picks from (the branch's first, clean before one whose holder's work must be rescued), those built with the taker's
-  home go first. Only when none was is a clean slot built with it taken instead, so the preference never makes a rescue the
-  usual order would not (review w7454: under pin enforce a refused rescue fails the whole take). A take of a slot built
-  with another home, an inherited one included, prints that its dependencies rebuild once.
+  (`slots.json` `cargoHome`: the one `take` exports, or for a Medium agent, which `take` exports none to, the one its
+  environment names, `<root>/cache/cargo` for a non-sandbox one; `(inherited)` only when that is not known). Among the slots
+  the usual order picks from (the branch's first, clean before one that needs a rescue: a holder's work, or anything
+  uncommitted in a released slot, review w7455), those built with the taker's home go first. Only when none was is a clean
+  slot built with it taken instead, so the preference never makes a rescue the usual order would not (review w7454: under
+  pin enforce a refused rescue fails the whole take). A take of a slot built with another home, or an unknown one, prints
+  that its dependencies rebuild once.
 - **It isolates less for ffu builds than it seems.** A slot's `ffu-sandboxes/<slot>/target` is still shared by whoever takes
   the slot next, build-script output and rlibs included; that is `ffu-sandboxes`' own route (the table above).
 

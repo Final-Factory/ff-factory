@@ -33,6 +33,7 @@ import { spawnSync } from 'node:child_process';
 import { execFileOffThread } from '../server/spawnThread.ts';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { gitSpawnSync, splitGlobal } from '../server/safeGit.ts';
 import type { CleanupFacts } from '../server/cleanupFolders.ts';
@@ -139,6 +140,11 @@ export interface FfuSlotDeps {
   facts?: CleanupFacts;
   /** w5870: MEDIUM_AGENT_VAR, set only for a Medium agent: "warn" or "on". */
   medium?: string;
+  /**
+   * w5616 (review w7455): the CARGO_HOME this agent's environment names (its CARGO_HOME, else ~/.cargo), resolved. A Medium
+   * agent builds with it, since `take` exports none for it; `FfuSlot.cargoHome` records it.
+   */
+  keptCargoHome?: string;
   /**
    * w7100: what a checkout pin's warning does (CHECKOUT_PIN_VAR, set by the daemon from the portal's checkoutPin setting):
    * "enforce" refuses the rescue and the reset of a checkout whose layout the pin does not know; unset "warn" (w7089).
@@ -927,14 +933,16 @@ export function takeSlot(d: FfuSlotDeps, o: TakeOptions = {}): string {
       const free = held.length < FFU_SLOTS_PER_WORKER ? st.slots.filter((s) => s.holder !== d.session && verdict.get(s)?.free && !barred(s)) : [];
       const used = (s: FfuSlot) => Date.parse(s.usedAt ?? '') || 0;
       const onBranch = o.branch ? free.filter((s) => s.branch === o.branch) : [];
-      // A slot with no work to save goes before one whose holder's work must be rescued first.
-      const clean = (l: FfuSlot[]) => l.filter((s) => !verdict.get(s)?.rescue);
+      // A slot with no work to save goes before one whose holder's work must be rescued first. Review w7455: a released slot
+      // written to after its release has no `rescue` verdict (slotFree sets it only on a slot a sweep freed), yet the take
+      // below rescues what is uncommitted in any slot it resets, so that counts too.
+      const clean = (l: FfuSlot[]) => l.filter((s) => !verdict.get(s)?.rescue && !uncommitted(d, s.id));
       const before = [onBranch, free].map((l) => (clean(l).length ? clean(l) : l)).find((l) => l.length) ?? [];
       // w5616 (reviews w7445, w7454): the CARGO_HOME a slot was built with (cargo rebuilds every dependency whose source path
       // changed). Within the slots the order above picks from, those built with the taker's own home go first. Only when none
       // of them was is a clean slot built with it taken instead (off the branch, or less warm): never one whose holder's work
-      // must be rescued, so the preference makes no rescue the order above would not. An inherited home (a Medium agent keeps the
-      // one it was given) is not known to be one folder, so nobody prefers it.
+      // must be rescued, so the preference makes no rescue the order above would not. A home that is not known (INHERITED_CARGO_HOME)
+      // is not known to be one folder, so nobody prefers it.
       const home = takerCargoHome(d);
       const sameHome = (l: FfuSlot[]) => (home === INHERITED_CARGO_HOME ? [] : l.filter((s) => s.cargoHome === home));
       const instead = [clean(sameHome(onBranch)), clean(sameHome(free))].find((l) => l.length);
@@ -1092,14 +1100,16 @@ export const EXIT_MEDIUM_REFUSED = 5;
 
 /** The CARGO_HOME `take` exports: the machine's one in the root for a worker; none for a Medium agent, which keeps its own (w5947). */
 export const slotCargoHome = (d: Pick<FfuSlotDeps, 'cargoHome' | 'medium'>) => (d.medium ? undefined : d.cargoHome);
-/** What a slot's `cargoHome` records for a taker that keeps the CARGO_HOME it inherited (a Medium agent, or one with no home of its own). */
+/** What a slot's `cargoHome` records for a taker whose CARGO_HOME is not known (a Medium agent with no `keptCargoHome`). */
 export const INHERITED_CARGO_HOME = '(inherited)';
 /**
- * w5616 (reviews w7445, w7454): the CARGO_HOME a take builds with, as `FfuSlot.cargoHome` records it: the sandbox's own home with
- * forward slashes, or INHERITED_CARGO_HOME, so the next taker with another home is told its dependencies rebuild.
+ * w5616 (reviews w7445, w7454, w7455): the CARGO_HOME a take builds with, as `FfuSlot.cargoHome` records it, with forward
+ * slashes: the one `take` exports, or for a Medium agent the one its environment names (`keptCargoHome`: `<root>/cache/cargo`
+ * for a non-sandbox one, the same folder a non-sandbox worker builds with, so the two are not told of a rebuild that does not
+ * happen); INHERITED_CARGO_HOME when neither is known, so the next taker with a known home is told its dependencies rebuild.
  */
-export const takerCargoHome = (d: Pick<FfuSlotDeps, 'cargoHome' | 'medium'>) => {
-  const h = slotCargoHome(d);
+export const takerCargoHome = (d: Pick<FfuSlotDeps, 'cargoHome' | 'medium' | 'keptCargoHome'>) => {
+  const h = slotCargoHome(d) ?? (d.medium ? d.keptCargoHome : undefined);
   return h ? fwd(h) : INHERITED_CARGO_HOME;
 };
 
@@ -1280,6 +1290,7 @@ export function realFfuSlotDeps(env: NodeJS.ProcessEnv = process.env): FfuSlotDe
     max: Number.isInteger(max) && max >= 0 ? max : FFU_SLOTS_DEFAULT_MAX,
     facts,
     ...(env[MEDIUM_AGENT_VAR] ? { medium: env[MEDIUM_AGENT_VAR] } : {}),
+    keptCargoHome: env.CARGO_HOME?.trim() ? path.resolve(env.CARGO_HOME.trim()) : path.join(os.homedir(), '.cargo'),
     pinMode: liveCheckoutPinMode(root, env), // w7100: the daemon's file first, so a flip back to warn reaches a running agent
     readPinMode: () => liveCheckoutPinMode(root, env),
     rust: { bin: env.FF_PINNED_RUST_BIN || undefined, why: env.FF_PINNED_RUST_WHY || undefined, home: env.RUSTUP_HOME || undefined, before: env.FF_RUSTUP_HOME_BEFORE || undefined },
