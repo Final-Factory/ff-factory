@@ -624,21 +624,85 @@ test('under enforce, a member made an owner by the user CLI loses their unapprov
   assert.equal(again.user(req(viaFunnel(memberHome))), 'cassidy');
 });
 
-test('under enforce, a failed device check refuses the request but keeps the session', async (t) => {
-  const { a, cfg } = await setup(t, 'advisory');
+test('under enforce, a devices store garbled with every saved copy refuses the request and keeps the session; the ways back in still work', async (t) => {
+  const { a, dir, cfg } = await setup(t, 'advisory');
   const x = await a.login(req(viaFunnel()), 'ben', 'the owners password');
   assert.ok(x.ok);
   const c = both(x.cookie, x.deviceCookie);
+  const [d] = a.deviceList().filter((v) => v.username === 'ben');
+  a.decideDevice(d.id, 'approve', 'loth');
+  // A second write, so devices.json has a saved copy as well (durable.ts keeps generations).
+  assert.ok((await a.login(req(viaFunnel(c)), 'ben', 'the owners password')).ok);
   cfg.mode = 'enforce';
-  const devices = (a as unknown as { devices: { find: (...args: unknown[]) => unknown } }).devices;
-  const find = devices.find;
-  devices.find = () => { throw new Error('store unreadable'); };
-  const warn = console.warn;
-  t.after(() => { console.warn = warn; devices.find = find; });
-  console.warn = () => {};
-  assert.equal(a.user(req(viaFunnel(c))), undefined, 'refused while the check fails');
-  console.warn = warn;
-  devices.find = find;
+  assert.equal(a.user(req(viaFunnel(c))), 'ben', 'an approved browser keeps its session under enforce');
+  const store = path.join(dir, 'devices.json');
+  const copies = [store, ...[1, 2, 3, 4, 5].map((k) => `${store}.${k}`)].filter((f) => fs.existsSync(f));
+  assert.ok(copies.length >= 2, 'the file and at least one saved copy');
+  for (const f of copies) fs.writeFileSync(f, '{garbled');
+  const quiet = { warn: console.warn, error: console.error, log: console.log };
+  const warned: string[] = [];
+  t.after(() => Object.assign(console, quiet));
+  console.warn = (...m: unknown[]) => { warned.push(m.join(' ')); };
+  console.error = () => {};
+  assert.equal(a.user(req(viaFunnel(c))), undefined, 'refused while the store is lost');
+  assert.equal(a.user(req(viaFunnel(c))), undefined, 'and again: the damaged files were moved aside, but the store is still lost');
+  assert.ok(warned.some((l) => l.includes('request refused, session kept')));
+  for (const part of c.split('; ')) assert.ok(!warned.join('\n').includes(part.split('=')[1]), 'no cookie in the log');
   cfg.mode = 'advisory';
   assert.equal(a.user(req(viaFunnel(c))), 'ben', 'the session was kept');
+  cfg.mode = 'enforce';
+  // The ways back in: a tailnet sign-in, and a set-password link (each writes a new store).
+  assert.ok((await a.login(req(viaTailnet()), 'loth', 'the other owners pw')).ok, 'the tailnet sign-in works with the store lost');
+  const { token } = a.mintPasswordLink('ben');
+  const link = await a.usePasswordLink(req(viaFunnel()), token, 'a brand new owners password');
+  assert.ok(link.ok, 'the set-password link works');
+  assert.equal(a.user(req(viaFunnel(both(link.ok ? link.cookie : '', link.ok ? link.deviceCookie : undefined)))), 'ben', 'its browser is approved by the link');
+  Object.assign(console, quiet);
+});
+
+test('a devices store that never existed is no lost store: under enforce an unapproved owner session still ends', async (t) => {
+  const { a, dir, cfg } = await setup(t, 'off');
+  const x = await a.login(req(viaFunnel()), 'ben', 'the owners password');
+  assert.ok(x.ok);
+  assert.ok(!fs.existsSync(path.join(dir, 'devices.json')), 'off records no browser');
+  cfg.mode = 'enforce';
+  const log = console.log;
+  t.after(() => { console.log = log; });
+  console.log = () => {};
+  assert.equal(a.user(req(viaFunnel(cookieOf(x.cookie)))), undefined, 'ended, not kept');
+  console.log = log;
+  cfg.mode = 'advisory';
+  assert.equal(a.user(req(viaFunnel(cookieOf(x.cookie)))), undefined, 'and gone');
+});
+
+test('onSessionEnded is told the stored key of each session that ends (logout, the enforce check), never the cookie', async (t) => {
+  const { a, cfg } = await setup(t, 'advisory');
+  const ended: string[] = [];
+  a.onSessionEnded = (k) => ended.push(k);
+  const away = await a.login(req(viaFunnel()), 'ben', 'the owners password');
+  const home = await a.login(req(viaTailnet()), 'loth', 'the other owners pw');
+  assert.ok(away.ok && home.ok);
+  const awayReq = req(viaFunnel(both(away.cookie, away.deviceCookie)));
+  const homeReq = req(viaFunnel(both(home.cookie, home.deviceCookie)));
+  const awayKey = a.sessionKey(awayReq);
+  const homeKey = a.sessionKey(homeReq);
+  assert.ok(awayKey && homeKey);
+  assert.ok(!away.cookie.includes(awayKey), 'the key is not the cookie');
+  cfg.mode = 'enforce';
+  const log = console.log;
+  t.after(() => { console.log = log; });
+  console.log = () => {};
+  assert.equal(a.user(awayReq), undefined);
+  console.log = log;
+  assert.deepEqual(ended, [awayKey], 'the enforce check');
+  a.logout(homeReq);
+  assert.deepEqual(ended, [awayKey, homeKey], 'logout');
+  a.onSessionEnded = () => { throw new Error('a hook that throws'); };
+  const again = await a.login(req(viaTailnet()), 'loth', 'the other owners pw');
+  assert.ok(again.ok);
+  const warn = console.warn;
+  console.warn = () => {};
+  a.logout(req(viaFunnel(cookieOf(again.cookie))));
+  console.warn = warn;
+  assert.equal(a.user(req(viaFunnel(cookieOf(again.cookie)))), undefined, 'a hook that throws still ends the session');
 });

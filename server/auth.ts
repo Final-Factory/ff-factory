@@ -150,6 +150,12 @@ export class Auth {
   private readonly onTailnet: (req: http.IncomingMessage) => boolean;
   /** Told when a member's login from a new browser starts waiting for an owner (index.ts: a push to the owners). */
   onDevicePending?: (d: DeviceView) => void;
+  /**
+   * Told the key of each session that ends (w7497: logout, a password change, a removed login, a revoked browser, expiry,
+   * the enforce sweep or the enforce check at use), so index.ts closes the page and live-view sockets opened with it. The
+   * key is the SHA-256 kept in auth-sessions.json, not the cookie; never log it.
+   */
+  onSessionEnded?: (key: string) => void;
 
   /**
    * opts: trustProxy, deviceApproval and ownerDeviceApproval as config has them now (a function reads it live); onTailnet,
@@ -227,7 +233,7 @@ export class Auth {
     rec.role ??= old ? 'owner' : all.length ? 'member' : 'owner';
     this.writeUsers([...all.filter((u) => u.username !== username), rec]);
     // A password change logs that user out everywhere.
-    for (const [id, s] of this.sessions) if (s.username === username) this.sessions.delete(id);
+    for (const [id, s] of this.sessions) if (s.username === username) this.dropSession(id);
     this.persistSessions();
   }
 
@@ -259,7 +265,7 @@ export class Auth {
     if (theirs.length) writeJsonDurable(this.keysFile, keys.filter((k) => k.user !== username), { indent: 2 });
     this.writeUsers(all.filter((u) => u !== old));
     let sessions = 0;
-    for (const [id, s] of this.sessions) if (s.username === username && this.sessions.delete(id)) sessions++;
+    for (const [id, s] of this.sessions) if (s.username === username && this.dropSession(id)) sessions++;
     if (sessions) this.persistSessions();
     // Its device records too, or a deleted member's pending request would stay in the owners' bar (w10).
     const devices = this.devices.removeUser(username);
@@ -595,7 +601,7 @@ export class Auth {
     const d = this.devices.decide(id, action, by);
     if (action !== 'approve') {
       let n = 0;
-      for (const [k, s] of this.sessions) if (s.username === d.username && s.device === d.sha256 && this.sessions.delete(k)) n++;
+      for (const [k, s] of this.sessions) if (s.username === d.username && s.device === d.sha256 && this.dropSession(k)) n++;
       if (n) this.persistSessions();
     }
     console.log(`device ${d.id} of "${d.username}" (${d.label}): ${action} by ${by}`);
@@ -625,7 +631,7 @@ export class Auth {
       } catch (e) {
         console.warn(`owner session check failed; ended (ownerDeviceApproval enforce): ${(e as Error)?.message ?? String(e)}`);
       }
-      if (!approved && this.sessions.delete(k)) n++;
+      if (!approved && this.dropSession(k)) n++;
     }
     if (n) this.persistSessions();
     console.log(`ownerDeviceApproval enforce (${why}): ended ${n} owner session(s) not opened over the tailnet on a browser not approved (w7474)`);
@@ -680,8 +686,25 @@ export class Auth {
 
   logout(req: http.IncomingMessage) {
     const id = this.sessionId(req);
-    if (id && this.sessions.delete(sha(id))) this.persistSessions();
+    if (id && this.dropSession(sha(id))) this.persistSessions();
     return `${COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0`;
+  }
+
+  /** The key a request's session is kept by (sessions' SHA-256 of the cookie), for onSessionEnded; never log it. */
+  sessionKey(req: http.IncomingMessage): string | undefined {
+    const id = this.sessionId(req);
+    return id ? sha(id) : undefined;
+  }
+
+  /** End one session and tell onSessionEnded; the caller persists. A hook that throws is logged and ignored. */
+  private dropSession(key: string): boolean {
+    if (!this.sessions.delete(key)) return false;
+    try {
+      this.onSessionEnded?.(key);
+    } catch (e) {
+      console.warn(`onSessionEnded failed: ${(e as Error)?.message ?? String(e)}`);
+    }
+    return true;
   }
 
   private sessionId(req: http.IncomingMessage) {
@@ -696,14 +719,14 @@ export class Auth {
     const s = this.sessions.get(key);
     if (!s) return undefined;
     if (s.expires < Date.now()) {
-      this.sessions.delete(key);
+      this.dropSession(key);
       this.persistSessions();
       return undefined;
     }
     const info = this.userInfo(s.username);
     if (!info) {
       console.warn(`session of "${s.username}" ended: that login no longer exists`);
-      this.sessions.delete(key);
+      this.dropSession(key);
       this.persistSessions();
       return undefined;
     }
@@ -720,7 +743,7 @@ export class Auth {
         return undefined;
       }
       if (!approved) {
-        this.sessions.delete(key);
+        this.dropSession(key);
         this.persistSessions();
         console.log('ownerDeviceApproval enforce: ended an owner session at its use: not opened over the tailnet, on a browser not approved (w7486)');
         return undefined;
@@ -731,7 +754,7 @@ export class Auth {
 
   /** Whether a session's browser is approved for its login (owner device approval); throws when the store can't be read. */
   private ownerSessionApproved(s: SessionRecord): boolean {
-    return !!s.device && this.devices.find(s.username, s.device)?.status === 'approved';
+    return !!s.device && this.devices.findForSession(s.username, s.device)?.status === 'approved';
   }
 
   private persistSessions() {

@@ -117,7 +117,11 @@ worker then runs on that person's Claude account when FF Factory holds one for t
     while enforce is on (`node server/user.ts <name> --role owner --keep-password`, a process of its own) is held to the
     same rule in the running portal: each of their sessions not opened over the tailnet, on a browser not approved,
     ends at its next request (w7486), with the journal line `ownerDeviceApproval enforce: ended an owner session at its
-    use` (no name, id or cookie); if the device check itself fails, that request is refused and the session kept. The
+    use` (no name, id or cookie); if the device check itself fails, that request is refused and the session kept, and so it is
+    when data/devices.json existed but neither it nor a saved copy can be read (w7497; a tailnet sign-in or a
+    set-password link writes a new one, after which only the browsers approved since keep their sessions). When a
+    session ends, by this check, the sweeps, a logout, a password change or a revoked browser, the page and
+    live-view sockets opened with it close (4401), so an open page stops getting state at once (w7497). The
     journal line `ownerDeviceApproval enforce (...): ended N owner session(s)` has the count (no ids or cookies). Check it from a
     browser outside the tailnet that is not approved: the sign-in page should say it waits for an owner, and another
     owner's approval should let it in.
