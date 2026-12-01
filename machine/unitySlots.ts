@@ -110,6 +110,22 @@ export function editorHomeEnv(rest: string[], env: NodeJS.ProcessEnv, platform: 
   return { ...env, HOME: home, CFFIXED_USER_HOME: home };
 }
 
+/**
+ * w7441: on a Mac, a run whose HOME is a home of its own (a worker's, server/workerIsolation.ts) gets CFFIXED_USER_HOME there
+ * too, unless it has one. Unity reads HOME for its licenses and Mono, but Foundation's home follows only CFFIXED_USER_HOME:
+ * a batch Unity under a worker HOME still wrote ~/Library/Application Support/Unity/CoreBusinessMetrics.db and
+ * .../DefaultCompany/<project> in the person's real home, which the Seatbelt write fence refuses ("attempt to write a
+ * readonly database" twice at the top of every batch run, and "CreateDirectory ... Operation not permitted"). With it the
+ * writes land in the worker home and both messages are gone (measured on m5, w7441). EditorPrefs still go through cfprefsd to
+ * the real plist (machine/unity.ts SeatbeltEditorFence), so the daemon's Burst pref still applies. A run under the person's
+ * own home (`realHome`) is left alone. Only unity-slot's children: the worker as a whole keeps Foundation's home (keychain).
+ */
+export function foundationHomeEnv(env: NodeJS.ProcessEnv, realHome: string = os.userInfo().homedir, platform: NodeJS.Platform = process.platform): NodeJS.ProcessEnv {
+  const home = env.HOME;
+  if (platform !== 'darwin' || !home || env.CFFIXED_USER_HOME || path.posix.resolve(home) === path.posix.resolve(realHome)) return env;
+  return { ...env, CFFIXED_USER_HOME: home };
+}
+
 /** w5324: the pid Unity wrote to a project's Library/EditorInstance.json at boot ({"process_id": n, ...}), or undefined. */
 export function editorInstancePid(projectPath: string): number | undefined {
   return instancePidOf(readJson<{ process_id?: unknown }>(path.join(projectPath, 'Library', 'EditorInstance.json')));
@@ -1765,7 +1781,7 @@ export async function main(argv: string[], env: NodeJS.ProcessEnv = process.env)
     const logFile = batchUnityLogFile(o.rest, env, o.label ?? 'batch');
     if (logFile) d.say(`no -logFile given: Unity logs to ${logFile} (w5297: never the person's own Editor.log)`);
     const run = commandToSpawn(logFile ? [...o.rest, '-logFile', logFile] : o.rest, process.platform, env);
-    const { FF_UNITY_SLOT_JOB: _job, ...childEnv } = editorHomeEnv(run.shell ? [] : [run.cmd, ...run.args], editorStatusEnv(env));
+    const { FF_UNITY_SLOT_JOB: _job, ...childEnv } = foundationHomeEnv(editorHomeEnv(run.shell ? [] : [run.cmd, ...run.args], editorStatusEnv(env)));
     const child = spawn(run.cmd, run.args, {
       stdio: 'inherit',
       shell: run.shell,

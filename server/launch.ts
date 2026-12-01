@@ -582,7 +582,7 @@ export function workerIsolationFor(sandbox: string, processEnv: NodeJS.ProcessEn
   let home: WorkerHome | undefined;
   if (parts.has('configs') || parts.has('home')) {
     try {
-      home = ensureWorkerHome(root, sandbox, identity);
+      home = ensureWorkerHome(root, sandbox, identity, { personHome, warn: (line) => console.warn(line) });
     } catch (e) {
       console.warn(`worker isolation: no home of its own for ${sandbox} (${(e as Error).message}): its gitconfig, gh, npm and HOME stay as before for this launch (w7343)`);
     }

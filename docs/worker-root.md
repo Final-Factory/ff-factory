@@ -190,7 +190,9 @@ BEAST `C:\Users\rydin\.ff-factory`, LothDesktop `D:\work\.ff-factory` (its `app_
   tools/final-factory-agents/    where that checkout was before w5597, which workers write: no longer run or taken forward,
                                  left as it is and read only as a fallback until the new one exists
   home/                          GIT_CONFIG_GLOBAL (.gitconfig), GH_CONFIG_DIR (.config/gh), .ssh/config
-    workers/<sandbox>/           a sandbox worker's own HOME, .gitconfig, .npmrc and .config/gh (w7343, daemon.json workerIsolation)
+    workers/<sandbox>/           a sandbox worker's own HOME, .gitconfig, .npmrc and .config/gh (w7343, daemon.json workerIsolation),
+                                 and links to the person's Unity license files (macOS Library/Unity/licenses, Linux
+                                 .config/unity3d/Unity/licenses), so a batch Unity under that HOME licenses (w7441)
   cache/                         UPM_CACHE_ROOT, npm and pip caches
 ```
 
