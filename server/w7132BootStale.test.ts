@@ -95,7 +95,8 @@ test('w7132: a long run started before boot is not live', (t) => {
   const dir = tmpDir('w7132runs-', t);
   fs.writeFileSync(path.join(dir, 'a.json'), JSON.stringify({ id: 'a', pid: 7, sandbox: 'sb1', startedAt: new Date(BOOT - 3600_000).toISOString() }));
   fs.writeFileSync(path.join(dir, 'b.json'), JSON.stringify({ id: 'b', pid: 7, sandbox: 'sb1', startedAt: new Date(BOOT + 60_000).toISOString() }));
-  assert.deepEqual(liveRuns({ dir, alive: () => true }, BOOT).map((r) => r.id), ['b']);
+  // Read an hour after the boot: a fixed boot ages past a run's limit, which drops any record (pastLimit, review w7429).
+  assert.deepEqual(liveRuns({ dir, alive: () => true }, BOOT, BOOT + 3600_000).map((r) => r.id), ['b']);
 });
 
 /** A build in the cache, laid out in timing/builds/b0 and linked into slot1-0 as a worker's turn does. */

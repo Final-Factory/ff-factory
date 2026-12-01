@@ -358,7 +358,7 @@ const LIMIT_SLACK_MS = 3600_000;
 export const pastLimit = (r: Pick<LongRun, 'startedAt'>, now = Date.now()): boolean => now > Date.parse(r.startedAt) + MAX_RUN_S * 1000 + LIMIT_SLACK_MS;
 
 /** The runs this daemon started that are still alive, from their records. */
-export function liveRuns(d: Pick<LongRunsDeps, 'dir' | 'alive'>, boot = bootFor(d.alive ?? pidAlive)): LongRun[] {
+export function liveRuns(d: Pick<LongRunsDeps, 'dir' | 'alive'>, boot = bootFor(d.alive ?? pidAlive), now = Date.now()): LongRun[] {
   const alive = d.alive ?? pidAlive;
   let names: string[] = [];
   try {
@@ -370,7 +370,7 @@ export function liveRuns(d: Pick<LongRunsDeps, 'dir' | 'alive'>, boot = bootFor(
   for (const n of names) {
     try {
       const r = JSON.parse(fs.readFileSync(path.join(d.dir, n), 'utf8')) as LongRun;
-      if (alive(r.pid) && !pastLimit(r) && !lockDeadSinceBoot(Date.parse(r.startedAt), r.pid, boot, oursFor(alive))) out.push(r); // w7132
+      if (alive(r.pid) && !pastLimit(r, now) && !lockDeadSinceBoot(Date.parse(r.startedAt), r.pid, boot, oursFor(alive))) out.push(r); // w7132
       else fs.rmSync(path.join(d.dir, n), { force: true });
     } catch {
       // a half-written record: the next look
@@ -389,7 +389,7 @@ export function liveRuns(d: Pick<LongRunsDeps, 'dir' | 'alive'>, boot = bootFor(
 export function adoptSurvivors(d: Pick<LongRunsDeps, 'dir' | 'alive' | 'log'>, everyMs = 60_000, o: { boot?: number; now?: () => number } = {}): () => void {
   const alive = d.alive ?? pidAlive;
   const now = o.now ?? Date.now;
-  const runs = liveRuns(d, bootFor(alive, o.boot));
+  const runs = liveRuns(d, bootFor(alive, o.boot), now());
   for (const r of runs) d.log(`long runs: ${r.id} (${r.name}) of ${r.sandbox} survived the daemon's start: keeper pid ${r.pid} still runs (started ${r.startedAt}); watched for its end (w6367)`);
   if (!runs.length) return () => undefined;
   const left = new Map(runs.map((r) => [r.id, r]));
