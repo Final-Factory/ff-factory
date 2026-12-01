@@ -717,6 +717,19 @@ which needs Full Disk Access (eslogger(1)). So, as on Windows, only a small help
   - the step runs the installed daemon's own code as root, the same trust as the installer itself.
 - Linux is a later stage.
 
+**Several daemons of one account (w7367).** One account can run several daemons (`com.fffactory.daemon`, `.light-tree`,
+`.lens-scout`), and the helper's peer check binds each helper to one daemon's launchd job. So each daemon gets its own
+helper instance, named from its service (`readLogInstance`, `machine/readLogNames.ts`). The main service keeps today's
+names: label `com.finalfactory.readlog`, socket `run/ffw-readlog.sock`. `com.fffactory.daemon.<x>` (`<x>` is
+`[a-z0-9][a-z0-9-]{0,39}`; any other name has no instance and the install says so) gets label
+`com.finalfactory.readlog.<x>`, plist `/Library/LaunchDaemons/com.finalfactory.readlog.<x>.plist` and socket
+`run/ffw-readlog-<x>.sock`. The folder, its `bin/` and `helper.log` are shared; each plist names its own `bin/ffreadlog-<hash>`,
+and an install keeps the builds another plist names. `remove` takes only its own plist and socket, and the folder only with
+the last `com.finalfactory.readlog*.plist`. The peer check of each instance is unchanged, and no instance is a new
+privileged component. The daemon reads its service from `root.json` and connects to its own instance's socket
+(`ReadLog` in `machine/readLog.ts`); messages name its label. The fenced worker's profile denies the whole `run/` folder.
+Windows is untouched.
+
 ### The read log on Linux (w7025)
 
 Same records, caps, files and off switch as Windows above; only the helper differs.
@@ -791,6 +804,17 @@ Same records, caps, files and off switch as Windows above; only the helper diffe
   client.
 - CI's `Read log as root (Linux)` job runs the real helper and the real unit as root
   (`FF_READLOG_ROOT_TEST=1`); everywhere else those tests are skipped.
+
+**Several daemons of one account (w7367).** The same split as on macOS: one unit per daemon, named from its service. The main
+daemon keeps `ffw-readlog.service`, `RuntimeDirectory=ffw-readlog` and `/run/ffw-readlog/readlog.sock` (its ExecStart is
+unchanged, with no `--socket`). `com.fffactory.daemon.<x>.service` gets `ffw-readlog-<x>.service`, `RuntimeDirectory=ffw-readlog-<x>`
+and `--socket /run/ffw-readlog-<x>/readlog.sock`; `readLogUnit.sh add <uid> <unit> <sha>` derives that from the unit and
+refuses a unit that is not a daemon's. `linuxReadLog.py` serves only `/run/ffw-readlog[-<x>]/readlog.sock`. The helper
+folder `/usr/local/libexec/ffw-readlog` is shared: an update keeps every `ffreadlog-<sha>.py` a unit names, and
+`readLogUnit.sh remove [<unit>]` removes one instance, and the folder only when no `ffw-readlog*.service` is left. The peer
+check (uid, no_new_privs off, cgroup leaf equal to the unit) is unchanged. The daemon's messages name its own unit. One
+limit: `--deny-unix` takes no globs, so a fenced worker's Landlock denies only `/run/ffw-readlog`, not the other daemons'
+sockets; for those the helper's no_new_privs refusal is what holds.
 
 **The ops worker is not a fenced worker** (w7015, lothsahn, 2026-11-29: "allow ops workers to always read. The C drive
 ... This is just for reads"). The fences and the read log here bind the sandbox workers, whose C: rules are unchanged. The

@@ -3,16 +3,22 @@
  * marks take root, so an install or update run at a terminal puts machine/linuxReadLog.py in a root-owned folder and enables
  * ffw-readlog.service in its one sudo step (readLogUnit.sh). An unattended update never runs sudo: it reads whether the
  * unit is there and current, and an absent one is helper drift (`readLogUnit missing`), put right by the next terminal run.
+ *
+ * Several daemons of one account (w7367): each daemon's unit names its own instance (readLogInstance: ffw-readlog.service for
+ * com.fffactory.daemon, ffw-readlog-<x>.service for com.fffactory.daemon.<x>), with its own socket; the helper's folder is shared.
  */
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { LINUX_READ_LOG_HELPER_DIR, LINUX_READ_LOG_UNIT } from '../../machine/readLogNames.ts';
+import { LINUX_READ_LOG_HELPER_DIR, readLogInstance } from '../../machine/readLogNames.ts';
 
 export const READ_LOG_HELPER_SRC = path.join(import.meta.dirname, '..', '..', 'machine', 'linuxReadLog.py');
 export const READ_LOG_STEP_SRC = path.join(import.meta.dirname, 'readLogUnit.sh');
-export const READ_LOG_UNIT_FILE = `/etc/systemd/system/${LINUX_READ_LOG_UNIT}`;
+/** The unit file of the read log instance that serves `unit` (the daemon's systemd unit or label). Throws when it has no instance. */
+export const readLogUnitFile = (unit: string) => `/etc/systemd/system/${readLogInstance(unit).linuxUnit}`;
+/** The main daemon's instance's unit file (the one before w7367). */
+export const READ_LOG_UNIT_FILE = readLogUnitFile('com.fffactory.daemon');
 
 /** The helper as this install has it: its bytes and their SHA-256 (the name of its copy in the root-owned folder). */
 export function readLogHelper(src = READ_LOG_HELPER_SRC): { source: Buffer; sha: string } {
@@ -25,21 +31,27 @@ export function readLogHelper(src = READ_LOG_HELPER_SRC): { source: Buffer; sha:
  * a path the account can write after the prompt; /usr/bin/sudo and /bin/sh by their full paths.
  */
 export function readLogUnitArgs(action: 'add' | 'remove', o: { uid?: number; unit?: string; sha?: string } = {}, script = fs.readFileSync(READ_LOG_STEP_SRC, 'utf8')): string[] {
-  const rest = action === 'add' ? [String(o.uid), o.unit!, o.sha!] : [];
+  // remove with no unit takes the main daemon's instance, as before w7367
+  const rest = action === 'add' ? [String(o.uid), o.unit!, o.sha!] : o.unit ? [o.unit] : [];
   return ['--', '/bin/sh', '-c', script, 'ffw-readlog-step', action, ...rest];
 }
 
-/** What the unit's ExecStart says for this daemon and helper. */
+/**
+ * What the unit's ExecStart says for this daemon and helper. Another instance than the main one's names its socket (readLogUnit.sh
+ * writes the same line); the main one's has no --socket, so a unit installed before w7367 is still current.
+ */
 export function readLogExecStart(uid: number, unit: string, sha: string): string {
-  return `ExecStart=/usr/bin/python3 -I -S -B ${LINUX_READ_LOG_HELPER_DIR}/ffreadlog-${sha}.py --serve --uid ${uid} --unit ${unit}`;
+  const inst = readLogInstance(unit);
+  return `ExecStart=/usr/bin/python3 -I -S -B ${LINUX_READ_LOG_HELPER_DIR}/ffreadlog-${sha}.py --serve --uid ${uid} --unit ${unit}${inst.suffix ? ` --socket ${inst.linuxSocket}` : ''}`;
 }
 
 /**
  * Whether the unit runs this install's helper for this daemon, read without root (the unit file and the helper's folder are
- * world-readable): `current`, `stale` (another helper or daemon: an install at a terminal refreshes it) or `missing`.
+ * world-readable): `current`, `stale` (another helper or daemon: an install at a terminal refreshes it) or `missing`. Throws
+ * when `unit` has no instance (readLogInstance).
  */
 export function readLogUnitState(uid: number, unit: string, sha: string, read: (p: string) => string | undefined = readOrUndefined, exists: (p: string) => boolean = fs.existsSync): 'current' | 'stale' | 'missing' {
-  const text = read(READ_LOG_UNIT_FILE);
+  const text = read(readLogUnitFile(unit));
   if (text === undefined) return 'missing';
   const lines = text.split('\n');
   return lines.includes(readLogExecStart(uid, unit, sha)) && exists(`${LINUX_READ_LOG_HELPER_DIR}/ffreadlog-${sha}.py`) ? 'current' : 'stale';
