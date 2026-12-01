@@ -28,7 +28,7 @@ import { evidenceArgs, evidenceGated, evidencePython, evidenceRefusal, evidenceV
 import { pairDelivers, partOfIdsIn, reportDelivers, requestIdsIn, stillOpenIn } from './ledgerRules.ts';
 import { isOpen } from './work.ts';
 import { GAME_REPO } from './pairRuns.ts';
-import { diskWaitIn, handUpWaitRef, lastOpenLine, personWaitOn, portalWaitIn, reportAt, requestWaitOf, siblingWaitOf } from '../shared/workState.ts';
+import { diskWaitIn, handUpClosedRef, handUpWaitRef, lastOpenLine, personWaitOn, portalWaitIn, reportAt, requestWaitOf, siblingWaitOf } from '../shared/workState.ts';
 import type { SessionInfo, WorkBlocker, WorkItem } from '../shared/types.ts';
 import type { RoomNow } from './placement.ts';
 import { steamShortIn } from '../shared/capacity.ts';
@@ -59,7 +59,7 @@ export type PrState = { state: 'open' | 'merged' | 'closed'; text: string; sha?:
 export interface BlockerWatchDeps {
   store: Store;
   orchestrators: Pick<Orchestrators, 'unblock' | 'blockerStuck' | 'blockerDecide' | 'gatesCleared' | 'flagQueuedWithRoom' | 'carryOutConditional' | 'dropConditional'> &
-    Partial<Pick<Orchestrators, 'cutDefaultPairs' | 'tellPrConflict' | 'prWorker' | 'handPrGate' | 'recordReportedWait' | 'retellReportWaits' | 'noticeLongOffline' | 'noteCiRead' | 'noteReadPaused' | 'sweepResumes' | 'requeueCapacityBlocks' | 'requeueBrokenPairs' | 'pairDidNotCompile' | 'replaceNoTimedWaits' | 'timedLegBound' | 'mergedOnGreen' | 'keepMergeReport' | 'undecidedBound' | 'holdSteamPairs' | 'flagDeadWait' | 'auditExclusions'>>;
+    Partial<Pick<Orchestrators, 'cutDefaultPairs' | 'tellPrConflict' | 'prWorker' | 'handPrGate' | 'recordReportedWait' | 'resumeClosedWait' | 'retellReportWaits' | 'noticeLongOffline' | 'noteCiRead' | 'noteReadPaused' | 'sweepResumes' | 'requeueCapacityBlocks' | 'requeueBrokenPairs' | 'pairDidNotCompile' | 'replaceNoTimedWaits' | 'timedLegBound' | 'mergedOnGreen' | 'keepMergeReport' | 'undecidedBound' | 'holdSteamPairs' | 'flagDeadWait' | 'auditExclusions'>>;
   /** w1841: tell the workers waiting on a bench lock that is free now (Agents.resumeBenchWaits): request id to what it did. */
   benchResume?: () => [string, string][];
   /** w2544: work waiting on a computer away (offline or paused) past the grace moves elsewhere (Agents.moveAwayWork). */
@@ -189,6 +189,7 @@ export class BlockerWatch {
    */
   recordReportedWaits(): [string, string][] {
     const record = this.d.orchestrators.recordReportedWait?.bind(this.d.orchestrators);
+    const resume = this.d.orchestrators.resumeClosedWait?.bind(this.d.orchestrators);
     if (!record) return [];
     const now = this.now();
     const out: [string, string][] = [];
@@ -209,7 +210,11 @@ export class BlockerWatch {
           // a deploy gate and held lothsahn's answer.
           if (l && personWaitOn(l.line, team)) continue;
           // w6397: a wait on its own handed-up follow-up, named by no id (it was never told one): the follow-up filed for it.
-          const ref = l ? (requestWaitOf(l.line, w.id) ?? handUpWaitRef(w, l.line, (id) => this.d.store.work.get(id.toLowerCase()))) : undefined;
+          // w7433: or, when every follow-up filed for it has closed, the newest of them (handUpClosedRef): resumed below with its outcome.
+          const lookup = (id: string) => this.d.store.work.get(id.toLowerCase());
+          const named = l ? requestWaitOf(l.line, w.id) : undefined;
+          const handUp = l && !named ? (handUpWaitRef(w, l.line, lookup) ?? handUpClosedRef(w, l.line, lookup)) : undefined;
+          const ref = named ?? handUp;
           const portal = !!l && portalWaitIn(l.line, team);
           // w3338: a worker that stopped for low disk on its machine ("paused for low disk"), never a disk clean-up's own worker (w3328).
           const disk = !!l && !w.diskCleanup && !!s.machineId && diskWaitIn(l.line, team) ? s.machineId : undefined;
@@ -228,6 +233,17 @@ export class BlockerWatch {
           if (sibling) {
             if (record(w.id, s.id, { worker: sibling, line: l.line, at, key })) {
               out.push([w.id, `recorded: the wait on worker ${sibling} its worker ${s.id}'s report names (w2476)`]);
+              break;
+            }
+            continue;
+          }
+          // w7433: a wait on a request closed already, named or handed up, is over: its worker is resumed now with that request's
+          // outcome (once per worker and request), never left stopped. Not when the line also waits on a deploy or the disk (w2434's
+          // line quoted w1995, closed, and waited on the portal: the deploy below is its wait).
+          const closed = ref ? followMerged(ref, lookup) : undefined;
+          if (ref && closed && ['done', 'rejected', 'cancelled'].includes(closed.status) && !portal && !disk) {
+            if (resume?.(w.id, s.id, { ref, handedUp: !!handUp && ref === handUp, line: l.line, key })) {
+              out.push([w.id, `resumed: its worker ${s.id}'s report waits on ${closed.id}, closed already (w7433)`]);
               break;
             }
             continue;

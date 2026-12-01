@@ -9,7 +9,7 @@ import path from 'node:path';
 import { band, concepts, DEFAULT_THRESHOLDS, entryMatch, indexOf, type MatchThresholds } from './boardMatch.ts';
 import { LOOP_GUARD_RANGE, type Config } from './config.ts';
 import type { Store } from './store.ts';
-import { blockerName, blockerProblem, blockerVerdict, gateSetter, latestWorker, heardOn, newestFirst, offSince, onRequest, RESUME_SWEEP_MS, DISK_RESUME_MARGIN_GB, diskAboveLine, gatesName, gatesOf, MAX_GATES, othersGates, prRefOf, sameGate, type BlockerFacts, type PrHealth } from '../shared/blockers.ts';
+import { blockerName, blockerProblem, blockerVerdict, closedOutcome, followMerged, workClosed, gateSetter, latestWorker, heardOn, newestFirst, offSince, onRequest, RESUME_SWEEP_MS, DISK_RESUME_MARGIN_GB, diskAboveLine, gatesName, gatesOf, MAX_GATES, othersGates, prRefOf, sameGate, type BlockerFacts, type PrHealth } from '../shared/blockers.ts';
 import { workerBranch } from './placeAgain.ts';
 import { COORD_TURN_MAX_CALLS, COORD_TURN_MAX_TOKENS_READ, type OptionsFactory, type SessionHandle, type SessionManager, type TurnBudgetHit } from './sessions.ts';
 import { actingFor, asRequester, type Identity } from './identity.ts';
@@ -55,7 +55,7 @@ import {
 } from './work.ts';
 import { autoApproveProblem, cleanBlock, cleanLine, crashFacts, crashKinship, crashPeersBlock, identityKeys, ownApprovalCount, parseMarkers, quoteUntrusted, sourceTag, titleOnly } from './intakeRules.ts';
 import { readDiscordConfig } from './discordConfig.ts';
-import { LIMIT_END, doneIdsIn, doneProblem, legDoneIdsIn, learnedProblem, supersededIn, reportProblem, mergedMentionsIn, notDoneReason, pausedIn, reportVerdict, stillOpenIn, toolErrors, turnEvidence, turnTroubleOf, type TurnTrouble } from './ledgerRules.ts';
+import { LIMIT_END, doneIdsIn, doneProblem, reportDelivers, reportFor, legDoneIdsIn, learnedProblem, supersededIn, reportProblem, mergedMentionsIn, notDoneReason, pausedIn, reportVerdict, stillOpenIn, toolErrors, turnEvidence, turnTroubleOf, type TurnTrouble } from './ledgerRules.ts';
 import { findingTargets, recordFinding } from './findings.ts';
 import { aheadText, queuedNeeds, answerAfter, asksAPerson, dispatcherAskIn, HAND_UP_CARD_MS, HAND_UP_RESEND_MS, handUpPerson, handUpsPending, holdsOf, orchestratorAskIn, standingTargetOf, personWaitIn, questionShareKey, reportWaitKey, roomShares, servedBy, UNDECIDED_BOUND_MS, unfiledFollowUpsIn } from '../shared/workState.ts';
 import { capacityBlockProblem, capacityWaitIn, noteAsksGame, macRefusedScenario, MAC_REFUSES_SCENARIO, needsOf, needsTimed, pairComputersReason, pairRoom, pairText, PAIR_MAX_LEGS, LEGACY_READ, LEGACY_INTEGRITY_CHECK, mentionsLegacyPlayer, resolveNeeds, steamShortIn, warmText } from '../shared/capacity.ts';
@@ -4997,7 +4997,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       // w5167: with each machine's disk reading, so a disk blocker over its line is refused, never recorded and cleared at once.
       const facts = { now: now.getTime(), work: (id: string) => this.store.work.get(id.toLowerCase()), ...(this.d.machineOnline ? { online: this.d.machineOnline } : {}), ...(this.d.machinePaused ? { paused: (id: string) => !!this.d.machinePaused!(id) } : {}), ...(this.d.machineDisk ? { disk: this.d.machineDisk } : {}) };
       for (const b of asked) {
-        const problem = blockerProblem(b, w.id, facts);
+        const problem = blockerProblem(b, w.id, facts) ?? this.reportedAlready(b, w);
         if (problem) throw new Error(problem);
       }
       // w4925: a pair run that has not started waits for no named computer or hour while computers it may run on have room
@@ -6618,7 +6618,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     asked[0] = { ...asked[0], what: clip(what, 200) };
     const facts = { now: now.getTime(), work: (id: string) => this.store.work.get(id.toLowerCase()), ...(this.d.machineOnline ? { online: this.d.machineOnline } : {}), ...(this.d.machinePaused ? { paused: (id: string) => !!this.d.machinePaused!(id) } : {}) };
     for (const b of asked) {
-      const problem = blockerProblem(b, w.id, facts);
+      const problem = blockerProblem(b, w.id, facts) ?? this.reportedAlready(b, w, this.store.sessions.get(sessionId));
       if (problem) throw new Error(problem);
     }
     const gates = asked.map((b) => this.makeGate(b, now.toISOString(), `worker ${sessionId}`)).filter((g, i, all) => all.findIndex((x) => sameGate(x, g)) === i);
@@ -6677,6 +6677,60 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     this.store.putWork(w);
     this.tellReportWaited(w, [gate]);
     console.warn(`ledger: ${w.id}: recorded the wait on ${ref} its worker ${sessionId}'s report names, with no blocked_on (w2422)`);
+    return true;
+  }
+
+  /**
+   * w7433: why a wait on another request's report (blocker on "report") is refused because that report is in already, or
+   * undefined. A gate counts only reports after it is set (deliveredSince), so one delivered while the waiter's worker was
+   * running, or after its last gate went, never cleared it. Refused with the report, so the worker goes on with it.
+   */
+  private reportedAlready(b: Pick<WorkBlocker, 'kind' | 'ref' | 'on'>, w: WorkItem, waiter?: SessionInfo): string | undefined {
+    if (b.kind !== 'request' || b.on !== 'report' || !b.ref) return undefined;
+    const t = followMerged(b.ref.trim().toLowerCase(), (id) => this.store.work.get(id.toLowerCase()));
+    if (!t || t.pair || workClosed(t)) return undefined;
+    // Since the waiter last stopped (its previous turn's report) or its last gate went: what came before it has had.
+    const last = waiter ?? newestFirst(w).map((sid) => this.store.sessions.get(sid)).find(Boolean);
+    const since = Math.max(Date.parse(last?.lastResultAt ?? '') || 0, w.gateEndedAt ?? 0);
+    for (const sid of newestFirst(t)) {
+      const s = this.store.sessions.get(sid);
+      if (!s || !onRequest(t, sid) || BUSY.includes(s.status) || !s.lastResult || (Date.parse(s.lastActivityAt) || 0) <= since) continue;
+      if (reportDelivers(s.lastResult, t.id) || reportFor(s.lastResult, w.id))
+        return `${t.id}'s worker ${sid} has reported for ${w.id} already (${s.lastActivityAt.slice(11, 16)} UTC), nothing to wait for. Its report: "${clip(s.lastResult.trim(), 1_500)}" (read_work ${t.id} for the rest). Go on with that result, or say what else it waits for (w7433)`;
+    }
+    return undefined;
+  }
+
+  /**
+   * w7433: a stopped worker's report waits on a request that has already closed: one it names ("blocked on w7406"), or the
+   * follow-up it handed up ("blocked on the follow-up I handed up") when every one filed for it is closed. A gate on it
+   * would clear at once and the same quoted id would gate it again (w2446), so none is recorded (recordReportedWait), and
+   * before w7433 nothing woke the worker: w5616's 2e0b7acb stopped at 09:34 UTC on 2026-12-01 on "blocked on the follow-up I
+   * handed up", 4 minutes after that follow-up, w7406, closed as done, and sat 2 h until a person's orchestrator messaged
+   * it. It is resumed now with that request's outcome, once per worker and request (closedWaitsTold), so a report that
+   * quotes the same closed id again resumes nobody. Returns false when it resumes nobody.
+   */
+  resumeClosedWait(id: string, sessionId: string, a: { ref: string; handedUp: boolean; line: string; key: string }): boolean {
+    const w = this.store.work.get(id.toLowerCase());
+    const t = followMerged(a.ref.trim().toLowerCase(), (x) => this.store.work.get(x.toLowerCase()));
+    if (!w || (w.status !== 'active' && w.status !== 'stalled') || gatesOf(w).length || !t || !workClosed(t) || t.id === w.id) return false;
+    const told = `${sessionId}>${t.id}`;
+    if (w.closedWaitsTold?.includes(told)) return false;
+    const how = closedOutcome(t);
+    const note =
+      `[wait over] ${w.id}: your report waits on ${a.handedUp ? `the follow-up you handed up, filed as ${t.id} "${clip(t.title, 100)}"` : t.id}, and ${t.id} has closed already, so nothing is left to wait for (w7433). ` +
+      `${how}. Read it in full with read_work ${t.id}, then go on with ${w.id} from that result (merge, fix what it found, or say DONE). ` +
+      `If ${w.id} still waits on something else, call blocked_on with it.`;
+    if (!this.wakeNow(sessionId, note, w.id)) return false;
+    w.closedWaitsTold = [...(w.closedWaitsTold ?? []), told].slice(-20);
+    w.waitRecorded = a.key;
+    if (w.status === 'stalled') {
+      w.status = 'active';
+      w.stalled = undefined;
+    }
+    this.stamp(w, `its worker ${sessionId} is resumed: its report waits on ${t.id}${a.handedUp ? ' (the follow-up it handed up)' : ''}, which has closed already (${clip(how, 200)}) (w7433: "${clip(a.line, 120)}")`);
+    this.store.putWork(w);
+    console.warn(`ledger: ${w.id}: worker ${sessionId}'s report waits on ${t.id}, closed already; resumed it with the outcome (w7433)`);
     return true;
   }
 

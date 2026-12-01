@@ -2877,6 +2877,12 @@ export interface WorkItem {
    */
   waitRecorded?: string;
   /**
+   * w7433: the waits on a request already closed that a stopped worker's report named ("<session>><request id>"), each of
+   * which resumed that worker once with the request's outcome (Orchestrators.resumeClosedWait), so a report that quotes the
+   * same closed id again resumes nobody (the w2446 loop).
+   */
+  closedWaitsTold?: string[];
+  /**
    * w2457: when its last gate went (unblocked, re-queued, asked about): a worker report written before then names a wait
    * already over, so recordReportedWaits makes no gate of it (w2457's own "blocked on a portal deploy" line was recorded
    * again a minute after that deploy woke it, a wait on the next deploy).
