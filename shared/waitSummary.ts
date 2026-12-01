@@ -13,6 +13,7 @@
 // questions, after) is the best source; a wait without it gets the same parts derived from the request. The page, the
 // list_work text and the [needs you] message all read this. No imports from the page or the server: `node --test` loads it.
 import { splitMedia, type Ask } from './ask.ts';
+import { aboutProblem } from './cardContext.ts';
 import { isVideoPath } from './imagePaths.ts';
 import { approveAction, approveQuestion, declineAction } from './intakeDigest.ts';
 import { legacySteps, plainQuestion } from './questionCard.ts';
@@ -142,8 +143,12 @@ export function intakeWhat(w: Pick<WorkItem, 'title' | 'source'>): string | unde
 /** 1. What the request is: the worker's own line, else where it came from, else its brief's first sentence, else its title. */
 export function whatOf(w: Pick<WorkItem, 'id' | 'title' | 'brief' | 'source' | 'needsYou'>): string {
   const own = w.needsYou && !w.needsYou.answered ? w.needsYou.about : undefined;
-  if (own) return own;
-  return intakeWhat(w) ?? briefSentence(w.brief) ?? `The request “${clip(w.title, 160)}”.`;
+  // w7369: a line of ids or the title again says nothing; the request's own words say more.
+  if (own && !aboutProblem(own, { title: w.title })) return own;
+  const derived = intakeWhat(w) ?? briefSentence(w.brief);
+  if (own && !derived) return own;
+  if (derived) return derived;
+  return `The request “${clip(w.title, 160)}”.`;
 }
 
 /** Words that make a question about something a person has to see. */

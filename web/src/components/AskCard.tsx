@@ -9,8 +9,9 @@ import { ChatActionsContext } from './MessageActions';
 import { Icon } from './ui';
 
 /**
- * A question the orchestrator asked with ask_person (w1397, shared/ask.ts): the question, one button per option (its pick
- * first, marked Recommended) and "Chat more about this". A click sends the option as your own reply to the question
+ * A question the orchestrator asked with ask_person (w1397, shared/ask.ts): the question, what it is about and why it is
+ * asked now (w7369: right under it, above the buttons), one button per option (its pick first, marked Recommended) and
+ * "Chat more about this". A click sends the option as your own reply to the question
  * (POST /answer), and the buttons lock on the one picked, read back from the transcript so a reload, another tab and a
  * phone all show the same. "Chat more" sends nothing: it opens the reply box on the question. Typing an answer instead
  * works as ever and leaves the buttons as they are.
@@ -55,6 +56,11 @@ export function AskCard({ seq, ask, sessionId }: { seq: number; ask: Ask; sessio
   return (
     <div className={`ask${locked ? ' ask-locked' : ''}`} data-seq={seq} data-testid="ask" role="group" aria-label={`Question: ${q.text}`}>
       <div className="ask-q">{q.text}</div>
+      {ask.about && (
+        <p className="ask-about" data-testid="ask-about">
+          {ask.about}
+        </p>
+      )}
       {q.media.length > 0 && (
         <div className="ask-media" data-testid="ask-media">
           <Markdown text={mediaMarkdown(q.media)} />

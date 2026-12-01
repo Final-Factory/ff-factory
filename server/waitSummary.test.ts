@@ -78,7 +78,8 @@ test('w1868: the cases lothsahn named read as he asked', () => {
   // w1821: the frame look is answered; the Station strip question is still asked, on its own, with its still.
   const w1821 = sum('w1821');
   assert.deepEqual(w1821.asks.map((a) => a.question), [STRIP_ASK.question]);
-  assert.match(w1821.what, /^Stacked game windows/);
+  // w7369: the worker's line only repeats the title, so the request's own first sentence says what it is.
+  assert.match(w1821.what, /^PR #2255 lets game windows stack on top of each other again\./);
   assert.match(w1821.after, /bring you their clips/);
 });
 
