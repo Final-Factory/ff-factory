@@ -66,6 +66,7 @@ asAttacher('w1912: a question of your orchestrator takes a pasted screenshot, a 
   const me = await appState(page.request);
   await useTool(page.request, me.orchestratorId, 'ask_person', {
     question: `Which of the two stills looks right for ${tag}?`,
+    about: 'The belt fix that stops items piling up where two belts merge is ready, and it needs a decision now',
     options: [{ label: `The left one (${tag})`, description: 'What it does.', recommended: true }, { label: `The right one (${tag})`, description: 'What it does.' }],
   });
   await page.goto('/#/dispatcher/waiting');
@@ -120,6 +121,7 @@ asAttacher('w1912: a file alone is an answer, and a click on an option carries t
   const me = await appState(page.request);
   await useTool(page.request, me.orchestratorId, 'ask_person', {
     question: `Ship ${tag} now?`,
+    about: 'The belt fix that stops items piling up where two belts merge is ready, and it needs a decision now',
     options: [{ label: `Ship ${tag}`, description: 'What it does.', recommended: true }, { label: `Hold ${tag}`, description: 'What it does.' }],
   });
   await page.goto('/#/dispatcher/waiting');
@@ -141,6 +143,7 @@ asAttacher('w1912: a file alone is an answer, and a click on an option carries t
   // A second question answered by a file alone: the words say so.
   await useTool(page.request, me.orchestratorId, 'ask_person', {
     question: `Another look at ${tag}?`,
+    about: 'The belt fix that stops items piling up where two belts merge is ready, and it needs a decision now',
     options: [{ label: `Yes (${tag})`, description: 'What it does.' }, { label: `No (${tag})`, description: 'What it does.' }],
   });
   const card2 = page.getByTestId('waiting-tab').locator('.qc').filter({ hasText: `Another look at ${tag}` });
@@ -156,7 +159,7 @@ asAttacher('w1912: a file alone is an answer, and a click on an option carries t
 asAttacher('w1912: a file over the limit is refused in the box, before any upload', async ({ attacher: page }) => {
   const tag = uniq('wc');
   const me = await appState(page.request);
-  await useTool(page.request, me.orchestratorId, 'ask_person', { question: `Limits for ${tag}?`, options: [{ label: `A ${tag}`, description: 'What it does.' }, { label: `B ${tag}`, description: 'What it does.' }] });
+  await useTool(page.request, me.orchestratorId, 'ask_person', { question: `Limits for ${tag}?`, about: 'The belt fix that stops items piling up where two belts merge is ready, and it needs a decision now', options: [{ label: `A ${tag}`, description: 'What it does.' }, { label: `B ${tag}`, description: 'What it does.' }] });
   await page.goto('/#/dispatcher/waiting');
   const card = page.getByTestId('waiting-tab').locator('.qc').filter({ hasText: tag });
   await expect(card).toBeVisible();

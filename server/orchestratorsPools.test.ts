@@ -505,7 +505,7 @@ test('w1582: Agents.liveHold keeps a worker whose Live view is up while it waits
     return agents.liveHold(i, now);
   };
   const a = await startedFor(env, 'w1');
-  assert.match(String(await a.h.waiting_on_person!({ who: 'Ben', what: 'steer the Warden in the Live view' })), /^Recorded: your requests wait on Ben/);
+  assert.match(String(await a.h.waiting_on_person!({ who: 'Ben', what: 'steer the Warden in the Live view', about: 'The belt fix that stops items piling up where two belts merge is ready, and it needs a decision now' })), /^Recorded: your requests wait on Ben/);
   assert.equal(hold(a.info), undefined, 'no view: no hold (the w890 release goes ahead)');
   views.add(a.id);
   assert.equal(hold(a.info), 'its Live view is up while it waits on Ben (w1582: held for 12 h after its last activity)');
