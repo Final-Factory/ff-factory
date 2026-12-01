@@ -90,9 +90,9 @@ export interface FfuSlot {
   /** w6484: the holder a sweep freed it from, so work found in it later is rescued under that holder's name and told to it. */
   freedFrom?: string;
   /**
-   * w5616 (review w7445): the CARGO_HOME its target was last built with. Cargo's fingerprint holds each registry crate's source
-   * path, so a take with another CARGO_HOME (each sandbox has its own, slotCaches.ts) rebuilds every dependency once; a free slot
-   * goes first to a taker with the same one.
+   * w5616 (review w7445): the CARGO_HOME its target was last built with (`takerCargoHome`). Cargo's fingerprint holds each
+   * registry crate's source path, so a take with another CARGO_HOME (each sandbox has its own, slotCaches.ts) rebuilds every
+   * dependency once; a clean free slot goes first to a taker with the same one. None: not known (a slot taken before w5616).
    */
   cargoHome?: string;
 }
@@ -927,13 +927,18 @@ export function takeSlot(d: FfuSlotDeps, o: TakeOptions = {}): string {
       const free = held.length < FFU_SLOTS_PER_WORKER ? st.slots.filter((s) => s.holder !== d.session && verdict.get(s)?.free && !barred(s)) : [];
       const used = (s: FfuSlot) => Date.parse(s.usedAt ?? '') || 0;
       const onBranch = o.branch ? free.filter((s) => s.branch === o.branch) : [];
-      // w5616 (review w7445): a slot last built with this taker's CARGO_HOME first (its sandbox's own cargo clone), so the warm
-      // target's dependencies are not rebuilt (cargo: "the path to the source changed"); then the branch; then the warmest.
-      const home = slotCargoHome(d);
-      const sameHome = (l: FfuSlot[]) => (home ? l.filter((s) => s.cargoHome === fwd(home)) : []);
       // A slot with no work to save goes before one whose holder's work must be rescued first.
       const clean = (l: FfuSlot[]) => l.filter((s) => !verdict.get(s)?.rescue);
-      const pool = [sameHome(onBranch), sameHome(free), onBranch, free].map((l) => (clean(l).length ? clean(l) : l)).find((l) => l.length) ?? [];
+      const before = [onBranch, free].map((l) => (clean(l).length ? clean(l) : l)).find((l) => l.length) ?? [];
+      // w5616 (reviews w7445, w7454): the CARGO_HOME a slot was built with (cargo rebuilds every dependency whose source path
+      // changed). Within the slots the order above picks from, those built with the taker's own home go first. Only when none
+      // of them was is a clean slot built with it taken instead (off the branch, or less warm): never one whose holder's work
+      // must be rescued, so the preference makes no rescue the order above would not. An inherited home (a Medium agent keeps the
+      // one it was given) is not known to be one folder, so nobody prefers it.
+      const home = takerCargoHome(d);
+      const sameHome = (l: FfuSlot[]) => (home === INHERITED_CARGO_HOME ? [] : l.filter((s) => s.cargoHome === home));
+      const instead = [clean(sameHome(onBranch)), clean(sameHome(free))].find((l) => l.length);
+      const pool = sameHome(before).length ? sameHome(before) : (instead ?? before);
       pick = pool.sort((a, b) => used(b) - used(a))[0];
       // No other slot to lease (or at the cap): a slot of your own with no work switches to the branch, the least used first.
       const own = () => [...held].reverse().find((s) => !checkoutWork(d, s.id));
@@ -957,7 +962,7 @@ export function takeSlot(d: FfuSlotDeps, o: TakeOptions = {}): string {
       if (pick && pick.holder !== d.session) {
         const v = verdict.get(pick);
         if (v?.rescue) (st.rescues ??= []).push(rescueWork(d, pick));
-        const other = pick.cargoHome && slotCargoHome(d) && pick.cargoHome !== fwd(slotCargoHome(d)!) ? '; its target was built with another sandbox\'s CARGO_HOME, so its dependencies rebuild once' : '';
+        const other = pick.cargoHome && pick.cargoHome !== takerCargoHome(d) ? '; its target was built with another CARGO_HOME, so its dependencies rebuild once' : '';
         d.say(`ffu-slot: took ${pick.id}${pick.branch ? ` (last on ${pick.branch})` : ''}${held.length ? `, beside your ${held.map((s) => s.id).join(', ')}` : ''}: ${v?.why}${other}\n`);
       }
     }
@@ -989,9 +994,7 @@ export function takeSlot(d: FfuSlotDeps, o: TakeOptions = {}): string {
     pick.holder = d.session;
     delete pick.freedFrom;
     pick.usedAt = at;
-    const builtWith = slotCargoHome(d);
-    if (builtWith) pick.cargoHome = fwd(builtWith);
-    else delete pick.cargoHome;
+    pick.cargoHome = takerCargoHome(d);
     // A rescue is listed a fortnight; its branch stays until someone deletes it. One not on origin yet stays listed (w6803).
     if (st.rescues) st.rescues = st.rescues.filter((r) => !r.pushed || d.now() - Date.parse(r.at) < 14 * 24 * 3_600_000);
     writeSlotState(d.root, st);
@@ -1089,6 +1092,16 @@ export const EXIT_MEDIUM_REFUSED = 5;
 
 /** The CARGO_HOME `take` exports: the machine's one in the root for a worker; none for a Medium agent, which keeps its own (w5947). */
 export const slotCargoHome = (d: Pick<FfuSlotDeps, 'cargoHome' | 'medium'>) => (d.medium ? undefined : d.cargoHome);
+/** What a slot's `cargoHome` records for a taker that keeps the CARGO_HOME it inherited (a Medium agent, or one with no home of its own). */
+export const INHERITED_CARGO_HOME = '(inherited)';
+/**
+ * w5616 (reviews w7445, w7454): the CARGO_HOME a take builds with, as `FfuSlot.cargoHome` records it: the sandbox's own home with
+ * forward slashes, or INHERITED_CARGO_HOME, so the next taker with another home is told its dependencies rebuild.
+ */
+export const takerCargoHome = (d: Pick<FfuSlotDeps, 'cargoHome' | 'medium'>) => {
+  const h = slotCargoHome(d);
+  return h ? fwd(h) : INHERITED_CARGO_HOME;
+};
 
 export const USAGE = `usage: ffu-slot take [--branch <b>] [--base <b>] [--wait <minutes>] | where [--branch <b>] | release [--branch <b> | --slot <id>] | list [--json] | sweep
   take: eval "$(ffu-slot take --branch <your branch>)" gives you an ffu checkout with a warm cargo target (FFU_DIR, CARGO_TARGET_DIR) and cds into it

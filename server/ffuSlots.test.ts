@@ -1130,9 +1130,50 @@ test("w5616 (review w7445): a free slot goes first to a taker whose CARGO_HOME b
   assert.deepEqual(releaseSlot(b), ['slot2']);
   const a2 = { ...deps(root, 'cccc3333', { live: ['cccc3333'] }), cargoHome: home('slotA') };
   assert.equal(takeSlot(a2, { remote }), 'slot1', "slotA's home built slot1: it goes first though slot2 was used later");
-  assert.doesNotMatch(a2.said.join(''), /another sandbox's CARGO_HOME/);
+  assert.doesNotMatch(a2.said.join(''), /another CARGO_HOME/);
   const c = { ...deps(root, 'dddd4444', { live: ['cccc3333', 'dddd4444'] }), cargoHome: home('slotC') };
   assert.equal(takeSlot(c, { remote }), 'slot2');
-  assert.match(c.said.join(''), /built with another sandbox's CARGO_HOME, so its dependencies rebuild once/);
+  assert.match(c.said.join(''), /built with another CARGO_HOME, so its dependencies rebuild once/);
   assert.equal(readSlotState(root).slots.find((s) => s.id === 'slot2')?.cargoHome, fwd(home('slotC')), 'it now records the new home');
+});
+
+test("w5616 (review w7454): a same-home slot whose last holder left work is not taken before a clean slot; the clean one goes, and nothing is rescued", (t) => {
+  const { root, remote } = world(t);
+  const home = (sb: string) => path.join(root, 'cache', 'slots', sb, 'cargo');
+  const a = { ...at(root, 'aaaa1111', NOW, { live: ['aaaa1111', 'bbbb2222'], max: 2 }), cargoHome: home('slotA') };
+  const b = { ...at(root, 'bbbb2222', NOW + 60_000, { live: ['aaaa1111', 'bbbb2222'], max: 2 }), cargoHome: home('slotB') };
+  assert.equal(takeSlot(a, { remote }), 'slot1');
+  assert.equal(takeSlot(b, { remote }), 'slot2');
+  assert.deepEqual(releaseSlot(b), ['slot2']);
+  fs.writeFileSync(path.join(slotCheckout(root, 'slot1'), 'wip.rs'), '// not committed\n');
+  const c = { ...at(root, 'cccc3333', NOW + 120_000, { live: ['aaaa1111', 'cccc3333'], owners: { cccc3333: own('active') }, max: 2 }), cargoHome: home('slotA') };
+  assert.equal(takeSlot(c, { remote }), 'slot2', "slot1 was built with slotA's home, but its finished holder's work would have to be rescued");
+  assert.deepEqual(readSlotState(root).rescues ?? [], [], 'no rescue');
+  assert.ok(fs.existsSync(path.join(slotCheckout(root, 'slot1'), 'wip.rs')), "aaaa1111's work stays where it was");
+  assert.match(c.said.join(''), /built with another CARGO_HOME, so its dependencies rebuild once/);
+});
+
+test("w5616 (review w7454): a take by a Medium agent records an inherited CARGO_HOME, so the next sandbox taker is told its dependencies rebuild", (t) => {
+  const { root, remote } = world(t);
+  const m = { ...deps(root, 'aaaa1111', { live: ['aaaa1111'] }), cargoHome: path.join(root, 'cache', 'slots', 'slotA', 'cargo'), medium: '1' };
+  assert.equal(takeSlot(m, { remote }), 'slot1');
+  assert.equal(readSlotState(root).slots[0].cargoHome, '(inherited)');
+  assert.deepEqual(releaseSlot(m), ['slot1']);
+  const s = { ...deps(root, 'bbbb2222', { live: ['bbbb2222'] }), cargoHome: path.join(root, 'cache', 'slots', 'slotA', 'cargo') };
+  assert.equal(takeSlot(s, { remote }), 'slot1');
+  assert.match(s.said.join(''), /built with another CARGO_HOME, so its dependencies rebuild once/);
+});
+
+test("w5616 (review w7454): when no slot on the branch was built with the taker's home, a clean one built with it is taken instead", (t) => {
+  const { root, remote } = world(t);
+  const home = (sb: string) => path.join(root, 'cache', 'slots', sb, 'cargo');
+  const a = { ...at(root, 'aaaa1111', NOW, { live: ['aaaa1111', 'bbbb2222'], max: 2 }), cargoHome: home('slotA') };
+  const b = { ...at(root, 'bbbb2222', NOW + 60_000, { live: ['aaaa1111', 'bbbb2222'], max: 2 }), cargoHome: home('slotB') };
+  assert.equal(takeSlot(a, { branch: 'other', remote }), 'slot1');
+  assert.equal(takeSlot(b, { branch: 'feat', remote }), 'slot2');
+  releaseSlot(a);
+  releaseSlot(b);
+  const c = { ...at(root, 'cccc3333', NOW + 120_000, { live: ['cccc3333'], max: 2 }), cargoHome: home('slotA') };
+  assert.equal(takeSlot(c, { branch: 'feat', remote }), 'slot1', "slot2 is on feat, but slot1 was built with slotA's home");
+  assert.doesNotMatch(c.said.join(''), /another CARGO_HOME/);
 });

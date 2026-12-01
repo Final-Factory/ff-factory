@@ -1356,12 +1356,16 @@ Two costs of this, from review w7445:
   path, so a target built with one sandbox's CARGO_HOME rebuilds every dependency when a worker from another sandbox builds
   in it (w7445 measured it on m5 with cargo 1.94.0: `Dirty itoa v1.0.11: the path to the source changed`). A cold ffu build
   took 221 to 366 s (docs/ffu-sandboxes.md). So `ffu-slot take` records the CARGO_HOME each slot was last built with
-  (`slots.json` `cargoHome`) and offers a free slot first to a taker with the same one, then by branch, then the warmest; a
-  take of a slot built with another prints that its dependencies rebuild once.
+  (`slots.json` `cargoHome`; `(inherited)` for a Medium agent, which keeps the home it was given). Among the slots the usual
+  order picks from (the branch's first, clean before one whose holder's work must be rescued), those built with the taker's
+  home go first. Only when none was is a clean slot built with it taken instead, so the preference never makes a rescue the
+  usual order would not (review w7454: under pin enforce a refused rescue fails the whole take). A take of a slot built
+  with another home, an inherited one included, prints that its dependencies rebuild once.
 - **It isolates less for ffu builds than it seems.** A slot's `ffu-sandboxes/<slot>/target` is still shared by whoever takes
   the slot next, build-script output and rlibs included; that is `ffu-sandboxes`' own route (the table above).
 
-"on" is not held off by a missing cargo (or dotnet) clone (`sharedLockBlockers`): under "on" a sandbox's env names its own
+"on" is not held off by a missing cargo (or dotnet) clone (`sharedLockBlockers`; the tools marked `lateClone` in
+`SLOT_CACHE_TOOLS`, and only a tool with no merge rule may be one, pinned in slotCaches.test.ts): under "on" a sandbox's env names its own
 folder whether or not the clone is made, and a tool with no merge rule loses only a download. Without this, every sandbox
 made before cargo joined `SLOT_CACHE_TOOLS` would hold "on" to warn for the whole daemon run after the deploy, since the
 daemon decides "on" once at its start and clones one sandbox per 10-minute tick.

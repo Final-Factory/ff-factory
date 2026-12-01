@@ -77,6 +77,13 @@ export interface SlotCacheTool {
   env: string;
   /** How new entries go back to the seed; none: the clone is the slot's own (a tool home, not a cache). */
   merge?: MergeRule;
+  /**
+   * w5616 (reviews w7445, w7454): a missing clone of it does not hold "on" off (sharedLockBlockers). Only for a tool with no
+   * merge rule, whose clone is the slot's own: under "on" its env names the slot's folder even before the clone is made
+   * (slotCacheEnv), so its agents start it empty and nothing writes the seed. A tool with a merge rule never has it: until its
+   * clone is made, a missing one holds "on" off (slotCaches.test.ts pins this).
+   */
+  lateClone?: true;
   /** Not on this OS. */
   platforms?: NodeJS.Platform[];
 }
@@ -115,7 +122,7 @@ export const SLOT_CACHE_TOOLS: readonly SlotCacheTool[] = [
     merge: { dirs: [{ top: /^[^.]/, depth: 1, done: ".nupkg.metadata" }] },
   },
   { dir: "upm", env: "UPM_CACHE_ROOT", merge: { files: [/^(?!.*\.lock$)./] } },
-  { dir: "dotnet", env: "DOTNET_CLI_HOME" },
+  { dir: "dotnet", env: "DOTNET_CLI_HOME", lateClone: true },
   {
     dir: "ms-playwright",
     env: "PLAYWRIGHT_BROWSERS_PATH",
@@ -123,7 +130,7 @@ export const SLOT_CACHE_TOOLS: readonly SlotCacheTool[] = [
       dirs: [{ top: /^[^.]/, depth: 0, done: "INSTALLATION_COMPLETE" }],
     },
   },
-  { dir: "cargo", env: "CARGO_HOME" },
+  { dir: "cargo", env: "CARGO_HOME", lateClone: true },
 ];
 
 /** The determinism audit's own folder per slot (FF_DETERMINISM_AUDIT_DIR): made empty, never cloned or merged. */
@@ -746,8 +753,8 @@ export function sharedLockLine(
 /**
  * What keeps "on" from applying: a sandbox with no clones yet (its agents would download everything again), one that lacks
  * some of its caches (its agents would be refused writes to the shared seeds they still use; counted cache by cache, w6284),
- * or no root. w5616 (review w7445): a missing clone of a tool with no merge rule (cargo, dotnet) does not count: under "on"
- * its env already names the slot's own folder (slotCacheEnv), so its agents download into it and nothing is refused, and a
+ * or no root. w5616 (review w7445): a missing clone of a `lateClone` tool (cargo, dotnet; no merge rule) does not count: under
+ * "on" its env already names the slot's own folder (slotCacheEnv), so its agents download into it and nothing is refused, and a
  * tool added to SLOT_CACHE_TOOLS after a sandbox's clones were made would otherwise hold "on" off on every machine for the
  * whole daemon run after the deploy (the daemon decides "on" once, at its start).
  */
@@ -768,7 +775,7 @@ export function sharedLockBlockers(
   const none = ids.filter((s) => !readMarker(slotCacheDir(root, s)));
   const part = ids
     .filter((s) => !none.includes(s))
-    .map((s) => ({ s, miss: missingSlotCaches(root, s, platform).filter((dir) => SLOT_CACHE_TOOLS.find((t) => t.dir === dir)?.merge) }))
+    .map((s) => ({ s, miss: missingSlotCaches(root, s, platform).filter((dir) => !SLOT_CACHE_TOOLS.find((t) => t.dir === dir)?.lateClone) }))
     .filter((x) => x.miss.length > 0);
   return [
     ...linked.map(

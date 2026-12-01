@@ -1273,3 +1273,8 @@ test("w5616 (review w7445): a clone made before cargo joined the list does not h
   assert.equal(held.length, 1);
   assert.match(held[0], /^sandbox slot1 lacks 1 of its \d+ cache clones \(uv;/, "uv merges back: its seed is still in use");
 });
+
+test("w5616 (review w7454): only a tool with no merge rule may be a lateClone, and today those are cargo and dotnet", () => {
+  for (const x of SLOT_CACHE_TOOLS) if (x.lateClone) assert.equal(x.merge, undefined, `${x.dir}: a merged cache's missing clone must hold "on" off`);
+  assert.deepEqual(SLOT_CACHE_TOOLS.filter((x) => x.lateClone).map((x) => x.dir).sort(), ["cargo", "dotnet"]);
+});
