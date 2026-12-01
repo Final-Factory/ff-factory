@@ -47,11 +47,12 @@ test("slotWriteSet: the slot's sandbox, editor temp, cache clones, game data and
     '/w/tmp/ffa-2e0b7acb',
     '/w/tmp/ffa-abc',
     '/w/test-history/slot2',
+    '/w/home/workers/slot2',
   ].map((p) => path.resolve(p)));
   // Folders elsewhere than the root's defaults follow the config.
   assert.deepEqual(
     slotWriteSet({ root, sandbox: 's1', sandboxRoot: '/d/sb', tempDir: '/d/t', gameDataBase: '/g' }),
-    ['/d/sb/s1', '/w/tmp/editor-s1', '/w/cache/slots/s1', '/g/sandboxes/s1', '/w/test-history/s1'].map((p) => path.resolve(p)),
+    ['/d/sb/s1', '/w/tmp/editor-s1', '/w/cache/slots/s1', '/g/sandboxes/s1', '/w/test-history/s1', '/w/home/workers/s1'].map((p) => path.resolve(p)),
   );
   for (const p of slotWriteSet({ root, sandbox: 'slot2', sessions: ['x'] })) assert.ok(p.includes('slot2') || p.endsWith('ffa-x'), p);
 });
@@ -109,6 +110,13 @@ test("slotOwnedTop: a slot's or a session's own entry in a shared folder is skip
   assert.ok(!own('/w/claude', '.claude.json'));
   assert.ok(!own('/w/home', 'ffa-x'), 'only in the temp root');
   assert.ok(!slotOwnedTop({ root: '/w' })('/w/cache', 'uv'), 'shared lock off: the caches close with the per-slot fence');
+});
+
+test("slotOwnedTop: home/workers (each slot's own agent home, w7343) is skipped; the editors' entries in home are not (w5616)", () => {
+  const own = slotOwnedTop({ root: '/w' });
+  assert.ok(own('/w/home', 'workers'));
+  assert.ok(!own('/w/home', '.config') && !own('/w/home', '.unity-mcp') && !own('/w/home', 'slot2'));
+  assert.ok(!own('/w/tmp', 'workers'), 'only in home');
 });
 
 test("slotOwnedTop: each slot's folder in the test-history spool is skipped; a spool file or another name written at its top is not (w5616)", () => {

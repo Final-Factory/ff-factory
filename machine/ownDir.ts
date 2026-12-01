@@ -8,6 +8,10 @@ import { isLink, removeLink } from '../server/fsLink.ts';
  * daemon makes it. Whatever sits at `p` that is not a real folder is taken away first: a link is removed itself (never
  * followed: fsLink.ts removeLink), a file is deleted. A real folder and what is in it stay. May throw (EACCES, a folder
  * that cannot be removed): the caller decides whether that stops it.
+ *
+ * w5616 (review P3-1 on ff-factory #1813): a worker could plant the link again between the remove and the mkdir, and a
+ * recursive mkdir passes for a link to a folder, so `p` is checked once more after it: still not a real folder throws,
+ * and the caller drops the folder's variable.
  */
 export function ensureOwnDir(p: string): void {
   let st: fs.Stats | undefined;
@@ -20,4 +24,5 @@ export function ensureOwnDir(p: string): void {
   if (isLink(p)) removeLink(p);
   else if (st && !st.isDirectory()) fs.rmSync(p, { force: true });
   fs.mkdirSync(p, { recursive: true });
+  if (isLink(p) || !fs.lstatSync(p).isDirectory()) throw new Error(`ensureOwnDir: ${p} is not a real folder after it was made (a link planted again?)`);
 }
