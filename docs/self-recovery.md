@@ -357,11 +357,15 @@ writes `bench_queue.py`, `ci_runner_hook.sh`, `worker-root`, on Windows `python-
 and last `ACTIONS_RUNNER_HOOK_JOB_STARTED` in `.env`, other lines kept. It never rewrites a Windows `.env`'s PATH (the game
 repo's `install_ci_runner_hook.sh` replaces it with the machine's, dropping `cargo\bin`), and installs nothing on Windows
 unless Git Bash is the first `bash.exe` on that PATH (System32's is WSL's, which fails every job, w3484). The listener
-reads `.env` at its next start (on Windows `runnerEnv.ts` restarts an idle one whose `.env` changed, under
-`runnerEnvHeal: "enforce"`); until then the bench pause's own check reads `.env`. `daemon.json` `ciHookInstall`, read at
-each look: `enforce` installs (only while runner ownership is enforced), unset or `warn` logs `ci hook install: would
-install ...`, `off` neither; a runner it will not give a hook is said once with why (`... is not given one: <why>`).
-The bench pause still warns once a ticket about a runner with no hook. `daemon.json` `ciHookRefresh`: unset or `enforce`
+reads `.env` at its next start: on Windows the install tells `runnerEnv.ts` to look at the listeners again, and it
+restarts an idle one that started before `.env` changed, under `runnerEnvHeal: "enforce"`; on macOS and Linux nothing
+restarts it yet, so its jobs are not parked until the runner next starts. The hook files go first, `bench_queue.py` last
+of them, and `.env` last of all; "installed" means the copy is there and `.env` names a job-started hook, so an install
+cut short is done again, and a `.env` that names another hook is left alone. `daemon.json` `ciHookInstall`, read at
+each look: `enforce` installs, unset or `warn` logs `ci hook install: would install ...`, `off` neither; both need runner
+ownership enforced and the refresh not `off` (`ciHookRefresh: "off"` stops the install too). A runner it will not give a
+hook is said once with why (`... is not given one: <why>`). The bench pause still warns once a ticket about a runner
+whose copy is missing or whose `.env` names no hook (it reads the files, not the running listener). `daemon.json` `ciHookRefresh`: unset or `enforce`
 refreshes (the default since w6898; #1611 shipped it warn-only first by lothsahn's lockout rule), `warn` only logs
 `would refresh`, `off` stops it, and any other value is read as `warn`. Enforce writes only while runner ownership is
 enforced (w6853, w6861): under `daemon.json` `runnerOwnership: "warn"` every runner answers as this instance's, and BEAST's

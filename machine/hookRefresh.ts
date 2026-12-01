@@ -25,8 +25,8 @@
 // configured runner inside the worker root: the two files, worker-root, on Windows python-path (<root>/tools/python), and
 // the .env line last. It never rewrites a Windows .env's PATH (the game script replaces it with the machine's, dropping
 // cargo/bin); it installs nothing there unless Git Bash is the first bash on that PATH, since WSL's would fail every job.
-// The listener takes it at its next start (on Windows runnerEnv.ts restarts an idle one whose .env changed, under
-// runnerEnvHeal enforce). worker-root and python-path stay as the installer wrote
+// The listener takes it at its next start (on Windows the install has runnerEnv.ts look again, and it restarts an idle
+// one started before .env changed, under runnerEnvHeal enforce; on macOS and Linux nothing restarts it yet). worker-root and python-path stay as the installer wrote
 // them. Every failure is said once per runner, file and reason, and changes nothing else.
 //
 // Setting ciHookRefresh (daemon.json): unset or "enforce" refreshes, "warn" only logs what it would refresh, "off" stops it;
@@ -51,6 +51,8 @@ export const HOOK_FILES = [
   { name: 'ci_runner_hook.sh', repo: 'scripts/bench/ci_runner_hook.sh' },
 ] as const;
 export const HOOK_DIR = 'bench-hook';
+/** The runner's job-started hook variable in its .env (w7315). */
+export const HOOK_VAR = 'ACTIONS_RUNNER_HOOK_JOB_STARTED';
 /** How often the copies are compared (a hook change lands on master a few times a month at most). */
 export const REFRESH_EVERY_MS = 10 * 60_000;
 
@@ -144,6 +146,8 @@ export interface HookRefreshDeps {
   python?(): string | undefined;
   /** Makes the hook folder (fs.mkdirSync recursive when absent). */
   mkdir?(dir: string): void;
+  /** w7315: told after an install changed a runner's .env, so runner env looks at its listener again (Windows restarts). */
+  envChanged?(root: string): void;
 }
 
 export class HookRefresh {
@@ -199,16 +203,25 @@ export class HookRefresh {
       if (this.d.opsRunner(root) || !this.d.owns(root)) continue;
       const dir = path.join(root, HOOK_DIR);
       let installed: boolean;
+      let named: string | undefined;
       let inside: boolean;
       try {
         installed = this.d.read(path.join(dir, HOOK_FILES[0].name)) !== undefined;
+        named = envFileValues(this.d.read(path.join(root, '.env'))).get(HOOK_VAR);
       } catch (e) {
         this.sayOnce(`${root} read`, (e as Error).message, `ci hook refresh: runner ${root}'s hook could not be read: ${(e as Error).message} (w6847)`);
         continue;
       }
-      if (!installed) {
+      // w7315: installed means the copy is there AND .env names a job-started hook; a copy with no .env line (an install
+      // cut short, or a .env rewritten since) is installed again (and still refreshed as before), and a .env naming
+      // another hook is someone else's
+      if (named === undefined || named.trim() === '') {
         const f = this.install(root, src);
         if (f) done.push(f);
+        if (!installed) continue;
+      } else if (!installed) {
+        if (this.d.installMode && this.d.installMode() !== 'off')
+          this.sayOnce(`${root} install`, `other ${named}`, `ci hook install: runner ${root}'s .env already names a job-started hook (${named}) but ${HOOK_DIR}/${HOOK_FILES[0].name} is missing: left alone (w7315)`);
         continue;
       }
       inside = insideRoot(dir, this.d.root);
@@ -272,6 +285,9 @@ export class HookRefresh {
       if (this.d.read(p.join(r, '.runner')) === undefined) return no('no .runner (not a configured runner)');
       if (!insideRoot(root, this.d.root)) return no(`it is outside this install's worker root ${this.d.root ?? '(none)'}: left to the installer or an ops job`);
       if (HOOK_FILES.some((f) => src[f.name] === undefined)) return no("the game repo's hook files are not all on origin/master");
+      // an existing bench-hook that resolves out of the root (a link) is not written through, as the refresh does not
+      if ((this.d.exists ?? fs.existsSync)(dir) && !insideRoot(dir, this.d.root)) return no(`its ${HOOK_DIR} folder resolves outside this install's worker root ${this.d.root ?? '(none)'}`);
+      if (!this.d.ownershipEnforced()) return no('runner ownership is warn-only here (daemon.json runnerOwnership, w6853): left until it is enforced');
       const envText = this.d.read(envFile);
       const workerRoot = win ? this.d.root!.replace(/\//g, '\\') : this.d.root!;
       const files: [string, string, boolean][] = HOOK_FILES.map((f) => [p.join(dir, f.name), wantText(f.name, src[f.name].text), f.name.endsWith('.sh')]);
@@ -286,21 +302,22 @@ export class HookRefresh {
         if (!py) return no("this install's python (<root>\\tools\\python\\python.exe) is not there");
         files.push([p.join(dir, 'python-path'), `${py}\n`, false]);
       }
-      const hookVar = ['ACTIONS_RUNNER_HOOK_JOB_STARTED', p.join(dir, 'ci_runner_hook.sh')] as [string, string];
+      const hookVar = [HOOK_VAR, p.join(dir, 'ci_runner_hook.sh')] as [string, string];
       const plat = win ? 'win32' : 'darwin';
       const what = `${HOOK_DIR}/ (${files.map(([f]) => p.basename(f)).join(', ')}) and ${hookVar[0]}=${hookVar[1]} in .env`;
       if (mode === 'warn') {
         this.sayOnce(key, 'warn', `ci hook install: would install runner ${root}'s ci-park hook: ${what} (w7315, warn-only: daemon.json ciHookInstall)`);
         return envFile;
       }
-      if (!this.d.ownershipEnforced()) return no('runner ownership is warn-only here (daemon.json runnerOwnership, w6853): left until it is enforced');
       if (this.d.mkdir) this.d.mkdir(dir);
       else fs.mkdirSync(dir, { recursive: true });
-      // the hook files first, .env last: the runner is never pointed at a hook that is not all there
-      for (const [f, text, exec] of files) this.d.write(f, text, exec);
+      // the hook files first (bench_queue.py, which the refresh reads as "there", last of them), .env last of all: the
+      // runner is never pointed at a hook that is not all there, and a cut-short install is retried (no .env line)
+      for (const [f, text, exec] of [...files.slice(1), files[0]]) this.d.write(f, text, exec);
       this.d.write(envFile, withEnv(envText, [hookVar], plat), false);
       this.said.delete(key);
-      this.d.log(`ci hook install: runner ${root}'s ci-park hook installed: ${what}; its listener reads .env at its next start${win ? ' (runner env restarts an idle one once under daemon.json runnerEnvHeal enforce)' : ''} (w7315)`);
+      this.d.envChanged?.(root);
+      this.d.log(`ci hook install: runner ${root}'s ci-park hook installed: ${what}; its listener reads .env at its next start${win ? ' (runner env restarts it once idle under daemon.json runnerEnvHeal enforce)' : ' (nothing restarts it here yet: until then its jobs are not parked)'} (w7315)`);
       return envFile;
     } catch (e) {
       return no(`the install failed: ${(e as Error).message}`);

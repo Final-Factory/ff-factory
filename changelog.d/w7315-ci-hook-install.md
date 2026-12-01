@@ -7,8 +7,10 @@
   `ci_runner_hook.sh` (no CRs), `worker-root`, on Windows `python-path` (`<root>\tools\python\python.exe`), then
   `ACTIONS_RUNNER_HOOK_JOB_STARTED` in `.env`, written last. Unlike the game script it never rewrites a Windows `.env`'s
   PATH (the script replaces it with the machine's, dropping `cargo\bin`), and on Windows it installs nothing unless Git
-  Bash is the first `bash.exe` on that PATH (WSL's would fail every job, w3484). The listener reads `.env` at its next
-  start; on Windows `runnerEnv.ts` restarts an idle one whose `.env` changed under `runnerEnvHeal: "enforce"`.
+  Bash is the first `bash.exe` on that PATH (WSL's would fail every job, w3484). An install cut short (a copy, no `.env`
+  line) is done again; a `.env` naming another hook is left alone; the bench pause now counts a hook only when `.env`
+  names it. The listener reads `.env` at its next start: on Windows the install has `runnerEnv.ts` look again, and it
+  restarts an idle one under `runnerEnvHeal: "enforce"`; on macOS and Linux nothing restarts it yet.
   `daemon.json` `ciHookInstall` (read at each look): `warn` (default: logs `ci hook install: would install` only),
   `enforce`, `off`; enforce becomes the default in its own change once the warn lines read right. Tests:
   `w7315HookInstall.test.ts`.

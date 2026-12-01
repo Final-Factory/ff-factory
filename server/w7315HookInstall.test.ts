@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { RunnerCensus } from '../machine/benchRunners.ts';
+import { readActiveHook, type RunnerCensus } from '../machine/benchRunners.ts';
 import { HOOK_DIR, HookRefresh, firstOnPath, gitBlobId, hookInstallMode, readText, wantText, writeTextAtomic, type HookRefreshDeps, type HookSource } from '../machine/hookRefresh.ts';
 import { tmpDir } from './testTmp.ts';
 
@@ -184,4 +184,61 @@ test('w7315: firstOnPath reads a Windows PATH in order, quotes and blanks includ
   assert.equal(firstOnPath(';"C:\\Git\\bin";C:\\Windows\\System32', 'bash.exe', has), 'C:\\Git\\bin\\bash.exe');
   assert.equal(firstOnPath('C:\\Windows\\System32;C:\\Git\\bin', 'bash.exe', has), 'C:\\Windows\\System32\\bash.exe');
   assert.equal(firstOnPath('', 'bash.exe', has), undefined);
+});
+
+test('w7315 review: an install cut short (copy there, no .env line) is installed again; a .env naming another hook is left alone', async () => {
+  const base = tmpDir('hookinstall');
+  const cut = runner(base, 'cut');
+  fs.mkdirSync(path.join(cut, HOOK_DIR));
+  fs.writeFileSync(path.join(cut, HOOK_DIR, 'bench_queue.py'), PY);
+  const changed: string[] = [];
+  const d = deps([cut], { envChanged: (root) => changed.push(root) });
+  assert.equal((await new HookRefresh(d).tick()).length, 1);
+  assert.match(fs.readFileSync(path.join(cut, '.env'), 'utf8'), /^ACTIONS_RUNNER_HOOK_JOB_STARTED=.*ci_runner_hook\.sh$/m);
+  assert.ok(fs.existsSync(path.join(cut, HOOK_DIR, 'worker-root')));
+  assert.deepEqual(changed, [cut], 'runner env is told to look at the listener again');
+
+  const env = 'PATH=/usr/bin\nACTIONS_RUNNER_HOOK_JOB_STARTED=/opt/their-hook.sh\n';
+  const other = runner(base, 'other', env);
+  const o = deps([other]);
+  assert.deepEqual(await new HookRefresh(o).tick(), []);
+  assert.equal(fs.readFileSync(path.join(other, '.env'), 'utf8'), env);
+  assert.ok(!fs.existsSync(path.join(other, HOOK_DIR)));
+  assert.match(o.lines[0], /already names a job-started hook \(\/opt\/their-hook\.sh\).*left alone/);
+});
+
+test('w7315 review: warn says nothing would install while ownership is warn-only; a bench-hook folder linked out of the root is refused', async () => {
+  const base = tmpDir('hookinstall');
+  const r = runner(base, 'r');
+  const w = deps([r], { installMode: () => 'warn', ownershipEnforced: () => false });
+  await new HookRefresh(w).tick();
+  assert.equal(w.lines.length, 1);
+  assert.doesNotMatch(w.lines[0], /would install/);
+  assert.match(w.lines[0], /ownership is warn-only/);
+  if (process.platform === 'win32') return; // a directory symlink needs privileges there
+  const away = tmpDir('hookinstall-away');
+  fs.symlinkSync(away, path.join(r, HOOK_DIR));
+  const l = deps([r]);
+  assert.deepEqual(await new HookRefresh(l).tick(), []);
+  assert.deepEqual(fs.readdirSync(away), []);
+  assert.match(l.lines[0], /bench-hook folder resolves outside/);
+});
+
+test('w7315 review: Windows writes bench_queue.py last of the hook files and keeps a CRLF .env CRLF', async () => {
+  const crlf = LOTH_ENV.replace(/\n/g, '\r\n');
+  const { d, files, r, order } = winDeps(crlf);
+  assert.equal((await new HookRefresh(d).tick()).length, 1, d.lines.join('\n'));
+  assert.deepEqual(order.slice(-2), [`${r}\\bench-hook\\bench_queue.py`, `${r}\\.env`]);
+  assert.equal(files.get(`${r}\\.env`), `${crlf}ACTIONS_RUNNER_HOOK_JOB_STARTED=${r}\\bench-hook\\ci_runner_hook.sh\r\n`);
+});
+
+test('w7315 review: the bench pause counts a hook only when .env names it', () => {
+  const base = tmpDir('hookinstall');
+  const r = runner(base, 'r');
+  assert.equal(readActiveHook(r), undefined);
+  fs.mkdirSync(path.join(r, HOOK_DIR));
+  fs.writeFileSync(path.join(r, HOOK_DIR, 'bench_queue.py'), PY);
+  assert.equal(readActiveHook(r), undefined, 'a copy with no .env line parks nothing');
+  fs.appendFileSync(path.join(r, '.env'), 'ACTIONS_RUNNER_HOOK_JOB_STARTED=/x/ci_runner_hook.sh\n');
+  assert.equal(readActiveHook(r), PY);
 });
