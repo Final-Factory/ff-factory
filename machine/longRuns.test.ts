@@ -322,10 +322,12 @@ test('liveRuns forgets the records of runs that ended', () => {
   const w = world();
   fs.mkdirSync(w.d.dir, { recursive: true });
   fs.writeFileSync(path.join(w.d.dir, 'a.json'), JSON.stringify({ id: 'a', pid: 1, sandbox: 'sb1' }));
-  fs.writeFileSync(path.join(w.d.dir, 'b.json'), JSON.stringify({ id: 'b', pid: 2, sandbox: 'sb1' }));
+  fs.writeFileSync(path.join(w.d.dir, 'b.json'), JSON.stringify({ id: 'b', pid: 2, sandbox: 'sb1', startedAt: new Date().toISOString() }));
+  fs.writeFileSync(path.join(w.d.dir, 'c.json'), JSON.stringify({ id: 'c', pid: 2, sandbox: 'sb1' })); // no readable start (review w7430 minor 2)
   const live = liveRuns({ dir: w.d.dir, alive: (pid) => pid === 2 });
   assert.deepEqual(live.map((r) => r.id), ['b']);
   assert.equal(fs.existsSync(path.join(w.d.dir, 'a.json')), false);
+  assert.equal(fs.existsSync(path.join(w.d.dir, 'c.json')), false);
 });
 
 test('adoptSurvivors: a run an earlier daemon started is named at start, watched, and its end logged once (w6367)', async () => {

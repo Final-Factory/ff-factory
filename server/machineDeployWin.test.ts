@@ -114,6 +114,7 @@ test('windows (real PowerShell): the stop walks to real children only; a process
     // review w7429: the mark elsewhere is no keeper. A git grep under the daemon goes with it; outside the daemon's tree,
     // -Agents takes neither a node with the mark in a later argument nor one whose mark is in other case
     { ProcessId: 786, ParentProcessId: 748, Name: 'git.exe', CommandLine: `git.exe grep ${KEEPER_MARK}`, At: 1791655213 },
+    { ProcessId: 794, ParentProcessId: 600, Name: 'node.exe', CommandLine: `node.exe C:\\t\\x.js C:\\a\\node.exe -e "/*${KEEPER_MARK}*/x"`, At: 1791655213 }, // review w7430 minor 1
     { ProcessId: 790, ParentProcessId: 600, Name: 'node.exe', CommandLine: `node.exe -e "1" "/*${KEEPER_MARK}*/"`, At: 1791655213 },
     { ProcessId: 792, ParentProcessId: 600, Name: 'NODE.EXE', CommandLine: `C:\\x\\NODE.EXE -e "/*${KEEPER_MARK.toUpperCase()}*/"`, At: 1791655213 },
     { ProcessId: 772, ParentProcessId: 748, Name: 'Unity.exe', CommandLine: 'Unity.exe -projectPath D:\\FF', At: 1791655212 },

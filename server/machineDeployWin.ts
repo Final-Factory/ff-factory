@@ -189,7 +189,7 @@ function Invoke-Native([string]$Exe, [string[]]$Argv) {
  * machine/longRuns.ts startKeeperReal starts it. Not the mark anywhere in a command line: a git grep or an editor that
  * names it is neither spared by an update nor, with -Agents, killed with its tree.
  */
-export const KEEPER_RX = String.raw`^"?[^"]*\\node(-[0-9]+-[0-9]+(-[0-9]+)?)?\.exe"? -e "/\*${KEEPER_MARK}\*/`;
+export const KEEPER_RX = String.raw`^("[^"]*\\node(-[0-9]+-[0-9]+(-[0-9]+)?)?\.exe"|[^" ]*\\node(-[0-9]+-[0-9]+(-[0-9]+)?)?\.exe) -e "/\*${KEEPER_MARK}\*/`;
 
 export const KILL_SET = `
 function Get-FFKillSet($all, $marks, $hosts, [bool]$Agents, [string]$KeeperRx = '') {

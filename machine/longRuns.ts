@@ -355,7 +355,10 @@ const LIMIT_SLACK_MS = 3600_000;
  * A record past its run's limit and an hour more: its keeper ended the run at the limit, so a live pid now is one Windows
  * reused within the same boot (review w7429 finding 3), and the record goes.
  */
-export const pastLimit = (r: Pick<LongRun, 'startedAt'>, now = Date.now()): boolean => now > Date.parse(r.startedAt) + MAX_RUN_S * 1000 + LIMIT_SLACK_MS;
+export const pastLimit = (r: Pick<LongRun, 'startedAt'>, now = Date.now()): boolean => {
+  const t = Date.parse(r.startedAt);
+  return !Number.isFinite(t) || now > t + MAX_RUN_S * 1000 + LIMIT_SLACK_MS; // no readable start: never live (review w7430 minor 2)
+};
 
 /** The runs this daemon started that are still alive, from their records. */
 export function liveRuns(d: Pick<LongRunsDeps, 'dir' | 'alive'>, boot = bootFor(d.alive ?? pidAlive), now = Date.now()): LongRun[] {
