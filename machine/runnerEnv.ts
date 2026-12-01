@@ -239,6 +239,11 @@ export class RunnerEnv {
     this.d = d;
   }
 
+  /** w7315: another stage changed a runner's .env (the ci-park hook install): every listener is asked again. */
+  recheck(): void {
+    this.ok.clear();
+  }
+
   async tick(): Promise<void> {
     if (this.ticking) return;
     this.ticking = true;
