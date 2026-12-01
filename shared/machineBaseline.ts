@@ -50,6 +50,7 @@ export const FEATURE_KEYS = [
   'ciHookRestart',
   'licenseClientHeal',
   'runnerEnvHeal',
+  'workerSsh',
   'runnerPlace',
   'runnerStart',
   'pathFence',
