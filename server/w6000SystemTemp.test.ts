@@ -156,6 +156,7 @@ const CENSUS: Record<string, [number, string]> = {
   'machine/unitySlots.ts': [1, 'unity-slot run --detach\'s log: the caller\'s TMPDIR or TEMP first (a worker\'s ffa-<session>), os.tmpdir() only as the last fallback'],
   'machine/writeLock.ts': [1, 'Linux write lock: /tmp create-only for Unity\'s fixed sockets (w5561), a fence rule, not a writer'],
   'server/agentTools.ts': [1, 'mkdtemp in <root>/tools-medium (inside the root)'],
+  'server/claudeHome.ts': [1, 'mkdtemp in <root>/tools-medium/slot-plugins (inside the root; w7408 slot plugins staged where no worker writes)'],
   'server/cleanup.ts': [4, 'reads: the clean-up\'s rules for the system temp (as before, systemTempDir()) and the daemon\'s own; comments; writer: sessionTempEnv\'s last resort when an agent\'s ffa- folder cannot be made (systemTempEnv: the pre-w6000 behaviour, since the daemon-only tmp-daemon is closed to a fenced agent; agentTempEnv tries the shared root first and warns)'],
   'machine/sandboxes.ts': [2, 'writer: a sandbox editor on macOS or Linux while editorTmpdir is off, or whose own TMPDIR cannot be made (editorSystemTempEnv): the system temp it had before w6000, since editorTmpdir alone decides an editor\'s temp (w5833)'],
   'machine/timedRunner.ts': [1, 'writer: the timed-run player (systemTempEnv), as before w6000: a Low player on Windows and the fenced player elsewhere cannot write the daemon-only tmp-daemon; its saves and logs go to its own folders'],

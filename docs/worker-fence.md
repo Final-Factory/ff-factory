@@ -1367,11 +1367,14 @@ should eventually be on for all workers"): the rollout ends with `on` for every 
 - **A link is never followed.** The daemon, the agent host and the tools publish run outside every fence, so a slot home
   (or `ff-slots`) whose real path is not its own place (`slotHomeInPlace`: a link a worker made) is left as it is, logged,
   never written or filled, and that slot's agents start in the shared home.
-- **Plugins.** The agent tools publish (`worker.ts tools`, `publishAgentTools` `slots`) runs `registerAgents.sh` into each
-  slot home from the same clone, after the shared and Medium folders: about 25 MB a slot (measured on biscuit: ff-agents
-  8.4 MB, the marketplace 13 MB, the directory cache 2.8 MB). Each home gets its own install, not a link to the shared
-  `plugins`, because Claude Code writes there at run time (`known_marketplaces.json`, the directory cache), which a
-  read-only link would refuse once enforced. A slot that fails is a WARNING, not a failed publish.
+- **Plugins.** The agent tools publish (`worker.ts tools`, `publishAgentTools` `slots`) fills each slot home after the shared
+  and Medium folders: about 25 MB a slot (measured on biscuit: ff-agents 8.4 MB, the marketplace 13 MB, the directory cache
+  2.8 MB). Each home gets its own copy, not a link to the shared `plugins`, because Claude Code writes there at run time
+  (`known_marketplaces.json`, the directory cache), which a read-only link would refuse once enforced. A slot that fails is
+  a WARNING, not a failed publish. Until w7408 it ran `registerAgents.sh` with the slot home as `CLAUDE_CONFIG_DIR`: minutes
+  of `claude plugin install` outside every fence, into a folder the worker could swap for a link to the person's own
+  `~/.claude` after the one in-place check (review w7400). Since w7408 it seeds the slot from the Medium folder it has just
+  installed, the same way as below, and never runs an install in a slot home.
 - **Seeded at once (w7392).** A light folder (`agentN`, `machine/lightFolders.ts`, w5924) is made when a request needs one, so its
   home is made at its first launch, after the last publish: BEAST's `agent1` home was made at 08:29Z with no plugins and
   its agent started in the shared home (w7385). So `ensureSlotHome` (warn or on) seeds a home that is not ready
@@ -1380,11 +1383,18 @@ should eventually be on for all workers"): the rollout ends with `on` for every 
   cache folders `installed_plugins.json` names and the marketplace checkout `known_marketplaces.json` names, moves their
   paths into the slot's `plugins`, and turns those plugins on in the slot's `settings.json` (`enabledPlugins` and the
   marketplace's `extraKnownMarketplaces` entry, as `claude plugin install` does; without them they load disabled, measured
-  with `claude plugin list`). It is built beside `plugins` and renamed in; what stood there goes to
-  `plugins.replaced-<time>`. About 21 MB and 0.6 s on LothDesktop (measured). Nothing is seeded when the Medium folder is
+  with `claude plugin list`). w7408: it is built in `tools-medium/slot-plugins/<slot>-XXXXXX` (no worker can write
+  `tools-medium`, so nothing can be swapped under the copy; on an elevated Windows publish it is given to the daemon's user
+  there, then labelled Low bottom-up by `labelTreeSync`) and renamed in by the child held in the home (review w7400). What
+  stood at `plugins` is renamed out (a rename never follows a link at its last name; a link is taken away) and kept as the
+  one backup `tools-medium/slot-plugins/<slot>.replaced` (labelled Medium top-down first on Windows, junctions in it taken
+  away; one holding a name ending in a dot or a space is removed instead), so the slot home holds no build or backup folder.
+  The backup is a record, not a way back: those plugins were replaced because they were not on master's, so put back, the
+  slot would still not read ready (review w7436). The way back is to delete the slot's `plugins`: its agents start in the
+  shared home, and the next publish (or the slot's next launch) seeds it again. A seed that fails after it renamed the old
+  plugins out never says "not seeded" for a slot that was seeded, and always removes its stage folder. About 21 MB and 0.6 s on LothDesktop (measured). Nothing is seeded when the Medium folder is
   not on the shared home's versions, or names a path outside its `plugins`: the home then waits for the publish, and its
-  agent starts in the shared home, as before. On Windows the copies are new files in the slot home and inherit its Low
-  label (measured with icacls). Every later publish refreshes a seeded home like any other (`slotHomesIn`).
+  agent starts in the shared home, as before. Every later publish refreshes a seeded home like any other (`slotHomesIn`).
 - **Never through a worker's link (review w7394).** The worker can write its slot home, and the seed, carrySettings and the
   publish run outside every fence. So a slot's `settings.json` is read only when it is a plain file with one name
   (`readOwnJson`: opened with O_NOFOLLOW and non-blocking on macOS and Linux, checked on the open file); a link, a second
