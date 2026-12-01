@@ -10289,7 +10289,7 @@ ${w.repo ?? ''}
           report: z.enum(REPORT_KINDS).optional().describe('w5223: only when your person asked for a report or a design to review, or a cost estimate; never for a question or an investigation. Its worker files it (file_report); its DONE waits for one.'),
           spend_read: z.literal(true).optional().describe('A spend analysis: its workers may use spend_export.'),
           words: OWN_WORDS,
-          override_decline: z.string().max(500).optional().describe("Only after request_work held a filing as something your person declined before (w7316): their own words in this turn that ask for it anyway, quoted."),
+          override_decline: z.string().max(500).optional().describe("After a w7316 hold: your person's words asking for it."),
           ledger_read: z.literal(true).optional().describe('A ledger task (e.g. "list the finished requests"): its workers may list and read every open and stalled request with read_work, not only theirs and the ones they name. Only when the task is about the ledger itself.'),
           repo: z.string().max(120).optional().describe('The repository the work is in, "owner/name" ("Final-Factory/ff-factory", "Final-Factory/ffbox", "Final-Factory/final-factory-agents", "Final-Factory/FinalFactory" for the game). Set it whenever the brief names one: work on any repository that is not the game repo itself needs only an agent slot, no Unity editor and no free game sandbox (w1098), so it is placed on any computer with a free agent slot. Left out, FF Factory guesses once from the title and brief and logs the guess.'),
           needs: z.enum(['game', 'agent']).optional().describe('What the work needs of a computer when repo does not say: "game" (a game sandbox with an editor: the game repo, playing, builds) or "agent" (only an agent slot: FF Factory, FFBox, the plugin, any non-Unity repo). Decides where it may run and what counts as capacity for it (w1098).'),
@@ -10478,9 +10478,9 @@ ${w.repo ?? ''}
       ),
       tool(
         'record_decline',
-        `Record that your person decided against an idea or a follow-up (w7316), so request_work holds a later filing of it with their words: when they say so in chat ("don't file that", "we decided not to do X"), or answer an ask_person with it, and nothing else recorded it (a file_follow_ups drop, an update_work cancel with a note and a declined intake request record one by themselves). The request it came from may be closed. With no arguments: lists your person's declines.`,
+        `Record that your person decided against an idea (w7316), said in chat or an ask_person answer ("don't file that"), so request_work holds a later filing of it with their words. Drops, cancels and declined intakes with a note record one by themselves. Its request may be closed. No arguments: lists them.`,
         {
-          what: z.string().max(300).optional().describe('The declined idea as a request title would say it ("Move one big flying station\'s buildings in parallel"): the match is on its words.'),
+          what: z.string().max(300).optional().describe('The idea as a request title would say it: the match is on its words.'),
           request: z.string().max(16).optional().describe('The request it came from ("w6780"), open or closed.'),
           words: z.string().max(500).optional().describe("Your person's own words declining it, quoted from their message."),
         },
