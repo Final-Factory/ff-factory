@@ -82,7 +82,7 @@ import { fencedLoginFiles, legacyProjectsDirs, loginClaudeEnv, moveClaudeHome, s
 import { FileTail, defaultEventsFile } from '../server/maxEvents.ts';
 import { OutsideWatch, outsideWatchFile, readOutsideWatch } from './outsideWatch.ts';
 import { copyTree, removeTree, run } from '../server/proc.ts';
-import { agentClaude, helperReadInFlight, pinnedClaude, probeBaseline } from './baseline.ts';
+import { agentClaude, helperReadInFlight, pinnedClaude, pinnedClaudePathDir, probeBaseline } from './baseline.ts';
 import { agentPythonLookup, pinnedAgentPython } from '../server/agentPython.ts';
 import { DAEMON_PYTHON } from '../server/daemonPythonPin.ts';
 import { machineConfigRecheckDelay, machineConfigTrust, readMachineConfigReport, writeMachineConfigPortal } from './machineConfig.ts';
@@ -4048,7 +4048,10 @@ export class Daemon {
     else if (this.cfg.root) env.FF_PINNED_RUST_WHY = this.pinnedRustWhy;
     // w7004: on Mac and Linux, the installer's pinned node's bin (pinnedNodeDecision), so `node` and `npm` are 24.22.1 there too.
     const posixNode = this.pinnedNodeDecision();
-    const first = [this.slotBin, agentNodePathDir(this.cfg.root) ?? (posixNode && path.dirname(posixNode)), uvDir, ghExe && path.dirname(ghExe), this.agentPythonDir(), rustBin].filter((d): d is string => !!d);
+    // w7462: and the pinned claude's folder (pinnedClaudeDir), so a plain `claude` in their shells (plugin scripts, `claude
+    // -p`) is the one they run, not the profile's self-updating copy that PATH's npm or ~/.local/bin folder holds. With none,
+    // or a folder that holds anything else, PATH stays as it was and the daemon's log says why (warn-only: nothing removed).
+    const first = [this.slotBin, agentNodePathDir(this.cfg.root) ?? (posixNode && path.dirname(posixNode)), uvDir, ghExe && path.dirname(ghExe), this.agentPythonDir(), rustBin, this.pinnedClaudeDir()].filter((d): d is string => !!d);
     if (first.length) {
       // Windows keeps it as "Path": the same key, or the agent would get two.
       const key = Object.keys(process.env).find((k) => k.toUpperCase() === 'PATH') ?? 'PATH';
@@ -5143,6 +5146,22 @@ export class Daemon {
       log(found ? `claude: agents run the pinned claude ${pin} at ${found} (w7004)` : off ? `claude: daemon.json pinnedClaude is off; agents run ${other}` : `claude: the pinned claude ${pin} is not there (${why}); agents run ${other}`);
     }
     return this.pinnedClaudeMemo ?? this.cfg.claude;
+  }
+  private pinnedClaudeDirMemo?: string | null;
+  /**
+   * w7462: the folder put on the agents' PATH for the pinned claude (baseline.ts pinnedClaudePathDir), decided once with
+   * agentClaude and logged. Only the pinned one: daemon.json `pinnedClaude` 'off', a missing pin or a folder holding more
+   * than claude leaves PATH as it was.
+   */
+  private pinnedClaudeDir(): string | undefined {
+    if (this.pinnedClaudeDirMemo === undefined) {
+      this.agentClaude();
+      let why = this.cfg.pinnedClaude === 'off' ? "daemon.json pinnedClaude is 'off'" : 'not found';
+      const dir = this.cfg.pinnedClaude === 'off' ? undefined : pinnedClaudePathDir(this.pinnedClaudeMemo ?? undefined, process.platform, { why: (w) => (why = w) });
+      this.pinnedClaudeDirMemo = dir ?? null;
+      log(dir ? `claude: a plain \`claude\` in agents' shells is the pinned one, ${dir} ahead of the profile's on their PATH (w7462)` : `claude: agents' PATH left as it was for claude: ${why} (w7462)`);
+    }
+    return this.pinnedClaudeDirMemo ?? undefined;
   }
   /**
    * w7004 step 4: the gh this daemon process and its agents run, decided once (sharedCaches.ts pinnedGh) and logged: the

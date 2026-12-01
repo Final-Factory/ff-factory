@@ -75,6 +75,51 @@ export function pinnedClaude(
   return undefined;
 }
 
+/** The files an Agent SDK binary package holds beside its claude (its package.json `files`, and npm's own), none a command. */
+const CLAUDE_PACKAGE_FILES = new Set(['package.json', 'readme.md', 'license.md', 'license']);
+
+/**
+ * w7462: the folder to put on the agents' PATH front (ahead of the profile's folders) so a plain `claude` in their shells (plugin scripts, `claude -p`) is
+ * the pinned one, not the profile's self-updating copy (npm's or ~/.local/bin's). Only a folder that holds the pinned
+ * claude and nothing a shell would run instead of another tool: its package's metadata (README.md, LICENSE.md,
+ * package.json) is allowed, anything else leaves PATH as it was and `why` says what was there. Undefined, with `why`, when
+ * there is no pinned claude or its folder cannot be read. Never throws.
+ */
+export function pinnedClaudePathDir(
+  exe: string | undefined,
+  platform: NodeJS.Platform = process.platform,
+  d: { readdir?: (dir: string) => string[]; why?: (why: string) => void } = {},
+): string | undefined {
+  if (!exe) {
+    d.why?.('no pinned claude');
+    return undefined;
+  }
+  const p = platform === 'win32' ? path.win32 : path.posix;
+  if (!p.isAbsolute(exe)) {
+    d.why?.(`the pinned claude ${exe} is not an absolute path`);
+    return undefined;
+  }
+  const dir = p.dirname(exe);
+  let names: string[];
+  try {
+    names = (d.readdir ?? ((x: string) => fs.readdirSync(x)))(dir);
+  } catch (e) {
+    d.why?.(`cannot read ${dir}: ${(e as Error).message}`);
+    return undefined;
+  }
+  const own = p.basename(exe).toLowerCase();
+  if (!names.some((n) => n.toLowerCase() === own)) {
+    d.why?.(`no ${p.basename(exe)} in ${dir}`);
+    return undefined;
+  }
+  const others = names.filter((n) => n.toLowerCase() !== own && !CLAUDE_PACKAGE_FILES.has(n.toLowerCase()));
+  if (others.length) {
+    d.why?.(`${dir} also holds ${others.join(', ')}, which would shadow the agents' own`);
+    return undefined;
+  }
+  return dir;
+}
+
 /** A Linux whose C library is musl, not glibc: Node's own report names no glibc runtime there (the SDK's test too). */
 export function isMusl(): boolean {
   if (process.platform !== 'linux') return false;

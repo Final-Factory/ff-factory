@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { isMusl, pinnedClaude } from './baseline.ts';
+import { isMusl, pinnedClaude, pinnedClaudePathDir } from './baseline.ts';
 import { updateLocalPlugin } from './evidenceGate.ts';
 import { REGISTER_ENV, claudeFirstPath } from '../server/agentTools.ts';
 import { pluginClaude } from './prFlow.ts';
@@ -97,4 +97,31 @@ test('w7004 step 7: worker.ts tools publishes the plugins with the claude the da
   const posixHome: NodeJS.ProcessEnv = { Path: 'C:\\Windows', HOME: '/c/Users/u' };
   claudeFirstPath(posixHome, 'F:\\pin\\claude.exe', 'C:\\Users\\u', 'win32');
   assert.equal(posixHome.Path, 'F:\\pin;C:\\Users\\u\\.local\\bin;C:\\Windows', 'a HOME with no drive letter on Windows: the profile folder');
+});
+
+test('w7462: the agents\' PATH gets the pinned claude\'s folder only when it holds claude and its package\'s metadata, else why', () => {
+  const win = 'F:\\ffw\\daemon\\app\\node_modules\\@anthropic-ai\\claude-agent-sdk-win32-x64';
+  const whys: string[] = [];
+  const why = (w: string) => void whys.push(w);
+  // As npm places the win32 package (measured on LothDesktop, 0.3.323): claude.exe, LICENSE.md, README.md, package.json.
+  const pkg = ['claude.exe', 'LICENSE.md', 'README.md', 'package.json'];
+  assert.equal(pinnedClaudePathDir(`${win}\\claude.exe`, 'win32', { readdir: () => pkg }), win);
+  assert.equal(pinnedClaudePathDir('/ffw/daemon/app/node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/claude', 'linux', { readdir: () => ['claude', 'LICENSE.md', 'README.md', 'package.json'] }), '/ffw/daemon/app/node_modules/@anthropic-ai/claude-agent-sdk-linux-x64');
+  assert.equal(pinnedClaudePathDir(`${win}\\claude.exe`, 'win32', { readdir: () => ['CLAUDE.EXE'] }), win, 'Windows names in any case');
+  // Anything else there would shadow a tool: left off, and why.
+  assert.equal(pinnedClaudePathDir(`${win}\\claude.exe`, 'win32', { readdir: () => [...pkg, 'node.exe', 'rg.exe'], why }), undefined);
+  assert.equal(pinnedClaudePathDir(undefined, 'win32', { why }), undefined);
+  assert.equal(pinnedClaudePathDir('claude', 'linux', { why }), undefined);
+  assert.equal(pinnedClaudePathDir('/pin/claude', 'linux', { readdir: () => { throw new Error('ENOENT'); }, why }), undefined);
+  assert.equal(pinnedClaudePathDir('/pin/claude', 'linux', { readdir: () => ['package.json'], why }), undefined);
+  assert.deepEqual(whys, [
+    `${win} also holds node.exe, rg.exe, which would shadow the agents' own`,
+    'no pinned claude',
+    'the pinned claude claude is not an absolute path',
+    'cannot read /pin: ENOENT',
+    'no claude in /pin',
+  ]);
+  // The real one, where this checkout has it: the folder npm ci placed passes, so the daemon puts it on PATH.
+  const own = pinnedClaude();
+  if (own) assert.equal(pinnedClaudePathDir(own), path.dirname(own), fs.readdirSync(path.dirname(own)).join(', '));
 });
