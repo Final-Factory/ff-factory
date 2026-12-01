@@ -159,7 +159,7 @@ export function checkMainCloneShell(cmd: string, grant: MainCloneGrant, spelling
   const nameCount = (s: string) => (flatten(s).match(names) ?? []).length;
   const refuse = (why: string) =>
     `Refused in the main clone ${grant.path}: ${why}. Your request (${(grant.requests ?? []).join(', ') || 'granted'}) allows only: ${ALLOWED_SUMMARY}. ` +
-    'Deleting, resetting, cleaning, forcing, pushing and writing files there stay refused; hand any other step to your orchestrator for the ops worker or ssh.';
+    'Deleting, resetting, cleaning, forcing, pushing and writing files there stay refused; hand any other step to your orchestrator for the ops worker.';
   // The path a word names with its case kept, or undefined when it is not absolute (a relative path says nothing).
   const resolved = (t: string) => {
     let x = t.replace(/\\/g, '/');

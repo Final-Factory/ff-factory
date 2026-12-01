@@ -132,6 +132,9 @@ test('w5554: the worker caps mode goes through to the installer update as named;
   // w7013: the runner environment heal, off, warn or enforce from the wire; anything else is dropped.
   for (const m of ['off', 'warn', 'enforce'] as const) assert.deepEqual(updateFlagsOf('/src', { runnerEnvHeal: m }), { source: '/src', runnerEnvHeal: m });
   assert.deepEqual(updateFlagsOf('/src', { runnerEnvHeal: 'on' as never }), { source: '/src' });
+  // w7344: the worker ssh switch, off or refuse from the wire; anything else is dropped.
+  for (const m of ['off', 'refuse'] as const) assert.deepEqual(updateFlagsOf('/src', { workerSsh: m }), { source: '/src', workerSsh: m });
+  assert.deepEqual(updateFlagsOf('/src', { workerSsh: 'on' as never }), { source: '/src' });
   // w6378: live-run guard, off or warn from the wire; anything else is dropped.
   for (const m of ['off', 'warn'] as const) assert.deepEqual(updateFlagsOf('/src', { liveRunGuard: m }), { source: '/src', liveRunGuard: m });
   assert.deepEqual(updateFlagsOf('/src', { liveRunGuard: 'on' as never }), { source: '/src' });

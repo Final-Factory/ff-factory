@@ -39,9 +39,10 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { csHelper } from './csHelper.ts';
 import { sessionTokensDir } from './ghApp.ts';
-import { LINUX_READ_LOG_SOCKET, LINUX_READ_LOG_UNIT, MAC_READ_LOG_DIR, MAC_READ_LOG_LABEL, MAC_READ_LOG_PLIST, MAC_READ_LOG_SOCKET, READ_LOG_PROTOCOL, READ_LOG_SESSION, READ_LOG_TASK } from './readLogNames.ts';
+import { LINUX_READ_LOG_SOCKET, LINUX_READ_LOG_UNIT, MAC_READ_LOG_DIR, MAC_READ_LOG_LABEL, MAC_READ_LOG_PLIST, MAC_READ_LOG_SOCKET, MAIN_DAEMON_SERVICE, READ_LOG_PROTOCOL, READ_LOG_SESSION, READ_LOG_TASK, readLogInstance, type ReadLogInstance } from './readLogNames.ts';
 
-export { LINUX_READ_LOG_SOCKET, LINUX_READ_LOG_UNIT, MAC_READ_LOG_DIR, MAC_READ_LOG_LABEL, MAC_READ_LOG_PLIST, MAC_READ_LOG_SOCKET, READ_LOG_PROTOCOL, READ_LOG_SESSION, READ_LOG_TASK };
+export { LINUX_READ_LOG_SOCKET, LINUX_READ_LOG_UNIT, MAC_READ_LOG_DIR, MAC_READ_LOG_LABEL, MAC_READ_LOG_PLIST, MAC_READ_LOG_SOCKET, READ_LOG_PROTOCOL, READ_LOG_SESSION, READ_LOG_TASK, readLogInstance };
+export type { ReadLogInstance };
 
 export type ReadLogMode = 'off' | 'warn';
 
@@ -373,10 +374,13 @@ export interface ReadLogDeps {
   /** Tries the elevated helper first (`exe --client`, through `start`): the daemon's way; off by default when a test gives
    *  `start`, so its fake child is the helper's own. */
   elevated?: boolean;
-  /** macOS, tests only: the root helper's socket (default MAC_READ_LOG_SOCKET) and the check that it is root's alone. */
+  /** w7367: this daemon's service (its LaunchAgent label or systemd unit), which names its helper instance. Default: root.json's
+   *  `service` under `root` (what the install named its instance from), else the main daemon's. */
+  service?: string;
+  /** macOS, tests only: the root helper's socket (default the instance's) and the check that it is root's alone. */
   macSocket?: string;
   macTrust?: (sock: string) => string | undefined;
-  /** Linux: the root helper's socket; LINUX_READ_LOG_SOCKET by default. */
+  /** Linux: the root helper's socket; the instance's by default. */
   socket?: string;
   /** Linux: connects to it; node's net by default. */
   connect?: (sock: string) => net.Socket;
@@ -460,6 +464,22 @@ export class ReadLog {
     this.platform = d.platform ?? process.platform;
   }
 
+  private inst?: ReadLogInstance;
+
+  /** w7367: the helper instance that serves this daemon (readLogNames.ts); the main one when its service is unknown or has no instance. */
+  private get instance(): ReadLogInstance {
+    if (!this.inst) {
+      const service = this.d.service ?? serviceOfRoot(this.d.root);
+      try {
+        this.inst = readLogInstance(service ?? MAIN_DAEMON_SERVICE);
+      } catch (e) {
+        this.d.log(`read log: ${(e as Error).message}; using the main daemon's helper instance, which refuses this daemon`);
+        this.inst = readLogInstance(MAIN_DAEMON_SERVICE);
+      }
+    }
+    return this.inst;
+  }
+
   get enabled(): boolean {
     return (this.platform === 'win32' || this.platform === 'darwin' || this.platform === 'linux') && this.d.mode !== 'off' && !!this.d.root;
   }
@@ -495,7 +515,7 @@ export class ReadLog {
     try {
       this.prune();
       if (this.d.mode === 'off' || !this.d.root) return;
-      const sock = this.d.macSocket ?? MAC_READ_LOG_SOCKET;
+      const sock = this.d.macSocket ?? this.instance.macSocket;
       const untrusted = (this.d.macTrust ?? macSocketTrust)(sock);
       if (untrusted) return this.later(`the root helper is not installed (${untrusted}; an install or update adds it in its administrator prompt)`);
       this.trying = true;
@@ -517,7 +537,7 @@ export class ReadLog {
       conn.on('error', (e) => give(`the root helper's socket: ${e.message}`));
       // review w7103 F1: a refusal (another client holds the one place, or this daemon is not the job it serves) is a WARNING
       // and tried again in a minute: something else on this Mac may be holding the log off
-      conn.on('close', () => give(`the root helper closed the socket before its hello (${MAC_READ_LOG_DIR}/helper.log says why)`, PIPE_RETRY_MS, true));
+      conn.on('close', () => give(`the root helper ${this.instance.macLabel} closed the socket before its hello (${MAC_READ_LOG_DIR}/helper.log says why)`, PIPE_RETRY_MS, true));
       rl.once('line', (line) => {
         let m: { event?: string; protocol?: number; why?: string } = {};
         try {
@@ -525,8 +545,8 @@ export class ReadLog {
         } catch {
           // not a hello
         }
-        if (m.event === 'refused') return give(`the root helper refused this daemon: ${String(m.why ?? '?').slice(0, 300)}`, PIPE_RETRY_MS, true);
-        if (m.event !== 'hello' || m.protocol !== READ_LOG_PROTOCOL) return give(`the root helper speaks protocol ${m.protocol ?? '?'}, this daemon ${READ_LOG_PROTOCOL} (the next install or update refreshes it)`);
+        if (m.event === 'refused') return give(`the root helper ${this.instance.macLabel} refused this daemon: ${String(m.why ?? '?').slice(0, 300)}`, PIPE_RETRY_MS, true);
+        if (m.event !== 'hello' || m.protocol !== READ_LOG_PROTOCOL) return give(`the root helper ${this.instance.macLabel} speaks protocol ${m.protocol ?? '?'}, this daemon ${READ_LOG_PROTOCOL} (the next install or update refreshes it)`);
         if (done) return;
         done = true;
         this.trying = false;
@@ -554,9 +574,9 @@ export class ReadLog {
     try {
       this.prune();
       if (this.d.mode === 'off' || !this.d.root) return;
-      const sock = this.d.socket ?? LINUX_READ_LOG_SOCKET;
+      const sock = this.d.socket ?? this.instance.linuxSocket;
       const bad = (this.d.socketProblem ?? socketDirProblem)(sock);
-      if (bad) return this.later(`${LINUX_READ_LOG_UNIT} is not serving (${bad}): an install or update run at a terminal adds it in its sudo step`);
+      if (bad) return this.later(`${this.instance.linuxUnit} is not serving (${bad}): an install or update run at a terminal adds it in its sudo step`);
       this.trying = true;
       const conn = (this.d.connect ?? ((p) => net.createConnection(p)))(sock);
       let done = false;
@@ -568,10 +588,10 @@ export class ReadLog {
         conn.destroy();
         this.later(why, ms);
       };
-      const timer = setTimeout(() => fail(`${LINUX_READ_LOG_UNIT} did not answer in 10 s`), 10_000);
+      const timer = setTimeout(() => fail(`${this.instance.linuxUnit} did not answer in 10 s`), 10_000);
       timer.unref?.();
-      conn.on('error', (e: NodeJS.ErrnoException) => fail(`${LINUX_READ_LOG_UNIT} is not serving (${e.code ?? e.message}): an install or update run at a terminal adds it in its sudo step`));
-      conn.on('close', () => fail(`${LINUX_READ_LOG_UNIT} closed before its hello`));
+      conn.on('error', (e: NodeJS.ErrnoException) => fail(`${this.instance.linuxUnit} is not serving (${e.code ?? e.message}): an install or update run at a terminal adds it in its sudo step`));
+      conn.on('close', () => fail(`${this.instance.linuxUnit} closed before its hello`));
       const rl = readline.createInterface({ input: conn });
       rl.on('error', () => undefined);
       rl.once('line', (line) => {
@@ -583,9 +603,9 @@ export class ReadLog {
         }
         // w7106 L1: the helper serves one client and refuses the next while it runs; this daemon's own last connection may
         // not have closed yet, so it is asked again in a minute, loudly: another process of this account may hold it
-        if (m.event === 'refused' && m.why === 'busy') return fail(`${LINUX_READ_LOG_UNIT} is serving another client of this account (WARNING: if this repeats, a process in this daemon's unit holds the read log; journalctl -u ${LINUX_READ_LOG_UNIT} names its pid)`, PIPE_RETRY_MS);
-        if (m.event === 'refused') return fail(`${LINUX_READ_LOG_UNIT} refused this daemon (its uid, no_new_privs or unit did not match the installed one)`);
-        if (m.event !== 'hello' || m.protocol !== READ_LOG_PROTOCOL) return fail(`${LINUX_READ_LOG_UNIT} speaks protocol ${m.protocol ?? '?'}, this daemon ${READ_LOG_PROTOCOL} (the next install or update at a terminal refreshes it)`);
+        if (m.event === 'refused' && m.why === 'busy') return fail(`${this.instance.linuxUnit} is serving another client of this account (WARNING: if this repeats, a process in this daemon's unit holds the read log; journalctl -u ${this.instance.linuxUnit} names its pid)`, PIPE_RETRY_MS);
+        if (m.event === 'refused') return fail(`${this.instance.linuxUnit} refused this daemon (its uid, no_new_privs or unit did not match the installed one)`);
+        if (m.event !== 'hello' || m.protocol !== READ_LOG_PROTOCOL) return fail(`${this.instance.linuxUnit} speaks protocol ${m.protocol ?? '?'}, this daemon ${READ_LOG_PROTOCOL} (the next install or update at a terminal refreshes it)`);
         if (done) return;
         done = true;
         this.trying = false;
@@ -750,7 +770,7 @@ export class ReadLog {
       }
       if (m.event === 'ready') this.readyAt = this.now().getTime();
       // w7029: a fallback says why, or a test (and a person) cannot tell what kept the elevated helper out
-      if (m.event === 'ready') this.d.log(`read log: running${this.elevated ? (this.platform === 'darwin' ? ` (the root helper, ${MAC_READ_LOG_LABEL})` : this.platform === 'linux' ? ` (the root helper, ${LINUX_READ_LOG_UNIT})` : ` (the elevated helper, ${READ_LOG_TASK})`) : this.noPipe ? ` (its own helper: ${this.noPipe})` : ''} (warn only: it records what workers open outside ${this.d.root} and refuses nothing)`);
+      if (m.event === 'ready') this.d.log(`read log: running${this.elevated ? (this.platform === 'darwin' ? ` (the root helper, ${this.instance.macLabel})` : this.platform === 'linux' ? ` (the root helper, ${this.instance.linuxUnit})` : ` (the elevated helper, ${READ_LOG_TASK})`) : this.noPipe ? ` (its own helper: ${this.noPipe})` : ''} (warn only: it records what workers open outside ${this.d.root} and refuses nothing)`);
       else if (m.event === 'error') error = String(m.why);
       else if (m.event === 'read') this.onRead(m as unknown as ReadLine);
       else if (m.event === 'over') this.onOver(m as unknown as ReadOver);
@@ -766,10 +786,10 @@ export class ReadLog {
       // unless it keeps dropping before it is ready (w7008 L4: a helper that fails at once is not retried every minute)
       if (this.readyAt && this.now().getTime() - this.readyAt >= PIPE_STEADY_MS) this.drops = 0;
       // w7106 L1: on Linux the helper ends a client only when it stops or restarts (it never hands the socket to another)
-      if (this.platform === 'linux' && this.elevated && this.readyAt && !error) this.d.log(`read log: WARNING: ${LINUX_READ_LOG_UNIT} closed its socket while it ran (the unit stopped or restarted; journalctl -u ${LINUX_READ_LOG_UNIT} says why)`);
+      if (this.platform === 'linux' && this.elevated && this.readyAt && !error) this.d.log(`read log: WARNING: ${this.instance.linuxUnit} closed its socket while it ran (the unit stopped or restarted; journalctl -u ${this.instance.linuxUnit} says why)`);
       this.readyAt = 0;
       const soon = this.elevated && ++this.drops < PIPE_DROPS;
-      this.later(error ?? (this.elevated ? `${this.platform === 'linux' ? `${LINUX_READ_LOG_UNIT} closed its socket` : 'the elevated helper closed its pipe'}${soon ? '' : ` ${this.drops} times in a row within ten minutes of starting`}` : `its helper ended (exit ${code})`), soon ? PIPE_RETRY_MS : RETRY_MS);
+      this.later(error ?? (this.elevated ? `${this.platform === 'linux' ? `${this.instance.linuxUnit} closed its socket` : 'the elevated helper closed its pipe'}${soon ? '' : ` ${this.drops} times in a row within ten minutes of starting`}` : `its helper ended (exit ${code})`), soon ? PIPE_RETRY_MS : RETRY_MS);
     });
   }
 
@@ -937,4 +957,18 @@ function socketHelper(conn: net.Socket): Helper {
       return this;
     },
   } as Helper;
+}
+
+/**
+ * w7367: the service (LaunchAgent label or systemd unit) this daemon runs as, from the worker install's root.json `service`:
+ * the value the installer named this daemon's helper instance from, so the two agree. Undefined when there is no root.json.
+ */
+export function serviceOfRoot(root: string | undefined, read: (p: string) => string = (p) => fs.readFileSync(p, 'utf8')): string | undefined {
+  if (!root) return undefined;
+  try {
+    const v = (JSON.parse(read(path.join(root, 'root.json'))) as { service?: unknown }).service;
+    return typeof v === 'string' && v ? v : undefined;
+  } catch {
+    return undefined;
+  }
 }

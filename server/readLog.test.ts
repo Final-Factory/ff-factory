@@ -12,7 +12,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { createInterface as readlineOf } from 'node:readline';
-import { READ_LOG_LINES_A_DAY, READ_LOG_PROTOCOL, READ_LOG_SESSION, READ_LOG_TASK, LINUX_READ_LOG_UNIT, ReadLog, folderOf, helperEnv, readAllowFor, readAllowLinux, readAllowRules, readAllowWin, readAllowedFor, readLogModeOf, socketDirProblem } from '../machine/readLog.ts';
+import { READ_LOG_LINES_A_DAY, READ_LOG_PROTOCOL, READ_LOG_SESSION, READ_LOG_TASK, LINUX_READ_LOG_SOCKET, LINUX_READ_LOG_UNIT, MAC_READ_LOG_DIR, MAC_READ_LOG_LABEL, MAC_READ_LOG_PLIST, MAC_READ_LOG_SOCKET, ReadLog, folderOf, helperEnv, readAllowFor, readAllowLinux, readAllowRules, readAllowWin, readAllowedFor, readLogInstance, readLogModeOf, serviceOfRoot, socketDirProblem } from '../machine/readLog.ts';
 import { csHelper } from '../machine/workerCaps.ts';
 
 const ENV = { SystemRoot: 'C:\\Windows', ProgramFiles: 'C:\\Program Files', 'ProgramFiles(x86)': 'C:\\Program Files (x86)', ProgramData: 'C:\\ProgramData' };
@@ -753,4 +753,71 @@ test('w7025: the real Linux helper, as root, reports a file a host\'s child open
   assert.match(String(read.image), /\/cat$/);
   assert.ok(!got.some((m) => m.event === 'read' && String(m.path).startsWith(work)), 'the work folder is not reported');
   assert.ok(!got.some((m) => m.event === 'root-refused'), JSON.stringify(got));
+});
+
+test('w7367: the main daemon\'s instance is today\'s names; another daemon\'s are suffixed; a bad name throws', () => {
+  assert.deepEqual(readLogInstance('com.fffactory.daemon'), {
+    suffix: '', macLabel: MAC_READ_LOG_LABEL, macPlist: MAC_READ_LOG_PLIST, macSocket: MAC_READ_LOG_SOCKET,
+    linuxUnit: LINUX_READ_LOG_UNIT, linuxRuntimeDir: 'ffw-readlog', linuxSocket: LINUX_READ_LOG_SOCKET,
+  });
+  assert.deepEqual(readLogInstance('com.fffactory.daemon.service'), readLogInstance('com.fffactory.daemon'), 'the main unit');
+  assert.equal(MAC_READ_LOG_LABEL, 'com.finalfactory.readlog');
+  assert.equal(MAC_READ_LOG_SOCKET, '/Library/Application Support/FFFactoryReadLog/run/ffw-readlog.sock');
+  assert.equal(LINUX_READ_LOG_SOCKET, '/run/ffw-readlog/readlog.sock');
+  const lt = {
+    suffix: 'light-tree', macLabel: 'com.finalfactory.readlog.light-tree', macPlist: '/Library/LaunchDaemons/com.finalfactory.readlog.light-tree.plist',
+    macSocket: `${MAC_READ_LOG_DIR}/run/ffw-readlog-light-tree.sock`, linuxUnit: 'ffw-readlog-light-tree.service', linuxRuntimeDir: 'ffw-readlog-light-tree',
+    linuxSocket: '/run/ffw-readlog-light-tree/readlog.sock',
+  };
+  assert.deepEqual(readLogInstance('com.fffactory.daemon.light-tree'), lt);
+  assert.deepEqual(readLogInstance('com.fffactory.daemon.light-tree.service'), lt, 'the unit of the same daemon');
+  assert.equal(readLogInstance('com.fffactory.daemon.lens-scout').macSocket, `${MAC_READ_LOG_DIR}/run/ffw-readlog-lens-scout.sock`);
+  assert.equal(readLogInstance('com.fffactory.daemon.0').suffix, '0');
+  const longest = readLogInstance(`com.fffactory.daemon.${'a'.repeat(32)}`);
+  assert.equal(longest.suffix.length, 32);
+  // w7380: a Mac socket path fits sun_path's 104 bytes with its NUL
+  assert.ok(Buffer.byteLength(longest.macSocket) <= 103, longest.macSocket);
+  for (const bad of ['', 'x', 'com.fffactory.agent', 'com.fffactory.daemon.', 'com.fffactory.daemon.-x', 'com.fffactory.daemon.X', 'com.fffactory.daemon.a_b', 'com.fffactory.daemon.a.b', 'com.fffactory.daemon.a/b',
+    'com.fffactory.daemon.a b', 'com.fffactory.daemon..x', `com.fffactory.daemon.${'a'.repeat(33)}`, 'com.fffactory.daemonx', 'com.fffactory.daemon.x\n']) {
+    assert.throws(() => readLogInstance(bad), /has no read log instance/, JSON.stringify(bad));
+  }
+});
+
+test('w7367: the daemon takes its service from root.json, and its helper instance from that; with none it is the main one', { skip: process.platform === 'win32' }, (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'readlog-svc-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  assert.equal(serviceOfRoot(root), undefined, 'no root.json');
+  assert.equal(serviceOfRoot(undefined), undefined);
+  fs.writeFileSync(path.join(root, 'root.json'), JSON.stringify({ service: 'com.fffactory.daemon.light-tree' }));
+  assert.equal(serviceOfRoot(root), 'com.fffactory.daemon.light-tree');
+  fs.writeFileSync(path.join(root, 'root.json'), '{not json');
+  assert.equal(serviceOfRoot(root), undefined);
+
+  const seen: string[] = [];
+  const say = (o: { service?: string; rootJson?: unknown }): string[] => {
+    if (o.rootJson !== undefined) fs.writeFileSync(path.join(root, 'root.json'), JSON.stringify(o.rootJson));
+    const lines: string[] = [];
+    const r = new ReadLog({ appDir: root, root, mode: 'warn', platform: 'linux', hosts: () => [], log: (l) => lines.push(l), ...(o.service ? { service: o.service } : {}), socketProblem: (sock) => (seen.push(sock), 'checked') });
+    r.start();
+    r.stop();
+    return lines;
+  };
+  // the second daemon's unit and socket, from its root.json
+  let lines = say({ rootJson: { service: 'com.fffactory.daemon.lens-scout' } });
+  assert.deepEqual(seen.splice(0), ['/run/ffw-readlog-lens-scout/readlog.sock']);
+  assert.ok(lines.some((l) => l.includes('ffw-readlog-lens-scout.service is not serving (checked)')), lines.join('\n'));
+  // an explicit service wins
+  say({ service: 'com.fffactory.daemon.light-tree.service' });
+  assert.deepEqual(seen.splice(0), ['/run/ffw-readlog-light-tree/readlog.sock']);
+  // the main daemon: today's socket and unit
+  lines = say({ rootJson: { service: 'com.fffactory.daemon' } });
+  assert.deepEqual(seen.splice(0), [LINUX_READ_LOG_SOCKET]);
+  assert.ok(lines.some((l) => l.includes(`${LINUX_READ_LOG_UNIT} is not serving (checked)`)), lines.join('\n'));
+  // no root.json, or a service with no instance: the main one's (which refuses a daemon that is not its own), and the second says why
+  fs.rmSync(path.join(root, 'root.json'));
+  say({});
+  assert.deepEqual(seen.splice(0), [LINUX_READ_LOG_SOCKET]);
+  lines = say({ rootJson: { service: 'com.fffactory.agent' } });
+  assert.deepEqual(seen.splice(0), [LINUX_READ_LOG_SOCKET]);
+  assert.ok(lines.some((l) => l.includes('"com.fffactory.agent" has no read log instance')), lines.join('\n'));
 });

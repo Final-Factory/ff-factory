@@ -80,6 +80,10 @@
   With -Update (w7343): set daemon.json's workerIsolation, as ops_worker machine_update worker_isolation does: off (the
   default), configs, home, path, configs+path or home+path (home carries configs): each sandbox worker's own gitconfig, gh, npm and
   temp (configs), HOME and USERPROFILE (home), the profile's PATH entries last (path). Left out: the install keeps what it has.
+.PARAMETER WorkerSsh
+  With -Update (w7344, server/workerSsh.ts): set daemon.json workerSsh, as ops_worker machine_update worker_ssh does:
+  refuse has this machine's worker sessions refused ssh, scp, sftp and ssh git remotes, and their git's ssh program
+  refuses (GitHub ssh URLs go over https); off (the default) is the way back. Left out: the install keeps what it has.
 .PARAMETER LiveRunGuard
   With -Update (w6378): set daemon.json's liveRunGuard, as ops_worker machine_update live_run_guard does: warn (the
   default) logs a WARNING when a sandbox trim, release or delete would hit a sandbox where a run of its worker still
@@ -212,6 +216,7 @@ param(
     [ValidateSet('warn', 'on')][string]$HostRestage,
     [ValidateSet('off', 'warn', 'on')][string]$LongRuns,
     [ValidateSet('off', 'warn', 'enforce')][string]$RunnerEnvHeal,
+    [ValidateSet('off', 'refuse')][string]$WorkerSsh,
     [ValidateSet('off', 'warn')][string]$LiveRunGuard,
     [ValidateSet('off', 'configs', 'home', 'path', 'configs+path', 'home+path')][string]$WorkerIsolation,
     [ValidateSet('off', 'warn')][string]$ReadLog,
@@ -400,6 +405,7 @@ if ($Update) {
     if ($HostRestage) { $argv += @('--host-restage', $HostRestage) }
     if ($LongRuns) { $argv += @('--long-runs', $LongRuns) }
     if ($RunnerEnvHeal) { $argv += @('--runner-env-heal', $RunnerEnvHeal) }
+    if ($WorkerSsh) { $argv += @('--worker-ssh', $WorkerSsh) }
     if ($LiveRunGuard) { $argv += @('--live-run-guard', $LiveRunGuard) }
     if ($WorkerIsolation) { $argv += @('--worker-isolation', $WorkerIsolation) }
     if ($ReadLog) { $argv += @('--read-log', $ReadLog) }
