@@ -1326,6 +1326,24 @@ sandbox name (the folder's name is the run's sandbox; a link is skipped), then e
 portal answer finds the file in any of them. `slotWriteSet` always holds `test-history/<sandbox>`, and the warn watch skips
 each valid-named subfolder as slot-owned (`slotOwnedTop`) but still logs a record written at the top. This needs a daemon
 update and the game repo's recorder change (a separate game PR); until both land the shared folder keeps working.
+`ensureOwnDir` (`machine/ownDir.ts`) makes the folder: it removes a link or file planted there, and it checks the folder
+again after it makes it, because a link planted between the two steps would pass a recursive mkdir. Still not a real
+folder throws. The history callers then drop the variable; the shell-groups caller keeps the top folder, and the
+`.zshenv` takes a sandbox's subfolder only when it is a folder and not a link (`! -L`). The re-check narrows the race but
+cannot close it: a worker that can write the top folder could still swap the folder for a link after the check, before
+the first write. That closes only when the per-slot fence shuts the top folder (review of #1815, P3-1 and P3-3).
+
+**Agent home** (w5616). With worker isolation on (w7343), a sandbox agent's HOME is `<root>/home/workers/<sandbox>`
+(`workerHomeDir`, `server/workerIsolation.ts`). `slotWriteSet` always holds it, and the warn watch skips `home/workers` as
+slot-owned (`slotOwnedTop`). The editors' entries beside it in `home` (`.config`, `.local`, `.unity-mcp`) stay watched.
+The skip is per top-level name, so a file, or a name that is no sandbox id, written at the top of `home/workers` is not
+logged either (unlike `test-history`); only the agent host writes there, outside every fence (review of #1815, P3-2).
+
+biscuit's warn lines from 2026-12-01 08:00 to 13:00 UTC, after the slot Claude homes, read by w5616 from the daemon's log:
+`test-history/` top 20 (each slot's own folder since #1813), `repo/config` 6 (the store lock's route), `claude/plugins/
+known_marketplaces.json` 5, `tmp/bench.queue/timed.*.json` 3 and `tmp/bench-status` 1 (older game branches' bench
+client), `ffu-sandboxes` 6 (`slots.json`, `slot<N>/holder`, `repo/FETCH_HEAD`, `build-gate/claim-*`: ffu-slot), `home/
+workers/<sandbox>` 2 (above), `claude/.claude.json` and its backup 1 each, `cache/cargo/.global-cache-journal` 1.
 
 **Editor home** (w5616, every OS). A fenced sandbox editor's home was the one `<root>/home` (HOME on Linux and macOS, plus
 CFFIXED_USER_HOME; APPDATA, LOCALAPPDATA and USERPROFILE on Windows), so every slot's editor wrote the same Unity prefs, logs and

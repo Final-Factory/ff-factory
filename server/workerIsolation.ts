@@ -159,7 +159,12 @@ export function gitconfigText(o: { identity?: { name: string; email: string }; r
  * Makes a worker's own home and its config files (outside every fence: the agent host, before the agent starts). Safe to
  * repeat; throws when the folder is not its own (a link) or cannot be made, and the launch then keeps today's environment.
  */
-export function ensureWorkerHome(root: string, sandbox: string, identity?: { name: string; email: string }): WorkerHome {
+export function ensureWorkerHome(
+  root: string,
+  sandbox: string,
+  identity?: { name: string; email: string },
+  unity?: { personHome: string; platform?: NodeJS.Platform; warn?: (line: string) => void },
+): WorkerHome {
   const dir = workerHomeDir(root, sandbox);
   if (!dir) throw new Error(`"${sandbox}" cannot name a folder`);
   ownFolder(root, dir);
@@ -169,7 +174,71 @@ export function ensureWorkerHome(root: string, sandbox: string, identity?: { nam
   writeOwn(gitconfig, gitconfigText({ ...(identity ? { identity } : {}), root }));
   const npmrc = path.join(dir, '.npmrc');
   if (isLink(npmrc) || !fs.existsSync(npmrc)) writeOwn(npmrc, '');
+  if (unity) {
+    try {
+      linkUnityLicenses(root, dir, unity.personHome, unity.platform);
+    } catch (e) {
+      unity.warn?.(`worker isolation: no Unity license linked into ${dir} (${(e as Error).message}): a batch Unity there may find no license (w7441)`);
+    }
+  }
   return { dir, gitconfig, npmrc, ghDir };
+}
+
+/**
+ * w7441: the folder under a home where Unity's licensing client keeps the entitlement license, on the platforms where it
+ * follows HOME: macOS ~/Library/Unity/licenses (measured on m5), Linux ~/.config/unity3d/Unity/licenses (Unity's activation
+ * FAQ). Windows keeps it under the profile's LocalAppData known folder, which a moved USERPROFILE does not move: none there.
+ */
+export function unityLicenseDirParts(platform: NodeJS.Platform): string[] | undefined {
+  if (platform === 'darwin') return ['Library', 'Unity', 'licenses'];
+  if (platform === 'linux') return ['.config', 'unity3d', 'Unity', 'licenses'];
+  return undefined;
+}
+
+/**
+ * w7441: links each license file (`*.xml`) of the person's Unity licenses folder into the worker home's, so a batch Unity
+ * started under the moved HOME licenses. With no licensing client on its IPC channel such a Unity starts its own, under the
+ * worker's HOME, which read an empty licenses folder and quit "No valid Unity Editor license found" (w7428 on m5; measured
+ * again in w7441: exit 198, then exit 0 with the link). A link, not a copy: the person's Hub refreshes the license in place,
+ * and a copy would go stale; the licensing client under the worker home cannot refresh it ("Access token is unavailable")
+ * and left the person's file as it was (same inode and mtime, measured). Repeats safely; a link standing at the name is
+ * replaced (never followed), a file a worker's Unity left there is replaced, a folder is left alone.
+ */
+export function linkUnityLicenses(root: string, home: string, personHome: string, platform: NodeJS.Platform = process.platform): string[] {
+  const parts = unityLicenseDirParts(platform);
+  if (!parts) return [];
+  const from = path.join(personHome, ...parts);
+  let names: string[];
+  try {
+    names = fs.readdirSync(from).filter((n) => n.toLowerCase().endsWith('.xml') && fs.statSync(path.join(from, n)).isFile());
+  } catch {
+    return [];
+  }
+  if (!names.length) return [];
+  const to = path.join(home, ...parts);
+  ownFolder(root, to);
+  const linked: string[] = [];
+  for (const n of names) {
+    const src = path.join(from, n);
+    const dst = path.join(to, n);
+    let st: fs.Stats | undefined;
+    try {
+      st = fs.lstatSync(dst);
+    } catch {
+      st = undefined;
+    }
+    if (st?.isSymbolicLink()) {
+      if (fs.readlinkSync(dst) === src) {
+        linked.push(dst);
+        continue;
+      }
+      removeLink(dst);
+    } else if (st?.isDirectory()) continue;
+    else if (st) fs.unlinkSync(dst);
+    fs.symlinkSync(src, dst);
+    linked.push(dst);
+  }
+  return linked;
 }
 
 /**
