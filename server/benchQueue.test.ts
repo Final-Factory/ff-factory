@@ -135,10 +135,11 @@ test('w5834: a ticket\'s status file goes inside the worker root, and a folder t
   const dir = tmp(t);
   fs.mkdirSync(path.join(dir, 'scripts', 'bench'), { recursive: true });
   fs.writeFileSync(path.join(dir, 'scripts', 'bench', 'bench_queue.py'), FAKE);
-  const r = benchTicketFor({ mode: 'shared', what: 'x', checkouts: [dir], root: dir, python: process.execPath });
+  // No TMPDIR: under an agent's shell it would be <root>/tmp/ffa-<id>, and the folder would be made in the runner's real temp.
+  const { TMPDIR: _t, ...env } = process.env;
+  const r = benchTicketFor({ mode: 'shared', what: 'x', checkouts: [dir], root: dir, python: process.execPath, env });
   assert.equal(r.why, undefined, 'unity-slot run reads any why as a refusal');
-  const own = sessionTempOf();
-  assert.equal(path.dirname(r.ticket!.status), own ? path.join(own, 'bench-status') : path.join(dir, 'tmp', 'bench-status'), 'the agent\'s own temp when this runs in one');
+  assert.equal(path.dirname(r.ticket!.status), path.join(dir, 'tmp', 'bench-status'));
   const own2 = path.join(dir, 'tmp', 'ffa-feedc0de');
   const r2 = benchTicketFor({ mode: 'shared', what: 'x', checkouts: [dir], root: dir, python: process.execPath, env: { ...process.env, TMPDIR: own2 } });
   assert.equal(path.dirname(r2.ticket!.status), path.join(own2, 'bench-status'), 'benchTicketFor reads the session temp from its env option');

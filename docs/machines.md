@@ -1580,7 +1580,7 @@ portal (`unity` and `switch_branch` with a machine alone are refused, and the da
   selecting a Performance test, a `manage_profiler` capture or timing read, and a shell `unity-bridge.py eval`/`eval_file`
   or Performance `-runTests` without a ticket, unless the worker's session holds a granted exclusive one
   (`machine/benchLock.ts` `ownTimedHold`); the game repo's `unity-bridge.py` and `unity_slot.py` check the same
-  (`scripts/bench/timing_gate.py`, its `Documentation/Bench-Lock.md`). Each check is a line in the queue's `timing.jsonl`.
+  (`scripts/bench/timing_gate.py`, its `Documentation/Bench-Lock.md`). Each check is a line in the queue's `timing.jsonl` (the daemon's, `<root>/daemon/bench.queue`, through its `bench/timing` call; w5616).
   The refused calls and those let through by a `// ff-not-timing:` comment in the last hour are the bench row's
   "N timing calls outside an exclusive ticket in the last hour" (and one line each in the hover), and the machine's line
   in `system_status` and `list_machines` ends with the same words (`BenchState.untimed`, `readUntimed`), so an

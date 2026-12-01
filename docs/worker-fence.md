@@ -1294,6 +1294,14 @@ m5's warn day, 2026-11-29 00:07:58 to 18:00:22 UTC (macOS; read by w5616's secon
 | `test-history/` | 14 | the game repo's test recorder | the daemon writes it, or a per-slot folder |
 | `ffu-sandboxes`, `cache/cargo`, `tmp/bench-status`, `home/.unity-mcp` | 9 | ffu-slot, cargo, the bench queue client, the editor's HOME | `tmp/bench-status`: done, a worker's ticket keeps it in its own temp folder (`benchStatusDir`); the rest each its own route |
 
+**Bench timing log** (w5616). `tmp/bench.queue` was the other shared folder a worker wrote: the timing audit log
+`timing.jsonl` (`logTiming` in `server/timingGuard.ts`, and the game repo's `scripts/bench/timing_gate.py`). A line now goes to
+the daemon's `bench/timing` call (`machine/benchProxy.ts`), which appends it to `<root>/daemon/bench.queue/timing.jsonl`
+(`benchQueueDir(benchLockDir(root))`), a folder workers cannot write. The daemon sets the line's time, and its session and
+sandbox come from the caller's token, never the body. It rotates the log to `timing.1.jsonl` above 2 MiB. The direct append
+to `<root>/tmp/bench.queue/timing.jsonl` stays only as the fallback for an older daemon (the call answers 404, or does not
+answer) or a host with no daemon rpc. The bench state reads both files (`readUntimedAll`, `machine/benchState.ts`).
+
 **Session temp for zsh and Claude Code** (w5616, every OS). `sessionTempEnv` (`server/cleanup.ts`) gives each agent
 `TMPPREFIX=<its temp>/zsh` and `CLAUDE_CODE_TMPDIR=<its temp>` beside TMP, TEMP and TMPDIR, and the daemon spreads
 the fence's env before it (`machine/daemon.ts`, the agent launch env), so the two shared folders are only the fallback

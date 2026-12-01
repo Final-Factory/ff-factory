@@ -17,13 +17,15 @@
  *     test, without `--timed` / `--not-timing` (a branch whose unity-bridge.py predates w1923 checks nothing itself);
  *   - a shell `-runTests` selecting Performance tests without `--bench exclusive`.
  * A snippet that reads a clock for something else (a timeout) carries `// ff-not-timing: <why>` and passes, logged.
- * Every check is a line in `<root>/tmp/bench.queue/timing.jsonl`, which the game repo's `bench_queue.py report` and this
- * machine's bench state (machine/benchState.ts `untimed`, the machine view and system_status) read.
+ * Every check is a line in the timing log (`<root>/daemon/bench.queue/timing.jsonl`, w5616; `<root>/tmp/bench.queue/`
+ * for an older daemon), which the game repo's `bench_queue.py report` and this machine's bench state
+ * (machine/benchState.ts `untimed`, the machine view and system_status) read.
  *
  * The marker list is the game repo's scripts/bench/timing_gate.py MARKERS: keep the two the same.
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { RpcRefused, RpcUnavailable, readRpcInfo, rpcCall } from '../machine/daemonRpc.ts';
 import { expandVars } from './guard.ts';
 
 /** The clocks that make a snippet a measurement (the game repo's timing_gate.py MARKERS, PerformanceTestCensusTest.Clock). */
@@ -299,16 +301,47 @@ export const TIMING_HOW =
   '`timed`, or if it says `granted` and this still refuses: a copy from before w5545 takes its ticket in tmp/bench.queue, ' +
   'which counts for nothing now that the daemon takes tickets (the game repo\'s Documentation/Bench-Lock.md, "Every timing measurement holds an exclusive ticket").';
 
-/** One line of `<root>/tmp/bench.queue/timing.jsonl` (the game repo's timing_gate.py log). Never throws. */
-export function logTiming(root: string | undefined, rec: { via: string; outcome: 'ticket' | 'refused' | 'not-timing'; found: string[]; ticket?: string; why?: string; session?: string; sandbox?: string; host?: string }, now = Date.now()): void {
-  if (!root) return;
+/** What `bench/timing` takes (machine/benchProxy.ts timing): the daemon adds the time, the session and the sandbox. */
+export interface TimingSend {
+  via: string;
+  outcome: 'ticket' | 'refused' | 'not-timing';
+  what: string;
+  markers: string[];
+  ticket: string;
+  why: string;
+  host: string;
+  by: string;
+}
+
+/**
+ * One line of the timing audit log (the game repo's timing_gate.py writes the same). w5616: a worker cannot write the
+ * daemon's folder, so the line goes to the daemon's `bench/timing` call, which keeps it in <root>/daemon/bench.queue; the
+ * direct append to `<root>/tmp/bench.queue/timing.jsonl` stays for a host with no daemon call (`env` absent, or with no
+ * daemon rpc.json) and for an older daemon without the route (the call is unreachable, or says 404). Never throws, and
+ * does not wait for the daemon. `o.send` is for tests.
+ */
+export function logTiming(root: string | undefined, rec: { via: string; outcome: 'ticket' | 'refused' | 'not-timing'; found: string[]; ticket?: string; why?: string; session?: string; sandbox?: string; host?: string }, now = Date.now(), o: { env?: Record<string, string | undefined>; send?: (rec: TimingSend) => Promise<unknown> } = {}): void {
+  const direct = () => {
+    if (!root) return;
+    try {
+      const dir = path.join(root, 'tmp', 'bench.queue');
+      fs.mkdirSync(dir, { recursive: true });
+      const line = { at: new Date(now).toISOString().slice(0, 19) + 'Z', ts: Math.round(now / 100) / 10, via: rec.via, outcome: rec.outcome, what: '', markers: rec.found.slice(0, 6), ticket: rec.ticket ?? '', why: (rec.why ?? '').slice(0, 200), session: rec.session ?? '', host: rec.host ?? '', sandbox: rec.sandbox ?? '', by: 'ff-factory guard' };
+      fs.appendFileSync(path.join(dir, 'timing.jsonl'), JSON.stringify(line) + '\n');
+    } catch {
+      // the log is for the audit; the check itself stands
+    }
+  };
   try {
-    const dir = path.join(root, 'tmp', 'bench.queue');
-    fs.mkdirSync(dir, { recursive: true });
-    const line = { at: new Date(now).toISOString().slice(0, 19) + 'Z', ts: Math.round(now / 100) / 10, via: rec.via, outcome: rec.outcome, what: '', markers: rec.found.slice(0, 6), ticket: rec.ticket ?? '', why: (rec.why ?? '').slice(0, 200), session: rec.session ?? '', host: rec.host ?? '', sandbox: rec.sandbox ?? '', by: 'ff-factory guard' };
-    fs.appendFileSync(path.join(dir, 'timing.jsonl'), JSON.stringify(line) + '\n');
+    const env = o.env;
+    if (!env || !readRpcInfo(env)) return direct();
+    const send = o.send ?? ((r: TimingSend) => rpcCall('bench/timing', { ...r }, env));
+    const body: TimingSend = { via: rec.via, outcome: rec.outcome, what: '', markers: rec.found.slice(0, 6), ticket: rec.ticket ?? '', why: (rec.why ?? '').slice(0, 200), host: rec.host ?? '', by: 'ff-factory guard' };
+    send(body).catch((e: unknown) => {
+      if (e instanceof RpcUnavailable || (e instanceof RpcRefused && e.status === 404)) direct();
+    });
   } catch {
-    // the log is for the audit; the check itself stands
+    direct();
   }
 }
 
@@ -325,14 +358,14 @@ export function checkTiming(
   if (!work) return undefined;
   const base = { via: work.via, found: work.found, session: o.session, sandbox: o.sandbox, host: o.host };
   if (work.why) {
-    logTiming(o.root, { ...base, outcome: 'not-timing', why: work.why });
+    logTiming(o.root, { ...base, outcome: 'not-timing', why: work.why }, undefined, { env: o.env });
     return undefined;
   }
   const held = o.ownHold();
   if (held) {
-    logTiming(o.root, { ...base, outcome: 'ticket', ticket: held });
+    logTiming(o.root, { ...base, outcome: 'ticket', ticket: held }, undefined, { env: o.env });
     return undefined;
   }
-  logTiming(o.root, { ...base, outcome: 'refused' });
+  logTiming(o.root, { ...base, outcome: 'refused' }, undefined, { env: o.env });
   return `Refused (w1923): ${work.via} is a timing measurement (${work.found.join(', ')}) and your session holds no exclusive bench ticket on this machine, so its numbers would come from a machine other workers' editors, builds and players share. ${TIMING_HOW}`;
 }

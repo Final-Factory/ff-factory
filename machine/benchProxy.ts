@@ -52,6 +52,9 @@ export interface BenchProxyDeps {
 
 export type ProxyState = { kind: 'waiting' | 'granted' | 'failed'; line: string; ticket?: string; warn?: string; exit?: number };
 
+/** w5616: timing.jsonl rotates to timing.1.jsonl above this size; a line keeps at most this many markers. */
+const TIMING_LOG_MAX = 2 * 1024 * 1024;
+const TIMING_MARKERS_MAX = 6;
 const str = (v: unknown, max: number) => (typeof v === 'string' ? v.slice(0, max) : '');
 
 export class BenchProxy {
@@ -225,6 +228,28 @@ export class BenchProxy {
     return { ticket };
   }
 
+  /**
+   * w5616: one line of the queue's timing.jsonl, the audit log of timing measurements (server/timingGuard.ts logTiming,
+   * the game repo's timing_gate.py). It sits in the daemon's folder, which workers cannot write, so they send the line
+   * here. The time is the daemon's, and the session and sandbox are the token's: a worker cannot write as another session.
+   */
+  timing(c: Caller, b: Record<string, unknown>): Record<string, never> {
+    const lock = this.d.lock();
+    if (!lock) throw new RpcRefused('no bench queue on this machine', 404);
+    const outcome = b.outcome;
+    if (outcome !== 'ticket' && outcome !== 'refused' && outcome !== 'not-timing') throw new RpcRefused('outcome: "ticket", "refused" or "not-timing"');
+    const now = this.now();
+    const markers = Array.isArray(b.markers) ? b.markers.slice(0, TIMING_MARKERS_MAX).map((m) => str(m, 80)) : [];
+    const line = { at: new Date(now).toISOString().slice(0, 19) + 'Z', ts: Math.round(now / 100) / 10, via: str(b.via, 80), outcome, what: str(b.what, 200), markers, ticket: str(b.ticket, 80), why: str(b.why, 200), session: c.session, host: str(b.host, 80), sandbox: c.sandbox ?? '', by: str(b.by, 40) || 'worker' };
+    const dir = benchQueueDir(lock);
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, 'timing.jsonl');
+    // As the game repo's timing_gate.py: over 2 MiB, the log becomes timing.1.jsonl (the older one goes).
+    if ((fs.statSync(file, { throwIfNoEntry: false })?.size ?? 0) > TIMING_LOG_MAX) fs.renameSync(file, path.join(dir, 'timing.1.jsonl'));
+    fs.appendFileSync(file, JSON.stringify(line) + '\n');
+    return {};
+  }
+
   /** Records of helpers that ended long ago, and their files, go. */
   sweep() {
     let names: string[] = [];
@@ -255,6 +280,7 @@ export class BenchProxy {
       'bench/state': (c, b) => this.state(c, b),
       'bench/release': (c, b) => this.release(c, b),
       'bench/register': (c, b) => this.register(c, b),
+      'bench/timing': (c, b) => this.timing(c, b),
     };
   }
 }
