@@ -1,7 +1,8 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import type http from 'node:http';
 import { randomBytes } from 'node:crypto';
-import { checkArray, readJsonDurable, writeJsonDurable } from './durable.ts';
+import { checkArray, generationPath, readJsonDurable, writeJsonDurable } from './durable.ts';
 
 /**
  * Device approval (docs/identity.md, "Device approval"; owners: "Owner device approval", w5524): with config `deviceApproval` "members", a member's right password
@@ -81,9 +82,30 @@ export class Devices {
     this.file = path.join(dataDir, 'devices.json');
   }
 
+  /**
+   * w7497: the store is lost when it existed (the file or a saved copy was there before the read, or this process read it
+   * before) but no good copy could be read: readJsonDurable then answers undefined, as for a store never made, and moves
+   * the damaged files aside, so the next read looks like a fresh start. The mark stays until a read finds the file again
+   * (a write after a tailnet login or a set-password link makes a new one). Only findForSession acts on it.
+   */
+  private lost = false;
+  private hadData = false;
+
+  private read(): DeviceRecord[] {
+    const existed = [this.file, ...[1, 2, 3, 4, 5].map((k) => generationPath(this.file, k))].some((f) => fs.existsSync(f));
+    const raw = readJsonDurable<DeviceRecord[]>(this.file, { check: checkArray });
+    if (raw === undefined) {
+      if (existed || this.hadData) this.lost = true;
+      return [];
+    }
+    this.lost = false;
+    this.hadData = true;
+    return raw;
+  }
+
   /** Every record still kept: unanswered requests for a week, refusals for 30 days, approvals until revoked. */
   all(now = Date.now()): DeviceRecord[] {
-    const raw = readJsonDurable<DeviceRecord[]>(this.file, { check: checkArray }) ?? [];
+    const raw = this.read();
     return raw.filter((d) => d.status === 'approved' || now - Date.parse(d.decidedAt ?? d.createdAt) < (d.status === 'pending' ? PENDING_TTL_MS : DENIED_TTL_MS));
   }
 
@@ -93,6 +115,16 @@ export class Devices {
 
   find(username: string, sha256: string | undefined): DeviceRecord | undefined {
     return sha256 ? this.all().find((d) => d.username === username && d.sha256 === sha256) : undefined;
+  }
+
+  /**
+   * find for the owner session check under enforce (Auth.user, w7486/w7497): throws when the store is lost (above), so the
+   * caller refuses that request and keeps the session instead of reading a damaged store as "no browser approved".
+   */
+  findForSession(username: string, sha256: string | undefined): DeviceRecord | undefined {
+    const hit = this.find(username, sha256);
+    if (this.lost) throw new Error('devices.json could not be read and no good saved copy was left');
+    return hit;
   }
 
   byId(id: string): DeviceRecord | undefined {

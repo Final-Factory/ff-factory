@@ -2818,6 +2818,19 @@ function* openPages(): Generator<[WebSocket, string]> {
     else c.close(4401, 'login gone');
   }
 }
+/**
+ * w7497: the session each page and live-view socket opened with (Auth.sessionKey, the stored SHA-256, never logged). When
+ * Auth ends that session (logout, enforce, a password change, a revoked browser), its sockets close with 4401: a page
+ * keyed only by login would go on getting state pushes, owner-scope ones after a promotion, until it next asked over HTTP.
+ * The page reconnects, the upgrade is refused, and /api/me's 401 shows the sign-in.
+ */
+const socketSession = new Map<WebSocket, string>();
+auth.onSessionEnded = (key) => {
+  for (const [ws, k] of socketSession) if (k === key) {
+    socketSession.delete(ws);
+    if (ws.readyState === ws.OPEN || ws.readyState === ws.CONNECTING) ws.close(4401, 'session ended');
+  }
+};
 /** One log line per page socket opening and closing, and each person's drops for /api/health (w4723, server/pageSockets.ts). */
 const pageSockets = new PageSockets<WebSocket>();
 /** Pages watching a live view (w1398): binary JPEG frames, never compressed (they do not compress). */
@@ -2873,8 +2886,13 @@ server.on('upgrade', (req, socket, head) => {
       socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
       return socket.destroy();
     }
+    const liveKey = auth.sessionKey(req);
     liveWss.handleUpgrade(req, socket, head, (ws) => {
       ws.on('error', () => undefined);
+      if (liveKey) {
+        socketSession.set(ws, liveKey);
+        ws.on('close', () => socketSession.delete(ws));
+      }
       if (!liveHub.addViewer(watch[1], ws, requesterOf(req).displayName)) ws.close(4404, 'no live view for this session');
     });
     return;
@@ -2884,20 +2902,24 @@ server.on('upgrade', (req, socket, head) => {
     return socket.destroy();
   }
   const user = auth.user(req)!;
+  const pageKey = auth.sessionKey(req);
   // w6762: the server's clock when the page's upgrade arrived, set beside the page's own on its ready line.
   const arrivedAt = Date.now();
   wss.handleUpgrade(req, socket, head, (ws) => {
     clients.set(ws, user);
+    if (pageKey) socketSession.set(ws, pageKey);
     alive.add(ws);
     ws.on('pong', () => alive.add(ws));
     ws.on('close', (code, reason) => {
       clients.delete(ws);
+      socketSession.delete(ws);
       pageSockets.closed(ws, code, reason.toString());
     });
     // A malformed frame (e.g. unmasked) emits 'error'; unhandled, that would kill the process.
     ws.on('error', (e) => {
       console.warn('websocket error:', e.message);
       clients.delete(ws);
+      socketSession.delete(ws);
     });
     // w6336: the page says when its first state is on screen (pageSockets.ready logs each phase); it sends nothing else.
     ws.on('message', (data, isBinary) => {
