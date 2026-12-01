@@ -1345,9 +1345,26 @@ logged either (unlike `test-history`); only the agent host writes there, outside
 and `cache/cargo` becomes a seed: watched under warn, read-only under on (`machine/sharedLockPaths.ts` `SHARED_SEED_DIRS`).
 `ffu-slot take` keeps it, because `workerCargoHome` keeps a CARGO_HOME inside the root. Unlike uv, pip or npm, nothing is
 merged back into the seed: cargo trusts what sits in its home (`registry/src` is unpacked source it builds as is), so one
-slot's entry must never reach another. A crate the seed lacks is downloaded once per slot. The cost is one copy of the seed per sandbox: 619 MB on biscuit (measured 2026-12-01,
-`du -sh cache/cargo`). Where the daemon's CARGO_HOME sits elsewhere in the root (LothDesktop's `tools/cargo`), `cache/cargo`
-may be empty, and each slot then downloads its crates once.
+slot's entry must never reach another. So the seed never grows, and the daily refresh of an idle sandbox's clones
+(`REFRESH_MS`) replaces its cargo clone with the seed again: a crate the seed lacks is downloaded once per slot per refresh,
+about daily. The path stays the same, so only the downloads repeat, not the build. The cost is one copy of the seed per
+sandbox: 619 MB on biscuit (measured 2026-12-01, `du -sh cache/cargo`). Where the daemon's CARGO_HOME sits elsewhere in the
+root (LothDesktop's `tools/cargo`), `cache/cargo` may be empty, and each slot then downloads its crates.
+
+Two costs of this, from review w7445:
+- **An ffu slot's warm target and another sandbox's CARGO_HOME.** Cargo's fingerprint holds each registry crate's source
+  path, so a target built with one sandbox's CARGO_HOME rebuilds every dependency when a worker from another sandbox builds
+  in it (w7445 measured it on m5 with cargo 1.94.0: `Dirty itoa v1.0.11: the path to the source changed`). A cold ffu build
+  took 221 to 366 s (docs/ffu-sandboxes.md). So `ffu-slot take` records the CARGO_HOME each slot was last built with
+  (`slots.json` `cargoHome`) and offers a free slot first to a taker with the same one, then by branch, then the warmest; a
+  take of a slot built with another prints that its dependencies rebuild once.
+- **It isolates less for ffu builds than it seems.** A slot's `ffu-sandboxes/<slot>/target` is still shared by whoever takes
+  the slot next, build-script output and rlibs included; that is `ffu-sandboxes`' own route (the table above).
+
+"on" is not held off by a missing cargo (or dotnet) clone (`sharedLockBlockers`): under "on" a sandbox's env names its own
+folder whether or not the clone is made, and a tool with no merge rule loses only a download. Without this, every sandbox
+made before cargo joined `SLOT_CACHE_TOOLS` would hold "on" to warn for the whole daemon run after the deploy, since the
+daemon decides "on" once at its start and clones one sandbox per 10-minute tick.
 
 biscuit's warn lines from 2026-12-01 08:00 to 13:00 UTC, after the slot Claude homes, read by w5616 from the daemon's log:
 `test-history/` top 20 (each slot's own folder since #1813), `repo/config` 6 (the store lock's route), `claude/plugins/

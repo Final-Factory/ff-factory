@@ -90,7 +90,9 @@ export interface SlotCacheTool {
  * INSTALLATION_COMPLETE. UPM's cache is a registry mirror, named by package and version. .NET's CLI home holds a
  * first-run sentinel and tool shims: the slot's own. cargo (w5616): CARGO_HOME, the slot's own and never merged back,
  * because cargo trusts what sits in it (`registry/src` is unpacked source it builds as is), so one slot's entry must never
- * reach another; a crate the seed lacks is downloaded once per slot. ffu-slot `take` keeps it (sharedCaches.ts workerCargoHome keeps a home inside the root).
+ * reach another; the seed never grows, so a crate it lacks is downloaded again after each daily refresh (REFRESH_MS) of the
+ * slot's clone. ffu-slot `take` keeps it (sharedCaches.ts workerCargoHome keeps a home inside the root), and offers a slot first
+ * to the taker whose CARGO_HOME built it (ffuSlots.ts `cargoHome`: cargo rebuilds a dependency whose source path changed).
  */
 export const SLOT_CACHE_TOOLS: readonly SlotCacheTool[] = [
   {
@@ -744,7 +746,10 @@ export function sharedLockLine(
 /**
  * What keeps "on" from applying: a sandbox with no clones yet (its agents would download everything again), one that lacks
  * some of its caches (its agents would be refused writes to the shared seeds they still use; counted cache by cache, w6284),
- * or no root.
+ * or no root. w5616 (review w7445): a missing clone of a tool with no merge rule (cargo, dotnet) does not count: under "on"
+ * its env already names the slot's own folder (slotCacheEnv), so its agents download into it and nothing is refused, and a
+ * tool added to SLOT_CACHE_TOOLS after a sandbox's clones were made would otherwise hold "on" off on every machine for the
+ * whole daemon run after the deploy (the daemon decides "on" once, at its start).
  */
 export function sharedLockBlockers(
   root: string | undefined,
@@ -763,7 +768,7 @@ export function sharedLockBlockers(
   const none = ids.filter((s) => !readMarker(slotCacheDir(root, s)));
   const part = ids
     .filter((s) => !none.includes(s))
-    .map((s) => ({ s, miss: missingSlotCaches(root, s, platform) }))
+    .map((s) => ({ s, miss: missingSlotCaches(root, s, platform).filter((dir) => SLOT_CACHE_TOOLS.find((t) => t.dir === dir)?.merge) }))
     .filter((x) => x.miss.length > 0);
   return [
     ...linked.map(

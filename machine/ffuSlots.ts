@@ -89,6 +89,12 @@ export interface FfuSlot {
   usedAt?: string;
   /** w6484: the holder a sweep freed it from, so work found in it later is rescued under that holder's name and told to it. */
   freedFrom?: string;
+  /**
+   * w5616 (review w7445): the CARGO_HOME its target was last built with. Cargo's fingerprint holds each registry crate's source
+   * path, so a take with another CARGO_HOME (each sandbox has its own, slotCaches.ts) rebuilds every dependency once; a free slot
+   * goes first to a taker with the same one.
+   */
+  cargoHome?: string;
 }
 
 /** w5885: work a freed slot's holder had left in it, kept on a branch of the shared clone (and pushed to origin when it could be). */
@@ -921,9 +927,13 @@ export function takeSlot(d: FfuSlotDeps, o: TakeOptions = {}): string {
       const free = held.length < FFU_SLOTS_PER_WORKER ? st.slots.filter((s) => s.holder !== d.session && verdict.get(s)?.free && !barred(s)) : [];
       const used = (s: FfuSlot) => Date.parse(s.usedAt ?? '') || 0;
       const onBranch = o.branch ? free.filter((s) => s.branch === o.branch) : [];
+      // w5616 (review w7445): a slot last built with this taker's CARGO_HOME first (its sandbox's own cargo clone), so the warm
+      // target's dependencies are not rebuilt (cargo: "the path to the source changed"); then the branch; then the warmest.
+      const home = slotCargoHome(d);
+      const sameHome = (l: FfuSlot[]) => (home ? l.filter((s) => s.cargoHome === fwd(home)) : []);
       // A slot with no work to save goes before one whose holder's work must be rescued first.
       const clean = (l: FfuSlot[]) => l.filter((s) => !verdict.get(s)?.rescue);
-      const pool = [onBranch, free].map((l) => (clean(l).length ? clean(l) : l)).find((l) => l.length) ?? [];
+      const pool = [sameHome(onBranch), sameHome(free), onBranch, free].map((l) => (clean(l).length ? clean(l) : l)).find((l) => l.length) ?? [];
       pick = pool.sort((a, b) => used(b) - used(a))[0];
       // No other slot to lease (or at the cap): a slot of your own with no work switches to the branch, the least used first.
       const own = () => [...held].reverse().find((s) => !checkoutWork(d, s.id));
@@ -947,7 +957,8 @@ export function takeSlot(d: FfuSlotDeps, o: TakeOptions = {}): string {
       if (pick && pick.holder !== d.session) {
         const v = verdict.get(pick);
         if (v?.rescue) (st.rescues ??= []).push(rescueWork(d, pick));
-        d.say(`ffu-slot: took ${pick.id}${pick.branch ? ` (last on ${pick.branch})` : ''}${held.length ? `, beside your ${held.map((s) => s.id).join(', ')}` : ''}: ${v?.why}\n`);
+        const other = pick.cargoHome && slotCargoHome(d) && pick.cargoHome !== fwd(slotCargoHome(d)!) ? '; its target was built with another sandbox\'s CARGO_HOME, so its dependencies rebuild once' : '';
+        d.say(`ffu-slot: took ${pick.id}${pick.branch ? ` (last on ${pick.branch})` : ''}${held.length ? `, beside your ${held.map((s) => s.id).join(', ')}` : ''}: ${v?.why}${other}\n`);
       }
     }
     if (!pick) {
@@ -978,6 +989,9 @@ export function takeSlot(d: FfuSlotDeps, o: TakeOptions = {}): string {
     pick.holder = d.session;
     delete pick.freedFrom;
     pick.usedAt = at;
+    const builtWith = slotCargoHome(d);
+    if (builtWith) pick.cargoHome = fwd(builtWith);
+    else delete pick.cargoHome;
     // A rescue is listed a fortnight; its branch stays until someone deletes it. One not on origin yet stays listed (w6803).
     if (st.rescues) st.rescues = st.rescues.filter((r) => !r.pushed || d.now() - Date.parse(r.at) < 14 * 24 * 3_600_000);
     writeSlotState(d.root, st);

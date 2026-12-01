@@ -1245,3 +1245,31 @@ test("review w6394: ensure past its deadline (the create answered) replaces no f
   assert.equal(fs.readFileSync(path.join(uv, "cold"), "utf8"), "cold");
   assert.match(line!, /not replaced: [^(]*uv/);
 });
+
+test("w5616 (review w7445): cargo has no merge rule, and a crate a slot downloaded never reaches the seed on a refresh", async (t) => {
+  assert.equal(SLOT_CACHE_TOOLS.find((x) => x.dir === "cargo")?.merge, undefined, "cargo trusts its home: never merged back");
+  const p = pool(t, [{ id: "slot1", idle: true }]);
+  put(seedDir(p.root, "cargo", "registry", "cache", "seed.crate"), "seed");
+  await p.caches.tick();
+  const own = path.join(slotCacheDir(p.root, "slot1"), "cargo", "registry", "cache");
+  assert.equal(fs.readFileSync(path.join(own, "seed.crate"), "utf8"), "seed");
+  put(path.join(own, "x.crate"), "planted");
+  p.clock.t += REFRESH_MS + QUIET_MS + 1_000;
+  await p.caches.tick();
+  assert.ok(!fs.existsSync(seedDir(p.root, "cargo", "registry", "cache", "x.crate")), "the seed never takes a slot's crate");
+  assert.ok(!fs.existsSync(path.join(own, "x.crate")), "the refresh makes the clone from the seed again");
+  assert.equal(fs.readFileSync(path.join(own, "seed.crate"), "utf8"), "seed");
+});
+
+test("w5616 (review w7445): a clone made before cargo joined the list does not hold \"on\" off; one lacking a merged cache still does", (t) => {
+  const root = tmp(t);
+  const before = SLOT_CACHE_TOOLS.map((x) => x.dir).filter((d) => d !== "cargo");
+  const dir = writeMarker(root, "slot1", before);
+  for (const d of before) fs.mkdirSync(path.join(dir, d), { recursive: true });
+  assert.deepEqual(missingSlotCaches(root, "slot1"), ["cargo"], "cargo is still made by the next pass");
+  assert.deepEqual(sharedLockBlockers(root, ["slot1"]), [], "but under on its env names the slot's own folder already");
+  fs.rmSync(path.join(dir, "uv"), { recursive: true });
+  const held = sharedLockBlockers(root, ["slot1"]);
+  assert.equal(held.length, 1);
+  assert.match(held[0], /^sandbox slot1 lacks 1 of its \d+ cache clones \(uv;/, "uv merges back: its seed is still in use");
+});

@@ -1116,3 +1116,23 @@ test('w7295: a take never resets a dirty released checkout: its changes become a
   assert.match(b.said.join(''), /saved released's work in slot1 \([0-9a-f]{8}\) on branch rescue\/ffu-slot\/slot1-released-/);
   assert.ok(!fs.existsSync(path.join(wt, 'late.rs')), 'reset only once saved');
 });
+
+test("w5616 (review w7445): a free slot goes first to a taker whose CARGO_HOME built it, before a warmer one; a take with another home is told its dependencies rebuild", (t) => {
+  const { root, remote } = world(t);
+  const home = (sb: string) => path.join(root, 'cache', 'slots', sb, 'cargo');
+  const fwd = (p: string) => p.split(path.sep).join('/');
+  const a = { ...deps(root, 'aaaa1111', { live: ['aaaa1111', 'bbbb2222'] }), cargoHome: home('slotA') };
+  const b = { ...deps(root, 'bbbb2222', { live: ['aaaa1111', 'bbbb2222'] }), cargoHome: home('slotB'), now: () => Date.now() + 60_000 };
+  assert.equal(takeSlot(a, { remote }), 'slot1');
+  assert.equal(takeSlot(b, { remote }), 'slot2');
+  assert.equal(readSlotState(root).slots.find((s) => s.id === 'slot1')?.cargoHome, fwd(home('slotA')));
+  assert.deepEqual(releaseSlot(a), ['slot1']);
+  assert.deepEqual(releaseSlot(b), ['slot2']);
+  const a2 = { ...deps(root, 'cccc3333', { live: ['cccc3333'] }), cargoHome: home('slotA') };
+  assert.equal(takeSlot(a2, { remote }), 'slot1', "slotA's home built slot1: it goes first though slot2 was used later");
+  assert.doesNotMatch(a2.said.join(''), /another sandbox's CARGO_HOME/);
+  const c = { ...deps(root, 'dddd4444', { live: ['cccc3333', 'dddd4444'] }), cargoHome: home('slotC') };
+  assert.equal(takeSlot(c, { remote }), 'slot2');
+  assert.match(c.said.join(''), /built with another sandbox's CARGO_HOME, so its dependencies rebuild once/);
+  assert.equal(readSlotState(root).slots.find((s) => s.id === 'slot2')?.cargoHome, fwd(home('slotC')), 'it now records the new home');
+});
