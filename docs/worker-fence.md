@@ -240,8 +240,9 @@ project folder and its `<id>/` folder; w5563, docs/transcript-seal.md), and from
 `<root>/repo` stays writable: each sandbox is a git worktree of it, and git keeps the worktree's index, objects and refs
 there. With `repo` read-only (the first version of #1115), a fenced commit in a sandbox failed: "Unable to create
 '.../repo/.git/worktrees/s1/index.lock': Operation not permitted" (w5333, measured on a stand-in root; the live test
-in `server/workerFence.test.ts` now commits in a worktree). The harness's own text guard keeps a careless agent's tools off it, which a script file gets past. The agent's environment adds `CLAUDE_CODE_TMPDIR=<root>/tmp/claude-code` (Claude Code's task output
-and its `/tmp/cc-socks` messaging socket move there) and `DISABLE_AUTOUPDATER=1` (the updater writes `~/.local/share/claude`). uv's folders are not set by the fence: `sandboxUvEnv`
+in `server/workerFence.test.ts` now commits in a worktree). The harness's own text guard keeps a careless agent's tools off it, which a script file gets past. The agent's environment adds `CLAUDE_CODE_TMPDIR` (Claude Code's task output
+and its `/tmp/cc-socks` messaging socket move there): an agent's own temp folder, `<root>/tmp/ffa-<id>`, on every OS
+(w5616, `sessionTempEnv` in `server/cleanup.ts`), and `<root>/tmp/claude-code` only for a launch without one and `DISABLE_AUTOUPDATER=1` (the updater writes `~/.local/share/claude`). uv's folders are not set by the fence: `sandboxUvEnv`
 gives every sandbox agent and its editor the workers' ones (w5693, w5745; docs/worker-root.md 2.8).
 
 ## Reads: the daemon's folder, secrets and root.json are closed (w5546, every OS)
@@ -631,9 +632,17 @@ folder and flags it, refusing nothing. It logs paths and the reading program onl
   id (letters, digits, `.`, `_` and `-`, at most 64) names nobody, and a process below a live host is always named by its
   host, never by its environment.
 - The allowlist: the work folder; `%SystemRoot%`, `%ProgramFiles%`, `%ProgramFiles(x86)%` and `%ProgramData%` (lothsahn's
-  w6599 answer kept ProgramData readable); a drive's root and the folders above the work folder, as paths only. Each entry
-  carries its reason in the code. Profiles (`C:\Users\...`) and Public are not on it: a read there is what the log is for. A
-  new entry comes by a harness PR with its reason (lothsahn: "Workers should have to justify allowlists for files or folders
+  w6599 answer kept ProgramData readable); every drive's root and the folders above the work folder, as paths only. Each
+  entry carries its reason in the code. From LothDesktop's tally (report r411), lothsahn on 2026-12-01: "Allow r411's (a)
+  list in w6599's fence, nothing more", so it also holds: Unity's per-user caches (`%LOCALAPPDATA%\Unity`,
+  `AppData\LocalLow\Unity`, `.mono`); `.terminfo`; `C:\Users\Default` and `C:\Users\Public`; `C:\Users`, the INetCache and
+  INetCookies folders and every folder on PATH, each the folder alone; and, when the daemon's folder is outside the work
+  folder (LothDesktop's `D:\work\ffw\daemon`), its `gh-app\bin`, `src`, `app`, `logs`, `python-*` and `node*`. Two more are
+  decided in the daemon, not the helper (`readAllowedFor`): a program lookup in a PATH folder (`<dir>\<name>` with a PATHEXT
+  extension or `.lnk`, and msys's `<dir>.exe`/`<dir>.lnk`; a file without one stays flagged, since a lookup cannot be told
+  from a read by its path), and a run's own `gh-app\sessions\<its session>` (another session's stays flagged). The rest of
+  the profile (`.ssh`, `.netrc`, `.claude`, `.gitconfig`, AppData), the daemon's `gh-app`, `hosts`, `secrets` and
+  `daemon.json`, and git's walk up above the daemon's folder (a harness fix, w7343) stay flagged. A new entry comes by a harness PR with its reason (lothsahn: "Workers should have to justify allowlists for files or folders
   they can access--then have those added to the harness as needed"), never granted ad hoc.
 - daemon.json `readLog`: `warn` (unset: the default) or `off`, which starts no session and stops one an earlier daemon left
   behind (with the elevated helper, the daemon then never opens its pipe, and the helper starts no session without a client);
@@ -1270,6 +1279,26 @@ The watch sees two levels, so a worktree's writes deeper in `repo` (objects, ref
 counted. Atomic temps (`<name>.tmp.<random>`) used up `claude/`'s 20 names an hour four times that day. Since
 `ATOMIC_TMP` (`machine/slotCaches.ts`) they key and log as the file they become.
 
+m5's warn day, 2026-11-29 00:07:58 to 18:00:22 UTC (macOS; read by w5616's second worker): 640 lines.
+
+| Folder | Lines | What writes it | Route |
+|---|---|---|---|
+| `tmp/zshXXXXXX` | 258, plus 8 of the 20-names cap | zsh here-documents of every worker (`TMPPREFIX=<root>/tmp/zsh` from the macOS fence's env) | done: each agent's own temp folder (below) |
+| `claude/` top and `sessions`, `shell-snapshots`, `plugins`, `backups`, `session-env` | 212 | every Claude Code session | a Claude home per slot (`slotClaudeHome`, below) |
+| `tmp/claude-code` | 20 | Claude Code's temp and messaging socket (`CLAUDE_CODE_TMPDIR` from the macOS fence's env) | done: each agent's own temp folder (below) |
+| `unity-slots/shell-groups` | 20 | each worker's shell (`machine/shellGroups.ts`) | the daemon's rpc, or a per-slot folder |
+| `repo/config`, `FETCH_HEAD`, `objects` | 24 | git in a worktree sandbox | slot repos and `store_lock on` |
+| `test-history/` | 14 | the game repo's test recorder | the daemon writes it, or a per-slot folder |
+| `ffu-sandboxes`, `cache/cargo`, `tmp/bench-status`, `home/.unity-mcp` | 9 | ffu-slot, cargo, the bench queue client, the editor's HOME | each its own route |
+
+**Session temp for zsh and Claude Code** (w5616, every OS). `sessionTempEnv` (`server/cleanup.ts`) gives each agent
+`TMPPREFIX=<its temp>/zsh` and `CLAUDE_CODE_TMPDIR=<its temp>` beside TMP, TEMP and TMPDIR, and the daemon spreads
+the fence's env before it (`machine/daemon.ts`, the agent launch env), so the two shared folders are only the fallback
+of a launch with no temp folder of its own. Claude Code (2.1.299, measured in its bundle) keeps its socket at
+`<CLAUDE_CODE_TMPDIR>/cc-socks/<pid>.sock` when that path is at most 103 bytes, else in `/tmp`; with a 36-character
+session id under `/Users/<name>/ffw/tmp` it is about 90 (`server/w5616SessionTemp.test.ts`). On Linux
+`XDG_RUNTIME_DIR`, when set, still holds the socket.
+
 **Signals and abstract sockets on Linux.** Every Landlock run is scoped for signals at ABI 6+ (`SCOPE_SIGNAL`), and
 each worker is its own domain. So a worker's signal to the daemon or to a peer slot's processes is already refused:
 `kill -0` of the daemon from a worker gave "Operation not permitted" (biscuit, 2026-11-28). `ff-landlock.py
@@ -1486,7 +1515,8 @@ determined forger. The broker runs only on macOS: elsewhere there is no worker f
 (Linux `/proc`, Windows CIM) as the same user, and the daemon hands it nothing.
 
 zsh writes heredocs under `TMPPREFIX` (default `/tmp/zsh`), refused by the fence ("can't create temp file for here
-document"); the fence's environment sets `TMPPREFIX=<root>/tmp/zsh`.
+document"). An agent's own temp folder sets `TMPPREFIX=<root>/tmp/ffa-<id>/zsh` on every OS (w5616); the fence's
+environment sets `TMPPREFIX=<root>/tmp/zsh` only for a launch without one.
 
 ## The agents' PATH folders (w5863, w5899, macOS and Linux)
 

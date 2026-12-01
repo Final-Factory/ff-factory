@@ -216,6 +216,80 @@ export function fetchedRunnerName(dir: string, sha: string): string | undefined 
 }
 
 /**
+ * w7327 (LothDesktop, 2026-12-01): PowerShell, run elevated before the install step's folder check, that removes the links
+ * in the old runner's own code cache (`code\<sha>`), and nothing else. A runner from before
+ * review w7275 N5 kept the archive's links there (AGENTS.md, a
+ * link to CLAUDE.md), the folder check refuses any link, and that runner made them again each hour, so no update could
+ * replace it. The files stay: w7354 reads main's runner from them, and main's runner leaves no link there.
+ *
+ * Unlinked only when the folder and `code` pass the runner's own rule (baselineRunner.ps1 `Locked`): no link, owned by
+ * Administrators or SYSTEM (never the account running this, review w7388 P1), and nobody else granted more than read and run; the folder's
+ * rights its own. Anything else is left as it is (FFW-KEPT), and the folder check refuses as before. Nothing is
+ * followed: each entry is looked at first, a link (a symbolic link or a junction, file or folder) is removed as itself, and
+ * only a folder that is no link and passes the same rule is walked into (review w7387 P2: then nobody but an
+ * administrator can swap it for a link mid-walk; one that fails stops the walk, FFW-KEPT). No file is deleted. No argument comes from a worker: the folder is the install's own.
+ *
+ * Review w7388 P1: only Administrators and SYSTEM are trusted, as prep trusts (readLogTaskPrepPs `$ok`). Not the account
+ * running the step: elevated, that is the person's own, which on BEAST is the account workers run under, so a folder a
+ * worker made would pass. `testOnlySid` is for the tests alone, which run unelevated and own their tree; the install step
+ * never passes it.
+ */
+export function baselineClearCodePs(dir: string, testOnlySid?: string): string {
+  const q = dir.replace(/'/g, "''");
+  if (testOnlySid !== undefined && !/^S-1-5-21(-\d+){4}$/.test(testOnlySid)) throw new Error(`not an account SID: ${testOnlySid}`);
+  const extra = testOnlySid ? `, '${testOnlySid}'` : '';
+  return `$ErrorActionPreference = 'Stop'
+$st = [Security.Principal.SecurityIdentifier]
+$okSids = @('S-1-5-32-544', 'S-1-5-18'${extra})
+function Locked([IO.FileSystemInfo]$i, [bool]$own) {
+  if (-not $i.Exists) { return "$($i.FullName) is not there" }
+  if ($i.Attributes -band [IO.FileAttributes]::ReparsePoint) { return "$($i.FullName) is a link" }
+  $acl = $i.GetAccessControl()
+  if ($own -and -not $acl.AreAccessRulesProtected) { return "$($i.FullName) inherits its parent's rights" }
+  $o = $acl.GetOwner($st).Value
+  if ($okSids -notcontains $o) { return "$($i.FullName) is owned by $o" }
+  foreach ($r in $acl.GetAccessRules($true, $true, $st)) {
+    $id = $r.IdentityReference.Value
+    if ($r.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow -or $okSids -contains $id) { continue }
+    if (([int64][int]$r.FileSystemRights -band (-bnot [int64]0x1200a9)) -ne 0) { return "$($i.FullName) lets $id do more than read and run" }
+  }
+  return ''
+}
+function Unlink([IO.FileSystemInfo]$i) {
+  $i.Refresh()
+  # review w7388 P3: gone mid-walk reads as Attributes -1, every bit set; leave it, nothing to remove
+  if (-not $i.Exists -and [int]$i.Attributes -eq -1) { return }
+  if ($i.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+    if ($i -is [IO.DirectoryInfo]) { [IO.Directory]::Delete($i.FullName, $false) } else { [IO.File]::Delete($i.FullName) }
+    $script:links++
+    return
+  }
+  if ($i -is [IO.DirectoryInfo]) {
+    # review w7387 P2: walk into a folder only once it passes the same rule, so nobody but an administrator can swap it
+    $why = Locked $i $false
+    if ($why) { throw "FFW-KEPT $why" }
+    foreach ($c in $i.GetFileSystemInfos()) { Unlink $c }
+  }
+}
+$d = [IO.DirectoryInfo]::new('${q}')
+$c = [IO.DirectoryInfo]::new([IO.Path]::Combine($d.FullName, 'code'))
+if (-not $d.Exists -or -not $c.Exists) { 'FFW-NOCODE'; exit 0 }
+$why = Locked $d $true
+if (-not $why) { $why = Locked $c $false }
+if ($why) { "FFW-KEPT $why"; exit 0 }
+$script:links = 0
+try {
+  foreach ($e in $c.GetFileSystemInfos()) { Unlink $e }
+} catch {
+  $m = "$($_.Exception.Message)"
+  if ($m -like 'FFW-KEPT *') { "$m (after $script:links link(s) removed)"; exit 0 }
+  throw
+}
+"FFW-UNLINKED $script:links"
+`;
+}
+
+/**
  * Runs elevated (Windows): the folder made admin-only (the read log's prep, readLogTaskPrepPs), the runner copied in from
  * this code (in the protected copy, the checked copy, w7036) and checked by its hash after the write, runner.conf written
  * (the machine's mode kept), the task registered and started. `powershell` is System32's (elevatedTools).
@@ -230,7 +304,15 @@ export async function installBaselineRunner(o: { machine: string; powershell: st
     if (refused) throw new Error(`the baseline runner's folder${when}: ${refused.trim()}; refused (nothing registered, nothing deleted): an administrator looks at it`);
     if (p.code !== 0 || !/^FFW-READY /m.test(p.stdout)) throw new Error(`making ${dir} admin-only${when} exited ${p.code}: ${(p.stderr || p.stdout).trim().slice(-300)}`);
   };
-  await prep('');
+  // the links in the old runner's code cache first: one from before review w7275 N5 kept the archive's links there, which prep refuses
+  const cleared = await o.run('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', baselineClearCodePs(dir)]);
+  const cl = /^FFW-UNLINKED (\d+)$/m.exec(cleared.stdout);
+  try {
+    await prep('');
+  } catch (e) {
+    const kept = /^FFW-KEPT (.*)$/m.exec(cleared.stdout)?.[1] ?? (cl || /^FFW-NOCODE$/m.test(cleared.stdout) ? undefined : (cleared.stderr || cleared.stdout).trim().slice(-200));
+    throw kept ? new Error(`${(e as Error).message} (the links in its code cache were not removed: ${kept})`) : e;
+  }
   // w7354: a runner that replaced itself with main's under enforce is kept, not overwritten by this (maybe older) code.
   // Read only from the folder just checked admin-only: runner.conf, status and the commit the runner fetched.
   const status = readBaselineStatus(dir);
@@ -259,6 +341,7 @@ export async function installBaselineRunner(o: { machine: string; powershell: st
   for (const f of fs.readdirSync(dir)) if (/^runner-[0-9a-f]{12}\.ps1$/.test(f) && f !== r.name) fs.rmSync(path.win32.join(dir, f), { force: true });
   const st = await o.run('schtasks.exe', ['/run', '/tn', BASELINE_TASK]);
   const out = [...(keepLine ? [keepLine] : []), `The baseline runner (w7248, warn only): the ${BASELINE_TASK} task runs ${runner} as SYSTEM at boot and every hour, from a folder only administrators can write; it fetches ff-factory main and records what it would run.`];
+  if (cl && Number(cl[1]) > 0) out.push(`The old runner's code cache in ${path.win32.join(dir, 'code')} held ${cl[1]} link(s), removed as links (nothing followed, no file deleted).`);
   if (st.code !== 0) out.push(`WARNING: the ${BASELINE_TASK} task is registered but did not start now (${(st.stderr || st.stdout).trim().slice(-200)}); it runs at the next hour.`);
   return out;
 }
