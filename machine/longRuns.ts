@@ -349,6 +349,14 @@ function joinJobReal(helper: string, pid: number, mode: CapsMode): Promise<boole
   });
 }
 
+/** How long past a run's limit its record may stand: the keeper has ended it by then. */
+const LIMIT_SLACK_MS = 3600_000;
+/**
+ * A record past its run's limit and an hour more: its keeper ended the run at the limit, so a live pid now is one Windows
+ * reused within the same boot (review w7429 finding 3), and the record goes.
+ */
+export const pastLimit = (r: Pick<LongRun, 'startedAt'>, now = Date.now()): boolean => now > Date.parse(r.startedAt) + MAX_RUN_S * 1000 + LIMIT_SLACK_MS;
+
 /** The runs this daemon started that are still alive, from their records. */
 export function liveRuns(d: Pick<LongRunsDeps, 'dir' | 'alive'>, boot = bootFor(d.alive ?? pidAlive)): LongRun[] {
   const alive = d.alive ?? pidAlive;
@@ -362,7 +370,7 @@ export function liveRuns(d: Pick<LongRunsDeps, 'dir' | 'alive'>, boot = bootFor(
   for (const n of names) {
     try {
       const r = JSON.parse(fs.readFileSync(path.join(d.dir, n), 'utf8')) as LongRun;
-      if (alive(r.pid) && !lockDeadSinceBoot(Date.parse(r.startedAt), r.pid, boot, oursFor(alive))) out.push(r); // w7132
+      if (alive(r.pid) && !pastLimit(r) && !lockDeadSinceBoot(Date.parse(r.startedAt), r.pid, boot, oursFor(alive))) out.push(r); // w7132
       else fs.rmSync(path.join(d.dir, n), { force: true });
     } catch {
       // a half-written record: the next look
@@ -375,20 +383,28 @@ export function liveRuns(d: Pick<LongRunsDeps, 'dir' | 'alive'>, boot = bootFor(
  * At the daemon's start: the runs an earlier daemon started that still live (their keepers outlive it, w6367) are named in
  * the log, then watched every minute, and their end is logged and their record removed. Their exit code is not known
  * here (the keeper is no child of this daemon), and runs/stop cannot reach them (no stdin); they end by themselves or at
- * their limit. Returns the watch's stop.
+ * their limit. A record from before the PC's boot, or past its limit (pastLimit), is no survivor whatever its pid
+ * (liveRuns drops it). Returns the watch's stop. `o` is for tests: the boot and the clock.
  */
-export function adoptSurvivors(d: Pick<LongRunsDeps, 'dir' | 'alive' | 'log'>, everyMs = 60_000): () => void {
+export function adoptSurvivors(d: Pick<LongRunsDeps, 'dir' | 'alive' | 'log'>, everyMs = 60_000, o: { boot?: number; now?: () => number } = {}): () => void {
   const alive = d.alive ?? pidAlive;
-  const runs = liveRuns(d);
+  const now = o.now ?? Date.now;
+  const runs = liveRuns(d, bootFor(alive, o.boot));
   for (const r of runs) d.log(`long runs: ${r.id} (${r.name}) of ${r.sandbox} survived the daemon's start: keeper pid ${r.pid} still runs (started ${r.startedAt}); watched for its end (w6367)`);
   if (!runs.length) return () => undefined;
   const left = new Map(runs.map((r) => [r.id, r]));
   const t = setInterval(() => {
     for (const [id, r] of left) {
-      if (alive(r.pid)) continue;
+      const up = alive(r.pid);
+      const late = pastLimit(r, now());
+      if (up && !late) continue;
       left.delete(id);
       fs.rmSync(path.join(d.dir, `${id}.json`), { force: true });
-      d.log(`long runs: ${id} (${r.name}) of ${r.sandbox} ended: keeper pid ${r.pid} gone, exit code unknown (an earlier daemon started it) (w6367)`);
+      d.log(
+        up
+          ? `long runs: ${id} (${r.name}) of ${r.sandbox} ended: past its ${MAX_RUN_S / 3600} h limit, so pid ${r.pid} is no longer its keeper (a reused pid), exit code unknown (w6367)`
+          : `long runs: ${id} (${r.name}) of ${r.sandbox} ended: keeper pid ${r.pid} gone, exit code unknown (an earlier daemon started it) (w6367)`,
+      );
     }
     if (!left.size) clearInterval(t);
   }, everyMs);
@@ -441,6 +457,12 @@ export function longRunsRpcHandlers(d: LongRunsDeps): Record<string, RpcHandler>
     'runs/stop': (c, b) => {
       // Through the keeper's own stdin, never a pid: a record outlives its process, and Windows reuses pids (finding 7).
       const run = typeof b.id === 'string' ? mine.get(b.id) : undefined;
+      if (!run || run.sandbox !== c.sandbox) {
+        // Review w7429 finding 4: a run an earlier daemon started is live but out of reach (its keeper's stdin went with it).
+        const old = typeof b.id === 'string' ? liveRuns(d).find((r) => r.id === b.id && r.sandbox === c.sandbox) : undefined;
+        const end = old ? Date.parse(old.startedAt) + MAX_RUN_S * 1000 : NaN;
+        if (old) throw refuse(409, `runs/stop: ${old.id} was started by an earlier daemon, and only that daemon could tell its keeper to stop; it ends by itself or at its ${MAX_RUN_S / 3600} h limit${Number.isFinite(end) ? ` (${new Date(end).toISOString()})` : ''}`);
+      }
       if (!run || run.sandbox !== c.sandbox) throw refuse(404, `runs/stop: no live long run ${String(b.id)} this daemon started for your sandbox (one from before the daemon's last start ends at its ${MAX_RUN_S / 3600} h limit)`);
       if (!run.keeper.stop()) throw refuse(409, `runs/stop: ${String(b.id)} can no longer be told to stop; it ends at its ${MAX_RUN_S / 3600} h limit`);
       d.log(`long runs: stop sent to ${String(b.id)} for ${c.session} in ${c.sandbox}: keeper pid ${run.keeper.pid} ends its run's tree (w6367)`);

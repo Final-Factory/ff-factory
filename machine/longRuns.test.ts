@@ -290,8 +290,11 @@ test('runs/stop reaches only a keeper this daemon started for the caller\'s sand
   assert.ok(w.lines.at(-1)!.startsWith(`long runs: ${r.id} (nightly) of sb1 ended: keeper pid 4242 exit 143 (runs/stop)`), String(w.lines.at(-1)));
   await refused(() => h['runs/stop'](night, { id: r.id }), 404);
   // A record left by an earlier daemon (or a pid reused since) is never a target: only the keepers in this process are.
-  fs.writeFileSync(path.join(w.d.dir, 'lr-old.json'), JSON.stringify({ id: 'lr-old', pid: 4242, sandbox: 'sb1' }));
-  await refused(() => longRunsRpcHandlers(w.d)['runs/stop'](night, { id: 'lr-old' }), 404, /20 h limit/);
+  // Review w7429 finding 4: it is refused as out of reach, with the time its limit ends it; another sandbox's is not named.
+  fs.writeFileSync(path.join(w.d.dir, 'lr-old.json'), JSON.stringify({ id: 'lr-old', pid: 4242, sandbox: 'sb1', startedAt: new Date(Date.now() - 3600_000).toISOString() }));
+  const fresh = longRunsRpcHandlers(w.d);
+  await refused(() => fresh['runs/stop'](night, { id: 'lr-old' }), 409, /started by an earlier daemon.*20 h limit \(\d{4}-\d\d-\d\dT[\d:.]+Z\)/);
+  await refused(() => fresh['runs/stop']({ session: 'x', sandbox: 'sb2' }, { id: 'lr-old' }), 404);
   assert.equal(w.calls.filter((c) => c === 'stop').length, 1);
 });
 
@@ -344,6 +347,28 @@ test('adoptSurvivors: a run an earlier daemon started is named at start, watched
   assert.equal(fs.existsSync(path.join(w.d.dir, 'lr-a.json')), false);
   assert.deepEqual(adoptSurvivors({ dir: path.join(w.d.dir, 'none'), log: (l) => lines.push(l) })(), undefined, 'no records: nothing logged or watched');
   assert.equal(lines.length, 2);
+});
+
+test('adoptSurvivors: a record from before the boot, or past its limit, is no survivor though its pid lives (review w7429 findings 3, 5)', async () => {
+  const w = world();
+  fs.mkdirSync(w.d.dir, { recursive: true });
+  const boot = Date.now() - 3600_000;
+  const rec = (id: string, startedAt: number) => fs.writeFileSync(path.join(w.d.dir, `${id}.json`), JSON.stringify({ id, name: 'nightly', pid: 7, sandbox: 'sb1', startedAt: new Date(startedAt).toISOString() }));
+  rec('lr-preboot', boot - 2 * 3600_000); // written before the PC booted: pid 7 now is someone else's
+  rec('lr-stale', Date.now() - (MAX_RUN_S + 2 * 3600) * 1000); // past its limit and the hour's slack
+  rec('lr-now', Date.now() - 60_000);
+  const lines: string[] = [];
+  let clock = Date.now();
+  const stop = adoptSurvivors({ dir: w.d.dir, alive: () => true, log: (l) => lines.push(l) }, 5, { boot, now: () => clock });
+  assert.deepEqual(lines.map((l) => l.split(' ')[2]), ['lr-now'], 'only the run of this boot and within its limit is named');
+  assert.deepEqual(fs.readdirSync(w.d.dir).sort(), ['lr-now.json'], 'the other records go');
+  // Its pid stays alive past the limit (reused within the same boot): the watch ends it once, saying why.
+  clock += (MAX_RUN_S + 3601) * 1000;
+  await new Promise((r) => setTimeout(r, 30));
+  stop();
+  assert.equal(lines.length, 2);
+  assert.match(lines[1], /lr-now \(nightly\) of sb1 ended: past its 20 h limit, so pid 7 is no longer its keeper/);
+  assert.deepEqual(fs.readdirSync(w.d.dir), []);
 });
 
 test('the keeper\'s command line carries KEEPER_MARK, which Stop-FFDaemon spares (w6367)', () => {

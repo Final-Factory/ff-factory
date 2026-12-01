@@ -183,8 +183,16 @@ function Invoke-Native([string]$Exe, [string[]]$Argv) {
  * that drew that id would "have" wininit as a child, and the walk would end services.exe's tree with the runner's own
  * processes in it (and on a PC, whatever a reused id reaches).
  */
+/**
+ * A long run's keeper as Stop-FFDaemon spares it (w6367; review w7429 findings 1 and 2): a node (or its Low copy,
+ * `node-<size>-<mtime>[-<n>].exe`) whose command line is exactly `<node> -e "` then the keeper's opening comment (the mark), case-sensitive, as
+ * machine/longRuns.ts startKeeperReal starts it. Not the mark anywhere in a command line: a git grep or an editor that
+ * names it is neither spared by an update nor, with -Agents, killed with its tree.
+ */
+export const KEEPER_RX = String.raw`^"?[^"]*\\node(-[0-9]+-[0-9]+(-[0-9]+)?)?\.exe"? -e "/\*${KEEPER_MARK}\*/`;
+
 export const KILL_SET = `
-function Get-FFKillSet($all, $marks, $hosts, [bool]$Agents) {
+function Get-FFKillSet($all, $marks, $hosts, [bool]$Agents, [string]$KeeperRx = '') {
   $born = @{}
   foreach ($p in $all) { $born[[int]$p.ProcessId] = $p.CreationDate }
   $queue = New-Object System.Collections.Generic.Queue[int]
@@ -193,6 +201,7 @@ function Get-FFKillSet($all, $marks, $hosts, [bool]$Agents) {
     $c = [string]$p.CommandLine
     foreach ($m in $marks) { if ($c.IndexOf($m, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $queue.Enqueue([int]$p.ProcessId) } }
     if (-not $Agents) { foreach ($h in $hosts) { if ($c.IndexOf($h, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $null = $keep.Add([int]$p.ProcessId) } } }
+    if ($KeeperRx -and [string]$p.Name -cmatch '^node(-[0-9]+-[0-9]+(-[0-9]+)?)?\\.exe$' -and $c -cmatch $KeeperRx) { if ($Agents) { $queue.Enqueue([int]$p.ProcessId) } else { $null = $keep.Add([int]$p.ProcessId) } }
   }
   $kill = New-Object System.Collections.Generic.List[int]
   while ($queue.Count -gt 0) {
@@ -259,10 +268,9 @@ function Stop-FFDaemon([switch]$Agents) {
   if ($task) { $null = $task | Disable-ScheduledTask -ErrorAction SilentlyContinue; $task | Stop-ScheduledTask -ErrorAction SilentlyContinue }
   $marks = @(); $hosts = @()
   foreach ($d in $FFDirs) { $marks += (Join-Path $d 'app\\machine\\daemon.ts'); $marks += (Join-Path $d 'run-daemon.ps1'); $hosts += (Join-Path $d 'app\\machine\\agentHost.ts') }
-  $hosts += '${KEEPER_MARK}' # w6367: a long run's keeper outlives the daemon's restart, like an agent host
   if ($Agents) { $marks += $hosts }
   $all = @(Get-CimInstance Win32_Process -Property ProcessId, ParentProcessId, Name, CommandLine, CreationDate)
-  $kill = Get-FFKillSet $all $marks $hosts $Agents.IsPresent
+  $kill = Get-FFKillSet $all $marks $hosts $Agents.IsPresent '${KEEPER_RX}' # w6367: a long run's keeper outlives the daemon's restart, like an agent host
   # w7382: each process in the set is followed as the one the list saw (its id AND its start), never by id alone: an agent ends
   # with its host (node puts a plain child in a job that ends it when its parent goes), so its id is free before the kill
   # reaches it, and Windows reuses ids (w906). By id alone a newcomer that drew one would be killed, or waited on and named.
