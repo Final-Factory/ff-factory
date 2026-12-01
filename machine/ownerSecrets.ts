@@ -337,10 +337,19 @@ export interface ToolLegVerdict {
   name: string;
   ok: boolean;
   said: string;
+  /** w7440: the tool never ran (the probe guard refused it), so nothing about the leg was learnt. */
+  notRun?: true;
 }
 
+/** w6784's probe guard refusing a start (server/probeGuard.ts): code -1 with this text, and the tool never ran. */
+const PROBE_GUARD_REFUSAL = /not started: .*probe guard/;
+
 /** Judges one tool leg's exit; never quotes a line that could carry a token. Exported for tests. */
-export function judgeToolLeg(leg: Pick<OwnerToolLeg, 'name' | 'expect'>, r: { code: number; stderr?: string; timedOut?: boolean }): ToolLegVerdict {
+export function judgeToolLeg(leg: Pick<OwnerToolLeg, 'name' | 'expect'>, r: { code: number; stderr?: string; error?: string; timedOut?: boolean }): ToolLegVerdict {
+  // w7440: a guard refusal means the tool never ran, so the leg could not be judged: never read it as refused.
+  if (PROBE_GUARD_REFUSAL.test(r.stderr ?? '') || PROBE_GUARD_REFUSAL.test(r.error ?? '')) {
+    return { name: leg.name, ok: false, said: 'not run: the probe guard refused to start it (w6784), so the leg could not be judged', notRun: true };
+  }
   const tail = (r.stderr ?? '')
     .split(/\r?\n/)
     .map((l) => l.trim())
