@@ -141,7 +141,8 @@ export function realReaders(dir: string, sha: string, d: { sys?: string } = {}):
   const ps = (script: string, extra: Record<string, string> = {}) => {
     const sys = d.sys ?? systemDirectory();
     if (!sys) throw new Error('could not find the System32 folder Windows loaded kernel32.dll from');
-    return spawnSync(elevatedTools(sys).powershell, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script], { encoding: 'utf8', windowsHide: true, timeout: 120_000, env: { ...stepEnv(sys), ...extra } });
+    const psExe = elevatedTools(sys).powershell;
+    return spawnSync(psExe, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script], { encoding: 'utf8', windowsHide: true, timeout: 120_000, env: { ...stepEnv(sys), ...extra } });
   };
   const read = (f: string) => {
     try {
