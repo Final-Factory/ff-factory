@@ -77,6 +77,13 @@ export interface SlotCacheTool {
   env: string;
   /** How new entries go back to the seed; none: the clone is the slot's own (a tool home, not a cache). */
   merge?: MergeRule;
+  /**
+   * w5616 (reviews w7445, w7454): a missing clone of it does not hold "on" off (sharedLockBlockers). Only for a tool with no
+   * merge rule, whose clone is the slot's own: under "on" its env names the slot's folder even before the clone is made
+   * (slotCacheEnv), so its agents start it empty and nothing writes the seed. A tool with a merge rule never has it: until its
+   * clone is made, a missing one holds "on" off (slotCaches.test.ts pins this).
+   */
+  lateClone?: true;
   /** Not on this OS. */
   platforms?: NodeJS.Platform[];
 }
@@ -88,7 +95,11 @@ export interface SlotCacheTool {
  * pip: its http cache and built wheels are named by a hash. npm: _cacache is content-addressed (content-v2, index-v5).
  * NuGet: `<id>/<version>` with `.nupkg.metadata`, which NuGet writes last. Playwright: one folder per browser revision with
  * INSTALLATION_COMPLETE. UPM's cache is a registry mirror, named by package and version. .NET's CLI home holds a
- * first-run sentinel and tool shims: the slot's own.
+ * first-run sentinel and tool shims: the slot's own. cargo (w5616): CARGO_HOME, the slot's own and never merged back,
+ * because cargo trusts what sits in it (`registry/src` is unpacked source it builds as is), so one slot's entry must never
+ * reach another; the seed never grows, so a crate it lacks is downloaded again after each daily refresh (REFRESH_MS) of the
+ * slot's clone. ffu-slot `take` keeps it (sharedCaches.ts workerCargoHome keeps a home inside the root), and offers a slot first
+ * to the taker whose CARGO_HOME built it (ffuSlots.ts `cargoHome`: cargo rebuilds a dependency whose source path changed).
  */
 export const SLOT_CACHE_TOOLS: readonly SlotCacheTool[] = [
   {
@@ -111,7 +122,7 @@ export const SLOT_CACHE_TOOLS: readonly SlotCacheTool[] = [
     merge: { dirs: [{ top: /^[^.]/, depth: 1, done: ".nupkg.metadata" }] },
   },
   { dir: "upm", env: "UPM_CACHE_ROOT", merge: { files: [/^(?!.*\.lock$)./] } },
-  { dir: "dotnet", env: "DOTNET_CLI_HOME" },
+  { dir: "dotnet", env: "DOTNET_CLI_HOME", lateClone: true },
   {
     dir: "ms-playwright",
     env: "PLAYWRIGHT_BROWSERS_PATH",
@@ -119,6 +130,7 @@ export const SLOT_CACHE_TOOLS: readonly SlotCacheTool[] = [
       dirs: [{ top: /^[^.]/, depth: 0, done: "INSTALLATION_COMPLETE" }],
     },
   },
+  { dir: "cargo", env: "CARGO_HOME", lateClone: true },
 ];
 
 /** The determinism audit's own folder per slot (FF_DETERMINISM_AUDIT_DIR): made empty, never cloned or merged. */
@@ -637,7 +649,7 @@ export class SlotCaches {
 /**
  * The folders "warn" watches for writes the daemon did not make, and "on" makes read-only to workers: the seeds of the cloned
  * caches, players (the broker installs and launches; machine/playersBroker.ts), the Library seed and tools. cache/slots,
- * cache/uv-tools, cache/uv-bin, cache/xdg and cache/cargo stay worker-writable (docs/worker-root.md: cargo is the next stage).
+ * cache/uv-tools, cache/uv-bin and cache/xdg stay worker-writable; cache/cargo is a seed since w5616 (each slot's CARGO_HOME is its own).
  */
 export function sharedLockedFolders(root: string): string[] {
   const c = sharedCacheDir(root);
@@ -741,7 +753,10 @@ export function sharedLockLine(
 /**
  * What keeps "on" from applying: a sandbox with no clones yet (its agents would download everything again), one that lacks
  * some of its caches (its agents would be refused writes to the shared seeds they still use; counted cache by cache, w6284),
- * or no root.
+ * or no root. w5616 (review w7445): a missing clone of a `lateClone` tool (cargo, dotnet; no merge rule) does not count: under
+ * "on" its env already names the slot's own folder (slotCacheEnv), so its agents download into it and nothing is refused, and a
+ * tool added to SLOT_CACHE_TOOLS after a sandbox's clones were made would otherwise hold "on" off on every machine for the
+ * whole daemon run after the deploy (the daemon decides "on" once, at its start).
  */
 export function sharedLockBlockers(
   root: string | undefined,
@@ -760,7 +775,7 @@ export function sharedLockBlockers(
   const none = ids.filter((s) => !readMarker(slotCacheDir(root, s)));
   const part = ids
     .filter((s) => !none.includes(s))
-    .map((s) => ({ s, miss: missingSlotCaches(root, s, platform) }))
+    .map((s) => ({ s, miss: missingSlotCaches(root, s, platform).filter((dir) => !SLOT_CACHE_TOOLS.find((t) => t.dir === dir)?.lateClone) }))
     .filter((x) => x.miss.length > 0);
   return [
     ...linked.map(

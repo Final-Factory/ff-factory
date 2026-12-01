@@ -1293,7 +1293,7 @@ m5's warn day, 2026-11-29 00:07:58 to 18:00:22 UTC (macOS; read by w5616's secon
 | `unity-slots/shell-groups` | 20 | each worker's shell (`machine/shellGroups.ts`) | done: each slot's own subfolder `shell-groups/<sandbox>` (below) |
 | `repo/config`, `FETCH_HEAD`, `objects` | 24 | git in a worktree sandbox | slot repos and `store_lock on` |
 | `test-history/` | 14 | the game repo's test recorder | done: each slot's own subfolder `test-history/<sandbox>` (below) |
-| `ffu-sandboxes`, `cache/cargo`, `tmp/bench-status`, `home/.unity-mcp` | 9 | ffu-slot, cargo, the bench queue client, the editor's HOME | `tmp/bench-status`: done, a worker's ticket keeps it in its own temp folder (`benchStatusDir`); `home/.unity-mcp`: done, each fenced editor's own home (`editorHomeDir`, below); the rest each its own route |
+| `ffu-sandboxes`, `cache/cargo`, `tmp/bench-status`, `home/.unity-mcp` | 9 | ffu-slot, cargo, the bench queue client, the editor's HOME | `tmp/bench-status`: done, a worker's ticket keeps it in its own temp folder (`benchStatusDir`); `cache/cargo`: done, each slot's own clone ("Cargo home" below); `home/.unity-mcp`: done, each fenced editor's own home (`editorHomeDir`, below); the rest each its own route |
 
 **Unity slots mailbox** (w5616). Two folders in `<root>/unity-slots` were written by every slot, and each now has a route that
 is a folder of the writer's own. `unity-slot run --detach` writes `job-<id>.json` and `job-<id>.exit.json` to
@@ -1339,6 +1339,39 @@ the first write. That closes only when the per-slot fence shuts the top folder (
 slot-owned (`slotOwnedTop`). The editors' entries beside it in `home` (`.config`, `.local`, `.unity-mcp`) stay watched.
 The skip is per top-level name, so a file, or a name that is no sandbox id, written at the top of `home/workers` is not
 logged either (unlike `test-history`); only the agent host writes there, outside every fence (review of #1815, P3-2).
+
+**Cargo home** (w5616). With `sharedLock` warn or on, a sandbox worker's CARGO_HOME is its slot's own clone,
+`cache/slots/<sandbox>/cargo`, made from `cache/cargo` like the other slot caches (`machine/slotCaches.ts` `SLOT_CACHE_TOOLS`),
+and `cache/cargo` becomes a seed: watched under warn, read-only under on (`machine/sharedLockPaths.ts` `SHARED_SEED_DIRS`).
+`ffu-slot take` keeps it, because `workerCargoHome` keeps a CARGO_HOME inside the root. Unlike uv, pip or npm, nothing is
+merged back into the seed: cargo trusts what sits in its home (`registry/src` is unpacked source it builds as is), so one
+slot's entry must never reach another. So the seed never grows, and the daily refresh of an idle sandbox's clones
+(`REFRESH_MS`) replaces its cargo clone with the seed again: a crate the seed lacks is downloaded once per slot per refresh,
+about daily. The path stays the same, so only the downloads repeat, not the build. The cost is one copy of the seed per
+sandbox: 619 MB on biscuit (measured 2026-12-01, `du -sh cache/cargo`). Where the daemon's CARGO_HOME sits elsewhere in the
+root (LothDesktop's `tools/cargo`), `cache/cargo` may be empty, and each slot then downloads its crates.
+
+Two costs of this, from review w7445:
+- **An ffu slot's warm target and another sandbox's CARGO_HOME.** Cargo's fingerprint holds each registry crate's source
+  path, so a target built with one sandbox's CARGO_HOME rebuilds every dependency when a worker from another sandbox builds
+  in it (w7445 measured it on m5 with cargo 1.94.0: `Dirty itoa v1.0.11: the path to the source changed`). A cold ffu build
+  took 221 to 366 s (docs/ffu-sandboxes.md). So `ffu-slot take` records the CARGO_HOME each slot was last built with
+  (`slots.json` `cargoHome`: the one `take` exports, or for a Medium agent, which `take` exports none to, the one its
+  environment names, `<root>/cache/cargo` for a non-sandbox one; `(inherited)` only when that is not known). Among the slots
+  the usual order picks from (the branch's first, clean before one that needs a rescue: a holder's work, or anything
+  uncommitted in a released slot, review w7455), those built with the taker's home go first. Only when none was is a clean
+  slot built with it taken instead, so the preference never makes a rescue the usual order would not (review w7454: under
+  pin enforce a refused rescue fails the whole take). A take of a slot built with another home, or an unknown one, prints
+  that its dependencies rebuild once. The order runs git status at most once per slot and take, and only on the slots a tier
+  looks at: the branch's when it has one, else every free slot (review w7456).
+- **It isolates less for ffu builds than it seems.** A slot's `ffu-sandboxes/<slot>/target` is still shared by whoever takes
+  the slot next, build-script output and rlibs included; that is `ffu-sandboxes`' own route (the table above).
+
+"on" is not held off by a missing cargo (or dotnet) clone (`sharedLockBlockers`; the tools marked `lateClone` in
+`SLOT_CACHE_TOOLS`, and only a tool with no merge rule may be one, pinned in slotCaches.test.ts): under "on" a sandbox's env names its own
+folder whether or not the clone is made, and a tool with no merge rule loses only a download. Without this, every sandbox
+made before cargo joined `SLOT_CACHE_TOOLS` would hold "on" to warn for the whole daemon run after the deploy, since the
+daemon decides "on" once at its start and clones one sandbox per 10-minute tick.
 
 biscuit's warn lines from 2026-12-01 08:00 to 13:00 UTC, after the slot Claude homes, read by w5616 from the daemon's log:
 `test-history/` top 20 (each slot's own folder since #1813), `repo/config` 6 (the store lock's route), `claude/plugins/

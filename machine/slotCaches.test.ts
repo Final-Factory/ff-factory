@@ -650,7 +650,7 @@ test("w6212 L3/B2: merge-back never replaces a seed file and writes nothing thro
 
 // ---------------------------------------------------------------- the lock: folders, blockers, line
 
-test("sharedLockedFolders: the cache seeds, players, seed and tools; never the slots, tool homes or cargo", () => {
+test("sharedLockedFolders: the cache seeds (cargo too since w5616), players, seed and tools; never the slots or tool homes", () => {
   const root = path.join(path.sep, "w");
   const f = sharedLockedFolders(root);
   for (const x of SLOT_CACHE_TOOLS)
@@ -659,7 +659,8 @@ test("sharedLockedFolders: the cache seeds, players, seed and tools; never the s
     assert.ok(f.includes(path.join(root, x)), x);
   assert.ok(f.includes(path.join(root, "cache", "nuget", "packages")));
   assert.ok(!f.some((x) => x.split(path.sep).includes("slots")));
-  for (const x of ["uv-tools", "uv-bin", "xdg", "cargo"])
+  assert.ok(f.includes(path.join(root, "cache", "cargo")), "cargo is a seed (w5616)");
+  for (const x of ["uv-tools", "uv-bin", "xdg"])
     assert.ok(!f.includes(path.join(root, "cache", x)), x);
   assert.ok(!f.includes(path.join(root, "cache")));
 });
@@ -907,7 +908,7 @@ test("w6284: a clone whose copies failed is completed cache by cache, after RETR
   assert.deepEqual(half, [
     `sandbox slot1 lacks 2 of its ${SLOT_CACHE_TOOLS.length} cache clones (uv, npm; tried again by the daemon)`,
   ]);
-  assert.match(sharedLockLine("warn", half)!, /With "on" it would stay off: sandbox slot1 lacks 2 of its 7 cache clones/);
+  assert.match(sharedLockLine("warn", half)!, new RegExp(`With "on" it would stay off: sandbox slot1 lacks 2 of its ${SLOT_CACHE_TOOLS.length} cache clones`));
 
   // One failing sandbox holds back no other: the next tick goes to slot2 (it fails too, Low copies are not there yet).
   p.clock.t += 600_000;
@@ -921,7 +922,7 @@ test("w6284: a clone whose copies failed is completed cache by cache, after RETR
   p.caches.retryNow();
   p.clock.t += 1_000;
   const done = await p.caches.tick();
-  assert.match(done!, /^slot caches: slot1: completed from the shared seed in [\d.]+ s: made uv, npm; already there: pip, nuget.packages, upm, dotnet, ms-playwright \(7 of 7 caches now, w6284\) \(w5615\)$/);
+  assert.match(done!, /^slot caches: slot1: completed from the shared seed in [\d.]+ s: made uv, npm; already there: pip, nuget.packages, upm, dotnet, ms-playwright, cargo \(8 of 8 caches now, w6284\) \(w5615\)$/);
   assert.equal(fs.readFileSync(path.join(dir, "npm", "_cacache", "content-v2", "blob"), "utf8"), "npm blob");
   assert.ok(fs.existsSync(path.join(dir, "uv", "archive-v0", "seed1", "file")));
   assert.deepEqual(missingSlotCaches(p.root, "slot1"), []);
@@ -953,7 +954,7 @@ test("w6284: without retryNow a failed sandbox is tried again after RETRY_MS; a 
   const dir = slotCacheDir(p.root, "slot1");
   fs.rmSync(path.join(dir, "pip"), { recursive: true });
   assert.deepEqual(missingSlotCaches(p.root, "slot1"), ["pip"]);
-  assert.match(sharedLockBlockers(p.root, ["slot1"])[0], /lacks 1 of its 7 cache clones \(pip;/);
+  assert.match(sharedLockBlockers(p.root, ["slot1"])[0], new RegExp(`lacks 1 of its ${SLOT_CACHE_TOOLS.length} cache clones \\(pip;`));
   assert.match((await p.caches.tick())!, /completed .*made pip; already there: uv, npm/);
 });
 
@@ -1243,4 +1244,37 @@ test("review w6394: ensure past its deadline (the create answered) replaces no f
   const line = await p.caches.ensure("agent6", 30_000);
   assert.equal(fs.readFileSync(path.join(uv, "cold"), "utf8"), "cold");
   assert.match(line!, /not replaced: [^(]*uv/);
+});
+
+test("w5616 (review w7445): cargo has no merge rule, and a crate a slot downloaded never reaches the seed on a refresh", async (t) => {
+  assert.equal(SLOT_CACHE_TOOLS.find((x) => x.dir === "cargo")?.merge, undefined, "cargo trusts its home: never merged back");
+  const p = pool(t, [{ id: "slot1", idle: true }]);
+  put(seedDir(p.root, "cargo", "registry", "cache", "seed.crate"), "seed");
+  await p.caches.tick();
+  const own = path.join(slotCacheDir(p.root, "slot1"), "cargo", "registry", "cache");
+  assert.equal(fs.readFileSync(path.join(own, "seed.crate"), "utf8"), "seed");
+  put(path.join(own, "x.crate"), "planted");
+  p.clock.t += REFRESH_MS + QUIET_MS + 1_000;
+  await p.caches.tick();
+  assert.ok(!fs.existsSync(seedDir(p.root, "cargo", "registry", "cache", "x.crate")), "the seed never takes a slot's crate");
+  assert.ok(!fs.existsSync(path.join(own, "x.crate")), "the refresh makes the clone from the seed again");
+  assert.equal(fs.readFileSync(path.join(own, "seed.crate"), "utf8"), "seed");
+});
+
+test("w5616 (review w7445): a clone made before cargo joined the list does not hold \"on\" off; one lacking a merged cache still does", (t) => {
+  const root = tmp(t);
+  const before = SLOT_CACHE_TOOLS.map((x) => x.dir).filter((d) => d !== "cargo");
+  const dir = writeMarker(root, "slot1", before);
+  for (const d of before) fs.mkdirSync(path.join(dir, d), { recursive: true });
+  assert.deepEqual(missingSlotCaches(root, "slot1"), ["cargo"], "cargo is still made by the next pass");
+  assert.deepEqual(sharedLockBlockers(root, ["slot1"]), [], "but under on its env names the slot's own folder already");
+  fs.rmSync(path.join(dir, "uv"), { recursive: true });
+  const held = sharedLockBlockers(root, ["slot1"]);
+  assert.equal(held.length, 1);
+  assert.match(held[0], /^sandbox slot1 lacks 1 of its \d+ cache clones \(uv;/, "uv merges back: its seed is still in use");
+});
+
+test("w5616 (review w7454): only a tool with no merge rule may be a lateClone, and today those are cargo and dotnet", () => {
+  for (const x of SLOT_CACHE_TOOLS) if (x.lateClone) assert.equal(x.merge, undefined, `${x.dir}: a merged cache's missing clone must hold "on" off`);
+  assert.deepEqual(SLOT_CACHE_TOOLS.filter((x) => x.lateClone).map((x) => x.dir).sort(), ["cargo", "dotnet"]);
 });

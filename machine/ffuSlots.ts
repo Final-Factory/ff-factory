@@ -18,6 +18,8 @@
  * branch (rescueWork), never dropped. A worker that finds every slot held waits (`take --wait`, or wake_me) and never builds
  * elsewhere. The cargo registry is the machine's, inside the install folder (w5501): every
  * slot shares one CARGO_HOME, `<root>/cache/cargo` unless one already sits inside the root (sharedCaches.ts workerCargoHome).
+ * w5616: under daemon.json `sharedLock` warn or on, a sandbox worker's CARGO_HOME is its slot's own clone
+ * (`cache/slots/<sandbox>/cargo`, slotCaches.ts), which sits inside the root, so `take` keeps it.
  * Measured design: docs/ffu-sandboxes.md.
  *
  * w5870: the slots are in a folder workers write (Low on Windows), so a build there runs build scripts, target binaries and a
@@ -31,6 +33,7 @@ import { spawnSync } from 'node:child_process';
 import { execFileOffThread } from '../server/spawnThread.ts';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { gitSpawnSync, splitGlobal } from '../server/safeGit.ts';
 import type { CleanupFacts } from '../server/cleanupFolders.ts';
@@ -87,6 +90,12 @@ export interface FfuSlot {
   usedAt?: string;
   /** w6484: the holder a sweep freed it from, so work found in it later is rescued under that holder's name and told to it. */
   freedFrom?: string;
+  /**
+   * w5616 (review w7445): the CARGO_HOME its target was last built with (`takerCargoHome`). Cargo's fingerprint holds each
+   * registry crate's source path, so a take with another CARGO_HOME (each sandbox has its own, slotCaches.ts) rebuilds every
+   * dependency once; a clean free slot goes first to a taker with the same one. None: not known (a slot taken before w5616).
+   */
+  cargoHome?: string;
 }
 
 /** w5885: work a freed slot's holder had left in it, kept on a branch of the shared clone (and pushed to origin when it could be). */
@@ -131,6 +140,11 @@ export interface FfuSlotDeps {
   facts?: CleanupFacts;
   /** w5870: MEDIUM_AGENT_VAR, set only for a Medium agent: "warn" or "on". */
   medium?: string;
+  /**
+   * w5616 (review w7455): the CARGO_HOME this agent's environment names (its CARGO_HOME, else ~/.cargo), resolved. A Medium
+   * agent builds with it, since `take` exports none for it; `FfuSlot.cargoHome` records it.
+   */
+  keptCargoHome?: string;
   /**
    * w7100: what a checkout pin's warning does (CHECKOUT_PIN_VAR, set by the daemon from the portal's checkoutPin setting):
    * "enforce" refuses the rescue and the reset of a checkout whose layout the pin does not know; unset "warn" (w7089).
@@ -919,9 +933,35 @@ export function takeSlot(d: FfuSlotDeps, o: TakeOptions = {}): string {
       const free = held.length < FFU_SLOTS_PER_WORKER ? st.slots.filter((s) => s.holder !== d.session && verdict.get(s)?.free && !barred(s)) : [];
       const used = (s: FfuSlot) => Date.parse(s.usedAt ?? '') || 0;
       const onBranch = o.branch ? free.filter((s) => s.branch === o.branch) : [];
-      // A slot with no work to save goes before one whose holder's work must be rescued first.
-      const clean = (l: FfuSlot[]) => l.filter((s) => !verdict.get(s)?.rescue);
-      const pool = [onBranch, free].map((l) => (clean(l).length ? clean(l) : l)).find((l) => l.length) ?? [];
+      // A slot with no work to save goes before one whose holder's work must be rescued first. Review w7455: a released slot
+      // written to after its release has no `rescue` verdict (slotFree sets it only on a slot a sweep freed), yet the take
+      // below rescues what is uncommitted in any slot it resets, so that counts too. Review w7456: one git status per slot
+      // and take, and only for the slots a tier looks at (the branch's first, the rest only when the branch has none).
+      const dirty = new Map<string, boolean>();
+      const isDirty = (s: FfuSlot) => {
+        if (!dirty.has(s.id)) dirty.set(s.id, !!uncommitted(d, s.id));
+        return dirty.get(s.id)!;
+      };
+      const clean = (l: FfuSlot[]) => l.filter((s) => !verdict.get(s)?.rescue && !isDirty(s));
+      const tier = (l: FfuSlot[]) => {
+        const c = clean(l);
+        return c.length ? c : l;
+      };
+      const before = onBranch.length ? tier(onBranch) : tier(free);
+      // w5616 (reviews w7445, w7454): the CARGO_HOME a slot was built with (cargo rebuilds every dependency whose source path
+      // changed). Within the slots the order above picks from, those built with the taker's own home go first. Only when none
+      // of them was is a clean slot built with it taken instead (off the branch, or less warm): never one whose holder's work
+      // must be rescued, so the preference makes no rescue the order above would not. A home that is not known (INHERITED_CARGO_HOME)
+      // is not known to be one folder, so nobody prefers it.
+      const home = takerCargoHome(d);
+      const sameHome = (l: FfuSlot[]) => (home === INHERITED_CARGO_HOME ? [] : l.filter((s) => s.cargoHome === home));
+      const instead = () => {
+        const b = clean(sameHome(onBranch));
+        if (b.length) return b;
+        const f = clean(sameHome(free));
+        return f.length ? f : undefined;
+      };
+      const pool = sameHome(before).length ? sameHome(before) : (instead() ?? before);
       pick = pool.sort((a, b) => used(b) - used(a))[0];
       // No other slot to lease (or at the cap): a slot of your own with no work switches to the branch, the least used first.
       const own = () => [...held].reverse().find((s) => !checkoutWork(d, s.id));
@@ -945,7 +985,8 @@ export function takeSlot(d: FfuSlotDeps, o: TakeOptions = {}): string {
       if (pick && pick.holder !== d.session) {
         const v = verdict.get(pick);
         if (v?.rescue) (st.rescues ??= []).push(rescueWork(d, pick));
-        d.say(`ffu-slot: took ${pick.id}${pick.branch ? ` (last on ${pick.branch})` : ''}${held.length ? `, beside your ${held.map((s) => s.id).join(', ')}` : ''}: ${v?.why}\n`);
+        const other = pick.cargoHome && pick.cargoHome !== takerCargoHome(d) ? '; its target was built with another CARGO_HOME, so its dependencies rebuild once' : '';
+        d.say(`ffu-slot: took ${pick.id}${pick.branch ? ` (last on ${pick.branch})` : ''}${held.length ? `, beside your ${held.map((s) => s.id).join(', ')}` : ''}: ${v?.why}${other}\n`);
       }
     }
     if (!pick) {
@@ -976,6 +1017,7 @@ export function takeSlot(d: FfuSlotDeps, o: TakeOptions = {}): string {
     pick.holder = d.session;
     delete pick.freedFrom;
     pick.usedAt = at;
+    pick.cargoHome = takerCargoHome(d);
     // A rescue is listed a fortnight; its branch stays until someone deletes it. One not on origin yet stays listed (w6803).
     if (st.rescues) st.rescues = st.rescues.filter((r) => !r.pushed || d.now() - Date.parse(r.at) < 14 * 24 * 3_600_000);
     writeSlotState(d.root, st);
@@ -1073,6 +1115,18 @@ export const EXIT_MEDIUM_REFUSED = 5;
 
 /** The CARGO_HOME `take` exports: the machine's one in the root for a worker; none for a Medium agent, which keeps its own (w5947). */
 export const slotCargoHome = (d: Pick<FfuSlotDeps, 'cargoHome' | 'medium'>) => (d.medium ? undefined : d.cargoHome);
+/** What a slot's `cargoHome` records for a taker whose CARGO_HOME is not known (a Medium agent with no `keptCargoHome`). */
+export const INHERITED_CARGO_HOME = '(inherited)';
+/**
+ * w5616 (reviews w7445, w7454, w7455): the CARGO_HOME a take builds with, as `FfuSlot.cargoHome` records it, with forward
+ * slashes: the one `take` exports, or for a Medium agent the one its environment names (`keptCargoHome`: `<root>/cache/cargo`
+ * for a non-sandbox one, the same folder a non-sandbox worker builds with, so the two are not told of a rebuild that does not
+ * happen); INHERITED_CARGO_HOME when neither is known, so the next taker with a known home is told its dependencies rebuild.
+ */
+export const takerCargoHome = (d: Pick<FfuSlotDeps, 'cargoHome' | 'medium' | 'keptCargoHome'>) => {
+  const h = slotCargoHome(d) ?? (d.medium ? d.keptCargoHome : undefined);
+  return h ? fwd(h) : INHERITED_CARGO_HOME;
+};
 
 export const USAGE = `usage: ffu-slot take [--branch <b>] [--base <b>] [--wait <minutes>] | where [--branch <b>] | release [--branch <b> | --slot <id>] | list [--json] | sweep
   take: eval "$(ffu-slot take --branch <your branch>)" gives you an ffu checkout with a warm cargo target (FFU_DIR, CARGO_TARGET_DIR) and cds into it
@@ -1251,6 +1305,7 @@ export function realFfuSlotDeps(env: NodeJS.ProcessEnv = process.env): FfuSlotDe
     max: Number.isInteger(max) && max >= 0 ? max : FFU_SLOTS_DEFAULT_MAX,
     facts,
     ...(env[MEDIUM_AGENT_VAR] ? { medium: env[MEDIUM_AGENT_VAR] } : {}),
+    keptCargoHome: env.CARGO_HOME?.trim() ? path.resolve(env.CARGO_HOME.trim()) : path.join(os.homedir(), '.cargo'),
     pinMode: liveCheckoutPinMode(root, env), // w7100: the daemon's file first, so a flip back to warn reaches a running agent
     readPinMode: () => liveCheckoutPinMode(root, env),
     rust: { bin: env.FF_PINNED_RUST_BIN || undefined, why: env.FF_PINNED_RUST_WHY || undefined, home: env.RUSTUP_HOME || undefined, before: env.FF_RUSTUP_HOME_BEFORE || undefined },
