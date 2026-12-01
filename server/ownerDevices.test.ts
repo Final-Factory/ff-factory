@@ -472,7 +472,9 @@ test('enforce: POST /api/devices/:id/approve answers 403 from an unapproved brow
   cfg.mode = 'enforce';
   const self = postDecision(a, browser, `/api/devices/${mine.id}/approve`);
   assert.equal(self.status, 403, 'an unapproved browser cannot approve itself');
-  assert.match(self.status === 403 ? self.error : '', /already approved, or over the tailnet/);
+  // w7486: under enforce its session ends at this use (no tailnet mark, browser not approved), so the route sees no owner.
+  assert.match(self.status === 403 ? self.error : '', /only an owner approves devices/);
+  assert.equal(a.user(browser), undefined, 'its session ended');
   assert.notEqual(a.deviceList().find((d) => d.id === mine.id)?.status, 'approved', 'and nothing changed');
   const m = await a.login(req(viaFunnel()), 'cassidy', 'cassidys own password');
   assert.ok(m.ok);
@@ -581,8 +583,8 @@ test('set_app_config to enforce answers how many owner sessions it ended (the ow
   for (const c of [away.cookie, away.deviceCookie, home.cookie, home.deviceCookie]) if (c) assert.ok(!(answer ?? '').includes(cookieOf(c).split('=')[1]), 'no cookie in the answer');
 });
 
-test('under enforce, a member made an owner loses only their own sessions enforce would not let an owner keep', async (t) => {
-  const { a, cfg } = await setup(t, 'advisory');
+test('under enforce, a member made an owner by the user CLI loses their unapproved sessions in the running portal at their next use', async (t) => {
+  const { a, dir, cfg } = await setup(t, 'advisory');
   const sess = async (r: http.IncomingMessage, u: string, pw: string) => {
     const x = await a.login(r, u, pw);
     assert.ok(x.ok);
@@ -590,25 +592,53 @@ test('under enforce, a member made an owner loses only their own sessions enforc
   };
   const memberAway = await sess(req(viaFunnel()), 'cassidy', 'cassidys own password');
   const memberHome = await sess(req(viaTailnet()), 'cassidy', 'cassidys own password');
-  const ownerAway = await sess(req(viaFunnel()), 'ben', 'the owners password');
-  const live = () => [memberAway, memberHome, ownerAway].map((c) => a.user(req(viaFunnel(c))));
+  const ownerHome = await sess(req(viaTailnet()), 'ben', 'the owners password');
+  const live = () => [memberAway, memberHome, ownerHome].map((c) => a.user(req(viaFunnel(c))));
+  // The user CLI (server/user.ts): an Auth of its own on the same data folder, no options, so its mode is off.
+  const cli = new Auth(dir, { trustProxy: false });
   const logged: string[] = [];
   const log = console.log;
   t.after(() => { console.log = log; });
   console.log = (...x: unknown[]) => { logged.push(x.join(' ')); };
-  // Advisory: a promotion ends nothing.
-  a.setProfile('cassidy', { role: 'owner' });
-  a.setProfile('cassidy', { role: 'member' });
-  assert.deepEqual(live(), ['cassidy', 'cassidy', 'ben']);
+  // Advisory and off: a promotion ends nothing.
+  cli.setProfile('cassidy', { role: 'owner' });
+  assert.deepEqual(live(), ['cassidy', 'cassidy', 'ben'], 'advisory');
+  cfg.mode = 'off';
+  assert.deepEqual(live(), ['cassidy', 'cassidy', 'ben'], 'off');
+  cli.setProfile('cassidy', { role: 'member' });
   cfg.mode = 'enforce';
-  a.setProfile('cassidy', { displayName: 'Cassidy' });
-  assert.deepEqual(live(), ['cassidy', 'cassidy', 'ben'], 'a change that is not to owner ends nothing');
+  assert.equal(a.endUnapprovedOwnerSessions('enforce turned on'), 0, 'the owners of that moment keep their tailnet sessions');
+  assert.deepEqual(live(), ['cassidy', 'cassidy', 'ben'], 'a member keeps every session under enforce');
   logged.length = 0;
-  a.setProfile('cassidy', { role: 'owner' });
+  cli.setProfile('cassidy', { role: 'owner' });
+  assert.deepEqual(live(), [undefined, 'cassidy', 'ben'], 'her Funnel session on an unapproved browser ends at its use; her tailnet one and another owner’s stay');
+  assert.equal(a.user(req(viaFunnel(memberAway))), undefined, 'and stays ended');
   console.log = log;
-  assert.deepEqual(live(), [undefined, 'cassidy', 'ben'], 'her Funnel session on an unapproved browser ends; her tailnet one and another owner’s stay');
-  const line = logged.find((l) => l.includes('a member made an owner'));
-  assert.match(line ?? '', /ended 1 owner session/);
-  assert.ok(!(line ?? '').includes('cassidy'), 'the log has the count only');
-  for (const part of memberAway.split('; ')) assert.ok(!(line ?? '').includes(part.split('=')[1]), 'no cookie in the log');
+  const lines = logged.filter((l) => l.includes('w7486'));
+  assert.equal(lines.length, 1, 'one line for the one session');
+  assert.ok(!lines[0].includes('cassidy'), 'the log has no name');
+  for (const part of memberAway.split('; ')) assert.ok(!lines[0].includes(part.split('=')[1] ?? '\u0000'), 'no cookie in the log');
+  // The ended session is gone from the file too: a restart does not bring it back.
+  const again = new Auth(dir, { trustProxy: true, ownerDeviceApproval: () => 'advisory', onTailnet: (r) => tailnetOnly(r) === undefined });
+  assert.equal(again.user(req(viaFunnel(memberAway))), undefined);
+  assert.equal(again.user(req(viaFunnel(memberHome))), 'cassidy');
+});
+
+test('under enforce, a failed device check refuses the request but keeps the session', async (t) => {
+  const { a, cfg } = await setup(t, 'advisory');
+  const x = await a.login(req(viaFunnel()), 'ben', 'the owners password');
+  assert.ok(x.ok);
+  const c = both(x.cookie, x.deviceCookie);
+  cfg.mode = 'enforce';
+  const devices = (a as unknown as { devices: { find: (...args: unknown[]) => unknown } }).devices;
+  const find = devices.find;
+  devices.find = () => { throw new Error('store unreadable'); };
+  const warn = console.warn;
+  t.after(() => { console.warn = warn; devices.find = find; });
+  console.warn = () => {};
+  assert.equal(a.user(req(viaFunnel(c))), undefined, 'refused while the check fails');
+  console.warn = warn;
+  devices.find = find;
+  cfg.mode = 'advisory';
+  assert.equal(a.user(req(viaFunnel(c))), 'ben', 'the session was kept');
 });

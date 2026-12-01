@@ -232,9 +232,9 @@ export class Auth {
   }
 
   /**
-   * Change a login's display name or role, keeping its password and sessions. A member made an owner under
-   * ownerDeviceApproval "enforce" loses the sessions enforce would not have let an owner keep (w7486: not opened over the
-   * tailnet, on a browser not approved); the log has the count only.
+   * Change a login's display name or role, keeping its password and sessions. Its caller is the user CLI, a process of
+   * its own; a member made an owner under ownerDeviceApproval "enforce" loses their unapproved sessions in the running
+   * portal at their next use (user(), w7486), not here.
    */
   setProfile(username: string, profile: UserProfile) {
     const all = this.users();
@@ -242,7 +242,6 @@ export class Auth {
     if (!old) throw new Error(`no login "${username}"`);
     const p = checkProfile(profile);
     this.writeUsers(all.map((u) => (u === old ? { ...u, ...p } : u)));
-    if (p.role === 'owner' && (old.role ?? 'owner') !== 'owner') this.endUnapprovedOwnerSessions('a member made an owner', username);
   }
 
   /**
@@ -609,20 +608,20 @@ export class Auth {
    * no device binding), so turning enforce on leaves no session enforce would not have let in. Off and advisory: nothing.
    * Called when the setting changes to "enforce" (set_app_config) and at the portal's start. Logs and answers the count
    * only, never an id or a cookie. A session opened before w7474 carries no tailnet mark: it stays only if its browser
-   * is approved (a tailnet login approves its browser in advisory and enforce). `only`: that login's sessions alone (w7486:
-   * a member made an owner under enforce, setProfile).
+   * is approved (a tailnet login approves its browser in advisory and enforce). A member made an owner later (the user
+   * CLI) is held to the same rule at each session's next use (user(), w7486).
    */
-  endUnapprovedOwnerSessions(why: string, only?: string): number {
+  endUnapprovedOwnerSessions(why: string): number {
     if (this.ownerMode() !== 'enforce') return 0;
     const now = Date.now();
     let n = 0;
     for (const [k, s] of this.sessions) {
-      if (s.expires <= now || s.tailnet || (only !== undefined && s.username !== only)) continue;
+      if (s.expires <= now || s.tailnet) continue;
       const role = this.userInfo(s.username)?.role;
       if (role !== 'owner') continue;
       let approved = false;
       try {
-        approved = !!s.device && this.devices.find(s.username, s.device)?.status === 'approved';
+        approved = this.ownerSessionApproved(s);
       } catch (e) {
         console.warn(`owner session check failed; ended (ownerDeviceApproval enforce): ${(e as Error)?.message ?? String(e)}`);
       }
@@ -701,13 +700,38 @@ export class Auth {
       this.persistSessions();
       return undefined;
     }
-    if (!this.userInfo(s.username)) {
+    const info = this.userInfo(s.username);
+    if (!info) {
       console.warn(`session of "${s.username}" ended: that login no longer exists`);
       this.sessions.delete(key);
       this.persistSessions();
       return undefined;
     }
+    // w7486: under enforce, an owner's session must be one enforce would have let in: opened over the tailnet, or on a
+    // browser approved for the login. The start and set_app_config sweeps catch the owners of that moment; this catches a
+    // member made an owner since (the user CLI writes users.json from a process of its own, read here live). Off and
+    // advisory: nothing. A failed check refuses this request and keeps the session; the log has no name, id or cookie.
+    if (info.role === 'owner' && !s.tailnet && this.ownerMode() === 'enforce') {
+      let approved: boolean;
+      try {
+        approved = this.ownerSessionApproved(s);
+      } catch (e) {
+        console.warn(`owner session check failed; request refused, session kept (ownerDeviceApproval enforce): ${(e as Error)?.message ?? String(e)}`);
+        return undefined;
+      }
+      if (!approved) {
+        this.sessions.delete(key);
+        this.persistSessions();
+        console.log('ownerDeviceApproval enforce: ended an owner session at its use: not opened over the tailnet, on a browser not approved (w7486)');
+        return undefined;
+      }
+    }
     return s.username;
+  }
+
+  /** Whether a session's browser is approved for its login (owner device approval); throws when the store can't be read. */
+  private ownerSessionApproved(s: SessionRecord): boolean {
+    return !!s.device && this.devices.find(s.username, s.device)?.status === 'approved';
   }
 
   private persistSessions() {

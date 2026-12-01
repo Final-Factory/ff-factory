@@ -113,9 +113,12 @@ worker then runs on that person's Claude account when FF Factory holds one for t
     (sessions opened under advisory from an unapproved browser, and those opened while it was off, which carry no
     browser), and its answer says how many (w7474); a portal that starts with config.json reading enforce does the same.
     Those owners sign in again: over the tailnet, or from an approved browser. A session opened before w7474 carries no
-    tailnet mark, so it stays only if its browser is approved. Members' sessions are untouched; a member made an owner
-    while enforce is on loses those of their sessions at once (w7486). The journal line
-    `ownerDeviceApproval enforce (...): ended N owner session(s)` has the count (no ids or cookies). Check it from a
+    tailnet mark, so it stays only if its browser is approved. Members' sessions are untouched. A member made an owner
+    while enforce is on (`node server/user.ts <name> --role owner --keep-password`, a process of its own) is held to the
+    same rule in the running portal: each of their sessions not opened over the tailnet, on a browser not approved,
+    ends at its next request (w7486), with the journal line `ownerDeviceApproval enforce: ended an owner session at its
+    use` (no name, id or cookie); if the device check itself fails, that request is refused and the session kept. The
+    journal line `ownerDeviceApproval enforce (...): ended N owner session(s)` has the count (no ids or cookies). Check it from a
     browser outside the tailnet that is not approved: the sign-in page should say it waits for an owner, and another
     owner's approval should let it in.
   - **Turning it back** (or the way back in if it locks anyone out). Any one of these, none of which needs the gated
