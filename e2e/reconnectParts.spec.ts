@@ -102,28 +102,54 @@ test('w6336: a reconnect resends only what changed while the page was away, and 
   await expect.poll(rows).toEqual(afterReconnect);
 });
 
+/**
+ * Before the page's scripts (w7545): while `__failEvents` is above 0, a transcript fetch fails as a flaky path's does
+ * ("Failed to fetch"), counting down. In the page, not page.route: WebKit's routes missed these fetches in CI.
+ */
+function flakyEvents() {
+  const real = window.fetch.bind(window);
+  const w = window as unknown as { __failEvents: number; __eventsTries: number; __eventsOk: number };
+  w.__failEvents = 0;
+  w.__eventsTries = 0;
+  w.__eventsOk = 0;
+  window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+    const u = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    if (!/\/api\/sessions\/[^/]+\/events/.test(u)) return real(input, init);
+    w.__eventsTries++;
+    if (w.__failEvents > 0) {
+      w.__failEvents--;
+      throw new TypeError('Failed to fetch');
+    }
+    const r = await real(input, init);
+    if (r.ok) w.__eventsOk++;
+    return r;
+  };
+}
+
 test('w7545: a reconnect whose transcript reload fails once tries again quietly, with no red toast, and loads it', async ({ authed: page }) => {
   test.setTimeout(60_000);
-  const me = await appState(page.request);
-  const path = `/api/sessions/${me.orchestratorId}/events`;
   await page.addInitScript(watchSockets);
-  // The orchestrator's chat is open: its transcript loads once the page is up.
-  const loaded = page.waitForResponse((r) => r.url().includes(path) && r.ok());
+  await page.addInitScript(flakyEvents);
   await page.reload();
-  await loaded;
-  await expect.poll(() => page.evaluate(() => (window as unknown as { __first: string[] }).__first.length)).toBe(1);
-
-  // The socket drops and comes back; the reconnect's first transcript fetch fails as a flaky path's can ("Failed to fetch").
-  let failed = 0;
-  await page.route(`**${path}*`, (route) => {
-    if (failed++ === 0) return route.abort('failed');
-    return route.continue();
+  type W = { __first: string[]; __socks: WebSocket[]; __failEvents: number; __eventsTries: number; __eventsOk: number };
+  const read = () => page.evaluate(() => {
+    const w = window as unknown as W;
+    return { first: w.__first.length, tries: w.__eventsTries, ok: w.__eventsOk };
   });
-  const reloaded = page.waitForResponse((r) => r.url().includes(path) && r.ok(), { timeout: 20_000 });
-  await page.evaluate(() => (window as unknown as { __socks: WebSocket[] }).__socks.at(-1)!.close());
-  await expect.poll(() => page.evaluate(() => (window as unknown as { __first: string[] }).__first.length), { timeout: 20_000 }).toBe(2);
+  // The orchestrator's chat is open: its transcript loads once the page is up.
+  await expect.poll(async () => (await read()).ok).toBeGreaterThanOrEqual(1);
+  await expect.poll(async () => (await read()).first).toBe(1);
+  const before = await read();
+
+  // The socket drops and comes back; the reconnect's first transcript fetch fails.
+  await page.evaluate(() => {
+    const w = window as unknown as W;
+    w.__failEvents = 1;
+    w.__socks.at(-1)!.close();
+  });
+  await expect.poll(async () => (await read()).first, { timeout: 20_000 }).toBe(2);
   // The retry brings the transcript: the gap's events are not lost.
-  await reloaded;
-  expect(failed).toBeGreaterThanOrEqual(2);
+  await expect.poll(async () => (await read()).ok, { timeout: 20_000 }).toBeGreaterThan(before.ok);
+  expect((await read()).tries).toBeGreaterThanOrEqual(before.tries + 2);
   await expect(page.locator('.toast-error')).toHaveCount(0);
 });
