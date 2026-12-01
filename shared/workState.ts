@@ -45,7 +45,7 @@ import { asWorkPriority, questionFor, type BenchLock, type BuildHold, type Reque
 import { agentState, holdsSandbox, hostFailureText } from './agentState.ts';
 import { isFetchingDetail } from './attachments.ts';
 import { gatesName, gatesOf, onRequest } from './blockers.ts';
-import { admitsPriority, holdLetsThrough, needsOf, pairRoom, pairText, reservedText, ROOM_STAND_MS, unfitWhy, type ReservedRoom, type RoomFit } from './capacity.ts';
+import { admitsPriority, ffuSlotsPass, holdLetsThrough, needsOf, pairRoom, pairText, reservedText, ROOM_STAND_MS, unfitWhy, type ReservedRoom, type RoomFit } from './capacity.ts';
 import type { QueueWait } from './queueWaits.ts';
 import { lostLine, lostStands } from './lostCheckIn.ts';
 
@@ -951,7 +951,7 @@ export function queuedNeeds(w: Pick<WorkItem, 'pair' | 'queuedFor'>): string[] |
   return w.pair && !w.pair.started ? undefined : w.queuedFor?.needs;
 }
 
-function roomFor(w: WorkItem, f: RoomFacts, wanted: readonly string[] | undefined) {
+function roomFor(w: WorkItem, f: RoomFacts, wanted: readonly string[] | undefined, ffuPass = true) {
   const needs = wanted?.map((n) => n.toLowerCase());
   const kind = needsOf(w);
   // w6876: a held computer whose hold lets this request through (holdLetsThrough) is room for it.
@@ -968,7 +968,14 @@ function roomFor(w: WorkItem, f: RoomFacts, wanted: readonly string[] | undefine
     const why = f.roomHeld(id, w);
     if (why) unfit.push({ id, why });
   }
-  const fits = room.filter((id) => !unfit.some((u) => u.id === id));
+  let fits = room.filter((id) => !unfit.some((u) => u.id === id));
+  // w7548: FFU work leaves a computer whose ffu build slots are all held to one it fits with a slot to take (soft: only then).
+  // roomShares reads it against the room left instead (ffuPass false). Not a pair run, whose legs need computers at once.
+  if (ffuPass && !w.pair) {
+    const ffu = ffuSlotsPass(w, fits, f.roomFit);
+    unfit.push(...ffu.passed);
+    fits = ffu.ids;
+  }
   return { needs, kind, known, reserved, unfit, fits };
 }
 
@@ -1000,10 +1007,12 @@ export function roomShares(items: readonly WorkItem[], f: RoomFacts, extra?: { w
   const takers = new Map<string, string[]>();
   const out = new Map<string, RoomShare>();
   for (const e of queue) {
-    const { kind, fits } = roomFor(e.w, f, e.wanted);
+    const { kind, fits } = roomFor(e.w, f, e.wanted, false);
     // A computer without a count (a room list a test or an older reader gave) takes every one.
     const n = (id: string) => left.get(`${kind}:${id}`) ?? Infinity;
-    const open = fits.filter((id) => n(id) > 0).sort((a, b) => n(b) - n(a));
+    // w7548: FFU work takes room left on a computer with an ffu slot to take before room on one whose slots are all held.
+    const left0 = fits.filter((id) => n(id) > 0);
+    const open = (e.w.pair ? left0 : ffuSlotsPass(e.w, left0, f.roomFit).ids).sort((a, b) => n(b) - n(a));
     // A pair run (w1945) takes one on each computer its legs need at once, or none.
     const pick = e.w.pair ? pairRoom(e.w, open, f.roomFit).pick : open.slice(0, 1);
     if (pick?.length) {
