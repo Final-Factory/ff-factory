@@ -17,6 +17,25 @@ import path from 'node:path';
 export const SPOOL_DIR = path.join('Library', 'FFTestHistory');
 /** The machine-wide spool under the worker root: a run in any project (a temp worktree too) lands here. */
 export const ROOT_SPOOL_DIR = 'test-history';
+/** A sandbox's folder name: the same rule as procsBroker.ts procsMailbox and shellGroups.ts shellGroupsSlotDir. */
+const SANDBOX = /^[A-Za-z0-9][\w.-]{0,63}$/;
+const validSandbox = (s: string | undefined): s is string => !!s && SANDBOX.test(s) && !s.includes('..');
+/** What the game's editor recorder reads for its own spool folder (Assets/Editor/TestHistoryRecorder.cs ResolveSpoolDir). */
+export const TEST_HISTORY_DIR_VARIABLE = 'FF_TEST_HISTORY_DIR';
+
+/**
+ * w5616: a sandbox's own spool folder `<root>/test-history/<sandbox>`, so the per-slot write fence can give each slot one
+ * folder of its own in the machine's spool; undefined for a name that is no valid sandbox id. The daemon makes it
+ * (ownDir.ts) and gives it to the sandbox's agent and editor as FF_TEST_HISTORY_DIR.
+ */
+export const testHistorySlotDir = (root: string, sandbox: string | undefined): string | undefined => (validSandbox(sandbox) ? path.join(root, ROOT_SPOOL_DIR, sandbox) : undefined);
+
+/** FF_TEST_HISTORY_DIR for a sandbox's processes; {} without a worker root or for a name that is no valid sandbox id. */
+export function testHistoryEnv(root: string | undefined, sandbox: string | undefined): Record<string, string> {
+  const dir = root ? testHistorySlotDir(root, sandbox) : undefined;
+  return dir ? { [TEST_HISTORY_DIR_VARIABLE]: dir } : {};
+}
+
 /** Files sent per look: a backlog drains over a few looks and never fills the link at once. */
 const PER_LOOK = 4;
 const RESEND_MS = 30 * 60_000;
@@ -75,9 +94,21 @@ export class TestHistorySpool {
     return `${sandbox}/${file}`;
   }
 
-  /** The folders to look in: the machine's spool first, then each sandbox's Library spool. */
+  /**
+   * The folders to look in: the machine's spool first, then each sandbox's own folder in it (w5616: `test-history/<sandbox>`,
+   * the sandbox is the folder's name; a link there is skipped), then each sandbox's Library spool.
+   */
   private dirs(places: readonly SpoolPlace[]): { dir: string; sandbox?: string }[] {
-    return [...(this.root ? [{ dir: path.join(this.root, ROOT_SPOOL_DIR) }] : []), ...places.map((p) => ({ dir: path.join(p.path, SPOOL_DIR), sandbox: p.id }))];
+    const top = this.root ? path.join(this.root, ROOT_SPOOL_DIR) : undefined;
+    const own: { dir: string; sandbox: string }[] = [];
+    if (top) {
+      try {
+        for (const e of fs.readdirSync(top, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) if (e.isDirectory() && validSandbox(e.name)) own.push({ dir: path.join(top, e.name), sandbox: e.name });
+      } catch {
+        // no spool yet
+      }
+    }
+    return [...(top ? [{ dir: top }] : []), ...own, ...places.map((p) => ({ dir: path.join(p.path, SPOOL_DIR), sandbox: p.id }))];
   }
 
   /** Send the oldest unsent files, a few in all. Answers how many it sent. */
@@ -151,13 +182,16 @@ export class TestHistorySpool {
     const s = this.sent.get(k);
     this.sent.delete(k);
     if (!ok) this.log(`test history: the portal refused ${sandbox}/${file}: ${error ?? '?'}`);
-    // An answer to a file this daemon did not send since it started: it can only be in the sandbox's Library spool or the
-    // machine's spool.
+    // An answer to a file this daemon did not send since it started: it can only be in the sandbox's Library spool, its own
+    // folder in the machine's spool (w5616) or the machine's spool.
+    const place = this.places().find((x) => x.id === sandbox);
     const full =
       s?.full ??
-      [this.places().find((x) => x.id === sandbox), undefined]
-        .map((p) => (p ? path.join(p.path, SPOOL_DIR, file) : this.root ? path.join(this.root, ROOT_SPOOL_DIR, file) : undefined))
-        .find((f) => f && fs.existsSync(f));
+      [
+        place ? path.join(place.path, SPOOL_DIR, file) : undefined,
+        this.root && validSandbox(sandbox) ? path.join(this.root, ROOT_SPOOL_DIR, sandbox, file) : undefined,
+        this.root ? path.join(this.root, ROOT_SPOOL_DIR, file) : undefined,
+      ].find((f) => f && fs.existsSync(f));
     if (!full) return;
     try {
       fs.rmSync(full, { force: true });

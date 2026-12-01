@@ -13,7 +13,7 @@ import { workerToolCacheEnv } from './sharedCaches.ts';
  * variable: the editor reaches the Low licensing client by `-licensingIpc` (w5427).
  *
  * Traced from: Unity and Windows (the system variables below), the game repo's editor code (every
- * `Environment.GetEnvironmentVariable` under Assets: FF_WORKER_ROOT, FF_TEST_HISTORY, UNITY_JOBS_NATIVE_LEAK_DETECTION_MODE,
+ * `Environment.GetEnvironmentVariable` under Assets: FF_WORKER_ROOT, FF_TEST_HISTORY, FF_TEST_HISTORY_DIR (w5616: the sandbox's own spool folder), UNITY_JOBS_NATIVE_LEAK_DETECTION_MODE,
  * TEMP, PATH, HOME, USER; the rest are batch, CI or player variables a daemon never sets), and com.coplaydev.unity-mcp's
  * (its UNITY_MCP_ switches, named in SWITCHES; the telemetry switches, PATH, SystemRoot, ProgramFiles).
  */
@@ -40,7 +40,7 @@ const ROOT = ['FF_WORKER_ROOT', 'FF_PLAYER_SLOT_ROOT', 'UV_CACHE_DIR', 'UV_TOOL_
  * bridge adds is left out and named in the start line; an editor that does not come up without it falls back.
  */
 const SWITCHES = [
-  'FF_TEST_HISTORY', 'UNITY_JOBS_NATIVE_LEAK_DETECTION_MODE', 'DISABLE_TELEMETRY', 'MCP_DISABLE_TELEMETRY',
+  'FF_TEST_HISTORY', 'FF_TEST_HISTORY_DIR', 'UNITY_JOBS_NATIVE_LEAK_DETECTION_MODE', 'DISABLE_TELEMETRY', 'MCP_DISABLE_TELEMETRY',
   'UNITY_MCP_STATUS_DIR', 'UNITY_MCP_ALLOW_BATCH', 'UNITY_MCP_DISABLE_TELEMETRY', 'UNITY_MCP_STDIO_COMMAND_TIMEOUT_MS',
 ];
 

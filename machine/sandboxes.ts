@@ -14,6 +14,8 @@ import { readGitStatus } from '../server/gitStatus.ts';
 import { diskLevel } from '../server/hostHealth.ts';
 import { bridgeUpSince } from '../server/unityHang.ts';
 import { sandboxGameDataEnv } from './gameData.ts';
+import { ensureOwnDir } from './ownDir.ts';
+import { TEST_HISTORY_DIR_VARIABLE, testHistoryEnv } from './testHistorySpool.ts';
 import { editorTmpdirEnv, sandboxUvEnv } from './sharedCaches.ts';
 import { editorSystemTempEnv } from './daemonTemp.ts';
 import { copyTree, lowerPriority, removeTree, run, type RunResult } from '../server/proc.ts';
@@ -361,13 +363,13 @@ export async function treeBytes(dir: string): Promise<number | undefined> {
  * (sharedCaches.ts sandboxUvEnv), not the daemon's Medium ones, which a Low or fenced editor cannot write. An editor
  * already runs its sandbox's code, which workers write, so a worker's uv folder adds no new reach. w5833: and with `tmpdir`
  * (daemon.json `editorTmpdir` "on"), its own TMPDIR inside the root on macOS and Linux (sharedCaches.ts editorTmpdirEnv).
- * No root: none.
+ * w5616: and its own test-history spool folder (FF_TEST_HISTORY_DIR, testHistorySpool.ts), which editorLaunchEnv makes. No root: none.
  */
 export function sandboxEditorEnv(env: NodeJS.ProcessEnv, sandbox: string, root: string | undefined, tmpdir = false, platform: NodeJS.Platform = process.platform, sharedLock: SharedLockSetting = 'off'): Record<string, string> {
   // w6000: without its own TMPDIR the editor gets the system temp folder back, not the daemon's (<root>/tmp-daemon).
   const own = editorTmpdirEnv(root, sandbox, tmpdir, platform);
   // w5615: with the shared lock, the sandbox's own clones of the tool caches and its own determinism-audit folder.
-  return { ...sandboxGameDataEnv(env, sandbox), ...sandboxUvEnv(env, root), ...slotCacheEnv(root, sandbox, sharedLock, platform), ...(own.TMPDIR ? own : editorSystemTempEnv(env, platform)) };
+  return { ...sandboxGameDataEnv(env, sandbox), ...testHistoryEnv(root, sandbox), ...sandboxUvEnv(env, root), ...slotCacheEnv(root, sandbox, sharedLock, platform), ...(own.TMPDIR ? own : editorSystemTempEnv(env, platform)) };
 }
 
 /**
@@ -376,6 +378,16 @@ export function sandboxEditorEnv(env: NodeJS.ProcessEnv, sandbox: string, root: 
  * TMPDIR (the system temp folder, as with the switch off) and the reason is logged, so a bad folder never stops an editor.
  */
 export function editorLaunchEnv(env: Record<string, string>, f: { mkdirSync: typeof fs.mkdirSync; accessSync: typeof fs.accessSync }, log: (line: string) => void): Record<string, string> {
+  // w5616: the sandbox's own spool folder, made at each start (a link planted there is replaced: ownDir.ts); the recorder falls back to the shared folder without it.
+  if (env[TEST_HISTORY_DIR_VARIABLE]) {
+    try {
+      ensureOwnDir(env[TEST_HISTORY_DIR_VARIABLE]);
+    } catch (e) {
+      log(`editor ${TEST_HISTORY_DIR_VARIABLE} ${env[TEST_HISTORY_DIR_VARIABLE]} could not be made (${(e as Error).message}): the recorder keeps to the shared test-history folder`);
+      const { [TEST_HISTORY_DIR_VARIABLE]: _, ...rest } = env;
+      env = rest;
+    }
+  }
   if (!env.TMPDIR) return env;
   try {
     f.mkdirSync(env.TMPDIR, { recursive: true });
