@@ -26,6 +26,8 @@ export interface WholeDiskContext {
   cwd?: string;
   /** The ff-agents skills folder (FF_SKILLS), named in the refusal. */
   skills?: string;
+  /** Folders a Grep or Glob may always search (the worker root, the sandbox, the temp folder): never a profile search. */
+  allow?: string[];
 }
 
 const HOME_WORD = /^(?:~|\$home|\$\{home\}|\$env:userprofile|\$env:home|%userprofile%)$/i;
@@ -221,8 +223,56 @@ export function checkSearchTool(tool: string, args: Record<string, unknown>, ctx
     }
   }
   for (const r of roots) {
-    const what = wholeOf(resolve(r, ctx, ctx.cwd ? norm(ctx.cwd) : undefined), ctx);
+    const at = resolve(r, ctx, ctx.cwd ? norm(ctx.cwd) : undefined);
+    const what = wholeOf(at, ctx);
     if (what) return wholeDiskRefusal(tool, what, ctx.skills);
+    const profile = profileSearchOf(at, ctx);
+    if (profile) return profileSearchRefusal(tool, profile);
+  }
+  // A Grep or Glob with no path searches its working directory (w7343: only the profile check; the whole-disk one never read it).
+  if (!roots.length && ctx.cwd) {
+    const profile = profileSearchOf(norm(ctx.cwd), ctx);
+    if (profile) return profileSearchRefusal(tool, profile);
   }
   return undefined;
+}
+
+/**
+ * w7343 (r411, item 11): a Grep or Glob into a home folder's application data, any user's: Windows' AppData, macOS'
+ * Library, and the .config, .local and .cache folders on macOS and Linux. Those hold every app's settings, logins and
+ * caches; r411 counted workers' searches there. The game's own data and Unity's and the player's logs stay searchable,
+ * and so does anything inside the worker root, the sandbox or the temp folder (`allow`).
+ */
+const PROFILE_DATA_WIN = /^[a-z]:\/users\/[^/]+\/appdata(?:\/|$)/;
+const PROFILE_DATA_UNIX = /^\/(?:users|home)\/[^/]+\/(?:library|\.config|\.local|\.cache)(?:\/|$)/;
+const PROFILE_DATA_KEPT = [
+  /\/appdata\/(?:locallow|local|roaming)\/never games(?:\/|$)/,
+  /\/appdata\/local\/unity\/editor(?:\/|$)/,
+  /\/library\/(?:logs\/(?:unity|never games)|application support\/never games)(?:\/|$)/,
+  /\/\.config\/unity3d(?:\/|$)/,
+  // the game a person installed through Steam, and the crash reports of a game a person started (w7350's review)
+  /\/library\/application support\/steam\/steamapps(?:\/|$)/,
+  /\/\.local\/share\/steam\/steamapps(?:\/|$)/,
+  /\/appdata\/local\/temp\/never games(?:\/|$)/,
+];
+function profileSearchOf(n: string | 'home' | undefined, ctx: WholeDiskContext): string | undefined {
+  if (n === undefined || n === 'home') return undefined;
+  const low = n.toLowerCase();
+  if (!(ctx.win ? PROFILE_DATA_WIN : PROFILE_DATA_UNIX).test(low)) return undefined;
+  if (PROFILE_DATA_KEPT.some((re) => re.test(low))) return undefined;
+  if ((ctx.allow ?? []).some((a) => {
+    const d = norm(a).toLowerCase();
+    return low === d || low.startsWith(d.endsWith('/') ? d : `${d}/`);
+  })) return undefined;
+  return n;
+}
+
+/** The refusal of a profile search. Exported for tests. */
+export function profileSearchRefusal(verb: string, where: string): string {
+  return (
+    `Refused: ${verb} would search ${where}, a home folder's application data (AppData, Library, .config, .local, .cache), ` +
+    `which holds every app's settings, logins and caches: not your work (w7343). Search your sandbox, your temp folder ($TMPDIR) ` +
+    `or the worker install folder; your own settings and caches are there (HOME, CLAUDE_CONFIG_DIR, APPDATA). The game's own data ` +
+    `folders (Never Games) and Unity's logs stay searchable.`
+  );
 }

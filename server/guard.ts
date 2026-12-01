@@ -301,7 +301,7 @@ export function sandboxGuard(opts: {
     const banned = opts.denyToolPrefixes?.find((p) => tool.toLowerCase().startsWith(p.toLowerCase()));
     if (banned) return deny(`${tool} is not available to this agent (${banned}* is the portal's own control channel).`);
 
-    const disk = (cwd: string): WholeDiskContext => ({ win: (opts.platform ?? process.platform) === 'win32', home: opts.home ?? os.homedir(), cwd, ...(opts.env?.FF_SKILLS ? { skills: opts.env.FF_SKILLS } : {}) });
+    const disk = (cwd: string): WholeDiskContext => ({ win: (opts.platform ?? process.platform) === 'win32', home: opts.home ?? os.homedir(), cwd, allow: [opts.workerRoot, opts.sandboxPath, opts.env?.TMPDIR, opts.env?.TEMP].filter((x): x is string => !!x), ...(opts.env?.FF_SKILLS ? { skills: opts.env.FF_SKILLS } : {}) });
     const wholeDisk = checkSearchTool(tool, args, disk(input.cwd || opts.sandboxPath));
     if (wholeDisk) return deny(wholeDisk);
     if (daemon) {
