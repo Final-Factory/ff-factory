@@ -28,6 +28,7 @@
 // folders in one run (agentTools.ts). Until the Medium folder's plugins are in, a Medium agent starts on the legacy folder,
 // never on the workers' one (agentClaudeEnv).
 import fs from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { isLink, removeLink } from './fsLink.ts';
 
@@ -147,6 +148,13 @@ export function slotProjectsLinked(dir: string, workerDir: string): boolean {
  * has none ready yet is seeded from the Medium agents' folder `medium` when that is on the shared home's versions
  * (seedSlotPlugins, w7392). Run outside every fence: by the daemon at start and by the agent host before a sandbox or
  * light folder agent starts. Safe to repeat.
+ *
+ * Review w7400 (P1): a worker can write `ff-slots`, so it could swap the home for a link to a folder outside the fence after
+ * the check here and have every write below land there. So the writes are done by fillSlotHome in a child process whose
+ * working folder is the home (inSlotHome), after it checks where `.` really is, with names relative to it: on macOS and Linux
+ * a working folder is the folder itself, wherever it is moved; on Windows a process's working folder, and every folder above
+ * it, cannot be renamed while it runs (measured on LothDesktop: EBUSY, and EPERM for ff-slots). Never a chdir of this
+ * process: its threads spawn programs, and those would start in the worker's folder.
  */
 export function ensureSlotHome(workerDir: string, slot: string, legacy: string | undefined, now = Date.now(), medium?: string): { dir: string; did: string[] } | undefined {
   const dir = slotClaudeDir(workerDir, slot);
@@ -161,11 +169,53 @@ export function ensureSlotHome(workerDir: string, slot: string, legacy: string |
     did.push('made');
   }
   if (!slotHomeInPlace(workerDir, slot)) throw new Error(`${dir} is not a folder of its own (a link, or ${SLOT_HOMES_CHILD} is one): left as it is, and the slot stays on the shared home`);
-  if (legacy && !fs.existsSync(path.join(dir, CARRIED_MARKER))) did.push(`settings.json ${carrySettings(legacy, dir)}`);
   const shared = path.join(workerDir, 'projects');
   if (!fs.existsSync(shared)) fs.mkdirSync(shared, { recursive: true });
-  if (!slotProjectsLinked(dir, workerDir)) {
-    const l = path.join(dir, 'projects');
+  // Only when there is something to do: a child process per launch costs about 0.1 s.
+  const work = (legacy && !fs.existsSync(path.join(dir, CARRIED_MARKER))) || !slotProjectsLinked(dir, workerDir) || (medium && pluginVersions(workerDir, (p) => fs.readFileSync(p, 'utf8')) && !slotHomeReady(dir, workerDir));
+  if (work) did.push(...inSlotHome({ abs: dir, workerDir, legacy, medium, now }));
+  return { dir, did };
+}
+
+/** What fillSlotHome is given. */
+export interface SlotHomeWork {
+  /** the home's own path, <workerDir>/ff-slots/<slot> */
+  abs: string;
+  workerDir: string;
+  legacy?: string;
+  medium?: string;
+  now: number;
+}
+
+/** The child process that runs fillSlotHome in the home (slotHomeChild.ts), as the agent host is started (agentHost.ts). */
+export function inSlotHome(o: SlotHomeWork): string[] {
+  const args = process.execArgv.filter((a) => /^--(experimental-strip-types|experimental-transform-types|disable-warning|no-warnings)/.test(a));
+  const r = spawnSync(process.execPath, [...args, path.join(import.meta.dirname, 'slotHomeChild.ts'), JSON.stringify(o)], { cwd: o.abs, encoding: 'utf8', timeout: 120_000, windowsHide: true });
+  const line = (r.stdout ?? '').trim().split('\n').pop() ?? '';
+  let got: { did?: string[]; error?: string } = {};
+  try {
+    got = JSON.parse(line) as typeof got;
+  } catch {
+    throw new Error(`${o.abs}: the slot home step did not answer (${r.error?.message ?? `exit ${r.status}`}${r.stderr ? `: ${r.stderr.trim().split('\n').slice(-2).join(' ')}` : ''})`);
+  }
+  if (got.error) throw new Error(got.error);
+  return got.did ?? [];
+}
+
+/**
+ * ensureSlotHome's writes, run with the home `o.abs` as this process's working folder (slotHomeChild.ts), every name
+ * relative to it. Refuses unless `.` really is <real workerDir>/ff-slots/<slot>: a link swapped in before the child started
+ * leads elsewhere, and nothing is written there.
+ */
+export function fillSlotHome(o: SlotHomeWork): string[] {
+  const base = realOf(o.workerDir);
+  const here = realOf('.');
+  if (!base || here !== keyOf(path.join(base, SLOT_HOMES_CHILD, path.basename(o.abs)))) throw new Error(`${o.abs} is not a folder of its own (a link swapped in?): left as it is, and the slot stays on the shared home`);
+  const did: string[] = [];
+  if (o.legacy && !fs.existsSync(CARRIED_MARKER)) did.push(`settings.json ${carrySettings(o.legacy, '.')}`);
+  const shared = path.join(o.workerDir, 'projects');
+  if (!slotProjectsLinked('.', o.workerDir)) {
+    const l = 'projects';
     let st: fs.Stats | undefined;
     try {
       st = fs.lstatSync(l);
@@ -180,19 +230,19 @@ export function ensureSlotHome(workerDir: string, slot: string, legacy: string |
       did.push('removed a projects link that pointed elsewhere');
     } else if (st?.isDirectory() && fs.readdirSync(l).length === 0) fs.rmdirSync(l);
     else if (st) {
-      const aside = `${l}.replaced-${new Date(now).toISOString().replace(/[:.]/g, '-')}`;
+      const aside = `${l}.replaced-${new Date(o.now).toISOString().replace(/[:.]/g, '-')}`;
       fs.renameSync(l, aside);
       did.push(`moved what stood at projects to ${path.basename(aside)}`);
     }
     // A junction on Windows (no privilege needed; it takes an absolute target), a relative link elsewhere, so a root that
     // moves keeps its links.
     if (process.platform === 'win32') fs.symlinkSync(shared, l, 'junction');
-    else fs.symlinkSync(path.relative(dir, shared), l);
+    else fs.symlinkSync(path.relative(o.abs, shared), l);
     did.push('projects linked to the shared transcripts');
   }
-  const seeded = seedSlotPlugins(dir, workerDir, medium, now);
+  const seeded = seedSlotPlugins('.', o.workerDir, o.medium, o.now, o.abs);
   if (seeded) did.push(seeded);
-  return { dir, did };
+  return did;
 }
 
 /** Whether `p` lies inside `base` (never `base` itself, never through `..`). */
@@ -307,9 +357,11 @@ function enablePlugins(dir: string, medium: string, plugins: string[], marketpla
  * what stood at `plugins` before is moved to `plugins.replaced-<time>`. Nothing is done for a home that is ready, or when
  * the Medium folder is not on the shared home's versions (the publish then fills it). Answers what it did, for the log.
  * Windows: the copies are new files in the slot home and inherit its Low label, as the publish's own installs do.
+ * `dir` is the name every file is reached by (`.` in fillSlotHome's child, whose working folder is the home: review w7400),
+ * `abs` the home's own path, which the lists name.
  */
-export function seedSlotPlugins(dir: string, workerDir: string, medium: string | undefined, now = Date.now()): string | undefined {
-  if (!medium || slotHomeReady(dir, workerDir)) return undefined;
+export function seedSlotPlugins(dir: string, workerDir: string, medium: string | undefined, now = Date.now(), abs = dir): string | undefined {
+  if (!medium || slotHomeReady(abs, workerDir)) return undefined;
   const read = (p: string) => fs.readFileSync(p, 'utf8');
   try {
     const want = pluginVersions(workerDir, read);
@@ -321,6 +373,7 @@ export function seedSlotPlugins(dir: string, workerDir: string, medium: string |
     }
     const from = path.join(medium, 'plugins');
     const to = path.join(dir, 'plugins');
+    const toAbs = path.join(abs, 'plugins');
     const installed = JSON.parse(read(path.join(from, 'installed_plugins.json'))) as { plugins?: Record<string, { installPath?: unknown }[]> };
     const knownFile = path.join(from, 'known_marketplaces.json');
     const known = fs.existsSync(knownFile) ? (JSON.parse(read(knownFile)) as Record<string, { installLocation?: unknown }>) : undefined;
@@ -350,8 +403,8 @@ export function seedSlotPlugins(dir: string, workerDir: string, medium: string |
         if (!own(build, path.basename(build))) return swapped(build);
         fs.cpSync(f, path.join(build, rel), { recursive: true, verbatimSymlinks: true, errorOnExist: true, force: false });
       }
-      fs.writeFileSync(path.join(build, 'installed_plugins.json'), JSON.stringify(movePaths(installed, from, to), null, 2), { flag: 'wx' });
-      if (known) fs.writeFileSync(path.join(build, 'known_marketplaces.json'), JSON.stringify(movePaths(known, from, to), null, 2), { flag: 'wx' });
+      fs.writeFileSync(path.join(build, 'installed_plugins.json'), JSON.stringify(movePaths(installed, from, toAbs), null, 2), { flag: 'wx' });
+      if (known) fs.writeFileSync(path.join(build, 'known_marketplaces.json'), JSON.stringify(movePaths(known, from, toAbs), null, 2), { flag: 'wx' });
       if (!own(build, path.basename(build))) return swapped(build);
       // `claude plugin install` also turns each plugin on in the home's settings.json (enabledPlugins, and the marketplace in
       // extraKnownMarketplaces), which carrySettings never carries: without them the copied plugins load disabled

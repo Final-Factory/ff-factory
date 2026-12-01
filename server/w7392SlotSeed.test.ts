@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { CARRIED_MARKER, carrySettings, ensureSlotHome, moveClaudeHome, MEDIUM_VAR, NotOwnFile, readOwnJson, seedSlotPlugins, SLOT_HOME_VAR, slotHomeReady, startSlotHomes } from './claudeHome.ts';
+import { CARRIED_MARKER, carrySettings, ensureSlotHome, inSlotHome, moveClaudeHome, MEDIUM_VAR, NotOwnFile, readOwnJson, seedSlotPlugins, SLOT_HOME_VAR, slotHomeReady, startSlotHomes } from './claudeHome.ts';
 import { isLink } from './fsLink.ts';
 import { buildOptions, type LaunchSpec } from './launch.ts';
 import { tmpDir } from './testTmp.ts';
@@ -235,4 +235,35 @@ test('w7394 (P2): something already standing at the build folder name is never r
   assert.deepEqual(fs.readdirSync(victim), ['keep.txt'], 'nothing copied where the link leads, nothing removed there');
   assert.ok(isLink(build), 'the link stays: not ours');
   assert.ok(!fs.existsSync(path.join(dir, 'plugins')));
+});
+
+test('w7400: a slot folder swapped for a link to a folder outside the fence after the check: nothing is written there', () => {
+  const w = world();
+  // the person's own ~/.claude, say: plugins and a settings.json with a key in it
+  const victim = path.join(w.base, 'victim');
+  fs.mkdirSync(path.join(victim, 'plugins'), { recursive: true });
+  fs.writeFileSync(path.join(victim, 'plugins', 'mine.txt'), 'm');
+  fs.writeFileSync(path.join(victim, 'settings.json'), SECRET);
+  const before = JSON.stringify(fs.readdirSync(victim).sort());
+  const dir = path.join(w.shared, 'ff-slots', 'agent9');
+  fs.mkdirSync(path.dirname(dir), { recursive: true });
+  // swapped in after ensureSlotHome's in-place check: the step that writes is what must refuse
+  fs.symlinkSync(victim, dir, process.platform === 'win32' ? 'junction' : 'dir');
+  assert.throws(() => inSlotHome({ abs: dir, workerDir: w.shared, legacy: path.join(w.base, 'home', '.claude'), medium: w.medium, now: Date.now() }), /not a folder of its own/);
+  assert.equal(JSON.stringify(fs.readdirSync(victim).sort()), before, 'no projects link, no plugins.replaced, no marker there');
+  assert.equal(fs.readFileSync(path.join(victim, 'settings.json'), 'utf8'), SECRET);
+  assert.deepEqual(fs.readdirSync(path.join(victim, 'plugins')), ['mine.txt']);
+  // and ensureSlotHome itself refuses such a home before any of it
+  assert.throws(() => ensureSlotHome(w.shared, 'agent9', undefined, Date.now(), w.medium), /not a folder of its own/);
+});
+
+test('w7400: the writes run in a child whose working folder is the home, never in this process', () => {
+  const w = world();
+  const cwd = process.cwd();
+  const made = ensureSlotHome(w.shared, 'agent10', undefined, Date.now(), w.medium)!;
+  assert.equal(process.cwd(), cwd);
+  assert.match(made.did.join(' | '), /projects linked .*plugins seeded from /);
+  assert.equal(slotHomeReady(made.dir, w.shared), true);
+  // a ready home needs no child at all
+  assert.deepEqual(ensureSlotHome(w.shared, 'agent10', undefined, Date.now(), w.medium)!.did, []);
 });
