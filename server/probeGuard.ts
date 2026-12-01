@@ -42,8 +42,10 @@ const parseMode = (v: string | undefined): ProbeGuardMode | undefined => (v === 
  * The default; FF_PROBE_GUARD (off, warn, enforce) overrides it. w6807: enforce, after warn-only (w6784 stage 1) since
  * 2026-11-28. With the 3-minute bar every warn line on BEAST and LothDesktop (11-29 16:41Z to 12-01 12:07Z) came from one
  * machine-wide stall on BEAST (12-01 07:15Z to 07:41Z), where every probe started also hung past its timeout: refusing
- * them answers their callers the same timeout at once, and holds each kind at MAX_LINGERING (9 Win32_Process
- * PowerShells piled up there under warn).
+ * them answers their callers the same timeout at once. New starts of a kind stop once its first probe lingers (its
+ * timeout plus LINGER_MS after it started); the ones started before that can still hang, so a stall can leave more than
+ * MAX_LINGERING of a kind (about 4 to 6 of a 60 s probe on a 60 s timer), but fewer than warn (9 Win32_Process
+ * PowerShells piled up there).
  */
 export const PROBE_GUARD_DEFAULT: ProbeGuardMode = 'enforce';
 
