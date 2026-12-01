@@ -77,6 +77,7 @@ import { readStatusFilesAsync, type StatusFile } from '../server/unityMcp.ts';
 import { addSecretEnv, addSecretValues, redactSecrets, redactValue, skippedSecrets } from '../server/secrets.ts';
 import { CliScrubber, type CliScrubReport } from '../server/cliScrub.ts';
 import { cliProjectsDir } from '../server/cliTranscript.ts';
+import { ISOLATION_VALUES, ISOLATION_VAR, isolationSetting } from '../server/workerIsolation.ts';
 import { fencedLoginFiles, legacyProjectsDirs, loginClaudeEnv, moveClaudeHome, slotHomeMode, startSlotHomes, workerClaudeDir } from '../server/claudeHome.ts';
 import { FileTail, defaultEventsFile } from '../server/maxEvents.ts';
 import { OutsideWatch, outsideWatchFile, readOutsideWatch } from './outsideWatch.ts';
@@ -500,6 +501,13 @@ export interface DaemonConfig {
    * batchmode Unity): "warn" (default) logs a WARNING and goes ahead; "off" looks at nothing (machine/liveRunGuard.ts).
    */
   liveRunGuard?: 'off' | 'warn';
+  /**
+   * w7343: a sandbox worker's own home and configs instead of the person's profile (server/workerIsolation.ts): "off" or
+   * unset changes nothing; else its parts joined by "+" (ISOLATION_VALUES), each its own switch: "configs" (its own gitconfig, gh and npm
+   * folders, temp and MSVC telemetry), "home" (HOME and USERPROFILE its own folder; carries configs) and "path" (the
+   * profile's PATH entries last). Read at the daemon's start; set remotely by `ops_worker machine_update worker_isolation`.
+   */
+  workerIsolation?: string;
   /**
    * w6599: the worker read log, Windows and Linux (machine/readLog.ts): "warn" (default) records what workers open outside the
    * work folder and not on its allowlist, refusing nothing; "off" runs no ETW session and stops one an earlier daemon left
@@ -2738,6 +2746,7 @@ export class Daemon {
     this.startGuard();
     this.startSlotFence();
     this.startSlotHomes();
+    this.startWorkerIsolation();
     // w3731: a revoke whose grace timer the daemon before this one held still ends its helper if the helper ignored it.
     if (this.cfg.root) {
       try {
@@ -4988,6 +4997,18 @@ export class Daemon {
     } catch (e) {
       log(`slot Claude homes: could not start: ${(e as Error).message}`);
     }
+  }
+  /**
+   * w7343: daemon.json `workerIsolation` at the daemon's start, on its own environment, which the agent hosts inherit
+   * (server/launch.ts applies it to each sandbox agent). Every OS.
+   */
+  private startWorkerIsolation(): void {
+    const asked = this.cfg.workerIsolation;
+    const setting = isolationSetting(asked);
+    if (setting && setting !== 'off' && this.cfg.root) process.env[ISOLATION_VAR] = setting;
+    else delete process.env[ISOLATION_VAR];
+    if (asked !== undefined && setting === undefined) log(`WARNING worker isolation: daemon.json workerIsolation ${JSON.stringify(asked)} is not one of ${ISOLATION_VALUES.join(', ')}: off (w7343)`);
+    else if (setting && setting !== 'off') log(this.cfg.root ? `worker isolation: ${setting}: each sandbox agent's own home and configs in ${path.join(this.cfg.root, 'home', 'workers')} (w7343)` : `worker isolation: ${setting} asked, but no worker root: off (w7343)`);
   }
   private startSlotFence(): void {
     const asked = slotFenceSetting(this.cfg.slotFence);

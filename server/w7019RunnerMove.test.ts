@@ -90,6 +90,9 @@ function world(
       held: () => false,
       opsRunner: () => false,
       restarting: () => false,
+      // OLD names a profile folder: never probe it on this disk (w7343)
+      service: () => false,
+      workFolder: () => undefined,
       readState: () => state,
       writeState: (s) => {
         state = JSON.parse(JSON.stringify(s)) as PlaceState;
