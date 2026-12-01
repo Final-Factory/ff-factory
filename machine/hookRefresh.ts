@@ -26,7 +26,7 @@
 // the .env line last. It never rewrites a Windows .env's PATH (the game script replaces it with the machine's, dropping
 // cargo/bin); it installs nothing there unless Git Bash is the first bash on that PATH, since WSL's would fail every job.
 // The listener takes it at its next start (on Windows the install has runnerEnv.ts look again, and it restarts an idle
-// one started before .env changed, under runnerEnvHeal enforce; on macOS and Linux nothing restarts it yet). worker-root and python-path stay as the installer wrote
+// one started before .env changed, under runnerEnvHeal enforce; on macOS and Linux runnerEnv.ts and runnerUnits.ts restart an idle one under ciHookRestart enforce, w7320). worker-root and python-path stay as the installer wrote
 // them. Every failure is said once per runner, file and reason, and changes nothing else.
 //
 // Setting ciHookRefresh (daemon.json): unset or "enforce" refreshes, "warn" only logs what it would refresh, "off" stops it;
@@ -317,7 +317,7 @@ export class HookRefresh {
       this.d.write(envFile, withEnv(envText, [hookVar], plat), false);
       this.said.delete(key);
       this.d.envChanged?.(root);
-      this.d.log(`ci hook install: runner ${root}'s ci-park hook installed: ${what}; its listener reads .env at its next start${win ? ' (runner env restarts it once idle under daemon.json runnerEnvHeal enforce)' : ' (nothing restarts it here yet: until then its jobs are not parked)'} (w7315)`);
+      this.d.log(`ci hook install: runner ${root}'s ci-park hook installed: ${what}; its listener reads .env at its next start${win ? ' (runner env restarts it once idle under daemon.json runnerEnvHeal enforce)' : ' (runner env or runner units restart it once idle under daemon.json ciHookRestart enforce, w7320)'} (w7315)`);
       return envFile;
     } catch (e) {
       return no(`the install failed: ${(e as Error).message}`);

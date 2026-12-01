@@ -146,6 +146,7 @@ import { RunnerStart, hostFolderOf, runnerStartMode, startupEntryText } from './
 import { type HealMark, runnerEnvHealLine, runnerHealMode } from './runnerHeal.ts';
 import { RunnerPlace, isFfuRunner, quietRunner, readRegistration, runnerPlaceMode, type PlaceState } from './runnerPlace.ts';
 import { LOOK_EVERY_MS as LICENSE_LOOK_EVERY_MS, LicenseHeal, licenseHealMode, realLicenseHealDeps } from './licenseHeal.ts';
+import { darwinStartedAt, hookRestartMode, linuxStartedAt, readHookEnv } from './hookRestart.ts';
 import { HOOK_FILES, HookRefresh, gitBlobId, hookInstallMode, hookRefreshMode, rawLogBlobs, readText, writeTextAtomic, type HookSource } from './hookRefresh.ts';
 import { RunnerOwnership, ownedUnits, readInstall } from './runnerOwner.ts';
 import { CI_FIRST, CiFirst, linuxReads, parseScopeList, parseScopeShow } from './ciFirst.ts';
@@ -383,6 +384,8 @@ export interface DaemonConfig {
    * ownership is enforced), unset or "warn" only logs "would install", "off" neither. Read at each look.
    */
   ciHookInstall?: 'off' | 'warn' | 'enforce';
+  /** w7320: restart an idle macOS/Linux listener once after its .env names the ci-park hook (machine/hookRestart.ts); unset: warn. */
+  ciHookRestart?: 'off' | 'warn' | 'enforce';
   /**
    * w6902: a Unity licensing client whose /tmp socket a clean-up removed (machine/licenseHeal.ts) is ended so Unity Hub or
    * the next editor starts a fresh one; Linux only (macOS only says it, Windows has nothing to look at). Unset or "enforce"
@@ -1531,6 +1534,10 @@ export class Daemon {
       opsRunner: (root) => real && isOpsRunner(root),
       healMode: () => runnerEnvHealMode(cfg),
       held: () => !!this.loadGate.state().hold,
+      // w7320: an idle listener started before its .env named the ci-park hook, restarted once (daemon.json ciHookRestart)
+      hookRestartMode: () => ciHookRestartMode(cfg, real),
+      hookEnv: (root) => readHookEnv(root),
+      startedAt: (pid) => linuxStartedAt(pid),
       ...(real && cfg.root ? { readHeals: () => readUnitHeals(cfg.root!), writeHeals: (h: Record<string, HealMark[]>) => writeUnitHeals(cfg.root!, h) } : {}),
       systemctl: (args) =>
         new Promise((resolve, reject) =>
@@ -1571,6 +1578,10 @@ export class Daemon {
         opsRunner: (root) => isOpsRunner(root),
         owns: (root) => owners.mine(root, 'runner env'),
         healMode: () => runnerEnvHealMode(cfg),
+        // w7320: macOS only (Windows' .env check already restarts it): daemon.json ciHookRestart
+        hookRestartMode: () => ciHookRestartMode(cfg, real),
+        hookEnv: (root) => readHookEnv(root),
+        startedAt: (pid) => darwinStartedAt(pid, runnerEnvExec),
         census: async () => runnerCensus(await pd.procs()),
         diag: (root) => readListenerLog(root),
         paused: () => new Set([...this.benchRunners.paused(), ...this.loadGate.state().suspended].map((p) => p.pid)),
@@ -7191,6 +7202,12 @@ function procEnvValue(pid: number, key: string): string | null | undefined {
 }
 
 /** w7013: daemon.json runnerEnvHeal read now; daemon.json unreadable or broken: warn, never an enforce it may since have dropped. */
+/** w7320: daemon.json ciHookRestart, read at each look; unreadable or broken: warn. */
+function ciHookRestartMode(cfg: DaemonConfig, real: boolean): ReturnType<typeof hookRestartMode> {
+  const file = cfg.configFile ? readJsonFile<DaemonConfig>(cfg.configFile) : undefined;
+  return hookRestartMode(real, file ? file.ciHookRestart : cfg.configFile ? 'warn' : cfg.ciHookRestart);
+}
+
 function runnerEnvHealMode(cfg: DaemonConfig): ReturnType<typeof runnerHealMode> {
   const file = cfg.configFile ? readJsonFile<DaemonConfig>(cfg.configFile) : undefined;
   return runnerHealMode(file ? file.runnerEnvHeal : cfg.configFile ? 'warn' : cfg.runnerEnvHeal);
