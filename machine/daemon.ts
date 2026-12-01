@@ -384,7 +384,7 @@ export interface DaemonConfig {
    * ownership is enforced), unset or "warn" only logs "would install", "off" neither. Read at each look.
    */
   ciHookInstall?: 'off' | 'warn' | 'enforce';
-  /** w7320: restart an idle macOS/Linux listener once after its .env names the ci-park hook (machine/hookRestart.ts); unset: warn. */
+  /** w7320: restart an idle macOS/Linux listener once after its .env names the ci-park hook (machine/hookRestart.ts); unset: enforce. */
   ciHookRestart?: 'off' | 'warn' | 'enforce';
   /**
    * w6902: a Unity licensing client whose /tmp socket a clean-up removed (machine/licenseHeal.ts) is ended so Unity Hub or
@@ -7201,7 +7201,7 @@ function procEnvValue(pid: number, key: string): string | null | undefined {
   }
 }
 
-/** w7320: daemon.json ciHookRestart, read at each look; unreadable or broken: warn. */
+/** w7320: daemon.json ciHookRestart, read at each look; unset: enforce; unreadable or broken: warn. */
 function ciHookRestartMode(cfg: DaemonConfig, real: boolean): ReturnType<typeof hookRestartMode> {
   const file = cfg.configFile ? readJsonFile<DaemonConfig>(cfg.configFile) : undefined;
   return hookRestartMode(real, file ? file.ciHookRestart : cfg.configFile ? 'warn' : cfg.ciHookRestart);
