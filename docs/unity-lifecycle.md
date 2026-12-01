@@ -268,7 +268,8 @@ session and priority it wrote. Now:
   daemon (`machine/benchProxy.ts`: `bench/take`, `bench/state`, `bench/release`, `bench/register`), which starts
   `bench_queue.py hold` itself with the token's `FF_SESSION_ID` and `FF_SANDBOX_ID`. A revoked turn stops the owner process
   (`--owner-kind script`) only when that process runs under the caller's own session; else the ticket is a service one.
-  `timing.jsonl` stays in `<root>/tmp/bench.queue`, where the timing gate logs. A ticket or `priorities.json` left or
+  `timing.jsonl` is in the daemon's `<root>/daemon/bench.queue` too (w5616): the timing gate's lines go to `bench/timing`; an
+  older daemon's workers still append to `<root>/tmp/bench.queue`, and the bench state reads both. A ticket or `priorities.json` left or
   written in `<root>/tmp/bench.queue` counts for nothing; a timing from an old branch's `bench_queue.py` there is refused
   by the timing guard, which says to merge origin/master.
 - Limits, said plainly: a process of the same OS user that reads the key or another agent's environment can still make a
