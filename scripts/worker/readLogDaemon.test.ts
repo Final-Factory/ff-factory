@@ -70,6 +70,73 @@ test('w7024: run without root, the step refuses before it touches anything', { s
 
 test("w7024: a fenced worker's profile denies the helper's socket", () => {
   const profile = seatbeltProfile({ root: '/r', home: '/Users/u', darwinTemp: '/private/var/folders/x/T', darwinCache: '/private/var/folders/x/C', extraWritable: [] } as never);
-  assert.ok(profile.includes(`(deny network-outbound (remote unix-socket (path-literal "${MAC_READ_LOG_SOCKET}")))`), profile.slice(-400));
+  assert.ok(profile.includes(`(deny network-outbound (remote unix-socket (subpath "${MAC_READ_LOG_DIR}/run")))`), profile.slice(-400));
   assert.ok(READ_LOG_SOCKET_RULES.every((l) => profile.includes(l)));
+});
+
+const LD = '/Library/LaunchDaemons';
+
+test('w7367: a second daemon gets its own label, plist and socket in the script; the main daemon\'s script keeps today\'s names', { skip: !posix && 'needs /bin/sh' }, () => {
+  const second = macReadLogScript(501, 'com.fffactory.daemon.light-tree');
+  assert.equal(spawnSync('/bin/sh', ['-n'], { input: second }).status, 0, 'sh -n');
+  assert.ok(second.includes(`LABEL='com.finalfactory.readlog.light-tree'\n`));
+  assert.ok(second.includes(`PLIST='${LD}/com.finalfactory.readlog.light-tree.plist'\n`));
+  assert.ok(second.includes(`SOCK='${MAC_READ_LOG_DIR}/run/ffw-readlog-light-tree.sock'\n`));
+  assert.ok(second.includes('LABEL_D=com.fffactory.daemon.light-tree\n'), 'it serves that daemon\'s job alone');
+  assert.ok(second.includes(`D='${MAC_READ_LOG_DIR}'\n`), 'the folder is shared');
+  const main = macReadLogScript(501, 'com.fffactory.daemon');
+  assert.ok(main.includes(`LABEL='com.finalfactory.readlog'\n`) && main.includes(`PLIST='${LD}/com.finalfactory.readlog.plist'\n`) && main.includes(`SOCK='${MAC_READ_LOG_SOCKET}'\n`));
+  assert.throws(() => macReadLogScript(501, 'com.fffactory.agent'), /no read log instance/);
+  assert.throws(() => macReadLogScript(501, 'com.fffactory.daemon.Light'), /no read log instance/);
+});
+
+test('w7367: remove takes one instance\'s plist and socket and the shared folder only with the last plist; install keeps the builds another plist names', { skip: !posix && 'needs /bin/sh' }, () => {
+  const script = macReadLogScript(501, 'com.fffactory.daemon.light-tree');
+  const block = (from: string, to: string) => script.slice(script.indexOf(from), script.indexOf(to, script.indexOf(from)) + to.length);
+  const remove = block('if [ "$ACTION" = remove ]; then', '\n  exit 0\nfi');
+  const clean = block('# the builds of earlier installs go', '\n  /bin/rm -f "$f"\ndone');
+  assert.ok(remove.includes('removed $LABEL and $D') && clean.includes('rm -f'), 'the blocks were found');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rld7367-'));
+  try {
+    const ld = path.join(tmp, 'ld');
+    const D = path.join(tmp, 'FFFactoryReadLog');
+    const touch = (...p: string[]) => fs.writeFileSync(path.join(...p), '');
+    const reset = (plists: string[]) => {
+      fs.rmSync(ld, { recursive: true, force: true });
+      fs.rmSync(D, { recursive: true, force: true });
+      for (const d of [ld, path.join(D, 'run'), path.join(D, 'bin')]) fs.mkdirSync(d, { recursive: true });
+      for (const f of plists) touch(ld, f);
+      for (const s of ['ffw-readlog.sock', 'ffw-readlog-light-tree.sock', 'ffw-readlog-lens-scout.sock']) touch(D, 'run', s);
+    };
+    // the real text, the folders pointed into the test's own and launchctl made a no-op: no root, nothing outside tmp
+    const run = (code: string) => spawnSync('/bin/sh', ['-c', `set -eu\nfail() { echo "$*" >&2; exit 1; }\nD='${D}'\nLABEL=com.finalfactory.readlog.light-tree\nPLIST='${ld}/com.finalfactory.readlog.light-tree.plist'\nSOCK="$D/run/ffw-readlog-light-tree.sock"\nACTION=remove\nEXE="$D/bin/ffreadlog-new"\n${code.split(LD).join(ld).split('/bin/launchctl').join('/usr/bin/true')}\n`], { encoding: 'utf8' });
+    const left = (d: string) => fs.readdirSync(path.join(D, d)).sort();
+
+    reset(['com.finalfactory.readlog.plist', 'com.finalfactory.readlog.light-tree.plist']);
+    let r = run(remove);
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(fs.readdirSync(ld), ['com.finalfactory.readlog.plist'], 'only its own plist goes');
+    assert.deepEqual(left('run'), ['ffw-readlog-lens-scout.sock', 'ffw-readlog.sock'], 'only its own socket goes');
+    assert.match(r.stdout, /stays for .*com\.finalfactory\.readlog\.plist/);
+
+    reset(['com.finalfactory.readlog.light-tree.plist']);
+    r = run(remove);
+    assert.equal(r.status, 0, r.stderr);
+    assert.ok(!fs.existsSync(D) && fs.readdirSync(ld).length === 0, 'the last one takes the folder');
+
+    // install: the builds no plist names go, the new one and another instance's stay
+    reset(['com.finalfactory.readlog.plist', 'com.finalfactory.readlog.light-tree.plist']);
+    for (const b of ['ffreadlog-new', 'ffreadlog-old', 'ffreadlog-main']) touch(D, 'bin', b);
+    fs.writeFileSync(path.join(ld, 'com.finalfactory.readlog.plist'), `<array><string>${D}/bin/ffreadlog-main</string><string>--serve</string></array>`);
+    r = run(clean);
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(left('bin'), ['ffreadlog-main', 'ffreadlog-new'], 'the main instance\'s build is kept, the unused one goes');
+    reset([]);
+    touch(D, 'bin', 'ffreadlog-old');
+    r = run(clean);
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(left('bin'), [], 'with no plist at all, every other build goes');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });

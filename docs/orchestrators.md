@@ -3891,7 +3891,7 @@ that answer then just use it instead of me having to type". It is Claude Code's 
 orchestrator asks every question to its person with **`ask_person`**, one at a time, and the person answers with one click.
 
 - **The tool** (`ask_person`, a person's orchestrator only, loaded in every call: `server/toolManifest.ts`): a `question`
-  (one sentence, its context goes in the message above), 2 to 4 `options`, each a `label` (the complete answer in the person's
+  (one sentence; what it is about goes in `about`, w7369), 2 to 4 `options`, each a `label` (the complete answer in the person's
   voice, "Close w983 as handled", at most 90 characters) and a one-line `description`, and at most one marked `recommended`.
   A label over 90 is not refused (w1869): `checkAsk` cuts it at a word with "…", puts its full text in front of that option's
   description and the answer carries a WARNING. `shared/ask.ts` `checkAsk` refuses anything else (two picks, a duplicate
@@ -3899,6 +3899,18 @@ orchestrator asks every question to its person with **`ask_person`**, one at a t
   writes its message, calls the tool and stops. The call stays in the transcript as a `tool_use`, and the page draws that event
   as the question (`web/src/components/AskCard.tsx`): the question, one button per option (the recommended one first, an amber
   "Recommended" chip) and a last, dashed "Chat more about this". It reuses what the chat has: the reply bar and `startReply` of w866 for "Chat more", the reply quote line for the answer, the `.chip` and the colour tokens (the same borders, accent and green as the rest of the page). The Intake tab's Approve and Decline (`DispatcherPanel.tsx`) are one-line `.btn` buttons in a table row, with no component to lift out, so the option buttons (`.ask-opt`) are two-line cards of the same radius and tokens.
+- **A card stands on its own** (w7369). lothsahn, 2026-12-01: "What is this question about?" and "The cards you show me
+  often do not have good context and I don't know what they're about", on a card that named "w7355: PR #1785 review" and
+  nothing else. A card is read on the Waiting tab or a phone long after the message above it, so the context goes in the
+  card: `ask_person` and a worker's `waiting_on_person` take `about`, what the request is and why it asks now in plain words,
+  shown right under the question and above the answers (`AskCard`'s `ask-about`; `QuestionCard`'s subject line on the
+  Waiting tab), and each option's `description` says what happens if it is picked. `shared/cardContext.ts` refuses a call
+  whose `about` is missing, has fewer than 8 plain words once ids, pull request numbers, commits, paths and code are set
+  aside, or only repeats the request's title, and an option whose description has fewer than 3 plain words; the refusal says
+  what to add and nothing is shown. A machine cannot tell whether plain words are jargon to the person (w7355's "read-log
+  allowlist" was), so the evidence-gate checklist for cards (ff-agents) carries the rest. A wait recorded without a good
+  `about` (from before, or the dispatcher's own) shows the request's own first sentence instead (`whatOf`), and its
+  [needs you] asks the orchestrator to say what the request does before it asks.
 - **Stills and clips in the card** (w1419). Ben, 2026-10-16: "I need to see screenshots of what you're talking about", then
   "i dont see any previews". Since w1397 a look to OK or a placement to pick is asked with `ask_person`, and the card printed
   its question and descriptions as plain text: an `![Option A at 1280](</srv/fff/review/…png>)` in an option showed as those

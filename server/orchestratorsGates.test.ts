@@ -381,7 +381,7 @@ test('w890: Agents.waitOn names what a worker that ended its turn waits on: a de
 
   // A person: its declaration, also with a check-in as a fallback.
   const c = await startedFor(env, 'w3', { override_duplicate: 'another request' });
-  assert.match(String(await c.h.waiting_on_person!({ who: 'Ben', what: 'give the go-ahead for the deploy' })), /^Recorded: your requests wait on Ben/);
+  assert.match(String(await c.h.waiting_on_person!({ who: 'Ben', what: 'give the go-ahead for the deploy', about: 'The belt fix that stops items piling up where two belts merge is ready, and it needs a decision now' })), /^Recorded: your requests wait on Ben/);
   assert.equal(waitOn(c.info), 'it waits on Ben: give the go-ahead for the deploy');
   Object.assign(c.info, { wakeAt: new Date(Date.now() + 2 * 3_600_000).toISOString(), wakeNote: 'fallback' });
   assert.equal(waitOn(c.info), 'it waits on Ben: give the go-ahead for the deploy');
@@ -753,7 +753,7 @@ test("w890 (found live): a worker's own waiting_on_person counts for every reque
   w2.sessionIds = [a.id];
   w2.links = { [a.id]: { at: new Date(Date.now() + 60_000).toISOString(), how: 'sent' } };
   assert.equal(waitOn(a.info), undefined, 'nothing declared: both requests are the worker\'s and none waits');
-  await a.h.waiting_on_person!({ who: 'Lothsahn', what: 'run the next portal deploy', request: 'w1' });
+  await a.h.waiting_on_person!({ who: 'Lothsahn', what: 'run the next portal deploy', request: 'w1', about: 'The belt fix that stops items piling up where two belts merge is ready, and it needs a decision now' });
   assert.equal(waitOn(a.info), 'it waits on Lothsahn: run the next portal deploy');
   // Its next message ends the declaration, and with it the wait.
   a.info.waitingOn = undefined;

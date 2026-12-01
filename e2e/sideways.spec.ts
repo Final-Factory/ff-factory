@@ -52,6 +52,7 @@ async function wideChat(page: Page, tag: string) {
   await expect(reply.locator('.md-mermaid-diagram svg')).toBeVisible({ timeout: 15_000 });
   await useTool(page.request, app.orchestratorId!, 'ask_person', {
     question: `Merge the belt fix ${tag} now, with a really-long-unbroken-identifier-${'x'.repeat(40)}?`,
+    about: `The belt fix that stops items piling up where two belts merge is ready ${'z'.repeat(60)}`,
     options: [
       { label: `Wait for the nightly (${tag})`, description: 'The fix stays on its branch until tomorrow morning.' },
       { label: `Merge ${tag} on green CI ${'y'.repeat(40)}`, description: `It reaches dev. ${LONG_PATH}`, recommended: true },
@@ -124,9 +125,10 @@ for (const width of [360, 412]) {
     await expect(reply).toBeVisible();
     await useTool(page.request, app.orchestratorId!, 'ask_person', {
       question: `Ship the halo ${tag}? ${still} ${still} ${clip}`,
+      about: 'The Warden boss got a glowing halo, and the clip of it is recorded; it ships once you say it looks right',
       options: [
-        { label: `Ship it (${tag})`, description: `As recorded. ${clip}`, recommended: true },
-        { label: `Wait (${tag})`, description: `Not yet. ${still}` },
+        { label: `Ship it (${tag})`, description: `Ship it as recorded. ${clip}`, recommended: true },
+        { label: `Wait (${tag})`, description: `Not yet, it waits. ${still}` },
       ],
     });
     const card = page.getByTestId('ask').filter({ hasText: tag }).last();

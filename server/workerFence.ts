@@ -19,7 +19,7 @@ import { FENCE_READ_ALLOW, fenceRootReadBack } from './daemonReads.ts';
 import { openChildren } from '../machine/lowIntegrity.ts';
 import { projectSlug, SLOT_HOMES_CHILD, slotProjectsLinked } from './claudeHome.ts';
 import { STORE_CHILD } from '../machine/storeLock.ts';
-import { MAC_READ_LOG_SOCKET } from '../machine/readLogNames.ts';
+import { MAC_READ_LOG_DIR } from '../machine/readLogNames.ts';
 import { sharedLockParents, sharedLockRel } from '../machine/sharedLockPaths.ts';
 
 export const SANDBOX_EXEC = '/usr/bin/sandbox-exec';
@@ -151,8 +151,10 @@ export const PREF_RULES = [";; preferences through cfprefsd are refused too (w56
  * w7024: a worker never reaches the read log's root helper (machine/macReadLog.c, docs/worker-fence.md "The read log"): its
  * socket serves the daemon's uid, so without this a fenced worker of that uid could connect and take the one client place,
  * which stops the log. The helper refuses a sandboxed peer and one below an agent host too; this is the fence's own half.
+ * w7367: every daemon of the account has its own helper instance and socket in that run folder (ffw-readlog[-<name>].sock),
+ * so the rule covers the folder.
  */
-export const READ_LOG_SOCKET_RULES = [';; the read log helper\'s socket is the daemon\'s alone (w7024)', `(deny network-outbound (remote unix-socket (path-literal ${lit(MAC_READ_LOG_SOCKET)})))`];
+export const READ_LOG_SOCKET_RULES = [';; the read log helpers\' sockets are the daemons\' alone (w7024, w7367)', `(deny network-outbound (remote unix-socket (subpath ${lit(`${MAC_READ_LOG_DIR}/run`)})))`];
 
 export function seatbeltProfile(f: WorkerFence, own?: OwnTranscript): string {
   const home = (p: string) => mac.join(f.home, p);

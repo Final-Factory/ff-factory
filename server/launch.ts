@@ -1,3 +1,4 @@
+import { WORKER_SSH_DROPPED, WORKER_SSH_VAR, ensureSshRefuse, sshRefusePathEnv, workerSshGitEnv, workerSshMode } from './workerSsh.ts';
 import { ISOLATION_VAR, type WorkerHome, ensureWorkerHome, isolationEnv, isolationParts } from './workerIsolation.ts';
 import { LEGACY_VAR, SLOT_HOME_VAR, WORKER_VAR, agentClaudeEnv, ensureSlotHome, slotHomeMode, withoutLoginPaths } from './claudeHome.ts';
 import { createSdkMcpServer, tool, type Options } from '@anthropic-ai/claude-agent-sdk';
@@ -289,7 +290,7 @@ export const CATALOG = {
     who: z.string().min(1).max(120).describe('Whose action it waits on: a name ("Ben"), several separated by commas, or "a reviewer".'),
     what: z.string().min(1).max(400).describe('What they must do, in a line ("reboot the m3 and log in: FileVault asks for a password").'),
     questions: questionsShape().describe(`What their card on the dashboard asks: ONE question per decision (several decisions: one each, at most ${MAX_ASKS}, a card each, w6925), each with 2 to 4 full-sentence answers as buttons, your pick marked recommended, each answer's description saying what it does and costs (time, spend, risk). An action ("reboot the m3") is a question too: "Have you rebooted the m3 and logged in?" with "Done: the m3 is back" / "Not today". Stills and clips go in as ![what](<path>) previews, by the path publish_review answers (a path on your own machine shows on no card); pull requests, ids and report text stay in your report.`),
-    about: z.string().min(1).max(WAIT_LINE_CHARS).describe('What the request is, in ONE plain line for someone who has read nothing about it ("The station brakes to a stop after Disable Transit, where today it stops dead"); not the title, no ids or paths.'),
+    about: z.string().min(1).max(WAIT_LINE_CHARS).describe('What the request is and why you ask now, in ONE plain line for someone who has read nothing about it ("The station brakes to a stop after Disable Transit, where today it stops dead; the fix is ready and needs your go"); shown under the question, above the answers. Not the title again; an id or a PR number is no word (w7369: at least 8 plain words).'),
     after: z.string().min(1).max(WAIT_LINE_CHARS).describe('What happens once they answer ("I merge the fix and it ships in the next dev build"; "I build the picked look and bring you its clip").'),
     request: z.string().max(16).optional().describe('The request ("w665") it is about, when you serve several; default: all of them.'),
     decided_override: z.string().max(300).optional().describe('Only after a refusal that their note already decided it (w2085), or that their own notes on the request may settle a question (w2756): what those notes leave open, for each question. Logged on the request.'),
@@ -689,6 +690,8 @@ export function buildOptions(spec: LaunchSpec, handlers: Partial<Record<CatalogT
   }
   const baseEnv = agentClaudeEnv(spec.login ? usageEnv(processEnv) : processEnv, spec.env, undefined, !spec.sandbox, spec.sandbox);
   const g = spec.guard;
+  // w7344: daemon.json workerSsh, put in the run's spec env by its daemon (machine/daemon.ts runSpec, server/workerSsh.ts).
+  const sshRefused = workerSshMode(spec.env?.[WORKER_SSH_VAR]) === 'refuse';
   // Git fails fast instead of waiting on a credential prompt nobody will answer.
   // w5559: no path to the machine's own Claude login (FF_CLAUDE_LEGACY_DIR) reaches the agent (claudeHome.ts withoutLoginPaths).
   const agentEnv = withoutLoginPaths((() => {
@@ -703,7 +706,25 @@ export function buildOptions(spec: LaunchSpec, handlers: Partial<Record<CatalogT
     // w5430: a Low worker's gh login (GH_CONFIG_DIR from lowEnv); a GitHub App run keeps its own helper.
     const cred = spec.env?.GH_TOKEN ? { ...env, ...githubCredentialEnv(env) } : spec.env?.GH_CONFIG_DIR && !env.FF_GH_APP_HELPER ? { ...env, ...ghLoginCredentialEnv(env) } : env;
     // w5514: a standing agent's git ignores what a repository's own config says about programs to run (standingGitEnv).
-    return g.standing ? { ...cred, ...standingGitEnv(cred) } : cred;
+    const git = g.standing ? { ...cred, ...standingGitEnv(cred) } : cred;
+    // w7344: under daemon.json workerSsh refuse, git never goes over ssh (server/workerSsh.ts workerSshGitEnv).
+    if (!sshRefused) return git;
+    const out: Record<string, string | undefined> = { ...git, ...workerSshGitEnv(git) };
+    for (const k of WORKER_SSH_DROPPED) delete out[k];
+    // The PATH barrier (server/workerSsh.ts ensureSshRefuse): a refusing ssh, scp and sftp first on PATH and, after the
+    // Bash tool's login profile, again from CLAUDE_ENV_FILE. Made by this host, outside every fence, in a folder workers
+    // cannot write. A folder that cannot be made starts no worker (fails closed, w7375's review): the way back is
+    // ops_worker machine_update worker_ssh off.
+    if (g.workerRoot) {
+      let made: { dir: string; envFile: string };
+      try {
+        made = ensureSshRefuse(g.workerRoot, out.CLAUDE_ENV_FILE);
+      } catch (e) {
+        throw new Error(`worker ssh (w7344, daemon.json workerSsh refuse): the refusing ssh folder could not be made, so no worker starts: ${(e as Error).message}. The way back: ops_worker machine_update worker_ssh off`);
+      }
+      Object.assign(out, sshRefusePathEnv(out, made.dir, made.envFile));
+    }
+    return out;
   })());
   // w3758: a worker with a vault GitHub token keeps the token's last calls for the portal's CI waits and merges, and hears
   // when one command of its own spent hundreds of them (server/ghSpendHook.ts).
@@ -721,6 +742,7 @@ export function buildOptions(spec: LaunchSpec, handlers: Partial<Record<CatalogT
       ...(g.daemonReads ? { daemonReads: g.daemonReads } : {}),
       mainClone: g.mainClone,
       ...(g.privacy ? { privacy: privacyContext(g, agentEnv) } : {}),
+      ...(sshRefused ? { workerSsh: true } : {}),
       editorRunning,
       // w6266: the junction rm warning's line goes to a log that outlasts the host (the 'junctionRm' signal), not host.log.
       ...(junctionRmLog ? { log: junctionRmLog } : {}),

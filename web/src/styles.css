@@ -2237,6 +2237,14 @@ button.react-chip:hover {
   overflow-wrap: anywhere;
 }
 
+/* What the request is and why it is asked now (w7369): under the question, above the buttons; the Waiting tab's .qc-subject look. */
+.ask-about {
+  margin: 0;
+  font-size: var(--fs-base);
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+
 .ask-options {
   display: flex;
   flex-direction: column;

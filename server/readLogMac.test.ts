@@ -119,7 +119,7 @@ test('w7024: a socket that closes before its hello, refuses this daemon, or says
   const refuse = (c: net.Socket) => c.end('{"event":"refused","why":"not the daemon job"}\n');
   for (const [act, want, again] of [
     [(c: net.Socket) => c.destroy(), /^WARNING: .*closed the socket before its hello/, /tried again in a minute/],
-    [refuse, /^WARNING: .*the root helper refused this daemon: not the daemon job/, /tried again in a minute/],
+    [refuse, /^WARNING: .*the root helper \S+ refused this daemon: not the daemon job/, /tried again in a minute/],
     [(c: net.Socket) => c.write('{"event":"hello","protocol":99}\n'), /speaks protocol 99/, /tried again in an hour/],
   ] as const) {
     const srv = await fakeServer(appDir, (c) => act(c));
@@ -185,4 +185,40 @@ test('w7024: the helper speaks the protocol the daemon expects, takes a live hos
   assert.ok(lines.some((l) => l === 'read log: agent host 99998 not followed: no such process'), lines.join('\n'));
   assert.ok(!lines.some((l) => new RegExp(`agent host ${host.pid} not followed`).test(l)), lines.join('\n'));
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('w7367: on macOS a second daemon uses its own helper instance\'s socket and names its label', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rlmac-'));
+  try {
+    const seen: string[] = [];
+    const run = (service?: string) => {
+      if (service) fs.writeFileSync(path.join(root, 'root.json'), JSON.stringify({ service }));
+      const lines: string[] = [];
+      const r = new ReadLog({ appDir: root, root, mode: 'warn', platform: 'darwin', hosts: () => [], log: (l) => lines.push(l), macTrust: (s) => (seen.push(s), 'not here') });
+      r.start();
+      r.stop();
+      return lines;
+    };
+    assert.ok(run().length && seen.pop() === MAC_READ_LOG_SOCKET, 'no root.json: the main instance');
+    run('com.fffactory.daemon.light-tree');
+    assert.equal(seen.pop(), '/Library/Application Support/FFFactoryReadLog/run/ffw-readlog-light-tree.sock');
+    run('com.fffactory.daemon');
+    assert.equal(seen.pop(), MAC_READ_LOG_SOCKET);
+
+    // a refusal and a closed socket name the instance's label
+    const refuse = await fakeServer(root, (c) => c.write('{"event":"refused","why":"not the daemon job"}\n'));
+    try {
+      fs.writeFileSync(path.join(root, 'root.json'), JSON.stringify({ service: 'com.fffactory.daemon.lens-scout' }));
+      const lines: string[] = [];
+      const r = new ReadLog({ appDir: root, root, mode: 'warn', platform: 'darwin', hosts: () => [], log: (l) => lines.push(l), macSocket: refuse.sock, macTrust: () => undefined });
+      r.start();
+      await until(() => lines.some((l) => l.includes('refused')));
+      r.stop();
+      assert.ok(lines.some((l) => l.includes('the root helper com.finalfactory.readlog.lens-scout refused this daemon: not the daemon job')), lines.join('\n'));
+    } finally {
+      await refuse.close();
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });

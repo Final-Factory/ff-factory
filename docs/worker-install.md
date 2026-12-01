@@ -657,8 +657,8 @@ ignored to the default at startup (measured on CI, node 24, review w7333), so de
 instead. A kill that no process sees (TerminateProcess on Windows, SIGKILL) still leaves the file, and the next take
 breaks it as stale, as here. Whether LothDesktop's updater crashed on its next write
 (which the `exit` release now covers) or was ended by Windows with its ssh session (which it cannot) is not known: it
-printed nothing in its last 13 minutes, and either way the stale-lock break is what cleared it. Run a
-hand or ops update over ssh in the foreground of one call, or detached from the session (a scheduled task, `setsid`), never
+printed nothing in its last 13 minutes, and either way the stale-lock break is what cleared it. A person or the ops worker runs a
+hand or ops update over ssh (a worker never does: its ssh is refused, w7344, and it hands the update up) in the foreground of one call, or detached from the session (a scheduled task, `setsid`), never
 as a background job of a turn that can end: ending the client ends the update partway.
 
 **The portal's ssh deploy takes the same lock** (w7143). `server/machineDeploy.ts deploy` (add a machine, or redeploy one,
@@ -1205,7 +1205,9 @@ What it takes from a worker: nothing. No arguments (the task and units name a fi
 
 It writes `status` (`at`, `os`, `machine`, `sha`, `local`, `repo`, `effective`, `result`, `would`; under enforce on Windows
 also `enforce`, `made`, `skipped`, `failed`, `node`) and `runner.log` (the last 400 to 800 lines) in its folder; both are
-readable by every account, so an unelevated update reads them.
+readable by every account, so an unelevated update reads them. Because any account may hold `runner.log` open, the
+log is best-effort (w7374): a line that cannot be written in three tries is dropped, and the run goes on to its status
+and to enforce; trimming the log is skipped the same way.
 
 **How an update places it (Windows, w7327).** The runner goes in only through the update's one administrator step,
 alongside the other helpers. Until w7327 a runner that was not the install's (`stale`) or not there was never counted as
@@ -1249,8 +1251,8 @@ What the read believes (review w7353):
   `BASELINE_FETCH_FAILED`, written with `effective=off`) says nothing of main's cap, so under local enforce it still counts
   as replacing itself rather than raising a prompt. Any other failure stays from hour to hour and never replaces the
   runner, so it is drift (review w7356). A step that has just set the runner up started its task, so the read straight
-  after it notes `not-running` as started, not as declined. It is still noted: a runner that never writes its status (a
-  worker holding `runner.log` open stops it) is then not asked for at every update, and the update's report clears the
+  after it notes `not-running` as started, not as declined. It is still noted: a runner that never writes its status (one
+  stopped on purpose; before w7374, a worker holding `runner.log` open stopped it too) is then not asked for at every update, and the update's report clears the
   note once a sure read finds it running (review w7364).
 - **A file that is there is read, or it is an entry.** Users may read `runner.conf` and `status`, so any user may hold one
   open with no sharing. A read that fails on a file that is there (not "no such file") is `baselineRunner locked
