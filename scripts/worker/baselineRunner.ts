@@ -171,11 +171,6 @@ export function baselineDirWin(programData: string): string {
  */
 export const KEEP_ENFORCE_RUNNER: 'warn' | 'enforce' = 'warn';
 
-/** The mode runner.conf's text sets at the machine, or undefined. */
-export function localRunnerModeOf(conf: string | undefined): 'off' | 'warn' | 'enforce' | undefined {
-  return /^mode=(off|warn|enforce)\s*$/m.exec(conf ?? '')?.[1] as 'off' | 'warn' | 'enforce' | undefined;
-}
-
 /** A status older than this says the runner is not running each hour, so a self-refresh is not counted on. */
 export const KEEP_STATUS_MAX_AGE_MS = 3 * 3600_000;
 
@@ -331,6 +326,124 @@ export function baselineRunnerState(platform: NodeJS.Platform, dir: string | und
   return platform === 'win32' || unit!.includes(runner) ? 'current' : 'stale';
 }
 
+/**
+ * w7327 (review w7353): runner.conf's mode as the runner reads it (baselineRunner.ps1 `Conf`): the first line that starts
+ * `mode=`, its value trimmed and taken without regard to case, and anything else (no such line, another word) off. A
+ * hand-edited `mode= Enforce` is enforce to the runner, so it is here too. Undefined when there is no runner.conf.
+ */
+export function localRunnerModeOf(conf: string | undefined): 'off' | 'warn' | 'enforce' | undefined {
+  if (conf === undefined) return undefined;
+  const line = conf.replace(/^\uFEFF/, '').split(/\r?\n/).find((l) => l.startsWith('mode='));
+  const v = line?.slice('mode='.length).trim().toLowerCase();
+  return v === 'warn' || v === 'enforce' ? v : 'off';
+}
+
+/** w7327: the most this machine's runner may do, from its runner.conf (readable without administrator rights), or undefined. */
+export function localRunnerMode(dir: string | undefined, read: (p: string) => string | undefined = readOrUndefined): 'off' | 'warn' | 'enforce' | undefined {
+  if (!dir) return undefined;
+  return localRunnerModeOf(read(dir.includes('\\') ? path.win32.join(dir, 'runner.conf') : path.posix.join(dir, 'runner.conf')));
+}
+
+/**
+ * w7327 (review w7353): how old the runner's last status may be and still say it runs. The task runs it at boot and every
+ * hour (StartWhenAvailable, so a missed hour runs on waking); 26 hours leaves a PC asleep overnight, or off for a day,
+ * reading as running. Older, the task is gone, disabled or failing before its status. An unelevated read cannot see the
+ * task itself (schtasks /query from an administrator's unelevated session finds neither FFFactoryBaseline nor
+ * FFFactoryReadLog on LothDesktop, 2026-12-01, measured), so the status's age stands for it.
+ */
+export const BASELINE_STATUS_MAX_AGE_MS = 26 * 3600_000;
+
+/** A runner's `result` from an hour whose fetch from GitHub failed (baselineRunner.ps1's Fail lines for main's commit, its conf and the archive download). */
+export const BASELINE_FETCH_FAILED = /^failed: (could not read main's commit|main's commit: \S+ answered HTTP|could not read deploy\/baseline-runner\.conf|deploy\/baseline-runner\.conf at \S+ answered HTTP|could not download ff-factory )/;
+
+/** Whether `st` was written within BASELINE_STATUS_MAX_AGE_MS of `now` (and not more than 10 minutes ahead of it). */
+export function baselineStatusFresh(st: BaselineStatus | undefined, now: number): boolean {
+  const at = st && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(st.at) ? Date.parse(st.at) : NaN;
+  return Number.isFinite(at) && now - at <= BASELINE_STATUS_MAX_AGE_MS && at - now <= 10 * 60_000;
+}
+
+/**
+ * w7327: the helper heal's drift entry for a Windows runner that is not this install's, so an unattended update raises
+ * its one administrator prompt for it (an update over the daemon's link once made nothing for a stale runner: LothDesktop,
+ * 2026-12-01). It names the runner this install would place, so a prompt declined for one runner is asked again for the
+ * next one only (a missing runner too).
+ * - `foreign` (review w7353): why the folder is not admin-only (baselineFolderVerdict). Then nothing in it is believed,
+ *   not runner.conf's off nor the status: any user may make a folder in ProgramData and own it. The entry is sure, so
+ *   one prompt is raised; the elevated step refuses that folder where the person sees it, and the declined record
+ *   stops a repeat.
+ * - None while the local cap is off (a person stopped it). Main's kill switch (`all off`, `machine <x> off`) is not
+ *   this: a stale runner still gets its prompt, so the runner is current when main turns it back on.
+ * - This install's runner whose status is older than BASELINE_STATUS_MAX_AGE_MS: `not-running` (its task is gone or
+ *   disabled; the step registers it again). None while it has not written one yet.
+ * - None while the runner replaces itself with main's (an update's own older code would undo that): local enforce and,
+ *   by a status within BASELINE_STATUS_MAX_AGE_MS, effective enforce (review w7348: main capping it at warn stops the
+ *   self-refresh, so then it is drift; review w7353: so does a status from a runner that stopped). A runner with local
+ *   enforce and no status yet counts as replacing itself.
+ */
+export function baselineRunnerDrift(state: 'current' | 'stale' | 'missing', local: 'off' | 'warn' | 'enforce' | undefined, name: string, st?: BaselineStatus, now = Date.now(), foreign?: string): string | undefined {
+  if (foreign) return `baselineRunner foreign-folder ${name}`;
+  if (local === 'off') return undefined;
+  const fresh = baselineStatusFresh(st, now);
+  if (state === 'current') return st && !fresh ? `baselineRunner not-running ${name}` : undefined;
+  // review w7353 (03d3781a P3-2b): an hour whose fetch of main failed writes effective=off; it says nothing of the cap.
+  // Review w7356: only a fetch (BASELINE_FETCH_FAILED): a failure that stays (an archive not ff-factory's, a code folder
+  // not locked) never replaces the runner, so it is drift.
+  if (local === 'enforce' && (!st || (fresh && (st.effective === 'enforce' || BASELINE_FETCH_FAILED.test(st.result))))) return undefined;
+  return `baselineRunner ${state} ${name}`;
+}
+
+/**
+ * w7327 (review w7353): PowerShell, run unelevated, that says whether the runner's folder is admin-only as the runner
+ * itself demands (baselineRunner.ps1 `Locked`): the folder no link, its rights not inherited, owned by Administrators or
+ * SYSTEM, granting nobody else more than read and run; runner.conf, status and runner.log, where present, the same but
+ * for inheriting (review w7356). Anything that cannot be read is FFW-FOREIGN, as readLogTaskReadPs does. Prints FFW-NODIR, FFW-ADMIN or `FFW-FOREIGN <why>`. Owner and rights need only READ_CONTROL, which an unelevated
+ * reader has (LothDesktop's folder read Administrators and protected, runner.conf Administrators, status SYSTEM,
+ * 2026-12-01, measured).
+ */
+export function baselineFolderPs(dir: string): string {
+  if (!/^[A-Za-z]:\\[^'\u2018-\u201B\r\n]*$/.test(dir)) throw new Error(`"${dir}" is not a plain Windows path`);
+  return `$ErrorActionPreference = 'Stop'
+$okSids = @('S-1-5-32-544', 'S-1-5-18')
+$st = [Security.Principal.SecurityIdentifier]
+function Foreign([IO.FileSystemInfo]$i, [bool]$own) {
+  if ($i.Attributes -band [IO.FileAttributes]::ReparsePoint) { return "$($i.FullName) is a link" }
+  $acl = $i.GetAccessControl()
+  if ($own -and -not $acl.AreAccessRulesProtected) { return "$($i.FullName) inherits its parent's rights" }
+  $o = $acl.GetOwner($st).Value
+  if ($okSids -notcontains $o) { return "$($i.FullName) is owned by $o" }
+  foreach ($r in $acl.GetAccessRules($true, $true, $st)) {
+    $id = $r.IdentityReference.Value
+    if ($r.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow -or $okSids -contains $id) { continue }
+    if (([int64][int]$r.FileSystemRights -band (-bnot [int64]0x1200a9)) -ne 0) { return "$($i.FullName) lets $id do more than read and run" }
+  }
+  return ''
+}
+$d = [IO.DirectoryInfo]::new('${dir}')
+try {
+  if (-not $d.Exists) { if ([int]$d.Attributes -ne -1) { "FFW-FOREIGN $($d.FullName) is not a folder" } else { 'FFW-NODIR' }; exit 0 }
+  $why = Foreign $d $true
+  foreach ($n in 'runner.conf', 'status', 'runner.log') {
+    if ($why) { break }
+    $f = [IO.FileInfo]::new([IO.Path]::Combine($d.FullName, $n))
+    if ([int]$f.Attributes -ne -1) { $why = Foreign $f $false }
+  }
+} catch { $why = "$($d.FullName) could not be read: $($_.Exception.Message)" }
+if ($why) { 'FFW-FOREIGN ' + ($why -replace '\\s+', ' ') } else { 'FFW-ADMIN' }
+`;
+}
+
+/**
+ * What baselineFolderPs printed: `admin`, `nodir` (then nothing is read from that path: a folder made a moment later is not
+ * believed, review w7356), `foreign` with why (a folder or file that could not be read counts: the installer's is readable
+ * unelevated), or `unread` (no verdict line: no System32, a timeout).
+ */
+export function baselineFolderVerdict(out: string): { v: 'admin' } | { v: 'nodir' } | { v: 'foreign'; why: string } | { v: 'unread' } {
+  const line = out.split(/\r?\n/).map((l) => l.trim()).find((l) => /^FFW-(NODIR|ADMIN|FOREIGN)\b/.test(l));
+  if (!line) return { v: 'unread' };
+  if (line.startsWith('FFW-FOREIGN')) return { v: 'foreign', why: line.slice('FFW-FOREIGN'.length).trim() || 'not admin-only' };
+  return line.startsWith('FFW-NODIR') ? { v: 'nodir' } : { v: 'admin' };
+}
+
 /** w7327: `enforce` (ok, nothing-needed or failed: <why>), `made`, `skipped`, `failed` and `node` come from the Windows runner under enforce; empty otherwise. */
 export type BaselineStatus = { at: string; os: string; machine: string; sha: string; local: string; repo: string; effective: string; result: string; would: string; enforce: string; made: string; skipped: string; failed: string; node: string };
 
@@ -368,6 +481,23 @@ export function baselineLine(state: 'current' | 'stale' | 'missing', st: Baselin
   if (enforced) return `${head}: ${state === 'stale' ? 'an older runner, ' : ''}${last}.${did}${asks ? ` Enforce makes only the read log's helper and the runner itself as ${who}; every other administrator step this update takes (${asks}) still asks.` : ''}`;
   const skip = asks ? (would ? ` With enforce on, it would make ${asks} itself as ${who}, so this update would need no administrator prompt for them.` : ` It would not run ${asks} yet (mode ${st?.effective ?? 'unknown'}).`) : '';
   return `${head}: ${state === 'stale' ? 'an older runner, ' : ''}${last}.${skip}`;
+}
+
+/** w7327 (review w7364): a runner file that is there but could not be read. */
+export class BaselineUnreadable extends Error {}
+
+/**
+ * w7327 (review w7364): reads one of the runner's files, undefined only when it is not there. One that is there but cannot
+ * be read throws BaselineUnreadable: Users may read runner.conf and status, so any user may hold one open with no sharing,
+ * and that read as "no file" would be no status (or no conf) and silence the prompt.
+ */
+export function baselineReadPresent(p: string): string | undefined {
+  try {
+    return fs.readFileSync(p, 'utf8');
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw new BaselineUnreadable(`${p} could not be read: ${(e as Error).message}`);
+  }
 }
 
 function readOrUndefined(p: string): string | undefined {

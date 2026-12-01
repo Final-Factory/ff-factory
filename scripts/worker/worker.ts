@@ -18,6 +18,7 @@
 // The machine credential (the `ffm_<id>_…` token the portal issued for this machine) is read from stdin, kept only in
 // <root>/secrets/machine-token (owner-only) and never printed or put on a command line.
 
+import { ISOLATION_VALUES, type IsolationValue } from '../../server/workerIsolation.ts';
 import { carrySettings, mediumClaudeDir, movesClaudeHome, SLOT_HOMES_CHILD, slotHomeMode, slotHomesIn, workerClaudeDir } from '../../server/claudeHome.ts';
 import { spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -60,9 +61,9 @@ import { ADMIN_PROBE_PS, aclArgs, adminFromProbe, authorizeIn, authorizedKeysFil
 import { isLink, removeLink } from '../../server/fsLink.ts';
 import { ELEVATE_PS, ELEVATE_STRICT_PS } from './elevate.ts';
 import { elevatedFromFile, runElevatedSteps, BASELINE_FAILED_LINE, READ_LOG_FAILED_EXIT, READ_LOG_FAILED_LINE } from './elevatedRun.ts';
-import { BASELINE_TASK, LINUX_BASELINE_TIMER, MAC_BASELINE_LABEL, MACHINE_RE, baselineDir, baselineDirWin, baselineLine, baselineRunnerState, readBaselineStatus, runBaselineStep } from './baselineRunner.ts';
+import { BASELINE_TASK, LINUX_BASELINE_TIMER, MAC_BASELINE_LABEL, MACHINE_RE, BaselineUnreadable, baselineDir, baselineDirWin, baselineFolderPs, baselineReadPresent, baselineFolderVerdict, baselineLine, baselineRunnerDrift, baselineRunnerState, localRunnerMode, readBaselineStatus, runBaselineStep, runnerFile } from './baselineRunner.ts';
 import { elevatedPlan, readElevatedLogs, REFUSED_EXIT as ELEVATED_REFUSED, routeMode, sidFromWhoami } from './elevatedRoute.ts';
-import { clearHealRecord, clearHelperAsk, healNote, helperAskDecision, helperHealDecision, noteHealDeclined, noteHelperDeclined, readHelperAsks, warnHoldsFirewall } from './helperAsks.ts';
+import { clearHealRecord, clearHelperAsk, healNote, helperAskDecision, helperHealDecision, helperReadFlags, noteHealDeclined, reportClearsHealRecord, noteHelperDeclined, readHelperAsks, warnHoldsFirewall } from './helperAsks.ts';
 import { LINUX_READ_LOG_HELPER_DIR, LINUX_READ_LOG_UNIT } from '../../machine/readLogNames.ts';
 import { readLogHelper, readLogUnitState, runReadLogUnit } from './readLogUnit.ts';
 import { MAC_READ_LOG_DIR, MAC_READ_LOG_LABEL, MAC_READ_LOG_PLIST, READ_LOG_TASK } from '../../machine/readLog.ts';
@@ -2251,14 +2252,16 @@ async function installLocked(o: InstallOptions, from = SRC, phase: 'all' | 'prep
   // only admins can write"), in the same one prompt, on every Windows PC: every install and update makes it (a new helper
   // beside the old one, nothing deleted), and an unattended update heals it when the task is missing. One per PC: its pipe
   // and task names are fixed, so a second instance (a firewall suffix) leaves it to the main one. root.json lists it once made.
-  const readLog = isWin && !o.firewallSuffix && !!f.probe.sid;
+  const reads = helperReadFlags(isWin, o.firewallSuffix, MACHINE_RE.test(m.machineId), !!f.probe.sid);
+  const readLog = reads.readLog;
   if (readLog) steps.push({ kind: 'read-log-task', action: 'add', sid: f.probe.sid });
   // w7248: the baseline runner (lothsahn: "a small root/SYSTEM baseline runner on every OS, installed once, that fetches
   // ff-factory main itself and takes no input from workers"), warn only, in the same one prompt, on every Windows PC but a
-  // second instance. Never counted as drift: it never brings a prompt of its own. `baselineAsks`: what this run needs an
+  // second instance. A runner that is not this install's counts as drift (`baselineRunner ...`, w7327) unless runner.conf
+  // caps it at enforce (it replaces itself) or off, so an unattended update asks for it as for the other helpers. `baselineAsks`: what this run needs an
   // administrator for, which the runner would make itself once enforce is on (the update's baseline line says so).
   const baselineAsks = isWin && steps.length && !elevated() ? steps.map((s) => stepWhat(s)).join(' and ') : undefined;
-  const baseline = isWin && !o.firewallSuffix && MACHINE_RE.test(m.machineId);
+  const baseline = reads.baseline;
   if (baseline) steps.push({ kind: 'baseline-runner', action: 'add', machine: m.machineId });
   const recordBaseline = () => {
     noteOutside(m, { kind: 'baseline-runner', name: BASELINE_TASK, note: 'the baseline runner (w7248, warn only): a SYSTEM task running %ProgramData%\\FFFactoryBaseline\\runner-*.ps1 at boot and every hour (a folder only administrators can write); it fetches ff-factory main and records what it would run' });
@@ -2276,8 +2279,8 @@ async function installLocked(o: InstallOptions, from = SRC, phase: 'all' | 'prep
     // Only what this run's steps can put right counts (w6913 review): the key only with a key step (the installer writes it
     // only where an sshd answers its keyscan, which a Running service on another port does not), the rules only with the
     // firewall step. Else an accepted prompt that fixes nothing would be asked again at every update.
-    const addressed = (d: string) => (/^portalSsh /.test(d) ? steps.some((s) => s.kind === 'authorize-key') : /^readLogTask /.test(d) ? readLog : steps.some((s) => s.kind === 'firewall'));
-    const read = unattended ? await helperDriftNow(l, m, keyExisted !== undefined, readLog) : undefined;
+    const addressed = (d: string) => (/^portalSsh /.test(d) ? steps.some((s) => s.kind === 'authorize-key') : /^readLogTask /.test(d) ? readLog : /^baselineRunner /.test(d) ? baseline : steps.some((s) => s.kind === 'firewall'));
+    const read = unattended ? await helperDriftNow(l, m, keyExisted !== undefined, readLog, baseline) : undefined;
     const drift = read?.filter(addressed);
     const decision = helperHealDecision({ update: !!o.update, elevated: elevated(), console: !!process.stdin.isTTY, desktop: unattended && (await hasDesktop()), heal, drift, declined: readHealRecord(l.root) });
     const what = steps.map((s) => stepWhat(s, true)).join(', and ');
@@ -2298,11 +2301,16 @@ async function installLocked(o: InstallOptions, from = SRC, phase: 'all' | 'prep
         // report at the update's end clears the note once a sure read finds nothing off.
         // Only what this run's steps addressed is noted (w6913 fifth review): a helper left out on purpose was never asked for.
         if (readLog && readLogTaskThere().drift !== 'missing') recordReadLog();
-        const after = (await helperDriftNow(l, m, true, readLog))?.filter(addressed);
+        const after = (await helperDriftNow(l, m, true, readLog, baseline))?.filter(addressed);
         if (after && !after.length) clearHealRecord(l.root);
         else {
           const note = healNote(drift, after);
-          noteHealDeclined(l.root, note.length ? note : ['unread'], after ? 'the administrator step ran, and these are still off after it' : 'the administrator step ran, and the machine could not be read after it');
+          // review w7356: a step that set the runner up started its task, whose status comes a moment later, so not-running
+          // alone says started. Review w7364: it is still noted, or a runner that never writes its status (one stopped on
+          // purpose) would be asked for at every update; the update's report clears the note once a sure read finds it running.
+          const runnerSet = baseline && !new RegExp(`^${BASELINE_FAILED_LINE}$`, 'm').test(text);
+          const started = runnerSet && !!after?.length && after.every((d) => /^baselineRunner not-running /.test(d));
+          noteHealDeclined(l.root, note.length ? note : ['unread'], started ? "the administrator step ran and started the baseline runner, whose first status comes after it" : after ? 'the administrator step ran, and these are still off after it' : 'the administrator step ran, and the machine could not be read after it');
         }
         const existed = /^key-existed=(true|false)$/m.exec(text)?.[1];
         if (existed) keyExisted = existed === 'true';
@@ -2315,7 +2323,7 @@ async function installLocked(o: InstallOptions, from = SRC, phase: 'all' | 'prep
       } catch (e) {
         const why = (e as Error).message;
         if (readLog && readLogTaskThere().drift !== 'missing') recordReadLog();
-        const now = (await helperDriftNow(l, m, keyExisted !== undefined, readLog))?.filter(addressed);
+        const now = (await helperDriftNow(l, m, keyExisted !== undefined, readLog, baseline))?.filter(addressed);
         // w6913 review: firewall.ps1 runs first, so a later step's failure (the key), or a run stopped midway, can leave
         // rules made. The groups only it makes are read back (installOnlyGroups: never the slot group the lab script shares,
         // nor a rule an "allow access" prompt made, which is in no group): any rule there and root.json lists them all.
@@ -2455,6 +2463,8 @@ export interface UpdateFlags {
   runnerEnvHeal?: 'off' | 'warn' | 'enforce';
   /** w6378: daemon.json liveRunGuard: warn (the default) logs a WARNING when a sandbox trim, release or delete would hit a sandbox where a run of its worker still lives; off looks at nothing (the way back). Unset carries daemon.json's. */
   liveRunGuard?: 'off' | 'warn';
+  /** w7343: daemon.json workerIsolation (server/workerIsolation.ts): off, configs, home, path, configs+path or home+path. */
+  workerIsolation?: string;
   /** w6599: daemon.json readLog: warn (the default) logs what workers open outside the work folder, Windows only; off stops it (machine/readLog.ts). */
   readLog?: 'off' | 'warn';
   /** w6412: daemon.json editorGitPackages: how a sandbox editor gets a git package its Packages/manifest.json names that Library/PackageCache lacks (machine/gitPackages.ts). warn (the default) only names the missing packages in the start note, unity status and the Package Manager dialog notice; on also fetches each into a mirror under <root>/cache-medium/git-packages with the daemon's own git and credential, and gives a Windows Low-integrity editor the workers' Git on PATH and a url.insteadOf to that mirror, so its Package Manager fetches without a credential; off looks at nothing (the way back). Takes effect at the editor's next start. Unset carries daemon.json's. */
@@ -2685,6 +2695,13 @@ export function liveRunGuardFlag(v: string | undefined): 'off' | 'warn' | undefi
   return v;
 }
 
+/** `--worker-isolation <value>` (w7343): one of ISOLATION_VALUES (server/workerIsolation.ts); anything else is refused. Exported for tests. */
+export function workerIsolationFlag(v: string | undefined): IsolationValue | undefined {
+  if (v === undefined) return undefined;
+  if (!(ISOLATION_VALUES as readonly string[]).includes(v)) throw new Error(`--worker-isolation is one of ${ISOLATION_VALUES.join(', ')}, not "${v}"`);
+  return v as IsolationValue;
+}
+
 /** `--read-log off|warn` (w6599): anything else is refused, never guessed at. Exported for tests. */
 export function readLogFlag(v: string | undefined): 'off' | 'warn' | undefined {
   if (v === undefined) return undefined;
@@ -2701,6 +2718,10 @@ export function editorGitPackagesFlag(v: string | undefined): 'off' | 'warn' | '
 /** daemon.json with editorGitPackages set (w6412); every platform. Exported for tests. */
 export function applyEditorGitPackages(config: Record<string, unknown>, setting: 'off' | 'warn' | 'on' | undefined): Record<string, unknown> {
   return setting ? { ...config, editorGitPackages: setting } : config;
+}
+/** daemon.json with workerIsolation set (w7343); every platform. Exported for tests. */
+export function applyWorkerIsolation(config: Record<string, unknown>, setting: string | undefined): Record<string, unknown> {
+  return setting ? { ...config, workerIsolation: setting } : config;
 }
 /** daemon.json with liveRunGuard set (w6378); every platform. Exported for tests. */
 export function applyLiveRunGuard(config: Record<string, unknown>, setting: 'off' | 'warn' | undefined): Record<string, unknown> {
@@ -2839,7 +2860,7 @@ export function planUpdate(root: string, m: Manifest, config: Record<string, unk
     ...(f.devDriveMaxGB !== undefined ? { devDriveMaxGB: f.devDriveMaxGB } : {}),
     ...(f.devDriveSkip ? { devDriveSkip: f.devDriveSkip } : {}),
     ...(f.moveToDevDrive ? { moveToDevDrive: true, devDrive: 'on' as const } : {}),
-    carry: { ...applyRunnerEnvHeal(applyHelperHeal(applySlotClaudeHome(applySlotFence(applyReadLog(applyEditorGitPackages(applyLiveRunGuard(applyLongRuns(applyHostRestage(applySharedLock(applyRunnerPriority(applyWinCiFirst(applyToolsDiskLock(applyDaemonTmpdirSetting(applyMediumAgentFolders(applyPathFence(applyEditorTmpdir(applyUpdateLock(applyStoreLock(applyTranscriptLock(applyWorkerCaps(applyWorkerFence(config, f.workerFence, platform), f.workerCaps), f.transcriptLock, platform), f.storeLock), f.updateLock), f.editorTmpdir, platform), f.pathFence, platform), f.mediumAgentFolders), f.daemonTmpdir), f.toolsDiskLock, platform), f.winCiFirst, platform), f.runnerPriority, platform), f.sharedLock), f.hostRestage), f.longRuns), f.liveRunGuard), f.editorGitPackages), f.readLog), f.slotFence), f.slotClaudeHome), f.helperHeal), f.runnerEnvHeal), sandboxes: { ...pool, maxSandboxes, maxAgentsPerSandbox, maxUnity } },
+    carry: { ...applyWorkerIsolation(applyRunnerEnvHeal(applyHelperHeal(applySlotClaudeHome(applySlotFence(applyReadLog(applyEditorGitPackages(applyLiveRunGuard(applyLongRuns(applyHostRestage(applySharedLock(applyRunnerPriority(applyWinCiFirst(applyToolsDiskLock(applyDaemonTmpdirSetting(applyMediumAgentFolders(applyPathFence(applyEditorTmpdir(applyUpdateLock(applyStoreLock(applyTranscriptLock(applyWorkerCaps(applyWorkerFence(config, f.workerFence, platform), f.workerCaps), f.transcriptLock, platform), f.storeLock), f.updateLock), f.editorTmpdir, platform), f.pathFence, platform), f.mediumAgentFolders), f.daemonTmpdir), f.toolsDiskLock, platform), f.winCiFirst, platform), f.runnerPriority, platform), f.sharedLock), f.hostRestage), f.longRuns), f.liveRunGuard), f.editorGitPackages), f.readLog), f.slotFence), f.slotClaudeHome), f.helperHeal), f.runnerEnvHeal), f.workerIsolation), sandboxes: { ...pool, maxSandboxes, maxAgentsPerSandbox, maxUnity } },
     // A test install stays one through its updates (w1596), by root.json's marker (w7042): a `leftovers: false` the machine
     // config file put in daemon.json is that machine's choice, carried as it is, and turns no clean-up off.
     ...(testInstall ? { noCleanup: true } : {}),
@@ -3273,6 +3294,7 @@ async function updateLocked(root: string, f: UpdateFlags, mayHeal: boolean): Pro
   if (f.longRuns) say(`long runs: ${f.longRuns}`);
   if (f.runnerEnvHeal) say(`runner env heal: ${f.runnerEnvHeal}`);
   if (f.liveRunGuard) say(`live-run guard: ${f.liveRunGuard}`);
+  if (f.workerIsolation) say(`worker isolation: ${f.workerIsolation}`);
   if (f.readLog) say(`read log: ${f.readLog}`);
   if (f.editorGitPackages) say(`editor git packages: ${f.editorGitPackages}`);
   if (f.slotFence) say(`slot fence: ${f.slotFence}`);
@@ -3435,12 +3457,15 @@ async function helperBaselineReport(l: Layout, m: Manifest, heal: HelperHealSett
   if (heal === 'off') return;
   // A report, never a verdict: whatever it meets, the update, tools run or install goes on as it would without it (a
   // throw here would fail a link update and put the old daemon back, w6913 review).
-  const drift = await helperDriftNow(l, m);
+  // w7327 (review w7348): read what the install's heal reads (the read log's task, the baseline runner), else a prompt
+  // declined for one of them reads as nothing off here, its record is cleared, and the next update asks again.
+  const f = helperReadFlags(isWin, m.firewallSuffix, MACHINE_RE.test(m.machineId));
+  const drift = await helperDriftNow(l, m, false, f.readLog, f.baseline);
   if (!drift) return say('Helper baseline (w6913): not read; nothing was changed.');
   const declined = readHealRecord(l.root);
   // Nothing off any more: a declined heal's record goes, so a later loss asks again.
-  if (!drift.length && declined) clearHealRecord(l.root);
-  const after = declined && drift.length ? `The heal's administrator prompt was declined or failed on ${declined.at.slice(0, 10)} (${declined.why.slice(0, 160)}); updates (over the daemon's link, or install.ps1 -Update not elevated) ask again only when something new is missing; one from an administrator PowerShell makes them now.` : undefined;
+  if (reportClearsHealRecord(drift, declined)) clearHealRecord(l.root);
+  const after = declined && drift.length ? `The heal's administrator prompt on ${declined.at.slice(0, 10)} was declined, failed or left these off (${declined.why.slice(0, 160)}); updates (over the daemon's link, or install.ps1 -Update not elevated) ask again only when something new is missing; one from an administrator PowerShell makes them now.` : undefined;
   say(helperDriftLine(drift, heal, after) ?? `Helper baseline (w6913): ${isWin ? 'the firewall rules (the agent node tailnet only), ' : ''}the slot config and the portal key where an sshd runs are as the installer gives them.`);
 }
 
@@ -3449,7 +3474,7 @@ async function helperBaselineReport(l: Layout, m: Manifest, heal: HelperHealSett
  * undefined when the read itself threw. `keyPlaced`: the portal's key was just written to the account's own file, which
  * root.json lists only after the step. Never throws.
  */
-async function helperDriftNow(l: Layout, m: Manifest, keyPlaced = false, readLog = false): Promise<string[] | undefined> {
+async function helperDriftNow(l: Layout, m: Manifest, keyPlaced = false, readLog = false, baseline = false): Promise<string[] | undefined> {
   try {
     // A Mac or Linux PC: its slot config and the portal's key where an sshd runs (no firewall rules are made there).
     if (!isWin) {
@@ -3464,6 +3489,30 @@ async function helperDriftNow(l: Layout, m: Manifest, keyPlaced = false, readLog
     // w7218: and its folder admin-only, else `readLogTask folder-not-admin-only`, a drift of its own, so it is asked for again
     const v = readLog ? readLogTaskThere() : undefined;
     if (v && !v.ok) drift.push(`readLogTask ${v.drift ?? 'missing'}`);
+    // w7327: the baseline runner, read unelevated (its folder and runner.conf are readable): not this install's is drift.
+    // Review w7353: its folder is checked admin-only first, so runner.conf and status are believed only from administrators
+    // or SYSTEM (any user may make that folder in ProgramData and write mode=off into it).
+    if (baseline) {
+      const pd = machineProgramDataHere();
+      const dir = pd ? baselineDirWin(pd) : undefined;
+      const folder = dir ? baselineFolderHere(dir) : undefined;
+      if (!dir || !folder || folder.v === 'unread') drift.push('baselineRunner unread');
+      // review w7356: no folder: nothing is read from that path (one made a moment later is not believed)
+      else if (folder.v === 'nodir') drift.push(baselineRunnerDrift('missing', undefined, runnerFile('win32').name)!);
+      else {
+        const foreign = folder.v === 'foreign' ? folder.why : undefined;
+        const name = runnerFile('win32').name;
+        // review w7364: a runner.conf or status that is there but cannot be read (any user may hold one open) is a sure entry;
+        // review w7373: named locked, as no sure entry may hold " unread" (helperHealDecision and healNote take that for unread)
+        try {
+          const b = baselineRunnerDrift(baselineRunnerState('win32', dir), foreign ? undefined : localRunnerMode(dir, baselineReadPresent), name, foreign ? undefined : readBaselineStatus(dir, baselineReadPresent), Date.now(), foreign);
+          if (b) drift.push(b);
+        } catch (e) {
+          if (!(e instanceof BaselineUnreadable)) throw e;
+          drift.push(`baselineRunner locked ${name}`);
+        }
+      }
+    }
     return drift;
   } catch {
     return undefined;
@@ -3523,6 +3572,14 @@ async function posixBaselineRunner(l: Layout, m: Manifest, update: boolean): Pro
   }
   if (code === 0 && baselineRunnerState(process.platform, dir) === 'current') return record();
   say(`WARNING: the baseline runner was not installed (sudo exit ${code}); the ${update ? 'update' : 'install'} carries on without it. Run later: ${cmd}`);
+}
+
+/** w7327 (review w7353): whether the baseline runner's folder is admin-only, read unelevated by System32's PowerShell (baselineFolderPs). */
+function baselineFolderHere(dir: string): ReturnType<typeof baselineFolderVerdict> {
+  const sys = systemDirectory();
+  if (!sys) return { v: 'unread' };
+  const r = spawnSync(elevatedTools(sys).powershell, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', baselineFolderPs(dir)], { encoding: 'utf8', windowsHide: true, timeout: 60_000, env: stepEnv(sys) });
+  return baselineFolderVerdict(r.stdout ?? '');
 }
 
 /** w7248: the machine's ProgramData folder, read unelevated from HKLM by System32's PowerShell (READ_LOG_RESOLVE_PS). */
@@ -4418,6 +4475,9 @@ const USAGE = `node scripts/worker/worker.ts <install|update|reinstall|uninstall
             [--live-run-guard off|warn] (w6378, every OS: warn, the default, logs a WARNING when a sandbox trim, release or delete would hit
              a sandbox where a run of its worker still lives; off looks at nothing, the way back; daemon.json liveRunGuard;
              default: as daemon.json has it, warn if it has none)
+            [--worker-isolation off|configs|home|path|configs+path|home+path] (w7343, every OS: each sandbox worker's own gitconfig, gh, npm and temp
+             (configs), its own HOME and USERPROFILE (home), the profile's PATH entries last (path); off, the default, the way back;
+             daemon.json workerIsolation; default: as daemon.json has it)
             [--read-log off|warn] (w6599, Windows and macOS (w7024): warn, the default, logs what workers open outside the work folder and not on its
              allowlist, refusing nothing; off runs no ETW session or Endpoint Security client, the way back; daemon.json readLog;
              default: as daemon.json has it, warn if it has none)
@@ -4594,6 +4654,7 @@ export async function main(argv = process.argv.slice(2)) {
     const longRuns = flags.has('long-runs') ? longRunsFlag('') : longRunsFlag(opts['long-runs']);
     const runnerEnvHeal = flags.has('runner-env-heal') ? runnerEnvHealFlag('') : runnerEnvHealFlag(opts['runner-env-heal']);
     const liveRunGuard = flags.has('live-run-guard') ? liveRunGuardFlag('') : liveRunGuardFlag(opts['live-run-guard']);
+    const workerIsolation = flags.has('worker-isolation') ? workerIsolationFlag('') : workerIsolationFlag(opts['worker-isolation']);
     const readLog = flags.has('read-log') ? readLogFlag('') : readLogFlag(opts['read-log']);
     const editorGitPackages = flags.has('editor-git-packages') ? editorGitPackagesFlag('') : editorGitPackagesFlag(opts['editor-git-packages']);
     const slotFence = flags.has('slot-fence') ? slotFenceFlag('') : slotFenceFlag(opts['slot-fence']);
@@ -4629,6 +4690,7 @@ export async function main(argv = process.argv.slice(2)) {
       ...(longRuns ? { longRuns } : {}),
       ...(runnerEnvHeal ? { runnerEnvHeal } : {}),
       ...(liveRunGuard ? { liveRunGuard } : {}),
+      ...(workerIsolation ? { workerIsolation } : {}),
       ...(readLog ? { readLog } : {}),
       ...(editorGitPackages ? { editorGitPackages } : {}),
       ...(slotFence ? { slotFence } : {}),

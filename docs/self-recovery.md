@@ -363,8 +363,8 @@ bootstrap) and Linux (`runnerUnits.ts`, `systemctl --user restart`) an idle list
 while `.env` names a job-started hook is restarted once for it (w7320; its start time from `ps -o etime=` or `/proc`): never
 busy, with a worker, paused by a bench turn or the load gate, under a load-gate hold, an operations runner or cooling
 down, a fresh look just before it, never twice for one `.env` change and under the shared HEALS_PER_DAY. `daemon.json`
-`ciHookRestart`, read at each look: unset or `warn` logs `would restart it once so it reads its ci-park hook`, `enforce`
-restarts, `off` neither. Until it restarts, its jobs are not parked. The hook files go first, `bench_queue.py` last
+`ciHookRestart`, read at each look: unset or `enforce` restarts, `warn` logs `would restart it once so it reads its ci-park hook`,
+`off` neither. Until it restarts, its jobs are not parked. The hook files go first, `bench_queue.py` last
 of them, and `.env` last of all; "installed" means the copy is there and `.env` names a job-started hook, so an install
 cut short is done again, and a `.env` that names another hook is left alone. `daemon.json` `ciHookInstall`, read at
 each look: unset or `enforce` installs (the default since its second change; the first shipped warn-only), `warn` (or
