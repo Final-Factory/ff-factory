@@ -13,13 +13,14 @@ Under the worker install folder (`FF_WORKER_ROOT`: `F:\ffw` on BEAST, `V:\ffw` o
 
 | Path | What |
 |---|---|
-| `ffu-sandboxes/repo` | one bare clone of ffu per machine, fetched under the lock on every `take` |
+| `ffu-sandboxes/repo` | one bare clone of ffu per machine, fetched under the lock by every `take` that gets a slot; a refused one fetches at most every 2 min (w7548) |
 | `ffu-sandboxes/slot<N>/ffu` | a git worktree of it: the worker's checkout |
 | `ffu-sandboxes/slot<N>/target` | the slot's `CARGO_TARGET_DIR`, kept between workers. It sits outside the checkout, so a reset or a `git clean` never touches it |
 | `ffu-sandboxes/slot<N>/.cargo/config.toml` | `[build] target-dir` naming the slot's target (w4258), written on every `take`: cargo reads config from the folders above where it runs, so a build in the checkout lands in the slot's target even in a shell without `CARGO_TARGET_DIR` |
 | `ffu-sandboxes/slot<N>/bin` | where a script copies `ffu-server.exe` to run it (w5442): it has a firewall rule, a temp folder has none |
 | `ffu-sandboxes/slots.json` | each slot's holder (the session id), branch and last use |
-| `ffu-sandboxes/.lock` | a folder made atomically around every change; another worker takes it over after 15 min |
+| `ffu-sandboxes/.lock` | a folder made atomically around every change, its `owner` naming the session and process; another worker takes it over at once when that process no longer runs, else after 15 min (w7548) |
+| `ffu-sandboxes/.lock-line` | one ticket per contender for the lock (`<time>-<pid>`): the oldest whose process runs goes next (w7548) |
 
 The cargo registry, its index and git dependencies are one `CARGO_HOME` per machine, inside the install folder (w5501),
 shared by every slot and every worker's cargo:
@@ -105,6 +106,26 @@ Now a worker that gets exit 4 runs `ffu-slot take --wait <minutes> --branch <b>`
 Bash tool's 10 min), or sets a wake_me check-in and ends its turn, then takes again. It never builds ffu in `$TMPDIR`, a
 clone or a worktree of its own. A light clone with no cargo build, for reading or a `git merge` only, is fine: it holds no
 target (the disk cost was the targets: 15.4 GB in one worker's `$TMPDIR/ffu-target`, w3330).
+
+**The line for a slot, and the lock** (w7548, lothsahn: waiters "served fairly", and "a cancelled wait must not leave the
+lock held"). On LothDesktop on 2026-12-01 evening nine workers (w7508, w7515, w7518, w7524, w7526, w7539, w7540, w7542,
+w7544; their transcripts) waited 30 to 60 min on four slots held by running workers. Three things made it worse than the
+four slots alone:
+- every `take`, refused ones included, fetched the shared clone and ran `git status` in each held checkout inside the
+  lock, so with nine `take --wait` loops looking every 30 s on a CPU at 100% the lock was almost never free, and w7515's
+  and w7539's takes gave up with exit 3 after the 10 min lock wait;
+- the lock went to whichever contender's 2 s poll came first, so a repeat taker could win it every time;
+- a take stopped inside the lock (TaskStop, Ctrl-C) ran no `finally`: w7540 found the lock left in its session's name
+  and removed it by hand.
+
+Now a refused take fetches at most every 2 min (`FETCH_FRESH_MS`) and reads a held checkout's git only when the verdict
+needs it (not for a running holder that used its slot recently); contenders for the lock queue by ticket in
+`.lock-line`, polling every 250 ms; a lock or ticket whose process no longer runs is dropped at once; and `take --wait`
+treats a lock still held after 10 min like a held slot and looks again within its own limit. A refused worker goes in
+line (`slots.json` `waiters`, by when it first asked): while it still asks (within 3 min, as `take --wait` does every
+30 s), a freed slot goes to it before anyone who asked later, and a later take is refused with exit 4 naming who is
+ahead. One that stopped asking (a wake_me check-in) holds nothing back but keeps its place for 30 min. A worker refused
+at its own two-slot cap, or one that releases a slot, is not in line. `ffu-slot list` prints the line (`waiting`).
 
 A worker that holds a slot builds only in the slot's target (w4258, lothsahn: "A worker that holds an ffu slot builds in
 that slot's target and never in a private $TMPDIR/ffu-target"). The guard (`server/ffuTargetGuard.ts`) refuses a command

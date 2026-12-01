@@ -1251,3 +1251,106 @@ test("w5616 (review w7454): when no slot on the branch was built with the taker'
   assert.equal(takeSlot(c, { branch: 'feat', remote }), 'slot1', "slot2 is on feat, but slot1 was built with slotA's home");
   assert.doesNotMatch(c.said.join(''), /another CARGO_HOME/);
 });
+
+// w7548: the slots' lock and the line for a slot (LothDesktop, 2026-12-01: nine workers waited 30-60 min on four held slots).
+
+test('w7548: a lock left by a stopped take is taken over at once when its process is gone, and after LOCK_STALE_MS when not known', (t) => {
+  const { root, remote } = world(t);
+  const lock = path.join(root, 'ffu-sandboxes', '.lock');
+  fs.mkdirSync(lock, { recursive: true });
+  fs.writeFileSync(path.join(lock, 'owner'), `dead1234 ${new Date().toISOString()} pid=4242\n`);
+  const a = deps(root, 'aaaa1111');
+  a.pidRuns = (p) => p !== 4242;
+  let slept = 0;
+  a.sleep = () => void slept++;
+  assert.equal(takeSlot(a, { remote }), 'slot1');
+  assert.equal(slept, 0, 'no wait for a gone owner');
+  assert.match(a.said.join(''), /took over the slots' lock: its owner \(process 4242\) no longer runs/);
+  assert.ok(!fs.existsSync(lock), 'the lock is given back after the take');
+
+  // An owner that runs (or an old lock with no pid) holds it: `take --wait` looks again past LOCK_WAIT_MS instead of giving up
+  // (exit 3 was w7515's and w7539's), and the lock goes once it is older than LOCK_STALE_MS.
+  fs.mkdirSync(lock);
+  fs.writeFileSync(path.join(lock, 'owner'), `live5678 ${new Date().toISOString()}\n`);
+  let clock = Date.now();
+  const b = deps(root, 'bbbb2222', { live: ['aaaa1111', 'bbbb2222'], max: 2 });
+  b.now = () => clock;
+  b.sleep = (ms) => void (clock += ms);
+  assert.equal(ffuSlotMain(['take', '--wait', '30'], b), 0, b.said.join(''));
+  assert.match(b.said.join(''), /held over 15 min/);
+  assert.ok(clock - Date.now() >= 14 * 60_000, 'it waited for the stale line, not less');
+});
+
+test('w7548: contenders for the lock go in the order they came; a gone contender\'s ticket is dropped', (t) => {
+  const { root, remote } = world(t);
+  const line = path.join(root, 'ffu-sandboxes', '.lock-line');
+  fs.mkdirSync(line, { recursive: true });
+  const older = path.join(line, `${String(Date.now() - 5000).padStart(15, '0')}-${String(777).padStart(10, '0')}-aaaaaa`);
+  const gone = path.join(line, `${String(Date.now() - 9000).padStart(15, '0')}-${String(4242).padStart(10, '0')}-bbbbbb`);
+  fs.writeFileSync(older, 'xxxx pid=777\n');
+  fs.writeFileSync(gone, 'yyyy pid=4242\n');
+  const a = deps(root, 'aaaa1111');
+  a.pidRuns = (p) => p !== 4242;
+  let slept = 0;
+  a.sleep = () => {
+    if (++slept === 3) fs.rmSync(older); // the one before it takes and gives back the lock
+  };
+  assert.equal(takeSlot(a, { remote }), 'slot1');
+  assert.equal(slept, 3, 'it waited its turn behind the running contender, not behind the gone one');
+  assert.ok(!fs.existsSync(gone), "the gone contender's ticket was dropped");
+  assert.deepEqual(fs.readdirSync(line), [], 'its own ticket is gone too');
+});
+
+test('w7548: a freed slot goes to the worker that waited longest; one that stopped asking holds nothing back', (t) => {
+  const { root, remote } = world(t);
+  const live = ['aaaa1111', 'bbbb2222', 'cccc3333'];
+  const owners = { aaaa1111: own('active'), bbbb2222: own('active'), cccc3333: own('active') };
+  const a = at(root, 'aaaa1111', NOW, { live, owners });
+  takeSlot(a, { remote });
+  const b = at(root, 'bbbb2222', NOW + 60_000, { live, owners });
+  assert.equal(ffuSlotMain(['take'], b), 4, 'b asks first and is refused');
+  const c = at(root, 'cccc3333', NOW + 90_000, { live, owners });
+  assert.equal(ffuSlotMain(['take'], c), 4, 'c asks after b');
+  assert.deepEqual(readSlotState(root).waiters?.map((w) => w.session), ['bbbb2222', 'cccc3333']);
+  releaseSlot(a);
+  // c (a repeat taker) looks first after the release: the slot is b's, who is still asking.
+  const c2 = at(root, 'cccc3333', NOW + 120_000, { live, owners });
+  assert.equal(ffuSlotMain(['take'], c2), 4);
+  assert.match(c2.said.join(''), /1 worker\(s\) asked for an ffu slot before you and still wait \(bbbb2222\)/);
+  const b2 = at(root, 'bbbb2222', NOW + 150_000, { live, owners });
+  assert.equal(ffuSlotMain(['take'], b2), 0, b2.said.join(''));
+  assert.deepEqual(readSlotState(root).waiters?.map((w) => w.session), ['cccc3333'], 'b left the line with its slot');
+  const l = at(root, 'cccc3333', NOW + 150_000, { live, owners });
+  assert.equal(ffuSlotMain(['list'], l), 0);
+  assert.match(l.out.join(''), /^waiting\tcccc3333\t/m);
+
+  // b gives it back; d asks, while c stopped asking 4 min ago (a wake_me): d is not held back by c.
+  releaseSlot(b2);
+  const d = at(root, 'dddd4444', NOW + 150_000 + 4 * 60_000, { live: [...live, 'dddd4444'], owners: { ...owners, dddd4444: own('active') } });
+  assert.equal(ffuSlotMain(['take'], d), 0, d.said.join(''));
+});
+
+test('w7548: a refused take fetches the shared clone at most every FETCH_FRESH_MS; a take that gets a slot always fetches', (t) => {
+  const { root, remote } = world(t);
+  const count = (d: FfuSlotDeps) => {
+    let n = 0;
+    const g = d.git;
+    d.git = (args, cwd, env) => {
+      if (args[0] === 'fetch') n++;
+      return g(args, cwd, env);
+    };
+    return () => n;
+  };
+  const a = deps(root, 'aaaa1111', { max: 1 });
+  a.now = () => Date.now();
+  const fa = count(a);
+  takeSlot(a, { remote });
+  assert.equal(fa(), 1);
+  const b = deps(root, 'bbbb2222', { max: 1, live: ['aaaa1111', 'bbbb2222'] });
+  b.now = () => Date.now();
+  const fb = count(b);
+  for (let i = 0; i < 3; i++) assert.equal(ffuSlotMain(['take'], b), 4);
+  assert.equal(fb(), 0, 'three refused takes within 2 min of the last fetch: none fetched');
+  assert.equal(takeSlot(a, { remote }), 'slot1');
+  assert.equal(fa(), 2, 'a take that gets (or keeps) a slot fetches even when the last fetch is fresh');
+});
