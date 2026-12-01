@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { DROPPED_ENV, KEEPER_SCRIPT, MAX_RUN_S, RUN_ENV, SANCTIONED, liveRuns, longRunsRpcHandlers, longRunsSetting, planOf, readEnvFile, runEnv, type LongRunsDeps, type LongRunPlan } from './longRuns.ts';
+import { DROPPED_ENV, KEEPER_MARK, KEEPER_SCRIPT, adoptSurvivors, MAX_RUN_S, RUN_ENV, SANCTIONED, liveRuns, longRunsRpcHandlers, longRunsSetting, planOf, readEnvFile, runEnv, type LongRunsDeps, type LongRunPlan } from './longRuns.ts';
 import { RpcRefused } from './daemonRpc.ts';
 import { tmpDir } from '../server/testTmp.ts';
 
@@ -323,6 +323,31 @@ test('liveRuns forgets the records of runs that ended', () => {
   const live = liveRuns({ dir: w.d.dir, alive: (pid) => pid === 2 });
   assert.deepEqual(live.map((r) => r.id), ['b']);
   assert.equal(fs.existsSync(path.join(w.d.dir, 'a.json')), false);
+});
+
+test('adoptSurvivors: a run an earlier daemon started is named at start, watched, and its end logged once (w6367)', async () => {
+  const w = world();
+  fs.mkdirSync(w.d.dir, { recursive: true });
+  fs.writeFileSync(path.join(w.d.dir, 'lr-a.json'), JSON.stringify({ id: 'lr-a', name: 'nightly', pid: 7, sandbox: 'sb1', startedAt: new Date().toISOString() }));
+  let up = true;
+  const lines: string[] = [];
+  const stop = adoptSurvivors({ dir: w.d.dir, alive: (pid) => pid === 7 && up, log: (l) => lines.push(l) }, 5);
+  assert.equal(lines.length, 1);
+  assert.match(lines[0], /lr-a \(nightly\) of sb1 survived the daemon's start: keeper pid 7 still runs/);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(lines.length, 1, 'nothing more while it runs');
+  up = false;
+  await new Promise((r) => setTimeout(r, 30));
+  stop();
+  assert.equal(lines.length, 2, 'its end once');
+  assert.match(lines[1], /lr-a \(nightly\) of sb1 ended: keeper pid 7 gone, exit code unknown/);
+  assert.equal(fs.existsSync(path.join(w.d.dir, 'lr-a.json')), false);
+  assert.deepEqual(adoptSurvivors({ dir: path.join(w.d.dir, 'none'), log: (l) => lines.push(l) })(), undefined, 'no records: nothing logged or watched');
+  assert.equal(lines.length, 2);
+});
+
+test('the keeper\'s command line carries KEEPER_MARK, which Stop-FFDaemon spares (w6367)', () => {
+  assert.ok(KEEPER_SCRIPT.startsWith(`/*${KEEPER_MARK}*/`));
 });
 
 /** The real keeper: `input` is written to its stdin, then stdin closes. */

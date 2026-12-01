@@ -61,6 +61,13 @@ export const SANCTIONED = {
 export type LongRunName = keyof typeof SANCTIONED;
 
 /**
+ * What marks a keeper's command line (the comment that opens KEEPER_SCRIPT): a daemon update's Stop-FFDaemon
+ * (server/machineDeployWin.ts) spares the processes that carry it, as it spares agent hosts, so a night outlives the
+ * daemon's restart (w6367: on 2026-12-01 the 08:24Z update's tree walk ended the keeper of the night started at 08:06Z).
+ */
+export const KEEPER_MARK = 'ff-long-run-keeper';
+
+/**
  * The keeper (run by the Low node copy): `node -e KEEPER_SCRIPT <exe> <cwd> <args JSON> <limit s>`. It reads lines on
  * stdin. The first must be `go <env JSON>` (the daemon sends it once the keeper is in the run's job, so everything the run
  * starts is in the job): it then starts the run as its child with that environment and exits with its code. No "go" in a
@@ -71,6 +78,7 @@ export type LongRunName = keyof typeof SANCTIONED;
  * - At the limit it ends the run's whole tree the same way and exits 124.
  */
 export const KEEPER_SCRIPT = [
+  `/*${KEEPER_MARK}*/`,
   String.raw`const{spawn}=require('node:child_process');const[,b,c,a,l]=process.argv;let p=null,buf='',cut=0;`,
   String.raw`const t=setTimeout(()=>process.exit(3),60000);`,
   String.raw`const tree=(code)=>{if(cut)return;cut=code;if(process.platform==='win32'){const tk=(process.env.SystemRoot||'C:\\Windows')+'\\System32\\taskkill.exe';const k=spawn(tk,['/PID',String(p.pid),'/T','/F'],{stdio:'ignore',windowsHide:true});k.on('exit',()=>process.exit(code));k.on('error',()=>process.exit(code))}else{try{p.kill('SIGKILL')}catch{}process.exit(code)}};`,
@@ -361,6 +369,31 @@ export function liveRuns(d: Pick<LongRunsDeps, 'dir' | 'alive'>, boot = bootFor(
     }
   }
   return out;
+}
+
+/**
+ * At the daemon's start: the runs an earlier daemon started that still live (their keepers outlive it, w6367) are named in
+ * the log, then watched every minute, and their end is logged and their record removed. Their exit code is not known
+ * here (the keeper is no child of this daemon), and runs/stop cannot reach them (no stdin); they end by themselves or at
+ * their limit. Returns the watch's stop.
+ */
+export function adoptSurvivors(d: Pick<LongRunsDeps, 'dir' | 'alive' | 'log'>, everyMs = 60_000): () => void {
+  const alive = d.alive ?? pidAlive;
+  const runs = liveRuns(d);
+  for (const r of runs) d.log(`long runs: ${r.id} (${r.name}) of ${r.sandbox} survived the daemon's start: keeper pid ${r.pid} still runs (started ${r.startedAt}); watched for its end (w6367)`);
+  if (!runs.length) return () => undefined;
+  const left = new Map(runs.map((r) => [r.id, r]));
+  const t = setInterval(() => {
+    for (const [id, r] of left) {
+      if (alive(r.pid)) continue;
+      left.delete(id);
+      fs.rmSync(path.join(d.dir, `${id}.json`), { force: true });
+      d.log(`long runs: ${id} (${r.name}) of ${r.sandbox} ended: keeper pid ${r.pid} gone, exit code unknown (an earlier daemon started it) (w6367)`);
+    }
+    if (!left.size) clearInterval(t);
+  }, everyMs);
+  t.unref();
+  return () => clearInterval(t);
 }
 
 const said = (p: LongRunPlan) => `${p.exe} ${p.argv.map((a) => JSON.stringify(a)).join(' ')} in ${p.cwd} (no FF_SESSION_ID; ended after ${p.limitS / 3600} h)`;

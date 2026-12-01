@@ -47,7 +47,7 @@ import { lockIn } from './lockIn.ts';
 import { playersRpcHandlers, processStartTimes } from './playersBroker.ts';
 import { bootAnchorFile, bootAnchorWarning, bootedAtMs, initBootAnchor } from './pids.ts';
 import { brokerLauncher } from './playersLaunch.ts';
-import { longRunsRpcHandlers, longRunsSetting } from './longRuns.ts';
+import { adoptSurvivors, longRunsRpcHandlers, longRunsSetting, type LongRunsDeps } from './longRuns.ts';
 import { playerFenceFor, type PlayerFence } from './playerFence.ts';
 import { enforcedShimDir, guardOldShimBin, guardShimModes, pathFenceLine, pathFenceMode, readyShimDir, shimDirFor, shimQuarantineDir, unlinkShimBinLink, watchShimBin, retryShimWrite, type ShimModeGuard } from './pathFence.ts';
 import { isSlotRepo } from './slotRepo.ts';
@@ -5301,7 +5301,7 @@ export class Daemon {
     const root = this.cfg.root;
     if (!root) return {};
     const appDir = appDirOfConfig(this.cfg);
-    return longRunsRpcHandlers({
+    const deps: LongRunsDeps = {
       root,
       dir: path.join(appDir, 'long-runs'),
       mode: () => longRunsSetting(this.cfg.longRuns),
@@ -5312,7 +5312,9 @@ export class Daemon {
       bash: () => agentGitBash(root),
       jobHelper: () => jobHelper(appDir, (l) => log(l)),
       log: (l) => log(l),
-    });
+    };
+    adoptSurvivors(deps); // w6367: runs an earlier daemon started, named and watched to their end
+    return longRunsRpcHandlers(deps);
   }
 
   private fenceMemo?: { fence?: WorkerFence; why?: string };

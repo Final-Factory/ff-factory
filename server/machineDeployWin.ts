@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import { DAEMON_ENDING_MARKER } from '../machine/freezeWatch.ts';
+import { KEEPER_MARK } from '../machine/longRuns.ts';
 import { DAEMON_ALIVE, DAEMON_ALIVE_FRESH_S, SELF_REBOOT_STATE } from '../machine/selfReboot.ts';
 
 /**
@@ -258,6 +259,7 @@ function Stop-FFDaemon([switch]$Agents) {
   if ($task) { $null = $task | Disable-ScheduledTask -ErrorAction SilentlyContinue; $task | Stop-ScheduledTask -ErrorAction SilentlyContinue }
   $marks = @(); $hosts = @()
   foreach ($d in $FFDirs) { $marks += (Join-Path $d 'app\\machine\\daemon.ts'); $marks += (Join-Path $d 'run-daemon.ps1'); $hosts += (Join-Path $d 'app\\machine\\agentHost.ts') }
+  $hosts += '${KEEPER_MARK}' # w6367: a long run's keeper outlives the daemon's restart, like an agent host
   if ($Agents) { $marks += $hosts }
   $all = @(Get-CimInstance Win32_Process -Property ProcessId, ParentProcessId, Name, CommandLine, CreationDate)
   $kill = Get-FFKillSet $all $marks $hosts $Agents.IsPresent
