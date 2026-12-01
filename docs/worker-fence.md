@@ -791,8 +791,18 @@ reviewers, standing agents, and the subagents and forks inside them; `server/lau
   are ssh clients run by xargs, parallel, watch, `find -exec` or Start-Process, shell payloads (`bash -c`, `powershell
   -Command`, `cmd /c`), `eval` and `Invoke-Expression` strings, `wsl <cmd>`, `-EncodedCommand`, and command substitutions
   (`$(…)`, backticks, `<(…)`), three deep (the review of w7363 found the pipeline and substitution forms passed).
+  Since the review of w7365 the rule is also turned around (`bareSsh`): an ssh-client word (sshfs too) anywhere in a stage
+  counts as run, wherever it stands (`$r = ssh m5`, `timeout -s TERM 30 ssh m5`, `sudo -u x ssh`, `% { ssh $_ }`,
+  `Invoke-Command -ScriptBlock { ssh m5 }`, `flock /tmp/l ssh m5`), and so does one at the head of a quoted string a runner
+  or shell takes (`watch "ssh m5"`, `timeout 30 bash -c "ssh m5"`). Text fed to a shell's stdin (`echo "ssh m5" | bash`,
+  a heredoc into `sh`, `"…" | iex`) is judged whole, heredoc body included. Allowed: the words of a read, print, list or
+  process verb (grep, rg, echo, Write-Output, which, Get-Command, `command -v`, ls, cat, sed, Get-Process, taskkill ...),
+  except PowerShell code in their arguments (`Write-Output (ssh m5)`), a quoted value of an ordinary flag
+  (`--title "ssh to m5"`), and git and gh, which `checkGit` judges (`-c url.<ssh base>.insteadOf=…` included).
   Commit messages and PR bodies are not judged (`withoutTextArgs`), nor a search, a `git log --grep` or an `echo` that
-  only names ssh or an ssh URL.
+  only names ssh or an ssh URL. Known limits, since the guard is a seatbelt over what an agent writes: hidden spellings
+  (`s\sh`, `$'ssh'`, a variable naming the program, a `case` arm) and script files are not followed; the PATH shim of
+  w7366 covers scripts.
 - **The worker's git never falls back to ssh** (`workerSshGitEnv`): command-scope config (GIT_CONFIG_COUNT, appended
   after the gh shim's credential entries) rewrites GitHub's ssh spellings (`git@github.com:`, `ssh://git@github.com/`,
   `git+ssh://git@github.com/`, `ssh://github.com/`) to `https://github.com/`; GIT_SSH_COMMAND is a command that prints

@@ -61,7 +61,7 @@ function refusal(what: string): string {
 }
 
 /** Programs that are ssh clients, or that read or hand the person's keys to one. */
-const SSH_CLIENTS = new Set(['ssh', 'scp', 'sftp', 'slogin', 'sshpass', 'mosh', 'autossh', 'ssh-add', 'ssh-copy-id', 'ssh-keygen', 'plink', 'pscp', 'psftp', 'putty', 'kitty']);
+const SSH_CLIENTS = new Set(['ssh', 'scp', 'sftp', 'slogin', 'sshpass', 'mosh', 'autossh', 'ssh-add', 'ssh-copy-id', 'ssh-keygen', 'plink', 'pscp', 'psftp', 'putty', 'kitty', 'sshfs']);
 
 /** An ssh URL: ssh://, git+ssh://, ssh+git://, sftp://, scp://, also after `=` or a quote. */
 const SSH_SCHEME = /(?:^|[=\s"'(])(?:git\+ssh|ssh\+git|ssh|sftp|scp):\/\//i;
@@ -73,7 +73,7 @@ const sshUrl = (a: string) => SSH_SCHEME.test(a) || SCP_LIKE.test(a);
  * Tools other than git and gh that fetch from a URL they are given: an ssh URL there goes over ssh. Search and print verbs
  * (grep, rg, echo, Select-String) are not here, so text that only names an ssh URL is allowed (review of w7363).
  */
-const FETCHERS = new Set(['npm', 'pnpm', 'yarn', 'bun', 'pip', 'pip3', 'uv', 'pipx', 'poetry', 'cargo', 'go', 'curl', 'wget', 'gem', 'bundle', 'composer', 'hg', 'svn', 'rclone', 'lftp']);
+const FETCHERS = new Set(['npm', 'pnpm', 'yarn', 'bun', 'pip', 'pip3', 'uv', 'pipx', 'poetry', 'cargo', 'go', 'curl', 'wget', 'gem', 'bundle', 'composer', 'hg', 'svn', 'rclone', 'lftp', 'docker', 'podman']);
 
 /** git subcommands that take a remote or a URL; `git log --grep "ssh://x"` is a search and is not judged. */
 const GIT_REMOTE_SUBS = new Set(['clone', 'fetch', 'pull', 'push', 'remote', 'ls-remote', 'submodule', 'archive', 'config', 'lfs', 'request-pull', 'subtree']);
@@ -92,6 +92,10 @@ const SSH_ENV_SET = [
   // `env -i git fetch` starts git with none of the worker's git settings, so the refusing ssh program is gone too.
   /(?:^|[\s;&|(`])env\s+(?:(?:-\S+|\w+=\S*)\s+)*?(?:-i|--ignore-environment|-)(?=\s|$)/i,
   /\bsetenvironmentvariable\(\s*['"]GIT_SSH/i,
+  // Remove-Item Env:GIT_*, Env:GIT_S*: a wildcard that takes GIT_SSH_COMMAND with it (review of w7365).
+  /\benv:[\\/]?GIT_\w*\*/i,
+  // Docker's remote engine over ssh: DOCKER_HOST=ssh://m5 docker ps, $env:DOCKER_HOST = "ssh://…".
+  /DOCKER_HOST\s*=\s*['"]?ssh:/i,
   /(?:^|[\s;&|(`])SSH_AUTH_SOCK\s*=/i,
   /\$env:SSH_AUTH_SOCK\s*=/i,
 ];
@@ -117,12 +121,14 @@ function checkGit(verb: string, args: string[]): string | undefined {
   const { globals, sub, rest } = verb === 'git-lfs' ? { globals: [], sub: 'lfs', rest: args } : gitSub(args);
   const configs = [...globals, ...rest.filter((a, k) => k > 0 && /^(?:-c|--config)$/.test(rest[k - 1])), ...rest.filter((a) => /^--config=/.test(a)), ...(sub === 'config' ? rest : [])];
   if (has(configs, /core\.sshcommand|core\.gitproxy/i)) return refusal(`\`${verb}\` with core.sshCommand sets git's ssh program`);
-  if (sub === 'config') {
-    // url.<base>.insteadOf <value>: only the base is where git goes, so `url.https://github.com/.insteadOf git@github.com:`
-    // (ssh to https, the worker's own rewrite) is fine and `url.ssh://git@github.com/.insteadOf https://github.com/` is not.
-    const key = rest.find((a) => /^url\..*\.(?:push)?insteadof$/i.test(a));
-    if (key) return sshUrl(`${key.replace(/^url\./i, ' ').replace(/\.(?:push)?insteadof$/i, '')}x`) ? refusal(`\`git config ${key}\` sends https remotes over ssh`) : undefined;
+  // url.<base>.insteadOf <value>: only the base is where git goes, so `url.https://github.com/.insteadOf git@github.com:`
+  // (ssh to https, the worker's own rewrite) is fine and `url.ssh://git@github.com/.insteadOf https://github.com/` is not;
+  // in `git config` and in `-c url.<base>.insteadOf=<value>` alike (review of w7365).
+  for (const c of configs) {
+    const m = /^url\.(.+)\.(?:push)?insteadof(?:=|$)/i.exec(c.replace(/^--config=/, ''));
+    if (m && sshUrl(` ${m[1]}x`)) return refusal(`\`${verb} … url.${m[1]}.insteadOf\` sends https remotes over ssh`);
   }
+  if (sub === 'config' && rest.some((a) => /^url\..*\.(?:push)?insteadof$/i.test(a))) return undefined;
   if (!GIT_REMOTE_SUBS.has(sub)) return undefined;
   const url = rest.find(sshUrl);
   return url ? refusal(`\`${verb} ${sub} … ${url}\` goes over ssh`) : undefined;
@@ -219,9 +225,12 @@ function evaluated(verb: string, args: string[]): string[] {
 export function substitutions(cmd: string): string[] {
   const out: string[] = [];
   let single = false;
+  let double = false;
   for (let i = 0; i < cmd.length; i++) {
     const c = cmd[i];
-    if (c === "'" && !single) {
+    // A ' inside "…" is a plain character, so `echo "it's $(ssh m5)"` still runs the substitution (review of w7365).
+    if (c === '"' && !single) double = !double;
+    if (c === "'" && !single && !double) {
       single = true;
       continue;
     }
@@ -245,15 +254,99 @@ export function substitutions(cmd: string): string[] {
   return out;
 }
 
+/**
+ * Programs whose words are data, not a program they run: search, print, list, read and process verbs. An ssh-client word
+ * in their arguments (`grep ssh`, `which ssh`, `Get-Process ssh`, `ls /etc/ssh`) is allowed; PowerShell code in their
+ * arguments (`Write-Output (ssh m5)`, `echo @(ssh m5)`) is still judged. find with -exec is not one (it runs a program).
+ */
+const READERS = new Set([
+  'grep', 'egrep', 'fgrep', 'zgrep', 'rg', 'ag', 'ack', 'select-string', 'sls',
+  'echo', 'printf', 'print', 'write-output', 'write-host', 'write-verbose', 'write-error', 'out-file', 'out-host',
+  'find', 'which', 'where', 'whereis', 'type', 'get-command', 'gcm', 'man', 'help', 'get-help', 'apropos',
+  'ls', 'dir', 'get-childitem', 'gci', 'cat', 'get-content', 'gc', 'head', 'tail', 'less', 'more', 'wc', 'stat', 'file',
+  'test-path', 'get-item', 'gi', 'du', 'sha256sum', 'get-filehash', 'sed', 'sort', 'uniq', 'cut', 'tr', 'jq', 'diff',
+  'ps', 'pgrep', 'pkill', 'killall', 'kill', 'get-process', 'gps', 'stop-process', 'spps', 'taskkill', 'tasklist',
+  'get-service', 'gsv', 'stop-service', 'cd', 'set-location', 'sl', 'pushd',
+]);
+
+/** A quoted argument that a runner or shell takes as a command: the value of these flags, or a word after no flag. */
+const CODE_VALUE_FLAGS = /^(?:-c|-e|-command|--command|\/c|\/k|-scriptblock|-argumentlist|-filepath)$/i;
+
+/** The ssh client an unquoted word runs, if it is one: grouping and a PowerShell assignment taken off (`@(ssh`, `$r=ssh`). */
+function clientWord(w: string): string | undefined {
+  const t = unquote(w).replace(/^\$[\w:]+=/, '').replace(/^[@$]?[({]+/, '').replace(/[)};,]+$/, '');
+  const v = verbOf(t);
+  return t && SSH_CLIENTS.has(v) ? v : undefined;
+}
+
+/** The ssh client a quoted string runs at a command position of its own: first, or after ; & | ( { do then else. */
+function clientRun(text: string): string | undefined {
+  for (const piece of text.split(/[;&|\n(){}]|\b(?:do|then|else|elif)\b/)) {
+    const ws = words(piece.trim()).filter((w) => !LEADING.has(w.toLowerCase()));
+    const v = ws[0] && clientWord(ws[0]);
+    if (v) return v;
+  }
+  return undefined;
+}
+
+/**
+ * The inverted rule (review of w7365, after two rounds of shapes that slipped past a list): an ssh-client word anywhere in a
+ * stage is taken as run, wherever it stands (`$r = ssh m5`, `timeout -s TERM 30 ssh m5`, `sudo -u x ssh`, `% { ssh $_ }`,
+ * `Invoke-Command -ScriptBlock { ssh m5 }`, `flock /tmp/l ssh m5`), and so is one at the head of a quoted string a runner or
+ * shell takes (`watch "ssh m5"`, `bash -c "ssh m5"`, `parallel "ssh {}"`). Allowed: the words of READERS (search, print,
+ * list), and a quoted value of an ordinary flag (`--title "ssh to m5"`). git and gh are judged by checkGit.
+ */
+function bareSsh(ws: string[], verb: string, args: string[]): string | undefined {
+  const reader = READERS.has(verb) && !(verb === 'find' && has(args, /^-(?:exec|execdir|ok|okdir)$/));
+  const gitLike = verb === 'git' || verb === 'gh' || verb === 'git-lfs';
+  for (let k = 0; k < ws.length; k++) {
+    const w = ws[k];
+    if (/^['"]/.test(w)) {
+      if (reader) continue;
+      const prev = ws[k - 1] ?? '';
+      if (gitLike ? !/^foreach$/i.test(prev) : prev.startsWith('-') && !CODE_VALUE_FLAGS.test(prev)) continue;
+      const v = clientRun(unquote(w));
+      if (v) return v;
+      continue;
+    }
+    if (gitLike || (reader && !/^[@$]?[({]/.test(w))) continue;
+    const v = clientWord(w);
+    if (v) return v;
+  }
+  return undefined;
+}
+
+/** Shells and string runners that read a command from stdin when given no -c and no script (`… | bash`, `bash <<EOF`). */
+const STDIN_SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh', 'fish', 'pwsh', 'powershell', 'cmd', 'iex', 'invoke-expression']);
+
+/** Whether a statement of `raw` feeds text to a shell's stdin: a shell after a pipe, or one with a heredoc or `<` file. */
+function feedsShell(raw: string): boolean {
+  for (const st of statements(raw))
+    for (let s = 0; s < st.length; s++) {
+      const ws = stageWords(st[s]);
+      const prog = program(ws);
+      if (!prog || !STDIN_SHELLS.has(prog.verb)) continue;
+      const runsGiven = prog.args.some((a) => /^(?:-c|-e|-command|-encodedcommand|-file|\/c|\/k)$/i.test(a) || !a.startsWith('-'));
+      if (s > 0 && !runsGiven) return true;
+      if (/<</.test(st[s]) || /(?:^|\s)<\s*\S/.test(st[s])) return true;
+    }
+  return false;
+}
+
 function checkStage(ws: string[], depth: number): string | undefined {
+  // `command -v ssh` and `command -V ssh` only say where ssh is.
+  if (verbOf(ws[0] ?? '') === 'command' && /^-[vV]$/.test(ws[1] ?? '')) return undefined;
   const prog = program(ws);
   if (!prog) return undefined;
   const why = checkStatement(prog.verb, prog.args);
   if (why) return why;
-  const run = runnerSsh(ws);
-  if (run) return refusal(`\`${run}\`, run by \`${verbOf(ws[0])}\`, opens an ssh connection (it reads ~/.ssh)`);
+  if (SSH_CLIENTS.has(prog.verb)) return undefined; // `ssh -V`: checkStatement already let it through
+  const run = runnerSsh(ws) ?? bareSsh(ws, prog.verb, prog.args);
+  if (run) return refusal(`\`${run}\` in \`${verbOf(ws[0])} …\` opens an ssh connection (it reads ~/.ssh: the config and every private key)`);
   if (depth >= 3) return undefined;
-  for (const inner of [...payloads(ws), ...evaluated(prog.verb, prog.args)]) {
+  // A shell after a wrapper (`timeout 30 bash -c "…"`, `nohup sh -c "…"`) has its payload judged too.
+  const shellAt = ws.findIndex((w) => /^(?:bash|sh|zsh|dash|ksh|fish|pwsh|powershell|cmd|wsl)$/.test(verbOf(w)));
+  for (const inner of [...payloads(shellAt > 0 ? ws.slice(shellAt) : ws), ...evaluated(prog.verb, prog.args)]) {
     const deeper = checkWorkerSsh(inner, depth + 1);
     if (deeper) return deeper;
   }
@@ -265,9 +358,16 @@ function checkStage(ws: string[], depth: number): string | undefined {
  * undefined. `cmd` should already have commit messages and PR bodies taken out (withoutTextArgs), so text that only
  * mentions ssh is not judged. Every stage of every pipeline is judged, past shell keywords and grouping, and so are shell
  * payloads (`bash -c "…"`, `powershell -Command …`), `eval` and `Invoke-Expression` strings, `wsl <cmd>`, encoded
- * PowerShell, and command substitutions (`$(…)`, backticks, `<(…)`), three levels deep (review of w7363).
+ * PowerShell, and command substitutions (`$(…)`, backticks, `<(…)`), three levels deep (review of w7363). An ssh-client
+ * word anywhere outside a read or print verb counts as run (bareSsh, review of w7365). `raw` is the command before
+ * withoutTextArgs: when it feeds text to a shell's stdin (`echo "ssh m5" | bash`, a heredoc into `sh`), every ssh-client
+ * word in it counts, the heredoc body included.
  */
-export function checkWorkerSsh(cmd: string, depth = 0): string | undefined {
+export function checkWorkerSsh(cmd: string, depth = 0, raw?: string): string | undefined {
+  if (raw !== undefined && feedsShell(raw)) {
+    const fed = raw.split(/[^\w.\\/:-]+/).map(verbOf).find((v) => SSH_CLIENTS.has(v));
+    if (fed) return refusal(`text fed to a shell's stdin runs \`${fed}\`, which opens an ssh connection (it reads ~/.ssh)`);
+  }
   for (const re of SSH_ENV_SET)
     if (re.test(cmd)) return refusal("setting or clearing git's ssh program (GIT_SSH_COMMAND, GIT_SSH) or SSH_AUTH_SOCK, or starting a program with an emptied environment (`env -i`), takes a worker's git back to ssh");
   for (const st of statements(cmd))

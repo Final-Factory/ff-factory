@@ -213,6 +213,82 @@ test('sandboxGuard refuses ssh only when the daemon turned workerSsh on', async 
   assert.equal((await decide(on, 'Bash', 'git clone https://github.com/Final-Factory/ffu.git')).decision, 'allow');
 });
 
+test('review of w7365: ssh anywhere in a command, outside a read or print verb, is refused through sandboxGuard', async () => {
+  const base = { sandboxId: 'sb1', sandboxPath: 'C:/ffsb/sb1', protectedPaths: [], prBase: () => undefined, evidence: () => undefined };
+  const on = sandboxGuard({ ...base, workerSsh: true });
+  const off = sandboxGuard(base);
+  const denied = [
+    // 1: PowerShell assignment, parenthesised argument and scriptblocks
+    ['PowerShell', '$r = ssh m5 hostname'],
+    ['PowerShell', 'Write-Output (ssh m5 hostname)'],
+    ['PowerShell', '@(ssh m5 hostname)'],
+    ['PowerShell', "'m5','m3' | ForEach-Object { ssh $_ uptime }"],
+    ['PowerShell', "'m5' | % { ssh $_ uptime }"],
+    ['PowerShell', 'foreach ($h in @("m5")) { ssh $h uptime }'],
+    ['PowerShell', 'if ($true) { ssh m5 uptime }'],
+    ['PowerShell', 'Invoke-Command -ScriptBlock { ssh m5 uptime }'],
+    ['PowerShell', 'Start-Job { ssh m5 uptime }'],
+    // 2: wrappers with a flag value, and a wrapper in front of a shell's -c
+    ['Bash', 'timeout -s TERM 30 ssh m5 uptime'],
+    ['Bash', 'timeout 30 bash -c "ssh m5 uptime"'],
+    ['Bash', 'nohup bash -c "ssh m5 uptime" &'],
+    ['Monitor', 'timeout 600 bash -c "ssh m5 tail -f log"'],
+    ['Bash', 'sudo -u ben ssh m5'],
+    ['Bash', 'nice -n 10 ssh m5'],
+    ['Bash', 'exec -a x ssh m5'],
+    ['Bash', 'env -C /tmp ssh m5'],
+    ['Bash', 'echo m5 | xargs -I{} sh -c "ssh {} uptime"'],
+    ['Bash', 'find . -exec sh -c "ssh m5" \\;'],
+    // 3: a substitution after a ' inside double quotes
+    ['Bash', 'echo "it\'s $(ssh m5 hostname)"'],
+    ['Bash', 'echo "\'" $(ssh m5 hostname)'],
+    // 4: a runner given one quoted command, or a flag value it does not know
+    ['Bash', 'watch "ssh m5 uptime"'],
+    ['Bash', 'parallel "ssh {} uptime" ::: m5 m3'],
+    ['Bash', 'script -c "ssh m5" /dev/null'],
+    ['Bash', 'flock /tmp/l ssh m5'],
+    ['Bash', 'taskset 0x1 ssh m5'],
+    // 5: text fed to a shell's stdin
+    ['Bash', 'echo "ssh m5 uptime" | bash'],
+    ['Bash', "cat <<'EOF' | sh\nssh m5 uptime\nEOF"],
+    ['Bash', "bash <<'EOF'\nssh m5 uptime\nEOF"],
+    ['PowerShell', '"ssh m5 uptime" | iex'],
+    // P3
+    ['Bash', 'sshfs m5:/ /mnt'],
+    ['Bash', 'docker -H ssh://m5 ps'],
+    ['Bash', 'DOCKER_HOST=ssh://m5 docker ps'],
+    ['PowerShell', 'Remove-Item Env:GIT_*'],
+    ['Bash', 'git -c url.git@github.com:.insteadOf=https://github.com/ fetch'],
+  ] as const;
+  for (const [tool, cmd] of denied) {
+    const r = await decide(on, tool, cmd);
+    assert.equal(r.decision, 'deny', cmd);
+    assert.match(r.reason, /w7344/, cmd);
+  }
+  // The ordinary commands that name ssh as data stay as the guard without the switch decides them.
+  for (const [tool, cmd] of [
+    ['Bash', 'command -v ssh'],
+    ['Bash', 'which ssh'],
+    ['PowerShell', 'Get-Command ssh'],
+    ['PowerShell', 'Get-Process ssh -ErrorAction SilentlyContinue'],
+    ['Bash', 'pgrep -l ssh'],
+    ['Bash', 'ls /etc/ssh'],
+    ['Bash', 'grep -n "ssh m5" docs/worker-fence.md'],
+    ['Bash', "sed -n '/ssh m5/p' docs/worker-fence.md"],
+    ['Bash', 'echo "do not ssh to m5"'],
+    ['PowerShell', 'Write-Output "ssh is refused"'],
+    ['Bash', 'ff-pr push --title "w7344: workers\' ssh is refused" --body-file x.md'],
+    ['Bash', 'node --test server/workerSsh.test.ts'],
+    ['Bash', 'git log --oneline --grep ssh'],
+    ['Bash', 'gh pr list --search "ssh"'],
+    ['Bash', 'cat script.sh | bash'],
+    ['Bash', 'git clone https://github.com/Final-Factory/ffu.git'],
+    ['Bash', 'git config --global url.https://github.com/.insteadOf git@github.com:'],
+    ['Bash', 'timeout -s TERM 600 ./FinalFactory -ffSoloQuitAfterSeconds 500'],
+  ] as const)
+    assert.equal((await decide(on, tool, cmd)).decision, (await decide(off, tool, cmd)).decision, cmd);
+});
+
 test('the switch: only "refuse" is on, the spec env carries it, and the start-up line says which', () => {
   assert.equal(workerSshMode('refuse'), 'refuse');
   for (const v of [undefined, 'off', 'on', true, 'REFUSE']) assert.equal(workerSshMode(v), 'off');
