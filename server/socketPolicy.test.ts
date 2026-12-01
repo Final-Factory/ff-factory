@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { SOCKET_CONNECT_TIMEOUT_MS, SOCKET_MAX_BACKOFF_MS, socketBackoffMs, socketVerdict } from '../shared/socketPolicy.ts';
+import { SOCKET_CONNECT_TIMEOUT_MS, SOCKET_MAX_BACKOFF_MS, SOCKET_SPARE_MAX_MS, socketBackoffMs, socketSpareExpired, socketVerdict } from '../shared/socketPolicy.ts';
 
 // The rules behind web/src/api.ts connectSocket (w5318): when the page's live socket gives up on an attempt.
 
@@ -28,4 +28,15 @@ test('w5318, w6336: the wait between attempts doubles from 0.5 s to at most 2 s,
   assert.equal(SOCKET_MAX_BACKOFF_MS, 2_000);
   const waits = Array.from({ length: 40 }, (_, i) => socketBackoffMs(i, 0.999));
   assert.ok(Math.max(...waits) <= 2_500);
+});
+
+test('w7545: an attempt past the timeout is kept beside the next one, long enough to open, then dropped as hung', () => {
+  // lothsahn's attempts on 2026-12-01 took 7-9.5 s to reach the portal and opened just after 10 s: a kept one must
+  // outlive the timeout by more than one more such attempt.
+  assert.ok(SOCKET_SPARE_MAX_MS >= SOCKET_CONNECT_TIMEOUT_MS * 2);
+  assert.equal(socketSpareExpired(1_000, 1_000 + SOCKET_CONNECT_TIMEOUT_MS + 9_500), false);
+  assert.equal(socketSpareExpired(1_000, 1_000 + SOCKET_SPARE_MAX_MS - 1), false);
+  // A hung one (w5318) goes: it never holds a socket open for minutes.
+  assert.equal(socketSpareExpired(1_000, 1_000 + SOCKET_SPARE_MAX_MS), true);
+  assert.equal(socketSpareExpired(1_000, 1_000 + 10 * 60_000), true);
 });

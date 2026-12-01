@@ -212,8 +212,10 @@ message:
   the page says in its URL (web/src/api.ts): `first` (the page loaded), `closed` (its last socket closed; `pageSawCode` is
   the code the browser saw, 1006 for a cut without a close frame), `error` (an attempt that never opened), `stale` (it
   heard nothing, not even the 15 s ping, for 45 s), `visible` (a tab coming back found its socket silent), `online` (the
-  browser's network came back), `timeout` (an attempt still connecting after 10 s was abandoned: the path took it and
-  passed nothing back, as a failing Funnel does; w5318); `why=?` is a page from before w4723. `gap` is how long the page
+  browser's network came back), `timeout` (an attempt still connecting after 10 s: the path took it and
+  passed nothing back, as a failing Funnel does, w5318; since w7545 that attempt is kept beside the new one, up to 30 s
+  in all, and whichever opens first is the page's socket, so a slow attempt's own `page socket open` line can follow the
+  `timeout` one); `why=?` is a page from before w4723. `gap` is how long the page
   was without a live socket; `tries` (w5318) how many attempts failed since its last open socket, so a long `gap` with a
   few `tries` is a page that waited on hung attempts or a sleeping tab, and many `tries` a path that kept refusing.
   `state` is what building the first full state took and its size in JSON; the page's "open" waits on it, and since

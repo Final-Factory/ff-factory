@@ -4,8 +4,20 @@
 // attempt through it can hang with no close event. The page only replaced a socket that was open and silent, never one
 // still connecting, and a tab coming back did nothing while one was in flight, so one hung attempt held the page dark.
 
-/** An attempt not open by then is abandoned and tried again: a healthy open, Funnel included, takes well under a second. */
+/** An attempt not open by then gets a second one tried beside it (w7545: it is kept until SOCKET_SPARE_MAX_MS). */
 export const SOCKET_CONNECT_TIMEOUT_MS = 10_000;
+/**
+ * w7545: an attempt past SOCKET_CONNECT_TIMEOUT_MS is not closed but kept beside the next one, in case it was only slow
+ * (lothsahn's took 7-9.5 s to reach the portal on 2026-12-01, and closing them at 10 s made each reconnect 15-30 s).
+ * It is closed once it has had this long, started at `spareAt`: by then it has hung (w5318).
+ */
+export const SOCKET_SPARE_MAX_MS = SOCKET_CONNECT_TIMEOUT_MS * 3;
+
+/** Whether a kept slow attempt that started at `spareAt` has had its time (SOCKET_SPARE_MAX_MS) and goes. */
+export function socketSpareExpired(spareAt: number, now: number): boolean {
+  return now - spareAt >= SOCKET_SPARE_MAX_MS;
+}
+
 /** The state fetch a failed attempt makes (is this login still good?) gives up after this: it carries the whole state. */
 export const SOCKET_FAILURE_CHECK_MS = 30_000;
 /** A failed attempt takes the whole state only if the page's is older than this (w6336); else it only checks the login. */

@@ -101,3 +101,29 @@ test('w6336: a reconnect resends only what changed while the page was away, and 
   await expect(panel.getByTestId(`work-${edited}`)).toContainText(`now renamed ${tag}`);
   await expect.poll(rows).toEqual(afterReconnect);
 });
+
+test('w7545: a reconnect whose transcript reload fails once tries again quietly, with no red toast, and loads it', async ({ authed: page }) => {
+  test.setTimeout(60_000);
+  const me = await appState(page.request);
+  const path = `/api/sessions/${me.orchestratorId}/events`;
+  await page.addInitScript(watchSockets);
+  // The orchestrator's chat is open: its transcript loads once the page is up.
+  const loaded = page.waitForResponse((r) => r.url().includes(path) && r.ok());
+  await page.reload();
+  await loaded;
+  await expect.poll(() => page.evaluate(() => (window as unknown as { __first: string[] }).__first.length)).toBe(1);
+
+  // The socket drops and comes back; the reconnect's first transcript fetch fails as a flaky path's can ("Failed to fetch").
+  let failed = 0;
+  await page.route(`**${path}*`, (route) => {
+    if (failed++ === 0) return route.abort('failed');
+    return route.continue();
+  });
+  const reloaded = page.waitForResponse((r) => r.url().includes(path) && r.ok(), { timeout: 20_000 });
+  await page.evaluate(() => (window as unknown as { __socks: WebSocket[] }).__socks.at(-1)!.close());
+  await expect.poll(() => page.evaluate(() => (window as unknown as { __first: string[] }).__first.length), { timeout: 20_000 }).toBe(2);
+  // The retry brings the transcript: the gap's events are not lost.
+  await reloaded;
+  expect(failed).toBeGreaterThanOrEqual(2);
+  await expect(page.locator('.toast-error')).toHaveCount(0);
+});

@@ -376,15 +376,35 @@ const openSessions = new Map<string, number>();
 const closedSessions: string[] = [];
 const KEEP_CLOSED = 6;
 
-export async function loadTranscript(sessionId: string) {
-  try {
-    const events = await api.events(sessionId, 500);
-    set((s) => ({
-      transcripts: { ...s.transcripts, [sessionId]: mergeEvents(s.transcripts[sessionId], events) },
-      loaded: { ...s.loaded, [sessionId]: true },
-    }));
-  } catch (e) {
-    if (!(e instanceof UnauthorizedError)) toastError(e);
+/**
+ * w7545: the waits before a reconnect's transcript reload tries again. The first fetch after a socket comes back over a
+ * slow path can fail ("Failed to fetch") though the next one works: that used to be a red toast on every such reconnect.
+ */
+export const RELOAD_RETRY_MS = [2_000, 5_000, 10_000];
+
+/**
+ * Fetch a chat's persisted transcript and lay it on the page's copy. `retryMs`: on a failure, wait each of these and try
+ * again before saying so (a reconnect's reload, w7545); the red toast comes only if the last try fails too.
+ */
+export async function loadTranscript(sessionId: string, retryMs: readonly number[] = []) {
+  for (let i = 0; ; i++) {
+    try {
+      const events = await api.events(sessionId, 500);
+      set((s) => ({
+        transcripts: { ...s.transcripts, [sessionId]: mergeEvents(s.transcripts[sessionId], events) },
+        loaded: { ...s.loaded, [sessionId]: true },
+      }));
+      return;
+    } catch (e) {
+      if (e instanceof UnauthorizedError) return;
+      // A chat closed meanwhile no longer needs it.
+      if (i >= retryMs.length || !openSessions.has(sessionId)) {
+        if (openSessions.has(sessionId) || !retryMs.length) toastError(e);
+        return;
+      }
+      await new Promise((r) => setTimeout(r, retryMs[i]));
+      if (!openSessions.has(sessionId)) return;
+    }
   }
 }
 
@@ -418,6 +438,8 @@ export function openSession(sessionId: string): () => void {
 let disconnect: (() => void) | null = null;
 /** When the page last took a whole state (Date.now()): a socket that keeps failing still refreshes it now and then. */
 let stateAt = 0;
+/** A failed attempt's state fetch in flight (w7545): one at a time, and never one the next attempt waits on. */
+let failureFetch: Promise<void> | undefined;
 
 function startSocket() {
   if (disconnect) return;
@@ -427,7 +449,7 @@ function startSocket() {
     onReconnect: () => {
       // Deltas from the gap are gone; the persisted transcript is the truth.
       set({ streaming: {} });
-      for (const id of openSessions.keys()) void loadTranscript(id);
+      for (const id of openSessions.keys()) void loadTranscript(id, RELOAD_RETRY_MS);
     },
     have: (gapMs) => sessionsHave(state.app ?? undefined, gapMs),
     parts: () => partsHave(state.app),
@@ -439,8 +461,23 @@ function startSocket() {
         // whether its login is still good (/api/me, bytes): the whole state (megabytes) on every failed attempt, now every
         // 2 s, cost the portal a full build each time it was slowest. A page whose socket keeps failing while the portal
         // answers (a path that refuses /ws) still takes the whole state, at most every SOCKET_STATE_REFRESH_MS.
+        // w7545: the whole state no longer holds the next attempt: over a slow path it took seconds (836 KB on
+        // 2026-12-01) before the page even tried again. It is fetched beside the attempts; a 401 still signs the page
+        // out (the unauthorized handler stops the socket). A state the socket delivered meanwhile is newer: it stays.
         if (state.app && Date.now() - stateAt < SOCKET_STATE_REFRESH_MS) await api.me(SOCKET_FAILURE_CHECK_MS);
-        else gotState(await api.state(SOCKET_FAILURE_CHECK_MS));
+        else if (!state.app) gotState(await api.state(SOCKET_FAILURE_CHECK_MS));
+        else if (!failureFetch) {
+          const began = stateAt;
+          failureFetch = api
+            .state(SOCKET_FAILURE_CHECK_MS)
+            .then(
+              (app) => {
+                if (stateAt === began) gotState(app);
+              },
+              () => {},
+            )
+            .finally(() => (failureFetch = undefined));
+        }
         return true;
       } catch (e) {
         return !(e instanceof UnauthorizedError);
