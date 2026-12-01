@@ -114,7 +114,7 @@ import { JOIN_PATHS, WINDOWS_INSTALLER_NAME, machineJoinHttp, windowsInstaller }
 import { bundleServedLine, updateBundleFor } from './machineLink.ts';
 import { issueMachineToken } from './machineTokens.ts';
 import { originOf, tailnetDeviceAddress, tailnetOnly, tailnetAddress as tailnetIp } from './remoteChat.ts';
-import { OWNER_DEVICE_APPROVAL_DEFAULT } from './devices.ts';
+import { DEVICE_DECISION_PATH, OWNER_DEVICE_APPROVAL_DEFAULT } from './devices.ts';
 import { clientAddress, configureClientAddress, directAddress } from './clientAddress.ts';
 import { MID_TRANSFER_CHECK_MS, TailscalePathProbe, slowBundleReason, slowRunningReason } from './tailscalePath.ts';
 import { checkMachineLink, isMachineLinkPath, machineLinkMode } from './machineLinkGate.ts';
@@ -536,6 +536,8 @@ const auth = new Auth(cfg.dataDir, {
   ownerDeviceApproval: () => cfg.ownerDeviceApproval ?? OWNER_DEVICE_APPROVAL_DEFAULT,
   onTailnet: (req) => tailnetOnly(req) === undefined,
 });
+// w7474: a portal that starts with ownerDeviceApproval "enforce" ends the owner sessions enforce would not have let in.
+auth.endUnapprovedOwnerSessions('portal start');
 {
   // w5533: counts only, never a key, a name or a session: what the refusal of logins that no longer exist cuts off.
   const gone = auth.goneLogins();
@@ -1596,17 +1598,12 @@ route('GET', '/api/devices', async (req) => {
   requireDeviceOwner(req);
   return { deviceApproval: cfg.deviceApproval ?? 'off', ownerDeviceApproval: cfg.ownerDeviceApproval ?? OWNER_DEVICE_APPROVAL_DEFAULT, devices: deviceViews(), current: auth.currentDevice(req), log: deviceLogViews() };
 });
-route('POST', '/api/devices/(d[A-Za-z0-9_-]{8})/(approve|deny|revoke)', async (req, [id, action]) => {
-  const me = requireDeviceOwner(req);
+route('POST', DEVICE_DECISION_PATH, async (req, [id, action]) => {
   // w7465: under enforce, only a browser already approved (or the tailnet) decides, so a held browser never approves itself.
-  const refused = auth.deviceDecisionRefusal(req);
-  if (refused) throw new HttpError(403, refused);
-  try {
-    const device = auth.decideDevice(id, action as 'approve' | 'deny' | 'revoke', me.userId);
-    return { device, devices: deviceViews() };
-  } catch (e) {
-    throw new HttpError(404, e instanceof Error ? e.message : String(e));
-  }
+  // w7474: the route's checks live in auth.deviceDecisionRoute, so ownerDevices.test.ts runs them.
+  const r = auth.deviceDecisionRoute(req, id, action as 'approve' | 'deny' | 'revoke');
+  if (r.status !== 200) throw new HttpError(r.status, r.error);
+  return { device: r.device, devices: deviceViews() };
 });
 route('GET', '/api/vault', async (req) => {
   requireOwner(req);
@@ -3350,6 +3347,7 @@ agents.usageLines = () => {
   ];
 };
 // usagePollMinutes changed (set_app_config): this host's next poll moves, and the daemons hear the new interval.
+agents.ownerDeviceEnforced = () => auth.endUnapprovedOwnerSessions('set_app_config');
 agents.usagePollChanged = () => {
   usage.reschedule();
   machines.pushUsageConfig();

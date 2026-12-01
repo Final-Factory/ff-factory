@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type http from 'node:http';
 import { Auth } from './auth.ts';
-import { DEVICE_COOKIE, DeviceLog, OWNER_DEVICE_APPROVAL_DEFAULT, type DeviceView, type OwnerDeviceApproval } from './devices.ts';
+import { DEVICE_COOKIE, DEVICE_DECISION_PATH, DeviceLog, OWNER_DEVICE_APPROVAL_DEFAULT, type DeviceView, type OwnerDeviceApproval } from './devices.ts';
 import { OWNER_ONLY_KEYS, SETTABLE_KEYS, normalizeSetting, setAppConfig } from './appConfig.ts';
 import { tailnetOnly } from './remoteChat.ts';
 import type { Config } from './config.ts';
@@ -454,3 +454,94 @@ test('recovery without a browser: set_app_config back to advisory, or config.jso
   assert.ok((await restart().login(req(viaFunnel()), 'ben', 'the owners password')).ok, 'the default after a restart');
 });
 
+
+/** The device route as index.ts mounts it: the path matched against DEVICE_DECISION_PATH, then Auth's route checks. */
+function postDecision(a: Auth, r: http.IncomingMessage, url: string) {
+  const m = new RegExp(`^${DEVICE_DECISION_PATH}$`).exec(url);
+  assert.ok(m, `${url} is the device route`);
+  return a.deviceDecisionRoute(r, m[1], m[2] as 'approve' | 'deny' | 'revoke');
+}
+
+test('enforce: POST /api/devices/:id/approve answers 403 from an unapproved browser, 200 from an approved one', async (t) => {
+  const { a, cfg } = await setup(t, 'advisory');
+  const r = await a.login(req(viaFunnel()), 'ben', 'the owners password');
+  assert.ok(r.ok, 'let in under advisory');
+  const browser = req(viaFunnel(both(r.cookie, r.deviceCookie)));
+  const mine = a.deviceList().find((d) => d.username === 'ben');
+  assert.ok(mine && mine.status !== 'approved');
+  cfg.mode = 'enforce';
+  const self = postDecision(a, browser, `/api/devices/${mine.id}/approve`);
+  assert.equal(self.status, 403, 'an unapproved browser cannot approve itself');
+  assert.match(self.status === 403 ? self.error : '', /already approved, or over the tailnet/);
+  assert.notEqual(a.deviceList().find((d) => d.id === mine.id)?.status, 'approved', 'and nothing changed');
+  const m = await a.login(req(viaFunnel()), 'cassidy', 'cassidys own password');
+  assert.ok(m.ok);
+  assert.equal(postDecision(a, req(viaFunnel(cookieOf(m.cookie))), `/api/devices/${mine.id}/approve`).status, 403, 'a member is no owner');
+  assert.equal(postDecision(a, req(viaFunnel()), `/api/devices/${mine.id}/approve`).status, 403, 'nor is nobody');
+  const t2 = await a.login(req(viaTailnet()), 'loth', 'the other owners pw');
+  assert.ok(t2.ok);
+  const lothAway = req(viaFunnel(both(t2.cookie, t2.deviceCookie)));
+  const ok = postDecision(a, lothAway, `/api/devices/${mine.id}/approve`);
+  assert.equal(ok.status, 200, 'an approved browser through Funnel approves');
+  assert.equal(ok.status === 200 && ok.device.status, 'approved');
+  assert.equal(postDecision(a, lothAway, '/api/devices/dnosuchdv/approve').status, 404);
+});
+
+test('turning enforce on ends owner sessions not opened over the tailnet on a browser not approved; it logs a count only', async (t) => {
+  const { a, cfg } = await setup(t, 'off');
+  const sess = async (r: http.IncomingMessage, u: string, pw: string) => {
+    const x = await a.login(r, u, pw);
+    assert.ok(x.ok);
+    return both(x.cookie, x.deviceCookie);
+  };
+  // Opened while off: no device binding.
+  const offFunnel = await sess(req(viaFunnel()), 'ben', 'the owners password');
+  const offTailnet = await sess(req(viaTailnet()), 'ben', 'the owners password');
+  cfg.mode = 'advisory';
+  // Advisory: a new browser through Funnel is let in on a browser nobody approved.
+  const advFunnel = await sess(req(viaFunnel()), 'loth', 'the other owners pw');
+  // A tailnet login approves its browser; the same browser later through Funnel is approved.
+  const lothTail = await a.login(req(viaTailnet()), 'loth', 'the other owners pw');
+  assert.ok(lothTail.ok);
+  const dc = cookieOf(lothTail.deviceCookie!);
+  const approvedFunnel = await sess(req(viaFunnel(dc)), 'loth', 'the other owners pw');
+  const member = await sess(req(viaFunnel()), 'cassidy', 'cassidys own password');
+  const live = () => [offFunnel, offTailnet, advFunnel, both(lothTail.cookie, lothTail.deviceCookie), approvedFunnel, member].map((c) => a.user(req(viaFunnel(c))));
+  assert.deepEqual(live(), ['ben', 'ben', 'loth', 'loth', 'loth', 'cassidy']);
+  assert.equal(a.endUnapprovedOwnerSessions('test'), 0, 'advisory ends nothing');
+  cfg.mode = 'off';
+  assert.equal(a.endUnapprovedOwnerSessions('test'), 0, 'off ends nothing');
+  cfg.mode = 'enforce';
+  const logged: string[] = [];
+  const log = console.log;
+  t.after(() => { console.log = log; });
+  console.log = (...x: unknown[]) => { logged.push(x.join(' ')); };
+  const n = a.endUnapprovedOwnerSessions('set_app_config');
+  console.log = log;
+  assert.equal(n, 2, 'the off-era Funnel session (no binding) and the advisory one on an unapproved browser');
+  assert.deepEqual(live(), [undefined, 'ben', undefined, 'loth', 'loth', 'cassidy'], 'tailnet, approved and member sessions stay');
+  assert.equal(logged.length, 1);
+  assert.match(logged[0], /ended 2 owner session/);
+  for (const c of [offFunnel, advFunnel]) for (const part of c.split('; ')) assert.ok(!logged[0].includes(part.split('=')[1]), 'no cookie in the log');
+  assert.equal(a.endUnapprovedOwnerSessions('again'), 0, 'a second sweep finds nothing');
+});
+
+test('a portal that starts with enforce ends the unapproved owner sessions advisory left, and they stay ended', async (t) => {
+  const { a, dir } = await setup(t, 'advisory');
+  const r = await a.login(req(viaFunnel()), 'ben', 'the owners password');
+  assert.ok(r.ok);
+  const away = both(r.cookie, r.deviceCookie);
+  const tl = await a.login(req(viaTailnet()), 'loth', 'the other owners pw');
+  assert.ok(tl.ok);
+  const home = both(tl.cookie, tl.deviceCookie);
+  // A new process over the same data folder, as after `fffctl restart` with config.json reading enforce.
+  const quiet = console.log;
+  t.after(() => { console.log = quiet; });
+  console.log = () => {};
+  const b = new Auth(dir, { trustProxy: true, ownerDeviceApproval: () => 'enforce', onTailnet: (x) => tailnetOnly(x) === undefined });
+  assert.equal(b.endUnapprovedOwnerSessions('portal start'), 1);
+  const c = new Auth(dir, { trustProxy: true, ownerDeviceApproval: () => 'enforce', onTailnet: (x) => tailnetOnly(x) === undefined });
+  console.log = quiet;
+  assert.equal(c.user(req(viaFunnel(away))), undefined, 'ended on disk too');
+  assert.equal(c.user(req(viaFunnel(home))), 'loth');
+});

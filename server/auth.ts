@@ -62,6 +62,8 @@ interface SessionRecord {
   expires: number;
   /** SHA-256 of the browser's device cookie, when it sent one: revoking that device ends the session. */
   device?: string;
+  /** Opened over the tailnet (w7474): turning ownerDeviceApproval to "enforce" never ends it. */
+  tailnet?: true;
 }
 
 /** The browser an owner's login is bound to by owner device approval (w5524), and its new device cookie if it had none. */
@@ -541,6 +543,23 @@ export class Auth {
     return 'With ownerDeviceApproval "enforce", devices are approved, denied or revoked from a browser already approved, or over the tailnet.';
   }
 
+  /**
+   * The whole of POST /api/devices/:id/(approve|deny|revoke) (index.ts, DEVICE_DECISION_PATH) but its HTTP framing, here
+   * so a test runs the route itself (w7474): an owner's session only; under enforce only a browser already approved, or
+   * the tailnet (deviceDecisionRefusal); an unknown device is 404.
+   */
+  deviceDecisionRoute(req: http.IncomingMessage, id: string, action: 'approve' | 'deny' | 'revoke'): { status: 200; device: DeviceView } | { status: 403 | 404; error: string } {
+    const me = this.userInfo(this.user(req));
+    if (me?.role !== 'owner') return { status: 403, error: 'only an owner approves devices' };
+    const refused = this.deviceDecisionRefusal(req);
+    if (refused) return { status: 403, error: refused };
+    try {
+      return { status: 200, device: this.decideDevice(id, action, me.userId) };
+    } catch (e) {
+      return { status: 404, error: e instanceof Error ? e.message : String(e) };
+    }
+  }
+
   /** The logins owner device approval held, refused, or (advisory) would have, newest first (the owners' Devices list). */
   deviceLogList(): DeviceLogEntry[] {
     return this.deviceLog.list().reverse();
@@ -579,9 +598,38 @@ export class Auth {
     return this.view(d);
   }
 
+  /**
+   * Under ownerDeviceApproval "enforce" (w7474): end every owner session that was not opened over the tailnet and whose
+   * browser is not approved for its login (sessions opened under advisory or off from an unknown browser, and those with
+   * no device binding), so turning enforce on leaves no session enforce would not have let in. Off and advisory: nothing.
+   * Called when the setting changes to "enforce" (set_app_config) and at the portal's start. Logs and answers the count
+   * only, never an id or a cookie. A session opened before w7474 carries no tailnet mark: it stays only if its browser
+   * is approved (a tailnet login approves its browser in advisory and enforce).
+   */
+  endUnapprovedOwnerSessions(why: string): number {
+    if (this.ownerMode() !== 'enforce') return 0;
+    const now = Date.now();
+    let n = 0;
+    for (const [k, s] of this.sessions) {
+      if (s.expires <= now || s.tailnet) continue;
+      const role = this.userInfo(s.username)?.role;
+      if (role !== 'owner') continue;
+      let approved = false;
+      try {
+        approved = !!s.device && this.devices.find(s.username, s.device)?.status === 'approved';
+      } catch (e) {
+        console.warn(`owner session check failed; ended (ownerDeviceApproval enforce): ${(e as Error)?.message ?? String(e)}`);
+      }
+      if (!approved && this.sessions.delete(k)) n++;
+    }
+    if (n) this.persistSessions();
+    console.log(`ownerDeviceApproval enforce (${why}): ended ${n} owner session(s) not opened over the tailnet on a browser not approved (w7474)`);
+    return n;
+  }
+
   private newSession(req: http.IncomingMessage, username: string, device?: string): string {
     const id = randomBytes(32).toString('hex');
-    this.sessions.set(sha(id), { username, expires: Date.now() + SESSION_TTL_MS, ...(device ? { device } : {}) });
+    this.sessions.set(sha(id), { username, expires: Date.now() + SESSION_TTL_MS, ...(device ? { device } : {}), ...(this.isTailnet(req) ? { tailnet: true as const } : {}) });
     this.persistSessions();
     const secure = this.isHttps(req) ? '; Secure' : '';
     return `${COOKIE}=${id}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_TTL_MS / 1000}${secure}`;

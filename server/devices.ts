@@ -21,6 +21,8 @@ export const DEVICE_APPROVALS: readonly DeviceApproval[] = ['off', 'members'];
  */
 export type OwnerDeviceApproval = 'off' | 'advisory' | 'enforce';
 export const OWNER_DEVICE_APPROVALS: readonly OwnerDeviceApproval[] = ['off', 'advisory', 'enforce'];
+/** The route an owner approves, denies or revokes a device by (index.ts; w7474: the test matches its path against it). */
+export const DEVICE_DECISION_PATH = '/api/devices/(d[A-Za-z0-9_-]{8})/(approve|deny|revoke)';
 export const OWNER_DEVICE_APPROVAL_DEFAULT: OwnerDeviceApproval = 'advisory';
 export const DEVICE_COOKIE = 'ffsb_device';
 /** Browsers cap a cookie's life at 400 days. */

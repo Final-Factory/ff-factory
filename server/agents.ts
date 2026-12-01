@@ -794,6 +794,8 @@ export class Agents {
   usageLines?: () => string[];
   /** config usagePollMinutes changed (set_app_config); wired by index.ts to the tracker and the daemons. */
   usagePollChanged?: () => void;
+  /** w7474: ownerDeviceApproval was set to "enforce": end the owner sessions it would not have let in; answers how many. */
+  ownerDeviceEnforced?: () => number;
   /** More lines for system_status (the outside watchdog; wired by index.ts). */
   extraStatusLines?: () => string[];
   /**
@@ -9402,6 +9404,10 @@ ${w.repo ?? ''}
             if (key.startsWith('machines.cleanup.') || key === 'checkoutPin') this.machines.pushCleanupConfig();
             if (key.startsWith('machines.activityPause.')) this.machines.pushActivityConfig(machine);
             if (key === 'usagePollMinutes') this.usagePollChanged?.();
+            if (key === 'ownerDeviceApproval' && after === 'enforce') {
+              const ended = this.ownerDeviceEnforced?.() ?? 0;
+              return `${key}: ${JSON.stringify(before ?? null)} → "enforce". Written to config.json and applied to the running server (read back: it is in effect). Ended ${ended} owner session(s) that were not opened over the tailnet on a browser no owner approved (w7474); those owners sign in again, over the tailnet or from an approved browser. To undo: set it to "advisory" (docs/identity.md, "Owner device approval").`;
+            }
             // w5921: the dispatcher restarts on the token or pool it names now, between turns (never mid-turn).
             if (key === 'claudeAccounts.dispatcher') {
               const moved = this.applyAccountConfig('config claudeAccounts.dispatcher changed');
