@@ -165,6 +165,65 @@ export function baselineDirWin(programData: string): string {
 }
 
 /**
+ * w7327 (LothDesktop, 2026-12-01): PowerShell, run elevated before the install step's folder check, that empties the old
+ * runner's own code cache (`code\<sha>`). A runner from before review w7275 N5 kept the archive's links there (AGENTS.md, a
+ * link to CLAUDE.md), the folder check refuses any link, and that runner made them again each hour, so no update could
+ * replace it. The cache is only main's code, fetched again on the next run.
+ *
+ * Emptied only when the folder and `code` pass the runner's own rule (baselineRunner.ps1 `Locked`): no link, owned by
+ * Administrators or SYSTEM (or the account running this), and nobody else granted more than read and run; the folder's
+ * rights its own. Anything else is left as it is (FFW-KEPT), and the folder check refuses as before. The delete never
+ * follows a link: each entry is looked at first, and a link (a symbolic link or a junction, file or folder) is removed as
+ * itself, so a link swapped in can only remove the link. No argument comes from a worker: the folder is the install's own.
+ */
+export function baselineClearCodePs(dir: string): string {
+  const q = dir.replace(/'/g, "''");
+  return `$ErrorActionPreference = 'Stop'
+$st = [Security.Principal.SecurityIdentifier]
+$okSids = @('S-1-5-32-544', 'S-1-5-18', [Security.Principal.WindowsIdentity]::GetCurrent().User.Value)
+function Locked([IO.FileSystemInfo]$i, [bool]$own) {
+  if (-not $i.Exists) { return "$($i.FullName) is not there" }
+  if ($i.Attributes -band [IO.FileAttributes]::ReparsePoint) { return "$($i.FullName) is a link" }
+  $acl = $i.GetAccessControl()
+  if ($own -and -not $acl.AreAccessRulesProtected) { return "$($i.FullName) inherits its parent's rights" }
+  $o = $acl.GetOwner($st).Value
+  if ($okSids -notcontains $o) { return "$($i.FullName) is owned by $o" }
+  foreach ($r in $acl.GetAccessRules($true, $true, $st)) {
+    $id = $r.IdentityReference.Value
+    if ($r.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow -or $okSids -contains $id) { continue }
+    if (([int64][int]$r.FileSystemRights -band (-bnot [int64]0x1200a9)) -ne 0) { return "$($i.FullName) lets $id do more than read and run" }
+  }
+  return ''
+}
+function Gone([IO.FileSystemInfo]$i) {
+  $i.Refresh()
+  if ($i.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+    if ($i -is [IO.DirectoryInfo]) { [IO.Directory]::Delete($i.FullName, $false) } else { [IO.File]::Delete($i.FullName) }
+    $script:links++
+    return
+  }
+  if ($i -is [IO.DirectoryInfo]) {
+    foreach ($c in $i.GetFileSystemInfos()) { Gone $c }
+    [IO.Directory]::Delete($i.FullName, $false)
+  } else {
+    $i.Attributes = [IO.FileAttributes]::Normal
+    [IO.File]::Delete($i.FullName)
+  }
+}
+$d = [IO.DirectoryInfo]::new('${q}')
+$c = [IO.DirectoryInfo]::new([IO.Path]::Combine($d.FullName, 'code'))
+if (-not $d.Exists -or -not $c.Exists) { 'FFW-NOCODE'; exit 0 }
+$why = Locked $d $true
+if (-not $why) { $why = Locked $c $false }
+if ($why) { "FFW-KEPT $why"; exit 0 }
+$script:links = 0
+$n = 0
+foreach ($e in $c.GetFileSystemInfos()) { Gone $e; $n++ }
+"FFW-CLEARED $n $script:links"
+`;
+}
+
+/**
  * Runs elevated (Windows): the folder made admin-only (the read log's prep, readLogTaskPrepPs), the runner copied in from
  * this code (in the protected copy, the checked copy, w7036) and checked by its hash after the write, runner.conf written
  * (the machine's mode kept), the task registered and started. `powershell` is System32's (elevatedTools).
@@ -179,7 +238,15 @@ export async function installBaselineRunner(o: { machine: string; powershell: st
     if (refused) throw new Error(`the baseline runner's folder${when}: ${refused.trim()}; refused (nothing registered, nothing deleted): an administrator looks at it`);
     if (p.code !== 0 || !/^FFW-READY /m.test(p.stdout)) throw new Error(`making ${dir} admin-only${when} exited ${p.code}: ${(p.stderr || p.stdout).trim().slice(-300)}`);
   };
-  await prep('');
+  // the old runner's code cache first: one from before review w7275 N5 kept the archive's links there, which prep refuses
+  const cleared = await o.run('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', baselineClearCodePs(dir)]);
+  const cl = /^FFW-CLEARED (\d+) (\d+)$/m.exec(cleared.stdout);
+  try {
+    await prep('');
+  } catch (e) {
+    const kept = /^FFW-KEPT (.*)$/m.exec(cleared.stdout)?.[1] ?? (cl || /^FFW-NOCODE$/m.test(cleared.stdout) ? undefined : (cleared.stderr || cleared.stdout).trim().slice(-200));
+    throw kept ? new Error(`${(e as Error).message} (its code cache was not emptied: ${kept})`) : e;
+  }
   const runner = path.win32.join(dir, r.name);
   fs.writeFileSync(runner, r.source);
   const back = crypto.createHash('sha256').update(fs.readFileSync(runner)).digest('hex');
@@ -202,6 +269,7 @@ export async function installBaselineRunner(o: { machine: string; powershell: st
   for (const f of fs.readdirSync(dir)) if (/^runner-[0-9a-f]{12}\.ps1$/.test(f) && f !== r.name) fs.rmSync(path.win32.join(dir, f), { force: true });
   const st = await o.run('schtasks.exe', ['/run', '/tn', BASELINE_TASK]);
   const out = [`The baseline runner (w7248, warn only): the ${BASELINE_TASK} task runs ${runner} as SYSTEM at boot and every hour, from a folder only administrators can write; it fetches ff-factory main and records what it would run.`];
+  if (cl && Number(cl[1]) > 0) out.push(`The old runner's code cache in ${path.win32.join(dir, 'code')} was emptied (${cl[1]} commit folder(s), ${cl[2]} link(s) removed as links); the runner fetches main again.`);
   if (st.code !== 0) out.push(`WARNING: the ${BASELINE_TASK} task is registered but did not start now (${(st.stderr || st.stdout).trim().slice(-200)}); it runs at the next hour.`);
   return out;
 }

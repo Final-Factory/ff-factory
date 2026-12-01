@@ -15,7 +15,7 @@ import { checkSteps, type CheckContext } from './elevatedCheck.ts';
 import { ELEVATED_CODE } from './elevatedRoute.ts';
 import { BASELINE_FAILED_LINE, baselineStep, runElevatedSteps } from './elevatedRun.ts';
 import { AGENT_NODE } from '../../server/agentNodePin.ts';
-import { BASELINE_STEP_SRC, MACHINE_RE, NODE_PIN_RE, RUNNER_PS1_SRC, RUNNER_SH_SRC, baselineDir, baselineLine, baselineFolderPs, baselineFolderVerdict, baselineRunnerDrift, baselineRunnerState, baselineStatusFresh, BASELINE_FETCH_FAILED, BaselineUnreadable, baselineReadPresent, readBaselineStatus, BASELINE_STATUS_MAX_AGE_MS, localRunnerMode, localRunnerModeOf, baselineStepArgs, baselineTaskXml, lowerMode, parseBaselineStatus, repoMode, runnerConf, runnerFile } from './baselineRunner.ts';
+import { BASELINE_STEP_SRC, baselineClearCodePs, MACHINE_RE, NODE_PIN_RE, RUNNER_PS1_SRC, RUNNER_SH_SRC, baselineDir, baselineLine, baselineFolderPs, baselineFolderVerdict, baselineRunnerDrift, baselineRunnerState, baselineStatusFresh, BASELINE_FETCH_FAILED, BaselineUnreadable, baselineReadPresent, readBaselineStatus, BASELINE_STATUS_MAX_AGE_MS, localRunnerMode, localRunnerModeOf, baselineStepArgs, baselineTaskXml, lowerMode, parseBaselineStatus, repoMode, runnerConf, runnerFile } from './baselineRunner.ts';
 import { READ_LOG_TASK_SDDL } from './readLogTask.ts';
 
 const REPO_CONF = fs.readFileSync(path.join(import.meta.dirname, '..', '..', 'deploy', 'baseline-runner.conf'), 'utf8');
@@ -799,4 +799,70 @@ test('w7374: the runner writes its log best-effort, so a write that throws reach
   const ps = fs.readFileSync(RUNNER_PS1_SRC, 'utf8').replace(/\r\n/g, '\n');
   assert.match(ps, /function Log\(\[string\]\$line\) \{\n  \$p = [^\n]*\n  for \([^\n]*\n    try \{ \[IO\.File\]::AppendAllText\(\$p, [^\n]*; return \} catch \{ Start-Sleep -Milliseconds 200 \}/);
   assert.match(ps, /  try \{\n    if \(\[IO\.File\]::Exists\(\$lp\)\)[\s\S]*?\n  \} catch \{ \}/, 'the trim is best-effort too');
+});
+
+test('w7327 (LothDesktop): the install step empties the old runner\'s code cache, links removed as links and never followed, and only from a locked folder', { skip: process.platform !== 'win32' }, () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ffw-clear-'));
+  const ps = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  const clear = (dir: string) => spawnSync(ps, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', baselineClearCodePs(dir)], { encoding: 'utf8' });
+  try {
+    // outside the folder: what a link points at, which must survive
+    const outside = path.join(tmp, 'outside');
+    fs.mkdirSync(outside);
+    fs.writeFileSync(path.join(outside, 'keep.txt'), 'not the cache');
+    const r = windowsRunner(tmp);
+    const sha = path.join(r.dir, 'code', 'a'.repeat(40));
+    fs.mkdirSync(path.join(sha, 'scripts'), { recursive: true });
+    fs.writeFileSync(path.join(sha, 'CLAUDE.md'), 'x');
+    fs.writeFileSync(path.join(sha, 'scripts', 'ro.ts'), 'x');
+    fs.chmodSync(path.join(sha, 'scripts', 'ro.ts'), 0o444);
+    // as the old runner left it: AGENTS.md a link to CLAUDE.md (a file symbolic link needs a right a test may lack)
+    let fileLink = true;
+    try {
+      fs.symlinkSync(path.join(outside, 'keep.txt'), path.join(sha, 'AGENTS.md'), 'file');
+    } catch {
+      fileLink = false;
+    }
+    fs.symlinkSync(outside, path.join(sha, 'junction'), 'junction');
+    fs.mkdirSync(path.join(r.dir, 'code', 'b'.repeat(40)));
+
+    // the folder lets Users write: left as it is, nothing deleted
+    const g = spawnSync(sys32('icacls.exe'), [r.dir, '/grant', '*S-1-5-32-545:(OI)(CI)M'], { encoding: 'utf8' });
+    assert.equal(g.status, 0, g.stdout + g.stderr);
+    let o = clear(r.dir);
+    assert.equal(o.status, 0, o.stdout + o.stderr);
+    assert.match(o.stdout, /^FFW-KEPT .* lets .* do more than read and run/m);
+    assert.ok(fs.existsSync(path.join(sha, 'CLAUDE.md')), 'nothing deleted from a folder others may write');
+    const rm = spawnSync(sys32('icacls.exe'), [r.dir, '/remove:g', '*S-1-5-32-545'], { encoding: 'utf8' });
+    assert.equal(rm.status, 0, rm.stdout + rm.stderr);
+
+    // locked: emptied; the links went as links, and what they point at is untouched
+    o = clear(r.dir);
+    assert.equal(o.status, 0, o.stdout + o.stderr);
+    assert.match(o.stdout, new RegExp(`^FFW-CLEARED 2 ${fileLink ? 2 : 1}$`, 'm'));
+    assert.deepEqual(fs.readdirSync(path.join(r.dir, 'code')), []);
+    assert.equal(fs.readFileSync(path.join(outside, 'keep.txt'), 'utf8'), 'not the cache', 'a link is never followed');
+    assert.ok(fs.existsSync(r.file) && fs.existsSync(path.join(r.dir, 'runner.conf')), 'only the code cache goes');
+
+    // `code` itself a link: left as it is
+    fs.rmdirSync(path.join(r.dir, 'code'));
+    fs.symlinkSync(outside, path.join(r.dir, 'code'), 'junction');
+    o = clear(r.dir);
+    assert.match(o.stdout, /^FFW-KEPT .*code is a link/m);
+    assert.ok(fs.existsSync(path.join(outside, 'keep.txt')));
+    fs.rmdirSync(path.join(r.dir, 'code'));
+
+    // no cache, or no folder: nothing to do
+    assert.match(clear(r.dir).stdout, /^FFW-NOCODE$/m);
+    assert.match(clear(path.join(tmp, 'none')).stdout, /^FFW-NOCODE$/m);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('w7327 (LothDesktop): the install step empties the code cache before its folder check, and says why when it could not', () => {
+  const src = fs.readFileSync(path.join(import.meta.dirname, 'baselineRunner.ts'), 'utf8').replace(/\r\n/g, '\n');
+  const at = (s: string) => { const i = src.indexOf(s); assert.ok(i > 0, s); return i; };
+  assert.ok(at("'-Command', baselineClearCodePs(dir)]);") < at("    await prep('');\n"), 'emptied before the first folder check');
+  assert.match(src, /its code cache was not emptied: \$\{kept\}/);
 });

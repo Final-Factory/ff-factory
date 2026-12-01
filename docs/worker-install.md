@@ -1299,6 +1299,14 @@ runner has just checked, the trust is the same as warn's: main on GitHub over ht
 runner's own) may be ended before that; the next hour's runner, now the new one, writes it, and `runner.log` has a line
 before node runs. Not verified: whether `schtasks /create /f` ends a running instance of the task it replaces.
 
+**The old runner's code cache** (w7327, LothDesktop 2026-12-01): a runner from before review w7275 N5 kept the archive's
+links in `code\<sha>` (AGENTS.md, a link to CLAUDE.md), and the install step's folder check refuses any link, so no update
+could replace that runner. The install step now empties `code` first (`baselineClearCodePs`), only when the folder and
+`code` pass the runner's own rule (no link, owned by Administrators or SYSTEM, nobody else granted more than read and run).
+It never follows a link: each entry is looked at first and a link is removed as itself. Otherwise it leaves everything, and
+the folder check refuses as before. Linux and macOS need none of this: their step refuses links only at the folder's top,
+and their runner always removed the archive's links.
+
 *Not done here:* the update does not know that the runner owns a step (no "ownership"): an update's own administrator steps
 still ask as before, and its line says which ones enforce does not make. Turning enforce on for a machine is a PR of its own
 (a `machine <name> enforce` line plus `mode=enforce` in that machine's `runner.conf`, set by an administrator).
