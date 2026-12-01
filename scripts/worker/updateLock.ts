@@ -149,14 +149,15 @@ const heldHere = new Map<string, { nonce: string; depth: number; file: string }>
  * w7331: an updater that ends without reaching its `finally` left its lock behind (LothDesktop, 2026-11-30: an elevated ssh
  * update whose ssh client was ended mid-run; the next update broke the lock as stale). While this process holds a lock, its
  * own ends release it: 'exit' (a normal end, process.exit, or a crash on an unhandled error such as EPIPE on a closed
- * session), and on Windows SIGINT (Ctrl-C) or SIGHUP (its console closed) when nothing else in this process handles that
+ * session), and SIGINT (Ctrl-C) or SIGHUP (its console or terminal closed) when nothing else in this process handles that
  * signal (it is then raised again, so the process still ends as it would have; the reinstall's own handlers, review r401,
- * keep their say). On macOS and Linux no signal is hooked (review w7333, P2): a listener would replace a disposition the
- * process started with, and `nohup install.sh -Update` starts with SIGHUP ignored, which must stay ignored or the update
- * dies halfway through its swap. A process a signal ends there, and a kill no process sees (TerminateProcess, SIGKILL),
- * still leave the file, and the next take breaks it as stale (staleReason).
+ * keep their say). The same on every OS. Review w7333 (P2) feared that on macOS and Linux the SIGHUP listener would undo
+ * `nohup`; measured on CI (node 24, Linux), node itself resets a SIGHUP its parent ignored to the default at startup, so a
+ * nohup'd node updater dies on SIGHUP with or without this listener, and the listener only takes its lock with it (the
+ * test "a SIGHUP its parent ignored"). SIGTERM is not hooked. A kill no process sees (TerminateProcess, SIGKILL) still
+ * leaves the file, and the next take breaks it as stale (staleReason).
  */
-export const LOCK_EXIT_SIGNALS: readonly NodeJS.Signals[] = process.platform === 'win32' ? ['SIGHUP', 'SIGINT'] : [];
+export const LOCK_EXIT_SIGNALS: readonly NodeJS.Signals[] = ['SIGHUP', 'SIGINT'];
 
 /** Remove every lock file this process holds that is still its own; how many it removed. */
 export function releaseHeldLocks(): number {

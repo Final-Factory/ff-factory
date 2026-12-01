@@ -499,7 +499,7 @@ test('w7331: an updater that crashes past its finally (an unhandled EPIPE) still
   fs.rmSync(F, { recursive: true, force: true });
 });
 
-test('w7333 P2: on macOS and Linux a SIGHUP the updater started with ignored (nohup) stays ignored while it holds the lock', { skip: process.platform === 'win32' && 'POSIX signal dispositions only' }, async () => {
+test('w7333 P2: on macOS and Linux node resets a SIGHUP its parent ignored (nohup), so a SIGHUP ends the updater; its lock goes with it', { skip: process.platform === 'win32' && 'POSIX signal dispositions only' }, async () => {
   const F = scratch('nohup');
   const dir = path.join(F, 'daemon');
   fs.mkdirSync(dir);
@@ -512,12 +512,10 @@ test('w7333 P2: on macOS and Linux a SIGHUP the updater started with ignored (no
   const done = new Promise<void>((resolve) => p.on('close', () => resolve()));
   await until('the child to hold the lock', () => fs.existsSync(path.join(dir, 'held')));
   p.kill('SIGHUP');
-  await new Promise((r) => setTimeout(r, 500));
-  assert.equal(p.exitCode, null, 'the ignored SIGHUP did not end it');
-  assert.equal(p.signalCode, null, 'the ignored SIGHUP did not end it');
-  assert.ok(fs.existsSync(updateLockFile(dir)), 'it still holds the lock');
-  p.kill('SIGKILL');
   await done;
+  // Measured on CI before the hook was on POSIX: node dies of this SIGHUP even with it ignored at exec.
+  assert.equal(p.signalCode, 'SIGHUP', 'the SIGHUP ended it, as node resets an ignored SIGHUP at startup');
+  assert.equal(fs.existsSync(updateLockFile(dir)), false, 'its lock went with it');
   fs.rmSync(F, { recursive: true, force: true });
 });
 
@@ -534,15 +532,14 @@ test('w7331: the exit and signal hooks are there only while a lock is held', asy
   fs.rmSync(F, { recursive: true, force: true });
 });
 
-test('w7333 P2: the lock hooks SIGHUP and SIGINT only on Windows, and never SIGTERM', async () => {
+test('w7333 P2: the lock hooks SIGHUP and SIGINT on every OS, and never SIGTERM', async () => {
   const F = scratch('which-signals');
   const sigs = ['SIGHUP', 'SIGINT', 'SIGTERM'] as const;
   const before = sigs.map((x) => process.listenerCount(x));
   await withUpdateLock(F, 'me', { say: quiet, mode: 'enforce' }, async () => {
-    const win = process.platform === 'win32' ? 1 : 0;
     assert.deepEqual(
       sigs.map((x) => process.listenerCount(x)),
-      [before[0]! + win, before[1]! + win, before[2]!],
+      [before[0]! + 1, before[1]! + 1, before[2]!],
     );
   });
   assert.deepEqual(sigs.map((x) => process.listenerCount(x)), before);
