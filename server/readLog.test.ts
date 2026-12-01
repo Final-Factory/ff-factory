@@ -12,7 +12,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { createInterface as readlineOf } from 'node:readline';
-import { READ_LOG_LINES_A_DAY, READ_LOG_PROTOCOL, READ_LOG_SESSION, READ_LOG_TASK, LINUX_READ_LOG_SOCKET, LINUX_READ_LOG_UNIT, MAC_READ_LOG_DIR, MAC_READ_LOG_LABEL, MAC_READ_LOG_PLIST, MAC_READ_LOG_SOCKET, ReadLog, folderOf, helperEnv, readAllowLinux, readAllowWin, readLogInstance, readLogModeOf, serviceOfRoot, socketDirProblem } from '../machine/readLog.ts';
+import { READ_LOG_LINES_A_DAY, READ_LOG_PROTOCOL, READ_LOG_SESSION, READ_LOG_TASK, LINUX_READ_LOG_SOCKET, LINUX_READ_LOG_UNIT, MAC_READ_LOG_DIR, MAC_READ_LOG_LABEL, MAC_READ_LOG_PLIST, MAC_READ_LOG_SOCKET, ReadLog, folderOf, helperEnv, readAllowFor, readAllowLinux, readAllowRules, readAllowWin, readAllowedFor, readLogInstance, readLogModeOf, serviceOfRoot, socketDirProblem } from '../machine/readLog.ts';
 import { csHelper } from '../machine/workerCaps.ts';
 
 const ENV = { SystemRoot: 'C:\\Windows', ProgramFiles: 'C:\\Program Files', 'ProgramFiles(x86)': 'C:\\Program Files (x86)', ProgramData: 'C:\\ProgramData' };
@@ -24,12 +24,92 @@ test('w6599: readLog is warn unless daemon.json says off', () => {
   assert.equal(readLogModeOf('off'), 'off');
 });
 
-test('w6599: every allowlist entry has its reason; profiles and Public are not on it; drive roots and the folders above the root are exact', () => {
+test('w6599: every allowlist entry has its reason; drive roots and the folders above the root are exact; nothing of a profile without its variables', () => {
   const a = readAllowWin(ENV, 'F:\\ffw\\work');
   for (const e of a) assert.ok(e.why.length > 20, `${e.path} has a reason`);
   assert.deepEqual(a.filter((e) => !e.exact).map((e) => e.path), ['F:\\ffw\\work', 'C:\\Windows', 'C:\\Program Files', 'C:\\Program Files (x86)', 'C:\\ProgramData']);
-  assert.deepEqual(a.filter((e) => e.exact).map((e) => e.path).sort(), ['C:\\', 'F:\\', 'F:\\ffw']);
+  const exact = a.filter((e) => e.exact).map((e) => e.path);
+  assert.ok(['C:\\', 'F:\\', 'F:\\ffw'].every((p) => exact.includes(p)));
+  assert.equal(exact.filter((p) => /^[A-Z]:\\$/.test(p)).length, 26, 'every drive root, the folder alone (r411 (a))');
   assert.ok(!a.some((e) => /users/i.test(e.path)));
+});
+
+// LothDesktop's layout (r411): the work folder on the V: dev drive, the daemon's folder on D:
+const LOTH = {
+  ...ENV, USERPROFILE: 'C:\\Users\\Lothsahn', LOCALAPPDATA: 'C:\\Users\\Lothsahn\\AppData\\Local', PUBLIC: 'C:\\Users\\Public', PATHEXT: '.COM;.EXE;.BAT;.CMD',
+  Path: 'D:\\work\\ffw\\daemon\\gh-app\\bin;C:\\Windows\\system32;C:\\Users\\Lothsahn\\bin\\;"C:\\SteamCMD";C:\\Python313\\Scripts;relative\\dir',
+};
+const DAEMON = { dir: 'D:\\work\\ffw\\daemon', names: ['app', 'daemon.json', 'gh-app', 'hosts', 'logs', 'node-v22.11.0', 'python-3.13.17', 'secrets', 'src'] };
+
+test('w6599: r411\'s (a) list and nothing more (lothsahn: "Allow r411\'s (a) list in w6599\'s fence, nothing more")', () => {
+  const a = readAllowWin(LOTH, 'V:\\ffw', DAEMON);
+  for (const e of a) assert.ok(e.why.length > 20, `${e.path} has a reason`);
+  const folders = a.filter((e) => !e.exact).map((e) => e.path);
+  const exact = a.filter((e) => e.exact).map((e) => e.path);
+  assert.deepEqual(folders, [
+    'V:\\ffw', 'C:\\Windows', 'C:\\Program Files', 'C:\\Program Files (x86)', 'C:\\ProgramData',
+    'C:\\Users\\Lothsahn\\AppData\\Local\\Unity', 'C:\\Users\\Lothsahn\\AppData\\LocalLow\\Unity', 'C:\\Users\\Lothsahn\\.mono', 'C:\\Users\\Lothsahn\\.terminfo',
+    'C:\\Users\\Default', 'C:\\Users\\Public',
+    'D:\\work\\ffw\\daemon\\gh-app\\bin', 'D:\\work\\ffw\\daemon\\src', 'D:\\work\\ffw\\daemon\\app', 'D:\\work\\ffw\\daemon\\logs',
+    'D:\\work\\ffw\\daemon\\node-v22.11.0', 'D:\\work\\ffw\\daemon\\python-3.13.17',
+  ]);
+  for (const p of ['C:\\Users', 'C:\\Users\\Lothsahn\\AppData\\Local\\Microsoft\\Windows\\INetCache', 'C:\\Users\\Lothsahn\\AppData\\Local\\Microsoft\\Windows\\INetCookies', 'C:\\Users\\Lothsahn\\bin', 'C:\\SteamCMD', 'C:\\Python313\\Scripts', 'E:\\', 'H:\\']) {
+    assert.ok(exact.includes(p), `${p}: the folder alone`);
+  }
+  assert.ok(!exact.some((p) => /relative/.test(p)), 'a relative PATH entry is not a folder');
+  // kept flagged: the profile itself, its keys and logins, the daemon's closed parts, git's walk up (w7343: a harness fix)
+  for (const p of ['C:\\Users\\Lothsahn', 'D:\\work\\ffw\\daemon', 'D:\\work\\ffw', 'D:\\work']) assert.ok(!a.some((e) => e.path === p), `${p} is not on the list`);
+  for (const bad of [/\\\.ssh/i, /gh-app$/i, /\\hosts/i, /secrets/i, /daemon\.json/i, /\.claude/i, /\.gitconfig/i, /Roaming/i]) assert.ok(!a.some((e) => bad.test(e.path)), `${bad} is not on the list`);
+});
+
+test('w6599: the daemon\'s folder adds nothing when it is inside the work folder (macOS and Linux today)', () => {
+  const a = readAllowWin(LOTH, 'D:\\work\\ffw', DAEMON);
+  assert.ok(!a.some((e) => e.path.startsWith('D:\\work\\ffw\\daemon\\')));
+  assert.deepEqual(readAllowRules('win32', LOTH, 'D:\\work\\ffw', DAEMON).ghSessions, undefined);
+  const mac = readAllowFor('darwin', {}, '/Users/x/ffw', { dir: '/Users/x/ffw/daemon', names: ['src', 'node-v22'] });
+  assert.ok(!mac.some((e) => e.path.startsWith('/Users/x/ffw/daemon')));
+  const linux = readAllowFor('linux', {}, '/home/x/ffw', { dir: '/srv/ffw-daemon', names: ['src', 'hosts', 'node-v22'] });
+  assert.deepEqual(linux.filter((e) => e.path.startsWith('/srv')).map((e) => e.path), ['/srv/ffw-daemon/gh-app/bin', '/srv/ffw-daemon/src', '/srv/ffw-daemon/app', '/srv/ffw-daemon/logs', '/srv/ffw-daemon/node-v22']);
+  assert.equal(readAllowRules('linux', {}, '/home/x/ffw', { dir: '/srv/ffw-daemon', names: [] }).ghSessions, '/srv/ffw-daemon/gh-app/sessions');
+});
+
+test('w6599: a PATH folder\'s program lookups and a run\'s own gh-app session are allowed in the daemon; other files there stay flagged', () => {
+  const r = readAllowRules('win32', LOTH, 'V:\\ffw', DAEMON);
+  const ok = (p: string, s?: string) => readAllowedFor(r, p, s);
+  assert.ok(ok('C:\\SteamCMD\\rg.exe') && ok('C:\\SteamCMD\\rg.lnk') && ok('c:/steamcmd/RG.CMD'), 'a lookup of rg on PATH');
+  assert.ok(ok('C:\\Users\\Lothsahn\\bin.lnk') && ok('C:\\Users\\Lothsahn\\bin.exe'), 'msys probes the PATH entry\'s own name');
+  assert.ok(!ok('C:\\SteamCMD\\rg'), 'no extension: a lookup cannot be told from a read');
+  assert.ok(!ok('C:\\Users\\Lothsahn\\bin\\notes.txt') && !ok('C:\\SteamCMD\\sub\\x.exe') && !ok('C:\\Users\\Lothsahn\\.ssh\\id_rsa'));
+  assert.ok(!ok('C:\\Users\\Lothsahn\\.ssh.exe'), 'only a PATH entry\'s own name');
+  const own = 'D:\\work\\ffw\\daemon\\gh-app\\sessions\\sess-1';
+  assert.ok(ok(`${own}\\tokens.json`, 'sess-1') && ok(own, 'sess-1'), 'its own session folder');
+  assert.ok(!ok(`${own}\\tokens.json`, 'sess-2') && !ok(`${own}\\tokens.json`, undefined), 'another session\'s, or an unnamed process\'s, stays flagged');
+  assert.ok(!ok(`${own}-x\\tokens.json`, 'sess-1') && !ok('D:\\work\\ffw\\daemon\\gh-app\\apps.json', 'sess-1'));
+  assert.ok(!ok('D:\\work\\ffw\\daemon\\gh-app\\sessions\\..\\x', '..'), 'a session id that is not a plain name');
+  const none = readAllowRules('darwin', LOTH, '/Users/x/ffw');
+  assert.ok(!readAllowedFor(none, 'C:\\SteamCMD\\rg.exe', 'sess-1'), 'PATH lookups are r411\'s, measured on Windows only');
+});
+
+test('w6599: the daemon writes no line for a read readAllowedFor allows, and flags the rest', async () => {
+  const appDir = fs.mkdtempSync(path.join(os.tmpdir(), 'readlog-'));
+  const f = fakeHelper();
+  const lines: string[] = [];
+  const r = new ReadLog({
+    appDir, root: 'V:\\ffw', mode: 'warn', platform: 'win32', env: LOTH, hosts: () => [{ session: 'sess-1', pid: 100, startedAt: 1000 }], log: (l) => lines.push(l),
+    now: () => new Date('2026-12-01T12:00:00Z'), helper: () => 'ffreadlog.exe', start: () => f.child,
+  });
+  r.start();
+  await flush();
+  assert.ok(f.sent.includes('allow C:\\Users\\Lothsahn\\.mono') && f.sent.includes('exact C:\\SteamCMD') && f.sent.includes('exact E:\\'));
+  f.say({ event: 'ready' });
+  f.say({ event: 'read', root: 100, rootAt: 1000, pid: 101, image: 'C:\\x\\bash.exe', path: 'C:\\SteamCMD\\rg.exe' });
+  f.say({ event: 'read', root: 100, rootAt: 1000, pid: 101, image: 'C:\\x\\bash.exe', path: 'C:\\SteamCMD\\token' });
+  await flush();
+  const file = fs.readFileSync(path.join(appDir, 'logs', 'read-log-2026-12-01.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert.deepEqual(file.map((e) => e.path), ['C:\\SteamCMD\\token']);
+  assert.ok(lines.some((l) => l.includes('read C:\\SteamCMD\\token')) && !lines.some((l) => l.includes('rg.exe')));
+  r.stop();
+  fs.rmSync(appDir, { recursive: true, force: true });
 });
 
 test('w6750: the helper is started without FFREADLOG_TRACE from the daemon\'s environment; only a test\'s trace passes it', () => {
