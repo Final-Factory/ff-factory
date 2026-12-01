@@ -100,7 +100,7 @@ function daemonEntries(daemon: DaemonFolder | undefined, root: string, p: typeof
  * the helper's folder and exact entries cannot say, PATH folders' program lookups and a run's own gh-app session folder: they
  * are readAllowedFor's, decided in the daemon, so the elevated helper (and its admin-only task) stays as it is.
  */
-export function readAllowWin(env: NodeJS.ProcessEnv, root: string, daemon?: DaemonFolder): AllowEntry[] {
+export function readAllowWin(env: NodeJS.ProcessEnv, root: string, daemon?: DaemonFolder, real: RealDir = realDir): AllowEntry[] {
   const out: AllowEntry[] = [{ path: root, why: 'the work folder: sandboxes, temp folders, tools, the workers\' own home' }];
   const add = (p: string | undefined, why: string, exact?: true) => {
     if (p) out.push({ path: p, why, ...(exact ? { exact } : {}) });
@@ -142,19 +142,39 @@ export function readAllowWin(env: NodeJS.ProcessEnv, root: string, daemon?: Daem
     const x = d.toLowerCase();
     return x === a || (!e.exact && x.startsWith(`${a}\\`));
   });
-  for (const d of pathDirsOf(env, w)) if (!covered(d)) add(d, `a folder on the workers' PATH, opened by every command lookup (the folder, not what is in it) (${R411})`, true);
+  for (const d of pathDirsOf(env, w, real)) if (!covered(d)) add(d, `a folder on the workers' PATH, opened by every command lookup (the folder, not what is in it) (${R411})`, true);
   out.push(...daemonOwn);
   return out;
 }
 
-/** The folders on PATH (Windows: Path, any case), absolute ones only, trailing separators dropped. */
-function pathDirsOf(env: NodeJS.ProcessEnv, p: typeof path.win32): string[] {
+/** A folder's real path (links and junctions followed), or undefined when it cannot be read. */
+export type RealDir = (dir: string) => string | undefined;
+
+function realDir(dir: string): string | undefined {
+  try {
+    return fs.realpathSync.native(dir);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The folders on PATH (Windows: Path, any case), absolute ones only, trailing separators dropped, each followed by its real
+ * path when it is a link or junction (w6599, w7410: BEAST's C:\nvm4w\nodejs is nvm's junction to AppData\Local\nvm\v23.7.0,
+ * and the helper saw the lookups under the real folder): the same folder, so the same r411 (a) entry.
+ */
+function pathDirsOf(env: NodeJS.ProcessEnv, p: typeof path.win32, real: RealDir): string[] {
   const out: string[] = [];
+  const push = (n: string) => {
+    if (!out.some((x) => x.toLowerCase() === n.toLowerCase())) out.push(n);
+  };
   for (const d of (envOf(env, 'PATH') ?? '').split(p.delimiter)) {
     const t = d.trim().replace(/^"(.*)"$/, '$1');
     if (!t || !p.isAbsolute(t)) continue;
     const n = t.length > 3 ? t.replace(/[\\/]+$/, '') : t;
-    if (!out.some((x) => x.toLowerCase() === n.toLowerCase())) out.push(n);
+    push(n);
+    const r = real(n);
+    if (r && p.isAbsolute(r)) push(r.length > 3 ? r.replace(/^\\\\\?\\/, '').replace(/[\\/]+$/, '') : r);
   }
   return out;
 }
@@ -172,14 +192,14 @@ export interface ReadAllowRules {
 
 /** readAllowedFor's rules (w6599, r411 (a)): the PATH lookups on Windows only, where r411 measured them; the gh shim's session
  *  folder on every OS whose daemon folder is outside the work folder. */
-export function readAllowRules(platform: NodeJS.Platform, env: NodeJS.ProcessEnv, root: string, daemon?: DaemonFolder): ReadAllowRules {
+export function readAllowRules(platform: NodeJS.Platform, env: NodeJS.ProcessEnv, root: string, daemon?: DaemonFolder, real: RealDir = realDir): ReadAllowRules {
   const win = platform === 'win32';
   const p = win ? path.win32 : path.posix;
   const ghSessions = daemonEntries(daemon, root, p).length ? p.join(daemon!.dir, 'gh-app', 'sessions') : undefined;
   const g = ghSessions ? { ghSessions } : {};
   if (!win) return { win, pathDirs: [], execExts: [], ...g };
   const exts = (envOf(env, 'PATHEXT') || '.COM;.EXE;.BAT;.CMD').split(';').map((x) => x.trim().toLowerCase()).filter((x) => /^\.[a-z0-9]+$/.test(x));
-  return { win, pathDirs: pathDirsOf(env, p), execExts: [...new Set([...exts, '.lnk'])], ...g };
+  return { win, pathDirs: pathDirsOf(env, p, real), execExts: [...new Set([...exts, '.lnk'])], ...g };
 }
 
 /**
@@ -202,7 +222,9 @@ export function readAllowedFor(rules: ReadAllowRules, file: string, session: str
     }
   }
   if (rules.win && rules.pathDirs.length) {
-    const ext = path.win32.extname(f);
+    // a bare `<dir>\.exe` (git probes it, w7410) has no extension by extname: its whole name is the extension
+    const base = path.win32.basename(f);
+    const ext = base.startsWith('.') && rules.execExts.includes(base) ? base : path.win32.extname(f);
     if (!rules.execExts.includes(ext)) return false;
     const parent = path.win32.dirname(f);
     const self = f.slice(0, f.length - ext.length);
