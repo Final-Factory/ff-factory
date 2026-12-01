@@ -201,10 +201,15 @@ else its program, arguments and folder. One whose answer has not come 3 minutes 
 it has exited, so it is still there past its kill) lingers (w6807: it was 10 s, but on BEAST under load 52 probes took
 longer to exit after their kill, up to 81 s, and every one did exit), and the daemon log says `probe guard: <probe> (pid N), started ...,
 has not ended ... it lingers`. While one of a kind lingers, `FF_PROBE_GUARD` (in the daemon's environment) decides what a new
-one of that kind does: `warn` (the default now) starts it and says once per 10 minutes per kind that it would not be under
-enforce; `enforce` answers its caller at once with code -1 and why, lets one retry through every 15 minutes while fewer
-than 3 of it linger, and answers the caller of a probe that lingers as timed out; `off` tracks nothing. The daemon's start
-line `probe guard: <mode>` says which is in force.
+one of that kind does: `enforce` (the default since w6807) answers its caller at once with code -1 and why, lets one retry
+through every 15 minutes while fewer than 3 of it linger, and answers the caller of a probe that lingers as timed out; `warn`
+(the default from w6784 until w6807) starts it and says once per 10 minutes per kind that it would not be under enforce;
+`off` tracks nothing. The daemon's start line `probe guard: <mode>` says which is in force. Why enforce (w6807): with the
+3-minute bar, two days of warn-only on BEAST and LothDesktop (11-29 16:41Z to 12-01 12:07Z) logged lingering probes only in
+one machine-wide stall on BEAST (12-01 07:15Z to 07:41Z, 39 probes of every kind, each ended by itself within 10 minutes);
+every probe started in it also hung past its timeout, so enforce would have answered those callers the same timeout at once
+and held each kind at 3 lingering instead of up to 9. To go back to warn on one computer, set `FF_PROBE_GUARD=warn` in its
+daemon.json `"env"`.
 
 - **Auth.** A 256-bit token per machine; the portal keeps only its SHA-256 (state.json) and compares
   in constant time. `/machine` is on the public Funnel URL, so a bad token is logged and throttled.

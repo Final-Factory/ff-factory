@@ -9,9 +9,9 @@
  * When its callback has not come LINGER_MS after its timeout (execFile answers only once the program has really exited, so
  * no answer means it is still there past its kill), it lingers, and the guard says so once. While a probe of a kind
  * lingers, a new one of that kind:
- * - warn (stage 1, lothsahn's lockout rule: warn-only first): is started as before, and the guard says it would not be,
+ * - warn (stage 1, lothsahn's lockout rule: warn-only first; the default until w6807): is started as before, and the guard says it would not be,
  *   at most once per kind every WARN_EVERY_MS;
- * - enforce: is not started; the caller is answered at once with code -1 and why, and the guard says so the same way.
+ * - enforce (the default since w6807): is not started; the caller is answered at once with code -1 and why, and the guard says so the same way.
  *   One retry per kind every RETRY_EVERY_MS while fewer than MAX_LINGERING of it linger, so a probe whose cause cleared
  *   (WMI answering again) runs again by itself while a stuck one cannot pile up past MAX_LINGERING.
  * - off: nothing is tracked.
@@ -38,8 +38,14 @@ export const MAX_LINGERING = 3;
 
 const parseMode = (v: string | undefined): ProbeGuardMode | undefined => (v === 'off' || v === 'warn' || v === 'enforce' ? v : undefined);
 
-/** The default; FF_PROBE_GUARD (off, warn, enforce) overrides it. */
-export const PROBE_GUARD_DEFAULT: ProbeGuardMode = 'warn';
+/**
+ * The default; FF_PROBE_GUARD (off, warn, enforce) overrides it. w6807: enforce, after warn-only (w6784 stage 1) since
+ * 2026-11-28. With the 3-minute bar every warn line on BEAST and LothDesktop (11-29 16:41Z to 12-01 12:07Z) came from one
+ * machine-wide stall on BEAST (12-01 07:15Z to 07:41Z), where every probe started also hung past its timeout: refusing
+ * them answers their callers the same timeout at once, and holds each kind at MAX_LINGERING (9 Win32_Process
+ * PowerShells piled up there under warn).
+ */
+export const PROBE_GUARD_DEFAULT: ProbeGuardMode = 'enforce';
 
 let mode: ProbeGuardMode = parseMode(process.env.FF_PROBE_GUARD) ?? PROBE_GUARD_DEFAULT;
 let say: (line: string) => void = (l) => console.warn(l);
