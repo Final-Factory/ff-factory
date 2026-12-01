@@ -10,8 +10,9 @@ import { OWNER_ONLY_KEYS, SETTABLE_KEYS, normalizeSetting, setAppConfig } from '
 import { tailnetOnly } from './remoteChat.ts';
 import type { Config } from './config.ts';
 
-/** New-device approval for owner logins (w5524, docs/identity.md "Owner device approval"): off and advisory. Nothing in it
- * may refuse or hold an owner's login (lothsahn and Ben, w5524: advisory only while they travel; enforcement is a later change). */
+/** New-device approval for owner logins (w5524 advisory, w7465 enforce; docs/identity.md "Owner device approval"). Off and
+ * advisory never refuse or hold an owner's login; enforce holds a new browser outside the tailnet until another approved
+ * device approves it, never holds a tailnet login, and can be switched back without a browser (the recovery tests). */
 
 function dataDir(t: { after: (fn: () => void) => void }) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ffsb-owner-devices-'));
@@ -166,8 +167,8 @@ test('an owner is let in when the device check itself fails: the store, the log,
   assert.ok(warned.some((m) => /owner device check for "ben" .* failed; let in/.test(m)), 'the failure is logged');
 });
 
-test('a value the portal does not know (an "enforce" written into config.json by hand) is read as advisory and holds nobody', async (t) => {
-  const { a } = await setup(t, 'enforce' as OwnerDeviceApproval);
+test('a value the portal does not know (a "strict" written into config.json by hand) is read as advisory and holds nobody', async (t) => {
+  const { a } = await setup(t, 'strict' as OwnerDeviceApproval);
   const r = await a.login(req(viaFunnel()), 'ben', 'the owners password');
   assert.ok(r.ok);
   assert.deepEqual(a.deviceLogList().map((e) => e.outcome), ['would-need-approval']);
@@ -253,16 +254,203 @@ test('the device log keeps 180 days and drops repeats within 30 minutes', (t) =>
 test('ownerDeviceApproval is an owner-only setting with checked values, applied live', (t) => {
   assert.ok(SETTABLE_KEYS.includes('ownerDeviceApproval'));
   assert.ok(OWNER_ONLY_KEYS.has('ownerDeviceApproval'));
-  for (const v of ['off', 'advisory']) assert.equal(normalizeSetting('ownerDeviceApproval', v), v);
+  for (const v of ['off', 'advisory', 'enforce']) assert.equal(normalizeSetting('ownerDeviceApproval', v), v);
   assert.equal(normalizeSetting('ownerDeviceApproval', null), undefined);
   assert.throws(() => normalizeSetting('ownerDeviceApproval', 'on'), /ownerDeviceApproval is "advisory"/);
-  assert.throws(() => normalizeSetting('ownerDeviceApproval', 'enforce'), /does not exist yet/, 'enforcement is a later change');
+  assert.throws(() => normalizeSetting('ownerDeviceApproval', 'strict'), /"enforce"/);
   const file = path.join(dataDir(t), 'config.json');
   fs.writeFileSync(file, '{}\n');
   const cfg = {} as Config;
   setAppConfig(file, cfg, 'ownerDeviceApproval', 'off');
   assert.equal(cfg.ownerDeviceApproval, 'off');
   assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).ownerDeviceApproval, 'off');
+  setAppConfig(file, cfg, 'ownerDeviceApproval', 'enforce');
+  assert.equal(cfg.ownerDeviceApproval, 'enforce');
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).ownerDeviceApproval, 'enforce');
   setAppConfig(file, cfg, 'ownerDeviceApproval', null);
   assert.equal(cfg.ownerDeviceApproval, undefined, 'null puts back the default (advisory)');
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).ownerDeviceApproval, undefined);
 });
+
+// ---- enforce (w7465) ----
+
+test('enforce: a new browser through Funnel is held (202), no session, one notice; another owner approves it and it signs in', async (t) => {
+  const { a, told } = await setup(t, 'enforce');
+  const wrong = await a.login(req(viaFunnel()), 'ben', 'not the password!!');
+  assert.equal(wrong.ok, false);
+  assert.equal(wrong.ok === false && wrong.status, 401, 'a wrong password is refused as before, not held');
+  assert.deepEqual(a.deviceList(), []);
+  const r = await a.login(req(viaFunnel()), 'ben', 'the owners password');
+  assert.equal(r.ok, false);
+  if (r.ok) return;
+  assert.equal(r.status, 202);
+  assert.equal(r.pending, true);
+  assert.ok(r.deviceCookie?.startsWith(`${DEVICE_COOKIE}=`), 'the browser gets its device cookie to wait with');
+  assert.equal((r as { cookie?: string }).cookie, undefined, 'no session while held');
+  const dc = cookieOf(r.deviceCookie!);
+  const [d] = a.deviceList();
+  assert.equal(d.status, 'pending');
+  assert.equal(d.advisory, undefined, 'a real request, not an advisory one');
+  assert.equal(told.length, 1, 'the owners are told once');
+  assert.equal(told[0].id, d.id);
+  assert.deepEqual(a.deviceLogList().map((e) => [e.outcome, e.mode]), [['held', 'enforce']]);
+  // The page re-posts while it waits: still held, no second notice, one log line (repeats within 30 minutes are dropped).
+  const again = await a.login(req(viaFunnel(dc)), 'ben', 'the owners password');
+  assert.equal(again.ok === false && again.status, 202);
+  assert.equal(again.ok === false && again.deviceCookie, undefined, 'it already has one');
+  assert.equal(told.length, 1);
+  assert.equal(a.deviceLogList().length, 1);
+  // Loth, signed in over the tailnet, approves it; Ben's next try signs in.
+  const loth = await a.login(req(viaTailnet()), 'loth', 'the other owners pw');
+  assert.ok(loth.ok);
+  assert.equal(a.deviceDecisionRefusal(req(viaTailnet(both(loth.cookie, loth.deviceCookie)))), undefined, 'the tailnet may decide');
+  a.decideDevice(d.id, 'approve', 'loth');
+  const ok = await a.login(req(viaFunnel(dc)), 'ben', 'the owners password');
+  assert.ok(ok.ok, 'approved: let in');
+  assert.equal(a.user(req({ cookie: both(ok.cookie, dc) })), 'ben');
+  assert.equal(a.deviceLogList().length, 1, 'an approved browser is not logged');
+  // A member is not touched by the owners' setting (deviceApproval stays off here).
+  assert.ok((await a.login(req(viaFunnel()), 'cassidy', 'cassidys own password')).ok);
+});
+
+test('enforce: a denied browser is refused (403) and logged as refused', async (t) => {
+  const { a } = await setup(t, 'enforce');
+  const r = await a.login(req(viaFunnel()), 'ben', 'the owners password');
+  assert.equal(r.ok === false && r.status, 202);
+  const dc = cookieOf((r as { deviceCookie: string }).deviceCookie);
+  const [d] = a.deviceList();
+  a.decideDevice(d.id, 'deny', 'loth');
+  const back = await a.login(req(viaFunnel(dc)), 'ben', 'the owners password');
+  assert.equal(back.ok, false);
+  assert.equal(back.ok === false && back.status, 403);
+  assert.match(back.ok === false ? back.error : '', /refused this device/);
+  assert.deepEqual(a.deviceLogList().map((e) => e.outcome), ['refused', 'held']);
+});
+
+test('enforce: tailnet bypass: never held, a denied browser over the tailnet is approved, Funnel’s header is not the tailnet', async (t) => {
+  const { a, told } = await setup(t, 'enforce');
+  const r = await a.login(req(viaTailnet()), 'ben', 'the owners password');
+  assert.ok(r.ok, 'a tailnet login is never held');
+  assert.equal(a.deviceList()[0].status, 'approved');
+  assert.ok((await a.login(req({ ip: '100.90.1.2' }), 'loth', 'the other owners pw')).ok, 'a direct tailnet address');
+  assert.ok((await a.login(req({ ip: '127.0.0.1' }), 'loth', 'the other owners pw')).ok, 'this machine');
+  // The browser approved over the tailnet then comes through Funnel: let in.
+  assert.ok((await a.login(req(viaFunnel(cookieOf(r.deviceCookie!))), 'ben', 'the owners password')).ok);
+  assert.deepEqual(a.deviceLogList(), []);
+  assert.equal(told.length, 0);
+  // A tailnet-looking forwarded address with Funnel's header is not the tailnet: held.
+  const spoof = await a.login(req({ ip: '127.0.0.1', headers: { 'x-forwarded-for': '100.101.102.103', 'tailscale-funnel-request': '?1' } }), 'loth', 'the other owners pw');
+  assert.equal(spoof.ok === false && spoof.status, 202);
+  // That browser denied, then signed in over the tailnet: let in, and approved by it.
+  const sc = cookieOf((spoof as { deviceCookie: string }).deviceCookie);
+  const [s] = a.deviceList().filter((x) => x.status === 'pending');
+  a.decideDevice(s.id, 'deny', 'ben');
+  assert.equal((await a.login(req(viaFunnel(sc)), 'loth', 'the other owners pw')).ok === false, true, 'denied through Funnel');
+  assert.ok((await a.login(req(viaTailnet(sc)), 'loth', 'the other owners pw')).ok, 'let in over the tailnet');
+  assert.equal(a.deviceList().find((x) => x.id === s.id)?.status, 'approved');
+  assert.ok((await a.login(req(viaFunnel(sc)), 'loth', 'the other owners pw')).ok, 'and through Funnel after');
+});
+
+test('enforce: revoking an approved browser ends its sessions and its next login through Funnel is held', async (t) => {
+  const { a, told } = await setup(t, 'enforce');
+  const first = await a.login(req(viaTailnet()), 'ben', 'the owners password');
+  assert.ok(first.ok);
+  const dc = cookieOf(first.deviceCookie!);
+  const away = await a.login(req(viaFunnel(dc)), 'ben', 'the owners password');
+  assert.ok(away.ok);
+  const browser = req({ cookie: both(away.cookie, dc) });
+  const [d] = a.deviceList();
+  a.decideDevice(d.id, 'revoke', 'loth');
+  assert.equal(a.user(browser), undefined, 'its session ended');
+  const next = await a.login(req(viaFunnel(dc)), 'ben', 'the owners password');
+  assert.equal(next.ok === false && next.status, 202, 'held again');
+  assert.equal(told.length, 1, 'the owners are told about it again');
+  assert.deepEqual(a.deviceLogList().map((e) => e.outcome), ['held']);
+});
+
+test('enforce: only a browser already approved, or the tailnet, may approve; a browser let in during advisory cannot approve itself', async (t) => {
+  const { a, cfg } = await setup(t, 'advisory');
+  const r = await a.login(req(viaFunnel()), 'ben', 'the owners password');
+  assert.ok(r.ok, 'let in under advisory');
+  const browser = req(viaFunnel(both(r.cookie, r.deviceCookie)));
+  assert.equal(a.user(browser), 'ben', 'its session survives the switch');
+  assert.equal(a.deviceDecisionRefusal(browser), undefined, 'advisory: any owner session decides, as before');
+  cfg.mode = 'enforce';
+  assert.match(a.deviceDecisionRefusal(browser) ?? '', /already approved, or over the tailnet/);
+  const t2 = await a.login(req(viaTailnet()), 'loth', 'the other owners pw');
+  assert.ok(t2.ok);
+  const lothAway = req(viaFunnel(both(t2.cookie, t2.deviceCookie)));
+  assert.equal(a.deviceDecisionRefusal(lothAway), undefined, 'an approved browser through Funnel decides');
+  // A broken store refuses the decision rather than allowing it.
+  const warn = console.warn;
+  t.after(() => { console.warn = warn; });
+  console.warn = () => {};
+  a.devices.find = () => { throw new Error('injected'); };
+  assert.ok(a.deviceDecisionRefusal(lothAway));
+});
+
+test('enforce fails closed off the tailnet and open over it: a broken check refuses (503) through Funnel, lets in over the tailnet', async (t) => {
+  const boom = () => { throw new Error('injected'); };
+  const warn = console.warn;
+  t.after(() => { console.warn = warn; });
+  const warned: string[] = [];
+  console.warn = (m: string) => { warned.push(String(m)); };
+  for (const [what, breakIt] of [
+    ['find', (a: Auth) => { a.devices.find = boom; }],
+    ['upsert', (a: Auth) => { a.devices.upsert = boom; }],
+    ['the log', (a: Auth) => { a.deviceLog.add = boom; }],
+  ] as const) {
+    const { a } = await setup(t, 'enforce');
+    breakIt(a);
+    const r = await a.login(req(viaFunnel()), 'ben', 'the owners password');
+    assert.equal(r.ok === false && r.status, 503, `refused with ${what} failing`);
+    assert.match(r.ok === false ? r.error : '', /over the tailnet/);
+    if (what !== 'the log') assert.ok((await a.login(req(viaTailnet()), 'ben', 'the owners password')).ok, `tailnet let in with ${what} failing`);
+  }
+  assert.ok(warned.some((m) => /failed; refused \(ownerDeviceApproval enforce\)/.test(m)));
+  // A notice that fails still leaves the login held, never an error.
+  const n = await setup(t, 'enforce');
+  n.a.onDevicePending = boom;
+  const held = await n.a.login(req(viaFunnel()), 'ben', 'the owners password');
+  assert.equal(held.ok === false && held.status, 202);
+  // A tailnet test that throws is read as not the tailnet: held, not let in.
+  const s = new Auth(dataDir(t), { trustProxy: true, ownerDeviceApproval: () => 'enforce', onTailnet: boom });
+  await s.setUser('ben', 'the owners password', { role: 'owner' });
+  const h = await s.login(req(viaFunnel()), 'ben', 'the owners password');
+  assert.equal(h.ok === false && h.status, 202);
+});
+
+test('recovery without a browser: set_app_config back to advisory, or config.json and a restart, lets a held owner in', async (t) => {
+  const dir = dataDir(t);
+  const file = path.join(dir, 'config.json');
+  fs.writeFileSync(file, '{}\n');
+  const cfg = {} as Config;
+  setAppConfig(file, cfg, 'ownerDeviceApproval', 'enforce');
+  // The portal reads cfg.ownerDeviceApproval live (index.ts), so set_app_config takes effect at once.
+  const auth = new Auth(dir, { trustProxy: true, ownerDeviceApproval: () => cfg.ownerDeviceApproval ?? OWNER_DEVICE_APPROVAL_DEFAULT, onTailnet: (r) => tailnetOnly(r) === undefined });
+  await auth.setUser('ben', 'the owners password', { role: 'owner' });
+  const key = auth.createApiKey('recovery-test', 'ben');
+  const held = await auth.login(req(viaFunnel()), 'ben', 'the owners password');
+  assert.equal(held.ok === false && held.status, 202, 'held under enforce');
+  // An owner's API key (/mcp set_app_config, the ops worker) does not pass through the device gate.
+  const viaKey = auth.bearer(req({ headers: { authorization: `Bearer ${key}` } }));
+  assert.ok(viaKey.ok && viaKey.user === 'ben', 'the key works while the browser is held');
+  setAppConfig(file, cfg, 'ownerDeviceApproval', 'advisory');
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).ownerDeviceApproval, 'advisory');
+  const dc = cookieOf((held as { deviceCookie: string }).deviceCookie);
+  assert.ok((await auth.login(req(viaFunnel(dc)), 'ben', 'the owners password')).ok, 'advisory again: let in at once');
+  // The other route: config.json edited by hand on the VM, then `sudo fffctl restart` (a new process reads the file).
+  fs.writeFileSync(file, JSON.stringify({ ownerDeviceApproval: 'enforce' }));
+  const restart = () => {
+    const read = JSON.parse(fs.readFileSync(file, 'utf8')) as Partial<Config>;
+    return new Auth(dir, { trustProxy: true, ownerDeviceApproval: () => read.ownerDeviceApproval ?? OWNER_DEVICE_APPROVAL_DEFAULT, onTailnet: (r) => tailnetOnly(r) === undefined });
+  };
+  const fresh = await restart().login(req(viaFunnel()), 'ben', 'the owners password');
+  assert.equal(fresh.ok === false && fresh.status, 202, 'enforce after the restart');
+  fs.writeFileSync(file, JSON.stringify({ ownerDeviceApproval: 'advisory' }));
+  assert.ok((await restart().login(req(viaFunnel(dc)), 'ben', 'the owners password')).ok, 'advisory after the next restart');
+  // Deleting the key from config.json puts back the default, advisory.
+  fs.writeFileSync(file, '{}');
+  assert.ok((await restart().login(req(viaFunnel()), 'ben', 'the owners password')).ok, 'the default after a restart');
+});
+
