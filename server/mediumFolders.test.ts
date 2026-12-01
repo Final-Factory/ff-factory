@@ -50,15 +50,24 @@ test('w5862: with the switch on, Medium agents get a temp root and a cargo home 
   for (const list of [MEDIUM_CHILDREN, [...LOCKED_CHILDREN], READ_ONLY_IN_ROOT.subpaths]) assert.ok(list.includes('tmp-medium'), String(list));
 });
 
-test('w5862: today the exposure is only logged (warn-only first): one WARNING names both folders, nothing moves', (t) => {
+test('w5869: "warn" (the off switch) only logs the exposure: one WARNING names both folders, nothing moves', (t) => {
   const root = install(t);
-  for (const mode of [undefined, 'warn']) {
+  for (const mode of ['warn']) {
     const m = planMediumFolders({ root, fenced: true, mode, tempRoot: path.join(root, 'tmp'), cargoHome: path.join(root, 'cache', 'cargo'), mkdir: () => assert.fail('nothing is made') });
     assert.equal(m.tempRoot, undefined);
     assert.equal(m.cargoHome, undefined);
     assert.equal(m.lines.length, 1);
     assert.match(m.lines[0], /^WARNING medium agent folders: .*TMP\/TEMP root .*tmp and CARGO_HOME .*cargo are in folders workers write; .*"mediumAgentFolders": "on"/);
   }
+});
+
+test('w5869: absent is "on" (the default): Medium agents get tmp-medium and cache-medium/cargo, with no WARNING', (t) => {
+  const root = install(t);
+  const tempRoot = path.join(root, 'tmp');
+  const m = planMediumFolders({ root, fenced: true, tempRoot, cargoHome: path.join(root, 'cache', 'cargo'), extra: [tempRoot, path.join(root, 'sandboxes')] });
+  assert.equal(m.tempRoot, path.join(root, 'tmp-medium'));
+  assert.equal(m.cargoHome, path.join(root, 'cache-medium', 'cargo'));
+  assert.ok(m.lines.length === 2 && m.lines.every((l) => !l.startsWith('WARNING')), m.lines.join('\n'));
 });
 
 test('w5862: no fence, no root, or folders no worker writes: nothing is said or moved', (t) => {
@@ -108,7 +117,7 @@ test('w5869 (F3): a folder a fence opens whole (workerIntegrityAllow, writeLockE
   assert.ok(workerWritable(path.join(root, 'transcripts', 'x'), root, [], [path.join(root, 'transcripts')]), 'a root child');
   assert.ok(!workerWritable(path.join(root, 'cache-medium', 'cargo'), root, [], [path.join(root, 'transcripts')]));
   // A CARGO_HOME there is exposed (warned, then moved); a target there is refused with a WARNING.
-  const warn = planMediumFolders({ root, fenced: true, tempRoot: path.join(os.tmpdir(), 'not-the-root'), cargoHome: path.join(allow, 'cargo'), opened: [allow] });
+  const warn = planMediumFolders({ root, fenced: true, mode: 'warn', tempRoot: path.join(os.tmpdir(), 'not-the-root'), cargoHome: path.join(allow, 'cargo'), opened: [allow] });
   assert.match(warn.lines[0] ?? '', /^WARNING .*CARGO_HOME .*medium-folders-allowed/);
   const blocked = planMediumFolders({ root, fenced: true, mode: 'on', tempRoot: path.join(root, 'tmp'), opened: [path.join(root, 'tmp-medium')], mkdir: () => assert.fail('nothing is made') });
   assert.equal(blocked.tempRoot, undefined);
@@ -128,8 +137,8 @@ const PROBES: Probes = {
 };
 type Inside = { agentTempEnv(id: string, sandbox: boolean): Record<string, string>; sessionTemp(id: string): string; sessionTemps(id: string): string[] };
 
-for (const mode of ['on', 'warn'] as const) {
-  test(`w5862: a launch's env with mediumAgentFolders "${mode}": Medium ${mode === 'on' ? 'moves' : 'stays'}, a sandbox agent keeps the workers' folders`, (t) => {
+for (const mode of ['on', undefined, 'warn'] as const) {
+  test(`w5862: a launch's env with mediumAgentFolders ${mode ? `"${mode}"` : 'unset (w5869: the default is on)'}: Medium ${mode !== 'warn' ? 'moves' : 'stays'}, a sandbox agent keeps the workers' folders`, (t) => {
     const root = install(t);
     const tempDir = path.join(root, 'tmp');
     const workerCargo = path.join(root, 'cache', 'cargo');
@@ -138,7 +147,7 @@ for (const mode of ['on', 'warn'] as const) {
     t.after(() => (was === undefined ? delete process.env.CARGO_HOME : (process.env.CARGO_HOME = was)));
     // Every OS's fence key, so the test means the same on the Windows, Linux and macOS runners.
     const d = new Daemon(
-      { portalUrl: 'http://127.0.0.1:1', id: 'mx', token: 't', repoPath: path.join(root, 'repo'), appDir: path.join(root, 'daemon'), root, tempDir, maxEventsFile: null, workerIntegrity: 'low', writeLock: true, workerFence: 'seatbelt', mediumAgentFolders: mode },
+      { portalUrl: 'http://127.0.0.1:1', id: 'mx', token: 't', repoPath: path.join(root, 'repo'), appDir: path.join(root, 'daemon'), root, tempDir, maxEventsFile: null, workerIntegrity: 'low', writeLock: true, workerFence: 'seatbelt', ...(mode ? { mediumAgentFolders: mode } : {}) },
       () => {
         throw new Error('no sessions here');
       },
@@ -150,7 +159,7 @@ for (const mode of ['on', 'warn'] as const) {
     const sandbox = i.agentTempEnv('sb-1', true);
     assert.equal(sandbox.TMP, sessionTempDir(tempDir, 'sb-1'));
     assert.equal(sandbox.CARGO_HOME, undefined, 'a sandbox agent inherits the workers\' cargo home');
-    if (mode === 'on') {
+    if (mode !== 'warn') {
       for (const k of ['TMP', 'TEMP', 'TMPDIR']) assert.equal(medium[k], sessionTempDir(mediumTempRoot(root), 'med-1'), k);
       assert.equal(medium.CARGO_HOME, mediumCargoHomeDir(root));
       for (const p of [medium.TMP, medium.CARGO_HOME]) assert.ok(!workerWritable(p, root, [tempDir]), p);
@@ -182,7 +191,7 @@ for (const mode of ['on', 'warn'] as const) {
 }
 
 // w5946 F5: ffu-slot refuses a Medium agent ("on") only once its own temp folder (mediumAgentFolders) is outside the workers' too.
-for (const [mode, folders, said] of [['on', undefined, 'warn'], ['on', 'on', 'on'], ['warn', 'on', 'warn']] as const) {
+for (const [mode, folders, said] of [['on', 'warn', 'warn'], ['on', undefined, 'on'], ['on', 'on', 'on'], ['warn', 'on', 'warn']] as const) {
   test(`w5870: a launch's env with mediumAgentCaches "${mode}" and mediumAgentFolders ${folders ?? 'unset'}: Medium agents ${mode === 'on' ? 'get cache-medium' : 'keep the workers\' caches'} and ffu-slot says "${said}", a sandbox agent gets neither`, (t) => {
     const root = install(t);
     const tempDir = path.join(root, 'tmp');

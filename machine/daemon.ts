@@ -249,8 +249,8 @@ export interface DaemonConfig {
   workerIntegrity?: 'low';
   /**
    * w5862: Medium agents' (any launch that is not a sandbox's) own temp root and cargo home, out of the folders workers
-   * write (machine/mediumFolders.ts). Absent or "warn": only a WARNING at start names the exposed folders; "on": Medium
-   * agents get <root>/tmp-medium and <root>/cache-medium/cargo, keeping today's folders with a WARNING when they cannot.
+   * write (machine/mediumFolders.ts). "warn" (the off switch): only a WARNING at start names the exposed folders; absent or
+   * "on" (the default since w5869): Medium agents get <root>/tmp-medium and <root>/cache-medium/cargo, keeping today's folders with a WARNING when they cannot.
    */
   mediumAgentFolders?: MediumFoldersMode;
   /**
