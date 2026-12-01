@@ -748,7 +748,10 @@ reinstalling beast and m5 on 2026-10-07, f3f19c0 → 9ea8476):
   terminal says its command, `worker.ts read-log-helper --root <root>`, instead. The person also gives `/usr/bin/eslogger`
   Full Disk Access once.
 - **On a Mac, the PATH keeps its order.** The new LaunchAgent plist keeps the old plist's PATH entries first, in their
-  order, and adds only folders that are new. m5's `~/.unity/bin` had moved to the end. On Windows the task carries no
+  order, and adds only folders that are new, with one exception: the pinned git-lfs folder (`<root>/daemon/git-lfs-<version>`,
+  w6924) always goes first once it is placed, so it wins over the computer's own (Homebrew's in `/opt/homebrew/bin`). An
+  install whose git-lfs download failed wrote a PATH without it; the next update that places it puts it in front of the
+  old entries, which keep their order behind it (w7325). A Linux unit's PATH follows the same rule. m5's `~/.unity/bin` had moved to the end. On Windows the task carries no
   environment of its own (its XML has a user and an action only), so there is nothing there to keep. The task's user
   stays.
 - **It checks every prerequisite before it touches anything** (w629). git, git-lfs, node, Claude Code, the portal,
