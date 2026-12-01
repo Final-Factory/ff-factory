@@ -7,7 +7,8 @@
     launch with no commit identity keeps its HOME.
   - `path`: the profile's PATH entries go last.
 
-  Set it with `machine_update worker_isolation`, `install.ps1 -WorkerIsolation` or `install.sh --worker-isolation`.
+  Values: `off`, `configs`, `home`, `path`, `configs+path`, `home+path`. Set it with `machine_update worker_isolation`,
+  `install.ps1 -WorkerIsolation` or `install.sh --worker-isolation`.
 
   The Grep and Glob tools now refuse searches into any home folder's AppData, Library, .config, .local and .cache. The
   game's data, its crash reports, a Steam install's games and Unity's logs stay searchable.
@@ -16,3 +17,6 @@
 
   Docs: worker-fence.md ("A worker's own home and configs"). Tests: `workerIsolation.test.ts`,
   `wholeDiskSearch.test.ts`, `w7019RunnerMove.test.ts`.
+
+  The root lockfile moves cross-spawn (under the MCP SDK) from 7.0.6 to 7.1.2 for the advisory GHSA-ghv9-86vm-4v8m,
+  which the CI audit gate began to fail on.

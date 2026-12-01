@@ -1178,8 +1178,8 @@ should eventually be on for all workers"): the rollout ends with `on` for every 
 
 r411 (the LothDesktop read-log tally for w6599) found sandbox workers reading the person's profile on every command:
 `.netrc`/`_netrc` on each https fetch, `.npmrc`, `.gitconfig`, gh's config, the user Temp folder, PATH probes of the
-profile's folders. `daemon.json` `workerIsolation` moves those into the worker root, per sandbox. It is a comma list of
-parts, each its own switch (server/workerIsolation.ts):
+profile's folders. `daemon.json` `workerIsolation` moves those into the worker root, per sandbox. Its value names
+parts joined by `+`, each its own switch (server/workerIsolation.ts):
 
 - **configs.** The agent host makes `<root>/home/workers/<sandbox>/` before the agent starts (outside every fence). It makes
   each folder one level at a time and looks at each part first: a link or a file where a folder goes stops it before
@@ -1219,9 +1219,10 @@ Windows, and `~/Library`, `~/.config`, `~/.local` and `~/.cache` of any user on 
 player's logs and crash reports (`AppData\Local\Temp\Never Games`), a Steam install's `steamapps` on macOS and Linux,
 the worker root, the sandbox and the temp folder stay searchable.
 
-- **The switch.** `daemon.json` `workerIsolation`: `off` (the default), or for example `configs`, `configs,home` or
-  `configs,home,path`. Set it with `ops_worker machine_update worker_isolation`, `install.ps1 -Update -WorkerIsolation
-  configs,home` (a PowerShell list, unquoted) or `install.sh --worker-isolation configs,home`. The daemon passes it to its agent hosts at start
+- **The switch.** `daemon.json` `workerIsolation`: `off` (the default), `configs`, `home`, `path`, `configs+path`
+  or `home+path` (`home` carries configs). One word each, so the installers and the ssh route carry it unquoted, as they
+  carry every other switch. Set it with `ops_worker machine_update worker_isolation`, `install.ps1 -Update
+  -WorkerIsolation home` or `install.sh --worker-isolation home`. The daemon passes it to its agent hosts at start
   (FF_WORKER_ISOLATION), and new launches read it; running agents keep theirs.
 - **Rollout.** LothDesktop first: configs, then home, then path, each checked with a real worker session (Claude auth,
   gh, git push, npm, python) and a read-log tally. Then every other machine.

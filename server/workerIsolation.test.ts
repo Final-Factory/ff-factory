@@ -10,13 +10,14 @@ import { ensureWorkerHome, gitconfigText, isolationEnv, isolationParts, isolatio
 
 test('the setting: off, or the parts in a fixed order; anything else is not a setting', () => {
   assert.equal(isolationSetting('off'), 'off');
-  assert.equal(isolationSetting('path,configs'), 'configs,path');
-  assert.equal(isolationSetting(' home , configs '), 'configs,home');
+  assert.equal(isolationSetting('path,configs'), 'configs+path');
+  assert.equal(isolationSetting(' home + configs '), 'home', 'home carries configs');
+  assert.equal(isolationSetting('configs+home+path'), 'home+path');
   assert.equal(isolationSetting('configs,configs'), 'configs');
   assert.equal(isolationSetting('configs,homes'), undefined);
   assert.equal(isolationSetting(''), undefined);
   assert.equal(isolationSetting(undefined), undefined);
-  assert.deepEqual([...isolationParts('home,path')].sort(), ['home', 'path']);
+  assert.deepEqual([...isolationParts('home+path')].sort(), ['home', 'path']);
   assert.equal(isolationParts('off').size, 0);
   assert.equal(isolationParts('bogus').size, 0);
   assert.equal(isolationParts(undefined).size, 0);

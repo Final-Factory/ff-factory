@@ -11,7 +11,7 @@
 //   r411: 1,812 reads); VSCMD_SKIP_SENDTELEMETRY=1 on Windows (vctip, MSVC's telemetry, which reads the profile's
 //   certificate store).
 // - home: HOME (and USERPROFILE, HOMEDRIVE, HOMEPATH on Windows) its own folder, <root>/home/workers/<sandbox>, so curl, git
-//   and git-lfs stop looking up .netrc/_netrc, Claude Code's homedir()/.claude reads go there, and PowerShell's profile and
+//   and git-lfs stop looking up .netrc/_netrc, Claude Code's reads of the home folder's .claude go there, and PowerShell's profile and
 //   Documents modules are the empty ones there (the effect of -NoProfile for every PowerShell a worker starts). It writes the
 //   gitconfig too (a new HOME has no ~/.gitconfig with the LFS filters). Tool folders that default under HOME and exist in
 //   the person's home (rustup's, pyenv's, nvm's, uv's pythons) stay where they are, named outright, so a toolchain still runs.
@@ -34,23 +34,32 @@ export type IsolationPart = (typeof ISOLATION_PARTS)[number];
 export const WORKER_HOMES_CHILD = 'workers';
 
 /**
- * daemon.json `workerIsolation` in its one written form: "off", or its parts comma-separated in a fixed order
- * ("configs,home,path"); undefined for anything else (a typo is refused by the installer and machine_update, and read as off).
+ * Every value the switch takes, in its written form: one word each, so the installers, machine_update's enum and the ssh
+ * route (unquoted) carry it as they carry every other switch (w7007's test). `home` carries configs, so "configs+home" is
+ * written "home".
  */
-export function isolationSetting(v: unknown): string | undefined {
+export const ISOLATION_VALUES = ['off', 'configs', 'home', 'path', 'configs+path', 'home+path'] as const;
+export type IsolationValue = (typeof ISOLATION_VALUES)[number];
+
+/**
+ * daemon.json `workerIsolation` in its one written form (one of ISOLATION_VALUES): its parts joined by "+" in a fixed order,
+ * configs left out when home is there. A "," or a space between parts is read too. Undefined for anything else (a typo is
+ * refused by the installer and machine_update, and read as off).
+ */
+export function isolationSetting(v: unknown): IsolationValue | undefined {
   if (v === undefined || v === null) return undefined;
   if (typeof v !== 'string') return undefined;
-  const words = v.split(/[\s,]+/).map((w) => w.trim().toLowerCase()).filter(Boolean);
+  const words = v.split(/[\s,+]+/).map((w) => w.trim().toLowerCase()).filter(Boolean);
   if (words.length === 0) return undefined;
   if (words.length === 1 && words[0] === 'off') return 'off';
   if (words.some((w) => !(ISOLATION_PARTS as readonly string[]).includes(w))) return undefined;
-  return ISOLATION_PARTS.filter((p) => words.includes(p)).join(',');
+  return ISOLATION_PARTS.filter((p) => words.includes(p) && !(p === 'configs' && words.includes('home'))).join('+') as IsolationValue;
 }
 
 /** The parts a setting turns on: none for off, unset or a value that is not a setting. */
 export function isolationParts(v: unknown): Set<IsolationPart> {
   const s = isolationSetting(v);
-  return new Set(s && s !== 'off' ? (s.split(',') as IsolationPart[]) : []);
+  return new Set(s && s !== 'off' ? (s.split('+') as IsolationPart[]) : []);
 }
 
 /** A sandbox id that can name a folder of its own (no separator, no dot-dot, no device name). */
@@ -212,7 +221,7 @@ export interface IsolationInput {
   home?: WorkerHome;
   /** Whether the gitconfig carries a commit identity: without one GIT_CONFIG_GLOBAL is left unset and HOME stays (git keeps the person's). */
   identity: boolean;
-  /** The person's home (os.homedir() of the host, which runs as them). */
+  /** The person's home (the host's own home folder: it runs as them). */
   personHome: string;
   platform?: NodeJS.Platform;
   exists?: (p: string) => boolean;

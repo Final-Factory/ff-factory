@@ -167,7 +167,7 @@ export interface LinkUpdateFlags {
   runnerEnvHeal?: 'off' | 'warn' | 'enforce';
   /** w6378: daemon.json `liveRunGuard`, off or warn (the default): whether a sandbox trim, release or delete logs a WARNING when a run of its worker still lives; any OS; unset: carried. A daemon that predates it ignores it. */
   liveRunGuard?: 'off' | 'warn';
-  /** w7343: daemon.json `workerIsolation`: off, or a comma list of configs, home and path (server/workerIsolation.ts); any OS; unset: carried. A daemon that predates it ignores it. */
+  /** w7343: daemon.json `workerIsolation`: off, configs, home, path, configs+path or home+path (server/workerIsolation.ts); any OS; unset: carried. A daemon that predates it ignores it. */
   workerIsolation?: string;
   /** w6599: daemon.json `readLog`, off or warn (the default): the worker read log, which records what workers open outside the work folder and refuses nothing; Windows only; unset: carried. A daemon that predates it ignores it. */
   readLog?: 'off' | 'warn';

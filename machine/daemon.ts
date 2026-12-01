@@ -77,7 +77,7 @@ import { readStatusFilesAsync, type StatusFile } from '../server/unityMcp.ts';
 import { addSecretEnv, addSecretValues, redactSecrets, redactValue, skippedSecrets } from '../server/secrets.ts';
 import { CliScrubber, type CliScrubReport } from '../server/cliScrub.ts';
 import { cliProjectsDir } from '../server/cliTranscript.ts';
-import { ISOLATION_PARTS, ISOLATION_VAR, isolationSetting } from '../server/workerIsolation.ts';
+import { ISOLATION_VALUES, ISOLATION_VAR, isolationSetting } from '../server/workerIsolation.ts';
 import { fencedLoginFiles, legacyProjectsDirs, loginClaudeEnv, moveClaudeHome, slotHomeMode, startSlotHomes, workerClaudeDir } from '../server/claudeHome.ts';
 import { FileTail, defaultEventsFile } from '../server/maxEvents.ts';
 import { OutsideWatch, outsideWatchFile, readOutsideWatch } from './outsideWatch.ts';
@@ -503,7 +503,7 @@ export interface DaemonConfig {
   liveRunGuard?: 'off' | 'warn';
   /**
    * w7343: a sandbox worker's own home and configs instead of the person's profile (server/workerIsolation.ts): "off" or
-   * unset changes nothing; else its parts comma-separated, each its own switch: "configs" (its own gitconfig, gh and npm
+   * unset changes nothing; else its parts joined by "+" (ISOLATION_VALUES), each its own switch: "configs" (its own gitconfig, gh and npm
    * folders, temp and MSVC telemetry), "home" (HOME and USERPROFILE its own folder; carries configs) and "path" (the
    * profile's PATH entries last). Read at the daemon's start; set remotely by `ops_worker machine_update worker_isolation`.
    */
@@ -5007,7 +5007,7 @@ export class Daemon {
     const setting = isolationSetting(asked);
     if (setting && setting !== 'off' && this.cfg.root) process.env[ISOLATION_VAR] = setting;
     else delete process.env[ISOLATION_VAR];
-    if (asked !== undefined && setting === undefined) log(`WARNING worker isolation: daemon.json workerIsolation ${JSON.stringify(asked)} is not off or a list of ${ISOLATION_PARTS.join(', ')}: off (w7343)`);
+    if (asked !== undefined && setting === undefined) log(`WARNING worker isolation: daemon.json workerIsolation ${JSON.stringify(asked)} is not one of ${ISOLATION_VALUES.join(', ')}: off (w7343)`);
     else if (setting && setting !== 'off') log(this.cfg.root ? `worker isolation: ${setting}: each sandbox agent's own home and configs in ${path.join(this.cfg.root, 'home', 'workers')} (w7343)` : `worker isolation: ${setting} asked, but no worker root: off (w7343)`);
   }
   private startSlotFence(): void {

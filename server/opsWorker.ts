@@ -1,4 +1,4 @@
-import { isolationSetting } from './workerIsolation.ts';
+import { ISOLATION_VALUES } from './workerIsolation.ts';
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
@@ -878,7 +878,6 @@ export function workerUpdateFlags(
           runnerEnvHeal && `-RunnerEnvHeal ${runnerEnvHeal}`,
           machineConfigWriters && `-MachineConfigWriters ${machineConfigWriters}`,
           updateLock && `-UpdateLock ${updateLock}`,
-          // a PowerShell list (install.ps1 [string[]]): no quotes, which the ssh route's single quotes would break
           workerIsolation && `-WorkerIsolation ${workerIsolation}`,
         ]
       : [nums.maxSandboxes !== undefined && `--max-sandboxes ${nums.maxSandboxes}`, nums.maxAgentsPerSandbox !== undefined && `--max-agents-per-sandbox ${nums.maxAgentsPerSandbox}`, nums.maxUnity !== undefined && `--max-unity ${nums.maxUnity}`, workerFence && `--worker-fence ${workerFence}`, workerCaps && `--worker-caps ${workerCaps}`, transcriptLock && `--transcript-lock ${transcriptLock}`, storeLock && `--store-lock ${storeLock}`, editorTmpdir && `--editor-tmpdir ${editorTmpdir}`, pathFence && `--path-fence ${pathFence}`, mediumAgentFolders && `--medium-agent-folders ${mediumAgentFolders}`, daemonTmpdir && `--daemon-tmpdir ${daemonTmpdir}`, sharedLock && `--shared-lock ${sharedLock}`, hostRestage && `--host-restage ${hostRestage}`, longRuns && `--long-runs ${longRuns}`, liveRunGuard && `--live-run-guard ${liveRunGuard}`, editorGitPackages && `--editor-git-packages ${editorGitPackages}`, readLog && `--read-log ${readLog}`, slotFence && `--slot-fence ${slotFence}`, helperHeal && `--helper-heal ${helperHeal}`, machineConfig && `--machine-config ${machineConfig}`, slotClaudeHome && `--slot-claude-home ${slotClaudeHome}`, runnerEnvHeal && `--runner-env-heal ${runnerEnvHeal}`, machineConfigWriters && `--machine-config-writers ${machineConfigWriters}`, updateLock && `--update-lock ${updateLock}`, workerIsolation && `--worker-isolation ${workerIsolation}`]
@@ -1213,8 +1212,8 @@ export class OpsWorker {
     if (o.longRuns !== undefined && o.longRuns !== 'off' && o.longRuns !== 'warn' && o.longRuns !== 'on') throw new Error('long_runs: off, warn or on');
     // w7013: the runner environment heal (machine/runnerHeal.ts; daemon.json `runnerEnvHeal`), every OS.
     if (o.runnerEnvHeal !== undefined && o.runnerEnvHeal !== 'off' && o.runnerEnvHeal !== 'warn' && o.runnerEnvHeal !== 'enforce') throw new Error('runner_env_heal: off, warn or enforce');
-    // w7343: worker isolation (daemon.json `workerIsolation`), every OS: off or a comma list of configs, home and path.
-    if (o.workerIsolation !== undefined && (!isolationSetting(o.workerIsolation) || !/^[a-z]+(?:,[a-z]+)*$/.test(o.workerIsolation))) throw new Error('worker_isolation: off, or a comma list of configs, home and path');
+    // w7343: worker isolation (daemon.json `workerIsolation`), every OS: one of ISOLATION_VALUES.
+    if (o.workerIsolation !== undefined && !(ISOLATION_VALUES as readonly string[]).includes(o.workerIsolation)) throw new Error('worker_isolation: off, configs, home, path, configs+path or home+path');
     // w6378: the live-run guard of a sandbox trim, release or delete (daemon.json `liveRunGuard`), every OS.
     if (o.liveRunGuard !== undefined && o.liveRunGuard !== 'off' && o.liveRunGuard !== 'warn') throw new Error('live_run_guard: off or warn');
     // w6599, w7024, w7025: the worker read log (daemon.json `readLog`): Windows (ETW), macOS (the root helper's Endpoint Security), Linux (the root unit's fanotify).

@@ -1433,9 +1433,9 @@ test('w6913 (sixth review): only the node and ffu-server groups show the install
 test('w7343: worker update --worker-isolation writes workerIsolation, off or its parts in order; anything else is refused', () => {
   const cfg = { a: 1 };
   assert.equal(applyWorkerIsolation(cfg, undefined), cfg, 'unset: the very config');
-  assert.deepEqual(applyWorkerIsolation(cfg, 'configs,home'), { a: 1, workerIsolation: 'configs,home' });
+  assert.deepEqual(applyWorkerIsolation(cfg, 'home+path'), { a: 1, workerIsolation: 'home+path' });
   assert.equal(workerIsolationFlag(undefined), undefined);
   assert.equal(workerIsolationFlag('off'), 'off');
-  assert.equal(workerIsolationFlag('path,configs'), 'configs,path');
-  for (const bad of ['on', 'OFF', 'configs,', 'configs home', 'home;path', '']) assert.throws(() => workerIsolationFlag(bad), /--worker-isolation is off or a comma list/, bad);
+  assert.equal(workerIsolationFlag('configs+path'), 'configs+path');
+  for (const bad of ['on', 'OFF', 'configs,', 'configs home', 'home;path', 'path+configs', 'configs+home', 'configs,path', '']) assert.throws(() => workerIsolationFlag(bad), /--worker-isolation is one of off, configs/, bad);
 });

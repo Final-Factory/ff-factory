@@ -78,7 +78,7 @@
   never mid-job; warn (the default) only logs it, the way back; off looks at nothing. Left out: the install keeps what it has.
 .PARAMETER WorkerIsolation
   With -Update (w7343): set daemon.json's workerIsolation, as ops_worker machine_update worker_isolation does: off (the
-  default), or its parts comma-separated (-WorkerIsolation configs,home,path, a PowerShell list, no quotes needed): each sandbox worker's own gitconfig, gh, npm and
+  default), configs, home, path, configs+path or home+path (home carries configs): each sandbox worker's own gitconfig, gh, npm and
   temp (configs), HOME and USERPROFILE (home), the profile's PATH entries last (path). Left out: the install keeps what it has.
 .PARAMETER LiveRunGuard
   With -Update (w6378): set daemon.json's liveRunGuard, as ops_worker machine_update live_run_guard does: warn (the
@@ -213,7 +213,7 @@ param(
     [ValidateSet('off', 'warn', 'on')][string]$LongRuns,
     [ValidateSet('off', 'warn', 'enforce')][string]$RunnerEnvHeal,
     [ValidateSet('off', 'warn')][string]$LiveRunGuard,
-    [ValidateSet('off', 'configs', 'home', 'path')][string[]]$WorkerIsolation,
+    [ValidateSet('off', 'configs', 'home', 'path', 'configs+path', 'home+path')][string]$WorkerIsolation,
     [ValidateSet('off', 'warn')][string]$ReadLog,
     [ValidateSet('off', 'warn', 'on')][string]$EditorGitPackages,
     [ValidateSet('off', 'warn', 'on')][string]$SlotFence,
@@ -401,7 +401,7 @@ if ($Update) {
     if ($LongRuns) { $argv += @('--long-runs', $LongRuns) }
     if ($RunnerEnvHeal) { $argv += @('--runner-env-heal', $RunnerEnvHeal) }
     if ($LiveRunGuard) { $argv += @('--live-run-guard', $LiveRunGuard) }
-    if ($WorkerIsolation) { $argv += @('--worker-isolation', ($WorkerIsolation -join ',')) }
+    if ($WorkerIsolation) { $argv += @('--worker-isolation', $WorkerIsolation) }
     if ($ReadLog) { $argv += @('--read-log', $ReadLog) }
     if ($EditorGitPackages) { $argv += @('--editor-git-packages', $EditorGitPackages) }
     if ($SlotFence) { $argv += @('--slot-fence', $SlotFence) }

@@ -18,7 +18,7 @@
 // The machine credential (the `ffm_<id>_…` token the portal issued for this machine) is read from stdin, kept only in
 // <root>/secrets/machine-token (owner-only) and never printed or put on a command line.
 
-import { isolationSetting } from '../../server/workerIsolation.ts';
+import { ISOLATION_VALUES, type IsolationValue } from '../../server/workerIsolation.ts';
 import { carrySettings, mediumClaudeDir, movesClaudeHome, SLOT_HOMES_CHILD, slotHomeMode, slotHomesIn, workerClaudeDir } from '../../server/claudeHome.ts';
 import { spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -2456,7 +2456,7 @@ export interface UpdateFlags {
   runnerEnvHeal?: 'off' | 'warn' | 'enforce';
   /** w6378: daemon.json liveRunGuard: warn (the default) logs a WARNING when a sandbox trim, release or delete would hit a sandbox where a run of its worker still lives; off looks at nothing (the way back). Unset carries daemon.json's. */
   liveRunGuard?: 'off' | 'warn';
-  /** w7343: daemon.json workerIsolation (server/workerIsolation.ts): off, or a comma list of configs, home and path. */
+  /** w7343: daemon.json workerIsolation (server/workerIsolation.ts): off, configs, home, path, configs+path or home+path. */
   workerIsolation?: string;
   /** w6599: daemon.json readLog: warn (the default) logs what workers open outside the work folder, Windows only; off stops it (machine/readLog.ts). */
   readLog?: 'off' | 'warn';
@@ -2688,12 +2688,11 @@ export function liveRunGuardFlag(v: string | undefined): 'off' | 'warn' | undefi
   return v;
 }
 
-/** `--worker-isolation off|<parts>` (w7343): off or a comma list of configs, home and path; anything else is refused. Exported for tests. */
-export function workerIsolationFlag(v: string | undefined): string | undefined {
+/** `--worker-isolation <value>` (w7343): one of ISOLATION_VALUES (server/workerIsolation.ts); anything else is refused. Exported for tests. */
+export function workerIsolationFlag(v: string | undefined): IsolationValue | undefined {
   if (v === undefined) return undefined;
-  const s = isolationSetting(v);
-  if (!s || !/^[a-z]+(?:,[a-z]+)*$/.test(v)) throw new Error(`--worker-isolation is off or a comma list of configs, home and path, not "${v}"`);
-  return s;
+  if (!(ISOLATION_VALUES as readonly string[]).includes(v)) throw new Error(`--worker-isolation is one of ${ISOLATION_VALUES.join(', ')}, not "${v}"`);
+  return v as IsolationValue;
 }
 
 /** `--read-log off|warn` (w6599): anything else is refused, never guessed at. Exported for tests. */
@@ -4434,7 +4433,7 @@ const USAGE = `node scripts/worker/worker.ts <install|update|reinstall|uninstall
             [--live-run-guard off|warn] (w6378, every OS: warn, the default, logs a WARNING when a sandbox trim, release or delete would hit
              a sandbox where a run of its worker still lives; off looks at nothing, the way back; daemon.json liveRunGuard;
              default: as daemon.json has it, warn if it has none)
-            [--worker-isolation off|configs,home,path] (w7343, every OS: each sandbox worker's own gitconfig, gh, npm and temp
+            [--worker-isolation off|configs|home|path|configs+path|home+path] (w7343, every OS: each sandbox worker's own gitconfig, gh, npm and temp
              (configs), its own HOME and USERPROFILE (home), the profile's PATH entries last (path); off, the default, the way back;
              daemon.json workerIsolation; default: as daemon.json has it)
             [--read-log off|warn] (w6599, Windows and macOS (w7024): warn, the default, logs what workers open outside the work folder and not on its

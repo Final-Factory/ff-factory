@@ -260,7 +260,7 @@ export function updateFlagsOf(source: string, f: LinkUpdateFlags): UpdateFlags {
     ...(f.longRuns === 'off' || f.longRuns === 'warn' || f.longRuns === 'on' ? { longRuns: f.longRuns } : {}),
     ...(f.runnerEnvHeal === 'off' || f.runnerEnvHeal === 'warn' || f.runnerEnvHeal === 'enforce' ? { runnerEnvHeal: f.runnerEnvHeal } : {}),
     ...(f.liveRunGuard === 'off' || f.liveRunGuard === 'warn' ? { liveRunGuard: f.liveRunGuard } : {}),
-    ...(typeof f.workerIsolation === 'string' && isolationSetting(f.workerIsolation) ? { workerIsolation: isolationSetting(f.workerIsolation) } : {}),
+    ...(typeof f.workerIsolation === 'string' && isolationSetting(f.workerIsolation) === f.workerIsolation ? { workerIsolation: f.workerIsolation } : {}),
     ...(f.readLog === 'off' || f.readLog === 'warn' ? { readLog: f.readLog } : {}),
     ...(f.editorGitPackages === 'off' || f.editorGitPackages === 'warn' || f.editorGitPackages === 'on' ? { editorGitPackages: f.editorGitPackages } : {}),
     ...(f.slotFence === 'off' || f.slotFence === 'warn' || f.slotFence === 'on' ? { slotFence: f.slotFence } : {}),
