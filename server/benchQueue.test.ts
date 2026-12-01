@@ -5,7 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { readBenchLock } from '../machine/benchLock.ts';
-import { BenchTicket, benchQueueDir, benchStatusDir, benchTicketFor, sweepBenchStatus, findBenchQueueScript, heldTicket, newestBenchQueueScript, queueTickets, rulesVersion } from '../machine/benchQueue.ts';
+import { slotOwnedTop } from '../machine/slotFence.ts';
+import { BenchTicket, benchQueueDir, benchStatusDir, benchTicketFor, sessionTempOf, sweepBenchStatus, findBenchQueueScript, heldTicket, newestBenchQueueScript, queueTickets, rulesVersion } from '../machine/benchQueue.ts';
 
 /**
  * w1615: the bench queue is the game repo's scripts/bench/bench_queue.py (its own tests kill holders and waiters with
@@ -136,15 +137,39 @@ test('w5834: a ticket\'s status file goes inside the worker root, and a folder t
   fs.writeFileSync(path.join(dir, 'scripts', 'bench', 'bench_queue.py'), FAKE);
   const r = benchTicketFor({ mode: 'shared', what: 'x', checkouts: [dir], root: dir, python: process.execPath });
   assert.equal(r.why, undefined, 'unity-slot run reads any why as a refusal');
-  assert.equal(path.dirname(r.ticket!.status), path.join(dir, 'tmp', 'bench-status'));
+  const own = sessionTempOf();
+  assert.equal(path.dirname(r.ticket!.status), own ? path.join(own, 'bench-status') : path.join(dir, 'tmp', 'bench-status'), 'the agent\'s own temp when this runs in one');
+  const own2 = path.join(dir, 'tmp', 'ffa-feedc0de');
+  const r2 = benchTicketFor({ mode: 'shared', what: 'x', checkouts: [dir], root: dir, python: process.execPath, env: { ...process.env, TMPDIR: own2 } });
+  assert.equal(path.dirname(r2.ticket!.status), path.join(own2, 'bench-status'), 'benchTicketFor reads the session temp from its env option');
+  r2.ticket!.release();
   r.ticket!.release();
-  assert.deepEqual(benchStatusDir(dir), { dir: path.join(dir, 'tmp', 'bench-status') });
+  assert.deepEqual(benchStatusDir(dir, undefined, {}), { dir: path.join(dir, 'tmp', 'bench-status') });
   const no = benchStatusDir(dir, () => {
     throw new Error('EACCES');
   });
   assert.equal(no.dir, os.tmpdir());
   assert.match(no.why ?? '', /could not make .*bench-status \(EACCES\)/);
   assert.equal(benchStatusDir(undefined).dir, os.tmpdir());
+});
+
+test('w5616: a worker\'s ticket status goes in its own session temp folder, which the per-slot fence counts as its slot\'s', (t) => {
+  const dir = tmp(t);
+  const own = path.join(dir, 'tmp', 'ffa-0123abcd');
+  const made: string[] = [];
+  const mk = (p: string) => void made.push(p);
+  assert.equal(sessionTempOf({ TMPDIR: own }), own);
+  assert.equal(sessionTempOf({ TMPDIR: path.join(dir, 'elsewhere', 'ffa-x') }), path.join(dir, 'elsewhere', 'ffa-x'), 'daemon.json tempDir may move the temp root');
+  assert.equal(sessionTempOf({ TMPDIR: path.join(dir, 'tmp') }), undefined, 'the shared temp root is no session folder');
+  assert.equal(sessionTempOf({ TMPDIR: '/tmp' }), undefined);
+  assert.equal(sessionTempOf({}), undefined);
+  assert.deepEqual(benchStatusDir(dir, mk, { TMPDIR: own }), { dir: path.join(own, 'bench-status') });
+  assert.deepEqual(benchStatusDir(dir, mk, { TMPDIR: '/tmp' }), { dir: path.join(dir, 'tmp', 'bench-status') }, 'the daemon and a person\'s shell keep the shared folder');
+  assert.deepEqual(made, [path.join(own, 'bench-status'), path.join(dir, 'tmp', 'bench-status')]);
+  const owned = slotOwnedTop({ root: dir });
+  const rel = path.relative(path.join(dir, 'tmp'), path.join(own, 'bench-status')).split(path.sep);
+  assert.equal(owned(path.join(dir, 'tmp'), rel[0]), true, 'the warn watch skips it as the session\'s own');
+  assert.equal(owned(path.join(dir, 'tmp'), 'bench-status'), false, 'the shared one is still watched');
 });
 
 const GAME = process.env.FF_GAME_REPO;
@@ -210,12 +235,13 @@ test('w5905: a ticket from benchTicketFor keeps its status files in <root>/tmp/b
   const checkout = path.join(root, 'sandboxes', 'slot1');
   fs.mkdirSync(path.join(checkout, 'scripts', 'bench'), { recursive: true });
   fs.writeFileSync(path.join(checkout, 'scripts', 'bench', 'bench_queue.py'), FAKE);
-  const { BENCH_LOCK: _l, FF_WORKER_ROOT: _r, ...env } = process.env;
+  // w5616: no session temp in the env (TMPDIR=<root>/tmp/ffa-<id> moves it there: the next test), as the daemon's own.
+  const { BENCH_LOCK: _l, FF_WORKER_ROOT: _r, TMPDIR: _t, ...env } = process.env;
   const before = new Set(fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith(`ff-bench-${process.pid}-`)));
   const { ticket: k, why } = benchTicketFor({ mode: 'shared', what: 'running editor slot1', checkouts: [checkout], root, python: process.execPath, env });
   if (!k) throw new Error(why);
-  assert.equal(path.dirname(k.status), benchStatusDir(root).dir);
-  assert.equal(benchStatusDir(root).dir, path.join(root, 'tmp', 'bench-status'));
+  assert.equal(path.dirname(k.status), benchStatusDir(root, undefined, env).dir);
+  assert.equal(benchStatusDir(root, undefined, env).dir, path.join(root, 'tmp', 'bench-status'));
   const until = Date.now() + 10_000;
   while (k.state().line === 'taking a ticket' && Date.now() < until) await new Promise((r) => setTimeout(r, 20));
   fs.writeFileSync(`${k.status}.grant`, '');
@@ -223,8 +249,8 @@ test('w5905: a ticket from benchTicketFor keeps its status files in <root>/tmp/b
   fs.writeFileSync(`${k.status}.warn`, 'the helper\'s warning (review w5945 F1)');
   k.release();
   const gone = Date.now() + 5000;
-  while (fs.readdirSync(benchStatusDir(root).dir).some((n) => n.startsWith('ff-bench-') && !n.endsWith('.grant')) && Date.now() < gone) await new Promise((r) => setTimeout(r, 20));
-  assert.deepEqual(fs.readdirSync(benchStatusDir(root).dir).filter((n) => n.startsWith('ff-bench-') && !n.endsWith('.grant')), [], 'nothing of the ticket is left after its release');
+  while (fs.readdirSync(benchStatusDir(root, undefined, env).dir).some((n) => n.startsWith('ff-bench-') && !n.endsWith('.grant')) && Date.now() < gone) await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(fs.readdirSync(benchStatusDir(root, undefined, env).dir).filter((n) => n.startsWith('ff-bench-') && !n.endsWith('.grant')), [], 'nothing of the ticket is left after its release');
   const after = fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith(`ff-bench-${process.pid}-`) && !before.has(n));
   assert.deepEqual(after, [], 'nothing new in the OS temp folder');
 });

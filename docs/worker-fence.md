@@ -242,7 +242,7 @@ there. With `repo` read-only (the first version of #1115), a fenced commit in a 
 '.../repo/.git/worktrees/s1/index.lock': Operation not permitted" (w5333, measured on a stand-in root; the live test
 in `server/workerFence.test.ts` now commits in a worktree). The harness's own text guard keeps a careless agent's tools off it, which a script file gets past. The agent's environment adds `CLAUDE_CODE_TMPDIR` (Claude Code's task output
 and its `/tmp/cc-socks` messaging socket move there): an agent's own temp folder, `<root>/tmp/ffa-<id>`, on every OS
-(w5616, `sessionTempEnv` in `server/cleanup.ts`), and `<root>/tmp/claude-code` only for a launch without one and `DISABLE_AUTOUPDATER=1` (the updater writes `~/.local/share/claude`). uv's folders are not set by the fence: `sandboxUvEnv`
+(w5616, `sessionTempEnv` in `server/cleanup.ts`), or `<root>/tmp/claude-code` for a launch without one. It also adds `DISABLE_AUTOUPDATER=1` (the updater writes `~/.local/share/claude`). uv's folders are not set by the fence: `sandboxUvEnv`
 gives every sandbox agent and its editor the workers' ones (w5693, w5745; docs/worker-root.md 2.8).
 
 ## Reads: the daemon's folder, secrets and root.json are closed (w5546, every OS)
@@ -1289,7 +1289,7 @@ m5's warn day, 2026-11-29 00:07:58 to 18:00:22 UTC (macOS; read by w5616's secon
 | `unity-slots/shell-groups` | 20 | each worker's shell (`machine/shellGroups.ts`) | the daemon's rpc, or a per-slot folder |
 | `repo/config`, `FETCH_HEAD`, `objects` | 24 | git in a worktree sandbox | slot repos and `store_lock on` |
 | `test-history/` | 14 | the game repo's test recorder | the daemon writes it, or a per-slot folder |
-| `ffu-sandboxes`, `cache/cargo`, `tmp/bench-status`, `home/.unity-mcp` | 9 | ffu-slot, cargo, the bench queue client, the editor's HOME | each its own route |
+| `ffu-sandboxes`, `cache/cargo`, `tmp/bench-status`, `home/.unity-mcp` | 9 | ffu-slot, cargo, the bench queue client, the editor's HOME | `tmp/bench-status`: done, a worker's ticket keeps it in its own temp folder (`benchStatusDir`); the rest each its own route |
 
 **Session temp for zsh and Claude Code** (w5616, every OS). `sessionTempEnv` (`server/cleanup.ts`) gives each agent
 `TMPPREFIX=<its temp>/zsh` and `CLAUDE_CODE_TMPDIR=<its temp>` beside TMP, TEMP and TMPDIR, and the daemon spreads

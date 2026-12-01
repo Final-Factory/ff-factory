@@ -35,10 +35,12 @@ test('w5616: the daemon spreads fenceEnv before the agent temp env, so a fenced 
   assert.ok(fence < line.indexOf('this.agentTempEnv(info.id'), 'fenceEnv comes first, so the session temp wins');
 });
 
-test('w5616: Claude Code keeps its messaging socket in the session temp for a long id under a macOS home root', () => {
+test('w5616: Claude Code keeps its messaging socket in the session temp for a long id under each OS\'s worker root', () => {
   // Claude Code (2.1.299, measured in its bundle) uses <CLAUDE_CODE_TMPDIR>/cc-socks/<pid>.sock up to 103 bytes, else /tmp.
-  const d = sessionTempDir('/Users/benryding/ffw/tmp', 'x'.repeat(40));
-  assert.ok(Buffer.byteLength(path.posix.join(d, 'cc-socks', '4194304.sock')) <= 103, d);
+  for (const root of ['/Users/benryding/ffw/tmp', '/home/ben-ryding/ffw/tmp', 'D:/work/ffw/tmp']) {
+    const d = sessionTempDir(root, 'x'.repeat(40));
+    assert.ok(Buffer.byteLength(path.posix.join(d, 'cc-socks', '4194304.sock')) <= 103, d);
+  }
 });
 
 test('w5616: fenceSpawner makes the agent\'s own CLAUDE_CODE_TMPDIR, and the root one only when the env has none', () => {
