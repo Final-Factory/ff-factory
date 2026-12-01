@@ -1232,6 +1232,19 @@ without one means it is off or failing, worth a person's look.
       had one, is gone (`handUpCardOf`) and the request closes on its kept DONE (`recheckDone`). Only the orchestrator of
       the person it was handed up to may drop. The `[follow-ups to file]` message says when to drop. Tests: "w6581: ..."
       in `orchestratorsAsks.test.ts` and `w2969HandUp.test.ts`.
+    - **A wait on a request already closed resumes its worker at once (w7433).** w5616's worker 2e0b7acb handed up a
+      review at 09:20 UTC on 2026-12-01 (filed as w7406), w7406 closed as done at 09:30, and at 09:34 the worker ended
+      its turn "blocked on the follow-up I handed up", saying the review "isn't in the ledger yet". The wait matched only
+      a follow-up still open (`handUpWaitRef`), and a gate on a closed request is never recorded (w2446), so nothing woke
+      it for 2 h. Now a stopped worker's report that waits on a request already closed (named, or the hand-up when every
+      follow-up filed for it is closed and none is left to file: `handUpClosedRef`) resumes that worker within a minute
+      with a `[wait over]` note and the request's outcome (`Orchestrators.resumeClosedWait`), once per worker and request
+      (`WorkItem.closedWaitsTold`), so a report that quotes the same closed id again resumes nobody; not when the line also
+      waits on a deploy or the disk. `blocked_on` and `decide_work` block on a closed request are refused with its outcome
+      (`closedOutcome`), and a wait on a report (`reports`, `on: "report"`) whose `For <id>:` line came in after the
+      waiter's worker last stopped (or after its last gate went) is refused with that report (`reportedAlready`): a gate
+      counts only reports after it is set. `read_work` names the follow-ups a request handed up, each with its id and
+      state ("Handed-up follow-ups: filed w7406 [done] …"), and the worker may read them. Tests: `w7433ClosedWait.test.ts`.
     - **Declined work is kept, and a filing of it again is held (w7316).** lothsahn decided on 2026-11-30 (about 17:15
       UTC) not to file w6780's leftover follow-up ("move one big flying station's buildings in parallel"); w6780 was
       closed, so nothing recorded it, and seven hours later the same idea was filed as w7302, the overlap check naming
@@ -1754,7 +1767,7 @@ finished without being able to read their briefs) they can **read** the entries 
 
 | call | answers | who may |
 |---|---|---|
-| `read_work {}` | the worker's own requests, the ones they name and the ones they wait or waited on, one entry each | every worker |
+| `read_work {}` | the worker's own requests, the ones they name, the follow-ups they handed up (w7433) and the ones they wait or waited on, one entry each | every worker |
 | `read_work {id}` | one request in full: status and live state, its people, source, workers, PRs (with merge commits), related ids, a hand-off's last report in full (w3105, `WorkItem.handoff`, right after the published files), brief, constraints, notes, latest report, DONE reports, the last 60 log lines | own, named and awaited requests, any status; with the grant, any open or stalled one too. The files its workers published (publish_attachment) lead the entry (w2417) |
 | `read_work {all: true, status?, state?, person?, offset?, limit?}` | the open and stalled requests (status `open`, `stalled` or `open_and_stalled`, the default), narrowed to live states (as `list_work`'s `state`) and a person, one entry each: the start of its brief (1,200 characters), its latest report (400) and its last 5 log lines | only with the grant |
 

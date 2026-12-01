@@ -405,6 +405,19 @@ export function handUpWaitRef(w: Pick<WorkItem, 'id' | 'handedUp'>, line: string
 }
 
 /**
+ * w7433: the follow-up a hand-up wait means when every one filed for it has closed and none is left to file: the newest
+ * filed, or undefined. w5616's worker 2e0b7acb wrote "w5616: still open: blocked on the follow-up I handed up" at 09:34 UTC
+ * on 2026-12-01; w7406, the only one it waited on, closed as done at 09:30. handUpWaitRef names only an open one, so no wait
+ * was recorded and nothing resumed the worker for 2 h. Its resume names this one's outcome (Orchestrators.resumeClosedWait).
+ */
+export function handUpClosedRef(w: Pick<WorkItem, 'id' | 'handedUp'>, line: string, work: (id: string) => Pick<WorkItem, 'status'> | undefined): string | undefined {
+  if (!w.handedUp?.filed.length || handUpsPending(w) > 0 || !handUpWaitIn(line)) return undefined;
+  const filed = w.handedUp.filed.filter((id) => id.toLowerCase() !== w.id.toLowerCase() && !!work(id));
+  if (!filed.length || filed.some((id) => !['done', 'rejected', 'cancelled'].includes(work(id)!.status))) return undefined;
+  return filed[filed.length - 1];
+}
+
+/**
  * w2457: a wait on an FF Factory change, which only a portal deploy brings ("blocked on FF Factory letting lothdesktop grant
  * the exclusive ticket", "waiting for the portal fix to deploy"): w2434's worker said so at 03:44 UTC and sat idle until
  * 07:57, though the fix deployed at 04:28. Not a wait on CI or a pull request in the ff-factory repo ("blocked on CI on
