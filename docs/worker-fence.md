@@ -1371,6 +1371,17 @@ should eventually be on for all workers"): the rollout ends with `on` for every 
   standing there already stays and nothing is seeded). The publish takes away a slot's `plugins` that is a link before
   it installs. Left open: a swap in the moment between a check and the copy can still have Medium's plugin files copied
   where the link leads (never over a file: `errorOnExist`); the seed then says not seeded.
+- **Never through a swapped slot folder (review w7400).** `ff-slots` is inside `claude/`, which every fence lets a worker
+  write, so a worker could rename its slot folder and put a link to a folder outside the fence (the person's `~/.claude`)
+  in its place after `ensureSlotHome`'s in-place check; every write after it (the carried settings, the `projects` link,
+  the seed) would land there, with plugin paths back into the worker's folder. So those writes run in a child process
+  whose working folder is the home (`inSlotHome`, `server/slotHomeChild.ts`, `fillSlotHome`), only when the home needs
+  one of them (about 0.1 s). It first checks that `.` really is `<real claude>/ff-slots/<slot>` and refuses otherwise, then
+  names every file relative to `.`. On macOS and Linux a working folder is the folder itself, wherever it is moved; on
+  Windows a process's working folder and every folder above it cannot be renamed while it runs (measured on LothDesktop,
+  ReFS, Node 24: EBUSY for the folder, EPERM for `ff-slots`). Never a chdir of the daemon or agent host itself: their
+  threads spawn programs, which would start in the worker's folder. Left open, from w5616: the agent tools publish runs
+  `claude plugin install` into a slot home for minutes after its own in-place check (handed up as its own request).
 - **Who moves.** `agentClaudeEnv` starts a sandbox agent in its slot's home only with `on` and `slotHomeReady`: its plugins
   installed, every plugin on the shared home's version, and `projects` leading to the shared one. Otherwise the agent
   starts in the shared home, as before. Medium agents stay in `claude-medium`; the daemon and the usage probe are
