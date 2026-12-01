@@ -400,6 +400,8 @@ export function isolationEnv(o: IsolationInput): Record<string, string> {
       const before = rustupNow || lib.join(o.personHome, '.rustup');
       if (rustupNow || exists(before)) out.FF_RUSTUP_HOME_BEFORE = before;
       if (pinned.rustupBin) rustupBin = pinned.rustupBin;
+      // w7464 (r413 P3-2): say the move at every launch, so daemon.log shows it (warn first)
+      o.warn?.(`worker isolation: RUSTUP_HOME -> ${pinned.home} (was ${out.FF_RUSTUP_HOME_BEFORE ?? "unset, no ~/.rustup"}) (w7393)`);
     } else if (!rustupNow && exists(lib.join(o.personHome, '.rustup'))) {
       o.warn?.(`worker isolation: RUSTUP_HOME stays at the person's ${lib.join(o.personHome, '.rustup')}: no pinned Rust in ${o.root} (${o.env.FF_PINNED_RUST_WHY || 'FF_PINNED_RUST_BIN is not one'}) (w7393)`);
     }
