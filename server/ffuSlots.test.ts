@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
-import { FFU_SERVER_GROUP, FFU_SLOTS_DEFAULT_MAX, ffuServerExes, ffuSlotMain, readSlotState, slotCargoHome, realFfuSlotDeps, slotBin, slotGitEnv, slotCheckout, slotTarget, takeSlot, releaseSlot, sweepSlots, slotsReport, runFfuSlotSweep, FFU_SLOT_WAIT_GRACE_MS, FFU_SLOT_IDLE_MS, FFU_SLOTS_PER_WORKER, RESCUE_GIT_IDENTITY, RESCUE_RETRY_MS, rescueIdentity, type FfuSlotDeps } from '../machine/ffuSlots.ts';
+import { FFU_SERVER_GROUP, FFU_SLOTS_DEFAULT_MAX, ffuServerExes, ffuSlotMain, readSlotState, slotCargoHome, realFfuSlotDeps, slotBin, slotGitEnv, slotCheckout, slotTarget, takeSlot, releaseSlot, sweepSlots, slotsReport, runFfuSlotSweep, FFU_SLOT_WAIT_GRACE_MS, FFU_SLOT_IDLE_MS, FFU_SLOTS_PER_WORKER, RESCUE_GIT_IDENTITY, RESCUE_RETRY_MS, rescueIdentity, setAside, type FfuSlotDeps } from '../machine/ffuSlots.ts';
 import type { CleanupGuard } from './cleanup.ts';
 import { installLeftoverSettings, planInstallLeftovers, type ProcLite } from './installLeftovers.ts';
 import { writeCargoUnit, type FakeUnit } from './cargoGraphFixture.ts';
@@ -1353,4 +1353,32 @@ test('w7548: a refused take fetches the shared clone at most every FETCH_FRESH_M
   assert.equal(fb(), 0, 'three refused takes within 2 min of the last fetch: none fetched');
   assert.equal(takeSlot(a, { remote }), 'slot1');
   assert.equal(fa(), 2, 'a take that gets (or keeps) a slot fetches even when the last fetch is fresh');
+});
+
+test('review w7552 P2-1: a waiter is never set aside a slot it holds itself, so another worker may take it', () => {
+  const slot = (id: string, holder?: string) => ({ id, ...(holder ? { holder } : {}) });
+  const w = (session: string) => ({ session, since: '2026-12-01T22:00:00Z', seen: '2026-12-01T22:00:00Z' });
+  // H holds slot1 (free for others: stale, its work rescued first) and waits for a second slot: slot1 is no use to H.
+  assert.deepEqual(setAside([w('hhhh')], [slot('slot1', 'hhhh')], 0), { left: [slot('slot1', 'hhhh')], makeable: 0, served: 0 });
+  // Two waiters, two free slots, one held by the first: each gets one it can use, nothing is left for a third.
+  const two = setAside([w('hhhh'), w('wwww')], [slot('slot1', 'hhhh'), slot('slot2')], 0);
+  assert.deepEqual([two.left.length, two.served], [0, 2]);
+  // A new slot the cap allows goes to a waiter when no free one suits it.
+  assert.deepEqual(setAside([w('hhhh')], [slot('slot1', 'hhhh')], 1), { left: [slot('slot1', 'hhhh')], makeable: 0, served: 1 });
+});
+
+test('review w7552 P2-2: a lock ticket nobody rewrote for a minute is dropped even if its pid runs again (Windows reuses pids)', (t) => {
+  const { root, remote } = world(t);
+  const line = path.join(root, 'ffu-sandboxes', '.lock-line');
+  fs.mkdirSync(line, { recursive: true });
+  const old = Date.now() - 5 * 60_000;
+  const reused = path.join(line, `${String(old).padStart(15, '0')}-${String(777).padStart(10, '0')}-aaaaaa`);
+  fs.writeFileSync(reused, `xxxx pid=777 seen=${old}\n`);
+  const a = deps(root, 'aaaa1111');
+  a.pidRuns = () => true;
+  let slept = 0;
+  a.sleep = () => void slept++;
+  assert.equal(takeSlot(a, { remote }), 'slot1');
+  assert.equal(slept, 0, 'it did not wait behind the stale ticket');
+  assert.ok(!fs.existsSync(reused));
 });

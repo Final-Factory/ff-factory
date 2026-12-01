@@ -120,10 +120,12 @@ four slots alone:
 
 Now a refused take fetches at most every 2 min (`FETCH_FRESH_MS`) and reads a held checkout's git only when the verdict
 needs it (not for a running holder that used its slot recently); contenders for the lock queue by ticket in
-`.lock-line`, polling every 250 ms; a lock or ticket whose process no longer runs is dropped at once; and `take --wait`
+`.lock-line`, polling every 250 ms; a lock or ticket whose process no longer runs is dropped at once, and a ticket its contender has not rewritten for a
+minute is dropped too (Windows soon reuses a pid, review w7552); and `take --wait`
 treats a lock still held after 10 min like a held slot and looks again within its own limit. A refused worker goes in
 line (`slots.json` `waiters`, by when it first asked): while it still asks (within 3 min, as `take --wait` does every
-30 s), a freed slot goes to it before anyone who asked later, and a later take is refused with exit 4 naming who is
+30 s), a freed slot goes to it before anyone who asked later (each waiter ahead is set aside one slot it could take, never one it
+holds itself, review w7552), and a later take is refused with exit 4 naming who is
 ahead. One that stopped asking (a wake_me check-in) holds nothing back but keeps its place for 30 min. A worker refused
 at its own two-slot cap, or one that releases a slot, is not in line. `ffu-slot list` prints the line (`waiting`).
 

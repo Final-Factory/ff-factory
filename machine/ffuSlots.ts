@@ -82,6 +82,12 @@ const LOCK_WAIT_MS = 10 * 60_000;
 /** w7548: how often a contender for the lock looks again (it was 2 s, a poll any newcomer could win). */
 const LOCK_POLL_MS = 250;
 /**
+ * Review w7552 P2-2: a lock ticket whose contender has not rewritten it this long is dropped, even when its pid runs (Windows
+ * reuses pids soon, so a stopped take's pid may run again as another process). A waiting contender rewrites its own every
+ * LOCK_POLL_MS, and writes it again if another dropped it.
+ */
+const TICKET_FRESH_MS = 60_000;
+/**
  * w7548: a take that found no slot fetches the shared clone at most this often. Every take fetched under the lock, so on
  * LothDesktop (2026-12-01, CPU at 100%, nine workers polling `take --wait` every 30 s for its four held slots) the lock was
  * almost always held by a refused take's fetch, and w7515's and w7539's takes gave up after LOCK_WAIT_MS on the lock alone.
@@ -504,7 +510,8 @@ function withLock<T>(d: FfuSlotDeps, fn: () => T): T {
   const pid = d.pid ?? process.pid;
   const runs = d.pidRuns ?? pidRuns;
   const ticket = path.join(line, `${String(d.now()).padStart(15, '0')}-${String(pid).padStart(10, '0')}-${Math.random().toString(36).slice(2, 8)}`);
-  fs.writeFileSync(ticket, `${d.session} pid=${pid}\n`);
+  const stamp = () => fs.writeFileSync(ticket, `${d.session} pid=${pid} seen=${d.now()}\n`);
+  stamp();
   const until = d.now() + LOCK_WAIT_MS;
   let told = false;
   let held = false;
@@ -518,7 +525,13 @@ function withLock<T>(d: FfuSlotDeps, fn: () => T): T {
           const full = path.join(line, t);
           if (full === ticket) return true;
           const m = /^(\d+)-(\d+)-/.exec(t);
-          if (!m || !runs(Number(m[2])) || d.now() - Number(m[1]) > LOCK_STALE_MS + LOCK_WAIT_MS) {
+          let seen = m ? Number(m[1]) : 0;
+          try {
+            seen = Number(/seen=(\d+)/.exec(fs.readFileSync(full, 'utf8'))?.[1] ?? seen);
+          } catch {
+            return false; // gone between the list and the read
+          }
+          if (!m || !runs(Number(m[2])) || d.now() - seen > TICKET_FRESH_MS) {
             fs.rmSync(full, { force: true });
             return false;
           }
@@ -545,6 +558,7 @@ function withLock<T>(d: FfuSlotDeps, fn: () => T): T {
       if (!told) d.say(`ffu-slot: waiting for another worker's slot change (${lock})\n`);
       told = true;
       d.sleep(LOCK_POLL_MS);
+      stamp();
     }
   } finally {
     fs.rmSync(ticket, { force: true });
@@ -1045,6 +1059,26 @@ export function waitersAhead(d: FfuSlotDeps, st: FfuSlotState): FfuWaiter[] {
   return (me < 0 ? line : line.slice(0, me)).filter((w) => w.session !== d.session && d.now() - (Date.parse(w.seen) || 0) < WAITER_ACTIVE_MS && heldSlots(st, w.session).length < FFU_SLOTS_PER_WORKER);
 }
 
+/**
+ * Review w7552 P2-1: the slots the waiters ahead (oldest first) are each set one of, so a later take leaves them alone. A waiter
+ * never gets a slot it holds itself (it asks for another): a slot another waiter ahead holds goes first, as that holder cannot
+ * use it, then any other free one, then a new one the cap allows. A waiter that could use none sets nothing aside.
+ */
+export function setAside(ahead: readonly FfuWaiter[], open: readonly FfuSlot[], makeable: number): { left: FfuSlot[]; makeable: number; served: number } {
+  const left = [...open];
+  const waiting = new Set(ahead.map((w) => w.session));
+  let served = 0;
+  for (const w of ahead) {
+    let i = left.findIndex((s) => s.holder !== w.session && !!s.holder && waiting.has(s.holder));
+    if (i < 0) i = left.findIndex((s) => s.holder !== w.session);
+    if (i >= 0) left.splice(i, 1);
+    else if (makeable > 0) makeable--;
+    else continue;
+    served++;
+  }
+  return { left, makeable, served };
+}
+
 /** w7548: put this session in line, or keep its place and mark it seen now. */
 function waitInLine(d: FfuSlotDeps, st: FfuSlotState, branch: string | undefined): void {
   const at = new Date(d.now()).toISOString();
@@ -1086,10 +1120,13 @@ function takeLocked(d: FfuSlotDeps, o: TakeOptions, st: FfuSlotState, fetchNow: 
       };
       const open = held.length < FFU_SLOTS_PER_WORKER ? st.slots.filter((s) => s.holder !== d.session && verdict.get(s)?.free && !barred(s)) : [];
       // w7548: the free slots (and the new ones the cap allows) go to the workers in line before this one first.
+      // Review w7552 P2-1: each waiter ahead is set one slot it could take (never one it holds itself: a slot another waiter
+      // ahead holds first, then any other, then a new one), and this take picks only from what is left.
       const ahead = waitersAhead(d, st);
       const room = open.length + Math.max(0, d.max - st.slots.length);
-      const inLine = ahead.length > 0 && room <= ahead.length && held.length < FFU_SLOTS_PER_WORKER;
-      const free = inLine ? [] : open;
+      const { left, makeable, served } = setAside(ahead, open, Math.max(0, d.max - st.slots.length));
+      const inLine = served > 0 && left.length === 0 && makeable === 0 && held.length < FFU_SLOTS_PER_WORKER;
+      const free = left;
       const used = (s: FfuSlot) => Date.parse(s.usedAt ?? '') || 0;
       const onBranch = o.branch ? free.filter((s) => s.branch === o.branch) : [];
       // A slot with no work to save goes before one whose holder's work must be rescued first. Review w7455: a released slot
