@@ -597,9 +597,17 @@ folder and flags it, refusing nothing. It logs paths and the reading program onl
   nothing was refused)`, at most 300 such lines a day. Its first minute says how many file opens it saw, so a session that
   sees nothing shows. Past the 300 lines only a count goes on (`read log: <n> more reads outside the work folder on <date>`).
 - The allowlist: the work folder; `%SystemRoot%`, `%ProgramFiles%`, `%ProgramFiles(x86)%` and `%ProgramData%` (lothsahn's
-  w6599 answer kept ProgramData readable); a drive's root and the folders above the work folder, as paths only. Each entry
-  carries its reason in the code. Profiles (`C:\Users\...`) and Public are not on it: a read there is what the log is for. A
-  new entry comes by a harness PR with its reason (lothsahn: "Workers should have to justify allowlists for files or folders
+  w6599 answer kept ProgramData readable); every drive's root and the folders above the work folder, as paths only. Each
+  entry carries its reason in the code. From LothDesktop's tally (report r411), lothsahn on 2026-12-01: "Allow r411's (a)
+  list in w6599's fence, nothing more", so it also holds: Unity's per-user caches (`%LOCALAPPDATA%\Unity`,
+  `AppData\LocalLow\Unity`, `.mono`); `.terminfo`; `C:\Users\Default` and `C:\Users\Public`; `C:\Users`, the INetCache and
+  INetCookies folders and every folder on PATH, each the folder alone; and, when the daemon's folder is outside the work
+  folder (LothDesktop's `D:\work\ffw\daemon`), its `gh-app\bin`, `src`, `app`, `logs`, `python-*` and `node*`. Two more are
+  decided in the daemon, not the helper (`readAllowedFor`): a program lookup in a PATH folder (`<dir>\<name>` with a PATHEXT
+  extension or `.lnk`, and msys's `<dir>.exe`/`<dir>.lnk`; a file without one stays flagged, since a lookup cannot be told
+  from a read by its path), and a run's own `gh-app\sessions\<its session>` (another session's stays flagged). The rest of
+  the profile (`.ssh`, `.netrc`, `.claude`, `.gitconfig`, AppData), the daemon's `gh-app`, `hosts`, `secrets` and
+  `daemon.json`, and git's walk up above the daemon's folder (a harness fix, w7343) stay flagged. A new entry comes by a harness PR with its reason (lothsahn: "Workers should have to justify allowlists for files or folders
   they can access--then have those added to the harness as needed"), never granted ad hoc.
 - daemon.json `readLog`: `warn` (unset: the default) or `off`, which starts no session and stops one an earlier daemon left
   behind (with the elevated helper, the daemon then never opens its pipe, and the helper starts no session without a client);

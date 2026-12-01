@@ -37,6 +37,7 @@ import net from 'node:net';
 import path from 'node:path';
 import readline from 'node:readline';
 import { csHelper } from './csHelper.ts';
+import { sessionTokensDir } from './ghApp.ts';
 import { LINUX_READ_LOG_SOCKET, LINUX_READ_LOG_UNIT, MAC_READ_LOG_DIR, MAC_READ_LOG_LABEL, MAC_READ_LOG_PLIST, MAC_READ_LOG_SOCKET, READ_LOG_PROTOCOL, READ_LOG_SESSION, READ_LOG_TASK } from './readLogNames.ts';
 
 export { LINUX_READ_LOG_SOCKET, LINUX_READ_LOG_UNIT, MAC_READ_LOG_DIR, MAC_READ_LOG_LABEL, MAC_READ_LOG_PLIST, MAC_READ_LOG_SOCKET, READ_LOG_PROTOCOL, READ_LOG_SESSION, READ_LOG_TASK };
@@ -56,27 +57,159 @@ export interface AllowEntry {
   why: string;
 }
 
+/** lothsahn's verdict on the LothDesktop tally (report r411), 2026-12-01: "Allow r411's (a) list in w6599's fence, nothing more". */
+const R411 = 'lothsahn, w6599: "Allow r411\'s (a) list in w6599\'s fence, nothing more"';
+
+/** An environment variable by its name in any case: a copy of Windows' environment keeps whatever case it was given. */
+function envOf(env: NodeJS.ProcessEnv, name: string): string | undefined {
+  if (env[name]) return env[name];
+  const k = Object.keys(env).find((x) => x.toLowerCase() === name.toLowerCase());
+  return k ? env[k] : undefined;
+}
+
+/** The daemon's folder (appDir) and the names in it, for its entries (w6599, r411 (a)); absent in tests that need none. */
+export interface DaemonFolder {
+  dir: string;
+  /** The names in it (fs.readdirSync), for its python-* and node* runtimes. */
+  names: string[];
+}
+
+/**
+ * The daemon's own folder, when it is outside the work folder (on LothDesktop D:\work\ffw\daemon beside the V:\ffw dev drive):
+ * the runtimes and code its gh shim and the workers' sanctioned daemon reads open, by r411's (a). gh-app (but its bin), hosts,
+ * secrets and daemon.json are not here: a read there stays flagged. A run's own gh-app\sessions\<id> is readAllowedFor's.
+ */
+function daemonEntries(daemon: DaemonFolder | undefined, root: string, p: typeof path.win32): AllowEntry[] {
+  if (!daemon) return [];
+  const rel = p.relative(root.toLowerCase(), daemon.dir.toLowerCase());
+  if (!rel.startsWith('..') && !p.isAbsolute(rel)) return [];
+  const out: AllowEntry[] = [{ path: p.join(daemon.dir, 'gh-app', 'bin'), why: `the gh shim's folder, first on every worker's PATH: every command lookup probes it (${R411})` }];
+  for (const n of ['src', 'app', 'logs']) out.push({ path: p.join(daemon.dir, n), why: `the daemon's ${n === 'logs' ? 'logs, which workers read by the daemon-read rules' : n === 'src' ? 'code, which workers read by the daemon-read rules and which its runtimes load' : 'app'}, read-only (${R411})` });
+  for (const n of [...daemon.names].sort()) {
+    if (/^(python-|node)/i.test(n) && !/[\\/]/.test(n)) out.push({ path: p.join(daemon.dir, n), why: `the daemon's own ${n.toLowerCase().startsWith('node') ? 'node' : 'python'} runtime, which its helpers and the gh shim run (${R411})` });
+  }
+  return out;
+}
+
 /**
  * What workers may read outside the work folder without a log line, each with its reason. A new entry is added by a harness PR
- * with its reason, never granted ad hoc. Profiles (C:\Users\...) and Public are not here: a read there is what the log is for.
+ * with its reason, never granted ad hoc. The person's own profile is not here but for r411's (a) list (lothsahn, 2026-12-01:
+ * "Allow r411's (a) list in w6599's fence, nothing more"): a read anywhere else in it is what the log is for. Two of that list
+ * the helper's folder and exact entries cannot say, PATH folders' program lookups and a run's own gh-app session folder: they
+ * are readAllowedFor's, decided in the daemon, so the elevated helper (and its admin-only task) stays as it is.
  */
-export function readAllowWin(env: NodeJS.ProcessEnv, root: string): AllowEntry[] {
+export function readAllowWin(env: NodeJS.ProcessEnv, root: string, daemon?: DaemonFolder): AllowEntry[] {
   const out: AllowEntry[] = [{ path: root, why: 'the work folder: sandboxes, temp folders, tools, the workers\' own home' }];
   const add = (p: string | undefined, why: string, exact?: true) => {
     if (p) out.push({ path: p, why, ...(exact ? { exact } : {}) });
   };
+  const w = path.win32;
   add(env.SystemRoot, 'Windows itself: every program loads its DLLs, fonts, locale and certificate stores from here');
   add(env.ProgramFiles, 'installed programs and runtimes workers\' tools load: PowerShell, .NET, the Visual C++ runtime, GPU drivers\' user parts');
   add(env['ProgramFiles(x86)'], 'the 32-bit side of Program Files, for the same reason');
   add(env.ProgramData, 'machine-wide settings programs need: the Unity licence, the keys and certificates TLS uses (lothsahn, w6599 card: "ProgramData stays readable")');
-  // A drive's root and the folders above the work folder, as paths only: resolving a path or listing its parent opens them.
-  const drives = new Set<string>();
-  for (const p of [root, env.SystemRoot]) if (p && /^[A-Za-z]:/.test(p)) drives.add(`${p.slice(0, 2).toUpperCase()}\\`);
-  for (const d of drives) add(d, 'a drive\'s root, opened by path resolution (the folder, not what is in it)', true);
-  for (let p = path.win32.dirname(root); p.length > 3 && p !== path.win32.dirname(p); p = path.win32.dirname(p)) {
+  // r411 (a): the person's profile, only these folders (measured on LothDesktop, 2026-11-29 to 12-01)
+  const profile = envOf(env, 'USERPROFILE');
+  const local = envOf(env, 'LOCALAPPDATA') ?? (profile ? w.join(profile, 'AppData', 'Local') : undefined);
+  if (local) add(w.join(local, 'Unity'), `the Unity editor's per-user caches and licence files (Unity, its Bee cache tool, crash handler and licensing client: about 42,500 opens in r411) (${R411})`);
+  if (profile) {
+    add(w.join(profile, 'AppData', 'LocalLow', 'Unity'), `the Unity editor's per-user LocalLow cache, for the same reason (${R411})`);
+    add(w.join(profile, '.mono'), `the Mono settings the Unity editor reads at start (${R411})`);
+    add(w.join(profile, '.terminfo'), `the terminal database bash and sh look up at every start: no secret (${R411})`);
+  }
+  if (local) {
+    for (const n of ['INetCache', 'INetCookies']) add(w.join(local, 'Microsoft', 'Windows', n), `WinINet's ${n} folder, which every WinINet web call opens (PowerShell, MSVC telemetry): the folder, not a file in it (${R411})`, true);
+  }
+  const users = profile ? w.dirname(profile) : undefined;
+  if (users && users.length > 3) {
+    add(users, `the folder of the profiles, opened by path resolution of every profile path (the folder, not what is in it) (${R411})`, true);
+    add(w.join(users, 'Default'), `Windows' template profile, which PowerShell, .NET and MSBuild read at start: it holds no person's data (${R411})`);
+  }
+  add(envOf(env, 'PUBLIC') ?? (users && users.length > 3 ? w.join(users, 'Public') : undefined), `the shared Public profile, which PowerShell's module path opens at start (${R411})`);
+  // every drive's root, as a path only: PowerShell's file provider opens each drive's root at its start (r411 (a)), and
+  // resolving a path opens its drive's root; the folders above the work folder likewise
+  for (let c = 65; c <= 90; c++) add(`${String.fromCharCode(c)}:\\`, `a drive's root, opened by path resolution and by PowerShell's start (the folder, not what is in it) (${R411})`, true);
+  for (let p = w.dirname(root); p.length > 3 && p !== w.dirname(p); p = w.dirname(p)) {
     add(p, 'a folder above the work folder, opened by path resolution (the folder, not what is in it)', true);
   }
+  // r411 (a): the folders on PATH, as paths only (their program lookups are readAllowedFor's)
+  // (one inside a folder already on the list, such as the work folder's tools, needs no line of its own)
+  const daemonOwn = daemonEntries(daemon, root, w);
+  const covered = (d: string) => [...out, ...daemonOwn].some((e) => {
+    const a = e.path.toLowerCase().replace(/\\$/, '');
+    const x = d.toLowerCase();
+    return x === a || (!e.exact && x.startsWith(`${a}\\`));
+  });
+  for (const d of pathDirsOf(env, w)) if (!covered(d)) add(d, `a folder on the workers' PATH, opened by every command lookup (the folder, not what is in it) (${R411})`, true);
+  out.push(...daemonOwn);
   return out;
+}
+
+/** The folders on PATH (Windows: Path, any case), absolute ones only, trailing separators dropped. */
+function pathDirsOf(env: NodeJS.ProcessEnv, p: typeof path.win32): string[] {
+  const out: string[] = [];
+  for (const d of (envOf(env, 'PATH') ?? '').split(p.delimiter)) {
+    const t = d.trim().replace(/^"(.*)"$/, '$1');
+    if (!t || !p.isAbsolute(t)) continue;
+    const n = t.length > 3 ? t.replace(/[\\/]+$/, '') : t;
+    if (!out.some((x) => x.toLowerCase() === n.toLowerCase())) out.push(n);
+  }
+  return out;
+}
+
+/** What readAllowedFor needs: the PATH folders, their program extensions, and the gh shim's sessions folder. */
+export interface ReadAllowRules {
+  /** Windows paths: compared without case, either slash. */
+  win: boolean;
+  pathDirs: string[];
+  /** Lower case, with the dot: Windows' PATHEXT and .lnk (msys probes a symlink's .lnk). */
+  execExts: string[];
+  /** `<daemon>\gh-app\sessions`, when the daemon's folder is outside the work folder. */
+  ghSessions?: string;
+}
+
+/** readAllowedFor's rules (w6599, r411 (a)): the PATH lookups on Windows only, where r411 measured them; the gh shim's session
+ *  folder on every OS whose daemon folder is outside the work folder. */
+export function readAllowRules(platform: NodeJS.Platform, env: NodeJS.ProcessEnv, root: string, daemon?: DaemonFolder): ReadAllowRules {
+  const win = platform === 'win32';
+  const p = win ? path.win32 : path.posix;
+  const ghSessions = daemonEntries(daemon, root, p).length ? p.join(daemon!.dir, 'gh-app', 'sessions') : undefined;
+  const g = ghSessions ? { ghSessions } : {};
+  if (!win) return { win, pathDirs: [], execExts: [], ...g };
+  const exts = (envOf(env, 'PATHEXT') || '.COM;.EXE;.BAT;.CMD').split(';').map((x) => x.trim().toLowerCase()).filter((x) => /^\.[a-z0-9]+$/.test(x));
+  return { win, pathDirs: pathDirsOf(env, p), execExts: [...new Set([...exts, '.lnk'])], ...g };
+}
+
+/**
+ * The two r411 (a) entries the helper's folder and exact lines cannot say (lothsahn: "Allow r411's (a) list in w6599's fence,
+ * nothing more"), decided in the daemon for a read the helper reported:
+ * - "PATH directories (metadata/exec only)": a program lookup in a folder on PATH, `<dir>\<name><ext>` with a PATHEXT extension
+ *   or .lnk, and `<dir><ext>` (msys probes the PATH entry's own name). Any other file there (no extension, a deeper path) stays
+ *   flagged: a lookup cannot be told from a read by the path alone.
+ * - "the gh shim's own gh-app\sessions\<own session id> only": the session's own folder; another session's stays flagged.
+ */
+export function readAllowedFor(rules: ReadAllowRules, file: string, session: string | undefined): boolean {
+  const norm = (x: string) => (rules.win ? x.replace(/\//g, '\\').toLowerCase() : x);
+  const sep = rules.win ? '\\' : '/';
+  const f = norm(file);
+  if (rules.ghSessions && session) {
+    const own = sessionTokensDir(rules.ghSessions, session);
+    if (own) {
+      const o = norm(rules.win ? path.win32.join(rules.ghSessions, session) : path.posix.join(rules.ghSessions, session));
+      if (f === o || f.startsWith(`${o}${sep}`)) return true;
+    }
+  }
+  if (rules.win && rules.pathDirs.length) {
+    const ext = path.win32.extname(f);
+    if (!rules.execExts.includes(ext)) return false;
+    const parent = path.win32.dirname(f);
+    const self = f.slice(0, f.length - ext.length);
+    for (const d of rules.pathDirs) {
+      const dl = norm(d);
+      if (parent === dl || self === dl) return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -137,8 +270,11 @@ export function readAllowLinux(root: string): AllowEntry[] {
 }
 
 /** The allowlist the helper gets on this platform. */
-export function readAllowFor(platform: NodeJS.Platform, env: NodeJS.ProcessEnv, root: string): AllowEntry[] {
-  return platform === 'darwin' ? readAllowMac(root) : platform === 'linux' ? readAllowLinux(root) : readAllowWin(env, root);
+export function readAllowFor(platform: NodeJS.Platform, env: NodeJS.ProcessEnv, root: string, daemon?: DaemonFolder): AllowEntry[] {
+  if (platform === 'win32') return readAllowWin(env, root, daemon);
+  // the daemon's runtimes, gh shim and code are r411 (a) on every OS (the same harness layout); on macOS and Linux the daemon's
+  // folder is inside the work folder on every machine today, so these add nothing there
+  return [...(platform === 'darwin' ? readAllowMac(root) : readAllowLinux(root)), ...daemonEntries(daemon, root, path.posix)];
 }
 
 /**
@@ -271,6 +407,7 @@ export class ReadLog {
   private readyAt = 0;
   private firstStat = true;
   private day = '';
+  private rules: ReadAllowRules = { win: false, pathDirs: [], execExts: [] };
   private flagged = new Set<string>();
   private lines = 0;
   private unflagged = 0;
@@ -528,7 +665,17 @@ export class ReadLog {
     let error: string | undefined;
     child.stdin?.on('error', () => undefined);
     child.on('error', (e) => (error = e.message));
-    const allow = readAllowFor(this.platform, this.d.env ?? process.env, this.d.root!);
+    // r411 (a): the daemon's own folder, with its runtimes' names as they are now (an update restarts the daemon and this)
+    let names: string[] = [];
+    try {
+      names = fs.readdirSync(this.d.appDir);
+    } catch {
+      // no folder yet: no runtimes to allow
+    }
+    const daemon = { dir: this.d.appDir, names };
+    const env = this.d.env ?? process.env;
+    const allow = readAllowFor(this.platform, env, this.d.root!, daemon);
+    this.rules = readAllowRules(this.platform, env, this.d.root!, daemon);
     for (const a of allow) child.stdin?.write(`${a.exact ? 'exact' : 'allow'} ${a.path}\n`);
     // w6715: an orphaned Low process counts as a worker's only when it runs a program from here or carries FF_SESSION_ID
     child.stdin?.write(`work ${this.d.root}\n`);
@@ -606,6 +753,8 @@ export class ReadLog {
       }
     }
     const who = this.sessions.get(`${r.root}:${r.rootAt}`);
+    // r411 (a) entries the helper cannot say: a PATH folder's program lookup, a run's own gh-app session folder
+    if (readAllowedFor(this.rules, r.path, who?.session)) return;
     const entry = JSON.stringify({ t: t.toISOString(), session: who?.session ?? null, ...(who?.sandbox ? { sandbox: who.sandbox } : {}), pid: r.pid, image: r.image, path: r.path });
     if (this.bytes < READ_LOG_MAX_BYTES) {
       try {
