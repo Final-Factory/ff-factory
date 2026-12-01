@@ -140,13 +140,16 @@ const RESUME_WITHIN_MS = 6 * 3_600_000;
  */
 export const OFFLINE_ALERT_MS = { value: 30 * 60_000 };
 /**
- * The offline backstop (w6784): a daemon offline BACKSTOP_MS while its computer answers ssh, which the offline redeploy
- * leaves alone (a worker root install such as BEAST, or one with agents running), gets one `machine_daemon restart` at
- * most every 30 minutes; on Windows that asks its supervisor for a fresh daemon (docs/machines.md, "A daemon stuck
- * mid-exit"). BEAST on 2026-11-28 stayed offline from 07:41Z until a person acted. Warn-only first: 'warn' says what it
- * would do; 'enforce' does it; 'off'. FF_DAEMON_BACKSTOP overrides. Exported for tests.
+ * The offline backstop (w6784): the daemon of a worker root install such as BEAST (never redeployed over ssh), offline
+ * afterMs while its computer answers ssh and silent (it has not dialled the portal for dialMs), gets one `machine_daemon
+ * restart` at most every everyMs, counted across portal restarts (Machine.backstopAt); on Windows that asks its supervisor
+ * for a fresh daemon (docs/machines.md, "A daemon stuck mid-exit"). BEAST on 2026-11-28 stayed offline from 07:41Z until a
+ * person acted. w6806: a daemon that still dials (every 30 to 40 s) is running, and its link fails on the portal's side:
+ * on 2026-11-30 the portal's stalled event loop dropped every daemon's link for an hour and warned for LothDesktop and
+ * Biscuit, which a restart would not have helped. Warn-only first: 'warn' says what it would do; 'enforce' does it; 'off'.
+ * FF_DAEMON_BACKSTOP overrides. Exported for tests.
  */
-export const DAEMON_BACKSTOP = { mode: 'warn' as 'off' | 'warn' | 'enforce', afterMs: 10 * 60_000, everyMs: 30 * 60_000 };
+export const DAEMON_BACKSTOP = { mode: 'warn' as 'off' | 'warn' | 'enforce', afterMs: 10 * 60_000, everyMs: 30 * 60_000, dialMs: 5 * 60_000 };
 export function backstopMode(): 'off' | 'warn' | 'enforce' {
   const env = process.env.FF_DAEMON_BACKSTOP;
   return env === 'off' || env === 'warn' || env === 'enforce' ? env : DAEMON_BACKSTOP.mode;
@@ -927,8 +930,8 @@ export class MachineManager {
   /** When each machine was last seen going offline (or this server started without it). */
   private offlineSince = new Map<string, number>();
   private lastAutoDeploy = new Map<string, number>();
-  /** w6784: when the offline backstop last acted (or, warn-only, said it would) per machine. */
-  private lastBackstop = new Map<string, number>();
+  /** w6806: when each machine's daemon last dialled the portal (a link opened, or one the tailnet gate refused). */
+  private lastDial = new Map<string, number>();
   /** The outside-watch config for a machine (null: it does not watch; wired by index.ts). */
   outsideWatchFor?: (machineId: string) => OutsideWatchConfig | null;
 
@@ -1393,13 +1396,16 @@ export class MachineManager {
       if (m.daemonStopped) continue; // stopped on purpose (machine_daemon stop): it stays down until started
       if (m.relocatedTo) continue; // sent to another portal (relocate): a redeploy from here would pull it back
       if (m.awaitingInstall) continue; // a record waiting for its worker installer (add_machine worker_install, w676)
-      // A worker root install (w513) is started and updated on its computer, never redeployed over ssh; the backstop
-      // below may still restart it.
-      const why = m.root ? undefined : redeployDue({ status: m.status, deploying: this.deploying.has(m.id), liveAgents: this.liveCount(m.id) }, now - this.offlineSince.get(m.id)!, now - (this.lastAutoDeploy.get(m.id) ?? 0));
-      if (!why) {
+      // A worker root install (w513) is started and updated on its computer, never redeployed over ssh: only the backstop
+      // restarts it. Every other machine is the redeploy's, even between its tries (w6806, w6801's finding: the backstop
+      // there alternated with the redeploy); its live agents do not keep it from the redeploy either, since a dropped link
+      // marks them not live.
+      if (m.root) {
         await this.backstop(m, now, reachable, done);
         continue;
       }
+      const why = redeployDue({ status: m.status, deploying: this.deploying.has(m.id), liveAgents: this.liveCount(m.id) }, now - this.offlineSince.get(m.id)!, now - (this.lastAutoDeploy.get(m.id) ?? 0));
+      if (!why) continue;
       // The portal's own host needs no ssh: it is always there when this code runs.
       if (!m.local && !(await reachable(m.host))) continue;
       this.lastAutoDeploy.set(m.id, now);
@@ -1415,17 +1421,22 @@ export class MachineManager {
   }
 
   /**
-   * The offline backstop (w6784, DAEMON_BACKSTOP): one `machine_daemon restart` for a daemon offline afterMs while ssh
-   * answers, which the redeploy above left alone; at most every everyMs. Warn-only says what it would run.
+   * The offline backstop (w6784, DAEMON_BACKSTOP): one `machine_daemon restart` for a worker root install's daemon offline
+   * afterMs and silent dialMs while ssh answers; at most every everyMs, across portal restarts. Warn-only says what it would
+   * run.
    */
   private async backstop(m: Machine, now: number, reachable: (host: string) => Promise<boolean>, done: string[]) {
     const mode = backstopMode();
     if (mode === 'off' || m.local) return;
+    // No sshd there by design (w4674): the probe would fail on every tick, up to 20 s each in this one-at-a-time loop.
+    if (m.noSsh) return;
     if (this.deploying.has(m.id) || m.status === 'deploying') return;
     const offline = now - this.offlineSince.get(m.id)!;
-    if (offline < DAEMON_BACKSTOP.afterMs || now - (this.lastBackstop.get(m.id) ?? 0) < DAEMON_BACKSTOP.everyMs) return;
+    if (offline < DAEMON_BACKSTOP.afterMs || now - (Date.parse(m.backstopAt ?? '') || 0) < DAEMON_BACKSTOP.everyMs) return;
+    // w6806: a daemon that dialled lately runs; its link fails on this side (a stalled portal, the tailnet gate).
+    if (now - (this.lastDial.get(m.id) ?? 0) < DAEMON_BACKSTOP.dialMs) return;
     if (!(await reachable(m.host))) return;
-    this.lastBackstop.set(m.id, now);
+    this.update(m.id, { backstopAt: new Date(now).toISOString() });
     const mins = Math.round(offline / 60_000);
     if (mode === 'warn') {
       this.report?.(`[machines] backstop (w6784, warn-only): ${m.id} has been offline ${mins} min while ssh reaches it; enforced, the portal would run machine_daemon restart on it now (docs/machines.md, "The offline backstop").`);
@@ -2753,6 +2764,7 @@ export class MachineManager {
     const cred = this.credential(req.headers.authorization);
     const m = cred ? this.store.machines.get(cred.id) : undefined;
     if (!m) return undefined;
+    this.lastDial.set(m.id, now);
     console.warn(`machine ${m.id}: link refused by machineLinkTailnet (enforce) from ${address}: ${why}`);
     const last = this.linkRefusedAt.get(m.id);
     if (last !== undefined && now - last < 60 * 60_000) return m.id;
@@ -2851,6 +2863,7 @@ export class MachineManager {
     if (old) old.ws.close(4000, 'replaced by a newer connection');
     const link: { ws: WebSocket; lastPong: number; since: number; hash?: string } = { ws, lastPong: Date.now(), since: Date.now(), ...(hash ? { hash } : {}) };
     this.links.set(id, link);
+    this.lastDial.set(id, link.since);
     ws.on('pong', () => {
       link.lastPong = Date.now();
       if (this.links.get(id) === link && this.voiceDown.get(id)?.kind === 'silent') this.voiceDown.delete(id);

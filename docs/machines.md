@@ -186,14 +186,33 @@ reboots ("Build the live stage now; it gets its own independent review before it
   stays refused by the guard (`runsPowerOff`). Tests never reach the real reboot: their rig (`supervisorWinRig.ts`) replaces both
   calls with fakes and refuses a script that still has either.
 
-**The offline backstop (w6784).** The offline redeploy above leaves two kinds of machine alone: a worker root install
-(BEAST, started on its computer, never redeployed over ssh) and one with agents running. BEAST stayed offline from 07:41Z
-on 2026-11-28 until a person acted. So for such a daemon, offline 10 minutes while its computer answers ssh, the portal
-runs one `machine_daemon restart` at most every 30 minutes (`server/machines.ts` `backstop`, `DAEMON_BACKSTOP`); on
-Windows that asks its supervisor for a fresh daemon, as above. It is warn-only first: it posts `[machines] backstop
-(w6784, warn-only): ... would run machine_daemon restart` instead. `FF_DAEMON_BACKSTOP=enforce` in the portal's
-environment (or `DAEMON_BACKSTOP.mode`) makes it act, `off` turns it off. A daemon stopped on purpose, relocated, or
-waiting for its installer is left alone, and so is a computer ssh does not reach.
+**The offline backstop (w6784).** The offline redeploy above never touches a worker root install (BEAST: started on its
+computer, never redeployed over ssh). BEAST stayed offline from 07:41Z on 2026-11-28 until a person acted. So for a root
+install's daemon that has been offline 10 minutes, has not dialled the portal for 5 minutes, and whose computer answers
+ssh, the portal runs one `machine_daemon restart` at most every 30 minutes (`server/machines.ts` `backstop`,
+`DAEMON_BACKSTOP`). On Windows that asks its supervisor for a fresh daemon, as above. It is warn-only first: it posts
+`[machines] backstop (w6784, warn-only): ... would run machine_daemon restart` instead. `FF_DAEMON_BACKSTOP=enforce` in
+the portal's environment (or `DAEMON_BACKSTOP.mode`) makes it act, and `off` turns it off. It leaves alone a daemon
+stopped on purpose, relocated or waiting for its installer, a computer ssh does not reach, and a `noSsh` install (w4674).
+
+What w6806 changed after three days of warn-only lines (2026-11-28 to 12-01):
+- **A daemon that still dials is running.** The only two warnings (LothDesktop at 09:17Z and Biscuit at 09:32Z on
+  2026-11-30) were wrong. They came while the portal itself was failing: its event loop stalled for seconds at a time,
+  `/api/health` did not answer, and it was restarted about every 10 minutes after the 8cf5e26e3 rollback. Every daemon
+  (m5, BEAST, LothDesktop and Biscuit) kept dialling about every 30 s and lost each link 2 to 3 s later. A restart would
+  not have helped. The portal now notes each dial (an opened link, or one the tailnet gate refused) and holds the backstop
+  until a daemon has been silent for `dialMs` (5 min). BEAST's daemon stuck mid-exit on 11-28 dialled nothing.
+- **Root installs only.** An ordinary ssh install is the redeploy's, even between its 30-minute tries. Before, the
+  backstop also reached those, so enforce would have alternated redeploys and restarts (w6801's finding). "One with agents
+  running" never applied while offline: a dropped link marks every agent there not live (`liveFlag`), so the redeploy
+  treats that machine like any other.
+- **The 30 minutes hold across portal restarts.** When it last acted is kept on the machine record (`backstopAt`). Before,
+  it was kept in memory, so a portal restart let it act again 10 minutes later.
+- **Agents keep running through a restart because agent hosts are detached (w605), not because of a check.** Measured on
+  BEAST on 2026-10-07 ("Why detached" below): node's own job ends only its plain children, and Task Scheduler's stop ends
+  only the task's process. `controlDaemon`'s live-agent refusal does not fire for an offline machine (its count is 0).
+  Before enforce, run `machine_daemon restart` once on a root install (BEAST) with an agent running there, and check that
+  the supervisor brings the daemon back and the agent runs on.
 
 **The probe guard (w6784, `server/probeGuard.ts`).** Every program run with a timeout through `execFileOffThread`
 (`server/spawnThread.ts`, so `run()` too) or `runOffThread` (`server/hostProbe.ts`) is a probe of a kind: its `probe` name,
