@@ -1,5 +1,5 @@
 import { SOCKET_PING_MS } from '../../shared/types';
-import { SOCKET_CONNECT_TIMEOUT_MS, socketBackoffMs, socketVerdict } from '../../shared/socketPolicy';
+import { SOCKET_CONNECT_TIMEOUT_MS, socketBackoffMs, socketSpareExpired, socketVerdict } from '../../shared/socketPolicy';
 import type {
   Report,
   ReportHit,
@@ -367,6 +367,12 @@ export function connectSocket(h: SocketHandlers): () => void {
   /** When the attempt in `ws` started, and whether it has opened. */
   let startedAt = 0;
   let opened = false;
+  // w7545: an attempt past SOCKET_CONNECT_TIMEOUT_MS is kept here, still connecting, while a new one tries beside it;
+  // whichever opens first is the page's socket and the other is closed. On 2026-12-01 lothsahn's attempts took 7-9.5 s
+  // to reach the portal, and closing each at 10 s threw away ones the server had already taken: one reconnect became
+  // two or three of them, 15-30 s. A hung one (w5318) still never holds the page: the new attempt goes on without it.
+  let spare: WebSocket | null = null;
+  let spareAt = 0;
   // Why the next socket opens, told to the server in its URL so its log can explain a drop (w4723, server/pageSockets.ts):
   // first, closed (the socket closed; code is the close code this page saw), error (an attempt never opened), stale (the
   // watchdog heard nothing for SOCKET_STALE_MS), visible (a tab coming back found its socket silent), online (the network
@@ -421,7 +427,17 @@ export function connectSocket(h: SocketHandlers): () => void {
     }, SOCKET_CONNECT_TIMEOUT_MS);
     sock.onopen = () => {
       clearTimeout(hung);
-      if (ws !== sock) return;
+      if (sock === spare) {
+        // The slow attempt won: it is the page's socket now, and the one tried beside it (or the wait for it) goes.
+        spare = null;
+        if (ws) drop(ws);
+        clearTimeout(timer);
+        ws = sock;
+      } else if (ws !== sock) return;
+      else if (spare) {
+        drop(spare);
+        spare = null;
+      }
       opened = true;
       openAt = performance.now();
       openEpoch = Date.now();
@@ -452,6 +468,11 @@ export function connectSocket(h: SocketHandlers): () => void {
     };
     sock.onclose = async (e) => {
       clearTimeout(hung);
+      if (sock === spare) {
+        // The kept slow attempt failed after all: the attempt beside it carries on.
+        spare = null;
+        return;
+      }
       if (ws !== sock) return;
       ws = null;
       if (stopped) return;
@@ -488,8 +509,21 @@ export function connectSocket(h: SocketHandlers): () => void {
     );
   };
 
-  // Replace the socket in `ws` now: an open one gone silent, or an attempt that hung. Its onclose, if it ever comes, is
-  // then ignored (ws no longer points at it). `now`: try again at once (a tab coming back), else after the backoff.
+  /** Close an attempt or socket the page no longer wants, without its close counting as a failure. */
+  const drop = (sock: WebSocket) => {
+    sock.onopen = null;
+    sock.onclose = null;
+    sock.onmessage = null;
+    try {
+      sock.close();
+    } catch {
+      // Already closing.
+    }
+  };
+
+  // Replace the socket in `ws` now: an open one gone silent, or an attempt that is slow or hung. An open one is closed
+  // (its onclose, if it ever comes, is then ignored: ws no longer points at it); an attempt still connecting is kept as
+  // the spare (w7545) and the oldest spare closed. `now`: try again at once (a tab coming back), else after the backoff.
   const abandon = (reason: 'stale' | 'visible' | 'timeout', now: boolean) => {
     const dead = ws;
     if (!dead || stopped) return;
@@ -502,8 +536,9 @@ export function connectSocket(h: SocketHandlers): () => void {
       lostAt = heard;
       now = true;
     } else {
-      dead.onclose = null;
-      dead.close();
+      if (spare) drop(spare);
+      spare = dead;
+      spareAt = startedAt;
       why = 'timeout';
       tries++;
       h.onStatus('closed');
@@ -542,6 +577,11 @@ export function connectSocket(h: SocketHandlers): () => void {
   document.addEventListener('visibilitychange', wake);
   window.addEventListener('online', wake);
   const watchdog = setInterval(() => {
+    // A spare that has had two timeouts' time and still not opened has hung (w5318): it goes.
+    if (spare && socketSpareExpired(spareAt, Date.now())) {
+      drop(spare);
+      spare = null;
+    }
     const v = verdict();
     if (v !== 'keep') abandon(v, false);
   }, SOCKET_PING_MS);
@@ -554,5 +594,7 @@ export function connectSocket(h: SocketHandlers): () => void {
     document.removeEventListener('visibilitychange', wake);
     window.removeEventListener('online', wake);
     ws?.close();
+    if (spare) drop(spare);
+    spare = null;
   };
 }
