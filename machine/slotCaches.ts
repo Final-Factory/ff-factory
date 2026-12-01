@@ -89,9 +89,8 @@ export interface SlotCacheTool {
  * NuGet: `<id>/<version>` with `.nupkg.metadata`, which NuGet writes last. Playwright: one folder per browser revision with
  * INSTALLATION_COMPLETE. UPM's cache is a registry mirror, named by package and version. .NET's CLI home holds a
  * first-run sentinel and tool shims: the slot's own. cargo (w5616): CARGO_HOME, the slot's own and never merged back,
- * because cargo trusts what sits in it (`registry/src` is unpacked source it builds as is, and a `.crate` already in
- * `registry/cache` is not checked again), so one slot's entry must never reach another; a crate the seed lacks is
- * downloaded once per slot. ffu-slot `take` keeps it (sharedCaches.ts workerCargoHome keeps a home inside the root).
+ * because cargo trusts what sits in it (`registry/src` is unpacked source it builds as is), so one slot's entry must never
+ * reach another; a crate the seed lacks is downloaded once per slot. ffu-slot `take` keeps it (sharedCaches.ts workerCargoHome keeps a home inside the root).
  */
 export const SLOT_CACHE_TOOLS: readonly SlotCacheTool[] = [
   {

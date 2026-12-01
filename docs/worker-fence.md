@@ -1338,9 +1338,8 @@ slot-owned (`slotOwnedTop`). The editors' entries beside it in `home` (`.config`
 `cache/slots/<sandbox>/cargo`, made from `cache/cargo` like the other slot caches (`machine/slotCaches.ts` `SLOT_CACHE_TOOLS`),
 and `cache/cargo` becomes a seed: watched under warn, read-only under on (`machine/sharedLockPaths.ts` `SHARED_SEED_DIRS`).
 `ffu-slot take` keeps it, because `workerCargoHome` keeps a CARGO_HOME inside the root. Unlike uv, pip or npm, nothing is
-merged back into the seed: cargo trusts what sits in its home (`registry/src` is unpacked source it builds as is, and a
-`.crate` already in `registry/cache` is not checked again), so one slot's entry must never reach another. A crate the seed
-lacks is downloaded once per slot. The cost is one copy of the seed per sandbox: 619 MB on biscuit (measured 2026-12-01,
+merged back into the seed: cargo trusts what sits in its home (`registry/src` is unpacked source it builds as is), so one
+slot's entry must never reach another. A crate the seed lacks is downloaded once per slot. The cost is one copy of the seed per sandbox: 619 MB on biscuit (measured 2026-12-01,
 `du -sh cache/cargo`). Where the daemon's CARGO_HOME sits elsewhere in the root (LothDesktop's `tools/cargo`), `cache/cargo`
 may be empty, and each slot then downloads its crates once.
 
