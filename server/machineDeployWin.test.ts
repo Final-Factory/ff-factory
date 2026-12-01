@@ -7,6 +7,7 @@ import { spawn, execFileSync } from 'node:child_process';
 import type { AddressInfo } from 'node:net';
 import { WebSocketServer } from 'ws';
 import * as win from './machineDeployWin.ts';
+import { KEEPER_MARK } from '../machine/longRuns.ts';
 import { bundle, daemonConfig, macControlScript, parseWinProbe, pickRepo, platformOfUname, probeSlug, TASK_ALREADY_RUNNING, winControlAnswer } from './machineDeploy.ts';
 import { SSH_REACHABLE_ARGS, daemonLogPath, machineForPath } from './machines.ts';
 import { checkShell } from './guard.ts';
@@ -86,6 +87,8 @@ test('windows: scripts are pure ASCII even for a user named Björn (the input ma
 
 test('windows: the stop spares the Unity editor and Hub (the user\'s), and holds the task off while it kills', () => {
   const s = win.controlScript('stop');
+  assert.ok(s.includes(`$Agents.IsPresent '${win.KEEPER_RX}'`), 'a long run\'s keeper is spared like an agent host (w6367), by its exact form');
+  assert.ok(!s.includes(`$hosts += '${KEEPER_MARK}'`), 'not by the mark anywhere in a command line (review w7429)');
   assert.match(s, /-notmatch '\^\(Unity\( Hub\)\?\|Runner\\\.\(Listener\|Worker\)\)\\\.exe\$'/, 'Unity and Unity Hub, a CI runner (w7269), and their children are left running');
   assert.ok(s.indexOf('Disable-ScheduledTask') < s.indexOf('Stop-Process -Id') && s.indexOf('Stop-Process -Id') < s.indexOf('Enable-ScheduledTask'), 'disabled while killing, so restart-on-failure cannot bring it back');
   assert.match(s, /'app\\machine\\daemon\.ts'/);
@@ -103,6 +106,17 @@ test('windows (real PowerShell): the stop walks to real children only; a process
     { ProcessId: 760, ParentProcessId: 748, Name: 'node.exe', CommandLine: 'node -e shell', At: 1791655211 },
     { ProcessId: 764, ParentProcessId: 760, Name: 'conhost.exe', CommandLine: 'conhost.exe 0x4', At: 1791655211 },
     { ProcessId: 770, ParentProcessId: 748, Name: 'node.exe', CommandLine: 'node C:\\ff\\app\\machine\\agentHost.ts x', At: 1791655212 },
+    // w6367: a long run's keeper (KEEPER_SCRIPT opens with KEEPER_MARK) and the night under it
+    { ProcessId: 780, ParentProcessId: 748, Name: 'node.exe', CommandLine: `C:\\low\\node.exe -e "/*${KEEPER_MARK}*/const{spawn}=require(1)" bash.exe`, At: 1791655213 },
+    { ProcessId: 782, ParentProcessId: 780, Name: 'bash.exe', CommandLine: 'bash.exe nightly_run.sh', At: 1791655213 },
+    // the same through the Low node copy (machine/lowIntegrity.ts LOW_COPY_NAME), its path quoted
+    { ProcessId: 784, ParentProcessId: 748, Name: 'node-123-456-2.exe', CommandLine: `"C:\\ff\\tools\\low\\node-123-456-2.exe" -e "/*${KEEPER_MARK}*/const{spawn}=require(1)" bash.exe`, At: 1791655213 },
+    // review w7429: the mark elsewhere is no keeper. A git grep under the daemon goes with it; outside the daemon's tree,
+    // -Agents takes neither a node with the mark in a later argument nor one whose mark is in other case
+    { ProcessId: 786, ParentProcessId: 748, Name: 'git.exe', CommandLine: `git.exe grep ${KEEPER_MARK}`, At: 1791655213 },
+    { ProcessId: 794, ParentProcessId: 600, Name: 'node.exe', CommandLine: `node.exe C:\\t\\x.js C:\\a\\node.exe -e "/*${KEEPER_MARK}*/x"`, At: 1791655213 }, // review w7430 minor 1
+    { ProcessId: 790, ParentProcessId: 600, Name: 'node.exe', CommandLine: `node.exe -e "1" "/*${KEEPER_MARK}*/"`, At: 1791655213 },
+    { ProcessId: 792, ParentProcessId: 600, Name: 'NODE.EXE', CommandLine: `C:\\x\\NODE.EXE -e "/*${KEEPER_MARK.toUpperCase()}*/"`, At: 1791655213 },
     { ProcessId: 772, ParentProcessId: 748, Name: 'Unity.exe', CommandLine: 'Unity.exe -projectPath D:\\FF', At: 1791655212 },
     { ProcessId: 860, ParentProcessId: 748, Name: 'wininit.exe', CommandLine: '', At: 1791615601 },
     { ProcessId: 976, ParentProcessId: 860, Name: 'services.exe', CommandLine: '', At: 1791615602 },
@@ -112,11 +126,11 @@ test('windows (real PowerShell): the stop walks to real children only; a process
     const script = `${win.KILL_SET}
 $procs = ConvertFrom-Json $env:FF_PROCS
 $all = @($procs | ForEach-Object { [pscustomobject]@{ ProcessId = $_.ProcessId; ParentProcessId = $_.ParentProcessId; Name = $_.Name; CommandLine = $_.CommandLine; CreationDate = [DateTimeOffset]::FromUnixTimeSeconds($_.At).UtcDateTime } })
-(Get-FFKillSet $all @('C:\\ff\\app\\machine\\daemon.ts') @('C:\\ff\\app\\machine\\agentHost.ts') $${agents ? 'true' : 'false'}) -join ','`;
+(Get-FFKillSet $all @('C:\\ff\\app\\machine\\daemon.ts') @('C:\\ff\\app\\machine\\agentHost.ts') $${agents ? 'true' : 'false'} '${win.KEEPER_RX}') -join ','`;
     return execFileSync(powershell!, ['-NoProfile', '-NonInteractive', '-Command', script], { env: { ...process.env, FF_PROCS: JSON.stringify(procs) }, encoding: 'utf8' }).trim();
   };
-  assert.equal(run(false), '748,760,764', 'the daemon, its shell and the shell\'s console; not the agent host, Unity, nor wininit and the runner below it');
-  assert.equal(run(true), '748,760,770,764', 'a stop with -Agents takes the host too');
+  assert.equal(run(false), '748,760,786,764', 'the daemon, its shell and the shell\'s console, and a git grep that names the mark (review w7429); not the agent host, a long run\'s keeper (node or its Low copy) or its night (w6367), Unity, nor wininit and the runner below it');
+  assert.equal(run(true), '748,780,784,760,770,786,782,764', 'a stop with -Agents takes the host and the long runs\' keepers too, but no node whose mark is out of place or in other case (790, 792)');
 });
 
 test('windows: the task runs at logon of this user, in their session, not elevated, at normal priority, forever', () => {
