@@ -102,6 +102,79 @@ export function addMcpStatusDir(dir: string) {
 }
 
 /**
+ * w7451 (review w7444 of #1816): a status file's text and mtime, read only when it is a plain file of at most 1 MB, else
+ * undefined. Workers can write the status folders (the shared `<root>/home/.unity-mcp`, on macOS ~/.unity-mcp, and each slot's
+ * own `home/editors/<sandbox>/.unity-mcp`), and the daemon reads them on its loop: a FIFO planted under a status file's name
+ * held a plain readFileSync until something wrote to it (w7444 measured 8 s, cut by an alarm). Opened non-blocking (a pipe
+ * opens at once and is then refused by its type) and not through a link at the name (O_NOFOLLOW, macOS and Linux; Windows
+ * has neither flag, and no FIFO can be made in a folder there). The checks are on the open file.
+ */
+const STATUS_OPEN = fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0) | (fs.constants.O_NOFOLLOW ?? 0);
+const STATUS_MAX_BYTES = 1 << 20;
+export function readStatusText(file: string): { text: string; mtimeMs: number } | undefined {
+  let fd: number;
+  try {
+    fd = fs.openSync(file, STATUS_OPEN);
+  } catch {
+    return undefined;
+  }
+  try {
+    const st = fs.fstatSync(fd);
+    if (!st.isFile() || st.size > STATUS_MAX_BYTES) return undefined;
+    return { text: fs.readFileSync(fd, 'utf8').replace(/^﻿/, ''), mtimeMs: st.mtimeMs };
+  } catch {
+    return undefined;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/** readStatusText off the loop (w6639's readStatusFilesAsync): the same checks, with fs.promises. */
+export async function readStatusTextAsync(file: string): Promise<{ text: string; mtimeMs: number } | undefined> {
+  let fh: fs.promises.FileHandle;
+  try {
+    fh = await fs.promises.open(file, STATUS_OPEN);
+  } catch {
+    return undefined;
+  }
+  try {
+    const st = await fh.stat();
+    if (!st.isFile() || st.size > STATUS_MAX_BYTES) return undefined;
+    return { text: (await fh.readFile('utf8')).replace(/^﻿/, ''), mtimeMs: st.mtimeMs };
+  } catch {
+    return undefined;
+  } finally {
+    await fh.close().catch(() => undefined);
+  }
+}
+
+/**
+ * w7451 (review w7444 of #1816): the sandbox whose own editor home holds status folder `dir` (`<root>/home/editors/<sandbox>/.unity-mcp`,
+ * w5616), else undefined. That folder stays writable to its sandbox's worker under the per-slot fence, and the newest status
+ * file wins (bridgeInfo, McpScopes.sync), so a file there naming another sandbox's project could take that sandbox's bridge.
+ */
+export function statusDirSandbox(dir: string): string | undefined {
+  const d = path.resolve(dir);
+  if (path.basename(d) !== '.unity-mcp') return undefined;
+  const home = path.dirname(d);
+  const editors = path.dirname(home);
+  if (path.basename(editors) !== 'editors' || path.basename(path.dirname(editors)) !== 'home') return undefined;
+  return path.basename(home);
+}
+
+/**
+ * Whether a status file in `dir` may speak for `projectPath`: always outside a sandbox's own editor home; inside one, only for
+ * a project whose folder is named as that sandbox (a sandbox's project is `<sandboxRoot>/<sandbox>`, and the ids are unique on
+ * a machine, so no other sandbox's project can match). Compared as normProject does (case and slashes).
+ */
+export function statusTrusted(dir: string, projectPath: string): boolean {
+  const sandbox = statusDirSandbox(dir);
+  if (sandbox === undefined) return true;
+  const p = normProject(projectPath);
+  return p.slice(p.lastIndexOf('/') + 1) === sandbox.toLowerCase();
+}
+
+/**
  * The bridge's port and reloading flag for a project, from the status folders (unity-mcp-status-*, unity-mcp-port-*).
  * Several folders (w5540): the one holding the project's newest status file answers, so a fenced editor's live file in
  * the root wins over what an unfenced one left in ~/.unity-mcp.
@@ -129,8 +202,10 @@ export function bridgeInfo(project: string, dir: string | string[] = mcpStatusDi
   for (const n of names) {
     if (!/^unity-mcp-(status|port)-.+\.json$/.test(n)) continue;
     try {
-      const j = JSON.parse(fs.readFileSync(path.join(dir, n), 'utf8')) as { project_path?: string; unity_port?: number; reloading?: boolean };
-      if (!j.project_path || normProject(j.project_path) !== want) continue;
+      const read = readStatusText(path.join(dir, n));
+      if (!read) continue; // not a plain file (w7451), or being written
+      const j = JSON.parse(read.text) as { project_path?: string; unity_port?: number; reloading?: boolean };
+      if (!j.project_path || normProject(j.project_path) !== want || !statusTrusted(dir, j.project_path)) continue;
       if (n.startsWith('unity-mcp-status-')) {
         out.reloading = !!j.reloading;
         out.port = out.port ?? j.unity_port;
@@ -164,10 +239,10 @@ export function bridgeUpSince(project: string, since: number | undefined, dir: s
   for (const n of names) {
     if (!/^unity-mcp-status-.+\.json$/.test(n)) continue;
     try {
-      const f = path.join(dir, n);
-      if (fs.statSync(f).mtimeMs < since) continue;
-      const j = JSON.parse(fs.readFileSync(f, 'utf8')) as { project_path?: string };
-      if (j.project_path && normProject(j.project_path) === want) return true;
+      const read = readStatusText(path.join(dir, n));
+      if (!read || read.mtimeMs < since) continue;
+      const j = JSON.parse(read.text) as { project_path?: string };
+      if (j.project_path && normProject(j.project_path) === want && statusTrusted(dir, j.project_path)) return true;
     } catch {
       // being written; next look
     }
@@ -188,9 +263,10 @@ function newestStatus(project: string, dir: string): number {
   for (const n of names) {
     if (!/^unity-mcp-status-.+\.json$/.test(n)) continue;
     try {
-      const f = path.join(dir, n);
-      const j = JSON.parse(fs.readFileSync(f, 'utf8').replace(/^﻿/, '')) as { project_path?: string };
-      if (j.project_path && normProject(j.project_path) === want) at = Math.max(at, fs.statSync(f).mtimeMs);
+      const read = readStatusText(path.join(dir, n));
+      if (!read) continue;
+      const j = JSON.parse(read.text) as { project_path?: string };
+      if (j.project_path && normProject(j.project_path) === want && statusTrusted(dir, j.project_path)) at = Math.max(at, read.mtimeMs);
     } catch {
       // being written; next look
     }

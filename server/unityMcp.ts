@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { mcpStatusDirs, normProject } from './unityHang.ts';
+import { mcpStatusDirs, normProject, readStatusText, readStatusTextAsync, statusTrusted } from './unityHang.ts';
 
 // ---------------------------------------------------------------- one editor per sandbox
 
@@ -33,11 +33,12 @@ export function readStatusFiles(dir: string | string[] = mcpStatusDirs()): Statu
   const out: StatusFile[] = [];
   for (const name of names) {
     try {
-      const file = path.join(dir, name);
-      // Some editors write a byte order mark.
-      const text = fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '');
-      const j = JSON.parse(text) as { project_path?: string; unity_port?: number };
-      if (j.project_path) out.push({ name, project: normProject(j.project_path), port: typeof j.unity_port === 'number' ? j.unity_port : undefined, mtimeMs: fs.statSync(file).mtimeMs, text });
+      // A plain file only (w7451: a planted FIFO held this read); some editors write a byte order mark, which it strips.
+      const read = readStatusText(path.join(dir, name));
+      if (!read) continue;
+      const j = JSON.parse(read.text) as { project_path?: string; unity_port?: number };
+      // w7451: a sandbox's own editor home speaks only for that sandbox's project (statusTrusted).
+      if (j.project_path && statusTrusted(dir, j.project_path)) out.push({ name, project: normProject(j.project_path), port: typeof j.unity_port === 'number' ? j.unity_port : undefined, mtimeMs: read.mtimeMs, text: read.text });
     } catch {
       // being written; next poll
     }
@@ -59,11 +60,11 @@ export async function readStatusFilesAsync(dir: string | string[] = mcpStatusDir
   }
   const read = async (name: string): Promise<StatusFile | undefined> => {
     try {
-      const file = path.join(dir, name);
-      const text = (await fs.promises.readFile(file, 'utf8')).replace(/^﻿/, '');
-      const j = JSON.parse(text) as { project_path?: string; unity_port?: number };
-      if (!j.project_path) return undefined;
-      return { name, project: normProject(j.project_path), port: typeof j.unity_port === 'number' ? j.unity_port : undefined, mtimeMs: (await fs.promises.stat(file)).mtimeMs, text };
+      const read = await readStatusTextAsync(path.join(dir, name)); // a plain file only (w7451)
+      if (!read) return undefined;
+      const j = JSON.parse(read.text) as { project_path?: string; unity_port?: number };
+      if (!j.project_path || !statusTrusted(dir, j.project_path)) return undefined;
+      return { name, project: normProject(j.project_path), port: typeof j.unity_port === 'number' ? j.unity_port : undefined, mtimeMs: read.mtimeMs, text: read.text };
     } catch {
       return undefined; // being written; next poll
     }
