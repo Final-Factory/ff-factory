@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { run } from './proc.ts';
-import { checkoutPin, type CheckoutPin } from './checkoutPin.ts';
+import { checkoutPin, FOREIGN_FILE, pinRefusal, writeBeside, type CheckoutPin, type CheckoutPinMode } from './checkoutPin.ts';
 import { clearStaleIndexLock, clearStaleLockIn, gitFailure, STATUS_TIMEOUT_MS } from './staleGitLock.ts';
 import { parseStatus } from './gitStatus.ts';
 import { fontAtlasNoise, mayBeDynamicFont, noiseFiles } from './editorNoise.ts';
@@ -107,6 +107,8 @@ const PIN = new AsyncLocalStorage<{ dir: string; pin: CheckoutPin }>();
 export interface SaveLayout {
   commonDir?: string;
   stores?: string[];
+  /** w7100: "enforce" refuses a save (and skips a record) whose pin warns, before git writes; unset or "warn" goes on (w7089). */
+  pinMode?: CheckoutPinMode;
 }
 
 /** Run `fn` with `dir`'s git calls pinned to its own work tree and git folder (w7089). */
@@ -143,15 +145,24 @@ async function untrackedFiles(dir: string): Promise<string[]> {
  * conflict, the second moved its head, so the merge on green failed with "Head branch was modified".
  */
 async function foreignPath(dir: string): Promise<string> {
-  return path.join((await must(dir, ['rev-parse', '--absolute-git-dir'], 'finding the git dir')).trim(), 'ff-foreign-untracked.json');
+  return path.join((await must(dir, ['rev-parse', '--absolute-git-dir'], 'finding the git dir')).trim(), FOREIGN_FILE);
 }
 
 /** Record the untracked files in `dir` as not `branch`'s worker's, just after the sandbox was switched to it; returns them. */
-export async function recordForeign(dir: string, branch: string, layout?: SaveLayout): Promise<string[]> {
-  if (layout && !PIN.getStore()) return withCheckoutPin(dir, layout, () => recordForeign(dir, branch));
+export async function recordForeign(dir: string, branch: string, layout?: SaveLayout, say?: (line: string) => void): Promise<string[]> {
+  if (layout && !PIN.getStore())
+    return withCheckoutPin(dir, layout, (pin) => {
+      // w7100 (w7099's L3): the warning is said, not dropped; under enforce nothing is written (the save refuses there too).
+      if (pin.warning) {
+        if (layout.pinMode === 'enforce') throw new Error(pinRefusal(pin.warning, `the record of the untracked files already in ${dir} was not written`));
+        say?.(`${pin.warning} (recording the untracked files already in ${dir})`);
+      }
+      return recordForeign(dir, branch);
+    });
   const files = await untrackedFiles(dir);
   const at = await foreignPath(dir);
-  if (files.length) fs.writeFileSync(at, JSON.stringify({ branch, files }));
+  // w7100 (w7099's M1): never through a link a worker put at its name.
+  if (files.length) writeBeside(at, JSON.stringify({ branch, files }));
   else fs.rmSync(at, { force: true });
   return files;
 }
@@ -224,7 +235,9 @@ export const savedBranch = (branch: string, sha: string) => `ff-saved/${branch}-
  */
 export async function saveWork(opts: { dir: string; branch: string; message: string; limits?: typeof SAVE_LIMITS; env?: NodeJS.ProcessEnv; holdPush?: string } & SaveLayout): Promise<SaveResult> {
   // w7089 (the warn stage): a layout the pin does not know is said, in the notes or the refusal, and the save goes on.
+  // w7100 (enforce, per machine from the portal): refused before any git call, so the work stays uncommitted where it is.
   return withCheckoutPin(opts.dir, opts, async (pin) => {
+    if (pin.warning && opts.pinMode === 'enforce') throw new Error(pinRefusal(pin.warning, `nothing was saved: the work stays uncommitted in ${opts.dir}`));
     try {
       const res = await savePinned(opts, pin);
       if (pin.warning) res.notes.unshift(pin.warning);

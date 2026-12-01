@@ -38,7 +38,7 @@ import { MEDIUM_AGENT_VAR } from './mediumFolders.ts';
 import type { FfuSlotsReport, FfuSlotView } from '../shared/types.ts';
 import { workerCargoHome } from './sharedCaches.ts';
 import { guardRemoteSync } from '../server/remoteGuard.ts';
-import { checkoutPin, readPinEnv } from '../server/checkoutPin.ts';
+import { CHECKOUT_PIN_VAR, checkoutPin, liveCheckoutPinMode, pinRefusal, readPinEnv, type CheckoutPinMode } from '../server/checkoutPin.ts';
 import { isMainModule } from './isMain.ts';
 import { PINNED_RUST } from '../server/rustPin.ts';
 
@@ -131,6 +131,11 @@ export interface FfuSlotDeps {
   facts?: CleanupFacts;
   /** w5870: MEDIUM_AGENT_VAR, set only for a Medium agent: "warn" or "on". */
   medium?: string;
+  /**
+   * w7100: what a checkout pin's warning does (CHECKOUT_PIN_VAR, set by the daemon from the portal's checkoutPin setting):
+   * "enforce" refuses the rescue and the reset of a checkout whose layout the pin does not know; unset "warn" (w7089).
+   */
+  pinMode?: CheckoutPinMode;
   /** w7183: the pinned Rust's toolchain bin the daemon put first on the agent's PATH (FF_PINNED_RUST_BIN), or why it did not (FF_PINNED_RUST_WHY). */
   rust?: { bin?: string; why?: string };
   /** w6038: the folder the slots' core.hooksPath names; default slotHooksDir's pick (w6062). */
@@ -536,7 +541,8 @@ export function slotsReport(d: FfuSlotDeps): FfuSlotsReport {
   const slots = readSlotState(d.root).slots.map((s): FfuSlotView => {
     const j = slotFree(d, s);
     const used = slotLastUsed(d, s);
-    const head = fs.existsSync(slotCheckout(d.root, s.id)) ? d.git(['rev-parse', '--short=12', 'HEAD'], slotCheckout(d.root, s.id)) : undefined;
+    // w7100 (w7099's L4): pinned like every other read of a slot's checkout.
+    const head = fs.existsSync(slotCheckout(d.root, s.id)) ? d.git(['rev-parse', '--short=12', 'HEAD'], slotCheckout(d.root, s.id), readPinEnv({ dir: slotCheckout(d.root, s.id), commonDir: repoDir(d.root) })) : undefined;
     const holderIs = !s.holder ? undefined : !fresh ? 'unknown' : f!.live.includes(s.holder) ? 'live' : f!.resumable.includes(s.holder) ? 'stopped' : 'gone';
     return {
       id: s.id,
@@ -574,9 +580,10 @@ export function rescueWork(d: FfuSlotDeps, s: FfuSlot): FfuRescue {
   const holder = s.holder ?? s.freedFrom ?? 'unknown';
   // w7089: every call in the checkout runs in its own work tree (and, on a normal layout, its own git folder), never in one its
   // config or `.git` names (server/checkoutPin.ts). The warn stage: a layout it does not know is said, and the rescue goes on.
+  // w7100, enforce: refused before any git call, so the take fails (or the sweep skips the slot) and the checkout keeps its work.
   const pin = checkoutPin({ dir: wt, commonDir: repo });
-  if (pin.warning) d.say(`ffu-slot: ${s.id}: ${pin.warning}
-`);
+  if (pin.warning && d.pinMode === 'enforce') throw new Error(`${s.id}: ${pinRefusal(pin.warning, `${holder}'s work there was not rescued, and the slot was not reset`)}`);
+  if (pin.warning) d.say(`ffu-slot: ${s.id}: ${pin.warning}\n`);
   const inWt = (args: string[]) => d.git(args, wt, pin.env);
   const from = inWt(['symbolic-ref', '--quiet', '--short', 'HEAD']).out.trim() || undefined;
   if (inWt(['status', '--porcelain', '--untracked-files=normal']).out.trim()) {
@@ -774,6 +781,15 @@ export function writeSlotCargoConfig(root: string, id: string): void {
 }
 
 /** Put a slot's checkout on `branch` (or detached at origin/main), discarding what a stopped holder left only when it held no work. */
+/** w7100: under enforce, why a slot's checkout may be neither rescued nor reset (the pin warns about it), else undefined. */
+function pinBarred(d: FfuSlotDeps, id: string): string | undefined {
+  if (d.pinMode !== 'enforce') return undefined;
+  const wt = slotCheckout(d.root, id);
+  if (!fs.existsSync(path.join(wt, '.git'))) return undefined;
+  const { warning } = checkoutPin({ dir: wt, commonDir: repoDir(d.root) });
+  return warning ? pinRefusal(warning, 'it was skipped, its checkout neither rescued nor reset') : undefined;
+}
+
 function prepare(d: FfuSlotDeps, id: string, branch: string | undefined, base: string): void {
   const repo = repoDir(d.root);
   const wt = slotCheckout(d.root, id);
@@ -784,6 +800,10 @@ function prepare(d: FfuSlotDeps, id: string, branch: string | undefined, base: s
     must(d.git(['worktree', 'add', '--detach', '--quiet', wt, `origin/${base}`], repo), 'git worktree add');
   } else {
     // w7089: a reset and a clean in a work tree the checkout's config names would overwrite and delete files there.
+    // w7100 (w7099's L2): the same look as a rescue's, said in warn and refused under enforce before the reset.
+    const look = checkoutPin({ dir: wt, commonDir: repo });
+    if (look.warning && d.pinMode === 'enforce') throw new Error(`${id}: ${pinRefusal(look.warning, 'its checkout was not reset')}`);
+    if (look.warning) d.say(`ffu-slot: ${id}: ${look.warning}\n`);
     const old = readPinEnv({ dir: wt, commonDir: repo });
     // w7295: never reset or clean a tree that holds uncommitted or untracked changes: takeSlot saves them first (keepDirtyWork),
     // and anything still there (or a status that cannot be read) refuses the take with the checkout as it was.
@@ -868,7 +888,18 @@ export function takeSlot(d: FfuSlotDeps, o: TakeOptions = {}): string {
     let pick = mine ?? back;
     if (!pick) {
       const verdict = new Map(st.slots.map((s) => [s, slotFree(d, s)]));
-      const free = held.length < FFU_SLOTS_PER_WORKER ? st.slots.filter((s) => s.holder !== d.session && verdict.get(s)?.free) : [];
+      // w7100 (w7321's M2): under enforce a free slot whose checkout the pin refuses is skipped, not picked: picked, its rescue or
+      // reset would be refused and every take on this machine would fail on that one slot. It stays as it is, work and all.
+      const barred = (s: FfuSlot): boolean => {
+        const why = pinBarred(d, s.id);
+        if (why) {
+          verdict.set(s, { free: false, why });
+          d.say(`ffu-slot: skipped ${s.id}: ${why}
+`);
+        }
+        return !!why;
+      };
+      const free = held.length < FFU_SLOTS_PER_WORKER ? st.slots.filter((s) => s.holder !== d.session && verdict.get(s)?.free && !barred(s)) : [];
       const used = (s: FfuSlot) => Date.parse(s.usedAt ?? '') || 0;
       const onBranch = o.branch ? free.filter((s) => s.branch === o.branch) : [];
       // A slot with no work to save goes before one whose holder's work must be rescued first.
@@ -974,7 +1005,15 @@ export function sweepSlots(d: FfuSlotDeps): string[] {
       if (!d.session && holderRuns(d, s.holder)) continue;
       const f = slotFree(d, s);
       if (!f.free) continue;
-      if (f.rescue) (st.rescues ??= []).push(rescueWork(d, s));
+      if (f.rescue) {
+        // w7100: a rescue refused (enforce) or failed skips this slot, still held with its work, and the sweep goes on.
+        try {
+          (st.rescues ??= []).push(rescueWork(d, s));
+        } catch (e) {
+          d.say(`ffu-slot: kept ${s.id} held by ${s.holder}: ${(e as Error).message}\n`);
+          continue;
+        }
+      }
       d.say(`ffu-slot: freed ${s.id}: ${f.why}\n`);
       s.freedFrom = s.holder;
       delete s.holder;
@@ -1194,6 +1233,7 @@ export function realFfuSlotDeps(env: NodeJS.ProcessEnv = process.env): FfuSlotDe
     max: Number.isInteger(max) && max >= 0 ? max : FFU_SLOTS_DEFAULT_MAX,
     facts,
     ...(env[MEDIUM_AGENT_VAR] ? { medium: env[MEDIUM_AGENT_VAR] } : {}),
+    pinMode: liveCheckoutPinMode(root, env), // w7100: the daemon's file first, so a flip back to warn reaches a running agent
     rust: { bin: env.FF_PINNED_RUST_BIN || undefined, why: env.FF_PINNED_RUST_WHY || undefined },
     identity: rescueIdentity(env),
     readFacts,
@@ -1272,8 +1312,8 @@ export function readFfuSlotsReport(o: { root: string; factsFile: string; max: nu
 /** No kill timer on the daemon's sweep (0: never killed), for the reason above; a test holds it so. */
 export const FFU_SLOT_SWEEP_KILL_MS = 0;
 
-export function runFfuSlotSweep(o: { root: string; factsFile: string; max: number; script?: string; timeoutMs?: number }): Promise<{ ok: boolean; out: string }> {
-  const env = { ...process.env, FF_WORKER_ROOT: o.root, FF_CLEANUP_FACTS: o.factsFile, FF_FFU_SLOTS_MAX: String(o.max), FF_SESSION_ID: '' };
+export function runFfuSlotSweep(o: { root: string; factsFile: string; max: number; script?: string; timeoutMs?: number; checkoutPin?: CheckoutPinMode }): Promise<{ ok: boolean; out: string }> {
+  const env = { ...process.env, FF_WORKER_ROOT: o.root, FF_CLEANUP_FACTS: o.factsFile, FF_FFU_SLOTS_MAX: String(o.max), FF_SESSION_ID: '', [CHECKOUT_PIN_VAR]: o.checkoutPin ?? 'warn' };
   const args = [...process.execArgv.filter((a) => /strip-types|transform-types/.test(a)), o.script ?? import.meta.filename, 'sweep'];
   return new Promise((resolve) => {
     // w6639: from the spawn thread, as readFfuSlotsReport.

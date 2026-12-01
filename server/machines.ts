@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import { gitExecFileSync } from './safeGit.ts';
 import type { SaveResult } from './saveWork.ts';
 import type { MoveRescueReport } from './moveRescue.ts';
+import type { CheckoutPinMode } from './checkoutPin.ts';
 import path from 'node:path';
 import type http from 'node:http';
 import type { Duplex } from 'node:stream';
@@ -1154,7 +1155,7 @@ export class MachineManager {
   }
 
   /** A machine's clean-up settings (config machines.cleanup; wired by index.ts). */
-  cleanupFor?: (machineId: string) => { everyMinutes: number; softFreeGB: number; staleOutput?: unknown };
+  cleanupFor?: (machineId: string) => { everyMinutes: number; softFreeGB: number; staleOutput?: unknown; checkoutPin?: CheckoutPinMode };
   /** The ledger's facts for the stale-output rules (w459; wired by index.ts): sent at connect, every few minutes and before a pass asked for. */
   cleanupContext?: () => StaleContext;
   /** A machine's clean-up pass, in full (what it removed, planned and listed, with why): kept on the portal (wired by index.ts). */

@@ -196,8 +196,18 @@ The rescue's git and the take's reset, clean and checkout run pinned to the slot
 is a worktree entry of `ffu-sandboxes/repo` naming it back. Before w7089 a holder that set `core.worktree` (or pointed its
 `.git` file at a git folder of its own) had the rescue commit, and the next take's `clean -fdq` act on, a folder of the
 holder's choosing (measured on BEAST, `server/checkoutPin.test.ts`). A layout the pin does not know, or a link inside the git
-folder where git writes (a junction at `logs/refs/heads`), is only said for now (`ffu-slot: <slot>: w7089 warn: ...`), and the
-rescue goes on as before with the work tree pinned; refusing it is a separate change.
+folder where git writes (a junction at `logs/refs/heads`), is said in warn (`ffu-slot: <slot>: w7089 warn: ...`), and the
+rescue goes on as before with the work tree pinned.
+
+Under enforce (w7100, the portal's `checkoutPin` setting per machine) such a slot is refused instead, before git runs. ffu-slot
+reads the mode from `<worker root>/checkout-pin.json`, which the daemon rewrites at start and whenever the setting arrives, so a
+flip reaches agents already running; `FF_CHECKOUT_PIN` in the agent's environment only counts when that file is missing. A take
+skips a free slot the pin refuses (`ffu-slot: skipped <slot>: refused (w7100 checkoutPin enforce): ...`) and takes or makes
+another, so one bad slot does not stop every take; with no other slot, the take fails as "all held". A rescue itself refuses the
+same way, and the daemon's sweep says `kept <slot> held by <holder>` and goes on to the next slot. Either way the slot keeps its holder and its uncommitted work; nothing resets or cleans it. A rescue that
+fails for any other reason is also kept held by the sweep now (before w7100 it threw out of the sweep). LothDesktop enforces by
+default, every other machine warns; `set_app_config checkoutPin { machines: { <id>: "warn" } }` puts a machine back with no
+one at it (its daemon gets it with its clean-up config at once).
 
 The rescue commit is made as a GitHub noreply address (w6803, `rescueIdentity`): the run's own command-scope identity
 when it is one (a worker's take carries FF Factory's public identity), else `FF Factory ffu-slot rescue

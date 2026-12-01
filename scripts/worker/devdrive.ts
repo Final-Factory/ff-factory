@@ -6,7 +6,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { checkArray, readJsonDurable, writeJsonDurable } from '../../server/durable.ts';
-import { saveWork, untrackedProblem, type SaveResult } from '../../server/saveWork.ts';
+import { saveWork, untrackedProblem, type SaveLayout, type SaveResult } from '../../server/saveWork.ts';
+import { repoGitDir } from '../../server/checkoutPin.ts';
 import { armScriptReimport } from '../../machine/scriptReimport.ts';
 import { CLEANUP_SOFT_GB_DEFAULT, DISK_CRITICAL_GB_DEFAULT, DISK_WARN_GB_DEFAULT } from '../../shared/types.ts';
 import { isLink, linkTarget, removeLink } from '../../server/fsLink.ts';
@@ -321,8 +322,12 @@ export interface MoveDeps {
   /** Copy a folder on the drive: a block clone there (Copy-Item on ReFS). */
   cloneTree(src: string, dst: string): Promise<void>;
   removeTree(dir: string): Promise<void>;
-  /** Commit what a sandbox holds uncommitted on its branch, and push it (server/saveWork.ts). */
-  save(dir: string, branch: string, message: string): Promise<SaveResult>;
+  /**
+   * Commit what a sandbox holds uncommitted on its branch, and push it (server/saveWork.ts), pinned to `layout` (w7100, w7099's
+   * M2: the clone the sandbox is a worktree of, so its normal layout is pinned and not warned about). This installer step
+   * stays in warn: a person runs it at the machine, and refusing there would only stop the move.
+   */
+  save(dir: string, branch: string, message: string, layout: SaveLayout): Promise<SaveResult>;
   say(line: string): void;
   /** ~/.claude/projects: a sandbox's conversations are kept under its path's slug, so they move with it. */
   claudeProjects?: string;
@@ -451,10 +456,12 @@ export async function moveSandboxes(o: MoveOptions, d: MoveDeps): Promise<MoveRe
 
   // 2. Save every sandbox's work first, so a failure later cannot lose any.
   const saved = new Map<string, SaveResult>();
+  const common = repoGitDir(o.repo);
+  const layout: SaveLayout = { commonDir: common, stores: [path.join(common, 'objects')] };
   for (const r of todo) {
     if (!fs.existsSync(r.path) || stale.has(r.id)) continue;
     const branch = branchOf.get(r.id)!;
-    const res = await d.save(r.path, branch, `FF Factory: saved ${r.id}'s uncommitted work before its sandbox moved to the Dev Drive (w900)\n\n\`git reset HEAD~1\` gives the work back uncommitted.`);
+    const res = await d.save(r.path, branch, `FF Factory: saved ${r.id}'s uncommitted work before its sandbox moved to the Dev Drive (w900)\n\n\`git reset HEAD~1\` gives the work back uncommitted.`, layout);
     if (res.sha) say(`Sandbox ${r.id}: ${res.notes.join('; ')}.`);
     else say(`Sandbox ${r.id}: nothing to save on ${branch}.`);
     const unpushed = await d.git(['-C', r.path, 'log', '--oneline', '--no-decorate', 'HEAD', '--not', '--remotes', '--']);
@@ -562,7 +569,7 @@ export function realMoveDeps(run: (cmd: string, args: string[], o?: { timeoutMs?
       ok(`copying ${src}`, r);
     },
     removeTree: async (dir) => void (await run('cmd.exe', ['/d', '/c', 'rd', '/s', '/q', dir], { timeoutMs: 60 * 60_000 })),
-    save: (dir, branch, message) => saveWork({ dir, branch, message }),
+    save: (dir, branch, message, layout) => saveWork({ dir, branch, message, ...layout }),
     say,
     claudeProjects: path.join(os.homedir(), '.claude', 'projects'),
   };

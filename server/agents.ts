@@ -9387,7 +9387,7 @@ ${w.repo ?? ''}
               console.log(`app config: ${key}${machine ? ` (${machine})` : ''} ${show(before)} -> ${show(after)}, set by ${by}`);
             }
             if (key === 'publicUrl') this.machines.pushOutsideWatch(); // the outside watchdog watches this URL
-            if (key.startsWith('machines.cleanup.')) this.machines.pushCleanupConfig();
+            if (key.startsWith('machines.cleanup.') || key === 'checkoutPin') this.machines.pushCleanupConfig();
             if (key.startsWith('machines.activityPause.')) this.machines.pushActivityConfig(machine);
             if (key === 'usagePollMinutes') this.usagePollChanged?.();
             // w5921: the dispatcher restarts on the token or pool it names now, between turns (never mid-turn).
