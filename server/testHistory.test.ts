@@ -567,3 +567,36 @@ test("the daemon's spool reads the machine's spool too, names a record's sandbox
   spool.ack('slot4', live, true);
   assert.deepEqual(fs.readdirSync(dir), [inSandbox]);
 });
+
+test("w5616: the daemon's spool reads each sandbox's own folder in the machine's spool, by the folder's name, and deletes a file there once the portal answers", () => {
+  const root = tmp('slotspool');
+  const top = path.join(root, ROOT_SPOOL_DIR);
+  const mine = path.join(top, 'slot4');
+  fs.mkdirSync(mine, { recursive: true });
+  const a = '20261120T120000000-0000000a.json';
+  const b = '20261120T120001000-0000000b.json';
+  const c = '20261120T120002000-0000000c.json';
+  const planted = '20261120T120003000-0000000d.json';
+  fs.writeFileSync(path.join(mine, a), '{}');
+  fs.writeFileSync(path.join(top, b), JSON.stringify({}));
+  // A folder with a name no sandbox has, and a link to a folder: neither is read.
+  fs.mkdirSync(path.join(top, '.bad'));
+  fs.writeFileSync(path.join(top, '.bad', c), '{}');
+  const elsewhere = path.join(root, 'elsewhere');
+  fs.mkdirSync(elsewhere);
+  fs.writeFileSync(path.join(elsewhere, planted), '{}');
+  fs.symlinkSync(elsewhere, path.join(top, 'slot9'), process.platform === 'win32' ? 'junction' : 'dir');
+  const sent: [string, string][] = [];
+  const start = () => new TestHistorySpool({ places: () => [], root, send: (m) => (sent.push([m.sandbox, m.file]), true) });
+  const spool = start();
+  assert.equal(spool.tick(), 2);
+  assert.deepEqual(sent, [['', b], ['slot4', a]], "the machine's spool first, then each sandbox's folder");
+  spool.ack('slot4', a, true);
+  assert.equal(fs.existsSync(path.join(mine, a)), false, 'deleted from the sandbox folder');
+  // A daemon restarted since the send finds the file by the sandbox's name.
+  fs.writeFileSync(path.join(mine, c), '{}');
+  start().ack('slot4', c, true);
+  assert.equal(fs.existsSync(path.join(mine, c)), false);
+  assert.ok(fs.existsSync(path.join(top, '.bad', c)));
+  assert.ok(fs.existsSync(path.join(elsewhere, planted)), 'a linked folder is never read or deleted from');
+});

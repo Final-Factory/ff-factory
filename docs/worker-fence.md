@@ -1275,7 +1275,7 @@ daemon started 13 more times after that and every start logged warn): 342 lines,
 | `claude/` `sessions`, `shell-snapshots`, `backups`, `session-env`, `plugins` | 63 | every Claude Code session | as above |
 | `repo/config` | 14 | git in a worktree sandbox (biscuit's are worktrees of the clone: `git rev-parse --git-common-dir` is `<root>/repo`) | slot repos and `store_lock on` first; until then `repo` stays in the set |
 | `player-cache/` | 20 | player builds and their pins | the player slot pool's own route |
-| `test-history/`, `nightly-history/` | 19 | test and nightly runs | the daemon writes them, or a per-slot folder |
+| `test-history/`, `nightly-history/` | 19 | test and nightly runs | `test-history/`: done, each slot's own subfolder `test-history/<sandbox>` (below); `nightly-history/`: not yet |
 | `tmp/bench.queue`, `unity-slots/jobs`, `tmp/lic-check.log` | 7 | the bench queue, `unity-slot run`, the licence check | the daemon's rpc (`bench/*`, `runs/*`); `unity-slots/jobs`: done, a detached run's job files are in its session's own temp folder (below) |
 
 The watch sees two levels, so a worktree's writes deeper in `repo` (objects, refs, `worktrees/<slot>`) are not
@@ -1291,7 +1291,7 @@ m5's warn day, 2026-11-29 00:07:58 to 18:00:22 UTC (macOS; read by w5616's secon
 | `tmp/claude-code` | 20 | Claude Code's temp and messaging socket (`CLAUDE_CODE_TMPDIR` from the macOS fence's env) | done: each agent's own temp folder (below) |
 | `unity-slots/shell-groups` | 20 | each worker's shell (`machine/shellGroups.ts`) | done: each slot's own subfolder `shell-groups/<sandbox>` (below) |
 | `repo/config`, `FETCH_HEAD`, `objects` | 24 | git in a worktree sandbox | slot repos and `store_lock on` |
-| `test-history/` | 14 | the game repo's test recorder | the daemon writes it, or a per-slot folder |
+| `test-history/` | 14 | the game repo's test recorder | done: each slot's own subfolder `test-history/<sandbox>` (below) |
 | `ffu-sandboxes`, `cache/cargo`, `tmp/bench-status`, `home/.unity-mcp` | 9 | ffu-slot, cargo, the bench queue client, the editor's HOME | `tmp/bench-status`: done, a worker's ticket keeps it in its own temp folder (`benchStatusDir`); the rest each its own route |
 
 **Unity slots mailbox** (w5616). Two folders in `<root>/unity-slots` were written by every slot, and each now has a route that
@@ -1306,6 +1306,26 @@ makes the folder when it starts a sandbox agent, and `readShellGroups` reads the
 session's shells in several folders (it moved) are all found. `slotWriteSet` takes the mailbox as `slotsDir` and then holds
 `procs/<sandbox>` and `shell-groups/<sandbox>` (nothing calls it with that yet: the enforcing fence is a later change). This
 needs a daemon update; a worker of an older daemon keeps writing the top folders.
+
+A link planted in the top folder (review P3 on #1807, by agent9 on m5: `[[ -d ]]` and `mkdir -p` pass for a symlink to a
+folder, and a worker can write the top folder, so it could plant `shell-groups/<another sandbox>` as a symlink into that
+sandbox's folder) no longer survives: the daemon makes each slot folder with `ensureOwnDir` (`machine/ownDir.ts`), which
+removes whatever sits there that is not a real folder (a symlink or junction: the link itself, through `server/fsLink.ts`
+`isLink`/`removeLink`, never what it leads to; a file: deleted) and then makes a real one. A real folder and its files stay.
+It runs each time the daemon starts a sandbox agent, so a link planted later is replaced at the agent's next start; a plant
+between that start and a write is not closed by this (the enforcing fence is).
+
+**Test history spool** (w5616, every OS). The game repo's editor recorder wrote every slot's runs into the one
+`<root>/test-history/`. It now writes a sandbox's runs to `FF_TEST_HISTORY_DIR`, which the daemon gives each sandbox agent and
+each sandbox's Unity editor as `<root>/test-history/<sandbox>` (`testHistorySlotDir`, `machine/testHistorySpool.ts`: the same
+sandbox-name rule as `procsMailbox`; none for a name that is no valid sandbox id, and none without a worker root). The
+daemon makes the folder with `ensureOwnDir` when it starts the agent and at each editor start (`editorLaunchEnv`), and when it
+cannot make it, the process starts without the variable and the recorder keeps to the shared folder. A fenced Windows editor
+keeps the variable (`machine/editorEnv.ts` SWITCHES). The spool reads the top folder, then every subfolder with a valid
+sandbox name (the folder's name is the run's sandbox; a link is skipped), then each sandbox's `Library/FFTestHistory`, and a
+portal answer finds the file in any of them. `slotWriteSet` always holds `test-history/<sandbox>`, and the warn watch skips
+each valid-named subfolder as slot-owned (`slotOwnedTop`) but still logs a record written at the top. This needs a daemon
+update and the game repo's recorder change (a separate game PR); until both land the shared folder keeps working.
 
 **Bench timing log** (w5616). `tmp/bench.queue` was the other shared folder a worker wrote: the timing audit log
 `timing.jsonl` (`logTiming` in `server/timingGuard.ts`, and the game repo's `scripts/bench/timing_gate.py`). A line now goes to

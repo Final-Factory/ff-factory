@@ -20,7 +20,7 @@ label by hand, recorded as theirs. The game repo's side is `Documentation/Test-H
 | `release` | the same job on a push to master (a version bump): the whole EditMode suite | the same artifact, on a `push` run |
 | `ci-other` | that job on any other event (a dispatch) | the same |
 | `master-batch` | `master-batch.yml`: the whole suite at the batch tip, and the PlayMode smoke test | the "Master batch results" artifact: `00-full.xml`, `00-full-smoke.xml`, `verdict.json`, `coverage.json` |
-| `local` | any run of the Unity test runner on a worker machine (MCP `run_tests`, the Test Runner window, a batch `-runTests`, `MergeGateTestRunner`), in a sandbox or any other project | the game repo's `Assets/Editor/TestHistoryRecorder.cs` writes `$FF_WORKER_ROOT/test-history/*.json` (else the project's `Library/FFTestHistory/`); the daemon (`machine/testHistorySpool.ts`) sends each file as `test_history`, the portal tags it with its request (below), answers `test_history_ack`, and the daemon deletes the file |
+| `local` | any run of the Unity test runner on a worker machine (MCP `run_tests`, the Test Runner window, a batch `-runTests`, `MergeGateTestRunner`), in a sandbox or any other project | the game repo's `Assets/Editor/TestHistoryRecorder.cs` writes `$FF_TEST_HISTORY_DIR/*.json` (w5616: for a sandbox's agent and editor, `$FF_WORKER_ROOT/test-history/<sandbox>/`, which the daemon makes), else `$FF_WORKER_ROOT/test-history/*.json`, else the project's `Library/FFTestHistory/`; the daemon (`machine/testHistorySpool.ts`) sends each file as `test_history`, the portal tags it with its request (below), answers `test_history_ack`, and the daemon deletes the file |
 
 - **The CI collector** reads every 5 minutes, with the system payer's GitHub token, as the master batch watch does.
   - Each look downloads at most 12 artifacts, newest first.
@@ -70,6 +70,15 @@ label by hand, recorded as theirs. The game repo's side is `Documentation/Test-H
 | FF Factory's own `npm test` | no | separate work |
 | ffu's `cargo test` | no | another repo, its own runners; separate work |
 | The nightly e2e | no | its intake keeps only a night's failing and flaky scenarios (`server/nightlyRules.ts` `NightlyReport`), with no passes or times |
+
+**Where the daemon reads (w5616).** The per-slot write fence lets a sandbox write only its own folders, so the daemon gives
+each sandbox agent and each sandbox's Unity editor `FF_TEST_HISTORY_DIR=<root>/test-history/<sandbox>` (`testHistorySlotDir`,
+`machine/testHistorySpool.ts`) and makes that folder (`ensureOwnDir`, `machine/ownDir.ts`: a symlink or file a worker planted
+at that name is replaced by a real folder). The spool reads the top folder `<root>/test-history/` (a person's or temp
+worktree's run, and a recorder from before this change), then every subfolder with a valid sandbox name (the folder's name
+is the sandbox; a link is not followed), then each sandbox's `Library/FFTestHistory/`; the delete after the portal's answer
+looks in all of them. The recorder side (it prefers `FF_TEST_HISTORY_DIR`) is a separate game repo change; until it lands,
+the recorder keeps writing the top folder, which the daemon still reads.
 
 ## Labels
 
