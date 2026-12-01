@@ -137,7 +137,7 @@ import { installPlayer, packPlayer, playerCacheRoot, readPlayerCache } from './p
 import { benchLockDir, readBenchLock, readBenchQueue, readPassedMarks, timedHolder, writeBenchPriorities } from './benchLock.ts';
 import { editorBenchSession, editorSessions, passedShared, raisedSessions, type PassedMark } from './benchRaise.ts';
 import { readBenchWarnings } from './benchWarnings.ts';
-import { BenchRunners, isOpsRunner, readHookCopy, readListenerLog, readRunnersFile, runnerCensus, sendSignal, writeRunnersFile } from './benchRunners.ts';
+import { BenchRunners, isOpsRunner, readActiveHook, readListenerLog, readRunnersFile, runnerCensus, sendSignal, writeRunnersFile } from './benchRunners.ts';
 import { applyDaemonTmpdir, systemTempDir } from './daemonTemp.ts';
 import { DROPIN_NAME, RunnerUnits, findRunnerUnits, readUnitHeals, runnerTempDir, writeUnitHeals } from './runnerUnits.ts';
 import { RunnerEnv, runnerEnvOps, runnerEnvTempDir, sameRoot, wantedEnv, withEnv } from './runnerEnv.ts';
@@ -146,7 +146,7 @@ import { RunnerStart, hostFolderOf, runnerStartMode, startupEntryText } from './
 import { type HealMark, runnerEnvHealLine, runnerHealMode } from './runnerHeal.ts';
 import { RunnerPlace, isFfuRunner, quietRunner, readRegistration, runnerPlaceMode, type PlaceState } from './runnerPlace.ts';
 import { LOOK_EVERY_MS as LICENSE_LOOK_EVERY_MS, LicenseHeal, licenseHealMode, realLicenseHealDeps } from './licenseHeal.ts';
-import { HOOK_FILES, HookRefresh, gitBlobId, hookRefreshMode, rawLogBlobs, readText, writeTextAtomic, type HookSource } from './hookRefresh.ts';
+import { HOOK_FILES, HookRefresh, gitBlobId, hookInstallMode, hookRefreshMode, rawLogBlobs, readText, writeTextAtomic, type HookSource } from './hookRefresh.ts';
 import { RunnerOwnership, ownedUnits, readInstall } from './runnerOwner.ts';
 import { CI_FIRST, CiFirst, linuxReads, parseScopeList, parseScopeShow } from './ciFirst.ts';
 import { WIN_CI_FIRST, WinCiFirst, machineBusyMs, readLowered, writeLowered } from './ciFirstWin.ts';
@@ -377,6 +377,12 @@ export interface DaemonConfig {
    * "warn" only logs, "off" stops it. Read at the daemon's start.
    */
   ciHookRefresh?: 'off' | 'warn' | 'enforce';
+  /**
+   * w7315: a CI runner this install owns with no ci-park hook gets one (machine/hookRefresh.ts install stage): the hook
+   * files, worker-root, Windows python-path and the .env line, never the .env's PATH. "enforce" installs (only while runner
+   * ownership is enforced), unset or "warn" only logs "would install", "off" neither. Read at each look.
+   */
+  ciHookInstall?: 'off' | 'warn' | 'enforce';
   /**
    * w6902: a Unity licensing client whose /tmp socket a clean-up removed (machine/licenseHeal.ts) is ended so Unity Hub or
    * the next editor starts a fresh one; Linux only (macOS only says it, Windows has nothing to look at). Unset or "enforce"
@@ -1452,7 +1458,7 @@ export class Daemon {
       // w6837: the check right after a pause reads an uncached listing (pd.procs() is cached up to 5 s); a listener it shows busy is continued (w6846)
       freshProcs: real ? () => realUnityDeps(platform).procs() : async () => [],
       // w6837: a stale ci-park hook copy is warned about once a ticket (warn-only)
-      hook: (root) => (real ? readHookCopy(root) : undefined),
+      hook: (root) => (real ? readActiveHook(root) : undefined),
       // w3454: Windows has no SIGSTOP: a listener is suspended and resumed there (NtSuspendProcess), as the load gate does
       signal: (pid, sig) => (!real ? 'not a real daemon' : process.platform === 'win32' && sig !== 'SIGTERM' ? winSuspend(pid, sig === 'SIGCONT') : sendSignal(pid, sig)),
       diag: (root) => (real ? readListenerLog(root) : undefined),
@@ -1760,6 +1766,18 @@ export class Daemon {
       write: (file, text, exec) => writeTextAtomic(file, text, exec),
       log: (line) => log(line),
       now: () => Date.now(),
+      // w7315: the first install on a runner with no hook; daemon.json read at each look, unreadable or broken: warn
+      installMode: () => {
+        const file = cfg.configFile ? readJsonFile<DaemonConfig>(cfg.configFile) : undefined;
+        return hookInstallMode(real, file ? file.ciHookInstall : cfg.configFile ? 'warn' : cfg.ciHookInstall);
+      },
+      platform: process.platform,
+      envChanged: () => this.runnerEnv?.recheck(),
+      python: () => {
+        const dir = this.agentPythonDir();
+        const exe = dir ? path.join(dir, 'python.exe') : undefined;
+        return exe && fs.existsSync(exe) ? exe : undefined;
+      },
     });
     // w5322: on a CI-first machine (CI_FIRST: biscuit) FF Factory's own scopes run below its CI runners (machine/ciFirst.ts)
     const userctl = (args: string[]) =>

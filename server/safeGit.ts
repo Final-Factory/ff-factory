@@ -592,13 +592,35 @@ const LFSCONFIG_KEYS = '^(remote\\..+\\.(lfsurl|lfspushurl)|lfs\\.(url|pushurl)|
  * worktree, whose smudge filter downloads LFS objects from the endpoint (measured by w7262: a fenced `git checkout -- f.bin`
  * posted twice to a repository-set lfs.url). Only these read `.lfsconfig` and log the w6100 warning.
  */
-const LFS_VERBS = new Set([...NETWORK, 'checkout', 'switch', 'reset', 'restore', 'merge', 'rebase', 'cherry-pick', 'revert', 'stash', 'worktree', 'read-tree', 'checkout-index', 'am', 'sparse-checkout', 'bisect', 'apply']);
+const LFS_VERBS = new Set([...NETWORK, 'checkout', 'switch', 'reset', 'restore', 'merge', 'rebase', 'cherry-pick', 'revert', 'stash', 'worktree', 'read-tree', 'checkout-index', 'am', 'sparse-checkout', 'bisect', 'apply', 'difftool', 'mergetool']);
+
+/**
+ * The subcommands of those verbs that only list and write no file (w7311): `stash list` and `stash show` (the clean-up's
+ * unpushed-work check runs `stash list` in every clone it looks at), `worktree list`, `sparse-checkout list`.
+ */
+const LFS_READ_ONLY: Record<string, Set<string>> = {
+  stash: new Set(['list', 'show']),
+  worktree: new Set(['list']),
+  'sparse-checkout': new Set(['list']),
+};
 
 /** Whether a call can start git-lfs's smudge: an LFS_VERBS verb, or `cat-file --filters` (w7268's review). */
 function mayRunLfs(args: string[]): boolean {
   const { sub } = splitGlobal(args);
   const verb = args[sub] ?? '';
-  return LFS_VERBS.has(verb) || (verb === 'cat-file' && args.slice(sub + 1).some((a) => a === '--filters' || a.startsWith('--filters=')));
+  if (verb === 'cat-file') return args.slice(sub + 1).some((a) => a === '--filters' || a.startsWith('--filters='));
+  return LFS_VERBS.has(verb) && !LFS_READ_ONLY[verb]?.has(args[sub + 1] ?? '');
+}
+
+/**
+ * A key name as the w6100 messages print it (w7311): the URL in a subsection such as `lfs.<url>.access` is left out, since it
+ * can carry a user name or a token. A remote's name (`remote.origin.lfsurl`) is kept.
+ */
+export function shownKey(key: string): string {
+  const a = key.indexOf('.');
+  const b = key.lastIndexOf('.');
+  if (a < 0 || b <= a) return key;
+  return /[:/@]/.test(key.slice(a + 1, b)) ? `${key.slice(0, a)}.<url>${key.slice(b)}` : key;
 }
 
 /** The first repository-set git-lfs endpoint no user or system value covers (from `.git/config` or `.lfsconfig`), or undefined. */
@@ -608,9 +630,10 @@ export function repoLfs(rows: { scope: string; key: string }[]): { scope: string
 }
 
 function lfsWhy(r: { scope: string; key: string }): string {
+  const key = shownKey(r.key);
   return r.scope === LFSCONFIG_SCOPE
-    ? `the repository's .lfsconfig sets ${r.key}, which could send this call's LFS transfer, and its credentials, to a host it names; remove it from .lfsconfig (and \`git rm --cached .lfsconfig\` if it is committed) in that repository`
-    : `the repository's own config sets ${r.key}, which could send this call's LFS transfer, and its credentials, to a host it names; remove it with \`git config --local --unset-all ${r.key}\` in that repository`;
+    ? `the repository's .lfsconfig sets ${key}, which could send this call's LFS transfer, and its credentials, to a host it names; remove it from .lfsconfig (and \`git rm --cached .lfsconfig\` if it is committed) in that repository`
+    : `the repository's own config sets ${key}, which could send this call's LFS transfer, and its credentials, to a host it names; remove it with \`git config --local --unset-all ${key}\` in that repository`;
 }
 
 /** The w6100 check for a network call: a repository-set git-lfs endpoint is logged ('warn') or refuses the call ('enforce'). */
@@ -641,43 +664,14 @@ export function lfsSkipSmudge(args: string[], rows: { scope: string; key: string
   return false;
 }
 
-/** The checkout's worktree top for `args` run in `cwd`, found on the disk (no git started), or undefined. */
-function worktreeTop(args: string[], cwd: string | undefined, env: Env = process.env): string | undefined {
-  const { location } = splitGlobal(args);
-  let dir = path.resolve(cwd ?? process.cwd());
-  // The environment's GIT_DIR and GIT_WORK_TREE count as git counts them: relative to where the call starts, and an option
-  // on the command line wins.
-  let tree: string | undefined = env.GIT_WORK_TREE ? path.resolve(dir, env.GIT_WORK_TREE) : undefined;
-  let gitDir = !!env.GIT_DIR;
-  for (let i = 0; i < location.length; i++) {
-    const a = location[i];
-    const eq = a.indexOf('=');
-    const name = eq > 0 ? a.slice(0, eq) : a;
-    const value = eq > 0 ? a.slice(eq + 1) : (location[i + 1] ?? '');
-    if (eq < 0 && VALUE_OPTS.has(name)) i++;
-    if (name === '-C' && value) dir = path.resolve(dir, value);
-    else if (name === '--work-tree') tree = path.resolve(dir, value);
-    else if (name === '--git-dir') gitDir = true;
-  }
-  if (tree) return tree;
-  if (gitDir) return dir;
-  for (let d = dir; ; d = path.dirname(d)) {
-    if (fs.existsSync(path.join(d, '.git'))) return d;
-    if (path.dirname(d) === d) return undefined;
-  }
-}
-
 /**
- * The first git call that reads `.lfsconfig` for this call, or undefined when the call cannot start git-lfs: the worktree's
- * file if there is one, else `ls-files` of the index entry (git-lfs reads the index's copy, else HEAD's: lfsConfigSteps).
+ * The first git call that reads `.lfsconfig` for this call, or undefined when the call cannot start git-lfs: git's own answer
+ * for the worktree top (w7311: it follows core.worktree, GIT_DIR and GIT_WORK_TREE, and -C, --git-dir and --work-tree with
+ * relative paths, as the call itself will), whose `.lfsconfig` is then read (lfsConfigSteps).
  */
-export function lfsConfigArgs(args: string[], cwd: string | undefined, env: Env = process.env): string[] | undefined {
-  const { location } = splitGlobal(args);
+export function lfsConfigArgs(args: string[]): string[] | undefined {
   if (!mayRunLfs(args)) return undefined;
-  const top = worktreeTop(args, cwd, env);
-  const file = top && path.join(top, '.lfsconfig');
-  if (file && fs.existsSync(file)) return ['config', '-z', '--file', file, '--get-regexp', LFSCONFIG_KEYS];
-  return [...location, 'ls-files', '-s', '--', ':(top).lfsconfig'];
+  return [...splitGlobal(args).location, 'rev-parse', '--show-toplevel'];
 }
 
 /** The blob sha in `ls-files -s` (`<mode> <sha> <stage>\t<path>`) or `ls-tree` (`<mode> blob <sha>\t<path>`) output. */
@@ -698,20 +692,35 @@ type GitResult = { exit: number | null; out: string };
  * generator both runners drive: it yields each call's arguments, takes its result, and returns the scan rows. A call no
  * git-lfs can start costs nothing; with no `.lfsconfig` anywhere it costs two listings.
  */
-function* lfsConfigSteps(args: string[], cwd: string | undefined, env: Env): Generator<string[], string, GitResult> {
-  const first = lfsConfigArgs(args, cwd, env);
+function* lfsConfigSteps(args: string[], cwd: string | undefined): Generator<string[], string, GitResult> {
+  const first = lfsConfigArgs(args);
   if (!first) return '';
-  const r = yield first;
-  if (first[0] === 'config') return lfsConfigRows(r.exit, r.out);
+  const location = splitGlobal(args).location;
   const verb = args[splitGlobal(args).sub] ?? '';
   const unread = (how: string) => console.warn(`safeGit (w6100): could not look for a .lfsconfig for git ${verb}: ${how}`);
-  if (r.exit !== 0) {
-    unread(r.exit === null ? 'listing the index timed out or failed to start' : `listing the index exited ${r.exit}`);
+  const t = yield first;
+  if (t.exit === null) {
+    unread('finding the worktree timed out or failed to start');
     return '';
   }
-  let blob = lfsConfigBlobArgs(args, r.out);
+  // A bare repository (or no repository) has no worktree and no index: git-lfs reads HEAD's copy, so only HEAD is listed.
+  const top = t.exit === 0 ? t.out.split(/\r?\n/)[0] : '';
+  let blob: string[] | undefined;
+  if (top) {
+    const file = path.resolve(cwd ?? process.cwd(), top, '.lfsconfig');
+    if (fs.existsSync(file)) {
+      const r = yield ['config', '-z', '--file', file, '--get-regexp', LFSCONFIG_KEYS];
+      return lfsConfigRows(r.exit, r.out);
+    }
+    const r = yield [...location, 'ls-files', '-s', '--', ':(top).lfsconfig'];
+    if (r.exit !== 0) {
+      unread(r.exit === null ? 'listing the index timed out or failed to start' : `listing the index exited ${r.exit}`);
+      return '';
+    }
+    blob = lfsConfigBlobArgs(args, r.out);
+  }
   if (!blob) {
-    const h = yield [...splitGlobal(args).location, 'ls-tree', '--full-tree', 'HEAD', '--', '.lfsconfig'];
+    const h = yield [...location, 'ls-tree', '--full-tree', 'HEAD', '--', '.lfsconfig'];
     // An unborn HEAD exits 128 and has no .lfsconfig; only a listing that never finished is logged.
     if (h.exit === null) unread('listing HEAD timed out or failed to start');
     blob = h.exit === 0 ? lfsConfigBlobArgs(args, h.out) : undefined;
@@ -735,16 +744,16 @@ export function lfsConfigRows(exit: number | null, out: string): string {
 }
 
 /** The `.lfsconfig` rows for a call, read with `git` (a sync runner: exit code and stdout). */
-export function lfsConfigSync(args: string[], cwd: string | undefined, git: (a: string[]) => GitResult, env: Env = process.env): string {
-  const steps = lfsConfigSteps(args, cwd, env);
+export function lfsConfigSync(args: string[], cwd: string | undefined, git: (a: string[]) => GitResult): string {
+  const steps = lfsConfigSteps(args, cwd);
   let step = steps.next();
   while (!step.done) step = steps.next(git(step.value));
   return step.value;
 }
 
 /** lfsConfigSync for an async runner. */
-export async function lfsConfigAsync(args: string[], cwd: string | undefined, git: (a: string[]) => Promise<GitResult>, env: Env = process.env): Promise<string> {
-  const steps = lfsConfigSteps(args, cwd, env);
+export async function lfsConfigAsync(args: string[], cwd: string | undefined, git: (a: string[]) => Promise<GitResult>): Promise<string> {
+  const steps = lfsConfigSteps(args, cwd);
   let step = steps.next();
   while (!step.done) step = steps.next(await git(step.value));
   return step.value;
@@ -1036,7 +1045,7 @@ export function gitFenceSync(args: string[], opts: { cwd?: string; env?: Env } =
   out += lfsConfigSync(args, opts.cwd, (a) => {
     const r = spawnSync('git', a, { cwd: opts.cwd, env: lfsConfigEnv(env), encoding: 'utf8', timeout: SCAN_TIMEOUT_MS, stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, maxBuffer: SCAN_MAX_BUFFER });
     return { exit: r.error || r.signal ? null : r.status, out: String(r.stdout ?? '') };
-  }, env);
+  });
   const list = gitlinkListArgs(args, env);
   if (!list) return fenced(args, env, out, true);
   let exit: number | null = 0;
@@ -1081,7 +1090,6 @@ export function gitFence(args: string[], opts: { cwd?: string; env?: Env } = {})
                   done({ exit: !le ? 0 : typeof le.code === 'number' && le.code >= 0 && !le.signal ? le.code : null, out: String(lo ?? '') }),
                 ),
               ),
-            env,
           );
         const list = gitlinkListArgs(args, env);
         if (cut || !list) return resolve(fenced(args, env, out, true, cut));
@@ -1130,7 +1138,7 @@ export async function gitOffThread(args: string[], opts: { cwd?: string; env?: E
       : await lfsConfigAsync(args, opts.cwd, async (a) => {
           const r = await runOffThread('git', a, SCAN_TIMEOUT_MS, { cwd: opts.cwd, env: lfsConfigEnv(env), maxBuffer: SCAN_MAX_BUFFER });
           return { exit: r.code >= 0 ? r.code : null, out: r.stdout };
-        }, env);
+        });
     f = fenced(args, env, scan.stdout + lfs, true, cut, linked);
   }
   if (f.refused !== undefined) return { code: REFUSED_EXIT, stdout: '', stderr: refusedStderr(f.refused) };
