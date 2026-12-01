@@ -2402,7 +2402,12 @@ LothDesktop and Beast, not just when BEAST is full").
   Queued room and its shares (`ffuSlotsPass` beside `unfitWhy`: "lothdesktop: all 4 of its ffu build slots are held ...; m5
   has room and an ffu slot to take"), and in a Capacity line "Next FFU work (w7548)" shown while some computer is full. It is
   soft: with no such computer, or no report, FFU work is placed as before, and `start_agent` refuses nothing for it. Pins
-  and holds keep their precedence, and a pair run is left out.
+  and holds keep their precedence. The report comes every 2 minutes, so the FFU workers started on a computer since its
+  last report that hold no slot in it (`ffuPlacedSince`) use up its slots to take: once they do, it counts as full too,
+  and a burst of FFU work does not all go to the one computer with a free slot. The Queued line, its WRONG flag and
+  `decide_work queue` read the ffu pass the room shares made against the room older work leaves (`RoomShare.ffuPassed`), so
+  the second of two FFU requests, with m5's one seat going to the first, is told lothdesktop, as its share says. A pair run
+  is left out everywhere: its room, its start note, its lost check-in, and its resume and agent-cap moves.
 - **A hold** (w1089, lothsahn, 2026-10-12, after five of his requests were blocked on "a free sandbox: all in use except
   the m5's (Ben testing)"): `placement.hold`, set with `set_app_config` and kept across restarts, names computers that take
   **no** new work at all, game or not, even when every other computer is busy, each with who holds it and why:

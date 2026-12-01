@@ -4,7 +4,7 @@
 // it is placed as before.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { ffuSlotFreeOf, ffuSlotsFullOf, ffuSlotsPass } from '../shared/capacity.ts';
+import { ffuPlacedSince, ffuSlotFreeOf, ffuSlotsFullOf, ffuSlotsPass, ffuSlotsToTake } from '../shared/capacity.ts';
 import { roomShares, workLiveAll, type WorkLiveFacts } from '../shared/workState.ts';
 import type { FfuSlotsReport, FfuSlotView, Requester, WorkItem } from '../shared/types.ts';
 import { capacityLines, fitOf, forFfu, pickComputer, placementHint, roomForWork, roomNow, type Computer, type PlacementPrefs } from './placement.ts';
@@ -130,7 +130,8 @@ test('w7548: room shares give FFU work the room on m5 first, and lothdesktop onl
   const a = item('w7541', '2026-12-01T22:00:00.000Z');
   const b = item('w7542', '2026-12-01T22:01:00.000Z');
   const shares = roomShares([a, b], f)!;
-  assert.deepEqual(shares.get('w7541'), { gets: 'm5', ahead: [] }, 'not lothdesktop, though it has more room left');
+  assert.deepEqual({ ...shares.get('w7541'), ffuPassed: undefined }, { gets: 'm5', ahead: [], ffuPassed: undefined }, 'not lothdesktop, though it has more room left');
+  assert.deepEqual(shares.get('w7541')!.ffuPassed!.map((x) => x.id), ['lothdesktop']);
   assert.deepEqual(shares.get('w7542'), { gets: 'lothdesktop', ahead: [] }, "m5's one place taken: lothdesktop, as before");
   // The Queued line (without counts): only m5's room makes it WRONG to wait; lothdesktop's is said as no room for it.
   const live = workLiveAll([a], { session: () => undefined, room: r.game, agentRoom: r.agent, roomFit: r.fit, now: Date.parse('2026-12-01T23:00:00.000Z') } as Omit<WorkLiveFacts, 'items'>).get('w7541')!;
@@ -154,4 +155,60 @@ test('w7548: a resume of FFU work that moves for room goes to the computer with 
   assert.equal(d.move.to, 'm5');
   const other = moveDecision(moveFacts({ requests: [{ id: 'w7543', priority: 'normal', kind: 'agent' }] }));
   assert.ok('move' in other && other.move.to === 'lothdesktop', JSON.stringify(other));
+});
+
+// The review of PR #1832 (w7553), P2-1: with A and B both FFU work, A older, m5 one seat with a free slot and lothdesktop
+// full, the shares gave A m5 and B lothdesktop, while B's Queued line said m5 had room ("the dispatcher should start it")
+// and decide_work queue named m5. Now the line, the WRONG flag and the queue read the ffu pass B's share made.
+test('w7548 P2-1: the second FFU request\'s Queued line names the computer its room share gives it, not the first one\'s m5', () => {
+  const r = roomNow([LOTH, M5]);
+  const a = item('w7541', '2026-12-01T22:00:00.000Z');
+  const b = item('w7542', '2026-12-01T22:01:00.000Z');
+  const f = { session: () => undefined, room: r.game, agentRoom: r.agent, roomFit: r.fit, roomSlots: { 'agent:lothdesktop': 5, 'agent:m5': 1 }, now: Date.parse('2026-12-01T23:00:00.000Z') } as Omit<WorkLiveFacts, 'items'>;
+  const shares = roomShares([a, b], f)!;
+  assert.equal(shares.get('w7541')!.gets, 'm5');
+  assert.match(shares.get('w7541')!.ffuPassed![0]!.why, /^lothdesktop: all 4 of its ffu build slots are held/);
+  assert.deepEqual(shares.get('w7542'), { gets: 'lothdesktop', ahead: [] }, 'm5 is taken: nothing passed over for B');
+  const live = workLiveAll([a, b], f);
+  assert.deepEqual(live.get('w7541')!.roomOn, ['m5']);
+  const lb = live.get('w7542')!;
+  assert.equal(lb.roomOn?.[0], 'lothdesktop', JSON.stringify(lb));
+  assert.match(lb.why, /^queued for capacity, but lothdesktop/);
+  // decide_work queue and the WRONG flag read roomForWork with the share: lothdesktop is room for B, as its share says.
+  assert.ok(roomForWork(r, b, undefined, shares.get('w7542')).ids.includes('lothdesktop'));
+  assert.deepEqual(roomForWork(r, a, undefined, shares.get('w7541')).ids, ['m5']);
+  assert.deepEqual(roomForWork(r, b).ids, ['m5'], 'without a share (an older reader): the static pass, as before');
+});
+
+// P2-2: the slot report comes every 2 minutes, so a burst of FFU work all went to the one computer with a free slot. The FFU
+// workers placed there since the report, holding none in it, now use up its slots to take.
+test('w7548 P2-2: FFU workers placed since the last slot report use up its slots to take; then it counts as full', () => {
+  assert.equal(ffuSlotsToTake(ONE_FREE), 2, 'slot3 free, and a fourth it may make');
+  const after = (id: string, min: number) => ({ id, createdAt: `2026-12-01T23:${String(min).padStart(2, '0')}:00.000Z` });
+  assert.equal(ffuPlacedSince(ONE_FREE, [after('s-new1', 1), after('s-old', 0), { id: 's-before', createdAt: '2026-12-01T22:59:00.000Z' }]), 1, 'only those after the report');
+  assert.equal(ffuPlacedSince(ONE_FREE, [after('s-slot1', 1)]), 0, 'one that already holds a slot in it is in the report');
+  assert.equal(ffuPlacedSince(undefined, [after('s-new1', 1)]), 0);
+  assert.equal(ffuSlotFreeOf(ONE_FREE, 1), true);
+  assert.equal(ffuSlotsFullOf(ONE_FREE, 1), undefined);
+  assert.equal(ffuSlotFreeOf(ONE_FREE, 2), false);
+  assert.match(ffuSlotsFullOf(ONE_FREE, 2)!, /^its 2 ffu build slots to take go to the 2 FFU workers placed there since its last slot report at 23:00 UTC/);
+  // A burst: m5 takes FFU work while its slots to take last, then lothdesktop by placement.prefer, as with both full.
+  const m5 = (placed: number) => pc('m5', undefined, { platform: 'darwin', maxAgents: 10, ...(ffuSlotsFullOf(ONE_FREE, placed) ? { ffuSlotsFull: ffuSlotsFullOf(ONE_FREE, placed) } : {}), ...(ffuSlotFreeOf(ONE_FREE, placed) ? { ffuSlotFree: true } : {}) });
+  const picks = [0, 1, 2, 3].map((placed) => pickComputer([LOTH, m5(placed)], undefined, forFfu(PREFS, true), 'agent')!.pick.id);
+  assert.deepEqual(picks, ['m5', 'm5', 'lothdesktop', 'lothdesktop']);
+  // And in the Queued room: m5 full after two, lothdesktop full: both fit again.
+  assert.deepEqual(roomForWork(roomNow([LOTH, m5(2)]), item('w7544', '2026-12-01T23:00:00.000Z')).ids.sort(), ['lothdesktop', 'm5']);
+});
+
+// P3: pair runs were not left out everywhere: an FFU pair leg's resume or agent-cap move preferred a computer by its slots.
+test('w7548 P3: a pair run\'s move is placed without the ffu slot preference', () => {
+  const pairLeg = moveDecision(moveFacts({ requests: [{ id: 'w7545', priority: 'normal', kind: 'agent', ffu: true, pair: { leg: 1, others: ['beast'] } }] }));
+  assert.ok('move' in pairLeg && pairLeg.move.to === 'lothdesktop', JSON.stringify(pairLeg));
+  // A single FFU request moved with a pair leg in hand: the pair's legs decide, so no preference either.
+  const mixed = moveDecision(moveFacts({ requests: [{ id: 'w7543', priority: 'normal', kind: 'agent', ffu: true }, { id: 'w7545', priority: 'normal', kind: 'agent', pair: { leg: 1, others: ['beast'] } }] }));
+  assert.ok('move' in mixed && mixed.move.to === 'lothdesktop', JSON.stringify(mixed));
+  // Room: an FFU pair run's room is never cut by the slots (roomForWork and the shares skip the pass).
+  const r = roomNow([LOTH, M5]);
+  const pair = item('w7546', '2026-12-01T22:00:00.000Z', { pair: { legs: 1 } });
+  assert.deepEqual(roomForWork(r, pair).ids.sort(), ['lothdesktop', 'm5']);
 });

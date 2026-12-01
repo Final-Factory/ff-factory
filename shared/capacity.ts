@@ -454,24 +454,50 @@ export function cargoShortOf(freeBytes: number | undefined): string | undefined 
  * w7548: why a computer's ffu build slots take no new FFU worker now, or undefined. Full means none is free to take (released,
  * or a stale hold the next take frees: FfuSlotView.free) and it may make no more (as many as its max). No report: unknown,
  * which is not full. On the evening of 2026-12-01 about 9 FFU workers on lothdesktop waited 30 to 60 minutes each on its 4
- * held slots while m5 had slot3 free: placement never read the slots.
+ * held slots while m5 had slot3 free: placement never read the slots. `placed` (the review's P2-2): the FFU workers started
+ * there since that report that hold no slot in it. The report comes every 2 minutes (machine/daemon.ts FFU_REPORT_MS), so
+ * without them a burst of FFU work all went to the one computer with a free slot; once they use up its slots to take, it
+ * counts as full too.
  */
-export function ffuSlotsFullOf(r: FfuSlotsReport | undefined): string | undefined {
-  if (!r || r.slots.some((s) => s.free) || r.slots.length < r.max) return undefined;
-  return `all ${r.slots.length} of its ffu build slots are held (up to ${r.max}), so a new FFU worker there waits for one (w7548)`;
+export function ffuSlotsFullOf(r: FfuSlotsReport | undefined, placed = 0): string | undefined {
+  if (!r) return undefined;
+  const take = ffuSlotsToTake(r);
+  if (take > placed) return undefined;
+  if (!take) return `all ${r.slots.length} of its ffu build slots are held (up to ${r.max}), so a new FFU worker there waits for one (w7548)`;
+  return `its ${take} ffu build slot${take === 1 ? '' : 's'} to take ${take === 1 ? 'goes' : 'go'} to the ${placed} FFU worker${placed === 1 ? '' : 's'} placed there since its last slot report at ${r.at.slice(11, 16)} UTC, so a new FFU worker there waits for one (w7548)`;
 }
 
-/** w7548: whether a computer's report shows an ffu build slot a new FFU worker can take now, or room to make one; false when unknown. */
-export const ffuSlotFreeOf = (r: FfuSlotsReport | undefined): boolean => !!r && (r.slots.some((s) => s.free) || r.slots.length < r.max);
+/** w7548: the ffu build slots a computer's report shows a new FFU worker can take now: free ones, and those it may still make. */
+export const ffuSlotsToTake = (r: FfuSlotsReport): number => r.slots.filter((s) => s.free).length + Math.max(0, r.max - r.slots.length);
+
+/**
+ * w7548: of the FFU `workers` placed on a computer (its sandbox workers on open FFU requests), how many started after its
+ * slot report `r` and hold no slot in it: each will take one of its slots to take that the report still shows (P2-2).
+ */
+export function ffuPlacedSince(r: FfuSlotsReport | undefined, workers: readonly { id: string; createdAt: string }[]): number {
+  if (!r) return 0;
+  const at = Date.parse(r.at);
+  const holders = new Set(r.slots.map((s) => s.holder).filter(Boolean));
+  return workers.filter((w) => Date.parse(w.createdAt) > at && !holders.has(w.id)).length;
+}
+
+/**
+ * w7548: whether a computer's report shows an ffu build slot a new FFU worker can take now, or room to make one, that the
+ * `placed` FFU workers started there since that report have not taken yet; false when unknown.
+ */
+export const ffuSlotFreeOf = (r: FfuSlotsReport | undefined, placed = 0): boolean => !!r && ffuSlotsToTake(r) > placed;
 
 /**
  * w7548: of `ids`, the computers with room that FFU work `w` fits, those it should go to: a computer whose ffu build slots
  * are all held (RoomFit.ffuSlotsFull) loses to one whose report shows a slot to take (RoomFit.ffuSlotFree). Soft: when none
  * of `ids` is known to have one, or none is known to be full, or `w` is not FFU work, every one stays (a computer with no
- * report is neither). `passed`: the full ones left out, each with why.
+ * report is neither). `passed`: the full ones left out, each with why. `given`: that pass already made (roomShares), used instead.
  */
-export function ffuSlotsPass(w: Partial<Pick<WorkItem, 'repo'>>, ids: readonly string[], fit: Readonly<Record<string, RoomFit>> | undefined): { ids: string[]; passed: { id: string; why: string }[] } {
+export function ffuSlotsPass(w: Partial<Pick<WorkItem, 'repo'>>, ids: readonly string[], fit: Readonly<Record<string, RoomFit>> | undefined, given?: readonly { id: string; why: string }[]): { ids: string[]; passed: { id: string; why: string }[] } {
   if (!isCargoRepo(w.repo)) return { ids: [...ids], passed: [] };
+  // The pass the room shares made for it against the room older work leaves (RoomShare.ffuPassed): the Queued line, the WRONG
+  // flag and decide_work queue read that one, so they name the computer its share names.
+  if (given) return { ids: ids.filter((id) => !given.some((g) => g.id === id)), passed: given.filter((g) => ids.includes(g.id)) };
   const full = ids.filter((id) => fit?.[id]?.ffuSlotsFull);
   const open = ids.filter((id) => fit?.[id]?.ffuSlotFree);
   if (!full.length || !open.length) return { ids: [...ids], passed: [] };

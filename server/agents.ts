@@ -140,7 +140,7 @@ import { isMyMove, waitingItemOf } from '../shared/waiting.ts';
 import { checkAsks } from '../shared/questionCard.ts';
 import { ABOUT_CHARS, ABOUT_MIN_WORDS, aboutProblem, answersProblem } from '../shared/cardContext.ts';
 import { DECISIONS, logLine, attachmentsNote, describeItem, doneOf, handoverNote, isFor, isOpen, livePair, pairLegOf, ledgerOrder, names, overlapLine, priorityThenAge, replacedLeg, requestAsFiled, requestLineRule, startProblem } from './work.ts';
-import { cachedPlayerNote, fetchPlayerNote, legacyUnfitWhy, macRefusedScenario, mentionsLegacyPlayer, MAC_REFUSES_SCENARIO, minPriorityText, needsBuild, needsLive, needsOf, needsUi, needsTimed, pairRoom, pairText, cargoShortOf, ffuSlotFreeOf, ffuSlotsFullOf, isCargoRepo, LEG_HOLD_MS, PAIR_HOLD_MS, PAIR_MAX_LEGS, TIMED_HOLD_MS } from '../shared/capacity.ts';
+import { cachedPlayerNote, fetchPlayerNote, legacyUnfitWhy, macRefusedScenario, mentionsLegacyPlayer, MAC_REFUSES_SCENARIO, minPriorityText, needsBuild, needsLive, needsOf, needsUi, needsTimed, pairRoom, pairText, cargoShortOf, ffuPlacedSince, ffuSlotFreeOf, ffuSlotsFullOf, isCargoRepo, LEG_HOLD_MS, PAIR_HOLD_MS, PAIR_MAX_LEGS, TIMED_HOLD_MS } from '../shared/capacity.ts';
 import { SymbolOwners } from './symbolOwners.ts';
 import { SteamJobs, branchOf, describeJob, parseAsk, readClaim, refuseUpload } from './steamUpload.ts';
 import { BUILD_PLAN_DOC, BuildPlans, NOT_RELEASE, type BuildPlan, type SeatResult } from './buildPlans.ts';
@@ -1007,7 +1007,7 @@ export class Agents {
         const kind: NeedKind = open.every((w) => needsOf(w) === 'agent') ? 'agent' : 'game';
         // A move is a placement (w1643): only to a computer that takes every request it serves.
         // w7548: FFU work prefers a computer with an ffu build slot to take.
-        return pickComputer(this.places().filter((p) => p.id !== placeId(from)), this.lastPlaced, forFfu(forWork(forPriority(this.placement(), lowestPriority(open)), open.map((w) => w.id)), open.some((w) => isCargoRepo(w.repo))), kind)?.pick.id;
+        return pickComputer(this.places().filter((p) => p.id !== placeId(from)), this.lastPlaced, forFfu(forWork(forPriority(this.placement(), lowestPriority(open)), open.map((w) => w.id)), open.some((w) => isCargoRepo(w.repo) && !w.pair)), kind)?.pick.id;
       },
       move: (id, to, why) => this.moveWorker(id, to, why),
       // w1668: an urgent release builds in its computer's slot1: its builder is moved there first.
@@ -5027,7 +5027,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const places = (workflows ? this.placesFor(personForWork(this.cfg, w)) : this.places()).filter((p) => !pin?.ids?.length || namesMachine(pin.ids, p.id));
     const kind: NeedKind = needsOf(w) === 'agent' ? 'agent' : 'game';
     const first: FirstKind | false = needsLive(w) ? 'live' : needsBuild(w) ? 'build' : timedKind(needsTimed(w));
-    const pick = pickComputer(places, this.lastPlaced, forFfu(forWork(forPriority(this.placement(), w.priority), w.id), isCargoRepo(w.repo)), kind, workflows, first);
+    const pick = pickComputer(places, this.lastPlaced, forFfu(forWork(forPriority(this.placement(), w.priority), w.id), isCargoRepo(w.repo) && !w.pair), kind, workflows, first);
     if (!pick) {
       this.lostFailed.set(w.id, now);
       console.log(`lost check-in: ${w.id}: ${lostLine(l)}; no computer has room for a fresh worker now, tried again in 10 min (w6768)`);
@@ -5428,7 +5428,8 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
           kind: needsOf(w),
           ...(first ? { first } : {}),
           ...(needsUi(w) ? { ui: true } : {}),
-          ...(isCargoRepo(w.repo) ? { ffu: true } : {}),
+          // w7548: not a pair run's, whose legs need computers at once (the review's P3).
+          ...(isCargoRepo(w.repo) && !w.pair ? { ffu: true } : {}),
           // w2521: its constraints' "must run on X" pins it too (w2499 went to m3 by this move at 02:48Z on 2026-10-29).
           // w5860: so do the computers its legs wait for (decide_work queue with needs, w1863): at 00:23Z on 2026-11-26 the
           // agent-cap move took w5857, queued for beast or biscuit to keep it off held lothdesktop, to lothdesktop/slot1.
@@ -7683,7 +7684,8 @@ A report is for a person who asked for one, and people want very few. File one w
       .sort((x, y) => rank(y.priority) - rank(x.priority) || since(x) - since(y))[0];
     if (!waiting) return undefined;
     const self: Pick<WorkItem, 'needs' | 'title' | 'brief' | 'notes' | 'priority' | 'pair'> = w ?? { needs: 'game', title: '', brief: '', priority: 'normal' };
-    const all = roomForWork(facts, { ...self, pair: undefined }, needs).ids;
+    // w7548: a pair run's room here is its legs' alone, without the ffu slot pass (the review's P3).
+    const all = roomForWork(facts, w?.pair ? { ...self, pair: undefined, repo: undefined } : { ...self, pair: undefined }, needs).ids;
     const others = all.filter((id) => id !== place.id);
     // A pair leg may still go there when no other set of computers holds the pair (w1995 brief); single work, when no other computer has room.
     if (w?.pair ? !roomEnough(facts, w, others) : !others.length) return undefined;
@@ -8087,6 +8089,10 @@ A report is for a person who asked for one, and people want very few. File one w
       const st = this.machines.statsOf(m.id);
       const used = st ? (st.memUsedBytes ?? st.memTotalBytes - st.memFreeBytes) : m.local ? mem.total - mem.free : undefined;
       const total = st ? st.memTotalBytes : m.local ? mem.total : undefined;
+      // w7548: its workers on open FFU requests started since its last ffu slot report and holding none in it.
+      // Only those started since the report are looked up (workOf reads every request outside a placement pass).
+      const ffuAt = st?.ffuSlots ? Date.parse(st.ffuSlots.at) : NaN;
+      const ffuPlaced = st?.ffuSlots ? ffuPlacedSince(st.ffuSlots, mine.filter((x) => Date.parse(x.info.createdAt) > ffuAt && [...this.workOf(x.info.id)].some((w) => isOpen(w) && w.sessionIds.includes(x.info.id) && isCargoRepo(w.repo))).map((x) => x.info)) : 0;
       out.push({
         id: m.id,
         // w2358: not before its daemon's first report since this portal started (one every 15 s): until then a person playing
@@ -8139,8 +8145,10 @@ A report is for a person who asked for one, and people want very few. File one w
         // w3396: a sandbox drive under 30 GB free takes no new FFU (cargo) worker.
         ...(cargoShortOf(this.machines.diskRoom(m.id)?.freeBytes) ? { cargoShort: cargoShortOf(this.machines.diskRoom(m.id)?.freeBytes) } : {}),
         // w7548: its ffu build slots, all held or one to take: FFU work goes where a worker need not wait 30 to 60 min for one.
-        ...(ffuSlotsFullOf(st?.ffuSlots) ? { ffuSlotsFull: ffuSlotsFullOf(st?.ffuSlots) } : {}),
-        ...(ffuSlotFreeOf(st?.ffuSlots) ? { ffuSlotFree: true } : {}),
+        // The FFU workers placed there since its last slot report count against its slots to take (P2-2): a burst of FFU work
+        // does not all go to the one computer with a free slot while the report (every 2 min) still shows it free.
+        ...(ffuSlotsFullOf(st?.ffuSlots, ffuPlaced) ? { ffuSlotsFull: ffuSlotsFullOf(st?.ffuSlots, ffuPlaced) } : {}),
+        ...(ffuSlotFreeOf(st?.ffuSlots, ffuPlaced) ? { ffuSlotFree: true } : {}),
         // Its CPU use over the last minute (w2054): placement spills past it at placement.spillAtPercent.
         ...(this.machines.cpuOf(m.id) !== undefined ? { cpuPct: this.machines.cpuOf(m.id) } : {}),
         ...(legsHere.length ? { legs: legsHere } : {}),
@@ -8515,7 +8523,7 @@ A report is for a person who asked for one, and people want very few. File one w
             const timedPin = this.timedPinProblem(on.toLowerCase(), timedKind(needsTimed(w)));
             if (timedPin) throw new Error(timedPin);
             // Read before it is made: the new sandbox would count as in use (w416).
-            const hint = this.placeNote(on.toLowerCase(), w?.needs ?? 'game', undefined, needsLive(w) ? 'live' : needsBuild(w) ? 'build' : timedKind(needsTimed(w)), w?.priority, w?.id, isCargoRepo(w?.repo));
+            const hint = this.placeNote(on.toLowerCase(), w?.needs ?? 'game', undefined, needsLive(w) ? 'live' : needsBuild(w) ? 'build' : timedKind(needsTimed(w)), w?.priority, w?.id, isCargoRepo(w?.repo) && !w?.pair);
             const made = await this.machines.createSandbox(on, { name: a.name, branch, base: a.base, startUnity: a.start_unity, seedLibrary: a.seed_library });
             this.lastPlaced = on.toLowerCase();
             return `${made}${hint}`;
@@ -8742,9 +8750,9 @@ ${w.brief}
 ${w.repo ?? ''}
 ` : ''}${a.prompt}`) ? { person: w ? personForWork(this.cfg, w) : requestedBy.userId } : undefined;
             // Work that needs a Live view goes to placement.live first (w1600): said in the note, by request or prompt.
-            const hint = this.placeNote(newOn, needs, workflows, needsLive(w, a.prompt) ? 'live' : needsBuild(w, a.prompt) ? 'build' : timedKind(needsTimed(w, a.prompt)), w?.priority, w?.id, isCargoRepo(w?.repo));
+            const hint = this.placeNote(newOn, needs, workflows, needsLive(w, a.prompt) ? 'live' : needsBuild(w, a.prompt) ? 'build' : timedKind(needsTimed(w, a.prompt)), w?.priority, w?.id, isCargoRepo(w?.repo) && !w?.pair);
             // w2054: what placement named for it and each computer's load at that moment, read before it is placed; portal_logs shows it.
-            const placedLog = newOn ? this.placedLog(w?.id ?? nextId, newOn, needs, needsLive(w, a.prompt) ? 'live' : needsBuild(w, a.prompt) ? 'build' : timedKind(needsTimed(w, a.prompt)), w?.priority, isCargoRepo(w?.repo)) : undefined;
+            const placedLog = newOn ? this.placedLog(w?.id ?? nextId, newOn, needs, needsLive(w, a.prompt) ? 'live' : needsBuild(w, a.prompt) ? 'build' : timedKind(needsTimed(w, a.prompt)), w?.priority, isCargoRepo(w?.repo) && !w?.pair) : undefined;
             // A sandbox a waiting worker released on its own branch is switched to a fresh one first (w640), never for work
             // that needs only an agent seat, nor under a worker there (w1607). branch (w5278): switched to that one instead.
             // w2548: the request is held from here until its worker is linked, and checked again after the wait in the same

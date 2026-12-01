@@ -183,8 +183,9 @@ export function moveDecision(f: MoveFacts): MoveDecision {
   const candidates = f.places.filter((p) => p.id !== here && !unfit.has(p.id));
   const first = f.requests.map((r) => r.first).find(Boolean) ?? false;
   // w6876: a hold that lets one of its requests through (holdReason above) does not keep pickComputer off it either.
-  // w7548: and FFU work passes over a computer whose ffu build slots are all held while one it may use has a slot to take.
-  const prefs = forFfu(forWork(forPriority(f.prefs, priority), ids), f.requests.some((r) => r.ffu));
+  // w7548: and FFU work passes over a computer whose ffu build slots are all held while one it may use has a slot to take;
+  // not a pair run's leg, whose legs need computers at once (the review's P3).
+  const prefs = forFfu(forWork(forPriority(f.prefs, priority), ids), f.requests.some((r) => r.ffu && !r.pair) && !f.requests.some((r) => r.pair));
   // w4738: UI-heavy work does not move to a computer with one Unity slot (biscuit) while another fits: w4488's stills leg went
   // there at 15:34Z on 2026-11-17. Off an away computer (w2544) it may, when nothing else has room.
   const ui = kind === 'game' && f.requests.some((r) => r.ui);

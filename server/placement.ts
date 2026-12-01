@@ -1023,7 +1023,7 @@ export const roomIds = (r: RoomNow, kind: NeedKind, priority?: WorkPriority, wor
 ];
 
 /** The computers with room that `w` can take (w1944): roomIds for its kind and priority, within `needs`, less those it cannot run on, each with why. */
-export function roomForWork(r: RoomNow, w: Pick<WorkItem, 'needs' | 'title' | 'brief' | 'notes' | 'priority' | 'pair'> & Partial<Pick<WorkItem, 'repo'>> & { id?: string }, needs?: readonly string[]): { ids: string[]; unfit: { id: string; why: string }[]; short?: string } {
+export function roomForWork(r: RoomNow, w: Pick<WorkItem, 'needs' | 'title' | 'brief' | 'notes' | 'priority' | 'pair'> & Partial<Pick<WorkItem, 'repo'>> & { id?: string }, needs?: readonly string[], share?: { ffuPassed?: readonly { id: string; why: string }[] }): { ids: string[]; unfit: { id: string; why: string }[]; short?: string } {
   const want = needs?.map((n) => n.toLowerCase());
   const ids: string[] = [];
   const unfit: { id: string; why: string }[] = [];
@@ -1034,8 +1034,10 @@ export function roomForWork(r: RoomNow, w: Pick<WorkItem, 'needs' | 'title' | 'b
     else ids.push(id);
   }
   // w7548: FFU work leaves a computer whose ffu build slots are all held to one it fits with a slot to take (soft: only then).
-  // Not a pair run, whose legs need computers at once.
-  const ffu = w.pair ? { ids, passed: [] } : ffuSlotsPass(w, ids, r.fit);
+  // Not a pair run, whose legs need computers at once. With its room share (shared/workState.ts roomShares), the pass that
+  // made against the room older work leaves, so this names the computer its share does (the second of two FFU requests with
+  // m5's one seat taken by the first gets lothdesktop, not m5).
+  const ffu = w.pair ? { ids, passed: [] } : ffuSlotsPass(w, ids, r.fit, share?.ffuPassed ?? (share ? [] : undefined));
   if (ffu.passed.length) {
     unfit.push(...ffu.passed);
     ids.splice(0, ids.length, ...ffu.ids);
