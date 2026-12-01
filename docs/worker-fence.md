@@ -636,10 +636,11 @@ folder and flags it, refusing nothing. It logs paths and the reading program onl
   entry carries its reason in the code. From LothDesktop's tally (report r411), lothsahn on 2026-12-01: "Allow r411's (a)
   list in w6599's fence, nothing more", so it also holds: Unity's per-user caches (`%LOCALAPPDATA%\Unity`,
   `AppData\LocalLow\Unity`, `.mono`); `.terminfo`; `C:\Users\Default` and `C:\Users\Public`; `C:\Users`, the INetCache and
-  INetCookies folders and every folder on PATH, each the folder alone; and, when the daemon's folder is outside the work
+  INetCookies folders and every folder on PATH (and, for a PATH folder that is a link or junction, its real folder: BEAST's
+  `C:\nvm4w\nodejs` is nvm's junction to `AppData\Local\nvm\v23.7.0`, w7410), each the folder alone; and, when the daemon's folder is outside the work
   folder (LothDesktop's `D:\work\ffw\daemon`), its `gh-app\bin`, `src`, `app`, `logs`, `python-*` and `node*`. Two more are
   decided in the daemon, not the helper (`readAllowedFor`): a program lookup in a PATH folder (`<dir>\<name>` with a PATHEXT
-  extension or `.lnk`, and msys's `<dir>.exe`/`<dir>.lnk`; a file without one stays flagged, since a lookup cannot be told
+  extension or `.lnk`, git's bare `<dir>\.exe`, and msys's `<dir>.exe`/`<dir>.lnk`; a file without one stays flagged, since a lookup cannot be told
   from a read by its path), and a run's own `gh-app\sessions\<its session>` (another session's stays flagged). The rest of
   the profile (`.ssh`, `.netrc`, `.claude`, `.gitconfig`, AppData), the daemon's `gh-app`, `hosts`, `secrets` and
   `daemon.json`, and git's walk up above the daemon's folder (a harness fix, w7343) stay flagged. A new entry comes by a harness PR with its reason (lothsahn: "Workers should have to justify allowlists for files or folders
