@@ -174,7 +174,7 @@ elif [ "$code" = 200 ]; then
   a=$(sed -n 's/^all[[:space:]][[:space:]]*\([a-z]*\)[[:space:]]*$/\1/p' "$cf" | tail -n 1)
   REPOMODE=${m:-${d:-off}}
   case $REPOMODE in off | warn | enforce) ;; *) REPOMODE=off ;; esac
-  # `all <mode>` caps every machine whatever its name (w7327): `all off` always stops every runner
+  # `all <mode>` caps every machine whatever its name (w7327): `all off` stops it whatever its name
   if [ -n "$a" ]; then
     case $a in off | warn | enforce) ;; *) a=off ;; esac
     REPOMODE=$(lower "$REPOMODE" "$a")

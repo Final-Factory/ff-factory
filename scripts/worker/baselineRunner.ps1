@@ -176,7 +176,7 @@ elseif ($c -eq 200) {
   }
   $RepoMode = if ($m) { $m } elseif ($d) { $d } else { 'off' }
   if (@('off', 'warn', 'enforce') -notcontains $RepoMode) { $RepoMode = 'off' }
-  # `all <mode>` caps every machine whatever its name (w7327): `all off` always stops every runner
+  # `all <mode>` caps every machine whatever its name (w7327): `all off` stops it whatever its name
   if ($a) {
     if (@('off', 'warn', 'enforce') -notcontains $a) { $a = 'off' }
     $RepoMode = Lower $RepoMode $a

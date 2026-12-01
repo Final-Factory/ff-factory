@@ -94,7 +94,7 @@ add)
 
   # runner.conf: this machine's name and the mode set here, both kept (a new one: the name given and warn). The name given
   # comes from root.json, which the account can write, so it never renames a machine that has one (w7327, review w7275 N2);
-  # `default off` in deploy/baseline-runner.conf stops every runner whatever its name.
+  # `all off` in deploy/baseline-runner.conf stops the runner whatever its name.
   old= had=
   if [ -f "$DIR/runner.conf" ]; then
     old=$(sed -n 's/^mode=//p' "$DIR/runner.conf" | head -n 1)

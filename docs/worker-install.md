@@ -1186,10 +1186,35 @@ It writes `status` (`at`, `os`, `machine`, `sha`, `local`, `repo`, `effective`, 
 last 400 to 800 lines) in its folder; both are readable by every account, so an unelevated update reads them.
 
 The mode it acts on is the lower of `runner.conf`'s and the repo's (`deploy/baseline-runner.conf`: `default <mode>` and
-`machine <machine id> <mode>` lines). `enforce` is not built: a runner given it acts as warn and says so.
+`machine <machine id> <mode>` lines, and an `all <mode>` line that caps every machine whatever its name, w7327). `enforce`
+is not built: a runner given it acts as warn and says so.
 
-**The way back with nobody at the machine**: a commit to main setting the machine (or the default) to `off` or `warn`.
-Every runner reads the mode before it fetches any code, within the hour. Removing it: the uninstall's elevated step
+**The way back with nobody at the machine**: a commit to main setting the machine (or the default) to `off` or `warn`, or
+`all off`, which stops every runner whatever name it has. Runners installed before w7327 ignore `all`: for them, `default
+off` with every `machine` line removed. Every runner reads the mode before it fetches any code, within the hour.
+
+**Review w7275's notes (w7327)**, settled:
+
+- **N1, the POSIX step's code.** `baselineStep.sh` and the runner it installs are read from the checkout of the account
+  that runs sudo, as w7036's sudo steps are: sudo shows the step's text on its own command line, the runner goes in only
+  with the SHA-256 given beside it, and the person typing the password is the check. Windows has a protected copy
+  (ELEVATED_CODE) because its elevated step runs with no person watching; the POSIX step never does (an update over the
+  link says the command and changes nothing). After the first install the checkout is no longer trusted: enforce's
+  self-refresh (its own PR) replaces the runner with main's.
+- **N2, the machine's name.** The name comes from root.json, which a worker can write. The install now names only a new
+  runner: an elevated step keeps the `machine=` already in `runner.conf` (`runnerConf`, baselineStep.sh), so a worker
+  cannot rename a machine to dodge a `machine <id> off` line. `all off` stops a runner whatever its name.
+- **N5, links in the archive.** The code has one (`AGENTS.md`); none is kept. Windows lists the archive's links and leaves
+  each out by name (tar.exe would follow or fail on them), then removes any reparse point left, never following it;
+  Linux and macOS remove every link after extracting and refuse a tree holding anything but files and folders. A
+  link that leaves the tree is tested (baselineRunner.test.ts).
+- **N6, the archive's check.** The pax `comment=<sha>` names the commit; it is not a hash of the content. A content check
+  against the API's tree sha would come from the same GitHub over the same TLS, so it adds no trust (lothsahn: "On main
+  is enough"); left as is.
+- **N7, hardening.** The Linux unit adds `CapabilityBoundingSet=` (none), `RestrictAddressFamilies=AF_UNIX AF_INET
+  AF_INET6`, `PrivateDevices`, `ProtectKernelLogs`, `ProtectClock`, `ProtectHostname`, `RestrictNamespaces` and
+  `SystemCallArchitectures=native`; warn needs none of what they take away. macOS's `runner.err` (launchd's stderr file)
+  is checked like the runner's other files and cut to its last 64 KB once it passes 256 KB. Removing it: the uninstall's elevated step
 (Windows) or sudo step (Linux, macOS), or `worker.ts baseline-runner --remove --root <root>` at a terminal.
 
 How it goes in:

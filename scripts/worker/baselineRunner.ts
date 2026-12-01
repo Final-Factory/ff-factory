@@ -48,7 +48,8 @@ export function runnerFile(platform: NodeJS.Platform = process.platform, src = p
 /**
  * The mode deploy/baseline-runner.conf gives a machine, as the runners read it: its `machine <name> <mode>` line (the last),
  * else `default <mode>`, else off; anything but off, warn or enforce is off. No file (undefined) is off. An `all <mode>`
- * line (the last) caps every machine whatever its name (w7327, review w7275 N2): `all off` is the way back that always works.
+ * line (the last) caps every machine whatever its name (w7327, review w7275 N2): `all off` stops every runner from this
+ * one on (an older runner ignores `all`; `default off` with no `machine` line stops it).
  */
 export function repoMode(text: string | undefined, machine: string): BaselineMode {
   if (text === undefined) return 'off';
@@ -77,7 +78,7 @@ export function lowerMode(a: BaselineMode, b: BaselineMode): BaselineMode {
  * runner.conf's text: this machine's name and the mode set at the machine, both kept from the old file (a new one: the name
  * given and warn). The name is kept (w7327, review w7275 N2): the name given comes from root.json, which a worker can write,
  * so an elevated step never renames a machine whose runner already has a name; only the first install names it. Whatever the
- * name, `default off` in deploy/baseline-runner.conf stops every runner (the recovery that always works).
+ * name, `all off` in deploy/baseline-runner.conf stops the runner (see repoMode).
  */
 export function runnerConf(machine: string, old?: string): string {
   if (!MACHINE_RE.test(machine)) throw new Error(`"${machine}" is not a machine name the baseline runner takes`);
