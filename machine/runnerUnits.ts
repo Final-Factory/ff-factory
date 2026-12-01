@@ -28,6 +28,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { RunnerCensus } from './benchRunners.ts';
 import { execItems, pointedRoot } from './runnerPointer.ts';
+import { type HookEnv, type HookRestartMode, hookSeenText, startedBeforeEnv } from './hookRestart.ts';
 import { HEALS_PER_DAY, HEAL_WARN_TAIL, type HealMark, type RunnerHealMode, addMark, healKey, healVerdict } from './runnerHeal.ts';
 
 /** The drop-in every runner unit gets (c). */
@@ -193,6 +194,12 @@ export interface RunnerUnitsDeps {
   healMode?(): RunnerHealMode;
   /** w7046: a load-gate hold has this machine's runners now (machine/loadRunners.ts): no restart for their environment. */
   held?(): boolean;
+  /** w7320: daemon.json ciHookRestart (machine/hookRestart.ts hookRestartMode), read at every look; no dep: "off". */
+  hookRestartMode?(): HookRestartMode;
+  /** w7320: the job-started hook a runner's .env names and when .env last changed (hookRestart.ts readHookEnv). */
+  hookEnv?(root: string): HookEnv | undefined;
+  /** w7320: when a process started, ms (hookRestart.ts linuxStartedAt); undefined when unreadable. */
+  startedAt?(pid: number): number | undefined;
   /**
    * w7046: the restarts for each unit's environment, kept across daemon restarts (runnerUnitsStateFile), so the never-twice
    * memory and HEALS_PER_DAY hold over them as on macOS and Windows. Unset: in memory only.
@@ -348,6 +355,67 @@ export class RunnerUnits {
     return !!l && !l.busy && !fresh.workers.some((w) => flat(w.root) === r) && !this.d.paused().has(pid);
   }
 
+  /**
+   * w7320: restarts an idle listener (the caller's look) once that started before its .env last changed while .env names a
+   * job-started hook, so it reads the hook the w7315 install wrote: never an operations runner, never under a load-gate hold,
+   * never twice for one .env change and under HEALS_PER_DAY (the kept restarts, shared with its environment's), only under
+   * daemon.json ciHookRestart "enforce" ("warn" says it would, once), and only when a fresh look still finds it idle.
+   */
+  private async hookRestart(u: RunnerUnit, pid: number): Promise<boolean> {
+    const mode = this.d.hookRestartMode?.() ?? 'off';
+    if (mode === 'off') return false;
+    const env = this.d.hookEnv?.(u.root);
+    if (!env) return false;
+    const said = (k: string, text: string) => {
+      if (!this.said.has(k)) this.d.log(`runner units: ${u.unit} (${u.root}): ${text} (w7320)`);
+      this.said.add(k);
+    };
+    const started = this.d.startedAt?.(pid);
+    if (started === undefined) {
+      said(`${u.unit}/hook-started/${pid}`, `could not read when listener pid ${pid} started: not restarted for its ci-park hook`);
+      return false;
+    }
+    if (!startedBeforeEnv(started, env)) return false;
+    const seen = hookSeenText(env);
+    if (this.d.opsRunner?.(u.root)) {
+      said(`${u.unit}/hook-ops`, `an operations runner: not restarted, it takes its ci-park hook at its next start`);
+      return false;
+    }
+    if (this.d.held?.()) {
+      said(`${u.unit}/hook-held`, `a load-gate hold has this machine's runners: not restarted for its ci-park hook while it lasts`);
+      return false;
+    }
+    const key = healKey([['ACTIONS_RUNNER_HOOK_JOB_STARTED', env.value]], seen);
+    const v = healVerdict(this.tmpRestarted.get(u.unit), key, this.d.now());
+    if (v === 'again') {
+      said(`${u.unit}/hook-again/${key}`, `listener pid ${pid} started before ${seen} after its restart for it: left running`);
+      return false;
+    }
+    if (v === 'capped') {
+      said(`${u.unit}/hook-capped/${key}`, `listener pid ${pid}: ${seen}, but it was restarted ${HEALS_PER_DAY} times in 24 h for its environment: left running`);
+      return false;
+    }
+    if (mode === 'warn') {
+      said(`${u.unit}/hook-warn/${key}`, `idle listener pid ${pid}: ${seen}: would restart it once so it reads its ci-park hook (warn-only: daemon.json ciHookRestart)`);
+      return false;
+    }
+    // a fresh look just before it (w5884 N1): a bench turn may have paused it, or a job started, since the pass's census
+    const fresh = await this.d.census();
+    const r = flat(u.root);
+    const l = fresh.listeners.find((x) => x.pid === pid);
+    if (!l || l.busy || fresh.workers.some((w) => flat(w.root) === r) || this.d.paused().has(pid) || busySince(this.d.diag(u.root)) !== undefined) return false;
+    this.tmpRestarted.set(u.unit, addMark(this.tmpRestarted.get(u.unit), key, this.d.now()));
+    this.saveHeals(); // before the restart: a daemon that dies in it does not restart it again for this change
+    this.last.set(u.unit, this.d.now());
+    try {
+      await this.d.systemctl(['restart', u.unit]);
+      this.d.log(`runner units: ${u.unit} (${u.root}): idle listener pid ${pid}: ${seen}: restarted once so it reads its ci-park hook (w7320)`);
+    } catch (e) {
+      this.d.log(`runner units: ${u.unit} (${u.root}): restarting idle listener pid ${pid} for its ci-park hook failed: ${(e as Error).message} (w7320)`);
+    }
+    return true;
+  }
+
   private async step() {
     const units = this.d.units();
     if (!units.length) return;
@@ -447,6 +515,8 @@ export class RunnerUnits {
           }
         }
       }
+      // w7320: an idle listener started before its .env named the ci-park hook (the w7315 install): restarted once for it
+      if (idle && since === undefined && (await this.hookRestart(u, l.pid))) continue;
       if (!idle || since === undefined) {
         this.workerless.delete(l.pid);
         continue;

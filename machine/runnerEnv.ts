@@ -37,6 +37,7 @@ import path from 'node:path';
 import type { RunnerCensus } from './benchRunners.ts';
 import { runnerRestartScript, startedText } from './hostGuard.ts';
 import { pointedRoot } from './runnerPointer.ts';
+import { HOOK_ENV_VAR, type HookEnv, type HookRestartMode, hookSeenText, startedBeforeEnv } from './hookRestart.ts';
 import { HEALS_PER_DAY, HEAL_WARN_TAIL, type HealMark, type RunnerHealMode, addMark, healKey, healVerdict } from './runnerHeal.ts';
 import { COOLDOWN_MS, busySince } from './runnerUnits.ts';
 
@@ -202,6 +203,12 @@ export interface RunnerEnvDeps {
   seen?(r: EnvRunner, pid: number, want: [string, string][]): Promise<string | undefined>;
   /** w7013: daemon.json runnerEnvHeal (machine/runnerHeal.ts runnerHealMode), read at every look; unset: "warn". */
   healMode?(): RunnerHealMode;
+  /** w7320, macOS: daemon.json ciHookRestart (machine/hookRestart.ts hookRestartMode), read at every look; no dep: "off". */
+  hookRestartMode?(): HookRestartMode;
+  /** w7320: the job-started hook a runner's .env names and when .env last changed (hookRestart.ts readHookEnv). */
+  hookEnv?(root: string): HookEnv | undefined;
+  /** w7320: when a process started, ms (hookRestart.ts darwinStartedAt); undefined when unreadable. */
+  startedAt?(pid: number): Promise<number | undefined>;
   /** Why the runner must not be restarted here (a Windows service), or undefined. */
   unrestartable?(r: EnvRunner, pid: number): Promise<string | undefined>;
   /** Restarts it with its configuration: macOS bootout and bootstrap; Windows its listener ended with exit code 2. */
@@ -368,6 +375,77 @@ export class RunnerEnv {
     return { key, seen };
   }
 
+  /**
+   * w7320: restarts an idle macOS listener (the caller's look) once that started before its .env last changed while .env names
+   * a job-started hook: as the temp folder restart (never an operations runner, a service or under a hold; a fresh look first;
+   * kept in the state for recovery), never twice for one .env change and under HEALS_PER_DAY, only under daemon.json
+   * ciHookRestart "enforce" ("warn" says it would, once). Answers whether it restarted it.
+   */
+  private async hookRestart(r: EnvRunner, pid: number, s: RunnerEnvState): Promise<boolean> {
+    const mode = this.d.hookRestartMode?.() ?? 'off';
+    if (mode === 'off') return false;
+    const env = this.d.hookEnv?.(r.root);
+    if (!env) return false;
+    const say = (k: string, text: string) => {
+      if (this.said.has(k)) return;
+      this.said.add(k);
+      this.d.log(`runner env: ${r.name} (${r.root}): ${text} (w7320)`);
+    };
+    let started: number | undefined;
+    try {
+      started = await this.d.startedAt?.(pid);
+    } catch {
+      started = undefined;
+    }
+    if (started === undefined) {
+      say(`${r.name}/hook-started/${pid}`, `could not read when listener pid ${pid} started: not restarted for its ci-park hook`);
+      return false;
+    }
+    if (!startedBeforeEnv(started, env)) return false;
+    const seen = hookSeenText(env);
+    if (this.d.opsRunner(r.root)) {
+      say(`${r.name}/hook-ops`, `an operations runner: not restarted, it takes its ci-park hook at its next start`);
+      return false;
+    }
+    const why = await this.d.unrestartable?.(r, pid);
+    if (why) {
+      say(`${r.name}/hook-unrestartable`, `${why}: not restarted for its ci-park hook`);
+      return false;
+    }
+    if (this.d.held(r)) {
+      say(`${r.name}/hook-held`, `a load-gate hold has this machine's runners: not restarted for its ci-park hook while it lasts`);
+      return false;
+    }
+    const key = healKey([[HOOK_ENV_VAR, env.value]], seen);
+    const v = healVerdict(s.healed?.[r.name], key, this.d.now());
+    if (v === 'again') {
+      say(`${r.name}/hook-again/${key}`, `listener pid ${pid} started before ${seen} after its restart for it: left running`);
+      return false;
+    }
+    if (v === 'capped') {
+      say(`${r.name}/hook-capped/${key}`, `listener pid ${pid}: ${seen}, but it was restarted ${HEALS_PER_DAY} times in 24 h for its environment: left running`);
+      return false;
+    }
+    if (mode === 'warn') {
+      say(`${r.name}/hook-warn/${key}`, `idle listener pid ${pid}: ${seen}: would restart it once so it reads its ci-park hook (warn-only: daemon.json ciHookRestart)`);
+      return false;
+    }
+    // a fresh look just before it (w5884 N1): a bench turn may have paused it, or a job started, since the pass's census
+    const again = this.idle(r, await this.d.census());
+    if (!again || again.pid !== pid) return false;
+    (s.healed ??= {})[r.name] = addMark(s.healed[r.name], key, this.d.now());
+    s.restarting.push({ name: r.name, root: r.root, ...(r.plist ? { plist: r.plist } : {}), at: this.d.now(), pid });
+    this.save(s); // before the restart: a daemon that dies in it still starts the runner again
+    this.last.set(r.name, this.d.now());
+    try {
+      await this.d.restart(r, pid);
+      this.d.log(`runner env: ${r.name} (${r.root}): idle listener pid ${pid}: ${seen}: restarted once so it reads its ci-park hook (w7320)`);
+    } catch (e) {
+      this.d.log(`runner env: ${r.name} (${r.root}): restarting idle listener pid ${pid} for its ci-park hook failed: ${(e as Error).message}; started again if it is gone (w7320)`);
+    }
+    return true;
+  }
+
   private idle(r: EnvRunner, c: RunnerCensus): { pid: number } | undefined {
     const p = this.d.platform;
     const l = c.listeners.find((x) => sameRoot(x.root, r.root, p));
@@ -416,7 +494,11 @@ export class RunnerEnv {
       const t = this.last.get(r.name);
       if (t !== undefined && this.d.now() - t < COOLDOWN_MS) continue;
       const l = this.idle(r, census);
-      if (!l || this.ok.has(l.pid)) continue;
+      if (!l) continue;
+      // w7320: macOS reads .env only at a listener's start too, and its check above is the plist's: an idle listener started
+      // before .env named the ci-park hook (the w7315 install) is restarted once for it (Windows' current() already covers it)
+      if (this.d.platform === 'darwin' && (await this.hookRestart(r, l.pid, s))) continue;
+      if (this.ok.has(l.pid)) continue;
       let cur: boolean | undefined;
       try {
         cur = await this.d.current(r, l.pid, want);
