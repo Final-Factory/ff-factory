@@ -36,7 +36,7 @@ test('slotFenceMode: on runs as warn until the enforcing fence lands; Windows ru
   assert.match(slotFenceLine('warn', 'win32')!, /macOS and Linux only .*nothing is watched$/);
 });
 
-test("slotWriteSet: the slot's sandbox, editor temp, cache clones, game data and its sessions' temps, nothing shared", () => {
+test("slotWriteSet: the slot's sandbox, editor temp, cache clones, game data, editor home and its sessions' temps, nothing shared", () => {
   const root = '/w';
   // The set is resolved paths: D:\w\sandboxes\slot2 on Windows (w6835).
   assert.deepEqual(slotWriteSet({ root, sandbox: 'slot2', sessions: ['2e0b7acb', 'abc'] }), [
@@ -47,11 +47,12 @@ test("slotWriteSet: the slot's sandbox, editor temp, cache clones, game data and
     '/w/tmp/ffa-2e0b7acb',
     '/w/tmp/ffa-abc',
     '/w/test-history/slot2',
+    '/w/home/editors/slot2',
   ].map((p) => path.resolve(p)));
   // Folders elsewhere than the root's defaults follow the config.
   assert.deepEqual(
     slotWriteSet({ root, sandbox: 's1', sandboxRoot: '/d/sb', tempDir: '/d/t', gameDataBase: '/g' }),
-    ['/d/sb/s1', '/w/tmp/editor-s1', '/w/cache/slots/s1', '/g/sandboxes/s1', '/w/test-history/s1'].map((p) => path.resolve(p)),
+    ['/d/sb/s1', '/w/tmp/editor-s1', '/w/cache/slots/s1', '/g/sandboxes/s1', '/w/test-history/s1', '/w/home/editors/s1'].map((p) => path.resolve(p)),
   );
   for (const p of slotWriteSet({ root, sandbox: 'slot2', sessions: ['x'] })) assert.ok(p.includes('slot2') || p.endsWith('ffa-x'), p);
 });
@@ -262,4 +263,15 @@ test('ff-landlock --scope-abstract-unix: a socket made outside the domain is ref
   assert.match(out.stdout, /^--scope-abstract-unix errno 1$/m, 'with it, EPERM');
   const inner = spawnSync('python3', [landlock, '--rw', '/dev', '--scope-abstract-unix', '--', 'python3', file('inner.py', INNER), client, `${name}-in`], { encoding: 'utf8' });
   assert.equal(inner.stdout.trim(), 'ok', inner.stderr);
+});
+
+test("slotWriteSet: the slot's own editor home (w5616), and none for an id that cannot name one; slotOwnedTop skips only `editors` in home", () => {
+  const root = '/w';
+  assert.ok(slotWriteSet({ root, sandbox: 'slot2' }).includes(path.resolve('/w/home/editors/slot2')));
+  assert.ok(!slotWriteSet({ root, sandbox: 'slot2' }).includes(path.resolve('/w/home')), 'never the shared home');
+  for (const bad of ['../x', '', 'a/b', '.hidden']) assert.ok(!slotWriteSet({ root, sandbox: bad }).some((p) => p.includes(path.join('home', 'editors'))), bad);
+  const own = slotOwnedTop({ root });
+  assert.ok(own('/w/home', 'editors'));
+  assert.ok(!own('/w/home', '.unity-mcp') && !own('/w/home', '.config') && !own('/w/home', 'AppData'), 'the shared home\'s own entries stay logged');
+  assert.ok(!own('/w/tmp', 'editors'), 'only in home');
 });

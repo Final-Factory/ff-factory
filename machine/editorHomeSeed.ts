@@ -2,17 +2,17 @@
 // only that home writable (machine/unity.ts seedEditorHomeFenced). The home is a folder workers write, so a folder there
 // can be swapped for a link between any check and the write that follows (w6356's review: 8,117 of 40,000 starts wrote
 // outside the home against a swap loop); Landlock resolves each write in the kernel, so no swap reaches past the home.
-// Usage: node editorHomeSeed.ts <home> <real home>; prints one JSON line {seeded, refused, safe, burst?}.
+// Usage: node editorHomeSeed.ts <home> <real home> [<prefer home>] (w5616: the shared home whose prefs come first); prints one JSON line {seeded, refused, safe, burst?}.
 import fs from 'node:fs';
 import { ensureBurstPrefOn, linuxPrefsPath, realBurstPrefDeps } from './burstPref.ts';
 import { seedLinuxEditorHome } from './unity.ts';
 
-const [home, realHome] = process.argv.slice(2);
+const [home, realHome, preferHome] = process.argv.slice(2);
 if (!home || !realHome) {
-  process.stderr.write('usage: editorHomeSeed.ts <home> <real home>\n');
+  process.stderr.write('usage: editorHomeSeed.ts <home> <real home> [<prefer home>]\n');
   process.exit(2);
 }
-const seed = seedLinuxEditorHome(home, realHome);
+const seed = seedLinuxEditorHome(home, realHome, undefined, preferHome);
 let burst: string | undefined;
 if (seed.safe.includes(linuxPrefsPath(home))) {
   burst = await ensureBurstPrefOn({

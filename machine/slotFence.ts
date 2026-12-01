@@ -18,6 +18,7 @@
 import path from 'node:path';
 import { SLOT_HOMES_CHILD } from '../server/claudeHome.ts';
 import { sessionTempDir } from '../server/cleanup.ts';
+import { editorHomeDir, EDITOR_HOMES_CHILD } from './editorHome.ts';
 import { sandboxGameDataDir } from './gameData.ts';
 import { openChildren } from './lowIntegrity.ts';
 import { procsMailbox } from './procsBroker.ts';
@@ -75,7 +76,8 @@ export interface SlotWriteSetInput {
  * detached runs' job files are not here: they sit in the session's own temp (unitySlots.ts jobsDir).
  *
  * w5616: and, always, the slot's own spool folder `test-history/<slot>` (testHistorySpool.ts testHistorySlotDir): the game's
- * editor recorder writes there (FF_TEST_HISTORY_DIR), and the daemon reads and deletes the files.
+ * editor recorder writes there (FF_TEST_HISTORY_DIR), and the daemon reads and deletes the files; and the slot's own editor
+ * home `home/editors/<slot>` (editorHome.ts editorHomeDir), where its fenced editor keeps its prefs, logs and bridge status.
  */
 export function slotWriteSet(i: SlotWriteSetInput): string[] {
   const root = path.resolve(i.root);
@@ -84,6 +86,7 @@ export function slotWriteSet(i: SlotWriteSetInput): string[] {
   // Both helpers give the shared top folder for a name that is no valid sandbox id: never part of one slot's set.
   const mailboxes = slots ? [procsMailbox(slots, i.sandbox), shellGroupsSlotDir(slots, i.sandbox)].filter((d) => d !== path.join(slots, 'procs') && d !== shellGroupsDir(slots)) : [];
   const history = testHistorySlotDir(root, i.sandbox);
+  const editorHome = editorHomeDir(root, i.sandbox);
   return [
     path.join(path.resolve(i.sandboxRoot ?? path.join(root, 'sandboxes')), i.sandbox),
     path.join(root, 'tmp', `editor-${i.sandbox}`),
@@ -91,6 +94,7 @@ export function slotWriteSet(i: SlotWriteSetInput): string[] {
     sandboxGameDataDir(path.resolve(i.gameDataBase ?? path.join(root, 'gamedata')), i.sandbox),
     ...(i.sessions ?? []).map((s) => sessionTempDir(tmp, s)),
     ...(history ? [history] : []),
+    ...(editorHome ? [editorHome] : []),
     ...mailboxes,
   ];
 }
@@ -131,7 +135,7 @@ export function slotFenceWatched(i: SlotFenceWatchInput): string[] {
  * lock, its locked children; `gamedata`: `sandboxes`; `claude`: `projects` (the transcripts, the transcript lock's) and
  * `ff-slots` (each slot's own Claude home, w5616: claudeHome.ts SLOT_HOMES_CHILD); `test-history`: each
  * slot's own spool folder (a valid sandbox name, w5616: testHistorySpool.ts testHistorySlotDir), not a spool file written
- * at the top (`*.json`), which stays logged.
+ * at the top (`*.json`), which stays logged; `home`: `editors`, each slot's own editor home (w5616: editorHome.ts).
  */
 export function slotOwnedTop(i: SlotFenceWatchInput): (top: string, name: string) => boolean {
   const root = path.resolve(i.root);
@@ -147,6 +151,8 @@ export function slotOwnedTop(i: SlotFenceWatchInput): (top: string, name: string
     if (t === cache) return name === SLOTS_CHILD || lockedInCache.has(name);
     if (t === path.join(root, 'gamedata')) return name === 'sandboxes';
     if (t === path.join(root, 'claude')) return name === 'projects' || name === SLOT_HOMES_CHILD;
+    // `home` also holds the agents' homes (workerIsolation.ts WORKER_HOMES_CHILD): another entry for it joins this line.
+    if (t === path.join(root, 'home')) return name === EDITOR_HOMES_CHILD;
     if (t === path.join(root, ROOT_SPOOL_DIR)) return testHistorySlotDir(root, name) !== undefined && !name.endsWith('.json');
     return false;
   };

@@ -164,11 +164,11 @@ test('w5631: with no licensing client running, no fenced launcher or no fence, t
 test('w5631: the daemon reads <root>/home/.unity-mcp from its start on Linux too, and picks the Linux fence there', () => {
   // a Windows checkout with core.autocrlf has CRLF line ends (w6475)
   const src = fs.readFileSync(new URL('../machine/daemon.ts', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
-  const setup = src.slice(src.indexOf('private async fenceSetup()'), src.indexOf('private editorFence()'));
+  const setup = src.slice(src.indexOf('private async fenceSetup()'), src.indexOf('private editorFence(sandbox?: string)'));
   const add = setup.indexOf("if (process.platform !== 'win32' && this.cfg.root) addMcpStatusDir(macEditorStatusDir(this.cfg.root));");
   assert.ok(add > 0 && add < setup.indexOf("if (this.fence.state.state !== 'setting_up') return;"));
-  const pick = src.slice(src.indexOf('private editorFence()'), src.indexOf('private macEditorMemo'));
-  assert.match(pick, /if \(this\.cfg\.editorFence === false\) return undefined;\n\s+if \(process\.platform === 'darwin'\) return this\.macEditorFence\(\);\n\s+if \(process\.platform === 'linux'\) return this\.linuxEditorFence\(\);/);
+  const pick = src.slice(src.indexOf('private editorFence(sandbox?: string)'), src.indexOf('private macEditorMemo'));
+  assert.match(pick, /if \(this\.cfg\.editorFence === false\) return undefined;\n\s+if \(process\.platform === 'darwin'\) return this\.macEditorFence\(sandbox\);\n\s+if \(process\.platform === 'linux'\) return this\.linuxEditorFence\(sandbox\);/);
 });
 
 test('w6354 (review of w5631): a fenced launch that throws starts the editor unfenced in warn and says why; enforced, the start fails', async () => {
@@ -215,14 +215,14 @@ test('w6356 (review of w5631): under Landlock the seeding child seeds the home a
 
 test('w5631: the Linux editor fence is off unless daemon.json says editorFence true (Landlock aborts a windowed editor in GTK)', () => {
   const src = fs.readFileSync(path.join(import.meta.dirname, '..', 'machine', 'daemon.ts'), 'utf8');
-  const body = src.slice(src.indexOf('private linuxEditorFence()'), src.indexOf('this.linuxEditorMemo = { fence }'));
+  const body = src.slice(src.indexOf('private linuxEditorBase()'), src.indexOf('this.linuxEditorMemo = { fence }'));
   assert.match(body, /if \(this\.cfg\.editorFence !== true\) log\(/);
   assert.ok(body.indexOf('editorFence !== true') < body.indexOf('linuxEditorFenceFor('), 'decided before any rules are made');
 });
 
 test('w6371 (review of #1448): the daemon fences Linux editors, enforced, only with editorFence true and the write lock on', { skip: !landlockRuns() }, async (t) => {
   const { Daemon } = await import('../machine/daemon.ts');
-  const pick = (Daemon.prototype as unknown as { linuxEditorFence(this: object): ReturnType<typeof linuxEditorFenceFor> }).linuxEditorFence;
+  const pick = (Daemon.prototype as unknown as { linuxEditorBase(this: object): ReturnType<typeof linuxEditorFenceFor> }).linuxEditorBase;
   const root = tmpDir('w6371-', t);
   const self = (editorFence: boolean | undefined, writeLock: string[] | undefined) => ({ cfg: { editorFence, root }, writeLock, lockRules: () => ['--rw', root], lockMemo: undefined });
   assert.equal(pick.call(self(undefined, ['--rw', root])), undefined, 'unset: unfenced');

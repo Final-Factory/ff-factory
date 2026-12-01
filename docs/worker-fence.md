@@ -1292,7 +1292,7 @@ m5's warn day, 2026-11-29 00:07:58 to 18:00:22 UTC (macOS; read by w5616's secon
 | `unity-slots/shell-groups` | 20 | each worker's shell (`machine/shellGroups.ts`) | done: each slot's own subfolder `shell-groups/<sandbox>` (below) |
 | `repo/config`, `FETCH_HEAD`, `objects` | 24 | git in a worktree sandbox | slot repos and `store_lock on` |
 | `test-history/` | 14 | the game repo's test recorder | done: each slot's own subfolder `test-history/<sandbox>` (below) |
-| `ffu-sandboxes`, `cache/cargo`, `tmp/bench-status`, `home/.unity-mcp` | 9 | ffu-slot, cargo, the bench queue client, the editor's HOME | `tmp/bench-status`: done, a worker's ticket keeps it in its own temp folder (`benchStatusDir`); the rest each its own route |
+| `ffu-sandboxes`, `cache/cargo`, `tmp/bench-status`, `home/.unity-mcp` | 9 | ffu-slot, cargo, the bench queue client, the editor's HOME | `tmp/bench-status`: done, a worker's ticket keeps it in its own temp folder (`benchStatusDir`); `home/.unity-mcp`: done, each fenced editor's own home (`editorHomeDir`, below); the rest each its own route |
 
 **Unity slots mailbox** (w5616). Two folders in `<root>/unity-slots` were written by every slot, and each now has a route that
 is a folder of the writer's own. `unity-slot run --detach` writes `job-<id>.json` and `job-<id>.exit.json` to
@@ -1326,6 +1326,21 @@ sandbox name (the folder's name is the run's sandbox; a link is skipped), then e
 portal answer finds the file in any of them. `slotWriteSet` always holds `test-history/<sandbox>`, and the warn watch skips
 each valid-named subfolder as slot-owned (`slotOwnedTop`) but still logs a record written at the top. This needs a daemon
 update and the game repo's recorder change (a separate game PR); until both land the shared folder keeps working.
+
+**Editor home** (w5616, every OS). A fenced sandbox editor's home was the one `<root>/home` (HOME on Linux and macOS, plus
+CFFIXED_USER_HOME; APPDATA, LOCALAPPDATA and USERPROFILE on Windows), so every slot's editor wrote the same Unity prefs, logs and
+`.unity-mcp` status folder. Each now gets `<root>/home/editors/<sandbox>` (`editorHomeDir`, `machine/editorHome.ts`: the id check
+of `workerHomeDir`; none for an invalid id), with `UNITY_MCP_STATUS_DIR` at its `.unity-mcp` and, on Windows,
+`<home>\AppData\Roaming` and `\Local`. The daemon makes it with `ensureOwnDir` at each editor start (`Daemon.ownEditorHome`);
+when it cannot, or the id has none, that start keeps the shared `<root>/home` and the log says so. The macOS Seatbelt profile and
+the Linux Landlock rules are built per home, so each names its own (and still the workers' other grants: `<root>/home` stays a
+worker child, so the Windows Low label and the Landlock `--rw` already cover the new folder). On Linux a home with no prefs
+is seeded from the shared `<root>/home`'s plain `prefs` files first (never a link), then from the person's home
+(`seedLinuxEditorHome`); macOS and Windows homes start empty. The daemon reads the shared status folder and each editor home's
+(`addMcpStatusDir`, at each start, and the ones already there at the fence's setup), so an editor started before the update is
+still found. `slotWriteSet` always holds the slot's editor home, and the warn watch skips `home/editors` as slot-owned.
+`home/workers` (the agents' homes) and a worker's own `unity-slot run` editor (`FF_UNITY_EDITOR_HOME`, `workerEditorStatusDir`)
+are not moved.
 
 **Bench timing log** (w5616). `tmp/bench.queue` was the other shared folder a worker wrote: the timing audit log
 `timing.jsonl` (`logTiming` in `server/timingGuard.ts`, and the game repo's `scripts/bench/timing_gate.py`). A line now goes to
