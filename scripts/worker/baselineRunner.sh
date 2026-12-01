@@ -84,7 +84,7 @@ want=${want#runner-}
 got=$(sha256 "$self")
 [ "${got%"${got#????????????}"}" = "$want" ] || die "$self has changed since it was installed (its SHA-256 starts $got): nothing run"
 
-for f in runner.conf runner.log status; do
+for f in runner.conf runner.log status runner.err; do
   if [ -e "$DIR/$f" ] || [ -L "$DIR/$f" ]; then
     [ -f "$DIR/$f" ] && [ ! -L "$DIR/$f" ] && [ "$(owner "$DIR/$f")" = "$ME" ] && [ $((0$(perms "$DIR/$f") & 022)) -eq 0 ] || die "$DIR/$f is not $WHO's own file, writable by $WHO alone: nothing run"
   fi
@@ -125,6 +125,13 @@ status() {
     chmod 0644 "$t"
     mv -f -- "$t" "$DIR/runner.log"
   fi
+  # macOS: launchd's stderr file (the plist's StandardErrorPath) kept to its last 64 KB (w7327, review w7275 N7)
+  if [ -f "$DIR/runner.err" ] && [ "$(wc -c <"$DIR/runner.err")" -gt 262144 ]; then
+    t=$(mktemp "$DIR/.err.XXXXXX")
+    tail -c 65536 "$DIR/runner.err" >"$t"
+    chmod 0644 "$t"
+    mv -f -- "$t" "$DIR/runner.err"
+  fi
 }
 fail() {
   RESULT="failed: $*"
@@ -164,8 +171,14 @@ if [ "$code" = 404 ]; then
 elif [ "$code" = 200 ]; then
   d=$(sed -n 's/^default[[:space:]][[:space:]]*\([a-z]*\)[[:space:]]*$/\1/p' "$cf" | tail -n 1)
   m=$(sed -n "s/^machine[[:space:]][[:space:]]*$MACHINE[[:space:]][[:space:]]*\\([a-z]*\\)[[:space:]]*\$/\\1/p" "$cf" | tail -n 1)
+  a=$(sed -n 's/^all[[:space:]][[:space:]]*\([a-z]*\)[[:space:]]*$/\1/p' "$cf" | tail -n 1)
   REPOMODE=${m:-${d:-off}}
   case $REPOMODE in off | warn | enforce) ;; *) REPOMODE=off ;; esac
+  # `all <mode>` caps every machine whatever its name (w7327): `all off` always stops every runner
+  if [ -n "$a" ]; then
+    case $a in off | warn | enforce) ;; *) a=off ;; esac
+    REPOMODE=$(lower "$REPOMODE" "$a")
+  fi
 else
   fail "deploy/baseline-runner.conf at $SHA answered HTTP $code"
 fi
@@ -194,6 +207,11 @@ if [ ! -f "$CODE/scripts/worker/elevatedRun.ts" ]; then
   tar -xzf "$tf" -C "$x" --strip-components=1 --no-same-owner --no-same-permissions 2>"$DIR/.tar.err" || { e=$(head -c 300 "$DIR/.tar.err"); rm -f -- "$DIR/.tar.err"; fail "could not extract ff-factory $SHA: $e"; }
   rm -f -- "$DIR/.tar.err"
   chmod -R go-w -- "$x"
+  # no link is kept (w7327, review w7275 N5): a link could point an elevated run at a file another account writes; the code
+  # needs none (AGENTS.md is the repo's one). Then nothing but files and folders may be left.
+  find "$x" -type l -exec rm -f -- {} + || fail "could not remove the links in ff-factory $SHA"
+  odd=$(find "$x" ! -type f ! -type d | head -n 1)
+  [ -z "$odd" ] || fail "ff-factory $SHA holds something that is neither a file nor a folder: ${odd#"$x"/}"
   [ -f "$x/scripts/worker/elevatedRun.ts" ] || fail "ff-factory $SHA has no scripts/worker/elevatedRun.ts"
   rm -rf -- "$CODE"
   mv -- "$x" "$CODE"

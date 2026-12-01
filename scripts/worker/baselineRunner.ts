@@ -47,20 +47,25 @@ export function runnerFile(platform: NodeJS.Platform = process.platform, src = p
 
 /**
  * The mode deploy/baseline-runner.conf gives a machine, as the runners read it: its `machine <name> <mode>` line (the last),
- * else `default <mode>`, else off; anything but off, warn or enforce is off. No file (undefined) is off.
+ * else `default <mode>`, else off; anything but off, warn or enforce is off. No file (undefined) is off. An `all <mode>`
+ * line (the last) caps every machine whatever its name (w7327, review w7275 N2): `all off` is the way back that always works.
  */
 export function repoMode(text: string | undefined, machine: string): BaselineMode {
   if (text === undefined) return 'off';
   let d = '';
   let m = '';
+  let a = '';
   for (const l of text.split(/\r?\n/)) {
     const dm = /^default\s+([a-z]+)\s*$/.exec(l);
     if (dm) d = dm[1]!;
+    const am = /^all\s+([a-z]+)\s*$/.exec(l);
+    if (am) a = am[1]!;
     const mm = /^machine\s+(\S+)\s+([a-z]+)\s*$/.exec(l);
     if (mm && mm[1] === machine) m = mm[2]!;
   }
-  const v = (m || d || 'off') as BaselineMode;
-  return MODES.includes(v) ? v : 'off';
+  const ok = (v: string): BaselineMode => (MODES.includes(v as BaselineMode) ? (v as BaselineMode) : 'off');
+  const v = ok(m || d || 'off');
+  return a ? lowerMode(v, ok(a)) : v;
 }
 
 /** The lower of two modes: the mode a runner acts on (its machine's cap and the repo's). */
@@ -68,11 +73,18 @@ export function lowerMode(a: BaselineMode, b: BaselineMode): BaselineMode {
   return MODES.indexOf(a) <= MODES.indexOf(b) ? a : b;
 }
 
-/** runner.conf's text: this machine's name and the mode set at the machine, kept from the old file (a new one: warn). */
+/**
+ * runner.conf's text: this machine's name and the mode set at the machine, both kept from the old file (a new one: the name
+ * given and warn). The name is kept (w7327, review w7275 N2): the name given comes from root.json, which a worker can write,
+ * so an elevated step never renames a machine whose runner already has a name; only the first install names it. Whatever the
+ * name, `default off` in deploy/baseline-runner.conf stops every runner (the recovery that always works).
+ */
 export function runnerConf(machine: string, old?: string): string {
   if (!MACHINE_RE.test(machine)) throw new Error(`"${machine}" is not a machine name the baseline runner takes`);
   const kept = /^mode=(off|warn|enforce)\s*$/m.exec(old ?? '')?.[1] ?? 'warn';
-  return `# FF Factory's baseline runner (w7248): this machine's name, and the most it may do (off, warn or enforce).\n# Administrators' alone. The mode acted on is the lower of this and deploy/baseline-runner.conf on ff-factory main.\nmachine=${machine}\nmode=${kept}\n`;
+  const had = /^machine=(\S+)\s*$/m.exec(old ?? '')?.[1];
+  const name = had && MACHINE_RE.test(had) ? had : machine;
+  return `# FF Factory's baseline runner (w7248): this machine's name, and the most it may do (off, warn or enforce).\n# Administrators' alone. The mode acted on is the lower of this and deploy/baseline-runner.conf on ff-factory main.\nmachine=${name}\nmode=${kept}\n`;
 }
 
 const xml = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
