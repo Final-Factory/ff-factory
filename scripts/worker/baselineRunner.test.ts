@@ -804,7 +804,10 @@ test('w7374: the runner writes its log best-effort, so a write that throws reach
 test('w7327 (LothDesktop): the install step removes the links in the old runner\'s code cache, as links and never followed, and no file, and only from a locked folder', { skip: process.platform !== 'win32' }, (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ffw-clear-'));
   const ps = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-  const clear = (dir: string) => spawnSync(ps, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', baselineClearCodePs(dir)], { encoding: 'utf8' });
+  // the test runs unelevated and owns its tree, so it trusts its own account (testOnlySid); the install step never does
+  const me = spawnSync(sys32('whoami.exe'), ['/user', '/fo', 'csv', '/nh'], { encoding: 'utf8' }).stdout.trim().split(',')[1]!.replace(/"/g, '');
+  const run = (dir: string, sid?: string) => spawnSync(ps, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', baselineClearCodePs(dir, sid)], { encoding: 'utf8' });
+  const clear = (dir: string) => run(dir, me);
   try {
     // outside the folder: what a link points at, which must survive
     const outside = path.join(tmp, 'outside');
@@ -829,10 +832,17 @@ test('w7327 (LothDesktop): the install step removes the links in the old runner\
     fs.symlinkSync(outside, path.join(sha, 'scripts', 'deep'), 'junction');
     fs.mkdirSync(path.join(r.dir, 'code', 'b'.repeat(40)));
 
+    // review w7388 P1: the account running the step is not trusted (elevated, it is the person's, which workers may share)
+    let o = run(r.dir);
+    assert.equal(o.status, 0, o.stdout + o.stderr);
+    assert.match(o.stdout, new RegExp(`^FFW-KEPT .*(is owned by|lets) ${me}`, 'm'));
+    assert.ok(fs.existsSync(path.join(sha, 'junction')), 'a folder the running account owns or may change is not walked');
+    assert.throws(() => baselineClearCodePs(r.dir, "x'); Remove-Item C:\\"), /not an account SID/);
+
     // the folder lets Users write: left as it is, nothing deleted
     const g = spawnSync(sys32('icacls.exe'), [r.dir, '/grant', '*S-1-5-32-545:(OI)(CI)M'], { encoding: 'utf8' });
     assert.equal(g.status, 0, g.stdout + g.stderr);
-    let o = clear(r.dir);
+    o = clear(r.dir);
     assert.equal(o.status, 0, o.stdout + o.stderr);
     assert.match(o.stdout, /^FFW-KEPT .* lets .* do more than read and run/m);
     assert.ok(fs.existsSync(path.join(sha, 'CLAUDE.md')), 'nothing deleted from a folder others may write');
@@ -885,4 +895,7 @@ test('w7327 (LothDesktop): the install step removes the links in the code cache 
   const at = (s: string) => { const i = src.indexOf(s); assert.ok(i > 0, s); return i; };
   assert.ok(at("'-Command', baselineClearCodePs(dir)]);") < at("    await prep('');\n"), 'unlinked before the first folder check');
   assert.match(src, /the links in its code cache were not removed: \$\{kept\}/);
+  // review w7388 P1: as the install step calls it, only Administrators and SYSTEM are trusted, never the running account
+  assert.match(baselineClearCodePs('X'), /^\$okSids = @\('S-1-5-32-544', 'S-1-5-18'\)$/m);
+  assert.doesNotMatch(baselineClearCodePs('X'), /GetCurrent/);
 });

@@ -172,17 +172,24 @@ export function baselineDirWin(programData: string): string {
  * replace it. The files stay: w7354 reads main's runner from them, and main's runner leaves no link there.
  *
  * Unlinked only when the folder and `code` pass the runner's own rule (baselineRunner.ps1 `Locked`): no link, owned by
- * Administrators or SYSTEM (or the account running this), and nobody else granted more than read and run; the folder's
+ * Administrators or SYSTEM (never the account running this, review w7388 P1), and nobody else granted more than read and run; the folder's
  * rights its own. Anything else is left as it is (FFW-KEPT), and the folder check refuses as before. Nothing is
  * followed: each entry is looked at first, a link (a symbolic link or a junction, file or folder) is removed as itself, and
  * only a folder that is no link and passes the same rule is walked into (review w7387 P2: then nobody but an
  * administrator can swap it for a link mid-walk; one that fails stops the walk, FFW-KEPT). No file is deleted. No argument comes from a worker: the folder is the install's own.
+ *
+ * Review w7388 P1: only Administrators and SYSTEM are trusted, as prep trusts (readLogTaskPrepPs `$ok`). Not the account
+ * running the step: elevated, that is the person's own, which on BEAST is the account workers run under, so a folder a
+ * worker made would pass. `testOnlySid` is for the tests alone, which run unelevated and own their tree; the install step
+ * never passes it.
  */
-export function baselineClearCodePs(dir: string): string {
+export function baselineClearCodePs(dir: string, testOnlySid?: string): string {
   const q = dir.replace(/'/g, "''");
+  if (testOnlySid !== undefined && !/^S-1-5-21(-\d+){4}$/.test(testOnlySid)) throw new Error(`not an account SID: ${testOnlySid}`);
+  const extra = testOnlySid ? `, '${testOnlySid}'` : '';
   return `$ErrorActionPreference = 'Stop'
 $st = [Security.Principal.SecurityIdentifier]
-$okSids = @('S-1-5-32-544', 'S-1-5-18', [Security.Principal.WindowsIdentity]::GetCurrent().User.Value)
+$okSids = @('S-1-5-32-544', 'S-1-5-18'${extra})
 function Locked([IO.FileSystemInfo]$i, [bool]$own) {
   if (-not $i.Exists) { return "$($i.FullName) is not there" }
   if ($i.Attributes -band [IO.FileAttributes]::ReparsePoint) { return "$($i.FullName) is a link" }
@@ -199,6 +206,8 @@ function Locked([IO.FileSystemInfo]$i, [bool]$own) {
 }
 function Unlink([IO.FileSystemInfo]$i) {
   $i.Refresh()
+  # review w7388 P3: gone mid-walk reads as Attributes -1, every bit set; leave it, nothing to remove
+  if (-not $i.Exists -and [int]$i.Attributes -eq -1) { return }
   if ($i.Attributes -band [IO.FileAttributes]::ReparsePoint) {
     if ($i -is [IO.DirectoryInfo]) { [IO.Directory]::Delete($i.FullName, $false) } else { [IO.File]::Delete($i.FullName) }
     $script:links++
