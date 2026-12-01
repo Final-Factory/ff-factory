@@ -7,7 +7,13 @@ import path from 'node:path';
 import { sandboxGuard, withoutTextArgs } from './guard.ts';
 import { buildOptions, type LaunchSpec } from './launch.ts';
 import {
+  bashPath,
   checkWorkerSsh,
+  ensureSshRefuse,
+  sshRefuseDir,
+  sshRefuseEnvScript,
+  sshRefuseFiles,
+  sshRefusePathEnv,
   GITHUB_SSH_PREFIXES,
   REFUSING_SSH_COMMAND,
   WORKER_SSH_VAR,
@@ -345,5 +351,80 @@ test('real git: a GitHub ssh URL is rewritten to https, and any other ssh remote
     assert.match(port.stderr, /FF Factory \(w7344\)/, 'a URL with a port gets the route too');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('the PATH barrier: shims per OS, Git Bash paths, PATH first once in every spelling, and the env script', () => {
+  assert.equal(bashPath(String.raw`V:\ffw\tools-medium\ssh-refuse`, 'win32'), '/v/ffw/tools-medium/ssh-refuse');
+  assert.equal(bashPath('/home/x/ffw/tools-medium/ssh-refuse', 'linux'), '/home/x/ffw/tools-medium/ssh-refuse');
+  assert.equal(sshRefuseDir(String.raw`V:\ffw`, 'win32'), String.raw`V:\ffw\tools-medium\ssh-refuse`);
+  assert.equal(sshRefuseDir('/Users/x/ffw', 'darwin'), '/Users/x/ffw/tools-medium/ssh-refuse');
+  assert.deepEqual(Object.keys(sshRefuseFiles('linux')).sort(), ['scp', 'sftp', 'ssh']);
+  assert.deepEqual(Object.keys(sshRefuseFiles('win32')).sort(), ['scp', 'scp.cmd', 'sftp', 'sftp.cmd', 'ssh', 'ssh.cmd']);
+  for (const text of Object.values(sshRefuseFiles('win32'))) assert.match(text, /exit (\/b )?255/);
+  const win = sshRefusePathEnv({ Path: String.raw`C:\a;D:\shim`, PATH: String.raw`C:\b` }, String.raw`D:\shim`, String.raw`D:\shim\env.sh`, 'win32');
+  assert.deepEqual(win, { CLAUDE_ENV_FILE: String.raw`D:\shim\env.sh`, Path: String.raw`D:\shim;C:\a`, PATH: String.raw`D:\shim;C:\b` });
+  assert.deepEqual(sshRefusePathEnv({}, '/r/s', '/r/s/env.sh', 'linux'), { CLAUDE_ENV_FILE: '/r/s/env.sh', PATH: '/r/s' });
+  const script = sshRefuseEnvScript(String.raw`V:\ffw\tools-medium\ssh-refuse`, 'win32', String.raw`V:\x\prior.sh`);
+  assert.match(script, /\. '\/v\/x\/prior\.sh'/);
+  assert.match(script, /export PATH='\/v\/ffw\/tools-medium\/ssh-refuse':"\$PATH"$/m);
+});
+
+test('the PATH barrier on this OS: ssh, scp and sftp by name run the refusal in a shell, after a login profile, and through git', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'w7344-barrier-'));
+  try {
+    const { dir, envFile } = ensureSshRefuse(root);
+    assert.equal(dir, sshRefuseDir(root));
+    // a second launch keeps the same files; a link planted in place of a shim is replaced
+    fs.rmSync(path.join(dir, 'scp'));
+    let linked = true;
+    try {
+      fs.symlinkSync(envFile, path.join(dir, 'scp'));
+    } catch {
+      linked = false; // Windows without the symlink privilege: the file is just made again
+    }
+    ensureSshRefuse(root);
+    assert.ok(!fs.lstatSync(path.join(dir, 'scp')).isSymbolicLink(), `linked ${linked}`);
+    const env = { ...process.env, ...sshRefusePathEnv(process.env, dir, envFile) } as NodeJS.ProcessEnv;
+    // a login profile that puts the system's folders first, as Git Bash's /etc/profile and macOS path_helper do; the env
+    // script (run before each Bash command, after the snapshot) puts the barrier back in front
+    const sysFirst = `PATH="/usr/bin:/bin:$PATH"; . '${bashPath(envFile).replace(/'/g, `'\''`)}'`;
+    for (const prog of ['ssh m5 uptime', 'scp a m5:b', 'sftp m5', 'bash -xc "ssh m5 uptime"']) {
+      const r = spawnSync('bash', ['-c', `${sysFirst}; ${prog}`], { env, encoding: 'utf8' });
+      assert.equal(r.status, 255, `${prog}: ${r.stderr}`);
+      assert.match(r.stderr, /only the ops worker uses ssh/);
+    }
+    // git started from the shell with no GIT_SSH_COMMAND still finds the refusing ssh first
+    const g = spawnSync('bash', ['-c', `${sysFirst}; unset GIT_SSH_COMMAND GIT_SSH; git ls-remote ssh://git@example.invalid/x`], { env, encoding: 'utf8' });
+    assert.notEqual(g.status, 0);
+    assert.match(g.stderr, /only the ops worker uses ssh/);
+    if (process.platform === 'win32') {
+      // PowerShell, cmd and node find ssh.cmd ahead of System32\OpenSSH\ssh.exe
+      const ps = spawnSync('powershell.exe', ['-NoProfile', '-Command', 'ssh m5 hostname; exit $LASTEXITCODE'], { env, encoding: 'utf8' });
+      assert.equal(ps.status, 255, ps.stderr);
+      assert.match(ps.stderr, /only the ops worker uses ssh/);
+      const cmd = spawnSync('cmd.exe', ['/d', '/c', 'ssh m5 hostname'], { env, encoding: 'utf8' });
+      assert.equal(cmd.status, 255, cmd.stderr);
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('buildOptions: under refuse a worker gets the barrier first on PATH and CLAUDE_ENV_FILE; off and no worker root leave them', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'w7344-launch-'));
+  try {
+    const withRoot = (env: Record<string, string>): LaunchSpec => ({ ...spec(env), guard: { ...spec(env).guard, workerRoot: root } });
+    const daemonEnv = { PATH: process.env.PATH } as NodeJS.ProcessEnv;
+    const on = buildOptions(withRoot({ [WORKER_SSH_VAR]: 'refuse' }), {}, daemonEnv).env ?? {};
+    const pathKey = Object.keys(on).find((k) => k.toUpperCase() === 'PATH')!;
+    assert.equal(on[pathKey]!.split(path.delimiter)[0], sshRefuseDir(root));
+    assert.equal(path.dirname(on.CLAUDE_ENV_FILE!), sshRefuseDir(root));
+    assert.ok(fs.existsSync(path.join(sshRefuseDir(root), 'ssh')));
+    const off = buildOptions(withRoot({}), {}, daemonEnv).env ?? {};
+    assert.equal(off.CLAUDE_ENV_FILE, undefined);
+    assert.ok(!Object.values(off).some((v) => String(v).includes('ssh-refuse')));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });

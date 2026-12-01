@@ -801,8 +801,36 @@ reviewers, standing agents, and the subagents and forks inside them; `server/lau
   (`--title "ssh to m5"`), and git and gh, which `checkGit` judges (`-c url.<ssh base>.insteadOf=…` included).
   Commit messages and PR bodies are not judged (`withoutTextArgs`), nor a search, a `git log --grep` or an `echo` that
   only names ssh or an ssh URL. Known limits, since the guard is a seatbelt over what an agent writes: hidden spellings
-  (`s\sh`, `$'ssh'`, a variable naming the program, a `case` arm) and script files are not followed; the PATH shim of
-  w7366 covers scripts.
+  (`s\sh`, `$'ssh'`, a variable naming the program, a `case` arm) and script files are not followed; the PATH barrier
+  below covers them. Three review rounds (w7363, w7365, w7372) each found new shapes, so the rule is the early message
+  and the PATH barrier is the control.
+- **The PATH barrier** (`ensureSshRefuse`, `sshRefusePathEnv`; w7366's proposal, made part of w7344 in round 4): the agent
+  host writes `<root>/tools-medium/ssh-refuse` before the agent starts, with a refusing `ssh`, `scp` and `sftp` (a POSIX
+  sh script each, and on Windows an `ssh.cmd`, `scp.cmd` and `sftp.cmd` beside them) that print the route and exit 255.
+  Both worker fences keep `tools-medium` read-only (the daemon's own shims sit beside it, `machine/pathFence.ts`). The
+  folder goes first on every spelling of the agent's PATH, which PowerShell, cmd and node's child processes search in
+  order (measured on LothDesktop: `Get-Command ssh` names the shim, ahead of `System32\OpenSSH\ssh.exe`, exit 255). A
+  login shell's profile puts `/usr/bin` back in front (Git Bash's `/etc/profile`; macOS `path_helper`): measured, the Bash
+  tool's snapshot PATH on LothDesktop has `/usr/bin` before the inherited PATH. So `CLAUDE_ENV_FILE` (a script Claude Code
+  runs before each Bash command, after the snapshot) puts the folder first again; a `CLAUDE_ENV_FILE` the agent already
+  had runs first from it. Any ssh started by name, however a command spells it (`bash -xc "ssh m5"`,
+  `& (Get-Command ssh) m5`, `watch -t "ssh m5"`, a script, rsync's own ssh, git with no GIT_SSH_COMMAND), runs the
+  refusal (`workerSsh.test.ts`, "the PATH barrier on this OS", runs each in real bash, PowerShell and cmd). Side effect:
+  PowerShell commands no longer get variables from SessionStart hooks' `CLAUDE_ENV_FILE` lines (Claude Code copies them
+  only when every line is a plain assignment, and ours reads `$PATH`); no FF plugin writes one.
+- **What worker isolation adds** (w7343's `workerIsolation` `home`, on LothDesktop since 2026-12-01 06:08Z; measured there
+  with `ssh -v -G`, which reads config and names the files without connecting): Git Bash's `/usr/bin/ssh` takes its home
+  from HOME (Git for Windows' `db_home: env`), so a worker's finds `~/.ssh` in its own home, which has none: no keys,
+  config or known_hosts of the person's. Windows' `System32\OpenSSH\ssh.exe` ignores HOME and USERPROFILE and reads the
+  account's profile (`C:\Users\<person>\.ssh\known_hosts`, measured with both set to a probe folder), and OpenSSH on
+  macOS and Linux takes the home from the account database (`getpwuid`), not HOME. So isolation alone stops only Git
+  Bash's ssh; the barrier is what stops `ssh` by name everywhere.
+- **The gap left**: a program named by its full path (`C:\Windows\System32\OpenSSH\ssh.exe`, `/usr/bin/ssh`), or a
+  command that rebuilds its own PATH, skips the barrier and, but for Git Bash's ssh under isolation, reads the person's
+  `~/.ssh`. The guard rule names those words where a command shows them (`ssh.exe` at any path is a client word), and
+  GIT_SSH_COMMAND covers git; nothing covers a path hidden from the guard (built in a variable, written in a script
+  file). Closing it needs the OS to say no (a worker account of its own without read access to the person's `.ssh`),
+  which is outside w7344.
 - **The worker's git never falls back to ssh** (`workerSshGitEnv`): command-scope config (GIT_CONFIG_COUNT, appended
   after the gh shim's credential entries) rewrites GitHub's ssh spellings (`git@github.com:`, `ssh://git@github.com/`,
   `git+ssh://git@github.com/`, `ssh://github.com/`) to `https://github.com/`; GIT_SSH_COMMAND is a command that prints

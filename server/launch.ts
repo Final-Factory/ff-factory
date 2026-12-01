@@ -1,4 +1,4 @@
-import { WORKER_SSH_DROPPED, WORKER_SSH_VAR, workerSshGitEnv, workerSshMode } from './workerSsh.ts';
+import { WORKER_SSH_DROPPED, WORKER_SSH_VAR, ensureSshRefuse, sshRefusePathEnv, workerSshGitEnv, workerSshMode } from './workerSsh.ts';
 import { ISOLATION_VAR, type WorkerHome, ensureWorkerHome, isolationEnv, isolationParts } from './workerIsolation.ts';
 import { LEGACY_VAR, SLOT_HOME_VAR, WORKER_VAR, agentClaudeEnv, ensureSlotHome, slotHomeMode, withoutLoginPaths } from './claudeHome.ts';
 import { createSdkMcpServer, tool, type Options } from '@anthropic-ai/claude-agent-sdk';
@@ -711,6 +711,17 @@ export function buildOptions(spec: LaunchSpec, handlers: Partial<Record<CatalogT
     if (!sshRefused) return git;
     const out: Record<string, string | undefined> = { ...git, ...workerSshGitEnv(git) };
     for (const k of WORKER_SSH_DROPPED) delete out[k];
+    // The PATH barrier (server/workerSsh.ts ensureSshRefuse): a refusing ssh, scp and sftp first on PATH and, after the
+    // Bash tool's login profile, again from CLAUDE_ENV_FILE. Made by this host, outside every fence, in a folder workers
+    // cannot write. A folder that cannot be made leaves the guard rule and the git environment, and says so.
+    if (g.workerRoot) {
+      try {
+        const { dir, envFile } = ensureSshRefuse(g.workerRoot, out.CLAUDE_ENV_FILE);
+        Object.assign(out, sshRefusePathEnv(out, dir, envFile));
+      } catch (e) {
+        console.error(`worker ssh (w7344): the refusing ssh folder could not be made: ${(e as Error).message}`);
+      }
+    }
     return out;
   })());
   // w3758: a worker with a vault GitHub token keeps the token's last calls for the portal's CI waits and merges, and hears

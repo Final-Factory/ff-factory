@@ -1,4 +1,9 @@
 import { statements, unquote, verbOf, words } from './rootFence.ts';
+import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { TOOLS_MEDIUM_CHILD } from './claudeHome.ts';
+import { isLink, removeLink } from './fsLink.ts';
 import { payloads, program } from './privacyGuard.ts';
 
 /**
@@ -415,4 +420,109 @@ export function workerSshGitEnv(prior: Record<string, string | undefined>): Reco
   env.GIT_SSH_COMMAND = REFUSING_SSH_COMMAND;
   env.GIT_SSH_VARIANT = 'ssh';
   return env;
+}
+
+/**
+ * The PATH barrier (w7344 round 4, w7366's proposal; the orchestrator for lothsahn: "Make the PATH barrier part of #1787").
+ * Matching command text cannot see every way a shell names a program (three review rounds found new shapes each time),
+ * so under workerSsh refuse a worker's PATH starts with a folder of refusing `ssh`, `scp` and `sftp`: any ssh a worker's
+ * command starts by name, however it is spelled (`bash -xc "ssh m5"`, `& (Get-Command ssh)`, rsync's or a script's own
+ * ssh), runs the refusal instead. The guard rule above stays as the early message.
+ *
+ * Where the folder goes first:
+ *   - the agent's PATH (every spelling of the key): PowerShell, cmd and node's child processes look it up in PATH order,
+ *     and an `ssh.cmd` found first wins over System32\OpenSSH\ssh.exe (measured on LothDesktop: Get-Command ssh names the
+ *     shim, exit 255);
+ *   - CLAUDE_ENV_FILE, a script Claude Code runs before each Bash command, after its shell snapshot: a login shell's own
+ *     profile puts /usr/bin first (Git Bash's /etc/profile, macOS path_helper), ahead of anything in the inherited PATH
+ *     (measured: Git Bash's snapshot PATH has /usr/bin before the Windows PATH), so the Bash tool's PATH gets the folder
+ *     again from it (docs: code.claude.com/docs/en/env-vars, CLAUDE_ENV_FILE).
+ *
+ * The folder is <root>/tools-medium/ssh-refuse, beside the daemon's shims: both worker fences keep tools-medium read-only
+ * (machine/pathFence.ts), so a worker cannot replace a shim. The agent host writes it before the agent starts.
+ *
+ * What it does not cover: a program named by its full path (C:\Windows\System32\OpenSSH\ssh.exe, /usr/bin/ssh) or a
+ * PATH a command rebuilds itself. The guard rule names those words where it sees them; it is a seatbelt, not a boundary
+ * (docs/worker-fence.md, "Workers do not use ssh").
+ */
+export const SSH_REFUSE_CHILD = 'ssh-refuse';
+export const SSH_REFUSED_PROGRAMS = ['ssh', 'scp', 'sftp'] as const;
+export const SSH_REFUSE_MESSAGE =
+  'FF Factory (w7344): only the ops worker uses ssh on this machine (daemon.json workerSsh refuse). Hand a step on another machine up to your orchestrator for the ops worker (mcp__machine__hand_up_requests), and use git over https (git remote set-url origin https://github.com/OWNER/REPO.git; gh and the credential helper sign in).';
+
+/** <root>/tools-medium/ssh-refuse. */
+export const sshRefuseDir = (root: string, platform: NodeJS.Platform = process.platform) =>
+  (platform === 'win32' ? path.win32 : path.posix).join(root, TOOLS_MEDIUM_CHILD, SSH_REFUSE_CHILD);
+
+/** A Windows path as Git Bash writes it (V:\ffw\x -> /v/ffw/x); a POSIX path unchanged. */
+export function bashPath(p: string, platform: NodeJS.Platform = process.platform): string {
+  if (platform !== 'win32') return p;
+  const m = /^([A-Za-z]):[\\/]*(.*)$/.exec(p);
+  return m ? `/${m[1].toLowerCase()}/${m[2].replace(/\\/g, '/')}` : p.replace(/\\/g, '/');
+}
+
+const shQuote = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
+
+/** cmd's echo prints the rest of its line as written; ^ escapes its specials and % doubles. */
+const cmdEcho = (s: string) => s.replace(/[\^&|<>()%]/g, (c) => (c === '%' ? '%%' : `^${c}`));
+
+/** The folder's files, by name: a POSIX sh script per program (Git Bash runs it too), and on Windows a .cmd beside it. */
+export function sshRefuseFiles(platform: NodeJS.Platform = process.platform): Record<string, string> {
+  const files: Record<string, string> = {};
+  for (const p of SSH_REFUSED_PROGRAMS) {
+    files[p] = `#!/bin/sh\n# ${p} refused for this worker (FF Factory w7344; server/workerSsh.ts).\necho ${shQuote(SSH_REFUSE_MESSAGE)} >&2\nexit 255\n`;
+    if (platform === 'win32') files[`${p}.cmd`] = `@echo ${cmdEcho(SSH_REFUSE_MESSAGE)} 1>&2\r\n@exit /b 255\r\n`;
+  }
+  return files;
+}
+
+/** CLAUDE_ENV_FILE's script: a CLAUDE_ENV_FILE the agent already had runs first, then the folder goes first on PATH. */
+export function sshRefuseEnvScript(dir: string, platform: NodeJS.Platform = process.platform, prior?: string): string {
+  const lines = ['# FF Factory w7344 (server/workerSsh.ts): the refusing ssh first on PATH, after the shell profile put /usr/bin first.'];
+  if (prior) lines.push(`[ -f ${shQuote(bashPath(prior, platform))} ] && . ${shQuote(bashPath(prior, platform))}`);
+  lines.push(`export PATH=${shQuote(bashPath(dir, platform))}:"$PATH"`);
+  return lines.join('\n') + '\n';
+}
+
+/** Writes `text` to `file` unless it holds it already; a link standing there is removed first. */
+function writeKept(file: string, text: string, mode?: number): void {
+  if (isLink(file)) removeLink(file);
+  let had: string | undefined;
+  try {
+    had = fs.readFileSync(file, 'utf8');
+  } catch {
+    had = undefined;
+  }
+  if (had !== text) fs.writeFileSync(file, text);
+  if (mode !== undefined) fs.chmodSync(file, mode);
+}
+
+/**
+ * Makes <root>/tools-medium/ssh-refuse with its shims, and the env script for this agent (one per CLAUDE_ENV_FILE the
+ * agent already had, named by its hash, so two agents with different ones never share a script). Safe at every launch.
+ */
+export function ensureSshRefuse(root: string, priorEnvFile?: string, platform: NodeJS.Platform = process.platform): { dir: string; envFile: string } {
+  const dir = sshRefuseDir(root, platform);
+  if (isLink(dir)) removeLink(dir);
+  fs.mkdirSync(dir, { recursive: true });
+  for (const [name, text] of Object.entries(sshRefuseFiles(platform))) writeKept(path.join(dir, name), text, name.endsWith('.cmd') ? undefined : 0o755);
+  const tag = priorEnvFile ? `-${createHash('sha256').update(priorEnvFile).digest('hex').slice(0, 12)}` : '';
+  const envFile = path.join(dir, `env${tag}.sh`);
+  writeKept(envFile, sshRefuseEnvScript(dir, platform, priorEnvFile));
+  return { dir, envFile };
+}
+
+/**
+ * The agent's environment additions under workerSsh refuse: the folder first on every spelling of PATH (once), and
+ * CLAUDE_ENV_FILE the env script. Pure: the caller made the folder (ensureSshRefuse).
+ */
+export function sshRefusePathEnv(env: Record<string, string | undefined>, dir: string, envFile: string, platform: NodeJS.Platform = process.platform): Record<string, string> {
+  const sep = platform === 'win32' ? ';' : ':';
+  const out: Record<string, string> = { CLAUDE_ENV_FILE: envFile };
+  const keys = Object.keys(env).filter((k) => k.toUpperCase() === 'PATH' && env[k] !== undefined);
+  for (const k of keys.length ? keys : ['PATH']) {
+    const rest = (env[k] ?? '').split(sep).filter((e) => e && e !== dir);
+    out[k] = [dir, ...rest].join(sep);
+  }
+  return out;
 }
