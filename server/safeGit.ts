@@ -571,8 +571,12 @@ const NETWORK = new Set(['fetch', 'pull', 'push', 'clone', 'ls-remote', 'remote'
  */
 export const isLfsUrl = (key: string) => /^(remote\..+\.(lfsurl|lfspushurl)|lfs\.(url|pushurl)|remote\.(lfsdefault|lfspushdefault))$/.test(key);
 
-/** 'warn': log a call with a repository-set git-lfs endpoint (repoLfs) and make it; 'enforce': refuse it (w6100, lockout rule). */
-export const REPO_LFS_URL: 'warn' | 'enforce' = 'warn';
+/**
+ * 'warn': log a call with a repository-set git-lfs endpoint (repoLfs) and make it; 'enforce': refuse it (w6100, lockout rule).
+ * Enforced by w7311: since the warn-only deploy, every warn in BEAST's daemon logs came from probe repositories a review
+ * planted on purpose, none from a legitimate checkout, and the portal's journal had none.
+ */
+export const REPO_LFS_URL: 'warn' | 'enforce' = 'enforce';
 
 /**
  * The scan rows' scope for keys read from a checkout's `.lfsconfig` (w7262's review, finding 2): git-lfs reads that file from
@@ -659,7 +663,11 @@ export function lfsSkipSmudge(args: string[], rows: { scope: string; key: string
   if (NETWORK.has(verb)) return false;
   const r = repoLfs(rows);
   if (!r) return false;
-  if (mode === 'enforce') return true;
+  if (mode === 'enforce') {
+    // Said where a smudge was skipped, so whoever sees pointer files learns which key to remove.
+    if (mayRunLfs(args)) console.warn(`safeGit (w6100): skipped the LFS download of git ${verb}: ${lfsWhy(r)}`);
+    return true;
+  }
   if (mayRunLfs(args)) console.warn(`safeGit (w6100, warn-only): would skip the LFS download of git ${verb}: ${lfsWhy(r)}`);
   return false;
 }
@@ -674,15 +682,24 @@ export function lfsConfigArgs(args: string[]): string[] | undefined {
   return [...splitGlobal(args).location, 'rev-parse', '--show-toplevel'];
 }
 
-/** The blob sha in `ls-files -s` (`<mode> <sha> <stage>\t<path>`) or `ls-tree` (`<mode> blob <sha>\t<path>`) output. */
+/** The blob sha in `ls-tree` output (`<mode> blob <sha>\t<path>`). */
 function lfsConfigSha(out: string): string | undefined {
-  return /^\d+ (?:blob )?([0-9a-f]{40,64})(?: \d+)?\t/m.exec(out)?.[1];
+  return /^\d+ blob ([0-9a-f]{40,64})\t/m.exec(out)?.[1];
 }
 
-/** After a listing: the call that reads the listed blob, or undefined when there is none. */
-export function lfsConfigBlobArgs(args: string[], lsOut: string): string[] | undefined {
-  const sha = lfsConfigSha(lsOut);
-  return sha ? [...splitGlobal(args).location, 'config', '-z', '--blob', sha, '--get-regexp', LFSCONFIG_KEYS] : undefined;
+/**
+ * `ls-files -s` output (`<mode> <sha> <stage>\t<path>`): the merged entry's blob (stage 0), and the blobs of a conflict's
+ * stages 1 to 3 when there is no merged one.
+ */
+export function lfsConfigIndex(out: string): { merged?: string; conflicted: string[] } {
+  const rows = [...out.matchAll(/^\d+ ([0-9a-f]{40,64}) (\d)\t/gm)].map((m) => ({ sha: m[1], stage: m[2] }));
+  const merged = rows.find((r) => r.stage === '0')?.sha;
+  return { merged, conflicted: merged ? [] : [...new Set(rows.map((r) => r.sha))] };
+}
+
+/** The call that reads one `.lfsconfig` blob. */
+function lfsConfigBlobArgs(args: string[], sha: string): string[] {
+  return [...splitGlobal(args).location, 'config', '-z', '--blob', sha, '--get-regexp', LFSCONFIG_KEYS];
 }
 
 type GitResult = { exit: number | null; out: string };
@@ -706,6 +723,7 @@ function* lfsConfigSteps(args: string[], cwd: string | undefined): Generator<str
   // A bare repository (or no repository) has no worktree and no index: git-lfs reads HEAD's copy, so only HEAD is listed.
   const top = t.exit === 0 ? t.out.split(/\r?\n/)[0] : '';
   let blob: string[] | undefined;
+  const blobs: string[][] = [];
   if (top) {
     const file = path.resolve(cwd ?? process.cwd(), top, '.lfsconfig');
     if (fs.existsSync(file)) {
@@ -717,17 +735,25 @@ function* lfsConfigSteps(args: string[], cwd: string | undefined): Generator<str
       unread(r.exit === null ? 'listing the index timed out or failed to start' : `listing the index exited ${r.exit}`);
       return '';
     }
-    blob = lfsConfigBlobArgs(args, r.out);
+    const staged = lfsConfigIndex(r.out);
+    if (staged.merged) blob = lfsConfigBlobArgs(args, staged.merged);
+    // w7319's review: a conflicted `.lfsconfig` (stages 1 to 3, no stage 0) is no index copy to git-lfs, which then reads
+    // HEAD's. HEAD's is read below, and every conflict stage's too, whichever a git-lfs version would take.
+    else for (const sha of staged.conflicted) blobs.push(lfsConfigBlobArgs(args, sha));
   }
   if (!blob) {
     const h = yield [...location, 'ls-tree', '--full-tree', 'HEAD', '--', '.lfsconfig'];
     // An unborn HEAD exits 128 and has no .lfsconfig; only a listing that never finished is logged.
     if (h.exit === null) unread('listing HEAD timed out or failed to start');
-    blob = h.exit === 0 ? lfsConfigBlobArgs(args, h.out) : undefined;
+    const sha = h.exit === 0 ? lfsConfigSha(h.out) : undefined;
+    blob = sha ? lfsConfigBlobArgs(args, sha) : undefined;
   }
-  if (!blob) return '';
-  const b = yield blob;
-  return lfsConfigRows(b.exit, b.out);
+  let rows = '';
+  for (const b of blob ? [blob, ...blobs] : blobs) {
+    const x = yield b;
+    rows += lfsConfigRows(x.exit, x.out);
+  }
+  return rows;
 }
 
 /**
