@@ -5156,8 +5156,8 @@ export class Daemon {
   private pinnedClaudeDir(): string | undefined {
     if (this.pinnedClaudeDirMemo === undefined) {
       this.agentClaude();
-      let why = 'not found';
-      const dir = pinnedClaudePathDir(this.pinnedClaudeMemo ?? undefined, process.platform, { why: (w) => (why = w) });
+      let why = this.cfg.pinnedClaude === 'off' ? "daemon.json pinnedClaude is 'off'" : 'not found';
+      const dir = this.cfg.pinnedClaude === 'off' ? undefined : pinnedClaudePathDir(this.pinnedClaudeMemo ?? undefined, process.platform, { why: (w) => (why = w) });
       this.pinnedClaudeDirMemo = dir ?? null;
       log(dir ? `claude: a plain \`claude\` in agents' shells is the pinned one, ${dir} ahead of the profile's on their PATH (w7462)` : `claude: agents' PATH left as it was for claude: ${why} (w7462)`);
     }

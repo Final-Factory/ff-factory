@@ -79,7 +79,7 @@ export function pinnedClaude(
 const CLAUDE_PACKAGE_FILES = new Set(['package.json', 'readme.md', 'license.md', 'license']);
 
 /**
- * w7462: the folder to put first on the agents' PATH so a plain `claude` in their shells (plugin scripts, `claude -p`) is
+ * w7462: the folder to put on the agents' PATH front (ahead of the profile's folders) so a plain `claude` in their shells (plugin scripts, `claude -p`) is
  * the pinned one, not the profile's self-updating copy (npm's or ~/.local/bin's). Only a folder that holds the pinned
  * claude and nothing a shell would run instead of another tool: its package's metadata (README.md, LICENSE.md,
  * package.json) is allowed, anything else leaves PATH as it was and `why` says what was there. Undefined, with `why`, when
