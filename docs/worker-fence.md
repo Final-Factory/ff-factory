@@ -1553,8 +1553,12 @@ parts joined by `+`, each its own switch (server/workerIsolation.ts):
   `<root>/daemon/rust-<toolchain>/rustup` on macOS and Linux), found from the daemon's `FF_PINNED_RUST_BIN`, with its
   `rustup` put on PATH right after that toolchain's `bin`; `CARGO_HOME` stays the daemon's `<root>/cache/cargo`. The
   RUSTUP_HOME it had before (one set outside the root, else the person's `~/.rustup` when it exists) is kept in
-  `FF_RUSTUP_HOME_BEFORE`: workers cannot write the pinned copy, so a checkout that asks for another toolchain uses that one
-  again (`ffu-slot take` does it with a WARNING; by hand, `export RUSTUP_HOME="$FF_RUSTUP_HOME_BEFORE"`). A RUSTUP_HOME
+  `FF_RUSTUP_HOME_BEFORE`, for the launch log line only. Workers cannot write the pinned copy, so for a checkout that asks
+  for another toolchain `ffu-slot take` unsets RUSTUP_HOME, with a WARNING: rustup installs it in the worker's own home in
+  the root (`<root>/home/workers/<worker>/.rustup`, about 600 MB a toolchain), never in the person's `~/.rustup`, which is
+  outside the root and, on Windows, unlabelled and so Medium: a Low worker is refused there (w7476). By hand, for a
+  `rustup target add` or the like, the same: `unset RUSTUP_HOME`. Not one shared home in the root: rustup has no lock for
+  two installs into one home at once (rust-lang/rustup#988). A RUSTUP_HOME
   already inside the root is left as it is. Where no pinned Rust is placed, `~/.rustup` stays named outright as before
   and the agent host logs a `worker isolation: RUSTUP_HOME stays at the person's ...` line. The other tool folders that
   default under HOME and exist in the person's home stay where they are, named outright, since the root holds no copy of

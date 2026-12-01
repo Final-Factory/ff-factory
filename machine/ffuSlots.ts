@@ -242,8 +242,8 @@ export const nativeSlotHooksBase = (root: string) => path.join(slotsBase(root), 
  * the daemon puts its toolchain bin first on every agent's PATH once it is placed and its stamp checks (FF_PINNED_RUST_BIN),
  * so `cargo` and `rustc` there are 1.94.0 itself, with no rustup proxy, which reads no rust-toolchain.toml. When the
  * checkout's rust-toolchain.toml asks for another channel (ffu moved before the pin did), the line takes that folder off PATH
- * again, so the computer's rustup proxy picks the channel ffu asks for, as before w7183, and says so, with the RUSTUP_HOME it
- * had before worker isolation pointed it at the pinned one (w7393). Not placed: it says
+ * again, so the computer's rustup proxy picks the channel ffu asks for, as before w7183, and says so; under worker isolation
+ * with RUSTUP_HOME unset, so rustup installs it in the worker's own home in the root (w7476). Not placed: it says
  * why, and the computer's Rust stays. Nothing is refused.
  */
 export function pinnedRustLines(rust: FfuSlotDeps['rust'], wt: string, say: (s: string) => void): string[] {
@@ -267,31 +267,21 @@ export function pinnedRustLines(rust: FfuSlotDeps['rust'], wt: string, say: (s: 
   // folder, with or without a trailing /, by plain string compare (no sed: a regex character or a # in the folder, two
   // copies side by side, or a failed sed emptying PATH, w7184's review). A PATH that would end up empty is kept as it was.
   const lines = [`_ffb=${q(rust.bin)}; ${OFF_PATH}`];
-  // w7393: an isolated worker's RUSTUP_HOME is the pinned Rust's own, which workers cannot write: the computer's rustup gets
-  // the one it had before (FF_RUSTUP_HOME_BEFORE, the person's ~/.rustup) back, or, with none, its default under the worker's
-  // own home in the root.
+  // w7393: an isolated worker's RUSTUP_HOME is the pinned Rust's own, which workers cannot write. w7476: it is unset here, so
+  // rustup installs the channel under the worker's own home in the root ($HOME/.rustup, a Low-integrity folder workers
+  // write), never in the person's ~/.rustup (FF_RUSTUP_HOME_BEFORE), as w7393 did: that is outside the root (lothsahn's rule,
+  // w5297), and on Windows that folder has no integrity label, so it counts as Medium and a Low worker is refused there
+  // (measured on LothDesktop). Not one shared home in the root: rustup has no lock for two installs into one home at once
+  // (rust-lang/rustup#988). A toolchain is about 590 MB (1.94.0, measured), once per worker home, and ffu's
+  // rust-toolchain.toml has never left the pin (one commit, 2026-11-01). The pinned rustup stays on PATH: nothing of the
+  // person's is run or written now, so #1823's swap to the person's own rustup (w7464) is gone.
   const pinnedHome = path.dirname(path.dirname(path.dirname(rust.bin)));
-  if (rust.before) {
-    say(`ffu-slot: WARNING: RUSTUP_HOME is ${fwd(rust.before)} again here, the computer's rustup's own, outside the worker root (w7393, warn-only)
-`);
-    lines.push(`export RUSTUP_HOME=${q(rust.before)}`);
-    // w7464 (r413 P3-3): worker isolation also put the pinned rustup (`<pinned home>/../bin`) ahead of the person's
-    // ~/.cargo/bin, so that home was run by the pinned rustup, not its own: BEAST's own is 1.29.2, the pinned 1.29.3
-    // (measured, w7466), and a newer rustup may rewrite an older one's settings.toml. Take it off PATH too, but only when
-    // a rustup of the computer's own is still found after (LothDesktop has none: then the pinned one stays, and says so).
-    const rustupBin = path.join(path.dirname(pinnedHome), 'bin');
-    if (fs.existsSync(path.join(rustupBin, process.platform === 'win32' ? 'rustup.exe' : 'rustup'))) {
-      say(`ffu-slot: WARNING: the pinned rustup (${fwd(rustupBin)}) is taken off PATH here too, so that home is run by the computer's own rustup (w7464, warn-only)
-`);
-      lines.push(
-        `_ffo=$PATH; _ffb=${q(rustupBin)}; ${OFF_PATH}; ` +
-          `if ! command -v rustup > /dev/null 2>&1; then export PATH="$_ffo"; echo "ffu-slot: the computer has no rustup of its own on PATH, so the pinned rustup stays (w7464)" >&2; fi; unset _ffo`,
-      );
-    }
-  } else if (rust.home && path.resolve(rust.home).toLowerCase() === path.resolve(pinnedHome).toLowerCase()) {
-    say(`ffu-slot: RUSTUP_HOME is unset here, so the computer's rustup keeps ${channel} under your own home (w7393)
+  if (rust.home && path.resolve(rust.home).toLowerCase() === path.resolve(pinnedHome).toLowerCase()) {
+    say(`ffu-slot: WARNING: RUSTUP_HOME is unset here, so rustup installs ${channel} under your own home in the worker root (about 600 MB, once), not in ${rust.before ? fwd(rust.before) : "the person's ~/.rustup"} outside it (w7476, warn-only)
 `);
     lines.push('unset RUSTUP_HOME');
+    // The pinned rustup's folder holds rustup alone on LothDesktop (no cargo proxy), so off the pin there may be no cargo.
+    lines.push(`command -v cargo > /dev/null 2>&1 || echo ${q(`ffu-slot: no cargo on PATH off the pin: rustup toolchain install ${channel}, then rustup run ${channel} cargo ... (w7476)`)} >&2`);
   }
   return lines;
 }
