@@ -1299,6 +1299,19 @@ runner has just checked, the trust is the same as warn's: main on GitHub over ht
 runner's own) may be ended before that; the next hour's runner, now the new one, writes it, and `runner.log` has a line
 before node runs. Not verified: whether `schtasks /create /f` ends a running instance of the task it replaces.
 
+**The old runner's code cache** (w7327, LothDesktop 2026-12-01): a runner from before review w7275 N5 kept the archive's
+links in `code\<sha>` (AGENTS.md, a link to CLAUDE.md), and the install step's folder check refuses any link, so no update
+could replace that runner. The install step now removes the links in `code` first (`baselineClearCodePs`), and nothing
+else, only when the folder and `code` pass the runner's own rule (no link, owned by Administrators or SYSTEM, nobody else
+granted more than read and run; unlike the runner's own rule, never the account running the step, which elevated
+is the person's and may be the one workers share: review w7388 P1). It never follows a link: each entry is looked at first, a link is removed as itself, and
+only a folder that is no link and passes the same rule is walked into, so nobody but an administrator can swap it for a
+link mid-walk (review w7387 P2); one that fails stops the walk with `FFW-KEPT`. Every file stays, since the keep check of
+w7354 reads main's runner from `code\<sha>`. Otherwise it leaves everything, and the folder check refuses as before.
+Linux and macOS need none of this: their step (`baselineStep.sh`) refuses links only at the folder's top (`-maxdepth 1`),
+so a deeper root-owned link from an old runner passes it, and git archives carry no hard links for its `-links +1` check.
+(Their runner removes the archive's links only since e473283b; the first one, 3437aeef, kept them, and that is still fine.)
+
 *Not done here:* the update does not know that the runner owns a step (no "ownership"): an update's own administrator steps
 still ask as before, and its line says which ones enforce does not make. Turning enforce on for a machine is a PR of its own
 (a `machine <name> enforce` line plus `mode=enforce` in that machine's `runner.conf`, set by an administrator).
