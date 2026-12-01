@@ -324,10 +324,10 @@ export interface Config {
   deviceApproval?: 'off' | 'members';
   /**
    * New-device approval for owner logins (w5524, docs/identity.md "Owner device approval"): "advisory" (the default, unset),
-   * an owner's login from outside the tailnet on a browser no owner approved is let in but logged as one that would need
-   * approval; "off", nothing is recorded. It never holds or refuses an owner; any other value reads as "advisory".
+   * an owner's login from outside the tailnet on a browser no owner approved is let in but logged as one enforce would hold;
+   * "enforce", it waits for an owner's approval (w7465); "off", a right password is enough. Tailnet logins are never held.
    */
-  ownerDeviceApproval?: 'off' | 'advisory';
+  ownerDeviceApproval?: 'off' | 'advisory' | 'enforce';
   /**
    * The daemon link (/machine) from the tailnet only (w5575, server/machineLinkGate.ts): "enforce" (unset) refuses it,
    * "warn" logs what would be refused and lets it in, "off" skips the check (the recovery switch, docs/machines.md).

@@ -1598,6 +1598,9 @@ route('GET', '/api/devices', async (req) => {
 });
 route('POST', '/api/devices/(d[A-Za-z0-9_-]{8})/(approve|deny|revoke)', async (req, [id, action]) => {
   const me = requireDeviceOwner(req);
+  // w7465: under enforce, only a browser already approved (or the tailnet) decides, so a held browser never approves itself.
+  const refused = auth.deviceDecisionRefusal(req);
+  if (refused) throw new HttpError(403, refused);
   try {
     const device = auth.decideDevice(id, action as 'approve' | 'deny' | 'revoke', me.userId);
     return { device, devices: deviceViews() };

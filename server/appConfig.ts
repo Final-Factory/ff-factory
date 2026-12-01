@@ -58,7 +58,7 @@ export const SETTABLE_KEYS = [
   'trustProxy',
   'deviceApproval',
   // New-device approval for owner logins (w5524, docs/identity.md "Owner device approval"), the owner's only: "off",
-  // "advisory" (the default: let in, but logged as one that would need approval); null puts back the default.
+  // "advisory" (the default: let in, but logged as enforce would hold it) or "enforce"; null puts back the default.
   'ownerDeviceApproval',
   // The daemon link from the tailnet only (w5575): "warn", "enforce" or "off" (the recovery switch); null puts back "warn".
   'machineLinkTailnet',
@@ -637,9 +637,8 @@ export function normalizeSetting(key: SettableKey, value: unknown, cfg?: Config,
     }
     case 'ownerDeviceApproval': {
       if (value === undefined || value === null) return undefined;
-      if (value === 'off' || value === 'advisory') return value;
-      if (value === 'enforce') throw new Error(`ownerDeviceApproval "enforce" does not exist yet: owner logins are only recorded for now (advisory), and holding them comes in a later change`);
-      throw new Error(`ownerDeviceApproval is "advisory" (the default: an owner's login from a new browser outside the tailnet is let in and logged as one that would need approval), "off", or null for the default`);
+      if (value === 'off' || value === 'advisory' || value === 'enforce') return value;
+      throw new Error(`ownerDeviceApproval is "advisory" (the default: an owner's login from a new browser outside the tailnet is let in and logged as one enforce would hold), "enforce" (it waits until an owner approves it in the portal from a device already approved; tailnet logins never wait), "off", or null for the default`);
     }
     case 'machineLinkTailnet': {
       if (value === undefined || value === null) return undefined;
@@ -1192,7 +1191,7 @@ export function setAppConfig(file: string, cfg: Config, key: SettableKey, value:
   else if (key === 'deviceApproval') cfg.deviceApproval = v as 'off' | 'members' | undefined;
   else if (key === 'ownerDeviceApproval') {
     if (v === undefined) delete cfg.ownerDeviceApproval;
-    else cfg.ownerDeviceApproval = v as 'off' | 'advisory';
+    else cfg.ownerDeviceApproval = v as 'off' | 'advisory' | 'enforce';
   }
   else if (key === 'machineLinkTailnet') cfg.machineLinkTailnet = v as 'off' | 'warn' | 'enforce' | undefined;
   else if (key === 'agentAccount') cfg.agentAccount = v as 'off' | 'warn' | 'on' | undefined;
