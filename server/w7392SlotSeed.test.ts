@@ -5,7 +5,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { ensureSlotHome, moveClaudeHome, MEDIUM_VAR, seedSlotPlugins, SLOT_HOME_VAR, slotHomeReady, startSlotHomes } from './claudeHome.ts';
+import { CARRIED_MARKER, carrySettings, ensureSlotHome, moveClaudeHome, MEDIUM_VAR, NotOwnFile, readOwnJson, seedSlotPlugins, SLOT_HOME_VAR, slotHomeReady, startSlotHomes } from './claudeHome.ts';
+import { isLink } from './fsLink.ts';
 import { buildOptions, type LaunchSpec } from './launch.ts';
 import { tmpDir } from './testTmp.ts';
 
@@ -136,4 +137,102 @@ test('startSlotHomes seeds and lists a light folder with the sandboxes', () => {
   const line = startSlotHomes(w.env, 'on', ['slot1', 'agent1'])!;
   assert.match(line, /slot1 ready; made, .*projects linked to the shared transcripts, plugins seeded from /);
   assert.match(line, /agent1 ready; made, .*plugins seeded from /);
+});
+
+// Review w7394 (P1): a worker can write its slot home, so it can plant a link (or a second hard link) to a fenced file at its
+// settings.json and make the home not ready. The seed and carrySettings run in the agent host, outside every fence: they must
+// never read that file nor write it back as a real file the worker reads.
+const SECRET = '{"daemonSecret":"do-not-leak"}';
+
+/** A link at `at` to `to` (a file symlink), or undefined where this process may not make one (Windows without the privilege). */
+function fileLink(to: string, at: string): true | undefined {
+  try {
+    fs.symlinkSync(to, at, 'file');
+    return true;
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'EPERM') return undefined;
+    throw e;
+  }
+}
+
+/** A light folder home with no plugins (not ready), its settings.json made by `plant`, and the fenced file it points at. */
+function planted(plant: (secret: string, settings: string) => true | undefined) {
+  const w = world();
+  const secret = path.join(w.base, 'daemon.json');
+  fs.writeFileSync(secret, SECRET);
+  const dir = ensureSlotHome(w.shared, 'agent6', undefined)!.dir;
+  const made = plant(secret, path.join(dir, 'settings.json'));
+  return { ...w, dir, secret, made };
+}
+
+const noLeak = (dir: string) => {
+  for (const f of fs.readdirSync(dir)) {
+    const p = path.join(dir, f);
+    if (f.startsWith('settings.json') && !isLink(p) && fs.lstatSync(p).isFile() && fs.statSync(p).nlink === 1) assert.ok(!fs.readFileSync(p, 'utf8').includes('do-not-leak'), `${f} holds the fenced file's content`);
+  }
+};
+
+for (const [name, plant] of [
+  ['a link', (s: string, at: string) => fileLink(s, at)],
+  ['a second hard link', (s: string, at: string) => (fs.linkSync(s, at), true as const)],
+] as const) {
+  test(`w7394: a slot settings.json that is ${name} to a fenced file is moved aside, never read into the home, and the seed goes on`, (t) => {
+    const p = planted(plant);
+    if (!p.made) return t.skip('this process may not make a file symlink here (Windows); CI on macOS and Linux runs it');
+    const said = seedSlotPlugins(p.dir, p.shared, p.medium, Date.UTC(2026, 11, 1)) ?? '';
+    assert.match(said, /^plugins seeded from .*(is a link|hard links): moved to settings\.json\.replaced-2026-12-01T00-00-00-000Z/);
+    assert.equal(fs.readFileSync(p.secret, 'utf8'), SECRET, 'the fenced file is untouched');
+    const settings = JSON.parse(fs.readFileSync(path.join(p.dir, 'settings.json'), 'utf8')) as Record<string, unknown>;
+    assert.equal(settings.daemonSecret, undefined, 'nothing of the fenced file comes into the slot home');
+    assert.ok(settings.enabledPlugins);
+    assert.equal(slotHomeReady(p.dir, p.shared), true);
+    noLeak(p.dir);
+  });
+
+  test(`w7394: carrySettings never reads nor writes through a settings.json that is ${name}`, (t) => {
+    const p = planted(plant);
+    if (!p.made) return t.skip('this process may not make a file symlink here (Windows); CI on macOS and Linux runs it');
+    const legacy = path.join(p.base, 'legacy');
+    fs.mkdirSync(legacy);
+    fs.writeFileSync(path.join(legacy, 'settings.json'), JSON.stringify({ theme: 'dark' }));
+    assert.match(carrySettings(legacy, p.dir), /^not carried \(.*(is a link|hard links)\)$/);
+    assert.equal(fs.readFileSync(p.secret, 'utf8'), SECRET, 'the fenced file is untouched');
+    assert.ok(!fs.existsSync(path.join(p.dir, CARRIED_MARKER)), 'no marker: tried again next start');
+    noLeak(p.dir);
+  });
+}
+
+test('w7394: a settings.json that is a folder is never read: readOwnJson refuses it, the seed moves it aside', () => {
+  const p = planted((_s, at) => (fs.mkdirSync(at), true));
+  assert.throws(() => readOwnJson(path.join(p.dir, 'settings.json')), NotOwnFile);
+  assert.match(seedSlotPlugins(p.dir, p.shared, p.medium) ?? '', /^plugins seeded from .*not a file/);
+  assert.equal(slotHomeReady(p.dir, p.shared), true);
+});
+
+test("w7394: carrySettings' marker is never written through a link standing at its name", (t) => {
+  const w = world();
+  const dir = ensureSlotHome(w.shared, 'agent7', undefined)!.dir;
+  const target = path.join(w.base, 'outside.txt');
+  if (!fileLink(target, path.join(dir, CARRIED_MARKER))) return t.skip('this process may not make a file symlink here (Windows)');
+  const legacy = path.join(w.base, 'legacy');
+  fs.mkdirSync(legacy);
+  fs.writeFileSync(path.join(legacy, 'settings.json'), JSON.stringify({ theme: 'dark' }));
+  // a dangling link: existsSync says no marker, and a plain write would make `target`
+  assert.match(carrySettings(legacy, dir), /^not carried/);
+  assert.ok(!fs.existsSync(target), 'nothing written where the link leads');
+});
+
+test('w7394 (P2): something already standing at the build folder name is never removed: a link there and what it leads to stay', () => {
+  const w = world();
+  const dir = ensureSlotHome(w.shared, 'agent8', undefined)!.dir;
+  const victim = path.join(w.base, 'victim');
+  fs.mkdirSync(victim);
+  fs.writeFileSync(path.join(victim, 'keep.txt'), 'k');
+  const now = Date.UTC(2026, 11, 1);
+  const build = path.join(dir, `plugins.seeding-${process.pid}-${new Date(now).toISOString().replace(/[:.]/g, '-')}`);
+  fs.symlinkSync(victim, build, process.platform === 'win32' ? 'junction' : 'dir');
+  assert.match(seedSlotPlugins(dir, w.shared, w.medium, now) ?? '', /^plugins not seeded \(/);
+  assert.deepEqual(fs.readdirSync(victim), ['keep.txt'], 'nothing copied where the link leads, nothing removed there');
+  assert.ok(isLink(build), 'the link stays: not ours');
+  assert.ok(!fs.existsSync(path.join(dir, 'plugins')));
 });

@@ -1340,6 +1340,16 @@ should eventually be on for all workers"): the rollout ends with `on` for every 
   not on the shared home's versions, or names a path outside its `plugins`: the home then waits for the publish, and its
   agent starts in the shared home, as before. On Windows the copies are new files in the slot home and inherit its Low
   label (measured with icacls). Every later publish refreshes a seeded home like any other (`slotHomesIn`).
+- **Never through a worker's link (review w7394).** The worker can write its slot home, and the seed, carrySettings and the
+  publish run outside every fence. So a slot's `settings.json` is read only when it is a plain file with one name
+  (`readOwnJson`: opened with O_NOFOLLOW and non-blocking on macOS and Linux, checked on the open file); a link, a second
+  hard link, a folder or a pipe there is moved to `settings.json.replaced-<time>` by the seed and the publish, and makes
+  carrySettings say "not carried". Each write goes to a new name ('wx') and is renamed in, so a planted link is replaced,
+  never written through; the carried marker is written 'wx' too. The seed checks its build folder is still its own
+  before each copy, before it goes in and after (a link at its name is taken away, never followed or emptied; one
+  standing there already stays and nothing is seeded). The publish takes away a slot's `plugins` that is a link before
+  it installs. Left open: a swap in the moment between a check and the copy can still have Medium's plugin files copied
+  where the link leads (never over a file: `errorOnExist`); the seed then says not seeded.
 - **Who moves.** `agentClaudeEnv` starts a sandbox agent in its slot's home only with `on` and `slotHomeReady`: its plugins
   installed, every plugin on the shared home's version, and `projects` leading to the shared one. Otherwise the agent
   starts in the shared home, as before. Medium agents stay in `claude-medium`; the daemon and the usage probe are
