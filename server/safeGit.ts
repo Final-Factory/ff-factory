@@ -330,8 +330,15 @@ function literalPathspecs(args: string[], env: Env): boolean {
   return args.slice(0, splitGlobal(args).sub).includes('--literal-pathspecs') || (v !== undefined && v.trim() !== '' && gitTrue(v));
 }
 
-/** The listing's environment: the scan's, with literal pathspecs off, so `:/` and `:(literal)` keep their meaning. */
-export const gitlinkListEnv = (env: Env): Env => ({ ...scanEnv(env), GIT_LITERAL_PATHSPECS: '0' });
+/**
+ * The listing's environment: the scan's, with literal pathspecs off, so `:/` and `:(literal)` keep their meaning, and no lazy
+ * fetch (w7291): in a partial clone with a sparse index the listing expands the index and reads the trees outside the cone,
+ * fetching a missing one from the promisor remote; the listing gets none of the call's overrides, so it fetches nothing
+ * (server/safeGitLazyList.test.ts). The listing then fails as a failed fetch made it fail before (git 2.56.1 on Windows and Linux
+ * crashes, and gitlinkCovered refuses the call). A `--filter=blob:none` clone keeps its trees, so its listing reads no missing
+ * object.
+ */
+export const gitlinkListEnv = (env: Env): Env => ({ ...scanEnv(env), GIT_LITERAL_PATHSPECS: '0', GIT_NO_LAZY_FETCH: '1' });
 
 /**
  * The `git ls-files` arguments that list the index entries a call covers, or undefined for a call that needs no listing
