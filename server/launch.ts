@@ -1,6 +1,6 @@
 import { WORKER_SSH_DROPPED, WORKER_SSH_VAR, ensureSshRefuse, sshRefusePathEnv, workerSshGitEnv, workerSshMode } from './workerSsh.ts';
 import { ISOLATION_VAR, type WorkerHome, ensureWorkerHome, isolationEnv, isolationParts } from './workerIsolation.ts';
-import { LEGACY_VAR, SLOT_HOME_VAR, WORKER_VAR, agentClaudeEnv, ensureSlotHome, slotHomeMode, withoutLoginPaths } from './claudeHome.ts';
+import { LEGACY_VAR, MEDIUM_VAR, SLOT_HOME_VAR, WORKER_VAR, agentClaudeEnv, ensureSlotHome, slotHomeMode, withoutLoginPaths } from './claudeHome.ts';
 import { createSdkMcpServer, tool, type Options } from '@anthropic-ai/claude-agent-sdk';
 import { POST_TARGETS } from '../shared/ffboxPost.ts';
 import { z } from 'zod';
@@ -683,7 +683,7 @@ export function buildOptions(spec: LaunchSpec, handlers: Partial<Record<CatalogT
   // made (or its projects link put back) here, outside every fence, and a failure leaves it on the shared home as before.
   if (spec.sandbox && slotHomeMode(processEnv[SLOT_HOME_VAR]) !== 'off' && processEnv[WORKER_VAR]) {
     try {
-      ensureSlotHome(processEnv[WORKER_VAR], spec.sandbox, processEnv[LEGACY_VAR]);
+      ensureSlotHome(processEnv[WORKER_VAR], spec.sandbox, processEnv[LEGACY_VAR], Date.now(), processEnv[MEDIUM_VAR]);
     } catch {
       // not ready, so agentClaudeEnv keeps the shared home
     }

@@ -1,0 +1,139 @@
+// w7392: a light folder's (agentN) slot home, made at its first launch after the last agent tools publish, is seeded with
+// the plugins from the Medium agents' folder so its agent starts there at once (slotClaudeHome on), never on the shared home
+// until the next deploy. slotClaudeHome off (the way back) makes and seeds nothing.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { ensureSlotHome, moveClaudeHome, MEDIUM_VAR, seedSlotPlugins, SLOT_HOME_VAR, slotHomeReady, startSlotHomes } from './claudeHome.ts';
+import { buildOptions, type LaunchSpec } from './launch.ts';
+import { tmpDir } from './testTmp.ts';
+
+type Env = Record<string, string | undefined>;
+
+/** plugins/ as the tools publish leaves it: each plugin at its version with a skills folder, and the marketplace checkout. */
+function install(dir: string, versions: Record<string, string> = { 'ff-agents': '1.0.0', 'ff-speckit': '2.0.0' }) {
+  const plugins: Record<string, unknown[]> = {};
+  for (const [name, version] of Object.entries(versions)) {
+    const installPath = path.join(dir, 'plugins', 'cache', 'final-factory-agents', name, version);
+    fs.mkdirSync(path.join(installPath, 'skills', 'a'), { recursive: true });
+    fs.writeFileSync(path.join(installPath, 'skills', 'a', 'SKILL.md'), `${name} ${version}`);
+    plugins[`${name}@final-factory-agents`] = [{ scope: 'user', version, installPath }];
+  }
+  const mp = path.join(dir, 'plugins', 'marketplaces', 'final-factory-agents');
+  fs.mkdirSync(path.join(mp, '.claude-plugin'), { recursive: true });
+  fs.writeFileSync(path.join(mp, '.claude-plugin', 'marketplace.json'), '{}');
+  fs.writeFileSync(path.join(dir, 'plugins', 'installed_plugins.json'), JSON.stringify({ version: 2, plugins }));
+  fs.writeFileSync(path.join(dir, 'plugins', 'known_marketplaces.json'), JSON.stringify({ 'final-factory-agents': { source: { source: 'github', repo: 'Final-Factory/final-factory-agents' }, installLocation: mp } }));
+}
+
+function world() {
+  const base = tmpDir('w7392-');
+  const home = path.join(base, 'home');
+  const root = path.join(base, 'ffw');
+  fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
+  fs.mkdirSync(root, { recursive: true });
+  const env: Env = { PATH: '/bin' };
+  moveClaudeHome(env, root, home);
+  const shared = path.join(root, 'claude');
+  const medium = env[MEDIUM_VAR]!;
+  install(shared);
+  install(medium);
+  fs.writeFileSync(path.join(medium, 'settings.json'), JSON.stringify({ model: 'opus', enabledPlugins: { 'ff-agents@final-factory-agents': true, 'ff-speckit@final-factory-agents': true, 'other@else': true }, extraKnownMarketplaces: { 'final-factory-agents': { source: { source: 'github', repo: 'Final-Factory/final-factory-agents' } }, else: {} } }));
+  return { base, root, env, shared, medium };
+}
+
+const spec = (base: string, sandbox?: string) =>
+  ({ cwd: base, settingSources: ['user'], append: '', strictMcp: true, env: { CLAUDE_CODE_OAUTH_TOKEN: 'x' }, guard: { id: 'w', ownPath: base, protectedPaths: [] }, ...(sandbox ? { sandbox } : {}) }) as unknown as LaunchSpec;
+
+test("on: a light folder's first launch seeds its home from the Medium folder and starts there, paths moved into it", () => {
+  const w = world();
+  const dir = path.join(w.shared, 'ff-slots', 'agent3');
+  assert.ok(!fs.existsSync(dir), 'no home before its first launch (the daemon start never listed it)');
+  const got = buildOptions(spec(w.base, 'agent3'), {}, { ...w.env, [SLOT_HOME_VAR]: 'on' } as NodeJS.ProcessEnv).env?.CLAUDE_CONFIG_DIR;
+  assert.equal(got, dir);
+  assert.equal(slotHomeReady(dir, w.shared), true);
+  const installed = JSON.parse(fs.readFileSync(path.join(dir, 'plugins', 'installed_plugins.json'), 'utf8')) as { plugins: Record<string, { installPath: string }[]> };
+  for (const [k, [e]] of Object.entries(installed.plugins)) {
+    assert.ok(e.installPath.startsWith(path.join(dir, 'plugins') + path.sep), `${k} installs inside the slot home: ${e.installPath}`);
+    assert.ok(fs.existsSync(path.join(e.installPath, 'skills', 'a', 'SKILL.md')), k);
+  }
+  const known = JSON.parse(fs.readFileSync(path.join(dir, 'plugins', 'known_marketplaces.json'), 'utf8')) as Record<string, { installLocation: string; source: unknown }>;
+  assert.equal(known['final-factory-agents'].installLocation, path.join(dir, 'plugins', 'marketplaces', 'final-factory-agents'));
+  assert.deepEqual(known['final-factory-agents'].source, { source: 'github', repo: 'Final-Factory/final-factory-agents' }, 'what is not a path stays');
+  assert.ok(fs.existsSync(path.join(dir, 'plugins', 'marketplaces', 'final-factory-agents', '.claude-plugin', 'marketplace.json')));
+  assert.deepEqual(fs.readdirSync(dir).filter((f) => f.startsWith('plugins.') || f.startsWith('settings.json.')), [], 'no build folder left behind');
+  // the plugins are turned on as `claude plugin install` does, and nothing else of the Medium folder's settings comes along
+  const settings = JSON.parse(fs.readFileSync(path.join(dir, 'settings.json'), 'utf8')) as Record<string, unknown>;
+  assert.deepEqual(settings.enabledPlugins, { 'ff-agents@final-factory-agents': true, 'ff-speckit@final-factory-agents': true });
+  assert.deepEqual(settings.extraKnownMarketplaces, { 'final-factory-agents': { source: { source: 'github', repo: 'Final-Factory/final-factory-agents' } } });
+  assert.equal(settings.model, undefined);
+  // the Medium folder is read, never changed
+  const medInstalled = fs.readFileSync(path.join(w.medium, 'plugins', 'installed_plugins.json'), 'utf8');
+  assert.ok(medInstalled.includes(JSON.stringify(path.join(w.medium, 'plugins')).slice(1, -1)));
+  // a second launch finds it ready and seeds nothing
+  assert.equal(seedSlotPlugins(dir, w.shared, w.medium), undefined);
+});
+
+test('off (the way back): a light folder launch makes no home, seeds nothing and starts in the shared home', () => {
+  const w = world();
+  assert.equal(buildOptions(spec(w.base, 'agent3'), {}, w.env as NodeJS.ProcessEnv).env?.CLAUDE_CONFIG_DIR, w.shared);
+  assert.ok(!fs.existsSync(path.join(w.shared, 'ff-slots')));
+  // a home seeded while on stays on disk, and off still starts the agent in the shared home
+  buildOptions(spec(w.base, 'agent3'), {}, { ...w.env, [SLOT_HOME_VAR]: 'on' } as NodeJS.ProcessEnv);
+  assert.equal(slotHomeReady(path.join(w.shared, 'ff-slots', 'agent3'), w.shared), true);
+  assert.equal(buildOptions(spec(w.base, 'agent3'), {}, w.env as NodeJS.ProcessEnv).env?.CLAUDE_CONFIG_DIR, w.shared);
+});
+
+test('warn: the home is seeded, and the agent still starts in the shared home', () => {
+  const w = world();
+  assert.equal(buildOptions(spec(w.base, 'agent1'), {}, { ...w.env, [SLOT_HOME_VAR]: 'warn' } as NodeJS.ProcessEnv).env?.CLAUDE_CONFIG_DIR, w.shared);
+  assert.equal(slotHomeReady(path.join(w.shared, 'ff-slots', 'agent1'), w.shared), true);
+});
+
+test("a Medium folder not on the shared home's versions seeds nothing: the agent stays shared until the publish", () => {
+  const w = world();
+  install(w.medium, { 'ff-agents': '0.9.0', 'ff-speckit': '2.0.0' });
+  assert.equal(buildOptions(spec(w.base, 'agent2'), {}, { ...w.env, [SLOT_HOME_VAR]: 'on' } as NodeJS.ProcessEnv).env?.CLAUDE_CONFIG_DIR, w.shared);
+  const dir = path.join(w.shared, 'ff-slots', 'agent2');
+  assert.ok(!fs.existsSync(path.join(dir, 'plugins')));
+  assert.match(seedSlotPlugins(dir, w.shared, w.medium) ?? '', /not on the shared home's plugins/);
+  // no Medium folder named: nothing
+  assert.equal(seedSlotPlugins(dir, w.shared, undefined), undefined);
+});
+
+test('a plugins folder that is not ready is moved aside, never deleted, and the seed takes its place', () => {
+  const w = world();
+  const dir = ensureSlotHome(w.shared, 'agent4', undefined)!.dir;
+  install(dir, { 'ff-agents': '0.5.0' });
+  fs.writeFileSync(path.join(dir, 'plugins', 'mine.txt'), 'x');
+  fs.writeFileSync(path.join(dir, 'settings.json'), JSON.stringify({ model: 'sonnet', enabledPlugins: { 'ff-agents@final-factory-agents': false, 'x@y': true } }));
+  assert.equal(slotHomeReady(dir, w.shared), false);
+  assert.match(seedSlotPlugins(dir, w.shared, w.medium, Date.UTC(2026, 11, 1)) ?? '', /^plugins seeded from .*moved to plugins\.replaced-2026-12-01T00-00-00-000Z/);
+  assert.equal(slotHomeReady(dir, w.shared), true);
+  assert.equal(fs.readFileSync(path.join(dir, 'plugins.replaced-2026-12-01T00-00-00-000Z', 'mine.txt'), 'utf8'), 'x');
+  const settings = JSON.parse(fs.readFileSync(path.join(dir, 'settings.json'), 'utf8')) as Record<string, unknown>;
+  assert.equal(settings.model, 'sonnet', 'its own keys stay');
+  assert.deepEqual(settings.enabledPlugins, { 'ff-agents@final-factory-agents': true, 'x@y': true, 'ff-speckit@final-factory-agents': true });
+});
+
+test('an install path outside the Medium folder is never copied: nothing seeded, no build folder left', () => {
+  const w = world();
+  const elsewhere = path.join(w.base, 'elsewhere');
+  fs.mkdirSync(path.join(elsewhere, 'skills'), { recursive: true });
+  const f = path.join(w.medium, 'plugins', 'installed_plugins.json');
+  const j = JSON.parse(fs.readFileSync(f, 'utf8')) as { plugins: Record<string, { installPath: string }[]> };
+  j.plugins['ff-speckit@final-factory-agents'][0].installPath = elsewhere;
+  fs.writeFileSync(f, JSON.stringify(j));
+  const dir = ensureSlotHome(w.shared, 'agent5', undefined)!.dir;
+  assert.match(seedSlotPlugins(dir, w.shared, w.medium) ?? '', /outside/);
+  assert.ok(!fs.existsSync(path.join(dir, 'plugins')));
+  assert.deepEqual(fs.readdirSync(dir).filter((x) => x.startsWith('plugins.')), []);
+});
+
+test('startSlotHomes seeds and lists a light folder with the sandboxes', () => {
+  const w = world();
+  const line = startSlotHomes(w.env, 'on', ['slot1', 'agent1'])!;
+  assert.match(line, /slot1 ready; made, .*projects linked to the shared transcripts, plugins seeded from /);
+  assert.match(line, /agent1 ready; made, .*plugins seeded from /);
+});

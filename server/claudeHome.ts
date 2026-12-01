@@ -143,10 +143,12 @@ export function slotProjectsLinked(dir: string, workerDir: string): boolean {
  * a folder. Its settings.json is carried from the legacy folder once (carrySettings, as the shared and Medium homes'), and its
  * `projects` is a link to the shared home's, so every transcript stays where the portal, the scrubber and a resume in
  * another slot read it. Whatever else stands at `projects` (a folder a worker made, a link elsewhere) is moved aside to
- * `projects.replaced-<time>` and the link made again. Plugins are the tools publish's (server/agentTools.ts). Run outside
- * every fence: by the daemon at start and by the agent host before a sandbox agent starts. Safe to repeat.
+ * `projects.replaced-<time>` and the link made again. Plugins are the tools publish's (server/agentTools.ts); a home that
+ * has none ready yet is seeded from the Medium agents' folder `medium` when that is on the shared home's versions
+ * (seedSlotPlugins, w7392). Run outside every fence: by the daemon at start and by the agent host before a sandbox or
+ * light folder agent starts. Safe to repeat.
  */
-export function ensureSlotHome(workerDir: string, slot: string, legacy: string | undefined, now = Date.now()): { dir: string; did: string[] } | undefined {
+export function ensureSlotHome(workerDir: string, slot: string, legacy: string | undefined, now = Date.now(), medium?: string): { dir: string; did: string[] } | undefined {
   const dir = slotClaudeDir(workerDir, slot);
   if (!dir) return undefined;
   const did: string[] = [];
@@ -188,7 +190,114 @@ export function ensureSlotHome(workerDir: string, slot: string, legacy: string |
     else fs.symlinkSync(path.relative(dir, shared), l);
     did.push('projects linked to the shared transcripts');
   }
+  const seeded = seedSlotPlugins(dir, workerDir, medium, now);
+  if (seeded) did.push(seeded);
   return { dir, did };
+}
+
+/** Whether `p` lies inside `base` (never `base` itself, never through `..`). */
+const inside = (base: string, p: string): string | undefined => {
+  const rel = path.relative(base, p);
+  return rel && !rel.startsWith('..') && !path.isAbsolute(rel) ? rel : undefined;
+};
+
+/** `v` with every string that names a path inside `from` moved to the same place inside `to`. */
+function movePaths(v: unknown, from: string, to: string): unknown {
+  if (typeof v === 'string') {
+    const rel = inside(from, v);
+    return rel ? path.join(to, rel) : v;
+  }
+  if (Array.isArray(v)) return v.map((x) => movePaths(x, from, to));
+  if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, movePaths(x, from, to)]));
+  return v;
+}
+
+/**
+ * w7392: the slot home's settings.json given the Medium folder's `enabledPlugins` entries for `plugins` and its
+ * `extraKnownMarketplaces` entries for `marketplaces`; every other key stays as it is. Written beside and renamed in.
+ */
+function enablePlugins(dir: string, medium: string, plugins: string[], marketplaces: string[], stamp: string): void {
+  type Settings = Record<string, unknown> & { enabledPlugins?: Record<string, unknown>; extraKnownMarketplaces?: Record<string, unknown> };
+  const readSettings = (f: string): Settings => {
+    if (!fs.existsSync(f)) return {};
+    const j = JSON.parse(fs.readFileSync(f, 'utf8')) as unknown;
+    if (!j || typeof j !== 'object' || Array.isArray(j)) throw new Error(`${f} is not a JSON object`);
+    return j as Settings;
+  };
+  const src = readSettings(path.join(medium, 'settings.json'));
+  const file = path.join(dir, 'settings.json');
+  const out = readSettings(file);
+  const pick = (from: Record<string, unknown> | undefined, keys: string[]) => Object.fromEntries(keys.filter((k) => from && k in from).map((k) => [k, from![k]]));
+  const on = pick(src.enabledPlugins, plugins);
+  const mps = pick(src.extraKnownMarketplaces, marketplaces);
+  if (Object.keys(on).length) out.enabledPlugins = { ...(out.enabledPlugins && typeof out.enabledPlugins === 'object' ? out.enabledPlugins : {}), ...on };
+  if (Object.keys(mps).length) out.extraKnownMarketplaces = { ...(out.extraKnownMarketplaces && typeof out.extraKnownMarketplaces === 'object' ? out.extraKnownMarketplaces : {}), ...mps };
+  const tmp = `${file}.seeding-${process.pid}-${stamp}`;
+  fs.writeFileSync(tmp, JSON.stringify(out, null, 2));
+  fs.renameSync(tmp, file);
+}
+
+/**
+ * w7392: a slot home made after the last agent tools publish (a light folder's agentN home, made at its first launch, which
+ * the daemon's start never lists) gets its plugins at once, from the Medium agents' folder `medium` (<root>/claude-medium),
+ * so its agent need not wait for the next deploy's publish. That folder is written only by the publish, from a fresh clone,
+ * and no worker fence lets a worker write it; the publish fails when its versions differ from the shared home's. Copied:
+ * the cache folders installed_plugins.json names and the marketplace checkout known_marketplaces.json names, both lists
+ * with their paths moved into the slot's `plugins`. It is built beside it and renamed in, so a home is never half-filled;
+ * what stood at `plugins` before is moved to `plugins.replaced-<time>`. Nothing is done for a home that is ready, or when
+ * the Medium folder is not on the shared home's versions (the publish then fills it). Answers what it did, for the log.
+ * Windows: the copies are new files in the slot home and inherit its Low label, as the publish's own installs do.
+ */
+export function seedSlotPlugins(dir: string, workerDir: string, medium: string | undefined, now = Date.now()): string | undefined {
+  if (!medium || slotHomeReady(dir, workerDir)) return undefined;
+  const read = (p: string) => fs.readFileSync(p, 'utf8');
+  try {
+    const want = pluginVersions(workerDir, read);
+    // The shared home has no plugins yet either: nothing to match, and nothing to say.
+    if (!want) return undefined;
+    const have = pluginVersions(medium, read);
+    if (!have || !pluginsReady(medium) || want.size !== have.size || [...want].some(([k, v]) => have.get(k) !== v)) {
+      return `plugins not seeded: the Medium agents' folder ${medium} is not on the shared home's plugins (the agent tools publish fills this home)`;
+    }
+    const from = path.join(medium, 'plugins');
+    const to = path.join(dir, 'plugins');
+    const installed = JSON.parse(read(path.join(from, 'installed_plugins.json'))) as { plugins?: Record<string, { installPath?: unknown }[]> };
+    const knownFile = path.join(from, 'known_marketplaces.json');
+    const known = fs.existsSync(knownFile) ? (JSON.parse(read(knownFile)) as Record<string, { installLocation?: unknown }>) : undefined;
+    const folders = new Set<string>();
+    for (const list of Object.values(installed.plugins ?? {})) for (const e of Array.isArray(list) ? list : []) if (typeof e?.installPath === 'string') folders.add(e.installPath);
+    for (const m of Object.values(known ?? {})) if (typeof m?.installLocation === 'string') folders.add(m.installLocation);
+    const stamp = new Date(now).toISOString().replace(/[:.]/g, '-');
+    const build = path.join(dir, `plugins.seeding-${process.pid}-${stamp}`);
+    try {
+      fs.mkdirSync(build);
+      for (const f of folders) {
+        const rel = inside(from, f);
+        // A path outside the Medium folder's plugins is never copied (nor followed); the home then is not ready, and the
+        // publish fills it.
+        if (!rel) return `plugins not seeded: ${f} is outside ${from}`;
+        fs.cpSync(f, path.join(build, rel), { recursive: true, verbatimSymlinks: true, errorOnExist: true, force: false });
+      }
+      fs.writeFileSync(path.join(build, 'installed_plugins.json'), JSON.stringify(movePaths(installed, from, to), null, 2));
+      if (known) fs.writeFileSync(path.join(build, 'known_marketplaces.json'), JSON.stringify(movePaths(known, from, to), null, 2));
+      // `claude plugin install` also turns each plugin on in the home's settings.json (enabledPlugins, and the marketplace in
+      // extraKnownMarketplaces), which carrySettings never carries: without them the copied plugins load disabled
+      // (measured on LothDesktop, Claude Code `plugin list`). Only those entries, the Medium folder's values, before the
+      // plugins go in, so a home that reads ready has them on.
+      enablePlugins(dir, medium, Object.keys(installed.plugins ?? {}), Object.keys(known ?? {}), stamp);
+      let aside = '';
+      if (fs.existsSync(to) || isLink(to)) {
+        aside = `${to}.replaced-${stamp}`;
+        fs.renameSync(to, aside);
+      }
+      fs.renameSync(build, to);
+      return `plugins seeded from ${medium}${aside ? ` (what stood there moved to ${path.basename(aside)})` : ''}`;
+    } finally {
+      fs.rmSync(build, { recursive: true, force: true, maxRetries: 3 });
+    }
+  } catch (e) {
+    return `plugins not seeded (${(e as Error).message}); the agent tools publish fills this home`;
+  }
 }
 
 /** installed_plugins.json's versions of each plugin, `name@marketplace` -> sorted versions; undefined when unreadable. */
@@ -243,7 +352,7 @@ export function startSlotHomes(env: Env, mode: 'off' | 'warn' | 'on', slots: str
   env[SLOT_HOME_VAR] = mode;
   const each = slots.map((s) => {
     try {
-      const made = ensureSlotHome(worker, s, env[LEGACY_VAR]);
+      const made = ensureSlotHome(worker, s, env[LEGACY_VAR], Date.now(), env[MEDIUM_VAR]);
       if (!made) return `${s} (not a folder name, stays shared)`;
       const did = made.did.length ? `; ${made.did.join(', ')}` : '';
       return `${s} ${slotHomeReady(made.dir, worker) ? 'ready' : 'waits on the agent tools publish for its plugins'}${did}`;

@@ -5012,7 +5012,9 @@ export class Daemon {
    */
   private startSlotHomes(): void {
     try {
-      const line = startSlotHomes(process.env, slotHomeMode(this.cfg.slotClaudeHome), this.pool.list().map((s) => s.id));
+      // w7392: light folders (agentN) too, so the daemon start lists, makes and seeds their homes as it does the sandboxes'.
+      const ids = [...this.pool.list(), ...this.light.list().filter((s) => s.status !== 'deleting')].map((s) => s.id);
+      const line = startSlotHomes(process.env, slotHomeMode(this.cfg.slotClaudeHome), ids);
       if (line) log(line);
     } catch (e) {
       log(`slot Claude homes: could not start: ${(e as Error).message}`);
