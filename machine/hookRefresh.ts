@@ -17,9 +17,16 @@
 //   is its own folder, never writes Final Factory's runners;
 // - only over a copy that is one of the file's earlier blobs on origin/master: a copy this clone does not know (installed
 //   from a newer master than a clone nobody fetched, or edited by hand) is left alone, so nothing moves backwards. A hook is read whenever a job
-// starts, so a refreshed copy takes effect with the next job: no runner restarts. A runner with no hook is left alone: a
-// first install also sets ACTIONS_RUNNER_HOOK_JOB_STARTED in .env, which the listener reads only at its start, so it is the
-// installer's step (benchRunners.ts warns about it once a ticket). worker-root and python-path stay as the installer wrote
+// starts, so a refreshed copy takes effect with the next job: no runner restarts. A runner with no hook was left alone (a
+// first install also sets ACTIONS_RUNNER_HOOK_JOB_STARTED in .env, which the listener reads only at its start), and nothing
+// installed one: LothDesktop's two ffu runners and biscuit's ffu-biscuit never had a hook, so exclusive tickets waited up
+// to 90 min behind their jobs (w7315). The install stage (daemon.json ciHookInstall, read at each look: "enforce"
+// installs, unset or "warn" only logs "would install", "off" neither) does what install_ci_runner_hook.sh does for an owned,
+// configured runner inside the worker root: the two files, worker-root, on Windows python-path (<root>/tools/python), and
+// the .env line last. It never rewrites a Windows .env's PATH (the game script replaces it with the machine's, dropping
+// cargo/bin); it installs nothing there unless Git Bash is the first bash on that PATH, since WSL's would fail every job.
+// The listener takes it at its next start (on Windows runnerEnv.ts restarts an idle one whose .env changed, under
+// runnerEnvHeal enforce). worker-root and python-path stay as the installer wrote
 // them. Every failure is said once per runner, file and reason, and changes nothing else.
 //
 // Setting ciHookRefresh (daemon.json): unset or "enforce" refreshes, "warn" only logs what it would refresh, "off" stops it;
@@ -32,6 +39,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { RunnerCensus } from './benchRunners.ts';
+import { envFileValues, withEnv } from './runnerEnv.ts';
 
 export type HookRefreshMode = 'off' | 'warn' | 'enforce';
 
@@ -126,6 +134,16 @@ export interface HookRefreshDeps {
   write(file: string, text: string, exec: boolean): void;
   log(line: string): void;
   now(): number;
+  /** w7315: daemon.json ciHookInstall (hookInstallMode), read at each look; absent: "off" (no first install). */
+  installMode?(): HookRefreshMode;
+  /** The runners' OS (process.platform when absent): Windows paths, the PATH check and python-path. */
+  platform?: NodeJS.Platform;
+  /** Whether a file exists (fs.existsSync when absent): the Windows PATH's bash. */
+  exists?(file: string): boolean;
+  /** Windows: the python the hook runs bench_queue.py with (<root>\tools\python\python.exe), undefined when absent. */
+  python?(): string | undefined;
+  /** Makes the hook folder (fs.mkdirSync recursive when absent). */
+  mkdir?(dir: string): void;
 }
 
 export class HookRefresh {
@@ -188,7 +206,11 @@ export class HookRefresh {
         this.sayOnce(`${root} read`, (e as Error).message, `ci hook refresh: runner ${root}'s hook could not be read: ${(e as Error).message} (w6847)`);
         continue;
       }
-      if (!installed) continue;
+      if (!installed) {
+        const f = this.install(root, src);
+        if (f) done.push(f);
+        continue;
+      }
       inside = insideRoot(dir, this.d.root);
       for (const f of HOOK_FILES) {
         const file = path.join(dir, f.name);
@@ -228,6 +250,79 @@ export class HookRefresh {
     }
     return done;
   }
+
+  /**
+   * w7315: the first install on a runner with no hook (what the game repo's install_ci_runner_hook.sh does, except that a
+   * Windows .env's PATH is never rewritten). Answers the runner's .env when it installed (or would, in warn), else undefined.
+   */
+  private install(root: string, src: Record<string, HookSource>): string | undefined {
+    const mode = this.d.installMode?.() ?? 'off';
+    if (mode === 'off') return undefined;
+    const key = `${root} install`;
+    const win = (this.d.platform ?? process.platform) === 'win32';
+    const p = win ? path.win32 : path.posix;
+    const r = win ? root.replace(/\//g, '\\') : root;
+    const dir = p.join(r, HOOK_DIR);
+    const envFile = p.join(r, '.env');
+    const no = (why: string) => {
+      this.sayOnce(key, why, `ci hook install: runner ${root} has no ci-park hook and is not given one: ${why} (w7315)`);
+      return undefined;
+    };
+    try {
+      if (this.d.read(p.join(r, '.runner')) === undefined) return no('no .runner (not a configured runner)');
+      if (!insideRoot(root, this.d.root)) return no(`it is outside this install's worker root ${this.d.root ?? '(none)'}: left to the installer or an ops job`);
+      if (HOOK_FILES.some((f) => src[f.name] === undefined)) return no("the game repo's hook files are not all on origin/master");
+      const envText = this.d.read(envFile);
+      const workerRoot = win ? this.d.root!.replace(/\//g, '\\') : this.d.root!;
+      const files: [string, string, boolean][] = HOOK_FILES.map((f) => [p.join(dir, f.name), wantText(f.name, src[f.name].text), f.name.endsWith('.sh')]);
+      files.push([p.join(dir, 'worker-root'), `${workerRoot}\n`, false]);
+      if (win) {
+        // the runner runs a .sh hook with the first bash on its PATH; System32's is WSL's, which fails the job (w3484)
+        const envPath = [...envFileValues(envText)].find(([k]) => k.toUpperCase() === 'PATH')?.[1];
+        if (envPath === undefined) return no('its .env sets no PATH, so which bash runs the hook is unknown (Git Bash must come before System32)');
+        const bash = firstOnPath(envPath, 'bash.exe', (f) => this.d.exists?.(f) ?? fs.existsSync(f));
+        if (!bash || !/\\git\\(usr\\)?bin\\bash\.exe$/i.test(bash)) return no(`the first bash on its .env PATH is ${bash ?? '(none)'}, not Git Bash`);
+        const py = this.d.python?.();
+        if (!py) return no("this install's python (<root>\\tools\\python\\python.exe) is not there");
+        files.push([p.join(dir, 'python-path'), `${py}\n`, false]);
+      }
+      const hookVar = ['ACTIONS_RUNNER_HOOK_JOB_STARTED', p.join(dir, 'ci_runner_hook.sh')] as [string, string];
+      const plat = win ? 'win32' : 'darwin';
+      const what = `${HOOK_DIR}/ (${files.map(([f]) => p.basename(f)).join(', ')}) and ${hookVar[0]}=${hookVar[1]} in .env`;
+      if (mode === 'warn') {
+        this.sayOnce(key, 'warn', `ci hook install: would install runner ${root}'s ci-park hook: ${what} (w7315, warn-only: daemon.json ciHookInstall)`);
+        return envFile;
+      }
+      if (!this.d.ownershipEnforced()) return no('runner ownership is warn-only here (daemon.json runnerOwnership, w6853): left until it is enforced');
+      if (this.d.mkdir) this.d.mkdir(dir);
+      else fs.mkdirSync(dir, { recursive: true });
+      // the hook files first, .env last: the runner is never pointed at a hook that is not all there
+      for (const [f, text, exec] of files) this.d.write(f, text, exec);
+      this.d.write(envFile, withEnv(envText, [hookVar], plat), false);
+      this.said.delete(key);
+      this.d.log(`ci hook install: runner ${root}'s ci-park hook installed: ${what}; its listener reads .env at its next start${win ? ' (runner env restarts an idle one once under daemon.json runnerEnvHeal enforce)' : ''} (w7315)`);
+      return envFile;
+    } catch (e) {
+      return no(`the install failed: ${(e as Error).message}`);
+    }
+  }
+}
+
+/** w7315: daemon.json ciHookInstall: "enforce" installs, "warn" (unset, or any other value) only logs, "off" does neither. */
+export function hookInstallMode(real: boolean, configured?: unknown): HookRefreshMode {
+  if (!real) return 'off';
+  return configured === 'off' || configured === 'enforce' ? configured : 'warn';
+}
+
+/** The first `exe` in a Windows PATH value's folders, or undefined. */
+export function firstOnPath(pathValue: string, exe: string, exists: (file: string) => boolean): string | undefined {
+  for (const d of pathValue.split(';')) {
+    const dir = d.trim().replace(/^"(.*)"$/, '$1');
+    if (!dir) continue;
+    const f = path.win32.join(dir, exe);
+    if (exists(f)) return f;
+  }
+  return undefined;
 }
 
 /** A file's text, undefined when it does not exist. */

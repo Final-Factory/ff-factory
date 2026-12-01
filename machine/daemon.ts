@@ -146,7 +146,7 @@ import { RunnerStart, hostFolderOf, runnerStartMode, startupEntryText } from './
 import { type HealMark, runnerEnvHealLine, runnerHealMode } from './runnerHeal.ts';
 import { RunnerPlace, isFfuRunner, quietRunner, readRegistration, runnerPlaceMode, type PlaceState } from './runnerPlace.ts';
 import { LOOK_EVERY_MS as LICENSE_LOOK_EVERY_MS, LicenseHeal, licenseHealMode, realLicenseHealDeps } from './licenseHeal.ts';
-import { HOOK_FILES, HookRefresh, gitBlobId, hookRefreshMode, rawLogBlobs, readText, writeTextAtomic, type HookSource } from './hookRefresh.ts';
+import { HOOK_FILES, HookRefresh, gitBlobId, hookInstallMode, hookRefreshMode, rawLogBlobs, readText, writeTextAtomic, type HookSource } from './hookRefresh.ts';
 import { RunnerOwnership, ownedUnits, readInstall } from './runnerOwner.ts';
 import { CI_FIRST, CiFirst, linuxReads, parseScopeList, parseScopeShow } from './ciFirst.ts';
 import { WIN_CI_FIRST, WinCiFirst, machineBusyMs, readLowered, writeLowered } from './ciFirstWin.ts';
@@ -376,6 +376,12 @@ export interface DaemonConfig {
    * "warn" only logs, "off" stops it. Read at the daemon's start.
    */
   ciHookRefresh?: 'off' | 'warn' | 'enforce';
+  /**
+   * w7315: a CI runner this install owns with no ci-park hook gets one (machine/hookRefresh.ts install stage): the hook
+   * files, worker-root, Windows python-path and the .env line, never the .env's PATH. "enforce" installs (only while runner
+   * ownership is enforced), unset or "warn" only logs "would install", "off" neither. Read at each look.
+   */
+  ciHookInstall?: 'off' | 'warn' | 'enforce';
   /**
    * w6902: a Unity licensing client whose /tmp socket a clean-up removed (machine/licenseHeal.ts) is ended so Unity Hub or
    * the next editor starts a fresh one; Linux only (macOS only says it, Windows has nothing to look at). Unset or "enforce"
@@ -1741,6 +1747,17 @@ export class Daemon {
       write: (file, text, exec) => writeTextAtomic(file, text, exec),
       log: (line) => log(line),
       now: () => Date.now(),
+      // w7315: the first install on a runner with no hook; daemon.json read at each look, unreadable or broken: warn
+      installMode: () => {
+        const file = cfg.configFile ? readJsonFile<DaemonConfig>(cfg.configFile) : undefined;
+        return hookInstallMode(real, file ? file.ciHookInstall : cfg.configFile ? 'warn' : cfg.ciHookInstall);
+      },
+      platform: process.platform,
+      python: () => {
+        const dir = this.agentPythonDir();
+        const exe = dir ? path.join(dir, 'python.exe') : undefined;
+        return exe && fs.existsSync(exe) ? exe : undefined;
+      },
     });
     // w5322: on a CI-first machine (CI_FIRST: biscuit) FF Factory's own scopes run below its CI runners (machine/ciFirst.ts)
     const userctl = (args: string[]) =>

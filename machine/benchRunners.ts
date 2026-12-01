@@ -299,7 +299,7 @@ export class BenchRunners {
         if (text === undefined) {
           // w6840 (LothDesktop, 2026-11-29): a runner busy when the ticket opened is never paused; with no hook it took
           // the next queued job 1 s after its own ended, inside the hold. Only the hook parks a job that starts then.
-          this.d.log(`bench runners: warn: runner ${l.root} has no ci-park hook (${HOOK_COPY}): a job it takes during ${h.ticket} (one starting as a busy runner's job ends) is not parked: install it with the game repo's scripts/bench/install_ci_runner_hook.sh (w6837)`);
+          this.d.log(`bench runners: warn: runner ${l.root} has no ci-park hook (${HOOK_COPY}): a job it takes during ${h.ticket} (one starting as a busy runner's job ends) is not parked: the daemon's ci hook install gives it one under daemon.json ciHookInstall enforce (w7315), else install it with the game repo's scripts/bench/install_ci_runner_hook.sh (w6837)`);
         } else if (staleHook(text)) {
           this.d.log(`bench runners: warn: runner ${l.root}'s ci-park hook copy (${HOOK_COPY}) predates the moved bench queue (w5545) and parks no job during ${h.ticket}: reinstall it with the game repo's scripts/bench/install_ci_runner_hook.sh (w6837)`);
         }
