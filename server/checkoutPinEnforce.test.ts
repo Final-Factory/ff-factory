@@ -6,9 +6,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { recordForeign, saveWork } from './saveWork.ts';
-import { CHECKOUT_PIN_VAR, checkoutPinConfigError, checkoutPinFile, checkoutPinMode, checkoutPinModeOf, FOREIGN_FILE, liveCheckoutPinMode, type CheckoutPinMode } from './checkoutPin.ts';
+import { CHECKOUT_PIN_VAR, checkoutPinConfigError, checkoutPinFile, checkoutPinMode, checkoutPinModeOf, FOREIGN_FILE, liveCheckoutPinMode, pinRefusal, writeCheckoutPinFile, type CheckoutPinMode } from './checkoutPin.ts';
 import { Daemon } from '../machine/daemon.ts';
-import { readSlotState, realFfuSlotDeps, rescueWork, slotCheckout, sweepSlots, takeSlot, type FfuSlotDeps } from '../machine/ffuSlots.ts';
+import { readSlotState, realFfuSlotDeps, rescueWork, slotCheckout, sweepSlots, takeSlot, takeSlotWaiting, type FfuSlotDeps } from '../machine/ffuSlots.ts';
 
 /**
  * w7100, the enforce stage of w7089's checkout pin (server/checkoutPin.ts): under "enforce" a pin warning refuses the save or
@@ -288,4 +288,61 @@ test('w7100 (w7321 M1): a flip back to warn reaches an agent already running: th
   // A daemon from before this wrote no file: the environment's mode stands.
   fs.rmSync(checkoutPinFile(tmp));
   assert.equal(liveCheckoutPinMode(tmp, agentEnv), 'enforce');
+});
+
+test('w7100 (w7324 L1): under enforce a worker switching its own clean slot to another branch is refused before the reset, the checkout as it was', (t) => {
+  // A clean slot of aaaa1111's whose git folder holds a hard link where git writes in place (S-2): status reads clean, the pin warns.
+  const w = ffuWorld(t);
+  takeSlot(at(w.root, 'aaaa1111', ['aaaa1111']), { branch: 'feat', remote: w.remote });
+  const wt = slotCheckout(w.root, 'slot1');
+  const gitDir = path.resolve(wt, g(['rev-parse', '--git-dir'], wt));
+  const outside = path.join(w.base, 'victim');
+  fs.writeFileSync(outside, 'keep');
+  fs.linkSync(outside, path.join(gitDir, 'FETCH_HEAD'));
+  const a = at(w.root, 'aaaa1111', ['aaaa1111'], 'enforce');
+  let err = '';
+  try {
+    takeSlot(a, { branch: 'main', remote: w.remote });
+  } catch (e) {
+    err = (e as Error).message;
+  }
+  assert.match(err, /slot1: refused \(w7100 checkoutPin enforce\): .*hard link.*its checkout was not reset/);
+  assert.equal(fs.readFileSync(outside, 'utf8'), 'keep', 'nothing written through the link');
+  assert.equal(g(['rev-parse', '--abbrev-ref', 'HEAD'], wt), 'feat', 'the checkout was not switched');
+  assert.equal(readSlotState(w.root).slots.find((s) => s.id === 'slot1')?.branch, 'feat', 'still on its branch');
+});
+
+test('w7100 (w7324 L3): the mode file is written under a worker root reached through a link (a Dev Drive junction), and the refusal names the setting as set_app_config takes it (L5)', (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'w7100-link-'));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true, maxRetries: 3 }));
+  const real = path.join(base, 'real');
+  fs.mkdirSync(real);
+  const linked = path.join(base, 'root');
+  fs.symlinkSync(real, linked, process.platform === 'win32' ? 'junction' : 'dir');
+  writeCheckoutPinFile(linked, 'warn');
+  assert.equal(liveCheckoutPinMode(linked, { [CHECKOUT_PIN_VAR]: 'enforce' }), 'warn');
+  assert.ok(fs.existsSync(path.join(real, 'checkout-pin.json')));
+  assert.match(pinRefusal('w7089 warn: x', 'y'), /set_app_config checkoutPin \{"machines":\{"<this machine's id>":"warn"\}\}/);
+});
+
+test('w7100 (w7324 L4): take --wait reads the mode again between its looks, so a flip back to warn reaches a waiting take', (t) => {
+  const w = plantedSlot(t);
+  // The clock moves with each wait, so without the re-read the take gives up after 5 minutes instead of looping.
+  let clock = NOW + 60_000;
+  const b = {
+    ...at(w.root, 'bbbb2222', ['bbbb2222'], 'enforce'),
+    now: () => clock,
+    sleep: (ms: number) => {
+      clock += ms;
+      writeCheckoutPinFile(w.root, 'warn');
+    },
+  };
+  let err = '';
+  try {
+    takeSlotWaiting(b, { branch: 'feat', remote: w.remote }, 5);
+  } catch (e) {
+    err = (e as Error).message;
+  }
+  assert.equal(b.pinMode, 'warn', 'the second look ran in warn');
+  assert.match(b.said.join('') + err, /w7089 warn: not pinned/);
 });
