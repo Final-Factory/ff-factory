@@ -238,6 +238,17 @@ test('judgeToolLeg: ok legs must exit 0; the Keychain write must fail, at once; 
   assert.equal(judgeToolLeg({ name: 'security', expect: 'refused' }, { code: -1, timedOut: true }).ok, false, 'hung on a dialog');
 });
 
+test('judgeToolLeg: a probe guard refusal is never a pass, since the tool never ran (w7440)', () => {
+  const stderr = "not started: 1 earlier security \"add-generic-password\" (the oldest started 2026-12-01T07:15:35.808Z) still running past its 20 s timeout's kill (w6784's probe guard; one retry every 15 min while fewer than 3 linger)";
+  const refused = judgeToolLeg({ name: 'security', expect: 'refused' }, { code: -1, stderr });
+  assert.equal(refused.ok, false, 'the guard refusing the start is not the Keychain refusing the write');
+  assert.match(refused.said, /could not be judged/);
+  assert.equal(refused.notRun, true, 'the daemon holds no Keychain leg for a write that never ran');
+  assert.equal(judgeToolLeg({ name: 'security', expect: 'refused' }, { code: -1, error: `/usr/bin/security: ${stderr}` }).ok, false, 'the same text as an error');
+  assert.equal(judgeToolLeg({ name: 'gh', expect: 'ok' }, { code: -1, stderr }).ok, false);
+  assert.equal(judgeToolLeg({ name: 'security', expect: 'refused' }, { code: 152, stderr: 'not started yet' }).ok, true, 'other stderr is judged as before');
+});
+
 test('sayOwnerRules: warn names what on would close (w5747)', () => {
   const l = sayOwnerRules('warn', 'darwin', ['/Users/p/.ssh']);
   assert.match(l, /would close \(warn only/);

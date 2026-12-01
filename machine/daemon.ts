@@ -5979,7 +5979,8 @@ export class Daemon {
       const r = await run(cmd, args, { timeoutMs: leg.timeoutMs, env, cwd: root });
       const v = judgeToolLeg(leg, r);
       said.push(v);
-      if (leg.name === 'security' && !v.ok) {
+      // w7440: a leg the probe guard never started proves nothing about the Keychain, so it puts no hold.
+      if (leg.name === 'security' && !v.ok && !v.notRun) {
         // w5752: never again on this code: a hung write may have put a dialog on the person's screen.
         try {
           holdKeychainLeg(holdFile, version, r.timedOut ? 'hung, a dialog may have been on the screen' : 'let through');
