@@ -118,7 +118,7 @@ export interface QuestionCardProps {
   busy?: boolean;
   /** What it is, who acts and since when, and what follows the answer (w1868): shown under the answers, in place of the title. */
   summary?: CardSummary;
-  /** The question speaks of "this" (an intake approval): what it is about goes right under it, not down with the rest. */
+  /** What it is about goes right under the question, above the answers, not down with the rest (an intake approval, w7369: every card). */
   subject?: boolean;
   /** Answering it lets a worker go on (w2856): said beside who acts. */
   holds?: boolean;
@@ -381,7 +381,8 @@ export function QuestionCard(p: QuestionCardProps) {
   // one with no words of its own leads with its one step, else with what it is.
   const top = q || sum?.step || sum?.what || p.title;
   const stepOnTop = !q && !!sum?.step;
-  const subject = p.subject && sum ? sum.what : undefined;
+  // w7369: what it is goes right under the question, above the answers, on every card that says it (it once sat below them).
+  const subject = p.subject && sum && top !== sum.what ? sum.what : undefined;
   const whatBelow = sum && !subject && top !== sum.what ? sum.what : undefined;
   return (
     <article className={`qc${p.mine ? ' mine' : ''}${p.holds ? ' qc-holding' : ''}`} data-testid={p.testId}>

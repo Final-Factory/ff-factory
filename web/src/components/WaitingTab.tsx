@@ -471,6 +471,7 @@ function OneWaitCard({ app, item, now, holds, forOwner, promptsOnTop, part }: { 
       details={details}
       summary={summary}
       holds={!!holds}
+      subject
     />
   );
 }
@@ -485,7 +486,8 @@ export function AskWaitCard({ app, item, now, holds }: { app: AppState; item: As
   const sent = useStore((s) => !!s.answered[`ask.${sessionId}.${a.seq}`]);
   const me = app.me?.displayName ?? 'you';
   const summary: CardSummary = {
-    what: w ? whatOf(w) : 'A question from your orchestrator, in your chat with it.',
+    // w7369: the orchestrator's own line on what it is and why it asks now, else the request's.
+    what: a.ask.about ?? (w ? whatOf(w) : 'A question from your orchestrator, in your chat with it.'),
     meta: (
       <span className={waitAge(a.at, now) === 'fresh' ? '' : `tone-${AGE_TONE[waitAge(a.at, now)]}`}>
         {me} must act · waiting {waitedFor(a.at, now)} · asked by your orchestrator{a.request ? ` about ${a.request}` : ''}
@@ -533,6 +535,7 @@ export function AskWaitCard({ app, item, now, holds }: { app: AppState; item: As
       details={details}
       summary={summary}
       holds={!!holds}
+      subject
     />
   );
 }

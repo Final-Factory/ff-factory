@@ -760,7 +760,7 @@ test('w2085: the replay of w1958 at 16:32: a look OK for PR #2395 is refused wit
   };
   const h = machines.hooks!.handlersFor(info, store.machines.get('pc')!);
   // 16:32: the fresh session's question, as d57b4ea5 raised it.
-  const ask = { who: 'Ben', what: W1958_1632, about: 'The low-ore alert tooltip gets a line for Shift + right click', after: 'I merge #2395 on green', questions: [{ question: 'Can the low-ore alert tooltip merge as it looks?', options: [{ label: 'Yes, merge it as it looks', recommended: true }, { label: 'No, change the wording first' }] }] };
+  const ask = { who: 'Ben', what: W1958_1632, about: 'The low-ore alert tooltip gets a line for Shift + right click', after: 'I merge #2395 on green', questions: [{ question: 'Can the low-ore alert tooltip merge as it looks?', options: [{ label: 'Yes, merge it as it looks', description: 'The pull request merges once CI is green.', recommended: true }, { label: 'No, change the wording first', description: 'I rewrite the tooltip line and ask you again.' }] }] };
   await assert.rejects(h.waiting_on_person!(ask), (e: Error) => {
     assert.match(e.message, /^Not recorded: ben already decided what Final-Factory\/FinalFactory#2395 adds/i);
     assert.match(e.message, /Right-click dismisses for a while; shift\+right-click silences for good/);
@@ -797,7 +797,7 @@ test('w2085: no diff reader, or a design choice, refuses nothing', async (t) => 
   w1.prs = [{ repo: 'Final-Factory/FinalFactory', number: 2395, state: 'open', via: 'line' }];
   store.putWork(w1);
   const h = machines.hooks!.handlersFor(info, store.machines.get('pc')!);
-  const q = (what: string) => ({ who: 'Ben', what, about: 'The low-ore alert', after: 'I build it', questions: [{ question: what, options: [{ label: 'Go with A, the arrow', recommended: true }, { label: 'Go with B, the badge' }] }] });
+  const q = (what: string) => ({ who: 'Ben', what, about: 'The low-ore alert gets a new look for its pointer, and the work cannot go on until you choose', after: 'I build it', questions: [{ question: what, options: [{ label: 'Go with A, the arrow', description: 'The arrow style is built into the alert.', recommended: true }, { label: 'Go with B, the badge', description: 'The badge style is built into the alert.' }] }] });
   agents.prDiff = undefined;
   await h.waiting_on_person!(q('OK the low-ore tooltip look so #2395 can merge'));
   agents.prDiff = async () => PR2395_DIFF;
@@ -825,7 +825,8 @@ test('w2756: the replay of w2651 at 04:57: the worker\'s three questions are ref
   const h = machines.hooks!.handlersFor(info, store.machines.get('pc')!);
   // 04:57: worker 8fe9af40's three questions (its stills left out: they live on the portal's review root).
   const bare = (s: string) => s.replace(/\n*!\[[^\]]*\]\([^)]*\)/g, '');
-  const questions = W2651_0457.map((q) => ({ ...q, question: bare(q.question) }));
+  // w7369: each answer says what happens when it is picked; the fixture's "As built." is too thin for a card, so each gets a plain tail.
+  const questions = W2651_0457.map((q) => ({ ...q, question: bare(q.question), options: q.options.map((o) => ({ ...o, description: `${o.description} Nothing else changes.` })) }));
   const ask = {
     who: 'Ben',
     what: "look at the built-game stills and clips of the right-rail inventory and say whether it may merge (behind its toggle, off for players), and answer two layout questions at the Deck's 1280x800 size",
@@ -848,14 +849,16 @@ test('w2756: the replay of w2651 at 04:57: the worker\'s three questions are ref
   await h.waiting_on_person!({ ...ask, decided_override: 'his note asked for an OK on built stills before merging' });
   assert.match(store.work.get('w1')!.log.join('\n'), /let through past Ben's notes, which may settle questions 1, 3 of 3: "his note asked for an OK on built stills/);
 
+  // w7369: the card's plain line, in words the notes do not name.
+  const CARD_ABOUT = 'The built right rail was shown to you with stills, and two layout questions are still open before the work can be merged';
   // Ben's orchestrator builds its card from it: refused with the note, until it says what the note leaves open.
   await until('that turn ends', () => chat(BEN).info.status === 'idle');
-  const card = await call(ben, 'ask_person', { ...questions[2], request: 'w1' });
+  const card = await call(ben, 'ask_person', { ...questions[2], about: CARD_ABOUT, request: 'w1' });
   assert.equal(card.isError, true, card.text);
   assert.match(card.text, /Not asked: Ben's own notes on w1 may already settle this question \(w2756.*make Crafting stop above Station Info/s);
   assert.match(card.text, /notes_leave_open/);
-  assert.equal((await call(ben, 'ask_person', { ...questions[1], request: 'w1' })).isError, false, 'the question the note leaves open is asked');
-  const past = await call(ben, 'ask_person', { ...questions[2], request: 'w1', notes_leave_open: 'the Tiles Station Info is taller than the one his note saw' });
+  assert.equal((await call(ben, 'ask_person', { ...questions[1], about: CARD_ABOUT, request: 'w1' })).isError, false, 'the question the note leaves open is asked');
+  const past = await call(ben, 'ask_person', { ...questions[2], about: CARD_ABOUT, request: 'w1', notes_leave_open: 'the Tiles Station Info is taller than the one his note saw' });
   assert.equal(past.isError, false, past.text);
   assert.match(store.work.get('w1')!.log.join('\n'), /ask_person to Ben let through past their note of [\d:]+ UTC, which may settle it: "the Tiles Station Info/);
 });
