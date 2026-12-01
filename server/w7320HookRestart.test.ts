@@ -22,8 +22,9 @@ const env: HookEnv = { value: HOOK, mtime: INSTALLED };
 const BEFORE = INSTALLED - 3_600_000;
 const AFTER = INSTALLED + 60_000;
 
-test('w7320: hookRestartMode is warn-first; startedBeforeEnv needs the listener older than .env by the slack', () => {
-  assert.equal(hookRestartMode(true), 'warn');
+test('w7320: hookRestartMode enforces by default, warns on anything unknown; startedBeforeEnv needs the listener older than .env by the slack', () => {
+  assert.equal(hookRestartMode(true), 'enforce');
+  assert.equal(hookRestartMode(true, 'warn'), 'warn');
   assert.equal(hookRestartMode(true, 'nonsense'), 'warn');
   assert.equal(hookRestartMode(true, 'enforce'), 'enforce');
   assert.equal(hookRestartMode(true, 'off'), 'off');
