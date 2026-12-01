@@ -136,7 +136,7 @@ export interface HookRefreshDeps {
   write(file: string, text: string, exec: boolean): void;
   log(line: string): void;
   now(): number;
-  /** w7315: daemon.json ciHookInstall (hookInstallMode), read at each look; absent: "off" (no first install). */
+  /** w7315: daemon.json ciHookInstall (hookInstallMode), read at each look; absent: "off" (no first install; the daemon passes hookInstallMode, enforce when unset). */
   installMode?(): HookRefreshMode;
   /** The runners' OS (process.platform when absent): Windows paths, the PATH check and python-path. */
   platform?: NodeJS.Platform;
@@ -325,9 +325,11 @@ export class HookRefresh {
   }
 }
 
-/** w7315: daemon.json ciHookInstall: "enforce" installs, "warn" (unset, or any other value) only logs, "off" does neither. */
+/** w7315: daemon.json ciHookInstall: unset or "enforce" installs (the default once the warn lines read right on
+ * LothDesktop, 2026-12-01), "warn" (or any other value) only logs, "off" does neither. */
 export function hookInstallMode(real: boolean, configured?: unknown): HookRefreshMode {
   if (!real) return 'off';
+  if (configured === undefined) return 'enforce';
   return configured === 'off' || configured === 'enforce' ? configured : 'warn';
 }
 
