@@ -90,6 +90,20 @@ test('w6599: a PATH folder\'s program lookups and a run\'s own gh-app session ar
   assert.ok(!readAllowedFor(none, 'C:\\SteamCMD\\rg.exe', 'sess-1'), 'PATH lookups are r411\'s, measured on Windows only');
 });
 
+test('w6599 (w7410): a PATH folder that is a link counts by its real folder too; a bare <dir>\\.exe is a lookup', () => {
+  const env = { ...LOTH, Path: 'C:\\nvm4w\\nodejs;C:\\SteamCMD' };
+  const real = (d: string) => (d.toLowerCase() === 'c:\\nvm4w\\nodejs' ? '\\\\?\\C:\\Users\\rydin\\AppData\\Local\\nvm\\v23.7.0' : undefined);
+  const r = readAllowRules('win32', env, 'F:\\ffw', undefined, real);
+  const ok = (p: string) => readAllowedFor(r, p, undefined);
+  assert.ok(ok('C:\\Users\\rydin\\AppData\\Local\\nvm\\v23.7.0\\rg.exe') && ok('C:\\Users\\rydin\\AppData\\Local\\nvm\\v23.7.0\\pwsh.lnk'), 'lookups in the junction\'s target');
+  assert.ok(ok('C:\\nvm4w\\nodejs\\rg.exe'), 'and still by the PATH entry itself');
+  assert.ok(!ok('C:\\Users\\rydin\\AppData\\Local\\nvm\\v23.7.0\\node_modules\\x.exe') && !ok('C:\\Users\\rydin\\AppData\\Local\\nvm\\settings.txt'), 'nothing deeper, nothing beside it');
+  const a = readAllowWin(env, 'F:\\ffw', undefined, real);
+  assert.ok(a.some((e) => e.exact && e.path === 'C:\\Users\\rydin\\AppData\\Local\\nvm\\v23.7.0'), 'the real folder itself, as a path only');
+  assert.ok(ok('C:\\SteamCMD\\.exe') && ok('c:/steamcmd/.CMD'), 'git probes <dir>\\.exe');
+  assert.ok(!ok('C:\\SteamCMD\\.txt') && !ok('C:\\Users\\rydin\\.exe'), 'only a program extension, only in a PATH folder');
+});
+
 test('w6599: the daemon writes no line for a read readAllowedFor allows, and flags the rest', async () => {
   const appDir = fs.mkdtempSync(path.join(os.tmpdir(), 'readlog-'));
   const f = fakeHelper();
