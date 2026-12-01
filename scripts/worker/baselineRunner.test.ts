@@ -33,6 +33,12 @@ test('w7248: the repo\'s mode for a machine: its own line, else the default, els
   assert.equal(lowerMode('warn', 'enforce'), 'warn');
   assert.equal(lowerMode('enforce', 'off'), 'off');
   assert.equal(lowerMode('enforce', 'enforce'), 'enforce');
+  // w7327 (review w7275 N2): `all <mode>` caps every machine, whatever name its runner has
+  const all = 'default enforce\nmachine lothdesktop enforce\nall off\n';
+  for (const name of ['lothdesktop', 'other', 'renamed-by-a-worker']) assert.equal(repoMode(all, name), 'off', name);
+  assert.equal(repoMode('machine m5 enforce\nall warn\n', 'm5'), 'warn');
+  assert.equal(repoMode('machine m5 off\nall enforce\n', 'm5'), 'off', 'all never raises a machine');
+  assert.equal(repoMode('default enforce\nall bogus\n', 'x'), 'off', 'an unknown cap is off');
 });
 
 test('w7248: runner.conf keeps the mode set at the machine (a new one is warn) and takes only a plain machine name', () => {
@@ -40,6 +46,9 @@ test('w7248: runner.conf keeps the mode set at the machine (a new one is warn) a
   assert.match(runnerConf('m5', 'machine=m5\nmode=off\n'), /^mode=off$/m, 'an administrator\'s off stays off');
   assert.match(runnerConf('m5', 'mode=enforce\r\n'), /^mode=enforce$/m);
   assert.match(runnerConf('m5', 'mode=yes\n'), /^mode=warn$/m);
+  // w7327 (review w7275 N2): a machine that has a name keeps it; the name given (root.json's) names only a new runner
+  assert.match(runnerConf('renamed', 'machine=lothdesktop\nmode=warn\n'), /^machine=lothdesktop$/m);
+  assert.match(runnerConf('m5', 'machine=Bad Name\nmode=warn\n'), /^machine=m5$/m, 'a name the runner would not take is replaced');
   for (const bad of ['', 'LothDesktop', '-x', 'a b', 'a\nmode=enforce', 'a'.repeat(64)]) assert.throws(() => runnerConf(bad), /not a machine name/, bad);
   assert.ok(MACHINE_RE.test('a'.repeat(63)));
 });
@@ -173,6 +182,14 @@ function tinyRepo(tmp: string): { sha: string; tar: Buffer; otherTar: Buffer } {
   const one = git('rev-parse', 'HEAD').toString().trim();
   fs.writeFileSync(path.join(repo, 'two.txt'), 'two\n');
   git('add', '.');
+  // w7327 (review w7275 N5): links as git stores them (mode 120000), made without the OS's link rights
+  const blob = (text: string) => {
+    const r = spawnSync('git', ['hash-object', '-w', '--stdin'], { cwd: repo, input: text, encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+    return r.stdout.trim();
+  };
+  git('update-index', '--add', '--cacheinfo', `120000,${blob('two.txt')},AGENTS.md`);
+  git('update-index', '--add', '--cacheinfo', `120000,${blob('../../../outside.txt')},scripts/worker/leaves.ts`);
   git('commit', '-qm', 'two');
   const sha = git('rev-parse', 'HEAD').toString().trim();
   return { sha, tar: git('archive', '--format=tar.gz', `--prefix=ff-factory-${sha}/`, sha), otherTar: git('archive', '--format=tar.gz', `--prefix=ff-factory-${one}/`, one) };
@@ -259,6 +276,11 @@ test('w7248: the runner, run for real: warn fetches main\'s archive and records 
     assert.match(st.result, /^warn only: would run the administrator steps of ff-factory/);
     assert.match(st.would, new RegExp(`as ${who}, with no administrator prompt$`));
     assert.ok(fs.existsSync(path.join(r.dir, 'code', sha, 'scripts', 'worker', 'elevatedRun.ts')));
+    // w7327 (review w7275 N5): no link of the archive is kept, the one inside the tree nor the one leaving it
+    assert.ok(fs.existsSync(path.join(r.dir, 'code', sha, 'two.txt')));
+    for (const l of ['AGENTS.md', path.join('scripts', 'worker', 'leaves.ts')]) {
+      assert.throws(() => fs.lstatSync(path.join(r.dir, 'code', sha, l)), /ENOENT/, `${l} is gone`);
+    }
     assert.ok(site.hits.some((h) => h.startsWith('/codeload/')));
     assert.match(fs.readFileSync(path.join(r.dir, 'runner.log'), 'utf8'), /fetched ff-factory|warn only/);
 
@@ -278,6 +300,14 @@ test('w7248: the runner, run for real: warn fetches main\'s archive and records 
     st = status(r.dir)!;
     assert.equal(st.effective, 'off');
     assert.equal(st.repo, 'off');
+    assert.ok(!site.hits.some((h) => h.startsWith('/codeload/')), site.hits.join(' '));
+
+    // w7327: `all off` stops it too, whatever its name; nothing is downloaded
+    site.conf = 'default warn\nmachine lothdesktop warn\nall off\n';
+    site.hits.length = 0;
+    o = await r.go(srv.base);
+    assert.equal(o.code, 0, o.out);
+    assert.equal(status(r.dir)!.effective, 'off');
     assert.ok(!site.hits.some((h) => h.startsWith('/codeload/')), site.hits.join(' '));
 
     // no deploy/baseline-runner.conf at main (404): off

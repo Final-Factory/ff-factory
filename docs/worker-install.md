@@ -1189,11 +1189,43 @@ It writes `status` (`at`, `os`, `machine`, `sha`, `local`, `repo`, `effective`, 
 last 400 to 800 lines) in its folder; both are readable by every account, so an unelevated update reads them.
 
 The mode it acts on is the lower of `runner.conf`'s and the repo's (`deploy/baseline-runner.conf`: `default <mode>` and
-`machine <machine id> <mode>` lines). `enforce` is not built: a runner given it acts as warn and says so.
+`machine <machine id> <mode>` lines, and an `all <mode>` line that caps every machine whatever its name, w7327). `enforce`
+is not built: a runner given it acts as warn and says so.
 
-**The way back with nobody at the machine**: a commit to main setting the machine (or the default) to `off` or `warn`.
-Every runner reads the mode before it fetches any code, within the hour. Removing it: the uninstall's elevated step
-(Windows) or sudo step (Linux, macOS), or `worker.ts baseline-runner --remove --root <root>` at a terminal.
+**The way back with nobody at the machine**: a commit to main setting the machine (or the default) to `off` or `warn`, or
+`all off`, which stops every runner whatever name it has. Runners installed before w7327 ignore `all`: for them, `default
+off` with every `machine` line removed. Every runner reads the mode before it fetches any code, within the hour.
+
+**Review w7275's notes (w7327)**: N2 to N7 settled, N1 open:
+
+- **N1, the POSIX step's code: open.** `baselineStep.sh` and the runner it installs are read from the checkout of the
+  account that runs sudo, as every sudo step of a terminal install is (w7036). The person sees only sudo's password
+  prompt, not the code, and the SHA-256 beside the runner is taken from the same checkout, so it checks transport only. A
+  worker that can write the checkout can change the runner, and the next terminal install or update (which reinstalls a
+  runner that differs from the checkout's, worker.ts `stale`) puts that code in as root, run every hour. Windows has no
+  such gap: its step runs from the protected copy (ELEVATED_CODE). The command the person runs (`node
+  scripts/worker/worker.ts ...`) is in the checkout too, so no check inside it can settle N1: that needs a sudo command
+  that takes the step and the runner from main itself, not from the checkout. Until then **Linux and macOS stay warn**,
+  and enforce there is not turned on.
+- **N2, the machine's name.** The name comes from root.json, which a worker can write. The install now names only a new
+  runner: an elevated step keeps the `machine=` already in `runner.conf` (`runnerConf`, baselineStep.sh), so a worker
+  cannot rename a machine to dodge a `machine <id> off` line. `all off` stops a runner whatever its name.
+- **N5, links in the archive.** The code has one (`AGENTS.md`); none is kept. Windows lists the archive's links and leaves
+  each out by name (tar.exe would follow or fail on them), then removes any reparse point left, never following it;
+  Linux and macOS remove every link after extracting and refuse a tree holding anything but files and folders. A
+  link that leaves the tree is tested (baselineRunner.test.ts).
+- **N6, the archive's check.** The pax `comment=<sha>` names the commit; it is not a hash of the content. A content check
+  against the API's tree sha would come from the same GitHub over the same TLS, so it adds no trust (lothsahn: "On main
+  is enough"); left as is.
+- **N7, hardening.** The Linux unit adds `CapabilityBoundingSet=` (none), `RestrictAddressFamilies=AF_UNIX AF_INET
+  AF_INET6`, `PrivateDevices`, `ProtectKernelLogs`, `ProtectClock`, `ProtectHostname`, `RestrictNamespaces` and
+  `SystemCallArchitectures=native`; warn needs none of what they take away. macOS's `runner.err` (launchd's stderr file)
+  is checked like the runner's other files and cut to its last 64 KB once it passes 256 KB. The empty
+  `CapabilityBoundingSet=` and the read-only system are right for warn and would make every administrator step fail:
+  Linux enforce must give the unit the capabilities and write paths its steps need (review w7330).
+
+Removing it: the uninstall's elevated step (Windows) or sudo step (Linux, macOS), or `worker.ts baseline-runner --remove
+--root <root>` at a terminal.
 
 How it goes in:
 

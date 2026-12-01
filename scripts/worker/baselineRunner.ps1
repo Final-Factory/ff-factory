@@ -168,13 +168,19 @@ $Sha = $script:Body.Trim()
 try { $c = Fetch "$Raw/$Repo/$Sha/deploy/baseline-runner.conf" '' '' 65536 60 } catch { Fail "could not read deploy/baseline-runner.conf at $Sha`: $($_.Exception.Message)" }
 if ($c -eq 404) { $RepoMode = 'off' }
 elseif ($c -eq 200) {
-  $d = ''; $m = ''
+  $d = ''; $m = ''; $a = ''
   foreach ($l in ($script:Body -split "`r?`n")) {
     if ($l -match '^default\s+([a-z]+)\s*$') { $d = $Matches[1] }
+    if ($l -match '^all\s+([a-z]+)\s*$') { $a = $Matches[1] }
     if ($l -match "^machine\s+$([regex]::Escape($Machine))\s+([a-z]+)\s*$") { $m = $Matches[1] }
   }
   $RepoMode = if ($m) { $m } elseif ($d) { $d } else { 'off' }
   if (@('off', 'warn', 'enforce') -notcontains $RepoMode) { $RepoMode = 'off' }
+  # `all <mode>` caps every machine whatever its name (w7327): `all off` stops it whatever its name
+  if ($a) {
+    if (@('off', 'warn', 'enforce') -notcontains $a) { $a = 'off' }
+    $RepoMode = Lower $RepoMode $a
+  }
 } else { Fail "deploy/baseline-runner.conf at $Sha answered HTTP $c" }
 
 $Eff = Lower $Local $RepoMode
@@ -206,8 +212,33 @@ if (-not [IO.File]::Exists([IO.Path]::Combine($Code, 'scripts\worker\elevatedRun
     if (-not [Text.Encoding]::ASCII.GetString($head, 0, $n).Contains("comment=$Sha")) { Fail "the archive downloaded is not ff-factory $Sha (its pax header names another commit)" }
     if ([IO.Directory]::Exists($x)) { [IO.Directory]::Delete($x, $true) }
     [void][IO.Directory]::CreateDirectory($x)
-    $out = & ([IO.Path]::Combine($Sys, 'tar.exe')) -xzf $tf -C $x --strip-components=1 2>&1
+    # the archive's links are left out (w7327, review w7275 N5): listed first, each excluded by its own name; the walk
+    # below removes any that still comes through. The type is the long list's first character and the name the plain
+    # list's line at the same place (review w7330: no reading of dates, which a locale may print otherwise)
+    $tar = [IO.Path]::Combine($Sys, 'tar.exe')
+    $long = @(& $tar -tvzf $tf 2>$null)
+    if ($LASTEXITCODE -ne 0) { Fail "could not list ff-factory $Sha's archive" }
+    $names = @(& $tar -tzf $tf 2>$null)
+    if ($LASTEXITCODE -ne 0) { Fail "could not list ff-factory $Sha's archive" }
+    if ($long.Count -ne $names.Count) { Fail "ff-factory $Sha's archive lists $($long.Count) entries long and $($names.Count) plain" }
+    $skip = @()
+    for ($i = 0; $i -lt $long.Count; $i++) {
+      if ($long[$i] -notmatch '^[lh]') { continue }
+      $skip += '--exclude'
+      $skip += ($names[$i] -replace '([\\*?\[])', '\$1')
+    }
+    $out = & $tar -xzf $tf -C $x --strip-components=1 @skip 2>&1
     if ($LASTEXITCODE -ne 0) { Fail "could not extract ff-factory $Sha`: $((($out | Out-String).Trim() -replace '\s+', ' ').Substring(0, [Math]::Min(300, (($out | Out-String).Trim() -replace '\s+', ' ').Length)))" }
+    # no link is kept (w7327, review w7275 N5): a symbolic link or junction could point an elevated run at a file another
+    # account writes; the code needs none (AGENTS.md is the repo's one). Each is removed as itself, never followed.
+    $dirs = [Collections.Generic.Stack[IO.DirectoryInfo]]::new()
+    $dirs.Push([IO.DirectoryInfo]::new($x))
+    while ($dirs.Count) {
+      foreach ($i in $dirs.Pop().GetFileSystemInfos()) {
+        if ($i.Attributes -band [IO.FileAttributes]::ReparsePoint) { $i.Delete() }
+        elseif ($i -is [IO.DirectoryInfo]) { $dirs.Push($i) }
+      }
+    }
     if (-not [IO.File]::Exists([IO.Path]::Combine($x, 'scripts\worker\elevatedRun.ts'))) { Fail "ff-factory $Sha has no scripts\worker\elevatedRun.ts" }
     if ([IO.Directory]::Exists($Code)) { [IO.Directory]::Delete($Code, $true) }
     [IO.Directory]::Move($x, $Code)

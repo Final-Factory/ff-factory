@@ -92,10 +92,16 @@ add)
   mv -f -- "$tmp" "$DIR/runner-$h.sh"
   RUNNER=$DIR/runner-$h.sh
 
-  # runner.conf: this machine's name, and the mode set here kept (a new one: warn)
-  old=
-  [ ! -f "$DIR/runner.conf" ] || old=$(sed -n 's/^mode=//p' "$DIR/runner.conf" | head -n 1)
+  # runner.conf: this machine's name and the mode set here, both kept (a new one: the name given and warn). The name given
+  # comes from root.json, which the account can write, so it never renames a machine that has one (w7327, review w7275 N2);
+  # `all off` in deploy/baseline-runner.conf stops the runner whatever its name.
+  old= had=
+  if [ -f "$DIR/runner.conf" ]; then
+    old=$(sed -n 's/^mode=//p' "$DIR/runner.conf" | head -n 1)
+    had=$(sed -n 's/^machine=//p' "$DIR/runner.conf" | head -n 1)
+  fi
   case $old in off | warn | enforce) mode=$old ;; *) mode=warn ;; esac
+  case $had in '' | *[!a-z0-9-]* | -*) ;; *) machine=$had ;; esac
   ctmp=$(mktemp "$DIR/.conf.XXXXXX")
   trap 'rm -f -- "$tmp" "$ctmp"' EXIT
   {
@@ -135,6 +141,14 @@ ProtectKernelModules=yes
 ProtectControlGroups=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+PrivateDevices=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+SystemCallArchitectures=native
 EOF
     cat >"$ttmp" <<EOF
 # FF Factory's baseline runner (w7248): at boot and every hour.
