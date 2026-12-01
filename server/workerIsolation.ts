@@ -24,6 +24,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { TOOLS_MEDIUM_CHILD } from './claudeHome.ts';
 import { isLink, removeLink } from './fsLink.ts';
 
 /** The agent hosts read the daemon's setting here (the daemon puts it on its own environment at start; hosts inherit it). */
@@ -174,6 +175,11 @@ export function ensureWorkerHome(
   writeOwn(gitconfig, gitconfigText({ ...(identity ? { identity } : {}), root }));
   const npmrc = path.join(dir, '.npmrc');
   if (isLink(npmrc) || !fs.existsSync(npmrc)) writeOwn(npmrc, '');
+  try {
+    writeSkillsMarker(root, dir);
+  } catch (e) {
+    unity?.warn?.(`worker isolation: no publish-skills checkout marker in ${dir} (${(e as Error).message}): publish-skills will stop there (w7448)`);
+  }
   if (unity) {
     try {
       linkUnityLicenses(root, dir, unity.personHome, unity.platform);
@@ -182,6 +188,28 @@ export function ensureWorkerHome(
     }
   }
   return { dir, gitconfig, npmrc, ghDir };
+}
+
+/** w7448: the ff-agents checkout publish-skills reads its path from, at `~/.claude/final-factory-agents-checkout`. */
+export const SKILLS_MARKER = ['.claude', 'final-factory-agents-checkout'] as const;
+
+/**
+ * w7448: publish-skills reads `~/.claude/final-factory-agents-checkout` (final-factory-agents
+ * plugins/ff-agents/skills/publish-skills/SKILL.md, step 1) and stops when it is missing. server/agentTools.ts writes that
+ * marker only under the daemon's own HOME, so once `home` moved a worker's HOME here (w7343) every isolated worker found
+ * none and stopped (w7431 on lothdesktop/slot4, 2026-12-01). The worker's own home names FF Factory's lasting checkout,
+ * `<root>/tools-medium/final-factory-agents`, the value the daemon's marker takes on a worker root (w5784); a worker cannot
+ * write that checkout and clones into its temp folder, as the skill says. Written again at each launch (a worker can write
+ * its home); nothing is written while that checkout is missing. Returns the marker's path, or undefined.
+ */
+export function writeSkillsMarker(root: string, home: string): string | undefined {
+  const co = path.join(root, TOOLS_MEDIUM_CHILD, 'final-factory-agents');
+  if (!fs.existsSync(path.join(co, '.claude-plugin', 'marketplace.json'))) return undefined;
+  ownFolder(root, path.join(home, SKILLS_MARKER[0]));
+  const marker = path.join(home, ...SKILLS_MARKER);
+  writeOwn(marker, `${co}
+`);
+  return marker;
 }
 
 /**
