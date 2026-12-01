@@ -238,7 +238,7 @@ export function linuxEditorFenceFor(write: string[] | undefined, root: string, m
   if (!write) return undefined;
   const args = mode === 'enforce' ? write : [...write.filter((a, i) => a !== '--deny-unix' && write[i - 1] !== '--deny-unix'), '--rw', '/'];
   const shared = path.posix.join(root, 'home');
-  return { kind: 'landlock', args, warn: mode === 'warn', env: { HOME: home ?? shared, UNITY_MCP_STATUS_DIR: editorStatusDir(home ?? shared) }, ...(home ? { seedFrom: shared } : {}) };
+  return { kind: 'landlock', args, warn: mode === 'warn', env: { HOME: home ?? shared, UNITY_MCP_STATUS_DIR: path.posix.join(home ?? shared, '.unity-mcp') }, ...(home ? { seedFrom: shared } : {}) };
 }
 
 /** w5631: the folders, under a home, of Unity's EditorPrefs and of its global prefs (each holds a `prefs` file). */
@@ -372,7 +372,7 @@ export function macEditorFenceFor(worker: WorkerFence | undefined, mode: 'warn' 
     kind: 'seatbelt',
     profile: mode === 'warn' ? warnOnlyProfile(enforced) : enforced,
     warn: mode === 'warn',
-    env: { HOME: home, CFFIXED_USER_HOME: home, UNITY_MCP_STATUS_DIR: editorStatusDir(home) },
+    env: { HOME: home, CFFIXED_USER_HOME: home, UNITY_MCP_STATUS_DIR: path.posix.join(home, '.unity-mcp') },
   };
 }
 
