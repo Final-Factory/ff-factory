@@ -177,6 +177,7 @@ export const MACHINE_RECORD_KEY_HOMES: Readonly<Record<keyof Machine, 'config' |
   lastSeen: 'state',
   platform: 'install',
   daemonStopped: 'state',
+  backstopAt: 'state',
   pause: 'state',
   drain: 'state',
   daemonExtras: 'daemon',

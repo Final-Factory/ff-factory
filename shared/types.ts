@@ -1260,6 +1260,11 @@ export interface Machine {
   /** The daemon was stopped on purpose (machine_daemon stop): not redeployed while offline until started again. */
   daemonStopped?: boolean;
   /**
+   * When the offline backstop (w6784, server/machines.ts `backstop`) last acted on it, or warn-only said it would (ISO). Kept on
+   * the record so its 30-minute limit holds across portal restarts (w6806).
+   */
+  backstopAt?: string;
+  /**
    * Its owner paused FF Factory work on it (w1532, docs/machines.md "Pausing a machine"): from its tray app, its schedule or
    * a person's input there, as its daemon last reported. While `paused`, it counts as held (placement.hold) and its workers
    * hand their requests back. Absent: a daemon before w1532 (never paused).
