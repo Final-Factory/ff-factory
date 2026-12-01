@@ -25,14 +25,17 @@ export function editorHomeDir(root: string, sandbox: string | undefined): string
 export const editorStatusDir = (home: string) => path.join(home, '.unity-mcp');
 
 /**
- * Makes the sandbox's editor home (ensureOwnDir: a link or file a worker planted at it is replaced, since workers write
- * `<root>/home`) and returns it. Undefined when the id has none or the folder cannot be made, with the reason in `log`: the
+ * Makes the sandbox's editor home (ensureOwnDir, on `<root>/home/editors` and then on the home: a link or file a worker
+ * planted at either is replaced, since workers write `<root>/home`) and returns it. Undefined when the id has none or the folder cannot be made, with the reason in `log`: the
  * editor then starts in the shared home, as before (the lockout rule: an editor must still start).
  */
 export function ensureEditorHome(root: string, sandbox: string | undefined, log: (line: string) => void = () => undefined, ensure: (p: string) => void = ensureOwnDir): string | undefined {
   const home = editorHomeDir(root, sandbox);
   if (!home) return undefined;
   try {
+    // Review of #1816 (P2): the parent first. ensureOwnDir checks only the last name, and a worker can write <root>/home, so a
+    // link planted at <root>/home/editors would carry every later slot's home to where it points.
+    ensure(path.dirname(home));
     ensure(home);
     return home;
   } catch (e) {

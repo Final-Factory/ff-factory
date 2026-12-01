@@ -1349,14 +1349,20 @@ workers/<sandbox>` 2 (above), `claude/.claude.json` and its backup 1 each, `cach
 CFFIXED_USER_HOME; APPDATA, LOCALAPPDATA and USERPROFILE on Windows), so every slot's editor wrote the same Unity prefs, logs and
 `.unity-mcp` status folder. Each now gets `<root>/home/editors/<sandbox>` (`editorHomeDir`, `machine/editorHome.ts`: the id check
 of `workerHomeDir`; none for an invalid id), with `UNITY_MCP_STATUS_DIR` at its `.unity-mcp` and, on Windows,
-`<home>\AppData\Roaming` and `\Local`. The daemon makes it with `ensureOwnDir` at each editor start (`Daemon.ownEditorHome`);
+`<home>\AppData\Roaming` and `\Local`. The daemon makes it with `ensureOwnDir`, on `home/editors` first and then on the home, at each editor start
+(`Daemon.ownEditorHome`), so a link planted at either is replaced, not followed (review of #1816, P2);
 when it cannot, or the id has none, that start keeps the shared `<root>/home` and the log says so. The macOS Seatbelt profile and
 the Linux Landlock rules are built per home, so each names its own (and still the workers' other grants: `<root>/home` stays a
 worker child, so the Windows Low label and the Landlock `--rw` already cover the new folder). On Linux a home with no prefs
 is seeded from the shared `<root>/home`'s plain `prefs` files first (never a link), then from the person's home
 (`seedLinuxEditorHome`); macOS and Windows homes start empty. The daemon reads the shared status folder and each editor home's
-(`addMcpStatusDir`, at each start, and the ones already there at the fence's setup), so an editor started before the update is
-still found. `slotWriteSet` always holds the slot's editor home, and the warn watch skips `home/editors` as slot-owned.
+(`addMcpStatusDir`, at each editor start, and every one already there from the daemon's own start on macOS and Linux, with
+the shared one, whatever the fence switches say: review of #1816, P1), so an editor that ran through a daemon restart, or
+was started before the update, is still found. `slotWriteSet` always holds the slot's editor home, and the warn watch skips `home/editors` as slot-owned (the per-name skip
+of `home/workers` above: a file at the top of `home/editors` is not logged either).
+Left for the enforce stage (review of #1816, P3): a slot can write a status file in its own `.unity-mcp` naming another
+sandbox's project, and the newest file wins in `bridgeInfo`; and `bridgeInfo` reads with `readFileSync`, so a FIFO planted
+in any status folder (the shared ones included, older than this change) stalls the daemon's loop.
 `home/workers` (the agents' homes) and a worker's own `unity-slot run` editor (`FF_UNITY_EDITOR_HOME`, `workerEditorStatusDir`)
 are not moved.
 

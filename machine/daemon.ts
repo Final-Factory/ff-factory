@@ -5404,7 +5404,13 @@ export class Daemon {
       // w5630: a fenced editor that ran through this daemon's restart writes its bridge status only under <root>/home; read
       // that folder from the start, whatever the fence switches say now (an extra folder is harmless: the newest status wins).
       // w5631: so does a fenced Linux editor.
-      if (process.platform !== 'win32' && this.cfg.root) addMcpStatusDir(macEditorStatusDir(this.cfg.root));
+      if (process.platform !== 'win32' && this.cfg.root) {
+        addMcpStatusDir(macEditorStatusDir(this.cfg.root));
+        // w5616 (review of #1816, P1): and each sandbox's own editor home already there, from the start too: a fenced
+        // editor that kept running writes only its own <root>/home/editors/<sandbox>/.unity-mcp, and the fence builders
+        // that read them run only when an editor starts.
+        for (const dir of existingEditorStatusDirs(this.cfg.root)) addMcpStatusDir(dir);
+      }
       if (this.fence.state.state !== 'setting_up') return;
       if (process.platform === 'win32') {
         if (this.low) this.fence.on();
@@ -5413,6 +5419,7 @@ export class Daemon {
         if (this.workerFence) {
           this.fence.on();
           addMcpStatusDir(macEditorStatusDir(this.workerFence.root)); // the root as the fence resolved it
+          for (const dir of existingEditorStatusDirs(this.workerFence.root)) addMcpStatusDir(dir); // w5616, as above
         } else this.fence.failed(this.fenceMemo?.why ?? 'seatbelt could not apply');
       } else if (process.platform === 'linux') {
         if (this.writeLock) this.fence.on();

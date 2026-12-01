@@ -46,6 +46,16 @@ test('ensureEditorHome: makes the folder, replaces a link or file a worker plant
   assert.equal(ensureEditorHome(root, 'slot5', (l) => lines.push(l), () => { throw Object.assign(new Error('denied'), { code: 'EACCES' }); }), undefined);
   assert.equal(lines.length, 1);
   assert.match(lines[0], /could not make .*slot5.*EACCES.*starts in the shared .*home/);
+  // Review of #1816 (P2): a link planted at <root>/home/editors itself is replaced too, and nothing is made where it pointed.
+  const elsewhere = path.join(root, 'elsewhere');
+  fs.mkdirSync(elsewhere);
+  fs.rmSync(path.join(root, 'home', 'editors'), { recursive: true, force: true });
+  fs.symlinkSync(elsewhere, path.join(root, 'home', 'editors'));
+  const six = ensureEditorHome(root, 'slot6')!;
+  assert.equal(six, path.join(root, 'home', 'editors', 'slot6'));
+  assert.ok(!fs.lstatSync(path.join(root, 'home', 'editors')).isSymbolicLink(), 'the planted parent link is gone');
+  assert.ok(fs.lstatSync(six).isDirectory());
+  assert.deepEqual(fs.readdirSync(elsewhere), [], 'nothing was made through the link');
   const calls: string[] = [];
   assert.equal(ensureEditorHome(root, '../x', (l) => lines.push(l), (p) => calls.push(p)), undefined, 'an invalid id keeps the shared home');
   assert.deepEqual(calls, []);
@@ -58,7 +68,7 @@ test('existingEditorStatusDirs: the status folder of each editor home already th
   assert.deepEqual(existingEditorStatusDirs(path.join(os.tmpdir(), 'no-such-root-w5616')), []);
 });
 
-test('Linux: the fence names the slot\'s home for HOME and the status folder, and the shared home seeds it; no home keeps today\'s', () => {
+test('Linux: the fence names the slot\'s home for HOME and the status folder, and the shared home seeds it; no home keeps today\'s', { skip: process.platform === 'win32' && 'a POSIX fence: its paths are posix joins (review of #1816, P3-1)' }, () => {
   const home = editorHomeDir(ROOT, 'slot2')!;
   const rules = writeLockArgs({ root: ROOT, runtimeDir: '/run/user/1000', home });
   const f = linuxEditorFenceFor(rules, ROOT, 'enforce', home)!;
@@ -72,7 +82,7 @@ test('Linux: the fence names the slot\'s home for HOME and the status folder, an
   assert.notEqual(linuxEditorFenceFor(rules, ROOT, 'enforce', editorHomeDir(ROOT, 'slot3'))!.env.HOME, f.env.HOME);
 });
 
-test('macOS: each sandbox\'s profile names its own home, HOME and CFFIXED_USER_HOME are it, and the rest of the profile is today\'s', () => {
+test('macOS: each sandbox\'s profile names its own home, HOME and CFFIXED_USER_HOME are it, and the rest of the profile is today\'s', { skip: process.platform === 'win32' && 'a POSIX fence: its paths are posix joins (review of #1816, P3-1)' }, () => {
   const worker: WorkerFence = { kind: 'seatbelt', root: ROOT, home: '/Users/u', darwinTemp: '/private/var/folders/x/T', darwinCache: '/private/var/folders/x/C', open: ['sandboxes', 'tmp', 'home'] };
   const one = editorHomeDir(ROOT, 'slot1')!;
   const two = editorHomeDir(ROOT, 'slot2')!;

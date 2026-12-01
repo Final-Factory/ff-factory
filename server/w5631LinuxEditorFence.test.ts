@@ -165,7 +165,10 @@ test('w5631: the daemon reads <root>/home/.unity-mcp from its start on Linux too
   // a Windows checkout with core.autocrlf has CRLF line ends (w6475)
   const src = fs.readFileSync(new URL('../machine/daemon.ts', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
   const setup = src.slice(src.indexOf('private async fenceSetup()'), src.indexOf('private editorFence(sandbox?: string)'));
-  const add = setup.indexOf("if (process.platform !== 'win32' && this.cfg.root) addMcpStatusDir(macEditorStatusDir(this.cfg.root));");
+  const add = setup.indexOf("if (process.platform !== 'win32' && this.cfg.root) {\n        addMcpStatusDir(macEditorStatusDir(this.cfg.root));");
+  // w5616 (review of #1816, P1): every sandbox's own editor home already there is read from the start as well.
+  const slots = setup.indexOf('for (const dir of existingEditorStatusDirs(this.cfg.root)) addMcpStatusDir(dir);');
+  assert.ok(slots > add);
   assert.ok(add > 0 && add < setup.indexOf("if (this.fence.state.state !== 'setting_up') return;"));
   const pick = src.slice(src.indexOf('private editorFence(sandbox?: string)'), src.indexOf('private macEditorMemo'));
   assert.match(pick, /if \(this\.cfg\.editorFence === false\) return undefined;\n\s+if \(process\.platform === 'darwin'\) return this\.macEditorFence\(sandbox\);\n\s+if \(process\.platform === 'linux'\) return this\.linuxEditorFence\(sandbox\);/);
