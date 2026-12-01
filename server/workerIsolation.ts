@@ -172,7 +172,12 @@ export function ensureWorkerHome(root: string, sandbox: string, identity?: { nam
   return { dir, gitconfig, npmrc, ghDir };
 }
 
-/** Tool folders that default under HOME: named outright when they exist in the person's home, so moving HOME keeps them. */
+/**
+ * Tool folders that default under HOME: named outright when they exist in the person's home, so moving HOME keeps them.
+ * RUSTUP_HOME is named there only where the installer's pinned Rust is missing (w7393: pinnedRustupHome). The others have no
+ * copy in the worker root: pyenv's and nvm's are the person's own installs, and uv's managed Pythons stay where they are,
+ * read-only to workers (docs/worker-root.md 2.8); the agents' python (server/agentPython.ts) is a flat copy, not a uv one.
+ */
 const PINNED_TOOL_HOMES: { key: string; under: string[]; platforms?: NodeJS.Platform[] }[] = [
   { key: 'RUSTUP_HOME', under: ['.rustup'] },
   { key: 'PYENV_ROOT', under: ['.pyenv'], platforms: ['darwin', 'linux'] },
@@ -212,6 +217,39 @@ export function orderedPath(value: string, personHome: string | undefined, root:
   return [...front, ...back].join(sep);
 }
 
+/**
+ * w7393: the installer's pinned Rust as a RUSTUP_HOME, from the daemon's FF_PINNED_RUST_BIN (its toolchain's bin,
+ * `<home>/toolchains/<toolchain>/bin`: Windows <root>/tools/rust/rustup, Mac and Linux <root>/daemon/rust-<toolchain>/rustup,
+ * w7004 and w7183), with the folder its rustup sits in (`<home>/../bin`) when that holds one. Undefined when the bin is not
+ * of that shape, its home is outside the worker root, or the home has no toolchains folder.
+ */
+export function pinnedRustupHome(
+  bin: string | undefined,
+  root: string,
+  platform: NodeJS.Platform = process.platform,
+  exists: (p: string) => boolean = (p) => fs.existsSync(p),
+): { home: string; rustupBin?: string } | undefined {
+  if (!bin) return undefined;
+  const lib = platform === 'win32' ? path.win32 : path.posix;
+  const toolchains = lib.dirname(lib.dirname(lib.resolve(bin)));
+  const name = lib.basename(toolchains);
+  if ((platform === 'win32' ? name.toLowerCase() : name) !== 'toolchains' || !exists(toolchains)) return undefined;
+  const home = lib.dirname(toolchains);
+  if (!under(home, root, platform)) return undefined;
+  const rustupBin = lib.join(lib.dirname(home), 'bin');
+  return exists(lib.join(rustupBin, platform === 'win32' ? 'rustup.exe' : 'rustup')) ? { home, rustupBin } : { home };
+}
+
+/** PATH with `add` put right after the entry `after` (or first when no entry is it), once. */
+function pathWith(value: string, add: string, after: string, platform: NodeJS.Platform): string {
+  const sep = platform === 'win32' ? ';' : ':';
+  const k = (e: string) => (platform === 'win32' ? e.toLowerCase().replace(/[\\/]+$/, '') : e.replace(/\/+$/, ''));
+  const rest = value.split(sep).filter((e) => e && k(e) !== k(add));
+  const at = rest.findIndex((e) => k(e) === k(after));
+  rest.splice(at + 1, 0, add);
+  return rest.join(sep);
+}
+
 export interface IsolationInput {
   parts: Set<IsolationPart>;
   /** The agent's environment so far (its temp folder, GH_TOKEN, GH_CONFIG_DIR, PATH). */
@@ -225,6 +263,8 @@ export interface IsolationInput {
   personHome: string;
   platform?: NodeJS.Platform;
   exists?: (p: string) => boolean;
+  /** Told what isolation could not move (the launch logs it). */
+  warn?: (line: string) => void;
 }
 
 /** The variables a worker's isolation sets (the caller spreads them over the agent's environment). */
@@ -252,9 +292,22 @@ export function isolationEnv(o: IsolationInput): Record<string, string> {
   // legacy ~/.claude (no CLAUDE_CONFIG_DIR, server/claudeHome.ts) keeps its HOME, or it would start with no plugins or login.
   // With no commit identity the home stays too: git would read the generated <home>/.gitconfig, which then has no [user],
   // and commits would fail or lose their author (w7350's review); configs still apply.
+  let rustupBin: string | undefined;
   if (o.parts.has('home') && o.home && o.env.CLAUDE_CONFIG_DIR && o.identity) {
+    // w7393: rustup reads the installer's pinned Rust in the root, not the person's ~/.rustup. The one it had before is kept
+    // in FF_RUSTUP_HOME_BEFORE, so a checkout that asks for another toolchain can use it again (ffu-slot does).
+    const pinned = pinnedRustupHome(o.env.FF_PINNED_RUST_BIN, o.root, platform, exists);
+    const rustupNow = o.env.RUSTUP_HOME;
+    if (pinned && !(rustupNow && under(rustupNow, o.root, platform))) {
+      out.RUSTUP_HOME = pinned.home;
+      const before = rustupNow || lib.join(o.personHome, '.rustup');
+      if (rustupNow || exists(before)) out.FF_RUSTUP_HOME_BEFORE = before;
+      if (pinned.rustupBin) rustupBin = pinned.rustupBin;
+    } else if (!rustupNow && exists(lib.join(o.personHome, '.rustup'))) {
+      o.warn?.(`worker isolation: RUSTUP_HOME stays at the person's ${lib.join(o.personHome, '.rustup')}: no pinned Rust in ${o.root} (${o.env.FF_PINNED_RUST_WHY || 'FF_PINNED_RUST_BIN is not one'}) (w7393)`);
+    }
     for (const t of PINNED_TOOL_HOMES) {
-      if (o.env[t.key] || (t.platforms && !t.platforms.includes(platform))) continue;
+      if (o.env[t.key] || out[t.key] || (t.platforms && !t.platforms.includes(platform))) continue;
       const p = lib.join(o.personHome, ...t.under);
       if (exists(p)) out[t.key] = p;
     }
@@ -271,6 +324,14 @@ export function isolationEnv(o: IsolationInput): Record<string, string> {
     for (const key of Object.keys(o.env).filter((k) => k.toUpperCase() === 'PATH')) {
       const now = o.env[key];
       if (now) out[key] = orderedPath(now, o.personHome, o.root, platform);
+    }
+  }
+  // The pinned rustup goes right after the pinned toolchain's bin, so `rustup` is the one that matches RUSTUP_HOME and the
+  // toolchain's own cargo and rustc still come first; with no PATH part too (a profile rustup on PATH could be older).
+  if (rustupBin && o.env.FF_PINNED_RUST_BIN) {
+    for (const key of Object.keys(o.env).filter((k) => k.toUpperCase() === 'PATH')) {
+      const now = out[key] ?? o.env[key];
+      if (now) out[key] = pathWith(now, rustupBin, o.env.FF_PINNED_RUST_BIN, platform);
     }
   }
   return out;

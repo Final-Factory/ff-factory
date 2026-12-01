@@ -1386,9 +1386,18 @@ parts joined by `+`, each its own switch (server/workerIsolation.ts):
   portal, `GIT_CONFIG_GLOBAL` is left unset, so commits keep an author. Stdio MCP servers get the agent's TMP, TEMP and
   TMPDIR, and their own env still wins (the Unity MCP server sets its own home). Nothing of the person's is copied.
 - **home.** This part includes configs. It sets `HOME` (and `USERPROFILE`, `HOMEDRIVE` and `HOMEPATH` on Windows) to that
-  folder, so curl, git-lfs and the rest stop looking for a netrc in the person's profile. Tool folders that default
-  under HOME and exist in the person's home stay where they are, named outright: `RUSTUP_HOME`, plus `PYENV_ROOT`,
-  `NVM_DIR` and `UV_PYTHON_INSTALL_DIR` on macOS and Linux. A launch with no `CLAUDE_CONFIG_DIR` (the legacy `~/.claude`)
+  folder, so curl, git-lfs and the rest stop looking for a netrc in the person's profile. `RUSTUP_HOME` is the
+  installer's pinned Rust in the root (w7393; w7004 and w7183 place it: `<root>\tools\rust\rustup` on Windows,
+  `<root>/daemon/rust-<toolchain>/rustup` on macOS and Linux), found from the daemon's `FF_PINNED_RUST_BIN`, with its
+  `rustup` put on PATH right after that toolchain's `bin`; `CARGO_HOME` stays the daemon's `<root>/cache/cargo`. The
+  RUSTUP_HOME it had before (one set outside the root, else the person's `~/.rustup` when it exists) is kept in
+  `FF_RUSTUP_HOME_BEFORE`: workers cannot write the pinned copy, so a checkout that asks for another toolchain uses that one
+  again (`ffu-slot take` does it with a WARNING; by hand, `export RUSTUP_HOME="$FF_RUSTUP_HOME_BEFORE"`). A RUSTUP_HOME
+  already inside the root is left as it is. Where no pinned Rust is placed, `~/.rustup` stays named outright as before
+  and the agent host logs a `worker isolation: RUSTUP_HOME stays at the person's ...` line. The other tool folders that
+  default under HOME and exist in the person's home stay where they are, named outright, since the root holds no copy of
+  them: `PYENV_ROOT`, `NVM_DIR` and `UV_PYTHON_INSTALL_DIR` (uv's managed Pythons, docs/worker-root.md 2.8) on macOS and
+  Linux. A launch with no `CLAUDE_CONFIG_DIR` (the legacy `~/.claude`)
   keeps its HOME, since Claude Code would otherwise lose its plugins and login. So does a launch with no commit identity
   from the portal: git would read the generated gitconfig, which then has no `[user]`. The person's shell startup files
   (`.bashrc`, `.zshrc`) are not read under the new HOME, so PATH that only they set (brew's shellenv, `pyenv init`,

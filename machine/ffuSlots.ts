@@ -139,7 +139,7 @@ export interface FfuSlotDeps {
   /** w7324's L4: the mode read again, so `take --wait` sees a flip between its looks (the daemon's file, machine/daemon.ts). */
   readPinMode?: () => CheckoutPinMode;
   /** w7183: the pinned Rust's toolchain bin the daemon put first on the agent's PATH (FF_PINNED_RUST_BIN), or why it did not (FF_PINNED_RUST_WHY). */
-  rust?: { bin?: string; why?: string };
+  rust?: { bin?: string; why?: string; home?: string; before?: string };
   /** w6038: the folder the slots' core.hooksPath names; default slotHooksDir's pick (w6062). */
   hooks?: string;
   /** Read cleanup-facts.json again (`take --wait` polls with it); absent: the facts stay as given. */
@@ -228,7 +228,8 @@ export const nativeSlotHooksBase = (root: string) => path.join(slotsBase(root), 
  * the daemon puts its toolchain bin first on every agent's PATH once it is placed and its stamp checks (FF_PINNED_RUST_BIN),
  * so `cargo` and `rustc` there are 1.94.0 itself, with no rustup proxy, which reads no rust-toolchain.toml. When the
  * checkout's rust-toolchain.toml asks for another channel (ffu moved before the pin did), the line takes that folder off PATH
- * again, so the computer's rustup proxy picks the channel ffu asks for, as before w7183, and says so. Not placed: it says
+ * again, so the computer's rustup proxy picks the channel ffu asks for, as before w7183, and says so, with the RUSTUP_HOME it
+ * had before worker isolation pointed it at the pinned one (w7393). Not placed: it says
  * why, and the computer's Rust stays. Nothing is refused.
  */
 export function pinnedRustLines(rust: FfuSlotDeps['rust'], wt: string, say: (s: string) => void): string[] {
@@ -251,7 +252,21 @@ export function pinnedRustLines(rust: FfuSlotDeps['rust'], wt: string, say: (s: 
   // In the shell that evals it (bash, Git Bash on Windows with /f/... forms, or a Mac's zsh): drop every entry that is the
   // folder, with or without a trailing /, by plain string compare (no sed: a regex character or a # in the folder, two
   // copies side by side, or a failed sed emptying PATH, w7184's review). A PATH that would end up empty is kept as it was.
-  return [`_ffb=${q(rust.bin)}; ${OFF_PATH}`];
+  const lines = [`_ffb=${q(rust.bin)}; ${OFF_PATH}`];
+  // w7393: an isolated worker's RUSTUP_HOME is the pinned Rust's own, which workers cannot write: the computer's rustup gets
+  // the one it had before (FF_RUSTUP_HOME_BEFORE, the person's ~/.rustup) back, or, with none, its default under the worker's
+  // own home in the root.
+  const pinnedHome = path.dirname(path.dirname(path.dirname(rust.bin)));
+  if (rust.before) {
+    say(`ffu-slot: WARNING: RUSTUP_HOME is ${fwd(rust.before)} again here, the computer's rustup's own, outside the worker root (w7393, warn-only)
+`);
+    lines.push(`export RUSTUP_HOME=${q(rust.before)}`);
+  } else if (rust.home && path.resolve(rust.home).toLowerCase() === path.resolve(pinnedHome).toLowerCase()) {
+    say(`ffu-slot: RUSTUP_HOME is unset here, so the computer's rustup keeps ${channel} under your own home (w7393)
+`);
+    lines.push('unset RUSTUP_HOME');
+  }
+  return lines;
 }
 
 /** The POSIX sh (bash, zsh) that takes the folder in $_ffb off PATH; it leaves no variable of its own behind. */
@@ -1238,7 +1253,7 @@ export function realFfuSlotDeps(env: NodeJS.ProcessEnv = process.env): FfuSlotDe
     ...(env[MEDIUM_AGENT_VAR] ? { medium: env[MEDIUM_AGENT_VAR] } : {}),
     pinMode: liveCheckoutPinMode(root, env), // w7100: the daemon's file first, so a flip back to warn reaches a running agent
     readPinMode: () => liveCheckoutPinMode(root, env),
-    rust: { bin: env.FF_PINNED_RUST_BIN || undefined, why: env.FF_PINNED_RUST_WHY || undefined },
+    rust: { bin: env.FF_PINNED_RUST_BIN || undefined, why: env.FF_PINNED_RUST_WHY || undefined, home: env.RUSTUP_HOME || undefined, before: env.FF_RUSTUP_HOME_BEFORE || undefined },
     identity: rescueIdentity(env),
     readFacts,
     now: () => Date.now(),
