@@ -101,6 +101,9 @@ export class TestHistorySpool {
   private dirs(places: readonly SpoolPlace[]): { dir: string; sandbox?: string }[] {
     const top = this.root ? path.join(this.root, ROOT_SPOOL_DIR) : undefined;
     const own: { dir: string; sandbox: string }[] = [];
+    // w5616 (review P3-2 on #1813): a record in test-history/<sandbox> is tagged with the folder's sandbox, not the one
+    // sandboxOf finds from its project path, on purpose: the folder is the slot's own (the fence's write set), so its
+    // name is the surer tag; a temp-worktree run or a moved agent's run is tagged with the sandbox whose folder it used.
     if (top) {
       try {
         for (const e of fs.readdirSync(top, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) if (e.isDirectory() && validSandbox(e.name)) own.push({ dir: path.join(top, e.name), sandbox: e.name });

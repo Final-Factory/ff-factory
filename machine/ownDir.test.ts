@@ -59,3 +59,20 @@ test('ensureOwnDir replaces a file with a real folder', (t) => {
   ensureOwnDir(d);
   assert.ok(fs.lstatSync(d).isDirectory());
 });
+
+test('ensureOwnDir throws when a link is planted again between its remove and its mkdir (review P3-1 on #1813)', (t) => {
+  const d = tmp(t);
+  const target = path.join(d, 'other');
+  fs.mkdirSync(target);
+  const p = path.join(d, 'spool', 'slot2');
+  const mkdir = fs.mkdirSync.bind(fs);
+  // The race, made certain: the folder's parent is made, then a link takes the folder's place before the check.
+  t.mock.method(fs, 'mkdirSync', (q: fs.PathLike) => {
+    const r = mkdir(path.dirname(String(q)), { recursive: true });
+    link(target, String(q));
+    return r;
+  });
+  assert.throws(() => ensureOwnDir(p), /not a real folder/);
+  t.mock.restoreAll();
+  assert.deepEqual(fs.readdirSync(target), [], "the link's target is untouched");
+});

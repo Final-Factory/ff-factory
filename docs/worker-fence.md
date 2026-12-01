@@ -1326,6 +1326,19 @@ sandbox name (the folder's name is the run's sandbox; a link is skipped), then e
 portal answer finds the file in any of them. `slotWriteSet` always holds `test-history/<sandbox>`, and the warn watch skips
 each valid-named subfolder as slot-owned (`slotOwnedTop`) but still logs a record written at the top. This needs a daemon
 update and the game repo's recorder change (a separate game PR); until both land the shared folder keeps working.
+`ensureOwnDir` (`machine/ownDir.ts`) makes the folder: it removes a link or file planted there, and it checks the folder
+again after it makes it, because a link planted between the two steps would pass a recursive mkdir. Still not a real
+folder throws, and the caller drops the variable.
+
+**Agent home** (w5616). With worker isolation on (w7343), a sandbox agent's HOME is `<root>/home/workers/<sandbox>`
+(`workerHomeDir`, `server/workerIsolation.ts`). `slotWriteSet` always holds it, and the warn watch skips `home/workers` as
+slot-owned (`slotOwnedTop`). The editors' entries beside it in `home` (`.config`, `.local`, `.unity-mcp`) stay watched.
+
+biscuit's warn lines from 2026-12-01 08:00 to 13:00 UTC, after the slot Claude homes, read by w5616 from the daemon's log:
+`test-history/` top 20 (each slot's own folder since #1813), `repo/config` 6 (the store lock's route), `claude/plugins/
+known_marketplaces.json` 5, `tmp/bench.queue/timed.*.json` 3 and `tmp/bench-status` 1 (older game branches' bench
+client), `ffu-sandboxes` 6 (`slots.json`, `slot<N>/holder`, `repo/FETCH_HEAD`, `build-gate/claim-*`: ffu-slot), `home/
+workers/<sandbox>` 2 (above), `claude/.claude.json` and its backup 1 each, `cache/cargo/.global-cache-journal` 1.
 
 **Bench timing log** (w5616). `tmp/bench.queue` was the other shared folder a worker wrote: the timing audit log
 `timing.jsonl` (`logTiming` in `server/timingGuard.ts`, and the game repo's `scripts/bench/timing_gate.py`). A line now goes to
