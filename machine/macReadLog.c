@@ -18,7 +18,9 @@
  *
  * The lines it speaks after its hello are the Windows helper's (machine/winReadLog.cs): from the client `allow <path>`,
  * `exact <path>`, `work <path>`, `roots <pid>:<startedAt ms> ...`; to it `{"event":"hello","protocol":1}`, then `ready`,
- * `read`, `stat`, `root-refused`, `error`.
+ * `read`, `over`, `stat`, `root-refused`, `error`. A `read` or `over` line carries "session" for an orphaned worker's process (root
+ * 0) whose environment names one (FF_SESSION_ID) and for its descendants (w7351); `over` is one line a minute for each root,
+ * program and folder of the reads past MAX_PER_MINUTE, at most OVER_KEYS (the stat's "counted" is their total).
  *
  * Every followed process is known by its pid and its start time (microseconds), never its pid alone: macOS hands pids out
  * again. Endpoint Security delivers one client's events in order, so a process's fork, opens and exit come in the order they
@@ -58,6 +60,8 @@
 #define PROTOCOL 1
 #define MAX_PER_MINUTE 600
 #define SEEN_CAP 200000
+#define OVER_KEYS 300 /* w7351: folders a minute's over-cap reads are counted under */
+#define SESSION_MAX 64
 #define PID_SLOTS 100000 /* macOS pids stay below PID_MAX, 99999 */
 #define ROOT_BEFORE_MS 90000 /* machine/hostWatch.ts sameHost: 90 s before to 5 s after the host record's start time */
 #define ROOT_AFTER_MS 5000
@@ -172,10 +176,12 @@ static int RealAll(pid_t **out) {
   return 0;
 }
 
-/* Whether a process's environment holds FF_SESSION_ID (KERN_PROCARGS2: argc, the executable path, argv, then the environment). */
-static bool RealHasSession(pid_t pid) {
+/* Whether a process's environment holds FF_SESSION_ID (KERN_PROCARGS2: argc, the executable path, argv, then the environment),
+ * and its value as it stands (cut at cap; the caller checks it, w7351). */
+static bool RealHasSession(pid_t pid, char *value, size_t cap) {
   int mib[3] = {CTL_KERN, KERN_PROCARGS2, pid};
   size_t len = 0;
+  value[0] = 0;
   if (sysctl(mib, 3, NULL, &len, NULL, 0) != 0 || len < sizeof(int)) return false;
   char *b = malloc(len + 1);
   if (sysctl(mib, 3, b, &len, NULL, 0) != 0 || len < sizeof(int)) { free(b); return false; }
@@ -189,7 +195,7 @@ static bool RealHasSession(pid_t pid) {
   bool found = false;
   while (i < len) {
     if (b[i]) {
-      if (strncmp(b + i, "FF_SESSION_ID=", 14) == 0 && b[i + 14]) { found = true; break; }
+      if (strncmp(b + i, "FF_SESSION_ID=", 14) == 0 && b[i + 14]) { found = true; snprintf(value, cap, "%s", b + i + 14); break; }
       i += strlen(b + i);
     }
     i++;
@@ -207,7 +213,7 @@ static bool RealSandboxed(pid_t pid) { return sandbox_check(pid, NULL, 0) > 0; }
 
 static bool (*Lookup)(pid_t, ProcInfo *) = RealLookup;
 static int (*AllPids)(pid_t **) = RealAll;
-static bool (*HasSession)(pid_t) = RealHasSession;
+static bool (*HasSession)(pid_t, char *, size_t) = RealHasSession;
 static bool (*Image)(pid_t, char *, size_t) = RealImage;
 static bool (*Sandboxed)(pid_t) = RealSandboxed;
 static int64_t (*NowMs)(void);
@@ -227,7 +233,20 @@ typedef struct {
   bool is_root;
   int gone; /* minute sweeps that found it gone or another process on its pid */
   char *image;
+  char session[SESSION_MAX + 1]; /* w7351: an orphan's FF_SESSION_ID, inherited by its descendants; "" for none (and under a live host) */
 } Entry;
+
+/* w7351: reads past the minute's cap, counted by root, program and folder (one sample path each) and said at the minute, so a
+ * flood is in the log as counts rather than lost; past OVER_KEYS folders, only counted */
+typedef struct {
+  pid_t root;
+  int64_t root_at;
+  char session[SESSION_MAX + 1];
+  char *image, *dir, *sample;
+  long n;
+} Over;
+static Over Overs[OVER_KEYS];
+static int OverN;
 
 static uid_t Uid;
 static Entry *Tracked; /* by pid */
@@ -239,11 +258,16 @@ static bool Seeded;
 static uint64_t *Seen; /* open addressing, 0 = empty */
 static size_t SeenSlots = 1 << 19, SeenN;
 static int ThisMinute;
-static long FileEvents, ProcEvents, Reported, Dropped, Lost, Unparsed;
+static long FileEvents, ProcEvents, Reported, Counted, Dropped, Lost, Unparsed;
 static long long LastSeq = -1;
 /* pid:rootAt pairs refused once (said once an hour) */
 static char Refused[64][40];
 static int RefusedN;
+
+static void ClearOvers(void) {
+  for (int i = 0; i < OverN; i++) { free(Overs[i].image); free(Overs[i].dir); free(Overs[i].sample); }
+  OverN = 0;
+}
 
 static void ResetState(void) {
   if (Tracked) for (int i = 0; i < PID_SLOTS; i++) free(Tracked[i].image);
@@ -261,7 +285,8 @@ static void ResetState(void) {
   Seen = calloc(SeenSlots, sizeof(uint64_t));
   SeenN = 0;
   ThisMinute = 0;
-  FileEvents = ProcEvents = Reported = Dropped = Lost = Unparsed = 0;
+  ClearOvers();
+  FileEvents = ProcEvents = Reported = Counted = Dropped = Lost = Unparsed = 0;
   LastSeq = -1;
   RefusedN = 0;
 }
@@ -289,7 +314,7 @@ static void Drop(pid_t pid) {
   TrackedCount--;
 }
 
-static void Track(pid_t pid, int64_t start_us, pid_t root, int64_t root_at, bool is_root, const char *image) {
+static void Track(pid_t pid, int64_t start_us, pid_t root, int64_t root_at, bool is_root, const char *image, const char *session) {
   if (pid <= 0 || pid >= PID_SLOTS) return;
   if (Tracked[pid].used) Drop(pid);
   Entry *e = &Tracked[pid];
@@ -299,6 +324,7 @@ static void Track(pid_t pid, int64_t start_us, pid_t root, int64_t root_at, bool
   e->root_at = root_at;
   e->is_root = is_root;
   e->image = strdup(image ? image : "");
+  snprintf(e->session, sizeof e->session, "%s", session ? session : "");
   TrackedCount++;
 }
 
@@ -355,6 +381,14 @@ static bool SeenBefore(uint64_t h) {
   return false;
 }
 
+/* w7351: an FF_SESSION_ID worth naming a session by: letters, digits, '.', '_' and '-', 1 to SESSION_MAX of them */
+static bool SessionOk(const char *v) {
+  size_t n = strlen(v);
+  if (n < 1 || n > SESSION_MAX) return false;
+  for (; *v; v++) if (!((*v >= 'a' && *v <= 'z') || (*v >= 'A' && *v <= 'Z') || (*v >= '0' && *v <= '9') || *v == '.' || *v == '_' || *v == '-')) return false;
+  return true;
+}
+
 /* ---------- roots and the walks ---------- */
 
 /* Children of the followed processes, as the process table has them now: each of the daemon's account and started at or after
@@ -379,7 +413,7 @@ static void WalkChildren(void) {
       /* checked again just before it is taken: the process on the pid must still be the one looked at */
       ProcInfo again;
       if (!Lookup(pid, &again) || again.start_us != pi.start_us) continue;
-      Track(pid, pi.start_us, parent->root, parent->root_at, false, img);
+      Track(pid, pi.start_us, parent->root, parent->root_at, false, img, parent->session);
       more = true;
     }
   }
@@ -401,10 +435,12 @@ static void SweepOrphans(void) {
     char img[PROC_PIDPATHINFO_MAXSIZE] = "";
     Image(pid, img, sizeof img);
     bool fromWork = Work[0] && img[0] && UnderOrAt(img, Work);
-    if (!fromWork && !HasSession(pid)) continue;
+    char raw[256];
+    bool has = HasSession(pid, raw, sizeof raw);
+    if (!fromWork && !has) continue;
     ProcInfo again;
     if (!Lookup(pid, &again) || again.start_us != pi.start_us) continue;
-    Track(pid, pi.start_us, 0, 0, false, img);
+    Track(pid, pi.start_us, 0, 0, false, img, has && SessionOk(raw) ? raw : NULL);
   }
   free(all);
 }
@@ -467,7 +503,7 @@ static void SetRoots(const char *list) {
     }
     char img[PROC_PIDPATHINFO_MAXSIZE] = "";
     Image(pids[i], img, sizeof img);
-    Track(pids[i], pi.start_us, pids[i], ats[i], true, img);
+    Track(pids[i], pi.start_us, pids[i], ats[i], true, img, NULL);
   }
   if (!Seeded) { Seeded = true; SweepOrphans(); }
   WalkChildren();
@@ -679,6 +715,39 @@ static void Clear(Ev *e) {
 
 /* ---------- events ---------- */
 
+/* ,"session":"S" for an orphan's reads, nothing for the rest */
+static void SessionField(char *dst, size_t cap, const char *session) {
+  dst[0] = 0;
+  if (!session[0]) return;
+  char e[SESSION_MAX * 2 + 1];
+  Esc(e, sizeof e, session);
+  snprintf(dst, cap, ",\"session\":\"%s\"", e);
+}
+
+/* w7351: an over-cap read, counted under its folder */
+static void CountOver(const Entry *t, const char *image, const char *path) {
+  const char *slash = strrchr(path, '/');
+  size_t dl = slash ? (slash == path ? 1 : (size_t)(slash - path)) : strlen(path);
+  Over *o = NULL;
+  for (int i = 0; i < OverN && !o; i++) {
+    Over *c = &Overs[i];
+    if (c->root == t->root && c->root_at == t->root_at && strcmp(c->session, t->session) == 0 && strcmp(c->image, image) == 0 && strlen(c->dir) == dl && strncmp(c->dir, path, dl) == 0) o = c;
+  }
+  if (!o) {
+    if (OverN >= OVER_KEYS) { Dropped++; return; }
+    o = &Overs[OverN++];
+    o->root = t->root;
+    o->root_at = t->root_at;
+    snprintf(o->session, sizeof o->session, "%s", t->session);
+    o->image = strdup(image);
+    o->dir = strndup(path, dl);
+    o->sample = strdup(path);
+    o->n = 0;
+  }
+  o->n++;
+  Counted++;
+}
+
 static void OnOpen(Ev *e) {
   FileEvents++;
   Entry *t = Own((pid_t)e->pid, e->start);
@@ -687,14 +756,16 @@ static void OnOpen(Ev *e) {
   if (Allowed(p)) return;
   const char *image = e->image ? e->image : t->image;
   uint64_t h = Hash(t->root, image, p);
-  if (ThisMinute >= MAX_PER_MINUTE) { Dropped++; return; }
+  /* once an hour before the cap, so a path past it is counted once, like a said one (w7351) */
   if (SeenBefore(h)) return;
+  if (ThisMinute >= MAX_PER_MINUTE) { CountOver(t, image, p); return; }
   ThisMinute++;
   Reported++;
-  char ei[2048], ep[8192];
+  char ei[2048], ep[8192], es[SESSION_MAX * 2 + 16] = "";
   Esc(ei, sizeof ei, image);
   Esc(ep, sizeof ep, p);
-  Sayf("{\"event\":\"read\",\"root\":%d,\"rootAt\":%lld,\"pid\":%lld,\"image\":\"%s\",\"path\":\"%s\"}", t->root, (long long)t->root_at, e->pid, ei, ep);
+  SessionField(es, sizeof es, t->session);
+  Sayf("{\"event\":\"read\",\"root\":%d,\"rootAt\":%lld%s,\"pid\":%lld,\"image\":\"%s\",\"path\":\"%s\"}", t->root, (long long)t->root_at, es, e->pid, ei, ep);
 }
 
 static void OnLine(const char *line, size_t n) {
@@ -715,7 +786,7 @@ static void OnLine(const char *line, size_t n) {
     ProcEvents++;
     Entry *t = Own((pid_t)e.pid, e.start);
     /* followed only when the child is the daemon's account's and started at or after its parent */
-    if (t && e.cpid > 0 && e.cruid == (long long)Uid && (e.ceuid < 0 || e.ceuid == (long long)Uid) && e.cstart >= t->start_us) Track((pid_t)e.cpid, e.cstart, t->root, t->root_at, false, e.cimage ? e.cimage : t->image);
+    if (t && e.cpid > 0 && e.cruid == (long long)Uid && (e.ceuid < 0 || e.ceuid == (long long)Uid) && e.cstart >= t->start_us) Track((pid_t)e.cpid, e.cstart, t->root, t->root_at, false, e.cimage ? e.cimage : t->image, t->session);
   } else if (strcmp(e.kind, "exec") == 0) {
     ProcEvents++;
     Entry *t = Own((pid_t)e.pid, e.start);
@@ -744,8 +815,19 @@ static void Sweep(void) {
 }
 
 static void Stat(void) {
-  Sayf("{\"event\":\"stat\",\"fileEvents\":%ld,\"procEvents\":%ld,\"tracked\":%d,\"reported\":%ld,\"dropped\":%ld,\"overflow\":0,\"lost\":%ld,\"unparsed\":%ld}", FileEvents, ProcEvents, TrackedCount, Reported, Dropped, Lost, Unparsed);
-  FileEvents = ProcEvents = Reported = Dropped = Lost = Unparsed = 0;
+  /* the minute's over lines, before its stat line (w7351) */
+  for (int i = 0; i < OverN; i++) {
+    Over *o = &Overs[i];
+    char ei[2048], ed[4096], ep[4096], es[SESSION_MAX * 2 + 16];
+    Esc(ei, sizeof ei, o->image);
+    Esc(ed, sizeof ed, o->dir);
+    Esc(ep, sizeof ep, o->sample);
+    SessionField(es, sizeof es, o->session);
+    Sayf("{\"event\":\"over\",\"root\":%d,\"rootAt\":%lld%s,\"image\":\"%s\",\"dir\":\"%s\",\"n\":%ld,\"sample\":\"%s\"}", o->root, (long long)o->root_at, es, ei, ed, o->n, ep);
+  }
+  ClearOvers();
+  Sayf("{\"event\":\"stat\",\"fileEvents\":%ld,\"procEvents\":%ld,\"tracked\":%d,\"reported\":%ld,\"counted\":%ld,\"dropped\":%ld,\"overflow\":0,\"lost\":%ld,\"unparsed\":%ld}", FileEvents, ProcEvents, TrackedCount, Reported, Counted, Dropped, Lost, Unparsed);
+  FileEvents = ProcEvents = Reported = Counted = Dropped = Lost = Unparsed = 0;
   ThisMinute = 0;
 }
 
@@ -1211,6 +1293,7 @@ typedef struct {
   uid_t uid;
   bool sandboxed, session;
   const char *image;
+  const char *sessionValue; /* what FF_SESSION_ID holds, when session */
 } FakeProc;
 
 static FakeProc Fake[32];
@@ -1234,12 +1317,17 @@ static int FakeAll(pid_t **out) {
   for (int i = 0; i < FakeN; i++) (*out)[i] = Fake[i].pid;
   return FakeN;
 }
-static bool FakeSession(pid_t pid) { FakeProc *f = FakeGet(pid); return f && f->session; }
+static bool FakeSession(pid_t pid, char *value, size_t cap) {
+  FakeProc *f = FakeGet(pid);
+  if (!f || !f->session) return false;
+  snprintf(value, cap, "%s", f->sessionValue ? f->sessionValue : "");
+  return true;
+}
 static bool FakeImage(pid_t pid, char *b, size_t cap) { FakeProc *f = FakeGet(pid); if (!f) return false; snprintf(b, cap, "%s", f->image); return true; }
 static bool FakeSandboxed(pid_t pid) { FakeProc *f = FakeGet(pid); return f && f->sandboxed; }
 static int64_t FakeNowMs(void) { return FakeNow; }
 static void FakeAdd(pid_t pid, pid_t ppid, int64_t start_us, uid_t uid, const char *image) {
-  Fake[FakeN++] = (FakeProc){pid, ppid, start_us, uid, false, false, image};
+  Fake[FakeN++] = (FakeProc){pid, ppid, start_us, uid, false, false, image, NULL};
 }
 static void FakeGone(pid_t pid) {
   for (int i = 0; i < FakeN; i++) if (Fake[i].pid == pid) { Fake[i] = Fake[--FakeN]; return; }
@@ -1407,7 +1495,42 @@ static int SelfTest(void) {
     FeedOpen(101, T + 10, 501, "/bin/zsh", f);
   }
   Stat();
-  Expect(Said("\"reported\":600,\"dropped\":5"), "the minute's cap");
+  Expect(Said("\"reported\":600,\"counted\":5,\"dropped\":0"), "the minute's cap: past it a read is counted");
+  Expect(Said("\"event\":\"over\",\"root\":100,\"rootAt\":1795984925000,\"image\":\"/bin/zsh\",\"dir\":\"/Users/me\",\"n\":5,\"sample\":\"/Users/me/f600\"}"), "past the cap, one over line for its folder (w7351)");
+  Expect(strstr(Captured, "\"event\":\"over\"") < strstr(Captured, "\"event\":\"stat\""), "the over lines come before the stat line");
+  /* w7351: two reads in one folder are one line (a path asked twice counts once), another folder is its own, the minute
+   * starts the cap again, and past OVER_KEYS folders a read is only counted in "dropped" */
+  Hush();
+  for (int i = 0; i < MAX_PER_MINUTE; i++) {
+    char f[64];
+    snprintf(f, sizeof f, "/Users/me/g%d", i);
+    FeedOpen(101, T + 10, 501, "/bin/zsh", f);
+  }
+  FeedOpen(101, T + 10, 501, "/bin/zsh", "/Users/me/flood/1.bin");
+  FeedOpen(101, T + 10, 501, "/bin/zsh", "/Users/me/flood/2.bin");
+  FeedOpen(101, T + 10, 501, "/bin/zsh", "/Users/me/flood/2.bin");
+  FeedOpen(101, T + 10, 501, "/bin/zsh", "/Users/me/other/3.bin");
+  Stat();
+  Expect(Said("\"dir\":\"/Users/me/flood\",\"n\":2,\"sample\":\"/Users/me/flood/1.bin\""), "two reads in one folder are n 2, the first path the sample");
+  Expect(Said("\"dir\":\"/Users/me/other\",\"n\":1,\"sample\":\"/Users/me/other/3.bin\""), "a read in another folder is its own over line");
+  Expect(Said("\"reported\":600,\"counted\":3,\"dropped\":0"), "the stat counts the reads past the cap");
+  Hush();
+  FeedOpen(101, T + 10, 501, "/bin/zsh", "/Users/me/after.bin");
+  Stat();
+  Expect(Said("\"reported\":1,\"counted\":0") && !Said("\"event\":\"over\""), "the cap starts again with the minute");
+  Hush();
+  for (int i = 0; i < MAX_PER_MINUTE; i++) {
+    char f[64];
+    snprintf(f, sizeof f, "/Users/me/h%d", i);
+    FeedOpen(101, T + 10, 501, "/bin/zsh", f);
+  }
+  for (int i = 0; i < OVER_KEYS + 2; i++) {
+    char f[64];
+    snprintf(f, sizeof f, "/Users/me/d%d/x", i);
+    FeedOpen(101, T + 10, 501, "/bin/zsh", f);
+  }
+  Stat();
+  Expect(Said("\"counted\":300,\"dropped\":2"), "past OVER_KEYS folders a read is only counted as dropped");
   /* a malformed line */
   Hush();
   OnLine("{\"process\":{\"audit_token\":{\"pid\":1", 36);
@@ -1431,6 +1554,7 @@ static int SelfTest(void) {
   FakeAdd(200, 1, T, 501, "/opt/homebrew/bin/git");
   Fake[FakeN - 1].sandboxed = true;
   Fake[FakeN - 1].session = true;
+  Fake[FakeN - 1].sessionValue = "sess-x";
   FakeAdd(201, 1, T, 501, "/Users/me/ffw/players/slot1-0/player/x");
   Fake[FakeN - 1].sandboxed = true;
   FakeAdd(202, 1, T, 501, "/Applications/Signal.app/x");
@@ -1444,6 +1568,22 @@ static int SelfTest(void) {
   Expect(Get(202) == NULL, "a person's sandboxed app is not");
   Expect(Get(203) == NULL, "an unsandboxed process is not taken as an orphan");
   Expect(Get(204) != NULL, "an orphan's child is followed");
+  Expect(strcmp(Get(200)->session, "sess-x") == 0 && strcmp(Get(204)->session, "sess-x") == 0, "an orphan carries its FF_SESSION_ID and its child inherits it (w7351)");
+  Expect(Get(201)->session[0] == 0, "an orphan with no FF_SESSION_ID names no session");
+  FeedOpen(200, T, 501, "/opt/homebrew/bin/git", "/Users/me/orphan.txt");
+  FeedOpen(204, T + 1, 501, "/bin/cat", "/Users/me/child.txt");
+  Expect(Said("\"root\":0,\"rootAt\":0,\"session\":\"sess-x\",\"pid\":200,"), "an orphan's read line carries its session");
+  Expect(Said("\"session\":\"sess-x\",\"pid\":204,"), "and so does its child's");
+  Hush();
+  FakeAdd(205, 1, T, 501, "/usr/bin/odd");
+  Fake[FakeN - 1].sandboxed = true;
+  Fake[FakeN - 1].session = true;
+  Fake[FakeN - 1].sessionValue = "a b\"c";
+  ResetState();
+  Command("work /Users/me/ffw");
+  Command("roots");
+  Expect(Get(205) && Get(205)->session[0] == 0, "an odd FF_SESSION_ID names no session");
+  Expect(!SessionOk("") && !SessionOk("a/b") && SessionOk("ab12-cd.e_f") && SessionOk("0123456789012345678901234567890123456789012345678901234567890123") && !SessionOk("01234567890123456789012345678901234567890123456789012345678901234"), "FF_SESSION_ID is 1 to 64 of letters, digits, '.', '_' and '-'");
   /* who may be the client: the ancestry rule (sandboxing and uid are the kernel's answers, not faked here) */
   FakeGone(204);
   FakeN = 0;

@@ -264,6 +264,91 @@ test('w6599: the daemon uses the elevated helper through its client when it says
   fs.rmSync(appDir, { recursive: true, force: true });
 });
 
+test('w7351: a worker\'s orphan names its own session; reads past the cap are counted by folder in the file, and the stat line says so', async () => {
+  const appDir = fs.mkdtempSync(path.join(os.tmpdir(), 'readlog-'));
+  const f = fakeHelper();
+  const lines: string[] = [];
+  const r = new ReadLog({
+    appDir, root: 'F:\\ffw', mode: 'warn', platform: 'win32', env: ENV, log: (l) => lines.push(l), now: () => new Date('2026-11-30T18:00:00Z'), helper: () => 'x.exe',
+    hosts: () => [{ session: 'sess-7', pid: 100, startedAt: 1000, sandbox: 'agent3' }],
+    start: () => f.child,
+  });
+  r.start();
+  await flush();
+  f.say({ event: 'ready' });
+  // an orphan (root 0) whose environment carried FF_SESSION_ID: its host's session and sandbox
+  f.say({ event: 'read', root: 0, rootAt: 0, session: 'sess-7', pid: 300, image: 'C:\\x\\git.exe', path: 'C:\\Users\\rydin\\.gitconfig' });
+  // one whose host the daemon never knew: the session alone
+  f.say({ event: 'read', root: 0, rootAt: 0, session: 'sess-gone', pid: 301, image: 'C:\\x\\git.exe', path: 'D:\\a\\b.txt' });
+  // a session that is no session id names nobody; a host's read never takes the helper's word over the host's
+  f.say({ event: 'read', root: 0, rootAt: 0, session: 'a b/../c', pid: 302, image: 'C:\\x\\a.exe', path: 'E:\\x\\y.txt' });
+  f.say({ event: 'read', root: 100, rootAt: 1000, session: 'sess-other', pid: 101, image: 'C:\\x\\b.exe', path: 'G:\\x\\y.txt' });
+  f.say({ event: 'over', root: 0, rootAt: 0, session: 'sess-7', image: 'C:\\x\\rg.exe', dir: 'C:\\Windows\\WinSxS', n: 5000, sample: 'C:\\Windows\\WinSxS\\a.dll' });
+  f.say({ event: 'stat', fileEvents: 9000, procEvents: 4, tracked: 3, reported: 600, counted: 5000, dropped: 0, lost: 0 });
+  await flush();
+  assert.ok(lines.some((l) => l.startsWith('read log: sess-7 (agent3): git.exe read C:\\Users\\rydin\\.gitconfig')), lines.join('\n'));
+  assert.ok(lines.some((l) => l.startsWith('read log: sess-gone: git.exe read D:\\a\\b.txt')), lines.join('\n'));
+  assert.ok(lines.some((l) => l.startsWith('read log: a Low worker process: a.exe read E:\\x\\y.txt')), lines.join('\n'));
+  assert.ok(lines.some((l) => l.startsWith('read log: sess-7 (agent3): b.exe read G:\\x\\y.txt')), lines.join('\n'));
+  assert.ok(lines.some((l) => /^read log: 5000 reads past the helper's minute cap, counted by folder in .*read-log-2026-11-30\.jsonl \("over" lines\)$/.test(l)), lines.join('\n'));
+  const file = fs.readFileSync(path.join(appDir, 'logs', 'read-log-2026-11-30.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert.deepEqual(file.map((e) => e.session), ['sess-7', 'sess-gone', null, 'sess-7', 'sess-7']);
+  assert.deepEqual(file[4], { t: '2026-11-30T18:00:00.000Z', session: 'sess-7', sandbox: 'agent3', image: 'C:\\x\\rg.exe', over: { dir: 'C:\\Windows\\WinSxS', n: 5000, sample: 'C:\\Windows\\WinSxS\\a.dll' } });
+  r.stop();
+  fs.rmSync(appDir, { recursive: true, force: true });
+});
+
+test('w7351: a stuck pipe (busy, silent, its client ended before a hello) leads the message and is tried again in ten minutes, not an hour', async () => {
+  const appDir = fs.mkdtempSync(path.join(os.tmpdir(), 'readlog-'));
+  for (const why of ['its pipe stayed busy', 'the elevated helper did not answer in 10 s', 'the elevated helper serves 8 clients already (one per daemon of this account)']) {
+    const lines: string[] = [];
+    const client = fakeHelper();
+    const own = fakeHelper();
+    Object.assign(client.child, { kill: () => true });
+    const r = new ReadLog({ appDir, root: 'F:\\ffw', mode: 'warn', platform: 'win32', env: ENV, hosts: () => [], log: (l) => lines.push(l), helper: () => 'x.exe', elevated: true, start: (_e, a) => (a[0] === '--client' ? client.child : own.child) });
+    r.start();
+    client.say({ event: 'no-pipe', why });
+    await flush();
+    own.say({ event: 'error', why: 'EnableTraceEx2 failed for Microsoft-Windows-Kernel-Process: access denied (5)' });
+    await flush();
+    own.child.emit('exit', 1);
+    const off = lines.find((l) => l.includes('read log: off for now')) ?? '';
+    assert.ok(off.startsWith(`WARNING: read log: off for now, the elevated helper (${READ_LOG_TASK}) is installed but ${why}, and the daemon's own helper then failed: EnableTraceEx2`), off);
+    assert.match(off, /another daemon on this machine may hold it; the next install or elevated update replaces it\); tried again in ten minutes/);
+    r.stop();
+  }
+  fs.rmSync(appDir, { recursive: true, force: true });
+});
+
+test('w7351: an elevated helper that says hello but never ready is let go and tried again in a minute', async () => {
+  const appDir = fs.mkdtempSync(path.join(os.tmpdir(), 'readlog-'));
+  const lines: string[] = [];
+  const clients: ReturnType<typeof fakeHelper>[] = [];
+  const r = new ReadLog({
+    appDir, root: 'F:\\ffw', mode: 'warn', platform: 'win32', env: ENV, hosts: () => [], log: (l) => lines.push(l), helper: () => 'x.exe', elevated: true, readyMs: 100,
+    start: () => {
+      const f = fakeHelper();
+      Object.assign(f.child, { kill: () => (f.child.emit('exit', null), true) });
+      clients.push(f);
+      return f.child;
+    },
+  });
+  r.start();
+  clients[0]!.say({ event: 'hello', protocol: READ_LOG_PROTOCOL });
+  await new Promise((res) => setTimeout(res, 250));
+  assert.ok(lines.some((l) => /off for now, the elevated helper said hello but not ready in 0\.1 s; tried again in a minute/.test(l)), lines.join('\n'));
+  // one that says ready in time is kept
+  lines.length = 0;
+  (r as unknown as { start(): void }).start();
+  clients[1]!.say({ event: 'hello', protocol: READ_LOG_PROTOCOL });
+  await flush();
+  clients[1]!.say({ event: 'ready' });
+  await new Promise((res) => setTimeout(res, 250));
+  assert.ok(!lines.some((l) => l.includes('off for now')), lines.join('\n'));
+  r.stop();
+  fs.rmSync(appDir, { recursive: true, force: true });
+});
+
 test('w7029: a helper that drops after a steady run starts the drop count again; one that drops soon after each ready does not', async () => {
   const appDir = fs.mkdtempSync(path.join(os.tmpdir(), 'readlog-'));
   const lines: string[] = [];
@@ -318,8 +403,8 @@ test('w6599: no elevated helper (no pipe, a squatter\'s pipe, one of another pro
     own.say({ event: 'error', why: 'EnableTraceEx2 failed for Microsoft-Windows-Kernel-File: access denied (5)' });
     await flush();
     own.child.emit('exit', 1);
-    const off = lines.find((l) => l.startsWith('read log: off for now')) ?? '';
-    const want = { absent: /the elevated helper task \(FFFactoryReadLog\) is not installed or not running: an install or update adds it in its administrator prompt\); tried again in an hour/, squatter: /served by S-1-5-21-9-9-9-1001, not SYSTEM or Administrators: refused: an install/, protocol: /speaks protocol 2, this daemon 1/, ended: /client ended before its hello \(exit 3\)/ }[kind];
+    const off = lines.find((l) => l.includes('read log: off for now')) ?? '';
+    const want = { absent: /the elevated helper task \(FFFactoryReadLog\) is not installed or not running: an install or update adds it in its administrator prompt\); tried again in an hour/, squatter: /served by S-1-5-21-9-9-9-1001, not SYSTEM or Administrators: refused: an install/, protocol: /speaks protocol 2, this daemon 1/, ended: /^WARNING: read log: off for now, the elevated helper \(FFFactoryReadLog\) is installed but the elevated helper's client ended before its hello \(exit 3\).*tried again in ten minutes/ }[kind];
     assert.match(off, want, off);
     r.stop();
   }
@@ -367,6 +452,12 @@ test('w6599: the elevated helper\'s --serve relays the real helper over its pipe
   const none = spawnSync(exe, ['--client', 'ffw-readlog-nobody'], { encoding: 'utf8', timeout: 30_000 });
   assert.equal(none.status, 3, none.stdout);
   assert.match(none.stdout, /"event":"no-pipe".*not installed or not running/);
+  // w7351: another client of the account (BEAST: one of its five daemons) that holds its relay and stopped reading: before,
+  // the server relayed one client at a time and the daemon's own was never answered; now every client is served at once
+  const stale = spawn(exe, ['--client', session], { stdio: ['pipe', 'pipe', 'ignore'] });
+  const staleHello = await new Promise<string>((res) => readlineOf({ input: stale.stdout! }).once('line', res));
+  assert.match(staleHello, /"event":"hello"/);
+  stale.stdout!.pause();
   // no `start`: the daemon's way, its client of the pipe first
   const r = new ReadLog({ appDir, root, mode: 'warn', platform: 'win32', hosts: () => [{ session: 'serve-session', pid: host.pid!, startedAt: hostAt }], log: (l) => (lines.push(l), t.diagnostic(l)), helper: () => exe, session });
   try {
@@ -381,6 +472,7 @@ test('w6599: the elevated helper\'s --serve relays the real helper over its pipe
   } finally {
     r.stop();
     host.kill();
+    stale.kill();
     await new Promise((res) => setTimeout(res, 1500));
     server.kill();
     spawnSync(exe, [session, 'stop'], { windowsHide: true, timeout: 30_000, stdio: 'ignore' });
