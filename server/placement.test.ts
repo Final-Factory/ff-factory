@@ -66,7 +66,7 @@ test('w416: with one busier, the other is picked, and placing on the busier one 
   assert.equal(preferLine([beast, loth]), `Next new game-repo work: lothdesktop (${p.why}).`);
   const hint = placementHint('beast', [beast, loth]);
   assert.match(hint ?? '', /^ Note: beast has \d+% room; the next new game-repo work goes to lothdesktop \(most room/);
-  assert.match(hint ?? '', /Unless this work needs beast \(the review folder, ssh to the M5 from a computer that has its key, a brief that pins it, or a worker going on in its own sandbox\), put it there\.$/);
+  assert.match(hint ?? '', /Unless this work needs beast \(the review folder, a brief that pins it, or a worker going on in its own sandbox\), put it there\.$/);
   assert.equal(placementHint('lothdesktop', [beast, loth]), undefined, 'placing on the next one says nothing');
   // And the other way round: LothDesktop busier, BEAST picked.
   assert.equal(pickComputer([idle('beast', 6), { ...loth, live: 4, freeSandboxes: 0, sandboxes: 5, memUsedBytes: 50 * GB }])!.pick.id, 'beast');
@@ -158,7 +158,7 @@ test('w428: avoid alone keeps BEAST last; "host" names this host\'s own pool', (
 test('w467: the note names the review folder where the portal runs, not BEAST\'s path', () => {
   const beast = { ...idle('beast', 6), live: 4, freeSandboxes: 0, sandboxes: 4, memUsedBytes: 44 * GB, editors: 2 };
   const hint = placementHint('beast', [beast, idle('lothdesktop', 5)], undefined, {}, '/srv/fff/review') ?? '';
-  assert.match(hint, /the review folder \(\/srv\/fff\/review\), ssh to the M5 from a computer that has its key/);
+  assert.match(hint, /the review folder \(\/srv\/fff\/review\), a brief that pins it/);
   assert.doesNotMatch(hint, /F:\\ffsb|from BEAST/);
 });
 

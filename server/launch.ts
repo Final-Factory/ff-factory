@@ -1,3 +1,4 @@
+import { WORKER_SSH_DROPPED, WORKER_SSH_VAR, workerSshGitEnv, workerSshMode } from './workerSsh.ts';
 import { LEGACY_VAR, SLOT_HOME_VAR, WORKER_VAR, agentClaudeEnv, ensureSlotHome, slotHomeMode, withoutLoginPaths } from './claudeHome.ts';
 import { createSdkMcpServer, tool, type Options } from '@anthropic-ai/claude-agent-sdk';
 import { POST_TARGETS } from '../shared/ffboxPost.ts';
@@ -664,6 +665,8 @@ export function buildOptions(spec: LaunchSpec, handlers: Partial<Record<CatalogT
   }
   const baseEnv = agentClaudeEnv(spec.login ? usageEnv(processEnv) : processEnv, spec.env, undefined, !spec.sandbox, spec.sandbox);
   const g = spec.guard;
+  // w7344: daemon.json workerSsh, put in the run's spec env by its daemon (machine/daemon.ts runSpec, server/workerSsh.ts).
+  const sshRefused = workerSshMode(spec.env?.[WORKER_SSH_VAR]) === 'refuse';
   // Git fails fast instead of waiting on a credential prompt nobody will answer.
   // w5559: no path to the machine's own Claude login (FF_CLAUDE_LEGACY_DIR) reaches the agent (claudeHome.ts withoutLoginPaths).
   const agentEnv = withoutLoginPaths((() => {
@@ -676,7 +679,12 @@ export function buildOptions(spec: LaunchSpec, handlers: Partial<Record<CatalogT
     // w5430: a Low worker's gh login (GH_CONFIG_DIR from lowEnv); a GitHub App run keeps its own helper.
     const cred = spec.env?.GH_TOKEN ? { ...env, ...githubCredentialEnv(env) } : spec.env?.GH_CONFIG_DIR && !env.FF_GH_APP_HELPER ? { ...env, ...ghLoginCredentialEnv(env) } : env;
     // w5514: a standing agent's git ignores what a repository's own config says about programs to run (standingGitEnv).
-    return g.standing ? { ...cred, ...standingGitEnv(cred) } : cred;
+    const git = g.standing ? { ...cred, ...standingGitEnv(cred) } : cred;
+    // w7344: under daemon.json workerSsh refuse, git never goes over ssh (server/workerSsh.ts workerSshGitEnv).
+    if (!sshRefused) return git;
+    const out: Record<string, string | undefined> = { ...git, ...workerSshGitEnv(git) };
+    for (const k of WORKER_SSH_DROPPED) delete out[k];
+    return out;
   })());
   // w3758: a worker with a vault GitHub token keeps the token's last calls for the portal's CI waits and merges, and hears
   // when one command of its own spent hundreds of them (server/ghSpendHook.ts).
@@ -694,6 +702,7 @@ export function buildOptions(spec: LaunchSpec, handlers: Partial<Record<CatalogT
       ...(g.daemonReads ? { daemonReads: g.daemonReads } : {}),
       mainClone: g.mainClone,
       ...(g.privacy ? { privacy: privacyContext(g, agentEnv) } : {}),
+      ...(sshRefused ? { workerSsh: true } : {}),
       editorRunning,
       // w6266: the junction rm warning's line goes to a log that outlasts the host (the 'junctionRm' signal), not host.log.
       ...(junctionRmLog ? { log: junctionRmLog } : {}),

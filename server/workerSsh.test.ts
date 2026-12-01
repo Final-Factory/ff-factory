@@ -1,0 +1,204 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { sandboxGuard, withoutTextArgs } from './guard.ts';
+import { buildOptions, type LaunchSpec } from './launch.ts';
+import {
+  checkWorkerSsh,
+  GITHUB_SSH_PREFIXES,
+  REFUSING_SSH_COMMAND,
+  WORKER_SSH_VAR,
+  workerSshGitEnv,
+  workerSshLine,
+  workerSshMode,
+  workerSshSpecEnv,
+} from './workerSsh.ts';
+
+const refused = (cmd: string) => checkWorkerSsh(withoutTextArgs(cmd));
+
+test('ssh, scp and sftp to another machine are refused in Linux, macOS and Windows spellings, naming the route', () => {
+  for (const cmd of [
+    'ssh biscuit',
+    'ssh -p 2222 lothsahn@biscuit.local uptime',
+    'ssh -i ~/.ssh/id_ed25519 m5 "ls ~/ffw"',
+    '/usr/bin/ssh m5',
+    'scp build.zip m5:/Users/lothsahn/ffw/',
+    'sftp biscuit',
+    'ssh.exe beast',
+    'C:\\Windows\\System32\\OpenSSH\\ssh.exe beast',
+    '"C:/Program Files/Git/usr/bin/ssh.exe" beast',
+    'cd /tmp && ssh m5 ls',
+    'echo hi; scp a biscuit:/tmp/a',
+    'plink -batch beast dir',
+    'sshpass -p x ssh m5',
+    'ssh-add -l',
+    'ssh-copy-id m5',
+    'tailscale ssh biscuit',
+    'rsync -av -e ssh out/ biscuit:/home/lothsahn/ffw/out/',
+    'rsync -av out/ m5:ffw/out/',
+  ])
+    assert.match(refused(cmd) ?? '', /^Refused \(w7344, only the ops worker uses ssh\):.*hand it up to your orchestrator.*https/, cmd);
+});
+
+test('PowerShell remoting over ssh and shell payloads are refused', () => {
+  for (const cmd of [
+    'Enter-PSSession -HostName biscuit',
+    'Invoke-Command -HostName m5 -ScriptBlock { ls }',
+    'bash -c "ssh m5 uptime"',
+    "sh -c 'scp a m5:/tmp'",
+    'powershell -Command "ssh beast"',
+    'pwsh -NoProfile -Command "& ssh.exe beast"',
+    'cmd /c ssh beast',
+  ])
+    assert.ok(refused(cmd), cmd);
+});
+
+test('git, git-lfs and gh over ssh are refused; over https they are not', () => {
+  for (const cmd of [
+    'git clone git@github.com:Final-Factory/ff-factory.git',
+    'git remote add up git@github.com:Final-Factory/ffu.git',
+    'git remote set-url origin ssh://git@github.com/Final-Factory/ff-factory.git',
+    'git push git+ssh://git@github.com/Final-Factory/ff-factory.git HEAD',
+    'git fetch lothsahn@biscuit:/home/lothsahn/ffw/repo',
+    'git -c core.sshCommand="ssh -i k" fetch',
+    'git config core.sshCommand "ssh -i k"',
+    'git config --global url.git@github.com:.insteadOf https://github.com/',
+    'gh config set git_protocol ssh',
+    'gh auth login --git-protocol ssh',
+    'gh ssh-key list',
+    'npm install git+ssh://git@github.com/x/y.git',
+    'cargo install --git ssh://git@github.com/x/y.git',
+  ])
+    assert.ok(refused(cmd), cmd);
+  for (const cmd of [
+    'git clone https://github.com/Final-Factory/ff-factory.git',
+    'git remote set-url origin https://github.com/Final-Factory/ff-factory.git',
+    'git push -u origin w7344-worker-ssh',
+    'git fetch origin main && git merge origin/main',
+    'git log --author=noreply@users.noreply.github.com',
+    'gh pr create --title "x" --body "uses ssh"',
+    'gh config set git_protocol https',
+    'gh pr view 12 --json url',
+    'git lfs pull',
+    'ffu-slot take --branch main',
+    'cargo build --release',
+  ])
+    assert.equal(refused(cmd), undefined, cmd);
+});
+
+test('text, searches and version checks that only mention ssh are allowed', () => {
+  for (const cmd of [
+    'ssh -V',
+    'grep -rn "ssh " docs/',
+    'rg ssh server/',
+    'git commit -m "workers no longer ssh to m5; scp too"',
+    'echo "do not ssh"',
+    'cat ~/.ssh_notes.md',
+    'ls server/workerSsh.ts',
+    'node --test server/workerSsh.test.ts',
+    'Get-Content docs/worker-fence.md | Select-String ssh',
+    'rsync -av out/ C:/ffw/out/',
+    'rsync -av out/ /v/ffw/tmp/out/',
+    'echo $GIT_SSH_COMMAND',
+  ])
+    assert.equal(refused(cmd), undefined, cmd);
+});
+
+test("setting or clearing git's ssh program or the agent socket is refused in every shell", () => {
+  for (const cmd of [
+    'export GIT_SSH_COMMAND="ssh -i k"',
+    'GIT_SSH_COMMAND=ssh git fetch',
+    'unset GIT_SSH_COMMAND',
+    'env -u GIT_SSH_COMMAND git fetch',
+    '$env:GIT_SSH_COMMAND = "ssh"',
+    'Remove-Item env:GIT_SSH_COMMAND',
+    'set GIT_SSH=C:\\plink.exe',
+    'setx GIT_SSH_COMMAND ssh',
+    "[Environment]::SetEnvironmentVariable('GIT_SSH_COMMAND', 'ssh')",
+    'export SSH_AUTH_SOCK=/tmp/agent.sock',
+    '$env:SSH_AUTH_SOCK = "\\\\.\\pipe\\openssh-ssh-agent"',
+  ])
+    assert.ok(refused(cmd), cmd);
+});
+
+const decide = async (g: ReturnType<typeof sandboxGuard>, tool_name: string, command: string) => {
+  const input = { hook_event_name: 'PreToolUse', tool_name, tool_input: { command }, tool_use_id: 'x', session_id: 's', transcript_path: '', cwd: '' };
+  const r = (await g(input as never, 'x', { signal: new AbortController().signal })) as { hookSpecificOutput?: { permissionDecision?: string; permissionDecisionReason?: string } };
+  return { decision: r.hookSpecificOutput?.permissionDecision ?? 'allow', reason: r.hookSpecificOutput?.permissionDecisionReason ?? '' };
+};
+
+test('sandboxGuard refuses ssh only when the daemon turned workerSsh on', async () => {
+  const base = { sandboxId: 'sb1', sandboxPath: 'C:/ffsb/sb1', protectedPaths: [], prBase: () => undefined, evidence: () => undefined };
+  const on = sandboxGuard({ ...base, workerSsh: true });
+  const off = sandboxGuard(base);
+  for (const [tool, cmd] of [['Bash', 'ssh m5 uptime'], ['PowerShell', 'ssh.exe beast'], ['Bash', 'git clone git@github.com:Final-Factory/ffu.git']] as const) {
+    const r = await decide(on, tool, cmd);
+    assert.equal(r.decision, 'deny', cmd);
+    assert.match(r.reason, /w7344/, cmd);
+    assert.equal((await decide(off, tool, cmd)).decision, 'allow', cmd);
+  }
+  assert.equal((await decide(on, 'Bash', 'git push -u origin sandbox/sb1')).decision, 'allow');
+  assert.equal((await decide(on, 'Bash', 'git clone https://github.com/Final-Factory/ffu.git')).decision, 'allow');
+});
+
+test('the switch: only "refuse" is on, the spec env carries it, and the start-up line says which', () => {
+  assert.equal(workerSshMode('refuse'), 'refuse');
+  for (const v of [undefined, 'off', 'on', true, 'REFUSE']) assert.equal(workerSshMode(v), 'off');
+  assert.deepEqual(workerSshSpecEnv('refuse'), { [WORKER_SSH_VAR]: 'refuse' });
+  assert.deepEqual(workerSshSpecEnv('off'), {});
+  assert.deepEqual(workerSshSpecEnv(undefined), {});
+  assert.match(workerSshLine('refuse'), /^worker ssh: refuse/);
+  assert.match(workerSshLine(undefined), /^worker ssh: off/);
+  assert.match(workerSshLine('yes'), /neither "off" nor "refuse"/);
+});
+
+test('a worker git env appends https insteadOf after earlier entries and sets the refusing ssh program', () => {
+  const prior = { GIT_CONFIG_COUNT: '2', GIT_CONFIG_KEY_0: 'credential.helper', GIT_CONFIG_VALUE_0: '', GIT_CONFIG_KEY_1: 'credential.helper', GIT_CONFIG_VALUE_1: '!gh auth git-credential' };
+  const env = workerSshGitEnv(prior);
+  assert.equal(env.GIT_CONFIG_COUNT, String(2 + GITHUB_SSH_PREFIXES.length));
+  assert.equal(env.GIT_CONFIG_KEY_0, undefined, 'earlier entries are kept, not overwritten');
+  GITHUB_SSH_PREFIXES.forEach((p, i) => {
+    assert.equal(env[`GIT_CONFIG_KEY_${2 + i}`], 'url.https://github.com/.insteadOf');
+    assert.equal(env[`GIT_CONFIG_VALUE_${2 + i}`], p);
+  });
+  assert.equal(env.GIT_SSH_COMMAND, REFUSING_SSH_COMMAND);
+  assert.equal(workerSshGitEnv({}).GIT_CONFIG_COUNT, String(GITHUB_SSH_PREFIXES.length));
+});
+
+const spec = (env: Record<string, string>): LaunchSpec => ({ cwd: os.tmpdir(), settingSources: [], append: '', strictMcp: true, env, guard: { id: 'x', ownPath: os.tmpdir(), protectedPaths: [], gameRepos: [] } });
+
+test('buildOptions: under refuse the worker env has the refusing ssh program and no GIT_SSH or agent socket; off leaves it alone', () => {
+  const daemonEnv = { PATH: process.env.PATH, GIT_SSH: 'C:/plink.exe', SSH_AUTH_SOCK: '/tmp/agent.sock' } as NodeJS.ProcessEnv;
+  const on = buildOptions(spec({ [WORKER_SSH_VAR]: 'refuse' }), {}, daemonEnv).env ?? {};
+  assert.equal(on.GIT_SSH_COMMAND, REFUSING_SSH_COMMAND);
+  assert.equal(on.GIT_SSH, undefined);
+  assert.equal(on.SSH_AUTH_SOCK, undefined);
+  assert.ok(Object.keys(on).some((k) => k.startsWith('GIT_CONFIG_VALUE_') && on[k] === 'git@github.com:'));
+  const off = buildOptions(spec({}), {}, daemonEnv).env ?? {};
+  assert.equal(off.GIT_SSH_COMMAND, undefined);
+  assert.ok(!Object.values(off).includes('git@github.com:'));
+});
+
+test('real git: a GitHub ssh URL is rewritten to https, and any other ssh remote fails with the route before ssh runs', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'w7344-'));
+  try {
+    const env: NodeJS.ProcessEnv = { ...process.env, ...workerSshGitEnv({}), GIT_TERMINAL_PROMPT: '0' };
+    for (const k of Object.keys(env)) if (k === 'GIT_DIR' || k === 'GIT_WORK_TREE') delete env[k];
+    const git = (...args: string[]) => spawnSync('git', args, { cwd: dir, env, encoding: 'utf8', timeout: 30_000 });
+    assert.equal(git('init', '-q').status, 0);
+    assert.equal(git('remote', 'add', 'origin', 'git@github.com:Final-Factory/ff-factory.git').status, 0);
+    assert.equal(git('ls-remote', '--get-url', 'origin').stdout.trim(), 'https://github.com/Final-Factory/ff-factory.git');
+    assert.equal(git('remote', 'add', 'other', 'nobody@w7344-no-such-host.invalid:repo.git').status, 0);
+    const r = git('fetch', 'other');
+    assert.notEqual(r.status, 0);
+    assert.match(r.stderr, /FF Factory \(w7344\): this worker's git does not use ssh/);
+    const port = git('ls-remote', 'ssh://nobody@w7344-no-such-host.invalid:2222/repo.git');
+    assert.notEqual(port.status, 0);
+    assert.match(port.stderr, /FF Factory \(w7344\)/, 'a URL with a port gets the route too');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

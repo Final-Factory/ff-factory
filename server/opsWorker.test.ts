@@ -1221,6 +1221,18 @@ test('w855: machine_update opens a job in a harness turn, for the person\'s own 
   assert.deepEqual(at('win32', 'enforce'), ['-RunnerEnvHeal enforce']);
   assert.deepEqual(at('linux', 'warn'), ['--runner-env-heal warn'], 'every OS');
   assert.deepEqual(at('darwin', undefined), [], 'unset: no flag');
+  // w7344: the worker ssh switch, off or refuse and nothing else, every OS.
+  for (const bad of ['on', 'REFUSE', '']) assert.throws(() => ops.machineInstall(ben, { machine: 'beast', workId: 'w847', workerSsh: bad as never }), /worker_ssh: off or refuse/);
+  for (const m of ['off', 'refuse'] as const) {
+    ops.machineInstall(ben, { machine: 'beast', workId: 'w847', workerSsh: m });
+    await turnEnded(sessions);
+    const wsWin = store.readTranscript(OPS_ID, 340).filter((e) => e.kind === 'user').at(-1) as { text: string };
+    assert.ok(wsWin.text.includes(`-WorkerSsh ${m}`), wsWin.text);
+  }
+  const atSsh = (platform: NodeJS.Platform, v: 'off' | 'refuse' | undefined) => (workerUpdateFlags as (...a: unknown[]) => string[])(platform, {}, {}, ...Array(24).fill(undefined), v);
+  assert.deepEqual(atSsh('win32', 'refuse'), ['-WorkerSsh refuse']);
+  assert.deepEqual(atSsh('linux', 'off'), ['--worker-ssh off'], 'every OS');
+  assert.deepEqual(atSsh('darwin', undefined), [], 'unset: no flag');
   // w6378: live-run guard, off or warn and nothing else, every OS; the link and ssh routes both carry it.
   for (const bad of ['on', 'enforce', '']) assert.throws(() => ops.machineInstall(ben, { machine: 'beast', workId: 'w847', liveRunGuard: bad as never }), /live_run_guard: off or warn/);
   for (const m of ['off', 'warn'] as const) {

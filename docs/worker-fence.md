@@ -765,6 +765,46 @@ writes, modifies or deletes there ([ops-worker.md](ops-worker.md#c-on-every-mach
 code changed for it. Reading to diagnose needs no approval either (w7289): `ops_worker send` with `diagnose: true` opens a
 read-only diagnosis job in any turn of its person's orchestrator; that changes nothing here.
 
+## Workers do not use ssh (w7344, every OS)
+
+lothsahn (w7344): "Only the ops worker uses ssh; workers' ssh to other machines is refused." ssh reads the person's own
+`~/.ssh` (its config and every private key) wherever it runs: on LothDesktop the read log (above) counted 258 ssh.exe
+reads of `C:\Users\Lothsahn\.ssh` by four worker sessions on 2026-11-30 and 72 by one on 2026-12-01 (measured, about 24
+files a run), from `ssh` to another machine, a git remote over ssh and tests that fetch an ssh URL.
+
+The switch is per machine, daemon.json `workerSsh`: `refuse`, or `off` (unset, the default and the way back). The ops
+worker sets it with `machine_update worker_ssh refuse` (installer `--worker-ssh`, install.ps1 `-WorkerSsh`); the daemon
+says its mode at start (`worker ssh: refuse ...`) and puts `FF_WORKER_SSH=refuse` in each run's spec
+(`machine/daemon.ts runSpec`), so a session started after the change gets it, in an agent host that outlived a daemon
+restart too. Under `refuse`, for every session the machine's daemon starts (sandbox and light-folder workers,
+reviewers, standing agents, and the subagents and forks inside them; `server/launch.ts buildOptions`):
+
+- **The guard refuses** (`server/workerSsh.ts checkWorkerSsh`, in `sandboxGuard`'s shell chain) a Bash or PowerShell
+  command that runs ssh, scp, sftp, slogin, sshpass, mosh, autossh, ssh-add, ssh-copy-id, plink, pscp, psftp, putty or
+  kitty (any path, `ssh.exe` included; `ssh -V` alone is allowed), `tailscale ssh`, rsync over ssh (`-e`, or a
+  `host:path`), PowerShell remoting over ssh (`-HostName`, `-SSHTransport`), git, git-lfs or gh with an ssh URL
+  (`git@host:path`, `ssh://`, `git+ssh://`) or core.sshCommand, `gh config set git_protocol ssh`, `gh auth --git-protocol
+  ssh`, `gh ssh-key`, any other tool with an `ssh://` URL, and a command that sets or clears GIT_SSH, GIT_SSH_COMMAND,
+  GIT_SSH_VARIANT or SSH_AUTH_SOCK. Shell payloads (`bash -c`, `powershell -Command`, `cmd /c`) are judged two deep.
+  Commit messages and PR bodies are not judged (`withoutTextArgs`), nor a search or an `echo` that only names ssh.
+- **The worker's git never falls back to ssh** (`workerSshGitEnv`): command-scope config (GIT_CONFIG_COUNT, appended
+  after the gh shim's credential entries) rewrites GitHub's ssh spellings (`git@github.com:`, `ssh://git@github.com/`,
+  `git+ssh://git@github.com/`, `ssh://github.com/`) to `https://github.com/`; GIT_SSH_COMMAND is a command that prints
+  the route and fails before any ssh runs (GIT_SSH_VARIANT `ssh`); GIT_SSH and SSH_AUTH_SOCK are removed. This covers
+  git started by scripts and tests too, which the guard does not see.
+
+The refusal names the route: a step on another machine goes up to the orchestrator for the ops worker (in the report, or
+`hand_up_requests`), or through the portal's scoped operations (`request_pair`, `timed_run`, `publish_attachment` and
+`fetch_attachment`, the ops tools); git uses an https remote (`git remote set-url origin
+https://github.com/<owner>/<repo>.git`), which the gh shim's credential pushes.
+
+**The ops worker keeps its ssh.** It runs on the portal host through `opsOptions` (`server/agents.ts`) with its own
+`opsGuard`, not `buildOptions`, so neither part reaches it; its ssh targets stay checked by `noSshTargetProblem`.
+Orchestrators and the dispatcher run there too and are not workers.
+
+Known limits: a program named through a variable (`$SSH host`) is not followed by the guard, though git's ssh still
+refuses; a program a worker builds itself that opens ssh is not caught by the guard; the read log (above) shows it.
+
 ## Owner secrets: gh login, ~/.ssh, browsers, the Keychain (w5548, w5553, w5560)
 
 Before this, a fenced Mac worker read everything in the owner's home outside the root: measured on m5 (2026-11-25), a

@@ -17,7 +17,7 @@ import { cloneRepo, credentialId, daemonJson, mergePath, planUpdate, plistPathOf
 import { slotsPointer } from '../machine/unitySlots.ts';
 import { tmpDir } from '../server/testTmp.ts';
 import { adminFromProbe, authorizeIn, authorizedKeysFile, fetchPortalKey, inAdministrators, keyBlob, parseKeyscan, registerSsh, revokeIn, tailnetNameOf, withAuthorizedKey, withoutAuthorizedKey } from './worker/portalSsh.ts';
-import { applyDaemonTmpdirSetting, daemonTmpdirFlag, applyToolsDiskLock, toolsDiskLockFlag, applyWinCiFirst, winCiFirstFlag, applyRunnerPriority, runnerPriorityFlag, applyHostRestage, hostRestageFlag, applyRunnerEnvHeal, runnerEnvHealFlag, applyLongRuns, longRunsFlag, applyLiveRunGuard, liveRunGuardFlag, applyReadLog, applySlotFence, applySlotClaudeHome, applyHelperHeal, helperHealFlag, readLogFlag, slotFenceFlag, slotClaudeHomeFlag, applyEditorGitPackages, editorGitPackagesFlag, applyEditorTmpdir, applyMediumAgentFolders, applyPathFence, applyStoreLock, applyUpdateLock, applySharedLock, applyTranscriptLock, applyWorkerCaps, applyWorkerFence, dropStaleSlotsNote, cloneEnv, keepRepoAuth, repoIsPrivate, rootState, devDriveFailure, editorTmpdirFlag, exec, main, manifestFor, mediumAgentFoldersFlag, pathFenceFlag, runElevatedSteps, storeLockFlag, updateLockFlag, sharedLockFlag, transcriptLockFlag, workerCapsFlag, workerFenceFlag, workerFenceLine } from './worker/worker.ts';
+import { applyDaemonTmpdirSetting, daemonTmpdirFlag, applyToolsDiskLock, toolsDiskLockFlag, applyWinCiFirst, winCiFirstFlag, applyRunnerPriority, runnerPriorityFlag, applyHostRestage, hostRestageFlag, applyRunnerEnvHeal, runnerEnvHealFlag, applyWorkerSsh, workerSshFlag, applyLongRuns, longRunsFlag, applyLiveRunGuard, liveRunGuardFlag, applyReadLog, applySlotFence, applySlotClaudeHome, applyHelperHeal, helperHealFlag, readLogFlag, slotFenceFlag, slotClaudeHomeFlag, applyEditorGitPackages, editorGitPackagesFlag, applyEditorTmpdir, applyMediumAgentFolders, applyPathFence, applyStoreLock, applyUpdateLock, applySharedLock, applyTranscriptLock, applyWorkerCaps, applyWorkerFence, dropStaleSlotsNote, cloneEnv, keepRepoAuth, repoIsPrivate, rootState, devDriveFailure, editorTmpdirFlag, exec, main, manifestFor, mediumAgentFoldersFlag, pathFenceFlag, runElevatedSteps, storeLockFlag, updateLockFlag, sharedLockFlag, transcriptLockFlag, workerCapsFlag, workerFenceFlag, workerFenceLine } from './worker/worker.ts';
 
 const TOKEN = `ffm_lothdesktop_${'A'.repeat(43)}`;
 const OPTS = { root: 'D:\\work\\ffw', portalUrl: 'https://portal.example', maxSandboxes: 3, maxAgentsPerSandbox: 2, maxUnity: 2 };
@@ -1254,6 +1254,23 @@ test('w7013: worker update --runner-env-heal writes runnerEnvHeal to daemon.json
   const cfg = { a: 1 };
   assert.equal(applyRunnerEnvHeal(cfg, undefined), cfg, 'unset: the very config');
   assert.deepEqual(applyRunnerEnvHeal(cfg, 'enforce'), { a: 1, runnerEnvHeal: 'enforce' });
+
+test('w7344: worker update --worker-ssh writes workerSsh to daemon.json on every OS; unset carries it; anything but off or refuse is refused', () => {
+  const root = path.join(os.tmpdir(), `ffw-update-wssh-${process.pid}`);
+  const l = layoutOf(root);
+  const written = (config: Record<string, unknown>, f: { workerSsh?: 'off' | 'refuse' }, platform: NodeJS.Platform = 'win32') => daemonJson(planUpdate(root, BEAST_ROOT, config, BEAST_TOKEN, f, platform), l, 'beast', undefined);
+  assert.equal('workerSsh' in written(BEAST_CONFIG, {}), false, 'no key unless asked');
+  for (const p of ['win32', 'linux', 'darwin'] as const) for (const m of ['off', 'refuse'] as const) assert.equal(written(BEAST_CONFIG, { workerSsh: m }, p).workerSsh, m, `${p} ${m}`);
+  const had = { ...BEAST_CONFIG, workerSsh: 'refuse' };
+  assert.equal(written(had, {}).workerSsh, 'refuse', 'unset carries it');
+  assert.equal(written(had, { workerSsh: 'off' }).workerSsh, 'off', 'the way back replaces it');
+  const cfg = { a: 1 };
+  assert.equal(applyWorkerSsh(cfg, undefined), cfg, 'unset: the very config');
+  assert.deepEqual(applyWorkerSsh(cfg, 'refuse'), { a: 1, workerSsh: 'refuse' });
+  assert.equal(workerSshFlag(undefined), undefined);
+  for (const m of ['off', 'refuse']) assert.equal(workerSshFlag(m), m);
+  for (const bad of ['on', 'REFUSE', '']) assert.throws(() => workerSshFlag(bad), /--worker-ssh is off or refuse/);
+});
   assert.equal(runnerEnvHealFlag(undefined), undefined);
   for (const m of ['off', 'warn', 'enforce']) assert.equal(runnerEnvHealFlag(m), m);
   for (const bad of ['on', 'ENFORCE', '']) assert.throws(() => runnerEnvHealFlag(bad), /--runner-env-heal is off, warn or enforce/);

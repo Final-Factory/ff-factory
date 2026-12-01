@@ -657,8 +657,8 @@ ignored to the default at startup (measured on CI, node 24, review w7333), so de
 instead. A kill that no process sees (TerminateProcess on Windows, SIGKILL) still leaves the file, and the next take
 breaks it as stale, as here. Whether LothDesktop's updater crashed on its next write
 (which the `exit` release now covers) or was ended by Windows with its ssh session (which it cannot) is not known: it
-printed nothing in its last 13 minutes, and either way the stale-lock break is what cleared it. Run a
-hand or ops update over ssh in the foreground of one call, or detached from the session (a scheduled task, `setsid`), never
+printed nothing in its last 13 minutes, and either way the stale-lock break is what cleared it. A person or the ops worker runs a
+hand or ops update over ssh (a worker never does: its ssh is refused, w7344, and it hands the update up) in the foreground of one call, or detached from the session (a scheduled task, `setsid`), never
 as a background job of a turn that can end: ending the client ends the update partway.
 
 **The portal's ssh deploy takes the same lock** (w7143). `server/machineDeploy.ts deploy` (add a machine, or redeploy one,
