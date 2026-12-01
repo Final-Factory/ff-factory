@@ -874,9 +874,14 @@ reviewers, standing agents, and the subagents and forks inside them; `server/lau
   - a login shell started inside a command (`bash -l -c`, a `#!/bin/bash -l` script, `zsh -l` on macOS), whose profile
     puts `/usr/bin` first again (measured in Git Bash; on Debian `/etc/profile` sets PATH outright), and `command -p
     ssh`, which uses the system's default PATH (measured in Git Bash);
-  - git started from PowerShell or cmd (`Git\cmd\git.exe`), whose launcher puts Git's `/usr/bin` ahead of the barrier
-    for git's children (w7375's review, measured on BEAST): while GIT_SSH_COMMAND is set git's ssh still refuses, but a
-    script that clears it gets Git's `/usr/bin/ssh`.
+  - Git's own launchers named by full path (`<Git>\bin\bash.exe`, `bin\sh.exe`), which put `/usr/bin` first (w7381's
+    review, measured on BEAST); the `bash` a worker's PATH finds is `usr\bin\bash.exe`, which is refused;
+  - `ssh-keygen`, `ssh-add` and `ssh-keyscan` by name, which have no stub (the guard refuses them by text); none of them
+    logs in to another machine.
+
+  Git started from PowerShell or cmd (`Git\cmd\git.exe`, whose launcher puts Git's `/usr/bin` first for git's
+  children) is not a gap: with GIT_SSH_COMMAND removed, git finds the refusing `ssh.exe` first (w7381's review on BEAST,
+  and measured on LothDesktop: `git ls-remote ssh://…` from both shells printed the refusal).
 
   What covers them: the guard rule, where the command it reads shows the ssh word (an `ssh.exe` at any path is a client
   word), and GIT_SSH_COMMAND for git while it stays set; nothing covers them hidden from the guard (built in a variable,
