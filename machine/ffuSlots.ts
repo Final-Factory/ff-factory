@@ -275,6 +275,19 @@ export function pinnedRustLines(rust: FfuSlotDeps['rust'], wt: string, say: (s: 
     say(`ffu-slot: WARNING: RUSTUP_HOME is ${fwd(rust.before)} again here, the computer's rustup's own, outside the worker root (w7393, warn-only)
 `);
     lines.push(`export RUSTUP_HOME=${q(rust.before)}`);
+    // w7464 (r413 P3-3): worker isolation also put the pinned rustup (`<pinned home>/../bin`) ahead of the person's
+    // ~/.cargo/bin, so that home was run by the pinned rustup, not its own: BEAST's own is 1.29.2, the pinned 1.29.3
+    // (measured, w7466), and a newer rustup may rewrite an older one's settings.toml. Take it off PATH too, but only when
+    // a rustup of the computer's own is still found after (LothDesktop has none: then the pinned one stays, and says so).
+    const rustupBin = path.join(path.dirname(pinnedHome), 'bin');
+    if (fs.existsSync(path.join(rustupBin, process.platform === 'win32' ? 'rustup.exe' : 'rustup'))) {
+      say(`ffu-slot: WARNING: the pinned rustup (${fwd(rustupBin)}) is taken off PATH here too, so that home is run by the computer's own rustup (w7464, warn-only)
+`);
+      lines.push(
+        `_ffo=$PATH; _ffb=${q(rustupBin)}; ${OFF_PATH}; ` +
+          `if ! command -v rustup > /dev/null 2>&1; then export PATH="$_ffo"; echo "ffu-slot: the computer has no rustup of its own on PATH, so the pinned rustup stays (w7464)" >&2; fi; unset _ffo`,
+      );
+    }
   } else if (rust.home && path.resolve(rust.home).toLowerCase() === path.resolve(pinnedHome).toLowerCase()) {
     say(`ffu-slot: RUSTUP_HOME is unset here, so the computer's rustup keeps ${channel} under your own home (w7393)
 `);
