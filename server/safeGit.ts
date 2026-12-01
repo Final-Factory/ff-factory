@@ -564,8 +564,12 @@ const NETWORK = new Set(['fetch', 'pull', 'push', 'clone', 'ls-remote', 'remote'
  */
 export const isLfsUrl = (key: string) => /^(remote\..+\.(lfsurl|lfspushurl)|lfs\.(url|pushurl)|remote\.(lfsdefault|lfspushdefault))$/.test(key);
 
-/** 'warn': log a call with a repository-set git-lfs endpoint (repoLfs) and make it; 'enforce': refuse it (w6100, lockout rule). */
-export const REPO_LFS_URL: 'warn' | 'enforce' = 'warn';
+/**
+ * 'warn': log a call with a repository-set git-lfs endpoint (repoLfs) and make it; 'enforce': refuse it (w6100, lockout rule).
+ * Enforced by w7311: since the warn-only deploy, every warn in BEAST's daemon logs came from probe repositories a review
+ * planted on purpose, none from a legitimate checkout, and the portal's journal had none.
+ */
+export const REPO_LFS_URL: 'warn' | 'enforce' = 'enforce';
 
 /**
  * The scan rows' scope for keys read from a checkout's `.lfsconfig` (w7262's review, finding 2): git-lfs reads that file from
@@ -652,7 +656,11 @@ export function lfsSkipSmudge(args: string[], rows: { scope: string; key: string
   if (NETWORK.has(verb)) return false;
   const r = repoLfs(rows);
   if (!r) return false;
-  if (mode === 'enforce') return true;
+  if (mode === 'enforce') {
+    // Said where a smudge was skipped, so whoever sees pointer files learns which key to remove.
+    if (mayRunLfs(args)) console.warn(`safeGit (w6100): skipped the LFS download of git ${verb}: ${lfsWhy(r)}`);
+    return true;
+  }
   if (mayRunLfs(args)) console.warn(`safeGit (w6100, warn-only): would skip the LFS download of git ${verb}: ${lfsWhy(r)}`);
   return false;
 }

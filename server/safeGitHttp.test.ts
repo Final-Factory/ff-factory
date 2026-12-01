@@ -32,18 +32,19 @@ test('w6100: a repository-set git-lfs URL gets no neutral value: a user or syste
   assert.deepEqual(scannedOverrides(scan), [['lfs.url', 'https://github.com/o/r.git/info/lfs']], "the user's lfs.url back; the rest left alone (http.proxy is w6998's refusal)");
 });
 
-test('w6100: warn-only for now: a network call with a repository-set git-lfs URL is logged and made', (t) => {
-  assert.equal(REPO_LFS_URL, 'warn', 'enforcing is its own PR (lockout rule)');
+test('w6100 (enforced by w7311): a network call with a repository-set git-lfs URL is refused, naming the key to remove', (t) => {
+  assert.equal(REPO_LFS_URL, 'enforce', 'w7311: no warn from a legitimate checkout in the logs since the warn-only deploy');
   const warned: string[] = [];
   t.mock.method(console, 'warn', (m: string) => warned.push(m));
   for (const key of ['lfs.url', 'lfs.pushurl', 'remote.origin.lfsurl', 'remote.origin.lfspushurl']) {
-    warned.length = 0;
-    assert.equal(refusal(['-C', 'x', 'fetch', 'origin'], rows([['local', `${key}\nSECRETVALUE`]])), undefined, key);
-    assert.equal(warned.length, 1, key);
-    assert.match(warned[0], new RegExp(`^safeGit \\(w6100, warn-only\\): would refuse git fetch: the repository's own config sets ${key.replace(/[.]/g, '\\.')}`));
-    assert.doesNotMatch(warned[0], /SECRETVALUE/, 'the value is never logged');
+    const why = refusal(['-C', 'x', 'fetch', 'origin'], rows([['local', `${key}\nSECRETVALUE`]])) ?? '';
+    assert.ok(why.startsWith(`refused by FF Factory (w6100): the repository's own config sets ${key},`), `${key}: ${why}`);
+    assert.ok(why.includes(`\`git config --local --unset-all ${key}\``), `${key}: the recovery names the key: ${why}`);
+    assert.ok(!why.includes('SECRETVALUE'), 'the value is never shown');
   }
-  warned.length = 0;
+  const lfsconfig = refusal(['fetch'], parseScan(lfsConfigRows(0, 'lfs.url\nhttp://127.0.0.1:1/x\0'))) ?? '';
+  assert.ok(lfsconfig.startsWith("refused by FF Factory (w6100): the repository's .lfsconfig sets lfs.url,"), lfsconfig);
+  assert.ok(lfsconfig.includes('remove it from .lfsconfig (and `git rm --cached .lfsconfig` if it is committed)'), lfsconfig);
   assert.equal(refusal(['status'], rows([['local', 'lfs.url\n/x']])), undefined);
   assert.equal(refusal(['fetch'], rows([['global', 'lfs.url\n/u'], ['local', 'lfs.url\n/x']])), undefined);
   assert.equal(warned.length, 0, 'no remote, or the user sets the key too: nothing to log');
@@ -93,7 +94,7 @@ async function lfsEndpoint() {
 
 const hasLfs = hasGit && spawnSync('git', ['lfs', 'version']).status === 0;
 
-test("w7262's review: a fenced checkout's smudge with a repository-set lfs.url or .lfsconfig is logged", { skip: !hasLfs }, async (t) => {
+test("w7262's review, enforced by w7311: a fenced checkout with a repository-set lfs.url or .lfsconfig downloads nothing and says which key", { skip: !hasLfs }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'safegitlfs-'));
   const ep = await lfsEndpoint();
   const warned: string[] = [];
@@ -118,8 +119,14 @@ test("w7262's review: a fenced checkout's smudge with a repository-set lfs.url o
       fs.rmSync(path.join(work, 'f.bin'), { force: true });
       ep.hits.length = 0;
       warned.length = 0;
+      // Control: plain git's smudge reaches the planted endpoint (async: the endpoint answers from this process).
+      await new Promise((done) => execFile('git', ['-C', work, 'checkout', '--', 'f.bin'], { env, timeout: 60_000 }, done));
+      assert.match(ep.hits.join('\n'), /POST \/x\/info\/lfs\/objects\/batch/, `${what}: control: plain git's smudge reached the endpoint`);
+      fs.rmSync(path.join(work, 'f.bin'), { force: true });
+      ep.hits.length = 0;
       await run('git', ['-C', work, 'checkout', '--', 'f.bin'], { env, timeoutMs: 60_000 });
-      assert.match(ep.hits.join('\n'), /POST \/x\/info\/lfs\/objects\/batch/, `${what}: the smudge reached the endpoint (warn-only still makes the call)`);
+      assert.deepEqual(ep.hits, [], `${what}: the fenced checkout asked the endpoint nothing`);
+      assert.ok(fs.readFileSync(path.join(work, 'f.bin'), 'utf8').startsWith('version https://git-lfs'), `${what}: the file is left as its pointer`);
       assert.equal(warned.filter((w) => says.test(w)).length, 1, `${what}: logged once: ${warned.join(' | ')}`);
       unplant();
     };
@@ -127,14 +134,14 @@ test("w7262's review: a fenced checkout's smudge with a repository-set lfs.url o
       'local lfs.url',
       () => git(work, 'config', 'lfs.url', ep.url),
       () => git(work, 'config', '--unset', 'lfs.url'),
-      /would skip the LFS download of git checkout: the repository's own config sets lfs\.url/,
+      /skipped the LFS download of git checkout: the repository's own config sets lfs\.url/,
     );
     const lfsconfig = path.join(work, '.lfsconfig');
     await leg(
       '.lfsconfig in the worktree',
       () => fs.writeFileSync(lfsconfig, `[lfs]\n\turl = ${ep.url}\n`),
       () => fs.rmSync(lfsconfig),
-      /would skip the LFS download of git checkout: the repository's \.lfsconfig sets lfs\.url/,
+      /skipped the LFS download of git checkout: the repository's \.lfsconfig sets lfs\.url/,
     );
     await leg(
       '.lfsconfig only in the index',
