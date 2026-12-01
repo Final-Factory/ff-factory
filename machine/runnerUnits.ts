@@ -382,7 +382,7 @@ export class RunnerUnits {
       return false;
     }
     if (this.d.held?.()) {
-      said(`${u.unit}/held`, `a load-gate hold has this machine's runners: not restarted for its ci-park hook while it lasts`);
+      said(`${u.unit}/hook-held`, `a load-gate hold has this machine's runners: not restarted for its ci-park hook while it lasts`);
       return false;
     }
     const key = healKey([['ACTIONS_RUNNER_HOOK_JOB_STARTED', env.value]], seen);
