@@ -6,7 +6,7 @@ import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { LFSCONFIG_SCOPE, REPO_LFS_URL, gitFence, gitFenceSync, gitOffThread, lfsConfigArgs, lfsConfigEnv, lfsConfigRows, lfsConfigSync, lfsSkipSmudge, parseScan, refusal, repoLfs, scannedOverrides, shownKey } from './safeGit.ts';
+import { LFSCONFIG_SCOPE, REPO_LFS_URL, gitFence, gitFenceSync, gitOffThread, lfsConfigArgs, lfsConfigEnv, lfsConfigRows, lfsConfigSync, lfsConfigIndex, lfsSkipSmudge, parseScan, refusal, repoLfs, scannedOverrides, shownKey } from './safeGit.ts';
 import { run } from './proc.ts';
 
 // w6100 (w6091's review of #1367, follow-up B): a repository's own config can send the daemon's https calls through a proxy
@@ -343,6 +343,47 @@ test("w7311 (w7280's review, P3b): the worktree whose .lfsconfig is read is git'
     assert.ok(found(lfsConfigSync(checkout, elsewhere, runner(elsewhere, env))), 'GIT_DIR and GIT_WORK_TREE');
     // Outside any repository: nothing read, nothing logged.
     assert.equal(lfsConfigSync(checkout, elsewhere, runner(elsewhere, { ...process.env, GIT_CEILING_DIRECTORIES: root })), '');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("w7319's review: a conflicted .lfsconfig in the index is no index copy: HEAD's is read, as git-lfs reads it", { skip: !hasGit }, (t) => {
+  t.mock.method(console, 'warn', () => {});
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'safegitlfsconflict-'));
+  try {
+    const git = (cwd: string, ...a: string[]) => spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@users.noreply.github.com', ...a], { cwd, encoding: 'utf8' });
+    const ok = (cwd: string, ...a: string[]) => {
+      const r = git(cwd, ...a);
+      assert.equal(r.status, 0, `git ${a.join(' ')}: ${r.stderr}`);
+    };
+    const work = path.join(root, 'work');
+    const lfsconfig = path.join(work, '.lfsconfig');
+    ok(root, 'init', '-q', '-b', 'main', work);
+    fs.writeFileSync(lfsconfig, '[lfs]\n\tbatch = true\n');
+    ok(work, 'add', '.');
+    ok(work, 'commit', '-qm', 'base: no endpoint');
+    ok(work, 'checkout', '-qb', 'side');
+    fs.writeFileSync(lfsconfig, '[lfs]\n\tconcurrenttransfers = 2\n');
+    ok(work, 'commit', '-qam', 'side: no endpoint');
+    ok(work, 'checkout', '-q', 'main');
+    fs.writeFileSync(lfsconfig, '[lfs]\n\turl = http://127.0.0.1:1/x\n');
+    ok(work, 'commit', '-qam', 'main: an endpoint');
+    assert.notEqual(git(work, 'merge', '-q', 'side').status, 0, 'the merge conflicts on .lfsconfig');
+    fs.rmSync(lfsconfig);
+    const index = lfsConfigIndex(git(work, 'ls-files', '-s', '--', '.lfsconfig').stdout);
+    assert.equal(index.merged, undefined, 'no stage 0');
+    assert.equal(index.conflicted.length, 3, 'stages 1, 2 and 3');
+    const runner = (a: string[]) => {
+      const r = spawnSync('git', a, { cwd: work, env: lfsConfigEnv(process.env), encoding: 'utf8' });
+      return { exit: r.status, out: r.stdout };
+    };
+    const rows = lfsConfigSync(['checkout', '--', 'f.bin'], work, runner);
+    assert.equal(repoLfs(parseScan(rows))?.key, 'lfs.url', `HEAD's endpoint is read: ${rows}`);
+    // Resolved to the merge base's copy (stage 0): that copy alone is git-lfs's, and the fence reads it alone.
+    ok(work, 'checkout', 'HEAD~1', '--', '.lfsconfig');
+    fs.rmSync(lfsconfig);
+    assert.equal(repoLfs(parseScan(lfsConfigSync(['checkout', '--', 'f.bin'], work, runner))), undefined, 'a merged index copy wins over HEAD');
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
