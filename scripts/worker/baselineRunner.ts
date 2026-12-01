@@ -9,8 +9,10 @@
  * it in /Library/Application Support/FFFactoryBaseline). It runs at boot and every hour, reads main's commit, that commit's
  * deploy/baseline-runner.conf and its code, and takes nothing from a worker: no argument, no file a worker can write.
  *
- * WARN ONLY: it records what it WOULD run as SYSTEM or root (its `status` file, world-readable), and the update says it would
- * then have skipped the administrator prompt. Turning on enforce is a separate change and needs lothsahn's go.
+ * WARN: it records what it WOULD run as SYSTEM or root (its `status` file, world-readable), and the update says it would
+ * then have skipped the administrator prompt. ENFORCE (w7327, Windows only): the runner also runs the fetched commit's own
+ * baselineEnforce.ts as SYSTEM (the read log task's refresh and the runner's own, nothing else), and `status` says what it
+ * made. Linux and macOS stay warn until review w7275 N1 is settled. Turning enforce on for a machine is a PR of its own.
  *
  * Elevated, this module is in ELEVATED_CODE (elevatedRoute.ts): it imports node's own modules and readLogTask.ts only.
  */
@@ -32,6 +34,18 @@ export const MAC_BASELINE_PLIST = `/Library/LaunchDaemons/${MAC_BASELINE_LABEL}.
 export const RUNNER_PS1_SRC = path.join(import.meta.dirname, 'baselineRunner.ps1');
 export const RUNNER_SH_SRC = path.join(import.meta.dirname, 'baselineRunner.sh');
 export const BASELINE_STEP_SRC = path.join(import.meta.dirname, 'baselineStep.sh');
+
+/**
+ * w7327: the lines of server/agentNodePin.ts's AGENT_NODE the Windows runner reads (version, the zip's name and SHA-256, and
+ * node.exe's SHA-256), each once, anchored to its own line. baselineRunner.ps1 holds the same expressions ($PinRe); a test
+ * runs these over the real file and checks the .ps1 carries each, so the two cannot drift.
+ */
+export const NODE_PIN_RE = {
+  version: /^\s*version:\s*'(v[0-9]+\.[0-9]+\.[0-9]+)',\s*$/m,
+  zip: /^\s*zip:\s*'(node-v[0-9]+\.[0-9]+\.[0-9]+-win-x64\.zip)',\s*$/m,
+  sha256: /^\s*sha256:\s*'([0-9a-f]{64})',\s*$/m,
+  exeSha256: /^\s*exeSha256:\s*'([0-9a-f]{64})',\s*$/m,
+} as const;
 
 /** A machine name the runner takes (runner.conf `machine=`, deploy/baseline-runner.conf `machine <name> <mode>`). */
 export const MACHINE_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
@@ -255,7 +269,8 @@ export function baselineRunnerState(platform: NodeJS.Platform, dir: string | und
   return platform === 'win32' || unit!.includes(runner) ? 'current' : 'stale';
 }
 
-export type BaselineStatus = { at: string; os: string; machine: string; sha: string; local: string; repo: string; effective: string; result: string; would: string };
+/** w7327: `enforce` (ok, nothing-needed or failed: <why>), `made`, `skipped`, `failed` and `node` come from the Windows runner under enforce; empty otherwise. */
+export type BaselineStatus = { at: string; os: string; machine: string; sha: string; local: string; repo: string; effective: string; result: string; would: string; enforce: string; made: string; skipped: string; failed: string; node: string };
 
 /** The runner's last `status` (key=value lines), or undefined when there is none or it is not one. */
 export function parseBaselineStatus(text: string | undefined): BaselineStatus | undefined {
@@ -266,7 +281,7 @@ export function parseBaselineStatus(text: string | undefined): BaselineStatus | 
     if (i > 0) o[l.slice(0, i)] = l.slice(i + 1);
   }
   if (!o.at || o.effective === undefined || o.result === undefined) return undefined;
-  return { at: o.at, os: o.os ?? '', machine: o.machine ?? '', sha: o.sha ?? '', local: o.local ?? '', repo: o.repo ?? '', effective: o.effective, result: o.result, would: o.would ?? '' };
+  return { at: o.at, os: o.os ?? '', machine: o.machine ?? '', sha: o.sha ?? '', local: o.local ?? '', repo: o.repo ?? '', effective: o.effective, result: o.result, would: o.would ?? '', enforce: o.enforce ?? '', made: o.made ?? '', skipped: o.skipped ?? '', failed: o.failed ?? '', node: o.node ?? '' };
 }
 
 export function readBaselineStatus(dir: string | undefined, read: (p: string) => string | undefined = readOrUndefined): BaselineStatus | undefined {
@@ -275,15 +290,20 @@ export function readBaselineStatus(dir: string | undefined, read: (p: string) =>
 }
 
 /**
- * The update's line (w7248, warn only): where the runner is and what it last did, and, when this run takes an administrator
- * step (`asks`, its words), that with enforce on the runner would make it itself as SYSTEM or root, with no prompt.
+ * The update's line (w7248): where the runner is and what it last did, and, when this run takes an administrator step
+ * (`asks`, its words), that with enforce on the runner would make it itself as SYSTEM or root, with no prompt. Where the
+ * runner has enforced (w7327; Windows: `enforce` in its status) it says what it last made instead, and that the steps it
+ * does not make still ask.
  */
 export function baselineLine(state: 'current' | 'stale' | 'missing', st: BaselineStatus | undefined, asks: string | undefined, platform: NodeJS.Platform = process.platform): string {
   const who = platform === 'win32' ? 'SYSTEM' : 'root';
-  const head = 'Baseline runner (w7248, warn only)';
+  const enforced = !!st?.enforce && st.effective === 'enforce';
+  const head = enforced ? 'Baseline runner (w7327, enforce)' : 'Baseline runner (w7248, warn only)';
   if (state === 'missing') return `${head}: not installed here; the next install or administrator step puts it in.${asks ? ` Until it is in, ${asks} needs the administrator step.` : ''}`;
   const last = st ? `last ran ${st.at}, ff-factory ${st.sha ? st.sha.slice(0, 12) : '(none read)'}, mode ${st.effective} (this machine ${st.local}, main ${st.repo || '?'}): ${st.result}` : 'has not run yet';
   const would = st && st.would && (st.effective === 'warn' || st.effective === 'enforce');
+  const did = enforced ? ` Enforce: ${st!.enforce}${st!.made ? `, made ${st!.made}` : ''}${st!.skipped ? `, skipped ${st!.skipped}` : ''}.` : '';
+  if (enforced) return `${head}: ${state === 'stale' ? 'an older runner, ' : ''}${last}.${did}${asks ? ` Enforce makes only the read log's helper and the runner itself as ${who}; every other administrator step this update takes (${asks}) still asks.` : ''}`;
   const skip = asks ? (would ? ` With enforce on, it would make ${asks} itself as ${who}, so this update would need no administrator prompt for them.` : ` It would not run ${asks} yet (mode ${st?.effective ?? 'unknown'}).`) : '';
   return `${head}: ${state === 'stale' ? 'an older runner, ' : ''}${last}.${skip}`;
 }

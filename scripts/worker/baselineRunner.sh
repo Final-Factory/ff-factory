@@ -11,8 +11,8 @@
 #
 # Modes: off, warn, enforce. The mode it acts on is the lower of runner.conf's (the cap set at this machine) and the repo's.
 # WARN ONLY (w7248): in warn it fetches and checks the code and writes what it WOULD run as root, nothing more; enforce is
-# not built yet and acts as warn, and says so. Recovery with nobody at the machine: a commit to main that sets the machine,
-# or the default, to off or warn; the next hourly run reads it.
+# built for Windows only (w7327); here it acts as warn and says so, until review w7275 N1 is settled. Recovery with nobody at
+# the machine: a commit to main that sets the machine, or the default, to off or warn; the next hourly run reads it.
 #
 # Its arguments come only from the root-owned unit or plist: --run, and for tests --dir <folder> and --test-base <url>.
 set -eu
@@ -229,7 +229,7 @@ done
 
 WOULD="the administrator steps of ff-factory $SHA ($CODE) as $WHO, with no administrator prompt"
 if [ "$EFF" = enforce ]; then
-  RESULT="enforce is not built yet (w7248): acted as warn; would run $WOULD"
+  RESULT="enforce is not on for Linux and macOS until review w7275 N1 is settled (docs/worker-install.md): acted as warn; would run $WOULD"
 else
   RESULT="warn only: would run $WOULD"
 fi
