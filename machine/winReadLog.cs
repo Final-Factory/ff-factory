@@ -12,9 +12,13 @@
 // "--selftest" instead of a session name runs the pid rules against a made-up process table. EOF (the
 // daemon is gone) stops the session and ends the helper.
 // stdout, one JSON object a line: {"event":"ready"}, {"event":"error","why":"..."} (then it exits 1),
-// {"event":"read","root":R,"rootAt":MS,"pid":P,"image":"C:\\...\\x.exe","path":"C:\\..."} (each root, program and path once an hour, at most
-// MAX_PER_MINUTE a minute), {"event":"root-refused","root":"R","why":"..."} (once an hour) and each minute {"event":"stat","fileEvents":N,"procEvents":N,"tracked":N,"reported":N,"dropped":N,
-// "overflow":N,"lost":N} (overflow: events dropped because one gone or pending process already held MAX_WAITING waiting).
+// {"event":"read","root":R,"rootAt":MS,"session":"S","pid":P,"image":"C:\\...\\x.exe","path":"C:\\..."} (each root, program and path once an
+// hour, at most MAX_PER_MINUTE a minute; "session" only for a worker's orphan, root 0, whose environment names it, w7351), each minute
+// {"event":"over","root":R,"rootAt":MS,"session":"S","image":"...","dir":"C:\\...","n":N,"sample":"C:\\..."} for the reads past that cap, one
+// line per root, program and folder (at most OVER_KEYS a minute, w7351), {"event":"root-refused","root":"R","why":"..."} (once an hour) and
+// each minute {"event":"stat","fileEvents":N,"procEvents":N,"tracked":N,"reported":N,"counted":N,"dropped":N,"overflow":N,"lost":N}
+// (counted: reads in the minute's over lines; dropped: reads past OVER_KEYS folders; overflow: events dropped because one gone or
+// pending process already held MAX_WAITING waiting).
 //
 // Starting a session needs an elevated Administrators token or Performance Log Users, never a Low worker. Enabling the kernel
 // providers also passes each provider's own access list, which the daemon's unelevated token (its logon task runs at
@@ -119,6 +123,8 @@ static class FfReadLog
         // its parent's verdict confirms it (they run, if its own) or drops it (and they never run)
         public bool Pending;
         public bool Swept;   // the minute check found it gone once already
+        // w7351: a worker's orphan's FF_SESSION_ID (and its descendants'), so its reads name their session though no host does
+        public string Session;
     }
 
     // an event that waits: Run once it is found to be its process's own, Drop (may be null) once it is found not to be
@@ -145,8 +151,14 @@ static class FfReadLog
     // which as the daemon's account sees only what that account may open anyway)
     static string OwnerSid;
     static List<KeyValuePair<string, string>> devices = new List<KeyValuePair<string, string>>();
-    static long fileEvents, procEvents, reported, dropped, overflow;
+    static long fileEvents, procEvents, reported, counted, dropped, overflow;
     static int thisMinute;
+    // w7351: reads past the minute's cap, counted by root, program and folder (one sample path each) and said at the minute,
+    // so a flood (BEAST: 57,976 in ten minutes) is in the log as counts rather than lost; past OVER_KEYS folders, only counted
+    sealed class Over { public uint Root; public long RootAt; public string Session, Image, Dir, Sample; public int N; }
+    static readonly Dictionary<string, Over> Overs = new Dictionary<string, Over>();
+    const int OVER_KEYS = 300;
+    static bool exiting; // w7351: its stdin ended, so the session it stops next is its own end, not trouble
     static RecordCallback keep; // the delegate ProcessTrace calls, kept from the collector
     static readonly IntPtr NameFileName = Marshal.StringToHGlobalUni("FileName");
     static readonly IntPtr NameProcessId = Marshal.StringToHGlobalUni("ProcessID");
@@ -159,6 +171,7 @@ static class FfReadLog
     static Func<uint, bool> IsLowFn = IsLow;
     static Func<uint, string> ImageOfFn = ImageOf;
     static Func<uint, string, bool> IsWorkersFn = IsWorkers;
+    static Func<uint, string> SessionOfFn = SessionOf;
     static Func<uint, string> OwnerOfFn = OwnerOf;
     static Func<List<KeyValuePair<uint, uint>>> SnapshotFn = Snapshot;
     static Func<long> LostFn = () => 0;
@@ -206,7 +219,7 @@ static class FfReadLog
         string which = "Microsoft-Windows-Kernel-Process";
         rc = EnableTraceEx2(session, ref kp, EVENT_CONTROL_CODE_ENABLE_PROVIDER, 4, 0x10, 0, 0, IntPtr.Zero);
         if (rc == 0) { which = "Microsoft-Windows-Kernel-File"; rc = EnableTraceEx2(session, ref kf, EVENT_CONTROL_CODE_ENABLE_PROVIDER, 4, 0x80, 0, 0, IntPtr.Zero); }
-        if (rc != 0) { ControlTraceW(session, null, props, EVENT_TRACE_CONTROL_STOP); Say("{\"event\":\"error\",\"why\":\"EnableTraceEx2 failed for " + which + ": " + (rc == 5 ? "access denied (5): the session started, but this provider's access list refuses the daemon's token (unelevated)" : rc == 4201 ? "4201, ERROR_WMI_INSTANCE_NOT_FOUND: the session was gone before its providers were enabled (stopped by name meanwhile, as an exiting helper's stop does)" : rc.ToString()) + "\"}"); return 1; }
+        if (rc != 0) { ControlTraceW(session, null, props, EVENT_TRACE_CONTROL_STOP); Say("{\"event\":\"error\",\"why\":\"EnableTraceEx2 failed for " + which + ": " + (rc == 5 ? "access denied (5): the session started, but this provider's access list refuses the daemon's token (unelevated)" : rc == 4201 ? "4201, ERROR_WMI_INSTANCE_NOT_FOUND: the session was gone before its providers were enabled (stopped by name meanwhile, as an exiting helper's stop does)" : rc == 1450 ? "1450, ERROR_NO_SYSTEM_RESOURCES: this provider is enabled in as many sessions as Windows allows one (8), by the elevated helper's other relays (one per daemon) or other tools" : rc.ToString()) + "\"}"); return 1; }
 
         // the session's lost events and buffers so far, for the minute's stat line
         IntPtr query = NewProperties(name);
@@ -225,7 +238,16 @@ static class FfReadLog
         Logfile lf = new Logfile { LoggerName = name, ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD, CurrentEvent = new byte[88], LogfileHeader = new byte[280], EventRecordCallback = keep };
         ulong trace = OpenTraceW(ref lf);
         if (trace == INVALID_TRACE) { int e = Marshal.GetLastWin32Error(); ControlTraceW(session, null, props, EVENT_TRACE_CONTROL_STOP); Say("{\"event\":\"error\",\"why\":\"OpenTrace failed: " + e + "\"}"); return 1; }
-        Thread collector = new Thread(() => ProcessTrace(new[] { trace }, 1, IntPtr.Zero, IntPtr.Zero)) { IsBackground = true };
+        // w7351: a session stopped under it (by name: before w7351 every child of the elevated helper had the one name, so an
+        // exiting child stopped the next one's session, and BEAST's helper ran a child with no session at all) ends the helper
+        // loudly, so its daemon tries again, rather than running on blind
+        Thread collector = new Thread(() =>
+        {
+            uint end = ProcessTrace(new[] { trace }, 1, IntPtr.Zero, IntPtr.Zero);
+            if (Volatile.Read(ref exiting)) return;
+            Say("{\"event\":\"error\",\"why\":\"its ETW session " + Esc(name) + " ended under it (ProcessTrace returned " + end + "): stopped by name from outside\"}");
+            Environment.Exit(1);
+        }) { IsBackground = true };
         collector.Start();
         Say("{\"event\":\"ready\"}");
 
@@ -237,8 +259,9 @@ static class FfReadLog
             // stop event ETW lost is gone within a minute, before its pid can be taken for a person's process for long
             DropStale();
             int tracked;
-            lock (Gate) { tracked = Tracked.Count; thisMinute = 0; }
-            Say("{\"event\":\"stat\",\"fileEvents\":" + Interlocked.Exchange(ref fileEvents, 0) + ",\"procEvents\":" + Interlocked.Exchange(ref procEvents, 0) + ",\"tracked\":" + tracked + ",\"reported\":" + Interlocked.Exchange(ref reported, 0) + ",\"dropped\":" + Interlocked.Exchange(ref dropped, 0) + ",\"overflow\":" + Interlocked.Exchange(ref overflow, 0) + ",\"lost\":" + (lost - lostBefore) + "}");
+            lock (Gate) tracked = Tracked.Count;
+            NewMinute();
+            Say("{\"event\":\"stat\",\"fileEvents\":" + Interlocked.Exchange(ref fileEvents, 0) + ",\"procEvents\":" + Interlocked.Exchange(ref procEvents, 0) + ",\"tracked\":" + tracked + ",\"reported\":" + Interlocked.Exchange(ref reported, 0) + ",\"counted\":" + Interlocked.Exchange(ref counted, 0) + ",\"dropped\":" + Interlocked.Exchange(ref dropped, 0) + ",\"overflow\":" + Interlocked.Exchange(ref overflow, 0) + ",\"lost\":" + (lost - lostBefore) + "}");
             lostBefore = lost;
         }, null, 60000, 60000);
         // what was reported is reported again an hour later, so a long run still shows its reads
@@ -246,6 +269,7 @@ static class FfReadLog
 
         string line;
         while ((line = Console.In.ReadLine()) != null) Command(line);
+        Volatile.Write(ref exiting, true);
         minute.Dispose();
         hourly.Dispose();
         ControlTraceW(session, null, props, EVENT_TRACE_CONTROL_STOP);
@@ -300,7 +324,7 @@ static class FfReadLog
 
     static string Why(uint rc)
     {
-        return rc == 5 ? "access denied (5): the daemon's token may not control trace sessions (neither elevated Administrators nor Performance Log Users)" : rc.ToString();
+        return rc == 5 ? "access denied (5): the daemon's token may not control trace sessions (neither elevated Administrators nor Performance Log Users)" : rc == 1450 ? "1450, ERROR_NO_SYSTEM_RESOURCES: Windows runs as many trace sessions as it allows already" : rc.ToString();
     }
 
     // EVENT_RECORD: EVENT_HEADER (80 bytes: ProcessId at 12, TimeStamp at 16, ProviderId at 24, EventDescriptor.Id at 40), then
@@ -415,7 +439,7 @@ static class FfReadLog
         lock (Gate) if (!Tracked.TryGetValue(parent, out p)) return;
         if (created == 0 || created < p.Start) return;
         if (!Owned(child, true)) return;
-        Entry c = new Entry { Root = p.Root, RootAt = p.RootAt, Start = created, Image = image, From = ts, Pending = true };
+        Entry c = new Entry { Root = p.Root, RootAt = p.RootAt, Session = p.Session, Start = created, Image = image, From = ts, Pending = true };
         // a start handled late does not replace a later holder of the child's pid
         lock (Gate) { Entry old; if (Tracked.TryGetValue(child, out old) && old.From > ts) return; Tracked[child] = c; }
         When(parent, p, ts, () => Confirm(child, c), () => Reject(child, c));
@@ -497,7 +521,6 @@ static class FfReadLog
                 if (norm == a || (norm.Length > a.Length && norm.StartsWith(a) && norm[a.Length] == '\\')) return;
             key = e.Root + "|" + e.Image + "|" + norm;
             if (Seen.Contains(key)) return;
-            if (thisMinute >= MAX_PER_MINUTE) { Interlocked.Increment(ref dropped); return; }
         }
         // checked to be its process's own before anything is said (w6728): at most a few hundred opens a minute get this far
         When(pid, e, ts, () =>
@@ -505,13 +528,13 @@ static class FfReadLog
             lock (Gate)
             {
                 if (Seen.Contains(key)) return;
-                if (thisMinute >= MAX_PER_MINUTE) { Interlocked.Increment(ref dropped); return; }
                 if (Seen.Count >= SEEN_CAP) Seen.Clear();
                 Seen.Add(key);
+                if (thisMinute >= MAX_PER_MINUTE) { CountOver(e, path); return; }
                 thisMinute++;
             }
             Interlocked.Increment(ref reported);
-            Say("{\"event\":\"read\",\"root\":" + e.Root + ",\"rootAt\":" + e.RootAt + ",\"pid\":" + pid + ",\"image\":\"" + Esc(e.Image) + "\",\"path\":\"" + Esc(path) + "\"}");
+            Say("{\"event\":\"read\",\"root\":" + e.Root + ",\"rootAt\":" + e.RootAt + SessionField(e.Session) + ",\"pid\":" + pid + ",\"image\":\"" + Esc(e.Image) + "\",\"path\":\"" + Esc(path) + "\"}");
         });
     }
 
@@ -629,7 +652,7 @@ static class FfReadLog
                     {
                         // checked again under the lock (w6734 B2), as each insert below
                         if (Tracked.ContainsKey(c) || StartOfFn(c) != cs) continue;
-                        Tracked[c] = new Entry { Root = pe.Root, RootAt = pe.RootAt, Start = cs, Image = image, From = NowFn() };
+                        Tracked[c] = new Entry { Root = pe.Root, RootAt = pe.RootAt, Session = pe.Session, Start = cs, Image = image, From = NowFn() };
                     }
                     q.Enqueue(c);
                 }
@@ -653,10 +676,12 @@ static class FfReadLog
                 if (StartOfFn(pid) == s1) lock (Gate) NotWorker[pid] = s1;
                 continue;
             }
+            // w7351: whose worker, when its environment says (a tool run from the work folder may show none)
+            string sess = SessionOfFn(pid);
             lock (Gate)
             {
                 if (Tracked.ContainsKey(pid) || StartOfFn(pid) != s1) continue;
-                Tracked[pid] = new Entry { Root = 0, Start = s1, Image = image, From = NowFn() };
+                Tracked[pid] = new Entry { Root = 0, Session = sess, Start = s1, Image = image, From = NowFn() };
             }
         }
     }
@@ -729,6 +754,7 @@ static class FfReadLog
         IsLowFn = p => low.Contains(p);
         ImageOfFn = p => "C:\\apps\\p" + p + ".exe";
         IsWorkersFn = (p, image) => marked.Contains(p);
+        SessionOfFn = p => marked.Contains(p) ? "sess-" + p : null;
         SnapshotFn = () => { List<KeyValuePair<uint, uint>> l = new List<KeyValuePair<uint, uint>>(); foreach (KeyValuePair<uint, uint> x in parent) if (start.ContainsKey(x.Key)) l.Add(x); return l; };
         NowFn = () => clock;
         Func<long> tick = () => clock += 10;                            // the next event's timestamp
@@ -958,6 +984,15 @@ static class FfReadLog
         run(130, 4, T + 3000);
         Command("roots 130:" + ms(T + 3000));
         check(Tracked.ContainsKey(500) && Tracked[500].Root == 0, "a Low orphan with FF_SESSION_ID is followed as a worker's");
+        // w7351: and its reads, and its children's, name its session
+        check(Tracked[500].Session == "sess-500", "a worker's orphan carries its FF_SESSION_ID");
+        OnOpen(500, "C:\\Users\\me\\orphan.txt", tick());
+        check(said("\"root\":0,\"rootAt\":0,\"session\":\"sess-500\"") && said("orphan.txt"), "an orphan's read names its session");
+        run(504, 500, T + 2500);
+        OnStart(504, 500, T + 2500, "C:\\apps\\unity.exe", tick());
+        check(followed(504) && Tracked[504].Session == "sess-500", "an orphan's child carries its session");
+        check(SessionIn("A=1\0FF_SESSION_ID=ab12-cd\0B=2\0") == "ab12-cd" && SessionIn("FF_SESSION_ID=x.y_z\0") == "x.y_z", "FF_SESSION_ID is read from an environment block");
+        check(SessionIn("FF_SESSION_ID=a b\0") == null && SessionIn("XFF_SESSION_ID=a\0") == null && SessionIn(null) == null, "an odd or missing FF_SESSION_ID names nobody");
         check(!Tracked.ContainsKey(501), "a Low orphan without it is not");
         // 501's pid goes to a worker's tool: the cache, keyed by creation time, does not hide it
         exit(501); run(501, 9999, T + 4000); marked.Add(501);
@@ -1006,10 +1041,80 @@ static class FfReadLog
         GapFn = null;
         check(!Roots.Contains(150) && !Tracked.ContainsKey(150), "B2: a host that exited in SetRoots' gap is not a root");
 
+        // w7351: past the minute's cap a read is counted under its folder and said at the minute, not lost
+        Captured.Clear();
+        lock (Gate) thisMinute = MAX_PER_MINUTE;
+        OnOpen(500, "C:\\Users\\me\\flood\\1.bin", tick());
+        OnOpen(500, "C:\\Users\\me\\flood\\2.bin", tick());
+        OnOpen(500, "C:\\Users\\me\\flood\\2.bin", tick());
+        OnOpen(500, "C:\\Users\\me\\other\\3.bin", tick());
+        check(!said("\"event\":\"read\""), "past the cap no read line is said");
+        NewMinute();
+        check(said("\"event\":\"over\",\"root\":0,\"rootAt\":0,\"session\":\"sess-500\",\"image\":\"C:\\\\apps\\\\p500.exe\",\"dir\":\"C:\\\\Users\\\\me\\\\flood\",\"n\":2,\"sample\":\"C:\\\\Users\\\\me\\\\flood\\\\1.bin\"}"), "the flood is one over line for its folder, counting each path once");
+        check(said("\"dir\":\"C:\\\\Users\\\\me\\\\other\",\"n\":1"), "another folder is its own over line");
+        lock (Gate) check(thisMinute == 0 && Overs.Count == 0, "the minute starts its cap and counts again");
+        lock (Gate) { thisMinute = MAX_PER_MINUTE; for (int i = 0; i < OVER_KEYS; i++) Overs["k" + i] = new Over(); }
+        long before = Interlocked.Read(ref dropped);
+        OnOpen(500, "C:\\Users\\me\\more\\4.bin", tick());
+        check(Interlocked.Read(ref dropped) == before + 1, "past OVER_KEYS folders a read is only counted");
+        lock (Gate) { Overs.Clear(); thisMinute = 0; }
+
         Captured = null;
+        PipeChecks(check);
         foreach (string f in fails) Console.Out.WriteLine("selftest FAIL: " + f);
         Console.Out.WriteLine("selftest: " + passed + " passed, " + fails.Count + " failed");
         return fails.Count == 0 ? 0 : 1;
+    }
+
+    /**
+     * w7362: the server's two waits on a client, on a real local pipe of a name of its own (any account may make one): a write
+     * to a client that never reads gives up at its deadline (the relay's STALL_MS, shortened here), and a refused client is
+     * told why and let go in about 5 s whether it reads or not (before, FlushFileBuffers waited for good).
+     */
+    static void PipeChecks(Action<bool, string> check)
+    {
+        string name = "ffreadlog-selftest-" + System.Diagnostics.Process.GetCurrentProcess().Id;
+        SecurityAttributes sa = new SecurityAttributes();
+        sa.nLength = Marshal.SizeOf(typeof(SecurityAttributes));
+        Func<IntPtr> server = () => CreateNamedPipeW("\\\\.\\pipe\\" + name, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED, PIPE_REJECT_REMOTE_CLIENTS, 4, 65536, 65536, 0, ref sa);
+        Func<IntPtr> client = () => CreateFileW("\\\\.\\pipe\\" + name, 0xC0000000, 0, IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero);
+
+        IntPtr s1 = server(), c1 = client();
+        check(s1 != INVALID && c1 != INVALID && WaitClient(s1), "a local pipe and its client for the stall check");
+        long t0 = Environment.TickCount;
+        bool wrote = PipeWrite(s1, new byte[1 << 20], 1 << 20, () => unchecked(Environment.TickCount - t0) > 1500);
+        long took = unchecked(Environment.TickCount - t0);
+        check(!wrote && took >= 1500 && took < 10000, "a write to a client that never reads gives up at its deadline (took " + took + " ms)");
+        CloseHandle(c1);
+        CloseHandle(s1);
+
+        IntPtr s2 = server(), c2 = client();
+        check(s2 != INVALID && c2 != INVALID && WaitClient(s2), "a local pipe and its client for the refusal check");
+        Interlocked.Increment(ref refusing);
+        t0 = Environment.TickCount;
+        Refuse(s2, "full");
+        byte[] got = new byte[256];
+        IntPtr buf = Marshal.AllocHGlobal(got.Length), n = Marshal.AllocHGlobal(4);
+        bool read = ReadFile(c2, buf, (uint)got.Length, n, IntPtr.Zero);
+        int len = read ? Marshal.ReadInt32(n) : 0;
+        Marshal.Copy(buf, got, 0, len);
+        Marshal.FreeHGlobal(buf);
+        Marshal.FreeHGlobal(n);
+        check(Encoding.UTF8.GetString(got, 0, len) == "{\"event\":\"no-pipe\",\"why\":\"full\"}\n", "a refused client reads why");
+        CloseHandle(c2);
+        while (Interlocked.CompareExchange(ref refusing, 0, 0) != 0 && unchecked(Environment.TickCount - t0) < 10000) Thread.Sleep(50);
+        took = unchecked(Environment.TickCount - t0);
+        check(Interlocked.CompareExchange(ref refusing, 0, 0) == 0 && took < 2000, "a refused client that read and went is let go at once (" + took + " ms)");
+
+        IntPtr s3 = server(), c3 = client();
+        check(s3 != INVALID && c3 != INVALID && WaitClient(s3), "a local pipe and its client for the deaf refusal check");
+        Interlocked.Increment(ref refusing);
+        t0 = Environment.TickCount;
+        Refuse(s3, "full");
+        while (Interlocked.CompareExchange(ref refusing, 0, 0) != 0 && unchecked(Environment.TickCount - t0) < 15000) Thread.Sleep(50);
+        took = unchecked(Environment.TickCount - t0);
+        check(Interlocked.CompareExchange(ref refusing, 0, 0) == 0 && took >= 4500 && took < 8000, "a refused client that never reads is let go in about 5 s (" + took + " ms)");
+        CloseHandle(c3);
     }
 
     static bool IsWorkers(uint pid, string image)
@@ -1028,6 +1133,56 @@ static class FfReadLog
     [DllImport("kernel32.dll")] static extern bool ReadProcessMemory(IntPtr h, IntPtr a, byte[] b, IntPtr s, out IntPtr r);
     [DllImport("kernel32.dll")] static extern bool IsWow64Process(IntPtr h, out bool w);
     static long Read8(IntPtr h, long a) { byte[] b = new byte[8]; IntPtr n; if (!ReadProcessMemory(h, new IntPtr(a), b, new IntPtr(8), out n)) return 0; return BitConverter.ToInt64(b, 0); }
+    // w7351: an over-cap read, counted under its folder (Gate held)
+    static void CountOver(Entry e, string path)
+    {
+        int cut = path.LastIndexOfAny(new[] { '\\', '/' });
+        string dir = cut > 0 ? path.Substring(0, cut) : path;
+        string k = e.Root + "|" + e.RootAt + "|" + e.Session + "|" + e.Image + "|" + Norm(dir);
+        Over o;
+        if (!Overs.TryGetValue(k, out o))
+        {
+            if (Overs.Count >= OVER_KEYS) { Interlocked.Increment(ref dropped); return; }
+            Overs[k] = o = new Over { Root = e.Root, RootAt = e.RootAt, Session = e.Session, Image = e.Image, Dir = dir, Sample = path };
+        }
+        o.N++;
+        Interlocked.Increment(ref counted);
+    }
+
+    // the minute's end: its over lines said, its cap counted again
+    static void NewMinute()
+    {
+        List<Over> overs;
+        lock (Gate) { thisMinute = 0; overs = new List<Over>(Overs.Values); Overs.Clear(); }
+        foreach (Over o in overs) Say(OverLine(o));
+    }
+
+    static string OverLine(Over o)
+    {
+        return "{\"event\":\"over\",\"root\":" + o.Root + ",\"rootAt\":" + o.RootAt + SessionField(o.Session) + ",\"image\":\"" + Esc(o.Image) + "\",\"dir\":\"" + Esc(o.Dir) + "\",\"n\":" + o.N + ",\"sample\":\"" + Esc(o.Sample) + "\"}";
+    }
+
+    static string SessionField(string s) { return s == null ? "" : ",\"session\":\"" + Esc(s) + "\""; }
+
+    // w7351: a process's FF_SESSION_ID, when its environment carries a plausible one (letters, digits, '-', '_' and '.', at most
+    // 64), else null
+    static string SessionOf(uint pid)
+    {
+        return SessionIn(EnvBlock(pid));
+    }
+
+    public static string SessionIn(string env)
+    {
+        if (env == null) return null;
+        int i = env.StartsWith("FF_SESSION_ID=", StringComparison.Ordinal) ? 0 : env.IndexOf("\0FF_SESSION_ID=", StringComparison.Ordinal);
+        if (i < 0) return null;
+        if (i > 0) i++;
+        i += "FF_SESSION_ID=".Length;
+        int end = env.IndexOf('\0', i);
+        string v = end < 0 ? env.Substring(i) : env.Substring(i, end - i);
+        return System.Text.RegularExpressions.Regex.IsMatch(v, "^[A-Za-z0-9._-]{1,64}$") ? v : null;
+    }
+
     static string EnvBlock(uint pid)
     {
         IntPtr h = OpenProcess(0x0410, false, pid); // PROCESS_QUERY_INFORMATION | PROCESS_VM_READ
@@ -1204,11 +1359,13 @@ static class FfReadLog
 
     // w6599 (lothsahn, 2026-11-29: "Run only the read-log helper elevated, as its own task, from a folder only admins can
     // write"): `--serve <session> <daemon's SID>` runs as SYSTEM from the FFFactoryReadLog task, the exe in the installer's
-    // admin-only folder. It serves one client at a time on \\.\pipe\<session>, local clients only. Only SYSTEM and that SID
+    // admin-only folder. It relays every client at once on \\.\pipe\<session> (w7351: BEAST runs five daemons of one account;
+    // one at a time, one daemon held the pipe and the others were told it was busy), up to MAX_CLIENTS, each with its own child
+    // and ETW session `<session>-<slot>`, local clients only; a client that stops reading ends its own relay. Only SYSTEM and that SID
     // may open it, the SID with CLIENT_ACCESS alone (it may read and write, never make a pipe instance of the name), and its
     // Medium label refuses a Low worker reading, writing or running it (NWNRNX). The name is never let go while the server runs:
-    // the next instance is made as a client connects, before its relay (w7008 F4), so nobody else can serve it meanwhile.
-    // Each connection gets a fresh `ffreadlog <session> --owner <SID>` child (SYSTEM too, so it may enable the kernel
+    // an instance listens beside the relay (w7008 F4), so nobody else can serve the name meanwhile.
+    // Each connection gets a fresh `ffreadlog <session>-<slot> --owner <SID>` child (SYSTEM too, so it may enable the kernel
     // providers; it takes roots only of that account, w7008 L2), and the pipe carries its stdin and stdout byte for byte after
     // one hello line, so the daemon speaks the lines it speaks to its own child. The client gone, the child's stdin closes and it
     // stops its session; the child gone, the client is let go. Nothing it reads from the client is run: the child takes only its
@@ -1219,6 +1376,8 @@ static class FfReadLog
     // name (any process may make a pipe) cannot be; else it says {"event":"no-pipe","why":...} and exits 3, and the daemon runs
     // its own child. Then it relays its stdin to the pipe and the pipe to its stdout.
     public const int PROTOCOL = 1;
+    /** Instances of the name the server may hold at once: a relay per client, the clients being refused, the one that listens and the next. */
+    const uint MAX_INSTANCES = MAX_CLIENTS + MAX_REFUSING + 2;
     const uint PIPE_ACCESS_DUPLEX = 3, FILE_FLAG_OVERLAPPED = 0x40000000, FILE_FLAG_FIRST_PIPE_INSTANCE = 0x00080000, PIPE_REJECT_REMOTE_CLIENTS = 8;
     /** The daemon's rights on the pipe: FILE_GENERIC_READ | FILE_WRITE_DATA, never FILE_CREATE_PIPE_INSTANCE (4). */
     public const uint CLIENT_ACCESS = 0x12008B;
@@ -1232,6 +1391,7 @@ static class FfReadLog
     [DllImport("kernel32.dll", SetLastError = true)] static extern bool WriteFile(IntPtr h, IntPtr buf, uint len, IntPtr written, IntPtr overlapped);
     [DllImport("kernel32.dll", SetLastError = true)] static extern bool GetOverlappedResult(IntPtr h, IntPtr overlapped, out uint n, bool wait);
     [DllImport("kernel32.dll")] static extern bool CancelIoEx(IntPtr h, IntPtr overlapped);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool PeekNamedPipe(IntPtr h, IntPtr buf, uint size, IntPtr read, out uint avail, IntPtr left);
     [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr mem);
     [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool ConvertStringSecurityDescriptorToSecurityDescriptorW(string sddl, uint revision, out IntPtr sd, IntPtr size);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr CreateFileW(string name, uint access, uint share, IntPtr sa, uint disposition, uint flags, IntPtr template);
@@ -1243,10 +1403,14 @@ static class FfReadLog
      * The pipe's security: owned by Administrators, which SYSTEM and an elevated administrator may name as owner and nobody
      * else may (so the client's owner check holds the same as SYSTEM and on CI, w7029: an elevated runner's own default owner
      * is its user); SYSTEM all, the daemon's SID CLIENT_ACCESS, nobody else; a Medium label no Low process gets past.
+     * Administrators all too (w7362 P1): Windows checks a new instance against the name's first one, and a server run by an
+     * elevated administrator (CI's runner) could make no second one, so it served one client at a time. Only an elevated
+     * token holds Administrators enabled (an unelevated one holds it deny-only, so the daemon's own token and a worker's never
+     * match it), and an elevated administrator could stop the task and take the name anyway.
      */
     public static string PipeSddl(string sid)
     {
-        return "O:BAD:P(A;;GA;;;SY)(A;;0x12008b;;;" + sid + ")S:(ML;;NWNRNX;;;ME)";
+        return "O:BAD:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x12008b;;;" + sid + ")S:(ML;;NWNRNX;;;ME)";
     }
 
     /** A pipe's owner the client trusts: SYSTEM, or Administrators (an elevated administrator's default owner). */
@@ -1263,13 +1427,47 @@ static class FfReadLog
             SecurityAttributes sa = new SecurityAttributes();
             sa.nLength = Marshal.SizeOf(typeof(SecurityAttributes));
             sa.lpSecurityDescriptor = sd;
-            // two instances: the one relaying and the next, which holds the name
-            return CreateNamedPipeW("\\\\.\\pipe\\" + name, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | (first ? FILE_FLAG_FIRST_PIPE_INSTANCE : 0), PIPE_REJECT_REMOTE_CLIENTS, 2, 65536, 65536, 0, ref sa);
+            // one a client relayed (w7351: every client at once, MAX_CLIENTS) and the next, which holds the name
+            return CreateNamedPipeW("\\\\.\\pipe\\" + name, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | (first ? FILE_FLAG_FIRST_PIPE_INSTANCE : 0), PIPE_REJECT_REMOTE_CLIENTS, MAX_INSTANCES, 65536, 65536, 0, ref sa);
         }
         finally
         {
             LocalFree(sd);
         }
+    }
+
+    // w7351: one client the server relays: its pipe instance, its ETW session's slot and its child. Its relay thread closes the
+    // instance (once nothing of the relay can touch it again) and stops the slot's session when it ends.
+    sealed class Link
+    {
+        public IntPtr H;
+        public int Slot;
+        public volatile bool Cut;
+        public readonly ManualResetEvent Done = new ManualResetEvent(false);
+    }
+
+    /**
+     * Clients the server relays at once, each with its own child and ETW session (`<name>-<slot>`). BEAST runs five daemons of
+     * one account (F:\ffw and four factories), all clients of the one task: before w7351 the server relayed one at a time, so
+     * one daemon held the pipe and the other four were told it was busy, for hours. Windows lets a manifest provider be
+     * enabled in 8 sessions at once (ERROR_NO_SYSTEM_RESOURCES past that), and another tool may hold one, so a ninth
+     * relay could never trace anyway.
+     */
+    const int MAX_CLIENTS = 8;
+    /** Clients past MAX_CLIENTS being told so at once; one more is let go without the line (it says the pipe ended before its hello). */
+    const int MAX_REFUSING = 2;
+    /** A write to a client that does not read for this long ends that client's relay (the others go on). */
+    const int STALL_MS = 60000;
+    static int refusing;
+
+    static void Prune(List<Link> links)
+    {
+        links.RemoveAll(l =>
+        {
+            if (!l.Done.WaitOne(0)) return false;
+            l.Done.Close();
+            return true;
+        });
     }
 
     static int Serve(string[] args)
@@ -1281,32 +1479,97 @@ static class FfReadLog
         }
         string name = args[1], sid = args[2];
         string self = System.Diagnostics.Process.GetCurrentProcess().MainModule.FileName;
+        // sessions a server before this one left (it died, or it was the one-at-a-time server of before w7351, which named its
+        // one session `<name>`): each slot's child starts its own again. A daemon's own child names its session
+        // `<name>-own-<hash>` (readLog.ts), so this never stops one.
+        Stop(name);
+        for (int s = 1; s <= MAX_CLIENTS; s++) Stop(name + "-" + s);
+        List<Link> links = new List<Link>();
         IntPtr h = INVALID;
         for (;;)
         {
-            // taken (another server, or a squatter, which the client's owner check then refuses): tried again
-            if (h == INVALID) h = NewPipe(name, sid, true);
+            Prune(links);
+            // the first instance of the name only while none of ours is open (taken: another server, or a squatter, which the
+            // client's owner check then refuses; tried again in 5 s); else one more beside our relays
+            if (h == INVALID) h = NewPipe(name, sid, links.Count == 0 && Interlocked.CompareExchange(ref refusing, 0, 0) == 0);
             if (h == INVALID) { Thread.Sleep(5000); continue; }
-            IntPtr next = INVALID;
+            bool got = false;
+            try { got = WaitClient(h); } catch { }
+            // w7008 F4: the next instance is made before this one is handed on or closed, so the name is never let go while
+            // the server runs (a squatter could take it in between); it fails only when every instance is in use
+            IntPtr next = NewPipe(name, sid, false);
+            if (!got) { CloseHandle(h); h = next; continue; }
+            Prune(links);
+            if (links.Count >= MAX_CLIENTS)
+            {
+                // a client past the slots is told why (the daemon logs it and tries again), never left waiting for a hello
+                if (Interlocked.Increment(ref refusing) <= MAX_REFUSING) Refuse(h, "the elevated helper serves " + MAX_CLIENTS + " clients already (one per daemon of this account)");
+                else { Interlocked.Decrement(ref refusing); CloseHandle(h); }
+                h = next;
+                continue;
+            }
+            int slot = 1;
+            while (links.Exists(l => l.Slot == slot)) slot++;
+            Link link = new Link { H = h, Slot = slot };
+            links.Add(link);
+            string session = name + "-" + slot;
+            Thread t = new Thread(() =>
+            {
+                bool idle = true;
+                try
+                {
+                    idle = Relay(link, self, session, sid);
+                }
+                catch
+                {
+                    // one client's trouble never ends the server
+                }
+                finally
+                {
+                    // its child is gone (Relay waits for it): the session is stopped by name, so the slot's next child never
+                    // finds it, and a child killed before its own stop leaves none behind
+                    Stop(session);
+                    // a relay thread still running (it never should: its child is gone) keeps its handle, rather than a late
+                    // write or cancel reaching a handle Windows gave out again
+                    if (idle) CloseHandle(link.H);
+                    link.Done.Set();
+                }
+            });
+            t.IsBackground = true;
+            t.Start();
+            h = next;
+        }
+    }
+
+    /**
+     * A client past the slots: told why, given up to 5 s to read it and go, then closed. It never waits on the client for
+     * longer (no FlushFileBuffers, which waits for good on a client that never reads, w7362 P3), and at most MAX_REFUSING are
+     * told at once, so a client that never reads cannot hold the instances the server listens on.
+     */
+    static void Refuse(IntPtr h, string why)
+    {
+        Thread t = new Thread(() =>
+        {
             try
             {
-                if (WaitClient(h))
+                byte[] b = new UTF8Encoding(false).GetBytes("{\"event\":\"no-pipe\",\"why\":\"" + Esc(why) + "\"}\n");
+                long t0 = Environment.TickCount;
+                if (PipeWrite(h, b, b.Length, () => unchecked(Environment.TickCount - t0) > 5000))
                 {
-                    next = NewPipe(name, sid, false);
-                    Relay(h, self, name, sid);
+                    uint avail;
+                    // the client closes once it read the line (PeekNamedPipe then fails: the pipe is broken)
+                    while (unchecked(Environment.TickCount - t0) < 5000 && PeekNamedPipe(h, IntPtr.Zero, 0, IntPtr.Zero, out avail, IntPtr.Zero)) Thread.Sleep(100);
                 }
             }
             catch
             {
-                // one client's trouble never ends the server
+                // the client went
             }
-            finally
-            {
-                if (next == INVALID) next = NewPipe(name, sid, false);
-                CloseHandle(h);
-            }
-            h = next;
-        }
+            CloseHandle(h);
+            Interlocked.Decrement(ref refusing);
+        });
+        t.IsBackground = true;
+        t.Start();
     }
 
     static IntPtr NewOverlapped(ManualResetEvent ev)
@@ -1385,11 +1648,14 @@ static class FfReadLog
         return true;
     }
 
-    static void Relay(IntPtr h, string self, string name, string sid)
+    /** Relays one client to its own child. True once nothing of the relay can touch the client's handle again. */
+    static bool Relay(Link link, string self, string session, string sid)
     {
+        IntPtr h = link.H;
         byte[] hello = new UTF8Encoding(false).GetBytes("{\"event\":\"hello\",\"protocol\":" + PROTOCOL + "}\n");
-        if (!PipeWrite(h, hello, hello.Length, null)) return;
-        System.Diagnostics.ProcessStartInfo si = new System.Diagnostics.ProcessStartInfo(self, "\"" + name + "\" --owner " + sid);
+        long h0 = Environment.TickCount;
+        if (!PipeWrite(h, hello, hello.Length, () => unchecked(Environment.TickCount - h0) > STALL_MS)) return true;
+        System.Diagnostics.ProcessStartInfo si = new System.Diagnostics.ProcessStartInfo(self, "\"" + session + "\" --owner " + sid);
         si.UseShellExecute = false;
         si.RedirectStandardInput = true;
         si.RedirectStandardOutput = true;
@@ -1406,15 +1672,21 @@ static class FfReadLog
                 try
                 {
                     int n;
-                    while ((n = childOut.Read(b, 0, b.Length)) > 0) if (!PipeWrite(h, b, n, null)) break;
+                    while ((n = childOut.Read(b, 0, b.Length)) > 0)
+                    {
+                        // w7351: a client that stops reading ends its own relay, not the server: before, this write waited for
+                        // good, the relay never ended, and every later client was told the pipe was busy
+                        long t0 = Environment.TickCount;
+                        if (!PipeWrite(h, b, n, () => link.Cut || unchecked(Environment.TickCount - t0) > STALL_MS)) break;
+                    }
                 }
                 catch
                 {
                     // the child's stdout broke: as its end
                 }
                 // the child is gone (or the client): the read below ends, now or at its next second, and the client is let go
-                childDone.Set();
-                CancelIoEx(h, IntPtr.Zero);
+                // (a thread let go after Relay's last wait finds its event closed: never an exception that ends the server)
+                try { childDone.Set(); if (!link.Cut) CancelIoEx(h, IntPtr.Zero); } catch { }
             });
             up.IsBackground = true;
             up.Start();
@@ -1428,9 +1700,16 @@ static class FfReadLog
             {
                 // the child's stdin broke: it is going
             }
+            // a child that does not end on its stdin's end in 30 s is killed (so a write to it never holds this relay either)
             try { childIn.Close(); } catch { }
-            if (!child.WaitForExit(30000)) try { child.Kill(); } catch { }
-            up.Join(5000);
+            if (!child.WaitForExit(30000)) try { child.Kill(); child.WaitForExit(10000); } catch { }
+            if (up.Join(5000)) return true;
+            // w7362: its write to the client is cut and its read of the child ends with the child; the handle is closed only
+            // once the thread is gone
+            link.Cut = true;
+            CancelIoEx(h, IntPtr.Zero);
+            try { childOut.Close(); } catch { }
+            return up.Join(30000);
         }
     }
 
