@@ -15,7 +15,7 @@ import { checkSteps, type CheckContext } from './elevatedCheck.ts';
 import { ELEVATED_CODE } from './elevatedRoute.ts';
 import { BASELINE_FAILED_LINE, baselineStep, runElevatedSteps } from './elevatedRun.ts';
 import { AGENT_NODE } from '../../server/agentNodePin.ts';
-import { BASELINE_STEP_SRC, MACHINE_RE, NODE_PIN_RE, RUNNER_PS1_SRC, RUNNER_SH_SRC, baselineDir, baselineLine, baselineFolderPs, baselineFolderVerdict, baselineRunnerDrift, baselineRunnerState, baselineStatusFresh, BASELINE_FETCH_FAILED, BaselineUnreadable, baselineReadPresent, readBaselineStatus, BASELINE_STATUS_MAX_AGE_MS, localRunnerMode, localRunnerModeOf, baselineStepArgs, baselineTaskXml, lowerMode, parseBaselineStatus, repoMode, runnerConf, runnerFile } from './baselineRunner.ts';
+import { BASELINE_STEP_SRC, baselineClearCodePs, MACHINE_RE, NODE_PIN_RE, RUNNER_PS1_SRC, RUNNER_SH_SRC, baselineDir, baselineLine, baselineFolderPs, baselineFolderVerdict, baselineRunnerDrift, baselineRunnerState, baselineStatusFresh, BASELINE_FETCH_FAILED, BaselineUnreadable, baselineReadPresent, readBaselineStatus, BASELINE_STATUS_MAX_AGE_MS, localRunnerMode, localRunnerModeOf, baselineStepArgs, baselineTaskXml, lowerMode, parseBaselineStatus, repoMode, runnerConf, runnerFile, KEEP_ENFORCE_RUNNER, KEEP_STATUS_MAX_AGE_MS, enforceKeepsRunner, fetchedRunnerName, runsFromFetched } from './baselineRunner.ts';
 import { READ_LOG_TASK_SDDL } from './readLogTask.ts';
 
 const REPO_CONF = fs.readFileSync(path.join(import.meta.dirname, '..', '..', 'deploy', 'baseline-runner.conf'), 'utf8');
@@ -747,6 +747,55 @@ test('w7327: under enforce the update\'s line says what the runner made and whic
   assert.match(baselineLine('current', w, 'the firewall rules', 'win32'), /^Baseline runner \(w7248, warn only\)/);
 });
 
+test('w7354: under enforce the install step keeps a runner that replaced itself with main\'s; anything else is placed as before', () => {
+  const now = new Date('2026-12-02T10:00:00Z');
+  const sha = 'a'.repeat(40);
+  const st = (o: Record<string, string> = {}) => parseBaselineStatus(Object.entries({ at: '2026-12-02T09:17:01Z', sha, local: 'enforce', repo: 'enforce', effective: 'enforce', result: 'ok', ...o }).map(([k, v]) => `${k}=${v}`).join('\n') + '\n');
+  const base = { conf: 'machine=lothdesktop\nmode=enforce\n', status: st(), now, installName: 'runner-111111111111.ps1', mainName: 'runner-222222222222.ps1', present: ['runner-222222222222.ps1'], fromFetched: false };
+  assert.equal(KEEP_ENFORCE_RUNNER, 'warn', 'warn first: the step only says what it would keep');
+  assert.equal(enforceKeepsRunner(base), 'runner-222222222222.ps1', 'an older daemon\'s elevated step would overwrite main\'s runner');
+  assert.equal(enforceKeepsRunner({ ...base, fromFetched: true }), undefined, 'the runner\'s own refresh (E1) to main\'s newer commit is never held back');
+  assert.equal(enforceKeepsRunner({ ...base, conf: 'machine=lothdesktop\nmode=warn\n' }), undefined, 'warn at the machine');
+  assert.equal(enforceKeepsRunner({ ...base, conf: undefined }), undefined, 'no runner.conf (a new install)');
+  assert.equal(enforceKeepsRunner({ ...base, status: st({ effective: 'warn' }) }), undefined, 'main caps it at warn: it does not replace itself');
+  assert.equal(enforceKeepsRunner({ ...base, status: undefined }), undefined, 'no status yet');
+  assert.equal(enforceKeepsRunner({ ...base, status: st({ at: new Date(now.getTime() - KEEP_STATUS_MAX_AGE_MS - 1000).toISOString() }) }), undefined, 'a status hours old: the runner is not running');
+  assert.equal(enforceKeepsRunner({ ...base, status: st({ at: '2026-12-03T10:00:00Z' }) }), undefined, 'a status from the future');
+  assert.equal(enforceKeepsRunner({ ...base, status: st({ sha: '' }) }), undefined, 'no commit fetched');
+  assert.equal(enforceKeepsRunner({ ...base, present: [] }), undefined, 'a missing runner is placed');
+  assert.equal(enforceKeepsRunner({ ...base, present: ['runner-333333333333.ps1'] }), undefined, 'the runner there is not main\'s');
+  assert.equal(enforceKeepsRunner({ ...base, mainName: undefined }), undefined, 'main\'s runner unread');
+  assert.equal(enforceKeepsRunner({ ...base, mainName: base.installName, present: [base.installName] }), undefined, 'the install\'s runner is main\'s: nothing to keep');
+  assert.equal(localRunnerModeOf('machine=x\nmode=enforce\r\n'), 'enforce');
+  assert.equal(localRunnerModeOf('mode=enforced\n'), 'off', 'the runner reads another word as off');
+});
+
+test('w7354: the runner\'s own refresh is told apart by where its code lies, and main\'s runner name is read from the fetched commit', () => {
+  const w32 = path.win32.join;
+  const dir = w32('C:', 'ProgramData', 'FFFactoryBaseline');
+  assert.equal(runsFromFetched(dir, w32(dir, 'code', 'a'.repeat(40), 'scripts', 'worker', 'baselineRunner.ps1')), true);
+  assert.equal(runsFromFetched(dir, w32('c:', 'programdata', 'ffFactoryBaseline', 'CODE', 'x', 'baselineRunner.ps1')), true, 'case-insensitive');
+  assert.equal(runsFromFetched(dir, w32('V:', 'ffw', 'daemon', 'src', 'scripts', 'worker', 'baselineRunner.ps1')), false, 'the daemon\'s checkout');
+  assert.equal(runsFromFetched(dir, w32(dir, 'codex', 'baselineRunner.ps1')), false, 'a sibling whose name starts with code');
+  assert.equal(runsFromFetched(dir, `${dir}${path.win32.sep}code${path.win32.sep}..${path.win32.sep}runner.ps1`), false, 'no way out with ..');
+  assert.equal(runsFromFetched(dir, w32(dir, 'code')), false, 'the code folder itself is no runner');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ffw-w7354-'));
+  try {
+    const sha = 'b'.repeat(40);
+    const w = path.join(tmp, 'code', sha, 'scripts', 'worker');
+    fs.mkdirSync(w, { recursive: true });
+    fs.writeFileSync(path.join(w, 'baselineRunner.ps1'), 'main\'s runner\n');
+    const want = `runner-${crypto.createHash('sha256').update('main\'s runner\n').digest('hex').slice(0, 12)}.ps1`;
+    if (process.platform === 'win32') {
+      assert.equal(fetchedRunnerName(tmp, sha), want);
+      assert.equal(fetchedRunnerName(tmp, 'c'.repeat(40)), undefined, 'no such commit fetched');
+    }
+    assert.equal(fetchedRunnerName(tmp, path.win32.join('..', '..', 'x')), undefined, 'only a commit id names a folder');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 test('w7327 (review w7364): a runner file that is there but cannot be read throws, not "no file"', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ffw-present-'));
   try {
@@ -761,4 +810,148 @@ test('w7327 (review w7364): a runner file that is there but cannot be read throw
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('w7374, on Windows: a runner.log held open with no sharing does not stop the runner: it still writes its status', { skip: process.platform !== 'win32' }, async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ffw-baseline-'));
+  const { sha, tar } = tinyRepo(tmp);
+  const site: Site = { sha, conf: 'default warn\n', tar, hits: [] };
+  const srv = await serve(site);
+  const r = windowsRunner(tmp);
+  const log = path.join(r.dir, 'runner.log');
+  fs.writeFileSync(log, 'earlier line\r\n');
+  // node opens files sharing read and write, so a second PowerShell holds the log the way any user could: FileShare None
+  const ps = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  const hold = `$f = [IO.File]::Open('${log.replace(/'/g, "''")}', 'Open', 'Read', 'None'); 'held'; [Console]::In.ReadLine() | Out-Null; $f.Close()`;
+  const holder = spawn(ps, ['-NoProfile', '-NonInteractive', '-Command', hold], { windowsHide: true });
+  const ended = new Promise((res) => holder.on('close', res));
+  try {
+    await new Promise<void>((res, rej) => {
+      holder.stdout.on('data', (d) => { if (String(d).includes('held')) res(); });
+      holder.on('close', (c) => rej(new Error(`the holder ended (${c}) before it held the log`)));
+    });
+    assert.throws(() => fs.appendFileSync(log, 'x'), /EBUSY|EPERM/, 'the log is held: a write to it fails');
+    const o = await r.go(srv.base);
+    assert.equal(o.code, 0, o.out);
+    const st = status(r.dir);
+    assert.ok(st, 'a status file, though the log could not be written');
+    assert.equal(st.effective, 'warn');
+    assert.equal(st.sha, sha);
+    assert.match(st.result, /^warn only: would run the administrator steps of ff-factory/);
+    holder.stdin.end('\n');
+    await ended;
+    // released: the next run logs again
+    const again = await r.go(srv.base);
+    assert.equal(again.code, 0, again.out);
+    assert.match(fs.readFileSync(log, 'utf8'), /^earlier line\r\n[\s\S]*warn only: would run/);
+  } finally {
+    if (holder.exitCode === null) holder.kill();
+    await srv.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('w7374: the runner writes its log best-effort, so a write that throws reaches neither Status nor enforce', () => {
+  const ps = fs.readFileSync(RUNNER_PS1_SRC, 'utf8').replace(/\r\n/g, '\n');
+  assert.match(ps, /function Log\(\[string\]\$line\) \{\n  \$p = [^\n]*\n  for \([^\n]*\n    try \{ \[IO\.File\]::AppendAllText\(\$p, [^\n]*; return \} catch \{ Start-Sleep -Milliseconds 200 \}/);
+  assert.match(ps, /  try \{\n    if \(\[IO\.File\]::Exists\(\$lp\)\)[\s\S]*?\n  \} catch \{ \}/, 'the trim is best-effort too');
+});
+
+test('w7327 (LothDesktop): the install step removes the links in the old runner\'s code cache, as links and never followed, and no file, and only from a locked folder', { skip: process.platform !== 'win32' }, (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ffw-clear-'));
+  const ps = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  // the test runs unelevated and owns its tree, so it trusts its own account (testOnlySid); the install step never does
+  const me = spawnSync(sys32('whoami.exe'), ['/user', '/fo', 'csv', '/nh'], { encoding: 'utf8' }).stdout.trim().split(',')[1]!.replace(/"/g, '');
+  const run = (dir: string, sid?: string) => spawnSync(ps, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', baselineClearCodePs(dir, sid)], { encoding: 'utf8' });
+  const clear = (dir: string) => run(dir, me);
+  try {
+    // outside the folder: what a link points at, which must survive
+    const outside = path.join(tmp, 'outside');
+    fs.mkdirSync(outside);
+    fs.writeFileSync(path.join(outside, 'keep.txt'), 'not the cache');
+    const r = windowsRunner(tmp);
+    const sha = path.join(r.dir, 'code', 'a'.repeat(40));
+    fs.mkdirSync(path.join(sha, 'scripts'), { recursive: true });
+    fs.writeFileSync(path.join(sha, 'CLAUDE.md'), 'x');
+    fs.writeFileSync(path.join(sha, 'scripts', 'ro.ts'), 'x');
+    fs.chmodSync(path.join(sha, 'scripts', 'ro.ts'), 0o444);
+    // as the old runner left it: AGENTS.md a link to CLAUDE.md (a file symbolic link needs a right a test may lack)
+    let fileLink = true;
+    try {
+      fs.symlinkSync(path.join(outside, 'keep.txt'), path.join(sha, 'AGENTS.md'), 'file');
+    } catch {
+      fileLink = false;
+    }
+    // review w7387 P3.5: say which leg ran
+    t.diagnostic(fileLink ? 'the file symbolic link leg ran' : 'no file symbolic link here (EPERM): junctions only');
+    fs.symlinkSync(outside, path.join(sha, 'junction'), 'junction');
+    fs.symlinkSync(outside, path.join(sha, 'scripts', 'deep'), 'junction');
+    fs.mkdirSync(path.join(r.dir, 'code', 'b'.repeat(40)));
+
+    // review w7388 P1: the account running the step is not trusted (elevated, it is the person's, which workers may share)
+    let o = run(r.dir);
+    assert.equal(o.status, 0, o.stdout + o.stderr);
+    assert.match(o.stdout, new RegExp(`^FFW-KEPT .*(is owned by|lets) ${me}`, 'm'));
+    assert.ok(fs.existsSync(path.join(sha, 'junction')), 'a folder the running account owns or may change is not walked');
+    assert.throws(() => baselineClearCodePs(r.dir, "x'); Remove-Item C:\\"), /not an account SID/);
+
+    // the folder lets Users write: left as it is, nothing deleted
+    const g = spawnSync(sys32('icacls.exe'), [r.dir, '/grant', '*S-1-5-32-545:(OI)(CI)M'], { encoding: 'utf8' });
+    assert.equal(g.status, 0, g.stdout + g.stderr);
+    o = clear(r.dir);
+    assert.equal(o.status, 0, o.stdout + o.stderr);
+    assert.match(o.stdout, /^FFW-KEPT .* lets .* do more than read and run/m);
+    assert.ok(fs.existsSync(path.join(sha, 'CLAUDE.md')), 'nothing deleted from a folder others may write');
+    const rm = spawnSync(sys32('icacls.exe'), [r.dir, '/remove:g', '*S-1-5-32-545'], { encoding: 'utf8' });
+    assert.equal(rm.status, 0, rm.stdout + rm.stderr);
+
+    // locked: only the links go, as links, at any depth; every file stays, and what a link points at is untouched
+    o = clear(r.dir);
+    assert.equal(o.status, 0, o.stdout + o.stderr);
+    assert.match(o.stdout, new RegExp(`^FFW-UNLINKED ${fileLink ? 3 : 2}$`, 'm'));
+    assert.deepEqual(fs.readdirSync(sha).sort(), ['CLAUDE.md', 'scripts']);
+    assert.deepEqual(fs.readdirSync(path.join(sha, 'scripts')), ['ro.ts'], 'a link deeper down goes too; the files stay');
+    assert.ok(fs.existsSync(path.join(r.dir, 'code', 'b'.repeat(40))), 'no folder deleted');
+    assert.equal(fs.readFileSync(path.join(outside, 'keep.txt'), 'utf8'), 'not the cache', 'a link is never followed');
+    assert.ok(fs.existsSync(r.file) && fs.existsSync(path.join(r.dir, 'runner.conf')));
+    assert.match(clear(r.dir).stdout, /^FFW-UNLINKED 0$/m, 'again: nothing left to remove');
+
+    // review w7387 P2: a folder below `code` that others may write is never walked into (it could be swapped for a link)
+    const sub = path.join(sha, 'scripts');
+    fs.symlinkSync(outside, path.join(sub, 'deep'), 'junction');
+    const gs = spawnSync(sys32('icacls.exe'), [sub, '/grant', '*S-1-5-32-545:(OI)(CI)M'], { encoding: 'utf8' });
+    assert.equal(gs.status, 0, gs.stdout + gs.stderr);
+    o = clear(r.dir);
+    assert.equal(o.status, 0, o.stdout + o.stderr);
+    assert.match(o.stdout, /^FFW-KEPT .*scripts lets .* do more than read and run/m);
+    assert.ok(fs.existsSync(path.join(sub, 'deep')), 'nothing removed inside a folder others may write');
+    const rs = spawnSync(sys32('icacls.exe'), [sub, '/remove:g', '*S-1-5-32-545'], { encoding: 'utf8' });
+    assert.equal(rs.status, 0, rs.stdout + rs.stderr);
+    assert.match(clear(r.dir).stdout, /^FFW-UNLINKED 1$/m);
+
+    // `code` itself a link: left as it is
+    fs.chmodSync(path.join(sha, 'scripts', 'ro.ts'), 0o666);
+    fs.rmSync(path.join(r.dir, 'code'), { recursive: true });
+    fs.symlinkSync(outside, path.join(r.dir, 'code'), 'junction');
+    o = clear(r.dir);
+    assert.match(o.stdout, /^FFW-KEPT .*code is a link/m);
+    assert.ok(fs.existsSync(path.join(outside, 'keep.txt')));
+    fs.rmdirSync(path.join(r.dir, 'code'));
+
+    // no cache, or no folder: nothing to do
+    assert.match(clear(r.dir).stdout, /^FFW-NOCODE$/m);
+    assert.match(clear(path.join(tmp, 'none')).stdout, /^FFW-NOCODE$/m);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('w7327 (LothDesktop): the install step removes the links in the code cache before its folder check, and says why when it could not', () => {
+  const src = fs.readFileSync(path.join(import.meta.dirname, 'baselineRunner.ts'), 'utf8').replace(/\r\n/g, '\n');
+  const at = (s: string) => { const i = src.indexOf(s); assert.ok(i > 0, s); return i; };
+  assert.ok(at("'-Command', baselineClearCodePs(dir)]);") < at("    await prep('');\n"), 'unlinked before the first folder check');
+  assert.match(src, /the links in its code cache were not removed: \$\{kept\}/);
+  // review w7388 P1: as the install step calls it, only Administrators and SYSTEM are trusted, never the running account
+  assert.match(baselineClearCodePs('X'), /^\$okSids = @\('S-1-5-32-544', 'S-1-5-18'\)$/m);
+  assert.doesNotMatch(baselineClearCodePs('X'), /GetCurrent/);
 });

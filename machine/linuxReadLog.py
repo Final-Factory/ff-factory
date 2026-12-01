@@ -5,7 +5,8 @@
 # opening program, nothing else. It never opens or reads a file it reports (fanotify in FID mode gives a file handle and a
 # name, resolved to a path with an O_PATH open), blocks nothing (FAN_CLASS_NOTIF: no permission events), and changes no file.
 #
-#   python3 linuxReadLog.py --serve --uid <daemon uid> --unit <daemon unit>   the root systemd unit's way (ffw-readlog.service)
+#   python3 linuxReadLog.py --serve --uid <daemon uid> --unit <daemon unit> [--socket <path>]
+#                                                                             the root systemd unit's way (ffw-readlog.service)
 #   python3 linuxReadLog.py --stdio --uid <uid>                               the same lines on stdin and stdout (root tests)
 #   python3 linuxReadLog.py --selftest                                        the pid rules against a made-up process table
 #
@@ -47,6 +48,8 @@ SEEN_CAP = 200000
 GRACE_S = 3.0
 PATH_CACHE = 50000
 SOCKET = '/run/ffw-readlog/readlog.sock'
+# w7367: one instance a daemon of the account: /run/ffw-readlog-<x>/readlog.sock (<x> as machine/readLogNames.ts READ_LOG_INSTANCE_RE)
+SOCKET_RE = re.compile(r'/run/ffw-readlog(-[a-z0-9][a-z0-9-]{0,31})?/readlog\.sock')
 
 # fanotify(7)
 FAN_CLASS_NOTIF = 0x0
@@ -1064,6 +1067,11 @@ def selftest():
     meta = struct.pack('=IBBHQii', 24 + len(info), 3, 0, 24, FAN_OPEN, -1, 4242)
     evs = list(Fanotify.events(None, memoryview(meta + info)))
     check(evs == [(4242, b'F' * 8, rec_handle, 'a.txt', False)], f'the fanotify record parses: {evs}')
+    # w7367: the instance's socket (--socket) is one of ffw-readlog's own folders and nothing else
+    check(all(SOCKET_RE.fullmatch(p) for p in (SOCKET, '/run/ffw-readlog-light-tree/readlog.sock', '/run/ffw-readlog-a/readlog.sock', '/run/ffw-readlog-' + 'a' * 32 + '/readlog.sock')), 'the main and the instances\' sockets are accepted')
+    check(not any(SOCKET_RE.fullmatch(p) for p in ('/run/ffw-readlog-/readlog.sock', '/run/ffw-readlog--x/readlog.sock', '/run/ffw-readlog-X/readlog.sock', '/run/ffw-readlog-' + 'a' * 33 + '/readlog.sock',
+                                               '/run/ffw-readlog-a/b/readlog.sock', '/run/ffw-readlog-a/../x/readlog.sock', '/run/ffw-readlog/other.sock', '/run/other/readlog.sock',
+                                               '/tmp/ffw-readlog/readlog.sock', '/run/ffw-readlog-a.b/readlog.sock', '/run/ffw-readlog-a/readlog.sock\n', '')), 'any other path is refused')
     print(json.dumps({'event': 'selftest', 'failed': fails}))
     return 1 if fails else 0
 
@@ -1077,7 +1085,11 @@ def main(argv):
     except ValueError:
         uid = -1
     if argv[:1] == ['--serve'] and uid >= 0 and args.get('--unit'):
-        return serve(uid, args['--unit'], args.get('--socket', SOCKET))
+        sock = args.get('--socket', SOCKET)
+        if not SOCKET_RE.fullmatch(sock):
+            print(f'--socket must be /run/ffw-readlog[-name]/readlog.sock, not {sock}', file=sys.stderr)
+            return 2
+        return serve(uid, args['--unit'], sock)
     if argv[:1] == ['--stdio'] and uid >= 0:
         os.set_blocking(1, True)
         run(0, 1, uid)

@@ -1,3 +1,4 @@
+import { WORKER_SSH_DROPPED, WORKER_SSH_VAR, ensureSshRefuse, sshRefusePathEnv, workerSshGitEnv, workerSshMode } from './workerSsh.ts';
 import { ISOLATION_VAR, type WorkerHome, ensureWorkerHome, isolationEnv, isolationParts } from './workerIsolation.ts';
 import { LEGACY_VAR, SLOT_HOME_VAR, WORKER_VAR, agentClaudeEnv, ensureSlotHome, slotHomeMode, withoutLoginPaths } from './claudeHome.ts';
 import { createSdkMcpServer, tool, type Options } from '@anthropic-ai/claude-agent-sdk';
@@ -586,7 +587,7 @@ export function workerIsolationFor(sandbox: string, processEnv: NodeJS.ProcessEn
       console.warn(`worker isolation: no home of its own for ${sandbox} (${(e as Error).message}): its gitconfig, gh, npm and HOME stay as before for this launch (w7343)`);
     }
   }
-  return isolationEnv({ parts, env, root, ...(home ? { home } : {}), identity: !!(identity?.name && identity.email), personHome });
+  return isolationEnv({ parts, env, root, ...(home ? { home } : {}), identity: !!(identity?.name && identity.email), personHome, warn: (line) => console.warn(line) });
 }
 
 /** The temp folder variables of an environment (TMP, TEMP, TMPDIR, FF_SYSTEM_TMPDIR), those that are set. */
@@ -689,6 +690,8 @@ export function buildOptions(spec: LaunchSpec, handlers: Partial<Record<CatalogT
   }
   const baseEnv = agentClaudeEnv(spec.login ? usageEnv(processEnv) : processEnv, spec.env, undefined, !spec.sandbox, spec.sandbox);
   const g = spec.guard;
+  // w7344: daemon.json workerSsh, put in the run's spec env by its daemon (machine/daemon.ts runSpec, server/workerSsh.ts).
+  const sshRefused = workerSshMode(spec.env?.[WORKER_SSH_VAR]) === 'refuse';
   // Git fails fast instead of waiting on a credential prompt nobody will answer.
   // w5559: no path to the machine's own Claude login (FF_CLAUDE_LEGACY_DIR) reaches the agent (claudeHome.ts withoutLoginPaths).
   const agentEnv = withoutLoginPaths((() => {
@@ -703,7 +706,25 @@ export function buildOptions(spec: LaunchSpec, handlers: Partial<Record<CatalogT
     // w5430: a Low worker's gh login (GH_CONFIG_DIR from lowEnv); a GitHub App run keeps its own helper.
     const cred = spec.env?.GH_TOKEN ? { ...env, ...githubCredentialEnv(env) } : spec.env?.GH_CONFIG_DIR && !env.FF_GH_APP_HELPER ? { ...env, ...ghLoginCredentialEnv(env) } : env;
     // w5514: a standing agent's git ignores what a repository's own config says about programs to run (standingGitEnv).
-    return g.standing ? { ...cred, ...standingGitEnv(cred) } : cred;
+    const git = g.standing ? { ...cred, ...standingGitEnv(cred) } : cred;
+    // w7344: under daemon.json workerSsh refuse, git never goes over ssh (server/workerSsh.ts workerSshGitEnv).
+    if (!sshRefused) return git;
+    const out: Record<string, string | undefined> = { ...git, ...workerSshGitEnv(git) };
+    for (const k of WORKER_SSH_DROPPED) delete out[k];
+    // The PATH barrier (server/workerSsh.ts ensureSshRefuse): a refusing ssh, scp and sftp first on PATH and, after the
+    // Bash tool's login profile, again from CLAUDE_ENV_FILE. Made by this host, outside every fence, in a folder workers
+    // cannot write. A folder that cannot be made starts no worker (fails closed, w7375's review): the way back is
+    // ops_worker machine_update worker_ssh off.
+    if (g.workerRoot) {
+      let made: { dir: string; envFile: string };
+      try {
+        made = ensureSshRefuse(g.workerRoot, out.CLAUDE_ENV_FILE);
+      } catch (e) {
+        throw new Error(`worker ssh (w7344, daemon.json workerSsh refuse): the refusing ssh folder could not be made, so no worker starts: ${(e as Error).message}. The way back: ops_worker machine_update worker_ssh off`);
+      }
+      Object.assign(out, sshRefusePathEnv(out, made.dir, made.envFile));
+    }
+    return out;
   })());
   // w3758: a worker with a vault GitHub token keeps the token's last calls for the portal's CI waits and merges, and hears
   // when one command of its own spent hundreds of them (server/ghSpendHook.ts).
@@ -721,6 +742,7 @@ export function buildOptions(spec: LaunchSpec, handlers: Partial<Record<CatalogT
       ...(g.daemonReads ? { daemonReads: g.daemonReads } : {}),
       mainClone: g.mainClone,
       ...(g.privacy ? { privacy: privacyContext(g, agentEnv) } : {}),
+      ...(sshRefused ? { workerSsh: true } : {}),
       editorRunning,
       // w6266: the junction rm warning's line goes to a log that outlasts the host (the 'junctionRm' signal), not host.log.
       ...(junctionRmLog ? { log: junctionRmLog } : {}),

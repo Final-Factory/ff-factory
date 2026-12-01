@@ -947,7 +947,7 @@ export function reservedLine(places: readonly Computer[], last?: string, prefs: 
  * the portal VM does not have). `reviewRoot`: the review folder where the portal runs.
  */
 export const pinnedWork = (reviewRoot?: string) =>
-  `the review folder${reviewRoot ? ` (${reviewRoot})` : ''}, ssh to the M5 from a computer that has its key, a brief that pins it`;
+  `the review folder${reviewRoot ? ` (${reviewRoot})` : ''}, a brief that pins it`;
 
 /**
  * A note for start_agent or create_sandbox when the computer it places new work on is not the one pickComputer names,

@@ -19,7 +19,7 @@ import { FENCE_READ_ALLOW, fenceRootReadBack } from './daemonReads.ts';
 import { openChildren } from '../machine/lowIntegrity.ts';
 import { projectSlug, SLOT_HOMES_CHILD, slotProjectsLinked } from './claudeHome.ts';
 import { STORE_CHILD } from '../machine/storeLock.ts';
-import { MAC_READ_LOG_SOCKET } from '../machine/readLogNames.ts';
+import { MAC_READ_LOG_DIR } from '../machine/readLogNames.ts';
 import { sharedLockParents, sharedLockRel } from '../machine/sharedLockPaths.ts';
 
 export const SANDBOX_EXEC = '/usr/bin/sandbox-exec';
@@ -151,8 +151,10 @@ export const PREF_RULES = [";; preferences through cfprefsd are refused too (w56
  * w7024: a worker never reaches the read log's root helper (machine/macReadLog.c, docs/worker-fence.md "The read log"): its
  * socket serves the daemon's uid, so without this a fenced worker of that uid could connect and take the one client place,
  * which stops the log. The helper refuses a sandboxed peer and one below an agent host too; this is the fence's own half.
+ * w7367: every daemon of the account has its own helper instance and socket in that run folder (ffw-readlog[-<name>].sock),
+ * so the rule covers the folder.
  */
-export const READ_LOG_SOCKET_RULES = [';; the read log helper\'s socket is the daemon\'s alone (w7024)', `(deny network-outbound (remote unix-socket (path-literal ${lit(MAC_READ_LOG_SOCKET)})))`];
+export const READ_LOG_SOCKET_RULES = [';; the read log helpers\' sockets are the daemons\' alone (w7024, w7367)', `(deny network-outbound (remote unix-socket (subpath ${lit(`${MAC_READ_LOG_DIR}/run`)})))`];
 
 export function seatbeltProfile(f: WorkerFence, own?: OwnTranscript): string {
   const home = (p: string) => mac.join(f.home, p);
@@ -278,7 +280,9 @@ export function fenceFor(o: { setting?: string; root?: string; platform?: NodeJS
  * What a fenced agent's environment adds: Claude Code's own temp (task output, its /tmp/cc-socks messaging socket) moves
  * into the root, and the auto-updater, which writes ~/.local/share/claude, is off. TMPPREFIX: zsh writes each here-document
  * to /tmp/zshXXXXXX, which the fence refuses (w5397, m5: "can't create temp file for here document: operation not
- * permitted"); its files go to <root>/tmp/zshXXXXXX instead, and zsh removes each once read. uv's folders
+ * permitted"); its files go to <root>/tmp/zshXXXXXX instead, and zsh removes each once read. Both are the fallback only
+ * (w5616): an agent's own temp folder sets them for itself (cleanup.ts sessionTempEnv), and the daemon spreads this env
+ * before it, so one slot's here-documents and sockets are not in a folder every slot writes. uv's folders
  * (w5693, w5745) are not set here: machine/sharedCaches.ts sandboxUvEnv gives every sandbox agent, fenced or not, and its
  * editor the workers' ones, by one rule.
  */
@@ -331,7 +335,7 @@ export function ownTranscriptOf(f: WorkerFence, o: { args: string[]; cwd?: strin
  */
 export function fenceSpawner(f: WorkerFence, run: typeof spawn = spawn, log: (line: string) => void = (l) => console.warn(l)) {
   return (o: SpawnOptions): SpawnedProcess => {
-    fs.mkdirSync(fenceEnv(f).CLAUDE_CODE_TMPDIR, { recursive: true });
+    fs.mkdirSync(o.env.CLAUDE_CODE_TMPDIR ?? fenceEnv(f).CLAUDE_CODE_TMPDIR, { recursive: true });
     const [cmd, ...args] = fencedArgv(f, o.command, o.args, ownTranscriptOf(f, o));
     const child: ChildProcess = run(cmd, args, { cwd: o.cwd, env: o.env as NodeJS.ProcessEnv, signal: o.signal, stdio: ['pipe', 'pipe', 'pipe'] });
     let tail = '';

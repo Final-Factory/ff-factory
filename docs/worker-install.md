@@ -657,8 +657,8 @@ ignored to the default at startup (measured on CI, node 24, review w7333), so de
 instead. A kill that no process sees (TerminateProcess on Windows, SIGKILL) still leaves the file, and the next take
 breaks it as stale, as here. Whether LothDesktop's updater crashed on its next write
 (which the `exit` release now covers) or was ended by Windows with its ssh session (which it cannot) is not known: it
-printed nothing in its last 13 minutes, and either way the stale-lock break is what cleared it. Run a
-hand or ops update over ssh in the foreground of one call, or detached from the session (a scheduled task, `setsid`), never
+printed nothing in its last 13 minutes, and either way the stale-lock break is what cleared it. A person or the ops worker runs a
+hand or ops update over ssh (a worker never does: its ssh is refused, w7344, and it hands the update up) in the foreground of one call, or detached from the session (a scheduled task, `setsid`), never
 as a background job of a turn that can end: ending the client ends the update partway.
 
 **The portal's ssh deploy takes the same lock** (w7143). `server/machineDeploy.ts deploy` (add a machine, or redeploy one,
@@ -1089,8 +1089,9 @@ What `worker.ts tools` does (`server/agentTools.ts` `publishAgentTools`):
    kept when its whole-tree stamp and labels check, replaced otherwise. **On the agents' PATH (w7183)**: once its stamp checks (on Mac
    and Linux, once its `rustc` and `cargo` are files), the daemon puts its toolchain `bin` first on every agent's PATH, after the
    pinned python, and names it in `FF_PINNED_RUST_BIN`, so `cargo`, `rustc`, `cargo clippy` and `cargo fmt` are 1.94.0 itself,
-   with no rustup proxy. `RUSTUP_HOME` is not set (nothing writes the Medium copy) and `CARGO_HOME` stays the agent's own (the
-   slots' `<root>/cache/cargo`). ffu's `rust-toolchain.toml` asks for 1.94.0, so a slot needs no second toolchain. `ffu-slot
+   with no rustup proxy. `RUSTUP_HOME` is not set (nothing writes the Medium copy), except under worker isolation's home
+   part, which names the pinned copy's `rustup` folder so a worker reads nothing in `~/.rustup` (w7393, docs/worker-fence.md),
+   and `CARGO_HOME` stays the agent's own (the slots' `<root>/cache/cargo`). ffu's `rust-toolchain.toml` asks for 1.94.0, so a slot needs no second toolchain. `ffu-slot
    take` says which Rust a checkout gets; when the checkout's `rust-toolchain.toml` asks for another channel it takes the folder
    off PATH again for that shell (the computer's rustup then picks that channel, as before) with a `WARNING` (and a note when the folder was not found on PATH, so PATH is as it was). A zsh whose `~/.zshenv` sources
    rustup's `~/.cargo/env` puts `~/.cargo/bin` ahead of the pinned bin only when the agent's PATH had no `~/.cargo/bin` before
@@ -1205,7 +1206,9 @@ What it takes from a worker: nothing. No arguments (the task and units name a fi
 
 It writes `status` (`at`, `os`, `machine`, `sha`, `local`, `repo`, `effective`, `result`, `would`; under enforce on Windows
 also `enforce`, `made`, `skipped`, `failed`, `node`) and `runner.log` (the last 400 to 800 lines) in its folder; both are
-readable by every account, so an unelevated update reads them.
+readable by every account, so an unelevated update reads them. Because any account may hold `runner.log` open, the
+log is best-effort (w7374): a line that cannot be written in three tries is dropped, and the run goes on to its status
+and to enforce; trimming the log is skipped the same way.
 
 **How an update places it (Windows, w7327).** The runner goes in only through the update's one administrator step,
 alongside the other helpers. Until w7327 a runner that was not the install's (`stale`) or not there was never counted as
@@ -1249,8 +1252,8 @@ What the read believes (review w7353):
   `BASELINE_FETCH_FAILED`, written with `effective=off`) says nothing of main's cap, so under local enforce it still counts
   as replacing itself rather than raising a prompt. Any other failure stays from hour to hour and never replaces the
   runner, so it is drift (review w7356). A step that has just set the runner up started its task, so the read straight
-  after it notes `not-running` as started, not as declined. It is still noted: a runner that never writes its status (a
-  worker holding `runner.log` open stops it) is then not asked for at every update, and the update's report clears the
+  after it notes `not-running` as started, not as declined. It is still noted: a runner that never writes its status (one
+  stopped on purpose; before w7374, a worker holding `runner.log` open stopped it too) is then not asked for at every update, and the update's report clears the
   note once a sure read finds it running (review w7364).
 - **A file that is there is read, or it is an entry.** Users may read `runner.conf` and `status`, so any user may hold one
   open with no sharing. A read that fails on a file that is there (not "no such file") is `baselineRunner locked
@@ -1296,6 +1299,19 @@ runner has just checked, the trust is the same as warn's: main on GitHub over ht
 *Status timing.* The runner writes `status` after node returns. A run whose refresh re-registers this very task (the
 runner's own) may be ended before that; the next hour's runner, now the new one, writes it, and `runner.log` has a line
 before node runs. Not verified: whether `schtasks /create /f` ends a running instance of the task it replaces.
+
+**The old runner's code cache** (w7327, LothDesktop 2026-12-01): a runner from before review w7275 N5 kept the archive's
+links in `code\<sha>` (AGENTS.md, a link to CLAUDE.md), and the install step's folder check refuses any link, so no update
+could replace that runner. The install step now removes the links in `code` first (`baselineClearCodePs`), and nothing
+else, only when the folder and `code` pass the runner's own rule (no link, owned by Administrators or SYSTEM, nobody else
+granted more than read and run; unlike the runner's own rule, never the account running the step, which elevated
+is the person's and may be the one workers share: review w7388 P1). It never follows a link: each entry is looked at first, a link is removed as itself, and
+only a folder that is no link and passes the same rule is walked into, so nobody but an administrator can swap it for a
+link mid-walk (review w7387 P2); one that fails stops the walk with `FFW-KEPT`. Every file stays, since the keep check of
+w7354 reads main's runner from `code\<sha>`. Otherwise it leaves everything, and the folder check refuses as before.
+Linux and macOS need none of this: their step (`baselineStep.sh`) refuses links only at the folder's top (`-maxdepth 1`),
+so a deeper root-owned link from an old runner passes it, and git archives carry no hard links for its `-links +1` check.
+(Their runner removes the archive's links only since e473283b; the first one, 3437aeef, kept them, and that is still fine.)
 
 *Not done here:* the update does not know that the runner owns a step (no "ownership"): an update's own administrator steps
 still ask as before, and its line says which ones enforce does not make. Turning enforce on for a machine is a PR of its own

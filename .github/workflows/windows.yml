@@ -53,6 +53,8 @@ on:
       - 'server/machineDeploy.ts'
       - 'server/machineDeployWin.test.ts'
       - 'server/machineDeployWin.ts'
+      - 'server/workerSsh.test.ts'
+      - 'server/workerSsh.ts'
       - 'server/updateLockRemote.test.ts'
       - 'server/updateLockRemote.ts'
       - 'scripts/worker/updateLockHold.ts'

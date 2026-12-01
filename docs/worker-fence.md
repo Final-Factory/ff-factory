@@ -240,8 +240,9 @@ project folder and its `<id>/` folder; w5563, docs/transcript-seal.md), and from
 `<root>/repo` stays writable: each sandbox is a git worktree of it, and git keeps the worktree's index, objects and refs
 there. With `repo` read-only (the first version of #1115), a fenced commit in a sandbox failed: "Unable to create
 '.../repo/.git/worktrees/s1/index.lock': Operation not permitted" (w5333, measured on a stand-in root; the live test
-in `server/workerFence.test.ts` now commits in a worktree). The harness's own text guard keeps a careless agent's tools off it, which a script file gets past. The agent's environment adds `CLAUDE_CODE_TMPDIR=<root>/tmp/claude-code` (Claude Code's task output
-and its `/tmp/cc-socks` messaging socket move there) and `DISABLE_AUTOUPDATER=1` (the updater writes `~/.local/share/claude`). uv's folders are not set by the fence: `sandboxUvEnv`
+in `server/workerFence.test.ts` now commits in a worktree). The harness's own text guard keeps a careless agent's tools off it, which a script file gets past. The agent's environment adds `CLAUDE_CODE_TMPDIR` (Claude Code's task output
+and its `/tmp/cc-socks` messaging socket move there): an agent's own temp folder, `<root>/tmp/ffa-<id>`, on every OS
+(w5616, `sessionTempEnv` in `server/cleanup.ts`), or `<root>/tmp/claude-code` for a launch without one. It also adds `DISABLE_AUTOUPDATER=1` (the updater writes `~/.local/share/claude`). uv's folders are not set by the fence: `sandboxUvEnv`
 gives every sandbox agent and its editor the workers' ones (w5693, w5745; docs/worker-root.md 2.8).
 
 ## Reads: the daemon's folder, secrets and root.json are closed (w5546, every OS)
@@ -631,9 +632,17 @@ folder and flags it, refusing nothing. It logs paths and the reading program onl
   id (letters, digits, `.`, `_` and `-`, at most 64) names nobody, and a process below a live host is always named by its
   host, never by its environment.
 - The allowlist: the work folder; `%SystemRoot%`, `%ProgramFiles%`, `%ProgramFiles(x86)%` and `%ProgramData%` (lothsahn's
-  w6599 answer kept ProgramData readable); a drive's root and the folders above the work folder, as paths only. Each entry
-  carries its reason in the code. Profiles (`C:\Users\...`) and Public are not on it: a read there is what the log is for. A
-  new entry comes by a harness PR with its reason (lothsahn: "Workers should have to justify allowlists for files or folders
+  w6599 answer kept ProgramData readable); every drive's root and the folders above the work folder, as paths only. Each
+  entry carries its reason in the code. From LothDesktop's tally (report r411), lothsahn on 2026-12-01: "Allow r411's (a)
+  list in w6599's fence, nothing more", so it also holds: Unity's per-user caches (`%LOCALAPPDATA%\Unity`,
+  `AppData\LocalLow\Unity`, `.mono`); `.terminfo`; `C:\Users\Default` and `C:\Users\Public`; `C:\Users`, the INetCache and
+  INetCookies folders and every folder on PATH, each the folder alone; and, when the daemon's folder is outside the work
+  folder (LothDesktop's `D:\work\ffw\daemon`), its `gh-app\bin`, `src`, `app`, `logs`, `python-*` and `node*`. Two more are
+  decided in the daemon, not the helper (`readAllowedFor`): a program lookup in a PATH folder (`<dir>\<name>` with a PATHEXT
+  extension or `.lnk`, and msys's `<dir>.exe`/`<dir>.lnk`; a file without one stays flagged, since a lookup cannot be told
+  from a read by its path), and a run's own `gh-app\sessions\<its session>` (another session's stays flagged). The rest of
+  the profile (`.ssh`, `.netrc`, `.claude`, `.gitconfig`, AppData), the daemon's `gh-app`, `hosts`, `secrets` and
+  `daemon.json`, and git's walk up above the daemon's folder (a harness fix, w7343) stay flagged. A new entry comes by a harness PR with its reason (lothsahn: "Workers should have to justify allowlists for files or folders
   they can access--then have those added to the harness as needed"), never granted ad hoc.
 - daemon.json `readLog`: `warn` (unset: the default) or `off`, which starts no session and stops one an earlier daemon left
   behind (with the elevated helper, the daemon then never opens its pipe, and the helper starts no session without a client);
@@ -717,6 +726,19 @@ which needs Full Disk Access (eslogger(1)). So, as on Windows, only a small help
   - the step runs the installed daemon's own code as root, the same trust as the installer itself.
 - Linux is a later stage.
 
+**Several daemons of one account (w7367).** One account can run several daemons (`com.fffactory.daemon`, `.light-tree`,
+`.lens-scout`), and the helper's peer check binds each helper to one daemon's launchd job. So each daemon gets its own
+helper instance, named from its service (`readLogInstance`, `machine/readLogNames.ts`). The main service keeps today's
+names: label `com.finalfactory.readlog`, socket `run/ffw-readlog.sock`. `com.fffactory.daemon.<x>` (`<x>` is
+`[a-z0-9][a-z0-9-]{0,31}`; any other name has no instance and the install says so) gets label
+`com.finalfactory.readlog.<x>`, plist `/Library/LaunchDaemons/com.finalfactory.readlog.<x>.plist` and socket
+`run/ffw-readlog-<x>.sock`. The folder, its `bin/` and `helper.log` are shared; each plist names its own `bin/ffreadlog-<hash>`,
+and an install keeps the builds another plist names. `remove` takes only its own plist and socket, and the folder only with
+the last `com.finalfactory.readlog*.plist`. The peer check of each instance is unchanged, and no instance is a new
+privileged component. The daemon reads its service from `root.json` and connects to its own instance's socket
+(`ReadLog` in `machine/readLog.ts`); messages name its label. The fenced worker's profile denies the whole `run/` folder.
+Windows is untouched.
+
 ### The read log on Linux (w7025)
 
 Same records, caps, files and off switch as Windows above; only the helper differs.
@@ -792,12 +814,131 @@ Same records, caps, files and off switch as Windows above; only the helper diffe
 - CI's `Read log as root (Linux)` job runs the real helper and the real unit as root
   (`FF_READLOG_ROOT_TEST=1`); everywhere else those tests are skipped.
 
+**Several daemons of one account (w7367).** The same split as on macOS: one unit per daemon, named from its service. The main
+daemon keeps `ffw-readlog.service`, `RuntimeDirectory=ffw-readlog` and `/run/ffw-readlog/readlog.sock` (its ExecStart is
+unchanged, with no `--socket`). `com.fffactory.daemon.<x>.service` gets `ffw-readlog-<x>.service`, `RuntimeDirectory=ffw-readlog-<x>`
+and `--socket /run/ffw-readlog-<x>/readlog.sock`; `readLogUnit.sh add <uid> <unit> <sha>` derives that from the unit and
+refuses a unit that is not a daemon's. `linuxReadLog.py` serves only `/run/ffw-readlog[-<x>]/readlog.sock`. The helper
+folder `/usr/local/libexec/ffw-readlog` is shared: an update keeps every `ffreadlog-<sha>.py` a unit names, and
+`readLogUnit.sh remove [<unit>]` removes one instance, and the folder only when no `ffw-readlog*.service` is left. The peer
+check (uid, no_new_privs off, cgroup leaf equal to the unit) is unchanged. The daemon's messages name its own unit. One
+limit: `--deny-unix` takes no globs, so a fenced worker's Landlock denies only `/run/ffw-readlog`, not the other daemons'
+sockets; for those the helper's no_new_privs refusal is what holds.
+
 **The ops worker is not a fenced worker** (w7015, lothsahn, 2026-11-29: "allow ops workers to always read. The C drive
 ... This is just for reads"). The fences and the read log here bind the sandbox workers, whose C: rules are unchanged. The
 portal's ops worker, over ssh, may always read C: on every machine (listings, logs, config, scheduled tasks), and never
 writes, modifies or deletes there ([ops-worker.md](ops-worker.md#c-on-every-machine-read-always-never-write-w7015)). No fence
 code changed for it. Reading to diagnose needs no approval either (w7289): `ops_worker send` with `diagnose: true` opens a
 read-only diagnosis job in any turn of its person's orchestrator; that changes nothing here.
+
+## Workers do not use ssh (w7344, every OS)
+
+lothsahn (w7344): "Only the ops worker uses ssh; workers' ssh to other machines is refused." ssh reads the person's own
+`~/.ssh` (its config and every private key) wherever it runs: on LothDesktop the read log (above) counted 258 ssh.exe
+reads of `C:\Users\Lothsahn\.ssh` by four worker sessions on 2026-11-30 and 72 by one on 2026-12-01 (measured, about 24
+files a run), from `ssh` to another machine, a git remote over ssh and tests that fetch an ssh URL.
+
+The switch is per machine, daemon.json `workerSsh`: `refuse`, or `off` (unset, the default and the way back). The ops
+worker sets it with `machine_update worker_ssh refuse` (installer `--worker-ssh`, install.ps1 `-WorkerSsh`); the daemon
+says its mode at start (`worker ssh: refuse ...`) and puts `FF_WORKER_SSH=refuse` in each run's spec
+(`machine/daemon.ts runSpec`), so a session started after the change gets it, in an agent host that outlived a daemon
+restart too. Under `refuse`, for every session the machine's daemon starts (sandbox and light-folder workers,
+reviewers, standing agents, and the subagents and forks inside them; `server/launch.ts buildOptions`):
+
+- **The guard refuses** (`server/workerSsh.ts checkWorkerSsh`, in `sandboxGuard`'s shell chain) a Bash, PowerShell or
+  Monitor command that runs ssh, scp, sftp, slogin, sshpass, mosh, autossh, ssh-add, ssh-copy-id, ssh-keygen, plink, pscp, psftp, putty or
+  kitty (any path, `ssh.exe` included; `ssh -V` alone is allowed), `tailscale ssh`, rsync over ssh (`-e`, or a
+  `host:path`), PowerShell remoting over ssh (`-HostName`, `-SSHTransport`), git, git-lfs or gh with an ssh URL
+  (`git@host:path`, `ssh://`, `git+ssh://`) or core.sshCommand, `gh config set git_protocol ssh`, `gh auth --git-protocol
+  ssh`, `gh ssh-key`, a `git config url.<ssh base>.insteadOf`, a tool that fetches (npm, pip, cargo, curl, wget ...) with an `ssh://`,
+  `sftp://` or `scp://` URL, `python -c` or `node -e` code that starts ssh, and a command that sets, clears or un-exports
+  GIT_SSH, GIT_SSH_COMMAND, GIT_SSH_VARIANT or SSH_AUTH_SOCK, or empties the environment (`env -i`). Every stage of a
+  pipeline is judged, past shell keywords, grouping and function heads (`do ssh`, `(ssh m5)`, `f(){ ssh m5; }`), and so
+  are ssh clients run by xargs, parallel, watch, `find -exec` or Start-Process, shell payloads (`bash -c`, `powershell
+  -Command`, `cmd /c`), `eval` and `Invoke-Expression` strings, `wsl <cmd>`, `-EncodedCommand`, and command substitutions
+  (`$(…)`, backticks, `<(…)`), three deep (the review of w7363 found the pipeline and substitution forms passed).
+  Since the review of w7365 the rule is also turned around (`bareSsh`): an ssh-client word (sshfs too) anywhere in a stage
+  counts as run, wherever it stands (`$r = ssh m5`, `timeout -s TERM 30 ssh m5`, `sudo -u x ssh`, `% { ssh $_ }`,
+  `Invoke-Command -ScriptBlock { ssh m5 }`, `flock /tmp/l ssh m5`), and so does one at the head of a quoted string a runner
+  or shell takes (`watch "ssh m5"`, `timeout 30 bash -c "ssh m5"`). Text fed to a shell's stdin (`echo "ssh m5" | bash`,
+  a heredoc into `sh`, `"…" | iex`) is judged whole, heredoc body included. Allowed: the words of a read, print, list or
+  process verb (grep, rg, echo, Write-Output, which, Get-Command, `command -v`, ls, cat, sed, Get-Process, taskkill ...),
+  except PowerShell code in their arguments (`Write-Output (ssh m5)`), a quoted value of an ordinary flag
+  (`--title "ssh to m5"`), and git and gh, which `checkGit` judges (`-c url.<ssh base>.insteadOf=…` included).
+  Commit messages and PR bodies are not judged (`withoutTextArgs`), nor a search, a `git log --grep` or an `echo` that
+  only names ssh or an ssh URL. Known limits, since the guard is a seatbelt over what an agent writes: hidden spellings
+  (`s\sh`, `$'ssh'`, a variable naming the program, a `case` arm) and script files are not followed; the PATH barrier
+  below covers them. Three review rounds (w7363, w7365, w7372) each found new shapes, so the rule is the early message
+  and the PATH barrier is the control.
+- **The PATH barrier** (`ensureSshRefuse`, `sshRefusePathEnv`; w7366's proposal, made part of w7344 in round 4): the agent
+  host writes `<root>/tools-medium/ssh-refuse` before the agent starts, with a refusing `ssh`, `scp` and `sftp` that print
+  the route and exit 255: a POSIX sh script each, and on Windows an `ssh.cmd`, `scp.cmd` and `sftp.cmd` and an `ssh.exe`,
+  `scp.exe` and `sftp.exe` beside them. The `.exe` programs are needed because CreateProcess (python's `subprocess`,
+  node's `spawn` without a shell, .NET `Process.Start`, `ssh.exe` typed by name) searches PATH for `ssh.exe` and never
+  tries `.cmd` (w7375's review, measured on BEAST). They are built from `REFUSE_CS` by the C# compiler of .NET Framework 4,
+  which every Windows 10 and 11 carries (3.5 KB, 0.3 s on LothDesktop), and built again only when it changes. Both worker
+  fences keep `tools-medium` read-only (the daemon's own shims sit beside it, `machine/pathFence.ts`). On macOS and Linux
+  a fenced worker can still chmod there (Landlock has no right for a mode), so each launch mends the folder's and shims'
+  modes, and the daemon puts them back while it runs (`guardShimModes`, as for its own shims). A folder that cannot be
+  made starts no worker (fails closed; the way back is `machine_update worker_ssh off`). The folder goes first on every
+  spelling of the agent's PATH, which PowerShell, cmd and CreateProcess search in order (measured on LothDesktop:
+  `Get-Command ssh` names the shim, ahead of `System32\OpenSSH\ssh.exe`, exit 255). A login shell's profile puts
+  `/usr/bin` back in front (Git Bash's `/etc/profile`; macOS `path_helper`): measured, the Bash tool's snapshot PATH on
+  LothDesktop has `/usr/bin` before the inherited PATH. So `CLAUDE_ENV_FILE` (a script Claude Code runs before each Bash
+  command, after the snapshot) puts the folder first again; a `CLAUDE_ENV_FILE` the agent already had runs first from it.
+  Any ssh started by name, however a command spells it (`bash -xc "ssh m5"`, `& (Get-Command ssh) m5`, `watch -t "ssh
+  m5"`, a script, `subprocess.run(['ssh', ...])`, rsync's own ssh, Git Bash's git with no GIT_SSH_COMMAND), runs the
+  refusal (`workerSsh.test.ts`, "the PATH barrier on this OS", runs each in real bash, PowerShell, cmd, node and .NET).
+  Side effect: PowerShell commands no longer get variables from SessionStart hooks' `CLAUDE_ENV_FILE` lines (Claude Code
+  copies them only when every line is a plain assignment, and ours reads `$PATH`); no FF plugin writes one. Not
+  measured: whether a Monitor command runs `CLAUDE_ENV_FILE` first; if it does not, its shell has the login profile's PATH
+  (`/usr/bin` first in Git Bash and macOS), and only the guard's text check stands there.
+- **What worker isolation adds** (w7343's `workerIsolation` `home`, on LothDesktop since 2026-12-01 06:08Z; measured there
+  with `ssh -v -G`, which reads config and names the files without connecting): Git Bash's `/usr/bin/ssh` takes its home
+  from HOME (Git for Windows' `db_home: env`), so a worker's finds `~/.ssh` in its own home, which has none: no keys,
+  config or known_hosts of the person's. Windows' `System32\OpenSSH\ssh.exe` ignores HOME and USERPROFILE and reads the
+  account's profile (`C:\Users\<person>\.ssh\known_hosts`, measured with both set to a probe folder), and OpenSSH on
+  macOS and Linux takes the home from the account database (`getpwuid`), not HOME. So isolation alone stops only Git
+  Bash's ssh; the barrier is what stops `ssh` by name everywhere.
+- **The gap left**: these skip the barrier and, but for Git Bash's ssh under isolation, read the person's `~/.ssh`:
+  - a program named by its full path (`C:\Windows\System32\OpenSSH\ssh.exe`, `/usr/bin/ssh`), or a command that
+    rebuilds its own PATH;
+  - a login shell started inside a command (`bash -l -c`, a `#!/bin/bash -l` script, `zsh -l` on macOS), whose profile
+    puts `/usr/bin` first again (measured in Git Bash; on Debian `/etc/profile` sets PATH outright), and `command -p
+    ssh`, which uses the system's default PATH (measured in Git Bash);
+  - Git's own launchers named by full path (`<Git>\bin\bash.exe`, `bin\sh.exe`), which put `/usr/bin` first (w7381's
+    review, measured on BEAST); the `bash` a worker's PATH finds is `usr\bin\bash.exe`, which is refused;
+  - `ssh-keygen`, `ssh-add` and `ssh-keyscan` by name, which have no stub (the guard refuses them by text); none of them
+    logs in to another machine.
+
+  Git started from PowerShell or cmd (`Git\cmd\git.exe`, whose launcher puts Git's `/usr/bin` first for git's
+  children) is not a gap: with GIT_SSH_COMMAND removed, git finds the refusing `ssh.exe` first (w7381's review on BEAST,
+  and measured on LothDesktop: `git ls-remote ssh://…` from both shells printed the refusal).
+
+  What covers them: the guard rule, where the command it reads shows the ssh word (an `ssh.exe` at any path is a client
+  word), and GIT_SSH_COMMAND for git while it stays set; nothing covers them hidden from the guard (built in a variable,
+  written in a script file). Closing it needs the OS to say no (a worker account of its own without read access to the
+  person's `.ssh`), which is outside w7344.
+- **The worker's git never falls back to ssh** (`workerSshGitEnv`): command-scope config (GIT_CONFIG_COUNT, appended
+  after the gh shim's credential entries) rewrites GitHub's ssh spellings (`git@github.com:`, `ssh://git@github.com/`,
+  `git+ssh://git@github.com/`, `ssh://github.com/`) to `https://github.com/`; GIT_SSH_COMMAND is a command that prints
+  the route and fails before any ssh runs (GIT_SSH_VARIANT `ssh`); GIT_SSH and SSH_AUTH_SOCK are removed. This covers
+  git started by scripts and tests too, which the guard does not see.
+
+The refusal names the route: a step on another machine goes up to the orchestrator for the ops worker (in the report, or
+`hand_up_requests`), or through the portal's scoped operations (`request_pair`, `timed_run`, `publish_attachment` and
+`fetch_attachment`, the ops tools); git uses an https remote (`git remote set-url origin
+https://github.com/<owner>/<repo>.git`), which the gh shim's credential pushes.
+
+**The ops worker keeps its ssh.** It runs on the portal host through `opsOptions` (`server/agents.ts`) with its own
+`opsGuard`, not `buildOptions`, so neither part reaches it; its ssh targets stay checked by `noSshTargetProblem`.
+Orchestrators and the dispatcher run there too and are not workers.
+
+Known limits: a program named through a variable (`$SSH host`) or run from a script file (`bash x.sh`, a Python
+script) is not followed by the guard, though git's ssh still refuses; a program a worker builds itself that opens ssh is
+not caught by the guard; the read log (above) shows it. The PATH barrier (above) catches ssh by name from scripts too;
+"The gap left" says what it does not catch.
 
 ## Owner secrets: gh login, ~/.ssh, browsers, the Keychain (w5548, w5553, w5560)
 
@@ -1138,6 +1279,26 @@ The watch sees two levels, so a worktree's writes deeper in `repo` (objects, ref
 counted. Atomic temps (`<name>.tmp.<random>`) used up `claude/`'s 20 names an hour four times that day. Since
 `ATOMIC_TMP` (`machine/slotCaches.ts`) they key and log as the file they become.
 
+m5's warn day, 2026-11-29 00:07:58 to 18:00:22 UTC (macOS; read by w5616's second worker): 640 lines.
+
+| Folder | Lines | What writes it | Route |
+|---|---|---|---|
+| `tmp/zshXXXXXX` | 258, plus 8 of the 20-names cap | zsh here-documents of every worker (`TMPPREFIX=<root>/tmp/zsh` from the macOS fence's env) | done: each agent's own temp folder (below) |
+| `claude/` top and `sessions`, `shell-snapshots`, `plugins`, `backups`, `session-env` | 212 | every Claude Code session | a Claude home per slot (`slotClaudeHome`, below) |
+| `tmp/claude-code` | 20 | Claude Code's temp and messaging socket (`CLAUDE_CODE_TMPDIR` from the macOS fence's env) | done: each agent's own temp folder (below) |
+| `unity-slots/shell-groups` | 20 | each worker's shell (`machine/shellGroups.ts`) | the daemon's rpc, or a per-slot folder |
+| `repo/config`, `FETCH_HEAD`, `objects` | 24 | git in a worktree sandbox | slot repos and `store_lock on` |
+| `test-history/` | 14 | the game repo's test recorder | the daemon writes it, or a per-slot folder |
+| `ffu-sandboxes`, `cache/cargo`, `tmp/bench-status`, `home/.unity-mcp` | 9 | ffu-slot, cargo, the bench queue client, the editor's HOME | `tmp/bench-status`: done, a worker's ticket keeps it in its own temp folder (`benchStatusDir`); the rest each its own route |
+
+**Session temp for zsh and Claude Code** (w5616, every OS). `sessionTempEnv` (`server/cleanup.ts`) gives each agent
+`TMPPREFIX=<its temp>/zsh` and `CLAUDE_CODE_TMPDIR=<its temp>` beside TMP, TEMP and TMPDIR, and the daemon spreads
+the fence's env before it (`machine/daemon.ts`, the agent launch env), so the two shared folders are only the fallback
+of a launch with no temp folder of its own. Claude Code (2.1.299, measured in its bundle) keeps its socket at
+`<CLAUDE_CODE_TMPDIR>/cc-socks/<pid>.sock` when that path is at most 103 bytes, else in `/tmp`; with a 36-character
+session id under `/Users/<name>/ffw/tmp` it is about 90 (`server/w5616SessionTemp.test.ts`). On Linux
+`XDG_RUNTIME_DIR`, when set, still holds the socket.
+
 **Signals and abstract sockets on Linux.** Every Landlock run is scoped for signals at ABI 6+ (`SCOPE_SIGNAL`), and
 each worker is its own domain. So a worker's signal to the daemon or to a peer slot's processes is already refused:
 `kill -0` of the daemon from a worker gave "Operation not permitted" (biscuit, 2026-11-28). `ff-landlock.py
@@ -1225,9 +1386,18 @@ parts joined by `+`, each its own switch (server/workerIsolation.ts):
   portal, `GIT_CONFIG_GLOBAL` is left unset, so commits keep an author. Stdio MCP servers get the agent's TMP, TEMP and
   TMPDIR, and their own env still wins (the Unity MCP server sets its own home). Nothing of the person's is copied.
 - **home.** This part includes configs. It sets `HOME` (and `USERPROFILE`, `HOMEDRIVE` and `HOMEPATH` on Windows) to that
-  folder, so curl, git-lfs and the rest stop looking for a netrc in the person's profile. Tool folders that default
-  under HOME and exist in the person's home stay where they are, named outright: `RUSTUP_HOME`, plus `PYENV_ROOT`,
-  `NVM_DIR` and `UV_PYTHON_INSTALL_DIR` on macOS and Linux. A launch with no `CLAUDE_CONFIG_DIR` (the legacy `~/.claude`)
+  folder, so curl, git-lfs and the rest stop looking for a netrc in the person's profile. `RUSTUP_HOME` is the
+  installer's pinned Rust in the root (w7393; w7004 and w7183 place it: `<root>\tools\rust\rustup` on Windows,
+  `<root>/daemon/rust-<toolchain>/rustup` on macOS and Linux), found from the daemon's `FF_PINNED_RUST_BIN`, with its
+  `rustup` put on PATH right after that toolchain's `bin`; `CARGO_HOME` stays the daemon's `<root>/cache/cargo`. The
+  RUSTUP_HOME it had before (one set outside the root, else the person's `~/.rustup` when it exists) is kept in
+  `FF_RUSTUP_HOME_BEFORE`: workers cannot write the pinned copy, so a checkout that asks for another toolchain uses that one
+  again (`ffu-slot take` does it with a WARNING; by hand, `export RUSTUP_HOME="$FF_RUSTUP_HOME_BEFORE"`). A RUSTUP_HOME
+  already inside the root is left as it is. Where no pinned Rust is placed, `~/.rustup` stays named outright as before
+  and the agent host logs a `worker isolation: RUSTUP_HOME stays at the person's ...` line. The other tool folders that
+  default under HOME and exist in the person's home stay where they are, named outright, since the root holds no copy of
+  them: `PYENV_ROOT`, `NVM_DIR` and `UV_PYTHON_INSTALL_DIR` (uv's managed Pythons, docs/worker-root.md 2.8) on macOS and
+  Linux. A launch with no `CLAUDE_CONFIG_DIR` (the legacy `~/.claude`)
   keeps its HOME, since Claude Code would otherwise lose its plugins and login. So does a launch with no commit identity
   from the portal: git would read the generated gitconfig, which then has no `[user]`. The person's shell startup files
   (`.bashrc`, `.zshrc`) are not read under the new HOME, so PATH that only they set (brew's shellenv, `pyenv init`,
@@ -1354,7 +1524,8 @@ determined forger. The broker runs only on macOS: elsewhere there is no worker f
 (Linux `/proc`, Windows CIM) as the same user, and the daemon hands it nothing.
 
 zsh writes heredocs under `TMPPREFIX` (default `/tmp/zsh`), refused by the fence ("can't create temp file for here
-document"); the fence's environment sets `TMPPREFIX=<root>/tmp/zsh`.
+document"). An agent's own temp folder sets `TMPPREFIX=<root>/tmp/ffa-<id>/zsh` on every OS (w5616); the fence's
+environment sets `TMPPREFIX=<root>/tmp/zsh` only for a launch without one.
 
 ## The agents' PATH folders (w5863, w5899, macOS and Linux)
 

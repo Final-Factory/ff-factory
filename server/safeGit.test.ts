@@ -50,6 +50,7 @@ const NOT_GIT: Record<string, string> = {
   'server/spawnThread.ts|s.cmd': 'an agent host (node and its script), started detached by launchDetached for machine/agentHost.ts launchHost, never git (w6639)',
   'server/rerunGuard.ts|trustedGh(': 'gh (resolved from a trusted PATH, w5542)',
   'machine/ownerSecrets.ts|cmd': 'gh auth token (trustedGh, w5548)',
+  'server/workerSsh.ts|csc': 'csc.exe of .NET Framework 4 under %WINDIR%\Microsoft.NET by full path (windowsCsc), building the refusing ssh.exe on Windows (w7344)',
   'machine/steamStart.ts|exe': 'the Steam client exe from its install record (an absolute path to steam.exe that exists), never git (w6727)',
   'server/supervisorWinRig.ts|powershell!': 'the test rig\'s PowerShell (pwsh or powershell.exe, from server/testPowershell.ts) running run-daemon.ps1 for the supervisor tests, never git (w7031 moved it out of supervisorWin.test.ts)',
   'machine/lowIntegrity.ts|cmd': 'icacls (LowCopies execSync, w5838)',

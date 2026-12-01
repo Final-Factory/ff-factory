@@ -145,6 +145,7 @@ import { RunnerEnv, runnerEnvOps, runnerEnvTempDir, sameRoot, wantedEnv, withEnv
 import { moveOps, placeStateStore } from './runnerMove.ts';
 import { RunnerStart, hostFolderOf, runnerStartMode, startupEntryText } from './runnerStart.ts';
 import { type HealMark, runnerEnvHealLine, runnerHealMode } from './runnerHeal.ts';
+import { ensureSshRefuse, sshRefuseDir, workerSshLine, workerSshMode, workerSshSpecEnv } from '../server/workerSsh.ts';
 import { RunnerPlace, isFfuRunner, quietRunner, readRegistration, runnerPlaceMode, type PlaceState } from './runnerPlace.ts';
 import { LOOK_EVERY_MS as LICENSE_LOOK_EVERY_MS, LicenseHeal, licenseHealMode, realLicenseHealDeps } from './licenseHeal.ts';
 import { darwinStartedAt, hookRestartMode, linuxStartedAt, readHookEnv } from './hookRestart.ts';
@@ -401,6 +402,13 @@ export interface DaemonConfig {
    * look, so the ops worker's edit over ssh takes effect with no restart.
    */
   runnerEnvHeal?: 'off' | 'warn' | 'enforce';
+  /**
+   * w7344: only the ops worker uses ssh (server/workerSsh.ts). "refuse" has every worker session this daemon starts refused
+   * ssh, scp, sftp and git over ssh in the guard, with git's ssh program one that refuses and GitHub's ssh URLs rewritten to
+   * https; "off" (unset, unknown) does neither, the way back. Each run's spec carries it (runSpec). Set remotely by
+   * `ops_worker machine_update worker_ssh` (installer `--worker-ssh`, install.ps1 `-WorkerSsh`).
+   */
+  workerSsh?: 'off' | 'refuse';
   /**
    * w7019 stage 2: an ffu runner this daemon owns found outside <root>/ffu-runners (machine/runnerPlace.ts): "warn" (unset,
    * unknown, or daemon.json unreadable) only says it, "move" re-makes it there while it is idle (lothsahn's go, 2026-11-29:
@@ -1454,6 +1462,18 @@ export class Daemon {
     const ownerMode: unknown = cfg.runnerOwnership;
     // w7013: the runner environment heal's mode, said at start on every OS (it reads daemon.json again at every look)
     log(runnerEnvHealLine(cfg.runnerEnvHeal));
+    // w7344: daemon.json workerSsh's mode, said at start (each run's spec carries it: runSpec, server/workerSsh.ts)
+    log(workerSshLine(cfg.workerSsh));
+    // w7375's review: on macOS and Linux a fenced worker can chmod what it cannot write (Landlock has no right for a mode),
+    // so the refusing ssh folder's modes are put back while the daemon runs, as the daemon's own shims' are (w6074 E).
+    if (workerSshMode(cfg.workerSsh) === 'refuse' && process.platform !== 'win32' && cfg.root) {
+      try {
+        ensureSshRefuse(cfg.root);
+        guardShimModes(sshRefuseDir(cfg.root), { log });
+      } catch (e) {
+        log(`worker ssh: the refusing ssh folder could not be made (${(e as Error).message}); each worker launch makes it again or fails closed`);
+      }
+    }
     log(`runner ownership: ${ownerMode === 'warn' ? 'warn (daemon.json runnerOwnership)' : 'enforce'}${ownerMode !== undefined && ownerMode !== 'warn' && ownerMode !== 'enforce' ? ` (daemon.json runnerOwnership ${JSON.stringify(ownerMode)} is neither "warn" nor "enforce")` : ''} (w6861)`);
     const owners = new RunnerOwnership(
       { workerRoot: cfg.root, platform: process.platform, listed: Array.isArray(cfg.ownRunners) ? cfg.ownRunners.filter((x): x is string => typeof x === 'string') : [], mainInstall: () => readInstall(cfg.root) },
@@ -4839,7 +4859,7 @@ export class Daemon {
     const uv = spec.sandbox ? sandboxUvEnv({ ...process.env, ...spec.env }, this.cfg.root) : {};
     // w5615: with the shared lock, its own clones of the tool caches and audit folder, and player_slots.py asks the broker.
     const slotOwn = this.lockEnvFor(spec.sandbox);
-    return { ...spec, ...lock, stdioMcp: this.stdioMcpFor(spec), claudeExecutable, ...(fence ? { fence } : {}), ...(low?.transcripts ? { transcriptLabels: true } : {}), env: { ...withoutMaxEvents(spec.env, !!spec.sandbox), ...ghMachine, ...uv, ...slotOwn, ...this.agentTempEnv(info.id, !!spec.sandbox), ...(maxFile ? { FF_MAX_EVENTS: maxFile } : {}), ...slot, ...this.rpcEnv(info.id, spec.sandbox), ...app, ...(fence ? fenceEnv(fence) : {}), ...NO_CLAUDE_UPDATES, ...(claudeExecutable ? { [AGENT_CLAUDE_ENV]: claudeExecutable } : {}), ...lowVars, ...ghOwn, ...groups } };
+    return { ...spec, ...lock, stdioMcp: this.stdioMcpFor(spec), claudeExecutable, ...(fence ? { fence } : {}), ...(low?.transcripts ? { transcriptLabels: true } : {}), env: { ...withoutMaxEvents(spec.env, !!spec.sandbox), ...ghMachine, ...uv, ...slotOwn, ...(fence ? fenceEnv(fence) : {}), ...this.agentTempEnv(info.id, !!spec.sandbox), ...(maxFile ? { FF_MAX_EVENTS: maxFile } : {}), ...slot, ...this.rpcEnv(info.id, spec.sandbox), ...app, ...NO_CLAUDE_UPDATES, ...(claudeExecutable ? { [AGENT_CLAUDE_ENV]: claudeExecutable } : {}), ...lowVars, ...ghOwn, ...groups, ...workerSshSpecEnv(this.cfg.workerSsh) } };
   }
 
   /**
