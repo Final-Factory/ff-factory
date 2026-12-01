@@ -63,8 +63,9 @@ export function zshenvText(groupsDir: string): string {
     '# then the person\'s own zsh startup files load as usual.',
     'if [[ -n ${FF_SESSION_ID-} && $FF_SESSION_ID =~ \'^[A-Za-z0-9_-]+$\' ]] && zmodload -F zsh/datetime p:EPOCHREALTIME 2>/dev/null; then',
     // w5616: the sandbox's own subfolder when the daemon made it (a [[ -d ]] test only: this runs at every shell start).
+    // `! -L` (review P3-1 of #1815): -d is true for a link to a folder, so a planted link sends the shell to the top folder.
     `  typeset -g _ff_groups_dir=${q}`,
-    '  if [[ -n ${FF_SANDBOX_ID-} && $FF_SANDBOX_ID =~ \'^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$\' && $FF_SANDBOX_ID != *..* && -d $_ff_groups_dir/$FF_SANDBOX_ID ]]; then _ff_groups_dir=$_ff_groups_dir/$FF_SANDBOX_ID; fi',
+    '  if [[ -n ${FF_SANDBOX_ID-} && $FF_SANDBOX_ID =~ \'^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$\' && $FF_SANDBOX_ID != *..* && -d $_ff_groups_dir/$FF_SANDBOX_ID && ! -L $_ff_groups_dir/$FF_SANDBOX_ID ]]; then _ff_groups_dir=$_ff_groups_dir/$FF_SANDBOX_ID; fi',
     '  typeset -g _ff_groups_file=$_ff_groups_dir/$FF_SESSION_ID.tsv; unset _ff_groups_dir',
     '  typeset -ga _ff_f; _ff_f=(s "$$" "$EPOCHREALTIME" "$FF_SESSION_ID" "${FF_SANDBOX_ID-}" "${FF_MACHINE_ID-}" "${FF_WORKER_ROOT-}")',
     '  { print -r -- "${(pj:\\t:)_ff_f}" >> $_ff_groups_file } 2>/dev/null; unset _ff_f',

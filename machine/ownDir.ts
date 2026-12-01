@@ -11,7 +11,9 @@ import { isLink, removeLink } from '../server/fsLink.ts';
  *
  * w5616 (review P3-1 on ff-factory #1813): a worker could plant the link again between the remove and the mkdir, and a
  * recursive mkdir passes for a link to a folder, so `p` is checked once more after it: still not a real folder throws,
- * and the caller drops the folder's variable.
+ * and the caller decides (the history callers drop the folder's variable; the shell-groups caller keeps the top folder).
+ * This narrows the race but cannot close it: a worker that can write the top folder could swap the folder for a link after
+ * this check, before the first write. It closes only when the per-slot fence shuts the top folder (#1815 review P3-3).
  */
 export function ensureOwnDir(p: string): void {
   let st: fs.Stats | undefined;

@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { removeLink } from './fsLink.ts';
-import { ensureWorkerHome, gitconfigText, isolationEnv, isolationParts, isolationSetting, orderedPath, pinnedRustupHome, workerHomeDir, type WorkerHome } from './workerIsolation.ts';
+import { ensureWorkerHome, gitconfigText, isolationEnv, isolationParts, isolationSetting, orderedPath, pinnedRustupHome, SKILLS_MARKER, workerHomeDir, writeSkillsMarker, type WorkerHome } from './workerIsolation.ts';
 
 // w7343: each sandbox worker's own home and configs (r411), on every OS.
 
@@ -257,4 +257,32 @@ test('path: every spelling of PATH is reordered; off sets nothing', () => {
   const out = isolationEnv({ parts: isolationParts('path'), env, root: 'V:\\ffw', identity: true, personHome: 'C:\\Users\\loth', platform: 'win32' });
   assert.deepEqual(out, { Path: 'C:\\Windows;C:\\Users\\loth\\bin', PATH: 'V:\\ffw\\tools\\git;C:\\Users\\loth\\bin' });
   assert.deepEqual(isolationEnv({ parts: isolationParts('off'), env, root: 'V:\\ffw', home: HOME_WIN, identity: true, personHome: 'C:\\Users\\loth', platform: 'win32' }), {});
+});
+
+test("w7448: a worker's own home gets publish-skills' checkout marker naming FF Factory's lasting checkout, only when it exists", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'w7448-'));
+  try {
+    const h = ensureWorkerHome(root, 'slot4');
+    const marker = path.join(h.dir, ...SKILLS_MARKER);
+    // no lasting checkout yet: no marker (the skill's stop then says why)
+    assert.equal(fs.existsSync(marker), false);
+    const co = path.join(root, 'tools-medium', 'final-factory-agents');
+    fs.mkdirSync(path.join(co, '.claude-plugin'), { recursive: true });
+    fs.writeFileSync(path.join(co, '.claude-plugin', 'marketplace.json'), '{}');
+    ensureWorkerHome(root, 'slot4');
+    assert.equal(fs.readFileSync(marker, 'utf8'), `${co}\n`);
+    // a worker's edit is put back at the next launch
+    fs.writeFileSync(marker, '/somewhere/else\n');
+    assert.equal(writeSkillsMarker(root, h.dir), marker);
+    assert.equal(fs.readFileSync(marker, 'utf8'), `${co}\n`);
+    // a file where the .claude folder goes stops only the marker: the home is still made, with a warning
+    fs.rmSync(path.join(h.dir, '.claude'), { recursive: true });
+    fs.writeFileSync(path.join(h.dir, '.claude'), 'x');
+    const warned: string[] = [];
+    const again = ensureWorkerHome(root, 'slot4', undefined, { personHome: path.join(root, 'nobody'), platform: 'win32', warn: (l) => warned.push(l) });
+    assert.equal(again.dir, h.dir);
+    assert.match(warned.join('\n'), /no publish-skills checkout marker/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });

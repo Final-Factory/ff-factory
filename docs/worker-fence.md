@@ -636,10 +636,11 @@ folder and flags it, refusing nothing. It logs paths and the reading program onl
   entry carries its reason in the code. From LothDesktop's tally (report r411), lothsahn on 2026-12-01: "Allow r411's (a)
   list in w6599's fence, nothing more", so it also holds: Unity's per-user caches (`%LOCALAPPDATA%\Unity`,
   `AppData\LocalLow\Unity`, `.mono`); `.terminfo`; `C:\Users\Default` and `C:\Users\Public`; `C:\Users`, the INetCache and
-  INetCookies folders and every folder on PATH, each the folder alone; and, when the daemon's folder is outside the work
+  INetCookies folders and every folder on PATH (and, for a PATH folder that is a link or junction, its real folder: BEAST's
+  `C:\nvm4w\nodejs` is nvm's junction to `AppData\Local\nvm\v23.7.0`, w7410), each the folder alone; and, when the daemon's folder is outside the work
   folder (LothDesktop's `D:\work\ffw\daemon`), its `gh-app\bin`, `src`, `app`, `logs`, `python-*` and `node*`. Two more are
   decided in the daemon, not the helper (`readAllowedFor`): a program lookup in a PATH folder (`<dir>\<name>` with a PATHEXT
-  extension or `.lnk`, and msys's `<dir>.exe`/`<dir>.lnk`; a file without one stays flagged, since a lookup cannot be told
+  extension or `.lnk`, git's bare `<dir>\.exe`, and msys's `<dir>.exe`/`<dir>.lnk`; a file without one stays flagged, since a lookup cannot be told
   from a read by its path), and a run's own `gh-app\sessions\<its session>` (another session's stays flagged). The rest of
   the profile (`.ssh`, `.netrc`, `.claude`, `.gitconfig`, AppData), the daemon's `gh-app`, `hosts`, `secrets` and
   `daemon.json`, and git's walk up above the daemon's folder (a harness fix, w7343) stay flagged. A new entry comes by a harness PR with its reason (lothsahn: "Workers should have to justify allowlists for files or folders
@@ -1292,7 +1293,7 @@ m5's warn day, 2026-11-29 00:07:58 to 18:00:22 UTC (macOS; read by w5616's secon
 | `unity-slots/shell-groups` | 20 | each worker's shell (`machine/shellGroups.ts`) | done: each slot's own subfolder `shell-groups/<sandbox>` (below) |
 | `repo/config`, `FETCH_HEAD`, `objects` | 24 | git in a worktree sandbox | slot repos and `store_lock on` |
 | `test-history/` | 14 | the game repo's test recorder | done: each slot's own subfolder `test-history/<sandbox>` (below) |
-| `ffu-sandboxes`, `cache/cargo`, `tmp/bench-status`, `home/.unity-mcp` | 9 | ffu-slot, cargo, the bench queue client, the editor's HOME | `tmp/bench-status`: done, a worker's ticket keeps it in its own temp folder (`benchStatusDir`); `cache/cargo`: done, each slot's own clone ("Cargo home" below); the rest each its own route |
+| `ffu-sandboxes`, `cache/cargo`, `tmp/bench-status`, `home/.unity-mcp` | 9 | ffu-slot, cargo, the bench queue client, the editor's HOME | `tmp/bench-status`: done, a worker's ticket keeps it in its own temp folder (`benchStatusDir`); `cache/cargo`: done, each slot's own clone ("Cargo home" below); `home/.unity-mcp`: done, each fenced editor's own home (`editorHomeDir`, below); the rest each its own route |
 
 **Unity slots mailbox** (w5616). Two folders in `<root>/unity-slots` were written by every slot, and each now has a route that
 is a folder of the writer's own. `unity-slot run --detach` writes `job-<id>.json` and `job-<id>.exit.json` to
@@ -1328,11 +1329,16 @@ each valid-named subfolder as slot-owned (`slotOwnedTop`) but still logs a recor
 update and the game repo's recorder change (a separate game PR); until both land the shared folder keeps working.
 `ensureOwnDir` (`machine/ownDir.ts`) makes the folder: it removes a link or file planted there, and it checks the folder
 again after it makes it, because a link planted between the two steps would pass a recursive mkdir. Still not a real
-folder throws, and the caller drops the variable.
+folder throws. The history callers then drop the variable; the shell-groups caller keeps the top folder, and the
+`.zshenv` takes a sandbox's subfolder only when it is a folder and not a link (`! -L`). The re-check narrows the race but
+cannot close it: a worker that can write the top folder could still swap the folder for a link after the check, before
+the first write. That closes only when the per-slot fence shuts the top folder (review of #1815, P3-1 and P3-3).
 
 **Agent home** (w5616). With worker isolation on (w7343), a sandbox agent's HOME is `<root>/home/workers/<sandbox>`
 (`workerHomeDir`, `server/workerIsolation.ts`). `slotWriteSet` always holds it, and the warn watch skips `home/workers` as
 slot-owned (`slotOwnedTop`). The editors' entries beside it in `home` (`.config`, `.local`, `.unity-mcp`) stay watched.
+The skip is per top-level name, so a file, or a name that is no sandbox id, written at the top of `home/workers` is not
+logged either (unlike `test-history`); only the agent host writes there, outside every fence (review of #1815, P3-2).
 
 **Cargo home** (w5616). With `sharedLock` warn or on, a sandbox worker's CARGO_HOME is its slot's own clone,
 `cache/slots/<sandbox>/cargo`, made from `cache/cargo` like the other slot caches (`machine/slotCaches.ts` `SLOT_CACHE_TOOLS`),
@@ -1348,6 +1354,27 @@ biscuit's warn lines from 2026-12-01 08:00 to 13:00 UTC, after the slot Claude h
 known_marketplaces.json` 5, `tmp/bench.queue/timed.*.json` 3 and `tmp/bench-status` 1 (older game branches' bench
 client), `ffu-sandboxes` 6 (`slots.json`, `slot<N>/holder`, `repo/FETCH_HEAD`, `build-gate/claim-*`: ffu-slot), `home/
 workers/<sandbox>` 2 (above), `claude/.claude.json` and its backup 1 each, `cache/cargo/.global-cache-journal` 1.
+
+**Editor home** (w5616, every OS). A fenced sandbox editor's home was the one `<root>/home` (HOME on Linux and macOS, plus
+CFFIXED_USER_HOME; APPDATA, LOCALAPPDATA and USERPROFILE on Windows), so every slot's editor wrote the same Unity prefs, logs and
+`.unity-mcp` status folder. Each now gets `<root>/home/editors/<sandbox>` (`editorHomeDir`, `machine/editorHome.ts`: the id check
+of `workerHomeDir`; none for an invalid id), with `UNITY_MCP_STATUS_DIR` at its `.unity-mcp` and, on Windows,
+`<home>\AppData\Roaming` and `\Local`. The daemon makes it with `ensureOwnDir`, on `home/editors` first and then on the home, at each editor start
+(`Daemon.ownEditorHome`), so a link planted at either is replaced, not followed (review of #1816, P2);
+when it cannot, or the id has none, that start keeps the shared `<root>/home` and the log says so. The macOS Seatbelt profile and
+the Linux Landlock rules are built per home, so each names its own (and still the workers' other grants: `<root>/home` stays a
+worker child, so the Windows Low label and the Landlock `--rw` already cover the new folder). On Linux a home with no prefs
+is seeded from the shared `<root>/home`'s plain `prefs` files first (never a link), then from the person's home
+(`seedLinuxEditorHome`); macOS and Windows homes start empty. The daemon reads the shared status folder and each editor home's
+(`addMcpStatusDir`, at each editor start, and every one already there from the daemon's own start on macOS and Linux, with
+the shared one, whatever the fence switches say: review of #1816, P1), so an editor that ran through a daemon restart, or
+was started before the update, is still found. `slotWriteSet` always holds the slot's editor home, and the warn watch skips `home/editors` as slot-owned (the per-name skip
+of `home/workers` above: a file at the top of `home/editors` is not logged either).
+Left for the enforce stage (review of #1816, P3): a slot can write a status file in its own `.unity-mcp` naming another
+sandbox's project, and the newest file wins in `bridgeInfo`; and `bridgeInfo` reads with `readFileSync`, so a FIFO planted
+in any status folder (the shared ones included, older than this change) stalls the daemon's loop.
+`home/workers` (the agents' homes) and a worker's own `unity-slot run` editor (`FF_UNITY_EDITOR_HOME`, `workerEditorStatusDir`)
+are not moved.
 
 **Bench timing log** (w5616). `tmp/bench.queue` was the other shared folder a worker wrote: the timing audit log
 `timing.jsonl` (`logTiming` in `server/timingGuard.ts`, and the game repo's `scripts/bench/timing_gate.py`). A line now goes to

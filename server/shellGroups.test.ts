@@ -262,7 +262,7 @@ test('w5616: shellGroupsSlotDir is <slots>/shell-groups/<sandbox> for a valid id
 
 test('w5616: the .zshenv picks the sandbox folder with a [[ -d ]] test only: no subprocess, no mkdir', () => {
   const text = zshenvText('/s/shell-groups');
-  assert.match(text, /\[\[ -n \$\{FF_SANDBOX_ID-\} .*-d \$_ff_groups_dir\/\$FF_SANDBOX_ID \]\]/);
+  assert.match(text, /\[\[ -n \$\{FF_SANDBOX_ID-\} .*-d \$_ff_groups_dir\/\$FF_SANDBOX_ID && ! -L \$_ff_groups_dir\/\$FF_SANDBOX_ID \]\]/);
   assert.match(text, /\^\[A-Za-z0-9\]\[A-Za-z0-9_\.-\]\{0,63\}\$/);
   assert.doesNotMatch(text, /mkdir|\$\(|`/);
 });
@@ -275,17 +275,23 @@ test('w5616: a zsh writes into <groups>/<sandbox> when that folder exists, else 
     const home = path.join(slots, 'home');
     fs.mkdirSync(home);
     fs.mkdirSync(path.join(top, 'slot2'));
+    // A link planted at a sandbox's name (review P3-1 of #1815) is not followed: that shell writes the top folder.
+    const elsewhere = path.join(slots, 'elsewhere');
+    fs.mkdirSync(elsewhere);
+    fs.symlinkSync(elsewhere, path.join(top, 'slot7'));
     const sh = (session: string, sandbox: string | undefined) =>
       execFileSync(zshOnPath, ['-c', 'true'], { env: { PATH: process.env.PATH, HOME: home, FF_SESSION_ID: session, ...(sandbox === undefined ? {} : { FF_SANDBOX_ID: sandbox }), ...shellGroupEnv(slots, {}) }, encoding: 'utf8' });
     sh('own', 'slot2'); // its folder exists
     sh('nofolder', 'slot9'); // none made yet: the top folder
     sh('traversal', '../x');
     sh('nosandbox', undefined);
+    sh('linked', 'slot7');
     assert.deepEqual(fs.readdirSync(path.join(top, 'slot2')), ['own.tsv']);
-    assert.deepEqual(fs.readdirSync(top).filter((n) => n.endsWith('.tsv')).sort(), ['nofolder.tsv', 'nosandbox.tsv', 'traversal.tsv']);
+    assert.deepEqual(fs.readdirSync(top).filter((n) => n.endsWith('.tsv')).sort(), ['linked.tsv', 'nofolder.tsv', 'nosandbox.tsv', 'traversal.tsv']);
     assert.ok(!fs.existsSync(path.join(slots, 'x')) && !fs.existsSync(path.join(top, 'slot9')), 'the shell makes no folder');
-    // The daemon's reader finds all four, with their end lines.
-    assert.deepEqual(readShellGroups(top).map((g) => g.env.session).sort(), ['nofolder', 'nosandbox', 'own', 'traversal']);
+    assert.deepEqual(fs.readdirSync(elsewhere), [], 'nothing written through the link');
+    // The daemon's reader finds all five, with their end lines.
+    assert.deepEqual(readShellGroups(top).map((g) => g.env.session).sort(), ['linked', 'nofolder', 'nosandbox', 'own', 'traversal']);
     assert.ok(readShellGroups(top, { session: 'own' }).every((g) => g.end !== undefined));
   } finally {
     fs.rmSync(slots, { recursive: true, force: true });
