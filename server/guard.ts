@@ -319,6 +319,11 @@ export function sandboxGuard(opts: {
       if (personal) return deny(personal);
     }
 
+    // w7344 (review of w7363): the Monitor tool's command runs in a shell too, so a worker's ssh is judged there as well.
+    if (tool === 'Monitor' && opts.workerSsh) {
+      const sshMonitor = checkWorkerSsh(withoutTextArgs(String(args.command ?? '')));
+      if (sshMonitor) return deny(sshMonitor);
+    }
     if (tool === 'Bash' || tool === 'PowerShell') {
       const cmd = String(args.command ?? '');
       // w3784: no rerun of a CI job that failed in a step (a flaky test gets its cause fixed; server/rerunGuard.ts). Read

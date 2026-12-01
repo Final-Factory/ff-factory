@@ -779,14 +779,20 @@ says its mode at start (`worker ssh: refuse ...`) and puts `FF_WORKER_SSH=refuse
 restart too. Under `refuse`, for every session the machine's daemon starts (sandbox and light-folder workers,
 reviewers, standing agents, and the subagents and forks inside them; `server/launch.ts buildOptions`):
 
-- **The guard refuses** (`server/workerSsh.ts checkWorkerSsh`, in `sandboxGuard`'s shell chain) a Bash or PowerShell
-  command that runs ssh, scp, sftp, slogin, sshpass, mosh, autossh, ssh-add, ssh-copy-id, plink, pscp, psftp, putty or
+- **The guard refuses** (`server/workerSsh.ts checkWorkerSsh`, in `sandboxGuard`'s shell chain) a Bash, PowerShell or
+  Monitor command that runs ssh, scp, sftp, slogin, sshpass, mosh, autossh, ssh-add, ssh-copy-id, ssh-keygen, plink, pscp, psftp, putty or
   kitty (any path, `ssh.exe` included; `ssh -V` alone is allowed), `tailscale ssh`, rsync over ssh (`-e`, or a
   `host:path`), PowerShell remoting over ssh (`-HostName`, `-SSHTransport`), git, git-lfs or gh with an ssh URL
   (`git@host:path`, `ssh://`, `git+ssh://`) or core.sshCommand, `gh config set git_protocol ssh`, `gh auth --git-protocol
-  ssh`, `gh ssh-key`, any other tool with an `ssh://` URL, and a command that sets or clears GIT_SSH, GIT_SSH_COMMAND,
-  GIT_SSH_VARIANT or SSH_AUTH_SOCK. Shell payloads (`bash -c`, `powershell -Command`, `cmd /c`) are judged two deep.
-  Commit messages and PR bodies are not judged (`withoutTextArgs`), nor a search or an `echo` that only names ssh.
+  ssh`, `gh ssh-key`, a `git config url.<ssh base>.insteadOf`, a tool that fetches (npm, pip, cargo, curl, wget ...) with an `ssh://`,
+  `sftp://` or `scp://` URL, `python -c` or `node -e` code that starts ssh, and a command that sets, clears or un-exports
+  GIT_SSH, GIT_SSH_COMMAND, GIT_SSH_VARIANT or SSH_AUTH_SOCK, or empties the environment (`env -i`). Every stage of a
+  pipeline is judged, past shell keywords, grouping and function heads (`do ssh`, `(ssh m5)`, `f(){ ssh m5; }`), and so
+  are ssh clients run by xargs, parallel, watch, `find -exec` or Start-Process, shell payloads (`bash -c`, `powershell
+  -Command`, `cmd /c`), `eval` and `Invoke-Expression` strings, `wsl <cmd>`, `-EncodedCommand`, and command substitutions
+  (`$(…)`, backticks, `<(…)`), three deep (the review of w7363 found the pipeline and substitution forms passed).
+  Commit messages and PR bodies are not judged (`withoutTextArgs`), nor a search, a `git log --grep` or an `echo` that
+  only names ssh or an ssh URL.
 - **The worker's git never falls back to ssh** (`workerSshGitEnv`): command-scope config (GIT_CONFIG_COUNT, appended
   after the gh shim's credential entries) rewrites GitHub's ssh spellings (`git@github.com:`, `ssh://git@github.com/`,
   `git+ssh://git@github.com/`, `ssh://github.com/`) to `https://github.com/`; GIT_SSH_COMMAND is a command that prints
@@ -802,8 +808,10 @@ https://github.com/<owner>/<repo>.git`), which the gh shim's credential pushes.
 `opsGuard`, not `buildOptions`, so neither part reaches it; its ssh targets stay checked by `noSshTargetProblem`.
 Orchestrators and the dispatcher run there too and are not workers.
 
-Known limits: a program named through a variable (`$SSH host`) is not followed by the guard, though git's ssh still
-refuses; a program a worker builds itself that opens ssh is not caught by the guard; the read log (above) shows it.
+Known limits: a program named through a variable (`$SSH host`) or run from a script file (`bash x.sh`, a Python
+script) is not followed by the guard, though git's ssh still refuses; a program a worker builds itself that opens ssh is
+not caught by the guard; the read log (above) shows it. A refusing `ssh` early on a worker's PATH would catch scripts
+too (a follow-up of w7344).
 
 ## Owner secrets: gh login, ~/.ssh, browsers, the Keychain (w5548, w5553, w5560)
 

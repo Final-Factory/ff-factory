@@ -1,4 +1,4 @@
-import { statements, words } from './rootFence.ts';
+import { statements, unquote, verbOf, words } from './rootFence.ts';
 import { payloads, program } from './privacyGuard.ts';
 
 /**
@@ -60,32 +60,84 @@ function refusal(what: string): string {
   return `${REFUSED} ${what}. ${WORKER_SSH_ROUTE} (daemon.json workerSsh on this machine; docs/worker-fence.md, "Workers do not use ssh")`;
 }
 
-/** Programs that are ssh clients, or that hand the person's keys to one. */
-const SSH_CLIENTS = new Set(['ssh', 'scp', 'sftp', 'slogin', 'sshpass', 'mosh', 'autossh', 'ssh-add', 'ssh-copy-id', 'plink', 'pscp', 'psftp', 'putty', 'kitty']);
+/** Programs that are ssh clients, or that read or hand the person's keys to one. */
+const SSH_CLIENTS = new Set(['ssh', 'scp', 'sftp', 'slogin', 'sshpass', 'mosh', 'autossh', 'ssh-add', 'ssh-copy-id', 'ssh-keygen', 'plink', 'pscp', 'psftp', 'putty', 'kitty']);
 
-/** An ssh URL in any tool's argument (git, npm, pip, cargo): ssh://, git+ssh://, ssh+git://, also after `=` or a quote. */
-const SSH_SCHEME = /(?:^|[=\s"'(])(?:git\+ssh|ssh\+git|ssh):\/\//i;
-/** git's scp-like form, user@host:path (git@github.com:owner/repo), anywhere in a git or gh argument. */
+/** An ssh URL: ssh://, git+ssh://, ssh+git://, sftp://, scp://, also after `=` or a quote. */
+const SSH_SCHEME = /(?:^|[=\s"'(])(?:git\+ssh|ssh\+git|ssh|sftp|scp):\/\//i;
+/** git's scp-like form, user@host:path (git@github.com:owner/repo). */
 const SCP_LIKE = /(?:^|[=\s"'.])[\w.-]+@[\w-][\w.-]*:(?!\/\/)\S/;
+const sshUrl = (a: string) => SSH_SCHEME.test(a) || SCP_LIKE.test(a);
 
-/** Setting or clearing git's ssh program or its insteadOf, in any shell's spelling. */
+/**
+ * Tools other than git and gh that fetch from a URL they are given: an ssh URL there goes over ssh. Search and print verbs
+ * (grep, rg, echo, Select-String) are not here, so text that only names an ssh URL is allowed (review of w7363).
+ */
+const FETCHERS = new Set(['npm', 'pnpm', 'yarn', 'bun', 'pip', 'pip3', 'uv', 'pipx', 'poetry', 'cargo', 'go', 'curl', 'wget', 'gem', 'bundle', 'composer', 'hg', 'svn', 'rclone', 'lftp']);
+
+/** git subcommands that take a remote or a URL; `git log --grep "ssh://x"` is a search and is not judged. */
+const GIT_REMOTE_SUBS = new Set(['clone', 'fetch', 'pull', 'push', 'remote', 'ls-remote', 'submodule', 'archive', 'config', 'lfs', 'request-pull', 'subtree']);
+
+/** Setting or clearing git's ssh program, the agent socket, or the whole environment, in any shell's spelling. */
 const SSH_ENV_SET = [
-  /(?:^|[\s;&|(])(?:export\s+|declare\s+(?:-x\s+)?|set\s+|setx\s+)?GIT_SSH(?:_COMMAND|_VARIANT)?\s*=/i,
+  /(?:^|[\s;&|(`])(?:export\s+|declare\s+(?:-x\s+)?|set\s+|setx\s+)?GIT_SSH(?:_COMMAND|_VARIANT)?\s*=/i,
   /\$env:GIT_SSH(?:_COMMAND|_VARIANT)?\s*=/i,
   /\benv:[\\/]?GIT_SSH/i,
   /\bsetx\s+(?:\/m\s+)?GIT_SSH/i,
   /\bunset\s+(?:-v\s+)?[^;&|]*\bGIT_SSH/i,
   /\benv\s+(?:-\S+\s+)*-u\s*GIT_SSH/i,
+  /\benv\s+(?:\S+\s+)*?--unset[=\s]GIT_SSH/i,
+  /\bexport\s+-n\s+[^;&|]*\bGIT_SSH/i,
+  /\b(?:declare|typeset|local)\s+(?:-\w+\s+)*\+\w*x\w*\s+[^;&|]*\bGIT_SSH/i,
+  // `env -i git fetch` starts git with none of the worker's git settings, so the refusing ssh program is gone too.
+  /(?:^|[\s;&|(`])env\s+(?:(?:-\S+|\w+=\S*)\s+)*?(?:-i|--ignore-environment|-)(?=\s|$)/i,
   /\bsetenvironmentvariable\(\s*['"]GIT_SSH/i,
-  /(?:^|[\s;&|(])SSH_AUTH_SOCK\s*=/i,
+  /(?:^|[\s;&|(`])SSH_AUTH_SOCK\s*=/i,
   /\$env:SSH_AUTH_SOCK\s*=/i,
 ];
 
 const has = (args: string[], re: RegExp) => args.some((a) => re.test(a));
 
+/** git's subcommand and the words around it, past global options (`-C dir`, `-c k=v`, `--git-dir=x`). */
+function gitSub(args: string[]): { globals: string[]; sub: string; rest: string[] } {
+  let k = 0;
+  while (k < args.length && args[k].startsWith('-')) k += /^(?:-C|-c|--git-dir|--work-tree|--namespace|--config-env)$/.test(args[k]) ? 2 : 1;
+  return { globals: args.slice(0, k), sub: (args[k] ?? '').toLowerCase(), rest: args.slice(k + 1) };
+}
+
+function checkGit(verb: string, args: string[]): string | undefined {
+  if (verb === 'gh') {
+    const url = args.find(sshUrl);
+    if (url) return refusal(`\`gh … ${url}\` goes over ssh`);
+    if (args[0] === 'config' && args[1] === 'set' && /^git_protocol$/i.test(args[2] ?? '') && /^ssh$/i.test(args[3] ?? '')) return refusal('`gh config set git_protocol ssh` makes gh clone over ssh');
+    if (args[0] === 'auth' && has(args, /^(?:-p|--git-protocol)(?:=ssh)?$/) && has(args, /^ssh$|=ssh$/)) return refusal('`gh auth … --git-protocol ssh` makes gh use ssh');
+    if (args[0] === 'ssh-key') return refusal('`gh ssh-key` reads or adds the person\'s ssh keys');
+    return undefined;
+  }
+  const { globals, sub, rest } = verb === 'git-lfs' ? { globals: [], sub: 'lfs', rest: args } : gitSub(args);
+  const configs = [...globals, ...rest.filter((a, k) => k > 0 && /^(?:-c|--config)$/.test(rest[k - 1])), ...rest.filter((a) => /^--config=/.test(a)), ...(sub === 'config' ? rest : [])];
+  if (has(configs, /core\.sshcommand|core\.gitproxy/i)) return refusal(`\`${verb}\` with core.sshCommand sets git's ssh program`);
+  if (sub === 'config') {
+    // url.<base>.insteadOf <value>: only the base is where git goes, so `url.https://github.com/.insteadOf git@github.com:`
+    // (ssh to https, the worker's own rewrite) is fine and `url.ssh://git@github.com/.insteadOf https://github.com/` is not.
+    const key = rest.find((a) => /^url\..*\.(?:push)?insteadof$/i.test(a));
+    if (key) return sshUrl(`${key.replace(/^url\./i, ' ').replace(/\.(?:push)?insteadof$/i, '')}x`) ? refusal(`\`git config ${key}\` sends https remotes over ssh`) : undefined;
+  }
+  if (!GIT_REMOTE_SUBS.has(sub)) return undefined;
+  const url = rest.find(sshUrl);
+  return url ? refusal(`\`${verb} ${sub} … ${url}\` goes over ssh`) : undefined;
+}
+
+/** Interpreters whose -c/-e code is looked at for a spawned ssh (python -c "subprocess.run(['ssh', …])"). */
+const INTERPRETERS = new Set(['python', 'python3', 'py', 'node', 'deno', 'perl', 'ruby', 'php', 'osascript']);
+const CODE_FLAGS = /^(?:-c|-e|-E|-p|--eval|--print)$/;
+const SPAWNS_SSH = /(?:^|[^\w.-])(?:ssh|scp|sftp|plink)(?:\.exe)?(?=['"\s,\]])/i;
+const SPAWNS = /subprocess|popen|spawn|exec|system|child_process|Command|`|do shell script/i;
+
 function checkStatement(verb: string, args: string[]): string | undefined {
   if (SSH_CLIENTS.has(verb)) {
     if (verb === 'ssh' && args.length === 1 && args[0] === '-V') return undefined;
+    if (verb === 'ssh-keygen') return refusal('`ssh-keygen` reads or writes the person\'s ssh keys');
     const host = verb === 'ssh' ? args.find((a, k) => !a.startsWith('-') && !(k > 0 && /^-[bcDEeFIiJLlmOopQRSWw]$/.test(args[k - 1]))) : undefined;
     return refusal(`\`${verb}${host ? ` ${host}` : ''}\` opens an ssh connection (it reads ~/.ssh: the config and every private key)`);
   }
@@ -94,42 +146,145 @@ function checkStatement(verb: string, args: string[]): string | undefined {
     return refusal('`rsync` to another host goes over ssh');
   if ((verb === 'enter-pssession' || verb === 'etsn' || verb === 'new-pssession' || verb === 'nsn' || verb === 'invoke-command' || verb === 'icm') && has(args, /^-(?:hostname|sshtransport|keyfilepath|sshconnectionoptions)$/i))
     return refusal(`\`${verb} -HostName\` is PowerShell remoting over ssh`);
-  if (verb === 'git' || verb === 'git-lfs' || verb === 'gh') {
-    if (has(args, /core\.sshcommand|core\.gitproxy/i)) return refusal(`\`${verb}\` with core.sshCommand sets git's ssh program`);
-    const url = args.find((a) => SSH_SCHEME.test(a) || SCP_LIKE.test(a));
+  if (verb === 'git' || verb === 'git-lfs' || verb === 'gh') return checkGit(verb, args);
+  if (FETCHERS.has(verb)) {
+    const url = args.find((a) => SSH_SCHEME.test(a));
     if (url) return refusal(`\`${verb} … ${url}\` goes over ssh`);
-    if (verb === 'gh' && args[0] === 'config' && args[1] === 'set' && /^git_protocol$/i.test(args[2] ?? '') && /^ssh$/i.test(args[3] ?? '')) return refusal('`gh config set git_protocol ssh` makes gh clone over ssh');
-    if (verb === 'gh' && args[0] === 'auth' && has(args, /^(?:-p|--git-protocol)(?:=ssh)?$/) && has(args, /^ssh$|=ssh$/)) return refusal('`gh auth … --git-protocol ssh` makes gh use ssh');
-    if (verb === 'gh' && args[0] === 'ssh-key') return refusal('`gh ssh-key` reads or adds the person\'s ssh keys');
+  }
+  if (INTERPRETERS.has(verb)) {
+    const code = args.find((a, k) => k > 0 && CODE_FLAGS.test(args[k - 1]));
+    if (code && SPAWNS_SSH.test(code) && SPAWNS.test(code)) return refusal(`\`${verb}\` code that starts ssh`);
+  }
+  return undefined;
+}
+
+/** Words that start a stage without being its program: shell keywords and grouping (`do ssh`, `(ssh m5)`, `{ ssh m5; }`). */
+const LEADING = new Set(['do', 'then', 'else', 'elif', 'if', 'while', 'until', '!', 'time', '{', '(', 'coproc', '&']);
+
+/** A pipeline stage's words with the keywords, grouping and function heads before its program taken off. */
+function stageWords(stage: string): string[] {
+  let ws = words(stage);
+  for (;;) {
+    const w = ws[0];
+    if (w === undefined) return ws;
+    if (LEADING.has(w.toLowerCase())) ws = ws.slice(1);
+    else if (w === 'function') ws = ws.slice(2);
+    else if (/^[\w.:-]+\(\)\{?$/.test(w)) ws = ws.slice(1); // f() or f(){
+    else if (/^[({]/.test(w)) ws = [w.replace(/^[({]+/, ''), ...ws.slice(1)].filter(Boolean);
+    else break;
+  }
+  return ws.map((w) => (/^['"]/.test(w) ? w : w.replace(/[)}]+$/, ''))).filter(Boolean);
+}
+
+/** Programs that run another program named later in their words (`xargs -I {} ssh {}`, `watch -n 5 ssh m5`). */
+const RUNNERS = new Set(['xargs', 'parallel', 'watch', 'flock', 'setsid', 'strace', 'script', 'stdbuf', 'unbuffer', 'ionice', 'chrt', 'taskset', 'entr', 'doas', 'runas', 'su', 'start-process', 'saps', 'start']);
+
+/** An ssh client run by a runner or by find's -exec, past the runner's flags and their short values. */
+function runnerSsh(ws: string[]): string | undefined {
+  for (let r = 0; r < ws.length; r++) {
+    const v = verbOf(ws[r]);
+    if (v === 'find') {
+      for (let k = r + 1; k < ws.length - 1; k++) if (/^-(?:exec|execdir|ok|okdir)$/.test(ws[k]) && SSH_CLIENTS.has(verbOf(ws[k + 1]))) return verbOf(ws[k + 1]);
+      return undefined;
+    }
+    if (!RUNNERS.has(v)) continue;
+    for (let k = r + 1; k < ws.length; k++) {
+      const w = unquote(ws[k]);
+      if (SSH_CLIENTS.has(verbOf(w))) return verbOf(w);
+      if (w.startsWith('-') || /^[\d{}%]+$/.test(w) || /^-\w$/.test(ws[k - 1] ?? '')) continue;
+      break;
+    }
     return undefined;
   }
-  const url = args.find((a) => SSH_SCHEME.test(a));
-  if (url) return refusal(`\`${verb} … ${url}\` goes over ssh`);
+  return undefined;
+}
+
+/** Commands a stage runs as a string: `eval …`, `iex "…"` / `Invoke-Expression`, `wsl … <cmd>`, `pwsh -EncodedCommand`. */
+function evaluated(verb: string, args: string[]): string[] {
+  if (verb === 'eval') return [args.join(' ')];
+  if (verb === 'iex' || verb === 'invoke-expression') return [args.filter((a) => !/^-command$/i.test(a)).join(' ')];
+  if (verb === 'wsl') {
+    let k = 0;
+    while (k < args.length && args[k].startsWith('-')) k += /^(?:-d|--distribution|-u|--user|--cd|--shell-type)$/i.test(args[k]) ? 2 : 1;
+    return k < args.length ? [args.slice(k).join(' ')] : [];
+  }
+  if (verb === 'pwsh' || verb === 'powershell') {
+    const k = args.findIndex((a) => /^-e(?:c|n(?:c(?:o(?:d(?:e(?:d(?:c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?)?)?)?)?)?)?)?$/i.test(a));
+    if (k >= 0 && args[k + 1]) return [Buffer.from(args[k + 1], 'base64').toString('utf16le')];
+  }
+  return [];
+}
+
+/** The insides of `$(…)`, backticks, `<(…)` and `>(…)`, outside single quotes (they run inside double quotes too). */
+export function substitutions(cmd: string): string[] {
+  const out: string[] = [];
+  let single = false;
+  for (let i = 0; i < cmd.length; i++) {
+    const c = cmd[i];
+    if (c === "'" && !single) {
+      single = true;
+      continue;
+    }
+    if (single) {
+      if (c === "'") single = false;
+      continue;
+    }
+    if (c === '`') {
+      const end = cmd.indexOf('`', i + 1);
+      if (end < 0) break;
+      out.push(cmd.slice(i + 1, end));
+      i = end;
+    } else if ((c === '$' || c === '<' || c === '>') && cmd[i + 1] === '(') {
+      let depth = 1;
+      let j = i + 2;
+      for (; j < cmd.length && depth; j++) depth += cmd[j] === '(' ? 1 : cmd[j] === ')' ? -1 : 0;
+      out.push(cmd.slice(i + 2, j - 1));
+      i = j - 1;
+    }
+  }
+  return out;
+}
+
+function checkStage(ws: string[], depth: number): string | undefined {
+  const prog = program(ws);
+  if (!prog) return undefined;
+  const why = checkStatement(prog.verb, prog.args);
+  if (why) return why;
+  const run = runnerSsh(ws);
+  if (run) return refusal(`\`${run}\`, run by \`${verbOf(ws[0])}\`, opens an ssh connection (it reads ~/.ssh)`);
+  if (depth >= 3) return undefined;
+  for (const inner of [...payloads(ws), ...evaluated(prog.verb, prog.args)]) {
+    const deeper = checkWorkerSsh(inner, depth + 1);
+    if (deeper) return deeper;
+  }
   return undefined;
 }
 
 /**
- * The verdict on a Bash or PowerShell command of a worker session (w7344): a refusal naming the route, or undefined.
- * `cmd` should already have commit messages and PR bodies taken out (withoutTextArgs), so text that only mentions ssh is
- * not judged. Shell payloads (`bash -c "…"`, `powershell -Command …`) are judged too, two levels deep.
+ * The verdict on a Bash, PowerShell or Monitor command of a worker session (w7344): a refusal naming the route, or
+ * undefined. `cmd` should already have commit messages and PR bodies taken out (withoutTextArgs), so text that only
+ * mentions ssh is not judged. Every stage of every pipeline is judged, past shell keywords and grouping, and so are shell
+ * payloads (`bash -c "…"`, `powershell -Command …`), `eval` and `Invoke-Expression` strings, `wsl <cmd>`, encoded
+ * PowerShell, and command substitutions (`$(…)`, backticks, `<(…)`), three levels deep (review of w7363).
  */
 export function checkWorkerSsh(cmd: string, depth = 0): string | undefined {
-  for (const re of SSH_ENV_SET) if (re.test(cmd)) return refusal("setting or clearing git's ssh program (GIT_SSH_COMMAND, GIT_SSH) or SSH_AUTH_SOCK takes a worker's git back to ssh");
-  for (const st of statements(cmd)) {
-    const ws = st.flatMap(words);
-    const prog = program(ws);
-    if (!prog) continue;
-    const why = checkStatement(prog.verb, prog.args);
-    if (why) return why;
-    if (depth < 2)
-      for (const inner of payloads(ws)) {
-        const deeper = checkWorkerSsh(inner, depth + 1);
-        if (deeper) return deeper;
-      }
-  }
-  // A variable naming the program (`$SSH host`, `& $ssh`) is not followed; a literal ssh.exe path is (verbOf drops the folder).
+  for (const re of SSH_ENV_SET)
+    if (re.test(cmd)) return refusal("setting or clearing git's ssh program (GIT_SSH_COMMAND, GIT_SSH) or SSH_AUTH_SOCK, or starting a program with an emptied environment (`env -i`), takes a worker's git back to ssh");
+  for (const st of statements(cmd))
+    for (const stage of st) {
+      const why = checkStage(stageWords(stage), depth);
+      if (why) return why;
+    }
+  if (depth < 3)
+    for (const inner of substitutions(cmd)) {
+      const deeper = checkWorkerSsh(inner, depth + 1);
+      if (deeper) return deeper;
+    }
+  // A variable naming the program (`$SSH host`, `& $ssh`) and a script file (`bash x.sh`) are not followed; a literal
+  // ssh.exe path is (verbOf drops the folder). git is covered wherever it starts by the environment below.
   return undefined;
 }
+
 
 /**
  * git's ssh program for a worker (GIT_SSH_COMMAND): it prints the route on stderr and fails, so git stops with the reason

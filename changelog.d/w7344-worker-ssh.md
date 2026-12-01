@@ -1,7 +1,7 @@
 - **Only the ops worker uses ssh** (w7344, every OS, asked by lothsahn): behind daemon.json `workerSsh` (`refuse`, or
   `off`, the default), set per machine with `machine_update worker_ssh` (installer `--worker-ssh`, install.ps1
   `-WorkerSsh`). Under `refuse` the guard refuses a worker session's ssh, scp, sftp, rsync over ssh, PowerShell remoting
-  over ssh and git or gh over ssh, naming the route (hand it up for the ops worker, the portal's scoped operations, an
+  over ssh and git or gh over ssh (in every pipeline stage, subshell, substitution, `eval` and Monitor command), naming the route (hand it up for the ops worker, the portal's scoped operations, an
   https remote), and the worker's git rewrites GitHub ssh URLs to https and gets an ssh program that refuses. The ops
   worker's ssh is unchanged. Worker briefs and docs that told workers to ssh now hand the step up. Tests:
   `workerSsh.test.ts`, `opsWorker.test.ts`, `worker-install.test.ts`, `linkJob.test.ts`, `placement.test.ts`.

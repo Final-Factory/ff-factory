@@ -124,6 +124,73 @@ test("setting or clearing git's ssh program or the agent socket is refused in ev
     assert.ok(refused(cmd), cmd);
 });
 
+test('review of w7363: ssh in a pipeline, loop, subshell, group, function, substitution, eval, wsl or encoded PowerShell is refused', () => {
+  const enc = Buffer.from('ssh m5 hostname', 'utf16le').toString('base64');
+  for (const cmd of [
+    'for m in m3 m5; do ssh $m hostname; done',
+    'h=$(ssh m5 hostname)',
+    'echo `ssh m5 hostname`',
+    'echo "$(ssh m5 hostname)"',
+    'cat k | ssh m5 "cat > k"',
+    'echo hi | ssh m5',
+    'if true; then ssh m5; fi',
+    'if ssh m5 true; then echo up; fi',
+    'while true; do scp a m5:/tmp; done',
+    '(ssh m5)',
+    '{ ssh m5; }',
+    '! ssh m5',
+    'diff <(ssh m5 cat a) b',
+    'f(){ ssh m5; }; f',
+    'function f { ssh m5; }',
+    'echo m5 | xargs -I{} ssh {}',
+    'echo m5 | xargs -I {} ssh {}',
+    'parallel ssh {} uptime ::: m3 m5',
+    'watch -n 5 ssh m5 uptime',
+    'find . -name x -exec scp {} m5:/tmp \;',
+    'Start-Process -FilePath ssh -ArgumentList m5',
+    'eval "ssh m5"',
+    'eval ssh m5',
+    'iex "ssh m5"',
+    'Invoke-Expression "ssh m5"',
+    '& { ssh m5 }',
+    'wsl ssh m5',
+    'wsl -d Ubuntu -- ssh m5',
+    `pwsh -EncodedCommand ${enc}`,
+    `powershell -enc ${enc}`,
+    'python -c "import subprocess; subprocess.run([\'ssh\', \'m5\'])"',
+    'node -e "require(\'child_process\').execSync(\'ssh m5 ls\')"',
+    'ssh-keygen -y -f ~/.ssh/id_ed25519',
+    'curl sftp://m5/home/x',
+    'curl -O scp://m5/x',
+  ])
+    assert.match(refused(cmd) ?? '', /^Refused \(w7344/, cmd);
+});
+
+test('review of w7363: emptying the environment or un-exporting git\'s ssh program is refused', () => {
+  for (const cmd of ['env -i git fetch', 'env -i PATH=$PATH git fetch', 'env - git fetch', 'env --ignore-environment git fetch', 'env --unset=GIT_SSH_COMMAND git fetch', 'export -n GIT_SSH_COMMAND', 'declare +x GIT_SSH_COMMAND'])
+    assert.ok(refused(cmd), cmd);
+  for (const cmd of ['env FOO=1 grep -i x file', 'env | grep GIT', 'printenv GIT_SSH_COMMAND'])
+    assert.equal(refused(cmd), undefined, cmd);
+});
+
+test('review of w7363: searching for or printing ssh URLs is allowed; git config insteadOf is judged by where it sends git', () => {
+  for (const cmd of [
+    'grep -rn "ssh://" docs',
+    "rg 'git+ssh://' server",
+    'Select-String -Pattern "ssh://" -Path x',
+    'echo "clone ssh://git@github.com/a/b"',
+    'git log --grep "ssh://x"',
+    'git log -S "git@github.com:" --oneline',
+    'git config --global url.https://github.com/.insteadOf git@github.com:',
+    'xargs grep ssh < files.txt',
+    'find . -name ssh',
+    'git show HEAD:docs/worker-fence.md | grep ssh',
+  ])
+    assert.equal(refused(cmd), undefined, cmd);
+  for (const cmd of ['git config --global url.ssh://git@github.com/.insteadOf https://github.com/', 'git config remote.origin.url git@github.com:a/b.git', 'git submodule add git@github.com:a/b.git'])
+    assert.ok(refused(cmd), cmd);
+});
+
 const decide = async (g: ReturnType<typeof sandboxGuard>, tool_name: string, command: string) => {
   const input = { hook_event_name: 'PreToolUse', tool_name, tool_input: { command }, tool_use_id: 'x', session_id: 's', transcript_path: '', cwd: '' };
   const r = (await g(input as never, 'x', { signal: new AbortController().signal })) as { hookSpecificOutput?: { permissionDecision?: string; permissionDecisionReason?: string } };
@@ -140,6 +207,8 @@ test('sandboxGuard refuses ssh only when the daemon turned workerSsh on', async 
     assert.match(r.reason, /w7344/, cmd);
     assert.equal((await decide(off, tool, cmd)).decision, 'allow', cmd);
   }
+  assert.equal((await decide(on, 'Monitor', 'for m in m3 m5; do ssh $m uptime; done')).decision, 'deny', 'the Monitor tool runs a shell too');
+  assert.equal((await decide(off, 'Monitor', 'ssh m5 uptime')).decision, 'allow');
   assert.equal((await decide(on, 'Bash', 'git push -u origin sandbox/sb1')).decision, 'allow');
   assert.equal((await decide(on, 'Bash', 'git clone https://github.com/Final-Factory/ffu.git')).decision, 'allow');
 });
