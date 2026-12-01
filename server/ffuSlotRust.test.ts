@@ -78,58 +78,72 @@ test('w7183: a checkout whose rust-toolchain.toml asks for another channel takes
   if (at('sh')) assert.equal(off([bin, '/usr/bin'].join(':'), 'sh'), '/usr/bin', 'and plain sh');
 });
 
-test('w7393: another channel under worker isolation gives the computer\'s rustup its RUSTUP_HOME back, or its own default', () => {
+const q = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
+// The shell that evals take's lines: bash on Mac and Linux, git's own Git Bash on Windows (never WSL's bash.exe in System32).
+const shellFor = () => {
+  if (!isWin) return spawnSync('sh', ['-c', 'command -v bash'], { encoding: 'utf8' }).stdout.trim() || undefined;
+  const git = spawnSync('git', ['--exec-path'], { encoding: 'utf8' }).stdout.trim();
+  const top = git && path.resolve(git, '..', '..', '..');
+  return [path.join(top, 'bin', 'bash.exe'), path.join(top, 'usr', 'bin', 'bash.exe')].find((b) => top && fs.existsSync(b));
+};
+
+test('w7476: another channel under worker isolation unsets RUSTUP_HOME, so rustup installs in the worker\'s own home, never the person\'s', () => {
   const wt = tmp();
   toml(wt, '1.95.0');
   const home = path.join(wt, 'rust', 'rustup');
   const bin = path.join(home, 'toolchains', '1.94.0-x86_64-unknown-linux-gnu', 'bin');
   const before = path.join(wt, "the person's", '.rustup');
-  const back = lines({ bin, home, before }, wt);
-  assert.equal(back.out.length, 2);
-  assert.equal(back.out[1], `export RUSTUP_HOME='${before.replace(/'/g, `'\\''`)}'`);
-  assert.match(back.said, /WARNING: RUSTUP_HOME is .*\.rustup again here, the computer's rustup's own, outside the worker root \(w7393, warn-only\)\n$/);
-  const own = lines({ bin, home }, wt);
-  assert.deepEqual(own.out.slice(1), ['unset RUSTUP_HOME'], 'the pinned home, none before: rustup\'s default under the worker\'s own home');
-  assert.match(own.said, /RUSTUP_HOME is unset here, so the computer's rustup keeps 1\.95\.0 under your own home \(w7393\)/);
+  const off = lines({ bin, home, before }, wt);
+  assert.equal(off.out.length, 3);
+  assert.equal(off.out[1], 'unset RUSTUP_HOME', 'never `export RUSTUP_HOME=<the person\'s>` (w7393 did): that is outside the root');
+  assert.ok(!off.out.join('\n').includes(before), 'the person\'s home is not named in the lines');
+  assert.match(off.said, /WARNING: RUSTUP_HOME is unset here, so rustup installs 1\.95\.0 under your own home in the worker root \(about 600 MB, once\), not in .*the person's\/\.rustup outside it \(w7476, warn-only\)\n$/);
+  assert.ok(!/taken off PATH here too/.test(off.said), 'the pinned rustup stays on PATH (#1823\'s swap is gone)');
+  const fresh = lines({ bin, home }, wt);
+  assert.deepEqual(fresh.out.slice(1, 2), ['unset RUSTUP_HOME'], 'none before: the same');
+  assert.match(fresh.said, /not in the person's ~\/\.rustup outside it/);
+  // Recovery: with worker isolation's home part off, RUSTUP_HOME is not the pinned one, and is left as it was (w7183).
   assert.equal(lines({ bin, home: path.join(wt, 'elsewhere') }, wt).out.length, 1, 'a RUSTUP_HOME of its own is left as it was');
+  assert.equal(lines({ bin, home: before, before }, wt).out.length, 1, 'the person\'s, set by hand: left as it was');
   assert.equal(lines({ bin }, wt).out.length, 1, 'no isolation: as w7183');
   toml(wt, PINNED_RUST.toolchain);
   assert.deepEqual(lines({ bin, home, before }, wt).out, [], 'the pinned channel: RUSTUP_HOME stays the pinned one');
-  if (isWin) return;
-  const sh = spawnSync('bash', ['-c', `${back.out.join('\n')}\nprintf '%s' "$RUSTUP_HOME"`], { env: { ...process.env, RUSTUP_HOME: home, PATH: `${bin}:/usr/bin:/bin` }, encoding: 'utf8' });
-  assert.equal(sh.status, 0, sh.stderr);
-  assert.equal(sh.stdout, before);
-});
-
-test('w7464: another channel with the person\'s RUSTUP_HOME back takes the pinned rustup off PATH too, unless the computer has no rustup of its own', () => {
-  const wt = tmp();
-  toml(wt, '1.95.0');
-  const home = path.join(wt, 'rust', 'rustup');
-  const bin = path.join(home, 'toolchains', '1.94.0-x86_64-unknown-linux-gnu', 'bin');
-  const before = path.join(wt, 'person', '.rustup');
+  // The lines in the shell agents eval them in: Git Bash's /c/... forms on Windows (cygpath), bash elsewhere.
+  toml(wt, '1.95.0; echo $(touch pwned)');
+  const odd = lines({ bin, home, before }, wt);
+  const sh = shellFor();
+  if (!sh) return assert.ok(!isWin, 'Git Bash is found on Windows');
   const rustupBin = path.join(wt, 'rust', 'bin');
-  assert.equal(lines({ bin, home, before }, wt).out.length, 2, 'no pinned rustup beside the home: nothing more (as w7393)');
-  const exe = isWin ? 'rustup.exe' : 'rustup';
-  fs.mkdirSync(rustupBin, { recursive: true });
-  fs.writeFileSync(path.join(rustupBin, exe), '#!/bin/sh\necho pinned\n', { mode: 0o755 });
-  const back = lines({ bin, home, before }, wt);
-  assert.equal(back.out.length, 3);
-  assert.match(back.said, /WARNING: the pinned rustup \(.*\/rust\/bin\) is taken off PATH here too, so that home is run by the computer's own rustup \(w7464, warn-only\)\n$/);
-  assert.equal(lines({ bin, home }, wt).out.length, 2, 'none before: RUSTUP_HOME unset, the pinned rustup stays (w7393)');
-  toml(wt, PINNED_RUST.toolchain);
-  assert.deepEqual(lines({ bin, home, before }, wt).out, [], 'the pinned channel: nothing moves');
-  if (isWin) return;
-  const own = path.join(wt, 'person', '.cargo', 'bin');
-  fs.mkdirSync(own, { recursive: true });
-  fs.writeFileSync(path.join(own, 'rustup'), '#!/bin/sh\necho own\n', { mode: 0o755 });
-  const run = (PATH: string) => spawnSync('/bin/sh', ['-c', `${back.out.join('\n')}\nprintf '%s|%s|%s' "$(rustup)" "$PATH" "\${_ffo-}"`], { env: { ...process.env, RUSTUP_HOME: home, PATH }, encoding: 'utf8' });
-  const withOwn = run([bin, rustupBin, '/usr/bin', '/bin', own].join(':'));
-  assert.equal(withOwn.status, 0, withOwn.stderr);
-  assert.equal(withOwn.stdout, `own|${['/usr/bin', '/bin', own].join(':')}|`, 'the person\'s own rustup runs its own home');
-  const noOwn = run([bin, rustupBin, '/usr/bin', '/bin'].join(':'));
-  assert.equal(noOwn.status, 0, noOwn.stderr);
-  assert.equal(noOwn.stdout, `pinned|${[rustupBin, '/usr/bin', '/bin'].join(':')}|`, 'no rustup of its own (LothDesktop): the pinned one stays');
-  assert.match(noOwn.stderr, /no rustup of its own on PATH, so the pinned rustup stays \(w7464\)/);
+  const withCargo = path.join(wt, 'cargo bin');
+  for (const d of [rustupBin, withCargo]) fs.mkdirSync(d, { recursive: true });
+  fs.writeFileSync(path.join(rustupBin, isWin ? 'rustup.exe' : 'rustup'), '#!/bin/sh\necho pinned\n', { mode: 0o755 });
+  fs.writeFileSync(path.join(withCargo, isWin ? 'cargo.exe' : 'cargo'), '#!/bin/sh\necho cargo\n', { mode: 0o755 });
+  const run = (r: typeof off, extra: string[]) => {
+    const dirs = [bin, rustupBin, ...extra];
+    const script = [
+      `cd ${q(wt)}`,
+      `_d=; for _x in ${dirs.map(q).join(' ')}; do [ -x /usr/bin/cygpath ] && _x=$(/usr/bin/cygpath -u "$_x"); _d="$_d$_x:"; done`,
+      'PATH="$_d/usr/bin:/bin"; unset _d _x',
+      `export RUSTUP_HOME=${q(home)}`,
+      ...r.out,
+      `printf '%s|%s|%s|%s' "$PATH" "\${RUSTUP_HOME-unset}" "$(command -v rustup)" "$(ls)"`,
+    ].join('\n');
+    const res = spawnSync(sh, ['-c', script], { encoding: 'utf8' });
+    assert.equal(res.status, 0, res.stderr);
+    return { parts: res.stdout.split('|'), err: res.stderr };
+  };
+  const posix = (p: string) => (isWin ? spawnSync(sh, ['-c', `/usr/bin/cygpath -u ${q(p)}`], { encoding: 'utf8' }).stdout.trim() : p);
+  const got = run(off, [withCargo]);
+  assert.equal(got.parts[0], [posix(rustupBin), posix(withCargo), '/usr/bin', '/bin'].join(':'), 'the toolchain bin goes, the pinned rustup stays');
+  assert.equal(got.parts[1], 'unset');
+  assert.match(got.parts[2], /\/rust\/bin\/rustup(\.exe)?$/, 'rustup is the pinned one');
+  assert.ok(!/no cargo on PATH/.test(got.err), 'a cargo on PATH: nothing said');
+  const none = run(odd, []);
+  assert.equal(none.parts[1], 'unset');
+  assert.ok(!none.parts[3].includes('pwned'), 'a channel with $(...) in it runs nothing (it is quoted)');
+  if (!spawnSync(sh, ['-c', 'PATH=/usr/bin:/bin; command -v cargo'], { encoding: 'utf8' }).stdout.trim()) {
+    assert.match(none.err, /no cargo on PATH off the pin: rustup toolchain install 1\.95\.0; echo \$\(touch pwned\), then rustup run/);
+  }
 });
 
 test('w7183: findRustc takes the pinned rustc first, and a missing or broken one falls back to the PATH as before', { skip: isWin && 'a fake rustc is a shell script: Mac and Linux' }, () => {
@@ -148,6 +162,7 @@ test('w7183: findRustc takes the pinned rustc first, and a missing or broken one
 
 test('w7183: findRustc with a pinned folder that has no rustc in it gives what it gave before', () => {
   const dir = tmp();
-  const before = findRustc({ ...process.env }, dir)?.cmd;
+  // Without the pinned folder of the agent that runs the test (w7476: a worker's own FF_PINNED_RUST_BIN made this fail there).
+  const before = findRustc({ ...process.env, FF_PINNED_RUST_BIN: undefined }, dir)?.cmd;
   assert.equal(findRustc({ ...process.env, FF_PINNED_RUST_BIN: path.join(dir, 'nothing') }, dir)?.cmd, before);
 });
