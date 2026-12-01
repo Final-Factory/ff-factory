@@ -64,9 +64,9 @@ import { elevatedFromFile, runElevatedSteps, BASELINE_FAILED_LINE, READ_LOG_FAIL
 import { BASELINE_TASK, LINUX_BASELINE_TIMER, MAC_BASELINE_LABEL, MACHINE_RE, BaselineUnreadable, baselineDir, baselineDirWin, baselineFolderPs, baselineReadPresent, baselineFolderVerdict, baselineLine, baselineRunnerDrift, baselineRunnerState, localRunnerMode, readBaselineStatus, runBaselineStep, runnerFile } from './baselineRunner.ts';
 import { elevatedPlan, readElevatedLogs, REFUSED_EXIT as ELEVATED_REFUSED, routeMode, sidFromWhoami } from './elevatedRoute.ts';
 import { clearHealRecord, clearHelperAsk, healNote, helperAskDecision, helperHealDecision, helperReadFlags, noteHealDeclined, reportClearsHealRecord, noteHelperDeclined, readHelperAsks, warnHoldsFirewall } from './helperAsks.ts';
-import { LINUX_READ_LOG_HELPER_DIR, LINUX_READ_LOG_UNIT } from '../../machine/readLogNames.ts';
+import { LINUX_READ_LOG_HELPER_DIR, readLogInstance, type ReadLogInstance } from '../../machine/readLogNames.ts';
 import { readLogHelper, readLogUnitState, runReadLogUnit } from './readLogUnit.ts';
-import { MAC_READ_LOG_DIR, MAC_READ_LOG_LABEL, MAC_READ_LOG_PLIST, READ_LOG_TASK } from '../../machine/readLog.ts';
+import { MAC_READ_LOG_DIR, READ_LOG_TASK } from '../../machine/readLog.ts';
 import { MAC_FDA_NOTE, haveTty, macReadLogCommand, macReadLogThere, runMacReadLogStep } from './readLogDaemon.ts';
 import { READ_LOG_RESOLVE_PS, elevatedTools, readLogTaskReadPs, readLogTaskVerdict, stepEnv, systemDirectory, type ReadLogVerdict } from './readLogTask.ts';
 
@@ -2340,8 +2340,8 @@ async function installLocked(o: InstallOptions, from = SRC, phase: 'all' | 'prep
       }
     }
   }
-  // w7025: Linux's read log takes a root unit (scripts/worker/readLogUnit.ts), added in this run's one sudo prompt
-  if (isLinux && o.service === LABEL) await linuxReadLogUnit(l, m, o.service, !!o.update);
+  // w7025: Linux's read log takes a root unit (scripts/worker/readLogUnit.ts), added in this run's one sudo prompt; w7367: each daemon's own
+  if (isLinux) await linuxReadLogUnit(l, m, o.service, !!o.update);
   // w7248: where the baseline runner is and what it would have run (warn only)
   if (isWin && !o.firewallSuffix) sayBaseline(baselineAsks);
   if (!('skip' in key) && keyExisted !== undefined) {
@@ -3495,7 +3495,8 @@ async function helperDriftNow(l: Layout, m: Manifest, keyPlaced = false, readLog
     if (!isWin) {
       const drift = helperDrift(await readUnixHelpers({ root: l.root, pairs: m.slots, platform: process.platform }));
       // w7025: the read log's root unit, read unprivileged (its file and folder are world-readable)
-      if (isLinux && m.service === LABEL && readLogUnitState(process.getuid!(), unitName(m.service), readLogHelper().sha) !== 'current') drift.push('readLogUnit missing');
+      // (w7367: this daemon's own instance; a service with none has no unit to be missing)
+      if (isLinux && readLogInstanceOf(m.service) && readLogUnitState(process.getuid!(), unitName(m.service), readLogHelper().sha) !== 'current') drift.push('readLogUnit missing');
       return drift;
     }
     const flags = await readHelperBaseline({ root: l.root, pairs: m.slots, key: keyPlaced || m.outside.some((x) => x.kind === 'authorized-key'), ps: (script) => ps('reading the helper baseline', script, 60_000), ...(m.firewallSuffix ? { suffix: m.firewallSuffix } : {}) });
@@ -3534,8 +3535,17 @@ async function helperDriftNow(l: Layout, m: Manifest, keyPlaced = false, readLog
   }
 }
 
-/** The note root.json keeps for the Mac's read-log helper (w7024). */
-const MAC_READ_LOG_NOTE = `the read log's root helper (w7024, warn only): the LaunchDaemon ${MAC_READ_LOG_LABEL}, /Library/LaunchDaemons/${MAC_READ_LOG_LABEL}.plist, running ${MAC_READ_LOG_DIR}/bin/ffreadlog-* (a folder only root can write) for this account's daemon`;
+/** w7367: the read log helper instance of a daemon's service (label or unit), or undefined when it has none (readLogInstance throws). */
+function readLogInstanceOf(service: string): ReadLogInstance | undefined {
+  try {
+    return readLogInstance(service);
+  } catch {
+    return undefined;
+  }
+}
+
+/** The note root.json keeps for the Mac's read-log helper (w7024; w7367: this daemon's instance). */
+const macReadLogNote = (inst: ReadLogInstance) => `the read log's root helper (w7024, warn only): the LaunchDaemon ${inst.macLabel}, ${inst.macPlist}, running ${MAC_READ_LOG_DIR}/bin/ffreadlog-* (a folder only root can write) for this account's daemon`;
 
 /**
  * w7024: the Mac's read-log helper. Built and registered when this code's build of it is not there yet (an install, or an
@@ -3543,8 +3553,10 @@ const MAC_READ_LOG_NOTE = `the read log's root helper (w7024, warn only): the La
  * that does it instead, and changes nothing. Never throws: the install goes on without it.
  */
 function macReadLogStep(l: Layout, m: Manifest): void {
+  const inst = readLogInstanceOf(m.service);
+  if (!inst) return say(`The read log's root helper (w7024, warn only) is not installed: ${m.service} has no instance of it (w7367: the daemon's service is com.fffactory.daemon or com.fffactory.daemon.<name>, lower-case letters, digits and hyphens); the install carries on without it.`);
   const record = () => {
-    noteOutside(m, { kind: 'read-log-daemon', name: MAC_READ_LOG_LABEL, note: MAC_READ_LOG_NOTE });
+    noteOutside(m, { kind: 'read-log-daemon', name: inst.macLabel, note: macReadLogNote(inst) });
     writeManifest(l.root, m);
   };
   if (macReadLogThere(m.service)) return record();
@@ -3638,18 +3650,21 @@ function sudoAtTerminal(): boolean {
 async function linuxReadLogUnit(l: Layout, m: Manifest, service: string, update: boolean): Promise<void> {
   const uid = process.getuid!();
   const unit = unitName(service);
+  // w7367: this daemon's own instance (ffw-readlog[-<x>].service); a service with none gets no unit
+  const inst = readLogInstanceOf(service);
+  if (!inst) return say(`The read log's root unit (w7025, warn only) is not added: ${service} has no instance of it (w7367: the daemon's service is com.fffactory.daemon or com.fffactory.daemon.<name>, lower-case letters, digits and hyphens); the ${update ? 'update' : 'install'} carries on without it.`);
   const helper = readLogHelper();
   const record = () => {
-    noteOutside(m, { kind: 'read-log-unit', name: LINUX_READ_LOG_UNIT, note: `the read log's helper (w7025, warn only): a root systemd unit running ${LINUX_READ_LOG_HELPER_DIR}/ffreadlog-*.py (a folder only root writes) for this account's daemon (${unit})` });
+    noteOutside(m, { kind: 'read-log-unit', name: inst.linuxUnit, note: `the read log's helper (w7025, warn only): a root systemd unit running ${LINUX_READ_LOG_HELPER_DIR}/ffreadlog-*.py (a folder only root writes) for this account's daemon (${unit})` });
     writeManifest(l.root, m);
   };
   const state = readLogUnitState(uid, unit, helper.sha);
   if (state === 'current') return record();
   if (!sudoAtTerminal()) {
-    say(`The read log's root unit (${LINUX_READ_LOG_UNIT}) is ${state === 'missing' ? 'not installed' : 'not this install\'s'}: this ${update ? 'update' : 'install'} has no terminal, and runs no sudo. The read log is off until an update is run at a terminal on this PC (install.sh -- --update --root ${l.root}), which adds it in one sudo prompt.`);
+    say(`The read log's root unit (${inst.linuxUnit}) is ${state === 'missing' ? 'not installed' : 'not this install\'s'}: this ${update ? 'update' : 'install'} has no terminal, and runs no sudo. The read log is off until an update is run at a terminal on this PC (install.sh -- --update --root ${l.root}), which adds it in one sudo prompt.`);
     return;
   }
-  say(`The read log's root unit (${LINUX_READ_LOG_UNIT}, warn only: it records what workers open outside their folders and refuses nothing), in one sudo prompt...`);
+  say(`The read log's root unit (${inst.linuxUnit}, warn only: it records what workers open outside their folders and refuses nothing), in one sudo prompt...`);
   const code = await runReadLogUnit('add', { uid, unit, helper });
   if (code === 0 && readLogUnitState(uid, unit, helper.sha) === 'current') return record();
   if (m.outside.some((x) => x.kind === 'read-log-unit')) writeManifest(l.root, m);
@@ -4202,10 +4217,12 @@ export async function uninstall(o: UninstallOptions): Promise<void> {
   const stepsRun = await uninstallElevated(steps, l.root);
   if (stepsRun.text) say(stepsRun.text);
   // w7025: the read log's root unit, in the uninstall's one sudo prompt (at a terminal; without one, the command to run)
-  if (isLinux && m.outside.some((x) => x.kind === 'read-log-unit')) {
-    const code = sudoAtTerminal() ? await runReadLogUnit('remove') : -1;
-    if (code === 0) say(`Removed ${LINUX_READ_LOG_UNIT} and ${LINUX_READ_LOG_HELPER_DIR}.`);
-    else say(`WARNING: ${LINUX_READ_LOG_UNIT} was not removed (${code < 0 ? 'no terminal for sudo' : `sudo exit ${code}`}): with nobody's workers left it watches nothing; remove it with: sudo systemctl disable --now ${LINUX_READ_LOG_UNIT} && sudo rm -f /etc/systemd/system/${LINUX_READ_LOG_UNIT} && sudo rm -rf ${LINUX_READ_LOG_HELPER_DIR} && sudo systemctl daemon-reload`);
+  // (w7367: this daemon's instance alone; the helper's folder goes with the last one)
+  const unitInst = readLogInstanceOf(m.service);
+  if (isLinux && unitInst && m.outside.some((x) => x.kind === 'read-log-unit')) {
+    const code = sudoAtTerminal() ? await runReadLogUnit('remove', { unit: unitName(m.service) }) : -1;
+    if (code === 0) say(`Removed ${unitInst.linuxUnit} (and ${LINUX_READ_LOG_HELPER_DIR}, when no other daemon's read log unit remains).`);
+    else say(`WARNING: ${unitInst.linuxUnit} was not removed (${code < 0 ? 'no terminal for sudo' : `sudo exit ${code}`}): with nobody's workers left it watches nothing; remove it with: sudo systemctl disable --now ${unitInst.linuxUnit} && sudo rm -f /etc/systemd/system/${unitInst.linuxUnit} && sudo systemctl daemon-reload (and, when no other /etc/systemd/system/ffw-readlog*.service remains, sudo rm -rf ${LINUX_READ_LOG_HELPER_DIR})`);
   }
   // w7248: the baseline runner, in its own sudo step at a terminal (without one, the command to run)
   if (!isWin && m.outside.some((x) => x.kind === 'baseline-runner')) {
@@ -4213,9 +4230,10 @@ export async function uninstall(o: UninstallOptions): Promise<void> {
     if (code === 0) say('Removed the baseline runner.');
     else say(`WARNING: the baseline runner was not removed (${code < 0 ? 'no terminal for sudo' : `sudo exit ${code}`}); remove it with: "${process.execPath}" "${path.join(l.src, 'scripts', 'worker', 'worker.ts')}" baseline-runner --remove --root "${l.root}"`);
   }
-  if (isMac && m.outside.some((x) => x.kind === 'read-log-daemon')) {
+  const macInst = readLogInstanceOf(m.service);
+  if (isMac && macInst && m.outside.some((x) => x.kind === 'read-log-daemon')) {
     const why = haveTty() ? runMacReadLogStep('remove', m.service) : 'no terminal for sudo';
-    say(why ? `WARNING: the read log's root helper is still there (${why}); remove it in Terminal with: sudo launchctl bootout system/${MAC_READ_LOG_LABEL}; sudo rm -f ${MAC_READ_LOG_PLIST}; sudo rm -rf "${MAC_READ_LOG_DIR}"` : "Removed the read log's root helper.");
+    say(why ? `WARNING: the read log's root helper is still there (${why}); remove it in Terminal with: sudo launchctl bootout system/${macInst.macLabel}; sudo rm -f "${macInst.macPlist}" "${macInst.macSocket}" (and, when no other com.finalfactory.readlog*.plist is left in /Library/LaunchDaemons, sudo rm -rf "${MAC_READ_LOG_DIR}")` : "Removed the read log's root helper.");
   }
   if (!isWin && slotConfigRoot(macSlotConfig())?.startsWith(l.root)) {
     fs.rmSync(macSlotConfig(), { force: true });
@@ -4332,7 +4350,8 @@ while ($id -and $mine.Add([int]$id)) { $id = ($all | Where-Object { $_.ProcessId
       slotsPointerItem(l.root),
     );
     // w7024: the read log's root helper, when this install made it
-    if (m?.outside.some((x) => x.kind === 'read-log-daemon')) items.push({ what: `the read log's root helper ${MAC_READ_LOG_PLIST}`, present: fs.existsSync(MAC_READ_LOG_PLIST) });
+    const readLogPlist = readLogInstanceOf(service)?.macPlist;
+    if (readLogPlist && m?.outside.some((x) => x.kind === 'read-log-daemon')) items.push({ what: `the read log's root helper ${readLogPlist}`, present: fs.existsSync(readLogPlist) });
   }
   // The portal's ssh key (w568): its lines, unless they were there before the install. Windows' admin file cannot be
   // read without administrator rights: the uninstall's elevated step said what it removed.
@@ -4549,8 +4568,8 @@ const USAGE = `node scripts/worker/worker.ts <install|update|reinstall|uninstall
   check     [--service <task or label>] (lists what of the install exists on this computer)
   baseline-runner [--remove] (w7248, Linux and macOS: puts in the baseline runner, root's, as the install's sudo step does;
             sudo asks for this computer's password; --remove takes it away)
-  read-log-helper [--remove] (w7024, macOS: builds and registers the read log's root helper, the LaunchDaemon ${MAC_READ_LOG_LABEL},
-            as the install's administrator step does; sudo asks for this Mac's password; --remove takes it away)
+  read-log-helper [--remove] (w7024, macOS: builds and registers the read log's root helper, this daemon's LaunchDaemon
+            com.finalfactory.readlog[.<name>] (w7367), as the install's administrator step does; sudo asks for this Mac's password; --remove takes it away)
   tools     [--owner <user> (Windows, elevated: default the user the daemon's task runs as)]
             (w1476: the latest ff-agents, ff-speckit and ff-discord plugins for Claude Code: <root>/tools/final-factory-agents
              fast-forwarded to origin/master, then its registerAgents.sh; a person's checkout is never touched. Exit 0
@@ -4814,7 +4833,7 @@ export async function main(argv = process.argv.slice(2)) {
     const why = runMacReadLogStep(remove ? 'remove' : 'install', m?.service ?? LABEL);
     if (why) throw new Error(`the read log's root helper: ${why}`);
     if (m && remove) m.outside = m.outside.filter((x) => x.kind !== 'read-log-daemon');
-    else if (m && macReadLogThere(m.service)) noteOutside(m, { kind: 'read-log-daemon', name: MAC_READ_LOG_LABEL, note: MAC_READ_LOG_NOTE });
+    else if (m && macReadLogThere(m.service)) noteOutside(m, { kind: 'read-log-daemon', name: readLogInstance(m.service).macLabel, note: macReadLogNote(readLogInstance(m.service)) });
     else if (m) throw new Error("the read log's root helper is not there after the step");
     if (m) writeManifest(root, m);
     say(remove ? "Removed the read log's root helper." : `The read log's root helper runs. Once on this Mac, ${MAC_FDA_NOTE}.`);

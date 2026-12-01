@@ -19,6 +19,10 @@
  * daemon.json `readLog` `off` (the daemon then never connects, and the helper runs no Endpoint Security client without one).
  * `--remove` (the uninstall) boots it out and deletes the plist and the folder.
  *
+ * Several daemons of one account (w7367): each daemon's service names its own instance (machine/readLogNames.ts readLogInstance):
+ * its own LaunchDaemon label, plist and socket, serving that daemon alone. The folder and `bin` are shared, so a build is
+ * kept while another instance's plist names it, and `--remove` deletes the folder only with the last plist.
+ *
  * eslogger needs Full Disk Access, which only a person grants (System Settings, or a profile from a device manager): the
  * helper starts eslogger with its responsibility disclaimed, so the grant is to /usr/bin/eslogger itself (Apple's, its path
  * and signature stable across updates of ours), as eslogger(1) says a launch daemon's eslogger needs.
@@ -27,7 +31,7 @@ import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { MAC_READ_LOG_DIR, MAC_READ_LOG_LABEL, MAC_READ_LOG_PLIST, MAC_READ_LOG_SOCKET } from '../../machine/readLogNames.ts';
+import { MAC_READ_LOG_DIR, MAIN_DAEMON_SERVICE, readLogInstance } from '../../machine/readLogNames.ts';
 
 export const MAC_READ_LOG_SOURCE = path.join(import.meta.dirname, '..', '..', 'machine', 'macReadLog.c');
 
@@ -39,12 +43,16 @@ export function macReadLogSource(file = MAC_READ_LOG_SOURCE): { text: string; sh
   return { text, sha, hash12: sha.slice(0, 12) };
 }
 
-/** The helper this code would install: there when the plist (for `label`'s daemon, when given) and its build of this source both are. */
+/**
+ * The helper this code would install: there when the plist of `label`'s instance (w7367; the main daemon's when no label is
+ * given) and its build of this source both are.
+ */
 export function macReadLogThere(label?: string): boolean {
   try {
+    const plist = readLogInstance(label ?? MAIN_DAEMON_SERVICE).macPlist;
     // and serving this install's daemon job (its plist names the label: a daemon under another label would be refused)
-    if (label !== undefined && !fs.readFileSync(MAC_READ_LOG_PLIST, 'utf8').includes(`<string>${label}</string></array>`)) return false;
-    return fs.existsSync(MAC_READ_LOG_PLIST) && fs.existsSync(path.join(MAC_READ_LOG_DIR, 'bin', `ffreadlog-${macReadLogSource().hash12}`));
+    if (label !== undefined && !fs.readFileSync(plist, 'utf8').includes(`<string>${label}</string></array>`)) return false;
+    return fs.existsSync(plist) && fs.existsSync(path.join(MAC_READ_LOG_DIR, 'bin', `ffreadlog-${macReadLogSource().hash12}`));
   } catch {
     return false;
   }
@@ -56,6 +64,7 @@ const END = 'FFREADLOG_SOURCE_END';
 export function macReadLogScript(uid: number, label: string, src = macReadLogSource()): string {
   if (!Number.isInteger(uid) || uid <= 0) throw new Error(`the daemon's uid must be an account's, not ${uid}`);
   if (!/^[A-Za-z0-9][A-Za-z0-9.-]{0,127}$/.test(label)) throw new Error(`"${label}" is not a LaunchAgent label`);
+  const inst = readLogInstance(label);
   if (src.text.split('\n').includes(END)) throw new Error(`the helper's source holds the heredoc's end line ${END}`);
   const q = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
   // one function, read whole before any of it runs: a program it starts can take no line of the script from sh's stdin
@@ -63,9 +72,9 @@ export function macReadLogScript(uid: number, label: string, src = macReadLogSou
 set -eu
 umask 022
 D=${q(MAC_READ_LOG_DIR)}
-LABEL=${q(MAC_READ_LOG_LABEL)}
-PLIST=${q(MAC_READ_LOG_PLIST)}
-SOCK=${q(MAC_READ_LOG_SOCKET)}
+LABEL=${q(inst.macLabel)}
+PLIST=${q(inst.macPlist)}
+SOCK=${q(inst.macSocket)}
 UID_D=${uid}
 LABEL_D=${label}
 HASH=${src.hash12}
@@ -86,8 +95,13 @@ if [ "$ACTION" = remove ]; then
   /bin/launchctl bootout "system/$LABEL" 2>/dev/null || true
   /bin/rm -f "$PLIST"
   [ ! -L "$D" ] || fail "$D is a link"
+  [ ! -d "$D/run" ] || [ -L "$D/run" ] || /bin/rm -f "$SOCK"
+  # the folder is shared by every daemon's instance (w7367): the last plist's removal takes it
+  left=
+  for f in /Library/LaunchDaemons/com.finalfactory.readlog*.plist; do [ ! -e "$f" ] && [ ! -L "$f" ] || left=$f; done
+  if [ -n "$left" ]; then echo "read log helper: removed $LABEL; $D stays for $left"; exit 0; fi
   [ ! -e "$D" ] || /bin/rm -rf "$D"
-  echo "read log helper: removed"
+  echo "read log helper: removed $LABEL and $D"
   exit 0
 fi
 [ ! -L "$D" ] || fail "$D is a link"
@@ -146,7 +160,12 @@ until /bin/launchctl bootstrap system "$PLIST" 2>/dev/null; do
   n=$((n + 1)); [ $n -lt 10 ] || fail "launchctl bootstrap system $PLIST failed"
   /bin/sleep 1
 done
-for f in "$D"/bin/ffreadlog-*; do [ "$f" = "$EXE" ] || /bin/rm -f "$f"; done
+# the builds of earlier installs go, but not one another daemon's plist still names (w7367)
+for f in "$D"/bin/ffreadlog-*; do
+  [ "$f" != "$EXE" ] || continue
+  ! /usr/bin/grep -qsF "<string>$f</string>" /Library/LaunchDaemons/com.finalfactory.readlog*.plist || continue
+  /bin/rm -f "$f"
+done
 /bin/rm -rf "$D/tmp"
 echo "read log helper: $LABEL runs $EXE for uid $UID_D, the daemon job $LABEL_D"
 }
