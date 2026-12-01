@@ -935,9 +935,19 @@ export function takeSlot(d: FfuSlotDeps, o: TakeOptions = {}): string {
       const onBranch = o.branch ? free.filter((s) => s.branch === o.branch) : [];
       // A slot with no work to save goes before one whose holder's work must be rescued first. Review w7455: a released slot
       // written to after its release has no `rescue` verdict (slotFree sets it only on a slot a sweep freed), yet the take
-      // below rescues what is uncommitted in any slot it resets, so that counts too.
-      const clean = (l: FfuSlot[]) => l.filter((s) => !verdict.get(s)?.rescue && !uncommitted(d, s.id));
-      const before = [onBranch, free].map((l) => (clean(l).length ? clean(l) : l)).find((l) => l.length) ?? [];
+      // below rescues what is uncommitted in any slot it resets, so that counts too. Review w7456: one git status per slot
+      // and take, and only for the slots a tier looks at (the branch's first, the rest only when the branch has none).
+      const dirty = new Map<string, boolean>();
+      const isDirty = (s: FfuSlot) => {
+        if (!dirty.has(s.id)) dirty.set(s.id, !!uncommitted(d, s.id));
+        return dirty.get(s.id)!;
+      };
+      const clean = (l: FfuSlot[]) => l.filter((s) => !verdict.get(s)?.rescue && !isDirty(s));
+      const tier = (l: FfuSlot[]) => {
+        const c = clean(l);
+        return c.length ? c : l;
+      };
+      const before = onBranch.length ? tier(onBranch) : tier(free);
       // w5616 (reviews w7445, w7454): the CARGO_HOME a slot was built with (cargo rebuilds every dependency whose source path
       // changed). Within the slots the order above picks from, those built with the taker's own home go first. Only when none
       // of them was is a clean slot built with it taken instead (off the branch, or less warm): never one whose holder's work
@@ -945,8 +955,13 @@ export function takeSlot(d: FfuSlotDeps, o: TakeOptions = {}): string {
       // is not known to be one folder, so nobody prefers it.
       const home = takerCargoHome(d);
       const sameHome = (l: FfuSlot[]) => (home === INHERITED_CARGO_HOME ? [] : l.filter((s) => s.cargoHome === home));
-      const instead = [clean(sameHome(onBranch)), clean(sameHome(free))].find((l) => l.length);
-      const pool = sameHome(before).length ? sameHome(before) : (instead ?? before);
+      const instead = () => {
+        const b = clean(sameHome(onBranch));
+        if (b.length) return b;
+        const f = clean(sameHome(free));
+        return f.length ? f : undefined;
+      };
+      const pool = sameHome(before).length ? sameHome(before) : (instead() ?? before);
       pick = pool.sort((a, b) => used(b) - used(a))[0];
       // No other slot to lease (or at the cap): a slot of your own with no work switches to the branch, the least used first.
       const own = () => [...held].reverse().find((s) => !checkoutWork(d, s.id));

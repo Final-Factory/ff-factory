@@ -1175,6 +1175,34 @@ test("w5616 (reviews w7454, w7455): a Medium agent's take records the CARGO_HOME
   assert.match(s.said.join(''), /built with another CARGO_HOME, so its dependencies rebuild once/);
 });
 
+test("w5616 (review w7456): one take runs git status at most once per free slot for the order, and on the branch's slots only when the branch has one", (t) => {
+  const { root, remote } = world(t);
+  const live = ['aaaa1111', 'bbbb2222', 'cccc3333', 'dddd4444', 'eeee5555'];
+  const takers = live.slice(0, 4).map((s, i) => at(root, s, NOW + i * 60_000, { live, max: 4 }));
+  takers.forEach((d, i) => assert.equal(takeSlot(d, { branch: i === 3 ? 'feat' : undefined, remote }), `slot${i + 1}`));
+  for (const d of takers) releaseSlot(d);
+  const statuses = (branch: string | undefined) => {
+    const e = at(root, 'eeee5555', NOW + 300_000, { live, max: 4 });
+    const n: Record<string, number> = {};
+    const real = e.git;
+    e.git = (args, cwd, env) => {
+      const k = /slot\d+/.exec(cwd ?? '')?.[0] ?? 'elsewhere';
+      if (args.includes('status')) n[k] = (n[k] ?? 0) + 1;
+      return real(args, cwd, env);
+    };
+    const id = takeSlot(e, { branch, remote });
+    releaseSlot(e);
+    return { id, n };
+  };
+  // The taken slot's checkout also gets the three a take ran before this PR (measured on main: 3, on the taken slot only).
+  const feat = statuses('feat');
+  assert.equal(feat.id, 'slot4');
+  assert.deepEqual(feat.n, { slot4: 4 }, "the branch has a clean slot: the other checkouts are not looked at, and slot4's once for the order");
+  const any = statuses(undefined);
+  for (const [id, k] of Object.entries(any.n)) assert.equal(k, id === any.id ? 4 : 1, `${id}: git status once for the order`);
+  assert.equal(Object.keys(any.n).length, 4, 'every free slot is looked at once');
+});
+
 test("w5616 (review w7455): a RELEASED same-home slot written to after its release is not taken before a clean slot; the clean one goes, and nothing is rescued", (t) => {
   const { root, remote } = world(t);
   const home = (sb: string) => path.join(root, 'cache', 'slots', sb, 'cargo');

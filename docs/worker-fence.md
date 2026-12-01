@@ -1362,7 +1362,8 @@ Two costs of this, from review w7445:
   uncommitted in a released slot, review w7455), those built with the taker's home go first. Only when none was is a clean
   slot built with it taken instead, so the preference never makes a rescue the usual order would not (review w7454: under
   pin enforce a refused rescue fails the whole take). A take of a slot built with another home, or an unknown one, prints
-  that its dependencies rebuild once.
+  that its dependencies rebuild once. The order runs git status at most once per slot and take, and only on the slots a tier
+  looks at: the branch's when it has one, else every free slot (review w7456).
 - **It isolates less for ffu builds than it seems.** A slot's `ffu-sandboxes/<slot>/target` is still shared by whoever takes
   the slot next, build-script output and rlibs included; that is `ffu-sandboxes`' own route (the table above).
 
