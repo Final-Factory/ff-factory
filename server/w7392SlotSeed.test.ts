@@ -271,6 +271,25 @@ test('w7408: one backup per slot, the stage folder gone after each seed, and the
   for (const list of Object.values(j.plugins)) for (const e of list) assert.ok(e.installPath.startsWith(path.join(dir, 'plugins') + path.sep), e.installPath);
 });
 
+test('w7408 (review w7436 P3-1): a backup that cannot be kept is a note: the slot is seeded and the stage folder removed', (t) => {
+  if (process.platform === 'win32' || process.getuid?.() === 0) return t.skip('needs a folder this process may not empty (POSIX, not root)');
+  const w = world();
+  const dir = ensureSlotHome(w.shared, 'agent13', undefined)!.dir;
+  install(dir, { 'ff-agents': '0.1.0' });
+  // the backup before, which this process cannot remove
+  const stuck = path.join(slotStageDir(w.shared), 'agent13.replaced', 'locked');
+  fs.mkdirSync(stuck, { recursive: true });
+  fs.writeFileSync(path.join(stuck, 'f.txt'), 'x');
+  fs.chmodSync(stuck, 0o500);
+  try {
+    assert.match(seedSlotPlugins(dir, w.shared, w.medium) ?? '', /^plugins seeded from .*what stood at plugins not kept \(/);
+    assert.equal(slotHomeReady(dir, w.shared), true);
+    assert.deepEqual(fs.readdirSync(slotStageDir(w.shared)), ['agent13.replaced'], 'no stage folder left');
+  } finally {
+    fs.chmodSync(stuck, 0o700);
+  }
+});
+
 test('w7408: the Windows labeller loads at the call (no import cycle), and nothing is labelled elsewhere', () => {
   assert.equal(stageLabels('linux'), undefined);
   assert.equal(stageLabels('darwin'), undefined);

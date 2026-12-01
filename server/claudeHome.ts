@@ -366,19 +366,21 @@ export const slotStageDir = (workerDir: string): string => path.join(path.dirnam
  * a folder's entries. Loaded at the call, on Windows only: transcriptLabels.ts imports this module. Undefined elsewhere,
  * where the fences are by path (Landlock, Seatbelt) and tools-medium is read-only to every worker. Exported for its test.
  */
-export function stageLabels(platform: NodeJS.Platform = process.platform): { low: (p: string) => void; medium: (p: string) => string[] } | undefined {
+export function stageLabels(platform: NodeJS.Platform = process.platform): { low: (p: string) => void; medium: (p: string) => { links: string[]; odd: string[] } } | undefined {
   if (platform !== 'win32') return undefined;
   const t = createRequire(import.meta.url)('./transcriptLabels.ts') as typeof import('./transcriptLabels.ts');
   return {
     low: (p) => {
       const found: string[] = [];
-      t.labelTreeSync(p, 'low', undefined, undefined, found);
-      if (found.length) throw new Error(`${p} holds a junction or link (${found[0]}): not put in`);
+      const odd: string[] = [];
+      t.labelTreeSync(p, 'low', undefined, undefined, found, odd);
+      if (found.length || odd.length) throw new Error(`${p} holds a junction or link, or a name ending in a dot or a space (${[...found, ...odd][0]}): not put in`);
     },
     medium: (p) => {
-      const found: string[] = [];
-      t.labelTreeSync(p, 'medium', undefined, undefined, found);
-      return found;
+      const links: string[] = [];
+      const odd: string[] = [];
+      t.labelTreeSync(p, 'medium', undefined, undefined, links, odd);
+      return { links, odd };
     },
   };
 }
@@ -462,17 +464,26 @@ export function seedSlotPlugins(dir: string, workerDir: string, medium: string |
       fs.renameSync(build, to);
       const realDir = realOf(dir);
       if (!realDir || isLink(to) || realOf(to) !== keyOf(path.join(realDir, 'plugins'))) return `plugins not seeded: ${to} is no longer a folder of its own (a link?); ${fill}`;
-      if (had) kept = keepBackup(old, path.join(parent, `${slot}.replaced`), labels);
+      // Seeded now: a backup that cannot be kept is a note, never a "not seeded" (review w7436 P3-1).
+      if (had) kept = safeKeep(old, path.join(parent, `${slot}.replaced`), labels);
       const notes = [settingsMoved, kept].filter(Boolean);
       return `plugins seeded from ${medium}${notes.length ? ` (${notes.join('; ')})` : ''}`;
     } finally {
-      // A link that stood at `plugins` and was renamed out: taken away, never followed. The rest of the stage, ours alone.
-      if (isLink(old)) removeLink(old);
-      else if (fs.existsSync(old) && !kept) keepBackup(old, path.join(parent, `${slot}.replaced`), labels);
+      // Never throws, so the stage folder is always removed (review w7436 P3-1). `old` still here: the seed failed after it
+      // was renamed out (a link is taken away, never followed; a folder is kept as the backup if it can be).
+      if (!kept && (fs.existsSync(old) || isLink(old))) safeKeep(old, path.join(parent, `${slot}.replaced`), labels);
       // A build left by a failed step may be Low already (Windows): Medium again, top down, and any junction a Low process
-      // planted in it taken away, before it is removed (rmSync could take a Dev Drive junction for a folder: w7005).
-      if (labels && fs.existsSync(build) && !isLink(build)) for (const l of labels.medium(build)) removeLink(l);
-      fs.rmSync(stage, { recursive: true, force: true, maxRetries: 3 });
+      // planted in it taken away, before it is removed.
+      try {
+        if (labels && fs.existsSync(build) && !isLink(build)) for (const l of labels.medium(build).links) removeLink(l);
+      } catch {
+        // removed below all the same: Node's rmSync unlinks a junction, never what it leads to (measured on a Dev Drive, w7436)
+      }
+      try {
+        fs.rmSync(stage, { recursive: true, force: true, maxRetries: 3 });
+      } catch {
+        // left in tools-medium, where no worker writes; the next seed of the slot makes a new stage folder
+      }
     }
   } catch (e) {
     return `plugins not seeded (${(e as Error).message}); ${fill}`;
@@ -483,18 +494,31 @@ export function seedSlotPlugins(dir: string, workerDir: string, medium: string |
  * w7408: `old` (a slot's former plugins, just renamed out of its home into the stage folder) kept as `backup`, the one backup
  * per slot; the one before is removed. Both lie in tools-medium, where no worker can write by path (Landlock, Seatbelt); on
  * Windows a Low process could still reach a Low folder there by its name, so `old` is labelled Medium first, top down, and
- * any junction found in it is taken away (never followed). Answers what it did, for the log.
+ * any junction found in it is taken away (never followed). One with a folder whose name ends in a dot or a space (which
+ * the walk cannot label: review w7436 P3-3) is not kept: it is removed (rmSync unlinks a junction in it, never following
+ * it). A record of what was there, not a way back: its plugins were replaced because they were not on master's
+ * (docs/worker-fence.md). Never throws (review w7436 P3-1): a backup that cannot be kept is left in the stage folder,
+ * which the caller removes. Answers what it did, for the log.
  */
-function keepBackup(old: string, backup: string, labels: ReturnType<typeof stageLabels>): string {
-  if (isLink(old)) {
-    removeLink(old);
-    return 'a link that stood at plugins taken away';
+function safeKeep(old: string, backup: string, labels: ReturnType<typeof stageLabels>): string {
+  try {
+    if (isLink(old)) {
+      removeLink(old);
+      return 'a link that stood at plugins taken away';
+    }
+    const found = labels?.medium(old) ?? { links: [], odd: [] };
+    for (const l of found.links) removeLink(l);
+    if (found.odd.length) {
+      fs.rmSync(old, { recursive: true, force: true, maxRetries: 3 });
+      return `what stood at plugins removed, not kept: it held a name ending in a dot or a space (${JSON.stringify(found.odd[0])})`;
+    }
+    if (isLink(backup)) removeLink(backup);
+    else fs.rmSync(backup, { recursive: true, force: true, maxRetries: 3 });
+    fs.renameSync(old, backup);
+    return `what stood at plugins moved to ${backup} (the one backup kept)`;
+  } catch (e) {
+    return `what stood at plugins not kept (${(e as Error).message})`;
   }
-  for (const l of labels?.medium(old) ?? []) removeLink(l);
-  if (isLink(backup)) removeLink(backup);
-  else fs.rmSync(backup, { recursive: true, force: true, maxRetries: 3 });
-  fs.renameSync(old, backup);
-  return `what stood at plugins moved to ${backup} (the one backup kept)`;
 }
 
 /** installed_plugins.json's versions of each plugin, `name@marketplace` -> sorted versions; undefined when unreadable. */

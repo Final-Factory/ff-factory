@@ -1388,8 +1388,11 @@ should eventually be on for all workers"): the rollout ends with `on` for every 
   there, then labelled Low bottom-up by `labelTreeSync`) and renamed in by the child held in the home (review w7400). What
   stood at `plugins` is renamed out (a rename never follows a link at its last name; a link is taken away) and kept as the
   one backup `tools-medium/slot-plugins/<slot>.replaced` (labelled Medium top-down first on Windows, junctions in it taken
-  away), so the slot home holds no build or backup folder. The way back: the backup is the slot's former `plugins`; rename
-  it back over the slot's `plugins`, or delete the slot's `plugins` and the slot's agents start in the shared home. About 21 MB and 0.6 s on LothDesktop (measured). Nothing is seeded when the Medium folder is
+  away; one holding a name ending in a dot or a space is removed instead), so the slot home holds no build or backup folder.
+  The backup is a record, not a way back: those plugins were replaced because they were not on master's, so put back, the
+  slot would still not read ready (review w7436). The way back is to delete the slot's `plugins`: its agents start in the
+  shared home, and the next publish (or the slot's next launch) seeds it again. A seed that fails after it renamed the old
+  plugins out never says "not seeded" for a slot that was seeded, and always removes its stage folder. About 21 MB and 0.6 s on LothDesktop (measured). Nothing is seeded when the Medium folder is
   not on the shared home's versions, or names a path outside its `plugins`: the home then waits for the publish, and its
   agent starts in the shared home, as before. Every later publish refreshes a seeded home like any other (`slotHomesIn`).
 - **Never through a worker's link (review w7394).** The worker can write its slot home, and the seed, carrySettings and the
