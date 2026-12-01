@@ -650,9 +650,13 @@ log, "disconnected by user", the same second the portal journal shows the new jo
 line (the second `giveRoot` pass prints nothing). Its `finally` never ran, so `update.lock` named its dead pid until the next
 update broke it as stale at 01:15 UTC: no update was held or refused, under enforce. Now, while a process holds the lock,
 its own ends release it too: `exit` (a normal end, `process.exit`, or a crash on an unhandled error such as EPIPE on a
-closed session), and SIGHUP, SIGINT or SIGTERM unless the process's own code handles that signal (the reinstall's, review
-r401, which then decides; otherwise the signal is raised again and the process ends as before). A kill that no process
-sees (TerminateProcess on Windows, SIGKILL) still leaves the file, and the next take breaks it as stale, as here. Run a
+closed session), and on Windows SIGINT (Ctrl-C) or SIGHUP (its console closed) unless the process's own code handles that
+signal (the reinstall's, review r401, which then decides; otherwise the signal is raised again and the process ends as
+before). On macOS and Linux no signal is hooked (review w7333): a listener would undo `nohup`, whose SIGHUP must stay
+ignored. A process a signal ends there, and a kill that no process sees (TerminateProcess on Windows, SIGKILL), still
+leave the file, and the next take breaks it as stale, as here. Whether LothDesktop's updater crashed on its next write
+(which the `exit` release now covers) or was ended by Windows with its ssh session (which it cannot) is not known: it
+printed nothing in its last 13 minutes, and either way the stale-lock break is what cleared it. Run a
 hand or ops update over ssh in the foreground of one call, or detached from the session (a scheduled task, `nohup`), never
 as a background job of a turn that can end: ending the client ends the update partway.
 

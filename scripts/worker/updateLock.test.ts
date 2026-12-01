@@ -473,10 +473,8 @@ import path from 'node:path';
 const [mod, dir, how] = process.argv.slice(2);
 const { withUpdateLock } = await import(mod);
 await withUpdateLock(dir, 'a dying updater', { mode: 'enforce', say: () => {} }, async () => {
-  if (how === 'owned') process.on('SIGTERM', () => fs.writeFileSync(path.join(dir, 'owned'), 'said'));
   fs.writeFileSync(path.join(dir, 'held'), String(process.pid));
   if (how === 'crash') setTimeout(() => { throw Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }); }, 50);
-  if (how === 'owned') setTimeout(() => process.exit(0), 3000);
   await new Promise(() => setInterval(() => {}, 1000));
 });
 `;
@@ -501,32 +499,25 @@ test('w7331: an updater that crashes past its finally (an unhandled EPIPE) still
   fs.rmSync(F, { recursive: true, force: true });
 });
 
-test('w7331: a SIGTERM or SIGHUP (a closed ssh session) removes the lock and still ends the updater', { skip: process.platform === 'win32' && 'Windows has no signal a parent can send that the child sees' }, async () => {
-  for (const sig of ['SIGTERM', 'SIGHUP'] as const) {
-    const F = scratch(`signal-${sig}`);
-    const dir = path.join(F, 'daemon');
-    fs.mkdirSync(dir);
-    const { p, done } = dying(F, dir, 'hang');
-    await until('the child to hold the lock', () => fs.existsSync(path.join(dir, 'held')));
-    p.kill(sig);
-    await done;
-    assert.equal(p.signalCode, sig, `it still ends on ${sig}`);
-    assert.ok(!fs.existsSync(updateLockFile(dir)), `no lock is left behind after ${sig}`);
-    fs.rmSync(F, { recursive: true, force: true });
-  }
-});
-
-test("w7331: a signal this process's own code handles (the reinstall's, review r401) is left to it: the lock stays held", { skip: process.platform === 'win32' && 'Windows has no signal a parent can send that the child sees' }, async () => {
-  const F = scratch('owned');
+test('w7333 P2: on macOS and Linux a SIGHUP the updater started with ignored (nohup) stays ignored while it holds the lock', { skip: process.platform === 'win32' && 'POSIX signal dispositions only' }, async () => {
+  const F = scratch('nohup');
   const dir = path.join(F, 'daemon');
   fs.mkdirSync(dir);
-  const { p, done } = dying(F, dir, 'owned');
+  const file = path.join(F, 'dies.mjs');
+  fs.writeFileSync(file, DIES);
+  const mod = new URL('./updateLock.ts', import.meta.url).href;
+  const q = (x: string) => `'${x.replace(/'/g, `'\\''`)}'`;
+  const argv = [process.execPath, ...process.execArgv, file, mod, dir, 'hang'].map(q).join(' ');
+  const p = spawn('sh', ['-c', `trap '' HUP; exec ${argv}`], { stdio: ['ignore', 'pipe', 'pipe'] });
+  const done = new Promise<void>((resolve) => p.on('close', () => resolve()));
   await until('the child to hold the lock', () => fs.existsSync(path.join(dir, 'held')));
-  p.kill('SIGTERM');
-  await until('its own handler to say it', () => fs.existsSync(path.join(dir, 'owned')));
-  assert.ok(fs.existsSync(updateLockFile(dir)), 'the lock is still held while the updater goes on');
-  assert.equal(await done, 0);
-  assert.ok(!fs.existsSync(updateLockFile(dir)), 'and it is gone once it ends');
+  p.kill('SIGHUP');
+  await new Promise((r) => setTimeout(r, 500));
+  assert.equal(p.exitCode, null, 'the ignored SIGHUP did not end it');
+  assert.equal(p.signalCode, null, 'the ignored SIGHUP did not end it');
+  assert.ok(fs.existsSync(updateLockFile(dir)), 'it still holds the lock');
+  p.kill('SIGKILL');
+  await done;
   fs.rmSync(F, { recursive: true, force: true });
 });
 
@@ -540,5 +531,20 @@ test('w7331: the exit and signal hooks are there only while a lock is held', asy
   });
   assert.equal(process.listenerCount('exit'), before);
   assert.equal(process.listenerCount('SIGHUP'), 0);
+  fs.rmSync(F, { recursive: true, force: true });
+});
+
+test('w7333 P2: the lock hooks SIGHUP and SIGINT only on Windows, and never SIGTERM', async () => {
+  const F = scratch('which-signals');
+  const sigs = ['SIGHUP', 'SIGINT', 'SIGTERM'] as const;
+  const before = sigs.map((x) => process.listenerCount(x));
+  await withUpdateLock(F, 'me', { say: quiet, mode: 'enforce' }, async () => {
+    const win = process.platform === 'win32' ? 1 : 0;
+    assert.deepEqual(
+      sigs.map((x) => process.listenerCount(x)),
+      [before[0]! + win, before[1]! + win, before[2]!],
+    );
+  });
+  assert.deepEqual(sigs.map((x) => process.listenerCount(x)), before);
   fs.rmSync(F, { recursive: true, force: true });
 });

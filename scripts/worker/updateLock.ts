@@ -149,11 +149,14 @@ const heldHere = new Map<string, { nonce: string; depth: number; file: string }>
  * w7331: an updater that ends without reaching its `finally` left its lock behind (LothDesktop, 2026-11-30: an elevated ssh
  * update whose ssh client was ended mid-run; the next update broke the lock as stale). While this process holds a lock, its
  * own ends release it: 'exit' (a normal end, process.exit, or a crash on an unhandled error such as EPIPE on a closed
- * session), and SIGHUP, SIGINT or SIGTERM when nothing else in this process handles that signal (it is then raised again,
- * so the process still ends as it would have; the reinstall's own handlers, review r401, keep their say). A kill no process
- * sees (TerminateProcess, SIGKILL) still leaves the file, and the next take breaks it (staleReason).
+ * session), and on Windows SIGINT (Ctrl-C) or SIGHUP (its console closed) when nothing else in this process handles that
+ * signal (it is then raised again, so the process still ends as it would have; the reinstall's own handlers, review r401,
+ * keep their say). On macOS and Linux no signal is hooked (review w7333, P2): a listener would replace a disposition the
+ * process started with, and `nohup install.sh -Update` starts with SIGHUP ignored, which must stay ignored or the update
+ * dies halfway through its swap. A process a signal ends there, and a kill no process sees (TerminateProcess, SIGKILL),
+ * still leave the file, and the next take breaks it as stale (staleReason).
  */
-export const LOCK_EXIT_SIGNALS: readonly NodeJS.Signals[] = ['SIGHUP', 'SIGINT', 'SIGTERM'];
+export const LOCK_EXIT_SIGNALS: readonly NodeJS.Signals[] = process.platform === 'win32' ? ['SIGHUP', 'SIGINT'] : [];
 
 /** Remove every lock file this process holds that is still its own; how many it removed. */
 export function releaseHeldLocks(): number {
