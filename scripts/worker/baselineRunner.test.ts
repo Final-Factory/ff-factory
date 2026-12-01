@@ -15,7 +15,7 @@ import { checkSteps, type CheckContext } from './elevatedCheck.ts';
 import { ELEVATED_CODE } from './elevatedRoute.ts';
 import { BASELINE_FAILED_LINE, baselineStep, runElevatedSteps } from './elevatedRun.ts';
 import { AGENT_NODE } from '../../server/agentNodePin.ts';
-import { BASELINE_STEP_SRC, MACHINE_RE, NODE_PIN_RE, RUNNER_PS1_SRC, RUNNER_SH_SRC, baselineDir, baselineLine, baselineFolderPs, baselineFolderVerdict, baselineRunnerDrift, baselineRunnerState, baselineStatusFresh, BASELINE_FETCH_FAILED, BASELINE_STATUS_MAX_AGE_MS, localRunnerMode, localRunnerModeOf, baselineStepArgs, baselineTaskXml, lowerMode, parseBaselineStatus, repoMode, runnerConf, runnerFile } from './baselineRunner.ts';
+import { BASELINE_STEP_SRC, MACHINE_RE, NODE_PIN_RE, RUNNER_PS1_SRC, RUNNER_SH_SRC, baselineDir, baselineLine, baselineFolderPs, baselineFolderVerdict, baselineRunnerDrift, baselineRunnerState, baselineStatusFresh, BASELINE_FETCH_FAILED, BaselineUnreadable, baselineReadPresent, readBaselineStatus, BASELINE_STATUS_MAX_AGE_MS, localRunnerMode, localRunnerModeOf, baselineStepArgs, baselineTaskXml, lowerMode, parseBaselineStatus, repoMode, runnerConf, runnerFile } from './baselineRunner.ts';
 import { READ_LOG_TASK_SDDL } from './readLogTask.ts';
 
 const REPO_CONF = fs.readFileSync(path.join(import.meta.dirname, '..', '..', 'deploy', 'baseline-runner.conf'), 'utf8');
@@ -173,6 +173,7 @@ test('w7327 (review w7353): a folder not admin-only is believed in nothing, and 
   const ps = baselineFolderPs('C:\\ProgramData\\FFFactoryBaseline');
   assert.match(ps, /try \{[\s\S]*Foreign \$d \$true[\s\S]*\} catch \{ \$why = "\$\(\$d\.FullName\) could not be read/, 'review w7356: a read that throws is foreign, never unread');
   assert.match(ps, /'runner\.conf', 'status', 'runner\.log'/, 'review w7356: the files Locked checks');
+  assert.match(ps, /try \{\n  if \(-not \$d\.Exists\)/, 'review w7364: the existence check is inside the try too');
   assert.doesNotMatch(ps, /if \(-not \$own\) \{ return '' \}/, 'review w7356: the files\' rights are checked too');
   assert.throws(() => baselineFolderPs('C:\\x\u2019; Write-Output planted; \u2019'), /not a plain Windows path/, 'review w7356: PowerShell\'s typographic quotes');
   assert.deepEqual(baselineFolderVerdict('FFW-FOREIGN C:\\x is owned by S-1-5-21-9\r\n'), { v: 'foreign', why: 'C:\\x is owned by S-1-5-21-9' });
@@ -737,4 +738,20 @@ test('w7327: under enforce the update\'s line says what the runner made and whic
   const w = parseBaselineStatus(`at=x\nsha=${sha}\neffective=warn\nresult=warn only: would run X\nwould=X\n`)!;
   assert.deepEqual([w.enforce, w.made, w.skipped, w.failed, w.node], ['', '', '', '', ''], 'a status from before w7327');
   assert.match(baselineLine('current', w, 'the firewall rules', 'win32'), /^Baseline runner \(w7248, warn only\)/);
+});
+
+test('w7327 (review w7364): a runner file that is there but cannot be read throws, not "no file"', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ffw-present-'));
+  try {
+    assert.equal(baselineReadPresent(path.join(dir, 'status')), undefined, 'no file: undefined');
+    fs.writeFileSync(path.join(dir, 'status'), 'at=x\n');
+    assert.equal(baselineReadPresent(path.join(dir, 'status')), 'at=x\n');
+    // a folder in its place stands for any read that fails on a file that is there (EISDIR here; a sharing violation on Windows)
+    fs.mkdirSync(path.join(dir, 'runner.conf'));
+    assert.throws(() => baselineReadPresent(path.join(dir, 'runner.conf')), BaselineUnreadable);
+    assert.throws(() => readBaselineStatus(dir, () => { throw new BaselineUnreadable('held'); }), BaselineUnreadable, 'the status read passes it on');
+    assert.throws(() => localRunnerMode(dir, () => { throw new BaselineUnreadable('held'); }), BaselineUnreadable, 'the conf read passes it on');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

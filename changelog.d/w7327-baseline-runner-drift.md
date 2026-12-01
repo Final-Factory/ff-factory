@@ -12,3 +12,6 @@
   A folder or file whose rights cannot be read counts as foreign too, as do `runner.log`'s and the files' rights; no
   folder reads `missing` without a second look; under local enforce only a failed fetch counts as replacing itself; and
   the read straight after a step that set the runner up does not note it not-running (review w7356).
+  A `runner.conf` or `status` that is there but cannot be read (any user may hold it open) is `baselineRunner unreadable`,
+  a sure entry, and a runner the step just started is noted as started rather than dropped, so one that never writes its
+  status is not asked for at every update (review w7364).

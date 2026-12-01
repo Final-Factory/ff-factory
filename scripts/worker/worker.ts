@@ -61,7 +61,7 @@ import { ADMIN_PROBE_PS, aclArgs, adminFromProbe, authorizeIn, authorizedKeysFil
 import { isLink, removeLink } from '../../server/fsLink.ts';
 import { ELEVATE_PS, ELEVATE_STRICT_PS } from './elevate.ts';
 import { elevatedFromFile, runElevatedSteps, BASELINE_FAILED_LINE, READ_LOG_FAILED_EXIT, READ_LOG_FAILED_LINE } from './elevatedRun.ts';
-import { BASELINE_TASK, LINUX_BASELINE_TIMER, MAC_BASELINE_LABEL, MACHINE_RE, baselineDir, baselineDirWin, baselineFolderPs, baselineFolderVerdict, baselineLine, baselineRunnerDrift, baselineRunnerState, localRunnerMode, readBaselineStatus, runBaselineStep, runnerFile } from './baselineRunner.ts';
+import { BASELINE_TASK, LINUX_BASELINE_TIMER, MAC_BASELINE_LABEL, MACHINE_RE, BaselineUnreadable, baselineDir, baselineDirWin, baselineFolderPs, baselineReadPresent, baselineFolderVerdict, baselineLine, baselineRunnerDrift, baselineRunnerState, localRunnerMode, readBaselineStatus, runBaselineStep, runnerFile } from './baselineRunner.ts';
 import { elevatedPlan, readElevatedLogs, REFUSED_EXIT as ELEVATED_REFUSED, routeMode, sidFromWhoami } from './elevatedRoute.ts';
 import { clearHealRecord, clearHelperAsk, healNote, helperAskDecision, helperHealDecision, helperReadFlags, noteHealDeclined, reportClearsHealRecord, noteHelperDeclined, readHelperAsks, warnHoldsFirewall } from './helperAsks.ts';
 import { LINUX_READ_LOG_HELPER_DIR, LINUX_READ_LOG_UNIT } from '../../machine/readLogNames.ts';
@@ -2301,13 +2301,16 @@ async function installLocked(o: InstallOptions, from = SRC, phase: 'all' | 'prep
         // report at the update's end clears the note once a sure read finds nothing off.
         // Only what this run's steps addressed is noted (w6913 fifth review): a helper left out on purpose was never asked for.
         if (readLog && readLogTaskThere().drift !== 'missing') recordReadLog();
-        // review w7356: a step that set the runner up started its task, whose status comes a moment later: not-running is not still off
-        const runnerSet = baseline && !new RegExp(`^${BASELINE_FAILED_LINE}$`, 'm').test(text);
-        const after = (await helperDriftNow(l, m, true, readLog, baseline))?.filter(addressed).filter((d) => !(runnerSet && /^baselineRunner not-running /.test(d)));
+        const after = (await helperDriftNow(l, m, true, readLog, baseline))?.filter(addressed);
         if (after && !after.length) clearHealRecord(l.root);
         else {
           const note = healNote(drift, after);
-          noteHealDeclined(l.root, note.length ? note : ['unread'], after ? 'the administrator step ran, and these are still off after it' : 'the administrator step ran, and the machine could not be read after it');
+          // review w7356: a step that set the runner up started its task, whose status comes a moment later, so not-running
+          // alone says started. Review w7364: it is still noted, or a runner that never writes its status (one stopped on
+          // purpose) would be asked for at every update; the update's report clears the note once a sure read finds it running.
+          const runnerSet = baseline && !new RegExp(`^${BASELINE_FAILED_LINE}$`, 'm').test(text);
+          const started = runnerSet && !!after?.length && after.every((d) => /^baselineRunner not-running /.test(d));
+          noteHealDeclined(l.root, note.length ? note : ['unread'], started ? "the administrator step ran and started the baseline runner, whose first status comes after it" : after ? 'the administrator step ran, and these are still off after it' : 'the administrator step ran, and the machine could not be read after it');
         }
         const existed = /^key-existed=(true|false)$/m.exec(text)?.[1];
         if (existed) keyExisted = existed === 'true';
@@ -3462,7 +3465,7 @@ async function helperBaselineReport(l: Layout, m: Manifest, heal: HelperHealSett
   const declined = readHealRecord(l.root);
   // Nothing off any more: a declined heal's record goes, so a later loss asks again.
   if (reportClearsHealRecord(drift, declined)) clearHealRecord(l.root);
-  const after = declined && drift.length ? `The heal's administrator prompt was declined or failed on ${declined.at.slice(0, 10)} (${declined.why.slice(0, 160)}); updates (over the daemon's link, or install.ps1 -Update not elevated) ask again only when something new is missing; one from an administrator PowerShell makes them now.` : undefined;
+  const after = declined && drift.length ? `The heal's administrator prompt on ${declined.at.slice(0, 10)} was declined, failed or left these off (${declined.why.slice(0, 160)}); updates (over the daemon's link, or install.ps1 -Update not elevated) ask again only when something new is missing; one from an administrator PowerShell makes them now.` : undefined;
   say(helperDriftLine(drift, heal, after) ?? `Helper baseline (w6913): ${isWin ? 'the firewall rules (the agent node tailnet only), ' : ''}the slot config and the portal key where an sshd runs are as the installer gives them.`);
 }
 
@@ -3498,8 +3501,15 @@ async function helperDriftNow(l: Layout, m: Manifest, keyPlaced = false, readLog
       else if (folder.v === 'nodir') drift.push(baselineRunnerDrift('missing', undefined, runnerFile('win32').name)!);
       else {
         const foreign = folder.v === 'foreign' ? folder.why : undefined;
-        const b = baselineRunnerDrift(baselineRunnerState('win32', dir), foreign ? undefined : localRunnerMode(dir), runnerFile('win32').name, foreign ? undefined : readBaselineStatus(dir), Date.now(), foreign);
-        if (b) drift.push(b);
+        const name = runnerFile('win32').name;
+        // review w7364: a runner.conf or status that is there but cannot be read (any user may hold one open) is a sure entry
+        try {
+          const b = baselineRunnerDrift(baselineRunnerState('win32', dir), foreign ? undefined : localRunnerMode(dir, baselineReadPresent), name, foreign ? undefined : readBaselineStatus(dir, baselineReadPresent), Date.now(), foreign);
+          if (b) drift.push(b);
+        } catch (e) {
+          if (!(e instanceof BaselineUnreadable)) throw e;
+          drift.push(`baselineRunner unreadable ${name}`);
+        }
       }
     }
     return drift;

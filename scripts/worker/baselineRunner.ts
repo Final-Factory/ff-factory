@@ -362,8 +362,8 @@ function Foreign([IO.FileSystemInfo]$i, [bool]$own) {
   return ''
 }
 $d = [IO.DirectoryInfo]::new('${dir}')
-if (-not $d.Exists) { if ([int]$d.Attributes -ne -1) { "FFW-FOREIGN $($d.FullName) is not a folder" } else { 'FFW-NODIR' }; exit 0 }
 try {
+  if (-not $d.Exists) { if ([int]$d.Attributes -ne -1) { "FFW-FOREIGN $($d.FullName) is not a folder" } else { 'FFW-NODIR' }; exit 0 }
   $why = Foreign $d $true
   foreach ($n in 'runner.conf', 'status', 'runner.log') {
     if ($why) { break }
@@ -424,6 +424,23 @@ export function baselineLine(state: 'current' | 'stale' | 'missing', st: Baselin
   if (enforced) return `${head}: ${state === 'stale' ? 'an older runner, ' : ''}${last}.${did}${asks ? ` Enforce makes only the read log's helper and the runner itself as ${who}; every other administrator step this update takes (${asks}) still asks.` : ''}`;
   const skip = asks ? (would ? ` With enforce on, it would make ${asks} itself as ${who}, so this update would need no administrator prompt for them.` : ` It would not run ${asks} yet (mode ${st?.effective ?? 'unknown'}).`) : '';
   return `${head}: ${state === 'stale' ? 'an older runner, ' : ''}${last}.${skip}`;
+}
+
+/** w7327 (review w7364): a runner file that is there but could not be read. */
+export class BaselineUnreadable extends Error {}
+
+/**
+ * w7327 (review w7364): reads one of the runner's files, undefined only when it is not there. One that is there but cannot
+ * be read throws BaselineUnreadable: Users may read runner.conf and status, so any user may hold one open with no sharing,
+ * and that read as "no file" would be no status (or no conf) and silence the prompt.
+ */
+export function baselineReadPresent(p: string): string | undefined {
+  try {
+    return fs.readFileSync(p, 'utf8');
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw new BaselineUnreadable(`${p} could not be read: ${(e as Error).message}`);
+  }
 }
 
 function readOrUndefined(p: string): string | undefined {
