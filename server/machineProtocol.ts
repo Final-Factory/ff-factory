@@ -308,7 +308,7 @@ export type ToDaemon =
   /** Watch this portal's host from outside (machine/outsideWatch.ts); null: this machine does not watch. Kept on the Mac. */
   | { type: 'outside_watch'; config: OutsideWatchConfig | null }
   /** The daemon's clean-up settings (server/cleanup.ts), at connect and when they change. Kept on the machine. */
-  | { type: 'cleanup_config'; config: { everyMinutes: number; softFreeGB: number; staleOutput?: unknown } }
+  | { type: 'cleanup_config'; config: { everyMinutes: number; softFreeGB: number; staleOutput?: unknown; /** w7100: unset (an older portal) is "warn". */ checkoutPin?: 'warn' | 'enforce' } }
   /**
    * w5916: a person's hold on this machine (config placement.hold, or a drain): its words, or null when there is none. At
    * connect, when it changes and every few minutes (the daemon lets a hold the portal stopped repeating lapse after 12 h).

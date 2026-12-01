@@ -663,3 +663,15 @@ test('app config (w6993): lightSweepLeft is "off", "warn" or "on", owner-only, l
   setAppConfig(file, cfg, 'lightSweepLeft', null);
   assert.equal(cfg.lightSweepLeft, undefined);
 });
+
+test('app config (w7100): checkoutPin is settable by an admin (not owner-only, so the way back needs no owner), validated; null puts back the built-in default', (t) => {
+  const { file, cfg } = setup(t);
+  assert.ok(SETTABLE_KEYS.includes('checkoutPin'));
+  assert.ok(!OWNER_ONLY_KEYS.has('checkoutPin'));
+  assert.throws(() => normalizeSetting('checkoutPin', { default: 'on' }));
+  assert.throws(() => normalizeSetting('checkoutPin', { machines: { lothdesktop: 'off' } }));
+  setAppConfig(file, cfg, 'checkoutPin', { machines: { lothdesktop: 'warn' } });
+  assert.deepEqual(cfg.checkoutPin, { machines: { lothdesktop: 'warn' } });
+  setAppConfig(file, cfg, 'checkoutPin', null);
+  assert.equal(cfg.checkoutPin, undefined);
+});

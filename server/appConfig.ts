@@ -1,4 +1,5 @@
 import { moveRescueConfigError, type MoveRescueConfig } from './moveRescue.ts';
+import { checkoutPinConfigError, type CheckoutPinConfig } from './checkoutPin.ts';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -73,6 +74,10 @@ export const SETTABLE_KEYS = [
   // of "off" (nothing: the recovery switch), "warn" (read and report only) or "on" (push and publish too), by the machine it
   // moves off; null puts back the default (lothdesktop "warn", the rest "off").
   'moveRescue',
+  // w7100: what a checkout pin's warning does in a save or an ffu slot rescue (server/checkoutPin.ts): { default, machines } of
+  // "warn" (say it and go on, as w7089: the recovery switch) or "enforce" (refuse, the work left where it is), by machine;
+  // null puts back the default (lothdesktop "enforce", the rest "warn"). Pushed to each daemon with its clean-up config.
+  'checkoutPin',
   // w5985: what placement counts on a machine (server/agentCensus.ts): "on" (as capFull counts, and the larger of that and
   // its daemon's fresh census) or "off" (unset: reported mid-turn sandbox sessions, as before; the recovery switch); null
   // puts back "off".
@@ -665,6 +670,12 @@ export function normalizeSetting(key: SettableKey, value: unknown, cfg?: Config,
       if (err) throw new Error(`${err}; null puts back the default (lothdesktop "warn", every other machine "off")`);
       return value;
     }
+    case 'checkoutPin': {
+      if (value === undefined || value === null) return undefined;
+      const err = checkoutPinConfigError(value);
+      if (err) throw new Error(`${err}; null puts back the default (lothdesktop "enforce", every other machine "warn")`);
+      return value;
+    }
     case 'placementAgentCount': {
       if (value === undefined || value === null) return undefined;
       if (value === 'on' || value === 'off') return value;
@@ -1187,6 +1198,7 @@ export function setAppConfig(file: string, cfg: Config, key: SettableKey, value:
   else if (key === 'agentAccount') cfg.agentAccount = v as 'off' | 'warn' | 'on' | undefined;
   else if (key === 'movedAwayWorkers') cfg.movedAwayWorkers = v as 'off' | 'warn' | 'on' | undefined;
   else if (key === 'moveRescue') cfg.moveRescue = v as MoveRescueConfig | undefined;
+  else if (key === 'checkoutPin') cfg.checkoutPin = v as CheckoutPinConfig | undefined;
   else if (key === 'placementAgentCount') cfg.placementAgentCount = v as 'off' | 'on' | undefined;
   else if (key === 'tmpWriteFence') cfg.tmpWriteFence = v as 'warn' | 'on' | undefined;
   else if (key === 'lostCheckIns') cfg.lostCheckIns = v as 'warn' | 'on' | undefined;

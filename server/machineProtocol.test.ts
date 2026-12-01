@@ -218,7 +218,10 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // out.jsonl), so the portal drops a signal a restarted daemon forwards again; an older portal ignores the field (the signal
 // then goes on as before, once or twice), and an older daemon never sends it (the portal then dedupes nothing).
 // w6998 merged with w7002's enforce stage, w7026, w7093 and w7104 (no bump): the optional fields and messages above, together.
-const DECIDED = { protocol: 9, fingerprint: '17eefc8448679991' };
+// w7100 (no bump): cleanup_config's optional `checkoutPin` ("warn" or "enforce", server/checkoutPin.ts); an older daemon keeps
+// it with the rest of the config and reads nothing from it (its saves warn, as w7089), and a daemon given none by an older
+// portal reads "warn".
+const DECIDED = { protocol: 9, fingerprint: 'ed98acc2c4dac8fc' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {

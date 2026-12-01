@@ -539,7 +539,7 @@ function fakeDeps(over: Partial<MoveDeps> = {}, said: string[] = []): MoveDeps {
     },
     cloneTree: async (src, dst) => copy(src, dst),
     removeTree: async (dir) => fs.rmSync(dir, { recursive: true, force: true }),
-    save: (dir, branch, message) => saveWork({ dir, branch, message }),
+    save: (dir, branch, message, layout) => saveWork({ dir, branch, message, ...layout }),
     say: (l) => said.push(l),
     ...over,
   };
@@ -554,6 +554,8 @@ test('moving the sandboxes: unsaved work is committed first, each sandbox is re-
   const rep = await moveSandboxes({ repo: w.repo, stateFile: w.stateFile, oldSandboxes: w.sandboxes, oldSeed: w.oldSeed, newSandboxes: w.newSandboxes, newSeed: w.newSeed }, fakeDeps({ claudeProjects: claude }, said));
   assert.deepEqual(rep.moved.map((m) => m.id), ['slot1', 'slot2']);
   assert.ok(rep.moved[0].saved, 'slot1’s edit and new file were committed');
+  // w7100 (w7099's M2): the save is pinned to the clone the sandbox is a worktree of, so its normal layout warns nothing.
+  assert.deepEqual(said.filter((l) => /w7089 warn/.test(l)), [], said.join(' | '));
   // The work is on the branch, in the root's clone, and checked out in the new worktree.
   const s1 = path.join(w.newSandboxes, 'slot1');
   assert.equal(fs.readFileSync(path.join(s1, 'README.md'), 'utf8'), 'edited\n');
