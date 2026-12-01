@@ -234,7 +234,17 @@ export const checkoutPinModeOf = (v: unknown): CheckoutPinMode => (v === 'enforc
 export const checkoutPinFile = (root: string) => path.join(root, 'checkout-pin.json');
 
 export function writeCheckoutPinFile(root: string, mode: CheckoutPinMode): void {
-  writeBeside(checkoutPinFile(root), `${JSON.stringify({ mode })}\n`);
+  // w7324's L3: not writeBeside, whose link check is for git folders: a worker root reached through a link (a Dev Drive move's
+  // junction) must still get the file, or a running agent's old FF_CHECKOUT_PIN would stand again. A new file, then a rename.
+  const file = checkoutPinFile(root);
+  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmp, `${JSON.stringify({ mode })}\n`, { flag: 'wx' });
+  try {
+    fs.renameSync(tmp, file);
+  } catch (e) {
+    fs.rmSync(tmp, { force: true });
+    throw e;
+  }
 }
 
 /** The live mode: the daemon's file when it can be read, else the environment's (a daemon from before this writes no file). */
@@ -281,7 +291,7 @@ export function checkoutPinConfigError(v: unknown): string | undefined {
 
 /** The refusal under enforce: the warning, what was not done, and the way back. */
 export function pinRefusal(warning: string, what: string): string {
-  return `refused (w7100 checkoutPin enforce): ${warning.replace(/^w7089 warn: /, '')}; ${what}. The way back without anyone at the machine: set_app_config checkoutPin with this machine "warn"`;
+  return `refused (w7100 checkoutPin enforce): ${warning.replace(/^w7089 warn: /, '')}; ${what}. The way back without anyone at the machine: set_app_config checkoutPin {"machines":{"<this machine's id>":"warn"}}`;
 }
 
 /**
