@@ -181,7 +181,7 @@ test('w7024: the helper speaks the protocol the daemon expects, takes a live hos
   host.kill();
   srv.close();
   assert.ok(lines.some((l) => /read log: running/.test(l)), lines.join('\n'));
-  assert.ok(lines.some((l) => /0 reads over the helper's cap, 0 events over a process's waiting cap and 2 events Endpoint Security lost/.test(l)), lines.join('\n'));
+  assert.ok(lines.some((l) => /0 reads over the helper's cap \(past its folders a minute\), 0 events over a process's waiting cap and 2 events Endpoint Security lost/.test(l)), lines.join('\n'));
   assert.ok(lines.some((l) => l === 'read log: agent host 99998 not followed: no such process'), lines.join('\n'));
   assert.ok(!lines.some((l) => new RegExp(`agent host ${host.pid} not followed`).test(l)), lines.join('\n'));
   fs.rmSync(dir, { recursive: true, force: true });
