@@ -162,6 +162,17 @@ test('w7327: a stale baseline runner alone raises the unattended update\'s one p
   assert.equal(isNewlyMissing('baselineRunner stale runner-bbbbbbbbbbbb.ps1', declined.items), true);
 });
 
+test('w7327 (review w7353): worker.ts\'s closing report reads with helperReadFlags and clears only through reportClearsHealRecord', () => {
+  const src = fs.readFileSync(path.join(import.meta.dirname, 'worker.ts'), 'utf8');
+  const fn = src.slice(src.indexOf('async function helperBaselineReport('), src.indexOf('async function helperDriftNow('));
+  assert.ok(fn.length > 0, 'helperBaselineReport is before helperDriftNow');
+  assert.match(fn, /const f = helperReadFlags\(isWin, m\.firewallSuffix, MACHINE_RE\.test\(m\.machineId\)\);/);
+  assert.match(fn, /helperDriftNow\(l, m, false, f\.readLog, f\.baseline\)/);
+  assert.match(fn, /if \(reportClearsHealRecord\(drift, declined\)\) clearHealRecord\(l\.root\);/);
+  assert.equal((fn.match(/clearHealRecord\(/g) ?? []).length, 1, 'no other clear');
+  assert.match(src, /const reads = helperReadFlags\(isWin, o\.firewallSuffix, MACHINE_RE\.test\(m\.machineId\), !!f\.probe\.sid\)/, 'the heal reads with the same flags');
+});
+
 test('w7327 (review w7348): decline, then the update\'s closing report, then the next update: the same runner is not asked for again', () => {
   const root = tmpHost();
   const entry = 'baselineRunner stale runner-aaaaaaaaaaaa.ps1';

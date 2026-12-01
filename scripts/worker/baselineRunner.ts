@@ -269,26 +269,112 @@ export function baselineRunnerState(platform: NodeJS.Platform, dir: string | und
   return platform === 'win32' || unit!.includes(runner) ? 'current' : 'stale';
 }
 
+/**
+ * w7327 (review w7353): runner.conf's mode as the runner reads it (baselineRunner.ps1 `Conf`): the first line that starts
+ * `mode=`, its value trimmed and taken without regard to case, and anything else (no such line, another word) off. A
+ * hand-edited `mode= Enforce` is enforce to the runner, so it is here too. Undefined when there is no runner.conf.
+ */
+export function localRunnerModeOf(conf: string | undefined): 'off' | 'warn' | 'enforce' | undefined {
+  if (conf === undefined) return undefined;
+  const line = conf.replace(/^\uFEFF/, '').split(/\r?\n/).find((l) => l.startsWith('mode='));
+  const v = line?.slice('mode='.length).trim().toLowerCase();
+  return v === 'warn' || v === 'enforce' ? v : 'off';
+}
+
 /** w7327: the most this machine's runner may do, from its runner.conf (readable without administrator rights), or undefined. */
 export function localRunnerMode(dir: string | undefined, read: (p: string) => string | undefined = readOrUndefined): 'off' | 'warn' | 'enforce' | undefined {
   if (!dir) return undefined;
-  const text = read(dir.includes('\\') ? path.win32.join(dir, 'runner.conf') : path.posix.join(dir, 'runner.conf'));
-  return /^mode=(off|warn|enforce)\s*$/m.exec(text ?? '')?.[1] as 'off' | 'warn' | 'enforce' | undefined;
+  return localRunnerModeOf(read(dir.includes('\\') ? path.win32.join(dir, 'runner.conf') : path.posix.join(dir, 'runner.conf')));
+}
+
+/**
+ * w7327 (review w7353): how old the runner's last status may be and still say it runs. The task runs it at boot and every
+ * hour (StartWhenAvailable, so a missed hour runs on waking); 26 hours leaves a PC asleep overnight, or off for a day,
+ * reading as running. Older, the task is gone, disabled or failing before its status. An unelevated read cannot see the
+ * task itself (schtasks /query from an administrator's unelevated session finds neither FFFactoryBaseline nor
+ * FFFactoryReadLog on LothDesktop, 2026-12-01, measured), so the status's age stands for it.
+ */
+export const BASELINE_STATUS_MAX_AGE_MS = 26 * 3600_000;
+
+/** Whether `st` was written within BASELINE_STATUS_MAX_AGE_MS of `now` (and not more than 10 minutes ahead of it). */
+export function baselineStatusFresh(st: BaselineStatus | undefined, now: number): boolean {
+  const at = st && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(st.at) ? Date.parse(st.at) : NaN;
+  return Number.isFinite(at) && now - at <= BASELINE_STATUS_MAX_AGE_MS && at - now <= 10 * 60_000;
 }
 
 /**
  * w7327: the helper heal's drift entry for a Windows runner that is not this install's, so an unattended update raises
  * its one administrator prompt for it (an update over the daemon's link once made nothing for a stale runner: LothDesktop,
  * 2026-12-01). It names the runner this install would place, so a prompt declined for one runner is asked again for the
- * next one only (a missing runner too). None while the runner replaces itself with main's (an update's own older code
- * would undo that): local enforce and, by its last status, effective enforce (review w7348: main capping it at warn
- * stops the self-refresh, so then it is drift); an unread status with local enforce counts as replacing itself. None
- * either while the local cap is off (a person stopped it).
+ * next one only (a missing runner too).
+ * - `foreign` (review w7353): why the folder is not admin-only (baselineFolderVerdict). Then nothing in it is believed,
+ *   not runner.conf's off nor the status: any user may make a folder in ProgramData and own it. The entry is sure, so
+ *   one prompt is raised; the elevated step refuses that folder where the person sees it, and the declined record
+ *   stops a repeat.
+ * - None while the local cap is off (a person stopped it). Main's kill switch (`all off`, `machine <x> off`) is not
+ *   this: a stale runner still gets its prompt, so the runner is current when main turns it back on.
+ * - This install's runner whose status is older than BASELINE_STATUS_MAX_AGE_MS: `not-running` (its task is gone or
+ *   disabled; the step registers it again). None while it has not written one yet.
+ * - None while the runner replaces itself with main's (an update's own older code would undo that): local enforce and,
+ *   by a status within BASELINE_STATUS_MAX_AGE_MS, effective enforce (review w7348: main capping it at warn stops the
+ *   self-refresh, so then it is drift; review w7353: so does a status from a runner that stopped). A runner with local
+ *   enforce and no status yet counts as replacing itself.
  */
-export function baselineRunnerDrift(state: 'current' | 'stale' | 'missing', local: 'off' | 'warn' | 'enforce' | undefined, name: string, effective?: string): string | undefined {
-  if (state === 'current' || local === 'off') return undefined;
-  if (local === 'enforce' && (effective === undefined || effective === 'enforce')) return undefined;
+export function baselineRunnerDrift(state: 'current' | 'stale' | 'missing', local: 'off' | 'warn' | 'enforce' | undefined, name: string, st?: BaselineStatus, now = Date.now(), foreign?: string): string | undefined {
+  if (foreign) return `baselineRunner foreign-folder ${name}`;
+  if (local === 'off') return undefined;
+  const fresh = baselineStatusFresh(st, now);
+  if (state === 'current') return st && !fresh ? `baselineRunner not-running ${name}` : undefined;
+  // review w7353 (03d3781a P3-2b): an hour that failed (a fetch of main, say) writes effective=off; it says nothing of the cap
+  if (local === 'enforce' && (!st || (fresh && (st.effective === 'enforce' || st.result.startsWith('failed:'))))) return undefined;
   return `baselineRunner ${state} ${name}`;
+}
+
+/**
+ * w7327 (review w7353): PowerShell, run unelevated, that says whether the runner's folder is admin-only as the runner
+ * itself demands (baselineRunner.ps1 `Locked`): the folder no link, its rights not inherited, owned by Administrators or
+ * SYSTEM, granting nobody else more than read and run; runner.conf and status, where present, no link and owned by those
+ * two. Prints FFW-NODIR, FFW-ADMIN or `FFW-FOREIGN <why>`. Owner and rights need only READ_CONTROL, which an unelevated
+ * reader has (LothDesktop's folder read Administrators and protected, runner.conf Administrators, status SYSTEM,
+ * 2026-12-01, measured).
+ */
+export function baselineFolderPs(dir: string): string {
+  if (!/^[A-Za-z]:\\[^'\r\n]*$/.test(dir)) throw new Error(`"${dir}" is not a plain Windows path`);
+  return `$ErrorActionPreference = 'Stop'
+$okSids = @('S-1-5-32-544', 'S-1-5-18')
+$st = [Security.Principal.SecurityIdentifier]
+function Foreign([IO.FileSystemInfo]$i, [bool]$own) {
+  if ($i.Attributes -band [IO.FileAttributes]::ReparsePoint) { return "$($i.FullName) is a link" }
+  $acl = $i.GetAccessControl()
+  if ($own -and -not $acl.AreAccessRulesProtected) { return "$($i.FullName) inherits its parent's rights" }
+  $o = $acl.GetOwner($st).Value
+  if ($okSids -notcontains $o) { return "$($i.FullName) is owned by $o" }
+  if (-not $own) { return '' }
+  foreach ($r in $acl.GetAccessRules($true, $true, $st)) {
+    $id = $r.IdentityReference.Value
+    if ($r.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow -or $okSids -contains $id) { continue }
+    if (([int64][int]$r.FileSystemRights -band (-bnot [int64]0x1200a9)) -ne 0) { return "$($i.FullName) lets $id do more than read and run" }
+  }
+  return ''
+}
+$d = [IO.DirectoryInfo]::new('${dir}')
+if (-not $d.Exists) { if ([int]$d.Attributes -ne -1) { "FFW-FOREIGN $($d.FullName) is not a folder" } else { 'FFW-NODIR' }; exit 0 }
+$why = Foreign $d $true
+foreach ($n in 'runner.conf', 'status') {
+  if ($why) { break }
+  $f = [IO.FileInfo]::new([IO.Path]::Combine($d.FullName, $n))
+  if ([int]$f.Attributes -ne -1) { $why = Foreign $f $false }
+}
+if ($why) { 'FFW-FOREIGN ' + ($why -replace '\\s+', ' ') } else { 'FFW-ADMIN' }
+`;
+}
+
+/** What baselineFolderPs printed: `admin` (or no folder), `foreign` with why, or `unread` (no verdict line). */
+export function baselineFolderVerdict(out: string): { v: 'admin' } | { v: 'foreign'; why: string } | { v: 'unread' } {
+  const line = out.split(/\r?\n/).map((l) => l.trim()).find((l) => /^FFW-(NODIR|ADMIN|FOREIGN)\b/.test(l));
+  if (!line) return { v: 'unread' };
+  if (line.startsWith('FFW-FOREIGN')) return { v: 'foreign', why: line.slice('FFW-FOREIGN'.length).trim() || 'not admin-only' };
+  return { v: 'admin' };
 }
 
 /** w7327: `enforce` (ok, nothing-needed or failed: <why>), `made`, `skipped`, `failed` and `node` come from the Windows runner under enforce; empty otherwise. */

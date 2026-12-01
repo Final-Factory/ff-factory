@@ -15,7 +15,7 @@ import { checkSteps, type CheckContext } from './elevatedCheck.ts';
 import { ELEVATED_CODE } from './elevatedRoute.ts';
 import { BASELINE_FAILED_LINE, baselineStep, runElevatedSteps } from './elevatedRun.ts';
 import { AGENT_NODE } from '../../server/agentNodePin.ts';
-import { BASELINE_STEP_SRC, MACHINE_RE, NODE_PIN_RE, RUNNER_PS1_SRC, RUNNER_SH_SRC, baselineDir, baselineLine, baselineRunnerDrift, baselineRunnerState, localRunnerMode, baselineStepArgs, baselineTaskXml, lowerMode, parseBaselineStatus, repoMode, runnerConf, runnerFile } from './baselineRunner.ts';
+import { BASELINE_STEP_SRC, MACHINE_RE, NODE_PIN_RE, RUNNER_PS1_SRC, RUNNER_SH_SRC, baselineDir, baselineLine, baselineFolderPs, baselineFolderVerdict, baselineRunnerDrift, baselineRunnerState, baselineStatusFresh, BASELINE_STATUS_MAX_AGE_MS, localRunnerMode, localRunnerModeOf, baselineStepArgs, baselineTaskXml, lowerMode, parseBaselineStatus, repoMode, runnerConf, runnerFile } from './baselineRunner.ts';
 import { READ_LOG_TASK_SDDL } from './readLogTask.ts';
 
 const REPO_CONF = fs.readFileSync(path.join(import.meta.dirname, '..', '..', 'deploy', 'baseline-runner.conf'), 'utf8');
@@ -120,20 +120,67 @@ test('w7327: a Windows runner that is not this install\'s is drift the update as
   const conf = (mode?: string) => (p: string) => (p === `${wd}\\runner.conf` && mode !== undefined ? `# x\nmachine=lothdesktop\nmode=${mode}\n` : undefined);
   assert.equal(localRunnerMode(wd, conf('warn')), 'warn');
   assert.equal(localRunnerMode(wd, conf('enforce')), 'enforce');
-  assert.equal(localRunnerMode(wd, conf('loud')), undefined);
-  assert.equal(localRunnerMode(wd, conf()), undefined);
+  assert.equal(localRunnerMode(wd, conf('loud')), 'off', 'review w7353: the runner takes any other word as off');
+  assert.equal(localRunnerMode(wd, conf()), undefined, 'no runner.conf');
   assert.equal(localRunnerMode(undefined, conf('warn')), undefined);
+  assert.equal(localRunnerModeOf('machine=x\r\nmode= Enforce \r\n'), 'enforce', 'review w7353: trimmed, any case, as the runner reads it');
+  assert.equal(localRunnerModeOf('\uFEFFmode=warn\nmode=enforce\n'), 'warn', 'the first mode= line');
+  assert.equal(localRunnerModeOf(' mode=enforce\n'), 'off', 'a line that does not start mode= is not read, as in the runner');
+  assert.equal(localRunnerModeOf('machine=x\n'), 'off', 'no mode= line: the runner runs nothing');
   const name = 'runner-0123456789ab.ps1';
+  const now = Date.parse('2026-12-01T05:00:00Z');
+  const st = (effective: string, at = '2026-12-01T04:17:01Z') => parseBaselineStatus(`at=${at}\nos=windows\nmachine=lothdesktop\nsha=${'a'.repeat(40)}\nlocal=enforce\nrepo=enforce\neffective=${effective}\nresult=x\n`);
   assert.equal(baselineRunnerDrift('current', 'warn', name), undefined);
   assert.equal(baselineRunnerDrift('stale', 'warn', name), `baselineRunner stale ${name}`, 'LothDesktop, 2026-12-01: a warn runner from before w7327');
   assert.equal(baselineRunnerDrift('missing', undefined, name), `baselineRunner missing ${name}`, 'review w7348: named, so a declined prompt is asked again for the next runner');
   assert.equal(baselineRunnerDrift('stale', undefined, name), `baselineRunner stale ${name}`, 'an unreadable runner.conf still asks');
-  assert.equal(baselineRunnerDrift('stale', 'enforce', name), undefined, 'enforce replaces itself with main\'s; the update\'s older code would undo it');
+  assert.equal(baselineRunnerDrift('stale', 'enforce', name), undefined, 'enforce with no status yet replaces itself with main\'s; the update\'s older code would undo it');
   assert.equal(baselineRunnerDrift('missing', 'off', name), undefined, 'a person set it off');
-  assert.equal(baselineRunnerDrift('stale', 'enforce', name, 'enforce'), undefined, 'effective enforce: it replaces itself');
-  assert.equal(baselineRunnerDrift('stale', 'enforce', name, 'warn'), `baselineRunner stale ${name}`, 'review w7348: main caps it at warn, so it never replaces itself');
-  assert.equal(baselineRunnerDrift('stale', 'enforce', name, 'off'), `baselineRunner stale ${name}`, 'main caps it at off');
-  assert.equal(baselineRunnerDrift('stale', 'warn', name, 'warn'), `baselineRunner stale ${name}`);
+  assert.equal(baselineRunnerDrift('stale', 'enforce', name, st('enforce'), now), undefined, 'effective enforce: it replaces itself');
+  assert.equal(baselineRunnerDrift('stale', 'enforce', name, st('warn'), now), `baselineRunner stale ${name}`, 'review w7348: main caps it at warn, so it never replaces itself');
+  assert.equal(baselineRunnerDrift('stale', 'enforce', name, st('off'), now), `baselineRunner stale ${name}`, 'main caps it at off (its kill switch): still placed, for when it is back on');
+  assert.equal(baselineRunnerDrift('stale', 'warn', name, st('warn'), now), `baselineRunner stale ${name}`);
+  assert.equal(baselineRunnerDrift('stale', 'enforce', name, st('enforce', '2026-11-01T04:17:01Z'), now), `baselineRunner stale ${name}`, 'review w7353: a month-old enforce status is a runner that stopped, not one replacing itself');
+  assert.equal(baselineRunnerDrift('stale', 'enforce', name, st('enforce', '2026-12-01T06:17:01Z'), now), `baselineRunner stale ${name}`, 'a status from the future is not believed');
+  const failed = parseBaselineStatus(`at=2026-12-01T04:17:01Z\nos=windows\nmachine=lothdesktop\nsha=\nlocal=enforce\nrepo=\neffective=off\nresult=failed: fetching main: timed out\n`);
+  assert.equal(baselineRunnerDrift('stale', 'enforce', name, failed, now), undefined, 'review w7353 (03d3781a P3-2b): an hour that failed writes effective=off, which is no cap: no extra prompt');
+  assert.equal(baselineRunnerDrift('stale', 'enforce', name, st('enforce', 'yesterday'), now), `baselineRunner stale ${name}`);
+});
+
+test('w7327 (review w7353): a folder not admin-only is believed in nothing, and this install\'s runner that stopped writing its status is drift', () => {
+  const name = 'runner-0123456789ab.ps1';
+  const now = Date.parse('2026-12-01T05:00:00Z');
+  const st = (at: string) => parseBaselineStatus(`at=${at}\nos=windows\nmachine=lothdesktop\nsha=${'a'.repeat(40)}\nlocal=warn\nrepo=warn\neffective=warn\nresult=x\n`);
+  // a worker made FFFactoryBaseline with runner.conf mode=off: the off is not believed, and the entry is sure (one prompt; the step refuses the folder)
+  assert.equal(baselineRunnerDrift('stale', 'off', name, undefined, now, 'C:\\ProgramData\\FFFactoryBaseline is owned by S-1-5-21-1-2-3-1001'), `baselineRunner foreign-folder ${name}`);
+  assert.equal(baselineRunnerDrift('current', 'enforce', name, st('2026-12-01T04:17:01Z'), now, 'x is a link'), `baselineRunner foreign-folder ${name}`);
+  assert.equal(baselineRunnerDrift('current', 'warn', name, st('2026-12-01T04:17:01Z'), now), undefined, 'ran this hour');
+  assert.equal(baselineRunnerDrift('current', 'warn', name, st('2026-11-30T06:00:00Z'), now), undefined, '23 hours: a PC asleep overnight still reads as running');
+  assert.equal(baselineRunnerDrift('current', 'warn', name, st('2026-11-29T04:17:01Z'), now), `baselineRunner not-running ${name}`, 'two days without a status: the task is gone or disabled');
+  assert.equal(baselineRunnerDrift('current', 'off', name, st('2026-11-29T04:17:01Z'), now), undefined, 'a person set it off');
+  assert.equal(baselineRunnerDrift('current', 'warn', name, undefined, now), undefined, 'no status yet');
+  const iso = (ms: number) => new Date(ms).toISOString().replace(/\.\d+Z$/, 'Z');
+  assert.equal(baselineStatusFresh(st(iso(now - BASELINE_STATUS_MAX_AGE_MS)), now), true);
+  assert.equal(baselineStatusFresh(st(iso(now - BASELINE_STATUS_MAX_AGE_MS - 1000)), now), false);
+  assert.deepEqual(baselineFolderVerdict('FFW-ADMIN\r\n'), { v: 'admin' });
+  assert.deepEqual(baselineFolderVerdict('FFW-NODIR\r\n'), { v: 'admin' }, 'no folder: nothing to believe, the state reads missing');
+  assert.deepEqual(baselineFolderVerdict('FFW-FOREIGN C:\\x is owned by S-1-5-21-9\r\n'), { v: 'foreign', why: 'C:\\x is owned by S-1-5-21-9' });
+  assert.deepEqual(baselineFolderVerdict('Exception calling GetAccessControl'), { v: 'unread' });
+  assert.throws(() => baselineFolderPs("C:\\x'; Write-Output planted; '"), /not a plain Windows path/);
+});
+
+test('w7327 (review w7353): the folder read, run for real: a folder a user made reads foreign, none reads as no folder', { skip: process.platform !== 'win32' }, () => {
+  const ps = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  const run = (dir: string) => spawnSync(ps, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', baselineFolderPs(dir)], { encoding: 'utf8', windowsHide: true, timeout: 60_000 }).stdout ?? '';
+  const mine = fs.mkdtempSync(path.join(os.tmpdir(), 'ffw-w7327-'));
+  try {
+    fs.writeFileSync(path.join(mine, 'runner.conf'), 'machine=x\nmode=off\n');
+    const v = baselineFolderVerdict(run(mine));
+    assert.equal(v.v, 'foreign', JSON.stringify(v));
+    assert.deepEqual(baselineFolderVerdict(run(path.join(mine, 'none'))), { v: 'admin' });
+  } finally {
+    fs.rmSync(mine, { recursive: true, force: true });
+  }
 });
 
 test('w7248: the update\'s line says what the runner last did and that, with enforce on, this update\'s administrator steps would need no prompt', () => {

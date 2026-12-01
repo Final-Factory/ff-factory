@@ -60,7 +60,7 @@ import { ADMIN_PROBE_PS, aclArgs, adminFromProbe, authorizeIn, authorizedKeysFil
 import { isLink, removeLink } from '../../server/fsLink.ts';
 import { ELEVATE_PS, ELEVATE_STRICT_PS } from './elevate.ts';
 import { elevatedFromFile, runElevatedSteps, BASELINE_FAILED_LINE, READ_LOG_FAILED_EXIT, READ_LOG_FAILED_LINE } from './elevatedRun.ts';
-import { BASELINE_TASK, LINUX_BASELINE_TIMER, MAC_BASELINE_LABEL, MACHINE_RE, baselineDir, baselineDirWin, baselineLine, baselineRunnerDrift, baselineRunnerState, localRunnerMode, readBaselineStatus, runBaselineStep, runnerFile } from './baselineRunner.ts';
+import { BASELINE_TASK, LINUX_BASELINE_TIMER, MAC_BASELINE_LABEL, MACHINE_RE, baselineDir, baselineDirWin, baselineFolderPs, baselineFolderVerdict, baselineLine, baselineRunnerDrift, baselineRunnerState, localRunnerMode, readBaselineStatus, runBaselineStep, runnerFile } from './baselineRunner.ts';
 import { elevatedPlan, readElevatedLogs, REFUSED_EXIT as ELEVATED_REFUSED, routeMode, sidFromWhoami } from './elevatedRoute.ts';
 import { clearHealRecord, clearHelperAsk, healNote, helperAskDecision, helperHealDecision, helperReadFlags, noteHealDeclined, reportClearsHealRecord, noteHelperDeclined, readHelperAsks, warnHoldsFirewall } from './helperAsks.ts';
 import { LINUX_READ_LOG_HELPER_DIR, LINUX_READ_LOG_UNIT } from '../../machine/readLogNames.ts';
@@ -3469,13 +3469,17 @@ async function helperDriftNow(l: Layout, m: Manifest, keyPlaced = false, readLog
     // w7218: and its folder admin-only, else `readLogTask folder-not-admin-only`, a drift of its own, so it is asked for again
     const v = readLog ? readLogTaskThere() : undefined;
     if (v && !v.ok) drift.push(`readLogTask ${v.drift ?? 'missing'}`);
-    // w7327: the baseline runner, read unelevated (its folder and runner.conf are readable): not this install's is drift
+    // w7327: the baseline runner, read unelevated (its folder and runner.conf are readable): not this install's is drift.
+    // Review w7353: its folder is checked admin-only first, so runner.conf and status are believed only from administrators
+    // or SYSTEM (any user may make that folder in ProgramData and write mode=off into it).
     if (baseline) {
       const pd = machineProgramDataHere();
-      if (!pd) drift.push('baselineRunner unread');
+      const dir = pd ? baselineDirWin(pd) : undefined;
+      const folder = dir ? baselineFolderHere(dir) : undefined;
+      if (!dir || !folder || folder.v === 'unread') drift.push('baselineRunner unread');
       else {
-        const dir = baselineDirWin(pd);
-        const b = baselineRunnerDrift(baselineRunnerState('win32', dir), localRunnerMode(dir), runnerFile('win32').name, readBaselineStatus(dir)?.effective);
+        const foreign = folder.v === 'foreign' ? folder.why : undefined;
+        const b = baselineRunnerDrift(baselineRunnerState('win32', dir), foreign ? undefined : localRunnerMode(dir), runnerFile('win32').name, foreign ? undefined : readBaselineStatus(dir), Date.now(), foreign);
         if (b) drift.push(b);
       }
     }
@@ -3538,6 +3542,14 @@ async function posixBaselineRunner(l: Layout, m: Manifest, update: boolean): Pro
   }
   if (code === 0 && baselineRunnerState(process.platform, dir) === 'current') return record();
   say(`WARNING: the baseline runner was not installed (sudo exit ${code}); the ${update ? 'update' : 'install'} carries on without it. Run later: ${cmd}`);
+}
+
+/** w7327 (review w7353): whether the baseline runner's folder is admin-only, read unelevated by System32's PowerShell (baselineFolderPs). */
+function baselineFolderHere(dir: string): ReturnType<typeof baselineFolderVerdict> {
+  const sys = systemDirectory();
+  if (!sys) return { v: 'unread' };
+  const r = spawnSync(elevatedTools(sys).powershell, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', baselineFolderPs(dir)], { encoding: 'utf8', windowsHide: true, timeout: 60_000, env: stepEnv(sys) });
+  return baselineFolderVerdict(r.stdout ?? '');
 }
 
 /** w7248: the machine's ProgramData folder, read unelevated from HKLM by System32's PowerShell (READ_LOG_RESOLVE_PS). */

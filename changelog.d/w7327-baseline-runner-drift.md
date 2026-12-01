@@ -5,3 +5,7 @@
   only for the next runner: the report at the update's end now reads the runner and the read log's task as the heal
   does, so it no longer clears the declined record (review w7348). It is not drift while the runner replaces itself
   (`runner.conf` `mode=enforce` and its status `effective=enforce`) or under `mode=off`.
+  The read believes `runner.conf` and `status` only in an admin-only folder: a `FFFactoryBaseline` folder a user made
+  (any user may, in ProgramData) is `baselineRunner foreign-folder runner-<sha12>.ps1`, so a planted `mode=off` cannot
+  silence the prompt (review w7353). `runner.conf`'s mode is read as the runner reads it, and a status older than 26
+  hours neither counts as replacing itself nor, for this install's runner, as running (`baselineRunner not-running`).

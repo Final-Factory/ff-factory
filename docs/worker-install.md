@@ -1224,7 +1224,27 @@ counts it as drift:
 It is not drift while the runner replaces itself with main's (which an update's own older code would undo): `runner.conf`
 says `mode=enforce` and its last `status` says `effective=enforce` (or has no status yet). Local enforce capped lower by
 `deploy/baseline-runner.conf` does not replace itself, so it is drift (review w7348). It is not drift under `mode=off`
-either: a person stopped it. With nobody at the PC, only an update over an administrator's ssh (elevated, so it always
+either: a person stopped it. Main's kill switch (`all off`, `machine <id> off`) is not that: a runner that is not the
+install's still gets its prompt, so it is current when main turns it back on.
+
+What the read believes (review w7353):
+
+- **Only an admin-only folder.** Any user may make `FFFactoryBaseline` in ProgramData and own it, so a worker could write
+  `mode=off` there and silence the prompt. Before it reads `runner.conf` or `status`, the update checks unelevated
+  (`baselineFolderPs`, as the runner's own `Locked` does) that the folder is no link, does not inherit its rights, is owned
+  by Administrators or SYSTEM and lets nobody else write, and that `runner.conf` and `status` are no links and owned by
+  those two. Otherwise the entry is `baselineRunner foreign-folder runner-<sha12>.ps1`, sure, so one prompt is raised;
+  the elevated step refuses that folder where the person sees it, and the declined record stops a repeat. A check that
+  prints no verdict is `baselineRunner unread`, which raises no prompt by itself.
+- **`runner.conf` as the runner reads it:** the first line that starts `mode=`, trimmed and taken in any case; any other
+  value, or no such line, is off.
+- **A status no older than 26 hours.** An unelevated read cannot see the task itself (schtasks from an administrator's
+  unelevated session finds neither FFFactoryBaseline nor FFFactoryReadLog on LothDesktop, 2026-12-01, measured), so the
+  status's age stands for it. The task runs the runner at boot and every hour, and runs a missed hour on waking. This
+  install's runner with a status older than that reads `baselineRunner not-running runner-<sha12>.ps1` (its task is gone,
+  disabled or failing; the step registers it again). An older status never counts as "replaces itself" under enforce.
+  An hour that failed (its status `result=failed: ...`, written with `effective=off`) says nothing of main's cap, so
+  under local enforce it still counts as replacing itself rather than raising a prompt. With nobody at the PC, only an update over an administrator's ssh (elevated, so it always
 runs the step, from the update's own code rather than the protected copy) places it; otherwise the first runner able to
 enforce needs one administrator yes per machine.
 
