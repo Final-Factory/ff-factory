@@ -2300,7 +2300,9 @@ async function installLocked(o: InstallOptions, from = SRC, phase: 'all' | 'prep
         // report at the update's end clears the note once a sure read finds nothing off.
         // Only what this run's steps addressed is noted (w6913 fifth review): a helper left out on purpose was never asked for.
         if (readLog && readLogTaskThere().drift !== 'missing') recordReadLog();
-        const after = (await helperDriftNow(l, m, true, readLog, baseline))?.filter(addressed);
+        // review w7356: a step that set the runner up started its task, whose status comes a moment later: not-running is not still off
+        const runnerSet = baseline && !new RegExp(`^${BASELINE_FAILED_LINE}$`, 'm').test(text);
+        const after = (await helperDriftNow(l, m, true, readLog, baseline))?.filter(addressed).filter((d) => !(runnerSet && /^baselineRunner not-running /.test(d)));
         if (after && !after.length) clearHealRecord(l.root);
         else {
           const note = healNote(drift, after);
@@ -3477,6 +3479,8 @@ async function helperDriftNow(l: Layout, m: Manifest, keyPlaced = false, readLog
       const dir = pd ? baselineDirWin(pd) : undefined;
       const folder = dir ? baselineFolderHere(dir) : undefined;
       if (!dir || !folder || folder.v === 'unread') drift.push('baselineRunner unread');
+      // review w7356: no folder: nothing is read from that path (one made a moment later is not believed)
+      else if (folder.v === 'nodir') drift.push(baselineRunnerDrift('missing', undefined, runnerFile('win32').name)!);
       else {
         const foreign = folder.v === 'foreign' ? folder.why : undefined;
         const b = baselineRunnerDrift(baselineRunnerState('win32', dir), foreign ? undefined : localRunnerMode(dir), runnerFile('win32').name, foreign ? undefined : readBaselineStatus(dir), Date.now(), foreign);

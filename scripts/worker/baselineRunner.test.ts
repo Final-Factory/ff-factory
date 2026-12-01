@@ -15,7 +15,7 @@ import { checkSteps, type CheckContext } from './elevatedCheck.ts';
 import { ELEVATED_CODE } from './elevatedRoute.ts';
 import { BASELINE_FAILED_LINE, baselineStep, runElevatedSteps } from './elevatedRun.ts';
 import { AGENT_NODE } from '../../server/agentNodePin.ts';
-import { BASELINE_STEP_SRC, MACHINE_RE, NODE_PIN_RE, RUNNER_PS1_SRC, RUNNER_SH_SRC, baselineDir, baselineLine, baselineFolderPs, baselineFolderVerdict, baselineRunnerDrift, baselineRunnerState, baselineStatusFresh, BASELINE_STATUS_MAX_AGE_MS, localRunnerMode, localRunnerModeOf, baselineStepArgs, baselineTaskXml, lowerMode, parseBaselineStatus, repoMode, runnerConf, runnerFile } from './baselineRunner.ts';
+import { BASELINE_STEP_SRC, MACHINE_RE, NODE_PIN_RE, RUNNER_PS1_SRC, RUNNER_SH_SRC, baselineDir, baselineLine, baselineFolderPs, baselineFolderVerdict, baselineRunnerDrift, baselineRunnerState, baselineStatusFresh, BASELINE_FETCH_FAILED, BASELINE_STATUS_MAX_AGE_MS, localRunnerMode, localRunnerModeOf, baselineStepArgs, baselineTaskXml, lowerMode, parseBaselineStatus, repoMode, runnerConf, runnerFile } from './baselineRunner.ts';
 import { READ_LOG_TASK_SDDL } from './readLogTask.ts';
 
 const REPO_CONF = fs.readFileSync(path.join(import.meta.dirname, '..', '..', 'deploy', 'baseline-runner.conf'), 'utf8');
@@ -142,8 +142,13 @@ test('w7327: a Windows runner that is not this install\'s is drift the update as
   assert.equal(baselineRunnerDrift('stale', 'warn', name, st('warn'), now), `baselineRunner stale ${name}`);
   assert.equal(baselineRunnerDrift('stale', 'enforce', name, st('enforce', '2026-11-01T04:17:01Z'), now), `baselineRunner stale ${name}`, 'review w7353: a month-old enforce status is a runner that stopped, not one replacing itself');
   assert.equal(baselineRunnerDrift('stale', 'enforce', name, st('enforce', '2026-12-01T06:17:01Z'), now), `baselineRunner stale ${name}`, 'a status from the future is not believed');
-  const failed = parseBaselineStatus(`at=2026-12-01T04:17:01Z\nos=windows\nmachine=lothdesktop\nsha=\nlocal=enforce\nrepo=\neffective=off\nresult=failed: fetching main: timed out\n`);
-  assert.equal(baselineRunnerDrift('stale', 'enforce', name, failed, now), undefined, 'review w7353 (03d3781a P3-2b): an hour that failed writes effective=off, which is no cap: no extra prompt');
+  const failed = parseBaselineStatus(`at=2026-12-01T04:17:01Z\nos=windows\nmachine=lothdesktop\nsha=\nlocal=enforce\nrepo=\neffective=off\nresult=failed: could not read main's commit from https://api.github.com: timed out\n`);
+  assert.equal(baselineRunnerDrift('stale', 'enforce', name, failed, now), undefined, 'review w7353 (03d3781a P3-2b): an hour whose fetch failed writes effective=off, which is no cap: no extra prompt');
+  const stuck = parseBaselineStatus(`at=2026-12-01T04:17:01Z\nos=windows\nmachine=lothdesktop\nsha=${'a'.repeat(40)}\nlocal=enforce\nrepo=enforce\neffective=off\nresult=failed: the archive downloaded is not ff-factory ${'a'.repeat(40)} (its pax header names another)\n`);
+  assert.equal(baselineRunnerDrift('stale', 'enforce', name, stuck, now), `baselineRunner stale ${name}`, 'review w7356: a failure that stays never replaces the runner, so it is drift');
+  assert.equal(BASELINE_FETCH_FAILED.test("failed: main's commit: https://api.github.com answered HTTP 503"), true);
+  assert.equal(BASELINE_FETCH_FAILED.test('failed: could not download ff-factory abc: HTTP 502'), true);
+  assert.equal(BASELINE_FETCH_FAILED.test('failed: could not extract ff-factory abc: x'), false);
   assert.equal(baselineRunnerDrift('stale', 'enforce', name, st('enforce', 'yesterday'), now), `baselineRunner stale ${name}`);
 });
 
@@ -163,7 +168,13 @@ test('w7327 (review w7353): a folder not admin-only is believed in nothing, and 
   assert.equal(baselineStatusFresh(st(iso(now - BASELINE_STATUS_MAX_AGE_MS)), now), true);
   assert.equal(baselineStatusFresh(st(iso(now - BASELINE_STATUS_MAX_AGE_MS - 1000)), now), false);
   assert.deepEqual(baselineFolderVerdict('FFW-ADMIN\r\n'), { v: 'admin' });
-  assert.deepEqual(baselineFolderVerdict('FFW-NODIR\r\n'), { v: 'admin' }, 'no folder: nothing to believe, the state reads missing');
+  assert.deepEqual(baselineFolderVerdict('FFW-NODIR\r\n'), { v: 'nodir' }, 'review w7356: no folder is its own verdict, and nothing is read from that path after it');
+  assert.deepEqual(baselineFolderVerdict('FFW-FOREIGN C:\\ProgramData\\FFFactoryBaseline could not be read: Attempted to perform an unauthorized operation.\r\n'), { v: 'foreign', why: 'C:\\ProgramData\\FFFactoryBaseline could not be read: Attempted to perform an unauthorized operation.' }, 'review w7356: a folder that cannot be read is not the installer\'s');
+  const ps = baselineFolderPs('C:\\ProgramData\\FFFactoryBaseline');
+  assert.match(ps, /try \{[\s\S]*Foreign \$d \$true[\s\S]*\} catch \{ \$why = "\$\(\$d\.FullName\) could not be read/, 'review w7356: a read that throws is foreign, never unread');
+  assert.match(ps, /'runner\.conf', 'status', 'runner\.log'/, 'review w7356: the files Locked checks');
+  assert.doesNotMatch(ps, /if \(-not \$own\) \{ return '' \}/, 'review w7356: the files\' rights are checked too');
+  assert.throws(() => baselineFolderPs('C:\\x\u2019; Write-Output planted; \u2019'), /not a plain Windows path/, 'review w7356: PowerShell\'s typographic quotes');
   assert.deepEqual(baselineFolderVerdict('FFW-FOREIGN C:\\x is owned by S-1-5-21-9\r\n'), { v: 'foreign', why: 'C:\\x is owned by S-1-5-21-9' });
   assert.deepEqual(baselineFolderVerdict('Exception calling GetAccessControl'), { v: 'unread' });
   assert.throws(() => baselineFolderPs("C:\\x'; Write-Output planted; '"), /not a plain Windows path/);
@@ -177,7 +188,7 @@ test('w7327 (review w7353): the folder read, run for real: a folder a user made 
     fs.writeFileSync(path.join(mine, 'runner.conf'), 'machine=x\nmode=off\n');
     const v = baselineFolderVerdict(run(mine));
     assert.equal(v.v, 'foreign', JSON.stringify(v));
-    assert.deepEqual(baselineFolderVerdict(run(path.join(mine, 'none'))), { v: 'admin' });
+    assert.deepEqual(baselineFolderVerdict(run(path.join(mine, 'none'))), { v: 'nodir' });
   } finally {
     fs.rmSync(mine, { recursive: true, force: true });
   }

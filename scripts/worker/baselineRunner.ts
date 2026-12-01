@@ -296,6 +296,9 @@ export function localRunnerMode(dir: string | undefined, read: (p: string) => st
  */
 export const BASELINE_STATUS_MAX_AGE_MS = 26 * 3600_000;
 
+/** A runner's `result` from an hour whose fetch from GitHub failed (baselineRunner.ps1's Fail lines for main's commit, its conf and the archive download). */
+export const BASELINE_FETCH_FAILED = /^failed: (could not read main's commit|main's commit: \S+ answered HTTP|could not read deploy\/baseline-runner\.conf|deploy\/baseline-runner\.conf at \S+ answered HTTP|could not download ff-factory )/;
+
 /** Whether `st` was written within BASELINE_STATUS_MAX_AGE_MS of `now` (and not more than 10 minutes ahead of it). */
 export function baselineStatusFresh(st: BaselineStatus | undefined, now: number): boolean {
   const at = st && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(st.at) ? Date.parse(st.at) : NaN;
@@ -325,21 +328,23 @@ export function baselineRunnerDrift(state: 'current' | 'stale' | 'missing', loca
   if (local === 'off') return undefined;
   const fresh = baselineStatusFresh(st, now);
   if (state === 'current') return st && !fresh ? `baselineRunner not-running ${name}` : undefined;
-  // review w7353 (03d3781a P3-2b): an hour that failed (a fetch of main, say) writes effective=off; it says nothing of the cap
-  if (local === 'enforce' && (!st || (fresh && (st.effective === 'enforce' || st.result.startsWith('failed:'))))) return undefined;
+  // review w7353 (03d3781a P3-2b): an hour whose fetch of main failed writes effective=off; it says nothing of the cap.
+  // Review w7356: only a fetch (BASELINE_FETCH_FAILED): a failure that stays (an archive not ff-factory's, a code folder
+  // not locked) never replaces the runner, so it is drift.
+  if (local === 'enforce' && (!st || (fresh && (st.effective === 'enforce' || BASELINE_FETCH_FAILED.test(st.result))))) return undefined;
   return `baselineRunner ${state} ${name}`;
 }
 
 /**
  * w7327 (review w7353): PowerShell, run unelevated, that says whether the runner's folder is admin-only as the runner
  * itself demands (baselineRunner.ps1 `Locked`): the folder no link, its rights not inherited, owned by Administrators or
- * SYSTEM, granting nobody else more than read and run; runner.conf and status, where present, no link and owned by those
- * two. Prints FFW-NODIR, FFW-ADMIN or `FFW-FOREIGN <why>`. Owner and rights need only READ_CONTROL, which an unelevated
+ * SYSTEM, granting nobody else more than read and run; runner.conf, status and runner.log, where present, the same but
+ * for inheriting (review w7356). Anything that cannot be read is FFW-FOREIGN, as readLogTaskReadPs does. Prints FFW-NODIR, FFW-ADMIN or `FFW-FOREIGN <why>`. Owner and rights need only READ_CONTROL, which an unelevated
  * reader has (LothDesktop's folder read Administrators and protected, runner.conf Administrators, status SYSTEM,
  * 2026-12-01, measured).
  */
 export function baselineFolderPs(dir: string): string {
-  if (!/^[A-Za-z]:\\[^'\r\n]*$/.test(dir)) throw new Error(`"${dir}" is not a plain Windows path`);
+  if (!/^[A-Za-z]:\\[^'\u2018-\u201B\r\n]*$/.test(dir)) throw new Error(`"${dir}" is not a plain Windows path`);
   return `$ErrorActionPreference = 'Stop'
 $okSids = @('S-1-5-32-544', 'S-1-5-18')
 $st = [Security.Principal.SecurityIdentifier]
@@ -349,7 +354,6 @@ function Foreign([IO.FileSystemInfo]$i, [bool]$own) {
   if ($own -and -not $acl.AreAccessRulesProtected) { return "$($i.FullName) inherits its parent's rights" }
   $o = $acl.GetOwner($st).Value
   if ($okSids -notcontains $o) { return "$($i.FullName) is owned by $o" }
-  if (-not $own) { return '' }
   foreach ($r in $acl.GetAccessRules($true, $true, $st)) {
     $id = $r.IdentityReference.Value
     if ($r.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow -or $okSids -contains $id) { continue }
@@ -359,22 +363,28 @@ function Foreign([IO.FileSystemInfo]$i, [bool]$own) {
 }
 $d = [IO.DirectoryInfo]::new('${dir}')
 if (-not $d.Exists) { if ([int]$d.Attributes -ne -1) { "FFW-FOREIGN $($d.FullName) is not a folder" } else { 'FFW-NODIR' }; exit 0 }
-$why = Foreign $d $true
-foreach ($n in 'runner.conf', 'status') {
-  if ($why) { break }
-  $f = [IO.FileInfo]::new([IO.Path]::Combine($d.FullName, $n))
-  if ([int]$f.Attributes -ne -1) { $why = Foreign $f $false }
-}
+try {
+  $why = Foreign $d $true
+  foreach ($n in 'runner.conf', 'status', 'runner.log') {
+    if ($why) { break }
+    $f = [IO.FileInfo]::new([IO.Path]::Combine($d.FullName, $n))
+    if ([int]$f.Attributes -ne -1) { $why = Foreign $f $false }
+  }
+} catch { $why = "$($d.FullName) could not be read: $($_.Exception.Message)" }
 if ($why) { 'FFW-FOREIGN ' + ($why -replace '\\s+', ' ') } else { 'FFW-ADMIN' }
 `;
 }
 
-/** What baselineFolderPs printed: `admin` (or no folder), `foreign` with why, or `unread` (no verdict line). */
-export function baselineFolderVerdict(out: string): { v: 'admin' } | { v: 'foreign'; why: string } | { v: 'unread' } {
+/**
+ * What baselineFolderPs printed: `admin`, `nodir` (then nothing is read from that path: a folder made a moment later is not
+ * believed, review w7356), `foreign` with why (a folder or file that could not be read counts: the installer's is readable
+ * unelevated), or `unread` (no verdict line: no System32, a timeout).
+ */
+export function baselineFolderVerdict(out: string): { v: 'admin' } | { v: 'nodir' } | { v: 'foreign'; why: string } | { v: 'unread' } {
   const line = out.split(/\r?\n/).map((l) => l.trim()).find((l) => /^FFW-(NODIR|ADMIN|FOREIGN)\b/.test(l));
   if (!line) return { v: 'unread' };
   if (line.startsWith('FFW-FOREIGN')) return { v: 'foreign', why: line.slice('FFW-FOREIGN'.length).trim() || 'not admin-only' };
-  return { v: 'admin' };
+  return line.startsWith('FFW-NODIR') ? { v: 'nodir' } : { v: 'admin' };
 }
 
 /** w7327: `enforce` (ok, nothing-needed or failed: <why>), `made`, `skipped`, `failed` and `node` come from the Windows runner under enforce; empty otherwise. */

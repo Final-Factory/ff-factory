@@ -170,6 +170,8 @@ test('w7327 (review w7353): worker.ts\'s closing report reads with helperReadFla
   assert.match(fn, /helperDriftNow\(l, m, false, f\.readLog, f\.baseline\)/);
   assert.match(fn, /if \(reportClearsHealRecord\(drift, declined\)\) clearHealRecord\(l\.root\);/);
   assert.equal((fn.match(/clearHealRecord\(/g) ?? []).length, 1, 'no other clear');
+  assert.match(src, /\.filter\(addressed\)\.filter\(\(d\) => !\(runnerSet && \/\^baselineRunner not-running \/\.test\(d\)\)\)/, 'review w7356: a runner the step just set up is not noted not-running');
+  assert.match(src, /else if \(folder\.v === 'nodir'\) drift\.push\(baselineRunnerDrift\('missing', undefined, runnerFile\('win32'\)\.name\)!\);/, 'review w7356: no folder reads nothing from the path');
   assert.match(src, /const reads = helperReadFlags\(isWin, o\.firewallSuffix, MACHINE_RE\.test\(m\.machineId\), !!f\.probe\.sid\)/, 'the heal reads with the same flags');
 });
 
