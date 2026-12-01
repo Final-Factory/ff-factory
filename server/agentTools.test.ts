@@ -7,6 +7,7 @@ import path from 'node:path';
 import { EXIT, checkoutProblem, formatVersions, installedVersions, marketplaceVersions, parseVersions, legacyToolsCheckout, prependPath, publishAgentTools, REPAIR_AFTER, checkoutBackup, checkoutStaging, repairStateFile, readableToolsCheckout, staleAfter, toolsCheckout, type Ran } from './agentTools.ts';
 import { toolsResult } from './machineRollout.ts';
 import { tmpDir } from './testTmp.ts';
+import { slotHomeReady } from './claudeHome.ts';
 
 /** The agent tools publish on a machine (w1476, server/agentTools.ts; docs/worker-install.md "The agent tools"). */
 
@@ -49,8 +50,8 @@ interface Machine {
   /** w5543: the Medium agents' folder the run also installs into; registerAgents.sh fails there with this code. */
   medium?: boolean;
   mediumShCode?: number;
-  /** w5616: registerAgents.sh fails with this code in each of these slots' homes (<claude>/ff-slots/<slot>). */
-  slotShFails?: Record<string, number>;
+  /** w7408: registerAgents.sh installs each plugin's folder (with skills) under the home's plugins, as the real one does. */
+  realInstall?: boolean;
   /** w5776: the faults above hold only while the checkout carries the planted mark (.git/PLANTED); a clone has none. */
   plantedOnly?: boolean;
 }
@@ -109,12 +110,18 @@ function machine(o: Machine = {}) {
       fs.writeFileSync(marker, `${x.cwd}\n`);
       const into = x.env?.CLAUDE_CONFIG_DIR || path.join(home, '.claude');
       const mediumRun = into === mediumDir;
-      const slotFail = o.slotShFails?.[path.basename(into)] !== undefined && path.dirname(into) === path.join(claudeDir, 'ff-slots') ? o.slotShFails[path.basename(into)] : undefined;
-      if (slotFail !== undefined) return { code: slotFail, stdout: '', stderr: 'claude CLI not on PATH — skipping Claude Code' };
       const fails = mediumRun ? o.mediumShCode !== undefined : o.shCode !== undefined && (o.shFails === undefined || calls.filter((c) => c.cmd === 'sh').length <= o.shFails);
       if (!fails) {
         fs.mkdirSync(path.join(into, 'plugins'), { recursive: true });
-        fs.writeFileSync(path.join(into, 'plugins', 'installed_plugins.json'), JSON.stringify(installedJson(o.installs ?? { 'ff-agents': '1.29.20', 'ff-speckit': '1.0.2', ...(args.join(' ').includes('--plugin ff-discord') ? { 'ff-discord': '1.17.7' } : {}) })));
+        const j = installedJson(o.installs ?? { 'ff-agents': '1.29.20', 'ff-speckit': '1.0.2', ...(args.join(' ').includes('--plugin ff-discord') ? { 'ff-discord': '1.17.7' } : {}) });
+        if (o.realInstall) {
+          for (const [k, list] of Object.entries(j.plugins)) {
+            const e = list[0] as { version: string; installPath?: string };
+            e.installPath = path.join(into, 'plugins', 'cache', ...k.split('@').reverse(), e.version);
+            fs.mkdirSync(path.join(e.installPath, 'skills'), { recursive: true });
+          }
+        }
+        fs.writeFileSync(path.join(into, 'plugins', 'installed_plugins.json'), JSON.stringify(j));
       }
       const code = fails ? (mediumRun ? o.mediumShCode! : o.shCode!) : 0;
       return { code, stdout: "== Claude Code ==\nmarketplace 'final-factory-agents' already registered — refreshing from GitHub\nchecking 'ff-agents@final-factory-agents' for updates\n", stderr: code ? 'claude CLI not on PATH — skipping Claude Code' : '' };
@@ -502,40 +509,77 @@ test('w5597: readers take the new checkout, else the old one until it moves', ()
   assert.equal(readableToolsCheckout(root, rel, has()), undefined);
 });
 
-test("w5616: each slot's own Claude Code home gets the plugins from the same clone; a slot that fails is a warning, a missing one is skipped", async () => {
-  const m = machine({ claudeConfigDir: true, slotShFails: { slot2: 1 } });
+test("w7408: each slot's own Claude Code home is filled from the Medium folder this run published, never by registerAgents.sh with the slot as its home; a missing one is skipped", async () => {
+  const m = machine({ claudeConfigDir: true, medium: true, realInstall: true });
   for (const s of ['slot1', 'slot2']) fs.mkdirSync(path.join(m.claudeDir, 'ff-slots', s), { recursive: true });
-  assert.equal(await m.run(undefined, ['slot1', 'slot2', 'slot3', '../x']), EXIT.ok, 'a failed slot does not fail the run');
+  // slot2 on last deploy's plugins, with a file of a worker's in them: kept, as the one backup, outside the slot home
+  const old = path.join(m.claudeDir, 'ff-slots', 'slot2', 'plugins');
+  fs.mkdirSync(old);
+  fs.writeFileSync(path.join(old, 'installed_plugins.json'), JSON.stringify(installedJson({ 'ff-agents': '1.29.19', 'ff-speckit': '1.0.2' })));
+  fs.writeFileSync(path.join(old, 'mine.txt'), 'm');
+  assert.equal(await m.run(undefined, ['slot1', 'slot2', 'slot3', '../x']), EXIT.ok);
   const sh = m.calls.filter((c) => c.cmd === 'sh');
-  assert.deepEqual(sh.map((c) => c.env?.CLAUDE_CONFIG_DIR), [m.claudeDir, path.join(m.claudeDir, 'ff-slots', 'slot1'), path.join(m.claudeDir, 'ff-slots', 'slot2'), path.join(m.claudeDir, 'ff-slots', 'slot2')], 'the workers\' folder first; a failed run is repeated once (w1895); slot3 (no folder) and ../x are not run');
-  assert.equal(new Set(sh.map((c) => c.cwd)).size, 1, 'one clone for all');
-  const slot1 = path.join(m.claudeDir, 'ff-slots', 'slot1');
-  assert.ok(m.lines.includes(`Agent tools before (slot slot1, ${slot1}): ff-agents not installed, ff-speckit not installed, ff-discord not installed`), m.lines.join('\n'));
-  assert.deepEqual(installedVersions(JSON.parse(fs.readFileSync(path.join(slot1, 'plugins', 'installed_plugins.json'), 'utf8')))['ff-agents'], '1.29.20');
-  assert.ok(m.lines.some((l) => l.startsWith("FAILED (slot slot2, ") && l.includes('registerAgents.sh exited 1')), m.lines.join('\n'));
-  assert.equal(m.lines.filter((l) => l.startsWith("WARNING: slot ")).length, 1);
-  assert.ok(m.lines.some((l) => l.startsWith("WARNING: slot slot2's Claude Code home was not brought to master's plugins (exit 1)")));
+  assert.deepEqual(sh.map((c) => c.env?.CLAUDE_CONFIG_DIR), [m.claudeDir, m.mediumDir], 'no install ever runs in a slot home (a worker can swap it for a link)');
+  const backup = path.join(m.root, 'tools-medium', 'slot-plugins', 'slot2.replaced');
+  assert.equal(fs.readFileSync(path.join(backup, 'mine.txt'), 'utf8'), 'm');
+  if (process.platform === 'win32') {
+    // the slot's agents run Low and write their plugins, as before; the backup is out of their reach
+    const label = (p: string) => /Mandatory Label\\(\w+) Mandatory Level/i.exec(spawnSync('icacls', [p], { encoding: 'utf8', windowsHide: true }).stdout)?.[1] ?? 'none';
+    assert.equal(label(path.join(m.claudeDir, 'ff-slots', 'slot1', 'plugins')), 'Low');
+    assert.equal(label(path.join(m.claudeDir, 'ff-slots', 'slot1', 'plugins', 'installed_plugins.json')), 'Low');
+    assert.equal(label(backup), 'Medium');
+  }
+  for (const s of ['slot1', 'slot2']) {
+    const dir = path.join(m.claudeDir, 'ff-slots', s);
+    assert.ok(m.lines.includes(`Agent tools before (slot ${s}, ${dir}): ${s === 'slot2' ? 'ff-agents 1.29.19, ff-speckit 1.0.2' : 'ff-agents not installed, ff-speckit not installed'}, ff-discord not installed`), m.lines.join('\n'));
+    assert.ok(m.lines.includes(`Agent tools after (slot ${s}, ${dir}): ff-agents 1.29.20, ff-speckit 1.0.2, ff-discord 1.17.7`), m.lines.join('\n'));
+    assert.ok(m.lines.some((l) => l.startsWith(`slot ${s}: plugins seeded from ${m.mediumDir}`)), m.lines.join('\n'));
+    assert.equal(slotHomeReady(dir, m.claudeDir), true);
+    const j = JSON.parse(fs.readFileSync(path.join(dir, 'plugins', 'installed_plugins.json'), 'utf8')) as { plugins: Record<string, { installPath?: string }[]> };
+    for (const list of Object.values(j.plugins)) for (const e of list) if (e.installPath) assert.ok(e.installPath.startsWith(path.join(dir, 'plugins') + path.sep), e.installPath);
+    assert.deepEqual(fs.readdirSync(dir).filter((x) => x.startsWith('plugins.')), [], 'nothing built in the slot home');
+  }
+  assert.deepEqual(fs.readdirSync(path.join(m.root, 'tools-medium', 'slot-plugins')), ['slot2.replaced'], 'the stage folders are gone');
+  assert.ok(!m.lines.some((l) => l.startsWith('WARNING: slot ')), m.lines.join('\n'));
   assert.ok(!m.lines.some((l) => l.includes('slot3') || l.includes('../x')));
   assert.equal(m.lines.at(-1)?.startsWith('Agent tools published'), true);
+
+  // no Medium folder to fill from: a warning per slot, never an install in the slot home
+  const lone = machine({ claudeConfigDir: true, realInstall: true });
+  fs.mkdirSync(path.join(lone.claudeDir, 'ff-slots', 'slot1'), { recursive: true });
+  assert.equal(await lone.run(undefined, ['slot1']), EXIT.ok);
+  assert.deepEqual(lone.calls.filter((c) => c.cmd === 'sh').map((c) => c.env?.CLAUDE_CONFIG_DIR), [lone.claudeDir]);
+  assert.ok(lone.lines.some((l) => l.startsWith("WARNING: slot slot1's Claude Code home was not brought to master's plugins: there is no Medium agents' folder")), lone.lines.join('\n'));
 });
 
-test('w5616: a slot home that is a link, or under a linked ff-slots, is skipped with a warning and registerAgents.sh never runs there', async () => {
-  const m = machine({ claudeConfigDir: true });
+test('w7408: a slot home that is a link, under a linked ff-slots, or holding a plugins link: nothing is written where the link leads', async () => {
+  const m = machine({ claudeConfigDir: true, medium: true, realInstall: true });
   const elsewhere = path.join(m.root, '..', 'elsewhere');
   fs.mkdirSync(elsewhere);
   fs.mkdirSync(path.join(m.claudeDir, 'ff-slots', 'slot1'), { recursive: true });
   fs.symlinkSync(elsewhere, path.join(m.claudeDir, 'ff-slots', 'slot2'), process.platform === 'win32' ? 'junction' : 'dir');
-  assert.equal(await m.run(undefined, ['slot1', 'slot2']), EXIT.ok);
-  assert.deepEqual(m.calls.filter((c) => c.cmd === 'sh').map((c) => c.env?.CLAUDE_CONFIG_DIR), [m.claudeDir, path.join(m.claudeDir, 'ff-slots', 'slot1')]);
-  assert.ok(m.lines.some((l) => l.startsWith("WARNING: slot slot2's Claude Code home ") && l.includes('is not a folder of its own')), m.lines.join('\n'));
-  assert.deepEqual(fs.readdirSync(elsewhere), [], 'nothing installed where the link leads');
+  // the person's own plugins folder, planted as slot3's plugins
+  const theirs = path.join(m.root, '..', 'theirs');
+  fs.mkdirSync(path.join(theirs, 'cache'), { recursive: true });
+  fs.writeFileSync(path.join(theirs, 'installed_plugins.json'), 'theirs');
+  fs.mkdirSync(path.join(m.claudeDir, 'ff-slots', 'slot3'), { recursive: true });
+  fs.symlinkSync(theirs, path.join(m.claudeDir, 'ff-slots', 'slot3', 'plugins'), process.platform === 'win32' ? 'junction' : 'dir');
+  assert.equal(await m.run(undefined, ['slot1', 'slot2', 'slot3']), EXIT.ok);
+  assert.deepEqual(m.calls.filter((c) => c.cmd === 'sh').map((c) => c.env?.CLAUDE_CONFIG_DIR), [m.claudeDir, m.mediumDir]);
+  assert.ok(m.lines.some((l) => l.startsWith("WARNING: slot slot2's Claude Code home: ") && l.includes('is not a folder of its own')), m.lines.join('\n'));
+  assert.deepEqual(fs.readdirSync(elsewhere), [], 'nothing written where the link leads');
+  assert.deepEqual(fs.readdirSync(theirs).sort(), ['cache', 'installed_plugins.json']);
+  assert.deepEqual(fs.readdirSync(path.join(theirs, 'cache')), []);
+  assert.equal(fs.readFileSync(path.join(theirs, 'installed_plugins.json'), 'utf8'), 'theirs');
+  assert.ok(m.lines.some((l) => l.startsWith('slot slot3: plugins seeded from ') && l.includes('a link that stood at plugins taken away')), m.lines.join('\n'));
+  assert.equal(slotHomeReady(path.join(m.claudeDir, 'ff-slots', 'slot3'), m.claudeDir), true);
 
-  const all = machine({ claudeConfigDir: true });
+  const all = machine({ claudeConfigDir: true, medium: true, realInstall: true });
   const target = path.join(all.root, '..', 'target');
   fs.mkdirSync(path.join(target, 'slot1'), { recursive: true });
   fs.symlinkSync(target, path.join(all.claudeDir, 'ff-slots'), process.platform === 'win32' ? 'junction' : 'dir');
   assert.equal(await all.run(undefined, ['slot1']), EXIT.ok);
-  assert.deepEqual(all.calls.filter((c) => c.cmd === 'sh').map((c) => c.env?.CLAUDE_CONFIG_DIR), [all.claudeDir]);
-  assert.ok(all.lines.some((l) => l.startsWith("WARNING: slot slot1's Claude Code home ") && l.includes('is not a folder of its own')));
+  assert.deepEqual(all.calls.filter((c) => c.cmd === 'sh').map((c) => c.env?.CLAUDE_CONFIG_DIR), [all.claudeDir, all.mediumDir]);
+  assert.ok(all.lines.some((l) => l.startsWith("WARNING: slot slot1's Claude Code home: ") && l.includes('not a folder of its own')), all.lines.join('\n'));
   assert.deepEqual(fs.readdirSync(path.join(target, 'slot1')), []);
 });

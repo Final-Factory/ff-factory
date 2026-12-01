@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { CARRIED_MARKER, carrySettings, ensureSlotHome, inSlotHome, moveClaudeHome, MEDIUM_VAR, NotOwnFile, readOwnJson, seedSlotPlugins, SLOT_HOME_VAR, slotHomeReady, startSlotHomes } from './claudeHome.ts';
+import { CARRIED_MARKER, carrySettings, ensureSlotHome, inSlotHome, moveClaudeHome, MEDIUM_VAR, NotOwnFile, readOwnJson, seedSlotPlugins, SLOT_HOME_VAR, slotHomeReady, slotStageDir, stageLabels, startSlotHomes } from './claudeHome.ts';
 import { isLink } from './fsLink.ts';
 import { buildOptions, type LaunchSpec } from './launch.ts';
 import { tmpDir } from './testTmp.ts';
@@ -110,9 +110,12 @@ test('a plugins folder that is not ready is moved aside, never deleted, and the 
   fs.writeFileSync(path.join(dir, 'plugins', 'mine.txt'), 'x');
   fs.writeFileSync(path.join(dir, 'settings.json'), JSON.stringify({ model: 'sonnet', enabledPlugins: { 'ff-agents@final-factory-agents': false, 'x@y': true } }));
   assert.equal(slotHomeReady(dir, w.shared), false);
-  assert.match(seedSlotPlugins(dir, w.shared, w.medium, Date.UTC(2026, 11, 1)) ?? '', /^plugins seeded from .*moved to plugins\.replaced-2026-12-01T00-00-00-000Z/);
+  const backup = path.join(slotStageDir(w.shared), 'agent4.replaced');
+  assert.match(seedSlotPlugins(dir, w.shared, w.medium, Date.UTC(2026, 11, 1)) ?? '', /^plugins seeded from .*moved to .*agent4\.replaced/);
   assert.equal(slotHomeReady(dir, w.shared), true);
-  assert.equal(fs.readFileSync(path.join(dir, 'plugins.replaced-2026-12-01T00-00-00-000Z', 'mine.txt'), 'utf8'), 'x');
+  // w7408: kept in tools-medium, where no worker can write, not in the slot home
+  assert.equal(fs.readFileSync(path.join(backup, 'mine.txt'), 'utf8'), 'x');
+  assert.deepEqual(fs.readdirSync(dir).filter((x) => x.startsWith('plugins.')), []);
   const settings = JSON.parse(fs.readFileSync(path.join(dir, 'settings.json'), 'utf8')) as Record<string, unknown>;
   assert.equal(settings.model, 'sonnet', 'its own keys stay');
   assert.deepEqual(settings.enabledPlugins, { 'ff-agents@final-factory-agents': true, 'x@y': true, 'ff-speckit@final-factory-agents': true });
@@ -222,19 +225,58 @@ test("w7394: carrySettings' marker is never written through a link standing at i
   assert.ok(!fs.existsSync(target), 'nothing written where the link leads');
 });
 
-test('w7394 (P2): something already standing at the build folder name is never removed: a link there and what it leads to stay', () => {
+test('w7408: the build is staged in tools-medium, never in the slot home: a stage folder that is a link is refused, and what it leads to is untouched', () => {
   const w = world();
   const dir = ensureSlotHome(w.shared, 'agent8', undefined)!.dir;
   const victim = path.join(w.base, 'victim');
   fs.mkdirSync(victim);
   fs.writeFileSync(path.join(victim, 'keep.txt'), 'k');
-  const now = Date.UTC(2026, 11, 1);
-  const build = path.join(dir, `plugins.seeding-${process.pid}-${new Date(now).toISOString().replace(/[:.]/g, '-')}`);
-  fs.symlinkSync(victim, build, process.platform === 'win32' ? 'junction' : 'dir');
-  assert.match(seedSlotPlugins(dir, w.shared, w.medium, now) ?? '', /^plugins not seeded \(/);
+  const stage = slotStageDir(w.shared);
+  assert.equal(path.dirname(path.dirname(stage)), path.dirname(w.shared), 'tools-medium beside the shared home');
+  assert.equal(path.basename(path.dirname(stage)), 'tools-medium');
+  fs.mkdirSync(path.dirname(stage), { recursive: true });
+  fs.symlinkSync(victim, stage, process.platform === 'win32' ? 'junction' : 'dir');
+  assert.match(seedSlotPlugins(dir, w.shared, w.medium) ?? '', /^plugins not seeded: .* not a folder of its own/);
   assert.deepEqual(fs.readdirSync(victim), ['keep.txt'], 'nothing copied where the link leads, nothing removed there');
-  assert.ok(isLink(build), 'the link stays: not ours');
   assert.ok(!fs.existsSync(path.join(dir, 'plugins')));
+});
+
+test('w7408: a plugins link a worker planted in the slot home is taken away, never followed: what it leads to is untouched', () => {
+  const w = world();
+  const dir = ensureSlotHome(w.shared, 'agent11', undefined)!.dir;
+  // the person's own plugins, say, with a cache folder the copy would otherwise write into
+  const victim = path.join(w.base, 'victim');
+  fs.mkdirSync(path.join(victim, 'cache'), { recursive: true });
+  fs.writeFileSync(path.join(victim, 'installed_plugins.json'), 'theirs');
+  const before = JSON.stringify(fs.readdirSync(victim, { recursive: true }).sort());
+  fs.symlinkSync(victim, path.join(dir, 'plugins'), process.platform === 'win32' ? 'junction' : 'dir');
+  assert.match(seedSlotPlugins(dir, w.shared, w.medium) ?? '', /^plugins seeded from .*a link that stood at plugins taken away/);
+  assert.equal(JSON.stringify(fs.readdirSync(victim, { recursive: true }).sort()), before);
+  assert.equal(fs.readFileSync(path.join(victim, 'installed_plugins.json'), 'utf8'), 'theirs');
+  assert.ok(!isLink(path.join(dir, 'plugins')));
+  assert.equal(slotHomeReady(dir, w.shared), true);
+  assert.ok(!fs.existsSync(path.join(slotStageDir(w.shared), 'agent11.replaced')), 'a link is never kept as the backup');
+});
+
+test('w7408: one backup per slot, the stage folder gone after each seed, and the lists name the slot home', () => {
+  const w = world();
+  const dir = ensureSlotHome(w.shared, 'agent12', undefined)!.dir;
+  for (const v of ['0.1.0', '0.2.0']) {
+    install(dir, { 'ff-agents': v });
+    assert.match(seedSlotPlugins(dir, w.shared, w.medium) ?? '', /^plugins seeded from /);
+  }
+  assert.deepEqual(fs.readdirSync(slotStageDir(w.shared)), ['agent12.replaced'], 'no stage folder left, one backup');
+  assert.equal(fs.readFileSync(path.join(slotStageDir(w.shared), 'agent12.replaced', 'cache', 'final-factory-agents', 'ff-agents', '0.2.0', 'skills', 'a', 'SKILL.md'), 'utf8'), 'ff-agents 0.2.0');
+  const j = JSON.parse(fs.readFileSync(path.join(dir, 'plugins', 'installed_plugins.json'), 'utf8')) as { plugins: Record<string, { installPath: string }[]> };
+  for (const list of Object.values(j.plugins)) for (const e of list) assert.ok(e.installPath.startsWith(path.join(dir, 'plugins') + path.sep), e.installPath);
+});
+
+test('w7408: the Windows labeller loads at the call (no import cycle), and nothing is labelled elsewhere', () => {
+  assert.equal(stageLabels('linux'), undefined);
+  assert.equal(stageLabels('darwin'), undefined);
+  const l = stageLabels('win32')!;
+  assert.equal(typeof l.low, 'function');
+  assert.equal(typeof l.medium, 'function');
 });
 
 test('w7400: a slot folder swapped for a link to a folder outside the fence after the check: nothing is written there', () => {

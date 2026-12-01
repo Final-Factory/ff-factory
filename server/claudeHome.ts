@@ -29,6 +29,7 @@
 // never on the workers' one (agentClaudeEnv).
 import fs from 'node:fs';
 import { spawnSync } from 'node:child_process';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import { isLink, removeLink } from './fsLink.ts';
 
@@ -156,7 +157,7 @@ export function slotProjectsLinked(dir: string, workerDir: string): boolean {
  * it, cannot be renamed while it runs (measured on LothDesktop: EBUSY, and EPERM for ff-slots). Never a chdir of this
  * process: its threads spawn programs, and those would start in the worker's folder.
  */
-export function ensureSlotHome(workerDir: string, slot: string, legacy: string | undefined, now = Date.now(), medium?: string): { dir: string; did: string[] } | undefined {
+export function ensureSlotHome(workerDir: string, slot: string, legacy: string | undefined, now = Date.now(), medium?: string, owner?: string): { dir: string; did: string[] } | undefined {
   const dir = slotClaudeDir(workerDir, slot);
   if (!dir) return undefined;
   const did: string[] = [];
@@ -173,7 +174,7 @@ export function ensureSlotHome(workerDir: string, slot: string, legacy: string |
   if (!fs.existsSync(shared)) fs.mkdirSync(shared, { recursive: true });
   // Only when there is something to do: a child process per launch costs about 0.1 s.
   const work = (legacy && !fs.existsSync(path.join(dir, CARRIED_MARKER))) || !slotProjectsLinked(dir, workerDir) || (medium && pluginVersions(workerDir, (p) => fs.readFileSync(p, 'utf8')) && !slotHomeReady(dir, workerDir));
-  if (work) did.push(...inSlotHome({ abs: dir, workerDir, legacy, medium, now }));
+  if (work) did.push(...inSlotHome({ abs: dir, workerDir, legacy, medium, now, ...(owner ? { owner } : {}) }));
   return { dir, did };
 }
 
@@ -185,6 +186,8 @@ export interface SlotHomeWork {
   legacy?: string;
   medium?: string;
   now: number;
+  /** Windows, an elevated tools publish (w613): the account the seeded plugins are given to (seedSlotPlugins). */
+  owner?: string;
 }
 
 /** The child process that runs fillSlotHome in the home (slotHomeChild.ts), as the agent host is started (agentHost.ts). */
@@ -240,7 +243,7 @@ export function fillSlotHome(o: SlotHomeWork): string[] {
     else fs.symlinkSync(path.relative(o.abs, shared), l);
     did.push('projects linked to the shared transcripts');
   }
-  const seeded = seedSlotPlugins('.', o.workerDir, o.medium, o.now, o.abs);
+  const seeded = seedSlotPlugins('.', o.workerDir, o.medium, o.now, o.abs, o.owner);
   if (seeded) did.push(seeded);
   return did;
 }
@@ -348,28 +351,73 @@ function enablePlugins(dir: string, medium: string, plugins: string[], marketpla
 }
 
 /**
+ * w7408: the root child folder (in tools-medium, which no worker fence lets a worker write: claudeHome.ts MEDIUM_ONLY_CHILDREN)
+ * where a slot home's plugins are built before they go in, and where what stood at a slot's `plugins` before is kept (the one
+ * backup, `<slot>.replaced`). <root> is the worker home's parent (<root>/claude).
+ */
+export const SLOT_STAGE_CHILD = 'slot-plugins';
+export const slotStageDir = (workerDir: string): string => path.join(path.dirname(workerDir), TOOLS_MEDIUM_CHILD, SLOT_STAGE_CHILD);
+
+/**
+ * w7408, Windows: the staged plugins labelled Low before they go into the slot home (its agents run Low and write there, as
+ * they did when the publish installed in place), and the old plugins labelled Medium once they are out of it, before anything
+ * walks or removes them. Both by transcriptLabels.ts labelTreeSync, which never uses icacls /T and labels a folder Low only
+ * after everything in it (so no Low process can plant a junction in a folder it has yet to walk) and Medium before it reads
+ * a folder's entries. Loaded at the call, on Windows only: transcriptLabels.ts imports this module. Undefined elsewhere,
+ * where the fences are by path (Landlock, Seatbelt) and tools-medium is read-only to every worker. Exported for its test.
+ */
+export function stageLabels(platform: NodeJS.Platform = process.platform): { low: (p: string) => void; medium: (p: string) => string[] } | undefined {
+  if (platform !== 'win32') return undefined;
+  const t = createRequire(import.meta.url)('./transcriptLabels.ts') as typeof import('./transcriptLabels.ts');
+  return {
+    low: (p) => {
+      const found: string[] = [];
+      t.labelTreeSync(p, 'low', undefined, undefined, found);
+      if (found.length) throw new Error(`${p} holds a junction or link (${found[0]}): not put in`);
+    },
+    medium: (p) => {
+      const found: string[] = [];
+      t.labelTreeSync(p, 'medium', undefined, undefined, found);
+      return found;
+    },
+  };
+}
+
+/**
  * w7392: a slot home made after the last agent tools publish (a light folder's agentN home, made at its first launch, which
  * the daemon's start never lists) gets its plugins at once, from the Medium agents' folder `medium` (<root>/claude-medium),
- * so its agent need not wait for the next deploy's publish. That folder is written only by the publish, from a fresh clone,
- * and no worker fence lets a worker write it; the publish fails when its versions differ from the shared home's. Copied:
- * the cache folders installed_plugins.json names and the marketplace checkout known_marketplaces.json names, both lists
- * with their paths moved into the slot's `plugins`. It is built beside it and renamed in, so a home is never half-filled;
- * what stood at `plugins` before is moved to `plugins.replaced-<time>`. Nothing is done for a home that is ready, or when
- * the Medium folder is not on the shared home's versions (the publish then fills it). Answers what it did, for the log.
- * Windows: the copies are new files in the slot home and inherit its Low label, as the publish's own installs do.
+ * so its agent need not wait for the next deploy's publish. w7408: and the tools publish fills every slot home this way too,
+ * after it installed the Medium folder (agentTools.ts), never by running `claude plugin install` with the slot home as
+ * CLAUDE_CONFIG_DIR: that path could be swapped for a link while it ran (review w7400), and a cwd hold does not stop that on
+ * macOS and Linux. That folder is written only by the publish, from a fresh clone, and no worker fence lets a worker write
+ * it; the publish fails when its versions differ from the shared home's. Copied: the cache folders installed_plugins.json
+ * names and the marketplace checkout known_marketplaces.json names, both lists with their paths moved into the slot's
+ * `plugins`.
+ *
+ * w7408: it is built in slotStageDir (tools-medium), which no worker can write, so nothing can be swapped under the copy
+ * (built in the slot home, a worker could swap one of its sub-folders for a link while it filled, review w7400); on Windows
+ * it is then labelled Low (stageLabels). In the slot home only two names are written, each by one rename relative to `dir`:
+ * `settings.json` (enablePlugins) and `plugins`. What stood at `plugins` before is renamed out to the stage folder (a
+ * rename never follows a link at its last name), then kept as the one backup `<slot>.replaced` in slotStageDir (a link is
+ * taken away; the backup before it is removed there, where no worker can plant a link, Medium first on Windows). Nothing
+ * is done for a home that is ready, or when the Medium folder is not on the shared home's versions (the publish then
+ * warns). Answers what it did, for the log.
  * `dir` is the name every file is reached by (`.` in fillSlotHome's child, whose working folder is the home: review w7400),
- * `abs` the home's own path, which the lists name.
+ * `abs` the home's own path, which the lists name and whose last name is the slot. `owner` (Windows, an elevated publish):
+ * the account the build is given to, while it is still in the stage folder and no Low process can write in it, so icacls
+ * /T never walks a junction a worker made (registerInto's giveTo did that in the slot home before w7408).
  */
-export function seedSlotPlugins(dir: string, workerDir: string, medium: string | undefined, now = Date.now(), abs = dir): string | undefined {
+export function seedSlotPlugins(dir: string, workerDir: string, medium: string | undefined, now = Date.now(), abs = dir, owner?: string): string | undefined {
   if (!medium || slotHomeReady(abs, workerDir)) return undefined;
   const read = (p: string) => fs.readFileSync(p, 'utf8');
+  const fill = 'the agent tools publish fills this home';
   try {
     const want = pluginVersions(workerDir, read);
     // The shared home has no plugins yet either: nothing to match, and nothing to say.
     if (!want) return undefined;
     const have = pluginVersions(medium, read);
     if (!have || !pluginsReady(medium) || want.size !== have.size || [...want].some(([k, v]) => have.get(k) !== v)) {
-      return `plugins not seeded: the Medium agents' folder ${medium} is not on the shared home's plugins (the agent tools publish fills this home)`;
+      return `plugins not seeded: the Medium agents' folder ${medium} is not on the shared home's plugins (${fill})`;
     }
     const from = path.join(medium, 'plugins');
     const to = path.join(dir, 'plugins');
@@ -380,58 +428,73 @@ export function seedSlotPlugins(dir: string, workerDir: string, medium: string |
     const folders = new Set<string>();
     for (const list of Object.values(installed.plugins ?? {})) for (const e of Array.isArray(list) ? list : []) if (typeof e?.installPath === 'string') folders.add(e.installPath);
     for (const m of Object.values(known ?? {})) if (typeof m?.installLocation === 'string') folders.add(m.installLocation);
+    // A path outside the Medium folder's plugins is never copied (nor followed); the home then is not ready.
+    const outside = [...folders].find((f) => !inside(from, f));
+    if (outside) return `plugins not seeded: ${outside} is outside ${from} (${fill})`;
     const stamp = new Date(now).toISOString().replace(/[:.]/g, '-');
-    const build = path.join(dir, `plugins.seeding-${process.pid}-${stamp}`);
-    // Review w7394 (P2): the build folder is in the slot home, which its worker can write (on Windows it inherits the Low
-    // label), so the worker could swap it for a link while it fills. Checked before each copy, before it goes in and after.
-    const realDir = realOf(dir);
-    if (!realDir) return `plugins not seeded: ${dir} cannot be resolved`;
-    const own = (p: string, name: string) => !isLink(p) && realOf(p) === keyOf(path.join(realDir, name));
-    const swapped = (p: string) => `plugins not seeded: ${p} is no longer a folder of its own (a link?); the agent tools publish fills this home`;
+    const slot = path.basename(abs);
+    const parent = slotStageDir(workerDir);
+    fs.mkdirSync(parent, { recursive: true });
+    const root = realOf(path.dirname(workerDir));
+    if (!root || isLink(parent) || realOf(parent) !== keyOf(path.join(root, TOOLS_MEDIUM_CHILD, SLOT_STAGE_CHILD))) return `plugins not seeded: ${parent} is not a folder of its own (a link?) (${fill})`;
+    const stage = fs.mkdtempSync(path.join(parent, `${slot}-`));
+    const build = path.join(stage, 'plugins');
+    const old = path.join(stage, 'old');
+    const labels = stageLabels();
+    let kept = '';
     try {
       fs.mkdirSync(build);
-    } catch (e) {
-      // Something already stands at that name: never ours to remove.
-      return `plugins not seeded (${(e as Error).message}); the agent tools publish fills this home`;
-    }
-    try {
-      for (const f of folders) {
-        const rel = inside(from, f);
-        // A path outside the Medium folder's plugins is never copied (nor followed); the home then is not ready, and the
-        // publish fills it.
-        if (!rel) return `plugins not seeded: ${f} is outside ${from}`;
-        if (!own(build, path.basename(build))) return swapped(build);
-        fs.cpSync(f, path.join(build, rel), { recursive: true, verbatimSymlinks: true, errorOnExist: true, force: false });
-      }
+      for (const f of folders) fs.cpSync(f, path.join(build, inside(from, f)!), { recursive: true, verbatimSymlinks: true, errorOnExist: true, force: false });
       fs.writeFileSync(path.join(build, 'installed_plugins.json'), JSON.stringify(movePaths(installed, from, toAbs), null, 2), { flag: 'wx' });
       if (known) fs.writeFileSync(path.join(build, 'known_marketplaces.json'), JSON.stringify(movePaths(known, from, toAbs), null, 2), { flag: 'wx' });
-      if (!own(build, path.basename(build))) return swapped(build);
+      if (owner && process.platform === 'win32') {
+        const r = spawnSync('icacls', [build, '/setowner', owner, '/T', '/C', '/Q'], { encoding: 'utf8', windowsHide: true, timeout: 120_000 });
+        if (r.status !== 0) throw new Error(`giving ${build} to ${owner}: icacls exited ${r.status ?? r.error?.message}`);
+      }
+      labels?.low(build);
       // `claude plugin install` also turns each plugin on in the home's settings.json (enabledPlugins, and the marketplace in
       // extraKnownMarketplaces), which carrySettings never carries: without them the copied plugins load disabled
       // (measured on LothDesktop, Claude Code `plugin list`). Only those entries, the Medium folder's values, before the
       // plugins go in, so a home that reads ready has them on.
       const settingsMoved = enablePlugins(dir, medium, Object.keys(installed.plugins ?? {}), Object.keys(known ?? {}), stamp);
-      let aside = '';
-      if (fs.existsSync(to) || isLink(to)) {
-        aside = `${to}.replaced-${stamp}`;
-        fs.renameSync(to, aside);
-      }
+      const had = fs.existsSync(to) || isLink(to);
+      if (had) fs.renameSync(to, old);
       fs.renameSync(build, to);
-      if (!own(to, 'plugins')) {
-        // A link renamed in at the last moment: taken away (never what it leads to); the home is not ready.
-        if (isLink(to)) removeLink(to);
-        return swapped(to);
-      }
-      const notes = [settingsMoved, aside ? `what stood at plugins moved to ${path.basename(aside)}` : ''].filter(Boolean);
+      const realDir = realOf(dir);
+      if (!realDir || isLink(to) || realOf(to) !== keyOf(path.join(realDir, 'plugins'))) return `plugins not seeded: ${to} is no longer a folder of its own (a link?); ${fill}`;
+      if (had) kept = keepBackup(old, path.join(parent, `${slot}.replaced`), labels);
+      const notes = [settingsMoved, kept].filter(Boolean);
       return `plugins seeded from ${medium}${notes.length ? ` (${notes.join('; ')})` : ''}`;
     } finally {
-      // A link standing at the build's name is taken away, never followed.
-      if (isLink(build)) removeLink(build);
-      else fs.rmSync(build, { recursive: true, force: true, maxRetries: 3 });
+      // A link that stood at `plugins` and was renamed out: taken away, never followed. The rest of the stage, ours alone.
+      if (isLink(old)) removeLink(old);
+      else if (fs.existsSync(old) && !kept) keepBackup(old, path.join(parent, `${slot}.replaced`), labels);
+      // A build left by a failed step may be Low already (Windows): Medium again, top down, and any junction a Low process
+      // planted in it taken away, before it is removed (rmSync could take a Dev Drive junction for a folder: w7005).
+      if (labels && fs.existsSync(build) && !isLink(build)) for (const l of labels.medium(build)) removeLink(l);
+      fs.rmSync(stage, { recursive: true, force: true, maxRetries: 3 });
     }
   } catch (e) {
-    return `plugins not seeded (${(e as Error).message}); the agent tools publish fills this home`;
+    return `plugins not seeded (${(e as Error).message}); ${fill}`;
   }
+}
+
+/**
+ * w7408: `old` (a slot's former plugins, just renamed out of its home into the stage folder) kept as `backup`, the one backup
+ * per slot; the one before is removed. Both lie in tools-medium, where no worker can write by path (Landlock, Seatbelt); on
+ * Windows a Low process could still reach a Low folder there by its name, so `old` is labelled Medium first, top down, and
+ * any junction found in it is taken away (never followed). Answers what it did, for the log.
+ */
+function keepBackup(old: string, backup: string, labels: ReturnType<typeof stageLabels>): string {
+  if (isLink(old)) {
+    removeLink(old);
+    return 'a link that stood at plugins taken away';
+  }
+  for (const l of labels?.medium(old) ?? []) removeLink(l);
+  if (isLink(backup)) removeLink(backup);
+  else fs.rmSync(backup, { recursive: true, force: true, maxRetries: 3 });
+  fs.renameSync(old, backup);
+  return `what stood at plugins moved to ${backup} (the one backup kept)`;
 }
 
 /** installed_plugins.json's versions of each plugin, `name@marketplace` -> sorted versions; undefined when unreadable. */
