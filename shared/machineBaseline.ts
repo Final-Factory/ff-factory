@@ -58,6 +58,7 @@ export const FEATURE_KEYS = [
   'sharedLock',
   'hostRestage',
   'liveRunGuard',
+  'workerIsolation',
   'readLog',
   'slotFence',
   'slotClaudeHome',
