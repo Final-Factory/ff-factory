@@ -32,6 +32,7 @@
  * unprivileged daemon cannot mark a file system, so without the unit the read log is off and says so, hourly.
  */
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
@@ -335,7 +336,7 @@ export class ReadLog {
       this.prune();
       const exe = (this.d.helper ?? (() => csHelper(this.d.appDir, path.join(import.meta.dirname, 'winReadLog.cs'), 'ffreadlog', 'read log: the helper', this.d.log)))();
       if (this.d.mode === 'off' || !this.d.root) {
-        if (exe) spawnSync(exe, [this.d.session ?? READ_LOG_SESSION, 'stop'], { windowsHide: true, timeout: 30_000, stdio: 'ignore' });
+        if (exe) spawnSync(exe, [this.ownSession(), 'stop'], { windowsHide: true, timeout: 30_000, stdio: 'ignore' });
         return;
       }
       // the elevated helper first (w6599): only it may enable the kernel providers for an unelevated daemon
@@ -556,8 +557,17 @@ export class ReadLog {
     this.launch(exe);
   }
 
+  /**
+   * The ETW session of the daemon's own child (w7351, review w7362): its own name per daemon (`<name>-own-<its folder's hash>`),
+   * so several daemons of one machine (BEAST runs five) never stop each other's by name, and the elevated helper's start, which
+   * stops `<name>` and `<name>-<slot>`, never stops it either.
+   */
+  ownSession(): string {
+    return `${this.d.session ?? READ_LOG_SESSION}-own-${createHash('sha256').update(path.resolve(this.d.appDir).toLowerCase()).digest('hex').slice(0, 8)}`;
+  }
+
   private launch(exe: string): void {
-    const child = this.spawnHelper(exe, [this.d.session ?? READ_LOG_SESSION]);
+    const child = this.spawnHelper(exe, [this.ownSession()]);
     this.elevated = false;
     this.attach(child, readline.createInterface({ input: child.stdout! }));
   }

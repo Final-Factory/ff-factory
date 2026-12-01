@@ -483,10 +483,13 @@ folder and flags it, refusing nothing. It logs paths and the reading program onl
   it must be SYSTEM's, Administrators' or TrustedInstaller's and no link, and the uninstall deletes that same folder only),
   builds the helper there as `bin\ffreadlog-<hash>.exe`, and registers the SYSTEM task
   `FFFactoryReadLog` (at boot and hourly, one instance, restarted on failure). It runs `ffreadlog --serve ffw-readlog <the
-  daemon account's SID>`: a named pipe, `\\.\pipe\ffw-readlog`, local clients only, that SYSTEM and that account alone may
-  open, the account only to read and write it, never to make an instance of the name; its Medium label keeps every Low
-  process out (no read, write or run up). The server makes its next instance as a client connects, so the name is never
-  free while it runs. It says `{"event":"hello","protocol":1}` and then relays a SYSTEM `ffreadlog ffw-readlog --owner
+  daemon account's SID>`: a named pipe, `\\.\pipe\ffw-readlog`, local clients only, that SYSTEM, elevated Administrators
+  and that account alone may open, the account only to read and write it, never to make an instance of the name; its
+  Medium label keeps every Low process out (no read, write or run up). Administrators hold all rights so that a server
+  an elevated administrator runs (CI's runner) can make more than one instance (w7362: Windows checks a new instance
+  against the name's first); an unelevated token holds Administrators deny-only, so neither the daemon's nor a worker's
+  matches it. The server makes its next instance as soon as a client connects, before it relays or refuses that client,
+  so the name is never free while it runs. It says `{"event":"hello","protocol":1}` and then relays a SYSTEM `ffreadlog ffw-readlog --owner
   <SID>` child, the same line protocol the daemon speaks to its own child; `--owner` makes that child follow only
   processes of the daemon's account: the roots it is sent, the children it follows below them, and the orphans it sweeps
   at start (w7029: a live process it cannot read the owner of is left out, at seed and in the sweep alike (w7033 L5); a child
@@ -506,8 +509,13 @@ folder and flags it, refusing nothing. It logs paths and the reading program onl
   denied` every hour (its fallback's refusal, not the cause). A relay whose client stopped reading also waited for good. Now
   the server serves up to 8 clients at once, each with its own child and its own ETW session, `ffw-readlog-<slot>` (stopped
   by the server when that relay ends, and all of them when the server starts), and a client that does not read for a
-  minute ends only its own relay. A ninth client is told `the elevated helper serves 8 clients already`. Each session sees
-  every file open on the machine, so five daemons cost five sessions' work (BEAST: up to about 330,000 opens a minute each).
+  minute ends only its own relay. A ninth client is told `the elevated helper serves 8 clients already` (given 5 s to
+  read it, two such at once; a third is closed without it, which its daemon reads as `ended before its hello`). Windows
+  lets a provider be enabled in at most 8 sessions at once, and another tool may hold one, so a relay past that says
+  `1450, ERROR_NO_SYSTEM_RESOURCES` and its daemon tries again. Each session sees every file open on the machine, so five
+  daemons cost five sessions' work (BEAST: up to about 330,000 opens a minute each). A daemon's own child (the fallback)
+  names its session `ffw-readlog-own-<8 hex of the daemon's folder>`, so daemons never stop each other's, and the server
+  never stops one.
   Before w7351 every child had the one name `ffw-readlog`, and a child that ended stopped the session by name under the
   next one, which then ran with no session at all (BEAST, 2026-12-01: a child relaying, and no `ffw-readlog` session in
   `logman query -ets`); a child whose session ends under it now says so and exits, and its daemon tries again. A taken

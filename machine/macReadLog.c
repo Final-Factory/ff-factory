@@ -735,13 +735,16 @@ static void CountOver(const Entry *t, const char *image, const char *path) {
   }
   if (!o) {
     if (OverN >= OVER_KEYS) { Dropped++; return; }
+    /* out of memory (w7362): the read is only dropped, never a key with a NULL the minute's print would read */
+    char *img = strdup(image), *dir = strndup(path, dl), *sample = strdup(path);
+    if (!img || !dir || !sample) { free(img); free(dir); free(sample); Dropped++; return; }
     o = &Overs[OverN++];
     o->root = t->root;
     o->root_at = t->root_at;
     snprintf(o->session, sizeof o->session, "%s", t->session);
-    o->image = strdup(image);
-    o->dir = strndup(path, dl);
-    o->sample = strdup(path);
+    o->image = img;
+    o->dir = dir;
+    o->sample = sample;
     o->n = 0;
   }
   o->n++;

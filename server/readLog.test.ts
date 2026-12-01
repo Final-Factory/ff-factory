@@ -1,7 +1,8 @@
 // w6599: the worker read log (machine/readLog.ts, machine/winReadLog.cs). The fake-helper tests run everywhere; the last one runs
 // the real ETW helper on Windows (.github/windows-tests.txt): a GitHub runner is an administrator, as the daemon's account is a
 // member of Administrators or Performance Log Users.
-import { test } from 'node:test';
+import { createHash } from 'node:crypto';
+import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
@@ -70,7 +71,8 @@ test('w6599: the daemon sends the allowlist and the live hosts, writes each read
   assert.equal(r.enabled, true);
   r.start();
   await flush();
-  assert.deepEqual(started, [['ffreadlog.exe', READ_LOG_SESSION]]);
+  assert.deepEqual(started, [['ffreadlog.exe', r.ownSession()]]);
+  assert.match(r.ownSession(), new RegExp(`^${READ_LOG_SESSION}-own-[0-9a-f]{8}$`));
   assert.ok(f.sent.includes('work F:\\ffw'), 'the work folder, for telling a worker\'s orphaned Low process from a person\'s app (w6715)');
   assert.ok(f.sent.includes('allow F:\\ffw') &&f.sent.includes('exact C:\\') && f.sent.includes('allow C:\\ProgramData'));
   assert.equal(f.sent.at(-1), 'roots 100:1000', 'each host with the start time its record gives; one with no start time is not sent (w6728)');
@@ -300,14 +302,16 @@ test('w7351: a worker\'s orphan names its own session; reads past the cap are co
 
 test('w7351: a stuck pipe (busy, silent, its client ended before a hello) leads the message and is tried again in ten minutes, not an hour', async () => {
   const appDir = fs.mkdtempSync(path.join(os.tmpdir(), 'readlog-'));
-  for (const why of ['its pipe stayed busy', 'the elevated helper did not answer in 10 s', 'the elevated helper serves 8 clients already (one per daemon of this account)']) {
+  for (const why of ['its pipe stayed busy', 'the elevated helper did not answer in 10 s', 'the elevated helper serves 8 clients already (one per daemon of this account)', "the elevated helper's client ended before its hello (exit 3)"]) {
     const lines: string[] = [];
     const client = fakeHelper();
     const own = fakeHelper();
     Object.assign(client.child, { kill: () => true });
     const r = new ReadLog({ appDir, root: 'F:\\ffw', mode: 'warn', platform: 'win32', env: ENV, hosts: () => [], log: (l) => lines.push(l), helper: () => 'x.exe', elevated: true, start: (_e, a) => (a[0] === '--client' ? client.child : own.child) });
     r.start();
-    client.say({ event: 'no-pipe', why });
+    // a third refused client at once (w7362), or a server that closed it: no line, only its end
+    if (why.includes('ended before its hello')) client.child.emit('close', 3);
+    else client.say({ event: 'no-pipe', why });
     await flush();
     own.say({ event: 'error', why: 'EnableTraceEx2 failed for Microsoft-Windows-Kernel-Process: access denied (5)' });
     await flush();
@@ -392,7 +396,8 @@ test('w6599: no elevated helper (no pipe, a squatter\'s pipe, one of another pro
     else if (kind === 'protocol') client.say({ event: 'hello', protocol: READ_LOG_PROTOCOL + 1 });
     else client.child.emit('close', 3);
     await flush();
-    assert.deepEqual(calls, [['--client', READ_LOG_SESSION], [READ_LOG_SESSION]], kind);
+    // w7362: the daemon's own child names its session for this daemon's folder, so another daemon's or the server's stop never ends it
+    assert.deepEqual(calls, [['--client', READ_LOG_SESSION], [`${READ_LOG_SESSION}-own-${createHash('sha256').update(path.resolve(appDir).toLowerCase()).digest('hex').slice(0, 8)}`]], kind);
     assert.ok(kind === 'ended' || killed === 1, `${kind}: its client is ended`);
     if (kind === 'absent') {
       // w7029: a fallback that runs says why it is not the elevated helper
@@ -416,7 +421,7 @@ test('w6599: winReadLog.cs speaks the protocol the daemon expects, its pipe admi
   assert.equal(Number(/public const int PROTOCOL = (\d+);/.exec(cs)?.[1]), READ_LOG_PROTOCOL);
   // F3/F4: the daemon's SID may read and write but never make an instance of the name; no Low process gets in at all
   // owned by Administrators, which no squatter can name (w7029: so the client's owner check holds on CI as under SYSTEM)
-  assert.match(cs, /"O:BAD:P\(A;;GA;;;SY\)\(A;;0x12008b;;;" \+ sid \+ "\)S:\(ML;;NWNRNX;;;ME\)"/);
+  assert.match(cs, /"O:BAD:P\(A;;GA;;;SY\)\(A;;GA;;;BA\)\(A;;0x12008b;;;" \+ sid \+ "\)S:\(ML;;NWNRNX;;;ME\)"/);
   assert.match(cs, /public const uint CLIENT_ACCESS = 0x12008B;/);
   assert.equal(0x12008b & 0x4, 0, 'no FILE_CREATE_PIPE_INSTANCE');
   assert.match(cs, /TrustedOwner\(string sid\) \{ return sid == "S-1-5-18" \|\| sid == "S-1-5-32-544"; \}/);
@@ -425,7 +430,13 @@ test('w6599: winReadLog.cs speaks the protocol the daemon expects, its pipe admi
   assert.match(cs, /FILE_FLAG_FIRST_PIPE_INSTANCE/);
 });
 
-test('w6599: the elevated helper\'s --serve relays the real helper over its pipe, and the daemon logs through it (Windows)', { skip: process.platform !== 'win32' }, async (t) => {
+/**
+ * The task's command line for real (w6599), with another client of the account that holds its relay and stopped reading
+ * (w7351: BEAST, one of its five daemons): the daemon's own client must still be served. `system`: the server runs as
+ * SYSTEM, as the FFFactoryReadLog task runs it, through a temporary SYSTEM task (w7362: CI's runner account alone hid that a
+ * server could make no second instance); else as this account (an elevated administrator on CI).
+ */
+async function serveLeg(t: TestContext, system: boolean) {
   const tmp = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'readlog-serve-')));
   const appDir = path.join(tmp, 'app');
   const root = path.join(tmp, 'root');
@@ -434,12 +445,24 @@ test('w6599: the elevated helper\'s --serve relays the real helper over its pipe
   fs.writeFileSync(outside, 'x');
   const exe = csHelper(appDir, path.join(import.meta.dirname, '..', 'machine', 'winReadLog.cs'), 'ffreadlog', 'read log test', (l) => t.diagnostic(l));
   assert.ok(exe, 'the helper builds with Add-Type');
-  const sid = /S-1-\d+(-\d+)+/.exec(spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', '[Security.Principal.WindowsIdentity]::GetCurrent().User.Value'], { encoding: 'utf8' }).stdout)?.[0];
+  const ps = (script: string) => spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { encoding: 'utf8', timeout: 60_000 });
+  const sid = /S-1-\d+(-\d+)+/.exec(ps('[Security.Principal.WindowsIdentity]::GetCurrent().User.Value').stdout)?.[0];
   assert.ok(sid, 'whoami gives this account\'s SID');
-  // the task's command line, run here as this account (an administrator on CI) instead of SYSTEM
-  const session = 'ffw-readlog-test2';
-  const server = spawn(exe, ['--serve', session, sid], { stdio: ['ignore', 'ignore', 'pipe'] });
-  server.stderr!.on('data', (b: Buffer) => t.diagnostic(`serve: ${b.toString().trim()}`));
+  const session = system ? 'ffw-readlog-test3' : 'ffw-readlog-test2';
+  const task = `ffw-readlog-test-${process.pid}`;
+  const q = (s: string) => `'${s.replace(/'/g, "''")}'`;
+  let server: ChildProcess | undefined;
+  if (system) {
+    const reg = ps(`$a = New-ScheduledTaskAction -Execute ${q(exe)} -Argument ${q(`--serve ${session} ${sid}`)}; $p = New-ScheduledTaskPrincipal -UserId 'S-1-5-18' -LogonType ServiceAccount -RunLevel Highest; $s = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 15) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries; Register-ScheduledTask -TaskName ${q(task)} -Action $a -Principal $p -Settings $s -Force | Out-Null; Start-ScheduledTask -TaskName ${q(task)}`);
+    if (reg.status !== 0) {
+      fs.rmSync(tmp, { recursive: true, force: true });
+      if (!process.env.CI) return t.skip(`this account may not register a SYSTEM task (not an elevated administrator here): ${reg.stderr.trim().slice(0, 200)}`);
+      assert.fail(`a SYSTEM task for the server: ${reg.stderr}`);
+    }
+  } else {
+    server = spawn(exe, ['--serve', session, sid], { stdio: ['ignore', 'ignore', 'pipe'] });
+    server.stderr!.on('data', (b: Buffer) => t.diagnostic(`serve: ${b.toString().trim()}`));
+  }
   const hostAt = Date.now();
   const host = spawn(process.execPath, ['-e', `process.stdin.once('data', () => { const r = require('child_process').spawnSync('cmd.exe', ['/d', '/c', 'type', ${JSON.stringify(outside)}], { stdio: 'ignore' }); process.exit(r.status ?? 1); });`], { stdio: ['pipe', 'ignore', 'ignore'] });
   const lines: string[] = [];
@@ -447,22 +470,30 @@ test('w6599: the elevated helper\'s --serve relays the real helper over its pipe
     for (const end = Date.now() + ms; Date.now() < end && !ok(); ) await new Promise((res) => setTimeout(res, 250));
     return ok();
   };
-  await new Promise((res) => setTimeout(res, 3000));
-  // a name nobody serves: the client says so and exits 3, so the daemon runs its own child
-  const none = spawnSync(exe, ['--client', 'ffw-readlog-nobody'], { encoding: 'utf8', timeout: 30_000 });
-  assert.equal(none.status, 3, none.stdout);
-  assert.match(none.stdout, /"event":"no-pipe".*not installed or not running/);
-  // w7351: another client of the account (BEAST: one of its five daemons) that holds its relay and stopped reading: before,
-  // the server relayed one client at a time and the daemon's own was never answered; now every client is served at once
-  const stale = spawn(exe, ['--client', session], { stdio: ['pipe', 'pipe', 'ignore'] });
-  const staleHello = await new Promise<string>((res) => readlineOf({ input: stale.stdout! }).once('line', res));
-  assert.match(staleHello, /"event":"hello"/);
-  stale.stdout!.pause();
-  // no `start`: the daemon's way, its client of the pipe first
-  const r = new ReadLog({ appDir, root, mode: 'warn', platform: 'win32', hosts: () => [{ session: 'serve-session', pid: host.pid!, startedAt: hostAt }], log: (l) => (lines.push(l), t.diagnostic(l)), helper: () => exe, session });
+  let stale: ChildProcess | undefined;
+  let r: ReadLog | undefined;
   try {
+    await new Promise((res) => setTimeout(res, 3000));
+    if (system) {
+      // the server is SYSTEM's, as the installed task's is
+      const owner = ps(`$p = Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -eq ${q(exe)} -and $_.CommandLine -like '*--serve*' }; ($p | ForEach-Object { (Invoke-CimMethod -InputObject $_ -MethodName GetOwner).User }) -join ','`).stdout.trim();
+      assert.equal(owner, 'SYSTEM', `the server's account: ${owner}`);
+    } else {
+      // a name nobody serves: the client says so and exits 3, so the daemon runs its own child
+      const none = spawnSync(exe, ['--client', 'ffw-readlog-nobody'], { encoding: 'utf8', timeout: 30_000 });
+      assert.equal(none.status, 3, none.stdout);
+      assert.match(none.stdout, /"event":"no-pipe".*not installed or not running/);
+    }
+    // w7351: another client first, which then stops reading: before, the server relayed one client at a time and the
+    // daemon's own was never answered; now every client is served at once, each on its own instance of the name
+    stale = spawn(exe, ['--client', session], { stdio: ['pipe', 'pipe', 'ignore'] });
+    const staleHello = await new Promise<string>((res) => readlineOf({ input: stale!.stdout! }).once('line', res));
+    assert.match(staleHello, /"event":"hello"/);
+    stale.stdout!.pause();
+    // no `start`: the daemon's way, its client of the pipe first
+    r = new ReadLog({ appDir, root, mode: 'warn', platform: 'win32', hosts: () => [{ session: 'serve-session', pid: host.pid!, startedAt: hostAt }], log: (l) => (lines.push(l), t.diagnostic(l)), helper: () => exe, session });
     r.start();
-    await until(() => lines.some((l) => l.startsWith('read log: running') || l.startsWith('read log: off')), 30_000);
+    await until(() => lines.some((l) => l.startsWith('read log: running') || l.includes('read log: off')), 30_000);
     const denied = lines.find((l) => l.includes('access denied'));
     if (denied && !process.env.CI) return t.skip('this account may not start an ETW session (not an administrator here)');
     assert.ok(lines.some((l) => l.startsWith('read log: running (the elevated helper, FFFactoryReadLog)')), lines.join('\n'));
@@ -470,15 +501,20 @@ test('w6599: the elevated helper\'s --serve relays the real helper over its pipe
     host.stdin!.write('go\n');
     assert.ok(await until(() => lines.some((l) => l.includes(outside)), 20_000), `the outside read is flagged through the pipe:\n${lines.join('\n')}`);
   } finally {
-    r.stop();
+    r?.stop();
     host.kill();
-    stale.kill();
+    stale?.kill();
     await new Promise((res) => setTimeout(res, 1500));
-    server.kill();
-    spawnSync(exe, [session, 'stop'], { windowsHide: true, timeout: 30_000, stdio: 'ignore' });
+    if (system) ps(`Stop-ScheduledTask -TaskName ${q(task)} -ErrorAction SilentlyContinue; Unregister-ScheduledTask -TaskName ${q(task)} -Confirm:$false -ErrorAction SilentlyContinue; Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -eq ${q(exe)} } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`);
+    else server?.kill();
+    for (const s of [session, ...Array.from({ length: 8 }, (_, i) => `${session}-${i + 1}`)]) spawnSync(exe, [s, 'stop'], { windowsHide: true, timeout: 30_000, stdio: 'ignore' });
     fs.rmSync(tmp, { recursive: true, force: true });
   }
-});
+}
+
+test('w6599: the elevated helper\'s --serve relays the real helper over its pipe to two clients at once, and the daemon logs through it (Windows, this account)', { skip: process.platform !== 'win32' }, (t) => serveLeg(t, false));
+
+test('w7362: the same, with the server run as SYSTEM, as the FFFactoryReadLog task runs it (Windows)', { skip: process.platform !== 'win32' }, (t) => serveLeg(t, true));
 
 // ---- Linux (w7025): machine/linuxReadLog.py, the root unit's socket ----------------------------------------------------
 
