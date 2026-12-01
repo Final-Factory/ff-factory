@@ -81,6 +81,7 @@ import { MD_IMAGE } from '../shared/imagePaths.ts';
 import { reviewRootOf } from './reviewMedia.ts';
 import { visualAskCheck } from './visualAsk.ts';
 import { notesSettle, personNotes, relatedRequests, settledRefusal } from './priorDecisions.ts';
+import { declineHold, declineLine, declineMatches, declineNotes, type Decline } from './declines.ts';
 import { alreadySent, asksSame, matchedAsk, needsYouDigestText, needsYouRecord, needsYouText, whoOf, workersNamedBy, type NeedsYouWait } from './needsYou.ts';
 import { asksANoteAnswers, asksAnsweredBy, asksWhatItAsks, onlyAsksBack, openAsksOf, sameAsk, WAIT_LINE_CHARS } from '../shared/waitSummary.ts';
 import { holdsItsPlace, stoppedOffline } from '../shared/agentState.ts';
@@ -728,6 +729,8 @@ export interface WorkInput {
   needs?: 'game' | 'agent';
   /** w5507: in a turn a relayed message joined, the person's own words that ask for it, quoted from their message. */
   words?: string;
+  /** w7316: the person's own words that ask for it although they declined something like it before (server/declines.ts). */
+  override_decline?: string;
 }
 
 /** An operator's ffdev turn FFBox handed over (server/devRequests.ts), its files already in the attachment store. */
@@ -1933,6 +1936,12 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     const { w, h } = this.handUpCardFor(id, by);
     const left = handUpsPending(w);
     h.dropped = { at: this.now().toISOString(), by: by.displayName, ...(note?.trim() ? { note: clip(note.trim(), 300) } : {}) };
+    // w7316: kept as declines; the card's Drop is the person's own click.
+    const filedTitles = new Set(h.filed.map((f) => this.store.work.get(f)?.title.trim().toLowerCase()).filter(Boolean));
+    for (const [i, it] of h.items.entries()) {
+      if (filedTitles.has(it.title.trim().toLowerCase()) || h.droppedItems?.some((d) => d.n === i + 1)) continue;
+      this.recordDecline({ what: it.title, from: w.id, words: h.dropped.note ?? `dropped on the follow-ups card by ${by.displayName}`, by: by.displayName, userId: by.userId, at: h.dropped.at, via: 'card' });
+    }
     this.stamp(w, `${by.displayName} dropped its ${left} unfiled handed-up follow-up${left === 1 ? '' : 's'}${h.dropped.note ? `: "${h.dropped.note}"` : ''} (w5577)`);
     this.store.putWork(w);
     console.log(`ledger: ${HAND_UP_TAG} ${w.id}: ${by.userId} dropped ${left} (w5577)`);
@@ -1979,6 +1988,40 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     return `${w.id}'s follow-ups, as its worker wrote them (w5222):\n${out.join('\n')}`;
   }
 
+  /** w7316: keep a decline (server/declines.ts) and log it on its source request when that is still in the ledger. */
+  private recordDecline(d: Omit<Decline, 'id'>): Decline {
+    const e = this.store.declines.add(d);
+    console.log(`ledger: decline ${e.id} by ${d.userId} (${d.via})${d.from ? ` from ${d.from}` : ''}: "${clip(e.what, 80)}" (w7316)`);
+    return e;
+  }
+
+  /**
+   * w7316: record_decline: a decline the person's orchestrator heard in chat ("don't file that", an ask_person answer of
+   * "don't do X"), kept even when the request it came from is closed (the w6780 gap: lothsahn's decision lived only in the
+   * chat, and the same idea was filed as w7302 seven hours later). With no arguments it lists the person's declines.
+   */
+  recordDeclineTool(chat: SessionHandle, input: { what?: string; request?: string; words?: string }): string {
+    const owner = this.ownerOf(chat.info);
+    if (!owner) throw new Error('only a person’s own orchestrator records their declines');
+    const what = input.what?.replace(/\s+/g, ' ').trim() ?? '';
+    const words = input.words?.trim() ?? '';
+    if (!what && !words) {
+      const mine = this.store.declines.list().filter((d) => same(d.userId, owner.userId));
+      return mine.length ? `${owner.displayName}'s declines (w7316), newest last:\n${mine.slice(-30).map((d) => `${d.id}: ${declineLine(d)}`).join('\n')}` : `${owner.displayName} has no recorded declines.`;
+    }
+    if (what.length < 8) throw new Error('what: the declined idea as a request title would say it ("Move one big flying station\'s buildings in parallel"); the match is on its words');
+    if (words.length < 4) throw new Error(`words: ${owner.displayName}'s own words declining it, quoted from their message`);
+    const from = input.request?.trim().toLowerCase();
+    if (from && !/^w\d+$/.test(from)) throw new Error(`request: a request id like "w6780", not "${clip(from, 20)}"`);
+    const e = this.recordDecline({ what, ...(from ? { from } : {}), words, by: owner.displayName, userId: owner.userId, at: this.now().toISOString(), via: 'record' });
+    const src = from ? this.store.work.get(from) : undefined;
+    if (src) {
+      this.stamp(src, `${owner.displayName} declined "${clip(e.what, 100)}": "${clip(e.words, 200)}" (decline ${e.id}, w7316)`);
+      this.store.putWork(src);
+    }
+    return `Recorded ${e.id}: ${declineLine(e)}. request_work now holds a filing whose title matches it until ${owner.displayName}'s own words ask for it (override_decline).`;
+  }
+
   /**
    * w6581: file_follow_ups drop: the person's orchestrator drops handed-up follow-ups its person already decided against, or
    * that are outdated, with a reason that quotes the person or names the fact. Until w6581 it could only file them, so a
@@ -2004,6 +2047,8 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     const skip = named.filter(settled);
     const take = named.filter((n) => !settled(n));
     if (named.length && !take.length) throw new Error(`${w.id}'s item${skip.length === 1 ? '' : 's'} ${skip.join(', ')} ${skip.length === 1 ? 'is' : 'are'} filed or dropped already`);
+    // w7316: each item dropped is kept as a decline, so a filing of the same idea later is held with these words.
+    for (const n of named.length ? take : open) this.recordDecline({ what: h.items[n - 1].title, from: w.id, words: why, by: owner.displayName, userId: owner.userId, at, via: 'drop' });
     if (!named.length || take.length >= left || (open.length > 0 && open.every((n) => take.includes(n)))) {
       h.dropped = { at, by, note: why };
       this.stamp(w, `${by} dropped its ${left} unfiled handed-up follow-up${left === 1 ? '' : 's'}: "${why}" (w6581)`);
@@ -2734,6 +2779,13 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       if (confirmed) this.gatherForDispatcher(owner, updateNotice(repeat, owner, 'asked for it again in their own words'));
       return `Already filed as ${repeat.id} (${repeat.status}); the new text is in its log. To change what it asks for, use update_work with a note${cloneMachine ? ` (and main_clone: "${cloneMachine}" for the main-clone grant)` : ''}.`;
     }
+    // w7316: something its person decided against, held until their own words ask for it (override_decline); anyone else's, noted.
+    const relatedIn = (input.related_ids ?? []).map((x) => String(x).trim()).filter(Boolean);
+    const declines = this.store.declines.list();
+    const mineDeclined = declineMatches(declines, title, relatedIn, owner.userId);
+    const override = input.override_decline?.trim() ?? '';
+    if (mineDeclined.length && override.length < 4) throw new Error(declineHold(owner.displayName, mineDeclined));
+    const declinedLines = declineNotes(declineMatches(declines, title, relatedIn));
     this.spend(chat, owner, `new request "${clip(title, 50)}"`);
     const now = this.now();
     // A person filing through their own orchestrator is not capped; automated sources are (work.ts limitsFor).
@@ -2793,17 +2845,20 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       ...(cloneMachine ? { mainCloneAccess: { machine: cloneMachine, by: owner.displayName, at: now.toISOString() } } : {}),
       ...(cleanupMachine ? { diskCleanup: { machine: cleanupMachine, by: owner.displayName, at: now.toISOString() } } : {}),
       overlaps: [],
+      ...(declinedLines.length ? { declined: declinedLines } : {}),
+      ...(declinedLines.length && override ? { declineOverride: clip(override, 300) } : {}),
       asks: 0,
       log: [],
     };
     w.overlaps = findOverlaps({ keys: w.keys, title: w.title }, this.pool(id));
+    if (mineDeclined.length) this.stamp(w, `filed although ${owner.displayName} declined it before (${mineDeclined.map((m) => m.d.id).join(', ')}): override_decline "${clip(override, 300)}" (w7316)`);
     if (failure && priority !== (input.priority ?? 'normal')) this.stamp(w, failureLine(failure, input.priority ?? 'normal'));
     this.stamp(w, `filed by ${owner.displayName}${w.humanAsked ? '' : ' (not in a turn of theirs)'}; needs ${placed.needs === 'agent' ? 'an agent slot only (no editor, no game sandbox)' : 'a game sandbox'} (${placed.how})${w.ledgerRead ? '; its workers may read the ledger' : ''}${w.spendRead ? '; its workers may export the spend record' : ''}${w.report ? `; its result is a report (${w.report.kind}${w.report.asked === false ? ', not asked by a person: a worker note' : ''})` : ''}${cloneMachine ? `; its workers may work in ${cloneMachine}'s main clone` : ''}`);
     this.store.putWork(w);
     this.store.dropWork(pruneIds(this.store.work.values(), undefined, this.now().getTime()));
     this.countFiledFollowUp(w, related);
     this.gatherForDispatcher(owner, requestNotice(w, this.blockingOverlaps(w)));
-    const overlap = w.overlaps.length ? ` Possible overlap: ${w.overlaps.slice(0, 3).map(overlapLine).join('; ')}. Tell ${owner.displayName}; the dispatcher decides.` : '';
+    const overlap = `${w.overlaps.length ? ` Possible overlap: ${w.overlaps.slice(0, 3).map(overlapLine).join('; ')}. Tell ${owner.displayName}; the dispatcher decides.` : ''}${declinedLines.length && !mineDeclined.length ? ` ${declinedLines.join(' ')} Tell ${owner.displayName}.` : ''}`;
     const urgent = failure && priority !== (input.priority ?? 'normal') ? ` Filed urgent: it is a ${failure.kind} (${failure.why}); desyncs, crashes and hangs are urgent (w4810). Lower it with update_work only if it is not one.` : '';
     const relayed = !human && (chat.turnFrom ?? chat.lastFrom) === 'human' ? ` Filed as not ${owner.displayName}'s own ask${mine.hint} (w5507): the tools that need their ask refuse it until update_work with their words.` : '';
     return `${relayed ? relayed.trim() + ' ' : ''}Filed ${id} with the dispatcher${w.report ? (w.report.asked === false ? `; marked ${w.report.kind}, but not asked by a person: a worker note, no report for people and no DONE gate (w5223; mark it from a turn of their own words)` : `; its result is a report (${w.report.kind}), which its worker files with file_report`) : ''}.${overlap} You get a [dispatch] message with its decision.${urgent}`;
@@ -3339,6 +3394,8 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       settleByHand(w);
       w.status = input.close;
       if (note) w.outcome = clip(note, 300);
+      // w7316: a person's cancel with a reason is a decline of the work: a filing of the same title later is held with it.
+      if (input.close === 'cancelled' && note?.trim()) this.recordDecline({ what: w.title, from: w.id, words: note.trim(), by: owner.displayName, userId: owner.userId, at: this.now().toISOString(), via: 'cancel' });
       what.push(input.close === 'done' ? 'closed as done' : 'cancelled');
     }
     this.stamp(w, `${owner.displayName}${forOwner ? ` (an owner, on ${names(w.requesters)}'s request, in their own words: ${this.ownWords(chat, note)})` : ''}: ${what.join('; ')}${w.humanAsked ? '' : ' (not in a turn of theirs)'}`);
@@ -8733,6 +8790,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     w.approval = { state: 'declined', by: asRequester(by), at: this.now().toISOString() };
     w.status = 'rejected';
     w.outcome = clip(note?.trim() || `declined by ${by.displayName}`, 300);
+    if (note?.trim()) this.recordDecline({ what: w.title, from: w.id, words: note.trim(), by: by.displayName, userId: by.userId, at: this.now().toISOString(), via: 'intake' });
     this.stamp(w, `declined by ${by.displayName}${note?.trim() ? `: ${note.trim()}` : ''}${w.triage?.class === 'needs-human' ? ` (triage at filing: ${clip(w.triage.reason, 160)})` : ''}`);
     this.takeOver(w, by, `${by.displayName} declined it`);
     this.store.putWork(w);

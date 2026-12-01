@@ -1,4 +1,5 @@
 import { redactInPlace, redactValue } from './secrets.ts';
+import { declineStore, type DeclineStore } from './declines.ts';
 import { SnapshotFile, dataRecoveries, stringifyPrettyPieces, isObject, readJsonDurable, writeFileDurable, type Check } from './durable.ts';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -206,6 +207,8 @@ export class Store {
   readonly meters: MeterStates;
   /** w5563: each of the portal's own conversations' transcript seal (server/transcriptSeal.ts). */
   readonly seals: SealStore;
+  /** w7316: what people decided against (server/declines.ts), data/declines.json. */
+  readonly declines: DeclineStore;
   private readonly seqs = new Map<string, number>();
   /** lastSeqAsync's unzips, one after another (w2026). */
   private unzipQueue: Promise<unknown> = Promise.resolve();
@@ -219,6 +222,7 @@ export class Store {
     this.uploadDir = path.join(dataDir, 'uploads');
     this.meters = meterStates(path.join(dataDir, 'meters'));
     this.seals = sealStore(path.join(dataDir, 'transcript-seals'));
+    this.declines = declineStore(path.join(dataDir, 'declines.json'));
     fs.mkdirSync(this.transcriptDir, { recursive: true });
     // w6381: the background writes serialize in slices (stringifyPrettyPieces, the same text in pieces): one go held the portal 0.5-1.7 s.
     // The lists are taken at the start; each record is written whole as it is when its turn comes. flushSync stays one go.

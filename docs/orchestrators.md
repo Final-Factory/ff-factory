@@ -1232,6 +1232,29 @@ without one means it is off or failing, worth a person's look.
       had one, is gone (`handUpCardOf`) and the request closes on its kept DONE (`recheckDone`). Only the orchestrator of
       the person it was handed up to may drop. The `[follow-ups to file]` message says when to drop. Tests: "w6581: ..."
       in `orchestratorsAsks.test.ts` and `w2969HandUp.test.ts`.
+    - **Declined work is kept, and a filing of it again is held (w7316).** lothsahn decided on 2026-11-30 (about 17:15
+      UTC) not to file w6780's leftover follow-up ("move one big flying station's buildings in parallel"); w6780 was
+      closed, so nothing recorded it, and seven hours later the same idea was filed as w7302, the overlap check naming
+      w6780 only as "related" (lothsahn: "I thought we decided not to do w7302. Doesn't that add a lot of complexity?").
+      Every decline is now a short entry of its own in `data/declines.json` (`server/declines.ts`, `Store.declines`): what
+      was declined (a follow-up's or a request's title, or a summary), the request it came from, the person's words, who
+      and when; kept 180 days, the newest 500. It stands apart from the request, which may be closed or pruned. Entries come
+      from a `file_follow_ups` drop (one per dropped item, the reason as the words), the hand-up card's Drop, an
+      `update_work` close `cancelled` with a note, a declined intake request with a note, and `record_decline` (personal
+      orchestrators, group `ledger`): the orchestrator records a decline it heard in chat or in an `ask_person` answer
+      ("don't do X") with `what` (as a title would say it), `request` (open or closed) and `words` (the person's, quoted);
+      with no arguments it lists the person's declines. `request_work` matches the new title against the filing person's
+      declines (`declineMatches`): at least three of the declined title's content stems (two passes of `stem`, so
+      "buildings" meets "building") in the new title, 60 % of them, and a quarter of the new title's stems unless
+      `related_ids` names the decline's source request. A brief's words never count: a false hold blocks real work.
+      A match is refused, not filed: "HELD, not filed (w7316): Lothsahn declined "…" (from w6780) on 2026-11-30:
+      "<words>". File it only if Lothsahn's own words in this turn ask for it: call request_work again with
+      override_decline quoting them." With `override_decline` it is filed, the words kept on the request
+      (`declineOverride`) and in its log. Another person's matching decline does not hold it; the reply names it. The
+      matches are kept on the request (`declined`) and the dispatcher's `[work request]` notice shows them ("DECIDED
+      AGAINST EARLIER", with the override's words or "Ask its person before starting it"); a worker's `read_work` of a
+      request shows "Decided against earlier" with every matching decline but its own cancel. Tests:
+      `w7316Declines.test.ts`.
 - **If the blocker fails, it is flagged.** What it waited on stalled, or did not clear in its time: the request stalls
   (`stalled.kind` `blocked`) with the reason, for its people to close or reopen. What it waited on was declined or
   cancelled without delivering: a person must decide now, so it becomes a question to its requester (Waiting on input).

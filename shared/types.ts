@@ -2688,6 +2688,13 @@ export interface WorkItem {
   attachments?: AttachmentRef[];
   /** What it may repeat, found when it was filed; strongest first. */
   overlaps: WorkOverlap[];
+  /**
+   * w7316: what people decided against that its title matched when it was filed (server/declines.ts declineLine), each a
+   * line with the person's words and the date; shown to the dispatcher with it and to its workers in read_work. A filing
+   * that matched its own person's decline was filed only with override_decline (their words, in `declineOverride`).
+   */
+  declined?: string[];
+  declineOverride?: string;
   /** The latest outcome: a worker's last word, or the note it was closed with. */
   outcome?: string;
   /**
