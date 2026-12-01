@@ -18,7 +18,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import type { Proc, UnityPlatform } from './unity.ts';
 import { heldNotStarted, unitySlotsLine } from '../shared/fleet.ts';
-import { benchLockPath, benchQueueDir, benchTicketFor, heldTicket, HELD_WAIT_CAP_MS, RpcBenchTicket, type BenchMode, type TicketLike } from './benchQueue.ts';
+import { benchLockPath, benchQueueDir, benchTicketFor, heldTicket, sessionTempOf, HELD_WAIT_CAP_MS, RpcBenchTicket, type BenchMode, type TicketLike } from './benchQueue.ts';
 import { asWorkPriority, priorityRank, raiseOne, type PairRaise, type UnitySlotsReport, type WorkPriority } from '../shared/types.ts';
 import { benchLockDir, foreignTimedHold } from './benchLock.ts';
 import { editorBenchSession } from './benchRaise.ts';
@@ -1687,12 +1687,12 @@ export async function main(argv: string[], env: NodeJS.ProcessEnv = process.env)
     if (!o.rest.length) throw new Error('run needs a command after --');
     return startDetached(argv, o, dir, env, d.say);
   }
-  if (cmd === 'wait') return waitJob(dir, o.rest[0], d.sleep);
+  if (cmd === 'wait') return waitJob(dir, o.rest[0], d.sleep, env);
   if (cmd === 'run') {
     if (!o.rest.length) throw new Error('run needs a command after --');
     // w4740: a detached run (run --detach) says how it ended in its job's exit file, which `unity-slot wait` reads.
     const ended = (code: number) => {
-      if (job) writeAtomic(jobExitFile(dir, job), JSON.stringify({ code, ended: new Date().toISOString() }));
+      if (job) writeAtomic(jobExitFile(dir, job, env), JSON.stringify({ code, ended: new Date().toISOString() }));
       return code;
     };
     let h: Held | undefined;
@@ -1926,9 +1926,19 @@ export async function main(argv: string[], env: NodeJS.ProcessEnv = process.env)
 
 /** A detached run's job id (w4740). */
 export const JOB_ID = /^[0-9a-z]{6,12}-j-[0-9a-f]{6}$/;
-const jobsDir = (dir: string) => path.join(dir, 'jobs');
-export const jobFile = (dir: string, id: string) => path.join(jobsDir(dir), `job-${id}.json`);
-export const jobExitFile = (dir: string, id: string) => path.join(jobsDir(dir), `job-${id}.exit.json`);
+/**
+ * Where a detached run's job files are written (w5616, the per-slot write fence): the caller's own session temp,
+ * `<TMPDIR>/unity-slot-jobs`, when its TMPDIR is a `ffa-<id>` folder (a session keeps its TMPDIR when it moves to another
+ * sandbox, so the session temp and not a sandbox subfolder); else `<slots>/jobs`, the one folder every slot wrote.
+ */
+const jobsDir = (dir: string, env: NodeJS.ProcessEnv = process.env) => {
+  const own = sessionTempOf(env);
+  return own ? path.join(own, 'unity-slot-jobs') : legacyJobsDir(dir);
+};
+/** The folder a job started before w5616 is in. */
+const legacyJobsDir = (dir: string) => path.join(dir, 'jobs');
+export const jobFile = (dir: string, id: string, env: NodeJS.ProcessEnv = process.env) => path.join(jobsDir(dir, env), `job-${id}.json`);
+export const jobExitFile = (dir: string, id: string, env: NodeJS.ProcessEnv = process.env) => path.join(jobsDir(dir, env), `job-${id}.exit.json`);
 
 interface JobFile {
   id: string;
@@ -1950,7 +1960,7 @@ interface JobFile {
 function startDetached(argv: string[], o: CliOpts, dir: string, env: NodeJS.ProcessEnv, say: (l: string) => void): number {
   const id = `${Date.now().toString(36)}-j-${randomBytes(3).toString('hex')}`;
   const log = o.log ?? path.join(env.TMPDIR || env.TEMP || os.tmpdir(), `unity-slot-${id}.log`);
-  fs.mkdirSync(jobsDir(dir), { recursive: true });
+  fs.mkdirSync(jobsDir(dir, env), { recursive: true });
   fs.mkdirSync(path.dirname(log), { recursive: true });
   // The same arguments without --detach (only before the command's --: the command's own are its own).
   const sep = argv.indexOf('--');
@@ -1971,7 +1981,7 @@ function startDetached(argv: string[], o: CliOpts, dir: string, env: NodeJS.Proc
   }
   if (!pid) throw new Error('run --detach: the job did not start');
   const f: JobFile = { id, pid, label: labelOf(o), log, ...(env.FF_SESSION_ID ? { session: env.FF_SESSION_ID } : {}), started: new Date().toISOString() };
-  writeAtomic(jobFile(dir, id), JSON.stringify(f));
+  writeAtomic(jobFile(dir, id, env), JSON.stringify(f));
   process.stdout.write(`${id}\n`);
   say(`started as job ${id} (pid ${pid}), apart from this call: it waits for its slot and runs on its own, output in ${log}. Wait for it with \`unity-slot wait ${id}\` (a background task; run it again if that is cut off).`);
   return 0;
@@ -1981,10 +1991,13 @@ function startDetached(argv: string[], o: CliOpts, dir: string, env: NodeJS.Proc
 const WAIT_TAIL_BYTES = 16 * 1024;
 
 /** w4740: follow a detached run's log and return its command's exit code (1 when its job ended without one). */
-async function waitJob(dir: string, id: string | undefined, sleep: (ms: number) => Promise<void>): Promise<number> {
+async function waitJob(dir: string, id: string | undefined, sleep: (ms: number) => Promise<void>, env: NodeJS.ProcessEnv = process.env): Promise<number> {
   if (!id || !JOB_ID.test(id)) throw new Error('wait needs the job id run --detach printed');
-  const f = readJson<JobFile>(jobFile(dir, id));
-  if (!f) throw new Error(`no detached run ${id} here (${jobsDir(dir)})`);
+  // w5616: the session's own folder first, then <slots>/jobs (a job started before the update, or by a caller with no session temp).
+  const folders = [...new Set([jobsDir(dir, env), legacyJobsDir(dir)])];
+  const at = folders.find((d) => readJson<JobFile>(path.join(d, `job-${id}.json`)));
+  const f = at ? readJson<JobFile>(path.join(at, `job-${id}.json`)) : undefined;
+  if (!at || !f) throw new Error(`no detached run ${id} here (looked in ${folders.join(' and ')})`);
   let pos = 0;
   try {
     const size = fs.statSync(f.log).size;
@@ -2009,7 +2022,7 @@ async function waitJob(dir: string, id: string | undefined, sleep: (ms: number) 
   };
   for (let gone = 0; ; ) {
     follow();
-    const exit = readJson<{ code: number }>(jobExitFile(dir, id));
+    const exit = readJson<{ code: number }>(path.join(at, `job-${id}.exit.json`));
     if (exit) {
       follow();
       process.stderr.write(`[unity-slot] job ${id} (${f.label}) ended: exit ${exit.code}\n`);

@@ -158,8 +158,10 @@ it is (below). Tests: `server/unitySlots.test.ts` (`callerGone`, a real wrapper 
 build queued 1 h 50 min and its task was killed 10 min into the build (r290). `run --detach` starts the same `run` as a
 process of its own (`detached`: its own session and process group, so a kill of the task's group misses it, and no caller
 watch), its output appended to `--log` (default `$TMPDIR/unity-slot-<id>.log`), and returns at once with the job id.
-The job writes `jobs/job-<id>.json` (pid, label, log, session) and, when it ends, `jobs/job-<id>.exit.json` (the
-command's exit code) in the slot mailbox. `unity-slot wait <id>` shows the end of the log, follows it, and exits with
+The job writes `job-<id>.json` (pid, label, log, session) and, when it ends, `job-<id>.exit.json` (the command's exit
+code) in `<TMPDIR>/unity-slot-jobs` when `TMPDIR` is the agent's own `ffa-<session>` temp folder (w5616: a folder its slot
+owns), else in `jobs/` of the slot mailbox. `unity-slot wait <id>` looks in the session's folder first, then in `jobs/`
+(a job started before the update). It shows the end of the log, follows it, and exits with
 that code (1 when the job is gone without one); it is run again, in a new background task, if its own was cut off.
 The job keeps the worker's environment (`FF_SESSION_ID`), so `ff-leftovers end` and the session sweep end it like any
 process of the worker's; a bench ticket it holds still wants the worker busy (a background `wait`, or a turn: w3715).
@@ -259,8 +261,8 @@ session and priority it wrote. Now:
   from the token, never from the body; a call naming another session's request or ticket is refused (403).
 - **Slots**: `slots/status`, `slots/request`, `slots/touch`, `slots/look`, `slots/release` (`slotRpcHandlers` in
   `machine/unitySlots.ts`). The arbiter reads requests only from `<app_dir>/slot-queue`, where no worker writes (the
-  fences' `LOCKED_CHILDREN`). `<root>/unity-slots` stays the workers' mailbox for `unity-slot run --detach` jobs, the
-  process broker, shell groups and the shims, and is never read as requests: a `req-*.json` dropped there is nothing. An
+  fences' `LOCKED_CHILDREN`). `<root>/unity-slots` stays the workers' mailbox for the process broker, shell groups, the shims and the job files of a `unity-slot run --detach`
+  with no session temp folder, and is never read as requests: a `req-*.json` dropped there is nothing. An
   old `unity-slot` (a branch from before) sees no fresh `arbiter.json` there and runs ungated; the process count still
   holds it to the limit.
 - **Bench**: the queue is `<root>/daemon/bench.lock` and `<root>/daemon/bench.queue` (`benchLockDir`), with

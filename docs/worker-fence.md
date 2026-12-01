@@ -1276,7 +1276,7 @@ daemon started 13 more times after that and every start logged warn): 342 lines,
 | `repo/config` | 14 | git in a worktree sandbox (biscuit's are worktrees of the clone: `git rev-parse --git-common-dir` is `<root>/repo`) | slot repos and `store_lock on` first; until then `repo` stays in the set |
 | `player-cache/` | 20 | player builds and their pins | the player slot pool's own route |
 | `test-history/`, `nightly-history/` | 19 | test and nightly runs | the daemon writes them, or a per-slot folder |
-| `tmp/bench.queue`, `unity-slots/jobs`, `tmp/lic-check.log` | 7 | the bench queue, `unity-slot run`, the licence check | the daemon's rpc (`bench/*`, `runs/*`) |
+| `tmp/bench.queue`, `unity-slots/jobs`, `tmp/lic-check.log` | 7 | the bench queue, `unity-slot run`, the licence check | the daemon's rpc (`bench/*`, `runs/*`); `unity-slots/jobs`: done, a detached run's job files are in its session's own temp folder (below) |
 
 The watch sees two levels, so a worktree's writes deeper in `repo` (objects, refs, `worktrees/<slot>`) are not
 counted. Atomic temps (`<name>.tmp.<random>`) used up `claude/`'s 20 names an hour four times that day. Since
@@ -1289,10 +1289,23 @@ m5's warn day, 2026-11-29 00:07:58 to 18:00:22 UTC (macOS; read by w5616's secon
 | `tmp/zshXXXXXX` | 258, plus 8 of the 20-names cap | zsh here-documents of every worker (`TMPPREFIX=<root>/tmp/zsh` from the macOS fence's env) | done: each agent's own temp folder (below) |
 | `claude/` top and `sessions`, `shell-snapshots`, `plugins`, `backups`, `session-env` | 212 | every Claude Code session | a Claude home per slot (`slotClaudeHome`, below) |
 | `tmp/claude-code` | 20 | Claude Code's temp and messaging socket (`CLAUDE_CODE_TMPDIR` from the macOS fence's env) | done: each agent's own temp folder (below) |
-| `unity-slots/shell-groups` | 20 | each worker's shell (`machine/shellGroups.ts`) | the daemon's rpc, or a per-slot folder |
+| `unity-slots/shell-groups` | 20 | each worker's shell (`machine/shellGroups.ts`) | done: each slot's own subfolder `shell-groups/<sandbox>` (below) |
 | `repo/config`, `FETCH_HEAD`, `objects` | 24 | git in a worktree sandbox | slot repos and `store_lock on` |
 | `test-history/` | 14 | the game repo's test recorder | the daemon writes it, or a per-slot folder |
 | `ffu-sandboxes`, `cache/cargo`, `tmp/bench-status`, `home/.unity-mcp` | 9 | ffu-slot, cargo, the bench queue client, the editor's HOME | `tmp/bench-status`: done, a worker's ticket keeps it in its own temp folder (`benchStatusDir`); the rest each its own route |
+
+**Unity slots mailbox** (w5616). Two folders in `<root>/unity-slots` were written by every slot, and each now has a route that
+is a folder of the writer's own. `unity-slot run --detach` writes `job-<id>.json` and `job-<id>.exit.json` to
+`<TMPDIR>/unity-slot-jobs` when its `TMPDIR` is the agent's own `ffa-<session>` temp folder (`sessionTempOf`,
+`machine/benchQueue.ts`), else to `<root>/unity-slots/jobs` as before. It is the session's temp and not a sandbox folder
+because a session can move to another sandbox and keeps its `TMPDIR`. `unity-slot wait` looks in the session's folder first,
+then in `unity-slots/jobs` (a job started before the update). On macOS a worker's zsh appends to
+`unity-slots/shell-groups/<sandbox>/<session>.tsv` when the daemon has made that folder (`shellGroupsSlotDir`,
+`machine/shellGroups.ts`; `FF_SANDBOX_ID` is checked as `procsMailbox` checks it), else to the top folder as before. The daemon
+makes the folder when it starts a sandbox agent, and `readShellGroups` reads the top folder and every sandbox folder, so one
+session's shells in several folders (it moved) are all found. `slotWriteSet` takes the mailbox as `slotsDir` and then holds
+`procs/<sandbox>` and `shell-groups/<sandbox>` (nothing calls it with that yet: the enforcing fence is a later change). This
+needs a daemon update; a worker of an older daemon keeps writing the top folders.
 
 **Bench timing log** (w5616). `tmp/bench.queue` was the other shared folder a worker wrote: the timing audit log
 `timing.jsonl` (`logTiming` in `server/timingGuard.ts`, and the game repo's `scripts/bench/timing_gate.py`). A line now goes to
