@@ -24,7 +24,7 @@ import { TRIM_DEFAULTS, projectOpen, trimLibraryCaches, type TrimPolicy, type Tr
 import { checkArray, readJsonDurable, writeJsonDurable } from '../server/durable.ts';
 import { armScriptReimport } from './scriptReimport.ts';
 import { daemonGit } from './storeLock.ts';
-import { StoreFetcher } from './storeFetch.ts';
+import { guardStoreOrigin, StoreFetcher } from './storeFetch.ts';
 import { borrowsFrom, convertToSlotRepo, finishConversion, guardStorePrune, isSlotRepo, isWorktree, keepSlotBranches, makeSlotRepo, storeGitDir, takeStoreBranch } from './slotRepo.ts';
 import { isLowFence, MacUnity, MacUnityWatch, realDeps, type EditorFence, type Proc, type UnityDeps, type UnityLocation } from './unity.ts';
 import { GitPackages, type GitPackagesMode } from './gitPackages.ts';
@@ -864,6 +864,9 @@ export class SandboxPool {
       step('waiting for the main clone');
       await withBaseRepoLock(async () => {
         step('fetching origin');
+        // w7773: the main clone's origin must be a GitHub repository before the daemon fetches it (w6099, machine/storeFetch.ts).
+        const refused = await guardStoreOrigin(this.d.git, `sandbox ${r.id}'s fetch of origin in the main clone`, signal);
+        if (refused) throw new Error(`${refused}; the sandbox was not made`);
         await must(['fetch', '--prune', 'origin'], 15 * 60_000);
         // git-lfs writes lfs.repositoryformatversion into the clone's shared .git/config the first time it runs there (the
         // checkout's smudge and the dedup below, both outside this lock). A worktree add of another sandbox reading that
