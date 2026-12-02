@@ -582,10 +582,10 @@ export class BlockerWatch {
       console.warn(`blocker watch: ${w.id}: merge on green of ${g.ref} failed: ${said}`);
       return this.d.orchestrators.unblock(w.id, `${why}; FF Factory tried to merge it: ${said}. ${this.afterRefusal(w, g as WorkBlocker, said)}`);
     }
-    // Merged: the PR's state is read fresh next time.
+    // Merged: its state is read back from GitHub (noteMerged, w7730) and other gates on it judged on that.
     this.mergeTries.delete(`${w.id} ${g.ref}`);
-    await this.noteMerged(g.ref!, this.d.githubPerson?.(w));
     this.d.orchestrators.mergedOnGreen(w.id, why);
+    await this.noteMerged(g.ref!, this.d.githubPerson?.(w));
   }
 
   /**
@@ -657,8 +657,8 @@ export class BlockerWatch {
         continue;
       }
       this.mergeTries.delete(`${w.id} ${g.ref}`);
-      await this.noteMerged(g.ref!, this.d.githubPerson?.(w));
       this.d.orchestrators.mergedOnGreen!(w.id, x.v.why, g);
+      await this.noteMerged(g.ref!, this.d.githubPerson?.(w));
     }
     if (rest.length) this.d.orchestrators.gatesCleared(w.id, rest.map((x) => x.g), rest.map((x) => x.v.why).join('; '));
   }
@@ -921,6 +921,8 @@ export class BlockerWatch {
     this.prSeen.delete(ref.toLowerCase());
     const state = await this.prOf(ref, person);
     if (state?.state === 'merged') this.mergedThisLook.set(ref.toLowerCase(), state);
+    // Not merged yet: the next look reads it fresh, as before w7730, not from this read's cache.
+    else this.prSeen.delete(ref.toLowerCase());
   }
 
   /**

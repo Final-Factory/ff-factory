@@ -97,14 +97,14 @@ test('w7730: a gate set on a PR that had already merged clears at the next look,
 });
 
 /** w1 in the merge-on-green arm, Blocked on green CI on PR with its report left; `merged` says what GitHub reads after the merge. */
-async function pilotMerging(t: Parameters<typeof setupOnMachine>[0], ids: string[], mergedAfter: boolean) {
+async function pilotMerging(t: Parameters<typeof setupOnMachine>[0], ids: string[], mergedAfter: () => boolean) {
   const env = await setupOnMachine(t);
   const { store, agents, o } = env;
   agentsRoom(agents, ['pc']);
   putRequests(store, [...ids.map((id) => ({ id })), { id: 'w1' }]);
   mergeOnGreenArm(o, (id) => id === 'w1');
   const merges: string[] = [];
-  const pr = async (ref: string): Promise<PrState> => (mergedAfter && merges.includes(ref) ? { state: 'merged', text: `${ref} merged` } : { state: 'open', text: `PR ${ref} is open` });
+  const pr = async (ref: string): Promise<PrState> => (mergedAfter() && merges.includes(ref) ? { state: 'merged', text: `${ref} merged` } : { state: 'open', text: `PR ${ref} is open` });
   const own = ownPrs(HEAD);
   env.agents.prHealth = own;
   const watch = new BlockerWatch({ store, orchestrators: o, prHealth: own, pr, ci: async () => ({ done: true, green: true, text: `CI on ${PR} finished: all 1 checks passed or skipped` }), merge: async (ref) => void merges.push(ref) });
@@ -115,7 +115,7 @@ async function pilotMerging(t: Parameters<typeof setupOnMachine>[0], ids: string
 }
 
 test('w7730: a request whose other gate cleared earlier in the look (clearSome) still clears its pr gate on the merge in that look', async (t) => {
-  const { store, watch, merges } = await pilotMerging(t, ['w2'], true);
+  const { store, watch, merges } = await pilotMerging(t, ['w2'], () => true);
   const past = Date.now() - 60_000;
   const time = { kind: 'time', until: new Date(past).toISOString(), what: 'a minute ago', by: 'dispatcher', at: new Date(past - 60_000).toISOString() } as WorkBlocker;
   store.putWork({ ...store.work.get('w2')!, status: 'blocked', blocked: time, alsoBlocked: [prGate(Date.now())] });
@@ -125,10 +125,15 @@ test('w7730: a request whose other gate cleared earlier in the look (clearSome) 
   assert.notEqual(w2.status, 'blocked', `both gates cleared in the one look: ${w2.log.slice(-2).join(' | ')}`);
 });
 
-test('w7730: a merge GitHub does not yet read as merged (a merge queue) clears no other gate', async (t) => {
-  const { store, watch, merges } = await pilotMerging(t, ['w2'], false);
+test('w7730: a merge GitHub does not yet read as merged (a merge queue) clears no other gate, and the next look reads it fresh', async (t) => {
+  let landed = false;
+  const { store, watch, merges } = await pilotMerging(t, ['w2'], () => landed);
   store.putWork({ ...store.work.get('w2')!, status: 'blocked', blocked: prGate(Date.now()) });
   await watch.tick();
   assert.deepEqual(merges, [PR]);
   assert.equal(store.work.get('w2')!.status, 'blocked', 'still open on GitHub: it holds');
+  // The queue lands it before the next look, inside the read cache's two minutes: that look reads it fresh and clears w2.
+  landed = true;
+  await watch.tick();
+  assert.notEqual(store.work.get('w2')!.status, 'blocked', 'the read back that said open was not kept in the cache');
 });
