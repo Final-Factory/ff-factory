@@ -312,10 +312,17 @@ function blocker(d: LongRunsDeps, platform: NodeJS.Platform): { node?: string; h
   return { node, helper };
 }
 
-/** The keeper, started by the daemon detached (no process of a worker's host), its stdin kept for "go". */
-function startKeeperReal(node: string, plan: LongRunPlan): Promise<Keeper> {
+/** The keeper's node arguments: its script naming the plan's long-runs folder (what Stop-FFDaemon reads to know the keeper
+ * is this install's, w7724), then the run. Exported so a test holds the real start to the tag (review w7784). */
+export function keeperArgs(plan: LongRunPlan): string[] {
+  return ['-e', keeperScript(plan.runsDir), plan.exe, plan.cwd, JSON.stringify(plan.argv), String(plan.limitS)];
+}
+
+/** The keeper, started by the daemon detached (no process of a worker's host), its stdin kept for "go". `spawnFn` is for a
+ * test that holds what the daemon really starts (review w7784). */
+export function startKeeperReal(node: string, plan: LongRunPlan, spawnFn: typeof spawn = spawn): Promise<Keeper> {
   return new Promise((resolve, reject) => {
-    const c = spawn(node, ['-e', keeperScript(plan.runsDir), plan.exe, plan.cwd, JSON.stringify(plan.argv), String(plan.limitS)], { cwd: plan.cwd, env: plan.keeperEnv, detached: true, stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true });
+    const c = spawnFn(node, keeperArgs(plan), { cwd: plan.cwd, env: plan.keeperEnv, detached: true, stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true });
     c.once('error', reject);
     c.stdin!.on('error', () => undefined);
     const exited: ((code: number | null) => void)[] = [];

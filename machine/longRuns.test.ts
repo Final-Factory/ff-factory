@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { DROPPED_ENV, KEEPER_MARK, KEEPER_RUNS_TAG, KEEPER_SCRIPT, adoptSurvivors, keeperScript, MAX_RUN_S, RUN_ENV, SANCTIONED, liveRuns, longRunsRpcHandlers, longRunsSetting, planOf, readEnvFile, runEnv, type LongRunsDeps, type LongRunPlan } from './longRuns.ts';
+import { DROPPED_ENV, KEEPER_MARK, KEEPER_RUNS_TAG, KEEPER_SCRIPT, adoptSurvivors, keeperArgs, keeperScript, startKeeperReal, MAX_RUN_S, RUN_ENV, SANCTIONED, liveRuns, longRunsRpcHandlers, longRunsSetting, planOf, readEnvFile, runEnv, type LongRunsDeps, type LongRunPlan } from './longRuns.ts';
 import { RpcRefused } from './daemonRpc.ts';
 import { tmpDir } from '../server/testTmp.ts';
 
@@ -170,6 +170,32 @@ test('planOf: only sanctioned names, a sandbox worker, nightly only for a nightl
   assert.equal(p.limitS, MAX_RUN_S);
   // The keeper starts with the daemon's basics only: nothing the worker chose (NODE_OPTIONS), nothing of the daemon's own.
   assert.deepEqual(p.keeperEnv, { SystemRoot: 'C:/Windows', PATH: 'C:/Windows' });
+  // The keeper names this daemon's long-runs folder, so a stop knows it as this install's (w7724, review w7784): without it
+  // enforce would end none of this install's unlisted keepers.
+  assert.equal(p.runsDir, w.d.dir);
+  const args = keeperArgs(p);
+  assert.equal(args[0], '-e');
+  assert.ok(args[1].startsWith(`/*${KEEPER_MARK}*//*${KEEPER_RUNS_TAG}${w.d.dir}*/`), args[1].slice(0, 200));
+  assert.deepEqual(args.slice(2), [p.exe, p.cwd, JSON.stringify(p.argv), String(MAX_RUN_S)]);
+});
+
+test('the daemon\'s real keeper start passes keeperArgs, so the keeper it starts names its long-runs folder (w7724, review w7784)', async () => {
+  const runsDir = path.join(os.tmpdir(), 'ff daemon', 'long-runs');
+  const plan: LongRunPlan = { name: 'nightly', exe: 'bash.exe', argv: ['night.sh'], cwd: os.tmpdir(), env: {}, keeperEnv: Object.fromEntries(Object.entries(process.env).filter((e): e is [string, string] => e[1] !== undefined)), limitS: MAX_RUN_S, runsDir };
+  let seen: { cmd: string; args: readonly string[] } | undefined;
+  // Record what startKeeperReal spawns, then start a stand-in that idles instead of the keeper itself.
+  const fake = ((cmd: string, args: readonly string[], opts: Parameters<typeof spawn>[2]) => {
+    seen = { cmd, args };
+    return spawn(process.execPath, ['-e', 'setTimeout(() => {}, 20000)'], opts);
+  }) as unknown as typeof spawn;
+  const k = await startKeeperReal('node-here', plan, fake);
+  try {
+    assert.equal(seen?.cmd, 'node-here');
+    assert.deepEqual(seen?.args, keeperArgs(plan));
+    assert.ok(seen!.args[1].startsWith(`/*${KEEPER_MARK}*//*${KEEPER_RUNS_TAG}${runsDir}*/`), seen!.args[1].slice(0, 200));
+  } finally {
+    process.kill(k.pid);
+  }
 });
 
 test('planOf nightly: the script must be a file of the sandbox itself (no link out)', async (t) => {
