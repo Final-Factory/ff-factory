@@ -122,7 +122,7 @@ Windows, macOS and Linux; `server/w7007MachineUpdateSwitches.test.ts` fails when
 lacks, or stops passing one on to worker.ts. `machine_config enforce` goes only over the daemon link: only the link's
 update job puts daemon.json back if the new daemon does not come back (machine-config.md, "The recovery"), so with the
 daemon not connected the portal refuses it and runs nothing; `warn` goes by either route. `machine_config_writers`
-(w7076) goes the same way: `enforce` only over the link, `warn` (the way back) by either. `ops_worker` refuses a parameter it does not know, naming it ("Unrecognized key"), and runs nothing (w7007:
+(w7076) goes the same way: `enforce` only over the link, `warn` (the way back) by either. `machine_standard` (w7745, `warn` or `heal`) goes by either route: `warn` stops the machine standard's heal on this machine, `heal` turns it on again. `ops_worker` refuses a parameter it does not know, naming it ("Unrecognized key"), and runs nothing (w7007:
 `machine_config` sent to a portal that did not have it yet was dropped, and the update said "with no setting changed").
 
 **Over the daemon's link first** (w1596, lothsahn: "Yes, move updates and restarts onto the daemon link; drop the SSH

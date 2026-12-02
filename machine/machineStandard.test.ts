@@ -110,7 +110,7 @@ test('storeLock and runnerPlace wait for slot repos; warn and a test install hea
   assert.deepEqual(h.waiting, ['storeLock (2 worktrees of the main clone left)', 'runnerPlace (2 worktrees of the main clone left)']);
   assert.match(healLines(h, false).join('\n'), /waits for slot repos/);
   const off = healToStandard('linux', { sharedLock: 'off' }, { heal: false, worktrees: 0 });
-  assert.deepEqual(off, { daemon: { sharedLock: 'off' }, raised: [], waiting: [] });
+  assert.deepEqual(off, { daemon: { sharedLock: 'off' }, raised: [], waiting: [], kept: [] });
   assert.equal(machineStandardMode(undefined), 'heal');
   assert.equal(machineStandardMode('warn'), 'warn');
   assert.equal(machineStandardFlag('warn'), 'warn');

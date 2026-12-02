@@ -23,6 +23,8 @@
 # machine config file's chosen keys, on an update and on a fresh install, only with --worker-fence on;
 # --machine-config-writers warn|enforce (w7076) sets daemon.json's machineConfigWriters: enforce, under --machine-config
 # enforce, repairs the file's permissions first and holds the file if others can still write it; warn is the way back;
+# --machine-standard warn|heal (w7745) sets machineStandard in daemon.json and the machine config file: warn stops the machine
+# standard's heal on this machine (the way back), heal turns it on again;
 # --transcript-lock on|off (Linux, w5702) lets each locked worker write only its own conversation's transcript;
 # --store-lock off|warn|on (w5614) makes the main clone read-only to fenced workers once every sandbox is a slot repo;
 # --update-lock warn|enforce (w7121) sets the update lock's mode: enforce refuses an update while another live updater holds the daemon's lock; takes effect from the next update;
@@ -96,6 +98,7 @@ while [ $# -gt 0 ]; do
     --read-log) case "${2:-}" in off|warn) READLOG=$2 ;; *) echo "--read-log is off or warn, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --editor-git-packages) case "${2:-}" in off|warn|on) EDGITPKG=$2 ;; *) echo "--editor-git-packages is off, warn or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --machine-config) case "${2:-}" in warn|enforce) MCONFIG=$2 ;; *) echo "--machine-config is warn or enforce, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
+    --machine-standard) case "${2:-}" in warn|heal) MSTANDARD=$2 ;; *) echo "--machine-standard is warn or heal, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --machine-config-writers) case "${2:-}" in warn|enforce) MCWRITERS=$2 ;; *) echo "--machine-config-writers is warn or enforce, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --machine-config-file) [ -n "${2:-}" ] || { echo "--machine-config-file needs a path" >&2; exit 2; }; MCFILE=$2; shift 2 ;;
     --slot-fence) case "${2:-}" in off|warn|on) SLOTFENCE=$2 ;; *) echo "--slot-fence is off, warn or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
@@ -266,6 +269,7 @@ if [ "$UPDATE" = 1 ]; then
   [ -z "${FFULEASE:-}" ] || UARGS+=(--ffu-slot-lease "$FFULEASE")
   [ -z "${MCONFIG:-}" ] || UARGS+=(--machine-config "$MCONFIG")
   [ -z "${MCWRITERS:-}" ] || UARGS+=(--machine-config-writers "$MCWRITERS")
+  [ -z "${MSTANDARD:-}" ] || UARGS+=(--machine-standard "$MSTANDARD")
   [ -z "${HELPERHEAL:-}" ] || UARGS+=(--helper-heal "$HELPERHEAL")
   [ -z "${READLOG:-}" ] || UARGS+=(--read-log "$READLOG")
   [ -z "${ETMP:-}" ] || UARGS+=(--editor-tmpdir "$ETMP")
@@ -285,6 +289,7 @@ if [ -n "$SERVICE" ]; then SVC=(--service "$SERVICE"); elif [ -z "$INSTANCE" ]; 
 [ -z "${WFENCE:-}" ] || SVC+=(--worker-fence "$WFENCE")
 [ -z "${MCONFIG:-}" ] || SVC+=(--machine-config "$MCONFIG")
 [ -z "${MCWRITERS:-}" ] || SVC+=(--machine-config-writers "$MCWRITERS")
+[ -z "${MSTANDARD:-}" ] || SVC+=(--machine-standard "$MSTANDARD")
 [ -z "${MCFILE:-}" ] || SVC+=(--machine-config-file "$MCFILE")
 printf '%s\n' "$CRED" | "$NODE" "${FLAGS[@]}" "$SOURCE/scripts/worker/worker.ts" install --root "$ROOT" --portal-url "$PORTAL" \
   --max-sandboxes "$MAXSB" --max-agents-per-sandbox "$MAXAG" --max-unity "$MAXU" --slots "$SLOTS" ${SVC[@]+"${SVC[@]}"} --repo-url "$REPO" --credential-stdin $EXTRA

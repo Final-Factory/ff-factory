@@ -254,6 +254,16 @@ test('w7076: machine_config_writers goes by the daemon link and by ssh as the in
   assert.ok(/\[ValidateSet\('warn', 'enforce'\)\]\[string\]\$MachineConfigWriters,/.test(ps1));
   assert.ok(ps1.includes("if ($MachineConfigWriters) { $argv += @('--machine-config-writers', $MachineConfigWriters) }"));
   assert.ok(/--machine-config-writers\) case "\$\{2:-\}" in warn\|enforce\)/.test(sh));
+  // w7745: machine_standard mirrors it, warn or heal, either route.
+  for (const v of ['warn', 'heal'] as const) {
+    assert.deepEqual(machineUpdateLinkFlags({ machineStandard: v }), { machineStandard: v });
+    assert.equal((updateFlagsOf('src', { machineStandard: v }) as Record<string, unknown>).machineStandard, v);
+    assert.deepEqual(machineUpdateSshFlags('win32', { machineStandard: v }), [`-MachineStandard ${v}`]);
+    assert.deepEqual(machineUpdateSshFlags('linux', { machineStandard: v }), [`--machine-standard ${v}`]);
+  }
+  assert.ok(/\[ValidateSet\('warn', 'heal'\)\]\[string\]\$MachineStandard,/.test(ps1));
+  assert.ok(ps1.includes("if ($MachineStandard) { $argv += @('--machine-standard', $MachineStandard) }"));
+  assert.ok(/--machine-standard\) case "\$\{2:-\}" in warn\|heal\)/.test(sh));
   const store = new Store(tmpDir('ffsb-w7076-'));
   const asked: unknown[] = [];
   const mk = (link: boolean) =>
@@ -273,9 +283,13 @@ test('w7076: machine_config_writers goes by the daemon link and by ssh as the in
   const ssh = mk(false);
   for (const m of ['win', 'lin']) assert.throws(() => ssh.machineInstall(ben, { machine: m, workId: 'w7076', machineConfigWriters: 'enforce' }), /machine_config_writers enforce: only over .*daemon link.*nothing was run/, m);
   assert.throws(() => ssh.machineInstall(ben, { machine: 'lin', workId: 'w7076', machineConfigWriters: 'on' as 'warn' }), /machine_config_writers: warn or enforce/);
+  assert.throws(() => ssh.machineInstall(ben, { machine: 'lin', workId: 'w7745', machineStandard: 'on' as 'warn' }), /machine_standard: warn or heal/);
   ssh.close();
   const viaLink = mk(true);
   for (const m of ['win', 'lin']) assert.match(viaLink.machineInstall(ben, { machine: m, workId: 'w7076', machineConfigWriters: 'warn' }), /machineConfigWriters warn/, m);
   assert.deepEqual(asked, [{ machineConfigWriters: 'warn' }, { machineConfigWriters: 'warn' }]);
+  asked.length = 0;
+  for (const m of ['win', 'lin']) assert.match(viaLink.machineInstall(ben, { machine: m, workId: 'w7745', machineStandard: 'warn' }), /machineStandard warn/, m);
+  assert.deepEqual(asked, [{ machineStandard: 'warn' }, { machineStandard: 'warn' }]);
   viaLink.close();
 });

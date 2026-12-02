@@ -51,6 +51,8 @@ export const DAEMON_CHOICE_KEYS = [
   'unityPath',
   'unityMcpServer',
   'unitySlotsDir',
+  // w7745 (w7780 review F1): the switches an explicit flag holds below the machine standard, kept by the file too.
+  'machineStandardKeep',
 ] as const;
 
 /**

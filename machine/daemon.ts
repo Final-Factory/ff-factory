@@ -524,6 +524,8 @@ export interface DaemonConfig {
   machineConfigWriters?: 'warn' | 'enforce';
   /** w7745: "heal" (unset) has every install and update raise this machine to the switches lothsahn approved (shared/machineStandard.ts HEAL); "warn" only reports. */
   machineStandard?: 'warn' | 'heal';
+  /** w7745 (w7780 review F1): switches an explicit flag lowered below the standard; the heal leaves them (shared/machineStandard.ts healKeep). */
+  machineStandardKeep?: string[];
   /**
    * w6378: a trim, release or delete of a sandbox where a run of its worker still lives (a night, a unity-slot run, a
    * batchmode Unity): "warn" (default) logs a WARNING and goes ahead; "off" looks at nothing (machine/liveRunGuard.ts).

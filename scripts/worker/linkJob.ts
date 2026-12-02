@@ -295,6 +295,7 @@ export function updateFlagsOf(source: string, f: LinkUpdateFlags): UpdateFlags {
     ...(f.helperHeal === 'off' || f.helperHeal === 'warn' || f.helperHeal === 'on' ? { helperHeal: f.helperHeal } : {}),
     ...(f.machineConfig === 'warn' || f.machineConfig === 'enforce' ? { machineConfig: f.machineConfig } : {}),
     ...(f.machineConfigWriters === 'warn' || f.machineConfigWriters === 'enforce' ? { machineConfigWriters: f.machineConfigWriters } : {}),
+    ...(f.machineStandard === 'warn' || f.machineStandard === 'heal' ? { machineStandard: f.machineStandard } : {}),
     ...(f.updateLock === 'warn' || f.updateLock === 'enforce' ? { updateLock: f.updateLock } : {}),
   };
 }

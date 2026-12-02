@@ -49,7 +49,7 @@ import { ensureAgentGh, ensureAgentUv } from '../../server/agentUvGh.ts';
 import { ensureAgentPython } from '../../server/agentPython.ts';
 import { gitFence, gitFenceEnv, isGit, REFUSED_EXIT, refusedStderr } from '../../server/safeGit.ts';
 import { daemonNodePinLine, featureFlags } from '../../shared/machineBaseline.ts';
-import { HEAL, healToStandard, healTurnsConfigOn, machineStandardMode, standardGaps, standardLine, type HealResult, type MachineStandardMode } from '../../shared/machineStandard.ts';
+import { HEAL, healKeep, healToStandard, healTurnsConfigOn, machineStandardMode, withKeep, standardGaps, standardLine, type HealResult, type MachineStandardMode } from '../../shared/machineStandard.ts';
 import { mainCloneWorktrees } from '../../machine/storeLock.ts';
 import type { MachinePlatform } from '../../shared/types.ts';
 import { pathWithFirst, pinnedLfsDir, pinnedNode, placePinnedTools, toolsOnlyRoot, withoutGonePinned } from './unixTools.ts';
@@ -2812,6 +2812,7 @@ export function healLines(h: HealResult, turnedConfigOn: boolean): string[] {
   const out: string[] = [];
   if (turnedConfigOn) out.push('Machine standard (w7745, heal): turns the machine config to enforce (lothsahn\'s go, 2026-12-02).');
   if (h.raised.length) out.push(`Machine standard (w7745, heal): raised ${h.raised.length} switch(es) to the standard lothsahn approved (2026-12-02):`, ...h.raised.map((x) => `  ${x}`));
+  if (h.kept.length) out.push(`Machine standard (w7745, heal): left below the standard by an earlier flag (machineStandardKeep): ${h.kept.join(', ')}; that switch's own flag at its standard value gives it back to the heal.`);
   if (h.waiting.length) out.push(`Machine standard (w7745, heal): waits for slot repos before it turns on ${h.waiting.join(', ')}; with slot_repos all, idle worktrees become slot repos within minutes, and a later update turns them on.`);
   return out;
 }
@@ -3345,16 +3346,12 @@ async function updateLocked(root: string, f: UpdateFlags, mayHeal: boolean): Pro
   // updates"): the machine standard's heal turns the machine config to enforce (the w7003 turn-on, so daemon.json is kept
   // and the file takes it), and after the converge raises each switch he approved (shared/machineStandard.ts HEAL) where
   // this machine runs a weaker stage. This run's own flags still win; machineStandard warn and a test install heal nothing.
-  const testRoot = isTestInstall(m, config);
-  const healPre = machineStandardMode(f.machineStandard ?? config.machineStandard) === 'heal' && !testRoot;
-  const turnsOn = healTurnsConfigOn(config, { heal: healPre, flag: f.machineConfig });
-  const fc: UpdateFlags = turnsOn ? { ...f, machineConfig: 'enforce' } : f;
-  const mc = await machineConfigBefore(config, fc, m.machineId, { trustedSids: trusted });
+  const ms = await machineStandardBefore(config, f, f, m.machineId, { testInstall: isTestInstall(m, config), platform: process.platform, worktrees: () => mainCloneWorktrees(l.repo).length, before: { trustedSids: trusted } });
+  const mc = ms.mc;
+  const fc: UpdateFlags = { ...f, ...ms.mcFlags };
   for (const line of machineConfigBeforeLines(mc)) say(line);
   if (machineConfigKeepsBefore(mc.converge)) keepDaemonJsonBefore(configFile);
-  const healed = healToStandard(process.platform as MachinePlatform, mc.converge.daemon, { heal: machineStandardMode(f.machineStandard ?? mc.converge.daemon.machineStandard) === 'heal' && !testRoot, worktrees: mainCloneWorktrees(l.repo).length, explicit: healExplicit(f) });
-  mc.converge = { ...mc.converge, daemon: { ...healed.daemon, ...(f.machineStandard ? { machineStandard: f.machineStandard } : {}) } };
-  for (const line of healLines(healed, turnsOn)) say(line);
+  for (const line of ms.lines) say(line);
   if (f.machineStandard) say(`machine standard: ${f.machineStandard}`);
   const o = planUpdate(l.root, m, mc.converge.daemon, token, { ...fc, absoluteWorktrees: rel === 'false', ...(owner ? { owner } : {}) });
   if (f.workerFence) say(workerFenceLine(f.workerFence));
@@ -3826,6 +3823,54 @@ export async function machineConfigBefore(
 }
 
 /**
+ * w7745 (lothsahn: "We need the installer to handle all of this so that we can just install and every machine updates"), for
+ * an update and an install alike: the machine standard's heal turns the machine config to enforce (the w7003 turn-on, so
+ * daemon.json is kept and the file takes it, its portal section refilled from the portal), and after the converge raises
+ * each switch he approved (shared/machineStandard.ts HEAL) where this machine runs a weaker stage.
+ * - This run's own flags win, and a flag that lowers a healed switch is remembered (machineStandardKeep), so the next plain
+ *   update leaves it there (w7780 review F1); a flag back to the standard gives it back to the heal.
+ * - A turn-on the file holds (its owner, its writers, a Low label, the fence off) writes no enforce: daemon.json keeps its
+ *   mode, so the next update turns it on again through the same refill (w7780 review F3).
+ * - machineStandard warn (its flag, kept in daemon.json and the file) and a test install heal nothing.
+ * `mcFlags`: the run's --machine-config and --machine-config-writers as machineConfigBefore takes them; the answer's mcFlags
+ * replace them for planUpdate. `flags`: every switch flag of the run. Exported for tests.
+ */
+export async function machineStandardBefore(
+  config: Record<string, unknown>,
+  mcFlags: { machineConfig?: MachineConfigMode; machineConfigWriters?: MachineConfigMode },
+  given: object,
+  id: string,
+  o: { testInstall: boolean; platform: NodeJS.Platform; worktrees: () => number; before?: Parameters<typeof machineConfigBefore>[3] },
+): Promise<{ mc: Awaited<ReturnType<typeof machineConfigBefore>>; mcFlags: { machineConfig?: MachineConfigMode; machineConfigWriters?: MachineConfigMode }; turnedOn: boolean; lines: string[] }> {
+  const flags = given as Record<string, unknown>;
+  const flag = flags.machineStandard as MachineStandardMode | undefined;
+  const keepBefore = healKeep(config, flags);
+  const healPre = machineStandardMode(flag ?? config.machineStandard) === 'heal' && !o.testInstall;
+  const turnsOn = healTurnsConfigOn(withKeep(config, keepBefore), { heal: healPre, flag: mcFlags.machineConfig });
+  const mc = await machineConfigBefore(config, turnsOn ? { ...mcFlags, machineConfig: 'enforce' } : mcFlags, id, { platform: o.platform, ...(o.before ?? {}) });
+  const lines: string[] = [];
+  let daemon = mc.converge.daemon;
+  let out = mcFlags;
+  const heldOn = turnsOn && !!mc.converge.held;
+  if (heldOn) {
+    // The file is not trusted, so enforce would act on it at the next update with no refill: the mode stays as it was.
+    daemon = { ...daemon };
+    if (config.machineConfig === undefined) delete daemon.machineConfig;
+    else daemon.machineConfig = config.machineConfig;
+    lines.push(`Machine standard (w7745, heal): the machine config stays ${machineConfigMode(daemon.machineConfig)}: the turn-on to enforce is held (${mc.converge.held}); the next update tries again.`);
+  } else if (turnsOn) out = { ...mcFlags, machineConfig: 'enforce' };
+  // Under enforce the file's keep list came in through the converge: this run's flags change it again.
+  const keep = healKeep(daemon, flags);
+  daemon = withKeep(daemon, keep);
+  const heal = machineStandardMode(flag ?? daemon.machineStandard) === 'heal' && !o.testInstall;
+  const healed = healToStandard(o.platform as MachinePlatform, daemon, { heal, worktrees: heal ? o.worktrees() : 0, explicit: healExplicit(flags) });
+  mc.converge = { ...mc.converge, daemon: { ...healed.daemon, ...(flag ? { machineStandard: flag } : {}) } };
+  lines.push(...healLines(healed, turnsOn && !heldOn));
+  if (flag) lines.push(`machine standard: ${flag}`);
+  return { mc, mcFlags: out, turnedOn: turnsOn && !heldOn, lines };
+}
+
+/**
  * w7001, a fresh install or a reinstall (docs/machine-config.md): the settings it writes daemon.json from (a reinstall's
  * carried daemon.json, else none), with this run's --machine-config and --worker-fence, go through the same step and checks
  * an update makes (machineConfigBefore). Enforce, the file acted on: the install writes its chosen keys. The fence comes only
@@ -3835,14 +3880,11 @@ export async function machineConfigBefore(
 export async function installMachineConfig(o: InstallOptions, id: string, x: { platform?: NodeJS.Platform; l: Layout }): Promise<{ file: string; converge: MachineConfigConverge; plain: Record<string, unknown>; plainUnitySlotsDir?: string }> {
   const platform = x.platform ?? process.platform;
   const plain = applyWorkerFence({ ...(o.carry ?? {}), ...(o.machineConfig ? { machineConfig: o.machineConfig } : {}), ...(o.machineConfigWriters ? { machineConfigWriters: o.machineConfigWriters } : {}) }, o.workerFence, platform);
-  // w7745: an install heals as an update does (the update's comment), so a plain install brings a machine to the standard.
-  const healPre = machineStandardMode(o.machineStandard ?? plain.machineStandard) === 'heal' && !o.noCleanup;
-  const turnsOn = healTurnsConfigOn(plain, { heal: healPre, flag: o.machineConfig });
-  const mc = await machineConfigBefore(plain, turnsOn ? { machineConfig: 'enforce' } : {}, id, { platform, trustedSids: await machineConfigTrustedSids(undefined, o.owner, platform), ...(o.machineConfigFile ? { file: o.machineConfigFile } : {}) });
+  // w7745: an install heals as an update does (machineStandardBefore), so a plain install brings a machine to the standard.
+  const ms = await machineStandardBefore(plain, o.machineConfig ? { machineConfig: o.machineConfig } : {}, o, id, { testInstall: !!o.noCleanup, platform, worktrees: () => mainCloneWorktrees(x.l.repo).length, before: { trustedSids: await machineConfigTrustedSids(undefined, o.owner, platform), ...(o.machineConfigFile ? { file: o.machineConfigFile } : {}) } });
+  const mc = ms.mc;
   for (const line of machineConfigBeforeLines(mc)) say(line.replace('the daemon.json before is kept until the update is seen through', 'the daemon.json without them comes back if the daemon does not connect'));
-  const healed = healToStandard(platform as MachinePlatform, mc.converge.daemon, { heal: machineStandardMode(o.machineStandard ?? mc.converge.daemon.machineStandard) === 'heal' && !o.noCleanup, worktrees: mainCloneWorktrees(x.l.repo).length });
-  mc.converge = { ...mc.converge, daemon: { ...healed.daemon, ...(o.machineStandard ? { machineStandard: o.machineStandard } : {}) } };
-  for (const line of healLines(healed, turnsOn)) say(line);
+  for (const line of ms.lines) say(line);
   // daemonJson reads voice from the daemon.json in place when the carry has none (existingVoice): the put-back's voice is
   // the one from before the file, so it is kept here, before the install writes daemon.json.
   const back = 'voice' in plain ? plain : { ...plain, voice: existingVoice(x.l) };

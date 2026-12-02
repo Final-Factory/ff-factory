@@ -270,22 +270,63 @@ export interface HealResult {
   raised: string[];
   /** What waits for slot repos: "storeLock (2 worktrees of the main clone left)". */
   waiting: string[];
+  /** What an explicit flag holds below the standard (machineStandardKeep): "sharedLock \"off\"". */
+  kept: string[];
 }
 
 const said = (v: unknown) => (v === undefined ? 'unset' : JSON.stringify(v));
+
+/** daemon.json's `machineStandardKeep`: the switches an explicit flag lowered, which the heal leaves alone (w7780 review F1). */
+export const KEEP_KEY = 'machineStandardKeep';
+
+/** The keep list a daemon.json holds: HEAL keys and machineConfig only, anything else dropped. */
+export function keptOf(daemon: Record<string, unknown>): string[] {
+  const v = daemon[KEEP_KEY];
+  return Array.isArray(v) ? [...new Set(v.filter((k): k is string => typeof k === 'string' && (k in HEAL || k === 'machineConfig')))].sort() : [];
+}
+
+/**
+ * The keep list after this run's own flags (w7780 review F1: a switch turned off by its own flag stays off). A flag that sets
+ * a healed switch to anything but its standard keeps it there; a flag that sets the standard gives it back to the heal.
+ * `--machine-config warn` keeps the machine config off enforce the same way, `--machine-config enforce` gives it back.
+ */
+export function healKeep(daemon: Record<string, unknown>, flags: Record<string, unknown>): string[] {
+  const keep = new Set(keptOf(daemon));
+  for (const [k, h] of Object.entries(HEAL)) {
+    if (flags[k] === undefined) continue;
+    if (flags[k] === h.to) keep.delete(k);
+    else keep.add(k);
+  }
+  if (flags.machineConfig === 'warn') keep.add('machineConfig');
+  else if (flags.machineConfig === 'enforce') keep.delete('machineConfig');
+  return [...keep].sort();
+}
+
+/** daemon.json with its keep list set (the key dropped when empty). */
+export function withKeep(daemon: Record<string, unknown>, keep: readonly string[]): Record<string, unknown> {
+  const next = { ...daemon };
+  if (keep.length) next[KEEP_KEY] = [...keep];
+  else delete next[KEEP_KEY];
+  return next;
+}
 
 /**
  * The heal an install or update makes to daemon.json (after the machine config's converge, before the run's own flags,
  * which win): each HEAL key on a weaker stage is raised to the standard. `heal` false (machineStandard warn, or a test
  * install) changes nothing. `worktrees`: the main clone's worktrees still there (storeLock's blockers).
- * `explicit`: the keys this run's own flags set, left to them.
+ * `explicit`: the keys this run's own flags set, left to them. A key in daemon.json's keep list (healKeep) is left too.
  */
 export function healToStandard(os: Os, daemon: Record<string, unknown>, o: { heal: boolean; worktrees: number; explicit?: readonly string[] }): HealResult {
-  const out: HealResult = { daemon, raised: [], waiting: [] };
+  const out: HealResult = { daemon, raised: [], waiting: [], kept: [] };
   if (!o.heal) return out;
+  const keep = keptOf(daemon);
   const next = { ...daemon };
   for (const [k, h] of Object.entries(HEAL)) {
     if ((h.os && !h.os.includes(os)) || o.explicit?.includes(k) || !h.from.includes(daemon[k])) continue;
+    if (keep.includes(k)) {
+      out.kept.push(`${k} ${said(daemon[k])}`);
+      continue;
+    }
     if (h.slotRepos && o.worktrees > 0) {
       out.waiting.push(`${k} (${o.worktrees} worktree${o.worktrees === 1 ? '' : 's'} of the main clone left)`);
       continue;
@@ -297,7 +338,7 @@ export function healToStandard(os: Os, daemon: Record<string, unknown>, o: { hea
   return out;
 }
 
-/** Whether the heal turns the machine config to enforce: heal on, the run sets no --machine-config, and it is not on yet. */
+/** Whether the heal turns the machine config to enforce: heal on, the run sets no --machine-config, it is not on yet, and no flag kept it off. */
 export function healTurnsConfigOn(daemon: Record<string, unknown>, o: { heal: boolean; flag?: string }): boolean {
-  return o.heal && o.flag === undefined && daemon.machineConfig !== 'enforce';
+  return o.heal && o.flag === undefined && daemon.machineConfig !== 'enforce' && !keptOf(daemon).includes('machineConfig');
 }

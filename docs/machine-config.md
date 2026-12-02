@@ -497,18 +497,29 @@ So every install and update now heals daemon.json to the standard (`HEAL` in `sh
 | machineConfig | enforce | anything but enforce (unless `--machine-config` is given) | |
 
 - The heal only raises a value from the list. A value it does not know is left alone and stays on the warning line.
-- A switch passed on the command line for that run (`--shared-lock off`, ...) wins, as before.
+- A switch passed on the command line for that run (`--shared-lock off`, ...) wins, as before, and the heal remembers a
+  lowering (w7780 review F1). A flag that sets a healed switch to anything but its standard puts the switch in
+  daemon.json's `machineStandardKeep`, which the file carries too, so later plain updates leave it where the flag put it
+  and say so (`left below the standard by an earlier flag`). The same switch's flag at its standard value gives it back
+  to the heal. `--machine-config warn` keeps the machine config off enforce the same way.
 - A machine with no machine config enforced is turned on through the w7003 turn-on path: the file takes daemon.json, and
   its `portal` section is refilled from the portal, so a stale file (LothDesktop's 15/10 GB disk guard) moves nothing.
+- A turn-on the file holds (its owner, its writers, a Low label, the fence off, a file that is not a config) writes no
+  enforce: daemon.json keeps its mode and the run says `the turn-on to enforce is held (...)`. The next update, once the
+  hold is gone, is the turn-on again, with the same refill (w7780 review F3). Without this, the held update would have
+  written enforce, and the next one would have applied the stale file as it stood.
 - storeLock and runnerPlace wait while the main clone still has worktrees (a sandbox not yet a slot repo); the run says
   `waiting: storeLock (N worktree(s) of the main clone left)` and the next update after the conversion turns them on.
 - A test install (`isTestInstall`, `--no-cleanup`) never heals.
 - **Not healed, only reported:** hostRestage and the Windows `workerTranscriptLabels` and `belowNormal` (questions
   lothsahn has not answered), the fences, sizing, and the portal's own settings (`portal.slotRepos` is set on the
   portal, not by the installer).
-- **The way back:** `--machine-standard warn` on an install or update. It is kept in daemon.json (`machineStandard`) and
-  the file, so later updates only warn. `--machine-standard heal` turns the heal back on. A healed switch is turned off
-  the usual way, with its own flag.
+- **The way back:** `machine_standard warn` on the ops worker's `machine_update` (by ssh or over the daemon's link), or
+  `-MachineStandard warn` (install.ps1) / `--machine-standard warn` (install.sh, worker.ts) on an install or update. It is
+  kept in daemon.json (`machineStandard`) and the file, so later updates only warn. `heal` turns it back on. One healed
+  switch is turned off with its own flag (`shared_lock off`, ...), and stays off as above.
+- The code: `machineStandardBefore` in `scripts/worker/worker.ts` (both the install and the update call it), and
+  `HEAL`, `healKeep` and `healToStandard` in `shared/machineStandard.ts`. Its tests: `machine/machineStandardHeal.test.ts`.
 
 ## How a person changes it (enforce stage)
 
