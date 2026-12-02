@@ -463,6 +463,11 @@ export type Exec = (cmd: string, args: string[], o?: { timeoutMs?: number }) => 
 
 /** Whether icacls says this path carries an explicit or inherited Low mandatory label. Exported for tests. */
 export const isLabelledLow = (icaclsOut: string) => /Mandatory Label\\Low Mandatory Level/i.test(icaclsOut);
+/**
+ * Whether icacls says this path carries a label below Medium (Low or Untrusted), explicit or inherited: a Low process may
+ * write such a folder, and may relabel one it owns as Untrusted (review of #1850). Exported for tests.
+ */
+export const isLabelledBelowMedium = (icaclsOut: string) => /Mandatory Label\\(Low|Untrusted) Mandatory Level/i.test(icaclsOut);
 /** Whether icacls says this path carries a Low label of its own, not an inherited one (`(I)`). Exported for tests. */
 export const isExplicitLow = (icaclsOut: string) => /Mandatory Label\\Low Mandatory Level:(?!\(I\))/i.test(icaclsOut);
 /** Whether icacls says this path carries a Medium label of its own (w5615). Exported for tests. */
@@ -667,7 +672,7 @@ export async function lowRunners(root: string, exec: Exec, o: { list?: (dir: str
 export async function runnerStageCheck(dir: string, exec: Exec): Promise<void> {
   const r = await exec('icacls', [dir], { timeoutMs: 60_000 });
   if (r.code !== 0) throw new Error(`icacls could not read the staging folder ${dir}: ${(r.stderr || r.stdout).trim().slice(-200)}`);
-  if (isLabelledLow(r.stdout)) throw new Error(`the staging folder ${dir} is labelled Low, so a worker could write the copy before it starts: not staged there (w7229)`);
+  if (isLabelledBelowMedium(r.stdout)) throw new Error(`the staging folder ${dir} is labelled ${isLabelledLow(r.stdout) ? 'Low' : 'Untrusted'}, so a worker could write the copy before it starts: not staged there (w7229)`);
 }
 
 /**
