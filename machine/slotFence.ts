@@ -20,6 +20,7 @@ import path from 'node:path';
 import { SLOT_HOMES_CHILD } from '../server/claudeHome.ts';
 import { sessionTempDir } from '../server/cleanup.ts';
 import { editorHomeDir, EDITOR_HOMES_CHILD } from './editorHome.ts';
+import { isLightId, LIGHT_DIR } from './lightFolders.ts';
 import { sandboxGameDataDir } from './gameData.ts';
 import { openChildren } from './lowIntegrity.ts';
 import { procsMailbox } from './procsBroker.ts';
@@ -84,6 +85,10 @@ export interface SlotWriteSetInput {
  * w5616: and, always, the slot's own agent home `home/workers/<slot>` (w7343, server/workerIsolation.ts workerHomeDir): with
  * worker isolation on, its agents' HOME and per-worker configs. The daemon's warn watch saw it made on biscuit
  * (2026-12-01: `home/workers/slot1`, `home/workers/agent3`).
+ *
+ * w5616: a light agent folder's worker (`agentN`, machine/lightFolders.ts, w5924) works in `<sandboxRoot>/agent-work/agentN`,
+ * not `<sandboxRoot>/agentN`: that is its folder in the set. The name `agent-work` itself is no slot, so it never gets the
+ * folder holding every light folder.
  */
 export function slotWriteSet(i: SlotWriteSetInput): string[] {
   const root = path.resolve(i.root);
@@ -94,8 +99,10 @@ export function slotWriteSet(i: SlotWriteSetInput): string[] {
   const history = testHistorySlotDir(root, i.sandbox);
   const home = workerHomeDir(root, i.sandbox);
   const editorHome = editorHomeDir(root, i.sandbox);
+  const sandboxes = path.resolve(i.sandboxRoot ?? path.join(root, 'sandboxes'));
+  const own = isLightId(i.sandbox) ? path.join(sandboxes, LIGHT_DIR, i.sandbox) : i.sandbox === LIGHT_DIR ? undefined : path.join(sandboxes, i.sandbox);
   return [
-    path.join(path.resolve(i.sandboxRoot ?? path.join(root, 'sandboxes')), i.sandbox),
+    ...(own ? [own] : []),
     path.join(root, 'tmp', `editor-${i.sandbox}`),
     slotCacheDir(root, i.sandbox),
     sandboxGameDataDir(path.resolve(i.gameDataBase ?? path.join(root, 'gamedata')), i.sandbox),
