@@ -7,4 +7,5 @@
   slot's worker cannot plant a newer file in its own folder that redirects another sandbox's bridge port or makes its editor
   look up. The shared folders (`<root>/home/.unity-mcp`, and `~/.unity-mcp` on macOS) get the plain-file checks but are
   otherwise read as before: every worker can still write them, so a file planted there can still redirect another sandbox's
-  bridge until w5616's enforcing fence closes them. Same code on every OS; needs a daemon update.
+  bridge until w5616's enforcing fence closes them on macOS and Linux. Windows keeps them open: it gets no per-slot fence
+  (lothsahn: "Stop after stage 3 on Windows"). Same code on every OS; needs a daemon update.

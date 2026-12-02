@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { bridgeInfo, bridgeUpSince, readCappedAsync, readCappedSync, readStatusText, statusDirSandbox, statusTrusted } from './unityHang.ts';
+import { bridgeInfo, bridgeUpSince, readCappedAsync, readCappedSync, readStatusText, readStatusTextAsync, statusDirSandbox, statusTrusted } from './unityHang.ts';
 import { readStatusFiles, readStatusFilesAsync } from './unityMcp.ts';
 
 // w7451 (review w7444 of ff-factory#1816): the daemon's bridge status readers read only plain files, and a sandbox's own
@@ -141,4 +141,38 @@ test('w5616 (w7453 P3): the cap is on the bytes read, so a file that grows past 
   }
   assert.equal(capSync(20), 'x'.repeat(10) + 'y'.repeat(10), 'exactly the cap: read whole');
   assert.equal(capSync(19), undefined, 'one byte over: refused');
+});
+
+test('w5616 (w7671 P3): readStatusText and readStatusTextAsync use the capped read, so a file that grows past 1 MB after their size check is refused', async (t) => {
+  const root = tmp(t);
+  const file = path.join(root, 'unity-mcp-status-grow.json');
+  const body = JSON.stringify({ project_path: '/p/Assets', unity_port: 1 });
+  const grow = () => fs.appendFileSync(file, ' '.repeat(1024 * 1024 + 10));
+  fs.writeFileSync(file, '﻿' + body);
+  assert.equal(readStatusText(file)?.text, body, 'a small file is read whole, its byte order mark stripped');
+  assert.equal((await readStatusTextAsync(file))?.text, body);
+  // Grow the file right after the reader's own size check, as a worker appending to it would.
+  const fstatSync = fs.fstatSync;
+  t.after(() => { fs.fstatSync = fstatSync; });
+  fs.fstatSync = ((fd: number, ...rest: unknown[]) => {
+    const st = (fstatSync as (...a: unknown[]) => fs.Stats)(fd, ...rest);
+    grow();
+    return st;
+  }) as typeof fs.fstatSync;
+  assert.equal(readStatusText(file), undefined, 'grown past 1 MB after the check: refused (sync)');
+  fs.fstatSync = fstatSync;
+  fs.writeFileSync(file, body);
+  const open = fs.promises.open;
+  t.after(() => { fs.promises.open = open; });
+  fs.promises.open = (async (...a: Parameters<typeof open>) => {
+    const fh = await open(...a);
+    const stat = fh.stat.bind(fh);
+    fh.stat = (async (...s: unknown[]) => {
+      const st = await (stat as (...x: unknown[]) => Promise<fs.Stats>)(...s);
+      grow();
+      return st;
+    }) as typeof fh.stat;
+    return fh;
+  }) as typeof open;
+  assert.equal(await readStatusTextAsync(file), undefined, 'and async');
 });

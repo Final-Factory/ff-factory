@@ -25,7 +25,7 @@ test('slotFenceSetting: only warn and on are kept; anything else is off', () => 
   for (const v of [undefined, 'off', 'enforce', true, 1, 'WARN']) assert.equal(slotFenceSetting(v), 'off');
 });
 
-test('slotFenceMode: on runs as warn until the enforcing fence lands; Windows runs nothing (stage 4)', () => {
+test('slotFenceMode: on runs as warn until the enforcing fence lands; Windows runs nothing', () => {
   assert.equal(slotFenceMode('off', 'linux'), 'off');
   assert.equal(slotFenceMode('warn', 'linux'), 'warn');
   assert.equal(slotFenceMode('on', 'darwin'), 'warn');

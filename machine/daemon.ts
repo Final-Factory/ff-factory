@@ -5026,7 +5026,7 @@ export class Daemon {
   private stopSlotFenceWatch?: () => void;
   /**
    * w5616: daemon.json `slotFence` at the daemon's start (machine/slotFence.ts). "warn", and "on" until the enforcing fence
-   * is built, start the watch of the root folders the per-slot fence would close; nothing is refused. Windows: stage 4.
+   * is built, start the watch of the root folders the per-slot fence would close; nothing is refused. Windows: none.
    */
   /**
    * w5616: daemon.json `slotClaudeHome` at the daemon's start (server/claudeHome.ts startSlotHomes): warn and on give each
