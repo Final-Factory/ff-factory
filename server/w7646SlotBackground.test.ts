@@ -188,6 +188,20 @@ test('startSlotHomes sets the variable at once and fills the slots in the backgr
   for (const s of ['slot1', 'agent1']) assert.equal(slotHomeReady(path.join(w.shared, 'ff-slots', s), w.shared), true, s);
 });
 
+test('startSlotHomes with `after` sets the variable at once and fills nothing until it settles (the daemon: its first link to the portal)', async () => {
+  const w = world();
+  let go!: () => void;
+  const after = new Promise<void>((r) => (go = r));
+  const p = startSlotHomes(w.env, 'on', ['slot1'], { after });
+  assert.equal(w.env[SLOT_HOME_VAR], 'on', 'set before the link opens, so agent hosts started meanwhile inherit it');
+  await new Promise((r) => setTimeout(r, 200));
+  assert.ok(!fs.existsSync(path.join(w.shared, 'ff-slots', 'slot1')), 'no slot touched before the link');
+  go();
+  const line = (await p)!;
+  assert.match(line, /slot1 ready/);
+  assert.equal(slotHomeReady(path.join(w.shared, 'ff-slots', 'slot1'), w.shared), true);
+});
+
 test('a stopping daemon fills nothing more: an aborted signal ends the step before it starts, and the slots stay as they were', async () => {
   const w = world();
   const stop = new AbortController();

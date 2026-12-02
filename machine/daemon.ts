@@ -79,7 +79,7 @@ import { addSecretEnv, addSecretValues, redactSecrets, redactValue, skippedSecre
 import { CliScrubber, type CliScrubReport } from '../server/cliScrub.ts';
 import { cliProjectsDir } from '../server/cliTranscript.ts';
 import { ISOLATION_VALUES, ISOLATION_VAR, isolationSetting } from '../server/workerIsolation.ts';
-import { fencedLoginFiles, legacyProjectsDirs, loginClaudeEnv, moveClaudeHome, slotHomeMode, startSlotHomes, workerClaudeDir } from '../server/claudeHome.ts';
+import { fencedLoginFiles, legacyProjectsDirs, loginClaudeEnv, moveClaudeHome, SLOT_FILL_FALLBACK_MS, SLOT_FILL_SETTLE_MS, slotHomeMode, startSlotHomes, workerClaudeDir } from '../server/claudeHome.ts';
 import { FileTail, defaultEventsFile } from '../server/maxEvents.ts';
 import { OutsideWatch, outsideWatchFile, readOutsideWatch } from './outsideWatch.ts';
 import { copyTree, removeTree, run } from '../server/proc.ts';
@@ -3365,6 +3365,7 @@ export class Daemon {
       this.downSince = 0;
       this.lastPong = Date.now();
       log(`connected to ${url}`);
+      this.slotHomesLinked?.();
       // A relocation is settled by the first portal that answers: the new URL, or the one before after the fallback.
       if (this.cfg.previousPortalUrl) this.settleRelocation(base);
       void this.hello();
@@ -5104,10 +5105,19 @@ export class Daemon {
       // w7392: light folders (agentN) too, so the daemon start lists, makes and seeds their homes as it does the sandboxes'.
       const ids = [...this.pool.list(), ...this.light.list().filter((s) => s.status !== 'deleting')].map((s) => s.id);
       const mode = slotHomeMode(this.cfg.slotClaudeHome);
-      if (mode !== 'off') log(`slot Claude homes (${mode}): filling ${ids.length} slot(s) in the background; a slot not ready yet keeps its agents in the shared home (w7646)`);
+      if (mode !== 'off') log(`slot Claude homes (${mode}): filling ${ids.length} slot(s) in the background once the daemon is on the portal; a slot not ready yet keeps its agents in the shared home (w7646)`);
       // w7646: the variable is set before startSlotHomes returns; the slots are filled after, in child processes, so the
       // daemon is on the portal and its tray runs meanwhile. shutdown() ends the child that runs.
-      void startSlotHomes(process.env, mode, ids, { log: (line) => log(line), signal: this.slotHomesStop.signal }).then(
+      // The fill waits for the first link to the portal and SLOT_FILL_SETTLE_MS more, or SLOT_FILL_FALLBACK_MS without one:
+      // on BEAST (2026-12-02) a fill beside the start steps slowed their synchronous ones and put the link off by 16-29 s.
+      const after = new Promise<void>((resolve) => {
+        this.slotHomesLinked = () => {
+          this.slotHomesLinked = undefined;
+          setTimeout(resolve, SLOT_FILL_SETTLE_MS).unref();
+        };
+        setTimeout(resolve, SLOT_FILL_FALLBACK_MS).unref();
+      });
+      void startSlotHomes(process.env, mode, ids, { log: (line) => log(line), signal: this.slotHomesStop.signal, after }).then(
         (line) => line && log(line),
         (e) => log(`slot Claude homes: could not fill: ${(e as Error).message}`),
       );
@@ -5117,6 +5127,8 @@ export class Daemon {
   }
   /** w7646: aborted by shutdown(), so the background fill of the slot homes ends its child with the daemon. */
   private readonly slotHomesStop = new AbortController();
+  /** w7646: called by the first link to the portal that opens; the slot homes' fill starts SLOT_FILL_SETTLE_MS after it. */
+  private slotHomesLinked: (() => void) | undefined;
   /**
    * w7343: daemon.json `workerIsolation` at the daemon's start, on its own environment, which the agent hosts inherit
    * (server/launch.ts applies it to each sandbox agent). Every OS.
