@@ -420,3 +420,62 @@ test('the keeper ends its run on stop, and ignores stop before go and stdin clos
   assert.ok(Date.now() - t0 < 4500, 'ended before the run would have');
   assert.equal(fs.existsSync(out), false);
 });
+
+test('readEnvFile: a delete that fails is the same refusal, not a throw of its own (review w6387 nit; w7687)', (t) => {
+  const w = world();
+  const f = w.envFile({ A: '1' });
+  t.mock.method(fs, 'rmSync', () => {
+    throw Object.assign(new Error('EPERM: operation not permitted'), { code: 'EPERM' });
+  });
+  try {
+    readEnvFile(w.sandbox, f);
+    assert.fail('not refused');
+  } catch (e) {
+    assert.ok(e instanceof RpcRefused, String(e));
+    assert.equal(e.status, 403);
+    assert.match(e.message, ENV_REFUSAL);
+  }
+});
+
+test('runs/start on: a retry with the same args gets the live run back and starts nothing; other args start one (w7687)', async () => {
+  const w = world();
+  w.d.mode = () => 'on';
+  const h = longRunsRpcHandlers(w.d);
+  const launch = path.join(w.root, 'logs', 'nightly-2026-12-02.launch.log');
+  const first = (await h['runs/start'](night, { name: 'nightly', args: [launch], envFile: w.envFile({}) })) as Record<string, unknown>;
+  assert.equal(first.started, true);
+  // The lost answer's retry: its env file was the first call's, removed by then (a missing file is no reason to refuse).
+  const gone = path.join(w.sandbox, 'long-run-env-999.json');
+  const again = (await h['runs/start'](night, { name: 'nightly', args: [launch], envFile: gone })) as Record<string, unknown>;
+  assert.deepEqual(again, { mode: 'on', started: true, id: first.id, pid: first.pid, job: true, again: true });
+  assert.equal(w.calls.filter((c) => c === 'go').length, 1, 'no second night');
+  assert.match(w.lines.at(-1)!, /asked for again .* the same args: answered the live run/);
+  // A daemon that started again still knows it from the record.
+  const again2 = (await longRunsRpcHandlers(w.d)['runs/start'](night, { name: 'nightly', args: [launch], envFile: gone })) as Record<string, unknown>;
+  assert.equal(again2.id, first.id);
+  // Another session, other args, or a run that ended: a start of its own.
+  await refused(h['runs/start']({ session: 'day', sandbox: 'sb1' }, { name: 'nightly', args: [launch], envFile: gone }) as Promise<unknown>, 403, /no nightly-run/);
+  const other = (await h['runs/start'](night, { name: 'nightly', args: [launch + '.2'], envFile: w.envFile({}) })) as Record<string, unknown>;
+  assert.notEqual(other.id, first.id);
+  assert.equal(w.calls.filter((c) => c === 'go').length, 2);
+  w.d.alive = (pid) => pid !== 4242;
+  await refused(h['runs/start'](night, { name: 'nightly', args: [launch], envFile: gone }) as Promise<unknown>, 403, ENV_REFUSAL);
+});
+
+test('runs/start warn: a repeated start is answered as warn, never as a live run (w7687)', async () => {
+  const w = world();
+  const h = longRunsRpcHandlers(w.d);
+  const body = () => ({ name: 'nightly', args: ['x.log'], envFile: w.envFile({}) });
+  assert.equal(((await h['runs/start'](night, body())) as Record<string, unknown>).mode, 'warn');
+  assert.equal(((await h['runs/start'](night, body())) as Record<string, unknown>).again, undefined);
+});
+
+test('machine_update long_runs: its text says on needs a person\'s go and warn and off none (review w6387 nit; w7687)', () => {
+  const agents = fs.readFileSync(new URL('../server/agents.ts', import.meta.url), 'utf8');
+  const line = agents.split('\n').find((l) => /^\s*long_runs: z\.enum\(\['off', 'warn', 'on'\]\)/.test(l));
+  assert.ok(line, 'machine_update has its long_runs switch');
+  assert.match(line, /warn \(the default\)/);
+  assert.match(line, /Send on only with a person's go \(lothsahn's lockout rule; docs\/worker-fence\.md 'Long runs'\); warn and off need none\./);
+  const doc = fs.readFileSync(new URL('../docs/worker-fence.md', import.meta.url), 'utf8');
+  assert.match(doc, /`on` starts the run\. Send it only with a person's go \(lothsahn's lockout rule\)\./);
+});
