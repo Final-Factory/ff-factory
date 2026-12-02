@@ -25,7 +25,7 @@ test('w7248: the repo\'s mode for a machine: its own line, else the default, els
   for (const on of ['lothdesktop', 'beast']) assert.equal(repoMode(REPO_CONF, on), 'enforce', on);
   for (const other of ['biscuit', 'm3', 'm5', 'lothlaptop', 'ffbox']) assert.equal(repoMode(REPO_CONF, other), 'warn', other);
   assert.doesNotMatch(REPO_CONF, /^default\s+enforce\s*$/m, 'enforce is never the default');
-  assert.deepEqual(REPO_CONF.match(/^machine[ \t]+\S+[ \t]+enforce(?=[ \t\r]*$)/gm), ['machine lothdesktop enforce', 'machine beast enforce'], 'one machine at a time, each its own PR on lothsahn\'s go');
+  assert.deepEqual(REPO_CONF.match(/^machine[ \t]+\S+[ \t]+enforce(?=[ \t\r]*$)/gm), ['machine lothdesktop enforce', 'machine beast enforce'], 'only these machines, each added in its own PR on lothsahn\'s go');
   // the way back with nobody at the machine is one line appended at main (the last line for a machine wins), or `all off`
   assert.equal(repoMode(`${REPO_CONF}machine lothdesktop off\n`, 'lothdesktop'), 'off');
   assert.equal(repoMode(`${REPO_CONF}machine lothdesktop warn\n`, 'lothdesktop'), 'warn');
