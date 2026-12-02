@@ -815,7 +815,8 @@ what `install-ffu-runner.ps1` does from a person's shell. The first users were w
   characters (line breaks, a lone CR, escapes) turned into spaces, so neither can forge a second log line (w7705,
   `logSafe`).
 - **What it copies.** Only the registration files (`runnerMove.ts` REGISTRATION_FILES). Each one must:
-  - be a plain file with no other hard link, at most 64 KB;
+  - be a plain file with no other hard link, at most 64 KB, read through one handle whose volume and file id match the
+    look before it (w7725, `readPlainFile`), so a link or another file swapped in before the open is refused, not read;
   - carry only the fields a registration has;
   - name GitHub Actions' own hosts (`*.actions.githubusercontent.com`, the broker, `github.com/Final-Factory`), with
     `_work` as its work folder;
@@ -838,6 +839,21 @@ what `install-ffu-runner.ps1` does from a person's shell. The first users were w
 
   It installs rust 1.94.0 in `<root>\ffu-runners\cargo` and `rustup`, and writes `.path`, `.env` and the scheduled task
   (no time limit, the profile's priority, started at logon by its own trigger). A pin change is a PR here that updates `ADOPT_SCRIPT.commit` and `sha256` together.
+
+  Before anything is installed (w7725), with nothing written but an empty `ffu-runners` where there was none:
+  - `<root>\ffu-runners` must be a real folder (no link or junction below the root) that `icacls` (by its System32
+    path) reads and does not read labelled Low (`lowIntegrity.ts` runnerStageCheck): a folder a Low agent could write
+    would let it plant a file the Medium installer or runner runs. Else refused.
+  - The installer is staged in a fresh folder for each run, `<root>\tmp-daemon\runner-adopt-XXXXXX` (`mkdtemp`),
+    checked the same way and holding only the script and its `tmp` (the installer's TEMP), so the
+    `grant-runner-task.ps1` the installer calls from beside itself is never one a run before, or anyone, left there (it
+    is absent, and the installer only notes that). It is removed after the run, except after a timeout whose end is not
+    confirmed (below), when the answer names it.
+  - The installer's PATH is fixed first: `System32`, the Windows folder, `Wbem`, Windows PowerShell and
+    `%ProgramFiles%\Git\cmd`, then each folder of the daemon's own PATH that is drive-rooted, has no `..`, `%` or quote,
+    exists, and `icacls` does not read Low (`adoptPath`). The rest is left out and named once in the daemon log. The
+    daemon's folders stay as the tail because the installer copies this PATH into the runner's `.path`, and ffu's
+    Windows jobs run python, gh, node and cmake from it.
 
   Just before the installer runs, the daemon lists the scheduled tasks again (w7705): a task named `<name>` that appeared
   while the registration was copied, or a listing that fails, ends the run before the installer, and only the new folder
@@ -869,7 +885,10 @@ what `install-ffu-runner.ps1` does from a person's shell. The first users were w
   value, its name matched in any case, as the runner's listener reads the file (w7705, `lastEnvValue`).
 - **Start and clean-up.** The daemon runs `schtasks /run /tn <name>` and waits up to 3 min for a listener in the new
   folder. Only once the listener is up does it delete the registration files in the worker's folder, after re-checking
-  that folder and the files, so the runner's private key then lives only in the Medium copy.
+  that folder and the files, so the runner's private key then lives only in the Medium copy. Each file's final path is
+  looked up again just before its own delete (w7725, `deleteFinal`; lothsahn: "for the delete race, check each file's
+  final path just before deleting"): a junction put in place of the folder, or a link in place of a file, between two
+  deletes stops them there, and the answer names where.
   - If the installer or the `.env` fails, it deletes the task first, then removes the new folder, and the source stays,
     so it can be asked again. It deletes a task only if one of that name is listed now and its action
     (`schtasks /query /tn <name> /xml`) names the new folder: the installer makes the task late, so a failed one often
@@ -891,6 +910,17 @@ what `install-ffu-runner.ps1` does from a person's shell. The first users were w
     entry found`); it changes nothing.
   - The task runs at priority 7. `runnerPriority.ts` enforces Normal only on LothDesktop; on LothLaptop it is in `warn`
     mode and logs the 7 once, changing nothing.
+  - Writes outside ffw (lothsahn: "Anything outside ffw on a worker machine shouldn't be written by our tooling"). The
+    daemon's own writes stay in the root, but the adoption makes three outside it that it cannot move:
+    - the scheduled task itself, in the Task Scheduler's store (`%SystemRoot%\System32\Tasks` and the registry);
+    - rustup-init's entry under `HKCU` (`Software\Microsoft\Windows\CurrentVersion\Uninstall\Rustup`), with
+      CARGO_HOME and RUSTUP_HOME inside the root;
+    - Windows PowerShell's module analysis cache under `%LOCALAPPDATA%\Microsoft\Windows\PowerShell`, which every
+      `powershell.exe` run updates.
+  - schtasks' output is read as UTF-8 text with NULs and a leading BOM dropped (`schtasksText`), so a listing or
+    definition that comes as UTF-16 reads too; a task name or folder that is not ASCII would still read wrong, and then
+    matches nothing (a folder not named is "not this install's", so its task is kept). `machine/runnerAdoptWin.test.ts`
+    reads real output on Windows CI and prints whether it came as UTF-16.
 - **Who calls it.** Lothsahn's or Ben's own orchestrator, through `ops_worker` action `ffu_runner_adopt` with `machine`,
   `runner` and one of that person's own open requests in `work_ids` (docs/ops-worker.md). One adoption runs at a time,
   and it may take up to 25 min on a first install (the toolchain download).

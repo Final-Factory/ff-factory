@@ -7,6 +7,12 @@
     once that end is confirmed; otherwise it keeps the folder and task and says so, and it never waits on the run
     unbounded;
   - checks the `.env` paths by each key's last value, as the runner reads it;
-  - turns control characters in its adoption log line (the caller's `why`, the answer) into spaces.
+  - turns control characters in its adoption log line (the caller's `why`, the answer) into spaces;
+  - (w7725) checks each registration file's final path just before its delete, and reads each through a handle whose
+    file id matches its look, so a junction or link swapped in stops the delete or the read;
+  - (w7725) stages the installer in a fresh folder for each run, removed after it, and refuses when that folder or
+    `<root>\ffu-runners` is a link or labelled Low;
+  - (w7725) gives the installer a fixed PATH (System32, PowerShell, Git) followed only by the daemon's PATH folders that
+    exist and are not labelled Low, and reads schtasks output that comes as UTF-16.
 
   Needs a portal deploy and the Windows machines' daemon update (docs/machines.md, "Adopting a registered ffu runner").

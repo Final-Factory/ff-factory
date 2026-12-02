@@ -10,18 +10,22 @@ import {
   ADOPT_SCRIPT,
   RunnerAdopt,
   adoptListenerRoots,
+  adoptPath,
   adoptedEnv,
+  deleteFinal,
   envOutsideRoot,
   findSources,
   lastEnvValue,
   logSafe,
   plainChain,
+  readPlainFile,
   readRegistrationFiles,
   registrationProblem,
   runnerAdoptMsgProblem,
   namesFolder,
   runKillingTree,
   runsAs,
+  schtasksText,
   scriptPid,
   taskListed,
   type RunnerAdoptDeps,
@@ -165,7 +169,11 @@ const SCRIPT = '# the installer\r\n';
 const sha = (t: string) => createHash('sha256').update(Buffer.from(t, 'utf8')).digest('hex');
 
 /** Fake hands: the "script" writes .path and .env into the target as the real one does; calls are recorded. */
-type FakeOpts = Omit<Partial<RunnerAdoptDeps>, 'listenerRoots'> & {
+type FakeOpts = Omit<Partial<RunnerAdoptDeps>, 'listenerRoots' | 'stageCheck'> & {
+  /** icacls reads this folder Low (or cannot read it): <root>\ffu-runners ('home') or the installer's stage ('stage'). */
+  stageRefuses?: 'home' | 'stage';
+  /** Each run's staged script path and what its stage held then. */
+  staged?: { script: string; held: string[] }[];
   listenAfter?: number;
   scriptCode?: number;
   listeningIn?: string[];
@@ -210,6 +218,7 @@ function fakeDeps(root: string, o: FakeOpts = {}) {
       return { text: SCRIPT };
     },
     runScript: async (script, labels, name, env) => {
+      o.staged?.push({ script, held: fs.readdirSync(path.dirname(script)).sort() });
       calls.push(`run ${path.basename(script)} ${labels} ${name} prio=${env.FFU_RUNNER_TASK_PRIORITY} skip=${env.FFU_RUNNER_SKIP_CONFIG} nostart=${env.FFU_RUNNER_NO_START} logon=${env.FFU_RUNNER_LOGON_TASK}`);
       const dir = path.join(env.FF_WORKER_ROOT, 'ffu-runners', name);
       fs.writeFileSync(path.join(dir, '.path'), `${env.CARGO_HOME}\\bin;C:\\Program Files\\Git\\bin;C:\\Windows`);
@@ -240,6 +249,11 @@ function fakeDeps(root: string, o: FakeOpts = {}) {
       if (o.listeningThrowsAt !== undefined && looks >= o.listeningThrowsAt) throw new Error('process census failed');
       return o.listenAfter !== undefined && looks++ >= o.listenAfter;
     },
+    stageCheck: async (dir) => {
+      const n = path.basename(dir).startsWith('runner-adopt-') ? 'runner-adopt-*' : path.basename(dir);
+      calls.push(`stage ${n}`);
+      if (o.stageRefuses && n.startsWith(o.stageRefuses === 'home' ? 'ffu-runners' : 'runner-adopt-')) throw new Error(`the staging folder ${dir} is labelled Low, so a worker could write the copy before it starts`);
+    },
     listenerRoots: async () => {
       if (o.roots === 'throw') throw new Error('Get-CimInstance failed');
       return [...(o.listeningIn ?? []), ...(o.roots ?? [])].map((r) => r.replaceAll('\\', '/'));
@@ -261,8 +275,10 @@ test('adopt copies only the registration, runs the pinned installer, writes the 
     assert.ok(r.ok);
     assert.deepEqual(
       calls.filter((c) => !c.startsWith('log')),
-      [`task list ${NAME}`, 'fetch vault-token', `task list ${NAME}`, `run install-ffu-runner.ps1 ffu-windows,ffu-gpu ${NAME} prio=7 skip=1 nostart=1 logon=1`, `task run ${NAME}`],
+      [`task list ${NAME}`, 'fetch vault-token', 'stage ffu-runners', 'stage runner-adopt-*', `task list ${NAME}`, `run install-ffu-runner.ps1 ffu-windows,ffu-gpu ${NAME} prio=7 skip=1 nostart=1 logon=1`, `task run ${NAME}`],
     );
+    // w7725: the installer's fresh stage is gone after the run
+    assert.deepEqual(fs.readdirSync(path.join(root, 'tmp-daemon')), []);
     assert.deepEqual(fs.readdirSync(target).sort(), ['.credentials', '.credentials_rsaparams', '.env', '.path', '.runner']);
     assert.deepEqual(fs.readFileSync(path.join(target, '.credentials_rsaparams')), DPAPI);
     const env = fs.readFileSync(path.join(target, '.env'), 'utf8');
@@ -567,7 +583,7 @@ test('w7705 F3: a task that appears before the installer runs stops it, and the 
     assert.equal(r.state, 'failed', r.text);
     assert.match(r.text, /appeared while the registration was copied/);
     const acts = calls.filter((c) => !c.startsWith('log'));
-    assert.deepEqual(acts, [`task list ${NAME}`, 'fetch -', `task list ${NAME}`], 'no installer, no xml look, no delete');
+    assert.deepEqual(acts, [`task list ${NAME}`, 'fetch -', 'stage ffu-runners', 'stage runner-adopt-*', `task list ${NAME}`], 'no installer, no xml look, no delete');
     assert.equal(fs.existsSync(target), false);
     assert.equal(fs.readdirSync(source).length, 4);
   } finally {
@@ -728,8 +744,218 @@ test('w7705 F5 (review S2): an installer whose end is not confirmed keeps its fo
     assert.equal(calls.filter((c) => c.startsWith('task ')).length, 2, 'no listing or delete after the run');
     assert.ok(fs.existsSync(target));
     assert.equal(fs.readdirSync(source).length, 4);
+    // its stage is its TEMP: kept with the rest, and named
+    assert.equal(fs.readdirSync(path.join(root, 'tmp-daemon')).length, 1);
+    assert.match(r.text, /its stage .*runner-adopt-/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('w7725 item 1: deleteFinal checks each file\'s final path just before its delete, and stops at a junction or link swapped in', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'adopt-del-'));
+  try {
+    const mk = (dir: string) => {
+      fs.mkdirSync(dir, { recursive: true });
+      for (const f of ['.runner', '.credentials', '.credentials_rsaparams']) fs.writeFileSync(path.join(dir, f), f);
+    };
+    const src = path.join(root, 'sb', 'w', 'ffu-runners', 'r');
+    const files = ['.runner', '.credentials', '.credentials_rsaparams'];
+    // plain: all deleted
+    mk(src);
+    assert.deepEqual(deleteFinal(src, fs.realpathSync.native(src), files), { gone: files });
+    // the folder above swapped for a link to another folder holding the same files after the first delete
+    mk(src);
+    const want = fs.realpathSync.native(src);
+    const other = path.join(root, 'other', 'ffu-runners', 'r');
+    mk(other);
+    const r = deleteFinal(src, want, files, (file) => {
+      if (file !== '.credentials') return;
+      fs.renameSync(path.join(root, 'sb', 'w'), path.join(root, 'sb', 'w-moved'));
+      fs.symlinkSync(path.join(root, 'other'), path.join(root, 'sb', 'w'), 'dir');
+    });
+    assert.deepEqual(r.gone, ['.runner']);
+    assert.match(r.stopped ?? '', /is .*other.* now, not /);
+    assert.deepEqual(fs.readdirSync(other).sort(), files.slice().sort(), 'nothing deleted in the other folder');
+    // a file swapped for a link to a file elsewhere: stopped, the elsewhere file kept
+    const src2 = path.join(root, 'sb2', 'r');
+    mk(src2);
+    const outside = path.join(root, 'outside.key');
+    fs.writeFileSync(outside, 'keep');
+    const r2 = deleteFinal(src2, fs.realpathSync.native(src2), files, (file) => {
+      if (file === '.credentials_rsaparams') {
+        fs.unlinkSync(path.join(src2, file));
+        fs.symlinkSync(outside, path.join(src2, file));
+      }
+    });
+    assert.deepEqual(r2.gone, ['.runner', '.credentials']);
+    assert.match(r2.stopped ?? '', /outside\.key now/);
+    assert.equal(fs.readFileSync(outside, 'utf8'), 'keep');
+    // a second hard link is not deleted
+    const src3 = path.join(root, 'sb3', 'r');
+    mk(src3);
+    fs.linkSync(path.join(src3, '.runner'), path.join(root, 'hard'));
+    const r3 = deleteFinal(src3, fs.realpathSync.native(src3), files);
+    assert.deepEqual(r3.gone, []);
+    assert.match(r3.stopped ?? '', /one link/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('w7725 item 2: readPlainFile reads only the file it looked at: a link or another file swapped in before the open is refused', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'adopt-read-'));
+  try {
+    const p = path.join(root, '.credentials');
+    const elsewhere = path.join(root, 'elsewhere');
+    fs.writeFileSync(p, 'mine');
+    fs.writeFileSync(elsewhere, 'not mine');
+    assert.equal(readPlainFile(p).bytes?.toString(), 'mine');
+    // swapped for a link after the look: the open follows it, and the handle is another file
+    const r = readPlainFile(p, () => {
+      fs.unlinkSync(p);
+      fs.symlinkSync(elsewhere, p);
+    });
+    assert.equal(r.bytes, undefined);
+    assert.match(r.why ?? '', /replaced while it was read/);
+    // swapped for another plain file (a rename over it)
+    fs.unlinkSync(p);
+    fs.writeFileSync(p, 'mine');
+    const other = path.join(root, 'other');
+    fs.writeFileSync(other, 'other');
+    const r2 = readPlainFile(p, () => fs.renameSync(other, p));
+    assert.equal(r2.bytes, undefined);
+    assert.match(r2.why ?? '', /replaced/);
+    // a link at the look is refused as before, and nothing is opened
+    fs.symlinkSync(elsewhere, path.join(root, 'link'));
+    let opened = false;
+    assert.match(readPlainFile(path.join(root, 'link'), () => (opened = true)).why ?? '', /not a plain file/);
+    assert.equal(opened, false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('w7725 items 3 and 4: <root>\\ffu-runners labelled Low, or a link, is refused before anything is installed', async () => {
+  const { root, target } = makeRoot();
+  try {
+    const { d, calls } = fakeDeps(root, { stageRefuses: 'home' });
+    const r = await new RunnerAdopt(d).adopt(NAME, 'w');
+    assert.equal(r.state, 'refused', r.text);
+    assert.match(r.text, /ffu-runners is labelled Low.*refused, nothing was installed/);
+    assert.ok(!calls.some((c) => c.startsWith('run ') || c === 'stage runner-adopt-*'));
+    assert.equal(fs.existsSync(target), false);
+    assert.equal(fs.existsSync(path.join(root, 'tmp-daemon')), false, 'no stage made');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+  const m = makeRoot();
+  try {
+    const away = path.join(m.root, 'away');
+    fs.mkdirSync(away);
+    fs.symlinkSync(away, path.join(m.root, 'ffu-runners'), 'dir');
+    const { d, calls } = fakeDeps(m.root);
+    const r = await new RunnerAdopt(d).adopt(NAME, 'w');
+    assert.equal(r.state, 'refused', r.text);
+    assert.match(r.text, /ffu-runners is not a plain folder/);
+    assert.ok(!calls.some((c) => c.startsWith('stage ') || c.startsWith('run ')));
+    assert.deepEqual(fs.readdirSync(away), []);
+  } finally {
+    fs.rmSync(m.root, { recursive: true, force: true });
+  }
+});
+
+test('w7725 item 3: each run stages the installer in a fresh folder, checked, holding only it, and removed after', async () => {
+  const { root, target } = makeRoot();
+  try {
+    // a planted grant-runner-task.ps1 in the old fixed stage is never beside the installer
+    const old = path.join(root, 'tmp-daemon', 'runner-adopt');
+    fs.mkdirSync(old, { recursive: true });
+    fs.writeFileSync(path.join(old, 'grant-runner-task.ps1'), 'planted');
+    const staged: { script: string; held: string[] }[] = [];
+    const first = fakeDeps(root, { scriptCode: 1, staged });
+    assert.equal((await new RunnerAdopt(first.d).adopt(NAME, 'w')).state, 'failed');
+    const second = fakeDeps(root, { scriptCode: 1, staged });
+    assert.equal((await new RunnerAdopt(second.d).adopt(NAME, 'w')).state, 'failed');
+    assert.equal(staged.length, 2);
+    assert.notEqual(path.dirname(staged[0].script), path.dirname(staged[1].script));
+    for (const s of staged) {
+      assert.match(path.basename(path.dirname(s.script)), /^runner-adopt-/);
+      assert.deepEqual(s.held, ['install-ffu-runner.ps1', 'tmp']);
+      assert.equal(fs.existsSync(path.dirname(s.script)), false, 'removed after the run');
+    }
+    assert.deepEqual(fs.readdirSync(path.join(root, 'tmp-daemon')), ['runner-adopt'], 'only the old folder, untouched');
+    // a stage icacls reads Low: refused, the stage removed, nothing installed
+    const low = fakeDeps(root, { stageRefuses: 'stage' });
+    const r = await new RunnerAdopt(low.d).adopt(NAME, 'w');
+    assert.equal(r.state, 'refused', r.text);
+    assert.match(r.text, /runner-adopt-.* is labelled Low.*nothing was installed/);
+    assert.ok(!low.calls.some((c) => c.startsWith('run ')));
+    assert.equal(fs.existsSync(target), false);
+    assert.deepEqual(fs.readdirSync(path.join(root, 'tmp-daemon')), ['runner-adopt']);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('w7725 item 5: the installer\'s PATH is Windows\' own folders and Git first, then only the daemon\'s checked folders', async () => {
+  const kept = new Set(['D:\\tools\\node', 'C:\\Program Files\\GitHub CLI', 'V:\\ffw\\tools\\python']);
+  const asked: string[] = [];
+  const r = await adoptPath({
+    sys: 'C:\\Windows',
+    programFiles: 'C:\\Program Files',
+    daemonPath: [
+      'C:\\Windows\\system32',
+      'D:\\tools\\node',
+      'd:\\TOOLS\\node\\',
+      '.\\bin',
+      'bin',
+      '\\\\host\\share',
+      'V:\\ffw\\tools\\..\\sandboxes',
+      'V:\\ffw\\tmp\\low',
+      '"C:\\quoted"',
+      '%USERPROFILE%\\bin',
+      'C:\\Program Files\\GitHub CLI',
+      'E:\\throws',
+      '',
+      'V:\\ffw\\tools\\python',
+    ].join(';'),
+    keep: async (d) => {
+      asked.push(d);
+      if (d === 'E:\\throws') throw new Error('icacls');
+      return kept.has(d);
+    },
+  });
+  assert.deepEqual(r.value.split(';'), [
+    'C:\\Windows\\System32',
+    'C:\\Windows',
+    'C:\\Windows\\System32\\Wbem',
+    'C:\\Windows\\System32\\WindowsPowerShell\\v1.0',
+    'C:\\Program Files\\Git\\cmd',
+    'D:\\tools\\node',
+    'C:\\Program Files\\GitHub CLI',
+    'V:\\ffw\\tools\\python',
+  ]);
+  assert.deepEqual(r.dropped, ['.\\bin', 'bin', '\\\\host\\share', 'V:\\ffw\\tools\\..\\sandboxes', 'V:\\ffw\\tmp\\low', '"C:\\quoted"', '%USERPROFILE%\\bin', 'E:\\throws']);
+  // only drive-rooted folders are asked about, each once
+  assert.deepEqual(asked, ['D:\\tools\\node', 'V:\\ffw\\tmp\\low', 'C:\\Program Files\\GitHub CLI', 'E:\\throws', 'V:\\ffw\\tools\\python']);
+});
+
+test('w7725 item 8: schtasks output that came as UTF-16 or with a BOM reads as its text', () => {
+  const dir = 'V:\\ffw\\ffu-runners\\ffu-x';
+  const csv = `\r\n"\\FF Factory daemon","N/A","Running"\r\n"\\ffu-x","N/A","Ready"\r\n`;
+  const xml = `<?xml version="1.0" encoding="UTF-16"?>\r\n<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">\r\n  <Actions Context="Author">\r\n    <Exec>\r\n      <Command>conhost.exe</Command>\r\n      <Arguments>--headless cmd.exe /c cd /d "${dir}" &amp;&amp; run.cmd</Arguments>\r\n    </Exec>\r\n  </Actions>\r\n</Task>\r\n`;
+  // what execFile's UTF-8 decoding makes of UTF-16LE with its BOM, of UTF-8 with a BOM, and of plain text
+  const asUtf8 = (t: string, enc: 'utf16le' | 'utf8') => Buffer.concat([enc === 'utf16le' ? Buffer.from([0xff, 0xfe]) : Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(t, enc)]).toString('utf8');
+  for (const [what, c, x] of [
+    ['UTF-16LE', asUtf8(csv, 'utf16le'), asUtf8(xml, 'utf16le')],
+    ['UTF-8 BOM', asUtf8(csv, 'utf8'), asUtf8(xml, 'utf8')],
+    ['plain', csv, xml],
+  ]) {
+    assert.ok(!namesFolder(x.includes('\u0000') ? x : 'x', dir) || what !== 'UTF-16LE', 'undecoded UTF-16 does not match');
+    assert.deepEqual(taskListed(schtasksText(c), 'ffu-x'), { listed: true, there: true }, what);
+    assert.ok(namesFolder(schtasksText(x), dir), what);
+    assert.equal(namesFolder(schtasksText(x), 'V:\\ffw\\ffu-runners\\ffu'), false, what);
   }
 });
 
