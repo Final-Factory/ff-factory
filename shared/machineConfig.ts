@@ -402,7 +402,8 @@ const secretHeld = (v: unknown) => !!secretKeyIn(v);
  * only, and the fence keys, which the file never moves (FENCE_DAEMON_KEYS). No file yet: the update seeds it from today's values, so nothing changes. A file it cannot trust (the fence off, not
  * read, refused, another machine's, an owner that is not the daemon's account or an administrator) is held: nothing is
  * changed from it and the update goes on, so a bad file never stops an update (the recovery: docs/machine-config.md).
- * `turnedOn` (w7003): the update that turns enforce on keeps daemon.json and has the file take it, as a seed does.
+ * `turnedOn` (w7003): the update that turns enforce on keeps daemon.json and has the file take it, as a seed does; its
+ * portal section starts empty, so the portal's values of today fill it (w7745).
  */
 export function convergeDaemonConfig(o: { daemon: Record<string, unknown>; id: string; platform: NodeJS.Platform; read: MachineConfigRead; ownerProblem?: string; writersProblem?: string; turnedOn?: boolean }): MachineConfigConverge {
   const mode = machineConfigMode(o.daemon.machineConfig);
@@ -422,7 +423,10 @@ export function convergeDaemonConfig(o: { daemon: Record<string, unknown>; id: s
   const shown = (v: unknown) => (v === undefined ? 'unset' : secretHeld(v) ? 'a value with a secret-looking key, not shown' : short(flagValue(v)));
   if (o.turnedOn) {
     const adopted = CONFIG_DAEMON_KEYS.filter((k) => !secretHeld(o.daemon[k]) && flagValue(p.config.daemon[k]) !== flagValue(o.daemon[k])).map((k) => `${k}: the file ${shown(p.config.daemon[k])} -> ${shown(o.daemon[k])}`);
-    return { mode, daemon: o.daemon, changed: [], adopted, base: p.config };
+    // w7745 (lothsahn: "LothDesktop first after its stale file is refreshed"): the file's portal section is dropped too, so
+    // the portal's values of today fill it (portalConfigSync's toFile: a key the file leaves out takes the portal's), as a
+    // seed's empty portal section does, and a file written long ago never brings back an old disk guard.
+    return { mode, daemon: o.daemon, changed: [], adopted, base: { ...p.config, portal: {} } };
   }
   const next = { ...o.daemon };
   const changed: string[] = [];

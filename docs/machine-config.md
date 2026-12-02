@@ -463,9 +463,52 @@ The rule for each switch:
   named: slot repos on every machine, and the machine config enforced.
 - A switch that no machine turned on stays at its default (`FLAG_DEFAULTS`).
 - Moving a machine to a stronger stage it never ran needs lothsahn's go under his lockout rule. A stronger stage is on,
-  enforce, move, refuse, a fence or an isolation. The line marks it `needs a go`, and an update never makes that move.
+  enforce, move, refuse, a fence or an isolation. The line marks it `needs a go`, and an update never makes that move
+  unless the switch is in the heal list below (lothsahn gave his go for those on 2026-12-02).
 - `portal.slotRepos all` needs no go. The brief asked for it. The conversion (machines.md, "Slot repos (w5614)") takes an
   idle sandbox only, keeps its branch, index, stash and uncommitted files, and leaves Library warm.
+
+### The heal (w7745)
+
+lothsahn's answers on 2026-12-02 (via the w7745 question card):
+
+- "Yes, enforce it on every machine, LothDesktop first after its stale file is refreshed." (the machine config)
+- "Yes, turn the shared-folders lock on at BEAST and LothLaptop."
+- "Yes, turn both on at each machine once its sandboxes are converted." (storeLock, runnerPlace)
+- "Yes, bring LothLaptop up to the other Windows machines on all of them."
+- "When you bring LothLaptop up to the other machine protections make sure it's done via the installer. We need the
+  installer to handle all of this so that we can just install and every machine updates. No manual or ops worker
+  changes for standard upgrade paths. The ops worker should only be used to resolve problems"
+
+So every install and update now heals daemon.json to the standard (`HEAL` in `shared/machineStandard.ts`,
+`healToStandard`), after the machine config's converge, and the file is then written from the healed values:
+
+| Switch | Healed to | Raised from | Waits for |
+|---|---|---|---|
+| sharedLock | on | unset, off, warn | |
+| storeLock | on | unset, off, warn | no worktrees of the main clone left (slot repos) |
+| runnerPlace | move | unset, off, warn | no worktrees of the main clone left (slot repos) |
+| updateLock | enforce | unset, warn | |
+| runnerEnvHeal | enforce | unset, off, warn | |
+| workerIsolation | home+path | unset, off, configs, home, path, configs+path | |
+| slotClaudeHome | on | unset, off, warn | |
+| workerSsh | refuse | unset, off | |
+| workerIntegrityLockGameData (Windows) | true | unset, false | |
+| machineConfig | enforce | anything but enforce (unless `--machine-config` is given) | |
+
+- The heal only raises a value from the list. A value it does not know is left alone and stays on the warning line.
+- A switch passed on the command line for that run (`--shared-lock off`, ...) wins, as before.
+- A machine with no machine config enforced is turned on through the w7003 turn-on path: the file takes daemon.json, and
+  its `portal` section is refilled from the portal, so a stale file (LothDesktop's 15/10 GB disk guard) moves nothing.
+- storeLock and runnerPlace wait while the main clone still has worktrees (a sandbox not yet a slot repo); the run says
+  `waiting: storeLock (N worktree(s) of the main clone left)` and the next update after the conversion turns them on.
+- A test install (`isTestInstall`, `--no-cleanup`) never heals.
+- **Not healed, only reported:** hostRestage and the Windows `workerTranscriptLabels` and `belowNormal` (questions
+  lothsahn has not answered), the fences, sizing, and the portal's own settings (`portal.slotRepos` is set on the
+  portal, not by the installer).
+- **The way back:** `--machine-standard warn` on an install or update. It is kept in daemon.json (`machineStandard`) and
+  the file, so later updates only warn. `--machine-standard heal` turns the heal back on. A healed switch is turned off
+  the usual way, with its own flag.
 
 ## How a person changes it (enforce stage)
 

@@ -72,6 +72,7 @@ export const FLAG_DEFAULTS: Record<string, string | Partial<Record<Os, string>>>
   unityMcpScopedHome: 'true',
   pinnedClaude: '"on"',
   ffuSlotLease: '"off"',
+  machineStandard: '"heal"',
 };
 
 /** Switches that act on some OSes only: not compared, and no standard, elsewhere. */
@@ -144,6 +145,11 @@ export const STANDARD: Record<string, string | Partial<Record<Os, string>>> = {
 /** Moves an update may make without a go: the w7745 brief asked for slot repos on every machine (idle sandboxes only). */
 const NO_GO: ReadonlySet<string> = new Set(['portal.slotRepos']);
 
+/** lothsahn's go of 2026-12-02 (the heal, below): the switches an install or update now raises by itself. */
+function approved(key: string): boolean {
+  return key in HEAL || key === 'machineConfig' || key === 'machineStandard';
+}
+
 /** Values that are a weaker stage: a move to one of them never needs a go. */
 const WEAK = new Set(['unset', 'off', '"off"', '"warn"', 'false']);
 
@@ -198,7 +204,7 @@ export function standardGaps(os: Os | undefined, flags: Record<string, string> |
     if (std === undefined) return;
     const value = key.startsWith('portal.') ? raw : effectiveFlag(os, key, raw);
     if (value === std) return;
-    out.push({ key, value, standard: std, needsGo: !NO_GO.has(key) && !WEAK.has(std) });
+    out.push({ key, value, standard: std, needsGo: !NO_GO.has(key) && !approved(key) && !WEAK.has(std) });
   };
   for (const [k, v] of Object.entries(flags ?? {})) if (!k.startsWith('install.')) check(k, v);
   for (const [k, v] of Object.entries(portal ?? {})) check(`portal.${k}`, v);
@@ -209,4 +215,89 @@ export function standardGaps(os: Os | undefined, flags: Record<string, string> |
 export function standardLine(gaps: StandardGap[]): string | undefined {
   if (!gaps.length) return undefined;
   return gaps.map((g) => `${g.key} ${g.value} (standard ${g.standard}${g.needsGo ? ', needs a go' : ''})`).join('; ');
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The heal (w7745, lothsahn's go of 2026-12-02 on his go-list card). He said: "When you bring LothLaptop up to the other
+// machine protections make sure it's done via the installer. We need the installer to handle all of this so that we can
+// just install and every machine updates. No manual or ops worker changes for standard upgrade paths. The ops worker
+// should only be used to resolve problems". So every install and update raises a machine to the switches below wherever
+// it runs a weaker stage, and never lowers one. His answers to that card:
+// - "Yes, enforce it on every machine, LothDesktop first after its stale file is refreshed." (machineConfig)
+// - "Yes, turn the shared-folders lock on at BEAST and LothLaptop." (sharedLock)
+// - "Yes, turn both on at each machine once its sandboxes are converted." (storeLock, runnerPlace)
+// - "Yes, bring LothLaptop up to the other Windows machines on all of them." (updateLock, runnerEnvHeal, workerIsolation,
+//   slotClaudeHome, workerSsh, workerIntegrityLockGameData)
+// Not healed, so only reported: hostRestage, workerTranscriptLabels and portal.belowNormal (no answer yet), the fences
+// (FENCE_DAEMON_KEYS and the macOS and Linux ones: never asked), and portal.slotRepos (a portal setting, not daemon.json).
+// The way back: `--machine-standard warn` on an install or update (daemon.json `machineStandard: "warn"`, carried by every
+// update and kept in the machine config file), then the switch's own flag; an update's own flag always wins over the heal.
+
+export type MachineStandardMode = 'warn' | 'heal';
+
+/** daemon.json `machineStandard`: "warn" reports only; anything else (unset included) heals. */
+export function machineStandardMode(v: unknown): MachineStandardMode {
+  return v === 'warn' ? 'warn' : 'heal';
+}
+
+interface Heal {
+  /** The value written, as daemon.json holds it. */
+  to: unknown;
+  /** The weaker stages it raises from (undefined: unset). Any other value is left alone, never guessed at. */
+  from: readonly unknown[];
+  /** The OSes it acts on (default every one). */
+  os?: readonly Os[];
+  /** Waits for slot repos: raised only once the main clone has no worktrees left (lothsahn: "once its sandboxes are converted"). */
+  slotRepos?: true;
+}
+
+export const HEAL: Readonly<Record<string, Heal>> = {
+  sharedLock: { to: 'on', from: [undefined, 'off', 'warn'] },
+  storeLock: { to: 'on', from: [undefined, 'off', 'warn'], slotRepos: true },
+  runnerPlace: { to: 'move', from: [undefined, 'off', 'warn'], slotRepos: true },
+  updateLock: { to: 'enforce', from: [undefined, 'warn'] },
+  runnerEnvHeal: { to: 'enforce', from: [undefined, 'off', 'warn'] },
+  workerIsolation: { to: 'home+path', from: [undefined, 'off', 'configs', 'home', 'path', 'configs+path'] },
+  slotClaudeHome: { to: 'on', from: [undefined, 'off', 'warn'] },
+  workerSsh: { to: 'refuse', from: [undefined, 'off'] },
+  workerIntegrityLockGameData: { to: true, from: [undefined, false], os: ['win32'] },
+};
+
+export interface HealResult {
+  /** daemon.json after the heal. */
+  daemon: Record<string, unknown>;
+  /** What was raised: "sharedLock: off -> on". */
+  raised: string[];
+  /** What waits for slot repos: "storeLock (2 worktrees of the main clone left)". */
+  waiting: string[];
+}
+
+const said = (v: unknown) => (v === undefined ? 'unset' : JSON.stringify(v));
+
+/**
+ * The heal an install or update makes to daemon.json (after the machine config's converge, before the run's own flags,
+ * which win): each HEAL key on a weaker stage is raised to the standard. `heal` false (machineStandard warn, or a test
+ * install) changes nothing. `worktrees`: the main clone's worktrees still there (storeLock's blockers).
+ * `explicit`: the keys this run's own flags set, left to them.
+ */
+export function healToStandard(os: Os, daemon: Record<string, unknown>, o: { heal: boolean; worktrees: number; explicit?: readonly string[] }): HealResult {
+  const out: HealResult = { daemon, raised: [], waiting: [] };
+  if (!o.heal) return out;
+  const next = { ...daemon };
+  for (const [k, h] of Object.entries(HEAL)) {
+    if ((h.os && !h.os.includes(os)) || o.explicit?.includes(k) || !h.from.includes(daemon[k])) continue;
+    if (h.slotRepos && o.worktrees > 0) {
+      out.waiting.push(`${k} (${o.worktrees} worktree${o.worktrees === 1 ? '' : 's'} of the main clone left)`);
+      continue;
+    }
+    out.raised.push(`${k}: ${said(daemon[k])} -> ${said(h.to)}`);
+    next[k] = h.to;
+  }
+  out.daemon = out.raised.length ? next : daemon;
+  return out;
+}
+
+/** Whether the heal turns the machine config to enforce: heal on, the run sets no --machine-config, and it is not on yet. */
+export function healTurnsConfigOn(daemon: Record<string, unknown>, o: { heal: boolean; flag?: string }): boolean {
+  return o.heal && o.flag === undefined && daemon.machineConfig !== 'enforce';
 }

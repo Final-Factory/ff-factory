@@ -66,6 +66,7 @@ export const FEATURE_KEYS = [
   'slotFence',
   'slotClaudeHome',
   'ffuSlotLease',
+  'machineStandard',
   'helperHeal',
   'machineConfig',
   'machineConfigWriters',

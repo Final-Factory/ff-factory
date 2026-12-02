@@ -499,9 +499,15 @@ test('w7001: a fresh install acts only with enforce and the fence on; warn, no f
       const mc = await installMachineConfig(o, id, { l });
       return { mc, j: daemonJson(o, l, id, undefined) };
     };
-    const warn = await run({ workerFence: 'on' });
+    const warn = await run({ workerFence: 'on', machineStandard: 'warn' });
     assert.equal(warn.mc.converge.mode, 'warn');
     assert.equal(warn.j.sandboxIdleStopMinutes, undefined, 'warn only reports');
+    // w7745: a plain install heals, so it turns enforce on (the w7003 turn-on): what it writes is kept and the file takes it.
+    const healed = await run({ workerFence: 'on' });
+    assert.equal(healed.mc.converge.mode, 'enforce');
+    assert.equal(healed.j.machineConfig, 'enforce');
+    assert.ok(healed.mc.converge.adopted, 'the turn-on: the file takes daemon.json');
+    assert.equal(healed.j.sandboxIdleStopMinutes, undefined, 'turning on never takes the file\'s values');
     const unfenced = await run({ machineConfig: 'enforce' });
     assert.match(unfenced.mc.converge.held ?? '', /fence is off/);
     assert.equal(unfenced.j.sandboxIdleStopMinutes, undefined);

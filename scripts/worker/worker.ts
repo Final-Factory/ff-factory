@@ -49,7 +49,8 @@ import { ensureAgentGh, ensureAgentUv } from '../../server/agentUvGh.ts';
 import { ensureAgentPython } from '../../server/agentPython.ts';
 import { gitFence, gitFenceEnv, isGit, REFUSED_EXIT, refusedStderr } from '../../server/safeGit.ts';
 import { daemonNodePinLine, featureFlags } from '../../shared/machineBaseline.ts';
-import { standardGaps, standardLine } from '../../shared/machineStandard.ts';
+import { HEAL, healToStandard, healTurnsConfigOn, machineStandardMode, standardGaps, standardLine, type HealResult, type MachineStandardMode } from '../../shared/machineStandard.ts';
+import { mainCloneWorktrees } from '../../machine/storeLock.ts';
 import type { MachinePlatform } from '../../shared/types.ts';
 import { pathWithFirst, pinnedLfsDir, pinnedNode, placePinnedTools, toolsOnlyRoot, withoutGonePinned } from './unixTools.ts';
 import { leftoverAside, processesNaming, putOldInstallBack, setOldInstallAside } from './reinstallPosix.ts';
@@ -278,6 +279,8 @@ export interface InstallOptions {
   machineConfig?: MachineConfigMode;
   /** w7076, a fresh install's own --machine-config-writers: written as daemon.json's `machineConfigWriters`. */
   machineConfigWriters?: MachineConfigMode;
+  /** w7745, a fresh install's own --machine-standard: written as daemon.json's `machineStandard`; warn keeps the heal off. */
+  machineStandard?: MachineStandardMode;
   /** w7001: the machine config file a test install reads and writes instead of the OS's (machineConfigPath); never a real worker's. */
   machineConfigFile?: string;
   /** A migration replaces the old daemon's service on purpose (worker.ts migrate). */
@@ -2497,6 +2500,8 @@ export interface UpdateFlags {
   machineConfig?: MachineConfigMode;
   /** w7076: daemon.json machineConfigWriters: warn (unset) says who else can write the file; enforce has them hold it under machineConfig enforce, the update repairing first. */
   machineConfigWriters?: MachineConfigMode;
+  /** w7745: daemon.json machineStandard: heal (unset) raises the machine to the switches lothsahn approved (shared/machineStandard.ts HEAL); warn only reports (the way back). */
+  machineStandard?: MachineStandardMode;
   /** The Dev Drive (w900): "on" makes one if the install has none; unset keeps the one it has (an update never makes one on its own). */
   devDrive?: 'on' | 'off';
   devDriveMaxGB?: number;
@@ -2788,6 +2793,27 @@ export function helperHealFlag(v: string | undefined): 'off' | 'warn' | 'on' | u
   if (v === undefined) return undefined;
   if (v !== 'off' && v !== 'warn' && v !== 'on') throw new Error(`--helper-heal is off, warn or on, not "${v}"`);
   return v;
+}
+
+/** `--machine-standard warn|heal` (w7745): anything else is refused, never guessed at. Exported for tests. */
+export function machineStandardFlag(v: string | undefined): MachineStandardMode | undefined {
+  if (v === undefined) return undefined;
+  if (v !== 'warn' && v !== 'heal') throw new Error(`--machine-standard is warn or heal, not "${v}"`);
+  return v;
+}
+
+/** The switches this run's own flags set among the ones the heal raises: left to the flags (an update's flag wins). */
+export function healExplicit(f: object): string[] {
+  return Object.keys(HEAL).filter((k) => (f as Record<string, unknown>)[k] !== undefined);
+}
+
+/** What an install or update says about the heal (w7745). Exported for tests. */
+export function healLines(h: HealResult, turnedConfigOn: boolean): string[] {
+  const out: string[] = [];
+  if (turnedConfigOn) out.push('Machine standard (w7745, heal): turns the machine config to enforce (lothsahn\'s go, 2026-12-02).');
+  if (h.raised.length) out.push(`Machine standard (w7745, heal): raised ${h.raised.length} switch(es) to the standard lothsahn approved (2026-12-02):`, ...h.raised.map((x) => `  ${x}`));
+  if (h.waiting.length) out.push(`Machine standard (w7745, heal): waits for slot repos before it turns on ${h.waiting.join(', ')}; with slot_repos all, idle worktrees become slot repos within minutes, and a later update turns them on.`);
+  return out;
 }
 
 /** `--machine-config warn|enforce` (w6949): anything else is refused, never guessed at. Exported for tests. */
@@ -3315,10 +3341,22 @@ async function updateLocked(root: string, f: UpdateFlags, mayHeal: boolean): Pro
   dropDaemonJsonBefore(configFile);
   // w7080: an --owner account is trusted like the task's user it stands for.
   const trusted = await machineConfigTrustedSids(taskSid, owner);
-  const mc = await machineConfigBefore(config, f, m.machineId, { trustedSids: trusted });
+  // w7745 (lothsahn: "We need the installer to handle all of this so that we can just install and every machine
+  // updates"): the machine standard's heal turns the machine config to enforce (the w7003 turn-on, so daemon.json is kept
+  // and the file takes it), and after the converge raises each switch he approved (shared/machineStandard.ts HEAL) where
+  // this machine runs a weaker stage. This run's own flags still win; machineStandard warn and a test install heal nothing.
+  const testRoot = isTestInstall(m, config);
+  const healPre = machineStandardMode(f.machineStandard ?? config.machineStandard) === 'heal' && !testRoot;
+  const turnsOn = healTurnsConfigOn(config, { heal: healPre, flag: f.machineConfig });
+  const fc: UpdateFlags = turnsOn ? { ...f, machineConfig: 'enforce' } : f;
+  const mc = await machineConfigBefore(config, fc, m.machineId, { trustedSids: trusted });
   for (const line of machineConfigBeforeLines(mc)) say(line);
   if (machineConfigKeepsBefore(mc.converge)) keepDaemonJsonBefore(configFile);
-  const o = planUpdate(l.root, m, mc.converge.daemon, token, { ...f, absoluteWorktrees: rel === 'false', ...(owner ? { owner } : {}) });
+  const healed = healToStandard(process.platform as MachinePlatform, mc.converge.daemon, { heal: machineStandardMode(f.machineStandard ?? mc.converge.daemon.machineStandard) === 'heal' && !testRoot, worktrees: mainCloneWorktrees(l.repo).length, explicit: healExplicit(f) });
+  mc.converge = { ...mc.converge, daemon: { ...healed.daemon, ...(f.machineStandard ? { machineStandard: f.machineStandard } : {}) } };
+  for (const line of healLines(healed, turnsOn)) say(line);
+  if (f.machineStandard) say(`machine standard: ${f.machineStandard}`);
+  const o = planUpdate(l.root, m, mc.converge.daemon, token, { ...fc, absoluteWorktrees: rel === 'false', ...(owner ? { owner } : {}) });
   if (f.workerFence) say(workerFenceLine(f.workerFence));
   if (f.workerCaps) say(`worker caps: ${f.workerCaps}`);
   if (f.transcriptLock) say(`transcript lock: ${f.transcriptLock}`);
@@ -3797,8 +3835,14 @@ export async function machineConfigBefore(
 export async function installMachineConfig(o: InstallOptions, id: string, x: { platform?: NodeJS.Platform; l: Layout }): Promise<{ file: string; converge: MachineConfigConverge; plain: Record<string, unknown>; plainUnitySlotsDir?: string }> {
   const platform = x.platform ?? process.platform;
   const plain = applyWorkerFence({ ...(o.carry ?? {}), ...(o.machineConfig ? { machineConfig: o.machineConfig } : {}), ...(o.machineConfigWriters ? { machineConfigWriters: o.machineConfigWriters } : {}) }, o.workerFence, platform);
-  const mc = await machineConfigBefore(plain, {}, id, { platform, trustedSids: await machineConfigTrustedSids(undefined, o.owner, platform), ...(o.machineConfigFile ? { file: o.machineConfigFile } : {}) });
+  // w7745: an install heals as an update does (the update's comment), so a plain install brings a machine to the standard.
+  const healPre = machineStandardMode(o.machineStandard ?? plain.machineStandard) === 'heal' && !o.noCleanup;
+  const turnsOn = healTurnsConfigOn(plain, { heal: healPre, flag: o.machineConfig });
+  const mc = await machineConfigBefore(plain, turnsOn ? { machineConfig: 'enforce' } : {}, id, { platform, trustedSids: await machineConfigTrustedSids(undefined, o.owner, platform), ...(o.machineConfigFile ? { file: o.machineConfigFile } : {}) });
   for (const line of machineConfigBeforeLines(mc)) say(line.replace('the daemon.json before is kept until the update is seen through', 'the daemon.json without them comes back if the daemon does not connect'));
+  const healed = healToStandard(platform as MachinePlatform, mc.converge.daemon, { heal: machineStandardMode(o.machineStandard ?? mc.converge.daemon.machineStandard) === 'heal' && !o.noCleanup, worktrees: mainCloneWorktrees(x.l.repo).length });
+  mc.converge = { ...mc.converge, daemon: { ...healed.daemon, ...(o.machineStandard ? { machineStandard: o.machineStandard } : {}) } };
+  for (const line of healLines(healed, turnsOn)) say(line);
   // daemonJson reads voice from the daemon.json in place when the carry has none (existingVoice): the put-back's voice is
   // the one from before the file, so it is kept here, before the install writes daemon.json.
   const back = 'voice' in plain ? plain : { ...plain, voice: existingVoice(x.l) };
@@ -3864,8 +3908,8 @@ function machineConfigActLines(mc: { file: string; converge: MachineConfigConver
   if (c.held && forWriters) return [`WARNING: machine config (w7076, enforce): ${mc.file} held for its writers, not acted on: ${c.held}${mc.writers!.startsWith(WRITERS_UNREAD) ? '' : ', still after its repair'}. daemon.json is kept as it was; fix the file's permissions, or set machine_update machine_config_writers warn (its values are then taken, the writers only said).`];
   if (c.held) return [`WARNING: machine config (w6949, enforce): ${mc.file} not acted on: ${c.held}. daemon.json is kept as it was; fix or remove the file, or set machine_update machine_config warn.`];
   if (c.adopted) {
-    if (!c.adopted.length) return [`Machine config (w6949, enforce): turned on; daemon.json already matches ${mc.file}.`];
-    return [`Machine config (w6949, enforce): turned on, so daemon.json is kept and ${mc.file} takes its ${c.adopted.length} value(s) the file differs on (w7003):`, ...c.adopted.map((x) => `  ${x}`)];
+    if (!c.adopted.length) return [`Machine config (w6949, enforce): turned on; daemon.json already matches ${mc.file}, and its portal values are taken afresh from the portal (w7745).`];
+    return [`Machine config (w6949, enforce): turned on, so daemon.json is kept and ${mc.file} takes its ${c.adopted.length} value(s) the file differs on (w7003), and its portal values are taken afresh from the portal (w7745):`, ...c.adopted.map((x) => `  ${x}`)];
   }
   const kept = (c.kept ?? []).map((x) => `Machine config (w6949, enforce): ${x}.`);
   if (!c.changed.length) return [`Machine config (w6949, enforce): daemon.json already matches ${mc.file}${kept.length ? ' but for its fence' : ''}.`, ...kept];
@@ -3956,7 +4000,7 @@ function standardSay(l: Layout) {
     const cfg = JSON.parse(fs.readFileSync(path.join(l.daemon, 'daemon.json'), 'utf8')) as Record<string, unknown>;
     const os_ = process.platform as MachinePlatform;
     const line = standardLine(standardGaps(os_, featureFlags(cfg, { root: l.root, home: os.homedir() })));
-    say(line ? `WARNING: machine standard (w7745, warn only): off the ${os_} standard: ${line}. Nothing was changed.` : 'Machine standard (w7745): daemon.json is on the standard.');
+    say(line ? `WARNING: machine standard (w7745): off the ${os_} standard: ${line}. Only the switches lothsahn approved are healed (machineStandard heal); the rest are reported.` : 'Machine standard (w7745): daemon.json is on the standard.');
   } catch (e) {
     say(`Machine standard (w7745): not read (${(e as Error).message}); nothing was changed.`);
   }
@@ -4537,6 +4581,7 @@ const USAGE = `node scripts/worker/worker.ts <install|update|reinstall|uninstall
             [--worker-fence on|off] [--machine-config warn|enforce] [--machine-config-file <test file>] (w7001, docs/machine-config.md:
              enforce with the fence on takes this machine's config file's chosen keys into the new daemon.json)
             [--machine-config-writers warn|enforce] (w7076: daemon.json machineConfigWriters, as on the update)
+            [--machine-standard warn|heal] (w7745: daemon.json machineStandard, as on the update)
   update    [--max-sandboxes N] [--max-agents-per-sandbox N] [--max-unity N] (only to change them)
             [--ref portal|main|<commit> (the daemon code; default: the commit the portal runs)] [--source <checkout>]
             [--owner <user> (Windows, elevated: default the user the daemon's task runs as)] [--no-firewall] [--no-ssh]
@@ -4625,6 +4670,10 @@ const USAGE = `node scripts/worker/worker.ts <install|update|reinstall|uninstall
             [--machine-config-writers warn|enforce] (w7076: warn says who else can write this machine's config file; enforce,
              under --machine-config enforce, repairs its permissions and holds the file if others can still write it; warn is
              the way back; daemon.json machineConfigWriters; send enforce only with lothsahn's go; default: as daemon.json has it)
+            [--machine-standard warn|heal] (w7745, every OS: heal (unset) raises this machine to the switches lothsahn approved
+             wherever it runs a weaker stage, turns the machine config to enforce, and turns storeLock and runnerPlace on once
+             the main clone has no worktrees left; warn only reports, the way back; daemon.json machineStandard;
+             docs/machine-config.md "The heal (w7745)")
             [--runner-priority off|warn|enforce] (w6163, Windows: enforce sets the ffu CI runners' scheduled tasks to priority 4 and raises
              their listeners to Normal, warn only logs what it reads, the recovery, off stops it; daemon.json runnerPriority;
              default: as daemon.json has it, the daemon's own default if it has none)
@@ -4715,6 +4764,7 @@ export async function main(argv = process.argv.slice(2)) {
     const workerFence = flags.has('worker-fence') ? workerFenceFlag('') : workerFenceFlag(opts['worker-fence']);
     const machineConfig = flags.has('machine-config') ? machineConfigFlag('') : machineConfigFlag(opts['machine-config']);
     const machineConfigWriters = flags.has('machine-config-writers') ? machineConfigWritersFlag('') : machineConfigWritersFlag(opts['machine-config-writers']);
+    const machineStandard = flags.has('machine-standard') ? machineStandardFlag('') : machineStandardFlag(opts['machine-standard']);
     const firewallSuffix = firewallSuffixFlag(opts['firewall-suffix']);
     if (!opts.root || !opts['portal-url'] || !flags.has('credential-stdin')) throw new Error(USAGE);
     await install({
@@ -4746,6 +4796,7 @@ export async function main(argv = process.argv.slice(2)) {
       ...(workerFence ? { workerFence } : {}),
       ...(machineConfig ? { machineConfig } : {}),
       ...(machineConfigWriters ? { machineConfigWriters } : {}),
+      ...(machineStandard ? { machineStandard } : {}),
       ...(opts['machine-config-file'] ? { machineConfigFile: path.resolve(opts['machine-config-file']) } : {}),
     });
   } else if (cmd === 'update') {
@@ -4779,6 +4830,7 @@ export async function main(argv = process.argv.slice(2)) {
     const helperHeal = flags.has('helper-heal') ? helperHealFlag('') : helperHealFlag(opts['helper-heal']);
     const machineConfig = flags.has('machine-config') ? machineConfigFlag('') : machineConfigFlag(opts['machine-config']);
     const machineConfigWriters = flags.has('machine-config-writers') ? machineConfigWritersFlag('') : machineConfigWritersFlag(opts['machine-config-writers']);
+    const machineStandard = flags.has('machine-standard') ? machineStandardFlag('') : machineStandardFlag(opts['machine-standard']);
     // w6665: the helpers it adds are Windows' (firewall groups, player-slot file, administrators_authorized_keys).
     await update(opts.root, {
       maxSandboxes: opt('max-sandboxes'),
@@ -4817,6 +4869,7 @@ export async function main(argv = process.argv.slice(2)) {
       ...(helperHeal ? { helperHeal } : {}),
       ...(machineConfig ? { machineConfig } : {}),
       ...(machineConfigWriters ? { machineConfigWriters } : {}),
+      ...(machineStandard ? { machineStandard } : {}),
       ...devDriveFlags(opts, flags),
     });
   } else if (cmd === 'reinstall') {
