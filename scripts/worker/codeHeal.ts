@@ -65,31 +65,62 @@ export async function script(what: string, platform: NodeJS.Platform, text: stri
   return r.out;
 }
 
-/** w7646: how recent a write to a daemon's log must be for it to count as alive and still starting (daemonLogWatch). */
+/** w7646: how recent a daemon's own log line must be for it to count as alive and still starting (daemonLogWatch). */
 export const DAEMON_BUSY_MS = 5 * 60_000;
+/** w7646: more new daemon starts than this seen by one watch is a daemon that keeps dying at start (a crash loop), not a slow one. */
+export const DAEMON_LOOP_STARTS = 2;
+/** The daemon's own lines start with its ISO time (machine/daemon.ts log); each start writes the probe guard's line first (w6784). */
+const STAMPED = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z) (.*)$/;
+const START = /^probe guard: /;
+const WATCH_TAIL = 256 << 10;
+
+function logTailText(file: string): string | undefined {
+  try {
+    const fd = fs.openSync(file, 'r');
+    try {
+      const size = fs.fstatSync(fd).size;
+      const len = Math.min(size, WATCH_TAIL);
+      const b = Buffer.alloc(len);
+      fs.readSync(fd, b, 0, len, size - len);
+      return b.toString('utf8');
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return undefined;
+  }
+}
 
 /**
- * w7646: whether a daemon the portal does not see yet is alive and still starting: its log (<appDir>/logs/daemon.log) grew
- * or was written within DAEMON_BUSY_MS. Each call reads the file's size and time; a change seen between two calls counts
- * from when it was seen (a clock or a timestamp that lags). The update job (linkJob.ts) and the installer's update
- * (worker.ts) neither restart nor give up on such a daemon: on LothDesktop (2026-12-02) a daemon filling its slot homes
- * before it connected was restarted three times and began again each time.
+ * w7646: whether a daemon the portal does not see yet is alive and still starting. Its log (<appDir>/logs/daemon.log) must
+ * show a start of its own (the probe guard's line, the first a daemon writes, w6784) stamped at or after `since` (when the
+ * update began), and a line of the daemon's own (stamped with its time) written within DAEMON_BUSY_MS or new since the last
+ * look (counted from when it was seen, for a stamp that lags). Unstamped text (a crash's stack, a supervisor's note) is no
+ * progress, a daemon that never got to its start is not busy, and more than DAEMON_LOOP_STARTS starts since `since` (counted
+ * across looks: on Windows each start moves the last run's log aside) is a crash loop, not busy either, so the caller
+ * restarts or rolls back. The update job (linkJob.ts) and the installer's update (worker.ts) neither restart nor give up on
+ * a busy daemon: on LothDesktop (2026-12-02) a daemon filling its slot homes before it connected was restarted three times
+ * and began again each time.
  */
-export function daemonLogWatch(logFile: string, now: () => number = Date.now): () => boolean {
-  let last: string | undefined;
+export function daemonLogWatch(logFile: string, now: () => number = Date.now, since: number = now()): () => boolean {
+  let lastStamp: string | undefined;
   let changedAt = 0;
+  const seen = new Set<string>();
   return () => {
-    let st: fs.Stats;
-    try {
-      st = fs.statSync(logFile);
-    } catch {
-      return false;
-    }
+    const text = logTailText(logFile);
+    if (text === undefined) return false;
     const t = now();
-    const sig = `${st.size}:${st.mtimeMs}`;
-    if (last !== undefined && sig !== last) changedAt = t;
-    last = sig;
-    return t - Math.max(changedAt, st.mtimeMs) < DAEMON_BUSY_MS;
+    let newest: string | undefined;
+    for (const line of text.split(/\r?\n/)) {
+      const m = STAMPED.exec(line);
+      if (!m) continue;
+      newest = m[1];
+      if (START.test(m[2]) && Date.parse(m[1]) >= since) seen.add(line);
+    }
+    if (seen.size === 0 || seen.size > DAEMON_LOOP_STARTS || newest === undefined) return false;
+    if (lastStamp !== undefined && newest !== lastStamp) changedAt = t;
+    lastStamp = newest;
+    return t - Math.max(changedAt, Date.parse(newest)) < DAEMON_BUSY_MS;
   };
 }
 

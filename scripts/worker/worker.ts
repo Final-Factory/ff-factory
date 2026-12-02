@@ -3338,6 +3338,7 @@ async function updateLocked(root: string, f: UpdateFlags, mayHeal: boolean): Pro
   }
   const code = await updateSource(l, f, portalUrl);
   say(`The daemon code: ff-factory ${code.commit.slice(0, 12)}${f.source ? ` from ${f.source}` : f.ref && f.ref !== 'portal' ? ` (${f.ref})` : ' (the commit the portal runs)'}.`);
+  const installStart = Date.now();
   const installed = await install(o, code.from, 'all', facts);
   const onDisk = daemonVersionIn(l);
   if (!sameCommit(onDisk, code.commit)) {
@@ -3357,7 +3358,7 @@ async function updateLocked(root: string, f: UpdateFlags, mayHeal: boolean): Pro
   // w7646: a new daemon the portal does not see yet is waited for, never restarted, while its log grows (it is starting: on
   // LothDesktop, 2026-12-02, its slot homes took 26 min at a full CPU, and this restart, three times, began them again).
   // One that writes nothing for UPDATE_WAIT.quietMs is restarted once, and given that long again.
-  const busy = daemonLogWatch(path.join(l.logs, 'daemon.log'));
+  const busy = daemonLogWatch(path.join(l.logs, 'daemon.log'), Date.now, installStart);
   const t0 = Date.now();
   let restartedAt: number | undefined;
   if (!installed) {

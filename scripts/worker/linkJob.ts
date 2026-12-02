@@ -302,7 +302,9 @@ function realDeps(job: UpdateJob, say: (l: string) => void): JobDeps {
   const platform = process.platform;
   const svc = { task: job.service, only: true };
   const restart = () => restartDaemon(job.appDir, job.service, platform);
-  const busy = daemonLogWatch(path.join(job.appDir, 'logs', 'daemon.log'));
+  // A start of the daemon's since the job was made counts (a resumed job keeps it); an unreadable time is now.
+  const made = Date.parse(job.createdAt);
+  const busy = daemonLogWatch(path.join(job.appDir, 'logs', 'daemon.log'), Date.now, Number.isFinite(made) ? made : Date.now());
   return {
     say,
     busy,

@@ -497,23 +497,35 @@ test('w7646: a settings update (the same commit before and after) puts no code b
   assert.match(r.note ?? '', /came online on bbbbbbbbb later than the installer waited \(a settings update: no code to put back\)/);
 });
 
-test('w7646: daemonLogWatch: busy while the log was written lately or changes between looks; not when it is still or gone', async () => {
-  const { daemonLogWatch, DAEMON_BUSY_MS } = await import('./codeHeal.ts');
+test('w7646: daemonLogWatch: busy while the daemon writes its own stamped lines; not when still, gone, unstamped or crash-looping', async () => {
+  const { daemonLogWatch, DAEMON_BUSY_MS, DAEMON_LOOP_STARTS } = await import('./codeHeal.ts');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'w7646-log-'));
   const log = path.join(dir, 'daemon.log');
-  let t = Date.now();
-  const busy = daemonLogWatch(log, () => t);
+  let t = Date.parse('2026-12-02T08:00:00.000Z');
+  const at = (ms: number) => new Date(ms).toISOString();
+  const busy = daemonLogWatch(log, () => t, t);
   assert.equal(busy(), false, 'no log');
-  fs.writeFileSync(log, 'a\n');
-  assert.equal(busy(), true, 'just written');
+  fs.writeFileSync(log, `${at(t - 60_000)} probe guard: warn (w6784)\n${at(t - 1000)} the old daemon, still writing\n`);
+  assert.equal(busy(), false, "the old daemon's lines (its start before the update) are not the new one starting");
+  fs.appendFileSync(log, 'link-e2e: this daemon exits at start\n');
+  assert.equal(busy(), false, 'nor is a new daemon that dies before its start line');
+  fs.writeFileSync(log, `${at(t)} probe guard: warn (w6784)\n`);
+  assert.equal(busy(), true, 'a start just written');
   t += DAEMON_BUSY_MS + 1000;
-  const old = (Date.now() - DAEMON_BUSY_MS - 60_000) / 1000;
-  fs.utimesSync(log, old, old);
-  assert.equal(busy(), true, 'its time changed since the last look (counted from when it was seen)');
+  assert.equal(busy(), false, 'no stamped line for longer than DAEMON_BUSY_MS');
+  fs.appendFileSync(log, `${at(t - DAEMON_BUSY_MS - 60_000)} slot homes: slot3 seeded in 70.1 s\n`);
+  assert.equal(busy(), true, 'a new stamped line since the last look, whatever its stamp says');
   t += DAEMON_BUSY_MS + 1000;
-  assert.equal(busy(), false, 'still for longer than DAEMON_BUSY_MS');
-  fs.appendFileSync(log, 'b\n');
-  fs.utimesSync(log, old, old);
-  assert.equal(busy(), true, 'it grew, whatever its time says');
+  assert.equal(busy(), false);
+  fs.appendFileSync(log, 'link-e2e: this daemon exits at start\n    at file:///x/daemon.ts:1:1\n');
+  assert.equal(busy(), false, 'unstamped text (a crash) is no progress');
+  fs.appendFileSync(log, `${at(t)} slot homes: slot4 seeded in 80.2 s\n`);
+  assert.equal(busy(), true);
+  // Windows moves the last run's log aside at each start: a fresh log per start, counted across looks.
+  for (let i = 2; i <= DAEMON_LOOP_STARTS + 1; i++) {
+    t += 5000;
+    fs.writeFileSync(log, `${at(t)} probe guard: warn (w6784)\n${at(t + 10)} then it dies\n`);
+    assert.equal(busy(), i <= DAEMON_LOOP_STARTS, `start ${i}: ${i <= DAEMON_LOOP_STARTS ? 'a restart or two is still a start' : 'a crash loop'}`);
+  }
   fs.rmSync(dir, { recursive: true, force: true });
 });
