@@ -1374,7 +1374,9 @@ without one means it is off or failing, worth a person's look.
      **A run started by hand at the head counts as its CI** (w7760): when the pull request's checks list nothing, every
      Actions run at the head commit is read, any event (a `workflow_dispatch` run included), from the `head_sha` search,
      else the newest 100 runs unfiltered, else the commit's check suites (w6158): one unfinished holds the gate as running
-     (w3527), and all finished end it as CI's own finish, green or red (`queuedRunsOr`). Before, finished runs left "no
+     (w3527), and all finished end it as CI's own finish, red or passed (`queuedRunsOr`), but never as green: the pull
+     request's own workflows (a path-filtered one such as `vm-scripts.yml`) may not have run, so merge on green (w2045)
+     does not merge on it and the worker decides. Before, finished runs left "no
      checks yet": during that incident ff-factory#1859's run 46934279952 (at 33ac05d) and #1867's run 46934122636 (at
      9a7a677), both started by hand and both green, were in no pull request's checks and missing from the `head_sha`
      search, and each woke its worker to push again 10 minutes later.

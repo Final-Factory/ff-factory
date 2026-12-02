@@ -284,7 +284,8 @@ test('w7760: a hand-started (workflow_dispatch) run at the head counts as the pu
   const green = await ghChecks(ref, gh('completed', 'success').run);
   assert.equal(green.none, undefined, 'not "no CI run"');
   assert.equal(green.done, true);
-  assert.equal(green.green, true, 'only the run at this head counts (the other head failed)');
+  assert.equal(green.failed, undefined, 'only the run at this head counts (the other head failed)');
+  assert.equal(green.green, undefined, 'finished, but not green: merge on green does not merge on a hand-started run');
   assert.equal(green.head, head);
   const red = await ghChecks(ref, gh('completed', 'failure').run);
   assert.equal(red.done, true);

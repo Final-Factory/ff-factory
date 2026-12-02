@@ -3121,7 +3121,7 @@ LothDesktop and Beast, not just when BEAST is full").
       10 minutes; a run that appears is waited on as ever, and with still none the worker is woken 10 minutes after the
       incident ends (6 hours from the push at most); a status page that cannot be read changes nothing. A run at the head
       that the pull request's checks do not list, such as one started by hand (`workflow_dispatch`), is that head's CI,
-      running or finished ([orchestrators.md](orchestrators.md), the `ci:` wait, item 6). It is then placed again like any released worker: its own sandbox if it is
+      running or finished (never green for merge on green: the worker merges) ([orchestrators.md](orchestrators.md), the `ci:` wait, item 6). It is then placed again like any released worker: its own sandbox if it is
       still free, else another free one **on the same machine**, switched to its branch, so red CI gets it a sandbox to
       fix in. Never another machine: its conversation lives there (the Claude Code session file), and placement rules
       are not touched;

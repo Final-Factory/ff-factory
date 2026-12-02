@@ -1447,9 +1447,12 @@ async function queuedRunsOr(none: CiState, ref: string, repo: string, head: stri
   // pull_request run for the push is not in the pull request's checks: measured 2026-12-02 on Final-Factory/ff-factory#1859
   // (run 46934279952 at 33ac05d) and #1867 (run 46934122636 at 9a7a677), both finished green, both absent from the
   // head_sha filter and found only in the unfiltered list. Read as "no checks yet", each woke its worker to push again.
+  // Their finish ends the wait, but never as `green`: the pull request's own workflows (path-filtered ones such as
+  // vm-scripts.yml, the merge with its base) may not have run, so merge on green (clearAll) leaves the merge to the worker.
   if (at.length) {
-    const s = runsState({ workflow_runs: at }, ref, head);
-    return { ...s, text: `${s.text} (runs at the head; the pull request lists no checks for it)` };
+    const { green: _green, ...s } = runsState({ workflow_runs: at }, ref, head);
+    const passed = _green ? "; FF Factory does not merge on these by itself, since the pull request's own workflows may not have run" : '';
+    return { ...s, text: `${s.text} (runs at the head that the pull request's checks do not list, such as one started by hand${passed})` };
   }
   return none;
 }

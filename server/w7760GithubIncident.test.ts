@@ -7,8 +7,9 @@ import assert from 'node:assert/strict';
 import { BLOCKER_STUCK_MS, blockerVerdict, CI_NO_RUN_MS, type BlockerFacts } from '../shared/blockers.ts';
 import type { WorkBlocker } from '../shared/types.ts';
 import { ciIncidentsIn, GithubStatus, GITHUB_STATUS_URL, STATUS_STALE_MS, type GithubStatusRead } from './githubStatus.ts';
-import { BlockerWatch, INCIDENT_READ_MAX_MS } from './blockerWatch.ts';
-import { agentsRoom, putRequests, setupOnMachine, startedFor } from './orchestratorsTestKit.ts';
+import { BlockerWatch, ghChecks, INCIDENT_READ_MAX_MS } from './blockerWatch.ts';
+import type { RunResult } from './proc.ts';
+import { agentsRoom, mergeOnGreenArm, ownPrs, putRequests, setupOnMachine, startedFor } from './orchestratorsTestKit.ts';
 
 // The shape githubstatus.com answered on 2026-12-02 at 17:20Z (cut to the fields read), plus an unrelated Copilot incident.
 const ACTIONS = {
@@ -257,4 +258,39 @@ test('w7760: with no incident open, or the status page unreachable, the no-run w
     assert.match((await watch.tick()).get('w1')!, /^clear: no CI run exists for PR #1864's head c0ffee1 11 min after it was pushed/);
     assert.equal(store.work.get('w1')!.log.filter((l) => l.includes('waiting on GitHub')).length, 0);
   }
+});
+
+test("w7760: a hand-started run at the head ends the wait, and merge on green does not merge on it (the PR's own workflows may not have run)", async (t) => {
+  const head = 'abc1234def5678';
+  const pr = 'Final-Factory/ff-factory#1859';
+  const runs: { id: number; name: string; event: string; status: string; conclusion: string | null; head_sha: string }[] = [];
+  const run = async (cmd: string, args: string[]): Promise<RunResult> => {
+    const line = [cmd, ...args.filter((a) => a !== '-i')].join(' ');
+    const out = /statusCheckRollup/.test(line) ? { state: 'OPEN', statusCheckRollup: [], headRefOid: head }
+      : /actions\/runs\?head_sha=/.test(line) ? { total_count: 0, workflow_runs: [] }
+      : /actions\/runs\?per_page=100$/.test(line) ? { workflow_runs: runs }
+      : /check-suites/.test(line) ? { check_suites: [] } : undefined;
+    return out ? { code: 0, stdout: JSON.stringify(out), stderr: '' } : { code: 1, stdout: '', stderr: `unexpected: ${line}` };
+  };
+  const own = ownPrs(head);
+  const env = await setupOnMachine(t);
+  const { store, agents, o } = env;
+  agentsRoom(agents, ['pc']);
+  putRequests(store, [{ id: 'w1' }]);
+  mergeOnGreenArm(o, (id) => id === 'w1');
+  const merges: string[] = [];
+  const watch = new BlockerWatch({ store, orchestrators: o, prHealth: own, ci: (ref) => ghChecks(ref, run), merge: async (ref) => void merges.push(ref) });
+  env.agents.prHealth = own;
+  const a = await startedFor(env, 'w1');
+  await a.h.blocked_on!({ request: 'w1', prs: [`ci:${pr}`], head, what: 'CI on PR #1859' });
+  await a.h.blocked_on!({ request: 'w1', prs: [`ci:${pr}`], head, what: 'CI on PR #1859', merge_on_green: 'DONE: w1\nLearned: nothing new' });
+  assert.ok(store.work.get('w1')!.blocked!.mergeOnGreen, 'armed');
+  runs.push({ id: 46934279952, name: 'CI', event: 'workflow_dispatch', status: 'completed', conclusion: 'success', head_sha: head });
+  await watch.tick();
+  assert.deepEqual(merges, [], 'not merged by FF Factory');
+  const w = store.work.get('w1')!;
+  assert.notEqual(w.status, 'blocked', "the wait ended on the run's finish");
+  assert.notEqual(w.status, 'done');
+  assert.ok(w.log.some((l) => /unblocked .*all 1 workflow runs passed .*started by hand; FF Factory does not/.test(l)), w.log.slice(-3).join(' | '));
+  void agents.waker.cancel(a.id);
 });
