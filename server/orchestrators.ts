@@ -4949,10 +4949,12 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       // w4468: a pair run waits for the computers its pair mark lets on, not for those named (queuedNeeds): w4462, queued for
       // lothdesktop or beast, was never started on biscuit, which had room.
       if (pair && !pair.started && !pin) needs.splice(0);
-      // w1944: room on a computer it cannot run on (a Mac for an MP scenario) does not refuse the queue.
-      const fitting = roomForWork(facts, { ...w, pair }, needs);
       // w1944: room that queued work ahead of it takes (one free sandbox, older requests that fit it) is not its: it queues.
       const share = roomShares([...this.store.work.values()], this.liveRoom(facts), { w: { ...w, pair }, wanted: needs })?.get(w.id);
+      // w1944: room on a computer it cannot run on (a Mac for an MP scenario) does not refuse the queue. w7548: with the ffu
+      // pass its share made, so the refusal names the computer the share gives it, first.
+      const fitting = roomForWork(facts, { ...w, pair }, needs, share);
+      if (share?.gets) fitting.ids.sort((x, y) => Number(y === share.gets) - Number(x === share.gets));
       const ahead = fitting.ids.length && share && !share.gets ? fitting.ids : [];
       // w2358: a sandbox start_agent would refuse it (held for an older pair run or for timed work) is no room for it either:
       // w2362's queue was refused "beast has room" at 08:45Z while start_agent refused beast/slot1, held for w2360's pair run.
@@ -10401,7 +10403,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       const since = Date.parse(w.queuedFor?.at ?? w.updatedAt) || now;
       if (now - since < ROOM_GRACE_MS || now - (this.roomFlags.get(w.id) ?? 0) < 3_600_000) continue;
       // w1944: only computers it can run on (no Mac for an MP scenario, no m5 for timed work), whose room has stood a while.
-      const stood = roomStood(facts, needsOf(w), roomForWork(facts, w, queuedNeeds(w)).ids, now);
+      const stood = roomStood(facts, needsOf(w), roomForWork(facts, w, queuedNeeds(w), shares?.get(w.id)).ids, now);
       // w2358: nor where its start would be refused for a hold (an older pair run's or timed work's last free sandbox).
       const held = this.heldOn(w, w.pair, stood);
       const on = stood.filter((id) => !held.some((h) => h.id === id));
@@ -10417,7 +10419,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       if (!w.legs?.length || !isOpen(w) || w.status === 'queued' || !theirs(`${w.id}:leg`)) continue;
       if (now - (this.roomFlags.get(`${w.id}:leg`) ?? 0) < 3_600_000) continue;
       const late = w.legs.filter((l) => now - (Date.parse(l.at) || now) >= ROOM_GRACE_MS);
-      const on = roomStood(facts, needsOf(w), [...new Set(late.flatMap((l) => roomForWork(facts, w, l.needs).ids))], now);
+      const on = roomStood(facts, needsOf(w), [...new Set(late.flatMap((l) => roomForWork(facts, w, l.needs, shares?.get(`${w.id}:leg`)).ids))], now);
       if (!on.length) continue;
       this.roomFlags.set(`${w.id}:leg`, now);
       this.stamp(w, `flagged: its ${legsName(late)} is queued for capacity while ${on.join(', ')} ${on.length > 1 ? 'have' : 'has'} ${needsOf(w) === 'agent' ? 'an agent slot' : 'room'} (${nums(on)} at this time)`);

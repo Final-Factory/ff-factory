@@ -1,7 +1,7 @@
 import { WORK_PRIORITIES, type AgentIntegrity, type BenchLock, type BenchQueueReport, type PlayerCacheReport, type WorkItem, type WorkPair, type WorkPriority } from '../shared/types.ts';
 import type { SteamClient } from '../shared/steam.ts';
 import { windowLacks, type DesktopSession } from '../shared/desktop.ts';
-import { admitsPriority, holdLetsThrough, minPriorityText, MIN_PRIORITIES, reservedText, pairRoom, ROOM_STAND_MS, unfitWhy, legacyUnfitWhy, type MinPriority, type ReservedRoom, type RoomFit } from '../shared/capacity.ts';
+import { admitsPriority, ffuSlotsPass, holdLetsThrough, minPriorityText, MIN_PRIORITIES, reservedText, pairRoom, ROOM_STAND_MS, unfitWhy, legacyUnfitWhy, type MinPriority, type ReservedRoom, type RoomFit } from '../shared/capacity.ts';
 
 /**
  * Where new work has room (w416, Lothsahn: "make sure jobs are getting scheduled on LothDesktop", then "Game work should
@@ -86,6 +86,10 @@ export interface Computer {
   playerCache?: PlayerCacheReport;
   /** w3396 (shared/capacity.ts cargoShortOf): its sandbox drive is under the free space a new FFU (cargo) worker needs. */
   cargoShort?: string;
+  /** w7548 (shared/capacity.ts ffuSlotsFullOf): every ffu build slot it may have is held, so a new FFU worker there waits for one. */
+  ffuSlotsFull?: string;
+  /** w7548 (ffuSlotFreeOf): its daemon reports an ffu build slot to take, or room to make one. */
+  ffuSlotFree?: boolean;
   /**
    * The legs requests hold for it in the ledger (w1863, WorkItem.legs), by priority then oldest: work already promised the
    * next place there, so they count as its queued timed work and the Capacity block names them.
@@ -168,6 +172,11 @@ export interface PlacementPrefs {
    */
   priority?: WorkPriority;
   /**
+   * w7548: the work being placed is FFU work (shared/capacity.ts isCargoRepo): a computer whose ffu build slots are all held
+   * (Computer.ffuSlotsFull) loses to one with room and a slot to take, before placement.prefer and the spread (forFfu).
+   */
+  ffu?: boolean;
+  /**
    * The load, %, at which a computer counts as full for the first pass of placement (w2054, config placement.spillAtPercent,
    * default SPILL_AT_PCT): new work goes to the first one in placement.prefer under it, then to the overflow computers under
    * it, and only when every one is at it or over to placement.prefer's order up to real capacity. 100 turns the tiers off.
@@ -192,6 +201,9 @@ export const lowestPriority = (work: readonly { priority: WorkPriority }[]): Wor
 
 /** The placement settings for work of `priority` (w1643): the same, with the priority minPriority is read against. */
 export const forPriority = (prefs: PlacementPrefs, priority: WorkPriority | undefined): PlacementPrefs => (priority ? { ...prefs, priority } : prefs);
+
+/** `prefs` for placing FFU work (w7548, PlacementPrefs.ffu), when `ffu`. */
+export const forFfu = (prefs: PlacementPrefs, ffu: boolean): PlacementPrefs => (ffu ? { ...prefs, ffu: true } : prefs);
 
 /**
  * `prefs` for placing a worker of `ids` (w6876): without the holds whose exceptions let one of them through (holdLetsThrough),
@@ -487,7 +499,7 @@ export function slotsOf(p: Computer, kind: NeedKind): number {
 }
 
 /** What decides which work can run on `p` (RoomNow.fit, shared/capacity.ts unfitWhy). */
-export const fitOf = (p: Computer): RoomFit => ({ ...(p.platform ? { platform: p.platform } : {}), ...(p.noTimedRuns ? { noTimedRuns: p.noTimedRuns } : {}), ...(p.noPlayers ? { noPlayers: p.noPlayers } : {}), ...(p.steam ? { steam: p.steam } : {}), ...(p.desktop ? { desktop: p.desktop } : {}), ...(p.cargoShort ? { cargoShort: p.cargoShort } : {}), ...(p.playerCache?.entries.length ? { playerCache: p.playerCache } : {}), ...(p.fence ? { fence: p.fence } : {}), ...(p.agentIntegrity ? { agentIntegrity: p.agentIntegrity } : {}), ...(p.agentIntegrityWhy ? { agentIntegrityWhy: p.agentIntegrityWhy } : {}) });
+export const fitOf = (p: Computer): RoomFit => ({ ...(p.platform ? { platform: p.platform } : {}), ...(p.noTimedRuns ? { noTimedRuns: p.noTimedRuns } : {}), ...(p.noPlayers ? { noPlayers: p.noPlayers } : {}), ...(p.steam ? { steam: p.steam } : {}), ...(p.desktop ? { desktop: p.desktop } : {}), ...(p.cargoShort ? { cargoShort: p.cargoShort } : {}), ...(p.ffuSlotsFull ? { ffuSlotsFull: p.ffuSlotsFull } : {}), ...(p.ffuSlotFree ? { ffuSlotFree: true } : {}), ...(p.playerCache?.entries.length ? { playerCache: p.playerCache } : {}), ...(p.fence ? { fence: p.fence } : {}), ...(p.agentIntegrity ? { agentIntegrity: p.agentIntegrity } : {}), ...(p.agentIntegrityWhy ? { agentIntegrityWhy: p.agentIntegrityWhy } : {}) });
 
 /**
  * Whether pair run `w` could ever get all its legs at once (w3530): pairRoom over every computer that is online and not held
@@ -675,6 +687,21 @@ function spread(open: Computer[], last: string | undefined, kind: NeedKind): { p
  * (w1098) only an agent slot; both go through hasRoomFor.
  */
 export function pickComputer(places: readonly Computer[], last?: string, prefs: PlacementPrefs = {}, kind: NeedKind = 'game', workflows = false, live: boolean | FirstKind = false): { pick: Computer; why: string } | undefined {
+  if (prefs.ffu) {
+    // w7548: FFU work passes over a computer whose ffu build slots are all held (its worker would wait 30 to 60 minutes for
+    // one) while a computer it may use has room and a slot to take; with none, it is placed as any other work. A hold, the
+    // avoid list and the gates below still apply to the computers left.
+    const rest = { ...prefs, ffu: false };
+    const hold = holdOf(prefs);
+    const avoid = avoidOf(prefs);
+    const usable = (p: Computer) => hasRoomFor(p, kind) && !hold.has(p.id) && !avoid.has(p.id);
+    const full = places.filter((p) => p.ffuSlotsFull && usable(p));
+    if (full.length && places.some((p) => p.ffuSlotFree && usable(p))) {
+      const p = pickComputer(places.filter((x) => !x.ffuSlotsFull), last, rest, kind, workflows, live);
+      if (p) return { pick: p.pick, why: `FFU work, and ${full.map((x) => `${x.id}: ${x.ffuSlotsFull}`).join('; ')}: passed over for a computer with an ffu slot to take; ${p.why}` };
+    }
+    return pickComputer(places, last, rest, kind, workflows, live);
+  }
   const firstKind: FirstKind | undefined = live === true ? 'live' : live || undefined;
   if (firstKind?.startsWith('timed') && kind === 'game') {
     const t = pickTimed(places, prefs, firstKind as TimedKind);
@@ -892,6 +919,17 @@ export function windowLine(places: readonly Computer[], last?: string, prefs: Pl
   return `Next work that draws a window (a capture, a screenshot, play mode, the FFU client's window; decide_work window true or false says it outright): ${p ? `${p.pick.id} (${p.why})` : 'no computer with an unlocked screen has room now: it waits Queued'}. Never on ${locked.map((x) => x.id).join(', ')} (${why}): a window there draws no frames. Headless work (batchmode, EditMode tests, code) still goes there, and a locked screen is never a person's ask.`;
 }
 
+/**
+ * Where the next FFU work goes (w7548), only while some online computer has every ffu build slot held: such work goes to a
+ * computer with a slot to take when one has room. Undefined when no computer's slots are all held.
+ */
+export function ffuLine(places: readonly Computer[], last?: string, prefs: PlacementPrefs = {}): string | undefined {
+  const full = places.filter((p) => p.online && p.ffuSlotsFull);
+  if (!full.length) return undefined;
+  const p = pickComputer(places, last, forFfu(prefs, true), 'agent');
+  return `Next FFU work (w7548): ${p ? `${p.pick.id} (${p.why})` : 'no computer has room now'}. ${full.map((x) => `${x.id}: ${x.ffuSlotsFull}`).join('; ')}: FFU work goes to a computer with room and an ffu slot to take first, and there only when none has one.`;
+}
+
 /** The capacity block list_sandboxes and system_status start with: one line per computer, then where the next goes. */
 export function capacityLines(places: readonly Computer[], last?: string, prefs: PlacementPrefs = {}): string[] {
   if (!places.length) return [];
@@ -922,7 +960,8 @@ export function capacityLines(places: readonly Computer[], last?: string, prefs:
   const timed = timedLine(places, last, base);
   const reserved = reservedLine(places, last, base);
   const window = windowLine(places, last, base);
-  return [`## Capacity (${how}; docs/machines.md, "Placing work")`, ...lines, ...(next ? [next] : []), ...(live ? [live] : []), ...(build ? [build] : []), ...(timed ? [timed] : []), nonGameLine(places, last, base), ...(window ? [window] : []), ...(wf ? [wf] : []), ...(reserved ? [reserved] : [])];
+  const ffu = ffuLine(places, last, base);
+  return [`## Capacity (${how}; docs/machines.md, "Placing work")`, ...lines, ...(next ? [next] : []), ...(live ? [live] : []), ...(build ? [build] : []), ...(timed ? [timed] : []), nonGameLine(places, last, base), ...(window ? [window] : []), ...(ffu ? [ffu] : []), ...(wf ? [wf] : []), ...(reserved ? [reserved] : [])];
 }
 
 /**
@@ -984,7 +1023,7 @@ export const roomIds = (r: RoomNow, kind: NeedKind, priority?: WorkPriority, wor
 ];
 
 /** The computers with room that `w` can take (w1944): roomIds for its kind and priority, within `needs`, less those it cannot run on, each with why. */
-export function roomForWork(r: RoomNow, w: Pick<WorkItem, 'needs' | 'title' | 'brief' | 'notes' | 'priority' | 'pair'> & { id?: string }, needs?: readonly string[]): { ids: string[]; unfit: { id: string; why: string }[]; short?: string } {
+export function roomForWork(r: RoomNow, w: Pick<WorkItem, 'needs' | 'title' | 'brief' | 'notes' | 'priority' | 'pair'> & Partial<Pick<WorkItem, 'repo'>> & { id?: string }, needs?: readonly string[], share?: { ffuPassed?: readonly { id: string; why: string }[] }): { ids: string[]; unfit: { id: string; why: string }[]; short?: string } {
   const want = needs?.map((n) => n.toLowerCase());
   const ids: string[] = [];
   const unfit: { id: string; why: string }[] = [];
@@ -993,6 +1032,15 @@ export function roomForWork(r: RoomNow, w: Pick<WorkItem, 'needs' | 'title' | 'b
     const why = unfitWhy(w, id, r.fit, needs);
     if (why) unfit.push({ id, why });
     else ids.push(id);
+  }
+  // w7548: FFU work leaves a computer whose ffu build slots are all held to one it fits with a slot to take (soft: only then).
+  // Not a pair run, whose legs need computers at once. With its room share (shared/workState.ts roomShares), the pass that
+  // made against the room older work leaves, so this names the computer its share does (the second of two FFU requests with
+  // m5's one seat taken by the first gets lothdesktop, not m5).
+  const ffu = w.pair ? { ids, passed: [] } : ffuSlotsPass(w, ids, r.fit, share?.ffuPassed ?? (share ? [] : undefined));
+  if (ffu.passed.length) {
+    unfit.push(...ffu.passed);
+    ids.splice(0, ids.length, ...ffu.ids);
   }
   // w1945: a pair run has room only where enough computers it fits have room at once, one per leg; fewer are no room for it.
   const short = w.pair ? pairRoom(w, ids, r.fit).short : undefined;

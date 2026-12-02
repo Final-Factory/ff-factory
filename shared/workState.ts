@@ -45,7 +45,7 @@ import { asWorkPriority, questionFor, type BenchLock, type BuildHold, type Reque
 import { agentState, holdsSandbox, hostFailureText } from './agentState.ts';
 import { isFetchingDetail } from './attachments.ts';
 import { gatesName, gatesOf, onRequest } from './blockers.ts';
-import { admitsPriority, holdLetsThrough, needsOf, pairRoom, pairText, reservedText, ROOM_STAND_MS, unfitWhy, type ReservedRoom, type RoomFit } from './capacity.ts';
+import { admitsPriority, ffuSlotsPass, holdLetsThrough, needsOf, pairRoom, pairText, reservedText, ROOM_STAND_MS, unfitWhy, type ReservedRoom, type RoomFit } from './capacity.ts';
 import type { QueueWait } from './queueWaits.ts';
 import { lostLine, lostStands } from './lostCheckIn.ts';
 
@@ -951,7 +951,7 @@ export function queuedNeeds(w: Pick<WorkItem, 'pair' | 'queuedFor'>): string[] |
   return w.pair && !w.pair.started ? undefined : w.queuedFor?.needs;
 }
 
-function roomFor(w: WorkItem, f: RoomFacts, wanted: readonly string[] | undefined) {
+function roomFor(w: WorkItem, f: RoomFacts, wanted: readonly string[] | undefined, ffuPass: boolean | RoomShare | undefined = true) {
   const needs = wanted?.map((n) => n.toLowerCase());
   const kind = needsOf(w);
   // w6876: a held computer whose hold lets this request through (holdLetsThrough) is room for it.
@@ -968,7 +968,15 @@ function roomFor(w: WorkItem, f: RoomFacts, wanted: readonly string[] | undefine
     const why = f.roomHeld(id, w);
     if (why) unfit.push({ id, why });
   }
-  const fits = room.filter((id) => !unfit.some((u) => u.id === id));
+  let fits = room.filter((id) => !unfit.some((u) => u.id === id));
+  // w7548: FFU work leaves a computer whose ffu build slots are all held to one it fits with a slot to take (soft: only then).
+  // roomShares reads it against the room left instead (ffuPass false). With its share (ffuPass a RoomShare), the pass that
+  // made, so the Queued line names the computer the share gives it. Not a pair run, whose legs need computers at once.
+  if (ffuPass && !w.pair) {
+    const ffu = ffuSlotsPass(w, fits, f.roomFit, ffuPass === true ? undefined : (ffuPass.ffuPassed ?? []));
+    unfit.push(...ffu.passed);
+    fits = ffu.ids;
+  }
   return { needs, kind, known, reserved, unfit, fits };
 }
 
@@ -976,6 +984,11 @@ function roomFor(w: WorkItem, f: RoomFacts, wanted: readonly string[] | undefine
 export interface RoomShare {
   gets?: string;
   ahead: string[];
+  /**
+   * w7548: the computers FFU work passed over here for one with an ffu slot to take, against the room left after the work
+   * ahead of it (shared/capacity.ts ffuSlotsPass); the Queued line, the WRONG flag and decide_work queue read this pass.
+   */
+  ffuPassed?: { id: string; why: string }[];
 }
 
 const PRIORITY_RANK: Record<WorkItem['priority'], number> = { frantic: 0, urgent: 1, high: 2, normal: 3, low: 4 };
@@ -1000,10 +1013,14 @@ export function roomShares(items: readonly WorkItem[], f: RoomFacts, extra?: { w
   const takers = new Map<string, string[]>();
   const out = new Map<string, RoomShare>();
   for (const e of queue) {
-    const { kind, fits } = roomFor(e.w, f, e.wanted);
+    const { kind, fits } = roomFor(e.w, f, e.wanted, false);
     // A computer without a count (a room list a test or an older reader gave) takes every one.
     const n = (id: string) => left.get(`${kind}:${id}`) ?? Infinity;
-    const open = fits.filter((id) => n(id) > 0).sort((a, b) => n(b) - n(a));
+    // w7548: FFU work takes room left on a computer with an ffu slot to take before room on one whose slots are all held.
+    const left0 = fits.filter((id) => n(id) > 0);
+    const ffu = e.w.pair ? { ids: left0, passed: [] } : ffuSlotsPass(e.w, left0, f.roomFit);
+    const open = ffu.ids.sort((a, b) => n(b) - n(a));
+    const passed = ffu.passed.length ? { ffuPassed: ffu.passed } : {};
     // A pair run (w1945) takes one on each computer its legs need at once, or none.
     const pick = e.w.pair ? pairRoom(e.w, open, f.roomFit).pick : open.slice(0, 1);
     if (pick?.length) {
@@ -1012,8 +1029,8 @@ export function roomShares(items: readonly WorkItem[], f: RoomFacts, extra?: { w
         if (left.has(k)) left.set(k, left.get(k)! - 1);
         takers.set(k, [...(takers.get(k) ?? []), e.w.id]);
       }
-      out.set(e.key, { gets: pick[0], ahead: [] });
-    } else out.set(e.key, { ahead: [...new Set(fits.flatMap((id) => takers.get(`${kind}:${id}`) ?? []))] });
+      out.set(e.key, { gets: pick[0], ahead: [], ...passed });
+    } else out.set(e.key, { ahead: [...new Set(fits.flatMap((id) => takers.get(`${kind}:${id}`) ?? []))], ...passed });
   }
   return out;
 }
@@ -1037,18 +1054,20 @@ export const aheadText = (s: RoomShare) => `it goes first to ${s.ahead.length ? 
  * entry in f.shares (roomShares).
  */
 function queuedLive(w: WorkItem, f: WorkLiveFacts, wanted: readonly string[] | undefined, head: string, start = 'start it, or block it on what it waits for', key = w.id): WorkLive {
-  const { needs, kind, known, reserved, unfit, fits } = roomFor(w, f, wanted);
+  // w7548: with its room share, the ffu pass the share made (against the room older work leaves), so both name one computer.
+  const share = f.shares?.get(key);
+  const { needs, kind, known, reserved, unfit, fits } = roomFor(w, f, wanted, share ?? true);
   const what = `for capacity${needs?.length ? ` on ${needs.join(' or ')}` : ''}`;
   const slot = kind === 'agent' ? 'an agent slot' : 'room';
   // w1944: and room that freed moments ago is the capacity ping's to bring, not yet a wrong Queued.
   const age = (id: string) => (f.roomSince ? f.now - (f.roomSince[`${kind}:${id}`] ?? f.now) : Infinity);
-  const stood = fits.filter((id) => age(id) >= ROOM_STAND_MS);
+  // w7548: the computer its share gives it first, so the line leads with where it would start.
+  const stood = fits.filter((id) => age(id) >= ROOM_STAND_MS).sort((x, y) => Number(y === share?.gets) - Number(x === share?.gets));
   const have = (ids: readonly string[]) => `${ids.join(', ')} ${ids.length > 1 ? 'have' : 'has'} ${slot}`;
   // w1945: a pair run is room only where enough computers it fits have room at once, one per leg.
   const short = w.pair ? pairRoom(w, fits, f.roomFit).short : undefined;
   if (w.pair && short) return { state: 'queued', why: `${head} ${what} (${pairText(w.pair)}): ${short}${unfit.length ? `; ${unfit.map((u) => `${u.id} has ${slot} but cannot take it: ${u.why}`).join('; ')}` : ''}` };
   // w1944: room that work ahead of it in the queue takes is not its: it waits rightly, and says for whom.
-  const share = f.shares?.get(key);
   if (fits.length && share && !share.gets) return { state: 'queued', why: `${head} ${what}; ${have(fits)}, but ${aheadText(share)}: it starts when more frees` };
   if (stood.length && !(w.pair && pairRoom(w, stood, f.roomFit).short)) {
     return { state: 'queued', why: `${head} ${what}, but ${have(stood)}: the dispatcher should ${w.pair ? (w.pair.legs === 1 ? 'start its one leg (start_agent with sandbox alone)' : `start its ${w.pair.legs} legs together (start_agent with pair_sandboxes)`) : start}`, roomOn: stood };
