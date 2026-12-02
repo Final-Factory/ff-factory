@@ -184,7 +184,7 @@ const worker = (id: string, over: Partial<SessionInfo> = {}): SessionInfo => ({
   ...over,
 });
 
-function kit(sessions: SessionInfo[], sandboxes: MachineSandbox[], o: { workOver?: (s: SessionInfo) => string | undefined; dropLight?: (m: string, id: string) => Promise<unknown>; light?: boolean; lightSweepLeft?: () => unknown } = {}) {
+function kit(sessions: SessionInfo[], sandboxes: MachineSandbox[], o: { workOver?: (s: SessionInfo) => string | undefined; dropLight?: (m: string, id: string) => Promise<unknown>; light?: boolean; lightSweepLeft?: () => unknown; agentOnly?: boolean; switched?: string[] } = {}) {
   const machine = { id: 'pc', online: true, sandboxes } as unknown as Machine;
   const made: string[] = [];
   const notes: string[] = [];
@@ -202,14 +202,14 @@ function kit(sessions: SessionInfo[], sandboxes: MachineSandbox[], o: { workOver
     queued: () => true,
     stopLive: () => undefined,
     stopEditor: async () => undefined,
-    switchBranch: async () => ({ notes: [] }),
+    switchBranch: async (_m: string, branch: string, sb: string) => (o.switched?.push(`${sb}:${branch}`), { notes: [] }),
     save: () => undefined,
     saveMachine: () => undefined,
     note: (_id, text) => void notes.push(text),
     report: (text) => void reports.push(text),
     drain: () => void drained++,
     now: () => NOW,
-    agentOnly: () => true,
+    agentOnly: () => o.agentOnly ?? true,
     seats: () => 2,
     light: () => o.light ?? true,
     makeLight: async (_m, why) => {
@@ -468,4 +468,23 @@ test('w6993: a released worker resumes in its own light folder only while that f
   assert.equal(k3.p.answer(back), undefined);
   assert.equal(back.machineSandbox, 'agent1');
   assert.equal(k3.made.length, 0);
+});
+
+test('w7787: a worker the light sweep released (no branch) whose work is over resumes in a light folder, never a switch of a game slot to branch \'\'', async () => {
+  const w = worker('w1', { machineSandbox: 'agent1', placeReleased: { at: iso(NOW - MIN), sandbox: 'agent1', branch: '', why: 'its work is over and its light agent folder was deleted (w5924)' } });
+  const switched: string[] = [];
+  const k = kit([w], [sandbox('slot1'), sandbox('slot2')], { agentOnly: false, switched });
+  assert.match(k.p.answer(w) ?? '', /being placed in a new light agent folder on pc/);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(switched, [], 'no game slot was asked to switch');
+  assert.equal(k.made.length, 1, 'one light folder made');
+  assert.equal(w.machineSandbox, k.made[0].split(':')[0]);
+  assert.equal(w.placeReleased, undefined);
+  // Where the daemon makes no light folders: an agent seat, still no switch.
+  const v = worker('v1', { machineSandbox: 'agent1', placeReleased: { at: iso(NOW - MIN), sandbox: 'agent1', branch: '', why: 'swept' } });
+  const k2 = kit([v], [sandbox('slot1', { sessionIds: [] })], { agentOnly: false, light: false, switched });
+  assert.equal(k2.p.answer(v), undefined);
+  assert.deepEqual(switched, []);
+  assert.equal(v.machineSandbox, 'slot1');
+  assert.equal(v.placeReleased, undefined);
 });
