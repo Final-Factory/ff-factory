@@ -29,7 +29,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { REGISTRATION_FILES } from './runnerMove.ts';
-import { envFileValues, sameRoot, withEnv } from './runnerEnv.ts';
+import { sameRoot, withEnv } from './runnerEnv.ts';
 import { isFfuRunner } from './runnerPlace.ts';
 import { runnerCensus } from './benchRunners.ts';
 import { trustedGh } from './evidenceGate.ts';
@@ -39,6 +39,8 @@ import type { Proc } from './unity.ts';
 import { appTokenFor } from '../shared/githubAppRoute.ts';
 import { agentPythonDir, pinnedAgentPythonReady } from '../server/agentPython.ts';
 import { run as runAsync } from '../server/proc.ts';
+import { isLabelledBelowMedium, runnerStageCheck, type Exec } from './lowIntegrity.ts';
+import { csHelper } from './csHelper.ts';
 
 /** The installer, as ffu main has it at a pinned commit; the daemon runs it only when its SHA-256 matches. */
 export const ADOPT_SCRIPT = {
@@ -194,31 +196,71 @@ export interface AdoptFs {
   readPlain(p: string): { bytes?: Buffer; why?: string };
 }
 
+/**
+ * A registration file's bytes, read through one handle that must be the file looked at: the lstat and the handle's own
+ * stat agree on volume and file id (w7725), so a link or another file swapped in between the look and the open (the open
+ * follows a link) is refused, not read. `beforeOpen` is a test's hook between the two.
+ */
+export function readPlainFile(p: string, beforeOpen?: () => void): { bytes?: Buffer; why?: string } {
+  const l = fs.lstatSync(p, { bigint: true });
+  if (l.isSymbolicLink() || !l.isFile()) return { why: 'is not a plain file' };
+  beforeOpen?.();
+  const fd = fs.openSync(p, 'r');
+  try {
+    const st = fs.fstatSync(fd, { bigint: true });
+    if (st.dev !== l.dev || st.ino !== l.ino) return { why: 'was replaced while it was read (the file opened is not the one looked at)' };
+    if (!st.isFile()) return { why: 'is not a plain file' };
+    if (st.nlink > 1n) return { why: 'has another hard link' };
+    if (st.size > BigInt(MAX_REG_BYTES)) return { why: `is over ${MAX_REG_BYTES} bytes` };
+    const b = Buffer.alloc(Number(st.size));
+    let at = 0;
+    while (at < b.length) {
+      const n = fs.readSync(fd, b, at, b.length - at, at);
+      if (n <= 0) break;
+      at += n;
+    }
+    return { bytes: b.subarray(0, at) };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 export const realAdoptFs: AdoptFs = {
   lstat: (p) => fs.lstatSync(p),
   readdir: (p) => fs.readdirSync(p, { withFileTypes: true }),
-  readPlain(p) {
-    const l = fs.lstatSync(p);
-    if (l.isSymbolicLink() || !l.isFile()) return { why: 'is not a plain file' };
-    const fd = fs.openSync(p, 'r');
-    try {
-      const st = fs.fstatSync(fd);
-      if (!st.isFile()) return { why: 'is not a plain file' };
-      if (st.nlink > 1) return { why: 'has another hard link' };
-      if (st.size > MAX_REG_BYTES) return { why: `is over ${MAX_REG_BYTES} bytes` };
-      const b = Buffer.alloc(st.size);
-      let at = 0;
-      while (at < b.length) {
-        const n = fs.readSync(fd, b, at, b.length - at, at);
-        if (n <= 0) break;
-        at += n;
-      }
-      return { bytes: b.subarray(0, at) };
-    } finally {
-      fs.closeSync(fd);
-    }
-  },
+  readPlain: (p) => readPlainFile(p),
 };
+
+/**
+ * Deletes `files` in `dir` one by one, each only once its final path, looked up just before its delete, is `want`'s file
+ * and it is a plain file with one link (w7725; lothsahn: "for the delete race, check each file's final path just before
+ * deleting"): a junction or link put in place of `dir` or a folder above it between two deletes, or a file swapped for a
+ * link, stops the deletes there. What was deleted, and why it stopped if it did. `beforeEach` is a test's hook.
+ *
+ * By path, so it only narrows the race: a junction swapped in between one file's check and its unlink is still followed.
+ * The Windows daemon deletes by handle instead (winDeleteFiles, machine/winRunnerAdopt.cs), which closes it; this one is
+ * the fakes' and the rule's reference.
+ */
+export function deleteFinal(dir: string, want: string, files: string[], beforeEach?: (file: string) => void): { gone: string[]; stopped?: string } {
+  const gone: string[] = [];
+  for (const file of files) {
+    beforeEach?.(file);
+    const p = path.join(dir, file);
+    let real: string;
+    let l: fs.BigIntStats;
+    try {
+      real = fs.realpathSync.native(p);
+      l = fs.lstatSync(p, { bigint: true });
+    } catch (e) {
+      return { gone, stopped: `${p} could not be looked at (${(e as Error).message.slice(0, 120)})` };
+    }
+    if (!sameRoot(real, path.join(want, file), 'win32')) return { gone, stopped: `${p} is ${real} now, not ${path.join(want, file)}` };
+    if (l.isSymbolicLink() || !l.isFile() || l.nlink > 1n) return { gone, stopped: `${p} is not a plain file with one link now` };
+    fs.unlinkSync(p);
+    gone.push(file);
+  }
+  return { gone };
+}
 
 const isLinkOrNotDir = (f: AdoptFs, p: string) => {
   try {
@@ -307,11 +349,105 @@ export function adoptedEnv(envText: string | undefined, dotPath: string, profile
   return withEnv(envText, [...profile.env.map(([k, v]) => [k, v] as [string, string]), ['PATH', pathValue]], 'win32');
 }
 
+/**
+ * The value a .env line last gives `key`, its case ignored: the runner sets each line in turn into a Windows environment,
+ * whose names are case-insensitive, so the last line wins (w7705; envFileValues keeps the first spelling's place).
+ */
+export function lastEnvValue(envText: string, key: string): string | undefined {
+  let v: string | undefined;
+  // File.ReadAllLines, as the listener reads .env, ends a line at CR, LF or CRLF
+  for (const line of envText.split(/\r\n|\r|\n/)) {
+    const i = line.indexOf('=');
+    if (i > 0 && line.slice(0, i).toUpperCase() === key.toUpperCase()) v = line.slice(i + 1);
+  }
+  return v;
+}
+
+/**
+ * The installer's PATH (w7725): Windows' own folders and Git for Windows first, then each folder of the daemon's PATH that
+ * is drive-rooted, has no `..`, and `keep` passes (keepPathEntry: it exists and icacls does not read it labelled below
+ * Medium, so no Low agent can plant a program there that the Medium installer, or the runner whose .path copies this PATH,
+ * would run); repeats and the
+ * rest are left out, and named. The daemon's own PATH stays the tail so the runner's jobs find what they did before
+ * (python, gh, node, cmake).
+ */
+/**
+ * adoptPath's `keep` on Windows: `dir` is a folder, and it and every folder above it up to the drive root are no link
+ * (the entry itself may be one) and read by icacls as neither Low nor Untrusted (isLabelledBelowMedium). A folder's
+ * FILE_DELETE_CHILD lets a Low process rename a Medium child away whatever the child's label (lowIntegrity.ts, w5717;
+ * w6101 had a Medium shims folder in a Low one), so one below-Medium folder anywhere above lets it put a folder of its own
+ * in the entry's place (review of #1850). When the entry is a link or junction, its target's real path and every folder
+ * above that are checked the same way. `cache` shares icacls' answers across one PATH's entries.
+ */
+export async function keepPathEntry(
+  dir: string,
+  exec: Exec,
+  fsx: { stat(p: string): { isDirectory(): boolean }; lstat(p: string): { isSymbolicLink(): boolean }; realpath(p: string): string } = {
+    stat: fs.statSync,
+    lstat: fs.lstatSync,
+    realpath: fs.realpathSync.native,
+  },
+  cache = new Map<string, Promise<boolean>>(),
+): Promise<boolean> {
+  // a trailing separator would let lstat follow the link it names: the folder is looked at without one
+  const plain = (p: string) => {
+    const bare = p.replace(/[\\/]+$/, '');
+    return /^[a-z]:$/i.test(bare) ? `${bare}\\` : bare;
+  };
+  dir = plain(dir);
+  if (!fsx.stat(dir).isDirectory()) return false;
+  const medium = (p: string) => {
+    const k = p.toLowerCase();
+    let v = cache.get(k);
+    if (!v) {
+      v = exec('icacls', [p], { timeoutMs: 60_000 }).then((r) => r.code === 0 && !isLabelledBelowMedium(r.stdout));
+      cache.set(k, v);
+    }
+    return v;
+  };
+  const chain = async (from: string, leafMayLink: boolean) => {
+    for (let q = from; ; ) {
+      const up = path.win32.dirname(q);
+      if (up !== q && !(q === from && leafMayLink) && fsx.lstat(q).isSymbolicLink()) return false;
+      if (!(await medium(q))) return false;
+      if (up === q) return true;
+      q = up;
+    }
+  };
+  if (!(await chain(dir, true))) return false;
+  if (fsx.lstat(dir).isSymbolicLink() && !(await chain(plain(fsx.realpath(dir)), false))) return false;
+  return true;
+}
+
+export async function adoptPath(o: { sys: string; programFiles: string; daemonPath: string; keep(dir: string): Promise<boolean> }): Promise<{ value: string; dropped: string[] }> {
+  const core = [
+    path.win32.join(o.sys, 'System32'),
+    o.sys,
+    path.win32.join(o.sys, 'System32', 'Wbem'),
+    path.win32.join(o.sys, 'System32', 'WindowsPowerShell', 'v1.0'),
+    path.win32.join(o.programFiles, 'Git', 'cmd'),
+  ];
+  const key = (d: string) => d.replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase();
+  const seen = new Set(core.map(key));
+  const out = [...core];
+  const dropped: string[] = [];
+  for (const raw of o.daemonPath.split(';')) {
+    const dir = raw.trim();
+    if (!dir || seen.has(key(dir))) continue;
+    seen.add(key(dir));
+    if (!/^[a-z]:[\\/]/i.test(dir) || /(^|[\\/])\.\.([\\/]|$)/.test(dir) || /["%]/.test(dir) || !(await o.keep(dir).catch(() => false))) {
+      dropped.push(dir);
+      continue;
+    }
+    out.push(dir);
+  }
+  return { value: out.join(';'), dropped };
+}
+
 /** The .env values that must name folders inside the worker root ("Write only inside the worker install"), and why one is not. */
 export function envOutsideRoot(envText: string, root: string): string | undefined {
-  const have = envFileValues(envText);
   for (const k of ['TEMP', 'TMP', 'TMPDIR', 'CARGO_HOME', 'RUSTUP_HOME']) {
-    const v = [...have].find(([x]) => x.toUpperCase() === k)?.[1];
+    const v = lastEnvValue(envText, k);
     if (v === undefined) return `.env has no ${k}`;
     const under = sameRoot(v, root, 'win32') || v.replace(/\//g, '\\').toLowerCase().startsWith(`${root.replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase()}\\`);
     if (!under || /(^|[\\/])\.\.([\\/]|$)/.test(v)) return `.env's ${k} (${v}) is outside ${root}`;
@@ -335,7 +471,7 @@ export interface RunnerAdoptDeps {
   /** The installer's text at the pinned commit, with the token the portal sent as the last try; the reason when none could read it. */
   fetchScript(githubToken: string | undefined): Promise<{ text?: string; error?: string }>;
   /** Runs the checked script: powershell.exe -File <script> <labels> -Name <name>, with `env` added to the daemon's (no shell). */
-  runScript(script: string, labels: string, name: string, env: Record<string, string>, timeoutMs: number): Promise<{ code: number; out: string }>;
+  runScript(script: string, labels: string, name: string, env: Record<string, string>, timeoutMs: number): Promise<{ code: number; out: string; timedOut?: string; ended?: boolean }>;
   /**
    * schtasks: list every task (/query /fo csv /nh, `name` unused), a task's definition (/query /tn <name> /xml), /run /tn
    * <name>, and /delete when a failed install must not leave the task it made pointing at a removed folder.
@@ -343,6 +479,13 @@ export interface RunnerAdoptDeps {
   task(verb: 'list' | 'xml' | 'run' | 'delete', name: string): Promise<{ code: number; out: string }>;
   /** Whether a runner listener runs from this folder now. */
   listening(dir: string): Promise<boolean>;
+  /** Throws unless icacls reads `dir` and it is not labelled Low or Untrusted (lowIntegrity.ts runnerStageCheck; w7725). */
+  stageCheck(dir: string): Promise<void>;
+  /**
+   * Deletes the worker's registration `files` in `dir`, each only if it is a plain file with one link whose final path is
+   * in `want` (w7725): on Windows by handle (winDeleteFiles), so the file deleted is the file checked.
+   */
+  deleteFiles(dir: string, want: string, files: string[]): Promise<{ gone: string[]; stopped?: string }>;
   /** The folder of every runner listener running now (benchRunners.ts runnerCensus); throws when the processes cannot be read. */
   listenerRoots(): Promise<string[]>;
   /** <root>\tools\python when its stamp checks (agentPython.ts pinnedAgentPythonReady), else the reason it is left out. */
@@ -352,6 +495,15 @@ export interface RunnerAdoptDeps {
   now?(): number;
   /** Tests only: the SHA-256 the fetched installer must have in place of ADOPT_SCRIPT.sha256 (the daemon never sets it). */
   expectSha?: string;
+}
+
+/**
+ * schtasks' output as text (w7725): execFile decodes it as UTF-8, so output that came as UTF-16LE arrives with a NUL after
+ * each ASCII character and its BOM as U+FFFD pairs, and a UTF-8 BOM as U+FEFF. Both are dropped; a task name or a folder
+ * that is not ASCII would still read wrong, and then matches nothing (a folder not named answers "not this install's").
+ */
+export function schtasksText(out: string): string {
+  return out.replace(/\u0000/g, '').replace(/^[\ufeff\ufffd]+/, '');
 }
 
 /**
@@ -391,6 +543,90 @@ export function runsAs(root: string, name: string): boolean {
   }
 }
 
+/**
+ * The folder of every runner listener in a process list, or a throw when one cannot be placed (w7705): a Runner.Listener
+ * whose command line was not readable (an elevated one, another user's, a service's: parseWinProcs then gives only its
+ * name) is a listener the census does not see, so whether <name> runs already is unknown, and the adopt is refused.
+ */
+export function adoptListenerRoots(procs: Proc[]): string[] {
+  const listeners = runnerCensus(procs).listeners;
+  const seen = new Set(listeners.map((l) => l.pid));
+  const isListener = (p: Proc) => /^runner\.listener(\.exe)?$/i.test(p.name ?? '') || /(^|[\\/"])runner\.listener(\.exe)?"?$/i.test(p.cmd.trim());
+  // a root the census read from a relative or \\?\ command line (a listener started by hand as bin\Runner.Listener.exe) cannot be placed either
+  // (the census folds a UNC path's leading \\ into one /, so only a drive-rooted folder is placed; a runner on a share is refused)
+  const placed = (root: string) => /^[a-z]:\//i.test(root);
+  const blind = procs.filter((p) => isListener(p) && !seen.has(p.pid)).concat(listeners.filter((l) => !placed(l.root)).map((l) => ({ pid: l.pid }) as Proc));
+  if (blind.length > 0) throw new Error(`a runner listener's command line could not be read (pid ${blind.map((p) => p.pid).join(', ')}), so where it runs from is unknown`);
+  return listeners.map((l) => l.root);
+}
+
+/**
+ * The installer's powershell, by the daemon's own child whose command line names the staged script (a daemon-only Medium
+ * path), so a timeout ends its whole tree and not a process of the same name elsewhere (w7705).
+ */
+export function scriptPid(procs: Proc[], script: string, daemonPid: number): number | undefined {
+  const s = script.replace(/\//g, '\\').toLowerCase();
+  return procs.find((p) => p.ppid === daemonPid && /powershell(\.exe)?"?\s/i.test(p.cmd) && p.cmd.replace(/\//g, '\\').toLowerCase().includes(s))?.pid;
+}
+
+/** How long, after the tree was ended and the run aborted, the run has to answer before the daemon stops waiting for it. */
+export const ABORT_GRACE_MS = 60_000;
+
+/**
+ * Runs the installer with a timeout that ends its whole process tree (w7705): execFile's own timeout kills powershell.exe
+ * only, and rustup-init and its children would keep writing into the folder the undo removes. At the timeout the tree is
+ * ended first (its pid from a fresh listing; on Windows winKillTree holds the process open while it checks the command line
+ * and runs taskkill /T /F, so a reused pid is never ended), then the run is aborted, and the run has `graceMs` to answer: an abort
+ * that comes after powershell exited does nothing, and execFile waits for every holder of its pipes (review of #1850), so
+ * this never waits on it unbounded. `ended` is true only when taskkill answered 0 and the run then answered, the one case
+ * in which nothing of the install is known to still run; a run that ends by itself before the kill is a plain answer.
+ */
+export async function runKillingTree(o: {
+  start(signal: AbortSignal): Promise<{ code: number; out: string }>;
+  findPid(): Promise<number | undefined>;
+  killTree(pid: number): Promise<{ code: number; why?: string }>;
+  timeoutMs: number;
+  graceMs?: number;
+}): Promise<{ code: number; out: string; timedOut?: string; ended?: boolean }> {
+  const ac = new AbortController();
+  let settled = false;
+  const run = o.start(ac.signal).finally(() => {
+    settled = true;
+  });
+  run.catch(() => undefined); // answered below or let go after the grace; never an unhandled rejection
+  const timers: NodeJS.Timeout[] = [];
+  const after = <T>(ms: number, v: T) => new Promise<T>((res) => timers.push(setTimeout(() => res(v), ms)));
+  try {
+    const first = await Promise.race([run, after(o.timeoutMs, 'timeout' as const)]);
+    if (first !== 'timeout') return first;
+    let how = 'its process tree could not be found';
+    let killed = false;
+    try {
+      const pid = await o.findPid();
+      if (settled) return await run; // it ended by itself meanwhile: its own answer, and no kill of a pid that may be reused
+      if (pid) {
+        const k = await o.killTree(pid);
+        killed = k.code === 0;
+        how = killed ? `its process tree (powershell pid ${pid}) was ended` : (k.why ?? `taskkill /T /F /PID ${pid} answered ${k.code}`);
+      }
+    } catch (e) {
+      how = `its process tree could not be ended (${(e as Error).message.slice(0, 120)})`;
+    }
+    ac.abort();
+    const grace = o.graceMs ?? ABORT_GRACE_MS;
+    const r = await Promise.race([run, after(grace, 'silent' as const)]);
+    if (r === 'silent') return { code: -1, out: '', timedOut: `${how}, and the run did not answer within ${grace / 1000} s of its abort`, ended: false };
+    return { code: -1, out: r.out, timedOut: how, ended: killed };
+  } finally {
+    for (const t of timers) clearTimeout(t);
+  }
+}
+
+/** One daemon log line: control characters (a line break, a lone CR, an escape) become spaces, so neither the caller's why nor a refusal quoting a file can forge another line (w7705). */
+export function logSafe(s: string): string {
+  return s.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, ' ');
+}
+
 /** The daemon's one adoption at a time. */
 export class RunnerAdopt {
   private running?: string;
@@ -409,11 +645,11 @@ export class RunnerAdopt {
     this.running = name;
     try {
       const r = await this.adoptOnce(name, githubToken);
-      this.d.log(`runner adopt: ${name} (${why}): ${r.state}: ${r.text}`);
+      this.d.log(logSafe(`runner adopt: ${name} (${why}): ${r.state}: ${r.text}`));
       return r;
     } catch (e) {
       const text = `failed: ${(e as Error).message}`;
-      this.d.log(`runner adopt: ${name} (${why}): ${text}`);
+      this.d.log(logSafe(`runner adopt: ${name} (${why}): ${text}`));
       return { ok: false, state: 'failed', text };
     } finally {
       this.running = undefined;
@@ -479,11 +715,56 @@ export class RunnerAdopt {
     const pinned = d.expectSha ?? ADOPT_SCRIPT.sha256;
     if (sha !== pinned) return { ok: false, state: 'failed', text: `the installer at ${ADOPT_SCRIPT.commit.slice(0, 10)} has SHA-256 ${sha}, not the pinned ${pinned}; not run` };
 
-    const stage = path.join(d.root, 'tmp-daemon', 'runner-adopt');
-    fs.mkdirSync(path.join(stage, 'tmp'), { recursive: true });
+    // <root>\ffu-runners, where the runner and its toolchain go, and the folder the installer is staged in are each a real
+    // folder that a Low agent cannot write (w7725): else a worker could plant a file the Medium installer or runner runs.
+    try {
+      if (!fs.existsSync(home)) fs.mkdirSync(home);
+      if (!plainChain(d.root, home, f)) throw new Error(`${home} is not a plain folder (a link or junction)`);
+      await d.stageCheck(home);
+    } catch (e) {
+      return refuse(`${(e as Error).message.slice(0, 300)}: refused, nothing was installed`);
+    }
+    // A fresh stage for each run (w7725): the installer and grant-runner-task.ps1 beside it are never read from a folder a
+    // run before, or anyone else, filled; it is removed after the run.
+    let stage: string;
+    try {
+      const tmpDaemon = path.join(d.root, 'tmp-daemon');
+      fs.mkdirSync(tmpDaemon, { recursive: true });
+      stage = fs.mkdtempSync(path.join(tmpDaemon, 'runner-adopt-'));
+    } catch (e) {
+      return refuse(`no stage for the installer (${(e as Error).message.slice(0, 200)}): refused, nothing was installed`);
+    }
+    let keepStage = false;
+    try {
+      try {
+        if (!plainChain(d.root, stage, f)) throw new Error(`${stage} is not a plain folder (a link or junction on the way)`);
+        await d.stageCheck(stage);
+      } catch (e) {
+        return refuse(`${(e as Error).message.slice(0, 300)}: refused, nothing was installed`);
+      }
+      const r = await this.install({ name, profile, home, target, source, stage, script: fetched.text, files: reg.files });
+      keepStage = r.keepStage === true;
+      return r.result;
+    } finally {
+      if (!keepStage) {
+        try {
+          fs.rmSync(stage, { recursive: true, force: true, maxRetries: 5, retryDelay: 500 });
+        } catch (e) {
+          this.d.log(logSafe(`runner adopt: ${name}: the stage ${stage} was left (${(e as Error).message.slice(0, 200)})`));
+        }
+      }
+    }
+  }
+
+  /** The install proper, from the target's mkdir on; `keepStage` when the installer may still be running from its stage. */
+  private async install(o: { name: string; profile: AdoptProfile; home: string; target: string; source: string; stage: string; script: string; files: Map<string, Buffer> }): Promise<{ result: AdoptResult; keepStage?: boolean }> {
+    const d = this.d;
+    const f = d.f ?? realAdoptFs;
+    const { name, profile, home, target, source, stage } = o;
+    const reg = { files: o.files };
     const script = path.join(stage, 'install-ffu-runner.ps1');
-    fs.writeFileSync(script, fetched.text);
-    fs.mkdirSync(home, { recursive: true });
+    fs.mkdirSync(path.join(stage, 'tmp'));
+    fs.writeFileSync(script, o.script, { flag: 'wx' });
     fs.mkdirSync(target); // not recursive: a folder made since the look above is never written into
     let taskMade = false;
     let started = false;
@@ -533,28 +814,46 @@ export class RunnerAdopt {
         TEMP: tmp,
         TMP: tmp,
       };
-      taskMade = true; // the listing above had no task of this name, so one there now is this run's
+      // Listed again just before the installer, whose schtasks /create /f would replace a task made since the first look (a
+      // person installing by hand meanwhile; w7705): one there now, or a listing that is no answer, stops it here.
+      const again = await d.task('list', name);
+      const t2 = taskListed(again.out, name);
+      if (again.code !== 0 || !t2.listed) return { result: await undo(`the scheduled tasks could not be listed again before the installer (schtasks exit ${again.code})`) };
+      if (t2.there) return { result: await undo(`a scheduled task ${name} appeared while the registration was copied; it was left as it is`) };
+      taskMade = true; // from here the installer may make the task; the undo deletes it only if its action names the target
       const ran = await d.runScript(script, profile.labels, name, env, SCRIPT_TIMEOUT_MS);
       const tail = ran.out.trim().split(/\r?\n/).slice(-4).join(' | ').slice(0, 600);
-      if (ran.code !== 0 || !/^OK: /m.test(ran.out)) return await undo(`the installer failed (exit ${ran.code}): ${tail}`);
+      if (ran.timedOut && !ran.ended)
+        // something of the install may still run and write (New-Item, schtasks /create /f), so nothing is removed under it,
+        // its stage included (its TEMP)
+        return {
+          keepStage: true,
+          result: {
+            ok: false,
+            state: 'failed',
+            text: `the installer timed out after ${SCRIPT_TIMEOUT_MS / 60_000} min (${ran.timedOut}): ${tail}; it may still be running, so ${target}, its stage ${stage} and any task ${name} were kept: end it and remove them by hand before asking again; the registration stays in ${source}`,
+          },
+        };
+      if (ran.timedOut) return { result: await undo(`the installer timed out after ${SCRIPT_TIMEOUT_MS / 60_000} min (${ran.timedOut}): ${tail}`) };
+      if (ran.code !== 0 || !/^OK: /m.test(ran.out)) return { result: await undo(`the installer failed (exit ${ran.code}): ${tail}`) };
       let dotPath: string;
       try {
         dotPath = fs.readFileSync(path.join(target, '.path'), 'utf8');
       } catch {
-        return await undo('the installer left no .path');
+        return { result: await undo('the installer left no .path') };
       }
       const envFile = path.join(target, '.env');
       const had = fs.existsSync(envFile) ? fs.readFileSync(envFile, 'utf8') : undefined;
       const py = profile.pythonFirst ? d.python() : { why: 'not asked for' };
       const text = adoptedEnv(had, dotPath, profile, py.dir);
       const outside = envOutsideRoot(text, d.root);
-      if (outside) return await undo(outside);
+      if (outside) return { result: await undo(outside) };
       fs.writeFileSync(envFile, text);
       // From the /run on the runner may be running, whatever it answers (a timeout, an error after the start; a listener
       // takes seconds to show and the process list is cached): nothing is removed or deleted any more (review of #1839).
       started = true;
       const run = await d.task('run', name);
-      if (run.code !== 0) return { ok: false, state: 'failed', text: `schtasks /run ${name} failed (${run.code}): ${run.out.trim().slice(0, 200)}; the runner may have started anyway, so ${target} and its task are kept, and the registration stays in ${source}` };
+      if (run.code !== 0) return { result: { ok: false, state: 'failed', text: `schtasks /run ${name} failed (${run.code}): ${run.out.trim().slice(0, 200)}; the runner may have started anyway, so ${target} and its task are kept, and the registration stays in ${source}` } };
       const sleep = d.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
       const now = d.now ?? Date.now;
       const until = now() + LISTEN_WAIT_MS;
@@ -566,50 +865,113 @@ export class RunnerAdopt {
       const pyText = profile.pythonFirst ? (py.dir ? `, ${py.dir} first on its PATH` : `, FF Factory's python left off its PATH (${py.why})`) : '';
       const did = `${name} installed in ${target} (task ${name} at priority ${profile.priority}, no time limit${pyText})`;
       if (!up) {
-        return { ok: false, state: 'failed', text: `${did} and its task started, but no listener ran there after ${LISTEN_WAIT_MS / 60_000} min; the registration in ${source} is kept (once the runner listens, the worker deletes its copy there), or read ${path.join(target, '_diag')}` };
+        return { result: { ok: false, state: 'failed', text: `${did} and its task started, but no listener ran there after ${LISTEN_WAIT_MS / 60_000} min; the registration in ${source} is kept (once the runner listens, the worker deletes its copy there), or read ${path.join(target, '_diag')}` } };
       }
-      return { ok: true, state: 'adopted', text: `${did}; it listens now${this.dropSource(source, name, f)}` };
+      return { result: { ok: true, state: 'adopted', text: `${did}; it listens now${await this.dropSource(source, name, f)}` } };
     } catch (e) {
       const msg = (e as Error).message;
-      if (started) return { ok: false, state: 'failed', text: `${name}'s task started from ${target}, then: ${msg}; the folder and the task are kept, and the registration stays in ${source}` };
-      return await undo(`failed: ${msg}`);
+      if (started) return { result: { ok: false, state: 'failed', text: `${name}'s task started from ${target}, then: ${msg}; the folder and the task are kept, and the registration stays in ${source}` } };
+      return { result: await undo(`failed: ${msg}`) };
     }
   }
 
   /** Deletes the registration files in the worker's folder once the copy runs (re-read and re-checked first); what it says. */
-  private dropSource(source: string, name: string, f: AdoptFs): string {
+  private async dropSource(source: string, name: string, f: AdoptFs): Promise<string> {
     try {
-      return this.dropSourceOnce(source, name, f);
+      return await this.dropSourceOnce(source, name, f);
     } catch (e) {
       return `; the files in ${source} were left (${(e as Error).message.slice(0, 200)})`;
     }
   }
 
-  private dropSourceOnce(source: string, name: string, f: AdoptFs): string {
+  private async dropSourceOnce(source: string, name: string, f: AdoptFs): Promise<string> {
     // The folder is re-checked as it is now: a junction put in its place since would turn the delete onto another folder.
     const sandboxes = path.join(this.d.root, 'sandboxes');
     let real = '';
     try {
-      real = fs.realpathSync(source);
+      real = fs.realpathSync.native(source);
     } catch {
       /* gone */
     }
-    if (!plainChain(sandboxes, source, f) || !sameRoot(real, fs.realpathSync(sandboxes) + path.sep + path.relative(sandboxes, source), 'win32')) {
+    const want = path.join(fs.realpathSync.native(sandboxes), path.relative(sandboxes, source));
+    if (!real || !plainChain(sandboxes, source, f) || !sameRoot(real, want, 'win32')) {
       return `; the files in ${source} were left (its folder is not the plain one it was)`;
     }
     const reg = readRegistrationFiles(source, name, f);
     if (!reg.files) return `; the files in ${source} were left (${reg.why})`;
-    const gone: string[] = [];
+    let r: { gone: string[]; stopped?: string };
     try {
-      for (const file of reg.files.keys()) {
-        fs.rmSync(path.join(source, file), { force: true });
-        gone.push(file);
-      }
+      r = await this.d.deleteFiles(source, want, [...reg.files.keys()]);
     } catch (e) {
       return `; deleting ${source}'s registration stopped at ${(e as Error).message}`;
     }
-    return `; its registration files in ${source} were deleted (${gone.join(', ')})`;
+    if (r.stopped) return `; deleting ${source}'s registration stopped${r.gone.length ? ` after ${r.gone.join(', ')}` : ''}: ${r.stopped}`;
+    return `; its registration files in ${source} were deleted (${r.gone.join(', ')})`;
   }
+}
+
+/** machine/winRunnerAdopt.cs's exe, built by csHelper into <appDir>\bin (undefined, after a log line, when it cannot be). */
+export function runnerAdoptHelper(appDir: string, log: (line: string) => void): string | undefined {
+  return csHelper(appDir, path.join(import.meta.dirname, 'winRunnerAdopt.cs'), 'ffrunneradopt', 'runner adopt: the helper', log);
+}
+
+/**
+ * What winRunnerAdopt.cs's delete answered for `files`, in order: each "gone <file>" line, then a "stopped <file>: <why>" line if
+ * there is one. An answer that is neither whole nor stopped (an exit code other than 0, a line out of order, files left
+ * unnamed) stops at the first file it does not name as gone.
+ */
+export function parseDeleteAnswer(r: { code: number | null; stdout: string; stderr: string }, files: string[]): { gone: string[]; stopped?: string } {
+  const gone: string[] = [];
+  const lines = r.stdout.split(/\r?\n/).filter((l) => l.length > 0);
+  for (const line of lines) {
+    const next = files[gone.length];
+    if (next !== undefined && line === `gone ${next}`) {
+      gone.push(next);
+      continue;
+    }
+    if (next !== undefined && line.startsWith(`stopped ${next}: `)) return { gone, stopped: `${next} ${line.slice(`stopped ${next}: `.length)}` };
+    return { gone, stopped: `the delete helper answered ${JSON.stringify(line.slice(0, 200))}` };
+  }
+  if (r.code !== 0) return { gone, stopped: `the delete helper ended with ${r.code} (${(r.stderr || r.stdout).trim().slice(0, 200)})` };
+  if (gone.length < files.length) return { gone, stopped: `the delete helper did not name ${files.slice(gone.length).join(', ')}` };
+  return { gone };
+}
+
+/**
+ * The Windows daemon's deleteFiles (w7725): machine/winRunnerAdopt.cs's delete, built by csHelper, opens each
+ * file once with DELETE and no reparse-point following, checks on that handle that it is a plain file with one link whose
+ * final path is `want`'s, and deletes through the same handle. Nothing is deleted when the helper cannot be built.
+ */
+export function winDeleteFiles(build: () => string | undefined) {
+  return async (dir: string, want: string, files: string[]): Promise<{ gone: string[]; stopped?: string }> => {
+    if (files.length === 0) return { gone: [] };
+    const exe = build();
+    if (!exe) return { gone: [], stopped: 'the delete helper could not be built (the daemon log says why), so nothing was deleted' };
+    return parseDeleteAnswer(await runAsync(exe, ['delete', dir, want, ...files], { timeoutMs: 60_000 }), files);
+  };
+}
+
+/** What winRunnerAdopt.cs's kill answered: taskkill's exit code once the pid was proved the installer's, else why not. */
+export function parseKillAnswer(r: { code: number | null; stdout: string; stderr: string }): { code: number; why?: string } {
+  const line = r.stdout.split(/\r?\n/).find((l) => l.length > 0) ?? '';
+  const killed = /^killed (-?\d+)$/.exec(line);
+  if (r.code === 0 && killed) return { code: Number(killed[1]) };
+  if (r.code === 0 && line.startsWith('notours ')) return { code: -2, why: `nothing was ended: ${line.slice('notours '.length).slice(0, 200)}` };
+  return { code: -3, why: `the kill helper answered ${r.code} ${JSON.stringify((line || r.stderr).slice(0, 200))}, so nothing is known ended` };
+}
+
+/**
+ * The Windows daemon's killTree (review of #1850): winRunnerAdopt.cs's kill opens the process, so its pid cannot be given to
+ * another program while it checks that its parent is `parentPid` (the daemon: no Low process can start a child of a Medium
+ * one) and its command line names `script`, and runs taskkill /T /F; a pid reused between the listing and the kill is never
+ * ended, whatever its command line says.
+ */
+export function winKillTree(build: () => string | undefined, script: string, parentPid: number) {
+  return async (pid: number): Promise<{ code: number; why?: string }> => {
+    const exe = build();
+    if (!exe) return { code: -3, why: 'the kill helper could not be built (the daemon log says why), so nothing was ended' };
+    return parseKillAnswer(await runAsync(exe, ['kill', String(pid), script, String(parentPid)], { timeoutMs: 90_000 }));
+  };
 }
 
 export interface RealAdoptInput {
@@ -617,6 +979,8 @@ export interface RealAdoptInput {
   root: string;
   appDir: string;
   procs: () => Promise<Proc[]>;
+  /** An uncached listing (pd.procs() is cached up to 5 s): the installer's pid is looked up just before taskkill /T /F. */
+  freshProcs: () => Promise<Proc[]>;
   log: (line: string) => void;
 }
 
@@ -625,6 +989,10 @@ export function realRunnerAdoptDeps(o: RealAdoptInput): RunnerAdoptDeps {
   const sys = process.env.SystemRoot || process.env.SYSTEMROOT || 'C:\\Windows';
   const powershell = path.win32.join(sys, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
   const schtasks = path.win32.join(sys, 'System32', 'schtasks.exe');
+  const icacls = path.win32.join(sys, 'System32', 'icacls.exe');
+  const helper = () => runnerAdoptHelper(o.appDir, o.log);
+  // runnerStageCheck's icacls by its full path, as every program here (no PATH lookup)
+  const exec: Exec = (c, a, x) => runAsync(c === 'icacls' ? icacls : c, a, { timeoutMs: x?.timeoutMs ?? 60_000 });
   const args = ['api', '-H', 'Accept: application/vnd.github.raw+json', `repos/${ADOPT_SCRIPT.repo}/contents/${ADOPT_SCRIPT.path}?ref=${ADOPT_SCRIPT.commit}`];
   const gh = (token?: string) =>
     runAsync(trustedGh(o.root, o.appDir), args, { cwd: o.appDir, timeoutMs: 60_000, env: { ...process.env, GH_PROMPT_DISABLED: '1', ...(token ? { GH_TOKEN: token } : {}) } });
@@ -643,24 +1011,46 @@ export function realRunnerAdoptDeps(o: RealAdoptInput): RunnerAdoptDeps {
       return r.code === 0 ? { text: r.stdout } : { error: `gh api ${ADOPT_SCRIPT.path}: ${(r.stderr || `exit ${r.code}`).replace(/\s+/g, ' ').trim().slice(0, 200)}` };
     },
     async runScript(script, labels, name, env, timeoutMs) {
-      const r = await runAsync(powershell, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script, labels, '-Name', name], {
-        cwd: path.dirname(script),
-        timeoutMs,
-        env: { ...steamEnv(process.env), ...env },
-        probe: 'runner-adopt',
+      const base = steamEnv(process.env);
+      const pathKeys = Object.keys(base).filter((k) => k.toUpperCase() === 'PATH');
+      const keepCache = new Map<string, Promise<boolean>>();
+      const p = await adoptPath({
+        sys,
+        programFiles: process.env.ProgramFiles || 'C:\\Program Files',
+        daemonPath: pathKeys.map((k) => base[k]).join(';'),
+        keep: (dir) => keepPathEntry(dir, exec, undefined, keepCache),
       });
-      return { code: r.code, out: `${r.stdout}\n${r.stderr}` };
+      for (const k of pathKeys) delete base[k];
+      if (p.dropped.length) o.log(logSafe(`runner adopt: ${name}: the installer's PATH leaves out ${p.dropped.join('; ').slice(0, 600)} (not drive-rooted, missing, unreadable, labelled below Medium, or a link in such a folder)`));
+      return runKillingTree({
+        timeoutMs,
+        start: async (signal) => {
+          const r = await runAsync(powershell, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script, labels, '-Name', name], {
+            cwd: path.dirname(script),
+            signal,
+            // a backstop that always answers (execFile's timeout destroys the pipes), well after runKillingTree's own timeout
+            timeoutMs: timeoutMs + 5 * 60_000,
+            env: { ...base, PATH: p.value, ...env },
+            probe: 'runner-adopt',
+          });
+          return { code: r.code, out: `${r.stdout}\n${r.stderr}` };
+        },
+        findPid: async () => scriptPid(await o.freshProcs(), script, process.pid),
+        killTree: winKillTree(helper, script, process.pid),
+      });
     },
     async task(verb, name) {
       const args = verb === 'list' ? ['/query', '/fo', 'csv', '/nh'] : verb === 'xml' ? ['/query', '/tn', name, '/xml'] : verb === 'run' ? ['/run', '/tn', name] : ['/delete', '/f', '/tn', name];
       const r = await runAsync(schtasks, args, { timeoutMs: 30_000 });
-      return { code: r.code, out: `${r.stdout}${r.stderr}` };
+      return { code: r.code, out: schtasksText(`${r.stdout}${r.stderr}`) };
     },
+    stageCheck: (dir) => runnerStageCheck(dir, exec),
+    deleteFiles: winDeleteFiles(helper),
     async listening(dir) {
       return runnerCensus(await o.procs()).listeners.some((l) => sameRoot(l.root, dir, 'win32'));
     },
     async listenerRoots() {
-      return runnerCensus(await o.procs()).listeners.map((l) => l.root);
+      return adoptListenerRoots(await o.procs());
     },
     python() {
       const r = pinnedAgentPythonReady(o.root);
