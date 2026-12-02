@@ -126,7 +126,8 @@ const HANG_TEST = "import { test } from 'node:test';\nimport fs from 'node:fs';\
 
 /**
  * Run the watchdog over a test file that hangs. Its time: the deadline, then GRACE_MS, in which the watchdog names what
- * hung and ends the run whatever WMI does, then 20 s for its node processes to start and end. Before w7716 the watchdog
+ * hung and ends the run whatever WMI does, then 20 s for its node processes to start and end (on Windows GRACE_KILL_MS,
+ * 2 s, of it goes to the tree's taskkill before the runner is killed). Before w7716 the watchdog
  * could wait 60 s on its list and 60 s on taskkill. When WMI stalled on a loaded runner (run 46894100435, shard 4/4),
  * this test stopped the watchdog mid-list at 43 s (status null), before the watchdog's own stop.
  */
