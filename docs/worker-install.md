@@ -1724,8 +1724,8 @@ A larger maximum is the ops worker's `machine_update` with `dev_drive_max_gb` (t
 commands for the functionality needed ... But no way into machines"). The update writes it as `wantGB` in the host folder's
 `devdrive.json` (`scripts/worker/worker.ts` `wantDevDriveGrow`), and the daemon's host guard grows the drive once nothing in a
 sandbox would lose work (`machine/hostGuard.ts` `growIfIdle`). What holds it: an editor up, and an agent mid-turn (starting,
-running), waiting on a permission, between turns with a tool still running (`activeTool`), or between turns with a pending
-check-in (`wake_me`) or a timed run of its own (the daemon's `idleHold` port). An agent between turns with none of those does
+running), waiting on a permission, between turns with a tool still running (`activeTool`), or between turns with a timed run
+of its own (the daemon's `idleHold` port). An agent between turns with none of those does
 not (w5906, lothsahn: "An agent host pid was blocking the grow.  Please file a fix so that doesn't happen again"; on
 2026-11-26 lothdesktop's grow waited for 74e5a46e, w5814's own worker, and then for 2c75765f, w5475's, until the ops worker
 stopped its host by hand). Once nothing else holds the grow (no editor, no busy runner on the drive, the drive there), the
@@ -1733,7 +1733,17 @@ guard stops each such host through the daemon's own stop op, the one a pause use
 grows in the same look, about 30 s after the last turn ended. A stopped worker resumes at its next message as any stopped
 one does; one whose host has not ended holds the grow to the next look. Until it grows the portal hears "Dev Drive: grow
 pending" with who holds it and why, and again when that changes (the daemon log at most every 2 minutes, the portal's report
-every 15), so the line never names agents that left long ago. While it grows, new agents and editors wait (`blockReason`), and
+every 15), so the line never names agents that left long ago.
+
+A pending check-in does not hold the grow either (w7656, lothsahn: "Nothing should be using the V: on LothLaptop. Why didn't
+it upsize?"; on 2026-12-02 LothLaptop's 98 to 137 GB grow waited about 8 minutes on "agent1: a check-in at
+2026-12-02T08:02:18.992Z", a worker waiting for CI, until the machine was paused from its tray). A check-in (`wake_me`, and a
+`blocked_on` or CI wait's resume, which is one too) is the portal's (`server/wake.ts`), not the agent host's: the guard stops
+that host like any other idle one, and the stop leaves the check-in pending. One that fires while the drive grows is refused
+by the daemon ("the Dev Drive is being grown to N GB"); the portal queues that message again instead of ending the worker in
+error (`server/machines.ts` `DEV_DRIVE_GROW_REFUSAL`, `requeueRefused` on `machine`: the ledger shows it Blocked on its
+machine, and it does not move to another computer), tries it again every minute (`CAP_REFUSED_HOLD_MS`), and the worker
+resumes on it once the drive is back. `server/w7656GrowCheckIn.test.ts` and `server/machineGuard.test.ts` show both halves. While it grows, new agents and editors wait (`blockReason`), and
 the guard does not look at the drive, which is detached on purpose.
 
 The detach ends every process run from the drive, GitHub Actions runners included (w3721: LothDesktop's ffu-lothdesktop-1 and
