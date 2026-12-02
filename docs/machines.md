@@ -842,7 +842,7 @@ what `install-ffu-runner.ps1` does from a person's shell. The first users were w
 
   Before anything is installed (w7725), with nothing written but an empty `ffu-runners` where there was none:
   - `<root>\ffu-runners` must be a real folder (no link or junction below the root) that `icacls` (by its System32
-    path) reads and does not read labelled Low (`lowIntegrity.ts` runnerStageCheck): a folder a Low agent could write
+    path) reads and does not read labelled Low or Untrusted (`lowIntegrity.ts` runnerStageCheck): a folder a Low agent could write
     would let it plant a file the Medium installer or runner runs. Else refused.
   - The installer is staged in a fresh folder for each run, `<root>\tmp-daemon\runner-adopt-XXXXXX` (`mkdtemp`),
     checked the same way and holding only the script and its `tmp` (the installer's TEMP), so the
@@ -867,7 +867,10 @@ what `install-ffu-runner.ps1` does from a person's shell. The first users were w
   tree with `%SystemRoot%\System32\taskkill.exe /T /F /PID <pid>` (the pid as its own argument), then aborts the run
   and gives it 1 min (`ABORT_GRACE_MS`) to answer. An abort after powershell has exited does nothing, and the run waits
   for every process that still holds its output, so the daemon never waits on it unbounded; execFile's own timeout, 5
-  min later, is the backstop that ends that wait.
+  min later, is the backstop that ends that wait. The kill goes through `machine/winRunnerAdopt.cs` (`kill`, built by
+  `csHelper` into `<app>\bin`): it opens the process by pid, and while it holds that handle Windows gives the pid to no
+  other process; it reads the command line on that handle, and runs taskkill only if it still names the staged script.
+  A pid that ended and was reused between the listing and the kill is answered "nothing was ended" (review of #1850).
   - Only when taskkill answered 0 and the run then answered does the clean-up above remove the folder (and a task that
     names it).
   - Otherwise (no pid found, taskkill failed, or no answer after the abort) something of the install may still run and
@@ -886,9 +889,12 @@ what `install-ffu-runner.ps1` does from a person's shell. The first users were w
 - **Start and clean-up.** The daemon runs `schtasks /run /tn <name>` and waits up to 3 min for a listener in the new
   folder. Only once the listener is up does it delete the registration files in the worker's folder, after re-checking
   that folder and the files, so the runner's private key then lives only in the Medium copy. Each file's final path is
-  looked up again just before its own delete (w7725, `deleteFinal`; lothsahn: "for the delete race, check each file's
-  final path just before deleting"): a junction put in place of the folder, or a link in place of a file, between two
-  deletes stops them there, and the answer names where.
+  checked just before its own delete, and deleted by handle (w7725; lothsahn: "for the delete race, check each file's
+  final path just before deleting"): `machine/winRunnerAdopt.cs` (`delete`) opens the file once without following a
+  reparse point, checks on that handle that it is a plain file with one link whose final path is in the folder it
+  checked, and marks that same handle for delete. A junction put in place of the folder, or a link in place of a file,
+  stops the deletes there, and the answer names where; one swapped in after the open changes nothing, since the file
+  deleted is the file checked. If the helper cannot be built, nothing is deleted and the answer says so.
   - If the installer or the `.env` fails, it deletes the task first, then removes the new folder, and the source stays,
     so it can be asked again. It deletes a task only if one of that name is listed now and its action
     (`schtasks /query /tn <name> /xml`) names the new folder: the installer makes the task late, so a failed one often
@@ -917,6 +923,13 @@ what `install-ffu-runner.ps1` does from a person's shell. The first users were w
       CARGO_HOME and RUSTUP_HOME inside the root;
     - Windows PowerShell's module analysis cache under `%LOCALAPPDATA%\Microsoft\Windows\PowerShell`, which every
       `powershell.exe` run updates.
+  - A Low process can block adoptions, never steer one: a `Runner.Listener.exe` it starts with a relative path (or one
+    whose command line cannot be read) makes every adopt refuse, naming the pid, until it ends.
+  - `taskkill /T` ends the installer's descendants by parent pid, so a process whose parent already exited (re-parented)
+    is missed. Then the run's pipes stay open, the run does not answer in the grace, and the folder and task are kept
+    with an answer that says so.
+  - The installer's PATH keeps a daemon PATH folder that is a link or junction only when the folder it sits in is not a
+    link and not below Medium; folders further up are not checked (a Low process can rename none it cannot write).
   - schtasks' output is read as UTF-8 text with NULs and a leading BOM dropped (`schtasksText`), so a listing or
     definition that comes as UTF-16 reads too; a task name or folder that is not ASCII would still read wrong, and then
     matches nothing (a folder not named is "not this install's", so its task is kept). `machine/runnerAdoptWin.test.ts`
