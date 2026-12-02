@@ -156,7 +156,7 @@ const SCRIPT = '# the installer\r\n';
 const sha = (t: string) => createHash('sha256').update(Buffer.from(t, 'utf8')).digest('hex');
 
 /** Fake hands: the "script" writes .path and .env into the target as the real one does; calls are recorded. */
-function fakeDeps(root: string, o: Partial<RunnerAdoptDeps> & { listenAfter?: number; scriptCode?: number; listeningIn?: string[] } = {}) {
+function fakeDeps(root: string, o: Partial<RunnerAdoptDeps> & { listenAfter?: number; scriptCode?: number; listeningIn?: string[]; taskThere?: boolean } = {}) {
   const calls: string[] = [];
   let looks = 0;
   const d: RunnerAdoptDeps = {
@@ -177,6 +177,7 @@ function fakeDeps(root: string, o: Partial<RunnerAdoptDeps> & { listenAfter?: nu
     },
     task: async (verb, name) => {
       calls.push(`task ${verb} ${name}`);
+      if (verb === 'query') return o.taskThere ? { code: 0, out: `${name}  Ready` } : { code: 1, out: 'ERROR: The system cannot find the file specified.' };
       return { code: 0, out: '' };
     },
     listening: async (dir) => {
@@ -201,7 +202,7 @@ test('adopt copies only the registration, runs the pinned installer, writes the 
     assert.ok(r.ok);
     assert.deepEqual(
       calls.filter((c) => !c.startsWith('log')),
-      ['fetch vault-token', `run install-ffu-runner.ps1 ffu-windows,ffu-gpu ${NAME} prio=7 skip=1 nostart=1 logon=1`, `task run ${NAME}`],
+      [`task query ${NAME}`, 'fetch vault-token', `run install-ffu-runner.ps1 ffu-windows,ffu-gpu ${NAME} prio=7 skip=1 nostart=1 logon=1`, `task run ${NAME}`],
     );
     assert.deepEqual(fs.readdirSync(target).sort(), ['.credentials', '.credentials_rsaparams', '.env', '.path', '.runner']);
     assert.deepEqual(fs.readFileSync(path.join(target, '.credentials_rsaparams')), DPAPI);
@@ -231,7 +232,7 @@ test('a fetched installer whose SHA-256 is not the pinned one is never run and n
     const r = await new RunnerAdopt(d).adopt(NAME, 'w');
     assert.equal(r.state, 'failed');
     assert.match(r.text, new RegExp(`not the pinned ${ADOPT_SCRIPT.sha256}`));
-    assert.ok(!calls.some((c) => c.startsWith('run ') || c.startsWith('task ')));
+    assert.ok(!calls.some((c) => c.startsWith('run ') || c.startsWith('task run') || c.startsWith('task delete')));
     assert.equal(fs.existsSync(target), false);
     assert.equal(fs.readdirSync(source).length, 4);
   } finally {
@@ -334,6 +335,23 @@ test('a runner installed by hand and running (LothLaptop, 2026-12-02) is refused
     assert.deepEqual(calls.filter((c) => !c.startsWith('log')), [], 'no fetch, no installer, no task call');
     assert.deepEqual(snapshot(target), before.target);
     assert.deepEqual(snapshot(source), before.source);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a scheduled task of the runner's name that exists already (a runner from another folder) is refused before anything is made", async () => {
+  const { root, source, target } = makeRoot();
+  try {
+    const before = snapshot(source);
+    const { d, calls } = fakeDeps(root, { taskThere: true });
+    const r = await new RunnerAdopt(d).adopt(NAME, 'w', 'vault-token');
+    assert.equal(r.ok, false);
+    assert.equal(r.state, 'already');
+    assert.match(r.text, /scheduled task ffu-lothlaptop-1 exists already .*: refused, nothing was changed/);
+    assert.deepEqual(calls.filter((c) => !c.startsWith('log')), [`task query ${NAME}`], 'no fetch, no installer, no delete');
+    assert.equal(fs.existsSync(target), false);
+    assert.deepEqual(snapshot(source), before);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

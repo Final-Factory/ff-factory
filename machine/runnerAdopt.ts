@@ -44,8 +44,8 @@ import { run as runAsync } from '../server/proc.ts';
 export const ADOPT_SCRIPT = {
   repo: 'Final-Factory/ffu',
   path: 'tools/ci-runners/install-ffu-runner.ps1',
-  commit: 'd27851d41569d9fd95f35aee2ccf05750c88523a',
-  sha256: 'b0556f3943bcf680150cbd38d7c304e825e2cfe807ea41df3a86f4501ce3b520',
+  commit: '97e5e21068691920aeb83093784d63a685bbc3e8',
+  sha256: '029964c08099b05cd0566e89e66575014c68caaed2fcc832e703fe6f3fe4598c',
 } as const;
 
 export interface AdoptProfile {
@@ -337,7 +337,7 @@ export interface RunnerAdoptDeps {
   /** Runs the checked script: powershell.exe -File <script> <labels> -Name <name>, with `env` added to the daemon's (no shell). */
   runScript(script: string, labels: string, name: string, env: Record<string, string>, timeoutMs: number): Promise<{ code: number; out: string }>;
   /** schtasks /run /tn <name>, and /delete when a failed run must not leave a task pointing at a removed folder. */
-  task(verb: 'run' | 'delete', name: string): Promise<{ code: number; out: string }>;
+  task(verb: 'query' | 'run' | 'delete', name: string): Promise<{ code: number; out: string }>;
   /** Whether a runner listener runs from this folder now. */
   listening(dir: string): Promise<boolean>;
   /** <root>\tools\python when its stamp checks (agentPython.ts pinnedAgentPythonReady), else the reason it is left out. */
@@ -405,6 +405,10 @@ export class RunnerAdopt {
           : `${target} exists already and no runner listens there: refused, nothing was changed`,
       };
     }
+    // A task of that name starts some runner already (installed by hand, from another folder): the installer's schtasks
+    // /create /f would replace it, and a failed run's undo would delete it (review of #1839). Refused, nothing changed.
+    const query = await d.task('query', name);
+    if (query.code === 0) return { ok: false, state: 'already', text: `a scheduled task ${name} exists already (it starts a runner from another folder): refused, nothing was changed` };
     const sources = findSources(sandboxes, name, f).filter((s) => plainChain(sandboxes, s, f));
     if (sources.length === 0) return refuse(`no registered ${name} in ${sandboxes}\\**\\ffu-runners\\${name} (a link or junction on the way is not followed)`);
     if (sources.length > 1) return refuse(`${sources.length} folders hold a ${name} (${sources.join(', ')}); one must be removed first`);
@@ -445,7 +449,7 @@ export class RunnerAdopt {
         TEMP: tmp,
         TMP: tmp,
       };
-      taskMade = true; // the script registers the task before it can fail after it
+      taskMade = true; // no task of this name existed before (queried above), so one there now is this run's
       const ran = await d.runScript(script, profile.labels, name, env, SCRIPT_TIMEOUT_MS);
       const tail = ran.out.trim().split(/\r?\n/).slice(-4).join(' | ').slice(0, 600);
       if (ran.code !== 0 || !/^OK: /m.test(ran.out)) return await undo(`the installer failed (exit ${ran.code}): ${tail}`);
@@ -551,7 +555,8 @@ export function realRunnerAdoptDeps(o: RealAdoptInput): RunnerAdoptDeps {
       return { code: r.code, out: `${r.stdout}\n${r.stderr}` };
     },
     async task(verb, name) {
-      const r = await runAsync(schtasks, verb === 'run' ? ['/run', '/tn', name] : ['/delete', '/f', '/tn', name], { timeoutMs: 30_000 });
+      const args = verb === 'query' ? ['/query', '/tn', name] : verb === 'run' ? ['/run', '/tn', name] : ['/delete', '/f', '/tn', name];
+      const r = await runAsync(schtasks, args, { timeoutMs: 30_000 });
       return { code: r.code, out: `${r.stdout}${r.stderr}` };
     },
     async listening(dir) {

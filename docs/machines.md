@@ -788,7 +788,9 @@ what `install-ffu-runner.ps1` does from a person's shell. The first users were w
   Two such folders or a runner listening in the source refuse the operation. An existing `<root>\ffu-runners\<name>`
   refuses it first, before any search, with state `already` and a word on whether a runner listens there: nothing is
   read beyond that, written, deleted, stopped or started (lothsahn installed LothLaptop's two by hand on 2026-12-02, and
-  they run jobs; an adopt must never touch a runner that is installed already).
+  they run jobs; an adopt must never touch a runner that is installed already). A scheduled task named `<name>` that
+  exists already (a runner started from another folder) is refused the same way (`schtasks /query`): the installer's
+  `schtasks /create /f` would replace it, and a failed run's clean-up would delete it.
 - **What it copies.** Only the registration files (`runnerMove.ts` REGISTRATION_FILES). Each one must:
   - be a plain file with no other hard link, at most 64 KB;
   - carry only the fields a registration has;
@@ -805,7 +807,9 @@ what `install-ffu-runner.ps1` does from a person's shell. The first users were w
   - `FFU_RUNNER_LOGON_TASK=1`: no Startup file. lothsahn's rules are "never touch C:" and "Anything outside ffw on a
     worker machine shouldn't be written by our tooling", so the task's one trigger is the user's own logon, 2 minutes
     after it (a Dev Drive root attaches about 30 s after boot). A user who is not an administrator may give a task a
-    logon trigger for themselves only (MS-TSCH 3.2.5.1.1), which is the case here;
+    logon trigger for themselves only (MS-TSCH 3.2.5.1.1), which is the case here. It also clears the AC-power-only
+    conditions `schtasks` leaves on (DisallowStartIfOnBatteries, StopIfGoingOnBatteries): the task is a laptop's only
+    start route;
   - `FFU_RUNNER_TASK_PRIORITY` from the profile;
   - `FF_WORKER_ROOT`, plus CARGO_HOME, RUSTUP_HOME and TEMP inside the root.
 

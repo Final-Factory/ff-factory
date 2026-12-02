@@ -8,7 +8,8 @@
   - writes the machine's fixed `.env` extras (LothLaptop: NVIDIA only, few jobs, priority 7);
   - starts the task, and deletes the worker's copy of the registration once the runner listens.
 
-  A runner already installed (adopted before, or by hand, as LothLaptop's two are) is refused and nothing is touched.
+  A runner already installed (adopted before, or by hand, as LothLaptop's two are), or a scheduled task of its name, is
+  refused and nothing is touched. The logon task starts and keeps running on battery.
 
   Nothing the caller sends reaches a shell. Needs a portal deploy and the machine's daemon update (docs/machines.md,
   "Adopting a registered ffu runner").
