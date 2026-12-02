@@ -34,6 +34,7 @@ export type EscalationAnswer =
   | { status: 'off' };
 import type { BoardCheckMessage, ProviderRequestMessage, ResultMessage, WorkReply } from './providerProtocol.ts';
 import { run } from './proc.ts';
+import { fetchBaseClone } from './baseFetch.ts';
 import { ghRunner } from './githubTokens.ts';
 import {
   bugBrief,
@@ -1720,6 +1721,18 @@ export class IntakeManager {
     return run('git', ['-C', this.d.cfg.repo.basePath, ...args], { timeoutMs: 60_000 });
   }
 
+  /**
+   * w7790: a fetch into the base clone, origin checked and its approved URL fetched in the portal's own git folder
+   * (server/baseFetch.ts). A test's injected git (d.git) gets the plain fetch instead, as before.
+   */
+  private async fetchBase(remote: string, branches: string[]): Promise<void> {
+    if (this.d.git) {
+      await this.d.git(['fetch', '--quiet', remote, ...branches.map((b) => `+refs/heads/${b}:refs/remotes/${remote}/${b}`)]);
+      return;
+    }
+    await fetchBaseClone({ basePath: this.d.cfg.repo.basePath, dataDir: this.d.cfg.dataDir, remote, branches, what: 'intake', timeoutMs: 5 * 60_000 });
+  }
+
   private async isAncestor(a: string, b: string): Promise<boolean> {
     return (await this.git(['merge-base', '--is-ancestor', a, b])).code === 0;
   }
@@ -1728,7 +1741,7 @@ export class IntakeManager {
   private async releaseBumps(): Promise<{ sha: string; at: number }[]> {
     const base = this.d.cfg.defaultBase;
     const slash = base.indexOf('/');
-    if (slash > 0) await this.git(['fetch', '--quiet', base.slice(0, slash), base.slice(slash + 1)]);
+    if (slash > 0) await this.fetchBase(base.slice(0, slash), [base.slice(slash + 1)]);
     const log = await this.git(['log', base, '--first-parent', '--format=%H %cI', '-n', '40', '-G', 'bundleVersion:', '--', VERSION_FILE]);
     const bumps = log.stdout
       .split('\n')
@@ -1898,12 +1911,12 @@ export class IntakeManager {
       const targets: { ref: string; sha: string }[] = [];
       for (const ref of this.mergeTargets()) {
         const slash = ref.indexOf('/');
-        if (slash > 0) await this.git(['fetch', '--quiet', ref.slice(0, slash), ref.slice(slash + 1)]);
+        if (slash > 0) await this.fetchBase(ref.slice(0, slash), [ref.slice(slash + 1)]);
         const sha = await this.exists(ref);
         if (sha) targets.push({ ref, sha });
       }
       const remote = this.d.cfg.defaultBase.indexOf('/') > 0 ? this.d.cfg.defaultBase.slice(0, this.d.cfg.defaultBase.indexOf('/')) : '';
-      if (remote) for (const b of new Set(candidates.map((w) => w.source?.branch).filter((x): x is string => !!x))) await this.git(['fetch', '--quiet', remote, `+refs/heads/${b}:refs/remotes/${remote}/${b}`]);
+      if (remote) for (const b of new Set(candidates.map((w) => w.source?.branch).filter((x): x is string => !!x))) await this.fetchBase(remote, [b]);
       const records: MergeRecord[] = [];
       for (const t of targets) records.push(...parseLog((await this.git(['log', t.sha, `-n`, String(MERGED_LOG), '--format=%H%x1f%cI%x1f%s%x1f%b%x1e'])).stdout));
       records.push(...((await this.mergedPrs().catch(() => undefined)) ?? []));

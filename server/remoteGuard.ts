@@ -82,3 +82,32 @@ export function guardRemoteSync(read: (args: string[]) => string | undefined, wh
   const remotes = read(['remote']);
   return verdict(remoteProblem(remote, read(getUrl(remote, false)), read(getUrl(remote, true)), allowed, remotes), what);
 }
+
+/**
+ * w7790: the protocols a guarded fetch or push may use, for GIT_ALLOW_PROTOCOL. git documents that variable as "overriding
+ * any existing configuration": a repository's own `protocol.<name>.allow` (which outranks a command-scope `protocol.allow`)
+ * cannot let a local path, `ext::`, `fd::` or a named remote helper back in, so a planted origin, `remote.<url>.url`,
+ * `remote.<name>.vcs` or insteadOf that git reads after the guard's check still starts no program on this machine. Test
+ * processes (server/testLocalRemotes.ts) also allow file and http, for their bare repositories and local servers.
+ *
+ * A test may set `ffTestAllowProtocol` to see what a daemon's list does to a call the guard let by (a local origin standing
+ * for one a worker swapped in after the check).
+ */
+export const allowedProtocols = () => (globalThis as { ffTestAllowProtocol?: string }).ffTestAllowProtocol ?? (testLocalRemotes() ? 'https:ssh:file:http' : 'https:ssh');
+
+/** w7790: the environment a guarded fetch or push runs with (see allowedProtocols). */
+export const guardedNetEnv = (): Record<string, string> => ({ GIT_ALLOW_PROTOCOL: allowedProtocols() });
+
+/**
+ * guardRemote that also hands back the fetch URL it approved (w7790), so the fetch can name that URL instead of `remote`,
+ * whose config a worker may rewrite after this read. `url` is the first `git remote get-url --all` line: the URL git
+ * fetches from. In warn-only mode a problem is logged and the URL comes back all the same, as guardRemote goes on.
+ */
+export async function approvedRemote(read: (args: string[]) => Promise<string | undefined>, what: string, remote = 'origin', allowed = allowedRemote): Promise<{ url: string; refused?: undefined } | { url?: undefined; refused: string }> {
+  const remotes = await read(['remote']);
+  const fetchOut = await read(getUrl(remote, false));
+  const refused = verdict(remoteProblem(remote, fetchOut, await read(getUrl(remote, true)), allowed, remotes), what);
+  if (refused) return { refused };
+  const url = (fetchOut ?? '').split('\n').map((u) => u.trim()).find(Boolean);
+  return url ? { url } : { refused: `refused by FF Factory: could not read ${remote}'s URL (w7790)` };
+}
