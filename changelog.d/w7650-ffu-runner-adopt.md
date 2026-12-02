@@ -3,9 +3,12 @@
   home and its scheduled task need Medium. `ops_worker` gets a new action, `ffu_runner_adopt` (machine, runner name and
   one open request; Lothsahn's or Ben's own orchestrator only). The daemon then:
   - copies only the checked registration files into `<root>\ffu-runners\<name>`;
-  - runs ffu's `install-ffu-runner.ps1` from a pinned commit, only if its SHA-256 matches, with `FFU_RUNNER_SKIP_CONFIG=1`;
+  - runs ffu's `install-ffu-runner.ps1` from a pinned commit, only if its SHA-256 matches, with `FFU_RUNNER_SKIP_CONFIG=1`
+    and `FFU_RUNNER_LOGON_TASK=1`: no Startup file on C:, the task's own logon trigger starts the runner at its priority;
   - writes the machine's fixed `.env` extras (LothLaptop: NVIDIA only, few jobs, priority 7);
   - starts the task, and deletes the worker's copy of the registration once the runner listens.
+
+  A runner already installed (adopted before, or by hand, as LothLaptop's two are) is refused and nothing is touched.
 
   Nothing the caller sends reaches a shell. Needs a portal deploy and the machine's daemon update (docs/machines.md,
   "Adopting a registered ffu runner").

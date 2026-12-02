@@ -785,7 +785,10 @@ what `install-ffu-runner.ps1` does from a person's shell. The first users were w
   - looks at most 4 folders down;
   - skips project, repo and build folders.
 
-  Two such folders, a runner listening in the source, or an existing `<root>\ffu-runners\<name>` refuse the operation.
+  Two such folders or a runner listening in the source refuse the operation. An existing `<root>\ffu-runners\<name>`
+  refuses it first, before any search, with state `already` and a word on whether a runner listens there: nothing is
+  read beyond that, written, deleted, stopped or started (lothsahn installed LothLaptop's two by hand on 2026-12-02, and
+  they run jobs; an adopt must never touch a runner that is installed already).
 - **What it copies.** Only the registration files (`runnerMove.ts` REGISTRATION_FILES). Each one must:
   - be a plain file with no other hard link, at most 64 KB;
   - carry only the fields a registration has;
@@ -799,11 +802,15 @@ what `install-ffu-runner.ps1` does from a person's shell. The first users were w
   (`ADOPT_SCRIPT`). It runs as `powershell.exe -File <script> <labels> -Name <name>` with:
   - `FFU_RUNNER_SKIP_CONFIG=1` (ffu#1492: no token and no `config.cmd`);
   - `FFU_RUNNER_NO_START=1`;
+  - `FFU_RUNNER_LOGON_TASK=1`: no Startup file. lothsahn's rules are "never touch C:" and "Anything outside ffw on a
+    worker machine shouldn't be written by our tooling", so the task's one trigger is the user's own logon, 2 minutes
+    after it (a Dev Drive root attaches about 30 s after boot). A user who is not an administrator may give a task a
+    logon trigger for themselves only (MS-TSCH 3.2.5.1.1), which is the case here;
   - `FFU_RUNNER_TASK_PRIORITY` from the profile;
   - `FF_WORKER_ROOT`, plus CARGO_HOME, RUSTUP_HOME and TEMP inside the root.
 
-  It installs rust 1.94.0 in `<root>\ffu-runners\cargo` and `rustup`, and writes `.path`, `.env`, the Startup entry and
-  the scheduled task (no time limit). A pin change is a PR here that updates `ADOPT_SCRIPT.commit` and `sha256` together.
+  It installs rust 1.94.0 in `<root>\ffu-runners\cargo` and `rustup`, and writes `.path`, `.env` and the scheduled task
+  (no time limit, the profile's priority, started at logon by its own trigger). A pin change is a PR here that updates `ADOPT_SCRIPT.commit` and `sha256` together.
 - **The machine's profile.** `ADOPT_PROFILES` is a fixed list in the daemon, and a machine without one is refused (the
   hello offers `runnerAdopt` only where a profile exists). LothLaptop's profile follows ffu docs/ci-runners.md (ffu#1485):
   - labels `ffu-windows,ffu-gpu`, priority 7 (BelowNormal);
@@ -817,13 +824,14 @@ what `install-ffu-runner.ps1` does from a person's shell. The first users were w
   that folder and the files, so the runner's private key then lives only in the Medium copy.
   - If the installer or the `.env` fails, it removes the new folder and the task, and the source stays, so it can be
     asked again.
-  - If the task starts but no listener comes up, it keeps both. Asking again once the runner listens finishes the
-    clean-up and answers `already`.
+  - If the task starts but no listener comes up, it keeps both. Asking again then answers `already` and changes
+    nothing; once the runner listens, the worker deletes its own copy of the registration.
 - **Known gaps.**
-  - The script's Startup entry starts the runner at Normal priority at logon; only the task carries the profile's
-    priority.
-  - The Startup entry lives in the user's Startup folder on C:.
-  - A failed run leaves that entry pointing at the removed folder, and the next adopt rewrites it.
+  - The runner starts 2 minutes after the user's logon, not at boot: the task runs with the user's interactive token
+    (`schtasks /it`), which exists only once they log on. A root that attaches later than that misses the start, until
+    the next logon or a `schtasks /run`.
+  - `runnerStart.ts` finds no Startup entry for an adopted runner and says so once in the daemon log (`no logon start
+    entry found`); it changes nothing.
 - **Who calls it.** Lothsahn's or Ben's own orchestrator, through `ops_worker` action `ffu_runner_adopt` with `machine`,
   `runner` and one of that person's own open requests in `work_ids` (docs/ops-worker.md). One adoption runs at a time,
   and it may take up to 25 min on a first install (the toolchain download).

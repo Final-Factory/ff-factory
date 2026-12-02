@@ -168,7 +168,7 @@ function fakeDeps(root: string, o: Partial<RunnerAdoptDeps> & { listenAfter?: nu
       return { text: SCRIPT };
     },
     runScript: async (script, labels, name, env) => {
-      calls.push(`run ${path.basename(script)} ${labels} ${name} prio=${env.FFU_RUNNER_TASK_PRIORITY} skip=${env.FFU_RUNNER_SKIP_CONFIG} nostart=${env.FFU_RUNNER_NO_START}`);
+      calls.push(`run ${path.basename(script)} ${labels} ${name} prio=${env.FFU_RUNNER_TASK_PRIORITY} skip=${env.FFU_RUNNER_SKIP_CONFIG} nostart=${env.FFU_RUNNER_NO_START} logon=${env.FFU_RUNNER_LOGON_TASK}`);
       const dir = path.join(env.FF_WORKER_ROOT, 'ffu-runners', name);
       fs.writeFileSync(path.join(dir, '.path'), `${env.CARGO_HOME}\\bin;C:\\Program Files\\Git\\bin;C:\\Windows`);
       fs.writeFileSync(path.join(dir, '.env'), [`CARGO_HOME=${env.CARGO_HOME}`, `RUSTUP_HOME=${env.RUSTUP_HOME}`, ...['TEMP', 'TMP', 'TMPDIR'].map((k) => `${k}=${dir}\\_tmp`), 'DOTNET_EnableDiagnostics=0', ''].join('\r\n'));
@@ -201,7 +201,7 @@ test('adopt copies only the registration, runs the pinned installer, writes the 
     assert.ok(r.ok);
     assert.deepEqual(
       calls.filter((c) => !c.startsWith('log')),
-      ['fetch vault-token', `run install-ffu-runner.ps1 ffu-windows,ffu-gpu ${NAME} prio=7 skip=1 nostart=1`, `task run ${NAME}`],
+      ['fetch vault-token', `run install-ffu-runner.ps1 ffu-windows,ffu-gpu ${NAME} prio=7 skip=1 nostart=1 logon=1`, `task run ${NAME}`],
     );
     assert.deepEqual(fs.readdirSync(target).sort(), ['.credentials', '.credentials_rsaparams', '.env', '.path', '.runner']);
     assert.deepEqual(fs.readFileSync(path.join(target, '.credentials_rsaparams')), DPAPI);
@@ -212,9 +212,13 @@ test('adopt copies only the registration, runs the pinned installer, writes the 
     // The worker's copy of the key is gone; its other files stay.
     assert.deepEqual(fs.readdirSync(source), ['run.cmd']);
     assert.match(r.text, /registration files in .* were deleted/);
-    // Asked again: it runs there already, nothing more is done.
-    const again = await new RunnerAdopt(fakeDeps(root, { listenAfter: 0 }).d).adopt(NAME, 'again');
+    // Asked again: it runs there already, so it is refused and nothing is done.
+    const second = fakeDeps(root, { listenAfter: 0 });
+    const again = await new RunnerAdopt(second.d).adopt(NAME, 'again');
     assert.equal(again.state, 'already', again.text);
+    assert.equal(again.ok, false);
+    assert.match(again.text, /a runner listens there: refused, nothing was changed/);
+    assert.deepEqual(second.calls.filter((c) => !c.startsWith('log')), []);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -288,12 +292,48 @@ test('refusals: no profile, a listener in the source, a target nobody runs, no r
 
     fs.mkdirSync(target, { recursive: true });
     const there = await run({});
-    assert.equal(there.state, 'refused');
-    assert.match(there.text, /exists already/);
+    assert.equal(there.state, 'already');
+    assert.equal(there.ok, false);
+    assert.match(there.text, /exists already and no runner listens there: refused, nothing was changed/);
     fs.rmSync(target, { recursive: true });
 
     fs.rmSync(source, { recursive: true });
     assert.match((await run({})).text, /no registered/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+/** Every file under dir with its bytes and mtime, to show a call changed nothing. */
+function snapshot(dir: string): string[] {
+  return fs.readdirSync(dir, { recursive: true, withFileTypes: true })
+    .filter((e) => e.isFile())
+    .map((e) => {
+      const p = path.join(e.parentPath, e.name);
+      return `${path.relative(dir, p)} ${fs.statSync(p).mtimeMs} ${createHash('sha256').update(fs.readFileSync(p)).digest('hex')}`;
+    })
+    .sort();
+}
+
+test('a runner installed by hand and running (LothLaptop, 2026-12-02) is refused, and neither its folder nor the worker copy is touched', async () => {
+  const { root, source, target } = makeRoot();
+  try {
+    // As lothsahn's finish-lothlaptop.ps1 left it: the registration and the install in <root>/ffu-runners/<name>, the worker's
+    // copy still in its sandbox, the listener up.
+    fs.mkdirSync(target, { recursive: true });
+    for (const f of fs.readdirSync(source)) fs.copyFileSync(path.join(source, f), path.join(target, f));
+    fs.writeFileSync(path.join(target, '.env'), 'WGPU_ADAPTER_NAME=NVIDIA\r\n');
+    fs.mkdirSync(path.join(target, '_work'));
+    fs.writeFileSync(path.join(target, '_work', 'job.log'), 'running');
+    const before = { target: snapshot(target), source: snapshot(source) };
+    const { d, calls } = fakeDeps(root, { listeningIn: [target] });
+    const r = await new RunnerAdopt(d).adopt(NAME, "Lothsahn's orchestrator for w7650", 'vault-token');
+    assert.equal(r.ok, false);
+    assert.equal(r.state, 'already');
+    assert.equal(r.text, `${NAME} is installed in ${target} already and a runner listens there: refused, nothing was changed`);
+    assert.deepEqual(calls.filter((c) => !c.startsWith('log')), [], 'no fetch, no installer, no task call');
+    assert.deepEqual(snapshot(target), before.target);
+    assert.deepEqual(snapshot(source), before.source);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

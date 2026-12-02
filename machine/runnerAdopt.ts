@@ -7,14 +7,18 @@
 //
 // What it does, and all it does (the caller names only the machine and the runner's name, ^ffu-[a-z0-9-]+$):
 // 1. finds the one folder <root>/sandboxes/**/ffu-runners/<name> (a bounded walk that follows no link or junction) whose
-//    .runner is an ffu runner's (runnerPlace.ts isFfuRunner) registered as <name>; <root>/ffu-runners/<name> must not exist;
+//    .runner is an ffu runner's (runnerPlace.ts isFfuRunner) registered as <name>. When <root>/ffu-runners/<name> exists it
+//    refuses and changes nothing, saying whether a runner listens there (lothsahn's LothLaptop runners were installed by
+//    hand, 2026-12-02, and run jobs: an adopt must never touch a runner that is installed already);
 // 2. copies only the registration files (runnerMove.ts REGISTRATION_FILES) into <root>/ffu-runners/<name>, each checked
 //    (regular file, no other hard link, at most 64 KB, its JSON fields GitHub's own hosts); never the runner's programs, which
 //    the official zip, checked by its SHA-256 in the script, supplies. No registration token is used;
 // 3. runs ffu's own tools/ci-runners/install-ffu-runner.ps1, fetched at a pinned commit and checked against its pinned
-//    SHA-256 (ffu is private and ff-factory public, so it is fetched, never copied here), with FFU_RUNNER_SKIP_CONFIG=1 and
-//    FFU_RUNNER_NO_START=1 (ffu#1492): the runner zip, rust 1.94.0 in <root>/ffu-runners/cargo and rustup, .path, .env, the
-//    Startup entry and the scheduled task at the machine's priority with no time limit;
+//    SHA-256 (ffu is private and ff-factory public, so it is fetched, never copied here), with FFU_RUNNER_SKIP_CONFIG=1,
+//    FFU_RUNNER_NO_START=1 and FFU_RUNNER_LOGON_TASK=1 (ffu#1492): the runner zip, rust 1.94.0 in <root>/ffu-runners/cargo
+//    and rustup, .path, .env and the scheduled task at the machine's priority with no time limit, started by its own logon
+//    trigger (2 minutes after this user's logon). No Startup file: lothsahn's rules are "never touch C:" and "Anything
+//    outside ffw on a worker machine shouldn't be written by our tooling";
 // 4. writes the machine's .env extras from ADOPT_PROFILES below, a fixed list kept here: nothing of the caller's reaches the
 //    .env, a command line or a shell;
 // 5. starts the task, waits for the listener in the new folder, and only then deletes the registration files in the worker's
@@ -40,8 +44,8 @@ import { run as runAsync } from '../server/proc.ts';
 export const ADOPT_SCRIPT = {
   repo: 'Final-Factory/ffu',
   path: 'tools/ci-runners/install-ffu-runner.ps1',
-  commit: '0d24c31f438c81505bb80548322460431762ee7e',
-  sha256: 'a217ed9511d92c445eda320bade2eab5266d9177f8e4ff79f6fd2a82812f1051',
+  commit: 'd27851d41569d9fd95f35aee2ccf05750c88523a',
+  sha256: 'b0556f3943bcf680150cbd38d7c304e825e2cfe807ea41df3a86f4501ce3b520',
 } as const;
 
 export interface AdoptProfile {
@@ -384,7 +388,6 @@ export class RunnerAdopt {
     const home = path.join(d.root, 'ffu-runners');
     const target = path.join(home, name);
     const sandboxes = path.join(d.root, 'sandboxes');
-    const sources = findSources(sandboxes, name, f).filter((s) => plainChain(sandboxes, s, f));
     let targetThere = true;
     try {
       f.lstat(target);
@@ -392,11 +395,17 @@ export class RunnerAdopt {
       targetThere = false;
     }
     if (targetThere) {
-      // Asked again after it was adopted: finish the clean-up a slow first start left, else refuse.
-      if (!(await d.listening(target))) return refuse(`${target} exists already and no runner listens there; nothing was changed`);
-      const left = sources.length === 1 ? this.dropSource(sources[0], name, f) : '';
-      return { ok: true, state: 'already', text: `${name} runs from ${target} already${left}` };
+      // Installed already (adopted before, or by hand): nothing is read beyond this, written, deleted, stopped or started.
+      const listens = await d.listening(target);
+      return {
+        ok: false,
+        state: 'already',
+        text: listens
+          ? `${name} is installed in ${target} already and a runner listens there: refused, nothing was changed`
+          : `${target} exists already and no runner listens there: refused, nothing was changed`,
+      };
     }
+    const sources = findSources(sandboxes, name, f).filter((s) => plainChain(sandboxes, s, f));
     if (sources.length === 0) return refuse(`no registered ${name} in ${sandboxes}\\**\\ffu-runners\\${name} (a link or junction on the way is not followed)`);
     if (sources.length > 1) return refuse(`${sources.length} folders hold a ${name} (${sources.join(', ')}); one must be removed first`);
     const source = sources[0];
@@ -429,6 +438,7 @@ export class RunnerAdopt {
         FF_WORKER_ROOT: d.root,
         FFU_RUNNER_SKIP_CONFIG: '1',
         FFU_RUNNER_NO_START: '1',
+        FFU_RUNNER_LOGON_TASK: '1',
         FFU_RUNNER_TASK_PRIORITY: String(profile.priority),
         CARGO_HOME: path.join(home, 'cargo'),
         RUSTUP_HOME: path.join(home, 'rustup'),
@@ -465,7 +475,7 @@ export class RunnerAdopt {
       const pyText = profile.pythonFirst ? (py.dir ? `, ${py.dir} first on its PATH` : `, FF Factory's python left off its PATH (${py.why})`) : '';
       const did = `${name} installed in ${target} (task ${name} at priority ${profile.priority}, no time limit${pyText})`;
       if (!up) {
-        return { ok: false, state: 'failed', text: `${did} and its task started, but no listener ran there after ${LISTEN_WAIT_MS / 60_000} min; the registration in ${source} is kept: ask again once it listens (that finishes the clean-up), or read ${path.join(target, '_diag')}` };
+        return { ok: false, state: 'failed', text: `${did} and its task started, but no listener ran there after ${LISTEN_WAIT_MS / 60_000} min; the registration in ${source} is kept (once the runner listens, the worker deletes its copy there), or read ${path.join(target, '_diag')}` };
       }
       return { ok: true, state: 'adopted', text: `${did}; it listens now${this.dropSource(source, name, f)}` };
     } catch (e) {

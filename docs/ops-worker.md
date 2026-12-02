@@ -172,7 +172,8 @@ Action **`ffu_runner_adopt`**, with `machine`, `runner` (an ffu runner's name, `
 finish the install of a runner a worker registered in its sandbox. The daemon copies the registration into
 `<root>\ffu-runners\<name>`, runs ffu's installer from a pinned commit (checked by SHA-256), writes the machine's fixed
 `.env` extras and starts the scheduled task. Like `steam_start`, it opens no job and runs no command of the caller's,
-and it answers in the same call (adopted, already, refused or failed, and why). It can take up to 25 min on a first
+and it answers in the same call (adopted, already, refused or failed, and why). A runner whose `<root>\ffu-runners\<name>`
+exists already (adopted before, or installed by hand) answers `already`, refused, and nothing is touched. It can take up to 25 min on a first
 install. Windows PCs with a profile in `machine/runnerAdopt.ts` only. What it does and refuses:
 [machines.md](machines.md), "Adopting a registered ffu runner".
 
