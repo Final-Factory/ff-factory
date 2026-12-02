@@ -36,6 +36,7 @@
 # --read-log off|warn (w6599, w7024) sets daemon.json readLog: warn (the default) logs what workers open outside the work folder (Windows: ETW; macOS: the root helper the installer's administrator step adds), blocking nothing; off connects to nothing, the way back;
 # --editor-git-packages off|warn|on (w6412) sets how a sandbox editor gets a git package its Packages/manifest.json names that Library/PackageCache lacks (machine/gitPackages.ts): warn (the default) only names the missing packages, on also fetches each into a mirror under <root>/cache-medium/git-packages with the daemon's own git and credential, off looks at nothing (the way back); takes effect at the editor's next start;
 # --slot-claude-home off|warn|on (w5616) sets daemon.json slotClaudeHome, every OS (docs/worker-fence.md "Per-slot Claude Code home"): warn makes each sandbox slot's own Claude Code home under <root>/claude/ff-slots, which the tools publish fills with the plugins, and moves no agent, on starts each sandbox agent in its slot's home once that is ready, off (the default) keeps every agent in the shared home; takes effect at the daemon's next start;
+# --ffu-slot-lease off|on (w5616: lothsahn's answer on r406: lease one ffu slot to an FFU worker when it starts, writable by that worker only) sets daemon.json ffuSlotLease, every OS: on has ffu-slot take and release run in the daemon for the caller's session (the daemon writes the slot table, lock and shared clone), and each slot builds with its own cargo home; off or unset, the worker's ffu-slot writes them itself, as before; takes effect at the daemon's next start;
 # --helper-heal off|warn|on (w6913) sets daemon.json helperHeal: the helper baseline report (here the slot config and the portal's key where an sshd runs, which every update writes again, so no prompt; off silences it);
 # --read-log off|warn (w6599, w7025) sets daemon.json readLog: warn (the default) logs what workers open outside the work folder and refuses nothing, off is the way back; on Linux an install or update run at a terminal also adds the read log's root unit (ffw-readlog.service) in one sudo prompt, and one without a terminal never runs sudo;
 # --machine-config warn|enforce (w6949, w7007) sets daemon.json machineConfig: whether every update takes this machine's config file over daemon.json (docs/machine-config.md);
@@ -99,6 +100,7 @@ while [ $# -gt 0 ]; do
     --machine-config-file) [ -n "${2:-}" ] || { echo "--machine-config-file needs a path" >&2; exit 2; }; MCFILE=$2; shift 2 ;;
     --slot-fence) case "${2:-}" in off|warn|on) SLOTFENCE=$2 ;; *) echo "--slot-fence is off, warn or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --slot-claude-home) case "${2:-}" in off|warn|on) SLOTHOME=$2 ;; *) echo "--slot-claude-home is off, warn or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
+    --ffu-slot-lease) case "${2:-}" in off|on) FFULEASE=$2 ;; *) echo "--ffu-slot-lease is off or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --read-log) case "${2:-}" in off|warn) READLOG=$2 ;; *) echo "--read-log is off or warn, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --helper-heal) case "${2:-}" in off|warn|on) HELPERHEAL=$2 ;; *) echo "--helper-heal is off, warn or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --editor-tmpdir) case "${2:-}" in on|off) ETMP=$2 ;; *) echo "--editor-tmpdir is on or off, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
@@ -261,6 +263,7 @@ if [ "$UPDATE" = 1 ]; then
   [ -z "${READLOG:-}" ] || UARGS+=(--read-log "$READLOG")
   [ -z "${SLOTFENCE:-}" ] || UARGS+=(--slot-fence "$SLOTFENCE")
   [ -z "${SLOTHOME:-}" ] || UARGS+=(--slot-claude-home "$SLOTHOME")
+  [ -z "${FFULEASE:-}" ] || UARGS+=(--ffu-slot-lease "$FFULEASE")
   [ -z "${MCONFIG:-}" ] || UARGS+=(--machine-config "$MCONFIG")
   [ -z "${MCWRITERS:-}" ] || UARGS+=(--machine-config-writers "$MCWRITERS")
   [ -z "${HELPERHEAL:-}" ] || UARGS+=(--helper-heal "$HELPERHEAL")

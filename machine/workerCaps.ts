@@ -336,13 +336,13 @@ export interface CapsOptions {
   /** CAP_WATCH's timings (tests). */
   watch?: Partial<typeof CAP_WATCH>;
   /** The FF variables of processes (tests; else machine/leftovers.ts readEnvs): what a kill spares (sparedByEnv). */
-  readEnvs?: (platform: NodeJS.Platform, pids: number[]) => Promise<Map<number, { session?: string; person?: string; mcp?: string }>>;
+  readEnvs?: (platform: NodeJS.Platform, pids: number[], unread: Set<number>) => Promise<Map<number, { session?: string; person?: string; mcp?: string }>>;
   /** The process list (tests: a pid reused between a kill's list and its re-read); else `ps` with PS_ARGS. */
   ps?: () => PsRow[];
 }
 
 /** machine/leftovers.ts readEnvs, loaded only when a kill needs it (it is big, and warn mode never kills). */
-const leftoverEnvs = async (platform: NodeJS.Platform, pids: number[]) => (await import('./leftovers.ts')).readEnvs(platform as 'win32' | 'darwin' | 'linux', pids);
+const leftoverEnvs = async (platform: NodeJS.Platform, pids: number[], unread: Set<number>) => (await import('./leftovers.ts')).readEnvs(platform as 'win32' | 'darwin' | 'linux', pids, { unread });
 
 /**
  * The caps of the host this runs in, live: returns a stop, which logs the peaks seen and resolves once the job helper is gone
@@ -397,10 +397,15 @@ export async function startWorkerCaps(o: CapsOptions): Promise<() => Promise<voi
     });
 
   // The pids of `pids` a kill spares (sparedByEnv), or undefined when their environments could not be read: then nothing is
-  // ended, since a Unity MCP server or a person's program could not be told from a tool.
+  // ended, since a Unity MCP server or a person's program could not be told from a tool. A process whose own environment
+  // could not be read (readEnvs' `unread`, w5768) is spared too: a failed read never leads to a kill.
   const spareOf = async (pids: number[]): Promise<Set<number> | undefined> => {
     try {
-      return sparedPids(await (o.readEnvs ?? leftoverEnvs)(platform, pids));
+      const unread = new Set<number>();
+      const spare = sparedPids(await (o.readEnvs ?? leftoverEnvs)(platform, pids, unread));
+      if (unread.size) o.log(`worker caps: spared ${unread.size} process(es) whose environment could not be read: ${[...unread].join(' ')}`);
+      for (const p of unread) spare.add(p);
+      return spare;
     } catch (e) {
       o.log(`worker caps: ended nothing: the tools' environments could not be read, so UnityMCP and ff-leftovers launch programs could not be spared (${(e as Error).message.slice(0, 200)})`);
       return undefined;
@@ -424,7 +429,7 @@ export async function startWorkerCaps(o: CapsOptions): Promise<() => Promise<voi
       const spare = await spareOf(pids);
       if (!spare) return 0;
       const may = pids.filter((p) => p !== host && !spare.has(p));
-      if (spare.size) o.log(`worker caps: spared ${spare.size} process(es) of UnityMCP or ff-leftovers launch: ${[...spare].join(' ')}`);
+      if (spare.size) o.log(`worker caps: spared ${spare.size} process(es) of UnityMCP, ff-leftovers launch or an unread environment: ${[...spare].join(' ')}`);
       if (!may.length) return 0;
       const done = await askJob(`kill-tools ${host} ${may.join(' ')}`, 'killed', 15_000);
       if (!done) return 0;
@@ -448,7 +453,7 @@ export async function startWorkerCaps(o: CapsOptions): Promise<() => Promise<voi
     }
     const spare = await spareOf(ends.pids);
     if (!spare) return 0;
-    if (spare.size) o.log(`worker caps: spared ${spare.size} process(es) of UnityMCP or ff-leftovers launch: ${[...spare].join(' ')}`);
+    if (spare.size) o.log(`worker caps: spared ${spare.size} process(es) of UnityMCP, ff-leftovers launch or an unread environment: ${[...spare].join(' ')}`);
     // Pid reuse (w5766): the list is read again just before the kill, and only a process with the same pid, parent and start
     // time as in the list the kill was decided on is ended. What remains is the time between that read and the kill.
     const then = new Map(rows.map((r) => [r.pid, r]));
