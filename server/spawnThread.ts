@@ -13,12 +13,47 @@ import fs from 'node:fs';
 import { Worker } from 'node:worker_threads';
 import { probeBegin } from './probeGuard.ts';
 
+/**
+ * w5616: execFile hands spawn only some of its options (cwd, env, shell, signal, uid, gid, windowsHide) and drops `detached`,
+ * so a program it starts never leads a process group of its own and a group kill (`process.kill(-pid)`) misses what it
+ * started. A `detached` start goes through spawn here instead, its output collected and answered as execFile answers it
+ * (the exit code or signal on the error, stdout and stderr as text; maxBuffer and timeout are not applied: the caller keeps
+ * its own deadline). Plain JavaScript, so the thread below runs the same code.
+ */
+const GROUP_EXEC_JS = `function groupExec(spawn, cmd, args, opts, done) {
+  const c = spawn(cmd, args, { cwd: opts.cwd, env: opts.env, detached: true, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  let out = '';
+  let err = '';
+  let over = false;
+  const end = (e) => {
+    if (over) return;
+    over = true;
+    done(e, out, err);
+  };
+  c.stdout.setEncoding('utf8').on('data', (d) => { out += d; });
+  c.stderr.setEncoding('utf8').on('data', (d) => { err += d; });
+  c.on('error', (e) => end(e));
+  c.on('close', (code, signal) => {
+    if (code === 0) return end(null);
+    end(Object.assign(new Error('Command failed: ' + [cmd].concat(args).join(' ') + '\\n' + err), { code, signal, killed: c.killed }));
+  });
+  return c;
+}`;
+const groupExec = new Function(`${GROUP_EXEC_JS}; return groupExec;`)() as (
+  spawnFn: typeof spawn,
+  cmd: string,
+  args: string[],
+  opts: { cwd?: string | URL; env?: NodeJS.ProcessEnv },
+  done: (err: unknown, stdout: string, stderr: string) => void,
+) => ReturnType<typeof spawn>;
+
 /** The thread's code, plain JavaScript so it runs from the source tree and from the installed app alike. */
 const THREAD = `
 const { parentPort } = require('node:worker_threads');
 const { execFile, spawn } = require('node:child_process');
 const fs = require('node:fs');
 const kids = new Map();
+${GROUP_EXEC_JS}
 parentPort.on('message', (m) => {
   if (m.launch !== undefined) return launch(m);
   if (m.kill !== undefined) {
@@ -32,7 +67,7 @@ parentPort.on('message', (m) => {
     parentPort.postMessage({ id: m.id, err: err ? { message: err.message, code: err.code, signal: err.signal, killed: err.killed } : null, stdout: String(stdout ?? ''), stderr: String(stderr ?? '') });
   };
   try {
-    c = execFile(m.cmd, m.args, m.opts, done);
+    c = m.opts.detached ? groupExec(spawn, m.cmd, m.args, m.opts, done) : execFile(m.cmd, m.args, m.opts, done);
   } catch (e) {
     return done(e, '', '');
   }
@@ -74,6 +109,10 @@ export interface ThreadExecOptions {
   signal?: AbortSignal;
   /** w6784: the probe guard's kind for a timed program (server/probeGuard.ts); default: its program, arguments and folder. */
   probe?: string;
+  /** Start it as a process group of its own (a Mac or Linux), so it can be ended with all it started (w5616). */
+  detached?: boolean;
+  /** Told the program's pid once it started (w5616: the ffu slot lease kills a run's whole tree, not the program alone). Stays on this side. */
+  onPid?: (pid: number) => void;
 }
 
 export type ExecCallback = (err: (Error & { code?: number | string; signal?: string | null; killed?: boolean }) | null, stdout: string, stderr: string) => void;
@@ -192,7 +231,7 @@ function thread(): Worker | undefined {
  * code -1, as its "never throws" promises). A thread that dies ends its running programs and answers them code -1.
  */
 export function execFileOffThread(cmd: string, args: string[], opts: ThreadExecOptions, outer: ExecCallback): void {
-  const { probe, ...execOpts } = opts;
+  const { probe, onPid, ...execOpts } = opts;
   // w6784: a timed program is a probe of a kind; while one of its kind lingers past its kill, the guard warns (or refuses).
   let answered = false;
   const cb: ExecCallback = (err, stdout, stderr) => {
@@ -218,21 +257,26 @@ export function execFileOffThread(cmd: string, args: string[], opts: ThreadExecO
   if (!w) {
     let child: ReturnType<typeof execFile>;
     try {
-      child = execFile(cmd, args, { ...execOpts, encoding: execOpts.encoding ?? 'utf8' }, (err, stdout, stderr) => {
+      const after = (err: unknown, stdout: unknown, stderr: unknown) => {
         ticket.done();
         cb(err as Parameters<ExecCallback>[0], String(stdout), String(stderr));
-      });
+      };
+      child = execOpts.detached ? groupExec(spawn, cmd, args, execOpts, after) : execFile(cmd, args, { ...execOpts, encoding: execOpts.encoding ?? 'utf8' }, after);
     } catch (e) {
       ticket.done();
       throw e;
     }
     ticket.pid(child.pid);
+    if (child.pid) onPid?.(child.pid);
     return;
   }
   const { signal, ...rest } = execOpts;
   const id = nextId++;
   let settled = false;
-  starts.set(id, (pid) => ticket.pid(pid));
+  starts.set(id, (pid) => {
+    ticket.pid(pid);
+    onPid?.(pid);
+  });
   const finish: ExecCallback = (err, stdout, stderr) => {
     ticket.done();
     starts.delete(id);

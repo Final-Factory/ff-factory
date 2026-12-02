@@ -1598,6 +1598,8 @@ export function ffuSlotMain(argv: string[], d: FfuSlotDeps): number {
     return 2;
   } catch (e) {
     d.say(`ffu-slot: ${(e as Error).message}\n`);
+    // w5616 (review w7766 2): the daemon's one-try take, refused only by a busy lock, tries again within the worker's wait.
+    if (e instanceof LockBusy && process.env[FFU_SLOT_LEASE_VAR] === 'run') return FFU_BROKER_LOCK_BUSY;
     return e instanceof NoFreeSlot ? 4 : 3;
   }
 }
@@ -1776,29 +1778,121 @@ export interface BrokeredAnswer {
 export const slotOfEnvLines = (out: string) => /^export FFU_SLOT='(slot\d+)'$/m.exec(out)?.[1];
 
 /**
- * w5616: the daemon runs `argv` (brokeredSlotArgs) for `session`, as its own process like runFfuSlotSweep, with
- * FFU_SLOT_LEASE_VAR "run" so that run never asks the daemon again. Review w7747 A: `signal` (the caller hung up) and
- * `timeoutMs` (brokeredDeadlineMs, the time the worker waits for the answer) kill it, as a worker's own Ctrl-C killed its
- * ffu-slot before the lease: its place in line goes stale and the lock's dead-pid rule (w7548) frees the lock. Nothing of the daemon's own environment that would make it a Medium agent, a pinned Rust's lines or an rpc
- * client goes in. Never rejects.
+ * w5616: the daemon runs `argv` (brokeredSlotArgs, never with --wait: brokeredTake waits) for `session`, as its own process
+ * like runFfuSlotSweep, with FFU_SLOT_LEASE_VAR "run" so that run never asks the daemon again. Nothing of the daemon's own
+ * environment that would make it a Medium agent, a pinned Rust's lines or an rpc client goes in. Never rejects.
+ * Review w7766 1: past `timeoutMs` its whole tree is killed (`killTree`: a git it runs, whose own timer died with it, goes
+ * too), so no orphan writes the shared clone after the lock's dead-pid rule passes the lock on. A caller that hangs up does
+ * not kill it (brokeredTake stops asking and gives back what it took).
  */
-export function runFfuSlotBrokered(o: { root: string; factsFile: string; max: number; session: string; argv: string[]; checkoutPin?: CheckoutPinMode; script?: string; signal?: AbortSignal; timeoutMs?: number }): Promise<BrokeredAnswer> {
+export function runFfuSlotBrokered(o: { root: string; factsFile: string; max: number; session: string; argv: string[]; checkoutPin?: CheckoutPinMode; script?: string; timeoutMs?: number; killTree?: (pid: number) => Promise<void> }): Promise<BrokeredAnswer> {
   const env: NodeJS.ProcessEnv = { ...process.env, FF_WORKER_ROOT: o.root, FF_CLEANUP_FACTS: o.factsFile, FF_FFU_SLOTS_MAX: String(o.max), FF_SESSION_ID: o.session, [CHECKOUT_PIN_VAR]: o.checkoutPin ?? 'warn', [FFU_SLOT_LEASE_VAR]: 'run' };
   for (const k of [MEDIUM_AGENT_VAR, RPC_ENV, TOKEN_ENV, 'FF_PINNED_RUST_BIN', 'FF_PINNED_RUST_WHY']) delete env[k];
   const args = [...process.execArgv.filter((a) => /strip-types|transform-types/.test(a)), o.script ?? import.meta.filename, ...o.argv];
   return new Promise((resolve) => {
-    execFileOffThread(process.execPath, args, { env, timeout: o.timeoutMs ?? 0, windowsHide: true, maxBuffer: 1024 * 1024, ...(o.signal ? { signal: o.signal } : {}) }, (err, stdout, stderr) => {
-      const code = !err ? 0 : typeof (err as { code?: unknown }).code === 'number' ? ((err as { code: number }).code) : 3;
-      const ended = o.signal?.aborted
-        ? 'ffu-slot: stopped: the worker that asked hung up (w5616)'
-        : err?.killed
-          ? `ffu-slot: stopped after its ${Math.round((o.timeoutMs ?? 0) / 60_000)} min limit (w5616)`
-          : '';
+    let pid = 0;
+    let killed = false;
+    const limit = o.timeoutMs
+      ? setTimeout(() => {
+          killed = true;
+          if (pid) void (o.killTree ?? killProcessTree)(pid).catch(() => undefined);
+        }, o.timeoutMs)
+      : undefined;
+    // Its own process group on a Mac or Linux, so killProcessTree ends the git it runs with it (review w7766 1).
+    execFileOffThread(process.execPath, args, { env, windowsHide: true, maxBuffer: 1024 * 1024, ...(process.platform === 'win32' ? {} : { detached: true }), onPid: (p) => {
+      pid = p;
+      if (killed) void (o.killTree ?? killProcessTree)(p).catch(() => undefined);
+    } }, (err, stdout, stderr) => {
+      clearTimeout(limit);
+      const code = killed ? 3 : !err ? 0 : typeof (err as { code?: unknown }).code === 'number' ? ((err as { code: number }).code) : 3;
+      const ended = killed ? `ffu-slot: stopped after its ${Math.round((o.timeoutMs ?? 0) / 60_000)} min limit, with what it started (w5616)` : '';
       const say = [`${stderr ?? ''}`.trim(), ended].filter(Boolean).join('\n') || (err ? `ffu-slot: ${err.message}` : '');
       resolve({ code, ...(code === 0 && o.argv[0] === 'take' ? { slot: slotOfEnvLines(stdout ?? '') } : {}), say: say ? `${say}\n` : '' });
     });
   });
 }
+
+/**
+ * The process and everything it started, killed: `taskkill /T /F` on Windows; elsewhere its process group (runFfuSlotBrokered
+ * starts it detached, so it leads one, and the git it runs is in it), then the process itself. No process listing: hostWatch's
+ * killTree lists through the Unity reaper, which left a run's own child running on macOS, and a fenced worker may not run ps.
+ * Never throws.
+ */
+export async function killProcessTree(pid: number, platform: NodeJS.Platform = process.platform): Promise<void> {
+  if (platform === 'win32') {
+    const { execFile } = await import('node:child_process');
+    await new Promise<void>((ok) => {
+      try {
+        execFile(path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe'), ['/PID', String(pid), '/T', '/F'], { timeout: 30_000, windowsHide: true }, () => ok());
+      } catch {
+        ok();
+      }
+    });
+    return;
+  }
+  for (const target of [-pid, pid]) {
+    try {
+      process.kill(target, 'SIGKILL');
+    } catch {
+      // not a group leader, or gone already
+    }
+  }
+}
+
+/** The one-try take's exit code when only a busy lock refused it (ffuSlotMain under FFU_SLOT_LEASE_VAR "run"); the worker sees 3. */
+export const FFU_BROKER_LOCK_BUSY = 5;
+
+/**
+ * w5616 (review w7766 1, 2): a `take --wait` the daemon runs for a worker. The waiting is here, not in one long run: each
+ * look is a one-try take (`once`, a short run marked as the daemon's only while it runs), every WAIT_POLL_MS, until a slot,
+ * a refusal that waiting cannot change, or the wait's end, as takeSlotWaiting looks. The place in line is the session's
+ * (slots.json waiters, seen at each look), so it is kept between runs. A caller that hangs up (`signal`) ends the waiting at
+ * once; a look already running finishes (never killed inside the lock), and a slot it took is given back (`release`), so a
+ * dropped take holds nothing.
+ */
+export async function brokeredTake(o: { argv: string[]; waitMin: number; signal?: AbortSignal; once: (argv: string[]) => Promise<BrokeredAnswer>; release: () => Promise<BrokeredAnswer>; sleep: (ms: number, signal?: AbortSignal) => Promise<void>; now: () => number; since?: () => string | undefined }): Promise<BrokeredAnswer> {
+  const until = o.now() + o.waitMin * 60_000;
+  const said: string[] = [];
+  let toldWait = false;
+  let toldMove = false;
+  for (;;) {
+    const a = await o.once(o.argv);
+    const again = (a.code === 4 || a.code === FFU_BROKER_LOCK_BUSY) && o.waitMin > 0 && !o.signal?.aborted && o.now() + WAIT_POLL_MS <= until;
+    if (!again) {
+      if (a.code === 0 && a.slot && o.signal?.aborted) {
+        const r = await o.release();
+        return { code: 3, say: [...said, a.say, `ffu-slot: the worker that asked hung up; ${a.slot} is given back${r.code ? ` (its release said: ${r.say.trim()})` : ''} (w5616)\n`].join('') };
+      }
+      const hungUp = o.signal?.aborted && a.code ? 'ffu-slot: stopped waiting: the worker that asked hung up (w5616)\n' : '';
+      return { code: a.code === FFU_BROKER_LOCK_BUSY ? 3 : a.code, ...(a.slot ? { slot: a.slot } : {}), say: [...said, a.say, hungUp].join('') };
+    }
+    if (!toldWait) {
+      toldWait = true;
+      said.push(`ffu-slot: no slot is free; waiting up to ${o.waitMin} min for one (${a.say.trim().replace(/^ffu-slot: /, '').replace(/\. Wait for one:.*$/s, '')})\n`);
+    }
+    // w7581, as takeSlotWaiting says it: a long waiter can be moved to a computer with a free slot, between turns only.
+    const since = toldMove ? undefined : Date.parse(o.since?.() ?? '');
+    if (since && o.now() - since >= FFU_MOVE_AFTER_MS) {
+      toldMove = true;
+      said.push(`ffu-slot: you have waited ${Math.round((o.now() - since) / 60_000)} min in line here; FF Factory can move you to a computer with a free ffu slot, but only while you are between turns. Commit and push your branch, start this wait again in the background and end your turn (or end your turn with a wake_me check-in instead): your place in line here is kept meanwhile (w7581)\n`);
+    }
+    await o.sleep(WAIT_POLL_MS, o.signal);
+    if (o.signal?.aborted) return { code: a.code === FFU_BROKER_LOCK_BUSY ? 3 : a.code, say: [...said, 'ffu-slot: stopped waiting: the worker that asked hung up (w5616)\n'].join('') };
+  }
+}
+
+/** An abortable sleep for brokeredTake: a caller that hangs up ends it at once. */
+export const abortableSleep = (ms: number, signal?: AbortSignal) =>
+  new Promise<void>((resolve) => {
+    if (signal?.aborted) return resolve();
+    const t = setTimeout(done, ms);
+    function done() {
+      clearTimeout(t);
+      signal?.removeEventListener('abort', done);
+      resolve();
+    }
+    signal?.addEventListener('abort', done, { once: true });
+  });
 
 /** Whether this run asks the daemon: a sandbox worker's take, release or sweep under the lease ("on"), never a Medium agent's. */
 export function brokerWanted(argv: string[], env: NodeJS.ProcessEnv, d: Pick<FfuSlotDeps, 'medium'>): boolean {
@@ -1852,7 +1946,7 @@ export async function ffuSlotBrokered(argv: string[], d: FfuSlotDeps, call: Brok
   return a.code;
 }
 
-/** How long a brokered call may take: its wait, then FFU_BROKER_SLACK_MS. The worker waits this long; the daemon's run is killed after it (review w7747 A, B). */
+/** How long a brokered call may take: its wait, then FFU_BROKER_SLACK_MS. The worker waits this long; one run of the daemon's is killed, tree and all, after FFU_BROKER_SLACK_MS (review w7747 A, w7766 1). */
 export const brokeredDeadlineMs = (waitMin?: number) => (waitMin ?? 0) * 60_000 + FFU_BROKER_SLACK_MS;
 
 /**
@@ -1875,13 +1969,18 @@ export interface FfuSlotRpcDeps {
   seed: (id: string) => Promise<string>;
   log: (line: string) => void;
   run?: typeof runFfuSlotBrokered;
+  /** Tests: brokeredTake's sleep, clock and the caller's first ask in line (default: slots.json's waiters). */
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  now?: () => number;
+  waiterSince?: (session: string) => string | undefined;
 }
 
 /**
  * w5616: the daemon's `ffu/slot` call (machine/daemon.ts ffuSlotHandlers registers it; review w7747 E: the tests call this
  * one). Registered whatever the setting, so a flip needs no restart: off answers 409 and the worker runs it itself; a token
- * with no sandbox 403; a body brokeredSlotArgs refuses 400. The run is for the token's session, stops when the caller hangs
- * up or past brokeredDeadlineMs, and a take's slot gets its own CARGO_HOME, seeded before the answer.
+ * with no sandbox 403; a body brokeredSlotArgs refuses 400. The runs are for the token's session; a take waits in
+ * brokeredTake (one short run per look, ending when the caller hangs up, a slot it took then given back), each run is killed
+ * with its tree past FFU_BROKER_SLACK_MS, and a take's slot gets its own CARGO_HOME, seeded before the answer.
  */
 export function ffuSlotRpcHandler(o: FfuSlotRpcDeps): RpcHandler {
   return async (c, b, signal) => {
@@ -1895,9 +1994,23 @@ export function ffuSlotRpcHandler(o: FfuSlotRpcDeps): RpcHandler {
     }
     const checkoutPin = o.checkoutPin();
     const owned = FFU_SLOT_RPC_OWNED.map((n) => path.join(slotsBase(o.root), n));
-    const timeoutMs = brokeredDeadlineMs(typeof b.wait === 'number' ? b.wait : undefined);
     const run = o.run ?? runFfuSlotBrokered;
-    const a = await o.sharedWrite(() => run({ root: o.root, factsFile: o.factsFile(), max: FFU_SLOTS_DEFAULT_MAX, session: c.session, argv, checkoutPin, signal, timeoutMs }), owned);
+    // Review w7766 2: each run is marked as the daemon's while it runs, not the whole wait between runs.
+    const once = (args: string[]) => o.sharedWrite(() => run({ root: o.root, factsFile: o.factsFile(), max: FFU_SLOTS_DEFAULT_MAX, session: c.session, argv: args, checkoutPin, timeoutMs: FFU_BROKER_SLACK_MS }), owned);
+    const wait = argv.indexOf('--wait');
+    const a =
+      argv[0] === 'take'
+        ? await brokeredTake({
+            argv: wait < 0 ? argv : argv.filter((_, i) => i !== wait && i !== wait + 1),
+            waitMin: wait < 0 ? 0 : Number(argv[wait + 1]),
+            signal,
+            once,
+            release: () => once(['release']),
+            sleep: o.sleep ?? abortableSleep,
+            now: o.now ?? Date.now,
+            since: () => (o.waiterSince ?? ((s) => readSlotState(o.root).waiters?.find((w) => w.session === s)?.since))(c.session),
+          })
+        : await once(argv);
     // Seeded even when the caller left after the take: its `where` then exports this home.
     if (a.code === 0 && a.slot) {
       let line: string;

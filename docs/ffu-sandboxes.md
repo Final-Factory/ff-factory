@@ -538,10 +538,19 @@ That needs, in stages, each off by default (`ffuSlotLease`, machine_update `ffu_
    `machine/daemonRpc.ts`; `ffuSlotBrokered` in `machine/ffuSlots.ts`). The daemon checks the body (`brokeredSlotArgs`: only
    those three, branch and base names, `slot<N>`, a wait of 0 to 240 min) and runs `ffu-slot` itself for the session the
    call's token names, never one the worker says (`ffuSlotRpcHandler` and `runFfuSlotBrokered`, as its own process like the daemon's
-   sweep, `FF_FFU_SLOT_LEASE=run`, and no rpc token, Medium mark or pinned Rust of its own). The run stops when the worker
-   that asked hangs up (the rpc server aborts the handler's signal when the answer's connection closes unfinished), so a
-   dropped `take --wait` takes no slot behind it, and it stops at the worker's own deadline (`brokeredDeadlineMs`: the
-   wait plus 45 min, `FFU_BROKER_SLACK_MS`), so the daemon marks its own writes for a bounded time (review w7747 A, B). So the shared clone
+   sweep, `FF_FFU_SLOT_LEASE=run`, and no rpc token, Medium mark or pinned Rust of its own). The daemon waits for the
+   worker (review w7766 2): a `take --wait N` is one-try runs (`brokeredTake`), one every 30 s for up to N min as
+   `takeSlotWaiting` looks, each its own `ffu-slot` process marked as the daemon's writes only while it runs, so no write
+   of the daemon's is skipped by the warn watch for a whole wait of up to 4 h. A look keeps the session's place in line
+   (a waiter is active for 3 min). The cost: one node process per waiter every 30 s while no slot is free. A lock another
+   run holds answers exit 5 under `FF_FFU_SLOT_LEASE=run` (`FFU_BROKER_LOCK_BUSY`), so the daemon looks again; the
+   worker sees 3 as before. When the worker that asked hangs up (the rpc server aborts the handler's signal when the
+   answer's connection closes unfinished), the wait stops at the next look, and a slot that the run in flight took is
+   released again, so a dropped `take --wait` takes no slot behind it; a run is never killed inside the lock for a
+   hang-up (review w7747 A, w7766 1). Each run stops at `FFU_BROKER_SLACK_MS` (45 min), killed with all it started:
+   on a Mac or Linux it leads its own process group (`detached`, which `execFileOffThread` starts with spawn, since
+   execFile drops that option) and the group is killed, on Windows `taskkill /T`, so a git it runs is no orphan (review
+   w7766 1). So the shared clone
    (`repo`), `slots.json`, `.lock`, `.lock-line` and `hooks` are written by the daemon only. The worker prints what the run
    said and, for a take, writes the same `eval` lines with its own pinned Rust. `where` and `list` write nothing and still
    run in the worker. The call waits through `take --wait` (over node:http, `rpcCallLong`: fetch drops an answer after
